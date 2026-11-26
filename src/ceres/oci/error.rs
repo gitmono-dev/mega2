@@ -26,6 +26,7 @@ pub enum OciError {
     Denied,
     Unsupported,
     PaginationNumberInvalid,
+    Internal,
 }
 
 impl OciError {
@@ -47,6 +48,7 @@ impl OciError {
             Self::Denied => "DENIED",
             Self::Unsupported => "UNSUPPORTED",
             Self::PaginationNumberInvalid => "PAGINATION_NUMBER_INVALID",
+            Self::Internal => "UNKNOWN",
         }
     }
 
@@ -67,6 +69,7 @@ impl OciError {
             Self::Denied => "requested access to the resource is denied",
             Self::Unsupported => "the operation is unsupported",
             Self::PaginationNumberInvalid => "invalid number of results requested",
+            Self::Internal => "registry storage failure",
         }
     }
 
@@ -88,6 +91,7 @@ impl OciError {
             Self::Unauthorized => StatusCode::UNAUTHORIZED,
             Self::Denied => StatusCode::FORBIDDEN,
             Self::Unsupported => StatusCode::METHOD_NOT_ALLOWED,
+            Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
 

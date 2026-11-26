@@ -26,6 +26,31 @@ impl Deref for OciDbStorage {
 }
 
 impl OciDbStorage {
+    /// List repositories with manifests using a stable name cursor.
+    pub async fn list_repositories(
+        &self,
+        after: Option<&str>,
+        search: Option<&str>,
+        limit: u64,
+    ) -> Result<Vec<String>, MegaError> {
+        let mut query = oci_manifest::Entity::find()
+            .select_only()
+            .column(oci_manifest::Column::RepoName)
+            .distinct()
+            .order_by_asc(oci_manifest::Column::RepoName)
+            .limit(limit);
+        if let Some(after) = after {
+            query = query.filter(oci_manifest::Column::RepoName.gt(after));
+        }
+        if let Some(search) = search.filter(|value| !value.is_empty()) {
+            query = query.filter(oci_manifest::Column::RepoName.contains(search));
+        }
+        Ok(query
+            .into_tuple::<String>()
+            .all(self.get_connection())
+            .await?)
+    }
+
     pub async fn upsert_tag(
         &self,
         repo_name: &str,
@@ -279,6 +304,44 @@ mod tests {
                 base: BaseStorage::new(std::sync::Arc::new(db)),
             },
         )
+    }
+
+    #[tokio::test]
+    async fn repository_catalog_deduplicates_and_paginates() {
+        let (_temp_dir, storage) = storage().await;
+        for (repo, digest) in [
+            ("team/a", "sha256:one"),
+            ("team/a", "sha256:two"),
+            ("team/b", "sha256:three"),
+        ] {
+            storage
+                .put_manifest(
+                    repo,
+                    digest,
+                    "application/vnd.oci.image.manifest.v1+json",
+                    1,
+                )
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            storage.list_repositories(None, None, 1).await.unwrap(),
+            ["team/a"]
+        );
+        assert_eq!(
+            storage
+                .list_repositories(Some("team/a"), None, 10)
+                .await
+                .unwrap(),
+            ["team/b"]
+        );
+        assert_eq!(
+            storage
+                .list_repositories(None, Some("/b"), 10)
+                .await
+                .unwrap(),
+            ["team/b"]
+        );
     }
 
     #[tokio::test]
