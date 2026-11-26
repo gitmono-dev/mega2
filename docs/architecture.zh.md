@@ -121,7 +121,7 @@ HTTP router 在 `server::http_server::app`（`src/server/http_server.rs:681`）�
 | OCI registry | `/v2/` | `[oci].enabled` 且 storage-only；review 形态 fail-closed 不注册 |
 | Traces Git 传输 | `/.traces/<target_id>.git`（HTTP / SSH `refs/libra/traces`，支持 upload-pack 与 receive-pack） | `[traces].enabled`，需配置 `server_id` UUID；关闭时根命名空间返回 404 |
 | Traces API | `/api/v1/traces/*`（capabilities、targets/resolve、streams、sessions、checkpoints、search） | `[traces].enabled`，只在启用时挂载；运行时 OpenAPI 同步包含 |
-| 旧 Agent Capture（已退场） | `/api/v1/agent-capture`（永不挂载） | MTR-26/MTR-28 已移除表面与运行时，loader 显式拒绝旧配置 |
+| 旧 Agent Capture（已退场） | `/api/v1/agent-capture`（永不挂载） | 表面与运行时已移除，loader 显式拒绝旧配置 |
 | MST/2 快照面 | `/api/v2` | nest 静态注册，handler 在 `[mst2].enabled` 为 false 时 fail-closed；切换需重启 |
 | Swagger UI / OpenAPI | `/swagger-ui`、`/api/openapi.json` | 始终挂载；文档内容随形态裁剪 |
 

@@ -118,11 +118,11 @@ See the [Configuration Guide](./configuration.md) for SecretRef settings and val
 | Git LFS | `/info/lfs` + `/api/v1/lfs` | mounted in both modes; write authorization follows `push_auth` |
 | Product API | `/api/v1/*` (status, file/blob, file/tree, preview reads + create-entry/delete-entry/move-entry/edit/save writes + tags) | trunk / storage-only mode |
 | Git view URLs (read-only) | `/.filter/<filter_id>.git`, `/.view/<name>.git`, `/.view/<name>@<version>.git` (HTTP and SSH upload-pack) | `[views].enabled` defaults off and requires restart; receive-pack is rejected and LFS under view prefixes returns 404 |
-| Views API | `/api/v1/views` (`POST ?wait=true` registration and `GET ?name=&version=`), `GET /api/v1/views/{filter_id}`, `GET /api/v1/views/metrics`; see [views operations](./deploy-trunk.md) | `[views].enabled` defaults off and requires restart; mounted only in trunk / storage-only, returns 404 when disabled |
+| Views API | `/api/v1/views` (`POST ?wait=true` registration and `GET ?name=&version=`), `GET /api/v1/views/{filter_id}`, `GET /api/v1/views/metrics`; see [views operations](./deploy-trunk.en.md) | `[views].enabled` defaults off and requires restart; mounted only in trunk / storage-only, returns 404 when disabled |
 | OCI registry | `/v2/` | `[oci].enabled` and storage-only; fail-closed (not registered) under review |
 | Traces Git transport | `/.traces/<target_id>.git` (HTTP / SSH `refs/libra/traces`, upload-pack and receive-pack) | `[traces].enabled`, requires operator `server_id` UUID; returns 404 on root namespace when disabled |
 | Traces API | `/api/v1/traces/*` (capabilities, targets/resolve, streams, sessions, checkpoints, search) | `[traces].enabled`, mounted only when enabled; included in runtime OpenAPI |
-| Legacy Agent Capture (retired) | `/api/v1/agent-capture` (never mounted) | surface and runtime removed by MTR-26/MTR-28; config loader fail-closed |
+| Legacy Agent Capture (retired) | `/api/v1/agent-capture` (never mounted) | surface and runtime removed; the config loader rejects the legacy section |
 | MST/2 snapshot surface | `/api/v2` | nest is static; handlers fail closed unless `[mst2].enabled`; toggling needs a restart |
 | Swagger UI / OpenAPI | `/swagger-ui`, `/api/openapi.json` | always mounted; document content varies by mode |
 
