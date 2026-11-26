@@ -401,3 +401,6 @@ ssh_receive_pack = false
 # path = "/project/core"
 # remote = "example/core"
 
+# Require a current CI result before merging when an Orion2 integration is deployed.
+[ci_checks]
+enabled = false

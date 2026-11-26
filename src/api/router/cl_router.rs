@@ -1061,6 +1061,7 @@ fn build_merge_box_res(
     if !ci_checks_enabled {
         let check_res: Vec<Condition> = rows
             .into_iter()
+            .filter(|row| row.check_type_code != CheckTypeEnum::CiStatus)
             .filter_map(|m| Condition::try_from(m).ok())
             .collect();
         return MergeBoxRes::from_condition(check_res);
@@ -2727,6 +2728,8 @@ mod cl_commits_tests {
             ci_attempt_id: Some("att_old".to_owned()),
             details_url: None,
         };
+        let disabled = build_merge_box_res(&cl, vec![stale_rev.clone()], false);
+        assert!(disabled.merge_requirements.unwrap().conditions.is_empty());
         let stale_rev_box = build_merge_box_res(&cl, vec![stale_rev], true);
         let req = stale_rev_box.merge_requirements.unwrap();
         assert_eq!(req.state, RequirementsState::UNMERGEABLE);
