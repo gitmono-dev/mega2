@@ -11,18 +11,6 @@ use crate::{
     jupiter::storage::{Storage, mono_storage::MonoStorage},
 };
 
-pub struct OneditFormator;
-impl crate::ceres::code_edit::model::ConversationMessageFormater for OneditFormator {
-    fn format(&self, _: &mega_cl::Model, from_hash: &str, to_hash: &str, username: &str) -> String {
-        let old_hash = &from_hash[..6];
-        let new_hash = &to_hash[..6];
-        format!(
-            "{} edited the change_list automatic from {} to {}.",
-            username, old_hash, new_hash
-        )
-    }
-}
-
 pub struct OneditVisitor {
     mono_storage: MonoStorage,
 }
@@ -85,7 +73,6 @@ pub struct OneditChecker {}
 impl crate::ceres::code_edit::model::Checker for OneditChecker {}
 
 pub(crate) type OneditCodeEdit = crate::ceres::code_edit::model::CodeEditService<
-    OneditFormator,
     OneditVisitor,
     OneditAcceptor,
     OneditChecker,
@@ -105,7 +92,6 @@ impl OneditCodeEdit {
             repo_path,
             base_branch,
             from_hash,
-            OneditFormator {},
             OneditVisitor { mono_storage },
             OneditAcceptor {},
             OneditChecker {},
@@ -142,13 +128,7 @@ impl OneditCodeEdit {
                     .map_err(|e| GitError::CustomError(format!("Failed to fetch CL: {}", e)))?
                 {
                     editor
-                        .update_existing_cl(
-                            existing_cl.clone(),
-                            storage,
-                            &existing_cl.from_hash,
-                            to_hash,
-                            username,
-                        )
+                        .update_existing_cl(existing_cl.clone(), storage, to_hash)
                         .await?;
                     Ok(existing_cl)
                 } else {
@@ -160,13 +140,7 @@ impl OneditCodeEdit {
             EditCLMode::TryReuse(Some(link)) => match storage.cl_storage().get_cl(&link).await {
                 Ok(Some(existing_cl)) => {
                     editor
-                        .update_existing_cl(
-                            existing_cl.clone(),
-                            storage,
-                            &existing_cl.from_hash,
-                            to_hash,
-                            username,
-                        )
+                        .update_existing_cl(existing_cl.clone(), storage, to_hash)
                         .await?;
                     Ok(existing_cl)
                 }

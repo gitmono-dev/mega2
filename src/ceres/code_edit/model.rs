@@ -1,7 +1,7 @@
 use git_internal::internal::object::commit::Commit;
 
 use crate::{
-    callisto::{entity_ext::generate_link, mega_cl, mega_refs, sea_orm_active_enums::ConvTypeEnum},
+    callisto::{entity_ext::generate_link, mega_cl, mega_refs},
     ceres::{
         api_service::ApiHandler,
         merge_checker::{CheckerRegistry, MAX_CL_CHAIN_COMMITS},
@@ -80,30 +80,6 @@ pub(crate) async fn collect_cl_chain(
     Ok(chain)
 }
 
-pub(crate) trait ConversationMessageFormater {
-    fn format(
-        &self,
-        cl: &mega_cl::Model,
-        from_hash: &str,
-        to_hash: &str,
-        username: &str,
-    ) -> String {
-        let old_hash = &cl.to_hash[..6];
-        let new_hash = &to_hash[..6];
-        if cl.from_hash == from_hash {
-            format!(
-                "{} updated the change_list automatic from {} to {}",
-                username, old_hash, new_hash
-            )
-        } else {
-            format!(
-                "{} detected upstream changes (base {} → {}). Use Update Branch to sync.",
-                username, old_hash, new_hash
-            )
-        }
-    }
-}
-
 pub(crate) trait CLRefUpdateVisitor {
     async fn visit(
         &self,
@@ -161,9 +137,8 @@ fn fresh_or_fallback_cl(
     }
 }
 
-pub(crate) struct CodeEditService<FMT, VT, AC, CK, HD, DR>
+pub(crate) struct CodeEditService<VT, AC, CK, HD, DR>
 where
-    FMT: ConversationMessageFormater,
     VT: CLRefUpdateVisitor,
     AC: CLRefUpdateAcceptor<VT>,
     CK: Checker,
@@ -173,7 +148,6 @@ where
     pub repo_path: String,
     pub base_branch: String,
     pub from_hash: String,
-    formator: FMT,
     clref_visitor: VT,
     clref_acceptor: AC,
     checker: CK,
@@ -212,20 +186,17 @@ impl<T: ApiHandler + Clone> crate::ceres::code_edit::model::Director<T> for Defu
 }
 
 impl<
-    FMT: ConversationMessageFormater,
     VT: CLRefUpdateVisitor,
     AC: CLRefUpdateAcceptor<VT>,
     CK: Checker,
     HD: ApiHandler + Clone,
     DR: Director<HD>,
-> CodeEditService<FMT, VT, AC, CK, HD, DR>
+> CodeEditService<VT, AC, CK, HD, DR>
 {
-    #[allow(clippy::too_many_arguments)]
     pub fn new(
         repo_path: &str,
         base_branch: &str,
         from_hash: &str,
-        formator: FMT,
         clref_visitor: VT,
         clref_acceptor: AC,
         checker: CK,
@@ -235,7 +206,6 @@ impl<
             repo_path: repo_path.to_string(),
             base_branch: base_branch.to_string(),
             from_hash: from_hash.to_string(),
-            formator,
             clref_visitor,
             clref_acceptor,
             checker,
@@ -248,13 +218,10 @@ impl<
         &self,
         cl: mega_cl::Model,
         storage: &Storage,
-        from_hash: &str,
         to_hash: &str,
-        username: &str,
     ) -> Result<(), MegaError> {
         reject_trunk_cl_write(storage)?;
         let cl_stg = storage.cl_storage();
-        let comment_stg = storage.conversation_storage();
 
         let to_same = cl.to_hash == to_hash;
         if to_same {
@@ -299,18 +266,6 @@ impl<
                 .enqueue_cl_webhook_outbox_in_txn(WebhookEvent::ClUpdated, &updated_cl, &txn)
                 .await?;
             txn.commit().await.map_err(MegaError::Db)?;
-            // Freeze cl base for Open cl: do NOT auto-update from_hash here.
-            // Only update to_hash to reflect latest edits, and prompt user to run Update Branch.
-            // The conversation entry narrates the committed advance, so it
-            // is written only after the transaction commits.
-            comment_stg
-                .add_conversation(
-                    &cl.link,
-                    username,
-                    Some(self.formator.format(&cl, from_hash, to_hash, username)),
-                    ConvTypeEnum::Comment,
-                )
-                .await?;
         }
         Ok(())
     }
@@ -368,15 +323,6 @@ impl<
             .await?;
         txn.commit().await.map_err(MegaError::Db)?;
 
-        storage
-            .conversation_storage()
-            .add_conversation(
-                &cl.link,
-                username,
-                Some(self.formator.format(&cl, from_hash, to_hash, username)),
-                ConvTypeEnum::Comment,
-            )
-            .await?;
         Ok(cl)
     }
 
@@ -395,7 +341,7 @@ impl<
             .await?
         {
             Some(cl) => {
-                self.update_existing_cl(cl.clone(), storage, &cl.from_hash, to_hash, username)
+                self.update_existing_cl(cl.clone(), storage, to_hash)
                     .await?;
                 let fresh = storage.cl_storage().get_cl(&cl.link).await?;
                 if fresh.is_none() {
@@ -596,6 +542,14 @@ mod tests {
             .await
             .expect("create CL with listing");
         assert_eq!(cl.from_hash, mc04_sha(500));
+        assert!(
+            storage
+                .conversation_storage()
+                .get_comments_with_reactions(&cl.link)
+                .await
+                .expect("list CL conversations")
+                .is_empty()
+        );
         assert_eq!(cl.to_hash, mc04_sha(502));
         let listing = storage
             .cl_storage()
@@ -618,6 +572,14 @@ mod tests {
             .await
             .expect("update CL");
         assert_eq!(cl2.link, cl.link, "the update reuses the open CL");
+        assert!(
+            storage
+                .conversation_storage()
+                .get_comments_with_reactions(&cl.link)
+                .await
+                .expect("list CL conversations")
+                .is_empty()
+        );
         assert_eq!(cl2.from_hash, mc04_sha(500), "from_hash stays frozen");
         assert_eq!(cl2.to_hash, mc04_sha(503));
         let listing2 = storage
@@ -966,14 +928,12 @@ mod tests {
             ceres::code_edit::{
                 model::{
                     CLRefUpdateAcceptor, CLRefUpdateVisitor, Checker, CodeEditService,
-                    ConversationMessageFormater, DefualtDirector,
+                    DefualtDirector,
                 },
                 on_edit::OneditCodeEdit,
             },
         };
 
-        struct DummyFormater;
-        impl ConversationMessageFormater for DummyFormater {}
         struct FailingVisitor;
         impl CLRefUpdateVisitor for FailingVisitor {
             async fn visit(
@@ -1019,7 +979,6 @@ mod tests {
             "/",
             "main",
             &mc04_sha(900),
-            DummyFormater,
             FailingVisitor,
             FailingAcceptor,
             DummyChecker,
@@ -1109,13 +1068,7 @@ mod tests {
         // Advance existing CL to commit 902 -> refs/cl/<link> must advance atomically.
         mc04_seed(&storage, vec![mc04_commit_row(902, &[901])]).await;
         onpush
-            .update_existing_cl(
-                pushed_cl.clone(),
-                &storage,
-                &mc04_sha(900),
-                &mc04_sha(902),
-                "tester",
-            )
+            .update_existing_cl(pushed_cl.clone(), &storage, &mc04_sha(902))
             .await
             .expect("onpush update_existing_cl succeeds");
         let advanced_ref = storage
