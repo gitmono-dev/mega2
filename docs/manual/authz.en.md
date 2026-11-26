@@ -1,0 +1,191 @@
+English · [中文](authz.md)
+
+# Authentication and Authorization
+
+This document is for operators and platform owners. It describes the boundary **the website handles authentication, mega2 handles authorization** and how to operate it. For development contract details see [`../refactoring/website-auth.md`](../refactoring/website-auth.md) and [`../refactoring/contract.md`](../refactoring/contract.md); for Kill Switch script implementation details see [`../refactoring/integration.md`](../refactoring/integration.md).
+
+Terminology: **authentication** = website Better Auth sessions plus Mono access token / Bot / SSH public-key identities; **authorization** = mega2's three-state Cedar decision (`off` / `shadow` / `enforce`) on the HTTP guard and Git push.
+
+In this document, **website** is the role name of the authentication service; the Compose service name `website-next`, the isolated account database name `website`, and the `MEGA_OAUTH__WEBSITE_*` config keys are kept as in the current implementation.
+
+---
+
+## Authentication path
+
+Browser identity trusts **only** website Better Auth. mega2 **does not issue** session cookies and does **not** read the website's user/session tables directly. Consistent with [`../refactoring/website-auth.md`](../refactoring/website-auth.md) §1:
+
+```text
+Browser
+  │ Cookie: better-auth.session_token
+  │     or  __Secure-better-auth.session_token
+  ▼
+mega2 HTTP (/api/v1/*)
+  │ SessionUser extractor → WebsiteSessionStore::load_user
+  │ GET {oauth.website_api_base_url}/api/auth/get-session
+  ▼
+map to LoginUser → inject into request
+```
+
+Every failure returns HTTP 401 (`Login first`); falling back to a hard-coded admin stub is forbidden. Production paths must not bypass get-session, restore a dual backend, or issue JWTs in mega2 to impersonate a session.
+
+Cookie / CORS notes (consistent with website-auth.md §1): by default, `better-auth.session_token` and `__Secure-better-auth.session_token` are tried in priority order; the full `name=value` must be forwarded; `oauth.allowed_cors_origins` must include the frontend origin and allow credentials; logs must not print full cookies or tokens.
+
+Dual-track authentication (consistent with website-auth.md §3):
+
+| Channel | Mechanism | Status |
+|---|---|---|
+| `/api/v1` browser | Cookie → get-session → `SessionUser` | Implemented |
+| API Bearer | Mono `access_token` → `AccessTokenUser` | Kept |
+| Bot | `bot_` Bearer → `BotIdentity` | Kept (see Bot transition semantics below) |
+| Git HTTP / LFS | Bearer or Basic password = token | Kept |
+| SSH | Public key → `ssh_keys.username` | Kept |
+
+Field mapping (website-auth.md §2): website `name` → mega2 `LoginUser.username` (Cedar principal / Git actor); `id` → `website_user_id`; `role` is **not** carried into the struct — admin rights are decided by mega2 ACL / Cedar.
+
+---
+
+## Permission model
+
+The source of truth for authorization is the in-repository `/.mega_cedar.json` entities plus the `mega_policies.cedar` policies, consumed through the three states of `[cedar].enforcement` (see [`../refactoring/contract.md`](../refactoring/contract.md)).
+
+- **Resource normalization (ADR-UN-05):** on a single-monorepo instance, the Cedar resource of any valid request path is **normalized** to the root repository `Repository::"/"`; the root ACL governs all paths. Path-level ACLs are not implemented (deferred).
+- **Group hierarchy:** admin → `matainer` → reader. `matainer` is the existing historical spelling (cleanup deferred, DEFER-UN-06); policies and fixtures are evaluated against that literal.
+- **Single admin source (UN-04):** under enforce, admin capability comes **only** from the entity store `UserGroup::"admin"` (seeded from config `monorepo.admin`). The policy file must not hard-code per-person admin exceptions.
+- **`pushRepo`:** maintainer / admin only; reader / anonymous cannot push to a public repository.
+- **Merge surface:** merge / merge-no-auth / merge queue are subject to the guard and principal decision under enforce; a CL that changes `/.mega_cedar.json` can be merged **only by admin** (UN-19).
+- **Anonymous principal:** the anonymous fallback is the reserved `User::"__anonymous__"`; it must not be claimed in ACL/config.
+
+After syncing with contract.md, the development source of truth is that file's sections; this manual gives only an operator-readable summary.
+
+---
+
+## Operating enforcement
+
+### Three states and rollout order
+
+Config key: `[cedar].enforcement` = `off` | `shadow` | `enforce`, **default `off`**.
+
+| State | Behavior |
+|---|---|
+| `off` | Does not build or consume authorization data; apart from the announced trunk-deletion safety fix, external behavior is the same as before the upgrade |
+| `shadow` | Builds the store on first use, evaluates for real, logs would-deny, **does not change what is allowed** |
+| `enforce` | Builds the store on first use, actually denies (HTTP 403 / protocol error) |
+
+**Mandatory order:** ACL trusted-baseline audit passes → start `shadow` and pass the quantified release gate → only then `enforce`. Shadow must not be skipped. Rollback = set back to `off` and restart the process (downgrade in seconds); the trunk-deletion refusal is **not** reverted by the downgrade.
+
+### Supported topologies
+
+- **Supported:** `service multi`; a plain single-process `service http`.
+- **Not supported:** a standalone `service ssh` refuses to start at the command layer when `enforcement != off` (move to multi, or keep the ssh side at `off`).
+- The multiple URLs probed by the Kill Switch may only be multiple entry points of the **same process**, sharing the same log directory.
+
+### enforce prerequisites
+
+Before enabling `enforce` in production, all of the following must hold:
+
+1. All of the following task cards are released: UN-11, UN-02, UN-03, UN-13, UN-16, UN-21, UN-10, UN-18, UN-22, UN-20, UN-23, UN-08, UN-24, UN-25, UN-17, UN-09, UN-04, UN-19, UN-26, UN-27, UN-31, UN-34, UN-30, UN-43, UN-32, UN-38, UN-49, UN-51, UN-54, UN-60, UN-58, UN-57, UN-59, UN-39, UN-35, UN-40, UN-29, UN-37, UN-52, UN-55, UN-56, UN-33, UN-48, UN-41, UN-46, UN-50, UN-36, UN-53, UN-47, UN-42, UN-44, UN-45.
+2. The ACL trusted-baseline audit has passed (once, before entering shadow; see the plan's "shadow→enforce quantified release gate" section).
+3. The shadow quantified release gate is met (see below).
+
+### Snapshot propagation and ACL change protection
+
+- **Snapshot propagation (UN-16):** trunk `/.mega_cedar.json` is rebuilt when triggered by entry/exit points such as the merge funnel, import mounting, and receive-pack deletion; revoking and granting take effect immediately. receive-pack **refuses to delete** `refs/heads/main` (a safety fix, not gated by enforcement).
+- **Rebuild semantics:** **build-then-swap** under the write lock — the complete new snapshot is built first, then swapped in as a whole; if the build fails, the **old snapshot is kept** and a **dirty** flag is set. `enforce` + dirty = protected decisions **all deny** (fail-closed) until a successful rebuild clears dirty. Under `shadow`, dirty still logs would-deny / alert events without changing what is allowed.
+- **ACL change protection (UN-19):** merges that touch the ACL file can be merged only by admin; a failed decision is fail-closed under enforce (for the external 503 / queue-freeze semantics see contract.md).
+
+### Bot transition semantics (UN-27)
+
+The Cedar schema's only principal is `User`. Under `enforce`, a Bot principal evaluates to deny on protected endpoints. Bot operations on the protected CL surface must move to **user tokens** before enforce; a full Bot authorization model belongs to a later plan. During shadow, watch for Bot would-deny.
+
+### Quantified release gate (go / no-go)
+
+Consistent with the plan's "Milestone acceptance and rollback" / "shadow→enforce quantified release gate":
+
+| Item | Criterion |
+|---|---|
+| Observation window | `shadow` runs continuously on the target deployment for **≥ 7 days** (covering at least one full work week) |
+| would-deny triage frequency | Every would-deny in the window is **triaged one by one down to zero**; anything untriaged is no-go; a confirmed false positive counts as triaged once recorded in the appendix allowlist ledger |
+| Alerts | ① `event=authz_rebuild_failed` ② `event=merge_queue_authz_frozen` ③ `event=merge_authz_unavailable`; query: `rg -n 'event=…' "${MEGA_CACHE_DIR}/logs/"`; any single hit ≥ 1 triggers |
+| On-call owner | The notification channel and a named on-call owner are recorded in the appendix "Deployment registry"; shadow must not start until they are recorded |
+| go criterion | Window met + triage cleared + the enforce prerequisites above |
+
+Shadow log evidence: structured fields include `event=authz_would_deny` (and the alert event names in the table above); never put raw tokens/cookies into evidence.
+
+### Kill Switch (emergency switch back to off)
+
+Operator entry point (the same file for production and fixtures, atomically released through UN-45 since v0.2.65):
+
+```bash
+bash scripts/authz_kill_switch.sh --branch systemd|compose|file --restart -- <restart argv...>
+```
+
+- **Change command:** the command above; the branch is chosen from the deployment registry (`KILL_SWITCH_BRANCH`).
+- **Restart scope:** the argv after `--restart --` is executed **exactly once** (no second word-splitting through environment variables); usually the restart command for that process/unit.
+- **Post-rollback verification:** the script runs read-only probes against HTTP / would-deny logs / Git ls-remote / SSH and records evidence; it **does not claim recovery is green** — the final go/no-go is confirmed independently by the operator from the evidence and service health.
+- **Recovery go/no-go:** after fixing the list or the resource, reopen `shadow` for ≥ 3 days with no new untriaged would-deny before `enforce` again.
+- **Safe direction on failure:** T1 restart failure → exit 4, config stays off; T3 fsync failure after rename → exit 5, no rollback to on; T2 probe failure → exit 6; cross-channel binding failure → exit 7, zero writes.
+
+The appendix "Deployment registry" must be complete before entering shadow (incomplete = no-go). For implementation details see [`../refactoring/integration.md`](../refactoring/integration.md).
+
+---
+
+## Two-system boundary
+
+| System | Responsibility |
+|---|---|
+| website | Sign-in/sign-up, session cookie, product-surface `role=admin` |
+| mega2 | Cedar ACL, HTTP guard, Git push authorization, admin group membership |
+
+website `role=admin` and mega2 `UserGroup::"admin"` are **independent systems**. A user who needs the grant on both sides must be **written to both**; automatic sync is not implemented (DEP-02 / DEFER-UN-03). Recommended operating procedure: when changing admins, update config `monorepo.admin` / ACL first, then sync the website admin role (or the reverse), and verify both sides within the change window; see the DEP-02 pointer and the "Converging the admin source of truth" section of contract.md.
+
+---
+
+## Current identity key
+
+The current identity key is the website **display name** `name` → mega2 `username` (not a stable unique ID). Display-name collisions can conflate actors / Cedar principals; uniqueness is carried by operational constraints on the website side (website-auth.md §2).
+
+Migrating the identity key to the website's unique `username` has been **handed off** per the handoff to `plan-long.md` PT-12 (DEP-04 outgoing, actual handoff date **2026-08-17**; ADR-UN-04 Withdrawn; for the binding constraints on the receiving plan see DEFER-UN-04). Authorization work in this plan continues on the current `name` key; GAP-05 closes according to the PT-12 receiving plan.
+
+---
+
+## Appendix: Deployment registry
+
+Fill in each item before entering shadow (parameterized environment variables; incomplete = no-go). Fields match step 0 of the plan's Kill Switch runbook:
+
+| Field | Description |
+|---|---|
+| `KILL_SWITCH_UNIT` or `KILL_SWITCH_COMPOSE` + `KILL_SWITCH_SERVICE` | systemd unit, or compose file and service name |
+| `KILL_SWITCH_ENV_FILE` | EnvironmentFile path (systemd branch) |
+| `KILL_SWITCH_CONFIG` | Path of the config.toml actually loaded (file branch) |
+| `KILL_SWITCH_BIN` | Released `mega2` binary (fsync / provenance) |
+| `MEGA_PROFILE` | Effective profile |
+| `KILL_SWITCH_URLS` | List of probe URLs (space-separated; must be the same process) |
+| `KILL_SWITCH_LOG_DIR` | Log directory (usually `MEGA_CACHE_DIR`) |
+| `KILL_SWITCH_EXPECT_CODE` | Baseline status code of the unauthenticated probe endpoint under off |
+| `KILL_SWITCH_RESTRICTED_DIR` | Root directory for the restricted ledger / evidence |
+| `KILL_SWITCH_GIT_REMOTE` / `KILL_SWITCH_GIT_ASKPASS` | Git HTTP read-only probe |
+| `KILL_SWITCH_SSH_HOST` / `PORT` / `USER` / `KEY` / `KNOWN_HOSTS` | SSH read-only probe and pinned host key |
+| `KILL_SWITCH_DEPLOY_HTTP` / `GIT` / `SSH` | Canonical endpoint binding for the three channels |
+| Notification channel / named on-call owner | Contacts for shadow alerts and Kill Switch escalation |
+| Expected ACL baseline digest, etc. | Fields on the independent trusted medium for the baseline audit |
+
+Topology boundary: multiple URLs are only multiple entry points of the same process, sharing the same `KILL_SWITCH_LOG_DIR`.
+
+---
+
+## Appendix: would-deny allowlist ledger
+
+Record only confirmed false positives, after approval by the security owner; validity ≤ 90 days, then re-review or remove.
+
+| Entry (principal / action / resource) | Reason | Approver | Recorded on | Validity |
+|---|---|---|---|---|
+
+---
+
+## Related documents
+
+- [`../refactoring/website-auth.md`](../refactoring/website-auth.md) — authentication contract
+- [`../refactoring/contract.md`](../refactoring/contract.md) — development contract for authorization / policy / admin / Kill Switch
+- [`../refactoring/integration.md`](../refactoring/integration.md) — Kill Switch script and integration coverage
+- [`../plan/plan-20260812.md`](../plan/plan-20260812.md) — dated plan for this capability (authoritative rules for the quantified release gate and runbook)
+- [`monorepo-init.md`](./monorepo-init.md) — monorepo initialization (including `admin` seeding)

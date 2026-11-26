@@ -30,17 +30,17 @@ Other capabilities—including LFS, OCI, build artifacts, Vault, notifications, 
 | Task | Guide |
 |---|---|
 | Find config sources, SecretRef, hot reload, and validation behavior | [Configuration Reference](configuration.md); full settings are in [`../config/config.toml`](../config/config.toml) |
-| Deploy or harden a trunk / storage-only service | [Deployment Guide](deployment.md); operating rules are in the [trunk deployment manual](deploy-trunk.md) (Chinese) |
-| Configure authorization or initialize the Monorepo directory layout | [Authentication and authorization manual](manual/authz.md) (Chinese) · [Architecture](architecture.md) · [Initialization Manual](manual/monorepo-init.md) |
+| Deploy or harden a trunk / storage-only service | [Deployment Guide](deployment.md); operating rules are in the [trunk deployment manual](deploy-trunk.en.md) |
+| Configure authorization or initialize the Monorepo directory layout | [Authentication and authorization manual](manual/authz.en.md) · [Architecture](architecture.md) · [Initialization Manual](manual/monorepo-init.md) |
 
 ## Development and contributions
 
 | Task | Guide |
 |---|---|
-| Build locally, run tests, and start integration-test services | [Local development and testing](development.md) (Chinese) · [Contributing Guide](contributing.md) |
+| Build locally, run tests, and start integration-test services | [Local development and testing](development.en.md) · [Contributing Guide](contributing.md) |
 | Understand module boundaries, storage, and the write path | [Architecture](architecture.md) |
 | Prepare a change, run the required checks, or add a module | [Contributing Guide](contributing.md); repository conventions are in [`../AGENTS.md`](../AGENTS.md) |
-| Look up how error types map to HTTP status codes | [Error model](errors.md) (Chinese) · [Architecture](architecture.md) |
+| Look up how error types map to HTTP status codes | [Error model](errors.en.md) · [Architecture](architecture.md) |
 
 ## Subsystem references and project records
 

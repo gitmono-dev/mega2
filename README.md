@@ -74,7 +74,7 @@ docker compose -f linux-mega2-compose.yml up -d --wait
 
 gitmega.ai serves this repository's root [`macos-orbstack-mega2-compose.yml`](macos-orbstack-mega2-compose.yml) and [`linux-mega2-compose.yml`](linux-mega2-compose.yml); in a checkout of this repository, skip the download and run `docker compose` directly.
 
-HTTP: `http://127.0.0.1:9000/`. This is a local-only anonymous setup (`push_auth=none`, bound to `127.0.0.1`); for token-based or shared deployments see the [Deployment Guide](docs/deployment.md) and [`docs/deploy-trunk.md`](docs/deploy-trunk.md) (Chinese). Start and push with the [Quick Start](docs/quick-start.md), then see [Usage Recipes](docs/recipes.md) for repository migration, LFS, OCI, and build-artifact examples.
+HTTP: `http://127.0.0.1:9000/`. This is a local-only anonymous setup (`push_auth=none`, bound to `127.0.0.1`); for token-based or shared deployments see the [Deployment Guide](docs/deployment.md) and [`docs/deploy-trunk.en.md`](docs/deploy-trunk.en.md). Start and push with the [Quick Start](docs/quick-start.md), then see [Usage Recipes](docs/recipes.md) for repository migration, LFS, OCI, and build-artifact examples.
 
 For local development and tests, see the [Contributing Guide](docs/contributing.md).
 

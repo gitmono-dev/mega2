@@ -343,5 +343,5 @@ docker compose -f $COMPOSE -f mega2-compose.persist.yml up -d --wait
 
 - 日常使用（clone / push / API / tag / LFS）：[`user-guide.zh.md`](./user-guide.zh.md)
 - 配置键、Profile、SecretRef、热加载：[`configuration.zh.md`](./configuration.zh.md)；带注释的样例见 `config/config.toml`
-- 部署与运维（token 管理、形态不变式、OCI、Agent Capture）：[`deployment.zh.md`](./deployment.zh.md)、[`deploy-trunk.md`](./deploy-trunk.md)
+- 部署与运维（token 管理、形态不变式、OCI、Traces）：[`deployment.zh.md`](./deployment.zh.md)、[`deploy-trunk.md`](./deploy-trunk.md)
 - 本地开发与测试：[`development.md`](./development.md)

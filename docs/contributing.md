@@ -36,8 +36,8 @@ replace the verification commands on a task card.
 ## 2. Development environment
 
 Environment setup, the Compose data plane, the integration-test stack, and
-troubleshooting are documented in [`development.md`](development.md)
-(Chinese); this guide does not repeat them. Use the unified entry script [`../scripts/dev-test.sh`](../scripts/dev-test.sh)
+troubleshooting are documented in [`development.en.md`](development.en.md);
+this guide does not repeat them. Use the unified entry script [`../scripts/dev-test.sh`](../scripts/dev-test.sh)
 to prepare the Compose data plane and run tests (`up-full` / `basic` / `full` /
 `gates`, etc.). Its shared logic is in
 [`../scripts/lib/mega2-it.sh`](../scripts/lib/mega2-it.sh). The test
@@ -62,7 +62,7 @@ may enable unstable options); clippy exits with 0 warnings and 0 errors, with
 no blanket `#[allow(...)]` bypasses; all tests pass — never force green with
 `#[ignore]` or deleted asserts. If `.env.test` is missing, run
 `./scripts/dev-test.sh up-full` to generate and populate the local test
-environment (details in [`development.md`](development.md) (Chinese)); do not
+environment (details in [`development.md`](development.en.md)); do not
 skip the `source`.
 
 ## 4. Code conventions (summary)
@@ -133,9 +133,9 @@ listed here:
   ([`../config/config.toml`](../config/config.toml),
   [`refactoring/config.md`](refactoring/config.md),
   [`deployment.md`](deployment.md),
-  [`deploy-trunk.md`](deploy-trunk.md) (Chinese),
+  [`deploy-trunk.md`](deploy-trunk.en.md),
   [`user-guide.md`](user-guide.md),
-  [`development.md`](development.md) (Chinese),
+  [`development.md`](development.en.md),
   [`../scripts/dev-test.sh`](../scripts/dev-test.sh),
   [`../AGENTS.md`](../AGENTS.md)) — is
   always linked, never re-printed in a new document.
@@ -144,14 +144,18 @@ listed here:
   versions in sync and give them the same structure, while writing the English
   version naturally rather than translating sentence by sentence. Add a
   language-switcher line at the top, following [`../README.md`](../README.md).
+  Older Chinese-first docs (`deploy-trunk`, `development`, `errors`,
+  `manual/authz`) are the exception: Chinese stays at `<name>.md`, because
+  plans, scripts and source comments link to that path, and English lives in
+  `<name>.en.md`.
 - Relative links in docs must resolve to files that exist in the current
   checkout; verify each one before submitting.
 
 ## 7. Adapting upstream changes
 
 Mega was the first-generation monorepo platform; Mega2 is the second-generation
-engine built for Agent workflows, with Monorepo hosting and Agent Session
-Capture as its core capabilities. Mega2 ports and refactors selected parts of
+engine built for Agent workflows, with Monorepo hosting and the Agent Traces
+archive as its core capabilities. Mega2 ports and refactors selected parts of
 the first-generation Mega project; it is not a mirror. Before adopting an
 upstream change, check that it applies to a module and behavior present in this
 checkout. Compare the actual source and
@@ -191,7 +195,7 @@ release"):
   [`deployment.md`](deployment.md) · [`architecture.md`](architecture.md)
 - [`../AGENTS.md`](../AGENTS.md) — authoritative home for gates, code
   conventions, common pitfalls, and the task-card release flow
-- [`development.md`](development.md) (Chinese) — local development and testing;
+- [`development.md`](development.en.md) — local development and testing;
   entry script: [`../scripts/dev-test.sh`](../scripts/dev-test.sh)
 - [`plan/README.md`](plan/README.md) (Chinese) — plan document rules; templates:
   [`plan/plan-template.md`](plan/plan-template.md) (Chinese) and

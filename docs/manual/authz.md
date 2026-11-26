@@ -1,3 +1,5 @@
+[English](authz.en.md) · 中文
+
 # 认证与权限管理
 
 本文面向运维与平台所有者，说明 **website 负责认证、mega2 负责授权** 的边界与运维口径。开发契约细节见 [`../refactoring/website-auth.md`](../refactoring/website-auth.md) 与 [`../refactoring/contract.md`](../refactoring/contract.md)；Kill Switch 脚本实现细节见 [`../refactoring/integration.md`](../refactoring/integration.md)。

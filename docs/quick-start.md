@@ -343,5 +343,5 @@ The repository ships two more Compose files, **both aimed at testing and develop
 
 - Day-to-day usage (clone / push / API / tags / LFS): [`user-guide.md`](./user-guide.md)
 - Config keys, Profile, SecretRef, hot reload: [`configuration.md`](./configuration.md); commented sample at `config/config.toml`
-- Deployment and operations (token management, mode invariants, OCI, Agent Capture): [`deployment.md`](./deployment.md)
+- Deployment and operations (token management, mode invariants, OCI, Traces): [`deployment.md`](./deployment.md)
 - Contribution workflow and required checks: [`contributing.md`](./contributing.md)

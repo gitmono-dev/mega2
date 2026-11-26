@@ -1,3 +1,5 @@
+[English](deploy-trunk.en.md) · 中文
+
 # Trunk / storage-only 部署
 
 本文是 `push_policy=trunk` 与 storage-only HTTP 的运维操作手册。用户可见的路径、分支、Tag 和推送规则见[使用指南](./user-guide.zh.md)；N 分流、不变式、墓碑和路径索引的设计细节见 [`refactoring/trunk-push.md`](./refactoring/trunk-push.md)。配置键以 `config/config.toml` 为准。

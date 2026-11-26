@@ -106,11 +106,14 @@ New DB Entity / Migration」）：
 - **中英双语**：英文是默认文件（如 `foo.md`），中文放在同名的 `.zh.md` 旁
   （如 `foo.zh.md`）。两版结构保持一致、内容同步；英文应符合英文技术文档的表达习惯，不逐句直译。文件顶部放语言切换行，格式参照
   [`../README.zh.md`](../README.zh.md)。
+  例外是较早的中文优先文档（`deploy-trunk`、`development`、`errors`、
+  `manual/authz`）：中文保留在 `<name>.md`（计划、脚本和源码注释都链接这个路径），
+  英文放在 `<name>.en.md`。
 - 文档中的相对链接必须指向当前 checkout 里存在的文件，提交前逐一确认。
 
 ## 7. 评估并移植上游改动
 
-Mega 是第一代 Monorepo 平台，mega2 是面向 Agent 的第二代引擎，核心方向是 Monorepo 与 Agent Session Capture。mega2 会移植并重构第一代 Mega 的部分功能，但并非上游仓库的镜像。移植前先确认
+Mega 是第一代 Monorepo 平台，mega2 是面向 Agent 的第二代引擎，核心方向是 Monorepo 与 Agent Traces 轨迹归档。mega2 会移植并重构第一代 Mega 的部分功能，但并非上游仓库的镜像。移植前先确认
 相关模块和行为在当前 checkout 中确实存在。应对照当前源码和测试评估具体改动，
 不要只按上游的文件变更清单机械复制；依赖上游专有服务或仓库结构的改动应标记为
 不适用。

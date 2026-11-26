@@ -44,7 +44,9 @@ repair frontier; it preserves each card's behavior axis and full final C/D.
   mega2 integration layer (`src/contract/vault/`). The RustyVault sources
   used to be vendored under `src/vault/`; that module was removed on 2026-08-21
   (`docs/plan/plan-20260820.md`), so import library types from `libvault::*`.
-- **Email:** `lettre` (rustls + tokio).
+- **Email:** none. mega2 no longer sends product email (removed 2026-09-19,
+  `docs/plan/plan-20260919.md` RM-01); auth mail is owned by the website. See
+  `docs/refactoring/website-mail.md`.
 - **Object storage:** inlined `src/orbit_api/` (traits/config) and `src/orbit/`
   (object_store backends). Built via `crate::orbit::factory::ObjectStorageFactory`
   from `src/jupiter/storage/object_storage.rs::build_object_storage`.
@@ -141,8 +143,7 @@ src/
 │   ├── service/
 │   ├── redis/
 │   └── tests.rs          # `pub mod tests` (cfg(test)) — shared test helpers
-├── notification/         # email notifications: dispatcher, triggers, storage
-├── email/                # Mailer trait + impls (incl. NoopMailer)
+├── notification/         # user notifications: service, triggers, console/webhook channels
 ├── contract/
 │   ├── policy/           # cedar authz: mega.cedarschema, mega_policies.cedar
 │   └── vault/            # PKI / KV / secret engine integration layer over the
@@ -195,6 +196,10 @@ concrete backend is built through `crate::jupiter::storage::object_storage::buil
   structure, carry the language switcher line at the top, and cross-link
   within the same language (zh → `.zh.md`, en → `.md`). When you change
   one language version of a guide, update the other in the same change.
+  Older Chinese-first docs (`docs/deploy-trunk.md`, `docs/development.md`,
+  `docs/errors.md`, `docs/manual/authz.md`) keep Chinese at `<name>.md`
+  because plans, scripts and source comments link to that path; their English
+  version is the `<name>.en.md` sibling. Update both together.
 - **Link, don't copy:** facts that have an authoritative home
   (`config/config.toml`, `docs/user-guide.md` for repository and push
   behavior, `docs/manual/monorepo-init.md` for initialization layout,
@@ -213,7 +218,7 @@ concrete backend is built through `crate::jupiter::storage::object_storage::buil
    use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
    ```
    Forgetting these traits produces misleading errors such as
-   `email_jobs::Entity is not an iterator`.
+   `<entity>::Entity is not an iterator`.
 2. **`VaultCore` path.** `src/contract/vault/integration/mod.rs` does **not**
    re‑export `VaultCore`. Import it directly from its submodule:
    ```rust
@@ -226,7 +231,7 @@ concrete backend is built through `crate::jupiter::storage::object_storage::buil
    things still share the name, so keep imports explicit: `crate::callisto::vault`
    is the SeaORM entity, `crate::contract::vault` is the product integration
    layer, and `libvault::*` is the library itself.
-4. **Crate‑level `dead_code` allow.** `#![allow(dead_code)]` in `main.rs`
+4. **Crate‑level `dead_code` allow.** `#![allow(dead_code)]` in `src/lib.rs`
    is intentional. If you add a new pub API item, you don't need to add
    per‑item allows; if you remove the crate‑level allow, expect ~70 warnings.
 5. **Test DB helpers.** Tests requiring a database use
@@ -263,7 +268,7 @@ concrete backend is built through `crate::jupiter::storage::object_storage::buil
 3. If a new domain storage is needed, add `<domain>_storage.rs` under
    `src/jupiter/storage/` and re‑export from `storage/mod.rs`.
 4. Cover with a `#[cfg(test)] mod tests` that uses `test_db_connection` +
-   `apply_migrations` as shown in `notification/dispatcher.rs::tests`.
+   `apply_migrations` as shown in `notification/service.rs::tests`.
 
 ## Website-next IT stack reload
 
