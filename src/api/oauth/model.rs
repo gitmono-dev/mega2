@@ -11,6 +11,7 @@ pub struct WebsiteGetSessionResponse {
 #[serde(rename_all = "camelCase")]
 pub struct WebsiteSessionJson {
     pub id: String,
+    #[serde(default)]
     pub user_id: String,
 }
 
@@ -70,7 +71,24 @@ pub struct LoginUser {
 
 #[cfg(test)]
 mod tests {
-    use super::WebsiteAuthUserJson;
+    use super::{WebsiteAuthUserJson, WebsiteGetSessionResponse};
+
+    #[test]
+    fn accepts_redacted_website_session_without_user_id() {
+        let response: WebsiteGetSessionResponse = serde_json::from_value(serde_json::json!({
+            "session": { "id": "session-1", "expiresAt": "2030-01-01T00:00:00Z" },
+            "user": { "id": "user-1", "name": "Test User", "email": "test@example.com" }
+        }))
+        .expect("redacted website session must deserialize");
+        assert_eq!(
+            response
+                .user
+                .and_then(WebsiteAuthUserJson::into_login_user)
+                .unwrap()
+                .website_user_id,
+            "user-1"
+        );
+    }
 
     #[test]
     fn rejects_banned_users() {
