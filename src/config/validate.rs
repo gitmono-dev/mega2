@@ -8,10 +8,15 @@ use toml::Value;
 use url::Url;
 
 use super::{
-    ArtifactGcConfig, BlameConfig, BuckConfig, CedarConfig, Config, DbConfig, GitConfig,
+    ArtifactGcConfig, BlameConfig, BuckConfig, CI_CHECKS_MIN_HMAC_SECRET_BYTES,
+    CI_CHECKS_MIN_NONCE_RETENTION_SECS, CedarConfig, CiChecksConfig, Config, DbConfig, GitConfig,
     GithubSyncConfig, LFSConfig, LogConfig, MonoConfig, MonoObjectFormat, Mst2Config,
-    NotificationConfig, OAuthConfig, PackConfig, PushAuth, PushPolicy, RedisConfig, TracesConfig,
-    VAULT_AUDIT_SINKS, VaultConfig, normalize_token_path,
+    NotificationConfig, OAuthConfig, PackConfig, ParsedCidr, PushAuth, PushPolicy, RedisConfig,
+    TracesConfig, VAULT_AUDIT_SINKS, VaultConfig, WEBHOOK_DELIVERY_LEASE_MARGIN_SECS,
+    WEBHOOK_DELIVERY_MAX_MAX_IN_FLIGHT, WEBHOOK_DELIVERY_MAX_REDRIVE_AGE_SECS,
+    WEBHOOK_DELIVERY_MAX_TOTAL_DEADLINE_SECS, WEBHOOK_DELIVERY_MIN_MAX_IN_FLIGHT,
+    WEBHOOK_DELIVERY_MIN_REDRIVE_AGE_SECS, WEBHOOK_DELIVERY_MIN_TOTAL_DEADLINE_SECS,
+    WebhookDeliveryConfig, normalize_token_path,
     secret::{SecretRef, SecretResolver, is_secret_ref_value},
 };
 use crate::{
@@ -146,9 +151,96 @@ impl Config {
         validate_storage_events_config(self)?;
         validate_github_sync_config(self)?;
         validate_traces_config(&self.traces)?;
+        validate_ci_checks_config(&self.ci_checks)?;
+        validate_webhook_delivery_config(&self.webhook_delivery)?;
 
         Ok(())
     }
+}
+
+fn validate_webhook_delivery_config(config: &WebhookDeliveryConfig) -> Result<(), MegaError> {
+    if !(WEBHOOK_DELIVERY_MIN_REDRIVE_AGE_SECS..=WEBHOOK_DELIVERY_MAX_REDRIVE_AGE_SECS)
+        .contains(&config.max_redrive_age_secs)
+    {
+        return Err(MegaError::Other(format!(
+            "webhook_delivery.max_redrive_age_secs must be in [{}, {}] seconds, got {}",
+            WEBHOOK_DELIVERY_MIN_REDRIVE_AGE_SECS,
+            WEBHOOK_DELIVERY_MAX_REDRIVE_AGE_SECS,
+            config.max_redrive_age_secs
+        )));
+    }
+    if !(WEBHOOK_DELIVERY_MIN_TOTAL_DEADLINE_SECS..=WEBHOOK_DELIVERY_MAX_TOTAL_DEADLINE_SECS)
+        .contains(&config.total_deadline_secs)
+    {
+        return Err(MegaError::Other(format!(
+            "webhook_delivery.total_deadline_secs must be in [{}, {}] seconds, got {}",
+            WEBHOOK_DELIVERY_MIN_TOTAL_DEADLINE_SECS,
+            WEBHOOK_DELIVERY_MAX_TOTAL_DEADLINE_SECS,
+            config.total_deadline_secs
+        )));
+    }
+    let min_lease_secs = config
+        .total_deadline_secs
+        .saturating_add(WEBHOOK_DELIVERY_LEASE_MARGIN_SECS);
+    if config.outbox_lease_secs < min_lease_secs {
+        return Err(MegaError::Other(format!(
+            "webhook_delivery.outbox_lease_secs ({}) must be >= total_deadline_secs + {} ({})",
+            config.outbox_lease_secs, WEBHOOK_DELIVERY_LEASE_MARGIN_SECS, min_lease_secs
+        )));
+    }
+    if !(WEBHOOK_DELIVERY_MIN_MAX_IN_FLIGHT..=WEBHOOK_DELIVERY_MAX_MAX_IN_FLIGHT)
+        .contains(&config.max_in_flight)
+    {
+        return Err(MegaError::Other(format!(
+            "webhook_delivery.max_in_flight must be in [{}, {}], got {}",
+            WEBHOOK_DELIVERY_MIN_MAX_IN_FLIGHT,
+            WEBHOOK_DELIVERY_MAX_MAX_IN_FLIGHT,
+            config.max_in_flight
+        )));
+    }
+    for raw_cidr in &config.allowed_private_cidrs {
+        let parsed = ParsedCidr::parse(raw_cidr)?;
+        if parsed.is_wildcard() {
+            return Err(MegaError::Other(format!(
+                "webhook_delivery.allowed_private_cidrs must not contain wildcard CIDR '{raw_cidr}'"
+            )));
+        }
+        if parsed.overlaps_link_local_metadata() {
+            return Err(MegaError::Other(format!(
+                "webhook_delivery.allowed_private_cidrs must not overlap cloud metadata range 169.254.0.0/16: '{raw_cidr}'"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_ci_checks_config(config: &CiChecksConfig) -> Result<(), MegaError> {
+    if config.nonce_retention_secs < CI_CHECKS_MIN_NONCE_RETENTION_SECS {
+        return Err(MegaError::Other(format!(
+            "ci_checks.nonce_retention_secs must be >= {} seconds (7 days), got {}",
+            CI_CHECKS_MIN_NONCE_RETENTION_SECS, config.nonce_retention_secs
+        )));
+    }
+    if config.max_skew_secs == 0 {
+        return Err(MegaError::Other(
+            "ci_checks.max_skew_secs must be >= 1 second".to_string(),
+        ));
+    }
+    if config.enabled {
+        let Some(secret) = config.hmac_secret.as_ref() else {
+            return Err(MegaError::Other(
+                "ci_checks.hmac_secret is required when ci_checks.enabled is true".to_string(),
+            ));
+        };
+        let raw = secret.expose_secret();
+        if raw.trim().is_empty() || raw.len() < CI_CHECKS_MIN_HMAC_SECRET_BYTES {
+            return Err(MegaError::Other(format!(
+                "ci_checks.hmac_secret must be at least {} bytes when ci_checks.enabled is true",
+                CI_CHECKS_MIN_HMAC_SECRET_BYTES
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn validate_traces_config(config: &TracesConfig) -> Result<(), MegaError> {
@@ -1985,6 +2077,7 @@ fn is_sensitive_source_field_path(field_path: &str) -> bool {
             | "object_storage.s3.endpoint_url"
             | "object_storage.s3.public_endpoint_url"
             | "notification.webhook.token_ref"
+            | "ci_checks.hmac_secret"
     )
 }
 
@@ -2159,6 +2252,8 @@ pub(crate) fn known_fields(path: &str) -> Option<&'static [&'static str]> {
             "github_sync",
             "cedar",
             "traces",
+            "ci_checks",
+            "webhook_delivery",
         ]),
         "log" => Some(&["level", "print_std", "with_ansi"]),
         "database" => Some(&[
@@ -2306,6 +2401,21 @@ pub(crate) fn known_fields(path: &str) -> Option<&'static [&'static str]> {
         ]),
         "github_sync.bindings" => Some(&["id", "path", "remote"]),
         "cedar" => Some(&["enforcement"]),
+        "ci_checks" => Some(&[
+            "enabled",
+            "hmac_secret",
+            "max_skew_secs",
+            "nonce_retention_secs",
+        ]),
+        "webhook_delivery" => Some(&[
+            "allow_http",
+            "allow_loopback",
+            "allowed_private_cidrs",
+            "total_deadline_secs",
+            "outbox_lease_secs",
+            "max_in_flight",
+            "max_redrive_age_secs",
+        ]),
         _ => None,
     }
 }
@@ -4147,6 +4257,218 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("build"), "{message}");
         assert!(message.contains("orion_server"), "{message}");
+    }
+
+    #[test]
+    fn ci_checks_config_defaults_bounds_and_secret_validation_fail_closed() {
+        let mut config = valid_config();
+        assert!(!config.ci_checks.enabled);
+        assert!(config.ci_checks.hmac_secret.is_none());
+        assert_eq!(config.ci_checks.max_skew_secs, 300);
+        assert_eq!(config.ci_checks.nonce_retention_secs, 604_800);
+        config.validate().expect("default disabled ci_checks valid");
+
+        // Receiver replay retention lower bound (< 7d) rejected even when disabled.
+        config.ci_checks.nonce_retention_secs = 604_799;
+        let err = config
+            .validate()
+            .expect_err("nonce_retention_secs < 604800 must fail closed");
+        assert!(err.to_string().contains("nonce_retention_secs"), "{err}");
+        config.ci_checks.nonce_retention_secs = 604_800;
+
+        // Zero skew rejected.
+        config.ci_checks.max_skew_secs = 0;
+        let err = config
+            .validate()
+            .expect_err("max_skew_secs == 0 must fail closed");
+        assert!(err.to_string().contains("max_skew_secs"), "{err}");
+        config.ci_checks.max_skew_secs = 300;
+
+        // Enabled without secret rejected.
+        config.ci_checks.enabled = true;
+        let err = config
+            .validate()
+            .expect_err("enabled ci_checks without hmac_secret must fail closed");
+        assert!(err.to_string().contains("ci_checks.hmac_secret"), "{err}");
+
+        // Enabled with < 32 byte secret rejected without leaking secret value.
+        let short_secret = "too-short-ci-secret-31-bytes-xx";
+        assert_eq!(short_secret.len(), 31);
+        config.ci_checks.hmac_secret = Some(crate::config::secret::SecretString::new(short_secret));
+        let err = config
+            .validate()
+            .expect_err("31-byte hmac_secret must fail closed");
+        let msg = err.to_string();
+        assert!(msg.contains("at least 32 bytes"), "{msg}");
+        assert!(
+            !msg.contains(short_secret),
+            "validation error must never leak hmac_secret: {msg}"
+        );
+
+        // Enabled with 32-byte secret passes.
+        config.ci_checks.hmac_secret = Some(crate::config::secret::SecretString::new(
+            "0123456789abcdef0123456789abcdef",
+        ));
+        config
+            .validate()
+            .expect("enabled ci_checks with 32-byte secret must pass");
+
+        // Known fields & sensitive path registration.
+        assert!(known_fields("").unwrap().contains(&"ci_checks"));
+        assert_eq!(
+            known_fields("ci_checks").unwrap(),
+            &[
+                "enabled",
+                "hmac_secret",
+                "max_skew_secs",
+                "nonce_retention_secs"
+            ]
+        );
+        assert!(is_sensitive_source_field_path("ci_checks.hmac_secret"));
+
+        // Unknown field under [ci_checks] rejected.
+        let unknown = toml::from_str::<Value>(
+            r#"
+            [ci_checks]
+            enabled = false
+            rogue_key = true
+            "#,
+        )
+        .unwrap();
+        let err = reject_unknown_fields(&unknown).expect_err("unknown ci_checks key must fail");
+        assert!(err.to_string().contains("ci_checks.rogue_key"), "{err}");
+    }
+
+    #[test]
+    fn webhook_delivery_config_enforces_hard_bounds_and_rejects_wildcard_and_metadata_cidrs() {
+        let mut config = valid_config();
+        assert!(!config.webhook_delivery.allow_http);
+        assert!(!config.webhook_delivery.allow_loopback);
+        assert!(config.webhook_delivery.allowed_private_cidrs.is_empty());
+        assert_eq!(config.webhook_delivery.total_deadline_secs, 60);
+        assert_eq!(config.webhook_delivery.outbox_lease_secs, 90);
+        assert_eq!(config.webhook_delivery.max_in_flight, 4);
+        assert_eq!(config.webhook_delivery.max_redrive_age_secs, 604_800);
+        config.validate().expect("default webhook_delivery valid");
+
+        // max_redrive_age_secs bounds [3600, 604800].
+        for bad in [0, 3_599, 604_801] {
+            config.webhook_delivery.max_redrive_age_secs = bad;
+            let err = config
+                .validate()
+                .expect_err("out-of-range max_redrive_age_secs must fail");
+            assert!(err.to_string().contains("max_redrive_age_secs"), "{err}");
+        }
+        config.webhook_delivery.max_redrive_age_secs = 3_600;
+        config.validate().expect("min redrive age valid");
+        config.webhook_delivery.max_redrive_age_secs = 604_800;
+
+        // total_deadline_secs bounds [5, 60].
+        for bad in [0, 4, 61] {
+            config.webhook_delivery.total_deadline_secs = bad;
+            config.webhook_delivery.outbox_lease_secs = bad + 30;
+            let err = config
+                .validate()
+                .expect_err("out-of-range total_deadline_secs must fail");
+            assert!(err.to_string().contains("total_deadline_secs"), "{err}");
+        }
+        config.webhook_delivery.total_deadline_secs = 5;
+        config.webhook_delivery.outbox_lease_secs = 35;
+        config.validate().expect("min deadline + 30 lease valid");
+
+        // outbox_lease_secs >= total_deadline_secs + 30.
+        config.webhook_delivery.total_deadline_secs = 60;
+        config.webhook_delivery.outbox_lease_secs = 89;
+        let err = config
+            .validate()
+            .expect_err("lease < deadline + 30 must fail");
+        assert!(err.to_string().contains("outbox_lease_secs"), "{err}");
+        config.webhook_delivery.outbox_lease_secs = 90;
+
+        // max_in_flight bounds [1, 16].
+        for bad in [0, 17] {
+            config.webhook_delivery.max_in_flight = bad;
+            let err = config
+                .validate()
+                .expect_err("out-of-range max_in_flight must fail");
+            assert!(err.to_string().contains("max_in_flight"), "{err}");
+        }
+        config.webhook_delivery.max_in_flight = 1;
+        config.validate().expect("max_in_flight = 1 valid");
+        config.webhook_delivery.max_in_flight = 16;
+        config.validate().expect("max_in_flight = 16 valid");
+        config.webhook_delivery.max_in_flight = 4;
+
+        // Wildcard CIDRs rejected.
+        for wildcard in ["0.0.0.0/0", "::/0"] {
+            config.webhook_delivery.allowed_private_cidrs = vec![wildcard.to_string()];
+            let err = config
+                .validate()
+                .expect_err("wildcard CIDR must be rejected");
+            assert!(err.to_string().contains("wildcard"), "{err}");
+        }
+
+        // Cloud metadata CIDRs (exact, subnet, supernet, and IPv4-mapped IPv6) rejected.
+        for metadata in [
+            "169.254.0.0/16",
+            "169.254.169.254/32",
+            "169.254.0.0/15",
+            "169.0.0.0/8",
+            "128.0.0.0/1",
+            "::ffff:169.254.0.0/112",
+            "::ffff:169.254.169.254/128",
+        ] {
+            config.webhook_delivery.allowed_private_cidrs = vec![metadata.to_string()];
+            let err = config
+                .validate()
+                .expect_err("metadata-overlapping CIDR must be rejected");
+            assert!(err.to_string().contains("169.254.0.0/16"), "{err}");
+        }
+
+        // Malformed CIDRs rejected.
+        for bad_cidr in ["not-a-cidr", "10.0.0.0/33", "fc00::/129", "10.0.0.1"] {
+            config.webhook_delivery.allowed_private_cidrs = vec![bad_cidr.to_string()];
+            assert!(
+                config.validate().is_err(),
+                "malformed CIDR '{bad_cidr}' must be rejected"
+            );
+        }
+
+        // Legitimate private/Docker CIDRs accepted.
+        config.webhook_delivery.allowed_private_cidrs = vec![
+            "10.0.0.0/8".to_string(),
+            "172.16.0.0/12".to_string(),
+            "192.168.0.0/16".to_string(),
+            "fd00::/8".to_string(),
+        ];
+        config
+            .validate()
+            .expect("legitimate private CIDRs must pass");
+
+        // Known fields & unknown key rejection.
+        assert!(known_fields("").unwrap().contains(&"webhook_delivery"));
+        assert_eq!(
+            known_fields("webhook_delivery").unwrap(),
+            &[
+                "allow_http",
+                "allow_loopback",
+                "allowed_private_cidrs",
+                "total_deadline_secs",
+                "outbox_lease_secs",
+                "max_in_flight",
+                "max_redrive_age_secs",
+            ]
+        );
+        let unknown = toml::from_str::<Value>(
+            r#"
+            [webhook_delivery]
+            bogus = 1
+            "#,
+        )
+        .unwrap();
+        let err =
+            reject_unknown_fields(&unknown).expect_err("unknown webhook_delivery key must fail");
+        assert!(err.to_string().contains("webhook_delivery.bogus"), "{err}");
     }
 
     #[test]

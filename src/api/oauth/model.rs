@@ -74,20 +74,18 @@ mod tests {
     use super::{WebsiteAuthUserJson, WebsiteGetSessionResponse};
 
     #[test]
-    fn accepts_redacted_website_session_without_user_id() {
-        let response: WebsiteGetSessionResponse = serde_json::from_value(serde_json::json!({
-            "session": { "id": "session-1", "expiresAt": "2030-01-01T00:00:00Z" },
-            "user": { "id": "user-1", "name": "Test User", "email": "test@example.com" }
-        }))
-        .expect("redacted website session must deserialize");
-        assert_eq!(
-            response
-                .user
-                .and_then(WebsiteAuthUserJson::into_login_user)
-                .unwrap()
-                .website_user_id,
-            "user-1"
-        );
+    fn deserializes_projected_megaui_session_without_user_id() {
+        let raw = r#"{"session":{"id":"sess-1","expiresAt":"2026-12-01T00:00:00.000Z"},"user":{"id":"u-1","name":"clbdev","email":"clbdev@example.test","image":null,"banned":false}}"#;
+        let parsed: WebsiteGetSessionResponse =
+            serde_json::from_str(raw).expect("projected session without session.userId must parse");
+        assert_eq!(parsed.session.expect("session").id, "sess-1");
+        let login = parsed
+            .user
+            .expect("user")
+            .into_login_user()
+            .expect("login user");
+        assert_eq!(login.username, "clbdev");
+        assert_eq!(login.website_user_id, "u-1");
     }
 
     #[test]

@@ -5,17 +5,19 @@ use std::{
 
 use git_internal::internal::object::commit::Commit;
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction, EntityTrait,
-    IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait, Set,
-    TransactionTrait,
+    ActiveEnum, ActiveModelTrait, ColumnTrait, Condition, ConnectionTrait, DatabaseTransaction,
+    EntityTrait, IntoActiveModel, PaginatorTrait, QueryFilter, QueryOrder, QuerySelect, QueryTrait,
+    Set, TransactionTrait,
     prelude::Expr,
     sea_query::{LockType, OnConflict},
 };
 
 use crate::{
     callisto::{
-        check_result, mega_cl, mega_cl_commits, mega_commit, mega_conversation, path_check_configs,
-        sea_orm_active_enums::MergeStatusEnum,
+        check_result, ci_callback_nonces, cl_webhook_outbox,
+        entity_ext::generate_id,
+        mega_cl, mega_cl_commits, mega_commit, mega_conversation, path_check_configs,
+        sea_orm_active_enums::{CheckTypeEnum, MergeStatusEnum, WebhookEventTypeEnum},
     },
     common::errors::MegaError,
     contract::api::common::Pagination,
@@ -27,6 +29,115 @@ use crate::{
         },
     },
 };
+
+#[derive(Clone, Debug)]
+pub struct CiCheckCallbackValidated {
+    pub commit_sha: String,
+    pub head_revision: i64,
+    pub task_id: String,
+    pub attempt_id: String,
+    pub ci_generation: i64,
+    pub status_upper: String,
+    pub summary: String,
+    pub details_url: Option<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct CiCheckCallbackInput {
+    pub cl_link: String,
+    pub nonce: String,
+    pub body_sha256: String,
+    pub nonce_retention_secs: u64,
+    pub now: chrono::NaiveDateTime,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CiCheckCallbackOutcome {
+    pub action: &'static str,
+    pub cl_link: String,
+    pub head_revision: i64,
+    pub ci_generation: i64,
+    pub status: String,
+}
+
+#[derive(Debug)]
+pub enum CiCheckCallbackError {
+    InvalidRequest(String),
+    NonceConflict,
+    ClNotFound,
+    ClNotOpen,
+    StaleHeadRevision,
+    StaleCommit,
+    AlreadyTerminal,
+    Internal(MegaError),
+}
+
+fn ci_nonce_advisory_lock_key(nonce: &str) -> i64 {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"mega2:ci_callback_nonce:");
+    hasher.update(nonce.as_bytes());
+    let digest = hasher.finalize();
+    i64::from_be_bytes(digest[..8].try_into().expect("sha256 >= 8 bytes"))
+}
+
+fn ci_status_rank(status: &str) -> i8 {
+    match status {
+        "PENDING" => 0,
+        "RUNNING" => 1,
+        "PASSED" | "FAILED" | "CANCELLED" => 2,
+        _ => -1,
+    }
+}
+
+/// Fail-closed CI merge gate predicate shared by merge entry prechecks and the
+/// locked B3 merge transaction (`CLB-17`).
+pub fn ci_check_satisfies_cl(
+    cl: &mega_cl::Model,
+    ci: Option<&check_result::Model>,
+) -> Result<(), String> {
+    let Some(row) = ci else {
+        return Err(format!(
+            "CL {} cannot be merged: required CI status check is missing",
+            cl.link
+        ));
+    };
+    if row.head_revision != cl.head_revision {
+        return Err(format!(
+            "CL {} cannot be merged: CI status check head_revision {} does not match CL head_revision {}",
+            cl.link, row.head_revision, cl.head_revision
+        ));
+    }
+    if row.commit_id != cl.to_hash {
+        return Err(format!(
+            "CL {} cannot be merged: CI status check commit {} does not match CL head commit {}",
+            cl.link, row.commit_id, cl.to_hash
+        ));
+    }
+    if row.status != "PASSED" {
+        return Err(format!(
+            "CL {} cannot be merged: CI status check is {} (expected PASSED)",
+            cl.link, row.status
+        ));
+    }
+    Ok(())
+}
+
+/// Format a CI merge-gate rejection for HTTP `ApiError` conversion (`409 Conflict`)
+/// while keeping the underlying domain/queue reason free of transport markers.
+pub fn format_ci_merge_gate_http_error(reason: &str) -> String {
+    if reason.contains("[code:") {
+        reason.to_owned()
+    } else {
+        format!("[code:409] {reason}")
+    }
+}
+
+/// Returns true when a merge failure reason originated from `ci_check_satisfies_cl`.
+pub fn is_ci_merge_gate_rejection(reason: &str) -> bool {
+    reason.contains("cannot be merged:") && reason.contains("CI status check")
+}
 
 #[derive(Clone)]
 pub struct ClStorage {
@@ -168,6 +279,44 @@ impl ClStorage {
     ) -> Result<Option<mega_cl::Model>, MegaError> {
         let model = mega_cl::Entity::find()
             .filter(mega_cl::Column::Link.eq(link))
+            .one(txn)
+            .await?;
+        Ok(model)
+    }
+
+    pub async fn get_cl_for_update_in_txn(
+        &self,
+        link: &str,
+        txn: &DatabaseTransaction,
+    ) -> Result<Option<mega_cl::Model>, MegaError> {
+        let model = mega_cl::Entity::find()
+            .filter(mega_cl::Column::Link.eq(link))
+            .lock_exclusive()
+            .one(txn)
+            .await?;
+        Ok(model)
+    }
+
+    pub async fn get_ci_check_result(
+        &self,
+        link: &str,
+    ) -> Result<Option<check_result::Model>, MegaError> {
+        let model = check_result::Entity::find()
+            .filter(check_result::Column::ClLink.eq(link))
+            .filter(check_result::Column::CheckTypeCode.eq(CheckTypeEnum::CiStatus))
+            .one(self.get_connection())
+            .await?;
+        Ok(model)
+    }
+
+    pub async fn get_ci_check_result_in_txn(
+        &self,
+        link: &str,
+        txn: &DatabaseTransaction,
+    ) -> Result<Option<check_result::Model>, MegaError> {
+        let model = check_result::Entity::find()
+            .filter(check_result::Column::ClLink.eq(link))
+            .filter(check_result::Column::CheckTypeCode.eq(CheckTypeEnum::CiStatus))
             .one(txn)
             .await?;
         Ok(model)
@@ -419,7 +568,11 @@ impl ClStorage {
                    SET from_hash = $1,
                        to_hash = $2,
                        updated_at = $3,
-                       revision = revision + 1
+                       revision = revision + 1,
+                       head_revision = CASE
+                           WHEN to_hash IS DISTINCT FROM $2 THEN head_revision + 1
+                           ELSE head_revision
+                       END
                  WHERE link = $4
                    AND revision = $5
                    AND status = 'open'::merge_status_enum
@@ -436,6 +589,108 @@ impl ClStorage {
             ))
             .await?;
         Ok(rows.rows_affected() == 1)
+    }
+
+    /// CLB-15: In-place invalidation of an existing `CiStatus` check row inside
+    /// the CL head-advance transaction. Preserves `ci_generation` (high-water
+    /// mark) and clears `ci_task_id`, `ci_attempt_id`, and `details_url`.
+    /// Must be called AFTER locking/updating `mega_cl` to maintain canonical
+    /// lock ordering (`mega_cl -> check_result`).
+    pub async fn invalidate_ci_check_in_txn(
+        &self,
+        cl_link: &str,
+        txn: &DatabaseTransaction,
+    ) -> Result<bool, MegaError> {
+        let Some(row) = check_result::Entity::find()
+            .filter(check_result::Column::ClLink.eq(cl_link))
+            .filter(check_result::Column::CheckTypeCode.eq(CheckTypeEnum::CiStatus))
+            .lock_exclusive()
+            .one(txn)
+            .await?
+        else {
+            return Ok(false);
+        };
+
+        let mut active = row.into_active_model();
+        active.status = Set("INVALIDATED".to_owned());
+        active.message = Set("CL head advanced; awaiting new CI check".to_owned());
+        active.ci_task_id = Set(None);
+        active.ci_attempt_id = Set(None);
+        active.details_url = Set(None);
+        active.updated_at = Set(chrono::Utc::now().naive_utc());
+        active.update(txn).await?;
+        Ok(true)
+    }
+
+    /// CLB-15: Transactionally enqueue a `cl.created` or `cl.updated` webhook
+    /// event into `cl_webhook_outbox` with an immutable `event_id` and frozen
+    /// canonical payload carrying `cl.head_revision`.
+    pub async fn enqueue_cl_webhook_outbox_in_txn(
+        &self,
+        event_type: WebhookEventTypeEnum,
+        cl: &mega_cl::Model,
+        txn: &DatabaseTransaction,
+    ) -> Result<cl_webhook_outbox::Model, MegaError> {
+        let event_type_str = event_type.to_value();
+        let event_id = format!("clwh-{}", uuid::Uuid::new_v4());
+        let now = chrono::Utc::now();
+        let now_naive = now.naive_utc();
+        let status_str = match cl.status {
+            MergeStatusEnum::Open => "open",
+            MergeStatusEnum::Draft => "draft",
+            MergeStatusEnum::Closed => "closed",
+            MergeStatusEnum::Merged => "merged",
+        };
+        let repo_name = cl
+            .path
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown");
+        let payload = serde_json::json!({
+            "mega_version": env!("CARGO_PKG_VERSION"),
+            "event": event_type_str,
+            "timestamp": now.timestamp(),
+            "cl": {
+                "id": cl.id,
+                "link": cl.link,
+                "title": cl.title,
+                "author": {
+                    "name": cl.username,
+                },
+                "status": status_str,
+                "path": cl.path,
+                "base_branch": cl.base_branch,
+                "head_commit": cl.to_hash,
+                "head_revision": cl.head_revision,
+            },
+            "repository": {
+                "path": cl.path,
+                "name": repo_name,
+            },
+        });
+        let payload_json = serde_json::to_string(&payload)?;
+        let active = cl_webhook_outbox::ActiveModel {
+            id: Set(generate_id()),
+            event_id: Set(event_id),
+            event_type: Set(event_type_str),
+            cl_link: Set(cl.link.clone()),
+            cl_path: Set(cl.path.clone()),
+            head_revision: Set(cl.head_revision),
+            payload_json: Set(payload_json),
+            state: Set("pending".to_owned()),
+            lease_owner: Set(None),
+            lease_epoch: Set(0),
+            lease_expires_at: Set(None),
+            attempt_count: Set(0),
+            next_retry_at: Set(now_naive),
+            last_error: Set(None),
+            created_at: Set(now_naive),
+            updated_at: Set(now_naive),
+        };
+        let inserted = active.insert(txn).await?;
+        Ok(inserted)
     }
 
     /// Delete a CL's commit listing inside the caller's transaction (MC-04 R2:
@@ -512,6 +767,307 @@ impl ClStorage {
             .all(self.get_connection())
             .await?;
         Ok(models)
+    }
+
+    /// Atomically serializes `nonce` verification (via transaction-scoped advisory lock BEFORE
+    /// payload parsing and business checks), locks `mega_cl FOR UPDATE -> check_result FOR UPDATE`,
+    /// enforces exact `Open` + `head_revision` + `to_hash` binding, applies the monotonic
+    /// `ci_generation` / `PENDING(0) < RUNNING(1) < TERMINAL(2)` state machine, persists the
+    /// nonce in the same transaction, and performs bounded deadlock-free expired-nonce pruning
+    /// after commit (`CLB-13`).
+    pub async fn apply_ci_check_callback<F>(
+        &self,
+        input: CiCheckCallbackInput,
+        parse_and_validate: F,
+    ) -> Result<CiCheckCallbackOutcome, CiCheckCallbackError>
+    where
+        F: FnOnce() -> Result<CiCheckCallbackValidated, String>,
+    {
+        let txn = self
+            .get_connection()
+            .begin()
+            .await
+            .map_err(|e| CiCheckCallbackError::Internal(e.into()))?;
+
+        // 1. Serialize all concurrent requests sharing the same `nonce` strictly BEFORE JSON
+        //    parsing and BEFORE acquiring `mega_cl -> check_result` row locks (canonical lock order:
+        //    `nonce_advisory -> mega_cl -> check_result`).
+        let lock_key = ci_nonce_advisory_lock_key(&input.nonce);
+        txn.execute_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DatabaseBackend::Postgres,
+            "SELECT pg_advisory_xact_lock($1)",
+            [lock_key.into()],
+        ))
+        .await
+        .map_err(|e| CiCheckCallbackError::Internal(e.into()))?;
+
+        // 2. Check nonce replay/conflict BEFORE JSON parsing so a reused nonce with a different
+        //    (even malformed) body or path ALWAYS returns `409 nonce_conflict`, including under
+        //    concurrent in-flight requests.
+        if let Some(existing_nonce) = ci_callback_nonces::Entity::find_by_id(input.nonce.clone())
+            .lock_exclusive()
+            .one(&txn)
+            .await
+            .map_err(|e| CiCheckCallbackError::Internal(e.into()))?
+        {
+            if existing_nonce.expires_at > input.now {
+                if existing_nonce.cl_link == input.cl_link
+                    && existing_nonce.body_sha256 == input.body_sha256
+                {
+                    let cur = check_result::Entity::find()
+                        .filter(check_result::Column::ClLink.eq(&input.cl_link))
+                        .filter(check_result::Column::CheckTypeCode.eq(CheckTypeEnum::CiStatus))
+                        .one(&txn)
+                        .await
+                        .map_err(|e| CiCheckCallbackError::Internal(e.into()))?;
+                    txn.commit()
+                        .await
+                        .map_err(|e| CiCheckCallbackError::Internal(e.into()))?;
+                    let (hr, gen_val, st) = match cur {
+                        Some(r) => (r.head_revision, r.ci_generation, r.status),
+                        None => (0, 0, "PENDING".to_owned()),
+                    };
+                    return Ok(CiCheckCallbackOutcome {
+                        action: "replayed",
+                        cl_link: input.cl_link,
+                        head_revision: hr,
+                        ci_generation: gen_val,
+                        status: st,
+                    });
+                }
+                let _ = txn.rollback().await;
+                return Err(CiCheckCallbackError::NonceConflict);
+            }
+            // Expired nonce record for this exact PK: remove so this slot can be reclaimed cleanly.
+            ci_callback_nonces::Entity::delete_by_id(input.nonce.clone())
+                .exec(&txn)
+                .await
+                .map_err(|e| CiCheckCallbackError::Internal(e.into()))?;
+        }
+
+        // 3. Parse and validate JSON payload now that nonce uniqueness is established.
+        let payload = match parse_and_validate() {
+            Ok(p) => p,
+            Err(msg) => {
+                let _ = txn.rollback().await;
+                return Err(CiCheckCallbackError::InvalidRequest(msg));
+            }
+        };
+
+        // 4. Lock `mega_cl` FOR UPDATE and validate existence, Open state, exact head_revision,
+        //    and exact commit_sha.
+        let locked_cl = mega_cl::Entity::find()
+            .filter(mega_cl::Column::Link.eq(&input.cl_link))
+            .lock_exclusive()
+            .one(&txn)
+            .await
+            .map_err(|e| CiCheckCallbackError::Internal(e.into()))?;
+
+        let Some(cl) = locked_cl else {
+            let _ = txn.rollback().await;
+            return Err(CiCheckCallbackError::ClNotFound);
+        };
+        if cl.status != MergeStatusEnum::Open {
+            let _ = txn.rollback().await;
+            return Err(CiCheckCallbackError::ClNotOpen);
+        }
+        if payload.head_revision != cl.head_revision {
+            let _ = txn.rollback().await;
+            return Err(CiCheckCallbackError::StaleHeadRevision);
+        }
+        if payload.commit_sha != cl.to_hash {
+            let _ = txn.rollback().await;
+            return Err(CiCheckCallbackError::StaleCommit);
+        }
+
+        // 5. Lock existing `check_result(CiStatus)` row FOR UPDATE and apply monotonic state machine.
+        let existing_check = check_result::Entity::find()
+            .filter(check_result::Column::ClLink.eq(&input.cl_link))
+            .filter(check_result::Column::CheckTypeCode.eq(CheckTypeEnum::CiStatus))
+            .lock_exclusive()
+            .one(&txn)
+            .await
+            .map_err(|e| CiCheckCallbackError::Internal(e.into()))?;
+
+        let outcome = match existing_check {
+            None => {
+                let model = check_result::Model {
+                    id: generate_id(),
+                    created_at: input.now,
+                    updated_at: input.now,
+                    path: cl.path.clone(),
+                    cl_link: cl.link.clone(),
+                    commit_id: payload.commit_sha.clone(),
+                    check_type_code: CheckTypeEnum::CiStatus,
+                    status: payload.status_upper.clone(),
+                    message: payload.summary.clone(),
+                    head_revision: payload.head_revision,
+                    ci_generation: payload.ci_generation,
+                    ci_task_id: Some(payload.task_id.clone()),
+                    ci_attempt_id: Some(payload.attempt_id.clone()),
+                    details_url: payload.details_url.clone(),
+                };
+                model
+                    .into_active_model()
+                    .insert(&txn)
+                    .await
+                    .map_err(|e| CiCheckCallbackError::Internal(e.into()))?;
+                CiCheckCallbackOutcome {
+                    action: "updated",
+                    cl_link: input.cl_link.clone(),
+                    head_revision: payload.head_revision,
+                    ci_generation: payload.ci_generation,
+                    status: payload.status_upper.clone(),
+                }
+            }
+            Some(row) if payload.head_revision < row.head_revision => {
+                let _ = txn.rollback().await;
+                return Err(CiCheckCallbackError::StaleHeadRevision);
+            }
+            Some(row) if payload.head_revision > row.head_revision => {
+                // Strictly newer validated CL head_revision supersedes any older revision's
+                // check_result row unconditionally (even if the older row was not yet invalidated).
+                let mut active = row.into_active_model();
+                active.updated_at = Set(input.now);
+                active.path = Set(cl.path.clone());
+                active.commit_id = Set(payload.commit_sha.clone());
+                active.status = Set(payload.status_upper.clone());
+                active.message = Set(payload.summary.clone());
+                active.head_revision = Set(payload.head_revision);
+                active.ci_generation = Set(payload.ci_generation);
+                active.ci_task_id = Set(Some(payload.task_id.clone()));
+                active.ci_attempt_id = Set(Some(payload.attempt_id.clone()));
+                active.details_url = Set(payload.details_url.clone());
+                active
+                    .update(&txn)
+                    .await
+                    .map_err(|e| CiCheckCallbackError::Internal(e.into()))?;
+                CiCheckCallbackOutcome {
+                    action: "updated",
+                    cl_link: input.cl_link.clone(),
+                    head_revision: payload.head_revision,
+                    ci_generation: payload.ci_generation,
+                    status: payload.status_upper.clone(),
+                }
+            }
+            Some(row) => match payload.ci_generation.cmp(&row.ci_generation) {
+                std::cmp::Ordering::Less => CiCheckCallbackOutcome {
+                    action: "stale_generation",
+                    cl_link: input.cl_link.clone(),
+                    head_revision: row.head_revision,
+                    ci_generation: row.ci_generation,
+                    status: row.status,
+                },
+                std::cmp::Ordering::Greater => {
+                    let mut active = row.into_active_model();
+                    active.updated_at = Set(input.now);
+                    active.path = Set(cl.path.clone());
+                    active.commit_id = Set(payload.commit_sha.clone());
+                    active.status = Set(payload.status_upper.clone());
+                    active.message = Set(payload.summary.clone());
+                    active.head_revision = Set(payload.head_revision);
+                    active.ci_generation = Set(payload.ci_generation);
+                    active.ci_task_id = Set(Some(payload.task_id.clone()));
+                    active.ci_attempt_id = Set(Some(payload.attempt_id.clone()));
+                    active.details_url = Set(payload.details_url.clone());
+                    active
+                        .update(&txn)
+                        .await
+                        .map_err(|e| CiCheckCallbackError::Internal(e.into()))?;
+                    CiCheckCallbackOutcome {
+                        action: "updated",
+                        cl_link: input.cl_link.clone(),
+                        head_revision: payload.head_revision,
+                        ci_generation: payload.ci_generation,
+                        status: payload.status_upper.clone(),
+                    }
+                }
+                std::cmp::Ordering::Equal => {
+                    let cur_rank = ci_status_rank(&row.status);
+                    let new_rank = ci_status_rank(&payload.status_upper);
+
+                    if new_rank > cur_rank {
+                        let mut active = row.into_active_model();
+                        active.updated_at = Set(input.now);
+                        active.path = Set(cl.path.clone());
+                        active.commit_id = Set(payload.commit_sha.clone());
+                        active.status = Set(payload.status_upper.clone());
+                        active.message = Set(payload.summary.clone());
+                        active.head_revision = Set(payload.head_revision);
+                        active.ci_generation = Set(payload.ci_generation);
+                        active.ci_task_id = Set(Some(payload.task_id.clone()));
+                        active.ci_attempt_id = Set(Some(payload.attempt_id.clone()));
+                        active.details_url = Set(payload.details_url.clone());
+                        active
+                            .update(&txn)
+                            .await
+                            .map_err(|e| CiCheckCallbackError::Internal(e.into()))?;
+                        CiCheckCallbackOutcome {
+                            action: "updated",
+                            cl_link: input.cl_link.clone(),
+                            head_revision: payload.head_revision,
+                            ci_generation: payload.ci_generation,
+                            status: payload.status_upper.clone(),
+                        }
+                    } else if row.status == payload.status_upper {
+                        CiCheckCallbackOutcome {
+                            action: "unchanged",
+                            cl_link: input.cl_link.clone(),
+                            head_revision: row.head_revision,
+                            ci_generation: row.ci_generation,
+                            status: row.status,
+                        }
+                    } else if new_rank < cur_rank {
+                        CiCheckCallbackOutcome {
+                            action: "stale_status_transition",
+                            cl_link: input.cl_link.clone(),
+                            head_revision: row.head_revision,
+                            ci_generation: row.ci_generation,
+                            status: row.status,
+                        }
+                    } else {
+                        let _ = txn.rollback().await;
+                        return Err(CiCheckCallbackError::AlreadyTerminal);
+                    }
+                }
+            },
+        };
+
+        // 6. Persist replay nonce atomically under the held advisory lock.
+        let expires_at = input.now + chrono::TimeDelta::seconds(input.nonce_retention_secs as i64);
+        let nonce_active = ci_callback_nonces::ActiveModel {
+            nonce: Set(input.nonce.clone()),
+            cl_link: Set(input.cl_link.clone()),
+            body_sha256: Set(input.body_sha256.clone()),
+            expires_at: Set(expires_at),
+        };
+        nonce_active
+            .insert(&txn)
+            .await
+            .map_err(|e| CiCheckCallbackError::Internal(e.into()))?;
+
+        txn.commit()
+            .await
+            .map_err(|e| CiCheckCallbackError::Internal(e.into()))?;
+
+        // 7. Best-effort bounded expired-nonce cleanup OUTSIDE the callback transaction using
+        //    `FOR UPDATE SKIP LOCKED` so concurrent callbacks can never deadlock on pruning.
+        let _ = self
+            .get_connection()
+            .execute_raw(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DatabaseBackend::Postgres,
+                "DELETE FROM ci_callback_nonces
+                 WHERE ctid IN (
+                     SELECT ctid FROM ci_callback_nonces
+                     WHERE expires_at <= $1
+                     LIMIT 64
+                     FOR UPDATE SKIP LOCKED
+                 )",
+                [input.now.into()],
+            ))
+            .await;
+
+        Ok(outcome)
     }
 
     /// MC-04: idempotently replace a CL's commit listing inside the caller's
@@ -1312,5 +1868,169 @@ mod tests {
             "rebase after merge must miss on status=Open even with current revision"
         );
         txn.rollback().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cl_head_revision_outbox_rollback_leaves_no_outbox_or_invalidation() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let conn = test_db_connection(temp_dir.path()).await;
+        apply_migrations(&conn, true).await.expect("migrations");
+        let storage = ClStorage {
+            base: BaseStorage::new(std::sync::Arc::new(conn)),
+        };
+
+        let cl = storage
+            .new_cl_model(
+                "/project/demo",
+                "CLRBK001",
+                "rollback test",
+                "main",
+                &mc04_sha(1),
+                &mc04_sha(2),
+                "alice",
+            )
+            .await
+            .expect("create CL");
+        assert_eq!(cl.head_revision, 1);
+
+        let now = chrono::Utc::now().naive_utc();
+        check_result::Model {
+            id: generate_id(),
+            created_at: now,
+            updated_at: now,
+            path: cl.path.clone(),
+            cl_link: cl.link.clone(),
+            commit_id: cl.to_hash.clone(),
+            check_type_code: CheckTypeEnum::CiStatus,
+            status: "PASSED".to_owned(),
+            message: "green".to_owned(),
+            head_revision: 1,
+            ci_generation: 5,
+            ci_task_id: Some("tsk_old".to_owned()),
+            ci_attempt_id: Some("att_old".to_owned()),
+            details_url: Some("https://ci.example/tasks/tsk_old".to_owned()),
+        }
+        .into_active_model()
+        .insert(storage.get_connection())
+        .await
+        .expect("seed CiStatus");
+
+        // Perform head advance + CI invalidation + outbox enqueue inside a txn, then roll back.
+        let txn = storage.get_connection().begin().await.expect("begin txn");
+        storage
+            .update_cl_to_hash_in_txn(cl.clone(), &mc04_sha(3), &txn)
+            .await
+            .expect("advance hash in txn");
+        let updated = storage
+            .get_cl_in_txn(&cl.link, &txn)
+            .await
+            .expect("read in txn")
+            .expect("cl exists");
+        assert_eq!(updated.head_revision, 2);
+        assert!(
+            storage
+                .invalidate_ci_check_in_txn(&cl.link, &txn)
+                .await
+                .expect("invalidate in txn")
+        );
+        let row = storage
+            .enqueue_cl_webhook_outbox_in_txn(WebhookEventTypeEnum::ClUpdated, &updated, &txn)
+            .await
+            .expect("enqueue outbox in txn");
+        assert_eq!(row.head_revision, 2);
+        assert_eq!(row.event_type, "cl.updated");
+        assert_eq!(row.state, "pending");
+        let payload: serde_json::Value =
+            serde_json::from_str(&row.payload_json).expect("valid json");
+        assert_eq!(payload["cl"]["head_revision"], 2);
+        assert_eq!(payload["cl"]["head_commit"], mc04_sha(3));
+        assert_eq!(payload["repository"]["name"], "demo");
+        txn.rollback().await.expect("rollback txn");
+
+        // After rollback, head_revision, CiStatus, and cl_webhook_outbox must all be untouched.
+        let after_cl = storage
+            .get_cl(&cl.link)
+            .await
+            .expect("read cl")
+            .expect("cl present");
+        assert_eq!(after_cl.head_revision, 1);
+        assert_eq!(after_cl.to_hash, mc04_sha(2));
+
+        let after_ci = check_result::Entity::find()
+            .filter(check_result::Column::ClLink.eq(&cl.link))
+            .filter(check_result::Column::CheckTypeCode.eq(CheckTypeEnum::CiStatus))
+            .one(storage.get_connection())
+            .await
+            .expect("read ci")
+            .expect("ci present");
+        assert_eq!(after_ci.status, "PASSED");
+        assert_eq!(after_ci.ci_generation, 5);
+        assert_eq!(after_ci.ci_task_id.as_deref(), Some("tsk_old"));
+        assert_eq!(after_ci.ci_attempt_id.as_deref(), Some("att_old"));
+
+        let outbox_rows = cl_webhook_outbox::Entity::find()
+            .filter(cl_webhook_outbox::Column::ClLink.eq(&cl.link))
+            .all(storage.get_connection())
+            .await
+            .expect("read outbox");
+        assert!(
+            outbox_rows.is_empty(),
+            "rolled-back transaction must leave zero cl_webhook_outbox rows"
+        );
+    }
+
+    #[tokio::test]
+    async fn cas_update_cl_hashes_preserves_head_revision_when_to_hash_unchanged() {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let conn = test_db_connection(temp_dir.path()).await;
+        apply_migrations(&conn, true).await.expect("migrations");
+        let storage = ClStorage {
+            base: BaseStorage::new(std::sync::Arc::new(conn)),
+        };
+
+        let cl = storage
+            .new_cl_model(
+                "/project/demo",
+                "CLHREV01",
+                "head_revision unchanged to_hash test",
+                "main",
+                &mc04_sha(1),
+                &mc04_sha(2),
+                "alice",
+            )
+            .await
+            .expect("create CL");
+        assert_eq!(cl.revision, 0);
+        assert_eq!(cl.head_revision, 1);
+
+        // Updating only from_hash while keeping to_hash unchanged advances TP-07
+        // optimistic CAS `revision`, but preserves `head_revision`.
+        let txn = storage.get_connection().begin().await.expect("begin txn");
+        assert!(
+            storage
+                .cas_update_cl_hashes_in_txn(&cl, &mc04_sha(9), &cl.to_hash, &txn)
+                .await
+                .expect("cas update from_hash only")
+        );
+        txn.commit().await.expect("commit txn");
+        let after_from_only = storage.get_cl(&cl.link).await.expect("read").expect("cl");
+        assert_eq!(after_from_only.from_hash, mc04_sha(9));
+        assert_eq!(after_from_only.to_hash, mc04_sha(2));
+        assert_eq!(after_from_only.revision, 1);
+        assert_eq!(after_from_only.head_revision, 1);
+
+        // Advancing to_hash increments both `revision` and `head_revision`.
+        let txn = storage.get_connection().begin().await.expect("begin txn");
+        assert!(
+            storage
+                .cas_update_cl_hashes_in_txn(&after_from_only, &mc04_sha(9), &mc04_sha(3), &txn)
+                .await
+                .expect("cas update to_hash")
+        );
+        txn.commit().await.expect("commit txn");
+        let after_head_move = storage.get_cl(&cl.link).await.expect("read").expect("cl");
+        assert_eq!(after_head_move.to_hash, mc04_sha(3));
+        assert_eq!(after_head_move.revision, 2);
+        assert_eq!(after_head_move.head_revision, 2);
     }
 }

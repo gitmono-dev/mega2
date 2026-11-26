@@ -49,10 +49,33 @@ jobs:
         with:
           save-if: "true"
 
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest@0.9.143
+      - name: Ensure cargo-nextest
+        shell: bash
+        run: |
+          set -euo pipefail
+          required_version="0.9.143"
+          if command -v cargo-nextest >/dev/null 2>&1; then
+            installed_version="$(cargo-nextest --version | awk 'NR==1 && $1=="cargo-nextest" { print $2 }')"
+            if [[ "${installed_version}" == "${required_version}" ]]; then
+              cargo-nextest --version
+              exit 0
+            fi
+          fi
+          install_dir="${RUNNER_TEMP}/cargo-nextest-${required_version}/bin"
+          archive="${RUNNER_TEMP}/cargo-nextest-${required_version}.tar.gz"
+          trap 'rm -f "${archive}"' EXIT
+          mkdir -p "${install_dir}"
+          curl --proto '=https' --tlsv1.2 --retry 5 --retry-connrefused \
+            --fail --location --silent --show-error \
+            "https://github.com/nextest-rs/nextest/releases/download/cargo-nextest-${required_version}/cargo-nextest-${required_version}-x86_64-unknown-linux-gnu.tar.gz" \
+            --output "${archive}"
+          printf '%s  %s\n' \
+            '66786b9abe23920d022a182d1416b1bbc8130dd4872a9553d76985a1708dcd1e' \
+            "${archive}" | sha256sum --check --strict
+          tar -xzf "${archive}" -C "${install_dir}" cargo-nextest
+          chmod 0755 "${install_dir}/cargo-nextest"
+          printf '%s\n' "${install_dir}" >> "${GITHUB_PATH}"
+          "${install_dir}/cargo-nextest" --version
 
       - name: Check formatting
         run: cargo +nightly fmt --all --check
@@ -71,10 +94,40 @@ jobs:
         run: |
           set -euo pipefail
           source scripts/lib/mega2-it.sh
-          mega2_it_ensure_env_test
+          export MEGA2_IT_PROJECT="mega2-ci-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          export MEGA2_IT_NETWORK="${MEGA2_IT_PROJECT}-net"
+          export MEGA2_IT_GIT_WORKDIR="/tmp/mega2-git-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          export MEGA2_IT_PG_PORT=0
+          export MEGA2_IT_REDIS_PORT=0
+          export MEGA2_IT_RUSTFS_PORT=0
+          export MEGA2_IT_RUSTFS_CONSOLE_PORT=0
+          {
+            echo "MEGA2_IT_PROJECT=${MEGA2_IT_PROJECT}"
+            echo "MEGA2_IT_NETWORK=${MEGA2_IT_NETWORK}"
+            echo "MEGA2_IT_GIT_WORKDIR=${MEGA2_IT_GIT_WORKDIR}"
+          } >> "${GITHUB_ENV}"
           mega2_it_prepare_git_workdir
-          docker compose -p mega2-it -f docker/docker-compose.test.yml --profile git \
+          docker compose -p "${MEGA2_IT_PROJECT}" -f docker/docker-compose.test.yml --profile git \
             up -d --build --wait postgres redis rustfs rustfs-init git-cli
+
+          pg_port="$(docker compose -p "${MEGA2_IT_PROJECT}" -f docker/docker-compose.test.yml port postgres 5432 | head -n 1)"
+          pg_port="${pg_port##*:}"
+          redis_port="$(docker compose -p "${MEGA2_IT_PROJECT}" -f docker/docker-compose.test.yml port redis 6379 | head -n 1)"
+          redis_port="${redis_port##*:}"
+          rustfs_port="$(docker compose -p "${MEGA2_IT_PROJECT}" -f docker/docker-compose.test.yml port rustfs 9000 | head -n 1)"
+          rustfs_port="${rustfs_port##*:}"
+          test -n "${pg_port}" && test -n "${redis_port}" && test -n "${rustfs_port}"
+
+          printf '%s\n' \
+            "export MEGA2_IT_PROJECT=${MEGA2_IT_PROJECT}" \
+            "export MEGA2_IT_GIT_WORKDIR=${MEGA2_IT_GIT_WORKDIR}" \
+            "export MEGA_DATABASE__DB_TYPE=postgres" \
+            "export MEGA_DATABASE__DB_URL=postgres://mega2:mega2_test_password@127.0.0.1:${pg_port}/mega2" \
+            "export MEGA2_IT_DB_ADMIN_URL=postgres://mega2:mega2_test_password@127.0.0.1:${pg_port}/mega2" \
+            "export MEGA_REDIS__URL=redis://127.0.0.1:${redis_port}" \
+            "export MEGA2_IT_RUSTFS_URL=http://127.0.0.1:${rustfs_port}" \
+            > .env.test
+          echo "==> isolated CI stack ${MEGA2_IT_PROJECT} ready (pg=${pg_port} redis=${redis_port} rustfs=${rustfs_port})"
 
       - name: Verify traces pg_trgm test prerequisites
         shell: bash
@@ -138,4 +191,9 @@ jobs:
 
       - name: Stop isolated test dependencies
         if: always()
-        run: docker compose -p mega2-it -f docker/docker-compose.test.yml --profile git down -v
+        shell: bash
+        run: |
+          docker compose -p "${MEGA2_IT_PROJECT:-mega2-it}" -f docker/docker-compose.test.yml --profile git down -v --remove-orphans
+          if [[ -n "${MEGA2_IT_GIT_WORKDIR:-}" && "${MEGA2_IT_GIT_WORKDIR}" == /tmp/mega2-git-* ]]; then
+            rm -rf "${MEGA2_IT_GIT_WORKDIR}"
+          fi
