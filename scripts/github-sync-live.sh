@@ -4971,6 +4971,351 @@ print(json.dumps({
 '
 }
 
+# OX-234 AC-1..AC-7 & OX-237: Single-invocation same-run two-push saga and
+# atomic 0600 sanitized live-proof.json writer. Enforces MEGA_TEST_GITHUB_LIVE=1
+# opt-in before any work (AC-1), binds exclusively to caller manifest (AC-2),
+# produces FirstPushProof (AC-3), gates second push on same-UUID OX-125 permit
+# (AC-4), builds SecondPushProof strictly from OX-382 VerifiedSecondPushReceipt
+# (AC-5), transitions to AwaitingHumanCleanup (AC-7), and atomically writes
+# mode 0600 `$OX_LIVE_RUN_DIR/live-proof.json` via same-dir temp file + fsync
+# + replace + dir fsync (AC-6). Pure mock; zero GitHub network access.
+run_two_push_saga_mock_from_stdin() {
+    require_live_opt_in
+    local out_dir="${OX_LIVE_RUN_DIR:-}"
+
+    MEGA_OUT_DIR="$out_dir" python3 -c '
+import datetime, json, os, re, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+ZERO_OID = "0" * 40
+SECRET_MARKERS = (
+    "ghp_",
+    "github_pat_",
+    "gho_",
+    "ghs_",
+    "BEGIN OPENSSH PRIVATE KEY",
+    "BEGIN PRIVATE KEY",
+    "Authorization:",
+    "Bearer ",
+)
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=two_push_saga guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+# AC-2: Single caller-supplied UUID/repo identity manifest throughout saga.
+manifest = env.get("manifest")
+if not isinstance(manifest, dict):
+    mpath = env.get("manifest_path")
+    if isinstance(mpath, str) and os.path.isfile(mpath):
+        try:
+            with open(mpath, "r", encoding="utf-8") as fh:
+                manifest = json.load(fh)
+        except Exception:
+            fail("manifest_corrupt")
+    else:
+        fail("missing_manifest")
+
+run_uuid = manifest.get("run_uuid")
+owner = manifest.get("canonical_owner")
+repo_name = manifest.get("repo_name")
+repo_id = manifest.get("repo_id")
+repo_node_id = manifest.get("repo_node_id")
+ns_kind = manifest.get("namespace_kind")
+if (
+    not isinstance(run_uuid, str) or not UUID_RE.match(run_uuid)
+    or ns_kind not in ("personal", "org")
+    or not isinstance(owner, str) or not owner
+    or repo_name != f"mega2-gs-live-{run_uuid}"
+    or type(repo_id) is not int or repo_id <= 0
+    or not isinstance(repo_node_id, str) or not repo_node_id.strip()
+):
+    fail("invalid_manifest_identity")
+
+stage_order = []
+
+# AC-3: First push yields FirstPushProof bound to manifest UUID & OID-1.
+rec1 = env.get("first_push_receipt")
+if (
+    not isinstance(rec1, dict)
+    or rec1.get("kind") != "VerifiedFirstPushReceipt"
+    or rec1.get("run_uuid") != run_uuid
+    or rec1.get("unpack") != "ok"
+    or rec1.get("ref_name") != "refs/heads/main"
+    or rec1.get("ref_status") != "ok"
+    or type(rec1.get("receive_pack_exit_code")) is not int
+    or rec1.get("receive_pack_exit_code") != 0
+):
+    fail("invalid_first_push_receipt")
+oid1 = rec1.get("oid_1")
+if not isinstance(oid1, str) or not HEX40_RE.match(oid1.lower()) or oid1.lower() == ZERO_OID:
+    fail("invalid_first_push_oid_1")
+oid1 = oid1.lower()
+stage_order.append("FirstPushVerified")
+
+first_push_proof = {
+    "kind": "FirstPushProof",
+    "run_uuid": run_uuid,
+    "canonical_owner": owner,
+    "repo_name": repo_name,
+    "repo_id": repo_id,
+    "repo_node_id": repo_node_id,
+    "oid_1": oid1,
+    "unpack": "ok",
+    "ref_name": "refs/heads/main",
+    "ref_status": "ok",
+    "receive_pack_exit_code": 0,
+}
+
+# AC-4: Second push may ONLY start after same-UUID OX-125 permit referencing OID-1.
+permit2 = env.get("incremental_permit")
+if (
+    not isinstance(permit2, dict)
+    or permit2.get("kind") != "IncrementalPushPreSendPermit"
+    or permit2.get("run_uuid") != run_uuid
+    or not isinstance(permit2.get("remote_old_oid"), str)
+    or permit2["remote_old_oid"].lower() != oid1
+    or permit2.get("have") != [oid1]
+):
+    fail("second_push_requires_same_run_ox125_permit")
+oid2 = permit2.get("candidate_oid_2")
+if not isinstance(oid2, str) or not HEX40_RE.match(oid2.lower()) or oid2.lower() in (ZERO_OID, oid1):
+    fail("invalid_incremental_permit_oid_2")
+oid2 = oid2.lower()
+stage_order.append("IncrementalPermitAcquired")
+
+# AC-5: SecondPushProof may ONLY be constructed from same-UUID OX-382 VerifiedSecondPushReceipt.
+rec2 = env.get("second_push_receipt")
+r2_repo = rec2.get("repo_identity") if isinstance(rec2, dict) else None
+if (
+    not isinstance(rec2, dict)
+    or rec2.get("kind") != "VerifiedSecondPushReceipt"
+    or rec2.get("run_uuid") != run_uuid
+    or not isinstance(r2_repo, dict)
+    or r2_repo.get("canonical_owner") != owner
+    or r2_repo.get("repo_name") != repo_name
+    or r2_repo.get("repo_id") != repo_id
+    or r2_repo.get("repo_node_id") != repo_node_id
+    or not isinstance(rec2.get("oid_1"), str) or rec2["oid_1"].lower() != oid1
+    or not isinstance(rec2.get("oid_2"), str) or rec2["oid_2"].lower() != oid2
+    or rec2.get("unpack") != "ok"
+    or rec2.get("ref_name") != "refs/heads/main"
+    or rec2.get("ref_status") != "ok"
+    or type(rec2.get("receive_pack_exit_code")) is not int
+    or rec2.get("receive_pack_exit_code") != 0
+):
+    fail("second_push_requires_ox382_receipt")
+stage_order.append("SecondPushVerified")
+
+# AC-7: Transition into AwaitingHumanCleanup after both pushes succeed.
+stage_order.append("AwaitingHumanCleanup")
+
+second_push_proof = {
+    "kind": "SecondPushProof",
+    "source_receipt_kind": "VerifiedSecondPushReceipt",
+    "run_uuid": run_uuid,
+    "canonical_owner": owner,
+    "repo_name": repo_name,
+    "repo_id": repo_id,
+    "repo_node_id": repo_node_id,
+    "oid_1": oid1,
+    "oid_2": oid2,
+    "have": [oid1],
+    "unpack": "ok",
+    "ref_name": "refs/heads/main",
+    "ref_status": "ok",
+    "receive_pack_exit_code": 0,
+}
+
+proof = {
+    "schema_version": 1,
+    "kind": "LiveTwoPushProof",
+    "run_uuid": run_uuid,
+    "namespace_kind": ns_kind,
+    "repo_identity": {
+        "canonical_owner": owner,
+        "repo_name": repo_name,
+        "repo_id": repo_id,
+        "repo_node_id": repo_node_id,
+    },
+    "state": "AwaitingHumanCleanup",
+    "stage_order": stage_order,
+    "first_push_proof": first_push_proof,
+    "second_push_proof": second_push_proof,
+    "generated_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    "runner_delete_sent": 0,
+}
+
+serialized = json.dumps(proof, sort_keys=True) + "\n"
+for marker in SECRET_MARKERS:
+    if marker in serialized:
+        fail("secret_marker_in_live_proof")
+
+# AC-6 & OX-237: If OX_LIVE_RUN_DIR is set, atomically write mode 0600 live-proof.json via same-dir temp file.
+out_dir = os.environ.get("MEGA_OUT_DIR", "")
+written_path = None
+if out_dir:
+    if not os.path.isdir(out_dir):
+        fail("live_run_dir_missing")
+    target_path = os.path.join(os.path.abspath(out_dir), "live-proof.json")
+    tmp_path = os.path.join(os.path.abspath(out_dir), f".live-proof.json.tmp.{os.getpid()}")
+    old_umask = os.umask(0o077)
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, serialized.encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, target_path)
+        fsync_dir(os.path.abspath(out_dir))
+    finally:
+        os.umask(old_umask)
+    written_path = target_path
+
+out_obj = dict(proof)
+if written_path is not None:
+    out_obj["proof_path"] = written_path
+print(json.dumps(out_obj, sort_keys=True))
+'
+}
+
+# OX-234 AC-8: Explicit-path typed live evidence verifier (`--verify-evidence <path>`).
+# Verifies schema, run_uuid match against manifest.json (explicit or sibling),
+# repo identity binding, FirstPushProof / SecondPushProof invariants, and zero
+# secret markers. Pure offline; zero network access.
+verify_live_evidence_file() {
+    local proof_path="$1"
+    local manifest_path="${MEGA_TEST_GITHUB_MANIFEST_PATH:-}"
+
+    MEGA_PROOF_PATH="$proof_path" MEGA_MANIFEST_PATH="$manifest_path" python3 -c '
+import json, os, re, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+SECRET_MARKERS = (
+    "ghp_",
+    "github_pat_",
+    "gho_",
+    "ghs_",
+    "BEGIN OPENSSH PRIVATE KEY",
+    "BEGIN PRIVATE KEY",
+    "Authorization:",
+    "Bearer ",
+)
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=verify_evidence guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+proof_path = os.environ.get("MEGA_PROOF_PATH", "")
+if not proof_path or not os.path.isfile(proof_path):
+    fail("proof_file_missing")
+
+try:
+    raw = open(proof_path, "r", encoding="utf-8").read()
+    proof = json.loads(raw)
+except Exception:
+    fail("proof_file_corrupt")
+
+for marker in SECRET_MARKERS:
+    if marker in raw:
+        fail("secret_marker_in_proof")
+
+if not isinstance(proof, dict) or proof.get("schema_version") != 1:
+    fail("invalid_proof_schema")
+
+kind = proof.get("kind")
+if kind not in ("LiveTwoPushProof", "LiveFirstPushProof"):
+    fail("invalid_proof_kind")
+
+run_uuid = proof.get("run_uuid")
+if not isinstance(run_uuid, str) or not UUID_RE.match(run_uuid):
+    fail("invalid_proof_run_uuid")
+
+manifest_path = os.environ.get("MEGA_MANIFEST_PATH", "")
+if not manifest_path:
+    sibling = os.path.join(os.path.dirname(os.path.abspath(proof_path)), "manifest.json")
+    if os.path.isfile(sibling):
+        manifest_path = sibling
+
+if not manifest_path or not os.path.isfile(manifest_path):
+    fail("manifest_missing_for_evidence_check")
+
+try:
+    manifest = json.loads(open(manifest_path, "r", encoding="utf-8").read())
+except Exception:
+    fail("manifest_corrupt")
+
+# AC-8: Reject any proof whose run_uuid or repo identity diverges from manifest.
+if manifest.get("run_uuid") != run_uuid:
+    fail("proof_manifest_uuid_mismatch")
+
+ri = proof.get("repo_identity")
+if (
+    not isinstance(ri, dict)
+    or ri.get("canonical_owner") != manifest.get("canonical_owner")
+    or ri.get("repo_name") != manifest.get("repo_name")
+    or ri.get("repo_id") != manifest.get("repo_id")
+    or ri.get("repo_node_id") != manifest.get("repo_node_id")
+):
+    fail("proof_manifest_repo_identity_mismatch")
+
+fp = proof.get("first_push_proof")
+if (
+    not isinstance(fp, dict)
+    or fp.get("kind") != "FirstPushProof"
+    or fp.get("run_uuid") != run_uuid
+    or fp.get("unpack") != "ok"
+    or fp.get("ref_status") != "ok"
+    or fp.get("receive_pack_exit_code") != 0
+):
+    fail("invalid_first_push_proof")
+
+if kind == "LiveTwoPushProof":
+    sp = proof.get("second_push_proof")
+    if (
+        not isinstance(sp, dict)
+        or sp.get("kind") != "SecondPushProof"
+        or sp.get("source_receipt_kind") != "VerifiedSecondPushReceipt"
+        or sp.get("run_uuid") != run_uuid
+        or sp.get("oid_1") != fp.get("oid_1")
+        or sp.get("oid_2") == sp.get("oid_1")
+        or sp.get("unpack") != "ok"
+        or sp.get("ref_status") != "ok"
+        or sp.get("receive_pack_exit_code") != 0
+    ):
+        fail("invalid_second_push_proof")
+
+print(json.dumps({
+    "kind": "VerifiedLiveEvidence",
+    "status": "verified",
+    "proof_kind": kind,
+    "run_uuid": run_uuid,
+    "proof_path": os.path.abspath(proof_path),
+    "manifest_path": os.path.abspath(manifest_path),
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live | --cleanup-only --run-uuid <uuid>]
@@ -4982,11 +5327,21 @@ EOF
 main() {
     local mode="--live"
     local arg_run_uuid=""
+    local arg_evidence_path=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--admit-repo-post-delete-read-permit|--verify-repo-absence|--evaluate-same-case-terminal-gate|--held-open-deadline-gate|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
+            --worker-first-push|--worker-incremental-push|--worker-two-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--admit-repo-post-delete-read-permit|--verify-repo-absence|--evaluate-same-case-terminal-gate|--held-open-deadline-gate|--two-push-saga-mock|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
                 mode="$1"
                 shift
+                ;;
+            --verify-evidence)
+                if [[ $# -lt 2 ]]; then
+                    emit_guard "args" "missing_evidence_path" "missing value for --verify-evidence"
+                    exit 64
+                fi
+                mode="--verify-evidence"
+                arg_evidence_path="$2"
+                shift 2
                 ;;
             --run-uuid)
                 if [[ $# -lt 2 ]]; then
@@ -5166,6 +5521,14 @@ main() {
     fi
     if [[ "$mode" == "--held-open-deadline-gate" ]]; then
         held_open_deadline_gate_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--two-push-saga-mock" ]]; then
+        run_two_push_saga_mock_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--verify-evidence" ]]; then
+        verify_live_evidence_file "$arg_evidence_path"
         exit 0
     fi
 

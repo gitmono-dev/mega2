@@ -20944,3 +20944,206 @@ async fn live_held_open_deadline_survives_restart_and_times_out() {
     assert_eq!(v_r2["remote_absence_inferred"], false);
     assert!(manifest_path.is_file());
 }
+
+/// `OX-234` VER-1 (AC-1..AC-8):
+/// - Missing `MEGA_TEST_GITHUB_LIVE=1` fails closed before any remote request (AC-1).
+/// - Mock two-push saga binds exclusively to caller's single UUID/repo manifest (AC-2),
+///   emits `FirstPushProof` (AC-3), gates second push on same-UUID `OX-125` permit (AC-4),
+///   constructs `SecondPushProof` strictly from `OX-382` `VerifiedSecondPushReceipt` (AC-5),
+///   transitions to `AwaitingHumanCleanup` (AC-7), and atomically writes sanitized
+///   `$OX_LIVE_RUN_DIR/live-proof.json` via same-dir temp file (AC-6).
+/// - `--verify-evidence <path>` accepts matching manifest UUID and rejects UUID mismatch (AC-8).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_two_push_single_invocation_saga_and_proof() {
+    use std::io::Write as _;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_dir = tempfile::TempDir::new().expect("run dir");
+    let run_a = "23400001-1111-4222-8333-444444444444";
+    let run_b = "23400002-1111-4222-8333-555555555555";
+    let repo_a = format!("mega2-gs-live-{run_a}");
+    let oid_1 = "2341234123412341234123412341234123412341";
+    let oid_2 = "2342234223422342234223422342234223422342";
+
+    // AC-1: Missing MEGA_TEST_GITHUB_LIVE=1 fails closed on both --worker-two-push and --two-push-saga-mock.
+    for mode in ["--worker-two-push", "--two-push-saga-mock"] {
+        let out = std::process::Command::new(&script)
+            .arg(mode)
+            .env_remove("MEGA_TEST_GITHUB_LIVE")
+            .output()
+            .expect("run without opt-in");
+        assert!(!out.status.success(), "{mode} must fail without opt-in");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("guard_stage=opt_in"), "stderr={stderr}");
+    }
+
+    let manifest_a = serde_json::json!({
+        "run_uuid": run_a,
+        "namespace_kind": "personal",
+        "canonical_owner": "Alice-Dev",
+        "repo_name": repo_a,
+        "repo_id_state": "confirmed_201",
+        "repo_id": 234001,
+        "repo_node_id": "R_kgDO_OX234",
+    });
+    let manifest_a_path = run_dir.path().join("manifest.json");
+    std::fs::write(&manifest_a_path, manifest_a.to_string()).unwrap();
+
+    let base_saga = || {
+        serde_json::json!({
+            "manifest_path": manifest_a_path.to_str().unwrap(),
+            "first_push_receipt": {
+                "kind": "VerifiedFirstPushReceipt",
+                "run_uuid": run_a,
+                "binding_id": "bind-ox234",
+                "oid_1": oid_1,
+                "transport_kind": "mock",
+                "unpack": "ok",
+                "ref_name": "refs/heads/main",
+                "ref_status": "ok",
+                "receive_pack_exit_code": 0,
+            },
+            "incremental_permit": {
+                "kind": "IncrementalPushPreSendPermit",
+                "run_uuid": run_a,
+                "binding_id": "bind-ox234",
+                "remote_old_oid": oid_1,
+                "candidate_oid_2": oid_2,
+                "outbox_row_id": 23402,
+                "outbox_status": "pending",
+                "have": [oid_1],
+            },
+            "second_push_receipt": {
+                "kind": "VerifiedSecondPushReceipt",
+                "run_uuid": run_a,
+                "binding_id": "bind-ox234",
+                "repo_identity": {
+                    "canonical_owner": "Alice-Dev",
+                    "repo_name": repo_a,
+                    "repo_id": 234001,
+                    "repo_node_id": "R_kgDO_OX234",
+                },
+                "oid_1": oid_1,
+                "oid_2": oid_2,
+                "have": [oid_1],
+                "transport_kind": "mock",
+                "unpack": "ok",
+                "ref_name": "refs/heads/main",
+                "ref_status": "ok",
+                "receive_pack_exit_code": 0,
+            },
+        })
+    };
+
+    let run_saga = |payload: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg("--two-push-saga-mock")
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("OX_LIVE_RUN_DIR", run_dir.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn saga");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // AC-4: Cross-UUID incremental permit blocks second push.
+    {
+        let mut p = base_saga();
+        p["incremental_permit"]["run_uuid"] = serde_json::json!(run_b);
+        let (ok, out, err) = run_saga(p);
+        assert!(!ok);
+        assert_eq!(out, "null");
+        assert!(err.contains("guard_reason=second_push_requires_same_run_ox125_permit"));
+    }
+
+    // AC-5: Non-OX-382 second receipt rejected.
+    {
+        let mut p = base_saga();
+        p["second_push_receipt"]["kind"] = serde_json::json!("UnverifiedReceipt");
+        let (ok, out, err) = run_saga(p);
+        assert!(!ok);
+        assert_eq!(out, "null");
+        assert!(err.contains("guard_reason=second_push_requires_ox382_receipt"));
+    }
+
+    // AC-2, AC-3, AC-4, AC-5, AC-6, AC-7: Full single-invocation two-push saga succeeds and writes live-proof.json.
+    let (ok, stdout, stderr) = run_saga(base_saga());
+    assert!(ok, "valid saga must pass: {stderr}");
+    let proof: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(proof["kind"], "LiveTwoPushProof");
+    assert_eq!(proof["run_uuid"], run_a);
+    assert_eq!(proof["state"], "AwaitingHumanCleanup");
+    assert_eq!(
+        proof["stage_order"],
+        serde_json::json!([
+            "FirstPushVerified",
+            "IncrementalPermitAcquired",
+            "SecondPushVerified",
+            "AwaitingHumanCleanup",
+        ])
+    );
+    assert_eq!(proof["first_push_proof"]["kind"], "FirstPushProof");
+    assert_eq!(proof["first_push_proof"]["oid_1"], oid_1);
+    assert_eq!(proof["second_push_proof"]["kind"], "SecondPushProof");
+    assert_eq!(
+        proof["second_push_proof"]["source_receipt_kind"],
+        "VerifiedSecondPushReceipt"
+    );
+    assert_eq!(proof["second_push_proof"]["oid_2"], oid_2);
+
+    let proof_path = run_dir.path().join("live-proof.json");
+    assert!(
+        proof_path.is_file(),
+        "AC-6: atomic live-proof.json must exist"
+    );
+
+    // AC-8: --verify-evidence passes with matching manifest and rejects UUID mismatch.
+    let ok_ver = std::process::Command::new(&script)
+        .args(["--verify-evidence", proof_path.to_str().unwrap()])
+        .output()
+        .expect("verify evidence");
+    assert!(
+        ok_ver.status.success(),
+        "matching proof must verify: {}",
+        String::from_utf8_lossy(&ok_ver.stderr)
+    );
+
+    let other_manifest_path = run_dir.path().join("other-manifest.json");
+    std::fs::write(
+        &other_manifest_path,
+        serde_json::json!({
+            "run_uuid": run_b,
+            "namespace_kind": "personal",
+            "canonical_owner": "Alice-Dev",
+            "repo_name": format!("mega2-gs-live-{run_b}"),
+            "repo_id": 234001,
+            "repo_node_id": "R_kgDO_OX234",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let bad_ver = std::process::Command::new(&script)
+        .args(["--verify-evidence", proof_path.to_str().unwrap()])
+        .env("MEGA_TEST_GITHUB_MANIFEST_PATH", &other_manifest_path)
+        .output()
+        .expect("verify mismatched evidence");
+    assert!(!bad_ver.status.success(), "AC-8: UUID mismatch must fail");
+    assert!(
+        String::from_utf8_lossy(&bad_ver.stderr)
+            .contains("guard_reason=proof_manifest_uuid_mismatch")
+    );
+}
