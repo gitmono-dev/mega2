@@ -390,9 +390,9 @@ HTTP 明文 registry（如本机 compose `http://127.0.0.1:9000`）需在客户�
 
 | 面 | 行为 |
 |---|---|
-| 写（push / upload） | `push_auth=token`：Basic/Bearer 取 token，且 `paths` 必须覆盖 `"/" + repo`；否则 `DENIED`。`push_auth=none`：写全放行（同第 3 节受控网络前提）。 |
-| 读（pull / ping） | 跟随 `git.anonymous_access`：开 → 无凭据可读；关 → 需有效 token。无效凭据恒 401（含 `GET /v2/`，保证 `docker login` 失败可呈现）。 |
-| 跨仓 mount | 目标写授权 + 源读授权。 |
+| 写（push / upload） | `push_auth=token`：静态 token 的 `paths` 必须覆盖 `"/" + repo`，否则 `DENIED`；With push_auth=token, a user token reads and writes only a repository whose first path segment equals its username（非合法单个 OCI 分量用户名 fail-closed 为 `DENIED`）。`push_auth=none`：写全放行（不检查凭据，同第 3 节受控网络前提）。 |
+| 读（pull / ping） | 跟随 `git.anonymous_access`：开 → 无凭据可读；关 → 需有效静态 token 或用户 `access_token`。无效凭据恒 401（含 `GET /v2/`，保证 `docker login` 失败可呈现）。`push_auth=token` 时用户 token 仓库读同样要求第一段等于其用户名，否则 `DENIED`；`push_auth=none` 时有效用户 token 读不按用户名缩范围。 |
+| 跨仓 mount | 目标写授权 + 源读授权：`push_auth=token` 时静态 token 源受其 `paths` 限制、用户 token 源受第一段等于用户名限制；`push_auth=none` 时读授权通过后直接成功，不检查第一段或 `paths`。 |
 
 manifest/blob `DELETE` 路由存在但恒返回 OCI `UNSUPPORTED`（405）。`_catalog` / referrers 未实现。
 

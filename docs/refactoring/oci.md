@@ -75,10 +75,10 @@ OpenAPI 无法为 catch-all 生成细粒度路径；运行时聚合说明由 DR-
 | 操作 | `anonymous_access=true` | `anonymous_access=false` | `push_auth=none` | `push_auth=token` |
 |---|---|---|---|---|
 | `GET /v2/` ping | 无凭据放行；无效凭据或查库错误仍 401 | 需有效静态 token 或用户 `access_token` | 按凭据有效性返回 200 / 401 | 按凭据有效性返回 200 / 401 |
-| 仓库读（GET/HEAD manifest/blob、tags/list） | 无凭据放行；无效凭据仍 401 | 需有效静态 token（OCR-03 前用户 token 仓库读返回 `DENIED`） | 静态 token 放行；OCR-03 前用户 token 返回 `DENIED` | 静态 token 放行；OCR-03 前用户 token 返回 `DENIED` |
-| 写（POST/PATCH/PUT/DELETE） | — | — | 全放行（不检查凭据） | 静态 token 走 `lookup_push_token` + `token_covers_repo("/" + repo)`，覆盖失败 → `DENIED`；OCR-03 前用户 token 返回 `DENIED` |
+| 仓库读（GET/HEAD manifest/blob、tags/list） | 无凭据放行；无效凭据仍 401 | 需有效静态 token 或用户 `access_token` | 有效静态 token 与用户 token 均放行（不按用户名或 `paths` 缩范围） | 静态 token 放行；用户 token 仅允许第一段等于其用户名的仓库，否则 `DENIED` |
+| 写（POST/PATCH/PUT/DELETE） | — | — | 全放行（不检查凭据） | 静态 token 走 `lookup_push_token` + `token_covers_repo("/" + repo)`，覆盖失败 → `DENIED`；用户 token 仅允许第一段等于其合法 OCI 分量用户名的仓库，否则 `DENIED` |
 
-`docker login <host> -u <任意> -p <token>`（push token 或 Mono `access_token`）即完成认证。跨仓 mount 要求**目标写授权 + 源读授权**（GC-DR-02）。
+With push_auth=token, a user token reads and writes only a repository whose first path segment equals its username（用户名必须是合法单个 OCI 分量，大小写敏感且不含 `/`；非法用户名 fail-closed 为 `DENIED`）。`docker login <host> -u <任意> -p <token>`（push token 或 Mono `access_token`）即完成认证。跨仓 mount 要求**目标写授权 + 源读授权**（GC-DR-02）：`push_auth=token` 下静态 token 的源仍检查 `paths`，用户 token 的源遵循用户 token 读规则；`push_auth=none` 下读授权通过后源即放行，不检查第一段或 `paths`。
 
 ## 错误码清单（DR-05，16 码）
 

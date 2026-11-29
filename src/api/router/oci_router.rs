@@ -24,8 +24,9 @@ use crate::{
     api::{MonoApiServiceState, api_doc::OCI_TAG},
     ceres::oci::{
         auth::{
-            authorize_repo_read, authorize_repo_write, registry_ping_allowed,
-            token_from_authorization,
+            ResolvedCredentials, authorize_repo_read, authorize_repo_write,
+            authorize_resolved_read, authorize_resolved_write, registry_ping_allowed,
+            resolve_credentials,
         },
         digest::{compute_digest, parse_digest},
         error::OciError,
@@ -36,10 +37,9 @@ use crate::{
     },
     common::oci_name::valid_repository_name,
     config::PushAuth,
-    contract::git_protocol::{lookup_push_token, token_covers_repo},
+    contract::git_protocol::token_covers_repo,
     jupiter::{
-        service::oci_service::DEFAULT_MAX_UPLOAD_CHUNK, storage::user_storage::UserStorage,
-        utils::into_obj_stream::IntoObjectStream,
+        service::oci_service::DEFAULT_MAX_UPLOAD_CHUNK, utils::into_obj_stream::IntoObjectStream,
     },
 };
 
@@ -474,21 +474,11 @@ async fn mount_blob(
         return Err(OciError::NameInvalid);
     }
 
+    let git = &state.storage.config().git;
     let user_storage = state.storage.user_storage();
-    authorize_repo_write(
-        &state.storage.config().git,
-        &user_storage,
-        request.headers(),
-        &repo,
-    )
-    .await?;
-    authorize_mount_source(
-        &state.storage.config().git,
-        &user_storage,
-        request.headers(),
-        &from,
-    )
-    .await?;
+    let resolved = resolve_credentials(git, &user_storage, request.headers()).await?;
+    authorize_resolved_write(git, &resolved, &repo)?;
+    authorize_mount_source(git, &resolved, &from)?;
 
     let digest = parse_digest(&mount)?;
     let source_ref = state
@@ -513,26 +503,29 @@ async fn mount_blob(
     completed_blob_response(&repo, digest.as_str())
 }
 
-/// Mount requires target write auth plus source pull auth (GC-DR-02). When a
-/// push token is presented, it must also cover the source repository path.
-async fn authorize_mount_source(
+/// Mount requires target write auth plus source pull auth (GC-DR-02). Under
+/// `push_auth=token`, a static push token must also cover the source path and
+/// a user token must satisfy its repository read rule; under `push_auth=none`,
+/// read authorization alone permits the mount without path or username scoping.
+fn authorize_mount_source(
     git: &crate::config::GitConfig,
-    user_storage: &UserStorage,
-    headers: &HeaderMap,
+    resolved: &ResolvedCredentials<'_>,
     source: &str,
 ) -> Result<(), OciError> {
-    authorize_repo_read(git, user_storage, headers, source).await?;
+    authorize_resolved_read(git, resolved, source)?;
     if !matches!(git.push_auth, Some(PushAuth::Token)) {
         return Ok(());
     }
-    let Some(presented) = token_from_authorization(headers) else {
-        return Ok(());
-    };
-    let token = lookup_push_token(&git.push_tokens, &presented).ok_or(OciError::Unauthorized)?;
-    if token_covers_repo(token, &format!("/{source}")) {
-        Ok(())
-    } else {
-        Err(OciError::Denied)
+    match resolved {
+        ResolvedCredentials::Static(token) => {
+            if token_covers_repo(token, &format!("/{source}")) {
+                Ok(())
+            } else {
+                Err(OciError::Denied)
+            }
+        }
+        ResolvedCredentials::User(_) | ResolvedCredentials::Missing => Ok(()),
+        ResolvedCredentials::Invalid => Err(OciError::Unauthorized),
     }
 }
 
@@ -3428,5 +3421,244 @@ mod tests {
             manifest_b.len() as u64
         );
         assert_ne!(env_a["event_id"], env_b["event_id"]);
+    }
+
+    async fn state_with_push_auth(
+        anonymous_access: bool,
+        push_auth: PushAuth,
+    ) -> (
+        tempfile::TempDir,
+        crate::jupiter::tests::TestSchemaGuard,
+        MonoApiServiceState,
+    ) {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let mut config = isolated_config(temp_dir.path().join("config"));
+        let (db_config, db_schema) = test_db_config(temp_dir.path()).await;
+        config.database = db_config;
+        config.git = GitConfig {
+            anonymous_access,
+            push_auth: Some(push_auth),
+            push_tokens: vec![PushTokenConfig {
+                name: "test".to_owned(),
+                token: "secret".to_owned(),
+                paths: Some(vec!["/team".to_owned()]),
+            }],
+            ssh_receive_pack: Some(false),
+        };
+        let mut storage = test_storage_with_config(temp_dir.path(), config).await;
+        storage.oci_service = OciService {
+            oci_storage: storage.oci_db_storage(),
+            obj_storage: mock_object_storage(),
+        };
+        (temp_dir, db_schema, state_with_storage(storage))
+    }
+
+    async fn seed_user_token(state: &MonoApiServiceState, id: i64, username: &str, token: &str) {
+        use sea_orm::{ActiveModelTrait, Set};
+
+        use crate::jupiter::storage::base_storage::StorageConnector;
+
+        crate::callisto::access_token::ActiveModel {
+            id: Set(id),
+            username: Set(username.to_owned()),
+            token: Set(token.to_owned()),
+            created_at: Set(chrono::Utc::now().naive_utc()),
+        }
+        .insert(state.storage.user_storage().get_connection())
+        .await
+        .expect("insert access_token");
+    }
+
+    async fn seed_blob_for_repo(state: &MonoApiServiceState, repo: &str, payload: &[u8]) -> String {
+        let digest = compute_digest(payload);
+        state
+            .storage
+            .oci_service
+            .put_blob(digest.hex(), Bytes::copy_from_slice(payload).into_stream())
+            .await
+            .expect("put blob");
+        state
+            .storage
+            .oci_service
+            .oci_storage
+            .put_blob_ref(repo, digest.as_str(), payload.len() as i64)
+            .await
+            .expect("put blob ref");
+        digest.as_str().to_owned()
+    }
+
+    #[tokio::test]
+    async fn user_token_scope_matrix() {
+        let alice_token = "ocr03-alice-token";
+        let upper_token = "ocr03-upper-token";
+        let slash_token = "ocr03-slash-token";
+
+        let (_token_dir, _token_schema, token_state) =
+            state_with_push_auth(false, PushAuth::Token).await;
+        seed_user_token(&token_state, 3001, "alice", alice_token).await;
+        seed_user_token(&token_state, 3002, "Alice", upper_token).await;
+        seed_user_token(&token_state, 3003, "alice/team", slash_token).await;
+
+        let alice_digest = seed_blob_for_repo(&token_state, "alice/source", b"alice-layer").await;
+        let other_digest = seed_blob_for_repo(&token_state, "other/source", b"other-layer").await;
+
+        let with_token = |builder: axum::http::request::Builder, tok: &str| {
+            builder.header(AUTHORIZATION, format!("Bearer {tok}"))
+        };
+
+        // AC1: push_auth=token, user token writes repo whose first segment == username -> succeeds.
+        let write_own = oci_routes()
+            .with_state(token_state.clone())
+            .oneshot(
+                with_token(Request::post("/alice/app/blobs/uploads/"), alice_token)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("write own");
+        assert_eq!(write_own.status(), StatusCode::ACCEPTED);
+
+        // AC2: push_auth=token, user token writes repo whose first segment != username -> DENIED.
+        let write_other = oci_routes()
+            .with_state(token_state.clone())
+            .oneshot(
+                with_token(Request::post("/other/app/blobs/uploads/"), alice_token)
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("write other");
+        assert_eq!(write_other.status(), StatusCode::FORBIDDEN);
+        let body = to_bytes(write_other.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert!(std::str::from_utf8(&body).expect("utf8").contains("DENIED"));
+
+        // Non-canonical usernames (uppercase or containing `/`) fail closed as DENIED.
+        for (tok, repo) in [(upper_token, "alice/app"), (slash_token, "alice/team/app")] {
+            let resp = oci_routes()
+                .with_state(token_state.clone())
+                .oneshot(
+                    with_token(Request::post(format!("/{repo}/blobs/uploads/")), tok)
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("invalid username write");
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            let body = to_bytes(resp.into_body(), usize::MAX).await.expect("body");
+            assert!(std::str::from_utf8(&body).expect("utf8").contains("DENIED"));
+        }
+
+        // AC3: push_auth=token, user token reads repo whose first segment == username -> succeeds.
+        let read_own = oci_routes()
+            .with_state(token_state.clone())
+            .oneshot(
+                with_token(
+                    Request::get(format!("/alice/source/blobs/{alice_digest}")),
+                    alice_token,
+                )
+                .body(Body::empty())
+                .expect("request"),
+            )
+            .await
+            .expect("read own");
+        assert_eq!(read_own.status(), StatusCode::OK);
+
+        // AC6: push_auth=token, user token reads repo whose first segment != username -> DENIED.
+        let read_other = oci_routes()
+            .with_state(token_state.clone())
+            .oneshot(
+                with_token(
+                    Request::get(format!("/other/source/blobs/{other_digest}")),
+                    alice_token,
+                )
+                .body(Body::empty())
+                .expect("request"),
+            )
+            .await
+            .expect("read other");
+        assert_eq!(read_other.status(), StatusCode::FORBIDDEN);
+        let body = to_bytes(read_other.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert!(std::str::from_utf8(&body).expect("utf8").contains("DENIED"));
+
+        // AC5: push_auth=token, user token mounts when source first segment == username -> succeeds.
+        let mount_own = oci_routes()
+            .with_state(token_state.clone())
+            .oneshot(
+                with_token(
+                    Request::post(format!(
+                        "/alice/target/blobs/uploads/?mount={alice_digest}&from=alice/source"
+                    )),
+                    alice_token,
+                )
+                .body(Body::empty())
+                .expect("request"),
+            )
+            .await
+            .expect("mount own");
+        assert_eq!(mount_own.status(), StatusCode::CREATED);
+
+        // AC7: push_auth=token, user token mounts when source first segment != username -> DENIED.
+        let mount_other = oci_routes()
+            .with_state(token_state.clone())
+            .oneshot(
+                with_token(
+                    Request::post(format!(
+                        "/alice/target/blobs/uploads/?mount={other_digest}&from=other/source"
+                    )),
+                    alice_token,
+                )
+                .body(Body::empty())
+                .expect("request"),
+            )
+            .await
+            .expect("mount other");
+        assert_eq!(mount_other.status(), StatusCode::FORBIDDEN);
+        let body = to_bytes(mount_other.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert!(std::str::from_utf8(&body).expect("utf8").contains("DENIED"));
+
+        // push_auth=none (anonymous_access=false): valid user token reads and mounts across other segments.
+        let (_none_dir, _none_schema, none_state) =
+            state_with_push_auth(false, PushAuth::None).await;
+        seed_user_token(&none_state, 3004, "alice", alice_token).await;
+        let none_other_digest =
+            seed_blob_for_repo(&none_state, "other/source", b"none-other-layer").await;
+
+        // AC4: push_auth=none, valid user token reads repo whose first segment != username -> succeeds.
+        let none_read_other = oci_routes()
+            .with_state(none_state.clone())
+            .oneshot(
+                with_token(
+                    Request::get(format!("/other/source/blobs/{none_other_digest}")),
+                    alice_token,
+                )
+                .body(Body::empty())
+                .expect("request"),
+            )
+            .await
+            .expect("none read other");
+        assert_eq!(none_read_other.status(), StatusCode::OK);
+
+        // AC8: push_auth=none, user token mounts when source first segment != username -> succeeds.
+        let none_mount_other = oci_routes()
+            .with_state(none_state.clone())
+            .oneshot(
+                with_token(
+                    Request::post(format!(
+                        "/target/app/blobs/uploads/?mount={none_other_digest}&from=other/source"
+                    )),
+                    alice_token,
+                )
+                .body(Body::empty())
+                .expect("request"),
+            )
+            .await
+            .expect("none mount other");
+        assert_eq!(none_mount_other.status(), StatusCode::CREATED);
     }
 }

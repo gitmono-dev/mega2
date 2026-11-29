@@ -3,6 +3,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 
 use crate::{
     ceres::oci::error::OciError,
+    common::oci_name::valid_repository_component,
     config::{GitConfig, PushAuth, PushTokenConfig},
     contract::git_protocol::{lookup_push_token, token_covers_repo},
     jupiter::storage::user_storage::{AuthenticatedAccessToken, UserStorage},
@@ -15,7 +16,7 @@ enum Credentials {
     Token(String),
 }
 
-enum ResolvedCredentials<'a> {
+pub(crate) enum ResolvedCredentials<'a> {
     Missing,
     Invalid,
     Static(&'a PushTokenConfig),
@@ -33,20 +34,16 @@ pub fn token_from_authorization(headers: &HeaderMap) -> Option<String> {
     }
 }
 
-/// Allows a repository read when the anonymous-read or static-token policy
-/// permits it.
+/// Allows a repository read when the anonymous-read, static-token, or
+/// user-token policy permits it.
 pub async fn authorize_repo_read(
     git: &GitConfig,
     user_storage: &UserStorage,
     headers: &HeaderMap,
-    _repo: &str,
+    repo: &str,
 ) -> Result<(), OciError> {
-    match resolve_credentials(git, user_storage, headers).await? {
-        ResolvedCredentials::Missing if git.anonymous_access => Ok(()),
-        ResolvedCredentials::Missing | ResolvedCredentials::Invalid => Err(OciError::Unauthorized),
-        ResolvedCredentials::Static(_) => Ok(()),
-        ResolvedCredentials::User(_) => Err(OciError::Denied),
-    }
+    let resolved = resolve_credentials(git, user_storage, headers).await?;
+    authorize_resolved_read(git, &resolved, repo)
 }
 
 /// Applies storage-only write policy to an OCI repository.
@@ -56,24 +53,11 @@ pub async fn authorize_repo_write(
     headers: &HeaderMap,
     repo: &str,
 ) -> Result<(), OciError> {
-    match git.push_auth {
-        Some(PushAuth::None) => Ok(()),
-        Some(PushAuth::Token) => match resolve_credentials(git, user_storage, headers).await? {
-            ResolvedCredentials::Missing | ResolvedCredentials::Invalid => {
-                Err(OciError::Unauthorized)
-            }
-            ResolvedCredentials::Static(token) => {
-                let repo_path = format!("/{repo}");
-                if token_covers_repo(token, &repo_path) {
-                    Ok(())
-                } else {
-                    Err(OciError::Denied)
-                }
-            }
-            ResolvedCredentials::User(_) => Err(OciError::Denied),
-        },
-        None => Err(OciError::Unauthorized),
+    if matches!(git.push_auth, Some(PushAuth::None)) {
+        return Ok(());
     }
+    let resolved = resolve_credentials(git, user_storage, headers).await?;
+    authorize_resolved_write(git, &resolved, repo)
 }
 
 /// Validates `/v2/` ping credentials without applying repository-level scope.
@@ -89,7 +73,65 @@ pub async fn registry_ping_allowed(
     }
 }
 
-async fn resolve_credentials<'a>(
+pub(crate) fn authorize_resolved_read(
+    git: &GitConfig,
+    resolved: &ResolvedCredentials<'_>,
+    repo: &str,
+) -> Result<(), OciError> {
+    match resolved {
+        ResolvedCredentials::Missing if git.anonymous_access => Ok(()),
+        ResolvedCredentials::Missing | ResolvedCredentials::Invalid => Err(OciError::Unauthorized),
+        ResolvedCredentials::Static(_) => Ok(()),
+        ResolvedCredentials::User(user_token) => match git.push_auth {
+            Some(PushAuth::Token) => {
+                if user_token_covers_repo(user_token.username(), repo) {
+                    Ok(())
+                } else {
+                    Err(OciError::Denied)
+                }
+            }
+            Some(PushAuth::None) => Ok(()),
+            None => Err(OciError::Unauthorized),
+        },
+    }
+}
+
+pub(crate) fn authorize_resolved_write(
+    git: &GitConfig,
+    resolved: &ResolvedCredentials<'_>,
+    repo: &str,
+) -> Result<(), OciError> {
+    match git.push_auth {
+        Some(PushAuth::None) => Ok(()),
+        Some(PushAuth::Token) => match resolved {
+            ResolvedCredentials::Missing | ResolvedCredentials::Invalid => {
+                Err(OciError::Unauthorized)
+            }
+            ResolvedCredentials::Static(token) => {
+                let repo_path = format!("/{repo}");
+                if token_covers_repo(token, &repo_path) {
+                    Ok(())
+                } else {
+                    Err(OciError::Denied)
+                }
+            }
+            ResolvedCredentials::User(user_token) => {
+                if user_token_covers_repo(user_token.username(), repo) {
+                    Ok(())
+                } else {
+                    Err(OciError::Denied)
+                }
+            }
+        },
+        None => Err(OciError::Unauthorized),
+    }
+}
+
+fn user_token_covers_repo(username: &str, repo: &str) -> bool {
+    valid_repository_component(username) && repo.split('/').next() == Some(username)
+}
+
+pub(crate) async fn resolve_credentials<'a>(
     git: &'a GitConfig,
     user_storage: &UserStorage,
     headers: &HeaderMap,
@@ -498,16 +540,18 @@ mod tests {
             "push_auth=none write must not inspect credentials or query access_token"
         );
 
-        // AC6: push_auth=token denies user token repository reads before OCR-03.
-        assert_eq!(
+        // OCR-03: push_auth=token scopes user token reads and writes to
+        // repositories whose first path segment equals the username; other
+        // segments remain DENIED.
+        assert!(
             authorize_repo_read(
                 &token_mode,
                 &user_storage,
                 &bearer(user_secret),
                 "alice/app"
             )
-            .await,
-            Err(OciError::Denied)
+            .await
+            .is_ok()
         );
         assert_eq!(
             authorize_repo_read(
@@ -520,16 +564,15 @@ mod tests {
             Err(OciError::Denied)
         );
 
-        // AC7: push_auth=token denies user token repository writes before OCR-03.
-        assert_eq!(
+        assert!(
             authorize_repo_write(
                 &token_mode,
                 &user_storage,
                 &bearer(user_secret),
                 "alice/app"
             )
-            .await,
-            Err(OciError::Denied)
+            .await
+            .is_ok()
         );
         assert_eq!(
             authorize_repo_write(
@@ -542,14 +585,40 @@ mod tests {
             Err(OciError::Denied)
         );
 
-        // AC8: push_auth=none denies user token repository reads before OCR-03.
+        // Non-canonical usernames (uppercase or containing `/`) fail closed as DENIED.
+        insert_access_token(&user_storage, 2003, "Alice", "ocr03-uppercase-user-token").await;
+        insert_access_token(&user_storage, 2004, "alice/team", "ocr03-slash-user-token").await;
         assert_eq!(
-            authorize_repo_read(&none_mode, &user_storage, &bearer(user_secret), "alice/app").await,
+            authorize_repo_write(
+                &token_mode,
+                &user_storage,
+                &bearer("ocr03-uppercase-user-token"),
+                "alice/app"
+            )
+            .await,
             Err(OciError::Denied)
         );
         assert_eq!(
-            authorize_repo_read(&none_mode, &user_storage, &bearer(user_secret), "other/app").await,
+            authorize_repo_write(
+                &token_mode,
+                &user_storage,
+                &bearer("ocr03-slash-user-token"),
+                "alice/team/app"
+            )
+            .await,
             Err(OciError::Denied)
+        );
+
+        // OCR-03: push_auth=none does not scope valid user token repository reads.
+        assert!(
+            authorize_repo_read(&none_mode, &user_storage, &bearer(user_secret), "alice/app")
+                .await
+                .is_ok()
+        );
+        assert!(
+            authorize_repo_read(&none_mode, &user_storage, &bearer(user_secret), "other/app")
+                .await
+                .is_ok()
         );
         assert!(
             query_count.load(Ordering::SeqCst) > 0,
