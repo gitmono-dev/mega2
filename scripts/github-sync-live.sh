@@ -6981,6 +6981,221 @@ print(json.dumps({
 '
 }
 
+# OX-377 AC-1..AC-8: Atomic mode-0600 writer for `$OX_LIVE_RUN_DIR/operator-done.json`.
+# Enforces fixed path inside `$OX_LIVE_RUN_DIR`, integer schema_version==1, exact
+# match against OX-143 manifest `run_uuid`, same-dir temp file + fsync + atomic
+# rename + dir fsync, and strict 0600 file permissions. Marker is a wake signal ONLY
+# (`proves_cleanup_done: false`). Pure offline; zero network I/O.
+write_operator_done_marker_from_stdin() {
+    local run_dir="${OX_LIVE_RUN_DIR:-}"
+
+    MEGA_RUN_DIR="$run_dir" python3 -c '
+import datetime, json, os, re, secrets, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+RFC3339_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)$")
+run_dir = os.environ.get("MEGA_RUN_DIR", "")
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=operator_done_marker_write guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+raw_stdin = sys.stdin.read().strip()
+env = {}
+if raw_stdin:
+    try:
+        env = json.loads(raw_stdin)
+    except Exception:
+        fail("invalid_envelope_json")
+    if not isinstance(env, dict):
+        fail("invalid_envelope_type")
+
+if not run_dir or os.path.islink(run_dir) or not os.path.isdir(run_dir):
+    fail("live_run_dir_missing")
+run_dir = os.path.abspath(run_dir)
+
+manifest_path = os.path.join(run_dir, "manifest.json")
+if os.path.islink(manifest_path) or not os.path.isfile(manifest_path):
+    fail("manifest_missing")
+try:
+    manifest = json.loads(open(manifest_path, "r", encoding="utf-8").read())
+except Exception:
+    fail("manifest_corrupt")
+m_uuid = manifest.get("run_uuid") if isinstance(manifest, dict) else None
+if not isinstance(m_uuid, str) or not UUID_RE.match(m_uuid):
+    fail("manifest_invalid_uuid")
+
+# AC-1: Unique path strictly $OX_LIVE_RUN_DIR/operator-done.json.
+marker_path = os.path.join(run_dir, "operator-done.json")
+override = env.get("target_path_override")
+if override is not None:
+    if not isinstance(override, str) or os.path.abspath(override) != marker_path:
+        fail("marker_path_not_canonical")
+if os.path.islink(marker_path):
+    fail("marker_symlink_forbidden")
+
+# AC-2: schema_version fixed to integer 1.
+sv = env.get("schema_version", 1)
+if type(sv) is not int or sv != 1:
+    fail("invalid_schema_version")
+
+# AC-3: run_uuid must match manifest UUID.
+req_uuid = env.get("run_uuid", m_uuid)
+if not isinstance(req_uuid, str) or req_uuid != m_uuid:
+    fail("run_uuid_mismatch")
+
+signaled_at = env.get("signaled_at")
+if signaled_at is None:
+    signaled_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+elif not isinstance(signaled_at, str) or not RFC3339_UTC_RE.match(signaled_at):
+    fail("invalid_signaled_at")
+
+doc = {
+    "schema_version": 1,
+    "kind": "OperatorDoneWakeSignal",
+    "run_uuid": m_uuid,
+    "signaled_at": signaled_at,
+}
+payload_bytes = (json.dumps(doc, sort_keys=True) + "\n").encode("utf-8")
+
+# AC-7 & AC-8: Same-dir temp file + mode 0600 + file fsync + atomic rename + dir fsync.
+tmp_path = os.path.join(run_dir, f".operator-done.tmp.{os.getpid()}.{secrets.token_hex(6)}")
+old_umask = os.umask(0o077)
+try:
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, payload_bytes)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.replace(tmp_path, marker_path)
+    fsync_dir(run_dir)
+finally:
+    os.umask(old_umask)
+    if os.path.exists(tmp_path):
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+
+print(json.dumps({
+    "kind": "OperatorDoneMarkerWritten",
+    "marker_path": marker_path,
+    "atomic_rename": True,
+    "same_dir_tmp_used": True,
+    "file_mode": "0600",
+    "proves_cleanup_done": False,
+    "marker": doc,
+}, sort_keys=True))
+'
+}
+
+# OX-377 AC-1..AC-8: Strict validator for `$OX_LIVE_RUN_DIR/operator-done.json`.
+# Rejects missing (AC-4), symlink/wrong-path (AC-1), non-0600 mode (AC-8),
+# malformed JSON or wrong schema_version (AC-2, AC-5), and cross-UUID markers
+# (AC-3, AC-6). Pure offline; wake signal only (`proves_cleanup_done: false`).
+validate_operator_done_marker_from_stdin() {
+    local run_dir="${OX_LIVE_RUN_DIR:-}"
+
+    MEGA_RUN_DIR="$run_dir" python3 -c '
+import json, os, re, stat, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+RFC3339_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)$")
+EXPECTED_KEYS = {"schema_version", "kind", "run_uuid", "signaled_at"}
+run_dir = os.environ.get("MEGA_RUN_DIR", "")
+
+def fail(reason):
+    print(json.dumps({
+        "kind": "OperatorDoneMarkerValidation",
+        "valid": False,
+        "reason": reason,
+        "proves_cleanup_done": False,
+    }, sort_keys=True))
+    print(f"guard_stage=operator_done_marker_validate guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+raw_stdin = sys.stdin.read().strip()
+env = {}
+if raw_stdin:
+    try:
+        env = json.loads(raw_stdin)
+    except Exception:
+        fail("invalid_envelope_json")
+    if not isinstance(env, dict):
+        fail("invalid_envelope_type")
+
+if not run_dir or os.path.islink(run_dir) or not os.path.isdir(run_dir):
+    fail("live_run_dir_missing")
+run_dir = os.path.abspath(run_dir)
+
+manifest_path = os.path.join(run_dir, "manifest.json")
+if os.path.islink(manifest_path) or not os.path.isfile(manifest_path):
+    fail("manifest_missing")
+try:
+    manifest = json.loads(open(manifest_path, "r", encoding="utf-8").read())
+except Exception:
+    fail("manifest_corrupt")
+m_uuid = manifest.get("run_uuid") if isinstance(manifest, dict) else None
+if not isinstance(m_uuid, str) or not UUID_RE.match(m_uuid):
+    fail("manifest_invalid_uuid")
+
+expected_uuid = env.get("expected_run_uuid", m_uuid)
+if expected_uuid != m_uuid:
+    fail("expected_uuid_manifest_mismatch")
+
+marker_path = os.path.join(run_dir, "operator-done.json")
+override = env.get("marker_path_override")
+if override is not None:
+    if not isinstance(override, str) or os.path.abspath(override) != marker_path:
+        fail("marker_path_not_canonical")
+
+if os.path.islink(marker_path):
+    fail("marker_symlink_forbidden")
+if not os.path.isfile(marker_path):
+    fail("marker_missing")
+
+st = os.lstat(marker_path)
+if stat.S_IMODE(st.st_mode) != 0o600:
+    fail("marker_insecure_mode")
+
+try:
+    doc = json.loads(open(marker_path, "r", encoding="utf-8").read())
+except Exception:
+    fail("marker_malformed_json")
+
+if not isinstance(doc, dict) or set(doc.keys()) != EXPECTED_KEYS:
+    fail("marker_malformed_schema")
+if type(doc["schema_version"]) is not int or doc["schema_version"] != 1:
+    fail("marker_invalid_schema_version")
+if doc["kind"] != "OperatorDoneWakeSignal":
+    fail("marker_invalid_kind")
+if not isinstance(doc["signaled_at"], str) or not RFC3339_UTC_RE.match(doc["signaled_at"]):
+    fail("marker_invalid_signaled_at")
+if doc["run_uuid"] != m_uuid:
+    fail("marker_cross_uuid_mismatch")
+
+print(json.dumps({
+    "kind": "OperatorDoneMarkerValidation",
+    "valid": True,
+    "run_uuid": m_uuid,
+    "marker_path": marker_path,
+    "file_mode": "0600",
+    "proves_cleanup_done": False,
+    "marker": doc,
+}, sort_keys=True))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live | --cleanup-only --run-uuid <uuid>]
@@ -6996,7 +7211,7 @@ main() {
     local arg_archive_dir=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--worker-two-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--admit-repo-post-delete-read-permit|--verify-repo-absence|--evaluate-same-case-terminal-gate|--held-open-deadline-gate|--two-push-saga-mock|--persist-operator-preflight-wait-marker|--evaluate-operator-preflight-wait-deadline|--validate-operator-preflight-schema-v1|--validate-operator-preflight-created-at|--match-operator-preflight-authority|--accept-operator-preflight-receipt|--verify-operator-preflight-accepted-receipt|--write-evidence-archive|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
+            --worker-first-push|--worker-incremental-push|--worker-two-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--admit-repo-post-delete-read-permit|--verify-repo-absence|--evaluate-same-case-terminal-gate|--held-open-deadline-gate|--two-push-saga-mock|--persist-operator-preflight-wait-marker|--evaluate-operator-preflight-wait-deadline|--validate-operator-preflight-schema-v1|--validate-operator-preflight-created-at|--match-operator-preflight-authority|--accept-operator-preflight-receipt|--verify-operator-preflight-accepted-receipt|--write-evidence-archive|--write-operator-done-marker|--validate-operator-done-marker|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
                 mode="$1"
                 shift
                 ;;
@@ -7240,6 +7455,14 @@ main() {
     fi
     if [[ "$mode" == "--verify-archive" ]]; then
         verify_evidence_archive_dir "$arg_archive_dir"
+        exit 0
+    fi
+    if [[ "$mode" == "--write-operator-done-marker" ]]; then
+        write_operator_done_marker_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--validate-operator-done-marker" ]]; then
+        validate_operator_done_marker_from_stdin
         exit 0
     fi
 

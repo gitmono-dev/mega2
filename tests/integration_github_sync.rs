@@ -23200,3 +23200,173 @@ async fn live_archive_writer_rejects_identity_hash_or_secret_mismatch() {
             .contains("guard_reason=archived_file_sha256_mismatch")
     );
 }
+
+/// `OX-377` VER-1 (AC-1..AC-8):
+/// - Enforces unique canonical path `$OX_LIVE_RUN_DIR/operator-done.json` (AC-1),
+///   integer `schema_version == 1` (AC-2), same-run manifest `run_uuid` (AC-3),
+///   atomic same-dir temp + rename (AC-7), and strict `0600` permissions (AC-8).
+/// - Rejects missing (AC-4), malformed JSON/schema (AC-5), cross-UUID (AC-6),
+///   wrong path, and insecure `0644` mode.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_operator_done_marker_schema_and_atomic_file() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let td = tempfile::TempDir::new().expect("run dir");
+    let uuid = "37700001-1111-4222-8333-444444444444";
+    let other_uuid = "37700002-1111-4222-8333-444444444444";
+
+    std::fs::write(
+        td.path().join("manifest.json"),
+        serde_json::json!({
+            "run_uuid": uuid,
+            "namespace_kind": "personal",
+            "canonical_owner": "Alice-Dev",
+            "repo_name": format!("mega2-gs-live-{uuid}"),
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let run_mode = |mode: &str, payload: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new("bash")
+            .args([
+                "-c",
+                "umask 0022; exec \"$1\" \"$2\"",
+                "_",
+                script.to_str().unwrap(),
+                mode,
+            ])
+            .env("OX_LIVE_RUN_DIR", td.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // AC-4: Missing marker fails validation.
+    let (ok_miss, _, err_miss) = run_mode("--validate-operator-done-marker", serde_json::json!({}));
+    assert!(!ok_miss);
+    assert!(err_miss.contains("guard_reason=marker_missing"));
+
+    // AC-1: Non-canonical target path override rejected on write.
+    let (ok_path, _, err_path) = run_mode(
+        "--write-operator-done-marker",
+        serde_json::json!({
+            "target_path_override": td.path().join("other-done.json").to_str().unwrap(),
+        }),
+    );
+    assert!(!ok_path);
+    assert!(err_path.contains("guard_reason=marker_path_not_canonical"));
+
+    // AC-2: Non-integer or != 1 schema_version rejected on write.
+    for bad_sv in [
+        serde_json::json!(2),
+        serde_json::json!("1"),
+        serde_json::json!(true),
+    ] {
+        let (ok_sv, _, err_sv) = run_mode(
+            "--write-operator-done-marker",
+            serde_json::json!({ "schema_version": bad_sv }),
+        );
+        assert!(!ok_sv);
+        assert!(err_sv.contains("guard_reason=invalid_schema_version"));
+    }
+
+    // AC-3 & AC-6: Cross-UUID rejected on write.
+    let (ok_xu, _, err_xu) = run_mode(
+        "--write-operator-done-marker",
+        serde_json::json!({ "run_uuid": other_uuid }),
+    );
+    assert!(!ok_xu);
+    assert!(err_xu.contains("guard_reason=run_uuid_mismatch"));
+
+    // AC-1..AC-3, AC-7, AC-8: Valid atomic write under permissive umask 0022 produces mode 0600 file.
+    let (ok_w, out_w, err_w) = run_mode(
+        "--write-operator-done-marker",
+        serde_json::json!({ "signaled_at": "2026-11-30T07:24:00Z" }),
+    );
+    assert!(ok_w, "write marker failed: {err_w}");
+    let vw: serde_json::Value = serde_json::from_str(&out_w).unwrap();
+    assert_eq!(vw["atomic_rename"], true);
+    assert_eq!(vw["same_dir_tmp_used"], true);
+    assert_eq!(vw["file_mode"], "0600");
+    assert_eq!(vw["proves_cleanup_done"], false);
+    assert_eq!(vw["marker"]["schema_version"], 1);
+    assert_eq!(vw["marker"]["run_uuid"], uuid);
+
+    let marker_path = td.path().join("operator-done.json");
+    assert!(marker_path.is_file());
+    let mode = std::fs::metadata(&marker_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode, 0o600, "operator-done.json must be strictly mode 0600");
+
+    // Zero leftover temp files after atomic rename.
+    let leftovers: Vec<_> = std::fs::read_dir(td.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with(".operator-done.tmp.")
+        })
+        .collect();
+    assert!(leftovers.is_empty(), "leftover tmp files: {leftovers:?}");
+
+    // Valid marker passes validation.
+    let (ok_v, out_v, err_v) = run_mode("--validate-operator-done-marker", serde_json::json!({}));
+    assert!(ok_v, "validate marker failed: {err_v}");
+    let vv: serde_json::Value = serde_json::from_str(&out_v).unwrap();
+    assert_eq!(vv["valid"], true);
+    assert_eq!(vv["run_uuid"], uuid);
+    assert_eq!(vv["proves_cleanup_done"], false);
+
+    // AC-8: Insecure mode 0644 fails validation.
+    std::fs::set_permissions(&marker_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (ok_m, _, err_m) = run_mode("--validate-operator-done-marker", serde_json::json!({}));
+    assert!(!ok_m);
+    assert!(err_m.contains("guard_reason=marker_insecure_mode"));
+    std::fs::set_permissions(&marker_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    // AC-6: Cross-UUID marker on disk fails validation.
+    std::fs::write(
+        &marker_path,
+        serde_json::json!({
+            "schema_version": 1,
+            "kind": "OperatorDoneWakeSignal",
+            "run_uuid": other_uuid,
+            "signaled_at": "2026-11-30T07:24:00Z",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&marker_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (ok_xv, _, err_xv) = run_mode("--validate-operator-done-marker", serde_json::json!({}));
+    assert!(!ok_xv);
+    assert!(err_xv.contains("guard_reason=marker_cross_uuid_mismatch"));
+
+    // AC-5: Malformed JSON fails validation.
+    std::fs::write(&marker_path, b"{not valid json").unwrap();
+    std::fs::set_permissions(&marker_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (ok_mf, _, err_mf) = run_mode("--validate-operator-done-marker", serde_json::json!({}));
+    assert!(!ok_mf);
+    assert!(err_mf.contains("guard_reason=marker_malformed_json"));
+}
