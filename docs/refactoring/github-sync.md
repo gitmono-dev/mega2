@@ -1072,7 +1072,9 @@ It is **not** a GitHub update. It cancels the local pack (GS-18
 token+drop), leaves `last_pushed` unchanged, and does not invent a
 force-push. **Do not clear `in_flight` on operator abort** — Q4
 self-complete (`advertise == in_flight.new_oid`) must still run if
-GitHub already accepted. After an operator abort, clear `in_flight`
+GitHub already accepted (`OX-136`, `GithubSyncCursorStorage::operator_abort_in_flight_cas`:
+single-SQL generation-fenced CAS from active `in_flight` to `parked/operator_abort`
+preserving `last_pushed` and `in_flight_*` with zero mutation on stale generation). After an operator abort, clear `in_flight`
 only on a later cursor CAS (success or Q4 self-complete). Policy
 abort (nothing sent) may clear `in_flight` without a CAS. `parked` and `disabled` abort are idempotent 200 (no cursor write); pure
 inactive-state classification (`idle` / `parked` / `disabled`) is implemented by
