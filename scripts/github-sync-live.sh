@@ -1108,6 +1108,85 @@ print(json.dumps({
 '
 }
 
+# OX-129 AC-1..AC-6: Pure offline pre-create fixture identity manifest draft.
+# Consumes ONLY preflight-verified identity inputs (OX-97/OX-146/OX-150) and
+# emits an immutable draft with non-reusable run_uuid, namespace_kind,
+# canonical_owner, unique UUID repo_name, and pre-POST UTC RFC 3339 created_at.
+# Not a remote DELETE authorization; key/secret exclusion is added in OX-207
+# and durable persistence in OX-143.
+build_precreate_manifest_identity_draft_from_stdin() {
+    python3 -c '
+import datetime, json, re, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+SLUG_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=precreate_manifest_draft guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+# AC-1: Must consume preflight-verified request identity only.
+if env.get("preflight_verified") is not True:
+    fail("unpreflighted_identity_input")
+
+# AC-2: Non-reusable run UUID.
+run_uuid = env.get("run_uuid")
+if not isinstance(run_uuid, str) or not UUID_RE.match(run_uuid):
+    fail("invalid_run_uuid")
+
+# AC-3: Preflighted namespace kind + route consistency.
+ns_kind = env.get("namespace_kind")
+if ns_kind not in ("personal", "org"):
+    fail("invalid_namespace_kind")
+
+# AC-4: Canonical owner slug.
+canonical_owner = env.get("canonical_owner")
+if not isinstance(canonical_owner, str) or not SLUG_RE.match(canonical_owner):
+    fail("invalid_canonical_owner")
+
+create_method = env.get("create_method", "POST")
+create_path = env.get("create_path")
+expected_path = "/user/repos" if ns_kind == "personal" else f"/orgs/{canonical_owner}/repos"
+if create_method != "POST" or not isinstance(create_path, str):
+    fail("invalid_create_route")
+if ns_kind == "personal":
+    if create_path != expected_path:
+        fail("route_kind_mismatch")
+else:
+    if create_path.lower() != expected_path.lower():
+        fail("route_kind_mismatch")
+
+# AC-5: Unique UUID repo name matching OX-150 pattern.
+repo_name = env.get("expected_repo_name")
+if not isinstance(repo_name, str) or repo_name != f"mega2-gs-live-{run_uuid}":
+    fail("invalid_uuid_repo_name")
+
+# AC-6: UTC RFC 3339 created_at recorded pre-POST (not request arrival or remote creation time).
+created_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+print(json.dumps({
+    "kind": "PrecreateManifestIdentityDraft",
+    "run_uuid": run_uuid,
+    "reusable": False,
+    "namespace_kind": ns_kind,
+    "canonical_owner": canonical_owner,
+    "repo_name": repo_name,
+    "created_at": created_at,
+    "created_at_semantics": "pre_repo_post_local_draft",
+    "remote_delete_allowed": False,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -1121,7 +1200,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff)
+            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft)
                 mode="$1"
                 shift
                 ;;
@@ -1175,6 +1254,10 @@ main() {
     fi
     if [[ "$mode" == "--held-open-failure-handoff" ]]; then
         guard_held_open_failure_handoff_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--build-precreate-manifest-draft" ]]; then
+        build_precreate_manifest_identity_draft_from_stdin
         exit 0
     fi
 

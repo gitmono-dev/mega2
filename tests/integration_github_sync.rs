@@ -14491,3 +14491,153 @@ async fn live_held_open_failure_guard() {
         );
     }
 }
+
+/// `OX-129` VER-1 (AC-1..AC-6):
+/// - Constructs the pre-create fixture identity manifest draft strictly from
+///   preflight-verified `OX-97`/`OX-146`/`OX-150` identity inputs.
+/// - Records non-reusable `run_uuid`, `namespace_kind`, `canonical_owner`,
+///   unique UUID `repo_name`, and pre-POST UTC RFC 3339 `created_at` (never
+///   granting remote DELETE authorization).
+/// - Rejects unpreflighted input, invalid UUID/kind/owner/repo_name, and
+///   route/kind mismatches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_manifest_precreate_identity() {
+    use std::io::Write;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+
+    let run_draft = |input: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg("--build-precreate-manifest-draft")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn precreate draft");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait precreate draft");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let uuid = "12900000-1111-4222-8333-444444444444";
+    let repo_name = format!("mega2-gs-live-{uuid}");
+
+    // AC-1..AC-6: Valid personal preflighted identity builds draft with UTC RFC 3339 created_at.
+    let before = chrono::Utc::now() - chrono::Duration::seconds(2);
+    let (ok, stdout, stderr) = run_draft(serde_json::json!({
+        "preflight_verified": true,
+        "run_uuid": uuid,
+        "namespace_kind": "personal",
+        "create_method": "POST",
+        "create_path": "/user/repos",
+        "canonical_owner": "Alice-Dev",
+        "expected_repo_name": repo_name,
+    }));
+    let after = chrono::Utc::now() + chrono::Duration::seconds(2);
+    assert!(ok, "stderr={stderr}");
+
+    let draft: serde_json::Value = serde_json::from_str(&stdout).expect("draft json");
+    assert_eq!(draft["kind"], "PrecreateManifestIdentityDraft");
+    assert_eq!(draft["run_uuid"], uuid);
+    assert_eq!(draft["reusable"], false);
+    assert_eq!(draft["namespace_kind"], "personal");
+    assert_eq!(draft["canonical_owner"], "Alice-Dev");
+    assert_eq!(draft["repo_name"], repo_name);
+    assert_eq!(draft["created_at_semantics"], "pre_repo_post_local_draft");
+    assert_eq!(draft["remote_delete_allowed"], false);
+
+    let created_at_str = draft["created_at"].as_str().expect("created_at string");
+    assert!(
+        created_at_str.ends_with('Z'),
+        "must be UTC RFC 3339: {created_at_str}"
+    );
+    let parsed_ts =
+        chrono::DateTime::parse_from_rfc3339(created_at_str).expect("valid RFC 3339 created_at");
+    let utc_ts = parsed_ts.with_timezone(&chrono::Utc);
+    assert!(utc_ts >= before && utc_ts <= after);
+
+    // Org preflighted identity also succeeds with matching /orgs/{owner}/repos route.
+    let (ok_org, out_org, err_org) = run_draft(serde_json::json!({
+        "preflight_verified": true,
+        "run_uuid": uuid,
+        "namespace_kind": "org",
+        "create_method": "POST",
+        "create_path": "/orgs/acme-org/repos",
+        "canonical_owner": "Acme-Org",
+        "expected_repo_name": repo_name,
+    }));
+    assert!(ok_org, "stderr={err_org}");
+    let draft_org: serde_json::Value = serde_json::from_str(&out_org).expect("org draft json");
+    assert_eq!(draft_org["namespace_kind"], "org");
+    assert_eq!(draft_org["canonical_owner"], "Acme-Org");
+
+    // Negative rejections: unpreflighted input, invalid kind, route mismatch, non-UUID repo name.
+    for (expected_reason, input) in [
+        (
+            "unpreflighted_identity_input",
+            serde_json::json!({
+                "preflight_verified": false,
+                "run_uuid": uuid,
+                "namespace_kind": "personal",
+                "create_method": "POST",
+                "create_path": "/user/repos",
+                "canonical_owner": "Alice-Dev",
+                "expected_repo_name": repo_name,
+            }),
+        ),
+        (
+            "invalid_namespace_kind",
+            serde_json::json!({
+                "preflight_verified": true,
+                "run_uuid": uuid,
+                "namespace_kind": "team",
+                "create_method": "POST",
+                "create_path": "/user/repos",
+                "canonical_owner": "Alice-Dev",
+                "expected_repo_name": repo_name,
+            }),
+        ),
+        (
+            "route_kind_mismatch",
+            serde_json::json!({
+                "preflight_verified": true,
+                "run_uuid": uuid,
+                "namespace_kind": "personal",
+                "create_method": "POST",
+                "create_path": "/orgs/Alice-Dev/repos",
+                "canonical_owner": "Alice-Dev",
+                "expected_repo_name": repo_name,
+            }),
+        ),
+        (
+            "invalid_uuid_repo_name",
+            serde_json::json!({
+                "preflight_verified": true,
+                "run_uuid": uuid,
+                "namespace_kind": "personal",
+                "create_method": "POST",
+                "create_path": "/user/repos",
+                "canonical_owner": "Alice-Dev",
+                "expected_repo_name": "mega2-gs-live-fixed-name",
+            }),
+        ),
+    ] {
+        let (ok, stdout, stderr) = run_draft(input);
+        assert!(!ok, "case {expected_reason} must fail");
+        assert_eq!(stdout.trim(), "null");
+        assert!(
+            stderr.contains(&format!("guard_reason={expected_reason}")),
+            "expected {expected_reason} in stderr: {stderr}"
+        );
+    }
+}
