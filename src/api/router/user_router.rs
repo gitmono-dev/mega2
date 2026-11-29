@@ -41,6 +41,20 @@ pub fn routers() -> OpenApiRouter<MonoApiServiceState> {
     )
 }
 
+/// Narrow user access-token routes mounted in storage-only OCI processes when
+/// `oci.enabled=true`, `oci.accept_user_tokens=true`, and `[oauth]` has a
+/// non-empty `website_api_base_url` (ADR-OCR-03). Excludes SSH, notifications,
+/// and `GET /user`.
+pub fn token_routers() -> OpenApiRouter<MonoApiServiceState> {
+    OpenApiRouter::new().nest(
+        "/user",
+        OpenApiRouter::new()
+            .routes(routes!(generate_token))
+            .routes(routes!(list_token))
+            .routes(routes!(remove_token)),
+    )
+}
+
 #[derive(Debug, Serialize, ToSchema)]
 pub struct UserNotificationSettingsResponse {
     pub username: String,

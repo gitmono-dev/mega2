@@ -207,7 +207,7 @@ Monorepo 路径禁止 Git 客户端推送 Tag，Tag 经此入口管理（ImportR
 
 两个已挂载面均为**双重门控**(storage-only 形态 + 各自开关),缺一则整面不存在(裸 404);在非 storage-only 形态下打开开关会拒绝启动。Traces HTTP Git 另由 `[traces].enabled` 控制，启用前须配置部署身份、凭据绑定和目标授权。
 
-- **OCI Distribution `/v2`**:storage-only 且 `[oci].enabled=true` 时挂载,可作容器镜像仓库(`docker login` 复用 push token,无独立 token 服务)。架构与端点事实源见 [`refactoring/oci.md`](./refactoring/oci.md),启用步骤见 [`deploy-trunk.md`](./deploy-trunk.md) 第 10 节。
+- **OCI Distribution `/v2`**:storage-only 且 `[oci].enabled=true` 时挂载,可作容器镜像仓库(docker login 接受 push token 或 Mono access token，没有单独的 token 服务；静态 token 未命中时 /v2 接受 access_token；push_auth=token 时，用户 token 只能读写第一段等于其用户名的仓库)。架构与端点事实源见 [`refactoring/oci.md`](./refactoring/oci.md),启用步骤见 [`deploy-trunk.md`](./deploy-trunk.md) 第 10 节。
 - **旧 Agent Session Capture `/api/v1/agent-capture`**：已退场，包括 `[agent_capture]` 配置；携带该节或 `MEGA_AGENT_CAPTURE__*` 环境变量的配置会被服务端显式拒绝启动（fail-closed）。12 条旧 HTTP 路由在任何 profile 都不再挂载，也不出现在运行时 OpenAPI 文档中。Agent 历史改经 scoped traces Git（`refs/libra/traces`）上传、经 `/api/v1/traces` 查询，协议见 [traces 协议](./refactoring/traces.md)。
 - **Traces 归档**：示例配置里的 `[traces].enabled` 保持 `false`。打开它必须由操作者写入 `server_id` UUID，mega2 不会在启动时生成这个 id。该开关控制 scoped traces 入口：HTTP Git 见第 5.2 节，SSH 身份、发现和 Git 传输见第 5.3 节。
   - **错误码。**HTTP traces 失败使用稳定错误码：缺认证是 401 `unauthenticated`；未知或无权限的 scope 是 404 `unknown_scope`；非法参数或 cursor 是 400 `invalid_parameter` 或 `invalid_cursor`；`unsupported_schema`、`invalid_capture`、`object_integrity` 和 `trace_history_in_code` 是 409；`response_budget` 是 413；`query_timeout` 和 `search_unavailable` 是 503。错误文本不包含对象 key 或 transcript 正文。

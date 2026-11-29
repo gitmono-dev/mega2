@@ -100,6 +100,7 @@ website 提供稳定 unique handle，修订本表（ADR revisit）。
 | API Bearer | Mono `access_token` → `AccessTokenUser` | **保留** |
 | Bot | `bot_` Bearer → `BotIdentity` | **保留** |
 | Git HTTP / LFS | Bearer 或 Basic password = token | **保留** |
+| OCI `/v2` | 静态 `push_tokens` 优先；未命中时本地校验 `access_token`（`docker login` 不回调 megaui）。storage-only 下仅当 `oci.enabled=true`、`oci.accept_user_tokens=true` 且 `website_api_base_url` 非空时切换 `WebsiteSessionStore` 并仅挂 `/api/v1/user/token*` 三条路由；只开 `oci.enabled` 不挂路由、不切换会话；`accept_user_tokens` 不改变 `/v2` 接受 `access_token` | `plan-20261107` 落地 |
 | SSH | 公钥 → `ssh_keys.username` | **保留** |
 
 **浏览器会话 ≠ Git 凭据。** 登录 website 后仍须在 mega2

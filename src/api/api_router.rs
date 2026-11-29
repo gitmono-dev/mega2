@@ -37,6 +37,20 @@ pub fn merge_traces(
     }
 }
 
+/// Register the narrow `/user/token*` CRUD routes in storage-only OCI processes
+/// when `oci.enabled`, `oci.accept_user_tokens`, and a non-empty website
+/// session base URL all hold (ADR-OCR-03).
+pub(crate) fn merge_oci_user_tokens(
+    router: OpenApiRouter<MonoApiServiceState>,
+    enabled: bool,
+) -> OpenApiRouter<MonoApiServiceState> {
+    if enabled {
+        router.merge(user_router::token_routers())
+    } else {
+        router
+    }
+}
+
 pub fn routers() -> OpenApiRouter<MonoApiServiceState> {
     OpenApiRouter::new()
         .routes(routes!(life_cycle_check))

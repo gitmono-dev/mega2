@@ -370,15 +370,17 @@ SELECT ref_name, ref_git_id FROM import_refs WHERE repo_id = <同一 id> ORDER B
 1. storage-only：配置显式 `git.push_auth`（`token` 或 `none`）——与第 3 节相同；
 2. `[oci] enabled = true`。
 
-缺一则**不挂载** `/v2`（裸 404）。`enabled=true` 且非 storage-only → **启动拒绝**。`config/config-storage-only.toml` 样例已含启用段；review / 省略 `push_auth` 的形态不得打开本开关。
+缺一则**不挂载** `/v2`（裸 404）。`enabled=true` 且非 storage-only → **启动拒绝**。`config/config-storage-only.toml` 样例已含启用段；review / 省略 `push_auth` 的形态不得打开本开关（review 形态保留既有 `/api/v1/user/ssh` 等路由）。
+
+若要让同一 storage-only OCI 进程经 website 会话签发/吊销 `access_token`，必须同时满足 `oci.enabled = true`、`oci.accept_user_tokens = true`（默认 `false`）以及 `[oauth].website_api_base_url` 非空；此时进程把浏览器会话切换为 `WebsiteSessionStore`，并仅挂载 `/api/v1/user/token/generate`、`/api/v1/user/token/list`、`/api/v1/user/token/{key_id}` 三条路由（不挂 SSH、通知或 `GET /api/v1/user`）。只打开 `oci.enabled` 不挂这些路由，也不切换会话；`accept_user_tokens` 不改变 `/v2` 对 `access_token` 的接受。部署时 megaui 的 mega2 基址必须指向这个同时提供 `/v2` 与 token API 的进程，并且共用同一个 Postgres。
 
 ### 10.2 `docker login` 与推送
 
-认证复用 `[[git.push_tokens]]`（无独立 OCI token 服务）：
+认证优先匹配 `[[git.push_tokens]]`（命中不查库），静态 token 未命中时 /v2 接受 access_token（无独立 OCI token 服务）：
 
 ```bash
-# username 可为任意值；password = push token 密文
-docker login <host> -u oci -p '<push-token>'
+# username 可为任意值；password = push token 或 Mono access_token 明文
+docker login <host> -u oci -p '<token>'
 docker tag <local-image> <host>/<repo>:<tag>   # repo 可为多段，如 team/app
 docker push <host>/<repo>:<tag>
 docker pull <host>/<repo>:<tag>
@@ -392,9 +394,9 @@ HTTP 明文 registry（如本机 compose `http://127.0.0.1:9000`）需在客户�
 
 | 面 | 行为 |
 |---|---|
-| 写（push / upload） | `push_auth=token`：Basic/Bearer 取 token，且 `paths` 必须覆盖 `"/" + repo`；否则 `DENIED`。`push_auth=none`：写全放行（同第 3 节受控网络前提）。 |
-| 读（pull / ping） | 跟随 `git.anonymous_access`：开 → 无凭据可读；关 → 需有效 token。无效凭据恒 401（含 `GET /v2/`，保证 `docker login` 失败可呈现）。 |
-| 跨仓 mount | 目标写授权 + 源读授权。 |
+| 写（push / upload） | `push_auth=token`：静态 token 的 `paths` 必须覆盖 `"/" + repo`，否则 `DENIED`；With push_auth=token, a user token reads and writes only a repository whose first path segment equals its username（非合法单个 OCI 分量用户名 fail-closed 为 `DENIED`）。`push_auth=none`：写全放行（不检查凭据，同第 3 节受控网络前提）。 |
+| 读（pull / ping） | 跟随 `git.anonymous_access`：开 → 无凭据可读；关 → 需有效静态 token 或用户 `access_token`。无效凭据恒 401（含 `GET /v2/`，保证 `docker login` 失败可呈现）。`push_auth=token` 时用户 token 仓库读同样要求第一段等于其用户名，否则 `DENIED`；`push_auth=none` 时有效用户 token 读不按用户名缩范围。 |
+| 跨仓 mount | 目标写授权 + 源读授权：`push_auth=token` 时静态 token 源受其 `paths` 限制、用户 token 源受第一段等于用户名限制；`push_auth=none` 时读授权通过后直接成功，不检查第一段或 `paths`。 |
 
 manifest/blob `DELETE` 路由存在但恒返回 OCI `UNSUPPORTED`（405）。`_catalog` / referrers 未实现。
 

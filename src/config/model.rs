@@ -477,6 +477,12 @@ pub struct OciConfig {
     /// (fail-closed: the surface is not registered).
     #[serde(default)]
     pub enabled: bool,
+    /// Mount `/api/v1/user/token*` and switch storage-only browser session
+    /// resolution to `WebsiteSessionStore` when true AND `enabled=true` AND
+    /// `[oauth].website_api_base_url` is non-empty (ADR-OCR-03). Default
+    /// `false`. Does not change whether `/v2` accepts `access_token`.
+    #[serde(default)]
+    pub accept_user_tokens: bool,
 }
 
 /// Storage-only committed-write outbound emitter settings (ADR-WH-01).

@@ -30,3 +30,9 @@ pub(crate) fn valid_repository_name(name: &str) -> bool {
     }
     REPOSITORY_NAME.is_match(name)
 }
+
+/// `true` when `name` is a single canonical OCI repository path component (no
+/// `/`). Case-sensitive: uppercase usernames are rejected rather than folded.
+pub(crate) fn valid_repository_component(name: &str) -> bool {
+    !name.contains('/') && valid_repository_name(name)
+}
