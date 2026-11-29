@@ -707,3 +707,97 @@ N>1 squash 对齐两例并增加 I3；其他缺省配置下的 trunk 用例仍�
 | `OX-209-T4` | `GET /repos/{owner}/{repo}` 返回 HTTP `307` redirect（疑似改名或转移） | **`blocked`（禁跟随 redirect，禁止 DELETE）** |
 | `OX-209-T5` | `namespace_kind=personal`，但操作员 `GET /user` `login=Bob-Other` != `canonical_owner=Alice-Dev` | **`blocked`（个人 owner 不符，禁止 DELETE）** |
 | `OX-209-T6` | `namespace_kind=org`，但缺失 `active`/`admin` 成员资格或实际仓库管理权限独立证据 | **`blocked`（org 权限不明，禁止 DELETE）** |
+
+
+### 具名人工 Deploy Key 补偿命令与回执证据模板（`OX-202`）
+
+本步骤仅在 `OX-209` 核准本 run 已确认 201 `repo_id`、`node_id` 与 201 `key_id` 后、且在**删除私有仓库之前**由具名人类操作员在独立 shell 中执行；本步骤不删除仓库，也绝不向 runner 交付任何可自动重放的 DELETE 凭据。
+
+#### 1. 可复制执行的一次性 Python 标准库命令（禁 redirect、单次尝试、零 argv 令牌）
+```bash
+unset MEGA_TEST_GITHUB_TOKEN GH_TOKEN GITHUB_TOKEN
+python3 - <<'PY'
+import datetime, http.client, json, os, pathlib, sys, urllib.parse
+
+token = pathlib.Path(os.environ["OX_OPERATOR_TOKEN_FILE"]).read_bytes()
+if token.endswith(b"\r\n"):
+    token = token[:-2]
+elif token.endswith(b"\n"):
+    token = token[:-1]
+token_str = token.decode("utf-8")
+
+manifest = json.loads(pathlib.Path(os.environ["OX_LIVE_RUN_DIR"], "manifest.json").read_text("utf-8"))
+assert manifest.get("repo_id_state") == "confirmed_201", "repo_id must be confirmed_201"
+assert manifest.get("key_id_state") == "confirmed_201", "key_id must be confirmed_201"
+owner = manifest["canonical_owner"]
+repo = manifest["repo_name"]
+key_id = int(manifest["key_id"])
+expected_repo_id = int(manifest["repo_id"])
+expected_node_id = manifest["repo_node_id"]
+
+api_base = urllib.parse.urlsplit(os.environ.get("OX_OPERATOR_API_BASE", "https://api.github.com"))
+def single_request(method, path):
+    conn_cls = http.client.HTTPSConnection if api_base.scheme == "https" else http.client.HTTPConnection
+    conn = conn_cls(api_base.hostname, api_base.port, timeout=30)
+    try:
+        conn.request(method, path, headers={
+            "Authorization": f"Bearer {token_str}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "mega2-ox202-operator-manual-key-cleanup",
+        })
+        resp = conn.getresponse()
+        body = resp.read()
+        return resp.status, resp.getheader("X-GitHub-Request-Id", ""), body
+    finally:
+        conn.close()
+
+# 1) Single-shot DELETE /repos/{owner}/{repo}/keys/{key_id} (no 3xx redirect following, never retry)
+del_status, del_req_id, _ = single_request("DELETE", f"/repos/{owner}/{repo}/keys/{key_id}")
+del_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+if 300 <= del_status < 400 or del_status != 204:
+    print(json.dumps({"status": "blocked", "stage": "key_delete", "http_status": del_status, "request_id": del_req_id, "at": del_at}))
+    sys.exit(4)
+
+# 2) While original repo still returns confirmed 200 identity, read same key_id and observe GET 404
+repo_status, repo_req_id, repo_body = single_request("GET", f"/repos/{owner}/{repo}")
+if repo_status != 200:
+    print(json.dumps({"status": "blocked", "stage": "repo_reverify", "http_status": repo_status, "request_id": repo_req_id}))
+    sys.exit(4)
+repo_json = json.loads(repo_body.decode("utf-8"))
+if repo_json.get("id") != expected_repo_id or repo_json.get("node_id") != expected_node_id:
+    print(json.dumps({"status": "blocked", "stage": "repo_identity_drift"}))
+    sys.exit(4)
+
+key_get_status, key_get_req_id, _ = single_request("GET", f"/repos/{owner}/{repo}/keys/{key_id}")
+if key_get_status != 404:
+    print(json.dumps({"status": "blocked", "stage": "key_absence_get", "http_status": key_get_status, "request_id": key_get_req_id}))
+    sys.exit(4)
+
+print(json.dumps({
+    "kind": "OperatorKeyDeleteRecord",
+    "run_uuid": manifest["run_uuid"],
+    "canonical_owner": owner,
+    "repo_name": repo,
+    "repo_id": expected_repo_id,
+    "key_id": key_id,
+    "delete_http_status": 204,
+    "delete_request_id": del_req_id,
+    "delete_attempts": 1,
+    "redirect_count": 0,
+    "deleted_at": del_at,
+    "post_delete_repo_get_status": 200,
+    "post_delete_key_get_status": 404,
+    "post_delete_key_get_request_id": key_get_req_id,
+}))
+PY
+```
+
+#### 2. `OX-202` 五场景脱敏桌面演练记录
+| 场景 | 脱敏输入与模拟回包 | 判定结果 |
+| --- | --- | --- |
+| `OX-202-K1` | 同 run 201 `key_id=880202`、`DELETE /repos/{owner}/{repo}/keys/880202` 仅发 1 次返回 `204` + Request-Id、repo `GET` 200 身份一致后 `GET /repos/{owner}/{repo}/keys/880202` 返回 `404` | **PASS（交 `OX-227` / `OX-40`，仓库未删）** |
+| `OX-202-K2` | `DELETE /repos/{owner}/{repo}/keys/{key_id}` 返回 `307` redirect | **`blocked`（禁跟随 redirect、零重试、转 `OX-155`）** |
+| `OX-202-K3` | `DELETE` 或 `GET` 返回 `401` / `403`（权限失效或凭据错误） | **`blocked`（不声称已删、零重试、转 `OX-155`）** |
+| `OX-202-K4` | `DELETE` 发生网络超时/结果不明 | **`blocked`（零自动重发、转 `OX-155`）** |
+| `OX-202-K5` | `DELETE` 返回 `204` 但随后 repo `GET` 身份漂移或 `GET /keys/{key_id}` 返回 `200`/`500`（非 `404`） | **`blocked`（不声称 key 缺席、转 `OX-155`）** |
