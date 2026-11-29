@@ -6,11 +6,13 @@ use std::{fmt, future::Future, pin::Pin};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    callisto::github_sync_cursor,
     ceres::github_sync::{
         send_pack::{self, ReceivePackDeadlines, ZERO_OID},
         ssh::{self, SshStage},
     },
-    config::GithubSyncConfig,
+    config::{GithubSyncBinding, GithubSyncConfig},
+    jupiter::storage::github_sync_cursor::GithubSyncCursorStorage,
 };
 
 /// Read-only projection of an active persisted `in_flight` intent carried by
@@ -381,6 +383,115 @@ impl PollAdvertiser for SshPollAdvertiser {
     ) -> Pin<Box<dyn Future<Output = Result<AdvertisedOid, PollAdvertiseError>> + Send + 'a>> {
         Box::pin(async move { SshPollAdvertiser::advertise_main_tip(self, remote, cancel).await })
     }
+}
+
+/// Typed error returned by `OX-61`'s read-only single-round poll classification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollOnceError {
+    /// `OX-115` SSH advertise failed, timed out, or was cancelled — no
+    /// classification is produced (`OX-61` AC-1).
+    Advertise(PollAdvertiseError),
+    /// Reading the persisted cursor snapshot failed.
+    CursorRead { message: String },
+}
+
+impl fmt::Display for PollOnceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Advertise(err) => write!(f, "poll once advertise failed: {err}"),
+            Self::CursorRead { message } => write!(f, "poll once cursor read failed: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for PollOnceError {}
+
+/// Read-only single-round poll verdict returned by `OX-61` (`OX-61` AC-3).
+///
+/// Carries ONLY immutable snapshot/identity values and the pure
+/// [`PollClassification`] for downstream CAS consumers (`OX-100`, `OX-92`,
+/// `OX-127`, `OX-63`, `OX-116`, `OX-121`), holding zero cursor or Git write
+/// handles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PollOnceVerdict {
+    pub snapshot: PollSnapshot,
+    pub advertised: AdvertisedOid,
+    pub classification: PollClassification,
+}
+
+/// Project a persisted optional `github_sync_cursor::Model` into an immutable
+/// [`PollSnapshot`] (`OX-61` AC-2).
+pub fn poll_snapshot_from_cursor(
+    binding: &GithubSyncBinding,
+    cursor: Option<&github_sync_cursor::Model>,
+) -> PollSnapshot {
+    match cursor {
+        None => PollSnapshot {
+            binding_id: binding.id.clone(),
+            path: binding.path.clone(),
+            remote: binding.remote.clone(),
+            generation: 0,
+            is_parked: false,
+            last_pushed: None,
+            in_flight: None,
+        },
+        Some(row) => {
+            let in_flight = match (&row.in_flight_new_oid, &row.in_flight_remote_old) {
+                (Some(new_oid), Some(remote_old)) => Some(PollInFlightSnapshot {
+                    new_oid: new_oid.clone(),
+                    remote_old: remote_old.clone(),
+                    outbox_row_id: row.in_flight_outbox_row_id,
+                }),
+                _ => None,
+            };
+            PollSnapshot {
+                binding_id: row.binding_id.clone(),
+                path: row.path.clone(),
+                remote: row.remote.clone(),
+                generation: row.generation,
+                is_parked: row.state == "parked",
+                last_pushed: row.last_pushed.clone(),
+                in_flight,
+            }
+        }
+    }
+}
+
+/// Execute one read-only poll round (`OX-61` AC-1..AC-3):
+/// 1. Calls `OX-115`'s [`PollAdvertiser`] to read the remote `refs/heads/main`
+///    tip; any failure returns `Err(PollOnceError::Advertise(_))` with no
+///    classification.
+/// 2. Reads a point-in-time cursor/intent snapshot for `binding` without holding
+///    any DB transaction or network lock during classification.
+/// 3. Runs `OX-54`/`OX-91`/`OX-122`'s pure [`Q4PollClassifier`] and returns the
+///    read-only [`PollOnceVerdict`] without mutating the cursor or sending Git
+///    commands.
+pub async fn poll_once_classify(
+    binding: &GithubSyncBinding,
+    cursor_storage: &GithubSyncCursorStorage,
+    advertiser: &dyn PollAdvertiser,
+    cancel: &CancellationToken,
+) -> Result<PollOnceVerdict, PollOnceError> {
+    let advertised = advertiser
+        .advertise_main_tip(&binding.remote, cancel)
+        .await
+        .map_err(PollOnceError::Advertise)?;
+
+    let cursor_row = cursor_storage
+        .get_cursor(&binding.id)
+        .await
+        .map_err(|err| PollOnceError::CursorRead {
+            message: err.to_string(),
+        })?;
+
+    let snapshot = poll_snapshot_from_cursor(binding, cursor_row.as_ref());
+    let classification = Q4PollClassifier::classify(&snapshot, &advertised);
+
+    Ok(PollOnceVerdict {
+        snapshot,
+        advertised,
+        classification,
+    })
 }
 
 #[cfg(test)]

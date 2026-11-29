@@ -1594,6 +1594,7 @@ GitHub 出站同步状态变更复用既有 `storage_events` version-1 envelope�
 - **`OX-91`（空仓首建的 Q4 纯分类）：** 在 `src/ceres/github_sync/poller.rs` 新增 `AdvertisedOid::from_raw_tip` 与 `EmptyWithoutIntentPollClassifier` / `classify_empty_without_intent`：无 `last_pushed` 且无 `in_flight` 时，远端缺失/零 OID 返回 `FirstCreate`，遇任意非零远端 OID 返回 `RemoteDiverged`（不推断远端已接受本地首推），纯判定零网络/DB I/O。
 - **`OX-122`（持久首建 intent 的 Q4 分类）：** 在 `src/ceres/github_sync/poller.rs` 新增完整纯分类器 `Q4PollClassifier` / `classify_poll_snapshot`：空 `last_pushed` 且已持久化首建 `in_flight` intent 时，远端缺失/零 OID 返回 `RemoteUnchanged { has_in_flight: true }`（保留原 intent 供 Q5 幂等重试），等于 `in_flight.new_oid` 返回 `SelfComplete`，其余非零远端 OID 返回 `RemoteDiverged`（绝不推断 GitHub 侧 merge），严格走 `OX-126` 纯接口。
 - **`OX-115`（poll SSH advertise 与取消边界）：** 在 `src/ceres/github_sync/poller.rs` 新增只读 `PollAdvertiser` trait、`SshPollAdvertiser` 与 `PollAdvertiseError`（仅通过配置钉住主机钥的 `ssh::connect` + `send_pack::begin_with_deadlines` 读取 `refs/heads/main` tip，零 cursor/intent 写句柄；认证失败、主机钥不匹配、超时与取消均返回具名错误，取消或错误时立即 `abort_transport()` 关闭底层 TCP 连接，保证在 deadline 内退出且不遗留后台 SSH 任务）。
+- **`OX-61`（单轮 poll 的快照分类）：** 在 `src/ceres/github_sync/poller.rs` 新增只读 `PollOnceVerdict`、`PollOnceError`、`poll_snapshot_from_cursor` 与 `poll_once_classify`（先走 `OX-115` 读远端 tip，失败即返回 `PollOnceError::Advertise` 不产出分类；再只读抓取 cursor 快照并脱离 DB/网络锁调用 `OX-54`/`OX-91`/`OX-122` 纯分类器，返回不带写句柄的只读判定 DTO 供 `OX-100`/`OX-92`/`OX-127` 独立 CAS 消费）。
 
 ## 模板漂移（GAP-07）
 

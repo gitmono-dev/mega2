@@ -8913,3 +8913,202 @@ async fn poll_advertise_auth_timeout_cancel() {
 
     mega2_core::github_sync::clear_held();
 }
+
+/// `OX-61` VER-1 (AC-1..AC-3):
+/// - Calls `OX-115` `SshPollAdvertiser` against fake SSH and classifies the
+///   persisted DB cursor snapshot via `OX-54`/`OX-91`/`OX-122` into a read-only
+///   `PollOnceVerdict` without mutating cursor rows or sending receive-pack
+///   commands.
+/// - Advertise failure returns `Err(PollOnceError::Advertise(_))` without
+///   producing a classification.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_once_advertise_and_classify() {
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            AdvertisedOid, GithubSyncCursorStorage, PollAdvertiseError, PollClassification,
+            PollOnceError, PrepareIntentRequest, SshPollAdvertiser, SyncIntentKey,
+            b3_it::StorageConnector, poll_once_classify,
+        },
+    };
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    use tokio_util::sync::CancellationToken;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let zero_oid = "0".repeat(40);
+    let current_tip = Arc::new(Mutex::new(zero_oid.clone()));
+    let received_sessions = Arc::new(Mutex::new(Vec::new()));
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox61.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&received_sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let binding = GithubSyncBinding {
+        id: "bind-ox61".to_owned(),
+        path: "/org/ox61".to_owned(),
+        remote: "acme/ox61".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+    let advertiser = SshPollAdvertiser::new(sync_cfg.clone());
+    let cancel = CancellationToken::new();
+
+    // 1. Empty binding + absent/zero remote -> FirstCreate (cursor still None).
+    let v_first = poll_once_classify(&binding, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("poll first create");
+    assert_eq!(v_first.advertised, AdvertisedOid::AbsentOrZero);
+    assert_eq!(v_first.classification, PollClassification::FirstCreate);
+    assert!(
+        cursor_storage
+            .get_cursor("bind-ox61")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. Seed existing cursor (`last_pushed = c1`, active `in_flight` -> `c2`).
+    let c1 = "1".repeat(40);
+    let c2 = "2".repeat(40);
+    let c3 = "3".repeat(40);
+    {
+        let mono = storage.mono_storage();
+        mono.base
+            .get_connection()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO github_sync_cursor \
+                     (binding_id, path, remote, last_pushed, generation, state) \
+                 VALUES ('bind-ox61', '/org/ox61', 'acme/ox61', $1, 2, 'idle')",
+                [c1.clone().into()],
+            ))
+            .await
+            .expect("seed cursor");
+    }
+    cursor_storage
+        .prepare_in_flight_intent(&PrepareIntentRequest {
+            key: SyncIntentKey {
+                binding_id: "bind-ox61".to_owned(),
+                remote: "acme/ox61".to_owned(),
+                local_oid: c2.clone(),
+                remote_old: c1.clone(),
+            },
+            path: "/org/ox61".to_owned(),
+            config_identity: Some("cfg-ox61".to_owned()),
+            outbox_row_id: Some(6101),
+        })
+        .await
+        .expect("prepare intent");
+    let cursor_before = cursor_storage
+        .get_cursor("bind-ox61")
+        .await
+        .unwrap()
+        .expect("seeded cursor");
+
+    // 2a. Remote == last_pushed (c1) with active intent -> RemoteUnchanged { has_in_flight: true }.
+    *current_tip.lock().unwrap() = c1.clone();
+    let v_unchanged = poll_once_classify(&binding, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("poll unchanged");
+    assert_eq!(
+        v_unchanged.classification,
+        PollClassification::RemoteUnchanged {
+            has_in_flight: true,
+        }
+    );
+    assert_eq!(v_unchanged.snapshot.generation, cursor_before.generation);
+
+    // 2b. Remote == in_flight.new_oid (c2) -> SelfComplete (still read-only!).
+    *current_tip.lock().unwrap() = c2.clone();
+    let v_self = poll_once_classify(&binding, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("poll self_complete");
+    assert_eq!(
+        v_self.classification,
+        PollClassification::SelfComplete {
+            matched_new_oid: c2.clone(),
+        }
+    );
+
+    // 2c. Remote == third OID (c3) -> RemoteDiverged (still read-only!).
+    *current_tip.lock().unwrap() = c3.clone();
+    let v_div = poll_once_classify(&binding, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("poll diverged");
+    assert_eq!(
+        v_div.classification,
+        PollClassification::RemoteDiverged {
+            observed_remote_oid: c3,
+            has_in_flight: true,
+        }
+    );
+
+    // AC-3: Zero cursor mutations and zero receive-pack commands sent.
+    let cursor_after = cursor_storage
+        .get_cursor("bind-ox61")
+        .await
+        .unwrap()
+        .expect("cursor after read-only polls");
+    assert_eq!(cursor_before, cursor_after);
+    assert!(
+        received_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|s| s.is_empty()),
+        "poll_once_classify must never send receive-pack commands"
+    );
+
+    // AC-1: Advertise failure returns Err(PollOnceError::Advertise(_)) without classification.
+    let bad_adv = SshPollAdvertiser::new(GithubSyncConfig {
+        ssh_user: "bad-user".to_owned(),
+        ..sync_cfg
+    });
+    let err = poll_once_classify(&binding, &cursor_storage, &bad_adv, &cancel)
+        .await
+        .expect_err("advertise error must abort round without classification");
+    assert!(
+        matches!(
+            err,
+            PollOnceError::Advertise(PollAdvertiseError::Auth { .. })
+        ),
+        "expected Advertise(Auth), got {err:?}"
+    );
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}

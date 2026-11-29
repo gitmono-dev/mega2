@@ -234,8 +234,9 @@ pub mod github_sync {
                 },
                 poller::{
                     AdvertisedOid, PollAdvertiseError, PollAdvertiser, PollClassification,
-                    PollClassifier, PollInFlightSnapshot, PollSnapshot, Q4PollClassifier,
-                    SshPollAdvertiser, classify_poll_snapshot,
+                    PollClassifier, PollInFlightSnapshot, PollOnceError, PollOnceVerdict,
+                    PollSnapshot, Q4PollClassifier, SshPollAdvertiser, classify_poll_snapshot,
+                    poll_once_classify, poll_snapshot_from_cursor,
                 },
                 send_pack::{
                     Advertisement, ForceReportFailureKind, ForceReportOutcome, PACK_WRITE_WINDOW,
