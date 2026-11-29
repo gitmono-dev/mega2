@@ -1541,6 +1541,19 @@ GitHub 出站同步状态变更复用既有 `storage_events` version-1 envelope�
 
 **裁决结论（GO）：** 四元组命名空间完整覆盖 poll-only 稳定身份且对 B3 多 binding 零静默截断，放行 `OX-85`。
 
+### 4. Worker 与 Operator 转换的唯一发射 Owner（`OX-85`，决策：**GO**）
+
+为杜绝同一已提交转换被双路重复发射，本节冻结 worker 与 operator 路径的**唯一事件 owner** 归属表（poll 归属与无事件转换见 `OX-104`）：
+
+| 已提交状态转换 | `data.transition` | 唯一发射 Owner | 禁止重复发射方 |
+| --- | --- | --- | --- |
+| 发送前 policy abort（第三 OID 分歧 / binding identity 不符 / 拒删默认分支） | `aborted` | 提交该 abort park CAS 的 **worker**（`OX-112`） | operator 路由 / poller |
+| 具名 operator `abort`（活跃 `in_flight` → `parked`/`operator_abort`） | `aborted` | 提交该 abort CAS 的 **operator 路由**（`OX-62`） | worker / poller |
+| 普通 worker 成功推送（GS-15 完整成功 + cursor/outbox 原子 CAS 提交） | `pushed` | 提交该成功 CAS 的 **worker**（`OX-52`） | operator 路由 / poller |
+| 具名 operator `force` 成功（GS-15 完整成功 + cursor CAS 提交） | `pushed` | 提交该成功 CAS 的 **operator 路由**（`OX-90`） | 普通 worker / poller |
+
+**裁决结论（GO）：** 四类 worker/operator 已提交转换均存在无歧义的单一提交方作为唯一事件 owner，无归属冲突，放行 `OX-104`。
+
 ## 模板漂移（GAP-07）
 
 **Closed 2026-09-20.** `docs/plan/plan-template.md` GC-12 / ER-01 /
