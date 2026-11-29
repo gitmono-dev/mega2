@@ -27,6 +27,18 @@ require_live_opt_in() {
     fi
 }
 
+# OX-119 AC-1..AC-2: Verify test-side PAT presence before any REST/SSH traffic.
+# Never prints the PAT value; only names the variable and stage.
+require_live_pat_present() {
+    local raw="${MEGA_TEST_GITHUB_TOKEN:-}"
+    local trimmed
+    trimmed="$(printf '%s' "$raw" | tr -d '[:space:]')"
+    if [[ -z "$trimmed" ]]; then
+        emit_guard "credentials" "missing_or_blank_pat" "MEGA_TEST_GITHUB_TOKEN must be non-empty"
+        return 2
+    fi
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -56,6 +68,9 @@ main() {
 
     # OX-21 AC-1: Fail closed before any REST or SSH request if opt-in is missing.
     require_live_opt_in
+
+    # OX-119 AC-1..AC-2: Verify test-side PAT presence before any REST or SSH call.
+    require_live_pat_present
 
     # OX-21 AC-3: Real-network dispatch remains fail-closed until OX-238.
     if [[ "$LIVE_DISPATCH_ENABLED" != "1" ]]; then

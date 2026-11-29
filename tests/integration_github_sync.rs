@@ -12054,3 +12054,104 @@ async fn live_opt_in_isolation() {
     rest_task.abort();
     ssh_task.abort();
 }
+
+/// `OX-119` VER-1 (AC-1..AC-2):
+/// - Explicit opt-in with missing or whitespace-only `MEGA_TEST_GITHUB_TOKEN`
+///   fails closed at `guard_stage=credentials` with zero REST/SSH requests.
+/// - Non-empty PAT passes `credentials` preflight without printing the secret
+///   and still hits `OX-21`'s pre-OX-238 `guard_stage=dispatch` gate with zero
+///   REST/SSH requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_credentials_preflight_no_requests() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+
+    let rest_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock rest");
+    let rest_addr = rest_listener.local_addr().unwrap();
+    let ssh_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock ssh");
+    let ssh_addr = ssh_listener.local_addr().unwrap();
+
+    let rest_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ssh_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rest_hits_c = Arc::clone(&rest_hits);
+    let rest_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = rest_listener.accept().await {
+            rest_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let ssh_hits_c = Arc::clone(&ssh_hits);
+    let ssh_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = ssh_listener.accept().await {
+            ssh_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    // AC-1: Missing or whitespace-only PAT fails closed at `credentials`.
+    for pat_case in [None, Some(""), Some("   \t\n  ")] {
+        let mut cmd = std::process::Command::new(&script);
+        cmd.arg("--worker-first-push")
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env_remove("MEGA_TEST_GITHUB_TOKEN")
+            .env("MEGA_TEST_GITHUB_NAMESPACE", "example-owner")
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{rest_addr}"))
+            .env("MEGA_TEST_GITHUB_SSH_HOST", ssh_addr.to_string());
+        if let Some(val) = pat_case {
+            cmd.env("MEGA_TEST_GITHUB_TOKEN", val);
+        }
+        let out = cmd.output().expect("execute github-sync-live.sh");
+        assert!(
+            !out.status.success(),
+            "missing/blank PAT {pat_case:?} must exit non-zero"
+        );
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains("guard_stage=credentials")
+                && combined.contains("guard_reason=missing_or_blank_pat")
+                && combined.contains("MEGA_TEST_GITHUB_TOKEN"),
+            "unexpected output for pat_case={pat_case:?}: {combined}"
+        );
+    }
+
+    // AC-2: Valid non-empty PAT passes `credentials` preflight without leaking PAT,
+    // and remains blocked by `OX-21`'s `dispatch` gate with zero network calls.
+    let sentinel_pat = "ghp_ox119_secret_token_never_echo";
+    let out_ok = std::process::Command::new(&script)
+        .arg("--worker-first-push")
+        .env("MEGA_TEST_GITHUB_LIVE", "1")
+        .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+        .env("MEGA_TEST_GITHUB_NAMESPACE", "example-owner")
+        .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{rest_addr}"))
+        .env("MEGA_TEST_GITHUB_SSH_HOST", ssh_addr.to_string())
+        .output()
+        .expect("execute github-sync-live.sh");
+    assert!(!out_ok.status.success());
+    let combined_ok = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out_ok.stdout),
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    assert!(
+        combined_ok.contains("guard_stage=dispatch")
+            && combined_ok.contains("guard_reason=live_dispatch_disabled_until_ox238"),
+        "expected OX-21 dispatch gate after PAT preflight: {combined_ok}"
+    );
+    assert!(
+        !combined_ok.contains(sentinel_pat),
+        "PAT secret must never be echoed in diagnostics"
+    );
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(rest_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(ssh_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    rest_task.abort();
+    ssh_task.abort();
+}
