@@ -22,7 +22,9 @@ use http::{
 use model::LoginUser;
 
 use crate::{
-    api::oauth::api_store::BrowserSessionStore, common::errors::MegaError,
+    api::{MonoApiServiceState, oauth::api_store::BrowserSessionStore},
+    common::errors::MegaError,
+    config::PushPolicy,
     jupiter::storage::user_storage::UserStorage,
 };
 
@@ -63,6 +65,21 @@ pub struct OptionalSessionUser(pub Option<LoginUser>);
 ///    `limit 2`, `NoSubscriber` to avoid logging secret bind values).
 /// 3. Otherwise rejects with HTTP `401 Unauthorized` ([`AuthRedirect`]).
 pub struct WriteActor(pub LoginUser);
+
+/// Profile-aware optional write actor for shared review/trunk endpoints (BRH-22).
+///
+/// Never rejects (`Rejection = Infallible`):
+/// - Under [`PushPolicy::Trunk`] (storage-only), immediately returns `None`
+///   without calling any identity backend (neither website session store nor PAT DB).
+/// - Under [`PushPolicy::Review`], reuses [`resolve_write_actor`] and maps
+///   missing/invalid credentials to `None`.
+pub struct MaybeWriteActor(pub Option<LoginUser>);
+
+impl FromRef<MonoApiServiceState> for PushPolicy {
+    fn from_ref(state: &MonoApiServiceState) -> Self {
+        state.storage.config().monorepo.push_policy.clone()
+    }
+}
 
 /// Shared write-actor resolution helper: cookie session first, then safe PAT
 /// lookup via [`UserStorage::authenticate_traces_access_token`]. Never logs
@@ -251,6 +268,27 @@ where
     }
 }
 
+impl<S> FromRequestParts<S> for MaybeWriteActor
+where
+    BrowserSessionStore: FromRef<S>,
+    UserStorage: FromRef<S>,
+    PushPolicy: FromRef<S>,
+    S: Send + Sync,
+{
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        if PushPolicy::from_ref(state) == PushPolicy::Trunk {
+            return Ok(Self(None));
+        }
+        let session_store = BrowserSessionStore::from_ref(state);
+        let user_storage = UserStorage::from_ref(state);
+        Ok(Self(
+            resolve_write_actor(parts, &session_store, &user_storage).await,
+        ))
+    }
+}
+
 // Backward-compatible extractor: `LoginUser` now maps to cookie session only.
 // Use `AccessTokenUser` explicitly where bearer token auth is required.
 impl<S> FromRequestParts<S> for LoginUser
@@ -285,6 +323,7 @@ mod tests {
     };
     use crate::{
         common::errors::MegaError,
+        config::PushPolicy,
         jupiter::storage::{base_storage::StorageConnector, user_storage::UserStorage},
     };
 
@@ -861,6 +900,407 @@ mod tests {
         assert!(
             !logs.contains(invalid_pat),
             "invalid PAT plaintext must never appear in debug logs"
+        );
+    }
+
+    async fn mono_state_for_policy(
+        policy: PushPolicy,
+        push_auth: Option<crate::config::PushAuth>,
+        session_store: BrowserSessionStore,
+        use_real_db: bool,
+    ) -> (Option<tempfile::TempDir>, super::MonoApiServiceState) {
+        use std::sync::Arc;
+
+        use crate::{
+            ceres::api_service::cache::GitObjectCache,
+            config::{PushTokenConfig, reload::ConfigHandle},
+            contract::policy::entitystore::SharedEntityStore,
+            jupiter::storage::Storage,
+        };
+
+        let (temp, mut storage) = if use_real_db {
+            let temp = tempfile::TempDir::new().unwrap();
+            let storage = crate::jupiter::tests::test_storage(temp.path()).await;
+            (Some(temp), storage)
+        } else {
+            (None, Storage::mock())
+        };
+
+        let mut config = (*storage.config()).clone();
+        config.monorepo.push_policy = policy;
+        config.git.push_auth = push_auth.clone();
+        if push_auth == Some(crate::config::PushAuth::Token) {
+            config.git.push_tokens = vec![PushTokenConfig {
+                name: "brh22-ci".to_owned(),
+                token: "brh22-push-token".to_owned(),
+                paths: Some(vec!["/".to_owned()]),
+            }];
+        }
+        let config = Arc::new(config);
+        storage.config_handle = ConfigHandle::from_arc(config.clone());
+        storage.config = config;
+
+        let state = super::MonoApiServiceState {
+            session_store,
+            git_object_cache: Arc::new(GitObjectCache {
+                connection: ::redis::aio::ConnectionManager::new_lazy_with_config(
+                    ::redis::Client::open("redis://127.0.0.1:6379").expect("open redis client"),
+                    ::redis::aio::ConnectionManagerConfig::new(),
+                )
+                .expect("lazy connection manager"),
+                prefix: "brh22-test".to_owned(),
+            }),
+            listen_addr: "http://127.0.0.1:0".to_owned(),
+            entity_store: Arc::new(SharedEntityStore::new()),
+            storage,
+        };
+        (temp, state)
+    }
+
+    async fn maybe_write_actor_only(
+        super::MaybeWriteActor(user): super::MaybeWriteActor,
+    ) -> String {
+        user.map(|u| u.username).unwrap_or_else(|| "none".into())
+    }
+
+    async fn write_and_maybe_actor(
+        super::WriteActor(required): super::WriteActor,
+        super::MaybeWriteActor(optional): super::MaybeWriteActor,
+    ) -> String {
+        format!(
+            "{}|{}",
+            required.username,
+            optional.map(|u| u.username).unwrap_or_else(|| "-".into())
+        )
+    }
+
+    async fn call_mono_router(
+        state: super::MonoApiServiceState,
+        handler: axum::routing::MethodRouter<super::MonoApiServiceState>,
+        request: Request<Body>,
+    ) -> (StatusCode, String) {
+        let router = Router::new().route("/probe", handler).with_state(state);
+        let response = router.oneshot(request).await.expect("router responds");
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        (status, String::from_utf8_lossy(&body).to_string())
+    }
+
+    #[tokio::test]
+    async fn maybe_actor_review_session() {
+        let (session_store, counter) = counting_state(vec![Ok(Some(user("review-alice")))]);
+        let (_temp, state) =
+            mono_state_for_policy(PushPolicy::Review, None, session_store, false).await;
+
+        let (status, body) = call_mono_router(
+            state,
+            get(maybe_write_actor_only),
+            Request::builder()
+                .uri("/probe")
+                .header(COOKIE, "better-auth.session_token=review-sess")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "review-alice");
+        assert_eq!(counter.call_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn maybe_actor_review_none() {
+        let (session_store, counter) = counting_state(vec![Ok(None)]);
+        let (_temp, state) =
+            mono_state_for_policy(PushPolicy::Review, None, session_store, false).await;
+
+        let (status, body) = call_mono_router(
+            state,
+            get(maybe_write_actor_only),
+            Request::builder()
+                .uri("/probe")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "none");
+        assert_eq!(counter.call_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn maybe_actor_trunk_token_none() {
+        let (session_store, _counter) = counting_state(vec![Ok(Some(user("should-not-resolve")))]);
+        let (_temp, state) = mono_state_for_policy(
+            PushPolicy::Trunk,
+            Some(crate::config::PushAuth::Token),
+            session_store,
+            true,
+        )
+        .await;
+        let pat = "brh22-valid-pat-trunk-token";
+        insert_access_token(&state.storage.user_storage(), 22001, "pat-owner", pat).await;
+
+        let (status, body) = call_mono_router(
+            state,
+            get(maybe_write_actor_only),
+            Request::builder()
+                .uri("/probe")
+                .header(COOKIE, "better-auth.session_token=ignored")
+                .header(http::header::AUTHORIZATION, format!("Bearer {pat}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "none");
+    }
+
+    #[tokio::test]
+    async fn maybe_actor_trunk_token_no_backend_calls() {
+        use std::{
+            io::Write,
+            sync::{Arc, Mutex},
+        };
+
+        use tracing::instrument::WithSubscriber;
+
+        #[derive(Clone)]
+        struct WarnCapture(Arc<Mutex<Vec<u8>>>);
+        impl Write for WarnCapture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // First: real DB containing a valid PAT + CountingSessionStore returning None
+        // (so if trunk short-circuit were absent, session store would increment AND PAT would resolve).
+        let (session_store, counter) = counting_state(vec![Ok(None)]);
+        let (_temp, state) = mono_state_for_policy(
+            PushPolicy::Trunk,
+            Some(crate::config::PushAuth::Token),
+            session_store,
+            true,
+        )
+        .await;
+        let pat = "brh22-trunk-token-no-backend-pat";
+        insert_access_token(&state.storage.user_storage(), 22002, "pat-owner", pat).await;
+
+        let (status, body) = call_mono_router(
+            state,
+            get(maybe_write_actor_only),
+            Request::builder()
+                .uri("/probe")
+                .header(COOKIE, "better-auth.session_token=ignored")
+                .header(http::header::AUTHORIZATION, format!("Bearer {pat}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "none");
+        assert_eq!(
+            counter.call_count(),
+            0,
+            "trunk + push_auth=token must make 0 session-store calls"
+        );
+
+        // Second: disconnected mock DB + Bearer header must produce 0 PAT lookup failures/calls.
+        let (mock_session_store, mock_counter) = counting_state(vec![Ok(None)]);
+        let (_temp2, mock_state) = mono_state_for_policy(
+            PushPolicy::Trunk,
+            Some(crate::config::PushAuth::Token),
+            mock_session_store,
+            false,
+        )
+        .await;
+        let capture = WarnCapture(Arc::new(Mutex::new(Vec::new())));
+        let writer = capture.clone();
+        let subscriber = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .without_time()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        let (mock_status, mock_body) = call_mono_router(
+            mock_state,
+            get(maybe_write_actor_only),
+            Request::builder()
+                .uri("/probe")
+                .header(http::header::AUTHORIZATION, "Bearer any-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .with_subscriber(subscriber)
+        .await;
+        assert_eq!(mock_status, StatusCode::OK);
+        assert_eq!(mock_body, "none");
+        assert_eq!(mock_counter.call_count(), 0);
+        let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            !logs.contains("WriteActor:"),
+            "trunk + push_auth=token must never touch PAT lookup backend"
+        );
+    }
+
+    #[tokio::test]
+    async fn maybe_actor_trunk_open_none() {
+        let (session_store, _counter) = counting_state(vec![Ok(Some(user("should-not-resolve")))]);
+        let (_temp, state) = mono_state_for_policy(
+            PushPolicy::Trunk,
+            Some(crate::config::PushAuth::None),
+            session_store,
+            true,
+        )
+        .await;
+        let pat = "brh22-valid-pat-trunk-open";
+        insert_access_token(&state.storage.user_storage(), 22003, "pat-owner", pat).await;
+
+        let (status, body) = call_mono_router(
+            state,
+            get(maybe_write_actor_only),
+            Request::builder()
+                .uri("/probe")
+                .header(COOKIE, "better-auth.session_token=ignored")
+                .header(http::header::AUTHORIZATION, format!("Bearer {pat}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "none");
+    }
+
+    #[tokio::test]
+    async fn maybe_actor_trunk_open_no_backend_calls() {
+        use std::{
+            io::Write,
+            sync::{Arc, Mutex},
+        };
+
+        use tracing::instrument::WithSubscriber;
+
+        #[derive(Clone)]
+        struct WarnCapture(Arc<Mutex<Vec<u8>>>);
+        impl Write for WarnCapture {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (session_store, counter) = counting_state(vec![Ok(None)]);
+        let (_temp, state) = mono_state_for_policy(
+            PushPolicy::Trunk,
+            Some(crate::config::PushAuth::None),
+            session_store,
+            true,
+        )
+        .await;
+        let pat = "brh22-trunk-open-no-backend-pat";
+        insert_access_token(&state.storage.user_storage(), 22004, "pat-owner", pat).await;
+
+        let (status, body) = call_mono_router(
+            state,
+            get(maybe_write_actor_only),
+            Request::builder()
+                .uri("/probe")
+                .header(COOKIE, "better-auth.session_token=ignored")
+                .header(http::header::AUTHORIZATION, format!("Bearer {pat}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "none");
+        assert_eq!(
+            counter.call_count(),
+            0,
+            "trunk + push_auth=none must make 0 session-store calls"
+        );
+
+        let (mock_session_store, mock_counter) = counting_state(vec![Ok(None)]);
+        let (_temp2, mock_state) = mono_state_for_policy(
+            PushPolicy::Trunk,
+            Some(crate::config::PushAuth::None),
+            mock_session_store,
+            false,
+        )
+        .await;
+        let capture = WarnCapture(Arc::new(Mutex::new(Vec::new())));
+        let writer = capture.clone();
+        let subscriber = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .without_time()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+        let (mock_status, mock_body) = call_mono_router(
+            mock_state,
+            get(maybe_write_actor_only),
+            Request::builder()
+                .uri("/probe")
+                .header(http::header::AUTHORIZATION, "Bearer any-token")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .with_subscriber(subscriber)
+        .await;
+        assert_eq!(mock_status, StatusCode::OK);
+        assert_eq!(mock_body, "none");
+        assert_eq!(mock_counter.call_count(), 0);
+        let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            !logs.contains("WriteActor:"),
+            "trunk + push_auth=none must never touch PAT lookup backend"
+        );
+    }
+
+    #[tokio::test]
+    async fn actor_single_session_lookup() {
+        let (session_store, counter) = counting_state(vec![
+            Ok(Some(user("first-actor"))),
+            Ok(Some(user("second-actor-must-not-be-read"))),
+        ]);
+        let (_temp, state) =
+            mono_state_for_policy(PushPolicy::Review, None, session_store, false).await;
+
+        let (status, body) = call_mono_router(
+            state,
+            get(write_and_maybe_actor),
+            Request::builder()
+                .uri("/probe")
+                .header(COOKIE, "better-auth.session_token=shared-sess")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body, "first-actor|first-actor",
+            "WriteActor and MaybeWriteActor in the same request must see the same cached subject"
+        );
+        assert_eq!(
+            counter.call_count(),
+            1,
+            "WriteActor + MaybeWriteActor must consult the session store at most once per request"
         );
     }
 }
