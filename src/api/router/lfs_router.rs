@@ -129,7 +129,6 @@ pub(crate) fn lfs_upload_grant_redis_key(prefix: &str, grant: &RedactedLfsUpload
 
 /// Parses `X-Mega-LFS-Upload-Grant` from request headers into a redacted
 /// wrapper (shared between BRH-23 issuer tests and BRH-25 PUT verification).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn parse_lfs_upload_grant_header(headers: &HeaderMap) -> Option<RedactedLfsUploadGrant> {
     let raw = headers
         .get(LFS_UPLOAD_GRANT_HEADER)
@@ -139,6 +138,53 @@ pub(crate) fn parse_lfs_upload_grant_header(headers: &HeaderMap) -> Option<Redac
         return None;
     }
     Some(RedactedLfsUploadGrant(raw.to_owned()))
+}
+
+/// Verifies a review-mode mega2 fallback LFS PUT request's
+/// `X-Mega-LFS-Upload-Grant` header against Redis (single hashed-key `GET`,
+/// BRH-25) before reading any request body bytes or writing object storage.
+async fn verify_review_lfs_upload_grant(
+    state: &MonoApiServiceState,
+    headers: &HeaderMap,
+    oid: &str,
+) -> Result<LfsUploadGrantRecord, Box<Response<Body>>> {
+    let Some(grant) = parse_lfs_upload_grant_header(headers) else {
+        return Err(Box::new(lfs_error_response(
+            StatusCode::UNAUTHORIZED,
+            "LFS upload grant required".to_owned(),
+        )));
+    };
+    let key = lfs_upload_grant_redis_key(&state.git_object_cache.prefix, &grant);
+    let mut conn = state.git_object_cache.connection.clone();
+    let stored: Option<String> = match ::redis::cmd("GET").arg(&key).query_async(&mut conn).await {
+        Ok(val) => val,
+        Err(err) => {
+            tracing::error!(error = %err, "Failed to verify review LFS upload grant in Redis");
+            return Err(Box::new(lfs_error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to verify LFS upload grant".to_owned(),
+            )));
+        }
+    };
+    let Some(raw_json) = stored else {
+        return Err(Box::new(lfs_error_response(
+            StatusCode::UNAUTHORIZED,
+            "invalid or expired LFS upload grant".to_owned(),
+        )));
+    };
+    let Ok(record) = serde_json::from_str::<LfsUploadGrantRecord>(&raw_json) else {
+        return Err(Box::new(lfs_error_response(
+            StatusCode::UNAUTHORIZED,
+            "invalid LFS upload grant".to_owned(),
+        )));
+    };
+    if !record.oid.eq_ignore_ascii_case(oid) {
+        return Err(Box::new(lfs_error_response(
+            StatusCode::UNAUTHORIZED,
+            "LFS upload grant does not match object ID".to_owned(),
+        )));
+    }
+    Ok(record)
 }
 
 async fn issue_review_fallback_upload_grants(
@@ -172,9 +218,10 @@ async fn issue_review_fallback_upload_grants(
     }
 
     let mut conn = state.git_object_cache.connection.clone();
-    pipe.query_async::<()>(&mut conn)
-        .await
-        .map_err(|e| format!("failed to persist review LFS upload grant: {e}"))?;
+    if let Err(err) = pipe.query_async::<()>(&mut conn).await {
+        tracing::error!(error = %err, "Failed to persist review LFS upload grant in Redis");
+        return Err("failed to persist review LFS upload grant".to_owned());
+    }
 
     for (idx, grant) in grants {
         if let Some(actions) = batch_res.response.objects[idx].actions.as_mut()
@@ -716,6 +763,7 @@ pub async fn lfs_download_object(
     responses(
         (status = 200, description = "Object uploaded successfully", content_type = "application/vnd.git-lfs+json"),
         (status = 400, description = "Bad request", content_type = "application/vnd.git-lfs+json"),
+        (status = 401, description = "Unauthorized (review mode requires a valid upload grant)", content_type = "application/vnd.git-lfs+json"),
         (status = 404, description = "Object not found", content_type = "application/vnd.git-lfs+json"),
         (status = 500, description = "Internal server error")
     ),
@@ -727,14 +775,22 @@ pub async fn lfs_upload_object(
     Path(oid): Path<String>,
     req: Request<Body>,
 ) -> Result<Response<Body>, (StatusCode, String)> {
-    // Raw object upload is a capability URL issued by the (auth-gated) batch
-    // endpoint: `lfs_process_batch` requires a write token for `operation:
-    // upload` and registers the object metadata, and `lfs_upload_object`
-    // (handler) rejects any oid without that prior registration ("Not found").
-    // So an anonymous upload is impossible without first passing the batch gate.
-    // This endpoint is therefore not re-authenticated here — git-lfs does not
-    // reliably attach credentials to the transfer PUT, and returning 401
-    // mid-body would break the push with a broken pipe.
+    // Under review morphology (push_policy != Trunk), both `/info/lfs/objects/{oid}`
+    // and `/api/v1/lfs/objects/{oid}` require a valid `X-Mega-LFS-Upload-Grant`
+    // issued by `lfs_process_batch` (BRH-23/BRH-25), verified before reading any
+    // request body bytes or touching object storage, regardless of backend.
+    // Under trunk/storage-only morphology, the existing capability-URL model
+    // remains unchanged (ADR-BRH-02).
+    let is_review = state.storage.config().monorepo.push_policy != PushPolicy::Trunk;
+    let _review_grant = if is_review {
+        match verify_review_lfs_upload_grant(&state, req.headers(), &oid).await {
+            Ok(record) => Some(record),
+            Err(resp) => return Ok(*resp),
+        }
+    } else {
+        None
+    };
+
     let req_obj = RequestObject {
         oid,
         ..Default::default()
@@ -2373,6 +2429,555 @@ mod tests {
         assert!(
             keys.is_empty(),
             "trunk fallback batch must not write Redis grant keys"
+        );
+    }
+
+    struct CountingObjectStorage {
+        inner: std::sync::Arc<dyn crate::orbit_api::factory::MegaObjectStorageWithLog>,
+        put_calls: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl CountingObjectStorage {
+        fn wrap(
+            inner: crate::jupiter::storage::object_storage::MegaObjectStorageWrapper,
+        ) -> (
+            crate::jupiter::storage::object_storage::MegaObjectStorageWrapper,
+            std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        ) {
+            let put_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            let store = std::sync::Arc::new(Self {
+                inner: inner.inner,
+                put_calls: put_calls.clone(),
+            });
+            (
+                crate::jupiter::storage::object_storage::MegaObjectStorageWrapper { inner: store },
+                put_calls,
+            )
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::orbit_api::object_storage::MegaObjectStorage for CountingObjectStorage {
+        async fn put_stream(
+            &self,
+            key: &crate::orbit_api::object_storage::ObjectKey,
+            data: crate::orbit_api::object_storage::ObjectByteStream,
+            meta: crate::orbit_api::object_storage::ObjectMeta,
+        ) -> crate::orbit_api::error::OrbitResult<()> {
+            self.put_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.put_stream(key, data, meta).await
+        }
+
+        async fn get_stream(
+            &self,
+            key: &crate::orbit_api::object_storage::ObjectKey,
+        ) -> crate::orbit_api::error::OrbitResult<(
+            crate::orbit_api::object_storage::ObjectByteStream,
+            crate::orbit_api::object_storage::ObjectMeta,
+        )> {
+            self.inner.get_stream(key).await
+        }
+
+        async fn get_range_stream(
+            &self,
+            key: &crate::orbit_api::object_storage::ObjectKey,
+            start: u64,
+            end: Option<u64>,
+        ) -> crate::orbit_api::error::OrbitResult<(
+            crate::orbit_api::object_storage::ObjectByteStream,
+            crate::orbit_api::object_storage::ObjectMeta,
+        )> {
+            self.inner.get_range_stream(key, start, end).await
+        }
+
+        async fn exists(
+            &self,
+            key: &crate::orbit_api::object_storage::ObjectKey,
+        ) -> crate::orbit_api::error::OrbitResult<bool> {
+            self.inner.exists(key).await
+        }
+
+        async fn signed_url(
+            &self,
+            key: &crate::orbit_api::object_storage::ObjectKey,
+            method: axum::http::Method,
+            expiry: std::time::Duration,
+        ) -> crate::orbit_api::error::OrbitResult<Option<String>> {
+            self.inner.signed_url(key, method, expiry).await
+        }
+
+        async fn put_many(
+            &self,
+            objects: crate::orbit_api::object_storage::MultiObjectByteStream<'_>,
+            concurrency: usize,
+        ) -> crate::orbit_api::error::OrbitResult<()> {
+            self.put_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.put_many(objects, concurrency).await
+        }
+
+        async fn delete(
+            &self,
+            key: &crate::orbit_api::object_storage::ObjectKey,
+        ) -> crate::orbit_api::error::OrbitResult<()> {
+            self.inner.delete(key).await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::orbit_api::log_storage::LogStorage for CountingObjectStorage {
+        async fn append(
+            &self,
+            key: &crate::orbit_api::object_storage::ObjectKey,
+            data: crate::orbit_api::object_storage::ObjectByteStream,
+            meta: crate::orbit_api::object_storage::ObjectMeta,
+        ) -> crate::orbit_api::error::OrbitResult<()> {
+            self.inner.append(key, data, meta).await
+        }
+
+        async fn read_range(
+            &self,
+            key: &crate::orbit_api::object_storage::ObjectKey,
+            start: u64,
+            end: u64,
+        ) -> crate::orbit_api::error::OrbitResult<crate::orbit_api::object_storage::ObjectByteStream>
+        {
+            self.inner.read_range(key, start, end).await
+        }
+
+        async fn read_lines_range(
+            &self,
+            key: &crate::orbit_api::object_storage::ObjectKey,
+            start_line: u64,
+            end_line: u64,
+        ) -> crate::orbit_api::error::OrbitResult<crate::orbit_api::object_storage::ObjectByteStream>
+        {
+            self.inner.read_lines_range(key, start_line, end_line).await
+        }
+
+        async fn append_concurrently(
+            &self,
+            key: &crate::orbit_api::object_storage::ObjectKey,
+            data: crate::orbit_api::object_storage::ObjectByteStream,
+            meta: crate::orbit_api::object_storage::ObjectMeta,
+        ) -> crate::orbit_api::error::OrbitResult<()> {
+            self.inner.append_concurrently(key, data, meta).await
+        }
+
+        async fn load_manifest(
+            &self,
+            key: &crate::orbit_api::object_storage::ObjectKey,
+        ) -> crate::orbit_api::error::OrbitResult<crate::orbit_api::log_storage::LogManifest>
+        {
+            self.inner.load_manifest(key).await
+        }
+
+        async fn log_exists(
+            &self,
+            key: &crate::orbit_api::object_storage::ObjectKey,
+        ) -> crate::orbit_api::error::OrbitResult<bool> {
+            self.inner.log_exists(key).await
+        }
+    }
+
+    fn lfs_dual_alias_app(state: MonoApiServiceState) -> axum::Router {
+        let api_lfs: axum::Router = routers().with_state(state.clone()).into();
+        let info_lfs: axum::Router = lfs_routes().with_state(state).into();
+        api_lfs.nest("/info/lfs", info_lfs)
+    }
+
+    fn lfs_test_object_key(oid: &str) -> crate::orbit_api::object_storage::ObjectKey {
+        crate::orbit_api::object_storage::ObjectKey {
+            namespace: crate::orbit_api::object_storage::ObjectNamespace::Lfs,
+            key: oid.to_owned(),
+        }
+    }
+
+    async fn issue_batch_grant(
+        state: &MonoApiServiceState,
+        auth_header: &HeaderValue,
+        payload: &[u8],
+    ) -> (String, String) {
+        use tower::ServiceExt;
+
+        let oid = hex::encode(Sha256::digest(payload));
+        let resp = lfs_dual_alias_app(state.clone())
+            .oneshot(batch_request(
+                "upload",
+                &oid,
+                payload.len() as i64,
+                Some(auth_header),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let batch = read_batch_response(resp).await;
+        let grant = batch.objects[0].actions.as_ref().unwrap()[&Action::Upload]
+            .header
+            .get(LFS_UPLOAD_GRANT_HEADER)
+            .expect("review fallback batch must issue upload grant")
+            .clone();
+        (oid, grant)
+    }
+
+    #[tokio::test]
+    async fn review_put_with_grant() {
+        use tower::ServiceExt;
+
+        let (_temp, state) = review_lfs_state(true).await;
+        let pat = "brh25-put-with-grant-pat";
+        insert_pat(&state, 701, "alice", pat).await;
+        let auth = bearer_headers(pat);
+        let payload = b"brh25 review fallback upload payload".to_vec();
+        let (oid, grant) =
+            issue_batch_grant(&state, auth.get(AUTHORIZATION).unwrap(), &payload).await;
+
+        let resp = lfs_dual_alias_app(state.clone())
+            .oneshot(
+                Request::put(format!("/info/lfs/objects/{oid}"))
+                    .header(LFS_UPLOAD_GRANT_HEADER, grant)
+                    .body(Body::from(payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            state
+                .storage
+                .lfs_service
+                .obj_storage
+                .inner
+                .exists(&lfs_test_object_key(&oid))
+                .await
+                .unwrap(),
+            "authorized review PUT must persist object"
+        );
+        cleanup_redis_prefix(&state).await;
+    }
+
+    #[tokio::test]
+    async fn review_put_info_alias_without_grant_is_401() {
+        use tower::ServiceExt;
+
+        let (_temp, state) = review_lfs_state(true).await;
+        let pat = "brh25-info-no-grant-pat";
+        insert_pat(&state, 702, "alice", pat).await;
+        let auth = bearer_headers(pat);
+        let payload = b"brh25 info alias missing grant".to_vec();
+        let (oid, _grant) =
+            issue_batch_grant(&state, auth.get(AUTHORIZATION).unwrap(), &payload).await;
+
+        let resp = lfs_dual_alias_app(state.clone())
+            .oneshot(
+                Request::put(format!("/info/lfs/objects/{oid}"))
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        cleanup_redis_prefix(&state).await;
+    }
+
+    #[tokio::test]
+    async fn review_put_api_alias_without_grant_is_401() {
+        use tower::ServiceExt;
+
+        let (_temp, state) = review_lfs_state(true).await;
+        let pat = "brh25-api-no-grant-pat";
+        insert_pat(&state, 703, "alice", pat).await;
+        let auth = bearer_headers(pat);
+        let payload = b"brh25 api alias missing grant".to_vec();
+        let (oid, grant) =
+            issue_batch_grant(&state, auth.get(AUTHORIZATION).unwrap(), &payload).await;
+
+        let app = lfs_dual_alias_app(state.clone());
+        let resp_denied = app
+            .clone()
+            .oneshot(
+                Request::put(format!("/api/v1/lfs/objects/{oid}"))
+                    .body(Body::from(payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_denied.status(), StatusCode::UNAUTHORIZED);
+
+        // Positive control: `/api/v1/lfs/objects/{oid}` accepts valid grant.
+        let resp_ok = app
+            .oneshot(
+                Request::put(format!("/api/v1/lfs/objects/{oid}"))
+                    .header(LFS_UPLOAD_GRANT_HEADER, grant)
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ok.status(), StatusCode::OK);
+        cleanup_redis_prefix(&state).await;
+    }
+
+    #[tokio::test]
+    async fn review_put_s3_backend_without_grant_is_401() {
+        use tower::ServiceExt;
+
+        let (_temp, mut state) = review_lfs_state(true).await;
+        state.storage.lfs_service.obj_storage = PresigningObjectStorage::wrapper();
+        let pat = "brh25-s3-no-grant-pat";
+        insert_pat(&state, 704, "carol", pat).await;
+        let auth = bearer_headers(pat);
+        let payload = b"brh25 s3 direct put without grant".to_vec();
+        let oid = hex::encode(Sha256::digest(&payload));
+
+        // Register metadata via review batch on presigning (s3compatible-like) backend.
+        let batch_resp = lfs_dual_alias_app(state.clone())
+            .oneshot(batch_request(
+                "upload",
+                &oid,
+                payload.len() as i64,
+                auth.get(AUTHORIZATION),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(batch_resp.status(), StatusCode::OK);
+
+        let app = lfs_dual_alias_app(state.clone());
+        let resp_info = app
+            .clone()
+            .oneshot(
+                Request::put(format!("/info/lfs/objects/{oid}"))
+                    .body(Body::from(payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_info.status(), StatusCode::UNAUTHORIZED);
+
+        let resp_api = app
+            .oneshot(
+                Request::put(format!("/api/v1/lfs/objects/{oid}"))
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_api.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn review_put_expired_grant_is_401() {
+        use tower::ServiceExt;
+
+        let (_temp, state) = review_lfs_state(true).await;
+        let pat = "brh25-expired-grant-pat";
+        insert_pat(&state, 705, "dave", pat).await;
+        let auth = bearer_headers(pat);
+        let payload = b"brh25 expired grant payload".to_vec();
+        let (oid, grant) =
+            issue_batch_grant(&state, auth.get(AUTHORIZATION).unwrap(), &payload).await;
+
+        let key = lfs_upload_grant_redis_key(
+            &state.git_object_cache.prefix,
+            &RedactedLfsUploadGrant(grant.clone()),
+        );
+        let mut conn = state.git_object_cache.connection.clone();
+        let _: i64 = ::redis::cmd("PEXPIRE")
+            .arg(&key)
+            .arg(1)
+            .query_async(&mut conn)
+            .await
+            .expect("expire grant key");
+        for _ in 0..50 {
+            let exists: i64 = ::redis::cmd("EXISTS")
+                .arg(&key)
+                .query_async(&mut conn)
+                .await
+                .expect("check expired key");
+            if exists == 0 {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        let resp = lfs_dual_alias_app(state.clone())
+            .oneshot(
+                Request::put(format!("/info/lfs/objects/{oid}"))
+                    .header(LFS_UPLOAD_GRANT_HEADER, grant)
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        cleanup_redis_prefix(&state).await;
+    }
+
+    #[tokio::test]
+    async fn review_put_wrong_oid_is_401() {
+        use tower::ServiceExt;
+
+        let (_temp, state) = review_lfs_state(true).await;
+        let pat = "brh25-wrong-oid-pat";
+        insert_pat(&state, 706, "eve", pat).await;
+        let auth = bearer_headers(pat);
+        let payload_a = b"brh25 object A".to_vec();
+        let payload_b = b"brh25 object B".to_vec();
+        let (_oid_a, grant_a) =
+            issue_batch_grant(&state, auth.get(AUTHORIZATION).unwrap(), &payload_a).await;
+        let (oid_b, _grant_b) =
+            issue_batch_grant(&state, auth.get(AUTHORIZATION).unwrap(), &payload_b).await;
+
+        let resp = lfs_dual_alias_app(state.clone())
+            .oneshot(
+                Request::put(format!("/info/lfs/objects/{oid_b}"))
+                    .header(LFS_UPLOAD_GRANT_HEADER, grant_a)
+                    .body(Body::from(payload_b))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        cleanup_redis_prefix(&state).await;
+    }
+
+    #[tokio::test]
+    async fn review_put_rejection_writes_nothing() {
+        use std::sync::atomic::Ordering;
+
+        use tower::ServiceExt;
+
+        let (_temp, mut state) = review_lfs_state(true).await;
+        let (counted_store, put_calls) =
+            CountingObjectStorage::wrap(state.storage.lfs_service.obj_storage.clone());
+        state.storage.lfs_service.obj_storage = counted_store;
+
+        let pat = "brh25-rejection-writes-nothing-pat";
+        insert_pat(&state, 707, "frank", pat).await;
+        let auth = bearer_headers(pat);
+        let payload_a = b"brh25 reject writes nothing A".to_vec();
+        let payload_b = b"brh25 reject writes nothing B".to_vec();
+        let (oid_a, grant_a) =
+            issue_batch_grant(&state, auth.get(AUTHORIZATION).unwrap(), &payload_a).await;
+        let (oid_b, _grant_b) =
+            issue_batch_grant(&state, auth.get(AUTHORIZATION).unwrap(), &payload_b).await;
+
+        let app = lfs_dual_alias_app(state.clone());
+
+        // Missing grant -> 401
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::put(format!("/info/lfs/objects/{oid_a}"))
+                    .body(Body::from(payload_a.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::UNAUTHORIZED);
+
+        // Invalid grant -> 401
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::put(format!("/api/v1/lfs/objects/{oid_a}"))
+                    .header(LFS_UPLOAD_GRANT_HEADER, "not-a-registered-grant")
+                    .body(Body::from(payload_a.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::UNAUTHORIZED);
+
+        // Wrong OID -> 401
+        let r3 = app
+            .oneshot(
+                Request::put(format!("/info/lfs/objects/{oid_b}"))
+                    .header(LFS_UPLOAD_GRANT_HEADER, grant_a)
+                    .body(Body::from(payload_b))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::UNAUTHORIZED);
+
+        assert_eq!(
+            put_calls.load(Ordering::SeqCst),
+            0,
+            "rejected review PUTs must never invoke object storage put_stream"
+        );
+        assert!(
+            !state
+                .storage
+                .lfs_service
+                .obj_storage
+                .inner
+                .exists(&lfs_test_object_key(&oid_a))
+                .await
+                .unwrap()
+        );
+        assert!(
+            !state
+                .storage
+                .lfs_service
+                .obj_storage
+                .inner
+                .exists(&lfs_test_object_key(&oid_b))
+                .await
+                .unwrap()
+        );
+        cleanup_redis_prefix(&state).await;
+    }
+
+    #[tokio::test]
+    async fn trunk_put_without_grant_succeeds() {
+        use tower::ServiceExt;
+
+        let token = "brh25-trunk-put-token";
+        let (_temp, state) = trunk_lfs_state_local(token).await;
+        let auth = bearer_headers(token);
+        let payload = b"brh25 trunk local put without grant".to_vec();
+        let oid = hex::encode(Sha256::digest(&payload));
+
+        let app = lfs_dual_alias_app(state.clone());
+        let batch_resp = app
+            .clone()
+            .oneshot(batch_request(
+                "upload",
+                &oid,
+                payload.len() as i64,
+                auth.get(AUTHORIZATION),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(batch_resp.status(), StatusCode::OK);
+        let batch = read_batch_response(batch_resp).await;
+        assert!(
+            !batch.objects[0].actions.as_ref().unwrap()[&Action::Upload]
+                .header
+                .contains_key(LFS_UPLOAD_GRANT_HEADER)
+        );
+
+        let put_resp = app
+            .oneshot(
+                Request::put(format!("/info/lfs/objects/{oid}"))
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(put_resp.status(), StatusCode::OK);
+        assert!(
+            state
+                .storage
+                .lfs_service
+                .obj_storage
+                .inner
+                .exists(&lfs_test_object_key(&oid))
+                .await
+                .unwrap(),
+            "trunk PUT without grant must persist object to local storage"
         );
     }
 }

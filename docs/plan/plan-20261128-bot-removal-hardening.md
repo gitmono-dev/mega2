@@ -2161,7 +2161,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`family child of REL-BRH-01（1/5）; plan release child of REL-BRH-G12`，ER-05 `PASS`，待本地签名提交）
 
 **Description:** 在 review 形态下（`push_policy != PushPolicy::Trunk`），`/info/lfs/objects/{oid}` 与 `/api/v1/lfs/objects/{oid}` 两个 PUT 别名一律要求携带与 OID 匹配的有效授权（由 BRH-23 签发）：
 - 授权缺失、过期、OID 不匹配或无效时，在读取请求体、写入对象之前直接返回 401；
@@ -2181,27 +2181,26 @@ repo 前缀形式的路径会被重写到 `/info/lfs`（`http_server.rs:1060-110
 
 | 事实 | 证据 |
 |---|---|
-| PUT 不做授权校验与既有语义 | `lfs_router.rs:97-105`、`:118-126`、`:587-621`；`handler.rs:320-409`（幂等、清理、`lfs.object.uploaded`） |
-| 两个别名都已挂载 | `http_server.rs:952-957`、`:1060-1100` |
-| storage-only / review LFS smoke 开关与汇总末行 | `docs/deploy-trunk.md:238-245`；`scripts/git_protocol_smoke_storage_only.sh:101-105`、`:470`、`:600-606`、`:657`；`scripts/git_protocol_smoke.sh:33-36`、`:304` |
-| 文档承诺不逐请求鉴权 | `docs/refactoring/protocol.md:1492`、`:1497-1498` |
+| review PUT 授权校验实现（双别名共用、先于读体与存储） | `src/api/router/lfs_router.rs:130-189`（`parse_lfs_upload_grant_header` 移除 `allow(dead_code)`、`verify_review_lfs_upload_grant` 单次 Redis SHA-256 哈希键 `GET`、缺/过期/无效/OID 不匹配返回 `401`、Redis 错误脱敏返回 `500`）、`:760-795`（`lfs_upload_object` 在读体前按 `push_policy != PushPolicy::Trunk` 校验授权，trunk 跳过不变，并声明 OpenAPI 401）；`src/ceres/lfs/handler.rs:368-374`（更新注释，既有幂等/清理/webhook 语义不变） |
+| ER-06 同卡文档核对 | `docs/manual/authz.md:59`、`docs/manual/authz.en.md:59` 与 `docs/refactoring/protocol.md:1492,1497-1498` 已同步登记 review 形态双别名 PUT 凭 batch 签发的 `X-Mega-LFS-Upload-Grant` 鉴权（缺/失效/OID 不符返回 401，与存储后端无关）及 storage-only 保持免授权不变 |
+| A/B、VER3（`s3compatible`）、ER-04 与 ER-05 实测（2026-11-29T17:32Z） | `cargo fmt --check` exit 0；`cargo clippy --all-targets --all-features -- -D warnings` 0 警告；`api::router::lfs_router::` 47/47（含全部 8 个 `(new)` 用例）；`integration_git_lfs -- --test-threads=1` 7/7；VER3 review + `s3compatible`（隔离 RustFS，sanitized）：batch 下发预签名直传 URL 且无 `X-Mega-LFS-Upload-Grant`（`S3_BATCH_PRESIGNED_NO_GRANT=PASS`）、直接无授权 PUT mega2 返回 `401`（`S3_DIRECT_MEGA2_PUT_NO_GRANT=401`）、`scripts/git_protocol_smoke.sh` 真实 LFS push/clone `10 passed, 0 failed`（含 `PASS: HTTP LFS push and clone`）；ER-04 review LFS smoke（`local`）`10 passed, 0 failed`、storage-only LFS smoke（`local`）`1 passed, 0 failed (0 skipped)`、双形态运行时 OpenAPI review 100 路由（`910a17a4…`）与 storage-only 37 路由（`f8c9e0b8…`）diff 均为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 3 P2） |
 
 **Acceptance criteria:**
 
-- [ ] 携带有效授权的 PUT 成功（new，`review_put_with_grant`）。
-- [ ] `/info/lfs/objects/{oid}` 不带授权时返回 401（new，`review_put_info_alias_without_grant_is_401`）。
-- [ ] `/api/v1/lfs/objects/{oid}` 不带授权时返回 401（new，`review_put_api_alias_without_grant_is_401`）。
-- [ ] `s3compatible` 后端下，直接对 mega2 发起不带授权的 PUT 返回 401（new，`review_put_s3_backend_without_grant_is_401`）。
-- [ ] 授权已过期时返回 401（new，`review_put_expired_grant_is_401`）。
-- [ ] 授权属于其它 OID 时返回 401（new，`review_put_wrong_oid_is_401`）。
-- [ ] 被拒绝的 PUT 不写入对象存储（new，`review_put_rejection_writes_nothing`）。
-- [ ] trunk（storage-only）+ `local` 存储下不带授权的 mega2 PUT 仍成功（new，`trunk_put_without_grant_succeeds`）。
+- [x] 携带有效授权的 PUT 成功（new，`review_put_with_grant`）。
+- [x] `/info/lfs/objects/{oid}` 不带授权时返回 401（new，`review_put_info_alias_without_grant_is_401`）。
+- [x] `/api/v1/lfs/objects/{oid}` 不带授权时返回 401（new，`review_put_api_alias_without_grant_is_401`）。
+- [x] `s3compatible` 后端下，直接对 mega2 发起不带授权的 PUT 返回 401（new，`review_put_s3_backend_without_grant_is_401`）。
+- [x] 授权已过期时返回 401（new，`review_put_expired_grant_is_401`）。
+- [x] 授权属于其它 OID 时返回 401（new，`review_put_wrong_oid_is_401`）。
+- [x] 被拒绝的 PUT 不写入对象存储（new，`review_put_rejection_writes_nothing`）。
+- [x] trunk（storage-only）+ `local` 存储下不带授权的 mega2 PUT 仍成功（new，`trunk_put_without_grant_succeeds`）。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::lfs_router::'`（含以下 `(new)` 用例：`review_put_with_grant`、`review_put_info_alias_without_grant_is_401`、`review_put_api_alias_without_grant_is_401`、`review_put_s3_backend_without_grant_is_401`、`review_put_expired_grant_is_401`、`review_put_wrong_oid_is_401`、`review_put_rejection_writes_nothing`、`trunk_put_without_grant_succeeds`）
-- [ ] `source .env.test && cargo test -p mega2 --test integration_git_lfs -- --test-threads=1`
-- [ ] review + `s3compatible`：签名直传的 LFS push 成功，以 sanitized 形式记录。
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::lfs_router::'`（含以下 `(new)` 用例：`review_put_with_grant`、`review_put_info_alias_without_grant_is_401`、`review_put_api_alias_without_grant_is_401`、`review_put_s3_backend_without_grant_is_401`、`review_put_expired_grant_is_401`、`review_put_wrong_oid_is_401`、`review_put_rejection_writes_nothing`、`trunk_put_without_grant_succeeds`）
+- [x] `source .env.test && cargo test -p mega2 --test integration_git_lfs -- --test-threads=1`
+- [x] review + `s3compatible`：签名直传的 LFS push 成功，以 sanitized 形式记录。
 
 > ER-04 全局表面门（不计入本卡 Verification 条目）：本卡改动 LFS（`lfs_router.rs`、`src/ceres/lfs/handler.rs`），验收时按「执行检查必备需求·ER-04」另行执行 review 与 storage-only 两个 LFS smoke 及双形态运行时 OpenAPI 取证。
 
@@ -3088,7 +3087,8 @@ R3（Claude）：
 - **BRH-12（2026-11-29T16:10Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `818c68a768c7c49c16aeeca6132fadb57698f95c`，PGP + DCO）；在 `src/api/router/repo_router.rs` 为 `POST /repo/clone` 接入 `WriteActor` + `ensure_admin`（鉴权先于 `sync_third_party_repo`）并补充 `#[utoipa::path]` 401/403 声明，新增 4 个具名单测（`clone_rejects_anonymous`、`clone_rejects_non_admin`、`clone_rejection_keeps_rows`、`clone_admin_passes_auth` via `env_lock` + `HTTPS_PROXY=http://127.0.0.1:1`），同步更新 `authz*.md` 与 `errors*.md:159`；`fmt`/`clippy` 0 警告，`api::router::repo_router::` 4/4；运行时取证：review 匿名 `POST /api/v1/repo/clone` 返回 `401`、纯内存 OpenAPI 401/403 核验 `true`、storage-only 37 路由基线 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
 - **BRH-13（2026-11-29T16:25Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，M2 Phase A 末卡，本地提交 `5018e260ad93ff95e7a4b193b616c381d11660a5`，PGP + DCO）；在 `src/api/router/artifacts_router.rs` 为 `authorize_artifacts_write` 增加 `actor: Option<&LoginUser>`（`push_auth=None` 匿名返回 401，`push_auth=Some(...)` 保持 `authorize_trunk_api_write` 不变），三个写 handler（`batch`/`commit`/`upload_object_fallback`）接入 `MaybeWriteActor` 并声明 OpenAPI 401，机械适配 `artifact_writes_call_trunk_write_gate`（断言不变），新增 5 个具名单测（含真实本地对象存储正向见证与 `push_auth=none` 匿名全流程），同步更新 `authz*.md` 与 `docs/refactoring/libra.md:31`；`fmt`/`clippy` 0 警告，`artifacts_router::` 8/8、`artifacts_storage_only_token_lifecycle` 1/1；运行时取证：review 路由唯一匹配 `POST /api/v1/repos/{repo}/artifacts/batch` 且匿名 POST `/demo/artifacts/batch` 返回 `401`、OpenAPI 三写操作 401 核验 `true`、storage-only 37 路由 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
 - **BRH-20（2026-11-29T16:44Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，M2 Phase B 首卡，本地提交 `4f848c5e6b60bc5f1e1a896c413d3716369f7a5c`，PGP + DCO）；在 `src/api/router/lfs_router.rs` 移除 `login_user_from_mono_access_token` 导入并将 `lfs_authenticated_user` 切换至 `user_storage().authenticate_traces_access_token(&token)`（`limit 2`、唯一非空 owner、`NoSubscriber` 屏蔽 SQL 调试输出），将 `enforce_lfs_access` 返回值扩展为 `Result<Option<String>, Box<Response<Body>>>` 供 `lfs_process_batch`（及 BRH-23）消费，保留 `enforce_trunk_lfs_access` 与 Basic/Bearer 解析不变；新增全部 6 个 `(new)` 具名单测（`lfs_basic_pat_resolves_owner`、`lfs_bearer_pat_resolves_owner`、`lfs_upload_batch_duplicate_pat_is_401`、`lfs_download_batch_duplicate_pat_is_401`、`lfs_lock_duplicate_pat_is_401`、`lfs_pat_not_logged`），同步更新 `docs/manual/authz.md` 与 `docs/manual/authz.en.md`；`fmt`/`clippy` 0 警告，`api::router::lfs_router::` 31/31、`integration_git_lfs` 7/7；ER-04 review LFS smoke（`local`）`10 passed, 0 failed`（含 `PASS: HTTP LFS push and clone`）、storage-only LFS smoke（`local`）`1 passed, 0 failed (0 skipped)`、双形态运行时 OpenAPI review 100 路由（`910a17a4…`）与 storage-only 37 路由（`f8c9e0b8…`）diff 均为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 2 P2）。
-- **BRH-23（2026-11-29T17:10Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`）；在 `src/ceres/lfs/handler.rs` 引入 `LfsUploadTarget { url, is_fallback }` 与 `BatchProcessResult { response, fallback_upload_indices }` 并将 `is_review = (push_policy != PushPolicy::Trunk)` 显式传入 `lfs_process_batch`；在 `src/api/router/lfs_router.rs` 定义共享脱敏类型 `RedactedLfsUploadGrant`（`Debug`/`Display` 固定输出 `[REDACTED]`）、`parse_lfs_upload_grant_header`、`LfsUploadGrantRecord`、`lfs_upload_grant_redis_key` 与 `issue_review_fallback_upload_grants`，对 review 回落 upload action 单 `redis::pipe()` 批量写入 SHA-256 哈希键（`SET EX 3600`，值 `{oid, size, username}`）并下发 `X-Mega-LFS-Upload-Grant` 与对齐 3600s 的 `expires_at`（trunk 与签名直传均不签发）；新增全部 8 个 `(new)` 具名单测，`fmt`/`clippy` 0 警告，`lfs_router::` 39/39、`ceres::lfs::handler::` 17/17、`integration_git_lfs` 7/7，ER-04 双 LFS smoke（review `10 passed, 0 failed`、storage-only `1 passed, 0 failed`）与双形态 OpenAPI diff 均为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 3 P2），作精确 PGP + DCO 本地提交。
+- **BRH-23（2026-11-29T17:10Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `4a0a3a207c946a1bdae87c2b6521f57d5e2d7dc3`，PGP + DCO）；在 `src/ceres/lfs/handler.rs` 引入 `LfsUploadTarget { url, is_fallback }` 与 `BatchProcessResult { response, fallback_upload_indices }` 并将 `is_review = (push_policy != PushPolicy::Trunk)` 显式传入 `lfs_process_batch`；在 `src/api/router/lfs_router.rs` 定义共享脱敏类型 `RedactedLfsUploadGrant`（`Debug`/`Display` 固定输出 `[REDACTED]`）、`parse_lfs_upload_grant_header`、`LfsUploadGrantRecord`、`lfs_upload_grant_redis_key` 与 `issue_review_fallback_upload_grants`，对 review 回落 upload action 单 `redis::pipe()` 批量写入 SHA-256 哈希键（`SET EX 3600`，值 `{oid, size, username}`）并下发 `X-Mega-LFS-Upload-Grant` 与对齐 3600s 的 `expires_at`（trunk 与签名直传均不签发）；新增全部 8 个 `(new)` 具名单测，`fmt`/`clippy` 0 警告，`lfs_router::` 39/39、`ceres::lfs::handler::` 17/17、`integration_git_lfs` 7/7，ER-04 双 LFS smoke（review `10 passed, 0 failed`、storage-only `1 passed, 0 failed`）与双形态 OpenAPI diff 均为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 3 P2）。
+- **BRH-25（2026-11-29T17:26Z）：** `in-progress`/`locally-accepted`（`family child of REL-BRH-01（1/5）; plan release child of REL-BRH-G12`）；在 `src/api/router/lfs_router.rs` 为 review 形态（`push_policy != PushPolicy::Trunk`）的 `lfs_upload_object`（覆盖 `/info/lfs/objects/{oid}` 与 `/api/v1/lfs/objects/{oid}` 双别名，与后端无关）新增读体前 `verify_review_lfs_upload_grant`（复用 `parse_lfs_upload_grant_header` 与单次 Redis SHA-256 哈希键 `GET`，缺/过期/无效/OID 不匹配直接返回 `401` 且零写入；trunk 保持免授权不变），同步 `src/ceres/lfs/handler.rs` 注释及 `docs/manual/authz*.md`、`docs/refactoring/protocol.md`；新增全部 8 个 `(new)` 具名单测，`fmt`/`clippy` 0 警告，`lfs_router::` 47/47、`integration_git_lfs` 7/7，VER3 review + `s3compatible`（RustFS，sanitized）预签名直传 LFS smoke `10 passed, 0 failed`（且直连无授权 mega2 PUT 返回 `401`），ER-04 双 `local` LFS smoke（review `10 passed, 0 failed`、storage-only `1 passed, 0 failed`）与双形态 OpenAPI diff 均为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 3 P2），作精确 PGP + DCO 本地提交。
 
 ### 基线
 

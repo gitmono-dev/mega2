@@ -365,12 +365,12 @@ pub async fn lfs_upload_object(
         return Err(GitLFSError::GeneralError(String::from("Not found ")));
     };
 
-    // Content-addressed immutability. The raw transfer PUT is a capability URL
-    // issued by the auth-gated batch endpoint and is not itself per-request
-    // authenticated, so verify the uploaded bytes actually address the claimed
-    // OID (LFS uses sha256) and match the registered size. This makes objects
-    // immutable by content: an unauthenticated PUT can only (re)store the exact
-    // bytes that hash to the OID — it cannot corrupt or spoof an existing one.
+    // Content-addressed immutability. Under review morphology, the router gate
+    // verifies the batch-issued `X-Mega-LFS-Upload-Grant` before calling into
+    // this handler (BRH-25); under trunk/storage-only morphology, the raw PUT
+    // remains a capability URL issued by the auth-gated batch endpoint. In all
+    // modes we verify the uploaded bytes actually address the claimed OID (LFS
+    // uses sha256) and match the registered size, keeping objects immutable.
     if body_bytes.len() as i64 != meta.size {
         return Err(GitLFSError::GeneralError(format!(
             "Invalid LFS upload: size {} does not match registered size {} for oid {}",
