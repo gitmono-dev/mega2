@@ -16,7 +16,7 @@ use crate::{
     common::errors::MegaError,
     jupiter::storage::{
         base_storage::{BaseStorage, StorageConnector},
-        github_sync_outbox::GithubSyncOutboxStorage,
+        github_sync_outbox::{GithubSyncOutboxStorage, OutboxCompleteOutcome},
     },
 };
 
@@ -61,6 +61,13 @@ pub struct PreparedInFlightIntent {
     pub cursor: github_sync_cursor::Model,
     pub intent: SyncIntentRecord,
     pub idempotent_replay: bool,
+}
+
+/// Outcome of atomic cursor + outbox + intent completion (`OX-14`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompletedCursorCas {
+    pub cursor: github_sync_cursor::Model,
+    pub intent: SyncIntentRecord,
 }
 
 /// Caller-supplied preconditions checked read-only inside the completion SQL
@@ -570,6 +577,129 @@ impl GithubSyncCursorStorage {
             intent_id,
             _marker: PhantomData,
         })
+    }
+
+    /// Atomically commit a confirmed push inside `txn` by consuming a
+    /// same-transaction [`CursorCasPermit<'txn>`] (`OX-14`).
+    ///
+    /// - Re-verifies `permit.verify_txn(txn)` (AC-1).
+    /// - Executes a single-statement cursor SQL CAS updating `last_pushed`,
+    ///   clearing `in_flight_*`, resetting state to `idle`, and incrementing
+    ///   `generation` (AC-2, AC-3, AC-4).
+    /// - Marks the outbox row completed in the same `txn` via `OX-186`
+    ///   `complete_if_token` (AC-5).
+    /// - Marks the durable `github_sync_intent` record `completed` while
+    ///   preserving its original `remote_old` (AC-7).
+    ///
+    /// On any failure, returns `Err` so the caller rolls back `txn` and leaves
+    /// neither cursor nor outbox half-completed (AC-6).
+    pub async fn complete_push_with_permit_in_txn<'txn>(
+        txn: &'txn DatabaseTransaction,
+        permit: CursorCasPermit<'txn>,
+    ) -> Result<CompletedCursorCas, CursorStorageError> {
+        permit.verify_txn(txn).await?;
+        let pre = permit.precondition();
+        let binding_id = &pre.intent_key.binding_id;
+
+        let updated_row = txn
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                format!(
+                    "UPDATE github_sync_cursor \
+                     SET last_pushed = $4, \
+                         in_flight_new_oid = NULL, \
+                         in_flight_remote_old = NULL, \
+                         in_flight_outbox_row_id = NULL, \
+                         state = 'idle', \
+                         park_reason = NULL, \
+                         generation = generation + 1, \
+                         updated_at = now() \
+                     WHERE binding_id = $1 \
+                       AND last_pushed IS NOT DISTINCT FROM $2 \
+                       AND generation = $3 \
+                       AND remote = $5 \
+                       AND in_flight_new_oid = $4 \
+                       AND in_flight_remote_old = $6 \
+                     RETURNING {CURSOR_COLUMNS}"
+                ),
+                [
+                    binding_id.clone().into(),
+                    Value::String(pre.expected_last_pushed.clone()),
+                    pre.expected_generation.into(),
+                    pre.intent_key.local_oid.clone().into(),
+                    pre.intent_key.remote.clone().into(),
+                    pre.intent_key.remote_old.clone().into(),
+                ],
+            ))
+            .await?
+            .ok_or_else(|| CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.clone(),
+                reason: "cursor CAS affected 0 rows (stale generation or concurrent mutation)"
+                    .to_owned(),
+            })?;
+        let updated_cursor = cursor_from_row(&updated_row)?;
+
+        let outbox_outcome =
+            GithubSyncOutboxStorage::complete_if_token(txn, pre.outbox_row_id, &pre.lease_token)
+                .await
+                .map_err(|e| CursorStorageError::Other(e.to_string()))?;
+        if outbox_outcome != OutboxCompleteOutcome::Completed {
+            return Err(CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.clone(),
+                reason: format!(
+                    "outbox row {} lease fence mismatch during atomic completion",
+                    pre.outbox_row_id
+                ),
+            });
+        }
+
+        let intent_row = txn
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                format!(
+                    "UPDATE github_sync_intent \
+                     SET status = 'completed', completed_at = COALESCE(completed_at, now()) \
+                     WHERE intent_id = $1 \
+                     RETURNING {INTENT_COLUMNS}"
+                ),
+                [permit.intent_id().into()],
+            ))
+            .await?
+            .ok_or_else(|| CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.clone(),
+                reason: format!("durable intent {} missing", permit.intent_id()),
+            })?;
+        let intent = intent_from_row(&intent_row)?;
+
+        Ok(CompletedCursorCas {
+            cursor: updated_cursor,
+            intent,
+        })
+    }
+
+    /// Execute `OX-189` permit issuance and `OX-14` atomic cursor + outbox +
+    /// intent completion in a single SQL transaction, rolling back cleanly on
+    /// any failure.
+    pub async fn complete_push_atomic(
+        &self,
+        pre: &CursorCasPrecondition,
+    ) -> Result<CompletedCursorCas, CursorStorageError> {
+        let txn = self.get_connection().begin().await?;
+        let result = async {
+            let permit = Self::issue_cas_permit_in_txn(&txn, pre).await?;
+            Self::complete_push_with_permit_in_txn(&txn, permit).await
+        }
+        .await;
+        match result {
+            Ok(completed) => {
+                txn.commit().await?;
+                Ok(completed)
+            }
+            Err(err) => {
+                let _ = txn.rollback().await;
+                Err(err)
+            }
+        }
     }
 }
 
@@ -1126,5 +1256,224 @@ mod tests {
                 .unwrap(),
             intent_before
         );
+    }
+
+    #[tokio::test]
+    async fn cursor_success_cas_and_stale_generation() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let storage = test_storage(temp.path()).await;
+        let zero_oid = "0".repeat(40);
+        let oid_1 = "e".repeat(40);
+
+        let (cursor_storage, outbox_storage, claimed, prepared) =
+            seed_claimed_outbox_and_prepared_intent(
+                &storage,
+                "bind-cas",
+                "git@github.com:org/cas.git",
+                &zero_oid,
+                &oid_1,
+            )
+            .await;
+
+        let valid_pre = CursorCasPrecondition {
+            expected_last_pushed: None,
+            intent_key: prepared.intent.key.clone(),
+            expected_generation: prepared.cursor.generation,
+            outbox_row_id: claimed.row_id(),
+            lease_token: claimed.lease_token.clone(),
+        };
+
+        // Stale generation is rejected without mutating cursor or outbox.
+        let mut stale_gen = valid_pre.clone();
+        stale_gen.expected_generation += 1;
+        assert!(matches!(
+            cursor_storage.complete_push_atomic(&stale_gen).await,
+            Err(CursorStorageError::PreconditionMismatch { .. })
+        ));
+        assert_eq!(
+            cursor_storage
+                .get_cursor("bind-cas")
+                .await
+                .unwrap()
+                .unwrap()
+                .last_pushed,
+            None
+        );
+
+        // Valid permit atomically updates last_pushed, clears in_flight, increments generation,
+        // completes the outbox row, and preserves original remote_old in completed intent record.
+        let completed = cursor_storage
+            .complete_push_atomic(&valid_pre)
+            .await
+            .expect("valid CAS succeeds");
+        assert_eq!(
+            completed.cursor.last_pushed.as_deref(),
+            Some(oid_1.as_str())
+        );
+        assert_eq!(completed.cursor.in_flight_new_oid, None);
+        assert_eq!(completed.cursor.in_flight_remote_old, None);
+        assert_eq!(completed.cursor.in_flight_outbox_row_id, None);
+        assert_eq!(completed.cursor.generation, prepared.cursor.generation + 1);
+        assert_eq!(completed.cursor.state, "idle");
+        assert_eq!(completed.intent.status, "completed");
+        assert_eq!(completed.intent.key.remote_old, zero_oid);
+
+        // Outbox row is now completed and no longer claimable by OX-34.
+        let still_claimable = GithubSyncOutboxStorage::claim_next_fifo(
+            outbox_storage.get_connection(),
+            "bind-cas",
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        assert!(still_claimable.is_none());
+
+        // Re-running with now-stale generation fails cleanly.
+        assert!(matches!(
+            cursor_storage.complete_push_atomic(&valid_pre).await,
+            Err(CursorStorageError::PreconditionMismatch { .. })
+        ));
+
+        // Durable intent record still exposes original `remote_old` (AC-7).
+        let persisted_intent = cursor_storage
+            .get_intent_for_outbox_row(claimed.row_id())
+            .await
+            .unwrap()
+            .expect("completed intent preserved");
+        assert_eq!(persisted_intent.key.remote_old, zero_oid);
+        assert_eq!(persisted_intent.status, "completed");
+    }
+
+    #[tokio::test]
+    async fn cursor_and_outbox_completion_atomic_rollback() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let storage = test_storage(temp.path()).await;
+        let zero_oid = "0".repeat(40);
+        let oid_1 = "f".repeat(40);
+
+        let (cursor_storage, outbox_storage, claimed, prepared) =
+            seed_claimed_outbox_and_prepared_intent(
+                &storage,
+                "bind-atomic",
+                "git@github.com:org/atomic.git",
+                &zero_oid,
+                &oid_1,
+            )
+            .await;
+
+        let pre = CursorCasPrecondition {
+            expected_last_pushed: None,
+            intent_key: prepared.intent.key.clone(),
+            expected_generation: prepared.cursor.generation,
+            outbox_row_id: claimed.row_id(),
+            lease_token: claimed.lease_token.clone(),
+        };
+        let conn = cursor_storage.get_connection();
+
+        let assert_uncompleted = || async {
+            let cur = cursor_storage
+                .get_cursor("bind-atomic")
+                .await
+                .unwrap()
+                .expect("cursor row exists");
+            assert_eq!(cur.last_pushed, None, "cursor must not be half-committed");
+            assert_eq!(cur.in_flight_new_oid.as_deref(), Some(oid_1.as_str()));
+            assert_eq!(cur.in_flight_remote_old.as_deref(), Some(zero_oid.as_str()));
+            assert_eq!(cur.generation, prepared.cursor.generation);
+
+            let outbox_completed: bool = outbox_storage
+                .get_connection()
+                .query_one_raw(Statement::from_sql_and_values(
+                    DbBackend::Postgres,
+                    "SELECT completed_at IS NOT NULL AS done FROM github_sync_outbox WHERE row_id = $1",
+                    [claimed.row_id().into()],
+                ))
+                .await
+                .unwrap()
+                .unwrap()
+                .try_get("", "done")
+                .unwrap();
+            assert!(!outbox_completed, "outbox row must not be half-completed");
+
+            let intent = cursor_storage
+                .get_intent_by_id(prepared.intent.intent_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(intent.status, "in_flight");
+        };
+
+        // Fault 1: Outbox completion fails AFTER cursor CAS ran in the same txn -> BOTH roll back!
+        for sql in [
+            r#"
+            CREATE OR REPLACE FUNCTION ox14_fail_outbox_update() RETURNS trigger AS $$
+            BEGIN
+                IF NEW.completed_at IS NOT NULL THEN
+                    RAISE EXCEPTION 'ox14 injected outbox completion failure';
+                END IF;
+                RETURN NEW;
+            END;
+            $$ LANGUAGE plpgsql
+            "#,
+            r#"
+            CREATE TRIGGER trg_ox14_fail_outbox_update
+                BEFORE UPDATE ON github_sync_outbox
+                FOR EACH ROW EXECUTE FUNCTION ox14_fail_outbox_update()
+            "#,
+        ] {
+            conn.execute_raw(Statement::from_string(DbBackend::Postgres, sql.to_owned()))
+                .await
+                .unwrap();
+        }
+        assert!(cursor_storage.complete_push_atomic(&pre).await.is_err());
+        assert_uncompleted().await;
+        conn.execute_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "DROP TRIGGER trg_ox14_fail_outbox_update ON github_sync_outbox".to_owned(),
+        ))
+        .await
+        .unwrap();
+
+        // Fault 2: Cursor update fails -> BOTH roll back!
+        for sql in [
+            r#"
+            CREATE OR REPLACE FUNCTION ox14_fail_cursor_update() RETURNS trigger AS $$
+            BEGIN
+                IF NEW.last_pushed IS NOT NULL THEN
+                    RAISE EXCEPTION 'ox14 injected cursor update failure';
+                END IF;
+                RETURN NEW;
+            END;
+            $$ LANGUAGE plpgsql
+            "#,
+            r#"
+            CREATE TRIGGER trg_ox14_fail_cursor_update
+                BEFORE UPDATE ON github_sync_cursor
+                FOR EACH ROW EXECUTE FUNCTION ox14_fail_cursor_update()
+            "#,
+        ] {
+            conn.execute_raw(Statement::from_string(DbBackend::Postgres, sql.to_owned()))
+                .await
+                .unwrap();
+        }
+        assert!(cursor_storage.complete_push_atomic(&pre).await.is_err());
+        assert_uncompleted().await;
+        conn.execute_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "DROP TRIGGER trg_ox14_fail_cursor_update ON github_sync_cursor".to_owned(),
+        ))
+        .await
+        .unwrap();
+
+        // Recovery after restart / clearing faults commits both atomically.
+        let done = cursor_storage
+            .complete_push_atomic(&pre)
+            .await
+            .expect("atomic completion succeeds after clearing faults");
+        assert_eq!(done.cursor.last_pushed.as_deref(), Some(oid_1.as_str()));
+        assert_eq!(done.cursor.generation, prepared.cursor.generation + 1);
+        assert_eq!(done.cursor.in_flight_new_oid, None);
+        assert_eq!(done.intent.status, "completed");
+        assert_eq!(done.intent.key.remote_old, zero_oid);
     }
 }

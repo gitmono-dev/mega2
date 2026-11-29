@@ -530,6 +530,12 @@ an active differing `in_flight`. `GithubSyncCursorStorage::issue_cas_permit_in_t
 and `OX-186` active `lease_owner` token (`GithubSyncOutboxStorage::verify_active_lease_in_txn`),
 returning a transaction-scoped `CursorCasPermit<'txn>` verified against the
 issuing `&DatabaseTransaction` and Postgres `(pg_backend_pid, virtualxid)`.
+`GithubSyncCursorStorage::complete_push_with_permit_in_txn` / `complete_push_atomic`
+(`OX-14`) consumes that same-transaction permit to atomically advance
+`last_pushed`, clear `in_flight_*`, increment `generation`, mark the outbox row
+completed via `OX-186` `complete_if_token`, and finalize `github_sync_intent`
+(`status = 'completed'`) while preserving original `remote_old`; any failure in
+cursor or outbox completion rolls back the entire transaction.
 
 Poller classification:
 
