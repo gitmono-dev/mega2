@@ -14641,3 +14641,136 @@ async fn live_manifest_precreate_identity() {
         );
     }
 }
+
+/// `OX-207` VER-1 (AC-1..AC-6):
+/// - Extends `OX-129` pre-create identity draft into a closed safe DTO storing
+///   the pending deploy key SHA-256 public fingerprint and two initial
+///   `unconfirmed` ID slots (`repo_id_state`, `key_id_state`).
+/// - Strictly excludes test PAT, Ed25519 private key material, and raw REST
+///   response bodies from serialized manifest output, and rejects invalid
+///   fingerprints or pre-confirmed IDs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_manifest_precreate_safe_fields() {
+    use std::io::Write;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+
+    let run_mode = |mode: &str, input: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg(mode)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn mode");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait mode");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let uuid = "20700000-1111-4222-8333-444444444444";
+    let repo_name = format!("mega2-gs-live-{uuid}");
+
+    // First build an OX-129 draft.
+    let (ok_draft, draft_out, draft_err) = run_mode(
+        "--build-precreate-manifest-draft",
+        serde_json::json!({
+            "preflight_verified": true,
+            "run_uuid": uuid,
+            "namespace_kind": "personal",
+            "create_method": "POST",
+            "create_path": "/user/repos",
+            "canonical_owner": "Alice-Dev",
+            "expected_repo_name": repo_name,
+        }),
+    );
+    assert!(ok_draft, "stderr={draft_err}");
+    let draft: serde_json::Value = serde_json::from_str(&draft_out).expect("draft json");
+
+    let valid_fp = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU";
+    let pat_probe = "ghp_ox207_secret_token_must_be_excluded";
+    let privkey_probe =
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nSECRETKEYDATA\n-----END OPENSSH PRIVATE KEY-----";
+    let raw_rest_probe = r#"{"raw_http_body":"{\"permissions\":{\"admin\":true}}"}"#;
+
+    // AC-1..AC-6: Even when caller envelope carries PAT/private_key/raw_rest_body, closed DTO excludes all three.
+    let (ok_dto, dto_out, dto_err) = run_mode(
+        "--build-precreate-manifest-safe-dto",
+        serde_json::json!({
+            "draft": draft,
+            "deploy_key_public_fingerprint": valid_fp,
+            "test_pat": pat_probe,
+            "ed25519_private_key": privkey_probe,
+            "raw_rest_body": raw_rest_probe,
+        }),
+    );
+    assert!(ok_dto, "stderr={dto_err}");
+    assert!(
+        !dto_out.contains(pat_probe),
+        "PAT must be excluded from DTO"
+    );
+    assert!(
+        !dto_out.contains("BEGIN OPENSSH PRIVATE KEY") && !dto_out.contains("SECRETKEYDATA"),
+        "Ed25519 private key must be excluded from DTO"
+    );
+    assert!(
+        !dto_out.contains("raw_http_body") && !dto_out.contains("permissions"),
+        "raw REST body must be excluded from DTO"
+    );
+
+    let dto: serde_json::Value = serde_json::from_str(&dto_out).expect("dto json");
+    assert_eq!(dto["kind"], "PrecreateManifestSafeDto");
+    assert_eq!(dto["deploy_key_public_fingerprint"], valid_fp);
+    assert_eq!(dto["repo_id_state"], "unconfirmed");
+    assert!(dto["repo_id"].is_null());
+    assert_eq!(dto["key_id_state"], "unconfirmed");
+    assert!(dto["key_id"].is_null());
+    assert_eq!(dto["remote_delete_allowed"], false);
+
+    // Negative rejections: missing draft, private key passed as fingerprint, pre-confirmed repo/key IDs.
+    for (expected_reason, input) in [
+        (
+            "invalid_deploy_key_fingerprint",
+            serde_json::json!({
+                "draft": draft,
+                "deploy_key_public_fingerprint": privkey_probe,
+            }),
+        ),
+        (
+            "repo_id_must_start_unconfirmed",
+            serde_json::json!({
+                "draft": draft,
+                "deploy_key_public_fingerprint": valid_fp,
+                "repo_id_state": "confirmed",
+                "repo_id": 12345,
+            }),
+        ),
+        (
+            "key_id_must_start_unconfirmed",
+            serde_json::json!({
+                "draft": draft,
+                "deploy_key_public_fingerprint": valid_fp,
+                "key_id_state": "confirmed",
+                "key_id": 67890,
+            }),
+        ),
+    ] {
+        let (ok, stdout, stderr) = run_mode("--build-precreate-manifest-safe-dto", input);
+        assert!(!ok, "case {expected_reason} must fail");
+        assert_eq!(stdout.trim(), "null");
+        assert!(
+            stderr.contains(&format!("guard_reason={expected_reason}")),
+            "expected {expected_reason} in stderr: {stderr}"
+        );
+    }
+}

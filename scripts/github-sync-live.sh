@@ -1187,6 +1187,98 @@ print(json.dumps({
 '
 }
 
+# OX-207 AC-1..AC-6: Extend OX-129 pre-create identity draft into a closed safe
+# manifest DTO carrying ONLY the pending deploy key SHA-256 public fingerprint
+# and two initial unconfirmed ID slots (repo_id_state=unconfirmed,
+# key_id_state=unconfirmed). Explicitly excludes test PAT, Ed25519 private key,
+# and raw REST body from serialization. Zero network I/O.
+build_precreate_manifest_safe_dto_from_stdin() {
+    python3 -c '
+import json, re, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+FP_RE = re.compile(r"^SHA256:[A-Za-z0-9+/]{43}$")
+SECRET_MARKERS = (
+    "ghp_",
+    "github_pat_",
+    "gho_",
+    "ghs_",
+    "BEGIN OPENSSH PRIVATE KEY",
+    "BEGIN PRIVATE KEY",
+    "BEGIN RSA PRIVATE KEY",
+)
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=precreate_manifest_safe_dto guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+draft = env.get("draft")
+if not isinstance(draft, dict) or draft.get("kind") != "PrecreateManifestIdentityDraft":
+    fail("missing_ox129_draft")
+
+run_uuid = draft.get("run_uuid")
+ns_kind = draft.get("namespace_kind")
+owner = draft.get("canonical_owner")
+repo_name = draft.get("repo_name")
+created_at = draft.get("created_at")
+
+if (
+    not isinstance(run_uuid, str) or not UUID_RE.match(run_uuid)
+    or ns_kind not in ("personal", "org")
+    or not isinstance(owner, str) or not owner
+    or not isinstance(repo_name, str) or repo_name != f"mega2-gs-live-{run_uuid}"
+    or not isinstance(created_at, str) or not created_at.endswith("Z")
+):
+    fail("incomplete_ox129_draft")
+
+# AC-1: Require strict SHA256 deploy key public fingerprint (blocks raw private keys / PATs).
+fp = env.get("deploy_key_public_fingerprint")
+if not isinstance(fp, str) or not FP_RE.match(fp):
+    fail("invalid_deploy_key_fingerprint")
+
+# AC-2 & AC-3: Reject any attempt to pre-confirm repo_id or key_id before POST.
+if env.get("repo_id_state", "unconfirmed") != "unconfirmed" or env.get("repo_id") is not None:
+    fail("repo_id_must_start_unconfirmed")
+if env.get("key_id_state", "unconfirmed") != "unconfirmed" or env.get("key_id") is not None:
+    fail("key_id_must_start_unconfirmed")
+
+# Closed DTO: strictly allowlisted keys ONLY; PAT, private_key, and raw REST body
+# from env are never serialized into the DTO.
+dto = {
+    "kind": "PrecreateManifestSafeDto",
+    "run_uuid": run_uuid,
+    "reusable": False,
+    "namespace_kind": ns_kind,
+    "canonical_owner": owner,
+    "repo_name": repo_name,
+    "created_at": created_at,
+    "deploy_key_public_fingerprint": fp,
+    "repo_id_state": "unconfirmed",
+    "repo_id": None,
+    "repo_node_id": None,
+    "key_id_state": "unconfirmed",
+    "key_id": None,
+    "remote_delete_allowed": False,
+}
+
+serialized = json.dumps(dto)
+for marker in SECRET_MARKERS:
+    if marker in serialized:
+        fail("secret_marker_detected_in_dto")
+
+print(serialized)
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -1200,7 +1292,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft)
+            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto)
                 mode="$1"
                 shift
                 ;;
@@ -1258,6 +1350,10 @@ main() {
     fi
     if [[ "$mode" == "--build-precreate-manifest-draft" ]]; then
         build_precreate_manifest_identity_draft_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--build-precreate-manifest-safe-dto" ]]; then
+        build_precreate_manifest_safe_dto_from_stdin
         exit 0
     fi
 
