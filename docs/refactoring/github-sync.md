@@ -429,8 +429,13 @@ and post-snapshot `None`, with `new_oid` equal to the repository hash-kind
 all-zero OID. `OX-185` wraps the classified rows in a read-only
 `EligibleChangeSet` gate constructed strictly inside `b3_execute_push_inner`
 on the `n > 0` path after `apply_push_in_txn` and `advance_descendant_refs_with`
-both succeed and before `mark_done_if_running_in_txn`, without writing outbox
-SQL yet (reserved for `OX-35`).
+both succeed and before `mark_done_if_running_in_txn`. `OX-35` consumes that
+`EligibleChangeSet` inside the exact same B3 transaction via
+`emit_eligible_github_sync_outbox_in_txn` → `GithubSyncOutboxStorage::insert_in_txn`
+before `mark_done_if_running_in_txn`: any outbox insert error or `IdentityConflict`
+aborts the transaction (rolling back ref writes, `mark_done`, and earlier outbox
+rows), and a `mark_done` claim-loss rollback likewise discards the uncommitted
+outbox rows.
 
 ### Q2 — pack closure and `have=[last_pushed]`
 

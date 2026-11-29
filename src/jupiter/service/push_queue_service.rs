@@ -973,6 +973,27 @@ impl EligibleChangeSet {
     }
 }
 
+/// Atomically persist every validated row in an [`EligibleChangeSet`] inside
+/// the caller's active B3 transaction via `OX-11` (`GithubSyncOutboxStorage::insert_in_txn`)
+/// (`OX-35`). Any insert error or identity conflict fails the transaction so ref
+/// writes, `mark_done`, and earlier outbox rows roll back together.
+pub(crate) async fn emit_eligible_github_sync_outbox_in_txn(
+    txn: &sea_orm::DatabaseTransaction,
+    eligible: EligibleChangeSet,
+) -> Result<usize, MegaError> {
+    use crate::jupiter::storage::github_sync_outbox::GithubSyncOutboxStorage;
+
+    let queue_id = eligible.queue_id();
+    let mut emitted = 0usize;
+    for row in eligible.into_rows() {
+        GithubSyncOutboxStorage::insert_in_txn(txn, queue_id, &row)
+            .await
+            .map_err(|e| MegaError::Other(format!("github_sync_outbox insert failed: {e}")))?;
+        emitted += 1;
+    }
+    Ok(emitted)
+}
+
 /// Callback signature invoked when B3 samples the pre/post native snapshot.
 pub type GithubSyncSnapshotCallback = Arc<dyn Fn(&GithubSyncBindingSnapshot) + Send + Sync>;
 
@@ -3497,7 +3518,14 @@ impl PushQueueService {
         } else {
             None
         };
-        let _ox35_eligible_change_set = eligible_github_sync_change_set;
+        // OX-35: atomically insert all validated rows from `EligibleChangeSet`
+        // inside the same B3 transaction that owns ref writes and `mark_done`.
+        // Any insert error aborts the transaction and rolls back ref writes,
+        // `mark_done`, and earlier outbox rows; `mark_done` claim-loss below
+        // explicitly rolls back `txn` and discards these uncommitted rows too.
+        if let Some(eligible) = eligible_github_sync_change_set {
+            emit_eligible_github_sync_outbox_in_txn(&txn, eligible).await?;
+        }
 
         let updated =
             PushQueueStorage::mark_done_if_running_in_txn(&txn, row.id, &landed_commit_id).await?;
@@ -14095,9 +14123,24 @@ mod tests {
         .await
         .unwrap();
 
-        // AC-4, AC-5, AC-6, AC-7: Successful `n > 0` push grants EligibleChangeSet AFTER
-        // descendant continuation and BEFORE mark_done, preserving classified rows verbatim
-        // without writing any SQL rows to `github_sync_outbox`.
+        // After n=0, apply failure, and descendant failure, zero rows exist in `github_sync_outbox`.
+        let pre_ok_outbox_count: i64 = conn
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT COUNT(*) AS cnt FROM github_sync_outbox".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "cnt")
+            .unwrap();
+        assert_eq!(
+            pre_ok_outbox_count, 0,
+            "ineligible paths (n=0 / apply failure / descendant failure) must write 0 outbox rows"
+        );
+
+        // AC-4, AC-5, AC-6: Successful `n > 0` push grants EligibleChangeSet AFTER
+        // descendant continuation and BEFORE mark_done, preserving classified rows verbatim.
         events.lock().unwrap().clear();
         let ok_id = storage
             .push_queue_service
@@ -14166,8 +14209,9 @@ mod tests {
                 && r.candidate().kind == OutboxEventKind::Delete
         }));
 
-        // AC-7: Zero rows written to `github_sync_outbox` by OX-185.
-        let outbox_count: i64 = conn
+        // After OX-35 wiring, the 4 eligible rows were atomically committed on this happy path;
+        // verify bypass below adds zero further rows.
+        let outbox_count_after_ok: i64 = conn
             .query_one_raw(Statement::from_string(
                 DbBackend::Postgres,
                 "SELECT COUNT(*) AS cnt FROM github_sync_outbox".to_owned(),
@@ -14177,7 +14221,7 @@ mod tests {
             .unwrap()
             .try_get("", "cnt")
             .unwrap();
-        assert_eq!(outbox_count, 0, "OX-185 must not write sync-outbox SQL");
+        assert_eq!(outbox_count_after_ok, 4);
 
         // AC-2: `QueueBypassDetected` must NOT construct EligibleChangeSet.
         eligibles.lock().unwrap().clear();
@@ -14271,6 +14315,363 @@ mod tests {
         assert!(
             eligibles.lock().unwrap().is_empty(),
             "QueueBypassDetected must never grant EligibleChangeSet"
+        );
+    }
+
+    #[tokio::test]
+    async fn github_sync_change_set_rolls_back_and_skips_bypass() {
+        use git_internal::{
+            hash::HashKind,
+            internal::object::{
+                blob::Blob,
+                commit::Commit,
+                tree::{Tree, TreeItem, TreeItemMode},
+            },
+        };
+        use sea_orm::{ConnectionTrait, DbBackend, Statement, TransactionTrait};
+
+        use crate::{
+            callisto::github_sync_outbox::{OutboxEventKind, OutboxRowCandidate},
+            config::{GithubSyncBinding, GithubSyncConfig},
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::mock();
+        cfg.github_sync = GithubSyncConfig {
+            enabled: true,
+            ssh_host: "github.com".into(),
+            ssh_user: "git".into(),
+            ssh_host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestHostKey".into(),
+            ssh_key_ref: "github-sync-test".into(),
+            bindings: vec![
+                GithubSyncBinding {
+                    id: "b-org".into(),
+                    path: "/org".into(),
+                    remote: "git@github.com:org/org.git".into(),
+                },
+                GithubSyncBinding {
+                    id: "b-app".into(),
+                    path: "/org/app".into(),
+                    remote: "git@github.com:org/app.git".into(),
+                },
+            ],
+            ..GithubSyncConfig::default()
+        };
+        let storage = crate::jupiter::tests::test_storage_with_config(temp.path(), cfg).await;
+        let storage = crate::jupiter::tests::with_test_vault(storage, temp.path()).await;
+
+        let b1 = Blob::from_content_with_kind(HashKind::Sha1, "v1\n").unwrap();
+        let t_app1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b1.id,
+            "a.txt".into(),
+        )])
+        .unwrap();
+        let t_org1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            t_app1.id,
+            "app".into(),
+        )])
+        .unwrap();
+        let t_root1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            t_org1.id,
+            "org".into(),
+        )])
+        .unwrap();
+        let c_root1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_root1.id, vec![], "root1").unwrap();
+        let c_org1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_org1.id, vec![], "org1").unwrap();
+        let c_app1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_app1.id, vec![], "app1").unwrap();
+        storage
+            .git_service
+            .save_object_from_raw(bytes::Bytes::from(b1.data.clone()))
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_trees(
+                vec![t_app1.clone(), t_org1.clone(), t_root1.clone()],
+                c_root1.id,
+                None,
+            )
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_commits(vec![c_root1.clone(), c_org1.clone(), c_app1.clone()], None)
+            .await
+            .unwrap();
+        for (idx, (p, c, t)) in [
+            ("/", &c_root1, &t_root1),
+            ("/org", &c_org1, &t_org1),
+            ("/org/app", &c_app1, &t_app1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            storage
+                .mono_storage()
+                .save_refs(
+                    mega_refs::Model {
+                        id: (idx + 1) as i64,
+                        path: p.to_string(),
+                        ref_name: MEGA_BRANCH_NAME.to_string(),
+                        ref_commit_hash: c.id.to_string(),
+                        ref_tree_hash: t.id.to_string(),
+                        created_at: chrono::Utc::now().naive_utc(),
+                        updated_at: chrono::Utc::now().naive_utc(),
+                        is_cl: false,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        let b2 = Blob::from_content_with_kind(HashKind::Sha1, "v2\n").unwrap();
+        let t_app2 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b2.id,
+            "a.txt".into(),
+        )])
+        .unwrap();
+        let c_app2 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_app2.id, vec![c_app1.id], "app2")
+                .unwrap();
+        storage
+            .git_service
+            .save_object_from_raw(bytes::Bytes::from(b2.data.clone()))
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_trees(vec![t_app2.clone()], c_app2.id, None)
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_commits(vec![c_app2.clone()], None)
+            .await
+            .unwrap();
+
+        let mono = storage.mono_storage();
+        let conn = mono.get_connection();
+        let app1_id = c_app1.id.to_string();
+        let app2_id = c_app2.id.to_string();
+        let payload = PushPayload {
+            n: 1,
+            commits: vec![app2_id.clone()],
+            fork_base: Some(app1_id.clone()),
+        };
+
+        // AC-7: `mark_done_if_running_in_txn` losing its claim (0 rows affected) MUST
+        // roll back the entire B3 transaction, discarding the uncommitted outbox rows
+        // inserted earlier in the same transaction as well as the ref writes.
+        for sql in [
+            r#"
+            CREATE OR REPLACE FUNCTION ox35_veto_mark_done() RETURNS trigger AS $$
+            BEGIN
+                IF NEW.status = 'Done' THEN
+                    RETURN NULL;
+                END IF;
+                RETURN NEW;
+            END;
+            $$ LANGUAGE plpgsql
+            "#,
+            r#"
+            CREATE TRIGGER trg_ox35_veto_mark_done
+                BEFORE UPDATE ON push_queue
+                FOR EACH ROW EXECUTE FUNCTION ox35_veto_mark_done()
+            "#,
+        ] {
+            conn.execute_raw(Statement::from_string(DbBackend::Postgres, sql.to_owned()))
+                .await
+                .unwrap();
+        }
+
+        let claim_lost_id =
+            wh03_enqueue_push(&storage, "/org/app", &app1_id, &app2_id, &payload).await;
+        let out_claim_lost = wh03_exec(&storage, claim_lost_id).await;
+        assert!(
+            matches!(out_claim_lost, ExecuteOutcome::ClaimLost { id } if id == claim_lost_id),
+            "expected ClaimLost: {out_claim_lost:?}"
+        );
+        let cnt_after_claim_lost: i64 = conn
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT COUNT(*) AS cnt FROM github_sync_outbox".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "cnt")
+            .unwrap();
+        assert_eq!(
+            cnt_after_claim_lost, 0,
+            "mark_done claim-loss rollback must discard uncommitted outbox rows"
+        );
+        assert_eq!(
+            mono.get_main_ref("/org/app")
+                .await
+                .unwrap()
+                .unwrap()
+                .ref_commit_hash,
+            app1_id,
+            "ref writes must also be rolled back on claim loss"
+        );
+        conn.execute_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "DROP TRIGGER trg_ox35_veto_mark_done ON push_queue".to_owned(),
+        ))
+        .await
+        .unwrap();
+
+        // Re-execute the same still-Running queue row after dropping the veto trigger:
+        // commits refs + Done + exact 2 outbox rows cleanly.
+        let ok_id = claim_lost_id;
+        let ok_out = wh03_exec(&storage, ok_id).await;
+        assert!(matches!(ok_out, ExecuteOutcome::Done { .. }), "{ok_out:?}");
+
+        let rows = crate::callisto::github_sync_outbox::Entity::find()
+            .all(conn)
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.len(),
+            2,
+            "expected exact 2 outbox rows (/org, /org/app)"
+        );
+        let app_model = rows
+            .iter()
+            .find(|r| r.binding_id == "b-app")
+            .expect("b-app row");
+        let app_candidate = OutboxRowCandidate::from_model(app_model).unwrap();
+        assert_eq!(app_candidate.kind, OutboxEventKind::Upsert);
+        assert_eq!(app_candidate.old_oid, app1_id);
+        assert_eq!(app_candidate.new_oid, app2_id);
+
+        // Retry with identical frozen identity deduplicates without adding rows.
+        let retry_eligible = EligibleChangeSet::grant(
+            ok_id,
+            vec![app_candidate.clone().validate(HashKind::Sha1).unwrap()],
+        );
+        let txn_dedup = conn.begin().await.unwrap();
+        emit_eligible_github_sync_outbox_in_txn(&txn_dedup, retry_eligible)
+            .await
+            .unwrap();
+        txn_dedup.commit().await.unwrap();
+        let rows_after_retry = crate::callisto::github_sync_outbox::Entity::find()
+            .all(conn)
+            .await
+            .unwrap();
+        assert_eq!(rows_after_retry.len(), 2);
+
+        // Retry with altered remote on same (queue_id, binding_id) must fail closed.
+        let mut tampered = app_candidate;
+        tampered.identity.remote = "git@github.com:evil/hijack.git".into();
+        let conflict_eligible =
+            EligibleChangeSet::grant(ok_id, vec![tampered.validate(HashKind::Sha1).unwrap()]);
+        let txn_conflict = conn.begin().await.unwrap();
+        let conflict_err =
+            emit_eligible_github_sync_outbox_in_txn(&txn_conflict, conflict_eligible)
+                .await
+                .expect_err("tampered frozen identity must conflict");
+        assert!(
+            conflict_err.to_string().contains("conflict"),
+            "unexpected conflict error: {conflict_err}"
+        );
+        txn_conflict.rollback().await.unwrap();
+
+        // Bypass round skips outbox emission completely (row count stays 2).
+        let b3 = Blob::from_content_with_kind(HashKind::Sha1, "v3\n").unwrap();
+        let t_app3 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b3.id,
+            "a.txt".into(),
+        )])
+        .unwrap();
+        let c_app3 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_app3.id, vec![c_app2.id], "app3")
+                .unwrap();
+        storage
+            .git_service
+            .save_object_from_raw(bytes::Bytes::from(b3.data.clone()))
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_trees(vec![t_app3.clone()], c_app3.id, None)
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_commits(vec![c_app3.clone()], None)
+            .await
+            .unwrap();
+        let app3_id = c_app3.id.to_string();
+        let bypass_payload = PushPayload {
+            n: 1,
+            commits: vec![app3_id.clone()],
+            fork_base: Some(app2_id.clone()),
+        };
+        let bypass_id =
+            wh03_enqueue_push(&storage, "/org/app", &app2_id, &app3_id, &bypass_payload).await;
+        let enter = Arc::new(tokio::sync::Barrier::new(2));
+        let release = Arc::new(tokio::sync::Barrier::new(2));
+        let ctx_bypass = PushExecContext {
+            storage: storage.clone(),
+            git_object_cache: Arc::new(crate::ceres::api_service::cache::GitObjectCache {
+                connection: crate::jupiter::tests::test_redis_manager().await,
+                prefix: String::new(),
+            }),
+            pre_apply_enter_barrier: Some(Arc::clone(&enter)),
+            pre_apply_release_barrier: Some(Arc::clone(&release)),
+        };
+        let exec_storage = storage.clone();
+        let worker = tokio::spawn(async move {
+            exec_storage
+                .push_queue_service
+                .execute_b3(
+                    ExecuteRequest {
+                        id: bypass_id,
+                        ..Default::default()
+                    },
+                    None,
+                    None,
+                    Some(&ctx_bypass),
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), enter.wait())
+            .await
+            .unwrap();
+        conn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE mega_refs SET ref_commit_hash = $1 WHERE path = '/' AND ref_name = $2",
+            ["f".repeat(40).into(), MEGA_BRANCH_NAME.into()],
+        ))
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), release.wait())
+            .await
+            .unwrap();
+        let bypass_out = tokio::time::timeout(Duration::from_secs(10), worker)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(bypass_out, ExecuteOutcome::BypassDetected { .. }));
+        let rows_after_bypass = crate::callisto::github_sync_outbox::Entity::find()
+            .all(conn)
+            .await
+            .unwrap();
+        assert_eq!(
+            rows_after_bypass.len(),
+            2,
+            "BypassDetected must never emit outbox rows"
         );
     }
 }

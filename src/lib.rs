@@ -233,7 +233,13 @@ pub mod github_sync {
     /// Internal seam for B3 transactional github_sync ITs (`OX-10`, `OX-183`, `OX-35`).
     pub mod b3_it {
         pub use crate::{
-            callisto::sea_orm_active_enums::PushQueueKindEnum,
+            callisto::{
+                github_sync_outbox::{
+                    Entity as GithubSyncOutboxEntity, OutboxEventKind, OutboxRowCandidate,
+                    compute_binding_config_identity,
+                },
+                sea_orm_active_enums::PushQueueKindEnum,
+            },
             ceres::api_service::cache::GitObjectCache,
             common::utils::MEGA_BRANCH_NAME,
             contract::vault::integration::vault_core::VaultCore,

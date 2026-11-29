@@ -9333,7 +9333,7 @@ fn github_sync_b3_pre_snapshot() {
         );
 
         // Verify pre-snapshot ran exactly once BEFORE apply_push_in_txn.
-        let snaps = observed.lock().unwrap();
+        let snaps = observed.lock().unwrap().clone();
         assert_eq!(
             snaps.len(),
             1,
@@ -9666,5 +9666,508 @@ fn github_sync_b3_snapshot() {
             pre.get("/projects/ox183/sub"),
             post.get("/projects/ox183/sub")
         );
+    });
+}
+
+#[test]
+fn github_sync_b3_outbox_atomicity() {
+    use std::sync::Arc;
+
+    use git_internal::{
+        hash::{HashKind, ObjectHash},
+        internal::object::{
+            blob::Blob,
+            commit::Commit,
+            tree::{Tree, TreeItem, TreeItemMode},
+        },
+    };
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig, PushPolicy, testing::isolated_config},
+        github_sync::b3_it::{
+            ClaimOutcome, EnqueueOutcome, EnqueueRequest, ExecuteOutcome, ExecuteRequest,
+            GitObjectCache, GithubSyncOutboxEntity, MEGA_BRANCH_NAME, OutboxEventKind,
+            OutboxRowCandidate, PushExecContext, PushPayload, PushQueueKindEnum, Storage,
+            VaultCore, apply_migrations, compute_binding_config_identity, mock_object_storage,
+        },
+        mega_refs,
+    };
+    use sea_orm::{ConnectionTrait, Database, DbBackend, EntityTrait, Statement};
+
+    let db = TestDatabase::create();
+    let temp = TempDir::new().expect("tempdir");
+
+    with_runtime(async {
+        let mut config = isolated_config(temp.path().join("config"));
+        config.database.db_url = db.db_url.clone();
+        config.database.db_type = "postgres".to_string();
+        config.redis.url = integration_redis_url();
+        config.monorepo.push_policy = PushPolicy::Trunk;
+        let sync_cfg = GithubSyncConfig {
+            enabled: true,
+            ssh_host: "ssh.github.com:443".into(),
+            ssh_user: "git".into(),
+            ssh_host_key:
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+                    .into(),
+            ssh_key_ref: "vault://github_sync/deploy-key".into(),
+            bindings: vec![
+                GithubSyncBinding {
+                    id: "bind-anc".into(),
+                    path: "/projects".into(),
+                    remote: "example/projects".into(),
+                },
+                GithubSyncBinding {
+                    id: "bind-p".into(),
+                    path: "/projects/ox35".into(),
+                    remote: "example/ox35".into(),
+                },
+                GithubSyncBinding {
+                    id: "bind-keep".into(),
+                    path: "/projects/ox35/keep".into(),
+                    remote: "example/ox35-keep".into(),
+                },
+                GithubSyncBinding {
+                    id: "bind-drop".into(),
+                    path: "/projects/ox35/drop".into(),
+                    remote: "example/ox35-drop".into(),
+                },
+            ],
+            ..GithubSyncConfig::default()
+        };
+        config.github_sync = sync_cfg.clone();
+
+        let conn = Database::connect(&db.db_url)
+            .await
+            .expect("connect test db");
+        apply_migrations(&conn, false)
+            .await
+            .expect("apply migrations");
+
+        let config_arc = Arc::new(config);
+        let storage = Storage::new(Arc::clone(&config_arc), mock_object_storage())
+            .await
+            .expect("init storage");
+        let vault_core = VaultCore::config(
+            storage.vault_storage(),
+            temp.path().join("ox35_vault_core_key.json"),
+        )
+        .await
+        .expect("vault core");
+        let storage = storage.with_vault(vault_core);
+
+        // Seed `/projects/ox35/{keep,drop}` tree & native main refs.
+        let b_keep1 = Blob::from_content_with_kind(HashKind::Sha1, "keep-v1\n").unwrap();
+        let b_drop1 = Blob::from_content_with_kind(HashKind::Sha1, "drop-v1\n").unwrap();
+        let t_keep1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b_keep1.id,
+            "k.txt".into(),
+        )])
+        .unwrap();
+        let t_drop1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b_drop1.id,
+            "d.txt".into(),
+        )])
+        .unwrap();
+        let t_p1 = Tree::from_tree_items(vec![
+            TreeItem::new(TreeItemMode::Tree, t_drop1.id, "drop".into()),
+            TreeItem::new(TreeItemMode::Tree, t_keep1.id, "keep".into()),
+        ])
+        .unwrap();
+        let t_proj1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            t_p1.id,
+            "ox35".into(),
+        )])
+        .unwrap();
+        let t_root1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            t_proj1.id,
+            "projects".into(),
+        )])
+        .unwrap();
+
+        let c_root1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_root1.id, vec![], "root1").unwrap();
+        let c_proj1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_proj1.id, vec![], "proj1").unwrap();
+        let c_p1 = Commit::from_tree_id_with_kind(HashKind::Sha1, t_p1.id, vec![], "p1").unwrap();
+        let c_keep1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_keep1.id, vec![], "keep1").unwrap();
+        let c_drop1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_drop1.id, vec![], "drop1").unwrap();
+
+        for b in [&b_keep1, &b_drop1] {
+            storage
+                .git_service
+                .save_object_from_raw(bytes::Bytes::from(b.data.clone()))
+                .await
+                .unwrap();
+        }
+        storage
+            .mono_storage()
+            .save_mega_trees(
+                vec![
+                    t_keep1.clone(),
+                    t_drop1.clone(),
+                    t_p1.clone(),
+                    t_proj1.clone(),
+                    t_root1.clone(),
+                ],
+                c_root1.id,
+                None,
+            )
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_commits(
+                vec![
+                    c_root1.clone(),
+                    c_proj1.clone(),
+                    c_p1.clone(),
+                    c_keep1.clone(),
+                    c_drop1.clone(),
+                ],
+                None,
+            )
+            .await
+            .unwrap();
+        for (idx, (p, c, t)) in [
+            ("/", &c_root1, &t_root1),
+            ("/projects", &c_proj1, &t_proj1),
+            ("/projects/ox35", &c_p1, &t_p1),
+            ("/projects/ox35/keep", &c_keep1, &t_keep1),
+            ("/projects/ox35/drop", &c_drop1, &t_drop1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            storage
+                .mono_storage()
+                .save_refs(
+                    mega_refs::Model {
+                        id: (idx + 1) as i64,
+                        path: p.to_string(),
+                        ref_name: MEGA_BRANCH_NAME.to_string(),
+                        ref_commit_hash: c.id.to_string(),
+                        ref_tree_hash: t.id.to_string(),
+                        created_at: chrono::Utc::now().naive_utc(),
+                        updated_at: chrono::Utc::now().naive_utc(),
+                        is_cl: false,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        // Prepare push updating `keep/` and removing `drop/`.
+        let b_keep2 = Blob::from_content_with_kind(HashKind::Sha1, "keep-v2\n").unwrap();
+        let t_keep2 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b_keep2.id,
+            "k.txt".into(),
+        )])
+        .unwrap();
+        let t_p2 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            t_keep2.id,
+            "keep".into(),
+        )])
+        .unwrap();
+        let c_p2 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_p2.id, vec![c_p1.id], "p2").unwrap();
+        storage
+            .git_service
+            .save_object_from_raw(bytes::Bytes::from(b_keep2.data.clone()))
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_trees(vec![t_keep2.clone(), t_p2.clone()], c_p2.id, None)
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_commits(vec![c_p2.clone()], None)
+            .await
+            .unwrap();
+
+        let old_id = c_p1.id.to_string();
+        let new_id = c_p2.id.to_string();
+        let payload = PushPayload {
+            n: 1,
+            commits: vec![new_id.clone()],
+            fork_base: Some(old_id.clone()),
+        };
+
+        let redis_conn = ::redis::aio::ConnectionManager::new_lazy_with_config(
+            ::redis::Client::open(integration_redis_url()).expect("redis client"),
+            ::redis::aio::ConnectionManagerConfig::new(),
+        )
+        .expect("redis conn");
+        let ctx = PushExecContext {
+            storage: storage.clone(),
+            git_object_cache: Arc::new(GitObjectCache {
+                connection: redis_conn,
+                prefix: String::new(),
+            }),
+            pre_apply_enter_barrier: None,
+            pre_apply_release_barrier: None,
+        };
+
+        // Phase 1: Inject an outbox INSERT failure on the 2nd binding (`bind-p`) after
+        // `bind-anc` was already inserted inside the same B3 transaction. Verify atomic
+        // rollback of ALL ref writes, queue Done status, and earlier outbox rows.
+        for sql in [
+            r#"
+            CREATE OR REPLACE FUNCTION ox35_fail_outbox_insert() RETURNS trigger AS $$
+            BEGIN
+                IF NEW.binding_id = 'bind-p' THEN
+                    RAISE EXCEPTION 'ox35 injected outbox insert failure';
+                END IF;
+                RETURN NEW;
+            END;
+            $$ LANGUAGE plpgsql
+            "#,
+            r#"
+            CREATE TRIGGER trg_ox35_fail_outbox_insert
+                BEFORE INSERT ON github_sync_outbox
+                FOR EACH ROW EXECUTE FUNCTION ox35_fail_outbox_insert()
+            "#,
+        ] {
+            conn.execute_raw(Statement::from_string(DbBackend::Postgres, sql.to_owned()))
+                .await
+                .expect("install outbox failure trigger");
+        }
+
+        let EnqueueOutcome::Inserted { id: fail_id } = storage
+            .push_queue_service
+            .enqueue(EnqueueRequest {
+                kind: PushQueueKindEnum::Push,
+                operation_id: "ox35-it-fail".into(),
+                path: "/projects/ox35".into(),
+                old_id: old_id.clone(),
+                new_id: new_id.clone(),
+                payload: payload.to_json(),
+                requester: Some("ox35-tester".into()),
+                ref_name: Some(MEGA_BRANCH_NAME.into()),
+                is_delete: false,
+            })
+            .await
+            .expect("enqueue fail_id")
+        else {
+            panic!("expected Inserted");
+        };
+        assert_eq!(
+            storage
+                .push_queue_service
+                .storage()
+                .claim_for_execution(fail_id)
+                .await
+                .unwrap(),
+            ClaimOutcome::Claimed
+        );
+
+        let fail_out = storage
+            .push_queue_service
+            .execute_b3(
+                ExecuteRequest {
+                    id: fail_id,
+                    ..Default::default()
+                },
+                None,
+                None,
+                Some(&ctx),
+            )
+            .await
+            .expect("execute_b3 fail_id");
+        assert!(
+            matches!(
+                fail_out,
+                ExecuteOutcome::Failed { ref message, .. }
+                    if message.contains("ox35 injected outbox insert failure")
+            ),
+            "expected outbox insert failure outcome: {fail_out:?}"
+        );
+
+        // Verify ALL ref writes rolled back.
+        assert_eq!(
+            storage
+                .mono_storage()
+                .get_main_ref("/projects")
+                .await
+                .unwrap()
+                .unwrap()
+                .ref_commit_hash,
+            c_proj1.id.to_string()
+        );
+        assert_eq!(
+            storage
+                .mono_storage()
+                .get_main_ref("/projects/ox35")
+                .await
+                .unwrap()
+                .unwrap()
+                .ref_commit_hash,
+            old_id
+        );
+        assert_eq!(
+            storage
+                .mono_storage()
+                .get_main_ref("/projects/ox35/keep")
+                .await
+                .unwrap()
+                .unwrap()
+                .ref_commit_hash,
+            c_keep1.id.to_string()
+        );
+        assert_eq!(
+            storage
+                .mono_storage()
+                .get_main_ref("/projects/ox35/drop")
+                .await
+                .unwrap()
+                .unwrap()
+                .ref_commit_hash,
+            c_drop1.id.to_string()
+        );
+        // Verify queue row is Failed (not Done).
+        let fail_status: String = conn
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT status::text AS status FROM push_queue WHERE id = $1",
+                [fail_id.into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "status")
+            .unwrap();
+        assert_eq!(fail_status, "Failed");
+        // Verify 0 outbox rows committed (even `bind-anc` rolled back).
+        let outbox_rows_after_fail = GithubSyncOutboxEntity::find().all(&conn).await.unwrap();
+        assert!(
+            outbox_rows_after_fail.is_empty(),
+            "outbox insert failure must roll back all outbox rows: {outbox_rows_after_fail:?}"
+        );
+
+        // Phase 2: Drop the failure trigger and execute the push cleanly.
+        conn.execute_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "DROP TRIGGER trg_ox35_fail_outbox_insert ON github_sync_outbox".to_owned(),
+        ))
+        .await
+        .expect("drop failure trigger");
+
+        let EnqueueOutcome::Inserted { id: ok_id } = storage
+            .push_queue_service
+            .enqueue(EnqueueRequest {
+                kind: PushQueueKindEnum::Push,
+                operation_id: "ox35-it-ok".into(),
+                path: "/projects/ox35".into(),
+                old_id: old_id.clone(),
+                new_id: new_id.clone(),
+                payload: payload.to_json(),
+                requester: Some("ox35-tester".into()),
+                ref_name: Some(MEGA_BRANCH_NAME.into()),
+                is_delete: false,
+            })
+            .await
+            .expect("enqueue ok_id")
+        else {
+            panic!("expected Inserted");
+        };
+        assert_eq!(
+            storage
+                .push_queue_service
+                .storage()
+                .claim_for_execution(ok_id)
+                .await
+                .unwrap(),
+            ClaimOutcome::Claimed
+        );
+        let ok_out = storage
+            .push_queue_service
+            .execute_b3(
+                ExecuteRequest {
+                    id: ok_id,
+                    ..Default::default()
+                },
+                None,
+                None,
+                Some(&ctx),
+            )
+            .await
+            .expect("execute_b3 ok_id");
+        assert!(matches!(ok_out, ExecuteOutcome::Done { .. }), "{ok_out:?}");
+
+        let committed = GithubSyncOutboxEntity::find().all(&conn).await.unwrap();
+        assert_eq!(committed.len(), 4, "expected 4 committed outbox rows");
+        let zero_sha1 = ObjectHash::zero_for_kind(HashKind::Sha1).to_string();
+
+        let post_proj = storage
+            .mono_storage()
+            .get_main_ref("/projects")
+            .await
+            .unwrap()
+            .unwrap()
+            .ref_commit_hash;
+        let post_keep = storage
+            .mono_storage()
+            .get_main_ref("/projects/ox35/keep")
+            .await
+            .unwrap()
+            .unwrap()
+            .ref_commit_hash;
+        assert!(
+            storage
+                .mono_storage()
+                .get_main_ref("/projects/ox35/drop")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        for model in &committed {
+            assert_eq!(model.queue_id, ok_id);
+            let ev = OutboxRowCandidate::from_model(model).expect("decode outbox row");
+            let binding = sync_cfg
+                .bindings
+                .iter()
+                .find(|b| b.id == model.binding_id)
+                .expect("binding exists");
+            assert_eq!(ev.identity.path, binding.path);
+            assert_eq!(ev.identity.remote, binding.remote);
+            assert_eq!(
+                ev.identity.config_identity,
+                compute_binding_config_identity(&sync_cfg, binding)
+            );
+            match model.binding_id.as_str() {
+                "bind-anc" => {
+                    assert_eq!(ev.kind, OutboxEventKind::Upsert);
+                    assert_eq!(ev.old_oid, c_proj1.id.to_string());
+                    assert_eq!(ev.new_oid, post_proj);
+                }
+                "bind-p" => {
+                    assert_eq!(ev.kind, OutboxEventKind::Upsert);
+                    assert_eq!(ev.old_oid, old_id);
+                    assert_eq!(ev.new_oid, new_id);
+                }
+                "bind-keep" => {
+                    assert_eq!(ev.kind, OutboxEventKind::Advance);
+                    assert_eq!(ev.old_oid, c_keep1.id.to_string());
+                    assert_eq!(ev.new_oid, post_keep);
+                }
+                "bind-drop" => {
+                    assert_eq!(ev.kind, OutboxEventKind::Delete);
+                    assert_eq!(ev.old_oid, c_drop1.id.to_string());
+                    assert_eq!(ev.new_oid, zero_sha1);
+                }
+                other => panic!("unexpected binding_id {other}"),
+            }
+        }
     });
 }
