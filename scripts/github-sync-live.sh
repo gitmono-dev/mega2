@@ -4792,6 +4792,185 @@ emit_and_exit({
 '
 }
 
+# OX-240 AC-1..AC-6: Bounded 1800-second held-open deadline for OX-210 terminal
+# gate. Persists create-only 0600 fsynced `$run_dir/held-open-deadline.json` on
+# first entry into `AwaitingHumanCleanup` (AC-1), measures elapsed time via
+# monotonic clock (AC-2), reloads the persisted deadline on process restart
+# without resetting the 1800s window (AC-3), exits FAIL/blocked on timeout
+# (AC-4) without deleting manifest.json (AC-5) and without inferring remote
+# resource absence (AC-6). Pure offline; zero GitHub access.
+held_open_deadline_gate_from_stdin() {
+    python3 -c '
+import datetime, json, os, re, sys, time
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+def parse_utc(val):
+    if not isinstance(val, str) or not val.endswith("Z"):
+        return None
+    try:
+        return datetime.datetime.fromisoformat(val.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+def fmt_utc(dt):
+    return dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def fail(reason, payload=None):
+    print(json.dumps(payload if payload is not None else {"kind": "HeldOpenDeadlineResult", "status": "fail_blocked", "reason": reason, "manifest_preserved": True, "remote_absence_inferred": False}))
+    print(f"guard_stage=held_open_deadline guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+manifest_path = env.get("manifest_path")
+run_uuid = env.get("run_uuid")
+if not isinstance(manifest_path, str) or not os.path.isfile(manifest_path):
+    fail("manifest_missing")
+if not isinstance(run_uuid, str) or not UUID_RE.match(run_uuid):
+    fail("invalid_run_uuid")
+
+try:
+    with open(manifest_path, "r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+except Exception:
+    fail("manifest_corrupt")
+
+if not isinstance(manifest, dict) or manifest.get("run_uuid") != run_uuid:
+    fail("manifest_uuid_mismatch")
+
+timeout_secs = env.get("max_held_open_seconds", 1800)
+if type(timeout_secs) is not int or timeout_secs != 1800:
+    fail("invalid_timeout_seconds")
+
+now_utc = parse_utc(env.get("now_utc")) if env.get("now_utc") is not None else datetime.datetime.now(datetime.timezone.utc)
+if now_utc is None:
+    fail("invalid_now_utc")
+
+mono_now = env.get("monotonic_now_seconds")
+if mono_now is None:
+    mono_now = time.monotonic()
+elif not isinstance(mono_now, (int, float)) or isinstance(mono_now, bool):
+    fail("invalid_monotonic_now")
+mono_now = float(mono_now)
+
+run_dir = os.path.dirname(os.path.abspath(manifest_path))
+deadline_path = os.path.join(run_dir, "held-open-deadline.json")
+reused_persisted = False
+
+if os.path.exists(deadline_path):
+    # AC-3: Process recovery reads original persisted deadline and NEVER resets 1800s.
+    reused_persisted = True
+    try:
+        with open(deadline_path, "r", encoding="utf-8") as fh:
+            record = json.load(fh)
+    except Exception:
+        fail("persisted_deadline_corrupt")
+    if (
+        not isinstance(record, dict)
+        or record.get("schema_version") != 1
+        or record.get("run_uuid") != run_uuid
+        or record.get("timeout_seconds") != 1800
+    ):
+        fail("persisted_deadline_mismatch")
+    entered_dt = parse_utc(record.get("entered_at"))
+    deadline_dt = parse_utc(record.get("deadline_at"))
+    if entered_dt is None or deadline_dt is None or int((deadline_dt - entered_dt).total_seconds()) != 1800:
+        fail("persisted_deadline_invalid_timestamps")
+else:
+    # AC-1 & AC-2: First entry into AwaitingHumanCleanup records UTC + monotonic deadline durably.
+    entered_dt = now_utc
+    deadline_dt = entered_dt + datetime.timedelta(seconds=1800)
+    mono_start = env.get("monotonic_start_seconds")
+    if mono_start is None:
+        mono_start = mono_now
+    elif not isinstance(mono_start, (int, float)) or isinstance(mono_start, bool):
+        fail("invalid_monotonic_start")
+    mono_start = float(mono_start)
+    record = {
+        "schema_version": 1,
+        "run_uuid": run_uuid,
+        "state": "AwaitingHumanCleanup",
+        "timeout_seconds": 1800,
+        "entered_at": fmt_utc(entered_dt),
+        "deadline_at": fmt_utc(deadline_dt),
+        "monotonic_start_seconds": mono_start,
+        "monotonic_deadline_seconds": mono_start + 1800.0,
+    }
+    payload_bytes = (json.dumps(record, sort_keys=True) + "\n").encode("utf-8")
+    old_umask = os.umask(0o077)
+    try:
+        fd = os.open(deadline_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, payload_bytes)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        fsync_dir(run_dir)
+    finally:
+        os.umask(old_umask)
+
+# Compute remaining seconds via monotonic clock (when same process) AND persisted wall deadline (across restarts).
+wall_remaining = (deadline_dt - now_utc).total_seconds()
+is_restart = bool(env.get("restarted_process", False))
+if is_restart:
+    remaining = wall_remaining
+    clock_mode = "persisted_deadline_after_restart"
+else:
+    mono_deadline = float(record["monotonic_deadline_seconds"])
+    mono_remaining = mono_deadline - mono_now
+    remaining = min(mono_remaining, wall_remaining)
+    clock_mode = "monotonic"
+
+manifest_still_exists = os.path.isfile(manifest_path)
+
+# AC-4, AC-5, AC-6: On timeout exit FAIL/blocked, preserve manifest, never infer remote absence.
+if remaining <= 0:
+    fail("held_open_deadline_expired", {
+        "kind": "HeldOpenDeadlineResult",
+        "run_uuid": run_uuid,
+        "status": "timeout_fail_blocked",
+        "exit_classification": "FAIL/blocked",
+        "timeout_seconds": 1800,
+        "entered_at": record["entered_at"],
+        "deadline_at": record["deadline_at"],
+        "reused_persisted_deadline": reused_persisted,
+        "clock_mode": clock_mode,
+        "remaining_seconds": 0,
+        "manifest_preserved": manifest_still_exists,
+        "remote_absence_inferred": False,
+    })
+
+print(json.dumps({
+    "kind": "HeldOpenDeadlineResult",
+    "run_uuid": run_uuid,
+    "status": "awaiting_human_cleanup",
+    "timeout_seconds": 1800,
+    "entered_at": record["entered_at"],
+    "deadline_at": record["deadline_at"],
+    "reused_persisted_deadline": reused_persisted,
+    "clock_mode": clock_mode,
+    "remaining_seconds": remaining,
+    "manifest_preserved": manifest_still_exists,
+    "remote_absence_inferred": False,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live | --cleanup-only --run-uuid <uuid>]
@@ -4805,7 +4984,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--admit-repo-post-delete-read-permit|--verify-repo-absence|--evaluate-same-case-terminal-gate|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
+            --worker-first-push|--worker-incremental-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--admit-repo-post-delete-read-permit|--verify-repo-absence|--evaluate-same-case-terminal-gate|--held-open-deadline-gate|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
                 mode="$1"
                 shift
                 ;;
@@ -4983,6 +5162,10 @@ main() {
     fi
     if [[ "$mode" == "--evaluate-same-case-terminal-gate" ]]; then
         evaluate_same_case_terminal_gate_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--held-open-deadline-gate" ]]; then
+        held_open_deadline_gate_from_stdin
         exit 0
     fi
 

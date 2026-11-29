@@ -20774,3 +20774,173 @@ async fn live_same_case_terminal_gate() {
         true
     );
 }
+
+/// `OX-240` VER-1 (AC-1..AC-6):
+/// - First entry into `AwaitingHumanCleanup` persists a 0600 1800s deadline anchored to
+///   entry time (AC-1) using a monotonic clock (AC-2).
+/// - Process recovery reads the persisted deadline without resetting the 1800s window (AC-3).
+/// - Expiration exits non-zero with `FAIL/blocked` (AC-4), preserves `manifest.json` (AC-5),
+///   and never infers remote resource absence (AC-6). Zero GitHub access.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_held_open_deadline_survives_restart_and_times_out() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_root = tempfile::TempDir::new().expect("run root");
+    let run_uuid = "24000001-1111-4222-8333-444444444444";
+
+    let call = |mode: &str, payload: serde_json::Value| -> (bool, serde_json::Value, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg(mode)
+            .env("MEGA_TEST_GITHUB_RUN_ROOT", run_root.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        (
+            out.status.success(),
+            v,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // Persist OX-143 manifest.
+    let (ok_d, draft, _) = call(
+        "--build-precreate-manifest-draft",
+        serde_json::json!({
+            "preflight_verified": true,
+            "run_uuid": run_uuid,
+            "namespace_kind": "personal",
+            "canonical_owner": "Alice-Dev",
+            "create_method": "POST",
+            "create_path": "/user/repos",
+            "expected_repo_name": format!("mega2-gs-live-{run_uuid}"),
+        }),
+    );
+    assert!(ok_d);
+    let (ok_s, dto, _) = call(
+        "--build-precreate-manifest-safe-dto",
+        serde_json::json!({
+            "draft": draft,
+            "deploy_key_public_fingerprint": "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
+        }),
+    );
+    assert!(ok_s);
+    let (ok_p, persisted, _) = call("--persist-precreate-manifest-gate", dto);
+    assert!(ok_p);
+    let manifest_path = std::path::PathBuf::from(persisted["manifest_path"].as_str().unwrap());
+
+    // AC-1 & AC-2: First entry into AwaitingHumanCleanup sets 1800s deadline from entry moment.
+    let (ok_1, v1, err_1) = call(
+        "--held-open-deadline-gate",
+        serde_json::json!({
+            "manifest_path": manifest_path.to_str().unwrap(),
+            "run_uuid": run_uuid,
+            "max_held_open_seconds": 1800,
+            "now_utc": "2026-11-30T06:00:00Z",
+            "monotonic_start_seconds": 1000.0,
+            "monotonic_now_seconds": 1000.0,
+        }),
+    );
+    assert!(ok_1, "initial entry must succeed: {err_1}");
+    assert_eq!(v1["status"], "awaiting_human_cleanup");
+    assert_eq!(v1["entered_at"], "2026-11-30T06:00:00Z");
+    assert_eq!(v1["deadline_at"], "2026-11-30T06:30:00Z");
+    assert_eq!(v1["reused_persisted_deadline"], false);
+    assert_eq!(v1["clock_mode"], "monotonic");
+    assert_eq!(v1["remaining_seconds"], 1800.0);
+
+    let deadline_file = manifest_path
+        .parent()
+        .unwrap()
+        .join("held-open-deadline.json");
+    assert_eq!(
+        std::fs::metadata(&deadline_file)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+
+    // AC-2: Monotonic clock advances by 1799s (still open) then 1800s (times out even if wall clock did not advance).
+    let (ok_2, v2, _) = call(
+        "--held-open-deadline-gate",
+        serde_json::json!({
+            "manifest_path": manifest_path.to_str().unwrap(),
+            "run_uuid": run_uuid,
+            "max_held_open_seconds": 1800,
+            "now_utc": "2026-11-30T06:00:00Z",
+            "monotonic_now_seconds": 2799.0,
+        }),
+    );
+    assert!(ok_2);
+    assert_eq!(v2["reused_persisted_deadline"], true);
+    assert_eq!(v2["remaining_seconds"], 1.0);
+
+    let (ok_mono_exp, v_mono_exp, err_mono_exp) = call(
+        "--held-open-deadline-gate",
+        serde_json::json!({
+            "manifest_path": manifest_path.to_str().unwrap(),
+            "run_uuid": run_uuid,
+            "max_held_open_seconds": 1800,
+            "now_utc": "2026-11-30T06:00:00Z",
+            "monotonic_now_seconds": 2800.0,
+        }),
+    );
+    assert!(!ok_mono_exp, "monotonic timeout must fail");
+    assert_eq!(v_mono_exp["status"], "timeout_fail_blocked");
+    assert_eq!(v_mono_exp["exit_classification"], "FAIL/blocked");
+    assert_eq!(v_mono_exp["manifest_preserved"], true);
+    assert_eq!(v_mono_exp["remote_absence_inferred"], false);
+    assert!(err_mono_exp.contains("guard_reason=held_open_deadline_expired"));
+    assert!(
+        manifest_path.is_file(),
+        "AC-5: manifest must be preserved on timeout"
+    );
+
+    // AC-3..AC-6: Process recovery reads persisted deadline (does NOT restart 1800s); expires at 06:30:00Z.
+    let (ok_r1, v_r1, _) = call(
+        "--held-open-deadline-gate",
+        serde_json::json!({
+            "manifest_path": manifest_path.to_str().unwrap(),
+            "run_uuid": run_uuid,
+            "max_held_open_seconds": 1800,
+            "now_utc": "2026-11-30T06:20:00Z",
+            "restarted_process": true,
+        }),
+    );
+    assert!(ok_r1);
+    assert_eq!(v_r1["reused_persisted_deadline"], true);
+    assert_eq!(v_r1["deadline_at"], "2026-11-30T06:30:00Z");
+    assert_eq!(v_r1["remaining_seconds"], 600.0);
+
+    let (ok_r2, v_r2, _) = call(
+        "--held-open-deadline-gate",
+        serde_json::json!({
+            "manifest_path": manifest_path.to_str().unwrap(),
+            "run_uuid": run_uuid,
+            "max_held_open_seconds": 1800,
+            "now_utc": "2026-11-30T06:30:01Z",
+            "restarted_process": true,
+        }),
+    );
+    assert!(!ok_r2, "restarted process past original deadline must fail");
+    assert_eq!(v_r2["status"], "timeout_fail_blocked");
+    assert_eq!(v_r2["exit_classification"], "FAIL/blocked");
+    assert_eq!(v_r2["reused_persisted_deadline"], true);
+    assert_eq!(v_r2["manifest_preserved"], true);
+    assert_eq!(v_r2["remote_absence_inferred"], false);
+    assert!(manifest_path.is_file());
+}
