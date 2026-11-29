@@ -12846,3 +12846,183 @@ async fn live_personal_namespace_matches_token_owner() {
 
     srv_task.abort();
 }
+
+/// `OX-19` VER-1 (AC-1..AC-2):
+/// - Sends `POST` to `OX-97`'s route (`/user/repos` for `personal`,
+///   `/orgs/{ns}/repos` for `org`) with `{"name": <OX-150 UUID name>,
+///   "private": true, "auto_init": false}`.
+/// - HTTP `201` returns the raw payload for `OX-42` without echoing PAT.
+/// - Non-`201` responses (422, 403, 500, 200) exit non-zero at
+///   `guard_stage=repo_create guard_reason=non_201` with zero deploy-key or
+///   worker requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_repo_create_status() {
+    use axum::{
+        Json, Router,
+        extract::State,
+        http::StatusCode,
+        routing::{get, post},
+    };
+
+    #[derive(Clone)]
+    struct MockCreateState {
+        create_status: Arc<Mutex<StatusCode>>,
+        received_creates: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
+        deploy_key_posts: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    async fn handle_get_user() -> (StatusCode, String) {
+        (StatusCode::OK, r#"{"login":"Alice-Dev"}"#.to_owned())
+    }
+
+    async fn handle_create_personal(
+        State(st): State<MockCreateState>,
+        Json(body): Json<serde_json::Value>,
+    ) -> (StatusCode, String) {
+        let name = body["name"].as_str().unwrap_or("").to_owned();
+        st.received_creates
+            .lock()
+            .unwrap()
+            .push(("/user/repos".to_owned(), body));
+        let status = *st.create_status.lock().unwrap();
+        let resp = serde_json::json!({
+            "id": 91019,
+            "node_id": "R_kgDOOX19A",
+            "name": name,
+            "full_name": format!("Alice-Dev/{name}"),
+            "owner": { "login": "Alice-Dev" },
+            "private": true,
+        })
+        .to_string();
+        (status, resp)
+    }
+
+    async fn handle_create_org(
+        State(st): State<MockCreateState>,
+        axum::extract::Path(org): axum::extract::Path<String>,
+        Json(body): Json<serde_json::Value>,
+    ) -> (StatusCode, String) {
+        let name = body["name"].as_str().unwrap_or("").to_owned();
+        st.received_creates
+            .lock()
+            .unwrap()
+            .push((format!("/orgs/{org}/repos"), body));
+        let status = *st.create_status.lock().unwrap();
+        let resp = serde_json::json!({
+            "id": 91020,
+            "node_id": "R_kgDOOX19B",
+            "name": name,
+            "full_name": format!("{org}/{name}"),
+            "owner": { "login": org },
+            "private": true,
+        })
+        .to_string();
+        (status, resp)
+    }
+
+    async fn handle_deploy_key(State(st): State<MockCreateState>) -> StatusCode {
+        st.deploy_key_posts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        StatusCode::CREATED
+    }
+
+    let state = MockCreateState {
+        create_status: Arc::new(Mutex::new(StatusCode::CREATED)),
+        received_creates: Arc::new(Mutex::new(Vec::new())),
+        deploy_key_posts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    };
+    let app = Router::new()
+        .route("/user", get(handle_get_user))
+        .route("/user/repos", post(handle_create_personal))
+        .route("/orgs/{org}/repos", post(handle_create_org))
+        .route("/repos/{owner}/{repo}/keys", post(handle_deploy_key))
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock gh");
+    let addr = listener.local_addr().unwrap();
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let sentinel_pat = "ghp_ox19_secret_never_echo";
+
+    // AC-1 & AC-2: 201 Created on personal route verifies `private=true`, `auto_init=false`, UUID name.
+    let out_201 = std::process::Command::new(&script)
+        .arg("--create-repo-adapter")
+        .env("MEGA_TEST_GITHUB_LIVE", "1")
+        .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+        .env("MEGA_TEST_GITHUB_NAMESPACE", "alice-dev")
+        .env("MEGA_TEST_GITHUB_NAMESPACE_KIND", "personal")
+        .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{addr}"))
+        .output()
+        .expect("run create-repo-adapter 201");
+    assert!(
+        out_201.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out_201.stderr)
+    );
+    let stdout_201 = String::from_utf8_lossy(&out_201.stdout);
+    assert!(!stdout_201.contains(sentinel_pat));
+    let parsed: serde_json::Value = serde_json::from_str(&stdout_201).expect("201 wrapper json");
+    assert_eq!(parsed["http_status"], 201);
+    assert_eq!(parsed["expected_owner"], "Alice-Dev");
+    let expected_name = parsed["expected_repo_name"].as_str().unwrap();
+    let run_uuid = parsed["run_uuid"].as_str().unwrap();
+    assert!(expected_name.contains(run_uuid));
+    assert_eq!(parsed["raw_payload"]["id"], 91019);
+    assert_eq!(parsed["raw_payload"]["name"], expected_name);
+
+    {
+        let creates = state.received_creates.lock().unwrap();
+        assert_eq!(creates.len(), 1);
+        assert_eq!(creates[0].0, "/user/repos");
+        assert_eq!(creates[0].1["name"], expected_name);
+        assert_eq!(creates[0].1["private"], true);
+        assert_eq!(creates[0].1["auto_init"], false);
+    }
+
+    // AC-2: Non-201 statuses (422, 403, 500, 200) fail closed with zero deploy-key requests.
+    for status in [
+        StatusCode::UNPROCESSABLE_ENTITY,
+        StatusCode::FORBIDDEN,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        StatusCode::OK,
+    ] {
+        *state.create_status.lock().unwrap() = status;
+        let out_err = std::process::Command::new(&script)
+            .arg("--create-repo-adapter")
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+            .env("MEGA_TEST_GITHUB_NAMESPACE", "acme-org")
+            .env("MEGA_TEST_GITHUB_NAMESPACE_KIND", "org")
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{addr}"))
+            .output()
+            .expect("run create-repo-adapter non-201");
+        assert!(!out_err.status.success(), "status {status} must fail");
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out_err.stdout),
+            String::from_utf8_lossy(&out_err.stderr)
+        );
+        assert!(
+            combined.contains("guard_stage=repo_create")
+                && combined.contains("guard_reason=non_201")
+                && combined.contains(&format!("http_status_{}", status.as_u16())),
+            "unexpected output for status={status}: {combined}"
+        );
+        assert!(!combined.contains(sentinel_pat));
+    }
+
+    assert_eq!(
+        state
+            .deploy_key_posts
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "AC-2: non-201 create must never advance to deploy-key stage"
+    );
+
+    srv_task.abort();
+}

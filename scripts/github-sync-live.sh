@@ -224,6 +224,83 @@ verify_personal_owner_match() {
     EXPECTED_OWNER="$probed_login"
 }
 
+# OX-19 AC-1..AC-2: Create a unique private empty repository using OX-97's route
+# and OX-150's per-run repo name (`private=true`, `auto_init=false`). Only HTTP
+# 201 succeeds and passes the raw payload to OX-42; any non-201 (including 422)
+# fails closed and never proceeds to deploy-key or worker stages.
+CREATED_REPO_HTTP_STATUS=""
+CREATED_REPO_RAW_JSON=""
+create_private_empty_repo() {
+    local create_path="$1"
+    local repo_name="$2"
+    require_loopback_api_base_while_dispatch_disabled
+    local api_base="${MEGA_TEST_GITHUB_API_BASE:-https://api.github.com}"
+    local tmp_body
+    tmp_body="$(mktemp)"
+    local status_code=""
+    if ! status_code="$(
+        MEGA_CREATE_API_BASE="$api_base" \
+        MEGA_CREATE_PATH="$create_path" \
+        MEGA_CREATE_REPO_NAME="$repo_name" \
+        MEGA_CREATE_BODY_FILE="$tmp_body" \
+        python3 - <<'PY'
+import json, os, sys, urllib.error, urllib.request
+
+base = os.environ["MEGA_CREATE_API_BASE"].rstrip("/")
+path = os.environ["MEGA_CREATE_PATH"]
+repo_name = os.environ["MEGA_CREATE_REPO_NAME"]
+body_file = os.environ["MEGA_CREATE_BODY_FILE"]
+token = os.environ.get("MEGA_TEST_GITHUB_TOKEN", "")
+payload = json.dumps({
+    "name": repo_name,
+    "private": True,
+    "auto_init": False,
+}).encode("utf-8")
+
+req = urllib.request.Request(
+    f"{base}{path}",
+    data=payload,
+    method="POST",
+    headers={
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "Content-Type": "application/json",
+        "User-Agent": "mega2-github-sync-live",
+        "X-GitHub-Api-Version": "2022-11-28",
+    },
+)
+try:
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        status = getattr(resp, "status", resp.getcode())
+        raw = resp.read()
+except urllib.error.HTTPError as exc:
+    status = exc.code
+    raw = exc.read()
+except Exception:
+    print("ERR:transport_error")
+    sys.exit(4)
+
+with open(body_file, "wb") as f:
+    f.write(raw)
+
+print(status)
+if status != 201:
+    sys.exit(4)
+PY
+    )"; then
+        rm -f "$tmp_body"
+        if [[ "$status_code" == "ERR:transport_error" ]]; then
+            emit_guard "repo_create" "transport_error" "repo create POST failed"
+        else
+            emit_guard "repo_create" "non_201" "http_status_${status_code:-unknown}"
+        fi
+        return 4
+    fi
+    CREATED_REPO_HTTP_STATUS="$status_code"
+    CREATED_REPO_RAW_JSON="$(cat "$tmp_body")"
+    rm -f "$tmp_body"
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -236,7 +313,7 @@ main() {
     local mode="--live"
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner)
+            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter)
                 mode="$1"
                 shift
                 ;;
@@ -295,6 +372,26 @@ main() {
         probe_personal_identity "$VALIDATED_NAMESPACE_KIND"
         verify_personal_owner_match "$VALIDATED_NAMESPACE_KIND" "$VALIDATED_NAMESPACE" "$PROBED_PAT_LOGIN"
         printf 'canonical_expected_owner=%s\n' "$EXPECTED_OWNER"
+        exit 0
+    fi
+
+    if [[ "$mode" == "--create-repo-adapter" ]]; then
+        probe_personal_identity "$VALIDATED_NAMESPACE_KIND"
+        verify_personal_owner_match "$VALIDATED_NAMESPACE_KIND" "$VALIDATED_NAMESPACE" "$PROBED_PAT_LOGIN"
+        create_private_empty_repo "$VALIDATED_CREATE_PATH" "$EXPECTED_REPO_NAME"
+        MEGA_RAW_201_JSON="$CREATED_REPO_RAW_JSON" python3 -c 'import json, os, sys
+raw = os.environ["MEGA_RAW_201_JSON"]
+try:
+    parsed = json.loads(raw)
+except Exception:
+    parsed = raw
+print(json.dumps({
+    "http_status": int(sys.argv[1]),
+    "run_uuid": sys.argv[2],
+    "expected_owner": sys.argv[3],
+    "expected_repo_name": sys.argv[4],
+    "raw_payload": parsed,
+}))' "$CREATED_REPO_HTTP_STATUS" "$RUN_UUID" "$EXPECTED_OWNER" "$EXPECTED_REPO_NAME"
         exit 0
     fi
 
