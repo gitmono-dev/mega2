@@ -3912,6 +3912,122 @@ print(json.dumps({
 '
 }
 
+# OX-215 AC-1..AC-6: Same-run operator repo delete target & OX-211 exclusive
+# window admission guard. Validates run UUID match, active OX-211 exclusive
+# window (unexpired + all exclusivity flags true + org evidence when org),
+# and immediate pre-delete GET 200 (zero redirects) matching this run's
+# persisted create=201 numeric `repo_id` and `repo_node_id`. Seals
+# `RepoDeleteTargetProof` for OX-219 with zero runner REST DELETE requests.
+guard_operator_repo_target_from_stdin() {
+    python3 -c '
+import datetime, json, re, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=operator_repo_target guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+def parse_utc(val):
+    if not isinstance(val, str) or not val.endswith("Z"):
+        return None
+    try:
+        return datetime.datetime.fromisoformat(val.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+expected_uuid = env.get("expected_run_uuid")
+if not isinstance(expected_uuid, str) or not UUID_RE.match(expected_uuid):
+    fail("invalid_expected_run_uuid")
+
+manifest = env.get("confirmed_manifest")
+if not isinstance(manifest, dict):
+    fail("missing_confirmed_manifest")
+
+# AC-1: Record & manifest UUID must match original held-open case.
+if manifest.get("run_uuid") != expected_uuid:
+    fail("manifest_uuid_mismatch")
+
+ns_kind = manifest.get("namespace_kind")
+owner = manifest.get("canonical_owner")
+repo_name = manifest.get("repo_name")
+m_repo_id = manifest.get("repo_id")
+m_node_id = manifest.get("repo_node_id")
+if (
+    manifest.get("repo_id_state") != "confirmed_201"
+    or ns_kind not in ("personal", "org")
+    or not isinstance(owner, str) or not owner
+    or repo_name != f"mega2-gs-live-{expected_uuid}"
+    or type(m_repo_id) is not int or m_repo_id <= 0
+    or not isinstance(m_node_id, str) or not m_node_id.strip()
+):
+    fail("incomplete_confirmed_manifest")
+
+# AC-2 & AC-5: Must hold active unexpired OX-211 ExclusiveRepoNameWindowRecord.
+win = env.get("exclusive_window")
+if not isinstance(win, dict) or win.get("kind") != "ExclusiveRepoNameWindowRecord":
+    fail("missing_ox211_exclusive_window")
+if (
+    win.get("run_uuid") != expected_uuid
+    or win.get("namespace_kind") != ns_kind
+    or win.get("namespace_owner") != owner
+    or win.get("repo_name") != repo_name
+    or not isinstance(win.get("operator_login"), str) or not win["operator_login"].strip()
+    or win.get("other_admins_or_collaborators_absent") is not True
+    or win.get("other_automation_or_sessions_stopped") is not True
+    or win.get("runner_quiesced_and_locks_released") is not True
+):
+    fail("invalid_ox211_exclusive_window")
+
+if ns_kind == "org":
+    if win.get("org_equivalent_exclusive_admin_verified") is not True or not isinstance(win.get("authority_evidence_ref"), str) or not win["authority_evidence_ref"].strip():
+        fail("missing_org_exclusive_authority_evidence")
+
+w_start = parse_utc(win.get("window_started_at"))
+w_exp = parse_utc(win.get("window_expires_at"))
+now_utc = parse_utc(env.get("now_utc")) if env.get("now_utc") is not None else datetime.datetime.now(datetime.timezone.utc)
+if w_start is None or w_exp is None or now_utc is None or w_exp <= w_start or now_utc < w_start or now_utc > w_exp:
+    fail("exclusive_window_not_active")
+
+# AC-3, AC-4, AC-5: Immediate pre-delete GET 200 matching 201 repo_id & node_id with zero redirects.
+pre_get = env.get("pre_delete_get")
+if not isinstance(pre_get, dict):
+    fail("missing_pre_delete_get")
+if pre_get.get("http_status") != 200 or pre_get.get("redirect_count", 0) != 0:
+    fail("pre_delete_get_not_200_or_redirected")
+if type(pre_get.get("repo_id")) is not int or pre_get["repo_id"] != m_repo_id:
+    fail("pre_delete_repo_id_mismatch")
+if pre_get.get("node_id") != m_node_id:
+    fail("pre_delete_node_id_mismatch")
+if pre_get.get("canonical_owner") != owner or pre_get.get("repo_name") != repo_name:
+    fail("pre_delete_owner_or_name_mismatch")
+
+# AC-6: Seal RepoDeleteTargetProof for OX-219 with zero runner DELETE requests.
+print(json.dumps({
+    "kind": "RepoDeleteTargetProof",
+    "run_uuid": expected_uuid,
+    "namespace_kind": ns_kind,
+    "canonical_owner": owner,
+    "repo_name": repo_name,
+    "repo_id": m_repo_id,
+    "repo_node_id": m_node_id,
+    "operator_login": win["operator_login"],
+    "window_started_at": win["window_started_at"],
+    "window_expires_at": win["window_expires_at"],
+    "runner_delete_sent": 0,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live | --cleanup-only --run-uuid <uuid>]
@@ -3925,7 +4041,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
+            --worker-first-push|--worker-incremental-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
                 mode="$1"
                 shift
                 ;;
@@ -4075,6 +4191,10 @@ main() {
     fi
     if [[ "$mode" == "--guard-incremental-send-dispatch" ]]; then
         guard_incremental_send_dispatch_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--guard-operator-repo-target" ]]; then
+        guard_operator_repo_target_from_stdin
         exit 0
     fi
 

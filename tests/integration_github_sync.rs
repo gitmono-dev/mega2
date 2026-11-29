@@ -19634,3 +19634,154 @@ async fn live_incremental_send_dispatch_guard() {
     drop(session);
     mega2_core::github_sync::clear_held();
 }
+
+/// `OX-215` VER-1 (AC-1..AC-6):
+/// - Accepts ONLY same-run UUID (AC-1), active `OX-211` exclusive window (AC-2),
+///   and immediate pre-delete GET 200 matching persisted create=201 numeric `repo_id` (AC-3)
+///   and `node_id` (AC-4) to seal `RepoDeleteTargetProof`.
+/// - Missing/expired window, wrong UUID/repo_id/node_id, or redirected GET refuses proof (AC-5).
+/// - Zero remote REST DELETE requests sent by runner (AC-6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_operator_repo_target_guard() {
+    use std::io::Write as _;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_a = "21500001-1111-4222-8333-444444444444";
+    let run_b = "21500002-1111-4222-8333-555555555555";
+    let repo_a = format!("mega2-gs-live-{run_a}");
+
+    // Loopback REST listener proving AC-6 (zero runner DELETE or any REST traffic).
+    let rest_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rest_hits_srv = Arc::clone(&rest_hits);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let api_base = format!("http://{}", listener.local_addr().unwrap());
+    let srv = tokio::spawn(async move {
+        let app = axum::Router::new().fallback(move || {
+            let hits = Arc::clone(&rest_hits_srv);
+            async move {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            }
+        });
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = || {
+        serde_json::json!({
+            "expected_run_uuid": run_a,
+            "confirmed_manifest": {
+                "run_uuid": run_a,
+                "namespace_kind": "personal",
+                "canonical_owner": "Alice-Dev",
+                "repo_name": repo_a,
+                "repo_id_state": "confirmed_201",
+                "repo_id": 215001,
+                "repo_node_id": "R_kgDO_OX215",
+            },
+            "exclusive_window": {
+                "kind": "ExclusiveRepoNameWindowRecord",
+                "run_uuid": run_a,
+                "namespace_kind": "personal",
+                "namespace_owner": "Alice-Dev",
+                "repo_name": repo_a,
+                "operator_login": "Alice-Dev",
+                "window_started_at": "2026-11-30T06:00:00Z",
+                "window_expires_at": "2026-11-30T06:30:00Z",
+                "other_admins_or_collaborators_absent": true,
+                "other_automation_or_sessions_stopped": true,
+                "runner_quiesced_and_locks_released": true,
+            },
+            "now_utc": "2026-11-30T06:10:00Z",
+            "pre_delete_get": {
+                "http_status": 200,
+                "redirect_count": 0,
+                "repo_id": 215001,
+                "node_id": "R_kgDO_OX215",
+                "canonical_owner": "Alice-Dev",
+                "repo_name": repo_a,
+            },
+        })
+    };
+
+    let run_guard = |payload: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg("--guard-operator-repo-target")
+            .env("MEGA_TEST_GITHUB_API_BASE", &api_base)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // Happy path: seals RepoDeleteTargetProof with runner_delete_sent == 0.
+    let (ok, stdout, stderr) = run_guard(base());
+    assert!(ok, "valid target must pass: {stderr}");
+    let proof: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(proof["kind"], "RepoDeleteTargetProof");
+    assert_eq!(proof["run_uuid"], run_a);
+    assert_eq!(proof["repo_id"], 215001);
+    assert_eq!(proof["repo_node_id"], "R_kgDO_OX215");
+    assert_eq!(proof["runner_delete_sent"], 0);
+
+    // Negative cases: cross-UUID, missing/expired window, wrong repo_id, wrong node_id, redirect GET.
+    let mut bad_cases: Vec<(&str, serde_json::Value, &str)> = Vec::new();
+    {
+        let mut p = base();
+        p["expected_run_uuid"] = serde_json::json!(run_b);
+        bad_cases.push(("cross_uuid", p, "manifest_uuid_mismatch"));
+    }
+    {
+        let mut p = base();
+        p["exclusive_window"] = serde_json::json!(null);
+        bad_cases.push(("missing_window", p, "missing_ox211_exclusive_window"));
+    }
+    {
+        let mut p = base();
+        p["now_utc"] = serde_json::json!("2026-11-30T06:45:00Z");
+        bad_cases.push(("expired_window", p, "exclusive_window_not_active"));
+    }
+    {
+        let mut p = base();
+        p["pre_delete_get"]["repo_id"] = serde_json::json!(999999);
+        bad_cases.push(("wrong_repo_id", p, "pre_delete_repo_id_mismatch"));
+    }
+    {
+        let mut p = base();
+        p["pre_delete_get"]["node_id"] = serde_json::json!("R_kgDO_WRONG");
+        bad_cases.push(("wrong_node_id", p, "pre_delete_node_id_mismatch"));
+    }
+    {
+        let mut p = base();
+        p["pre_delete_get"]["redirect_count"] = serde_json::json!(1);
+        bad_cases.push(("redirected_get", p, "pre_delete_get_not_200_or_redirected"));
+    }
+
+    for (label, payload, expected_reason) in bad_cases {
+        let (ok_b, out_b, err_b) = run_guard(payload);
+        assert!(!ok_b, "case {label} must reject");
+        assert_eq!(out_b, "null");
+        assert!(
+            err_b.contains(&format!("guard_reason={expected_reason}")),
+            "case {label} stderr={err_b}"
+        );
+    }
+
+    assert_eq!(rest_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    srv.abort();
+}
