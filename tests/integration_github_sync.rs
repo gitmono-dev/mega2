@@ -12737,3 +12737,4073 @@ async fn live_personal_identity_probe_before_create() {
 
     srv_task.abort();
 }
+
+/// `OX-146` VER-1 (AC-1..AC-2):
+/// - `personal` mode matches `OX-148`'s probed `login` against `OX-149`'s
+///   namespace using ASCII case-insensitive equality and hands off GitHub's
+///   canonical `login` casing as `canonical_expected_owner` for `OX-42`.
+/// - Mismatched PAT owner fails closed at `guard_stage=personal_owner_match`
+///   with zero repo POST, deploy-key, or worker requests and zero PAT echo.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_personal_namespace_matches_token_owner() {
+    use axum::{
+        Router,
+        extract::State,
+        http::StatusCode,
+        routing::{get, post},
+    };
+
+    #[derive(Clone)]
+    struct MockGhState {
+        login: Arc<Mutex<String>>,
+        post_count: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    async fn handle_get_user(State(st): State<MockGhState>) -> (StatusCode, String) {
+        let login = st.login.lock().unwrap().clone();
+        (StatusCode::OK, format!(r#"{{"login":"{login}"}}"#))
+    }
+
+    async fn handle_post(State(st): State<MockGhState>) -> StatusCode {
+        st.post_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        StatusCode::CREATED
+    }
+
+    let state = MockGhState {
+        login: Arc::new(Mutex::new("Alice-Dev".to_owned())),
+        post_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    };
+    let app = Router::new()
+        .route("/user", get(handle_get_user))
+        .route("/user/repos", post(handle_post))
+        .route("/repos/{owner}/{repo}/keys", post(handle_post))
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock gh");
+    let addr = listener.local_addr().unwrap();
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let sentinel_pat = "ghp_ox146_secret_never_echo";
+
+    // AC-1: ASCII case-insensitive match succeeds and outputs canonical login `Alice-Dev`.
+    let out_match = std::process::Command::new(&script)
+        .arg("--verify-personal-owner")
+        .env("MEGA_TEST_GITHUB_LIVE", "1")
+        .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+        .env("MEGA_TEST_GITHUB_NAMESPACE", "alice-dev")
+        .env("MEGA_TEST_GITHUB_NAMESPACE_KIND", "personal")
+        .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{addr}"))
+        .output()
+        .expect("run verify-personal-owner match");
+    assert!(
+        out_match.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out_match.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out_match.stdout).trim(),
+        "canonical_expected_owner=Alice-Dev"
+    );
+    assert!(
+        !String::from_utf8_lossy(&out_match.stdout).contains(sentinel_pat)
+            && !String::from_utf8_lossy(&out_match.stderr).contains(sentinel_pat)
+    );
+
+    // AC-2: Mismatched PAT owner fails closed with zero POSTs.
+    *state.login.lock().unwrap() = "Other-Owner".to_owned();
+    let out_mismatch = std::process::Command::new(&script)
+        .arg("--verify-personal-owner")
+        .env("MEGA_TEST_GITHUB_LIVE", "1")
+        .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+        .env("MEGA_TEST_GITHUB_NAMESPACE", "alice-dev")
+        .env("MEGA_TEST_GITHUB_NAMESPACE_KIND", "personal")
+        .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{addr}"))
+        .output()
+        .expect("run verify-personal-owner mismatch");
+    assert!(!out_mismatch.status.success());
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out_mismatch.stdout),
+        String::from_utf8_lossy(&out_mismatch.stderr)
+    );
+    assert!(
+        combined.contains("guard_stage=personal_owner_match")
+            && combined.contains("guard_reason=token_owner_mismatch"),
+        "unexpected mismatch output: {combined}"
+    );
+    assert!(!combined.contains(sentinel_pat));
+    assert_eq!(
+        state.post_count.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "AC-2: owner mismatch must send zero repo/key POST requests"
+    );
+
+    srv_task.abort();
+}
+
+/// `OX-19` VER-1 (AC-1..AC-2):
+/// - Sends `POST` to `OX-97`'s route (`/user/repos` for `personal`,
+///   `/orgs/{ns}/repos` for `org`) with `{"name": <OX-150 UUID name>,
+///   "private": true, "auto_init": false}`.
+/// - HTTP `201` returns the raw payload for `OX-42` without echoing PAT.
+/// - Non-`201` responses (422, 403, 500, 200) exit non-zero at
+///   `guard_stage=repo_create guard_reason=non_201` with zero deploy-key or
+///   worker requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_repo_create_status() {
+    use axum::{
+        Json, Router,
+        extract::State,
+        http::StatusCode,
+        routing::{get, post},
+    };
+
+    #[derive(Clone)]
+    struct MockCreateState {
+        create_status: Arc<Mutex<StatusCode>>,
+        received_creates: Arc<Mutex<Vec<(String, serde_json::Value)>>>,
+        deploy_key_posts: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    async fn handle_get_user() -> (StatusCode, String) {
+        (StatusCode::OK, r#"{"login":"Alice-Dev"}"#.to_owned())
+    }
+
+    async fn handle_create_personal(
+        State(st): State<MockCreateState>,
+        Json(body): Json<serde_json::Value>,
+    ) -> (StatusCode, String) {
+        let name = body["name"].as_str().unwrap_or("").to_owned();
+        st.received_creates
+            .lock()
+            .unwrap()
+            .push(("/user/repos".to_owned(), body));
+        let status = *st.create_status.lock().unwrap();
+        let resp = serde_json::json!({
+            "id": 91019,
+            "node_id": "R_kgDOOX19A",
+            "name": name,
+            "full_name": format!("Alice-Dev/{name}"),
+            "owner": { "login": "Alice-Dev" },
+            "private": true,
+        })
+        .to_string();
+        (status, resp)
+    }
+
+    async fn handle_create_org(
+        State(st): State<MockCreateState>,
+        axum::extract::Path(org): axum::extract::Path<String>,
+        Json(body): Json<serde_json::Value>,
+    ) -> (StatusCode, String) {
+        let name = body["name"].as_str().unwrap_or("").to_owned();
+        st.received_creates
+            .lock()
+            .unwrap()
+            .push((format!("/orgs/{org}/repos"), body));
+        let status = *st.create_status.lock().unwrap();
+        let resp = serde_json::json!({
+            "id": 91020,
+            "node_id": "R_kgDOOX19B",
+            "name": name,
+            "full_name": format!("{org}/{name}"),
+            "owner": { "login": org },
+            "private": true,
+        })
+        .to_string();
+        (status, resp)
+    }
+
+    async fn handle_deploy_key(State(st): State<MockCreateState>) -> StatusCode {
+        st.deploy_key_posts
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        StatusCode::CREATED
+    }
+
+    let state = MockCreateState {
+        create_status: Arc::new(Mutex::new(StatusCode::CREATED)),
+        received_creates: Arc::new(Mutex::new(Vec::new())),
+        deploy_key_posts: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    };
+    let app = Router::new()
+        .route("/user", get(handle_get_user))
+        .route("/user/repos", post(handle_create_personal))
+        .route("/orgs/{org}/repos", post(handle_create_org))
+        .route("/repos/{owner}/{repo}/keys", post(handle_deploy_key))
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock gh");
+    let addr = listener.local_addr().unwrap();
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let sentinel_pat = "ghp_ox19_secret_never_echo";
+
+    // AC-1 & AC-2: 201 Created on personal route verifies `private=true`, `auto_init=false`, UUID name.
+    let out_201 = std::process::Command::new(&script)
+        .arg("--create-repo-adapter")
+        .env("MEGA_TEST_GITHUB_LIVE", "1")
+        .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+        .env("MEGA_TEST_GITHUB_NAMESPACE", "alice-dev")
+        .env("MEGA_TEST_GITHUB_NAMESPACE_KIND", "personal")
+        .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{addr}"))
+        .output()
+        .expect("run create-repo-adapter 201");
+    assert!(
+        out_201.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out_201.stderr)
+    );
+    let stdout_201 = String::from_utf8_lossy(&out_201.stdout);
+    assert!(!stdout_201.contains(sentinel_pat));
+    let parsed: serde_json::Value = serde_json::from_str(&stdout_201).expect("201 wrapper json");
+    assert_eq!(parsed["http_status"], 201);
+    assert_eq!(parsed["expected_owner"], "Alice-Dev");
+    let expected_name = parsed["expected_repo_name"].as_str().unwrap();
+    let run_uuid = parsed["run_uuid"].as_str().unwrap();
+    assert!(expected_name.contains(run_uuid));
+    assert_eq!(parsed["raw_payload"]["id"], 91019);
+    assert_eq!(parsed["raw_payload"]["name"], expected_name);
+
+    {
+        let creates = state.received_creates.lock().unwrap();
+        assert_eq!(creates.len(), 1);
+        assert_eq!(creates[0].0, "/user/repos");
+        assert_eq!(creates[0].1["name"], expected_name);
+        assert_eq!(creates[0].1["private"], true);
+        assert_eq!(creates[0].1["auto_init"], false);
+    }
+
+    // AC-2: Non-201 statuses (422, 403, 500, 200) fail closed with zero deploy-key requests.
+    for status in [
+        StatusCode::UNPROCESSABLE_ENTITY,
+        StatusCode::FORBIDDEN,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        StatusCode::OK,
+    ] {
+        *state.create_status.lock().unwrap() = status;
+        let out_err = std::process::Command::new(&script)
+            .arg("--create-repo-adapter")
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+            .env("MEGA_TEST_GITHUB_NAMESPACE", "acme-org")
+            .env("MEGA_TEST_GITHUB_NAMESPACE_KIND", "org")
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{addr}"))
+            .output()
+            .expect("run create-repo-adapter non-201");
+        assert!(!out_err.status.success(), "status {status} must fail");
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out_err.stdout),
+            String::from_utf8_lossy(&out_err.stderr)
+        );
+        assert!(
+            combined.contains("guard_stage=repo_create")
+                && combined.contains("guard_reason=non_201")
+                && combined.contains(&format!("http_status_{}", status.as_u16())),
+            "unexpected output for status={status}: {combined}"
+        );
+        assert!(!combined.contains(sentinel_pat));
+    }
+
+    assert_eq!(
+        state
+            .deploy_key_posts
+            .load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "AC-2: non-201 create must never advance to deploy-key stage"
+    );
+
+    srv_task.abort();
+}
+
+/// `OX-42` VER-1 (AC-1..AC-7):
+/// - Accepts valid create=201 payload for personal (ASCII case-insensitive
+///   owner match) and org routes, returning `RepoIdentityCore` with numeric
+///   `repo_id`, `owner`, `repo_name`, `full_name`, and `run_uuid`.
+/// - Rejects non-201 (422), pre-create manifest (`source != "create_201"`),
+///   missing/non-positive/boolean `id`, wrong owner, wrong `full_name`, and
+///   mismatched UUID repo name, returning `null` (None) with zero network traffic.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_repo_identity_payload_guard() {
+    use std::io::Write;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+
+    let run_guard = |input: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg("--guard-repo-identity-core")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn guard");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait guard");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let uuid = "11111111-2222-4333-8444-555555555555";
+    let repo_name = format!("mega2-gs-live-{uuid}");
+
+    // Valid personal create=201 (ASCII case-insensitive owner match).
+    let (ok, stdout, stderr) = run_guard(serde_json::json!({
+        "source": "create_201",
+        "http_status": 201,
+        "run_uuid": uuid,
+        "expected_owner": "Alice-Dev",
+        "expected_repo_name": repo_name,
+        "payload": {
+            "id": 424242,
+            "name": repo_name,
+            "full_name": format!("alice-dev/{repo_name}"),
+            "owner": { "login": "alice-dev" }
+        }
+    }));
+    assert!(ok, "stderr={stderr}");
+    let core: serde_json::Value = serde_json::from_str(&stdout).expect("core json");
+    assert_eq!(core["kind"], "RepoIdentityCore");
+    assert_eq!(core["repo_id"], 424242);
+    assert_eq!(core["owner"], "alice-dev");
+    assert_eq!(core["repo_name"], repo_name);
+
+    // Valid org create=201.
+    let (ok_org, stdout_org, stderr_org) = run_guard(serde_json::json!({
+        "source": "create_201",
+        "http_status": 201,
+        "run_uuid": uuid,
+        "expected_owner": "Acme-Org",
+        "expected_repo_name": repo_name,
+        "payload": {
+            "id": 999001,
+            "name": repo_name,
+            "full_name": format!("Acme-Org/{repo_name}"),
+            "owner": { "login": "Acme-Org" }
+        }
+    }));
+    assert!(ok_org, "stderr={stderr_org}");
+    let core_org: serde_json::Value = serde_json::from_str(&stdout_org).expect("org core json");
+    assert_eq!(core_org["repo_id"], 999001);
+
+    // Negative cases: AC-1 (422), AC-7 (pre_create_manifest), AC-4 (missing/0/bool id),
+    // AC-2 (wrong owner), AC-3 (wrong full_name), AC-5 (wrong UUID repo name).
+    let rejections = [
+        (
+            "non_201_status",
+            serde_json::json!({
+                "source": "create_201",
+                "http_status": 422,
+                "run_uuid": uuid,
+                "expected_owner": "Alice-Dev",
+                "expected_repo_name": repo_name,
+                "payload": { "id": 1, "name": repo_name, "full_name": format!("Alice-Dev/{repo_name}"), "owner": { "login": "Alice-Dev" } }
+            }),
+        ),
+        (
+            "untrusted_source",
+            serde_json::json!({
+                "source": "pre_create_manifest",
+                "http_status": 201,
+                "run_uuid": uuid,
+                "expected_owner": "Alice-Dev",
+                "expected_repo_name": repo_name,
+                "payload": { "id": 1, "name": repo_name, "full_name": format!("Alice-Dev/{repo_name}"), "owner": { "login": "Alice-Dev" } }
+            }),
+        ),
+        (
+            "invalid_repo_id",
+            serde_json::json!({
+                "source": "create_201",
+                "http_status": 201,
+                "run_uuid": uuid,
+                "expected_owner": "Alice-Dev",
+                "expected_repo_name": repo_name,
+                "payload": { "id": 0, "name": repo_name, "full_name": format!("Alice-Dev/{repo_name}"), "owner": { "login": "Alice-Dev" } }
+            }),
+        ),
+        (
+            "invalid_repo_id",
+            serde_json::json!({
+                "source": "create_201",
+                "http_status": 201,
+                "run_uuid": uuid,
+                "expected_owner": "Alice-Dev",
+                "expected_repo_name": repo_name,
+                "payload": { "id": true, "name": repo_name, "full_name": format!("Alice-Dev/{repo_name}"), "owner": { "login": "Alice-Dev" } }
+            }),
+        ),
+        (
+            "owner_mismatch",
+            serde_json::json!({
+                "source": "create_201",
+                "http_status": 201,
+                "run_uuid": uuid,
+                "expected_owner": "Alice-Dev",
+                "expected_repo_name": repo_name,
+                "payload": { "id": 5, "name": repo_name, "full_name": format!("Alice-Dev/{repo_name}"), "owner": { "login": "Evil-Owner" } }
+            }),
+        ),
+        (
+            "full_name_repo_mismatch",
+            serde_json::json!({
+                "source": "create_201",
+                "http_status": 201,
+                "run_uuid": uuid,
+                "expected_owner": "Alice-Dev",
+                "expected_repo_name": repo_name,
+                "payload": { "id": 5, "name": repo_name, "full_name": "Alice-Dev/other-repo", "owner": { "login": "Alice-Dev" } }
+            }),
+        ),
+        (
+            "repo_name_mismatch",
+            serde_json::json!({
+                "source": "create_201",
+                "http_status": 201,
+                "run_uuid": uuid,
+                "expected_owner": "Alice-Dev",
+                "expected_repo_name": repo_name,
+                "payload": { "id": 5, "name": "mega2-gs-live-other-uuid", "full_name": "Alice-Dev/mega2-gs-live-other-uuid", "owner": { "login": "Alice-Dev" } }
+            }),
+        ),
+    ];
+
+    for (expected_reason, payload) in rejections {
+        let (ok, stdout, stderr) = run_guard(payload);
+        assert!(!ok, "case {expected_reason} must fail");
+        assert_eq!(stdout.trim(), "null", "AC-6: failed guard must return null");
+        assert!(
+            stderr.contains(&format!("guard_reason={expected_reason}")),
+            "expected {expected_reason} in stderr: {stderr}"
+        );
+    }
+}
+
+/// `OX-225` VER-1 (AC-1..AC-5):
+/// - Extends `OX-42` `RepoIdentityCore` with non-empty `node_id` strictly from
+///   the same-run create=201 payload to seal `RepoIdentityProof`.
+/// - Rejects empty/missing `node_id`, GET-sourced `node_id`, substituted
+///   `node_id`, and cross-run forgery, returning `null` with zero network I/O.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_repo_create_node_id_proof() {
+    use std::io::Write;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+
+    let run_mode = |mode: &str, input: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg(mode)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn guard");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait guard");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let uuid = "22222222-3333-4444-8555-666666666666";
+    let repo_name = format!("mega2-gs-live-{uuid}");
+    let raw_201 = serde_json::json!({
+        "id": 225001,
+        "node_id": "R_kgDOOX225REAL",
+        "name": repo_name,
+        "full_name": format!("Alice-Dev/{repo_name}"),
+        "owner": { "login": "Alice-Dev" }
+    });
+
+    // Step 1: Produce OX-42 RepoIdentityCore.
+    let (ok_core, core_stdout, core_stderr) = run_mode(
+        "--guard-repo-identity-core",
+        serde_json::json!({
+            "source": "create_201",
+            "http_status": 201,
+            "run_uuid": uuid,
+            "expected_owner": "Alice-Dev",
+            "expected_repo_name": repo_name,
+            "payload": raw_201,
+        }),
+    );
+    assert!(ok_core, "stderr={core_stderr}");
+    let core: serde_json::Value = serde_json::from_str(&core_stdout).expect("core json");
+
+    // AC-1..AC-3: Valid same-run create=201 payload seals RepoIdentityProof with exact node_id.
+    let (ok_proof, proof_stdout, proof_stderr) = run_mode(
+        "--guard-repo-identity-proof",
+        serde_json::json!({
+            "core": core,
+            "payload_source": "create_201",
+            "payload_run_uuid": uuid,
+            "payload": raw_201,
+        }),
+    );
+    assert!(ok_proof, "stderr={proof_stderr}");
+    let proof: serde_json::Value = serde_json::from_str(&proof_stdout).expect("proof json");
+    assert_eq!(proof["kind"], "RepoIdentityProof");
+    assert_eq!(proof["repo_id"], 225001);
+    assert_eq!(proof["node_id"], "R_kgDOOX225REAL");
+    assert_eq!(proof["run_uuid"], uuid);
+
+    // AC-2, AC-4, AC-5: Empty node_id, GET source, substituted node_id, and cross-run forgery fail.
+    let rejections = [
+        (
+            "missing_or_empty_node_id",
+            serde_json::json!({
+                "core": core,
+                "payload_source": "create_201",
+                "payload_run_uuid": uuid,
+                "payload": { "id": 225001, "node_id": "", "name": repo_name },
+            }),
+        ),
+        (
+            "non_create_201_source",
+            serde_json::json!({
+                "core": core,
+                "payload_source": "get_repo",
+                "payload_run_uuid": uuid,
+                "payload": raw_201,
+            }),
+        ),
+        (
+            "substituted_node_id",
+            serde_json::json!({
+                "core": core,
+                "payload_source": "create_201",
+                "payload_run_uuid": uuid,
+                "payload": raw_201,
+                "claimed_node_id": "R_kgDOFORGED",
+            }),
+        ),
+        (
+            "cross_run_mismatch",
+            serde_json::json!({
+                "core": core,
+                "payload_source": "create_201",
+                "payload_run_uuid": "99999999-8888-4777-8666-555555555555",
+                "payload": raw_201,
+            }),
+        ),
+    ];
+
+    for (expected_reason, input) in rejections {
+        let (ok, stdout, stderr) = run_mode("--guard-repo-identity-proof", input);
+        assert!(!ok, "case {expected_reason} must fail");
+        assert_eq!(stdout.trim(), "null");
+        assert!(
+            stderr.contains(&format!("guard_reason={expected_reason}")),
+            "expected {expected_reason} in stderr: {stderr}"
+        );
+    }
+}
+
+/// `OX-141` VER-1 (AC-1..AC-7):
+/// - Pure offline GET payload guard requires a caller-supplied confirmed
+///   create=201 `RepoIdentityProof` (`OX-225`) and GET HTTP 200.
+/// - Rejects missing confirmed create=201 ID, non-200 GET status (404/201/500),
+///   repo ID mismatch, owner/full_name/UUID repo-name mismatch, and missing fields,
+///   returning `null` with zero network requests and zero DELETE capability.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_repo_get_payload_requires_confirmed_201() {
+    use std::io::Write;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+
+    let run_guard = |input: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg("--guard-repo-get-payload")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn guard");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait guard");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let uuid = "14114114-1414-4141-8141-141141141141";
+    let repo_name = format!("mega2-gs-live-{uuid}");
+    let confirmed = serde_json::json!({
+        "kind": "RepoIdentityProof",
+        "source": "create_201",
+        "run_uuid": uuid,
+        "repo_id": 141001,
+        "node_id": "R_kgDOOX141CONFIRMED",
+        "owner": "Alice-Dev",
+        "repo_name": repo_name,
+        "full_name": format!("Alice-Dev/{repo_name}"),
+    });
+    let valid_get_payload = serde_json::json!({
+        "id": 141001,
+        "node_id": "R_kgDOOX141CONFIRMED",
+        "name": repo_name,
+        "full_name": format!("alice-dev/{repo_name}"),
+        "owner": { "login": "alice-dev" }
+    });
+
+    // AC-2..AC-6: Matching confirmed 201 proof + GET HTTP 200 succeeds and preserves canonical create=201 proof.
+    let (ok, stdout, stderr) = run_guard(serde_json::json!({
+        "confirmed_create_201": confirmed,
+        "http_status": 200,
+        "payload": valid_get_payload,
+    }));
+    assert!(ok, "stderr={stderr}");
+    let out_proof: serde_json::Value = serde_json::from_str(&stdout).expect("proof json");
+    assert_eq!(out_proof["kind"], "RepoIdentityProof");
+    assert_eq!(out_proof["source"], "create_201");
+    assert_eq!(out_proof["verified_by"], "get_200");
+    assert_eq!(out_proof["repo_id"], 141001);
+    assert_eq!(out_proof["node_id"], "R_kgDOOX141CONFIRMED");
+    assert_eq!(out_proof["owner"], "Alice-Dev");
+    assert_eq!(out_proof["repo_name"], repo_name);
+
+    // AC-1..AC-7 negative cases: missing confirmed ID, 404, ID mismatch, owner/full_name/UUID mismatch, missing fields.
+    let other_uuid = "99999999-1414-4141-8141-141141141141";
+    let rejections = [
+        (
+            "missing_confirmed_create_201",
+            serde_json::json!({
+                "confirmed_create_201": null,
+                "http_status": 200,
+                "payload": valid_get_payload,
+            }),
+        ),
+        (
+            "incomplete_confirmed_create_201",
+            serde_json::json!({
+                "confirmed_create_201": {
+                    "kind": "RepoIdentityProof",
+                    "source": "create_201",
+                    "run_uuid": uuid,
+                    "repo_id": null,
+                    "node_id": "R_kgDOOX141CONFIRMED",
+                    "owner": "Alice-Dev",
+                    "repo_name": repo_name,
+                    "full_name": format!("Alice-Dev/{repo_name}"),
+                },
+                "http_status": 200,
+                "payload": valid_get_payload,
+            }),
+        ),
+        (
+            "non_200_get_status",
+            serde_json::json!({
+                "confirmed_create_201": confirmed,
+                "http_status": 404,
+                "payload": valid_get_payload,
+            }),
+        ),
+        (
+            "get_repo_id_mismatch",
+            serde_json::json!({
+                "confirmed_create_201": confirmed,
+                "http_status": 200,
+                "payload": {
+                    "id": 999999,
+                    "node_id": "R_kgDOOX141CONFIRMED",
+                    "name": repo_name,
+                    "full_name": format!("Alice-Dev/{repo_name}"),
+                    "owner": { "login": "Alice-Dev" }
+                },
+            }),
+        ),
+        (
+            "get_owner_mismatch",
+            serde_json::json!({
+                "confirmed_create_201": confirmed,
+                "http_status": 200,
+                "payload": {
+                    "id": 141001,
+                    "name": repo_name,
+                    "full_name": format!("Alice-Dev/{repo_name}"),
+                    "owner": { "login": "Mallory" }
+                },
+            }),
+        ),
+        (
+            "get_repo_name_mismatch",
+            serde_json::json!({
+                "confirmed_create_201": confirmed,
+                "http_status": 200,
+                "payload": {
+                    "id": 141001,
+                    "name": format!("mega2-gs-live-{other_uuid}"),
+                    "full_name": format!("Alice-Dev/mega2-gs-live-{other_uuid}"),
+                    "owner": { "login": "Alice-Dev" }
+                },
+            }),
+        ),
+        (
+            "get_full_name_owner_mismatch",
+            serde_json::json!({
+                "confirmed_create_201": confirmed,
+                "http_status": 200,
+                "payload": {
+                    "id": 141001,
+                    "name": repo_name,
+                    "full_name": format!("OtherOwner/{repo_name}"),
+                    "owner": { "login": "Alice-Dev" }
+                },
+            }),
+        ),
+        (
+            "missing_get_owner",
+            serde_json::json!({
+                "confirmed_create_201": confirmed,
+                "http_status": 200,
+                "payload": {
+                    "id": 141001,
+                    "name": repo_name,
+                    "full_name": format!("Alice-Dev/{repo_name}"),
+                },
+            }),
+        ),
+    ];
+
+    for (expected_reason, input) in rejections {
+        let (ok, stdout, stderr) = run_guard(input);
+        assert!(!ok, "case {expected_reason} must fail");
+        assert_eq!(stdout.trim(), "null");
+        assert!(
+            stderr.contains(&format!("guard_reason={expected_reason}")),
+            "expected {expected_reason} in stderr: {stderr}"
+        );
+    }
+}
+
+/// `OX-98` VER-1 (AC-1..AC-4):
+/// - Constructs an immutable operator-only `ManualCleanupIdentityTarget` carrying
+///   UUID, canonical owner/name, and numeric repo ID strictly from this run's
+///   create=201 `RepoIdentityProof` (+ optional `OX-141` read-only GET verification).
+/// - Rejects bare repo names, GET-self-reported IDs, and cross-run proofs.
+/// - Grants zero runner repo DELETE capability (`runner_delete_allowed == false`
+///   and zero HTTP DELETE requests in `scripts/github-sync-live.sh`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_cleanup_target_rejects_reuse() {
+    use std::io::Write;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let script_src = std::fs::read_to_string(&script).expect("read script");
+    assert!(
+        !script_src.contains("-X DELETE") && !script_src.contains("--request DELETE"),
+        "runner must never expose HTTP DELETE capability"
+    );
+
+    let run_guard = |input: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg("--guard-manual-cleanup-target")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn guard");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait guard");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let run_a_uuid = "98000000-1111-4222-8333-444444444444";
+    let run_b_uuid = "98999999-1111-4222-8333-555555555555";
+    let repo_a = format!("mega2-gs-live-{run_a_uuid}");
+    let proof_a = serde_json::json!({
+        "kind": "RepoIdentityProof",
+        "source": "create_201",
+        "run_uuid": run_a_uuid,
+        "repo_id": 980001,
+        "node_id": "R_kgDOOX98A",
+        "owner": "Alice-Dev",
+        "repo_name": repo_a,
+        "full_name": format!("Alice-Dev/{repo_a}"),
+    });
+    let get_ver_a = serde_json::json!({
+        "kind": "RepoIdentityProof",
+        "source": "create_201",
+        "verified_by": "get_200",
+        "run_uuid": run_a_uuid,
+        "repo_id": 980001,
+        "node_id": "R_kgDOOX98A",
+        "owner": "Alice-Dev",
+        "repo_name": repo_a,
+        "full_name": format!("Alice-Dev/{repo_a}"),
+    });
+
+    // AC-1, AC-2, AC-4: Valid same-run create=201 proof + GET verification builds immutable target with zero DELETE.
+    let (ok, stdout, stderr) = run_guard(serde_json::json!({
+        "expected_run_uuid": run_a_uuid,
+        "create_201_proof": proof_a,
+        "get_200_verification": get_ver_a,
+    }));
+    assert!(ok, "stderr={stderr}");
+    let target: serde_json::Value = serde_json::from_str(&stdout).expect("target json");
+    assert_eq!(target["kind"], "ManualCleanupIdentityTarget");
+    assert_eq!(target["immutable"], true);
+    assert_eq!(target["runner_delete_allowed"], false);
+    assert_eq!(target["operator_verification_only"], true);
+    assert_eq!(target["run_uuid"], run_a_uuid);
+    assert_eq!(target["repo_id"], 980001);
+    assert_eq!(target["canonical_owner"], "Alice-Dev");
+    assert_eq!(target["repo_name"], repo_a);
+    assert_eq!(target["full_name"], format!("Alice-Dev/{repo_a}"));
+
+    // AC-3: Reject bare repo name, GET-self-reported ID, and cross-run proof reuse.
+    let rejections = [
+        (
+            "bare_or_missing_create_201_proof",
+            serde_json::json!({
+                "expected_run_uuid": run_a_uuid,
+                "create_201_proof": format!("Alice-Dev/{repo_a}"),
+            }),
+        ),
+        (
+            "non_create_201_proof_source",
+            serde_json::json!({
+                "expected_run_uuid": run_a_uuid,
+                "create_201_proof": {
+                    "kind": "RepoIdentityProof",
+                    "source": "get_200",
+                    "run_uuid": run_a_uuid,
+                    "repo_id": 980001,
+                    "node_id": "R_kgDOOX98A",
+                    "owner": "Alice-Dev",
+                    "repo_name": repo_a,
+                    "full_name": format!("Alice-Dev/{repo_a}"),
+                },
+            }),
+        ),
+        (
+            "cross_run_proof_rejected",
+            serde_json::json!({
+                "expected_run_uuid": run_b_uuid,
+                "create_201_proof": proof_a,
+            }),
+        ),
+        (
+            "get_verification_identity_mismatch",
+            serde_json::json!({
+                "expected_run_uuid": run_a_uuid,
+                "create_201_proof": proof_a,
+                "get_200_verification": {
+                    "kind": "RepoIdentityProof",
+                    "source": "create_201",
+                    "verified_by": "get_200",
+                    "run_uuid": run_a_uuid,
+                    "repo_id": 999999,
+                    "node_id": "R_kgDOOX98A",
+                    "owner": "Alice-Dev",
+                    "repo_name": repo_a,
+                    "full_name": format!("Alice-Dev/{repo_a}"),
+                },
+            }),
+        ),
+    ];
+
+    for (expected_reason, input) in rejections {
+        let (ok, stdout, stderr) = run_guard(input);
+        assert!(!ok, "case {expected_reason} must fail");
+        assert_eq!(stdout.trim(), "null");
+        assert!(
+            stderr.contains(&format!("guard_reason={expected_reason}")),
+            "expected {expected_reason} in stderr: {stderr}"
+        );
+    }
+}
+
+/// `OX-22` VER-1 (AC-1..AC-4):
+/// - Generates a run-scoped Ed25519 identity inside a `0700` run directory with
+///   a `0600` private key file, never leaking private key or PAT material.
+/// - Reloading the private key into the product SSH key hold yields the exact
+///   OpenSSH public key sent to the mock `POST /repos/{owner}/{repo}/keys` endpoint.
+/// - Strictly addresses only an `OX-98` `ManualCleanupIdentityTarget` with
+///   `read_only == false`, rejecting non-`OX-98` targets with zero HTTP requests.
+/// - PAT is restricted strictly to the fixture REST header and never enters
+///   the product SSH worker hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_deploy_key_matches_held_key() {
+    use std::{io::Write, os::unix::fs::PermissionsExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let _hold = IT_HOLD.lock().await;
+    mega2_core::github_sync::clear_held();
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_root = tempfile::TempDir::new().expect("run root tempdir");
+
+    #[derive(Clone, Debug)]
+    struct RecordedReq {
+        method: String,
+        path: String,
+        auth_header: Option<String>,
+        body: String,
+    }
+
+    let recorded = Arc::new(Mutex::new(Vec::<RecordedReq>::new()));
+    let next_status = Arc::new(Mutex::new(201u16));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let addr = listener.local_addr().expect("mock addr");
+    let rec_srv = Arc::clone(&recorded);
+    let status_srv = Arc::clone(&next_status);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let rec_c = Arc::clone(&rec_srv);
+            let status_c = Arc::clone(&status_srv);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let Ok(n) = sock.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr_str.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(hend) = header_end
+                        && buf.len() >= hend + content_len
+                    {
+                        break;
+                    }
+                }
+                let hend = header_end.unwrap_or(buf.len());
+                let hdr_str = String::from_utf8_lossy(&buf[..hend]).into_owned();
+                let body_str =
+                    String::from_utf8_lossy(&buf[hend..(hend + content_len).min(buf.len())])
+                        .into_owned();
+                let mut lines = hdr_str.lines();
+                let req_line = lines.next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_owned();
+                let path = parts.next().unwrap_or("").to_owned();
+                let mut auth_header = None;
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("authorization")
+                    {
+                        auth_header = Some(v.trim().to_owned());
+                    }
+                }
+                rec_c.lock().unwrap().push(RecordedReq {
+                    method,
+                    path,
+                    auth_header,
+                    body: body_str,
+                });
+
+                let code = *status_c.lock().unwrap();
+                let resp_body = if code == 201 {
+                    r#"{"id":22001,"title":"mega2-gs-live","read_only":false,"verified":true}"#
+                } else {
+                    r#"{"message":"Validation Failed"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let pat_secret = "ghp_ox22_fixture_only_secret_9876543210";
+    let uuid = "22000000-1111-4222-8333-444444444444";
+    let repo_name = format!("mega2-gs-live-{uuid}");
+    let ox98_target = serde_json::json!({
+        "kind": "ManualCleanupIdentityTarget",
+        "immutable": true,
+        "runner_delete_allowed": false,
+        "operator_verification_only": true,
+        "run_uuid": uuid,
+        "repo_id": 220099,
+        "node_id": "R_kgDOOX22",
+        "canonical_owner": "Alice-Dev",
+        "repo_name": repo_name,
+        "full_name": format!("Alice-Dev/{repo_name}"),
+    });
+
+    let run_register = |target: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg("--register-deploy-key-adapter")
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("MEGA_TEST_GITHUB_TOKEN", pat_secret)
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{addr}"))
+            .env("MEGA_TEST_GITHUB_RUN_ROOT", run_root.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn deploy key adapter");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(target.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait adapter");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // AC-3 negative check: non-OX-98 target rejected with zero HTTP requests.
+    let (bad_ok, _bad_out, bad_err) = run_register(serde_json::json!({
+        "kind": "BareTarget",
+        "run_uuid": uuid,
+        "canonical_owner": "Alice-Dev",
+        "repo_name": repo_name,
+    }));
+    assert!(!bad_ok, "non-OX-98 target must fail closed");
+    assert!(
+        bad_err.contains("guard_reason=missing_ox98_target"),
+        "stderr={bad_err}"
+    );
+    assert!(
+        recorded.lock().unwrap().is_empty(),
+        "rejected target must send zero HTTP requests"
+    );
+
+    // AC-1..AC-4 positive check: valid OX-98 target -> 0700 dir, 0600 privkey, POST read_only=false, reload matches held key.
+    let (ok, stdout, stderr) = run_register(ox98_target.clone());
+    assert!(ok, "stderr={stderr}");
+    assert!(
+        !stdout.contains(pat_secret),
+        "PAT must not appear in stdout"
+    );
+    assert!(
+        !stderr.contains(pat_secret),
+        "PAT must not appear in stderr"
+    );
+    assert!(
+        !stdout.contains("BEGIN OPENSSH PRIVATE KEY"),
+        "private key must not leak to stdout"
+    );
+
+    let res: serde_json::Value = serde_json::from_str(&stdout).expect("result json");
+    assert_eq!(res["kind"], "DeployKeyRegistrationResult");
+    assert_eq!(res["http_status"], 201);
+    assert_eq!(res["read_only"], false);
+    assert_eq!(res["pat_passed_to_worker"], false);
+
+    let run_dir = std::path::PathBuf::from(res["run_dir"].as_str().expect("run_dir"));
+    let priv_path =
+        std::path::PathBuf::from(res["private_key_path"].as_str().expect("private_key_path"));
+    assert!(priv_path.starts_with(&run_dir));
+
+    // AC-1: Verify strict 0700 dir and 0600 private key file permissions.
+    let dir_mode = std::fs::metadata(&run_dir).unwrap().permissions().mode() & 0o777;
+    let key_mode = std::fs::metadata(&priv_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700, "run dir must be 0700");
+    assert_eq!(key_mode, 0o600, "private key must be 0600");
+
+    // AC-3 & AC-4: Verify recorded mock REST request path, read_only=false, and PAT fixture-only usage.
+    let reqs = recorded.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].method, "POST");
+    assert_eq!(reqs[0].path, format!("/repos/Alice-Dev/{repo_name}/keys"));
+    assert_eq!(
+        reqs[0].auth_header.as_deref(),
+        Some(format!("Bearer {pat_secret}").as_str())
+    );
+    let posted_body: serde_json::Value = serde_json::from_str(&reqs[0].body).expect("posted json");
+    assert_eq!(posted_body["read_only"], false);
+    let posted_pub = posted_body["key"].as_str().expect("posted key");
+
+    // AC-2: Reload private key into product SSH worker hold and confirm exact public key match.
+    let priv_openssh = std::fs::read_to_string(&priv_path).expect("read private key");
+    assert!(
+        !priv_openssh.contains(pat_secret),
+        "private key file must not contain PAT"
+    );
+    mega2_core::github_sync::install_openssh(&priv_openssh).expect("worker reload openssh key");
+    let held_pub = mega2_core::github_sync::held()
+        .expect("held key")
+        .public_openssh()
+        .expect("encode held pubkey");
+    assert_eq!(
+        held_pub, posted_pub,
+        "worker held public key must exactly match registered deploy key"
+    );
+
+    // Non-201 mock response fails closed cleanly.
+    *next_status.lock().unwrap() = 422;
+    let (fail_ok, _fail_out, fail_err) = run_register(ox98_target);
+    assert!(!fail_ok, "non-201 create deploy key must fail closed");
+    assert!(
+        fail_err.contains("guard_reason=unexpected_http_status"),
+        "stderr={fail_err}"
+    );
+    assert!(
+        !fail_err.contains(pat_secret),
+        "PAT must not appear on error stderr"
+    );
+
+    mega2_core::github_sync::clear_held();
+    server.abort();
+}
+
+/// `OX-38` VER-1 (AC-1..AC-3):
+/// - Pins `ssh_host=ssh.github.com:443` and `ssh_user=git` (never default port 22).
+/// - Validates GitHub's official Ed25519 OpenSSH public key against the official
+///   SHA-256 fingerprint `SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU`
+///   and verifies `russh::keys::PublicKey::from_openssh` parses it cleanly.
+/// - Rejects empty pins, `known_hosts` lines, wrong ports/users/fingerprints,
+///   and `ssh-keyscan`/TOFU trust sources; confirms runner never invokes `ssh-keyscan`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_official_host_pin() {
+    use std::io::Write;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let script_src = std::fs::read_to_string(&script).expect("read script");
+    assert!(
+        !script_src.contains("ssh-keyscan")
+            && !script_src.contains("StrictHostKeyChecking=no")
+            && !script_src.contains("accept-new"),
+        "runner must never use ssh-keyscan or TOFU host key trust"
+    );
+
+    let run_pin = |input: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg("--guard-official-host-pin")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn pin guard");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait pin guard");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let official_key =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+    let official_fp = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU";
+
+    // AC-1 & AC-2: Official ssh.github.com:443 + git + official Ed25519 key succeeds.
+    let (ok, stdout, stderr) = run_pin(serde_json::json!({
+        "ssh_host": "ssh.github.com:443",
+        "ssh_user": "git",
+        "ssh_host_key": official_key,
+        "source": "official_pinned",
+    }));
+    assert!(ok, "stderr={stderr}");
+    let pin: serde_json::Value = serde_json::from_str(&stdout).expect("pin json");
+    assert_eq!(pin["kind"], "OfficialGithubSshHostPin");
+    assert_eq!(pin["ssh_host"], "ssh.github.com:443");
+    assert_eq!(pin["port"], 443);
+    assert_eq!(pin["ssh_user"], "git");
+    assert_eq!(pin["fingerprint_sha256"], official_fp);
+    assert_eq!(pin["tofu_allowed"], false);
+
+    // Verify product SSH parser accepts the pinned OpenSSH key as Ed25519.
+    let parsed_pk =
+        PublicKey::from_openssh(pin["ssh_host_key"].as_str().unwrap()).expect("valid openssh key");
+    assert_eq!(parsed_pk.algorithm(), Algorithm::Ed25519);
+
+    // Generate a random non-official Ed25519 key to verify fingerprint mismatch rejection.
+    let bogus_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
+        .unwrap()
+        .public_key()
+        .to_openssh()
+        .unwrap();
+
+    // AC-1..AC-3 negative cases: port 22, bare host, empty pin, known_hosts line, ssh-keyscan TOFU, wrong fingerprint.
+    let rejections = [
+        (
+            "non_official_ssh_host_or_port",
+            serde_json::json!({
+                "ssh_host": "github.com",
+                "ssh_user": "git",
+                "ssh_host_key": official_key,
+            }),
+        ),
+        (
+            "non_official_ssh_host_or_port",
+            serde_json::json!({
+                "ssh_host": "ssh.github.com:22",
+                "ssh_user": "git",
+                "ssh_host_key": official_key,
+            }),
+        ),
+        (
+            "non_official_ssh_user",
+            serde_json::json!({
+                "ssh_host": "ssh.github.com:443",
+                "ssh_user": "root",
+                "ssh_host_key": official_key,
+            }),
+        ),
+        (
+            "empty_host_key_pin",
+            serde_json::json!({
+                "ssh_host": "ssh.github.com:443",
+                "ssh_user": "git",
+                "ssh_host_key": "   ",
+            }),
+        ),
+        (
+            "known_hosts_line_rejected",
+            serde_json::json!({
+                "ssh_host": "ssh.github.com:443",
+                "ssh_user": "git",
+                "ssh_host_key": format!("[ssh.github.com]:443 {official_key}"),
+            }),
+        ),
+        (
+            "tofu_or_untrusted_source_rejected",
+            serde_json::json!({
+                "ssh_host": "ssh.github.com:443",
+                "ssh_user": "git",
+                "ssh_host_key": official_key,
+                "source": "ssh-keyscan",
+            }),
+        ),
+        (
+            "host_key_fingerprint_mismatch",
+            serde_json::json!({
+                "ssh_host": "ssh.github.com:443",
+                "ssh_user": "git",
+                "ssh_host_key": bogus_key,
+            }),
+        ),
+    ];
+
+    for (expected_reason, input) in rejections {
+        let (ok, stdout, stderr) = run_pin(input);
+        assert!(!ok, "case {expected_reason} must fail");
+        assert_eq!(stdout.trim(), "null");
+        assert!(
+            stderr.contains(&format!("guard_reason={expected_reason}")),
+            "expected {expected_reason} in stderr: {stderr}"
+        );
+    }
+}
+
+/// `OX-23` VER-1 (AC-1..AC-5):
+/// - Deletes ONLY the specified run UUID's temporary private key (`id_ed25519`),
+///   leaving another run's private key and this run's manifest untouched.
+/// - Repeat deletion on an already-absent private key returns idempotent success.
+/// - File deletion failure returns non-zero while preserving this run's manifest.
+/// - Sends zero remote REST requests (verified against a loopback listener).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_fixture_local_private_key_cleanup() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_root = tempfile::TempDir::new().expect("run root tempdir");
+
+    // Bind a loopback listener to assert zero REST traffic even if API base is set.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let api_addr = listener.local_addr().expect("addr");
+    let hit_count = Arc::new(AtomicUsize::new(0));
+    let hit_srv = Arc::clone(&hit_count);
+    let srv = tokio::spawn(async move {
+        while let Ok((_sock, _)) = listener.accept().await {
+            hit_srv.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let run_a = "23000000-1111-4222-8333-444444444444";
+    let run_b = "23999999-1111-4222-8333-555555555555";
+    let dir_a = run_root.path().join(run_a);
+    let dir_b = run_root.path().join(run_b);
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+
+    let key_a = dir_a.join("id_ed25519");
+    let key_b = dir_b.join("id_ed25519");
+    let manifest_a = dir_a.join("manifest.json");
+    let manifest_b = dir_b.join("manifest.json");
+    std::fs::write(&key_a, "PRIVATE-KEY-A").unwrap();
+    std::fs::write(&key_b, "PRIVATE-KEY-B").unwrap();
+    std::fs::write(&manifest_a, r#"{"run_uuid":"run-a"}"#).unwrap();
+    std::fs::write(&manifest_b, r#"{"run_uuid":"run-b"}"#).unwrap();
+
+    let run_cleanup = |uuid: &str| -> (bool, String, String) {
+        let out = std::process::Command::new(&script)
+            .args(["--cleanup-local-private-key", "--run-uuid", uuid])
+            .env("MEGA_TEST_GITHUB_RUN_ROOT", run_root.path())
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{api_addr}"))
+            .output()
+            .expect("run local private key cleanup");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // AC-1 & AC-2: Deleting run A removes ONLY run A's private key, preserving run B and manifests.
+    let (ok1, out1, err1) = run_cleanup(run_a);
+    assert!(ok1, "stderr={err1}");
+    let v1: serde_json::Value = serde_json::from_str(&out1).expect("json 1");
+    assert_eq!(v1["status"], "deleted");
+    assert_eq!(v1["manifest_preserved"], true);
+    assert_eq!(v1["remote_requests"], 0);
+    assert!(!key_a.exists(), "run A private key must be deleted");
+    assert!(manifest_a.exists(), "run A manifest must remain");
+    assert!(key_b.exists(), "run B private key must remain untouched");
+    assert_eq!(std::fs::read_to_string(&key_b).unwrap(), "PRIVATE-KEY-B");
+
+    // AC-3: Repeat deletion of already-absent run A private key is idempotent success.
+    let (ok2, out2, err2) = run_cleanup(run_a);
+    assert!(ok2, "stderr={err2}");
+    let v2: serde_json::Value = serde_json::from_str(&out2).expect("json 2");
+    assert_eq!(v2["status"], "already_absent");
+    assert!(manifest_a.exists(), "run A manifest must still remain");
+
+    // AC-4: Fault-inject unlink failure (directory at key path fails os.unlink on all UIDs)
+    // -> must return non-zero AND preserve manifest.
+    let run_c = "23cccccc-1111-4222-8333-666666666666";
+    let dir_c = run_root.path().join(run_c);
+    let manifest_c = dir_c.join("manifest.json");
+    let bogus_key_dir = dir_c.join("id_ed25519");
+    std::fs::create_dir_all(&bogus_key_dir).unwrap();
+    std::fs::write(&manifest_c, r#"{"run_uuid":"run-c"}"#).unwrap();
+
+    let (ok3, out3, err3) = run_cleanup(run_c);
+    assert!(!ok3, "unlink failure must return non-zero");
+    assert!(
+        err3.contains("guard_reason=unlink_failed"),
+        "expected unlink_failed in stderr: {err3}"
+    );
+    let v3: serde_json::Value = serde_json::from_str(&out3).expect("json 3");
+    assert_eq!(v3["status"], "failed");
+    assert_eq!(v3["manifest_preserved"], true);
+    assert!(
+        manifest_c.exists(),
+        "manifest must be preserved on unlink failure"
+    );
+
+    // AC-5: Zero remote REST requests were made.
+    assert_eq!(hit_count.load(Ordering::SeqCst), 0);
+    srv.abort();
+}
+
+/// `OX-204` VER-1 (AC-1..AC-5):
+/// - Deletes ONLY the specified run UUID's isolated vault secret, leaving
+///   another run's vault secret and this run's manifest untouched.
+/// - Repeat deletion on an already-absent vault secret returns idempotent success.
+/// - Vault deletion failure returns non-zero while preserving this run's manifest.
+/// - Sends zero remote REST requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_fixture_local_vault_secret_cleanup() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_root = tempfile::TempDir::new().expect("run root tempdir");
+    let vault_root = tempfile::TempDir::new().expect("vault root tempdir");
+
+    // Bind a loopback listener to assert zero REST traffic.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let api_addr = listener.local_addr().expect("addr");
+    let hit_count = Arc::new(AtomicUsize::new(0));
+    let hit_srv = Arc::clone(&hit_count);
+    let srv = tokio::spawn(async move {
+        while let Ok((_sock, _)) = listener.accept().await {
+            hit_srv.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let run_a = "20400000-1111-4222-8333-444444444444";
+    let run_b = "20499999-1111-4222-8333-555555555555";
+    let dir_a = run_root.path().join(run_a);
+    let dir_b = run_root.path().join(run_b);
+    let vdir_a = vault_root.path().join(run_a);
+    let vdir_b = vault_root.path().join(run_b);
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    std::fs::create_dir_all(&vdir_a).unwrap();
+    std::fs::create_dir_all(&vdir_b).unwrap();
+
+    let manifest_a = dir_a.join("manifest.json");
+    let manifest_b = dir_b.join("manifest.json");
+    let secret_a = vdir_a.join("ssh_key.secret");
+    let secret_b = vdir_b.join("ssh_key.secret");
+    std::fs::write(&manifest_a, r#"{"run_uuid":"run-a"}"#).unwrap();
+    std::fs::write(&manifest_b, r#"{"run_uuid":"run-b"}"#).unwrap();
+    std::fs::write(&secret_a, "VAULT-SECRET-A").unwrap();
+    std::fs::write(&secret_b, "VAULT-SECRET-B").unwrap();
+
+    let run_cleanup = |uuid: &str| -> (bool, String, String) {
+        let out = std::process::Command::new(&script)
+            .args(["--cleanup-local-vault-secret", "--run-uuid", uuid])
+            .env("MEGA_TEST_GITHUB_RUN_ROOT", run_root.path())
+            .env("MEGA_TEST_GITHUB_VAULT_ROOT", vault_root.path())
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{api_addr}"))
+            .output()
+            .expect("run local vault secret cleanup");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // AC-1 & AC-2: Deleting run A removes ONLY run A's vault secret, preserving run B and manifests.
+    let (ok1, out1, err1) = run_cleanup(run_a);
+    assert!(ok1, "stderr={err1}");
+    let v1: serde_json::Value = serde_json::from_str(&out1).expect("json 1");
+    assert_eq!(v1["status"], "deleted");
+    assert_eq!(v1["manifest_preserved"], true);
+    assert_eq!(v1["remote_requests"], 0);
+    assert!(!secret_a.exists(), "run A vault secret must be deleted");
+    assert!(manifest_a.exists(), "run A manifest must remain");
+    assert!(
+        secret_b.exists(),
+        "run B vault secret must remain untouched"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&secret_b).unwrap(),
+        "VAULT-SECRET-B"
+    );
+
+    // AC-3: Repeat deletion on already-absent run A secret is idempotent success.
+    let (ok2, out2, err2) = run_cleanup(run_a);
+    assert!(ok2, "stderr={err2}");
+    let v2: serde_json::Value = serde_json::from_str(&out2).expect("json 2");
+    assert_eq!(v2["status"], "already_absent");
+    assert!(manifest_a.exists(), "run A manifest must still remain");
+
+    // AC-4: Vault delete fault injection (directory at secret path fails os.unlink on all UIDs)
+    // -> must return non-zero AND preserve manifest.
+    let run_c = "204ccccc-1111-4222-8333-666666666666";
+    let dir_c = run_root.path().join(run_c);
+    let manifest_c = dir_c.join("manifest.json");
+    let bogus_secret_dir = vault_root.path().join(run_c).join("ssh_key.secret");
+    std::fs::create_dir_all(&dir_c).unwrap();
+    std::fs::create_dir_all(&bogus_secret_dir).unwrap();
+    std::fs::write(&manifest_c, r#"{"run_uuid":"run-c"}"#).unwrap();
+
+    let (ok3, out3, err3) = run_cleanup(run_c);
+    assert!(!ok3, "vault delete failure must return non-zero");
+    assert!(
+        err3.contains("guard_reason=vault_delete_failed"),
+        "expected vault_delete_failed in stderr: {err3}"
+    );
+    let v3: serde_json::Value = serde_json::from_str(&out3).expect("json 3");
+    assert_eq!(v3["status"], "failed");
+    assert_eq!(v3["manifest_preserved"], true);
+    assert!(
+        manifest_c.exists(),
+        "manifest must be preserved on vault delete failure"
+    );
+
+    // AC-5: Zero remote REST requests were made.
+    assert_eq!(hit_count.load(Ordering::SeqCst), 0);
+    srv.abort();
+}
+
+/// `OX-39` VER-1 (AC-1..AC-8):
+/// - Held-open live case failure wrapper preserves original FAIL across REST
+///   error, SSH error, GS-15 report error, and catchable Rust panic.
+/// - Releases both DB lock and file lock BEFORE entering same-UUID operator
+///   compensation wait.
+/// - Delivers ONLY sanitized `run_uuid` and restricted (`0600` inside `0700`)
+///   manifest path to the named operator via `--held-open-failure-handoff`,
+///   rejecting still-held locks or overly permissive manifest permissions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_held_open_failure_guard() {
+    use std::{io::Write, os::unix::fs::PermissionsExt};
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_root = tempfile::TempDir::new().expect("run root tempdir");
+
+    let run_handoff = |input: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg("--held-open-failure-handoff")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn handoff guard");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait handoff guard");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    #[derive(Debug)]
+    struct FileLockGuard {
+        path: std::path::PathBuf,
+    }
+    impl FileLockGuard {
+        fn acquire(path: std::path::PathBuf) -> std::io::Result<Self> {
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)?;
+            Ok(Self { path })
+        }
+    }
+    impl Drop for FileLockGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    let db_lock = Arc::new(Mutex::new(()));
+    let secret_leak_probe = "ghp_ox39_must_never_appear_in_handoff";
+
+    // Helper simulating the held-open live case failure shell:
+    // acquires DB lock + file lock, executes body inside catch_unwind,
+    // drops both locks unconditionally BEFORE handing off to operator compensation wait,
+    // and preserves the original FAIL classification.
+    let run_case = |run_uuid: &str,
+                    case_kind: &str,
+                    body: Box<
+        dyn FnOnce() -> Result<(), &'static str> + std::panic::UnwindSafe,
+    >|
+     -> serde_json::Value {
+        let run_dir = run_root.path().join(run_uuid);
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let manifest_path = run_dir.join("manifest.json");
+        std::fs::write(
+            &manifest_path,
+            format!(r#"{{"run_uuid":"{run_uuid}","repo_id":null}}"#),
+        )
+        .unwrap();
+        std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let lock_path = run_dir.join("run.lock");
+
+        let db_released;
+        let file_released;
+        let original_failure_kind: &'static str = {
+            let _db_guard = db_lock.lock().unwrap();
+            let _file_guard = FileLockGuard::acquire(lock_path.clone()).expect("acquire file lock");
+            let caught = std::panic::catch_unwind(body);
+            // Both guards drop at end of block BEFORE compensation wait!
+            match caught {
+                Ok(Err(kind)) => kind,
+                Err(_) => "caught_panic",
+                Ok(Ok(())) => panic!("test case {case_kind} must fail"),
+            }
+        };
+
+        // AC-5 & AC-6: Verify BOTH locks are immediately acquirable prior to handoff/wait.
+        {
+            let try_db = db_lock.try_lock();
+            db_released = try_db.is_ok();
+            drop(try_db);
+        }
+        {
+            let try_file = FileLockGuard::acquire(lock_path.clone());
+            file_released = try_file.is_ok();
+            drop(try_file);
+        }
+        assert!(db_released, "DB lock must be released before handoff");
+        assert!(file_released, "file lock must be released before handoff");
+
+        let (ok, stdout, stderr) = run_handoff(serde_json::json!({
+            "run_uuid": run_uuid,
+            "failure_kind": original_failure_kind,
+            "db_lock_released": db_released,
+            "file_lock_released": file_released,
+            "manifest_path": manifest_path.to_string_lossy(),
+        }));
+        assert!(ok, "case {case_kind} handoff failed: stderr={stderr}");
+        assert!(
+            !stdout.contains(secret_leak_probe) && !stderr.contains(secret_leak_probe),
+            "secrets must never leak into handoff"
+        );
+        serde_json::from_str(&stdout).expect("handoff json")
+    };
+
+    // AC-1..AC-4: REST error, SSH error, GS-15 report error, and catchable panic.
+    let cases: [(
+        &str,
+        &str,
+        Box<dyn FnOnce() -> Result<(), &'static str> + std::panic::UnwindSafe>,
+    ); 4] = [
+        (
+            "39000001-1111-4222-8333-444444444444",
+            "rest_error",
+            Box::new(|| Err("rest_error")),
+        ),
+        (
+            "39000002-1111-4222-8333-444444444444",
+            "ssh_error",
+            Box::new(|| Err("ssh_error")),
+        ),
+        (
+            "39000003-1111-4222-8333-444444444444",
+            "gs15_report_error",
+            Box::new(|| Err("gs15_report_error")),
+        ),
+        (
+            "39000004-1111-4222-8333-444444444444",
+            "caught_panic",
+            Box::new(move || panic!("simulated live panic with {secret_leak_probe}")),
+        ),
+    ];
+
+    for (uuid, expected_kind, body) in cases {
+        let handoff = run_case(uuid, expected_kind, body);
+        assert_eq!(handoff["kind"], "HeldOpenFailureHandoff");
+        assert_eq!(handoff["original_failure_preserved"], true);
+        assert_eq!(handoff["original_failure_kind"], expected_kind);
+        assert_eq!(handoff["db_lock_released"], true);
+        assert_eq!(handoff["file_lock_released"], true);
+        assert_eq!(handoff["compensation_wait_ready"], true);
+        assert_eq!(handoff["run_uuid"], uuid);
+        assert!(
+            handoff["manifest_path"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("{uuid}/manifest.json"))
+        );
+    }
+
+    // Negative guard checks: unreleased DB lock, unreleased file lock, and world-readable manifest rejected.
+    let bad_uuid = "39000099-1111-4222-8333-444444444444";
+    let bad_dir = run_root.path().join(bad_uuid);
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    std::fs::set_permissions(&bad_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let bad_manifest = bad_dir.join("manifest.json");
+    std::fs::write(&bad_manifest, "{}").unwrap();
+    std::fs::set_permissions(&bad_manifest, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    for (expected_reason, payload) in [
+        (
+            "db_lock_still_held",
+            serde_json::json!({
+                "run_uuid": bad_uuid,
+                "failure_kind": "rest_error",
+                "db_lock_released": false,
+                "file_lock_released": true,
+                "manifest_path": bad_manifest.to_string_lossy(),
+            }),
+        ),
+        (
+            "file_lock_still_held",
+            serde_json::json!({
+                "run_uuid": bad_uuid,
+                "failure_kind": "ssh_error",
+                "db_lock_released": true,
+                "file_lock_released": false,
+                "manifest_path": bad_manifest.to_string_lossy(),
+            }),
+        ),
+        (
+            "manifest_permissions_too_wide",
+            serde_json::json!({
+                "run_uuid": bad_uuid,
+                "failure_kind": "gs15_report_error",
+                "db_lock_released": true,
+                "file_lock_released": true,
+                "manifest_path": bad_manifest.to_string_lossy(),
+            }),
+        ),
+    ] {
+        let (ok, stdout, stderr) = run_handoff(payload);
+        assert!(!ok, "case {expected_reason} must fail");
+        assert_eq!(stdout.trim(), "null");
+        assert!(
+            stderr.contains(&format!("guard_reason={expected_reason}")),
+            "expected {expected_reason} in stderr: {stderr}"
+        );
+    }
+}
+
+/// `OX-129` VER-1 (AC-1..AC-6):
+/// - Constructs the pre-create fixture identity manifest draft strictly from
+///   preflight-verified `OX-97`/`OX-146`/`OX-150` identity inputs.
+/// - Records non-reusable `run_uuid`, `namespace_kind`, `canonical_owner`,
+///   unique UUID `repo_name`, and pre-POST UTC RFC 3339 `created_at` (never
+///   granting remote DELETE authorization).
+/// - Rejects unpreflighted input, invalid UUID/kind/owner/repo_name, and
+///   route/kind mismatches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_manifest_precreate_identity() {
+    use std::io::Write;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+
+    let run_draft = |input: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg("--build-precreate-manifest-draft")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn precreate draft");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait precreate draft");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let uuid = "12900000-1111-4222-8333-444444444444";
+    let repo_name = format!("mega2-gs-live-{uuid}");
+
+    // AC-1..AC-6: Valid personal preflighted identity builds draft with UTC RFC 3339 created_at.
+    let before = chrono::Utc::now() - chrono::Duration::seconds(2);
+    let (ok, stdout, stderr) = run_draft(serde_json::json!({
+        "preflight_verified": true,
+        "run_uuid": uuid,
+        "namespace_kind": "personal",
+        "create_method": "POST",
+        "create_path": "/user/repos",
+        "canonical_owner": "Alice-Dev",
+        "expected_repo_name": repo_name,
+    }));
+    let after = chrono::Utc::now() + chrono::Duration::seconds(2);
+    assert!(ok, "stderr={stderr}");
+
+    let draft: serde_json::Value = serde_json::from_str(&stdout).expect("draft json");
+    assert_eq!(draft["kind"], "PrecreateManifestIdentityDraft");
+    assert_eq!(draft["run_uuid"], uuid);
+    assert_eq!(draft["reusable"], false);
+    assert_eq!(draft["namespace_kind"], "personal");
+    assert_eq!(draft["canonical_owner"], "Alice-Dev");
+    assert_eq!(draft["repo_name"], repo_name);
+    assert_eq!(draft["created_at_semantics"], "pre_repo_post_local_draft");
+    assert_eq!(draft["remote_delete_allowed"], false);
+
+    let created_at_str = draft["created_at"].as_str().expect("created_at string");
+    assert!(
+        created_at_str.ends_with('Z'),
+        "must be UTC RFC 3339: {created_at_str}"
+    );
+    let parsed_ts =
+        chrono::DateTime::parse_from_rfc3339(created_at_str).expect("valid RFC 3339 created_at");
+    let utc_ts = parsed_ts.with_timezone(&chrono::Utc);
+    assert!(utc_ts >= before && utc_ts <= after);
+
+    // Org preflighted identity also succeeds with matching /orgs/{owner}/repos route.
+    let (ok_org, out_org, err_org) = run_draft(serde_json::json!({
+        "preflight_verified": true,
+        "run_uuid": uuid,
+        "namespace_kind": "org",
+        "create_method": "POST",
+        "create_path": "/orgs/acme-org/repos",
+        "canonical_owner": "Acme-Org",
+        "expected_repo_name": repo_name,
+    }));
+    assert!(ok_org, "stderr={err_org}");
+    let draft_org: serde_json::Value = serde_json::from_str(&out_org).expect("org draft json");
+    assert_eq!(draft_org["namespace_kind"], "org");
+    assert_eq!(draft_org["canonical_owner"], "Acme-Org");
+
+    // Negative rejections: unpreflighted input, invalid kind, route mismatch, non-UUID repo name.
+    for (expected_reason, input) in [
+        (
+            "unpreflighted_identity_input",
+            serde_json::json!({
+                "preflight_verified": false,
+                "run_uuid": uuid,
+                "namespace_kind": "personal",
+                "create_method": "POST",
+                "create_path": "/user/repos",
+                "canonical_owner": "Alice-Dev",
+                "expected_repo_name": repo_name,
+            }),
+        ),
+        (
+            "invalid_namespace_kind",
+            serde_json::json!({
+                "preflight_verified": true,
+                "run_uuid": uuid,
+                "namespace_kind": "team",
+                "create_method": "POST",
+                "create_path": "/user/repos",
+                "canonical_owner": "Alice-Dev",
+                "expected_repo_name": repo_name,
+            }),
+        ),
+        (
+            "route_kind_mismatch",
+            serde_json::json!({
+                "preflight_verified": true,
+                "run_uuid": uuid,
+                "namespace_kind": "personal",
+                "create_method": "POST",
+                "create_path": "/orgs/Alice-Dev/repos",
+                "canonical_owner": "Alice-Dev",
+                "expected_repo_name": repo_name,
+            }),
+        ),
+        (
+            "invalid_uuid_repo_name",
+            serde_json::json!({
+                "preflight_verified": true,
+                "run_uuid": uuid,
+                "namespace_kind": "personal",
+                "create_method": "POST",
+                "create_path": "/user/repos",
+                "canonical_owner": "Alice-Dev",
+                "expected_repo_name": "mega2-gs-live-fixed-name",
+            }),
+        ),
+    ] {
+        let (ok, stdout, stderr) = run_draft(input);
+        assert!(!ok, "case {expected_reason} must fail");
+        assert_eq!(stdout.trim(), "null");
+        assert!(
+            stderr.contains(&format!("guard_reason={expected_reason}")),
+            "expected {expected_reason} in stderr: {stderr}"
+        );
+    }
+}
+
+/// `OX-207` VER-1 (AC-1..AC-6):
+/// - Extends `OX-129` pre-create identity draft into a closed safe DTO storing
+///   the pending deploy key SHA-256 public fingerprint and two initial
+///   `unconfirmed` ID slots (`repo_id_state`, `key_id_state`).
+/// - Strictly excludes test PAT, Ed25519 private key material, and raw REST
+///   response bodies from serialized manifest output, and rejects invalid
+///   fingerprints or pre-confirmed IDs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_manifest_precreate_safe_fields() {
+    use std::io::Write;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+
+    let run_mode = |mode: &str, input: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg(mode)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn mode");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait mode");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let uuid = "20700000-1111-4222-8333-444444444444";
+    let repo_name = format!("mega2-gs-live-{uuid}");
+
+    // First build an OX-129 draft.
+    let (ok_draft, draft_out, draft_err) = run_mode(
+        "--build-precreate-manifest-draft",
+        serde_json::json!({
+            "preflight_verified": true,
+            "run_uuid": uuid,
+            "namespace_kind": "personal",
+            "create_method": "POST",
+            "create_path": "/user/repos",
+            "canonical_owner": "Alice-Dev",
+            "expected_repo_name": repo_name,
+        }),
+    );
+    assert!(ok_draft, "stderr={draft_err}");
+    let draft: serde_json::Value = serde_json::from_str(&draft_out).expect("draft json");
+
+    let valid_fp = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU";
+    let pat_probe = "ghp_ox207_secret_token_must_be_excluded";
+    let privkey_probe =
+        "-----BEGIN OPENSSH PRIVATE KEY-----\nSECRETKEYDATA\n-----END OPENSSH PRIVATE KEY-----";
+    let raw_rest_probe = r#"{"raw_http_body":"{\"permissions\":{\"admin\":true}}"}"#;
+
+    // AC-1..AC-6: Even when caller envelope carries PAT/private_key/raw_rest_body, closed DTO excludes all three.
+    let (ok_dto, dto_out, dto_err) = run_mode(
+        "--build-precreate-manifest-safe-dto",
+        serde_json::json!({
+            "draft": draft,
+            "deploy_key_public_fingerprint": valid_fp,
+            "test_pat": pat_probe,
+            "ed25519_private_key": privkey_probe,
+            "raw_rest_body": raw_rest_probe,
+        }),
+    );
+    assert!(ok_dto, "stderr={dto_err}");
+    assert!(
+        !dto_out.contains(pat_probe),
+        "PAT must be excluded from DTO"
+    );
+    assert!(
+        !dto_out.contains("BEGIN OPENSSH PRIVATE KEY") && !dto_out.contains("SECRETKEYDATA"),
+        "Ed25519 private key must be excluded from DTO"
+    );
+    assert!(
+        !dto_out.contains("raw_http_body") && !dto_out.contains("permissions"),
+        "raw REST body must be excluded from DTO"
+    );
+
+    let dto: serde_json::Value = serde_json::from_str(&dto_out).expect("dto json");
+    assert_eq!(dto["kind"], "PrecreateManifestSafeDto");
+    assert_eq!(dto["deploy_key_public_fingerprint"], valid_fp);
+    assert_eq!(dto["repo_id_state"], "unconfirmed");
+    assert!(dto["repo_id"].is_null());
+    assert_eq!(dto["key_id_state"], "unconfirmed");
+    assert!(dto["key_id"].is_null());
+    assert_eq!(dto["remote_delete_allowed"], false);
+
+    // Negative rejections: missing draft, private key passed as fingerprint, pre-confirmed repo/key IDs.
+    for (expected_reason, input) in [
+        (
+            "invalid_deploy_key_fingerprint",
+            serde_json::json!({
+                "draft": draft,
+                "deploy_key_public_fingerprint": privkey_probe,
+            }),
+        ),
+        (
+            "repo_id_must_start_unconfirmed",
+            serde_json::json!({
+                "draft": draft,
+                "deploy_key_public_fingerprint": valid_fp,
+                "repo_id_state": "confirmed",
+                "repo_id": 12345,
+            }),
+        ),
+        (
+            "key_id_must_start_unconfirmed",
+            serde_json::json!({
+                "draft": draft,
+                "deploy_key_public_fingerprint": valid_fp,
+                "key_id_state": "confirmed",
+                "key_id": 67890,
+            }),
+        ),
+    ] {
+        let (ok, stdout, stderr) = run_mode("--build-precreate-manifest-safe-dto", input);
+        assert!(!ok, "case {expected_reason} must fail");
+        assert_eq!(stdout.trim(), "null");
+        assert!(
+            stderr.contains(&format!("guard_reason={expected_reason}")),
+            "expected {expected_reason} in stderr: {stderr}"
+        );
+    }
+}
+
+/// `OX-143` VER-1 (AC-1..AC-8):
+/// - Exclusively creates a `0700` per-run directory (rejecting collision),
+///   fsyncs parent dir, writes `<=0600` temp file, fsyncs temp file, atomically
+///   renames `manifest.json`, and fsyncs run dir before permitting `OX-19` POST.
+/// - Every injected durability failure (`parent_dir_fsync`, `temp_file_fsync`,
+///   `atomic_rename`, `run_dir_fsync`) and directory collision fails closed with
+///   ZERO REST requests and leaves restart state clean (uncommitted temp files
+///   never appear as published `manifest.json`).
+/// - Only after all durability steps succeed does the loopback mock receive
+///   exactly one `POST /user/repos` with `manifest.json` already durable on disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_manifest_persisted_before_create() {
+    use std::{io::Write, os::unix::fs::PermissionsExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_root = tempfile::TempDir::new().expect("run root tempdir");
+
+    // Loopback mock server recording every repo create POST and checking manifest existence at POST arrival!
+    let post_count = Arc::new(AtomicUsize::new(0));
+    let manifest_existed_at_post = Arc::new(AtomicBool::new(false));
+    let run_root_for_srv = run_root.path().to_path_buf();
+    let ok_uuid = "14300000-1111-4222-8333-444444444444";
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let api_addr = listener.local_addr().expect("addr");
+    let pc_srv = Arc::clone(&post_count);
+    let me_srv = Arc::clone(&manifest_existed_at_post);
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let pc = Arc::clone(&pc_srv);
+            let me = Arc::clone(&me_srv);
+            let root_p = run_root_for_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                pc.fetch_add(1, Ordering::SeqCst);
+                if root_p.join(ok_uuid).join("manifest.json").is_file() {
+                    me.store(true, Ordering::SeqCst);
+                }
+                let body = r#"{"id":143001}"#;
+                let resp = format!(
+                    "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let make_dto = |uuid: &str| {
+        serde_json::json!({
+            "kind": "PrecreateManifestSafeDto",
+            "run_uuid": uuid,
+            "reusable": false,
+            "namespace_kind": "personal",
+            "canonical_owner": "Alice-Dev",
+            "repo_name": format!("mega2-gs-live-{uuid}"),
+            "created_at": "2026-11-30T05:22:00Z",
+            "deploy_key_public_fingerprint": "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
+            "repo_id_state": "unconfirmed",
+            "repo_id": null,
+            "repo_node_id": null,
+            "key_id_state": "unconfirmed",
+            "key_id": null,
+            "remote_delete_allowed": false,
+        })
+    };
+
+    let run_gate = |dto: serde_json::Value, fault: Option<&str>| -> (bool, String, String) {
+        let mut cmd = std::process::Command::new(&script);
+        cmd.arg("--persist-precreate-manifest-gate")
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("MEGA_TEST_GITHUB_TOKEN", "ghp_ox143_mock_token")
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{api_addr}"))
+            .env("MEGA_TEST_GITHUB_RUN_ROOT", run_root.path())
+            .env("MEGA_TEST_GITHUB_INVOKE_CREATE_POST", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Some(f) = fault {
+            cmd.env("MEGA_TEST_GITHUB_FAULT_MANIFEST_STEP", f);
+        }
+        let mut child = cmd.spawn().expect("spawn manifest gate");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(dto.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait manifest gate");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // AC-3, AC-5, AC-6, AC-7: Every durability fault aborts with ZERO REST POSTs.
+    let fault_cases = [
+        (
+            "14300001-1111-4222-8333-444444444444",
+            "parent_dir_fsync",
+            "parent_dir_fsync_failed",
+            false,
+        ),
+        (
+            "14300002-1111-4222-8333-444444444444",
+            "temp_file_fsync",
+            "temp_file_fsync_failed",
+            false,
+        ),
+        (
+            "14300003-1111-4222-8333-444444444444",
+            "atomic_rename",
+            "atomic_rename_failed",
+            false,
+        ),
+        (
+            "14300004-1111-4222-8333-444444444444",
+            "run_dir_fsync",
+            "run_dir_fsync_failed",
+            true,
+        ),
+    ];
+    for (uuid, fault, expected_reason, manifest_renamed) in fault_cases {
+        let (ok, stdout, stderr) = run_gate(make_dto(uuid), Some(fault));
+        assert!(!ok, "fault {fault} must fail closed");
+        assert_eq!(stdout.trim(), "null");
+        assert!(
+            stderr.contains(&format!("guard_reason={expected_reason}")),
+            "expected {expected_reason} in stderr: {stderr}"
+        );
+        let mpath = run_root.path().join(uuid).join("manifest.json");
+        assert_eq!(
+            mpath.exists(),
+            manifest_renamed,
+            "manifest visibility mismatch for {fault}"
+        );
+    }
+    assert_eq!(
+        post_count.load(Ordering::SeqCst),
+        0,
+        "all durability faults must emit zero REST POSTs"
+    );
+
+    // AC-1: Pre-existing run_dir collision fails closed with zero REST POSTs and preserves old content.
+    let collision_uuid = "14300099-1111-4222-8333-444444444444";
+    let collision_dir = run_root.path().join(collision_uuid);
+    std::fs::create_dir_all(&collision_dir).unwrap();
+    let sentinel = collision_dir.join("sentinel.txt");
+    std::fs::write(&sentinel, "OLD-RUN").unwrap();
+    let (ok_col, out_col, err_col) = run_gate(make_dto(collision_uuid), None);
+    assert!(!ok_col, "run_dir collision must fail closed");
+    assert_eq!(out_col.trim(), "null");
+    assert!(
+        err_col.contains("guard_reason=run_dir_collision"),
+        "stderr={err_col}"
+    );
+    assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "OLD-RUN");
+    assert_eq!(post_count.load(Ordering::SeqCst), 0);
+
+    // AC-1..AC-8: Clean run persists 0700 dir + 0600 manifest, then invokes exactly one POST.
+    let (ok, stdout, stderr) = run_gate(make_dto(ok_uuid), None);
+    assert!(ok, "stderr={stderr}");
+    let permit: serde_json::Value = serde_json::from_str(&stdout).expect("permit json");
+    assert_eq!(permit["kind"], "CreateRepoPostPermit");
+    assert_eq!(permit["durable_committed"], true);
+    assert_eq!(permit["create_post_permitted"], true);
+    assert_eq!(permit["create_post_status"], 201);
+    assert_eq!(post_count.load(Ordering::SeqCst), 1);
+    assert!(
+        manifest_existed_at_post.load(Ordering::SeqCst),
+        "manifest.json must already be durably published when create POST arrives"
+    );
+
+    let run_dir = run_root.path().join(ok_uuid);
+    let manifest_path = run_dir.join("manifest.json");
+    assert_eq!(
+        std::fs::metadata(&run_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&manifest_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let persisted: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap())
+            .expect("restart read manifest");
+    assert_eq!(persisted["run_uuid"], ok_uuid);
+    assert_eq!(persisted["repo_id_state"], "unconfirmed");
+    assert_eq!(persisted["key_id_state"], "unconfirmed");
+
+    srv.abort();
+}
+
+/// `OX-144` VER-1 (AC-1..AC-5):
+/// - Atomically commits `OX-225` create=201 `RepoIdentityProof` (`repo_id`,
+///   `repo_node_id`, and `repo_id_state = "confirmed_201"`) into an `OX-143`
+///   pre-create manifest in a single fsynced version.
+/// - Rejects non-create=201 (GET-sourced) proofs and pre-create identity
+///   mismatches; mid-commit failure leaves the manifest cleanly `unconfirmed`
+///   with zero half-confirmed fields.
+/// - Conflicting repo replay against an already-confirmed manifest is blocked
+///   without overwriting the committed record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_create_201_manifest_commit() {
+    use std::io::Write;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_root = tempfile::TempDir::new().expect("run root tempdir");
+
+    let run_mode =
+        |mode: &str, input: serde_json::Value, fault: Option<&str>| -> (bool, String, String) {
+            let mut cmd = std::process::Command::new(&script);
+            cmd.arg(mode)
+                .env("MEGA_TEST_GITHUB_RUN_ROOT", run_root.path())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            if let Some(f) = fault {
+                cmd.env("MEGA_TEST_GITHUB_FAULT_CONFIRM_STEP", f);
+            }
+            let mut child = cmd.spawn().expect("spawn mode");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(input.to_string().as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().expect("wait mode");
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+
+    let uuid = "14400000-1111-4222-8333-444444444444";
+    let repo_name = format!("mega2-gs-live-{uuid}");
+
+    // Seed an OX-143 durable pre-create manifest.
+    let (ok_seed, seed_out, seed_err) = run_mode(
+        "--persist-precreate-manifest-gate",
+        serde_json::json!({
+            "kind": "PrecreateManifestSafeDto",
+            "run_uuid": uuid,
+            "reusable": false,
+            "namespace_kind": "personal",
+            "canonical_owner": "Alice-Dev",
+            "repo_name": repo_name,
+            "created_at": "2026-11-30T05:25:00Z",
+            "deploy_key_public_fingerprint": "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
+            "repo_id_state": "unconfirmed",
+            "repo_id": null,
+            "repo_node_id": null,
+            "key_id_state": "unconfirmed",
+            "key_id": null,
+            "remote_delete_allowed": false,
+        }),
+        None,
+    );
+    assert!(ok_seed, "stderr={seed_err}");
+    let seed: serde_json::Value = serde_json::from_str(&seed_out).expect("seed json");
+    let manifest_path = seed["manifest_path"].as_str().expect("manifest_path");
+
+    let valid_proof = serde_json::json!({
+        "kind": "RepoIdentityProof",
+        "source": "create_201",
+        "run_uuid": uuid,
+        "repo_id": 144001,
+        "node_id": "R_kgDOOX144OK",
+        "owner": "Alice-Dev",
+        "repo_name": repo_name,
+        "full_name": format!("Alice-Dev/{repo_name}"),
+    });
+
+    // AC-1: GET-sourced proof cannot trigger confirmation write.
+    let (ok_get, out_get, err_get) = run_mode(
+        "--commit-create-201-manifest",
+        serde_json::json!({
+            "manifest_path": manifest_path,
+            "proof": {
+                "kind": "RepoIdentityProof",
+                "source": "get_200",
+                "run_uuid": uuid,
+                "repo_id": 144001,
+                "node_id": "R_kgDOOX144OK",
+                "owner": "Alice-Dev",
+                "repo_name": repo_name,
+                "full_name": format!("Alice-Dev/{repo_name}"),
+            },
+        }),
+        None,
+    );
+    assert!(!ok_get);
+    assert_eq!(out_get.trim(), "null");
+    assert!(err_get.contains("guard_reason=non_create_201_proof"));
+
+    // AC-2: Proof with mismatched repo_name / owner / run_uuid is rejected.
+    let (ok_mis, _out_mis, err_mis) = run_mode(
+        "--commit-create-201-manifest",
+        serde_json::json!({
+            "manifest_path": manifest_path,
+            "proof": {
+                "kind": "RepoIdentityProof",
+                "source": "create_201",
+                "run_uuid": uuid,
+                "repo_id": 144001,
+                "node_id": "R_kgDOOX144OK",
+                "owner": "Other-Owner",
+                "repo_name": repo_name,
+                "full_name": format!("Other-Owner/{repo_name}"),
+            },
+        }),
+        None,
+    );
+    assert!(!ok_mis);
+    assert!(err_mis.contains("guard_reason=manifest_owner_mismatch"));
+
+    // AC-3 & AC-4: Mid-commit failure leaves manifest untouched (unconfirmed, no half-confirmed fields).
+    let (ok_fault, _out_fault, err_fault) = run_mode(
+        "--commit-create-201-manifest",
+        serde_json::json!({
+            "manifest_path": manifest_path,
+            "proof": valid_proof,
+        }),
+        Some("temp_file_fsync"),
+    );
+    assert!(!ok_fault);
+    assert!(err_fault.contains("guard_reason=temp_file_fsync_failed"));
+    let after_fault: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(manifest_path).unwrap()).unwrap();
+    assert_eq!(after_fault["repo_id_state"], "unconfirmed");
+    assert!(after_fault["repo_id"].is_null());
+    assert!(after_fault["repo_node_id"].is_null());
+
+    // AC-3 & AC-4: Clean atomic commit writes repo_id, repo_node_id, and confirmed_201 together.
+    let (ok_commit, commit_out, commit_err) = run_mode(
+        "--commit-create-201-manifest",
+        serde_json::json!({
+            "manifest_path": manifest_path,
+            "proof": valid_proof,
+        }),
+        None,
+    );
+    assert!(ok_commit, "stderr={commit_err}");
+    let commit_res: serde_json::Value = serde_json::from_str(&commit_out).expect("commit json");
+    assert_eq!(commit_res["status"], "committed");
+
+    let persisted: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(manifest_path).unwrap()).unwrap();
+    assert_eq!(persisted["repo_id_state"], "confirmed_201");
+    assert_eq!(persisted["repo_id"], 144001);
+    assert_eq!(persisted["repo_node_id"], "R_kgDOOX144OK");
+
+    // AC-5: Conflicting replay against already-confirmed manifest is blocked without overwriting.
+    let (ok_replay, _out_replay, err_replay) = run_mode(
+        "--commit-create-201-manifest",
+        serde_json::json!({
+            "manifest_path": manifest_path,
+            "proof": {
+                "kind": "RepoIdentityProof",
+                "source": "create_201",
+                "run_uuid": uuid,
+                "repo_id": 999999,
+                "node_id": "R_kgDOFORGED",
+                "owner": "Alice-Dev",
+                "repo_name": repo_name,
+                "full_name": format!("Alice-Dev/{repo_name}"),
+            },
+        }),
+        None,
+    );
+    assert!(!ok_replay, "conflicting replay must be blocked");
+    assert!(err_replay.contains("guard_reason=confirmed_repo_replay_conflict"));
+
+    let persisted_after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(manifest_path).unwrap()).unwrap();
+    assert_eq!(persisted_after["repo_id"], 144001);
+    assert_eq!(persisted_after["repo_node_id"], "R_kgDOOX144OK");
+}
+
+/// `OX-226` VER-1 (AC-1..AC-6):
+/// - Write failures (`temp_write`), file/directory fsync failures (`temp_file_fsync`,
+///   `run_dir_fsync`), and rename crashes (`atomic_rename`) keep persisted state
+///   cleanly `unconfirmed` with zero half-confirmed fields.
+/// - `unconfirmed` records never produce a `CleanupTarget`, and GET-reported IDs
+///   never promote `unconfirmed` to `confirmed_201`.
+/// - Only a complete persisted `OX-144` `confirmed_201` manifest produces a
+///   `CleanupTarget` (`runner_delete_allowed == false`), with zero GitHub REST calls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_confirmed_repo_crash_admission() {
+    use std::io::Write;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_root = tempfile::TempDir::new().expect("run root tempdir");
+
+    let run_mode =
+        |mode: &str, input: serde_json::Value, fault: Option<&str>| -> (bool, String, String) {
+            let mut cmd = std::process::Command::new(&script);
+            cmd.arg(mode)
+                .env("MEGA_TEST_GITHUB_RUN_ROOT", run_root.path())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            if let Some(f) = fault {
+                cmd.env("MEGA_TEST_GITHUB_FAULT_CONFIRM_STEP", f);
+            }
+            let mut child = cmd.spawn().expect("spawn mode");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(input.to_string().as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().expect("wait mode");
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+
+    let seed_manifest = |uuid: &str| -> String {
+        let repo_name = format!("mega2-gs-live-{uuid}");
+        let (ok, out, err) = run_mode(
+            "--persist-precreate-manifest-gate",
+            serde_json::json!({
+                "kind": "PrecreateManifestSafeDto",
+                "run_uuid": uuid,
+                "reusable": false,
+                "namespace_kind": "personal",
+                "canonical_owner": "Alice-Dev",
+                "repo_name": repo_name,
+                "created_at": "2026-11-30T05:27:00Z",
+                "deploy_key_public_fingerprint": "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
+                "repo_id_state": "unconfirmed",
+                "repo_id": null,
+                "repo_node_id": null,
+                "key_id_state": "unconfirmed",
+                "key_id": null,
+                "remote_delete_allowed": false,
+            }),
+            None,
+        );
+        assert!(ok, "seed failed: {err}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        v["manifest_path"].as_str().unwrap().to_owned()
+    };
+
+    // AC-1..AC-4 & AC-6: All four crash/failure points keep state unconfirmed, no half-confirmed
+    // fields, and refuse CleanupTarget admission even when a GET-reported repo ID is passed.
+    for (idx, fault) in [
+        "temp_write",
+        "temp_file_fsync",
+        "atomic_rename",
+        "run_dir_fsync",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let uuid = format!("2260000{idx}-1111-4222-8333-444444444444");
+        let repo_name = format!("mega2-gs-live-{uuid}");
+        let mpath = seed_manifest(&uuid);
+
+        let (ok_commit, _out_c, _err_c) = run_mode(
+            "--commit-create-201-manifest",
+            serde_json::json!({
+                "manifest_path": mpath,
+                "proof": {
+                    "kind": "RepoIdentityProof",
+                    "source": "create_201",
+                    "run_uuid": uuid,
+                    "repo_id": 226000 + idx as i64,
+                    "node_id": format!("R_kgDOOX226_{idx}"),
+                    "owner": "Alice-Dev",
+                    "repo_name": repo_name,
+                    "full_name": format!("Alice-Dev/{repo_name}"),
+                },
+            }),
+            Some(fault),
+        );
+        assert!(!ok_commit, "fault {fault} must fail commit");
+
+        // Restart read directly from disk: must be purely unconfirmed (no partial fields).
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&mpath).unwrap()).unwrap();
+        assert_eq!(on_disk["repo_id_state"], "unconfirmed");
+        assert!(on_disk["repo_id"].is_null());
+        assert!(on_disk["repo_node_id"].is_null());
+
+        // Admission refuses CleanupTarget even when GET self-reported ID is supplied.
+        let (ok_admit, out_a, err_a) = run_mode(
+            "--admit-confirmed-repo-target",
+            serde_json::json!({
+                "manifest_path": mpath,
+                "get_reported_repo_id": 226000 + idx as i64,
+            }),
+            None,
+        );
+        assert!(!ok_admit, "unconfirmed after {fault} must not admit target");
+        assert_eq!(out_a.trim(), "null");
+        assert!(err_a.contains("guard_reason=unconfirmed_repo_cannot_admit_cleanup_target"));
+    }
+
+    // AC-4: Artificially corrupted half-confirmed manifest is also rejected.
+    let corrupt_uuid = "22600088-1111-4222-8333-444444444444";
+    let corrupt_path = seed_manifest(corrupt_uuid);
+    let mut corrupt_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&corrupt_path).unwrap()).unwrap();
+    corrupt_json["repo_id_state"] = serde_json::json!("confirmed_201");
+    corrupt_json["repo_id"] = serde_json::json!(226088);
+    // Missing repo_node_id -> half-confirmed!
+    std::fs::write(&corrupt_path, corrupt_json.to_string()).unwrap();
+    let (ok_corrupt, out_corrupt, err_corrupt) = run_mode(
+        "--admit-confirmed-repo-target",
+        serde_json::json!({ "manifest_path": corrupt_path }),
+        None,
+    );
+    assert!(!ok_corrupt);
+    assert_eq!(out_corrupt.trim(), "null");
+    assert!(err_corrupt.contains("guard_reason=half_confirmed_corrupt_manifest"));
+
+    // AC-5: Only a cleanly persisted OX-144 confirmed_201 manifest admits CleanupTarget.
+    let ok_uuid = "22600099-1111-4222-8333-444444444444";
+    let ok_repo = format!("mega2-gs-live-{ok_uuid}");
+    let ok_path = seed_manifest(ok_uuid);
+    let (ok_commit, _oc, ec) = run_mode(
+        "--commit-create-201-manifest",
+        serde_json::json!({
+            "manifest_path": ok_path,
+            "proof": {
+                "kind": "RepoIdentityProof",
+                "source": "create_201",
+                "run_uuid": ok_uuid,
+                "repo_id": 226099,
+                "node_id": "R_kgDOOX226OK",
+                "owner": "Alice-Dev",
+                "repo_name": ok_repo,
+                "full_name": format!("Alice-Dev/{ok_repo}"),
+            },
+        }),
+        None,
+    );
+    assert!(ok_commit, "commit failed: {ec}");
+
+    let (ok_admit, out_admit, err_admit) = run_mode(
+        "--admit-confirmed-repo-target",
+        serde_json::json!({ "manifest_path": ok_path }),
+        None,
+    );
+    assert!(ok_admit, "admit failed: {err_admit}");
+    let target: serde_json::Value = serde_json::from_str(&out_admit).expect("target json");
+    assert_eq!(target["kind"], "CleanupTarget");
+    assert_eq!(target["source"], "persisted_confirmed_201");
+    assert_eq!(target["runner_delete_allowed"], false);
+    assert_eq!(target["run_uuid"], ok_uuid);
+    assert_eq!(target["repo_id"], 226099);
+    assert_eq!(target["repo_node_id"], "R_kgDOOX226OK");
+}
+
+/// `OX-168` VER-1 (AC-1..AC-6):
+/// - Initializes durable `not_attempted` deploy-key state ONLY on a persisted
+///   `OX-144`/`OX-226` `confirmed_201` repo manifest, recording `run_uuid` and
+///   confirmed `repo_id`.
+/// - Atomic durability failures (`temp_write`, `temp_file_fsync`, `atomic_rename`,
+///   `run_dir_fsync`) leave restart state unreadable as `not_attempted`.
+/// - Clean commit is readable after restart, forbids rolling back non-initial
+///   states (`unknown_after_request`, `confirmed_201`) to `not_attempted`, and
+///   sends zero key POST requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_key_not_attempted_manifest() {
+    use std::io::Write;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_root = tempfile::TempDir::new().expect("run root tempdir");
+
+    // Loopback listener verifying zero key POST requests are ever emitted.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let api_addr = listener.local_addr().expect("addr");
+    let hit_count = Arc::new(AtomicUsize::new(0));
+    let hit_srv = Arc::clone(&hit_count);
+    let srv = tokio::spawn(async move {
+        while let Ok((_sock, _)) = listener.accept().await {
+            hit_srv.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let run_mode =
+        |mode: &str, input: serde_json::Value, fault: Option<&str>| -> (bool, String, String) {
+            let mut cmd = std::process::Command::new(&script);
+            cmd.arg(mode)
+                .env("MEGA_TEST_GITHUB_RUN_ROOT", run_root.path())
+                .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{api_addr}"))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            if let Some(f) = fault {
+                cmd.env("MEGA_TEST_GITHUB_FAULT_KEY_STEP", f);
+            }
+            let mut child = cmd.spawn().expect("spawn mode");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(input.to_string().as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().expect("wait mode");
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+
+    let seed_manifest = |uuid: &str, confirm_repo: bool| -> String {
+        let repo_name = format!("mega2-gs-live-{uuid}");
+        let (ok, out, err) = run_mode(
+            "--persist-precreate-manifest-gate",
+            serde_json::json!({
+                "kind": "PrecreateManifestSafeDto",
+                "run_uuid": uuid,
+                "reusable": false,
+                "namespace_kind": "personal",
+                "canonical_owner": "Alice-Dev",
+                "repo_name": repo_name,
+                "created_at": "2026-11-30T05:29:00Z",
+                "deploy_key_public_fingerprint": "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
+                "repo_id_state": "unconfirmed",
+                "repo_id": null,
+                "repo_node_id": null,
+                "key_id_state": "unconfirmed",
+                "key_id": null,
+                "remote_delete_allowed": false,
+            }),
+            None,
+        );
+        assert!(ok, "seed failed: {err}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let mpath = v["manifest_path"].as_str().unwrap().to_owned();
+        if confirm_repo {
+            let (ok_c, _oc, ec) = run_mode(
+                "--commit-create-201-manifest",
+                serde_json::json!({
+                    "manifest_path": mpath,
+                    "proof": {
+                        "kind": "RepoIdentityProof",
+                        "source": "create_201",
+                        "run_uuid": uuid,
+                        "repo_id": 168001,
+                        "node_id": "R_kgDOOX168",
+                        "owner": "Alice-Dev",
+                        "repo_name": repo_name,
+                        "full_name": format!("Alice-Dev/{repo_name}"),
+                    },
+                }),
+                None,
+            );
+            assert!(ok_c, "confirm repo failed: {ec}");
+        }
+        mpath
+    };
+
+    // AC-1: Unconfirmed repo manifest cannot initialize key state.
+    let unconf_uuid = "16800001-1111-4222-8333-444444444444";
+    let unconf_path = seed_manifest(unconf_uuid, false);
+    let (ok_u, out_u, err_u) = run_mode(
+        "--init-key-not-attempted-manifest",
+        serde_json::json!({ "manifest_path": unconf_path }),
+        None,
+    );
+    assert!(!ok_u);
+    assert_eq!(out_u.trim(), "null");
+    assert!(err_u.contains("guard_reason=repo_not_confirmed_201"));
+
+    // AC-4: Atomic commit faults leave manifest unreadable as not_attempted on restart.
+    let fault_uuid = "16800002-1111-4222-8333-444444444444";
+    let fault_path = seed_manifest(fault_uuid, true);
+    for fault in [
+        "temp_write",
+        "temp_file_fsync",
+        "atomic_rename",
+        "run_dir_fsync",
+    ] {
+        let (ok_f, _of, _ef) = run_mode(
+            "--init-key-not-attempted-manifest",
+            serde_json::json!({ "manifest_path": fault_path }),
+            Some(fault),
+        );
+        assert!(!ok_f, "fault {fault} must fail");
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&fault_path).unwrap()).unwrap();
+        assert_eq!(on_disk["key_id_state"], "unconfirmed");
+        assert!(on_disk.get("key_state_record").is_none());
+    }
+
+    // AC-1, AC-2, AC-3, AC-5: Clean commit records run_uuid & confirmed repo_id durably.
+    let ok_uuid = "16800003-1111-4222-8333-444444444444";
+    let ok_path = seed_manifest(ok_uuid, true);
+    let (ok_init, out_init, err_init) = run_mode(
+        "--init-key-not-attempted-manifest",
+        serde_json::json!({ "manifest_path": ok_path }),
+        None,
+    );
+    assert!(ok_init, "stderr={err_init}");
+    let res: serde_json::Value = serde_json::from_str(&out_init).expect("init json");
+    assert_eq!(res["status"], "committed");
+    assert_eq!(res["key_post_sent"], 0);
+    assert_eq!(res["key_state_record"]["state"], "not_attempted");
+    assert_eq!(res["key_state_record"]["run_uuid"], ok_uuid);
+    assert_eq!(res["key_state_record"]["repo_id"], 168001);
+
+    // Restart read confirms persisted not_attempted record.
+    let persisted: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ok_path).unwrap()).unwrap();
+    assert_eq!(persisted["key_id_state"], "not_attempted");
+    assert_eq!(persisted["key_state_record"]["run_uuid"], ok_uuid);
+    assert_eq!(persisted["key_state_record"]["repo_id"], 168001);
+
+    // AC-6: Non-initial key states (`unknown_after_request` and `confirmed_201`) cannot roll back.
+    for non_initial in ["unknown_after_request", "confirmed_201"] {
+        let mut mutated = persisted.clone();
+        mutated["key_id_state"] = serde_json::json!(non_initial);
+        std::fs::write(&ok_path, mutated.to_string()).unwrap();
+        let (ok_rb, out_rb, err_rb) = run_mode(
+            "--init-key-not-attempted-manifest",
+            serde_json::json!({ "manifest_path": ok_path }),
+            None,
+        );
+        assert!(!ok_rb, "state {non_initial} must never roll back");
+        assert_eq!(out_rb.trim(), "null");
+        assert!(err_rb.contains("guard_reason=key_state_rollback_forbidden"));
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&ok_path).unwrap()).unwrap();
+        assert_eq!(after["key_id_state"], non_initial);
+    }
+
+    assert_eq!(
+        hit_count.load(Ordering::SeqCst),
+        0,
+        "zero key POSTs allowed"
+    );
+    srv.abort();
+}
+
+/// `OX-160` VER-1 (AC-1..AC-4):
+/// - Only an `OX-168` typed `not_attempted` manifest record can trigger the
+///   one-time key-state CAS.
+/// - CAS winner durably writes `unknown_after_request` to the same 0600 manifest
+///   BEFORE firing a single key POST.
+/// - Cross-run inputs, non-initial states (`unconfirmed`, `unknown_after_request`,
+///   `confirmed_201`), and subsequent CAS losers are rejected with zero key POSTs.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_key_post_write_ahead_gate() {
+    use std::io::Write;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_root = tempfile::TempDir::new().expect("run root tempdir");
+
+    let post_count = Arc::new(AtomicUsize::new(0));
+    let unknown_on_disk_at_post = Arc::new(AtomicBool::new(false));
+    let uuid = "16000001-1111-4222-8333-444444444444";
+    let expected_manifest_path = run_root.path().join(uuid).join("manifest.json");
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let api_addr = listener.local_addr().expect("addr");
+    let pc_srv = Arc::clone(&post_count);
+    let uo_srv = Arc::clone(&unknown_on_disk_at_post);
+    let mpath_srv = expected_manifest_path.clone();
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let pc = Arc::clone(&pc_srv);
+            let uo = Arc::clone(&uo_srv);
+            let mp = mpath_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                pc.fetch_add(1, Ordering::SeqCst);
+                if let Ok(raw) = std::fs::read_to_string(&mp)
+                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                    && val["key_id_state"] == "unknown_after_request"
+                {
+                    uo.store(true, Ordering::SeqCst);
+                }
+                let body = r#"{"id":160001}"#;
+                let resp = format!(
+                    "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let run_mode = |mode: &str, input: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg(mode)
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("MEGA_TEST_GITHUB_TOKEN", "ghp_ox160_mock_token")
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{api_addr}"))
+            .env("MEGA_TEST_GITHUB_RUN_ROOT", run_root.path())
+            .env("MEGA_TEST_GITHUB_INVOKE_KEY_POST", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn mode");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait mode");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // Seed pre-create + confirm repo=201 (still key_id_state=unconfirmed, NOT OX-168 not_attempted).
+    let repo_name = format!("mega2-gs-live-{uuid}");
+    let (ok_seed, seed_out, seed_err) = run_mode(
+        "--persist-precreate-manifest-gate",
+        serde_json::json!({
+            "kind": "PrecreateManifestSafeDto",
+            "run_uuid": uuid,
+            "reusable": false,
+            "namespace_kind": "personal",
+            "canonical_owner": "Alice-Dev",
+            "repo_name": repo_name,
+            "created_at": "2026-11-30T05:32:00Z",
+            "deploy_key_public_fingerprint": "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
+            "repo_id_state": "unconfirmed",
+            "repo_id": null,
+            "repo_node_id": null,
+            "key_id_state": "unconfirmed",
+            "key_id": null,
+            "remote_delete_allowed": false,
+        }),
+    );
+    assert!(ok_seed, "seed failed: {seed_err}");
+    let mpath = serde_json::from_str::<serde_json::Value>(&seed_out).unwrap()["manifest_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (ok_c, _, ec) = run_mode(
+        "--commit-create-201-manifest",
+        serde_json::json!({
+            "manifest_path": mpath,
+            "proof": {
+                "kind": "RepoIdentityProof",
+                "source": "create_201",
+                "run_uuid": uuid,
+                "repo_id": 160099,
+                "node_id": "R_kgDOOX160",
+                "owner": "Alice-Dev",
+                "repo_name": repo_name,
+                "full_name": format!("Alice-Dev/{repo_name}"),
+            },
+        }),
+    );
+    assert!(ok_c, "confirm repo failed: {ec}");
+
+    // AC-1: Before OX-168 initialization (`unconfirmed`), CAS must fail with zero POSTs.
+    let (ok_uninit, out_u, err_u) = run_mode(
+        "--acquire-key-post-write-ahead-permit",
+        serde_json::json!({
+            "manifest_path": mpath,
+            "expected_run_uuid": uuid,
+            "expected_repo_id": 160099,
+        }),
+    );
+    assert!(!ok_uninit);
+    assert_eq!(out_u.trim(), "null");
+    assert!(err_u.contains("guard_reason=cas_lost_or_not_initial"));
+    assert_eq!(post_count.load(Ordering::SeqCst), 0);
+
+    // Initialize OX-168 typed `not_attempted`.
+    let (ok_init, _, ei) = run_mode(
+        "--init-key-not-attempted-manifest",
+        serde_json::json!({ "manifest_path": mpath }),
+    );
+    assert!(ok_init, "init failed: {ei}");
+
+    // Cross-run UUID rejected with zero POSTs.
+    let (ok_xrun, _, err_xrun) = run_mode(
+        "--acquire-key-post-write-ahead-permit",
+        serde_json::json!({
+            "manifest_path": mpath,
+            "expected_run_uuid": "99999999-1111-4222-8333-444444444444",
+            "expected_repo_id": 160099,
+        }),
+    );
+    assert!(!ok_xrun);
+    assert!(err_xrun.contains("guard_reason=cross_run_cas_rejected"));
+    assert_eq!(post_count.load(Ordering::SeqCst), 0);
+
+    // AC-2 & AC-3: First valid CAS wins, writes `unknown_after_request` BEFORE POST, sends exactly 1 POST.
+    let (ok_win, out_win, err_win) = run_mode(
+        "--acquire-key-post-write-ahead-permit",
+        serde_json::json!({
+            "manifest_path": mpath,
+            "expected_run_uuid": uuid,
+            "expected_repo_id": 160099,
+        }),
+    );
+    assert!(ok_win, "winner failed: {err_win}");
+    let permit: serde_json::Value = serde_json::from_str(&out_win).expect("permit json");
+    assert_eq!(permit["kind"], "KeyPostWriteAheadPermit");
+    assert_eq!(permit["cas_won"], true);
+    assert_eq!(permit["key_post_permitted"], true);
+    assert_eq!(permit["post_sent"], 1);
+    assert_eq!(post_count.load(Ordering::SeqCst), 1);
+    assert!(
+        unknown_on_disk_at_post.load(Ordering::SeqCst),
+        "unknown_after_request must be durable on disk BEFORE POST arrives"
+    );
+
+    // AC-4: Subsequent CAS attempt (loser) fails closed with zero additional POSTs.
+    let (ok_lose, out_lose, err_lose) = run_mode(
+        "--acquire-key-post-write-ahead-permit",
+        serde_json::json!({
+            "manifest_path": mpath,
+            "expected_run_uuid": uuid,
+            "expected_repo_id": 160099,
+        }),
+    );
+    assert!(!ok_lose, "CAS loser must fail closed");
+    assert_eq!(out_lose.trim(), "null");
+    assert!(err_lose.contains("guard_reason=cas_lost_or_not_initial"));
+    assert_eq!(post_count.load(Ordering::SeqCst), 1);
+
+    srv.abort();
+}
+
+/// `OX-160` VER-2 (AC-2..AC-4):
+/// - Persistence faults (`temp_write`, `temp_file_fsync`, `atomic_rename`,
+///   `run_dir_fsync`) emit ZERO key POSTs and leave restart state cleanly
+///   `not_attempted`.
+/// - Restarting on `unknown_after_request` or `confirmed_201` never resends POST.
+/// - Concurrent cross-process CAS race produces strictly 1 winner and 1 POST.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_key_post_write_ahead_crash() {
+    use std::io::Write;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_root = tempfile::TempDir::new().expect("run root tempdir");
+
+    let post_count = Arc::new(AtomicUsize::new(0));
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let api_addr = listener.local_addr().expect("addr");
+    let pc_srv = Arc::clone(&post_count);
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let pc = Arc::clone(&pc_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                pc.fetch_add(1, Ordering::SeqCst);
+                let body = r#"{"id":160002}"#;
+                let resp = format!(
+                    "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let run_mode =
+        |mode: &str, input: serde_json::Value, fault: Option<&str>| -> (bool, String, String) {
+            let mut cmd = std::process::Command::new(&script);
+            cmd.arg(mode)
+                .env("MEGA_TEST_GITHUB_LIVE", "1")
+                .env("MEGA_TEST_GITHUB_TOKEN", "ghp_ox160_crash_token")
+                .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{api_addr}"))
+                .env("MEGA_TEST_GITHUB_RUN_ROOT", run_root.path())
+                .env("MEGA_TEST_GITHUB_INVOKE_KEY_POST", "1")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            if let Some(f) = fault {
+                cmd.env("MEGA_TEST_GITHUB_FAULT_KEY_CAS_STEP", f);
+            }
+            let mut child = cmd.spawn().expect("spawn mode");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(input.to_string().as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().expect("wait mode");
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+
+    let seed_not_attempted = |uuid: &str, repo_id: i64| -> String {
+        let repo_name = format!("mega2-gs-live-{uuid}");
+        let (ok1, out1, err1) = run_mode(
+            "--persist-precreate-manifest-gate",
+            serde_json::json!({
+                "kind": "PrecreateManifestSafeDto",
+                "run_uuid": uuid,
+                "reusable": false,
+                "namespace_kind": "personal",
+                "canonical_owner": "Alice-Dev",
+                "repo_name": repo_name,
+                "created_at": "2026-11-30T05:32:00Z",
+                "deploy_key_public_fingerprint": "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
+                "repo_id_state": "unconfirmed",
+                "repo_id": null,
+                "repo_node_id": null,
+                "key_id_state": "unconfirmed",
+                "key_id": null,
+                "remote_delete_allowed": false,
+            }),
+            None,
+        );
+        assert!(ok1, "seed failed: {err1}");
+        let mpath = serde_json::from_str::<serde_json::Value>(&out1).unwrap()["manifest_path"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let (ok2, _, err2) = run_mode(
+            "--commit-create-201-manifest",
+            serde_json::json!({
+                "manifest_path": mpath,
+                "proof": {
+                    "kind": "RepoIdentityProof",
+                    "source": "create_201",
+                    "run_uuid": uuid,
+                    "repo_id": repo_id,
+                    "node_id": "R_kgDOOX160CRASH",
+                    "owner": "Alice-Dev",
+                    "repo_name": repo_name,
+                    "full_name": format!("Alice-Dev/{repo_name}"),
+                },
+            }),
+            None,
+        );
+        assert!(ok2, "confirm failed: {err2}");
+        let (ok3, _, err3) = run_mode(
+            "--init-key-not-attempted-manifest",
+            serde_json::json!({ "manifest_path": mpath }),
+            None,
+        );
+        assert!(ok3, "init failed: {err3}");
+        mpath
+    };
+
+    // Part 1: Every write-ahead persistence fault emits ZERO key POSTs and leaves `not_attempted`.
+    let fault_uuid = "16000010-1111-4222-8333-444444444444";
+    let fault_path = seed_not_attempted(fault_uuid, 160100);
+    for fault in [
+        "temp_write",
+        "temp_file_fsync",
+        "atomic_rename",
+        "run_dir_fsync",
+    ] {
+        let (ok, out, _err) = run_mode(
+            "--acquire-key-post-write-ahead-permit",
+            serde_json::json!({
+                "manifest_path": fault_path,
+                "expected_run_uuid": fault_uuid,
+                "expected_repo_id": 160100,
+            }),
+            Some(fault),
+        );
+        assert!(!ok, "fault {fault} must fail");
+        assert_eq!(out.trim(), "null");
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&fault_path).unwrap()).unwrap();
+        assert_eq!(on_disk["key_id_state"], "not_attempted");
+    }
+    assert_eq!(post_count.load(Ordering::SeqCst), 0);
+
+    // Part 2: Real concurrent cross-process CAS race (6 processes) -> strictly 1 winner, 1 POST!
+    let race_uuid = "16000020-1111-4222-8333-444444444444";
+    let race_path = seed_not_attempted(race_uuid, 160200);
+    let mut handles = Vec::new();
+    for _ in 0..6 {
+        let script_c = script.clone();
+        let root_c = run_root.path().to_path_buf();
+        let mpath_c = race_path.clone();
+        let api_url = format!("http://{api_addr}");
+        handles.push(std::thread::spawn(move || {
+            let mut child = std::process::Command::new(&script_c)
+                .arg("--acquire-key-post-write-ahead-permit")
+                .env("MEGA_TEST_GITHUB_LIVE", "1")
+                .env("MEGA_TEST_GITHUB_TOKEN", "ghp_ox160_race_token")
+                .env("MEGA_TEST_GITHUB_API_BASE", api_url)
+                .env("MEGA_TEST_GITHUB_RUN_ROOT", root_c)
+                .env("MEGA_TEST_GITHUB_INVOKE_KEY_POST", "1")
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn racer");
+            let input = serde_json::json!({
+                "manifest_path": mpath_c,
+                "expected_run_uuid": race_uuid,
+                "expected_repo_id": 160200,
+            });
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(input.to_string().as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().expect("wait racer");
+            out.status.success()
+        }));
+    }
+    let winners = handles
+        .into_iter()
+        .map(|h| h.join().expect("join racer"))
+        .filter(|won| *won)
+        .count();
+    assert_eq!(
+        winners, 1,
+        "concurrent CAS race must have strictly 1 winner"
+    );
+    assert_eq!(
+        post_count.load(Ordering::SeqCst),
+        1,
+        "concurrent CAS race must send strictly 1 key POST"
+    );
+
+    // Part 3: Restart on `unknown_after_request` or `confirmed_201` never resends POST.
+    for state in ["unknown_after_request", "confirmed_201"] {
+        let mut m: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&race_path).unwrap()).unwrap();
+        m["key_id_state"] = serde_json::json!(state);
+        std::fs::write(&race_path, m.to_string()).unwrap();
+        let (ok, out, err) = run_mode(
+            "--acquire-key-post-write-ahead-permit",
+            serde_json::json!({
+                "manifest_path": race_path,
+                "expected_run_uuid": race_uuid,
+                "expected_repo_id": 160200,
+            }),
+            None,
+        );
+        assert!(!ok, "restart on {state} must not resend POST");
+        assert_eq!(out.trim(), "null");
+        assert!(err.contains("guard_reason=cas_lost_or_not_initial"));
+    }
+    assert_eq!(post_count.load(Ordering::SeqCst), 1);
+
+    srv.abort();
+}
+
+/// `OX-169` VER-1 (AC-1..AC-5):
+/// - Pure offline deploy-key HTTP 201 candidate validator accepts ONLY a
+///   response from an `OX-160` permitted key POST with HTTP 201, positive
+///   integer `id`, and matching `run_uuid`/`repo_id`, emitting `Key201Candidate`.
+/// - Rejects non-positive/bool/string IDs, cross-run/cross-repo responses,
+///   GET-reported IDs, and non-201 HTTP statuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_key_201_candidate_validation() {
+    use std::io::Write;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+
+    let run_val = |input: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg("--validate-key-201-candidate")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn key 201 candidate validator");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait validator");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let uuid = "16900001-1111-4222-8333-444444444444";
+    let permit = serde_json::json!({
+        "kind": "KeyPostWriteAheadPermit",
+        "cas_won": true,
+        "key_post_permitted": true,
+        "permit_id": "16999999-aaaa-4bbb-8ccc-dddddddddddd",
+        "run_uuid": uuid,
+        "repo_id": 169001,
+    });
+
+    // AC-1..AC-5: Valid permitted POST HTTP 201 with positive int id seals Key201Candidate.
+    let (ok, stdout, stderr) = run_val(serde_json::json!({
+        "permit": permit,
+        "response_source": "permitted_key_post",
+        "response_run_uuid": uuid,
+        "response_repo_id": 169001,
+        "http_status": 201,
+        "payload": { "id": 777169, "read_only": false },
+    }));
+    assert!(ok, "stderr={stderr}");
+    let cand: serde_json::Value = serde_json::from_str(&stdout).expect("candidate json");
+    assert_eq!(cand["kind"], "Key201Candidate");
+    assert_eq!(cand["source"], "permitted_key_post_201");
+    assert_eq!(cand["run_uuid"], uuid);
+    assert_eq!(cand["repo_id"], 169001);
+    assert_eq!(cand["key_id"], 777169);
+
+    // Negative cases: 0/negative/bool IDs, cross-run/cross-repo, GET source, non-201 status.
+    for (expected_reason, input) in [
+        (
+            "invalid_key_id",
+            serde_json::json!({
+                "permit": permit,
+                "response_source": "permitted_key_post",
+                "response_run_uuid": uuid,
+                "response_repo_id": 169001,
+                "http_status": 201,
+                "payload": { "id": 0 },
+            }),
+        ),
+        (
+            "invalid_key_id",
+            serde_json::json!({
+                "permit": permit,
+                "response_source": "permitted_key_post",
+                "response_run_uuid": uuid,
+                "response_repo_id": 169001,
+                "http_status": 201,
+                "payload": { "id": -5 },
+            }),
+        ),
+        (
+            "invalid_key_id",
+            serde_json::json!({
+                "permit": permit,
+                "response_source": "permitted_key_post",
+                "response_run_uuid": uuid,
+                "response_repo_id": 169001,
+                "http_status": 201,
+                "payload": { "id": true },
+            }),
+        ),
+        (
+            "cross_run_response_rejected",
+            serde_json::json!({
+                "permit": permit,
+                "response_source": "permitted_key_post",
+                "response_run_uuid": "99999999-1111-4222-8333-444444444444",
+                "response_repo_id": 169001,
+                "http_status": 201,
+                "payload": { "id": 777169 },
+            }),
+        ),
+        (
+            "cross_repo_response_rejected",
+            serde_json::json!({
+                "permit": permit,
+                "response_source": "permitted_key_post",
+                "response_run_uuid": uuid,
+                "response_repo_id": 999999,
+                "http_status": 201,
+                "payload": { "id": 777169 },
+            }),
+        ),
+        (
+            "non_permitted_post_source",
+            serde_json::json!({
+                "permit": permit,
+                "response_source": "get_deploy_keys",
+                "response_run_uuid": uuid,
+                "response_repo_id": 169001,
+                "http_status": 201,
+                "payload": { "id": 777169 },
+            }),
+        ),
+        (
+            "non_201_key_status",
+            serde_json::json!({
+                "permit": permit,
+                "response_source": "permitted_key_post",
+                "response_run_uuid": uuid,
+                "response_repo_id": 169001,
+                "http_status": 200,
+                "payload": { "id": 777169 },
+            }),
+        ),
+    ] {
+        let (ok, stdout, stderr) = run_val(input);
+        assert!(!ok, "case {expected_reason} must fail");
+        assert_eq!(stdout.trim(), "null");
+        assert!(
+            stderr.contains(&format!("guard_reason={expected_reason}")),
+            "expected {expected_reason} in stderr: {stderr}"
+        );
+    }
+}
+
+/// `OX-163` VER-1 (AC-1, AC-2, AC-4, AC-5):
+/// - Accepts ONLY an `OX-169` `Key201Candidate` bound to the exact manifest
+///   `run_uuid`, `repo_id`, and `OX-160` `permit_id`.
+/// - Atomically persists `key_id_state = "confirmed_201"` and `key_id` in the
+///   same manifest version (`runner_delete_allowed == false`), readable after restart.
+/// - Rejects non-`OX-169` inputs, mismatched identity/permit, and conflicting
+///   key ID replays without overwriting the committed confirmation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_key_201_durable_confirmation() {
+    use std::io::Write;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_root = tempfile::TempDir::new().expect("run root tempdir");
+
+    let run_mode = |mode: &str, input: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg(mode)
+            .env("MEGA_TEST_GITHUB_RUN_ROOT", run_root.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn mode");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait mode");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let uuid = "16300001-1111-4222-8333-444444444444";
+    let repo_name = format!("mega2-gs-live-{uuid}");
+
+    // Seed pre-create -> confirm repo=201 -> init not_attempted -> acquire OX-160 permit (offline, no POST).
+    let (ok1, out1, err1) = run_mode(
+        "--persist-precreate-manifest-gate",
+        serde_json::json!({
+            "kind": "PrecreateManifestSafeDto",
+            "run_uuid": uuid,
+            "reusable": false,
+            "namespace_kind": "personal",
+            "canonical_owner": "Alice-Dev",
+            "repo_name": repo_name,
+            "created_at": "2026-11-30T05:38:00Z",
+            "deploy_key_public_fingerprint": "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
+            "repo_id_state": "unconfirmed",
+            "repo_id": null,
+            "repo_node_id": null,
+            "key_id_state": "unconfirmed",
+            "key_id": null,
+            "remote_delete_allowed": false,
+        }),
+    );
+    assert!(ok1, "seed failed: {err1}");
+    let mpath = serde_json::from_str::<serde_json::Value>(&out1).unwrap()["manifest_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let (ok2, _, err2) = run_mode(
+        "--commit-create-201-manifest",
+        serde_json::json!({
+            "manifest_path": mpath,
+            "proof": {
+                "kind": "RepoIdentityProof",
+                "source": "create_201",
+                "run_uuid": uuid,
+                "repo_id": 163001,
+                "node_id": "R_kgDOOX163",
+                "owner": "Alice-Dev",
+                "repo_name": repo_name,
+                "full_name": format!("Alice-Dev/{repo_name}"),
+            },
+        }),
+    );
+    assert!(ok2, "confirm repo failed: {err2}");
+    let (ok3, _, err3) = run_mode(
+        "--init-key-not-attempted-manifest",
+        serde_json::json!({ "manifest_path": mpath }),
+    );
+    assert!(ok3, "init failed: {err3}");
+    let (ok4, out4, err4) = run_mode(
+        "--acquire-key-post-write-ahead-permit",
+        serde_json::json!({
+            "manifest_path": mpath,
+            "expected_run_uuid": uuid,
+            "expected_repo_id": 163001,
+        }),
+    );
+    assert!(ok4, "permit failed: {err4}");
+    let permit: serde_json::Value = serde_json::from_str(&out4).unwrap();
+    let (ok5, out5, err5) = run_mode(
+        "--validate-key-201-candidate",
+        serde_json::json!({
+            "permit": permit,
+            "response_source": "permitted_key_post",
+            "response_run_uuid": uuid,
+            "response_repo_id": 163001,
+            "http_status": 201,
+            "payload": { "id": 888163 },
+        }),
+    );
+    assert!(ok5, "candidate failed: {err5}");
+    let candidate: serde_json::Value = serde_json::from_str(&out5).unwrap();
+
+    // AC-1 negative: wrong candidate kind and wrong repo_id rejected.
+    let (bad_kind, _, err_bk) = run_mode(
+        "--commit-key-201-confirmation",
+        serde_json::json!({
+            "manifest_path": mpath,
+            "candidate": { "kind": "RawPayload", "key_id": 888163 },
+        }),
+    );
+    assert!(!bad_kind);
+    assert!(err_bk.contains("guard_reason=missing_ox169_candidate"));
+
+    let mut wrong_repo_cand = candidate.clone();
+    wrong_repo_cand["repo_id"] = serde_json::json!(999999);
+    let (bad_repo, _, err_br) = run_mode(
+        "--commit-key-201-confirmation",
+        serde_json::json!({
+            "manifest_path": mpath,
+            "candidate": wrong_repo_cand,
+        }),
+    );
+    assert!(!bad_repo);
+    assert!(err_br.contains("guard_reason=candidate_manifest_identity_mismatch"));
+
+    // AC-1, AC-2, AC-4: Valid OX-169 candidate commits confirmed_201 + key_id atomically.
+    let (ok_c, out_c, err_c) = run_mode(
+        "--commit-key-201-confirmation",
+        serde_json::json!({
+            "manifest_path": mpath,
+            "candidate": candidate,
+        }),
+    );
+    assert!(ok_c, "confirm key failed: {err_c}");
+    let commit_res: serde_json::Value = serde_json::from_str(&out_c).unwrap();
+    assert_eq!(commit_res["status"], "committed");
+    assert_eq!(commit_res["key_id"], 888163);
+    assert_eq!(commit_res["runner_delete_allowed"], false);
+
+    // Restart read confirms complete confirmed_201(id) record.
+    let on_disk: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&mpath).unwrap()).unwrap();
+    assert_eq!(on_disk["key_id_state"], "confirmed_201");
+    assert_eq!(on_disk["key_id"], 888163);
+    assert_eq!(on_disk["key_state_record"]["state"], "confirmed_201");
+    assert_eq!(on_disk["key_state_record"]["key_id"], 888163);
+
+    // AC-5: Conflicting key ID replay is rejected without mutating manifest.
+    let mut conflict_cand = candidate.clone();
+    conflict_cand["key_id"] = serde_json::json!(999999);
+    let (ok_cf, out_cf, err_cf) = run_mode(
+        "--commit-key-201-confirmation",
+        serde_json::json!({
+            "manifest_path": mpath,
+            "candidate": conflict_cand,
+        }),
+    );
+    assert!(!ok_cf);
+    assert_eq!(out_cf.trim(), "null");
+    assert!(err_cf.contains("guard_reason=conflicting_key_confirmation_rejected"));
+
+    let on_disk_after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&mpath).unwrap()).unwrap();
+    assert_eq!(on_disk_after["key_id"], 888163);
+}
+
+/// `OX-163` VER-2 (AC-3, AC-4):
+/// - Durability faults (`temp_write`, `temp_file_fsync`, `atomic_rename`,
+///   `run_dir_fsync`) during key confirmation leave restart state cleanly in
+///   `unknown_after_request` with `key_id == null`.
+/// - Clean confirmation commits durably and reads back `confirmed_201(id)`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_key_201_confirmation_crash() {
+    use std::io::Write;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_root = tempfile::TempDir::new().expect("run root tempdir");
+
+    let run_mode =
+        |mode: &str, input: serde_json::Value, fault: Option<&str>| -> (bool, String, String) {
+            let mut cmd = std::process::Command::new(&script);
+            cmd.arg(mode)
+                .env("MEGA_TEST_GITHUB_RUN_ROOT", run_root.path())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            if let Some(f) = fault {
+                cmd.env("MEGA_TEST_GITHUB_FAULT_KEY_CONFIRM_STEP", f);
+            }
+            let mut child = cmd.spawn().expect("spawn mode");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(input.to_string().as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().expect("wait mode");
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+
+    let uuid = "16300099-1111-4222-8333-444444444444";
+    let repo_name = format!("mega2-gs-live-{uuid}");
+
+    let (ok1, out1, _) = run_mode(
+        "--persist-precreate-manifest-gate",
+        serde_json::json!({
+            "kind": "PrecreateManifestSafeDto",
+            "run_uuid": uuid,
+            "reusable": false,
+            "namespace_kind": "personal",
+            "canonical_owner": "Alice-Dev",
+            "repo_name": repo_name,
+            "created_at": "2026-11-30T05:38:00Z",
+            "deploy_key_public_fingerprint": "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
+            "repo_id_state": "unconfirmed",
+            "repo_id": null,
+            "repo_node_id": null,
+            "key_id_state": "unconfirmed",
+            "key_id": null,
+            "remote_delete_allowed": false,
+        }),
+        None,
+    );
+    assert!(ok1);
+    let mpath = serde_json::from_str::<serde_json::Value>(&out1).unwrap()["manifest_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        run_mode(
+            "--commit-create-201-manifest",
+            serde_json::json!({
+                "manifest_path": mpath,
+                "proof": {
+                    "kind": "RepoIdentityProof",
+                    "source": "create_201",
+                    "run_uuid": uuid,
+                    "repo_id": 163099,
+                    "node_id": "R_kgDOOX163C",
+                    "owner": "Alice-Dev",
+                    "repo_name": repo_name,
+                    "full_name": format!("Alice-Dev/{repo_name}"),
+                },
+            }),
+            None,
+        )
+        .0
+    );
+    assert!(
+        run_mode(
+            "--init-key-not-attempted-manifest",
+            serde_json::json!({ "manifest_path": mpath }),
+            None,
+        )
+        .0
+    );
+    let (ok_p, out_p, _) = run_mode(
+        "--acquire-key-post-write-ahead-permit",
+        serde_json::json!({
+            "manifest_path": mpath,
+            "expected_run_uuid": uuid,
+            "expected_repo_id": 163099,
+        }),
+        None,
+    );
+    assert!(ok_p);
+    let permit: serde_json::Value = serde_json::from_str(&out_p).unwrap();
+    let (ok_cand, out_cand, _) = run_mode(
+        "--validate-key-201-candidate",
+        serde_json::json!({
+            "permit": permit,
+            "response_source": "permitted_key_post",
+            "response_run_uuid": uuid,
+            "response_repo_id": 163099,
+            "http_status": 201,
+            "payload": { "id": 888199 },
+        }),
+        None,
+    );
+    assert!(ok_cand);
+    let candidate: serde_json::Value = serde_json::from_str(&out_cand).unwrap();
+
+    // AC-3: Every durability fault preserves `unknown_after_request` with `key_id == null`.
+    for fault in [
+        "temp_write",
+        "temp_file_fsync",
+        "atomic_rename",
+        "run_dir_fsync",
+    ] {
+        let (ok, out, _err) = run_mode(
+            "--commit-key-201-confirmation",
+            serde_json::json!({
+                "manifest_path": mpath,
+                "candidate": candidate,
+            }),
+            Some(fault),
+        );
+        assert!(!ok, "fault {fault} must fail");
+        assert_eq!(out.trim(), "null");
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&mpath).unwrap()).unwrap();
+        assert_eq!(on_disk["key_id_state"], "unknown_after_request");
+        assert!(on_disk["key_id"].is_null());
+    }
+
+    // AC-4: Clean confirmation succeeds and restart reads full confirmed_201(888199).
+    let (ok_clean, _, err_clean) = run_mode(
+        "--commit-key-201-confirmation",
+        serde_json::json!({
+            "manifest_path": mpath,
+            "candidate": candidate,
+        }),
+        None,
+    );
+    assert!(ok_clean, "clean confirm failed: {err_clean}");
+    let final_disk: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&mpath).unwrap()).unwrap();
+    assert_eq!(final_disk["key_id_state"], "confirmed_201");
+    assert_eq!(final_disk["key_id"], 888199);
+}
+
+/// `OX-166` VER-1 (AC-1..AC-7):
+/// - Consumes ONLY non-201 HTTP responses from an `OX-160`-permitted deploy-key POST.
+/// - Conservatively preserves `unknown_after_request` for 401, 403, 422, and
+///   other non-201 responses (404, 429, 500, 503, 200) across restarts.
+/// - Emits zero automatic key DELETE permits, zero key-absence conclusions, and
+///   zero live PASS claims; hands off to `OX-155` manual verification.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_key_non201_stays_unknown() {
+    use std::io::Write;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_root = tempfile::TempDir::new().expect("run root tempdir");
+
+    let run_mode = |mode: &str, input: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg(mode)
+            .env("MEGA_TEST_GITHUB_RUN_ROOT", run_root.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn mode");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait mode");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let uuid = "16600001-1111-4222-8333-444444444444";
+    let repo_name = format!("mega2-gs-live-{uuid}");
+
+    let (ok1, out1, _) = run_mode(
+        "--persist-precreate-manifest-gate",
+        serde_json::json!({
+            "kind": "PrecreateManifestSafeDto",
+            "run_uuid": uuid,
+            "reusable": false,
+            "namespace_kind": "personal",
+            "canonical_owner": "Alice-Dev",
+            "repo_name": repo_name,
+            "created_at": "2026-11-30T05:41:00Z",
+            "deploy_key_public_fingerprint": "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
+            "repo_id_state": "unconfirmed",
+            "repo_id": null,
+            "repo_node_id": null,
+            "key_id_state": "unconfirmed",
+            "key_id": null,
+            "remote_delete_allowed": false,
+        }),
+    );
+    assert!(ok1);
+    let mpath = serde_json::from_str::<serde_json::Value>(&out1).unwrap()["manifest_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        run_mode(
+            "--commit-create-201-manifest",
+            serde_json::json!({
+                "manifest_path": mpath,
+                "proof": {
+                    "kind": "RepoIdentityProof",
+                    "source": "create_201",
+                    "run_uuid": uuid,
+                    "repo_id": 166001,
+                    "node_id": "R_kgDOOX166",
+                    "owner": "Alice-Dev",
+                    "repo_name": repo_name,
+                    "full_name": format!("Alice-Dev/{repo_name}"),
+                },
+            }),
+        )
+        .0
+    );
+    assert!(
+        run_mode(
+            "--init-key-not-attempted-manifest",
+            serde_json::json!({ "manifest_path": mpath }),
+        )
+        .0
+    );
+    let (ok_p, out_p, _) = run_mode(
+        "--acquire-key-post-write-ahead-permit",
+        serde_json::json!({
+            "manifest_path": mpath,
+            "expected_run_uuid": uuid,
+            "expected_repo_id": 166001,
+        }),
+    );
+    assert!(ok_p);
+    let permit: serde_json::Value = serde_json::from_str(&out_p).unwrap();
+
+    // AC-2..AC-7: 401, 403, 422, and other non-201 statuses all keep unknown_after_request.
+    for code in [401u16, 403, 422, 404, 429, 500, 503, 200] {
+        let (ok, stdout, stderr) = run_mode(
+            "--classify-key-non201-response",
+            serde_json::json!({
+                "manifest_path": mpath,
+                "permit": permit,
+                "response_source": "permitted_key_post",
+                "http_status": code,
+            }),
+        );
+        assert!(ok, "status {code} failed: {stderr}");
+        let res: serde_json::Value = serde_json::from_str(&stdout).expect("non201 json");
+        assert_eq!(res["kind"], "DeployKeyNon201Outcome");
+        assert_eq!(res["http_status"], code);
+        assert_eq!(res["key_state"], "unknown_after_request");
+        assert_eq!(res["auto_key_delete_permitted"], false);
+        assert_eq!(res["key_absent_proven"], false);
+        assert_eq!(res["live_pass_allowed"], false);
+
+        // Restart check: manifest stays strictly unknown_after_request with null key_id.
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&mpath).unwrap()).unwrap();
+        assert_eq!(on_disk["key_id_state"], "unknown_after_request");
+        assert!(on_disk["key_id"].is_null());
+    }
+
+    // AC-1 negative checks: HTTP 201 and non-permitted sources rejected by non-201 classifier.
+    let (bad_201, _, err_201) = run_mode(
+        "--classify-key-non201-response",
+        serde_json::json!({
+            "manifest_path": mpath,
+            "permit": permit,
+            "response_source": "permitted_key_post",
+            "http_status": 201,
+        }),
+    );
+    assert!(!bad_201);
+    assert!(err_201.contains("guard_reason=expected_non_201_http_status"));
+
+    let (bad_src, _, err_src) = run_mode(
+        "--classify-key-non201-response",
+        serde_json::json!({
+            "manifest_path": mpath,
+            "permit": permit,
+            "response_source": "get_deploy_keys",
+            "http_status": 404,
+        }),
+    );
+    assert!(!bad_src);
+    assert!(err_src.contains("guard_reason=non_permitted_post_source"));
+}
+
+/// `OX-170` VER-1 (AC-1..AC-7):
+/// - Preserves `unknown_after_request` across POST timeout, response loss,
+///   201 confirmation persistence failure, and GET self-reported key IDs.
+/// - GET self-reported key IDs never upgrade `unknown_after_request`.
+/// - Restarting on `unknown_after_request` emits ZERO duplicate key POSTs and
+///   ZERO automatic key DELETEs, and never claims key absence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_key_ambiguous_create_result() {
+    use std::io::Write;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_root = tempfile::TempDir::new().expect("run root tempdir");
+
+    // Loopback listener verifying zero duplicate key POST / DELETE requests on restart.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let api_addr = listener.local_addr().expect("addr");
+    let hit_count = Arc::new(AtomicUsize::new(0));
+    let hit_srv = Arc::clone(&hit_count);
+    let srv = tokio::spawn(async move {
+        while let Ok((_sock, _)) = listener.accept().await {
+            hit_srv.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let run_mode = |mode: &str,
+                    input: serde_json::Value,
+                    fault: Option<&str>,
+                    invoke_post: bool|
+     -> (bool, String, String) {
+        let mut cmd = std::process::Command::new(&script);
+        cmd.arg(mode)
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("MEGA_TEST_GITHUB_TOKEN", "ghp_ox170_mock_token")
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{api_addr}"))
+            .env("MEGA_TEST_GITHUB_RUN_ROOT", run_root.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if invoke_post {
+            cmd.env("MEGA_TEST_GITHUB_INVOKE_KEY_POST", "1");
+        }
+        if let Some(f) = fault {
+            cmd.env("MEGA_TEST_GITHUB_FAULT_KEY_CONFIRM_STEP", f);
+        }
+        let mut child = cmd.spawn().expect("spawn mode");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait mode");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let uuid = "17000001-1111-4222-8333-444444444444";
+    let repo_name = format!("mega2-gs-live-{uuid}");
+
+    let (ok1, out1, _) = run_mode(
+        "--persist-precreate-manifest-gate",
+        serde_json::json!({
+            "kind": "PrecreateManifestSafeDto",
+            "run_uuid": uuid,
+            "reusable": false,
+            "namespace_kind": "personal",
+            "canonical_owner": "Alice-Dev",
+            "repo_name": repo_name,
+            "created_at": "2026-11-30T05:43:00Z",
+            "deploy_key_public_fingerprint": "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
+            "repo_id_state": "unconfirmed",
+            "repo_id": null,
+            "repo_node_id": null,
+            "key_id_state": "unconfirmed",
+            "key_id": null,
+            "remote_delete_allowed": false,
+        }),
+        None,
+        false,
+    );
+    assert!(ok1);
+    let mpath = serde_json::from_str::<serde_json::Value>(&out1).unwrap()["manifest_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        run_mode(
+            "--commit-create-201-manifest",
+            serde_json::json!({
+                "manifest_path": mpath,
+                "proof": {
+                    "kind": "RepoIdentityProof",
+                    "source": "create_201",
+                    "run_uuid": uuid,
+                    "repo_id": 170001,
+                    "node_id": "R_kgDOOX170",
+                    "owner": "Alice-Dev",
+                    "repo_name": repo_name,
+                    "full_name": format!("Alice-Dev/{repo_name}"),
+                },
+            }),
+            None,
+            false,
+        )
+        .0
+    );
+    assert!(
+        run_mode(
+            "--init-key-not-attempted-manifest",
+            serde_json::json!({ "manifest_path": mpath }),
+            None,
+            false,
+        )
+        .0
+    );
+    let (ok_p, out_p, _) = run_mode(
+        "--acquire-key-post-write-ahead-permit",
+        serde_json::json!({
+            "manifest_path": mpath,
+            "expected_run_uuid": uuid,
+            "expected_repo_id": 170001,
+        }),
+        None,
+        false,
+    );
+    assert!(ok_p);
+    let permit: serde_json::Value = serde_json::from_str(&out_p).unwrap();
+
+    // AC-3: Simulate 201 confirmation persistence failure via OX-163 fault injection -> stays unknown.
+    let (ok_cand, out_cand, _) = run_mode(
+        "--validate-key-201-candidate",
+        serde_json::json!({
+            "permit": permit,
+            "response_source": "permitted_key_post",
+            "response_run_uuid": uuid,
+            "response_repo_id": 170001,
+            "http_status": 201,
+            "payload": { "id": 777170 },
+        }),
+        None,
+        false,
+    );
+    assert!(ok_cand);
+    let candidate: serde_json::Value = serde_json::from_str(&out_cand).unwrap();
+    let (ok_cf, _, _) = run_mode(
+        "--commit-key-201-confirmation",
+        serde_json::json!({
+            "manifest_path": mpath,
+            "candidate": candidate,
+        }),
+        Some("temp_file_fsync"),
+        false,
+    );
+    assert!(!ok_cf, "faulted 201 confirmation must fail");
+
+    // AC-1..AC-4, AC-6, AC-7: All 4 ambiguous outcomes remain unknown_after_request without GET promotion, auto DELETE, or absence claim.
+    for amb in [
+        "post_timeout",
+        "response_lost",
+        "confirm_persist_failed",
+        "get_self_reported_id",
+    ] {
+        let (ok, stdout, stderr) = run_mode(
+            "--seal-key-ambiguous-result",
+            serde_json::json!({
+                "manifest_path": mpath,
+                "permit": permit,
+                "ambiguity_kind": amb,
+                "get_reported_key_id": 777170,
+            }),
+            None,
+            false,
+        );
+        assert!(ok, "ambiguity {amb} failed: {stderr}");
+        let res: serde_json::Value = serde_json::from_str(&stdout).expect("ambiguous json");
+        assert_eq!(res["kind"], "DeployKeyAmbiguousOutcome");
+        assert_eq!(res["ambiguity_kind"], amb);
+        assert_eq!(res["key_state"], "unknown_after_request");
+        assert_eq!(res["promoted_by_get"], false);
+        assert_eq!(res["retry_post_permitted"], false);
+        assert_eq!(res["auto_key_delete_permitted"], false);
+        assert_eq!(res["key_absent_proven"], false);
+
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&mpath).unwrap()).unwrap();
+        assert_eq!(on_disk["key_id_state"], "unknown_after_request");
+        assert!(on_disk["key_id"].is_null());
+    }
+
+    // AC-5: Restarting on unknown_after_request with invoke_post=true emits ZERO duplicate POST/DELETE requests.
+    let (ok_retry, out_retry, err_retry) = run_mode(
+        "--acquire-key-post-write-ahead-permit",
+        serde_json::json!({
+            "manifest_path": mpath,
+            "expected_run_uuid": uuid,
+            "expected_repo_id": 170001,
+        }),
+        None,
+        true,
+    );
+    assert!(!ok_retry, "unknown restart must never re-permit POST");
+    assert_eq!(out_retry.trim(), "null");
+    assert!(err_retry.contains("guard_reason=cas_lost_or_not_initial"));
+    assert_eq!(hit_count.load(Ordering::SeqCst), 0);
+
+    srv.abort();
+}

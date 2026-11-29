@@ -1617,6 +1617,7 @@ GitHub 出站同步状态变更复用既有 `storage_events` version-1 envelope�
 ## 隔离 Live GitHub 验收夹具（Track 8，`OX-96` 起）
 
 - **`OX-21`（live runner 显式 opt-in）：** 新增独立 runner `scripts/github-sync-live.sh`（默认不随普通 `cargo test` 触发）：缺少显式 `MEGA_TEST_GITHUB_LIVE=1` 时立即以非零退出并输出 `guard_stage=opt_in guard_reason=missing_explicit_opt_in`，零 REST/SSH 网络请求且零凭据回显；在 `OX-238` 首次接通 dispatch 前，所有真网 mode 均由 `LIVE_DISPATCH_ENABLED=0` 在任何请求前非零拒绝。
+- **`OX-38`（官方 SSH 主机钥钉住）：** 在 `scripts/github-sync-live.sh` 新增纯离线守卫 `guard_official_ssh_host_pin_from_stdin`（`--guard-official-host-pin`），强制钉住 `ssh_host=ssh.github.com:443`、`ssh_user=git`（禁止默认端口 22）及官方 Ed25519 OpenSSH 公钥（严格核验官方指纹 `SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU`，并由 `russh::keys::PublicKey::from_openssh` 解析验证）；拒绝空 pin、`known_hosts` 整行、非官方指纹与 `ssh-keyscan`/TOFU 来源（VER-1 `live_official_host_pin`）。
 
 ## 模板漂移（GAP-07）
 

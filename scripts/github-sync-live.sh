@@ -206,6 +206,2171 @@ PY
     PROBED_PAT_LOGIN="${result#OK:}"
 }
 
+# OX-146 AC-1..AC-2: Match OX-148's probed PAT login against OX-149's validated
+# namespace using ASCII case-insensitive comparison for `personal` mode, and
+# promote GitHub's canonical login into EXPECTED_OWNER for OX-42.
+verify_personal_owner_match() {
+    local kind="$1"
+    local namespace="$2"
+    local probed_login="$3"
+    if [[ "$kind" != "personal" ]]; then
+        return 0
+    fi
+    if ! python3 -c 'import sys; sys.exit(0 if sys.argv[1].encode("ascii").lower() == sys.argv[2].encode("ascii").lower() else 1)' \
+        "$probed_login" "$namespace"; then
+        emit_guard "personal_owner_match" "token_owner_mismatch" "configured personal namespace does not match PAT owner"
+        return 4
+    fi
+    EXPECTED_OWNER="$probed_login"
+}
+
+# OX-19 AC-1..AC-2: Create a unique private empty repository using OX-97's route
+# and OX-150's per-run repo name (`private=true`, `auto_init=false`). Only HTTP
+# 201 succeeds and passes the raw payload to OX-42; any non-201 (including 422)
+# fails closed and never proceeds to deploy-key or worker stages.
+CREATED_REPO_HTTP_STATUS=""
+CREATED_REPO_RAW_JSON=""
+create_private_empty_repo() {
+    local create_path="$1"
+    local repo_name="$2"
+    require_loopback_api_base_while_dispatch_disabled
+    local api_base="${MEGA_TEST_GITHUB_API_BASE:-https://api.github.com}"
+    local tmp_body
+    tmp_body="$(mktemp)"
+    local status_code=""
+    if ! status_code="$(
+        MEGA_CREATE_API_BASE="$api_base" \
+        MEGA_CREATE_PATH="$create_path" \
+        MEGA_CREATE_REPO_NAME="$repo_name" \
+        MEGA_CREATE_BODY_FILE="$tmp_body" \
+        python3 - <<'PY'
+import json, os, sys, urllib.error, urllib.request
+
+base = os.environ["MEGA_CREATE_API_BASE"].rstrip("/")
+path = os.environ["MEGA_CREATE_PATH"]
+repo_name = os.environ["MEGA_CREATE_REPO_NAME"]
+body_file = os.environ["MEGA_CREATE_BODY_FILE"]
+token = os.environ.get("MEGA_TEST_GITHUB_TOKEN", "")
+payload = json.dumps({
+    "name": repo_name,
+    "private": True,
+    "auto_init": False,
+}).encode("utf-8")
+
+req = urllib.request.Request(
+    f"{base}{path}",
+    data=payload,
+    method="POST",
+    headers={
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "Content-Type": "application/json",
+        "User-Agent": "mega2-github-sync-live",
+        "X-GitHub-Api-Version": "2022-11-28",
+    },
+)
+try:
+    with urllib.request.urlopen(req, timeout=15) as resp:
+        status = getattr(resp, "status", resp.getcode())
+        raw = resp.read()
+except urllib.error.HTTPError as exc:
+    status = exc.code
+    raw = exc.read()
+except Exception:
+    print("ERR:transport_error")
+    sys.exit(4)
+
+with open(body_file, "wb") as f:
+    f.write(raw)
+
+print(status)
+if status != 201:
+    sys.exit(4)
+PY
+    )"; then
+        rm -f "$tmp_body"
+        if [[ "$status_code" == "ERR:transport_error" ]]; then
+            emit_guard "repo_create" "transport_error" "repo create POST failed"
+        else
+            emit_guard "repo_create" "non_201" "http_status_${status_code:-unknown}"
+        fi
+        return 4
+    fi
+    CREATED_REPO_HTTP_STATUS="$status_code"
+    CREATED_REPO_RAW_JSON="$(cat "$tmp_body")"
+    rm -f "$tmp_body"
+}
+
+# OX-42 AC-1..AC-7: Pure create=201 payload guard producing `RepoIdentityCore`
+# (numeric repo_id, canonical owner, repo_name, full_name, run_uuid). Rejects
+# non-201 responses, pre-create manifests, GET payloads, missing/invalid fields,
+# owner/full_name/UUID-name mismatches, and sends zero REST requests.
+guard_repo_identity_core_from_stdin() {
+    python3 -c '
+import json, sys
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=repo_identity_core guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+# AC-1 & AC-7: Strictly require source == "create_201" and integer HTTP 201.
+if env.get("source") != "create_201":
+    fail("untrusted_source")
+status = env.get("http_status")
+if type(status) is not int or status != 201:
+    fail("non_201_status")
+
+run_uuid = env.get("run_uuid")
+expected_owner = env.get("expected_owner")
+expected_repo_name = env.get("expected_repo_name")
+payload = env.get("payload")
+
+if not isinstance(run_uuid, str) or not run_uuid:
+    fail("missing_run_uuid")
+if not isinstance(expected_owner, str) or not expected_owner:
+    fail("missing_expected_owner")
+if not isinstance(expected_repo_name, str) or not expected_repo_name or run_uuid not in expected_repo_name:
+    fail("invalid_expected_repo_name")
+if not isinstance(payload, dict):
+    fail("invalid_payload_type")
+
+# AC-4: Positive integer repo ID (reject bool/str/<=0/missing).
+repo_id = payload.get("id")
+if type(repo_id) is not int or repo_id <= 0:
+    fail("invalid_repo_id")
+
+# AC-5: Repo name must exactly equal OX-150 per-run UUID repo name.
+repo_name = payload.get("name")
+if not isinstance(repo_name, str) or repo_name != expected_repo_name:
+    fail("repo_name_mismatch")
+
+# AC-2: Owner login must match expected canonical owner (ASCII case-insensitive).
+owner_obj = payload.get("owner")
+if not isinstance(owner_obj, dict):
+    fail("missing_owner")
+owner_login = owner_obj.get("login")
+if not isinstance(owner_login, str) or not owner_login:
+    fail("missing_owner_login")
+try:
+    if owner_login.encode("ascii").lower() != expected_owner.encode("ascii").lower():
+        fail("owner_mismatch")
+except UnicodeEncodeError:
+    fail("non_ascii_owner")
+
+# AC-3: full_name must match expected owner/name (ASCII case-insensitive owner, exact repo name).
+full_name = payload.get("full_name")
+if not isinstance(full_name, str) or "/" not in full_name:
+    fail("invalid_full_name")
+parts = full_name.split("/")
+if len(parts) != 2:
+    fail("invalid_full_name")
+full_owner, full_repo = parts
+try:
+    if full_owner.encode("ascii").lower() != expected_owner.encode("ascii").lower():
+        fail("full_name_owner_mismatch")
+except UnicodeEncodeError:
+    fail("non_ascii_full_name")
+if full_repo != expected_repo_name:
+    fail("full_name_repo_mismatch")
+
+print(json.dumps({
+    "kind": "RepoIdentityCore",
+    "source": "create_201",
+    "run_uuid": run_uuid,
+    "repo_id": repo_id,
+    "owner": owner_login,
+    "repo_name": repo_name,
+    "full_name": full_name,
+}))
+'
+}
+
+# OX-225 AC-1..AC-5: Pure create=201 Node ID extension consuming ONLY OX-42
+# RepoIdentityCore and the same-run create=201 payload to seal RepoIdentityProof.
+# Rejects empty/missing node_id, GET payloads, cross-run payloads, and substituted
+# node_ids. Sends zero REST requests.
+guard_repo_identity_proof_from_stdin() {
+    python3 -c '
+import json, sys
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=repo_identity_proof guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+# AC-1: Must consume OX-42 same-run create=201 RepoIdentityCore.
+core = env.get("core")
+if not isinstance(core, dict) or core.get("kind") != "RepoIdentityCore" or core.get("source") != "create_201":
+    fail("invalid_core_proof")
+
+core_run_uuid = core.get("run_uuid")
+core_repo_id = core.get("repo_id")
+core_owner = core.get("owner")
+core_repo_name = core.get("repo_name")
+core_full_name = core.get("full_name")
+if (
+    not isinstance(core_run_uuid, str) or not core_run_uuid
+    or type(core_repo_id) is not int or core_repo_id <= 0
+    or not isinstance(core_owner, str) or not core_owner
+    or not isinstance(core_repo_name, str) or not core_repo_name
+    or not isinstance(core_full_name, str) or not core_full_name
+):
+    fail("incomplete_core_proof")
+
+# AC-4: GET payloads or other non-create=201 sources cannot enter proof construction.
+if env.get("payload_source") != "create_201":
+    fail("non_create_201_source")
+
+# AC-5: Same-run & same-repo binding check (blocks cross-run forgery).
+payload_run_uuid = env.get("payload_run_uuid")
+if payload_run_uuid != core_run_uuid:
+    fail("cross_run_mismatch")
+
+payload = env.get("payload")
+if not isinstance(payload, dict):
+    fail("invalid_payload_type")
+if type(payload.get("id")) is not int or payload.get("id") != core_repo_id:
+    fail("payload_repo_id_mismatch")
+if payload.get("name") != core_repo_name:
+    fail("payload_repo_name_mismatch")
+
+# AC-2: Raw create=201 node_id must be non-empty non-whitespace string.
+node_id = payload.get("node_id")
+if not isinstance(node_id, str) or not node_id.strip() or node_id != node_id.strip():
+    fail("missing_or_empty_node_id")
+
+# AC-3 & AC-5: Reject any claimed/substituted node_id differing from raw 201 value.
+if "claimed_node_id" in env and env["claimed_node_id"] is not None:
+    if env["claimed_node_id"] != node_id:
+        fail("substituted_node_id")
+
+print(json.dumps({
+    "kind": "RepoIdentityProof",
+    "source": "create_201",
+    "run_uuid": core_run_uuid,
+    "repo_id": core_repo_id,
+    "node_id": node_id,
+    "owner": core_owner,
+    "repo_name": core_repo_name,
+    "full_name": core_full_name,
+}))
+'
+}
+
+# OX-141 AC-1..AC-7: Pure offline GET payload identity guard requiring a
+# persisted create=201 RepoIdentityProof (OX-225) and HTTP 200 GET payload.
+# Sends zero REST requests, touches no manifest, performs no DELETE, and never
+# allows a GET-reported ID/node_id to substitute for a missing create=201 proof.
+guard_repo_get_payload_from_stdin() {
+    python3 -c '
+import json, sys
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=repo_get_identity guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+# AC-1 & AC-7: Caller must supply a persisted confirmed create=201 record with positive int repo_id.
+confirmed = env.get("confirmed_create_201")
+if not isinstance(confirmed, dict):
+    fail("missing_confirmed_create_201")
+if confirmed.get("kind") != "RepoIdentityProof" or confirmed.get("source") != "create_201":
+    fail("unconfirmed_create_201_source")
+
+c_run_uuid = confirmed.get("run_uuid")
+c_repo_id = confirmed.get("repo_id")
+c_node_id = confirmed.get("node_id")
+c_owner = confirmed.get("owner")
+c_repo_name = confirmed.get("repo_name")
+c_full_name = confirmed.get("full_name")
+
+if (
+    not isinstance(c_run_uuid, str) or not c_run_uuid
+    or type(c_repo_id) is not int or c_repo_id <= 0
+    or not isinstance(c_node_id, str) or not c_node_id.strip() or c_node_id != c_node_id.strip()
+    or not isinstance(c_owner, str) or not c_owner
+    or not isinstance(c_repo_name, str) or not c_repo_name or c_run_uuid not in c_repo_name
+    or not isinstance(c_full_name, str) or "/" not in c_full_name
+):
+    fail("incomplete_confirmed_create_201")
+
+# AC-2: Only GET HTTP 200 payloads may enter identity comparison.
+http_status = env.get("http_status")
+if type(http_status) is not int or http_status != 200:
+    fail("non_200_get_status")
+
+payload = env.get("payload")
+if not isinstance(payload, dict):
+    fail("invalid_get_payload_type")
+
+# AC-3: GET repo ID must exactly equal the persisted create=201 repo ID.
+get_repo_id = payload.get("id")
+if type(get_repo_id) is not int or get_repo_id != c_repo_id:
+    fail("get_repo_id_mismatch")
+
+# AC-4: GET owner login must match OX-42 canonical owner (ASCII case-insensitive).
+owner_obj = payload.get("owner")
+if not isinstance(owner_obj, dict):
+    fail("missing_get_owner")
+get_owner = owner_obj.get("login")
+if not isinstance(get_owner, str) or not get_owner:
+    fail("missing_get_owner_login")
+try:
+    if get_owner.encode("ascii").lower() != c_owner.encode("ascii").lower():
+        fail("get_owner_mismatch")
+except UnicodeEncodeError:
+    fail("non_ascii_get_owner")
+
+# AC-6: GET repo name must exactly match this run UUID repo name.
+get_name = payload.get("name")
+if not isinstance(get_name, str) or get_name != c_repo_name:
+    fail("get_repo_name_mismatch")
+
+# AC-5: GET full_name must match expected owner/name.
+get_full_name = payload.get("full_name")
+if not isinstance(get_full_name, str) or "/" not in get_full_name:
+    fail("invalid_get_full_name")
+parts = get_full_name.split("/")
+if len(parts) != 2:
+    fail("invalid_get_full_name")
+fn_owner, fn_repo = parts
+try:
+    if fn_owner.encode("ascii").lower() != c_owner.encode("ascii").lower():
+        fail("get_full_name_owner_mismatch")
+except UnicodeEncodeError:
+    fail("non_ascii_get_full_name")
+if fn_repo != c_repo_name:
+    fail("get_full_name_repo_mismatch")
+
+# Optional consistency check if GET also reports node_id: never allow mismatch or override.
+if "node_id" in payload and payload["node_id"] is not None:
+    if payload["node_id"] != c_node_id:
+        fail("get_node_id_mismatch")
+
+print(json.dumps({
+    "kind": "RepoIdentityProof",
+    "source": "create_201",
+    "verified_by": "get_200",
+    "run_uuid": c_run_uuid,
+    "repo_id": c_repo_id,
+    "node_id": c_node_id,
+    "owner": c_owner,
+    "repo_name": c_repo_name,
+    "full_name": f"{c_owner}/{c_repo_name}",
+}))
+'
+}
+
+# OX-98 AC-1..AC-4: Pure offline manual-cleanup identity target guard.
+# Binds this run's OX-42/OX-225 create=201 proof and optional OX-141 read-only
+# GET verification to the expected run UUID, emitting an immutable operator-only
+# target carrying UUID, canonical owner/name, and numeric repo_id. Never accepts
+# bare repo names, GET-self-reported IDs, or cross-run proofs, and never grants
+# the runner any repo DELETE capability.
+guard_manual_cleanup_target_from_stdin() {
+    python3 -c '
+import json, sys
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=manual_cleanup_target guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+expected_uuid = env.get("expected_run_uuid")
+if not isinstance(expected_uuid, str) or not expected_uuid.strip() or expected_uuid != expected_uuid.strip():
+    fail("missing_expected_run_uuid")
+
+# AC-1 & AC-3: Must come strictly from this run create=201 RepoIdentityProof (no bare names, no GET-only source).
+proof = env.get("create_201_proof")
+if not isinstance(proof, dict):
+    fail("bare_or_missing_create_201_proof")
+if proof.get("kind") != "RepoIdentityProof" or proof.get("source") != "create_201":
+    fail("non_create_201_proof_source")
+if proof.get("verified_by") == "get_200" and env.get("allow_get_only"):
+    fail("get_only_proof_forbidden")
+
+p_uuid = proof.get("run_uuid")
+p_repo_id = proof.get("repo_id")
+p_node_id = proof.get("node_id")
+p_owner = proof.get("owner")
+p_repo_name = proof.get("repo_name")
+p_full_name = proof.get("full_name")
+
+if (
+    not isinstance(p_uuid, str) or not p_uuid
+    or type(p_repo_id) is not int or p_repo_id <= 0
+    or not isinstance(p_node_id, str) or not p_node_id.strip() or p_node_id != p_node_id.strip()
+    or not isinstance(p_owner, str) or not p_owner
+    or not isinstance(p_repo_name, str) or not p_repo_name
+    or not isinstance(p_full_name, str) or "/" not in p_full_name
+):
+    fail("incomplete_create_201_proof")
+
+# AC-3: Reject cross-run proof reuse.
+if p_uuid != expected_uuid or expected_uuid not in p_repo_name:
+    fail("cross_run_proof_rejected")
+
+parts = p_full_name.split("/")
+if len(parts) != 2 or parts[1] != p_repo_name:
+    fail("invalid_proof_full_name")
+try:
+    if parts[0].encode("ascii").lower() != p_owner.encode("ascii").lower():
+        fail("proof_full_name_owner_mismatch")
+except UnicodeEncodeError:
+    fail("non_ascii_proof_owner")
+
+# Optional OX-141 read-only GET verification must bind to the exact same UUID + repo_id + owner/name.
+get_ver = env.get("get_200_verification")
+if get_ver is not None:
+    if not isinstance(get_ver, dict):
+        fail("invalid_get_verification")
+    if (
+        get_ver.get("kind") != "RepoIdentityProof"
+        or get_ver.get("source") != "create_201"
+        or get_ver.get("verified_by") != "get_200"
+    ):
+        fail("invalid_get_verification_source")
+    if (
+        get_ver.get("run_uuid") != expected_uuid
+        or type(get_ver.get("repo_id")) is not int
+        or get_ver.get("repo_id") != p_repo_id
+        or get_ver.get("node_id") != p_node_id
+        or get_ver.get("repo_name") != p_repo_name
+    ):
+        fail("get_verification_identity_mismatch")
+    gv_owner = get_ver.get("owner")
+    if not isinstance(gv_owner, str) or not gv_owner:
+        fail("get_verification_owner_mismatch")
+    try:
+        if gv_owner.encode("ascii").lower() != p_owner.encode("ascii").lower():
+            fail("get_verification_owner_mismatch")
+    except UnicodeEncodeError:
+        fail("get_verification_owner_mismatch")
+
+# AC-2 & AC-4: Immutable operator-only verification target, zero runner DELETE capability.
+print(json.dumps({
+    "kind": "ManualCleanupIdentityTarget",
+    "immutable": True,
+    "runner_delete_allowed": False,
+    "operator_verification_only": True,
+    "run_uuid": expected_uuid,
+    "repo_id": p_repo_id,
+    "node_id": p_node_id,
+    "canonical_owner": p_owner,
+    "repo_name": p_repo_name,
+    "full_name": f"{p_owner}/{p_repo_name}",
+}))
+'
+}
+
+# OX-22 AC-1..AC-4: Generate a run-scoped Ed25519 keypair under a 0700 run dir
+# with 0600 private key permissions and register a writable (read_only=false)
+# repo-scoped deploy key strictly against an OX-98 ManualCleanupIdentityTarget.
+# PAT is used strictly for fixture REST and never passed to the SSH worker.
+register_deploy_key_adapter_from_stdin() {
+    require_loopback_api_base_while_dispatch_disabled
+    local api_base="${MEGA_TEST_GITHUB_API_BASE:-https://api.github.com}"
+    local run_root="${MEGA_TEST_GITHUB_RUN_ROOT:-${TMPDIR:-/tmp}/mega2-gs-live-runs}"
+
+    local validated_meta
+    if ! validated_meta="$(python3 -c '
+import json, sys
+
+def fail(reason):
+    print(f"guard_stage=deploy_key_target guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    t = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_target_json")
+
+if not isinstance(t, dict) or t.get("kind") != "ManualCleanupIdentityTarget":
+    fail("missing_ox98_target")
+if t.get("runner_delete_allowed") is not False:
+    fail("invalid_delete_flag")
+run_uuid = t.get("run_uuid")
+owner = t.get("canonical_owner")
+repo_name = t.get("repo_name")
+repo_id = t.get("repo_id")
+if (
+    not isinstance(run_uuid, str) or not run_uuid or "/" in run_uuid or ".." in run_uuid
+    or not isinstance(owner, str) or not owner or "/" in owner
+    or not isinstance(repo_name, str) or not repo_name or "/" in repo_name or run_uuid not in repo_name
+    or type(repo_id) is not int or repo_id <= 0
+):
+    fail("incomplete_ox98_target")
+
+print(f"{run_uuid}\t{owner}\t{repo_name}\t{repo_id}")
+')"; then
+        exit 4
+    fi
+
+    local target_uuid target_owner target_repo target_repo_id
+    IFS=$'\t' read -r target_uuid target_owner target_repo target_repo_id <<<"$validated_meta"
+
+    local old_umask
+    old_umask="$(umask)"
+    umask 077
+    mkdir -p "$run_root"
+    local run_dir="${run_root}/${target_uuid}"
+    mkdir -p "$run_dir"
+    chmod 0700 "$run_dir"
+
+    local priv_key="${run_dir}/id_ed25519"
+    local pub_key="${run_dir}/id_ed25519.pub"
+    rm -f "$priv_key" "$pub_key"
+    if ! ssh-keygen -q -t ed25519 -N "" -C "mega2-github-sync" -f "$priv_key" >/dev/null 2>&1; then
+        umask "$old_umask"
+        emit_guard "deploy_key_gen" "ssh_keygen_failed" "failed to generate ed25519 keypair"
+        exit 4
+    fi
+    chmod 0600 "$priv_key" "$pub_key"
+    umask "$old_umask"
+
+    local pub_key_line
+    pub_key_line="$(tr -d '\r\n' <"$pub_key")"
+
+    local request_path="/repos/${target_owner}/${target_repo}/keys"
+    if ! MEGA_API_BASE="$api_base" \
+        MEGA_REQ_PATH="$request_path" \
+        MEGA_RUN_UUID="$target_uuid" \
+        MEGA_RUN_DIR="$run_dir" \
+        MEGA_PRIV_KEY_PATH="$priv_key" \
+        MEGA_PUB_KEY="$pub_key_line" \
+        MEGA_TARGET_FULL_NAME="${target_owner}/${target_repo}" \
+        python3 -c '
+import json, os, sys, urllib.error, urllib.request
+
+api_base = os.environ["MEGA_API_BASE"].rstrip("/")
+req_path = os.environ["MEGA_REQ_PATH"]
+token = os.environ["MEGA_TEST_GITHUB_TOKEN"]
+run_uuid = os.environ["MEGA_RUN_UUID"]
+run_dir = os.environ["MEGA_RUN_DIR"]
+priv_key_path = os.environ["MEGA_PRIV_KEY_PATH"]
+pub_key = os.environ["MEGA_PUB_KEY"]
+target_full_name = os.environ["MEGA_TARGET_FULL_NAME"]
+
+url = f"{api_base}{req_path}"
+body = json.dumps({
+    "title": f"mega2-gs-live-{run_uuid}",
+    "key": pub_key,
+    "read_only": False,
+}).encode("utf-8")
+
+req = urllib.request.Request(
+    url,
+    data=body,
+    method="POST",
+    headers={
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "Content-Type": "application/json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "mega2-github-sync-live-harness",
+    },
+)
+
+try:
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        status = resp.status
+        raw = resp.read().decode("utf-8", errors="replace")
+except urllib.error.HTTPError as exc:
+    status = exc.code
+    raw = exc.read().decode("utf-8", errors="replace")
+except Exception as exc:
+    print(f"guard_stage=deploy_key_create guard_reason=transport_error detail={type(exc).__name__}", file=sys.stderr)
+    sys.exit(4)
+
+if status != 201:
+    print(f"guard_stage=deploy_key_create guard_reason=unexpected_http_status status={status}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    parsed = json.loads(raw)
+except Exception:
+    print("guard_stage=deploy_key_create guard_reason=invalid_json", file=sys.stderr)
+    sys.exit(4)
+
+print(json.dumps({
+    "kind": "DeployKeyRegistrationResult",
+    "http_status": 201,
+    "run_uuid": run_uuid,
+    "run_dir": run_dir,
+    "private_key_path": priv_key_path,
+    "public_key": pub_key,
+    "target_full_name": target_full_name,
+    "request_path": req_path,
+    "read_only": False,
+    "pat_passed_to_worker": False,
+    "raw_payload": parsed,
+}))
+'; then
+        exit 4
+    fi
+}
+
+# OX-38 AC-1..AC-3: Official GitHub SSH target & host key pin guard.
+# Pins ssh_host=ssh.github.com:443, ssh_user=git (never default port 22), and
+# GitHub's official Ed25519 OpenSSH public key verified against the official
+# SHA-256 fingerprint SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU.
+# Rejects empty pins, known_hosts lines, and TOFU/keyscan trust. Zero network I/O.
+guard_official_ssh_host_pin_from_stdin() {
+    python3 -c '
+import base64, hashlib, json, struct, sys
+
+OFFICIAL_HOST = "ssh.github.com:443"
+OFFICIAL_USER = "git"
+OFFICIAL_FP = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=ssh_host_pin guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+# AC-3: Reject TOFU / keyscan / known_hosts sources outright.
+source = env.get("source", "official_pinned")
+if source != "official_pinned":
+    fail("tofu_or_untrusted_source_rejected")
+
+# AC-1: Must strictly target ssh.github.com:443 with ssh_user=git (never port 22).
+ssh_host = env.get("ssh_host")
+if ssh_host != OFFICIAL_HOST:
+    fail("non_official_ssh_host_or_port")
+
+ssh_user = env.get("ssh_user")
+if ssh_user != OFFICIAL_USER:
+    fail("non_official_ssh_user")
+
+# AC-2 & AC-3: Non-empty bare OpenSSH Ed25519 public key (never known_hosts line).
+host_key = env.get("ssh_host_key")
+if not isinstance(host_key, str) or not host_key.strip():
+    fail("empty_host_key_pin")
+
+if "\n" in host_key or "\r" in host_key:
+    fail("known_hosts_line_rejected")
+
+tokens = host_key.strip().split()
+if len(tokens) < 2:
+    fail("invalid_openssh_ed25519_key")
+
+# Reject known_hosts prefixes (hostname, [host]:port, |1|hashed, @cert-authority, etc.)
+if tokens[0] != "ssh-ed25519":
+    fail("known_hosts_line_rejected")
+
+key_b64 = tokens[1]
+try:
+    raw = base64.b64decode(key_b64.encode("ascii"), validate=True)
+except Exception:
+    fail("invalid_openssh_ed25519_key")
+
+# Validate OpenSSH wire prefix "ssh-ed25519".
+if len(raw) < 4:
+    fail("invalid_openssh_ed25519_key")
+alg_len = struct.unpack(">I", raw[:4])[0]
+if len(raw) < 4 + alg_len or raw[4:4 + alg_len] != b"ssh-ed25519":
+    fail("invalid_openssh_ed25519_key")
+
+fp = "SHA256:" + base64.b64encode(hashlib.sha256(raw).digest()).decode("ascii").rstrip("=")
+if fp != OFFICIAL_FP:
+    fail("host_key_fingerprint_mismatch")
+
+print(json.dumps({
+    "kind": "OfficialGithubSshHostPin",
+    "ssh_host": OFFICIAL_HOST,
+    "host": "ssh.github.com",
+    "port": 443,
+    "ssh_user": OFFICIAL_USER,
+    "ssh_host_key": f"ssh-ed25519 {key_b64}",
+    "fingerprint_sha256": fp,
+    "tofu_allowed": False,
+}))
+'
+}
+
+# OX-23 AC-1..AC-5: Run-scoped local idempotent private key deletion primitive.
+# Deletes ONLY the specified run UUID's temporary private key (`id_ed25519`),
+# leaves other runs and this run's manifest untouched, returns idempotent
+# success when already absent, exits non-zero while preserving manifest on
+# deletion failure, and sends zero remote REST/SSH requests.
+cleanup_local_private_key_for_run() {
+    local run_uuid="$1"
+    local run_root="${MEGA_TEST_GITHUB_RUN_ROOT:-${TMPDIR:-/tmp}/mega2-gs-live-runs}"
+
+    MEGA_CLEANUP_UUID="$run_uuid" MEGA_RUN_ROOT="$run_root" python3 -c '
+import json, os, re, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+run_uuid = os.environ.get("MEGA_CLEANUP_UUID", "")
+run_root = os.environ["MEGA_RUN_ROOT"]
+
+if not UUID_RE.match(run_uuid):
+    print("guard_stage=local_private_key_cleanup guard_reason=invalid_run_uuid", file=sys.stderr)
+    sys.exit(4)
+
+run_dir = os.path.join(run_root, run_uuid)
+priv_key = os.path.join(run_dir, "id_ed25519")
+
+if not os.path.lexists(priv_key):
+    print(json.dumps({
+        "kind": "LocalPrivateKeyCleanupResult",
+        "run_uuid": run_uuid,
+        "status": "already_absent",
+        "manifest_preserved": True,
+        "remote_requests": 0,
+    }))
+    sys.exit(0)
+
+try:
+    os.unlink(priv_key)
+except OSError as exc:
+    print(f"guard_stage=local_private_key_cleanup guard_reason=unlink_failed detail={type(exc).__name__}", file=sys.stderr)
+    print(json.dumps({
+        "kind": "LocalPrivateKeyCleanupResult",
+        "run_uuid": run_uuid,
+        "status": "failed",
+        "manifest_preserved": True,
+        "remote_requests": 0,
+    }))
+    sys.exit(4)
+
+print(json.dumps({
+    "kind": "LocalPrivateKeyCleanupResult",
+    "run_uuid": run_uuid,
+    "status": "deleted",
+    "manifest_preserved": True,
+    "remote_requests": 0,
+}))
+'
+}
+
+# OX-204 AC-1..AC-5: Run-scoped isolated local vault secret idempotent deletion primitive.
+# Deletes ONLY the specified run UUID's isolated vault secret, leaves other runs
+# and this run's manifest untouched, returns idempotent success when already absent,
+# exits non-zero while preserving manifest on vault deletion failure, and sends
+# zero remote REST/SSH requests.
+cleanup_local_vault_secret_for_run() {
+    local run_uuid="$1"
+    local run_root="${MEGA_TEST_GITHUB_RUN_ROOT:-${TMPDIR:-/tmp}/mega2-gs-live-runs}"
+    local vault_root="${MEGA_TEST_GITHUB_VAULT_ROOT:-${run_root}/vault}"
+
+    MEGA_CLEANUP_UUID="$run_uuid" MEGA_VAULT_ROOT="$vault_root" python3 -c '
+import json, os, re, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+run_uuid = os.environ.get("MEGA_CLEANUP_UUID", "")
+vault_root = os.environ["MEGA_VAULT_ROOT"]
+
+if not UUID_RE.match(run_uuid):
+    print("guard_stage=local_vault_secret_cleanup guard_reason=invalid_run_uuid", file=sys.stderr)
+    sys.exit(4)
+
+secret_path = os.path.join(vault_root, run_uuid, "ssh_key.secret")
+
+if not os.path.lexists(secret_path):
+    print(json.dumps({
+        "kind": "LocalVaultSecretCleanupResult",
+        "run_uuid": run_uuid,
+        "status": "already_absent",
+        "manifest_preserved": True,
+        "remote_requests": 0,
+    }))
+    sys.exit(0)
+
+try:
+    os.unlink(secret_path)
+except OSError as exc:
+    print(f"guard_stage=local_vault_secret_cleanup guard_reason=vault_delete_failed detail={type(exc).__name__}", file=sys.stderr)
+    print(json.dumps({
+        "kind": "LocalVaultSecretCleanupResult",
+        "run_uuid": run_uuid,
+        "status": "failed",
+        "manifest_preserved": True,
+        "remote_requests": 0,
+    }))
+    sys.exit(4)
+
+print(json.dumps({
+    "kind": "LocalVaultSecretCleanupResult",
+    "run_uuid": run_uuid,
+    "status": "deleted",
+    "manifest_preserved": True,
+    "remote_requests": 0,
+}))
+'
+}
+
+# OX-39 AC-1..AC-8: Held-open live case failure & panic compensation handoff.
+# Preserves original FAIL classification (rest_error / ssh_error /
+# gs15_report_error / caught_panic), requires both DB lock and file lock to be
+# released before compensation wait, verifies restricted manifest permissions,
+# and emits ONLY sanitized run_uuid + restricted manifest_path to the named
+# operator without leaking secrets. Zero remote REST/SSH requests.
+guard_held_open_failure_handoff_from_stdin() {
+    python3 -c '
+import json, os, re, stat, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+ALLOWED_KINDS = {"rest_error", "ssh_error", "gs15_report_error", "caught_panic"}
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=held_open_failure_handoff guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+run_uuid = env.get("run_uuid")
+if not isinstance(run_uuid, str) or not UUID_RE.match(run_uuid):
+    fail("invalid_run_uuid")
+
+failure_kind = env.get("failure_kind")
+if failure_kind not in ALLOWED_KINDS:
+    fail("invalid_failure_kind")
+
+if env.get("db_lock_released") is not True:
+    fail("db_lock_still_held")
+if env.get("file_lock_released") is not True:
+    fail("file_lock_still_held")
+
+manifest_path = env.get("manifest_path")
+if not isinstance(manifest_path, str) or not manifest_path or run_uuid not in manifest_path:
+    fail("invalid_manifest_path")
+
+if not os.path.isfile(manifest_path):
+    fail("manifest_missing")
+
+st = os.stat(manifest_path)
+if (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+    fail("manifest_permissions_too_wide")
+
+parent_st = os.stat(os.path.dirname(manifest_path))
+if (stat.S_IMODE(parent_st.st_mode) & 0o077) != 0:
+    fail("run_dir_permissions_too_wide")
+
+print(json.dumps({
+    "kind": "HeldOpenFailureHandoff",
+    "original_failure_preserved": True,
+    "original_failure_kind": failure_kind,
+    "db_lock_released": True,
+    "file_lock_released": True,
+    "compensation_wait_ready": True,
+    "run_uuid": run_uuid,
+    "manifest_path": os.path.abspath(manifest_path),
+}))
+'
+}
+
+# OX-129 AC-1..AC-6: Pure offline pre-create fixture identity manifest draft.
+# Consumes ONLY preflight-verified identity inputs (OX-97/OX-146/OX-150) and
+# emits an immutable draft with non-reusable run_uuid, namespace_kind,
+# canonical_owner, unique UUID repo_name, and pre-POST UTC RFC 3339 created_at.
+# Not a remote DELETE authorization; key/secret exclusion is added in OX-207
+# and durable persistence in OX-143.
+build_precreate_manifest_identity_draft_from_stdin() {
+    python3 -c '
+import datetime, json, re, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+SLUG_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$")
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=precreate_manifest_draft guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+# AC-1: Must consume preflight-verified request identity only.
+if env.get("preflight_verified") is not True:
+    fail("unpreflighted_identity_input")
+
+# AC-2: Non-reusable run UUID.
+run_uuid = env.get("run_uuid")
+if not isinstance(run_uuid, str) or not UUID_RE.match(run_uuid):
+    fail("invalid_run_uuid")
+
+# AC-3: Preflighted namespace kind + route consistency.
+ns_kind = env.get("namespace_kind")
+if ns_kind not in ("personal", "org"):
+    fail("invalid_namespace_kind")
+
+# AC-4: Canonical owner slug.
+canonical_owner = env.get("canonical_owner")
+if not isinstance(canonical_owner, str) or not SLUG_RE.match(canonical_owner):
+    fail("invalid_canonical_owner")
+
+create_method = env.get("create_method", "POST")
+create_path = env.get("create_path")
+expected_path = "/user/repos" if ns_kind == "personal" else f"/orgs/{canonical_owner}/repos"
+if create_method != "POST" or not isinstance(create_path, str):
+    fail("invalid_create_route")
+if ns_kind == "personal":
+    if create_path != expected_path:
+        fail("route_kind_mismatch")
+else:
+    if create_path.lower() != expected_path.lower():
+        fail("route_kind_mismatch")
+
+# AC-5: Unique UUID repo name matching OX-150 pattern.
+repo_name = env.get("expected_repo_name")
+if not isinstance(repo_name, str) or repo_name != f"mega2-gs-live-{run_uuid}":
+    fail("invalid_uuid_repo_name")
+
+# AC-6: UTC RFC 3339 created_at recorded pre-POST (not request arrival or remote creation time).
+created_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+print(json.dumps({
+    "kind": "PrecreateManifestIdentityDraft",
+    "run_uuid": run_uuid,
+    "reusable": False,
+    "namespace_kind": ns_kind,
+    "canonical_owner": canonical_owner,
+    "repo_name": repo_name,
+    "created_at": created_at,
+    "created_at_semantics": "pre_repo_post_local_draft",
+    "remote_delete_allowed": False,
+}))
+'
+}
+
+# OX-207 AC-1..AC-6: Extend OX-129 pre-create identity draft into a closed safe
+# manifest DTO carrying ONLY the pending deploy key SHA-256 public fingerprint
+# and two initial unconfirmed ID slots (repo_id_state=unconfirmed,
+# key_id_state=unconfirmed). Explicitly excludes test PAT, Ed25519 private key,
+# and raw REST body from serialization. Zero network I/O.
+build_precreate_manifest_safe_dto_from_stdin() {
+    python3 -c '
+import json, re, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+FP_RE = re.compile(r"^SHA256:[A-Za-z0-9+/]{43}$")
+SECRET_MARKERS = (
+    "ghp_",
+    "github_pat_",
+    "gho_",
+    "ghs_",
+    "BEGIN OPENSSH PRIVATE KEY",
+    "BEGIN PRIVATE KEY",
+    "BEGIN RSA PRIVATE KEY",
+)
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=precreate_manifest_safe_dto guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+draft = env.get("draft")
+if not isinstance(draft, dict) or draft.get("kind") != "PrecreateManifestIdentityDraft":
+    fail("missing_ox129_draft")
+
+run_uuid = draft.get("run_uuid")
+ns_kind = draft.get("namespace_kind")
+owner = draft.get("canonical_owner")
+repo_name = draft.get("repo_name")
+created_at = draft.get("created_at")
+
+if (
+    not isinstance(run_uuid, str) or not UUID_RE.match(run_uuid)
+    or ns_kind not in ("personal", "org")
+    or not isinstance(owner, str) or not owner
+    or not isinstance(repo_name, str) or repo_name != f"mega2-gs-live-{run_uuid}"
+    or not isinstance(created_at, str) or not created_at.endswith("Z")
+):
+    fail("incomplete_ox129_draft")
+
+# AC-1: Require strict SHA256 deploy key public fingerprint (blocks raw private keys / PATs).
+fp = env.get("deploy_key_public_fingerprint")
+if not isinstance(fp, str) or not FP_RE.match(fp):
+    fail("invalid_deploy_key_fingerprint")
+
+# AC-2 & AC-3: Reject any attempt to pre-confirm repo_id or key_id before POST.
+if env.get("repo_id_state", "unconfirmed") != "unconfirmed" or env.get("repo_id") is not None:
+    fail("repo_id_must_start_unconfirmed")
+if env.get("key_id_state", "unconfirmed") != "unconfirmed" or env.get("key_id") is not None:
+    fail("key_id_must_start_unconfirmed")
+
+# Closed DTO: strictly allowlisted keys ONLY; PAT, private_key, and raw REST body
+# from env are never serialized into the DTO.
+dto = {
+    "kind": "PrecreateManifestSafeDto",
+    "run_uuid": run_uuid,
+    "reusable": False,
+    "namespace_kind": ns_kind,
+    "canonical_owner": owner,
+    "repo_name": repo_name,
+    "created_at": created_at,
+    "deploy_key_public_fingerprint": fp,
+    "repo_id_state": "unconfirmed",
+    "repo_id": None,
+    "repo_node_id": None,
+    "key_id_state": "unconfirmed",
+    "key_id": None,
+    "remote_delete_allowed": False,
+}
+
+serialized = json.dumps(dto)
+for marker in SECRET_MARKERS:
+    if marker in serialized:
+        fail("secret_marker_detected_in_dto")
+
+print(serialized)
+'
+}
+
+# OX-143 AC-1..AC-8: Durable pre-create manifest persistence gate before OX-19
+# repo create POST. Exclusively creates 0700 run_dir (rejecting collision),
+# fsyncs parent dir, writes <=0600 temp file, fsyncs temp file, atomically
+# renames to manifest.json, and fsyncs run_dir. Only after all durability steps
+# succeed does it emit CreateRepoPostPermit (and optionally call mock POST when
+# MEGA_TEST_GITHUB_INVOKE_CREATE_POST=1 on loopback). Any persistence failure
+# sends zero REST requests.
+persist_precreate_manifest_gate_from_stdin() {
+    local run_root="${MEGA_TEST_GITHUB_RUN_ROOT:-${TMPDIR:-/tmp}/mega2-gs-live-runs}"
+    local invoke_post="${MEGA_TEST_GITHUB_INVOKE_CREATE_POST:-0}"
+    if [[ "$invoke_post" == "1" ]]; then
+        require_live_opt_in
+        require_live_pat_present
+        require_loopback_api_base_while_dispatch_disabled
+    fi
+
+    MEGA_RUN_ROOT="$run_root" \
+    MEGA_INVOKE_POST="$invoke_post" \
+    MEGA_API_BASE="${MEGA_TEST_GITHUB_API_BASE:-}" \
+    MEGA_FAULT_STEP="${MEGA_TEST_GITHUB_FAULT_MANIFEST_STEP:-}" \
+    python3 -c '
+import json, os, re, stat, sys, urllib.error, urllib.request
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+run_root = os.environ["MEGA_RUN_ROOT"]
+invoke_post = os.environ.get("MEGA_INVOKE_POST") == "1"
+api_base = os.environ.get("MEGA_API_BASE", "").rstrip("/")
+fault_step = os.environ.get("MEGA_FAULT_STEP", "")
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=precreate_manifest_persist guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+try:
+    dto = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_dto_json")
+
+if not isinstance(dto, dict) or dto.get("kind") != "PrecreateManifestSafeDto":
+    fail("missing_ox207_safe_dto")
+
+run_uuid = dto.get("run_uuid")
+ns_kind = dto.get("namespace_kind")
+owner = dto.get("canonical_owner")
+repo_name = dto.get("repo_name")
+if (
+    not isinstance(run_uuid, str) or not UUID_RE.match(run_uuid)
+    or ns_kind not in ("personal", "org")
+    or not isinstance(owner, str) or not owner
+    or not isinstance(repo_name, str) or repo_name != f"mega2-gs-live-{run_uuid}"
+    or dto.get("repo_id_state") != "unconfirmed"
+    or dto.get("key_id_state") != "unconfirmed"
+):
+    fail("incomplete_ox207_safe_dto")
+
+os.makedirs(run_root, mode=0o700, exist_ok=True)
+run_dir = os.path.join(run_root, run_uuid)
+manifest_path = os.path.join(run_dir, "manifest.json")
+tmp_path = os.path.join(run_dir, f".manifest.json.tmp.{os.getpid()}")
+
+# AC-1 & AC-2: Exclusive create of 0700 run_dir (reject collision, never reuse).
+old_umask = os.umask(0o077)
+try:
+    try:
+        os.mkdir(run_dir, 0o700)
+    except FileExistsError:
+        fail("run_dir_collision")
+    except OSError:
+        fail("run_dir_create_failed")
+    os.chmod(run_dir, 0o700)
+
+    # AC-3: fsync parent directory before writing manifest.
+    if fault_step == "parent_dir_fsync":
+        fail("parent_dir_fsync_failed")
+    try:
+        fsync_dir(run_root)
+    except OSError:
+        fail("parent_dir_fsync_failed")
+
+    # AC-4: Create temp manifest file with mode <= 0600.
+    payload_bytes = (json.dumps(dto, sort_keys=True) + "\n").encode("utf-8")
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError:
+        fail("temp_file_create_failed")
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, payload_bytes)
+        # AC-5: fsync temp file data before publish.
+        if fault_step == "temp_file_fsync":
+            fail("temp_file_fsync_failed")
+        os.fsync(fd)
+    except SystemExit:
+        raise
+    except OSError:
+        fail("temp_file_fsync_failed")
+    finally:
+        os.close(fd)
+
+    # AC-6: Atomic rename to publish manifest.
+    if fault_step == "atomic_rename":
+        fail("atomic_rename_failed")
+    try:
+        os.replace(tmp_path, manifest_path)
+    except OSError:
+        fail("atomic_rename_failed")
+
+    # AC-7: fsync manifest directory.
+    if fault_step == "run_dir_fsync":
+        fail("run_dir_fsync_failed")
+    try:
+        fsync_dir(run_dir)
+    except OSError:
+        fail("run_dir_fsync_failed")
+finally:
+    os.umask(old_umask)
+
+# AC-8: Only after all durable persistence steps succeed is create POST permitted.
+post_status = None
+if invoke_post:
+    token = os.environ["MEGA_TEST_GITHUB_TOKEN"]
+    req_path = "/user/repos" if ns_kind == "personal" else f"/orgs/{owner}/repos"
+    body = json.dumps({"name": repo_name, "private": True, "auto_init": False}).encode("utf-8")
+    req = urllib.request.Request(
+        f"{api_base}{req_path}",
+        data=body,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "mega2-github-sync-live-harness",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            post_status = resp.status
+    except urllib.error.HTTPError as exc:
+        post_status = exc.code
+    except Exception:
+        fail("create_post_transport_error")
+
+print(json.dumps({
+    "kind": "CreateRepoPostPermit",
+    "durable_committed": True,
+    "create_post_permitted": True,
+    "run_uuid": run_uuid,
+    "run_dir": os.path.abspath(run_dir),
+    "manifest_path": os.path.abspath(manifest_path),
+    "create_post_status": post_status,
+}))
+'
+}
+
+# OX-144 AC-1..AC-5: Atomically commit an OX-225 create=201 RepoIdentityProof
+# (repo_id, repo_node_id, repo_id_state=confirmed_201) into an OX-143 manifest
+# in a single fsynced atomic version. Rejects non-create=201 proofs, identity
+# mismatches with pre-create manifest, and conflicting replays against an
+# already-confirmed manifest. Zero remote REST requests.
+commit_create_201_repo_manifest_from_stdin() {
+    MEGA_FAULT_STEP="${MEGA_TEST_GITHUB_FAULT_CONFIRM_STEP:-}" python3 -c '
+import json, os, sys
+
+fault_step = os.environ.get("MEGA_FAULT_STEP", "")
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=confirm_repo_201 guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+manifest_path = env.get("manifest_path")
+proof = env.get("proof")
+if not isinstance(manifest_path, str) or not os.path.isfile(manifest_path):
+    fail("manifest_missing")
+
+# AC-1: Only OX-225 create=201 RepoIdentityProof may trigger confirmation write.
+if (
+    not isinstance(proof, dict)
+    or proof.get("kind") != "RepoIdentityProof"
+    or proof.get("source") != "create_201"
+):
+    fail("non_create_201_proof")
+
+p_uuid = proof.get("run_uuid")
+p_repo_id = proof.get("repo_id")
+p_node_id = proof.get("node_id")
+p_owner = proof.get("owner")
+p_repo_name = proof.get("repo_name")
+if (
+    not isinstance(p_uuid, str) or not p_uuid
+    or type(p_repo_id) is not int or p_repo_id <= 0
+    or not isinstance(p_node_id, str) or not p_node_id.strip() or p_node_id != p_node_id.strip()
+    or not isinstance(p_owner, str) or not p_owner
+    or not isinstance(p_repo_name, str) or not p_repo_name
+):
+    fail("incomplete_create_201_proof")
+
+try:
+    with open(manifest_path, "r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+except Exception:
+    fail("corrupt_manifest")
+
+if not isinstance(manifest, dict):
+    fail("corrupt_manifest")
+
+# AC-5: Existing confirmed record must never be overwritten by a different repo identity.
+if manifest.get("repo_id_state") == "confirmed_201":
+    if (
+        manifest.get("repo_id") != p_repo_id
+        or manifest.get("repo_node_id") != p_node_id
+        or manifest.get("run_uuid") != p_uuid
+        or manifest.get("repo_name") != p_repo_name
+        or str(manifest.get("canonical_owner", "")).lower() != p_owner.lower()
+    ):
+        fail("confirmed_repo_replay_conflict")
+    print(json.dumps({
+        "kind": "ConfirmedRepoManifestCommit",
+        "status": "already_confirmed_idempotent",
+        "manifest_path": os.path.abspath(manifest_path),
+        "manifest": manifest,
+    }))
+    sys.exit(0)
+
+if manifest.get("repo_id_state") != "unconfirmed":
+    fail("unexpected_repo_id_state")
+
+# AC-2: Proof identity must match the pre-create manifest identity.
+if manifest.get("run_uuid") != p_uuid:
+    fail("manifest_run_uuid_mismatch")
+if manifest.get("repo_name") != p_repo_name:
+    fail("manifest_repo_name_mismatch")
+m_owner = manifest.get("canonical_owner")
+if not isinstance(m_owner, str) or m_owner.lower() != p_owner.lower():
+    fail("manifest_owner_mismatch")
+
+# AC-3: Update repo_id, repo_node_id, and repo_id_state=confirmed_201 in ONE atomic version.
+updated = dict(manifest)
+updated["canonical_owner"] = p_owner
+updated["repo_id_state"] = "confirmed_201"
+updated["repo_id"] = p_repo_id
+updated["repo_node_id"] = p_node_id
+
+run_dir = os.path.dirname(os.path.abspath(manifest_path))
+tmp_path = os.path.join(run_dir, f".manifest.json.confirm.{os.getpid()}")
+payload_bytes = (json.dumps(updated, sort_keys=True) + "\n").encode("utf-8")
+
+# AC-4: Write 0600 temp file, fsync file, atomic rename, fsync directory.
+old_umask = os.umask(0o077)
+try:
+    if fault_step == "temp_write":
+        fail("temp_write_failed")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, payload_bytes)
+        if fault_step == "temp_file_fsync":
+            fail("temp_file_fsync_failed")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+    if fault_step == "atomic_rename":
+        fail("atomic_rename_failed")
+    if fault_step == "run_dir_fsync":
+        # Simulate crash / unsynced directory entry: rename never became durable.
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        fail("run_dir_fsync_failed")
+
+    os.replace(tmp_path, manifest_path)
+    fsync_dir(run_dir)
+finally:
+    os.umask(old_umask)
+
+print(json.dumps({
+    "kind": "ConfirmedRepoManifestCommit",
+    "status": "committed",
+    "manifest_path": os.path.abspath(manifest_path),
+    "manifest": updated,
+}))
+'
+}
+
+# OX-226 AC-1..AC-6: Crash/restart admission guard from persisted OX-144
+# manifest to CleanupTarget. Ignores uncommitted temp files, rejects half-
+# confirmed manifests, refuses to promote unconfirmed records using GET-
+# reported IDs, and emits CleanupTarget ONLY from a complete persisted
+# confirmed_201 record. Sends zero GitHub REST requests.
+admit_confirmed_repo_cleanup_target_from_stdin() {
+    python3 -c '
+import json, os, re, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=confirmed_repo_admission guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+manifest_path = env.get("manifest_path")
+if not isinstance(manifest_path, str) or not os.path.isfile(manifest_path):
+    fail("manifest_missing")
+
+try:
+    with open(manifest_path, "r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+except Exception:
+    fail("corrupt_manifest")
+
+if not isinstance(manifest, dict):
+    fail("corrupt_manifest")
+
+state = manifest.get("repo_id_state")
+repo_id = manifest.get("repo_id")
+node_id = manifest.get("repo_node_id")
+run_uuid = manifest.get("run_uuid")
+owner = manifest.get("canonical_owner")
+repo_name = manifest.get("repo_name")
+
+# AC-4 & AC-6: Unconfirmed state must have zero partial fields and can never be
+# promoted to confirmed by GET-reported IDs or produce a CleanupTarget (AC-3).
+if state == "unconfirmed":
+    if repo_id is not None or node_id is not None:
+        fail("half_confirmed_corrupt_manifest")
+    fail("unconfirmed_repo_cannot_admit_cleanup_target")
+
+if state != "confirmed_201":
+    fail("unknown_repo_id_state")
+
+# AC-4 & AC-5: Confirmed state must carry complete persisted repo_id + node_id + identity.
+if (
+    type(repo_id) is not int or repo_id <= 0
+    or not isinstance(node_id, str) or not node_id.strip() or node_id != node_id.strip()
+    or not isinstance(run_uuid, str) or not UUID_RE.match(run_uuid)
+    or not isinstance(owner, str) or not owner
+    or not isinstance(repo_name, str) or repo_name != f"mega2-gs-live-{run_uuid}"
+):
+    fail("half_confirmed_corrupt_manifest")
+
+print(json.dumps({
+    "kind": "CleanupTarget",
+    "source": "persisted_confirmed_201",
+    "runner_delete_allowed": False,
+    "run_uuid": run_uuid,
+    "repo_id": repo_id,
+    "repo_node_id": node_id,
+    "canonical_owner": owner,
+    "repo_name": repo_name,
+    "full_name": f"{owner}/{repo_name}",
+}))
+'
+}
+
+# OX-168 AC-1..AC-6: Initialize durable `not_attempted` deploy-key state in a
+# persisted OX-144/OX-226 confirmed_201 repo manifest. Records run_uuid and
+# confirmed repo_id atomically (0600 temp + fsync + replace + dir fsync),
+# rejects unconfirmed repos and forbids rolling back any non-initial key state
+# (unknown_after_request / confirmed_201) to not_attempted. Zero key POSTs.
+init_key_not_attempted_manifest_from_stdin() {
+    MEGA_FAULT_STEP="${MEGA_TEST_GITHUB_FAULT_KEY_STEP:-}" python3 -c '
+import json, os, re, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+fault_step = os.environ.get("MEGA_FAULT_STEP", "")
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=key_not_attempted_init guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+manifest_path = env.get("manifest_path")
+if not isinstance(manifest_path, str) or not os.path.isfile(manifest_path):
+    fail("manifest_missing")
+
+try:
+    with open(manifest_path, "r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+except Exception:
+    fail("corrupt_manifest")
+
+if not isinstance(manifest, dict):
+    fail("corrupt_manifest")
+
+# AC-1: Only a persisted confirmed_201 repo manifest may initialize key state.
+run_uuid = manifest.get("run_uuid")
+repo_id = manifest.get("repo_id")
+repo_node_id = manifest.get("repo_node_id")
+if (
+    manifest.get("repo_id_state") != "confirmed_201"
+    or type(repo_id) is not int or repo_id <= 0
+    or not isinstance(repo_node_id, str) or not repo_node_id.strip()
+    or not isinstance(run_uuid, str) or not UUID_RE.match(run_uuid)
+):
+    fail("repo_not_confirmed_201")
+
+# AC-6: Never roll back unknown_after_request / confirmed_201 / any non-initial state.
+cur_key_state = manifest.get("key_id_state")
+if cur_key_state in ("unknown_after_request", "confirmed_201"):
+    fail("key_state_rollback_forbidden")
+if cur_key_state == "not_attempted":
+    rec = manifest.get("key_state_record")
+    if isinstance(rec, dict) and rec.get("run_uuid") == run_uuid and rec.get("repo_id") == repo_id:
+        print(json.dumps({
+            "kind": "DeployKeyNotAttemptedCommit",
+            "status": "already_not_attempted",
+            "manifest_path": os.path.abspath(manifest_path),
+            "key_state_record": rec,
+            "key_post_sent": 0,
+        }))
+        sys.exit(0)
+    fail("key_state_rollback_forbidden")
+if cur_key_state != "unconfirmed":
+    fail("key_state_rollback_forbidden")
+
+# AC-2 & AC-3: Record run_uuid and confirmed repo_id in typed not_attempted record.
+record = {
+    "kind": "DeployKeyNotAttemptedState",
+    "state": "not_attempted",
+    "run_uuid": run_uuid,
+    "repo_id": repo_id,
+    "key_post_permitted": False,
+}
+updated = dict(manifest)
+updated["key_id_state"] = "not_attempted"
+updated["key_id"] = None
+updated["key_state_record"] = record
+
+run_dir = os.path.dirname(os.path.abspath(manifest_path))
+tmp_path = os.path.join(run_dir, f".manifest.json.keyinit.{os.getpid()}")
+payload_bytes = (json.dumps(updated, sort_keys=True) + "\n").encode("utf-8")
+
+# AC-4 & AC-5: Atomic durable write (0600 temp + fsync + replace + dir fsync).
+old_umask = os.umask(0o077)
+try:
+    if fault_step == "temp_write":
+        fail("temp_write_failed")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, payload_bytes)
+        if fault_step == "temp_file_fsync":
+            fail("temp_file_fsync_failed")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+    if fault_step == "atomic_rename":
+        fail("atomic_rename_failed")
+    if fault_step == "run_dir_fsync":
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        fail("run_dir_fsync_failed")
+
+    os.replace(tmp_path, manifest_path)
+    fsync_dir(run_dir)
+finally:
+    os.umask(old_umask)
+
+print(json.dumps({
+    "kind": "DeployKeyNotAttemptedCommit",
+    "status": "committed",
+    "manifest_path": os.path.abspath(manifest_path),
+    "key_state_record": record,
+    "key_post_sent": 0,
+}))
+'
+}
+
+# OX-160 AC-1..AC-4: One-time cross-process CAS write-ahead manifest gate before
+# deploy-key POST. Under an exclusive flock on `.key_post_cas.lock`, verifies the
+# persisted OX-168 `not_attempted` state for the exact run_uuid/repo_id, durably
+# writes `unknown_after_request` to the same 0600 manifest (fsync file + atomic
+# rename + fsync dir), and grants the single CAS winner exactly one POST permit.
+# Losers, non-initial states (unknown/confirmed), cross-run inputs, and any
+# persistence failure emit zero key POSTs.
+acquire_key_post_write_ahead_permit_from_stdin() {
+    local invoke_post="${MEGA_TEST_GITHUB_INVOKE_KEY_POST:-0}"
+    if [[ "$invoke_post" == "1" ]]; then
+        require_live_opt_in
+        require_live_pat_present
+        require_loopback_api_base_while_dispatch_disabled
+    fi
+
+    MEGA_INVOKE_KEY_POST="$invoke_post" \
+    MEGA_API_BASE="${MEGA_TEST_GITHUB_API_BASE:-}" \
+    MEGA_FAULT_STEP="${MEGA_TEST_GITHUB_FAULT_KEY_CAS_STEP:-}" \
+    python3 -c '
+import fcntl, json, os, sys, urllib.error, urllib.request, uuid
+
+invoke_post = os.environ.get("MEGA_INVOKE_KEY_POST") == "1"
+api_base = os.environ.get("MEGA_API_BASE", "").rstrip("/")
+fault_step = os.environ.get("MEGA_FAULT_STEP", "")
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=key_post_write_ahead guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+manifest_path = env.get("manifest_path")
+expected_uuid = env.get("expected_run_uuid")
+expected_repo_id = env.get("expected_repo_id")
+if (
+    not isinstance(manifest_path, str) or not os.path.isfile(manifest_path)
+    or not isinstance(expected_uuid, str) or not expected_uuid
+    or type(expected_repo_id) is not int or expected_repo_id <= 0
+):
+    fail("invalid_cas_input")
+
+run_dir = os.path.dirname(os.path.abspath(manifest_path))
+lock_path = os.path.join(run_dir, ".key_post_cas.lock")
+
+old_umask = os.umask(0o077)
+try:
+    lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as fh:
+                manifest = json.load(fh)
+        except Exception:
+            fail("corrupt_manifest")
+
+        if not isinstance(manifest, dict):
+            fail("corrupt_manifest")
+
+        # Cross-run / repo identity check.
+        if manifest.get("run_uuid") != expected_uuid:
+            fail("cross_run_cas_rejected")
+        if manifest.get("repo_id_state") != "confirmed_201" or manifest.get("repo_id") != expected_repo_id:
+            fail("repo_identity_mismatch")
+
+        # AC-1 & AC-4: Must strictly be OX-168 typed `not_attempted` state.
+        rec = manifest.get("key_state_record")
+        if (
+            manifest.get("key_id_state") != "not_attempted"
+            or not isinstance(rec, dict)
+            or rec.get("kind") != "DeployKeyNotAttemptedState"
+            or rec.get("state") != "not_attempted"
+            or rec.get("run_uuid") != expected_uuid
+            or rec.get("repo_id") != expected_repo_id
+        ):
+            fail("cas_lost_or_not_initial")
+
+        # AC-2: Persist write-ahead `unknown_after_request` durably BEFORE granting POST permit.
+        permit_id = str(uuid.uuid4())
+        updated = dict(manifest)
+        updated["key_id_state"] = "unknown_after_request"
+        updated["key_id"] = None
+        updated["key_state_record"] = {
+            "kind": "DeployKeyUnknownAfterRequestState",
+            "state": "unknown_after_request",
+            "run_uuid": expected_uuid,
+            "repo_id": expected_repo_id,
+            "permit_id": permit_id,
+        }
+
+        tmp_path = os.path.join(run_dir, f".manifest.json.keycas.{os.getpid()}")
+        payload_bytes = (json.dumps(updated, sort_keys=True) + "\n").encode("utf-8")
+
+        if fault_step == "temp_write":
+            fail("temp_write_failed")
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, payload_bytes)
+            if fault_step == "temp_file_fsync":
+                fail("temp_file_fsync_failed")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+        if fault_step == "atomic_rename":
+            fail("atomic_rename_failed")
+        if fault_step == "run_dir_fsync":
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            fail("run_dir_fsync_failed")
+
+        os.replace(tmp_path, manifest_path)
+        fsync_dir(run_dir)
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+finally:
+    os.umask(old_umask)
+
+# AC-3: CAS winner now holds the single POST permit.
+post_status = None
+post_sent = 0
+if invoke_post:
+    token = os.environ["MEGA_TEST_GITHUB_TOKEN"]
+    owner = manifest["canonical_owner"]
+    repo_name = manifest["repo_name"]
+    req_path = f"/repos/{owner}/{repo_name}/keys"
+    body = json.dumps({
+        "title": f"mega2-gs-live-{expected_uuid}",
+        "key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl",
+        "read_only": False,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        f"{api_base}{req_path}",
+        data=body,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "mega2-github-sync-live-harness",
+        },
+    )
+    post_sent = 1
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            post_status = resp.status
+    except urllib.error.HTTPError as exc:
+        post_status = exc.code
+    except Exception:
+        fail("key_post_transport_error")
+
+print(json.dumps({
+    "kind": "KeyPostWriteAheadPermit",
+    "cas_won": True,
+    "key_post_permitted": True,
+    "permit_id": permit_id,
+    "run_uuid": expected_uuid,
+    "repo_id": expected_repo_id,
+    "manifest_path": os.path.abspath(manifest_path),
+    "post_sent": post_sent,
+    "post_status": post_status,
+}))
+'
+}
+
+# OX-169 AC-1..AC-5: Pure offline deploy-key HTTP 201 candidate validator.
+# Accepts ONLY a response from an OX-160 permitted key POST with integer HTTP
+# 201, positive integer key ID, and matching run_uuid + repo_id, emitting
+# `Key201Candidate`. Rejects GET-reported IDs, non-201 statuses, non-positive /
+# bool IDs, and cross-run/cross-repo responses. Does not mutate manifest.
+validate_key_201_candidate_from_stdin() {
+    python3 -c '
+import json, sys
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=key_201_candidate guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+# AC-1: Must originate strictly from an OX-160 permitted key POST.
+permit = env.get("permit")
+if (
+    not isinstance(permit, dict)
+    or permit.get("kind") != "KeyPostWriteAheadPermit"
+    or permit.get("cas_won") is not True
+    or permit.get("key_post_permitted") is not True
+):
+    fail("missing_ox160_permit")
+
+p_permit_id = permit.get("permit_id")
+p_uuid = permit.get("run_uuid")
+p_repo_id = permit.get("repo_id")
+if (
+    not isinstance(p_permit_id, str) or not p_permit_id
+    or not isinstance(p_uuid, str) or not p_uuid
+    or type(p_repo_id) is not int or p_repo_id <= 0
+):
+    fail("incomplete_ox160_permit")
+
+if env.get("response_source") != "permitted_key_post":
+    fail("non_permitted_post_source")
+
+# AC-4: Response must bind strictly to the same run_uuid and repo_id.
+if env.get("response_run_uuid") != p_uuid:
+    fail("cross_run_response_rejected")
+if type(env.get("response_repo_id")) is not int or env.get("response_repo_id") != p_repo_id:
+    fail("cross_repo_response_rejected")
+
+# AC-2: Strictly HTTP 201 only.
+status = env.get("http_status")
+if type(status) is not int or status != 201:
+    fail("non_201_key_status")
+
+payload = env.get("payload")
+if not isinstance(payload, dict):
+    fail("invalid_key_payload")
+
+# AC-3: Positive integer key ID (reject bool/0/negative/string/missing).
+key_id = payload.get("id")
+if type(key_id) is not int or key_id <= 0:
+    fail("invalid_key_id")
+
+# AC-5: Seal typed Key201Candidate.
+print(json.dumps({
+    "kind": "Key201Candidate",
+    "source": "permitted_key_post_201",
+    "permit_id": p_permit_id,
+    "run_uuid": p_uuid,
+    "repo_id": p_repo_id,
+    "key_id": key_id,
+}))
+'
+}
+
+# OX-163 AC-1..AC-5: Atomically persist an OX-169 Key201Candidate into the
+# matching manifest (key_id_state=confirmed_201 + key_id in ONE fsynced atomic
+# version). Any write/fsync/rename failure keeps the manifest cleanly in
+# `unknown_after_request`; conflicting replays against an already-confirmed key
+# ID are rejected. Does NOT grant runner DELETE capability.
+commit_key_201_confirmation_from_stdin() {
+    MEGA_FAULT_STEP="${MEGA_TEST_GITHUB_FAULT_KEY_CONFIRM_STEP:-}" python3 -c '
+import json, os, sys
+
+fault_step = os.environ.get("MEGA_FAULT_STEP", "")
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=key_201_confirm guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+manifest_path = env.get("manifest_path")
+cand = env.get("candidate")
+if not isinstance(manifest_path, str) or not os.path.isfile(manifest_path):
+    fail("manifest_missing")
+
+# AC-1: Only OX-169 typed Key201Candidate is accepted.
+if (
+    not isinstance(cand, dict)
+    or cand.get("kind") != "Key201Candidate"
+    or cand.get("source") != "permitted_key_post_201"
+):
+    fail("missing_ox169_candidate")
+
+c_permit_id = cand.get("permit_id")
+c_uuid = cand.get("run_uuid")
+c_repo_id = cand.get("repo_id")
+c_key_id = cand.get("key_id")
+if (
+    not isinstance(c_permit_id, str) or not c_permit_id
+    or not isinstance(c_uuid, str) or not c_uuid
+    or type(c_repo_id) is not int or c_repo_id <= 0
+    or type(c_key_id) is not int or c_key_id <= 0
+):
+    fail("incomplete_ox169_candidate")
+
+try:
+    with open(manifest_path, "r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+except Exception:
+    fail("corrupt_manifest")
+
+if not isinstance(manifest, dict):
+    fail("corrupt_manifest")
+
+# AC-1: Candidate must bind strictly to this manifest run_uuid & repo_id.
+if manifest.get("run_uuid") != c_uuid or manifest.get("repo_id") != c_repo_id:
+    fail("candidate_manifest_identity_mismatch")
+
+cur_state = manifest.get("key_id_state")
+cur_rec = manifest.get("key_state_record")
+
+# AC-5: Reject conflicting key ID replay against an already-confirmed key record.
+if cur_state == "confirmed_201":
+    if (
+        manifest.get("key_id") != c_key_id
+        or not isinstance(cur_rec, dict)
+        or cur_rec.get("permit_id") != c_permit_id
+    ):
+        fail("conflicting_key_confirmation_rejected")
+    print(json.dumps({
+        "kind": "DeployKeyConfirmed201Commit",
+        "status": "already_confirmed_idempotent",
+        "manifest_path": os.path.abspath(manifest_path),
+        "key_id": c_key_id,
+        "runner_delete_allowed": False,
+    }))
+    sys.exit(0)
+
+# Must transition strictly from OX-160 unknown_after_request with matching permit_id.
+if (
+    cur_state != "unknown_after_request"
+    or not isinstance(cur_rec, dict)
+    or cur_rec.get("state") != "unknown_after_request"
+    or cur_rec.get("permit_id") != c_permit_id
+):
+    fail("manifest_not_in_matching_unknown_state")
+
+# AC-2: Persist confirmed_201 and key_id atomically in the same manifest version.
+updated = dict(manifest)
+updated["key_id_state"] = "confirmed_201"
+updated["key_id"] = c_key_id
+updated["key_state_record"] = {
+    "kind": "DeployKeyConfirmed201State",
+    "state": "confirmed_201",
+    "run_uuid": c_uuid,
+    "repo_id": c_repo_id,
+    "permit_id": c_permit_id,
+    "key_id": c_key_id,
+    "runner_delete_allowed": False,
+}
+
+run_dir = os.path.dirname(os.path.abspath(manifest_path))
+tmp_path = os.path.join(run_dir, f".manifest.json.keyconfirm.{os.getpid()}")
+payload_bytes = (json.dumps(updated, sort_keys=True) + "\n").encode("utf-8")
+
+# AC-3 & AC-4: Atomic 0600 temp write + fsync + replace + dir fsync.
+old_umask = os.umask(0o077)
+try:
+    if fault_step == "temp_write":
+        fail("temp_write_failed")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, payload_bytes)
+        if fault_step == "temp_file_fsync":
+            fail("temp_file_fsync_failed")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+    if fault_step == "atomic_rename":
+        fail("atomic_rename_failed")
+    if fault_step == "run_dir_fsync":
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        fail("run_dir_fsync_failed")
+
+    os.replace(tmp_path, manifest_path)
+    fsync_dir(run_dir)
+finally:
+    os.umask(old_umask)
+
+print(json.dumps({
+    "kind": "DeployKeyConfirmed201Commit",
+    "status": "committed",
+    "manifest_path": os.path.abspath(manifest_path),
+    "key_id": c_key_id,
+    "runner_delete_allowed": False,
+}))
+'
+}
+
+# OX-166 AC-1..AC-7: Conservative classifier for complete non-201 HTTP responses
+# (401, 403, 422, 404, 5xx, etc.) from an OX-160 permitted deploy-key POST.
+# Keeps persisted manifest strictly in `unknown_after_request`, emits zero
+# automatic key DELETE permit, never claims key absence, and hands off to
+# OX-155 manual verification.
+classify_key_non201_response_from_stdin() {
+    python3 -c '
+import json, os, sys
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=key_non201_classify guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+manifest_path = env.get("manifest_path")
+permit = env.get("permit")
+if not isinstance(manifest_path, str) or not os.path.isfile(manifest_path):
+    fail("manifest_missing")
+
+# AC-1: Only consumes a non-201 response from this run OX-160 permitted POST.
+if (
+    not isinstance(permit, dict)
+    or permit.get("kind") != "KeyPostWriteAheadPermit"
+    or permit.get("cas_won") is not True
+    or permit.get("key_post_permitted") is not True
+):
+    fail("missing_ox160_permit")
+
+if env.get("response_source") != "permitted_key_post":
+    fail("non_permitted_post_source")
+
+status = env.get("http_status")
+if type(status) is not int or status < 100 or status > 599 or status == 201:
+    fail("expected_non_201_http_status")
+
+try:
+    with open(manifest_path, "r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+except Exception:
+    fail("corrupt_manifest")
+
+p_uuid = permit.get("run_uuid")
+p_repo_id = permit.get("repo_id")
+p_permit_id = permit.get("permit_id")
+rec = manifest.get("key_state_record")
+if (
+    manifest.get("run_uuid") != p_uuid
+    or manifest.get("repo_id") != p_repo_id
+    or manifest.get("key_id_state") != "unknown_after_request"
+    or not isinstance(rec, dict)
+    or rec.get("permit_id") != p_permit_id
+):
+    fail("manifest_permit_mismatch")
+
+# AC-2..AC-7: Conservatively keep unknown_after_request; never claim absence or permit auto DELETE.
+print(json.dumps({
+    "kind": "DeployKeyNon201Outcome",
+    "http_status": status,
+    "key_state": "unknown_after_request",
+    "auto_key_delete_permitted": False,
+    "key_absent_proven": False,
+    "live_pass_allowed": False,
+    "handoff_to": "OX-155_manual_verification",
+    "run_uuid": p_uuid,
+    "repo_id": p_repo_id,
+}))
+'
+}
+
+# OX-170 AC-1..AC-7: Conservative seal for ambiguous deploy-key POST outcomes
+# (post_timeout, response_lost, confirm_persist_failed, get_self_reported_id).
+# Keeps manifest strictly in `unknown_after_request`, refuses GET-based
+# promotion, prohibits automatic POST retry / key DELETE, never claims key
+# absence, and hands off to OX-155 manual compensation.
+seal_key_ambiguous_result_from_stdin() {
+    python3 -c '
+import json, os, sys
+
+ALLOWED_AMBIGUITY = {
+    "post_timeout",
+    "response_lost",
+    "confirm_persist_failed",
+    "get_self_reported_id",
+}
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=key_ambiguous_seal guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+manifest_path = env.get("manifest_path")
+permit = env.get("permit")
+amb_kind = env.get("ambiguity_kind")
+if not isinstance(manifest_path, str) or not os.path.isfile(manifest_path):
+    fail("manifest_missing")
+if amb_kind not in ALLOWED_AMBIGUITY:
+    fail("invalid_ambiguity_kind")
+if (
+    not isinstance(permit, dict)
+    or permit.get("kind") != "KeyPostWriteAheadPermit"
+    or permit.get("cas_won") is not True
+    or permit.get("key_post_permitted") is not True
+):
+    fail("missing_ox160_permit")
+
+try:
+    with open(manifest_path, "r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+except Exception:
+    fail("corrupt_manifest")
+
+p_uuid = permit.get("run_uuid")
+p_repo_id = permit.get("repo_id")
+p_permit_id = permit.get("permit_id")
+rec = manifest.get("key_state_record")
+if (
+    manifest.get("run_uuid") != p_uuid
+    or manifest.get("repo_id") != p_repo_id
+    or manifest.get("key_id_state") != "unknown_after_request"
+    or manifest.get("key_id") is not None
+    or not isinstance(rec, dict)
+    or rec.get("permit_id") != p_permit_id
+):
+    fail("manifest_not_unknown_after_request")
+
+# AC-1..AC-7: Never promote via GET, never retry POST, never allow auto DELETE, never claim absence.
+print(json.dumps({
+    "kind": "DeployKeyAmbiguousOutcome",
+    "ambiguity_kind": amb_kind,
+    "key_state": "unknown_after_request",
+    "promoted_by_get": False,
+    "retry_post_permitted": False,
+    "auto_key_delete_permitted": False,
+    "key_absent_proven": False,
+    "handoff_to": "OX-155_manual_verification",
+    "run_uuid": p_uuid,
+    "repo_id": p_repo_id,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -216,11 +2381,20 @@ EOF
 
 main() {
     local mode="--live"
+    local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity)
+            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result)
                 mode="$1"
                 shift
+                ;;
+            --run-uuid)
+                if [[ $# -lt 2 ]]; then
+                    emit_guard "args" "missing_run_uuid_value" "missing value for --run-uuid"
+                    exit 64
+                fi
+                arg_run_uuid="$2"
+                shift 2
                 ;;
             -h|--help)
                 usage
@@ -233,11 +2407,94 @@ main() {
         esac
     done
 
+    # Pure offline guard & local cleanup modes require zero remote network I/O.
+    if [[ "$mode" == "--guard-repo-identity-core" ]]; then
+        guard_repo_identity_core_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--guard-repo-identity-proof" ]]; then
+        guard_repo_identity_proof_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--guard-repo-get-payload" ]]; then
+        guard_repo_get_payload_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--guard-manual-cleanup-target" ]]; then
+        guard_manual_cleanup_target_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--guard-official-host-pin" ]]; then
+        guard_official_ssh_host_pin_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--cleanup-local-private-key" ]]; then
+        cleanup_local_private_key_for_run "$arg_run_uuid"
+        exit 0
+    fi
+    if [[ "$mode" == "--cleanup-local-vault-secret" ]]; then
+        cleanup_local_vault_secret_for_run "$arg_run_uuid"
+        exit 0
+    fi
+    if [[ "$mode" == "--held-open-failure-handoff" ]]; then
+        guard_held_open_failure_handoff_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--build-precreate-manifest-draft" ]]; then
+        build_precreate_manifest_identity_draft_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--build-precreate-manifest-safe-dto" ]]; then
+        build_precreate_manifest_safe_dto_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--persist-precreate-manifest-gate" ]]; then
+        persist_precreate_manifest_gate_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--commit-create-201-manifest" ]]; then
+        commit_create_201_repo_manifest_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--admit-confirmed-repo-target" ]]; then
+        admit_confirmed_repo_cleanup_target_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--init-key-not-attempted-manifest" ]]; then
+        init_key_not_attempted_manifest_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--acquire-key-post-write-ahead-permit" ]]; then
+        acquire_key_post_write_ahead_permit_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--validate-key-201-candidate" ]]; then
+        validate_key_201_candidate_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--commit-key-201-confirmation" ]]; then
+        commit_key_201_confirmation_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--classify-key-non201-response" ]]; then
+        classify_key_non201_response_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--seal-key-ambiguous-result" ]]; then
+        seal_key_ambiguous_result_from_stdin
+        exit 0
+    fi
+
     # OX-21 AC-1: Fail closed before any REST or SSH request if opt-in is missing.
     require_live_opt_in
 
     # OX-119 AC-1..AC-2: Verify test-side PAT presence before any REST or SSH call.
     require_live_pat_present
+
+    if [[ "$mode" == "--register-deploy-key-adapter" ]]; then
+        register_deploy_key_adapter_from_stdin
+        exit 0
+    fi
 
     # OX-149 AC-1..AC-3: Validate namespace syntax before any REST or SSH call.
     require_valid_namespace_syntax
@@ -270,6 +2527,33 @@ main() {
     if [[ "$mode" == "--probe-personal-identity" ]]; then
         probe_personal_identity "$VALIDATED_NAMESPACE_KIND"
         printf 'probed_login=%s\n' "$PROBED_PAT_LOGIN"
+        exit 0
+    fi
+
+    if [[ "$mode" == "--verify-personal-owner" ]]; then
+        probe_personal_identity "$VALIDATED_NAMESPACE_KIND"
+        verify_personal_owner_match "$VALIDATED_NAMESPACE_KIND" "$VALIDATED_NAMESPACE" "$PROBED_PAT_LOGIN"
+        printf 'canonical_expected_owner=%s\n' "$EXPECTED_OWNER"
+        exit 0
+    fi
+
+    if [[ "$mode" == "--create-repo-adapter" ]]; then
+        probe_personal_identity "$VALIDATED_NAMESPACE_KIND"
+        verify_personal_owner_match "$VALIDATED_NAMESPACE_KIND" "$VALIDATED_NAMESPACE" "$PROBED_PAT_LOGIN"
+        create_private_empty_repo "$VALIDATED_CREATE_PATH" "$EXPECTED_REPO_NAME"
+        MEGA_RAW_201_JSON="$CREATED_REPO_RAW_JSON" python3 -c 'import json, os, sys
+raw = os.environ["MEGA_RAW_201_JSON"]
+try:
+    parsed = json.loads(raw)
+except Exception:
+    parsed = raw
+print(json.dumps({
+    "http_status": int(sys.argv[1]),
+    "run_uuid": sys.argv[2],
+    "expected_owner": sys.argv[3],
+    "expected_repo_name": sys.argv[4],
+    "raw_payload": parsed,
+}))' "$CREATED_REPO_HTTP_STATUS" "$RUN_UUID" "$EXPECTED_OWNER" "$EXPECTED_REPO_NAME"
         exit 0
     fi
 
