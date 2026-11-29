@@ -1470,6 +1470,56 @@ without a human.
 
 **裁决结论（GO）：** 上述本地契约与外部交接边界清晰可表达，无需新增 target、webhook 或回执 wire，放行 `OX-109`。
 
+## 出站同步状态事件契约（`ADR-OX-04`）
+
+### 1. Wire 名称、四类结果、白名单与 Golden（`OX-50`，决策：**GO**）
+
+GitHub 出站同步状态变更复用既有 `storage_events` version-1 envelope（`schema_version: 1`、`source: "git"`、`scope: { tenant_id: null, repo_path: "<canonical path>", oci_repository: null }`），冻结**唯一**事件类型名称 `github_sync.state_changed`：
+
+- **`data.transition` 闭合枚举（仅四态）：**
+  1. `pushed` — 普通 worker 或具名 operator `force` 成功提交 cursor CAS 推进 `last_pushed`。
+  2. `parked` — 远端第三 OID 分歧或受控 park CAS 提交。
+  3. `aborted` — worker 发送前 policy abort 或 operator `abort` 提交 park CAS。
+  4. `self_completed` — Q4 远端已接受 `in_flight.new_oid` 经零重发自完成 CAS 提交。
+- **`data` 封闭字段白名单（绝不携带私钥、token、带凭证 URL、原始 stderr 或 pack 字节）：**
+  - `binding_id`: `string`（配置 binding ID）
+  - `path`: `string`（canonical monorepo path，与 `scope.repo_path` 一致）
+  - `outbox_row_id`: `integer | null`（可选关联 outbox 行 ID；poll-only / operator 命令无 outbox 时为 `null`）
+  - `transition`: `"pushed" | "parked" | "aborted" | "self_completed"`
+  - `reason`: `string | null`（脱敏受控标签，无原因时为 `null`）
+  - `old_oid`: `string | null`（旧 `last_pushed` / `remote_old` 40-hex OID）
+  - `new_oid`: `string | null`（目标/新 `last_pushed` / `in_flight.new_oid` 40-hex OID）
+  - `observed_remote_oid`: `string | null`（观察到的远端 `refs/heads/main` 40-hex OID）
+  - `occurred_at`: `integer`（Unix 秒级时间戳，与外层 envelope `occurred_at` 一致）
+- **Golden JSON（`github_sync.state_changed` version-1 envelope）：**
+  ```json
+  {
+    "schema_version": 1,
+    "event_id": "0195a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+    "event_type": "github_sync.state_changed",
+    "occurred_at": 1764400000,
+    "source": "git",
+    "scope": {
+      "tenant_id": null,
+      "repo_path": "/project/core",
+      "oci_repository": null
+    },
+    "data": {
+      "binding_id": "core",
+      "path": "/project/core",
+      "outbox_row_id": 42,
+      "transition": "pushed",
+      "reason": null,
+      "old_oid": "1111111111111111111111111111111111111111",
+      "new_oid": "2222222222222222222222222222222222222222",
+      "observed_remote_oid": "2222222222222222222222222222222222222222",
+      "occurred_at": 1764400000
+    }
+  }
+  ```
+
+**裁决结论（GO）：** 既有 `storage_events` version-1 envelope 与 `EventScope::Git` 完全承载 `github_sync.state_changed` wire 与 golden，放行 `OX-84`。
+
 ## 模板漂移（GAP-07）
 
 **Closed 2026-09-20.** `docs/plan/plan-template.md` GC-12 / ER-01 /
