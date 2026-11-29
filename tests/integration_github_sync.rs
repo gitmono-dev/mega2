@@ -15346,3 +15346,188 @@ async fn live_confirmed_repo_crash_admission() {
     assert_eq!(target["repo_id"], 226099);
     assert_eq!(target["repo_node_id"], "R_kgDOOX226OK");
 }
+
+/// `OX-168` VER-1 (AC-1..AC-6):
+/// - Initializes durable `not_attempted` deploy-key state ONLY on a persisted
+///   `OX-144`/`OX-226` `confirmed_201` repo manifest, recording `run_uuid` and
+///   confirmed `repo_id`.
+/// - Atomic durability failures (`temp_write`, `temp_file_fsync`, `atomic_rename`,
+///   `run_dir_fsync`) leave restart state unreadable as `not_attempted`.
+/// - Clean commit is readable after restart, forbids rolling back non-initial
+///   states (`unknown_after_request`, `confirmed_201`) to `not_attempted`, and
+///   sends zero key POST requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_key_not_attempted_manifest() {
+    use std::io::Write;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_root = tempfile::TempDir::new().expect("run root tempdir");
+
+    // Loopback listener verifying zero key POST requests are ever emitted.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let api_addr = listener.local_addr().expect("addr");
+    let hit_count = Arc::new(AtomicUsize::new(0));
+    let hit_srv = Arc::clone(&hit_count);
+    let srv = tokio::spawn(async move {
+        while let Ok((_sock, _)) = listener.accept().await {
+            hit_srv.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let run_mode =
+        |mode: &str, input: serde_json::Value, fault: Option<&str>| -> (bool, String, String) {
+            let mut cmd = std::process::Command::new(&script);
+            cmd.arg(mode)
+                .env("MEGA_TEST_GITHUB_RUN_ROOT", run_root.path())
+                .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{api_addr}"))
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            if let Some(f) = fault {
+                cmd.env("MEGA_TEST_GITHUB_FAULT_KEY_STEP", f);
+            }
+            let mut child = cmd.spawn().expect("spawn mode");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(input.to_string().as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().expect("wait mode");
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+
+    let seed_manifest = |uuid: &str, confirm_repo: bool| -> String {
+        let repo_name = format!("mega2-gs-live-{uuid}");
+        let (ok, out, err) = run_mode(
+            "--persist-precreate-manifest-gate",
+            serde_json::json!({
+                "kind": "PrecreateManifestSafeDto",
+                "run_uuid": uuid,
+                "reusable": false,
+                "namespace_kind": "personal",
+                "canonical_owner": "Alice-Dev",
+                "repo_name": repo_name,
+                "created_at": "2026-11-30T05:29:00Z",
+                "deploy_key_public_fingerprint": "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
+                "repo_id_state": "unconfirmed",
+                "repo_id": null,
+                "repo_node_id": null,
+                "key_id_state": "unconfirmed",
+                "key_id": null,
+                "remote_delete_allowed": false,
+            }),
+            None,
+        );
+        assert!(ok, "seed failed: {err}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        let mpath = v["manifest_path"].as_str().unwrap().to_owned();
+        if confirm_repo {
+            let (ok_c, _oc, ec) = run_mode(
+                "--commit-create-201-manifest",
+                serde_json::json!({
+                    "manifest_path": mpath,
+                    "proof": {
+                        "kind": "RepoIdentityProof",
+                        "source": "create_201",
+                        "run_uuid": uuid,
+                        "repo_id": 168001,
+                        "node_id": "R_kgDOOX168",
+                        "owner": "Alice-Dev",
+                        "repo_name": repo_name,
+                        "full_name": format!("Alice-Dev/{repo_name}"),
+                    },
+                }),
+                None,
+            );
+            assert!(ok_c, "confirm repo failed: {ec}");
+        }
+        mpath
+    };
+
+    // AC-1: Unconfirmed repo manifest cannot initialize key state.
+    let unconf_uuid = "16800001-1111-4222-8333-444444444444";
+    let unconf_path = seed_manifest(unconf_uuid, false);
+    let (ok_u, out_u, err_u) = run_mode(
+        "--init-key-not-attempted-manifest",
+        serde_json::json!({ "manifest_path": unconf_path }),
+        None,
+    );
+    assert!(!ok_u);
+    assert_eq!(out_u.trim(), "null");
+    assert!(err_u.contains("guard_reason=repo_not_confirmed_201"));
+
+    // AC-4: Atomic commit faults leave manifest unreadable as not_attempted on restart.
+    let fault_uuid = "16800002-1111-4222-8333-444444444444";
+    let fault_path = seed_manifest(fault_uuid, true);
+    for fault in [
+        "temp_write",
+        "temp_file_fsync",
+        "atomic_rename",
+        "run_dir_fsync",
+    ] {
+        let (ok_f, _of, _ef) = run_mode(
+            "--init-key-not-attempted-manifest",
+            serde_json::json!({ "manifest_path": fault_path }),
+            Some(fault),
+        );
+        assert!(!ok_f, "fault {fault} must fail");
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&fault_path).unwrap()).unwrap();
+        assert_eq!(on_disk["key_id_state"], "unconfirmed");
+        assert!(on_disk.get("key_state_record").is_none());
+    }
+
+    // AC-1, AC-2, AC-3, AC-5: Clean commit records run_uuid & confirmed repo_id durably.
+    let ok_uuid = "16800003-1111-4222-8333-444444444444";
+    let ok_path = seed_manifest(ok_uuid, true);
+    let (ok_init, out_init, err_init) = run_mode(
+        "--init-key-not-attempted-manifest",
+        serde_json::json!({ "manifest_path": ok_path }),
+        None,
+    );
+    assert!(ok_init, "stderr={err_init}");
+    let res: serde_json::Value = serde_json::from_str(&out_init).expect("init json");
+    assert_eq!(res["status"], "committed");
+    assert_eq!(res["key_post_sent"], 0);
+    assert_eq!(res["key_state_record"]["state"], "not_attempted");
+    assert_eq!(res["key_state_record"]["run_uuid"], ok_uuid);
+    assert_eq!(res["key_state_record"]["repo_id"], 168001);
+
+    // Restart read confirms persisted not_attempted record.
+    let persisted: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&ok_path).unwrap()).unwrap();
+    assert_eq!(persisted["key_id_state"], "not_attempted");
+    assert_eq!(persisted["key_state_record"]["run_uuid"], ok_uuid);
+    assert_eq!(persisted["key_state_record"]["repo_id"], 168001);
+
+    // AC-6: Non-initial key states (`unknown_after_request` and `confirmed_201`) cannot roll back.
+    for non_initial in ["unknown_after_request", "confirmed_201"] {
+        let mut mutated = persisted.clone();
+        mutated["key_id_state"] = serde_json::json!(non_initial);
+        std::fs::write(&ok_path, mutated.to_string()).unwrap();
+        let (ok_rb, out_rb, err_rb) = run_mode(
+            "--init-key-not-attempted-manifest",
+            serde_json::json!({ "manifest_path": ok_path }),
+            None,
+        );
+        assert!(!ok_rb, "state {non_initial} must never roll back");
+        assert_eq!(out_rb.trim(), "null");
+        assert!(err_rb.contains("guard_reason=key_state_rollback_forbidden"));
+        let after: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&ok_path).unwrap()).unwrap();
+        assert_eq!(after["key_id_state"], non_initial);
+    }
+
+    assert_eq!(
+        hit_count.load(Ordering::SeqCst),
+        0,
+        "zero key POSTs allowed"
+    );
+    srv.abort();
+}

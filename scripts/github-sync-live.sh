@@ -1667,6 +1667,138 @@ print(json.dumps({
 '
 }
 
+# OX-168 AC-1..AC-6: Initialize durable `not_attempted` deploy-key state in a
+# persisted OX-144/OX-226 confirmed_201 repo manifest. Records run_uuid and
+# confirmed repo_id atomically (0600 temp + fsync + replace + dir fsync),
+# rejects unconfirmed repos and forbids rolling back any non-initial key state
+# (unknown_after_request / confirmed_201) to not_attempted. Zero key POSTs.
+init_key_not_attempted_manifest_from_stdin() {
+    MEGA_FAULT_STEP="${MEGA_TEST_GITHUB_FAULT_KEY_STEP:-}" python3 -c '
+import json, os, re, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+fault_step = os.environ.get("MEGA_FAULT_STEP", "")
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=key_not_attempted_init guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+manifest_path = env.get("manifest_path")
+if not isinstance(manifest_path, str) or not os.path.isfile(manifest_path):
+    fail("manifest_missing")
+
+try:
+    with open(manifest_path, "r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+except Exception:
+    fail("corrupt_manifest")
+
+if not isinstance(manifest, dict):
+    fail("corrupt_manifest")
+
+# AC-1: Only a persisted confirmed_201 repo manifest may initialize key state.
+run_uuid = manifest.get("run_uuid")
+repo_id = manifest.get("repo_id")
+repo_node_id = manifest.get("repo_node_id")
+if (
+    manifest.get("repo_id_state") != "confirmed_201"
+    or type(repo_id) is not int or repo_id <= 0
+    or not isinstance(repo_node_id, str) or not repo_node_id.strip()
+    or not isinstance(run_uuid, str) or not UUID_RE.match(run_uuid)
+):
+    fail("repo_not_confirmed_201")
+
+# AC-6: Never roll back unknown_after_request / confirmed_201 / any non-initial state.
+cur_key_state = manifest.get("key_id_state")
+if cur_key_state in ("unknown_after_request", "confirmed_201"):
+    fail("key_state_rollback_forbidden")
+if cur_key_state == "not_attempted":
+    rec = manifest.get("key_state_record")
+    if isinstance(rec, dict) and rec.get("run_uuid") == run_uuid and rec.get("repo_id") == repo_id:
+        print(json.dumps({
+            "kind": "DeployKeyNotAttemptedCommit",
+            "status": "already_not_attempted",
+            "manifest_path": os.path.abspath(manifest_path),
+            "key_state_record": rec,
+            "key_post_sent": 0,
+        }))
+        sys.exit(0)
+    fail("key_state_rollback_forbidden")
+if cur_key_state != "unconfirmed":
+    fail("key_state_rollback_forbidden")
+
+# AC-2 & AC-3: Record run_uuid and confirmed repo_id in typed not_attempted record.
+record = {
+    "kind": "DeployKeyNotAttemptedState",
+    "state": "not_attempted",
+    "run_uuid": run_uuid,
+    "repo_id": repo_id,
+    "key_post_permitted": False,
+}
+updated = dict(manifest)
+updated["key_id_state"] = "not_attempted"
+updated["key_id"] = None
+updated["key_state_record"] = record
+
+run_dir = os.path.dirname(os.path.abspath(manifest_path))
+tmp_path = os.path.join(run_dir, f".manifest.json.keyinit.{os.getpid()}")
+payload_bytes = (json.dumps(updated, sort_keys=True) + "\n").encode("utf-8")
+
+# AC-4 & AC-5: Atomic durable write (0600 temp + fsync + replace + dir fsync).
+old_umask = os.umask(0o077)
+try:
+    if fault_step == "temp_write":
+        fail("temp_write_failed")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, payload_bytes)
+        if fault_step == "temp_file_fsync":
+            fail("temp_file_fsync_failed")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+    if fault_step == "atomic_rename":
+        fail("atomic_rename_failed")
+    if fault_step == "run_dir_fsync":
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        fail("run_dir_fsync_failed")
+
+    os.replace(tmp_path, manifest_path)
+    fsync_dir(run_dir)
+finally:
+    os.umask(old_umask)
+
+print(json.dumps({
+    "kind": "DeployKeyNotAttemptedCommit",
+    "status": "committed",
+    "manifest_path": os.path.abspath(manifest_path),
+    "key_state_record": record,
+    "key_post_sent": 0,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -1680,7 +1812,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target)
+            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest)
                 mode="$1"
                 shift
                 ;;
@@ -1754,6 +1886,10 @@ main() {
     fi
     if [[ "$mode" == "--admit-confirmed-repo-target" ]]; then
         admit_confirmed_repo_cleanup_target_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--init-key-not-attempted-manifest" ]]; then
+        init_key_not_attempted_manifest_from_stdin
         exit 0
     fi
 
