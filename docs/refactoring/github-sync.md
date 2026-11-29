@@ -1576,6 +1576,17 @@ GitHub 出站同步状态变更复用既有 `storage_events` version-1 envelope�
 
 **裁决结论（GO）：** 既有事务外非原子 `try_emit` 边界满足本计划通知语义，放行 `OX-105`。
 
+### 7. Bounded Transport Drop 与外部 AI 不可推断边界（`OX-105`，决策：**GO**）
+
+`github_sync.state_changed` 严格复用既有 `storage_events` bounded transport 语义，不引入新的可靠投递队列或重试机制：
+
+1. **单次 POST 无后台重试：** 沿用 `StorageEventEmitter::try_emit` 的单次 HTTPS HMAC POST 语义，不新增后台重试队列或退避循环。
+2. **三类可观测 Drop Disposition：** `disabled`（`storage_events` 未启用）、`filter`（目标未订阅该事件或路径过滤不匹配）与 `capacity`（有界并发/队列满）分别沿用既有可观测 drop disposition 与计数，不静默吞错。
+3. **Drop 与 Git 同步结果隔离：** 任意 drop 或投递失败绝不回滚或改写已经提交的 Git 同步 cursor/outbox 事务结果或 operator HTTP 响应。
+4. **外部 AI 不可推断边界：** 本事件仅为 best-effort 通知，**不是**外部 AI operator 接收、理解或执行恢复动作的可靠回执；本移交（`DEFER-OX-03` / `DEP-OX-06` `PT-16`）不要求必达回执，权威状态始终以 Q7 `GET /status` 为准。
+
+**裁决结论（GO）：** 既有 bounded `try_emit` 与 drop disposition 完全满足本计划非必达通知边界，放行 `OX-51`。
+
 ## 模板漂移（GAP-07）
 
 **Closed 2026-09-20.** `docs/plan/plan-template.md` GC-12 / ER-01 /
