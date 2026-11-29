@@ -1085,6 +1085,94 @@ impl GithubSyncCursorStorage {
         cursor_from_row(&row)
     }
 
+    /// Single-transaction generation CAS converging a confirmed `OX-106`
+    /// `ForceReportOutcome::Success` onto a parked cursor (`OX-102` AC-1).
+    ///
+    /// Preconditions:
+    /// - `new_local_oid` is non-empty and non-zero.
+    /// - Target row exists, is currently `state = 'parked'`, and matches
+    ///   `expected_generation`.
+    ///
+    /// On success:
+    /// - Advances `last_pushed = new_local_oid`.
+    /// - Clears `in_flight_new_oid`, `in_flight_remote_old`, `in_flight_outbox_row_id`.
+    /// - Unparks (`state = 'idle'`, `park_reason = NULL`) and increments `generation`.
+    /// - Marks any matching durable `github_sync_intent` for
+    ///   `(binding_id, remote, new_local_oid, expected_remote_tip)` as `completed`
+    ///   while preserving its original `remote_old` (Q5).
+    ///
+    /// On any precondition mismatch: returns `PreconditionMismatch` with zero mutation.
+    pub async fn complete_force_push_cas(
+        &self,
+        binding_id: &str,
+        expected_generation: i64,
+        expected_remote_tip: &str,
+        new_local_oid: &str,
+    ) -> Result<github_sync_cursor::Model, CursorStorageError> {
+        if new_local_oid.is_empty() || is_all_zero_oid(new_local_oid) {
+            return Err(CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.to_owned(),
+                reason: "force success CAS requires a non-zero new_local_oid".to_owned(),
+            });
+        }
+
+        let txn = self.get_connection().begin().await?;
+        let Some(row) = txn
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                format!(
+                    "UPDATE github_sync_cursor \
+                     SET last_pushed = $3, \
+                         in_flight_new_oid = NULL, \
+                         in_flight_remote_old = NULL, \
+                         in_flight_outbox_row_id = NULL, \
+                         state = 'idle', \
+                         park_reason = NULL, \
+                         generation = generation + 1, \
+                         updated_at = now() \
+                     WHERE binding_id = $1 \
+                       AND generation = $2 \
+                       AND state = 'parked' \
+                     RETURNING {CURSOR_COLUMNS}"
+                ),
+                [
+                    binding_id.into(),
+                    expected_generation.into(),
+                    new_local_oid.into(),
+                ],
+            ))
+            .await?
+        else {
+            txn.rollback().await?;
+            return Err(CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.to_owned(),
+                reason: format!(
+                    "force success CAS affected 0 rows for expected parked generation {expected_generation}"
+                ),
+            });
+        };
+
+        let updated = cursor_from_row(&row)?;
+        txn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE github_sync_intent \
+             SET status = 'completed', completed_at = COALESCE(completed_at, now()) \
+             WHERE binding_id = $1 \
+               AND remote = $2 \
+               AND local_oid = $3 \
+               AND remote_old = $4",
+            [
+                updated.binding_id.clone().into(),
+                updated.remote.clone().into(),
+                new_local_oid.into(),
+                expected_remote_tip.into(),
+            ],
+        ))
+        .await?;
+        txn.commit().await?;
+        Ok(updated)
+    }
+
     /// Read-only verification that `binding_id` is still `parked` at
     /// `expected_generation` (`OX-45` AC-1/AC-2). Never mutates the cursor row.
     pub async fn verify_parked_generation(

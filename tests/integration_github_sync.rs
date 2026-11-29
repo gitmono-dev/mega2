@@ -4385,3 +4385,264 @@ async fn operator_cursor_reset_requires_matching_tips() {
     drop_worker_db(&db_name).await;
     mega2_core::github_sync::clear_held();
 }
+
+/// `OX-102` VER-1 (AC-1):
+/// A confirmed `OX-106` `ForceReportOutcome::Success` (fake report `unpack ok` +
+/// `ok refs/heads/main` + exit 0) converges via generation CAS: advances
+/// `last_pushed`, clears `in_flight_*`, unparks to `idle`, increments `generation`,
+/// and marks matching Q5 intent completed while preserving `remote_old`.
+/// Stale generation returns `CasConflict` with zero mutation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn force_report_success_cas() {
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            ForceConvergenceInput, ForceConvergenceOutcome, ForceReportOutcome,
+            GithubSyncCursorStorage, b3_it::StorageConnector, classify_force_report_bytes,
+            converge_force_report_outcome,
+        },
+    };
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    let _hold = IT_HOLD.lock().await;
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let binding = GithubSyncBinding {
+        id: "bind-ox102-ok".to_owned(),
+        path: "/project/ox102-ok".to_owned(),
+        remote: "acme/ox102-ok".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        bindings: vec![binding],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+    let mono = storage.mono_storage();
+    let conn = mono.base.get_connection();
+
+    let oid_old = "1".repeat(40);
+    let oid_remote_third = "2".repeat(40);
+    let oid_local_new = "3".repeat(40);
+
+    // Seed parked cursor with lingering in-flight intent and a Q5 force compensation intent row.
+    conn.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "INSERT INTO github_sync_cursor \
+             (binding_id, path, remote, last_pushed, generation, state, park_reason, in_flight_new_oid, in_flight_remote_old) \
+         VALUES ('bind-ox102-ok', '/project/ox102-ok', 'acme/ox102-ok', $1, 5, 'parked', 'remote_diverged', $3, $2)",
+        [
+            oid_old.clone().into(),
+            oid_remote_third.clone().into(),
+            oid_local_new.clone().into(),
+        ],
+    ))
+    .await
+    .unwrap();
+    conn.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "INSERT INTO github_sync_intent \
+             (binding_id, remote, local_oid, remote_old, status) \
+         VALUES ('bind-ox102-ok', 'acme/ox102-ok', $1, $2, 'in_flight')",
+        [
+            oid_local_new.clone().into(),
+            oid_remote_third.clone().into(),
+        ],
+    ))
+    .await
+    .unwrap();
+
+    // Build fake GS-15 success report (`unpack ok` + `ok refs/heads/main` + flush + exit 0).
+    let mut fake_ok = Vec::new();
+    fake_ok.extend_from_slice(&pkt_line("unpack ok\n"));
+    fake_ok.extend_from_slice(&pkt_line("ok refs/heads/main\n"));
+    fake_ok.extend_from_slice(b"0000");
+    let outcome = classify_force_report_bytes(&fake_ok, false, Some(0), false);
+    assert_eq!(outcome, ForceReportOutcome::Success);
+
+    // Stale generation (4 != 5) -> `CasConflict`, zero mutation.
+    let stale_input = ForceConvergenceInput {
+        binding_id: "bind-ox102-ok".to_owned(),
+        expected_generation: 4,
+        expected_remote_tip: oid_remote_third.clone(),
+        expected_local_oid: oid_local_new.clone(),
+    };
+    let stale_res = converge_force_report_outcome(&cursor_storage, &stale_input, outcome)
+        .await
+        .expect("converge call");
+    assert!(matches!(
+        stale_res,
+        ForceConvergenceOutcome::CasConflict { .. }
+    ));
+    let cur_mid = cursor_storage
+        .get_cursor("bind-ox102-ok")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cur_mid.state, "parked");
+    assert_eq!(cur_mid.generation, 5);
+    assert_eq!(cur_mid.last_pushed.as_deref(), Some(oid_old.as_str()));
+
+    // Matching generation (5) -> `Converged`: advances `last_pushed`, clears `in_flight`, unparks.
+    let valid_input = ForceConvergenceInput {
+        binding_id: "bind-ox102-ok".to_owned(),
+        expected_generation: 5,
+        expected_remote_tip: oid_remote_third.clone(),
+        expected_local_oid: oid_local_new.clone(),
+    };
+    let ok_res = converge_force_report_outcome(&cursor_storage, &valid_input, outcome)
+        .await
+        .expect("converge ok");
+    let ForceConvergenceOutcome::Converged { cursor } = ok_res else {
+        panic!("expected Converged, got {ok_res:?}");
+    };
+    assert_eq!(cursor.state, "idle");
+    assert_eq!(cursor.park_reason, None);
+    assert_eq!(cursor.last_pushed.as_deref(), Some(oid_local_new.as_str()));
+    assert_eq!(cursor.in_flight_new_oid, None);
+    assert_eq!(cursor.in_flight_remote_old, None);
+    assert_eq!(cursor.in_flight_outbox_row_id, None);
+    assert_eq!(cursor.generation, 6);
+
+    // Verify durable Q5 intent row transitioned to `completed` with original `remote_old` intact.
+    let intent_row = conn
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT status, remote_old FROM github_sync_intent \
+             WHERE binding_id = 'bind-ox102-ok' AND local_oid = $1",
+            [oid_local_new.clone().into()],
+        ))
+        .await
+        .unwrap()
+        .expect("intent row");
+    let status: String = intent_row.try_get("", "status").unwrap();
+    let remote_old: String = intent_row.try_get("", "remote_old").unwrap();
+    assert_eq!(status, "completed");
+    assert_eq!(remote_old, oid_remote_third);
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+}
+
+/// `OX-102` VER-2 (AC-2):
+/// Any `OX-106` `ForceReportOutcome::Failure` (`ng`, unpack failure, timeout,
+/// non-zero exit) performs ZERO success CAS and keeps the binding `parked`
+/// with its original `last_pushed`, `in_flight_*`, and `generation`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn force_report_rejects_ng_and_timeout() {
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            ForceConvergenceInput, ForceConvergenceOutcome, ForceReportFailureKind,
+            GithubSyncCursorStorage, b3_it::StorageConnector, classify_force_report_bytes,
+            converge_force_report_outcome,
+        },
+    };
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    let _hold = IT_HOLD.lock().await;
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let binding = GithubSyncBinding {
+        id: "bind-ox102-fail".to_owned(),
+        path: "/project/ox102-fail".to_owned(),
+        remote: "acme/ox102-fail".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        bindings: vec![binding],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+    let mono = storage.mono_storage();
+    let conn = mono.base.get_connection();
+
+    let oid_old = "4".repeat(40);
+    let oid_remote_third = "5".repeat(40);
+    let oid_local_new = "6".repeat(40);
+
+    conn.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "INSERT INTO github_sync_cursor \
+             (binding_id, path, remote, last_pushed, generation, state, park_reason, in_flight_new_oid, in_flight_remote_old) \
+         VALUES ('bind-ox102-fail', '/project/ox102-fail', 'acme/ox102-fail', $1, 7, 'parked', 'remote_diverged', $3, $2)",
+        [
+            oid_old.clone().into(),
+            oid_remote_third.clone().into(),
+            oid_local_new.clone().into(),
+        ],
+    ))
+    .await
+    .unwrap();
+
+    let before = cursor_storage
+        .get_cursor("bind-ox102-fail")
+        .await
+        .unwrap()
+        .expect("cursor before");
+    let input = ForceConvergenceInput {
+        binding_id: "bind-ox102-fail".to_owned(),
+        expected_generation: 7,
+        expected_remote_tip: oid_remote_third.clone(),
+        expected_local_oid: oid_local_new.clone(),
+    };
+
+    let mut ng_bytes = Vec::new();
+    ng_bytes.extend_from_slice(&pkt_line("unpack ok\n"));
+    ng_bytes.extend_from_slice(&pkt_line("ng refs/heads/main protected branch\n"));
+    ng_bytes.extend_from_slice(b"0000");
+
+    let mut unpack_fail_bytes = Vec::new();
+    unpack_fail_bytes.extend_from_slice(&pkt_line("unpack index-pack failed\n"));
+    unpack_fail_bytes.extend_from_slice(&pkt_line("ok refs/heads/main\n"));
+    unpack_fail_bytes.extend_from_slice(b"0000");
+
+    let mut ok_bytes = Vec::new();
+    ok_bytes.extend_from_slice(&pkt_line("unpack ok\n"));
+    ok_bytes.extend_from_slice(&pkt_line("ok refs/heads/main\n"));
+    ok_bytes.extend_from_slice(b"0000");
+
+    let cases = [
+        (
+            classify_force_report_bytes(&ng_bytes, false, Some(0), false),
+            ForceReportFailureKind::RefNg,
+        ),
+        (
+            classify_force_report_bytes(&unpack_fail_bytes, false, Some(0), false),
+            ForceReportFailureKind::UnpackFailed,
+        ),
+        (
+            classify_force_report_bytes(&ok_bytes, false, Some(0), true),
+            ForceReportFailureKind::Timeout,
+        ),
+        (
+            classify_force_report_bytes(&ok_bytes, false, Some(1), false),
+            ForceReportFailureKind::NonZeroExit { exit_code: 1 },
+        ),
+    ];
+
+    for (report_outcome, expected_kind) in cases {
+        let conv = converge_force_report_outcome(&cursor_storage, &input, report_outcome)
+            .await
+            .expect("converge failure returns Ok(PreservedParked)");
+        assert_eq!(
+            conv,
+            ForceConvergenceOutcome::PreservedParked {
+                failure_kind: expected_kind,
+            }
+        );
+
+        let after = cursor_storage
+            .get_cursor("bind-ox102-fail")
+            .await
+            .unwrap()
+            .expect("cursor after failure");
+        assert_eq!(
+            after, before,
+            "failed force report ({expected_kind:?}) must preserve parked state and original last_pushed"
+        );
+    }
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+}

@@ -25,8 +25,8 @@ use crate::{
         github_sync::{
             pack_bridge::PackBridge,
             send_pack::{
-                self, ReceivePack, ReceivePackBridgeError, ReceivePackDeadlines, WriteStats,
-                ZERO_OID,
+                self, ForceReportFailureKind, ForceReportOutcome, ReceivePack,
+                ReceivePackBridgeError, ReceivePackDeadlines, WriteStats, ZERO_OID,
             },
             ssh,
         },
@@ -1217,6 +1217,68 @@ impl GithubSyncWorker {
                 error: format!("atomic cursor/outbox completion failed: {err}"),
             }),
         }
+    }
+}
+
+/// Parameters identifying the parked binding and expected tips for converging an
+/// `OX-106` [`ForceReportOutcome`] onto `github_sync_cursor` (`OX-102`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForceConvergenceInput {
+    pub binding_id: String,
+    pub expected_generation: i64,
+    pub expected_remote_tip: String,
+    pub expected_local_oid: String,
+}
+
+/// Typed outcome of converging an `OX-106` [`ForceReportOutcome`] onto
+/// `github_sync_cursor` (`OX-102` AC-1/AC-2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ForceConvergenceOutcome {
+    /// `ForceReportOutcome::Success` converged via generation CAS (`last_pushed`
+    /// advanced, `in_flight` cleared, binding unparked to `idle`, `generation + 1`).
+    Converged { cursor: github_sync_cursor::Model },
+    /// `ForceReportOutcome::Failure` preserved `parked` state and original
+    /// `last_pushed` with zero cursor mutation.
+    PreservedParked {
+        failure_kind: ForceReportFailureKind,
+    },
+    /// `ForceReportOutcome::Success` could not apply because `state`/`generation`
+    /// changed concurrently; cursor left untouched.
+    CasConflict { reason: String },
+}
+
+/// Converge an `OX-106` [`ForceReportOutcome`] onto `github_sync_cursor` without
+/// performing any network I/O (`OX-102` AC-1/AC-2).
+///
+/// - `ForceReportOutcome::Success` -> executes generation CAS
+///   [`GithubSyncCursorStorage::complete_force_push_cas`] to advance `last_pushed`,
+///   clear `in_flight`, and unpark to `idle`.
+/// - `ForceReportOutcome::Failure { kind }` -> executes ZERO cursor writes,
+///   preserving `parked` state and original `last_pushed`.
+pub async fn converge_force_report_outcome(
+    cursor_storage: &GithubSyncCursorStorage,
+    input: &ForceConvergenceInput,
+    report: ForceReportOutcome,
+) -> Result<ForceConvergenceOutcome, MegaError> {
+    match report {
+        ForceReportOutcome::Failure { kind } => {
+            Ok(ForceConvergenceOutcome::PreservedParked { failure_kind: kind })
+        }
+        ForceReportOutcome::Success => match cursor_storage
+            .complete_force_push_cas(
+                &input.binding_id,
+                input.expected_generation,
+                &input.expected_remote_tip,
+                &input.expected_local_oid,
+            )
+            .await
+        {
+            Ok(cursor) => Ok(ForceConvergenceOutcome::Converged { cursor }),
+            Err(CursorStorageError::PreconditionMismatch { reason, .. }) => {
+                Ok(ForceConvergenceOutcome::CasConflict { reason })
+            }
+            Err(err) => Err(MegaError::Other(err.to_string())),
+        },
     }
 }
 

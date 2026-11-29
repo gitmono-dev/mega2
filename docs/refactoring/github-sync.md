@@ -1156,7 +1156,13 @@ strongly-typed values in `src/ceres/github_sync/send_pack.rs` (`OX-106`,
 / `classify_force_report_result`): `Success` strictly requires `unpack ok`,
 `ok refs/heads/main` (flushed), and process exit 0; `ng`, unpack failure,
 timeout, non-zero/missing exit, or truncated/fatal streams map to distinct
-`Failure` variants and never produce false success.
+`Failure` variants and never produce false success. Cursor convergence is
+implemented in `src/ceres/github_sync/worker.rs::converge_force_report_outcome`
+and `src/jupiter/storage/github_sync_cursor.rs::complete_force_push_cas`
+(`OX-102`): `ForceReportOutcome::Success` runs a generation CAS advancing
+`last_pushed`, clearing `in_flight_*`, unparking to `idle`, and completing the
+matching Q5 compensation intent; any `ForceReportOutcome::Failure` performs
+zero cursor writes, preserving `parked` state and original `last_pushed`.
 
 A successful `force` is a **new** compensation key
 `(binding_id, remote, local_oid, expected_remote_tip)` (Q5). It is
