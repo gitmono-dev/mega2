@@ -15,7 +15,10 @@ use axum_extra::{
     TypedHeader,
     headers::{Authorization, authorization::Bearer},
 };
-use http::{header::COOKIE, request::Parts};
+use http::{
+    header::{AUTHORIZATION, COOKIE},
+    request::Parts,
+};
 use model::LoginUser;
 
 use crate::{
@@ -50,6 +53,52 @@ pub struct SessionUser(pub LoginUser);
 /// callers that must serve anonymous requests (and decide for themselves what
 /// that means) use it instead of turning "no session" into a 401.
 pub struct OptionalSessionUser(pub Option<LoginUser>);
+
+/// Authenticated write actor for review-mode HTTP write endpoints (BRH-18).
+///
+/// Resolution order:
+/// 1. Browser session cookie via [`resolve_session_principal`] (request-cached).
+/// 2. Fallback `Authorization: Bearer <token>` via
+///    [`UserStorage::authenticate_traces_access_token`] (unique non-empty owner,
+///    `limit 2`, `NoSubscriber` to avoid logging secret bind values).
+/// 3. Otherwise rejects with HTTP `401 Unauthorized` ([`AuthRedirect`]).
+pub struct WriteActor(pub LoginUser);
+
+/// Shared write-actor resolution helper: cookie session first, then safe PAT
+/// lookup via [`UserStorage::authenticate_traces_access_token`]. Never logs
+/// the raw Bearer credential.
+pub(crate) async fn resolve_write_actor(
+    parts: &mut Parts,
+    session_store: &BrowserSessionStore,
+    user_storage: &UserStorage,
+) -> Option<LoginUser> {
+    if let ResolvedSessionPrincipal(Some(user)) =
+        resolve_session_principal(parts, session_store).await
+    {
+        return Some(user);
+    }
+
+    let token = parts
+        .headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(bearer_token_from_authorization_value)?;
+
+    match user_storage.authenticate_traces_access_token(token).await {
+        Ok(Some(auth_token)) => Some(LoginUser {
+            username: auth_token.username().to_string(),
+            ..Default::default()
+        }),
+        Ok(None) => {
+            tracing::debug!("WriteActor: bearer token did not match a unique active access token");
+            None
+        }
+        Err(_) => {
+            tracing::warn!("WriteActor: access token lookup failed");
+            None
+        }
+    }
+}
 
 /// Request-scoped result of resolving the authenticated subject (UN-22).
 ///
@@ -184,6 +233,24 @@ where
     }
 }
 
+impl<S> FromRequestParts<S> for WriteActor
+where
+    BrowserSessionStore: FromRef<S>,
+    UserStorage: FromRef<S>,
+    S: Send + Sync,
+{
+    type Rejection = AuthRedirect;
+
+    async fn from_request_parts(parts: &mut Parts, state: &S) -> Result<Self, Self::Rejection> {
+        let session_store = BrowserSessionStore::from_ref(state);
+        let user_storage = UserStorage::from_ref(state);
+        match resolve_write_actor(parts, &session_store, &user_storage).await {
+            Some(user) => Ok(Self(user)),
+            None => Err(AuthRedirect),
+        }
+    }
+}
+
 // Backward-compatible extractor: `LoginUser` now maps to cookie session only.
 // Use `AccessTokenUser` explicitly where bearer token auth is required.
 impl<S> FromRequestParts<S> for LoginUser
@@ -216,7 +283,10 @@ mod tests {
         model::LoginUser,
         resolve_session_principal,
     };
-    use crate::common::errors::MegaError;
+    use crate::{
+        common::errors::MegaError,
+        jupiter::storage::{base_storage::StorageConnector, user_storage::UserStorage},
+    };
 
     async fn current_username(SessionUser(user): SessionUser) -> String {
         user.username
@@ -447,6 +517,350 @@ mod tests {
             counter.call_count(),
             1,
             "guard + handler must share one lookup"
+        );
+    }
+
+    #[derive(Clone)]
+    struct WriteActorTestState {
+        session_store: BrowserSessionStore,
+        user_storage: UserStorage,
+    }
+
+    impl axum::extract::FromRef<WriteActorTestState> for BrowserSessionStore {
+        fn from_ref(state: &WriteActorTestState) -> Self {
+            state.session_store.clone()
+        }
+    }
+
+    impl axum::extract::FromRef<WriteActorTestState> for UserStorage {
+        fn from_ref(state: &WriteActorTestState) -> Self {
+            state.user_storage.clone()
+        }
+    }
+
+    async fn write_actor_only(super::WriteActor(user): super::WriteActor) -> String {
+        user.username
+    }
+
+    async fn write_actor_storage_fixture() -> (tempfile::TempDir, UserStorage) {
+        let temp = tempfile::TempDir::new().unwrap();
+        let db = crate::jupiter::tests::test_db_connection(temp.path()).await;
+        crate::jupiter::migration::apply_migrations(&db, true)
+            .await
+            .unwrap();
+        (
+            temp,
+            UserStorage {
+                base: crate::jupiter::storage::base_storage::BaseStorage::new(std::sync::Arc::new(
+                    db,
+                )),
+            },
+        )
+    }
+
+    async fn insert_access_token(storage: &UserStorage, id: i64, username: &str, token: &str) {
+        use sea_orm::{ActiveModelTrait, Set};
+
+        crate::callisto::access_token::ActiveModel {
+            id: Set(id),
+            username: Set(username.into()),
+            token: Set(token.into()),
+            created_at: Set(chrono::Utc::now().naive_utc()),
+        }
+        .insert(storage.get_connection())
+        .await
+        .unwrap();
+    }
+
+    async fn spawn_stub_website(
+        status: StatusCode,
+        body: &'static str,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let app = Router::new().route(
+            "/api/auth/get-session",
+            get(move || async move { (status, [("content-type", "application/json")], body) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    async fn call_write_actor(
+        state: WriteActorTestState,
+        request: Request<Body>,
+    ) -> (StatusCode, String) {
+        let router = Router::new()
+            .route("/write", get(write_actor_only))
+            .with_state(state);
+        let response = router.oneshot(request).await.expect("router responds");
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        (status, String::from_utf8_lossy(&body).to_string())
+    }
+
+    #[tokio::test]
+    async fn write_actor_cookie() {
+        let (session_store, counter) = counting_state(vec![Ok(Some(user("alice-cookie")))]);
+        let state = WriteActorTestState {
+            session_store,
+            user_storage: UserStorage::mock(),
+        };
+        let (status, body) = call_write_actor(
+            state,
+            Request::builder()
+                .uri("/write")
+                .header(COOKIE, "better-auth.session_token=tok")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "alice-cookie");
+        assert_eq!(counter.call_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn write_actor_feishu_projection() {
+        let (base_url, server) = spawn_stub_website(
+            StatusCode::OK,
+            r#"{"session":{"id":"s"},"user":{"id":"u","name":"fs_u","email":null,"image":null,"banned":false,"displayName":"张三"}}"#,
+        )
+        .await;
+        let session_store = BrowserSessionStore::Website(
+            super::website_session_store::WebsiteSessionStore::new(
+                base_url,
+                vec!["better-auth.session_token".to_string()],
+            )
+            .unwrap(),
+        );
+        let state = WriteActorTestState {
+            session_store,
+            user_storage: UserStorage::mock(),
+        };
+
+        let (status, body) = call_write_actor(
+            state,
+            Request::builder()
+                .uri("/write")
+                .header(COOKIE, "better-auth.session_token=feishu-sess")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        server.abort();
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "fs_u");
+    }
+
+    #[tokio::test]
+    async fn write_actor_pat() {
+        let (_temp, user_storage) = write_actor_storage_fixture().await;
+        let token = "brh18-valid-pat-token-1";
+        insert_access_token(&user_storage, 18001, "bob-pat", token).await;
+        let state = WriteActorTestState {
+            session_store: BrowserSessionStore::Anonymous,
+            user_storage,
+        };
+
+        let (status, body) = call_write_actor(
+            state,
+            Request::builder()
+                .uri("/write")
+                .header(http::header::AUTHORIZATION, format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, "bob-pat");
+    }
+
+    #[tokio::test]
+    async fn write_actor_no_credential_is_401() {
+        let state = WriteActorTestState {
+            session_store: BrowserSessionStore::Anonymous,
+            user_storage: UserStorage::mock(),
+        };
+        let (status, _body) = call_write_actor(
+            state,
+            Request::builder()
+                .uri("/write")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn write_actor_invalid_bearer_is_401() {
+        let (_temp, user_storage) = write_actor_storage_fixture().await;
+        let state = WriteActorTestState {
+            session_store: BrowserSessionStore::Anonymous,
+            user_storage,
+        };
+        let (status, _body) = call_write_actor(
+            state,
+            Request::builder()
+                .uri("/write")
+                .header(http::header::AUTHORIZATION, "Bearer bot_x")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn write_actor_session_failure_is_401() {
+        let (base_url, server) =
+            spawn_stub_website(StatusCode::INTERNAL_SERVER_ERROR, "upstream failure").await;
+        let session_store = BrowserSessionStore::Website(
+            super::website_session_store::WebsiteSessionStore::new(
+                base_url,
+                vec!["better-auth.session_token".to_string()],
+            )
+            .unwrap(),
+        );
+        let state = WriteActorTestState {
+            session_store,
+            user_storage: UserStorage::mock(),
+        };
+
+        let (status, _body) = call_write_actor(
+            state,
+            Request::builder()
+                .uri("/write")
+                .header(COOKIE, "better-auth.session_token=broken-sess")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        server.abort();
+
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn write_actor_duplicate_pat_owner_is_401() {
+        let (_temp, user_storage) = write_actor_storage_fixture().await;
+        let dup_token = "brh18-duplicate-pat-token";
+        insert_access_token(&user_storage, 18002, "owner-one", dup_token).await;
+        insert_access_token(&user_storage, 18003, "owner-two", dup_token).await;
+        let state = WriteActorTestState {
+            session_store: BrowserSessionStore::Anonymous,
+            user_storage,
+        };
+
+        let (status, _body) = call_write_actor(
+            state,
+            Request::builder()
+                .uri("/write")
+                .header(http::header::AUTHORIZATION, format!("Bearer {dup_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn write_actor_pat_not_logged() {
+        use std::{
+            io::Write,
+            sync::{Arc, Mutex},
+        };
+
+        use tracing::instrument::WithSubscriber;
+
+        #[derive(Clone)]
+        struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for CapturedLogs {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (_temp, user_storage) = write_actor_storage_fixture().await;
+        let valid_pat = "brh18-secret-pat-valid-999111";
+        let invalid_pat = "brh18-secret-pat-invalid-888222";
+        insert_access_token(&user_storage, 18004, "carol-pat", valid_pat).await;
+
+        let capture = CapturedLogs(Arc::new(Mutex::new(Vec::new())));
+        let writer = capture.clone();
+        let subscriber = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .without_time()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+
+        let state = WriteActorTestState {
+            session_store: BrowserSessionStore::Anonymous,
+            user_storage,
+        };
+
+        let (valid_status, valid_body, invalid_status) = async {
+            tracing::debug!("brh18_log_capture_start");
+            let (s1, b1) = call_write_actor(
+                state.clone(),
+                Request::builder()
+                    .uri("/write")
+                    .header(http::header::AUTHORIZATION, format!("Bearer {valid_pat}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            let (s2, _b2) = call_write_actor(
+                state,
+                Request::builder()
+                    .uri("/write")
+                    .header(http::header::AUTHORIZATION, format!("Bearer {invalid_pat}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await;
+            tracing::debug!("brh18_log_capture_end");
+            (s1, b1, s2)
+        }
+        .with_subscriber(subscriber)
+        .await;
+
+        assert_eq!(valid_status, StatusCode::OK);
+        assert_eq!(valid_body, "carol-pat");
+        assert_eq!(invalid_status, StatusCode::UNAUTHORIZED);
+
+        let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("brh18_log_capture_start") && logs.contains("brh18_log_capture_end"),
+            "debug tracing capture must be active"
+        );
+        assert!(
+            !logs.contains(valid_pat),
+            "valid PAT plaintext must never appear in debug logs"
+        );
+        assert!(
+            !logs.contains(invalid_pat),
+            "invalid PAT plaintext must never appear in debug logs"
         );
     }
 }

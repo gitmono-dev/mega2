@@ -1152,7 +1152,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 在 `src/api/oauth/mod.rs` 增量新增 `WriteActor(LoginUser)`，按以下顺序解析：
 1. 经 `resolve_session_principal` 取 cookie 会话；
@@ -1173,19 +1173,19 @@ PY
 
 **Acceptance criteria:**
 
-- [ ] 有效 cookie 会话解析为该用户（new）。
-- [ ] 桩 website 返回 megaui Feishu 投影 `{"session":{"id":"s"},"user":{"id":"u","name":"fs_u","email":null,"image":null,"banned":false,"displayName":"张三"}}` 时，经真实 `WebsiteSessionStore` 解析为 `fs_u`（new）。
-- [ ] 没有会话、带有效 PAT 时，解析为 PAT 的 owner（new）。
-- [ ] 没有任何凭据时返回 401（new）。
-- [ ] 没有会话、Bearer 不是有效 PAT（如 `bot_x`）时返回 401（new）。
-- [ ] 桩 website 返回 500 且没有 PAT 时返回 401（new）。
-- [ ] 同一 token 对应两条 owner 记录时返回 401（new）。
-- [ ] 在 debug 级 tracing 捕获下，日志中不出现 PAT 明文（new）。
+- [x] 有效 cookie 会话解析为该用户（new，`write_actor_cookie` 通过）。
+- [x] 桩 website 返回 megaui Feishu 投影 `{"session":{"id":"s"},"user":{"id":"u","name":"fs_u","email":null,"image":null,"banned":false,"displayName":"张三"}}` 时，经真实 `WebsiteSessionStore` 解析为 `fs_u`（new，`write_actor_feishu_projection` 通过）。
+- [x] 没有会话、带有效 PAT 时，解析为 PAT 的 owner（new，`write_actor_pat` 通过）。
+- [x] 没有任何凭据时返回 401（new，`write_actor_no_credential_is_401` 通过）。
+- [x] 没有会话、Bearer 不是有效 PAT（如 `bot_x`）时返回 401（new，`write_actor_invalid_bearer_is_401` 通过）。
+- [x] 桩 website 返回 500 且没有 PAT 时返回 401（new，`write_actor_session_failure_is_401` 通过）。
+- [x] 同一 token 对应两条 owner 记录时返回 401（new，`write_actor_duplicate_pat_owner_is_401` 通过）。
+- [x] 在 debug 级 tracing 捕获下，日志中不出现 PAT 明文（new，`write_actor_pat_not_logged` 通过）。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::oauth::'`（含 `(new)` 用例：`write_actor_cookie`、`write_actor_feishu_projection`、`write_actor_pat`、`write_actor_no_credential_is_401`、`write_actor_invalid_bearer_is_401`、`write_actor_session_failure_is_401`、`write_actor_duplicate_pat_owner_is_401`、`write_actor_pat_not_logged`）
-- [ ] `libra diff --stat` 中不出现 `website_session_store.rs` 与 `model.rs`。
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::oauth::'`（23 passed / 0 failed，含全部 8 个 `(new)` 具名用例：`write_actor_cookie`、`write_actor_feishu_projection`、`write_actor_pat`、`write_actor_no_credential_is_401`、`write_actor_invalid_bearer_is_401`、`write_actor_session_failure_is_401`、`write_actor_duplicate_pat_owner_is_401`、`write_actor_pat_not_logged`）
+- [x] `libra diff --stat` 中不出现 `website_session_store.rs` 与 `model.rs`（仅修改 `src/api/oauth/mod.rs`）。
 
 **Dependencies:** BRH-11
 
@@ -3067,7 +3067,8 @@ R3（Claude）：
 - **BRH-03（2026-11-29T08:31Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `bfa1d0bc6745293da1c7346620f2664db233a683`，PGP + DCO）；删除 `bot_ops.rs`、`ceres::model::bots`、`BotsStorage`、`bot_token_dto.rs` 及其在 `Storage` 与 `jupiter/tests.rs` 的装配；`fmt`/`clippy` 0 警告，`ceres::api_service::` 193/193、`jupiter::` 805/805、零命中守卫（含 `MEGA_BOT_TOKEN_HMAC_SECRET`）`OK: zero hits`、`src/callisto/` 与 `src/jupiter/migration/` 零改动；ER-05 `VERDICT: PASS`（0 P0 / 0 P1）。
 - **BRH-04（2026-11-29T08:47Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `57439044f72c936cffc873ebd378a7151d5e35c6`，PGP + DCO）；删除 4 个 bot 实体、3 个 `entity_ext`、prelude 别名与 4 个 bot 专用 Rust 枚举（保留共享审计枚举与历史迁移不变）；`fmt`/`clippy` 0 警告，`jupiter::` 805/805、零命中守卫 `OK: zero hits`、`src/jupiter/migration/` 零改动；ER-05 `VERDICT: PASS`（0 P0 / 0 P1）。
 - **BRH-17（2026-11-29T08:56Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `bce0e34a14c9b166fed3ae0837598255370e3504`，PGP + DCO）；移除 `Cargo.toml:79` `rsa = "0.9.10"` 并由 `cargo build -p mega2` 自动刷新 `Cargo.lock`；`fmt`/`clippy` 0 警告、`cargo metadata` 零直接依赖 `rsa`（`true`）、`rsa::` allowlist 守卫仅命中 `pki.rs:216` 与 `storage_event_transport.rs:522`；`AGENTS.md:44` 延后至 `DEFER-BRH-13`；ER-05 `VERDICT: PASS`（0 P0 / 0 P1）。
-- **BRH-11（2026-11-29T09:32Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，M1 末卡）；新增单事务（显式 `use_transaction() -> Some(true)`）、schema 限定（`current_schema()` + 仅 `Alias::new`）、forward-only 迁移 `m20261128_000100_drop_bot_tables.rs` 删除 4 张 bot 表与 4 个 bot 专用类型并保留 3 个共享审计枚举与 `audit_logs`；完成外键前置查询（仅 3 条内部 FK，零外部引用）、`m20261124_000100` 仅测试段 `position()` 修复、`docs/gap/delta.md` 同步与 `DEP-BRH-05` 豁免登记；`fmt`/`clippy` 0 警告、`jupiter::migration::` 87/87（含 EX-BRH-01 全部 19/19 门测及 `search_path` `public` 二次 `up` 证伪测试与 `down()` no-op 运行时验证）、`jupiter::` 824/824；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2），作精确 PGP + DCO 本地提交，M1 全清进入 M2。
+- **BRH-11（2026-11-29T09:32Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `50cb4e37dac7e9fa86361ef1daceb10e93ac8216`，PGP + DCO，M1 末卡）；新增单事务（显式 `use_transaction() -> Some(true)`）、schema 限定（`current_schema()` + 仅 `Alias::new`）、forward-only 迁移 `m20261128_000100_drop_bot_tables.rs` 删除 4 张 bot 表与 4 个 bot 专用类型并保留 3 个共享审计枚举与 `audit_logs`；完成外键前置查询（仅 3 条内部 FK，零外部引用）、`m20261124_000100` 仅测试段 `position()` 修复、`docs/gap/delta.md` 同步与 `DEP-BRH-05` 豁免登记；`fmt`/`clippy` 0 警告、`jupiter::migration::` 87/87（含 EX-BRH-01 全部 19/19 门测及 `search_path` `public` 二次 `up` 证伪测试与 `down()` no-op 运行时验证）、`jupiter::` 824/824；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2），M1 全清进入 M2。
+- **BRH-18（2026-11-29T09:47Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，M2 首卡）；在 `src/api/oauth/mod.rs` 增量新增 `WriteActor(LoginUser)` 与共享解析器 `resolve_write_actor`（cookie 会话优先经 `resolve_session_principal`，无会话时原样复用 `UserStorage::authenticate_traces_access_token` 校验 PAT，绝不打印凭据明文，否则 401）；未触碰 `website_session_store.rs`、`model.rs` 或既有提取器；`fmt`/`clippy` 0 警告，`api::oauth::` 23/23（含全部 8 个 `(new)` 具名用例，覆盖真实 `WebsiteSessionStore` Feishu 投影 `fs_u`、website 500 失败、重复 owner、debug 日志捕获零明文 PAT）；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1），作精确 PGP + DCO 本地提交。
 
 ### 基线
 
