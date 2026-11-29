@@ -1075,8 +1075,16 @@ self-complete (`advertise == in_flight.new_oid`) must still run if
 GitHub already accepted (`OX-136`, `GithubSyncCursorStorage::operator_abort_in_flight_cas`:
 single-SQL generation-fenced CAS from active `in_flight` to `parked/operator_abort`
 preserving `last_pushed` and `in_flight_*` with zero mutation on stale generation). After an operator abort, clear `in_flight`
-only on a later cursor CAS (success or Q4 self-complete). Policy
-abort (nothing sent) may clear `in_flight` without a CAS. `parked` and `disabled` abort are idempotent 200 (no cursor write); pure
+only on a later cursor CAS (success or Q4 self-complete).
+
+**Pre-send Policy abort vs. in-flight third-OID poll park (`OX-123` source-of-truth clarification):**
+
+- **Pre-send Policy abort (no command sent yet):** When the worker detects Q3 divergence before any receive-pack command has been sent on the wire, that policy abort may clear its corresponding pending `in_flight` intent without a remote acceptance race (nothing was sent).
+- **In-flight third-OID poll park (command already in flight):** Once an `in_flight` command has been durably prepared/sent and a Q4 poll observes a third remote OID (`advertise ≠ last_pushed` and `advertise ≠ in_flight.new_oid`), poll **must** park the binding (`state = 'parked'`, `reason = remote_diverged`) while **preserving** the original `in_flight` intent and `remote_old` (`OX-92`) so Q4/Q5 idempotent retry (`OX-94`/`OX-116`) or explicit Q7 operator recovery (`cursor-reset`/`force`) can inspect or replay the exact original command identity.
+- **State invariants:** `idle` **must never** coexist with `in_flight` (a `parked` binding without `in_flight` recovers to `idle` on `advertise == last_pushed` via `OX-63`, whereas a `parked` binding retaining `in_flight` may only promote back to retryable `in_flight` via `OX-94`/`OX-116`, never `idle`). A third remote OID — including any GitHub-side merge commit — **never** auto-unparks a `parked` binding.
+- **Operator abort boundary unchanged:** Operator abort authentication (`operator_tokens` with `bindings`/`actions` scope, `401`/`403`), the four frozen states (`idle`/`in_flight`/`parked`/`disabled`), and the no-force boundary remain identical to AC-1–AC-4.
+
+`parked` and `disabled` abort are idempotent 200 (no cursor write); pure
 inactive-state classification (`idle` / `parked` / `disabled`) is implemented by
 `classify_operator_abort` (`OX-110`, `src/api/router/github_sync.rs`) with zero
 worker cancels, cursor writes, or receive-pack sends, and projected to the fixed
@@ -1092,14 +1100,15 @@ fail-closed named audit → `OX-136` generation CAS park (409 on race) → `OX-2
 
 | Case | Binding | Cursor | Remote | Report |
 |---|---|---|---|---|
-| Policy abort (divergence) | `parked`, reason `remote_diverged` | `last_pushed` unchanged; `in_flight` cleared (nothing was sent) | no receive-pack | outbox / event `aborted` |
+| Policy abort (pre-send divergence, nothing sent) | `parked`, reason `remote_diverged` | `last_pushed` unchanged; pending `in_flight` may be cleared (nothing was sent) | no receive-pack | outbox / event `aborted` |
+| In-flight third-OID poll park (`OX-92` / `OX-123`) | `parked`, reason `remote_diverged` | `last_pushed` unchanged; **original `in_flight` and `remote_old` preserved** (never `idle + in_flight`) | no receive-pack; Q4/Q5 idempotent retry if remote returns to `last_pushed`, or Q7 operator recovery; GitHub-side merge never auto-unparks | event `parked` (`OX-93`) |
 | Operator abort of `in_flight` | `parked`, reason `operator_abort` | `last_pushed` unchanged; **`in_flight` kept** | local pack cancelled; if advertise later equals `in_flight.new_oid`, Q4 self-complete still CAS-es | `aborted` + token `name` |
 | Operator abort of already `parked` | stays `parked` | unchanged | none | 200 idempotent |
 | Operator abort of `disabled` | stays `disabled` | unchanged | none | 200 idempotent |
 
 After either abort the next automatic attempt stays parked until
-advertise equals `last_pushed` again or a legal `cursor_reset` /
-`force` runs (Q3).
+advertise equals `last_pushed` again (recovering to `idle` only when `in_flight` is absent, or promoting to retryable `in_flight` with the preserved intent/remote_old when `in_flight` is present — never `idle + in_flight`) or a legal `cursor_reset` /
+`force` runs (Q3). A third OID or GitHub-side merge never auto-unparks.
 
 ### AC-6 — `force` conditions
 
