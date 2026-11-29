@@ -62,9 +62,9 @@ LFS basic 上传在本次请求实际 `put_stream` 成功后发一次 `lfs.objec
 
 既有 media finalize 的 finalized manifest 实际 put 成功后发一次 `lfs.media.finalized`：scope 只填服务端 `MediaScope` 的 canonical `repo_path`（HTTP 路径带来的 `.git` 后缀会保留，例如 `/acme/app.git`；`lfs_paths` 必须写成同样形式，不能照抄 `git_paths` 的无后缀仓库路径），data 为 `oid,size,manifest_id,transfer="fastcdc"`。`occurred_at` 取本次 finalize 操作钟（生产 `finalize()` 在入口取 `unix_now()`，测试经 `finalize_at` 注入），与 reassembled 校验耗时同一快照。no-op / 中间步骤 / 中途失败不发；并发 finalize（同进程 `MAX_CONCURRENT_FINALIZE=2` 或跨进程）在 exists→put 窗口内可重复通知。HTTP 认证仍为 `AccessTokenUser` 的 DB access token（匿名/静态 push token 不发且 401）。见 [`fastcdc-media.md`](fastcdc-media.md)「出站事件」。
 
-## 事件投影与过滤（WH-10 / OX-51）
+## 事件投影与过滤（WH-10 / OX-51 / OX-87）
 
-`CommittedEvent` 支持既有四类存储事件（`repo.push`、`oci.manifest.published`、`lfs.object.uploaded`、`lfs.media.finalized`）以及 `plan-20260920` `OX-51` 新增的出站同步事件 `github_sync.state_changed`（`GithubSyncStateTransition::{Pushed, Parked, Aborted, SelfCompleted}`，未知 transition 拒绝；在后续订阅与发射卡接线前生产路径不可达）。投影结果为固定 envelope：`schema_version=1`、`event_id`、`event_type`、`occurred_at`、`source`、`scope{tenant_id,repo_path,oci_repository}`、`data`。超过 16 KiB 整事件丢弃，不截断。不含 actor、raw、object key、URL。
+`CommittedEvent` 支持既有四类存储事件（`repo.push`、`oci.manifest.published`、`lfs.object.uploaded`、`lfs.media.finalized`）以及 `plan-20260920` `OX-51`/`OX-87` 新增的出站同步事件 `github_sync.state_changed`（`GithubSyncStateTransition::{Pushed, Parked, Aborted, SelfCompleted}`，未知 transition 拒绝，强制要求 `EventSource::Git` + `EventScope::Git` + 规范 canonical path 且 `scope.repo_path == data.path`；超过 16 KiB 整事件返回 `ProjectionDrop::Size` 不截断，保持既有四类事件 golden 与 scope 校验不变；在后续订阅与发射卡接线前生产路径不可达）。投影结果为固定 envelope：`schema_version=1`、`event_id`、`event_type`、`occurred_at`、`source`、`scope{tenant_id,repo_path,oci_repository}`、`data`。超过 16 KiB 整事件丢弃，不截断。不含 actor、raw、object key、URL。
 
 路径过滤：仅 `/` 可表示全树；其它过滤为 `p==f` 或 `p.starts_with(f + "/")`。非法 canonical path 丢弃。OCI 精确匹配；Agent 为 tenant 集合与 repo 集合的交集；LFS unscoped 仅 `include_unscoped_lfs=true`。
 

@@ -214,27 +214,32 @@ fn target_matches(event: &CommittedEvent, target: &StorageEventsTargetConfig) ->
 
 fn scope_matches_type(event: &CommittedEvent) -> bool {
     matches!(
-        (event.event_type, event.source, &event.scope),
+        (event.event_type, event.source, &event.scope, &event.data),
         (
             EventType::RepoPush,
             EventSource::Git,
-            EventScope::Git { .. }
+            EventScope::Git { .. },
+            EventData::RepoPush { .. }
         ) | (
             EventType::GithubSyncStateChanged,
             EventSource::Git,
-            EventScope::Git { .. }
+            EventScope::Git { .. },
+            EventData::GithubSyncStateChanged { .. }
         ) | (
             EventType::OciManifestPublished,
             EventSource::Oci,
-            EventScope::Oci { .. }
+            EventScope::Oci { .. },
+            EventData::OciManifestPublished { .. }
         ) | (
             EventType::LfsObjectUploaded,
             EventSource::Lfs,
-            EventScope::LfsUnscoped
+            EventScope::LfsUnscoped,
+            EventData::LfsObjectUploaded { .. }
         ) | (
             EventType::LfsMediaFinalized,
             EventSource::Lfs,
-            EventScope::Media { .. }
+            EventScope::Media { .. },
+            EventData::LfsMediaFinalized { .. }
         )
     )
 }
@@ -779,6 +784,176 @@ mod tests {
                 "unknown transition '{unknown}' must be rejected"
             );
         }
+    }
+
+    /// `OX-87` VER-1 (AC-1..AC-3):
+    /// - AC-1: Non-Git scope/source, missing path, non-canonical Git paths, and
+    ///   mismatched `scope.repo_path != data.path` are rejected (`InvalidScope`).
+    /// - AC-2: `github_sync.state_changed` envelopes exceeding `MAX_ENVELOPE_BYTES`
+    ///   (16 KiB) are rejected with `ProjectionDrop::Size` without truncation.
+    /// - AC-3: Existing event types (`repo.push`, `oci.manifest.published`,
+    ///   `lfs.object.uploaded`, `lfs.media.finalized`) retain identical golden
+    ///   envelopes and scope validation.
+    #[test]
+    fn github_sync_event_admission_and_legacy() {
+        let valid_sync = CommittedEvent {
+            event_id: uuid(),
+            event_type: EventType::GithubSyncStateChanged,
+            occurred_at: 1_764_400_000,
+            source: EventSource::Git,
+            scope: EventScope::Git {
+                repo_path: "/project/core".to_owned(),
+            },
+            data: EventData::GithubSyncStateChanged {
+                binding_id: "core".to_owned(),
+                path: "/project/core".to_owned(),
+                outbox_row_id: Some(7),
+                transition: GithubSyncStateTransition::Parked,
+                reason: Some("remote_diverged".to_owned()),
+                old_oid: Some("1".repeat(40)),
+                new_oid: Some("2".repeat(40)),
+                observed_remote_oid: Some("3".repeat(40)),
+                occurred_at: 1_764_400_000,
+            },
+        };
+        assert!(project(&valid_sync).is_ok());
+
+        // AC-1: Non-Git scopes rejected.
+        for bad_scope in [
+            EventScope::Oci {
+                oci_repository: "acme/app".to_owned(),
+            },
+            EventScope::LfsUnscoped,
+            EventScope::Media {
+                repo_path: "/project/core".to_owned(),
+            },
+        ] {
+            let mut ev = valid_sync.clone();
+            ev.scope = bad_scope;
+            assert_eq!(project(&ev), Err(ProjectionDrop::InvalidScope));
+        }
+
+        // AC-1: Non-Git sources rejected.
+        for bad_source in [EventSource::Oci, EventSource::Lfs] {
+            let mut ev = valid_sync.clone();
+            ev.source = bad_source;
+            assert_eq!(project(&ev), Err(ProjectionDrop::InvalidScope));
+        }
+
+        // AC-1: Missing or non-canonical Git paths rejected.
+        for bad_path in [
+            "",
+            "project/core",
+            "/project/core/",
+            "/project//core",
+            "/project/./core",
+            "/project/../core",
+            "/project/%61",
+            " /project/core",
+        ] {
+            let mut ev = valid_sync.clone();
+            ev.scope = EventScope::Git {
+                repo_path: bad_path.to_owned(),
+            };
+            if let EventData::GithubSyncStateChanged { ref mut path, .. } = ev.data {
+                *path = bad_path.to_owned();
+            }
+            assert_eq!(
+                project(&ev),
+                Err(ProjectionDrop::InvalidScope),
+                "bad path {bad_path:?} must be rejected"
+            );
+        }
+
+        // AC-1: Mismatched `scope.repo_path` vs `data.path` rejected.
+        let mut mismatch_path = valid_sync.clone();
+        mismatch_path.scope = EventScope::Git {
+            repo_path: "/project/other".to_owned(),
+        };
+        assert_eq!(project(&mismatch_path), Err(ProjectionDrop::InvalidScope));
+
+        // AC-1: Mismatched EventData variant for `GithubSyncStateChanged` rejected.
+        let mismatched_data = CommittedEvent {
+            event_id: uuid(),
+            event_type: EventType::GithubSyncStateChanged,
+            occurred_at: 1_764_400_000,
+            source: EventSource::Git,
+            scope: EventScope::Git {
+                repo_path: "/project/core".to_owned(),
+            },
+            data: EventData::RepoPush {
+                push_id: "p1".to_owned(),
+                operation_id: "op1".to_owned(),
+                ref_name: "refs/heads/main".to_owned(),
+                old_oid: "aa".to_owned(),
+                requested_oid: "bb".to_owned(),
+                landed_oid: "cc".to_owned(),
+            },
+        };
+        assert_eq!(project(&mismatched_data), Err(ProjectionDrop::InvalidScope));
+
+        // AC-2: Envelope > 16 KiB rejected with `ProjectionDrop::Size` (never truncated).
+        let mut oversized = valid_sync.clone();
+        oversized.data = EventData::GithubSyncStateChanged {
+            binding_id: "b".repeat(4000),
+            path: "/project/core".to_owned(),
+            outbox_row_id: Some(7),
+            transition: GithubSyncStateTransition::Parked,
+            reason: Some("r".repeat(4000)),
+            old_oid: Some("aa".repeat(2000)),
+            new_oid: Some("bb".repeat(2000)),
+            observed_remote_oid: Some("cc".repeat(2000)),
+            occurred_at: 1_764_400_000,
+        };
+        assert_eq!(project(&oversized), Err(ProjectionDrop::Size));
+
+        // AC-3: Legacy event golden envelopes and scope enforcement remain intact.
+        let legacy_repo = CommittedEvent {
+            event_id: uuid(),
+            event_type: EventType::RepoPush,
+            occurred_at: 1_700_000_000,
+            source: EventSource::Git,
+            scope: EventScope::Git {
+                repo_path: "/team/a".to_owned(),
+            },
+            data: EventData::RepoPush {
+                push_id: "p1".to_owned(),
+                operation_id: "op1".to_owned(),
+                ref_name: "refs/heads/main".to_owned(),
+                old_oid: "aa".to_owned(),
+                requested_oid: "bb".to_owned(),
+                landed_oid: "cc".to_owned(),
+            },
+        };
+        let repo_bytes = project(&legacy_repo).expect("legacy repo.push golden");
+        assert_eq!(
+            std::str::from_utf8(&repo_bytes).expect("utf8"),
+            r#"{"schema_version":1,"event_id":"11111111-1111-4111-8111-111111111111","event_type":"repo.push","occurred_at":1700000000,"source":"git","scope":{"tenant_id":null,"repo_path":"/team/a","oci_repository":null},"data":{"push_id":"p1","operation_id":"op1","ref_name":"refs/heads/main","old_oid":"aa","requested_oid":"bb","landed_oid":"cc"}}"#
+        );
+
+        let legacy_lfs = CommittedEvent {
+            event_id: uuid(),
+            event_type: EventType::LfsObjectUploaded,
+            occurred_at: 1_700_000_000,
+            source: EventSource::Lfs,
+            scope: EventScope::LfsUnscoped,
+            data: EventData::LfsObjectUploaded {
+                oid: "ab".to_owned(),
+                size: 4,
+            },
+        };
+        let lfs_bytes = project(&legacy_lfs).expect("legacy lfs golden");
+        assert_eq!(
+            std::str::from_utf8(&lfs_bytes).expect("utf8"),
+            r#"{"schema_version":1,"event_id":"11111111-1111-4111-8111-111111111111","event_type":"lfs.object.uploaded","occurred_at":1700000000,"source":"lfs","scope":{"tenant_id":null,"repo_path":null,"oci_repository":null},"data":{"oid":"ab","size":4,"transfer":"basic"}}"#
+        );
+
+        let mut bad_legacy_scope = legacy_repo.clone();
+        bad_legacy_scope.scope = EventScope::LfsUnscoped;
+        assert_eq!(
+            project(&bad_legacy_scope),
+            Err(ProjectionDrop::InvalidScope)
+        );
     }
 }
 
