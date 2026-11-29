@@ -8,7 +8,7 @@ entity Repository = {
     "readers": UserGroup,
 };
 
-entity MergeRequest = {
+entity ChangeList = {
     "repo": Repository,
 };
 

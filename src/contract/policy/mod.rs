@@ -309,7 +309,7 @@ mod acl_audit_scenarios {
             "users": users,
             "repos": { r#"Repository::"/""#: repo },
             "user_groups": groups,
-            "merge_requests": {},
+            "changelists": {},
             "issues": {}
         })
         .to_string()
@@ -393,7 +393,7 @@ mod acl_audit_scenarios {
             },
             "repos": { r#"Repository::"/""#: standard_repo() },
             "user_groups": standard_groups(),
-            "merge_requests": {},
+            "changelists": {},
             "issues": {}
         })
         .to_string();
@@ -687,6 +687,127 @@ mod acl_audit_scenarios {
             DiffVerdict::Match,
             "reordering keys is not a change"
         );
+    }
+
+    /// MRCL-04 AC-8: a baseline generated BEFORE MRCL-04 from an unchanged legacy
+    /// `merge_requests` ACL (both empty and containing `MergeRequest::` entries)
+    /// must still compare as `DiffVerdict::Match` after MRCL-04 — digest
+    /// computation preserves the file's actual section name and UIDs.
+    #[test]
+    fn mrcl04_ac8_pre_upgrade_legacy_merge_requests_baseline_compares_as_match() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use crate::contract::policy::authz_audit::{RepoRoleRefs, RoleProjection};
+
+        let expected_roles = || {
+            let admin_set = BTreeSet::from([r#"User::"un26-admin""#.to_owned()]);
+            let mut repo_role_refs = BTreeMap::new();
+            repo_role_refs.insert(
+                r#"Repository::"/""#.to_owned(),
+                RepoRoleRefs {
+                    admins: r#"UserGroup::"admin""#.to_owned(),
+                    maintainers: r#"UserGroup::"matainer""#.to_owned(),
+                    readers: r#"UserGroup::"reader""#.to_owned(),
+                },
+            );
+            RoleProjection {
+                admins: admin_set.clone(),
+                maintainers: admin_set.clone(),
+                readers: admin_set,
+                repo_role_refs,
+            }
+        };
+
+        // Case 1: pre-upgrade baseline from seeded legacy ACL with empty `"merge_requests": {}`
+        let (admin_key, admin_val) = user("un26-admin", "admin");
+        let legacy_empty_acl = serde_json::json!({
+            "users": { admin_key.clone(): admin_val.clone() },
+            "repos": { r#"Repository::"/""#: standard_repo() },
+            "user_groups": standard_groups(),
+            "merge_requests": {},
+            "issues": {}
+        })
+        .to_string();
+        let pre_upgrade_empty = BaselineArtifact {
+            digest: "365f4fc922a47c6260c9d0b4a23a7a2e56c16799da858cfb44fdf7ebb6c58450".to_owned(),
+            normalized_snapshot: r#"{"issues":{},"merge_requests":{},"repos":{"Repository::\"/\"":{"admins":"UserGroup::\"admin\"","euid":"Repository::\"/\"","is_private":true,"maintainers":"UserGroup::\"matainer\"","parents":[],"readers":"UserGroup::\"reader\""}},"user_groups":{"UserGroup::\"admin\"":{"euid":"UserGroup::\"admin\"","parents":["UserGroup::\"matainer\""]},"UserGroup::\"matainer\"":{"euid":"UserGroup::\"matainer\"","parents":["UserGroup::\"reader\""]},"UserGroup::\"reader\"":{"euid":"UserGroup::\"reader\"","parents":[]}},"users":{"User::\"un26-admin\"":{"euid":"User::\"un26-admin\"","parents":["UserGroup::\"admin\""]}}}"#.to_owned(),
+            roles: expected_roles(),
+        };
+        let empty_outcome = compare(
+            &legacy_empty_acl,
+            &pre_upgrade_empty,
+            &pre_upgrade_empty.digest,
+        )
+        .expect("compare unchanged legacy empty merge_requests ACL against pre-upgrade baseline");
+        assert_eq!(empty_outcome.report.diff_verdict, DiffVerdict::Match);
+        assert!(empty_outcome.findings.role_differences.is_empty());
+
+        // Case 2: pre-upgrade baseline from legacy ACL containing `MergeRequest::"cl-1"`
+        let legacy_populated_acl = serde_json::json!({
+            "users": { admin_key: admin_val },
+            "repos": { r#"Repository::"/""#: standard_repo() },
+            "user_groups": standard_groups(),
+            "merge_requests": {
+                r#"MergeRequest::"cl-1""#: {
+                    "euid": r#"MergeRequest::"cl-1""#,
+                    "repo": r#"Repository::"/""#,
+                    "parents": []
+                }
+            },
+            "issues": {}
+        })
+        .to_string();
+        let pre_upgrade_populated = BaselineArtifact {
+            digest: "4afc1a1e972848dd7d74b98aefe87c20045d121c6fa44f37d8da603c93f3c19b".to_owned(),
+            normalized_snapshot: r#"{"issues":{},"merge_requests":{"MergeRequest::\"cl-1\"":{"euid":"MergeRequest::\"cl-1\"","parents":[],"repo":"Repository::\"/\""}},"repos":{"Repository::\"/\"":{"admins":"UserGroup::\"admin\"","euid":"Repository::\"/\"","is_private":true,"maintainers":"UserGroup::\"matainer\"","parents":[],"readers":"UserGroup::\"reader\""}},"user_groups":{"UserGroup::\"admin\"":{"euid":"UserGroup::\"admin\"","parents":["UserGroup::\"matainer\""]},"UserGroup::\"matainer\"":{"euid":"UserGroup::\"matainer\"","parents":["UserGroup::\"reader\""]},"UserGroup::\"reader\"":{"euid":"UserGroup::\"reader\"","parents":[]}},"users":{"User::\"un26-admin\"":{"euid":"User::\"un26-admin\"","parents":["UserGroup::\"admin\""]}}}"#.to_owned(),
+            roles: expected_roles(),
+        };
+        let populated_outcome = compare(
+            &legacy_populated_acl,
+            &pre_upgrade_populated,
+            &pre_upgrade_populated.digest,
+        )
+        .expect(
+            "compare unchanged legacy populated merge_requests ACL against pre-upgrade baseline",
+        );
+        assert_eq!(populated_outcome.report.diff_verdict, DiffVerdict::Match);
+        assert!(populated_outcome.findings.role_differences.is_empty());
+    }
+
+    #[test]
+    fn mrcl04_audit_checks_key_euid_agreement_in_changelists_and_merge_requests() {
+        for (section, key, euid) in [
+            (
+                "changelists",
+                r#"ChangeList::"cl-1""#,
+                r#"ChangeList::"cl-2""#,
+            ),
+            (
+                "merge_requests",
+                r#"MergeRequest::"cl-1""#,
+                r#"MergeRequest::"cl-2""#,
+            ),
+        ] {
+            let json = serde_json::json!({
+                "users": {},
+                "repos": { r#"Repository::"/""#: standard_repo() },
+                "user_groups": standard_groups(),
+                section: {
+                    key: {
+                        "euid": euid,
+                        "repo": r#"Repository::"/""#,
+                        "parents": []
+                    }
+                },
+                "issues": {}
+            })
+            .to_string();
+            let err = bootstrap_candidate(&json).expect_err("key/euid mismatch must fail");
+            assert!(
+                matches!(err, AuditError::KeyEuidMismatch { .. }),
+                "expected KeyEuidMismatch for {section}, got {err}"
+            );
+        }
     }
 }
 
@@ -1007,7 +1128,7 @@ mod push_matrix {
                 r#"UserGroup::"matainer""#: { "euid": r#"UserGroup::"matainer""#, "parents": [] },
                 r#"UserGroup::"reader""#: { "euid": r#"UserGroup::"reader""#, "parents": [] }
             },
-            "merge_requests": {},
+            "changelists": {},
             "issues": {}
         })
         .to_string();
@@ -1263,7 +1384,7 @@ mod snapshot_matrix {
     //! | 七 | `repos[].maintainers` 组引用 | maintainer-only action |
     //! | 八 | `repos[].readers` 组引用 | reader action |
     //!
-    //! `merge_requests` / `issues` are seeded empty and do not participate in
+    //! `changelists` / `issues` are seeded empty and do not participate in
     //! evaluation, so they are not input dimensions (see the card's evidence
     //! table).
     //!
@@ -1299,7 +1420,7 @@ mod snapshot_matrix {
                     }}
                 }},
                 "user_groups": {{ {groups} }},
-                "merge_requests": {{}},
+                "changelists": {{}},
                 "issues": {{}}
             }}"#
         )

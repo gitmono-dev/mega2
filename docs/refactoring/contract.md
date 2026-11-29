@@ -163,7 +163,7 @@
 
 ## 快照重建全维即时生效矩阵（UN-21）
 
-`/.mega_cedar.json` 的授权输入维度由 `src/contract/policy/objects.rs` 与 `mega.cedarschema` 的真实 schema 决定，共八维；`merge_requests` / `issues` 播种为空且不参与求值，不是输入维度。八维与其判定翻转的对应关系逐维锁定在 `src/contract/policy/mod.rs` 的 `snapshot_matrix` 测试模块（每维一个具名测试函数）：
+`/.mega_cedar.json` 的授权输入维度由 `src/contract/policy/objects.rs` 与 `mega.cedarschema` 的真实 schema 决定，共八维；`changelists`（旧版 `merge_requests` 段仍兼容可读） / `issues` 播种为空且不参与求值，不是输入维度。八维与其判定翻转的对应关系逐维锁定在 `src/contract/policy/mod.rs` 的 `snapshot_matrix` 测试模块（每维一个具名测试函数）：
 
 | 维 | 数据源字段 | 翻转的判定 |
 |---|---|---|
