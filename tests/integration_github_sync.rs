@@ -14774,3 +14774,207 @@ async fn live_manifest_precreate_safe_fields() {
         );
     }
 }
+
+/// `OX-143` VER-1 (AC-1..AC-8):
+/// - Exclusively creates a `0700` per-run directory (rejecting collision),
+///   fsyncs parent dir, writes `<=0600` temp file, fsyncs temp file, atomically
+///   renames `manifest.json`, and fsyncs run dir before permitting `OX-19` POST.
+/// - Every injected durability failure (`parent_dir_fsync`, `temp_file_fsync`,
+///   `atomic_rename`, `run_dir_fsync`) and directory collision fails closed with
+///   ZERO REST requests and leaves restart state clean (uncommitted temp files
+///   never appear as published `manifest.json`).
+/// - Only after all durability steps succeed does the loopback mock receive
+///   exactly one `POST /user/repos` with `manifest.json` already durable on disk.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_manifest_persisted_before_create() {
+    use std::{io::Write, os::unix::fs::PermissionsExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_root = tempfile::TempDir::new().expect("run root tempdir");
+
+    // Loopback mock server recording every repo create POST and checking manifest existence at POST arrival!
+    let post_count = Arc::new(AtomicUsize::new(0));
+    let manifest_existed_at_post = Arc::new(AtomicBool::new(false));
+    let run_root_for_srv = run_root.path().to_path_buf();
+    let ok_uuid = "14300000-1111-4222-8333-444444444444";
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let api_addr = listener.local_addr().expect("addr");
+    let pc_srv = Arc::clone(&post_count);
+    let me_srv = Arc::clone(&manifest_existed_at_post);
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let pc = Arc::clone(&pc_srv);
+            let me = Arc::clone(&me_srv);
+            let root_p = run_root_for_srv.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf).await;
+                pc.fetch_add(1, Ordering::SeqCst);
+                if root_p.join(ok_uuid).join("manifest.json").is_file() {
+                    me.store(true, Ordering::SeqCst);
+                }
+                let body = r#"{"id":143001}"#;
+                let resp = format!(
+                    "HTTP/1.1 201 Created\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let make_dto = |uuid: &str| {
+        serde_json::json!({
+            "kind": "PrecreateManifestSafeDto",
+            "run_uuid": uuid,
+            "reusable": false,
+            "namespace_kind": "personal",
+            "canonical_owner": "Alice-Dev",
+            "repo_name": format!("mega2-gs-live-{uuid}"),
+            "created_at": "2026-11-30T05:22:00Z",
+            "deploy_key_public_fingerprint": "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
+            "repo_id_state": "unconfirmed",
+            "repo_id": null,
+            "repo_node_id": null,
+            "key_id_state": "unconfirmed",
+            "key_id": null,
+            "remote_delete_allowed": false,
+        })
+    };
+
+    let run_gate = |dto: serde_json::Value, fault: Option<&str>| -> (bool, String, String) {
+        let mut cmd = std::process::Command::new(&script);
+        cmd.arg("--persist-precreate-manifest-gate")
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("MEGA_TEST_GITHUB_TOKEN", "ghp_ox143_mock_token")
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{api_addr}"))
+            .env("MEGA_TEST_GITHUB_RUN_ROOT", run_root.path())
+            .env("MEGA_TEST_GITHUB_INVOKE_CREATE_POST", "1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Some(f) = fault {
+            cmd.env("MEGA_TEST_GITHUB_FAULT_MANIFEST_STEP", f);
+        }
+        let mut child = cmd.spawn().expect("spawn manifest gate");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(dto.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait manifest gate");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // AC-3, AC-5, AC-6, AC-7: Every durability fault aborts with ZERO REST POSTs.
+    let fault_cases = [
+        (
+            "14300001-1111-4222-8333-444444444444",
+            "parent_dir_fsync",
+            "parent_dir_fsync_failed",
+            false,
+        ),
+        (
+            "14300002-1111-4222-8333-444444444444",
+            "temp_file_fsync",
+            "temp_file_fsync_failed",
+            false,
+        ),
+        (
+            "14300003-1111-4222-8333-444444444444",
+            "atomic_rename",
+            "atomic_rename_failed",
+            false,
+        ),
+        (
+            "14300004-1111-4222-8333-444444444444",
+            "run_dir_fsync",
+            "run_dir_fsync_failed",
+            true,
+        ),
+    ];
+    for (uuid, fault, expected_reason, manifest_renamed) in fault_cases {
+        let (ok, stdout, stderr) = run_gate(make_dto(uuid), Some(fault));
+        assert!(!ok, "fault {fault} must fail closed");
+        assert_eq!(stdout.trim(), "null");
+        assert!(
+            stderr.contains(&format!("guard_reason={expected_reason}")),
+            "expected {expected_reason} in stderr: {stderr}"
+        );
+        let mpath = run_root.path().join(uuid).join("manifest.json");
+        assert_eq!(
+            mpath.exists(),
+            manifest_renamed,
+            "manifest visibility mismatch for {fault}"
+        );
+    }
+    assert_eq!(
+        post_count.load(Ordering::SeqCst),
+        0,
+        "all durability faults must emit zero REST POSTs"
+    );
+
+    // AC-1: Pre-existing run_dir collision fails closed with zero REST POSTs and preserves old content.
+    let collision_uuid = "14300099-1111-4222-8333-444444444444";
+    let collision_dir = run_root.path().join(collision_uuid);
+    std::fs::create_dir_all(&collision_dir).unwrap();
+    let sentinel = collision_dir.join("sentinel.txt");
+    std::fs::write(&sentinel, "OLD-RUN").unwrap();
+    let (ok_col, out_col, err_col) = run_gate(make_dto(collision_uuid), None);
+    assert!(!ok_col, "run_dir collision must fail closed");
+    assert_eq!(out_col.trim(), "null");
+    assert!(
+        err_col.contains("guard_reason=run_dir_collision"),
+        "stderr={err_col}"
+    );
+    assert_eq!(std::fs::read_to_string(&sentinel).unwrap(), "OLD-RUN");
+    assert_eq!(post_count.load(Ordering::SeqCst), 0);
+
+    // AC-1..AC-8: Clean run persists 0700 dir + 0600 manifest, then invokes exactly one POST.
+    let (ok, stdout, stderr) = run_gate(make_dto(ok_uuid), None);
+    assert!(ok, "stderr={stderr}");
+    let permit: serde_json::Value = serde_json::from_str(&stdout).expect("permit json");
+    assert_eq!(permit["kind"], "CreateRepoPostPermit");
+    assert_eq!(permit["durable_committed"], true);
+    assert_eq!(permit["create_post_permitted"], true);
+    assert_eq!(permit["create_post_status"], 201);
+    assert_eq!(post_count.load(Ordering::SeqCst), 1);
+    assert!(
+        manifest_existed_at_post.load(Ordering::SeqCst),
+        "manifest.json must already be durably published when create POST arrives"
+    );
+
+    let run_dir = run_root.path().join(ok_uuid);
+    let manifest_path = run_dir.join("manifest.json");
+    assert_eq!(
+        std::fs::metadata(&run_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        std::fs::metadata(&manifest_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600
+    );
+    let persisted: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap())
+            .expect("restart read manifest");
+    assert_eq!(persisted["run_uuid"], ok_uuid);
+    assert_eq!(persisted["repo_id_state"], "unconfirmed");
+    assert_eq!(persisted["key_id_state"], "unconfirmed");
+
+    srv.abort();
+}

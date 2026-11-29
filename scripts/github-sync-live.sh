@@ -1279,6 +1279,169 @@ print(serialized)
 '
 }
 
+# OX-143 AC-1..AC-8: Durable pre-create manifest persistence gate before OX-19
+# repo create POST. Exclusively creates 0700 run_dir (rejecting collision),
+# fsyncs parent dir, writes <=0600 temp file, fsyncs temp file, atomically
+# renames to manifest.json, and fsyncs run_dir. Only after all durability steps
+# succeed does it emit CreateRepoPostPermit (and optionally call mock POST when
+# MEGA_TEST_GITHUB_INVOKE_CREATE_POST=1 on loopback). Any persistence failure
+# sends zero REST requests.
+persist_precreate_manifest_gate_from_stdin() {
+    local run_root="${MEGA_TEST_GITHUB_RUN_ROOT:-${TMPDIR:-/tmp}/mega2-gs-live-runs}"
+    local invoke_post="${MEGA_TEST_GITHUB_INVOKE_CREATE_POST:-0}"
+    if [[ "$invoke_post" == "1" ]]; then
+        require_live_opt_in
+        require_live_pat_present
+        require_loopback_api_base_while_dispatch_disabled
+    fi
+
+    MEGA_RUN_ROOT="$run_root" \
+    MEGA_INVOKE_POST="$invoke_post" \
+    MEGA_API_BASE="${MEGA_TEST_GITHUB_API_BASE:-}" \
+    MEGA_FAULT_STEP="${MEGA_TEST_GITHUB_FAULT_MANIFEST_STEP:-}" \
+    python3 -c '
+import json, os, re, stat, sys, urllib.error, urllib.request
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+run_root = os.environ["MEGA_RUN_ROOT"]
+invoke_post = os.environ.get("MEGA_INVOKE_POST") == "1"
+api_base = os.environ.get("MEGA_API_BASE", "").rstrip("/")
+fault_step = os.environ.get("MEGA_FAULT_STEP", "")
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=precreate_manifest_persist guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+try:
+    dto = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_dto_json")
+
+if not isinstance(dto, dict) or dto.get("kind") != "PrecreateManifestSafeDto":
+    fail("missing_ox207_safe_dto")
+
+run_uuid = dto.get("run_uuid")
+ns_kind = dto.get("namespace_kind")
+owner = dto.get("canonical_owner")
+repo_name = dto.get("repo_name")
+if (
+    not isinstance(run_uuid, str) or not UUID_RE.match(run_uuid)
+    or ns_kind not in ("personal", "org")
+    or not isinstance(owner, str) or not owner
+    or not isinstance(repo_name, str) or repo_name != f"mega2-gs-live-{run_uuid}"
+    or dto.get("repo_id_state") != "unconfirmed"
+    or dto.get("key_id_state") != "unconfirmed"
+):
+    fail("incomplete_ox207_safe_dto")
+
+os.makedirs(run_root, mode=0o700, exist_ok=True)
+run_dir = os.path.join(run_root, run_uuid)
+manifest_path = os.path.join(run_dir, "manifest.json")
+tmp_path = os.path.join(run_dir, f".manifest.json.tmp.{os.getpid()}")
+
+# AC-1 & AC-2: Exclusive create of 0700 run_dir (reject collision, never reuse).
+old_umask = os.umask(0o077)
+try:
+    try:
+        os.mkdir(run_dir, 0o700)
+    except FileExistsError:
+        fail("run_dir_collision")
+    except OSError:
+        fail("run_dir_create_failed")
+    os.chmod(run_dir, 0o700)
+
+    # AC-3: fsync parent directory before writing manifest.
+    if fault_step == "parent_dir_fsync":
+        fail("parent_dir_fsync_failed")
+    try:
+        fsync_dir(run_root)
+    except OSError:
+        fail("parent_dir_fsync_failed")
+
+    # AC-4: Create temp manifest file with mode <= 0600.
+    payload_bytes = (json.dumps(dto, sort_keys=True) + "\n").encode("utf-8")
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError:
+        fail("temp_file_create_failed")
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, payload_bytes)
+        # AC-5: fsync temp file data before publish.
+        if fault_step == "temp_file_fsync":
+            fail("temp_file_fsync_failed")
+        os.fsync(fd)
+    except SystemExit:
+        raise
+    except OSError:
+        fail("temp_file_fsync_failed")
+    finally:
+        os.close(fd)
+
+    # AC-6: Atomic rename to publish manifest.
+    if fault_step == "atomic_rename":
+        fail("atomic_rename_failed")
+    try:
+        os.replace(tmp_path, manifest_path)
+    except OSError:
+        fail("atomic_rename_failed")
+
+    # AC-7: fsync manifest directory.
+    if fault_step == "run_dir_fsync":
+        fail("run_dir_fsync_failed")
+    try:
+        fsync_dir(run_dir)
+    except OSError:
+        fail("run_dir_fsync_failed")
+finally:
+    os.umask(old_umask)
+
+# AC-8: Only after all durable persistence steps succeed is create POST permitted.
+post_status = None
+if invoke_post:
+    token = os.environ["MEGA_TEST_GITHUB_TOKEN"]
+    req_path = "/user/repos" if ns_kind == "personal" else f"/orgs/{owner}/repos"
+    body = json.dumps({"name": repo_name, "private": True, "auto_init": False}).encode("utf-8")
+    req = urllib.request.Request(
+        f"{api_base}{req_path}",
+        data=body,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "mega2-github-sync-live-harness",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            post_status = resp.status
+    except urllib.error.HTTPError as exc:
+        post_status = exc.code
+    except Exception:
+        fail("create_post_transport_error")
+
+print(json.dumps({
+    "kind": "CreateRepoPostPermit",
+    "durable_committed": True,
+    "create_post_permitted": True,
+    "run_uuid": run_uuid,
+    "run_dir": os.path.abspath(run_dir),
+    "manifest_path": os.path.abspath(manifest_path),
+    "create_post_status": post_status,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -1292,7 +1455,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto)
+            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate)
                 mode="$1"
                 shift
                 ;;
@@ -1354,6 +1517,10 @@ main() {
     fi
     if [[ "$mode" == "--build-precreate-manifest-safe-dto" ]]; then
         build_precreate_manifest_safe_dto_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--persist-precreate-manifest-gate" ]]; then
+        persist_precreate_manifest_gate_from_stdin
         exit 0
     fi
 
