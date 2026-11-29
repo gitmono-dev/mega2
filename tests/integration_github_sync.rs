@@ -12484,3 +12484,108 @@ async fn live_namespace_route_selection() {
     rest_task.abort();
     ssh_task.abort();
 }
+
+/// `OX-150` VER-1 (AC-1..AC-3):
+/// - Two consecutive runs generate distinct fresh UUIDs and distinct unique
+///   repository names embedding their run UUID.
+/// - Outputs immutable `expected_owner`, `expected_repo_name`, and `OX-97`
+///   route without making any REST/SSH requests or echoing credentials.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_unique_repo_name_and_identity_input() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+
+    let rest_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock rest");
+    let rest_addr = rest_listener.local_addr().unwrap();
+    let ssh_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock ssh");
+    let ssh_addr = ssh_listener.local_addr().unwrap();
+
+    let rest_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ssh_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rest_hits_c = Arc::clone(&rest_hits);
+    let rest_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = rest_listener.accept().await {
+            rest_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let ssh_hits_c = Arc::clone(&ssh_hits);
+    let ssh_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = ssh_listener.accept().await {
+            ssh_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    let sentinel_pat = "ghp_ox150_secret_never_echo";
+    let run_once = || {
+        let out = std::process::Command::new(&script)
+            .arg("--preflight-repo-identity")
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+            .env("MEGA_TEST_GITHUB_NAMESPACE", "acme-owner")
+            .env("MEGA_TEST_GITHUB_NAMESPACE_KIND", "org")
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{rest_addr}"))
+            .env("MEGA_TEST_GITHUB_SSH_HOST", ssh_addr.to_string())
+            .output()
+            .expect("execute preflight-repo-identity");
+        assert!(
+            out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!stdout.contains(sentinel_pat) && !stderr.contains(sentinel_pat));
+        serde_json::from_str::<serde_json::Value>(&stdout).expect("valid identity json")
+    };
+
+    let run1 = run_once();
+    let run2 = run_once();
+
+    let uuid1 = run1["run_uuid"].as_str().expect("run1 uuid");
+    let uuid2 = run2["run_uuid"].as_str().expect("run2 uuid");
+    assert!(
+        uuid::Uuid::parse_str(uuid1).is_ok(),
+        "invalid uuid1: {uuid1}"
+    );
+    assert!(
+        uuid::Uuid::parse_str(uuid2).is_ok(),
+        "invalid uuid2: {uuid2}"
+    );
+    assert_ne!(
+        uuid1, uuid2,
+        "AC-1: consecutive runs must generate distinct UUIDs"
+    );
+
+    let name1 = run1["expected_repo_name"].as_str().expect("name1");
+    let name2 = run2["expected_repo_name"].as_str().expect("name2");
+    assert!(name1.contains(uuid1), "AC-1: repo name must embed run UUID");
+    assert!(name2.contains(uuid2), "AC-1: repo name must embed run UUID");
+    assert_ne!(
+        name1, name2,
+        "AC-1: consecutive runs must not reuse repo name"
+    );
+
+    // AC-2: Expected owner/name + OX-97 route handed off cleanly.
+    assert_eq!(run1["expected_owner"], "acme-owner");
+    assert_eq!(run1["namespace_kind"], "org");
+    assert_eq!(run1["create_method"], "POST");
+    assert_eq!(run1["create_path"], "/orgs/acme-owner/repos");
+
+    // AC-3: Zero network traffic and no REST DELETE request in script.
+    let script_src = std::fs::read_to_string(&script).expect("read script");
+    assert!(
+        !script_src.contains("-X DELETE") && !script_src.contains("--request DELETE"),
+        "OX-150 must not introduce REST DELETE"
+    );
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(rest_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(ssh_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    rest_task.abort();
+    ssh_task.abort();
+}

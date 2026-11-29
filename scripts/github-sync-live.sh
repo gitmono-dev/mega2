@@ -101,6 +101,19 @@ select_create_repo_route() {
     esac
 }
 
+# OX-150 AC-1..AC-3: Generate immutable per-run UUID, unique repository name,
+# and expected owner/name identity input for OX-146 / OX-42. Pure local
+# generator; holds no REST client or DELETE capability.
+RUN_UUID=""
+EXPECTED_OWNER=""
+EXPECTED_REPO_NAME=""
+build_run_repo_identity() {
+    local namespace="$1"
+    RUN_UUID="$(python3 -c 'import uuid; print(uuid.uuid4())')"
+    EXPECTED_OWNER="$namespace"
+    EXPECTED_REPO_NAME="mega2-gs-live-${RUN_UUID}"
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -113,7 +126,7 @@ main() {
     local mode="--live"
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route)
+            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity)
                 mode="$1"
                 shift
                 ;;
@@ -150,6 +163,15 @@ main() {
 
     if [[ "$mode" == "--preflight-route" ]]; then
         printf 'create_route=%s %s\n' "$VALIDATED_CREATE_METHOD" "$VALIDATED_CREATE_PATH"
+        exit 0
+    fi
+
+    # OX-150 AC-1..AC-3: Generate fresh run UUID + expected owner/name identity input.
+    build_run_repo_identity "$VALIDATED_NAMESPACE"
+
+    if [[ "$mode" == "--preflight-repo-identity" ]]; then
+        python3 -c 'import json, sys; print(json.dumps({"run_uuid": sys.argv[1], "namespace_kind": sys.argv[2], "create_method": sys.argv[3], "create_path": sys.argv[4], "expected_owner": sys.argv[5], "expected_repo_name": sys.argv[6]}))' \
+            "$RUN_UUID" "$VALIDATED_NAMESPACE_KIND" "$VALIDATED_CREATE_METHOD" "$VALIDATED_CREATE_PATH" "$EXPECTED_OWNER" "$EXPECTED_REPO_NAME"
         exit 0
     fi
 
