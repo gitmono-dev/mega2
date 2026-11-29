@@ -37,6 +37,18 @@ pub enum AdvertisedOid {
     Present(String),
 }
 
+impl AdvertisedOid {
+    /// Normalize a raw SSH-advertised tip string into [`AdvertisedOid`] (`OX-91`).
+    pub fn from_raw_tip(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.bytes().all(|b| b == b'0') {
+            Self::AbsentOrZero
+        } else {
+            Self::Present(trimmed.to_owned())
+        }
+    }
+}
+
 /// Closed four-variant Q4 poll classification enum (`OX-126` AC-2).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PollClassification {
@@ -128,6 +140,40 @@ pub fn classify_existing_cursor(
             has_in_flight,
         },
     }
+}
+
+/// Pure Q4 classifier covering both existing cursors (`OX-54`) and empty
+/// cursors without an `in_flight` intent (`OX-91` AC-1..AC-3).
+///
+/// - `last_pushed == None`, `in_flight == None`, remote absent/zero -> `FirstCreate`
+/// - `last_pushed == None`, `in_flight == None`, remote non-zero -> `RemoteDiverged`
+///   (never infers that remote already accepted a local first push)
+/// - `last_pushed == None`, `in_flight == Some(_)` is handled by `OX-122`.
+pub struct EmptyWithoutIntentPollClassifier;
+
+impl PollClassifier for EmptyWithoutIntentPollClassifier {
+    fn classify(snapshot: &PollSnapshot, advertised: &AdvertisedOid) -> PollClassification {
+        classify_empty_without_intent(snapshot, advertised)
+    }
+}
+
+/// Pure classification for an empty cursor (`last_pushed == None`) without any
+/// persisted `in_flight` intent (`OX-91` AC-1..AC-3); falls back to
+/// [`classify_existing_cursor`] when `last_pushed.is_some()`.
+pub fn classify_empty_without_intent(
+    snapshot: &PollSnapshot,
+    advertised: &AdvertisedOid,
+) -> PollClassification {
+    if snapshot.last_pushed.is_none() && snapshot.in_flight.is_none() {
+        return match advertised {
+            AdvertisedOid::AbsentOrZero => PollClassification::FirstCreate,
+            AdvertisedOid::Present(tip) => PollClassification::RemoteDiverged {
+                observed_remote_oid: tip.clone(),
+                has_in_flight: false,
+            },
+        };
+    }
+    classify_existing_cursor(snapshot, advertised)
 }
 
 #[cfg(test)]
@@ -318,6 +364,56 @@ mod tests {
             classify_existing_cursor(&snap_no_intent, &AdvertisedOid::AbsentOrZero),
             PollClassification::RemoteDiverged {
                 observed_remote_oid: ZERO_OID.to_owned(),
+                has_in_flight: false,
+            }
+        );
+    }
+
+    /// `OX-91` VER-1 (AC-1..AC-3):
+    /// - Empty cursor (`last_pushed == None`, `in_flight == None`) + absent or
+    ///   all-zero remote tip -> `FirstCreate`.
+    /// - Empty cursor without intent + any non-zero remote OID ->
+    ///   `RemoteDiverged { has_in_flight: false }` (never infers remote
+    ///   accepted a local first push).
+    /// - Strictly implements `OX-126`'s pure `PollClassifier` interface.
+    #[test]
+    fn classify_empty_without_intent() {
+        use super::{EmptyWithoutIntentPollClassifier, ZERO_OID, classify_empty_without_intent};
+
+        // AC-3: Pure signature boundary.
+        let classify_fn: fn(&PollSnapshot, &AdvertisedOid) -> PollClassification =
+            EmptyWithoutIntentPollClassifier::classify;
+
+        let empty = PollSnapshot {
+            binding_id: "new-bind".to_owned(),
+            path: "/project/new".to_owned(),
+            remote: "acme/new".to_owned(),
+            generation: 0,
+            is_parked: false,
+            last_pushed: None,
+            in_flight: None,
+        };
+
+        // AC-1: absent or all-zero remote main -> FirstCreate.
+        assert_eq!(
+            classify_fn(&empty, &AdvertisedOid::AbsentOrZero),
+            PollClassification::FirstCreate
+        );
+        assert_eq!(
+            classify_empty_without_intent(&empty, &AdvertisedOid::from_raw_tip("")),
+            PollClassification::FirstCreate
+        );
+        assert_eq!(
+            classify_empty_without_intent(&empty, &AdvertisedOid::from_raw_tip(ZERO_OID)),
+            PollClassification::FirstCreate
+        );
+
+        // AC-2: non-zero remote OID on empty cursor without intent -> RemoteDiverged.
+        let remote_oid = "4".repeat(40);
+        assert_eq!(
+            classify_fn(&empty, &AdvertisedOid::from_raw_tip(&remote_oid)),
+            PollClassification::RemoteDiverged {
+                observed_remote_oid: remote_oid,
                 has_in_flight: false,
             }
         );
