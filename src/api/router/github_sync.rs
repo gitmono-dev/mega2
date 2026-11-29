@@ -19,7 +19,7 @@ use crate::{
     ceres::{
         api_service::cache::GitObjectCache,
         github_sync::{
-            send_pack::{self, ForceReportFailureKind, ZERO_OID},
+            send_pack::{self, ForceReportFailureKind, ForceReportOutcome, ZERO_OID},
             ssh,
             worker::{
                 ForceConvergenceOutcome, ForceExecutionResult, GithubSyncWorker, ValidatedForce,
@@ -1428,6 +1428,69 @@ pub async fn post_binding_cursor_reset(
     )
     .await?;
     Ok((status, Json(dto)))
+}
+
+/// Pure immutable route outcome for operator `force` / `cursor-reset` commands
+/// used by `OX-114` event eligibility classification.
+///
+/// Consumes `OX-106`'s already-classified [`ForceReportOutcome`] directly
+/// without re-parsing `ng`, unpack, or timeout wire output, and carries zero
+/// emitter, cursor, or outbox handles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OperatorForceOrResetOutcome {
+    /// `OX-106` classified [`ForceReportOutcome::Success`] AND `OX-102` cursor
+    /// CAS committed at `generation`.
+    ForceCommitted {
+        report: ForceReportOutcome,
+        generation: i64,
+    },
+    /// `OX-106` classified a force failure (`ForceReportOutcome::Failure(_)`).
+    ForceReportFailed(ForceReportOutcome),
+    /// Stale `generation` cursor CAS failed (409 `cursor_cas_conflict`).
+    StaleGenerationCasFailed,
+    /// Stale expected tips precondition failed (409 `precondition_mismatch`).
+    ExpectedTipsConflict409,
+    /// Caller lacked explicit `force` scope (403 `forbidden`).
+    MissingForceScope403,
+    /// `cursor-reset` succeeded (200) — explicitly a non-event transition (`OX-104`).
+    CursorResetSucceeded { generation: i64 },
+}
+
+/// Pure immutable proof of a committed operator `force` push transition
+/// eligible for `OX-90` `pushed` event emission (`OX-114` AC-6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommittedOperatorPushTransition {
+    pub generation: i64,
+}
+
+/// Pure route-outcome eligibility classifier for operator `force` / `cursor-reset`
+/// `github_sync.state_changed` events (`OX-114` AC-1..AC-6).
+///
+/// Maps ONLY `ForceCommitted { report: ForceReportOutcome::Success, generation }`
+/// to `Some(CommittedOperatorPushTransition { generation })`. Every other
+/// outcome — stale generation CAS failure, stale expected tips 409, missing
+/// force scope 403, `cursor-reset` 200, and any `OX-106` failure classification —
+/// maps to `None`. Never calls an emitter or re-parses receive-pack wire output.
+pub fn classify_operator_force_or_reset_event_eligibility(
+    outcome: &OperatorForceOrResetOutcome,
+) -> Option<CommittedOperatorPushTransition> {
+    match outcome {
+        OperatorForceOrResetOutcome::ForceCommitted {
+            report: ForceReportOutcome::Success,
+            generation,
+        } => Some(CommittedOperatorPushTransition {
+            generation: *generation,
+        }),
+        OperatorForceOrResetOutcome::ForceCommitted {
+            report: ForceReportOutcome::Failure { .. },
+            ..
+        }
+        | OperatorForceOrResetOutcome::ForceReportFailed(_)
+        | OperatorForceOrResetOutcome::StaleGenerationCasFailed
+        | OperatorForceOrResetOutcome::ExpectedTipsConflict409
+        | OperatorForceOrResetOutcome::MissingForceScope403
+        | OperatorForceOrResetOutcome::CursorResetSucceeded { .. } => None,
+    }
 }
 
 /// Fixed, redacted HTTP 200 response DTO for `POST .../force` (`OX-18`).
@@ -4468,5 +4531,101 @@ mod tests {
             Some(CommittedAbortTransition { generation: 9 })
         );
         assert_eq!(classifier(&AbortCommitResult::IdempotentParked), None);
+    }
+
+    /// `OX-114` VER-1 (AC-5, AC-6):
+    /// - `OX-106` `ForceReportOutcome::Success` + committed cursor CAS maps to
+    ///   `Some(CommittedOperatorPushTransition { generation })`.
+    /// - Every `OX-106` `ForceReportOutcome::Failure(_)` variant (`RefNg`,
+    ///   `UnpackFailed`, `Timeout`, `NonZeroExit`, `ExitSignal`,
+    ///   `MissingExitStatus`, `IncompleteOrDisconnect`) maps to `None` directly
+    ///   without re-parsing wire output.
+    #[test]
+    fn operator_event_eligibility_force_results() {
+        use super::{
+            CommittedOperatorPushTransition, ForceReportFailureKind, ForceReportOutcome,
+            OperatorForceOrResetOutcome, classify_operator_force_or_reset_event_eligibility,
+        };
+
+        // Compile-time pure classifier boundary.
+        let classifier: fn(
+            &OperatorForceOrResetOutcome,
+        ) -> Option<CommittedOperatorPushTransition> =
+            classify_operator_force_or_reset_event_eligibility;
+
+        // AC-6: OX-106 Success + committed cursor CAS -> Some(committed transition).
+        assert_eq!(
+            classifier(&OperatorForceOrResetOutcome::ForceCommitted {
+                report: ForceReportOutcome::Success,
+                generation: 17,
+            }),
+            Some(CommittedOperatorPushTransition { generation: 17 })
+        );
+
+        // AC-5: Every OX-106 Failure variant -> None (both via ForceReportFailed
+        // and defensively even if paired with ForceCommitted).
+        let failures = [
+            ForceReportFailureKind::RefNg,
+            ForceReportFailureKind::UnpackFailed,
+            ForceReportFailureKind::Timeout,
+            ForceReportFailureKind::NonZeroExit { exit_code: 1 },
+            ForceReportFailureKind::ExitSignal,
+            ForceReportFailureKind::MissingExitStatus,
+            ForceReportFailureKind::IncompleteOrDisconnect,
+        ];
+        for kind in failures {
+            assert_eq!(
+                classifier(&OperatorForceOrResetOutcome::ForceReportFailed(
+                    ForceReportOutcome::Failure { kind }
+                )),
+                None,
+                "OX-106 failure {kind:?} must map to None"
+            );
+            assert_eq!(
+                classifier(&OperatorForceOrResetOutcome::ForceCommitted {
+                    report: ForceReportOutcome::Failure { kind },
+                    generation: 17,
+                }),
+                None,
+                "defensive ForceCommitted with OX-106 failure {kind:?} must map to None"
+            );
+        }
+    }
+
+    /// `OX-114` VER-2 (AC-1..AC-4):
+    /// - Stale generation CAS failure -> `None`.
+    /// - Stale expected tips 409 -> `None`.
+    /// - Missing force scope 403 -> `None`.
+    /// - `cursor-reset` 200 success -> `None`.
+    #[test]
+    fn operator_event_eligibility_rejections_and_reset() {
+        use super::{
+            OperatorForceOrResetOutcome, classify_operator_force_or_reset_event_eligibility,
+        };
+
+        assert_eq!(
+            classify_operator_force_or_reset_event_eligibility(
+                &OperatorForceOrResetOutcome::StaleGenerationCasFailed
+            ),
+            None
+        );
+        assert_eq!(
+            classify_operator_force_or_reset_event_eligibility(
+                &OperatorForceOrResetOutcome::ExpectedTipsConflict409
+            ),
+            None
+        );
+        assert_eq!(
+            classify_operator_force_or_reset_event_eligibility(
+                &OperatorForceOrResetOutcome::MissingForceScope403
+            ),
+            None
+        );
+        assert_eq!(
+            classify_operator_force_or_reset_event_eligibility(
+                &OperatorForceOrResetOutcome::CursorResetSucceeded { generation: 5 }
+            ),
+            None
+        );
     }
 }
