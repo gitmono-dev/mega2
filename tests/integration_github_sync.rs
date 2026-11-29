@@ -11129,3 +11129,373 @@ async fn poll_round_dispatch_self_and_diverged() {
     drop_worker_db(&db_name).await;
     mega2_core::github_sync::clear_held();
 }
+
+/// `OX-132` VER-1 (AC-1..AC-3):
+/// - `RemoteUnchanged` on a `parked` binding WITHOUT `in_flight` dispatches to
+///   `OX-63` (`RecoveredToIdle`, eventless, zero `github_sync.state_changed`).
+/// - `RemoteUnchanged` on a `parked` binding WITH `in_flight` runs `OX-94`
+///   eligibility then dispatches to `OX-116` (`PromotedParkedIntent`, preserving
+///   original intent tuple, never `idle + in_flight`).
+/// - Non-parked `RemoteUnchanged` and `FirstCreate` remain `NoTransition`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_round_unchanged_recovery_dispatch() {
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            GithubSyncCursorStorage, PollRecoverIdleOutcome, PollRetryPromoteOutcome,
+            PollRoundDispatchOutcome, PrepareIntentRequest, SshPollAdvertiser, SyncIntentKey,
+            b3_it::StorageConnector, run_poll_round,
+        },
+    };
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    use tokio_util::sync::CancellationToken;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let c1 = "1".repeat(40);
+    let c2 = "2".repeat(40);
+    let c3 = "3".repeat(40);
+    let current_tip = Arc::new(Mutex::new(c1.clone()));
+    let received_sessions = Arc::new(Mutex::new(Vec::new()));
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox132.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&received_sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let b_no_intent = GithubSyncBinding {
+        id: "bind-ox132-no-intent".to_owned(),
+        path: "/org/ox132-no-intent".to_owned(),
+        remote: "acme/ox132".to_owned(),
+    };
+    let b_with_intent = GithubSyncBinding {
+        id: "bind-ox132-with-intent".to_owned(),
+        path: "/org/ox132-with-intent".to_owned(),
+        remote: "acme/ox132".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![b_no_intent.clone(), b_with_intent.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    {
+        let mono = storage.mono_storage();
+        mono.base
+            .get_connection()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO github_sync_cursor \
+                     (binding_id, path, remote, last_pushed, generation, state, park_reason) \
+                 VALUES ('bind-ox132-no-intent', '/org/ox132-no-intent', 'acme/ox132', $1, 4, 'parked', 'remote_diverged:observed=3333333333333333333333333333333333333333'), \
+                        ('bind-ox132-with-intent', '/org/ox132-with-intent', 'acme/ox132', $1, 2, 'idle', NULL)",
+                [c1.clone().into()],
+            ))
+            .await
+            .expect("seed cursors");
+    }
+    let prep = cursor_storage
+        .prepare_in_flight_intent(&PrepareIntentRequest {
+            key: SyncIntentKey {
+                binding_id: "bind-ox132-with-intent".to_owned(),
+                remote: "acme/ox132".to_owned(),
+                local_oid: c2.clone(),
+                remote_old: c1.clone(),
+            },
+            path: "/org/ox132-with-intent".to_owned(),
+            config_identity: Some("cfg-ox132".to_owned()),
+            outbox_row_id: Some(13201),
+        })
+        .await
+        .expect("prepare intent");
+    cursor_storage
+        .poll_park_diverged_with_intent_cas(
+            "bind-ox132-with-intent",
+            "acme/ox132",
+            prep.cursor.generation,
+            &c2,
+            &c1,
+            &c3,
+        )
+        .await
+        .expect("park with intent");
+
+    let delivered = Arc::new(Mutex::new(Vec::<(String, bytes::Bytes)>::new()));
+    let emitter = build_sync_event_emitter_for_it(
+        &storage.config(),
+        "inst-ox132",
+        8,
+        &["/org/ox132-no-intent", "/org/ox132-with-intent"],
+        Arc::new(SyncEventCaptureTransport {
+            delivered: Arc::clone(&delivered),
+        }),
+    );
+    let advertiser = SshPollAdvertiser::new(sync_cfg);
+    let cancel = CancellationToken::new();
+
+    // AC-1: RemoteUnchanged + parked + no intent -> OX-63 RecoveredToIdle (eventless).
+    let r1 = run_poll_round(
+        &b_no_intent,
+        &cursor_storage,
+        &advertiser,
+        Some(&emitter),
+        &cancel,
+    )
+    .await
+    .expect("round recover idle");
+    match r1 {
+        PollRoundDispatchOutcome::RecoveredToIdle(PollRecoverIdleOutcome::RecoveredToIdle {
+            cursor,
+        }) => {
+            assert_eq!(cursor.state, "idle");
+            assert!(cursor.park_reason.is_none());
+            assert_eq!(cursor.generation, 5);
+        }
+        other => panic!("expected RecoveredToIdle, got {other:?}"),
+    }
+
+    // AC-2: RemoteUnchanged + parked + with intent -> OX-94 + OX-116 PromotedParkedIntent.
+    let r2 = run_poll_round(
+        &b_with_intent,
+        &cursor_storage,
+        &advertiser,
+        Some(&emitter),
+        &cancel,
+    )
+    .await
+    .expect("round promote intent");
+    match r2 {
+        PollRoundDispatchOutcome::PromotedParkedIntent(
+            PollRetryPromoteOutcome::PromotedToInFlight { cursor },
+        ) => {
+            assert_eq!(cursor.state, "in_flight");
+            assert!(cursor.park_reason.is_none());
+            assert_eq!(cursor.in_flight_new_oid.as_deref(), Some(c2.as_str()));
+            assert_eq!(cursor.in_flight_remote_old.as_deref(), Some(c1.as_str()));
+        }
+        other => panic!("expected PromotedParkedIntent, got {other:?}"),
+    }
+
+    // AC-3: Repeat polls of now-idle / now-in_flight bindings remain NoTransition.
+    assert_eq!(
+        run_poll_round(
+            &b_no_intent,
+            &cursor_storage,
+            &advertiser,
+            Some(&emitter),
+            &cancel
+        )
+        .await
+        .expect("repeat idle"),
+        PollRoundDispatchOutcome::NoTransition
+    );
+    assert_eq!(
+        run_poll_round(
+            &b_with_intent,
+            &cursor_storage,
+            &advertiser,
+            Some(&emitter),
+            &cancel
+        )
+        .await
+        .expect("repeat in_flight"),
+        PollRoundDispatchOutcome::NoTransition
+    );
+
+    emitter.shutdown().await;
+    assert!(
+        delivered.lock().unwrap().is_empty(),
+        "unchanged recovery transitions must emit zero storage events"
+    );
+    assert!(
+        received_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|s| s.is_empty())
+    );
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}
+
+/// `OX-132` VER-2 (AC-4):
+/// - Advertise failure terminates the poll round with `PollRoundError::Once`
+///   without touching the cursor or selecting any alternate branch.
+/// - Stale generation CAS conflict terminates the round with `CasConflict`
+///   without falling back to another branch, emitting events, or writing Git.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_round_error_no_git_write() {
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            AdvertisedOid, GithubSyncCursorStorage, PollAdvertiseError, PollAdvertiser,
+            PollClassification, PollOnceError, PollOnceVerdict, PollRecoverIdleOutcome,
+            PollRoundDispatchOutcome, PollRoundError, PollSnapshot, b3_it::StorageConnector,
+            dispatch_poll_verdict, run_poll_round,
+        },
+    };
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    use tokio_util::sync::CancellationToken;
+
+    struct FailingAdvertiser;
+    impl PollAdvertiser for FailingAdvertiser {
+        fn advertise_main_tip<'a>(
+            &'a self,
+            _remote: &'a str,
+            _cancel: &'a CancellationToken,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<AdvertisedOid, PollAdvertiseError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async {
+                Err(PollAdvertiseError::Connect {
+                    message: "injected advertise outage".to_owned(),
+                })
+            })
+        }
+    }
+
+    let _hold = IT_HOLD.lock().await;
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let c1 = "1".repeat(40);
+    let binding = GithubSyncBinding {
+        id: "bind-ox132-err".to_owned(),
+        path: "/org/ox132-err".to_owned(),
+        remote: "acme/ox132-err".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        bindings: vec![binding.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    {
+        let mono = storage.mono_storage();
+        mono.base
+            .get_connection()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO github_sync_cursor \
+                     (binding_id, path, remote, last_pushed, generation, state, park_reason) \
+                 VALUES ('bind-ox132-err', '/org/ox132-err', 'acme/ox132-err', $1, 10, 'parked', 'remote_diverged:observed=3333333333333333333333333333333333333333')",
+                [c1.clone().into()],
+            ))
+            .await
+            .expect("seed cursor");
+    }
+    let before = cursor_storage
+        .get_cursor("bind-ox132-err")
+        .await
+        .unwrap()
+        .unwrap();
+
+    let delivered = Arc::new(Mutex::new(Vec::<(String, bytes::Bytes)>::new()));
+    let emitter = build_sync_event_emitter_for_it(
+        &storage.config(),
+        "inst-ox132-err",
+        4,
+        &["/org/ox132-err"],
+        Arc::new(SyncEventCaptureTransport {
+            delivered: Arc::clone(&delivered),
+        }),
+    );
+    let cancel = CancellationToken::new();
+
+    // 1. Advertise error is terminal: returns PollRoundError::Once, cursor unchanged.
+    let adv_res = run_poll_round(
+        &binding,
+        &cursor_storage,
+        &FailingAdvertiser,
+        Some(&emitter),
+        &cancel,
+    )
+    .await;
+    assert!(matches!(
+        adv_res,
+        Err(PollRoundError::Once(PollOnceError::Advertise(
+            PollAdvertiseError::Connect { .. }
+        )))
+    ));
+    assert_eq!(
+        cursor_storage
+            .get_cursor("bind-ox132-err")
+            .await
+            .unwrap()
+            .unwrap(),
+        before
+    );
+
+    // 2. Stale generation CAS failure is terminal: returns CasConflict, no alternate branch.
+    let stale_verdict = PollOnceVerdict {
+        snapshot: PollSnapshot {
+            binding_id: "bind-ox132-err".to_owned(),
+            path: "/org/ox132-err".to_owned(),
+            remote: "acme/ox132-err".to_owned(),
+            generation: 9, // stale vs persisted 10
+            is_parked: true,
+            last_pushed: Some(c1.clone()),
+            in_flight: None,
+        },
+        advertised: AdvertisedOid::Present(c1),
+        classification: PollClassification::RemoteUnchanged {
+            has_in_flight: false,
+        },
+    };
+    let cas_res = dispatch_poll_verdict(&stale_verdict, &cursor_storage, Some(&emitter))
+        .await
+        .expect("dispatch stale verdict");
+    assert!(matches!(
+        cas_res,
+        PollRoundDispatchOutcome::RecoveredToIdle(PollRecoverIdleOutcome::CasConflict { .. })
+    ));
+    assert_eq!(
+        cursor_storage
+            .get_cursor("bind-ox132-err")
+            .await
+            .unwrap()
+            .unwrap(),
+        before
+    );
+
+    emitter.shutdown().await;
+    assert!(delivered.lock().unwrap().is_empty());
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}

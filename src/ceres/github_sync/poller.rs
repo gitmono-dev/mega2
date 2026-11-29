@@ -1256,7 +1256,7 @@ impl fmt::Display for PollRoundError {
 impl std::error::Error for PollRoundError {}
 
 /// Result of dispatching a single read-only `OX-61` [`PollOnceVerdict`] through
-/// `OX-121`'s exhaustive Q4 state-transition dispatcher (`OX-121` AC-1..AC-4).
+/// `OX-121`/`OX-132`'s exhaustive Q4 state-transition dispatcher.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PollRoundDispatchOutcome {
     /// `SelfComplete` dispatched to `OX-100` (+ best-effort `OX-93` event on commit).
@@ -1276,17 +1276,25 @@ pub enum PollRoundDispatchOutcome {
         outcome: PollParkOutcome,
         event_disposition: Option<AdmissionDisposition>,
     },
-    /// No cursor transition applied in this round (`RemoteUnchanged`,
-    /// `FirstCreate`, or already-`parked` `RemoteDiverged`).
+    /// `RemoteUnchanged` on a `parked` binding without `in_flight` dispatched
+    /// to `OX-63` (`parked -> idle`, eventless per `OX-104`, `OX-132` AC-1).
+    RecoveredToIdle(PollRecoverIdleOutcome),
+    /// `RemoteUnchanged` on a `parked` binding with `in_flight` passed `OX-94`
+    /// eligibility and dispatched to `OX-116` (`parked -> in_flight`, `OX-132` AC-2).
+    PromotedParkedIntent(PollRetryPromoteOutcome),
+    /// No cursor transition applied in this round (non-parked `RemoteUnchanged`,
+    /// `FirstCreate`, ineligible `RemoteUnchanged`, or already-`parked`
+    /// `RemoteDiverged`).
     NoTransition,
 }
 
-/// Exhaustive single-round Q4 verdict dispatcher (`OX-121` AC-1..AC-4).
+/// Exhaustive single-round Q4 verdict dispatcher (`OX-121` AC-1..AC-4,
+/// `OX-132` AC-1..AC-4).
 ///
 /// Performs a single exhaustive `match` on `verdict.classification`, executing
-/// at most ONE cursor transition (`OX-100`, `OX-92`, or `OX-127`) plus its
-/// best-effort `OX-93` post-commit event hook. Holds zero SSH or Git write
-/// handles.
+/// at most ONE cursor transition (`OX-100`, `OX-92`, `OX-127`, `OX-63`, or
+/// `OX-94` + `OX-116`). CAS conflict or storage errors are terminal with zero
+/// fallback to another branch. Holds zero SSH or Git write handles.
 pub async fn dispatch_poll_verdict(
     verdict: &PollOnceVerdict,
     cursor_storage: &GithubSyncCursorStorage,
@@ -1338,6 +1346,23 @@ pub async fn dispatch_poll_verdict(
                 outcome,
                 event_disposition,
             })
+        }
+        PollClassification::RemoteUnchanged {
+            has_in_flight: false,
+        } if verdict.snapshot.is_parked => {
+            let outcome = apply_poll_recover_parked_to_idle(verdict, cursor_storage).await?;
+            Ok(PollRoundDispatchOutcome::RecoveredToIdle(outcome))
+        }
+        PollClassification::RemoteUnchanged {
+            has_in_flight: true,
+        } if verdict.snapshot.is_parked => {
+            let Some(candidate) =
+                classify_parked_intent_retry(&verdict.snapshot, &verdict.advertised)
+            else {
+                return Ok(PollRoundDispatchOutcome::NoTransition);
+            };
+            let outcome = apply_poll_parked_intent_retry(&candidate, cursor_storage).await?;
+            Ok(PollRoundDispatchOutcome::PromotedParkedIntent(outcome))
         }
         PollClassification::RemoteUnchanged { .. } | PollClassification::FirstCreate => {
             Ok(PollRoundDispatchOutcome::NoTransition)
