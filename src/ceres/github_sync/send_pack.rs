@@ -2,6 +2,7 @@ use std::{collections::BTreeSet, future::Future, io::Write, time::Duration};
 
 use bytes::{Bytes, BytesMut};
 use russh::{ChannelMsg, client};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     ceres::{
@@ -18,7 +19,7 @@ use crate::{
 
 const BRIDGE_CLEANUP_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Error returned by bridged reported-stream receive-pack writes (`OX-72`).
+/// Error returned by bridged reported-stream receive-pack writes (`OX-72`, `OX-26`).
 /// Preserves upstream [`PackStreamError`] verbatim without generalizing it.
 #[derive(Debug, thiserror::Error)]
 pub enum ReceivePackBridgeError {
@@ -26,6 +27,8 @@ pub enum ReceivePackBridgeError {
     PackStream(#[from] PackStreamError),
     #[error("pack bridge closed before clean pack EOF")]
     BridgeClosedEarly,
+    #[error("receive-pack aborted by cancellation handle")]
+    Cancelled,
     #[error("receive-pack transport failed: {0}")]
     Transport(#[from] MegaError),
 }
@@ -358,7 +361,32 @@ impl ReceivePack {
         new_oid: &str,
         bridge: PackBridge,
     ) -> Result<WriteStats, ReceivePackBridgeError> {
+        let never = CancellationToken::new();
+        self.write_bridged_pack_cancellable(new_oid, bridge, &never)
+            .await
+    }
+
+    /// Cancellation-aware variant of [`Self::write_bridged_pack`] (`OX-26` AC-1).
+    ///
+    /// When `cancel` fires while writing a blocked pack or waiting for EOF,
+    /// aborts the SSH channel + TCP socket immediately, drops the relay
+    /// receiver, cancels the bridge (dropping `ReportedPackStream`), and
+    /// bounded-joins both the bridge pump and blocking iterator tasks.
+    pub async fn write_bridged_pack_cancellable(
+        &mut self,
+        new_oid: &str,
+        bridge: PackBridge,
+        cancel: &CancellationToken,
+    ) -> Result<WriteStats, ReceivePackBridgeError> {
         self.ensure_live()?;
+        if cancel.is_cancelled() {
+            self.abort().await;
+            let _ = bridge
+                .control
+                .cancel_and_join(BRIDGE_CLEANUP_JOIN_TIMEOUT)
+                .await;
+            return Err(ReceivePackBridgeError::Cancelled);
+        }
         let plan = build_command_frame(&self.advertisement.main_tip, new_oid, &self.advertisement)?;
         let command_bytes = plan.bytes.len();
         let missing_sideband = plan.missing_sideband;
@@ -376,39 +404,43 @@ impl ReceivePack {
             }
         });
 
-        let send_result: Result<(u64, usize), MegaError> =
-            with_deadline(DeadlineStage::Send, self.deadlines.send, async {
-                self.channel
-                    .data_bytes(Bytes::from(command))
-                    .await
-                    .map_err(|err| {
-                        MegaError::Other(format!(
-                            "github_sync receive-pack command write failed: {err}"
-                        ))
-                    })?;
-                let mut pack_bytes = 0_u64;
-                let mut peak_chunk = 0_usize;
-                while let Some(chunk) = relay_rx.recv().await {
-                    for window in pack_windows(chunk.as_ref()) {
-                        peak_chunk = peak_chunk.max(window.len());
-                        pack_bytes += window.len() as u64;
-                        self.channel
-                            .data_bytes(Bytes::copy_from_slice(window))
-                            .await
-                            .map_err(|err| {
-                                MegaError::Other(format!(
-                                    "github_sync receive-pack pack write failed: {err}"
-                                ))
-                            })?;
-                    }
+        let send_future = with_deadline(DeadlineStage::Send, self.deadlines.send, async {
+            self.channel
+                .data_bytes(Bytes::from(command))
+                .await
+                .map_err(|err| {
+                    MegaError::Other(format!(
+                        "github_sync receive-pack command write failed: {err}"
+                    ))
+                })?;
+            let mut pack_bytes = 0_u64;
+            let mut peak_chunk = 0_usize;
+            while let Some(chunk) = relay_rx.recv().await {
+                for window in pack_windows(chunk.as_ref()) {
+                    peak_chunk = peak_chunk.max(window.len());
+                    pack_bytes += window.len() as u64;
+                    self.channel
+                        .data_bytes(Bytes::copy_from_slice(window))
+                        .await
+                        .map_err(|err| {
+                            MegaError::Other(format!(
+                                "github_sync receive-pack pack write failed: {err}"
+                            ))
+                        })?;
                 }
-                Ok((pack_bytes, peak_chunk))
-            })
-            .await;
+            }
+            Ok((pack_bytes, peak_chunk))
+        });
 
-        let (pack_bytes, peak_chunk) = match send_result {
-            Ok(v) => v,
-            Err(err) => {
+        let send_outcome: Option<Result<(u64, usize), MegaError>> = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            res = send_future => Some(res),
+        };
+
+        let (pack_bytes, peak_chunk) = match send_outcome {
+            Some(Ok(v)) => v,
+            Some(Err(err)) => {
                 // AC-5 & AC-6: abort transport, drop relay receiver so blocking
                 // iterator drops, cancel bridge, and bounded-join OX-33 tasks.
                 self.abort().await;
@@ -416,6 +448,14 @@ impl ReceivePack {
                 let _ = control.cancel_and_join(BRIDGE_CLEANUP_JOIN_TIMEOUT).await;
                 let _ = tokio::time::timeout(BRIDGE_CLEANUP_JOIN_TIMEOUT, blocking_handle).await;
                 return Err(ReceivePackBridgeError::Transport(err));
+            }
+            None => {
+                // OX-26 AC-1: bounded interruption of blocked write_pack + drop reported stream + join.
+                self.abort().await;
+                drop(relay_rx);
+                let _ = control.cancel_and_join(BRIDGE_CLEANUP_JOIN_TIMEOUT).await;
+                let _ = tokio::time::timeout(BRIDGE_CLEANUP_JOIN_TIMEOUT, blocking_handle).await;
+                return Err(ReceivePackBridgeError::Cancelled);
             }
         };
 
@@ -425,22 +465,33 @@ impl ReceivePack {
         match terminal {
             PackBridgeTerminal::CleanEof => {
                 // AC-7: only send SSH channel EOF after clean pack completion.
-                if let Err(err) = with_deadline(DeadlineStage::Send, self.deadlines.send, async {
-                    self.channel.eof().await.map_err(|err| {
-                        MegaError::Other(format!("github_sync receive-pack pack eof failed: {err}"))
-                    })
-                })
-                .await
-                {
-                    self.abort().await;
-                    return Err(ReceivePackBridgeError::Transport(err));
+                let eof_outcome = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    res = with_deadline(DeadlineStage::Send, self.deadlines.send, async {
+                        self.channel.eof().await.map_err(|err| {
+                            MegaError::Other(format!(
+                                "github_sync receive-pack pack eof failed: {err}"
+                            ))
+                        })
+                    }) => Some(res),
+                };
+                match eof_outcome {
+                    Some(Ok(())) => Ok(WriteStats {
+                        command_bytes,
+                        pack_bytes,
+                        peak_chunk,
+                        missing_sideband,
+                    }),
+                    Some(Err(err)) => {
+                        self.abort().await;
+                        Err(ReceivePackBridgeError::Transport(err))
+                    }
+                    None => {
+                        self.abort().await;
+                        Err(ReceivePackBridgeError::Cancelled)
+                    }
                 }
-                Ok(WriteStats {
-                    command_bytes,
-                    pack_bytes,
-                    peak_chunk,
-                    missing_sideband,
-                })
             }
             PackBridgeTerminal::StreamError(pack_err) => {
                 // AC-2, AC-3, AC-4, AC-7: abort receive-pack without EOF/report
@@ -515,7 +566,28 @@ impl ReceivePack {
     }
 
     pub async fn read_report(&mut self, sideband: bool) -> Result<(), MegaError> {
+        let never = CancellationToken::new();
+        self.read_report_cancellable(sideband, &never)
+            .await
+            .map_err(|err| match err {
+                ReceivePackBridgeError::Transport(mega) => mega,
+                other => MegaError::Other(other.to_string()),
+            })
+    }
+
+    /// Cancellation-aware variant of [`Self::read_report`] (`OX-26` AC-1).
+    /// Interrupts blocked `report-status` / `exit-status` waits boundedly when
+    /// `cancel` fires and aborts the underlying SSH channel + TCP socket.
+    pub async fn read_report_cancellable(
+        &mut self,
+        sideband: bool,
+        cancel: &CancellationToken,
+    ) -> Result<(), ReceivePackBridgeError> {
         self.ensure_live()?;
+        if cancel.is_cancelled() {
+            self.abort().await;
+            return Err(ReceivePackBridgeError::Cancelled);
+        }
         let mut transport = ReportTransport::with_budget(self.diag_limit);
         let report_phase = async {
             loop {
@@ -527,16 +599,24 @@ impl ReceivePack {
                 }
             }
         };
-        let after_report =
-            match with_deadline(DeadlineStage::Report, self.deadlines.report, report_phase).await {
-                Ok(outcome) => outcome,
-                Err(err) => {
-                    self.abort().await;
-                    return Err(err);
+        let after_report = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                self.abort().await;
+                return Err(ReceivePackBridgeError::Cancelled);
+            }
+            res = with_deadline(DeadlineStage::Report, self.deadlines.report, report_phase) => {
+                match res {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        self.abort().await;
+                        return Err(ReceivePackBridgeError::Transport(err));
+                    }
                 }
-            };
+            }
+        };
         if let Some(result) = after_report {
-            return result;
+            return result.map_err(ReceivePackBridgeError::Transport);
         }
         let exit_phase = async {
             loop {
@@ -547,11 +627,20 @@ impl ReceivePack {
                 }
             }
         };
-        match with_deadline(DeadlineStage::Report, self.deadlines.exit, exit_phase).await {
-            Ok(()) => Ok(()),
-            Err(err) => {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
                 self.abort().await;
-                Err(err)
+                Err(ReceivePackBridgeError::Cancelled)
+            }
+            res = with_deadline(DeadlineStage::Report, self.deadlines.exit, exit_phase) => {
+                match res {
+                    Ok(()) => Ok(()),
+                    Err(err) => {
+                        self.abort().await;
+                        Err(ReceivePackBridgeError::Transport(err))
+                    }
+                }
             }
         }
     }
@@ -565,7 +654,7 @@ impl ReceivePack {
         Ok(())
     }
 
-    async fn abort(&mut self) {
+    pub(crate) async fn abort(&mut self) {
         self.aborted = true;
         self.tcp_abort.abort();
         abort_channel(&self.channel).await;
@@ -629,7 +718,7 @@ fn accept_advertisement(bytes: &[u8]) -> Result<Advertisement, MegaError> {
     Ok(advertisement)
 }
 
-const REPORT_NG: &str = "report_ng";
+pub(crate) const REPORT_NG: &str = "report_ng";
 const REPORT_UNPACK: &str = "report_unpack";
 const REPORT_INCOMPLETE: &str = "report_incomplete";
 const REPORT_DISCONNECT: &str = "report_disconnect";

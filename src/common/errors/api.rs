@@ -37,6 +37,110 @@ fn parse_error_code(err_str: &str) -> Option<(&str, &str)> {
     Some((code, msg))
 }
 
+/// Closed conflict taxonomy for `[github_sync]` operator HTTP responses (`OX-76`, `OX-45`, `OX-17`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GithubSyncOperatorConflictKind {
+    /// Request `expected_remote_tip` / `expected_local_oid` did not match current state.
+    PreconditionMismatch,
+    /// Cursor SQL CAS lost a concurrent generation race.
+    CursorCasConflict,
+    /// Binding state does not permit the requested operator mutation.
+    StateNotAllowed,
+}
+
+impl GithubSyncOperatorConflictKind {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::PreconditionMismatch => "precondition_mismatch",
+            Self::CursorCasConflict => "cursor_cas_conflict",
+            Self::StateNotAllowed => "state_not_allowed",
+        }
+    }
+
+    pub const fn message(self) -> &'static str {
+        match self {
+            Self::PreconditionMismatch => "operator request precondition did not match",
+            Self::CursorCasConflict => "binding cursor changed concurrently",
+            Self::StateNotAllowed => "binding state does not allow this operator command",
+        }
+    }
+}
+
+/// Allowlisted HTTP error JSON DTO for `[github_sync]` operator routes (`OX-76` AC-3).
+///
+/// Contains strictly fixed `code` and `message` fields — raw credentials,
+/// request contexts, and arbitrary internal error types cannot be attached.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize, utoipa::ToSchema)]
+pub struct GithubSyncOperatorErrorDto {
+    pub code: String,
+    pub message: String,
+}
+
+impl GithubSyncOperatorErrorDto {
+    pub fn from_static(code: &'static str, message: &'static str) -> Self {
+        Self {
+            code: code.to_owned(),
+            message: message.to_owned(),
+        }
+    }
+}
+
+/// Uniform HTTP error projection for `[github_sync]` operator APIs (`OX-76`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GithubSyncOperatorError {
+    Unauthenticated,
+    Forbidden,
+    UnknownBinding,
+    Conflict(GithubSyncOperatorConflictKind),
+    AuditUnavailable,
+    Internal,
+}
+
+impl GithubSyncOperatorError {
+    pub const fn status(self) -> StatusCode {
+        match self {
+            Self::Unauthenticated => StatusCode::UNAUTHORIZED,
+            Self::Forbidden => StatusCode::FORBIDDEN,
+            Self::UnknownBinding => StatusCode::NOT_FOUND,
+            Self::Conflict(_) => StatusCode::CONFLICT,
+            Self::AuditUnavailable | Self::Internal => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+
+    pub fn to_dto(self) -> GithubSyncOperatorErrorDto {
+        match self {
+            Self::Unauthenticated => GithubSyncOperatorErrorDto::from_static(
+                "unauthenticated",
+                "operator authentication required",
+            ),
+            Self::Forbidden => GithubSyncOperatorErrorDto::from_static(
+                "forbidden",
+                "operator token is not authorized for this binding or action",
+            ),
+            Self::UnknownBinding => GithubSyncOperatorErrorDto::from_static(
+                "unknown_binding",
+                "github sync binding not found",
+            ),
+            Self::Conflict(kind) => {
+                GithubSyncOperatorErrorDto::from_static(kind.code(), kind.message())
+            }
+            Self::AuditUnavailable => GithubSyncOperatorErrorDto::from_static(
+                "audit_unavailable",
+                "operator audit recording failed",
+            ),
+            Self::Internal => {
+                GithubSyncOperatorErrorDto::from_static("internal_error", "internal operator error")
+            }
+        }
+    }
+}
+
+impl IntoResponse for GithubSyncOperatorError {
+    fn into_response(self) -> Response {
+        (self.status(), Json(self.to_dto())).into_response()
+    }
+}
+
 #[derive(Debug)]
 pub struct ApiError {
     inner: anyhow::Error,

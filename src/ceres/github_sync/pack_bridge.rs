@@ -124,6 +124,11 @@ pub struct PackBridgeControl {
     pump_handle: Option<tokio::task::JoinHandle<()>>,
 }
 
+/// Timeout error returned by [`PackBridgeControl::cancel_and_join`] (`OX-49`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+#[error("timed out waiting for pack bridge pump task to join")]
+pub struct PackBridgeJoinTimeout;
+
 impl PackBridgeControl {
     /// Signal cancellation to the pump (which drops the upstream stream).
     pub fn cancel(&self) {
@@ -149,12 +154,15 @@ impl PackBridgeControl {
 
     /// Cancel the pump (dropping the upstream stream) and await bounded
     /// completion of the pump and any owned `ReportedPackStream` coordinator.
-    pub async fn cancel_and_join(mut self, timeout: Duration) -> Result<PackBridgeTerminal, ()> {
+    pub async fn cancel_and_join(
+        mut self,
+        timeout: Duration,
+    ) -> Result<PackBridgeTerminal, PackBridgeJoinTimeout> {
         self.cancel();
-        if let Some(handle) = self.pump_handle.take() {
-            if tokio::time::timeout(timeout, handle).await.is_err() {
-                return Err(());
-            }
+        if let Some(handle) = self.pump_handle.take()
+            && tokio::time::timeout(timeout, handle).await.is_err()
+        {
+            return Err(PackBridgeJoinTimeout);
         }
         Ok(self
             .terminal

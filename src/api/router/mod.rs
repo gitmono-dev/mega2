@@ -4,6 +4,7 @@ pub mod bot_router;
 pub mod buck_router;
 pub mod cl_router;
 pub mod commit_router;
+pub mod github_sync;
 pub mod gpg_router;
 pub mod group_router;
 pub mod import_repo_router;

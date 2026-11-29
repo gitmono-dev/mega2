@@ -541,6 +541,7 @@ remote = "git@github.com:example/core.git"
                 path: "/project/core".into(),
                 remote: "git@github.com:example/core.git".into(),
             }],
+            operator_tokens: Vec::new(),
             advertise_timeout_seconds: crate::config::DEFAULT_GITHUB_SYNC_ADVERTISE_TIMEOUT_SECONDS,
             send_timeout_seconds: crate::config::DEFAULT_GITHUB_SYNC_SEND_TIMEOUT_SECONDS,
             report_timeout_seconds: crate::config::DEFAULT_GITHUB_SYNC_REPORT_TIMEOUT_SECONDS,
@@ -683,6 +684,7 @@ fn github_sync_rejects_unknown_key() {
             "ssh_host_key",
             "ssh_key_ref",
             "bindings",
+            "operator_tokens",
             "advertise_timeout_seconds",
             "send_timeout_seconds",
             "report_timeout_seconds",
@@ -693,6 +695,10 @@ fn github_sync_rejects_unknown_key() {
     assert_eq!(
         validate::known_fields("github_sync.bindings").expect("binding schema"),
         ["id", "path", "remote"]
+    );
+    assert_eq!(
+        validate::known_fields("github_sync.operator_tokens").expect("operator token schema"),
+        ["name", "token", "bindings", "actions"]
     );
 
     let value = toml::from_str::<toml::Value>(
@@ -1051,5 +1057,433 @@ fn server_identity_stability_credential_rotation_keeps_server_id() {
     assert_eq!(
         super::loader::reinitialized_server_id(&handle.snapshot().expect("snapshot")),
         Some(STABLE_SERVER_ID)
+    );
+}
+
+#[test]
+fn operator_tokens_syntax_and_scope_defaults() {
+    use crate::config::{Config, GithubSyncOperatorAction};
+    let dir = tempfile::tempdir().expect("temp dir");
+    let base = super::template::config_init_template(dir.path());
+    let toml_body = format!(
+        r#"{base}
+
+[github_sync]
+enabled = true
+ssh_host = "github.com"
+ssh_user = "git"
+ssh_host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+ssh_key_ref = "vault://secret/config/default/github_sync/ssh_key#value"
+
+[[github_sync.bindings]]
+id = "core"
+path = "/project/core"
+remote = "acme/core"
+
+[[github_sync.operator_tokens]]
+name = "wildcard-no-actions"
+token = "op-secret-wildcard-only"
+bindings = ["*"]
+
+[[github_sync.operator_tokens]]
+name = "explicit-empty-actions"
+token = "op-secret-empty-actions"
+bindings = ["core"]
+actions = []
+
+[[github_sync.operator_tokens]]
+name = "scoped-ops"
+token = "op-secret-scoped"
+bindings = ["core"]
+actions = ["status", "abort"]
+"#
+    );
+    let _lock = super::testing::env_lock();
+    let cfg = Config::load_str(&toml_body).expect("parse config");
+    cfg.validate().expect("valid config with operator_tokens");
+
+    assert_eq!(cfg.github_sync.operator_tokens.len(), 3);
+
+    // AC-1: `bindings = ["*"]` covers all bindings, NEVER implies any action.
+    let wildcard = &cfg.github_sync.operator_tokens[0];
+    assert_eq!(wildcard.name, "wildcard-no-actions");
+    assert_eq!(wildcard.token, "op-secret-wildcard-only");
+    assert!(wildcard.allows_binding("core"));
+    assert!(wildcard.allows_binding("any-binding"));
+    assert!(wildcard.actions.is_empty());
+    for action in GithubSyncOperatorAction::ALL {
+        assert!(
+            !wildcard.allows_action(action),
+            "bindings=[\"*\"] must not imply action {action:?}"
+        );
+        assert!(
+            !wildcard.authorizes("core", action),
+            "bindings=[\"*\"] with omitted actions must deny {action:?}"
+        );
+    }
+    // Redacted Debug never reveals secret.
+    let debug_str = format!("{wildcard:?}");
+    assert!(!debug_str.contains("op-secret-wildcard-only"));
+    assert!(debug_str.contains("[REDACTED]"));
+
+    // AC-2: explicit `actions = []` denies every action.
+    let empty_actions = &cfg.github_sync.operator_tokens[1];
+    assert_eq!(empty_actions.name, "explicit-empty-actions");
+    assert!(empty_actions.allows_binding("core"));
+    for action in GithubSyncOperatorAction::ALL {
+        assert!(!empty_actions.authorizes("core", action));
+    }
+
+    // AC-1: explicit binding + action list authorizes only the intersection.
+    let scoped = &cfg.github_sync.operator_tokens[2];
+    assert!(scoped.authorizes("core", GithubSyncOperatorAction::Status));
+    assert!(scoped.authorizes("core", GithubSyncOperatorAction::Abort));
+    assert!(!scoped.authorizes("core", GithubSyncOperatorAction::CursorReset));
+    assert!(!scoped.authorizes("core", GithubSyncOperatorAction::Force));
+    assert!(!scoped.authorizes("other", GithubSyncOperatorAction::Status));
+
+    // AC-2: empty `operator_tokens` denies all operations and does NOT prevent startup validation.
+    let mut empty_tokens_cfg = cfg.clone();
+    empty_tokens_cfg.github_sync.operator_tokens.clear();
+    empty_tokens_cfg
+        .validate()
+        .expect("empty operator_tokens list must not prevent startup");
+    assert!(
+        !empty_tokens_cfg
+            .github_sync
+            .operator_tokens
+            .iter()
+            .any(|t| t.authorizes("core", GithubSyncOperatorAction::Status))
+    );
+}
+
+#[tokio::test]
+async fn operator_token_rejects_invalid() {
+    use crate::config::{Config, GithubSyncBinding, GithubSyncOperatorToken};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let base = super::template::config_init_template(dir.path());
+    let mut valid_cfg = {
+        let _lock = super::testing::env_lock();
+        Config::load_str(&base).expect("load template")
+    };
+    valid_cfg.github_sync.enabled = true;
+    valid_cfg.github_sync.ssh_host = "github.com".into();
+    valid_cfg.github_sync.ssh_user = "git".into();
+    valid_cfg.github_sync.ssh_host_key =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl".into();
+    valid_cfg.github_sync.ssh_key_ref =
+        "vault://secret/config/default/github_sync/ssh_key#value".into();
+    valid_cfg.github_sync.bindings = vec![GithubSyncBinding {
+        id: "core".into(),
+        path: "/project/core".into(),
+        remote: "acme/core".into(),
+    }];
+    valid_cfg.github_sync.operator_tokens = vec![GithubSyncOperatorToken {
+        name: "ops-1".into(),
+        token: "secret-valid-token-ox29".into(),
+        bindings: vec!["core".into()],
+        actions: vec!["status".into()],
+    }];
+    valid_cfg.validate().expect("baseline valid");
+
+    // AC-1: duplicate operator token name must fail validation & startup.
+    let mut dup_name = valid_cfg.clone();
+    dup_name
+        .github_sync
+        .operator_tokens
+        .push(GithubSyncOperatorToken {
+            name: "ops-1".into(),
+            token: "secret-second-token-ox29".into(),
+            bindings: vec!["*".into()],
+            actions: vec!["abort".into()],
+        });
+    let err = dup_name
+        .validate()
+        .expect_err("duplicate operator token name must fail");
+    let err_msg = err.to_string();
+    assert!(err_msg.contains("duplicates"), "{err_msg}");
+    assert!(!err_msg.contains("secret-second-token-ox29"));
+    assert!(crate::context::AppContext::new(dup_name).await.is_err());
+
+    // AC-2: empty operator token secret must fail validation & startup.
+    let mut empty_secret = valid_cfg.clone();
+    empty_secret.github_sync.operator_tokens[0].token = "   ".into();
+    let err = empty_secret
+        .validate()
+        .expect_err("empty operator token secret must fail");
+    assert!(
+        err.to_string().contains(".token must not be empty"),
+        "{err}"
+    );
+    assert!(crate::context::AppContext::new(empty_secret).await.is_err());
+
+    // AC-3: unknown binding ID must fail validation & startup.
+    let mut unknown_binding = valid_cfg.clone();
+    unknown_binding.github_sync.operator_tokens[0].bindings = vec!["nonexistent-bind".into()];
+    let err = unknown_binding
+        .validate()
+        .expect_err("unknown binding ID must fail");
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("unknown binding id 'nonexistent-bind'"),
+        "{err_msg}"
+    );
+    assert!(!err_msg.contains("secret-valid-token-ox29"));
+    assert!(
+        crate::context::AppContext::new(unknown_binding)
+            .await
+            .is_err()
+    );
+
+    // AC-4: unknown action must fail validation & startup.
+    let mut unknown_action = valid_cfg.clone();
+    unknown_action.github_sync.operator_tokens[0].actions = vec!["destroy_everything".into()];
+    let err = unknown_action
+        .validate()
+        .expect_err("unknown action must fail");
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("unknown action 'destroy_everything'"),
+        "{err_msg}"
+    );
+    assert!(!err_msg.contains("secret-valid-token-ox29"));
+    assert!(
+        crate::context::AppContext::new(unknown_action)
+            .await
+            .is_err()
+    );
+
+    // AC-5: startup binary exits non-zero on invalid operator token config (config validate CLI).
+    let bad_toml_path = dir.path().join("bad-operator-token.toml");
+    let bad_toml = format!(
+        r#"{base}
+
+[github_sync]
+enabled = false
+
+[[github_sync.bindings]]
+id = "core"
+path = "/project/core"
+remote = "acme/core"
+
+[[github_sync.operator_tokens]]
+name = "bad-ops"
+token = ""
+bindings = ["core"]
+actions = ["status"]
+"#
+    );
+    std::fs::write(&bad_toml_path, bad_toml).expect("write bad toml");
+    let loaded = Config::new(bad_toml_path.to_str().expect("utf8")).expect("parse syntax");
+    assert!(loaded.validate().is_err());
+    assert!(crate::context::AppContext::new(loaded).await.is_err());
+}
+
+#[tokio::test]
+async fn operator_token_redacts_sources_and_logs() {
+    use std::sync::{Arc, Mutex};
+
+    use crate::{
+        commands::config::format_source_diagnostics_for_show_sources,
+        config::{Config, validate::collect_source_diagnostics},
+    };
+
+    #[derive(Clone, Default)]
+    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for CaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let secret_sentinel = "ox75-super-secret-operator-token-9f8e7d6c";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let base = super::template::config_init_template(dir.path());
+    let config_path = dir.path().join("ox75.toml");
+    let toml_body = format!(
+        r#"{base}
+
+[github_sync]
+enabled = true
+ssh_host = "github.com"
+ssh_user = "git"
+ssh_host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+ssh_key_ref = "vault://secret/config/default/github_sync/ssh_key#value"
+
+[[github_sync.bindings]]
+id = "core"
+path = "/project/core"
+remote = "acme/core"
+
+[[github_sync.operator_tokens]]
+name = "ops-auditor"
+token = "{secret_sentinel}"
+bindings = ["core"]
+actions = ["status"]
+"#
+    );
+    std::fs::write(&config_path, &toml_body).expect("write ox75 config");
+
+    // AC-1: `config validate --show-sources` (both text and JSON) shows token `name`
+    // and config source path, NEVER the raw secret value.
+    let diagnostics =
+        collect_source_diagnostics(Some(&config_path), None).expect("collect source diagnostics");
+    let text_out =
+        format_source_diagnostics_for_show_sources(&diagnostics, Some(&config_path), None, "text");
+    assert!(
+        text_out.contains("name=ops-auditor"),
+        "text show-sources must include token name: {text_out}"
+    );
+    assert!(
+        text_out.contains(&config_path.display().to_string()),
+        "text show-sources must include source file path: {text_out}"
+    );
+    assert!(
+        !text_out.contains(secret_sentinel),
+        "text show-sources leaked operator token secret!"
+    );
+
+    let json_out =
+        format_source_diagnostics_for_show_sources(&diagnostics, Some(&config_path), None, "json");
+    assert!(
+        json_out.contains("name=ops-auditor"),
+        "json show-sources must include token name: {json_out}"
+    );
+    assert!(
+        !json_out.contains(secret_sentinel),
+        "json show-sources leaked operator token secret!"
+    );
+
+    // AC-2: validation & startup diagnostic logs never emit operator token secret.
+    let log_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer_handle = CaptureWriter(Arc::clone(&log_buf));
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer_handle.clone())
+        .finish();
+    let cfg = {
+        let _lock = super::testing::env_lock();
+        tracing::subscriber::with_default(subscriber, || {
+            let loaded = Config::new(config_path.to_str().expect("utf8")).expect("load config");
+            loaded.validate().expect("validate config");
+            diagnostics.emit_warnings();
+            tracing::info!(config = ?loaded, "startup config debug audit");
+            loaded
+        })
+    };
+    let captured_logs = String::from_utf8_lossy(&log_buf.lock().expect("lock")).into_owned();
+    assert!(
+        !captured_logs.contains(secret_sentinel),
+        "validation/startup logs leaked operator token secret: {captured_logs}"
+    );
+
+    // AC-3: Config Debug representation and every error path never leak raw token secret.
+    let cfg_debug = format!("{cfg:?}");
+    assert!(!cfg_debug.contains(secret_sentinel));
+    assert!(cfg_debug.contains("[REDACTED]"));
+
+    let mut bad_action = cfg.clone();
+    bad_action.github_sync.operator_tokens[0].actions = vec!["invalid_verb".into()];
+    let err1 = bad_action
+        .validate()
+        .expect_err("unknown action")
+        .to_string();
+    assert!(!err1.contains(secret_sentinel), "{err1}");
+    assert!(!err1.contains("GithubSyncOperatorToken"), "{err1}");
+
+    let mut bad_binding = cfg.clone();
+    bad_binding.github_sync.operator_tokens[0].bindings = vec!["missing".into()];
+    let err2 = crate::context::AppContext::new(bad_binding)
+        .await
+        .err()
+        .expect("startup fails")
+        .to_string();
+    assert!(!err2.contains(secret_sentinel), "{err2}");
+    assert!(!err2.contains("GithubSyncOperatorToken"), "{err2}");
+}
+
+#[test]
+fn operator_token_restart_required() {
+    use crate::config::{Config, GithubSyncOperatorAction};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let base = super::template::config_init_template(dir.path());
+    // AC-2: template explicitly documents operator_tokens as restart-required.
+    assert!(
+        base.contains("[[github_sync.operator_tokens]]") && base.contains("restart-required"),
+        "config template must mark operator_tokens restart-required"
+    );
+
+    let make_toml = |secret: &str, actions: &str| {
+        format!(
+            r#"{base}
+
+[github_sync]
+enabled = true
+ssh_host = "github.com"
+ssh_user = "git"
+ssh_host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+ssh_key_ref = "vault://secret/config/default/github_sync/ssh_key#value"
+
+[[github_sync.bindings]]
+id = "core"
+path = "/project/core"
+remote = "acme/core"
+
+[[github_sync.operator_tokens]]
+name = "ops-rotate"
+token = "{secret}"
+bindings = ["core"]
+actions = [{actions}]
+"#
+        )
+    };
+
+    let config_path = dir.path().join("ox30.toml");
+    let old_secret = "ox30-old-secret-token";
+    let new_secret = "ox30-new-secret-token";
+
+    let _lock = super::testing::env_lock();
+    std::fs::write(&config_path, make_toml(old_secret, r#""status""#)).expect("write v1");
+    let current = Config::new(config_path.to_str().expect("utf8")).expect("load v1");
+
+    std::fs::write(&config_path, make_toml(new_secret, r#""status", "abort""#)).expect("write v2");
+    let candidate = Config::new(config_path.to_str().expect("utf8")).expect("load v2");
+
+    // AC-1: hot reload records `github_sync.operator_tokens` as restart-required
+    // and keeps the running snapshot's old token untouched (never hot-replaces secrets).
+    let handle = ConfigHandle::new(current);
+    let report = handle.reload(candidate).expect("reload completes");
+    assert!(
+        report
+            .restart_required_fields
+            .contains(&"github_sync.operator_tokens"),
+        "expected github_sync.operator_tokens in restart_required_fields: {report:?}"
+    );
+    let report_debug = format!("{report:?}");
+    assert!(!report_debug.contains(old_secret));
+    assert!(!report_debug.contains(new_secret));
+
+    let running = handle.snapshot().expect("running snapshot");
+    assert_eq!(running.github_sync.operator_tokens.len(), 1);
+    assert_eq!(running.github_sync.operator_tokens[0].token, old_secret);
+    assert!(
+        !running.github_sync.operator_tokens[0].authorizes("core", GithubSyncOperatorAction::Abort),
+        "new action must not take effect before restart"
+    );
+
+    // AC-1: after process restart (fresh load from config file), the new token & scope take effect.
+    let restarted = Config::new(config_path.to_str().expect("utf8")).expect("load after restart");
+    restarted.validate().expect("valid after restart");
+    assert_eq!(restarted.github_sync.operator_tokens[0].token, new_secret);
+    assert!(
+        restarted.github_sync.operator_tokens[0]
+            .authorizes("core", GithubSyncOperatorAction::Abort),
+        "new token & scope must take effect after restart"
     );
 }

@@ -562,6 +562,31 @@ otherwise. `worker::evaluate_pre_send_fence` (`OX-74`) checks `generation`,
 `path`, `remote`, `config_identity`, and `advertised_main_tip == in_flight.remote_old`
 immediately before `write_pack`, refusing stale preflight generations and
 parking via `OX-36` `park_binding` on any identity mismatch or third remote OID.
+`GithubSyncWorker` (`OX-01`, `src/ceres/github_sync/worker.rs`, injected passively
+into `AppContext`) orchestrates FIFO `OX-34` claim → SSH advertise → durable
+`OX-71` `in_flight` prepare → `OX-74` pre-send fence → `OX-73` proven `have`
+selection → `Monorepo::incremental_pack_reported` over `OX-72` bridge → full
+GS-15 report check → atomic `OX-14`/`OX-186` cursor + outbox CAS. For
+`OutboxEventKind::Delete` (`OX-44`), `GithubSyncWorker` sends a packless Git
+delete (`old=remote_old`, `new=zeros`, zero pack bytes) without building a pack
+and parks the binding via `OX-36` if GitHub rejects deleting `refs/heads/main`
+with `report_ng` (leaving cursor `last_pushed` and outbox uncompleted).
+`GithubSyncWorker::replay_once_all_bindings` (`OX-25`) replays persisted pending
+outbox rows across configured bindings after crashes (preserving first-create
+`remote_old = zeros` without ever sending a remote `main` delete compensation,
+and self-completing crash-after-accept intents via `OX-36` with zero commands).
+The background loop starts exclusively at the HTTP service startup boundary
+(`http_server::spawn_github_sync_worker_task`, `OX-47`), leaving `AppContext::new`
+passive and bounded-joining all worker/pack child tasks on graceful shutdown.
+For operator aborts (`OX-26`), `GithubSyncWorker` maintains a per-binding
+cancellation handle (`cancel_binding` / `operator_abort_binding`) paired with
+cancellation-aware `ReceivePack::write_bridged_pack_cancellable` and
+`read_report_cancellable` (boundedly aborting blocked SSH I/O, dropping
+`ReportedPackStream`, and joining `OX-33` child tasks), observes cross-replica
+`generation` increments via `GithubSyncCursorStorage::current_generation` /
+`operator_abort_park` (preventing stale-generation CAS from overwriting a newer
+park), and preserves `in_flight_*` across `operator_abort` so an abort-vs-accept
+race still self-completes via `OX-36` when remote advertises `in_flight.new_oid`.
 
 Poller classification:
 
@@ -948,14 +973,28 @@ shape onto a **new** token family, not `git.push_tokens`.
 ### AC-1 — identity source
 
 **Scheme.** Operator identity is a named token from
-`[[github_sync.operator_tokens]]` (DEP-01 config; not added in this
-crate). Presentation is the same Basic-password / Bearer header as
-`authorize_trunk_api_write` (`api_write_auth.rs:58`–`:71`). The
-requester name is `token.name`.
+`[[github_sync.operator_tokens]]` (`OX-03`, `src/config/model.rs`:
+`GithubSyncOperatorToken` with redacted `Debug` and closed
+`GithubSyncOperatorAction`; empty `operator_tokens` or `actions = []` denies all
+operations without blocking startup, and `bindings = ["*"]` never implies any
+action). Presentation is the same Basic-password / Bearer header as
+`authorize_trunk_api_write` (`api_write_auth.rs:58`–`:71`), implemented by
+`authorize_operator_request` (`OX-37`, `src/api/router/github_sync.rs`), which
+classifies missing/unknown tokens as `Unauthenticated`, out-of-scope bindings or
+actions as `ForbiddenBinding` / `ForbiddenAction`, and returns a named
+`AuthorizedOperator` for downstream routes. HTTP error projection (`OX-76`,
+`src/common/errors/api.rs` `GithubSyncOperatorError` / `GithubSyncOperatorErrorDto`,
+registered in `ApiDoc` OpenAPI components) maps `Unauthenticated` → `401`,
+`Forbidden` → `403`, `UnknownBinding` → `404`, and `Conflict` → `409` using
+strictly fixed `{ code, message }` JSON with no raw context fields. The requester name is `token.name`.
 
 Not an identity source: session cookies, `UserStorage`, Cedar
 principals, the bootstrap SSH key, `git.push_tokens`, or the
-`anonymous` string. The SSH key authenticates **to GitHub**
+`anonymous` string (`OX-48`, `src/api/router/github_sync.rs`:
+`resolve_operator_token_identity` and `GithubSyncConfig::lookup_operator_token`
+enforce strict credential-family isolation so operator tokens never grant Git
+push or session permissions and `push_auth = "none"` never synthesizes an
+operator identity or scope). The SSH key authenticates **to GitHub**
 (ADR-GS-03); it never authenticates an operator to mega2.
 
 ### AC-2 — credential scope
@@ -1020,16 +1059,34 @@ Frozen states (DEP-01 must not invent others):
 | `disabled` | binding exists in config but sync is off |
 
 `running` / `queued` are **not** states; they collapse into
-`in_flight`. Operator abort of `idle` is a no-op 200.
+`in_flight` (`OX-101`, `src/api/router/github_sync.rs`: `GithubSyncBindingState`
+and allowlisted `GithubSyncStatusCoreDto { binding_id, state, reason }`
+registered in `ApiDoc` OpenAPI components; mounted at read-only
+`GET /api/v1/github-sync/bindings/{id}/status` by `OX-15` in
+`http_server::storage_only_api_v1` without DB writes or SSH I/O, extended by
+`OX-77` (`GithubSyncStatusResponseDto`) with `local_main_oid` and persisted
+`last_observed_remote_tip` / `observed_at` (non-live, `null` when unobserved,
+404 on unknown binding ID)). Operator abort of `idle` is a no-op 200.
 
 It is **not** a GitHub update. It cancels the local pack (GS-18
 token+drop), leaves `last_pushed` unchanged, and does not invent a
 force-push. **Do not clear `in_flight` on operator abort** — Q4
 self-complete (`advertise == in_flight.new_oid`) must still run if
-GitHub already accepted. After an operator abort, clear `in_flight`
+GitHub already accepted (`OX-136`, `GithubSyncCursorStorage::operator_abort_in_flight_cas`:
+single-SQL generation-fenced CAS from active `in_flight` to `parked/operator_abort`
+preserving `last_pushed` and `in_flight_*` with zero mutation on stale generation). After an operator abort, clear `in_flight`
 only on a later cursor CAS (success or Q4 self-complete). Policy
-abort (nothing sent) may clear `in_flight` without a CAS. `parked`
-and `disabled` abort are idempotent 200 (no cursor write).
+abort (nothing sent) may clear `in_flight` without a CAS. `parked` and `disabled` abort are idempotent 200 (no cursor write); pure
+inactive-state classification (`idle` / `parked` / `disabled`) is implemented by
+`classify_operator_abort` (`OX-110`, `src/api/router/github_sync.rs`) with zero
+worker cancels, cursor writes, or receive-pack sends, and projected to the fixed
+HTTP 200 DTO `GithubSyncAbortResponseDto` by `project_abort_noop_response`
+(`OX-135`, strictly omitting tokens, vault/SSH secrets, and raw stderr).
+`POST /api/v1/github-sync/bindings/{id}/abort` (`OX-16`,
+`src/api/router/github_sync.rs::post_binding_abort` / `execute_operator_abort`)
+orchestrates `OX-37` auth → `OX-110`/`OX-135` inactive idempotent 200 → `OX-46`
+fail-closed named audit → `OX-136` generation CAS park (409 on race) → `OX-26`
+`worker::cancel_active_binding` cancellation.
 
 ### AC-5 — `abort` observable results
 

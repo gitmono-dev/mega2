@@ -363,9 +363,35 @@ const INTENT_COLUMNS: &str = "\
     intent_id, outbox_row_id, binding_id, remote, local_oid, remote_old, \
     config_identity, status, created_at, completed_at";
 
+/// Last persisted remote tip observation derived purely from `github_sync_cursor`
+/// (`OX-77` AC-2/AC-3). Never implies live SSH freshness.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersistedRemoteTipObservation {
+    pub remote_tip: String,
+    pub observed_at: String,
+}
+
 impl GithubSyncCursorStorage {
     pub fn new(base: BaseStorage) -> Self {
         Self { base }
+    }
+
+    /// Extract the last persisted remote tip observation from a cursor snapshot
+    /// without touching SSH (`OX-77` AC-2/AC-3). Returns `None` when no remote
+    /// tip has ever been observed for this binding.
+    pub fn extract_last_observed_remote_tip(
+        cursor: Option<&github_sync_cursor::Model>,
+    ) -> Option<PersistedRemoteTipObservation> {
+        let cur = cursor?;
+        let tip = cur
+            .in_flight_remote_old
+            .as_deref()
+            .or(cur.last_pushed.as_deref())
+            .filter(|s| !s.is_empty())?;
+        Some(PersistedRemoteTipObservation {
+            remote_tip: tip.to_owned(),
+            observed_at: cur.updated_at.to_rfc3339(),
+        })
     }
 
     async fn upsert_intent_record_in_txn<C: ConnectionTrait>(
@@ -866,6 +892,164 @@ impl GithubSyncCursorStorage {
                 ),
             })?;
         cursor_from_row(&row)
+    }
+
+    /// Read only the current `generation` for `binding_id` (`OX-26` AC-2
+    /// cross-replica cancel generation observation).
+    pub async fn current_generation(
+        &self,
+        binding_id: &str,
+    ) -> Result<Option<i64>, CursorStorageError> {
+        let row = self
+            .get_connection()
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT generation FROM github_sync_cursor WHERE binding_id = $1",
+                [binding_id.into()],
+            ))
+            .await?;
+        match row {
+            Some(r) => Ok(Some(r.try_get("", "generation")?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Operator abort park (`OX-26` AC-2/AC-3, Q7 AC-4/AC-5).
+    ///
+    /// - When the binding has an active `in_flight` intent (`in_flight_new_oid IS NOT NULL`)
+    ///   and is not already `parked`, atomically transitions `state = 'parked'`, sets
+    ///   `park_reason`, and increments `generation` while **preserving `last_pushed` and
+    ///   `in_flight_*`** so a concurrent remote accept can still Q4 self-complete via `OX-36`.
+    /// - When the binding has no cursor row, is already `parked`, or is `idle` with no
+    ///   `in_flight`, returns the existing cursor idempotently without modifying it.
+    pub async fn operator_abort_park(
+        &self,
+        binding_id: &str,
+        reason: &str,
+    ) -> Result<Option<github_sync_cursor::Model>, CursorStorageError> {
+        let txn = self.get_connection().begin().await?;
+        let locked = txn
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                format!(
+                    "SELECT {CURSOR_COLUMNS} FROM github_sync_cursor \
+                     WHERE binding_id = $1 FOR UPDATE"
+                ),
+                [binding_id.into()],
+            ))
+            .await?;
+        let Some(row) = locked else {
+            txn.commit().await?;
+            return Ok(None);
+        };
+        let cursor = cursor_from_row(&row)?;
+        if cursor.state == "parked" || cursor.in_flight_new_oid.is_none() {
+            txn.commit().await?;
+            return Ok(Some(cursor));
+        }
+
+        let updated = txn
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                format!(
+                    "UPDATE github_sync_cursor \
+                     SET state = 'parked', \
+                         park_reason = $3, \
+                         generation = generation + 1, \
+                         updated_at = now() \
+                     WHERE binding_id = $1 \
+                       AND generation = $2 \
+                     RETURNING {CURSOR_COLUMNS}"
+                ),
+                [binding_id.into(), cursor.generation.into(), reason.into()],
+            ))
+            .await?
+            .ok_or_else(|| CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.to_owned(),
+                reason: format!(
+                    "operator abort park CAS affected 0 rows for expected generation {}",
+                    cursor.generation
+                ),
+            })?;
+        let updated_cursor = cursor_from_row(&updated)?;
+        txn.commit().await?;
+        Ok(Some(updated_cursor))
+    }
+
+    /// Generation-fenced SQL CAS transitioning an active `in_flight` binding
+    /// into `parked` with `park_reason = "operator_abort"` (`OX-136` AC-1..AC-8).
+    ///
+    /// - Rejects bindings that are not actively `in_flight` (`state == 'parked'`
+    ///   or `in_flight_* IS NULL`) with [`CursorStorageError::PreconditionMismatch`].
+    /// - Compares `expected_generation` in the single SQL `UPDATE … WHERE` predicate;
+    ///   stale generation fails with zero cursor mutation (AC-2, AC-7).
+    /// - Preserves `last_pushed` and `in_flight_*` intact so a concurrent remote
+    ///   accept can still Q4 self-complete via `OX-36` (`self_complete_in_flight`)
+    ///   (AC-5, AC-6, AC-8).
+    pub async fn operator_abort_in_flight_cas(
+        &self,
+        binding_id: &str,
+        expected_generation: i64,
+    ) -> Result<github_sync_cursor::Model, CursorStorageError> {
+        let row = self
+            .get_connection()
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                format!(
+                    "UPDATE github_sync_cursor \
+                     SET state = 'parked', \
+                         park_reason = 'operator_abort', \
+                         generation = generation + 1, \
+                         updated_at = now() \
+                     WHERE binding_id = $1 \
+                       AND generation = $2 \
+                       AND state <> 'parked' \
+                       AND in_flight_new_oid IS NOT NULL \
+                       AND in_flight_remote_old IS NOT NULL \
+                     RETURNING {CURSOR_COLUMNS}"
+                ),
+                [binding_id.into(), expected_generation.into()],
+            ))
+            .await?
+            .ok_or_else(|| CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.to_owned(),
+                reason: format!(
+                    "operator abort CAS affected 0 rows for expected generation {expected_generation} \
+                     (not in_flight or stale generation)"
+                ),
+            })?;
+        cursor_from_row(&row)
+    }
+
+    /// Read-only verification that `binding_id` is still `parked` at
+    /// `expected_generation` (`OX-45` AC-1/AC-2). Never mutates the cursor row.
+    pub async fn verify_parked_generation(
+        &self,
+        binding_id: &str,
+        expected_generation: i64,
+    ) -> Result<github_sync_cursor::Model, CursorStorageError> {
+        let cursor = self.get_cursor(binding_id).await?.ok_or_else(|| {
+            CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.to_owned(),
+                reason: "cursor row not found".to_owned(),
+            }
+        })?;
+        if cursor.state != "parked" {
+            return Err(CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.to_owned(),
+                reason: format!("expected parked binding, found state '{}'", cursor.state),
+            });
+        }
+        if cursor.generation != expected_generation {
+            return Err(CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.to_owned(),
+                reason: format!(
+                    "generation changed from {expected_generation} to {}",
+                    cursor.generation
+                ),
+            });
+        }
+        Ok(cursor)
     }
 
     /// Complete an in-flight push without re-sending receive-pack when GitHub
@@ -1891,5 +2075,243 @@ mod tests {
             still_parked_path,
             CursorReconcileOutcome::Parked(_)
         ));
+    }
+
+    /// `OX-136` VER-1 (AC-1, AC-3..AC-6): generation-fenced CAS transitions
+    /// active `in_flight` -> `parked` with `park_reason = "operator_abort"`,
+    /// leaving `last_pushed` unchanged and preserving `in_flight_*` intact.
+    #[tokio::test]
+    async fn operator_abort_parks_and_preserves_inflight() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let storage = test_storage(temp.path()).await;
+        let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+        let oid_old = "a".repeat(40);
+        let oid_new = "b".repeat(40);
+        cursor_storage
+            .get_connection()
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "INSERT INTO github_sync_cursor \
+                     (binding_id, path, remote, last_pushed, generation, state, config_identity) \
+                 VALUES ('bind-ox136-a', '/org/a', 'acme/a', $1, 4, 'idle', 'cfg-a')",
+                [oid_old.clone().into()],
+            ))
+            .await
+            .unwrap();
+
+        // AC-1: idle cursor without active `in_flight` is rejected without mutation.
+        let idle_err = cursor_storage
+            .operator_abort_in_flight_cas("bind-ox136-a", 4)
+            .await
+            .expect_err("idle cursor must not be aborted by in_flight CAS");
+        assert!(matches!(
+            idle_err,
+            CursorStorageError::PreconditionMismatch { .. }
+        ));
+
+        // Prepare active `in_flight` intent (`oid_old -> oid_new`).
+        let prep = cursor_storage
+            .prepare_in_flight_intent(&PrepareIntentRequest {
+                key: SyncIntentKey {
+                    binding_id: "bind-ox136-a".to_owned(),
+                    remote: "acme/a".to_owned(),
+                    local_oid: oid_new.clone(),
+                    remote_old: oid_old.clone(),
+                },
+                path: "/org/a".to_owned(),
+                config_identity: Some("cfg-a".to_owned()),
+                outbox_row_id: Some(901),
+            })
+            .await
+            .expect("prepare in_flight");
+        assert_eq!(prep.cursor.generation, 4);
+
+        // AC-3..AC-6: CAS parks with `operator_abort`, keeps `last_pushed`, keeps `in_flight_*`.
+        let parked = cursor_storage
+            .operator_abort_in_flight_cas("bind-ox136-a", 4)
+            .await
+            .expect("operator abort CAS succeeds");
+        assert_eq!(parked.state, "parked");
+        assert_eq!(parked.park_reason.as_deref(), Some("operator_abort"));
+        assert_eq!(parked.generation, 5);
+        assert_eq!(parked.last_pushed.as_deref(), Some(oid_old.as_str()));
+        assert_eq!(parked.in_flight_new_oid.as_deref(), Some(oid_new.as_str()));
+        assert_eq!(
+            parked.in_flight_remote_old.as_deref(),
+            Some(oid_old.as_str())
+        );
+        assert_eq!(parked.in_flight_outbox_row_id, Some(901));
+    }
+
+    /// `OX-136` VER-2 (AC-2, AC-7): stale generation CAS fails with zero cursor
+    /// mutation, and already-parked cursor is also rejected without mutating.
+    #[tokio::test]
+    async fn operator_abort_stale_generation_no_mutation() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let storage = test_storage(temp.path()).await;
+        let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+        let oid_old = "0".repeat(40);
+        let oid_new = "c".repeat(40);
+        let prep = cursor_storage
+            .prepare_in_flight_intent(&PrepareIntentRequest {
+                key: SyncIntentKey {
+                    binding_id: "bind-ox136-b".to_owned(),
+                    remote: "acme/b".to_owned(),
+                    local_oid: oid_new.clone(),
+                    remote_old: oid_old.clone(),
+                },
+                path: "/org/b".to_owned(),
+                config_identity: Some("cfg-b".to_owned()),
+                outbox_row_id: Some(902),
+            })
+            .await
+            .expect("prepare in_flight");
+        let before = prep.cursor.clone();
+
+        // Wrong generation (expected 99, actual 0) -> PreconditionMismatch & zero mutation.
+        let err = cursor_storage
+            .operator_abort_in_flight_cas("bind-ox136-b", before.generation + 99)
+            .await
+            .expect_err("stale generation must fail");
+        assert!(matches!(
+            err,
+            CursorStorageError::PreconditionMismatch { .. }
+        ));
+        let after_stale = cursor_storage
+            .get_cursor("bind-ox136-b")
+            .await
+            .unwrap()
+            .expect("cursor exists");
+        assert_eq!(before, after_stale, "stale CAS must not mutate cursor");
+
+        // Park once at actual generation, then attempt a second CAS at new generation -> rejected.
+        let parked = cursor_storage
+            .operator_abort_in_flight_cas("bind-ox136-b", before.generation)
+            .await
+            .expect("first park succeeds");
+        let err2 = cursor_storage
+            .operator_abort_in_flight_cas("bind-ox136-b", parked.generation)
+            .await
+            .expect_err("already-parked cursor must not be mutated again");
+        assert!(matches!(
+            err2,
+            CursorStorageError::PreconditionMismatch { .. }
+        ));
+        let after_second = cursor_storage
+            .get_cursor("bind-ox136-b")
+            .await
+            .unwrap()
+            .expect("cursor exists");
+        assert_eq!(parked, after_second);
+    }
+
+    /// `OX-136` VER-3 (AC-8): after `operator_abort_in_flight_cas` parks the
+    /// binding while preserving `in_flight_*`, if remote subsequently advertises
+    /// `in_flight.new_oid`, `OX-36` Q4 self-complete still CAS-es cleanly.
+    #[tokio::test]
+    async fn operator_abort_parked_q4_self_complete() {
+        use git_internal::hash::HashKind;
+
+        use crate::{
+            callisto::github_sync_outbox::{
+                BindingIdentitySnapshot, OutboxEventKind, OutboxRowCandidate,
+            },
+            config::{GithubSyncBinding, GithubSyncConfig},
+            jupiter::storage::github_sync_outbox::GithubSyncOutboxStorage,
+        };
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let storage = test_storage(temp.path()).await;
+        let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+        let mono = storage.mono_storage();
+        let conn = mono.base.get_connection();
+
+        let oid_old = "0".repeat(40);
+        let oid_new = "d".repeat(40);
+        let binding = GithubSyncBinding {
+            id: "bind-ox136-c".to_owned(),
+            path: "/project/c".to_owned(),
+            remote: "acme/c".to_owned(),
+        };
+        let sync_cfg = GithubSyncConfig {
+            enabled: true,
+            bindings: vec![binding.clone()],
+            ..GithubSyncConfig::default()
+        };
+        let identity = BindingIdentitySnapshot::capture(&sync_cfg, &binding);
+        let cand = OutboxRowCandidate::new(
+            identity.clone(),
+            oid_old.clone(),
+            oid_new.clone(),
+            OutboxEventKind::Upsert,
+        )
+        .validate(HashKind::Sha1)
+        .unwrap();
+        let outbox_row_id = {
+            let txn = conn.begin().await.unwrap();
+            let res = GithubSyncOutboxStorage::insert_in_txn(&txn, 9136, &cand)
+                .await
+                .unwrap();
+            txn.commit().await.unwrap();
+            res.model().row_id
+        };
+        let claimed = GithubSyncOutboxStorage::claim_next_fifo(
+            conn,
+            "bind-ox136-c",
+            std::time::Duration::from_secs(60),
+        )
+        .await
+        .unwrap()
+        .expect("claimed outbox row");
+
+        let prep = cursor_storage
+            .prepare_in_flight_intent(&PrepareIntentRequest {
+                key: SyncIntentKey {
+                    binding_id: "bind-ox136-c".to_owned(),
+                    remote: "acme/c".to_owned(),
+                    local_oid: oid_new.clone(),
+                    remote_old: oid_old.clone(),
+                },
+                path: "/project/c".to_owned(),
+                config_identity: Some(identity.config_identity.clone()),
+                outbox_row_id: Some(outbox_row_id),
+            })
+            .await
+            .expect("prepare in_flight");
+
+        // Operator aborts via OX-136 CAS -> parked with preserved `in_flight_*`.
+        let parked = cursor_storage
+            .operator_abort_in_flight_cas("bind-ox136-c", prep.cursor.generation)
+            .await
+            .expect("operator abort CAS");
+        assert_eq!(parked.state, "parked");
+        assert_eq!(parked.park_reason.as_deref(), Some("operator_abort"));
+        assert_eq!(parked.generation, 1);
+        assert_eq!(parked.in_flight_new_oid.as_deref(), Some(oid_new.as_str()));
+
+        // Remote actually accepted `oid_new` -> OX-36 `self_complete_in_flight` still CAS-es!
+        let cas_pre = CursorCasPrecondition {
+            expected_last_pushed: parked.last_pushed.clone(),
+            intent_key: prep.intent.key.clone(),
+            expected_generation: parked.generation,
+            outbox_row_id,
+            lease_token: claimed.lease_token,
+        };
+        let completed = cursor_storage
+            .self_complete_in_flight(&cas_pre, &oid_new)
+            .await
+            .expect("OX-36 Q4 self-complete must succeed on operator_abort-parked cursor");
+        assert_eq!(completed.cursor.state, "idle");
+        assert_eq!(completed.cursor.park_reason, None);
+        assert_eq!(
+            completed.cursor.last_pushed.as_deref(),
+            Some(oid_new.as_str())
+        );
+        assert_eq!(completed.cursor.in_flight_new_oid, None);
+        assert_eq!(completed.cursor.generation, 2);
+        assert_eq!(completed.intent.key.remote_old, oid_old);
+        assert_eq!(completed.intent.status, "completed");
     }
 }

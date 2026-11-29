@@ -213,22 +213,35 @@ pub use common::errors::MegaError;
 /// Internal seam for github_sync loopback ITs (plan-20260916 GS-07).
 #[doc(hidden)]
 pub mod github_sync {
-    pub use crate::ceres::{
-        github_sync::{
-            key::{GithubSyncKey, held},
-            pack_bridge::{
-                PACK_BRIDGE_CAPACITY, PACK_BRIDGE_MAX_CHUNK_BYTES, PackBridge, PackBridgeControl,
-                PackBridgeTerminal,
-            },
-            send_pack::{
-                Advertisement, PACK_WRITE_WINDOW, ReceivePack, ReceivePackBridgeError,
-                ReceivePackDeadlines, WriteStats, advertise, begin, begin_with_deadlines,
-                build_command_frame,
-            },
-            ssh::{SshError, SshSession, SshStage, connect},
-            worker::{send_reported_pack, send_reported_stream},
+    pub use crate::{
+        api::router::github_sync::{
+            OperatorExpectedTipsRequest, ValidatedExpectedTipsPreflight,
+            preflight_operator_expected_tips, verify_preflight_generation_unchanged,
         },
-        pack::{PackStreamError, ReportedPackStream},
+        ceres::{
+            github_sync::{
+                key::{GithubSyncKey, held},
+                pack_bridge::{
+                    PACK_BRIDGE_CAPACITY, PACK_BRIDGE_MAX_CHUNK_BYTES, PackBridge,
+                    PackBridgeControl, PackBridgeTerminal,
+                },
+                send_pack::{
+                    Advertisement, PACK_WRITE_WINDOW, ReceivePack, ReceivePackBridgeError,
+                    ReceivePackDeadlines, WriteStats, advertise, begin, begin_with_deadlines,
+                    build_command_frame,
+                },
+                ssh::{SshError, SshSession, SshStage, connect},
+                worker::{
+                    DEFAULT_WORKER_POLL_INTERVAL, DEFAULT_WORKER_SHUTDOWN_TIMEOUT,
+                    GithubSyncWorker, WorkerAttemptOutcome, send_reported_pack,
+                    send_reported_stream,
+                },
+            },
+            pack::{PackStreamError, ReportedPackStream},
+        },
+        context::AppContext,
+        jupiter::storage::github_sync_cursor::GithubSyncCursorStorage,
+        server::{CommonHttpOptions, http_server::start_http},
     };
 
     /// Construct a [`ReportedPackStream`] for integration tests (`OX-72`).
@@ -253,8 +266,8 @@ pub mod github_sync {
         pub use crate::{
             callisto::{
                 github_sync_outbox::{
-                    Entity as GithubSyncOutboxEntity, OutboxEventKind, OutboxRowCandidate,
-                    compute_binding_config_identity,
+                    BindingIdentitySnapshot, Entity as GithubSyncOutboxEntity, OutboxEventKind,
+                    OutboxRowCandidate, compute_binding_config_identity,
                 },
                 sea_orm_active_enums::PushQueueKindEnum,
             },

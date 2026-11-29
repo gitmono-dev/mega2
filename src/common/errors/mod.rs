@@ -18,8 +18,10 @@ mod api;
 mod policy;
 mod vault;
 
-pub use api::ApiError;
 pub(crate) use api::map_ceres_error;
+pub use api::{
+    ApiError, GithubSyncOperatorConflictKind, GithubSyncOperatorError, GithubSyncOperatorErrorDto,
+};
 pub use policy::{ContextError, SaturnContextError};
 pub use vault::{RvError, VaultError, VaultResult};
 

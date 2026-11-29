@@ -240,3 +240,15 @@ WH-14 补齐两条同类 `MegaError::Other` 配置错误，两者在 enabled 与
 - `[[storage_events.targets]] oci_repositories contains an invalid OCI repository name` —— 过滤项必须是 canonical distribution `remoteName`，与入站 `/v2` 同一判定（`src/common/oci_name.rs` 单一实现，大小写敏感、不折叠）。router 永不会产生的名字也永不会匹配，属于静默失效的订阅，故 fail-closed。
 
 两条诊断都只命名字段路径与规则，不回显 target `url`、`secret_ref` 或任何 secret。
+
+## plan-20260920（GitHub 出站同步 operator HTTP 错误投影，`OX-76`）
+
+`[github_sync]` operator HTTP 错误不暴露任意内部错误字符串或原始上下文类型，而是统一投影为闭合 DTO `GithubSyncOperatorErrorDto { code, message }`（已登记于 `ApiDoc` OpenAPI components）：
+
+- `401 Unauthorized` — `code = "unauthenticated"`（缺失或未知 operator token）
+- `403 Forbidden` — `code = "forbidden"`（已识别 token 越 binding 或 action scope）
+- `404 Not Found` — `code = "unknown_binding"`（已授权但 binding ID 不存在）
+- `409 Conflict` — `code = "precondition_mismatch" | "cursor_cas_conflict" | "state_not_allowed"`
+- `500 Internal Server Error` — `code = "audit_unavailable" | "internal_error"`（审计写入失败 fail-closed）
+
+operator 写命令审计 DTO（`OX-111` `OperatorAuditRecord`）严格限定五个白名单字段（`actor_name`、`binding_id`、`action`、`idempotency_key`、`outcome_code`），构造器仅接受已鉴权的 `AuthorizedOperator`、经 `OperatorAuditIdempotencyKey::parse` 校验的键与闭合 `OperatorAuditOutcomeCode` 枚举，拒绝通用内部对象或未校验诊断文本。其自定义 `Serialize` 与 `Debug` 输出（`OX-154`）对所有字段做纵深脱敏，绝不输出原始 operator token、GitHub PAT、SSH 私钥或原始 stderr。所有写命令均须先经 `execute_audited_operator_write`（`OX-46`）通过 `OperatorAuditSink` 记录具名审计事件，审计写入失败即 fail-closed 返回 `500 audit_unavailable`，绝不推进游标。`cursor-reset` 与 `force` 共享的两端 tip 预检（`OX-45` `preflight_operator_expected_tips` / `verify_preflight_generation_unchanged`）在缺少或非法 `expected_remote_tip`/`expected_local_oid`、binding 非 `parked`、或请求中途 `generation` 变更时一律 fail-closed 返回 `409` 且不写游标、不改派为 `force`。
