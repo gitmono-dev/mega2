@@ -1021,6 +1021,37 @@ impl GithubSyncCursorStorage {
         cursor_from_row(&row)
     }
 
+    /// Read-only verification that `binding_id` is still `parked` at
+    /// `expected_generation` (`OX-45` AC-1/AC-2). Never mutates the cursor row.
+    pub async fn verify_parked_generation(
+        &self,
+        binding_id: &str,
+        expected_generation: i64,
+    ) -> Result<github_sync_cursor::Model, CursorStorageError> {
+        let cursor = self.get_cursor(binding_id).await?.ok_or_else(|| {
+            CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.to_owned(),
+                reason: "cursor row not found".to_owned(),
+            }
+        })?;
+        if cursor.state != "parked" {
+            return Err(CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.to_owned(),
+                reason: format!("expected parked binding, found state '{}'", cursor.state),
+            });
+        }
+        if cursor.generation != expected_generation {
+            return Err(CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.to_owned(),
+                reason: format!(
+                    "generation changed from {expected_generation} to {}",
+                    cursor.generation
+                ),
+            });
+        }
+        Ok(cursor)
+    }
+
     /// Complete an in-flight push without re-sending receive-pack when GitHub
     /// already advertises `in_flight.new_oid` (`OX-36` AC-1, Q4).
     pub async fn self_complete_in_flight(

@@ -3659,3 +3659,145 @@ async fn operator_abort_blocked_send_preserves_inflight() {
     drop_worker_db(&db_name).await;
     mega2_core::github_sync::clear_held();
 }
+
+/// `OX-45` VER-1:
+/// - AC-1: mutating commands require explicit canonical `expected_remote_tip`
+///   and `expected_local_oid` AND binding in `parked` state; missing/invalid
+///   tips or non-parked (`idle` / `in_flight` / `disabled`) fail closed with 409.
+/// - AC-2: if `generation` changes after request start, returns 409 without
+///   mutating cursor state and never upgrades the request into `force`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn operator_expected_tips_shape_and_generation() {
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            GithubSyncCursorStorage, OperatorExpectedTipsRequest, b3_it::StorageConnector,
+            preflight_operator_expected_tips, verify_preflight_generation_unchanged,
+        },
+    };
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    let _hold = IT_HOLD.lock().await;
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let binding = GithubSyncBinding {
+        id: "bind-ox45".to_owned(),
+        path: "/project/ox45".to_owned(),
+        remote: "acme/ox45".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        bindings: vec![binding.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+    let mono = storage.mono_storage();
+    let conn = mono.base.get_connection();
+
+    let oid_remote = "a".repeat(40);
+    let oid_local = "b".repeat(40);
+
+    // Seed `idle` cursor first -> AC-1 rejects non-parked state with 409.
+    conn.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "INSERT INTO github_sync_cursor \
+             (binding_id, path, remote, last_pushed, generation, state) \
+         VALUES ('bind-ox45', '/project/ox45', 'acme/ox45', $1, 3, 'idle')",
+        [oid_remote.clone().into()],
+    ))
+    .await
+    .unwrap();
+
+    let valid_req = OperatorExpectedTipsRequest {
+        expected_remote_tip: oid_remote.clone(),
+        expected_local_oid: oid_local.clone(),
+        expected_generation: None,
+    };
+    let idle_err = preflight_operator_expected_tips(&storage, "bind-ox45", &valid_req)
+        .await
+        .expect_err("idle binding must fail closed");
+    assert_eq!(idle_err.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(idle_err.to_dto().code, "state_not_allowed");
+
+    // Transition to `parked` at generation 4.
+    cursor_storage
+        .park_binding("bind-ox45", 3, "remote_diverged")
+        .await
+        .expect("park binding");
+
+    // AC-1: malformed/empty `expected_remote_tip` or `expected_local_oid` -> 409.
+    for bad_req in [
+        OperatorExpectedTipsRequest {
+            expected_remote_tip: String::new(),
+            expected_local_oid: oid_local.clone(),
+            expected_generation: None,
+        },
+        OperatorExpectedTipsRequest {
+            expected_remote_tip: oid_remote.clone(),
+            expected_local_oid: "not-a-sha1".to_owned(),
+            expected_generation: None,
+        },
+        OperatorExpectedTipsRequest {
+            expected_remote_tip: "A".repeat(40), // non-canonical uppercase
+            expected_local_oid: oid_local.clone(),
+            expected_generation: None,
+        },
+    ] {
+        let err = preflight_operator_expected_tips(&storage, "bind-ox45", &bad_req)
+            .await
+            .expect_err("bad tip shape must fail closed");
+        assert_eq!(err.status(), reqwest::StatusCode::CONFLICT);
+        assert_eq!(err.to_dto().code, "precondition_mismatch");
+    }
+
+    // AC-1: explicit stale `expected_generation` -> 409.
+    let stale_gen_req = OperatorExpectedTipsRequest {
+        expected_remote_tip: oid_remote.clone(),
+        expected_local_oid: oid_local.clone(),
+        expected_generation: Some(3),
+    };
+    let err = preflight_operator_expected_tips(&storage, "bind-ox45", &stale_gen_req)
+        .await
+        .expect_err("stale expected_generation must fail");
+    assert_eq!(err.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(err.to_dto().code, "cursor_cas_conflict");
+
+    // AC-1: valid parked request produces immutable preflight snapshot at generation 4.
+    let preflight = preflight_operator_expected_tips(&storage, "bind-ox45", &valid_req)
+        .await
+        .expect("parked preflight passes");
+    assert_eq!(preflight.binding_id(), "bind-ox45");
+    assert_eq!(preflight.observed_generation(), 4);
+    assert_eq!(preflight.expected_remote_tip(), oid_remote);
+    assert_eq!(preflight.expected_local_oid(), oid_local);
+    verify_preflight_generation_unchanged(&cursor_storage, &preflight)
+        .await
+        .expect("unchanged generation passes");
+
+    // AC-2: generation changes mid-request (4 -> 5) -> 409, cursor NOT overwritten!
+    let cur_after_bump = cursor_storage
+        .park_binding("bind-ox45", 4, "concurrent_park")
+        .await
+        .expect("concurrent generation bump");
+    assert_eq!(cur_after_bump.generation, 5);
+
+    let race_err = verify_preflight_generation_unchanged(&cursor_storage, &preflight)
+        .await
+        .expect_err("changed generation mid-request must return 409");
+    assert_eq!(race_err.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(race_err.to_dto().code, "cursor_cas_conflict");
+
+    let cur_final = cursor_storage
+        .get_cursor("bind-ox45")
+        .await
+        .unwrap()
+        .expect("cursor exists");
+    assert_eq!(
+        cur_final, cur_after_bump,
+        "409 conflict must never mutate cursor"
+    );
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}

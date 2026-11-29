@@ -798,6 +798,149 @@ pub async fn post_binding_abort(
     Ok((status, Json(dto)))
 }
 
+/// Explicit two-tip precondition payload required by both `cursor-reset`
+/// (`OX-17`) and `force` (`OX-18`) operator write commands (`OX-45` AC-1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct OperatorExpectedTipsRequest {
+    /// Operator-confirmed remote `refs/heads/main` 40-hex SHA-1 OID.
+    pub expected_remote_tip: String,
+    /// Operator-confirmed local monorepo `main` 40-hex SHA-1 OID.
+    pub expected_local_oid: String,
+    /// Optional expected cursor generation; when supplied, mismatches fail closed with 409.
+    #[serde(default)]
+    pub expected_generation: Option<i64>,
+}
+
+/// Sealed, immutable preflight result produced by [`preflight_operator_expected_tips`]
+/// and required as input by `OX-78` live tip revalidation (`OX-45` AC-1/AC-2).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedExpectedTipsPreflight {
+    binding_id: String,
+    path: String,
+    remote: String,
+    expected_remote_tip: String,
+    expected_local_oid: String,
+    observed_generation: i64,
+    park_reason: Option<String>,
+}
+
+impl ValidatedExpectedTipsPreflight {
+    pub fn binding_id(&self) -> &str {
+        &self.binding_id
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn remote(&self) -> &str {
+        &self.remote
+    }
+
+    pub fn expected_remote_tip(&self) -> &str {
+        &self.expected_remote_tip
+    }
+
+    pub fn expected_local_oid(&self) -> &str {
+        &self.expected_local_oid
+    }
+
+    pub fn observed_generation(&self) -> i64 {
+        self.observed_generation
+    }
+
+    pub fn park_reason(&self) -> Option<&str> {
+        self.park_reason.as_deref()
+    }
+}
+
+fn is_canonical_sha1_hex(raw: &str) -> bool {
+    raw.len() == 40 && raw.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Fail-closed request shape, `parked` state, and `generation` preflight shared
+/// by `cursor-reset` and `force` (`OX-45` AC-1/AC-2).
+///
+/// Never mutates the cursor row and never rewrites a request into `force`.
+pub async fn preflight_operator_expected_tips(
+    storage: &Storage,
+    binding_id: &str,
+    req: &OperatorExpectedTipsRequest,
+) -> Result<ValidatedExpectedTipsPreflight, GithubSyncOperatorError> {
+    if !is_canonical_sha1_hex(&req.expected_remote_tip)
+        || !is_canonical_sha1_hex(&req.expected_local_oid)
+    {
+        return Err(GithubSyncOperatorError::Conflict(
+            GithubSyncOperatorConflictKind::PreconditionMismatch,
+        ));
+    }
+
+    let config = storage.config();
+    let binding = config
+        .github_sync
+        .bindings
+        .iter()
+        .find(|b| b.id == binding_id)
+        .ok_or(GithubSyncOperatorError::UnknownBinding)?;
+
+    if !config.github_sync.enabled {
+        return Err(GithubSyncOperatorError::Conflict(
+            GithubSyncOperatorConflictKind::StateNotAllowed,
+        ));
+    }
+
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+    let cursor = cursor_storage
+        .get_cursor(binding_id)
+        .await
+        .map_err(|_| GithubSyncOperatorError::Internal)?
+        .ok_or(GithubSyncOperatorError::Conflict(
+            GithubSyncOperatorConflictKind::StateNotAllowed,
+        ))?;
+
+    if cursor.state != "parked" {
+        return Err(GithubSyncOperatorError::Conflict(
+            GithubSyncOperatorConflictKind::StateNotAllowed,
+        ));
+    }
+    if let Some(expected_gen) = req.expected_generation
+        && cursor.generation != expected_gen
+    {
+        return Err(GithubSyncOperatorError::Conflict(
+            GithubSyncOperatorConflictKind::CursorCasConflict,
+        ));
+    }
+
+    Ok(ValidatedExpectedTipsPreflight {
+        binding_id: binding_id.to_owned(),
+        path: binding.path.clone(),
+        remote: binding.remote.clone(),
+        expected_remote_tip: req.expected_remote_tip.clone(),
+        expected_local_oid: req.expected_local_oid.clone(),
+        observed_generation: cursor.generation,
+        park_reason: cursor.park_reason,
+    })
+}
+
+/// Re-check after request preflight that the binding is still `parked` at the
+/// same `observed_generation` (`OX-45` AC-2). Returns HTTP 409 without mutating
+/// cursor state if `generation` changed mid-request.
+pub async fn verify_preflight_generation_unchanged(
+    cursor_storage: &GithubSyncCursorStorage,
+    preflight: &ValidatedExpectedTipsPreflight,
+) -> Result<(), GithubSyncOperatorError> {
+    match cursor_storage
+        .verify_parked_generation(&preflight.binding_id, preflight.observed_generation)
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(CursorStorageError::PreconditionMismatch { .. }) => Err(
+            GithubSyncOperatorError::Conflict(GithubSyncOperatorConflictKind::CursorCasConflict),
+        ),
+        Err(_) => Err(GithubSyncOperatorError::Internal),
+    }
+}
+
 /// Mount `[github_sync]` operator HTTP routes under `/api/v1` (`OX-15`, `OX-16`).
 pub fn routers() -> OpenApiRouter<MonoApiServiceState> {
     OpenApiRouter::new()
