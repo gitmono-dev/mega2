@@ -1907,7 +1907,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 在 `sync_third_party_repo` 之前加上 `WriteActor` + `ensure_admin`。唯一行为轴：repo/clone 管理鉴权。
 
@@ -1921,16 +1921,16 @@ PY
 
 **Acceptance criteria:**
 
-- [ ] 匿名请求返回 401（new）。
-- [ ] 非管理员请求返回 403（new）。
-- [ ] 拒绝之后 `import_dir` 相关行不变（new）。
-- [ ] 在 `env_lock` 隔离下设置 `HTTPS_PROXY=http://127.0.0.1:1` 注入立即可达拒绝代理后，管理员请求返回的错误既不是 401 也不是 403（new，不改动 `branch.rs:379` 且不依赖真实网络超时）。
+- [x] 匿名请求返回 401（new，`clone_rejects_anonymous` 通过，覆盖无凭据与非法 Bearer）。
+- [x] 非管理员请求返回 403（new，`clone_rejects_non_admin` 通过，覆盖普通用户 cookie 会话与 Mono PAT）。
+- [x] 拒绝之后 `import_dir` 相关行不变（new，`clone_rejection_keeps_rows` 通过，验证 `git_repo` 与 `import_refs` 行数不变）。
+- [x] 在 `env_lock` 隔离下设置 `HTTPS_PROXY=http://127.0.0.1:1` 注入立即可达拒绝代理后，管理员请求返回的错误既不是 401 也不是 403（new，`clone_admin_passes_auth` 通过，不改动 `branch.rs:379` 且不依赖真实网络超时）。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::repo_router::'`（含 `(new)` 用例：`clone_rejects_anonymous`、`clone_rejects_non_admin`、`clone_rejection_keeps_rows`、`clone_admin_passes_auth`）
-- [ ] review 取证服务上执行 `curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"owner":"o","repo":"r","path":"/third-party/x"}' "$BASE/api/v1/repo/clone"`，输出 `401`。
-- [ ] 按「响应码声明纯内存核验」管道执行 `curl --noproxy '*' -fsS "$BASE/api/openapi.json" | jq -e`，断言 review OpenAPI 中该操作声明了 401 与 403（不落盘 spec）。
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::repo_router::'`（4 passed / 0 failed，含全部 4 个 `(new)` 用例：`clone_rejects_anonymous`、`clone_rejects_non_admin`、`clone_rejection_keeps_rows`、`clone_admin_passes_auth`）
+- [x] review 取证服务上执行 `curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"owner":"o","repo":"r","path":"/third-party/x"}' "$BASE/api/v1/repo/clone"`，输出 `401`（实测 `ANON_POST_REPO_CLONE_HTTP=401`）。
+- [x] 按「响应码声明纯内存核验」管道执行 `curl --noproxy '*' -fsS "$BASE/api/openapi.json" | jq -e '.paths["/api/v1/repo/clone"].post.responses | (has("401") and has("403"))'`，输出 `true`（不落盘 spec；另核验 storage-only 37 路由 SHA-256 `f8c9e0b872b711d6513699360cf390171283c366e95d75a5beb691267d7d1d60` diff 为空）。
 
 **Dependencies:** BRH-09
 
@@ -3080,7 +3080,8 @@ R3（Claude）：
 - **BRH-26（2026-11-29T14:43Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `7a328c56c5a22425065ae0bc0e819d83e29bfb9c`，PGP + DCO）；在 `mono_service.rs` 新增 `save_blobs_with_txn`（`save_blobs` 委托其传 `None`）、`mono_storage.rs` 新增 `get_commit_by_hash_in_txn`、`code_edit/model.rs` 新增 `collect_cl_chain_in_txn` / `update_existing_cl_in_txn`、`code_edit/on_edit.rs` 新增 `update_locked_cl_for_edit_in_txn`、`editing.rs` 新增 `lock_explicit_reuse_cl_in_txn`（`SET LOCAL lock_timeout = '5s'` + `SELECT … FOR UPDATE`，`SQLSTATE 55P03` → `[code:503]`，缺失/非 `Open`/非属主/路径不符 → `[code:409]`，含 `#[cfg(test)] pub(crate) fn set_before_reuse_lock_hook` 并发故障注入钩子）与共享单事务入口 `commit_explicit_reuse_in_txn` 并接入 `editing.rs::commit_tree_update` 与 `handler.rs::save_file_edit`（锁定复核先于 `put_objects` 与 DB 行写入）；同步更新 `authz*.md`、`directory-entry-api.md`、`errors*.md`；`fmt`/`clippy` 0 警告，`ceres::code_edit::` 15/15、`ceres::api_service::mono_api_service::` 127/127、`integration_api_write_trunk` 99/99（含真实生产 5s `lock_timeout` 503 与缺失父目录 409 剥离前缀断言，零生产测试开关）；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
 - **BRH-15（2026-11-29T15:01Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `59a1775fcffdf0b90a48852aa9fb0b3a1b668ee7`，PGP + DCO）；在 `src/api/router/commit_router.rs` 为 `PUT /commits/{sha}/binding` 接入 `WriteActor` + `ensure_admin`（鉴权先于任何存储读写）并补充 `#[utoipa::path]` 401/403 声明，新增 4 个具名单测（`binding_rejects_anonymous`、`binding_rejects_non_admin`、`binding_rejection_keeps_row`、`binding_admin_updates`），同步更新 `docs/manual/authz.md` 与 `docs/manual/authz.en.md`；`fmt`/`clippy` 0 警告，`api::router::commit_router::` 4/4；运行时取证：review 匿名 `PUT /api/v1/commits/0000.../binding` 返回 `401`、纯内存 OpenAPI 401/403 核验 `true`、storage-only 37 路由基线 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
 - **BRH-08（2026-11-29T15:46Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `d6710ae125786461713dc6497de1d83a06f8857b`，PGP + DCO；`DEP-BRH-04` 获用户 `2026-11-29T02:32Z` 豁免）；删除 `src/api/router/cl_router.rs` 中的 `POST /{link}/merge-no-auth` 路由、handler 及未使用导入并新增 `retired_anonymous_merge_route_is_404`（含 `/merge` 正向见证），删除 `guarded_endpoints.json` 映射、`cedar_guard.rs` 矩阵条目与 `un24_merge_no_auth_is_mapped_like_merge`、`http_enforcement.rs` `merge_no_auth_role_matrix`，清理 `merge.rs` 注释，将 `tests/integration_git_ssh.rs` 与 `tests/integration_git_cli.rs` 的全部合并场景迁移至带桩会话的 `POST /api/v1/cl/{link}/merge`，同步更新 `authz*.md`、`contract.md`、`integration.md`、`trunk-push.md`、`errors*.md`；`fmt`/`clippy` 0 警告，allowlist 守卫严格命中唯一 1 行（`cl_router.rs:2746`），`cl_router::` 15/15、`contract::policy::guard::` 41/41、`integration_git_ssh` 40/40、`integration_git_cli` 66/66；运行时取证：review OpenAPI 100 路由（SHA-256 `910a17a46bd88a6eb6c4b284b43d6a56546db1e1a2be507675438a5728dac96d`，零命中 `merge-no-auth`）、storage-only 37 路由 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
-- **BRH-09（2026-11-29T15:57Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`）；将 `src/api/router/merge_queue_router.rs` 中的 `add_to_queue` 与 `retry_queue_item` 由 `OptionalSessionUser` 改为 `WriteActor`（鉴权先于入队）并补充 `#[utoipa::path]` 401 声明，替换 `add_accepts_an_anonymous_request_and_records_null` 为 `add_rejects_anonymous` 并新增 `retry_rejects_anonymous` 与 `queue_rejection_keeps_rows`，同步更新 `authz*.md`、`integration.md`、`contract.md`（保留历史 NULL 行人工指引）；`fmt`/`clippy` 0 警告，`OptionalSessionUser` 零命中守卫通过，`merge_queue_router::` 6/6；运行时取证：review OpenAPI 两操作均声明 401（`EXTRA_JQ=PASS`）、review 100 路由与 storage-only 37 路由 diff 均为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2），作精确 PGP + DCO 本地提交。
+- **BRH-09（2026-11-29T15:57Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `4183c7159822909effbd1a0a03f6df83e8be7b9a`，PGP + DCO）；将 `src/api/router/merge_queue_router.rs` 中的 `add_to_queue` 与 `retry_queue_item` 由 `OptionalSessionUser` 改为 `WriteActor`（鉴权先于入队）并补充 `#[utoipa::path]` 401 声明，替换 `add_accepts_an_anonymous_request_and_records_null` 为 `add_rejects_anonymous` 并新增 `retry_rejects_anonymous` 与 `queue_rejection_keeps_rows`，同步更新 `authz*.md`、`integration.md`、`contract.md`（保留历史 NULL 行人工指引）；`fmt`/`clippy` 0 警告，`OptionalSessionUser` 零命中守卫通过，`merge_queue_router::` 6/6；运行时取证：review OpenAPI 两操作均声明 401（`EXTRA_JQ=PASS`）、review 100 路由与 storage-only 37 路由 diff 均为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
+- **BRH-12（2026-11-29T16:10Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`）；在 `src/api/router/repo_router.rs` 为 `POST /repo/clone` 接入 `WriteActor` + `ensure_admin`（鉴权先于 `sync_third_party_repo`）并补充 `#[utoipa::path]` 401/403 声明，新增 4 个具名单测（`clone_rejects_anonymous`、`clone_rejects_non_admin`、`clone_rejection_keeps_rows`、`clone_admin_passes_auth` via `env_lock` + `HTTPS_PROXY=http://127.0.0.1:1`），同步更新 `authz*.md` 与 `errors*.md:159`；`fmt`/`clippy` 0 警告，`api::router::repo_router::` 4/4；运行时取证：review 匿名 `POST /api/v1/repo/clone` 返回 `401`、纯内存 OpenAPI 401/403 核验 `true`、storage-only 37 路由基线 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2），作精确 PGP + DCO 本地提交。
 
 ### 基线
 
