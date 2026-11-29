@@ -3015,6 +3015,131 @@ print(json.dumps({
     exit "$final_rc"
 }
 
+# OX-212 AC-1..AC-6: Independent read-only same-UUID local zero-residue
+# verifier for the original held-open live case. Does NOT trust cleanup-only
+# exit 0 alone; admits ONLY a manifest matching expected_run_uuid, re-checks
+# private key (OX-23), isolated vault secret (OX-204), and run-scoped test DB
+# row (OX-134), and constructs `LocalCleanupProof` ONLY when all three return
+# trusted `absent`. Holds zero network transport handles and preserves the
+# source manifest and run directory for OX-376/OX-379.
+verify_local_absence_from_stdin() {
+    local run_root="${MEGA_TEST_GITHUB_RUN_ROOT:-${TMPDIR:-/tmp}/mega2-gs-live-runs}"
+    local vault_root="${MEGA_TEST_GITHUB_VAULT_ROOT:-${run_root}/vault}"
+    local db_path="${MEGA_TEST_GITHUB_DB_PATH:-${run_root}/live_runs.sqlite3}"
+
+    MEGA_RUN_ROOT="$run_root" \
+    MEGA_VAULT_ROOT="$vault_root" \
+    MEGA_DB_PATH="$db_path" \
+    MEGA_FAULT_CHECK="${MEGA_TEST_GITHUB_FAULT_CHECK_LOCAL:-}" \
+    python3 -c '
+import errno, json, os, re, sqlite3, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+run_root = os.environ["MEGA_RUN_ROOT"]
+vault_root = os.environ["MEGA_VAULT_ROOT"]
+db_path = os.environ["MEGA_DB_PATH"]
+fault_check = os.environ.get("MEGA_FAULT_CHECK", "")
+
+def fail(reason, detail=""):
+    print("null")
+    suffix = f" detail={detail}" if detail else ""
+    print(f"guard_stage=local_absence_verify guard_reason={reason}{suffix}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+expected_uuid = env.get("expected_run_uuid")
+manifest_path = env.get("manifest_path")
+if not isinstance(expected_uuid, str) or not UUID_RE.match(expected_uuid):
+    fail("invalid_expected_run_uuid")
+if not isinstance(manifest_path, str) or not os.path.isfile(manifest_path):
+    fail("manifest_missing")
+
+try:
+    with open(manifest_path, "r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+except Exception:
+    fail("manifest_corrupt")
+
+# AC-1: Accept ONLY manifest with exact same run UUID as held-open case.
+if (
+    not isinstance(manifest, dict)
+    or manifest.get("run_uuid") != expected_uuid
+    or manifest.get("repo_name") != f"mega2-gs-live-{expected_uuid}"
+):
+    fail("manifest_uuid_mismatch")
+
+def check_file_absent(path, fault_name):
+    if fault_check == fault_name:
+        return "check_error"
+    try:
+        os.lstat(path)
+        return "present"
+    except OSError as exc:
+        if exc.errno == errno.ENOENT:
+            return "absent"
+        return "check_error"
+
+# AC-2: Re-check temporary private key absence.
+priv_key_path = os.path.join(run_root, expected_uuid, "id_ed25519")
+priv_state = check_file_absent(priv_key_path, "private_key")
+
+# AC-3: Re-check isolated vault secret absence.
+vault_secret_path = os.path.join(vault_root, expected_uuid, "ssh_key.secret")
+vault_state = check_file_absent(vault_secret_path, "vault_secret")
+
+# AC-4: Re-check run-scoped isolated test DB row absence (read-only).
+if fault_check == "test_db":
+    db_state = "check_error"
+elif not os.path.exists(db_path):
+    db_state = "absent"
+else:
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM live_run_state WHERE run_uuid = ?",
+                (expected_uuid,),
+            ).fetchone()
+            count = int(row[0]) if row is not None else 0
+            db_state = "absent" if count == 0 else "present"
+        finally:
+            conn.close()
+    except (sqlite3.Error, OSError):
+        db_state = "check_error"
+
+# AC-5: Seal LocalCleanupProof ONLY if all three trusted checks are strictly absent.
+checks = {
+    "private_key": priv_state,
+    "vault_secret": vault_state,
+    "test_db": db_state,
+}
+if priv_state != "absent" or vault_state != "absent" or db_state != "absent":
+    fail(
+        "local_residue_or_check_error",
+        f"private_key={priv_state},vault_secret={vault_state},test_db={db_state}",
+    )
+
+# AC-6: Zero network handles / requests; preserve source manifest and run dir.
+print(json.dumps({
+    "kind": "LocalCleanupProof",
+    "run_uuid": expected_uuid,
+    "manifest_path": os.path.abspath(manifest_path),
+    "checks": checks,
+    "manifest_preserved": os.path.isfile(manifest_path),
+    "run_dir_preserved": os.path.isdir(os.path.dirname(os.path.abspath(manifest_path))),
+    "network_handles": 0,
+    "remote_requests": 0,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live | --cleanup-only --run-uuid <uuid>]
@@ -3028,7 +3153,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--cleanup-only|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
+            --worker-first-push|--worker-incremental-push|--live|--cleanup-only|--verify-local-absence|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
                 mode="$1"
                 shift
                 ;;
@@ -3146,6 +3271,10 @@ main() {
     fi
     if [[ "$mode" == "--cleanup-only" ]]; then
         run_cleanup_only_for_run "$arg_run_uuid"
+        exit 0
+    fi
+    if [[ "$mode" == "--verify-local-absence" ]]; then
+        verify_local_absence_from_stdin
         exit 0
     fi
 

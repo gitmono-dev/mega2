@@ -17709,3 +17709,241 @@ async fn live_cleanup_only_run_local_scope() {
     );
     srv.abort();
 }
+
+/// `OX-212` VER-1 (AC-1..AC-6):
+/// - Accepts ONLY a manifest matching the original held-open case `run_uuid` (AC-1).
+/// - Even when mock `--cleanup-only` claims `exit 0`, any remaining private key (AC-2),
+///   vault secret (AC-3), test DB row (AC-4), or check error (AC-5) rejects and refuses
+///   to construct `LocalCleanupProof`.
+/// - Constructs `LocalCleanupProof` ONLY when all three trusted read-only checks return
+///   `absent`, preserving the source manifest and run dir with zero REST/SSH traffic (AC-6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_same_case_local_absence_verify() {
+    use std::io::Write as _;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_root = tempfile::TempDir::new().expect("run root tempdir");
+    let vault_root = run_root.path().join("vault");
+    let db_path = run_root.path().join("live_runs.sqlite3");
+
+    // Loopback REST + SSH listeners to prove AC-6 (zero network requests).
+    let rest_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rest_hits_srv = Arc::clone(&rest_hits);
+    let rest_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind rest");
+    let api_base = format!("http://{}", rest_listener.local_addr().unwrap());
+    let rest_srv = tokio::spawn(async move {
+        let app = axum::Router::new().fallback(move || {
+            let hits = Arc::clone(&rest_hits_srv);
+            async move {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            }
+        });
+        let _ = axum::serve(rest_listener, app).await;
+    });
+
+    let ssh_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ssh_hits_srv = Arc::clone(&ssh_hits);
+    let ssh_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ssh");
+    let ssh_host = ssh_listener.local_addr().unwrap().to_string();
+    let ssh_srv = tokio::spawn(async move {
+        while ssh_listener.accept().await.is_ok() {
+            ssh_hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    let run_a = "21200001-1111-4222-8333-444444444444";
+    let run_b = "21200002-1111-4222-8333-555555555555";
+
+    let persist_manifest = |uuid: &str| -> std::path::PathBuf {
+        let call = |mode: &str, payload: serde_json::Value| -> serde_json::Value {
+            let mut child = std::process::Command::new(&script)
+                .arg(mode)
+                .env("MEGA_TEST_GITHUB_RUN_ROOT", run_root.path())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(payload.to_string().as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "mode={mode} failed");
+            serde_json::from_slice(&out.stdout).unwrap()
+        };
+        let draft = call(
+            "--build-precreate-manifest-draft",
+            serde_json::json!({
+                "preflight_verified": true,
+                "run_uuid": uuid,
+                "namespace_kind": "personal",
+                "canonical_owner": "Alice-Dev",
+                "create_method": "POST",
+                "create_path": "/user/repos",
+                "expected_repo_name": format!("mega2-gs-live-{uuid}"),
+            }),
+        );
+        let dto = call(
+            "--build-precreate-manifest-safe-dto",
+            serde_json::json!({
+                "draft": draft,
+                "deploy_key_public_fingerprint": "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
+            }),
+        );
+        let res = call("--persist-precreate-manifest-gate", dto);
+        std::path::PathBuf::from(res["manifest_path"].as_str().unwrap())
+    };
+
+    let manifest_a = persist_manifest(run_a);
+    let manifest_b = persist_manifest(run_b);
+
+    // Initialize empty SQLite DB table for live_run_state.
+    let init_db = std::process::Command::new("python3")
+        .args([
+            "-c",
+            "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); \
+             c.execute('CREATE TABLE live_run_state (run_uuid TEXT PRIMARY KEY, binding_id TEXT, state TEXT)'); \
+             c.commit(); c.close()",
+            db_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("init db");
+    assert!(init_db.success());
+
+    let verify = |expected_uuid: &str,
+                  manifest: &std::path::Path,
+                  db: &std::path::Path,
+                  fault: Option<&str>|
+     -> (bool, String, String) {
+        let mut cmd = std::process::Command::new(&script);
+        cmd.arg("--verify-local-absence")
+            .env("MEGA_TEST_GITHUB_API_BASE", &api_base)
+            .env("MEGA_TEST_GITHUB_SSH_HOST", &ssh_host)
+            .env("MEGA_TEST_GITHUB_RUN_ROOT", run_root.path())
+            .env("MEGA_TEST_GITHUB_VAULT_ROOT", &vault_root)
+            .env("MEGA_TEST_GITHUB_DB_PATH", db)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Some(f) = fault {
+            cmd.env("MEGA_TEST_GITHUB_FAULT_CHECK_LOCAL", f);
+        }
+        let mut child = cmd.spawn().expect("spawn verifier");
+        let payload = serde_json::json!({
+            "expected_run_uuid": expected_uuid,
+            "manifest_path": manifest.to_str().unwrap(),
+            "cleanup_exit_code": 0,
+        });
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // AC-1: Cross-run manifest rejected even when all local items are absent.
+    let (ok_cross, out_cross, err_cross) = verify(run_a, &manifest_b, &db_path, None);
+    assert!(!ok_cross);
+    assert_eq!(out_cross, "null");
+    assert!(err_cross.contains("guard_reason=manifest_uuid_mismatch"));
+
+    let priv_key_a = run_root.path().join(run_a).join("id_ed25519");
+    let vault_secret_a = vault_root.join(run_a).join("ssh_key.secret");
+
+    // AC-2: Remaining private key blocks LocalCleanupProof despite cleanup_exit_code=0.
+    std::fs::write(&priv_key_a, b"leftover-priv-key").unwrap();
+    let (ok_pk, out_pk, err_pk) = verify(run_a, &manifest_a, &db_path, None);
+    assert!(!ok_pk);
+    assert_eq!(out_pk, "null");
+    assert!(err_pk.contains("private_key=present"));
+    std::fs::remove_file(&priv_key_a).unwrap();
+
+    // AC-3: Remaining vault secret blocks LocalCleanupProof despite cleanup_exit_code=0.
+    std::fs::create_dir_all(vault_secret_a.parent().unwrap()).unwrap();
+    std::fs::write(&vault_secret_a, b"leftover-vault-secret").unwrap();
+    let (ok_vs, out_vs, err_vs) = verify(run_a, &manifest_a, &db_path, None);
+    assert!(!ok_vs);
+    assert_eq!(out_vs, "null");
+    assert!(err_vs.contains("vault_secret=present"));
+    std::fs::remove_file(&vault_secret_a).unwrap();
+
+    // AC-4: Remaining test DB row blocks LocalCleanupProof despite cleanup_exit_code=0.
+    let insert_row = std::process::Command::new("python3")
+        .args([
+            "-c",
+            "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); \
+             c.execute('INSERT INTO live_run_state VALUES (?, ?, ?)', (sys.argv[2], 'bind-212', 'active')); \
+             c.commit(); c.close()",
+            db_path.to_str().unwrap(),
+            run_a,
+        ])
+        .status()
+        .expect("insert row");
+    assert!(insert_row.success());
+    let (ok_db, out_db, err_db) = verify(run_a, &manifest_a, &db_path, None);
+    assert!(!ok_db);
+    assert_eq!(out_db, "null");
+    assert!(err_db.contains("test_db=present"));
+
+    // AC-5: Check errors (corrupt DB or faulted file checks) also refuse LocalCleanupProof.
+    let bad_db = run_root.path().join("corrupt.sqlite3");
+    std::fs::write(&bad_db, b"NOT A SQLITE DB").unwrap();
+    let (ok_bad_db, out_bad_db, err_bad_db) = verify(run_a, &manifest_a, &bad_db, None);
+    assert!(!ok_bad_db);
+    assert_eq!(out_bad_db, "null");
+    assert!(err_bad_db.contains("test_db=check_error"));
+
+    for fault_name in ["private_key", "vault_secret", "test_db"] {
+        let (ok_f, out_f, err_f) = verify(run_a, &manifest_a, &db_path, Some(fault_name));
+        assert!(!ok_f, "fault {fault_name} must fail");
+        assert_eq!(out_f, "null");
+        assert!(err_f.contains(&format!("{fault_name}=check_error")));
+    }
+
+    // Run real OX-128 `--cleanup-only --run-uuid <run_a>` to clear DB row, then verify.
+    let cleanup_status = std::process::Command::new(&script)
+        .args(["--cleanup-only", "--run-uuid", run_a])
+        .env("MEGA_TEST_GITHUB_RUN_ROOT", run_root.path())
+        .env("MEGA_TEST_GITHUB_VAULT_ROOT", &vault_root)
+        .env("MEGA_TEST_GITHUB_DB_PATH", &db_path)
+        .status()
+        .expect("run cleanup-only");
+    assert!(cleanup_status.success());
+
+    // AC-5 & AC-6: All three trusted checks return absent -> LocalCleanupProof sealed, zero network I/O.
+    let (ok_all, out_all, err_all) = verify(run_a, &manifest_a, &db_path, None);
+    assert!(ok_all, "all-absent must succeed: {err_all}");
+    let proof: serde_json::Value = serde_json::from_str(&out_all).unwrap();
+    assert_eq!(proof["kind"], "LocalCleanupProof");
+    assert_eq!(proof["run_uuid"], run_a);
+    assert_eq!(proof["checks"]["private_key"], "absent");
+    assert_eq!(proof["checks"]["vault_secret"], "absent");
+    assert_eq!(proof["checks"]["test_db"], "absent");
+    assert_eq!(proof["manifest_preserved"], true);
+    assert_eq!(proof["run_dir_preserved"], true);
+    assert_eq!(proof["network_handles"], 0);
+    assert_eq!(proof["remote_requests"], 0);
+    assert!(manifest_a.is_file());
+
+    assert_eq!(rest_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(ssh_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    rest_srv.abort();
+    ssh_srv.abort();
+}
