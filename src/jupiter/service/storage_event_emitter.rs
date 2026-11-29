@@ -395,6 +395,155 @@ pub fn project_safe_sync_event_fields(
     })
 }
 
+/// Sealed typed payload produced by `OX-88`'s builder from `OX-138`'s validated
+/// [`SafeSyncEventFields`], `OX-60`'s deterministic [`github_sync_event_id`],
+/// and a committed transition timestamp.
+///
+/// Downstream safe JSON projection (`OX-139`) and redacted diagnostic logging
+/// (`OX-140`) accept only this typed payload.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GithubSyncEventPayload {
+    event: CommittedEvent,
+    committed_generation: i64,
+    transition: GithubSyncStateTransition,
+}
+
+impl GithubSyncEventPayload {
+    pub fn event_id(&self) -> Uuid {
+        self.event.event_id
+    }
+
+    pub fn event_type(&self) -> EventType {
+        self.event.event_type
+    }
+
+    pub fn occurred_at(&self) -> u64 {
+        self.event.occurred_at
+    }
+
+    pub fn committed_generation(&self) -> i64 {
+        self.committed_generation
+    }
+
+    pub fn transition(&self) -> GithubSyncStateTransition {
+        self.transition
+    }
+
+    pub fn committed_event(&self) -> &CommittedEvent {
+        &self.event
+    }
+
+    pub fn into_committed_event(self) -> CommittedEvent {
+        self.event
+    }
+}
+
+/// Construct a typed `github_sync.state_changed` event payload for any of the
+/// four ADR-OX-04 transitions (`OX-88` AC-1..AC-5).
+///
+/// Accepts only `OX-138`'s validated [`SafeSyncEventFields`], derives the
+/// stable `event_id` via `OX-60`'s [`github_sync_event_id`], records the
+/// committed timestamp verbatim, and never invokes `try_emit`.
+pub fn build_github_sync_event_payload(
+    installation_id: &str,
+    committed_generation: i64,
+    transition: GithubSyncStateTransition,
+    committed_occurred_at: u64,
+    fields: &SafeSyncEventFields,
+) -> GithubSyncEventPayload {
+    let event_id = github_sync_event_id(
+        installation_id,
+        fields.binding_id(),
+        committed_generation,
+        transition,
+    );
+    let event = CommittedEvent {
+        event_id,
+        event_type: EventType::GithubSyncStateChanged,
+        occurred_at: committed_occurred_at,
+        source: EventSource::Git,
+        scope: EventScope::Git {
+            repo_path: fields.path().to_owned(),
+        },
+        data: EventData::GithubSyncStateChanged {
+            binding_id: fields.binding_id().to_owned(),
+            path: fields.path().to_owned(),
+            outbox_row_id: fields.outbox_row_id(),
+            transition,
+            reason: fields.reason().map(str::to_owned),
+            old_oid: fields.old_oid().map(str::to_owned),
+            new_oid: fields.new_oid().map(str::to_owned),
+            observed_remote_oid: fields.observed_remote_oid().map(str::to_owned),
+            occurred_at: committed_occurred_at,
+        },
+    };
+    GithubSyncEventPayload {
+        event,
+        committed_generation,
+        transition,
+    }
+}
+
+pub fn build_github_sync_pushed_payload(
+    installation_id: &str,
+    committed_generation: i64,
+    committed_occurred_at: u64,
+    fields: &SafeSyncEventFields,
+) -> GithubSyncEventPayload {
+    build_github_sync_event_payload(
+        installation_id,
+        committed_generation,
+        GithubSyncStateTransition::Pushed,
+        committed_occurred_at,
+        fields,
+    )
+}
+
+pub fn build_github_sync_parked_payload(
+    installation_id: &str,
+    committed_generation: i64,
+    committed_occurred_at: u64,
+    fields: &SafeSyncEventFields,
+) -> GithubSyncEventPayload {
+    build_github_sync_event_payload(
+        installation_id,
+        committed_generation,
+        GithubSyncStateTransition::Parked,
+        committed_occurred_at,
+        fields,
+    )
+}
+
+pub fn build_github_sync_aborted_payload(
+    installation_id: &str,
+    committed_generation: i64,
+    committed_occurred_at: u64,
+    fields: &SafeSyncEventFields,
+) -> GithubSyncEventPayload {
+    build_github_sync_event_payload(
+        installation_id,
+        committed_generation,
+        GithubSyncStateTransition::Aborted,
+        committed_occurred_at,
+        fields,
+    )
+}
+
+pub fn build_github_sync_self_completed_payload(
+    installation_id: &str,
+    committed_generation: i64,
+    committed_occurred_at: u64,
+    fields: &SafeSyncEventFields,
+) -> GithubSyncEventPayload {
+    build_github_sync_event_payload(
+        installation_id,
+        committed_generation,
+        GithubSyncStateTransition::SelfCompleted,
+        committed_occurred_at,
+        fields,
+    )
+}
+
 #[derive(Clone)]
 pub struct StorageEventEmitter {
     inner: Arc<Inner>,
@@ -2322,6 +2471,104 @@ mod tests {
             }),
             Err(SyncEventFieldProjectionError::InvalidOid { field: "new_oid" })
         );
+    }
+
+    /// `OX-88` VER-1 (AC-1..AC-5):
+    /// - Constructs typed payloads for all four transitions (`pushed`, `parked`,
+    ///   `aborted`, `self_completed`).
+    /// - Uses `OX-60`'s deterministic `github_sync_event_id`.
+    /// - Preserves the caller-supplied committed timestamp without consulting
+    ///   wall clock.
+    /// - Accepts only `OX-138`'s validated `SafeSyncEventFields` and never calls
+    ///   production `try_emit`.
+    #[test]
+    fn github_sync_payload_builder_variants() {
+        // AC-4: compile-time type boundary ensuring builder only accepts SafeSyncEventFields.
+        let builder_fn: fn(
+            &str,
+            i64,
+            GithubSyncStateTransition,
+            u64,
+            &SafeSyncEventFields,
+        ) -> GithubSyncEventPayload = build_github_sync_event_payload;
+
+        let oid_old = "a".repeat(40);
+        let oid_new = "b".repeat(40);
+        let oid_obs = "c".repeat(40);
+        let fields = project_safe_sync_event_fields(&SyncTransitionSnapshot {
+            binding_id: "core-sync",
+            path: Some("/project/core"),
+            outbox_row_id: Some(42),
+            reason: Some("remote_diverged"),
+            old_oid: Some(&oid_old),
+            new_oid: Some(&oid_new),
+            observed_remote_oid: Some(&oid_obs),
+        })
+        .expect("safe fields");
+
+        let committed_ts = 1_780_000_123_u64;
+        let cases: [(
+            GithubSyncStateTransition,
+            i64,
+            fn(&str, i64, u64, &SafeSyncEventFields) -> GithubSyncEventPayload,
+        ); 4] = [
+            (
+                GithubSyncStateTransition::Pushed,
+                11,
+                build_github_sync_pushed_payload,
+            ),
+            (
+                GithubSyncStateTransition::Parked,
+                12,
+                build_github_sync_parked_payload,
+            ),
+            (
+                GithubSyncStateTransition::Aborted,
+                13,
+                build_github_sync_aborted_payload,
+            ),
+            (
+                GithubSyncStateTransition::SelfCompleted,
+                14,
+                build_github_sync_self_completed_payload,
+            ),
+        ];
+
+        for (transition, generation, variant_builder) in cases {
+            let payload = variant_builder("inst-prod-1", generation, committed_ts, &fields);
+            let via_generic =
+                builder_fn("inst-prod-1", generation, transition, committed_ts, &fields);
+            assert_eq!(payload, via_generic);
+            assert_eq!(payload.transition(), transition);
+            assert_eq!(payload.committed_generation(), generation);
+            assert_eq!(payload.event_type(), EventType::GithubSyncStateChanged);
+            assert_eq!(payload.occurred_at(), committed_ts);
+            assert_eq!(
+                payload.event_id(),
+                super::github_sync_event_id("inst-prod-1", "core-sync", generation, transition)
+            );
+            assert_eq!(payload.committed_event().source, EventSource::Git);
+            assert_eq!(
+                payload.committed_event().scope,
+                EventScope::Git {
+                    repo_path: "/project/core".to_owned()
+                }
+            );
+            assert_eq!(
+                payload.committed_event().data,
+                EventData::GithubSyncStateChanged {
+                    binding_id: "core-sync".to_owned(),
+                    path: "/project/core".to_owned(),
+                    outbox_row_id: Some(42),
+                    transition,
+                    reason: Some("remote_diverged".to_owned()),
+                    old_oid: Some(oid_old.clone()),
+                    new_oid: Some(oid_new.clone()),
+                    observed_remote_oid: Some(oid_obs.clone()),
+                    occurred_at: committed_ts,
+                }
+            );
+        }
     }
 }
 
