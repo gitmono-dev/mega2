@@ -233,11 +233,12 @@ pub mod github_sync {
                     PackBridgeControl, PackBridgeTerminal,
                 },
                 poller::{
-                    AdvertisedOid, DivergedWithIntent, PollAdvertiseError, PollAdvertiser,
-                    PollClassification, PollClassifier, PollInFlightSnapshot, PollOnceError,
-                    PollOnceVerdict, PollParkCursorWriter, PollParkOutcome,
-                    PollSelfCompleteOutcome, PollSnapshot, Q4PollClassifier, SshPollAdvertiser,
-                    apply_poll_park_diverged_with_intent, apply_poll_self_complete,
+                    AdvertisedOid, DivergedWithIntent, DivergedWithoutIntent, PollAdvertiseError,
+                    PollAdvertiser, PollClassification, PollClassifier, PollInFlightSnapshot,
+                    PollOnceError, PollOnceVerdict, PollParkCursorWriter, PollParkOutcome,
+                    PollParkWithoutIntentCursorWriter, PollSelfCompleteOutcome, PollSnapshot,
+                    Q4PollClassifier, SshPollAdvertiser, apply_poll_park_diverged_with_intent,
+                    apply_poll_park_diverged_without_intent, apply_poll_self_complete,
                     classify_poll_snapshot, poll_once_classify, poll_snapshot_from_cursor,
                 },
                 send_pack::{

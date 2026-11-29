@@ -9711,3 +9711,249 @@ async fn poll_third_oid_parks_preserving_intent() {
     drop_worker_db(&db_name).await;
     mega2_core::github_sync::clear_held();
 }
+
+/// `OX-127` VER-1 (AC-1..AC-4):
+/// - Existing `idle` binding with `last_pushed = c1` and NO `in_flight` observes
+///   third OID `c3`: constructs sealed `DivergedWithoutIntent`, commits
+///   `parked/remote_diverged` + observed `c3` + incremented generation while
+///   preserving `last_pushed = c1` and creating zero intent/outbox rows.
+/// - Brand-new binding with no cursor row (`last_pushed = None`) observes
+///   non-empty `c3`: commits `parked/remote_diverged` at `generation = 1`,
+///   preserving `last_pushed = None` with zero intent/outbox rows.
+/// - Stale CAS returns `CasConflict` and repeat polls of already-parked state
+///   yield `None` (no second transition).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_third_oid_without_intent_parks() {
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            DivergedWithoutIntent, GithubSyncCursorStorage, PollClassification, PollParkOutcome,
+            SshPollAdvertiser, apply_poll_park_diverged_without_intent, b3_it::StorageConnector,
+            poll_once_classify,
+        },
+    };
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    use tokio_util::sync::CancellationToken;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let c1 = "1".repeat(40);
+    let c3 = "3".repeat(40);
+    let current_tip = Arc::new(Mutex::new(c3.clone()));
+    let received_sessions = Arc::new(Mutex::new(Vec::new()));
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox127.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&received_sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let binding_existing = GithubSyncBinding {
+        id: "bind-ox127-existing".to_owned(),
+        path: "/org/ox127-existing".to_owned(),
+        remote: "acme/ox127".to_owned(),
+    };
+    let binding_empty = GithubSyncBinding {
+        id: "bind-ox127-empty".to_owned(),
+        path: "/org/ox127-empty".to_owned(),
+        remote: "acme/ox127".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding_existing.clone(), binding_empty.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    // Seed existing idle cursor with `last_pushed = c1` and NO `in_flight`.
+    {
+        let mono = storage.mono_storage();
+        mono.base
+            .get_connection()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO github_sync_cursor \
+                     (binding_id, path, remote, last_pushed, generation, state) \
+                 VALUES ('bind-ox127-existing', '/org/ox127-existing', 'acme/ox127', $1, 4, 'idle')",
+                [c1.clone().into()],
+            ))
+            .await
+            .expect("seed existing cursor");
+    }
+
+    let advertiser = SshPollAdvertiser::new(sync_cfg);
+    let cancel = CancellationToken::new();
+
+    // Case 1: Existing cursor without intent observes third OID `c3`.
+    let verdict1 = poll_once_classify(&binding_existing, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("poll existing");
+    assert_eq!(
+        verdict1.classification,
+        PollClassification::RemoteDiverged {
+            observed_remote_oid: c3.clone(),
+            has_in_flight: false,
+        }
+    );
+    let diverged1 =
+        DivergedWithoutIntent::from_verdict(&verdict1).expect("sealed DivergedWithoutIntent");
+    let outcome1 = apply_poll_park_diverged_without_intent(&diverged1, &cursor_storage)
+        .await
+        .expect("park without intent");
+    let parked1 = match outcome1 {
+        PollParkOutcome::Parked {
+            cursor,
+            observed_remote_oid,
+            outbox_row_id,
+        } => {
+            assert_eq!(observed_remote_oid, c3);
+            assert_eq!(outbox_row_id, None);
+            *cursor
+        }
+        other => panic!("expected Parked, got {other:?}"),
+    };
+    assert_eq!(parked1.state, "parked");
+    assert_eq!(parked1.generation, 5);
+    assert_eq!(
+        parked1.last_pushed.as_deref(),
+        Some(c1.as_str()),
+        "AC-3: original last_pushed preserved"
+    );
+    assert!(parked1.in_flight_new_oid.is_none());
+    assert!(parked1.in_flight_remote_old.is_none());
+    assert_eq!(
+        GithubSyncCursorStorage::extract_parked_observed_oid(parked1.park_reason.as_deref()),
+        Some(c3.as_str()),
+        "AC-2: observed tip recorded"
+    );
+
+    // AC-4: Stale CAS conflict + repeat poll produces no second transition.
+    let stale1 = apply_poll_park_diverged_without_intent(&diverged1, &cursor_storage)
+        .await
+        .expect("stale CAS");
+    assert!(matches!(stale1, PollParkOutcome::CasConflict { .. }));
+    let repeat1 = poll_once_classify(&binding_existing, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("repeat poll existing");
+    assert!(repeat1.snapshot.is_parked);
+    assert!(DivergedWithoutIntent::from_verdict(&repeat1).is_none());
+    assert_eq!(
+        cursor_storage
+            .get_cursor("bind-ox127-existing")
+            .await
+            .unwrap()
+            .unwrap(),
+        parked1
+    );
+
+    // Case 2: Brand-new binding (no cursor row yet, last_pushed = None) observes `c3`.
+    let verdict2 = poll_once_classify(&binding_empty, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("poll empty");
+    assert_eq!(
+        verdict2.classification,
+        PollClassification::RemoteDiverged {
+            observed_remote_oid: c3.clone(),
+            has_in_flight: false,
+        }
+    );
+    let diverged2 =
+        DivergedWithoutIntent::from_verdict(&verdict2).expect("sealed DivergedWithoutIntent empty");
+    let outcome2 = apply_poll_park_diverged_without_intent(&diverged2, &cursor_storage)
+        .await
+        .expect("park empty binding");
+    let parked2 = match outcome2 {
+        PollParkOutcome::Parked {
+            cursor,
+            observed_remote_oid,
+            outbox_row_id,
+        } => {
+            assert_eq!(observed_remote_oid, c3);
+            assert_eq!(outbox_row_id, None);
+            *cursor
+        }
+        other => panic!("expected Parked for empty binding, got {other:?}"),
+    };
+    assert_eq!(parked2.state, "parked");
+    assert_eq!(parked2.generation, 1);
+    assert!(parked2.last_pushed.is_none());
+    assert!(parked2.in_flight_new_oid.is_none());
+    assert_eq!(
+        GithubSyncCursorStorage::extract_parked_observed_oid(parked2.park_reason.as_deref()),
+        Some(c3.as_str())
+    );
+
+    // Stale retry on brand-new binding -> CasConflict; repeat poll -> None.
+    let stale2 = apply_poll_park_diverged_without_intent(&diverged2, &cursor_storage)
+        .await
+        .expect("stale empty CAS");
+    assert!(matches!(stale2, PollParkOutcome::CasConflict { .. }));
+    let repeat2 = poll_once_classify(&binding_empty, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("repeat poll empty");
+    assert!(DivergedWithoutIntent::from_verdict(&repeat2).is_none());
+
+    // AC-3: Zero intent or outbox rows created anywhere in DB.
+    let mono = storage.mono_storage();
+    let conn = mono.base.get_connection();
+    let intent_count: i64 = conn
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT COUNT(*) AS cnt FROM github_sync_intent".to_owned(),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "cnt")
+        .unwrap();
+    let outbox_count: i64 = conn
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT COUNT(*) AS cnt FROM github_sync_outbox".to_owned(),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "cnt")
+        .unwrap();
+    assert_eq!(intent_count, 0, "OX-127 must never create intent rows");
+    assert_eq!(outbox_count, 0, "OX-127 must never create outbox rows");
+    assert!(
+        received_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|s| s.is_empty()),
+        "poll-only park must never send receive-pack commands"
+    );
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}

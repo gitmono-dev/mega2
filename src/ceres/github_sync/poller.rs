@@ -709,6 +709,126 @@ pub async fn apply_poll_park_diverged_with_intent(
     }
 }
 
+/// Sealed proof DTO constructed exclusively from an `OX-61` [`PollOnceVerdict`]
+/// classified as `RemoteDiverged` with NO `in_flight` intent on a non-parked
+/// binding (`OX-127` AC-1..AC-4).
+///
+/// Carries zero `github_sync_intent` or `github_sync_outbox` creation handles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DivergedWithoutIntent {
+    binding_id: String,
+    path: String,
+    remote: String,
+    generation: i64,
+    last_pushed: Option<String>,
+    observed_remote_oid: String,
+}
+
+impl DivergedWithoutIntent {
+    /// Construct [`DivergedWithoutIntent`] strictly from an `OX-61` read-only
+    /// [`PollOnceVerdict`]. Returns `None` unless the verdict is
+    /// `RemoteDiverged { has_in_flight: false }`, carries NO `in_flight`
+    /// snapshot, and is not already `parked` (`OX-127` AC-1, AC-4).
+    pub fn from_verdict(verdict: &PollOnceVerdict) -> Option<Self> {
+        if verdict.snapshot.is_parked || verdict.snapshot.in_flight.is_some() {
+            return None;
+        }
+        let PollClassification::RemoteDiverged {
+            observed_remote_oid,
+            has_in_flight: false,
+        } = &verdict.classification
+        else {
+            return None;
+        };
+        Some(Self {
+            binding_id: verdict.snapshot.binding_id.clone(),
+            path: verdict.snapshot.path.clone(),
+            remote: verdict.snapshot.remote.clone(),
+            generation: verdict.snapshot.generation,
+            last_pushed: verdict.snapshot.last_pushed.clone(),
+            observed_remote_oid: observed_remote_oid.clone(),
+        })
+    }
+
+    pub fn binding_id(&self) -> &str {
+        &self.binding_id
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn remote(&self) -> &str {
+        &self.remote
+    }
+
+    pub fn generation(&self) -> i64 {
+        self.generation
+    }
+
+    pub fn last_pushed(&self) -> Option<&str> {
+        self.last_pushed.as_deref()
+    }
+
+    pub fn observed_remote_oid(&self) -> &str {
+        &self.observed_remote_oid
+    }
+}
+
+/// Cursor-only write capability for `OX-127` poll-only third-OID park without
+/// any `in_flight` intent (`OX-127` AC-1..AC-3).
+///
+/// Carries zero intent/outbox creation or Git/SSH write handles.
+pub trait PollParkWithoutIntentCursorWriter: Send + Sync {
+    fn park_diverged_without_intent<'a>(
+        &'a self,
+        diverged: &'a DivergedWithoutIntent,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<github_sync_cursor::Model, CursorStorageError>> + Send + 'a>,
+    >;
+}
+
+impl PollParkWithoutIntentCursorWriter for GithubSyncCursorStorage {
+    fn park_diverged_without_intent<'a>(
+        &'a self,
+        diverged: &'a DivergedWithoutIntent,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<github_sync_cursor::Model, CursorStorageError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            self.poll_park_diverged_without_intent_cas(
+                diverged.binding_id(),
+                diverged.path(),
+                diverged.remote(),
+                diverged.generation(),
+                diverged.last_pushed(),
+                diverged.observed_remote_oid(),
+            )
+            .await
+        })
+    }
+}
+
+/// Park a binding with NO `in_flight` intent upon observing a third remote OID,
+/// accepting ONLY a sealed [`DivergedWithoutIntent`] and cursor-only
+/// [`PollParkWithoutIntentCursorWriter`] (`OX-127` AC-1..AC-4).
+pub async fn apply_poll_park_diverged_without_intent(
+    diverged: &DivergedWithoutIntent,
+    writer: &dyn PollParkWithoutIntentCursorWriter,
+) -> Result<PollParkOutcome, CursorStorageError> {
+    match writer.park_diverged_without_intent(diverged).await {
+        Ok(cursor) => Ok(PollParkOutcome::Parked {
+            cursor: Box::new(cursor),
+            observed_remote_oid: diverged.observed_remote_oid().to_owned(),
+            outbox_row_id: None,
+        }),
+        Err(CursorStorageError::PreconditionMismatch { reason, .. }) => {
+            Ok(PollParkOutcome::CasConflict { reason })
+        }
+        Err(err) => Err(err),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
