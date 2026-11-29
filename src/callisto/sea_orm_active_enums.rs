@@ -40,14 +40,6 @@ pub enum AuditActionEnum {
     Access,
 }
 #[derive(Debug, Clone, PartialEq, Eq, EnumIter, DeriveActiveEnum, Serialize, Deserialize)]
-#[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "bot_status_enum")]
-pub enum BotStatusEnum {
-    #[sea_orm(string_value = "enabled")]
-    Enabled,
-    #[sea_orm(string_value = "disabled")]
-    Disabled,
-}
-#[derive(Debug, Clone, PartialEq, Eq, EnumIter, DeriveActiveEnum, Serialize, Deserialize)]
 #[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "check_type_enum")]
 pub enum CheckTypeEnum {
     #[sea_orm(string_value = "gpg_signature")]
@@ -110,30 +102,6 @@ pub enum DiffSideEnum {
     Old,
 }
 #[derive(Debug, Clone, PartialEq, Eq, EnumIter, DeriveActiveEnum, Serialize, Deserialize)]
-#[sea_orm(
-    rs_type = "String",
-    db_type = "Enum",
-    enum_name = "installation_bot_status_enum"
-)]
-pub enum InstallationBotStatusEnum {
-    #[sea_orm(string_value = "enabled")]
-    Enabled,
-    #[sea_orm(string_value = "disabled")]
-    Disabled,
-}
-#[derive(Debug, Clone, PartialEq, Eq, EnumIter, DeriveActiveEnum, Serialize, Deserialize)]
-#[sea_orm(
-    rs_type = "String",
-    db_type = "Enum",
-    enum_name = "installation_target_type_enum"
-)]
-pub enum InstallationTargetTypeEnum {
-    #[sea_orm(string_value = "organization")]
-    Organization,
-    #[sea_orm(string_value = "repository")]
-    Repository,
-}
-#[derive(Debug, Clone, PartialEq, Eq, EnumIter, DeriveActiveEnum, Serialize, Deserialize)]
 #[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "merge_status_enum")]
 pub enum MergeStatusEnum {
     #[sea_orm(string_value = "open")]
@@ -148,20 +116,6 @@ pub enum MergeStatusEnum {
 #[derive(Debug, Clone, PartialEq, Eq, EnumIter, DeriveActiveEnum, Serialize, Deserialize)]
 #[sea_orm(rs_type = "String", db_type = "Enum", enum_name = "permission_enum")]
 pub enum PermissionEnum {
-    #[sea_orm(string_value = "read")]
-    Read,
-    #[sea_orm(string_value = "write")]
-    Write,
-    #[sea_orm(string_value = "admin")]
-    Admin,
-}
-#[derive(Debug, Clone, PartialEq, Eq, EnumIter, DeriveActiveEnum, Serialize, Deserialize)]
-#[sea_orm(
-    rs_type = "String",
-    db_type = "Enum",
-    enum_name = "permission_scope_enum"
-)]
-pub enum PermissionScopeEnum {
     #[sea_orm(string_value = "read")]
     Read,
     #[sea_orm(string_value = "write")]
