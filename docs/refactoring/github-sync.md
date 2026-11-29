@@ -1614,6 +1614,7 @@ GitHub 出站同步状态变更复用既有 `storage_events` version-1 envelope�
 - **`OX-121`（Q4 单轮结果分派）：** 在 `src/ceres/github_sync/poller.rs` 新增 `PollRoundError`、`PollRoundDispatchOutcome`、穷尽式单轮分派器 `dispatch_poll_verdict` 与组合入口 `run_poll_round`（单次穷尽 `match` 至多执行一条状态转换：`SelfComplete` → `OX-100` + `OX-93`，`RemoteDiverged { has_in_flight: true }` → `OX-92` + `OX-93`，`RemoteDiverged { has_in_flight: false }` → `OX-127` + `OX-93`，其余分类暂返 `NoTransition` 待 `OX-132` 扩展，零 Git 写句柄）。
 - **`OX-132`（Q4 unchanged 恢复分派）：** 在 `src/ceres/github_sync/poller.rs` 扩展 `PollRoundDispatchOutcome` 与 `dispatch_poll_verdict` 的 `RemoteUnchanged` 两条已 parked 分支：无 `in_flight` → `OX-63`（`RecoveredToIdle`，无事件），有 `in_flight` → 先 `OX-94` 资格判定再 `OX-116`（`PromotedParkedIntent`，保留原 intent tuple）；其余非 parked `RemoteUnchanged` 与 `FirstCreate` 保持 `NoTransition`，advertise 错误或 CAS 冲突即终态返回、不在同轮改选另一分支且零 Git 写。
 - **`OX-55`（轮询频率配置）：** 在 `src/config/{model,validate,reload,template}.rs`、`config/config.toml` 与中英文配置指南新增 `github_sync.poll_interval_seconds`（默认 `60`，有效范围 `10..=3600`，超界 fail-closed 拒载，热加载记录为 `restart_required_fields` 保持快照不变，旧配置省略该字段自动按默认 `60` 加载）。
+- **`OX-95`（poll 选择与有界节奏）：** 在 `src/ceres/github_sync/poller.rs` 新增只读标识 `PollBindingIdentity` 与有界选择器 `PollTickSelector`（仅在 `config.enabled` 时从当前配置 binding 产出 tick，相邻 tick 遵循 `OX-55` 的 `poll_interval_seconds`，同 binding 活跃 poll 数经 `active_bindings`/`mark_finished` 严格限制 `<= 1`，返回类型仅含只读身份且零 GitHub/SSH/cursor 写句柄）。
 
 ## 模板漂移（GAP-07）
 

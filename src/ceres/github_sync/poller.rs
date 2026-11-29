@@ -1,7 +1,7 @@
 //! Q4 periodic poller pure classification interface and orchestration
 //! (`plan-20260920` Track 7: `OX-126` .. `OX-59`).
 
-use std::{fmt, future::Future, pin::Pin};
+use std::{collections::HashSet, fmt, future::Future, pin::Pin, time::Duration};
 
 use tokio_util::sync::CancellationToken;
 
@@ -1388,6 +1388,143 @@ pub async fn run_poll_round(
         .map_err(PollRoundError::CursorCas)
 }
 
+/// Read-only binding identity emitted by `OX-95`'s [`PollTickSelector`]
+/// (`OX-95` AC-4). Holds zero GitHub, SSH, or cursor write handles.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PollBindingIdentity {
+    pub id: String,
+    pub path: String,
+    pub remote: String,
+}
+
+impl From<&GithubSyncBinding> for PollBindingIdentity {
+    fn from(binding: &GithubSyncBinding) -> Self {
+        Self {
+            id: binding.id.clone(),
+            path: binding.path.clone(),
+            remote: binding.remote.clone(),
+        }
+    }
+}
+
+/// Pure, bounded eligible-binding tick selector driven by `OX-55`'s validated
+/// `poll_interval_seconds` (`OX-95` AC-1..AC-4).
+///
+/// - Selects only bindings from an enabled `GithubSyncConfig` (AC-1).
+/// - Enforces the validated `poll_interval_seconds` between adjacent ticks (AC-2).
+/// - Bounds concurrent active polls per binding to `<= 1` (AC-3).
+/// - Emits ONLY read-only [`PollBindingIdentity`] values and holds zero SSH,
+///   GitHub, or cursor write handles (AC-4).
+#[derive(Debug, Clone)]
+pub struct PollTickSelector {
+    enabled: bool,
+    interval: Duration,
+    eligible: Vec<PollBindingIdentity>,
+    last_tick_at: Option<Duration>,
+    active_bindings: HashSet<String>,
+}
+
+impl PollTickSelector {
+    /// Construct a selector from a validated `GithubSyncConfig` (`OX-55` / `OX-95`).
+    pub fn from_config(config: &GithubSyncConfig) -> Self {
+        let eligible = if config.enabled {
+            config
+                .bindings
+                .iter()
+                .map(PollBindingIdentity::from)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            enabled: config.enabled,
+            interval: Duration::from_secs(config.poll_interval_seconds),
+            eligible,
+            last_tick_at: None,
+            active_bindings: HashSet::new(),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn interval(&self) -> Duration {
+        self.interval
+    }
+
+    /// Current eligible binding identities (read-only).
+    pub fn eligible_bindings(&self) -> &[PollBindingIdentity] {
+        &self.eligible
+    }
+
+    /// Number of active polls tracked for `binding_id` (always `0` or `1`, AC-3).
+    pub fn active_count(&self, binding_id: &str) -> usize {
+        usize::from(self.active_bindings.contains(binding_id))
+    }
+
+    /// Duration remaining until the next tick is due relative to monotonic `now`.
+    /// Returns `None` when sync is disabled or no bindings are configured.
+    pub fn next_tick_delay(&self, now: Duration) -> Option<Duration> {
+        if !self.enabled || self.eligible.is_empty() {
+            return None;
+        }
+        match self.last_tick_at {
+            None => Some(Duration::ZERO),
+            Some(last) => Some(self.interval.saturating_sub(now.saturating_sub(last))),
+        }
+    }
+
+    /// Select eligible bindings due for polling at monotonic timestamp `now`
+    /// (`OX-95` AC-1..AC-4).
+    ///
+    /// - Returns an empty list if disabled, if no bindings are configured, or
+    ///   if `now - last_tick_at < interval`.
+    /// - Marks each returned binding active so the same binding can never have
+    ///   more than 1 active poll simultaneously; caller releases the slot via
+    ///   [`Self::mark_finished`].
+    pub fn select_due(&mut self, now: Duration) -> Vec<PollBindingIdentity> {
+        if !self.enabled || self.eligible.is_empty() {
+            return Vec::new();
+        }
+        if let Some(last) = self.last_tick_at
+            && now.saturating_sub(last) < self.interval
+        {
+            return Vec::new();
+        }
+        self.last_tick_at = Some(now);
+        let mut selected = Vec::with_capacity(self.eligible.len());
+        for binding in &self.eligible {
+            if self.active_bindings.insert(binding.id.clone()) {
+                selected.push(binding.clone());
+            }
+        }
+        selected
+    }
+
+    /// Release the active poll slot for `binding_id` once its poll round completes
+    /// or is cancelled (`OX-95` AC-3).
+    pub fn mark_finished(&mut self, binding_id: &str) {
+        self.active_bindings.remove(binding_id);
+    }
+
+    /// Refresh the eligible binding list from an updated config snapshot so
+    /// removed or disabled bindings never enter future ticks (`OX-95` AC-1).
+    pub fn refresh_eligible(&mut self, config: &GithubSyncConfig) {
+        self.enabled = config.enabled;
+        self.interval = Duration::from_secs(config.poll_interval_seconds);
+        self.eligible = if config.enabled {
+            config
+                .bindings
+                .iter()
+                .map(PollBindingIdentity::from)
+                .collect()
+        } else {
+            Vec::new()
+        };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1913,5 +2050,107 @@ mod tests {
             classify_parked_intent_retry_from_result(Ok(&ok_verdict)),
             Some(candidate)
         );
+    }
+
+    /// `OX-95` VER-1 (AC-1..AC-4):
+    /// - Fake monotonic clock verifies:
+    ///   - Disabled config produces zero ticks; enabled config emits only
+    ///     configured bindings (and stops emitting removed bindings on refresh).
+    ///   - Adjacent ticks obey `OX-55`'s validated `poll_interval_seconds`.
+    ///   - Active polls per binding remain `<= 1`: an unfinished binding is
+    ///     skipped on the next tick until `mark_finished` releases it.
+    ///   - Returned items are read-only `PollBindingIdentity` values with zero
+    ///     GitHub/SSH/cursor write handles.
+    #[test]
+    fn eligible_cadence_and_bound() {
+        use std::time::Duration;
+
+        use super::{PollBindingIdentity, PollTickSelector};
+        use crate::config::{GithubSyncBinding, GithubSyncConfig};
+
+        let b_a = GithubSyncBinding {
+            id: "alpha".to_owned(),
+            path: "/project/alpha".to_owned(),
+            remote: "acme/alpha".to_owned(),
+        };
+        let b_b = GithubSyncBinding {
+            id: "beta".to_owned(),
+            path: "/project/beta".to_owned(),
+            remote: "acme/beta".to_owned(),
+        };
+
+        // AC-1: Disabled config yields zero ticks and no next delay.
+        let disabled_cfg = GithubSyncConfig {
+            enabled: false,
+            poll_interval_seconds: 30,
+            bindings: vec![b_a.clone()],
+            ..GithubSyncConfig::default()
+        };
+        let mut disabled_sel = PollTickSelector::from_config(&disabled_cfg);
+        assert!(!disabled_sel.is_enabled());
+        assert_eq!(disabled_sel.next_tick_delay(Duration::ZERO), None);
+        assert!(disabled_sel.select_due(Duration::ZERO).is_empty());
+
+        // AC-1 & AC-2: Enabled config emits configured bindings spaced by `poll_interval_seconds`.
+        let mut enabled_cfg = GithubSyncConfig {
+            enabled: true,
+            poll_interval_seconds: 30,
+            bindings: vec![b_a.clone(), b_b.clone()],
+            ..GithubSyncConfig::default()
+        };
+        let mut sel = PollTickSelector::from_config(&enabled_cfg);
+        assert_eq!(sel.interval(), Duration::from_secs(30));
+        assert_eq!(sel.next_tick_delay(Duration::ZERO), Some(Duration::ZERO));
+
+        // Tick 1 at t = 0s emits both configured bindings.
+        let tick1: Vec<PollBindingIdentity> = sel.select_due(Duration::from_secs(0));
+        assert_eq!(
+            tick1,
+            vec![
+                PollBindingIdentity::from(&b_a),
+                PollBindingIdentity::from(&b_b),
+            ]
+        );
+        assert_eq!(sel.active_count("alpha"), 1);
+        assert_eq!(sel.active_count("beta"), 1);
+
+        // AC-2: Before 30s elapsed (t = 29s), no tick fires and delay is 1s.
+        assert_eq!(
+            sel.next_tick_delay(Duration::from_secs(29)),
+            Some(Duration::from_secs(1))
+        );
+        assert!(sel.select_due(Duration::from_secs(29)).is_empty());
+
+        // AC-3: Finish ONLY `beta`; leave `alpha` still active when tick 2 fires at t = 30s.
+        sel.mark_finished("beta");
+        assert_eq!(sel.active_count("alpha"), 1);
+        assert_eq!(sel.active_count("beta"), 0);
+
+        let tick2 = sel.select_due(Duration::from_secs(30));
+        assert_eq!(
+            tick2,
+            vec![PollBindingIdentity::from(&b_b)],
+            "AC-3: active binding `alpha` must be skipped so active count stays <= 1"
+        );
+        assert_eq!(sel.active_count("alpha"), 1);
+        assert_eq!(sel.active_count("beta"), 1);
+
+        // Finish both before tick 3 at t = 60s.
+        sel.mark_finished("alpha");
+        sel.mark_finished("beta");
+        assert_eq!(sel.active_count("alpha"), 0);
+        assert_eq!(sel.active_count("beta"), 0);
+
+        // AC-1: Refresh config removing `beta`; tick 3 at t = 60s emits ONLY `alpha`.
+        enabled_cfg.bindings = vec![b_a.clone()];
+        sel.refresh_eligible(&enabled_cfg);
+        let tick3 = sel.select_due(Duration::from_secs(60));
+        assert_eq!(tick3, vec![PollBindingIdentity::from(&b_a)]);
+        assert_eq!(sel.active_count("alpha"), 1);
+        assert_eq!(sel.active_count("beta"), 0);
+
+        // AC-4: Selector returns pure read-only values with zero write handles.
+        let _: fn(&mut PollTickSelector, Duration) -> Vec<PollBindingIdentity> =
+            PollTickSelector::select_due;
     }
 }
