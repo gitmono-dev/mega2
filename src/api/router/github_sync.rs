@@ -757,6 +757,55 @@ pub fn project_abort_noop_response(
     )
 }
 
+/// Pure immutable result value of an `OX-16` operator `abort` execution for
+/// `OX-113` event eligibility classification.
+///
+/// Carries zero emitter, cursor, or outbox handles (`OX-113` AC-6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AbortCommitResult {
+    /// Stateful operator `abort` committed the cursor park CAS at `generation`.
+    Committed { generation: i64 },
+    /// Idempotent HTTP 200 because the binding was already `idle`.
+    IdempotentIdle,
+    /// Idempotent HTTP 200 because the binding was already `parked`.
+    IdempotentParked,
+    /// Idempotent HTTP 200 because the binding was already `disabled`.
+    IdempotentDisabled,
+    /// Stale `generation` cursor CAS failed (409 conflict).
+    StaleGenerationCasFailed,
+    /// Transaction / storage error rolled back without committing.
+    RolledBack,
+}
+
+/// Pure immutable proof of a committed operator `abort` transition eligible for
+/// `OX-62` `aborted` event emission (`OX-113` AC-1, AC-6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommittedAbortTransition {
+    pub generation: i64,
+}
+
+/// Pure eligibility classifier for operator `abort` `github_sync.state_changed`
+/// events (`OX-113` AC-1..AC-6).
+///
+/// Maps only `AbortCommitResult::Committed { generation }` to
+/// `Some(CommittedAbortTransition { generation })`. Idempotent `parked` /
+/// `disabled` / `idle` no-ops, stale-generation CAS failures, and transaction
+/// rollbacks all map to `None`. Holds no emitter, cursor, or outbox handles.
+pub fn classify_operator_abort_event_eligibility(
+    result: &AbortCommitResult,
+) -> Option<CommittedAbortTransition> {
+    match *result {
+        AbortCommitResult::Committed { generation } => {
+            Some(CommittedAbortTransition { generation })
+        }
+        AbortCommitResult::IdempotentIdle
+        | AbortCommitResult::IdempotentParked
+        | AbortCommitResult::IdempotentDisabled
+        | AbortCommitResult::StaleGenerationCasFailed
+        | AbortCommitResult::RolledBack => None,
+    }
+}
+
 /// Orchestrate operator `abort` across `OX-37` auth, `OX-110`/`OX-135`
 /// inactive no-op 200, `OX-46` fail-closed named audit, `OX-136` generation CAS
 /// park (preserving `in_flight_*`), and `OX-26` active worker cancellation
@@ -4270,5 +4319,59 @@ mod tests {
             vec!["generation", "in_flight_new_oid", "last_pushed"],
             "named cursor status schema must remain closed: {cursor_schema}"
         );
+    }
+
+    /// `OX-113` VER-1 (AC-1..AC-5):
+    /// Table-driven verification of operator `abort` event eligibility across
+    /// committed CAS generation, idempotent parked/disabled/idle 200s, stale
+    /// generation CAS failure, and transaction rollback.
+    #[test]
+    fn operator_abort_event_eligibility() {
+        use super::{
+            AbortCommitResult, CommittedAbortTransition, classify_operator_abort_event_eligibility,
+        };
+
+        let cases: [(AbortCommitResult, Option<CommittedAbortTransition>); 7] = [
+            (
+                AbortCommitResult::Committed { generation: 1 },
+                Some(CommittedAbortTransition { generation: 1 }),
+            ),
+            (
+                AbortCommitResult::Committed { generation: 42 },
+                Some(CommittedAbortTransition { generation: 42 }),
+            ),
+            (AbortCommitResult::IdempotentParked, None),
+            (AbortCommitResult::IdempotentDisabled, None),
+            (AbortCommitResult::IdempotentIdle, None),
+            (AbortCommitResult::StaleGenerationCasFailed, None),
+            (AbortCommitResult::RolledBack, None),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(
+                classify_operator_abort_event_eligibility(&input),
+                expected,
+                "eligibility mismatch for {input:?}"
+            );
+        }
+    }
+
+    /// `OX-113` VER-2 (AC-6):
+    /// Compile-time function-pointer assertion proving the classifier accepts
+    /// only an immutable `&AbortCommitResult` and returns a pure
+    /// `Option<CommittedAbortTransition>` with no emitter/cursor/outbox handles.
+    #[test]
+    fn operator_abort_eligibility_type_boundary() {
+        use super::{
+            AbortCommitResult, CommittedAbortTransition, classify_operator_abort_event_eligibility,
+        };
+
+        let classifier: fn(&AbortCommitResult) -> Option<CommittedAbortTransition> =
+            classify_operator_abort_event_eligibility;
+        assert_eq!(
+            classifier(&AbortCommitResult::Committed { generation: 9 }),
+            Some(CommittedAbortTransition { generation: 9 })
+        );
+        assert_eq!(classifier(&AbortCommitResult::IdempotentParked), None);
     }
 }
