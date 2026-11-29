@@ -22258,3 +22258,583 @@ async fn live_operator_preflight_matches_org_authority() {
     assert_eq!(rest_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     srv.abort();
 }
+
+/// `OX-375` VER-1 (AC-1..AC-8):
+/// - Personal namespace (no org authority evidence file required) and org namespace
+///   (requiring mode-0600 `operator-authority-evidence.json` with matching run_uuid,
+///   operator_login, namespace_kind=org, namespace_owner, authority, and
+///   `verified_at <= expected.created_at`) both emit immutable `schema_version=1`
+///   `$OX_LIVE_RUN_DIR/operator-preflight-accepted.json` with exact SHA-256 of the
+///   preflight artifact, UTC `accepted_at`, mode `0600`, and persistence order
+///   `["write_tmp_0600", "file_fsync", "atomic_rename", "dir_fsync"]`.
+/// - Immutable receipt refuses a second acceptance overwrite and passes
+///   `--verify-operator-preflight-accepted-receipt` with `dispatch_permitted == true`
+///   and zero REST/SSH requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_operator_preflight_accepts_same_run_artifact() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+
+    let run_script = |mode: &str,
+                      run_dir: &std::path::Path,
+                      payload: serde_json::Value|
+     -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg(mode)
+            .env("OX_LIVE_RUN_DIR", run_dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn script");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let sha256_file = |p: &std::path::Path| -> String {
+        let out = std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import hashlib, sys; print(hashlib.sha256(open(sys.argv[1],'rb').read()).hexdigest())",
+                p.to_str().unwrap(),
+            ])
+            .output()
+            .expect("sha256");
+        assert!(out.status.success());
+        String::from_utf8_lossy(&out.stdout).trim().to_owned()
+    };
+
+    // Case 1: Personal namespace (no operator-authority-evidence.json required).
+    let td_p = tempfile::TempDir::new().expect("personal run dir");
+    let run_dir_p = td_p.path().join("run-personal");
+    std::fs::create_dir_all(&run_dir_p).unwrap();
+    let uuid_p = "37500001-1111-4222-8333-444444444444";
+    let repo_p = format!("mega2-gs-live-{uuid_p}");
+    let fp = "a".repeat(64);
+
+    std::fs::write(
+        run_dir_p.join("manifest.json"),
+        serde_json::json!({
+            "run_uuid": uuid_p,
+            "namespace_kind": "personal",
+            "canonical_owner": "Alice-Dev",
+            "repo_name": repo_p,
+            "created_at": "2026-11-30T07:00:00Z",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (ok_wm, _, err_wm) = run_script(
+        "--persist-operator-preflight-wait-marker",
+        &run_dir_p,
+        serde_json::json!({ "started_at": "2026-11-30T07:00:05Z" }),
+    );
+    assert!(ok_wm, "wait marker failed: {err_wm}");
+
+    let artifact_p = run_dir_p.join("operator-preflight.json");
+    std::fs::write(
+        &artifact_p,
+        serde_json::json!({
+            "schema_version": 1,
+            "run_uuid": uuid_p,
+            "repo_owner": "Alice-Dev",
+            "repo_name": repo_p,
+            "namespace_kind": "personal",
+            "operator_login": "Alice-Dev",
+            "namespace_authority": "personal-owner",
+            "scopes": ["repo", "delete_repo"],
+            "token_fingerprint_sha256": fp,
+            "created_at": "2026-11-30T07:00:20Z",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        run_dir_p.join("operator-preflight.expected.json"),
+        serde_json::json!({
+            "schema_version": 1,
+            "run_uuid": uuid_p,
+            "operator_login": "Alice-Dev",
+            "namespace_kind": "personal",
+            "namespace_owner": "Alice-Dev",
+            "namespace_authority": "personal-owner",
+            "scopes": ["delete_repo", "repo"],
+            "token_fingerprint_sha256": fp,
+            "created_at": "2026-11-30T07:00:10Z",
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (ok_p, out_p, err_p) = run_script(
+        "--accept-operator-preflight-receipt",
+        &run_dir_p,
+        serde_json::json!({
+            "now_utc": "2026-11-30T07:01:00Z",
+            "monotonic_start_seconds": 100.0,
+            "monotonic_now_seconds": 155.0,
+        }),
+    );
+    assert!(ok_p, "personal receipt acceptance failed: {err_p}");
+    let vp: serde_json::Value = serde_json::from_str(&out_p).unwrap();
+    assert_eq!(vp["status"], "accepted");
+    assert_eq!(vp["durable"], true);
+    assert_eq!(vp["dispatch_permitted"], true);
+    assert_eq!(vp["org_authority_evidence_checked"], false);
+    assert_eq!(vp["remote_requests"], 0);
+    assert_eq!(
+        vp["persistence_order"],
+        serde_json::json!(["write_tmp_0600", "file_fsync", "atomic_rename", "dir_fsync"])
+    );
+
+    let receipt_path_p = run_dir_p.join("operator-preflight-accepted.json");
+    assert!(receipt_path_p.is_file());
+    let mode_p = std::fs::metadata(&receipt_path_p)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode_p, 0o600, "receipt must be strictly mode 0600");
+    let rec_p: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&receipt_path_p).unwrap()).unwrap();
+    assert_eq!(rec_p["schema_version"], 1);
+    assert_eq!(rec_p["run_uuid"], uuid_p);
+    assert_eq!(rec_p["preflight_artifact_sha256"], sha256_file(&artifact_p));
+    assert_eq!(rec_p["accepted_at"], "2026-11-30T07:01:00Z");
+
+    // Immutability: second acceptance call on existing receipt must fail closed.
+    let (ok_dup, _, err_dup) = run_script(
+        "--accept-operator-preflight-receipt",
+        &run_dir_p,
+        serde_json::json!({ "now_utc": "2026-11-30T07:01:05Z" }),
+    );
+    assert!(!ok_dup);
+    assert!(err_dup.contains("guard_reason=receipt_already_exists_immutable"));
+
+    // Dispatch verifier confirms durable receipt & artifact SHA-256.
+    let (ok_ver_p, out_ver_p, err_ver_p) = run_script(
+        "--verify-operator-preflight-accepted-receipt",
+        &run_dir_p,
+        serde_json::json!({ "expected_run_uuid": uuid_p }),
+    );
+    assert!(ok_ver_p, "verify personal receipt failed: {err_ver_p}");
+    let vvp: serde_json::Value = serde_json::from_str(&out_ver_p).unwrap();
+    assert_eq!(vvp["verified"], true);
+    assert_eq!(vvp["dispatch_permitted"], true);
+    assert_eq!(vvp["remote_requests"], 0);
+
+    // Case 2: Org namespace requiring mode-0600 operator-authority-evidence.json.
+    let td_o = tempfile::TempDir::new().expect("org run dir");
+    let run_dir_o = td_o.path().join("run-org");
+    std::fs::create_dir_all(&run_dir_o).unwrap();
+    let uuid_o = "37500002-1111-4222-8333-444444444444";
+    let repo_o = format!("mega2-gs-live-{uuid_o}");
+
+    std::fs::write(
+        run_dir_o.join("manifest.json"),
+        serde_json::json!({
+            "run_uuid": uuid_o,
+            "namespace_kind": "org",
+            "canonical_owner": "Acme-Org",
+            "repo_name": repo_o,
+            "created_at": "2026-11-30T07:00:00Z",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (ok_wmo, _, err_wmo) = run_script(
+        "--persist-operator-preflight-wait-marker",
+        &run_dir_o,
+        serde_json::json!({ "started_at": "2026-11-30T07:00:05Z" }),
+    );
+    assert!(ok_wmo, "org wait marker failed: {err_wmo}");
+
+    let artifact_o = run_dir_o.join("operator-preflight.json");
+    std::fs::write(
+        &artifact_o,
+        serde_json::json!({
+            "schema_version": 1,
+            "run_uuid": uuid_o,
+            "repo_owner": "Acme-Org",
+            "repo_name": repo_o,
+            "namespace_kind": "org",
+            "operator_login": "Org-Admin",
+            "namespace_authority": "org-admin-create-delete-verified",
+            "scopes": ["delete_repo", "repo"],
+            "token_fingerprint_sha256": fp,
+            "created_at": "2026-11-30T07:00:25Z",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        run_dir_o.join("operator-preflight.expected.json"),
+        serde_json::json!({
+            "schema_version": 1,
+            "run_uuid": uuid_o,
+            "operator_login": "Org-Admin",
+            "namespace_kind": "org",
+            "namespace_owner": "Acme-Org",
+            "namespace_authority": "org-admin-create-delete-verified",
+            "scopes": ["delete_repo", "repo"],
+            "token_fingerprint_sha256": fp,
+            "created_at": "2026-11-30T07:00:15Z",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let auth_ev_path = run_dir_o.join("operator-authority-evidence.json");
+    std::fs::write(
+        &auth_ev_path,
+        serde_json::json!({
+            "schema_version": 1,
+            "run_uuid": uuid_o,
+            "operator_login": "Org-Admin",
+            "namespace_kind": "org",
+            "namespace_owner": "Acme-Org",
+            "authority": "org-admin-create-delete-verified",
+            "verified_at": "2026-11-30T07:00:15Z",
+            "source_refs": ["org-role-snapshot.json"],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&auth_ev_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let (ok_o, out_o, err_o) = run_script(
+        "--accept-operator-preflight-receipt",
+        &run_dir_o,
+        serde_json::json!({
+            "now_utc": "2026-11-30T07:01:00Z",
+            "monotonic_start_seconds": 10.0,
+            "monotonic_now_seconds": 65.0,
+        }),
+    );
+    assert!(ok_o, "org receipt acceptance failed: {err_o}");
+    let vo: serde_json::Value = serde_json::from_str(&out_o).unwrap();
+    assert_eq!(vo["status"], "accepted");
+    assert_eq!(vo["durable"], true);
+    assert_eq!(vo["org_authority_evidence_checked"], true);
+    assert_eq!(
+        vo["receipt"]["preflight_artifact_sha256"],
+        sha256_file(&artifact_o)
+    );
+    let mode_o = std::fs::metadata(run_dir_o.join("operator-preflight-accepted.json"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(mode_o, 0o600);
+}
+
+/// `OX-375` VER-2 (AC-2, AC-5..AC-8):
+/// - Expired preflight wait deadline, post-acceptance artifact replacement/tampering,
+///   org authority evidence missing/insecure-mode/mismatch/late-verified_at, and
+///   file/dir fsync persistence faults all fail closed with zero REST/SSH requests
+///   and leave zero durable receipt.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_operator_preflight_rejects_invalid_or_expired_artifact() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+
+    let rest_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rest_hits_srv = Arc::clone(&rest_hits);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let api_base = format!("http://{}", listener.local_addr().unwrap());
+    let srv = tokio::spawn(async move {
+        let app = axum::Router::new().fallback(move || {
+            let h = Arc::clone(&rest_hits_srv);
+            async move {
+                h.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            }
+        });
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let run_script = |mode: &str,
+                      run_dir: &std::path::Path,
+                      payload: serde_json::Value,
+                      fault: Option<&str>|
+     -> (bool, String, String) {
+        let mut cmd = std::process::Command::new(&script);
+        cmd.arg(mode)
+            .env("OX_LIVE_RUN_DIR", run_dir)
+            .env("MEGA_TEST_GITHUB_API_BASE", &api_base)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Some(f) = fault {
+            cmd.env("MEGA_OX375_FAULT_STEP", f);
+        }
+        let mut child = cmd.spawn().expect("spawn");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let seed_run =
+        |ns_kind: &str, owner: &str, login: &str, auth: &str, uuid: &str| -> tempfile::TempDir {
+            let td = tempfile::TempDir::new().expect("tempdir");
+            let repo = format!("mega2-gs-live-{uuid}");
+            let fp = "b".repeat(64);
+            std::fs::write(
+                td.path().join("manifest.json"),
+                serde_json::json!({
+                    "run_uuid": uuid,
+                    "namespace_kind": ns_kind,
+                    "canonical_owner": owner,
+                    "repo_name": repo,
+                    "created_at": "2026-11-30T07:00:00Z",
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let (ok, _, err) = run_script(
+                "--persist-operator-preflight-wait-marker",
+                td.path(),
+                serde_json::json!({ "started_at": "2026-11-30T07:00:05Z" }),
+                None,
+            );
+            assert!(ok, "wait marker failed: {err}");
+            std::fs::write(
+                td.path().join("operator-preflight.json"),
+                serde_json::json!({
+                    "schema_version": 1,
+                    "run_uuid": uuid,
+                    "repo_owner": owner,
+                    "repo_name": repo,
+                    "namespace_kind": ns_kind,
+                    "operator_login": login,
+                    "namespace_authority": auth,
+                    "scopes": ["delete_repo", "repo"],
+                    "token_fingerprint_sha256": fp,
+                    "created_at": "2026-11-30T07:00:20Z",
+                })
+                .to_string(),
+            )
+            .unwrap();
+            std::fs::write(
+                td.path().join("operator-preflight.expected.json"),
+                serde_json::json!({
+                    "schema_version": 1,
+                    "run_uuid": uuid,
+                    "operator_login": login,
+                    "namespace_kind": ns_kind,
+                    "namespace_owner": owner,
+                    "namespace_authority": auth,
+                    "scopes": ["delete_repo", "repo"],
+                    "token_fingerprint_sha256": fp,
+                    "created_at": "2026-11-30T07:00:10Z",
+                })
+                .to_string(),
+            )
+            .unwrap();
+            td
+        };
+
+    // 1. Expired 300s preflight wait deadline -> rejected, no receipt created.
+    let td_exp = seed_run(
+        "personal",
+        "Alice-Dev",
+        "Alice-Dev",
+        "personal-owner",
+        "37500010-1111-4222-8333-444444444444",
+    );
+    let (ok_exp, out_exp, err_exp) = run_script(
+        "--accept-operator-preflight-receipt",
+        td_exp.path(),
+        serde_json::json!({
+            "now_utc": "2026-11-30T07:05:06Z",
+            "monotonic_start_seconds": 0.0,
+            "monotonic_now_seconds": 301.0,
+        }),
+        None,
+    );
+    assert!(!ok_exp);
+    assert!(err_exp.contains("guard_reason=ox385_preflight_wait_deadline_rejected"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&out_exp).unwrap()["durable"],
+        false
+    );
+    assert!(
+        !td_exp
+            .path()
+            .join("operator-preflight-accepted.json")
+            .exists()
+    );
+
+    // 2. Org namespace missing / insecure-mode / wrong-verified_at authority evidence -> rejected.
+    let uuid_org = "37500011-1111-4222-8333-444444444444";
+    let td_org = seed_run(
+        "org",
+        "Acme-Org",
+        "Org-Admin",
+        "org-admin-create-delete-verified",
+        uuid_org,
+    );
+    let (ok_miss, _, err_miss) = run_script(
+        "--accept-operator-preflight-receipt",
+        td_org.path(),
+        serde_json::json!({ "now_utc": "2026-11-30T07:01:00Z" }),
+        None,
+    );
+    assert!(!ok_miss);
+    assert!(err_miss.contains("guard_reason=missing_org_authority_evidence"));
+
+    let auth_ev = td_org.path().join("operator-authority-evidence.json");
+    std::fs::write(
+        &auth_ev,
+        serde_json::json!({
+            "schema_version": 1,
+            "run_uuid": uuid_org,
+            "operator_login": "Org-Admin",
+            "namespace_kind": "org",
+            "namespace_owner": "Acme-Org",
+            "authority": "org-admin-create-delete-verified",
+            "verified_at": "2026-11-30T07:00:10Z",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&auth_ev, std::fs::Permissions::from_mode(0o644)).unwrap();
+    let (ok_mode, _, err_mode) = run_script(
+        "--accept-operator-preflight-receipt",
+        td_org.path(),
+        serde_json::json!({ "now_utc": "2026-11-30T07:01:00Z" }),
+        None,
+    );
+    assert!(!ok_mode);
+    assert!(err_mode.contains("guard_reason=org_authority_evidence_insecure_mode"));
+
+    // verified_at later than expected.created_at -> rejected.
+    std::fs::write(
+        &auth_ev,
+        serde_json::json!({
+            "schema_version": 1,
+            "run_uuid": uuid_org,
+            "operator_login": "Org-Admin",
+            "namespace_kind": "org",
+            "namespace_owner": "Acme-Org",
+            "authority": "org-admin-create-delete-verified",
+            "verified_at": "2026-11-30T07:00:11Z",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::set_permissions(&auth_ev, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let (ok_late, _, err_late) = run_script(
+        "--accept-operator-preflight-receipt",
+        td_org.path(),
+        serde_json::json!({ "now_utc": "2026-11-30T07:01:00Z" }),
+        None,
+    );
+    assert!(!ok_late);
+    assert!(err_late.contains("guard_reason=org_authority_evidence_verified_at_invalid"));
+
+    // 3. File fsync failure & dir fsync failure -> fail closed, no durable receipt left.
+    let td_fault = seed_run(
+        "personal",
+        "Alice-Dev",
+        "Alice-Dev",
+        "personal-owner",
+        "37500012-1111-4222-8333-444444444444",
+    );
+    let (ok_ff, out_ff, err_ff) = run_script(
+        "--accept-operator-preflight-receipt",
+        td_fault.path(),
+        serde_json::json!({ "now_utc": "2026-11-30T07:01:00Z" }),
+        Some("file_fsync"),
+    );
+    assert!(!ok_ff);
+    assert!(err_ff.contains("guard_reason=receipt_file_fsync_failed"));
+    let vff: serde_json::Value = serde_json::from_str(&out_ff).unwrap();
+    assert_eq!(vff["durable"], false);
+    assert_eq!(
+        vff["persistence_order"],
+        serde_json::json!(["write_tmp_0600"])
+    );
+    assert!(
+        !td_fault
+            .path()
+            .join("operator-preflight-accepted.json")
+            .exists()
+    );
+
+    let (ok_df, out_df, err_df) = run_script(
+        "--accept-operator-preflight-receipt",
+        td_fault.path(),
+        serde_json::json!({ "now_utc": "2026-11-30T07:01:00Z" }),
+        Some("dir_fsync"),
+    );
+    assert!(!ok_df);
+    assert!(err_df.contains("guard_reason=receipt_dir_fsync_failed"));
+    let vdf: serde_json::Value = serde_json::from_str(&out_df).unwrap();
+    assert_eq!(vdf["durable"], false);
+    assert_eq!(
+        vdf["persistence_order"],
+        serde_json::json!(["write_tmp_0600", "file_fsync", "atomic_rename"])
+    );
+    assert!(
+        !td_fault
+            .path()
+            .join("operator-preflight-accepted.json")
+            .exists()
+    );
+
+    // 4. Artifact replacement/tampering after acceptance -> dispatch verifier fails closed.
+    let (ok_acc, _, err_acc) = run_script(
+        "--accept-operator-preflight-receipt",
+        td_fault.path(),
+        serde_json::json!({ "now_utc": "2026-11-30T07:01:00Z" }),
+        None,
+    );
+    assert!(ok_acc, "baseline accept failed: {err_acc}");
+    std::fs::write(
+        td_fault.path().join("operator-preflight.json"),
+        b"{\"tampered\":true}\n",
+    )
+    .unwrap();
+    let (ok_rep, out_rep, err_rep) = run_script(
+        "--verify-operator-preflight-accepted-receipt",
+        td_fault.path(),
+        serde_json::json!({}),
+        None,
+    );
+    assert!(!ok_rep);
+    assert!(err_rep.contains("guard_reason=preflight_artifact_replaced_or_tampered"));
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&out_rep).unwrap()["dispatch_permitted"],
+        false
+    );
+
+    assert_eq!(rest_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    srv.abort();
+}

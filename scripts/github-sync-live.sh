@@ -5960,6 +5960,458 @@ print(json.dumps({
 '
 }
 
+# OX-375 AC-1..AC-8: Durable immutable operator preflight accepted receipt gate.
+# Verifies OX-143 manifest, OX-372/OX-385 wait deadline (300s), OX-373 schema v1,
+# OX-386 UTC created_at bounds, OX-374 semantic run/owner/authority/scope match,
+# and for org namespaces validates mode-0600 `operator-authority-evidence.json`
+# (run_uuid, operator_login, namespace_kind=org, namespace_owner, authority,
+# verified_at <= expected.created_at). Publishes immutable schema_version=1
+# `$OX_LIVE_RUN_DIR/operator-preflight-accepted.json` via mode-0600 same-dir
+# temp file -> file fsync -> atomic rename -> parent dir fsync. Zero REST/SSH.
+accept_operator_preflight_receipt_from_stdin() {
+    local run_dir="${OX_LIVE_RUN_DIR:-}"
+    local script_path="$0"
+    local fault_step="${MEGA_OX375_FAULT_STEP:-}"
+
+    MEGA_RUN_DIR="$run_dir" MEGA_SCRIPT_PATH="$script_path" MEGA_FAULT_STEP="$fault_step" python3 -c '
+import datetime, hashlib, json, os, re, secrets, stat, subprocess, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+RFC3339_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)$")
+run_dir = os.environ.get("MEGA_RUN_DIR", "")
+script_path = os.environ["MEGA_SCRIPT_PATH"]
+fault_step = os.environ.get("MEGA_FAULT_STEP", "")
+
+def fail(reason, extra=None):
+    out = {
+        "kind": "OperatorPreflightAcceptedReceiptResult",
+        "status": "rejected",
+        "reason": reason,
+        "durable": False,
+        "dispatch_permitted": False,
+        "remote_requests": 0,
+        "run_dir_preserved": bool(run_dir and os.path.isdir(run_dir)),
+    }
+    if isinstance(extra, dict):
+        out.update(extra)
+    print(json.dumps(out, sort_keys=True))
+    print(f"guard_stage=operator_preflight_accepted_receipt guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+def parse_utc(val):
+    if not isinstance(val, str) or not RFC3339_UTC_RE.match(val):
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(val.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None or dt.utcoffset() != datetime.timedelta(0):
+        return None
+    return dt
+
+def fmt_utc(dt):
+    return dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+raw_stdin = sys.stdin.read().strip()
+env = {}
+if raw_stdin:
+    try:
+        env = json.loads(raw_stdin)
+    except Exception:
+        fail("invalid_envelope_json")
+    if not isinstance(env, dict):
+        fail("invalid_envelope_type")
+
+if not fault_step and isinstance(env.get("fault_step"), str):
+    fault_step = env["fault_step"]
+
+if not run_dir or os.path.islink(run_dir) or not os.path.isdir(run_dir):
+    fail("live_run_dir_missing")
+run_dir = os.path.abspath(run_dir)
+
+# AC-5: Fixed target path strictly inside $OX_LIVE_RUN_DIR; immutable create-only.
+receipt_path = os.path.join(run_dir, "operator-preflight-accepted.json")
+if os.path.dirname(os.path.abspath(receipt_path)) != run_dir:
+    fail("receipt_path_outside_run_dir")
+if os.path.islink(receipt_path) or os.path.lexists(receipt_path):
+    fail("receipt_already_exists_immutable")
+
+manifest_path = os.path.join(run_dir, "manifest.json")
+artifact_path = os.path.join(run_dir, "operator-preflight.json")
+expected_path = os.path.join(run_dir, "operator-preflight.expected.json")
+wait_marker_path = os.path.join(run_dir, "operator-preflight-wait.json")
+
+for label, p in (
+    ("manifest", manifest_path),
+    ("artifact", artifact_path),
+    ("expected", expected_path),
+    ("wait_marker", wait_marker_path),
+):
+    if os.path.islink(p) or not os.path.isfile(p):
+        fail(f"missing_{label}")
+
+try:
+    manifest = json.loads(open(manifest_path, "r", encoding="utf-8").read())
+except Exception:
+    fail("manifest_corrupt")
+if not isinstance(manifest, dict):
+    fail("manifest_corrupt")
+
+now_utc_str = env.get("now_utc")
+if now_utc_str is None:
+    now_dt = datetime.datetime.now(datetime.timezone.utc)
+    now_utc_str = fmt_utc(now_dt)
+else:
+    now_dt = parse_utc(now_utc_str)
+    if now_dt is None:
+        fail("invalid_now_utc")
+
+# Enforce OX-385 300s preflight wait deadline before accepting.
+wait_payload = {"now_utc": now_utc_str}
+for k in ("restarted_process", "monotonic_start_seconds", "monotonic_now_seconds", "clock_unprovable"):
+    if k in env:
+        wait_payload[k] = env[k]
+sub_env = dict(os.environ)
+sub_env["OX_LIVE_RUN_DIR"] = run_dir
+s385 = subprocess.run(
+    [script_path, "--evaluate-operator-preflight-wait-deadline"],
+    input=json.dumps(wait_payload),
+    text=True,
+    capture_output=True,
+    env=sub_env,
+)
+if s385.returncode != 0:
+    fail("ox385_preflight_wait_deadline_rejected")
+
+# Enforce OX-373 schema v1 + OX-386 created_at + OX-374 semantic/authority/scope match.
+s374 = subprocess.run(
+    [script_path, "--match-operator-preflight-authority"],
+    input=json.dumps({
+        "manifest_path": manifest_path,
+        "artifact_path": artifact_path,
+        "expected_path": expected_path,
+        "now_utc": now_utc_str,
+    }),
+    text=True,
+    capture_output=True,
+    env=sub_env,
+)
+if s374.returncode != 0:
+    fail("ox374_preflight_match_rejected")
+matched = json.loads(s374.stdout)
+
+try:
+    expected_doc = json.loads(open(expected_path, "r", encoding="utf-8").read())
+except Exception:
+    fail("expected_corrupt")
+expected_created_dt = parse_utc(expected_doc.get("created_at"))
+if expected_created_dt is None:
+    fail("invalid_expected_created_at")
+
+m_uuid = matched["run_uuid"]
+ns_kind = matched["namespace_kind"]
+owner = matched["repo_owner"]
+repo_name = matched["repo_name"]
+op_login = matched["operator_login"]
+ns_auth = matched["namespace_authority"]
+
+# AC-2: Org namespace requires mode-0600 operator-authority-evidence.json matching
+# run_uuid, operator_login, namespace_kind=org, namespace_owner, authority, and
+# verified_at <= expected.created_at. Personal namespace does NOT require this file.
+org_authority_checked = False
+if ns_kind == "org":
+    auth_ev_path = os.path.join(run_dir, "operator-authority-evidence.json")
+    if os.path.islink(auth_ev_path) or not os.path.isfile(auth_ev_path):
+        fail("missing_org_authority_evidence")
+    st = os.lstat(auth_ev_path)
+    if stat.S_IMODE(st.st_mode) != 0o600:
+        fail("org_authority_evidence_insecure_mode")
+    try:
+        auth_ev = json.loads(open(auth_ev_path, "r", encoding="utf-8").read())
+    except Exception:
+        fail("org_authority_evidence_corrupt")
+    if not isinstance(auth_ev, dict):
+        fail("org_authority_evidence_corrupt")
+    if (
+        auth_ev.get("run_uuid") != m_uuid
+        or auth_ev.get("operator_login") != op_login
+        or auth_ev.get("namespace_kind") != "org"
+        or auth_ev.get("namespace_owner") != owner
+        or auth_ev.get("authority") != "org-admin-create-delete-verified"
+        or auth_ev.get("authority") != ns_auth
+    ):
+        fail("org_authority_evidence_mismatch")
+    ver_dt = parse_utc(auth_ev.get("verified_at"))
+    if ver_dt is None or ver_dt > expected_created_dt:
+        fail("org_authority_evidence_verified_at_invalid")
+    org_authority_checked = True
+
+# AC-3: Record SHA-256 of the raw operator-preflight.json artifact bytes.
+artifact_bytes = open(artifact_path, "rb").read()
+artifact_sha256 = hashlib.sha256(artifact_bytes).hexdigest()
+
+# AC-4: UTC RFC 3339 accepted_at timestamp.
+accepted_at_str = env.get("accepted_at")
+if accepted_at_str is None:
+    accepted_at_str = fmt_utc(now_dt)
+else:
+    if parse_utc(accepted_at_str) is None:
+        fail("invalid_accepted_at")
+
+# AC-1..AC-4: Immutable schema_version=1 accepted receipt.
+receipt = {
+    "schema_version": 1,
+    "run_uuid": m_uuid,
+    "repo_owner": owner,
+    "repo_name": repo_name,
+    "namespace_kind": ns_kind,
+    "operator_login": op_login,
+    "namespace_authority": ns_auth,
+    "preflight_artifact_sha256": artifact_sha256,
+    "accepted_at": accepted_at_str,
+}
+payload_bytes = (json.dumps(receipt, sort_keys=True) + "\n").encode("utf-8")
+
+# AC-6, AC-7, AC-8 & OX-237: Same-dir mode-0600 temp -> file fsync -> atomic rename -> dir fsync.
+persistence_order = []
+tmp_path = os.path.join(run_dir, f".operator-preflight-accepted.tmp.{os.getpid()}.{secrets.token_hex(6)}")
+old_umask = os.umask(0o077)
+try:
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except OSError:
+        fail("receipt_tmp_create_failed")
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, payload_bytes)
+        persistence_order.append("write_tmp_0600")
+        if fault_step == "file_fsync":
+            raise OSError("injected_file_fsync_failure")
+        os.fsync(fd)
+        persistence_order.append("file_fsync")
+    except OSError:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        fail("receipt_file_fsync_failed", {"persistence_order": persistence_order})
+    else:
+        os.close(fd)
+
+    if os.path.lexists(receipt_path):
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        fail("receipt_already_exists_immutable")
+
+    try:
+        os.replace(tmp_path, receipt_path)
+        persistence_order.append("atomic_rename")
+    except OSError:
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        fail("receipt_atomic_rename_failed", {"persistence_order": persistence_order})
+
+    try:
+        if fault_step == "dir_fsync":
+            raise OSError("injected_dir_fsync_failure")
+        fsync_dir(run_dir)
+        persistence_order.append("dir_fsync")
+    except OSError:
+        try:
+            os.unlink(receipt_path)
+        except OSError:
+            pass
+        fail("receipt_dir_fsync_failed", {"persistence_order": persistence_order})
+finally:
+    os.umask(old_umask)
+
+print(json.dumps({
+    "kind": "OperatorPreflightAcceptedReceiptResult",
+    "status": "accepted",
+    "durable": True,
+    "dispatch_permitted": True,
+    "receipt_path": receipt_path,
+    "org_authority_evidence_checked": org_authority_checked,
+    "persistence_order": persistence_order,
+    "receipt": receipt,
+    "remote_requests": 0,
+}, sort_keys=True))
+'
+}
+
+# OX-375 AC-8 & OX-238 dispatch prerequisite: Verifies durable mode-0600
+# `$OX_LIVE_RUN_DIR/operator-preflight-accepted.json` against the same-run
+# manifest and current `operator-preflight.json` SHA-256 (catching tampering or
+# replacement after acceptance). Pure offline; zero REST/SSH.
+verify_operator_preflight_accepted_receipt_from_stdin() {
+    local run_dir="${OX_LIVE_RUN_DIR:-}"
+
+    MEGA_RUN_DIR="$run_dir" python3 -c '
+import datetime, hashlib, json, os, re, stat, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+RFC3339_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)$")
+EXPECTED_KEYS = {
+    "schema_version",
+    "run_uuid",
+    "repo_owner",
+    "repo_name",
+    "namespace_kind",
+    "operator_login",
+    "namespace_authority",
+    "preflight_artifact_sha256",
+    "accepted_at",
+}
+run_dir = os.environ.get("MEGA_RUN_DIR", "")
+
+def fail(reason):
+    print(json.dumps({
+        "kind": "VerifiedOperatorPreflightAcceptedReceipt",
+        "verified": False,
+        "dispatch_permitted": False,
+        "reason": reason,
+        "remote_requests": 0,
+    }, sort_keys=True))
+    print(f"guard_stage=verify_operator_preflight_accepted_receipt guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+def parse_utc(val):
+    if not isinstance(val, str) or not RFC3339_UTC_RE.match(val):
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(val.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if dt.tzinfo is None or dt.utcoffset() != datetime.timedelta(0):
+        return None
+    return dt
+
+raw_stdin = sys.stdin.read().strip()
+env = {}
+if raw_stdin:
+    try:
+        env = json.loads(raw_stdin)
+    except Exception:
+        fail("invalid_envelope_json")
+    if not isinstance(env, dict):
+        fail("invalid_envelope_type")
+
+if not run_dir or os.path.islink(run_dir) or not os.path.isdir(run_dir):
+    fail("live_run_dir_missing")
+run_dir = os.path.abspath(run_dir)
+
+manifest_path = os.path.join(run_dir, "manifest.json")
+artifact_path = os.path.join(run_dir, "operator-preflight.json")
+expected_path = os.path.join(run_dir, "operator-preflight.expected.json")
+receipt_path = os.path.join(run_dir, "operator-preflight-accepted.json")
+
+for label, p in (
+    ("manifest", manifest_path),
+    ("artifact", artifact_path),
+    ("expected", expected_path),
+    ("receipt", receipt_path),
+):
+    if os.path.islink(p) or not os.path.isfile(p):
+        fail(f"missing_{label}")
+
+st_rec = os.lstat(receipt_path)
+if stat.S_IMODE(st_rec.st_mode) != 0o600:
+    fail("receipt_insecure_mode")
+
+try:
+    manifest = json.loads(open(manifest_path, "r", encoding="utf-8").read())
+    expected_doc = json.loads(open(expected_path, "r", encoding="utf-8").read())
+    receipt = json.loads(open(receipt_path, "r", encoding="utf-8").read())
+except Exception:
+    fail("json_corrupt")
+
+if not isinstance(manifest, dict) or not isinstance(expected_doc, dict) or not isinstance(receipt, dict):
+    fail("json_corrupt")
+
+if set(receipt.keys()) != EXPECTED_KEYS:
+    fail("receipt_schema_keys_mismatch")
+if type(receipt["schema_version"]) is not int or receipt["schema_version"] != 1:
+    fail("receipt_invalid_schema_version")
+
+m_uuid = manifest.get("run_uuid")
+req_uuid = env.get("expected_run_uuid", m_uuid)
+if (
+    not isinstance(m_uuid, str) or not UUID_RE.match(m_uuid)
+    or req_uuid != m_uuid
+    or receipt.get("run_uuid") != m_uuid
+    or receipt.get("repo_owner") != manifest.get("canonical_owner")
+    or receipt.get("repo_name") != manifest.get("repo_name")
+    or receipt.get("namespace_kind") != manifest.get("namespace_kind")
+    or receipt.get("operator_login") != expected_doc.get("operator_login")
+    or receipt.get("namespace_authority") != expected_doc.get("namespace_authority")
+):
+    fail("receipt_identity_mismatch")
+
+if parse_utc(receipt.get("accepted_at")) is None:
+    fail("receipt_invalid_accepted_at")
+
+rec_sha = receipt.get("preflight_artifact_sha256")
+if not isinstance(rec_sha, str) or not SHA256_RE.match(rec_sha):
+    fail("receipt_invalid_sha256")
+
+actual_sha = hashlib.sha256(open(artifact_path, "rb").read()).hexdigest()
+if actual_sha != rec_sha:
+    fail("preflight_artifact_replaced_or_tampered")
+
+if receipt["namespace_kind"] == "org":
+    auth_ev_path = os.path.join(run_dir, "operator-authority-evidence.json")
+    if os.path.islink(auth_ev_path) or not os.path.isfile(auth_ev_path):
+        fail("missing_org_authority_evidence")
+    if stat.S_IMODE(os.lstat(auth_ev_path).st_mode) != 0o600:
+        fail("org_authority_evidence_insecure_mode")
+    try:
+        auth_ev = json.loads(open(auth_ev_path, "r", encoding="utf-8").read())
+    except Exception:
+        fail("org_authority_evidence_corrupt")
+    exp_dt = parse_utc(expected_doc.get("created_at"))
+    ver_dt = parse_utc(auth_ev.get("verified_at")) if isinstance(auth_ev, dict) else None
+    if (
+        not isinstance(auth_ev, dict)
+        or auth_ev.get("run_uuid") != m_uuid
+        or auth_ev.get("operator_login") != receipt["operator_login"]
+        or auth_ev.get("namespace_kind") != "org"
+        or auth_ev.get("namespace_owner") != receipt["repo_owner"]
+        or auth_ev.get("authority") != "org-admin-create-delete-verified"
+        or exp_dt is None
+        or ver_dt is None
+        or ver_dt > exp_dt
+    ):
+        fail("org_authority_evidence_mismatch")
+
+print(json.dumps({
+    "kind": "VerifiedOperatorPreflightAcceptedReceipt",
+    "verified": True,
+    "dispatch_permitted": True,
+    "run_uuid": m_uuid,
+    "preflight_artifact_sha256": actual_sha,
+    "receipt_path": receipt_path,
+    "receipt": receipt,
+    "remote_requests": 0,
+}, sort_keys=True))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live | --cleanup-only --run-uuid <uuid>]
@@ -5974,7 +6426,7 @@ main() {
     local arg_evidence_path=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--worker-two-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--admit-repo-post-delete-read-permit|--verify-repo-absence|--evaluate-same-case-terminal-gate|--held-open-deadline-gate|--two-push-saga-mock|--persist-operator-preflight-wait-marker|--evaluate-operator-preflight-wait-deadline|--validate-operator-preflight-schema-v1|--validate-operator-preflight-created-at|--match-operator-preflight-authority|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
+            --worker-first-push|--worker-incremental-push|--worker-two-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--admit-repo-post-delete-read-permit|--verify-repo-absence|--evaluate-same-case-terminal-gate|--held-open-deadline-gate|--two-push-saga-mock|--persist-operator-preflight-wait-marker|--evaluate-operator-preflight-wait-deadline|--validate-operator-preflight-schema-v1|--validate-operator-preflight-created-at|--match-operator-preflight-authority|--accept-operator-preflight-receipt|--verify-operator-preflight-accepted-receipt|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
                 mode="$1"
                 shift
                 ;;
@@ -6193,6 +6645,14 @@ main() {
     fi
     if [[ "$mode" == "--match-operator-preflight-authority" ]]; then
         match_operator_preflight_authority_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--accept-operator-preflight-receipt" ]]; then
+        accept_operator_preflight_receipt_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--verify-operator-preflight-accepted-receipt" ]]; then
+        verify_operator_preflight_accepted_receipt_from_stdin
         exit 0
     fi
 
