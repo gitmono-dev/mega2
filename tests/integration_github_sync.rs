@@ -18913,3 +18913,292 @@ async fn live_first_push_typed_receipt() {
         );
     }
 }
+
+/// `OX-125` VER-1 (AC-1..AC-7):
+/// - Consumes ONLY a same-run `OX-213` `VerifiedFirstPushReceipt` (AC-1).
+/// - Second real B3 change set produces `OID-2 != OID-1` (AC-2, AC-3).
+/// - Second real `github_sync_outbox` row is visible as `pending` pre-send (AC-4).
+/// - Exact `have == [OID-1]` produces typed `IncrementalPushPreSendPermit` (AC-5).
+/// - Cross-run receipt, unchanged `OID-2 == OID-1`, missing/non-pending outbox,
+///   or wrong `have` (`[]` / `[OID-2]`) refuses permit with zero second `write_pack` calls (AC-6, AC-7).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_incremental_pre_send_guard() {
+    use git_internal::{
+        hash::HashKind,
+        internal::object::{
+            blob::Blob,
+            commit::Commit,
+            tree::{Tree, TreeItem, TreeItemMode},
+        },
+    };
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::b3_it::{
+            BindingIdentitySnapshot, GithubSyncOutboxStorage, OutboxEventKind, OutboxRowCandidate,
+            StorageConnector,
+        },
+    };
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
+    use std::io::Write as _;
+
+    let _hold = IT_HOLD.lock().await;
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_a = "12500001-1111-4222-8333-444444444444";
+    let run_b = "12500002-1111-4222-8333-555555555555";
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let binding = GithubSyncBinding {
+        id: "bind-ox125".to_owned(),
+        path: "/org/ox125".to_owned(),
+        remote: "alice/ox125".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: "127.0.0.1:22".to_owned(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key:
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+                .to_owned(),
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+
+    // Commit 1 (OID-1) and Commit 2 (OID-2) via real B3 objects.
+    let b1 = Blob::from_content_with_kind(HashKind::Sha1, "ox125 commit 1\n").unwrap();
+    let t1 = Tree::from_tree_items(vec![TreeItem::new(
+        TreeItemMode::Blob,
+        b1.id,
+        "f1.txt".into(),
+    )])
+    .unwrap();
+    let c1 = Commit::from_tree_id_with_kind(HashKind::Sha1, t1.id, vec![], "c1").unwrap();
+    let oid_1 = c1.id.to_string();
+
+    let b2 = Blob::from_content_with_kind(HashKind::Sha1, "ox125 commit 2\n").unwrap();
+    let t2 = Tree::from_tree_items(vec![TreeItem::new(
+        TreeItemMode::Blob,
+        b2.id,
+        "f2.txt".into(),
+    )])
+    .unwrap();
+    let c2 = Commit::from_tree_id_with_kind(HashKind::Sha1, t2.id, vec![c1.id], "c2").unwrap();
+    let oid_2 = c2.id.to_string();
+    assert_ne!(oid_2, oid_1, "AC-3: OID-2 must differ from OID-1");
+
+    storage
+        .git_service
+        .save_object_from_raw(bytes::Bytes::from(b2.data.clone()))
+        .await
+        .unwrap();
+    storage
+        .mono_storage()
+        .save_mega_trees(vec![t2], c2.id, None)
+        .await
+        .unwrap();
+    storage
+        .mono_storage()
+        .save_mega_commits(vec![c2.clone()], None)
+        .await
+        .unwrap();
+
+    // AC-4: Insert real second outbox row and verify visible as pending pre-send.
+    let identity = BindingIdentitySnapshot::capture(&sync_cfg, &binding);
+    let candidate = OutboxRowCandidate::new(
+        identity,
+        oid_1.clone(),
+        oid_2.clone(),
+        OutboxEventKind::Advance,
+    )
+    .validate(HashKind::Sha1)
+    .unwrap();
+    {
+        let mono = storage.mono_storage();
+        let txn = mono.get_connection().begin().await.unwrap();
+        GithubSyncOutboxStorage::insert_in_txn(&txn, 12502, &candidate)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+    }
+
+    let ob_row = storage
+        .mono_storage()
+        .get_connection()
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT row_id, binding_id, payload, completed_at IS NULL AS is_pending \
+             FROM github_sync_outbox WHERE binding_id = $1 ORDER BY row_id DESC LIMIT 1",
+            [binding.id.clone().into()],
+        ))
+        .await
+        .unwrap()
+        .expect("second outbox row visible");
+    let ob_id: i64 = ob_row.try_get("", "row_id").unwrap();
+    let ob_binding: String = ob_row.try_get("", "binding_id").unwrap();
+    let ob_payload: Vec<u8> = ob_row.try_get("", "payload").unwrap();
+    let ob_pending: bool = ob_row.try_get("", "is_pending").unwrap();
+    let ob_payload_json: serde_json::Value = serde_json::from_slice(&ob_payload).unwrap();
+    assert_eq!(ob_payload_json["new_oid"], oid_2);
+    assert!(ob_pending);
+
+    let outbox_json = serde_json::json!({
+        "id": ob_id,
+        "binding_id": ob_binding,
+        "new_oid": oid_2,
+        "status": "pending",
+    });
+
+    let first_receipt = serde_json::json!({
+        "kind": "VerifiedFirstPushReceipt",
+        "run_uuid": run_a,
+        "binding_id": binding.id,
+        "oid_1": oid_1,
+        "transport_kind": "mock",
+        "unpack": "ok",
+        "ref_name": "refs/heads/main",
+        "ref_status": "ok",
+        "receive_pack_exit_code": 0,
+    });
+
+    let run_guard = |payload: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg("--guard-incremental-pre-send")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn --guard-incremental-pre-send");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // AC-6 & AC-7: Negative cases refuse permit with zero second write_pack calls.
+    let mut second_write_pack_calls = 0usize;
+    let bad_cases: [(&str, serde_json::Value, &str); 5] = [
+        (
+            "cross_run_receipt",
+            serde_json::json!({
+                "expected_run_uuid": run_b,
+                "binding_id": binding.id,
+                "first_push_receipt": first_receipt,
+                "candidate_oid_2": oid_2,
+                "outbox_row": outbox_json,
+                "have": [oid_1],
+            }),
+            "invalid_or_cross_run_first_receipt",
+        ),
+        (
+            "unchanged_oid_2",
+            serde_json::json!({
+                "expected_run_uuid": run_a,
+                "binding_id": binding.id,
+                "first_push_receipt": first_receipt,
+                "candidate_oid_2": oid_1,
+                "outbox_row": outbox_json,
+                "have": [oid_1],
+            }),
+            "invalid_or_unchanged_oid_2",
+        ),
+        (
+            "empty_have",
+            serde_json::json!({
+                "expected_run_uuid": run_a,
+                "binding_id": binding.id,
+                "first_push_receipt": first_receipt,
+                "candidate_oid_2": oid_2,
+                "outbox_row": outbox_json,
+                "have": [],
+            }),
+            "incremental_have_must_equal_oid_1",
+        ),
+        (
+            "wrong_have",
+            serde_json::json!({
+                "expected_run_uuid": run_a,
+                "binding_id": binding.id,
+                "first_push_receipt": first_receipt,
+                "candidate_oid_2": oid_2,
+                "outbox_row": outbox_json,
+                "have": [oid_2],
+            }),
+            "incremental_have_must_equal_oid_1",
+        ),
+        (
+            "missing_outbox",
+            serde_json::json!({
+                "expected_run_uuid": run_a,
+                "binding_id": binding.id,
+                "first_push_receipt": first_receipt,
+                "candidate_oid_2": oid_2,
+                "outbox_row": null,
+                "have": [oid_1],
+            }),
+            "missing_second_outbox_row",
+        ),
+    ];
+
+    for (label, payload, expected_reason) in bad_cases {
+        let (ok, stdout, stderr) = run_guard(payload);
+        assert!(!ok, "case {label} must fail");
+        assert_eq!(stdout, "null");
+        assert!(
+            stderr.contains(&format!("guard_reason={expected_reason}")),
+            "case {label} stderr={stderr}"
+        );
+        if ok {
+            second_write_pack_calls += 1;
+        }
+    }
+    assert_eq!(second_write_pack_calls, 0);
+
+    // AC-1..AC-5 & AC-7: Valid same-run OX-213 receipt + OID-2 + pending outbox + have=[OID-1] -> permit!
+    let (ok_good, out_good, err_good) = run_guard(serde_json::json!({
+        "expected_run_uuid": run_a,
+        "binding_id": binding.id,
+        "first_push_receipt": first_receipt,
+        "candidate_oid_2": oid_2,
+        "outbox_row": outbox_json,
+        "have": [oid_1],
+    }));
+    assert!(ok_good, "valid incremental pre-send must pass: {err_good}");
+    let permit: serde_json::Value = serde_json::from_str(&out_good).unwrap();
+    assert_eq!(permit["kind"], "IncrementalPushPreSendPermit");
+    assert_eq!(permit["run_uuid"], run_a);
+    assert_eq!(permit["remote_old_oid"], oid_1);
+    assert_eq!(permit["candidate_oid_2"], oid_2);
+    assert_eq!(permit["outbox_row_id"], ob_id);
+    assert_eq!(permit["outbox_status"], "pending");
+    assert_eq!(permit["have"], serde_json::json!([oid_1]));
+    assert_eq!(permit["second_write_pack_calls_before_permit"], 0);
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+}

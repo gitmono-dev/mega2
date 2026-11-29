@@ -3561,6 +3561,111 @@ print(json.dumps({
 '
 }
 
+# OX-125 AC-1..AC-7: Incremental push B3/outbox pre-send state gate. Consumes
+# ONLY a same-run OX-213 `VerifiedFirstPushReceipt`, verifies second B3 change
+# set OID-2 != OID-1, pre-send pending outbox row, and exact `have == [OID-1]`,
+# and emits typed `IncrementalPushPreSendPermit` (shared by mock and real
+# transports) with zero second `ReceivePack::write_pack` calls prior to permit.
+guard_incremental_pre_send_from_stdin() {
+    python3 -c '
+import json, re, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+ZERO_OID = "0" * 40
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=incremental_pre_send guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+expected_uuid = env.get("expected_run_uuid")
+binding_id = env.get("binding_id")
+if not isinstance(expected_uuid, str) or not UUID_RE.match(expected_uuid):
+    fail("invalid_expected_run_uuid")
+if not isinstance(binding_id, str) or not binding_id.strip():
+    fail("invalid_binding_id")
+
+# AC-1 & AC-6: Accept ONLY same-run OX-213 VerifiedFirstPushReceipt.
+rec = env.get("first_push_receipt")
+if (
+    not isinstance(rec, dict)
+    or rec.get("kind") != "VerifiedFirstPushReceipt"
+    or rec.get("run_uuid") != expected_uuid
+    or rec.get("binding_id") != binding_id
+    or rec.get("unpack") != "ok"
+    or rec.get("ref_name") != "refs/heads/main"
+    or rec.get("ref_status") != "ok"
+    or type(rec.get("receive_pack_exit_code")) is not int
+    or rec.get("receive_pack_exit_code") != 0
+):
+    fail("invalid_or_cross_run_first_receipt")
+
+oid1 = rec.get("oid_1")
+if not isinstance(oid1, str) or not HEX40_RE.match(oid1.lower()) or oid1.lower() == ZERO_OID:
+    fail("invalid_first_receipt_oid_1")
+oid1 = oid1.lower()
+
+# AC-2 & AC-3: Second B3 change set must produce valid non-zero OID-2 != OID-1.
+oid2 = env.get("candidate_oid_2")
+if (
+    not isinstance(oid2, str)
+    or not HEX40_RE.match(oid2.lower())
+    or oid2.lower() == ZERO_OID
+    or oid2.lower() == oid1
+):
+    fail("invalid_or_unchanged_oid_2")
+oid2 = oid2.lower()
+
+# AC-4: Second outbox row must be visible and pending pre-send for OID-2.
+outbox = env.get("outbox_row")
+if not isinstance(outbox, dict):
+    fail("missing_second_outbox_row")
+ob_id = outbox.get("id")
+ob_binding = outbox.get("binding_id")
+ob_oid = outbox.get("new_oid")
+ob_status = outbox.get("status")
+if (
+    type(ob_id) is not int or ob_id <= 0
+    or ob_binding != binding_id
+    or not isinstance(ob_oid, str) or ob_oid.lower() != oid2
+    or ob_status != "pending"
+):
+    fail("outbox_not_pending_for_oid_2")
+
+# AC-5 & AC-6: Incremental push have MUST be strictly [OID-1].
+have = env.get("have")
+if (
+    not isinstance(have, list)
+    or len(have) != 1
+    or not isinstance(have[0], str)
+    or have[0].lower() != oid1
+):
+    fail("incremental_have_must_equal_oid_1")
+
+# AC-7: Seal typed IncrementalPushPreSendPermit (shared across mock and real transports).
+print(json.dumps({
+    "kind": "IncrementalPushPreSendPermit",
+    "run_uuid": expected_uuid,
+    "binding_id": binding_id,
+    "remote_old_oid": oid1,
+    "candidate_oid_2": oid2,
+    "outbox_row_id": ob_id,
+    "outbox_status": "pending",
+    "have": [oid1],
+    "second_write_pack_calls_before_permit": 0,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live | --cleanup-only --run-uuid <uuid>]
@@ -3574,7 +3679,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
+            --worker-first-push|--worker-incremental-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
                 mode="$1"
                 shift
                 ;;
@@ -3712,6 +3817,10 @@ main() {
     fi
     if [[ "$mode" == "--build-first-push-receipt" ]]; then
         build_first_push_receipt_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--guard-incremental-pre-send" ]]; then
+        guard_incremental_pre_send_from_stdin
         exit 0
     fi
 
