@@ -952,7 +952,8 @@ fn validate_github_sync_config_inner(
     let _do_not_resolve = resolver;
 
     if !sync.enabled {
-        return validate_github_sync_bindings(config);
+        validate_github_sync_bindings(config)?;
+        return validate_github_sync_operator_tokens(config);
     }
 
     if config.git.push_auth.is_none() {
@@ -981,7 +982,8 @@ fn validate_github_sync_config_inner(
         ));
     }
 
-    validate_github_sync_bindings(config)
+    validate_github_sync_bindings(config)?;
+    validate_github_sync_operator_tokens(config)
 }
 
 fn validate_github_sync_deadlines(sync: &GithubSyncConfig) -> Result<(), MegaError> {
@@ -1135,6 +1137,66 @@ fn validate_github_sync_bindings(config: &Config) -> Result<(), MegaError> {
             )));
         }
         github_sync_unique_field(&mut seen_remotes, &binding.remote, index, "remote")?;
+    }
+
+    Ok(())
+}
+
+/// Validate `[[github_sync.operator_tokens]]` (`OX-29` AC-1..AC-5).
+///
+/// Rejects:
+/// - empty/whitespace or duplicate `name` (AC-1);
+/// - empty/whitespace `token` secret (AC-2);
+/// - unknown binding ID not in `github_sync.bindings` and not `"*"` (AC-3);
+/// - unknown action outside `status | abort | cursor_reset | force` (AC-4).
+///
+/// Never includes raw token secret values in any error message (`OX-75` AC-3).
+fn validate_github_sync_operator_tokens(config: &Config) -> Result<(), MegaError> {
+    let known_binding_ids: BTreeSet<&str> = config
+        .github_sync
+        .bindings
+        .iter()
+        .map(|b| b.id.as_str())
+        .collect();
+    let mut seen_names: BTreeMap<&str, usize> = BTreeMap::new();
+
+    for (offset, tok) in config.github_sync.operator_tokens.iter().enumerate() {
+        let index = offset + 1;
+        let name = tok.name.trim();
+        if name.is_empty() {
+            return Err(MegaError::Other(format!(
+                "[github_sync] operator_tokens[{index}].name must not be empty"
+            )));
+        }
+        if let Some(first_index) = seen_names.insert(name, index) {
+            return Err(MegaError::Other(format!(
+                "[github_sync] operator_tokens[{index}].name '{name}' duplicates \
+                 operator_tokens[{first_index}].name"
+            )));
+        }
+        if tok.token.trim().is_empty() {
+            return Err(MegaError::Other(format!(
+                "[github_sync] operator_tokens[{index}] ('{name}').token must not be empty"
+            )));
+        }
+        for (b_idx, binding_id) in tok.bindings.iter().enumerate() {
+            let b_num = b_idx + 1;
+            if binding_id != "*" && !known_binding_ids.contains(binding_id.as_str()) {
+                return Err(MegaError::Other(format!(
+                    "[github_sync] operator_tokens[{index}] ('{name}').bindings[{b_num}] \
+                     references unknown binding id '{binding_id}'"
+                )));
+            }
+        }
+        for (a_idx, action) in tok.actions.iter().enumerate() {
+            let a_num = a_idx + 1;
+            if crate::config::GithubSyncOperatorAction::parse(action).is_none() {
+                return Err(MegaError::Other(format!(
+                    "[github_sync] operator_tokens[{index}] ('{name}').actions[{a_num}] \
+                     has unknown action '{action}' (allowed: status, abort, cursor_reset, force)"
+                )));
+            }
+        }
     }
 
     Ok(())

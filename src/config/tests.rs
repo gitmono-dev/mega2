@@ -1156,3 +1156,126 @@ actions = ["status", "abort"]
             .any(|t| t.authorizes("core", GithubSyncOperatorAction::Status))
     );
 }
+
+#[tokio::test]
+async fn operator_token_rejects_invalid() {
+    use crate::config::{Config, GithubSyncBinding, GithubSyncOperatorToken};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let base = super::template::config_init_template(dir.path());
+    let mut valid_cfg = {
+        let _lock = super::testing::env_lock();
+        Config::load_str(&base).expect("load template")
+    };
+    valid_cfg.github_sync.enabled = true;
+    valid_cfg.github_sync.ssh_host = "github.com".into();
+    valid_cfg.github_sync.ssh_user = "git".into();
+    valid_cfg.github_sync.ssh_host_key =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl".into();
+    valid_cfg.github_sync.ssh_key_ref =
+        "vault://secret/config/default/github_sync/ssh_key#value".into();
+    valid_cfg.github_sync.bindings = vec![GithubSyncBinding {
+        id: "core".into(),
+        path: "/project/core".into(),
+        remote: "acme/core".into(),
+    }];
+    valid_cfg.github_sync.operator_tokens = vec![GithubSyncOperatorToken {
+        name: "ops-1".into(),
+        token: "secret-valid-token-ox29".into(),
+        bindings: vec!["core".into()],
+        actions: vec!["status".into()],
+    }];
+    valid_cfg.validate().expect("baseline valid");
+
+    // AC-1: duplicate operator token name must fail validation & startup.
+    let mut dup_name = valid_cfg.clone();
+    dup_name
+        .github_sync
+        .operator_tokens
+        .push(GithubSyncOperatorToken {
+            name: "ops-1".into(),
+            token: "secret-second-token-ox29".into(),
+            bindings: vec!["*".into()],
+            actions: vec!["abort".into()],
+        });
+    let err = dup_name
+        .validate()
+        .expect_err("duplicate operator token name must fail");
+    let err_msg = err.to_string();
+    assert!(err_msg.contains("duplicates"), "{err_msg}");
+    assert!(!err_msg.contains("secret-second-token-ox29"));
+    assert!(crate::context::AppContext::new(dup_name).await.is_err());
+
+    // AC-2: empty operator token secret must fail validation & startup.
+    let mut empty_secret = valid_cfg.clone();
+    empty_secret.github_sync.operator_tokens[0].token = "   ".into();
+    let err = empty_secret
+        .validate()
+        .expect_err("empty operator token secret must fail");
+    assert!(
+        err.to_string().contains(".token must not be empty"),
+        "{err}"
+    );
+    assert!(crate::context::AppContext::new(empty_secret).await.is_err());
+
+    // AC-3: unknown binding ID must fail validation & startup.
+    let mut unknown_binding = valid_cfg.clone();
+    unknown_binding.github_sync.operator_tokens[0].bindings = vec!["nonexistent-bind".into()];
+    let err = unknown_binding
+        .validate()
+        .expect_err("unknown binding ID must fail");
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("unknown binding id 'nonexistent-bind'"),
+        "{err_msg}"
+    );
+    assert!(!err_msg.contains("secret-valid-token-ox29"));
+    assert!(
+        crate::context::AppContext::new(unknown_binding)
+            .await
+            .is_err()
+    );
+
+    // AC-4: unknown action must fail validation & startup.
+    let mut unknown_action = valid_cfg.clone();
+    unknown_action.github_sync.operator_tokens[0].actions = vec!["destroy_everything".into()];
+    let err = unknown_action
+        .validate()
+        .expect_err("unknown action must fail");
+    let err_msg = err.to_string();
+    assert!(
+        err_msg.contains("unknown action 'destroy_everything'"),
+        "{err_msg}"
+    );
+    assert!(!err_msg.contains("secret-valid-token-ox29"));
+    assert!(
+        crate::context::AppContext::new(unknown_action)
+            .await
+            .is_err()
+    );
+
+    // AC-5: startup binary exits non-zero on invalid operator token config (config validate CLI).
+    let bad_toml_path = dir.path().join("bad-operator-token.toml");
+    let bad_toml = format!(
+        r#"{base}
+
+[github_sync]
+enabled = false
+
+[[github_sync.bindings]]
+id = "core"
+path = "/project/core"
+remote = "acme/core"
+
+[[github_sync.operator_tokens]]
+name = "bad-ops"
+token = ""
+bindings = ["core"]
+actions = ["status"]
+"#
+    );
+    std::fs::write(&bad_toml_path, bad_toml).expect("write bad toml");
+    let loaded = Config::new(bad_toml_path.to_str().expect("utf8")).expect("parse syntax");
+    assert!(loaded.validate().is_err());
+    assert!(crate::context::AppContext::new(loaded).await.is_err());
+}
