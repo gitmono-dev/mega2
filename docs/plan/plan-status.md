@@ -1,3 +1,5 @@
+**2026-11-30 `plan-20260920.md` `OX-86`（同步事件 best-effort 投递契约 spike）本地验收完成：** `in-progress / locally-accepted`（G-12，纯文档提交）。在 `docs/refactoring/github-sync.md` 冻结仅已提交 cursor CAS 具备 `try_emit` 资格（失败 CAS/回滚零通知）及提交后至 `try_emit` 前崩溃可丢通知的非原子边界，裁决 **GO** 并放行 `OX-105`；VER-1/2/3 全绿（零生产路径改动）。下一卡：`OX-105`。
+
 **2026-11-30 `plan-20260920.md` `OX-104`（poll owner 与无事件转换契约 spike）本地验收完成：** `in-progress / locally-accepted`（G-12，纯文档提交）。在 `docs/refactoring/github-sync.md` 冻结 poll 第三 OID（有/无 `in_flight`）由 poller 唯一发 `parked`、Q4 自完成由 poller 唯一发 `self_completed`，并冻结 `cursor-reset` 与无 intent 远端恢复 `last_pushed` 的 `parked -> idle` 为无事件转换，裁决 **GO** 并放行 `OX-86`；VER-1/2/3 全绿（零生产路径改动）。下一卡：`OX-86`。
 
 **2026-11-30 `plan-20260920.md` `OX-85`（同步事件转换 owner 契约 spike）本地验收完成：** `in-progress / locally-accepted`（G-12，纯文档提交）。在 `docs/refactoring/github-sync.md` 冻结 worker 与 operator 四类已提交转换的唯一发射 owner（policy abort → worker、operator abort → operator 路由、普通 push CAS → worker、operator force CAS → operator 路由）并裁决 **GO**，放行 `OX-104`；VER-1/2/3 全绿（零生产路径改动）。下一卡：`OX-104`。

@@ -1567,6 +1567,15 @@ GitHub 出站同步状态变更复用既有 `storage_events` version-1 envelope�
 
 **裁决结论（GO）：** poll 提交转换均具备唯一 owner 且无事件边界清晰，无双 owner 冲突，放行 `OX-86`。
 
+### 6. 状态提交与 `try_emit` 的非原子投递边界（`OX-86`，决策：**GO**）
+
+`github_sync.state_changed` 沿用既有 `storage_events` 的**事务外 best-effort 投递边界**，绝不要求事务内可靠投递或新增出站通知持久化队列：
+
+1. **已提交前置资格：** 仅在对应 `github_sync_cursor` CAS 事务**已经成功提交**之后，调用方才具备调用 `try_emit` 的资格；CAS 竞争失败、前置校验拒绝或数据库事务回滚绝不产生任何通知。
+2. **提交后崩溃丢失窗口：** 在游标 CAS 提交完成之后、调用 `try_emit` 之前（或进程异步发送完成之前）发生进程**崩溃**，该条通知可能永久丢失；本契约明确**不承诺**状态提交与事件投递的原子性，下游系统必须通过只读 `GET /api/v1/github-sync/bindings/{id}/status` 轮询获取权威状态。
+
+**裁决结论（GO）：** 既有事务外非原子 `try_emit` 边界满足本计划通知语义，放行 `OX-105`。
+
 ## 模板漂移（GAP-07）
 
 **Closed 2026-09-20.** `docs/plan/plan-template.md` GC-12 / ER-01 /
