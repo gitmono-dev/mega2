@@ -558,7 +558,10 @@ the bridge and bounded-join upstream `OX-33` producer/encoder tasks.
 enforces the Q2 `have=[C]` predicate: selects incremental `have=[C]` only when
 `cursor.last_pushed == Some(C)` (non-zero), `cursor.remote == current_remote`,
 `advertised_main_tip == C`, and `C` exists locally, falling back to `have=[]`
-otherwise.
+otherwise. `worker::evaluate_pre_send_fence` (`OX-74`) checks `generation`,
+`path`, `remote`, `config_identity`, and `advertised_main_tip == in_flight.remote_old`
+immediately before `write_pack`, refusing stale preflight generations and
+parking via `OX-36` `park_binding` on any identity mismatch or third remote OID.
 
 Poller classification:
 
