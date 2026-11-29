@@ -1408,6 +1408,21 @@ without a human.
 6. Do **not** introduce a PAT / `gh` / REST client on the product
    path.
 
+## AI Operator 交接协议（`DEFER-GS-01` / `ADR-OX-05`）
+
+### 1. 具名客户端授权边界（`OX-56`，决策：**GO**）
+
+任何消费方 AI operator 客户端均必须复用具名 Q7 `[[github_sync.operator_tokens]]` 身份，不得新开隐式、匿名、Git push token 或浏览器会话通道：
+
+| 维度 | 契约字段 | 语义与拒绝码 |
+| --- | --- | --- |
+| 具名身份 | `operator_tokens[].name` / `token` | 缺失或未知凭据一律返回 `401`（`unauthenticated`）；`git.push_tokens`、session 与 `push_auth = "none"` 均不可认证为 operator（`OX-48`）。 |
+| Binding 范围 | `operator_tokens[].bindings` | 显式绑定 ID 列表或 `["*"]`；越绑定范围返回 `403`（`forbidden`），`bindings = ["*"]` 绝不隐含任何动作授权（`OX-03`/`OX-37`）。 |
+| Action 范围 | `operator_tokens[].actions` | 显式动作白名单：`status`、`abort`、`cursor_reset`、`force`；越动作范围返回 `403`（`forbidden`）。 |
+| 非破坏恢复 vs 历史重写 | `cursor_reset` vs `force` | `cursor_reset` 与 `force` 为完全独立的两个 action scope；持有 `cursor_reset` 绝不授予 `force`（请求 `/force` 返回 `403`），反之亦然（`OX-17`/`OX-18`）。 |
+
+**裁决结论（GO）：** 现有 Q7 `operator_tokens` 配置与 `OX-37`/`OX-48` 鉴权模型已完整表达具名身份、独立 `bindings`/`actions` 范围以及 `cursor_reset` 与 `force` 的权限隔离，允许推进 `OX-80`。
+
 ## 模板漂移（GAP-07）
 
 **Closed 2026-09-20.** `docs/plan/plan-template.md` GC-12 / ER-01 /
