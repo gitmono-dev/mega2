@@ -20073,3 +20073,167 @@ async fn live_key_delete_transcript_guard() {
     assert_eq!(rest_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     srv.abort();
 }
+
+/// `OX-40` VER-1 (AC-1..AC-7):
+/// - Accepts ONLY same-UUID confirmed 201 `key_id` (AC-1), `OX-227` `KeyDeleteTranscript` (AC-2),
+///   and `OX-130` `ConfirmedRepoRevalidated` (AC-3).
+/// - Issues read-only `GET /repos/{owner}/{repo}/keys/{key_id}` while repo is accessible:
+///   HTTP 404 seals `KeyCleanupEvidence` (AC-4); HTTP 401 (AC-5), HTTP 403 (AC-6), HTTP 200,
+///   and cross-UUID / forged proofs stay blocked; zero REST DELETE requests sent (AC-7).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_same_case_key_absence_verify() {
+    use std::io::Write as _;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_a = "40000001-1111-4222-8333-444444444444";
+    let run_b = "40000002-1111-4222-8333-555555555555";
+    let repo_a = format!("mega2-gs-live-{run_a}");
+
+    let next_status = Arc::new(std::sync::atomic::AtomicU16::new(404));
+    let next_status_srv = Arc::clone(&next_status);
+    let recorded = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let recorded_srv = Arc::clone(&recorded);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let api_base = format!("http://{}", listener.local_addr().unwrap());
+    let srv = tokio::spawn(async move {
+        let app =
+            axum::Router::new().fallback(move |req: axum::http::Request<axum::body::Body>| {
+                let st = Arc::clone(&next_status_srv);
+                let rec = Arc::clone(&recorded_srv);
+                async move {
+                    rec.lock()
+                        .unwrap()
+                        .push((req.method().to_string(), req.uri().path().to_owned()));
+                    let code = st.load(std::sync::atomic::Ordering::SeqCst);
+                    axum::http::StatusCode::from_u16(code).unwrap()
+                }
+            });
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = || {
+        serde_json::json!({
+            "expected_run_uuid": run_a,
+            "confirmed_manifest": {
+                "run_uuid": run_a,
+                "canonical_owner": "Alice-Dev",
+                "repo_name": repo_a,
+                "repo_id_state": "confirmed_201",
+                "repo_id": 400001,
+                "repo_node_id": "R_kgDO_OX40",
+                "key_id_state": "confirmed_201",
+                "key_id": 88040,
+            },
+            "key_delete_transcript": {
+                "kind": "KeyDeleteTranscript",
+                "run_uuid": run_a,
+                "canonical_owner": "Alice-Dev",
+                "repo_name": repo_a,
+                "repo_id": 400001,
+                "key_id": 88040,
+                "operator_login": "Alice-Dev",
+                "delete_http_status": 204,
+                "delete_request_id": "REQ-OX40-1",
+                "delete_attempts": 1,
+                "redirect_count": 0,
+                "deleted_at": "2026-11-30T06:20:00Z",
+            },
+            "repo_revalidated": {
+                "kind": "ConfirmedRepoRevalidated",
+                "status": "revalidated",
+                "verified_proof": {
+                    "run_uuid": run_a,
+                    "repo_id": 400001,
+                    "node_id": "R_kgDO_OX40",
+                    "owner": "Alice-Dev",
+                    "repo_name": repo_a,
+                },
+            },
+        })
+    };
+
+    let run_verify = |payload: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg("--verify-key-absence")
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("MEGA_TEST_GITHUB_TOKEN", "ghp_ox40_mock_token")
+            .env("MEGA_TEST_GITHUB_API_BASE", &api_base)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // AC-1..AC-3: Cross-UUID transcript or missing OX-130 revalidation rejected before HTTP GET.
+    {
+        let mut p = base();
+        p["key_delete_transcript"]["run_uuid"] = serde_json::json!(run_b);
+        let (ok, out, err) = run_verify(p);
+        assert!(!ok);
+        assert_eq!(out, "null");
+        assert!(err.contains("guard_reason=missing_or_mismatched_ox227_transcript"));
+    }
+    {
+        let mut p = base();
+        p["repo_revalidated"]["verified_proof"]["repo_id"] = serde_json::json!(999999);
+        let (ok, out, err) = run_verify(p);
+        assert!(!ok);
+        assert_eq!(out, "null");
+        assert!(err.contains("guard_reason=missing_or_mismatched_ox130_revalidation"));
+    }
+    assert!(
+        recorded.lock().unwrap().is_empty(),
+        "invalid prerequisites must issue zero HTTP requests"
+    );
+
+    // AC-5 & AC-6 & key-still-present: 401, 403, 200 all stay blocked.
+    for (code, expected_reason) in [
+        (401u16, "key_get_401_blocked"),
+        (403u16, "key_get_403_blocked"),
+        (200u16, "key_not_absent_status_200"),
+    ] {
+        next_status.store(code, std::sync::atomic::Ordering::SeqCst);
+        let (ok, out, err) = run_verify(base());
+        assert!(!ok, "status {code} must stay blocked");
+        assert_eq!(out, "null");
+        assert!(err.contains(&format!("guard_reason={expected_reason}")));
+    }
+
+    // AC-4: Repo revalidated (200) + key GET 404 -> seals KeyCleanupEvidence!
+    next_status.store(404, std::sync::atomic::Ordering::SeqCst);
+    let (ok_404, out_404, err_404) = run_verify(base());
+    assert!(ok_404, "404 after revalidation must pass: {err_404}");
+    let ev: serde_json::Value = serde_json::from_str(&out_404).unwrap();
+    assert_eq!(ev["kind"], "KeyCleanupEvidence");
+    assert_eq!(ev["run_uuid"], run_a);
+    assert_eq!(ev["key_id"], 88040);
+    assert_eq!(ev["observed_key_get_status"], 404);
+    assert_eq!(ev["key_absent"], true);
+    assert_eq!(ev["runner_delete_sent"], 0);
+
+    // AC-7: Every request issued by verifier is strictly GET (zero DELETE).
+    let reqs = recorded.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 4);
+    assert!(
+        reqs.iter()
+            .all(|(m, p)| m == "GET" && p == &format!("/repos/Alice-Dev/{repo_a}/keys/88040"))
+    );
+
+    srv.abort();
+}

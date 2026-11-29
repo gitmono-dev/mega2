@@ -4235,6 +4235,146 @@ print(json.dumps({
 '
 }
 
+# OX-40 AC-1..AC-7: Read-only same-case deploy-key absence verifier for the
+# held-open top-level live case. Requires same-UUID confirmed 201 manifest
+# key_id (AC-1), same-UUID OX-227 KeyDeleteTranscript (AC-2), and same-UUID
+# OX-130 ConfirmedRepoRevalidated (AC-3). Issues ONLY a single no-redirect
+# read-only GET /repos/{owner}/{repo}/keys/{key_id} (zero DELETE, AC-7):
+# HTTP 404 seals `KeyCleanupEvidence` (AC-4); HTTP 401 (AC-5), HTTP 403 (AC-6),
+# HTTP 200, 3xx, or transport errors stay blocked.
+verify_key_absence_from_stdin() {
+    require_live_opt_in
+    require_live_pat_present
+    require_loopback_api_base_while_dispatch_disabled
+    local api_base="${MEGA_TEST_GITHUB_API_BASE:-https://api.github.com}"
+
+    MEGA_API_BASE="$api_base" python3 -c '
+import http.client, json, os, re, sys, urllib.parse
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+api_base = os.environ["MEGA_API_BASE"].rstrip("/")
+token = os.environ["MEGA_TEST_GITHUB_TOKEN"]
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=same_case_key_absence guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+expected_uuid = env.get("expected_run_uuid")
+if not isinstance(expected_uuid, str) or not UUID_RE.match(expected_uuid):
+    fail("invalid_expected_run_uuid")
+
+# AC-1: Accept ONLY same-UUID manifest with persisted confirmed_201 key_id & repo_id.
+manifest = env.get("confirmed_manifest")
+if not isinstance(manifest, dict):
+    fail("missing_confirmed_manifest")
+if manifest.get("run_uuid") != expected_uuid:
+    fail("manifest_uuid_mismatch")
+
+owner = manifest.get("canonical_owner")
+repo_name = manifest.get("repo_name")
+repo_id = manifest.get("repo_id")
+node_id = manifest.get("repo_node_id")
+key_id = manifest.get("key_id")
+if (
+    manifest.get("repo_id_state") != "confirmed_201"
+    or manifest.get("key_id_state") != "confirmed_201"
+    or type(repo_id) is not int or repo_id <= 0
+    or type(key_id) is not int or key_id <= 0
+    or not isinstance(owner, str) or not owner
+    or repo_name != f"mega2-gs-live-{expected_uuid}"
+    or not isinstance(node_id, str) or not node_id.strip()
+):
+    fail("unconfirmed_manifest_key_or_repo")
+
+# AC-2: Consume ONLY same-UUID OX-227 KeyDeleteTranscript.
+tr = env.get("key_delete_transcript")
+if (
+    not isinstance(tr, dict)
+    or tr.get("kind") != "KeyDeleteTranscript"
+    or tr.get("run_uuid") != expected_uuid
+    or tr.get("canonical_owner") != owner
+    or tr.get("repo_name") != repo_name
+    or tr.get("repo_id") != repo_id
+    or tr.get("key_id") != key_id
+    or tr.get("delete_http_status") != 204
+    or tr.get("delete_attempts") != 1
+    or tr.get("redirect_count") != 0
+):
+    fail("missing_or_mismatched_ox227_transcript")
+
+# AC-3: Consume ONLY same-UUID OX-130 ConfirmedRepoRevalidated.
+reval = env.get("repo_revalidated")
+vproof = reval.get("verified_proof") if isinstance(reval, dict) else None
+if (
+    not isinstance(reval, dict)
+    or reval.get("kind") != "ConfirmedRepoRevalidated"
+    or reval.get("status") != "revalidated"
+    or not isinstance(vproof, dict)
+    or vproof.get("run_uuid") != expected_uuid
+    or vproof.get("repo_id") != repo_id
+    or vproof.get("node_id") != node_id
+    or vproof.get("owner") != owner
+    or vproof.get("repo_name") != repo_name
+):
+    fail("missing_or_mismatched_ox130_revalidation")
+
+# AC-4..AC-7: Single read-only no-redirect GET /repos/{owner}/{repo}/keys/{key_id}; zero DELETE.
+parsed = urllib.parse.urlsplit(api_base)
+req_path = f"/repos/{owner}/{repo_name}/keys/{key_id}"
+conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+try:
+    conn = conn_cls(parsed.hostname, parsed.port, timeout=10)
+    try:
+        conn.request(
+            "GET",
+            req_path,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+                "User-Agent": "mega2-github-sync-live-harness",
+            },
+        )
+        resp = conn.getresponse()
+        status = resp.status
+        resp.read()
+    finally:
+        conn.close()
+except Exception as exc:
+    fail(f"key_get_transport_error_{type(exc).__name__}")
+
+if status == 401:
+    fail("key_get_401_blocked")
+if status == 403:
+    fail("key_get_403_blocked")
+if status != 404:
+    fail(f"key_not_absent_status_{status}")
+
+print(json.dumps({
+    "kind": "KeyCleanupEvidence",
+    "run_uuid": expected_uuid,
+    "canonical_owner": owner,
+    "repo_name": repo_name,
+    "repo_id": repo_id,
+    "repo_node_id": node_id,
+    "key_id": key_id,
+    "operator_login": tr.get("operator_login"),
+    "observed_key_get_status": 404,
+    "key_absent": True,
+    "runner_delete_sent": 0,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live | --cleanup-only --run-uuid <uuid>]
@@ -4248,7 +4388,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
+            --worker-first-push|--worker-incremental-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
                 mode="$1"
                 shift
                 ;;
@@ -4410,6 +4550,10 @@ main() {
     fi
     if [[ "$mode" == "--guard-key-delete-transcript" ]]; then
         guard_key_delete_transcript_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--verify-key-absence" ]]; then
+        verify_key_absence_from_stdin
         exit 0
     fi
 
