@@ -9516,3 +9516,198 @@ async fn poll_self_complete_worker_race() {
     drop(storage);
     drop_worker_db(&db_name).await;
 }
+
+/// `OX-92` VER-1 (AC-1..AC-7):
+/// - Constructs sealed `DivergedWithIntent` from `OX-61`'s `RemoteDiverged`
+///   verdict and parks via cursor-only `PollParkCursorWriter` (`OX-36` CAS).
+/// - Preserves original `in_flight` and `remote_old`, records the observed
+///   third remote OID, rejects stale CAS without overwriting newer state, and
+///   never triggers a second park transition on duplicate poll.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_third_oid_parks_preserving_intent() {
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            DivergedWithIntent, GithubSyncCursorStorage, PollClassification, PollParkOutcome,
+            PrepareIntentRequest, SshPollAdvertiser, SyncIntentKey,
+            apply_poll_park_diverged_with_intent, b3_it::StorageConnector, poll_once_classify,
+        },
+    };
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    use tokio_util::sync::CancellationToken;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let c1 = "1".repeat(40);
+    let c2 = "2".repeat(40);
+    let c3 = "3".repeat(40);
+    let current_tip = Arc::new(Mutex::new(c3.clone()));
+    let received_sessions = Arc::new(Mutex::new(Vec::new()));
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox92.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&received_sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let binding = GithubSyncBinding {
+        id: "bind-ox92".to_owned(),
+        path: "/org/ox92".to_owned(),
+        remote: "acme/ox92".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    // Seed cursor with `last_pushed = c1` and active `in_flight` (`c2`, `remote_old = c1`).
+    {
+        let mono = storage.mono_storage();
+        mono.base
+            .get_connection()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO github_sync_cursor \
+                     (binding_id, path, remote, last_pushed, generation, state) \
+                 VALUES ('bind-ox92', '/org/ox92', 'acme/ox92', $1, 6, 'idle')",
+                [c1.clone().into()],
+            ))
+            .await
+            .expect("seed cursor");
+    }
+    let prepared = cursor_storage
+        .prepare_in_flight_intent(&PrepareIntentRequest {
+            key: SyncIntentKey {
+                binding_id: "bind-ox92".to_owned(),
+                remote: "acme/ox92".to_owned(),
+                local_oid: c2.clone(),
+                remote_old: c1.clone(),
+            },
+            path: "/org/ox92".to_owned(),
+            config_identity: Some("cfg-ox92".to_owned()),
+            outbox_row_id: Some(9201),
+        })
+        .await
+        .expect("prepare intent");
+
+    let advertiser = SshPollAdvertiser::new(sync_cfg);
+    let cancel = CancellationToken::new();
+
+    // AC-1: Poll sees third OID c3 -> RemoteDiverged with intent -> sealed DivergedWithIntent.
+    let verdict = poll_once_classify(&binding, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("poll third oid");
+    assert_eq!(
+        verdict.classification,
+        PollClassification::RemoteDiverged {
+            observed_remote_oid: c3.clone(),
+            has_in_flight: true,
+        }
+    );
+    let diverged =
+        DivergedWithIntent::from_verdict(&verdict).expect("sealed DivergedWithIntent DTO");
+
+    // AC-2, AC-3, AC-4: Park CAS preserves `in_flight` and `remote_old` and records third OID.
+    let outcome = apply_poll_park_diverged_with_intent(&diverged, &cursor_storage)
+        .await
+        .expect("park CAS");
+    let parked_cursor = match outcome {
+        PollParkOutcome::Parked {
+            cursor,
+            observed_remote_oid,
+            outbox_row_id,
+        } => {
+            assert_eq!(observed_remote_oid, c3);
+            assert_eq!(outbox_row_id, Some(9201));
+            *cursor
+        }
+        other => panic!("expected Parked, got {other:?}"),
+    };
+    assert_eq!(parked_cursor.state, "parked");
+    assert_eq!(parked_cursor.generation, prepared.cursor.generation + 1);
+    assert_eq!(parked_cursor.last_pushed.as_deref(), Some(c1.as_str()));
+    assert_eq!(
+        parked_cursor.in_flight_new_oid.as_deref(),
+        Some(c2.as_str()),
+        "AC-2: in_flight.new_oid preserved"
+    );
+    assert_eq!(
+        parked_cursor.in_flight_remote_old.as_deref(),
+        Some(c1.as_str()),
+        "AC-3: in_flight.remote_old preserved"
+    );
+    assert_eq!(parked_cursor.in_flight_outbox_row_id, Some(9201));
+    assert_eq!(
+        GithubSyncCursorStorage::extract_parked_observed_oid(parked_cursor.park_reason.as_deref()),
+        Some(c3.as_str()),
+        "AC-4: observed third OID recorded"
+    );
+
+    // AC-5: Stale DivergedWithIntent CAS fails without overwriting newer cursor.
+    let stale_outcome = apply_poll_park_diverged_with_intent(&diverged, &cursor_storage)
+        .await
+        .expect("stale park CAS conflict");
+    assert!(
+        matches!(stale_outcome, PollParkOutcome::CasConflict { .. }),
+        "expected CasConflict on stale DTO, got {stale_outcome:?}"
+    );
+
+    // AC-6: Duplicate poll of the same already-parked state does NOT construct a
+    // second parkable DivergedWithIntent and does NOT advance generation.
+    let repeat_verdict = poll_once_classify(&binding, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("repeat poll");
+    assert!(repeat_verdict.snapshot.is_parked);
+    assert!(
+        DivergedWithIntent::from_verdict(&repeat_verdict).is_none(),
+        "AC-6: duplicate poll must not yield second park transition"
+    );
+    let cursor_final = cursor_storage
+        .get_cursor("bind-ox92")
+        .await
+        .unwrap()
+        .expect("final cursor");
+    assert_eq!(cursor_final, parked_cursor);
+
+    // AC-7: Zero receive-pack commands sent.
+    assert!(
+        received_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|s| s.is_empty()),
+        "third-OID park must never send receive-pack commands"
+    );
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}

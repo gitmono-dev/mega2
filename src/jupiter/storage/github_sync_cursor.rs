@@ -1277,6 +1277,73 @@ impl GithubSyncCursorStorage {
         Ok(updated)
     }
 
+    /// Format the allowlisted `park_reason` carrying the observed third remote
+    /// OID (`OX-92` AC-4, `OX-127` AC-2).
+    pub fn format_poll_diverged_park_reason(observed_remote_oid: &str) -> String {
+        format!("remote_diverged:observed={observed_remote_oid}")
+    }
+
+    /// Extract the observed third remote OID from a poll-diverged `park_reason`
+    /// (`OX-92` AC-4, `OX-127` AC-2).
+    pub fn extract_parked_observed_oid(park_reason: Option<&str>) -> Option<&str> {
+        let raw = park_reason?.strip_prefix("remote_diverged:observed=")?;
+        if raw.is_empty() { None } else { Some(raw) }
+    }
+
+    /// Single-SQL cursor-only generation CAS parking a binding with an active
+    /// `in_flight` intent upon observing a third remote OID (`OX-92` AC-2..AC-6).
+    ///
+    /// Preserves `in_flight_new_oid`, `in_flight_remote_old`,
+    /// `in_flight_outbox_row_id`, and `last_pushed`; records the observed third
+    /// OID in `park_reason`; increments `generation`. Requires `state <> 'parked'`
+    /// so duplicate polls or concurrent updates never trigger a second transition.
+    pub async fn poll_park_diverged_with_intent_cas(
+        &self,
+        binding_id: &str,
+        remote: &str,
+        expected_generation: i64,
+        expected_in_flight_new_oid: &str,
+        expected_in_flight_remote_old: &str,
+        observed_remote_oid: &str,
+    ) -> Result<github_sync_cursor::Model, CursorStorageError> {
+        let reason = Self::format_poll_diverged_park_reason(observed_remote_oid);
+        let row = self
+            .get_connection()
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                format!(
+                    "UPDATE github_sync_cursor \
+                     SET state = 'parked', \
+                         park_reason = $6, \
+                         generation = generation + 1, \
+                         updated_at = now() \
+                     WHERE binding_id = $1 \
+                       AND remote = $2 \
+                       AND generation = $3 \
+                       AND state <> 'parked' \
+                       AND in_flight_new_oid = $4 \
+                       AND in_flight_remote_old = $5 \
+                     RETURNING {CURSOR_COLUMNS}"
+                ),
+                [
+                    binding_id.into(),
+                    remote.into(),
+                    expected_generation.into(),
+                    expected_in_flight_new_oid.into(),
+                    expected_in_flight_remote_old.into(),
+                    reason.into(),
+                ],
+            ))
+            .await?
+            .ok_or_else(|| CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.to_owned(),
+                reason: format!(
+                    "poll diverged-with-intent park CAS affected 0 rows for expected generation {expected_generation}"
+                ),
+            })?;
+        cursor_from_row(&row)
+    }
+
     /// Read-only verification that `binding_id` is still `parked` at
     /// `expected_generation` (`OX-45` AC-1/AC-2). Never mutates the cursor row.
     pub async fn verify_parked_generation(

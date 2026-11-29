@@ -559,6 +559,156 @@ pub async fn apply_poll_self_complete(
     }
 }
 
+/// Sealed proof DTO constructed exclusively from an `OX-61` [`PollOnceVerdict`]
+/// classified as `RemoteDiverged` with an active `in_flight` intent on a
+/// non-parked binding (`OX-92` AC-1..AC-4).
+///
+/// Preserves the original binding identity, `generation`, `in_flight.new_oid`,
+/// `in_flight.remote_old`, optional `outbox_row_id`, and observed third remote
+/// OID. Holds zero Git or SSH handles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DivergedWithIntent {
+    binding_id: String,
+    path: String,
+    remote: String,
+    generation: i64,
+    in_flight_new_oid: String,
+    in_flight_remote_old: String,
+    outbox_row_id: Option<i64>,
+    observed_remote_oid: String,
+}
+
+impl DivergedWithIntent {
+    /// Construct [`DivergedWithIntent`] strictly from an `OX-61` read-only
+    /// [`PollOnceVerdict`]. Returns `None` unless the verdict is
+    /// `RemoteDiverged { has_in_flight: true }`, carries an `in_flight`
+    /// snapshot, and is not already `parked` (`OX-92` AC-1, AC-6).
+    pub fn from_verdict(verdict: &PollOnceVerdict) -> Option<Self> {
+        if verdict.snapshot.is_parked {
+            return None;
+        }
+        let PollClassification::RemoteDiverged {
+            observed_remote_oid,
+            has_in_flight: true,
+        } = &verdict.classification
+        else {
+            return None;
+        };
+        let intent = verdict.snapshot.in_flight.as_ref()?;
+        Some(Self {
+            binding_id: verdict.snapshot.binding_id.clone(),
+            path: verdict.snapshot.path.clone(),
+            remote: verdict.snapshot.remote.clone(),
+            generation: verdict.snapshot.generation,
+            in_flight_new_oid: intent.new_oid.clone(),
+            in_flight_remote_old: intent.remote_old.clone(),
+            outbox_row_id: intent.outbox_row_id,
+            observed_remote_oid: observed_remote_oid.clone(),
+        })
+    }
+
+    pub fn binding_id(&self) -> &str {
+        &self.binding_id
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn remote(&self) -> &str {
+        &self.remote
+    }
+
+    pub fn generation(&self) -> i64 {
+        self.generation
+    }
+
+    pub fn in_flight_new_oid(&self) -> &str {
+        &self.in_flight_new_oid
+    }
+
+    pub fn in_flight_remote_old(&self) -> &str {
+        &self.in_flight_remote_old
+    }
+
+    pub fn outbox_row_id(&self) -> Option<i64> {
+        self.outbox_row_id
+    }
+
+    pub fn observed_remote_oid(&self) -> &str {
+        &self.observed_remote_oid
+    }
+}
+
+/// Cursor-only write capability for `OX-92` third-OID conservative park
+/// (`OX-92` AC-7).
+///
+/// Proxies ONLY `OX-36`'s cursor park CAS; carries zero SSH or Git write handles.
+pub trait PollParkCursorWriter: Send + Sync {
+    fn park_diverged_with_intent<'a>(
+        &'a self,
+        diverged: &'a DivergedWithIntent,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<github_sync_cursor::Model, CursorStorageError>> + Send + 'a>,
+    >;
+}
+
+impl PollParkCursorWriter for GithubSyncCursorStorage {
+    fn park_diverged_with_intent<'a>(
+        &'a self,
+        diverged: &'a DivergedWithIntent,
+    ) -> Pin<
+        Box<dyn Future<Output = Result<github_sync_cursor::Model, CursorStorageError>> + Send + 'a>,
+    > {
+        Box::pin(async move {
+            self.poll_park_diverged_with_intent_cas(
+                diverged.binding_id(),
+                diverged.remote(),
+                diverged.generation(),
+                diverged.in_flight_new_oid(),
+                diverged.in_flight_remote_old(),
+                diverged.observed_remote_oid(),
+            )
+            .await
+        })
+    }
+}
+
+/// Result of executing `OX-92`'s cursor-only park CAS for [`DivergedWithIntent`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollParkOutcome {
+    /// Cursor CAS committed `parked` preserving original `in_flight` and
+    /// `remote_old` while recording the observed third remote OID.
+    Parked {
+        cursor: Box<github_sync_cursor::Model>,
+        observed_remote_oid: String,
+        outbox_row_id: Option<i64>,
+    },
+    /// Identity/generation CAS failed (stale snapshot or already parked);
+    /// newer cursor left untouched (`OX-92` AC-5, AC-6).
+    CasConflict { reason: String },
+}
+
+/// Park a binding with an active `in_flight` intent upon observing a third
+/// remote OID, accepting ONLY a sealed [`DivergedWithIntent`] and a cursor-only
+/// [`PollParkCursorWriter`] (`OX-92` AC-1..AC-7).
+pub async fn apply_poll_park_diverged_with_intent(
+    diverged: &DivergedWithIntent,
+    writer: &dyn PollParkCursorWriter,
+) -> Result<PollParkOutcome, CursorStorageError> {
+    match writer.park_diverged_with_intent(diverged).await {
+        Ok(cursor) => Ok(PollParkOutcome::Parked {
+            cursor: Box::new(cursor),
+            observed_remote_oid: diverged.observed_remote_oid().to_owned(),
+            outbox_row_id: diverged.outbox_row_id(),
+        }),
+        Err(CursorStorageError::PreconditionMismatch { reason, .. }) => {
+            Ok(PollParkOutcome::CasConflict { reason })
+        }
+        Err(err) => Err(err),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -865,5 +1015,125 @@ mod tests {
                 has_in_flight: true,
             }
         );
+    }
+
+    /// `OX-92` VER-2 (AC-1, AC-6, AC-7):
+    /// - Compile-time verification that the park entry accepts ONLY a sealed
+    ///   `DivergedWithIntent` and a cursor-only `&dyn PollParkCursorWriter`
+    ///   (no SSH or Git write handles).
+    /// - `DivergedWithIntent::from_verdict` rejects non-diverged, no-intent,
+    ///   and already-parked verdicts.
+    #[tokio::test]
+    async fn diverged_with_intent_cursor_only_signature() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use super::{
+            CursorStorageError, DivergedWithIntent, Future, Pin, PollOnceVerdict,
+            PollParkCursorWriter, PollParkOutcome, apply_poll_park_diverged_with_intent,
+            github_sync_cursor,
+        };
+
+        struct MockCursorOnlyWriter {
+            calls: Arc<AtomicUsize>,
+        }
+        impl PollParkCursorWriter for MockCursorOnlyWriter {
+            fn park_diverged_with_intent<'a>(
+                &'a self,
+                diverged: &'a DivergedWithIntent,
+            ) -> Pin<
+                Box<
+                    dyn Future<Output = Result<github_sync_cursor::Model, CursorStorageError>>
+                        + Send
+                        + 'a,
+                >,
+            > {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                Box::pin(async move {
+                    Ok(github_sync_cursor::Model {
+                        binding_id: diverged.binding_id().to_owned(),
+                        path: diverged.path().to_owned(),
+                        remote: diverged.remote().to_owned(),
+                        last_pushed: Some(diverged.in_flight_remote_old().to_owned()),
+                        generation: diverged.generation() + 1,
+                        state: "parked".to_owned(),
+                        park_reason: Some(format!(
+                            "remote_diverged:observed={}",
+                            diverged.observed_remote_oid()
+                        )),
+                        updated_at: chrono::Utc::now().fixed_offset(),
+                        config_identity: None,
+                        in_flight_new_oid: Some(diverged.in_flight_new_oid().to_owned()),
+                        in_flight_remote_old: Some(diverged.in_flight_remote_old().to_owned()),
+                        in_flight_outbox_row_id: diverged.outbox_row_id(),
+                    })
+                })
+            }
+        }
+
+        let c1 = "1".repeat(40);
+        let c2 = "2".repeat(40);
+        let c3 = "3".repeat(40);
+        let valid_verdict = PollOnceVerdict {
+            snapshot: PollSnapshot {
+                binding_id: "core".to_owned(),
+                path: "/project/core".to_owned(),
+                remote: "acme/core".to_owned(),
+                generation: 4,
+                is_parked: false,
+                last_pushed: Some(c1.clone()),
+                in_flight: Some(PollInFlightSnapshot {
+                    new_oid: c2.clone(),
+                    remote_old: c1.clone(),
+                    outbox_row_id: Some(9),
+                }),
+            },
+            advertised: AdvertisedOid::Present(c3.clone()),
+            classification: PollClassification::RemoteDiverged {
+                observed_remote_oid: c3.clone(),
+                has_in_flight: true,
+            },
+        };
+
+        // AC-1: Valid diverged-with-intent verdict produces sealed DTO.
+        let diverged = DivergedWithIntent::from_verdict(&valid_verdict).expect("sealed DTO");
+        assert_eq!(diverged.generation(), 4);
+        assert_eq!(diverged.in_flight_new_oid(), c2);
+        assert_eq!(diverged.in_flight_remote_old(), c1);
+        assert_eq!(diverged.observed_remote_oid(), c3);
+
+        // AC-6: Already-parked verdict rejected -> None (no duplicate park).
+        let mut already_parked = valid_verdict.clone();
+        already_parked.snapshot.is_parked = true;
+        assert!(DivergedWithIntent::from_verdict(&already_parked).is_none());
+
+        // No-intent diverged verdict belongs to OX-127 -> None here.
+        let mut no_intent = valid_verdict.clone();
+        no_intent.snapshot.in_flight = None;
+        no_intent.classification = PollClassification::RemoteDiverged {
+            observed_remote_oid: c3.clone(),
+            has_in_flight: false,
+        };
+        assert!(DivergedWithIntent::from_verdict(&no_intent).is_none());
+
+        // Non-diverged verdict -> None.
+        let mut unchanged = valid_verdict;
+        unchanged.classification = PollClassification::RemoteUnchanged {
+            has_in_flight: true,
+        };
+        assert!(DivergedWithIntent::from_verdict(&unchanged).is_none());
+
+        // AC-7: Entry accepts ONLY `(&DivergedWithIntent, &dyn PollParkCursorWriter)`.
+        let calls = Arc::new(AtomicUsize::new(0));
+        let writer = MockCursorOnlyWriter {
+            calls: Arc::clone(&calls),
+        };
+        let outcome = apply_poll_park_diverged_with_intent(&diverged, &writer)
+            .await
+            .expect("mock park");
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(matches!(outcome, PollParkOutcome::Parked { .. }));
     }
 }
