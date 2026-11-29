@@ -7979,3 +7979,652 @@ async fn operator_abort_event_commit_noop_and_drop() {
     drop_worker_db(&db_name).await;
     mega2_core::github_sync::clear_held();
 }
+
+/// `OX-90` VER-1 (AC-1, AC-3):
+/// - Real wired operator `force` returning `OX-114` `Some(CommittedOperatorPushTransition)`
+///   emits exactly one `pushed` event owned solely by the operator route (not
+///   duplicated by the ordinary worker).
+/// - Retrying emission for the same committed transition reuses `OX-60`'s
+///   deterministic `event_id`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn operator_force_event_commit_and_retry() {
+    use git_internal::{
+        hash::HashKind,
+        internal::object::{
+            blob::Blob,
+            commit::Commit,
+            tree::{Tree, TreeItem, TreeItemMode},
+        },
+    };
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig, GithubSyncOperatorToken},
+        github_sync::{
+            AdmissionDisposition, CommittedOperatorPushTransition, GithubSyncCursorStorage,
+            GithubSyncStateTransition, GithubSyncWorker, OperatorExpectedTipsRequest,
+            TracingOperatorAuditSink, WorkerAttemptOutcome,
+            b3_it::{
+                BindingIdentitySnapshot, GithubSyncOutboxStorage, OutboxEventKind,
+                OutboxRowCandidate, StorageConnector,
+            },
+            emit_committed_operator_force_event, execute_operator_force, github_sync_event_id,
+        },
+    };
+    use sea_orm::TransactionTrait;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let zero_oid = "0".repeat(40);
+    let current_tip = Arc::new(Mutex::new(zero_oid.clone()));
+    let received_sessions = Arc::new(Mutex::new(Vec::new()));
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox90.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&received_sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let binding = GithubSyncBinding {
+        id: "bind-ox90".to_owned(),
+        path: "/org/ox90".to_owned(),
+        remote: "acme/ox90".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding.clone()],
+        operator_tokens: vec![GithubSyncOperatorToken {
+            name: "ops-ox90-force".to_owned(),
+            token: "ox90-force-secret".to_owned(),
+            bindings: vec!["bind-ox90".to_owned()],
+            actions: vec!["status".to_owned(), "force".to_owned()],
+        }],
+        ..GithubSyncConfig::default()
+    };
+    let (mut storage, cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+
+    // Seed c1 (previously pushed) and c2 (local native main to force-push).
+    let b1 = Blob::from_content_with_kind(HashKind::Sha1, "ox90-c1\n").unwrap();
+    let t1 = Tree::from_tree_items(vec![TreeItem::new(
+        TreeItemMode::Blob,
+        b1.id,
+        "a.txt".into(),
+    )])
+    .unwrap();
+    let c1 = Commit::from_tree_id_with_kind(HashKind::Sha1, t1.id, vec![], "ox90 c1").unwrap();
+
+    let b2 = Blob::from_content_with_kind(HashKind::Sha1, "ox90-c2\n").unwrap();
+    let t2 = Tree::from_tree_items(vec![TreeItem::new(
+        TreeItemMode::Blob,
+        b2.id,
+        "b.txt".into(),
+    )])
+    .unwrap();
+    let c2 = Commit::from_tree_id_with_kind(HashKind::Sha1, t2.id, vec![c1.id], "ox90 c2").unwrap();
+
+    for b in [&b1, &b2] {
+        storage
+            .git_service
+            .save_object_from_raw(bytes::Bytes::from(b.data.clone()))
+            .await
+            .unwrap();
+    }
+    for (t, c) in [(&t1, &c1), (&t2, &c2)] {
+        storage
+            .mono_storage()
+            .save_mega_trees(vec![t.clone()], c.id, None)
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_commits(vec![c.clone()], None)
+            .await
+            .unwrap();
+    }
+
+    // Push c1 first with a disabled emitter so cursor starts at `last_pushed = c1`.
+    let identity = BindingIdentitySnapshot::capture(&sync_cfg, &binding);
+    let row1 = OutboxRowCandidate::new(
+        identity,
+        zero_oid.clone(),
+        c1.id.to_string(),
+        OutboxEventKind::Upsert,
+    )
+    .validate(HashKind::Sha1)
+    .unwrap();
+    {
+        let mono = storage.mono_storage();
+        let txn = mono.get_connection().begin().await.unwrap();
+        GithubSyncOutboxStorage::insert_in_txn(&txn, 9001, &row1)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+    }
+    let worker = GithubSyncWorker::new(storage.clone(), Arc::clone(&cache), sync_cfg.clone());
+    let first = worker
+        .process_next_for_binding("bind-ox90")
+        .await
+        .expect("seed push c1");
+    assert!(matches!(first, WorkerAttemptOutcome::Pushed { .. }));
+
+    // Park the binding with remote diverged to a third OID and advance local native main to c2.
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+    let cur_before_park = cursor_storage
+        .get_cursor("bind-ox90")
+        .await
+        .unwrap()
+        .expect("cursor after c1");
+    let parked = cursor_storage
+        .park_binding("bind-ox90", cur_before_park.generation, "remote_diverged")
+        .await
+        .expect("park binding");
+    let third_oid = "7".repeat(40);
+    *current_tip.lock().unwrap() = third_oid.clone();
+    let now = chrono::Utc::now().naive_utc();
+    storage
+        .mono_storage()
+        .save_refs(
+            mega2_core::mega_refs::Model {
+                id: 90010,
+                path: "/org/ox90".to_owned(),
+                ref_name: "refs/heads/main".to_owned(),
+                ref_commit_hash: c2.id.to_string(),
+                ref_tree_hash: t2.id.to_string(),
+                created_at: now,
+                updated_at: now,
+                is_cl: false,
+            },
+            None,
+        )
+        .await
+        .expect("seed local main c2");
+
+    // Install capturing emitter BEFORE invoking wired operator `force`.
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    let emitter = build_sync_event_emitter_for_it(
+        &storage.config(),
+        "inst-ox90",
+        4,
+        &["/org/ox90"],
+        Arc::new(SyncEventCaptureTransport {
+            delivered: Arc::clone(&delivered),
+        }),
+    );
+    storage.set_storage_event_emitter(emitter.clone());
+
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::AUTHORIZATION,
+        axum::http::HeaderValue::from_static("Bearer ox90-force-secret"),
+    );
+
+    // AC-1: Wired operator `force` commits CAS and emits exactly ONE `pushed` event.
+    let (status, dto) = execute_operator_force(
+        &storage,
+        Arc::clone(&cache),
+        &headers,
+        "bind-ox90",
+        &OperatorExpectedTipsRequest {
+            expected_remote_tip: third_oid.clone(),
+            expected_local_oid: c2.id.to_string(),
+            expected_generation: Some(parked.generation),
+        },
+        &TracingOperatorAuditSink,
+    )
+    .await
+    .expect("operator force 200");
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(dto.outcome, "forced");
+    assert_eq!(dto.last_pushed, c2.id.to_string());
+    assert_eq!(dto.generation, parked.generation + 1);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while delivered.lock().unwrap().len() < 1 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // AC-3: Ordinary worker idle sweep does NOT duplicate the operator force event.
+    let worker_after = GithubSyncWorker::new(storage.clone(), cache, sync_cfg);
+    let sweep = worker_after
+        .process_next_for_binding("bind-ox90")
+        .await
+        .expect("worker sweep");
+    assert!(matches!(sweep, WorkerAttemptOutcome::Idle));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let first_event = {
+        let guard = delivered.lock().unwrap();
+        assert_eq!(
+            guard.len(),
+            1,
+            "operator force must emit exactly one pushed event with zero worker duplicate"
+        );
+        serde_json::from_slice::<serde_json::Value>(&guard[0].1).expect("valid JSON")
+    };
+    let expected_event_id = github_sync_event_id(
+        "inst-ox90",
+        "bind-ox90",
+        dto.generation,
+        GithubSyncStateTransition::Pushed,
+    )
+    .to_string();
+    assert_eq!(first_event["event_id"], expected_event_id);
+    assert_eq!(first_event["event_type"], "github_sync.state_changed");
+    assert_eq!(first_event["data"]["transition"], "pushed");
+    assert_eq!(first_event["data"]["binding_id"], "bind-ox90");
+    assert_eq!(first_event["data"]["path"], "/org/ox90");
+    assert!(first_event["data"]["outbox_row_id"].is_null());
+    assert_eq!(first_event["data"]["reason"], "operator_force");
+    assert_eq!(first_event["data"]["old_oid"], c1.id.to_string());
+    assert_eq!(first_event["data"]["new_oid"], c2.id.to_string());
+
+    // AC-3: Retrying emission for the same committed force transition reuses OX-60 event_id.
+    let committed_cursor = cursor_storage
+        .get_cursor("bind-ox90")
+        .await
+        .unwrap()
+        .expect("cursor after force");
+    let retry_disp = emit_committed_operator_force_event(
+        &emitter,
+        &committed_cursor,
+        Some(&c1.id.to_string()),
+        &c2.id.to_string(),
+        CommittedOperatorPushTransition {
+            generation: committed_cursor.generation,
+        },
+    );
+    assert_eq!(
+        retry_disp,
+        Some(AdmissionDisposition::Accepted {
+            accepted_targets: 1,
+            dropped_targets: 0,
+        })
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while delivered.lock().unwrap().len() < 2 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let retry_event = {
+        let guard = delivered.lock().unwrap();
+        serde_json::from_slice::<serde_json::Value>(&guard[1].1).expect("valid JSON")
+    };
+    assert_eq!(retry_event["event_id"], expected_event_id);
+
+    emitter.shutdown().await;
+    drop(worker);
+    drop(worker_after);
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}
+
+/// `OX-90` VER-2 (AC-2):
+/// - After real wiring, every `OX-114` ineligible vector (403 missing force
+///   scope, 409 stale expected tips, remote `ng` failure, non-zero exit failure,
+///   409 stale generation CAS conflict, and successful 200 `cursor-reset`) skips
+///   the emitter completely (zero deliveries AND zero drop count increments).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn operator_sync_event_ineligible_outcomes_after_wiring() {
+    use git_internal::{
+        hash::HashKind,
+        internal::object::{
+            blob::Blob,
+            commit::Commit,
+            tree::{Tree, TreeItem, TreeItemMode},
+        },
+    };
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig, GithubSyncOperatorToken},
+        github_sync::{
+            GithubSyncCursorStorage, GithubSyncWorker, OperatorExpectedTipsRequest,
+            StorageEventEmitter, TracingOperatorAuditSink, WorkerAttemptOutcome,
+            b3_it::{
+                BindingIdentitySnapshot, GithubSyncOutboxStorage, OutboxEventKind,
+                OutboxRowCandidate, StorageConnector,
+            },
+            execute_operator_cursor_reset, execute_operator_force,
+        },
+    };
+    use sea_orm::TransactionTrait;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let zero_oid = "0".repeat(40);
+    let current_tip = Arc::new(Mutex::new(zero_oid.clone()));
+    let received_sessions = Arc::new(Mutex::new(Vec::new()));
+    let scripted = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox90-ineligible.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&received_sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::clone(&scripted),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let binding = GithubSyncBinding {
+        id: "bind-ox90-in".to_owned(),
+        path: "/org/ox90-in".to_owned(),
+        remote: "acme/ox90-ineligible".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding.clone()],
+        operator_tokens: vec![
+            GithubSyncOperatorToken {
+                name: "ops-ox90-force".to_owned(),
+                token: "ox90-in-force-secret".to_owned(),
+                bindings: vec!["bind-ox90-in".to_owned()],
+                actions: vec!["status".to_owned(), "force".to_owned()],
+            },
+            GithubSyncOperatorToken {
+                name: "ops-ox90-reset".to_owned(),
+                token: "ox90-in-reset-secret".to_owned(),
+                bindings: vec!["bind-ox90-in".to_owned()],
+                actions: vec!["status".to_owned(), "cursor_reset".to_owned()],
+            },
+        ],
+        ..GithubSyncConfig::default()
+    };
+    let (mut storage, cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+
+    let b1 = Blob::from_content_with_kind(HashKind::Sha1, "ox90-in-c1\n").unwrap();
+    let t1 = Tree::from_tree_items(vec![TreeItem::new(
+        TreeItemMode::Blob,
+        b1.id,
+        "a.txt".into(),
+    )])
+    .unwrap();
+    let c1 = Commit::from_tree_id_with_kind(HashKind::Sha1, t1.id, vec![], "ox90-in c1").unwrap();
+
+    let b2 = Blob::from_content_with_kind(HashKind::Sha1, "ox90-in-c2\n").unwrap();
+    let t2 = Tree::from_tree_items(vec![TreeItem::new(
+        TreeItemMode::Blob,
+        b2.id,
+        "b.txt".into(),
+    )])
+    .unwrap();
+    let c2 =
+        Commit::from_tree_id_with_kind(HashKind::Sha1, t2.id, vec![c1.id], "ox90-in c2").unwrap();
+
+    for b in [&b1, &b2] {
+        storage
+            .git_service
+            .save_object_from_raw(bytes::Bytes::from(b.data.clone()))
+            .await
+            .unwrap();
+    }
+    for (t, c) in [(&t1, &c1), (&t2, &c2)] {
+        storage
+            .mono_storage()
+            .save_mega_trees(vec![t.clone()], c.id, None)
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_commits(vec![c.clone()], None)
+            .await
+            .unwrap();
+    }
+
+    // Seed cursor at c1, then park with third_oid.
+    let identity = BindingIdentitySnapshot::capture(&sync_cfg, &binding);
+    let row1 = OutboxRowCandidate::new(
+        identity,
+        zero_oid.clone(),
+        c1.id.to_string(),
+        OutboxEventKind::Upsert,
+    )
+    .validate(HashKind::Sha1)
+    .unwrap();
+    {
+        let mono = storage.mono_storage();
+        let txn = mono.get_connection().begin().await.unwrap();
+        GithubSyncOutboxStorage::insert_in_txn(&txn, 9020, &row1)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+    }
+    let worker = GithubSyncWorker::new(storage.clone(), Arc::clone(&cache), sync_cfg.clone());
+    assert!(matches!(
+        worker
+            .process_next_for_binding("bind-ox90-in")
+            .await
+            .unwrap(),
+        WorkerAttemptOutcome::Pushed { .. }
+    ));
+
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+    let cur = cursor_storage
+        .get_cursor("bind-ox90-in")
+        .await
+        .unwrap()
+        .expect("cursor");
+    let parked = cursor_storage
+        .park_binding("bind-ox90-in", cur.generation, "remote_diverged")
+        .await
+        .expect("parked");
+    let third_oid = "6".repeat(40);
+    *current_tip.lock().unwrap() = third_oid.clone();
+    let now = chrono::Utc::now().naive_utc();
+    storage
+        .mono_storage()
+        .save_refs(
+            mega2_core::mega_refs::Model {
+                id: 90020,
+                path: "/org/ox90-in".to_owned(),
+                ref_name: "refs/heads/main".to_owned(),
+                ref_commit_hash: c2.id.to_string(),
+                ref_tree_hash: t2.id.to_string(),
+                created_at: now,
+                updated_at: now,
+                is_cl: false,
+            },
+            None,
+        )
+        .await
+        .expect("seed local main c2");
+
+    // Use a disabled probe emitter: ANY accidental call to `try_emit_github_sync`
+    // immediately bumps `drop_counts().disabled` above 0!
+    let probe_disabled = StorageEventEmitter::from_config_disabled(&storage.config());
+    storage.set_storage_event_emitter(probe_disabled.clone());
+
+    let mut force_headers = axum::http::HeaderMap::new();
+    force_headers.insert(
+        axum::http::header::AUTHORIZATION,
+        axum::http::HeaderValue::from_static("Bearer ox90-in-force-secret"),
+    );
+    let mut reset_headers = axum::http::HeaderMap::new();
+    reset_headers.insert(
+        axum::http::header::AUTHORIZATION,
+        axum::http::HeaderValue::from_static("Bearer ox90-in-reset-secret"),
+    );
+
+    // 1. Missing force scope -> 403 -> emitter NOT called.
+    let err_403 = execute_operator_force(
+        &storage,
+        Arc::clone(&cache),
+        &reset_headers,
+        "bind-ox90-in",
+        &OperatorExpectedTipsRequest {
+            expected_remote_tip: third_oid.clone(),
+            expected_local_oid: c2.id.to_string(),
+            expected_generation: Some(parked.generation),
+        },
+        &TracingOperatorAuditSink,
+    )
+    .await
+    .expect_err("cursor_reset token must get 403 on force");
+    assert_eq!(err_403.status(), axum::http::StatusCode::FORBIDDEN);
+    assert_eq!(probe_disabled.drop_counts().disabled, 0);
+
+    // 2. Stale expected tips -> 409 -> emitter NOT called.
+    let err_tips = execute_operator_force(
+        &storage,
+        Arc::clone(&cache),
+        &force_headers,
+        "bind-ox90-in",
+        &OperatorExpectedTipsRequest {
+            expected_remote_tip: "5".repeat(40),
+            expected_local_oid: c2.id.to_string(),
+            expected_generation: Some(parked.generation),
+        },
+        &TracingOperatorAuditSink,
+    )
+    .await
+    .expect_err("stale tips must get 409");
+    assert_eq!(err_tips.status(), axum::http::StatusCode::CONFLICT);
+    assert_eq!(probe_disabled.drop_counts().disabled, 0);
+
+    // 3. Stale generation -> 409 -> emitter NOT called.
+    let err_gen = execute_operator_force(
+        &storage,
+        Arc::clone(&cache),
+        &force_headers,
+        "bind-ox90-in",
+        &OperatorExpectedTipsRequest {
+            expected_remote_tip: third_oid.clone(),
+            expected_local_oid: c2.id.to_string(),
+            expected_generation: Some(parked.generation + 99),
+        },
+        &TracingOperatorAuditSink,
+    )
+    .await
+    .expect_err("stale generation must get 409");
+    assert_eq!(err_gen.status(), axum::http::StatusCode::CONFLICT);
+    assert_eq!(probe_disabled.drop_counts().disabled, 0);
+
+    // 4. Remote `ng` force failure -> 409, stays parked, emitter NOT called.
+    {
+        let mut ng = Vec::new();
+        ng.extend_from_slice(&pkt_line("unpack ok\n"));
+        ng.extend_from_slice(&pkt_line("ng refs/heads/main protected branch\n"));
+        ng.extend_from_slice(b"0000");
+        scripted.lock().unwrap().push_back((ng, 1_u32, false));
+    }
+    let err_ng = execute_operator_force(
+        &storage,
+        Arc::clone(&cache),
+        &force_headers,
+        "bind-ox90-in",
+        &OperatorExpectedTipsRequest {
+            expected_remote_tip: third_oid.clone(),
+            expected_local_oid: c2.id.to_string(),
+            expected_generation: Some(parked.generation),
+        },
+        &TracingOperatorAuditSink,
+    )
+    .await
+    .expect_err("remote ng must fail force");
+    assert_eq!(err_ng.status(), axum::http::StatusCode::CONFLICT);
+    assert_eq!(probe_disabled.drop_counts().disabled, 0);
+
+    // 5. Remote non-zero exit failure -> 500, stays parked, emitter NOT called.
+    {
+        let mut ok_nonzero = Vec::new();
+        ok_nonzero.extend_from_slice(&pkt_line("unpack ok\n"));
+        ok_nonzero.extend_from_slice(&pkt_line("ok refs/heads/main\n"));
+        ok_nonzero.extend_from_slice(b"0000");
+        scripted
+            .lock()
+            .unwrap()
+            .push_back((ok_nonzero, 2_u32, false));
+    }
+    let err_nonzero = execute_operator_force(
+        &storage,
+        Arc::clone(&cache),
+        &force_headers,
+        "bind-ox90-in",
+        &OperatorExpectedTipsRequest {
+            expected_remote_tip: third_oid.clone(),
+            expected_local_oid: c2.id.to_string(),
+            expected_generation: Some(parked.generation),
+        },
+        &TracingOperatorAuditSink,
+    )
+    .await
+    .expect_err("non-zero exit must fail force");
+    assert_eq!(
+        err_nonzero.status(),
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(probe_disabled.drop_counts().disabled, 0);
+
+    // 6. Successful `cursor-reset` (after aligning remote tip == local c2) -> 200,
+    // cursor returns to `idle`, emitter STILL NOT called!
+    *current_tip.lock().unwrap() = c2.id.to_string();
+    let (s_reset, dto_reset) = execute_operator_cursor_reset(
+        &storage,
+        &reset_headers,
+        "bind-ox90-in",
+        &OperatorExpectedTipsRequest {
+            expected_remote_tip: c2.id.to_string(),
+            expected_local_oid: c2.id.to_string(),
+            expected_generation: Some(parked.generation),
+        },
+        &TracingOperatorAuditSink,
+    )
+    .await
+    .expect("cursor-reset 200");
+    assert_eq!(s_reset, axum::http::StatusCode::OK);
+    assert_eq!(dto_reset.outcome, "cursor_reset");
+    assert_eq!(
+        probe_disabled.drop_counts().disabled,
+        0,
+        "cursor-reset and all rejected/failed force outcomes must skip OX-89 emitter"
+    );
+
+    drop(worker);
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}

@@ -35,8 +35,9 @@ use crate::{
             storage_event::EventType,
             storage_event_emitter::{
                 AdmissionDisposition, StorageEventEmitter, SyncTransitionSnapshot,
-                build_github_sync_aborted_payload, log_github_sync_event_diagnostic,
-                project_github_sync_event_diagnostic, project_safe_sync_event_fields,
+                build_github_sync_aborted_payload, build_github_sync_pushed_payload,
+                log_github_sync_event_diagnostic, project_github_sync_event_diagnostic,
+                project_safe_sync_event_fields,
             },
         },
         storage::{
@@ -1493,6 +1494,50 @@ pub fn classify_operator_force_or_reset_event_eligibility(
     }
 }
 
+/// Best-effort post-commit `pushed` event admission for an operator `force`
+/// push transition certified by `OX-114` [`CommittedOperatorPushTransition`]
+/// (`OX-90` AC-1..AC-3).
+///
+/// Sole owner of `pushed` events for operator `force` (ordinary worker never
+/// duplicates it). Reuses `OX-138` safe fields, `OX-88`/`OX-60` deterministic
+/// `event_id`, `OX-140` redacted diagnostic log, and `OX-89` bounded admission.
+/// Any drop disposition is observational only and never alters HTTP 200 or cursor.
+pub fn emit_committed_operator_force_event(
+    emitter: &StorageEventEmitter,
+    cursor: &github_sync_cursor::Model,
+    old_oid: Option<&str>,
+    new_oid: &str,
+    committed: CommittedOperatorPushTransition,
+) -> Option<AdmissionDisposition> {
+    let installation_id = emitter.installation_id().unwrap_or("");
+    let occurred_at = cursor.updated_at.timestamp().max(0) as u64;
+    let snapshot = SyncTransitionSnapshot {
+        binding_id: &cursor.binding_id,
+        path: Some(&cursor.path),
+        outbox_row_id: None,
+        reason: Some("operator_force"),
+        old_oid,
+        new_oid: Some(new_oid),
+        observed_remote_oid: None,
+    };
+    let fields = match project_safe_sync_event_fields(&snapshot) {
+        Ok(fields) => fields,
+        Err(_) => {
+            emitter.record_invalid_event(EventType::GithubSyncStateChanged);
+            return None;
+        }
+    };
+    let payload = build_github_sync_pushed_payload(
+        installation_id,
+        committed.generation,
+        occurred_at,
+        &fields,
+    );
+    let diag = project_github_sync_event_diagnostic(&payload);
+    log_github_sync_event_diagnostic(emitter.installation_id(), &diag);
+    Some(emitter.try_emit_github_sync(payload))
+}
+
 /// Fixed, redacted HTTP 200 response DTO for `POST .../force` (`OX-18`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct GithubSyncForceResponseDto {
@@ -1565,31 +1610,71 @@ where
     .map_err(|_| GithubSyncOperatorError::Internal)?;
     let audit_record = OperatorAuditRecord::new(&actor, key, OperatorAuditOutcomeCode::Forced);
 
+    let previous_last_pushed = persisted.last_pushed.clone();
     execute_audited_operator_write(audit_sink, &audit_record, || async {
         let local_oid_fallback = validated.expected_local_oid().to_owned();
         let exec_res = execute_force(validated)
             .await
             .map_err(|_| GithubSyncOperatorError::Internal)?;
         match exec_res.convergence {
-            ForceConvergenceOutcome::Converged { cursor } => Ok((
-                axum::http::StatusCode::OK,
-                GithubSyncForceResponseDto {
-                    binding_id: safe_audit_label(binding_id).to_owned(),
-                    state: GithubSyncBindingState::Idle,
-                    last_pushed: cursor.last_pushed.unwrap_or(local_oid_fallback),
+            ForceConvergenceOutcome::Converged { cursor } => {
+                let last_pushed = cursor
+                    .last_pushed
+                    .clone()
+                    .unwrap_or_else(|| local_oid_fallback.clone());
+                let route_outcome = OperatorForceOrResetOutcome::ForceCommitted {
+                    report: exec_res.report_outcome.clone(),
                     generation: cursor.generation,
-                    outcome: "forced".to_owned(),
-                },
-            )),
-            ForceConvergenceOutcome::CasConflict { .. } => Err(GithubSyncOperatorError::Conflict(
-                GithubSyncOperatorConflictKind::CursorCasConflict,
-            )),
-            ForceConvergenceOutcome::PreservedParked { failure_kind } => match failure_kind {
-                ForceReportFailureKind::RefNg => Err(GithubSyncOperatorError::Conflict(
-                    GithubSyncOperatorConflictKind::PreconditionMismatch,
-                )),
-                _ => Err(GithubSyncOperatorError::Internal),
-            },
+                };
+                if let Some(committed) =
+                    classify_operator_force_or_reset_event_eligibility(&route_outcome)
+                {
+                    let _disposition = emit_committed_operator_force_event(
+                        &storage.storage_event_emitter,
+                        &cursor,
+                        previous_last_pushed.as_deref(),
+                        &last_pushed,
+                        committed,
+                    );
+                }
+                Ok((
+                    axum::http::StatusCode::OK,
+                    GithubSyncForceResponseDto {
+                        binding_id: safe_audit_label(binding_id).to_owned(),
+                        state: GithubSyncBindingState::Idle,
+                        last_pushed,
+                        generation: cursor.generation,
+                        outcome: "forced".to_owned(),
+                    },
+                ))
+            }
+            ForceConvergenceOutcome::CasConflict { .. } => {
+                debug_assert!(
+                    classify_operator_force_or_reset_event_eligibility(
+                        &OperatorForceOrResetOutcome::StaleGenerationCasFailed
+                    )
+                    .is_none()
+                );
+                Err(GithubSyncOperatorError::Conflict(
+                    GithubSyncOperatorConflictKind::CursorCasConflict,
+                ))
+            }
+            ForceConvergenceOutcome::PreservedParked { failure_kind } => {
+                debug_assert!(
+                    classify_operator_force_or_reset_event_eligibility(
+                        &OperatorForceOrResetOutcome::ForceReportFailed(
+                            exec_res.report_outcome.clone()
+                        )
+                    )
+                    .is_none()
+                );
+                match failure_kind {
+                    ForceReportFailureKind::RefNg => Err(GithubSyncOperatorError::Conflict(
+                        GithubSyncOperatorConflictKind::PreconditionMismatch,
+                    )),
+                    _ => Err(GithubSyncOperatorError::Internal),
+                }
+            }
         }
     })
     .await

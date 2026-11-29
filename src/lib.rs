@@ -215,10 +215,14 @@ pub use common::errors::MegaError;
 pub mod github_sync {
     pub use crate::{
         api::router::github_sync::{
-            AbortCommitResult, CommittedAbortTransition, OperatorExpectedTipsRequest,
-            RevalidatedOperatorTips, TracingOperatorAuditSink, ValidatedExpectedTipsPreflight,
-            classify_operator_abort_event_eligibility, emit_committed_operator_abort_event,
-            execute_operator_abort, preflight_operator_expected_tips,
+            AbortCommitResult, CommittedAbortTransition, CommittedOperatorPushTransition,
+            OperatorExpectedTipsRequest, OperatorForceOrResetOutcome, RevalidatedOperatorTips,
+            TracingOperatorAuditSink, ValidatedExpectedTipsPreflight,
+            classify_operator_abort_event_eligibility,
+            classify_operator_force_or_reset_event_eligibility,
+            emit_committed_operator_abort_event, emit_committed_operator_force_event,
+            execute_operator_abort, execute_operator_cursor_reset, execute_operator_force,
+            execute_operator_force_with_hooks, preflight_operator_expected_tips,
             revalidate_operator_expected_tips, verify_preflight_generation_unchanged,
         },
         ceres::{
