@@ -49,7 +49,7 @@ use axum::{
     extract::{Path, Query, State},
     http::{
         HeaderMap, HeaderValue, Request, StatusCode,
-        header::{AUTHORIZATION, CONTENT_TYPE, WWW_AUTHENTICATE},
+        header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, WWW_AUTHENTICATE},
     },
     response::Response,
 };
@@ -185,6 +185,31 @@ async fn verify_review_lfs_upload_grant(
         )));
     }
     Ok(record)
+}
+
+/// Rejects any non-`identity` `Content-Encoding` header on review LFS object
+/// PUT requests with `415 Unsupported Media Type` before allocating buffers or
+/// reading body bytes (BRH-30). Git LFS `basic` transfers upload raw
+/// content-addressed `application/octet-stream` bytes (SHA-256 == `{oid}`).
+fn reject_non_identity_content_encoding(headers: &HeaderMap) -> Result<(), Box<Response<Body>>> {
+    for raw in headers.get_all(CONTENT_ENCODING) {
+        let Ok(value) = raw.to_str() else {
+            return Err(Box::new(lfs_error_response(
+                StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                "Content-Encoding is not supported for LFS object uploads".to_owned(),
+            )));
+        };
+        for coding in value.split(',') {
+            let trimmed = coding.trim();
+            if !trimmed.is_empty() && !trimmed.eq_ignore_ascii_case("identity") {
+                return Err(Box::new(lfs_error_response(
+                    StatusCode::UNSUPPORTED_MEDIA_TYPE,
+                    "Content-Encoding is not supported for LFS object uploads; send raw uncompressed bytes".to_owned(),
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 async fn issue_review_fallback_upload_grants(
@@ -765,6 +790,7 @@ pub async fn lfs_download_object(
         (status = 400, description = "Bad request", content_type = "application/vnd.git-lfs+json"),
         (status = 401, description = "Unauthorized (review mode requires a valid upload grant)", content_type = "application/vnd.git-lfs+json"),
         (status = 404, description = "Object not found", content_type = "application/vnd.git-lfs+json"),
+        (status = 415, description = "Unsupported Content-Encoding on review LFS object upload", content_type = "application/vnd.git-lfs+json"),
         (status = 500, description = "Internal server error")
     ),
     tag = LFS_TAG,
@@ -777,16 +803,21 @@ pub async fn lfs_upload_object(
 ) -> Result<Response<Body>, (StatusCode, String)> {
     // Under review morphology (push_policy != Trunk), both `/info/lfs/objects/{oid}`
     // and `/api/v1/lfs/objects/{oid}` require a valid `X-Mega-LFS-Upload-Grant`
-    // issued by `lfs_process_batch` (BRH-23/BRH-25), verified before reading any
-    // request body bytes or touching object storage, regardless of backend.
+    // issued by `lfs_process_batch` (BRH-23/BRH-25) and reject any non-`identity`
+    // `Content-Encoding` with 415 (BRH-30) before reading any request body bytes
+    // or touching object storage, regardless of backend.
     // Under trunk/storage-only morphology, the existing capability-URL model
     // remains unchanged (ADR-BRH-02).
     let is_review = state.storage.config().monorepo.push_policy != PushPolicy::Trunk;
     let _review_grant = if is_review {
-        match verify_review_lfs_upload_grant(&state, req.headers(), &oid).await {
-            Ok(record) => Some(record),
+        let grant = match verify_review_lfs_upload_grant(&state, req.headers(), &oid).await {
+            Ok(record) => record,
             Err(resp) => return Ok(*resp),
+        };
+        if let Err(resp) = reject_non_identity_content_encoding(req.headers()) {
+            return Ok(*resp);
         }
+        Some(grant)
     } else {
         None
     };
@@ -2978,6 +3009,296 @@ mod tests {
                 .await
                 .unwrap(),
             "trunk PUT without grant must persist object to local storage"
+        );
+    }
+
+    fn gzip_stored(data: &[u8]) -> Vec<u8> {
+        assert!(data.len() <= u16::MAX as usize);
+        let mut crc: u32 = 0xffff_ffff;
+        for &byte in data {
+            crc ^= u32::from(byte);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        crc = !crc;
+
+        let len = data.len() as u16;
+        let nlen = !len;
+        let mut out = Vec::with_capacity(10 + 5 + data.len() + 8);
+        // RFC 1952 gzip header
+        out.extend_from_slice(&[0x1f, 0x8b, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0xff]);
+        // RFC 1951 final uncompressed DEFLATE block (BFINAL=1, BTYPE=00)
+        out.push(0x01);
+        out.extend_from_slice(&len.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        out.extend_from_slice(data);
+        // RFC 1952 trailer: CRC32 + ISIZE
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out
+    }
+
+    async fn review_full_app(
+        obj_storage: Option<crate::jupiter::storage::object_storage::MegaObjectStorageWrapper>,
+    ) -> (tempfile::TempDir, MonoApiServiceState, axum::Router) {
+        use std::sync::Arc;
+
+        use tokio_util::sync::CancellationToken;
+
+        use crate::{
+            api::oauth::api_store::BrowserSessionStore,
+            ceres::api_service::cache::GitObjectCache,
+            config::{Config, OAuthConfig, PushPolicy, reload::ConfigHandle},
+            context::AppContext,
+            contract::{
+                policy::entitystore::SharedEntityStore, vault::integration::vault_core::VaultCore,
+            },
+            jupiter::{
+                service::{lfs_service::LfsService, storage_event_emitter::StorageEventEmitter},
+                storage::object_storage::mock_object_storage,
+                tests::test_storage_with_config,
+            },
+        };
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let mut config = Config::mock();
+        config.monorepo.push_policy = PushPolicy::Review;
+        config.git.anonymous_access = true;
+        config.oauth = Some(OAuthConfig {
+            website_api_base_url: "http://127.0.0.1:3000".to_owned(),
+            ..OAuthConfig::default()
+        });
+        let mut storage = test_storage_with_config(temp.path(), config.clone()).await;
+        storage.lfs_service = LfsService {
+            lfs_storage: storage.lfs_db_storage(),
+            obj_storage: obj_storage.unwrap_or_else(mock_object_storage),
+            storage_event_emitter: StorageEventEmitter::disabled(),
+        };
+
+        let redis_url = std::env::var("MEGA_REDIS__URL")
+            .unwrap_or_else(|_| "redis://127.0.0.1:16379".to_owned());
+        let connection = ::redis::aio::ConnectionManager::new_lazy_with_config(
+            ::redis::Client::open(redis_url).expect("open redis client"),
+            ::redis::aio::ConnectionManagerConfig::new(),
+        )
+        .expect("lazy connection manager");
+        let vault = VaultCore::config(storage.vault_storage(), temp.path().join("vault.key"))
+            .await
+            .expect("init test vault");
+        let entity_store = Arc::new(SharedEntityStore::new());
+        let config_arc = Arc::new(config.clone());
+        let config_handle = ConfigHandle::new(config);
+        let ctx = AppContext {
+            storage: storage.clone(),
+            vault,
+            config: config_arc,
+            config_handle,
+            connection: connection.clone(),
+            notification_shutdown: CancellationToken::new(),
+            service_shutdown: CancellationToken::new(),
+            entity_store: entity_store.clone(),
+        };
+        let router = crate::server::http_server::app(ctx, "127.0.0.1".to_owned(), 0)
+            .await
+            .expect("build full review http_server::app");
+
+        let state = MonoApiServiceState {
+            session_store: BrowserSessionStore::Anonymous,
+            git_object_cache: Arc::new(GitObjectCache {
+                connection,
+                prefix: std::env::var("MEGA_GIT_OBJECT_CACHE_PREFIX")
+                    .unwrap_or_else(|_| "git-object-rkyv:v1".to_owned()),
+            }),
+            listen_addr: "http://127.0.0.1:0".to_owned(),
+            entity_store,
+            storage,
+        };
+        (temp, state, router)
+    }
+
+    async fn issue_batch_grant_via_router(
+        router: &axum::Router,
+        auth_header: &HeaderValue,
+        payload: &[u8],
+    ) -> (String, String) {
+        use tower::ServiceExt;
+
+        let oid = hex::encode(Sha256::digest(payload));
+        let resp = router
+            .clone()
+            .oneshot(batch_request(
+                "upload",
+                &oid,
+                payload.len() as i64,
+                Some(auth_header),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let batch = read_batch_response(resp).await;
+        let grant = batch.objects[0].actions.as_ref().unwrap()[&Action::Upload]
+            .header
+            .get(LFS_UPLOAD_GRANT_HEADER)
+            .expect("review fallback batch via full app must issue upload grant")
+            .clone();
+        (oid, grant)
+    }
+
+    #[tokio::test]
+    async fn review_put_api_alias_encoded_is_415() {
+        use tower::ServiceExt;
+
+        let (_temp, state, router) = review_full_app(None).await;
+        let pat = "brh30-api-alias-415-pat";
+        insert_pat(&state, 801, "alice", pat).await;
+        let auth = bearer_headers(pat);
+        let payload = b"brh30 api alias gzip rejected payload".to_vec();
+        let (oid, grant) =
+            issue_batch_grant_via_router(&router, auth.get(AUTHORIZATION).unwrap(), &payload).await;
+        let compressed = gzip_stored(&payload);
+
+        let resp = router
+            .oneshot(
+                Request::put(format!("/api/v1/lfs/objects/{oid}"))
+                    .header(LFS_UPLOAD_GRANT_HEADER, grant)
+                    .header(CONTENT_ENCODING, "gzip")
+                    .body(Body::from(compressed))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert!(!resp.headers().contains_key(WWW_AUTHENTICATE));
+    }
+
+    #[tokio::test]
+    async fn review_put_info_alias_encoded_is_415() {
+        use tower::ServiceExt;
+
+        let (_temp, state, router) = review_full_app(None).await;
+        let pat = "brh30-info-alias-415-pat";
+        insert_pat(&state, 802, "bob", pat).await;
+        let auth = bearer_headers(pat);
+        let payload = b"brh30 info alias gzip rejected payload".to_vec();
+        let (oid, grant) =
+            issue_batch_grant_via_router(&router, auth.get(AUTHORIZATION).unwrap(), &payload).await;
+        let compressed = gzip_stored(&payload);
+
+        let resp = router
+            .oneshot(
+                Request::put(format!("/info/lfs/objects/{oid}"))
+                    .header(LFS_UPLOAD_GRANT_HEADER, grant)
+                    .header(CONTENT_ENCODING, "gzip")
+                    .body(Body::from(compressed))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert!(!resp.headers().contains_key(WWW_AUTHENTICATE));
+    }
+
+    #[tokio::test]
+    async fn review_non_put_decompression_preserved() {
+        use tower::ServiceExt;
+
+        let (_temp, state, router) = review_full_app(None).await;
+        let pat = "brh30-non-put-gzip-pat";
+        insert_pat(&state, 803, "carol", pat).await;
+        let auth = bearer_headers(pat);
+        let oid = "abababababababababababababababababababababababababababababababab";
+        let json_body = serde_json::json!({
+            "operation": "upload",
+            "transfers": ["basic"],
+            "objects": [{ "oid": oid, "size": 64 }],
+        })
+        .to_string();
+        let compressed = gzip_stored(json_body.as_bytes());
+
+        let resp = router
+            .oneshot(
+                Request::post("/api/v1/lfs/objects/batch")
+                    .header(CONTENT_TYPE, LFS_CONTENT_TYPE)
+                    .header(CONTENT_ENCODING, "gzip")
+                    .header(AUTHORIZATION, auth.get(AUTHORIZATION).unwrap().clone())
+                    .body(Body::from(compressed))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "non-PUT review route POST /api/v1/lfs/objects/batch must still decompress gzip bodies"
+        );
+        let batch = read_batch_response(resp).await;
+        assert_eq!(batch.objects.len(), 1);
+        assert!(
+            batch.objects[0].actions.as_ref().unwrap()[&Action::Upload]
+                .header
+                .contains_key(LFS_UPLOAD_GRANT_HEADER)
+        );
+    }
+
+    #[tokio::test]
+    async fn review_put_415_writes_nothing() {
+        use std::sync::atomic::Ordering;
+
+        use tower::ServiceExt;
+
+        let (counted_store, put_calls) = CountingObjectStorage::wrap(
+            crate::jupiter::storage::object_storage::mock_object_storage(),
+        );
+        let (_temp, state, router) = review_full_app(Some(counted_store)).await;
+        let pat = "brh30-415-writes-nothing-pat";
+        insert_pat(&state, 804, "dave", pat).await;
+        let auth = bearer_headers(pat);
+        let payload = b"brh30 415 writes nothing payload".to_vec();
+        let (oid, grant) =
+            issue_batch_grant_via_router(&router, auth.get(AUTHORIZATION).unwrap(), &payload).await;
+        let compressed = gzip_stored(&payload);
+
+        let r_api = router
+            .clone()
+            .oneshot(
+                Request::put(format!("/api/v1/lfs/objects/{oid}"))
+                    .header(LFS_UPLOAD_GRANT_HEADER, grant.clone())
+                    .header(CONTENT_ENCODING, "gzip")
+                    .body(Body::from(compressed.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_api.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        let r_info = router
+            .oneshot(
+                Request::put(format!("/info/lfs/objects/{oid}"))
+                    .header(LFS_UPLOAD_GRANT_HEADER, grant)
+                    .header(CONTENT_ENCODING, "gzip")
+                    .body(Body::from(compressed))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_info.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+        assert_eq!(
+            put_calls.load(Ordering::SeqCst),
+            0,
+            "415-rejected review PUTs must never invoke object storage put_stream"
+        );
+        assert!(
+            !state
+                .storage
+                .lfs_service
+                .obj_storage
+                .inner
+                .exists(&lfs_test_object_key(&oid))
+                .await
+                .unwrap()
         );
     }
 }

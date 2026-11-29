@@ -181,6 +181,17 @@ protocol message。两个变体原样映射为相应的 `ProtocolError` 变体�
 [history-projection 设计 §6.1「错误契约」](./refactoring/history-projection.md#61-url-与路由决策)；预检调用位置见
 [协议重构说明](./refactoring/protocol.md#视图协议错误契约与预检钩子hp-17)。
 
+## Review LFS 回落上传错误契约（BRH-25 / BRH-30）
+
+在 `push_policy=review` 形态下，mega2 承载的两个 LFS 对象上传别名（`PUT /info/lfs/objects/{oid}` 与 `PUT /api/v1/lfs/objects/{oid}`）按以下顺序返回 `application/vnd.git-lfs+json` 错误响应（不写入对象存储）：
+
+| HTTP 状态码 | 触发条件 | 说明 |
+|---|---|---|
+| `401 Unauthorized` | 缺少、无效、过期或 OID 不匹配的 `X-Mega-LFS-Upload-Grant` | 严格保留给上传授权校验失败（BRH-25）；在读取请求体前拒绝，与对象存储后端无关 |
+| `415 Unsupported Media Type` | 携带任一非 `identity`（去空白、ASCII 大小写不敏感）或非 UTF-8 `Content-Encoding` | review 分支对 `PUT /api/v1/lfs/objects/{oid}` 绕过 `RequestDecompressionLayer`，双别名在授权通过后、读体前统一拒绝压缩编码上传（不携带 `WWW-Authenticate`，客户端须按 Git LFS `basic` 传输规范发送原始未压缩字节，BRH-30） |
+
+`storage-only`（`push_policy=trunk`）形态不适用上述 review 限制。
+
 ## 响应安全
 
 - `ApiError` 只向客户端暴露 4xx 细节。

@@ -181,6 +181,17 @@ through the `GitError` channel, which would collapse the error type.
 [history-projection design §6.1 "Error contract"](./refactoring/history-projection.md#61-url-与路由决策); the precheck call sites are in
 [the protocol refactoring notes](./refactoring/protocol.md#视图协议错误契约与预检钩子hp-17).
 
+## Review LFS Fallback Upload Error Contract (BRH-25 / BRH-30)
+
+Under `push_policy=review`, both mega2-hosted LFS object upload aliases (`PUT /info/lfs/objects/{oid}` and `PUT /api/v1/lfs/objects/{oid}`) return `application/vnd.git-lfs+json` error responses in the following order (with zero object-storage writes):
+
+| HTTP Status | Condition | Notes |
+|---|---|---|
+| `401 Unauthorized` | Missing, invalid, expired, or OID-mismatched `X-Mega-LFS-Upload-Grant` | Strictly reserved for upload grant verification failures (BRH-25); rejected before reading the request body, independent of the object-storage backend |
+| `415 Unsupported Media Type` | Any non-`identity` (trimmed, ASCII case-insensitive) or non-UTF-8 `Content-Encoding` header | The review branch bypasses `RequestDecompressionLayer` for `PUT /api/v1/lfs/objects/{oid}`, and both aliases uniformly reject compressed uploads after grant verification and before reading the body (without `WWW-Authenticate`; clients must upload raw uncompressed bytes per the Git LFS `basic` transfer spec, BRH-30) |
+
+`storage-only` (`push_policy=trunk`) deployments are not affected by these review-only restrictions.
+
 ## Response Safety
 
 - `ApiError` only exposes 4xx details to clients.

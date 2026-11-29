@@ -1,4 +1,11 @@
-use std::{net::SocketAddr, str::FromStr, sync::Arc};
+use std::{
+    future::Future,
+    net::SocketAddr,
+    pin::Pin,
+    str::FromStr,
+    sync::Arc,
+    task::{Context, Poll},
+};
 
 use axum::{
     Router, ServiceExt,
@@ -14,8 +21,12 @@ use http::{HeaderName, HeaderValue, Method};
 use time::Duration;
 use tokio::{sync::watch, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
-use tower::{Layer, ServiceBuilder};
-use tower_http::{cors::CorsLayer, decompression::RequestDecompressionLayer, trace::TraceLayer};
+use tower::{Layer, Service, ServiceBuilder};
+use tower_http::{
+    cors::CorsLayer,
+    decompression::{RequestDecompression, RequestDecompressionLayer},
+    trace::TraceLayer,
+};
 use tower_sessions::{Expiry, MemoryStore, SessionManagerLayer};
 use url::form_urlencoded;
 use utoipa::OpenApi;
@@ -921,7 +932,7 @@ pub async fn app(ctx: AppContext, host: String, port: u16) -> Result<Router, Meg
             .route("/{*path}", protocol_route())
             .layer(ServiceBuilder::new().layer(session_layer).layer(cors))
             .layer(TraceLayer::new_for_http().make_span_with(trace_context::http_request_span))
-            .layer(RequestDecompressionLayer::new())
+            .layer(ReviewSelectiveDecompressionLayer)
             .layer(middleware::from_fn(trace_context::inject_trace_context))
             .with_state(api_state.clone())
             .split_for_parts()
@@ -964,6 +975,102 @@ pub async fn app(ctx: AppContext, host: String, port: u16) -> Result<Router, Meg
             storage,
             crate::contract::git_protocol::http::reject_disabled_traces,
         )))
+}
+
+/// Matches the exact review `/api/v1/lfs/objects/{oid}` single-segment PUT path
+/// that must bypass `RequestDecompressionLayer` (BRH-30) so both `/api/v1/lfs`
+/// and `/info/lfs` aliases see unmodified `Content-Encoding` and
+/// `Content-Length` headers and reject non-`identity` encodings with 415 before
+/// any decompression or body buffering.
+fn is_review_api_lfs_object_put(method: &Method, path: &str) -> bool {
+    if *method != Method::PUT {
+        return false;
+    }
+    let Some(oid) = path.strip_prefix("/api/v1/lfs/objects/") else {
+        return false;
+    };
+    !oid.is_empty() && !oid.contains('/')
+}
+
+/// Bridges `RequestDecompression`'s wrapped request body type back into
+/// `axum::body::Body` so the inner service only needs `Service<Request<Body>>`.
+#[derive(Clone)]
+struct IntoAxumBodyService<S>(S);
+
+impl<S, B> Service<Request<B>> for IntoAxumBodyService<S>
+where
+    S: Service<Request<Body>>,
+    B: axum::body::HttpBody<Data = bytes::Bytes> + Send + 'static,
+    B::Error: Into<axum::BoxError>,
+{
+    type Response = S::Response;
+    type Error = S::Error;
+    type Future = S::Future;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        self.0.poll_ready(cx)
+    }
+
+    fn call(&mut self, req: Request<B>) -> Self::Future {
+        self.0.call(req.map(Body::new))
+    }
+}
+
+/// Review-only selective decompression layer (BRH-30): bypasses
+/// `RequestDecompressionLayer` strictly for `PUT /api/v1/lfs/objects/{oid}` and
+/// delegates all other review routes (including `POST /api/v1/lfs/objects/batch`
+/// and `/api/v1/*`) to `RequestDecompressionLayer::new()` unchanged.
+#[derive(Clone, Copy, Debug, Default)]
+struct ReviewSelectiveDecompressionLayer;
+
+impl<S: Clone> Layer<S> for ReviewSelectiveDecompressionLayer {
+    type Service = ReviewSelectiveDecompressionService<S>;
+
+    fn layer(&self, inner: S) -> Self::Service {
+        let decompressed =
+            RequestDecompressionLayer::new().layer(IntoAxumBodyService(inner.clone()));
+        ReviewSelectiveDecompressionService {
+            bypass: inner,
+            decompressed,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct ReviewSelectiveDecompressionService<S> {
+    bypass: S,
+    decompressed: RequestDecompression<IntoAxumBodyService<S>>,
+}
+
+impl<S> Service<Request<Body>> for ReviewSelectiveDecompressionService<S>
+where
+    S: Service<Request<Body>, Response = Response<Body>> + Clone + Send + 'static,
+    S::Future: Send + 'static,
+    S::Error: Send + 'static,
+{
+    type Response = Response<Body>;
+    type Error = S::Error;
+    type Future = Pin<Box<dyn Future<Output = Result<Response<Body>, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        if self.bypass.poll_ready(cx)?.is_pending() {
+            return Poll::Pending;
+        }
+        <RequestDecompression<IntoAxumBodyService<S>> as Service<Request<Body>>>::poll_ready(
+            &mut self.decompressed,
+            cx,
+        )
+    }
+
+    fn call(&mut self, req: Request<Body>) -> Self::Future {
+        if is_review_api_lfs_object_put(req.method(), req.uri().path()) {
+            let fut = self.bypass.call(req);
+            Box::pin(fut)
+        } else {
+            let fut = self.decompressed.call(req);
+            Box::pin(async move { fut.await.map(|resp| resp.map(Body::new)) })
+        }
+    }
 }
 
 pub(crate) fn mount_views(config: &Config) -> bool {
