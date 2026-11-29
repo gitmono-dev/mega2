@@ -45,6 +45,17 @@ pub struct Model {
     pub state: String,
     #[sea_orm(column_type = "Text", nullable)]
     pub park_reason: Option<String>,
+    /// Creation-time canonical config identity digest (`OX-153`, `OX-71`).
+    #[sea_orm(column_type = "Text", nullable)]
+    pub config_identity: Option<String>,
+    /// Pending push target OID recorded prior to SSH send (`OX-153`, `OX-71`).
+    #[sea_orm(column_type = "Text", nullable)]
+    pub in_flight_new_oid: Option<String>,
+    /// Advertised remote tip captured prior to SSH send (`OX-153`, `OX-71`).
+    #[sea_orm(column_type = "Text", nullable)]
+    pub in_flight_remote_old: Option<String>,
+    /// Optional outbox `row_id` associated with the active in-flight intent (`OX-153`).
+    pub in_flight_outbox_row_id: Option<i64>,
     pub updated_at: DateTimeWithTimeZone,
 }
 

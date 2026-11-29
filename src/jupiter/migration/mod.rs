@@ -168,6 +168,7 @@ mod m20261129_000100_vault_create_once;
 mod m20261129_000200_github_sync_outbox;
 mod m20261129_000300_github_sync_outbox_fifo_lease;
 mod m20261129_000400_github_sync_cursor;
+mod m20261129_000500_github_sync_intent;
 pub(crate) mod qualified_native_runtime_upgrade;
 mod runner;
 pub mod traces_maintenance;
@@ -375,6 +376,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261129_000200_github_sync_outbox::Migration),
             Box::new(m20261129_000300_github_sync_outbox_fifo_lease::Migration),
             Box::new(m20261129_000400_github_sync_cursor::Migration),
+            Box::new(m20261129_000500_github_sync_intent::Migration),
         ]
     }
 }
@@ -1385,6 +1387,7 @@ mod tests {
             "m20261129_000200_github_sync_outbox",
             "m20261129_000300_github_sync_outbox_fifo_lease",
             "m20261129_000400_github_sync_cursor",
+            "m20261129_000500_github_sync_intent",
         ]
         .map(str::to_owned);
         assert_eq!(
@@ -2485,6 +2488,235 @@ mod tests {
             )
             .await,
             "github_sync_cursor base table must exist after forward-only retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn github_sync_intent_extension_replay_preserves_cursor() {
+        use crate::jupiter::tests::test_blank_db_connection;
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_blank_db_connection(temp.path()).await;
+
+        let all = Migrator::migrations();
+        let target_name = "m20261129_000500_github_sync_intent";
+        let target_idx = all
+            .iter()
+            .position(|m| m.name() == target_name)
+            .expect("github_sync_intent registered");
+        let prev_idx = all
+            .iter()
+            .position(|m| m.name() == "m20261129_000400_github_sync_cursor")
+            .expect("github_sync_cursor registered");
+        assert!(
+            target_idx > prev_idx,
+            "intent migration must follow base cursor migration"
+        );
+
+        // Apply migrations up to OX-70 (base cursor table), seed existing cursor row.
+        Migrator::up(&db, Some(target_idx as u32))
+            .await
+            .expect("apply migrations prior to intent extension");
+        let existing_oid = "a".repeat(40);
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO github_sync_cursor (binding_id, path, remote, last_pushed, generation) \
+             VALUES ($1, $2, $3, $4, 42)",
+            [
+                "bind-preserve".into(),
+                "/org/app".into(),
+                "git@github.com:org/app.git".into(),
+                existing_oid.clone().into(),
+            ],
+        ))
+        .await
+        .expect("seed base cursor row");
+
+        // First up adds nullable intent/config_identity columns and `github_sync_intent`.
+        apply_migrations(&db, false)
+            .await
+            .expect("first apply_migrations with intent extension");
+        let schema_first = snapshot_table_schema(&db, "github_sync_cursor").await;
+        for col in [
+            "config_identity",
+            "in_flight_new_oid",
+            "in_flight_remote_old",
+            "in_flight_outbox_row_id",
+        ] {
+            assert!(
+                schema_first
+                    .iter()
+                    .any(|(c, _, nullable)| c == col && nullable == "YES"),
+                "expected nullable column `{col}` in {schema_first:?}"
+            );
+        }
+
+        // Verify existing last_pushed and generation are untouched and new columns are NULL.
+        let check_row = |row: sea_orm::QueryResult| {
+            assert_eq!(
+                row.try_get::<Option<String>>("", "last_pushed").unwrap(),
+                Some(existing_oid.clone())
+            );
+            assert_eq!(row.try_get::<i64>("", "generation").unwrap(), 42);
+            assert_eq!(
+                row.try_get::<Option<String>>("", "config_identity")
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                row.try_get::<Option<String>>("", "in_flight_new_oid")
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                row.try_get::<Option<String>>("", "in_flight_remote_old")
+                    .unwrap(),
+                None
+            );
+        };
+
+        let row1 = db
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT last_pushed, generation, config_identity, in_flight_new_oid, in_flight_remote_old \
+                 FROM github_sync_cursor WHERE binding_id = 'bind-preserve'"
+                    .to_owned(),
+            ))
+            .await
+            .unwrap()
+            .expect("preserved cursor row");
+        check_row(row1);
+
+        // Replay is idempotent and preserves cursor state.
+        apply_migrations(&db, false)
+            .await
+            .expect("second apply_migrations");
+        super::m20261129_000500_github_sync_intent::Migration
+            .up(&SchemaManager::new(&db))
+            .await
+            .expect("direct up replay");
+        assert_eq!(
+            snapshot_table_schema(&db, "github_sync_cursor").await,
+            schema_first
+        );
+        let row2 = db
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT last_pushed, generation, config_identity, in_flight_new_oid, in_flight_remote_old \
+                 FROM github_sync_cursor WHERE binding_id = 'bind-preserve'"
+                    .to_owned(),
+            ))
+            .await
+            .unwrap()
+            .expect("preserved cursor row after replay");
+        check_row(row2);
+    }
+
+    #[tokio::test]
+    async fn github_sync_intent_extension_failed_up_retry() {
+        use crate::jupiter::tests::test_blank_db_connection;
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_blank_db_connection(temp.path()).await;
+
+        let all = Migrator::migrations();
+        let target_idx = all
+            .iter()
+            .position(|m| m.name() == "m20261129_000500_github_sync_intent")
+            .expect("github_sync_intent registered");
+        Migrator::up(&db, Some(target_idx as u32))
+            .await
+            .expect("apply migrations prior to intent extension");
+
+        let existing_oid = "b".repeat(40);
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO github_sync_cursor (binding_id, path, remote, last_pushed, generation) \
+             VALUES ($1, $2, $3, $4, 9)",
+            [
+                "bind-retry-intent".into(),
+                "/org/retry".into(),
+                "git@github.com:org/retry.git".into(),
+                existing_oid.clone().into(),
+            ],
+        ))
+        .await
+        .expect("seed cursor row before injected failure");
+        let pre_schema = snapshot_table_schema(&db, "github_sync_cursor").await;
+
+        // Inject colliding view occupying `github_sync_intent` so `up` fails cleanly.
+        db.execute_unprepared("CREATE VIEW github_sync_intent AS SELECT 1 AS dummy")
+            .await
+            .expect("inject colliding view");
+        assert!(
+            apply_migrations(&db, false).await.is_err(),
+            "colliding view must fail intent migration"
+        );
+        assert_eq!(
+            snapshot_table_schema(&db, "github_sync_cursor").await,
+            pre_schema,
+            "failed intent migration must not leave partial columns on cursor table"
+        );
+
+        // Existing cursor row preserved after failed up.
+        let preserved = db
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT last_pushed, generation FROM github_sync_cursor \
+                 WHERE binding_id = 'bind-retry-intent'"
+                    .to_owned(),
+            ))
+            .await
+            .unwrap()
+            .expect("cursor row preserved across failed up");
+        assert_eq!(
+            preserved
+                .try_get::<Option<String>>("", "last_pushed")
+                .unwrap(),
+            Some(existing_oid.clone())
+        );
+        assert_eq!(preserved.try_get::<i64>("", "generation").unwrap(), 9);
+
+        // Clear collision and retry forward-only upgrade.
+        db.execute_unprepared("DROP VIEW github_sync_intent")
+            .await
+            .expect("drop colliding view");
+        apply_migrations(&db, false)
+            .await
+            .expect("forward-only retry succeeds");
+
+        let after = db
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT last_pushed, generation, config_identity, in_flight_new_oid, in_flight_remote_old \
+                 FROM github_sync_cursor WHERE binding_id = 'bind-retry-intent'"
+                    .to_owned(),
+            ))
+            .await
+            .unwrap()
+            .expect("cursor row preserved after retry");
+        assert_eq!(
+            after.try_get::<Option<String>>("", "last_pushed").unwrap(),
+            Some(existing_oid)
+        );
+        assert_eq!(after.try_get::<i64>("", "generation").unwrap(), 9);
+        assert_eq!(
+            after
+                .try_get::<Option<String>>("", "config_identity")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            after
+                .try_get::<Option<String>>("", "in_flight_new_oid")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            after
+                .try_get::<Option<String>>("", "in_flight_remote_old")
+                .unwrap(),
+            None
         );
     }
 }
