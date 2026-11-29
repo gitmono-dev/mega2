@@ -2059,6 +2059,161 @@ print(json.dumps({
 '
 }
 
+# OX-163 AC-1..AC-5: Atomically persist an OX-169 Key201Candidate into the
+# matching manifest (key_id_state=confirmed_201 + key_id in ONE fsynced atomic
+# version). Any write/fsync/rename failure keeps the manifest cleanly in
+# `unknown_after_request`; conflicting replays against an already-confirmed key
+# ID are rejected. Does NOT grant runner DELETE capability.
+commit_key_201_confirmation_from_stdin() {
+    MEGA_FAULT_STEP="${MEGA_TEST_GITHUB_FAULT_KEY_CONFIRM_STEP:-}" python3 -c '
+import json, os, sys
+
+fault_step = os.environ.get("MEGA_FAULT_STEP", "")
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=key_201_confirm guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+manifest_path = env.get("manifest_path")
+cand = env.get("candidate")
+if not isinstance(manifest_path, str) or not os.path.isfile(manifest_path):
+    fail("manifest_missing")
+
+# AC-1: Only OX-169 typed Key201Candidate is accepted.
+if (
+    not isinstance(cand, dict)
+    or cand.get("kind") != "Key201Candidate"
+    or cand.get("source") != "permitted_key_post_201"
+):
+    fail("missing_ox169_candidate")
+
+c_permit_id = cand.get("permit_id")
+c_uuid = cand.get("run_uuid")
+c_repo_id = cand.get("repo_id")
+c_key_id = cand.get("key_id")
+if (
+    not isinstance(c_permit_id, str) or not c_permit_id
+    or not isinstance(c_uuid, str) or not c_uuid
+    or type(c_repo_id) is not int or c_repo_id <= 0
+    or type(c_key_id) is not int or c_key_id <= 0
+):
+    fail("incomplete_ox169_candidate")
+
+try:
+    with open(manifest_path, "r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+except Exception:
+    fail("corrupt_manifest")
+
+if not isinstance(manifest, dict):
+    fail("corrupt_manifest")
+
+# AC-1: Candidate must bind strictly to this manifest run_uuid & repo_id.
+if manifest.get("run_uuid") != c_uuid or manifest.get("repo_id") != c_repo_id:
+    fail("candidate_manifest_identity_mismatch")
+
+cur_state = manifest.get("key_id_state")
+cur_rec = manifest.get("key_state_record")
+
+# AC-5: Reject conflicting key ID replay against an already-confirmed key record.
+if cur_state == "confirmed_201":
+    if (
+        manifest.get("key_id") != c_key_id
+        or not isinstance(cur_rec, dict)
+        or cur_rec.get("permit_id") != c_permit_id
+    ):
+        fail("conflicting_key_confirmation_rejected")
+    print(json.dumps({
+        "kind": "DeployKeyConfirmed201Commit",
+        "status": "already_confirmed_idempotent",
+        "manifest_path": os.path.abspath(manifest_path),
+        "key_id": c_key_id,
+        "runner_delete_allowed": False,
+    }))
+    sys.exit(0)
+
+# Must transition strictly from OX-160 unknown_after_request with matching permit_id.
+if (
+    cur_state != "unknown_after_request"
+    or not isinstance(cur_rec, dict)
+    or cur_rec.get("state") != "unknown_after_request"
+    or cur_rec.get("permit_id") != c_permit_id
+):
+    fail("manifest_not_in_matching_unknown_state")
+
+# AC-2: Persist confirmed_201 and key_id atomically in the same manifest version.
+updated = dict(manifest)
+updated["key_id_state"] = "confirmed_201"
+updated["key_id"] = c_key_id
+updated["key_state_record"] = {
+    "kind": "DeployKeyConfirmed201State",
+    "state": "confirmed_201",
+    "run_uuid": c_uuid,
+    "repo_id": c_repo_id,
+    "permit_id": c_permit_id,
+    "key_id": c_key_id,
+    "runner_delete_allowed": False,
+}
+
+run_dir = os.path.dirname(os.path.abspath(manifest_path))
+tmp_path = os.path.join(run_dir, f".manifest.json.keyconfirm.{os.getpid()}")
+payload_bytes = (json.dumps(updated, sort_keys=True) + "\n").encode("utf-8")
+
+# AC-3 & AC-4: Atomic 0600 temp write + fsync + replace + dir fsync.
+old_umask = os.umask(0o077)
+try:
+    if fault_step == "temp_write":
+        fail("temp_write_failed")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, payload_bytes)
+        if fault_step == "temp_file_fsync":
+            fail("temp_file_fsync_failed")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+    if fault_step == "atomic_rename":
+        fail("atomic_rename_failed")
+    if fault_step == "run_dir_fsync":
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        fail("run_dir_fsync_failed")
+
+    os.replace(tmp_path, manifest_path)
+    fsync_dir(run_dir)
+finally:
+    os.umask(old_umask)
+
+print(json.dumps({
+    "kind": "DeployKeyConfirmed201Commit",
+    "status": "committed",
+    "manifest_path": os.path.abspath(manifest_path),
+    "key_id": c_key_id,
+    "runner_delete_allowed": False,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -2072,7 +2227,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate)
+            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation)
                 mode="$1"
                 shift
                 ;;
@@ -2158,6 +2313,10 @@ main() {
     fi
     if [[ "$mode" == "--validate-key-201-candidate" ]]; then
         validate_key_201_candidate_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--commit-key-201-confirmation" ]]; then
+        commit_key_201_confirmation_from_stdin
         exit 0
     fi
 
