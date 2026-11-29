@@ -6684,7 +6684,7 @@ async fn sync_worker_push_event_commit_and_noop() {
     };
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while delivered.lock().unwrap().len() < 1 {
+    while delivered.lock().unwrap().is_empty() {
         assert!(
             tokio::time::Instant::now() < deadline,
             "timed out waiting for pushed event delivery"
@@ -7270,7 +7270,7 @@ async fn sync_worker_policy_abort_event_commit_and_noop() {
     assert_eq!(parked_cursor.state, "parked");
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while delivered.lock().unwrap().len() < 1 {
+    while delivered.lock().unwrap().is_empty() {
         assert!(tokio::time::Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -7752,7 +7752,7 @@ async fn operator_abort_event_commit_noop_and_drop() {
     assert_eq!(parked_cursor.park_reason.as_deref(), Some("operator_abort"));
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while delivered.lock().unwrap().len() < 1 {
+    while delivered.lock().unwrap().is_empty() {
         assert!(tokio::time::Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -8202,7 +8202,7 @@ async fn operator_force_event_commit_and_retry() {
     assert_eq!(dto.generation, parked.generation + 1);
 
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-    while delivered.lock().unwrap().len() < 1 {
+    while delivered.lock().unwrap().is_empty() {
         assert!(tokio::time::Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(10)).await;
     }

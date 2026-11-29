@@ -1623,7 +1623,7 @@ where
                     .clone()
                     .unwrap_or_else(|| local_oid_fallback.clone());
                 let route_outcome = OperatorForceOrResetOutcome::ForceCommitted {
-                    report: exec_res.report_outcome.clone(),
+                    report: exec_res.report_outcome,
                     generation: cursor.generation,
                 };
                 if let Some(committed) =
@@ -1662,9 +1662,7 @@ where
             ForceConvergenceOutcome::PreservedParked { failure_kind } => {
                 debug_assert!(
                     classify_operator_force_or_reset_event_eligibility(
-                        &OperatorForceOrResetOutcome::ForceReportFailed(
-                            exec_res.report_outcome.clone()
-                        )
+                        &OperatorForceOrResetOutcome::ForceReportFailed(exec_res.report_outcome)
                     )
                     .is_none()
                 );

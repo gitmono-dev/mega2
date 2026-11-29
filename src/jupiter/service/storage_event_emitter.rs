@@ -2691,11 +2691,8 @@ mod tests {
         .expect("safe fields");
 
         let committed_ts = 1_780_000_123_u64;
-        let cases: [(
-            GithubSyncStateTransition,
-            i64,
-            fn(&str, i64, u64, &SafeSyncEventFields) -> GithubSyncEventPayload,
-        ); 4] = [
+        type VariantBuilder = fn(&str, i64, u64, &SafeSyncEventFields) -> GithubSyncEventPayload;
+        let cases: [(GithubSyncStateTransition, i64, VariantBuilder); 4] = [
             (
                 GithubSyncStateTransition::Pushed,
                 11,
