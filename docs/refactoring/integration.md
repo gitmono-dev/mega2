@@ -801,3 +801,43 @@ PY
 | `OX-202-K3` | `DELETE` 或 `GET` 返回 `401` / `403`（权限失效或凭据错误） | **`blocked`（不声称已删、零重试、转 `OX-155`）** |
 | `OX-202-K4` | `DELETE` 发生网络超时/结果不明 | **`blocked`（零自动重发、转 `OX-155`）** |
 | `OX-202-K5` | `DELETE` 返回 `204` 但随后 repo `GET` 身份漂移或 `GET /keys/{key_id}` 返回 `200`/`500`（非 `404`） | **`blocked`（不声称 key 缺席、转 `OX-155`）** |
+
+
+### 受控排他命名窗口前提与操作员确认记录（`OX-211`）
+
+由于 GitHub REST 仓库删除接口仅支持按 `owner/name` 路径定址、无法按数字 `repo_id` 执行原子删除，在执行 `OX-216` 仓库 DELETE 前，具名 owner/admin 必须先建立并登记本 `run UUID` 仓名的**受控排他变更窗口（exclusive window）**。
+
+> **重要边界声明：** 排他窗口是降低同名重绑/转移风险的**操作性前提（operational precondition）**，绝不能将按路径返回的 `204 + 404` 当作数学意义上的“原数字 ID 原子删除证明”；删除后仍须由 `OX-217`/`OX-41` 经同一具名身份与 GraphQL `node(id:)` 复核。
+
+#### 1. 排他变更窗口六项前提与确认记录模板
+```json
+{
+  "kind": "ExclusiveRepoNameWindowRecord",
+  "run_uuid": "<same-run UUID>",
+  "namespace_kind": "personal | org",
+  "namespace_owner": "<canonical owner slug>",
+  "repo_name": "mega2-gs-live-<run_uuid>",
+  "operator_login": "<named operator from OX-203>",
+  "authority_evidence_ref": "<personal: null | org: OX-203 operator-authority-evidence.json ref>",
+  "window_started_at": "<UTC RFC 3339>",
+  "window_expires_at": "<UTC RFC 3339>",
+  "other_admins_or_collaborators_absent": true,
+  "other_automation_or_sessions_stopped": true,
+  "runner_quiesced_and_locks_released": true,
+  "org_equivalent_exclusive_admin_verified": "<personal: null | org: true>"
+}
+```
+1. 具名 owner/admin 登记本 UUID 仓名的 `window_started_at`/`window_expires_at`、`namespace_kind` 与受控 `namespace_owner`；`personal` 记录 owner 身份，`org` 还须引用 `OX-203` 的脱敏 `operator-authority-evidence.json`。
+2. 删除前核对私仓没有其它可改名或转移仓库的管理员或 `collaborator`。
+3. 具名 owner 确认窗口内没有其它操作该仓名的 `automation` 或并发登录会话。
+4. `runner` 在窗口内已停止全部远端写入并释放 DB 锁与文件锁。
+5. `org` namespace 若缺乏等效排他管理证据，禁止进入 `OX-216` 删除命令。
+6. 任一排他前提无法由具名操作员确认时，旧 run 必须保持 `blocked` 并交 `OX-155` 处置。
+
+#### 2. `OX-211` 四场景脱敏桌面演练表
+| 场景 | 脱敏窗口条件 | 判定结果 |
+| --- | --- | --- |
+| `OX-211-W1` | `personal` 具名 owner 本人、无其它管理员/collaborator、无并发 automation/会话、`runner` 已静止并释放锁、窗口未过期 | **PASS（允许进入 `OX-216`）** |
+| `OX-211-W2` | 仓库存在其它具有 admin/maintain 权限的管理员或 collaborator | **`blocked`（禁止进入 `OX-216`，转 `OX-155`）** |
+| `OX-211-W3` | 窗口内存在未停止的仓库管理 automation 或并发会话 | **`blocked`（禁止进入 `OX-216`，转 `OX-155`）** |
+| `OX-211-W4` | `org` namespace 缺失等效排他管理证据或未引用 `OX-203` 脱敏 authority evidence | **`blocked`（禁止进入 `OX-216`，转 `OX-155`）** |
