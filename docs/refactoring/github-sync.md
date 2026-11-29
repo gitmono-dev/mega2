@@ -1530,6 +1530,17 @@ GitHub 出站同步状态变更复用既有 `storage_events` version-1 envelope�
 
 **裁决结论（GO）：** 现有 `github_sync_cursor.generation` 已在每次状态 CAS 成功时持久递增，足以稳定唯一区分已提交转换，放行 `OX-103`。
 
+### 3. 命名空间作用域、无 intent（poll-only）身份与数量边界（`OX-103`，决策：**GO**）
+
+在 `OX-84` 基础上补齐确定性 `event_id` 的完整四元组作用域与每轮数量契约：
+
+- **完整命名空间键：** `event_id = UUIDv5(NAMESPACE, "github_sync.state_changed:{installation_id}:{binding_id}:{generation}:{transition}")`；`installation` 或 `binding` 任一变化均产生不同 `event_id`，绝不跨安装实例或跨 binding 复用 ID。
+- **无 outbox/intent 的 poll-only 身份：** 无 outbox 行与无 `in_flight` intent 的 poll-only park（例如空仓或空闲 binding 经 Q4 轮询发现第三 OID 后提交 park CAS）依然通过该次已提交的 cursor `generation`（叠加 `installation`、`binding`、`transition = "parked"`）获得完全确定的稳定 `event_id`。
+- **单次转换数量边界：** 同一 binding 的同一次已提交转换至多发起一次通知尝试（best-effort `try_emit`）。
+- **B3 多 binding 无静默截断：** 单次 B3 推送影响多个 binding 时，各 binding 拥有独立的 `binding_id` 与独立 `generation`，各自生成独立 `event_id`，绝不按单轮固定件数静默截断（受限于下游 emitter 容量时仅走显式可观测的 `capacity` drop）。
+
+**裁决结论（GO）：** 四元组命名空间完整覆盖 poll-only 稳定身份且对 B3 多 binding 零静默截断，放行 `OX-85`。
+
 ## 模板漂移（GAP-07）
 
 **Closed 2026-09-20.** `docs/plan/plan-template.md` GC-12 / ER-01 /
