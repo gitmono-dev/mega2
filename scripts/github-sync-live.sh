@@ -843,6 +843,92 @@ print(json.dumps({
     fi
 }
 
+# OX-38 AC-1..AC-3: Official GitHub SSH target & host key pin guard.
+# Pins ssh_host=ssh.github.com:443, ssh_user=git (never default port 22), and
+# GitHub's official Ed25519 OpenSSH public key verified against the official
+# SHA-256 fingerprint SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU.
+# Rejects empty pins, known_hosts lines, and TOFU/keyscan trust. Zero network I/O.
+guard_official_ssh_host_pin_from_stdin() {
+    python3 -c '
+import base64, hashlib, json, struct, sys
+
+OFFICIAL_HOST = "ssh.github.com:443"
+OFFICIAL_USER = "git"
+OFFICIAL_FP = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU"
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=ssh_host_pin guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+# AC-3: Reject TOFU / keyscan / known_hosts sources outright.
+source = env.get("source", "official_pinned")
+if source != "official_pinned":
+    fail("tofu_or_untrusted_source_rejected")
+
+# AC-1: Must strictly target ssh.github.com:443 with ssh_user=git (never port 22).
+ssh_host = env.get("ssh_host")
+if ssh_host != OFFICIAL_HOST:
+    fail("non_official_ssh_host_or_port")
+
+ssh_user = env.get("ssh_user")
+if ssh_user != OFFICIAL_USER:
+    fail("non_official_ssh_user")
+
+# AC-2 & AC-3: Non-empty bare OpenSSH Ed25519 public key (never known_hosts line).
+host_key = env.get("ssh_host_key")
+if not isinstance(host_key, str) or not host_key.strip():
+    fail("empty_host_key_pin")
+
+if "\n" in host_key or "\r" in host_key:
+    fail("known_hosts_line_rejected")
+
+tokens = host_key.strip().split()
+if len(tokens) < 2:
+    fail("invalid_openssh_ed25519_key")
+
+# Reject known_hosts prefixes (hostname, [host]:port, |1|hashed, @cert-authority, etc.)
+if tokens[0] != "ssh-ed25519":
+    fail("known_hosts_line_rejected")
+
+key_b64 = tokens[1]
+try:
+    raw = base64.b64decode(key_b64.encode("ascii"), validate=True)
+except Exception:
+    fail("invalid_openssh_ed25519_key")
+
+# Validate OpenSSH wire prefix "ssh-ed25519".
+if len(raw) < 4:
+    fail("invalid_openssh_ed25519_key")
+alg_len = struct.unpack(">I", raw[:4])[0]
+if len(raw) < 4 + alg_len or raw[4:4 + alg_len] != b"ssh-ed25519":
+    fail("invalid_openssh_ed25519_key")
+
+fp = "SHA256:" + base64.b64encode(hashlib.sha256(raw).digest()).decode("ascii").rstrip("=")
+if fp != OFFICIAL_FP:
+    fail("host_key_fingerprint_mismatch")
+
+print(json.dumps({
+    "kind": "OfficialGithubSshHostPin",
+    "ssh_host": OFFICIAL_HOST,
+    "host": "ssh.github.com",
+    "port": 443,
+    "ssh_user": OFFICIAL_USER,
+    "ssh_host_key": f"ssh-ed25519 {key_b64}",
+    "fingerprint_sha256": fp,
+    "tofu_allowed": False,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -855,7 +941,7 @@ main() {
     local mode="--live"
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter)
+            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin)
                 mode="$1"
                 shift
                 ;;
@@ -870,7 +956,7 @@ main() {
         esac
     done
 
-    # Pure offline guard modes (OX-42, OX-225, OX-141, OX-98) require no network and validate stdin directly.
+    # Pure offline guard modes (OX-42, OX-225, OX-141, OX-98, OX-38) require no network and validate stdin directly.
     if [[ "$mode" == "--guard-repo-identity-core" ]]; then
         guard_repo_identity_core_from_stdin
         exit 0
@@ -885,6 +971,10 @@ main() {
     fi
     if [[ "$mode" == "--guard-manual-cleanup-target" ]]; then
         guard_manual_cleanup_target_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--guard-official-host-pin" ]]; then
+        guard_official_ssh_host_pin_from_stdin
         exit 0
     fi
 

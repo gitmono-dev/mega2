@@ -13910,3 +13910,150 @@ async fn live_deploy_key_matches_held_key() {
     mega2_core::github_sync::clear_held();
     server.abort();
 }
+
+/// `OX-38` VER-1 (AC-1..AC-3):
+/// - Pins `ssh_host=ssh.github.com:443` and `ssh_user=git` (never default port 22).
+/// - Validates GitHub's official Ed25519 OpenSSH public key against the official
+///   SHA-256 fingerprint `SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU`
+///   and verifies `russh::keys::PublicKey::from_openssh` parses it cleanly.
+/// - Rejects empty pins, `known_hosts` lines, wrong ports/users/fingerprints,
+///   and `ssh-keyscan`/TOFU trust sources; confirms runner never invokes `ssh-keyscan`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_official_host_pin() {
+    use std::io::Write;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let script_src = std::fs::read_to_string(&script).expect("read script");
+    assert!(
+        !script_src.contains("ssh-keyscan")
+            && !script_src.contains("StrictHostKeyChecking=no")
+            && !script_src.contains("accept-new"),
+        "runner must never use ssh-keyscan or TOFU host key trust"
+    );
+
+    let run_pin = |input: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg("--guard-official-host-pin")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn pin guard");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait pin guard");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let official_key =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+    let official_fp = "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU";
+
+    // AC-1 & AC-2: Official ssh.github.com:443 + git + official Ed25519 key succeeds.
+    let (ok, stdout, stderr) = run_pin(serde_json::json!({
+        "ssh_host": "ssh.github.com:443",
+        "ssh_user": "git",
+        "ssh_host_key": official_key,
+        "source": "official_pinned",
+    }));
+    assert!(ok, "stderr={stderr}");
+    let pin: serde_json::Value = serde_json::from_str(&stdout).expect("pin json");
+    assert_eq!(pin["kind"], "OfficialGithubSshHostPin");
+    assert_eq!(pin["ssh_host"], "ssh.github.com:443");
+    assert_eq!(pin["port"], 443);
+    assert_eq!(pin["ssh_user"], "git");
+    assert_eq!(pin["fingerprint_sha256"], official_fp);
+    assert_eq!(pin["tofu_allowed"], false);
+
+    // Verify product SSH parser accepts the pinned OpenSSH key as Ed25519.
+    let parsed_pk =
+        PublicKey::from_openssh(pin["ssh_host_key"].as_str().unwrap()).expect("valid openssh key");
+    assert_eq!(parsed_pk.algorithm(), Algorithm::Ed25519);
+
+    // Generate a random non-official Ed25519 key to verify fingerprint mismatch rejection.
+    let bogus_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
+        .unwrap()
+        .public_key()
+        .to_openssh()
+        .unwrap();
+
+    // AC-1..AC-3 negative cases: port 22, bare host, empty pin, known_hosts line, ssh-keyscan TOFU, wrong fingerprint.
+    let rejections = [
+        (
+            "non_official_ssh_host_or_port",
+            serde_json::json!({
+                "ssh_host": "github.com",
+                "ssh_user": "git",
+                "ssh_host_key": official_key,
+            }),
+        ),
+        (
+            "non_official_ssh_host_or_port",
+            serde_json::json!({
+                "ssh_host": "ssh.github.com:22",
+                "ssh_user": "git",
+                "ssh_host_key": official_key,
+            }),
+        ),
+        (
+            "non_official_ssh_user",
+            serde_json::json!({
+                "ssh_host": "ssh.github.com:443",
+                "ssh_user": "root",
+                "ssh_host_key": official_key,
+            }),
+        ),
+        (
+            "empty_host_key_pin",
+            serde_json::json!({
+                "ssh_host": "ssh.github.com:443",
+                "ssh_user": "git",
+                "ssh_host_key": "   ",
+            }),
+        ),
+        (
+            "known_hosts_line_rejected",
+            serde_json::json!({
+                "ssh_host": "ssh.github.com:443",
+                "ssh_user": "git",
+                "ssh_host_key": format!("[ssh.github.com]:443 {official_key}"),
+            }),
+        ),
+        (
+            "tofu_or_untrusted_source_rejected",
+            serde_json::json!({
+                "ssh_host": "ssh.github.com:443",
+                "ssh_user": "git",
+                "ssh_host_key": official_key,
+                "source": "ssh-keyscan",
+            }),
+        ),
+        (
+            "host_key_fingerprint_mismatch",
+            serde_json::json!({
+                "ssh_host": "ssh.github.com:443",
+                "ssh_user": "git",
+                "ssh_host_key": bogus_key,
+            }),
+        ),
+    ];
+
+    for (expected_reason, input) in rejections {
+        let (ok, stdout, stderr) = run_pin(input);
+        assert!(!ok, "case {expected_reason} must fail");
+        assert_eq!(stdout.trim(), "null");
+        assert!(
+            stderr.contains(&format!("guard_reason={expected_reason}")),
+            "expected {expected_reason} in stderr: {stderr}"
+        );
+    }
+}
