@@ -16,9 +16,15 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use crate::{
     api::MonoApiServiceState,
     callisto::github_sync_cursor,
-    ceres::github_sync::{
-        send_pack::{self, ZERO_OID},
-        ssh,
+    ceres::{
+        api_service::cache::GitObjectCache,
+        github_sync::{
+            send_pack::{self, ForceReportFailureKind, ZERO_OID},
+            ssh,
+            worker::{
+                ForceConvergenceOutcome, ForceExecutionResult, GithubSyncWorker, ValidatedForce,
+            },
+        },
     },
     common::errors::{
         GithubSyncOperatorConflictKind, GithubSyncOperatorError, GithubSyncOperatorErrorDto,
@@ -1223,12 +1229,189 @@ pub async fn post_binding_cursor_reset(
     Ok((status, Json(dto)))
 }
 
-/// Mount `[github_sync]` operator HTTP routes under `/api/v1` (`OX-15`, `OX-16`, `OX-17`).
+/// Fixed, redacted HTTP 200 response DTO for `POST .../force` (`OX-18`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct GithubSyncForceResponseDto {
+    pub binding_id: String,
+    pub state: GithubSyncBindingState,
+    pub last_pushed: String,
+    pub generation: i64,
+    pub outcome: String,
+}
+
+/// Orchestrate operator `force` across `OX-37` (`force` scope), `OX-45`
+/// preflight, `OX-78` live two-tip revalidation, `OX-79` third-OID
+/// [`ValidatedForce`] gate, `OX-46` fail-closed named audit, and `OX-79` force
+/// execution (`OX-18` AC-1..AC-3).
+pub async fn execute_operator_force_with_hooks<FR, FutR, FE, FutE>(
+    storage: &Storage,
+    headers: &HeaderMap,
+    binding_id: &str,
+    req: &OperatorExpectedTipsRequest,
+    revalidate: FR,
+    execute_force: FE,
+    audit_sink: &dyn OperatorAuditSink,
+) -> Result<(axum::http::StatusCode, GithubSyncForceResponseDto), GithubSyncOperatorError>
+where
+    FR: FnOnce(ValidatedExpectedTipsPreflight) -> FutR,
+    FutR: std::future::Future<Output = Result<RevalidatedOperatorTips, GithubSyncOperatorError>>,
+    FE: FnOnce(ValidatedForce) -> FutE,
+    FutE: std::future::Future<Output = Result<ForceExecutionResult, crate::MegaError>>,
+{
+    let config = storage.config();
+    // AC-1: only a named token with explicit `force` scope on this binding passes;
+    // `cursor_reset` scope does NOT grant `force`.
+    let actor = authorize_operator_request(
+        &config.github_sync,
+        headers,
+        binding_id,
+        GithubSyncOperatorAction::Force,
+    )?;
+
+    // AC-2: OX-45 preflight (shape, parked, generation) + OX-78 live two-tip revalidation.
+    let preflight = preflight_operator_expected_tips(storage, binding_id, req).await?;
+    let revalidated = revalidate(preflight).await?;
+
+    // Verify binding is still parked at the same generation and read persisted `last_pushed`
+    // to enforce third-OID `ValidatedForce` construction (rejects `remote == local` and
+    // `remote == last_pushed` with 409 without auditing or calling OX-79).
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+    let persisted = cursor_storage
+        .verify_parked_generation(revalidated.binding_id(), revalidated.observed_generation())
+        .await
+        .map_err(|err| match err {
+            CursorStorageError::PreconditionMismatch { .. } => {
+                GithubSyncOperatorError::Conflict(GithubSyncOperatorConflictKind::CursorCasConflict)
+            }
+            _ => GithubSyncOperatorError::Internal,
+        })?;
+    let validated =
+        ValidatedForce::from_revalidated(&revalidated, persisted.last_pushed.as_deref())?;
+
+    // AC-3: OX-46 fail-closed named audit BEFORE invoking OX-79 send primitive;
+    // audit failure returns 500 `audit_unavailable` and NEVER sends receive-pack.
+    let remote_prefix =
+        &validated.expected_remote_tip()[..12.min(validated.expected_remote_tip().len())];
+    let local_prefix =
+        &validated.expected_local_oid()[..12.min(validated.expected_local_oid().len())];
+    let key = OperatorAuditIdempotencyKey::parse(&format!(
+        "force:{binding_id}:gen-{}:{remote_prefix}:{local_prefix}",
+        validated.observed_generation()
+    ))
+    .map_err(|_| GithubSyncOperatorError::Internal)?;
+    let audit_record = OperatorAuditRecord::new(&actor, key, OperatorAuditOutcomeCode::Forced);
+
+    execute_audited_operator_write(audit_sink, &audit_record, || async {
+        let local_oid_fallback = validated.expected_local_oid().to_owned();
+        let exec_res = execute_force(validated)
+            .await
+            .map_err(|_| GithubSyncOperatorError::Internal)?;
+        match exec_res.convergence {
+            ForceConvergenceOutcome::Converged { cursor } => Ok((
+                axum::http::StatusCode::OK,
+                GithubSyncForceResponseDto {
+                    binding_id: safe_audit_label(binding_id).to_owned(),
+                    state: GithubSyncBindingState::Idle,
+                    last_pushed: cursor.last_pushed.unwrap_or(local_oid_fallback),
+                    generation: cursor.generation,
+                    outcome: "forced".to_owned(),
+                },
+            )),
+            ForceConvergenceOutcome::CasConflict { .. } => Err(GithubSyncOperatorError::Conflict(
+                GithubSyncOperatorConflictKind::CursorCasConflict,
+            )),
+            ForceConvergenceOutcome::PreservedParked { failure_kind } => match failure_kind {
+                ForceReportFailureKind::RefNg => Err(GithubSyncOperatorError::Conflict(
+                    GithubSyncOperatorConflictKind::PreconditionMismatch,
+                )),
+                _ => Err(GithubSyncOperatorError::Internal),
+            },
+        }
+    })
+    .await
+}
+
+/// Production orchestration wrapper for `POST .../force` invoking `OX-78` live
+/// revalidation and `OX-79` [`GithubSyncWorker::execute_force_push`] (`OX-18`).
+pub async fn execute_operator_force(
+    storage: &Storage,
+    git_object_cache: std::sync::Arc<GitObjectCache>,
+    headers: &HeaderMap,
+    binding_id: &str,
+    req: &OperatorExpectedTipsRequest,
+    audit_sink: &dyn OperatorAuditSink,
+) -> Result<(axum::http::StatusCode, GithubSyncForceResponseDto), GithubSyncOperatorError> {
+    let sync_cfg = storage.config().github_sync.clone();
+    let worker = GithubSyncWorker::new(storage.clone(), git_object_cache, sync_cfg);
+    execute_operator_force_with_hooks(
+        storage,
+        headers,
+        binding_id,
+        req,
+        |pre| revalidate_operator_expected_tips(storage, pre),
+        move |validated| async move { worker.execute_force_push(&validated).await },
+        audit_sink,
+    )
+    .await
+}
+
+/// Operator explicit history-rewriting `force` HTTP endpoint (`OX-18` AC-1..AC-3).
+#[utoipa::path(
+    post,
+    path = "/github-sync/bindings/{id}/force",
+    params(
+        ("id" = String, Path, description = "Configured github_sync binding ID")
+    ),
+    request_body = OperatorExpectedTipsRequest,
+    responses(
+        (status = 200, description = "Explicit force push succeeded (unpack ok + ok refs/heads/main + exit 0) and cursor converged to idle", body = GithubSyncForceResponseDto),
+        (status = 401, description = "Missing or unknown operator token", body = GithubSyncOperatorErrorDto),
+        (status = 403, description = "Operator token lacks binding or force scope (cursor_reset does not grant force)", body = GithubSyncOperatorErrorDto),
+        (status = 404, description = "Unknown binding ID", body = GithubSyncOperatorErrorDto),
+        (status = 409, description = "Precondition mismatch (not third OID / tip drift / remote ng), binding not parked, or cursor CAS conflict", body = GithubSyncOperatorErrorDto),
+        (status = 500, description = "Audit write failed (fail-closed) or remote/transport failure while preserving parked cursor", body = GithubSyncOperatorErrorDto),
+    ),
+    tag = crate::api::api_doc::GITHUB_SYNC_TAG
+)]
+pub async fn post_binding_force(
+    State(state): State<MonoApiServiceState>,
+    Path(binding_id): Path<String>,
+    headers: HeaderMap,
+    body: Result<Json<OperatorExpectedTipsRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<(axum::http::StatusCode, Json<GithubSyncForceResponseDto>), GithubSyncOperatorError> {
+    let Json(req) = match body {
+        Ok(json) => json,
+        Err(_) => {
+            authorize_operator_request(
+                &state.storage.config().github_sync,
+                &headers,
+                &binding_id,
+                GithubSyncOperatorAction::Force,
+            )?;
+            return Err(GithubSyncOperatorError::Conflict(
+                GithubSyncOperatorConflictKind::PreconditionMismatch,
+            ));
+        }
+    };
+    let (status, dto) = execute_operator_force(
+        &state.storage,
+        std::sync::Arc::clone(&state.git_object_cache),
+        &headers,
+        &binding_id,
+        &req,
+        &TracingOperatorAuditSink,
+    )
+    .await?;
+    Ok((status, Json(dto)))
+}
+
+/// Mount `[github_sync]` operator HTTP routes under `/api/v1` (`OX-15`, `OX-16`, `OX-17`, `OX-18`).
 pub fn routers() -> OpenApiRouter<MonoApiServiceState> {
     OpenApiRouter::new()
         .routes(routes!(get_binding_status))
         .routes(routes!(post_binding_abort))
         .routes(routes!(post_binding_cursor_reset))
+        .routes(routes!(post_binding_force))
 }
 
 #[cfg(test)]
@@ -3285,5 +3468,442 @@ mod tests {
         assert_eq!(cur_final.in_flight_new_oid, None);
         assert_eq!(cur_final.in_flight_remote_old, None);
         assert_eq!(cur_final.generation, 4);
+    }
+
+    /// `OX-18` VER-2 (AC-1..AC-3):
+    /// - OpenAPI documents `POST /api/v1/github-sync/bindings/{id}/force` with
+    ///   `OperatorExpectedTipsRequest`, `GithubSyncForceResponseDto`, and 200/401/403/404/409/500.
+    /// - `cursor_reset` scope does NOT grant `force` (403); missing/unknown token -> 401;
+    ///   unknown binding -> 404.
+    /// - Non-third-OID tips (`remote == local` or `remote == last_pushed`) -> 409 without
+    ///   auditing or calling `OX-79`.
+    /// - Audit sink failure -> 500 `audit_unavailable` without calling `OX-79`.
+    /// - `OX-79` `RefNg` -> 409 `precondition_mismatch`, `Timeout` -> 500 `internal_error`,
+    ///   `CasConflict` -> 409 `cursor_cas_conflict`, `Converged` -> 200 with named `forced` audit.
+    #[tokio::test]
+    async fn force_openapi_and_error_projection() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use axum::{
+            body::Body,
+            http::{Request, header::CONTENT_TYPE},
+        };
+        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+        use tower::ServiceExt;
+        use utoipa::OpenApi;
+
+        use super::{
+            ForceConvergenceOutcome, ForceExecutionResult, ForceReportFailureKind,
+            GithubSyncBindingState, OperatorAuditRecord, OperatorAuditSink,
+            OperatorExpectedTipsRequest, RevalidatedOperatorTips,
+            execute_operator_force_with_hooks, routers,
+        };
+        use crate::{
+            api::api_doc::ApiDoc,
+            ceres::github_sync::send_pack::ForceReportOutcome,
+            common::errors::{GithubSyncOperatorConflictKind, GithubSyncOperatorError},
+            jupiter::storage::{
+                base_storage::StorageConnector,
+                github_sync_cursor::{GithubSyncCursorStorage, SyncIntentKey},
+            },
+        };
+
+        // 1. OpenAPI schema check for `POST /api/v1/github-sync/bindings/{id}/force`.
+        let doc = utoipa_axum::router::OpenApiRouter::with_openapi(ApiDoc::openapi())
+            .nest("/api/v1", routers())
+            .split_for_parts()
+            .1;
+        let openapi_json = serde_json::to_value(&doc).expect("serialize openapi");
+        let post_op = &openapi_json["paths"]["/api/v1/github-sync/bindings/{id}/force"]["post"];
+        assert!(
+            post_op.is_object(),
+            "POST /api/v1/github-sync/bindings/{{id}}/force must be in OpenAPI: {openapi_json}"
+        );
+        assert!(post_op["requestBody"].is_object());
+        for code in ["200", "401", "403", "404", "409", "500"] {
+            assert!(
+                post_op["responses"][code].is_object(),
+                "missing HTTP {code} response in force OpenAPI schema: {post_op}"
+            );
+        }
+        assert!(openapi_json["components"]["schemas"]["GithubSyncForceResponseDto"].is_object());
+
+        // 2. Auth / scope / unknown binding routing checks.
+        let dir = tempfile::tempdir().expect("temp dir");
+        let sync_cfg = GithubSyncConfig {
+            enabled: true,
+            bindings: vec![
+                GithubSyncBinding {
+                    id: "core".to_owned(),
+                    path: "/project/core".to_owned(),
+                    remote: "acme/core".to_owned(),
+                },
+                GithubSyncBinding {
+                    id: "web".to_owned(),
+                    path: "/project/web".to_owned(),
+                    remote: "acme/web".to_owned(),
+                },
+            ],
+            operator_tokens: vec![
+                GithubSyncOperatorToken {
+                    name: "ops-force-core".to_owned(),
+                    token: "ox18-secret-force-core".to_owned(),
+                    bindings: vec!["core".to_owned()],
+                    actions: vec!["force".to_owned()],
+                },
+                GithubSyncOperatorToken {
+                    name: "ops-reset-only".to_owned(),
+                    token: "ox18-secret-reset-only".to_owned(),
+                    bindings: vec!["*".to_owned()],
+                    actions: vec!["status".to_owned(), "cursor_reset".to_owned()],
+                },
+                GithubSyncOperatorToken {
+                    name: "ops-wildcard-force".to_owned(),
+                    token: "ox18-secret-wildcard-force".to_owned(),
+                    bindings: vec!["*".to_owned()],
+                    actions: vec!["force".to_owned()],
+                },
+            ],
+            ..GithubSyncConfig::default()
+        };
+
+        let state = build_test_api_state(dir.path(), sync_cfg).await;
+        let app = utoipa_axum::router::OpenApiRouter::new()
+            .nest("/api/v1", routers())
+            .with_state(state.clone())
+            .split_for_parts()
+            .0;
+
+        let oid_last = "1".repeat(40);
+        let oid_third = "2".repeat(40);
+        let oid_local = "3".repeat(40);
+        let req_bytes = serde_json::to_vec(&OperatorExpectedTipsRequest {
+            expected_remote_tip: oid_third.clone(),
+            expected_local_oid: oid_local.clone(),
+            expected_generation: Some(2),
+        })
+        .unwrap();
+
+        // 401 missing token.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/github-sync/bindings/core/force")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // AC-1: `cursor_reset` scope does NOT grant `force` -> 403.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/github-sync/bindings/core/force")
+                    .header(AUTHORIZATION, "Bearer ox18-secret-reset-only")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_bytes.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 403 wrong binding scope.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/github-sync/bindings/web/force")
+                    .header(AUTHORIZATION, "Bearer ox18-secret-force-core")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_bytes.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 404 unknown binding ID.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/github-sync/bindings/no-such/force")
+                    .header(AUTHORIZATION, "Bearer ox18-secret-wildcard-force")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_bytes))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // Seed parked cursor on `core` with `last_pushed = oid_last`, generation 2.
+        {
+            let mono = state.storage.mono_storage();
+            mono.base
+                .get_connection()
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Postgres,
+                    "INSERT INTO github_sync_cursor \
+                         (binding_id, path, remote, last_pushed, generation, state, park_reason) \
+                     VALUES ('core', '/project/core', 'acme/core', $1, 2, 'parked', 'remote_diverged')",
+                    [oid_last.clone().into()],
+                ))
+                .await
+                .unwrap();
+        }
+        let cursor_storage =
+            GithubSyncCursorStorage::new(state.storage.mono_storage().base.clone());
+
+        struct RecordingSink(Arc<Mutex<Vec<OperatorAuditRecord>>>);
+        impl OperatorAuditSink for RecordingSink {
+            fn record(&self, event: &OperatorAuditRecord) -> Result<(), GithubSyncOperatorError> {
+                self.0.lock().unwrap().push(event.clone());
+                Ok(())
+            }
+        }
+        struct FailingSink;
+        impl OperatorAuditSink for FailingSink {
+            fn record(&self, _event: &OperatorAuditRecord) -> Result<(), GithubSyncOperatorError> {
+                Err(GithubSyncOperatorError::AuditUnavailable)
+            }
+        }
+
+        let exec_calls = Arc::new(AtomicUsize::new(0));
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let rec_sink = RecordingSink(Arc::clone(&recorded));
+
+        // AC-2: `remote == local` (not third OID) -> 409 without auditing or calling OX-79!
+        let eq_req = OperatorExpectedTipsRequest {
+            expected_remote_tip: oid_local.clone(),
+            expected_local_oid: oid_local.clone(),
+            expected_generation: Some(2),
+        };
+        let calls_eq = Arc::clone(&exec_calls);
+        let err = execute_operator_force_with_hooks(
+            &state.storage,
+            &bearer_headers("ox18-secret-force-core"),
+            "core",
+            &eq_req,
+            |pre| {
+                let tip = oid_local.clone();
+                async move {
+                    Ok(RevalidatedOperatorTips {
+                        preflight: pre,
+                        fresh_remote_tip: tip.clone(),
+                        fresh_local_main_oid: tip,
+                    })
+                }
+            },
+            move |_| async move {
+                calls_eq.fetch_add(1, Ordering::SeqCst);
+                unreachable!("must not call OX-79 when remote == local")
+            },
+            &rec_sink,
+        )
+        .await
+        .expect_err("equal tips rejected");
+        assert_eq!(
+            err,
+            GithubSyncOperatorError::Conflict(GithubSyncOperatorConflictKind::PreconditionMismatch)
+        );
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+        assert!(recorded.lock().unwrap().is_empty());
+
+        // AC-2: `remote == last_pushed` (not third OID) -> 409 without auditing or calling OX-79!
+        let last_req = OperatorExpectedTipsRequest {
+            expected_remote_tip: oid_last.clone(),
+            expected_local_oid: oid_local.clone(),
+            expected_generation: Some(2),
+        };
+        let calls_last = Arc::clone(&exec_calls);
+        let err = execute_operator_force_with_hooks(
+            &state.storage,
+            &bearer_headers("ox18-secret-force-core"),
+            "core",
+            &last_req,
+            |pre| {
+                let r = oid_last.clone();
+                let l = oid_local.clone();
+                async move {
+                    Ok(RevalidatedOperatorTips {
+                        preflight: pre,
+                        fresh_remote_tip: r,
+                        fresh_local_main_oid: l,
+                    })
+                }
+            },
+            move |_| async move {
+                calls_last.fetch_add(1, Ordering::SeqCst);
+                unreachable!("must not call OX-79 when remote == last_pushed")
+            },
+            &rec_sink,
+        )
+        .await
+        .expect_err("remote == last_pushed rejected");
+        assert_eq!(
+            err,
+            GithubSyncOperatorError::Conflict(GithubSyncOperatorConflictKind::PreconditionMismatch)
+        );
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+
+        // AC-3: Audit failure fails closed (500 `audit_unavailable`) and NEVER calls OX-79!
+        let valid_req = OperatorExpectedTipsRequest {
+            expected_remote_tip: oid_third.clone(),
+            expected_local_oid: oid_local.clone(),
+            expected_generation: Some(2),
+        };
+        let calls_audit = Arc::clone(&exec_calls);
+        let err = execute_operator_force_with_hooks(
+            &state.storage,
+            &bearer_headers("ox18-secret-force-core"),
+            "core",
+            &valid_req,
+            |pre| {
+                let r = oid_third.clone();
+                let l = oid_local.clone();
+                async move {
+                    Ok(RevalidatedOperatorTips {
+                        preflight: pre,
+                        fresh_remote_tip: r,
+                        fresh_local_main_oid: l,
+                    })
+                }
+            },
+            move |_| async move {
+                calls_audit.fetch_add(1, Ordering::SeqCst);
+                unreachable!("must not call OX-79 when audit fails")
+            },
+            &FailingSink,
+        )
+        .await
+        .expect_err("audit failure must block send");
+        assert_eq!(err, GithubSyncOperatorError::AuditUnavailable);
+        assert_eq!(exec_calls.load(Ordering::SeqCst), 0);
+
+        // Error projection: `RefNg` -> 409, `Timeout` -> 500, `CasConflict` -> 409.
+        for (conv, expected_err) in [
+            (
+                ForceConvergenceOutcome::PreservedParked {
+                    failure_kind: ForceReportFailureKind::RefNg,
+                },
+                GithubSyncOperatorError::Conflict(
+                    GithubSyncOperatorConflictKind::PreconditionMismatch,
+                ),
+            ),
+            (
+                ForceConvergenceOutcome::PreservedParked {
+                    failure_kind: ForceReportFailureKind::Timeout,
+                },
+                GithubSyncOperatorError::Internal,
+            ),
+            (
+                ForceConvergenceOutcome::CasConflict {
+                    reason: "generation changed".to_owned(),
+                },
+                GithubSyncOperatorError::Conflict(
+                    GithubSyncOperatorConflictKind::CursorCasConflict,
+                ),
+            ),
+        ] {
+            let r_c = oid_third.clone();
+            let l_c = oid_local.clone();
+            let err = execute_operator_force_with_hooks(
+                &state.storage,
+                &bearer_headers("ox18-secret-force-core"),
+                "core",
+                &valid_req,
+                |pre| async move {
+                    Ok(RevalidatedOperatorTips {
+                        preflight: pre,
+                        fresh_remote_tip: r_c,
+                        fresh_local_main_oid: l_c,
+                    })
+                },
+                move |vf| async move {
+                    Ok(ForceExecutionResult {
+                        intent_key: vf.idempotency_key().clone(),
+                        intent_id: 1,
+                        report_outcome: ForceReportOutcome::Failure {
+                            kind: ForceReportFailureKind::RefNg,
+                        },
+                        convergence: conv,
+                    })
+                },
+                &rec_sink,
+            )
+            .await
+            .expect_err("non-converged outcome projects error");
+            assert_eq!(err, expected_err);
+        }
+
+        // Happy path: third-OID `ValidatedForce` emits named `forced` audit and returns 200 DTO.
+        recorded.lock().unwrap().clear();
+        let cs_ok = cursor_storage.clone();
+        let r_ok = oid_third.clone();
+        let l_ok = oid_local.clone();
+        let (status, dto) = execute_operator_force_with_hooks(
+            &state.storage,
+            &bearer_headers("ox18-secret-force-core"),
+            "core",
+            &valid_req,
+            |pre| async move {
+                Ok(RevalidatedOperatorTips {
+                    preflight: pre,
+                    fresh_remote_tip: r_ok,
+                    fresh_local_main_oid: l_ok,
+                })
+            },
+            move |vf| async move {
+                let updated = cs_ok
+                    .complete_force_push_cas(
+                        vf.binding_id(),
+                        vf.observed_generation(),
+                        vf.expected_remote_tip(),
+                        vf.expected_local_oid(),
+                    )
+                    .await
+                    .unwrap();
+                Ok(ForceExecutionResult {
+                    intent_key: SyncIntentKey {
+                        binding_id: vf.binding_id().to_owned(),
+                        remote: vf.remote().to_owned(),
+                        local_oid: vf.expected_local_oid().to_owned(),
+                        remote_old: vf.expected_remote_tip().to_owned(),
+                    },
+                    intent_id: 42,
+                    report_outcome: ForceReportOutcome::Success,
+                    convergence: ForceConvergenceOutcome::Converged { cursor: updated },
+                })
+            },
+            &rec_sink,
+        )
+        .await
+        .expect("force succeeds");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(dto.binding_id, "core");
+        assert_eq!(dto.state, GithubSyncBindingState::Idle);
+        assert_eq!(dto.last_pushed, oid_local);
+        assert_eq!(dto.generation, 3);
+        assert_eq!(dto.outcome, "forced");
+
+        let events = recorded.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].actor_name(), "ops-force-core");
+        assert_eq!(events[0].action(), GithubSyncOperatorAction::Force);
+        assert_eq!(events[0].outcome_code().as_str(), "forced");
     }
 }

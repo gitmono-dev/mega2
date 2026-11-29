@@ -40,7 +40,8 @@ pub const GITHUB_SYNC_TAG: &str = "GitHub Sync Operator";
     crate::api::router::github_sync::GithubSyncStatusResponseDto,
     crate::api::router::github_sync::GithubSyncAbortResponseDto,
     crate::api::router::github_sync::OperatorExpectedTipsRequest,
-    crate::api::router::github_sync::GithubSyncCursorResetResponseDto
+    crate::api::router::github_sync::GithubSyncCursorResetResponseDto,
+    crate::api::router::github_sync::GithubSyncForceResponseDto
 )))]
 pub struct ApiDoc;
 

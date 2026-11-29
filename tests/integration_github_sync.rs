@@ -5162,3 +5162,393 @@ async fn force_executor_report_and_timeout_delegate() {
 
     mega2_core::github_sync::clear_held();
 }
+
+/// `OX-18` VER-1 (AC-1..AC-3):
+/// Live HTTP `POST /api/v1/github-sync/bindings/{id}/force`:
+/// - `cursor_reset` scope returns 403 and sends zero receive-pack commands.
+/// - Stale `expected_remote_tip` returns 409 and sends zero commands.
+/// - Non-third-OID (`remote == local`) returns 409 and sends zero commands.
+/// - Valid `force` scope + matching third-OID tips executes `OX-79` with
+///   `old=expected_remote_tip new=expected_local_oid refs/heads/main`,
+///   returns 200 DTO, updates remote tip, and unparks cursor to `idle`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn operator_force_requires_scope_and_tips() {
+    use std::str::FromStr;
+
+    use git_internal::{
+        hash::{HashKind, ObjectHash},
+        internal::object::{
+            ObjectTrait,
+            blob::Blob,
+            commit::Commit,
+            tree::{Tree, TreeItem, TreeItemMode},
+        },
+    };
+    use mega2_core::{
+        config::{
+            GithubSyncBinding, GithubSyncConfig, GithubSyncOperatorToken, PushAuth, PushPolicy,
+            testing::isolated_config,
+        },
+        github_sync::{
+            AppContext, CommonHttpOptions, GithubSyncCursorStorage, OperatorExpectedTipsRequest,
+            b3_it::{MEGA_BRANCH_NAME, StorageConnector, apply_migrations},
+            start_http,
+        },
+    };
+    use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement};
+
+    let _hold = IT_HOLD.lock().await;
+    mega2_core::github_sync::clear_held();
+
+    let b1 = Blob::from_content_with_kind(HashKind::Sha1, "ox18-force-http\n").unwrap();
+    let ox18_tree = Tree::from_tree_items(vec![TreeItem {
+        mode: TreeItemMode::Blob,
+        id: b1.id,
+        name: "README.md".to_owned(),
+    }])
+    .unwrap();
+    let c1 = Commit::from_tree_id(ox18_tree.id, vec![], "ox18 local main commit");
+    let c1_hex = c1.id.to_string();
+    let oid_old = "a".repeat(40);
+    let oid_third = "b".repeat(40);
+
+    let tip = Arc::new(Mutex::new(oid_third.clone()));
+    let stalled = Arc::new(tokio::sync::Notify::new());
+    let sessions = Arc::new(Mutex::new(Vec::new()));
+    let srv = Ox26MockSshServer {
+        user: "git".to_owned(),
+        expected_exec: "git-receive-pack 'acme/ox18.git'".to_owned(),
+        current_tip: Arc::clone(&tip),
+        accept_before_stall: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        stall_eof: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        before_ok_reply: None,
+        before_ok_proceed: None,
+        stalled_notify: stalled,
+        received_sessions: Arc::clone(&sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+    };
+    let (ssh_addr, host_pub) = start_ox26_ssh_server(srv).await;
+
+    let admin_url = gs_postgres_url();
+    let db_name = format!(
+        "mega2_gs_ox18_{}_{}",
+        std::process::id(),
+        GS_DB_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let mut parsed = url::Url::parse(&admin_url).expect("valid postgres url");
+    parsed.set_path(&db_name);
+    let db_url = parsed.to_string();
+    let admin = Database::connect(&admin_url).await.expect("connect admin");
+    admin
+        .execute_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!("DROP DATABASE IF EXISTS {db_name}"),
+        ))
+        .await
+        .unwrap();
+    admin
+        .execute_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!("CREATE DATABASE {db_name}"),
+        ))
+        .await
+        .unwrap();
+    let seed_conn = Database::connect(&db_url).await.expect("connect test db");
+    apply_migrations(&seed_conn, false)
+        .await
+        .expect("apply migrations");
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let force_secret = "ox18-live-http-force-secret";
+    let reset_secret = "ox18-live-http-reset-only-secret";
+    let binding = GithubSyncBinding {
+        id: "bind-ox18".to_owned(),
+        path: "/project/ox18".to_owned(),
+        remote: "acme/ox18".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: ssh_addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding],
+        operator_tokens: vec![
+            GithubSyncOperatorToken {
+                name: "ops-http-force".to_owned(),
+                token: force_secret.to_owned(),
+                bindings: vec!["bind-ox18".to_owned()],
+                actions: vec!["status".to_owned(), "force".to_owned()],
+            },
+            GithubSyncOperatorToken {
+                name: "ops-http-reset-only".to_owned(),
+                token: reset_secret.to_owned(),
+                bindings: vec!["bind-ox18".to_owned()],
+                actions: vec!["status".to_owned(), "cursor_reset".to_owned()],
+            },
+        ],
+        ..GithubSyncConfig::default()
+    };
+
+    let mut cfg = isolated_config(temp.path().join("cfg"));
+    cfg.database.db_url = db_url;
+    cfg.database.db_type = "postgres".to_owned();
+    cfg.redis.url = gs_redis_url();
+    cfg.github_sync = sync_cfg;
+    cfg.oauth = None;
+    cfg.monorepo.push_policy = PushPolicy::Trunk;
+    cfg.git.push_auth = Some(PushAuth::None);
+    cfg.git.ssh_receive_pack = Some(false);
+
+    let ctx = AppContext::new(cfg).await.expect("AppContext::new");
+
+    // Persist blob/tree/commit and link `/project/ox18` under `/` so background
+    // `mono_write_audit` sees a tree-consistent descendant ref.
+    {
+        ctx.storage
+            .git_service
+            .save_object_from_raw(bytes::Bytes::from(b1.data.clone()))
+            .await
+            .unwrap();
+        let mono = ctx.storage.mono_storage();
+        let root_ref = mono.get_main_ref("/").await.unwrap().expect("root ref");
+        let root_tree_model = mono
+            .get_tree_by_hash(&root_ref.ref_tree_hash)
+            .await
+            .unwrap()
+            .expect("root tree");
+        let root_tree = Tree::from_bytes(
+            &root_tree_model.sub_trees,
+            ObjectHash::from_str(&root_ref.ref_tree_hash).unwrap(),
+        )
+        .unwrap();
+        let project_tree = Tree::from_tree_items(vec![TreeItem {
+            mode: TreeItemMode::Tree,
+            id: ox18_tree.id,
+            name: "ox18".to_owned(),
+        }])
+        .unwrap();
+        let mut new_root_items = root_tree.tree_items.clone();
+        for item in &mut new_root_items {
+            if item.name == "project" {
+                item.id = project_tree.id;
+            }
+        }
+        let new_root_tree = Tree::from_tree_items(new_root_items).unwrap();
+        let root_commit_id = ObjectHash::from_str(&root_ref.ref_commit_hash).unwrap();
+        mono.save_mega_trees(vec![ox18_tree.clone()], c1.id, None)
+            .await
+            .unwrap();
+        mono.save_mega_commits(vec![c1.clone()], None)
+            .await
+            .unwrap();
+        mono.save_mega_trees(
+            vec![project_tree, new_root_tree.clone()],
+            root_commit_id,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let conn = mono.base.get_connection();
+        conn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE mega_refs SET ref_tree_hash = $1 WHERE path = '/' AND ref_name = $2 AND is_cl = false",
+            [new_root_tree.id.to_string().into(), MEGA_BRANCH_NAME.into()],
+        ))
+        .await
+        .unwrap();
+        conn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO github_sync_cursor \
+                 (binding_id, path, remote, last_pushed, generation, state, park_reason) \
+             VALUES ('bind-ox18', '/project/ox18', 'acme/ox18', $1, 4, 'parked', 'remote_diverged')",
+            [oid_old.clone().into()],
+        ))
+        .await
+        .unwrap();
+        conn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO mega_refs (id, path, ref_name, ref_commit_hash, ref_tree_hash, created_at, updated_at, is_cl) \
+             VALUES (1801, '/project/ox18', $1, $2, $3, now(), now(), false)",
+            [
+                MEGA_BRANCH_NAME.into(),
+                c1_hex.clone().into(),
+                ox18_tree.id.to_string().into(),
+            ],
+        ))
+        .await
+        .unwrap();
+    }
+
+    let free_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let shutdown = ctx.service_shutdown.clone();
+    let storage_ref = ctx.storage.clone();
+
+    let http_task = tokio::spawn(async move {
+        start_http(
+            ctx,
+            CommonHttpOptions {
+                host: "127.0.0.1".to_owned(),
+                port: free_port,
+            },
+        )
+        .await
+    });
+
+    let client = reqwest::Client::new();
+    let status_url =
+        format!("http://127.0.0.1:{free_port}/api/v1/github-sync/bindings/bind-ox18/status");
+    let force_url =
+        format!("http://127.0.0.1:{free_port}/api/v1/github-sync/bindings/bind-ox18/force");
+
+    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(r) = client
+            .get(&status_url)
+            .bearer_auth(reset_secret)
+            .send()
+            .await
+            && r.status() == reqwest::StatusCode::OK
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < ready_deadline,
+            "HTTP server did not become ready"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // AC-1: `cursor_reset` scope does NOT grant `force` -> 403, zero receive-pack sends.
+    let resp_403 = client
+        .post(&force_url)
+        .bearer_auth(reset_secret)
+        .json(&OperatorExpectedTipsRequest {
+            expected_remote_tip: oid_third.clone(),
+            expected_local_oid: c1_hex.clone(),
+            expected_generation: Some(4),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_403.status(), reqwest::StatusCode::FORBIDDEN);
+
+    // AC-2: Stale `expected_remote_tip` -> 409, zero receive-pack sends.
+    let resp_stale = client
+        .post(&force_url)
+        .bearer_auth(force_secret)
+        .json(&OperatorExpectedTipsRequest {
+            expected_remote_tip: oid_old.clone(),
+            expected_local_oid: c1_hex.clone(),
+            expected_generation: Some(4),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_stale.status(), reqwest::StatusCode::CONFLICT);
+
+    // AC-2: Remote equal to local (not third OID) -> 409, zero receive-pack sends!
+    *tip.lock().unwrap() = c1_hex.clone();
+    let resp_equal = client
+        .post(&force_url)
+        .bearer_auth(force_secret)
+        .json(&OperatorExpectedTipsRequest {
+            expected_remote_tip: c1_hex.clone(),
+            expected_local_oid: c1_hex.clone(),
+            expected_generation: Some(4),
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp_equal.status(), reqwest::StatusCode::CONFLICT);
+    assert!(
+        sessions.lock().unwrap().iter().all(|b| b.is_empty()),
+        "rejected force requests must never send receive-pack commands"
+    );
+
+    // Valid third-OID force with explicit `force` scope -> 200 OK, sends old=oid_third new=c1_hex!
+    *tip.lock().unwrap() = oid_third.clone();
+    let resp_ok = client
+        .post(&force_url)
+        .bearer_auth(force_secret)
+        .json(&OperatorExpectedTipsRequest {
+            expected_remote_tip: oid_third.clone(),
+            expected_local_oid: c1_hex.clone(),
+            expected_generation: Some(4),
+        })
+        .send()
+        .await
+        .unwrap();
+    let ok_status = resp_ok.status();
+    let ok_text = resp_ok.text().await.unwrap();
+    assert_eq!(
+        ok_status,
+        reqwest::StatusCode::OK,
+        "unexpected force status {ok_status}, body={ok_text}"
+    );
+    assert!(!ok_text.contains(force_secret));
+    let ok_json: serde_json::Value = serde_json::from_str(&ok_text).unwrap();
+    assert_eq!(ok_json["binding_id"], "bind-ox18");
+    assert_eq!(ok_json["state"], "idle");
+    assert_eq!(ok_json["last_pushed"], c1_hex);
+    assert_eq!(ok_json["generation"], 5);
+    assert_eq!(ok_json["outcome"], "forced");
+
+    let non_empty: Vec<Vec<u8>> = sessions
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|b| !b.is_empty())
+        .cloned()
+        .collect();
+    assert_eq!(non_empty.len(), 1);
+    let expected_cmd = format!("{oid_third} {c1_hex} refs/heads/main\0");
+    assert!(
+        String::from_utf8_lossy(&non_empty[0]).contains(&expected_cmd),
+        "force HTTP endpoint must send exact old=expected_remote_tip new=expected_local_oid"
+    );
+    assert_eq!(*tip.lock().unwrap(), c1_hex);
+
+    let cursor_storage = GithubSyncCursorStorage::new(storage_ref.mono_storage().base.clone());
+    let cur_final = cursor_storage
+        .get_cursor("bind-ox18")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cur_final.state, "idle");
+    assert_eq!(cur_final.park_reason, None);
+    assert_eq!(cur_final.last_pushed.as_deref(), Some(c1_hex.as_str()));
+    assert_eq!(cur_final.generation, 5);
+
+    shutdown.cancel();
+    let http_res = tokio::time::timeout(Duration::from_secs(10), http_task)
+        .await
+        .expect("http shutdown bounded join")
+        .expect("no panic");
+    assert!(http_res.is_ok(), "http shutdown failed: {http_res:?}");
+
+    drop(storage_ref);
+    drop(seed_conn);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}

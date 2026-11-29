@@ -1139,7 +1139,12 @@ advertise equals `last_pushed` again or a legal `cursor_reset` /
    (those are idle / cursor_reset, not force).
 5. Worker sends receive-pack
    `old=expected_remote_tip new=expected_local_oid refs/heads/main`.
-   GitHub may `ng` a protected default branch (GS-15).
+   GitHub may `ng` a protected default branch (GS-15). The external HTTP
+   endpoint is mounted at `POST /api/v1/github-sync/bindings/{id}/force`
+   (`OX-18`, `src/api/router/github_sync.rs::post_binding_force` /
+   `execute_operator_force`), requiring explicit `force` scope (`cursor_reset`
+   never grants `force`), third-OID `ValidatedForce` proof from `OX-45`/`OX-78`,
+   and fail-closed `OX-46` named audit prior to calling `OX-79`.
 
 ### AC-7 — `force` observable results
 
