@@ -940,6 +940,39 @@ pub fn classify_github_sync_change_set(
     Ok(rows)
 }
 
+/// One-time read-only eligibility grant wrapping classified B3 outbox
+/// candidates (`OX-185`). Can only be constructed inside `push_queue_service`
+/// on the `n > 0` path strictly after both `apply_push_in_txn` and
+/// `advance_descendant_refs_with` succeed and before
+/// `mark_done_if_running_in_txn`. Preserves the classified rows verbatim
+/// without re-classifying them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EligibleChangeSet {
+    queue_id: i64,
+    rows: Vec<crate::callisto::github_sync_outbox::ValidatedOutboxRow>,
+}
+
+impl EligibleChangeSet {
+    fn grant(
+        queue_id: i64,
+        rows: Vec<crate::callisto::github_sync_outbox::ValidatedOutboxRow>,
+    ) -> Self {
+        Self { queue_id, rows }
+    }
+
+    pub fn queue_id(&self) -> i64 {
+        self.queue_id
+    }
+
+    pub fn rows(&self) -> &[crate::callisto::github_sync_outbox::ValidatedOutboxRow] {
+        &self.rows
+    }
+
+    pub fn into_rows(self) -> Vec<crate::callisto::github_sync_outbox::ValidatedOutboxRow> {
+        self.rows
+    }
+}
+
 /// Callback signature invoked when B3 samples the pre/post native snapshot.
 pub type GithubSyncSnapshotCallback = Arc<dyn Fn(&GithubSyncBindingSnapshot) + Send + Sync>;
 
@@ -948,14 +981,19 @@ pub type GithubSyncSnapshotCallback = Arc<dyn Fn(&GithubSyncBindingSnapshot) + S
 pub type GithubSyncDescendantReportCallback =
     Arc<dyn Fn(&crate::jupiter::storage::mono_storage::DescendantAdvanceReport) + Send + Sync>;
 
+/// Callback signature invoked when B3 grants read-only outbox eligibility
+/// (`OX-185`), strictly after descendant continuation and before `mark_done`.
+pub type GithubSyncEligibleCallback = Arc<dyn Fn(&EligibleChangeSet) + Send + Sync>;
+
 /// Optional observation hook attached to [`PushQueueService`] for verifying
-/// B3 transactional snapshot timing, descendant delete provenance, and outbox
-/// atomicity (`OX-10`, `OX-183`, `OX-184`, `OX-185`, `OX-35`).
+/// B3 transactional snapshot timing, descendant delete provenance, eligibility,
+/// and outbox atomicity (`OX-10`, `OX-183`, `OX-184`, `OX-185`, `OX-35`).
 #[derive(Default)]
 pub struct GithubSyncB3Observer {
     pub on_pre_snapshot: Option<GithubSyncSnapshotCallback>,
     pub on_descendant_report: Option<GithubSyncDescendantReportCallback>,
     pub on_post_snapshot: Option<GithubSyncSnapshotCallback>,
+    pub on_eligible_change_set: Option<GithubSyncEligibleCallback>,
 }
 
 #[derive(Clone)]
@@ -3334,7 +3372,7 @@ impl PushQueueService {
         // before `apply_push_in_txn`.
         let frozen_github_sync_bindings =
             FrozenGithubSyncBindings::freeze_from_config(&ctx.storage.config().github_sync);
-        let _github_sync_pre_snapshot = if !frozen_github_sync_bindings.is_empty() {
+        let github_sync_pre_snapshot = if !frozen_github_sync_bindings.is_empty() {
             let snap = self
                 .sample_github_sync_binding_snapshot_in_txn(&frozen_github_sync_bindings, &txn)
                 .await?;
@@ -3397,7 +3435,7 @@ impl PushQueueService {
             .await?
             .map(|r| r.ref_tree_hash)
             .unwrap_or_else(|| tip_tree_id.to_string());
-        let _github_sync_descendant_report = self
+        let github_sync_descendant_report = self
             .mono_storage
             .advance_descendant_refs_with(
                 &normalized,
@@ -3414,13 +3452,13 @@ impl PushQueueService {
         if let Some(observer) = self.current_github_sync_b3_observer()
             && let Some(ref cb) = observer.on_descendant_report
         {
-            cb(&_github_sync_descendant_report);
+            cb(&github_sync_descendant_report);
         }
 
         // OX-183: sample post-apply native `main` OIDs on the exact same frozen
         // binding set inside the same B3 transaction after descendant continuation
         // and before `mark_done_if_running_in_txn`.
-        let _github_sync_post_snapshot = if !frozen_github_sync_bindings.is_empty() {
+        let github_sync_post_snapshot = if !frozen_github_sync_bindings.is_empty() {
             let snap = self
                 .sample_github_sync_binding_snapshot_in_txn(&frozen_github_sync_bindings, &txn)
                 .await?;
@@ -3433,6 +3471,33 @@ impl PushQueueService {
         } else {
             None
         };
+
+        // OX-185: grant read-only outbox eligibility only after `n > 0`
+        // `apply_push_in_txn` and `advance_descendant_refs_with` both succeeded,
+        // strictly before `mark_done_if_running_in_txn`. Preserves classified
+        // rows verbatim; no sync-outbox SQL is written here (reserved for OX-35).
+        let eligible_github_sync_change_set = if let (Some(pre), Some(post)) = (
+            github_sync_pre_snapshot.as_ref(),
+            github_sync_post_snapshot.as_ref(),
+        ) {
+            let classified = classify_github_sync_change_set(
+                &normalized,
+                pre,
+                post,
+                &github_sync_descendant_report,
+                kind,
+            )?;
+            let eligible = EligibleChangeSet::grant(row.id, classified);
+            if let Some(observer) = self.current_github_sync_b3_observer()
+                && let Some(ref cb) = observer.on_eligible_change_set
+            {
+                cb(&eligible);
+            }
+            Some(eligible)
+        } else {
+            None
+        };
+        let _ox35_eligible_change_set = eligible_github_sync_change_set;
 
         let updated =
             PushQueueStorage::mark_done_if_running_in_txn(&txn, row.id, &landed_commit_id).await?;
@@ -13208,6 +13273,7 @@ mod tests {
                 on_post_snapshot: Some(Arc::new(move |s| {
                     *post_hook.lock().unwrap() = Some(s.clone());
                 })),
+                ..Default::default()
             })));
 
         let old_id = c_app1.id.to_string();
@@ -13601,6 +13667,7 @@ mod tests {
                 on_post_snapshot: Some(Arc::new(move |s| {
                     *post_hook.lock().unwrap() = Some(s.clone());
                 })),
+                ..Default::default()
             })));
 
         let old_id = c_app1.id.to_string();
@@ -13630,5 +13697,580 @@ mod tests {
         )
         .unwrap();
         assert!(deletes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn github_sync_b3_outbox_eligibility() {
+        use std::sync::Mutex;
+
+        use git_internal::{
+            hash::HashKind,
+            internal::object::{
+                blob::Blob,
+                commit::Commit,
+                tree::{Tree, TreeItem, TreeItemMode},
+            },
+        };
+        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+        use crate::{
+            callisto::github_sync_outbox::OutboxEventKind,
+            config::{GithubSyncBinding, GithubSyncConfig},
+            jupiter::storage::mono_storage::DescendantAdvanceReport,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::mock();
+        cfg.github_sync = GithubSyncConfig {
+            enabled: true,
+            ssh_host: "github.com".into(),
+            ssh_user: "git".into(),
+            ssh_host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestHostKey".into(),
+            ssh_key_ref: "github-sync-test".into(),
+            bindings: vec![
+                GithubSyncBinding {
+                    id: "b-org".into(),
+                    path: "/org".into(),
+                    remote: "git@github.com:org/org.git".into(),
+                },
+                GithubSyncBinding {
+                    id: "b-app".into(),
+                    path: "/org/app".into(),
+                    remote: "git@github.com:org/app.git".into(),
+                },
+                GithubSyncBinding {
+                    id: "b-keep".into(),
+                    path: "/org/app/keep".into(),
+                    remote: "git@github.com:org/keep.git".into(),
+                },
+                GithubSyncBinding {
+                    id: "b-drop".into(),
+                    path: "/org/app/drop".into(),
+                    remote: "git@github.com:org/drop.git".into(),
+                },
+            ],
+            ..GithubSyncConfig::default()
+        };
+        let storage = crate::jupiter::tests::test_storage_with_config(temp.path(), cfg).await;
+        let storage = crate::jupiter::tests::with_test_vault(storage, temp.path()).await;
+
+        let b_keep1 = Blob::from_content_with_kind(HashKind::Sha1, "keep-v1\n").unwrap();
+        let b_drop1 = Blob::from_content_with_kind(HashKind::Sha1, "drop-v1\n").unwrap();
+        let t_keep1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b_keep1.id,
+            "k.txt".into(),
+        )])
+        .unwrap();
+        let t_drop1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b_drop1.id,
+            "d.txt".into(),
+        )])
+        .unwrap();
+        let t_app1 = Tree::from_tree_items(vec![
+            TreeItem::new(TreeItemMode::Tree, t_drop1.id, "drop".into()),
+            TreeItem::new(TreeItemMode::Tree, t_keep1.id, "keep".into()),
+        ])
+        .unwrap();
+        let t_org1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            t_app1.id,
+            "app".into(),
+        )])
+        .unwrap();
+        let t_root1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            t_org1.id,
+            "org".into(),
+        )])
+        .unwrap();
+
+        let c_root1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_root1.id, vec![], "root1").unwrap();
+        let c_org1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_org1.id, vec![], "org1").unwrap();
+        let c_app1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_app1.id, vec![], "app1").unwrap();
+        let c_keep1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_keep1.id, vec![], "keep1").unwrap();
+        let c_drop1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_drop1.id, vec![], "drop1").unwrap();
+
+        for b in [&b_keep1, &b_drop1] {
+            storage
+                .git_service
+                .save_object_from_raw(bytes::Bytes::from(b.data.clone()))
+                .await
+                .unwrap();
+        }
+        storage
+            .mono_storage()
+            .save_mega_trees(
+                vec![
+                    t_keep1.clone(),
+                    t_drop1.clone(),
+                    t_app1.clone(),
+                    t_org1.clone(),
+                    t_root1.clone(),
+                ],
+                c_root1.id,
+                None,
+            )
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_commits(
+                vec![
+                    c_root1.clone(),
+                    c_org1.clone(),
+                    c_app1.clone(),
+                    c_keep1.clone(),
+                    c_drop1.clone(),
+                ],
+                None,
+            )
+            .await
+            .unwrap();
+        for (idx, (p, c, t)) in [
+            ("/", &c_root1, &t_root1),
+            ("/org", &c_org1, &t_org1),
+            ("/org/app", &c_app1, &t_app1),
+            ("/org/app/keep", &c_keep1, &t_keep1),
+            ("/org/app/drop", &c_drop1, &t_drop1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            storage
+                .mono_storage()
+                .save_refs(
+                    mega_refs::Model {
+                        id: (idx + 1) as i64,
+                        path: p.to_string(),
+                        ref_name: MEGA_BRANCH_NAME.to_string(),
+                        ref_commit_hash: c.id.to_string(),
+                        ref_tree_hash: t.id.to_string(),
+                        created_at: chrono::Utc::now().naive_utc(),
+                        updated_at: chrono::Utc::now().naive_utc(),
+                        is_cl: false,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        let events: Arc<Mutex<Vec<&'static str>>> = Arc::new(Mutex::new(Vec::new()));
+        let pre_captured: Arc<Mutex<Option<GithubSyncBindingSnapshot>>> =
+            Arc::new(Mutex::new(None));
+        let post_captured: Arc<Mutex<Option<GithubSyncBindingSnapshot>>> =
+            Arc::new(Mutex::new(None));
+        let report_captured: Arc<Mutex<Option<DescendantAdvanceReport>>> =
+            Arc::new(Mutex::new(None));
+        let eligibles: Arc<Mutex<Vec<EligibleChangeSet>>> = Arc::new(Mutex::new(Vec::new()));
+
+        let ev_pre = Arc::clone(&events);
+        let ev_rep = Arc::clone(&events);
+        let ev_post = Arc::clone(&events);
+        let ev_el = Arc::clone(&events);
+        let pre_h = Arc::clone(&pre_captured);
+        let rep_h = Arc::clone(&report_captured);
+        let post_h = Arc::clone(&post_captured);
+        let el_h = Arc::clone(&eligibles);
+
+        storage
+            .push_queue_service
+            .set_github_sync_b3_observer(Some(Arc::new(GithubSyncB3Observer {
+                on_pre_snapshot: Some(Arc::new(move |s| {
+                    ev_pre.lock().unwrap().push("pre");
+                    *pre_h.lock().unwrap() = Some(s.clone());
+                })),
+                on_descendant_report: Some(Arc::new(move |r| {
+                    ev_rep.lock().unwrap().push("descendant_report");
+                    *rep_h.lock().unwrap() = Some(r.clone());
+                })),
+                on_post_snapshot: Some(Arc::new(move |s| {
+                    ev_post.lock().unwrap().push("post");
+                    *post_h.lock().unwrap() = Some(s.clone());
+                })),
+                on_eligible_change_set: Some(Arc::new(move |e| {
+                    ev_el.lock().unwrap().push("eligible");
+                    el_h.lock().unwrap().push(e.clone());
+                })),
+            })));
+
+        // AC-1: `n = 0` no-op push must NOT construct EligibleChangeSet.
+        let app1_id = c_app1.id.to_string();
+        let noop_payload = PushPayload {
+            n: 0,
+            commits: vec![],
+            fork_base: Some(app1_id.clone()),
+        };
+        let noop_id =
+            wh03_enqueue_push(&storage, "/org/app", &app1_id, &app1_id, &noop_payload).await;
+        let noop_out = wh03_exec(&storage, noop_id).await;
+        assert!(
+            matches!(noop_out, ExecuteOutcome::Done { .. }),
+            "{noop_out:?}"
+        );
+        assert!(
+            eligibles.lock().unwrap().is_empty(),
+            "n=0 must never grant EligibleChangeSet"
+        );
+
+        // Prepare real `n = 1` push updating `keep/` and deleting `drop/`.
+        let b_keep2 = Blob::from_content_with_kind(HashKind::Sha1, "keep-v2\n").unwrap();
+        let t_keep2 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b_keep2.id,
+            "k.txt".into(),
+        )])
+        .unwrap();
+        let t_app2 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            t_keep2.id,
+            "keep".into(),
+        )])
+        .unwrap();
+        let c_app2 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_app2.id, vec![c_app1.id], "app2")
+                .unwrap();
+        storage
+            .git_service
+            .save_object_from_raw(bytes::Bytes::from(b_keep2.data.clone()))
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_trees(vec![t_keep2.clone(), t_app2.clone()], c_app2.id, None)
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_commits(vec![c_app2.clone()], None)
+            .await
+            .unwrap();
+        let app2_id = c_app2.id.to_string();
+        let push_payload = PushPayload {
+            n: 1,
+            commits: vec![app2_id.clone()],
+            fork_base: Some(app1_id.clone()),
+        };
+
+        // AC-3: `apply_push_in_txn` failure must NOT construct EligibleChangeSet.
+        let mono = storage.mono_storage();
+        let conn = mono.get_connection();
+        for sql in [
+            r#"
+            CREATE OR REPLACE FUNCTION ox185_fail_apply() RETURNS trigger AS $$
+            BEGIN
+                IF NEW.path = '/org/app' THEN
+                    RAISE EXCEPTION 'ox185 injected apply error';
+                END IF;
+                RETURN NEW;
+            END;
+            $$ LANGUAGE plpgsql
+            "#,
+            r#"
+            CREATE TRIGGER trg_ox185_fail_apply
+                BEFORE UPDATE ON mega_refs
+                FOR EACH ROW EXECUTE FUNCTION ox185_fail_apply()
+            "#,
+        ] {
+            conn.execute_raw(Statement::from_string(DbBackend::Postgres, sql.to_owned()))
+                .await
+                .unwrap();
+        }
+        let fail_apply_id = storage
+            .push_queue_service
+            .enqueue(EnqueueRequest {
+                kind: PushQueueKindEnum::Push,
+                operation_id: "ox185-fail-apply".into(),
+                path: "/org/app".into(),
+                old_id: app1_id.clone(),
+                new_id: app2_id.clone(),
+                requester: None,
+                payload: push_payload.to_json(),
+                ref_name: Some(MEGA_BRANCH_NAME.into()),
+                is_delete: false,
+            })
+            .await
+            .unwrap();
+        let EnqueueOutcome::Inserted { id: fail_apply_id } = fail_apply_id else {
+            panic!("expected inserted");
+        };
+        assert_eq!(
+            storage
+                .push_queue_service
+                .storage()
+                .claim_for_execution(fail_apply_id)
+                .await
+                .unwrap(),
+            ClaimOutcome::Claimed
+        );
+        let fail_apply_out = wh03_exec(&storage, fail_apply_id).await;
+        assert!(
+            matches!(fail_apply_out, ExecuteOutcome::Failed { .. }),
+            "{fail_apply_out:?}"
+        );
+        assert!(
+            eligibles.lock().unwrap().is_empty(),
+            "apply_push_in_txn error must never grant EligibleChangeSet"
+        );
+        conn.execute_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "DROP TRIGGER trg_ox185_fail_apply ON mega_refs".to_owned(),
+        ))
+        .await
+        .unwrap();
+
+        // AC-4: descendant continuation failure must NOT construct EligibleChangeSet.
+        for sql in [
+            r#"
+            CREATE OR REPLACE FUNCTION ox185_fail_descendant() RETURNS trigger AS $$
+            BEGIN
+                IF NEW.path = '/org/app/drop' THEN
+                    RAISE EXCEPTION 'ox185 injected descendant error';
+                END IF;
+                RETURN NEW;
+            END;
+            $$ LANGUAGE plpgsql
+            "#,
+            r#"
+            CREATE TRIGGER trg_ox185_fail_descendant
+                BEFORE INSERT OR UPDATE ON mega_ref_tombstones
+                FOR EACH ROW EXECUTE FUNCTION ox185_fail_descendant()
+            "#,
+        ] {
+            conn.execute_raw(Statement::from_string(DbBackend::Postgres, sql.to_owned()))
+                .await
+                .unwrap();
+        }
+        let fail_desc_id = storage
+            .push_queue_service
+            .enqueue(EnqueueRequest {
+                kind: PushQueueKindEnum::Push,
+                operation_id: "ox185-fail-desc".into(),
+                path: "/org/app".into(),
+                old_id: app1_id.clone(),
+                new_id: app2_id.clone(),
+                requester: None,
+                payload: push_payload.to_json(),
+                ref_name: Some(MEGA_BRANCH_NAME.into()),
+                is_delete: false,
+            })
+            .await
+            .unwrap();
+        let EnqueueOutcome::Inserted { id: fail_desc_id } = fail_desc_id else {
+            panic!("expected inserted");
+        };
+        assert_eq!(
+            storage
+                .push_queue_service
+                .storage()
+                .claim_for_execution(fail_desc_id)
+                .await
+                .unwrap(),
+            ClaimOutcome::Claimed
+        );
+        let desc_out = wh03_exec(&storage, fail_desc_id).await;
+        assert!(
+            matches!(
+                desc_out,
+                ExecuteOutcome::Failed { ref message, .. }
+                    if message.contains("ox185 injected descendant error")
+            ),
+            "expected descendant continuation failure: {desc_out:?}"
+        );
+        assert!(
+            eligibles.lock().unwrap().is_empty(),
+            "descendant failure must never grant EligibleChangeSet"
+        );
+        conn.execute_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "DROP TRIGGER trg_ox185_fail_descendant ON mega_ref_tombstones".to_owned(),
+        ))
+        .await
+        .unwrap();
+
+        // AC-4, AC-5, AC-6, AC-7: Successful `n > 0` push grants EligibleChangeSet AFTER
+        // descendant continuation and BEFORE mark_done, preserving classified rows verbatim
+        // without writing any SQL rows to `github_sync_outbox`.
+        events.lock().unwrap().clear();
+        let ok_id = storage
+            .push_queue_service
+            .enqueue(EnqueueRequest {
+                kind: PushQueueKindEnum::Push,
+                operation_id: "ox185-ok".into(),
+                path: "/org/app".into(),
+                old_id: app1_id.clone(),
+                new_id: app2_id.clone(),
+                requester: None,
+                payload: push_payload.to_json(),
+                ref_name: Some(MEGA_BRANCH_NAME.into()),
+                is_delete: false,
+            })
+            .await
+            .unwrap();
+        let EnqueueOutcome::Inserted { id: ok_id } = ok_id else {
+            panic!("expected inserted");
+        };
+        assert_eq!(
+            storage
+                .push_queue_service
+                .storage()
+                .claim_for_execution(ok_id)
+                .await
+                .unwrap(),
+            ClaimOutcome::Claimed
+        );
+        let ok_out = wh03_exec(&storage, ok_id).await;
+        assert!(matches!(ok_out, ExecuteOutcome::Done { .. }), "{ok_out:?}");
+
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["pre", "descendant_report", "post", "eligible"],
+            "eligibility must be granted after descendant continuation and post snapshot"
+        );
+        let granted = eligibles.lock().unwrap().clone();
+        assert_eq!(granted.len(), 1);
+        assert_eq!(granted[0].queue_id(), ok_id);
+
+        let pre = pre_captured.lock().unwrap().clone().expect("pre");
+        let post = post_captured.lock().unwrap().clone().expect("post");
+        let report = report_captured.lock().unwrap().clone().expect("report");
+        let expected =
+            classify_github_sync_change_set("/org/app", &pre, &post, &report, HashKind::Sha1)
+                .unwrap();
+        assert_eq!(
+            granted[0].rows(),
+            expected.as_slice(),
+            "EligibleChangeSet must pass classified upsert/advance/delete rows through verbatim"
+        );
+        assert_eq!(granted[0].rows().len(), 4);
+        assert!(granted[0].rows().iter().any(|r| {
+            r.candidate().identity.path == "/org" && r.candidate().kind == OutboxEventKind::Upsert
+        }));
+        assert!(granted[0].rows().iter().any(|r| {
+            r.candidate().identity.path == "/org/app"
+                && r.candidate().kind == OutboxEventKind::Upsert
+        }));
+        assert!(granted[0].rows().iter().any(|r| {
+            r.candidate().identity.path == "/org/app/keep"
+                && r.candidate().kind == OutboxEventKind::Advance
+        }));
+        assert!(granted[0].rows().iter().any(|r| {
+            r.candidate().identity.path == "/org/app/drop"
+                && r.candidate().kind == OutboxEventKind::Delete
+        }));
+
+        // AC-7: Zero rows written to `github_sync_outbox` by OX-185.
+        let outbox_count: i64 = conn
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT COUNT(*) AS cnt FROM github_sync_outbox".to_owned(),
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "cnt")
+            .unwrap();
+        assert_eq!(outbox_count, 0, "OX-185 must not write sync-outbox SQL");
+
+        // AC-2: `QueueBypassDetected` must NOT construct EligibleChangeSet.
+        eligibles.lock().unwrap().clear();
+        let b_keep3 = Blob::from_content_with_kind(HashKind::Sha1, "keep-v3\n").unwrap();
+        let t_keep3 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b_keep3.id,
+            "k.txt".into(),
+        )])
+        .unwrap();
+        let t_app3 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            t_keep3.id,
+            "keep".into(),
+        )])
+        .unwrap();
+        let c_app3 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_app3.id, vec![c_app2.id], "app3")
+                .unwrap();
+        storage
+            .git_service
+            .save_object_from_raw(bytes::Bytes::from(b_keep3.data.clone()))
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_trees(vec![t_keep3.clone(), t_app3.clone()], c_app3.id, None)
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_commits(vec![c_app3.clone()], None)
+            .await
+            .unwrap();
+        let app3_id = c_app3.id.to_string();
+        let bypass_payload = PushPayload {
+            n: 1,
+            commits: vec![app3_id.clone()],
+            fork_base: Some(app2_id.clone()),
+        };
+        let bypass_id =
+            wh03_enqueue_push(&storage, "/org/app", &app2_id, &app3_id, &bypass_payload).await;
+        let enter = Arc::new(tokio::sync::Barrier::new(2));
+        let release = Arc::new(tokio::sync::Barrier::new(2));
+        let ctx_bypass = PushExecContext {
+            storage: storage.clone(),
+            git_object_cache: Arc::new(crate::ceres::api_service::cache::GitObjectCache {
+                connection: crate::jupiter::tests::test_redis_manager().await,
+                prefix: String::new(),
+            }),
+            pre_apply_enter_barrier: Some(Arc::clone(&enter)),
+            pre_apply_release_barrier: Some(Arc::clone(&release)),
+        };
+        let exec_storage = storage.clone();
+        let worker = tokio::spawn(async move {
+            exec_storage
+                .push_queue_service
+                .execute_b3(
+                    ExecuteRequest {
+                        id: bypass_id,
+                        ..Default::default()
+                    },
+                    None,
+                    None,
+                    Some(&ctx_bypass),
+                )
+                .await
+        });
+        tokio::time::timeout(Duration::from_secs(5), enter.wait())
+            .await
+            .unwrap();
+        conn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE mega_refs SET ref_commit_hash = $1 WHERE path = '/' AND ref_name = $2",
+            ["f".repeat(40).into(), MEGA_BRANCH_NAME.into()],
+        ))
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), release.wait())
+            .await
+            .unwrap();
+        let bypass_out = tokio::time::timeout(Duration::from_secs(10), worker)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(bypass_out, ExecuteOutcome::BypassDetected { .. }),
+            "{bypass_out:?}"
+        );
+        assert!(
+            eligibles.lock().unwrap().is_empty(),
+            "QueueBypassDetected must never grant EligibleChangeSet"
+        );
     }
 }

@@ -426,7 +426,11 @@ descendants, and out-of-band repair/reaper deletes). `OX-69` adds
 a `Delete` outbox candidate is emitted only when exact `binding.path` has
 explicit `OX-184` provenance, pre-snapshot `Some(old_oid)` matching provenance,
 and post-snapshot `None`, with `new_oid` equal to the repository hash-kind
-all-zero OID.
+all-zero OID. `OX-185` wraps the classified rows in a read-only
+`EligibleChangeSet` gate constructed strictly inside `b3_execute_push_inner`
+on the `n > 0` path after `apply_push_in_txn` and `advance_descendant_refs_with`
+both succeed and before `mark_done_if_running_in_txn`, without writing outbox
+SQL yet (reserved for `OX-35`).
 
 ### Q2 — pack closure and `have=[last_pushed]`
 
