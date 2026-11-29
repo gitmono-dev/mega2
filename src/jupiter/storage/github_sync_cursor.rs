@@ -1173,6 +1173,110 @@ impl GithubSyncCursorStorage {
         Ok(updated)
     }
 
+    /// Atomically self-complete an active `in_flight` intent from a Q4 poll
+    /// observation without holding a worker outbox lease (`OX-100` AC-1..AC-4).
+    ///
+    /// Executes a single-transaction identity + generation CAS on
+    /// `github_sync_cursor` (`binding_id`, `remote`, `generation`,
+    /// `in_flight_new_oid`, `in_flight_remote_old`, `in_flight_outbox_row_id`),
+    /// advancing `last_pushed` to `expected_new_oid`, clearing `in_flight_*`,
+    /// setting `state = 'idle'`, incrementing `generation`, marking the
+    /// matching `github_sync_intent` completed (preserving `remote_old`), and
+    /// completing any linked uncompleted outbox row. Zero rows matched rolls
+    /// back and returns `PreconditionMismatch` without mutating cursor.
+    pub async fn poll_self_complete_cas(
+        &self,
+        binding_id: &str,
+        remote: &str,
+        expected_generation: i64,
+        expected_new_oid: &str,
+        expected_remote_old: &str,
+        expected_outbox_row_id: Option<i64>,
+    ) -> Result<github_sync_cursor::Model, CursorStorageError> {
+        if expected_new_oid.is_empty() || is_all_zero_oid(expected_new_oid) {
+            return Err(CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.to_owned(),
+                reason: "poll self-complete CAS requires a non-zero in_flight.new_oid".to_owned(),
+            });
+        }
+
+        let txn = self.get_connection().begin().await?;
+        let Some(row) = txn
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                format!(
+                    "UPDATE github_sync_cursor \
+                     SET last_pushed = $4, \
+                         in_flight_new_oid = NULL, \
+                         in_flight_remote_old = NULL, \
+                         in_flight_outbox_row_id = NULL, \
+                         state = 'idle', \
+                         park_reason = NULL, \
+                         generation = generation + 1, \
+                         updated_at = now() \
+                     WHERE binding_id = $1 \
+                       AND remote = $2 \
+                       AND generation = $3 \
+                       AND in_flight_new_oid = $4 \
+                       AND in_flight_remote_old = $5 \
+                       AND in_flight_outbox_row_id IS NOT DISTINCT FROM $6 \
+                     RETURNING {CURSOR_COLUMNS}"
+                ),
+                [
+                    binding_id.into(),
+                    remote.into(),
+                    expected_generation.into(),
+                    expected_new_oid.into(),
+                    expected_remote_old.into(),
+                    expected_outbox_row_id.into(),
+                ],
+            ))
+            .await?
+        else {
+            txn.rollback().await?;
+            return Err(CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.to_owned(),
+                reason: format!(
+                    "poll self-complete CAS affected 0 rows for expected generation {expected_generation}"
+                ),
+            });
+        };
+
+        let updated = cursor_from_row(&row)?;
+        txn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE github_sync_intent \
+             SET status = 'completed', completed_at = COALESCE(completed_at, now()) \
+             WHERE binding_id = $1 \
+               AND remote = $2 \
+               AND local_oid = $3 \
+               AND remote_old = $4",
+            [
+                updated.binding_id.clone().into(),
+                updated.remote.clone().into(),
+                expected_new_oid.into(),
+                expected_remote_old.into(),
+            ],
+        ))
+        .await?;
+
+        if let Some(row_id) = expected_outbox_row_id {
+            txn.execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "UPDATE github_sync_outbox \
+                 SET completed_at = COALESCE(completed_at, now()) \
+                 WHERE row_id = $1 \
+                   AND binding_id = $2 \
+                   AND completed_at IS NULL",
+                [row_id.into(), updated.binding_id.clone().into()],
+            ))
+            .await?;
+        }
+
+        txn.commit().await?;
+        Ok(updated)
+    }
+
     /// Read-only verification that `binding_id` is still `parked` at
     /// `expected_generation` (`OX-45` AC-1/AC-2). Never mutates the cursor row.
     pub async fn verify_parked_generation(

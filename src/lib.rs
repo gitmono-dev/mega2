@@ -235,8 +235,9 @@ pub mod github_sync {
                 poller::{
                     AdvertisedOid, PollAdvertiseError, PollAdvertiser, PollClassification,
                     PollClassifier, PollInFlightSnapshot, PollOnceError, PollOnceVerdict,
-                    PollSnapshot, Q4PollClassifier, SshPollAdvertiser, classify_poll_snapshot,
-                    poll_once_classify, poll_snapshot_from_cursor,
+                    PollSelfCompleteOutcome, PollSnapshot, Q4PollClassifier, SshPollAdvertiser,
+                    apply_poll_self_complete, classify_poll_snapshot, poll_once_classify,
+                    poll_snapshot_from_cursor,
                 },
                 send_pack::{
                     Advertisement, ForceReportFailureKind, ForceReportOutcome, PACK_WRITE_WINDOW,
@@ -267,7 +268,8 @@ pub mod github_sync {
                 },
             },
             storage::github_sync_cursor::{
-                GithubSyncCursorStorage, PrepareIntentRequest, SyncIntentKey,
+                CursorCasPrecondition, CursorStorageError, GithubSyncCursorStorage,
+                PrepareIntentRequest, SyncIntentKey,
             },
         },
         server::{CommonHttpOptions, http_server::start_http},

@@ -12,7 +12,7 @@ use crate::{
         ssh::{self, SshStage},
     },
     config::{GithubSyncBinding, GithubSyncConfig},
-    jupiter::storage::github_sync_cursor::GithubSyncCursorStorage,
+    jupiter::storage::github_sync_cursor::{CursorStorageError, GithubSyncCursorStorage},
 };
 
 /// Read-only projection of an active persisted `in_flight` intent carried by
@@ -492,6 +492,71 @@ pub async fn poll_once_classify(
         advertised,
         classification,
     })
+}
+
+/// Outcome of applying `OX-100`'s poll self-complete cursor CAS to an `OX-61`
+/// [`PollOnceVerdict`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollSelfCompleteOutcome {
+    /// Verdict was not `SelfComplete` (including repeated observation of an
+    /// already-completed OID, which classifies as `RemoteUnchanged`) — zero
+    /// cursor mutation (`OX-100` AC-1/AC-3).
+    NotApplicable,
+    /// Identity/generation CAS committed: `last_pushed` advanced to `new_oid`,
+    /// `in_flight_*` cleared, `state = 'idle'`, `generation` incremented (`OX-100` AC-2).
+    Completed {
+        cursor: Box<github_sync_cursor::Model>,
+        previous_last_pushed: Option<String>,
+        outbox_row_id: Option<i64>,
+    },
+    /// CAS matched 0 rows because cursor `generation` or `in_flight` changed
+    /// concurrently (e.g. worker already completed); cursor left untouched (`OX-100` AC-3).
+    CasConflict { reason: String },
+}
+
+/// Consume an `OX-61` [`PollOnceVerdict`] and apply `OX-100`'s identity/generation
+/// self-complete cursor CAS exclusively when `classification == SelfComplete`
+/// and `advertised == in_flight.new_oid` (`OX-100` AC-1..AC-4).
+///
+/// Holds zero SSH or Git write handles and never sends pack bytes.
+pub async fn apply_poll_self_complete(
+    verdict: &PollOnceVerdict,
+    cursor_storage: &GithubSyncCursorStorage,
+) -> Result<PollSelfCompleteOutcome, CursorStorageError> {
+    let PollClassification::SelfComplete { matched_new_oid } = &verdict.classification else {
+        return Ok(PollSelfCompleteOutcome::NotApplicable);
+    };
+    let AdvertisedOid::Present(adv_oid) = &verdict.advertised else {
+        return Ok(PollSelfCompleteOutcome::NotApplicable);
+    };
+    let Some(intent) = verdict.snapshot.in_flight.as_ref() else {
+        return Ok(PollSelfCompleteOutcome::NotApplicable);
+    };
+    if adv_oid != matched_new_oid || intent.new_oid != *matched_new_oid {
+        return Ok(PollSelfCompleteOutcome::NotApplicable);
+    }
+
+    match cursor_storage
+        .poll_self_complete_cas(
+            &verdict.snapshot.binding_id,
+            &verdict.snapshot.remote,
+            verdict.snapshot.generation,
+            &intent.new_oid,
+            &intent.remote_old,
+            intent.outbox_row_id,
+        )
+        .await
+    {
+        Ok(cursor) => Ok(PollSelfCompleteOutcome::Completed {
+            cursor: Box::new(cursor),
+            previous_last_pushed: verdict.snapshot.last_pushed.clone(),
+            outbox_row_id: intent.outbox_row_id,
+        }),
+        Err(CursorStorageError::PreconditionMismatch { reason, .. }) => {
+            Ok(PollSelfCompleteOutcome::CasConflict { reason })
+        }
+        Err(err) => Err(err),
+    }
 }
 
 #[cfg(test)]

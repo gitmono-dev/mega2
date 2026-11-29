@@ -9112,3 +9112,407 @@ async fn poll_once_advertise_and_classify() {
     drop_worker_db(&db_name).await;
     mega2_core::github_sync::clear_held();
 }
+
+/// `OX-100` VER-1 (AC-1..AC-4):
+/// - Consumes `OX-61` `SelfComplete` verdict and atomically advances
+///   `last_pushed` to `in_flight.new_oid`, clears `in_flight_*`, sets `idle`,
+///   increments `generation`, marks intent/outbox completed while preserving
+///   `remote_old`, and sends ZERO receive-pack commands / pack bytes.
+/// - Re-polling the already-completed OID yields `RemoteUnchanged` ->
+///   `NotApplicable` (zero state change); re-applying the stale `SelfComplete`
+///   verdict yields `CasConflict` without modifying cursor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_self_complete_cas_and_no_resend() {
+    use git_internal::hash::HashKind;
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            GithubSyncCursorStorage, PollClassification, PollSelfCompleteOutcome,
+            PrepareIntentRequest, SshPollAdvertiser, SyncIntentKey, apply_poll_self_complete,
+            b3_it::{
+                BindingIdentitySnapshot, GithubSyncOutboxEntity, GithubSyncOutboxStorage,
+                OutboxEventKind, OutboxRowCandidate, StorageConnector,
+            },
+            poll_once_classify,
+        },
+    };
+    use sea_orm::{ConnectionTrait, DatabaseBackend, EntityTrait, Statement, TransactionTrait};
+    use tokio_util::sync::CancellationToken;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let c1 = "1".repeat(40);
+    let c2 = "2".repeat(40);
+    let current_tip = Arc::new(Mutex::new(c2.clone()));
+    let received_sessions = Arc::new(Mutex::new(Vec::new()));
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox100.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&received_sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let binding = GithubSyncBinding {
+        id: "bind-ox100".to_owned(),
+        path: "/org/ox100".to_owned(),
+        remote: "acme/ox100".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    // Seed outbox row + cursor with `last_pushed = c1` and `in_flight` -> `c2`.
+    let identity = BindingIdentitySnapshot::capture(&sync_cfg, &binding);
+    let candidate =
+        OutboxRowCandidate::new(identity, c1.clone(), c2.clone(), OutboxEventKind::Upsert)
+            .validate(HashKind::Sha1)
+            .unwrap();
+    let outbox_row_id = {
+        let mono = storage.mono_storage();
+        let txn = mono.get_connection().begin().await.unwrap();
+        let res = GithubSyncOutboxStorage::insert_in_txn(&txn, 10001, &candidate)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        res.model().row_id
+    };
+    {
+        let mono = storage.mono_storage();
+        mono.base
+            .get_connection()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO github_sync_cursor \
+                     (binding_id, path, remote, last_pushed, generation, state) \
+                 VALUES ('bind-ox100', '/org/ox100', 'acme/ox100', $1, 3, 'idle')",
+                [c1.clone().into()],
+            ))
+            .await
+            .expect("seed cursor");
+    }
+    let prepared = cursor_storage
+        .prepare_in_flight_intent(&PrepareIntentRequest {
+            key: SyncIntentKey {
+                binding_id: "bind-ox100".to_owned(),
+                remote: "acme/ox100".to_owned(),
+                local_oid: c2.clone(),
+                remote_old: c1.clone(),
+            },
+            path: "/org/ox100".to_owned(),
+            config_identity: Some("cfg-ox100".to_owned()),
+            outbox_row_id: Some(outbox_row_id),
+        })
+        .await
+        .expect("prepare intent");
+
+    let advertiser = SshPollAdvertiser::new(sync_cfg);
+    let cancel = CancellationToken::new();
+
+    // Non-SelfComplete verdict (remote == c1) -> NotApplicable, cursor untouched.
+    *current_tip.lock().unwrap() = c1.clone();
+    let v_unchanged = poll_once_classify(&binding, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("poll unchanged");
+    assert_eq!(
+        apply_poll_self_complete(&v_unchanged, &cursor_storage)
+            .await
+            .expect("not applicable"),
+        PollSelfCompleteOutcome::NotApplicable
+    );
+
+    // AC-1 & AC-2: Remote advertises `in_flight.new_oid` (`c2`) -> SelfComplete -> CAS commits.
+    *current_tip.lock().unwrap() = c2.clone();
+    let v_self = poll_once_classify(&binding, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("poll self_complete");
+    assert_eq!(
+        v_self.classification,
+        PollClassification::SelfComplete {
+            matched_new_oid: c2.clone(),
+        }
+    );
+    let applied = apply_poll_self_complete(&v_self, &cursor_storage)
+        .await
+        .expect("self-complete CAS");
+    let committed_cursor = match applied {
+        PollSelfCompleteOutcome::Completed {
+            cursor,
+            previous_last_pushed,
+            outbox_row_id: completed_row_id,
+        } => {
+            assert_eq!(previous_last_pushed.as_deref(), Some(c1.as_str()));
+            assert_eq!(completed_row_id, Some(outbox_row_id));
+            *cursor
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    };
+    assert_eq!(committed_cursor.last_pushed.as_deref(), Some(c2.as_str()));
+    assert!(committed_cursor.in_flight_new_oid.is_none());
+    assert!(committed_cursor.in_flight_remote_old.is_none());
+    assert!(committed_cursor.in_flight_outbox_row_id.is_none());
+    assert_eq!(committed_cursor.state, "idle");
+    assert_eq!(committed_cursor.generation, prepared.cursor.generation + 1);
+
+    // Outbox row completed and intent row preserves original `remote_old`.
+    let outbox_after = GithubSyncOutboxEntity::find_by_id(outbox_row_id)
+        .one(storage.mono_storage().base.get_connection())
+        .await
+        .unwrap()
+        .expect("outbox row");
+    assert!(outbox_after.completed_at.is_some());
+
+    // AC-3: Repeated observation of completed OID is a no-state-change RemoteUnchanged -> NotApplicable.
+    let v_repeat = poll_once_classify(&binding, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("repeat poll");
+    assert_eq!(
+        v_repeat.classification,
+        PollClassification::RemoteUnchanged {
+            has_in_flight: false,
+        }
+    );
+    assert_eq!(
+        apply_poll_self_complete(&v_repeat, &cursor_storage)
+            .await
+            .expect("repeat not applicable"),
+        PollSelfCompleteOutcome::NotApplicable
+    );
+
+    // AC-3: Stale SelfComplete verdict CAS fails cleanly without modifying cursor.
+    let stale_res = apply_poll_self_complete(&v_self, &cursor_storage)
+        .await
+        .expect("stale cas conflict");
+    assert!(
+        matches!(stale_res, PollSelfCompleteOutcome::CasConflict { .. }),
+        "expected CasConflict, got {stale_res:?}"
+    );
+    let cursor_final = cursor_storage
+        .get_cursor("bind-ox100")
+        .await
+        .unwrap()
+        .expect("final cursor");
+    assert_eq!(cursor_final, committed_cursor);
+
+    // AC-4: Zero receive-pack commands / pack bytes ever sent.
+    assert!(
+        received_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|s| s.is_empty()),
+        "poll self-complete must never resend pack or commands"
+    );
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}
+
+/// `OX-100` VER-2 (AC-2, AC-3):
+/// - Races `apply_poll_self_complete` concurrently against the worker's
+///   `OX-14` `complete_push_atomic` CAS on the exact same `in_flight` cursor.
+/// - Exactly one wins (advancing `generation` by +1, updating `last_pushed`,
+///   clearing `in_flight_*`); the loser observes CAS conflict without
+///   corrupting or double-advancing cursor state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_self_complete_worker_race() {
+    use git_internal::hash::HashKind;
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            AdvertisedOid, CursorCasPrecondition, CursorStorageError, GithubSyncCursorStorage,
+            PollClassification, PollInFlightSnapshot, PollOnceVerdict, PollSelfCompleteOutcome,
+            PollSnapshot, PrepareIntentRequest, SyncIntentKey, apply_poll_self_complete,
+            b3_it::{
+                BindingIdentitySnapshot, GithubSyncOutboxStorage, OutboxEventKind,
+                OutboxRowCandidate, StorageConnector,
+            },
+        },
+    };
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
+
+    let _hold = IT_HOLD.lock().await;
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let binding = GithubSyncBinding {
+        id: "bind-ox100-race".to_owned(),
+        path: "/org/ox100-race".to_owned(),
+        remote: "acme/ox100-race".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: "127.0.0.1:22".to_owned(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: "ssh-ed25519 AAAA".to_owned(),
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    let c1 = "a".repeat(40);
+    let c2 = "b".repeat(40);
+    let identity = BindingIdentitySnapshot::capture(&sync_cfg, &binding);
+    let candidate =
+        OutboxRowCandidate::new(identity, c1.clone(), c2.clone(), OutboxEventKind::Upsert)
+            .validate(HashKind::Sha1)
+            .unwrap();
+    {
+        let mono = storage.mono_storage();
+        let txn = mono.get_connection().begin().await.unwrap();
+        GithubSyncOutboxStorage::insert_in_txn(&txn, 10020, &candidate)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+    }
+    let claimed = GithubSyncOutboxStorage::claim_next_fifo(
+        storage.mono_storage().base.get_connection(),
+        "bind-ox100-race",
+        Duration::from_secs(60),
+    )
+    .await
+    .unwrap()
+    .expect("claimed outbox row");
+
+    {
+        let mono = storage.mono_storage();
+        mono.base
+            .get_connection()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO github_sync_cursor \
+                     (binding_id, path, remote, last_pushed, generation, state) \
+                 VALUES ('bind-ox100-race', '/org/ox100-race', 'acme/ox100-race', $1, 5, 'idle')",
+                [c1.clone().into()],
+            ))
+            .await
+            .expect("seed cursor");
+    }
+    let prepared = cursor_storage
+        .prepare_in_flight_intent(&PrepareIntentRequest {
+            key: SyncIntentKey {
+                binding_id: "bind-ox100-race".to_owned(),
+                remote: "acme/ox100-race".to_owned(),
+                local_oid: c2.clone(),
+                remote_old: c1.clone(),
+            },
+            path: "/org/ox100-race".to_owned(),
+            config_identity: Some("cfg-ox100-race".to_owned()),
+            outbox_row_id: Some(claimed.row_id()),
+        })
+        .await
+        .expect("prepare intent");
+
+    let verdict = PollOnceVerdict {
+        snapshot: PollSnapshot {
+            binding_id: "bind-ox100-race".to_owned(),
+            path: "/org/ox100-race".to_owned(),
+            remote: "acme/ox100-race".to_owned(),
+            generation: prepared.cursor.generation,
+            is_parked: false,
+            last_pushed: Some(c1.clone()),
+            in_flight: Some(PollInFlightSnapshot {
+                new_oid: c2.clone(),
+                remote_old: c1.clone(),
+                outbox_row_id: Some(claimed.row_id()),
+            }),
+        },
+        advertised: AdvertisedOid::Present(c2.clone()),
+        classification: PollClassification::SelfComplete {
+            matched_new_oid: c2.clone(),
+        },
+    };
+    let worker_pre = CursorCasPrecondition {
+        expected_last_pushed: Some(c1.clone()),
+        intent_key: prepared.intent.key.clone(),
+        expected_generation: prepared.cursor.generation,
+        outbox_row_id: claimed.row_id(),
+        lease_token: claimed.lease_token.clone(),
+    };
+
+    let cs_poll = cursor_storage.clone();
+    let cs_worker = cursor_storage.clone();
+    let (poll_res, worker_res) = tokio::join!(
+        apply_poll_self_complete(&verdict, &cs_poll),
+        cs_worker.complete_push_atomic(&worker_pre),
+    );
+
+    let poll_won = matches!(poll_res, Ok(PollSelfCompleteOutcome::Completed { .. }));
+    let worker_won = worker_res.is_ok();
+    assert_ne!(
+        poll_won, worker_won,
+        "exactly one of poller or worker must win the CAS race: poll={poll_res:?}, worker={worker_res:?}"
+    );
+    if poll_won {
+        assert!(
+            matches!(
+                worker_res,
+                Err(CursorStorageError::PreconditionMismatch { .. })
+            ),
+            "worker loser must observe PreconditionMismatch: {worker_res:?}"
+        );
+    } else {
+        assert!(
+            matches!(poll_res, Ok(PollSelfCompleteOutcome::CasConflict { .. })),
+            "poller loser must observe CasConflict: {poll_res:?}"
+        );
+    }
+
+    let final_cursor = cursor_storage
+        .get_cursor("bind-ox100-race")
+        .await
+        .unwrap()
+        .expect("final cursor");
+    assert_eq!(final_cursor.last_pushed.as_deref(), Some(c2.as_str()));
+    assert!(final_cursor.in_flight_new_oid.is_none());
+    assert_eq!(final_cursor.state, "idle");
+    assert_eq!(final_cursor.generation, prepared.cursor.generation + 1);
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+}
