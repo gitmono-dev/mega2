@@ -715,6 +715,83 @@ pub struct GithubSyncBindingSnapshot {
     pub oids_by_path: std::collections::BTreeMap<String, Option<String>>,
 }
 
+pub(crate) fn normalize_github_sync_path(path: &str) -> String {
+    let trimmed = path.trim();
+    if trimmed.is_empty() || trimmed == "/" {
+        return "/".to_owned();
+    }
+    let with_leading = if trimmed.starts_with('/') {
+        trimmed.to_owned()
+    } else {
+        format!("/{trimmed}")
+    };
+    let trimmed_trailing = with_leading.trim_end_matches('/');
+    if trimmed_trailing.is_empty() {
+        "/".to_owned()
+    } else {
+        trimmed_trailing.to_owned()
+    }
+}
+
+fn is_pushed_or_ancestor_path(pushed_path: &str, binding_path: &str) -> bool {
+    let pushed = normalize_github_sync_path(pushed_path);
+    let binding = normalize_github_sync_path(binding_path);
+    if binding == "/" {
+        return false;
+    }
+    if binding == pushed {
+        return true;
+    }
+    pushed.starts_with(&binding) && pushed.as_bytes().get(binding.len()) == Some(&b'/')
+}
+
+/// Classify exact-binding `Upsert` outbox candidates for pushed path `P` and
+/// changed ancestors from same-transaction pre/post native `main` snapshots
+/// (`OX-43`). Materialized descendant `Advance` (`OX-152`) and B3 descendant
+/// `Delete` (`OX-69`) are classified separately.
+pub fn classify_github_sync_upserts(
+    pushed_path: &str,
+    pre: &GithubSyncBindingSnapshot,
+    post: &GithubSyncBindingSnapshot,
+    hash_kind: HashKind,
+) -> Result<Vec<crate::callisto::github_sync_outbox::ValidatedOutboxRow>, MegaError> {
+    if pre.bindings != post.bindings {
+        return Err(MegaError::Other(
+            "github_sync pre/post snapshots must share the same frozen binding set".into(),
+        ));
+    }
+    let zero_oid = git_internal::hash::ObjectHash::zero_for_kind(hash_kind).to_string();
+    let mut rows = Vec::new();
+    for binding in &post.bindings.bindings {
+        if !is_pushed_or_ancestor_path(pushed_path, &binding.path) {
+            continue;
+        }
+        let pre_oid = pre
+            .oids_by_path
+            .get(&binding.path)
+            .and_then(|opt| opt.as_deref());
+        let Some(post_oid) = post
+            .oids_by_path
+            .get(&binding.path)
+            .and_then(|opt| opt.as_deref())
+        else {
+            continue;
+        };
+        if pre_oid == Some(post_oid) {
+            continue;
+        }
+        let old_oid = pre_oid.unwrap_or(&zero_oid).to_owned();
+        let candidate = crate::callisto::github_sync_outbox::OutboxRowCandidate::new(
+            binding.clone(),
+            old_oid,
+            post_oid.to_owned(),
+            crate::callisto::github_sync_outbox::OutboxEventKind::Upsert,
+        );
+        rows.push(candidate.validate(hash_kind)?);
+    }
+    Ok(rows)
+}
+
 /// Callback signature invoked when B3 samples the pre-apply native snapshot.
 pub type GithubSyncSnapshotCallback = Arc<dyn Fn(&GithubSyncBindingSnapshot) + Send + Sync>;
 
@@ -11785,5 +11862,353 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[tokio::test]
+    async fn github_sync_change_set_upserts_exact_paths() {
+        use std::sync::Mutex;
+
+        use git_internal::{
+            hash::{HashKind, ObjectHash},
+            internal::object::{
+                blob::Blob,
+                commit::Commit,
+                tree::{Tree, TreeItem, TreeItemMode},
+            },
+        };
+
+        use crate::{
+            callisto::github_sync_outbox::OutboxEventKind,
+            config::{GithubSyncBinding, GithubSyncConfig},
+        };
+
+        // Part 1: Real Postgres B3 push on P = `/org/team/app` verifying exact-path
+        // binding classification for P and changed ancestor `/org/team`, while
+        // unbound ancestor `/org` is not fanned out, descendant `/org/team/app/sub`
+        // is not emitted as Upsert, and sibling `/org/other` + partial prefix `/org/te`
+        // emit nothing.
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::mock();
+        cfg.github_sync = GithubSyncConfig {
+            enabled: true,
+            ssh_host: "github.com".into(),
+            ssh_user: "git".into(),
+            ssh_host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestHostKey".into(),
+            ssh_key_ref: "github-sync-test".into(),
+            bindings: vec![
+                GithubSyncBinding {
+                    id: "b-team".into(),
+                    path: "/org/team".into(),
+                    remote: "git@github.com:org/team.git".into(),
+                },
+                GithubSyncBinding {
+                    id: "b-app".into(),
+                    path: "/org/team/app".into(),
+                    remote: "git@github.com:org/app.git".into(),
+                },
+                GithubSyncBinding {
+                    id: "b-sub".into(),
+                    path: "/org/team/app/sub".into(),
+                    remote: "git@github.com:org/sub.git".into(),
+                },
+                GithubSyncBinding {
+                    id: "b-other".into(),
+                    path: "/org/other".into(),
+                    remote: "git@github.com:org/other.git".into(),
+                },
+                GithubSyncBinding {
+                    id: "b-partial".into(),
+                    path: "/org/te".into(),
+                    remote: "git@github.com:org/te.git".into(),
+                },
+            ],
+            ..GithubSyncConfig::default()
+        };
+        let storage = crate::jupiter::tests::test_storage_with_config(temp.path(), cfg).await;
+        let storage = crate::jupiter::tests::with_test_vault(storage, temp.path()).await;
+
+        let b_sub1 = Blob::from_content_with_kind(HashKind::Sha1, "sub-v1\n").unwrap();
+        let t_sub1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b_sub1.id,
+            "s.txt".into(),
+        )])
+        .unwrap();
+        let t_app1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            t_sub1.id,
+            "sub".into(),
+        )])
+        .unwrap();
+        let t_team1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            t_app1.id,
+            "app".into(),
+        )])
+        .unwrap();
+        let b_other = Blob::from_content_with_kind(HashKind::Sha1, "other\n").unwrap();
+        let t_other = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b_other.id,
+            "o.txt".into(),
+        )])
+        .unwrap();
+        let t_org1 = Tree::from_tree_items(vec![
+            TreeItem::new(TreeItemMode::Tree, t_other.id, "other".into()),
+            TreeItem::new(TreeItemMode::Tree, t_team1.id, "team".into()),
+        ])
+        .unwrap();
+        let t_root1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            t_org1.id,
+            "org".into(),
+        )])
+        .unwrap();
+
+        let c_root1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_root1.id, vec![], "root1").unwrap();
+        let c_org1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_org1.id, vec![], "org1").unwrap();
+        let c_team1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_team1.id, vec![], "team1").unwrap();
+        let c_app1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_app1.id, vec![], "app1").unwrap();
+        let c_sub1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_sub1.id, vec![], "sub1").unwrap();
+        let c_other =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_other.id, vec![], "other").unwrap();
+
+        for b in [&b_sub1, &b_other] {
+            storage
+                .git_service
+                .save_object_from_raw(bytes::Bytes::from(b.data.clone()))
+                .await
+                .unwrap();
+        }
+        storage
+            .mono_storage()
+            .save_mega_trees(
+                vec![
+                    t_sub1.clone(),
+                    t_app1.clone(),
+                    t_team1.clone(),
+                    t_other.clone(),
+                    t_org1.clone(),
+                    t_root1.clone(),
+                ],
+                c_root1.id,
+                None,
+            )
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_commits(
+                vec![
+                    c_root1.clone(),
+                    c_org1.clone(),
+                    c_team1.clone(),
+                    c_app1.clone(),
+                    c_sub1.clone(),
+                    c_other.clone(),
+                ],
+                None,
+            )
+            .await
+            .unwrap();
+        for (idx, (p, c, t)) in [
+            ("/", &c_root1, &t_root1),
+            ("/org", &c_org1, &t_org1),
+            ("/org/team", &c_team1, &t_team1),
+            ("/org/team/app", &c_app1, &t_app1),
+            ("/org/team/app/sub", &c_sub1, &t_sub1),
+            ("/org/other", &c_other, &t_other),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            storage
+                .mono_storage()
+                .save_refs(
+                    mega_refs::Model {
+                        id: (idx + 1) as i64,
+                        path: p.to_string(),
+                        ref_name: MEGA_BRANCH_NAME.to_string(),
+                        ref_commit_hash: c.id.to_string(),
+                        ref_tree_hash: t.id.to_string(),
+                        created_at: chrono::Utc::now().naive_utc(),
+                        updated_at: chrono::Utc::now().naive_utc(),
+                        is_cl: false,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        // Push a new commit to `/org/team/app` that updates `sub/s.txt`.
+        let b_sub2 = Blob::from_content_with_kind(HashKind::Sha1, "sub-v2\n").unwrap();
+        let t_sub2 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b_sub2.id,
+            "s.txt".into(),
+        )])
+        .unwrap();
+        let t_app2 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            t_sub2.id,
+            "sub".into(),
+        )])
+        .unwrap();
+        let c_app2 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_app2.id, vec![c_app1.id], "app2")
+                .unwrap();
+        storage
+            .git_service
+            .save_object_from_raw(bytes::Bytes::from(b_sub2.data.clone()))
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_trees(vec![t_sub2.clone(), t_app2.clone()], c_app2.id, None)
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_commits(vec![c_app2.clone()], None)
+            .await
+            .unwrap();
+
+        let pre_captured: Arc<Mutex<Option<GithubSyncBindingSnapshot>>> =
+            Arc::new(Mutex::new(None));
+        let post_captured: Arc<Mutex<Option<GithubSyncBindingSnapshot>>> =
+            Arc::new(Mutex::new(None));
+        let pre_hook = Arc::clone(&pre_captured);
+        let post_hook = Arc::clone(&post_captured);
+        storage
+            .push_queue_service
+            .set_github_sync_b3_observer(Some(Arc::new(GithubSyncB3Observer {
+                on_pre_snapshot: Some(Arc::new(move |s| {
+                    *pre_hook.lock().unwrap() = Some(s.clone());
+                })),
+                on_post_snapshot: Some(Arc::new(move |s| {
+                    *post_hook.lock().unwrap() = Some(s.clone());
+                })),
+            })));
+
+        let old_id = c_app1.id.to_string();
+        let new_id = c_app2.id.to_string();
+        let payload = PushPayload {
+            n: 1,
+            commits: vec![new_id.clone()],
+            fork_base: Some(old_id.clone()),
+        };
+        let id = wh03_enqueue_push(&storage, "/org/team/app", &old_id, &new_id, &payload).await;
+        let outcome = wh03_exec(&storage, id).await;
+        assert!(
+            matches!(outcome, ExecuteOutcome::Done { .. }),
+            "{outcome:?}"
+        );
+
+        let pre = pre_captured.lock().unwrap().clone().expect("pre snapshot");
+        let post = post_captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("post snapshot");
+
+        let upserts =
+            classify_github_sync_upserts("/org/team/app", &pre, &post, HashKind::Sha1).unwrap();
+        assert_eq!(
+            upserts.len(),
+            2,
+            "only exact configured P and changed ancestor `/org/team` should be classified as Upsert"
+        );
+
+        let team_row = upserts
+            .iter()
+            .find(|r| r.candidate().identity.path == "/org/team")
+            .expect("ancestor /org/team upsert");
+        assert_eq!(team_row.candidate().kind, OutboxEventKind::Upsert);
+        assert_eq!(team_row.candidate().old_oid, c_team1.id.to_string());
+        let expected_team_post = post
+            .oids_by_path
+            .get("/org/team")
+            .unwrap()
+            .clone()
+            .expect("team post oid");
+        assert_eq!(team_row.candidate().new_oid, expected_team_post);
+        assert_ne!(
+            team_row.candidate().new_oid,
+            new_id,
+            "ancestor upsert must use its own post OID, not P's OID"
+        );
+
+        let app_row = upserts
+            .iter()
+            .find(|r| r.candidate().identity.path == "/org/team/app")
+            .expect("pushed path /org/team/app upsert");
+        assert_eq!(app_row.candidate().kind, OutboxEventKind::Upsert);
+        assert_eq!(app_row.candidate().old_oid, old_id);
+        assert_eq!(app_row.candidate().new_oid, new_id);
+
+        // Descendant, sibling, partial prefix, and unbound `/org` must NOT appear.
+        assert!(
+            !upserts
+                .iter()
+                .any(|r| r.candidate().identity.path == "/org/team/app/sub")
+        );
+        assert!(
+            !upserts
+                .iter()
+                .any(|r| r.candidate().identity.path == "/org/other")
+        );
+        assert!(
+            !upserts
+                .iter()
+                .any(|r| r.candidate().identity.path == "/org/te")
+        );
+        assert!(
+            !upserts
+                .iter()
+                .any(|r| r.candidate().identity.path == "/org")
+        );
+
+        // Part 2: Net-zero ancestor & first-create P (`None -> Some`) on SHA-256.
+        let frozen = post.bindings.clone();
+        let sha256_zero = ObjectHash::zero_for_kind(HashKind::Sha256).to_string();
+        let oid_same = "a".repeat(64);
+        let oid_new = "b".repeat(64);
+        let mut pre_map = std::collections::BTreeMap::new();
+        pre_map.insert("/org/team".into(), Some(oid_same.clone()));
+        pre_map.insert("/org/team/app".into(), None);
+        pre_map.insert("/org/team/app/sub".into(), None);
+        pre_map.insert("/org/other".into(), Some("c".repeat(64)));
+        pre_map.insert("/org/te".into(), Some("d".repeat(64)));
+
+        let mut post_map = pre_map.clone();
+        // `/org/team` unchanged (net-zero); `/org/team/app` newly created (`None -> Some`).
+        post_map.insert("/org/team/app".into(), Some(oid_new.clone()));
+        // Even if sibling/partial/descendant changed in map, Upsert classifier ignores them.
+        post_map.insert("/org/team/app/sub".into(), Some("e".repeat(64)));
+        post_map.insert("/org/other".into(), Some("f".repeat(64)));
+        post_map.insert("/org/te".into(), Some("1".repeat(64)));
+
+        let pre_snap = GithubSyncBindingSnapshot {
+            bindings: frozen.clone(),
+            oids_by_path: pre_map,
+        };
+        let post_snap = GithubSyncBindingSnapshot {
+            bindings: frozen,
+            oids_by_path: post_map,
+        };
+        let rows2 =
+            classify_github_sync_upserts("/org/team/app", &pre_snap, &post_snap, HashKind::Sha256)
+                .unwrap();
+        assert_eq!(rows2.len(), 1, "net-zero ancestor must be skipped");
+        assert_eq!(rows2[0].candidate().identity.path, "/org/team/app");
+        assert_eq!(rows2[0].candidate().kind, OutboxEventKind::Upsert);
+        assert_eq!(rows2[0].candidate().old_oid, sha256_zero);
+        assert_eq!(rows2[0].candidate().new_oid, oid_new);
     }
 }

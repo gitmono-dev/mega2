@@ -408,7 +408,10 @@ and samples each path's pre-apply native `refs/heads/main` (`is_cl = false`) via
 `apply_push_in_txn`. `OX-183` reuses that exact frozen binding set inside
 the same B3 transaction to sample the post-apply native `refs/heads/main`
 snapshot immediately after `advance_descendant_refs_with` and before
-`mark_done_if_running_in_txn`.
+`mark_done_if_running_in_txn`. `OX-43` adds `classify_github_sync_upserts`
+to classify exact-match bindings on pushed path `P` and changed ancestors as
+`OutboxEventKind::Upsert` using each path's own post-snapshot OID while
+skipping net-zero paths, siblings, partial prefixes, and descendants.
 
 ### Q2 — pack closure and `have=[last_pushed]`
 
