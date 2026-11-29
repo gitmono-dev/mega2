@@ -603,3 +603,81 @@ N>1 squash 对齐两例并增加 I3；其他缺省配置下的 trunk 用例仍�
 | 5 | run-scoped `测试 DB` | `<run_uuid>` 对应测试数据库/表行 | `<status>` | `<operator> / <UTC RFC 3339> / OX-134 cleanup + absence check>` |
 
 > **终态铁律：** 原歧义 run 永不从 `FAIL/blocked` 改写为 `PASS`；全部五项资源由具名操作员清零并留档后，必须启动带**全新 `run UUID` 与新私有仓库**的新 live run 重新验收。
+
+
+### 具名操作员手工删除前独立身份与权限 Preflight 手册（`OX-203`）
+
+在任何真实 GitHub `POST /user/repos` 或 `POST /orgs/{org}/repos` 发出之前，具名人类操作员必须在**与 runner 完全隔离的独立 shell** 完成自身凭据、账号与目标 namespace 权限 preflight，并产出两份 `mode 0600` 的脱敏 JSON 工件（`operator-preflight.expected.json` 与 `operator-preflight.json`），供 `OX-372`/`OX-385`/`OX-373`/`OX-386`/`OX-374`/`OX-375` 校验放行。本手册不赋予 runner 任何 REST DELETE 能力。
+
+#### 1. 凭据隔离铁律
+- 具名操作员**仅**从本地受限文件 `OX_OPERATOR_TOKEN_FILE`（权限 `0600`）读取自己的 classic PAT；计算 `token_fingerprint_sha256` 时仅移除单个可选末尾 `\r\n` 或 `\n`（不做其他空白 trim），再对精确 bearer token 字节取 64 位小写 SHA-256。
+- **严禁继承** runner 环境变量 `MEGA_TEST_GITHUB_TOKEN`。
+- **严禁继承** `GH_TOKEN`、`GITHUB_TOKEN` 或本地 `gh auth` 缓存（执行前须 `unset MEGA_TEST_GITHUB_TOKEN GH_TOKEN GITHUB_TOKEN`）。
+- Token 原文、完整 `Authorization` header 与任何 secret 绝不得出现在命令行 `argv`、终端日志、`operator-preflight.expected.json`、`operator-preflight.json`、`operator-authority-evidence.json` 或可提交计划证据中。
+
+#### 2. Step A（API 请求前）：生成 Trusted Input `$OX_LIVE_RUN_DIR/operator-preflight.expected.json`（`mode 0600`）
+发出任何 `GET /user` 或 scope 查询请求前，操作员在独立 shell 依据 `OX-143` 持久化 manifest 的 `run_uuid`、预先声明的 `MEGA_TEST_GITHUB_EXPECTED_OPERATOR_LOGIN`、`MEGA_TEST_GITHUB_NAMESPACE_KIND`（`personal|org`）、`MEGA_TEST_GITHUB_NAMESPACE`、带外核实的 `namespace_authority` 与 `OX_OPERATOR_TOKEN_FILE` 字节指纹，原子写入 `mode 0600` 的 `$OX_LIVE_RUN_DIR/operator-preflight.expected.json`。**严禁**由 `/user` 或 `X-OAuth-Scopes` 响应或事后复制 `operator-preflight.json` 生成该文件。
+
+精确 9 字段（禁止未知字段、禁止 secret 原文）：
+```json
+{
+  "schema_version": 1,
+  "run_uuid": "<same-run OX-143 manifest UUID>",
+  "operator_login": "<canonical MEGA_TEST_GITHUB_EXPECTED_OPERATOR_LOGIN>",
+  "namespace_kind": "personal | org",
+  "namespace_owner": "<canonical owner slug>",
+  "namespace_authority": "personal-owner | org-admin-create-delete-verified",
+  "scopes": ["delete_repo", "repo"],
+  "token_fingerprint_sha256": "<64-hex lowercase SHA-256 of bearer token bytes>",
+  "created_at": "<UTC RFC 3339 generated BEFORE /user API request>"
+}
+```
+
+#### 3. Step B（Org Namespace 专属，真实 repo POST 前）：生成 `$OX_LIVE_RUN_DIR/operator-authority-evidence.json`（`mode 0600`）
+- **`personal` namespace：** 由 `GET /user` 返回的 `login` 与 expected owner 相等证明 `namespace_authority=personal-owner`（不要求 org-only 权限证据文件）。
+- **`org` namespace：** 仅 `X-OAuth-Scopes` 名称不足以证明组织内创建/删除私仓权限；具名操作员须在真实 repo POST 前额外写入 `mode 0600` 的 `$OX_LIVE_RUN_DIR/operator-authority-evidence.json`：
+  ```json
+  {
+    "run_uuid": "<same-run UUID>",
+    "operator_login": "<canonical operator login>",
+    "namespace_kind": "org",
+    "namespace_owner": "<canonical org slug>",
+    "authority": "org-admin-create-delete-verified",
+    "verified_at": "<UTC RFC 3339 <= expected.created_at>",
+    "source_refs": [
+      { "file": "org-membership-admin.redacted.json", "sha256": "<64-hex>" },
+      { "file": "org-private-repo-create-policy.redacted.json", "sha256": "<64-hex>" },
+      { "file": "org-repo-delete-policy.redacted.json", "sha256": "<64-hex>" }
+    ]
+  }
+  ```
+  `source_refs` 仅包含脱敏证据文件名与 SHA-256，不含凭证；runner 仅按 `OX-375`/`OX-376` 核验文件、schema、权限、同 run 身份绑定与文件哈希，底层权限充分性由 `OX-118` 人工独立复核。
+
+#### 4. Step C（独立身份查询）：调用 `GET /user` 并原子写入 `$OX_LIVE_RUN_DIR/operator-preflight.json`（`mode 0600`）
+使用 `OX_OPERATOR_TOKEN_FILE` 同一 classic PAT 发起只读 `GET /user`（禁跟随 3xx redirect，凭据经 stdin/文件传入 Python 标准库 `urllib.request`，绝不进 argv），校验响应账号身份与 `X-OAuth-Scopes` 明示 `repo` 与 `delete_repo`（排序去重后精确为 `["delete_repo", "repo"]`，缺任一项或含额外未授权 scope 均拒绝），再通过同目录临时文件 + `fsync` + 原子 `rename` 写入 `mode 0600` 的 `$OX_LIVE_RUN_DIR/operator-preflight.json`（精确 10 字段，禁止未知字段与 token/header/secret 原文）：
+```json
+{
+  "schema_version": 1,
+  "run_uuid": "<same-run UUID>",
+  "repo_owner": "<manifest canonical owner>",
+  "repo_name": "mega2-gs-live-<run_uuid>",
+  "namespace_kind": "personal | org",
+  "operator_login": "<login from GET /user>",
+  "namespace_authority": "personal-owner | org-admin-create-delete-verified",
+  "scopes": ["delete_repo", "repo"],
+  "token_fingerprint_sha256": "<64-hex lowercase SHA-256>",
+  "created_at": "<UTC RFC 3339 >= expected.created_at>"
+}
+```
+任一账号、namespace 权限/作用域不明、鉴权失败、`expected` 与 `artifact` 错配或凭证来源混入 runner/`GH_TOKEN`/`GITHUB_TOKEN` 时，**禁止**任何 live POST 与 `OX-209`，旧 run 保持 `blocked`。
+
+#### 5. `OX-203` 七分支脱敏桌面演练矩阵
+| 分支 | 脱敏输入与模拟回包 | 预期结论 |
+| --- | --- | --- |
+| `OX-203-B1` | 独立 `OX_OPERATOR_TOKEN_FILE`，`/user` 返回 `Alice-Dev` 匹配 personal owner，`X-OAuth-Scopes: repo, delete_repo`，`expected` 与 `artifact` 两份 schema 精确匹配 | `PASS`（允许进入 `OX-373..375`） |
+| `OX-203-B2` | `/user` 返回 `Bob-Other` 与 personal owner `Alice-Dev` 不匹配 | `FAIL / blocked`（禁 live POST 与 `OX-209`） |
+| `OX-203-B3` | `X-OAuth-Scopes: delete_repo`（缺 `repo`） | `FAIL / blocked` |
+| `OX-203-B4` | `X-OAuth-Scopes: repo`（缺 `delete_repo`） | `FAIL / blocked` |
+| `OX-203-B5` | `X-OAuth-Scopes: repo, delete_repo, admin:org`（出现额外 scope） | `FAIL / blocked` |
+| `OX-203-B6` | `expected` 与 `artifact` 的 `operator_login` / `token_fingerprint_sha256` / `scopes` 不一致 | `FAIL / blocked` |
+| `OX-203-B7` | 凭证来源混入 runner `MEGA_TEST_GITHUB_TOKEN`、`GH_TOKEN`、`GITHUB_TOKEN` 或 `gh auth cache` | `FAIL / blocked` |
