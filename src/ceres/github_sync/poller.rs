@@ -1235,6 +1235,134 @@ pub async fn apply_poll_parked_intent_retry(
     }
 }
 
+/// Typed error returned by a full Q4 poll round (`OX-121` / `OX-132`).
+#[derive(Debug)]
+pub enum PollRoundError {
+    /// Read-only advertise or cursor snapshot read failed before dispatch.
+    Once(PollOnceError),
+    /// Cursor CAS storage error (database I/O failure).
+    CursorCas(CursorStorageError),
+}
+
+impl fmt::Display for PollRoundError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Once(err) => write!(f, "poll round once failed: {err}"),
+            Self::CursorCas(err) => write!(f, "poll round cursor CAS failed: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for PollRoundError {}
+
+/// Result of dispatching a single read-only `OX-61` [`PollOnceVerdict`] through
+/// `OX-121`'s exhaustive Q4 state-transition dispatcher (`OX-121` AC-1..AC-4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollRoundDispatchOutcome {
+    /// `SelfComplete` dispatched to `OX-100` (+ best-effort `OX-93` event on commit).
+    SelfComplete {
+        outcome: PollSelfCompleteOutcome,
+        event_disposition: Option<AdmissionDisposition>,
+    },
+    /// `RemoteDiverged` with active `in_flight` dispatched to `OX-92`
+    /// (+ best-effort `OX-93` event on commit).
+    ParkedWithIntent {
+        outcome: PollParkOutcome,
+        event_disposition: Option<AdmissionDisposition>,
+    },
+    /// `RemoteDiverged` without `in_flight` dispatched to `OX-127`
+    /// (+ best-effort `OX-93` event on commit).
+    ParkedWithoutIntent {
+        outcome: PollParkOutcome,
+        event_disposition: Option<AdmissionDisposition>,
+    },
+    /// No cursor transition applied in this round (`RemoteUnchanged`,
+    /// `FirstCreate`, or already-`parked` `RemoteDiverged`).
+    NoTransition,
+}
+
+/// Exhaustive single-round Q4 verdict dispatcher (`OX-121` AC-1..AC-4).
+///
+/// Performs a single exhaustive `match` on `verdict.classification`, executing
+/// at most ONE cursor transition (`OX-100`, `OX-92`, or `OX-127`) plus its
+/// best-effort `OX-93` post-commit event hook. Holds zero SSH or Git write
+/// handles.
+pub async fn dispatch_poll_verdict(
+    verdict: &PollOnceVerdict,
+    cursor_storage: &GithubSyncCursorStorage,
+    emitter: Option<&StorageEventEmitter>,
+) -> Result<PollRoundDispatchOutcome, CursorStorageError> {
+    match &verdict.classification {
+        PollClassification::SelfComplete { .. } => {
+            let outcome = apply_poll_self_complete(verdict, cursor_storage).await?;
+            let event_disposition = emitter.and_then(|em| {
+                CommittedPollTransition::from_self_complete(&outcome)
+                    .and_then(|tx| emit_committed_poll_transition(em, &tx))
+            });
+            Ok(PollRoundDispatchOutcome::SelfComplete {
+                outcome,
+                event_disposition,
+            })
+        }
+        PollClassification::RemoteDiverged {
+            has_in_flight: true,
+            ..
+        } => {
+            let Some(diverged) = DivergedWithIntent::from_verdict(verdict) else {
+                return Ok(PollRoundDispatchOutcome::NoTransition);
+            };
+            let outcome = apply_poll_park_diverged_with_intent(&diverged, cursor_storage).await?;
+            let event_disposition = emitter.and_then(|em| {
+                CommittedPollTransition::from_park(&outcome)
+                    .and_then(|tx| emit_committed_poll_transition(em, &tx))
+            });
+            Ok(PollRoundDispatchOutcome::ParkedWithIntent {
+                outcome,
+                event_disposition,
+            })
+        }
+        PollClassification::RemoteDiverged {
+            has_in_flight: false,
+            ..
+        } => {
+            let Some(diverged) = DivergedWithoutIntent::from_verdict(verdict) else {
+                return Ok(PollRoundDispatchOutcome::NoTransition);
+            };
+            let outcome =
+                apply_poll_park_diverged_without_intent(&diverged, cursor_storage).await?;
+            let event_disposition = emitter.and_then(|em| {
+                CommittedPollTransition::from_park(&outcome)
+                    .and_then(|tx| emit_committed_poll_transition(em, &tx))
+            });
+            Ok(PollRoundDispatchOutcome::ParkedWithoutIntent {
+                outcome,
+                event_disposition,
+            })
+        }
+        PollClassification::RemoteUnchanged { .. } | PollClassification::FirstCreate => {
+            Ok(PollRoundDispatchOutcome::NoTransition)
+        }
+    }
+}
+
+/// Execute one complete Q4 poll round (`OX-61` read-only advertise + snapshot
+/// classification followed by `OX-121` single-transition dispatch and `OX-93`
+/// best-effort event hook). Holds zero Git write handles.
+pub async fn run_poll_round(
+    binding: &GithubSyncBinding,
+    cursor_storage: &GithubSyncCursorStorage,
+    advertiser: &dyn PollAdvertiser,
+    emitter: Option<&StorageEventEmitter>,
+    cancel: &CancellationToken,
+) -> Result<PollRoundDispatchOutcome, PollRoundError> {
+    let verdict = poll_once_classify(binding, cursor_storage, advertiser, cancel)
+        .await
+        .map_err(PollRoundError::Once)?;
+    dispatch_poll_verdict(&verdict, cursor_storage, emitter)
+        .await
+        .map_err(PollRoundError::CursorCas)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

@@ -10823,3 +10823,309 @@ async fn poll_parked_intent_retry_cas() {
     drop_worker_db(&db_name).await;
     mega2_core::github_sync::clear_held();
 }
+
+/// `OX-121` VER-1 (AC-1..AC-4):
+/// - `SelfComplete` dispatches to `OX-100` (+ `OX-93` `self_completed` event).
+/// - `RemoteDiverged` with active `in_flight` dispatches to `OX-92` (+ `OX-93`
+///   `parked` event, preserving `in_flight`/`remote_old`).
+/// - `RemoteDiverged` without `in_flight` dispatches to `OX-127` (+ `OX-93`
+///   `parked` event with `outbox_row_id = None`, zero intent rows created).
+/// - `FirstCreate` and `RemoteUnchanged` (on non-parked bindings) return
+///   `NoTransition` with zero cursor writes and zero events.
+/// - Zero receive-pack write commands sent across the entire test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_round_dispatch_self_and_diverged() {
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            AdmissionDisposition, GithubSyncCursorStorage, PollParkOutcome,
+            PollRoundDispatchOutcome, PollSelfCompleteOutcome, PrepareIntentRequest,
+            SshPollAdvertiser, SyncIntentKey, b3_it::StorageConnector, run_poll_round,
+        },
+    };
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    use tokio_util::sync::CancellationToken;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let zero = "0".repeat(40);
+    let c1 = "1".repeat(40);
+    let c2 = "2".repeat(40);
+    let c3 = "3".repeat(40);
+    let current_tip = Arc::new(Mutex::new(c2.clone()));
+    let received_sessions = Arc::new(Mutex::new(Vec::new()));
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox121.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&received_sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let b_sc = GithubSyncBinding {
+        id: "bind-ox121-sc".to_owned(),
+        path: "/org/ox121-sc".to_owned(),
+        remote: "acme/ox121".to_owned(),
+    };
+    let b_div_intent = GithubSyncBinding {
+        id: "bind-ox121-div-intent".to_owned(),
+        path: "/org/ox121-div-intent".to_owned(),
+        remote: "acme/ox121".to_owned(),
+    };
+    let b_div_no_intent = GithubSyncBinding {
+        id: "bind-ox121-div-no-intent".to_owned(),
+        path: "/org/ox121-div-no-intent".to_owned(),
+        remote: "acme/ox121".to_owned(),
+    };
+    let b_first_create = GithubSyncBinding {
+        id: "bind-ox121-first-create".to_owned(),
+        path: "/org/ox121-first-create".to_owned(),
+        remote: "acme/ox121".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![
+            b_sc.clone(),
+            b_div_intent.clone(),
+            b_div_no_intent.clone(),
+            b_first_create.clone(),
+        ],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    // Seed cursors for self-complete, diverged-with-intent, and diverged-without-intent.
+    {
+        let mono = storage.mono_storage();
+        mono.base
+            .get_connection()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO github_sync_cursor \
+                     (binding_id, path, remote, last_pushed, generation, state) \
+                 VALUES ('bind-ox121-sc', '/org/ox121-sc', 'acme/ox121', $1, 1, 'idle'), \
+                        ('bind-ox121-div-intent', '/org/ox121-div-intent', 'acme/ox121', $1, 1, 'idle'), \
+                        ('bind-ox121-div-no-intent', '/org/ox121-div-no-intent', 'acme/ox121', $1, 2, 'idle')",
+                [c1.clone().into()],
+            ))
+            .await
+            .expect("seed cursors");
+    }
+    cursor_storage
+        .prepare_in_flight_intent(&PrepareIntentRequest {
+            key: SyncIntentKey {
+                binding_id: "bind-ox121-sc".to_owned(),
+                remote: "acme/ox121".to_owned(),
+                local_oid: c2.clone(),
+                remote_old: c1.clone(),
+            },
+            path: "/org/ox121-sc".to_owned(),
+            config_identity: Some("cfg-ox121".to_owned()),
+            outbox_row_id: Some(12101),
+        })
+        .await
+        .expect("prepare sc");
+    cursor_storage
+        .prepare_in_flight_intent(&PrepareIntentRequest {
+            key: SyncIntentKey {
+                binding_id: "bind-ox121-div-intent".to_owned(),
+                remote: "acme/ox121".to_owned(),
+                local_oid: c2.clone(),
+                remote_old: c1.clone(),
+            },
+            path: "/org/ox121-div-intent".to_owned(),
+            config_identity: Some("cfg-ox121".to_owned()),
+            outbox_row_id: Some(12102),
+        })
+        .await
+        .expect("prepare div-intent");
+
+    let delivered = Arc::new(Mutex::new(Vec::<(String, bytes::Bytes)>::new()));
+    let emitter = build_sync_event_emitter_for_it(
+        &storage.config(),
+        "inst-ox121",
+        8,
+        &[
+            "/org/ox121-sc",
+            "/org/ox121-div-intent",
+            "/org/ox121-div-no-intent",
+            "/org/ox121-first-create",
+        ],
+        Arc::new(SyncEventCaptureTransport {
+            delivered: Arc::clone(&delivered),
+        }),
+    );
+    let advertiser = SshPollAdvertiser::new(sync_cfg);
+    let cancel = CancellationToken::new();
+
+    // AC-1: SelfComplete dispatches to OX-100 + OX-93.
+    let res_sc = run_poll_round(&b_sc, &cursor_storage, &advertiser, Some(&emitter), &cancel)
+        .await
+        .expect("round sc");
+    match res_sc {
+        PollRoundDispatchOutcome::SelfComplete {
+            outcome: PollSelfCompleteOutcome::Completed { cursor, .. },
+            event_disposition,
+        } => {
+            assert_eq!(cursor.last_pushed.as_deref(), Some(c2.as_str()));
+            assert_eq!(cursor.state, "idle");
+            assert_eq!(
+                event_disposition,
+                Some(AdmissionDisposition::Accepted {
+                    accepted_targets: 1,
+                    dropped_targets: 0,
+                })
+            );
+        }
+        other => panic!("expected SelfComplete Completed, got {other:?}"),
+    }
+
+    // AC-3: Repeat poll of now-idle `b_sc` (RemoteUnchanged) -> NoTransition.
+    let res_noop = run_poll_round(&b_sc, &cursor_storage, &advertiser, Some(&emitter), &cancel)
+        .await
+        .expect("round unchanged");
+    assert_eq!(res_noop, PollRoundDispatchOutcome::NoTransition);
+
+    // AC-2a: RemoteDiverged WITH intent -> OX-92 + OX-93.
+    *current_tip.lock().unwrap() = c3.clone();
+    let res_div_intent = run_poll_round(
+        &b_div_intent,
+        &cursor_storage,
+        &advertiser,
+        Some(&emitter),
+        &cancel,
+    )
+    .await
+    .expect("round div-intent");
+    match res_div_intent {
+        PollRoundDispatchOutcome::ParkedWithIntent {
+            outcome:
+                PollParkOutcome::Parked {
+                    cursor,
+                    observed_remote_oid,
+                    outbox_row_id,
+                },
+            event_disposition,
+        } => {
+            assert_eq!(cursor.state, "parked");
+            assert_eq!(cursor.in_flight_new_oid.as_deref(), Some(c2.as_str()));
+            assert_eq!(cursor.in_flight_remote_old.as_deref(), Some(c1.as_str()));
+            assert_eq!(observed_remote_oid, c3);
+            assert_eq!(outbox_row_id, Some(12102));
+            assert_eq!(
+                event_disposition,
+                Some(AdmissionDisposition::Accepted {
+                    accepted_targets: 1,
+                    dropped_targets: 0,
+                })
+            );
+        }
+        other => panic!("expected ParkedWithIntent, got {other:?}"),
+    }
+
+    // AC-2b: RemoteDiverged WITHOUT intent -> OX-127 + OX-93.
+    let res_div_no = run_poll_round(
+        &b_div_no_intent,
+        &cursor_storage,
+        &advertiser,
+        Some(&emitter),
+        &cancel,
+    )
+    .await
+    .expect("round div-no-intent");
+    match res_div_no {
+        PollRoundDispatchOutcome::ParkedWithoutIntent {
+            outcome:
+                PollParkOutcome::Parked {
+                    cursor,
+                    observed_remote_oid,
+                    outbox_row_id,
+                },
+            event_disposition,
+        } => {
+            assert_eq!(cursor.state, "parked");
+            assert_eq!(cursor.last_pushed.as_deref(), Some(c1.as_str()));
+            assert!(cursor.in_flight_new_oid.is_none());
+            assert_eq!(observed_remote_oid, c3);
+            assert_eq!(outbox_row_id, None);
+            assert_eq!(
+                event_disposition,
+                Some(AdmissionDisposition::Accepted {
+                    accepted_targets: 1,
+                    dropped_targets: 0,
+                })
+            );
+        }
+        other => panic!("expected ParkedWithoutIntent, got {other:?}"),
+    }
+
+    // AC-3: FirstCreate -> NoTransition (zero cursor row created).
+    *current_tip.lock().unwrap() = zero;
+    let res_fc = run_poll_round(
+        &b_first_create,
+        &cursor_storage,
+        &advertiser,
+        Some(&emitter),
+        &cancel,
+    )
+    .await
+    .expect("round first-create");
+    assert_eq!(res_fc, PollRoundDispatchOutcome::NoTransition);
+    assert!(
+        cursor_storage
+            .get_cursor("bind-ox121-first-create")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    emitter.shutdown().await;
+    let msgs = delivered.lock().unwrap().clone();
+    assert_eq!(msgs.len(), 3, "expected 1 self_completed + 2 parked events");
+    let transitions: Vec<String> = msgs
+        .iter()
+        .map(|(_, body)| {
+            let v: serde_json::Value = serde_json::from_slice(body).unwrap();
+            v["data"]["transition"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(transitions, vec!["self_completed", "parked", "parked"]);
+
+    // AC-4: Zero receive-pack write commands sent.
+    assert!(
+        received_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|s| s.is_empty())
+    );
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}
