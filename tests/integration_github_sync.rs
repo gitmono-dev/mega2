@@ -21147,3 +21147,122 @@ async fn live_two_push_single_invocation_saga_and_proof() {
             .contains("guard_reason=proof_manifest_uuid_mismatch")
     );
 }
+
+/// `OX-237` VER-1 (AC-1):
+/// - Isolated Unix file-mode regression guard proving `live-proof.json` written by
+///   `scripts/github-sync-live.sh` has mode strictly `0600` (zero group/other bits),
+///   even under a permissive parent process umask. Zero GitHub network access.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_proof_file_uses_private_mode() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_dir = tempfile::TempDir::new().expect("run dir");
+    let run_uuid = "23700001-1111-4222-8333-444444444444";
+    let repo_name = format!("mega2-gs-live-{run_uuid}");
+    let oid_1 = "2371237123712371237123712371237123712371";
+    let oid_2 = "2372237223722372237223722372237223722372";
+
+    let manifest_path = run_dir.path().join("manifest.json");
+    std::fs::write(
+        &manifest_path,
+        serde_json::json!({
+            "run_uuid": run_uuid,
+            "namespace_kind": "personal",
+            "canonical_owner": "Alice-Dev",
+            "repo_name": repo_name,
+            "repo_id_state": "confirmed_201",
+            "repo_id": 237001,
+            "repo_node_id": "R_kgDO_OX237",
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let payload = serde_json::json!({
+        "manifest_path": manifest_path.to_str().unwrap(),
+        "first_push_receipt": {
+            "kind": "VerifiedFirstPushReceipt",
+            "run_uuid": run_uuid,
+            "binding_id": "bind-ox237",
+            "oid_1": oid_1,
+            "transport_kind": "mock",
+            "unpack": "ok",
+            "ref_name": "refs/heads/main",
+            "ref_status": "ok",
+            "receive_pack_exit_code": 0,
+        },
+        "incremental_permit": {
+            "kind": "IncrementalPushPreSendPermit",
+            "run_uuid": run_uuid,
+            "binding_id": "bind-ox237",
+            "remote_old_oid": oid_1,
+            "candidate_oid_2": oid_2,
+            "outbox_row_id": 23702,
+            "outbox_status": "pending",
+            "have": [oid_1],
+        },
+        "second_push_receipt": {
+            "kind": "VerifiedSecondPushReceipt",
+            "run_uuid": run_uuid,
+            "binding_id": "bind-ox237",
+            "repo_identity": {
+                "canonical_owner": "Alice-Dev",
+                "repo_name": repo_name,
+                "repo_id": 237001,
+                "repo_node_id": "R_kgDO_OX237",
+            },
+            "oid_1": oid_1,
+            "oid_2": oid_2,
+            "have": [oid_1],
+            "transport_kind": "mock",
+            "unpack": "ok",
+            "ref_name": "refs/heads/main",
+            "ref_status": "ok",
+            "receive_pack_exit_code": 0,
+        },
+    });
+
+    // Run via `bash -c 'umask 0022; exec "$@"'` to prove 0600 does NOT rely on caller umask.
+    let mut child = std::process::Command::new("bash")
+        .args([
+            "-c",
+            "umask 0022; exec \"$1\" --two-push-saga-mock",
+            "ox237",
+            script.to_str().unwrap(),
+        ])
+        .env("MEGA_TEST_GITHUB_LIVE", "1")
+        .env("OX_LIVE_RUN_DIR", run_dir.path())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn saga");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "saga failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let proof_path = run_dir.path().join("live-proof.json");
+    assert!(proof_path.is_file());
+    let mode = std::fs::metadata(&proof_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(
+        mode & 0o077,
+        0,
+        "AC-1: live-proof.json must have zero group/other permission bits, got {mode:04o}"
+    );
+    assert_eq!(
+        mode, 0o600,
+        "AC-1: live-proof.json must be strictly mode 0600, got {mode:04o}"
+    );
+}
