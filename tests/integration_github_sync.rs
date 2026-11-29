@@ -1160,3 +1160,405 @@ async fn worker_success_requires_full_report_and_trailer() {
     drop_worker_db(&db_name).await;
     mega2_core::github_sync::clear_held();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_failure_preserves_outbox_and_cursor_then_retries_same_row() {
+    use git_internal::{
+        hash::HashKind,
+        internal::object::{
+            blob::Blob,
+            commit::Commit,
+            tree::{Tree, TreeItem, TreeItemMode},
+        },
+    };
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            GithubSyncCursorStorage, GithubSyncWorker, WorkerAttemptOutcome,
+            b3_it::{
+                BindingIdentitySnapshot, GithubSyncOutboxEntity, GithubSyncOutboxStorage,
+                OutboxEventKind, OutboxRowCandidate, StorageConnector,
+            },
+        },
+    };
+    use sea_orm::{EntityTrait, TransactionTrait};
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let zero_oid = "0".repeat(40);
+    let current_tip = Arc::new(Mutex::new(zero_oid.clone()));
+    let received_sessions = Arc::new(Mutex::new(Vec::new()));
+
+    // Attempt 1: GS-15 `ng refs/heads/main` rejection (exit 0, tip NOT advanced).
+    // Attempt 2: SSH non-zero exit status (exit 1, tip NOT advanced).
+    // Attempt 3: Default full success (`unpack ok` + `ok refs/heads/main` + exit 0).
+    let mut ng_report = pkt_line("unpack ok\n");
+    ng_report.extend_from_slice(&pkt_line("ng refs/heads/main transient hook error\n"));
+    ng_report.extend_from_slice(b"0000");
+
+    let mut scripted = std::collections::VecDeque::new();
+    scripted.push_back((ng_report, 0, false));
+    scripted.push_back((ok_report_bytes(), 1, false));
+
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox235.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&received_sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(scripted)),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let binding = GithubSyncBinding {
+        id: "bind-ox235".to_owned(),
+        path: "/org/ox235".to_owned(),
+        remote: "acme/ox235".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://github_sync/key".to_owned(),
+        bindings: vec![binding.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+
+    let b1 = Blob::from_content_with_kind(HashKind::Sha1, "ox235-v1\n").unwrap();
+    let t1 = Tree::from_tree_items(vec![TreeItem::new(
+        TreeItemMode::Blob,
+        b1.id,
+        "f.txt".into(),
+    )])
+    .unwrap();
+    let c1 = Commit::from_tree_id_with_kind(HashKind::Sha1, t1.id, vec![], "ox235 c1").unwrap();
+    storage
+        .git_service
+        .save_object_from_raw(bytes::Bytes::from(b1.data.clone()))
+        .await
+        .unwrap();
+    storage
+        .mono_storage()
+        .save_mega_trees(vec![t1], c1.id, None)
+        .await
+        .unwrap();
+    storage
+        .mono_storage()
+        .save_mega_commits(vec![c1.clone()], None)
+        .await
+        .unwrap();
+
+    let identity = BindingIdentitySnapshot::capture(&sync_cfg, &binding);
+    let candidate = OutboxRowCandidate::new(
+        identity,
+        zero_oid.clone(),
+        c1.id.to_string(),
+        OutboxEventKind::Upsert,
+    )
+    .validate(HashKind::Sha1)
+    .unwrap();
+    let outbox_row_id = {
+        let mono = storage.mono_storage();
+        let txn = mono.get_connection().begin().await.unwrap();
+        let res = GithubSyncOutboxStorage::insert_in_txn(&txn, 3001, &candidate)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        res.model().row_id
+    };
+
+    let worker = GithubSyncWorker::new(storage.clone(), cache, sync_cfg)
+        .with_lease_ttl(Duration::from_millis(5));
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+    let mono = storage.mono_storage();
+    let conn = mono.get_connection();
+
+    // Attempt 1: GS-15 `ng` fails -> outbox stays pending, cursor `last_pushed`/generation unchanged.
+    let out1 = worker
+        .process_next_for_binding("bind-ox235")
+        .await
+        .expect("attempt 1");
+    assert!(matches!(
+        out1,
+        WorkerAttemptOutcome::Failed { row_id, .. } if row_id == outbox_row_id
+    ));
+    let row_after_1 = GithubSyncOutboxEntity::find_by_id(outbox_row_id)
+        .one(conn)
+        .await
+        .unwrap()
+        .expect("outbox row exists");
+    assert!(
+        row_after_1.completed_at.is_none(),
+        "outbox must stay pending"
+    );
+    let lease_1 = row_after_1.lease_owner.clone().expect("lease 1 recorded");
+    let cur_after_1 = cursor_storage
+        .get_cursor("bind-ox235")
+        .await
+        .unwrap()
+        .expect("cursor exists");
+    assert_eq!(cur_after_1.last_pushed, None);
+    assert_eq!(cur_after_1.generation, 0);
+
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    // Attempt 2: Re-claims SAME outbox row with a fresh lease token; SSH non-zero exit fails.
+    let out2 = worker
+        .process_next_for_binding("bind-ox235")
+        .await
+        .expect("attempt 2");
+    assert!(matches!(
+        out2,
+        WorkerAttemptOutcome::Failed { row_id, .. } if row_id == outbox_row_id
+    ));
+    let row_after_2 = GithubSyncOutboxEntity::find_by_id(outbox_row_id)
+        .one(conn)
+        .await
+        .unwrap()
+        .expect("outbox row exists");
+    assert!(row_after_2.completed_at.is_none());
+    let lease_2 = row_after_2.lease_owner.clone().expect("lease 2 recorded");
+    assert_ne!(lease_2, lease_1, "retry must acquire a fresh lease token");
+    let cur_after_2 = cursor_storage
+        .get_cursor("bind-ox235")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cur_after_2.last_pushed, None);
+    assert_eq!(cur_after_2.generation, 0);
+
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    // Attempt 3: Re-claims SAME outbox row with fresh lease token -> succeeds and advances cursor ONCE!
+    let out3 = worker
+        .process_next_for_binding("bind-ox235")
+        .await
+        .expect("attempt 3");
+    assert!(matches!(
+        out3,
+        WorkerAttemptOutcome::Pushed {
+            row_id,
+            generation: 1,
+            ..
+        } if row_id == outbox_row_id
+    ));
+    let row_after_3 = GithubSyncOutboxEntity::find_by_id(outbox_row_id)
+        .one(conn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row_after_3.completed_at.is_some());
+    assert_ne!(row_after_3.lease_owner.as_deref(), Some(lease_2.as_str()));
+    let cur_after_3 = cursor_storage
+        .get_cursor("bind-ox235")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cur_after_3.last_pushed.as_deref(),
+        Some(c1.id.to_string().as_str())
+    );
+    assert_eq!(cur_after_3.generation, 1);
+    assert_eq!(cur_after_3.in_flight_new_oid, None);
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stale_worker_failure_cannot_complete_reclaimed_outbox() {
+    use git_internal::{
+        hash::HashKind,
+        internal::object::{
+            blob::Blob,
+            commit::Commit,
+            tree::{Tree, TreeItem, TreeItemMode},
+        },
+    };
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            GithubSyncCursorStorage, GithubSyncWorker, WorkerAttemptOutcome,
+            b3_it::{
+                BindingIdentitySnapshot, GithubSyncOutboxEntity, GithubSyncOutboxStorage,
+                OutboxEventKind, OutboxRowCandidate, StorageConnector,
+            },
+        },
+    };
+    use sea_orm::{EntityTrait, TransactionTrait};
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let zero_oid = "0".repeat(40);
+    let current_tip = Arc::new(Mutex::new(zero_oid.clone()));
+    let received_sessions = Arc::new(Mutex::new(Vec::new()));
+
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox235-stale.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&received_sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let binding = GithubSyncBinding {
+        id: "bind-stale".to_owned(),
+        path: "/org/stale".to_owned(),
+        remote: "acme/ox235-stale".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://github_sync/key".to_owned(),
+        bindings: vec![binding.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+
+    let b1 = Blob::from_content_with_kind(HashKind::Sha1, "ox235-stale\n").unwrap();
+    let t1 = Tree::from_tree_items(vec![TreeItem::new(
+        TreeItemMode::Blob,
+        b1.id,
+        "s.txt".into(),
+    )])
+    .unwrap();
+    let c1 = Commit::from_tree_id_with_kind(HashKind::Sha1, t1.id, vec![], "stale c1").unwrap();
+    storage
+        .git_service
+        .save_object_from_raw(bytes::Bytes::from(b1.data.clone()))
+        .await
+        .unwrap();
+    storage
+        .mono_storage()
+        .save_mega_trees(vec![t1], c1.id, None)
+        .await
+        .unwrap();
+    storage
+        .mono_storage()
+        .save_mega_commits(vec![c1.clone()], None)
+        .await
+        .unwrap();
+
+    let identity = BindingIdentitySnapshot::capture(&sync_cfg, &binding);
+    let candidate = OutboxRowCandidate::new(
+        identity,
+        zero_oid.clone(),
+        c1.id.to_string(),
+        OutboxEventKind::Upsert,
+    )
+    .validate(HashKind::Sha1)
+    .unwrap();
+    let outbox_row_id = {
+        let mono = storage.mono_storage();
+        let txn = mono.get_connection().begin().await.unwrap();
+        let res = GithubSyncOutboxStorage::insert_in_txn(&txn, 3002, &candidate)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        res.model().row_id
+    };
+
+    let worker = GithubSyncWorker::new(storage.clone(), cache, sync_cfg)
+        .with_lease_ttl(Duration::from_millis(5));
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+    let mono = storage.mono_storage();
+    let conn = mono.get_connection();
+
+    // Holder 1 claims the outbox row, then its lease expires and Holder 2 reclaims it!
+    let stale_claim = worker
+        .claim_next_for_binding("bind-stale")
+        .await
+        .unwrap()
+        .expect("holder 1 claim");
+    tokio::time::sleep(Duration::from_millis(15)).await;
+    let active_claim = worker
+        .claim_next_for_binding("bind-stale")
+        .await
+        .unwrap()
+        .expect("holder 2 takeover claim");
+    assert_eq!(stale_claim.row_id(), outbox_row_id);
+    assert_eq!(active_claim.row_id(), outbox_row_id);
+    assert_ne!(stale_claim.lease_token, active_claim.lease_token);
+
+    // Stale Holder 1 attempts to execute & complete the row -> MUST fail at OX-186/OX-14
+    // lease fence without marking outbox completed or advancing cursor!
+    let stale_outcome = worker
+        .process_claimed_row(stale_claim)
+        .await
+        .expect("stale attempt returns Failed");
+    assert!(
+        matches!(stale_outcome, WorkerAttemptOutcome::Failed { row_id, .. } if row_id == outbox_row_id),
+        "stale lease holder must fail completion fence: {stale_outcome:?}"
+    );
+    let row_after_stale = GithubSyncOutboxEntity::find_by_id(outbox_row_id)
+        .one(conn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        row_after_stale.completed_at.is_none(),
+        "stale holder must never complete reclaimed outbox row"
+    );
+    assert_eq!(
+        row_after_stale.lease_owner.as_deref(),
+        Some(active_claim.lease_token.as_str()),
+        "stale holder must never overwrite Holder 2's active lease"
+    );
+    let cur_after_stale = cursor_storage
+        .get_cursor("bind-stale")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cur_after_stale.last_pushed, None);
+    assert_eq!(cur_after_stale.generation, 0);
+
+    // Now active Holder 2 runs with its valid lease -> sees GitHub already accepted `c1`
+    // and self-completes via OX-36/OX-14, advancing cursor ONCE and completing outbox!
+    let active_outcome = worker
+        .process_claimed_row(active_claim)
+        .await
+        .expect("active holder completes cleanly");
+    assert!(
+        matches!(
+            active_outcome,
+            WorkerAttemptOutcome::SelfCompleted {
+                row_id,
+                generation: 1,
+                ..
+            } if row_id == outbox_row_id
+        ),
+        "active holder must converge via self-complete: {active_outcome:?}"
+    );
+    let row_final = GithubSyncOutboxEntity::find_by_id(outbox_row_id)
+        .one(conn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(row_final.completed_at.is_some());
+    let cur_final = cursor_storage
+        .get_cursor("bind-stale")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        cur_final.last_pushed.as_deref(),
+        Some(c1.id.to_string().as_str())
+    );
+    assert_eq!(cur_final.generation, 1);
+    assert_eq!(cur_final.in_flight_new_oid, None);
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}

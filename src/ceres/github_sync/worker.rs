@@ -406,16 +406,23 @@ impl GithubSyncWorker {
     }
 
     /// Claim the oldest uncompleted outbox row for `binding_id` via `OX-34`
+    /// FIFO lease (committing the claim txn before network I/O) (`OX-01`, `OX-235`).
+    pub async fn claim_next_for_binding(
+        &self,
+        binding_id: &str,
+    ) -> Result<Option<ClaimedOutboxRow>, MegaError> {
+        let conn = self.storage.mono_storage().get_connection().clone();
+        Ok(GithubSyncOutboxStorage::claim_next_fifo(&conn, binding_id, self.lease_ttl).await?)
+    }
+
+    /// Claim the oldest uncompleted outbox row for `binding_id` via `OX-34`
     /// FIFO lease (committing the claim txn before network I/O) and process one
     /// outbound sync attempt (`OX-01`).
     pub async fn process_next_for_binding(
         &self,
         binding_id: &str,
     ) -> Result<WorkerAttemptOutcome, MegaError> {
-        let conn = self.storage.mono_storage().get_connection().clone();
-        let Some(claimed) =
-            GithubSyncOutboxStorage::claim_next_fifo(&conn, binding_id, self.lease_ttl).await?
-        else {
+        let Some(claimed) = self.claim_next_for_binding(binding_id).await? else {
             return Ok(WorkerAttemptOutcome::Idle);
         };
         self.process_claimed_row(claimed).await
