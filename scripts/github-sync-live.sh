@@ -696,6 +696,153 @@ print(json.dumps({
 '
 }
 
+# OX-22 AC-1..AC-4: Generate a run-scoped Ed25519 keypair under a 0700 run dir
+# with 0600 private key permissions and register a writable (read_only=false)
+# repo-scoped deploy key strictly against an OX-98 ManualCleanupIdentityTarget.
+# PAT is used strictly for fixture REST and never passed to the SSH worker.
+register_deploy_key_adapter_from_stdin() {
+    require_loopback_api_base_while_dispatch_disabled
+    local api_base="${MEGA_TEST_GITHUB_API_BASE:-https://api.github.com}"
+    local run_root="${MEGA_TEST_GITHUB_RUN_ROOT:-${TMPDIR:-/tmp}/mega2-gs-live-runs}"
+
+    local validated_meta
+    if ! validated_meta="$(python3 -c '
+import json, sys
+
+def fail(reason):
+    print(f"guard_stage=deploy_key_target guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    t = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_target_json")
+
+if not isinstance(t, dict) or t.get("kind") != "ManualCleanupIdentityTarget":
+    fail("missing_ox98_target")
+if t.get("runner_delete_allowed") is not False:
+    fail("invalid_delete_flag")
+run_uuid = t.get("run_uuid")
+owner = t.get("canonical_owner")
+repo_name = t.get("repo_name")
+repo_id = t.get("repo_id")
+if (
+    not isinstance(run_uuid, str) or not run_uuid or "/" in run_uuid or ".." in run_uuid
+    or not isinstance(owner, str) or not owner or "/" in owner
+    or not isinstance(repo_name, str) or not repo_name or "/" in repo_name or run_uuid not in repo_name
+    or type(repo_id) is not int or repo_id <= 0
+):
+    fail("incomplete_ox98_target")
+
+print(f"{run_uuid}\t{owner}\t{repo_name}\t{repo_id}")
+')"; then
+        exit 4
+    fi
+
+    local target_uuid target_owner target_repo target_repo_id
+    IFS=$'\t' read -r target_uuid target_owner target_repo target_repo_id <<<"$validated_meta"
+
+    local old_umask
+    old_umask="$(umask)"
+    umask 077
+    mkdir -p "$run_root"
+    local run_dir="${run_root}/${target_uuid}"
+    mkdir -p "$run_dir"
+    chmod 0700 "$run_dir"
+
+    local priv_key="${run_dir}/id_ed25519"
+    local pub_key="${run_dir}/id_ed25519.pub"
+    rm -f "$priv_key" "$pub_key"
+    if ! ssh-keygen -q -t ed25519 -N "" -C "mega2-github-sync" -f "$priv_key" >/dev/null 2>&1; then
+        umask "$old_umask"
+        emit_guard "deploy_key_gen" "ssh_keygen_failed" "failed to generate ed25519 keypair"
+        exit 4
+    fi
+    chmod 0600 "$priv_key" "$pub_key"
+    umask "$old_umask"
+
+    local pub_key_line
+    pub_key_line="$(tr -d '\r\n' <"$pub_key")"
+
+    local request_path="/repos/${target_owner}/${target_repo}/keys"
+    if ! MEGA_API_BASE="$api_base" \
+        MEGA_REQ_PATH="$request_path" \
+        MEGA_RUN_UUID="$target_uuid" \
+        MEGA_RUN_DIR="$run_dir" \
+        MEGA_PRIV_KEY_PATH="$priv_key" \
+        MEGA_PUB_KEY="$pub_key_line" \
+        MEGA_TARGET_FULL_NAME="${target_owner}/${target_repo}" \
+        python3 -c '
+import json, os, sys, urllib.error, urllib.request
+
+api_base = os.environ["MEGA_API_BASE"].rstrip("/")
+req_path = os.environ["MEGA_REQ_PATH"]
+token = os.environ["MEGA_TEST_GITHUB_TOKEN"]
+run_uuid = os.environ["MEGA_RUN_UUID"]
+run_dir = os.environ["MEGA_RUN_DIR"]
+priv_key_path = os.environ["MEGA_PRIV_KEY_PATH"]
+pub_key = os.environ["MEGA_PUB_KEY"]
+target_full_name = os.environ["MEGA_TARGET_FULL_NAME"]
+
+url = f"{api_base}{req_path}"
+body = json.dumps({
+    "title": f"mega2-gs-live-{run_uuid}",
+    "key": pub_key,
+    "read_only": False,
+}).encode("utf-8")
+
+req = urllib.request.Request(
+    url,
+    data=body,
+    method="POST",
+    headers={
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "Content-Type": "application/json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "mega2-github-sync-live-harness",
+    },
+)
+
+try:
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        status = resp.status
+        raw = resp.read().decode("utf-8", errors="replace")
+except urllib.error.HTTPError as exc:
+    status = exc.code
+    raw = exc.read().decode("utf-8", errors="replace")
+except Exception as exc:
+    print(f"guard_stage=deploy_key_create guard_reason=transport_error detail={type(exc).__name__}", file=sys.stderr)
+    sys.exit(4)
+
+if status != 201:
+    print(f"guard_stage=deploy_key_create guard_reason=unexpected_http_status status={status}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    parsed = json.loads(raw)
+except Exception:
+    print("guard_stage=deploy_key_create guard_reason=invalid_json", file=sys.stderr)
+    sys.exit(4)
+
+print(json.dumps({
+    "kind": "DeployKeyRegistrationResult",
+    "http_status": 201,
+    "run_uuid": run_uuid,
+    "run_dir": run_dir,
+    "private_key_path": priv_key_path,
+    "public_key": pub_key,
+    "target_full_name": target_full_name,
+    "request_path": req_path,
+    "read_only": False,
+    "pat_passed_to_worker": False,
+    "raw_payload": parsed,
+}))
+'; then
+        exit 4
+    fi
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -708,7 +855,7 @@ main() {
     local mode="--live"
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target)
+            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter)
                 mode="$1"
                 shift
                 ;;
@@ -746,6 +893,11 @@ main() {
 
     # OX-119 AC-1..AC-2: Verify test-side PAT presence before any REST or SSH call.
     require_live_pat_present
+
+    if [[ "$mode" == "--register-deploy-key-adapter" ]]; then
+        register_deploy_key_adapter_from_stdin
+        exit 0
+    fi
 
     # OX-149 AC-1..AC-3: Validate namespace syntax before any REST or SSH call.
     require_valid_namespace_syntax

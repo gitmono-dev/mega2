@@ -13657,3 +13657,256 @@ async fn live_cleanup_target_rejects_reuse() {
         );
     }
 }
+
+/// `OX-22` VER-1 (AC-1..AC-4):
+/// - Generates a run-scoped Ed25519 identity inside a `0700` run directory with
+///   a `0600` private key file, never leaking private key or PAT material.
+/// - Reloading the private key into the product SSH key hold yields the exact
+///   OpenSSH public key sent to the mock `POST /repos/{owner}/{repo}/keys` endpoint.
+/// - Strictly addresses only an `OX-98` `ManualCleanupIdentityTarget` with
+///   `read_only == false`, rejecting non-`OX-98` targets with zero HTTP requests.
+/// - PAT is restricted strictly to the fixture REST header and never enters
+///   the product SSH worker hold.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_deploy_key_matches_held_key() {
+    use std::{io::Write, os::unix::fs::PermissionsExt};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let _hold = IT_HOLD.lock().await;
+    mega2_core::github_sync::clear_held();
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_root = tempfile::TempDir::new().expect("run root tempdir");
+
+    #[derive(Clone, Debug)]
+    struct RecordedReq {
+        method: String,
+        path: String,
+        auth_header: Option<String>,
+        body: String,
+    }
+
+    let recorded = Arc::new(Mutex::new(Vec::<RecordedReq>::new()));
+    let next_status = Arc::new(Mutex::new(201u16));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind mock");
+    let addr = listener.local_addr().expect("mock addr");
+    let rec_srv = Arc::clone(&recorded);
+    let status_srv = Arc::clone(&next_status);
+    let server = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let rec_c = Arc::clone(&rec_srv);
+            let status_c = Arc::clone(&status_srv);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                loop {
+                    let Ok(n) = sock.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let hdr_str = String::from_utf8_lossy(&buf[..pos]);
+                        for line in hdr_str.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.eq_ignore_ascii_case("content-length")
+                            {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(hend) = header_end
+                        && buf.len() >= hend + content_len
+                    {
+                        break;
+                    }
+                }
+                let hend = header_end.unwrap_or(buf.len());
+                let hdr_str = String::from_utf8_lossy(&buf[..hend]).into_owned();
+                let body_str =
+                    String::from_utf8_lossy(&buf[hend..(hend + content_len).min(buf.len())])
+                        .into_owned();
+                let mut lines = hdr_str.lines();
+                let req_line = lines.next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("").to_owned();
+                let path = parts.next().unwrap_or("").to_owned();
+                let mut auth_header = None;
+                for line in lines {
+                    if let Some((k, v)) = line.split_once(':')
+                        && k.eq_ignore_ascii_case("authorization")
+                    {
+                        auth_header = Some(v.trim().to_owned());
+                    }
+                }
+                rec_c.lock().unwrap().push(RecordedReq {
+                    method,
+                    path,
+                    auth_header,
+                    body: body_str,
+                });
+
+                let code = *status_c.lock().unwrap();
+                let resp_body = if code == 201 {
+                    r#"{"id":22001,"title":"mega2-gs-live","read_only":false,"verified":true}"#
+                } else {
+                    r#"{"message":"Validation Failed"}"#
+                };
+                let resp = format!(
+                    "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_body}",
+                    resp_body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let pat_secret = "ghp_ox22_fixture_only_secret_9876543210";
+    let uuid = "22000000-1111-4222-8333-444444444444";
+    let repo_name = format!("mega2-gs-live-{uuid}");
+    let ox98_target = serde_json::json!({
+        "kind": "ManualCleanupIdentityTarget",
+        "immutable": true,
+        "runner_delete_allowed": false,
+        "operator_verification_only": true,
+        "run_uuid": uuid,
+        "repo_id": 220099,
+        "node_id": "R_kgDOOX22",
+        "canonical_owner": "Alice-Dev",
+        "repo_name": repo_name,
+        "full_name": format!("Alice-Dev/{repo_name}"),
+    });
+
+    let run_register = |target: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg("--register-deploy-key-adapter")
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("MEGA_TEST_GITHUB_TOKEN", pat_secret)
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{addr}"))
+            .env("MEGA_TEST_GITHUB_RUN_ROOT", run_root.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn deploy key adapter");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(target.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait adapter");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // AC-3 negative check: non-OX-98 target rejected with zero HTTP requests.
+    let (bad_ok, _bad_out, bad_err) = run_register(serde_json::json!({
+        "kind": "BareTarget",
+        "run_uuid": uuid,
+        "canonical_owner": "Alice-Dev",
+        "repo_name": repo_name,
+    }));
+    assert!(!bad_ok, "non-OX-98 target must fail closed");
+    assert!(
+        bad_err.contains("guard_reason=missing_ox98_target"),
+        "stderr={bad_err}"
+    );
+    assert!(
+        recorded.lock().unwrap().is_empty(),
+        "rejected target must send zero HTTP requests"
+    );
+
+    // AC-1..AC-4 positive check: valid OX-98 target -> 0700 dir, 0600 privkey, POST read_only=false, reload matches held key.
+    let (ok, stdout, stderr) = run_register(ox98_target.clone());
+    assert!(ok, "stderr={stderr}");
+    assert!(
+        !stdout.contains(pat_secret),
+        "PAT must not appear in stdout"
+    );
+    assert!(
+        !stderr.contains(pat_secret),
+        "PAT must not appear in stderr"
+    );
+    assert!(
+        !stdout.contains("BEGIN OPENSSH PRIVATE KEY"),
+        "private key must not leak to stdout"
+    );
+
+    let res: serde_json::Value = serde_json::from_str(&stdout).expect("result json");
+    assert_eq!(res["kind"], "DeployKeyRegistrationResult");
+    assert_eq!(res["http_status"], 201);
+    assert_eq!(res["read_only"], false);
+    assert_eq!(res["pat_passed_to_worker"], false);
+
+    let run_dir = std::path::PathBuf::from(res["run_dir"].as_str().expect("run_dir"));
+    let priv_path =
+        std::path::PathBuf::from(res["private_key_path"].as_str().expect("private_key_path"));
+    assert!(priv_path.starts_with(&run_dir));
+
+    // AC-1: Verify strict 0700 dir and 0600 private key file permissions.
+    let dir_mode = std::fs::metadata(&run_dir).unwrap().permissions().mode() & 0o777;
+    let key_mode = std::fs::metadata(&priv_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700, "run dir must be 0700");
+    assert_eq!(key_mode, 0o600, "private key must be 0600");
+
+    // AC-3 & AC-4: Verify recorded mock REST request path, read_only=false, and PAT fixture-only usage.
+    let reqs = recorded.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].method, "POST");
+    assert_eq!(reqs[0].path, format!("/repos/Alice-Dev/{repo_name}/keys"));
+    assert_eq!(
+        reqs[0].auth_header.as_deref(),
+        Some(format!("Bearer {pat_secret}").as_str())
+    );
+    let posted_body: serde_json::Value = serde_json::from_str(&reqs[0].body).expect("posted json");
+    assert_eq!(posted_body["read_only"], false);
+    let posted_pub = posted_body["key"].as_str().expect("posted key");
+
+    // AC-2: Reload private key into product SSH worker hold and confirm exact public key match.
+    let priv_openssh = std::fs::read_to_string(&priv_path).expect("read private key");
+    assert!(
+        !priv_openssh.contains(pat_secret),
+        "private key file must not contain PAT"
+    );
+    mega2_core::github_sync::install_openssh(&priv_openssh).expect("worker reload openssh key");
+    let held_pub = mega2_core::github_sync::held()
+        .expect("held key")
+        .public_openssh()
+        .expect("encode held pubkey");
+    assert_eq!(
+        held_pub, posted_pub,
+        "worker held public key must exactly match registered deploy key"
+    );
+
+    // Non-201 mock response fails closed cleanly.
+    *next_status.lock().unwrap() = 422;
+    let (fail_ok, _fail_out, fail_err) = run_register(ox98_target);
+    assert!(!fail_ok, "non-201 create deploy key must fail closed");
+    assert!(
+        fail_err.contains("guard_reason=unexpected_http_status"),
+        "stderr={fail_err}"
+    );
+    assert!(
+        !fail_err.contains(pat_secret),
+        "PAT must not appear on error stderr"
+    );
+
+    mega2_core::github_sync::clear_held();
+    server.abort();
+}
