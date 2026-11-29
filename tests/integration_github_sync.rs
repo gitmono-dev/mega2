@@ -13026,3 +13026,174 @@ async fn live_repo_create_status() {
 
     srv_task.abort();
 }
+
+/// `OX-42` VER-1 (AC-1..AC-7):
+/// - Accepts valid create=201 payload for personal (ASCII case-insensitive
+///   owner match) and org routes, returning `RepoIdentityCore` with numeric
+///   `repo_id`, `owner`, `repo_name`, `full_name`, and `run_uuid`.
+/// - Rejects non-201 (422), pre-create manifest (`source != "create_201"`),
+///   missing/non-positive/boolean `id`, wrong owner, wrong `full_name`, and
+///   mismatched UUID repo name, returning `null` (None) with zero network traffic.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_repo_identity_payload_guard() {
+    use std::io::Write;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+
+    let run_guard = |input: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg("--guard-repo-identity-core")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn guard");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait guard");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let uuid = "11111111-2222-4333-8444-555555555555";
+    let repo_name = format!("mega2-gs-live-{uuid}");
+
+    // Valid personal create=201 (ASCII case-insensitive owner match).
+    let (ok, stdout, stderr) = run_guard(serde_json::json!({
+        "source": "create_201",
+        "http_status": 201,
+        "run_uuid": uuid,
+        "expected_owner": "Alice-Dev",
+        "expected_repo_name": repo_name,
+        "payload": {
+            "id": 424242,
+            "name": repo_name,
+            "full_name": format!("alice-dev/{repo_name}"),
+            "owner": { "login": "alice-dev" }
+        }
+    }));
+    assert!(ok, "stderr={stderr}");
+    let core: serde_json::Value = serde_json::from_str(&stdout).expect("core json");
+    assert_eq!(core["kind"], "RepoIdentityCore");
+    assert_eq!(core["repo_id"], 424242);
+    assert_eq!(core["owner"], "alice-dev");
+    assert_eq!(core["repo_name"], repo_name);
+
+    // Valid org create=201.
+    let (ok_org, stdout_org, stderr_org) = run_guard(serde_json::json!({
+        "source": "create_201",
+        "http_status": 201,
+        "run_uuid": uuid,
+        "expected_owner": "Acme-Org",
+        "expected_repo_name": repo_name,
+        "payload": {
+            "id": 999001,
+            "name": repo_name,
+            "full_name": format!("Acme-Org/{repo_name}"),
+            "owner": { "login": "Acme-Org" }
+        }
+    }));
+    assert!(ok_org, "stderr={stderr_org}");
+    let core_org: serde_json::Value = serde_json::from_str(&stdout_org).expect("org core json");
+    assert_eq!(core_org["repo_id"], 999001);
+
+    // Negative cases: AC-1 (422), AC-7 (pre_create_manifest), AC-4 (missing/0/bool id),
+    // AC-2 (wrong owner), AC-3 (wrong full_name), AC-5 (wrong UUID repo name).
+    let rejections = [
+        (
+            "non_201_status",
+            serde_json::json!({
+                "source": "create_201",
+                "http_status": 422,
+                "run_uuid": uuid,
+                "expected_owner": "Alice-Dev",
+                "expected_repo_name": repo_name,
+                "payload": { "id": 1, "name": repo_name, "full_name": format!("Alice-Dev/{repo_name}"), "owner": { "login": "Alice-Dev" } }
+            }),
+        ),
+        (
+            "untrusted_source",
+            serde_json::json!({
+                "source": "pre_create_manifest",
+                "http_status": 201,
+                "run_uuid": uuid,
+                "expected_owner": "Alice-Dev",
+                "expected_repo_name": repo_name,
+                "payload": { "id": 1, "name": repo_name, "full_name": format!("Alice-Dev/{repo_name}"), "owner": { "login": "Alice-Dev" } }
+            }),
+        ),
+        (
+            "invalid_repo_id",
+            serde_json::json!({
+                "source": "create_201",
+                "http_status": 201,
+                "run_uuid": uuid,
+                "expected_owner": "Alice-Dev",
+                "expected_repo_name": repo_name,
+                "payload": { "id": 0, "name": repo_name, "full_name": format!("Alice-Dev/{repo_name}"), "owner": { "login": "Alice-Dev" } }
+            }),
+        ),
+        (
+            "invalid_repo_id",
+            serde_json::json!({
+                "source": "create_201",
+                "http_status": 201,
+                "run_uuid": uuid,
+                "expected_owner": "Alice-Dev",
+                "expected_repo_name": repo_name,
+                "payload": { "id": true, "name": repo_name, "full_name": format!("Alice-Dev/{repo_name}"), "owner": { "login": "Alice-Dev" } }
+            }),
+        ),
+        (
+            "owner_mismatch",
+            serde_json::json!({
+                "source": "create_201",
+                "http_status": 201,
+                "run_uuid": uuid,
+                "expected_owner": "Alice-Dev",
+                "expected_repo_name": repo_name,
+                "payload": { "id": 5, "name": repo_name, "full_name": format!("Alice-Dev/{repo_name}"), "owner": { "login": "Evil-Owner" } }
+            }),
+        ),
+        (
+            "full_name_repo_mismatch",
+            serde_json::json!({
+                "source": "create_201",
+                "http_status": 201,
+                "run_uuid": uuid,
+                "expected_owner": "Alice-Dev",
+                "expected_repo_name": repo_name,
+                "payload": { "id": 5, "name": repo_name, "full_name": "Alice-Dev/other-repo", "owner": { "login": "Alice-Dev" } }
+            }),
+        ),
+        (
+            "repo_name_mismatch",
+            serde_json::json!({
+                "source": "create_201",
+                "http_status": 201,
+                "run_uuid": uuid,
+                "expected_owner": "Alice-Dev",
+                "expected_repo_name": repo_name,
+                "payload": { "id": 5, "name": "mega2-gs-live-other-uuid", "full_name": "Alice-Dev/mega2-gs-live-other-uuid", "owner": { "login": "Alice-Dev" } }
+            }),
+        ),
+    ];
+
+    for (expected_reason, payload) in rejections {
+        let (ok, stdout, stderr) = run_guard(payload);
+        assert!(!ok, "case {expected_reason} must fail");
+        assert_eq!(stdout.trim(), "null", "AC-6: failed guard must return null");
+        assert!(
+            stderr.contains(&format!("guard_reason={expected_reason}")),
+            "expected {expected_reason} in stderr: {stderr}"
+        );
+    }
+}

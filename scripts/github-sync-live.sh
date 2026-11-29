@@ -301,6 +301,99 @@ PY
     rm -f "$tmp_body"
 }
 
+# OX-42 AC-1..AC-7: Pure create=201 payload guard producing `RepoIdentityCore`
+# (numeric repo_id, canonical owner, repo_name, full_name, run_uuid). Rejects
+# non-201 responses, pre-create manifests, GET payloads, missing/invalid fields,
+# owner/full_name/UUID-name mismatches, and sends zero REST requests.
+guard_repo_identity_core_from_stdin() {
+    python3 -c '
+import json, sys
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=repo_identity_core guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+# AC-1 & AC-7: Strictly require source == "create_201" and integer HTTP 201.
+if env.get("source") != "create_201":
+    fail("untrusted_source")
+status = env.get("http_status")
+if type(status) is not int or status != 201:
+    fail("non_201_status")
+
+run_uuid = env.get("run_uuid")
+expected_owner = env.get("expected_owner")
+expected_repo_name = env.get("expected_repo_name")
+payload = env.get("payload")
+
+if not isinstance(run_uuid, str) or not run_uuid:
+    fail("missing_run_uuid")
+if not isinstance(expected_owner, str) or not expected_owner:
+    fail("missing_expected_owner")
+if not isinstance(expected_repo_name, str) or not expected_repo_name or run_uuid not in expected_repo_name:
+    fail("invalid_expected_repo_name")
+if not isinstance(payload, dict):
+    fail("invalid_payload_type")
+
+# AC-4: Positive integer repo ID (reject bool/str/<=0/missing).
+repo_id = payload.get("id")
+if type(repo_id) is not int or repo_id <= 0:
+    fail("invalid_repo_id")
+
+# AC-5: Repo name must exactly equal OX-150 per-run UUID repo name.
+repo_name = payload.get("name")
+if not isinstance(repo_name, str) or repo_name != expected_repo_name:
+    fail("repo_name_mismatch")
+
+# AC-2: Owner login must match expected canonical owner (ASCII case-insensitive).
+owner_obj = payload.get("owner")
+if not isinstance(owner_obj, dict):
+    fail("missing_owner")
+owner_login = owner_obj.get("login")
+if not isinstance(owner_login, str) or not owner_login:
+    fail("missing_owner_login")
+try:
+    if owner_login.encode("ascii").lower() != expected_owner.encode("ascii").lower():
+        fail("owner_mismatch")
+except UnicodeEncodeError:
+    fail("non_ascii_owner")
+
+# AC-3: full_name must match expected owner/name (ASCII case-insensitive owner, exact repo name).
+full_name = payload.get("full_name")
+if not isinstance(full_name, str) or "/" not in full_name:
+    fail("invalid_full_name")
+parts = full_name.split("/")
+if len(parts) != 2:
+    fail("invalid_full_name")
+full_owner, full_repo = parts
+try:
+    if full_owner.encode("ascii").lower() != expected_owner.encode("ascii").lower():
+        fail("full_name_owner_mismatch")
+except UnicodeEncodeError:
+    fail("non_ascii_full_name")
+if full_repo != expected_repo_name:
+    fail("full_name_repo_mismatch")
+
+print(json.dumps({
+    "kind": "RepoIdentityCore",
+    "source": "create_201",
+    "run_uuid": run_uuid,
+    "repo_id": repo_id,
+    "owner": owner_login,
+    "repo_name": repo_name,
+    "full_name": full_name,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -313,7 +406,7 @@ main() {
     local mode="--live"
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter)
+            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core)
                 mode="$1"
                 shift
                 ;;
@@ -327,6 +420,12 @@ main() {
                 ;;
         esac
     done
+
+    # Pure offline guard modes (OX-42) require no network and validate stdin directly.
+    if [[ "$mode" == "--guard-repo-identity-core" ]]; then
+        guard_repo_identity_core_from_stdin
+        exit 0
+    fi
 
     # OX-21 AC-1: Fail closed before any REST or SSH request if opt-in is missing.
     require_live_opt_in
