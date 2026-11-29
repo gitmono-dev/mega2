@@ -21669,3 +21669,197 @@ async fn live_operator_preflight_wait_deadline_survives_restart() {
     assert!(err_unk.contains("guard_reason=unprovable_remaining_time"));
     assert!(run_dir.path().is_dir());
 }
+
+/// `OX-373` VER-1 (AC-1..AC-8):
+/// - Accepts exact personal & org schema-v1 `operator-preflight.json` (10 fields)
+///   and `operator-preflight.expected.json` (9 fields) with matching lowercase 64-hex
+///   SHA-256 token fingerprints and zero secret markers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_operator_preflight_schema_v1_accepts_exact_fields() {
+    use std::io::Write as _;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_uuid = "37300001-1111-4222-8333-444444444444";
+    let fp = "a".repeat(64);
+
+    for (ns_kind, owner, authority) in [
+        ("personal", "Alice-Dev", "personal-owner"),
+        ("org", "Acme-Org", "org-admin-create-delete-verified"),
+    ] {
+        let payload = serde_json::json!({
+            "expected": {
+                "schema_version": 1,
+                "run_uuid": run_uuid,
+                "operator_login": "Alice-Dev",
+                "namespace_kind": ns_kind,
+                "namespace_owner": owner,
+                "namespace_authority": authority,
+                "scopes": ["delete_repo", "repo"],
+                "token_fingerprint_sha256": fp,
+                "created_at": "2026-11-30T07:01:00Z",
+            },
+            "artifact": {
+                "schema_version": 1,
+                "run_uuid": run_uuid,
+                "repo_owner": owner,
+                "repo_name": format!("mega2-gs-live-{run_uuid}"),
+                "namespace_kind": ns_kind,
+                "operator_login": "Alice-Dev",
+                "namespace_authority": authority,
+                "scopes": ["delete_repo", "repo"],
+                "token_fingerprint_sha256": fp,
+                "created_at": "2026-11-30T07:01:10Z",
+            },
+        });
+        let mut child = std::process::Command::new(&script)
+            .arg("--validate-operator-preflight-schema-v1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "ns_kind={ns_kind} must pass: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["kind"], "ValidatedOperatorPreflightSchemaV1");
+        assert_eq!(v["schema_version"], 1);
+        assert_eq!(v["namespace_kind"], ns_kind);
+        assert_eq!(v["token_fingerprint_sha256"], fp);
+    }
+}
+
+/// `OX-373` VER-2 (AC-1..AC-8):
+/// - Rejects wrong schema_version (non-1 or bool/string), missing fields, unknown fields,
+///   wrong JSON types, invalid `namespace_kind`, malformed/uppercase SHA-256 fingerprint,
+///   mismatched fingerprint between expected & artifact, malformed JSON, and secret literals.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_operator_preflight_schema_v1_rejects_invalid_fields() {
+    use std::io::Write as _;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_uuid = "37300002-1111-4222-8333-555555555555";
+    let fp_a = "a".repeat(64);
+    let fp_b = "b".repeat(64);
+
+    let base = || {
+        serde_json::json!({
+            "expected": {
+                "schema_version": 1,
+                "run_uuid": run_uuid,
+                "operator_login": "Alice-Dev",
+                "namespace_kind": "personal",
+                "namespace_owner": "Alice-Dev",
+                "namespace_authority": "personal-owner",
+                "scopes": ["delete_repo", "repo"],
+                "token_fingerprint_sha256": fp_a,
+                "created_at": "2026-11-30T07:01:00Z",
+            },
+            "artifact": {
+                "schema_version": 1,
+                "run_uuid": run_uuid,
+                "repo_owner": "Alice-Dev",
+                "repo_name": format!("mega2-gs-live-{run_uuid}"),
+                "namespace_kind": "personal",
+                "operator_login": "Alice-Dev",
+                "namespace_authority": "personal-owner",
+                "scopes": ["delete_repo", "repo"],
+                "token_fingerprint_sha256": fp_a,
+                "created_at": "2026-11-30T07:01:10Z",
+            },
+        })
+    };
+
+    let mut bad_cases: Vec<(&str, serde_json::Value, &str)> = Vec::new();
+    {
+        let mut p = base();
+        p["artifact"]["schema_version"] = serde_json::json!(2);
+        bad_cases.push(("bad_version", p, "artifact_invalid_schema_version"));
+    }
+    {
+        let mut p = base();
+        p["artifact"].as_object_mut().unwrap().remove("repo_name");
+        bad_cases.push(("artifact_missing_field", p, "artifact_missing_fields"));
+    }
+    {
+        let mut p = base();
+        p["artifact"]["extra_field"] = serde_json::json!("x");
+        bad_cases.push(("artifact_unknown_field", p, "artifact_unknown_fields"));
+    }
+    {
+        let mut p = base();
+        p["expected"]["extra_expected"] = serde_json::json!("y");
+        bad_cases.push(("expected_unknown_field", p, "expected_unknown_fields"));
+    }
+    {
+        let mut p = base();
+        p["expected"]["scopes"] = serde_json::json!("repo,delete_repo");
+        bad_cases.push((
+            "expected_scopes_not_array",
+            p,
+            "expected_invalid_scopes_type",
+        ));
+    }
+    {
+        let mut p = base();
+        p["artifact"]["namespace_kind"] = serde_json::json!("enterprise");
+        bad_cases.push(("bad_namespace_kind", p, "artifact_invalid_namespace_kind"));
+    }
+    {
+        let mut p = base();
+        let upper = "A".repeat(64);
+        p["artifact"]["token_fingerprint_sha256"] = serde_json::json!(upper);
+        p["expected"]["token_fingerprint_sha256"] = serde_json::json!(upper);
+        bad_cases.push(("uppercase_fp", p, "artifact_invalid_token_fingerprint"));
+    }
+    {
+        let mut p = base();
+        p["artifact"]["token_fingerprint_sha256"] = serde_json::json!(fp_b);
+        bad_cases.push(("fp_mismatch", p, "token_fingerprint_mismatch"));
+    }
+    {
+        let mut p = base();
+        p["artifact"]["operator_login"] = serde_json::json!("ghp_secret_leaked_token");
+        bad_cases.push(("secret_marker", p, "artifact_secret_marker_forbidden"));
+    }
+    {
+        let mut p = base();
+        p["artifact"] = serde_json::json!("{malformed");
+        bad_cases.push(("malformed_json", p, "artifact_malformed_json"));
+    }
+
+    for (label, payload, expected_reason) in bad_cases {
+        let mut child = std::process::Command::new(&script)
+            .arg("--validate-operator-preflight-schema-v1")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success(), "case {label} must fail");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "null");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!("guard_reason={expected_reason}")),
+            "case {label} stderr={stderr}"
+        );
+    }
+}

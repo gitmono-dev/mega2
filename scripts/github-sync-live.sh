@@ -5616,6 +5616,152 @@ print(json.dumps({
 '
 }
 
+# OX-373 AC-1..AC-8: Strict schema-v1 validator for both API-derived
+# `operator-preflight.json` (exact 10 fields) and pre-request trusted
+# `operator-preflight.expected.json` (exact 9 fields). Enforces integer
+# schema_version==1 (AC-1), exact field sets with zero missing/unknown keys
+# (AC-2, AC-3), strict JSON value types (AC-4), namespace_kind in
+# {personal, org} (AC-5), 64-char lowercase hex SHA-256 token fingerprints
+# (AC-6), zero token/Authorization/secret literals in keys or values (AC-7),
+# and byte-for-byte fingerprint equality between expected & artifact (AC-8).
+validate_operator_preflight_schema_v1_from_stdin() {
+    python3 -c '
+import json, os, re, sys
+
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+ARTIFACT_KEYS = {
+    "schema_version",
+    "run_uuid",
+    "repo_owner",
+    "repo_name",
+    "namespace_kind",
+    "operator_login",
+    "namespace_authority",
+    "scopes",
+    "token_fingerprint_sha256",
+    "created_at",
+}
+EXPECTED_KEYS = {
+    "schema_version",
+    "run_uuid",
+    "operator_login",
+    "namespace_kind",
+    "namespace_owner",
+    "namespace_authority",
+    "scopes",
+    "token_fingerprint_sha256",
+    "created_at",
+}
+SECRET_MARKERS = (
+    "ghp_",
+    "github_pat_",
+    "gho_",
+    "ghs_",
+    "BEGIN OPENSSH PRIVATE KEY",
+    "BEGIN PRIVATE KEY",
+    "Authorization:",
+    "Bearer ",
+)
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=operator_preflight_schema_v1 guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+def load_doc(raw_or_path, label):
+    if isinstance(raw_or_path, str) and os.path.isfile(raw_or_path):
+        raw = open(raw_or_path, "r", encoding="utf-8").read()
+        for m in SECRET_MARKERS:
+            if m in raw:
+                fail(f"{label}_secret_marker_forbidden")
+        try:
+            obj = json.loads(raw)
+        except Exception:
+            fail(f"{label}_malformed_json")
+        return obj, raw
+    elif isinstance(raw_or_path, dict):
+        raw = json.dumps(raw_or_path, sort_keys=True)
+        for m in SECRET_MARKERS:
+            if m in raw:
+                fail(f"{label}_secret_marker_forbidden")
+        return raw_or_path, raw
+    elif isinstance(raw_or_path, str):
+        for m in SECRET_MARKERS:
+            if m in raw_or_path:
+                fail(f"{label}_secret_marker_forbidden")
+        try:
+            obj = json.loads(raw_or_path)
+        except Exception:
+            fail(f"{label}_malformed_json")
+        return obj, raw_or_path
+    else:
+        fail(f"{label}_missing")
+
+def validate_doc(doc, expected_keys, str_keys, label):
+    if not isinstance(doc, dict):
+        fail(f"{label}_not_object")
+    keys = set(doc.keys())
+    if keys != expected_keys:
+        missing = sorted(expected_keys - keys)
+        unknown = sorted(keys - expected_keys)
+        if missing:
+            fail(f"{label}_missing_fields")
+        if unknown:
+            fail(f"{label}_unknown_fields")
+    if type(doc["schema_version"]) is not int or doc["schema_version"] != 1:
+        fail(f"{label}_invalid_schema_version")
+    for k in str_keys:
+        v = doc[k]
+        if not isinstance(v, str) or not v.strip():
+            fail(f"{label}_invalid_type_{k}")
+    scopes = doc["scopes"]
+    if not isinstance(scopes, list) or not all(isinstance(s, str) and s.strip() for s in scopes):
+        fail(f"{label}_invalid_scopes_type")
+    if doc["namespace_kind"] not in ("personal", "org"):
+        fail(f"{label}_invalid_namespace_kind")
+    fp = doc["token_fingerprint_sha256"]
+    if not isinstance(fp, str) or not SHA256_RE.match(fp):
+        fail(f"{label}_invalid_token_fingerprint")
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+artifact, _a_raw = load_doc(env.get("artifact", env.get("artifact_path")), "artifact")
+expected, _e_raw = load_doc(env.get("expected", env.get("expected_path")), "expected")
+
+validate_doc(
+    artifact,
+    ARTIFACT_KEYS,
+    ("run_uuid", "repo_owner", "repo_name", "namespace_kind", "operator_login", "namespace_authority", "token_fingerprint_sha256", "created_at"),
+    "artifact",
+)
+validate_doc(
+    expected,
+    EXPECTED_KEYS,
+    ("run_uuid", "operator_login", "namespace_kind", "namespace_owner", "namespace_authority", "token_fingerprint_sha256", "created_at"),
+    "expected",
+)
+
+# AC-8: Byte-for-byte equality of token_fingerprint_sha256 between expected & artifact.
+if artifact["token_fingerprint_sha256"] != expected["token_fingerprint_sha256"]:
+    fail("token_fingerprint_mismatch")
+
+print(json.dumps({
+    "kind": "ValidatedOperatorPreflightSchemaV1",
+    "schema_version": 1,
+    "namespace_kind": artifact["namespace_kind"],
+    "token_fingerprint_sha256": artifact["token_fingerprint_sha256"],
+    "artifact": artifact,
+    "expected": expected,
+}, sort_keys=True))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live | --cleanup-only --run-uuid <uuid>]
@@ -5630,7 +5776,7 @@ main() {
     local arg_evidence_path=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--worker-two-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--admit-repo-post-delete-read-permit|--verify-repo-absence|--evaluate-same-case-terminal-gate|--held-open-deadline-gate|--two-push-saga-mock|--persist-operator-preflight-wait-marker|--evaluate-operator-preflight-wait-deadline|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
+            --worker-first-push|--worker-incremental-push|--worker-two-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--admit-repo-post-delete-read-permit|--verify-repo-absence|--evaluate-same-case-terminal-gate|--held-open-deadline-gate|--two-push-saga-mock|--persist-operator-preflight-wait-marker|--evaluate-operator-preflight-wait-deadline|--validate-operator-preflight-schema-v1|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
                 mode="$1"
                 shift
                 ;;
@@ -5837,6 +5983,10 @@ main() {
     fi
     if [[ "$mode" == "--evaluate-operator-preflight-wait-deadline" ]]; then
         evaluate_operator_preflight_wait_deadline_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--validate-operator-preflight-schema-v1" ]]; then
+        validate_operator_preflight_schema_v1_from_stdin
         exit 0
     fi
 
