@@ -978,8 +978,11 @@ shape onto a **new** token family, not `git.push_tokens`.
 `GithubSyncOperatorAction`; empty `operator_tokens` or `actions = []` denies all
 operations without blocking startup, and `bindings = ["*"]` never implies any
 action). Presentation is the same Basic-password / Bearer header as
-`authorize_trunk_api_write` (`api_write_auth.rs:58`–`:71`). The
-requester name is `token.name`.
+`authorize_trunk_api_write` (`api_write_auth.rs:58`–`:71`), implemented by
+`authorize_operator_request` (`OX-37`, `src/api/router/github_sync.rs`), which
+classifies missing/unknown tokens as `Unauthenticated`, out-of-scope bindings or
+actions as `ForbiddenBinding` / `ForbiddenAction`, and returns a named
+`AuthorizedOperator` for downstream routes. The requester name is `token.name`.
 
 Not an identity source: session cookies, `UserStorage`, Cedar
 principals, the bootstrap SSH key, `git.push_tokens`, or the

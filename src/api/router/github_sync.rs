@@ -3,7 +3,57 @@
 //! `OX-101`, `OX-15`, `OX-77`, `OX-111`, `OX-154`, `OX-46`, `OX-110`, `OX-135`,
 //! `OX-16`, `OX-45`, `OX-17`, `OX-18`, `OX-117`).
 
-use crate::config::{GithubSyncConfig, GithubSyncOperatorToken};
+use axum::http::{HeaderMap, header::AUTHORIZATION};
+use base64::Engine;
+
+use crate::config::{GithubSyncConfig, GithubSyncOperatorAction, GithubSyncOperatorToken};
+
+/// Structured operator authentication/authorization classification (`OX-37`).
+///
+/// Intentionally carries no raw credentials, headers, or unbounded internal
+/// diagnostics so downstream HTTP projection (`OX-76`) stays closed and safe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperatorAuthError {
+    /// Missing or unknown operator token (`OX-37` AC-1, AC-2) -> HTTP 401.
+    Unauthenticated,
+    /// Authenticated token lacks scope for the requested binding (`OX-37` AC-3) -> HTTP 403.
+    ForbiddenBinding,
+    /// Authenticated token lacks scope for the requested action (`OX-37` AC-4) -> HTTP 403.
+    ForbiddenAction,
+}
+
+/// Verified operator identity and checked scope produced by
+/// [`authorize_operator_request`] for downstream handlers (`OX-37` AC-5).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthorizedOperator {
+    pub actor_name: String,
+    pub binding_id: String,
+    pub action: GithubSyncOperatorAction,
+}
+
+/// Extract a presented operator secret from `Authorization: Bearer <token>` or
+/// `Authorization: Basic <base64(user:token)>` (`OX-37`, Q7 AC-1).
+pub fn extract_operator_token_from_headers(headers: &HeaderMap) -> Option<String> {
+    let raw = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok())?;
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed
+        .strip_prefix("Bearer ")
+        .or_else(|| trimmed.strip_prefix("bearer "))
+    {
+        let token = rest.trim();
+        return (!token.is_empty()).then(|| token.to_owned());
+    }
+    let basic_payload = trimmed
+        .strip_prefix("Basic ")
+        .or_else(|| trimmed.strip_prefix("basic "))?;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(basic_payload.trim())
+        .ok()?;
+    let decoded = String::from_utf8(decoded).ok()?;
+    let (_user, password) = decoded.split_once(':')?;
+    let password = password.trim();
+    (!password.is_empty()).then(|| password.to_owned())
+}
 
 /// Resolve an operator token strictly within the `[github_sync].operator_tokens`
 /// credential family (`OX-48` AC-1/AC-2, Q7 AC-1/AC-3).
@@ -22,6 +72,38 @@ pub fn resolve_operator_token_identity<'a>(
         return None;
     }
     sync_cfg.lookup_operator_token(secret)
+}
+
+/// Authenticate and authorize an operator HTTP request against
+/// `[github_sync].operator_tokens` (`OX-37` AC-1..AC-5).
+///
+/// Order:
+/// 1. Missing `Authorization` token -> [`OperatorAuthError::Unauthenticated`].
+/// 2. Unknown token -> [`OperatorAuthError::Unauthenticated`].
+/// 3. Target `binding_id` outside token's `bindings` -> [`OperatorAuthError::ForbiddenBinding`].
+/// 4. Target `action` outside token's `actions` -> [`OperatorAuthError::ForbiddenAction`].
+/// 5. Otherwise returns [`AuthorizedOperator`] with `token.name` and verified scope.
+pub fn authorize_operator_request(
+    sync_cfg: &GithubSyncConfig,
+    headers: &HeaderMap,
+    binding_id: &str,
+    action: GithubSyncOperatorAction,
+) -> Result<AuthorizedOperator, OperatorAuthError> {
+    let presented =
+        extract_operator_token_from_headers(headers).ok_or(OperatorAuthError::Unauthenticated)?;
+    let token = resolve_operator_token_identity(sync_cfg, Some(&presented))
+        .ok_or(OperatorAuthError::Unauthenticated)?;
+    if !token.allows_binding(binding_id) {
+        return Err(OperatorAuthError::ForbiddenBinding);
+    }
+    if !token.allows_action(action) {
+        return Err(OperatorAuthError::ForbiddenAction);
+    }
+    Ok(AuthorizedOperator {
+        actor_name: token.name.clone(),
+        binding_id: binding_id.to_owned(),
+        action,
+    })
 }
 
 #[cfg(test)]
@@ -133,6 +215,141 @@ mod tests {
         assert!(
             resolve_operator_token_identity(&sync_cfg, Some("anonymous")).is_none(),
             "literal 'anonymous' must never resolve to an operator identity"
+        );
+    }
+
+    fn basic_headers(user: &str, password: &str) -> HeaderMap {
+        use base64::Engine;
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(format!("{user}:{password}"));
+        let mut h = HeaderMap::new();
+        h.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Basic {encoded}")).expect("header value"),
+        );
+        h
+    }
+
+    /// `OX-37` VER-1:
+    /// - AC-1: missing token -> `Unauthenticated`.
+    /// - AC-2: unknown token -> `Unauthenticated`.
+    /// - AC-3: recognized token out of binding scope -> `ForbiddenBinding`.
+    /// - AC-4: recognized token out of action scope -> `ForbiddenAction`.
+    /// - AC-5: valid token (Bearer or Basic) -> named `AuthorizedOperator` with verified scope.
+    #[test]
+    fn operator_auth_guard() {
+        use super::{AuthorizedOperator, OperatorAuthError, authorize_operator_request};
+
+        let sync_cfg = GithubSyncConfig {
+            enabled: true,
+            bindings: vec![
+                GithubSyncBinding {
+                    id: "core".to_owned(),
+                    path: "/project/core".to_owned(),
+                    remote: "acme/core".to_owned(),
+                },
+                GithubSyncBinding {
+                    id: "web".to_owned(),
+                    path: "/project/web".to_owned(),
+                    remote: "acme/web".to_owned(),
+                },
+            ],
+            operator_tokens: vec![
+                GithubSyncOperatorToken {
+                    name: "ops-core-ro".to_owned(),
+                    token: "ox37-secret-core-ro".to_owned(),
+                    bindings: vec!["core".to_owned()],
+                    actions: vec!["status".to_owned()],
+                },
+                GithubSyncOperatorToken {
+                    name: "ops-wildcard-abort".to_owned(),
+                    token: "ox37-secret-wildcard-abort".to_owned(),
+                    bindings: vec!["*".to_owned()],
+                    actions: vec!["status".to_owned(), "abort".to_owned()],
+                },
+            ],
+            ..GithubSyncConfig::default()
+        };
+
+        // AC-1: missing token -> Unauthenticated.
+        assert_eq!(
+            authorize_operator_request(
+                &sync_cfg,
+                &HeaderMap::new(),
+                "core",
+                GithubSyncOperatorAction::Status,
+            ),
+            Err(OperatorAuthError::Unauthenticated)
+        );
+
+        // AC-2: unknown token -> Unauthenticated.
+        assert_eq!(
+            authorize_operator_request(
+                &sync_cfg,
+                &bearer_headers("ox37-unknown-token"),
+                "core",
+                GithubSyncOperatorAction::Status,
+            ),
+            Err(OperatorAuthError::Unauthenticated)
+        );
+
+        // AC-3: recognized token exceeding binding scope -> ForbiddenBinding.
+        assert_eq!(
+            authorize_operator_request(
+                &sync_cfg,
+                &bearer_headers("ox37-secret-core-ro"),
+                "web",
+                GithubSyncOperatorAction::Status,
+            ),
+            Err(OperatorAuthError::ForbiddenBinding)
+        );
+
+        // AC-4: recognized token exceeding action scope -> ForbiddenAction.
+        assert_eq!(
+            authorize_operator_request(
+                &sync_cfg,
+                &bearer_headers("ox37-secret-core-ro"),
+                "core",
+                GithubSyncOperatorAction::Abort,
+            ),
+            Err(OperatorAuthError::ForbiddenAction)
+        );
+        assert_eq!(
+            authorize_operator_request(
+                &sync_cfg,
+                &bearer_headers("ox37-secret-wildcard-abort"),
+                "web",
+                GithubSyncOperatorAction::Force,
+            ),
+            Err(OperatorAuthError::ForbiddenAction)
+        );
+
+        // AC-5: valid Bearer and Basic credentials return named actor + verified scope.
+        assert_eq!(
+            authorize_operator_request(
+                &sync_cfg,
+                &bearer_headers("ox37-secret-core-ro"),
+                "core",
+                GithubSyncOperatorAction::Status,
+            ),
+            Ok(AuthorizedOperator {
+                actor_name: "ops-core-ro".to_owned(),
+                binding_id: "core".to_owned(),
+                action: GithubSyncOperatorAction::Status,
+            })
+        );
+        assert_eq!(
+            authorize_operator_request(
+                &sync_cfg,
+                &basic_headers("ignored-user", "ox37-secret-wildcard-abort"),
+                "web",
+                GithubSyncOperatorAction::Abort,
+            ),
+            Ok(AuthorizedOperator {
+                actor_name: "ops-wildcard-abort".to_owned(),
+                binding_id: "web".to_owned(),
+                action: GithubSyncOperatorAction::Abort,
+            })
         );
     }
 }
