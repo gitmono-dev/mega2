@@ -19202,3 +19202,207 @@ async fn live_incremental_pre_send_guard() {
     drop(storage);
     drop_worker_db(&db_name).await;
 }
+
+/// `OX-382` VER-1 (AC-1..AC-7):
+/// - Accepts same-run `OX-143` manifest identity + `OX-125` `IncrementalPushPreSendPermit`
+///   + SSH exit 0 + GS-15 `unpack=ok` + exact single `ok refs/heads/main` + `OID-2` match
+///   to seal `VerifiedSecondPushReceipt`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_second_push_verified_receipt_accepts_positive_report() {
+    use std::io::Write as _;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_uuid = "38200001-1111-4222-8333-444444444444";
+    let oid_1 = "3821382138213821382138213821382138213821";
+    let oid_2 = "3822382238223822382238223822382238223822";
+    let repo_name = format!("mega2-gs-live-{run_uuid}");
+
+    let payload = serde_json::json!({
+        "manifest": {
+            "run_uuid": run_uuid,
+            "canonical_owner": "Alice-Dev",
+            "repo_name": repo_name,
+            "repo_id": 382001,
+            "repo_node_id": "R_kgDO_OX382",
+        },
+        "repo_identity": {
+            "canonical_owner": "Alice-Dev",
+            "repo_name": repo_name,
+            "repo_id": 382001,
+            "repo_node_id": "R_kgDO_OX382",
+        },
+        "permit": {
+            "kind": "IncrementalPushPreSendPermit",
+            "run_uuid": run_uuid,
+            "binding_id": "bind-ox382",
+            "remote_old_oid": oid_1,
+            "candidate_oid_2": oid_2,
+            "outbox_row_id": 38202,
+            "outbox_status": "pending",
+            "have": [oid_1],
+        },
+        "transport_kind": "mock",
+        "gs15_report": {
+            "unpack_status": "ok",
+            "ref_results": [
+                { "status": "ok", "ref_name": "refs/heads/main", "reported_oid": oid_2 }
+            ],
+        },
+        "receive_pack_exit_code": 0,
+    });
+
+    let mut child = std::process::Command::new(&script)
+        .arg("--build-second-push-receipt")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn --build-second-push-receipt");
+    child
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(payload.to_string().as_bytes())
+        .unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let receipt: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(receipt["kind"], "VerifiedSecondPushReceipt");
+    assert_eq!(receipt["run_uuid"], run_uuid);
+    assert_eq!(receipt["repo_identity"]["canonical_owner"], "Alice-Dev");
+    assert_eq!(receipt["repo_identity"]["repo_name"], repo_name);
+    assert_eq!(receipt["repo_identity"]["repo_id"], 382001);
+    assert_eq!(receipt["oid_1"], oid_1);
+    assert_eq!(receipt["oid_2"], oid_2);
+    assert_eq!(receipt["unpack"], "ok");
+    assert_eq!(receipt["ref_name"], "refs/heads/main");
+    assert_eq!(receipt["ref_status"], "ok");
+    assert_eq!(receipt["receive_pack_exit_code"], 0);
+}
+
+/// `OX-382` VER-2 (AC-1..AC-8):
+/// - Rejects `ng` ref/unpack, missing/duplicate ref, non-zero SSH exit, cross-run permit,
+///   repo identity drift, and OID-2 report mismatch without constructing `VerifiedSecondPushReceipt`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_second_push_verified_receipt_rejects_ng_or_transport_failure() {
+    use std::io::Write as _;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_a = "38200001-1111-4222-8333-444444444444";
+    let run_b = "38200002-1111-4222-8333-555555555555";
+    let oid_1 = "3821382138213821382138213821382138213821";
+    let oid_2 = "3822382238223822382238223822382238223822";
+    let oid_3 = "3823382338233823382338233823382338233823";
+    let repo_a = format!("mega2-gs-live-{run_a}");
+
+    let base = || {
+        serde_json::json!({
+            "manifest": {
+                "run_uuid": run_a,
+                "canonical_owner": "Alice-Dev",
+                "repo_name": repo_a,
+                "repo_id": 382001,
+                "repo_node_id": "R_kgDO_OX382",
+            },
+            "repo_identity": {
+                "canonical_owner": "Alice-Dev",
+                "repo_name": repo_a,
+                "repo_id": 382001,
+                "repo_node_id": "R_kgDO_OX382",
+            },
+            "permit": {
+                "kind": "IncrementalPushPreSendPermit",
+                "run_uuid": run_a,
+                "binding_id": "bind-ox382",
+                "remote_old_oid": oid_1,
+                "candidate_oid_2": oid_2,
+                "outbox_row_id": 38202,
+                "outbox_status": "pending",
+                "have": [oid_1],
+            },
+            "transport_kind": "mock",
+            "gs15_report": {
+                "unpack_status": "ok",
+                "ref_results": [
+                    { "status": "ok", "ref_name": "refs/heads/main", "reported_oid": oid_2 }
+                ],
+            },
+            "receive_pack_exit_code": 0,
+        })
+    };
+
+    let mut cases: Vec<(&str, serde_json::Value, &str)> = Vec::new();
+    {
+        let mut p = base();
+        p["gs15_report"]["ref_results"][0]["status"] = serde_json::json!("ng");
+        cases.push(("ref_ng", p, "gs15_main_ref_not_ok"));
+    }
+    {
+        let mut p = base();
+        p["gs15_report"]["ref_results"] = serde_json::json!([]);
+        cases.push(("missing_ref", p, "gs15_ref_results_invalid"));
+    }
+    {
+        let mut p = base();
+        p["gs15_report"]["ref_results"] = serde_json::json!([
+            { "status": "ok", "ref_name": "refs/heads/main", "reported_oid": oid_2 },
+            { "status": "ok", "ref_name": "refs/heads/main", "reported_oid": oid_2 },
+        ]);
+        cases.push(("duplicate_ref", p, "gs15_ref_results_invalid"));
+    }
+    {
+        let mut p = base();
+        p["gs15_report"]["unpack_status"] = serde_json::json!("error: unpack failed");
+        cases.push(("unpack_error", p, "gs15_unpack_not_ok"));
+    }
+    {
+        let mut p = base();
+        p["receive_pack_exit_code"] = serde_json::json!(128);
+        cases.push(("nonzero_ssh_exit", p, "non_zero_receive_pack_exit"));
+    }
+    {
+        let mut p = base();
+        p["permit"]["run_uuid"] = serde_json::json!(run_b);
+        cases.push(("cross_run_permit", p, "invalid_or_cross_run_ox125_permit"));
+    }
+    {
+        let mut p = base();
+        p["repo_identity"]["repo_id"] = serde_json::json!(999999);
+        cases.push(("repo_id_mismatch", p, "repo_id_mismatch"));
+    }
+    {
+        let mut p = base();
+        p["gs15_report"]["ref_results"][0]["reported_oid"] = serde_json::json!(oid_3);
+        cases.push(("oid_2_mismatch", p, "oid_2_report_mismatch"));
+    }
+
+    for (label, payload, expected_reason) in cases {
+        let mut child = std::process::Command::new(&script)
+            .arg("--build-second-push-receipt")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(!out.status.success(), "case {label} must fail");
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "null");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains(&format!("guard_reason={expected_reason}")),
+            "case {label} stderr={stderr}"
+        );
+    }
+}
