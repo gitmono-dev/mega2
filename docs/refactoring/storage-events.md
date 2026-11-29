@@ -18,7 +18,7 @@
 | `shutdown_grace_seconds` | `5` | 关停宽限，范围 0..=10（WH-14）；`0` 表示立即 abort 在途任务，上界保证 ADR-WH-03 的 drain 有界 |
 | `targets` | `[]` | 静态接收者；enabled 且为空合法（无接收者） |
 
-`[[storage_events.targets]]` 在该项存在时必填 `id`、`url`、`secret_ref`、非空 `events`。`id` 为 1..32 ASCII `[A-Za-z0-9_-]`，不得重复。过滤数组缺省为空（空集合表示该来源不订阅，不是通配）。`url` 必须是 HTTPS，禁止 userinfo / query / fragment。以上数值范围与结构校验在 disabled 形态同样执行，只跳过 vault 取值。
+`[[storage_events.targets]]` 在该项存在时必填 `id`、`url`、`secret_ref`、非空 `events`（`OX-57` 起允许订阅 `github_sync.state_changed`，每 target 最多 7 项，拒绝未知字面量、重复项与第 8 项，既有活跃四类 `repo.push` / `oci.manifest.published` / `lfs.object.uploaded` / `lfs.media.finalized` 均保持有效，MTR-57 退场的 `agent_capture.*` 保持拒绝）。`id` 为 1..32 ASCII `[A-Za-z0-9_-]`，不得重复。过滤数组缺省为空（空集合表示该来源不订阅，不是通配）。`url` 必须是 HTTPS，禁止 userinfo / query / fragment。以上数值范围与结构校验在 disabled 形态同样执行，只跳过 vault 取值。
 
 过滤项按来源各自的维度校验（WH-10 / WH-14）：`git_paths`、`lfs_paths` 必须是绝对 canonical 路径；`oci_repositories` 必须是 canonical 小写 distribution `remoteName`，与入站 `/v2` 用同一判定——`valid_repository_name` 的唯一实现在 `src/common/oci_name.rs`，由 OCI router 与 config 校验共用（GC-02），大小写敏感、不做折叠。router 永不会产生的名字也永不会匹配，这种过滤项是静默失效的订阅，故 fail-closed 拒绝而不是接受。`agent_tenants`/`agent_repo_paths` 已随旧 Capture 退场（MTR-57）删除，仍出现的配置会被 strict unknown-field 校验拒绝。每个集合上限 64 项、每项 1..=256 bytes。
 
