@@ -629,7 +629,7 @@ fn accept_advertisement(bytes: &[u8]) -> Result<Advertisement, MegaError> {
     Ok(advertisement)
 }
 
-const REPORT_NG: &str = "report_ng";
+pub(crate) const REPORT_NG: &str = "report_ng";
 const REPORT_UNPACK: &str = "report_unpack";
 const REPORT_INCOMPLETE: &str = "report_incomplete";
 const REPORT_DISCONNECT: &str = "report_disconnect";

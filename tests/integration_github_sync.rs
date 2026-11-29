@@ -1562,3 +1562,167 @@ async fn stale_worker_failure_cannot_complete_reclaimed_outbox() {
     drop_worker_db(&db_name).await;
     mega2_core::github_sync::clear_held();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_delete_ng_parks() {
+    use git_internal::hash::HashKind;
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            GithubSyncCursorStorage, GithubSyncWorker, WorkerAttemptOutcome,
+            b3_it::{
+                BindingIdentitySnapshot, GithubSyncOutboxEntity, GithubSyncOutboxStorage,
+                OutboxEventKind, OutboxRowCandidate, StorageConnector,
+            },
+        },
+    };
+    use sea_orm::{ConnectionTrait, DbBackend, EntityTrait, Statement, TransactionTrait};
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let existing_oid = "a".repeat(40);
+    let zero_oid = "0".repeat(40);
+    let current_tip = Arc::new(Mutex::new(existing_oid.clone()));
+    let received_sessions = Arc::new(Mutex::new(Vec::new()));
+
+    // Remote GitHub refuses deleting default branch `refs/heads/main` with `ng`.
+    let mut ng_delete = pkt_line("unpack ok\n");
+    ng_delete.extend_from_slice(&pkt_line(
+        "ng refs/heads/main deletion of the current branch prohibited\n",
+    ));
+    ng_delete.extend_from_slice(b"0000");
+
+    let mut scripted = std::collections::VecDeque::new();
+    scripted.push_back((ng_delete, 0, false));
+
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox44.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&received_sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(scripted)),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let binding = GithubSyncBinding {
+        id: "bind-ox44".to_owned(),
+        path: "/org/app/drop".to_owned(),
+        remote: "acme/ox44".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://github_sync/key".to_owned(),
+        bindings: vec![binding.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+
+    let identity = BindingIdentitySnapshot::capture(&sync_cfg, &binding);
+    let mono = storage.mono_storage();
+    let conn = mono.get_connection();
+
+    // Seed existing cursor at `last_pushed = existing_oid` (no objects seeded locally,
+    // proving AC-1 never attempts to build a pack on delete!).
+    conn.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "INSERT INTO github_sync_cursor \
+             (binding_id, path, remote, last_pushed, generation, state, config_identity) \
+         VALUES ($1, $2, $3, $4, 3, 'idle', $5)",
+        [
+            "bind-ox44".into(),
+            "/org/app/drop".into(),
+            "acme/ox44".into(),
+            existing_oid.clone().into(),
+            identity.config_identity.clone().into(),
+        ],
+    ))
+    .await
+    .unwrap();
+
+    // Enqueue Delete outbox row (`old_oid = existing_oid`, `new_oid = zeros`).
+    let candidate = OutboxRowCandidate::new(
+        identity,
+        existing_oid.clone(),
+        zero_oid.clone(),
+        OutboxEventKind::Delete,
+    )
+    .validate(HashKind::Sha1)
+    .unwrap();
+    let outbox_row_id = {
+        let txn = conn.begin().await.unwrap();
+        let res = GithubSyncOutboxStorage::insert_in_txn(&txn, 4001, &candidate)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        res.model().row_id
+    };
+
+    let worker = GithubSyncWorker::new(storage.clone(), cache, sync_cfg);
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    let outcome = worker
+        .process_next_for_binding("bind-ox44")
+        .await
+        .expect("delete attempt");
+    match outcome {
+        WorkerAttemptOutcome::Parked { row_id, reason } => {
+            assert_eq!(row_id, outbox_row_id);
+            assert!(
+                reason.contains("deletion of the current branch prohibited"),
+                "park reason should retain remote ng detail: {reason}"
+            );
+        }
+        other => panic!("expected Parked on delete ng, got {other:?}"),
+    }
+
+    // AC-1: Verify exact wire payload sent to SSH is `<existing_oid> <zero_oid> refs/heads/main\0 ...`
+    // + `0000` flush with ZERO pack bytes (no `PACK` constructed or sent).
+    let sessions = received_sessions.lock().unwrap().clone();
+    assert_eq!(sessions.len(), 1);
+    let sent = &sessions[0];
+    let sent_str = String::from_utf8_lossy(sent);
+    assert!(
+        sent_str.contains(&format!("{existing_oid} {zero_oid} refs/heads/main\0")),
+        "expected delete command frame, got: {sent_str:?}"
+    );
+    assert!(
+        sent.ends_with(b"0000"),
+        "delete push must end immediately after flush-pkt with zero pack bytes"
+    );
+    assert!(
+        !sent.windows(4).any(|w| w == b"PACK"),
+        "delete must never construct or transmit a packfile"
+    );
+
+    // AC-2: Binding is parked in DB, `last_pushed` stays `existing_oid` (not falsely zeroed),
+    // and outbox row stays uncompleted.
+    let cur = cursor_storage
+        .get_cursor("bind-ox44")
+        .await
+        .unwrap()
+        .expect("cursor exists");
+    assert_eq!(cur.state, "parked");
+    assert!(cur.park_reason.is_some());
+    assert_eq!(cur.last_pushed.as_deref(), Some(existing_oid.as_str()));
+    assert_eq!(cur.generation, 4);
+
+    let outbox_row = GithubSyncOutboxEntity::find_by_id(outbox_row_id)
+        .one(conn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        outbox_row.completed_at.is_none(),
+        "rejected delete must not falsely mark outbox row completed"
+    );
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}

@@ -566,7 +566,11 @@ parking via `OX-36` `park_binding` on any identity mismatch or third remote OID.
 into `AppContext`) orchestrates FIFO `OX-34` claim → SSH advertise → durable
 `OX-71` `in_flight` prepare → `OX-74` pre-send fence → `OX-73` proven `have`
 selection → `Monorepo::incremental_pack_reported` over `OX-72` bridge → full
-GS-15 report check → atomic `OX-14`/`OX-186` cursor + outbox CAS.
+GS-15 report check → atomic `OX-14`/`OX-186` cursor + outbox CAS. For
+`OutboxEventKind::Delete` (`OX-44`), `GithubSyncWorker` sends a packless Git
+delete (`old=remote_old`, `new=zeros`, zero pack bytes) without building a pack
+and parks the binding via `OX-36` if GitHub rejects deleting `refs/heads/main`
+with `report_ng` (leaving cursor `last_pushed` and outbox uncompleted).
 
 Poller classification:
 

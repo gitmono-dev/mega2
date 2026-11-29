@@ -621,41 +621,88 @@ impl GithubSyncWorker {
             }
         };
 
-        // Step 5 (AC-3): Select proven Q2 `have` base via OX-73.
-        let have_list = resolve_proven_have_base(
-            &self.storage.mono_storage(),
-            Some(&fenced_cursor),
-            &remote,
-            &advertised_tip,
-        )
-        .await?
-        .into_have_list();
-
-        // Step 6 (AC-4 & AC-5): Stream Q6a/Q6b reported pack via OX-72 bridge and wait for
-        // complete GS-15 `unpack ok` + `ok refs/heads/main` + `exit-status=0`.
-        let monorepo = self.build_monorepo(&path);
-        let pack_stream = match monorepo
-            .incremental_pack_reported(vec![fenced_new_oid.clone()], have_list.clone())
-            .await
-        {
-            Ok(s) => s,
-            Err(err) => {
+        // Step 5 & 6: Either send packless Git delete (`OX-44`) or stream Q6a/Q6b
+        // reported pack via `OX-72` bridge (`OX-01`), then wait for full GS-15
+        // `unpack ok` + `ok refs/heads/main` + `exit-status=0`.
+        let is_delete =
+            claimed.event.kind == crate::callisto::github_sync_outbox::OutboxEventKind::Delete;
+        let (have_list, pack_bytes) = if is_delete {
+            if !is_all_zero_oid(&fenced_new_oid) {
                 receive.abort().await;
                 return Ok(WorkerAttemptOutcome::Failed {
                     row_id,
-                    error: format!("incremental_pack_reported failed: {err}"),
+                    error: format!("delete outbox row has non-zero new_oid '{fenced_new_oid}'"),
                 });
             }
-        };
-
-        let stats = match send_reported_stream(&mut receive, &fenced_new_oid, pack_stream).await {
-            Ok(stats) => stats,
-            Err(err) => {
+            // OX-44 AC-1: send `old=remote_old, new=zeros` with zero pack bytes (no pack built).
+            let stats = match receive
+                .write_pack(&fenced_new_oid, std::iter::empty::<&[u8]>())
+                .await
+            {
+                Ok(s) => s,
+                Err(err) => {
+                    return Ok(WorkerAttemptOutcome::Failed {
+                        row_id,
+                        error: format!("delete receive-pack write failed: {err}"),
+                    });
+                }
+            };
+            if let Err(err) = receive.read_report(!stats.missing_sideband).await {
+                let err_text = err.to_string();
+                // OX-44 AC-2: remote `ng` rejecting default-branch delete parks binding;
+                // cursor and outbox are never falsely marked succeeded.
+                if err_text.contains(send_pack::REPORT_NG) {
+                    let reason = format!("remote rejected main delete: {err_text}");
+                    let _ = cursor_storage
+                        .park_binding(&binding_id, preflight_generation, &reason)
+                        .await?;
+                    return Ok(WorkerAttemptOutcome::Parked { row_id, reason });
+                }
                 return Ok(WorkerAttemptOutcome::Failed {
                     row_id,
-                    error: err.to_string(),
+                    error: err_text,
                 });
             }
+            (Vec::new(), stats.pack_bytes)
+        } else {
+            // Step 5 (AC-3): Select proven Q2 `have` base via OX-73.
+            let have_list = resolve_proven_have_base(
+                &self.storage.mono_storage(),
+                Some(&fenced_cursor),
+                &remote,
+                &advertised_tip,
+            )
+            .await?
+            .into_have_list();
+
+            // Step 6 (AC-4 & AC-5): Stream Q6a/Q6b reported pack via OX-72 bridge and wait for
+            // complete GS-15 `unpack ok` + `ok refs/heads/main` + `exit-status=0`.
+            let monorepo = self.build_monorepo(&path);
+            let pack_stream = match monorepo
+                .incremental_pack_reported(vec![fenced_new_oid.clone()], have_list.clone())
+                .await
+            {
+                Ok(s) => s,
+                Err(err) => {
+                    receive.abort().await;
+                    return Ok(WorkerAttemptOutcome::Failed {
+                        row_id,
+                        error: format!("incremental_pack_reported failed: {err}"),
+                    });
+                }
+            };
+
+            let stats = match send_reported_stream(&mut receive, &fenced_new_oid, pack_stream).await
+            {
+                Ok(stats) => stats,
+                Err(err) => {
+                    return Ok(WorkerAttemptOutcome::Failed {
+                        row_id,
+                        error: err.to_string(),
+                    });
+                }
+            };
+            (have_list, stats.pack_bytes)
         };
 
         // Step 7 (AC-6): Atomically advance cursor and complete outbox row with
@@ -665,7 +712,7 @@ impl GithubSyncWorker {
                 row_id,
                 new_oid: fenced_new_oid,
                 have_used: have_list,
-                pack_bytes: stats.pack_bytes,
+                pack_bytes,
                 generation: done.cursor.generation,
             }),
             Err(err) => Ok(WorkerAttemptOutcome::Failed {
