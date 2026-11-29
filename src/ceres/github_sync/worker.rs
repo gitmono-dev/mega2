@@ -1241,7 +1241,9 @@ pub struct ForceConvergenceInput {
 pub enum ForceConvergenceOutcome {
     /// `ForceReportOutcome::Success` converged via generation CAS (`last_pushed`
     /// advanced, `in_flight` cleared, binding unparked to `idle`, `generation + 1`).
-    Converged { cursor: github_sync_cursor::Model },
+    Converged {
+        cursor: Box<github_sync_cursor::Model>,
+    },
     /// `ForceReportOutcome::Failure` preserved `parked` state and original
     /// `last_pushed` with zero cursor mutation.
     PreservedParked {
@@ -1278,7 +1280,9 @@ pub async fn converge_force_report_outcome(
             )
             .await
         {
-            Ok(cursor) => Ok(ForceConvergenceOutcome::Converged { cursor }),
+            Ok(cursor) => Ok(ForceConvergenceOutcome::Converged {
+                cursor: Box::new(cursor),
+            }),
             Err(CursorStorageError::PreconditionMismatch { reason, .. }) => {
                 Ok(ForceConvergenceOutcome::CasConflict { reason })
             }

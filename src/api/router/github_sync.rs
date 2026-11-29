@@ -2672,12 +2672,14 @@ mod tests {
         .await;
         assert_eq!(res, Ok("mutated"));
         assert_eq!(cursor_writes.load(Ordering::SeqCst), 1);
-        let events = recorded.lock().expect("lock");
-        assert_eq!(events.len(), 1);
-        assert_eq!(events[0].actor_name(), "ops-primary");
-        assert_eq!(events[0].binding_id(), "core");
-        assert_eq!(events[0].action(), GithubSyncOperatorAction::Abort);
-        assert_eq!(events[0].idempotency_key(), "abort:core:gen-1");
+        {
+            let events = recorded.lock().expect("lock");
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0].actor_name(), "ops-primary");
+            assert_eq!(events[0].binding_id(), "core");
+            assert_eq!(events[0].action(), GithubSyncOperatorAction::Abort);
+            assert_eq!(events[0].idempotency_key(), "abort:core:gen-1");
+        }
 
         // AC-2: failed audit returns `AuditUnavailable` (500) and NEVER runs cursor mutation.
         let fail_writes = Arc::new(AtomicUsize::new(0));
@@ -3508,15 +3510,17 @@ mod tests {
         assert_eq!(dto.generation, 4);
         assert_eq!(dto.outcome, "cursor_reset");
 
-        let audit_events = recorded.lock().unwrap();
-        assert_eq!(audit_events.len(), 1);
-        assert_eq!(audit_events[0].actor_name(), "ops-reset-core");
-        assert_eq!(audit_events[0].binding_id(), "core");
-        assert_eq!(
-            audit_events[0].action(),
-            GithubSyncOperatorAction::CursorReset
-        );
-        assert_eq!(audit_events[0].outcome_code().as_str(), "cursor_reset");
+        {
+            let audit_events = recorded.lock().unwrap();
+            assert_eq!(audit_events.len(), 1);
+            assert_eq!(audit_events[0].actor_name(), "ops-reset-core");
+            assert_eq!(audit_events[0].binding_id(), "core");
+            assert_eq!(
+                audit_events[0].action(),
+                GithubSyncOperatorAction::CursorReset
+            );
+            assert_eq!(audit_events[0].outcome_code().as_str(), "cursor_reset");
+        }
 
         let cur_final = cursor_storage.get_cursor("core").await.unwrap().unwrap();
         assert_eq!(cur_final.state, "idle");
@@ -3943,7 +3947,9 @@ mod tests {
                     },
                     intent_id: 42,
                     report_outcome: ForceReportOutcome::Success,
-                    convergence: ForceConvergenceOutcome::Converged { cursor: updated },
+                    convergence: ForceConvergenceOutcome::Converged {
+                        cursor: Box::new(updated),
+                    },
                 })
             },
             &rec_sink,
