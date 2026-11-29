@@ -2591,6 +2591,186 @@ print(json.dumps({
 '
 }
 
+# OX-99 AC-1..AC-8: Mock fixture provisioning pipeline enforcing conservative
+# blocking on non-201 / permission denials (401/403/422) and ambiguous results.
+# Persists write-ahead `unknown_after_request` BEFORE repo/key POSTs, stops all
+# downstream writes (no key POST after repo failure, no worker start, no live
+# PASS, zero automatic DELETE), and refuses duplicate POSTs on retries against
+# durable `unknown_after_request` state. Real network dispatch remains blocked
+# by LIVE_DISPATCH_ENABLED=0 until OX-238.
+provision_fixture_mock_from_stdin() {
+    require_live_opt_in
+    require_live_pat_present
+    require_loopback_api_base_while_dispatch_disabled
+    local api_base="${MEGA_TEST_GITHUB_API_BASE:-https://api.github.com}"
+
+    MEGA_API_BASE="$api_base" python3 -c '
+import json, os, sys, urllib.error, urllib.request
+
+api_base = os.environ["MEGA_API_BASE"].rstrip("/")
+token = os.environ["MEGA_TEST_GITHUB_TOKEN"]
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+def atomic_save(manifest_path, data):
+    run_dir = os.path.dirname(os.path.abspath(manifest_path))
+    tmp_path = os.path.join(run_dir, f".manifest.json.prov.{os.getpid()}")
+    raw = (json.dumps(data, sort_keys=True) + "\n").encode("utf-8")
+    old_umask = os.umask(0o077)
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, raw)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, manifest_path)
+        fsync_dir(run_dir)
+    finally:
+        os.umask(old_umask)
+
+def blocked(stage, reason, extra=None):
+    out = {
+        "kind": "FixtureProvisionBlocked",
+        "stage": stage,
+        "reason": reason,
+        "status": "blocked_manual",
+        "worker_started": False,
+        "live_pass": False,
+        "auto_delete_sent": 0,
+        "handoff_to": "OX-155_manual_verification",
+    }
+    if extra:
+        out.update(extra)
+    print(json.dumps(out))
+    print(f"guard_stage=fixture_provision guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+def post_json(path, body_obj):
+    req = urllib.request.Request(
+        f"{api_base}{path}",
+        data=json.dumps(body_obj).encode("utf-8"),
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "mega2-github-sync-live-harness",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            return resp.status, resp.read().decode("utf-8", errors="replace"), None
+    except urllib.error.HTTPError as exc:
+        return exc.code, exc.read().decode("utf-8", errors="replace"), None
+    except Exception as exc:
+        return None, "", type(exc).__name__
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    blocked("input", "invalid_envelope_json")
+
+manifest_path = env.get("manifest_path") if isinstance(env, dict) else None
+if not isinstance(manifest_path, str) or not os.path.isfile(manifest_path):
+    blocked("input", "manifest_missing")
+
+try:
+    with open(manifest_path, "r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+except Exception:
+    blocked("input", "corrupt_manifest")
+
+run_uuid = manifest.get("run_uuid")
+ns_kind = manifest.get("namespace_kind")
+owner = manifest.get("canonical_owner")
+repo_name = manifest.get("repo_name")
+
+# AC-7 & AC-8: Durable unknown repo state blocks automatic retry with zero POSTs.
+if manifest.get("repo_id_state") == "unknown_after_request":
+    blocked("repo_create", "repo_unknown_no_retry", {"repo_id_state": "unknown_after_request", "key_post_sent": 0})
+
+# Step 1: Repo create (with write-ahead unknown_after_request before POST).
+if manifest.get("repo_id_state") == "unconfirmed":
+    manifest["repo_id_state"] = "unknown_after_request"
+    atomic_save(manifest_path, manifest)
+
+    repo_path = "/user/repos" if ns_kind == "personal" else f"/orgs/{owner}/repos"
+    status, raw, err = post_json(repo_path, {"name": repo_name, "private": True, "auto_init": False})
+    if err is not None:
+        blocked("repo_create", f"repo_post_ambiguous_{err}", {"repo_id_state": "unknown_after_request", "key_post_sent": 0})
+    if status != 201:
+        blocked("repo_create", f"repo_create_non_201_{status}", {"http_status": status, "repo_id_state": "unknown_after_request", "key_post_sent": 0})
+    try:
+        payload = json.loads(raw)
+    except Exception:
+        blocked("repo_create", "repo_create_ambiguous_json", {"repo_id_state": "unknown_after_request", "key_post_sent": 0})
+
+    repo_id = payload.get("id") if isinstance(payload, dict) else None
+    node_id = payload.get("node_id") if isinstance(payload, dict) else None
+    if type(repo_id) is not int or repo_id <= 0 or not isinstance(node_id, str) or not node_id.strip():
+        blocked("repo_create", "repo_create_missing_201_id", {"repo_id_state": "unknown_after_request", "key_post_sent": 0})
+
+    manifest["repo_id_state"] = "confirmed_201"
+    manifest["repo_id"] = repo_id
+    manifest["repo_node_id"] = node_id
+    if manifest.get("key_id_state") == "unconfirmed":
+        manifest["key_id_state"] = "not_attempted"
+    atomic_save(manifest_path, manifest)
+
+# AC-7 & AC-8: Durable unknown key state blocks automatic retry with zero POSTs.
+if manifest.get("key_id_state") == "unknown_after_request":
+    blocked("deploy_key_create", "key_unknown_no_retry", {"key_id_state": "unknown_after_request"})
+
+# Step 2: Deploy-key create (with write-ahead unknown_after_request before POST).
+if manifest.get("key_id_state") in ("not_attempted", "unconfirmed"):
+    manifest["key_id_state"] = "unknown_after_request"
+    atomic_save(manifest_path, manifest)
+
+    key_path = f"/repos/{owner}/{repo_name}/keys"
+    status, raw, err = post_json(
+        key_path,
+        {
+            "title": f"mega2-gs-live-{run_uuid}",
+            "key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl",
+            "read_only": False,
+        },
+    )
+    if err is not None:
+        blocked("deploy_key_create", f"key_post_ambiguous_{err}", {"key_id_state": "unknown_after_request"})
+    if status != 201:
+        blocked("deploy_key_create", f"key_create_non_201_{status}", {"http_status": status, "key_id_state": "unknown_after_request"})
+    try:
+        kpayload = json.loads(raw)
+    except Exception:
+        blocked("deploy_key_create", "key_create_ambiguous_json", {"key_id_state": "unknown_after_request"})
+    key_id = kpayload.get("id") if isinstance(kpayload, dict) else None
+    if type(key_id) is not int or key_id <= 0:
+        blocked("deploy_key_create", "key_create_missing_201_id", {"key_id_state": "unknown_after_request"})
+
+    manifest["key_id_state"] = "confirmed_201"
+    manifest["key_id"] = key_id
+    atomic_save(manifest_path, manifest)
+
+print(json.dumps({
+    "kind": "FixtureProvisionReady",
+    "status": "provisioned_mock",
+    "repo_id": manifest["repo_id"],
+    "key_id": manifest["key_id"],
+    "worker_started": False,
+    "live_pass": False,
+    "auto_delete_sent": 0,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -2604,7 +2784,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly)
+            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock)
                 mode="$1"
                 shift
                 ;;
@@ -2710,6 +2890,10 @@ main() {
     fi
     if [[ "$mode" == "--revalidate-confirmed-repo-readonly" ]]; then
         revalidate_confirmed_repo_readonly_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--provision-fixture-mock" ]]; then
+        provision_fixture_mock_from_stdin
         exit 0
     fi
 

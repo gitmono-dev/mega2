@@ -17147,3 +17147,243 @@ async fn live_confirmed_create_get_revalidates_identity() {
 
     srv.abort();
 }
+
+/// `OX-99` VER-1 (AC-1..AC-8):
+/// - Non-201 (401/403/422) and ambiguous repo-create responses persist
+///   `unknown_after_request`, send ZERO deploy-key POSTs, never start worker,
+///   never emit live PASS, and emit ZERO automatic DELETEs.
+/// - Non-201 (401/403/422) deploy-key create responses persist
+///   `unknown_after_request` and block with zero worker start / live PASS / DELETE.
+/// - Automatic retry on durable `unknown_after_request` sends ZERO duplicate
+///   repo/key POSTs.
+/// - Real-network `--live` dispatch remains fail-closed until `OX-238`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_fixture_permission_denial_partial_cleanup() {
+    use std::io::Write;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_root = tempfile::TempDir::new().expect("run root tempdir");
+
+    let recorded = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let repo_status = Arc::new(Mutex::new(403u16));
+    let key_status = Arc::new(Mutex::new(422u16));
+    let drop_repo_conn = Arc::new(AtomicBool::new(false));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let api_addr = listener.local_addr().expect("addr");
+    let rec_srv = Arc::clone(&recorded);
+    let rs_srv = Arc::clone(&repo_status);
+    let ks_srv = Arc::clone(&key_status);
+    let drop_srv = Arc::clone(&drop_repo_conn);
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let rec = Arc::clone(&rec_srv);
+            let rs = Arc::clone(&rs_srv);
+            let ks = Arc::clone(&ks_srv);
+            let dr = Arc::clone(&drop_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let first = head.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("").to_owned();
+                let path = parts.next().unwrap_or("").to_owned();
+                rec.lock().unwrap().push((method, path.clone()));
+
+                if path == "/user/repos" {
+                    if dr.load(Ordering::SeqCst) {
+                        drop(sock);
+                        return;
+                    }
+                    let code = *rs.lock().unwrap();
+                    let body = if code == 201 {
+                        r#"{"id":990001,"node_id":"R_kgDOOX99"}"#
+                    } else {
+                        r#"{"message":"Permission Denied"}"#
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    let code = *ks.lock().unwrap();
+                    let body = r#"{"message":"Key Rejected"}"#;
+                    let resp = format!(
+                        "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                }
+            });
+        }
+    });
+
+    let run_mode = |mode: &str, input: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg(mode)
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("MEGA_TEST_GITHUB_TOKEN", "ghp_ox99_mock_token")
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{api_addr}"))
+            .env("MEGA_TEST_GITHUB_RUN_ROOT", run_root.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn mode");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait mode");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let seed = |uuid: &str| -> String {
+        let repo_name = format!("mega2-gs-live-{uuid}");
+        let (ok, out, err) = run_mode(
+            "--persist-precreate-manifest-gate",
+            serde_json::json!({
+                "kind": "PrecreateManifestSafeDto",
+                "run_uuid": uuid,
+                "reusable": false,
+                "namespace_kind": "personal",
+                "canonical_owner": "Alice-Dev",
+                "repo_name": repo_name,
+                "created_at": "2026-11-30T05:56:00Z",
+                "deploy_key_public_fingerprint": "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
+                "repo_id_state": "unconfirmed",
+                "repo_id": null,
+                "repo_node_id": null,
+                "key_id_state": "unconfirmed",
+                "key_id": null,
+                "remote_delete_allowed": false,
+            }),
+        );
+        assert!(ok, "seed failed: {err}");
+        serde_json::from_str::<serde_json::Value>(&out).unwrap()["manifest_path"]
+            .as_str()
+            .unwrap()
+            .to_owned()
+    };
+
+    // AC-1, AC-2, AC-5, AC-7, AC-8: Repo create 401/403/422 -> blocked_manual, 0 key POSTs, retry sends 0 duplicate POSTs.
+    for (idx, code) in [401u16, 403, 422].iter().enumerate() {
+        recorded.lock().unwrap().clear();
+        *repo_status.lock().unwrap() = *code;
+        let uuid = format!("9900000{idx}-1111-4222-8333-444444444444");
+        let mpath = seed(&uuid);
+        let (ok, stdout, _stderr) = run_mode(
+            "--provision-fixture-mock",
+            serde_json::json!({ "manifest_path": mpath }),
+        );
+        assert!(!ok, "repo {code} must block");
+        let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(v["status"], "blocked_manual");
+        assert_eq!(v["key_post_sent"], 0);
+        assert_eq!(v["worker_started"], false);
+        assert_eq!(v["live_pass"], false);
+        assert_eq!(v["auto_delete_sent"], 0);
+        assert_eq!(recorded.lock().unwrap().len(), 1);
+        assert_eq!(
+            recorded.lock().unwrap()[0],
+            ("POST".to_owned(), "/user/repos".to_owned())
+        );
+
+        // Durable unknown state on disk prevents duplicate repo POST on retry.
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&mpath).unwrap()).unwrap();
+        assert_eq!(on_disk["repo_id_state"], "unknown_after_request");
+
+        let (ok_retry, _, err_retry) = run_mode(
+            "--provision-fixture-mock",
+            serde_json::json!({ "manifest_path": mpath }),
+        );
+        assert!(!ok_retry);
+        assert!(err_retry.contains("guard_reason=repo_unknown_no_retry"));
+        assert_eq!(
+            recorded.lock().unwrap().len(),
+            1,
+            "retry on unknown repo state must send zero duplicate POSTs"
+        );
+    }
+
+    // AC-3, AC-7, AC-8: Ambiguous repo POST (dropped connection) stays unknown/blocked and retry sends zero POSTs.
+    recorded.lock().unwrap().clear();
+    drop_repo_conn.store(true, Ordering::SeqCst);
+    let amb_uuid = "99000010-1111-4222-8333-444444444444";
+    let amb_path = seed(amb_uuid);
+    let (ok_amb, out_amb, _) = run_mode(
+        "--provision-fixture-mock",
+        serde_json::json!({ "manifest_path": amb_path }),
+    );
+    assert!(!ok_amb);
+    let v_amb: serde_json::Value = serde_json::from_str(&out_amb).unwrap();
+    assert_eq!(v_amb["status"], "blocked_manual");
+    assert_eq!(v_amb["repo_id_state"], "unknown_after_request");
+    assert_eq!(recorded.lock().unwrap().len(), 1);
+    drop_repo_conn.store(false, Ordering::SeqCst);
+
+    // AC-4, AC-5, AC-7, AC-8: Repo 201 succeeds, key POST returns 401/403/422 -> key stays unknown_after_request, retry sends 0 duplicate key POSTs, 0 DELETEs.
+    for (idx, kcode) in [401u16, 403, 422].iter().enumerate() {
+        recorded.lock().unwrap().clear();
+        *repo_status.lock().unwrap() = 201;
+        *key_status.lock().unwrap() = *kcode;
+        let uuid = format!("9900002{idx}-1111-4222-8333-444444444444");
+        let mpath = seed(&uuid);
+        let (ok, stdout, _) = run_mode(
+            "--provision-fixture-mock",
+            serde_json::json!({ "manifest_path": mpath }),
+        );
+        assert!(!ok, "key {kcode} must block");
+        let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(v["status"], "blocked_manual");
+        assert_eq!(v["key_id_state"], "unknown_after_request");
+        assert_eq!(v["worker_started"], false);
+        assert_eq!(v["live_pass"], false);
+        assert_eq!(v["auto_delete_sent"], 0);
+        let reqs = recorded.lock().unwrap().clone();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs.iter().all(|(m, _)| m != "DELETE"));
+
+        // Retry sends ZERO duplicate repo or key POSTs!
+        let (ok_retry, _, err_retry) = run_mode(
+            "--provision-fixture-mock",
+            serde_json::json!({ "manifest_path": mpath }),
+        );
+        assert!(!ok_retry);
+        assert!(err_retry.contains("guard_reason=key_unknown_no_retry"));
+        assert_eq!(recorded.lock().unwrap().len(), 2);
+    }
+
+    // AC-6: Real-network `--live` dispatch remains blocked before any request until OX-238.
+    let live_out = std::process::Command::new(&script)
+        .arg("--live")
+        .env("MEGA_TEST_GITHUB_LIVE", "1")
+        .env("MEGA_TEST_GITHUB_TOKEN", "ghp_ox99_mock_token")
+        .env("MEGA_TEST_GITHUB_NAMESPACE", "Alice-Dev")
+        .env("MEGA_TEST_GITHUB_NAMESPACE_KIND", "personal")
+        .output()
+        .expect("run --live");
+    assert!(!live_out.status.success());
+    let live_err = String::from_utf8_lossy(&live_out.stderr);
+    assert!(
+        live_err.contains("guard_stage=dispatch")
+            && live_err.contains("live_dispatch_disabled_until_ox238"),
+        "live_err={live_err}"
+    );
+
+    srv.abort();
+}
