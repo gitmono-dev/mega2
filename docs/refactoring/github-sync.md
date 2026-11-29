@@ -416,6 +416,12 @@ skipping net-zero paths, siblings, partial prefixes, and descendants.
 already-materialized strict descendants whose native `main` advanced as
 `OutboxEventKind::Advance` with each descendant's own post-snapshot OID,
 excluding unmaterialized, net-zero, deleted, and non-descendant paths.
+`OX-184` updates `MonoStorage::advance_descendant_refs_with` to return a
+same-transaction `DescendantAdvanceReport` carrying `DeletedDescendantProvenance`
+(`path`, pre-delete native `old_oid`) populated strictly after
+`tombstone_and_delete_main_ref_in_txn` succeeds inside the
+`DescendantResolve::Delete` branch (excluding pushed path `P`, changed/unchanged
+descendants, and out-of-band repair/reaper deletes).
 
 ### Q2 — pack closure and `have=[last_pushed]`
 

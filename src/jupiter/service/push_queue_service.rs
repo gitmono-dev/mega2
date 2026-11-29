@@ -848,14 +848,21 @@ pub fn classify_github_sync_descendant_advances(
     Ok(rows)
 }
 
-/// Callback signature invoked when B3 samples the pre-apply native snapshot.
+/// Callback signature invoked when B3 samples the pre/post native snapshot.
 pub type GithubSyncSnapshotCallback = Arc<dyn Fn(&GithubSyncBindingSnapshot) + Send + Sync>;
 
+/// Callback signature invoked when B3 receives `DescendantAdvanceReport` inside
+/// the same transaction (`OX-184`).
+pub type GithubSyncDescendantReportCallback =
+    Arc<dyn Fn(&crate::jupiter::storage::mono_storage::DescendantAdvanceReport) + Send + Sync>;
+
 /// Optional observation hook attached to [`PushQueueService`] for verifying
-/// B3 transactional snapshot timing and atomicity (`OX-10`, `OX-183`, `OX-35`).
+/// B3 transactional snapshot timing, descendant delete provenance, and outbox
+/// atomicity (`OX-10`, `OX-183`, `OX-184`, `OX-185`, `OX-35`).
 #[derive(Default)]
 pub struct GithubSyncB3Observer {
     pub on_pre_snapshot: Option<GithubSyncSnapshotCallback>,
+    pub on_descendant_report: Option<GithubSyncDescendantReportCallback>,
     pub on_post_snapshot: Option<GithubSyncSnapshotCallback>,
 }
 
@@ -3298,7 +3305,8 @@ impl PushQueueService {
             .await?
             .map(|r| r.ref_tree_hash)
             .unwrap_or_else(|| tip_tree_id.to_string());
-        self.mono_storage
+        let _github_sync_descendant_report = self
+            .mono_storage
             .advance_descendant_refs_with(
                 &normalized,
                 &landed_tree,
@@ -3311,6 +3319,11 @@ impl PushQueueService {
                 },
             )
             .await?;
+        if let Some(observer) = self.current_github_sync_b3_observer()
+            && let Some(ref cb) = observer.on_descendant_report
+        {
+            cb(&_github_sync_descendant_report);
+        }
 
         // OX-183: sample post-apply native `main` OIDs on the exact same frozen
         // binding set inside the same B3 transaction after descendant continuation
@@ -11813,6 +11826,7 @@ mod tests {
                 on_post_snapshot: Some(Arc::new(move |s| {
                     *post_hook.lock().unwrap() = Some(s.clone());
                 })),
+                ..Default::default()
             })));
 
         let old_id = c_app1.id.to_string();
@@ -12150,6 +12164,7 @@ mod tests {
                 on_post_snapshot: Some(Arc::new(move |s| {
                     *post_hook.lock().unwrap() = Some(s.clone());
                 })),
+                ..Default::default()
             })));
 
         let old_id = c_app1.id.to_string();
@@ -12545,6 +12560,7 @@ mod tests {
                 on_post_snapshot: Some(Arc::new(move |s| {
                     *post_hook.lock().unwrap() = Some(s.clone());
                 })),
+                ..Default::default()
             })));
 
         let old_id = c_app1.id.to_string();
@@ -12615,5 +12631,255 @@ mod tests {
             post.oids_by_path.get("/org/app/unchanged")
         );
         assert_eq!(post.oids_by_path.get("/org/app/deleted"), Some(&None));
+    }
+
+    #[tokio::test]
+    async fn b3_delete_report_excludes_non_b3_paths() {
+        use std::sync::Mutex;
+
+        use git_internal::{
+            hash::HashKind,
+            internal::object::{
+                blob::Blob,
+                commit::Commit,
+                tree::{Tree, TreeItem, TreeItemMode},
+            },
+        };
+        use sea_orm::TransactionTrait;
+
+        use crate::jupiter::storage::mono_storage::{
+            DeletedDescendantProvenance, DescendantAdvanceReport,
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let storage = crate::jupiter::tests::test_storage_with_config(
+            temp.path(),
+            crate::config::Config::mock(),
+        )
+        .await;
+        let storage = crate::jupiter::tests::with_test_vault(storage, temp.path()).await;
+
+        let b_chg1 = Blob::from_content_with_kind(HashKind::Sha1, "chg-v1\n").unwrap();
+        let b_unchg = Blob::from_content_with_kind(HashKind::Sha1, "unchg-v1\n").unwrap();
+        let b_b3drop = Blob::from_content_with_kind(HashKind::Sha1, "b3drop-v1\n").unwrap();
+        let b_reaper = Blob::from_content_with_kind(HashKind::Sha1, "reaper-v1\n").unwrap();
+
+        let t_chg1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b_chg1.id,
+            "c.txt".into(),
+        )])
+        .unwrap();
+        let t_unchg = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b_unchg.id,
+            "u.txt".into(),
+        )])
+        .unwrap();
+        let t_b3drop = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b_b3drop.id,
+            "d.txt".into(),
+        )])
+        .unwrap();
+        let t_reaper = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b_reaper.id,
+            "r.txt".into(),
+        )])
+        .unwrap();
+        let t_app1 = Tree::from_tree_items(vec![
+            TreeItem::new(TreeItemMode::Tree, t_b3drop.id, "b3drop".into()),
+            TreeItem::new(TreeItemMode::Tree, t_chg1.id, "changed".into()),
+            TreeItem::new(TreeItemMode::Tree, t_reaper.id, "reaper_deleted".into()),
+            TreeItem::new(TreeItemMode::Tree, t_unchg.id, "unchanged".into()),
+        ])
+        .unwrap();
+        let t_org1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            t_app1.id,
+            "app".into(),
+        )])
+        .unwrap();
+        let t_root1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            t_org1.id,
+            "org".into(),
+        )])
+        .unwrap();
+
+        let c_root1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_root1.id, vec![], "root1").unwrap();
+        let c_org1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_org1.id, vec![], "org1").unwrap();
+        let c_app1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_app1.id, vec![], "app1").unwrap();
+        let c_chg1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_chg1.id, vec![], "chg1").unwrap();
+        let c_unchg =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_unchg.id, vec![], "unchg").unwrap();
+        let c_b3drop =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_b3drop.id, vec![], "b3drop").unwrap();
+        let c_reaper =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_reaper.id, vec![], "reaper").unwrap();
+
+        for b in [&b_chg1, &b_unchg, &b_b3drop, &b_reaper] {
+            storage
+                .git_service
+                .save_object_from_raw(bytes::Bytes::from(b.data.clone()))
+                .await
+                .unwrap();
+        }
+        storage
+            .mono_storage()
+            .save_mega_trees(
+                vec![
+                    t_chg1.clone(),
+                    t_unchg.clone(),
+                    t_b3drop.clone(),
+                    t_reaper.clone(),
+                    t_app1.clone(),
+                    t_org1.clone(),
+                    t_root1.clone(),
+                ],
+                c_root1.id,
+                None,
+            )
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_commits(
+                vec![
+                    c_root1.clone(),
+                    c_org1.clone(),
+                    c_app1.clone(),
+                    c_chg1.clone(),
+                    c_unchg.clone(),
+                    c_b3drop.clone(),
+                    c_reaper.clone(),
+                ],
+                None,
+            )
+            .await
+            .unwrap();
+        for (idx, (p, c, t)) in [
+            ("/", &c_root1, &t_root1),
+            ("/org", &c_org1, &t_org1),
+            ("/org/app", &c_app1, &t_app1),
+            ("/org/app/changed", &c_chg1, &t_chg1),
+            ("/org/app/unchanged", &c_unchg, &t_unchg),
+            ("/org/app/b3drop", &c_b3drop, &t_b3drop),
+            ("/org/app/reaper_deleted", &c_reaper, &t_reaper),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            storage
+                .mono_storage()
+                .save_refs(
+                    mega_refs::Model {
+                        id: (idx + 1) as i64,
+                        path: p.to_string(),
+                        ref_name: MEGA_BRANCH_NAME.to_string(),
+                        ref_commit_hash: c.id.to_string(),
+                        ref_tree_hash: t.id.to_string(),
+                        created_at: chrono::Utc::now().naive_utc(),
+                        updated_at: chrono::Utc::now().naive_utc(),
+                        is_cl: false,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        // Simulate an out-of-band tombstone repair/reaper deleting `/org/app/reaper_deleted`
+        // outside B3. It must never appear in a subsequent B3 DescendantAdvanceReport.
+        let reports: Arc<Mutex<Vec<DescendantAdvanceReport>>> = Arc::new(Mutex::new(Vec::new()));
+        let report_hook = Arc::clone(&reports);
+        storage
+            .push_queue_service
+            .set_github_sync_b3_observer(Some(Arc::new(GithubSyncB3Observer {
+                on_descendant_report: Some(Arc::new(move |r| {
+                    report_hook.lock().unwrap().push(r.clone());
+                })),
+                ..Default::default()
+            })));
+
+        {
+            let mono = storage.mono_storage();
+            let txn = mono.get_connection().begin().await.unwrap();
+            let deleted = mono
+                .tombstone_and_delete_main_ref_in_txn("/org/app/reaper_deleted", &txn)
+                .await
+                .unwrap();
+            assert!(deleted);
+            txn.commit().await.unwrap();
+        }
+        assert!(
+            reports.lock().unwrap().is_empty(),
+            "out-of-band repair/reaper delete must never emit a B3 DescendantAdvanceReport"
+        );
+
+        // Now execute a real B3 push on P = `/org/app` that:
+        // - updates `changed/c.txt` (Changed)
+        // - keeps `unchanged/` (Unchanged)
+        // - removes `b3drop/` AND `reaper_deleted/` from the tree
+        let b_chg2 = Blob::from_content_with_kind(HashKind::Sha1, "chg-v2\n").unwrap();
+        let t_chg2 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b_chg2.id,
+            "c.txt".into(),
+        )])
+        .unwrap();
+        let t_app2 = Tree::from_tree_items(vec![
+            TreeItem::new(TreeItemMode::Tree, t_chg2.id, "changed".into()),
+            TreeItem::new(TreeItemMode::Tree, t_unchg.id, "unchanged".into()),
+        ])
+        .unwrap();
+        let c_app2 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_app2.id, vec![c_app1.id], "app2")
+                .unwrap();
+        storage
+            .git_service
+            .save_object_from_raw(bytes::Bytes::from(b_chg2.data.clone()))
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_trees(vec![t_chg2.clone(), t_app2.clone()], c_app2.id, None)
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_commits(vec![c_app2.clone()], None)
+            .await
+            .unwrap();
+
+        let old_id = c_app1.id.to_string();
+        let new_id = c_app2.id.to_string();
+        let payload = PushPayload {
+            n: 1,
+            commits: vec![new_id.clone()],
+            fork_base: Some(old_id.clone()),
+        };
+        let id = wh03_enqueue_push(&storage, "/org/app", &old_id, &new_id, &payload).await;
+        let outcome = wh03_exec(&storage, id).await;
+        assert!(
+            matches!(outcome, ExecuteOutcome::Done { .. }),
+            "{outcome:?}"
+        );
+
+        let captured = reports.lock().unwrap().clone();
+        assert_eq!(captured.len(), 1, "B3 round should emit one report");
+        assert_eq!(
+            captured[0].deleted,
+            vec![DeletedDescendantProvenance {
+                path: "/org/app/b3drop".to_owned(),
+                old_oid: c_b3drop.id.to_string(),
+            }],
+            "P, Changed, Unchanged, and out-of-band reaper_deleted must all be excluded"
+        );
     }
 }

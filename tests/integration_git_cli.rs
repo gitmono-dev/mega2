@@ -9581,6 +9581,7 @@ fn github_sync_b3_snapshot() {
                 on_post_snapshot: Some(Arc::new(move |s| {
                     ev_post.lock().unwrap().push(("post", s.clone()));
                 })),
+                ..Default::default()
             })));
 
         let old_id = c_p1.id.to_string();
