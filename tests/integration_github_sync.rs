@@ -21429,3 +21429,243 @@ async fn live_operator_preflight_wait_marker_is_durable() {
     assert_eq!(out_dup, "null");
     assert!(err_dup.contains("guard_reason=wait_marker_already_exists"));
 }
+
+/// `OX-385` VER-1 (AC-1, AC-2, AC-3, AC-5, AC-7, AC-8):
+/// - Enforces integer `timeout_seconds == 300`, `deadline_at == started_at + 300s`,
+///   monotonic active wait, fail-closed expiration with zero REST/SSH requests,
+///   and source run dir preservation; rejects non-300 timeout markers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_operator_preflight_wait_deadline_is_bounded() {
+    use std::io::Write as _;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_dir = tempfile::TempDir::new().expect("run dir");
+    let run_uuid = "38500001-1111-4222-8333-444444444444";
+
+    let rest_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rest_hits_srv = Arc::clone(&rest_hits);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let api_base = format!("http://{}", listener.local_addr().unwrap());
+    let srv = tokio::spawn(async move {
+        let app = axum::Router::new().fallback(move || {
+            let hits = Arc::clone(&rest_hits_srv);
+            async move {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            }
+        });
+        let _ = axum::serve(listener, app).await;
+    });
+
+    std::fs::write(
+        run_dir.path().join("manifest.json"),
+        serde_json::json!({
+            "run_uuid": run_uuid,
+            "repo_name": format!("mega2-gs-live-{run_uuid}"),
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let call = |mode: &str,
+                dir: &std::path::Path,
+                payload: serde_json::Value|
+     -> (bool, serde_json::Value, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg(mode)
+            .env("OX_LIVE_RUN_DIR", dir)
+            .env("MEGA_TEST_GITHUB_API_BASE", &api_base)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        (
+            out.status.success(),
+            v,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // Create OX-372 marker.
+    let (ok_m, _, err_m) = call(
+        "--persist-operator-preflight-wait-marker",
+        run_dir.path(),
+        serde_json::json!({ "started_at": "2026-11-30T07:00:00Z" }),
+    );
+    assert!(ok_m, "marker failed: {err_m}");
+
+    // Active monotonic wait at +299s -> within_deadline.
+    let (ok_in, v_in, _) = call(
+        "--evaluate-operator-preflight-wait-deadline",
+        run_dir.path(),
+        serde_json::json!({
+            "now_utc": "2026-11-30T07:00:00Z",
+            "monotonic_start_seconds": 500.0,
+            "monotonic_now_seconds": 799.0,
+        }),
+    );
+    assert!(ok_in);
+    assert_eq!(v_in["status"], "within_deadline");
+    assert_eq!(v_in["clock_mode"], "monotonic");
+    assert_eq!(v_in["remaining_seconds"], 1.0);
+    assert_eq!(v_in["remote_requests"], 0);
+
+    // Active monotonic wait at +300s -> expired, fail closed, zero requests, run dir preserved.
+    let (ok_exp, v_exp, err_exp) = call(
+        "--evaluate-operator-preflight-wait-deadline",
+        run_dir.path(),
+        serde_json::json!({
+            "now_utc": "2026-11-30T07:00:00Z",
+            "monotonic_start_seconds": 500.0,
+            "monotonic_now_seconds": 800.0,
+        }),
+    );
+    assert!(!ok_exp);
+    assert_eq!(v_exp["status"], "fail_closed");
+    assert_eq!(v_exp["request_gate_open"], false);
+    assert_eq!(v_exp["run_dir_preserved"], true);
+    assert!(err_exp.contains("guard_reason=preflight_wait_deadline_expired"));
+    assert!(run_dir.path().is_dir());
+
+    // AC-1 negative: Non-300 timeout_seconds marker fails closed.
+    let bad_dir = tempfile::TempDir::new().expect("bad dir");
+    std::fs::write(
+        bad_dir.path().join("operator-preflight-wait.json"),
+        serde_json::json!({
+            "schema_version": 1,
+            "run_uuid": run_uuid,
+            "started_at": "2026-11-30T07:00:00Z",
+            "deadline_at": "2026-11-30T07:10:00Z",
+            "timeout_seconds": 600,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (ok_bad, v_bad, err_bad) = call(
+        "--evaluate-operator-preflight-wait-deadline",
+        bad_dir.path(),
+        serde_json::json!({ "now_utc": "2026-11-30T07:01:00Z" }),
+    );
+    assert!(!ok_bad);
+    assert_eq!(v_bad["request_gate_open"], false);
+    assert!(err_bad.contains("guard_reason=invalid_timeout_seconds_not_300"));
+
+    assert_eq!(rest_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    srv.abort();
+}
+
+/// `OX-385` VER-2 (AC-4, AC-5, AC-6, AC-7, AC-8):
+/// - Restarted process reuses original persisted deadline without resetting 300s window (AC-4).
+/// - Unprovable remaining time (backward clock or unprovable clock flag) fails closed (AC-6)
+///   with zero REST/SSH requests (AC-7) and preserves the source run dir (AC-8).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_operator_preflight_wait_deadline_survives_restart() {
+    use std::io::Write as _;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_dir = tempfile::TempDir::new().expect("run dir");
+    let run_uuid = "38500002-1111-4222-8333-555555555555";
+
+    std::fs::write(
+        run_dir.path().join("manifest.json"),
+        serde_json::json!({
+            "run_uuid": run_uuid,
+            "repo_name": format!("mega2-gs-live-{run_uuid}"),
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let call = |mode: &str, payload: serde_json::Value| -> (bool, serde_json::Value, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg(mode)
+            .env("OX_LIVE_RUN_DIR", run_dir.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        (
+            out.status.success(),
+            v,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let (ok_m, _, _) = call(
+        "--persist-operator-preflight-wait-marker",
+        serde_json::json!({ "started_at": "2026-11-30T07:00:00Z" }),
+    );
+    assert!(ok_m);
+
+    // Restarted process at +240s sees exact 60s remaining (no reset).
+    let (ok_r1, v_r1, _) = call(
+        "--evaluate-operator-preflight-wait-deadline",
+        serde_json::json!({
+            "restarted_process": true,
+            "now_utc": "2026-11-30T07:04:00Z",
+        }),
+    );
+    assert!(ok_r1);
+    assert_eq!(v_r1["deadline_at"], "2026-11-30T07:05:00Z");
+    assert_eq!(v_r1["remaining_seconds"], 60.0);
+    assert_eq!(v_r1["deadline_reset"], false);
+
+    // Restarted process at +301s fails closed while preserving source run dir.
+    let (ok_r2, v_r2, err_r2) = call(
+        "--evaluate-operator-preflight-wait-deadline",
+        serde_json::json!({
+            "restarted_process": true,
+            "now_utc": "2026-11-30T07:05:01Z",
+        }),
+    );
+    assert!(!ok_r2);
+    assert_eq!(v_r2["request_gate_open"], false);
+    assert_eq!(v_r2["run_dir_preserved"], true);
+    assert!(err_r2.contains("guard_reason=preflight_wait_deadline_expired"));
+
+    // AC-6: Unprovable remaining time (backward wall clock or clock_unprovable) fails closed.
+    let (ok_back, v_back, err_back) = call(
+        "--evaluate-operator-preflight-wait-deadline",
+        serde_json::json!({
+            "restarted_process": true,
+            "now_utc": "2026-11-30T06:59:59Z",
+        }),
+    );
+    assert!(!ok_back);
+    assert_eq!(v_back["request_gate_open"], false);
+    assert!(err_back.contains("guard_reason=unprovable_remaining_time"));
+
+    let (ok_unk, v_unk, err_unk) = call(
+        "--evaluate-operator-preflight-wait-deadline",
+        serde_json::json!({
+            "restarted_process": true,
+            "clock_unprovable": true,
+        }),
+    );
+    assert!(!ok_unk);
+    assert_eq!(v_unk["request_gate_open"], false);
+    assert!(err_unk.contains("guard_reason=unprovable_remaining_time"));
+    assert!(run_dir.path().is_dir());
+}

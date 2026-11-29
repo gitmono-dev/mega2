@@ -5455,6 +5455,167 @@ print(json.dumps({
 '
 }
 
+# OX-385 AC-1..AC-8: Bounded 300-second monotonic deadline and restart recovery
+# over OX-372 `$OX_LIVE_RUN_DIR/operator-preflight-wait.json`. Enforces exact
+# integer timeout_seconds==300 (AC-1), deadline_at == started_at + 300s (AC-2),
+# active monotonic wait (AC-3), restart reuse without resetting window (AC-4),
+# fail-closed on expiration (AC-5) or unprovable remaining time (AC-6), zero
+# REST/SSH requests (AC-7), and source run directory preservation (AC-8).
+evaluate_operator_preflight_wait_deadline_from_stdin() {
+    local run_dir="${OX_LIVE_RUN_DIR:-}"
+
+    MEGA_RUN_DIR="$run_dir" python3 -c '
+import datetime, json, os, re, sys, time
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+EXPECTED_KEYS = {"schema_version", "run_uuid", "started_at", "deadline_at", "timeout_seconds"}
+run_dir = os.environ.get("MEGA_RUN_DIR", "")
+
+def parse_utc(val):
+    if not isinstance(val, str) or not val.endswith("Z"):
+        return None
+    try:
+        return datetime.datetime.fromisoformat(val.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+def fail(reason, extra=None):
+    out = {
+        "kind": "OperatorPreflightWaitDeadlineResult",
+        "status": "fail_closed",
+        "reason": reason,
+        "request_gate_open": False,
+        "remote_requests": 0,
+        "run_dir_preserved": bool(run_dir and os.path.isdir(run_dir)),
+    }
+    if isinstance(extra, dict):
+        out.update(extra)
+    print(json.dumps(out, sort_keys=True))
+    print(f"guard_stage=operator_preflight_deadline guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+raw_stdin = sys.stdin.read().strip()
+env = {}
+if raw_stdin:
+    try:
+        env = json.loads(raw_stdin)
+    except Exception:
+        fail("invalid_envelope_json")
+    if not isinstance(env, dict):
+        fail("invalid_envelope_type")
+
+if not run_dir or not os.path.isdir(run_dir):
+    fail("live_run_dir_missing")
+
+run_dir = os.path.abspath(run_dir)
+marker_path = os.path.join(run_dir, "operator-preflight-wait.json")
+manifest_path = os.path.join(run_dir, "manifest.json")
+if not os.path.isfile(marker_path):
+    fail("wait_marker_missing")
+
+try:
+    marker = json.loads(open(marker_path, "r", encoding="utf-8").read())
+except Exception:
+    fail("wait_marker_corrupt")
+
+if not isinstance(marker, dict) or set(marker.keys()) != EXPECTED_KEYS:
+    fail("wait_marker_invalid_schema")
+
+if type(marker.get("schema_version")) is not int or marker["schema_version"] != 1:
+    fail("wait_marker_invalid_schema_version")
+
+run_uuid = marker.get("run_uuid")
+if not isinstance(run_uuid, str) or not UUID_RE.match(run_uuid):
+    fail("wait_marker_invalid_run_uuid")
+
+if os.path.isfile(manifest_path):
+    try:
+        manifest = json.loads(open(manifest_path, "r", encoding="utf-8").read())
+        if manifest.get("run_uuid") != run_uuid:
+            fail("wait_marker_manifest_uuid_mismatch")
+    except SystemExit:
+        raise
+    except Exception:
+        fail("manifest_corrupt")
+
+# AC-1: timeout_seconds must be strictly integer 300.
+timeout_secs = marker.get("timeout_seconds")
+if type(timeout_secs) is not int or timeout_secs != 300:
+    fail("invalid_timeout_seconds_not_300")
+
+# AC-2: deadline_at must equal started_at + 300s exactly.
+started_dt = parse_utc(marker.get("started_at"))
+deadline_dt = parse_utc(marker.get("deadline_at"))
+if started_dt is None or deadline_dt is None:
+    fail("unprovable_marker_timestamps")
+if int((deadline_dt - started_dt).total_seconds()) != 300:
+    fail("deadline_not_started_plus_300")
+
+restarted = bool(env.get("restarted_process", False))
+
+if env.get("clock_unprovable") is True:
+    fail("unprovable_remaining_time")
+
+now_utc = parse_utc(env.get("now_utc")) if env.get("now_utc") is not None else datetime.datetime.now(datetime.timezone.utc)
+if now_utc is None:
+    fail("unprovable_remaining_time")
+
+# AC-6: Backward wall clock relative to marker started_at makes remaining time unprovable -> fail closed.
+if now_utc < started_dt:
+    fail("unprovable_remaining_time")
+
+wall_remaining = (deadline_dt - now_utc).total_seconds()
+
+if restarted:
+    # AC-4: Restarted process reuses original persisted deadline without resetting.
+    remaining = wall_remaining
+    clock_mode = "persisted_deadline_after_restart"
+else:
+    # AC-3: Active process uses monotonic clock bounded to original 300s deadline.
+    mono_start = env.get("monotonic_start_seconds")
+    mono_now = env.get("monotonic_now_seconds")
+    if mono_start is None and mono_now is None:
+        mono_start = 0.0
+        mono_now = 0.0
+    elif (
+        not isinstance(mono_start, (int, float)) or isinstance(mono_start, bool)
+        or not isinstance(mono_now, (int, float)) or isinstance(mono_now, bool)
+    ):
+        fail("unprovable_remaining_time")
+    mono_elapsed = float(mono_now) - float(mono_start)
+    if mono_elapsed < 0.0:
+        fail("unprovable_remaining_time")
+    remaining = min(300.0 - mono_elapsed, wall_remaining)
+    clock_mode = "monotonic"
+
+# AC-5, AC-7, AC-8: Expired deadline fails closed, zero REST/SSH, preserves source run dir.
+if remaining <= 0.0:
+    fail("preflight_wait_deadline_expired", {
+        "run_uuid": run_uuid,
+        "started_at": marker["started_at"],
+        "deadline_at": marker["deadline_at"],
+        "clock_mode": clock_mode,
+        "remaining_seconds": 0.0,
+        "deadline_reset": False,
+    })
+
+print(json.dumps({
+    "kind": "OperatorPreflightWaitDeadlineResult",
+    "status": "within_deadline",
+    "run_uuid": run_uuid,
+    "started_at": marker["started_at"],
+    "deadline_at": marker["deadline_at"],
+    "timeout_seconds": 300,
+    "clock_mode": clock_mode,
+    "remaining_seconds": remaining,
+    "deadline_reset": False,
+    "request_gate_open": False,
+    "remote_requests": 0,
+    "run_dir_preserved": True,
+}, sort_keys=True))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live | --cleanup-only --run-uuid <uuid>]
@@ -5469,7 +5630,7 @@ main() {
     local arg_evidence_path=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--worker-two-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--admit-repo-post-delete-read-permit|--verify-repo-absence|--evaluate-same-case-terminal-gate|--held-open-deadline-gate|--two-push-saga-mock|--persist-operator-preflight-wait-marker|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
+            --worker-first-push|--worker-incremental-push|--worker-two-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--admit-repo-post-delete-read-permit|--verify-repo-absence|--evaluate-same-case-terminal-gate|--held-open-deadline-gate|--two-push-saga-mock|--persist-operator-preflight-wait-marker|--evaluate-operator-preflight-wait-deadline|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
                 mode="$1"
                 shift
                 ;;
@@ -5672,6 +5833,10 @@ main() {
     fi
     if [[ "$mode" == "--persist-operator-preflight-wait-marker" ]]; then
         persist_operator_preflight_wait_marker_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--evaluate-operator-preflight-wait-deadline" ]]; then
+        evaluate_operator_preflight_wait_deadline_from_stdin
         exit 0
     fi
 
