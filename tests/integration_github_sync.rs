@@ -16441,3 +16441,157 @@ async fn live_key_201_confirmation_crash() {
     assert_eq!(final_disk["key_id_state"], "confirmed_201");
     assert_eq!(final_disk["key_id"], 888199);
 }
+
+/// `OX-166` VER-1 (AC-1..AC-7):
+/// - Consumes ONLY non-201 HTTP responses from an `OX-160`-permitted deploy-key POST.
+/// - Conservatively preserves `unknown_after_request` for 401, 403, 422, and
+///   other non-201 responses (404, 429, 500, 503, 200) across restarts.
+/// - Emits zero automatic key DELETE permits, zero key-absence conclusions, and
+///   zero live PASS claims; hands off to `OX-155` manual verification.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_key_non201_stays_unknown() {
+    use std::io::Write;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_root = tempfile::TempDir::new().expect("run root tempdir");
+
+    let run_mode = |mode: &str, input: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg(mode)
+            .env("MEGA_TEST_GITHUB_RUN_ROOT", run_root.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn mode");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait mode");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let uuid = "16600001-1111-4222-8333-444444444444";
+    let repo_name = format!("mega2-gs-live-{uuid}");
+
+    let (ok1, out1, _) = run_mode(
+        "--persist-precreate-manifest-gate",
+        serde_json::json!({
+            "kind": "PrecreateManifestSafeDto",
+            "run_uuid": uuid,
+            "reusable": false,
+            "namespace_kind": "personal",
+            "canonical_owner": "Alice-Dev",
+            "repo_name": repo_name,
+            "created_at": "2026-11-30T05:41:00Z",
+            "deploy_key_public_fingerprint": "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
+            "repo_id_state": "unconfirmed",
+            "repo_id": null,
+            "repo_node_id": null,
+            "key_id_state": "unconfirmed",
+            "key_id": null,
+            "remote_delete_allowed": false,
+        }),
+    );
+    assert!(ok1);
+    let mpath = serde_json::from_str::<serde_json::Value>(&out1).unwrap()["manifest_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        run_mode(
+            "--commit-create-201-manifest",
+            serde_json::json!({
+                "manifest_path": mpath,
+                "proof": {
+                    "kind": "RepoIdentityProof",
+                    "source": "create_201",
+                    "run_uuid": uuid,
+                    "repo_id": 166001,
+                    "node_id": "R_kgDOOX166",
+                    "owner": "Alice-Dev",
+                    "repo_name": repo_name,
+                    "full_name": format!("Alice-Dev/{repo_name}"),
+                },
+            }),
+        )
+        .0
+    );
+    assert!(
+        run_mode(
+            "--init-key-not-attempted-manifest",
+            serde_json::json!({ "manifest_path": mpath }),
+        )
+        .0
+    );
+    let (ok_p, out_p, _) = run_mode(
+        "--acquire-key-post-write-ahead-permit",
+        serde_json::json!({
+            "manifest_path": mpath,
+            "expected_run_uuid": uuid,
+            "expected_repo_id": 166001,
+        }),
+    );
+    assert!(ok_p);
+    let permit: serde_json::Value = serde_json::from_str(&out_p).unwrap();
+
+    // AC-2..AC-7: 401, 403, 422, and other non-201 statuses all keep unknown_after_request.
+    for code in [401u16, 403, 422, 404, 429, 500, 503, 200] {
+        let (ok, stdout, stderr) = run_mode(
+            "--classify-key-non201-response",
+            serde_json::json!({
+                "manifest_path": mpath,
+                "permit": permit,
+                "response_source": "permitted_key_post",
+                "http_status": code,
+            }),
+        );
+        assert!(ok, "status {code} failed: {stderr}");
+        let res: serde_json::Value = serde_json::from_str(&stdout).expect("non201 json");
+        assert_eq!(res["kind"], "DeployKeyNon201Outcome");
+        assert_eq!(res["http_status"], code);
+        assert_eq!(res["key_state"], "unknown_after_request");
+        assert_eq!(res["auto_key_delete_permitted"], false);
+        assert_eq!(res["key_absent_proven"], false);
+        assert_eq!(res["live_pass_allowed"], false);
+
+        // Restart check: manifest stays strictly unknown_after_request with null key_id.
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&mpath).unwrap()).unwrap();
+        assert_eq!(on_disk["key_id_state"], "unknown_after_request");
+        assert!(on_disk["key_id"].is_null());
+    }
+
+    // AC-1 negative checks: HTTP 201 and non-permitted sources rejected by non-201 classifier.
+    let (bad_201, _, err_201) = run_mode(
+        "--classify-key-non201-response",
+        serde_json::json!({
+            "manifest_path": mpath,
+            "permit": permit,
+            "response_source": "permitted_key_post",
+            "http_status": 201,
+        }),
+    );
+    assert!(!bad_201);
+    assert!(err_201.contains("guard_reason=expected_non_201_http_status"));
+
+    let (bad_src, _, err_src) = run_mode(
+        "--classify-key-non201-response",
+        serde_json::json!({
+            "manifest_path": mpath,
+            "permit": permit,
+            "response_source": "get_deploy_keys",
+            "http_status": 404,
+        }),
+    );
+    assert!(!bad_src);
+    assert!(err_src.contains("guard_reason=non_permitted_post_source"));
+}

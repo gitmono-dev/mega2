@@ -2214,6 +2214,83 @@ print(json.dumps({
 '
 }
 
+# OX-166 AC-1..AC-7: Conservative classifier for complete non-201 HTTP responses
+# (401, 403, 422, 404, 5xx, etc.) from an OX-160 permitted deploy-key POST.
+# Keeps persisted manifest strictly in `unknown_after_request`, emits zero
+# automatic key DELETE permit, never claims key absence, and hands off to
+# OX-155 manual verification.
+classify_key_non201_response_from_stdin() {
+    python3 -c '
+import json, os, sys
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=key_non201_classify guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+manifest_path = env.get("manifest_path")
+permit = env.get("permit")
+if not isinstance(manifest_path, str) or not os.path.isfile(manifest_path):
+    fail("manifest_missing")
+
+# AC-1: Only consumes a non-201 response from this run OX-160 permitted POST.
+if (
+    not isinstance(permit, dict)
+    or permit.get("kind") != "KeyPostWriteAheadPermit"
+    or permit.get("cas_won") is not True
+    or permit.get("key_post_permitted") is not True
+):
+    fail("missing_ox160_permit")
+
+if env.get("response_source") != "permitted_key_post":
+    fail("non_permitted_post_source")
+
+status = env.get("http_status")
+if type(status) is not int or status < 100 or status > 599 or status == 201:
+    fail("expected_non_201_http_status")
+
+try:
+    with open(manifest_path, "r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+except Exception:
+    fail("corrupt_manifest")
+
+p_uuid = permit.get("run_uuid")
+p_repo_id = permit.get("repo_id")
+p_permit_id = permit.get("permit_id")
+rec = manifest.get("key_state_record")
+if (
+    manifest.get("run_uuid") != p_uuid
+    or manifest.get("repo_id") != p_repo_id
+    or manifest.get("key_id_state") != "unknown_after_request"
+    or not isinstance(rec, dict)
+    or rec.get("permit_id") != p_permit_id
+):
+    fail("manifest_permit_mismatch")
+
+# AC-2..AC-7: Conservatively keep unknown_after_request; never claim absence or permit auto DELETE.
+print(json.dumps({
+    "kind": "DeployKeyNon201Outcome",
+    "http_status": status,
+    "key_state": "unknown_after_request",
+    "auto_key_delete_permitted": False,
+    "key_absent_proven": False,
+    "live_pass_allowed": False,
+    "handoff_to": "OX-155_manual_verification",
+    "run_uuid": p_uuid,
+    "repo_id": p_repo_id,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -2227,7 +2304,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation)
+            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response)
                 mode="$1"
                 shift
                 ;;
@@ -2317,6 +2394,10 @@ main() {
     fi
     if [[ "$mode" == "--commit-key-201-confirmation" ]]; then
         commit_key_201_confirmation_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--classify-key-non201-response" ]]; then
+        classify_key_non201_response_from_stdin
         exit 0
     fi
 
