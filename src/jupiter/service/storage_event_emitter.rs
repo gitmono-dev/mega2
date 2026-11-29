@@ -556,6 +556,142 @@ pub fn project_github_sync_event_json(
     project_github_sync_wire_json(payload.committed_event())
 }
 
+/// Read-only redacted diagnostic projection for `github_sync.state_changed`
+/// (`OX-140` AC-1..AC-3).
+///
+/// Constructed exclusively from `OX-88`'s typed [`GithubSyncEventPayload`].
+/// Exposes only metadata-safe fields (`event_id`, `event_type`, `binding_id`,
+/// `transition`, `committed_generation`, `has_outbox_row_id`, sanitized `reason`)
+/// and never formats raw snapshots, remote URLs, credentials, stderr, or pack bytes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SafeSyncEventDiagnostic {
+    event_id: Uuid,
+    event_type: &'static str,
+    binding_id: String,
+    transition: &'static str,
+    committed_generation: i64,
+    has_outbox_row_id: bool,
+    reason: Option<String>,
+}
+
+impl SafeSyncEventDiagnostic {
+    pub fn event_id(&self) -> Uuid {
+        self.event_id
+    }
+
+    pub fn event_type(&self) -> &'static str {
+        self.event_type
+    }
+
+    pub fn binding_id(&self) -> &str {
+        &self.binding_id
+    }
+
+    pub fn transition(&self) -> &'static str {
+        self.transition
+    }
+
+    pub fn committed_generation(&self) -> i64 {
+        self.committed_generation
+    }
+
+    pub fn has_outbox_row_id(&self) -> bool {
+        self.has_outbox_row_id
+    }
+
+    pub fn reason(&self) -> Option<&str> {
+        self.reason.as_deref()
+    }
+}
+
+impl std::fmt::Display for SafeSyncEventDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "event_type={} event_id={} binding_id={} transition={} generation={} has_outbox_row_id={} reason={}",
+            self.event_type,
+            self.event_id,
+            self.binding_id,
+            self.transition,
+            self.committed_generation,
+            self.has_outbox_row_id,
+            self.reason.as_deref().unwrap_or("-"),
+        )
+    }
+}
+
+impl std::fmt::Debug for SafeSyncEventDiagnostic {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SafeSyncEventDiagnostic")
+            .field("event_type", &self.event_type)
+            .field("event_id", &self.event_id)
+            .field("binding_id", &self.binding_id)
+            .field("transition", &self.transition)
+            .field("committed_generation", &self.committed_generation)
+            .field("has_outbox_row_id", &self.has_outbox_row_id)
+            .field("reason", &self.reason)
+            .finish()
+    }
+}
+
+/// Project `OX-88`'s typed [`GithubSyncEventPayload`] into a read-only redacted
+/// [`SafeSyncEventDiagnostic`] (`OX-140` AC-1..AC-3).
+pub fn project_github_sync_event_diagnostic(
+    payload: &GithubSyncEventPayload,
+) -> SafeSyncEventDiagnostic {
+    let (binding_id, has_outbox_row_id, reason) = match &payload.committed_event().data {
+        EventData::GithubSyncStateChanged {
+            binding_id,
+            outbox_row_id,
+            reason,
+            ..
+        } => (
+            binding_id.clone(),
+            outbox_row_id.is_some(),
+            sanitize_sync_event_reason(reason.as_deref()),
+        ),
+        _ => ("unknown".to_owned(), false, None),
+    };
+    SafeSyncEventDiagnostic {
+        event_id: payload.event_id(),
+        event_type: payload.event_type().as_str(),
+        binding_id,
+        transition: payload.transition().as_str(),
+        committed_generation: payload.committed_generation(),
+        has_outbox_row_id,
+        reason,
+    }
+}
+
+/// Emit a structured diagnostic log line accepting ONLY [`SafeSyncEventDiagnostic`]
+/// (`OX-140` AC-1..AC-3); never formats raw sync snapshots or invokes `try_emit`.
+pub fn log_github_sync_event_diagnostic(
+    installation_id: Option<&str>,
+    diagnostic: &SafeSyncEventDiagnostic,
+) {
+    let installation_label = installation_id
+        .map(str::trim)
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 64
+                && id
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
+        .unwrap_or("-");
+    tracing::info!(
+        installation_id = %installation_label,
+        event_type = diagnostic.event_type(),
+        event_id = %diagnostic.event_id(),
+        binding_id = diagnostic.binding_id(),
+        transition = diagnostic.transition(),
+        generation = diagnostic.committed_generation(),
+        has_outbox_row_id = diagnostic.has_outbox_row_id(),
+        reason = diagnostic.reason().unwrap_or("-"),
+        "github_sync storage_event diagnostic"
+    );
+}
+
 #[derive(Clone)]
 pub struct StorageEventEmitter {
     inner: Arc<Inner>,
@@ -2580,6 +2716,15 @@ mod tests {
                     occurred_at: committed_ts,
                 }
             );
+            // OX-140 VER-2 regression: each typed variant projects cleanly to
+            // safe wire JSON and redacted diagnostic view.
+            let wire = project_github_sync_event_json(&payload).expect("safe wire JSON");
+            let parsed: serde_json::Value = serde_json::from_slice(&wire).expect("valid JSON");
+            assert_eq!(parsed["data"]["transition"], transition.as_str());
+            let diag = project_github_sync_event_diagnostic(&payload);
+            assert_eq!(diag.transition(), transition.as_str());
+            assert_eq!(diag.binding_id(), "core-sync");
+            assert_eq!(diag.committed_generation(), generation);
         }
     }
 
@@ -2688,6 +2833,102 @@ mod tests {
                 Err(ProjectionDrop::InvalidEvent),
                 "defense-in-depth must reject raw tainted sentinel {label}"
             );
+        }
+    }
+
+    /// `OX-140` VER-1 (AC-1..AC-3):
+    /// - Diagnostic logging accepts only `SafeSyncEventDiagnostic` projected
+    ///   from `OX-88`'s typed `GithubSyncEventPayload` (never formats raw input).
+    /// - Display, Debug, and captured `tracing` log output never contain
+    ///   private keys, tokens, credentialed remote URLs, stderr, or raw pack
+    ///   bytes (all 5 sentinel classes asserted absent individually).
+    #[test]
+    fn github_sync_log_projection_redaction() {
+        // AC-1: compile-time type boundaries for projection and logger.
+        let project_fn: fn(&GithubSyncEventPayload) -> SafeSyncEventDiagnostic =
+            project_github_sync_event_diagnostic;
+        let log_fn: fn(Option<&str>, &SafeSyncEventDiagnostic) = log_github_sync_event_diagnostic;
+
+        let oid_old = "1".repeat(40);
+        let oid_new = "2".repeat(40);
+        let oid_obs = "3".repeat(40);
+        let committed_ts = 1_780_000_789_u64;
+
+        let sentinels: [(&str, &str, &str); 5] = [
+            (
+                "private_key",
+                "-----BEGIN OPENSSH PRIVATE KEY-----\nLOG_SENSITIVE_KEY_BODY_XYZ",
+                "LOG_SENSITIVE_KEY_BODY_XYZ",
+            ),
+            (
+                "token",
+                "ghp_LOG_SENTINEL_TOKEN_9876543210",
+                "ghp_LOG_SENTINEL_TOKEN_9876543210",
+            ),
+            (
+                "credentialed_url",
+                "https://bot:log_secret_pw@github.com/acme/private-repo.git",
+                "log_secret_pw@github.com",
+            ),
+            (
+                "stderr",
+                "remote: fatal: unpack failed stderr LOG_STDERR_SENTINEL",
+                "LOG_STDERR_SENTINEL",
+            ),
+            (
+                "raw_pack",
+                "PACK\0\0\0\x02LOG_RAWPACK_SENTINEL",
+                "LOG_RAWPACK_SENTINEL",
+            ),
+        ];
+
+        for (idx, (label, tainted_input, sentinel_needle)) in sentinels.iter().enumerate() {
+            let safe_fields = project_safe_sync_event_fields(&SyncTransitionSnapshot {
+                binding_id: "core-sync",
+                path: Some("/project/core"),
+                outbox_row_id: Some(200 + idx as i64),
+                reason: Some(tainted_input),
+                old_oid: Some(&oid_old),
+                new_oid: Some(&oid_new),
+                observed_remote_oid: Some(&oid_obs),
+            })
+            .expect("safe fields");
+
+            let payload = build_github_sync_aborted_payload(
+                "inst-prod-1",
+                300 + idx as i64,
+                committed_ts,
+                &safe_fields,
+            );
+            let diag = project_fn(&payload);
+            let display_text = format!("{diag}");
+            let debug_text = format!("{diag:?}");
+            let traced_logs = capture_tracing(|| {
+                log_fn(Some("inst-prod-1"), &diag);
+            });
+
+            for (surface, text) in [
+                ("Display", display_text.as_str()),
+                ("Debug", debug_text.as_str()),
+                ("tracing", traced_logs.as_str()),
+            ] {
+                assert!(
+                    !text.contains(sentinel_needle),
+                    "sentinel {label} leaked into {surface}: {text}"
+                );
+                assert!(
+                    !text.contains(tainted_input),
+                    "raw tainted input {label} leaked into {surface}: {text}"
+                );
+                assert!(
+                    text.contains("redacted_reason"),
+                    "{surface} should record redacted_reason marker: {text}"
+                );
+                assert!(
+                    text.contains("core-sync"),
+                    "{surface} should include binding_id: {text}"
+                );
+            }
         }
     }
 }
