@@ -213,14 +213,32 @@ pub use common::errors::MegaError;
 /// Internal seam for github_sync loopback ITs (plan-20260916 GS-07).
 #[doc(hidden)]
 pub mod github_sync {
-    pub use crate::ceres::github_sync::{
-        key::{GithubSyncKey, held},
-        send_pack::{
-            Advertisement, PACK_WRITE_WINDOW, ReceivePack, WriteStats, advertise, begin,
-            build_command_frame,
+    pub use crate::ceres::{
+        github_sync::{
+            key::{GithubSyncKey, held},
+            pack_bridge::{
+                PACK_BRIDGE_CAPACITY, PACK_BRIDGE_MAX_CHUNK_BYTES, PackBridge, PackBridgeControl,
+                PackBridgeTerminal,
+            },
+            send_pack::{
+                Advertisement, PACK_WRITE_WINDOW, ReceivePack, ReceivePackBridgeError,
+                ReceivePackDeadlines, WriteStats, advertise, begin, begin_with_deadlines,
+                build_command_frame,
+            },
+            ssh::{SshError, SshSession, SshStage, connect},
+            worker::{send_reported_pack, send_reported_stream},
         },
-        ssh::{SshError, SshSession, SshStage, connect},
+        pack::{PackStreamError, ReportedPackStream},
     };
+
+    /// Construct a [`ReportedPackStream`] for integration tests (`OX-72`).
+    pub fn reported_pack_stream_for_it(
+        rx: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, PackStreamError>>,
+        cancel: tokio_util::sync::CancellationToken,
+        coordinator: Option<tokio::task::JoinHandle<()>>,
+    ) -> ReportedPackStream {
+        ReportedPackStream::new(rx, cancel, coordinator)
+    }
 
     pub fn install_openssh(openssh: &str) -> Result<GithubSyncKey, crate::MegaError> {
         crate::ceres::github_sync::key::install_openssh_for_it(openssh)

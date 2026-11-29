@@ -547,6 +547,13 @@ bridges Q6a `ReportedPackStream` (async `Stream<Result<Bytes, PackStreamError>>`
 to a synchronous iterator over a bounded 64×16 KiB (1 MiB) channel consumed
 strictly inside `spawn_blocking`, preserving terminal `PackStreamError` separately
 from `CleanEof` and cancelling + joining upstream `OX-33` tasks on early close.
+`ReceivePack::write_bridged_pack` (`OX-72`, `src/ceres/github_sync/send_pack.rs`)
+and `worker::send_reported_pack` / `send_reported_stream` (`src/ceres/github_sync/worker.rs`)
+consume that bounded iterator inside `spawn_blocking`, send SSH `eof` and read
+`report-status` strictly on `CleanEof`, abort receive-pack without reading a
+report on terminal `PackStreamError` (returned verbatim via
+`ReceivePackBridgeError::PackStream`), and on transport/deadline abort cancel
+the bridge and bounded-join upstream `OX-33` producer/encoder tasks.
 
 Poller classification:
 

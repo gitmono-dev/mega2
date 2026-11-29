@@ -6,7 +6,10 @@
 // GitHub (DEFER-GS-08).
 
 use std::{
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -29,6 +32,9 @@ struct LoopServer {
     advertisement: Option<Vec<u8>>,
     eof_after_advertisement: bool,
     inbound: Option<Arc<Mutex<Vec<u8>>>>,
+    saw_eof: Option<Arc<AtomicBool>>,
+    report_on_eof: Option<Vec<u8>>,
+    data_delay: Option<Duration>,
 }
 
 impl server::Server for LoopServer {
@@ -97,8 +103,28 @@ impl Handler for LoopServer {
         data: &[u8],
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        if let Some(delay) = self.data_delay {
+            tokio::time::sleep(delay).await;
+        }
         if let Some(inbound) = &self.inbound {
             inbound.lock().expect("inbound").extend_from_slice(data);
+        }
+        Ok(())
+    }
+
+    async fn channel_eof(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if let Some(flag) = &self.saw_eof {
+            flag.store(true, Ordering::SeqCst);
+        }
+        if let Some(report) = &self.report_on_eof {
+            let _ = session.data(channel, report.clone());
+            let _ = session.exit_status_request(channel, 0);
+            let _ = session.eof(channel);
+            let _ = session.close(channel);
         }
         Ok(())
     }
@@ -173,6 +199,9 @@ async fn ssh_connect_authenticates() {
             advertisement: None,
             eof_after_advertisement: true,
             inbound: None,
+            saw_eof: None,
+            report_on_eof: None,
+            data_delay: None,
         },
         host_key,
     )
@@ -195,6 +224,9 @@ async fn loopback_advertise() {
             advertisement: Some(advertise_bytes(oid, "report-status")),
             eof_after_advertisement: true,
             inbound: None,
+            saw_eof: None,
+            report_on_eof: None,
+            data_delay: None,
         },
         host_key,
     )
@@ -224,6 +256,9 @@ async fn loopback_receive_pack() {
             advertisement: Some(advertise_bytes(old, "report-status side-band-64k")),
             eof_after_advertisement: false,
             inbound: Some(inbound.clone()),
+            saw_eof: None,
+            report_on_eof: None,
+            data_delay: None,
         },
         host_key,
     )
@@ -266,6 +301,196 @@ async fn loopback_receive_pack() {
     );
     assert_eq!(got.len(), expected);
     assert_eq!(&got[plan.bytes.len()..], fat.as_slice());
+    drop(receive);
+    drop(session);
+    mega2_core::github_sync::clear_held();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_bridge_propagates_midstream_error() {
+    use bytes::Bytes;
+    use mega2_core::github_sync::{
+        PackStreamError, ReceivePackBridgeError, reported_pack_stream_for_it, send_reported_stream,
+    };
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("host key");
+    let old = "0123456789abcdef0123456789abcdef01234567";
+    let new = "cccccccccccccccccccccccccccccccccccccccc";
+    let saw_eof = Arc::new(AtomicBool::new(false));
+    let mut ok_report = pkt_line("unpack ok\n");
+    ok_report.extend_from_slice(&pkt_line("ok refs/heads/main\n"));
+    ok_report.extend_from_slice(b"0000");
+
+    let mut session = connect_loopback(
+        LoopServer {
+            user: "git".to_string(),
+            public: client_pub,
+            expected_exec: Some("git-receive-pack 'acme/err.git'".to_string()),
+            advertisement: Some(advertise_bytes(old, "report-status")),
+            eof_after_advertisement: false,
+            inbound: None,
+            saw_eof: Some(Arc::clone(&saw_eof)),
+            report_on_eof: Some(ok_report),
+            data_delay: None,
+        },
+        host_key,
+    )
+    .await;
+
+    let mut receive = mega2_core::github_sync::begin(&mut session, "acme/err")
+        .await
+        .expect("begin");
+
+    // Upstream ReportedPackStream emits 2 partial pack chunks (no trailer) then errors.
+    let (tx, rx) = mpsc::channel::<Result<Bytes, PackStreamError>>(4);
+    let cancel = CancellationToken::new();
+    let child_done = Arc::new(AtomicBool::new(false));
+    let child_done_c = Arc::clone(&child_done);
+    let coordinator = tokio::spawn(async move {
+        let _ = tx
+            .send(Ok(Bytes::from_static(b"PACK\x00\x00\x00\x02")))
+            .await;
+        let _ = tx.send(Ok(Bytes::from(vec![0xab; 2048]))).await;
+        let _ = tx
+            .send(Err(PackStreamError::Encode(
+                "corrupt midstream pack object".to_owned(),
+            )))
+            .await;
+        child_done_c.store(true, Ordering::SeqCst);
+    });
+    let stream = reported_pack_stream_for_it(rx, cancel, Some(coordinator));
+
+    let err = send_reported_stream(&mut receive, new, stream)
+        .await
+        .expect_err("midstream PackStreamError must fail receive-pack");
+    match err {
+        ReceivePackBridgeError::PackStream(PackStreamError::Encode(msg)) => {
+            assert_eq!(msg, "corrupt midstream pack object");
+        }
+        other => panic!("expected verbatim PackStreamError::Encode, got {other:?}"),
+    }
+
+    // AC-3 & AC-4: receive-pack was aborted and refuses subsequent read_report.
+    assert!(receive.is_aborted());
+    assert!(receive.read_report(false).await.is_err());
+
+    // AC-6 & AC-7: coordinator joined cleanly and server never received EOF / committed success.
+    assert!(child_done.load(Ordering::SeqCst));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !saw_eof.load(Ordering::SeqCst),
+        "incomplete pack must never send SSH channel EOF or commit GitHub success"
+    );
+
+    drop(receive);
+    drop(session);
+    mega2_core::github_sync::clear_held();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_bridge_stalled_transport_bounds_memory_and_cancels() {
+    use bytes::Bytes;
+    use mega2_core::github_sync::{
+        PACK_BRIDGE_CAPACITY, PACK_BRIDGE_MAX_CHUNK_BYTES, PackStreamError, ReceivePackBridgeError,
+        ReceivePackDeadlines, begin_with_deadlines, reported_pack_stream_for_it,
+        send_reported_stream,
+    };
+    use tokio::sync::mpsc;
+    use tokio_util::sync::CancellationToken;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("host key");
+    let old = "0123456789abcdef0123456789abcdef01234567";
+    let new = "dddddddddddddddddddddddddddddddddddddddd";
+    let saw_eof = Arc::new(AtomicBool::new(false));
+
+    let mut session = connect_loopback(
+        LoopServer {
+            user: "git".to_string(),
+            public: client_pub,
+            expected_exec: Some("git-receive-pack 'acme/stall.git'".to_string()),
+            advertisement: Some(advertise_bytes(old, "report-status side-band-64k")),
+            eof_after_advertisement: false,
+            inbound: None,
+            saw_eof: Some(Arc::clone(&saw_eof)),
+            report_on_eof: None,
+            // Stall server-side channel consumption to force backpressure + send deadline abort.
+            data_delay: Some(Duration::from_secs(2)),
+        },
+        host_key,
+    )
+    .await;
+
+    let deadlines = ReceivePackDeadlines {
+        advertise: Duration::from_secs(5),
+        send: Duration::from_millis(250),
+        report: Duration::from_secs(5),
+        exit: Duration::from_secs(5),
+    };
+    let mut receive = begin_with_deadlines(&mut session, "acme/stall", deadlines)
+        .await
+        .expect("begin_with_deadlines");
+
+    // Infinite upstream ReportedPackStream (with OX-33 cancellation + coordinator task).
+    let (tx, rx) = mpsc::channel::<Result<Bytes, PackStreamError>>(4);
+    let cancel = CancellationToken::new();
+    let cancel_child = cancel.clone();
+    let produced_chunks = Arc::new(AtomicUsize::new(0));
+    let produced_c = Arc::clone(&produced_chunks);
+    let coordinator_exited = Arc::new(AtomicBool::new(false));
+    let exited_c = Arc::clone(&coordinator_exited);
+    let coordinator = tokio::spawn(async move {
+        let payload = Bytes::from(vec![0x5a; PACK_BRIDGE_MAX_CHUNK_BYTES]);
+        loop {
+            tokio::select! {
+                biased;
+                _ = cancel_child.cancelled() => {
+                    exited_c.store(true, Ordering::SeqCst);
+                    return;
+                }
+                res = tx.send(Ok(payload.clone())) => {
+                    if res.is_err() {
+                        exited_c.store(true, Ordering::SeqCst);
+                        return;
+                    }
+                    produced_c.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+    });
+    let stream = reported_pack_stream_for_it(rx, cancel, Some(coordinator));
+
+    let err = send_reported_stream(&mut receive, new, stream)
+        .await
+        .expect_err("stalled transport must abort on send deadline");
+    assert!(
+        matches!(err, ReceivePackBridgeError::Transport(_)),
+        "expected Transport error on stalled send deadline, got {err:?}"
+    );
+
+    // AC-3, AC-5, AC-6: receive-pack aborted, bridge closed, upstream dropped & OX-33 child joined.
+    assert!(receive.is_aborted());
+    assert!(
+        coordinator_exited.load(Ordering::SeqCst),
+        "OX-33 producer/encoder coordinator must be cancelled and joined before return"
+    );
+
+    // Memory/backpressure bound: producer stopped cleanly and could not run away unbounded.
+    let produced = produced_chunks.load(Ordering::SeqCst);
+    assert!(
+        produced <= PACK_BRIDGE_CAPACITY * 8,
+        "stalled transport must keep producer bounded, produced={produced} chunks"
+    );
+    assert!(
+        !saw_eof.load(Ordering::SeqCst),
+        "aborted stalled transport must never send EOF or commit success"
+    );
+
     drop(receive);
     drop(session);
     mega2_core::github_sync::clear_held();

@@ -5,12 +5,30 @@ use russh::{ChannelMsg, client};
 
 use crate::{
     ceres::{
-        github_sync::ssh::SshSession,
+        github_sync::{
+            pack_bridge::{PackBridge, PackBridgeTerminal},
+            ssh::SshSession,
+        },
+        pack::PackStreamError,
         protocol::smart::{PktLine, try_read_pkt_line},
     },
     common::errors::MegaError,
     config::{DEFAULT_GITHUB_SYNC_DIAGNOSTIC_BUDGET_BYTES, GithubSyncConfig},
 };
+
+const BRIDGE_CLEANUP_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Error returned by bridged reported-stream receive-pack writes (`OX-72`).
+/// Preserves upstream [`PackStreamError`] verbatim without generalizing it.
+#[derive(Debug, thiserror::Error)]
+pub enum ReceivePackBridgeError {
+    #[error("reported pack stream failed: {0}")]
+    PackStream(#[from] PackStreamError),
+    #[error("pack bridge closed before clean pack EOF")]
+    BridgeClosedEarly,
+    #[error("receive-pack transport failed: {0}")]
+    Transport(#[from] MegaError),
+}
 
 pub const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 /// Max bytes copied into one outbound pack write. Larger caller chunks are split.
@@ -319,6 +337,124 @@ pub async fn advertise(session: &mut SshSession, remote: &str) -> Result<Adverti
 }
 
 impl ReceivePack {
+    pub fn is_aborted(&self) -> bool {
+        self.aborted
+    }
+
+    /// Stream pack bytes from an `OX-49` [`PackBridge`] into `git-receive-pack`
+    /// (`OX-72`).
+    ///
+    /// - Consumes [`PackBridge::iter`] (`BoundedPackIterator`) strictly inside
+    ///   `tokio::task::spawn_blocking` so Tokio async workers are never blocked.
+    /// - Sends SSH `eof` ONLY when the bridge finishes with
+    ///   [`PackBridgeTerminal::CleanEof`].
+    /// - On [`PackBridgeTerminal::StreamError(err)`], aborts receive-pack
+    ///   without sending `eof` or reading a success report, returning `err`
+    ///   verbatim via [`ReceivePackBridgeError::PackStream`].
+    /// - On SSH write / deadline error, aborts receive-pack, closes the bridge
+    ///   (dropping the upstream stream), and bounded-joins `OX-33` child tasks.
+    pub async fn write_bridged_pack(
+        &mut self,
+        new_oid: &str,
+        bridge: PackBridge,
+    ) -> Result<WriteStats, ReceivePackBridgeError> {
+        self.ensure_live()?;
+        let plan = build_command_frame(&self.advertisement.main_tip, new_oid, &self.advertisement)?;
+        let command_bytes = plan.bytes.len();
+        let missing_sideband = plan.missing_sideband;
+        let command = plan.bytes;
+
+        let PackBridge { iter, control } = bridge;
+        let (relay_tx, mut relay_rx) = tokio::sync::mpsc::channel::<Bytes>(1);
+        let blocking_handle = tokio::task::spawn_blocking(move || {
+            for chunk in iter {
+                if relay_tx.blocking_send(chunk).is_err() {
+                    // Transport stopped reading; dropping `iter` closes the bridge
+                    // and signals cancellation to the upstream stream.
+                    break;
+                }
+            }
+        });
+
+        let send_result: Result<(u64, usize), MegaError> =
+            with_deadline(DeadlineStage::Send, self.deadlines.send, async {
+                self.channel
+                    .data_bytes(Bytes::from(command))
+                    .await
+                    .map_err(|err| {
+                        MegaError::Other(format!(
+                            "github_sync receive-pack command write failed: {err}"
+                        ))
+                    })?;
+                let mut pack_bytes = 0_u64;
+                let mut peak_chunk = 0_usize;
+                while let Some(chunk) = relay_rx.recv().await {
+                    for window in pack_windows(chunk.as_ref()) {
+                        peak_chunk = peak_chunk.max(window.len());
+                        pack_bytes += window.len() as u64;
+                        self.channel
+                            .data_bytes(Bytes::copy_from_slice(window))
+                            .await
+                            .map_err(|err| {
+                                MegaError::Other(format!(
+                                    "github_sync receive-pack pack write failed: {err}"
+                                ))
+                            })?;
+                    }
+                }
+                Ok((pack_bytes, peak_chunk))
+            })
+            .await;
+
+        let (pack_bytes, peak_chunk) = match send_result {
+            Ok(v) => v,
+            Err(err) => {
+                // AC-5 & AC-6: abort transport, drop relay receiver so blocking
+                // iterator drops, cancel bridge, and bounded-join OX-33 tasks.
+                self.abort().await;
+                drop(relay_rx);
+                let _ = control.cancel_and_join(BRIDGE_CLEANUP_JOIN_TIMEOUT).await;
+                let _ = tokio::time::timeout(BRIDGE_CLEANUP_JOIN_TIMEOUT, blocking_handle).await;
+                return Err(ReceivePackBridgeError::Transport(err));
+            }
+        };
+
+        let _ = tokio::time::timeout(BRIDGE_CLEANUP_JOIN_TIMEOUT, blocking_handle).await;
+        let terminal = control.finish().await;
+
+        match terminal {
+            PackBridgeTerminal::CleanEof => {
+                // AC-7: only send SSH channel EOF after clean pack completion.
+                if let Err(err) = with_deadline(DeadlineStage::Send, self.deadlines.send, async {
+                    self.channel.eof().await.map_err(|err| {
+                        MegaError::Other(format!("github_sync receive-pack pack eof failed: {err}"))
+                    })
+                })
+                .await
+                {
+                    self.abort().await;
+                    return Err(ReceivePackBridgeError::Transport(err));
+                }
+                Ok(WriteStats {
+                    command_bytes,
+                    pack_bytes,
+                    peak_chunk,
+                    missing_sideband,
+                })
+            }
+            PackBridgeTerminal::StreamError(pack_err) => {
+                // AC-2, AC-3, AC-4, AC-7: abort receive-pack without EOF/report
+                // and preserve exact PackStreamError verbatim.
+                self.abort().await;
+                Err(ReceivePackBridgeError::PackStream(pack_err))
+            }
+            PackBridgeTerminal::ClosedEarly => {
+                self.abort().await;
+                Err(ReceivePackBridgeError::BridgeClosedEarly)
+            }
+        }
+    }
+
     pub async fn write_pack<I, B>(
         &mut self,
         new_oid: &str,
