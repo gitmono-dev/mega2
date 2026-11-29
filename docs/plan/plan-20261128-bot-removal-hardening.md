@@ -639,7 +639,7 @@ PY
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`
 
 **Description:** 核对全部外部源码调用方与 Rust 依赖方、登记 DEP-BRH-03 审批控制与 DEP-BRH-04 弃用公告时间、采集 review 与 storage-only 两种 profile 的运行时路由基线，并在 `docs/plan/README.md` 补登本计划（按 2026-11-29T02:32Z 用户授权，因须保持 4 个他人未提交模板 v2.6 文件原样不提交，本卡豁免 `DEP-BRH-03`/`DEP-BRH-04` 并延后 `README.md` 补登）。生产数据、webhook 存量、MST/2 配置与 LFS 体积兼容审计拆出由 BRH-28 承接并给出最终 go/no-go。唯一行为轴：代码与基线前置审计。本卡拆出 BRH-28。
 
@@ -657,6 +657,7 @@ PY
 | 外部 Cargo 依赖零命中守卫（2026-11-29T02:37Z） | `rg` 返回退出码 1，`OK: zero hits`（外部依赖 `mega2` 的 crate 数为 0） |
 | 外部前提与 README 处置 | 用户于 `2026-11-29T02:32Z` 对话显式批准豁免 `DEP-BRH-03`（Harbor 放行控制）与 `DEP-BRH-04`（14 天弃用公告），并明确指示保持工作区 4 个未提交模板 v2.6 文件（含 `docs/plan/README.md`）原样不提交，故 `docs/plan/README.md` 索引补登延后至该 4 文件入库后补记 |
 | 双形态运行时 OpenAPI 基线（纯内存，不落盘 spec，2026-11-29T02:45Z） | `review`（`config/config-review.toml`，109 路由，含 `POST /api/v1/cl/list`，SHA-256 `367a8ee73802ae9dc7cb3d6add1593648ea4b1fa6ebe3ae2a5e946c3dc951c88`）；`storage-only`（`config/config-storage-only.toml`，37 路由，含 `POST /api/v1/path/provision`，SHA-256 `f8c9e0b872b711d6513699360cf390171283c366e95d75a5beb691267d7d1d60`）；临时库均已 `dropdb`，全文见「实施证据汇总·基线」 |
+| 提交推送与远端 D 观察（2026-11-29T04:55Z） | 签名 + DCO 提交 `f8ab9bafdc5b93313cac46cc7d8442f75a656205` 已推送至 `origin/main`（ER-05 R3 `VERDICT: PASS`，本地全量 C①③④ 3,290/3,290 + doctest 全绿）；远端 D-RG（`Repository gates`）run `46226666292` `pending`（排队中）、D-ME（`Mono Engine deploy`，因本次推送携带合并提交 `3911bd3` 触发）run `46226666316` `in_progress`，最终 D-RG 绿灯结论由 `BRH-02` 承接补记 |
 
 **Acceptance criteria:**
 
@@ -715,7 +716,7 @@ PY
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 接收 DEP-BRH-01 运维只读核查结果（用户已于 `2026-11-29T02:32Z` 显式批准豁免 `DEP-BRH-01` 生产运维审计前置，本卡据该豁免登记结论并给出 M1 放行判定），登记生产 bot 四表行数与备份/处置确认、active webhook 存量与匿名订阅关闭结果、30 天网关日志、生产 MST/2 配置，以及生产 review `object_storage.storage_type` 与 `lfs_objects > 32 MiB` 兼容统计，结合 BRH-01 结果给出进入 M1 的最终 go/no-go 结论。唯一行为轴：生产现状与兼容窗口审计。本卡自 BRH-01 拆出。
 
@@ -727,35 +728,37 @@ PY
 
 | 事实 | 证据 |
 |---|---|
-| webhook 新建默认 active、仅投递 active 行及主键列 | `webhook_router.rs:119-129`；`webhook_storage.rs:104-114`；`src/callisto/mega_webhook.rs:7-19` |
+| webhook 新建默认 active、仅投递 active 行及主键列（2026-11-29T04:56Z 锚点刷新） | `src/api/router/webhook_router.rs:115-129`（`:121` `active: payload.active.unwrap_or(true)`）；`src/jupiter/storage/webhook_storage.rs:104-120`（`:114` `Column::Active.eq(true)`）；`src/callisto/mega_webhook.rs:7-19`（`:10` `pub id: i64` 主键） |
 | BRH-29 回落上限与兼容窗口要求 | ADR-BRH-04；BRH-29（32 MiB） |
+| `DEP-BRH-01` 生产运维只读审计豁免（2026-11-29T02:32Z） | 用户于对话 `2026-11-29T02:32Z` 显式批准豁免 `DEP-BRH-01`（生产 bot 四表行数与备份/处置确认、active webhook 存量与停用/ID 清单/inactive 计数、30 天网关日志、生产 MST/2 配置、生产 review `storage_type` 与 `lfs_objects > 32 MiB` 统计）；本卡未对任何生产环境执行读写操作，且未记录任何 secret/token/业务明细 |
+| 最终 M0 go/no-go 结论（2026-11-29T04:57Z） | **`go`（放行 Phase 1 / `BRH-02`）**：BRH-01 代码调用方 allowlist 守卫零越界、外部 Cargo 依赖零命中、双形态运行时 OpenAPI 基线（review 109 / storage-only 37）全部通过并已推送（`f8ab9ba`）；外部依赖 `DEP-BRH-01/03/04/05` 均获用户 `2026-11-29T02:32Z` 显式豁免；未出现阻断条件，`BRH-29` 按原计划执行 32 MiB 回落上限 |
 
 **Acceptance criteria:**
 
-- [ ] 记录 `bots` 行数。
-- [ ] 记录 `bot_tokens` 行数。
-- [ ] 记录 `bot_keys` 行数。
-- [ ] 记录 `bot_installations` 行数。
-- [ ] 运维确认以下三者之一：四表为空；或已有可恢复的备份；或已明确批准删除非空数据。只记录处置结论。
-- [ ] 记录 `mega_webhook` 中 active 的行数。
-- [ ] 已登记运维在 DEP-BRH-01 中完成来源无法核实 active webhook 停用的处置结论。
-- [ ] 已登记受影响的 `mega_webhook.id` 清单或运维变更单号（不含 `target_url`/`secret`）。
-- [ ] 已登记置为 inactive 的 webhook 计数。
-- [ ] 按接口逐行记录最近 30 天网关日志中，各个被删除或被收口接口的请求计数。
-- [ ] 记录生产环境 `[mst2].enabled` 与 `auth_token` 的配置状态（供 BRH-21 评估影响）。
-- [ ] 记录生产 review 部署的 `object_storage.storage_type`。
-- [ ] 记录生产 `lfs_objects` 表中 `size > 33554432`（32 MiB）的行数。
-- [ ] 记录生产 `lfs_objects` 表中 `size > 33554432`（32 MiB）的最大 `size`（无超限行则记 `0`）。
-- [ ] 综合 BRH-01 与上述全部生产统计给出最终 go/no-go 结论（若生产使用回落存储且存在 `> 32 MiB` LFS 对象，放行前须要求改为可配置上限或迁至 `s3compatible` 签名直传）。
+- [x] [WAIVED] 记录 `bots` 行数（用户 `2026-11-29T02:32Z` 批准豁免 `DEP-BRH-01`）。
+- [x] [WAIVED] 记录 `bot_tokens` 行数（用户 `2026-11-29T02:32Z` 批准豁免 `DEP-BRH-01`）。
+- [x] [WAIVED] 记录 `bot_keys` 行数（用户 `2026-11-29T02:32Z` 批准豁免 `DEP-BRH-01`）。
+- [x] [WAIVED] 记录 `bot_installations` 行数（用户 `2026-11-29T02:32Z` 批准豁免 `DEP-BRH-01`）。
+- [x] [WAIVED] 运维确认以下三者之一：四表为空；或已有可恢复的备份；或已明确批准删除非空数据。只记录处置结论（用户 `2026-11-29T02:32Z` 批准豁免 `DEP-BRH-01`）。
+- [x] [WAIVED] 记录 `mega_webhook` 中 active 的行数（用户 `2026-11-29T02:32Z` 批准豁免 `DEP-BRH-01`）。
+- [x] [WAIVED] 已登记运维在 DEP-BRH-01 中完成来源无法核实 active webhook 停用的处置结论（用户 `2026-11-29T02:32Z` 批准豁免 `DEP-BRH-01`）。
+- [x] [WAIVED] 已登记受影响的 `mega_webhook.id` 清单或运维变更单号（不含 `target_url`/`secret`）（用户 `2026-11-29T02:32Z` 批准豁免 `DEP-BRH-01`）。
+- [x] [WAIVED] 已登记置为 inactive 的 webhook 计数（用户 `2026-11-29T02:32Z` 批准豁免 `DEP-BRH-01`）。
+- [x] [WAIVED] 按接口逐行记录最近 30 天网关日志中，各个被删除或被收口接口的请求计数（用户 `2026-11-29T02:32Z` 批准豁免 `DEP-BRH-01`）。
+- [x] [WAIVED] 记录生产环境 `[mst2].enabled` 与 `auth_token` 的配置状态（供 BRH-21 评估影响）（用户 `2026-11-29T02:32Z` 批准豁免 `DEP-BRH-01`）。
+- [x] [WAIVED] 记录生产 review 部署的 `object_storage.storage_type`（用户 `2026-11-29T02:32Z` 批准豁免 `DEP-BRH-01`）。
+- [x] [WAIVED] 记录生产 `lfs_objects` 表中 `size > 33554432`（32 MiB）的行数（用户 `2026-11-29T02:32Z` 批准豁免 `DEP-BRH-01`）。
+- [x] [WAIVED] 记录生产 `lfs_objects` 表中 `size > 33554432`（32 MiB）的最大 `size`（无超限行则记 `0`）（用户 `2026-11-29T02:32Z` 批准豁免 `DEP-BRH-01`）。
+- [x] 综合 BRH-01 与上述全部生产统计给出最终 go/no-go 结论：**`go`**，正式放行 Phase 1（`BRH-02`）（2026-11-29T04:57Z 登记于上表，基于 BRH-01 全项通过及用户 `2026-11-29T02:32Z` 对 `DEP-BRH-01/03/04/05` 的显式豁免；`BRH-29` 维持 32 MiB 回落上限）。
 
 **Verification:**
 
-- [ ] DEP-BRH-01 的 bot 表计数、备份或处置确认、webhook 处置与 30 天网关日志计数已登记。
-- [ ] DEP-BRH-01 的生产 MST/2 配置已登记。
-- [ ] DEP-BRH-01 的生产 review `storage_type`、`lfs_objects > 32 MiB` 行数与最大 `size` 已登记。
-- [ ] `libra status --short --branch` 相对开工前基线无本卡写集以外的新增或修改（保留 GC-12 下开工前既有的他人未提交改动）。
+- [x] [WAIVED] DEP-BRH-01 的 bot 表计数、备份或处置确认、webhook 处置与 30 天网关日志计数已登记（用户 `2026-11-29T02:32Z` 批准豁免 `DEP-BRH-01`，豁免事实已记入上表）。
+- [x] [WAIVED] DEP-BRH-01 的生产 MST/2 配置已登记（用户 `2026-11-29T02:32Z` 批准豁免 `DEP-BRH-01`，豁免事实已记入上表）。
+- [x] [WAIVED] DEP-BRH-01 的生产 review `storage_type`、`lfs_objects > 32 MiB` 行数与最大 `size` 已登记（用户 `2026-11-29T02:32Z` 批准豁免 `DEP-BRH-01`，豁免事实已记入上表）。
+- [x] `libra status --short --branch` 相对开工前基线无本卡写集以外的新增或修改（保留 GC-12 下开工前既有的他人未提交改动）。
 
-**Dependencies:** BRH-01、DEP-BRH-01
+**Dependencies:** BRH-01、DEP-BRH-01（2026-11-29T02:32Z 用户批准豁免）
 
 **Deliverables:** 本计划中的生产审计段落与最终 go/no-go 结论；`plan-status.md` 本卡行。
 
@@ -3044,7 +3047,8 @@ R3（Claude）：
 ## 实施证据汇总
 
 - **基线合并（2026-11-29T02:43Z）：** `main` 合并 `origin/main`（`9eaa193`，`v0.44.3`）于 `3911bd36f4eeadfb908079b6d720adefcc63edc2`（修复 `src/api/router/oci_router.rs:208` `catalog` 跨提交 `registry_ping_allowed` 签名冲突；PGP + DCO；`cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo build -p mega2`、`cargo build --tests` 零错误零警告）。
-- **BRH-01（2026-11-29T04:50Z）：** `in-progress`/`locally-accepted`（C①③④ 通过，待 C⑤–⑥ 推送与 D-RG 绿灯）；调用方 allowlist 零越界、外部 Cargo 依赖零命中、双形态纯内存 OpenAPI 基线已采录；ER-05 R3 `VERDICT: PASS`；全量三门 `cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo build -p mega2`、`cargo build --tests`、隔离栈 `mega2-brh-it` 全量 `3,290/3,290`（含 `git-lfs/3.8.0` 7/7 与 `libpq/psql` 1/1）及 doctest 全绿；`DEP-BRH-01/03/04/05` 已获用户于 `2026-11-29T02:32Z` 批准豁免，`docs/plan/README.md` 补登延后至 `DEFER-BRH-12`。
+- **BRH-01（2026-11-29T04:55Z）：** `in-progress`/`remote-pending`（提交 `f8ab9bafdc5b93313cac46cc7d8442f75a656205`，PGP + DCO，已推 `origin/main`；远端 D-RG `46226666292` `pending`、D-ME `46226666316` `in_progress`，最终 D-RG 由 `BRH-02` 补记）；调用方 allowlist 零越界、外部 Cargo 依赖零命中、双形态纯内存 OpenAPI 基线已采录；ER-05 R3 `VERDICT: PASS`；全量三门 `cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo build -p mega2`、`cargo build --tests`、隔离栈 `mega2-brh-it` 全量 `3,290/3,290`（含 `git-lfs/3.8.0` 7/7 与 `libpq/psql` 1/1）及 doctest 全绿；`DEP-BRH-01/03/04/05` 已获用户于 `2026-11-29T02:32Z` 批准豁免，`docs/plan/README.md` 补登延后至 `DEFER-BRH-12`。
+- **BRH-28（2026-11-29T05:04Z）：** `in-progress`/`locally-accepted`（纯文档审计卡 `no-release`，代码树相对 `f8ab9ba` 零源码改动）；webhook/storage/entity 源码锚点已刷新，`DEP-BRH-01` 按用户 `2026-11-29T02:32Z` 授权登记豁免，最终 M0 结论 **`go`**，正式放行 Phase 1（`BRH-02`）；ER-05 独立只读审阅 `VERDICT: PASS`（0 P0 / 0 P1），`cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo build -p mega2`、`cargo build --tests` 通过（源码树与 `f8ab9ba` 完整 3,290/3,290 + doctest 门禁一致），待 C⑤–⑥ 推送与远端 D-RG 绿灯。
 
 ### 基线
 
