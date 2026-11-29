@@ -22838,3 +22838,365 @@ async fn live_operator_preflight_rejects_invalid_or_expired_artifact() {
     assert_eq!(rest_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     srv.abort();
 }
+
+/// `OX-376` VER-1 (AC-1..AC-8):
+/// - Emits UUID-scoped sanitized evidence bundles for all four terminal outcomes
+///   (`PASS`, `FAIL`, `BLOCKED`, `TIMEOUT`) under `<archive_root>/<run_uuid>/`.
+/// - Produces `bundle-index.json` (`schema_version == 1`) with matching `run_uuid`,
+///   `repo_identity` (`owner`, `name`, numeric `repo_id`, `repo_node_id`), and
+///   verified per-file SHA-256 hashes.
+/// - For `org` runs, includes `operator-authority-evidence.json` and every file in
+///   `source_refs`, passes standalone `--verify-archive`, and preserves the source run dir.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_archive_writer_emits_schema_v1_hash_index() {
+    use std::io::Write as _;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let archive_root = tempfile::TempDir::new().expect("archive root");
+
+    let run_archive =
+        |run_dir: &std::path::Path, payload: serde_json::Value| -> (bool, String, String) {
+            let mut child = std::process::Command::new(&script)
+                .arg("--write-evidence-archive")
+                .env("OX_LIVE_RUN_DIR", run_dir)
+                .env("OX_LIVE_ARCHIVE_ROOT", archive_root.path())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn --write-evidence-archive");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(payload.to_string().as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+
+    // Exercise all 4 terminal results for personal namespace.
+    for (idx, result) in ["PASS", "FAIL", "BLOCKED", "TIMEOUT"].iter().enumerate() {
+        let run_td = tempfile::TempDir::new().expect("run dir");
+        let uuid = format!("3760000{idx}-1111-4222-8333-444444444444");
+        let repo = format!("mega2-gs-live-{uuid}");
+        let repo_id = 910000 + idx as i64;
+        let node_id = format!("R_kgDO376000{idx}");
+
+        std::fs::write(
+            run_td.path().join("manifest.json"),
+            serde_json::json!({
+                "run_uuid": uuid,
+                "namespace_kind": "personal",
+                "canonical_owner": "Alice-Dev",
+                "repo_name": repo,
+                "repo_id": repo_id,
+                "repo_node_id": node_id,
+                "created_at": "2026-11-30T07:20:00Z",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            run_td.path().join("live-proof.json"),
+            serde_json::json!({
+                "run_uuid": uuid,
+                "canonical_owner": "Alice-Dev",
+                "repo_name": repo,
+                "repo_id": repo_id,
+                "repo_node_id": node_id,
+                "status": result,
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let (ok, stdout, stderr) = run_archive(
+            run_td.path(),
+            serde_json::json!({
+                "terminal_result": result,
+                "missing_proofs": if *result == "FAIL" { serde_json::json!(["repo_absence"]) } else { serde_json::json!([]) },
+            }),
+        );
+        assert!(ok, "archive {result} failed: {stderr}");
+        let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(v["status"], "archived");
+        assert_eq!(v["verified"], true);
+        assert_eq!(v["run_uuid"], uuid);
+        assert_eq!(v["terminal_result"], *result);
+        assert_eq!(v["run_dir_preserved"], true);
+        assert!(run_td.path().join("manifest.json").is_file());
+
+        let bundle_dir = archive_root.path().join(&uuid);
+        assert!(bundle_dir.is_dir());
+        let idx_doc: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(bundle_dir.join("bundle-index.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(idx_doc["schema_version"], 1);
+        assert_eq!(idx_doc["run_uuid"], uuid);
+        assert_eq!(idx_doc["terminal_result"], *result);
+        assert_eq!(idx_doc["repo_identity"]["owner"], "Alice-Dev");
+        assert_eq!(idx_doc["repo_identity"]["name"], repo);
+        assert_eq!(idx_doc["repo_identity"]["repo_id"], repo_id);
+        assert_eq!(idx_doc["repo_identity"]["repo_node_id"], node_id);
+        assert!(idx_doc["files"].as_array().unwrap().len() >= 2);
+
+        // Standalone --verify-archive exits 0.
+        let ver_out = std::process::Command::new(&script)
+            .args(["--verify-archive", bundle_dir.to_str().unwrap()])
+            .output()
+            .expect("verify archive");
+        assert!(
+            ver_out.status.success(),
+            "verify-archive failed: {}",
+            String::from_utf8_lossy(&ver_out.stderr)
+        );
+    }
+
+    // Exercise org namespace requiring operator-authority-evidence.json + source_refs.
+    let org_td = tempfile::TempDir::new().expect("org run dir");
+    let org_uuid = "37600099-1111-4222-8333-444444444444";
+    let org_repo = format!("mega2-gs-live-{org_uuid}");
+    std::fs::write(
+        org_td.path().join("manifest.json"),
+        serde_json::json!({
+            "run_uuid": org_uuid,
+            "namespace_kind": "org",
+            "canonical_owner": "Acme-Org",
+            "repo_name": org_repo,
+            "repo_id": 999111,
+            "repo_node_id": "R_kgDO376ORG",
+            "created_at": "2026-11-30T07:20:00Z",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::create_dir_all(org_td.path().join("refs")).unwrap();
+    std::fs::write(
+        org_td.path().join("refs/org-admin-role.json"),
+        r#"{"org":"Acme-Org","role":"admin","state":"active"}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        org_td.path().join("org-policy-note.txt"),
+        "sanitized org deletion policy check\n",
+    )
+    .unwrap();
+    std::fs::write(
+        org_td.path().join("operator-authority-evidence.json"),
+        serde_json::json!({
+            "schema_version": 1,
+            "run_uuid": org_uuid,
+            "operator_login": "Org-Admin",
+            "namespace_kind": "org",
+            "namespace_owner": "Acme-Org",
+            "authority": "org-admin-create-delete-verified",
+            "verified_at": "2026-11-30T07:19:50Z",
+            "source_refs": ["refs/org-admin-role.json", "org-policy-note.txt"],
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (ok_org, out_org, err_org) = run_archive(
+        org_td.path(),
+        serde_json::json!({ "terminal_result": "PASS" }),
+    );
+    assert!(ok_org, "org archive failed: {err_org}");
+    let vorg: serde_json::Value = serde_json::from_str(&out_org).unwrap();
+    assert_eq!(vorg["index"]["org_authority_evidence_included"], true);
+    let paths: Vec<String> = vorg["index"]["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap().to_owned())
+        .collect();
+    assert!(paths.contains(&"operator-authority-evidence.json".to_owned()));
+    assert!(paths.contains(&"refs/org-admin-role.json".to_owned()));
+    assert!(paths.contains(&"org-policy-note.txt".to_owned()));
+}
+
+/// `OX-376` VER-2 (AC-1, AC-3..AC-8):
+/// - Rejects out-of-UUID-scope target paths, manifest/proof identity mismatches,
+///   missing org authority evidence or missing `source_refs` files, post-write
+///   SHA-256 tamper corruption, and secret leaks (`ghp_`, private keys,
+///   `Authorization:` / `Bearer ` headers).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_archive_writer_rejects_identity_hash_or_secret_mismatch() {
+    use std::io::Write as _;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let archive_root = tempfile::TempDir::new().expect("archive root");
+
+    let run_archive =
+        |run_dir: &std::path::Path, payload: serde_json::Value| -> (bool, String, String) {
+            let mut child = std::process::Command::new(&script)
+                .arg("--write-evidence-archive")
+                .env("OX_LIVE_RUN_DIR", run_dir)
+                .env("OX_LIVE_ARCHIVE_ROOT", archive_root.path())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(payload.to_string().as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+
+    // 1. Out-of-scope target dir override rejected (AC-1).
+    let td1 = tempfile::TempDir::new().expect("td1");
+    let u1 = "37600101-1111-4222-8333-444444444444";
+    std::fs::write(
+        td1.path().join("manifest.json"),
+        serde_json::json!({
+            "run_uuid": u1,
+            "namespace_kind": "personal",
+            "canonical_owner": "Alice-Dev",
+            "repo_name": format!("mega2-gs-live-{u1}"),
+            "repo_id": 101,
+            "repo_node_id": "R_101",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (ok_scope, _, err_scope) = run_archive(
+        td1.path(),
+        serde_json::json!({
+            "terminal_result": "PASS",
+            "bundle_dir_override": archive_root.path().join("wrong-dir").to_str().unwrap(),
+        }),
+    );
+    assert!(!ok_scope);
+    assert!(err_scope.contains("guard_reason=bundle_path_outside_uuid_scope"));
+
+    // 2. Manifest vs proof repo_id mismatch rejected (AC-5).
+    std::fs::write(
+        td1.path().join("live-proof.json"),
+        serde_json::json!({
+            "run_uuid": u1,
+            "canonical_owner": "Alice-Dev",
+            "repo_name": format!("mega2-gs-live-{u1}"),
+            "repo_id": 999,
+            "repo_node_id": "R_101",
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (ok_id, _, err_id) =
+        run_archive(td1.path(), serde_json::json!({ "terminal_result": "PASS" }));
+    assert!(!ok_id);
+    assert!(err_id.contains("guard_reason=proof_repo_id_mismatch"));
+
+    // 3. Org run missing source_ref file rejected (AC-6, AC-7).
+    let td_org = tempfile::TempDir::new().expect("td_org");
+    let u_org = "37600102-1111-4222-8333-444444444444";
+    std::fs::write(
+        td_org.path().join("manifest.json"),
+        serde_json::json!({
+            "run_uuid": u_org,
+            "namespace_kind": "org",
+            "canonical_owner": "Acme-Org",
+            "repo_name": format!("mega2-gs-live-{u_org}"),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        td_org.path().join("operator-authority-evidence.json"),
+        serde_json::json!({
+            "schema_version": 1,
+            "run_uuid": u_org,
+            "namespace_kind": "org",
+            "namespace_owner": "Acme-Org",
+            "source_refs": ["missing-ref.json"],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (ok_ref, _, err_ref) = run_archive(
+        td_org.path(),
+        serde_json::json!({ "terminal_result": "PASS" }),
+    );
+    assert!(!ok_ref);
+    assert!(err_ref.contains("guard_reason=missing_org_authority_source_ref"));
+
+    // 4. Secret leak in artifact rejected before archive success (AC-8).
+    let td_sec = tempfile::TempDir::new().expect("td_sec");
+    let u_sec = "37600103-1111-4222-8333-444444444444";
+    std::fs::write(
+        td_sec.path().join("manifest.json"),
+        serde_json::json!({
+            "run_uuid": u_sec,
+            "namespace_kind": "personal",
+            "canonical_owner": "Alice-Dev",
+            "repo_name": format!("mega2-gs-live-{u_sec}"),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    for secret_body in [
+        r#"{"note":"ghp_leaked_secret_token"}"#,
+        r#"{"note":"-----BEGIN OPENSSH PRIVATE KEY-----"}"#,
+        r#"{"header":"Authorization: Bearer leaked_tok"}"#,
+    ] {
+        std::fs::write(td_sec.path().join("terminal-proof.json"), secret_body).unwrap();
+        let (ok_s, _, err_s) = run_archive(
+            td_sec.path(),
+            serde_json::json!({ "terminal_result": "FAIL" }),
+        );
+        assert!(!ok_s, "secret body must be rejected: {secret_body}");
+        assert!(
+            err_s.contains("guard_reason=secret_leak_detected"),
+            "err={err_s}"
+        );
+    }
+
+    // 5. Post-write SHA-256 tamper fault rejected by mandatory re-read verifier (AC-7).
+    std::fs::remove_file(td_sec.path().join("terminal-proof.json")).unwrap();
+    let (ok_tamper, _, err_tamper) = run_archive(
+        td_sec.path(),
+        serde_json::json!({
+            "terminal_result": "BLOCKED",
+            "fault_tamper_file": "manifest.json",
+        }),
+    );
+    assert!(
+        !ok_tamper,
+        "post-write tamper must fail re-read SHA-256 verification"
+    );
+    assert!(
+        err_tamper.contains("guard_reason=post_write_archive_verification_failed"),
+        "err={err_tamper}"
+    );
+
+    // 6. Standalone --verify-archive also catches on-disk hash mismatch.
+    let ver_tampered = std::process::Command::new(&script)
+        .args([
+            "--verify-archive",
+            archive_root.path().join(u_sec).to_str().unwrap(),
+        ])
+        .output()
+        .expect("verify tampered");
+    assert!(!ver_tampered.status.success());
+    assert!(
+        String::from_utf8_lossy(&ver_tampered.stderr)
+            .contains("guard_reason=archived_file_sha256_mismatch")
+    );
+}

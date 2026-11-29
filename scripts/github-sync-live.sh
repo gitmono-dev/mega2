@@ -6412,6 +6412,575 @@ print(json.dumps({
 '
 }
 
+# OX-376 AC-1..AC-8: Sanitized UUID-scoped live evidence bundle writer and
+# post-write re-read SHA-256 verifier. Writes ONLY under `<archive_root>/<run_uuid>/`
+# (defaulting to `plan-20260920.md（本文件）§已删除工件/<run_uuid>/`), emits
+# `bundle-index.json` (schema_version=1, run_uuid, terminal_result in
+# PASS|FAIL|BLOCKED|TIMEOUT, repo owner/name/numeric ID/node ID, per-file SHA-256),
+# requires `operator-authority-evidence.json` + all `source_refs` files for org runs,
+# scans every file & index for zero token/private-key/Authorization/secret markers,
+# and re-reads & verifies every SHA-256 via `--verify-archive` before returning success.
+write_evidence_archive_from_stdin() {
+    local run_dir="${OX_LIVE_RUN_DIR:-}"
+    local archive_root="${OX_LIVE_ARCHIVE_ROOT:-plan-20260920.md（本文件）§已删除工件}"
+    local script_path="$0"
+    local fault_tamper="${MEGA_OX376_FAULT_TAMPER_FILE:-}"
+
+    MEGA_RUN_DIR="$run_dir" MEGA_ARCHIVE_ROOT="$archive_root" MEGA_SCRIPT_PATH="$script_path" MEGA_FAULT_TAMPER="$fault_tamper" python3 -c '
+import datetime, hashlib, json, os, re, secrets, subprocess, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+VALID_RESULTS = ("PASS", "FAIL", "BLOCKED", "TIMEOUT")
+SECRET_MARKERS = (
+    "ghp_",
+    "github_pat_",
+    "gho_",
+    "ghs_",
+    "BEGIN OPENSSH PRIVATE KEY",
+    "BEGIN PRIVATE KEY",
+    "BEGIN RSA PRIVATE KEY",
+    "Authorization:",
+    "Bearer ",
+    "MEGA_TEST_GITHUB_TOKEN=",
+)
+STANDARD_FILES = (
+    "manifest.json",
+    "operator-preflight-wait.json",
+    "operator-preflight.expected.json",
+    "operator-preflight.json",
+    "operator-preflight-accepted.json",
+    "live-proof.json",
+    "held-open-deadline.json",
+    "operator-done.json",
+    "key-absence-proof.json",
+    "repo-absence-proof.json",
+    "local-cleanup-proof.json",
+    "terminal-proof.json",
+)
+FORBIDDEN_BASENAMES = ("id_ed25519", "id_rsa", "ssh_key.secret")
+
+run_dir = os.environ.get("MEGA_RUN_DIR", "")
+default_archive_root = os.environ.get("MEGA_ARCHIVE_ROOT", "")
+script_path = os.environ["MEGA_SCRIPT_PATH"]
+fault_tamper = os.environ.get("MEGA_FAULT_TAMPER", "")
+
+def fail(reason, extra=None):
+    out = {
+        "kind": "EvidenceArchiveResult",
+        "status": "rejected",
+        "reason": reason,
+        "verified": False,
+        "run_dir_preserved": bool(run_dir and os.path.isdir(run_dir)),
+    }
+    if isinstance(extra, dict):
+        out.update(extra)
+    print(json.dumps(out, sort_keys=True))
+    print(f"guard_stage=evidence_archive_writer guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+def has_secret_bytes(raw_bytes):
+    text = raw_bytes.decode("utf-8", errors="replace")
+    for marker in SECRET_MARKERS:
+        if marker in text:
+            return True
+    live_tok = os.environ.get("MEGA_TEST_GITHUB_TOKEN", "")
+    if len(live_tok) >= 8 and live_tok in text:
+        return True
+    return False
+
+def is_safe_relpath(rel):
+    if not isinstance(rel, str) or not rel or rel.startswith("/") or "\\" in rel:
+        return False
+    norm = os.path.normpath(rel)
+    if norm in (".", "..") or norm.startswith("../") or os.path.isabs(norm):
+        return False
+    parts = norm.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        return False
+    return True
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+def write_atomic_0600(dst_path, data_bytes):
+    parent = os.path.dirname(os.path.abspath(dst_path))
+    tmp_path = os.path.join(parent, f".archive.tmp.{os.getpid()}.{secrets.token_hex(6)}")
+    old_umask = os.umask(0o077)
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, data_bytes)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, dst_path)
+        fsync_dir(parent)
+    finally:
+        os.umask(old_umask)
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+raw_stdin = sys.stdin.read().strip()
+try:
+    env = json.loads(raw_stdin) if raw_stdin else {}
+except Exception:
+    fail("invalid_envelope_json")
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+if not fault_tamper and isinstance(env.get("fault_tamper_file"), str):
+    fault_tamper = env["fault_tamper_file"]
+
+if not run_dir or os.path.islink(run_dir) or not os.path.isdir(run_dir):
+    fail("live_run_dir_missing")
+run_dir = os.path.abspath(run_dir)
+
+terminal_result = env.get("terminal_result")
+if terminal_result not in VALID_RESULTS:
+    fail("invalid_terminal_result")
+
+manifest_path = os.path.join(run_dir, "manifest.json")
+if os.path.islink(manifest_path) or not os.path.isfile(manifest_path):
+    fail("missing_manifest")
+try:
+    manifest = json.loads(open(manifest_path, "r", encoding="utf-8").read())
+except Exception:
+    fail("manifest_corrupt")
+if not isinstance(manifest, dict):
+    fail("manifest_corrupt")
+
+m_uuid = manifest.get("run_uuid")
+m_owner = manifest.get("canonical_owner") or manifest.get("repo_owner")
+m_repo = manifest.get("repo_name")
+m_ns_kind = manifest.get("namespace_kind")
+m_repo_id = manifest.get("repo_id")
+m_node_id = manifest.get("repo_node_id")
+
+if (
+    not isinstance(m_uuid, str) or not UUID_RE.match(m_uuid)
+    or not isinstance(m_owner, str) or not m_owner.strip()
+    or not isinstance(m_repo, str) or m_repo != f"mega2-gs-live-{m_uuid}"
+    or m_ns_kind not in ("personal", "org")
+):
+    fail("invalid_manifest_identity")
+
+# Cross-check live-proof.json if present (AC-3, AC-5).
+proof_path = os.path.join(run_dir, "live-proof.json")
+if os.path.islink(proof_path):
+    fail("symlink_not_allowed")
+if os.path.isfile(proof_path):
+    try:
+        proof = json.loads(open(proof_path, "r", encoding="utf-8").read())
+    except Exception:
+        fail("live_proof_corrupt")
+    if not isinstance(proof, dict):
+        fail("live_proof_corrupt")
+    if proof.get("run_uuid") != m_uuid:
+        fail("proof_run_uuid_mismatch")
+    p_owner = proof.get("canonical_owner") or proof.get("repo_owner")
+    if p_owner is not None and p_owner != m_owner:
+        fail("proof_repo_owner_mismatch")
+    p_repo = proof.get("repo_name")
+    if p_repo is not None and p_repo != m_repo:
+        fail("proof_repo_name_mismatch")
+    p_repo_id = proof.get("repo_id")
+    if m_repo_id is not None and p_repo_id is not None and p_repo_id != m_repo_id:
+        fail("proof_repo_id_mismatch")
+    if m_repo_id is None and p_repo_id is not None:
+        m_repo_id = p_repo_id
+    p_node_id = proof.get("repo_node_id")
+    if m_node_id is not None and p_node_id is not None and p_node_id != m_node_id:
+        fail("proof_repo_node_id_mismatch")
+    if m_node_id is None and p_node_id is not None:
+        m_node_id = p_node_id
+
+# Optional caller-supplied identity overrides must also match manifest/proof.
+for k, expected_val, err_code in (
+    ("run_uuid", m_uuid, "run_uuid_mismatch"),
+    ("repo_owner", m_owner, "repo_owner_mismatch"),
+    ("repo_name", m_repo, "repo_name_mismatch"),
+    ("repo_id", m_repo_id, "repo_id_mismatch"),
+    ("repo_node_id", m_node_id, "repo_node_id_mismatch"),
+):
+    if k in env and env[k] is not None and expected_val is not None and env[k] != expected_val:
+        fail(err_code)
+
+# AC-1: Strict UUID-scoped bundle directory under archive_root/<run_uuid>/.
+archive_root = env.get("archive_root") or default_archive_root
+if not isinstance(archive_root, str) or not archive_root.strip():
+    fail("missing_archive_root")
+archive_root_abs = os.path.abspath(archive_root)
+expected_bundle_dir = os.path.join(archive_root_abs, m_uuid)
+
+bundle_override = env.get("bundle_dir_override")
+if bundle_override is not None:
+    if not isinstance(bundle_override, str) or os.path.abspath(bundle_override) != expected_bundle_dir:
+        fail("bundle_path_outside_uuid_scope")
+
+if os.path.islink(archive_root_abs) or os.path.islink(expected_bundle_dir):
+    fail("symlink_archive_dir_forbidden")
+
+# Collect files to archive.
+relpaths = []
+for name in STANDARD_FILES:
+    p = os.path.join(run_dir, name)
+    if os.path.islink(p):
+        fail("symlink_source_file_forbidden")
+    if os.path.isfile(p):
+        relpaths.append(name)
+
+# AC-6 & AC-7: Org runs MUST include operator-authority-evidence.json and ALL source_refs files.
+org_authority_included = False
+source_refs = []
+if m_ns_kind == "org":
+    auth_rel = "operator-authority-evidence.json"
+    auth_path = os.path.join(run_dir, auth_rel)
+    if os.path.islink(auth_path) or not os.path.isfile(auth_path):
+        fail("missing_org_authority_evidence")
+    try:
+        auth_doc = json.loads(open(auth_path, "r", encoding="utf-8").read())
+    except Exception:
+        fail("org_authority_evidence_corrupt")
+    if (
+        not isinstance(auth_doc, dict)
+        or auth_doc.get("run_uuid") != m_uuid
+        or auth_doc.get("namespace_kind") != "org"
+        or auth_doc.get("namespace_owner") != m_owner
+    ):
+        fail("org_authority_evidence_identity_mismatch")
+    refs = auth_doc.get("source_refs")
+    if not isinstance(refs, list) or len(refs) == 0:
+        fail("org_authority_evidence_missing_source_refs")
+    relpaths.append(auth_rel)
+    org_authority_included = True
+    for ref in refs:
+        if not is_safe_relpath(ref):
+            fail("org_authority_invalid_source_ref_path")
+        norm_ref = os.path.normpath(ref)
+        ref_abs = os.path.join(run_dir, norm_ref)
+        if not os.path.abspath(ref_abs).startswith(run_dir + os.sep):
+            fail("org_authority_invalid_source_ref_path")
+        if os.path.islink(ref_abs) or not os.path.isfile(ref_abs):
+            fail("missing_org_authority_source_ref")
+        source_refs.append(norm_ref)
+        relpaths.append(norm_ref)
+
+extra_files = env.get("extra_files", [])
+if extra_files is not None:
+    if not isinstance(extra_files, list):
+        fail("invalid_extra_files")
+    for ef in extra_files:
+        if not is_safe_relpath(ef):
+            fail("invalid_extra_file_path")
+        norm_ef = os.path.normpath(ef)
+        if os.path.basename(norm_ef) in FORBIDDEN_BASENAMES or norm_ef.endswith(".key") or norm_ef.endswith(".secret"):
+            fail("secret_file_forbidden_in_archive")
+        ef_abs = os.path.join(run_dir, norm_ef)
+        if not os.path.abspath(ef_abs).startswith(run_dir + os.sep) or os.path.islink(ef_abs) or not os.path.isfile(ef_abs):
+            fail("missing_extra_file")
+        relpaths.append(norm_ef)
+
+# Deduplicate and sort relative paths.
+relpaths = sorted(set(relpaths))
+if "bundle-index.json" in relpaths:
+    relpaths.remove("bundle-index.json")
+
+# AC-8: Pre-write secret scan across every source file before touching archive dir.
+file_contents = {}
+for rel in relpaths:
+    src = os.path.join(run_dir, rel)
+    raw = open(src, "rb").read()
+    if has_secret_bytes(raw):
+        fail("secret_leak_detected", {"offending_file": rel})
+    file_contents[rel] = raw
+
+# Create UUID-scoped bundle directory with 0700 permissions.
+old_umask = os.umask(0o077)
+try:
+    os.makedirs(expected_bundle_dir, mode=0o700, exist_ok=True)
+    os.chmod(expected_bundle_dir, 0o700)
+finally:
+    os.umask(old_umask)
+
+# Write every file atomically with mode 0600 and compute its SHA-256.
+file_entries = []
+for rel in relpaths:
+    raw = file_contents[rel]
+    dst = os.path.join(expected_bundle_dir, rel)
+    dst_parent = os.path.dirname(dst)
+    if dst_parent != expected_bundle_dir:
+        os.makedirs(dst_parent, mode=0o700, exist_ok=True)
+    write_atomic_0600(dst, raw)
+    file_entries.append({
+        "path": rel,
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "size_bytes": len(raw),
+    })
+
+missing_proofs = env.get("missing_proofs", [])
+if not isinstance(missing_proofs, list) or not all(isinstance(x, str) for x in missing_proofs):
+    fail("invalid_missing_proofs")
+
+now_utc = env.get("created_at") or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+index_doc = {
+    "schema_version": 1,
+    "run_uuid": m_uuid,
+    "terminal_result": terminal_result,
+    "namespace_kind": m_ns_kind,
+    "repo_identity": {
+        "owner": m_owner,
+        "name": m_repo,
+        "repo_id": m_repo_id,
+        "repo_node_id": m_node_id,
+    },
+    "org_authority_evidence_included": org_authority_included,
+    "source_refs": sorted(set(source_refs)),
+    "missing_proofs": sorted(set(missing_proofs)),
+    "files": file_entries,
+    "created_at": now_utc,
+}
+index_bytes = (json.dumps(index_doc, sort_keys=True, indent=2) + "\n").encode("utf-8")
+if has_secret_bytes(index_bytes):
+    fail("secret_leak_detected", {"offending_file": "bundle-index.json"})
+
+index_path = os.path.join(expected_bundle_dir, "bundle-index.json")
+write_atomic_0600(index_path, index_bytes)
+
+# Optional fault injection to prove post-write re-read verification catches corruption (AC-7).
+if fault_tamper:
+    tamper_target = os.path.join(expected_bundle_dir, fault_tamper)
+    if os.path.isfile(tamper_target):
+        with open(tamper_target, "ab") as fh:
+            fh.write(b"\n#tampered\n")
+
+# AC-7 & AC-8: Mandatory post-write re-read & SHA-256 verification before returning success.
+ver = subprocess.run(
+    [script_path, "--verify-archive", expected_bundle_dir],
+    text=True,
+    capture_output=True,
+)
+if ver.returncode != 0:
+    fail("post_write_archive_verification_failed", {"verifier_stderr": ver.stderr.strip()})
+
+print(json.dumps({
+    "kind": "EvidenceArchiveResult",
+    "status": "archived",
+    "verified": True,
+    "bundle_dir": expected_bundle_dir,
+    "index_path": index_path,
+    "run_uuid": m_uuid,
+    "terminal_result": terminal_result,
+    "file_count": len(file_entries),
+    "run_dir_preserved": True,
+    "index": index_doc,
+}, sort_keys=True))
+'
+}
+
+# OX-376 AC-1..AC-8 & OX-24/OX-06 VER-5: Standalone read-only archive verifier.
+# Re-reads `bundle-index.json` and EVERY archived file from `<bundle_dir>`,
+# verifies UUID directory scoping, schema_version=1, terminal_result enum,
+# manifest/proof repo identity consistency, every file SHA-256 & byte size,
+# org `operator-authority-evidence.json` + all `source_refs` presence/hashes,
+# and zero secret markers across the entire bundle. Pure offline; zero network I/O.
+verify_evidence_archive_dir() {
+    local bundle_dir="${1:-}"
+    MEGA_BUNDLE_DIR="$bundle_dir" python3 -c '
+import hashlib, json, os, re, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+VALID_RESULTS = ("PASS", "FAIL", "BLOCKED", "TIMEOUT")
+SECRET_MARKERS = (
+    "ghp_",
+    "github_pat_",
+    "gho_",
+    "ghs_",
+    "BEGIN OPENSSH PRIVATE KEY",
+    "BEGIN PRIVATE KEY",
+    "BEGIN RSA PRIVATE KEY",
+    "Authorization:",
+    "Bearer ",
+    "MEGA_TEST_GITHUB_TOKEN=",
+)
+bundle_dir = os.environ.get("MEGA_BUNDLE_DIR", "")
+
+def fail(reason):
+    print(json.dumps({
+        "kind": "VerifiedEvidenceArchive",
+        "verified": False,
+        "reason": reason,
+    }, sort_keys=True))
+    print(f"guard_stage=verify_evidence_archive guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+def has_secret_bytes(raw_bytes):
+    text = raw_bytes.decode("utf-8", errors="replace")
+    for marker in SECRET_MARKERS:
+        if marker in text:
+            return True
+    live_tok = os.environ.get("MEGA_TEST_GITHUB_TOKEN", "")
+    if len(live_tok) >= 8 and live_tok in text:
+        return True
+    return False
+
+def is_safe_relpath(rel):
+    if not isinstance(rel, str) or not rel or rel.startswith("/") or "\\" in rel:
+        return False
+    norm = os.path.normpath(rel)
+    if norm in (".", "..") or norm.startswith("../") or os.path.isabs(norm):
+        return False
+    return True
+
+if not bundle_dir or os.path.islink(bundle_dir) or not os.path.isdir(bundle_dir):
+    fail("bundle_dir_missing")
+bundle_dir = os.path.abspath(bundle_dir)
+dir_uuid = os.path.basename(bundle_dir)
+if not UUID_RE.match(dir_uuid):
+    fail("bundle_dir_basename_not_uuid")
+
+index_path = os.path.join(bundle_dir, "bundle-index.json")
+if os.path.islink(index_path) or not os.path.isfile(index_path):
+    fail("bundle_index_missing")
+
+index_raw = open(index_path, "rb").read()
+if has_secret_bytes(index_raw):
+    fail("secret_leak_in_bundle_index")
+try:
+    idx = json.loads(index_raw.decode("utf-8"))
+except Exception:
+    fail("bundle_index_corrupt")
+if not isinstance(idx, dict):
+    fail("bundle_index_corrupt")
+
+# AC-2, AC-3, AC-4
+if type(idx.get("schema_version")) is not int or idx["schema_version"] != 1:
+    fail("invalid_schema_version")
+run_uuid = idx.get("run_uuid")
+if run_uuid != dir_uuid:
+    fail("index_run_uuid_mismatch")
+term = idx.get("terminal_result")
+if term not in VALID_RESULTS:
+    fail("invalid_terminal_result")
+ns_kind = idx.get("namespace_kind")
+if ns_kind not in ("personal", "org"):
+    fail("invalid_namespace_kind")
+
+repo_id_obj = idx.get("repo_identity")
+if not isinstance(repo_id_obj, dict):
+    fail("missing_repo_identity")
+owner = repo_id_obj.get("owner")
+rname = repo_id_obj.get("name")
+rid = repo_id_obj.get("repo_id")
+rnode = repo_id_obj.get("repo_node_id")
+if not isinstance(owner, str) or not owner.strip() or rname != f"mega2-gs-live-{run_uuid}":
+    fail("invalid_repo_identity")
+
+files = idx.get("files")
+if not isinstance(files, list) or len(files) == 0:
+    fail("empty_files_list")
+
+indexed_paths = {}
+for entry in files:
+    if not isinstance(entry, dict):
+        fail("invalid_file_entry")
+    rel = entry.get("path")
+    sha = entry.get("sha256")
+    sz = entry.get("size_bytes")
+    if (
+        not is_safe_relpath(rel)
+        or rel in indexed_paths
+        or not isinstance(sha, str) or not SHA256_RE.match(sha)
+        or type(sz) is not int or sz < 0
+    ):
+        fail("invalid_file_entry")
+    fpath = os.path.join(bundle_dir, rel)
+    if not os.path.abspath(fpath).startswith(bundle_dir + os.sep):
+        fail("file_path_escape")
+    if os.path.islink(fpath) or not os.path.isfile(fpath):
+        fail("archived_file_missing")
+    raw = open(fpath, "rb").read()
+    if has_secret_bytes(raw):
+        fail("secret_leak_in_archived_file")
+    if len(raw) != sz or hashlib.sha256(raw).hexdigest() != sha:
+        fail("archived_file_sha256_mismatch")
+    indexed_paths[rel] = raw
+
+if "manifest.json" not in indexed_paths:
+    fail("manifest_missing_from_bundle")
+try:
+    manifest = json.loads(indexed_paths["manifest.json"].decode("utf-8"))
+except Exception:
+    fail("archived_manifest_corrupt")
+
+m_owner = manifest.get("canonical_owner") or manifest.get("repo_owner")
+if (
+    manifest.get("run_uuid") != run_uuid
+    or m_owner != owner
+    or manifest.get("repo_name") != rname
+    or manifest.get("namespace_kind") != ns_kind
+    or (manifest.get("repo_id") is not None and manifest.get("repo_id") != rid)
+    or (manifest.get("repo_node_id") is not None and manifest.get("repo_node_id") != rnode)
+):
+    fail("manifest_identity_mismatch")
+
+if "live-proof.json" in indexed_paths:
+    try:
+        proof = json.loads(indexed_paths["live-proof.json"].decode("utf-8"))
+    except Exception:
+        fail("archived_proof_corrupt")
+    p_owner = proof.get("canonical_owner") or proof.get("repo_owner")
+    if (
+        proof.get("run_uuid") != run_uuid
+        or (p_owner is not None and p_owner != owner)
+        or (proof.get("repo_name") is not None and proof.get("repo_name") != rname)
+        or (proof.get("repo_id") is not None and rid is not None and proof.get("repo_id") != rid)
+        or (proof.get("repo_node_id") is not None and rnode is not None and proof.get("repo_node_id") != rnode)
+    ):
+        fail("proof_identity_mismatch")
+
+# AC-6 & AC-7: Org runs must contain operator-authority-evidence.json and every source_ref in files.
+if ns_kind == "org":
+    if "operator-authority-evidence.json" not in indexed_paths:
+        fail("missing_org_authority_evidence")
+    try:
+        auth_doc = json.loads(indexed_paths["operator-authority-evidence.json"].decode("utf-8"))
+    except Exception:
+        fail("org_authority_evidence_corrupt")
+    refs = auth_doc.get("source_refs") if isinstance(auth_doc, dict) else None
+    if (
+        not isinstance(auth_doc, dict)
+        or auth_doc.get("run_uuid") != run_uuid
+        or auth_doc.get("namespace_kind") != "org"
+        or auth_doc.get("namespace_owner") != owner
+        or not isinstance(refs, list)
+        or len(refs) == 0
+    ):
+        fail("org_authority_evidence_invalid")
+    for ref in refs:
+        if not is_safe_relpath(ref) or os.path.normpath(ref) not in indexed_paths:
+            fail("missing_org_authority_source_ref")
+
+print(json.dumps({
+    "kind": "VerifiedEvidenceArchive",
+    "verified": True,
+    "bundle_dir": bundle_dir,
+    "run_uuid": run_uuid,
+    "terminal_result": term,
+    "file_count": len(indexed_paths),
+}, sort_keys=True))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live | --cleanup-only --run-uuid <uuid>]
@@ -6424,9 +6993,10 @@ main() {
     local mode="--live"
     local arg_run_uuid=""
     local arg_evidence_path=""
+    local arg_archive_dir=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--worker-two-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--admit-repo-post-delete-read-permit|--verify-repo-absence|--evaluate-same-case-terminal-gate|--held-open-deadline-gate|--two-push-saga-mock|--persist-operator-preflight-wait-marker|--evaluate-operator-preflight-wait-deadline|--validate-operator-preflight-schema-v1|--validate-operator-preflight-created-at|--match-operator-preflight-authority|--accept-operator-preflight-receipt|--verify-operator-preflight-accepted-receipt|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
+            --worker-first-push|--worker-incremental-push|--worker-two-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--admit-repo-post-delete-read-permit|--verify-repo-absence|--evaluate-same-case-terminal-gate|--held-open-deadline-gate|--two-push-saga-mock|--persist-operator-preflight-wait-marker|--evaluate-operator-preflight-wait-deadline|--validate-operator-preflight-schema-v1|--validate-operator-preflight-created-at|--match-operator-preflight-authority|--accept-operator-preflight-receipt|--verify-operator-preflight-accepted-receipt|--write-evidence-archive|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
                 mode="$1"
                 shift
                 ;;
@@ -6437,6 +7007,15 @@ main() {
                 fi
                 mode="--verify-evidence"
                 arg_evidence_path="$2"
+                shift 2
+                ;;
+            --verify-archive)
+                if [[ $# -lt 2 ]]; then
+                    emit_guard "args" "missing_archive_dir" "missing value for --verify-archive"
+                    exit 64
+                fi
+                mode="--verify-archive"
+                arg_archive_dir="$2"
                 shift 2
                 ;;
             --run-uuid)
@@ -6653,6 +7232,14 @@ main() {
     fi
     if [[ "$mode" == "--verify-operator-preflight-accepted-receipt" ]]; then
         verify_operator_preflight_accepted_receipt_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--write-evidence-archive" ]]; then
+        write_evidence_archive_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--verify-archive" ]]; then
+        verify_evidence_archive_dir "$arg_archive_dir"
         exit 0
     fi
 
