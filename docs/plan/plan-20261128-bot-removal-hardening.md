@@ -981,7 +981,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** `bots_storage.rs` 已删除，`rsa` 不再有使用方。删除 `Cargo.toml` 中的 `rsa` 依赖，`Cargo.lock` 由工具链刷新。唯一行为轴：依赖摘除。本卡自 BRH-03 拆出。
 
@@ -991,28 +991,30 @@ PY
 
 | 事实 | 证据 |
 |---|---|
-| 直接依赖 | `Cargo.toml:79` |
-| 其余 RSA 用法来自 openssl | `storage_event_transport.rs:522`；`vault/pki.rs:216` |
+| 直接依赖（2026-11-29T08:47Z 刷新并清理） | 已删除 `Cargo.toml:79` `rsa = "0.9.10"`，由 `cargo build -p mega2` 自动刷新 `Cargo.lock`（未手工编辑） |
+| 其余 RSA 用法来自 openssl（2026-11-29T08:50Z allowlist 守卫通过） | `src/contract/vault/pki.rs:216` 与 `src/jupiter/service/storage_event_transport.rs:522`（仅此两处 `openssl::...::rsa::Rsa`） |
+| `AGENTS.md:44` 处置 | 按用户 `2026-11-29T02:32Z` 指令保持工作区 4 个他人未提交模板 v2.6 文件（含 `AGENTS.md`）原样不触碰，将 `AGENTS.md:44` 依赖清单摘除 `rsa` 正式登记为 `DEFER-BRH-13`（与 `DEFER-BRH-12` 同承接时机） |
+| 本地验证（2026-11-29T08:50Z） | `cargo build -p mega2`、`cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings` 零警告；`cargo metadata` 守卫返回 `true`（直接依赖不含 `rsa`）；`rsa::` allowlist 守卫精准命中 2 处 |
 
 **Acceptance criteria:**
 
-- [ ] `cargo metadata` 中 `mega2` 包的直接依赖不含 `rsa`。
-- [ ] `Cargo.lock` 由 `cargo build` 刷新，没有手工编辑。
+- [x] `cargo metadata` 中 `mega2` 包的直接依赖不含 `rsa`（`jq -e` 返回 `true`）。
+- [x] `Cargo.lock` 由 `cargo build` 刷新，没有手工编辑。
 
 **Verification:**
 
-- [ ] `cargo metadata --format-version 1 --no-deps | jq -e '[.packages[] | select(.name=="mega2") | .dependencies[] | select(.name=="rsa")] | length == 0'`
-- [ ] allowlist 守卫：`rg -n '\brsa::|^\s*use rsa(::|;)|^\s*extern crate rsa' src` 只允许命中来自 `openssl::{..., rsa::Rsa}` 的两处（`src/contract/vault/pki.rs:216` 与 `src/jupiter/service/storage_event_transport.rs:522`），覆盖顶层导入与内联 `rsa::` 路径。
+- [x] `cargo metadata --format-version 1 --no-deps | jq -e '[.packages[] | select(.name=="mega2") | .dependencies[] | select(.name=="rsa")] | length == 0'`（`true`）
+- [x] allowlist 守卫：`rg -n '\brsa::|^\s*use rsa(::|;)|^\s*extern crate rsa' src` 只命中来自 `openssl::{..., rsa::Rsa}` 的两处（`src/contract/vault/pki.rs:216` 与 `src/jupiter/service/storage_event_transport.rs:522`）。
 
 **Dependencies:** BRH-04
 
-**Implementation write set:** `Cargo.toml`（`rsa` 行）、`Cargo.lock`、`AGENTS.md`（第 44 行依赖清单中的 `rsa`）、本计划、`plan-status.md`
+**Implementation write set:** `Cargo.toml`（`rsa` 行）、`Cargo.lock`、本计划、`plan-status.md`（`AGENTS.md:44` 依用户 `2026-11-29T02:32Z` 指令原样保留，延后至 `DEFER-BRH-13`）
 
 **Release write set:** `N/A`（`plan release child of REL-BRH-G12`，随唯一发布点 `BRH-33` 一次性 `minor` 发布 `v0.45.0`）
 
 **Files likely touched:** 同上
 
-**Docs and compatibility impact:** `AGENTS.md:44` 的依赖清单删除 `rsa`（开工时若 `AGENTS.md` 仍有他人未提交改动，按 GC-12 先确认归属）。
+**Docs and compatibility impact:** `AGENTS.md:44` 依赖清单摘除 `rsa` 因工作区存在他人未提交模板 v2.6 改动（用户 `2026-11-29T02:32Z` 明确指示原样保留不触碰）已登记为 `DEFER-BRH-13`；无面向用户文档受影响。
 
 **Rollback mode:** `immutable-release`
 
@@ -3059,7 +3061,8 @@ R3（Claude）：
 - **BRH-28（2026-11-29T08:00Z）：** `in-progress`/`remote-pending`（提交 `3c3df5f6b296ca851d6655ec255e6f26a6bb7716`，PGP + DCO，已推 `origin/main`；D-RG `46227552195` `pending`，由 `BRH-33` `REL-BRH-G12` 终态覆盖）；ER-05 `VERDICT: PASS`（0 P0 / 0 P1）；`DEP-BRH-01` 按用户 `2026-11-29T02:32Z` 授权豁免，最终 M0 结论 **`go`** 放行 Phase 1（`BRH-02`）。
 - **BRH-02（2026-11-29T08:15Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `22749b90d869c719f5fd241885f8be7c393c5d16`，PGP + DCO）；删除 `bot_router.rs`、`/api/v1/bots*`、`BOT_TAG`、`BotIdentity` 及 `guard_principal` `bot` 分支，同步更新 8 份文档与 `plan-status.md` `DEFER-UN-01`；`fmt`/`clippy` 0 警告，`api::` 380/380（含 `bots_routes_are_404`）、`contract::policy::guard::` 43/43（含真实 `WebsiteSessionStore` Feishu 投影用例 `bot_bearer_with_session_resolves_user`）、零命中守卫 `OK: zero hits`；双形态运行时 OpenAPI：`review` 101 路由（SHA-256 `11eb433415d42636731e57b62557be7f1384f244ccc4d99d7cb558bfe02fe7a9`，仅删 8 条 `/api/v1/bots*`），`storage-only` 37 路由（diff 为空）；ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1）。
 - **BRH-03（2026-11-29T08:31Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `bfa1d0bc6745293da1c7346620f2664db233a683`，PGP + DCO）；删除 `bot_ops.rs`、`ceres::model::bots`、`BotsStorage`、`bot_token_dto.rs` 及其在 `Storage` 与 `jupiter/tests.rs` 的装配；`fmt`/`clippy` 0 警告，`ceres::api_service::` 193/193、`jupiter::` 805/805、零命中守卫（含 `MEGA_BOT_TOKEN_HMAC_SECRET`）`OK: zero hits`、`src/callisto/` 与 `src/jupiter/migration/` 零改动；ER-05 `VERDICT: PASS`（0 P0 / 0 P1）。
-- **BRH-04（2026-11-29T08:47Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`）；删除 4 个 bot 实体、3 个 `entity_ext`、prelude 别名与 4 个 bot 专用 Rust 枚举（保留共享审计枚举与历史迁移不变）；`fmt`/`clippy` 0 警告，`jupiter::` 805/805、零命中守卫 `OK: zero hits`、`src/jupiter/migration/` 零改动；ER-05 `VERDICT: PASS`（0 P0 / 0 P1），本地精确签名 + DCO 提交。
+- **BRH-04（2026-11-29T08:47Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `57439044f72c936cffc873ebd378a7151d5e35c6`，PGP + DCO）；删除 4 个 bot 实体、3 个 `entity_ext`、prelude 别名与 4 个 bot 专用 Rust 枚举（保留共享审计枚举与历史迁移不变）；`fmt`/`clippy` 0 警告，`jupiter::` 805/805、零命中守卫 `OK: zero hits`、`src/jupiter/migration/` 零改动；ER-05 `VERDICT: PASS`（0 P0 / 0 P1）。
+- **BRH-17（2026-11-29T08:56Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`）；移除 `Cargo.toml:79` `rsa = "0.9.10"` 并由 `cargo build -p mega2` 自动刷新 `Cargo.lock`；`fmt`/`clippy` 0 警告、`cargo metadata` 零直接依赖 `rsa`（`true`）、`rsa::` allowlist 守卫仅命中 `pki.rs:216` 与 `storage_event_transport.rs:522`；`AGENTS.md:44` 依用户 `2026-11-29T02:32Z` 指令原样保留并延后至 `DEFER-BRH-13`；ER-05 `VERDICT: PASS`（0 P0 / 0 P1），本地精确签名 + DCO 提交。
 
 ### 基线
 
@@ -3241,6 +3244,7 @@ PUT /api/v1/repos/{repo}/artifacts/objects/{oid}
 | DEFER-BRH-10 | 刷新 `scripts/authz_write_points_guard.sh` 的 `EXPECTED` allowlist（含 BRH-26 事务写点）并评估接入 CI | 该脚本当前未接入 CI 且在现行树上已有漂移（`contract.md:154`、`integration.md:129`） | 治理写点守卫专项 | 新计划 |
 | DEFER-BRH-11 | 将 mega2 承载的 LFS PUT 重构为经全后端验证（Local/S3/GCS/RustFS/MinIO）的端到端流式零全量缓冲上传（保留幂等、失败清元数据与 `lfs.object.uploaded` webhook） | `SinglePut` 后端（GCS/RustFS/MinIO，`orbit/factory.rs:44-87`、`adapter/mod.rs:385-399`）的 multipart 兼容性独立于权限收口；`REL-BRH-01`（BRH-25、BRH-30、BRH-32、BRH-29、BRH-31 → 唯一发布点 BRH-34）已将 401 上传授权、双别名 415、按 `grant.size` 有界读取（400/413，兼容 `libra` 分块上传）、32 MiB 服务端硬上限与定长 `Vec::with_capacity` 作为单次原子发布整体交付 把实际单块峰值控制在 ≤ 66 MiB、假设多块最坏总分配封顶于 ≤ 130 MiB（统一覆盖 HTTP/1.1 `408 KiB`/`BytesMut` 倍增 `≤ 2 MiB` 与 `h2c` `1 MiB` 窗口） | 需突破 32 MiB 回落上传上限且无法迁至 `s3compatible` 签名直传时 | 新计划 |
 | DEFER-BRH-12 | 在 `docs/plan/README.md`「文件列表」补登本计划 | 用户于 `2026-11-29T02:32Z` 明确指示保持工作区既有 4 个他人未提交模板 v2.6 文件（含 `docs/plan/README.md`）原样不触碰、不提交（GC-12） | 上述 4 个模板 v2.6 文件入库后 | 上述 4 文件入库后的下一次 `plan-status.md` 例行同步 |
+| DEFER-BRH-13 | 从 `AGENTS.md:44` 依赖清单中移除 `rsa` | 用户于 `2026-11-29T02:32Z` 明确指示保持工作区既有 4 个他人未提交模板 v2.6 文件（含 `AGENTS.md`）原样不触碰、不提交（GC-12） | 上述 4 个模板 v2.6 文件入库后 | 上述 4 文件入库后的下一次 `plan-status.md` 例行同步 |
 
 （DEFER-BRH-06、DEFER-BRH-07 已在 R3 由 BRH-21、BRH-20 承接，编号保留不复用；R12 曾短暂引入的流式重写卡 BRH-27 已于 R13 撤销并转入 DEFER-BRH-11，编号 BRH-27 保留不复用。）
 
