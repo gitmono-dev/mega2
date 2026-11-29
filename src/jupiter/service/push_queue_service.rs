@@ -792,6 +792,62 @@ pub fn classify_github_sync_upserts(
     Ok(rows)
 }
 
+fn is_strict_descendant_path(pushed_path: &str, binding_path: &str) -> bool {
+    let pushed = normalize_github_sync_path(pushed_path);
+    let binding = normalize_github_sync_path(binding_path);
+    if binding == "/" || binding == pushed {
+        return false;
+    }
+    if pushed == "/" {
+        return binding.starts_with('/');
+    }
+    binding.starts_with(&pushed) && binding.as_bytes().get(pushed.len()) == Some(&b'/')
+}
+
+/// Classify exact-binding `Advance` outbox candidates for already-materialized
+/// descendants whose native `main` advanced during a successful B3 apply
+/// (`OX-152`). Unmaterialized (`pre == None`), deleted (`post == None`), and
+/// net-zero (`pre == post`) descendants emit nothing here.
+pub fn classify_github_sync_descendant_advances(
+    pushed_path: &str,
+    pre: &GithubSyncBindingSnapshot,
+    post: &GithubSyncBindingSnapshot,
+    hash_kind: HashKind,
+) -> Result<Vec<crate::callisto::github_sync_outbox::ValidatedOutboxRow>, MegaError> {
+    if pre.bindings != post.bindings {
+        return Err(MegaError::Other(
+            "github_sync pre/post snapshots must share the same frozen binding set".into(),
+        ));
+    }
+    let mut rows = Vec::new();
+    for binding in &post.bindings.bindings {
+        if !is_strict_descendant_path(pushed_path, &binding.path) {
+            continue;
+        }
+        let (Some(pre_oid), Some(post_oid)) = (
+            pre.oids_by_path
+                .get(&binding.path)
+                .and_then(|opt| opt.as_deref()),
+            post.oids_by_path
+                .get(&binding.path)
+                .and_then(|opt| opt.as_deref()),
+        ) else {
+            continue;
+        };
+        if pre_oid == post_oid {
+            continue;
+        }
+        let candidate = crate::callisto::github_sync_outbox::OutboxRowCandidate::new(
+            binding.clone(),
+            pre_oid.to_owned(),
+            post_oid.to_owned(),
+            crate::callisto::github_sync_outbox::OutboxEventKind::Advance,
+        );
+        rows.push(candidate.validate(hash_kind)?);
+    }
+    Ok(rows)
+}
+
 /// Callback signature invoked when B3 samples the pre-apply native snapshot.
 pub type GithubSyncSnapshotCallback = Arc<dyn Fn(&GithubSyncBindingSnapshot) + Send + Sync>;
 
@@ -12210,5 +12266,354 @@ mod tests {
         assert_eq!(rows2[0].candidate().kind, OutboxEventKind::Upsert);
         assert_eq!(rows2[0].candidate().old_oid, sha256_zero);
         assert_eq!(rows2[0].candidate().new_oid, oid_new);
+    }
+
+    #[tokio::test]
+    async fn github_sync_change_set_descendant_advance() {
+        use std::sync::Mutex;
+
+        use git_internal::{
+            hash::HashKind,
+            internal::object::{
+                blob::Blob,
+                commit::Commit,
+                tree::{Tree, TreeItem, TreeItemMode},
+            },
+        };
+
+        use crate::{
+            callisto::github_sync_outbox::OutboxEventKind,
+            config::{GithubSyncBinding, GithubSyncConfig},
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::mock();
+        cfg.github_sync = GithubSyncConfig {
+            enabled: true,
+            ssh_host: "github.com".into(),
+            ssh_user: "git".into(),
+            ssh_host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestHostKey".into(),
+            ssh_key_ref: "github-sync-test".into(),
+            bindings: vec![
+                GithubSyncBinding {
+                    id: "b-org".into(),
+                    path: "/org".into(),
+                    remote: "git@github.com:org/org.git".into(),
+                },
+                GithubSyncBinding {
+                    id: "b-app".into(),
+                    path: "/org/app".into(),
+                    remote: "git@github.com:org/app.git".into(),
+                },
+                GithubSyncBinding {
+                    id: "b-changed".into(),
+                    path: "/org/app/changed".into(),
+                    remote: "git@github.com:org/changed.git".into(),
+                },
+                GithubSyncBinding {
+                    id: "b-unchanged".into(),
+                    path: "/org/app/unchanged".into(),
+                    remote: "git@github.com:org/unchanged.git".into(),
+                },
+                GithubSyncBinding {
+                    id: "b-unmat".into(),
+                    path: "/org/app/unmaterialized".into(),
+                    remote: "git@github.com:org/unmat.git".into(),
+                },
+                GithubSyncBinding {
+                    id: "b-deleted".into(),
+                    path: "/org/app/deleted".into(),
+                    remote: "git@github.com:org/deleted.git".into(),
+                },
+                GithubSyncBinding {
+                    id: "b-sibling".into(),
+                    path: "/org/app2".into(),
+                    remote: "git@github.com:org/app2.git".into(),
+                },
+            ],
+            ..GithubSyncConfig::default()
+        };
+        let storage = crate::jupiter::tests::test_storage_with_config(temp.path(), cfg).await;
+        let storage = crate::jupiter::tests::with_test_vault(storage, temp.path()).await;
+
+        let b_chg1 = Blob::from_content_with_kind(HashKind::Sha1, "chg-v1\n").unwrap();
+        let b_unchg = Blob::from_content_with_kind(HashKind::Sha1, "unchg-v1\n").unwrap();
+        let b_unmat1 = Blob::from_content_with_kind(HashKind::Sha1, "unmat-v1\n").unwrap();
+        let b_del1 = Blob::from_content_with_kind(HashKind::Sha1, "del-v1\n").unwrap();
+        let b_sib = Blob::from_content_with_kind(HashKind::Sha1, "sib-v1\n").unwrap();
+
+        let t_chg1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b_chg1.id,
+            "c.txt".into(),
+        )])
+        .unwrap();
+        let t_unchg = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b_unchg.id,
+            "u.txt".into(),
+        )])
+        .unwrap();
+        let t_unmat1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b_unmat1.id,
+            "m.txt".into(),
+        )])
+        .unwrap();
+        let t_del1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b_del1.id,
+            "d.txt".into(),
+        )])
+        .unwrap();
+        let t_app1 = Tree::from_tree_items(vec![
+            TreeItem::new(TreeItemMode::Tree, t_chg1.id, "changed".into()),
+            TreeItem::new(TreeItemMode::Tree, t_del1.id, "deleted".into()),
+            TreeItem::new(TreeItemMode::Tree, t_unchg.id, "unchanged".into()),
+            TreeItem::new(TreeItemMode::Tree, t_unmat1.id, "unmaterialized".into()),
+        ])
+        .unwrap();
+        let t_sib = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b_sib.id,
+            "s.txt".into(),
+        )])
+        .unwrap();
+        let t_org1 = Tree::from_tree_items(vec![
+            TreeItem::new(TreeItemMode::Tree, t_app1.id, "app".into()),
+            TreeItem::new(TreeItemMode::Tree, t_sib.id, "app2".into()),
+        ])
+        .unwrap();
+        let t_root1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            t_org1.id,
+            "org".into(),
+        )])
+        .unwrap();
+
+        let c_root1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_root1.id, vec![], "root1").unwrap();
+        let c_org1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_org1.id, vec![], "org1").unwrap();
+        let c_app1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_app1.id, vec![], "app1").unwrap();
+        let c_chg1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_chg1.id, vec![], "chg1").unwrap();
+        let c_unchg =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_unchg.id, vec![], "unchg").unwrap();
+        let c_del1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_del1.id, vec![], "del1").unwrap();
+        let c_sib =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_sib.id, vec![], "sib").unwrap();
+
+        for b in [&b_chg1, &b_unchg, &b_unmat1, &b_del1, &b_sib] {
+            storage
+                .git_service
+                .save_object_from_raw(bytes::Bytes::from(b.data.clone()))
+                .await
+                .unwrap();
+        }
+        storage
+            .mono_storage()
+            .save_mega_trees(
+                vec![
+                    t_chg1.clone(),
+                    t_unchg.clone(),
+                    t_unmat1.clone(),
+                    t_del1.clone(),
+                    t_app1.clone(),
+                    t_sib.clone(),
+                    t_org1.clone(),
+                    t_root1.clone(),
+                ],
+                c_root1.id,
+                None,
+            )
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_commits(
+                vec![
+                    c_root1.clone(),
+                    c_org1.clone(),
+                    c_app1.clone(),
+                    c_chg1.clone(),
+                    c_unchg.clone(),
+                    c_del1.clone(),
+                    c_sib.clone(),
+                ],
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Note: `/org/app/unmaterialized` intentionally has NO `mega_refs` row.
+        for (idx, (p, c, t)) in [
+            ("/", &c_root1, &t_root1),
+            ("/org", &c_org1, &t_org1),
+            ("/org/app", &c_app1, &t_app1),
+            ("/org/app/changed", &c_chg1, &t_chg1),
+            ("/org/app/unchanged", &c_unchg, &t_unchg),
+            ("/org/app/deleted", &c_del1, &t_del1),
+            ("/org/app2", &c_sib, &t_sib),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            storage
+                .mono_storage()
+                .save_refs(
+                    mega_refs::Model {
+                        id: (idx + 1) as i64,
+                        path: p.to_string(),
+                        ref_name: MEGA_BRANCH_NAME.to_string(),
+                        ref_commit_hash: c.id.to_string(),
+                        ref_tree_hash: t.id.to_string(),
+                        created_at: chrono::Utc::now().naive_utc(),
+                        updated_at: chrono::Utc::now().naive_utc(),
+                        is_cl: false,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        // Push to `/org/app`:
+        // - modify `changed/c.txt`
+        // - keep `unchanged/` identical (net-zero)
+        // - modify `unmaterialized/m.txt` (still unmaterialized -> no ref)
+        // - remove `deleted/` (DescendantResolve::Delete)
+        let b_chg2 = Blob::from_content_with_kind(HashKind::Sha1, "chg-v2\n").unwrap();
+        let b_unmat2 = Blob::from_content_with_kind(HashKind::Sha1, "unmat-v2\n").unwrap();
+        let t_chg2 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b_chg2.id,
+            "c.txt".into(),
+        )])
+        .unwrap();
+        let t_unmat2 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b_unmat2.id,
+            "m.txt".into(),
+        )])
+        .unwrap();
+        let t_app2 = Tree::from_tree_items(vec![
+            TreeItem::new(TreeItemMode::Tree, t_chg2.id, "changed".into()),
+            TreeItem::new(TreeItemMode::Tree, t_unchg.id, "unchanged".into()),
+            TreeItem::new(TreeItemMode::Tree, t_unmat2.id, "unmaterialized".into()),
+        ])
+        .unwrap();
+        let c_app2 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_app2.id, vec![c_app1.id], "app2")
+                .unwrap();
+        for b in [&b_chg2, &b_unmat2] {
+            storage
+                .git_service
+                .save_object_from_raw(bytes::Bytes::from(b.data.clone()))
+                .await
+                .unwrap();
+        }
+        storage
+            .mono_storage()
+            .save_mega_trees(
+                vec![t_chg2.clone(), t_unmat2.clone(), t_app2.clone()],
+                c_app2.id,
+                None,
+            )
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_commits(vec![c_app2.clone()], None)
+            .await
+            .unwrap();
+
+        let pre_captured: Arc<Mutex<Option<GithubSyncBindingSnapshot>>> =
+            Arc::new(Mutex::new(None));
+        let post_captured: Arc<Mutex<Option<GithubSyncBindingSnapshot>>> =
+            Arc::new(Mutex::new(None));
+        let pre_hook = Arc::clone(&pre_captured);
+        let post_hook = Arc::clone(&post_captured);
+        storage
+            .push_queue_service
+            .set_github_sync_b3_observer(Some(Arc::new(GithubSyncB3Observer {
+                on_pre_snapshot: Some(Arc::new(move |s| {
+                    *pre_hook.lock().unwrap() = Some(s.clone());
+                })),
+                on_post_snapshot: Some(Arc::new(move |s| {
+                    *post_hook.lock().unwrap() = Some(s.clone());
+                })),
+            })));
+
+        let old_id = c_app1.id.to_string();
+        let new_id = c_app2.id.to_string();
+        let payload = PushPayload {
+            n: 1,
+            commits: vec![new_id.clone()],
+            fork_base: Some(old_id.clone()),
+        };
+        let id = wh03_enqueue_push(&storage, "/org/app", &old_id, &new_id, &payload).await;
+        let outcome = wh03_exec(&storage, id).await;
+        assert!(
+            matches!(outcome, ExecuteOutcome::Done { .. }),
+            "{outcome:?}"
+        );
+
+        let pre = pre_captured.lock().unwrap().clone().expect("pre snapshot");
+        let post = post_captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("post snapshot");
+
+        let advances =
+            classify_github_sync_descendant_advances("/org/app", &pre, &post, HashKind::Sha1)
+                .unwrap();
+        assert_eq!(
+            advances.len(),
+            1,
+            "only the materialized, changed descendant `/org/app/changed` should emit Advance: {advances:?}"
+        );
+        let adv = &advances[0];
+        assert_eq!(adv.candidate().identity.path, "/org/app/changed");
+        assert_eq!(adv.candidate().kind, OutboxEventKind::Advance);
+        assert_eq!(adv.candidate().old_oid, c_chg1.id.to_string());
+        let expected_chg_post = post
+            .oids_by_path
+            .get("/org/app/changed")
+            .unwrap()
+            .clone()
+            .expect("changed post oid");
+        assert_eq!(adv.candidate().new_oid, expected_chg_post);
+        assert_ne!(
+            adv.candidate().new_oid,
+            new_id,
+            "descendant Advance must use its own continuation OID, not P's OID"
+        );
+        assert_eq!(
+            storage
+                .mono_storage()
+                .get_main_ref("/org/app/changed")
+                .await
+                .unwrap()
+                .unwrap()
+                .ref_commit_hash,
+            adv.candidate().new_oid
+        );
+
+        // Sanity: unmaterialized, net-zero unchanged, deleted, P, ancestor, and sibling `/org/app2`
+        // all excluded from Advance.
+        assert_eq!(pre.oids_by_path.get("/org/app/unmaterialized"), Some(&None));
+        assert_eq!(
+            post.oids_by_path.get("/org/app/unmaterialized"),
+            Some(&None)
+        );
+        assert_eq!(
+            pre.oids_by_path.get("/org/app/unchanged"),
+            post.oids_by_path.get("/org/app/unchanged")
+        );
+        assert_eq!(post.oids_by_path.get("/org/app/deleted"), Some(&None));
     }
 }

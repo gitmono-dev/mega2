@@ -1,3 +1,5 @@
+**2026-11-29 `plan-20260920.md` `OX-152`（已 materialize 后代的 advance 分类）本地验收完成：** `in-progress / locally-accepted`（G-12）。在 `src/jupiter/service/push_queue_service.rs` 新增 `classify_github_sync_descendant_advances`（精确匹配严格后代 `binding.path`、要求已 materialize 且 OID 推进、使用自身后快照 OID、跳过未 materialize/net-zero/已删除/兄弟路径）；VER-1（`github_sync_change_set_descendant_advance`）与 `fmt --check` 全绿。下一卡：`OX-184`。
+
 **2026-11-29 `plan-20260920.md` `OX-43`（精确绑定路径 P 与祖先 upsert 分类）本地验收完成：** `in-progress / locally-accepted`（G-12）。在 `src/jupiter/service/push_queue_service.rs` 新增 `classify_github_sync_upserts`（精确匹配 `P` 与改变祖先的 `binding.path`、跳过 net-zero 与后代/兄弟/部分前缀、取各自后快照 OID）；VER-1（`github_sync_change_set_upserts_exact_paths`）与 `fmt --check` 全绿。下一卡：`OX-152`。
 
 **2026-11-29 `plan-20260920.md` `OX-183`（B3 事务内绑定后快照）本地验收完成：** `in-progress / locally-accepted`（G-12）。在 `src/jupiter/service/push_queue_service.rs` 扩展 `GithubSyncB3Observer::on_post_snapshot`，于 `advance_descendant_refs_with` 后、`mark_done_if_running_in_txn` 前复用同事务与同冻结 binding 集完成原生 `main` 后快照采样；lib VER-1、`integration_git_cli::github_sync_b3_snapshot` 与 `OX-10` 回归全绿。下一卡：`OX-43`。

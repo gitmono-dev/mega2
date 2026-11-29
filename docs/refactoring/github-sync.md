@@ -412,6 +412,10 @@ snapshot immediately after `advance_descendant_refs_with` and before
 to classify exact-match bindings on pushed path `P` and changed ancestors as
 `OutboxEventKind::Upsert` using each path's own post-snapshot OID while
 skipping net-zero paths, siblings, partial prefixes, and descendants.
+`OX-152` adds `classify_github_sync_descendant_advances` to classify
+already-materialized strict descendants whose native `main` advanced as
+`OutboxEventKind::Advance` with each descendant's own post-snapshot OID,
+excluding unmaterialized, net-zero, deleted, and non-descendant paths.
 
 ### Q2 — pack closure and `have=[last_pushed]`
 
