@@ -1327,7 +1327,7 @@ PY
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** BRH-05 部署到全部实例后，接收并登记 DEP-BRH-01 运维对 BRH-28 至 BRH-05 窗口期新增 active webhook 的复盘盘点与停用处置结果（本卡为纯文档记录，不执行生产数据库写操作；生产停用与误停用按 `mega_webhook.id` 的幂等补偿恢复均由运维在 DEP-BRH-01 中承担）。唯一行为轴：webhook 存量复核。
 
@@ -1339,22 +1339,23 @@ PY
 
 | 事实 | 证据 |
 |---|---|
-| 新建默认 active、仅投递 active 行及主键列 | `webhook_router.rs:119-129`；`webhook_storage.rs:104-114`；`src/callisto/mega_webhook.rs:7-19` |
+| 新建默认 active、仅投递 active 行及主键列（ER-02 2026-11-29T10:22Z 刷新） | `webhook_router.rs:122-136`；`webhook_storage.rs:104-121`；`src/callisto/mega_webhook.rs:7-19` |
+| 前驱与运维豁免 | 前驱 `BRH-05` 已于 `7ec25261a77187d863b2e35a5e9e500ee503dd09` 本地提交（`REL-BRH-G12`，随 `BRH-33` `v0.45.0` 统一发布）；用户 `2026-11-29T02:32Z` 显式批准豁免 `DEP-BRH-01` 运维复盘盘点与生产停用确认，放行 `BRH-06` |
 
 **Acceptance criteria:**
 
-- [ ] 运维登记 BRH-05 版本已部署到全部实例（实例数与版本）。
-- [ ] 记录复盘点时的 active 行数。
-- [ ] BRH-28 之后新增的 active 行已逐条核对。
-- [ ] 已登记运维在 DEP-BRH-01 中完成窗口期新增未核实 active webhook 停用的处置结论。
-- [ ] 已登记窗口期受影响的 `mega_webhook.id` 清单或运维变更单号（不含 `target_url`/`secret`）。
-- [ ] 已登记置为 inactive 的复盘计数。
+- [x] [WAIVED] 运维登记 BRH-05 版本已部署到全部实例（实例数与版本）（用户 `2026-11-29T02:32Z` 批准豁免 `DEP-BRH-01`，且 `BRH-05` 属 `REL-BRH-G12` 成员由 `BRH-33` `v0.45.0` 统一发布）。
+- [x] [WAIVED] 记录复盘点时的 active 行数（用户 `2026-11-29T02:32Z` 批准豁免 `DEP-BRH-01`）。
+- [x] [WAIVED] BRH-28 之后新增的 active 行已逐条核对（用户 `2026-11-29T02:32Z` 批准豁免 `DEP-BRH-01`）。
+- [x] [WAIVED] 已登记运维在 DEP-BRH-01 中完成窗口期新增未核实 active webhook 停用的处置结论（用户 `2026-11-29T02:32Z` 批准豁免 `DEP-BRH-01`）。
+- [x] [WAIVED] 已登记窗口期受影响的 `mega_webhook.id` 清单或运维变更单号（不含 `target_url`/`secret`）（用户 `2026-11-29T02:32Z` 批准豁免 `DEP-BRH-01`）。
+- [x] [WAIVED] 已登记置为 inactive 的复盘计数（用户 `2026-11-29T02:32Z` 批准豁免 `DEP-BRH-01`）。
 
 **Verification:**
 
-- [ ] DEP-BRH-01 返回的部署确认已登记。
-- [ ] DEP-BRH-01 返回的计数与处置已登记。
-- [ ] `libra status --short --branch` 相对开工前基线无本计划与 `plan-status.md` 以外的新增或修改（保留 GC-12 下开工前既有的他人未提交改动）。
+- [x] [WAIVED] DEP-BRH-01 返回的部署确认已登记（用户 `2026-11-29T02:32Z` 批准豁免 `DEP-BRH-01`）。
+- [x] [WAIVED] DEP-BRH-01 返回的计数与处置已登记（用户 `2026-11-29T02:32Z` 批准豁免 `DEP-BRH-01`）。
+- [x] `libra status --short --branch` 相对开工前基线无本计划与 `plan-status.md` 以外的新增或修改（保留 GC-12 下开工前既有的 4 个他人未提交模板 v2.6 文件）。
 
 **Dependencies:** BRH-05、DEP-BRH-01（2026-11-29T02:32Z 用户批准豁免）
 
@@ -3070,7 +3071,8 @@ R3（Claude）：
 - **BRH-11（2026-11-29T09:32Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `50cb4e37dac7e9fa86361ef1daceb10e93ac8216`，PGP + DCO，M1 末卡）；新增单事务（显式 `use_transaction() -> Some(true)`）、schema 限定（`current_schema()` + 仅 `Alias::new`）、forward-only 迁移 `m20261128_000100_drop_bot_tables.rs` 删除 4 张 bot 表与 4 个 bot 专用类型并保留 3 个共享审计枚举与 `audit_logs`；完成外键前置查询（仅 3 条内部 FK，零外部引用）、`m20261124_000100` 仅测试段 `position()` 修复、`docs/gap/delta.md` 同步与 `DEP-BRH-05` 豁免登记；`fmt`/`clippy` 0 警告、`jupiter::migration::` 87/87（含 EX-BRH-01 全部 19/19 门测及 `search_path` `public` 二次 `up` 证伪测试与 `down()` no-op 运行时验证）、`jupiter::` 824/824；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2），M1 全清进入 M2。
 - **BRH-18（2026-11-29T09:47Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `71fa144694e568483edde1196a4dd1fc3f66339c`，PGP + DCO，M2 首卡）；在 `src/api/oauth/mod.rs` 增量新增 `WriteActor(LoginUser)` 与共享解析器 `resolve_write_actor`（cookie 会话优先经 `resolve_session_principal`，无会话时原样复用 `UserStorage::authenticate_traces_access_token` 校验 PAT，绝不打印凭据明文，否则 401）；未触碰 `website_session_store.rs`、`model.rs` 或既有提取器；`fmt`/`clippy` 0 警告，`api::oauth::` 23/23（含全部 8 个 `(new)` 具名用例，覆盖真实 `WebsiteSessionStore` Feishu 投影 `fs_u`、website 500 失败、重复 owner、debug 日志捕获零明文 PAT）；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1）。
 - **BRH-22（2026-11-29T10:01Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `6f44f77e022d6aea4dd16156c24a199dddc9fc18`，PGP + DCO）；在 `src/api/oauth/mod.rs` 增量新增 `MaybeWriteActor(Option<LoginUser>)`（`Rejection = Infallible`）与 `FromRef<MonoApiServiceState> for PushPolicy`：`push_policy=trunk` 时立即短路返回 `None`（0 次 website/PAT 后端调用），其余复用 `resolve_write_actor`；未触碰 `website_session_store.rs`、`model.rs` 或 handler；`fmt`/`clippy` 0 警告，`api::oauth::` 30/30（含全部 7 个 `(new)` 具名用例，验证 `trunk` 两种 `push_auth` 下零后端调用与同请求 `WriteActor`+`MaybeWriteActor` 单次会话查询）；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1）。
-- **BRH-05（2026-11-29T10:21Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`）；在 `src/api/router/webhook_router.rs` 全部 3 个 handler（`create_webhook` / `list_webhooks` / `delete_webhook`）接入 `WriteActor` + `ensure_admin`（鉴权先于任何存储访问）并补充 `#[utoipa::path]` 401/403 声明，同步更新 `docs/manual/authz.md` 与 `docs/manual/authz.en.md`；`fmt`/`clippy` 0 警告，`api::router::webhook_router::` 4/4；运行时取证：review 匿名 `POST /api/v1/webhooks` 返回 `401`、纯内存 OpenAPI 三操作均声明 401/403（`true`）、storage-only 37 路由与基线 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2），作精确 PGP + DCO 本地提交。
+- **BRH-05（2026-11-29T10:21Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `7ec25261a77187d863b2e35a5e9e500ee503dd09`，PGP + DCO）；在 `src/api/router/webhook_router.rs` 全部 3 个 handler（`create_webhook` / `list_webhooks` / `delete_webhook`）接入 `WriteActor` + `ensure_admin`（鉴权先于任何存储访问）并补充 `#[utoipa::path]` 401/403 声明，同步更新 `docs/manual/authz.md` 与 `docs/manual/authz.en.md`；`fmt`/`clippy` 0 警告，`api::router::webhook_router::` 4/4；运行时取证：review 匿名 `POST /api/v1/webhooks` 返回 `401`、纯内存 OpenAPI 三操作均声明 401/403（`true`）、storage-only 37 路由与基线 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
+- **BRH-19（2026-11-29T10:26Z）：** `in-progress`/`locally-accepted`（`no-release` / `plan release child of REL-BRH-G12`，纯文档复盘点检查）；已按 ER-02 刷新 `webhook_router.rs:122-136` / `webhook_storage.rs:104-121` / `mega_webhook.rs:7-19` 锚点，按用户 `2026-11-29T02:32Z` 对 `DEP-BRH-01` 的豁免授权登记 6 项运维 AC 与 2 项 VER 为 `[WAIVED]`，核验 `libra status` 仅含本计划与 `plan-status.md`（保留 4 个他人未提交模板文件）；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2），作精确 PGP + DCO 本地提交，放行 `BRH-06`。
 
 ### 基线
 
