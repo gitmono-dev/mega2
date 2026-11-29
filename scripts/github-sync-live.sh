@@ -55,6 +55,29 @@ require_valid_namespace_syntax() {
     VALIDATED_NAMESPACE="$raw"
 }
 
+# OX-147 AC-1..AC-2: Validate explicit MEGA_TEST_GITHUB_NAMESPACE_KIND into the
+# closed typed set `personal` | `org` before any REST/SSH traffic.
+VALIDATED_NAMESPACE_KIND=""
+require_valid_namespace_kind() {
+    local raw="${MEGA_TEST_GITHUB_NAMESPACE_KIND:-}"
+    if [[ -z "${raw//[[:space:]]/}" ]]; then
+        emit_guard "namespace_kind" "missing_or_blank_namespace_kind" "MEGA_TEST_GITHUB_NAMESPACE_KIND must be personal or org"
+        return 2
+    fi
+    case "$raw" in
+        personal)
+            VALIDATED_NAMESPACE_KIND="personal"
+            ;;
+        org)
+            VALIDATED_NAMESPACE_KIND="org"
+            ;;
+        *)
+            emit_guard "namespace_kind" "invalid_namespace_kind" "MEGA_TEST_GITHUB_NAMESPACE_KIND must be personal or org"
+            return 2
+            ;;
+    esac
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -67,7 +90,7 @@ main() {
     local mode="--live"
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live)
+            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind)
                 mode="$1"
                 shift
                 ;;
@@ -90,6 +113,14 @@ main() {
 
     # OX-149 AC-1..AC-3: Validate namespace syntax before any REST or SSH call.
     require_valid_namespace_syntax
+
+    # OX-147 AC-1..AC-2: Validate explicit namespace kind before any REST or SSH call.
+    require_valid_namespace_kind
+
+    if [[ "$mode" == "--preflight-namespace-kind" ]]; then
+        printf 'namespace_kind=%s\n' "$VALIDATED_NAMESPACE_KIND"
+        exit 0
+    fi
 
     # OX-21 AC-3: Real-network dispatch remains fail-closed until OX-238.
     if [[ "$LIVE_DISPATCH_ENABLED" != "1" ]]; then

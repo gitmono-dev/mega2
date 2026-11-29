@@ -12015,6 +12015,7 @@ async fn live_opt_in_isolation() {
             .env("MEGA_TEST_GITHUB_LIVE", "1")
             .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
             .env("MEGA_TEST_GITHUB_NAMESPACE", "example-owner")
+            .env("MEGA_TEST_GITHUB_NAMESPACE_KIND", "personal")
             .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{rest_addr}"))
             .env("MEGA_TEST_GITHUB_SSH_HOST", ssh_addr.to_string())
             .output()
@@ -12128,6 +12129,7 @@ async fn live_credentials_preflight_no_requests() {
         .env("MEGA_TEST_GITHUB_LIVE", "1")
         .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
         .env("MEGA_TEST_GITHUB_NAMESPACE", "example-owner")
+        .env("MEGA_TEST_GITHUB_NAMESPACE_KIND", "personal")
         .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{rest_addr}"))
         .env("MEGA_TEST_GITHUB_SSH_HOST", ssh_addr.to_string())
         .output()
@@ -12295,6 +12297,106 @@ async fn live_namespace_syntax_preflight() {
             "AC-3: diagnostic must not echo raw namespace {good:?}: {combined}"
         );
         assert!(!combined.contains(sentinel_pat));
+    }
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(rest_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(ssh_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    rest_task.abort();
+    ssh_task.abort();
+}
+
+/// `OX-147` VER-1 (AC-1..AC-2):
+/// - Missing, whitespace-only, or unknown `MEGA_TEST_GITHUB_NAMESPACE_KIND`
+///   fails closed at `guard_stage=namespace_kind` with zero REST/SSH requests.
+/// - Valid `"personal"` and `"org"` normalize strictly to typed `personal`/`org`
+///   values for `OX-97`, without echoing any credentials and with zero network
+///   requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_namespace_kind_guard() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+
+    let rest_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock rest");
+    let rest_addr = rest_listener.local_addr().unwrap();
+    let ssh_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock ssh");
+    let ssh_addr = ssh_listener.local_addr().unwrap();
+
+    let rest_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ssh_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rest_hits_c = Arc::clone(&rest_hits);
+    let rest_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = rest_listener.accept().await {
+            rest_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let ssh_hits_c = Arc::clone(&ssh_hits);
+    let ssh_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = ssh_listener.accept().await {
+            ssh_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    let sentinel_pat = "ghp_ox147_secret_never_echo";
+
+    // AC-1: Missing, blank, or unknown kind fails closed before any network call.
+    for (kind_opt, expected_reason) in [
+        (None, "missing_or_blank_namespace_kind"),
+        (Some(""), "missing_or_blank_namespace_kind"),
+        (Some("  \t "), "missing_or_blank_namespace_kind"),
+        (Some("user"), "invalid_namespace_kind"),
+        (Some("organization"), "invalid_namespace_kind"),
+        (Some("Personal"), "invalid_namespace_kind"),
+        (Some("ORG"), "invalid_namespace_kind"),
+    ] {
+        let mut cmd = std::process::Command::new(&script);
+        cmd.arg("--worker-first-push")
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+            .env("MEGA_TEST_GITHUB_NAMESPACE", "example-owner")
+            .env_remove("MEGA_TEST_GITHUB_NAMESPACE_KIND")
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{rest_addr}"))
+            .env("MEGA_TEST_GITHUB_SSH_HOST", ssh_addr.to_string());
+        if let Some(val) = kind_opt {
+            cmd.env("MEGA_TEST_GITHUB_NAMESPACE_KIND", val);
+        }
+        let out = cmd.output().expect("execute github-sync-live.sh");
+        assert!(!out.status.success(), "kind={kind_opt:?} must fail");
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains("guard_stage=namespace_kind")
+                && combined.contains(&format!("guard_reason={expected_reason}")),
+            "unexpected output for kind={kind_opt:?}: {combined}"
+        );
+        assert!(!combined.contains(sentinel_pat));
+    }
+
+    // AC-2: Valid `personal` and `org` normalize cleanly without echoing PAT.
+    for valid in ["personal", "org"] {
+        let out = std::process::Command::new(&script)
+            .arg("--preflight-namespace-kind")
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+            .env("MEGA_TEST_GITHUB_NAMESPACE", "example-owner")
+            .env("MEGA_TEST_GITHUB_NAMESPACE_KIND", valid)
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{rest_addr}"))
+            .env("MEGA_TEST_GITHUB_SSH_HOST", ssh_addr.to_string())
+            .output()
+            .expect("execute preflight-namespace-kind");
+        assert!(out.status.success(), "valid kind={valid} must succeed");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(stdout.trim(), format!("namespace_kind={valid}"));
+        assert!(!stdout.contains(sentinel_pat) && !stderr.contains(sentinel_pat));
     }
 
     tokio::time::sleep(Duration::from_millis(25)).await;
