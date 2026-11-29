@@ -128,9 +128,10 @@ async fn create_entry(
     state: State<MonoApiServiceState>,
     headers: HeaderMap,
     MaybeWriteActor(actor): MaybeWriteActor,
-    Json(json): Json<CreateEntryInfo>,
+    Json(mut json): Json<CreateEntryInfo>,
 ) -> Result<Json<CommonResult<CreateEntryResult>>, ApiError> {
     let requester = write_requester(&state, &headers, actor.as_ref(), &json.path)?;
+    bind_review_author(&state, actor.as_ref(), &mut json.author_username);
     let handler = state.api_handler(json.path.as_ref()).await?;
     let result = handler
         .create_monorepo_entry(json.clone(), requester)
@@ -187,9 +188,10 @@ async fn delete_entry(
     state: State<MonoApiServiceState>,
     headers: HeaderMap,
     MaybeWriteActor(actor): MaybeWriteActor,
-    Json(json): Json<DeleteEntryInfo>,
+    Json(mut json): Json<DeleteEntryInfo>,
 ) -> Result<Json<CommonResult<DeleteEntryResult>>, ApiError> {
     let requester = write_requester(&state, &headers, actor.as_ref(), &json.path)?;
+    bind_review_author(&state, actor.as_ref(), &mut json.author_username);
     let handler = state.api_handler(json.path.as_ref()).await?;
     // Bare `?`: the service's `[code:4xx]` prefixes map through
     // `From<E> for ApiError`.
@@ -216,12 +218,13 @@ async fn move_entry(
     state: State<MonoApiServiceState>,
     headers: HeaderMap,
     MaybeWriteActor(actor): MaybeWriteActor,
-    Json(json): Json<MoveEntryInfo>,
+    Json(mut json): Json<MoveEntryInfo>,
 ) -> Result<Json<CommonResult<MoveEntryResult>>, ApiError> {
     let requester = write_requester(&state, &headers, actor.as_ref(), &json.from_path)?;
     // The destination parent needs the same authorization; any failure
     // rejects the whole request before the handler runs.
     write_requester(&state, &headers, actor.as_ref(), &json.to_path)?;
+    bind_review_author(&state, actor.as_ref(), &mut json.author_username);
     let handler = state.api_handler(json.from_path.as_ref()).await?;
     let result = handler.move_monorepo_entry(json.clone(), requester).await?;
 
@@ -508,15 +511,31 @@ async fn save_edit(
     state: State<MonoApiServiceState>,
     headers: HeaderMap,
     MaybeWriteActor(actor): MaybeWriteActor,
-    Json(payload): Json<EditFilePayload>,
+    Json(mut payload): Json<EditFilePayload>,
 ) -> Result<Json<CommonResult<EditFileResult>>, ApiError> {
     let requester = write_requester(&state, &headers, actor.as_ref(), &payload.path)?;
+    bind_review_author(&state, actor.as_ref(), &mut payload.author_username);
     let handler = state.api_handler(payload.path.as_ref()).await?;
     let res = handler.save_file_edit(payload.clone(), requester).await?;
 
     upsert_commit_binding(&state, &res.commit_id, payload.author_username.as_deref()).await?;
 
     Ok(Json(CommonResult::success(Some(res))))
+}
+
+/// Bind `author_username` to the authenticated actor in review mode (BRH-07),
+/// ensuring CL creation/reuse, `trigger_check`, and commit binding cannot be
+/// spoofed via payload body. Trunk mode keeps the payload unchanged (ADR-BRH-02).
+fn bind_review_author(
+    state: &MonoApiServiceState,
+    actor: Option<&LoginUser>,
+    author_username: &mut Option<String>,
+) {
+    if state.storage.config().monorepo.push_policy != PushPolicy::Trunk
+        && let Some(user) = actor
+    {
+        *author_username = Some(user.username.clone());
+    }
 }
 
 /// Profile-aware product-write and tag-write authorization gate (BRH-06 / BRH-14):

@@ -5024,3 +5024,396 @@ fn review_tag_rejection_keeps_rows() {
     );
     case.finish();
 }
+
+// ---------------------------------------------------------------------------
+// plan-20261128 BRH-07: review product writes bind author_username from actor.
+// ---------------------------------------------------------------------------
+
+/// Multi-user website session stub: extracts `<user>` from
+/// `Cookie: better-auth.session_token=user:<user>` and answers with that user.
+fn spawn_multi_user_website_session_stub() -> u16 {
+    let listener = git_cli::bind_ephemeral_listener();
+    let port = listener.local_addr().expect("stub addr").port();
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let username = req
+                .lines()
+                .find_map(|line| {
+                    let (k, v) = line.split_once(':')?;
+                    if !k.eq_ignore_ascii_case("cookie") {
+                        return None;
+                    }
+                    v.split(';').find_map(|pair| {
+                        let (ck, cv) = pair.trim().split_once('=')?;
+                        (ck == "better-auth.session_token")
+                            .then(|| cv.strip_prefix("user:"))
+                            .flatten()
+                            .map(str::to_owned)
+                    })
+                })
+                .unwrap_or_default();
+            let body = if username.is_empty() {
+                "null".to_owned()
+            } else {
+                format!(
+                    r#"{{"session":{{"id":"it-session","userId":"{username}"}},"user":{{"id":"{username}","name":"{username}","email":"{username}@example.invalid"}}}}"#
+                )
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+            let _ = std::io::Write::flush(&mut stream);
+        }
+    });
+    port
+}
+
+fn post_with_user_cookie(
+    case: &EntryCase,
+    route: &str,
+    username: &str,
+    body: Value,
+) -> (u16, Value) {
+    let response = case
+        .client
+        .post(format!("{}/{route}", case.api))
+        .header(
+            "Cookie",
+            format!("better-auth.session_token=user:{username}"),
+        )
+        .json(&body)
+        .send()
+        .unwrap_or_else(|err| panic!("POST {route} as {username}: {err}"));
+    let status = response.status().as_u16();
+    let text = response.text().expect("response body");
+    let json = serde_json::from_str(&text).unwrap_or_else(|_| Value::String(text.clone()));
+    (status, json)
+}
+
+fn cl_username(db_url: &str, link: &str) -> String {
+    with_runtime(async {
+        let db = Database::connect(db_url)
+            .await
+            .unwrap_or_else(|err| panic!("connect for cl username: {err}"));
+        db.query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!("SELECT username FROM mega_cl WHERE link = '{link}' LIMIT 1"),
+        ))
+        .await
+        .expect("query mega_cl.username")
+        .expect("mega_cl row")
+        .try_get::<String>("", "username")
+        .expect("username column")
+    })
+}
+
+fn commit_binding(db_url: &str, commit_sha: &str) -> (Option<String>, bool) {
+    with_runtime(async {
+        let db = Database::connect(db_url)
+            .await
+            .unwrap_or_else(|err| panic!("connect for commit_auths: {err}"));
+        let row = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                format!(
+                    "SELECT matched_username, is_anonymous FROM commit_auths \
+                     WHERE commit_sha = '{commit_sha}' LIMIT 1"
+                ),
+            ))
+            .await
+            .expect("query commit_auths")
+            .expect("commit_auths row");
+        (
+            row.try_get::<Option<String>>("", "matched_username")
+                .expect("matched_username"),
+            row.try_get::<bool>("", "is_anonymous")
+                .expect("is_anonymous"),
+        )
+    })
+}
+
+#[test]
+fn review_author_is_actor() {
+    let stub_port = spawn_multi_user_website_session_stub();
+    let case = EntryCase::boot(ApiWriteEnv::with_review_config().with_env(
+        "MEGA_OAUTH__WEBSITE_API_BASE_URL",
+        &format!("http://127.0.0.1:{stub_port}"),
+    ));
+
+    let (status, created) = post_with_user_cookie(
+        &case,
+        "create-entry",
+        "brh07-alice",
+        serde_json::json!({
+            "is_directory": false,
+            "name": "brh07-note.txt",
+            "path": "/project",
+            "content": "hello\n",
+            "author_username": "brh07-bob",
+            "skip_build": true
+        }),
+    );
+    assert_eq!(status, 200, "create-entry must 200: {created}");
+    let cl_link = created["data"]["cl_link"]
+        .as_str()
+        .expect("cl_link")
+        .to_owned();
+    assert_eq!(
+        cl_username(case.db_url(), &cl_link),
+        "brh07-alice",
+        "CL author must come from authenticated actor, not forged payload author_username"
+    );
+
+    // Also verify edit/save, delete-entry, and move-entry bind CL author to the authenticated actor
+    // (both reusing Alice's CL and creating fresh CLs as distinct actors with forged payloads).
+    let (edit_status, edited) = post_with_user_cookie(
+        &case,
+        "edit/save",
+        "brh07-alice",
+        serde_json::json!({
+            "path": "/project/.gitkeep",
+            "content": "updated by alice\n",
+            "commit_message": "alice edit",
+            "author_username": "brh07-bob",
+            "skip_build": true
+        }),
+    );
+    assert_eq!(edit_status, 200, "edit/save must 200: {edited}");
+    assert_eq!(
+        edited["data"]["cl_link"].as_str(),
+        Some(cl_link.as_str()),
+        "edit/save with forged author_username must reuse Alice's CL"
+    );
+    assert_eq!(cl_username(case.db_url(), &cl_link), "brh07-alice");
+
+    let (del_status, deleted) = post_with_user_cookie(
+        &case,
+        "delete-entry",
+        "brh07-carol",
+        serde_json::json!({
+            "is_directory": true,
+            "name": "doc",
+            "path": "/",
+            "author_username": "brh07-bob",
+            "skip_build": true
+        }),
+    );
+    assert_eq!(del_status, 200, "delete-entry must 200: {deleted}");
+    let del_link = deleted["data"]["cl_link"]
+        .as_str()
+        .expect("delete-entry cl_link");
+    assert_eq!(
+        cl_username(case.db_url(), del_link),
+        "brh07-carol",
+        "delete-entry CL author must come from authenticated actor, not forged payload"
+    );
+
+    let (mv_status, moved) = post_with_user_cookie(
+        &case,
+        "move-entry",
+        "brh07-dave",
+        serde_json::json!({
+            "from_path": "/",
+            "from_name": "data",
+            "to_path": "/project",
+            "to_name": "data-moved",
+            "is_directory": true,
+            "author_username": "brh07-bob",
+            "skip_build": true
+        }),
+    );
+    assert_eq!(mv_status, 200, "move-entry must 200: {moved}");
+    let mv_link = moved["data"]["cl_link"]
+        .as_str()
+        .expect("move-entry cl_link");
+    assert_eq!(
+        cl_username(case.db_url(), mv_link),
+        "brh07-dave",
+        "move-entry CL author must come from authenticated actor, not forged payload"
+    );
+    case.finish();
+}
+
+#[test]
+fn review_binding_is_actor() {
+    let stub_port = spawn_multi_user_website_session_stub();
+    let case = EntryCase::boot(ApiWriteEnv::with_review_config().with_env(
+        "MEGA_OAUTH__WEBSITE_API_BASE_URL",
+        &format!("http://127.0.0.1:{stub_port}"),
+    ));
+
+    let (status, created) = post_with_user_cookie(
+        &case,
+        "create-entry",
+        "brh07-alice",
+        serde_json::json!({
+            "is_directory": true,
+            "name": "brh07-bind-dir",
+            "path": "/project",
+            "author_username": "brh07-bob",
+            "skip_build": true
+        }),
+    );
+    assert_eq!(status, 200, "create-entry must 200: {created}");
+    let create_sha = created["data"]["commit_id"]
+        .as_str()
+        .expect("create commit_id");
+    assert_eq!(
+        commit_binding(case.db_url(), create_sha),
+        (Some("brh07-alice".to_owned()), false),
+        "create-entry commit binding must record authenticated actor"
+    );
+
+    let (del_status, deleted) = post_with_user_cookie(
+        &case,
+        "delete-entry",
+        "brh07-alice",
+        serde_json::json!({
+            "is_directory": true,
+            "name": "doc",
+            "path": "/",
+            "author_username": "brh07-bob",
+            "skip_build": true
+        }),
+    );
+    assert_eq!(del_status, 200, "delete-entry must 200: {deleted}");
+    let del_sha = deleted["data"]["commit_id"]
+        .as_str()
+        .expect("delete commit_id");
+    assert_eq!(
+        commit_binding(case.db_url(), del_sha),
+        (Some("brh07-alice".to_owned()), false),
+        "delete-entry commit binding must record authenticated actor"
+    );
+
+    let (mv_status, moved) = post_with_user_cookie(
+        &case,
+        "move-entry",
+        "brh07-alice",
+        serde_json::json!({
+            "from_path": "/",
+            "from_name": "data",
+            "to_path": "/project",
+            "to_name": "data-moved",
+            "is_directory": true,
+            "author_username": "brh07-bob",
+            "skip_build": true
+        }),
+    );
+    assert_eq!(mv_status, 200, "move-entry must 200: {moved}");
+    let mv_sha = moved["data"]["commit_id"].as_str().expect("move commit_id");
+    assert_eq!(
+        commit_binding(case.db_url(), mv_sha),
+        (Some("brh07-alice".to_owned()), false),
+        "move-entry commit binding must record authenticated actor"
+    );
+
+    let (edit_status, edited) = post_with_user_cookie(
+        &case,
+        "edit/save",
+        "brh07-alice",
+        serde_json::json!({
+            "path": "/project/.gitkeep",
+            "content": "binding check\n",
+            "commit_message": "binding edit",
+            "author_username": "brh07-bob",
+            "skip_build": true
+        }),
+    );
+    assert_eq!(edit_status, 200, "edit/save must 200: {edited}");
+    let edit_sha = edited["data"]["commit_id"]
+        .as_str()
+        .expect("edit commit_id");
+    assert_eq!(
+        commit_binding(case.db_url(), edit_sha),
+        (Some("brh07-alice".to_owned()), false),
+        "edit/save commit binding must record authenticated actor"
+    );
+    case.finish();
+}
+
+#[test]
+fn review_two_users_separate_cls() {
+    let stub_port = spawn_multi_user_website_session_stub();
+    let case = EntryCase::boot(ApiWriteEnv::with_review_config().with_env(
+        "MEGA_OAUTH__WEBSITE_API_BASE_URL",
+        &format!("http://127.0.0.1:{stub_port}"),
+    ));
+
+    let (status_a, resp_a) = post_with_user_cookie(
+        &case,
+        "edit/save",
+        "brh07-alice",
+        serde_json::json!({
+            "path": "/project/.gitkeep",
+            "content": "alice change\n",
+            "commit_message": "alice change",
+            "author_username": "shared-forged",
+            "skip_build": true
+        }),
+    );
+    assert_eq!(status_a, 200, "alice edit/save must 200: {resp_a}");
+    let cl_a = resp_a["data"]["cl_link"]
+        .as_str()
+        .expect("alice cl_link")
+        .to_owned();
+
+    let (status_b, resp_b) = post_with_user_cookie(
+        &case,
+        "edit/save",
+        "brh07-bob",
+        serde_json::json!({
+            "path": "/project/.gitkeep",
+            "content": "bob change\n",
+            "commit_message": "bob change",
+            "author_username": "brh07-alice",
+            "skip_build": true
+        }),
+    );
+    assert_eq!(status_b, 200, "bob edit/save must 200: {resp_b}");
+    let cl_b = resp_b["data"]["cl_link"]
+        .as_str()
+        .expect("bob cl_link")
+        .to_owned();
+
+    assert_ne!(cl_a, cl_b, "Alice and Bob must each get their own CL");
+    assert_eq!(cl_username(case.db_url(), &cl_a), "brh07-alice");
+    assert_eq!(cl_username(case.db_url(), &cl_b), "brh07-bob");
+    let (cl_count, _) = count_cl_artifacts(case.db_url());
+    assert_eq!(cl_count, 2, "two distinct actors must produce two CLs");
+    case.finish();
+}
+
+#[test]
+fn trunk_binding_keeps_author_username() {
+    let case = EntryCase::boot(ApiWriteEnv::with_token_config());
+    case.seed();
+    let (status, created) = case.post(
+        "create-entry",
+        Some(&EntryCase::bearer()),
+        serde_json::json!({
+            "is_directory": true,
+            "name": "brh07-trunk-dir",
+            "path": "/project",
+            "author_username": "trunk-custom-author",
+            "skip_build": true
+        }),
+    );
+    assert_eq!(status, 200, "trunk create-entry must 200: {created}");
+    let commit_sha = created["data"]["commit_id"]
+        .as_str()
+        .expect("trunk commit_id");
+    assert_eq!(
+        commit_binding(case.db_url(), commit_sha),
+        (Some("trunk-custom-author".to_owned()), false),
+        "trunk product write must keep payload author_username in commit_auths"
+    );
+    case.finish();
+}

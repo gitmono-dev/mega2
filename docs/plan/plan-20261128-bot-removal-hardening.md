@@ -1527,7 +1527,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 在 review 形态下，四个产品写 handler 调用服务之前，把载荷中的 `author_username` 覆盖为认证用户名。这样 CL 的创建/复用、`trigger_check` 与 commit binding 都使用认证身份。trunk 形态不变。唯一行为轴：review 产品写作者归属。本卡拆出 BRH-15、BRH-24。
 
@@ -1544,15 +1544,15 @@ PY
 
 **Acceptance criteria:**
 
-- [ ] 用户 A 在请求体写 `author_username=B`，所得 CL 的作者为 A（new）。
-- [ ] 同一请求的 commit binding 为 A（new）。
-- [ ] 用户 A 与 B 编辑同一路径时，各自得到自己的 CL（new）。
-- [ ] trunk 形态下，请求体中的 `author_username` 仍写入 binding（new）。
+- [x] 用户 A 在请求体写 `author_username=B`，所得 CL 的作者为 A（new，`review_author_is_actor` 通过）。
+- [x] 同一请求的 commit binding 为 A（new，`review_binding_is_actor` 覆盖全部 4 个产品写路由通过）。
+- [x] 用户 A 与 B 编辑同一路径时，各自得到自己的 CL（new，`review_two_users_separate_cls` 通过）。
+- [x] trunk 形态下，请求体中的 `author_username` 仍写入 binding（new，`trunk_binding_keeps_author_username` 通过）。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --test integration_api_write_trunk -- --test-threads=1`（含 `(new)` 用例：`review_author_is_actor`、`review_binding_is_actor`、`review_two_users_separate_cls`、`trunk_binding_keeps_author_username`）
-- [ ] `libra diff --stat` 中不出现 `editing.rs` 与 `handler.rs`。
+- [x] `source .env.test && cargo test -p mega2 --test integration_api_write_trunk -- --test-threads=1`（88 passed / 0 failed，含全部 4 个 `(new)` 用例：`review_author_is_actor`、`review_binding_is_actor`、`review_two_users_separate_cls`、`trunk_binding_keeps_author_username`）
+- [x] `libra diff --stat` 中不出现 `editing.rs` 与 `handler.rs`（`src/` 仅改动 `src/api/router/preview_router.rs`）。
 
 **Dependencies:** BRH-14
 
@@ -3074,7 +3074,8 @@ R3（Claude）：
 - **BRH-05（2026-11-29T10:21Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `7ec25261a77187d863b2e35a5e9e500ee503dd09`，PGP + DCO）；在 `src/api/router/webhook_router.rs` 全部 3 个 handler（`create_webhook` / `list_webhooks` / `delete_webhook`）接入 `WriteActor` + `ensure_admin`（鉴权先于任何存储访问）并补充 `#[utoipa::path]` 401/403 声明，同步更新 `docs/manual/authz.md` 与 `docs/manual/authz.en.md`；`fmt`/`clippy` 0 警告，`api::router::webhook_router::` 4/4；运行时取证：review 匿名 `POST /api/v1/webhooks` 返回 `401`、纯内存 OpenAPI 三操作均声明 401/403（`true`）、storage-only 37 路由与基线 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
 - **BRH-19（2026-11-29T10:26Z）：** `in-progress`/`locally-accepted`（`no-release` / `plan release child of REL-BRH-G12`，本地提交 `2fb7c54b793db50c751a83e72e1dd8668e46deb0`，PGP + DCO，纯文档复盘点检查）；已按 ER-02 刷新 `webhook_router.rs:122-136` / `webhook_storage.rs:104-121` / `mega_webhook.rs:7-19` 锚点，按用户 `2026-11-29T02:32Z` 对 `DEP-BRH-01` 的豁免授权登记 6 项运维 AC 与 2 项 VER 为 `[WAIVED]`，核验 `libra status` 仅含本计划与 `plan-status.md`（保留 4 个他人未提交模板文件）；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2），放行 `BRH-06`。
 - **BRH-06（2026-11-29T10:48Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `20ebd98604e947aa43ac2cec99eb162c5ee6a0bb`，PGP + DCO）；在 `src/api/router/preview_router.rs` 新增 `write_requester`（`:528-545`），将 `create_entry` / `delete_entry` / `move_entry`（保留两次路径校验） / `save_edit` 接入 `MaybeWriteActor` 并在 review 下匿名返回 401，同时保留 `trunk_write_requester`（`:550-560`）兼容包装供 `tag_router` 沿用至 BRH-14；在 `tests/integration_api_write_trunk.rs` 复用 website 会话桩升级 2 个既有 review 用例并新增 3 个匿名 401 集成用例（`tag_review_form_no_trunk_gate` 与全部 trunk 用例零改动），同步更新 `authz.md`/`authz.en.md`/`directory-entry-api.md:370`；`fmt`/`clippy` 0 警告，`preview_router::` 8/8，`integration_api_write_trunk` 81/81；运行时取证：review 匿名 `POST /api/v1/create-entry` 返回 `401`，storage-only 37 路由 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1）。
-- **BRH-14（2026-11-29T12:31Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`）；在 `src/api/router/tag_router.rs` 的 `create_tag` 与 `delete_tag` 接入 `MaybeWriteActor` + `write_requester`，删除 `src/api/router/preview_router.rs` 中的 `trunk_write_requester` 兼容包装并机械重命名两处直调单测（`delete_entry_calls_write_requester`、`tag_writes_call_write_requester`，断言不变）；在 `tests/integration_api_write_trunk.rs` 为 `tag_review_form_no_trunk_gate` 挂载会话桩并新增 3 个匿名 401 集成用例（`review_tag_rejects_anonymous`、`review_tag_rejection_keeps_refs`、`review_tag_rejection_keeps_rows`），同步更新 `authz.md`/`authz.en.md` 并清零 `directory-entry-api.md` 中的 `trunk_write_requester` 引用；`fmt`/`clippy` 0 警告，`tag_router::` 3/3、`preview_router::` 8/8、`integration_api_write_trunk` 84/84、零命中守卫 `OK: zero hits`、storage-only 37 路由 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1），作精确 PGP + DCO 本地提交。
+- **BRH-14（2026-11-29T12:31Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `a18b7836746456792c32535932927ba7a0e2592e`，PGP + DCO）；在 `src/api/router/tag_router.rs` 的 `create_tag` 与 `delete_tag` 接入 `MaybeWriteActor` + `write_requester`，删除 `src/api/router/preview_router.rs` 中的 `trunk_write_requester` 兼容包装并机械重命名两处直调单测（`delete_entry_calls_write_requester`、`tag_writes_call_write_requester`，断言不变）；在 `tests/integration_api_write_trunk.rs` 为 `tag_review_form_no_trunk_gate` 挂载会话桩并新增 3 个匿名 401 集成用例（`review_tag_rejects_anonymous`、`review_tag_rejection_keeps_refs`、`review_tag_rejection_keeps_rows`），同步更新 `authz.md`/`authz.en.md` 并清零 `directory-entry-api.md` 中的 `trunk_write_requester` 引用；`fmt`/`clippy` 0 警告，`tag_router::` 3/3、`preview_router::` 8/8、`integration_api_write_trunk` 84/84、零命中守卫 `OK: zero hits`、storage-only 37 路由 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1）。
+- **BRH-07（2026-11-29T13:28Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`）；在 `src/api/router/preview_router.rs` 新增 `bind_review_author` 并在全部 4 个产品写 handler 调用服务前将 review 载荷 `author_username` 覆盖为认证主体（trunk 原样保留，未触碰 `editing.rs` 与 `handler.rs`）；在 `tests/integration_api_write_trunk.rs` 新增多用户会话桩与 4 个具名集成用例（`review_author_is_actor` 覆盖全部 4 路由 `mega_cl.username` 归属，`review_binding_is_actor` 覆盖全部 4 路由 `commit_auths`），同步双语 `authz` 文档；`fmt`/`clippy` 0 警告、`api::router::preview_router::` 8/8、`integration_api_write_trunk` 88/88、`libra diff --stat src/` 仅含 `preview_router.rs`、双形态运行时 OpenAPI 核验（`review` 101 路由 SHA-256 `11eb433415d42636731e57b62557be7f1384f244ccc4d99d7cb558bfe02fe7a9` 仅差已删 8 条 bot 路由，`storage-only` 37 路由 diff 为空）；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2），作精确 PGP + DCO 本地提交。
 
 ### 基线
 
