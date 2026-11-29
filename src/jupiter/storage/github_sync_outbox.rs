@@ -100,6 +100,16 @@ impl ClaimedOutboxRow {
     }
 }
 
+/// Result of fenced outbox completion (`OX-186`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OutboxCompleteOutcome {
+    /// Current `lease_owner` matched and the row was atomically marked completed.
+    Completed,
+    /// `lease_owner` did not match (e.g. stale holder after lease expiry takeover)
+    /// or the row was already completed; row and current lease left untouched.
+    FenceMismatch,
+}
+
 #[derive(Clone)]
 pub struct GithubSyncOutboxStorage {
     pub base: BaseStorage,
@@ -294,6 +304,36 @@ impl GithubSyncOutboxStorage {
             lease_token,
             lease_expires_at: stored_expires_at,
         }))
+    }
+
+    /// Atomically complete an outbox row only if `lease_owner` still matches
+    /// `lease_token` and `completed_at IS NULL` (`OX-186`).
+    ///
+    /// Executes as a single SQL compare-and-set statement on `conn` (allowing
+    /// callers such as `OX-14`/`OX-01` to run it inside the same transaction
+    /// as the cursor CAS). On mismatch, neither `lease_owner`/`lease_expires_at`
+    /// nor `completed_at` is modified.
+    pub async fn complete_if_token<C: ConnectionTrait>(
+        conn: &C,
+        row_id: i64,
+        lease_token: &str,
+    ) -> Result<OutboxCompleteOutcome, OutboxStorageError> {
+        let res = conn
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "UPDATE github_sync_outbox
+                    SET completed_at = now()
+                  WHERE row_id = $1
+                    AND lease_owner = $2
+                    AND completed_at IS NULL",
+                [Value::from(row_id), Value::from(lease_token.to_string())],
+            ))
+            .await?;
+        if res.rows_affected() == 1 {
+            Ok(OutboxCompleteOutcome::Completed)
+        } else {
+            Ok(OutboxCompleteOutcome::FenceMismatch)
+        }
     }
 }
 
@@ -750,5 +790,139 @@ mod tests {
         assert_eq!(second_row.row_id(), m2.row_id);
         assert_eq!(second_row.remote(), "org/alpha-new");
         assert_eq!(second_row.config_identity(), r2.identity().config_identity);
+    }
+
+    #[tokio::test]
+    async fn expired_holder_cannot_complete_after_takeover() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let storage = test_storage(tmp.path()).await;
+        let mono = storage.mono_storage();
+        let conn = mono.get_connection();
+
+        let r1 = sample_validated_row(
+            "/projects/alpha",
+            "org/alpha",
+            "ssh.github.com:443",
+            &"0".repeat(40),
+            &"1".repeat(40),
+            OutboxEventKind::Upsert,
+        );
+        let txn = conn.begin().await.expect("seed txn");
+        let seeded = GithubSyncOutboxStorage::insert_in_txn(&txn, 3001, &r1)
+            .await
+            .expect("insert r1")
+            .model()
+            .clone();
+        txn.commit().await.expect("commit seed");
+
+        // Holder 1 claims the row at t0 with a 30s lease.
+        let t0 = Utc::now();
+        let holder1 = GithubSyncOutboxStorage::claim_next_fifo_at(
+            conn,
+            "bind-alpha",
+            t0,
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("holder1 claim")
+        .expect("holder1 got row");
+        assert_eq!(holder1.row_id(), seeded.row_id);
+
+        // Lease expires; Holder 2 takes over with a fresh lease_owner token.
+        let t1 = t0 + chrono::Duration::seconds(35);
+        let holder2 = GithubSyncOutboxStorage::claim_next_fifo_at(
+            conn,
+            "bind-alpha",
+            t1,
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("holder2 claim")
+        .expect("holder2 took over row");
+        assert_eq!(holder2.row_id(), seeded.row_id);
+        assert_ne!(
+            holder2.lease_token, holder1.lease_token,
+            "takeover must replace lease_owner with a new token"
+        );
+
+        // AC-3/5/6: Holder 1 (expired stale token) attempts completion in a separate txn -> FenceMismatch;
+        // row remains uncompleted and Holder 2's lease_owner/lease_expires_at are untouched.
+        let stale_txn = conn.begin().await.expect("stale holder txn");
+        let stale_res = GithubSyncOutboxStorage::complete_if_token(
+            &stale_txn,
+            seeded.row_id,
+            &holder1.lease_token,
+        )
+        .await
+        .expect("stale complete call");
+        assert_eq!(stale_res, OutboxCompleteOutcome::FenceMismatch);
+        stale_txn.commit().await.expect("commit stale txn");
+
+        let inspect = conn
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT lease_owner, lease_expires_at, completed_at
+                 FROM github_sync_outbox
+                 WHERE row_id = $1",
+                [Value::from(seeded.row_id)],
+            ))
+            .await
+            .expect("inspect row after stale attempt")
+            .expect("row exists");
+        assert_eq!(
+            inspect
+                .try_get::<Option<String>>("", "lease_owner")
+                .unwrap(),
+            Some(holder2.lease_token.clone()),
+            "stale attempt must not clobber holder2 lease_owner"
+        );
+        assert_eq!(
+            inspect
+                .try_get::<Option<DateTime<FixedOffset>>>("", "lease_expires_at")
+                .unwrap(),
+            Some(holder2.lease_expires_at),
+            "stale attempt must not clobber holder2 lease_expires_at"
+        );
+        assert!(
+            inspect
+                .try_get::<Option<DateTime<FixedOffset>>>("", "completed_at")
+                .unwrap()
+                .is_none(),
+            "stale attempt must not mark row completed"
+        );
+
+        // AC-4: Holder 2 completes with its current token inside a transaction.
+        let active_txn = conn.begin().await.expect("holder2 txn");
+        let ok_res = GithubSyncOutboxStorage::complete_if_token(
+            &active_txn,
+            seeded.row_id,
+            &holder2.lease_token,
+        )
+        .await
+        .expect("holder2 complete call");
+        assert_eq!(ok_res, OutboxCompleteOutcome::Completed);
+        active_txn.commit().await.expect("commit holder2 txn");
+
+        // Re-completing an already-completed row also returns FenceMismatch.
+        let dup_done =
+            GithubSyncOutboxStorage::complete_if_token(conn, seeded.row_id, &holder2.lease_token)
+                .await
+                .expect("duplicate complete");
+        assert_eq!(dup_done, OutboxCompleteOutcome::FenceMismatch);
+
+        // AC-7: completed row is never claimed again by OX-34 even after lease expiry.
+        let t2 = t1 + chrono::Duration::seconds(120);
+        let after_done = GithubSyncOutboxStorage::claim_next_fifo_at(
+            conn,
+            "bind-alpha",
+            t2,
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("claim after done");
+        assert!(
+            after_done.is_none(),
+            "completed outbox row must never be reclaimed"
+        );
     }
 }

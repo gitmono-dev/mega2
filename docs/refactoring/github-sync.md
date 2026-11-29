@@ -397,7 +397,11 @@ Additive migration `m20261129_000300_github_sync_outbox_fifo_lease`
 uncompleted row per binding (`ORDER BY row_id ASC LIMIT 1 FOR UPDATE SKIP LOCKED`),
 commits before returning `ClaimedOutboxRow` so no SQL lock is held across
 network I/O, never leapfrogs an active head lease, and preserves each row's
-frozen `remote` and `config_identity`.
+frozen `remote` and `config_identity`. `GithubSyncOutboxStorage::complete_if_token`
+(`OX-186`) performs a single-statement SQL compare-and-set
+(`WHERE row_id = $1 AND lease_owner = $2 AND completed_at IS NULL`) so an
+expired holder cannot mark a row completed or alter the new holder's lease
+after takeover.
 
 ### Q2 — pack closure and `have=[last_pushed]`
 
