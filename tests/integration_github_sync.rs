@@ -16948,3 +16948,202 @@ async fn live_lost_create_response_read_only_diagnostic() {
 
     srv.abort();
 }
+
+/// `OX-130` VER-1 (AC-1..AC-5):
+/// - Refuses to issue GET when no persisted `OX-144` confirmed create=201 ID
+///   exists (zero HTTP requests).
+/// - For a confirmed repo manifest, sends ONLY read-only `GET /repos/{owner}/{name}`
+///   (zero DELETE/POST) and validates HTTP 200 strictly via `OX-141`.
+/// - HTTP 404, 5xx/errors, and ID/owner/node_id drift remain strictly blocked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_confirmed_create_get_revalidates_identity() {
+    use std::io::Write;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_root = tempfile::TempDir::new().expect("run root tempdir");
+
+    let uuid = "13000001-1111-4222-8333-444444444444";
+    let repo_name = format!("mega2-gs-live-{uuid}");
+
+    let recorded = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let next_resp = Arc::new(Mutex::new((
+        200u16,
+        serde_json::json!({
+            "id": 130001,
+            "node_id": "R_kgDOOX130",
+            "name": repo_name,
+            "full_name": format!("Alice-Dev/{repo_name}"),
+            "owner": { "login": "Alice-Dev" },
+        })
+        .to_string(),
+    )));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let api_addr = listener.local_addr().expect("addr");
+    let rec_srv = Arc::clone(&recorded);
+    let resp_srv = Arc::clone(&next_resp);
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let rec = Arc::clone(&rec_srv);
+            let rp = Arc::clone(&resp_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let first = head.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("").to_owned();
+                let path = parts.next().unwrap_or("").to_owned();
+                rec.lock().unwrap().push((method, path));
+
+                let (code, body) = rp.lock().unwrap().clone();
+                let resp = format!(
+                    "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let run_mode = |mode: &str, input: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg(mode)
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("MEGA_TEST_GITHUB_TOKEN", "ghp_ox130_reval_token")
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{api_addr}"))
+            .env("MEGA_TEST_GITHUB_RUN_ROOT", run_root.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn mode");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait mode");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // Seed unconfirmed manifest first.
+    let (ok_seed, out_seed, err_seed) = run_mode(
+        "--persist-precreate-manifest-gate",
+        serde_json::json!({
+            "kind": "PrecreateManifestSafeDto",
+            "run_uuid": uuid,
+            "reusable": false,
+            "namespace_kind": "personal",
+            "canonical_owner": "Alice-Dev",
+            "repo_name": repo_name,
+            "created_at": "2026-11-30T05:51:00Z",
+            "deploy_key_public_fingerprint": "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
+            "repo_id_state": "unconfirmed",
+            "repo_id": null,
+            "repo_node_id": null,
+            "key_id_state": "unconfirmed",
+            "key_id": null,
+            "remote_delete_allowed": false,
+        }),
+    );
+    assert!(ok_seed, "seed failed: {err_seed}");
+    let mpath = serde_json::from_str::<serde_json::Value>(&out_seed).unwrap()["manifest_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // AC-1: Without confirmed 201 ID, refuses to issue any GET request.
+    let (ok_unconf, out_unconf, err_unconf) = run_mode(
+        "--revalidate-confirmed-repo-readonly",
+        serde_json::json!({ "manifest_path": mpath }),
+    );
+    assert!(!ok_unconf);
+    assert_eq!(out_unconf.trim(), "null");
+    assert!(err_unconf.contains("guard_reason=missing_confirmed_201_id"));
+    assert!(recorded.lock().unwrap().is_empty());
+
+    // Confirm create=201 in manifest.
+    assert!(
+        run_mode(
+            "--commit-create-201-manifest",
+            serde_json::json!({
+                "manifest_path": mpath,
+                "proof": {
+                    "kind": "RepoIdentityProof",
+                    "source": "create_201",
+                    "run_uuid": uuid,
+                    "repo_id": 130001,
+                    "node_id": "R_kgDOOX130",
+                    "owner": "Alice-Dev",
+                    "repo_name": repo_name,
+                    "full_name": format!("Alice-Dev/{repo_name}"),
+                },
+            }),
+        )
+        .0
+    );
+
+    // AC-2, AC-3, AC-5: Matching HTTP 200 passes OX-141 comparison with zero DELETE.
+    let (ok_200, out_200, err_200) = run_mode(
+        "--revalidate-confirmed-repo-readonly",
+        serde_json::json!({ "manifest_path": mpath }),
+    );
+    assert!(ok_200, "200 reval failed: {err_200}");
+    let v200: serde_json::Value = serde_json::from_str(&out_200).unwrap();
+    assert_eq!(v200["kind"], "ConfirmedRepoRevalidated");
+    assert_eq!(v200["status"], "revalidated");
+    assert_eq!(v200["runner_delete_allowed"], false);
+    assert_eq!(v200["verified_proof"]["repo_id"], 130001);
+
+    // AC-4: HTTP 404 stays blocked.
+    *next_resp.lock().unwrap() = (404, r#"{"message":"Not Found"}"#.to_owned());
+    let (ok_404, out_404, err_404) = run_mode(
+        "--revalidate-confirmed-repo-readonly",
+        serde_json::json!({ "manifest_path": mpath }),
+    );
+    assert!(!ok_404);
+    assert_eq!(out_404.trim(), "null");
+    assert!(err_404.contains("guard_reason=get_non_200_blocked_404"));
+
+    // AC-4: Identity drift (same name, different repo_id) stays blocked via OX-141.
+    *next_resp.lock().unwrap() = (
+        200,
+        serde_json::json!({
+            "id": 999999,
+            "node_id": "R_kgDODRIFT",
+            "name": repo_name,
+            "full_name": format!("Alice-Dev/{repo_name}"),
+            "owner": { "login": "Alice-Dev" },
+        })
+        .to_string(),
+    );
+    let (ok_drift, out_drift, err_drift) = run_mode(
+        "--revalidate-confirmed-repo-readonly",
+        serde_json::json!({ "manifest_path": mpath }),
+    );
+    assert!(!ok_drift);
+    assert_eq!(out_drift.trim(), "null");
+    assert!(err_drift.contains("guard_reason=ox141_identity_drift_blocked"));
+
+    // AC-2 & AC-5: Every request sent was strictly read-only GET to manifest owner/name, zero DELETE/POST.
+    let reqs = recorded.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 3);
+    let expected_path = format!("/repos/Alice-Dev/{repo_name}");
+    for (method, path) in &reqs {
+        assert_eq!(method, "GET");
+        assert_eq!(path, &expected_path);
+    }
+
+    srv.abort();
+}

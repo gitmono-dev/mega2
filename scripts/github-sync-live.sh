@@ -2464,6 +2464,133 @@ print(json.dumps({
 '
 }
 
+# OX-130 AC-1..AC-5: Read-only identity revalidation for an OX-144 confirmed_201
+# repo manifest. Refuses to issue GET when no confirmed 201 repo ID is persisted,
+# sends ONLY GET /repos/{canonical_owner}/{repo_name} (zero DELETE/POST), and
+# validates HTTP 200 strictly via OX-141 identity comparison (blocking on 404,
+# HTTP/transport error, or any ID/owner/name/node_id drift).
+revalidate_confirmed_repo_readonly_from_stdin() {
+    require_live_opt_in
+    require_live_pat_present
+    require_loopback_api_base_while_dispatch_disabled
+    local api_base="${MEGA_TEST_GITHUB_API_BASE:-https://api.github.com}"
+
+    MEGA_API_BASE="$api_base" MEGA_SCRIPT_PATH="$0" python3 -c '
+import json, os, subprocess, sys, urllib.error, urllib.request
+
+api_base = os.environ["MEGA_API_BASE"].rstrip("/")
+script_path = os.environ["MEGA_SCRIPT_PATH"]
+token = os.environ["MEGA_TEST_GITHUB_TOKEN"]
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=confirmed_repo_revalidate guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+manifest_path = env.get("manifest_path")
+if not isinstance(manifest_path, str) or not os.path.isfile(manifest_path):
+    fail("manifest_missing")
+
+try:
+    with open(manifest_path, "r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+except Exception:
+    fail("corrupt_manifest")
+
+if not isinstance(manifest, dict):
+    fail("corrupt_manifest")
+
+# AC-1: Never issue GET without a persisted OX-144 confirmed_201 repo ID.
+run_uuid = manifest.get("run_uuid")
+repo_id = manifest.get("repo_id")
+node_id = manifest.get("repo_node_id")
+owner = manifest.get("canonical_owner")
+repo_name = manifest.get("repo_name")
+if (
+    manifest.get("repo_id_state") != "confirmed_201"
+    or type(repo_id) is not int or repo_id <= 0
+    or not isinstance(node_id, str) or not node_id.strip()
+    or not isinstance(run_uuid, str) or not run_uuid
+    or not isinstance(owner, str) or not owner
+    or not isinstance(repo_name, str) or not repo_name
+):
+    fail("missing_confirmed_201_id")
+
+# AC-2 & AC-5: Issue read-only GET strictly to manifest owner/name (zero DELETE).
+req_path = f"/repos/{owner}/{repo_name}"
+req = urllib.request.Request(
+    f"{api_base}{req_path}",
+    method="GET",
+    headers={
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "mega2-github-sync-live-harness",
+    },
+)
+
+try:
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        status = resp.status
+        raw = resp.read().decode("utf-8", errors="replace")
+except urllib.error.HTTPError as exc:
+    status = exc.code
+    raw = exc.read().decode("utf-8", errors="replace")
+except Exception as exc:
+    fail(f"get_transport_error_{type(exc).__name__}")
+
+if status != 200:
+    fail(f"get_non_200_blocked_{status}")
+
+try:
+    payload = json.loads(raw)
+except Exception:
+    fail("get_invalid_json_blocked")
+
+# AC-3 & AC-4: Delegate HTTP 200 payload comparison strictly to OX-141 guard.
+ox141_in = json.dumps({
+    "confirmed_create_201": {
+        "kind": "RepoIdentityProof",
+        "source": "create_201",
+        "run_uuid": run_uuid,
+        "repo_id": repo_id,
+        "node_id": node_id,
+        "owner": owner,
+        "repo_name": repo_name,
+        "full_name": f"{owner}/{repo_name}",
+    },
+    "http_status": status,
+    "payload": payload,
+})
+proc = subprocess.run(
+    [script_path, "--guard-repo-get-payload"],
+    input=ox141_in,
+    text=True,
+    capture_output=True,
+)
+if proc.returncode != 0:
+    fail("ox141_identity_drift_blocked")
+
+verified_proof = json.loads(proc.stdout)
+print(json.dumps({
+    "kind": "ConfirmedRepoRevalidated",
+    "status": "revalidated",
+    "runner_delete_allowed": False,
+    "request_method": "GET",
+    "request_path": req_path,
+    "verified_proof": verified_proof,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -2477,7 +2604,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly)
+            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly)
                 mode="$1"
                 shift
                 ;;
@@ -2579,6 +2706,10 @@ main() {
     fi
     if [[ "$mode" == "--diagnose-unconfirmed-repo-readonly" ]]; then
         diagnose_unconfirmed_repo_readonly_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--revalidate-confirmed-repo-readonly" ]]; then
+        revalidate_confirmed_repo_readonly_from_stdin
         exit 0
     fi
 
