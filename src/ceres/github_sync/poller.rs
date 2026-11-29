@@ -176,6 +176,55 @@ pub fn classify_empty_without_intent(
     classify_existing_cursor(snapshot, advertised)
 }
 
+/// Complete, pure, I/O-free Q4 poll classifier unifying existing cursors
+/// (`OX-54`), empty cursors without intent (`OX-91`), and empty cursors with a
+/// persisted first-create `in_flight` intent (`OX-122` AC-1..AC-4).
+pub struct Q4PollClassifier;
+
+impl PollClassifier for Q4PollClassifier {
+    fn classify(snapshot: &PollSnapshot, advertised: &AdvertisedOid) -> PollClassification {
+        classify_poll_snapshot(snapshot, advertised)
+    }
+}
+
+/// Complete pure Q4 classification across all cursor/intent shapes
+/// (`OX-54` + `OX-91` + `OX-122` AC-1..AC-4).
+///
+/// For an empty cursor (`last_pushed == None`) with a persisted first-create
+/// `in_flight` intent:
+/// - remote absent/zero -> `RemoteUnchanged { has_in_flight: true }` (preserves
+///   original intent for Q5 idempotent retry)
+/// - remote == `in_flight.new_oid` -> `SelfComplete`
+/// - any other non-zero remote OID -> `RemoteDiverged { has_in_flight: true }`
+///   (never infers GitHub-side merge completion).
+pub fn classify_poll_snapshot(
+    snapshot: &PollSnapshot,
+    advertised: &AdvertisedOid,
+) -> PollClassification {
+    if snapshot.last_pushed.is_none()
+        && let Some(intent) = snapshot.in_flight.as_ref()
+    {
+        return match advertised {
+            AdvertisedOid::AbsentOrZero => PollClassification::RemoteUnchanged {
+                has_in_flight: true,
+            },
+            AdvertisedOid::Present(tip) => {
+                if !intent.new_oid.is_empty() && tip == &intent.new_oid {
+                    PollClassification::SelfComplete {
+                        matched_new_oid: tip.clone(),
+                    }
+                } else {
+                    PollClassification::RemoteDiverged {
+                        observed_remote_oid: tip.clone(),
+                        has_in_flight: true,
+                    }
+                }
+            }
+        };
+    }
+    classify_empty_without_intent(snapshot, advertised)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -415,6 +464,71 @@ mod tests {
             PollClassification::RemoteDiverged {
                 observed_remote_oid: remote_oid,
                 has_in_flight: false,
+            }
+        );
+    }
+
+    /// `OX-122` VER-1 (AC-1..AC-4):
+    /// - Empty cursor (`last_pushed == None`) with persisted first-create
+    ///   `in_flight` intent and absent/zero remote main ->
+    ///   `RemoteUnchanged { has_in_flight: true }` (retains original intent for
+    ///   Q5 idempotent retry).
+    /// - Advertised == `in_flight.new_oid` -> `SelfComplete`.
+    /// - Any other non-zero remote OID -> `RemoteDiverged { has_in_flight: true }`
+    ///   (never infers GitHub-side merge completion).
+    /// - Strictly implements `OX-126`'s pure `PollClassifier` interface.
+    #[test]
+    fn classify_empty_with_persisted_intent() {
+        use super::{Q4PollClassifier, ZERO_OID, classify_poll_snapshot};
+
+        // AC-4: Pure OX-126 classifier boundary.
+        let classify_fn: fn(&PollSnapshot, &AdvertisedOid) -> PollClassification =
+            Q4PollClassifier::classify;
+
+        let first_new_oid = "5".repeat(40);
+        let third_oid = "6".repeat(40);
+        let snap = PollSnapshot {
+            binding_id: "first-create-bind".to_owned(),
+            path: "/project/first".to_owned(),
+            remote: "acme/first".to_owned(),
+            generation: 1,
+            is_parked: false,
+            last_pushed: None,
+            in_flight: Some(PollInFlightSnapshot {
+                new_oid: first_new_oid.clone(),
+                remote_old: ZERO_OID.to_owned(),
+                outbox_row_id: Some(77),
+            }),
+        };
+
+        // AC-1: remote still has no main (crash-before-accept) -> RemoteUnchanged { has_in_flight: true }.
+        assert_eq!(
+            classify_fn(&snap, &AdvertisedOid::AbsentOrZero),
+            PollClassification::RemoteUnchanged {
+                has_in_flight: true,
+            }
+        );
+        assert_eq!(
+            classify_poll_snapshot(&snap, &AdvertisedOid::from_raw_tip(ZERO_OID)),
+            PollClassification::RemoteUnchanged {
+                has_in_flight: true,
+            }
+        );
+
+        // AC-2: remote advertises first-create intent.new_oid (crash-after-accept) -> SelfComplete.
+        assert_eq!(
+            classify_fn(&snap, &AdvertisedOid::Present(first_new_oid.clone())),
+            PollClassification::SelfComplete {
+                matched_new_oid: first_new_oid,
+            }
+        );
+
+        // AC-3: any other non-zero remote OID -> RemoteDiverged { has_in_flight: true }.
+        assert_eq!(
+            classify_fn(&snap, &AdvertisedOid::Present(third_oid.clone())),
+            PollClassification::RemoteDiverged {
+                observed_remote_oid: third_oid,
+                has_in_flight: true,
             }
         );
     }

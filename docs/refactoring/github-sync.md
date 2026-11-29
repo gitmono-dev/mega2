@@ -1592,6 +1592,7 @@ GitHub 出站同步状态变更复用既有 `storage_events` version-1 envelope�
 - **`OX-126`（Q4 poll 纯分类接口）：** 在 `src/ceres/github_sync/poller.rs` 定义无 I/O 能力的不可变输入 `PollSnapshot`（含只读 `PollInFlightSnapshot`）与 `AdvertisedOid`、封闭四变体枚举 `PollClassification::{RemoteUnchanged { has_in_flight }, SelfComplete, RemoteDiverged, FirstCreate}` 以及纯 trait `PollClassifier::classify(&PollSnapshot, &AdvertisedOid) -> PollClassification`，签名不持有任何 SSH/DB/Git 写句柄，具体 tip 判定由 `OX-54`/`OX-91`/`OX-122` 承接。
 - **`OX-54`（轮询 Q4 三 tip 分类）：** 在 `src/ceres/github_sync/poller.rs` 实现 `ExistingCursorPollClassifier` / `classify_existing_cursor`：`advertised == last_pushed` 返回 `RemoteUnchanged { has_in_flight }`（有 intent 时不视为 `idle`），`advertised == in_flight.new_oid` 返回 `SelfComplete`，第三 OID 或远端分支消失返回 `RemoteDiverged`（绝不推断 GitHub 侧 merge 完成）。
 - **`OX-91`（空仓首建的 Q4 纯分类）：** 在 `src/ceres/github_sync/poller.rs` 新增 `AdvertisedOid::from_raw_tip` 与 `EmptyWithoutIntentPollClassifier` / `classify_empty_without_intent`：无 `last_pushed` 且无 `in_flight` 时，远端缺失/零 OID 返回 `FirstCreate`，遇任意非零远端 OID 返回 `RemoteDiverged`（不推断远端已接受本地首推），纯判定零网络/DB I/O。
+- **`OX-122`（持久首建 intent 的 Q4 分类）：** 在 `src/ceres/github_sync/poller.rs` 新增完整纯分类器 `Q4PollClassifier` / `classify_poll_snapshot`：空 `last_pushed` 且已持久化首建 `in_flight` intent 时，远端缺失/零 OID 返回 `RemoteUnchanged { has_in_flight: true }`（保留原 intent 供 Q5 幂等重试），等于 `in_flight.new_oid` 返回 `SelfComplete`，其余非零远端 OID 返回 `RemoteDiverged`（绝不推断 GitHub 侧 merge），严格走 `OX-126` 纯接口。
 
 ## 模板漂移（GAP-07）
 
