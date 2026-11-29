@@ -424,6 +424,39 @@ pub(crate) fn spawn_github_sync_worker_task(
     ))
 }
 
+static GITHUB_SYNC_POLLER_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Spawn the single periodic Q4 GitHub sync poller task at the HTTP service
+/// startup boundary (`OX-59` AC-1..AC-3).
+///
+/// Consumes `OX-95`'s [`PollTickSelector`] ticks, dispatches each eligible
+/// binding to `OX-121`/`OX-132`'s `run_poll_round`, enforces singleton startup
+/// via `GITHUB_SYNC_POLLER_ACTIVE`, and returns `None` when disabled or
+/// already running.
+pub fn spawn_github_sync_poller_task(
+    ctx: &AppContext,
+    token: CancellationToken,
+) -> Option<JoinHandle<()>> {
+    let sync_cfg = ctx.storage.config().github_sync.clone();
+    if !sync_cfg.enabled || sync_cfg.bindings.is_empty() {
+        return None;
+    }
+    let cursor_storage = crate::jupiter::storage::github_sync_cursor::GithubSyncCursorStorage::new(
+        ctx.storage.mono_storage().base.clone(),
+    );
+    let poller = Arc::new(
+        crate::ceres::github_sync::poller::GithubSyncPollerService::new(
+            sync_cfg,
+            cursor_storage,
+            Some(ctx.storage.storage_event_emitter.clone()),
+        ),
+    );
+    let handle = poller.spawn_background_with_singleton(token, Some(&GITHUB_SYNC_POLLER_ACTIVE))?;
+    tracing::info!("Starting periodic github_sync Q4 poller task");
+    Some(handle)
+}
+
 /// Returns a future that completes when the cancellation token is triggered.
 async fn shutdown_signal(token: CancellationToken) {
     token.cancelled().await;
@@ -570,6 +603,8 @@ pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResu
     );
     let github_sync_worker_handle =
         spawn_github_sync_worker_task(&shutdown_context, shutdown_token.clone());
+    let github_sync_poller_handle =
+        spawn_github_sync_poller_task(&shutdown_context, shutdown_token.clone());
     let notification_shutdown = shutdown_context.notification_shutdown.clone();
     let server_token = shutdown_token.clone();
 
@@ -638,6 +673,7 @@ pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResu
         view_worker_result,
         chunk_map_retention_result,
         github_sync_worker_result,
+        github_sync_poller_result,
     ) = tokio::join!(
         async {
             if let Some(handle) = cleanup_handle {
@@ -752,6 +788,28 @@ pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResu
             } else {
                 Ok(())
             }
+        },
+        async {
+            if let Some(handle) = github_sync_poller_handle {
+                match crate::ceres::github_sync::poller::GithubSyncPollerService::shutdown_and_join(
+                    handle,
+                    &shutdown_token,
+                    crate::ceres::github_sync::poller::DEFAULT_POLLER_SHUTDOWN_TIMEOUT,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        tracing::info!("periodic github_sync Q4 poller stopped successfully");
+                        Ok(())
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "periodic github_sync Q4 poller shutdown error");
+                        Err(())
+                    }
+                }
+            } else {
+                Ok(())
+            }
         }
     );
 
@@ -759,7 +817,8 @@ pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResu
         || artifact_gc_result.is_err()
         || view_worker_result.is_err()
         || chunk_map_retention_result.is_err()
-        || github_sync_worker_result.is_err();
+        || github_sync_worker_result.is_err()
+        || github_sync_poller_result.is_err();
     match (shutdown_failed, &server_result) {
         (false, Ok(())) => {
             tracing::info!("Graceful shutdown completed successfully");

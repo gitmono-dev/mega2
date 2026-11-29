@@ -11499,3 +11499,436 @@ async fn poll_round_error_no_git_write() {
     drop_worker_db(&db_name).await;
     mega2_core::github_sync::clear_held();
 }
+
+/// `OX-59` VER-1 (AC-1..AC-3):
+/// - Disabled config spawns zero poller tasks and issues zero SSH advertisements.
+/// - Enabled config spawns a single poller consuming `OX-95` ticks and running
+///   `OX-121`/`OX-132` poll rounds at `OX-55`'s `poll_interval_seconds` cadence
+///   (verified with `tokio::time::pause()` fake clock).
+/// - Repeated start while active returns `None` (no second poller).
+/// - Shutdown cancels and joins cleanly, leaving zero background tasks issuing
+///   advertisements after shutdown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_service_cadence_shutdown_and_disabled() {
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            AdvertisedOid, GithubSyncCursorStorage, GithubSyncPollerService, PollAdvertiseError,
+            PollAdvertiser, PollClock, b3_it::StorageConnector,
+        },
+    };
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    use tokio_util::sync::CancellationToken;
+
+    struct FakePollClock {
+        now_secs: std::sync::atomic::AtomicU64,
+        notify: tokio::sync::Notify,
+    }
+
+    impl FakePollClock {
+        fn new() -> Self {
+            Self {
+                now_secs: std::sync::atomic::AtomicU64::new(0),
+                notify: tokio::sync::Notify::new(),
+            }
+        }
+
+        fn advance(&self, secs: u64) {
+            self.now_secs
+                .fetch_add(secs, std::sync::atomic::Ordering::SeqCst);
+            self.notify.notify_waiters();
+        }
+    }
+
+    impl PollClock for FakePollClock {
+        fn now(&self) -> Duration {
+            Duration::from_secs(self.now_secs.load(std::sync::atomic::Ordering::SeqCst))
+        }
+
+        fn sleep<'a>(
+            &'a self,
+            duration: Duration,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+            let target = self
+                .now_secs
+                .load(std::sync::atomic::Ordering::SeqCst)
+                .saturating_add(duration.as_secs());
+            Box::pin(async move {
+                loop {
+                    if self.now_secs.load(std::sync::atomic::Ordering::SeqCst) >= target {
+                        return;
+                    }
+                    self.notify.notified().await;
+                }
+            })
+        }
+    }
+
+    struct CountingAdvertiser {
+        tip: Arc<Mutex<String>>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl PollAdvertiser for CountingAdvertiser {
+        fn advertise_main_tip<'a>(
+            &'a self,
+            _remote: &'a str,
+            cancel: &'a CancellationToken,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<AdvertisedOid, PollAdvertiseError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            let tip = Arc::clone(&self.tip);
+            let calls = Arc::clone(&self.calls);
+            let notify = Arc::clone(&self.notify);
+            Box::pin(async move {
+                if cancel.is_cancelled() {
+                    return Err(PollAdvertiseError::Cancelled);
+                }
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                notify.notify_waiters();
+                let current = tip.lock().unwrap().clone();
+                Ok(AdvertisedOid::from_raw_tip(&current))
+            })
+        }
+    }
+
+    let _hold = IT_HOLD.lock().await;
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let c1 = "1".repeat(40);
+    let c3 = "3".repeat(40);
+    let binding = GithubSyncBinding {
+        id: "bind-ox59-cadence".to_owned(),
+        path: "/org/ox59-cadence".to_owned(),
+        remote: "acme/ox59-cadence".to_owned(),
+    };
+
+    // 1. Disabled config -> returns None, zero advertise calls.
+    let disabled_cfg = GithubSyncConfig {
+        enabled: false,
+        poll_interval_seconds: 10,
+        bindings: vec![binding.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), disabled_cfg.clone()).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    let tip = Arc::new(Mutex::new(c3.clone()));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let advertiser: Arc<dyn PollAdvertiser> = Arc::new(CountingAdvertiser {
+        tip: Arc::clone(&tip),
+        calls: Arc::clone(&calls),
+        notify: Arc::clone(&notify),
+    });
+    let fake_clock = Arc::new(FakePollClock::new());
+
+    let disabled_poller = Arc::new(GithubSyncPollerService::with_advertiser_and_clock(
+        disabled_cfg,
+        cursor_storage.clone(),
+        Arc::clone(&advertiser),
+        fake_clock.clone(),
+        None,
+    ));
+    let disabled_shutdown = CancellationToken::new();
+    assert!(
+        disabled_poller
+            .clone()
+            .spawn_background(disabled_shutdown)
+            .is_none(),
+        "disabled config must not spawn poller task"
+    );
+    assert!(!disabled_poller.is_running());
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Seed idle cursor with `last_pushed = c1` so tick 1 observes third OID `c3` and parks it.
+    {
+        let mono = storage.mono_storage();
+        mono.base
+            .get_connection()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO github_sync_cursor \
+                     (binding_id, path, remote, last_pushed, generation, state) \
+                 VALUES ('bind-ox59-cadence', '/org/ox59-cadence', 'acme/ox59-cadence', $1, 1, 'idle')",
+                [c1.clone().into()],
+            ))
+            .await
+            .expect("seed cursor");
+    }
+
+    // 2. Enabled config with fake clock: cadence = 10s, singleton enforced, clean shutdown.
+    let enabled_cfg = GithubSyncConfig {
+        enabled: true,
+        poll_interval_seconds: 10,
+        bindings: vec![binding],
+        ..GithubSyncConfig::default()
+    };
+    let poller = Arc::new(GithubSyncPollerService::with_advertiser_and_clock(
+        enabled_cfg,
+        cursor_storage.clone(),
+        advertiser,
+        fake_clock.clone(),
+        None,
+    ));
+    let shutdown = CancellationToken::new();
+    let handle = poller
+        .clone()
+        .spawn_background(shutdown.clone())
+        .expect("enabled poller spawns once");
+    assert!(poller.is_running());
+
+    // AC-3: Repeated start while running does NOT spawn a second poller.
+    assert!(
+        poller.clone().spawn_background(shutdown.clone()).is_none(),
+        "AC-3: repeated start must not create a second poller"
+    );
+
+    // Wait for tick 1 (t = 0s) to execute and park cursor via OX-121/OX-127.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(cur) = cursor_storage
+                .get_cursor("bind-ox59-cadence")
+                .await
+                .unwrap()
+                && cur.state == "parked"
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("tick 1 parks cursor");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Advance fake clock 9s (< 10s interval): still 1 advertise call.
+    fake_clock.advance(9);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Restore remote tip to `c1`, then advance 2s (total 11s >= 10s): tick 2 fires
+    // and recovers parked -> idle via OX-132/OX-63!
+    *tip.lock().unwrap() = c1.clone();
+    fake_clock.advance(2);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(cur) = cursor_storage
+                .get_cursor("bind-ox59-cadence")
+                .await
+                .unwrap()
+                && cur.state == "idle"
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("tick 2 recovers parked -> idle");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    // AC-2 & AC-3: Shutdown joins cleanly and leaves zero further advertise calls.
+    GithubSyncPollerService::shutdown_and_join(handle, &shutdown, Duration::from_secs(2))
+        .await
+        .expect("poller shutdown clean");
+    assert!(!poller.is_running());
+
+    fake_clock.advance(60);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "AC-3: no SSH advertisements may run after shutdown"
+    );
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}
+
+/// `OX-59` VER-2 (AC-2, AC-3):
+/// - Real SSH server accepts `git-receive-pack` exec and stalls before sending
+///   any ref advertisement (blocking `SshPollAdvertiser` indefinitely while
+///   `advertise_timeout_seconds = 30`).
+/// - Cancelling shutdown propagates immediately into the blocked SSH advertise
+///   (`abort_transport()`), joins the poller within a tight deadline (<< 30s),
+///   and leaves zero subsequent SSH connections.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_shutdown_blocked_advertisement_joins() {
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{GithubSyncCursorStorage, GithubSyncPollerService},
+    };
+    use russh::server::{Auth, ChannelOpenHandle, Msg, Server as _, Session};
+    use russh::{Channel, ChannelId};
+    use tokio_util::sync::CancellationToken;
+
+    #[derive(Clone)]
+    struct StallingAdvertiseServer {
+        user: String,
+        public: russh::keys::PublicKey,
+        exec_started: Arc<tokio::sync::Notify>,
+        exec_count: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl russh::server::Server for StallingAdvertiseServer {
+        type Handler = Self;
+        fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self::Handler {
+            self.clone()
+        }
+    }
+
+    impl russh::server::Handler for StallingAdvertiseServer {
+        type Error = russh::Error;
+
+        async fn auth_publickey(
+            &mut self,
+            user: &str,
+            public_key: russh::server::VerifiedPublicKey<'_>,
+        ) -> Result<Auth, Self::Error> {
+            if user == self.user
+                && *public_key.algorithm == self.public.algorithm()
+                && public_key.public_key.key_data() == self.public.key_data()
+            {
+                Ok(Auth::Accept)
+            } else {
+                Ok(Auth::reject())
+            }
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: Channel<Msg>,
+            reply: ChannelOpenHandle,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn exec_request(
+            &mut self,
+            channel: ChannelId,
+            _data: &[u8],
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(channel)?;
+            self.exec_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.exec_started.notify_waiters();
+            // Intentionally send NO ref advertisement and keep the channel open so
+            // the poller blocks inside SSH advertise until shutdown cancellation.
+            Ok(())
+        }
+    }
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+
+    let host_key =
+        russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+            .expect("generate host key");
+    let host_pub = host_key
+        .public_key()
+        .to_openssh()
+        .expect("host pub openssh");
+    let ssh_cfg = Arc::new(russh::server::Config {
+        keys: vec![host_key],
+        ..Default::default()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ssh");
+    let ssh_addr = listener.local_addr().unwrap();
+
+    let exec_started = Arc::new(tokio::sync::Notify::new());
+    let exec_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut srv = StallingAdvertiseServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        exec_started: Arc::clone(&exec_started),
+        exec_count: Arc::clone(&exec_count),
+    };
+    let server_task = tokio::spawn(async move {
+        let _ = srv.run_on_socket(ssh_cfg, &listener).await;
+    });
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let binding = GithubSyncBinding {
+        id: "bind-ox59-stall".to_owned(),
+        path: "/org/ox59-stall".to_owned(),
+        remote: "acme/ox59-stall".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: ssh_addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        advertise_timeout_seconds: 30,
+        poll_interval_seconds: 10,
+        bindings: vec![binding],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    let poller = Arc::new(GithubSyncPollerService::new(sync_cfg, cursor_storage, None));
+    let shutdown = CancellationToken::new();
+    let handle = poller
+        .clone()
+        .spawn_background(shutdown.clone())
+        .expect("poller spawns");
+
+    // Wait until the poller is actively blocked inside the SSH ref-advertisement read.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while exec_count.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            exec_started.notified().await;
+        }
+    })
+    .await
+    .expect("poller must reach stalled SSH advertise");
+    assert_eq!(exec_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // AC-2: Shutdown cancels blocked advertise and joins well before the 30s advertise timeout!
+    let t0 = std::time::Instant::now();
+    GithubSyncPollerService::shutdown_and_join(handle, &shutdown, Duration::from_secs(4))
+        .await
+        .expect("blocked advertise must join within shutdown deadline");
+    assert!(
+        t0.elapsed() < Duration::from_secs(4),
+        "shutdown took too long: {:?}",
+        t0.elapsed()
+    );
+    assert!(!poller.is_running());
+
+    // AC-3: No new SSH attempts after shutdown.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(exec_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    server_task.abort();
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}

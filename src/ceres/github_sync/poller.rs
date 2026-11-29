@@ -1,8 +1,19 @@
 //! Q4 periodic poller pure classification interface and orchestration
 //! (`plan-20260920` Track 7: `OX-126` .. `OX-59`).
 
-use std::{collections::HashSet, fmt, future::Future, pin::Pin, time::Duration};
+use std::{
+    collections::HashSet,
+    fmt,
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -1522,6 +1533,275 @@ impl PollTickSelector {
         } else {
             Vec::new()
         };
+    }
+}
+
+/// Default bounded shutdown wait for the periodic Q4 poll service (`OX-59` AC-2).
+pub const DEFAULT_POLLER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Monotonic clock + timer abstraction for [`GithubSyncPollerService`] so
+/// production uses `tokio::time` while tests can drive exact `OX-55` cadence
+/// deterministically (`OX-59` VER-1).
+pub trait PollClock: Send + Sync {
+    fn now(&self) -> Duration;
+    fn sleep<'a>(&'a self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+}
+
+/// Production [`PollClock`] backed by `tokio::time::Instant` and `tokio::time::sleep`.
+pub struct TokioPollClock {
+    origin: tokio::time::Instant,
+}
+
+impl Default for TokioPollClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TokioPollClock {
+    pub fn new() -> Self {
+        Self {
+            origin: tokio::time::Instant::now(),
+        }
+    }
+}
+
+impl PollClock for TokioPollClock {
+    fn now(&self) -> Duration {
+        self.origin.elapsed()
+    }
+
+    fn sleep<'a>(&'a self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(tokio::time::sleep(duration))
+    }
+}
+
+struct PollerActiveGuard {
+    instance_flag: Arc<AtomicBool>,
+    service_flag: Option<&'static AtomicBool>,
+}
+
+impl Drop for PollerActiveGuard {
+    fn drop(&mut self) {
+        if let Some(flag) = self.service_flag {
+            flag.store(false, Ordering::SeqCst);
+        }
+        self.instance_flag.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Periodic Q4 poll background service consuming `OX-95`'s [`PollTickSelector`]
+/// ticks and dispatching each eligible binding through `OX-121`/`OX-132`'s
+/// [`run_poll_round`] (`OX-59` AC-1..AC-3).
+pub struct GithubSyncPollerService {
+    config: GithubSyncConfig,
+    cursor_storage: GithubSyncCursorStorage,
+    advertiser: Arc<dyn PollAdvertiser>,
+    clock: Arc<dyn PollClock>,
+    emitter: Option<StorageEventEmitter>,
+    running: Arc<AtomicBool>,
+}
+
+impl GithubSyncPollerService {
+    /// Construct a production periodic poller backed by `OX-115`'s pinned
+    /// [`SshPollAdvertiser`]. Passive until [`Self::spawn_background`] is called.
+    pub fn new(
+        config: GithubSyncConfig,
+        cursor_storage: GithubSyncCursorStorage,
+        emitter: Option<StorageEventEmitter>,
+    ) -> Self {
+        let advertiser: Arc<dyn PollAdvertiser> = Arc::new(SshPollAdvertiser::new(config.clone()));
+        Self::with_advertiser(config, cursor_storage, advertiser, emitter)
+    }
+
+    /// Construct a periodic poller with an injected [`PollAdvertiser`] (used by
+    /// integration tests with deterministic fake SSH).
+    pub fn with_advertiser(
+        config: GithubSyncConfig,
+        cursor_storage: GithubSyncCursorStorage,
+        advertiser: Arc<dyn PollAdvertiser>,
+        emitter: Option<StorageEventEmitter>,
+    ) -> Self {
+        Self::with_advertiser_and_clock(
+            config,
+            cursor_storage,
+            advertiser,
+            Arc::new(TokioPollClock::new()),
+            emitter,
+        )
+    }
+
+    /// Construct a periodic poller with injected [`PollAdvertiser`] and
+    /// [`PollClock`] for deterministic cadence testing (`OX-59` VER-1).
+    pub fn with_advertiser_and_clock(
+        config: GithubSyncConfig,
+        cursor_storage: GithubSyncCursorStorage,
+        advertiser: Arc<dyn PollAdvertiser>,
+        clock: Arc<dyn PollClock>,
+        emitter: Option<StorageEventEmitter>,
+    ) -> Self {
+        Self {
+            config,
+            cursor_storage,
+            advertiser,
+            clock,
+            emitter,
+            running: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    /// Start the single periodic poller task (`OX-59` AC-1..AC-3).
+    ///
+    /// Returns `None` if `github_sync.enabled` is `false`, `bindings` is empty,
+    /// or this poller instance is already running.
+    pub fn spawn_background(
+        self: Arc<Self>,
+        shutdown: CancellationToken,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        self.spawn_background_with_singleton(shutdown, None)
+    }
+
+    /// Start the single periodic poller task with an optional process-wide
+    /// singleton guard (`OX-59` AC-3) so repeated service startups never spawn a
+    /// second background poller.
+    pub fn spawn_background_with_singleton(
+        self: Arc<Self>,
+        shutdown: CancellationToken,
+        service_flag: Option<&'static AtomicBool>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        if !self.config.enabled || self.config.bindings.is_empty() {
+            return None;
+        }
+        if self
+            .running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return None;
+        }
+        if let Some(flag) = service_flag
+            && flag
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+        {
+            self.running.store(false, Ordering::SeqCst);
+            return None;
+        }
+
+        let guard = PollerActiveGuard {
+            instance_flag: Arc::clone(&self.running),
+            service_flag,
+        };
+
+        Some(tokio::spawn(async move {
+            let _guard = guard;
+            let mut selector = PollTickSelector::from_config(&self.config);
+            let mut in_flight: JoinSet<(String, Result<PollRoundDispatchOutcome, PollRoundError>)> =
+                JoinSet::new();
+
+            loop {
+                if shutdown.is_cancelled() {
+                    break;
+                }
+
+                let now = self.clock.now();
+                let due = selector.select_due(now);
+                for ident in due {
+                    if shutdown.is_cancelled() {
+                        selector.mark_finished(&ident.id);
+                        break;
+                    }
+                    let binding = GithubSyncBinding {
+                        id: ident.id.clone(),
+                        path: ident.path,
+                        remote: ident.remote,
+                    };
+                    let cursor_storage = self.cursor_storage.clone();
+                    let advertiser = Arc::clone(&self.advertiser);
+                    let emitter = self.emitter.clone();
+                    let child_cancel = shutdown.child_token();
+                    in_flight.spawn(async move {
+                        let res = run_poll_round(
+                            &binding,
+                            &cursor_storage,
+                            advertiser.as_ref(),
+                            emitter.as_ref(),
+                            &child_cancel,
+                        )
+                        .await;
+                        (binding.id, res)
+                    });
+                }
+
+                let next_delay = selector.next_tick_delay(self.clock.now());
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => {
+                        break;
+                    }
+                    Some(joined) = in_flight.join_next(), if !in_flight.is_empty() => {
+                        match joined {
+                            Ok((binding_id, Ok(_outcome))) => {
+                                selector.mark_finished(&binding_id);
+                            }
+                            Ok((binding_id, Err(err))) => {
+                                selector.mark_finished(&binding_id);
+                                tracing::warn!(
+                                    binding_id = %binding_id,
+                                    error = %err,
+                                    "github_sync periodic poll round failed"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::error!(error = %err, "github_sync periodic poll task panicked");
+                            }
+                        }
+                    }
+                    _ = async {
+                        if let Some(delay) = next_delay {
+                            self.clock.sleep(delay).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {}
+                }
+            }
+
+            // AC-2 & AC-3: `shutdown` is already cancelled, which propagates to
+            // every `child_cancel` token; join every in-flight poll round before
+            // exiting so zero background SSH tasks remain after shutdown.
+            while let Some(joined) = in_flight.join_next().await {
+                if let Ok((binding_id, _)) = joined {
+                    selector.mark_finished(&binding_id);
+                }
+            }
+        }))
+    }
+
+    /// Cancel `shutdown` and wait for the periodic poller task (and all its
+    /// in-flight poll rounds) to exit within `timeout` (`OX-59` AC-2).
+    pub async fn shutdown_and_join(
+        handle: tokio::task::JoinHandle<()>,
+        shutdown: &CancellationToken,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        shutdown.cancel();
+        let abort_handle = handle.abort_handle();
+        match tokio::time::timeout(timeout, handle).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(format!("github_sync poller task join error: {err}")),
+            Err(_) => {
+                abort_handle.abort();
+                Err(format!(
+                    "github_sync poller did not stop within {}ms and was aborted",
+                    timeout.as_millis()
+                ))
+            }
+        }
     }
 }
 
