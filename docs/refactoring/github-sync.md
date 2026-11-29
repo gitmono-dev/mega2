@@ -542,6 +542,11 @@ recovery: `advertise == in_flight.new_oid` self-completes without resending,
 first-create (`remote_old == zeros`) crash before accept retries create without
 ever deleting remote `main`, third remote OID parks without sending, and
 `path`/`remote` changes park and stay parked.
+`PackBridge` / `BoundedPackIterator` (`OX-49`, `src/ceres/github_sync/pack_bridge.rs`)
+bridges Q6a `ReportedPackStream` (async `Stream<Result<Bytes, PackStreamError>>`)
+to a synchronous iterator over a bounded 64×16 KiB (1 MiB) channel consumed
+strictly inside `spawn_blocking`, preserving terminal `PackStreamError` separately
+from `CleanEof` and cancelling + joining upstream `OX-33` tasks on early close.
 
 Poller classification:
 
