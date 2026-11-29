@@ -1190,6 +1190,51 @@ pub fn classify_parked_intent_retry_from_result(
     classify_parked_intent_retry(&verdict.snapshot, &verdict.advertised)
 }
 
+/// Outcome of `OX-116`'s identity/generation CAS promoting a `parked` binding's
+/// preserved `in_flight` intent back to retryable `in_flight` (`OX-116` AC-1..AC-4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollRetryPromoteOutcome {
+    /// Atomically promoted `parked -> in_flight` while preserving the exact
+    /// original `in_flight_*` tuple and durable command identity.
+    PromotedToInFlight {
+        cursor: Box<github_sync_cursor::Model>,
+    },
+    /// Identity/generation CAS failed due to stale generation or concurrent
+    /// worker/operator mutation; current cursor state preserved (`OX-116` AC-3).
+    CasConflict { reason: String },
+}
+
+/// Promote a `parked` binding carrying a preserved `in_flight` intent back to
+/// retryable `in_flight`, accepting ONLY an `OX-94` sealed [`RetryCandidate`]
+/// (`OX-116` AC-1..AC-4).
+///
+/// Reuses the exact original command identity without creating any new intent
+/// or outbox row and holds zero SSH or Git write handles.
+pub async fn apply_poll_parked_intent_retry(
+    candidate: &RetryCandidate,
+    cursor_storage: &GithubSyncCursorStorage,
+) -> Result<PollRetryPromoteOutcome, CursorStorageError> {
+    match cursor_storage
+        .poll_promote_parked_intent_cas(
+            candidate.binding_id(),
+            candidate.remote(),
+            candidate.generation(),
+            candidate.in_flight_new_oid(),
+            candidate.in_flight_remote_old(),
+            candidate.outbox_row_id(),
+        )
+        .await
+    {
+        Ok(cursor) => Ok(PollRetryPromoteOutcome::PromotedToInFlight {
+            cursor: Box::new(cursor),
+        }),
+        Err(CursorStorageError::PreconditionMismatch { reason, .. }) => {
+            Ok(PollRetryPromoteOutcome::CasConflict { reason })
+        }
+        Err(err) => Err(err),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{

@@ -10627,3 +10627,199 @@ async fn poll_parked_returns_to_last_pushed() {
     drop_worker_db(&db_name).await;
     mega2_core::github_sync::clear_held();
 }
+
+/// `OX-116` VER-1 (AC-1..AC-4):
+/// - Parked binding retaining an original `in_flight` intent (`c2`, `remote_old = c1`)
+///   whose remote returns to `last_pushed = c1` produces `OX-94` `RetryCandidate`
+///   and promotes atomically from `parked` to `in_flight` via identity/generation
+///   CAS while preserving the exact original intent tuple and command identity.
+/// - Stale `RetryCandidate` CAS returns `CasConflict` without overwriting newer
+///   worker/operator updates.
+/// - Repeat poll creates zero new `github_sync_intent` rows and returns `None`
+///   from `classify_parked_intent_retry`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_parked_intent_retry_cas() {
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            GithubSyncCursorStorage, PollRetryPromoteOutcome, PrepareIntentRequest,
+            SshPollAdvertiser, SyncIntentKey, apply_poll_parked_intent_retry,
+            b3_it::StorageConnector, classify_parked_intent_retry, poll_once_classify,
+        },
+    };
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    use tokio_util::sync::CancellationToken;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let c1 = "1".repeat(40);
+    let c2 = "2".repeat(40);
+    let c3 = "3".repeat(40);
+    let current_tip = Arc::new(Mutex::new(c1.clone()));
+    let received_sessions = Arc::new(Mutex::new(Vec::new()));
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox116.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&received_sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let binding = GithubSyncBinding {
+        id: "bind-ox116".to_owned(),
+        path: "/org/ox116".to_owned(),
+        remote: "acme/ox116".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    // Seed cursor with `last_pushed = c1`, prepare intent `(c2, remote_old = c1)`,
+    // then park via OX-92 third-OID CAS preserving original intent.
+    {
+        let mono = storage.mono_storage();
+        mono.base
+            .get_connection()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO github_sync_cursor \
+                     (binding_id, path, remote, last_pushed, generation, state) \
+                 VALUES ('bind-ox116', '/org/ox116', 'acme/ox116', $1, 3, 'idle')",
+                [c1.clone().into()],
+            ))
+            .await
+            .expect("seed cursor");
+    }
+    let prepared = cursor_storage
+        .prepare_in_flight_intent(&PrepareIntentRequest {
+            key: SyncIntentKey {
+                binding_id: "bind-ox116".to_owned(),
+                remote: "acme/ox116".to_owned(),
+                local_oid: c2.clone(),
+                remote_old: c1.clone(),
+            },
+            path: "/org/ox116".to_owned(),
+            config_identity: Some("cfg-ox116".to_owned()),
+            outbox_row_id: Some(11601),
+        })
+        .await
+        .expect("prepare intent");
+    let parked = cursor_storage
+        .poll_park_diverged_with_intent_cas(
+            "bind-ox116",
+            "acme/ox116",
+            prepared.cursor.generation,
+            &c2,
+            &c1,
+            &c3,
+        )
+        .await
+        .expect("park preserving intent");
+    assert_eq!(parked.state, "parked");
+
+    let advertiser = SshPollAdvertiser::new(sync_cfg);
+    let cancel = CancellationToken::new();
+
+    // Remote is back at `last_pushed = c1`: OX-94 produces RetryCandidate.
+    let verdict = poll_once_classify(&binding, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("poll");
+    let candidate = classify_parked_intent_retry(&verdict.snapshot, &verdict.advertised)
+        .expect("OX-94 RetryCandidate");
+
+    // AC-1, AC-2: Atomic CAS promotes parked -> in_flight preserving exact original intent tuple.
+    let promoted = match apply_poll_parked_intent_retry(&candidate, &cursor_storage)
+        .await
+        .expect("retry promote CAS")
+    {
+        PollRetryPromoteOutcome::PromotedToInFlight { cursor } => *cursor,
+        other => panic!("expected PromotedToInFlight, got {other:?}"),
+    };
+    assert_eq!(promoted.state, "in_flight");
+    assert!(promoted.park_reason.is_none());
+    assert_eq!(promoted.generation, parked.generation + 1);
+    assert_eq!(promoted.last_pushed.as_deref(), Some(c1.as_str()));
+    assert_eq!(promoted.in_flight_new_oid.as_deref(), Some(c2.as_str()));
+    assert_eq!(promoted.in_flight_remote_old.as_deref(), Some(c1.as_str()));
+    assert_eq!(promoted.in_flight_outbox_row_id, Some(11601));
+
+    // AC-3: Stale RetryCandidate CAS returns CasConflict and preserves newer cursor.
+    let stale = apply_poll_parked_intent_retry(&candidate, &cursor_storage)
+        .await
+        .expect("stale CAS");
+    assert!(matches!(stale, PollRetryPromoteOutcome::CasConflict { .. }));
+
+    // AC-4: Repeat poll yields None (already in_flight) and never creates a second intent row.
+    let repeat = poll_once_classify(&binding, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("repeat poll");
+    assert!(!repeat.snapshot.is_parked);
+    assert!(classify_parked_intent_retry(&repeat.snapshot, &repeat.advertised).is_none());
+
+    let mono = storage.mono_storage();
+    let conn = mono.base.get_connection();
+    let intent_rows = conn
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT intent_id, local_oid, remote_old FROM github_sync_intent \
+             WHERE binding_id = 'bind-ox116'"
+                .to_owned(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        intent_rows.len(),
+        1,
+        "AC-4: must reuse exact original intent without creating a new row"
+    );
+    let intent_id: i64 = intent_rows[0].try_get("", "intent_id").unwrap();
+    assert_eq!(intent_id, prepared.intent.intent_id);
+    assert_eq!(
+        cursor_storage
+            .get_cursor("bind-ox116")
+            .await
+            .unwrap()
+            .unwrap(),
+        promoted
+    );
+    assert!(
+        received_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|s| s.is_empty()),
+        "retry CAS must not send receive-pack bytes"
+    );
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}
