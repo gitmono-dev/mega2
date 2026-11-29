@@ -2025,7 +2025,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`plan release child of REL-BRH-G12`，ER-05 `PASS`，待本地签名提交）
 
 **Description:** `lfs_authenticated_user` 由 `enforce_lfs_access` 调用，覆盖 review 形态下的全部认证 LFS 操作：upload batch、非匿名 download batch（`anonymous_access=false`）、非匿名 lock 读取与校验（`GET /locks`、`POST /locks/verify`）以及 lock 写操作（`POST /locks`、`POST /locks/{id}/unlock`）（`lfs_router.rs:208-219`、`:272-302`、`:331`、`:371`、`:410`、`:457`、`:509`）。
 
@@ -2039,23 +2039,25 @@ PY
 
 | 事实 | 证据 |
 |---|---|
-| LFS 认证入口与受覆盖操作 | `lfs_router.rs:192-219`、`:272-302`、`:331`、`:371`、`:410`、`:457`、`:509-513` |
-| 不安全与安全的 PAT 查询 | `user_storage.rs:214-221`、`:81-105` |
+| LFS 认证入口与受覆盖操作 | `lfs_router.rs:188-221`（`lfs_authenticated_user` 改用 `authenticate_traces_access_token`）、`:282-304`（`enforce_lfs_access -> Result<Option<String>, Box<Response<Body>>>`）、`:333-335`、`:373-375`、`:412-414`、`:459-461`、`:511-514` |
+| 不安全与安全的 PAT 查询 | `user_storage.rs:81-108`（`limit 2`、唯一非空 owner、`NoSubscriber`）；已移除 `lfs_router.rs` 对 `login_user_from_mono_access_token` 的导入与调用 |
+| ER-06 同卡文档核对 | `docs/manual/authz.md:59`、`docs/manual/authz.en.md:59` 已同步登记 review LFS 唯一非空 owner PAT 要求、重复 owner 返回 401 及 debug 日志不落 PAT 明文 |
+| A/B、fmt/clippy、ER-04 与 ER-05 实测（2026-11-29T16:49Z） | `cargo fmt --check` exit 0；`cargo clippy --all-targets --all-features -- -D warnings` 0 警告；`api::router::lfs_router::` 31/31（含全部 6 个 `(new)` 用例）；`integration_git_lfs -- --test-threads=1` 7/7；ER-04 review LFS smoke（`local`）`10 passed, 0 failed`（含 `PASS: HTTP LFS push and clone`）；ER-04 storage-only LFS smoke（`local`）`1 passed, 0 failed (0 skipped)`（`PASS: HTTP LFS push and pull (trunk)`）；双形态运行时 OpenAPI review 100 路由（`910a17a4…`）与 storage-only 37 路由（`f8c9e0b8…`）diff 均为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 2 P2，已采纳 P2 #1 行号校准） |
 
 **Acceptance criteria:**
 
-- [ ] review 下以 Basic 携带有效 PAT 的 upload batch 解析出对应 owner（new）。
-- [ ] review 下以 Bearer 携带有效 PAT 的 upload batch 解析出对应 owner（new）。
-- [ ] 同一 token 对应两个 owner 时，upload batch 返回 401（new）。
-- [ ] `anonymous_access=false` 下，重复 owner PAT 访问 download batch 返回 401（new）。
-- [ ] 重复 owner PAT 执行 LFS lock 写操作（`POST /locks`）返回 401（new）。
-- [ ] debug 级 tracing 捕获的日志中不出现 PAT 明文（new）。
-- [ ] storage-only push token 的既有用例集通过。
+- [x] review 下以 Basic 携带有效 PAT 的 upload batch 解析出对应 owner（new）。
+- [x] review 下以 Bearer 携带有效 PAT 的 upload batch 解析出对应 owner（new）。
+- [x] 同一 token 对应两个 owner 时，upload batch 返回 401（new）。
+- [x] `anonymous_access=false` 下，重复 owner PAT 访问 download batch 返回 401（new）。
+- [x] 重复 owner PAT 执行 LFS lock 写操作（`POST /locks`）返回 401（new）。
+- [x] debug 级 tracing 捕获的日志中不出现 PAT 明文（new）。
+- [x] storage-only push token 的既有用例集通过。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::lfs_router::'`（含 `(new)` 用例：`lfs_basic_pat_resolves_owner`、`lfs_bearer_pat_resolves_owner`、`lfs_upload_batch_duplicate_pat_is_401`、`lfs_download_batch_duplicate_pat_is_401`、`lfs_lock_duplicate_pat_is_401`、`lfs_pat_not_logged`）
-- [ ] `source .env.test && cargo test -p mega2 --test integration_git_lfs -- --test-threads=1`
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::lfs_router::'`（含 `(new)` 用例：`lfs_basic_pat_resolves_owner`、`lfs_bearer_pat_resolves_owner`、`lfs_upload_batch_duplicate_pat_is_401`、`lfs_download_batch_duplicate_pat_is_401`、`lfs_lock_duplicate_pat_is_401`、`lfs_pat_not_logged`）
+- [x] `source .env.test && cargo test -p mega2 --test integration_git_lfs -- --test-threads=1`
 
 > ER-04 全局表面门（不计入本卡 Verification 条目）：本卡改动 `src/api/router/lfs_router.rs`，验收时按「执行检查必备需求·ER-04」另行执行 review 与 storage-only 两个 LFS smoke 及双形态运行时 OpenAPI 取证。
 
@@ -3082,7 +3084,8 @@ R3（Claude）：
 - **BRH-08（2026-11-29T15:46Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `d6710ae125786461713dc6497de1d83a06f8857b`，PGP + DCO；`DEP-BRH-04` 获用户 `2026-11-29T02:32Z` 豁免）；删除 `src/api/router/cl_router.rs` 中的 `POST /{link}/merge-no-auth` 路由、handler 及未使用导入并新增 `retired_anonymous_merge_route_is_404`（含 `/merge` 正向见证），删除 `guarded_endpoints.json` 映射、`cedar_guard.rs` 矩阵条目与 `un24_merge_no_auth_is_mapped_like_merge`、`http_enforcement.rs` `merge_no_auth_role_matrix`，清理 `merge.rs` 注释，将 `tests/integration_git_ssh.rs` 与 `tests/integration_git_cli.rs` 的全部合并场景迁移至带桩会话的 `POST /api/v1/cl/{link}/merge`，同步更新 `authz*.md`、`contract.md`、`integration.md`、`trunk-push.md`、`errors*.md`；`fmt`/`clippy` 0 警告，allowlist 守卫严格命中唯一 1 行（`cl_router.rs:2746`），`cl_router::` 15/15、`contract::policy::guard::` 41/41、`integration_git_ssh` 40/40、`integration_git_cli` 66/66；运行时取证：review OpenAPI 100 路由（SHA-256 `910a17a46bd88a6eb6c4b284b43d6a56546db1e1a2be507675438a5728dac96d`，零命中 `merge-no-auth`）、storage-only 37 路由 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
 - **BRH-09（2026-11-29T15:57Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `4183c7159822909effbd1a0a03f6df83e8be7b9a`，PGP + DCO）；将 `src/api/router/merge_queue_router.rs` 中的 `add_to_queue` 与 `retry_queue_item` 由 `OptionalSessionUser` 改为 `WriteActor`（鉴权先于入队）并补充 `#[utoipa::path]` 401 声明，替换 `add_accepts_an_anonymous_request_and_records_null` 为 `add_rejects_anonymous` 并新增 `retry_rejects_anonymous` 与 `queue_rejection_keeps_rows`，同步更新 `authz*.md`、`integration.md`、`contract.md`（保留历史 NULL 行人工指引）；`fmt`/`clippy` 0 警告，`OptionalSessionUser` 零命中守卫通过，`merge_queue_router::` 6/6；运行时取证：review OpenAPI 两操作均声明 401（`EXTRA_JQ=PASS`）、review 100 路由与 storage-only 37 路由 diff 均为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
 - **BRH-12（2026-11-29T16:10Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `818c68a768c7c49c16aeeca6132fadb57698f95c`，PGP + DCO）；在 `src/api/router/repo_router.rs` 为 `POST /repo/clone` 接入 `WriteActor` + `ensure_admin`（鉴权先于 `sync_third_party_repo`）并补充 `#[utoipa::path]` 401/403 声明，新增 4 个具名单测（`clone_rejects_anonymous`、`clone_rejects_non_admin`、`clone_rejection_keeps_rows`、`clone_admin_passes_auth` via `env_lock` + `HTTPS_PROXY=http://127.0.0.1:1`），同步更新 `authz*.md` 与 `errors*.md:159`；`fmt`/`clippy` 0 警告，`api::router::repo_router::` 4/4；运行时取证：review 匿名 `POST /api/v1/repo/clone` 返回 `401`、纯内存 OpenAPI 401/403 核验 `true`、storage-only 37 路由基线 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
-- **BRH-13（2026-11-29T16:25Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，M2 Phase A 末卡）；在 `src/api/router/artifacts_router.rs` 为 `authorize_artifacts_write` 增加 `actor: Option<&LoginUser>`（`push_auth=None` 匿名返回 401，`push_auth=Some(...)` 保持 `authorize_trunk_api_write` 不变），三个写 handler（`batch`/`commit`/`upload_object_fallback`）接入 `MaybeWriteActor` 并声明 OpenAPI 401，机械适配 `artifact_writes_call_trunk_write_gate`（断言不变），新增 5 个具名单测（含真实本地对象存储正向见证与 `push_auth=none` 匿名全流程），同步更新 `authz*.md` 与 `docs/refactoring/libra.md:31`；`fmt`/`clippy` 0 警告，`artifacts_router::` 8/8、`artifacts_storage_only_token_lifecycle` 1/1；运行时取证：review 路由唯一匹配 `POST /api/v1/repos/{repo}/artifacts/batch` 且匿名 POST `/demo/artifacts/batch` 返回 `401`、OpenAPI 三写操作 401 核验 `true`、storage-only 37 路由 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2），作精确 PGP + DCO 本地提交。
+- **BRH-13（2026-11-29T16:25Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，M2 Phase A 末卡，本地提交 `5018e260ad93ff95e7a4b193b616c381d11660a5`，PGP + DCO）；在 `src/api/router/artifacts_router.rs` 为 `authorize_artifacts_write` 增加 `actor: Option<&LoginUser>`（`push_auth=None` 匿名返回 401，`push_auth=Some(...)` 保持 `authorize_trunk_api_write` 不变），三个写 handler（`batch`/`commit`/`upload_object_fallback`）接入 `MaybeWriteActor` 并声明 OpenAPI 401，机械适配 `artifact_writes_call_trunk_write_gate`（断言不变），新增 5 个具名单测（含真实本地对象存储正向见证与 `push_auth=none` 匿名全流程），同步更新 `authz*.md` 与 `docs/refactoring/libra.md:31`；`fmt`/`clippy` 0 警告，`artifacts_router::` 8/8、`artifacts_storage_only_token_lifecycle` 1/1；运行时取证：review 路由唯一匹配 `POST /api/v1/repos/{repo}/artifacts/batch` 且匿名 POST `/demo/artifacts/batch` 返回 `401`、OpenAPI 三写操作 401 核验 `true`、storage-only 37 路由 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
+- **BRH-20（2026-11-29T16:44Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，M2 Phase B 首卡）；在 `src/api/router/lfs_router.rs` 移除 `login_user_from_mono_access_token` 导入并将 `lfs_authenticated_user` 切换至 `user_storage().authenticate_traces_access_token(&token)`（`limit 2`、唯一非空 owner、`NoSubscriber` 屏蔽 SQL 调试输出），将 `enforce_lfs_access` 返回值扩展为 `Result<Option<String>, Box<Response<Body>>>` 供 `lfs_process_batch`（及 BRH-23）消费，保留 `enforce_trunk_lfs_access` 与 Basic/Bearer 解析不变；新增全部 6 个 `(new)` 具名单测（`lfs_basic_pat_resolves_owner`、`lfs_bearer_pat_resolves_owner`、`lfs_upload_batch_duplicate_pat_is_401`、`lfs_download_batch_duplicate_pat_is_401`、`lfs_lock_duplicate_pat_is_401`、`lfs_pat_not_logged`），同步更新 `docs/manual/authz.md` 与 `docs/manual/authz.en.md`；`fmt`/`clippy` 0 警告，`api::router::lfs_router::` 31/31、`integration_git_lfs` 7/7；ER-04 review LFS smoke（`local`）`10 passed, 0 failed`（含 `PASS: HTTP LFS push and clone`）、storage-only LFS smoke（`local`）`1 passed, 0 failed (0 skipped)`、双形态运行时 OpenAPI review 100 路由（`910a17a4…`）与 storage-only 37 路由（`f8c9e0b8…`）diff 均为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 2 P2），作精确 PGP + DCO 本地提交。
 
 ### 基线
 

@@ -56,11 +56,7 @@ use futures::TryStreamExt;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{
-    api::{
-        MonoApiServiceState,
-        api_doc::LFS_TAG,
-        oauth::{bearer_token_from_authorization_value, login_user_from_mono_access_token},
-    },
+    api::{MonoApiServiceState, api_doc::LFS_TAG, oauth::bearer_token_from_authorization_value},
     ceres::lfs::{
         handler,
         lfs_structs::{
@@ -205,15 +201,21 @@ fn lfs_token_from_headers(headers: &HeaderMap) -> Option<String> {
     decoded.split(':').nth(1).map(str::to_owned)
 }
 
-/// Resolves the authenticated username from the request credentials, or `None`
-/// when no valid token is presented.
+/// Resolves the authenticated username from the request credentials using the
+/// unique-owner, no-subscriber PAT query (`authenticate_traces_access_token`,
+/// BRH-20), or `None` when no valid unique-owner token is presented.
 async fn lfs_authenticated_user(
     state: &MonoApiServiceState,
     headers: &HeaderMap,
 ) -> Option<String> {
     let token = lfs_token_from_headers(headers)?;
-    match login_user_from_mono_access_token(&state.storage.user_storage(), &token).await {
-        Ok(Some(user)) => Some(user.username),
+    match state
+        .storage
+        .user_storage()
+        .authenticate_traces_access_token(&token)
+        .await
+    {
+        Ok(Some(auth)) => Some(auth.username().to_owned()),
         _ => None,
     }
 }
@@ -282,20 +284,20 @@ async fn enforce_lfs_access(
     headers: &HeaderMap,
     access: LfsAccess,
     repo_path: &str,
-) -> Result<(), Box<Response<Body>>> {
+) -> Result<Option<String>, Box<Response<Body>>> {
     let config = state.storage.config();
     if config.monorepo.push_policy == PushPolicy::Trunk {
-        return enforce_trunk_lfs_access(&config.git, headers, access, repo_path);
+        return enforce_trunk_lfs_access(&config.git, headers, access, repo_path).map(|()| None);
     }
     let anonymous_access = config.git.anonymous_access;
     // Only resolve the (DB-backed) token when it can actually affect the outcome.
-    let authenticated = if access == LfsAccess::Read && anonymous_access {
-        false
+    let user = if access == LfsAccess::Read && anonymous_access {
+        None
     } else {
-        lfs_authenticated_user(state, headers).await.is_some()
+        lfs_authenticated_user(state, headers).await
     };
-    if lfs_access_allowed(access, anonymous_access, authenticated) {
-        Ok(())
+    if lfs_access_allowed(access, anonymous_access, user.is_some()) {
+        Ok(user)
     } else {
         Err(Box::new(lfs_auth_challenge()))
     }
@@ -506,9 +508,10 @@ pub async fn lfs_process_batch(
         LfsAccess::Read
     };
     let repo = lfs_repo_path(repo);
-    if let Err(resp) = enforce_lfs_access(&state, &headers, access, &repo).await {
-        return Ok(*resp);
-    }
+    let _authenticated_user = match enforce_lfs_access(&state, &headers, access, &repo).await {
+        Ok(user) => user,
+        Err(resp) => return Ok(*resp),
+    };
     let result =
         handler::lfs_process_batch(&state.storage.lfs_service, json, &state.listen_addr).await;
 
@@ -1165,6 +1168,451 @@ mod tests {
                 .iter()
                 .any(|p| p == "/api/v1/lfs/libra/media/v1/capabilities"),
             "feature-on OpenAPI must list Media: {paths:?}"
+        );
+    }
+
+    async fn review_lfs_state(anonymous_access: bool) -> (tempfile::TempDir, MonoApiServiceState) {
+        use std::sync::Arc;
+
+        use crate::{
+            api::oauth::api_store::BrowserSessionStore,
+            ceres::api_service::cache::GitObjectCache,
+            config::{Config, PushPolicy},
+            contract::policy::entitystore::SharedEntityStore,
+            jupiter::{
+                service::{lfs_service::LfsService, storage_event_emitter::StorageEventEmitter},
+                storage::object_storage::mock_object_storage,
+                tests::test_storage_with_config,
+            },
+        };
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let mut config = Config::mock();
+        config.monorepo.push_policy = PushPolicy::Review;
+        config.git.anonymous_access = anonymous_access;
+        let mut storage = test_storage_with_config(temp.path(), config).await;
+        storage.lfs_service = LfsService {
+            lfs_storage: storage.lfs_db_storage(),
+            obj_storage: mock_object_storage(),
+            storage_event_emitter: StorageEventEmitter::disabled(),
+        };
+        let state = MonoApiServiceState {
+            session_store: BrowserSessionStore::Anonymous,
+            git_object_cache: Arc::new(GitObjectCache {
+                connection: ::redis::aio::ConnectionManager::new_lazy_with_config(
+                    ::redis::Client::open("redis://127.0.0.1:6379").expect("open redis client"),
+                    ::redis::aio::ConnectionManagerConfig::new(),
+                )
+                .expect("lazy connection manager"),
+                prefix: "brh20-lfs-test".to_owned(),
+            }),
+            listen_addr: "http://127.0.0.1:8000".to_owned(),
+            entity_store: Arc::new(SharedEntityStore::new()),
+            storage,
+        };
+        (temp, state)
+    }
+
+    async fn insert_pat(state: &MonoApiServiceState, id: i64, username: &str, token: &str) {
+        use sea_orm::{ActiveModelTrait, Set};
+
+        use crate::{callisto::access_token, jupiter::storage::base_storage::StorageConnector};
+
+        let user_storage = state.storage.user_storage();
+        access_token::ActiveModel {
+            id: Set(id),
+            username: Set(username.to_owned()),
+            token: Set(token.to_owned()),
+            created_at: Set(chrono::Utc::now().naive_utc()),
+        }
+        .insert(user_storage.get_connection())
+        .await
+        .expect("insert access token");
+    }
+
+    fn basic_headers(user: &str, secret: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        let encoded = base64::engine::general_purpose::STANDARD.encode(format!("{user}:{secret}"));
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Basic {encoded}")).unwrap(),
+        );
+        headers
+    }
+
+    fn lfs_app(state: MonoApiServiceState) -> axum::Router {
+        let lfs: axum::Router = lfs_routes().with_state(state).into();
+        axum::Router::new().nest("/info/lfs", lfs)
+    }
+
+    fn batch_request(
+        operation: &str,
+        oid: &str,
+        size: i64,
+        auth_header: Option<&HeaderValue>,
+    ) -> Request<Body> {
+        let payload = serde_json::json!({
+            "operation": operation,
+            "transfers": ["basic"],
+            "objects": [{ "oid": oid, "size": size }],
+        })
+        .to_string();
+        let mut builder = Request::post("/info/lfs/objects/batch")
+            .header(axum::http::header::CONTENT_TYPE, LFS_CONTENT_TYPE);
+        if let Some(auth) = auth_header {
+            builder = builder.header(AUTHORIZATION, auth.clone());
+        }
+        builder.body(Body::from(payload)).unwrap()
+    }
+
+    #[tokio::test]
+    async fn lfs_basic_pat_resolves_owner() {
+        use tower::ServiceExt;
+
+        let (_temp, state) = review_lfs_state(true).await;
+        let pat = "brh20-basic-pat-owner";
+        insert_pat(&state, 101, "alice", pat).await;
+        let headers = basic_headers("git", pat);
+
+        let owner = enforce_lfs_access(&state, &headers, LfsAccess::Write, "/project")
+            .await
+            .expect("valid Basic PAT should authorize upload batch");
+        assert_eq!(owner.as_deref(), Some("alice"));
+
+        let resp = lfs_app(state)
+            .oneshot(batch_request(
+                "upload",
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                16,
+                headers.get(AUTHORIZATION),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn lfs_bearer_pat_resolves_owner() {
+        use tower::ServiceExt;
+
+        let (_temp, state) = review_lfs_state(true).await;
+        let pat = "brh20-bearer-pat-owner";
+        insert_pat(&state, 102, "bob", pat).await;
+        let headers = bearer_headers(pat);
+
+        let owner = enforce_lfs_access(&state, &headers, LfsAccess::Write, "/project")
+            .await
+            .expect("valid Bearer PAT should authorize upload batch");
+        assert_eq!(owner.as_deref(), Some("bob"));
+
+        let resp = lfs_app(state)
+            .oneshot(batch_request(
+                "upload",
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                32,
+                headers.get(AUTHORIZATION),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn lfs_upload_batch_duplicate_pat_is_401() {
+        use tower::ServiceExt;
+
+        let (_temp, state) = review_lfs_state(true).await;
+        let dup_pat = "brh20-duplicate-upload-pat";
+        let good_pat = "brh20-unique-upload-pat";
+        insert_pat(&state, 201, "alice", dup_pat).await;
+        insert_pat(&state, 202, "bob", dup_pat).await;
+        insert_pat(&state, 203, "carol", good_pat).await;
+
+        let basic_dup = basic_headers("git", dup_pat);
+        let bearer_dup = bearer_headers(dup_pat);
+        let bearer_good = bearer_headers(good_pat);
+        let oid = "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc";
+
+        let app = lfs_app(state.clone());
+        let resp_basic = app
+            .clone()
+            .oneshot(batch_request(
+                "upload",
+                oid,
+                64,
+                basic_dup.get(AUTHORIZATION),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp_basic.status(), StatusCode::UNAUTHORIZED);
+        assert!(resp_basic.headers().contains_key(WWW_AUTHENTICATE));
+
+        let resp_bearer = app
+            .clone()
+            .oneshot(batch_request(
+                "upload",
+                oid,
+                64,
+                bearer_dup.get(AUTHORIZATION),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp_bearer.status(), StatusCode::UNAUTHORIZED);
+        assert!(resp_bearer.headers().contains_key(WWW_AUTHENTICATE));
+
+        // Positive control: unique-owner PAT on the same router succeeds.
+        let resp_good = app
+            .oneshot(batch_request(
+                "upload",
+                oid,
+                64,
+                bearer_good.get(AUTHORIZATION),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp_good.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn lfs_download_batch_duplicate_pat_is_401() {
+        use tower::ServiceExt;
+
+        let (_temp, state) = review_lfs_state(false).await;
+        let dup_pat = "brh20-duplicate-download-pat";
+        let good_pat = "brh20-unique-download-pat";
+        insert_pat(&state, 301, "alice", dup_pat).await;
+        insert_pat(&state, 302, "bob", dup_pat).await;
+        insert_pat(&state, 303, "carol", good_pat).await;
+
+        let basic_dup = basic_headers("git", dup_pat);
+        let bearer_dup = bearer_headers(dup_pat);
+        let bearer_good = bearer_headers(good_pat);
+        let oid = "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
+
+        let app = lfs_app(state.clone());
+        let resp_basic = app
+            .clone()
+            .oneshot(batch_request(
+                "download",
+                oid,
+                64,
+                basic_dup.get(AUTHORIZATION),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp_basic.status(), StatusCode::UNAUTHORIZED);
+
+        let resp_bearer = app
+            .clone()
+            .oneshot(batch_request(
+                "download",
+                oid,
+                64,
+                bearer_dup.get(AUTHORIZATION),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp_bearer.status(), StatusCode::UNAUTHORIZED);
+
+        // Read locks under anonymous_access=false also reject duplicate PAT.
+        let resp_list_locks = app
+            .clone()
+            .oneshot(
+                Request::get("/info/lfs/locks")
+                    .header(
+                        AUTHORIZATION,
+                        bearer_dup.get(AUTHORIZATION).unwrap().clone(),
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_list_locks.status(), StatusCode::UNAUTHORIZED);
+
+        // Positive control: unique-owner PAT passes download batch auth gate.
+        let resp_good = app
+            .oneshot(batch_request(
+                "download",
+                oid,
+                64,
+                bearer_good.get(AUTHORIZATION),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp_good.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn lfs_lock_duplicate_pat_is_401() {
+        use tower::ServiceExt;
+
+        let (_temp, state) = review_lfs_state(true).await;
+        let dup_pat = "brh20-duplicate-lock-pat";
+        let good_pat = "brh20-unique-lock-pat";
+        insert_pat(&state, 401, "alice", dup_pat).await;
+        insert_pat(&state, 402, "bob", dup_pat).await;
+        insert_pat(&state, 403, "carol", good_pat).await;
+
+        let basic_dup = basic_headers("git", dup_pat);
+        let bearer_dup = bearer_headers(dup_pat);
+        let bearer_good = bearer_headers(good_pat);
+        let app = lfs_app(state);
+
+        let lock_body = serde_json::json!({
+            "path": "assets/model.bin",
+            "ref": { "name": "refs/heads/main" },
+        })
+        .to_string();
+        let resp_create_basic = app
+            .clone()
+            .oneshot(
+                Request::post("/info/lfs/locks")
+                    .header(axum::http::header::CONTENT_TYPE, LFS_CONTENT_TYPE)
+                    .header(AUTHORIZATION, basic_dup.get(AUTHORIZATION).unwrap().clone())
+                    .body(Body::from(lock_body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_create_basic.status(), StatusCode::UNAUTHORIZED);
+
+        let resp_create_bearer = app
+            .clone()
+            .oneshot(
+                Request::post("/info/lfs/locks")
+                    .header(axum::http::header::CONTENT_TYPE, LFS_CONTENT_TYPE)
+                    .header(
+                        AUTHORIZATION,
+                        bearer_dup.get(AUTHORIZATION).unwrap().clone(),
+                    )
+                    .body(Body::from(lock_body.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_create_bearer.status(), StatusCode::UNAUTHORIZED);
+
+        let unlock_body = serde_json::json!({
+            "force": true,
+            "ref": { "name": "refs/heads/main" },
+        })
+        .to_string();
+        let resp_unlock = app
+            .clone()
+            .oneshot(
+                Request::post("/info/lfs/locks/lock-1/unlock")
+                    .header(axum::http::header::CONTENT_TYPE, LFS_CONTENT_TYPE)
+                    .header(
+                        AUTHORIZATION,
+                        bearer_dup.get(AUTHORIZATION).unwrap().clone(),
+                    )
+                    .body(Body::from(unlock_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_unlock.status(), StatusCode::UNAUTHORIZED);
+
+        // Positive control: unique-owner PAT creates lock successfully.
+        let resp_good = app
+            .oneshot(
+                Request::post("/info/lfs/locks")
+                    .header(axum::http::header::CONTENT_TYPE, LFS_CONTENT_TYPE)
+                    .header(
+                        AUTHORIZATION,
+                        bearer_good.get(AUTHORIZATION).unwrap().clone(),
+                    )
+                    .body(Body::from(lock_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_good.status(), StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn lfs_pat_not_logged() {
+        use std::{
+            io::Write,
+            sync::{Arc, Mutex},
+        };
+
+        use tower::ServiceExt;
+        use tracing::instrument::WithSubscriber;
+
+        #[derive(Clone)]
+        struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for CapturedLogs {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (_temp, state) = review_lfs_state(true).await;
+        let secret = "brh20-super-secret-lfs-pat-do-not-log";
+        insert_pat(&state, 501, "alice", secret).await;
+
+        let capture = CapturedLogs(Arc::new(Mutex::new(Vec::new())));
+        let writer = capture.clone();
+        let subscriber = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .without_time()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+
+        let basic = basic_headers("git", secret);
+        let bearer = bearer_headers(secret);
+        let app = lfs_app(state);
+
+        let (resp_basic, resp_bearer) = async {
+            tracing::debug!("brh20_lfs_pat_capture_start");
+            let resp_basic = app
+                .clone()
+                .oneshot(batch_request(
+                    "upload",
+                    "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+                    128,
+                    basic.get(AUTHORIZATION),
+                ))
+                .await
+                .unwrap();
+            let resp_bearer = app
+                .oneshot(batch_request(
+                    "upload",
+                    "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+                    128,
+                    bearer.get(AUTHORIZATION),
+                ))
+                .await
+                .unwrap();
+            tracing::debug!("brh20_lfs_pat_capture_end");
+            (resp_basic, resp_bearer)
+        }
+        .with_subscriber(subscriber)
+        .await;
+
+        assert_eq!(resp_basic.status(), StatusCode::OK);
+        assert_eq!(resp_bearer.status(), StatusCode::OK);
+
+        let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("brh20_lfs_pat_capture_start")
+                && logs.contains("brh20_lfs_pat_capture_end"),
+            "expected debug subscriber to capture logs, got: {logs}"
+        );
+        assert!(
+            !logs.contains(secret),
+            "debug logs must never contain plaintext PAT: {logs}"
         );
     }
 }
