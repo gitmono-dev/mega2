@@ -166,6 +166,7 @@ mod m20261111_000100_trace_legacy_fence_schema;
 mod m20261124_000100_add_cl_ci_check_columns;
 mod m20261129_000100_vault_create_once;
 mod m20261129_000200_github_sync_outbox;
+mod m20261129_000300_github_sync_outbox_fifo_lease;
 pub(crate) mod qualified_native_runtime_upgrade;
 mod runner;
 pub mod traces_maintenance;
@@ -371,6 +372,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261124_000100_add_cl_ci_check_columns::Migration),
             Box::new(m20261129_000100_vault_create_once::Migration),
             Box::new(m20261129_000200_github_sync_outbox::Migration),
+            Box::new(m20261129_000300_github_sync_outbox_fifo_lease::Migration),
         ]
     }
 }
@@ -1379,6 +1381,7 @@ mod tests {
             "m20261124_000100_add_cl_ci_check_columns",
             "m20261129_000100_vault_create_once",
             "m20261129_000200_github_sync_outbox",
+            "m20261129_000300_github_sync_outbox_fifo_lease",
         ]
         .map(str::to_owned);
         assert_eq!(
@@ -1910,12 +1913,11 @@ mod tests {
 
         let all = Migrator::migrations();
         let target_name = "m20261129_000200_github_sync_outbox";
-        assert_eq!(
-            all.last().map(|m| m.name()),
-            Some(target_name),
-            "github_sync_outbox migration must be registered at tail"
-        );
-        let prior_count = (all.len() - 1) as u32;
+        let target_idx = all
+            .iter()
+            .position(|m| m.name() == target_name)
+            .expect("github_sync_outbox migration must be registered");
+        let prior_count = target_idx as u32;
         Migrator::up(&db, Some(prior_count))
             .await
             .expect("apply migrations prior to github_sync_outbox");
@@ -2094,5 +2096,229 @@ mod tests {
             schema_first
         );
         assert_eq!(snapshot_push_queue_rows(&db).await, pre_rows);
+    }
+
+    async fn seed_base_outbox_row(
+        db: &sea_orm::DatabaseConnection,
+        queue_id: i64,
+        binding_id: &str,
+        payload: &[u8],
+    ) -> i64 {
+        let row = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "INSERT INTO github_sync_outbox (queue_id, binding_id, payload)
+                 VALUES ($1, $2, $3) RETURNING row_id",
+                [queue_id.into(), binding_id.into(), payload.to_vec().into()],
+            ))
+            .await
+            .expect("seed base outbox row")
+            .expect("returning row_id");
+        row.try_get::<i64>("", "row_id").expect("row_id")
+    }
+
+    async fn snapshot_outbox_base_rows(
+        db: &sea_orm::DatabaseConnection,
+    ) -> Vec<(i64, i64, String, Vec<u8>)> {
+        let rows = db
+            .query_all_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT row_id, queue_id, binding_id, payload
+                 FROM github_sync_outbox
+                 ORDER BY row_id",
+            ))
+            .await
+            .expect("query outbox snapshot");
+        rows.into_iter()
+            .map(|r| {
+                (
+                    r.try_get::<i64>("", "row_id").unwrap(),
+                    r.try_get::<i64>("", "queue_id").unwrap(),
+                    r.try_get::<String>("", "binding_id").unwrap(),
+                    r.try_get::<Vec<u8>>("", "payload").unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn github_sync_outbox_fifo_lease_upgrades() {
+        use crate::jupiter::tests::test_blank_db_connection;
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_blank_db_connection(temp.path()).await;
+
+        let all = Migrator::migrations();
+        let target_name = "m20261129_000300_github_sync_outbox_fifo_lease";
+        assert_eq!(
+            all.last().map(|m| m.name()),
+            Some(target_name),
+            "fifo_lease migration must be appended at tail"
+        );
+        let prior_count = (all.len() - 1) as u32;
+        Migrator::up(&db, Some(prior_count))
+            .await
+            .expect("apply migrations prior to fifo_lease");
+
+        // Seed two bindings' outbox rows before upgrading.
+        let r1 = seed_base_outbox_row(&db, 10, "bind-a", b"payload-a-1").await;
+        let r2 = seed_base_outbox_row(&db, 11, "bind-b", b"payload-b-1").await;
+        assert!(r2 > r1);
+        let pre_rows = snapshot_outbox_base_rows(&db).await;
+
+        apply_migrations(&db, false)
+            .await
+            .expect("apply fifo_lease migration");
+
+        // Existing rows preserved verbatim with NULL lease_owner / lease_expires_at.
+        assert_eq!(snapshot_outbox_base_rows(&db).await, pre_rows);
+        let non_null_leases = db
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT count(*) AS cnt
+                 FROM github_sync_outbox
+                 WHERE lease_owner IS NOT NULL OR lease_expires_at IS NOT NULL",
+            ))
+            .await
+            .expect("query lease defaults")
+            .expect("cnt row")
+            .try_get::<i64>("", "cnt")
+            .unwrap();
+        assert_eq!(non_null_leases, 0);
+
+        // Verify FIFO index on (binding_id, row_id) and nullable columns exist.
+        let schema = snapshot_table_schema(&db, "github_sync_outbox").await;
+        assert!(
+            schema
+                .iter()
+                .any(|(c, _, n)| c == "lease_owner" && n == "YES")
+        );
+        assert!(
+            schema
+                .iter()
+                .any(|(c, _, n)| c == "lease_expires_at" && n == "YES")
+        );
+        assert!(
+            scalar_bool(
+                &db,
+                "SELECT EXISTS (
+                    SELECT 1
+                    FROM pg_indexes
+                    WHERE schemaname = current_schema()
+                      AND tablename = 'github_sync_outbox'
+                      AND indexname = 'idx_github_sync_outbox_binding_fifo'
+                      AND indexdef LIKE '%(binding_id, row_id)%'
+                ) AS v"
+            )
+            .await,
+            "FIFO index on (binding_id, row_id) must exist"
+        );
+    }
+
+    #[tokio::test]
+    async fn github_sync_outbox_fifo_lease_failure_retry() {
+        use crate::jupiter::tests::test_blank_db_connection;
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_blank_db_connection(temp.path()).await;
+
+        let all = Migrator::migrations();
+        let target_idx = all
+            .iter()
+            .position(|m| m.name() == "m20261129_000300_github_sync_outbox_fifo_lease")
+            .expect("fifo_lease registered");
+        Migrator::up(&db, Some(target_idx as u32))
+            .await
+            .expect("apply prior migrations");
+
+        let _ = seed_base_outbox_row(&db, 20, "bind-retry", b"payload-retry").await;
+        let pre_rows = snapshot_outbox_base_rows(&db).await;
+        let pre_schema = snapshot_table_schema(&db, "github_sync_outbox").await;
+
+        // Inject same-name catalog collision occupying the FIFO index name.
+        db.execute_unprepared("CREATE TABLE idx_github_sync_outbox_binding_fifo (id INT)")
+            .await
+            .expect("inject colliding table");
+        assert!(
+            apply_migrations(&db, false).await.is_err(),
+            "colliding catalog object must fail fifo_lease migration"
+        );
+        assert_eq!(
+            snapshot_table_schema(&db, "github_sync_outbox").await,
+            pre_schema,
+            "failed migration must not leave partial lease columns"
+        );
+        assert_eq!(
+            snapshot_outbox_base_rows(&db).await,
+            pre_rows,
+            "failed migration must preserve existing outbox rows"
+        );
+
+        // Remove collision and retry forward-only upgrade.
+        db.execute_unprepared("DROP TABLE idx_github_sync_outbox_binding_fifo")
+            .await
+            .expect("drop colliding table");
+        apply_migrations(&db, false)
+            .await
+            .expect("retry after clearing collision succeeds");
+        assert_eq!(snapshot_outbox_base_rows(&db).await, pre_rows);
+        assert!(
+            scalar_bool(
+                &db,
+                "SELECT EXISTS (
+                    SELECT 1
+                    FROM pg_indexes
+                    WHERE schemaname = current_schema()
+                      AND tablename = 'github_sync_outbox'
+                      AND indexname = 'idx_github_sync_outbox_binding_fifo'
+                ) AS v"
+            )
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn github_sync_outbox_fifo_lease_replays() {
+        use crate::jupiter::tests::test_blank_db_connection;
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_blank_db_connection(temp.path()).await;
+
+        let all = Migrator::migrations();
+        let target_idx = all
+            .iter()
+            .position(|m| m.name() == "m20261129_000300_github_sync_outbox_fifo_lease")
+            .expect("fifo_lease registered");
+        Migrator::up(&db, Some(target_idx as u32))
+            .await
+            .expect("apply prior migrations");
+
+        let _ = seed_base_outbox_row(&db, 30, "bind-replay", b"payload-replay").await;
+        let pre_rows = snapshot_outbox_base_rows(&db).await;
+
+        apply_migrations(&db, false)
+            .await
+            .expect("first apply_migrations");
+        let schema_first = snapshot_table_schema(&db, "github_sync_outbox").await;
+        assert_eq!(snapshot_outbox_base_rows(&db).await, pre_rows);
+
+        apply_migrations(&db, false)
+            .await
+            .expect("second apply_migrations");
+        assert_eq!(
+            snapshot_table_schema(&db, "github_sync_outbox").await,
+            schema_first
+        );
+        assert_eq!(snapshot_outbox_base_rows(&db).await, pre_rows);
+
+        super::m20261129_000300_github_sync_outbox_fifo_lease::Migration
+            .up(&SchemaManager::new(&db))
+            .await
+            .expect("direct up replay");
+        assert_eq!(
+            snapshot_table_schema(&db, "github_sync_outbox").await,
+            schema_first
+        );
+        assert_eq!(snapshot_outbox_base_rows(&db).await, pre_rows);
     }
 }

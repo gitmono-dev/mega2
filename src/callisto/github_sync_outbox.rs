@@ -27,6 +27,9 @@ pub struct Model {
     pub payload: Vec<u8>,
     pub completed_at: Option<DateTimeWithTimeZone>,
     pub created_at: DateTimeWithTimeZone,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub lease_owner: Option<String>,
+    pub lease_expires_at: Option<DateTimeWithTimeZone>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]
@@ -416,6 +419,8 @@ mod tests {
             payload,
             completed_at: None,
             created_at: Utc::now().into(),
+            lease_owner: None,
+            lease_expires_at: None,
         };
 
         // Simulate restart/reload with mutated binding path, remote, and ssh_host.

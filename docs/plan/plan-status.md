@@ -1,3 +1,5 @@
+**2026-11-29 `plan-20260920.md` `OX-179`（outbox FIFO 索引与消费租约追加迁移）本地验收完成：** `in-progress / locally-accepted`（G-12）。新增 `m20261129_000300_github_sync_outbox_fifo_lease` 追加 `(binding_id, row_id)` FIFO 索引与 nullable `lease_owner`/`lease_expires_at`；3 项 VER + 4 项回归与 `fmt --check` 全绿。下一卡：`OX-34`。
+
 **2026-11-29 `plan-20260920.md` `OX-11`（绑定路径 outbox 持久化）本地验收完成：** `in-progress / locally-accepted`（G-12）。新增 `src/jupiter/storage/github_sync_outbox.rs` 实现 `GithubSyncOutboxStorage::insert_in_txn`（调用者事务插入、全 payload 相等幂等去重、任一字段不等返回 `IdentityConflict` 并保留既存行）；2 项 VER 与 `fmt`/`clippy` 全绿。下一卡：`OX-179`。
 
 **2026-11-29 `plan-20260920.md` `OX-229`（outbox OID hash-kind 与零边界校验）本地验收完成：** `in-progress / locally-accepted`（G-12）。在 `src/callisto/github_sync_outbox.rs` 新增 `OutboxRowCandidate::validate` 与 `ValidatedOutboxRow`；`row_hash_kind_and_zero_boundary` 与全套 `github_sync_outbox`（4/4）通过，`fmt --check` 通过。下一卡：`OX-11`。

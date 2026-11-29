@@ -83,6 +83,8 @@ fn model_from_query_result(
     let payload: Vec<u8> = row.try_get("", "payload")?;
     let completed_at: Option<DateTime<FixedOffset>> = row.try_get("", "completed_at")?;
     let created_at: DateTime<FixedOffset> = row.try_get("", "created_at")?;
+    let lease_owner: Option<String> = row.try_get("", "lease_owner")?;
+    let lease_expires_at: Option<DateTime<FixedOffset>> = row.try_get("", "lease_expires_at")?;
     Ok(github_sync_outbox::Model {
         row_id,
         queue_id,
@@ -90,6 +92,8 @@ fn model_from_query_result(
         payload,
         completed_at,
         created_at,
+        lease_owner,
+        lease_expires_at,
     })
 }
 
@@ -122,7 +126,7 @@ impl GithubSyncOutboxStorage {
                 "INSERT INTO github_sync_outbox (queue_id, binding_id, payload)
                  VALUES ($1, $2, $3)
                  ON CONFLICT (queue_id, binding_id) DO NOTHING
-                 RETURNING row_id, queue_id, binding_id, payload, completed_at, created_at",
+                 RETURNING row_id, queue_id, binding_id, payload, completed_at, created_at, lease_owner, lease_expires_at",
                 [
                     Value::from(queue_id),
                     Value::from(binding_id.clone()),
@@ -139,7 +143,7 @@ impl GithubSyncOutboxStorage {
         let existing_qr = conn
             .query_one_raw(Statement::from_sql_and_values(
                 DbBackend::Postgres,
-                "SELECT row_id, queue_id, binding_id, payload, completed_at, created_at
+                "SELECT row_id, queue_id, binding_id, payload, completed_at, created_at, lease_owner, lease_expires_at
                  FROM github_sync_outbox
                  WHERE queue_id = $1 AND binding_id = $2",
                 [Value::from(queue_id), Value::from(binding_id.clone())],

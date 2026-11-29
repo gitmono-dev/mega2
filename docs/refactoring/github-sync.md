@@ -389,6 +389,10 @@ boundaries before producing a `ValidatedOutboxRow` for SQL insert
 via `GithubSyncOutboxStorage::insert_in_txn` (`src/jupiter/storage/github_sync_outbox.rs`),
 which deduplicates only on full frozen payload equality and returns
 `OutboxStorageError::IdentityConflict` on any field mismatch.
+Additive migration `m20261129_000300_github_sync_outbox_fifo_lease`
+(`OX-179`) appends nullable `lease_owner TEXT`, nullable
+`lease_expires_at TIMESTAMPTZ`, and FIFO index
+`idx_github_sync_outbox_binding_fifo ON github_sync_outbox (binding_id, row_id)`.
 
 ### Q2 — pack closure and `have=[last_pushed]`
 
