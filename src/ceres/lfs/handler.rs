@@ -12,9 +12,9 @@ use crate::{
     ceres::lfs::{
         digest::{LfsDigest, LfsDigestAlgorithm},
         lfs_structs::{
-            BatchRequest, BatchResponse, Lock, LockList, LockListQuery, LockRequest, MetaObject,
-            ObjectError, Operation, RequestObject, ResCondition, ResponseObject, TransferMode,
-            UnlockRequest, VerifiableLockList, VerifiableLockRequest,
+            Action, BatchRequest, BatchResponse, Lock, LockList, LockListQuery, LockRequest,
+            MetaObject, ObjectError, Operation, RequestObject, ResCondition, ResponseObject,
+            TransferMode, UnlockRequest, VerifiableLockList, VerifiableLockRequest,
         },
     },
     common::errors::{GitLFSError, MegaError},
@@ -200,6 +200,22 @@ pub async fn lfs_delete_lock(
     }
 }
 
+/// Upload target returned by [`lfs_upload_url`], distinguishing presigned
+/// direct-to-storage URLs (`is_fallback = false`) from mega2 fallback URLs
+/// (`is_fallback = true`, `{host}/info/lfs/objects/{oid}`).
+pub(crate) struct LfsUploadTarget {
+    pub url: String,
+    pub is_fallback: bool,
+}
+
+/// Output of [`lfs_process_batch`], pairing the Git LFS batch response with the
+/// indices of objects that received a review-mode mega2 fallback upload action
+/// so the router can issue upload grants in a single Redis pipeline (BRH-23).
+pub struct BatchProcessResult {
+    pub response: BatchResponse,
+    pub fallback_upload_indices: Vec<usize>,
+}
+
 ///
 ///
 /// Reference:
@@ -208,13 +224,15 @@ pub async fn lfs_process_batch(
     service: &LfsService,
     request: BatchRequest,
     listen_addr: &str,
-) -> Result<BatchResponse, GitLFSError> {
+    is_review: bool,
+) -> Result<BatchProcessResult, GitLFSError> {
     let algorithm = request
         .prepare_digest_domain()
         .map_err(|e| GitLFSError::GeneralError(e.to_string()))?;
     let objects = request.objects;
 
     let mut response_objects = Vec::new();
+    let mut fallback_upload_indices = Vec::new();
     let file_storage = service.obj_storage.clone();
     let db_storage = service.lfs_storage.clone();
     for mut object in objects {
@@ -281,8 +299,8 @@ pub async fn lfs_process_batch(
                 continue;
             }
         };
-        let upload_url = match lfs_upload_url(&file_storage, &meta.oid, listen_addr).await {
-            Ok(url) => url,
+        let upload_target = match lfs_upload_url(&file_storage, &meta.oid, listen_addr).await {
+            Ok(target) => target,
             Err(e) => {
                 tracing::error!("Failed to generate upload URL for {}: {}", meta.oid, e);
                 response_objects.push(ResponseObject::failed_with_err(
@@ -296,7 +314,7 @@ pub async fn lfs_process_batch(
             }
         };
 
-        response_objects.push(ResponseObject::new(
+        let response_object = ResponseObject::new(
             &meta,
             ResCondition {
                 file_exist,
@@ -304,14 +322,28 @@ pub async fn lfs_process_batch(
                 use_tus: false,
             },
             &download_url,
-            &upload_url,
-        ));
+            &upload_target.url,
+        );
+        if is_review
+            && request.operation == Operation::Upload
+            && upload_target.is_fallback
+            && response_object
+                .actions
+                .as_ref()
+                .is_some_and(|actions| actions.contains_key(&Action::Upload))
+        {
+            fallback_upload_indices.push(response_objects.len());
+        }
+        response_objects.push(response_object);
     }
 
-    Ok(BatchResponse {
-        transfer: TransferMode::BASIC,
-        objects: response_objects,
-        hash_algo: algorithm.as_str().to_string(),
+    Ok(BatchProcessResult {
+        response: BatchResponse {
+            transfer: TransferMode::BASIC,
+            objects: response_objects,
+            hash_algo: algorithm.as_str().to_string(),
+        },
+        fallback_upload_indices,
     })
 }
 
@@ -669,7 +701,7 @@ async fn lfs_upload_url(
     storage: &MegaObjectStorageWrapper,
     oid: &str,
     hostname: &str,
-) -> Result<String, MegaError> {
+) -> Result<LfsUploadTarget, MegaError> {
     let key = lfs_object_key(oid);
 
     if let Some(url) = storage
@@ -677,10 +709,16 @@ async fn lfs_upload_url(
         .signed_url(&key, Method::PUT, Duration::from_secs(3600))
         .await?
     {
-        return Ok(url);
+        return Ok(LfsUploadTarget {
+            url,
+            is_fallback: false,
+        });
     }
 
-    Ok(format!("{}/info/lfs/objects/{}", hostname, oid))
+    Ok(LfsUploadTarget {
+        url: format!("{}/info/lfs/objects/{}", hostname, oid),
+        is_fallback: true,
+    })
 }
 
 async fn delete_lock(
@@ -1068,9 +1106,10 @@ mod tests {
             hash_algo: "sha256".to_owned(),
         };
 
-        let negative = lfs_process_batch(&service, batch(-1), "127.0.0.1:0")
+        let negative = lfs_process_batch(&service, batch(-1), "127.0.0.1:0", false)
             .await
-            .expect("negative size should be an object error");
+            .expect("negative size should be an object error")
+            .response;
         assert_eq!(negative.objects[0].error.as_ref().unwrap().code, 422);
         assert!(
             service
@@ -1082,23 +1121,26 @@ mod tests {
         );
 
         let size = content.len() as i64;
-        let initial = lfs_process_batch(&service, batch(size), "127.0.0.1:0")
+        let initial = lfs_process_batch(&service, batch(size), "127.0.0.1:0", false)
             .await
-            .expect("valid size should provide upload action");
+            .expect("valid size should provide upload action")
+            .response;
         assert_eq!(
             initial.objects[0].actions.as_ref().unwrap()[&Action::Upload].header["Content-Length"],
             size.to_string()
         );
 
-        let mismatch = lfs_process_batch(&service, batch(size + 1), "127.0.0.1:0")
+        let mismatch = lfs_process_batch(&service, batch(size + 1), "127.0.0.1:0", false)
             .await
-            .expect("mismatched size should be an object error");
+            .expect("mismatched size should be an object error")
+            .response;
         assert_eq!(mismatch.objects[0].error.as_ref().unwrap().code, 422);
         assert!(mismatch.objects[0].actions.is_none());
 
-        let retry = lfs_process_batch(&service, batch(size), "127.0.0.1:0")
+        let retry = lfs_process_batch(&service, batch(size), "127.0.0.1:0", false)
             .await
-            .expect("same-size retry should provide upload action");
+            .expect("same-size retry should provide upload action")
+            .response;
         assert_eq!(
             retry.objects[0].actions.as_ref().unwrap()[&Action::Upload].header["Content-Length"],
             size.to_string()
@@ -1159,6 +1201,7 @@ mod tests {
                 hash_algo: "blake3".to_string(),
             },
             "127.0.0.1:0",
+            false,
         )
         .await
         {
@@ -1183,6 +1226,7 @@ mod tests {
                 hash_algo: "sha256".to_string(),
             },
             "127.0.0.1:0",
+            false,
         )
         .await
         {
@@ -1219,9 +1263,11 @@ mod tests {
                 hash_algo: String::new(),
             },
             "127.0.0.1:0",
+            false,
         )
         .await
-        .expect("standard sha256 batch");
+        .expect("standard sha256 batch")
+        .response;
         assert_eq!(response.hash_algo, "sha256");
         assert_eq!(response.objects.len(), 1);
         assert_eq!(response.objects[0].oid, oid);
@@ -1732,9 +1778,11 @@ mod tests {
                 hash_algo: "sha256".to_owned(),
             },
             "127.0.0.1:0",
+            false,
         )
         .await
-        .expect("batch response");
+        .expect("batch response")
+        .response;
         assert!(
             !response.objects.is_empty(),
             "batch must register the object"

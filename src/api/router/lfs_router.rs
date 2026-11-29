@@ -41,6 +41,8 @@
 //!
 //! Ensure proper authentication and authorization mechanisms are implemented
 //! when using these handlers in a web application to prevent unauthorized access.
+use std::fmt;
+
 use axum::{
     Extension, Json,
     body::Body,
@@ -52,7 +54,11 @@ use axum::{
     response::Response,
 };
 use base64::Engine;
+use chrono::{Duration as ChronoDuration, Utc};
 use futures::TryStreamExt;
+use rand::RngExt;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{
@@ -60,9 +66,9 @@ use crate::{
     ceres::lfs::{
         handler,
         lfs_structs::{
-            BatchRequest, BatchResponse, LockList, LockListQuery, LockRequest, LockResponse,
-            Operation, RequestObject, UnlockRequest, UnlockResponse, VerifiableLockList,
-            VerifiableLockRequest,
+            Action, BatchRequest, BatchResponse, LockList, LockListQuery, LockRequest,
+            LockResponse, Operation, RequestObject, UnlockRequest, UnlockResponse,
+            VerifiableLockList, VerifiableLockRequest,
         },
     },
     common::errors::GitLFSError,
@@ -72,6 +78,118 @@ use crate::{
 
 const LFS_CONTENT_TYPE: &str = "application/vnd.git-lfs+json";
 const LFS_STREAM_CONTENT_TYPE: &str = "application/octet-stream";
+pub(crate) const LFS_UPLOAD_GRANT_HEADER: &str = "X-Mega-LFS-Upload-Grant";
+pub(crate) const LFS_UPLOAD_GRANT_TTL_SECS: u64 = 3600;
+
+/// Redacted wrapper for a review-mode LFS fallback upload grant token (BRH-23).
+/// Both `Debug` and `Display` always emit `[REDACTED]` so issuer and PUT
+/// verifier code paths cannot accidentally leak plaintext grants into logs.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct RedactedLfsUploadGrant(String);
+
+impl RedactedLfsUploadGrant {
+    fn generate() -> Self {
+        let mut raw = [0u8; 32];
+        rand::rng().fill(&mut raw);
+        Self(hex::encode(raw))
+    }
+
+    pub(crate) fn sha256_hex(&self) -> String {
+        hex::encode(Sha256::digest(self.0.as_bytes()))
+    }
+
+    fn into_header_value(self) -> String {
+        self.0
+    }
+}
+
+impl fmt::Debug for RedactedLfsUploadGrant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl fmt::Display for RedactedLfsUploadGrant {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+/// Redis payload stored under the SHA-256 hashed grant key (BRH-23/BRH-25).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub(crate) struct LfsUploadGrantRecord {
+    pub oid: String,
+    pub size: i64,
+    pub username: String,
+}
+
+pub(crate) fn lfs_upload_grant_redis_key(prefix: &str, grant: &RedactedLfsUploadGrant) -> String {
+    format!("{prefix}:lfs:upload_grant:{}", grant.sha256_hex())
+}
+
+/// Parses `X-Mega-LFS-Upload-Grant` from request headers into a redacted
+/// wrapper (shared between BRH-23 issuer tests and BRH-25 PUT verification).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn parse_lfs_upload_grant_header(headers: &HeaderMap) -> Option<RedactedLfsUploadGrant> {
+    let raw = headers
+        .get(LFS_UPLOAD_GRANT_HEADER)
+        .and_then(|v| v.to_str().ok())?
+        .trim();
+    if raw.is_empty() {
+        return None;
+    }
+    Some(RedactedLfsUploadGrant(raw.to_owned()))
+}
+
+async fn issue_review_fallback_upload_grants(
+    state: &MonoApiServiceState,
+    username: &str,
+    batch_res: &mut handler::BatchProcessResult,
+) -> Result<(), String> {
+    if batch_res.fallback_upload_indices.is_empty() {
+        return Ok(());
+    }
+
+    let expires_at =
+        (Utc::now() + ChronoDuration::seconds(LFS_UPLOAD_GRANT_TTL_SECS as i64)).to_rfc3339();
+    let mut pipe = ::redis::pipe();
+    let mut grants: Vec<(usize, RedactedLfsUploadGrant)> =
+        Vec::with_capacity(batch_res.fallback_upload_indices.len());
+
+    for &idx in &batch_res.fallback_upload_indices {
+        let obj = &batch_res.response.objects[idx];
+        let grant = RedactedLfsUploadGrant::generate();
+        let key = lfs_upload_grant_redis_key(&state.git_object_cache.prefix, &grant);
+        let record = LfsUploadGrantRecord {
+            oid: obj.oid.clone(),
+            size: obj.size,
+            username: username.to_owned(),
+        };
+        let payload = serde_json::to_string(&record)
+            .map_err(|e| format!("failed to serialize LFS upload grant record: {e}"))?;
+        pipe.set_ex(key, payload, LFS_UPLOAD_GRANT_TTL_SECS);
+        grants.push((idx, grant));
+    }
+
+    let mut conn = state.git_object_cache.connection.clone();
+    pipe.query_async::<()>(&mut conn)
+        .await
+        .map_err(|e| format!("failed to persist review LFS upload grant: {e}"))?;
+
+    for (idx, grant) in grants {
+        if let Some(actions) = batch_res.response.objects[idx].actions.as_mut()
+            && let Some(link) = actions.get_mut(&Action::Upload)
+        {
+            link.header.insert(
+                LFS_UPLOAD_GRANT_HEADER.to_owned(),
+                grant.into_header_value(),
+            );
+            link.expires_at = expires_at.clone();
+        }
+    }
+
+    Ok(())
+}
 
 /// The repository path prefix of an LFS request (the segment before
 /// `/info/lfs/`), captured by `rewrite_lfs_request_uri` before that prefix is
@@ -508,16 +626,33 @@ pub async fn lfs_process_batch(
         LfsAccess::Read
     };
     let repo = lfs_repo_path(repo);
-    let _authenticated_user = match enforce_lfs_access(&state, &headers, access, &repo).await {
+    let authenticated_user = match enforce_lfs_access(&state, &headers, access, &repo).await {
         Ok(user) => user,
         Err(resp) => return Ok(*resp),
     };
-    let result =
-        handler::lfs_process_batch(&state.storage.lfs_service, json, &state.listen_addr).await;
+    let is_review = state.storage.config().monorepo.push_policy != PushPolicy::Trunk;
+    let result = handler::lfs_process_batch(
+        &state.storage.lfs_service,
+        json,
+        &state.listen_addr,
+        is_review,
+    )
+    .await;
 
     match result {
-        Ok(res) => {
-            let body = serde_json::to_string(&res).unwrap_or_default();
+        Ok(mut batch_res) => {
+            if is_review && !batch_res.fallback_upload_indices.is_empty() {
+                let Some(username) = authenticated_user.as_deref() else {
+                    return Ok(lfs_auth_challenge());
+                };
+                if let Err(err) =
+                    issue_review_fallback_upload_grants(&state, username, &mut batch_res).await
+                {
+                    tracing::error!("Error issuing LFS upload grants: {}", err);
+                    return Ok(lfs_error_response(StatusCode::INTERNAL_SERVER_ERROR, err));
+                }
+            }
+            let body = serde_json::to_string(&batch_res.response).unwrap_or_default();
             Ok(lfs_json_response(StatusCode::OK, body))
         }
         Err(err) => {
@@ -1196,15 +1331,17 @@ mod tests {
             obj_storage: mock_object_storage(),
             storage_event_emitter: StorageEventEmitter::disabled(),
         };
+        let redis_url = std::env::var("MEGA_REDIS__URL")
+            .unwrap_or_else(|_| "redis://127.0.0.1:16379".to_owned());
         let state = MonoApiServiceState {
             session_store: BrowserSessionStore::Anonymous,
             git_object_cache: Arc::new(GitObjectCache {
                 connection: ::redis::aio::ConnectionManager::new_lazy_with_config(
-                    ::redis::Client::open("redis://127.0.0.1:6379").expect("open redis client"),
+                    ::redis::Client::open(redis_url).expect("open redis client"),
                     ::redis::aio::ConnectionManagerConfig::new(),
                 )
                 .expect("lazy connection manager"),
-                prefix: "brh20-lfs-test".to_owned(),
+                prefix: format!("brh-lfs-test-{}", uuid::Uuid::new_v4()),
             }),
             listen_addr: "http://127.0.0.1:8000".to_owned(),
             entity_store: Arc::new(SharedEntityStore::new()),
@@ -1613,6 +1750,629 @@ mod tests {
         assert!(
             !logs.contains(secret),
             "debug logs must never contain plaintext PAT: {logs}"
+        );
+    }
+
+    struct PresigningObjectStorage {
+        inner: std::sync::Arc<dyn crate::orbit_api::factory::MegaObjectStorageWithLog>,
+    }
+
+    impl PresigningObjectStorage {
+        fn wrapper() -> crate::jupiter::storage::object_storage::MegaObjectStorageWrapper {
+            let store = std::sync::Arc::new(Self {
+                inner: crate::jupiter::storage::object_storage::mock_object_storage().inner,
+            });
+            crate::jupiter::storage::object_storage::MegaObjectStorageWrapper { inner: store }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::orbit_api::object_storage::MegaObjectStorage for PresigningObjectStorage {
+        async fn put_stream(
+            &self,
+            key: &crate::orbit_api::object_storage::ObjectKey,
+            data: crate::orbit_api::object_storage::ObjectByteStream,
+            meta: crate::orbit_api::object_storage::ObjectMeta,
+        ) -> crate::orbit_api::error::OrbitResult<()> {
+            self.inner.put_stream(key, data, meta).await
+        }
+
+        async fn get_stream(
+            &self,
+            key: &crate::orbit_api::object_storage::ObjectKey,
+        ) -> crate::orbit_api::error::OrbitResult<(
+            crate::orbit_api::object_storage::ObjectByteStream,
+            crate::orbit_api::object_storage::ObjectMeta,
+        )> {
+            self.inner.get_stream(key).await
+        }
+
+        async fn get_range_stream(
+            &self,
+            key: &crate::orbit_api::object_storage::ObjectKey,
+            start: u64,
+            end: Option<u64>,
+        ) -> crate::orbit_api::error::OrbitResult<(
+            crate::orbit_api::object_storage::ObjectByteStream,
+            crate::orbit_api::object_storage::ObjectMeta,
+        )> {
+            self.inner.get_range_stream(key, start, end).await
+        }
+
+        async fn exists(
+            &self,
+            key: &crate::orbit_api::object_storage::ObjectKey,
+        ) -> crate::orbit_api::error::OrbitResult<bool> {
+            self.inner.exists(key).await
+        }
+
+        async fn signed_url(
+            &self,
+            key: &crate::orbit_api::object_storage::ObjectKey,
+            method: axum::http::Method,
+            _expiry: std::time::Duration,
+        ) -> crate::orbit_api::error::OrbitResult<Option<String>> {
+            Ok(Some(format!(
+                "https://signed.example.invalid/{}?method={}",
+                key.key,
+                method.as_str()
+            )))
+        }
+
+        async fn put_many(
+            &self,
+            objects: crate::orbit_api::object_storage::MultiObjectByteStream<'_>,
+            concurrency: usize,
+        ) -> crate::orbit_api::error::OrbitResult<()> {
+            self.inner.put_many(objects, concurrency).await
+        }
+
+        async fn delete(
+            &self,
+            key: &crate::orbit_api::object_storage::ObjectKey,
+        ) -> crate::orbit_api::error::OrbitResult<()> {
+            self.inner.delete(key).await
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl crate::orbit_api::log_storage::LogStorage for PresigningObjectStorage {
+        async fn append(
+            &self,
+            key: &crate::orbit_api::object_storage::ObjectKey,
+            data: crate::orbit_api::object_storage::ObjectByteStream,
+            meta: crate::orbit_api::object_storage::ObjectMeta,
+        ) -> crate::orbit_api::error::OrbitResult<()> {
+            self.inner.append(key, data, meta).await
+        }
+
+        async fn read_range(
+            &self,
+            key: &crate::orbit_api::object_storage::ObjectKey,
+            start: u64,
+            end: u64,
+        ) -> crate::orbit_api::error::OrbitResult<crate::orbit_api::object_storage::ObjectByteStream>
+        {
+            self.inner.read_range(key, start, end).await
+        }
+
+        async fn read_lines_range(
+            &self,
+            key: &crate::orbit_api::object_storage::ObjectKey,
+            start_line: u64,
+            end_line: u64,
+        ) -> crate::orbit_api::error::OrbitResult<crate::orbit_api::object_storage::ObjectByteStream>
+        {
+            self.inner.read_lines_range(key, start_line, end_line).await
+        }
+
+        async fn append_concurrently(
+            &self,
+            key: &crate::orbit_api::object_storage::ObjectKey,
+            data: crate::orbit_api::object_storage::ObjectByteStream,
+            meta: crate::orbit_api::object_storage::ObjectMeta,
+        ) -> crate::orbit_api::error::OrbitResult<()> {
+            self.inner.append_concurrently(key, data, meta).await
+        }
+
+        async fn load_manifest(
+            &self,
+            key: &crate::orbit_api::object_storage::ObjectKey,
+        ) -> crate::orbit_api::error::OrbitResult<crate::orbit_api::log_storage::LogManifest>
+        {
+            self.inner.load_manifest(key).await
+        }
+
+        async fn log_exists(
+            &self,
+            key: &crate::orbit_api::object_storage::ObjectKey,
+        ) -> crate::orbit_api::error::OrbitResult<bool> {
+            self.inner.log_exists(key).await
+        }
+    }
+
+    async fn read_batch_response(resp: Response<Body>) -> BatchResponse {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .expect("read batch response body");
+        serde_json::from_slice(&bytes).expect("parse BatchResponse JSON")
+    }
+
+    async fn redis_keys_with_prefix(state: &MonoApiServiceState) -> Vec<String> {
+        let mut conn = state.git_object_cache.connection.clone();
+        let pattern = format!("{}:*", state.git_object_cache.prefix);
+        ::redis::cmd("KEYS")
+            .arg(pattern)
+            .query_async(&mut conn)
+            .await
+            .expect("query redis keys")
+    }
+
+    async fn cleanup_redis_prefix(state: &MonoApiServiceState) {
+        let keys = redis_keys_with_prefix(state).await;
+        if !keys.is_empty() {
+            let mut conn = state.git_object_cache.connection.clone();
+            let _: i64 = ::redis::cmd("DEL")
+                .arg(keys)
+                .query_async(&mut conn)
+                .await
+                .expect("cleanup redis keys");
+        }
+    }
+
+    async fn trunk_lfs_state_local(token: &str) -> (tempfile::TempDir, MonoApiServiceState) {
+        use std::sync::Arc;
+
+        use crate::{
+            api::oauth::api_store::BrowserSessionStore,
+            ceres::api_service::cache::GitObjectCache,
+            config::{Config, PushAuth, PushPolicy},
+            contract::policy::entitystore::SharedEntityStore,
+            jupiter::{
+                service::{lfs_service::LfsService, storage_event_emitter::StorageEventEmitter},
+                storage::object_storage::build_object_storage,
+                tests::test_storage_with_config,
+            },
+            orbit_api::factory::ObjectStorageBackend,
+        };
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let mut config = Config::mock();
+        config.monorepo.push_policy = PushPolicy::Trunk;
+        config.git.push_auth = Some(PushAuth::Token);
+        config.git.push_tokens = vec![push_token("ci", token, None)];
+        config.object_storage.storage_type = ObjectStorageBackend::Local;
+        config.object_storage.local.root_dir =
+            temp.path().join("objects").to_string_lossy().into_owned();
+        let obj_storage = build_object_storage(&config.object_storage)
+            .await
+            .expect("build local object storage");
+        let mut storage = test_storage_with_config(temp.path(), config).await;
+        storage.lfs_service = LfsService {
+            lfs_storage: storage.lfs_db_storage(),
+            obj_storage,
+            storage_event_emitter: StorageEventEmitter::disabled(),
+        };
+        let redis_url = std::env::var("MEGA_REDIS__URL")
+            .unwrap_or_else(|_| "redis://127.0.0.1:16379".to_owned());
+        let state = MonoApiServiceState {
+            session_store: BrowserSessionStore::Anonymous,
+            git_object_cache: Arc::new(GitObjectCache {
+                connection: ::redis::aio::ConnectionManager::new_lazy_with_config(
+                    ::redis::Client::open(redis_url).expect("open redis client"),
+                    ::redis::aio::ConnectionManagerConfig::new(),
+                )
+                .expect("lazy connection manager"),
+                prefix: format!("brh-trunk-lfs-test-{}", uuid::Uuid::new_v4()),
+            }),
+            listen_addr: "http://127.0.0.1:8000".to_owned(),
+            entity_store: Arc::new(SharedEntityStore::new()),
+            storage,
+        };
+        (temp, state)
+    }
+
+    #[tokio::test]
+    async fn review_batch_issues_grant_for_fallback() {
+        use tower::ServiceExt;
+
+        let (_temp, state) = review_lfs_state(true).await;
+        let pat = "brh23-fallback-grant-pat";
+        insert_pat(&state, 601, "alice", pat).await;
+        let headers = bearer_headers(pat);
+
+        let oid1 = "1111111111111111111111111111111111111111111111111111111111111111";
+        let oid2 = "2222222222222222222222222222222222222222222222222222222222222222";
+        let payload = serde_json::json!({
+            "operation": "upload",
+            "transfers": ["basic"],
+            "objects": [
+                { "oid": oid1, "size": 42 },
+                { "oid": oid2, "size": 99 }
+            ],
+        })
+        .to_string();
+        let req = Request::post("/info/lfs/objects/batch")
+            .header(axum::http::header::CONTENT_TYPE, LFS_CONTENT_TYPE)
+            .header(AUTHORIZATION, headers.get(AUTHORIZATION).unwrap().clone())
+            .body(Body::from(payload))
+            .unwrap();
+
+        let resp = lfs_app(state.clone()).oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let batch = read_batch_response(resp).await;
+        assert_eq!(batch.objects.len(), 2);
+
+        let link1 = &batch.objects[0].actions.as_ref().unwrap()[&Action::Upload];
+        let link2 = &batch.objects[1].actions.as_ref().unwrap()[&Action::Upload];
+        assert!(link1.href.ends_with(&format!("/info/lfs/objects/{oid1}")));
+        assert!(link2.href.ends_with(&format!("/info/lfs/objects/{oid2}")));
+
+        let grant1 = link1
+            .header
+            .get(LFS_UPLOAD_GRANT_HEADER)
+            .expect("first fallback action must carry upload grant header");
+        let grant2 = link2
+            .header
+            .get(LFS_UPLOAD_GRANT_HEADER)
+            .expect("second fallback action must carry upload grant header");
+        assert_eq!(grant1.len(), 64, "32 random bytes hex-encoded");
+        assert_eq!(grant2.len(), 64, "32 random bytes hex-encoded");
+        assert_ne!(grant1, grant2, "each object must get a distinct grant");
+
+        let keys = redis_keys_with_prefix(&state).await;
+        assert_eq!(keys.len(), 2, "single pipeline must persist both grants");
+        cleanup_redis_prefix(&state).await;
+    }
+
+    #[tokio::test]
+    async fn fallback_action_expires_at_matches_grant_ttl() {
+        use tower::ServiceExt;
+
+        let (_temp, state) = review_lfs_state(true).await;
+        let pat = "brh23-expires-at-pat";
+        insert_pat(&state, 602, "alice", pat).await;
+        let headers = bearer_headers(pat);
+        let oid = "3333333333333333333333333333333333333333333333333333333333333333";
+
+        let before = Utc::now();
+        let resp = lfs_app(state.clone())
+            .oneshot(batch_request(
+                "upload",
+                oid,
+                128,
+                headers.get(AUTHORIZATION),
+            ))
+            .await
+            .unwrap();
+        let after = Utc::now();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let batch = read_batch_response(resp).await;
+        let link = &batch.objects[0].actions.as_ref().unwrap()[&Action::Upload];
+        let parsed = chrono::DateTime::parse_from_rfc3339(&link.expires_at)
+            .expect("expires_at must be valid RFC3339")
+            .with_timezone(&Utc);
+        let min_expected = before + ChronoDuration::seconds(LFS_UPLOAD_GRANT_TTL_SECS as i64 - 5);
+        let max_expected = after + ChronoDuration::seconds(LFS_UPLOAD_GRANT_TTL_SECS as i64 + 5);
+        assert!(
+            parsed >= min_expected && parsed <= max_expected,
+            "fallback upload expires_at ({parsed}) must match 3600s grant TTL window [{min_expected}, {max_expected}]"
+        );
+        cleanup_redis_prefix(&state).await;
+    }
+
+    #[tokio::test]
+    async fn grant_stored_hashed_only() {
+        use tower::ServiceExt;
+
+        let (_temp, state) = review_lfs_state(true).await;
+        let pat = "brh23-hashed-only-pat";
+        insert_pat(&state, 603, "alice", pat).await;
+        let headers = bearer_headers(pat);
+        let oid = "4444444444444444444444444444444444444444444444444444444444444444";
+
+        let resp = lfs_app(state.clone())
+            .oneshot(batch_request(
+                "upload",
+                oid,
+                256,
+                headers.get(AUTHORIZATION),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let batch = read_batch_response(resp).await;
+        let raw_grant = batch.objects[0].actions.as_ref().unwrap()[&Action::Upload]
+            .header
+            .get(LFS_UPLOAD_GRANT_HEADER)
+            .expect("grant header")
+            .clone();
+
+        let keys = redis_keys_with_prefix(&state).await;
+        assert_eq!(keys.len(), 1);
+        let expected_key = lfs_upload_grant_redis_key(
+            &state.git_object_cache.prefix,
+            &RedactedLfsUploadGrant(raw_grant.clone()),
+        );
+        assert_eq!(keys[0], expected_key);
+        assert!(
+            !keys[0].contains(&raw_grant),
+            "Redis key must store SHA-256 hash only, never plaintext grant"
+        );
+
+        let mut conn = state.git_object_cache.connection.clone();
+        let stored_raw: String = ::redis::cmd("GET")
+            .arg(&expected_key)
+            .query_async(&mut conn)
+            .await
+            .expect("fetch grant payload from Redis");
+        assert!(
+            !stored_raw.contains(&raw_grant),
+            "Redis value must not contain plaintext grant"
+        );
+        let record: LfsUploadGrantRecord =
+            serde_json::from_str(&stored_raw).expect("parse stored grant JSON");
+        assert_eq!(
+            record,
+            LfsUploadGrantRecord {
+                oid: oid.to_owned(),
+                size: 256,
+                username: "alice".to_owned(),
+            }
+        );
+        cleanup_redis_prefix(&state).await;
+    }
+
+    #[tokio::test]
+    async fn grant_ttl_is_3600() {
+        use tower::ServiceExt;
+
+        let (_temp, state) = review_lfs_state(true).await;
+        let pat = "brh23-ttl-pat";
+        insert_pat(&state, 604, "bob", pat).await;
+        let headers = bearer_headers(pat);
+        let oid = "5555555555555555555555555555555555555555555555555555555555555555";
+
+        let resp = lfs_app(state.clone())
+            .oneshot(batch_request(
+                "upload",
+                oid,
+                512,
+                headers.get(AUTHORIZATION),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let batch = read_batch_response(resp).await;
+        let raw_grant = batch.objects[0].actions.as_ref().unwrap()[&Action::Upload]
+            .header
+            .get(LFS_UPLOAD_GRANT_HEADER)
+            .expect("grant header")
+            .clone();
+        let key = lfs_upload_grant_redis_key(
+            &state.git_object_cache.prefix,
+            &RedactedLfsUploadGrant(raw_grant),
+        );
+
+        let mut conn = state.git_object_cache.connection.clone();
+        let ttl: i64 = ::redis::cmd("TTL")
+            .arg(&key)
+            .query_async(&mut conn)
+            .await
+            .expect("query Redis TTL");
+        assert!(
+            (3540..=3600).contains(&ttl),
+            "expected Redis grant TTL near 3600s, got {ttl}"
+        );
+        cleanup_redis_prefix(&state).await;
+    }
+
+    #[tokio::test]
+    async fn signed_action_has_no_grant() {
+        use tower::ServiceExt;
+
+        let (_temp, mut state) = review_lfs_state(true).await;
+        state.storage.lfs_service.obj_storage = PresigningObjectStorage::wrapper();
+        let pat = "brh23-signed-no-grant-pat";
+        insert_pat(&state, 605, "carol", pat).await;
+        let headers = bearer_headers(pat);
+        let oid = "6666666666666666666666666666666666666666666666666666666666666666";
+
+        let resp = lfs_app(state.clone())
+            .oneshot(batch_request(
+                "upload",
+                oid,
+                1024,
+                headers.get(AUTHORIZATION),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let batch = read_batch_response(resp).await;
+        let link = &batch.objects[0].actions.as_ref().unwrap()[&Action::Upload];
+        assert!(
+            link.href.starts_with("https://signed.example.invalid/"),
+            "expected presigned URL, got {}",
+            link.href
+        );
+        assert!(
+            !link.header.contains_key(LFS_UPLOAD_GRANT_HEADER),
+            "presigned upload action must not include fallback grant header"
+        );
+        let keys = redis_keys_with_prefix(&state).await;
+        assert!(
+            keys.is_empty(),
+            "presigned upload action must not write Redis grant keys"
+        );
+    }
+
+    #[tokio::test]
+    async fn grant_header_not_logged() {
+        use std::{
+            io::Write,
+            sync::{Arc, Mutex},
+        };
+
+        use tower::ServiceExt;
+        use tracing::instrument::WithSubscriber;
+
+        #[derive(Clone)]
+        struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for CapturedLogs {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (_temp, state) = review_lfs_state(true).await;
+        let pat = "brh23-issuer-log-pat";
+        insert_pat(&state, 606, "dave", pat).await;
+        let headers = bearer_headers(pat);
+        let oid = "7777777777777777777777777777777777777777777777777777777777777777";
+
+        let capture = CapturedLogs(Arc::new(Mutex::new(Vec::new())));
+        let writer = capture.clone();
+        let subscriber = tracing::Dispatch::new(
+            tracing_subscriber::fmt()
+                .with_ansi(false)
+                .without_time()
+                .with_max_level(tracing::Level::DEBUG)
+                .with_writer(move || writer.clone())
+                .finish(),
+        );
+
+        let resp = async {
+            tracing::debug!("brh23_grant_issuer_start");
+            let resp = lfs_app(state.clone())
+                .oneshot(batch_request("upload", oid, 64, headers.get(AUTHORIZATION)))
+                .await
+                .unwrap();
+            tracing::debug!("brh23_grant_issuer_end");
+            resp
+        }
+        .with_subscriber(subscriber)
+        .await;
+
+        assert_eq!(resp.status(), StatusCode::OK);
+        let batch = read_batch_response(resp).await;
+        let raw_grant = batch.objects[0].actions.as_ref().unwrap()[&Action::Upload]
+            .header
+            .get(LFS_UPLOAD_GRANT_HEADER)
+            .expect("grant header")
+            .clone();
+
+        let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            logs.contains("brh23_grant_issuer_start") && logs.contains("brh23_grant_issuer_end"),
+            "expected debug subscriber to capture logs, got: {logs}"
+        );
+        assert!(
+            !logs.contains(&raw_grant),
+            "debug logs must never contain plaintext grant header value"
+        );
+        cleanup_redis_prefix(&state).await;
+    }
+
+    #[test]
+    fn grant_parser_not_logged() {
+        use std::{
+            io::Write,
+            sync::{Arc, Mutex},
+        };
+
+        #[derive(Clone)]
+        struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for CapturedLogs {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().unwrap().extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let secret_grant = "brh23-super-secret-put-grant-token-value";
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            LFS_UPLOAD_GRANT_HEADER,
+            HeaderValue::from_str(secret_grant).unwrap(),
+        );
+
+        let capture = CapturedLogs(Arc::new(Mutex::new(Vec::new())));
+        let writer = capture.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .without_time()
+            .with_max_level(tracing::Level::DEBUG)
+            .with_writer(move || writer.clone())
+            .finish();
+
+        let parsed = tracing::subscriber::with_default(subscriber, || {
+            let parsed = parse_lfs_upload_grant_header(&headers).expect("parsed grant");
+            tracing::debug!(?parsed, display = %parsed, "brh23_parsed_upload_grant");
+            parsed
+        });
+
+        assert_eq!(format!("{parsed:?}"), "[REDACTED]");
+        assert_eq!(format!("{parsed}"), "[REDACTED]");
+        assert_eq!(parse_lfs_upload_grant_header(&HeaderMap::new()), None);
+
+        let logs = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("brh23_parsed_upload_grant") && logs.contains("[REDACTED]"));
+        assert!(
+            !logs.contains(secret_grant),
+            "PUT grant parser must never emit plaintext grant into debug logs: {logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn trunk_fallback_batch_issues_no_grant() {
+        use tower::ServiceExt;
+
+        let token = "brh23-trunk-push-token";
+        let (_temp, state) = trunk_lfs_state_local(token).await;
+        let headers = bearer_headers(token);
+        let oid = "8888888888888888888888888888888888888888888888888888888888888888";
+
+        let before = Utc::now();
+        let resp = lfs_app(state.clone())
+            .oneshot(batch_request(
+                "upload",
+                oid,
+                200,
+                headers.get(AUTHORIZATION),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let batch = read_batch_response(resp).await;
+        let link = &batch.objects[0].actions.as_ref().unwrap()[&Action::Upload];
+        assert!(link.href.ends_with(&format!("/info/lfs/objects/{oid}")));
+        assert!(
+            !link.header.contains_key(LFS_UPLOAD_GRANT_HEADER),
+            "trunk fallback batch must not issue upload grant header"
+        );
+        let parsed = chrono::DateTime::parse_from_rfc3339(&link.expires_at)
+            .expect("expires_at RFC3339")
+            .with_timezone(&Utc);
+        assert!(
+            parsed > before + ChronoDuration::seconds(43200),
+            "trunk fallback expires_at must retain default 24h window, got {parsed}"
+        );
+        let keys = redis_keys_with_prefix(&state).await;
+        assert!(
+            keys.is_empty(),
+            "trunk fallback batch must not write Redis grant keys"
         );
     }
 }
