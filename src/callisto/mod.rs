@@ -25,6 +25,7 @@ pub mod git_commit;
 pub mod git_repo;
 pub mod git_tag;
 pub mod git_tree;
+pub mod github_sync_outbox;
 pub mod gpg_key;
 pub mod import_refs;
 pub mod import_repo_cleanups;
