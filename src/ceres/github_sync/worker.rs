@@ -39,15 +39,25 @@ use crate::{
         utils::MEGA_BRANCH_NAME,
     },
     config::GithubSyncConfig,
-    jupiter::storage::{
-        Storage,
-        base_storage::StorageConnector,
-        github_sync_cursor::{
-            CompletedCursorCas, CursorCasPrecondition, CursorStorageError, GithubSyncCursorStorage,
-            PrepareIntentRequest, SyncIntentKey, is_all_zero_oid,
+    jupiter::{
+        service::{
+            storage_event::EventType,
+            storage_event_emitter::{
+                AdmissionDisposition, StorageEventEmitter, SyncTransitionSnapshot,
+                build_github_sync_pushed_payload, log_github_sync_event_diagnostic,
+                project_github_sync_event_diagnostic, project_safe_sync_event_fields,
+            },
         },
-        github_sync_outbox::{ClaimedOutboxRow, GithubSyncOutboxStorage},
-        mono_storage::MonoStorage,
+        storage::{
+            Storage,
+            base_storage::StorageConnector,
+            github_sync_cursor::{
+                CompletedCursorCas, CursorCasPrecondition, CursorStorageError,
+                GithubSyncCursorStorage, PrepareIntentRequest, SyncIntentKey, is_all_zero_oid,
+            },
+            github_sync_outbox::{ClaimedOutboxRow, GithubSyncOutboxStorage},
+            mono_storage::MonoStorage,
+        },
     },
 };
 
@@ -1194,13 +1204,25 @@ impl GithubSyncWorker {
         // row with OX-186 lease token via OX-14 SQL CAS. A stale `preflight_generation`
         // (e.g. from a cross-replica park) MUST NOT overwrite the newer park.
         match cursor_storage.complete_push_atomic(&cas_pre).await {
-            Ok(done) => Ok(WorkerAttemptOutcome::Pushed {
-                row_id,
-                new_oid: fenced_new_oid,
-                have_used: have_list,
-                pack_bytes,
-                generation: done.cursor.generation,
-            }),
+            Ok(done) => {
+                // OX-52 AC-1..AC-4: Best-effort post-commit `pushed` event after
+                // OX-14 cursor CAS commits. Drop dispositions never alter the
+                // committed push outcome.
+                let _disposition = emit_committed_pushed_event(
+                    &self.storage.storage_event_emitter,
+                    &done.cursor,
+                    row_id,
+                    cas_pre.expected_last_pushed.as_deref(),
+                    &fenced_new_oid,
+                );
+                Ok(WorkerAttemptOutcome::Pushed {
+                    row_id,
+                    new_oid: fenced_new_oid,
+                    have_used: have_list,
+                    pack_bytes,
+                    generation: done.cursor.generation,
+                })
+            }
             Err(CursorStorageError::PreconditionMismatch { reason, .. }) => {
                 if let Ok(Some(actual_generation)) =
                     cursor_storage.current_generation(&binding_id).await
@@ -1223,6 +1245,45 @@ impl GithubSyncWorker {
             }),
         }
     }
+}
+
+/// Best-effort post-commit `pushed` event admission for a committed worker push
+/// CAS (`OX-52` AC-1..AC-4).
+///
+/// Projects safe fields via `OX-138`, derives deterministic `event_id` via
+/// `OX-60`/`OX-88`, logs redacted diagnostic via `OX-140`, and admits through
+/// `OX-89`'s `StorageEventEmitter::try_emit_github_sync`. Any drop disposition
+/// is observational only and never alters committed sync state.
+pub fn emit_committed_pushed_event(
+    emitter: &StorageEventEmitter,
+    cursor: &github_sync_cursor::Model,
+    outbox_row_id: i64,
+    old_oid: Option<&str>,
+    new_oid: &str,
+) -> Option<AdmissionDisposition> {
+    let installation_id = emitter.installation_id().unwrap_or("");
+    let occurred_at = cursor.updated_at.timestamp().max(0) as u64;
+    let snapshot = SyncTransitionSnapshot {
+        binding_id: &cursor.binding_id,
+        path: Some(&cursor.path),
+        outbox_row_id: Some(outbox_row_id),
+        reason: None,
+        old_oid,
+        new_oid: Some(new_oid),
+        observed_remote_oid: None,
+    };
+    let fields = match project_safe_sync_event_fields(&snapshot) {
+        Ok(fields) => fields,
+        Err(_) => {
+            emitter.record_invalid_event(EventType::GithubSyncStateChanged);
+            return None;
+        }
+    };
+    let payload =
+        build_github_sync_pushed_payload(installation_id, cursor.generation, occurred_at, &fields);
+    let diag = project_github_sync_event_diagnostic(&payload);
+    log_github_sync_event_diagnostic(emitter.installation_id(), &diag);
+    Some(emitter.try_emit_github_sync(payload))
 }
 
 /// Parameters identifying the parked binding and expected tips for converging an

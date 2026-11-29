@@ -237,13 +237,25 @@ pub mod github_sync {
                     DEFAULT_WORKER_POLL_INTERVAL, DEFAULT_WORKER_SHUTDOWN_TIMEOUT,
                     ForceConvergenceInput, ForceConvergenceOutcome, ForceExecutionResult,
                     GithubSyncWorker, ValidatedForce, WorkerAttemptOutcome,
-                    converge_force_report_outcome, send_reported_pack, send_reported_stream,
+                    converge_force_report_outcome, emit_committed_pushed_event, send_reported_pack,
+                    send_reported_stream,
                 },
             },
             pack::{PackStreamError, ReportedPackStream},
         },
         context::AppContext,
-        jupiter::storage::github_sync_cursor::{GithubSyncCursorStorage, SyncIntentKey},
+        jupiter::{
+            service::{
+                storage_event::GithubSyncStateTransition,
+                storage_event_emitter::{
+                    AdmissionDisposition, StorageEventEmitter, github_sync_event_id,
+                },
+                storage_event_transport::{
+                    EventTarget, EventTransport, TransportError, TransportSuccess,
+                },
+            },
+            storage::github_sync_cursor::{GithubSyncCursorStorage, SyncIntentKey},
+        },
         server::{CommonHttpOptions, http_server::start_http},
     };
 
