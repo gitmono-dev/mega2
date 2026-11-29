@@ -867,7 +867,7 @@ PY
 
 **Task type:** `removal`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 删除 `bot_ops`、`ceres::model::bots`、`BotsStorage`、`bot_token_dto`，以及它们在 `Storage` 中的装配。唯一行为轴：bot 服务与存储层退场。本卡拆出 BRH-17。
 
@@ -877,24 +877,24 @@ PY
 
 | 事实 | 证据 |
 |---|---|
-| 服务与模型 | `ceres/api_service/mod.rs:40`；`ceres/model/mod.rs:2` |
-| 存储 | `bots_storage.rs:37`、`:52`；`jupiter/storage/mod.rs:5`、`:85`、`:126`、`:154`、`:308`、`:356`、`:757-758` |
-| DTO 与测试 | `jupiter/model/mod.rs:1`；`jupiter/tests.rs:34`、`:954` |
+| 服务与模型（2026-11-29T08:15Z 刷新并清理） | 已删除 `src/ceres/api_service/bot_ops.rs`、`src/ceres/model/bots.rs`，移除 `ceres/api_service/mod.rs:40` 与 `ceres/model/mod.rs:2` |
+| 存储与 DTO（2026-11-29T08:15Z 刷新并清理） | 已删除 `src/jupiter/storage/bots_storage.rs`、`src/jupiter/model/bot_token_dto.rs`，移除 `jupiter/storage/mod.rs:5,85,126,154,308,356,757-758`、`jupiter/model/mod.rs:1` 与 `jupiter/tests.rs:34,954` |
 | 模块可见性 | `src/lib.rs:12`（`mod ceres;`）、`:19`（`mod jupiter;`），均为 crate 私有 |
+| 本地验证（2026-11-29T08:25Z） | `cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings` 零警告；`ceres::api_service::` 193 passed / 0 failed、`jupiter::` 805 passed / 0 failed；零命中守卫 `OK: zero hits`；`libra diff --stat` 无 `src/callisto/` 与 `src/jupiter/migration/` 改动 |
 
 **Acceptance criteria:**
 
-- [ ] `src` 中 `BotsStorage|bots_storage|bot_ops|bot_token_dto|model::bots` 零命中。
-- [ ] `src`、`config`、`docker`、`.env.test.example` 中 `MEGA_BOT_TOKEN_HMAC_SECRET` 零命中。
-- [ ] `jupiter::` 既有用例集通过。
-- [ ] `src/callisto/**` 与 `src/jupiter/migration/**` 没有改动。
+- [x] `src` 中 `BotsStorage|bots_storage|bot_ops|bot_token_dto|model::bots` 零命中（`OK: zero hits`）。
+- [x] `src`、`config`、`docker`、`.env.test.example` 中 `MEGA_BOT_TOKEN_HMAC_SECRET` 零命中（`OK: zero hits`）。
+- [x] `jupiter::` 既有用例集通过（805 passed / 0 failed）。
+- [x] `src/callisto/**` 与 `src/jupiter/migration/**` 没有改动（`libra diff --stat` 核实）。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'jupiter::'`
-- [ ] `source .env.test && cargo test -p mega2 --lib 'ceres::api_service::'`
-- [ ] 零命中守卫：pattern `BotsStorage|bots_storage|bot_ops|bot_token_dto|model::bots|MEGA_BOT_TOKEN_HMAC_SECRET`，paths `src config docker .env.test.example`。
-- [ ] `libra diff --stat` 中不出现 `src/callisto/` 与 `src/jupiter/migration/`。
+- [x] `source .env.test && cargo test -p mega2 --lib 'jupiter::'`（805 passed / 0 failed）
+- [x] `source .env.test && cargo test -p mega2 --lib 'ceres::api_service::'`（193 passed / 0 failed）
+- [x] 零命中守卫：pattern `BotsStorage|bots_storage|bot_ops|bot_token_dto|model::bots|MEGA_BOT_TOKEN_HMAC_SECRET`，paths `src config docker .env.test.example`（`OK: zero hits`）。
+- [x] `libra diff --stat` 中不出现 `src/callisto/` 与 `src/jupiter/migration/`。
 
 **Dependencies:** BRH-02
 
@@ -3056,7 +3056,8 @@ R3（Claude）：
 - **基线合并（2026-11-29T02:43Z）：** `main` 合并 `origin/main`（`9eaa193`，`v0.44.3`）于 `3911bd36f4eeadfb908079b6d720adefcc63edc2`（修复 `src/api/router/oci_router.rs:208` `catalog` 跨提交 `registry_ping_allowed` 签名冲突；PGP + DCO；`cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo build -p mega2`、`cargo build --tests` 零错误零警告）。
 - **BRH-01（2026-11-29T08:00Z）：** `in-progress`/`remote-pending`（提交 `f8ab9bafdc5b93313cac46cc7d8442f75a656205`，PGP + DCO，已推 `origin/main`；D-ME `46226666316` 已于 `05:08:19Z` `completed/success`，D-RG `46226666292` 仍 `pending`，由 `BRH-33` `REL-BRH-G12` 终态覆盖）；调用方 allowlist 零越界、外部 Cargo 依赖零命中、双形态纯内存 OpenAPI 基线已采录；ER-05 R3 `VERDICT: PASS`；全量三门 `3,290/3,290` + doctest 全绿；`DEP-BRH-01/03/04/05` 豁免、`docs/plan/README.md` 延后至 `DEFER-BRH-12`。
 - **BRH-28（2026-11-29T08:00Z）：** `in-progress`/`remote-pending`（提交 `3c3df5f6b296ca851d6655ec255e6f26a6bb7716`，PGP + DCO，已推 `origin/main`；D-RG `46227552195` `pending`，由 `BRH-33` `REL-BRH-G12` 终态覆盖）；ER-05 `VERDICT: PASS`（0 P0 / 0 P1）；`DEP-BRH-01` 按用户 `2026-11-29T02:32Z` 授权豁免，最终 M0 结论 **`go`** 放行 Phase 1（`BRH-02`）。
-- **BRH-02（2026-11-29T08:15Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，用户 `2026-11-29T06:21:57Z` 批准整份计划打包发布至唯一发布点 `BRH-33` `v0.45.0`）；删除 `bot_router.rs`、`/api/v1/bots*`、`BOT_TAG`、`BotIdentity` 及 `guard_principal` `bot` 分支，同步更新 8 份文档与 `plan-status.md` `DEFER-UN-01`；`fmt`/`clippy` 0 警告，`api::` 380/380（含 `bots_routes_are_404`）、`contract::policy::guard::` 43/43（含真实 `WebsiteSessionStore` Feishu 投影用例 `bot_bearer_with_session_resolves_user`）、零命中守卫 `OK: zero hits`；双形态运行时 OpenAPI：`review` 101 路由（SHA-256 `11eb433415d42636731e57b62557be7f1384f244ccc4d99d7cb558bfe02fe7a9`，仅删 8 条 `/api/v1/bots*`），`storage-only` 37 路由（diff 为空）；ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1），本地精确签名 + DCO 提交。
+- **BRH-02（2026-11-29T08:15Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `22749b90d869c719f5fd241885f8be7c393c5d16`，PGP + DCO）；删除 `bot_router.rs`、`/api/v1/bots*`、`BOT_TAG`、`BotIdentity` 及 `guard_principal` `bot` 分支，同步更新 8 份文档与 `plan-status.md` `DEFER-UN-01`；`fmt`/`clippy` 0 警告，`api::` 380/380（含 `bots_routes_are_404`）、`contract::policy::guard::` 43/43（含真实 `WebsiteSessionStore` Feishu 投影用例 `bot_bearer_with_session_resolves_user`）、零命中守卫 `OK: zero hits`；双形态运行时 OpenAPI：`review` 101 路由（SHA-256 `11eb433415d42636731e57b62557be7f1384f244ccc4d99d7cb558bfe02fe7a9`，仅删 8 条 `/api/v1/bots*`），`storage-only` 37 路由（diff 为空）；ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1）。
+- **BRH-03（2026-11-29T08:31Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`）；删除 `bot_ops.rs`、`ceres::model::bots`、`BotsStorage`、`bot_token_dto.rs` 及其在 `Storage` 与 `jupiter/tests.rs` 的装配；`fmt`/`clippy` 0 警告，`ceres::api_service::` 193/193、`jupiter::` 805/805、零命中守卫（含 `MEGA_BOT_TOKEN_HMAC_SECRET`）`OK: zero hits`、`src/callisto/` 与 `src/jupiter/migration/` 零改动；ER-05 `VERDICT: PASS`（0 P0 / 0 P1），本地精确签名 + DCO 提交。
 
 ### 基线
 

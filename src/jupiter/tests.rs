@@ -31,7 +31,6 @@ use crate::{
             AppService, Storage,
             audit_storage::AuditStorage,
             base_storage::{BaseStorage, StorageConnector},
-            bots_storage::BotsStorage,
             buck_storage::BuckStorage,
             cl_storage::ClStorage,
             commit_binding_storage::CommitBindingStorage,
@@ -951,7 +950,6 @@ pub async fn test_storage_with_config(temp_dir: impl AsRef<Path>, config: Config
         push_queue_storage: PushQueueStorage::new(base.clone())
             .with_native_publication(config.mst2.publication_enabled),
         buck_storage: BuckStorage { base: base.clone() },
-        bots_storage: BotsStorage { base: base.clone() },
         webhook_storage: WebhookStorage { base: base.clone() },
         audit_storage: AuditStorage { base: base.clone() },
         oci_db_storage: OciDbStorage { base: base.clone() },

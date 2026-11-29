@@ -2,7 +2,6 @@ pub mod artifact_storage;
 pub mod audit_storage;
 pub mod base_storage;
 pub mod blob_path_index;
-pub mod bots_storage;
 pub mod buck_storage;
 pub mod cl_storage;
 pub mod commit_binding_storage;
@@ -82,7 +81,6 @@ use crate::{
         storage::{
             audit_storage::AuditStorage,
             base_storage::{BaseStorage, StorageConnector},
-            bots_storage::BotsStorage,
             buck_storage::BuckStorage,
             cl_storage::ClStorage,
             commit_binding_storage::CommitBindingStorage,
@@ -123,7 +121,6 @@ pub struct AppService {
     pub commit_binding_storage: CommitBindingStorage,
     pub push_queue_storage: PushQueueStorage,
     pub buck_storage: BuckStorage,
-    pub bots_storage: BotsStorage,
     pub webhook_storage: WebhookStorage,
     pub audit_storage: AuditStorage,
     pub oci_db_storage: OciDbStorage,
@@ -151,7 +148,6 @@ impl AppService {
             commit_binding_storage: CommitBindingStorage { base: mock.clone() },
             push_queue_storage: PushQueueStorage::new(mock.clone()),
             buck_storage: BuckStorage { base: mock.clone() },
-            bots_storage: BotsStorage { base: mock.clone() },
             webhook_storage: WebhookStorage { base: mock.clone() },
             audit_storage: AuditStorage { base: mock.clone() },
             oci_db_storage: OciDbStorage { base: mock.clone() },
@@ -305,7 +301,6 @@ impl Storage {
             .with_native_publication(config.mst2.publication_enabled);
         let buck_storage = BuckStorage { base: base.clone() };
 
-        let bots_storage = BotsStorage { base: base.clone() };
         let webhook_storage = WebhookStorage { base: base.clone() };
         let audit_storage = AuditStorage { base: base.clone() };
         let oci_db_storage = OciDbStorage { base: base.clone() };
@@ -353,7 +348,6 @@ impl Storage {
             commit_binding_storage,
             push_queue_storage: push_queue_storage.clone(),
             buck_storage,
-            bots_storage,
             webhook_storage: webhook_storage.clone(),
             audit_storage,
             oci_db_storage,
@@ -752,10 +746,6 @@ impl Storage {
 
     pub fn audit_storage(&self) -> AuditStorage {
         self.app_service.audit_storage.clone()
-    }
-
-    pub fn bots_storage(&self) -> BotsStorage {
-        self.app_service.bots_storage.clone()
     }
 
     pub fn oci_db_storage(&self) -> OciDbStorage {

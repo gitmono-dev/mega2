@@ -37,7 +37,6 @@ use crate::{
 pub mod admin_ops;
 pub mod blame_ops;
 pub mod blob_ops;
-pub mod bot_ops;
 pub mod buck_tree_builder;
 pub mod cache;
 pub mod commit_ops;
