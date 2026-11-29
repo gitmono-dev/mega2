@@ -38,17 +38,17 @@ pub enum ActionEnum {
     PushRepo,
     // OpenIssue,
     // ** Maintainer
-    CreateMergeRequest,
+    CreateChangeList,
     EditIssue,
-    EditMergeRequest,
+    EditChangeList,
     AssignIssue,
-    ApproveMergeRequest,
+    ApproveChangeList,
     // ** Admin
     AddMaintainer,
     AddAdmin,
     DeleteRepo,
     DeleteIssue,
-    DeleteMergeRequest,
+    DeleteChangeList,
 }
 
 impl Display for ActionEnum {
@@ -57,16 +57,16 @@ impl Display for ActionEnum {
             ActionEnum::UnprotectedRequest => "unprotectedRequest",
             ActionEnum::ViewRepo => "viewRepo",
             ActionEnum::PushRepo => "pushRepo",
-            ActionEnum::CreateMergeRequest => "createMergeRequest",
+            ActionEnum::CreateChangeList => "createChangeList",
             ActionEnum::EditIssue => "editIssue",
-            ActionEnum::EditMergeRequest => "editMergeRequest",
+            ActionEnum::EditChangeList => "editChangeList",
             ActionEnum::AssignIssue => "assignIssue",
-            ActionEnum::ApproveMergeRequest => "approveMergeRequest",
+            ActionEnum::ApproveChangeList => "approveChangeList",
             ActionEnum::AddMaintainer => "addMaintainer",
             ActionEnum::AddAdmin => "addAdmin",
             ActionEnum::DeleteRepo => "deleteRepo",
             ActionEnum::DeleteIssue => "deleteIssue",
-            ActionEnum::DeleteMergeRequest => "deleteMergeRequest",
+            ActionEnum::DeleteChangeList => "deleteChangeList",
         };
         write!(f, "{s}")
     }
@@ -77,16 +77,16 @@ impl From<&str> for ActionEnum {
         match s {
             "viewRepo" => ActionEnum::ViewRepo,
             "pushRepo" => ActionEnum::PushRepo,
-            "createMergeRequest" => ActionEnum::CreateMergeRequest,
+            "createChangeList" => ActionEnum::CreateChangeList,
             "editIssue" => ActionEnum::EditIssue,
-            "editMergeRequest" => ActionEnum::EditMergeRequest,
+            "editChangeList" => ActionEnum::EditChangeList,
             "assignIssue" => ActionEnum::AssignIssue,
-            "approveMergeRequest" => ActionEnum::ApproveMergeRequest,
+            "approveChangeList" => ActionEnum::ApproveChangeList,
             "addMaintainer" => ActionEnum::AddMaintainer,
             "addAdmin" => ActionEnum::AddAdmin,
             "deleteRepo" => ActionEnum::DeleteRepo,
             "deleteIssue" => ActionEnum::DeleteIssue,
-            "deleteMergeRequest" => ActionEnum::DeleteMergeRequest,
+            "deleteChangeList" => ActionEnum::DeleteChangeList,
             _ => ActionEnum::UnprotectedRequest,
         }
     }
@@ -218,7 +218,7 @@ mod test {
             app_context
                 .is_authorized(
                     &anyone,
-                    r#"Action::"approveMergeRequest""#.parse::<SaturnEUid>().unwrap(),
+                    r#"Action::"approveChangeList""#.parse::<SaturnEUid>().unwrap(),
                     &resource,
                     Context::empty()
                 )
@@ -229,7 +229,7 @@ mod test {
             app_context
                 .is_authorized(
                     &maintainer,
-                    r#"Action::"approveMergeRequest""#.parse::<SaturnEUid>().unwrap(),
+                    r#"Action::"approveChangeList""#.parse::<SaturnEUid>().unwrap(),
                     &resource,
                     Context::empty()
                 )
@@ -720,7 +720,7 @@ mod admin_source {
         "addAdmin",
         "deleteRepo",
         "deleteIssue",
-        "deleteMergeRequest",
+        "deleteChangeList",
     ];
 
     fn entities_with_admin(admin: &str) -> Entities {
@@ -972,7 +972,7 @@ mod push_matrix {
         for entities in [fixture(true), fixture(false)] {
             assert!(allows(&entities, READER, "viewRepo"));
             assert!(allows(&entities, READER, "pullRepo"));
-            assert!(allows(&entities, READER, "createMergeRequest"));
+            assert!(allows(&entities, READER, "createChangeList"));
             assert!(
                 !allows(&entities, READER, "pushRepo"),
                 "a reader proposes changes; it does not write to the repository"
@@ -1030,7 +1030,7 @@ mod push_matrix {
             "pullRepo",
             "forkRepo",
             "openIssue",
-            "createMergeRequest",
+            "createChangeList",
         ] {
             assert!(
                 allows(&public, OUTSIDER, action),
@@ -1039,6 +1039,49 @@ mod push_matrix {
             assert!(
                 allows(&private, READER, action),
                 "reader block still grants {action}"
+            );
+        }
+    }
+
+    #[test]
+    fn mrcl03_changelist_actions_preserve_exact_role_sets() {
+        let public = fixture(false);
+        let private = fixture(true);
+
+        // (action, role, allowed_on_private, allowed_on_public)
+        let matrix: &[(&str, &str, bool, bool)] = &[
+            // createChangeList: public anyone, plus readers (and inherited maintainer/admin)
+            ("createChangeList", ADMIN, true, true),
+            ("createChangeList", MAINTAINER, true, true),
+            ("createChangeList", READER, true, true),
+            ("createChangeList", OUTSIDER, false, true),
+            // editChangeList: maintainers (and inherited admin)
+            ("editChangeList", ADMIN, true, true),
+            ("editChangeList", MAINTAINER, true, true),
+            ("editChangeList", READER, false, false),
+            ("editChangeList", OUTSIDER, false, false),
+            // approveChangeList: maintainers (and inherited admin)
+            ("approveChangeList", ADMIN, true, true),
+            ("approveChangeList", MAINTAINER, true, true),
+            ("approveChangeList", READER, false, false),
+            ("approveChangeList", OUTSIDER, false, false),
+            // deleteChangeList: admins only
+            ("deleteChangeList", ADMIN, true, true),
+            ("deleteChangeList", MAINTAINER, false, false),
+            ("deleteChangeList", READER, false, false),
+            ("deleteChangeList", OUTSIDER, false, false),
+        ];
+
+        for (action, role, on_private, on_public) in matrix {
+            assert_eq!(
+                allows(&private, role, action),
+                *on_private,
+                "{role} performing {action} on private repo"
+            );
+            assert_eq!(
+                allows(&public, role, action),
+                *on_public,
+                "{role} performing {action} on public repo"
             );
         }
     }
@@ -1381,7 +1424,7 @@ mod snapshot_matrix {
             &before,
             &after,
             r#"User::"dim2""#,
-            r#"Action::"approveMergeRequest""#,
+            r#"Action::"approveChangeList""#,
             true,
             false,
             "维二 users[].parents 移出 matainer",
@@ -1521,7 +1564,7 @@ mod snapshot_matrix {
             &before,
             &after,
             r#"User::"dim7""#,
-            r#"Action::"approveMergeRequest""#,
+            r#"Action::"approveChangeList""#,
             true,
             false,
             "维七 repos[].maintainers 组引用改指",

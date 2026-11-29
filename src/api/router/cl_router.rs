@@ -490,7 +490,7 @@ fn with_no_store_cache_control(mut resp: Response) -> Response {
     get,
     params(
         ("link", description = "CL link"),
-        ("action" = String, Query, description = "CI operation scope: 'read' (viewRepo) or 'write' (editMergeRequest)"),
+        ("action" = String, Query, description = "CI operation scope: 'read' (viewRepo) or 'write' (editChangeList)"),
     ),
     path = "/{link}/ci-authz",
     responses(
@@ -564,7 +564,7 @@ async fn evaluate_cl_ci_authz(
 
     let cedar_action = match action {
         "read" => "viewRepo",
-        "write" => "editMergeRequest",
+        "write" => "editChangeList",
         _ => unreachable!("parse_ci_authz_action restricts to read|write"),
     };
 

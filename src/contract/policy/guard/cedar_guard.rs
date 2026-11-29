@@ -675,37 +675,37 @@ mod tests {
     /// route added or renamed without updating the mapping shows up here.
     const UN23_MATRIX: &[(&str, &str, ActionEnum)] = &[
         ("POST", "/cl/list", ActionEnum::UnprotectedRequest),
-        ("POST", "/cl/labels", ActionEnum::EditMergeRequest),
-        ("POST", "/cl/assignees", ActionEnum::EditMergeRequest),
-        ("POST", "/cl/ABC123/reopen", ActionEnum::EditMergeRequest),
-        ("POST", "/cl/ABC123/close", ActionEnum::EditMergeRequest),
-        ("POST", "/cl/ABC123/merge", ActionEnum::ApproveMergeRequest),
+        ("POST", "/cl/labels", ActionEnum::EditChangeList),
+        ("POST", "/cl/assignees", ActionEnum::EditChangeList),
+        ("POST", "/cl/ABC123/reopen", ActionEnum::EditChangeList),
+        ("POST", "/cl/ABC123/close", ActionEnum::EditChangeList),
+        ("POST", "/cl/ABC123/merge", ActionEnum::ApproveChangeList),
         // UN-24 brought this entry point under authorization; it used to be
         // unmapped and hardcoded a "system" actor.
         (
             "POST",
             "/cl/ABC123/merge-no-auth",
-            ActionEnum::ApproveMergeRequest,
+            ActionEnum::ApproveChangeList,
         ),
-        ("POST", "/cl/ABC123/comment", ActionEnum::EditMergeRequest),
-        ("POST", "/cl/ABC123/title", ActionEnum::EditMergeRequest),
-        ("POST", "/cl/ABC123/status", ActionEnum::EditMergeRequest),
+        ("POST", "/cl/ABC123/comment", ActionEnum::EditChangeList),
+        ("POST", "/cl/ABC123/title", ActionEnum::EditChangeList),
+        ("POST", "/cl/ABC123/status", ActionEnum::EditChangeList),
         (
             "POST",
             "/cl/ABC123/update-branch",
-            ActionEnum::EditMergeRequest,
+            ActionEnum::EditChangeList,
         ),
         ("POST", "/cl/ABC123/files-changed", ActionEnum::ViewRepo),
-        ("POST", "/cl/ABC123/reviewers", ActionEnum::EditMergeRequest),
+        ("POST", "/cl/ABC123/reviewers", ActionEnum::EditChangeList),
         (
             "POST",
             "/cl/ABC123/reviewer/approve",
-            ActionEnum::ApproveMergeRequest,
+            ActionEnum::ApproveChangeList,
         ),
         (
             "POST",
             "/cl/ABC123/review/resolve",
-            ActionEnum::EditMergeRequest,
+            ActionEnum::EditChangeList,
         ),
         ("GET", "/cl/ABC123/detail", ActionEnum::ViewRepo),
         // MC-07: the CL commits listing endpoint (GET /cl/{link}/commits).
@@ -718,11 +718,7 @@ mod tests {
         // POST/DELETE on the same path change it. Keying on the path alone
         // could only ever get one of the three right.
         ("GET", "/cl/ABC123/reviewers", ActionEnum::ViewRepo),
-        (
-            "DELETE",
-            "/cl/ABC123/reviewers",
-            ActionEnum::EditMergeRequest,
-        ),
+        ("DELETE", "/cl/ABC123/reviewers", ActionEnum::EditChangeList),
     ];
 
     #[test]
@@ -745,8 +741,8 @@ mod tests {
             .0;
 
         assert_eq!(read, ActionEnum::ViewRepo);
-        assert_eq!(write, ActionEnum::EditMergeRequest);
-        assert_eq!(remove, ActionEnum::EditMergeRequest);
+        assert_eq!(write, ActionEnum::EditChangeList);
+        assert_eq!(remove, ActionEnum::EditChangeList);
         assert_ne!(
             read, write,
             "reading and changing the reviewer list are different actions"
@@ -756,7 +752,7 @@ mod tests {
     #[test]
     fn un23_an_unmapped_method_does_not_inherit_another_methods_action() {
         // `/{link}/merge` is only registered for POST. A PUT to the same path
-        // must not pick up `approveMergeRequest` from the POST entry.
+        // must not pick up `approveChangeList` from the POST entry.
         let (action, _) = resolve_cl_action("PUT", "/cl/ABC123/merge").unwrap();
         assert_eq!(action, ActionEnum::UnprotectedRequest);
     }
@@ -779,7 +775,7 @@ mod tests {
     fn un23_the_method_key_is_case_insensitive() {
         let lower = resolve_cl_action("post", "/cl/ABC123/merge").unwrap().0;
         let upper = resolve_cl_action("POST", "/cl/ABC123/merge").unwrap().0;
-        assert_eq!(lower, ActionEnum::ApproveMergeRequest);
+        assert_eq!(lower, ActionEnum::ApproveChangeList);
         assert_eq!(lower, upper);
     }
 
@@ -800,7 +796,7 @@ mod tests {
 
         let response = authorization_denied(
             "someone",
-            "approveMergeRequest",
+            "approveChangeList",
             MegaError::Other("denied".to_string()),
         )
         .into_response();
@@ -823,7 +819,7 @@ mod tests {
         assert_eq!(link, "ABC123");
 
         let (action, _) = resolve_cl_action("POST", "/api/v1/cl/ABC123/merge").unwrap();
-        assert_eq!(action, ActionEnum::ApproveMergeRequest);
+        assert_eq!(action, ActionEnum::ApproveChangeList);
 
         // Non-CL paths under the same prefix stay unprotected.
         let (action, _) = resolve_cl_action("POST", "/api/v1/merge-queue/add").unwrap();
@@ -842,7 +838,7 @@ mod tests {
     #[test]
     fn un24_merge_no_auth_is_mapped_like_merge() {
         let (action, link) = resolve_cl_action("POST", "/cl/ABC123/merge-no-auth").unwrap();
-        assert_eq!(action, ActionEnum::ApproveMergeRequest);
+        assert_eq!(action, ActionEnum::ApproveChangeList);
         assert_eq!(link, "ABC123");
         assert_eq!(
             action,
@@ -1084,12 +1080,12 @@ mod tests {
         let patterns: HashMap<String, String> = HashMap::from([
             (
                 "/{link}/approve".to_string(),
-                "approveMergeRequest".to_string(),
+                "approveChangeList".to_string(),
             ),
-            ("/{link}/close".to_string(), "editMergeRequest".to_string()),
+            ("/{link}/close".to_string(), "editChangeList".to_string()),
             (
                 "/{link}/review/delete".to_string(),
-                "editMergeRequest".to_string(),
+                "editChangeList".to_string(),
             ),
         ]);
 
@@ -1097,14 +1093,14 @@ mod tests {
         let result = match_operation(suffix, &patterns);
         assert_eq!(
             result,
-            Some((ActionEnum::ApproveMergeRequest, "my-cl-link".to_string()))
+            Some((ActionEnum::ApproveChangeList, "my-cl-link".to_string()))
         );
 
         let suffix = "/another-cl-link/close";
         let result = match_operation(suffix, &patterns);
         assert_eq!(
             result,
-            Some((ActionEnum::EditMergeRequest, "another-cl-link".to_string()))
+            Some((ActionEnum::EditChangeList, "another-cl-link".to_string()))
         );
 
         let suffix = "/no-match-link/delete";
@@ -1115,7 +1111,7 @@ mod tests {
         let result = match_operation(suffix, &patterns);
         assert_eq!(
             result,
-            Some((ActionEnum::EditMergeRequest, "path/subpath".to_string()))
+            Some((ActionEnum::EditChangeList, "path/subpath".to_string()))
         );
     }
 }
