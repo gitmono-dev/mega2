@@ -8,7 +8,10 @@ use serde::{Deserialize, Serialize};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{
-    api::{MonoApiServiceState, api_doc::CODE_PREVIEW},
+    api::{
+        MonoApiServiceState, api_common::group_permission::ensure_admin, api_doc::CODE_PREVIEW,
+        oauth::WriteActor,
+    },
     ceres::model::{
         change_list::MuiTreeNode,
         commit::{
@@ -43,17 +46,22 @@ pub fn routers() -> OpenApiRouter<MonoApiServiceState> {
     responses(
         (status = 200, description = "Update commit binding information successfully",
          body = CommonResult<CommitBindingResponse>, content_type = "application/json"),
+        (status = 400, description = "Invalid request"),
+        (status = 401, description = "Authentication required"),
+        (status = 403, description = "Admin permission required"),
         (status = 404, description = "Commit not found"),
-        (status = 400, description = "Invalid request")
     ),
     tag = CODE_PREVIEW
 )]
 #[axum::debug_handler]
 async fn update_commit_binding(
+    WriteActor(user): WriteActor,
     State(state): State<MonoApiServiceState>,
     Path(sha): Path<String>,
     Json(request): Json<UpdateCommitBindingRequest>,
 ) -> Result<Json<CommonResult<CommitBindingResponse>>, ApiError> {
+    ensure_admin(&state, &user).await?;
+
     let commit_binding_storage = state.storage.commit_binding_storage();
 
     // Derive final username from request (ignore username when explicitly anonymous)
@@ -229,5 +237,324 @@ fn resolve_selector_path(
         Ok(PathBuf::from("/"))
     } else {
         Ok(PathBuf::from(raw))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use axum::{
+        body::{Body, to_bytes},
+        http::{Method, Request, StatusCode},
+    };
+    use sea_orm::{ActiveModelTrait, Set};
+    use tower::ServiceExt;
+
+    use super::routers;
+    use crate::{
+        api::{
+            MonoApiServiceState,
+            oauth::{
+                api_store::{BrowserSessionStore, FixedUserSessionStore},
+                model::LoginUser,
+            },
+        },
+        callisto::access_token,
+        ceres::api_service::cache::GitObjectCache,
+        config::reload::ConfigHandle,
+        contract::policy::entitystore::SharedEntityStore,
+        jupiter::{
+            storage::base_storage::StorageConnector, utils::id_generator::ensure_initialized,
+        },
+    };
+
+    static REDIS_PREFIX_COUNTER: AtomicUsize = AtomicUsize::new(0);
+    const TEST_SHA: &str = "0123456789abcdef0123456789abcdef01234567";
+
+    fn login_user(name: &str) -> LoginUser {
+        LoginUser {
+            website_user_id: format!("website-{name}"),
+            username: name.to_owned(),
+            avatar_url: String::new(),
+            email: format!("{name}@example.invalid"),
+        }
+    }
+
+    async fn commit_test_state(
+        admins: Vec<&str>,
+        session_store: BrowserSessionStore,
+    ) -> (tempfile::TempDir, MonoApiServiceState) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut storage = crate::jupiter::tests::test_storage(temp.path()).await;
+        let mut config = (*storage.config()).clone();
+        config.monorepo.admin = admins.into_iter().map(str::to_owned).collect();
+        let config = Arc::new(config);
+        storage.config_handle = ConfigHandle::from_arc(config.clone());
+        storage.config = config;
+
+        let git_service = crate::jupiter::service::git_service::GitService {
+            obj_storage: crate::jupiter::storage::object_storage::mock_object_storage(),
+        };
+        storage.git_service = git_service.clone();
+        storage.mono_service = crate::jupiter::service::mono_service::MonoService {
+            mono_storage: storage.mono_storage(),
+            git_service,
+        };
+        storage
+            .mono_service
+            .init_monorepo(&storage.config().monorepo)
+            .await
+            .expect("init_monorepo seeds /.mega_cedar.json");
+
+        let redis_url =
+            std::env::var("MEGA_REDIS__URL").unwrap_or_else(|_| "redis://127.0.0.1:16379".into());
+        let prefix = format!(
+            "brh15-test-{}-{}",
+            std::process::id(),
+            REDIS_PREFIX_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let state = MonoApiServiceState {
+            session_store,
+            git_object_cache: Arc::new(GitObjectCache {
+                connection: ::redis::aio::ConnectionManager::new_lazy_with_config(
+                    ::redis::Client::open(redis_url).expect("open redis client"),
+                    ::redis::aio::ConnectionManagerConfig::new(),
+                )
+                .expect("lazy connection manager"),
+                prefix,
+            }),
+            listen_addr: "http://127.0.0.1:0".to_owned(),
+            entity_store: Arc::new(SharedEntityStore::new()),
+            storage,
+        };
+        (temp, state)
+    }
+
+    async fn seed_pat(state: &MonoApiServiceState, username: &str, token: &str) {
+        ensure_initialized();
+        let model = access_token::ActiveModel {
+            id: Set(crate::common::utils::generate_id()),
+            username: Set(username.to_owned()),
+            token: Set(token.to_owned()),
+            created_at: Set(chrono::Utc::now().naive_utc()),
+        };
+        model
+            .insert(state.storage.user_storage().get_connection())
+            .await
+            .expect("insert access_token");
+    }
+
+    fn put_binding_request(
+        sha: &str,
+        body: serde_json::Value,
+        cookie: Option<&str>,
+        bearer: Option<&str>,
+    ) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method(Method::PUT)
+            .uri(format!("/commits/{sha}/binding"))
+            .header("content-type", "application/json");
+        if let Some(c) = cookie {
+            builder = builder.header("cookie", c);
+        }
+        if let Some(tok) = bearer {
+            builder = builder.header("authorization", format!("Bearer {tok}"));
+        }
+        builder
+            .body(Body::from(body.to_string()))
+            .expect("build PUT binding request")
+    }
+
+    #[tokio::test]
+    async fn binding_rejects_anonymous() {
+        let (_temp, state) = commit_test_state(vec!["alice"], BrowserSessionStore::Anonymous).await;
+        let (router, _openapi) = routers().with_state(state).split_for_parts();
+
+        let resp = router
+            .clone()
+            .oneshot(put_binding_request(
+                TEST_SHA,
+                serde_json::json!({"username": "mallory", "is_anonymous": false}),
+                None,
+                None,
+            ))
+            .await
+            .expect("anonymous PUT binding response");
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        let invalid_bearer_resp = router
+            .oneshot(put_binding_request(
+                TEST_SHA,
+                serde_json::json!({"username": "mallory", "is_anonymous": false}),
+                None,
+                Some("bot_invalid_token"),
+            ))
+            .await
+            .expect("invalid bearer PUT binding response");
+        assert_eq!(invalid_bearer_resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn binding_rejects_non_admin() {
+        // Non-admin via cookie session
+        let (_temp1, state1) = commit_test_state(
+            vec!["alice"],
+            BrowserSessionStore::Fixed(FixedUserSessionStore {
+                user: login_user("bob"),
+            }),
+        )
+        .await;
+        let (router1, _) = routers().with_state(state1).split_for_parts();
+        let resp1 = router1
+            .oneshot(put_binding_request(
+                TEST_SHA,
+                serde_json::json!({"username": "bob", "is_anonymous": false}),
+                Some("better-auth.session_token=bob"),
+                None,
+            ))
+            .await
+            .expect("non-admin cookie PUT binding response");
+        assert_eq!(resp1.status(), StatusCode::FORBIDDEN);
+
+        // Non-admin via Mono PAT
+        let (_temp2, state2) =
+            commit_test_state(vec!["alice"], BrowserSessionStore::Anonymous).await;
+        seed_pat(&state2, "bob", "pat_brh15_non_admin").await;
+        let (router2, _) = routers().with_state(state2).split_for_parts();
+        let resp2 = router2
+            .oneshot(put_binding_request(
+                TEST_SHA,
+                serde_json::json!({"username": "bob", "is_anonymous": false}),
+                None,
+                Some("pat_brh15_non_admin"),
+            ))
+            .await
+            .expect("non-admin PAT PUT binding response");
+        assert_eq!(resp2.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn binding_rejection_keeps_row() {
+        let (_temp, state) = commit_test_state(vec!["alice"], BrowserSessionStore::Anonymous).await;
+        seed_pat(&state, "bob", "pat_brh15_keep_row").await;
+        state
+            .storage
+            .commit_binding_storage()
+            .upsert_binding(TEST_SHA, Some("original-owner".to_owned()), false)
+            .await
+            .expect("seed original commit binding");
+
+        let (router, _) = routers().with_state(state.clone()).split_for_parts();
+
+        // Anonymous attempt (401)
+        let anon_resp = router
+            .clone()
+            .oneshot(put_binding_request(
+                TEST_SHA,
+                serde_json::json!({"username": "attacker", "is_anonymous": false}),
+                None,
+                None,
+            ))
+            .await
+            .expect("anonymous response");
+        assert_eq!(anon_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Non-admin attempt (403)
+        let non_admin_resp = router
+            .oneshot(put_binding_request(
+                TEST_SHA,
+                serde_json::json!({"username": "attacker", "is_anonymous": false}),
+                None,
+                Some("pat_brh15_keep_row"),
+            ))
+            .await
+            .expect("non-admin response");
+        assert_eq!(non_admin_resp.status(), StatusCode::FORBIDDEN);
+
+        let row = state
+            .storage
+            .commit_binding_storage()
+            .find_by_sha(TEST_SHA)
+            .await
+            .expect("query commit binding")
+            .expect("original commit binding row must still exist");
+        assert_eq!(row.matched_username.as_deref(), Some("original-owner"));
+        assert!(!row.is_anonymous);
+    }
+
+    #[tokio::test]
+    async fn binding_admin_updates() {
+        // Admin via cookie session
+        let (_temp, state) = commit_test_state(
+            vec!["alice"],
+            BrowserSessionStore::Fixed(FixedUserSessionStore {
+                user: login_user("alice"),
+            }),
+        )
+        .await;
+        state
+            .storage
+            .commit_binding_storage()
+            .upsert_binding(TEST_SHA, Some("original-owner".to_owned()), false)
+            .await
+            .expect("seed initial binding");
+        let (router, _) = routers().with_state(state.clone()).split_for_parts();
+
+        let resp = router
+            .clone()
+            .oneshot(put_binding_request(
+                TEST_SHA,
+                serde_json::json!({"username": "rebound-user", "is_anonymous": false}),
+                Some("better-auth.session_token=alice"),
+                None,
+            ))
+            .await
+            .expect("admin PUT binding response");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), 1024 * 64)
+            .await
+            .expect("read response body");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("parse JSON");
+        assert_eq!(json["req_result"], true);
+        assert_eq!(json["data"]["username"], "rebound-user");
+
+        let row = state
+            .storage
+            .commit_binding_storage()
+            .find_by_sha(TEST_SHA)
+            .await
+            .expect("query updated binding")
+            .expect("updated binding row");
+        assert_eq!(row.matched_username.as_deref(), Some("rebound-user"));
+        assert!(!row.is_anonymous);
+
+        // Admin via Mono PAT updating to explicit anonymous
+        let (_temp2, state2) =
+            commit_test_state(vec!["alice"], BrowserSessionStore::Anonymous).await;
+        seed_pat(&state2, "alice", "pat_brh15_admin").await;
+        let (router2, _) = routers().with_state(state2.clone()).split_for_parts();
+        let resp2 = router2
+            .oneshot(put_binding_request(
+                TEST_SHA,
+                serde_json::json!({"username": "ignored", "is_anonymous": true}),
+                None,
+                Some("pat_brh15_admin"),
+            ))
+            .await
+            .expect("admin PAT PUT binding response");
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let row2 = state2
+            .storage
+            .commit_binding_storage()
+            .find_by_sha(TEST_SHA)
+            .await
+            .expect("query PAT updated binding")
+            .expect("PAT updated binding row");
+        assert_eq!(row2.matched_username, None);
+        assert!(row2.is_anonymous);
     }
 }

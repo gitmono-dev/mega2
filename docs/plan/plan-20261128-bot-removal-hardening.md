@@ -1734,7 +1734,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** `PUT /commits/{sha}/binding` 改用 `WriteActor` + `ensure_admin`，鉴权先于读写。该路由只在 review 挂载。唯一行为轴：binding 管理鉴权。本卡自 BRH-07 拆出。
 
@@ -1748,16 +1748,16 @@ PY
 
 **Acceptance criteria:**
 
-- [ ] 匿名请求返回 401（new）。
-- [ ] 非管理员请求返回 403（new）。
-- [ ] 拒绝之后 binding 不变（new）。
-- [ ] 管理员修改成功（new）。
+- [x] 匿名请求返回 401（new，`binding_rejects_anonymous` 通过，覆盖无凭据与非法 Bearer）。
+- [x] 非管理员请求返回 403（new，`binding_rejects_non_admin` 通过，覆盖普通用户 cookie 会话与 Mono PAT）。
+- [x] 拒绝之后 binding 不变（new，`binding_rejection_keeps_row` 通过，401 与 403 拒绝后既有 `commit_auths` 行不变）。
+- [x] 管理员修改成功（new，`binding_admin_updates` 通过，覆盖管理员 cookie 会话与 Mono PAT 更新）。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::commit_router::'`（含 `(new)` 用例：`binding_rejects_anonymous`、`binding_rejects_non_admin`、`binding_rejection_keeps_row`、`binding_admin_updates`）
-- [ ] review 取证服务上执行 `curl -s -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -d '{"username":"x","is_anonymous":false}' "$BASE/api/v1/commits/0000000000000000000000000000000000000000/binding"`，输出 `401`。
-- [ ] 按「响应码声明纯内存核验」管道执行 `curl --noproxy '*' -fsS "$BASE/api/openapi.json" | jq -e`，断言 review OpenAPI 中该操作声明了 401 与 403（不落盘 spec）。
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::commit_router::'`（4 passed / 0 failed，含全部 4 个 `(new)` 用例：`binding_rejects_anonymous`、`binding_rejects_non_admin`、`binding_rejection_keeps_row`、`binding_admin_updates`）
+- [x] review 取证服务上执行 `curl -s -o /dev/null -w '%{http_code}' -X PUT -H 'content-type: application/json' -d '{"username":"x","is_anonymous":false}' "$BASE/api/v1/commits/0000000000000000000000000000000000000000/binding"`，输出 `401`（实测 `ANON_PUT_BINDING_HTTP=401`）。
+- [x] 按「响应码声明纯内存核验」管道执行 `curl --noproxy '*' -fsS "$BASE/api/openapi.json" | jq -e '.paths["/api/v1/commits/{sha}/binding"].put.responses | (has("401") and has("403"))'`，输出 `true`（不落盘 spec；另核验 storage-only 37 路由 SHA-256 `f8c9e0b872b711d6513699360cf390171283c366e95d75a5beb691267d7d1d60` diff 为空）。
 
 **Dependencies:** BRH-26
 
@@ -3077,7 +3077,8 @@ R3（Claude）：
 - **BRH-14（2026-11-29T12:31Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `a18b7836746456792c32535932927ba7a0e2592e`，PGP + DCO）；在 `src/api/router/tag_router.rs` 的 `create_tag` 与 `delete_tag` 接入 `MaybeWriteActor` + `write_requester`，删除 `src/api/router/preview_router.rs` 中的 `trunk_write_requester` 兼容包装并机械重命名两处直调单测（`delete_entry_calls_write_requester`、`tag_writes_call_write_requester`，断言不变）；在 `tests/integration_api_write_trunk.rs` 为 `tag_review_form_no_trunk_gate` 挂载会话桩并新增 3 个匿名 401 集成用例（`review_tag_rejects_anonymous`、`review_tag_rejection_keeps_refs`、`review_tag_rejection_keeps_rows`），同步更新 `authz.md`/`authz.en.md` 并清零 `directory-entry-api.md` 中的 `trunk_write_requester` 引用；`fmt`/`clippy` 0 警告，`tag_router::` 3/3、`preview_router::` 8/8、`integration_api_write_trunk` 84/84、零命中守卫 `OK: zero hits`、storage-only 37 路由 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1）。
 - **BRH-07（2026-11-29T13:28Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `52e74e0bfa522172abb6fb28ff91344a253db115`，PGP + DCO）；在 `src/api/router/preview_router.rs` 新增 `bind_review_author` 并在全部 4 个产品写 handler 调用服务前将 review 载荷 `author_username` 覆盖为认证主体（trunk 原样保留，未触碰 `editing.rs` 与 `handler.rs`）；在 `tests/integration_api_write_trunk.rs` 新增多用户会话桩与 4 个具名集成用例（`review_author_is_actor` 覆盖全部 4 路由 `mega_cl.username` 归属，`review_binding_is_actor` 覆盖全部 4 路由 `commit_auths`），同步双语 `authz` 文档；`fmt`/`clippy` 0 警告、`api::router::preview_router::` 8/8、`integration_api_write_trunk` 88/88、`libra diff --stat src/` 仅含 `preview_router.rs`、双形态运行时 OpenAPI 核验（`review` 101 路由 SHA-256 `11eb433415d42636731e57b62557be7f1384f244ccc4d99d7cb558bfe02fe7a9` 仅差已删 8 条 bot 路由，`storage-only` 37 路由 diff 为空）；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
 - **BRH-24（2026-11-29T13:58Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `0fc0f38291a60255ef902084f17d828089028a7e`，PGP + DCO）；在 `src/api/router/preview_router.rs` 新增 review 显式 `TryReuse(Some(link))` 预检 `precheck_explicit_cl_reuse` 与 `resolve_save_edit_build_repo_path`（复用 `MonoServiceLogic::subtree_ref_path` + `resolve_build_repo_root` 及 `handler.rs:30-52` 回落语义）：CL 不存在返回 404，跨用户/非 `Open`/`save_edit` `build_repo_path` 不符在进入服务层前返回 403（零 DB/对象写入），trunk 跳过预检；未触碰 `editing.rs`/`handler.rs`/`code_edit/`/`mono_storage.rs`；在 `tests/integration_api_write_trunk.rs` 新增 8 个具名集成用例（对象存储用例含 `ObjectKey::default_sharding()` 正向见证与分片 OID 路径零写入校验），同步更新 `authz*.md`、`directory-entry-api.md`、`errors*.md`；`fmt`/`clippy` 0 警告、`preview_router::` 8/8、`integration_api_write_trunk` 96/96、双形态运行时 OpenAPI diff 为空（review 101 / storage-only 37）；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
-- **BRH-26（2026-11-29T14:43Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`）；在 `mono_service.rs` 新增 `save_blobs_with_txn`（`save_blobs` 委托其传 `None`）、`mono_storage.rs` 新增 `get_commit_by_hash_in_txn`、`code_edit/model.rs` 新增 `collect_cl_chain_in_txn` / `update_existing_cl_in_txn`、`code_edit/on_edit.rs` 新增 `update_locked_cl_for_edit_in_txn`、`editing.rs` 新增 `lock_explicit_reuse_cl_in_txn`（`SET LOCAL lock_timeout = '5s'` + `SELECT … FOR UPDATE`，`SQLSTATE 55P03` → `[code:503]`，缺失/非 `Open`/非属主/路径不符 → `[code:409]`，含 `#[cfg(test)] pub(crate) fn set_before_reuse_lock_hook` 并发故障注入钩子）与共享单事务入口 `commit_explicit_reuse_in_txn` 并接入 `editing.rs::commit_tree_update` 与 `handler.rs::save_file_edit`（锁定复核先于 `put_objects` 与 DB 行写入）；同步更新 `authz*.md`、`directory-entry-api.md`、`errors*.md`；`fmt`/`clippy` 0 警告，`ceres::code_edit::` 15/15、`ceres::api_service::mono_api_service::` 127/127、`integration_api_write_trunk` 99/99（含真实生产 5s `lock_timeout` 503 与缺失父目录 409 剥离前缀断言，零生产测试开关）；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2），作精确 PGP + DCO 本地提交。
+- **BRH-26（2026-11-29T14:43Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `7a328c56c5a22425065ae0bc0e819d83e29bfb9c`，PGP + DCO）；在 `mono_service.rs` 新增 `save_blobs_with_txn`（`save_blobs` 委托其传 `None`）、`mono_storage.rs` 新增 `get_commit_by_hash_in_txn`、`code_edit/model.rs` 新增 `collect_cl_chain_in_txn` / `update_existing_cl_in_txn`、`code_edit/on_edit.rs` 新增 `update_locked_cl_for_edit_in_txn`、`editing.rs` 新增 `lock_explicit_reuse_cl_in_txn`（`SET LOCAL lock_timeout = '5s'` + `SELECT … FOR UPDATE`，`SQLSTATE 55P03` → `[code:503]`，缺失/非 `Open`/非属主/路径不符 → `[code:409]`，含 `#[cfg(test)] pub(crate) fn set_before_reuse_lock_hook` 并发故障注入钩子）与共享单事务入口 `commit_explicit_reuse_in_txn` 并接入 `editing.rs::commit_tree_update` 与 `handler.rs::save_file_edit`（锁定复核先于 `put_objects` 与 DB 行写入）；同步更新 `authz*.md`、`directory-entry-api.md`、`errors*.md`；`fmt`/`clippy` 0 警告，`ceres::code_edit::` 15/15、`ceres::api_service::mono_api_service::` 127/127、`integration_api_write_trunk` 99/99（含真实生产 5s `lock_timeout` 503 与缺失父目录 409 剥离前缀断言，零生产测试开关）；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
+- **BRH-15（2026-11-29T15:01Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`）；在 `src/api/router/commit_router.rs` 为 `PUT /commits/{sha}/binding` 接入 `WriteActor` + `ensure_admin`（鉴权先于任何存储读写）并补充 `#[utoipa::path]` 401/403 声明，新增 4 个具名单测（`binding_rejects_anonymous`、`binding_rejects_non_admin`、`binding_rejection_keeps_row`、`binding_admin_updates`），同步更新 `docs/manual/authz.md` 与 `docs/manual/authz.en.md`；`fmt`/`clippy` 0 警告，`api::router::commit_router::` 4/4；运行时取证：review 匿名 `PUT /api/v1/commits/0000.../binding` 返回 `401`、纯内存 OpenAPI 401/403 核验 `true`、storage-only 37 路由基线 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2），作精确 PGP + DCO 本地提交。
 
 ### 基线
 
