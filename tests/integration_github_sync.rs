@@ -20604,3 +20604,173 @@ async fn live_same_case_repo_absence_verify() {
 
     srv.abort();
 }
+
+/// `OX-210` VER-1 (AC-1..AC-7):
+/// - Accepts ONLY same-UUID `OX-40` `KeyCleanupEvidence` (AC-1), `OX-41` `RepoCleanupEvidence` (AC-2),
+///   and `OX-212` `LocalCleanupProof` (AC-3).
+/// - Holds open (`allow_exit == false`) when any proof is missing or cross-UUID (AC-4),
+///   including when an operator done marker is present (AC-5: wake-only, zero proofs generated).
+/// - Preserves `OX-39` original FAIL outcome (`decision == "terminal_fail"`, exit 5) even when
+///   all three cleanup proofs are satisfied (AC-6).
+/// - Emits same-UUID `TerminalPassProofCandidate` ONLY when all three proofs AND positive push
+///   result hold, leaving final exit 0 to `OX-376` + `OX-379` (AC-7).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_same_case_terminal_gate() {
+    use std::io::Write as _;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_a = "21000001-1111-4222-8333-444444444444";
+    let run_b = "21000002-1111-4222-8333-555555555555";
+
+    let key_ev = |uuid: &str| {
+        serde_json::json!({
+            "kind": "KeyCleanupEvidence",
+            "run_uuid": uuid,
+            "key_absent": true,
+            "observed_key_get_status": 404,
+        })
+    };
+    let repo_ev = |uuid: &str| {
+        serde_json::json!({
+            "kind": "RepoCleanupEvidence",
+            "run_uuid": uuid,
+            "repo_absent_observed": true,
+            "path_get_status": 404,
+            "graphql_node_is_null": true,
+        })
+    };
+    let local_ev = |uuid: &str| {
+        serde_json::json!({
+            "kind": "LocalCleanupProof",
+            "run_uuid": uuid,
+            "checks": {
+                "private_key": "absent",
+                "vault_secret": "absent",
+                "test_db": "absent",
+            },
+        })
+    };
+
+    let eval_gate = |payload: serde_json::Value| -> (Option<i32>, serde_json::Value, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg("--evaluate-same-case-terminal-gate")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        (
+            out.status.code(),
+            v,
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // AC-4 & AC-5: Forged/present operator done marker with missing proofs -> stays hold_open!
+    let (code_done, v_done, _) = eval_gate(serde_json::json!({
+        "expected_run_uuid": run_a,
+        "operator_done_marker": { "schema_version": 1, "run_uuid": run_a, "done": true },
+        "original_push_outcome": { "status": "pass" },
+        "key_cleanup_evidence": null,
+        "repo_cleanup_evidence": null,
+        "local_cleanup_proof": null,
+    }));
+    assert_eq!(code_done, Some(4));
+    assert_eq!(v_done["decision"], "hold_open");
+    assert_eq!(v_done["allow_exit"], false);
+    assert_eq!(v_done["marker_generated_any_proof"], false);
+    assert!(v_done["terminal_pass_proof_candidate"].is_null());
+
+    // AC-1..AC-4: Cross-UUID for each of the 3 restricted proofs stays hold_open.
+    let cross_cases = [
+        (
+            "cross_key",
+            key_ev(run_b),
+            repo_ev(run_a),
+            local_ev(run_a),
+            "key_cleanup_evidence",
+        ),
+        (
+            "cross_repo",
+            key_ev(run_a),
+            repo_ev(run_b),
+            local_ev(run_a),
+            "repo_cleanup_evidence",
+        ),
+        (
+            "cross_local",
+            key_ev(run_a),
+            repo_ev(run_a),
+            local_ev(run_b),
+            "local_cleanup_proof",
+        ),
+    ];
+    for (label, k, r, l, expected_missing) in cross_cases {
+        let (code, v, _) = eval_gate(serde_json::json!({
+            "expected_run_uuid": run_a,
+            "operator_done_marker": { "schema_version": 1, "run_uuid": run_a },
+            "original_push_outcome": { "status": "pass" },
+            "key_cleanup_evidence": k,
+            "repo_cleanup_evidence": r,
+            "local_cleanup_proof": l,
+        }));
+        assert_eq!(code, Some(4), "case {label} must hold open");
+        assert_eq!(v["decision"], "hold_open");
+        assert_eq!(v["missing_proofs"], serde_json::json!([expected_missing]));
+        assert!(v["terminal_pass_proof_candidate"].is_null());
+    }
+
+    // AC-6: All three same-UUID proofs present, but original push FAILED -> exits with preserved FAIL (code 5).
+    let (code_fail, v_fail, err_fail) = eval_gate(serde_json::json!({
+        "expected_run_uuid": run_a,
+        "operator_done_marker": { "schema_version": 1, "run_uuid": run_a },
+        "original_push_outcome": { "status": "fail", "failure_reason": "gs15_report_error" },
+        "key_cleanup_evidence": key_ev(run_a),
+        "repo_cleanup_evidence": repo_ev(run_a),
+        "local_cleanup_proof": local_ev(run_a),
+    }));
+    assert_eq!(code_fail, Some(5));
+    assert_eq!(v_fail["decision"], "terminal_fail");
+    assert_eq!(v_fail["preserved_failure_reason"], "gs15_report_error");
+    assert!(v_fail["terminal_pass_proof_candidate"].is_null());
+    assert!(err_fail.contains("preserved_original_fail:gs15_report_error"));
+
+    // AC-7: All three same-UUID proofs + positive push -> TerminalPassProofCandidate (exit 0 gated by OX-376/379).
+    let (code_pass, v_pass, _) = eval_gate(serde_json::json!({
+        "expected_run_uuid": run_a,
+        "operator_done_marker": { "schema_version": 1, "run_uuid": run_a },
+        "original_push_outcome": { "status": "pass" },
+        "key_cleanup_evidence": key_ev(run_a),
+        "repo_cleanup_evidence": repo_ev(run_a),
+        "local_cleanup_proof": local_ev(run_a),
+    }));
+    assert_eq!(code_pass, Some(0));
+    assert_eq!(v_pass["decision"], "terminal_pass_candidate");
+    assert_eq!(v_pass["requires_ox376_archive_and_ox379_exit_gate"], true);
+    assert_eq!(
+        v_pass["terminal_pass_proof_candidate"]["kind"],
+        "TerminalPassProofCandidate"
+    );
+    assert_eq!(v_pass["terminal_pass_proof_candidate"]["run_uuid"], run_a);
+    assert_eq!(
+        v_pass["terminal_pass_proof_candidate"]["key_cleanup_verified"],
+        true
+    );
+    assert_eq!(
+        v_pass["terminal_pass_proof_candidate"]["repo_cleanup_verified"],
+        true
+    );
+    assert_eq!(
+        v_pass["terminal_pass_proof_candidate"]["local_cleanup_verified"],
+        true
+    );
+}

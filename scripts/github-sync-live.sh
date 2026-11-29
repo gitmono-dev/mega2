@@ -4655,6 +4655,143 @@ print(json.dumps({
 '
 }
 
+# OX-210 AC-1..AC-7: Single terminal exit decision gate for the original
+# held-open live case. Requires ALL THREE same-UUID restricted proofs:
+# OX-40 KeyCleanupEvidence (AC-1), OX-41 RepoCleanupEvidence (AC-2), and
+# OX-212 LocalCleanupProof (AC-3). Operator done marker is wake-only and
+# never generates any proof (AC-5). Holds open (non-zero exit 4) while any
+# proof is missing or mismatched (AC-4). Preserves OX-39 original push FAIL
+# even when all three cleanup proofs succeed (exit 5, AC-6). Emits
+# `TerminalPassProofCandidate` ONLY when all three proofs AND positive push
+# outcome hold, noting that process exit 0 still requires OX-376 archive +
+# OX-379 exit gate (AC-7). Pure offline; zero GitHub access.
+evaluate_same_case_terminal_gate_from_stdin() {
+    python3 -c '
+import json, re, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+def emit_and_exit(obj, code, reason):
+    print(json.dumps(obj))
+    if reason:
+        print(f"guard_stage=same_case_terminal_gate guard_reason={reason}", file=sys.stderr)
+    sys.exit(code)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    emit_and_exit({"kind": "TerminalGateDecision", "decision": "hold_open", "allow_exit": False, "terminal_pass_proof_candidate": None}, 4, "invalid_envelope_json")
+
+if not isinstance(env, dict):
+    emit_and_exit({"kind": "TerminalGateDecision", "decision": "hold_open", "allow_exit": False, "terminal_pass_proof_candidate": None}, 4, "invalid_envelope_type")
+
+expected_uuid = env.get("expected_run_uuid")
+if not isinstance(expected_uuid, str) or not UUID_RE.match(expected_uuid):
+    emit_and_exit({"kind": "TerminalGateDecision", "decision": "hold_open", "allow_exit": False, "terminal_pass_proof_candidate": None}, 4, "invalid_expected_run_uuid")
+
+# AC-5: Operator done marker is strictly a wake signal and never produces any proof.
+_marker = env.get("operator_done_marker")
+
+missing = []
+
+# AC-1: Same-UUID OX-40 KeyCleanupEvidence.
+key_ev = env.get("key_cleanup_evidence")
+key_ok = (
+    isinstance(key_ev, dict)
+    and key_ev.get("kind") == "KeyCleanupEvidence"
+    and key_ev.get("run_uuid") == expected_uuid
+    and key_ev.get("key_absent") is True
+    and key_ev.get("observed_key_get_status") == 404
+)
+if not key_ok:
+    missing.append("key_cleanup_evidence")
+
+# AC-2: Same-UUID OX-41 RepoCleanupEvidence.
+repo_ev = env.get("repo_cleanup_evidence")
+repo_ok = (
+    isinstance(repo_ev, dict)
+    and repo_ev.get("kind") == "RepoCleanupEvidence"
+    and repo_ev.get("run_uuid") == expected_uuid
+    and repo_ev.get("repo_absent_observed") is True
+    and repo_ev.get("path_get_status") == 404
+    and repo_ev.get("graphql_node_is_null") is True
+)
+if not repo_ok:
+    missing.append("repo_cleanup_evidence")
+
+# AC-3: Same-UUID OX-212 LocalCleanupProof.
+local_ev = env.get("local_cleanup_proof")
+checks = local_ev.get("checks") if isinstance(local_ev, dict) else None
+local_ok = (
+    isinstance(local_ev, dict)
+    and local_ev.get("kind") == "LocalCleanupProof"
+    and local_ev.get("run_uuid") == expected_uuid
+    and isinstance(checks, dict)
+    and checks.get("private_key") == "absent"
+    and checks.get("vault_secret") == "absent"
+    and checks.get("test_db") == "absent"
+)
+if not local_ok:
+    missing.append("local_cleanup_proof")
+
+# AC-4: Hold open if any restricted same-UUID proof is absent or invalid.
+if missing:
+    joined_missing = chr(44).join(missing)
+    emit_and_exit({
+        "kind": "TerminalGateDecision",
+        "run_uuid": expected_uuid,
+        "decision": "hold_open",
+        "allow_exit": False,
+        "missing_proofs": missing,
+        "marker_generated_any_proof": False,
+        "terminal_pass_proof_candidate": None,
+    }, 4, f"awaiting_proofs:{joined_missing}")
+
+# AC-6 & AC-7: Inspect original push outcome (preserving OX-39 original FAIL).
+push_out = env.get("original_push_outcome")
+if not isinstance(push_out, dict) or push_out.get("status") not in ("pass", "fail"):
+    emit_and_exit({
+        "kind": "TerminalGateDecision",
+        "run_uuid": expected_uuid,
+        "decision": "hold_open",
+        "allow_exit": False,
+        "missing_proofs": ["original_push_outcome"],
+        "marker_generated_any_proof": False,
+        "terminal_pass_proof_candidate": None,
+    }, 4, "invalid_original_push_outcome")
+
+if push_out["status"] == "fail":
+    reason = push_out.get("failure_reason") or "original_push_failed"
+    emit_and_exit({
+        "kind": "TerminalGateDecision",
+        "run_uuid": expected_uuid,
+        "decision": "terminal_fail",
+        "allow_exit": True,
+        "preserved_failure_reason": reason,
+        "marker_generated_any_proof": False,
+        "terminal_pass_proof_candidate": None,
+    }, 5, f"preserved_original_fail:{reason}")
+
+# AC-7: Emit same-UUID TerminalPassProofCandidate; process exit 0 still gated by OX-376 & OX-379.
+emit_and_exit({
+    "kind": "TerminalGateDecision",
+    "run_uuid": expected_uuid,
+    "decision": "terminal_pass_candidate",
+    "allow_exit": False,
+    "requires_ox376_archive_and_ox379_exit_gate": True,
+    "marker_generated_any_proof": False,
+    "terminal_pass_proof_candidate": {
+        "kind": "TerminalPassProofCandidate",
+        "run_uuid": expected_uuid,
+        "key_cleanup_verified": True,
+        "repo_cleanup_verified": True,
+        "local_cleanup_verified": True,
+        "original_push_status": "pass",
+    },
+}, 0, "")
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live | --cleanup-only --run-uuid <uuid>]
@@ -4668,7 +4805,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--admit-repo-post-delete-read-permit|--verify-repo-absence|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
+            --worker-first-push|--worker-incremental-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--admit-repo-post-delete-read-permit|--verify-repo-absence|--evaluate-same-case-terminal-gate|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
                 mode="$1"
                 shift
                 ;;
@@ -4842,6 +4979,10 @@ main() {
     fi
     if [[ "$mode" == "--verify-repo-absence" ]]; then
         verify_repo_absence_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--evaluate-same-case-terminal-gate" ]]; then
+        evaluate_same_case_terminal_gate_from_stdin
         exit 0
     fi
 
