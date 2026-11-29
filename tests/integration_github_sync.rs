@@ -19785,3 +19785,151 @@ async fn live_operator_repo_target_guard() {
     assert_eq!(rest_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     srv.abort();
 }
+
+/// `OX-219` VER-1 (AC-1..AC-8):
+/// - Accepts ONLY same-run `OX-215` `RepoDeleteTargetProof` (AC-1), exact `owner/name`
+///   path targeting (AC-2), `OX-203` preflighted operator login (AC-3), HTTP 204 (AC-4),
+///   zero redirects (AC-5), and exactly 1 attempt (AC-6) to seal `RepoDeleteTranscript`
+///   (`proves_repo_absent == false`, `runner_delete_sent == 0`).
+/// - Rejects wrong owner/path, wrong operator, non-204, 307 redirect, repeat attempts,
+///   and missing fields with zero runner REST DELETE (AC-7, AC-8).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_operator_repo_delete_transcript_guard() {
+    use std::io::Write as _;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_a = "21900001-1111-4222-8333-444444444444";
+    let repo_a = format!("mega2-gs-live-{run_a}");
+
+    let rest_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rest_hits_srv = Arc::clone(&rest_hits);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let api_base = format!("http://{}", listener.local_addr().unwrap());
+    let srv = tokio::spawn(async move {
+        let app = axum::Router::new().fallback(move || {
+            let hits = Arc::clone(&rest_hits_srv);
+            async move {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            }
+        });
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = || {
+        serde_json::json!({
+            "expected_run_uuid": run_a,
+            "preflight_operator_login": "Alice-Dev",
+            "target_proof": {
+                "kind": "RepoDeleteTargetProof",
+                "run_uuid": run_a,
+                "namespace_kind": "personal",
+                "canonical_owner": "Alice-Dev",
+                "repo_name": repo_a,
+                "repo_id": 219001,
+                "repo_node_id": "R_kgDO_OX219",
+                "operator_login": "Alice-Dev",
+                "window_started_at": "2026-11-30T06:00:00Z",
+                "window_expires_at": "2026-11-30T06:30:00Z",
+            },
+            "delete_record": {
+                "run_uuid": run_a,
+                "operator_login": "Alice-Dev",
+                "canonical_owner": "Alice-Dev",
+                "repo_name": repo_a,
+                "delete_path": format!("/repos/Alice-Dev/{repo_a}"),
+                "delete_http_status": 204,
+                "delete_request_id": "REQ-OX219-001",
+                "delete_attempts": 1,
+                "redirect_count": 0,
+                "deleted_at": "2026-11-30T06:12:00Z",
+            },
+        })
+    };
+
+    let run_guard = |payload: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg("--guard-operator-repo-delete-transcript")
+            .env("MEGA_TEST_GITHUB_API_BASE", &api_base)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let (ok, stdout, stderr) = run_guard(base());
+    assert!(ok, "valid transcript must pass: {stderr}");
+    let tr: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(tr["kind"], "RepoDeleteTranscript");
+    assert_eq!(tr["run_uuid"], run_a);
+    assert_eq!(tr["delete_http_status"], 204);
+    assert_eq!(tr["delete_attempts"], 1);
+    assert_eq!(tr["redirect_count"], 0);
+    assert_eq!(tr["proves_repo_absent"], false);
+    assert_eq!(tr["runner_delete_sent"], 0);
+
+    let mut bad_cases: Vec<(&str, serde_json::Value, &str)> = Vec::new();
+    {
+        let mut p = base();
+        p["delete_record"]["canonical_owner"] = serde_json::json!("Wrong-Owner");
+        bad_cases.push(("wrong_owner", p, "delete_target_mismatch"));
+    }
+    {
+        let mut p = base();
+        p["delete_record"]["operator_login"] = serde_json::json!("Bob-Other");
+        bad_cases.push(("wrong_operator", p, "operator_login_mismatch"));
+    }
+    {
+        let mut p = base();
+        p["delete_record"]["delete_http_status"] = serde_json::json!(403);
+        bad_cases.push(("non_204", p, "delete_status_not_204"));
+    }
+    {
+        let mut p = base();
+        p["delete_record"]["redirect_count"] = serde_json::json!(1);
+        bad_cases.push(("redirect_307", p, "delete_redirect_forbidden"));
+    }
+    {
+        let mut p = base();
+        p["delete_record"]["delete_attempts"] = serde_json::json!(2);
+        bad_cases.push(("repeat_attempt", p, "delete_attempts_must_be_one"));
+    }
+    {
+        let mut p = base();
+        p["target_proof"] = serde_json::json!(null);
+        bad_cases.push((
+            "missing_proof",
+            p,
+            "missing_or_mismatched_ox215_target_proof",
+        ));
+    }
+
+    for (label, payload, expected_reason) in bad_cases {
+        let (ok_b, out_b, err_b) = run_guard(payload);
+        assert!(!ok_b, "case {label} must fail");
+        assert_eq!(out_b, "null");
+        assert!(
+            err_b.contains(&format!("guard_reason={expected_reason}")),
+            "case {label} stderr={err_b}"
+        );
+    }
+
+    assert_eq!(rest_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    srv.abort();
+}

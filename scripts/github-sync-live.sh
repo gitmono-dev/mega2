@@ -4028,6 +4028,114 @@ print(json.dumps({
 '
 }
 
+# OX-219 AC-1..AC-8: Operator repo DELETE 204 transcript admission guard.
+# Consumes ONLY a same-run OX-215 `RepoDeleteTargetProof` together with the
+# OX-203 preflighted operator login and single-shot name-path DELETE record:
+# enforces exact `/repos/{owner}/{repo}` targeting, operator identity match,
+# HTTP 204 status, zero redirects, and exactly 1 attempt. Seals
+# `RepoDeleteTranscript` (`proves_repo_absent=false`, `runner_delete_sent=0`)
+# for OX-228/OX-41; never sends remote REST DELETE.
+guard_operator_repo_delete_transcript_from_stdin() {
+    python3 -c '
+import json, re, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=operator_repo_delete_transcript guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+expected_uuid = env.get("expected_run_uuid")
+preflight_operator = env.get("preflight_operator_login")
+if not isinstance(expected_uuid, str) or not UUID_RE.match(expected_uuid):
+    fail("invalid_expected_run_uuid")
+if not isinstance(preflight_operator, str) or not preflight_operator.strip():
+    fail("missing_preflight_operator_login")
+
+# AC-1: Accept ONLY same-run OX-215 RepoDeleteTargetProof.
+proof = env.get("target_proof")
+if (
+    not isinstance(proof, dict)
+    or proof.get("kind") != "RepoDeleteTargetProof"
+    or proof.get("run_uuid") != expected_uuid
+    or not isinstance(proof.get("canonical_owner"), str) or not proof["canonical_owner"]
+    or proof.get("repo_name") != f"mega2-gs-live-{expected_uuid}"
+    or type(proof.get("repo_id")) is not int or proof["repo_id"] <= 0
+    or not isinstance(proof.get("repo_node_id"), str) or not proof["repo_node_id"].strip()
+    or proof.get("operator_login") != preflight_operator
+):
+    fail("missing_or_mismatched_ox215_target_proof")
+
+rec = env.get("delete_record")
+if not isinstance(rec, dict):
+    fail("missing_delete_record")
+
+# AC-2: DELETE record must target exact owner/name of target proof.
+owner = proof["canonical_owner"]
+repo_name = proof["repo_name"]
+expected_path = f"/repos/{owner}/{repo_name}"
+if (
+    rec.get("run_uuid") != expected_uuid
+    or rec.get("canonical_owner") != owner
+    or rec.get("repo_name") != repo_name
+    or rec.get("delete_path") != expected_path
+):
+    fail("delete_target_mismatch")
+
+# AC-3: Operator must match OX-203 preflighted named account.
+if rec.get("operator_login") != preflight_operator:
+    fail("operator_login_mismatch")
+
+# AC-4: Only HTTP 204 enters RepoDeleteTranscript.
+if type(rec.get("delete_http_status")) is not int or rec["delete_http_status"] != 204:
+    fail("delete_status_not_204")
+
+# AC-5: Redirect count must be strictly 0.
+if type(rec.get("redirect_count")) is not int or rec["redirect_count"] != 0:
+    fail("delete_redirect_forbidden")
+
+# AC-6: Same-run DELETE attempts must be strictly 1.
+if type(rec.get("delete_attempts")) is not int or rec["delete_attempts"] != 1:
+    fail("delete_attempts_must_be_one")
+
+req_id = rec.get("delete_request_id")
+deleted_at = rec.get("deleted_at")
+if not isinstance(req_id, str) or not req_id.strip() or not isinstance(deleted_at, str) or not deleted_at.endswith("Z"):
+    fail("incomplete_delete_receipt_metadata")
+
+# AC-7 & AC-8: Seal RepoDeleteTranscript (does NOT prove absence; zero runner DELETE).
+print(json.dumps({
+    "kind": "RepoDeleteTranscript",
+    "run_uuid": expected_uuid,
+    "namespace_kind": proof.get("namespace_kind"),
+    "canonical_owner": owner,
+    "repo_name": repo_name,
+    "repo_id": proof["repo_id"],
+    "repo_node_id": proof["repo_node_id"],
+    "operator_login": preflight_operator,
+    "delete_path": expected_path,
+    "delete_http_status": 204,
+    "delete_request_id": req_id,
+    "delete_attempts": 1,
+    "redirect_count": 0,
+    "deleted_at": deleted_at,
+    "window_started_at": proof.get("window_started_at"),
+    "window_expires_at": proof.get("window_expires_at"),
+    "proves_repo_absent": False,
+    "runner_delete_sent": 0,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live | --cleanup-only --run-uuid <uuid>]
@@ -4041,7 +4149,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
+            --worker-first-push|--worker-incremental-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
                 mode="$1"
                 shift
                 ;;
@@ -4195,6 +4303,10 @@ main() {
     fi
     if [[ "$mode" == "--guard-operator-repo-target" ]]; then
         guard_operator_repo_target_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--guard-operator-repo-delete-transcript" ]]; then
+        guard_operator_repo_delete_transcript_from_stdin
         exit 0
     fi
 
