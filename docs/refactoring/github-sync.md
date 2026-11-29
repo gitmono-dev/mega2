@@ -393,6 +393,11 @@ Additive migration `m20261129_000300_github_sync_outbox_fifo_lease`
 (`OX-179`) appends nullable `lease_owner TEXT`, nullable
 `lease_expires_at TIMESTAMPTZ`, and FIFO index
 `idx_github_sync_outbox_binding_fifo ON github_sync_outbox (binding_id, row_id)`.
+`GithubSyncOutboxStorage::claim_next_fifo` (`OX-34`) claims the oldest
+uncompleted row per binding (`ORDER BY row_id ASC LIMIT 1 FOR UPDATE SKIP LOCKED`),
+commits before returning `ClaimedOutboxRow` so no SQL lock is held across
+network I/O, never leapfrogs an active head lease, and preserves each row's
+frozen `remote` and `config_identity`.
 
 ### Q2 — pack closure and `have=[last_pushed]`
 

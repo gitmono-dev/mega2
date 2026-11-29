@@ -6,10 +6,13 @@
 //! the existing row idempotently, while any field mismatch fails closed with
 //! [`OutboxStorageError::IdentityConflict`] without altering the existing row.
 
-use std::ops::Deref;
+use std::{ops::Deref, time::Duration};
 
-use chrono::{DateTime, FixedOffset};
-use sea_orm::{ConnectionTrait, DbBackend, DbErr, Statement, Value};
+use chrono::{DateTime, FixedOffset, Utc};
+use sea_orm::{
+    ConnectionTrait, DatabaseConnection, DbBackend, DbErr, Statement, TransactionTrait, Value,
+};
+use uuid::Uuid;
 
 use crate::{
     callisto::github_sync_outbox::{self, OutboxRowCandidate, ValidatedOutboxRow},
@@ -58,6 +61,42 @@ impl OutboxInsertOutcome {
         match self {
             Self::Inserted(m) | Self::Deduplicated(m) => m,
         }
+    }
+}
+
+/// Claimed FIFO outbox row returned *after* the claim transaction has committed
+/// (`OX-34`), so callers perform network I/O without holding any SQL row lock.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClaimedOutboxRow {
+    pub model: github_sync_outbox::Model,
+    pub event: OutboxRowCandidate,
+    pub lease_token: String,
+    pub lease_expires_at: DateTime<FixedOffset>,
+}
+
+impl ClaimedOutboxRow {
+    pub fn row_id(&self) -> i64 {
+        self.model.row_id
+    }
+
+    pub fn queue_id(&self) -> i64 {
+        self.model.queue_id
+    }
+
+    pub fn binding_id(&self) -> &str {
+        &self.model.binding_id
+    }
+
+    pub fn path(&self) -> &str {
+        &self.event.identity.path
+    }
+
+    pub fn remote(&self) -> &str {
+        &self.event.identity.remote
+    }
+
+    pub fn config_identity(&self) -> &str {
+        &self.event.identity.config_identity
     }
 }
 
@@ -169,6 +208,92 @@ impl GithubSyncOutboxStorage {
                 existing_row_id: existing.row_id,
             })
         }
+    }
+
+    /// Claim the oldest uncompleted outbox row for `binding_id` in strict
+    /// `row_id ASC` FIFO order (`OX-34`).
+    ///
+    /// - Commits its short claim transaction before returning so zero SQL row
+    ///   locks are held across subsequent network I/O.
+    /// - Never leapfrogs an active (unexpired) leased head row for the same
+    ///   `binding_id`.
+    /// - Replaces `lease_owner` with a fresh unique token on every successful
+    ///   claim (including recovery after lease expiry).
+    /// - Preserves the row's frozen `path`, `remote`, and `config_identity`
+    ///   directly from `payload`.
+    pub async fn claim_next_fifo(
+        conn: &DatabaseConnection,
+        binding_id: &str,
+        lease_ttl: Duration,
+    ) -> Result<Option<ClaimedOutboxRow>, OutboxStorageError> {
+        let now = Utc::now();
+        Self::claim_next_fifo_at(conn, binding_id, now, lease_ttl).await
+    }
+
+    /// Deterministic-clock variant of [`Self::claim_next_fifo`] for lease
+    /// expiry and recovery testing.
+    pub async fn claim_next_fifo_at(
+        conn: &DatabaseConnection,
+        binding_id: &str,
+        now: DateTime<Utc>,
+        lease_ttl: Duration,
+    ) -> Result<Option<ClaimedOutboxRow>, OutboxStorageError> {
+        let chrono_ttl = chrono::Duration::from_std(lease_ttl).map_err(|e| {
+            OutboxStorageError::Other(format!("invalid outbox lease_ttl duration: {e}"))
+        })?;
+        let expires_at: DateTime<FixedOffset> = (now + chrono_ttl).into();
+        let now_fixed: DateTime<FixedOffset> = now.into();
+        let lease_token = Uuid::new_v4().to_string();
+
+        let txn = conn.begin().await?;
+        let claimed_qr = txn
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "WITH head AS (
+                    SELECT row_id, lease_owner, lease_expires_at
+                    FROM github_sync_outbox
+                    WHERE binding_id = $1
+                      AND completed_at IS NULL
+                    ORDER BY row_id ASC
+                    LIMIT 1
+                    FOR UPDATE SKIP LOCKED
+                )
+                UPDATE github_sync_outbox o
+                   SET lease_owner = $2,
+                       lease_expires_at = $3
+                  FROM head
+                 WHERE o.row_id = head.row_id
+                   AND (head.lease_owner IS NULL OR head.lease_expires_at <= $4)
+                RETURNING o.row_id, o.queue_id, o.binding_id, o.payload, o.completed_at, o.created_at, o.lease_owner, o.lease_expires_at",
+                [
+                    Value::from(binding_id.to_string()),
+                    Value::from(lease_token.clone()),
+                    Value::from(expires_at),
+                    Value::from(now_fixed),
+                ],
+            ))
+            .await?;
+        // Commit BEFORE decoding/returning so no SQL row lock survives past this point.
+        txn.commit().await?;
+
+        let Some(qr) = claimed_qr else {
+            return Ok(None);
+        };
+        let model = model_from_query_result(&qr)?;
+        let event = OutboxRowCandidate::from_model(&model)
+            .map_err(|e| OutboxStorageError::Other(e.to_string()))?;
+        let stored_expires_at = model.lease_expires_at.ok_or_else(|| {
+            OutboxStorageError::Other(format!(
+                "claimed outbox row {} missing lease_expires_at",
+                model.row_id
+            ))
+        })?;
+        Ok(Some(ClaimedOutboxRow {
+            model,
+            event,
+            lease_token,
+            lease_expires_at: stored_expires_at,
+        }))
     }
 }
 
@@ -412,5 +537,218 @@ mod tests {
                 .expect("base row still matches after conflict");
             assert_eq!(current, OutboxInsertOutcome::Deduplicated(seeded.clone()));
         }
+    }
+
+    #[tokio::test]
+    async fn fifo_reader_releases_sql_lock() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let storage = test_storage(tmp.path()).await;
+        let mono = storage.mono_storage();
+        let conn = mono.get_connection();
+
+        let r1 = sample_validated_row(
+            "/projects/alpha",
+            "org/alpha",
+            "ssh.github.com:443",
+            &"0".repeat(40),
+            &"1".repeat(40),
+            OutboxEventKind::Upsert,
+        );
+        let r2 = sample_validated_row(
+            "/projects/alpha",
+            "org/alpha",
+            "ssh.github.com:443",
+            &"1".repeat(40),
+            &"2".repeat(40),
+            OutboxEventKind::Upsert,
+        );
+
+        let txn = conn.begin().await.expect("begin seed");
+        let m1 = GithubSyncOutboxStorage::insert_in_txn(&txn, 1001, &r1)
+            .await
+            .expect("insert r1")
+            .model()
+            .clone();
+        let m2 = GithubSyncOutboxStorage::insert_in_txn(&txn, 1002, &r2)
+            .await
+            .expect("insert r2")
+            .model()
+            .clone();
+        txn.commit().await.expect("commit seed");
+        assert!(m2.row_id > m1.row_id);
+
+        // Claim FIFO head for bind-alpha.
+        let claimed =
+            GithubSyncOutboxStorage::claim_next_fifo(conn, "bind-alpha", Duration::from_secs(60))
+                .await
+                .expect("claim head")
+                .expect("row 1 claimed");
+        assert_eq!(claimed.row_id(), m1.row_id);
+        assert_eq!(claimed.queue_id(), 1001);
+
+        // Simulate network await while verifying a second connection can lock
+        // the claimed row with FOR UPDATE NOWAIT (proves claim txn committed
+        // and zero SQL row lock is held across network I/O).
+        let network_sim = tokio::spawn(async {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        });
+        let probe_txn = conn.begin().await.expect("second connection txn");
+        let probe_row = probe_txn
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT row_id, lease_owner FROM github_sync_outbox WHERE row_id = $1 FOR UPDATE NOWAIT",
+                [Value::from(m1.row_id)],
+            ))
+            .await
+            .expect("FOR UPDATE NOWAIT must succeed immediately (no row lock held during network await)")
+            .expect("row exists");
+        assert_eq!(
+            probe_row
+                .try_get::<Option<String>>("", "lease_owner")
+                .unwrap(),
+            Some(claimed.lease_token.clone())
+        );
+        probe_txn.rollback().await.expect("release probe");
+        network_sim.await.expect("network sim");
+
+        // While head row 1 is leased and uncompleted, a second claim does NOT leapfrog to row 2.
+        let blocked =
+            GithubSyncOutboxStorage::claim_next_fifo(conn, "bind-alpha", Duration::from_secs(60))
+                .await
+                .expect("second claim");
+        assert!(
+            blocked.is_none(),
+            "FIFO reader must not leapfrog an active leased head row"
+        );
+
+        // Mark row 1 completed -> FIFO reader now returns row 2 (and never returns completed row 1).
+        conn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE github_sync_outbox SET completed_at = now() WHERE row_id = $1",
+            [Value::from(m1.row_id)],
+        ))
+        .await
+        .expect("mark row 1 done");
+
+        let next =
+            GithubSyncOutboxStorage::claim_next_fifo(conn, "bind-alpha", Duration::from_secs(60))
+                .await
+                .expect("claim next")
+                .expect("row 2 claimed");
+        assert_eq!(next.row_id(), m2.row_id);
+        assert_eq!(next.queue_id(), 1002);
+    }
+
+    #[tokio::test]
+    async fn lease_claim_recovery_and_identity() {
+        let tmp = tempfile::TempDir::new().expect("tempdir");
+        let storage = test_storage(tmp.path()).await;
+        let mono = storage.mono_storage();
+        let conn = mono.get_connection();
+
+        // Insert two rows with distinct frozen remote & config_identity values on the same binding_id.
+        let r1 = sample_validated_row(
+            "/projects/alpha",
+            "org/alpha-old",
+            "ssh.github.com:443",
+            &"0".repeat(40),
+            &"1".repeat(40),
+            OutboxEventKind::Upsert,
+        );
+        let r2 = sample_validated_row(
+            "/projects/alpha",
+            "org/alpha-new",
+            "github.com:22",
+            &"1".repeat(40),
+            &"2".repeat(40),
+            OutboxEventKind::Upsert,
+        );
+        assert_ne!(r1.identity().remote, r2.identity().remote);
+        assert_ne!(r1.identity().config_identity, r2.identity().config_identity);
+
+        let txn = conn.begin().await.expect("seed txn");
+        let m1 = GithubSyncOutboxStorage::insert_in_txn(&txn, 2001, &r1)
+            .await
+            .expect("insert r1")
+            .model()
+            .clone();
+        let m2 = GithubSyncOutboxStorage::insert_in_txn(&txn, 2002, &r2)
+            .await
+            .expect("insert r2")
+            .model()
+            .clone();
+        txn.commit().await.expect("commit seed");
+
+        // AC-5: concurrent claimers racing on the same head row yield exactly one winner.
+        let t0 = Utc::now();
+        let (a, b) = tokio::join!(
+            GithubSyncOutboxStorage::claim_next_fifo_at(
+                conn,
+                "bind-alpha",
+                t0,
+                Duration::from_secs(30)
+            ),
+            GithubSyncOutboxStorage::claim_next_fifo_at(
+                conn,
+                "bind-alpha",
+                t0,
+                Duration::from_secs(30)
+            ),
+        );
+        let winners: Vec<ClaimedOutboxRow> = [a.expect("claim a"), b.expect("claim b")]
+            .into_iter()
+            .flatten()
+            .collect();
+        assert_eq!(
+            winners.len(),
+            1,
+            "concurrent claim must have exactly one winner"
+        );
+        let first_claim = winners[0].clone();
+        assert_eq!(first_claim.row_id(), m1.row_id);
+        // AC-3 + AC-4: frozen remote & config_identity preserved from row 1.
+        assert_eq!(first_claim.remote(), "org/alpha-old");
+        assert_eq!(first_claim.config_identity(), r1.identity().config_identity);
+
+        // AC-6: after lease expiry, uncompleted head row is recoverable with a new token.
+        let t_expired = t0 + chrono::Duration::seconds(31);
+        let recovered = GithubSyncOutboxStorage::claim_next_fifo_at(
+            conn,
+            "bind-alpha",
+            t_expired,
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("recover expired row")
+        .expect("row 1 recovered after expiry");
+        assert_eq!(recovered.row_id(), m1.row_id);
+        assert_ne!(
+            recovered.lease_token, first_claim.lease_token,
+            "recovery claim must issue a fresh lease token"
+        );
+        assert_eq!(recovered.remote(), "org/alpha-old");
+        assert_eq!(recovered.config_identity(), r1.identity().config_identity);
+
+        // Complete row 1 -> row 2 carries its own distinct frozen remote/config_identity.
+        conn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE github_sync_outbox SET completed_at = now() WHERE row_id = $1",
+            [Value::from(m1.row_id)],
+        ))
+        .await
+        .expect("complete row 1");
+
+        let second_row = GithubSyncOutboxStorage::claim_next_fifo_at(
+            conn,
+            "bind-alpha",
+            t_expired,
+            Duration::from_secs(30),
+        )
+        .await
+        .expect("claim row 2")
+        .expect("row 2 claimed");
+        assert_eq!(second_row.row_id(), m2.row_id);
+        assert_eq!(second_row.remote(), "org/alpha-new");
+        assert_eq!(second_row.config_identity(), r2.identity().config_identity);
     }
 }
