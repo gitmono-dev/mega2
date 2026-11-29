@@ -15166,3 +15166,183 @@ async fn live_create_201_manifest_commit() {
     assert_eq!(persisted_after["repo_id"], 144001);
     assert_eq!(persisted_after["repo_node_id"], "R_kgDOOX144OK");
 }
+
+/// `OX-226` VER-1 (AC-1..AC-6):
+/// - Write failures (`temp_write`), file/directory fsync failures (`temp_file_fsync`,
+///   `run_dir_fsync`), and rename crashes (`atomic_rename`) keep persisted state
+///   cleanly `unconfirmed` with zero half-confirmed fields.
+/// - `unconfirmed` records never produce a `CleanupTarget`, and GET-reported IDs
+///   never promote `unconfirmed` to `confirmed_201`.
+/// - Only a complete persisted `OX-144` `confirmed_201` manifest produces a
+///   `CleanupTarget` (`runner_delete_allowed == false`), with zero GitHub REST calls.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_confirmed_repo_crash_admission() {
+    use std::io::Write;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_root = tempfile::TempDir::new().expect("run root tempdir");
+
+    let run_mode =
+        |mode: &str, input: serde_json::Value, fault: Option<&str>| -> (bool, String, String) {
+            let mut cmd = std::process::Command::new(&script);
+            cmd.arg(mode)
+                .env("MEGA_TEST_GITHUB_RUN_ROOT", run_root.path())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            if let Some(f) = fault {
+                cmd.env("MEGA_TEST_GITHUB_FAULT_CONFIRM_STEP", f);
+            }
+            let mut child = cmd.spawn().expect("spawn mode");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(input.to_string().as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().expect("wait mode");
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+
+    let seed_manifest = |uuid: &str| -> String {
+        let repo_name = format!("mega2-gs-live-{uuid}");
+        let (ok, out, err) = run_mode(
+            "--persist-precreate-manifest-gate",
+            serde_json::json!({
+                "kind": "PrecreateManifestSafeDto",
+                "run_uuid": uuid,
+                "reusable": false,
+                "namespace_kind": "personal",
+                "canonical_owner": "Alice-Dev",
+                "repo_name": repo_name,
+                "created_at": "2026-11-30T05:27:00Z",
+                "deploy_key_public_fingerprint": "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
+                "repo_id_state": "unconfirmed",
+                "repo_id": null,
+                "repo_node_id": null,
+                "key_id_state": "unconfirmed",
+                "key_id": null,
+                "remote_delete_allowed": false,
+            }),
+            None,
+        );
+        assert!(ok, "seed failed: {err}");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        v["manifest_path"].as_str().unwrap().to_owned()
+    };
+
+    // AC-1..AC-4 & AC-6: All four crash/failure points keep state unconfirmed, no half-confirmed
+    // fields, and refuse CleanupTarget admission even when a GET-reported repo ID is passed.
+    for (idx, fault) in [
+        "temp_write",
+        "temp_file_fsync",
+        "atomic_rename",
+        "run_dir_fsync",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let uuid = format!("2260000{idx}-1111-4222-8333-444444444444");
+        let repo_name = format!("mega2-gs-live-{uuid}");
+        let mpath = seed_manifest(&uuid);
+
+        let (ok_commit, _out_c, _err_c) = run_mode(
+            "--commit-create-201-manifest",
+            serde_json::json!({
+                "manifest_path": mpath,
+                "proof": {
+                    "kind": "RepoIdentityProof",
+                    "source": "create_201",
+                    "run_uuid": uuid,
+                    "repo_id": 226000 + idx as i64,
+                    "node_id": format!("R_kgDOOX226_{idx}"),
+                    "owner": "Alice-Dev",
+                    "repo_name": repo_name,
+                    "full_name": format!("Alice-Dev/{repo_name}"),
+                },
+            }),
+            Some(fault),
+        );
+        assert!(!ok_commit, "fault {fault} must fail commit");
+
+        // Restart read directly from disk: must be purely unconfirmed (no partial fields).
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&mpath).unwrap()).unwrap();
+        assert_eq!(on_disk["repo_id_state"], "unconfirmed");
+        assert!(on_disk["repo_id"].is_null());
+        assert!(on_disk["repo_node_id"].is_null());
+
+        // Admission refuses CleanupTarget even when GET self-reported ID is supplied.
+        let (ok_admit, out_a, err_a) = run_mode(
+            "--admit-confirmed-repo-target",
+            serde_json::json!({
+                "manifest_path": mpath,
+                "get_reported_repo_id": 226000 + idx as i64,
+            }),
+            None,
+        );
+        assert!(!ok_admit, "unconfirmed after {fault} must not admit target");
+        assert_eq!(out_a.trim(), "null");
+        assert!(err_a.contains("guard_reason=unconfirmed_repo_cannot_admit_cleanup_target"));
+    }
+
+    // AC-4: Artificially corrupted half-confirmed manifest is also rejected.
+    let corrupt_uuid = "22600088-1111-4222-8333-444444444444";
+    let corrupt_path = seed_manifest(corrupt_uuid);
+    let mut corrupt_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&corrupt_path).unwrap()).unwrap();
+    corrupt_json["repo_id_state"] = serde_json::json!("confirmed_201");
+    corrupt_json["repo_id"] = serde_json::json!(226088);
+    // Missing repo_node_id -> half-confirmed!
+    std::fs::write(&corrupt_path, corrupt_json.to_string()).unwrap();
+    let (ok_corrupt, out_corrupt, err_corrupt) = run_mode(
+        "--admit-confirmed-repo-target",
+        serde_json::json!({ "manifest_path": corrupt_path }),
+        None,
+    );
+    assert!(!ok_corrupt);
+    assert_eq!(out_corrupt.trim(), "null");
+    assert!(err_corrupt.contains("guard_reason=half_confirmed_corrupt_manifest"));
+
+    // AC-5: Only a cleanly persisted OX-144 confirmed_201 manifest admits CleanupTarget.
+    let ok_uuid = "22600099-1111-4222-8333-444444444444";
+    let ok_repo = format!("mega2-gs-live-{ok_uuid}");
+    let ok_path = seed_manifest(ok_uuid);
+    let (ok_commit, _oc, ec) = run_mode(
+        "--commit-create-201-manifest",
+        serde_json::json!({
+            "manifest_path": ok_path,
+            "proof": {
+                "kind": "RepoIdentityProof",
+                "source": "create_201",
+                "run_uuid": ok_uuid,
+                "repo_id": 226099,
+                "node_id": "R_kgDOOX226OK",
+                "owner": "Alice-Dev",
+                "repo_name": ok_repo,
+                "full_name": format!("Alice-Dev/{ok_repo}"),
+            },
+        }),
+        None,
+    );
+    assert!(ok_commit, "commit failed: {ec}");
+
+    let (ok_admit, out_admit, err_admit) = run_mode(
+        "--admit-confirmed-repo-target",
+        serde_json::json!({ "manifest_path": ok_path }),
+        None,
+    );
+    assert!(ok_admit, "admit failed: {err_admit}");
+    let target: serde_json::Value = serde_json::from_str(&out_admit).expect("target json");
+    assert_eq!(target["kind"], "CleanupTarget");
+    assert_eq!(target["source"], "persisted_confirmed_201");
+    assert_eq!(target["runner_delete_allowed"], false);
+    assert_eq!(target["run_uuid"], ok_uuid);
+    assert_eq!(target["repo_id"], 226099);
+    assert_eq!(target["repo_node_id"], "R_kgDOOX226OK");
+}

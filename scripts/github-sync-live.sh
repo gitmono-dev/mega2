@@ -1589,6 +1589,84 @@ print(json.dumps({
 '
 }
 
+# OX-226 AC-1..AC-6: Crash/restart admission guard from persisted OX-144
+# manifest to CleanupTarget. Ignores uncommitted temp files, rejects half-
+# confirmed manifests, refuses to promote unconfirmed records using GET-
+# reported IDs, and emits CleanupTarget ONLY from a complete persisted
+# confirmed_201 record. Sends zero GitHub REST requests.
+admit_confirmed_repo_cleanup_target_from_stdin() {
+    python3 -c '
+import json, os, re, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=confirmed_repo_admission guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+manifest_path = env.get("manifest_path")
+if not isinstance(manifest_path, str) or not os.path.isfile(manifest_path):
+    fail("manifest_missing")
+
+try:
+    with open(manifest_path, "r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+except Exception:
+    fail("corrupt_manifest")
+
+if not isinstance(manifest, dict):
+    fail("corrupt_manifest")
+
+state = manifest.get("repo_id_state")
+repo_id = manifest.get("repo_id")
+node_id = manifest.get("repo_node_id")
+run_uuid = manifest.get("run_uuid")
+owner = manifest.get("canonical_owner")
+repo_name = manifest.get("repo_name")
+
+# AC-4 & AC-6: Unconfirmed state must have zero partial fields and can never be
+# promoted to confirmed by GET-reported IDs or produce a CleanupTarget (AC-3).
+if state == "unconfirmed":
+    if repo_id is not None or node_id is not None:
+        fail("half_confirmed_corrupt_manifest")
+    fail("unconfirmed_repo_cannot_admit_cleanup_target")
+
+if state != "confirmed_201":
+    fail("unknown_repo_id_state")
+
+# AC-4 & AC-5: Confirmed state must carry complete persisted repo_id + node_id + identity.
+if (
+    type(repo_id) is not int or repo_id <= 0
+    or not isinstance(node_id, str) or not node_id.strip() or node_id != node_id.strip()
+    or not isinstance(run_uuid, str) or not UUID_RE.match(run_uuid)
+    or not isinstance(owner, str) or not owner
+    or not isinstance(repo_name, str) or repo_name != f"mega2-gs-live-{run_uuid}"
+):
+    fail("half_confirmed_corrupt_manifest")
+
+print(json.dumps({
+    "kind": "CleanupTarget",
+    "source": "persisted_confirmed_201",
+    "runner_delete_allowed": False,
+    "run_uuid": run_uuid,
+    "repo_id": repo_id,
+    "repo_node_id": node_id,
+    "canonical_owner": owner,
+    "repo_name": repo_name,
+    "full_name": f"{owner}/{repo_name}",
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -1602,7 +1680,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest)
+            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target)
                 mode="$1"
                 shift
                 ;;
@@ -1672,6 +1750,10 @@ main() {
     fi
     if [[ "$mode" == "--commit-create-201-manifest" ]]; then
         commit_create_201_repo_manifest_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--admit-confirmed-repo-target" ]]; then
+        admit_confirmed_repo_cleanup_target_from_stdin
         exit 0
     fi
 
