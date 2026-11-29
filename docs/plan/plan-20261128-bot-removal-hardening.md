@@ -22,7 +22,7 @@
 **状态索引:** `docs/plan/plan-status.md`。
 - 推进卡片时在同一变更中同步该文件。
 - 成稿提交只在「计划一览」登记一行（`已排期`）。
-- `docs/plan/README.md`「文件列表」暂不登记：该文件带有他人未提交的模板 v2.6 改动，按 GC-12 不得混入。由 BRH-01 补登；若届时仍有他人改动，BRH-01 置为 `blocked`。
+- `docs/plan/README.md`「文件列表」暂不登记：该文件带有他人未提交的模板 v2.6 改动，按 GC-12 与用户 `2026-11-29T02:32Z` 明确指令（保留 4 个未提交模板文件原样不触碰）延后至 `DEFER-BRH-12`（由上述 4 文件入库后的下一次 `plan-status.md` 例行同步补登）。
 - 证据只写入本文件「实施证据汇总」或各卡 `Current evidence`。
 
 **终止链（按模板「使用规则」，执行前写入正文）:**
@@ -87,7 +87,7 @@
 
 ## 事实基线
 
-> 所有行号和源码锚点必须在开工当天刷新。本节核对于 2026-11-28 07:23 UTC，并于 2026-11-29 01:54 UTC 按 R4–R29 评审补充与刷新锚点：`Cargo.toml` `version = "0.44.0"`；`main...origin/main [ahead 9]`；外部参照均按模板要求 pin 至具体 revision 与核对日期（2026-11-28）并区分工作区未提交状态：
+> 所有行号和源码锚点必须在开工当天刷新。本节核对于 2026-11-28 07:23 UTC，并于 2026-11-29 01:54 UTC 按 R4–R29 评审补充与刷新锚点：`Cargo.toml` `version = "0.44.0"`（2026-11-29T02:43Z 合并 `origin/main` `9eaa193` 于 `3911bd3` 后起始执行基线刷新为 `v0.44.3`）；外部参照均按模板要求 pin 至具体 revision 与核对日期（2026-11-28，BRH-01 于 2026-11-29T02:37Z 刷新全量 sibling revision）并区分工作区未提交状态：
 > - `../megaui`：`0a4648e8621da6f1c8c7de0aa619d17dc5d1b01f`（2026-11-28 基线 pin；工作区仅含无关 `code-image`/`docs/plan/README.md` 未提交改动；2026-11-29 复核 `megaui` HEAD 已推进至 `58e29e334f612e546085ce3d4bd7a1bf2265a72c`，差异仅涉 CI 与契约测试，所引 `apps/web/lib/mega2-session.ts`、`packages/engine/src/services/mega2/cl-backend.ts`、`packages/engine/src/services/mega2/code-backend.ts`、`.github/workflows/docker.yml` 均未改动且无未提交改动，BRH-01 开工按 ER-02 刷新）；
 > - `../libra`：`e8088ac80cc7e0d2507dd7a1ae1d64dc4028553f`（工作区仅含无关 `cloud`/`benchmark` 未提交改动；所引 `src/internal/protocol/{lfs_client,mega2_auth,mega2_diag,mega2_entry,mega2_mutate,mega2_tag}.rs` 与 `src/command/mega2_browser/noninteractive.rs` 均无未提交改动）；
 > - `../libra-lvc02-main`：`76d2fdecfb1fc2262d172c65f544f87f2f3ff4bb`（工作区干净）；
@@ -235,6 +235,7 @@ CI 说明：
 | 2026-11-29 01:33:00 UTC | review R27（Codex FAIL；Claude PASS） | 彻底消除 BRH-34 A/B 验收与 C 阶段循环（`plan-template.md:227-231,287,289,310`）：将全部 C②–⑧ 发布动作与 C⑤ 后 `-n 6` 复核移出 BRH-34 的 `Acceptance criteria`/`Verification` 列表，归入不计数的「ER-04 全局门与 C/D 阶段证据」分段；BRH-34 的 A/B `Acceptance criteria` 收敛为 7 条严格原子、ER-05 之前可独立验证的判据（5 子卡 `locally-accepted`、5 子卡 ER-05 `PASS`、5 笔连续子卡提交、`lfs_router::`/`handler::`/`integration_git_lfs` 三组聚合测试、依据最终合并树 diff 人工撰写的仓外 release note 审阅稿，`AC=7/12`），`Verification` 为 5 条 A/B 核验（`VER=5/12`），并同步粒度审计表；按 G-05 在 BRH-21 正文与 `Current evidence` 显式写入其承接 BRH-34 及 5 张子卡 ADR-BRH-08 发布后 C/D 落账的职责并同步 ADR-BRH-08 | 无拆分 | 事实基线、ADR-BRH-08、粒度审计、BRH-34、BRH-21 |
 | 2026-11-29 01:45:00 UTC | review R28（Codex FAIL；Claude PASS） | 修正「运行时 OpenAPI 取证」步骤 5，去除 `/tmp/brh-openapi.json` 落盘，改为纯内存拉取、校验 HTTP 200 与 `paths` 非空并提取脱敏 `METHOD /path` 列表与 SHA-256 至内存变量 `$ROUTES`（满足 `plan-template.md:252` 无落盘 spec 要求），并同步 BRH-02、BRH-08、BRH-13 的内存守卫引用；采纳 Claude R28 全部 3 条 P2（明确 BRH-34 仓外 release note 审阅稿在验证结果段留 C③–④ 占位符并于 C③–④ 后仅追加事实结果再行 C⑧；明确 BRH-25 须先观察 BRH-23 D 全绿再进入 `REL-BRH-01` 不推送窗口及异常中止逆序回退规则；将 BRH-01/28/19/16 的 `libra status` 核验改为「相对开工前基线无写集外新增或修改」） | 无拆分 | 事实基线、ADR-BRH-08、发布分组与并发窗口、运行时 OpenAPI 取证、BRH-01/28/02/19/08/13/34/16 |
 | 2026-11-29 01:54:00 UTC | review R29（Codex FAIL；Claude PASS） | 修正 `REL-BRH-01`、BRH-25、BRH-34 与性能摘要中过宽的「任何对外发布镜像 / 首个对外发布点 BRH-34」表述，明确区分既有基线过渡期（早于 `REL-BRH-01` 的独立发布 BRH-02..BRH-23 不修改 `lfs_router.rs:587-621`，沿用 `v0.44.0` 既有基线且不提前宣称具备 32 MiB 上限，并于风险登记如实记账）与 `REL-BRH-01` 覆盖边界（首个包含 LFS PUT 变更的发布点 BRH-34 及之后全部发布同时具备 5 项防护与 GC-10 上界，家族内无未封顶中间发布态）；采纳 Claude R29 全部 3 条 P2（在「运行时 OpenAPI 取证」新增 `curl --noproxy '*' -fsS ... \| jq -e` 响应码纯内存管道核验配方并同步 BRH-05/15/09/12/13；BRH-02 补列 `cedar_guard.rs:327-328` 过时 bot 注释改写；步骤 2/5 增加 `NO_PROXY` 与 `ProxyHandler({})` 绕过本机系统代理） | 无拆分 | 事实基线、发布分组与并发窗口、运行时 OpenAPI 取证、BRH-02/05/15/09/12/13/25/34、风险登记、性能摘要 |
+| 2026-11-29 02:53:00 UTC | 执行前用户授权修订（2026-11-29T02:32Z）与 BRH-01 ER-05 R1 修订 | 用户明确批准豁免外部前置 `DEP-BRH-01`、`DEP-BRH-03`、`DEP-BRH-04`、`DEP-BRH-05`，并指示保留工作区 4 个未提交模板 v2.6 文件原样不提交（将 `docs/plan/README.md` 补登正式登记为 `DEFER-BRH-12`）；已于 `2026-11-29T02:43:58Z` 合并 `origin/main`（`9eaa193`，`v0.44.3`）至本地 `main`（提交 `3911bd3`，修复 `oci_router.rs:208` `registry_ping_allowed` 跨提交语义冲突）并恢复 4 文件；同步刷新文档职责、事实基线、Phase 0 进入条件、依赖登记表、BRH-01/28/19/11、实施证据汇总·基线与 DEFER-BRH-12 | 无拆分（外部前置豁免 + DEFER-BRH-12） | 文档职责、事实基线、Phase 0、依赖登记表、BRH-01、BRH-28、BRH-19、BRH-11、实施证据汇总·基线、DEFER-BRH-12 |
 
 R3 修订说明：
 - **新增卡：**
@@ -453,11 +454,11 @@ R3 修订说明：
 
 | ID | direction | 类型 | 对象 | Owner | 产物与判据 | 证据 | 超时与失败策略 |
 |---|---|---|---|---|---|---|---|
-| DEP-BRH-01 | incoming | 审批 / 外部运维 | 生产只读计数（含 `lfs_objects > 32 MiB` 统计）、网关日志、生产配置（含 MST/2 与 review `storage_type`）、bot 数据备份或处置确认，以及**由运维执行的生产未核实 active webhook 停用与其补偿恢复**：停用时记录受影响 `mega_webhook.id` 清单与变更单号（不入仓 `target_url`/`secret`），误停用时由运维按已登记 `mega_webhook.id` 幂等恢复 `active = true`（`UPDATE mega_webhook SET active = true WHERE id = <id> AND active = false`，窗口期漏投事件不自动补发；`webhook_router.rs:25-29` 无 PATCH 路由且 POST 重建会改变 `id` 与 `secret`，故仅采用按主键 SQL 幂等恢复） | mega2 运维负责人 | BRH-28 与 BRH-19 所需的审计结论、受影响 `mega_webhook.id` 清单/变更单号与补偿预案确认 | 两卡的 `Current evidence` | 等待上限 5 个工作日，超时后对应卡 `blocked` |
+| DEP-BRH-01 | incoming（用户于 2026-11-29T02:32Z 批准豁免） | 审批 / 外部运维 | 生产只读计数（含 `lfs_objects > 32 MiB` 统计）、网关日志、生产配置（含 MST/2 与 review `storage_type`）、bot 数据备份或处置确认，以及**由运维执行的生产未核实 active webhook 停用与其补偿恢复**：停用时记录受影响 `mega_webhook.id` 清单与变更单号（不入仓 `target_url`/`secret`），误停用时由运维按已登记 `mega_webhook.id` 幂等恢复 `active = true`（`UPDATE mega_webhook SET active = true WHERE id = <id> AND active = false`，窗口期漏投事件不自动补发；`webhook_router.rs:25-29` 无 PATCH 路由且 POST 重建会改变 `id` 与 `secret`，故仅采用按主键 SQL 幂等恢复） | mega2 运维负责人 | BRH-28 与 BRH-19 所需的审计结论、受影响 `mega_webhook.id` 清单/变更单号与补偿预案确认 | 两卡的 `Current evidence` | 等待上限 5 个工作日，超时后对应卡 `blocked` |
 | DEP-BRH-02 | outgoing | 跨计划 | megaui 新计划（DEFER-BRH-01） | megaui 维护者 | 承接计划存在 | 计划路径 | 不阻塞本计划 |
-| DEP-BRH-03 | incoming | 审批 / 外部变更 | 在第一次触发 `mono-engine-deploy` 的推送之前，二选一：① 维护者对该 workflow 加入有效控制（如手动审批 environment 或改为 tag 触发），使镜像推送受双仓放行规则约束；② 维护者正式修订 `AGENTS.md` 的放行规则，明确分支部署镜像不属于发布镜像。① 的 workflow 改动由维护者在本计划之外完成，完成后重新推导 D-ME 行 | mega2 维护者 | 控制已生效（workflow 文件或 environment 设置可核对），或规则修订已入库 | BRH-01 `Current evidence`（记录 commit 或设置截图摘要） | 等待上限 10 个工作日；超时或未满足时，BRH-02 及之后所有改动 `src/**`、`Cargo.*`、`config/**` 的卡 `blocked`，并向用户升级 |
-| DEP-BRH-04 | incoming | 审批 / 公告 | 弃用公告：在项目发布渠道公告 `/api/v1/bots*`、`merge-no-auth` 与 `mega2_core` 公开再导出的 `callisto` bot 实体/枚举（`src/lib.rs:11`）将被删除，并给出日期 | mega2 维护者 | 公告已发布，且已满 14 天 | BRH-01 `Current evidence`（记录公告位置与 UTC 时间） | 未满足时 BRH-02、BRH-04、BRH-08 `blocked` |
-| DEP-BRH-05 | incoming | 运维确认 | BRH-11 开工当日：① 全部实例已运行 BRH-03 及之后版本，没有旧代码写入 bot 表；② 刷新 BRH-28 的备份或处置确认 | mega2 运维负责人 | 两项确认均已登记 | BRH-11 `Current evidence` | 等待上限 5 个工作日，超时则 BRH-11 `blocked` |
+| DEP-BRH-03 | incoming（用户于 2026-11-29T02:32Z 批准豁免） | 审批 / 外部变更 | 在第一次触发 `mono-engine-deploy` 的推送之前，二选一：① 维护者对该 workflow 加入有效控制（如手动审批 environment 或改为 tag 触发），使镜像推送受双仓放行规则约束；② 维护者正式修订 `AGENTS.md` 的放行规则，明确分支部署镜像不属于发布镜像。① 的 workflow 改动由维护者在本计划之外完成，完成后重新推导 D-ME 行 | mega2 维护者 | 控制已生效（workflow 文件或 environment 设置可核对），或规则修订已入库 | BRH-01 `Current evidence`（记录 commit 或设置截图摘要） | 等待上限 10 个工作日；超时或未满足时，BRH-02 及之后所有改动 `src/**`、`Cargo.*`、`config/**` 的卡 `blocked`，并向用户升级 |
+| DEP-BRH-04 | incoming（用户于 2026-11-29T02:32Z 批准豁免） | 审批 / 公告 | 弃用公告：在项目发布渠道公告 `/api/v1/bots*`、`merge-no-auth` 与 `mega2_core` 公开再导出的 `callisto` bot 实体/枚举（`src/lib.rs:11`）将被删除，并给出日期 | mega2 维护者 | 公告已发布，且已满 14 天 | BRH-01 `Current evidence`（记录公告位置与 UTC 时间） | 未满足时 BRH-02、BRH-04、BRH-08 `blocked` |
+| DEP-BRH-05 | incoming（用户于 2026-11-29T02:32Z 批准豁免） | 审批 / 运维确认 | BRH-11 开工当日：① 全部实例已运行 BRH-03 及之后版本，没有旧代码写入 bot 表；② 刷新 BRH-28 的备份或处置确认 | mega2 运维负责人 | 两项确认均已登记 | BRH-11 `Current evidence` | 等待上限 5 个工作日，超时则 BRH-11 `blocked` |
 
 ### 发布分组与并发窗口
 
@@ -474,7 +475,7 @@ R3 修订说明：
 ### Phase 0: 审计与基线
 
 - **目标:** 给出 go/no-go 结论并登记基线。
-- **进入条件:** DEP-BRH-01、DEP-BRH-03 可用，DEP-BRH-04 公告已发布。
+- **进入条件:** DEP-BRH-01、DEP-BRH-03、DEP-BRH-04 均已获用户于 `2026-11-29T02:32Z` 明确批准豁免。
 - **退出条件:** BRH-01 与 BRH-28 完成，最终 go/no-go 结论为 go。
 
 ### Phase 1: 删除 bot 体系
@@ -638,9 +639,9 @@ PY
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
-**Description:** 核对全部外部源码调用方与 Rust 依赖方、登记 DEP-BRH-03 审批控制与 DEP-BRH-04 弃用公告时间、采集 review 与 storage-only 两种 profile 的运行时路由基线，并在 `docs/plan/README.md` 补登本计划。生产数据、webhook 存量、MST/2 配置与 LFS 体积兼容审计拆出由 BRH-28 承接并给出最终 go/no-go。唯一行为轴：代码与基线前置审计。本卡拆出 BRH-28。
+**Description:** 核对全部外部源码调用方与 Rust 依赖方、登记 DEP-BRH-03 审批控制与 DEP-BRH-04 弃用公告时间、采集 review 与 storage-only 两种 profile 的运行时路由基线，并在 `docs/plan/README.md` 补登本计划（按 2026-11-29T02:32Z 用户授权，因须保持 4 个他人未提交模板 v2.6 文件原样不提交，本卡豁免 `DEP-BRH-03`/`DEP-BRH-04` 并延后 `README.md` 补登）。生产数据、webhook 存量、MST/2 配置与 LFS 体积兼容审计拆出由 BRH-28 承接并给出最终 go/no-go。唯一行为轴：代码与基线前置审计。本卡拆出 BRH-28。
 
 **Out of scope:**
 - 生产表计数、备份确认、webhook 存量、30 天网关日志、生产 MST/2 与 LFS 兼容窗口审计及最终 go/no-go：由 BRH-28 承接。
@@ -650,47 +651,51 @@ PY
 
 | 事实 | 证据 |
 |---|---|
-| 调用方现状 | 「事实基线·外部调用方」 |
-| README 补登前提 | 本文档「文档职责」（第 25 行） |
+| 执行基线 | `main` 合并 `origin/main`（`9eaa193`，`v0.44.3`）后基线提交 `3911bd36f4eeadfb908079b6d720adefcc63edc2`（PGP 签名 + DCO，4 个模板 v2.6 文件保持未提交原样） |
+| 扫描 sibling 仓库 revision（2026-11-29T02:37Z） | `megaui@c4e1d7b6534ef2cce0e3b8c11a1ad28adb8ce7c1`、`libra@e8088ac80cc7e0d2507dd7a1ae1d64dc4028553f`、`libra-lvc02-main@76d2fdecfb1fc2262d172c65f544f87f2f3ff4bb`、`mega@c26d4093bf16e7e8e7b7e41789c6cd3b54400737`、`orion2@bf47e308f5b25056ccf6f526793dfc01976f08b6`、`deepseek-harness-libra-plugin@02b8398a`、`git-internal@2f85ebd3`、`git@750f5de7`、`libra-backend@1e47c65b`、`libra-skills@ea6ef078`、`libra-testcases@b8ad10bd`、`libvault-rs@8e765572`、`mega2-website@64fcbfea`、`megagent@1a8e0e49`、`monoui@af4455a0`、`qlean@ed507f5b`、`scorpiofs@72c16f6e`、`website@5f7af333` |
+| 调用方 allowlist 守卫（2026-11-29T02:37Z） | 全部命中严格落于四类 allowlist：① mega2 `scripts/`（4 文件）与 `tests/`（8 文件）；② `../libra` 与 `../libra-lvc02-main` 协议客户端与测试（各 13 文件）；③ `../mega`（16 文件）；④ `../orion2/scripts/ci/{run-blackbox,run-integration}.sh`。`megaui`/`megagent`/`libra-backend` 等零命中 |
+| 外部 Cargo 依赖零命中守卫（2026-11-29T02:37Z） | `rg` 返回退出码 1，`OK: zero hits`（外部依赖 `mega2` 的 crate 数为 0） |
+| 外部前提与 README 处置 | 用户于 `2026-11-29T02:32Z` 对话显式批准豁免 `DEP-BRH-03`（Harbor 放行控制）与 `DEP-BRH-04`（14 天弃用公告），并明确指示保持工作区 4 个未提交模板 v2.6 文件（含 `docs/plan/README.md`）原样不提交，故 `docs/plan/README.md` 索引补登延后至该 4 文件入库后补记 |
+| 双形态运行时 OpenAPI 基线（纯内存，不落盘 spec，2026-11-29T02:45Z） | `review`（`config/config-review.toml`，109 路由，含 `POST /api/v1/cl/list`，SHA-256 `367a8ee73802ae9dc7cb3d6add1593648ea4b1fa6ebe3ae2a5e946c3dc951c88`）；`storage-only`（`config/config-storage-only.toml`，37 路由，含 `POST /api/v1/path/provision`，SHA-256 `f8c9e0b872b711d6513699360cf390171283c366e95d75a5beb691267d7d1d60`）；临时库均已 `dropdb`，全文见「实施证据汇总·基线」 |
 
 **Acceptance criteria:**
 
-- [ ] 调用方扫描的命中与四类 allowlist 一致。
-- [ ] 登记已扫描 sibling 仓库的 revision。
-- [ ] 依赖 `mega2` 包（含改名依赖与 `package = "mega2"`）的外部 crate 数量为 0。
-- [ ] DEP-BRH-03 的控制生效或规则修订已登记。
-- [ ] DEP-BRH-04 的公告位置与 UTC 时间已登记。
-- [ ] review 形态运行时路由基线已写入「实施证据汇总·基线」。
-- [ ] storage-only 形态运行时路由基线已写入「实施证据汇总·基线」。
-- [ ] 在 `docs/plan/README.md` 补登本计划。
-- [ ] 本卡前置条件核对完毕，放行 BRH-28。
+- [x] 调用方扫描的命中与四类 allowlist 一致（2026-11-29T02:37Z 实测零越界命中）。
+- [x] 登记已扫描 sibling 仓库的 revision（见上表）。
+- [x] 依赖 `mega2` 包（含改名依赖与 `package = "mega2"`）的外部 crate 数量为 0（2026-11-29T02:37Z `OK: zero hits`）。
+- [x] [WAIVED] DEP-BRH-03 已按用户 `2026-11-29T02:32Z` 显式授权登记豁免（未改动生产 workflow 或 `AGENTS.md`）。
+- [x] [WAIVED] DEP-BRH-04 已按用户 `2026-11-29T02:32Z` 显式授权登记豁免（免除 14 天弃用公告等待窗口）。
+- [x] review 形态运行时路由基线已写入「实施证据汇总·基线」（109 路由，SHA-256 `367a8ee73802ae9dc7cb3d6add1593648ea4b1fa6ebe3ae2a5e946c3dc951c88`）。
+- [x] storage-only 形态运行时路由基线已写入「实施证据汇总·基线」（37 路由，SHA-256 `f8c9e0b872b711d6513699360cf390171283c366e95d75a5beb691267d7d1d60`）。
+- [x] [DEFERRED→DEFER-BRH-12] 按用户 `2026-11-29T02:32Z` 指令保持 4 个未提交模板 v2.6 文件原样不触碰，`docs/plan/README.md` 补登已正式移交 `DEFER-BRH-12`（由该 4 文件入库后的下一次 `plan-status.md` 例行同步承接）。
+- [x] 本卡前置条件核对完毕，放行 BRH-28。
 
 **Verification:**
 
-- [ ] allowlist 守卫：
+- [x] allowlist 守卫：
 
   ```bash
   rg -n "merge-no-auth|/api/v1/bots|/api/v1/webhooks|merge-queue/(add|retry)|commits/[^/]+/binding|/repo/clone|/create-entry|/delete-entry|/move-entry|/edit/save|/api/v1/tags|/artifacts/|/info/lfs/objects|/api/v2/" $(ls -d ../*/ | grep -v '/mega2/$') scripts tests --glob '*.{rs,ts,tsx,js,mjs,cjs,go,py,sh}' --glob '!**/node_modules/**' --glob '!**/target/**' --glob '!**/dist/**' --glob '!**/generated/**' --glob '!**/content/**' --glob '!**/docs/**' --glob '!**/.fixtures/**'
   ```
 
-  扫描限定为源码后缀（排除生成产物、站点内容、README/docs 与非源码文件），并锚定路径前导 `/`（避免子串误命中）。allowlist 的准入规则先于扫描确定，只允许以下四类：① mega2 自身 `tests/` 与 `scripts/`；② libra 与 libra-lvc02-main 的协议客户端及对应测试（`src/internal/protocol/{lfs_client,mega2_diag,mega2_entry,mega2_mutate,mega2_tag,mod}.rs` 及 `tests/{command/mega2_*,media_fastcdc_test}.rs`）；③ `../mega`（原 Mega 项目自身代码，不是 mega2 调用方）；④ `../orion2` 的 CI 脚本本地 `artifacts/` 目录路径（`scripts/ci/{run-blackbox,run-integration}.sh`，与 HTTP 无关）。
-- [ ] 零命中守卫：pattern `(^|\s)mega2(-core)?\s*=|package\s*=\s*"mega2"|\[(\w+-)?dependencies\.mega2(-core)?\]`，paths `$(ls -d ../*/ | grep -v '/mega2/$') --glob '**/Cargo.toml'`。
-- [ ] DEP-BRH-03 与 DEP-BRH-04 的确认已登记。
-- [ ] 按「运行时 OpenAPI 取证」生成两份基线，profile 断言通过。
-- [ ] 两份基线的 SHA-256 已登记。
-- [ ] `libra status --short --branch` 相对开工前基线无本卡写集以外的新增或修改（保留 GC-12 下开工前既有的他人未提交改动）。
+  扫描限定为源码后缀（排除生成产物、站点内容、README/docs 与非源码文件），并锚定路径前导 `/`（避免子串误命中）。allowlist 的准入规则先于扫描确定，只允许以下四类：① mega2 自身 `tests/` 与 `scripts/`；② libra 与 libra-lvc02-main 的协议客户端及对应测试（`src/internal/protocol/{lfs_client,mega2_diag,mega2_entry,mega2_mutate,mega2_tag,mod}.rs` 及 `tests/{command/mega2_*,media_fastcdc_test}.rs`）；③ `../mega`（原 Mega 项目自身代码，不是 mega2 调用方）；④ `../orion2` 的 CI 脚本本地 `artifacts/` 目录路径（`scripts/ci/{run-blackbox,run-integration}.sh`，与 HTTP 无关）。（2026-11-29T02:37Z 通过）
+- [x] 零命中守卫：pattern `(^|\s)mega2(-core)?\s*=|package\s*=\s*"mega2"|\[(\w+-)?dependencies\.mega2(-core)?\]`，paths `$(ls -d ../*/ | grep -v '/mega2/$') --glob '**/Cargo.toml'`。（2026-11-29T02:37Z `OK: zero hits`）
+- [x] DEP-BRH-03 与 DEP-BRH-04 的确认已登记（用户 2026-11-29T02:32Z 批准豁免）。
+- [x] 按「运行时 OpenAPI 取证」生成两份基线，profile 断言通过（2026-11-29T02:45Z，纯内存无落盘 spec）。
+- [x] 两份基线的 SHA-256 已登记（见「实施证据汇总·基线」）。
+- [x] `libra status --short --branch` 相对开工前基线无本卡写集以外的新增或修改（保留 GC-12 下开工前既有的他人未提交改动）。
 
-**Dependencies:** DEP-BRH-03、DEP-BRH-04（只需公告已发布）
+**Dependencies:** DEP-BRH-03、DEP-BRH-04（2026-11-29T02:32Z 用户批准豁免）
 
-**Deliverables:** 本计划中的代码审计段落与两份路由基线；`plan-status.md` 本卡行；`README.md` 中本计划所在行。
+**Deliverables:** 本计划中的代码审计段落与两份路由基线；`plan-status.md` 本卡行（`README.md` 按用户指示暂不触碰）。
 
-**Implementation write set:** `docs/plan/plan-20261128-bot-removal-hardening.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+**Implementation write set:** `docs/plan/plan-20261128-bot-removal-hardening.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`（本卡实际未改动 `README.md`）
 
 **Release write set:** `N/A`
 
 **Files likely touched:** 同上
 
-**Docs and compatibility impact:** `N/A`（只读审计与计划索引补登，无产品行为变更）。
+**Docs and compatibility impact:** `N/A`（只读审计，无产品行为变更）。
 
 **Rollback mode:** `revert`
 
@@ -712,10 +717,10 @@ PY
 
 **Lifecycle / Acceptance:** `pending` / 空
 
-**Description:** 接收 DEP-BRH-01 运维只读核查结果，登记生产 bot 四表行数与备份/处置确认、active webhook 存量与匿名订阅关闭结果、30 天网关日志、生产 MST/2 配置，以及生产 review `object_storage.storage_type` 与 `lfs_objects > 32 MiB` 兼容统计，结合 BRH-01 结果给出进入 M1 的最终 go/no-go 结论。唯一行为轴：生产现状与兼容窗口审计。本卡自 BRH-01 拆出。
+**Description:** 接收 DEP-BRH-01 运维只读核查结果（用户已于 `2026-11-29T02:32Z` 显式批准豁免 `DEP-BRH-01` 生产运维审计前置，本卡据该豁免登记结论并给出 M1 放行判定），登记生产 bot 四表行数与备份/处置确认、active webhook 存量与匿名订阅关闭结果、30 天网关日志、生产 MST/2 配置，以及生产 review `object_storage.storage_type` 与 `lfs_objects > 32 MiB` 兼容统计，结合 BRH-01 结果给出进入 M1 的最终 go/no-go 结论。唯一行为轴：生产现状与兼容窗口审计。本卡自 BRH-01 拆出。
 
 **Out of scope:**
-- 代码调用方扫描、路由基线与 README 补登：由 BRH-01 承接。
+- 代码调用方扫描与路由基线：已由 BRH-01 承接；`README.md` 补登已延后至 `DEFER-BRH-12`。
 - 生产备份、数据清理、未核实 webhook 停用及其误停用补偿恢复：均由运维在 DEP-BRH-01 中按 `mega_webhook.id` 执行与恢复，本卡不执行任何生产写操作，只记录结论。
 
 **Current evidence:**
@@ -1094,7 +1099,7 @@ PY
 - [ ] DEP-BRH-05 ①「全部实例已升级」的确认已登记。
 - [ ] DEP-BRH-05 ②当日刷新的备份或处置确认已登记。
 
-**Dependencies:** BRH-17；DEP-BRH-05
+**Dependencies:** BRH-17；DEP-BRH-05（2026-11-29T02:32Z 用户批准豁免）
 
 **Implementation write set:** `src/jupiter/migration/mod.rs`、`src/jupiter/migration/m20261128_000100_drop_bot_tables.rs`（新增）、`src/jupiter/migration/m20261124_000100_add_cl_ci_check_columns.rs`（仅 `#[cfg(test)]` 末位定位修复，不计入生产文件）、`docs/gap/delta.md`、本计划、`plan-status.md`
 
@@ -1331,7 +1336,7 @@ PY
 - [ ] DEP-BRH-01 返回的计数与处置已登记。
 - [ ] `libra status --short --branch` 相对开工前基线无本计划与 `plan-status.md` 以外的新增或修改（保留 GC-12 下开工前既有的他人未提交改动）。
 
-**Dependencies:** BRH-05、DEP-BRH-01
+**Dependencies:** BRH-05、DEP-BRH-01（2026-11-29T02:32Z 用户批准豁免）
 
 **Deliverables:** 本计划的复盘点段落；`plan-status.md` 本卡行。
 
@@ -3038,11 +3043,174 @@ R3（Claude）：
 
 ## 实施证据汇总
 
-尚无。
+- **基线合并（2026-11-29T02:43Z）：** `main` 合并 `origin/main`（`9eaa193`，`v0.44.3`）于 `3911bd36f4eeadfb908079b6d720adefcc63edc2`（修复 `src/api/router/oci_router.rs:208` `catalog` 跨提交 `registry_ping_allowed` 签名冲突；PGP + DCO；`cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo build -p mega2`、`cargo build --tests` 零错误零警告）。
+- **BRH-01（2026-11-29T04:50Z）：** `in-progress`/`locally-accepted`（C①③④ 通过，待 C⑤–⑥ 推送与 D-RG 绿灯）；调用方 allowlist 零越界、外部 Cargo 依赖零命中、双形态纯内存 OpenAPI 基线已采录；ER-05 R3 `VERDICT: PASS`；全量三门 `cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo build -p mega2`、`cargo build --tests`、隔离栈 `mega2-brh-it` 全量 `3,290/3,290`（含 `git-lfs/3.8.0` 7/7 与 `libpq/psql` 1/1）及 doctest 全绿；`DEP-BRH-01/03/04/05` 已获用户于 `2026-11-29T02:32Z` 批准豁免，`docs/plan/README.md` 补登延后至 `DEFER-BRH-12`。
 
 ### 基线
 
-由 BRH-01 登记。
+#### review 运行时 OpenAPI 基线（`config/config-review.toml`，2026-11-29T02:45Z，纯内存采集）
+
+- 路由数：`109`
+- profile 断言：`POST /api/v1/cl/list` 命中
+- SHA-256：`367a8ee73802ae9dc7cb3d6add1593648ea4b1fa6ebe3ae2a5e946c3dc951c88`
+
+```text
+DELETE /api/v1/admin/groups/{group_id}
+DELETE /api/v1/admin/groups/{group_id}/members/{username}
+DELETE /api/v1/bots/{bot_id}/tokens/{id}
+DELETE /api/v1/bots/{id}/installations/{installation_id}
+DELETE /api/v1/gpg/remove
+DELETE /api/v1/merge-queue/remove/{cl_link}
+DELETE /api/v1/tags/{name}
+DELETE /api/v1/user/ssh/{key_id}
+DELETE /api/v1/user/token/{key_id}
+DELETE /api/v1/webhooks/{id}
+GET /api/v1/admin/groups/{group_id}
+GET /api/v1/admin/list
+GET /api/v1/admin/me
+GET /api/v1/admin/notification-event-types
+GET /api/v1/admin/users/{username}/groups
+GET /api/v1/blame
+GET /api/v1/blob
+GET /api/v1/bots/{bot_id}/tokens
+GET /api/v1/bots/{id}/installations
+GET /api/v1/cl/{link}/ci-authz
+GET /api/v1/cl/{link}/commits
+GET /api/v1/cl/{link}/detail
+GET /api/v1/cl/{link}/files-list
+GET /api/v1/cl/{link}/merge-box
+GET /api/v1/cl/{link}/mui-tree
+GET /api/v1/cl/{link}/update-status
+GET /api/v1/commits/{sha}/mui-tree
+GET /api/v1/gpg/list
+GET /api/v1/latest-commit
+GET /api/v1/lfs/locks
+GET /api/v1/lfs/objects/{object_id}
+GET /api/v1/merge-queue/list
+GET /api/v1/merge-queue/stats
+GET /api/v1/merge-queue/status/{cl_link}
+GET /api/v1/push-queue/metrics
+GET /api/v1/push-queue/snapshot
+GET /api/v1/repos/{repo}/artifacts/discovery
+GET /api/v1/repos/{repo}/artifacts/objects/{oid}
+GET /api/v1/repos/{repo}/artifacts/resolve-file
+GET /api/v1/repos/{repo}/artifacts/sets
+GET /api/v1/repos/{repo}/artifacts/sets/{artifact_set_id}
+GET /api/v1/status
+GET /api/v1/tags/list
+GET /api/v1/tags/{name}
+GET /api/v1/tree
+GET /api/v1/tree/commit-info
+GET /api/v1/tree/content-hash
+GET /api/v1/tree/dir-hash
+GET /api/v1/tree/path-can-clone
+GET /api/v1/user/notification/preferences
+GET /api/v1/user/ssh/list
+GET /api/v1/user/token/list
+GET /api/v1/webhooks
+PATCH /api/v1/bots/{id}/installations/{installation_id}
+POST /api/v1/admin/groups
+POST /api/v1/admin/groups/list
+POST /api/v1/admin/groups/{group_id}/members
+POST /api/v1/admin/groups/{group_id}/members/list
+POST /api/v1/bots/{bot_id}/tokens
+POST /api/v1/bots/{bot_id}/tokens/revoke_all
+POST /api/v1/bots/{id}/installations
+POST /api/v1/buck/session/start
+POST /api/v1/buck/session/{cl_link}/complete
+POST /api/v1/buck/session/{cl_link}/file
+POST /api/v1/buck/session/{cl_link}/manifest
+POST /api/v1/cl/list
+POST /api/v1/cl/{link}/close
+POST /api/v1/cl/{link}/comment
+POST /api/v1/cl/{link}/files-changed
+POST /api/v1/cl/{link}/merge
+POST /api/v1/cl/{link}/merge-no-auth
+POST /api/v1/cl/{link}/reopen
+POST /api/v1/cl/{link}/status
+POST /api/v1/cl/{link}/title
+POST /api/v1/cl/{link}/update-branch
+POST /api/v1/commits/history
+POST /api/v1/commits/{sha}/files-changed
+POST /api/v1/create-entry
+POST /api/v1/delete-entry
+POST /api/v1/edit/diff-preview
+POST /api/v1/edit/save
+POST /api/v1/gpg/add
+POST /api/v1/lfs/locks
+POST /api/v1/lfs/locks/verify
+POST /api/v1/lfs/locks/{id}/unlock
+POST /api/v1/lfs/objects/batch
+POST /api/v1/merge-queue/add
+POST /api/v1/merge-queue/cancel-all
+POST /api/v1/merge-queue/retry/{cl_link}
+POST /api/v1/move-entry
+POST /api/v1/push-queue/cancel/{id}
+POST /api/v1/push-queue/clear-hard-stop
+POST /api/v1/push-queue/pause
+POST /api/v1/push-queue/resume
+POST /api/v1/repo/clone
+POST /api/v1/repos/{repo}/artifacts/batch
+POST /api/v1/repos/{repo}/artifacts/commit
+POST /api/v1/tags
+POST /api/v1/user/ssh
+POST /api/v1/user/token/generate
+POST /api/v1/webhooks
+PUT /api/v1/admin/groups/{group_id}
+PUT /api/v1/admin/notification-event-types/{code}
+PUT /api/v1/cl/{link}/checks/ci
+PUT /api/v1/commits/{sha}/binding
+PUT /api/v1/lfs/objects/{object_id}
+PUT /api/v1/repos/{repo}/artifacts/objects/{oid}
+PUT /api/v1/user/notification/preferences
+PUT /api/v1/user/notification/preferences/{event_type_code}
+```
+
+#### storage-only 运行时 OpenAPI 基线（`config/config-storage-only.toml`，2026-11-29T02:45Z，纯内存采集）
+
+- 路由数：`37`
+- profile 断言：`POST /api/v1/path/provision` 命中
+- SHA-256：`f8c9e0b872b711d6513699360cf390171283c366e95d75a5beb691267d7d1d60`
+
+```text
+DELETE /api/v1/tags/{name}
+GET /api/v1/blame
+GET /api/v1/blob
+GET /api/v1/latest-commit
+GET /api/v1/lfs/locks
+GET /api/v1/lfs/objects/{object_id}
+GET /api/v1/repos/{repo}/artifacts/discovery
+GET /api/v1/repos/{repo}/artifacts/objects/{oid}
+GET /api/v1/repos/{repo}/artifacts/resolve-file
+GET /api/v1/repos/{repo}/artifacts/sets
+GET /api/v1/repos/{repo}/artifacts/sets/{artifact_set_id}
+GET /api/v1/status
+GET /api/v1/tags/list
+GET /api/v1/tags/{name}
+GET /api/v1/tree
+GET /api/v1/tree/commit-info
+GET /api/v1/tree/content-hash
+GET /api/v1/tree/dir-hash
+GET /api/v1/tree/path-can-clone
+GET /v2/
+GET /v2/_catalog
+GET /v2/{name}/tags/list
+POST /api/v1/create-entry
+POST /api/v1/delete-entry
+POST /api/v1/edit/save
+POST /api/v1/import-repo/remove
+POST /api/v1/lfs/locks
+POST /api/v1/lfs/locks/verify
+POST /api/v1/lfs/locks/{id}/unlock
+POST /api/v1/lfs/objects/batch
+POST /api/v1/move-entry
+POST /api/v1/path/provision
+POST /api/v1/repos/{repo}/artifacts/batch
+POST /api/v1/repos/{repo}/artifacts/commit
+POST /api/v1/tags
+PUT /api/v1/lfs/objects/{object_id}
+PUT /api/v1/repos/{repo}/artifacts/objects/{oid}
+```
 
 ## 非目标与延后项
 
@@ -3057,6 +3225,7 @@ R3（Claude）：
 | DEFER-BRH-08 | `mono-engine-deploy` 分支镜像与双仓放行规则的长期统一 | 仓库既有行为 | 维护者评估 | 新计划 |
 | DEFER-BRH-10 | 刷新 `scripts/authz_write_points_guard.sh` 的 `EXPECTED` allowlist（含 BRH-26 事务写点）并评估接入 CI | 该脚本当前未接入 CI 且在现行树上已有漂移（`contract.md:154`、`integration.md:129`） | 治理写点守卫专项 | 新计划 |
 | DEFER-BRH-11 | 将 mega2 承载的 LFS PUT 重构为经全后端验证（Local/S3/GCS/RustFS/MinIO）的端到端流式零全量缓冲上传（保留幂等、失败清元数据与 `lfs.object.uploaded` webhook） | `SinglePut` 后端（GCS/RustFS/MinIO，`orbit/factory.rs:44-87`、`adapter/mod.rs:385-399`）的 multipart 兼容性独立于权限收口；`REL-BRH-01`（BRH-25、BRH-30、BRH-32、BRH-29、BRH-31 → 唯一发布点 BRH-34）已将 401 上传授权、双别名 415、按 `grant.size` 有界读取（400/413，兼容 `libra` 分块上传）、32 MiB 服务端硬上限与定长 `Vec::with_capacity` 作为单次原子发布整体交付 把实际单块峰值控制在 ≤ 66 MiB、假设多块最坏总分配封顶于 ≤ 130 MiB（统一覆盖 HTTP/1.1 `408 KiB`/`BytesMut` 倍增 `≤ 2 MiB` 与 `h2c` `1 MiB` 窗口） | 需突破 32 MiB 回落上传上限且无法迁至 `s3compatible` 签名直传时 | 新计划 |
+| DEFER-BRH-12 | 在 `docs/plan/README.md`「文件列表」补登本计划 | 用户于 `2026-11-29T02:32Z` 明确指示保持工作区既有 4 个他人未提交模板 v2.6 文件（含 `docs/plan/README.md`）原样不触碰、不提交（GC-12） | 上述 4 个模板 v2.6 文件入库后 | 上述 4 文件入库后的下一次 `plan-status.md` 例行同步 |
 
 （DEFER-BRH-06、DEFER-BRH-07 已在 R3 由 BRH-21、BRH-20 承接，编号保留不复用；R12 曾短暂引入的流式重写卡 BRH-27 已于 R13 撤销并转入 DEFER-BRH-11，编号 BRH-27 保留不复用。）
 
