@@ -254,7 +254,7 @@ mega2 内置 bot 体系的公开 HTTP 入口（`/api/v1/bots*`）、`BotIdentity
 
 冻结经 UN-25 的 helper 写入 **`push_queue`**（`Failed` + `SystemError`、保留 requester、消息含可重试条件）并产生 `event=merge_queue_authz_frozen` 告警；随后 worker 自身的失败写入发现该项已 Failed，因此**保留**这一诊断而不是覆盖它。
 
-**requester 为 NULL 的项**（早于 requester 捕获入队，或匿名入队）单独给出人工处理指引：这类项没有可授权的主体，单纯重试永远不会成功，必须由运维以具名用户重新入队。指引常量随代码固化，冻结消息与告警都带上它。
+**requester 为 NULL 的历史项**（早于 UN-20 requester 捕获或早于 BRH-09 收口前写入的存量行）单独给出人工处理指引：自 BRH-09 起，`/merge-queue/add` 与 `/merge-queue/retry/{cl_link}` 已改用 `WriteActor` 强制要求认证身份（匿名返回 401，不再产生新的 NULL 行）；对既有的 NULL 历史行，单纯重试永远不会成功，必须由具名认证用户重新入队。指引常量随代码固化，冻结消息与告警都带上它。
 
 ## merge 双参数签名（UN-24；匿名入口已于 BRH-08 删除）
 

@@ -473,9 +473,9 @@ Storage；收到 `views.` 应用字段后转发新的 `ViewsConfig`，`worker_in
 
 > 写迁移测试时注意：单元测试库按 **schema** 隔离（`search_path`，见 `src/jupiter/tests.rs`），而 `information_schema` / `pg_indexes` 跨全部 schema，因此目录查询必须带 `current_schema()` 限定，否则会读到并发用例的表。
 
-## merge queue requester 读写链（UN-20）
+## merge queue requester 读写链（UN-20；BRH-09 收口为必选认证身份）
 
-`/merge-queue/add` 与 `/merge-queue/retry/{cl_link}` 经 `OptionalSessionUser`（UN-22）捕获**可选**主体：该 extractor 永不 401，因此匿名入队/重试仍可服务，记为 NULL——本卡不产生任何新的拒绝面。
+自 BRH-09 起，`/merge-queue/add` 与 `/merge-queue/retry/{cl_link}` 改用 `WriteActor`（cookie 会话或 Mono PAT）提取必选请求者身份，鉴权先于入队：匿名请求固定返回 `401`，不再写入 `requester = NULL` 的新行。UN-20 早期或更早历史写入的 `requester = NULL` 存量行仍保留既有只读兼容与冻结指引。
 
 链路：router → `MonoApiService::{add_to_merge_queue_as, retry_merge_queue_item_as}` → `MergeQueueService::{add_to_queue_with_requester, retry_queue_item_with_requester}` → storage。requester 与队列行**在同一条插入/更新语句**里落库——排队的合并稍后由后台 worker 执行，行存在而主体缺失就是一次没有主体的合并。
 

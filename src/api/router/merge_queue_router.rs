@@ -7,7 +7,7 @@ use serde_json::{Value, json};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{
-    api::{MonoApiServiceState, api_doc::MERGE_QUEUE_TAG, oauth::OptionalSessionUser},
+    api::{MonoApiServiceState, api_doc::MERGE_QUEUE_TAG, oauth::WriteActor},
     callisto::sea_orm_active_enums::{PushQueueKindEnum, PushQueueStatusEnum},
     ceres::model::merge_queue::{
         AddToQueueRequest, AddToQueueResponse, QueueItem, QueueListResponse, QueueStats,
@@ -47,21 +47,19 @@ pub fn routers() -> OpenApiRouter<MonoApiServiceState> {
     path = "/add",
     request_body = AddToQueueRequest,
     responses(
-        (status = 200, body = CommonResult<AddToQueueResponse>, content_type = "application/json")
+        (status = 200, body = CommonResult<AddToQueueResponse>, content_type = "application/json"),
+        (status = 401, description = "Authentication required")
     ),
     tag = MERGE_QUEUE_TAG
 )]
 async fn add_to_queue(
+    WriteActor(requester): WriteActor,
     state: State<MonoApiServiceState>,
-    // UN-20: capture the requesting subject, if any. `OptionalSessionUser`
-    // never rejects, so an anonymous enqueue stays possible and is recorded as
-    // NULL — this handler adds no new rejection surface.
-    OptionalSessionUser(requester): OptionalSessionUser,
     Json(request): Json<AddToQueueRequest>,
 ) -> Result<Json<CommonResult<AddToQueueResponse>>, ApiError> {
     match state
         .monorepo()
-        .add_to_merge_queue_as(request.cl_link.clone(), requester.map(|user| user.username))
+        .add_to_merge_queue_as(request.cl_link.clone(), Some(requester.username))
         .await
     {
         Ok(position) => {
@@ -201,21 +199,20 @@ async fn get_cl_queue_status(
     ),
     responses(
         (status = 200, description = "Successfully retried item", body = CommonResult<Value>),
+        (status = 401, description = "Authentication required"),
         (status = 404, description = "Item not found"),
         (status = 500, description = "Internal server error")
     ),
     tag = MERGE_QUEUE_TAG
 )]
 async fn retry_queue_item(
+    WriteActor(requester): WriteActor,
     state: State<MonoApiServiceState>,
-    // UN-20: same optional capture as the add path — a retry records who asked
-    // for it, and an anonymous retry is still allowed (recorded as NULL).
-    OptionalSessionUser(requester): OptionalSessionUser,
     Path(cl_link): Path<String>,
 ) -> Result<Json<CommonResult<Value>>, ApiError> {
     match state
         .monorepo()
-        .retry_merge_queue_item_as(&cl_link, requester.map(|user| user.username))
+        .retry_merge_queue_item_as(&cl_link, Some(requester.username))
         .await
     {
         Ok(success) => {
@@ -544,7 +541,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn add_accepts_an_anonymous_request_and_records_null() {
+    async fn add_rejects_anonymous() {
         let temp = tempfile::tempdir().expect("temp dir");
         let storage = crate::jupiter::tests::test_storage(temp.path()).await;
         seed_mergeable_cl(&storage, "ANONADD").await;
@@ -552,28 +549,102 @@ mod tests {
         let session_store =
             BrowserSessionStore::Counting(CountingSessionStore::new(vec![Ok(None)]));
         let state = api_state(storage.clone(), session_store);
-
         assert_eq!(
             post_add(state, "ANONADD").await,
-            StatusCode::OK,
-            "an anonymous enqueue must still be served — the capture is optional"
+            StatusCode::UNAUTHORIZED,
+            "anonymous POST /merge-queue/add must return 401"
         );
-        let row = push_queue_merge_row(&storage, "ANONADD").await;
-        let payload_requester = row
-            .payload
-            .get("requester")
-            .and_then(|v| {
-                if v.is_null() {
-                    Some(None)
-                } else {
-                    v.as_str().map(|s| Some(s.to_string()))
-                }
-            })
-            .unwrap_or(Some("missing".into()));
+
+        let invalid_bearer_resp = router(api_state(storage, BrowserSessionStore::Anonymous))
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/merge-queue/add")
+                    .header(CONTENT_TYPE, "application/json")
+                    .header("authorization", "Bearer bot_invalid_token")
+                    .body(Body::from(r#"{"cl_link":"ANONADD"}"#))
+                    .unwrap(),
+            )
+            .await
+            .expect("router responds");
+        assert_eq!(invalid_bearer_resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn retry_rejects_anonymous() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let storage = crate::jupiter::tests::test_storage(temp.path()).await;
+        seed_mergeable_cl(&storage, "ANONRETRY").await;
+
+        let state = api_state(storage.clone(), BrowserSessionStore::Anonymous);
         assert_eq!(
-            payload_requester, None,
-            "an anonymous request is recorded as NULL in the merge payload, not as a made-up subject"
+            post_retry(state, "ANONRETRY").await,
+            StatusCode::UNAUTHORIZED,
+            "anonymous POST /merge-queue/retry/{{cl_link}} must return 401"
         );
+
+        let invalid_bearer_resp = router(api_state(storage, BrowserSessionStore::Anonymous))
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/merge-queue/retry/ANONRETRY")
+                    .header("authorization", "Bearer bot_invalid_token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .expect("router responds");
+        assert_eq!(invalid_bearer_resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn queue_rejection_keeps_rows() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let storage = crate::jupiter::tests::test_storage(temp.path()).await;
+        seed_mergeable_cl(&storage, "KEEPROWS").await;
+
+        let count_rows = || async {
+            push_queue::Entity::find()
+                .all(storage.cl_storage().get_connection())
+                .await
+                .expect("read push_queue")
+                .len()
+        };
+        assert_eq!(count_rows().await, 0);
+
+        let anon_state = api_state(storage.clone(), BrowserSessionStore::Anonymous);
+        assert_eq!(
+            post_add(anon_state.clone(), "KEEPROWS").await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            post_retry(anon_state, "KEEPROWS").await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            count_rows().await,
+            0,
+            "rejected anonymous add/retry must not insert any push_queue rows"
+        );
+
+        // Seed one authenticated row, then confirm an anonymous retry keeps row count & requester unchanged.
+        let authed_state = api_state(storage.clone(), fixed_session("queue-requester"));
+        assert_eq!(post_add(authed_state, "KEEPROWS").await, StatusCode::OK);
+        let count_after_seed = count_rows().await;
+        assert!(count_after_seed >= 1);
+
+        let anon_retry_state = api_state(storage.clone(), BrowserSessionStore::Anonymous);
+        assert_eq!(
+            post_retry(anon_retry_state, "KEEPROWS").await,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            count_rows().await,
+            count_after_seed,
+            "rejected anonymous retry must not alter push_queue row count"
+        );
+        let row = push_queue_merge_row(&storage, "KEEPROWS").await;
+        assert_eq!(row.requester.as_deref(), Some("queue-requester"));
     }
 
     #[tokio::test]
