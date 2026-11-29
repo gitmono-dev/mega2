@@ -1406,3 +1406,84 @@ actions = ["status"]
     assert!(!err2.contains(secret_sentinel), "{err2}");
     assert!(!err2.contains("GithubSyncOperatorToken"), "{err2}");
 }
+
+#[test]
+fn operator_token_restart_required() {
+    use crate::config::{Config, GithubSyncOperatorAction};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let base = super::template::config_init_template(dir.path());
+    // AC-2: template explicitly documents operator_tokens as restart-required.
+    assert!(
+        base.contains("[[github_sync.operator_tokens]]") && base.contains("restart-required"),
+        "config template must mark operator_tokens restart-required"
+    );
+
+    let make_toml = |secret: &str, actions: &str| {
+        format!(
+            r#"{base}
+
+[github_sync]
+enabled = true
+ssh_host = "github.com"
+ssh_user = "git"
+ssh_host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+ssh_key_ref = "vault://secret/config/default/github_sync/ssh_key#value"
+
+[[github_sync.bindings]]
+id = "core"
+path = "/project/core"
+remote = "acme/core"
+
+[[github_sync.operator_tokens]]
+name = "ops-rotate"
+token = "{secret}"
+bindings = ["core"]
+actions = [{actions}]
+"#
+        )
+    };
+
+    let config_path = dir.path().join("ox30.toml");
+    let old_secret = "ox30-old-secret-token";
+    let new_secret = "ox30-new-secret-token";
+
+    let _lock = super::testing::env_lock();
+    std::fs::write(&config_path, make_toml(old_secret, r#""status""#)).expect("write v1");
+    let current = Config::new(config_path.to_str().expect("utf8")).expect("load v1");
+
+    std::fs::write(&config_path, make_toml(new_secret, r#""status", "abort""#)).expect("write v2");
+    let candidate = Config::new(config_path.to_str().expect("utf8")).expect("load v2");
+
+    // AC-1: hot reload records `github_sync.operator_tokens` as restart-required
+    // and keeps the running snapshot's old token untouched (never hot-replaces secrets).
+    let handle = ConfigHandle::new(current);
+    let report = handle.reload(candidate).expect("reload completes");
+    assert!(
+        report
+            .restart_required_fields
+            .contains(&"github_sync.operator_tokens"),
+        "expected github_sync.operator_tokens in restart_required_fields: {report:?}"
+    );
+    let report_debug = format!("{report:?}");
+    assert!(!report_debug.contains(old_secret));
+    assert!(!report_debug.contains(new_secret));
+
+    let running = handle.snapshot().expect("running snapshot");
+    assert_eq!(running.github_sync.operator_tokens.len(), 1);
+    assert_eq!(running.github_sync.operator_tokens[0].token, old_secret);
+    assert!(
+        !running.github_sync.operator_tokens[0].authorizes("core", GithubSyncOperatorAction::Abort),
+        "new action must not take effect before restart"
+    );
+
+    // AC-1: after process restart (fresh load from config file), the new token & scope take effect.
+    let restarted = Config::new(config_path.to_str().expect("utf8")).expect("load after restart");
+    restarted.validate().expect("valid after restart");
+    assert_eq!(restarted.github_sync.operator_tokens[0].token, new_secret);
+    assert!(
+        restarted.github_sync.operator_tokens[0]
+            .authorizes("core", GithubSyncOperatorAction::Abort),
+        "new token & scope must take effect after restart"
+    );
+}

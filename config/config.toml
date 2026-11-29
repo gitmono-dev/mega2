@@ -407,7 +407,7 @@ ssh_receive_pack = false
 # id = "core"
 # path = "/project/core"
 # remote = "example/core"
-# [[github_sync.operator_tokens]]
+# [[github_sync.operator_tokens]]  # restart-required (never hot-reloaded)
 # name = "ops-readonly"
 # token = "${file:/run/secrets/github_sync_ops_token}"
 # bindings = ["core"]   # or ["*"] for all configured bindings; never implies actions
