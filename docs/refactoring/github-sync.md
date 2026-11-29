@@ -519,6 +519,12 @@ migration `m20261129_000500_github_sync_intent` (`OX-153`) appends nullable
 `last_pushed` and `generation` rows, and adds `github_sync_intent` (keyed by
 `(binding_id, remote, local_oid, remote_old)`) so completed intent records
 retain their original `remote_old` across subsequent `last_pushed` updates.
+`GithubSyncCursorStorage::prepare_in_flight_intent` (`OX-71`,
+`src/jupiter/storage/github_sync_cursor.rs`) compares the exact 4-tuple
+`(binding_id, remote, local_oid, remote_old)`, commits durably before returning
+(never gating SSH send on uncommitted memory), replays identically on matching
+4-tuples, and returns `CursorStorageError::InFlightConflict` without overwriting
+an active differing `in_flight`.
 
 Poller classification:
 
