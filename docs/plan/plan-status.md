@@ -1,3 +1,5 @@
+**2026-11-29 `plan-20260920.md` `OX-182`（outbox OID 与事件 kind 类型构造）本地验收完成：** `in-progress / locally-accepted`（G-12）。在 `src/callisto/github_sync_outbox.rs` 新增闭合 `OutboxEventKind` 与 `OutboxRowCandidate`；`row_oid_and_kind_candidate` 及 `OX-68` 回归全绿，`fmt --check` 通过。下一卡：`OX-229`。
+
 **2026-11-29 `plan-20260920.md` `OX-68`（outbox binding 身份创建时快照）本地验收完成：** `in-progress / locally-accepted`（G-12）。在 `src/callisto/github_sync_outbox.rs` 新增 `BindingIdentitySnapshot` 与 `compute_binding_config_identity`；2 项 VER（`binding_identity_snapshot_fields`、`row_identity_survives_config_reload`）、`fmt`/`clippy` 全绿。下一卡：`OX-182`。
 
 **2026-11-29 `plan-20260920.md` `OX-67`（`github_sync_outbox` 基础表与前滚迁移）本地验收完成：** `in-progress / locally-accepted`（G-12 末尾 `OX-284` 统一发版）。新增 `src/callisto/github_sync_outbox.rs` 与 `m20261129_000200_github_sync_outbox`（`row_id BIGSERIAL PK`、`UNIQUE (queue_id, binding_id)`、opaque `BYTEA payload`）；3 项 VER（首次升级/故障重试/重放）与 3 项回归全绿，`fmt`/`clippy` 0 告警。下一卡：`OX-68`。

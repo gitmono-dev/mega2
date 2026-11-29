@@ -372,7 +372,7 @@ path**, not a single queue-wide id:
   this freeze. First-create in Q5 is the inverse (`old=zeros`,
   `new=local_oid`).
 
-**Implementation note (`plan-20260920` `OX-67`, `OX-68`):** Forward-only
+**Implementation note (`plan-20260920` `OX-67`, `OX-68`, `OX-182`):** Forward-only
 migration `m20261129_000200_github_sync_outbox` creates
 `github_sync_outbox (row_id BIGSERIAL PRIMARY KEY, queue_id BIGINT NOT NULL, binding_id TEXT NOT NULL, payload BYTEA NOT NULL, completed_at TIMESTAMPTZ NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), UNIQUE (queue_id, binding_id))`
 and SeaORM entity `src/callisto/github_sync_outbox.rs`. Monotonic
@@ -381,6 +381,9 @@ the emitting transactions. `BindingIdentitySnapshot` freezes the
 creation-time `binding.path`, `binding.remote`, and canonical SHA-256
 `config_identity` inside the serialized `payload`, so restart/retry
 never recomputes old row identity from reloaded configuration.
+`OutboxRowCandidate` and closed `OutboxEventKind` (`upsert` /
+`advance` / `delete`) pair that frozen identity with `old_oid` and
+`new_oid` before hash-kind validation (`OX-229`) and SQL insert (`OX-11`).
 
 ### Q2 — pack closure and `have=[last_pushed]`
 

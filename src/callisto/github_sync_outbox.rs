@@ -139,6 +139,89 @@ impl BindingIdentitySnapshot {
     }
 }
 
+/// Closed set of B3 change-set event kinds persisted in `github_sync_outbox`
+/// (`OX-182`, `github-sync.md` Q1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OutboxEventKind {
+    Upsert,
+    Advance,
+    Delete,
+}
+
+impl OutboxEventKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Upsert => "upsert",
+            Self::Advance => "advance",
+            Self::Delete => "delete",
+        }
+    }
+}
+
+/// Typed unvalidated outbox row candidate combining the creation-time binding
+/// identity snapshot (`OX-68`) with `old_oid`, `new_oid`, and closed
+/// [`OutboxEventKind`] (`OX-182`). Must pass `OX-229` hash-kind and zero-OID
+/// boundary validation before SQL persistence (`OX-11`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutboxRowCandidate {
+    #[serde(flatten)]
+    pub identity: BindingIdentitySnapshot,
+    pub old_oid: String,
+    pub new_oid: String,
+    pub kind: OutboxEventKind,
+}
+
+impl OutboxRowCandidate {
+    pub fn new(
+        identity: BindingIdentitySnapshot,
+        old_oid: impl Into<String>,
+        new_oid: impl Into<String>,
+        kind: OutboxEventKind,
+    ) -> Self {
+        Self {
+            identity,
+            old_oid: old_oid.into(),
+            new_oid: new_oid.into(),
+            kind,
+        }
+    }
+
+    pub fn to_payload_bytes(&self) -> Result<Vec<u8>, MegaError> {
+        serde_json::to_vec(self).map_err(|e| {
+            MegaError::Other(format!(
+                "failed to serialize github_sync_outbox candidate payload: {e}"
+            ))
+        })
+    }
+
+    pub fn from_payload_bytes(bytes: &[u8]) -> Result<Self, MegaError> {
+        let candidate: Self = serde_json::from_slice(bytes).map_err(|e| {
+            MegaError::Other(format!(
+                "failed to decode github_sync_outbox candidate payload: {e}"
+            ))
+        })?;
+        if candidate.identity.schema_version != OUTBOX_PAYLOAD_SCHEMA_VERSION {
+            return Err(MegaError::Other(format!(
+                "unsupported github_sync_outbox payload schema_version {}",
+                candidate.identity.schema_version
+            )));
+        }
+        Ok(candidate)
+    }
+
+    pub fn from_model(model: &Model) -> Result<Self, MegaError> {
+        let candidate = Self::from_payload_bytes(&model.payload)?;
+        if candidate.identity.binding_id != model.binding_id {
+            return Err(MegaError::Other(format!(
+                "github_sync_outbox row {} binding_id mismatch: column '{}' vs payload '{}'",
+                model.row_id, model.binding_id, candidate.identity.binding_id
+            )));
+        }
+        Ok(candidate)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
@@ -221,5 +304,54 @@ mod tests {
         assert_eq!(restored.path, "/projects/alpha");
         assert_eq!(restored.remote, "org/alpha-orig");
         assert_eq!(restored.config_identity, created.config_identity);
+    }
+
+    #[test]
+    fn row_oid_and_kind_candidate() {
+        let (cfg, binding) = sample_config("/projects/alpha", "org/alpha", "ssh.github.com:443");
+        let snap = BindingIdentitySnapshot::capture(&cfg, &binding);
+
+        let old_oid = "1".repeat(40);
+        let new_oid = "2".repeat(40);
+        for (kind, expected_wire) in [
+            (OutboxEventKind::Upsert, "upsert"),
+            (OutboxEventKind::Advance, "advance"),
+            (OutboxEventKind::Delete, "delete"),
+        ] {
+            let candidate =
+                OutboxRowCandidate::new(snap.clone(), old_oid.clone(), new_oid.clone(), kind);
+            assert_eq!(candidate.identity, snap);
+            assert_eq!(candidate.old_oid, old_oid);
+            assert_eq!(candidate.new_oid, new_oid);
+            assert_eq!(candidate.kind, kind);
+            assert_eq!(candidate.kind.as_str(), expected_wire);
+
+            let bytes = candidate.to_payload_bytes().expect("serialize candidate");
+            let restored =
+                OutboxRowCandidate::from_payload_bytes(&bytes).expect("decode candidate");
+            assert_eq!(restored, candidate);
+
+            // OX-68 identity snapshot extraction remains compatible with full candidate bytes.
+            let id_only =
+                BindingIdentitySnapshot::from_payload_bytes(&bytes).expect("decode identity only");
+            assert_eq!(id_only, snap);
+        }
+
+        // Closed enum rejects unknown event kinds on deserialization.
+        let unknown_kind_json = serde_json::json!({
+            "schema_version": OUTBOX_PAYLOAD_SCHEMA_VERSION,
+            "binding_id": "bind-alpha",
+            "path": "/projects/alpha",
+            "remote": "org/alpha",
+            "config_identity": snap.config_identity,
+            "old_oid": old_oid,
+            "new_oid": new_oid,
+            "kind": "force_push",
+        });
+        let err = OutboxRowCandidate::from_payload_bytes(
+            &serde_json::to_vec(&unknown_kind_json).unwrap(),
+        )
+        .expect_err("unknown kind must be rejected");
+        assert!(err.to_string().contains("decode github_sync_outbox"));
     }
 }
