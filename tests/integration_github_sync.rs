@@ -12155,3 +12155,152 @@ async fn live_credentials_preflight_no_requests() {
     rest_task.abort();
     ssh_task.abort();
 }
+
+/// `OX-149` VER-1 (AC-1..AC-3):
+/// - Missing or whitespace-only `MEGA_TEST_GITHUB_NAMESPACE` fails closed at
+///   `guard_stage=namespace_syntax` with zero REST/SSH requests.
+/// - Slugs containing slashes, URL injection, leading/trailing hyphens,
+///   length > 39, or control characters fail closed at `namespace_syntax`
+///   without echoing the raw value and with zero REST/SSH requests.
+/// - Valid single-segment personal/org slugs pass `namespace_syntax` without
+///   echoing the raw value and proceed to the next guard (`dispatch` until
+///   `OX-147`/`OX-238`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_namespace_syntax_preflight() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+
+    let rest_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock rest");
+    let rest_addr = rest_listener.local_addr().unwrap();
+    let ssh_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock ssh");
+    let ssh_addr = ssh_listener.local_addr().unwrap();
+
+    let rest_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ssh_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rest_hits_c = Arc::clone(&rest_hits);
+    let rest_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = rest_listener.accept().await {
+            rest_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let ssh_hits_c = Arc::clone(&ssh_hits);
+    let ssh_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = ssh_listener.accept().await {
+            ssh_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    let sentinel_pat = "ghp_ox149_secret_never_echo";
+
+    // AC-1: Missing or blank namespace rejected before any network call.
+    for blank in [None, Some(""), Some("  \t\n ")] {
+        let mut cmd = std::process::Command::new(&script);
+        cmd.arg("--worker-first-push")
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+            .env_remove("MEGA_TEST_GITHUB_NAMESPACE")
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{rest_addr}"))
+            .env("MEGA_TEST_GITHUB_SSH_HOST", ssh_addr.to_string());
+        if let Some(val) = blank {
+            cmd.env("MEGA_TEST_GITHUB_NAMESPACE", val);
+        }
+        let out = cmd.output().expect("execute github-sync-live.sh");
+        assert!(!out.status.success());
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains("guard_stage=namespace_syntax")
+                && combined.contains("guard_reason=missing_or_blank_namespace"),
+            "unexpected output for blank={blank:?}: {combined}"
+        );
+    }
+
+    // AC-2 & AC-3: Invalid slugs rejected without echoing raw input.
+    let too_long = "a".repeat(40);
+    let invalid_slugs = [
+        "owner/repo",
+        "../admin",
+        "owner?foo=bar",
+        "owner\nInjected",
+        "owner\x07bell",
+        "-leading-hyphen",
+        "trailing-hyphen-",
+        "has_underscore",
+        too_long.as_str(),
+    ];
+    for bad in invalid_slugs {
+        let out = std::process::Command::new(&script)
+            .arg("--worker-first-push")
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+            .env("MEGA_TEST_GITHUB_NAMESPACE", bad)
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{rest_addr}"))
+            .env("MEGA_TEST_GITHUB_SSH_HOST", ssh_addr.to_string())
+            .output()
+            .expect("execute github-sync-live.sh");
+        assert!(!out.status.success(), "bad slug {bad:?} must fail");
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains("guard_stage=namespace_syntax")
+                && combined.contains("guard_reason=invalid_namespace_syntax"),
+            "unexpected output for bad={bad:?}: {combined}"
+        );
+        assert!(
+            !combined.contains(bad),
+            "AC-3: diagnostic must not echo raw namespace {bad:?}: {combined}"
+        );
+        assert!(!combined.contains(sentinel_pat));
+    }
+
+    // AC-3: Valid single-segment personal/org slugs pass `namespace_syntax` without echoing raw value.
+    let max_len_slug = "a".repeat(39);
+    for good in [
+        "a",
+        "personal-user-1",
+        "Acme-Org-2026",
+        max_len_slug.as_str(),
+    ] {
+        let out = std::process::Command::new(&script)
+            .arg("--worker-first-push")
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+            .env("MEGA_TEST_GITHUB_NAMESPACE", good)
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{rest_addr}"))
+            .env("MEGA_TEST_GITHUB_SSH_HOST", ssh_addr.to_string())
+            .output()
+            .expect("execute github-sync-live.sh");
+        assert!(!out.status.success());
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !combined.contains("guard_stage=namespace_syntax"),
+            "valid slug {good:?} must pass namespace_syntax: {combined}"
+        );
+        assert!(
+            !combined.contains(good) || good.len() == 1,
+            "AC-3: diagnostic must not echo raw namespace {good:?}: {combined}"
+        );
+        assert!(!combined.contains(sentinel_pat));
+    }
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(rest_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(ssh_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    rest_task.abort();
+    ssh_task.abort();
+}

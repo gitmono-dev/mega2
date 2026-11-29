@@ -39,6 +39,22 @@ require_live_pat_present() {
     fi
 }
 
+# OX-149 AC-1..AC-3: Validate test namespace as a single safe ASCII GitHub owner
+# slug before any REST/SSH traffic. Never echoes the raw namespace value.
+VALIDATED_NAMESPACE=""
+require_valid_namespace_syntax() {
+    local raw="${MEGA_TEST_GITHUB_NAMESPACE:-}"
+    if [[ -z "${raw//[[:space:]]/}" ]]; then
+        emit_guard "namespace_syntax" "missing_or_blank_namespace" "MEGA_TEST_GITHUB_NAMESPACE must be non-empty"
+        return 2
+    fi
+    if ! printf '%s' "$raw" | python3 -c 'import re, sys; s = sys.stdin.read(); sys.exit(0 if re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?", s, re.ASCII) else 1)'; then
+        emit_guard "namespace_syntax" "invalid_namespace_syntax" "MEGA_TEST_GITHUB_NAMESPACE must be a single ASCII owner slug"
+        return 2
+    fi
+    VALIDATED_NAMESPACE="$raw"
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -71,6 +87,9 @@ main() {
 
     # OX-119 AC-1..AC-2: Verify test-side PAT presence before any REST or SSH call.
     require_live_pat_present
+
+    # OX-149 AC-1..AC-3: Validate namespace syntax before any REST or SSH call.
+    require_valid_namespace_syntax
 
     # OX-21 AC-3: Real-network dispatch remains fail-closed until OX-238.
     if [[ "$LIVE_DISPATCH_ENABLED" != "1" ]]; then
