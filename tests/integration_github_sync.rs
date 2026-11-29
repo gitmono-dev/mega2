@@ -12031,7 +12031,7 @@ async fn live_opt_in_isolation() {
         );
         assert!(
             combined.contains("guard_stage=dispatch")
-                && combined.contains("guard_reason=live_dispatch_disabled_until_ox238"),
+                && combined.contains("guard_reason=missing_or_invalid_ox375_accepted_receipt"),
             "unexpected output for mode={mode}: {combined}"
         );
         assert!(
@@ -12142,8 +12142,8 @@ async fn live_credentials_preflight_no_requests() {
     );
     assert!(
         combined_ok.contains("guard_stage=dispatch")
-            && combined_ok.contains("guard_reason=live_dispatch_disabled_until_ox238"),
-        "expected OX-21 dispatch gate after PAT preflight: {combined_ok}"
+            && combined_ok.contains("guard_reason=missing_or_invalid_ox375_accepted_receipt"),
+        "expected dispatch gate after PAT preflight: {combined_ok}"
     );
     assert!(
         !combined_ok.contains(sentinel_pat),
@@ -17382,7 +17382,7 @@ async fn live_fixture_permission_denial_partial_cleanup() {
     let live_err = String::from_utf8_lossy(&live_out.stderr);
     assert!(
         live_err.contains("guard_stage=dispatch")
-            && live_err.contains("live_dispatch_disabled_until_ox238"),
+            && live_err.contains("missing_or_invalid_ox375_accepted_receipt"),
         "live_err={live_err}"
     );
 
@@ -23666,4 +23666,378 @@ async fn live_operator_done_marker_does_not_extend_deadline() {
     assert_eq!(v_exp["deadline_at"], dl0);
     assert_eq!(v_exp["deadline_extended"], false);
     assert_eq!(v_exp["new_run_created"], false);
+}
+
+/// `OX-238` VER-1 (AC-1..AC-8):
+/// - Rejects both `--worker-first-push` and `--worker-two-push` when missing
+///   `MEGA_TEST_GITHUB_LIVE=1` (AC-4) or missing durable `OX-375` accepted receipt (AC-1),
+///   with zero REST and zero SSH traffic.
+/// - With durable same-UUID `OX-375` accepted receipt, wires REST provisioning
+///   (PAT ONLY, zero DELETE paths; AC-5, AC-8) and SSH push transport (deploy private key
+///   ONLY, zero PAT; AC-6) for both `--worker-first-push` and `--worker-two-push`.
+/// - `--worker-two-push` runs push 1 and push 2 in one invocation, same UUID & repo
+///   (AC-2), gating push 2 strictly on `OX-213` -> `OX-125` permit -> `OX-382` receipt
+///   (AC-3), and emits mode-0600 sanitized `live-proof.json` with zero secret leakage (AC-7).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_dispatch_wires_rest_and_ssh_modes() {
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let sentinel_pat = "ghp_ox238_mock_secret_pat_never_leak_1234";
+
+    // Mock REST server recording (method, path, has_bearer_pat).
+    let rest_log = Arc::new(Mutex::new(Vec::<(String, String, bool)>::new()));
+    let rest_log_srv = Arc::clone(&rest_log);
+    let rest_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind rest");
+    let api_base = format!("http://{}", rest_listener.local_addr().unwrap());
+    let pat_for_srv = sentinel_pat.to_owned();
+    let rest_srv = tokio::spawn(async move {
+        let app =
+            axum::Router::new().fallback(move |req: axum::http::Request<axum::body::Body>| {
+                let log = Arc::clone(&rest_log_srv);
+                let expected_auth = format!("Bearer {pat_for_srv}");
+                async move {
+                    let method = req.method().as_str().to_owned();
+                    let path = req.uri().path().to_owned();
+                    let auth_ok = req
+                        .headers()
+                        .get(axum::http::header::AUTHORIZATION)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|v| v == expected_auth);
+                    let body_bytes = axum::body::to_bytes(req.into_body(), 64 * 1024)
+                        .await
+                        .unwrap_or_default();
+                    let body_json: serde_json::Value =
+                        serde_json::from_slice(&body_bytes).unwrap_or_default();
+                    log.lock()
+                        .unwrap()
+                        .push((method.clone(), path.clone(), auth_ok));
+
+                    if method == "POST" && path == "/user/repos" {
+                        let name = body_json["name"].as_str().unwrap_or("");
+                        let resp = serde_json::json!({
+                            "id": 238001,
+                            "node_id": "R_kgDO238001",
+                            "name": name,
+                            "private": true,
+                            "owner": { "login": "Alice-Dev" },
+                        });
+                        return (axum::http::StatusCode::CREATED, axum::Json(resp));
+                    }
+                    if method == "POST" && path.ends_with("/keys") {
+                        let resp = serde_json::json!({
+                            "id": 238999,
+                            "read_only": false,
+                            "verified": true,
+                        });
+                        return (axum::http::StatusCode::CREATED, axum::Json(resp));
+                    }
+                    (
+                        axum::http::StatusCode::BAD_REQUEST,
+                        axum::Json(serde_json::json!({"error": "unexpected_route"})),
+                    )
+                }
+            });
+        let _ = axum::serve(rest_listener, app).await;
+    });
+
+    // Mock loopback SSH receive-pack server recording every push frame.
+    let ssh_frames = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+    let fail_push_1 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ssh_frames_srv = Arc::clone(&ssh_frames);
+    let fail_push_1_srv = Arc::clone(&fail_push_1);
+    let ssh_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ssh");
+    let ssh_host = ssh_listener.local_addr().unwrap().to_string();
+    let ssh_srv = tokio::spawn(async move {
+        while let Ok((mut stream, _)) = ssh_listener.accept().await {
+            let frames = Arc::clone(&ssh_frames_srv);
+            let fail1 = Arc::clone(&fail_push_1_srv);
+            tokio::spawn(async move {
+                let mut raw = Vec::new();
+                let _ = stream.read_to_end(&mut raw).await;
+                let frame: serde_json::Value = serde_json::from_slice(&raw).unwrap_or_default();
+                let seq = frame["push_seq"].as_u64().unwrap_or(0);
+                let new_oid = frame["new_oid"].as_str().unwrap_or("").to_owned();
+                frames.lock().unwrap().push(frame);
+                let resp = if seq == 1 && fail1.load(std::sync::atomic::Ordering::SeqCst) {
+                    serde_json::json!({
+                        "receive_pack_exit_code": 1,
+                        "gs15_report": {
+                            "unpack_status": "ok",
+                            "ref_results": [{"ref_name": "refs/heads/main", "status": "ng", "reported_oid": new_oid}],
+                        }
+                    })
+                } else {
+                    serde_json::json!({
+                        "receive_pack_exit_code": 0,
+                        "gs15_report": {
+                            "unpack_status": "ok",
+                            "ref_results": [{"ref_name": "refs/heads/main", "status": "ok", "reported_oid": new_oid}],
+                        }
+                    })
+                };
+                let _ = stream.write_all(resp.to_string().as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    });
+
+    let seed_accepted_run = |uuid: &str| -> tempfile::TempDir {
+        let td = tempfile::TempDir::new().expect("run dir");
+        let repo = format!("mega2-gs-live-{uuid}");
+        let fp = "c".repeat(64);
+        std::fs::write(
+            td.path().join("manifest.json"),
+            serde_json::json!({
+                "run_uuid": uuid,
+                "namespace_kind": "personal",
+                "canonical_owner": "Alice-Dev",
+                "repo_name": repo,
+                "created_at": "2026-11-30T07:00:00Z",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let run_helper = |mode: &str, payload: serde_json::Value| {
+            let mut child = std::process::Command::new(&script)
+                .arg(mode)
+                .env("OX_LIVE_RUN_DIR", td.path())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(payload.to_string().as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "helper {mode} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        };
+        run_helper(
+            "--persist-operator-preflight-wait-marker",
+            serde_json::json!({ "started_at": "2026-11-30T07:00:05Z" }),
+        );
+        std::fs::write(
+            td.path().join("operator-preflight.json"),
+            serde_json::json!({
+                "schema_version": 1,
+                "run_uuid": uuid,
+                "repo_owner": "Alice-Dev",
+                "repo_name": repo,
+                "namespace_kind": "personal",
+                "operator_login": "Alice-Dev",
+                "namespace_authority": "personal-owner",
+                "scopes": ["delete_repo", "repo"],
+                "token_fingerprint_sha256": fp,
+                "created_at": "2026-11-30T07:00:20Z",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        std::fs::write(
+            td.path().join("operator-preflight.expected.json"),
+            serde_json::json!({
+                "schema_version": 1,
+                "run_uuid": uuid,
+                "operator_login": "Alice-Dev",
+                "namespace_kind": "personal",
+                "namespace_owner": "Alice-Dev",
+                "namespace_authority": "personal-owner",
+                "scopes": ["delete_repo", "repo"],
+                "token_fingerprint_sha256": fp,
+                "created_at": "2026-11-30T07:00:10Z",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        run_helper(
+            "--accept-operator-preflight-receipt",
+            serde_json::json!({
+                "now_utc": "2026-11-30T07:01:00Z",
+                "monotonic_start_seconds": 0.0,
+                "monotonic_now_seconds": 55.0,
+            }),
+        );
+        td
+    };
+
+    // AC-4: Missing MEGA_TEST_GITHUB_LIVE=1 rejects both modes with zero REST/SSH traffic.
+    for mode in ["--worker-first-push", "--worker-two-push"] {
+        let out = std::process::Command::new(&script)
+            .arg(mode)
+            .env_remove("MEGA_TEST_GITHUB_LIVE")
+            .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+            .env("MEGA_TEST_GITHUB_NAMESPACE", "Alice-Dev")
+            .env("MEGA_TEST_GITHUB_NAMESPACE_KIND", "personal")
+            .env("MEGA_TEST_GITHUB_API_BASE", &api_base)
+            .env("MEGA_TEST_GITHUB_SSH_HOST", &ssh_host)
+            .output()
+            .expect("run without opt-in");
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("guard_stage=opt_in"));
+    }
+
+    // AC-1: Missing OX-375 accepted receipt rejects both modes with zero REST/SSH traffic.
+    let td_no_rec = tempfile::TempDir::new().expect("no receipt dir");
+    for mode in ["--worker-first-push", "--worker-two-push"] {
+        let out = std::process::Command::new(&script)
+            .arg(mode)
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+            .env("MEGA_TEST_GITHUB_NAMESPACE", "Alice-Dev")
+            .env("MEGA_TEST_GITHUB_NAMESPACE_KIND", "personal")
+            .env("MEGA_TEST_GITHUB_API_BASE", &api_base)
+            .env("MEGA_TEST_GITHUB_SSH_HOST", &ssh_host)
+            .env("OX_LIVE_RUN_DIR", td_no_rec.path())
+            .output()
+            .expect("run without receipt");
+        assert!(!out.status.success());
+        assert!(
+            String::from_utf8_lossy(&out.stderr)
+                .contains("guard_reason=missing_or_invalid_ox375_accepted_receipt")
+        );
+    }
+    assert!(rest_log.lock().unwrap().is_empty());
+    assert!(ssh_frames.lock().unwrap().is_empty());
+
+    // Happy path 1: --worker-first-push with durable OX-375 receipt.
+    let u1 = "23800001-1111-4222-8333-444444444444";
+    let td1 = seed_accepted_run(u1);
+    let out1 = std::process::Command::new(&script)
+        .args(["--worker-first-push", "--max-held-open-seconds", "1800"])
+        .env("MEGA_TEST_GITHUB_LIVE", "1")
+        .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+        .env("MEGA_TEST_GITHUB_NAMESPACE", "Alice-Dev")
+        .env("MEGA_TEST_GITHUB_NAMESPACE_KIND", "personal")
+        .env("MEGA_TEST_GITHUB_API_BASE", &api_base)
+        .env("MEGA_TEST_GITHUB_SSH_HOST", &ssh_host)
+        .env("OX_LIVE_RUN_DIR", td1.path())
+        .output()
+        .expect("run --worker-first-push");
+    let stdout1 = String::from_utf8_lossy(&out1.stdout).into_owned();
+    let stderr1 = String::from_utf8_lossy(&out1.stderr).into_owned();
+    assert!(out1.status.success(), "first-push failed: {stderr1}");
+    assert!(!stdout1.contains(sentinel_pat) && !stderr1.contains(sentinel_pat));
+    let v1: serde_json::Value = serde_json::from_str(&stdout1).unwrap();
+    assert_eq!(v1["run_uuid"], u1);
+    assert_eq!(v1["runner_delete_sent"], 0);
+    assert_eq!(v1["rest_auth_kind"], "pat_rest_only");
+    assert_eq!(v1["ssh_auth_kind"], "deploy_private_key_only");
+    assert!(v1["second_push_oid"].is_null());
+    assert_eq!(ssh_frames.lock().unwrap().len(), 1);
+    assert_eq!(ssh_frames.lock().unwrap()[0]["pat_present"], false);
+    assert_eq!(
+        ssh_frames.lock().unwrap()[0]["auth_kind"],
+        "deploy_private_key_only"
+    );
+
+    let proof1_path = td1.path().join("live-proof.json");
+    let proof1_mode = std::fs::metadata(&proof1_path)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(proof1_mode, 0o600);
+    let proof1_raw = std::fs::read_to_string(&proof1_path).unwrap();
+    assert!(!proof1_raw.contains(sentinel_pat));
+    assert!(!proof1_raw.contains("BEGIN OPENSSH PRIVATE KEY"));
+
+    // Happy path 2: --worker-two-push in single invocation, same UUID & repo (AC-2, AC-3).
+    rest_log.lock().unwrap().clear();
+    ssh_frames.lock().unwrap().clear();
+    let u2 = "23800002-1111-4222-8333-444444444444";
+    let td2 = seed_accepted_run(u2);
+    let out2 = std::process::Command::new(&script)
+        .args(["--worker-two-push", "--max-held-open-seconds", "1800"])
+        .env("MEGA_TEST_GITHUB_LIVE", "1")
+        .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+        .env("MEGA_TEST_GITHUB_NAMESPACE", "Alice-Dev")
+        .env("MEGA_TEST_GITHUB_NAMESPACE_KIND", "personal")
+        .env("MEGA_TEST_GITHUB_API_BASE", &api_base)
+        .env("MEGA_TEST_GITHUB_SSH_HOST", &ssh_host)
+        .env("OX_LIVE_RUN_DIR", td2.path())
+        .output()
+        .expect("run --worker-two-push");
+    let stdout2 = String::from_utf8_lossy(&out2.stdout).into_owned();
+    let stderr2 = String::from_utf8_lossy(&out2.stderr).into_owned();
+    assert!(out2.status.success(), "two-push failed: {stderr2}");
+    assert!(!stdout2.contains(sentinel_pat) && !stderr2.contains(sentinel_pat));
+    let v2: serde_json::Value = serde_json::from_str(&stdout2).unwrap();
+    assert_eq!(v2["run_uuid"], u2);
+    assert_eq!(v2["runner_delete_sent"], 0);
+    assert_ne!(v2["first_push_oid"], v2["second_push_oid"]);
+
+    // Verify REST used PAT ONLY for repo POST + key POST and ZERO DELETEs.
+    {
+        let rlog = rest_log.lock().unwrap();
+        assert_eq!(rlog.len(), 2);
+        assert_eq!(rlog[0], ("POST".to_owned(), "/user/repos".to_owned(), true));
+        assert_eq!(
+            rlog[1],
+            (
+                "POST".to_owned(),
+                format!("/repos/Alice-Dev/mega2-gs-live-{u2}/keys"),
+                true
+            )
+        );
+        assert!(rlog.iter().all(|(m, _, _)| m != "DELETE"));
+    }
+
+    // Verify SSH received push 1 (have=[]) then push 2 (have=[oid_1]) for same repo & UUID, zero PAT.
+    {
+        let frames = ssh_frames.lock().unwrap();
+        assert_eq!(frames.len(), 2);
+        assert_eq!(frames[0]["push_seq"], 1);
+        assert_eq!(frames[0]["run_uuid"], u2);
+        assert_eq!(frames[0]["have"], serde_json::json!([]));
+        assert_eq!(frames[0]["pat_present"], false);
+        assert_eq!(frames[1]["push_seq"], 2);
+        assert_eq!(frames[1]["run_uuid"], u2);
+        assert_eq!(frames[1]["repo"], frames[0]["repo"]);
+        assert_eq!(frames[1]["have"], serde_json::json!([frames[0]["new_oid"]]));
+        assert_eq!(frames[1]["pat_present"], false);
+    }
+
+    // AC-3 negative check: if push 1 fails (`ng`), push 2 is NEVER sent.
+    ssh_frames.lock().unwrap().clear();
+    fail_push_1.store(true, std::sync::atomic::Ordering::SeqCst);
+    let u3 = "23800003-1111-4222-8333-444444444444";
+    let td3 = seed_accepted_run(u3);
+    let out3 = std::process::Command::new(&script)
+        .arg("--worker-two-push")
+        .env("MEGA_TEST_GITHUB_LIVE", "1")
+        .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+        .env("MEGA_TEST_GITHUB_NAMESPACE", "Alice-Dev")
+        .env("MEGA_TEST_GITHUB_NAMESPACE_KIND", "personal")
+        .env("MEGA_TEST_GITHUB_API_BASE", &api_base)
+        .env("MEGA_TEST_GITHUB_SSH_HOST", &ssh_host)
+        .env("OX_LIVE_RUN_DIR", td3.path())
+        .output()
+        .expect("run failing push 1");
+    assert!(!out3.status.success());
+    assert!(
+        String::from_utf8_lossy(&out3.stderr).contains("guard_reason=first_push_receipt_rejected")
+    );
+    assert_eq!(
+        ssh_frames.lock().unwrap().len(),
+        1,
+        "push 2 must NEVER execute when push 1 fails"
+    );
+
+    rest_srv.abort();
+    ssh_srv.abort();
 }

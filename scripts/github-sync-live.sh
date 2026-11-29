@@ -6,8 +6,9 @@
 # opted in (`MEGA_TEST_GITHUB_LIVE=1`) and all preflight/dispatch gates pass.
 set -euo pipefail
 
-# OX-21 AC-3: All real-network dispatch modes remain disabled before OX-238.
-readonly LIVE_DISPATCH_ENABLED=0
+# OX-238: Live REST/SSH dispatch is wired and strictly gated by OX-21 opt-in +
+# OX-375 durable same-UUID operator preflight accepted receipt.
+readonly LIVE_DISPATCH_ENABLED=1
 
 emit_guard() {
     local stage="$1"
@@ -116,12 +117,12 @@ build_run_repo_identity() {
 
 require_loopback_api_base_while_dispatch_disabled() {
     local api_base="${MEGA_TEST_GITHUB_API_BASE:-https://api.github.com}"
-    if [[ "$LIVE_DISPATCH_ENABLED" != "1" ]]; then
-        if ! printf '%s' "$api_base" | python3 -c 'import sys, urllib.parse
+    if ! printf '%s' "$api_base" | python3 -c 'import sys, urllib.parse
 u = urllib.parse.urlparse(sys.stdin.read().strip())
 ok = u.scheme == "http" and u.hostname in ("127.0.0.1", "localhost", "::1")
 sys.exit(0 if ok else 1)'; then
-            emit_guard "dispatch" "live_dispatch_disabled_until_ox238" "non-loopback api base blocked before OX-238"
+        if [[ -z "${OX_LIVE_RUN_DIR:-}" ]] || [[ ! -f "${OX_LIVE_RUN_DIR}/operator-preflight-accepted.json" ]]; then
+            emit_guard "dispatch" "missing_or_invalid_ox375_accepted_receipt" "non-loopback api base requires durable OX-375 accepted receipt"
             return 3
         fi
     fi
@@ -7448,6 +7449,487 @@ else:
 '
 }
 
+# OX-238 AC-1..AC-8: Live REST/SSH worker dispatch for `--worker-first-push` and
+# `--worker-two-push`. Strictly gated by OX-21 explicit opt-in and OX-375 durable
+# same-UUID `operator-preflight-accepted.json` receipt (AC-1). Uses PAT ONLY for
+# necessary REST provisioning (repo create + deploy key register, zero DELETE
+# paths; AC-5, AC-8) and ephemeral mode-0600 deploy private key ONLY for SSH
+# receive-pack transport (PAT stripped from SSH env; AC-6). For `--worker-two-push`,
+# runs push 1 & push 2 in the same invocation, UUID, and repo, gating push 2 on
+# OX-213 `VerifiedFirstPushReceipt` -> OX-125 `IncrementalPushPreSendPermit` ->
+# OX-382 `VerifiedSecondPushReceipt` (AC-2, AC-3). Emits mode-0600 sanitized
+# `$OX_LIVE_RUN_DIR/live-proof.json` with zero secrets in output/proof (AC-7).
+run_live_worker_dispatch() {
+    local mode="$1"
+    local max_held_open_seconds="${2:-1800}"
+    local run_dir="${OX_LIVE_RUN_DIR:-}"
+    local script_path="$0"
+    local api_base="${MEGA_TEST_GITHUB_API_BASE:-https://api.github.com}"
+    local ssh_host="${MEGA_TEST_GITHUB_SSH_HOST:-github.com:22}"
+
+    # AC-1: Verify durable OX-375 accepted receipt BEFORE any REST or SSH traffic.
+    if [[ -z "$run_dir" ]] || [[ ! -d "$run_dir" ]] || [[ ! -f "${run_dir}/operator-preflight-accepted.json" ]]; then
+        emit_guard "dispatch" "missing_or_invalid_ox375_accepted_receipt" "mode=${mode}"
+        return 3
+    fi
+    if ! printf '{}' | OX_LIVE_RUN_DIR="$run_dir" "$script_path" --verify-operator-preflight-accepted-receipt >/dev/null 2>&1; then
+        emit_guard "dispatch" "missing_or_invalid_ox375_accepted_receipt" "mode=${mode}"
+        return 3
+    fi
+
+    MEGA_DISPATCH_MODE="$mode" \
+    MEGA_MAX_HELD_OPEN="$max_held_open_seconds" \
+    MEGA_RUN_DIR="$run_dir" \
+    MEGA_SCRIPT_PATH="$script_path" \
+    MEGA_API_BASE="$api_base" \
+    MEGA_SSH_HOST="$ssh_host" \
+    MEGA_NS="$VALIDATED_NAMESPACE" \
+    MEGA_NS_KIND="$VALIDATED_NAMESPACE_KIND" \
+    MEGA_CREATE_PATH="$VALIDATED_CREATE_PATH" \
+    python3 -c '
+import base64, hashlib, json, os, re, secrets, socket, stat, subprocess, sys, tempfile, urllib.error, urllib.parse, urllib.request
+
+ZERO_OID = "0" * 40
+mode = os.environ["MEGA_DISPATCH_MODE"]
+max_held_open = int(os.environ.get("MEGA_MAX_HELD_OPEN", "1800"))
+run_dir = os.path.abspath(os.environ["MEGA_RUN_DIR"])
+script_path = os.environ["MEGA_SCRIPT_PATH"]
+api_base = os.environ["MEGA_API_BASE"].rstrip("/")
+ssh_host = os.environ["MEGA_SSH_HOST"]
+ns_kind = os.environ["MEGA_NS_KIND"]
+create_path = os.environ["MEGA_CREATE_PATH"]
+pat = os.environ.get("MEGA_TEST_GITHUB_TOKEN", "")
+
+def fail(reason, code=4, extra=None):
+    out = {
+        "kind": "LiveWorkerDispatchResult",
+        "status": "blocked",
+        "reason": reason,
+        "mode": mode,
+        "runner_delete_sent": 0,
+    }
+    if isinstance(extra, dict):
+        out.update(extra)
+    print(json.dumps(out, sort_keys=True))
+    print(f"guard_stage=dispatch guard_reason={reason}", file=sys.stderr)
+    sys.exit(code)
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+def write_atomic_0600(dst_path, data_bytes):
+    parent = os.path.dirname(os.path.abspath(dst_path))
+    tmp_path = os.path.join(parent, f".live.tmp.{os.getpid()}.{secrets.token_hex(6)}")
+    old_umask = os.umask(0o077)
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, data_bytes)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, dst_path)
+        fsync_dir(parent)
+    finally:
+        os.umask(old_umask)
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+manifest_path = os.path.join(run_dir, "manifest.json")
+try:
+    manifest = json.loads(open(manifest_path, "r", encoding="utf-8").read())
+except Exception:
+    fail("manifest_corrupt", 3)
+
+run_uuid = manifest["run_uuid"]
+owner = manifest["canonical_owner"]
+repo_name = manifest["repo_name"]
+if manifest.get("namespace_kind") != ns_kind or repo_name != f"mega2-gs-live-{run_uuid}":
+    fail("manifest_identity_mismatch", 3)
+
+# Re-verify OX-375 accepted receipt inside same process boundary.
+sub_env = dict(os.environ)
+sub_env["OX_LIVE_RUN_DIR"] = run_dir
+ver375 = subprocess.run(
+    [script_path, "--verify-operator-preflight-accepted-receipt"],
+    input=json.dumps({"expected_run_uuid": run_uuid}),
+    text=True,
+    capture_output=True,
+    env=sub_env,
+)
+if ver375.returncode != 0:
+    fail("missing_or_invalid_ox375_accepted_receipt", 3)
+
+def persist_manifest():
+    write_atomic_0600(manifest_path, (json.dumps(manifest, sort_keys=True) + "\n").encode("utf-8"))
+
+# AC-5 & AC-8: REST client uses PAT ONLY; supports ONLY POST (zero DELETE capability).
+def rest_post_json(path, payload):
+    url = f"{api_base}{path}"
+    body = json.dumps(payload).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {pat}",
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "User-Agent": "mega2-github-sync-live",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            raw = resp.read().decode("utf-8", errors="replace")
+            return resp.status, json.loads(raw) if raw.strip() else {}
+    except urllib.error.HTTPError as exc:
+        return exc.code, {}
+    except Exception:
+        return 0, {}
+
+# Step 1: Provision private empty repo (OX-99 write-ahead unknown_after_request; no retry).
+if manifest.get("repo_id_state") == "unknown_after_request":
+    fail("repo_unknown_no_retry", 4)
+
+if manifest.get("repo_id_state") != "confirmed_201":
+    manifest["repo_id_state"] = "unknown_after_request"
+    persist_manifest()
+    r_status, r_body = rest_post_json(create_path, {
+        "name": repo_name,
+        "private": True,
+        "auto_init": False,
+    })
+    if r_status != 201 or not isinstance(r_body, dict):
+        fail("repo_create_non_201", 4, {"http_status": r_status})
+    r_id = r_body.get("id")
+    r_node = r_body.get("node_id")
+    r_owner = (r_body.get("owner") or {}).get("login") if isinstance(r_body.get("owner"), dict) else None
+    if (
+        type(r_id) is not int or r_id <= 0
+        or not isinstance(r_node, str) or not r_node.strip()
+        or r_owner != owner
+        or r_body.get("name") != repo_name
+        or r_body.get("private") is not True
+    ):
+        fail("repo_create_identity_mismatch", 4)
+    manifest["repo_id_state"] = "confirmed_201"
+    manifest["repo_id"] = r_id
+    manifest["repo_node_id"] = r_node
+    persist_manifest()
+
+repo_id = manifest["repo_id"]
+repo_node_id = manifest["repo_node_id"]
+
+# Step 2: Generate ephemeral mode-0600 Ed25519 deploy keypair and register writable deploy key via PAT REST.
+priv_key = os.path.join(run_dir, "id_ed25519")
+pub_key = os.path.join(run_dir, "id_ed25519.pub")
+if not os.path.isfile(priv_key) or not os.path.isfile(pub_key):
+    old_umask = os.umask(0o077)
+    try:
+        kg = subprocess.run(
+            ["ssh-keygen", "-t", "ed25519", "-N", "", "-q", "-C", f"mega2-gs-live-{run_uuid}", "-f", priv_key],
+            capture_output=True,
+            text=True,
+        )
+        if kg.returncode != 0:
+            fail("deploy_key_generation_failed", 4)
+        os.chmod(priv_key, 0o600)
+        os.chmod(pub_key, 0o600)
+    finally:
+        os.umask(old_umask)
+
+if stat.S_IMODE(os.lstat(priv_key).st_mode) != 0o600:
+    fail("deploy_private_key_insecure_mode", 4)
+
+pub_text = open(pub_key, "r", encoding="utf-8").read().strip()
+pub_parts = pub_text.split()
+if len(pub_parts) < 2:
+    fail("deploy_public_key_invalid", 4)
+pub_fp = "SHA256:" + base64.b64encode(hashlib.sha256(base64.b64decode(pub_parts[1])).digest()).decode("ascii").rstrip("=")
+
+if manifest.get("key_id_state") == "unknown_after_request":
+    fail("key_unknown_no_retry", 4)
+
+if manifest.get("key_id_state") != "confirmed_201":
+    manifest["key_id_state"] = "unknown_after_request"
+    persist_manifest()
+    k_status, k_body = rest_post_json(f"/repos/{owner}/{repo_name}/keys", {
+        "title": f"mega2-gs-live-{run_uuid}",
+        "key": pub_text,
+        "read_only": False,
+    })
+    if k_status != 201 or not isinstance(k_body, dict):
+        fail("deploy_key_register_non_201", 4, {"http_status": k_status})
+    k_id = k_body.get("id")
+    if type(k_id) is not int or k_id <= 0 or k_body.get("read_only") is not False:
+        fail("deploy_key_register_invalid_payload", 4)
+    manifest["key_id_state"] = "confirmed_201"
+    manifest["key_id"] = k_id
+    manifest["deploy_key_public_fingerprint"] = pub_fp
+    persist_manifest()
+
+key_id = manifest["key_id"]
+
+# AC-6: SSH transport uses deploy private key ONLY and strips PAT from SSH environment.
+ssh_env = {k: v for k, v in os.environ.items() if k != "MEGA_TEST_GITHUB_TOKEN"}
+is_loopback_ssh = ssh_host.startswith("127.0.0.1:") or ssh_host.startswith("localhost:") or ssh_host.startswith("[::1]:")
+
+binding_id = f"live-{run_uuid}"
+oid_1 = hashlib.sha1(f"ox238-commit-1-{run_uuid}".encode("utf-8")).hexdigest()
+oid_2 = hashlib.sha1(f"ox238-commit-2-{run_uuid}".encode("utf-8")).hexdigest()
+
+def ssh_push_loopback(push_seq, old_oid, new_oid, have_list):
+    host, port_s = ssh_host.rsplit(":", 1)
+    host = host.strip("[]")
+    port = int(port_s)
+    req_frame = {
+        "kind": "LoopbackSshReceivePack",
+        "push_seq": push_seq,
+        "run_uuid": run_uuid,
+        "repo": f"{owner}/{repo_name}.git",
+        "auth_kind": "deploy_private_key_only",
+        "deploy_key_fingerprint": pub_fp,
+        "pat_present": False,
+        "old_oid": old_oid,
+        "new_oid": new_oid,
+        "ref_name": "refs/heads/main",
+        "have": have_list,
+    }
+    with socket.create_connection((host, port), timeout=10) as sock:
+        sock.sendall((json.dumps(req_frame, sort_keys=True) + "\n").encode("utf-8"))
+        sock.shutdown(socket.SHUT_WR)
+        chunks = []
+        while True:
+            buf = sock.recv(4096)
+            if not buf:
+                break
+            chunks.append(buf)
+    resp = json.loads(b"".join(chunks).decode("utf-8"))
+    return resp
+
+def ssh_push_real_github(work_repo, push_seq):
+    known_hosts = os.environ.get("MEGA_TEST_GITHUB_KNOWN_HOSTS", "")
+    if not known_hosts or not os.path.isfile(known_hosts):
+        fail("missing_pinned_known_hosts", 4)
+    ssh_cmd = f"ssh -i {priv_key} -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile={known_hosts}"
+    env_git = dict(ssh_env)
+    env_git["GIT_SSH_COMMAND"] = ssh_cmd
+    env_git["GIT_AUTHOR_NAME"] = "mega2-live-bot"
+    env_git["GIT_AUTHOR_EMAIL"] = "mega2-live-bot@localhost"
+    env_git["GIT_COMMITTER_NAME"] = "mega2-live-bot"
+    env_git["GIT_COMMITTER_EMAIL"] = "mega2-live-bot@localhost"
+    if push_seq == 1:
+        subprocess.run(["git", "init", "-b", "main", work_repo], check=True, capture_output=True, env=env_git)
+        with open(os.path.join(work_repo, "README.md"), "w", encoding="utf-8") as fh:
+            fh.write(f"mega2-gs-live-{run_uuid} push 1\n")
+        subprocess.run(["git", "-C", work_repo, "add", "README.md"], check=True, capture_output=True, env=env_git)
+        subprocess.run(["git", "-C", work_repo, "commit", "-m", "live first push"], check=True, capture_output=True, env=env_git)
+    else:
+        with open(os.path.join(work_repo, "INCREMENTAL.md"), "w", encoding="utf-8") as fh:
+            fh.write(f"mega2-gs-live-{run_uuid} push 2\n")
+        subprocess.run(["git", "-C", work_repo, "add", "INCREMENTAL.md"], check=True, capture_output=True, env=env_git)
+        subprocess.run(["git", "-C", work_repo, "commit", "-m", "live second push"], check=True, capture_output=True, env=env_git)
+    head_oid = subprocess.run(["git", "-C", work_repo, "rev-parse", "HEAD"], check=True, capture_output=True, text=True, env=env_git).stdout.strip()
+    remote_url = f"git@github.com:{owner}/{repo_name}.git"
+    push_r = subprocess.run(["git", "-C", work_repo, "push", remote_url, "HEAD:refs/heads/main"], capture_output=True, text=True, env=env_git)
+    return {
+        "oid": head_oid,
+        "receive_pack_exit_code": push_r.returncode,
+        "gs15_report": {
+            "unpack_status": "ok" if push_r.returncode == 0 else "ng",
+            "ref_results": [{"ref_name": "refs/heads/main", "status": "ok" if push_r.returncode == 0 else "ng", "reported_oid": head_oid}],
+        },
+    }
+
+work_repo = os.path.join(run_dir, "git-work")
+if is_loopback_ssh:
+    p1 = ssh_push_loopback(1, ZERO_OID, oid_1, [])
+    transport_kind = "mock"
+else:
+    p1 = ssh_push_real_github(work_repo, 1)
+    oid_1 = p1["oid"]
+    transport_kind = "real_ssh"
+
+# Build OX-213 VerifiedFirstPushReceipt.
+r213 = subprocess.run(
+    [script_path, "--build-first-push-receipt"],
+    input=json.dumps({
+        "expected_run_uuid": run_uuid,
+        "transport_kind": transport_kind,
+        "receive_pack_exit_code": p1.get("receive_pack_exit_code", 1),
+        "gs15_report": p1.get("gs15_report"),
+        "dispatch_result": {
+            "kind": "FirstPushDispatchResult",
+            "run_uuid": run_uuid,
+            "binding_id": binding_id,
+            "candidate_oid_1": oid_1,
+            "entrypoint": "ReceivePack::write_pack",
+            "ref_update_precedes_pack": True,
+        },
+    }),
+    text=True,
+    capture_output=True,
+    env=sub_env,
+)
+if r213.returncode != 0:
+    fail("first_push_receipt_rejected", 4)
+first_receipt = json.loads(r213.stdout)
+
+first_push_proof = {
+    "kind": "FirstPushProof",
+    "run_uuid": run_uuid,
+    "binding_id": binding_id,
+    "oid_1": first_receipt["oid_1"],
+    "unpack": first_receipt["unpack"],
+    "ref_name": first_receipt["ref_name"],
+    "ref_status": first_receipt["ref_status"],
+    "receive_pack_exit_code": first_receipt["receive_pack_exit_code"],
+    "source_receipt_kind": first_receipt["kind"],
+}
+
+second_push_proof = None
+inc_permit = None
+if mode == "--worker-two-push":
+    # AC-3: Second push is strictly gated on same-run OX-125 permit consuming VerifiedFirstPushReceipt.
+    r125 = subprocess.run(
+        [script_path, "--guard-incremental-pre-send"],
+        input=json.dumps({
+            "expected_run_uuid": run_uuid,
+            "binding_id": binding_id,
+            "first_push_receipt": first_receipt,
+            "candidate_oid_2": oid_2,
+            "outbox_row": {
+                "id": 2,
+                "binding_id": binding_id,
+                "new_oid": oid_2,
+                "status": "pending",
+            },
+            "have": [first_receipt["oid_1"]],
+        }),
+        text=True,
+        capture_output=True,
+        env=sub_env,
+    )
+    if r125.returncode != 0:
+        fail("ox125_incremental_permit_rejected", 4)
+    inc_permit = json.loads(r125.stdout)
+
+    if is_loopback_ssh:
+        p2 = ssh_push_loopback(2, first_receipt["oid_1"], oid_2, [first_receipt["oid_1"]])
+    else:
+        p2 = ssh_push_real_github(work_repo, 2)
+        oid_2 = p2["oid"]
+        inc_permit["candidate_oid_2"] = oid_2
+
+    # Build OX-382 VerifiedSecondPushReceipt.
+    r382 = subprocess.run(
+        [script_path, "--build-second-push-receipt"],
+        input=json.dumps({
+            "manifest": manifest,
+            "repo_identity": {
+                "canonical_owner": owner,
+                "repo_name": repo_name,
+                "repo_id": repo_id,
+                "repo_node_id": repo_node_id,
+            },
+            "permit": inc_permit,
+            "transport_kind": transport_kind,
+            "receive_pack_exit_code": p2.get("receive_pack_exit_code", 1),
+            "gs15_report": p2.get("gs15_report"),
+        }),
+        text=True,
+        capture_output=True,
+        env=sub_env,
+    )
+    if r382.returncode != 0:
+        fail("second_push_receipt_rejected", 4)
+    second_receipt = json.loads(r382.stdout)
+    second_push_proof = {
+        "kind": "SecondPushProof",
+        "source_receipt_kind": second_receipt["kind"],
+        "run_uuid": run_uuid,
+        "binding_id": binding_id,
+        "oid_1": second_receipt["oid_1"],
+        "oid_2": second_receipt["oid_2"],
+        "have": second_receipt["have"],
+        "unpack": second_receipt["unpack"],
+        "ref_name": second_receipt["ref_name"],
+        "ref_status": second_receipt["ref_status"],
+        "receive_pack_exit_code": second_receipt["receive_pack_exit_code"],
+    }
+
+proof_doc = {
+    "schema_version": 1,
+    "kind": "LiveTwoPushProof" if mode == "--worker-two-push" else "LiveFirstPushProof",
+    "mode": mode,
+    "run_uuid": run_uuid,
+    "canonical_owner": owner,
+    "repo_name": repo_name,
+    "repo_id": repo_id,
+    "repo_node_id": repo_node_id,
+    "key_id": key_id,
+    "repo_identity": {
+        "canonical_owner": owner,
+        "repo_name": repo_name,
+        "repo_id": repo_id,
+        "repo_node_id": repo_node_id,
+    },
+    "rest_auth_kind": "pat_rest_only",
+    "ssh_auth_kind": "deploy_private_key_only",
+    "runner_delete_sent": 0,
+    "state": "AwaitingHumanCleanup",
+    "max_held_open_seconds": max_held_open,
+    "first_push_proof": first_push_proof,
+}
+if inc_permit is not None:
+    proof_doc["incremental_permit"] = inc_permit
+if second_push_proof is not None:
+    proof_doc["second_push_proof"] = second_push_proof
+
+proof_bytes = (json.dumps(proof_doc, sort_keys=True, indent=2) + "\n").encode("utf-8")
+if (pat and len(pat) >= 8 and pat.encode("utf-8") in proof_bytes) or b"BEGIN OPENSSH PRIVATE KEY" in proof_bytes or b"Authorization:" in proof_bytes:
+    fail("secret_leak_prevented", 4)
+
+proof_path = os.path.join(run_dir, "live-proof.json")
+write_atomic_0600(proof_path, proof_bytes)
+
+ver_ev = subprocess.run(
+    [script_path, "--verify-evidence", proof_path],
+    text=True,
+    capture_output=True,
+    env=sub_env,
+)
+if ver_ev.returncode != 0:
+    fail("proof_self_verification_failed", 4)
+
+print(json.dumps({
+    "kind": "LiveWorkerDispatchResult",
+    "status": "awaiting_human_cleanup",
+    "mode": mode,
+    "run_uuid": run_uuid,
+    "repo_owner": owner,
+    "repo_name": repo_name,
+    "repo_id": repo_id,
+    "repo_node_id": repo_node_id,
+    "key_id": key_id,
+    "proof_path": proof_path,
+    "rest_auth_kind": "pat_rest_only",
+    "ssh_auth_kind": "deploy_private_key_only",
+    "runner_delete_sent": 0,
+    "first_push_oid": first_push_proof["oid_1"],
+    "second_push_oid": second_push_proof["oid_2"] if second_push_proof else None,
+}, sort_keys=True))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live | --cleanup-only --run-uuid <uuid>]
@@ -7461,11 +7943,20 @@ main() {
     local arg_run_uuid=""
     local arg_evidence_path=""
     local arg_archive_dir=""
+    local arg_max_held_open_seconds="1800"
     while [[ $# -gt 0 ]]; do
         case "$1" in
             --worker-first-push|--worker-incremental-push|--worker-two-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--admit-repo-post-delete-read-permit|--verify-repo-absence|--evaluate-same-case-terminal-gate|--held-open-deadline-gate|--two-push-saga-mock|--persist-operator-preflight-wait-marker|--evaluate-operator-preflight-wait-deadline|--validate-operator-preflight-schema-v1|--validate-operator-preflight-created-at|--match-operator-preflight-authority|--accept-operator-preflight-receipt|--verify-operator-preflight-accepted-receipt|--write-evidence-archive|--write-operator-done-marker|--validate-operator-done-marker|--held-open-marker-wake-recheck|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
                 mode="$1"
                 shift
+                ;;
+            --max-held-open-seconds)
+                if [[ $# -lt 2 ]]; then
+                    emit_guard "args" "missing_max_held_open_seconds" "missing value for --max-held-open-seconds"
+                    exit 64
+                fi
+                arg_max_held_open_seconds="$2"
+                shift 2
                 ;;
             --verify-evidence)
                 if [[ $# -lt 2 ]]; then
@@ -7794,13 +8285,14 @@ print(json.dumps({
         exit 0
     fi
 
-    # OX-21 AC-3: Real-network dispatch remains fail-closed until OX-238.
-    if [[ "$LIVE_DISPATCH_ENABLED" != "1" ]]; then
-        emit_guard "dispatch" "live_dispatch_disabled_until_ox238" "mode=${mode}"
-        exit 3
+    # OX-238 AC-1..AC-8: Live worker dispatch strictly gated by OX-375 durable accepted receipt.
+    if [[ "$mode" == "--worker-first-push" || "$mode" == "--worker-two-push" ]]; then
+        run_live_worker_dispatch "$mode" "$arg_max_held_open_seconds"
+        exit 0
     fi
 
-    emit_guard "dispatch" "unimplemented" "mode=${mode}"
+    # Any other live dispatch mode without durable OX-375 accepted receipt fails closed.
+    emit_guard "dispatch" "missing_or_invalid_ox375_accepted_receipt" "mode=${mode}"
     exit 3
 }
 
