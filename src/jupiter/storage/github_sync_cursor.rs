@@ -2,16 +2,22 @@
 //! sync (`plan-20260920` `OX-71`, `OX-189`, `OX-14`, `OX-36`;
 //! `docs/refactoring/github-sync.md` Q2–Q5).
 
-use std::ops::Deref;
+use std::{marker::PhantomData, ops::Deref};
 
 use chrono::{DateTime, FixedOffset};
-use sea_orm::{ConnectionTrait, DbBackend, DbErr, QueryResult, Statement, TransactionTrait, Value};
+use sea_orm::{
+    ConnectionTrait, DatabaseTransaction, DbBackend, DbErr, QueryResult, Statement,
+    TransactionTrait, Value,
+};
 use serde::{Deserialize, Serialize};
 
 use crate::{
     callisto::github_sync_cursor,
     common::errors::MegaError,
-    jupiter::storage::base_storage::{BaseStorage, StorageConnector},
+    jupiter::storage::{
+        base_storage::{BaseStorage, StorageConnector},
+        github_sync_outbox::GithubSyncOutboxStorage,
+    },
 };
 
 /// Exact Q5 4-tuple idempotency key for an outbound sync attempt (`OX-71`):
@@ -55,6 +61,81 @@ pub struct PreparedInFlightIntent {
     pub cursor: github_sync_cursor::Model,
     pub intent: SyncIntentRecord,
     pub idempotent_replay: bool,
+}
+
+/// Caller-supplied preconditions checked read-only inside the completion SQL
+/// transaction before issuing a [`CursorCasPermit`] (`OX-189`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CursorCasPrecondition {
+    pub expected_last_pushed: Option<String>,
+    pub intent_key: SyncIntentKey,
+    pub expected_generation: i64,
+    pub outbox_row_id: i64,
+    pub lease_token: String,
+}
+
+/// Transaction-scoped, read-only precondition permit issued by
+/// [`GithubSyncCursorStorage::issue_cas_permit_in_txn`] (`OX-189`).
+///
+/// Bound to `&'txn DatabaseTransaction` at compile time and verified against
+/// the issuing transaction's pointer, Postgres backend PID, and virtual
+/// transaction ID at runtime so it can never be replayed across transactions
+/// or restarts.
+#[derive(Debug)]
+pub struct CursorCasPermit<'txn> {
+    txn_ptr: usize,
+    pg_backend_pid: i32,
+    pg_virtual_xid: String,
+    precondition: CursorCasPrecondition,
+    intent_id: i64,
+    _marker: PhantomData<&'txn DatabaseTransaction>,
+}
+
+impl<'txn> CursorCasPermit<'txn> {
+    pub fn precondition(&self) -> &CursorCasPrecondition {
+        &self.precondition
+    }
+
+    pub fn intent_id(&self) -> i64 {
+        self.intent_id
+    }
+
+    /// Verify that `txn` is the exact SQL transaction that issued this permit
+    /// (`OX-189` AC-6).
+    pub async fn verify_txn(&self, txn: &DatabaseTransaction) -> Result<(), CursorStorageError> {
+        let ptr = (txn as *const DatabaseTransaction) as usize;
+        if ptr != self.txn_ptr {
+            return Err(CursorStorageError::TransactionScopeMismatch);
+        }
+        let (pid, vxid) = current_pg_txn_identity(txn).await?;
+        if pid != self.pg_backend_pid || vxid != self.pg_virtual_xid {
+            return Err(CursorStorageError::TransactionScopeMismatch);
+        }
+        Ok(())
+    }
+}
+
+async fn current_pg_txn_identity(
+    txn: &DatabaseTransaction,
+) -> Result<(i32, String), CursorStorageError> {
+    let row = txn
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT pg_backend_pid() AS pid, virtualtransaction AS vxid \
+             FROM pg_locks \
+             WHERE pid = pg_backend_pid() \
+               AND locktype = 'virtualxid' \
+               AND granted \
+             LIMIT 1"
+                .to_owned(),
+        ))
+        .await?
+        .ok_or_else(|| {
+            CursorStorageError::Other("failed to read active Postgres virtualxid".to_owned())
+        })?;
+    let pid: i32 = row.try_get("", "pid")?;
+    let vxid: String = row.try_get("", "vxid")?;
+    Ok((pid, vxid))
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -379,6 +460,117 @@ impl GithubSyncCursorStorage {
             .await?;
         row.as_ref().map(intent_from_row).transpose()
     }
+
+    /// Read-only in-transaction precondition verification (`OX-189`).
+    ///
+    /// Verifies inside `txn` without mutating any row:
+    /// 1. `cursor.last_pushed == pre.expected_last_pushed`
+    /// 2. Active `in_flight` on `github_sync_cursor` AND durable
+    ///    `github_sync_intent` match the full 4-tuple `pre.intent_key`
+    /// 3. `cursor.generation == pre.expected_generation`
+    /// 4. `OX-186` outbox row `pre.outbox_row_id` is uncompleted, belongs to
+    ///    `pre.intent_key.binding_id`, and currently holds `pre.lease_token`.
+    ///
+    /// Issues a [`CursorCasPermit<'txn>`] scoped exclusively to `txn` if and
+    /// only if all checks match.
+    pub async fn issue_cas_permit_in_txn<'txn>(
+        txn: &'txn DatabaseTransaction,
+        pre: &CursorCasPrecondition,
+    ) -> Result<CursorCasPermit<'txn>, CursorStorageError> {
+        let binding_id = &pre.intent_key.binding_id;
+
+        let cursor_row = txn
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                format!("SELECT {CURSOR_COLUMNS} FROM github_sync_cursor WHERE binding_id = $1"),
+                [binding_id.clone().into()],
+            ))
+            .await?
+            .ok_or_else(|| CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.clone(),
+                reason: "cursor row not found".to_owned(),
+            })?;
+        let cursor = cursor_from_row(&cursor_row)?;
+
+        // AC-1: expected last_pushed.
+        if cursor.last_pushed != pre.expected_last_pushed {
+            return Err(CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.clone(),
+                reason: format!(
+                    "last_pushed mismatch: expected {:?}, actual {:?}",
+                    pre.expected_last_pushed, cursor.last_pushed
+                ),
+            });
+        }
+
+        // AC-2: active in_flight full 4-tuple retry identity.
+        let in_flight_matches = cursor.binding_id == pre.intent_key.binding_id
+            && cursor.remote == pre.intent_key.remote
+            && cursor.in_flight_new_oid.as_deref() == Some(pre.intent_key.local_oid.as_str())
+            && cursor.in_flight_remote_old.as_deref() == Some(pre.intent_key.remote_old.as_str());
+        if !in_flight_matches {
+            return Err(CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.clone(),
+                reason: "in_flight retry identity mismatch".to_owned(),
+            });
+        }
+
+        let intent_row = txn
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT intent_id FROM github_sync_intent \
+                 WHERE binding_id = $1 AND remote = $2 AND local_oid = $3 AND remote_old = $4",
+                [
+                    pre.intent_key.binding_id.clone().into(),
+                    pre.intent_key.remote.clone().into(),
+                    pre.intent_key.local_oid.clone().into(),
+                    pre.intent_key.remote_old.clone().into(),
+                ],
+            ))
+            .await?
+            .ok_or_else(|| CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.clone(),
+                reason: "matching durable intent row not found".to_owned(),
+            })?;
+        let intent_id: i64 = intent_row.try_get("", "intent_id")?;
+
+        // AC-3: expected generation.
+        if cursor.generation != pre.expected_generation {
+            return Err(CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.clone(),
+                reason: format!(
+                    "generation mismatch: expected {}, actual {}",
+                    pre.expected_generation, cursor.generation
+                ),
+            });
+        }
+
+        // AC-4: OX-186 active lease_owner token on the uncompleted outbox row.
+        let lease_ok = GithubSyncOutboxStorage::verify_active_lease_in_txn(
+            txn,
+            pre.outbox_row_id,
+            binding_id,
+            &pre.lease_token,
+        )
+        .await
+        .map_err(|e| CursorStorageError::Other(e.to_string()))?;
+        if !lease_ok {
+            return Err(CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.clone(),
+                reason: "outbox lease token mismatch or row already completed".to_owned(),
+            });
+        }
+
+        let (pg_backend_pid, pg_virtual_xid) = current_pg_txn_identity(txn).await?;
+        Ok(CursorCasPermit {
+            txn_ptr: (txn as *const DatabaseTransaction) as usize,
+            pg_backend_pid,
+            pg_virtual_xid,
+            precondition: pre.clone(),
+            intent_id,
+            _marker: PhantomData,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -644,5 +836,295 @@ mod tests {
             .unwrap()
             .expect("intent 1 lookup by 4-tuple");
         assert_eq!(by_key.key.remote_old, zero_oid);
+    }
+
+    async fn seed_claimed_outbox_and_prepared_intent(
+        storage: &crate::jupiter::storage::Storage,
+        binding_id: &str,
+        remote: &str,
+        old_oid: &str,
+        new_oid: &str,
+    ) -> (
+        GithubSyncCursorStorage,
+        GithubSyncOutboxStorage,
+        crate::jupiter::storage::github_sync_outbox::ClaimedOutboxRow,
+        PreparedInFlightIntent,
+    ) {
+        use std::time::Duration;
+
+        use git_internal::hash::HashKind;
+
+        use crate::callisto::github_sync_outbox::{
+            BindingIdentitySnapshot, OutboxEventKind, OutboxRowCandidate,
+        };
+
+        let base = storage.mono_storage().base.clone();
+        let cursor_storage = GithubSyncCursorStorage::new(base.clone());
+        let outbox_storage = GithubSyncOutboxStorage { base };
+
+        let identity = BindingIdentitySnapshot::from_frozen(
+            binding_id,
+            format!("/org/{binding_id}"),
+            remote,
+            "cfg-digest-1",
+        );
+        let validated = OutboxRowCandidate::new(
+            identity,
+            old_oid.to_owned(),
+            new_oid.to_owned(),
+            OutboxEventKind::Upsert,
+        )
+        .validate(HashKind::Sha1)
+        .expect("validated outbox row");
+
+        let txn = outbox_storage.get_connection().begin().await.unwrap();
+        let inserted = GithubSyncOutboxStorage::insert_in_txn(&txn, 100, &validated)
+            .await
+            .expect("insert outbox");
+        txn.commit().await.unwrap();
+        let row_id = inserted.model().row_id;
+
+        let claimed = GithubSyncOutboxStorage::claim_next_fifo(
+            outbox_storage.get_connection(),
+            binding_id,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap()
+        .expect("claimed outbox row");
+        assert_eq!(claimed.row_id(), row_id);
+
+        let prepared = cursor_storage
+            .prepare_in_flight_intent(&PrepareIntentRequest {
+                key: SyncIntentKey {
+                    binding_id: binding_id.to_owned(),
+                    remote: remote.to_owned(),
+                    local_oid: new_oid.to_owned(),
+                    remote_old: old_oid.to_owned(),
+                },
+                path: format!("/org/{binding_id}"),
+                config_identity: Some("cfg-digest-1".to_owned()),
+                outbox_row_id: Some(row_id),
+            })
+            .await
+            .expect("prepare intent");
+
+        (cursor_storage, outbox_storage, claimed, prepared)
+    }
+
+    #[tokio::test]
+    async fn cursor_preconditions_and_lease_token() {
+        use std::time::Duration;
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let storage = test_storage(temp.path()).await;
+        let old_oid = "0".repeat(40);
+        let new_oid = "a".repeat(40);
+
+        let (cursor_storage, outbox_storage, claimed, prepared) =
+            seed_claimed_outbox_and_prepared_intent(
+                &storage,
+                "bind-perm",
+                "git@github.com:org/perm.git",
+                &old_oid,
+                &new_oid,
+            )
+            .await;
+
+        let valid_pre = CursorCasPrecondition {
+            expected_last_pushed: None,
+            intent_key: prepared.intent.key.clone(),
+            expected_generation: prepared.cursor.generation,
+            outbox_row_id: claimed.row_id(),
+            lease_token: claimed.lease_token.clone(),
+        };
+
+        // Valid precondition issues a permit cleanly.
+        {
+            let txn = cursor_storage.get_connection().begin().await.unwrap();
+            let permit = GithubSyncCursorStorage::issue_cas_permit_in_txn(&txn, &valid_pre)
+                .await
+                .expect("valid precondition must issue permit");
+            assert_eq!(permit.intent_id(), prepared.intent.intent_id);
+            txn.rollback().await.unwrap();
+        }
+
+        // AC-1: Mismatched expected_last_pushed -> no permit.
+        {
+            let mut bad = valid_pre.clone();
+            bad.expected_last_pushed = Some("f".repeat(40));
+            let txn = cursor_storage.get_connection().begin().await.unwrap();
+            assert!(matches!(
+                GithubSyncCursorStorage::issue_cas_permit_in_txn(&txn, &bad).await,
+                Err(CursorStorageError::PreconditionMismatch { .. })
+            ));
+            txn.rollback().await.unwrap();
+        }
+
+        // AC-2: Mismatched intent_key fields (remote / local_oid / remote_old / binding_id) -> no permit.
+        for mutate in [
+            Box::new(|p: &mut CursorCasPrecondition| {
+                p.intent_key.remote = "git@github.com:org/wrong.git".into()
+            }) as Box<dyn FnOnce(&mut CursorCasPrecondition)>,
+            Box::new(|p: &mut CursorCasPrecondition| p.intent_key.local_oid = "b".repeat(40)),
+            Box::new(|p: &mut CursorCasPrecondition| p.intent_key.remote_old = "c".repeat(40)),
+            Box::new(|p: &mut CursorCasPrecondition| p.intent_key.binding_id = "bind-other".into()),
+        ] {
+            let mut bad = valid_pre.clone();
+            mutate(&mut bad);
+            let txn = cursor_storage.get_connection().begin().await.unwrap();
+            assert!(matches!(
+                GithubSyncCursorStorage::issue_cas_permit_in_txn(&txn, &bad).await,
+                Err(CursorStorageError::PreconditionMismatch { .. })
+            ));
+            txn.rollback().await.unwrap();
+        }
+
+        // AC-3: Mismatched expected_generation -> no permit.
+        {
+            let mut bad = valid_pre.clone();
+            bad.expected_generation += 1;
+            let txn = cursor_storage.get_connection().begin().await.unwrap();
+            assert!(matches!(
+                GithubSyncCursorStorage::issue_cas_permit_in_txn(&txn, &bad).await,
+                Err(CursorStorageError::PreconditionMismatch { .. })
+            ));
+            txn.rollback().await.unwrap();
+        }
+
+        // AC-4: Wrong outbox row_id or stale lease_owner token after expiry takeover -> no permit.
+        {
+            let mut wrong_row = valid_pre.clone();
+            wrong_row.outbox_row_id += 999;
+            let txn = cursor_storage.get_connection().begin().await.unwrap();
+            assert!(matches!(
+                GithubSyncCursorStorage::issue_cas_permit_in_txn(&txn, &wrong_row).await,
+                Err(CursorStorageError::PreconditionMismatch { .. })
+            ));
+            txn.rollback().await.unwrap();
+        }
+
+        // Expire first lease and let a second holder take over.
+        let future = chrono::Utc::now() + chrono::Duration::seconds(120);
+        let takeover = GithubSyncOutboxStorage::claim_next_fifo_at(
+            outbox_storage.get_connection(),
+            "bind-perm",
+            future,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap()
+        .expect("second holder takeover");
+        assert_ne!(takeover.lease_token, claimed.lease_token);
+
+        // First holder's stale lease token is rejected; second holder's current token succeeds.
+        {
+            let txn = cursor_storage.get_connection().begin().await.unwrap();
+            assert!(matches!(
+                GithubSyncCursorStorage::issue_cas_permit_in_txn(&txn, &valid_pre).await,
+                Err(CursorStorageError::PreconditionMismatch { .. })
+            ));
+            let mut new_holder_pre = valid_pre.clone();
+            new_holder_pre.lease_token = takeover.lease_token.clone();
+            let permit = GithubSyncCursorStorage::issue_cas_permit_in_txn(&txn, &new_holder_pre)
+                .await
+                .expect("active second holder must receive permit");
+            assert_eq!(permit.precondition().lease_token, takeover.lease_token);
+            txn.rollback().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn cursor_permit_transaction_scope() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let storage = test_storage(temp.path()).await;
+        let old_oid = "0".repeat(40);
+        let new_oid = "d".repeat(40);
+
+        let (cursor_storage, _outbox_storage, claimed, prepared) =
+            seed_claimed_outbox_and_prepared_intent(
+                &storage,
+                "bind-scope",
+                "git@github.com:org/scope.git",
+                &old_oid,
+                &new_oid,
+            )
+            .await;
+
+        let pre = CursorCasPrecondition {
+            expected_last_pushed: None,
+            intent_key: prepared.intent.key.clone(),
+            expected_generation: prepared.cursor.generation,
+            outbox_row_id: claimed.row_id(),
+            lease_token: claimed.lease_token.clone(),
+        };
+
+        let cursor_before = cursor_storage.get_cursor("bind-scope").await.unwrap();
+        let intent_before = cursor_storage
+            .get_intent_by_id(prepared.intent.intent_id)
+            .await
+            .unwrap();
+
+        // AC-7: Run inside an explicit Postgres `READ ONLY` transaction — proves zero writes!
+        let txn_a = cursor_storage.get_connection().begin().await.unwrap();
+        txn_a
+            .execute_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SET TRANSACTION READ ONLY".to_owned(),
+            ))
+            .await
+            .unwrap();
+        let permit = GithubSyncCursorStorage::issue_cas_permit_in_txn(&txn_a, &pre)
+            .await
+            .expect("precondition check must be strictly read-only");
+
+        // Same transaction verifies cleanly.
+        permit
+            .verify_txn(&txn_a)
+            .await
+            .expect("permit valid inside issuing txn");
+
+        // AC-6: A different concurrent transaction cannot consume `txn_a`'s permit.
+        let txn_b = cursor_storage.get_connection().begin().await.unwrap();
+        assert!(matches!(
+            permit.verify_txn(&txn_b).await,
+            Err(CursorStorageError::TransactionScopeMismatch)
+        ));
+        txn_b.rollback().await.unwrap();
+
+        // Snapshot permit's raw PG identity before ending `txn_a`, then simulate a fresh
+        // post-restart transaction and verify stale transaction identity is rejected.
+        let stale_pid = permit.pg_backend_pid;
+        let stale_vxid = permit.pg_virtual_xid.clone();
+        drop(permit);
+        txn_a.commit().await.unwrap();
+
+        let txn_after_restart = cursor_storage.get_connection().begin().await.unwrap();
+        let forged_stale_permit = CursorCasPermit {
+            txn_ptr: (&txn_after_restart as *const DatabaseTransaction) as usize,
+            pg_backend_pid: stale_pid,
+            pg_virtual_xid: stale_vxid,
+            precondition: pre,
+            intent_id: prepared.intent.intent_id,
+            _marker: PhantomData,
+        };
+        assert!(matches!(
+            forged_stale_permit.verify_txn(&txn_after_restart).await,
+            Err(CursorStorageError::TransactionScopeMismatch)
+        ));
+        txn_after_restart.rollback().await.unwrap();
+
+        // AC-7: Verify cursor and intent rows are completely unchanged.
+        assert_eq!(
+            cursor_storage.get_cursor("bind-scope").await.unwrap(),
+            cursor_before
+        );
+        assert_eq!(
+            cursor_storage
+                .get_intent_by_id(prepared.intent.intent_id)
+                .await
+                .unwrap(),
+            intent_before
+        );
     }
 }

@@ -524,7 +524,12 @@ retain their original `remote_old` across subsequent `last_pushed` updates.
 `(binding_id, remote, local_oid, remote_old)`, commits durably before returning
 (never gating SSH send on uncommitted memory), replays identically on matching
 4-tuples, and returns `CursorStorageError::InFlightConflict` without overwriting
-an active differing `in_flight`.
+an active differing `in_flight`. `GithubSyncCursorStorage::issue_cas_permit_in_txn`
+(`OX-189`) performs a strictly read-only in-transaction verification of
+`expected_last_pushed`, full 4-tuple `in_flight` identity, `expected_generation`,
+and `OX-186` active `lease_owner` token (`GithubSyncOutboxStorage::verify_active_lease_in_txn`),
+returning a transaction-scoped `CursorCasPermit<'txn>` verified against the
+issuing `&DatabaseTransaction` and Postgres `(pg_backend_pid, virtualxid)`.
 
 Poller classification:
 

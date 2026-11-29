@@ -335,6 +335,35 @@ impl GithubSyncOutboxStorage {
             Ok(OutboxCompleteOutcome::FenceMismatch)
         }
     }
+
+    /// Read-only in-transaction check that `row_id` exists, belongs to
+    /// `expected_binding_id`, is uncompleted, and currently holds
+    /// `expected_lease_token` (`OX-189`).
+    pub async fn verify_active_lease_in_txn(
+        txn: &sea_orm::DatabaseTransaction,
+        row_id: i64,
+        expected_binding_id: &str,
+        expected_lease_token: &str,
+    ) -> Result<bool, OutboxStorageError> {
+        let row = txn
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT binding_id, lease_owner, completed_at \
+                 FROM github_sync_outbox \
+                 WHERE row_id = $1",
+                [row_id.into()],
+            ))
+            .await?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        let binding_id: String = row.try_get("", "binding_id")?;
+        let lease_owner: Option<String> = row.try_get("", "lease_owner")?;
+        let completed_at: Option<DateTime<FixedOffset>> = row.try_get("", "completed_at")?;
+        Ok(completed_at.is_none()
+            && binding_id == expected_binding_id
+            && lease_owner.as_deref() == Some(expected_lease_token))
+    }
 }
 
 #[cfg(test)]
