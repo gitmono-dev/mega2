@@ -275,7 +275,7 @@ fi
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（2026-11-30：A/B/VER 全绿，新增 `mega_conversation` 单元与 `apply_migrations(&db, true)` DB join 测试，Cedar `cedar_guard` 30/30 通过且未改变既有求值前提，Codex 与 Claude R2 双 `PASS`，`v0.44.4` 本地 C 门待推与远端 D 门 / `DEP-MRCL-TAG` 待结案）
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（2026-11-30：A/B/VER 全绿，新增 `mega_conversation` 单元与 `apply_migrations(&db, true)` DB join 测试，Cedar `cedar_guard` 30/30 通过且未改变既有求值前提，Codex 与 Claude R2 双 `PASS`，`v0.44.4` 本地 C 门全绿并已签名提交推送至 `origin/main`（`0596ae9` / 合并 `c53f0c9`）；远端 `repository-gates.yml` 因仓库既有 `.github/workflows/repository-gates.yml:14` `queue: max` 语法报错全部 0-job 失败、`DEP-MRCL-TAG` 与双仓 tag/Docker D 门待解除外部阻塞后结案）
 
 **Description:** 本卡唯一行为轴是把不会进数据库和协议的两个 `mr` 名字改成 `cl`。`Relation::MegaMr` 改为 `Relation::MegaCl`，`belongs_to` 的目标仍是 `mega_cl` 的 `link`。`cedar_guard.rs` 里两处 `mr_link` 局部绑定和 `match_operation` 的注释改为 `cl_link`。函数仍返回 `(ActionEnum, String)`，本卡不改 action 字符串。
 
@@ -338,7 +338,7 @@ fi
 
 **Task type:** `migration`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `blocked` / 空（2026-11-30 核对 `DEP-MRCL-SLOT` 未满足：`src/jupiter/migration/mod.rs:379` 末尾仍为 `m20261129_000500_github_sync_intent`，且 `docs/plan/plan-20261129.md:432,460` 的 `TRB-01` 仍为 `pending` 并占用 `m20261129_000600_trace_typed_objects.rs` 与 `src/jupiter/migration/mod.rs`。按 `DEP-MRCL-SLOT` 失败策略保持 `blocked`，不并行编辑 `mod.rs`）
 
 **Description:** 本卡唯一行为轴是把 `mega_cl` 上已存在的复合唯一索引改名，不改变键、唯一性或 OID。文件时间戳在开工时取 `migrations()` 当时最后一项之后的下一个号，不得使用已被 `plan-20261129.md` TRB-01 占用的 `m20261129_000600_trace_typed_objects`。注册到 `migrations()` 末尾，并追加到 `import_repo_alias_rows_canonicalized` 的后缀列表。不修改更早的迁移文件。改名语句放在 `SAVEPOINT` 里。
 
@@ -406,7 +406,7 @@ fi
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（2026-11-30：A/B/VER 全绿，新增 `mrcl03_changelist_actions_preserve_exact_role_sets`、`mrcl03_action_enum_rejects_legacy_merge_request_action_names`、`mrcl03_cl_router_keeps_cl_nest_and_openapi_uses_changelist_action`，live `/api/openapi.json` 验证 `editMergeRequest=0` / `editChangeList=1`；Codex 与 Claude R1 双 `PASS`；`v0.44.5` 发布说明需写明日志字段 `action` 由 `approveMergeRequest` 变为 `approveChangeList`；远端 D 门 / `DEP-MRCL-TAG` 待结案）
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（2026-11-30：A/B/VER 全绿，新增 `mrcl03_changelist_actions_preserve_exact_role_sets`、`mrcl03_action_enum_rejects_legacy_merge_request_action_names`、`mrcl03_cl_router_keeps_cl_nest_and_openapi_uses_changelist_action`，live `/api/openapi.json` 验证 `editMergeRequest=0` / `editChangeList=1`；Codex 与 Claude R1 双 `PASS`；`v0.44.5` 本地 C 门全绿并已签名提交推送至 `origin/main`（`592b334` / 合并 `7de1ac5`），`mono-engine-deploy.yml` `build-and-push`（`46308654608`）已 `success`；发布说明需写明日志字段 `action` 由 `approveMergeRequest` 变为 `approveChangeList`；远端 `repository-gates.yml` 与 `DEP-MRCL-TAG` 待解除外部阻塞后结案）
 
 **Description:** 本卡唯一行为轴是把编译进二进制的四个 action 名改成 `createChangeList`、`editChangeList`、`deleteChangeList`、`approveChangeList`。Rust 变体同步改成 `CreateChangeList`、`EditChangeList`、`DeleteChangeList`、`ApproveChangeList`。许可位置不变。本卡拆出 MRCL-04，不改 JSON 段，不改实体类型。`ActionEnum::from` 不接受旧名。`routers()` 继续 nest `"/cl"`。`cl_router.rs` 与 `cedar_guard.rs` 里的旧 action 字符串改成新名，包括测试。断言 `ActionEnum::from` 拒绝旧名的负向测试只放在 `src/contract/policy/guard/http_enforcement.rs`。OpenAPI 注解同样改。
 
@@ -479,7 +479,7 @@ A 组 HTTP 门不计入上面的 VER 数：`source .env.test && cargo test -p me
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（2026-11-30：A/B/VER 全绿，8/8 AC 与等值双段含 `MergeRequest::`、语义 UID 碰撞、空/null/非对象、AC-8 升级前固定 SHA-256 baseline `Match` 全部由 11 条 `mrcl04_*` 单测覆盖，`contract::policy` 262/262、VER-2 83 命中全落在 7 个允许清单文件内、`authz` 28/28、`admin_ops` 2/2；Codex 与 Claude R2 双 `PASS`；`v0.44.6` 发布说明须注明本卡为 `forward-only`，写出仅含 `changelists` 的 ACL 后不得再启动不含 MRCL-04 的旧二进制，滚动升级期间不得提交仅含 `changelists` 的 ACL；远端 D 门 / `DEP-MRCL-TAG` 待结案）
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（2026-11-30：A/B/VER 全绿，8/8 AC 与等值双段含 `MergeRequest::`、语义 UID 碰撞、空/null/非对象、AC-8 升级前固定 SHA-256 baseline `Match` 全部由 11 条 `mrcl04_*` 单测覆盖，`contract::policy` 262/262、VER-2 83 命中全落在 7 个允许清单文件内、`authz` 28/28、`admin_ops` 2/2；Codex 与 Claude R2 双 `PASS`；`v0.44.6` 本地 C 门全绿并已签名提交推送至 `origin/main`（`fb29f2b` / 合并 `a24a21c`，`mono-engine-deploy.yml` `46314225113` 运行中）；发布说明须注明本卡为 `forward-only`，写出仅含 `changelists` 的 ACL 后不得再启动不含 MRCL-04 的旧二进制，滚动升级期间不得提交仅含 `changelists` 的 ACL；远端 `repository-gates.yml` 与 `DEP-MRCL-TAG` 待解除外部阻塞后结案）
 
 **Description:** 本卡唯一行为轴是 ACL 段的读写。自 MRCL-03 拆出。`EntityStore` 的反序列化同时接受 `merge_requests` 与 `changelists`。两段都在时，先按原始 JSON 比较。相等则取一份，再把其中的 `MergeRequest::` 换成 `ChangeList::`。只有 `changelists` 且含 `MergeRequest::` 才失败。只有旧段时，前缀转换后成功。`admin_ops.rs` 不改。schema 实体改为 `ChangeList`。`authz_audit` 的 digest 仍按文件里实际的段名计算，不把旧段先改成新段再哈希。`check_key_euid_agreement` 同时认识两个段名。`compare` 对一份未改动的旧 ACL 和升级前从它生成的 baseline 必须得到 `Match`。`generate_entity` 只写 `changelists`。已有 main ref 时 `init_monorepo` 继续跳过。
 
@@ -616,10 +616,10 @@ A 组 HTTP 门不计入上面的 VER 数：`source .env.test && cargo test -p me
 - [x] `docs/refactoring/contract.md` 由 MRCL-03 改 action 名，由 MRCL-04 改段名。
 - [x] `config/config.toml` 为 N/A：无配置变化。
 - [x] 运行时 OpenAPI 为 N/A 作为落盘文件。MRCL-03 若改注解，证据在该卡发布时从运行中的 `/api/openapi.json` 取得。（2026-11-30 已在 `mega2 -c config/config-review.toml service http` 实测 `/api/openapi.json`：`old_mr_action_hits=0`，`editChangeList_hits=1` 于 `GET /api/v1/cl/{link}/ci-authz`）
-- [ ] `README.md` / `AGENTS.md` 为 N/A：无工程约束变更。
-- [ ] `src/callisto/` 仅 MRCL-01 的 relation 名。`src/jupiter/storage/` 为 N/A。`src/jupiter/migration/` 由 MRCL-02 注册新迁移。
-- [ ] 新引入的 `docs/*.md` 只有本计划文件，路径真实。
-- [ ] `plan-long.md` 为 N/A：无对应 PT/SB。
+- [x] `README.md` / `AGENTS.md` 为 N/A：无工程约束变更。
+- [ ] `src/callisto/` 仅 MRCL-01 的 relation 名。`src/jupiter/storage/` 为 N/A。`src/jupiter/migration/` 由 MRCL-02 注册新迁移。（MRCL-01 已完成；MRCL-02 因 `DEP-MRCL-SLOT` 保持 `blocked`）
+- [x] 新引入的 `docs/*.md` 只有本计划文件，路径真实。
+- [x] `plan-long.md` 为 N/A：无对应 PT/SB。
 
 ## Review log
 
