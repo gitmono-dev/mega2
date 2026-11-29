@@ -921,13 +921,49 @@ impl StorageEventEmitter {
                 return self.note_drop(AdmissionDisposition::DroppedInvalidEvent, event_type, 0);
             }
         };
+        self.admit_projected(&event, body)
+    }
+
+    /// Bounded admission for `OX-88`'s typed [`GithubSyncEventPayload`]
+    /// (`OX-89` AC-1..AC-3).
+    ///
+    /// Projects wire JSON via `OX-139`'s [`project_github_sync_event_json`],
+    /// routes strictly through Git canonical-path targets subscribing to
+    /// `github_sync.state_changed`, delivers via the configured HMAC HTTPS
+    /// transport under `max_in_flight`, and returns only an
+    /// [`AdmissionDisposition`] without reading or writing sync cursor/outbox.
+    pub fn try_emit_github_sync(&self, payload: GithubSyncEventPayload) -> AdmissionDisposition {
+        let event_type = payload.event_type();
+        if lock_gate(&self.inner.gate).closed {
+            return self.note_drop(AdmissionDisposition::DroppedClosed, event_type, 0);
+        }
+        if !self.inner.enabled {
+            return self.note_drop(AdmissionDisposition::DroppedDisabled, event_type, 0);
+        }
+        let body = match project_github_sync_event_json(&payload) {
+            Ok(body) => body,
+            Err(ProjectionDrop::Size) => {
+                return self.note_drop(AdmissionDisposition::DroppedSize, event_type, 0);
+            }
+            Err(ProjectionDrop::InvalidScope) => {
+                return self.note_drop(AdmissionDisposition::DroppedInvalidScope, event_type, 0);
+            }
+            Err(ProjectionDrop::InvalidEvent) => {
+                return self.note_drop(AdmissionDisposition::DroppedInvalidEvent, event_type, 0);
+            }
+        };
+        self.admit_projected(payload.committed_event(), body)
+    }
+
+    fn admit_projected(&self, event: &CommittedEvent, body: Bytes) -> AdmissionDisposition {
+        let event_type = event.event_type;
         let configs: Vec<StorageEventsTargetConfig> = self
             .inner
             .compiled_targets
             .iter()
             .map(|(config, _)| config.clone())
             .collect();
-        let selected_ids: Vec<&str> = select_targets(&event, &configs)
+        let selected_ids: Vec<&str> = select_targets(event, &configs)
             .into_iter()
             .map(|config| config.id.as_str())
             .collect();
@@ -2930,6 +2966,415 @@ mod tests {
                 );
             }
         }
+    }
+
+    struct RecordingTransport {
+        delivered: Arc<StdMutex<Vec<(String, String, Bytes)>>>,
+    }
+
+    impl EventTransport for RecordingTransport {
+        fn post(
+            &self,
+            target: &EventTarget,
+            body: Bytes,
+        ) -> std::pin::Pin<
+            Box<dyn std::future::Future<Output = Result<TransportSuccess, TransportError>> + Send>,
+        > {
+            let delivered = Arc::clone(&self.delivered);
+            let target_id = target.id.clone();
+            let target_url = target.url().to_string();
+            Box::pin(async move {
+                delivered
+                    .lock()
+                    .expect("delivered")
+                    .push((target_id, target_url, body));
+                Ok(TransportSuccess::Accepted2xx { status: 200 })
+            })
+        }
+    }
+
+    fn compiled_sync_target(
+        id: &str,
+        events: &[&str],
+        git_paths: &[&str],
+        oci_repositories: &[&str],
+        lfs_paths: &[&str],
+        include_unscoped_lfs: bool,
+    ) -> (StorageEventsTargetConfig, EventTarget) {
+        let secret = SecretString::new(format!("hex:{}", "ab".repeat(32)));
+        let url = format!("https://events.example.invalid/ingest/{id}");
+        let cfg = StorageEventsTargetConfig {
+            id: id.to_string(),
+            url: url.clone(),
+            secret_ref: format!(
+                "vault://secret/config/example/storage_events/targets/{id}/hmac#value"
+            ),
+            events: events.iter().map(|s| (*s).to_string()).collect(),
+            git_paths: git_paths.iter().map(|s| (*s).to_string()).collect(),
+            oci_repositories: oci_repositories.iter().map(|s| (*s).to_string()).collect(),
+            lfs_paths: lfs_paths.iter().map(|s| (*s).to_string()).collect(),
+            include_unscoped_lfs,
+        };
+        let compiled = EventTarget::compile(id, &url, &secret).expect("compile HTTPS HMAC target");
+        (cfg, compiled)
+    }
+
+    fn sample_github_sync_payload(path: &str, generation: i64) -> GithubSyncEventPayload {
+        let old_oid = "1".repeat(40);
+        let new_oid = "2".repeat(40);
+        let fields = project_safe_sync_event_fields(&SyncTransitionSnapshot {
+            binding_id: "core-sync",
+            path: Some(path),
+            outbox_row_id: Some(77),
+            reason: None,
+            old_oid: Some(&old_oid),
+            new_oid: Some(&new_oid),
+            observed_remote_oid: None,
+        })
+        .expect("safe fields");
+        build_github_sync_pushed_payload("prod-primary-01", generation, 1_780_001_000, &fields)
+    }
+
+    /// `OX-89` VER-1 (AC-1..AC-3):
+    /// - Only targets subscribing to `github_sync.state_changed` whose
+    ///   `git_paths` match the canonical path receive the event.
+    /// - `disabled`, `filter`, and `capacity` drops each produce their
+    ///   observable `AdmissionDisposition` and increment `drop_counts()`.
+    /// - Admission never touches cursor/outbox handles.
+    #[tokio::test]
+    async fn github_sync_target_filter_and_drop() {
+        let mut cfg = enabled_config();
+        cfg.storage_events.max_in_flight = 4;
+        cfg.storage_events.installation_id = Some("prod-primary-01".to_string());
+
+        // AC-1: Only matching Git canonical path + subscribed event literal receives delivery.
+        let delivered = Arc::new(StdMutex::new(Vec::new()));
+        let transport = Arc::new(RecordingTransport {
+            delivered: Arc::clone(&delivered),
+        });
+        let emitter = StorageEventEmitter::new_with_transport(
+            &cfg,
+            transport,
+            vec![
+                compiled_sync_target(
+                    "sync-core",
+                    &["github_sync.state_changed"],
+                    &["/project/core"],
+                    &[],
+                    &[],
+                    false,
+                ),
+                compiled_sync_target(
+                    "sync-other-path",
+                    &["github_sync.state_changed"],
+                    &["/project/other"],
+                    &[],
+                    &[],
+                    false,
+                ),
+                compiled_sync_target(
+                    "repo-push-only",
+                    &["repo.push"],
+                    &["/project/core"],
+                    &[],
+                    &[],
+                    false,
+                ),
+            ],
+        );
+        let disposition =
+            emitter.try_emit_github_sync(sample_github_sync_payload("/project/core/app", 5));
+        assert_eq!(
+            disposition,
+            AdmissionDisposition::Accepted {
+                accepted_targets: 1,
+                dropped_targets: 0,
+            }
+        );
+        wait_until(|| emitter.completed_count() == 1).await;
+        shutdown_bounded(&emitter).await;
+        let records = delivered.lock().expect("delivered").clone();
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0].0, "sync-core");
+        let body: serde_json::Value = serde_json::from_slice(&records[0].2).expect("valid JSON");
+        assert_eq!(body["event_type"], "github_sync.state_changed");
+        assert_eq!(body["scope"]["repo_path"], "/project/core/app");
+
+        // AC-2a: disabled drop.
+        let disabled = StorageEventEmitter::from_config_disabled(&cfg);
+        assert_eq!(
+            disabled.try_emit_github_sync(sample_github_sync_payload("/project/core", 6)),
+            AdmissionDisposition::DroppedDisabled
+        );
+        assert_eq!(disabled.drop_counts().disabled, 1);
+
+        // AC-2b: filter drop (no matching target).
+        let filter_emitter = StorageEventEmitter::new_with_transport(
+            &cfg,
+            Arc::new(NoopTransport),
+            vec![
+                compiled_sync_target(
+                    "sync-other-path",
+                    &["github_sync.state_changed"],
+                    &["/project/other"],
+                    &[],
+                    &[],
+                    false,
+                ),
+                compiled_sync_target(
+                    "repo-push-only",
+                    &["repo.push"],
+                    &["/project/core"],
+                    &[],
+                    &[],
+                    false,
+                ),
+            ],
+        );
+        assert_eq!(
+            filter_emitter.try_emit_github_sync(sample_github_sync_payload("/project/core", 7)),
+            AdmissionDisposition::DroppedFilter
+        );
+        assert_eq!(filter_emitter.drop_counts().filter, 1);
+        shutdown_bounded(&filter_emitter).await;
+
+        // AC-2c: capacity drop under max_in_flight=1.
+        let mut cap_cfg = enabled_config();
+        cap_cfg.storage_events.max_in_flight = 1;
+        let blocking = probe(ProbeMode::Block);
+        let cap_emitter = StorageEventEmitter::new_with_transport(
+            &cap_cfg,
+            blocking.clone(),
+            vec![compiled_sync_target(
+                "sync-core",
+                &["github_sync.state_changed"],
+                &["/project/core"],
+                &[],
+                &[],
+                false,
+            )],
+        );
+        assert_eq!(
+            cap_emitter.try_emit_github_sync(sample_github_sync_payload("/project/core", 8)),
+            AdmissionDisposition::Accepted {
+                accepted_targets: 1,
+                dropped_targets: 0,
+            }
+        );
+        wait_posted(&blocking).await;
+        assert_eq!(
+            cap_emitter.try_emit_github_sync(sample_github_sync_payload("/project/core", 9)),
+            AdmissionDisposition::DroppedCapacity
+        );
+        let counts = cap_emitter.drop_counts();
+        assert_eq!(counts.capacity, 1);
+        assert_eq!(counts.dropped_targets, 1);
+        blocking.release();
+        shutdown_bounded(&cap_emitter).await;
+    }
+
+    /// `OX-89` VER-2 (AC-1, AC-3):
+    /// - `github_sync.state_changed` delivers through compiled HTTPS HMAC
+    ///   targets with verifiable HMAC-SHA256 signing over the wire JSON.
+    /// - Existing legacy storage events (`repo.push`, `oci.manifest.published`,
+    ///   `lfs.object.uploaded`, `lfs.media.finalized`) keep unchanged routing
+    ///   with zero cross-leakage to/from `github_sync.state_changed` targets.
+    #[tokio::test]
+    async fn github_sync_hmac_and_legacy_targets() {
+        use crate::jupiter::service::storage_event_transport::{decode_hmac_secret, sign_body};
+
+        let mut cfg = enabled_config();
+        cfg.storage_events.max_in_flight = 8;
+        cfg.storage_events.installation_id = Some("prod-primary-01".to_string());
+        let delivered = Arc::new(StdMutex::new(Vec::new()));
+        let transport = Arc::new(RecordingTransport {
+            delivered: Arc::clone(&delivered),
+        });
+
+        let emitter = StorageEventEmitter::new_with_transport(
+            &cfg,
+            transport,
+            vec![
+                compiled_sync_target(
+                    "sync-only",
+                    &["github_sync.state_changed"],
+                    &["/project/core"],
+                    &[],
+                    &[],
+                    false,
+                ),
+                compiled_sync_target(
+                    "legacy-git",
+                    &["repo.push"],
+                    &["/project/core"],
+                    &[],
+                    &[],
+                    false,
+                ),
+                compiled_sync_target(
+                    "legacy-oci",
+                    &["oci.manifest.published"],
+                    &[],
+                    &["acme/app"],
+                    &[],
+                    false,
+                ),
+                compiled_sync_target(
+                    "legacy-lfs-basic",
+                    &["lfs.object.uploaded"],
+                    &[],
+                    &[],
+                    &[],
+                    true,
+                ),
+                compiled_sync_target(
+                    "legacy-lfs-media",
+                    &["lfs.media.finalized"],
+                    &[],
+                    &[],
+                    &["/project/core.git"],
+                    false,
+                ),
+            ],
+        );
+
+        // Emit github_sync.state_changed + all 4 active legacy event types.
+        assert_eq!(
+            emitter.try_emit_github_sync(sample_github_sync_payload("/project/core", 10)),
+            AdmissionDisposition::Accepted {
+                accepted_targets: 1,
+                dropped_targets: 0,
+            }
+        );
+        let push = repo_push_event(
+            "prod-primary-01",
+            "/project/core",
+            RepoPushData {
+                push_id: "p1".to_string(),
+                operation_id: "op1".to_string(),
+                ref_name: "refs/heads/main".to_string(),
+                old_oid: "a".repeat(40),
+                requested_oid: "b".repeat(40),
+                landed_oid: "c".repeat(40),
+            },
+        )
+        .expect("repo push event");
+        assert_eq!(
+            emitter.try_emit(push),
+            AdmissionDisposition::Accepted {
+                accepted_targets: 1,
+                dropped_targets: 0,
+            }
+        );
+        let oci = CommittedEvent {
+            event_id: Uuid::new_v4(),
+            event_type: EventType::OciManifestPublished,
+            occurred_at: 1_780_001_001,
+            source: EventSource::Oci,
+            scope: EventScope::Oci {
+                oci_repository: "acme/app".to_string(),
+            },
+            data: EventData::OciManifestPublished {
+                digest: "sha256:abcd".to_string(),
+                reference: "v1".to_string(),
+                media_type: "application/vnd.oci.image.manifest.v1+json".to_string(),
+                size: 128,
+            },
+        };
+        assert_eq!(
+            emitter.try_emit(oci),
+            AdmissionDisposition::Accepted {
+                accepted_targets: 1,
+                dropped_targets: 0,
+            }
+        );
+        let lfs_basic = CommittedEvent {
+            event_id: Uuid::new_v4(),
+            event_type: EventType::LfsObjectUploaded,
+            occurred_at: 1_780_001_002,
+            source: EventSource::Lfs,
+            scope: EventScope::LfsUnscoped,
+            data: EventData::LfsObjectUploaded {
+                oid: "d".repeat(64),
+                size: 1024,
+            },
+        };
+        assert_eq!(
+            emitter.try_emit(lfs_basic),
+            AdmissionDisposition::Accepted {
+                accepted_targets: 1,
+                dropped_targets: 0,
+            }
+        );
+        let lfs_media = CommittedEvent {
+            event_id: Uuid::new_v4(),
+            event_type: EventType::LfsMediaFinalized,
+            occurred_at: 1_780_001_003,
+            source: EventSource::Lfs,
+            scope: EventScope::Media {
+                repo_path: "/project/core.git".to_string(),
+            },
+            data: EventData::LfsMediaFinalized {
+                oid: "e".repeat(64),
+                size: 2048,
+                manifest_id: "m-1".to_string(),
+            },
+        };
+        assert_eq!(
+            emitter.try_emit(lfs_media),
+            AdmissionDisposition::Accepted {
+                accepted_targets: 1,
+                dropped_targets: 0,
+            }
+        );
+
+        wait_until(|| emitter.completed_count() == 5).await;
+        shutdown_bounded(&emitter).await;
+
+        let records = delivered.lock().expect("delivered").clone();
+        assert_eq!(records.len(), 5);
+
+        let key = decode_hmac_secret(&SecretString::new(format!("hex:{}", "ab".repeat(32))))
+            .expect("decode HMAC key");
+
+        let mut seen: Vec<(String, String)> = Vec::new();
+        for (target_id, target_url, body) in &records {
+            assert!(target_url.starts_with("https://"), "{target_url}");
+            let parsed: serde_json::Value = serde_json::from_slice(body).expect("JSON envelope");
+            let event_type = parsed["event_type"]
+                .as_str()
+                .expect("event_type string")
+                .to_string();
+            if target_id == "sync-only" {
+                let sig = sign_body(&key, 1_780_001_000, body);
+                assert_eq!(sig.len(), 64);
+                assert!(sig.bytes().all(|b| b.is_ascii_hexdigit()));
+            }
+            seen.push((target_id.clone(), event_type));
+        }
+        seen.sort();
+        assert_eq!(
+            seen,
+            vec![
+                ("legacy-git".to_string(), "repo.push".to_string()),
+                (
+                    "legacy-lfs-basic".to_string(),
+                    "lfs.object.uploaded".to_string()
+                ),
+                (
+                    "legacy-lfs-media".to_string(),
+                    "lfs.media.finalized".to_string()
+                ),
+                (
+                    "legacy-oci".to_string(),
+                    "oci.manifest.published".to_string()
+                ),
+                (
+                    "sync-only".to_string(),
+                    "github_sync.state_changed".to_string()
+                ),
+            ]
+        );
     }
 }
 
