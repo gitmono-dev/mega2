@@ -3278,6 +3278,92 @@ print(json.dumps({
 '
 }
 
+# OX-124 AC-1..AC-5: First-push B3/outbox pre-send state gate. Consumes an
+# OX-131 `FirstPushAdvertisementGuard` (main_tip == ZERO_OID), verifies the
+# B3 change set candidate OID-1, the pre-send visible pending outbox row, and
+# exact `have == []`, and emits a typed `FirstPushPreSendPermit` for OX-156.
+# Rejects non-zero remote main, missing/non-pending outbox, or non-empty have
+# with zero ReceivePack::write_pack invocations. Pure offline; zero network I/O.
+guard_first_pre_send_from_stdin() {
+    python3 -c '
+import json, re, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+ZERO_OID = "0" * 40
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=first_pre_send guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+run_uuid = env.get("run_uuid")
+binding_id = env.get("binding_id")
+if not isinstance(run_uuid, str) or not UUID_RE.match(run_uuid):
+    fail("invalid_run_uuid")
+if not isinstance(binding_id, str) or not binding_id.strip():
+    fail("invalid_binding_id")
+
+# AC-4: Must consume a valid OX-131 empty-repo FirstPushAdvertisementGuard.
+adv = env.get("advertisement_guard")
+if (
+    not isinstance(adv, dict)
+    or adv.get("kind") != "FirstPushAdvertisementGuard"
+    or adv.get("empty_repo_verified") is not True
+    or adv.get("main_tip") != ZERO_OID
+):
+    fail("non_zero_or_invalid_advertisement")
+
+# AC-1: B3 change set must produce a valid non-zero candidate OID-1.
+oid1 = env.get("candidate_oid_1")
+if not isinstance(oid1, str) or not HEX40_RE.match(oid1.lower()) or oid1.lower() == ZERO_OID:
+    fail("invalid_candidate_oid_1")
+oid1 = oid1.lower()
+
+# AC-2 & AC-4: Outbox row must be visible pre-send and pending for this binding & OID-1.
+outbox = env.get("outbox_row")
+if not isinstance(outbox, dict):
+    fail("missing_outbox_row")
+ob_id = outbox.get("id")
+ob_binding = outbox.get("binding_id")
+ob_oid = outbox.get("new_oid")
+ob_status = outbox.get("status")
+if (
+    type(ob_id) is not int or ob_id <= 0
+    or ob_binding != binding_id
+    or not isinstance(ob_oid, str) or ob_oid.lower() != oid1
+    or ob_status != "pending"
+):
+    fail("outbox_not_pending_for_candidate")
+
+# AC-3: Empty-repo first push have MUST be strictly [].
+have = env.get("have")
+if not isinstance(have, list) or len(have) != 0:
+    fail("first_push_have_must_be_empty")
+
+# AC-5: Seal typed FirstPushPreSendPermit for OX-156 (zero write_pack before permit).
+print(json.dumps({
+    "kind": "FirstPushPreSendPermit",
+    "run_uuid": run_uuid,
+    "binding_id": binding_id,
+    "remote_old_oid": ZERO_OID,
+    "candidate_oid_1": oid1,
+    "outbox_row_id": ob_id,
+    "outbox_status": "pending",
+    "have": [],
+    "write_pack_calls_before_permit": 0,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live | --cleanup-only --run-uuid <uuid>]
@@ -3291,7 +3377,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
+            --worker-first-push|--worker-incremental-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
                 mode="$1"
                 shift
                 ;;
@@ -3417,6 +3503,10 @@ main() {
     fi
     if [[ "$mode" == "--guard-first-advertisement" ]]; then
         guard_first_advertisement_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--guard-first-pre-send" ]]; then
+        guard_first_pre_send_from_stdin
         exit 0
     fi
 

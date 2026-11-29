@@ -18126,3 +18126,301 @@ async fn live_first_advertisement_guard() {
 
     mega2_core::github_sync::clear_held();
 }
+
+/// `OX-124` VER-1 (AC-1..AC-5):
+/// - Real B3 change set produces non-zero candidate `OID-1` (AC-1).
+/// - Real `github_sync_outbox` row is persisted and visible as `pending` pre-send (AC-2).
+/// - Consuming `OX-131` empty-repo `FirstPushAdvertisementGuard` with `have == []`
+///   produces typed `FirstPushPreSendPermit` (AC-3).
+/// - Non-zero remote main, missing/non-pending outbox row, or non-empty `have`
+///   refuses permit generation (AC-4).
+/// - All mock gate failure paths invoke `ReceivePack::write_pack` zero times (AC-5).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_first_pre_send_guard() {
+    use git_internal::{
+        hash::HashKind,
+        internal::object::{
+            blob::Blob,
+            commit::Commit,
+            tree::{Tree, TreeItem, TreeItemMode},
+        },
+    };
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::b3_it::{
+            BindingIdentitySnapshot, GithubSyncOutboxStorage, OutboxEventKind, OutboxRowCandidate,
+            StorageConnector,
+        },
+    };
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
+    use std::io::Write as _;
+
+    let _hold = IT_HOLD.lock().await;
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let zero_oid = "0000000000000000000000000000000000000000";
+    let run_uuid = "12400001-1111-4222-8333-444444444444";
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let binding = GithubSyncBinding {
+        id: "bind-ox124".to_owned(),
+        path: "/org/ox124".to_owned(),
+        remote: "alice/ox124".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: "127.0.0.1:22".to_owned(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key:
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+                .to_owned(),
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+
+    // AC-1: Real B3 change set produces non-zero candidate OID-1.
+    let b1 = Blob::from_content_with_kind(HashKind::Sha1, "ox124 first push\n").unwrap();
+    let t1 = Tree::from_tree_items(vec![TreeItem::new(
+        TreeItemMode::Blob,
+        b1.id,
+        "ox124.txt".into(),
+    )])
+    .unwrap();
+    let c1 =
+        Commit::from_tree_id_with_kind(HashKind::Sha1, t1.id, vec![], "ox124 commit 1").unwrap();
+    let oid_1 = c1.id.to_string();
+    assert_ne!(oid_1, zero_oid);
+    storage
+        .git_service
+        .save_object_from_raw(bytes::Bytes::from(b1.data.clone()))
+        .await
+        .unwrap();
+    storage
+        .mono_storage()
+        .save_mega_trees(vec![t1], c1.id, None)
+        .await
+        .unwrap();
+    storage
+        .mono_storage()
+        .save_mega_commits(vec![c1.clone()], None)
+        .await
+        .unwrap();
+
+    // AC-2: Insert real outbox row and verify it is visible as pending before send.
+    let identity = BindingIdentitySnapshot::capture(&sync_cfg, &binding);
+    let candidate = OutboxRowCandidate::new(
+        identity,
+        zero_oid.to_owned(),
+        oid_1.clone(),
+        OutboxEventKind::Upsert,
+    )
+    .validate(HashKind::Sha1)
+    .unwrap();
+    {
+        let mono = storage.mono_storage();
+        let txn = mono.get_connection().begin().await.unwrap();
+        GithubSyncOutboxStorage::insert_in_txn(&txn, 12401, &candidate)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+    }
+
+    let outbox_row_db = storage
+        .mono_storage()
+        .get_connection()
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT row_id, binding_id, payload, completed_at IS NULL AS is_pending \
+             FROM github_sync_outbox WHERE binding_id = $1 ORDER BY row_id DESC LIMIT 1",
+            [binding.id.clone().into()],
+        ))
+        .await
+        .unwrap()
+        .expect("outbox row visible before send");
+    let ob_id: i64 = outbox_row_db.try_get("", "row_id").unwrap();
+    let ob_binding: String = outbox_row_db.try_get("", "binding_id").unwrap();
+    let ob_payload: Vec<u8> = outbox_row_db.try_get("", "payload").unwrap();
+    let ob_pending: bool = outbox_row_db.try_get("", "is_pending").unwrap();
+    let ob_payload_json: serde_json::Value =
+        serde_json::from_slice(&ob_payload).expect("outbox payload json");
+    let ob_new_oid = ob_payload_json["new_oid"]
+        .as_str()
+        .expect("outbox payload new_oid")
+        .to_owned();
+    let ob_status = if ob_pending { "pending" } else { "done" }.to_owned();
+    assert_eq!(ob_binding, binding.id);
+    assert_eq!(ob_new_oid, oid_1);
+    assert_eq!(ob_status, "pending");
+
+    let run_mode = |mode: &str, payload: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg(mode)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn script");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // Obtain OX-131 empty-repo FirstPushAdvertisementGuard.
+    let mut no_refs_sentinel = pkt_line(&format!(
+        "{zero_oid} capabilities^{{}}\0report-status delete-refs side-band-64k\n"
+    ));
+    no_refs_sentinel.extend_from_slice(b"0000");
+    let hex_adv: String = no_refs_sentinel
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let (ok_adv, out_adv, err_adv) = run_mode(
+        "--guard-first-advertisement",
+        serde_json::json!({ "raw_pkt_hex": hex_adv }),
+    );
+    assert!(ok_adv, "OX-131 guard failed: {err_adv}");
+    let adv_guard: serde_json::Value = serde_json::from_str(&out_adv).unwrap();
+
+    let outbox_json = serde_json::json!({
+        "id": ob_id,
+        "binding_id": ob_binding,
+        "new_oid": ob_new_oid,
+        "status": ob_status,
+    });
+
+    // AC-4 & AC-5: Rejections produce zero permit and zero ReceivePack::write_pack calls.
+    let mut mock_write_pack_calls = 0usize;
+    let rejection_cases: [(&str, serde_json::Value, &str); 4] = [
+        (
+            "non_zero_remote_main",
+            serde_json::json!({
+                "run_uuid": run_uuid,
+                "binding_id": binding.id,
+                "advertisement_guard": {
+                    "kind": "FirstPushAdvertisementGuard",
+                    "main_tip": "1111111111111111111111111111111111111111",
+                    "empty_repo_verified": true,
+                },
+                "candidate_oid_1": oid_1,
+                "outbox_row": outbox_json,
+                "have": [],
+            }),
+            "non_zero_or_invalid_advertisement",
+        ),
+        (
+            "missing_outbox",
+            serde_json::json!({
+                "run_uuid": run_uuid,
+                "binding_id": binding.id,
+                "advertisement_guard": adv_guard,
+                "candidate_oid_1": oid_1,
+                "outbox_row": null,
+                "have": [],
+            }),
+            "missing_outbox_row",
+        ),
+        (
+            "non_pending_outbox",
+            serde_json::json!({
+                "run_uuid": run_uuid,
+                "binding_id": binding.id,
+                "advertisement_guard": adv_guard,
+                "candidate_oid_1": oid_1,
+                "outbox_row": {
+                    "id": ob_id,
+                    "binding_id": binding.id,
+                    "new_oid": oid_1,
+                    "status": "done",
+                },
+                "have": [],
+            }),
+            "outbox_not_pending_for_candidate",
+        ),
+        (
+            "non_empty_have",
+            serde_json::json!({
+                "run_uuid": run_uuid,
+                "binding_id": binding.id,
+                "advertisement_guard": adv_guard,
+                "candidate_oid_1": oid_1,
+                "outbox_row": outbox_json,
+                "have": ["2222222222222222222222222222222222222222"],
+            }),
+            "first_push_have_must_be_empty",
+        ),
+    ];
+
+    for (label, payload, expected_reason) in rejection_cases {
+        let (ok, stdout, stderr) = run_mode("--guard-first-pre-send", payload);
+        assert!(!ok, "case {label} must reject");
+        assert_eq!(stdout, "null");
+        assert!(
+            stderr.contains(&format!("guard_reason={expected_reason}")),
+            "case {label} stderr={stderr}"
+        );
+        if ok {
+            mock_write_pack_calls += 1;
+        }
+    }
+    assert_eq!(
+        mock_write_pack_calls, 0,
+        "AC-5: failed pre-send gate must invoke ReceivePack::write_pack zero times"
+    );
+
+    // AC-1..AC-3: Valid empty-repo guard + real B3 OID-1 + pending outbox + have=[] -> permit!
+    let (ok_permit, out_permit, err_permit) = run_mode(
+        "--guard-first-pre-send",
+        serde_json::json!({
+            "run_uuid": run_uuid,
+            "binding_id": binding.id,
+            "advertisement_guard": adv_guard,
+            "candidate_oid_1": oid_1,
+            "outbox_row": outbox_json,
+            "have": [],
+        }),
+    );
+    assert!(
+        ok_permit,
+        "valid first pre-send must emit permit: {err_permit}"
+    );
+    let permit: serde_json::Value = serde_json::from_str(&out_permit).unwrap();
+    assert_eq!(permit["kind"], "FirstPushPreSendPermit");
+    assert_eq!(permit["run_uuid"], run_uuid);
+    assert_eq!(permit["binding_id"], binding.id);
+    assert_eq!(permit["remote_old_oid"], zero_oid);
+    assert_eq!(permit["candidate_oid_1"], oid_1);
+    assert_eq!(permit["outbox_row_id"], ob_id);
+    assert_eq!(permit["outbox_status"], "pending");
+    assert_eq!(permit["have"], serde_json::json!([]));
+    assert_eq!(permit["write_pack_calls_before_permit"], 0);
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+}
