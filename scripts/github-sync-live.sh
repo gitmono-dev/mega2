@@ -929,6 +929,62 @@ print(json.dumps({
 '
 }
 
+# OX-23 AC-1..AC-5: Run-scoped local idempotent private key deletion primitive.
+# Deletes ONLY the specified run UUID's temporary private key (`id_ed25519`),
+# leaves other runs and this run's manifest untouched, returns idempotent
+# success when already absent, exits non-zero while preserving manifest on
+# deletion failure, and sends zero remote REST/SSH requests.
+cleanup_local_private_key_for_run() {
+    local run_uuid="$1"
+    local run_root="${MEGA_TEST_GITHUB_RUN_ROOT:-${TMPDIR:-/tmp}/mega2-gs-live-runs}"
+
+    MEGA_CLEANUP_UUID="$run_uuid" MEGA_RUN_ROOT="$run_root" python3 -c '
+import json, os, re, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+run_uuid = os.environ.get("MEGA_CLEANUP_UUID", "")
+run_root = os.environ["MEGA_RUN_ROOT"]
+
+if not UUID_RE.match(run_uuid):
+    print("guard_stage=local_private_key_cleanup guard_reason=invalid_run_uuid", file=sys.stderr)
+    sys.exit(4)
+
+run_dir = os.path.join(run_root, run_uuid)
+priv_key = os.path.join(run_dir, "id_ed25519")
+
+if not os.path.lexists(priv_key):
+    print(json.dumps({
+        "kind": "LocalPrivateKeyCleanupResult",
+        "run_uuid": run_uuid,
+        "status": "already_absent",
+        "manifest_preserved": True,
+        "remote_requests": 0,
+    }))
+    sys.exit(0)
+
+try:
+    os.unlink(priv_key)
+except OSError as exc:
+    print(f"guard_stage=local_private_key_cleanup guard_reason=unlink_failed detail={type(exc).__name__}", file=sys.stderr)
+    print(json.dumps({
+        "kind": "LocalPrivateKeyCleanupResult",
+        "run_uuid": run_uuid,
+        "status": "failed",
+        "manifest_preserved": True,
+        "remote_requests": 0,
+    }))
+    sys.exit(4)
+
+print(json.dumps({
+    "kind": "LocalPrivateKeyCleanupResult",
+    "run_uuid": run_uuid,
+    "status": "deleted",
+    "manifest_preserved": True,
+    "remote_requests": 0,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -939,11 +995,20 @@ EOF
 
 main() {
     local mode="--live"
+    local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin)
+            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key)
                 mode="$1"
                 shift
+                ;;
+            --run-uuid)
+                if [[ $# -lt 2 ]]; then
+                    emit_guard "args" "missing_run_uuid_value" "missing value for --run-uuid"
+                    exit 64
+                fi
+                arg_run_uuid="$2"
+                shift 2
                 ;;
             -h|--help)
                 usage
@@ -956,7 +1021,7 @@ main() {
         esac
     done
 
-    # Pure offline guard modes (OX-42, OX-225, OX-141, OX-98, OX-38) require no network and validate stdin directly.
+    # Pure offline guard & local cleanup modes require zero remote network I/O.
     if [[ "$mode" == "--guard-repo-identity-core" ]]; then
         guard_repo_identity_core_from_stdin
         exit 0
@@ -975,6 +1040,10 @@ main() {
     fi
     if [[ "$mode" == "--guard-official-host-pin" ]]; then
         guard_official_ssh_host_pin_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--cleanup-local-private-key" ]]; then
+        cleanup_local_private_key_for_run "$arg_run_uuid"
         exit 0
     fi
 
