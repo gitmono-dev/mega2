@@ -474,6 +474,118 @@ print(json.dumps({
 '
 }
 
+# OX-141 AC-1..AC-7: Pure offline GET payload identity guard requiring a
+# persisted create=201 RepoIdentityProof (OX-225) and HTTP 200 GET payload.
+# Sends zero REST requests, touches no manifest, performs no DELETE, and never
+# allows a GET-reported ID/node_id to substitute for a missing create=201 proof.
+guard_repo_get_payload_from_stdin() {
+    python3 -c '
+import json, sys
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=repo_get_identity guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+# AC-1 & AC-7: Caller must supply a persisted confirmed create=201 record with positive int repo_id.
+confirmed = env.get("confirmed_create_201")
+if not isinstance(confirmed, dict):
+    fail("missing_confirmed_create_201")
+if confirmed.get("kind") != "RepoIdentityProof" or confirmed.get("source") != "create_201":
+    fail("unconfirmed_create_201_source")
+
+c_run_uuid = confirmed.get("run_uuid")
+c_repo_id = confirmed.get("repo_id")
+c_node_id = confirmed.get("node_id")
+c_owner = confirmed.get("owner")
+c_repo_name = confirmed.get("repo_name")
+c_full_name = confirmed.get("full_name")
+
+if (
+    not isinstance(c_run_uuid, str) or not c_run_uuid
+    or type(c_repo_id) is not int or c_repo_id <= 0
+    or not isinstance(c_node_id, str) or not c_node_id.strip() or c_node_id != c_node_id.strip()
+    or not isinstance(c_owner, str) or not c_owner
+    or not isinstance(c_repo_name, str) or not c_repo_name or c_run_uuid not in c_repo_name
+    or not isinstance(c_full_name, str) or "/" not in c_full_name
+):
+    fail("incomplete_confirmed_create_201")
+
+# AC-2: Only GET HTTP 200 payloads may enter identity comparison.
+http_status = env.get("http_status")
+if type(http_status) is not int or http_status != 200:
+    fail("non_200_get_status")
+
+payload = env.get("payload")
+if not isinstance(payload, dict):
+    fail("invalid_get_payload_type")
+
+# AC-3: GET repo ID must exactly equal the persisted create=201 repo ID.
+get_repo_id = payload.get("id")
+if type(get_repo_id) is not int or get_repo_id != c_repo_id:
+    fail("get_repo_id_mismatch")
+
+# AC-4: GET owner login must match OX-42 canonical owner (ASCII case-insensitive).
+owner_obj = payload.get("owner")
+if not isinstance(owner_obj, dict):
+    fail("missing_get_owner")
+get_owner = owner_obj.get("login")
+if not isinstance(get_owner, str) or not get_owner:
+    fail("missing_get_owner_login")
+try:
+    if get_owner.encode("ascii").lower() != c_owner.encode("ascii").lower():
+        fail("get_owner_mismatch")
+except UnicodeEncodeError:
+    fail("non_ascii_get_owner")
+
+# AC-6: GET repo name must exactly match this run UUID repo name.
+get_name = payload.get("name")
+if not isinstance(get_name, str) or get_name != c_repo_name:
+    fail("get_repo_name_mismatch")
+
+# AC-5: GET full_name must match expected owner/name.
+get_full_name = payload.get("full_name")
+if not isinstance(get_full_name, str) or "/" not in get_full_name:
+    fail("invalid_get_full_name")
+parts = get_full_name.split("/")
+if len(parts) != 2:
+    fail("invalid_get_full_name")
+fn_owner, fn_repo = parts
+try:
+    if fn_owner.encode("ascii").lower() != c_owner.encode("ascii").lower():
+        fail("get_full_name_owner_mismatch")
+except UnicodeEncodeError:
+    fail("non_ascii_get_full_name")
+if fn_repo != c_repo_name:
+    fail("get_full_name_repo_mismatch")
+
+# Optional consistency check if GET also reports node_id: never allow mismatch or override.
+if "node_id" in payload and payload["node_id"] is not None:
+    if payload["node_id"] != c_node_id:
+        fail("get_node_id_mismatch")
+
+print(json.dumps({
+    "kind": "RepoIdentityProof",
+    "source": "create_201",
+    "verified_by": "get_200",
+    "run_uuid": c_run_uuid,
+    "repo_id": c_repo_id,
+    "node_id": c_node_id,
+    "owner": c_owner,
+    "repo_name": c_repo_name,
+    "full_name": f"{c_owner}/{c_repo_name}",
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -486,7 +598,7 @@ main() {
     local mode="--live"
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof)
+            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload)
                 mode="$1"
                 shift
                 ;;
@@ -501,13 +613,17 @@ main() {
         esac
     done
 
-    # Pure offline guard modes (OX-42, OX-225) require no network and validate stdin directly.
+    # Pure offline guard modes (OX-42, OX-225, OX-141) require no network and validate stdin directly.
     if [[ "$mode" == "--guard-repo-identity-core" ]]; then
         guard_repo_identity_core_from_stdin
         exit 0
     fi
     if [[ "$mode" == "--guard-repo-identity-proof" ]]; then
         guard_repo_identity_proof_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--guard-repo-get-payload" ]]; then
+        guard_repo_get_payload_from_stdin
         exit 0
     fi
 

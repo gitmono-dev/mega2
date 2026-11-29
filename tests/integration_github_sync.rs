@@ -13325,3 +13325,188 @@ async fn live_repo_create_node_id_proof() {
         );
     }
 }
+
+/// `OX-141` VER-1 (AC-1..AC-7):
+/// - Pure offline GET payload guard requires a caller-supplied confirmed
+///   create=201 `RepoIdentityProof` (`OX-225`) and GET HTTP 200.
+/// - Rejects missing confirmed create=201 ID, non-200 GET status (404/201/500),
+///   repo ID mismatch, owner/full_name/UUID repo-name mismatch, and missing fields,
+///   returning `null` with zero network requests and zero DELETE capability.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_repo_get_payload_requires_confirmed_201() {
+    use std::io::Write;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+
+    let run_guard = |input: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg("--guard-repo-get-payload")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn guard");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait guard");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let uuid = "14114114-1414-4141-8141-141141141141";
+    let repo_name = format!("mega2-gs-live-{uuid}");
+    let confirmed = serde_json::json!({
+        "kind": "RepoIdentityProof",
+        "source": "create_201",
+        "run_uuid": uuid,
+        "repo_id": 141001,
+        "node_id": "R_kgDOOX141CONFIRMED",
+        "owner": "Alice-Dev",
+        "repo_name": repo_name,
+        "full_name": format!("Alice-Dev/{repo_name}"),
+    });
+    let valid_get_payload = serde_json::json!({
+        "id": 141001,
+        "node_id": "R_kgDOOX141CONFIRMED",
+        "name": repo_name,
+        "full_name": format!("alice-dev/{repo_name}"),
+        "owner": { "login": "alice-dev" }
+    });
+
+    // AC-2..AC-6: Matching confirmed 201 proof + GET HTTP 200 succeeds and preserves canonical create=201 proof.
+    let (ok, stdout, stderr) = run_guard(serde_json::json!({
+        "confirmed_create_201": confirmed,
+        "http_status": 200,
+        "payload": valid_get_payload,
+    }));
+    assert!(ok, "stderr={stderr}");
+    let out_proof: serde_json::Value = serde_json::from_str(&stdout).expect("proof json");
+    assert_eq!(out_proof["kind"], "RepoIdentityProof");
+    assert_eq!(out_proof["source"], "create_201");
+    assert_eq!(out_proof["verified_by"], "get_200");
+    assert_eq!(out_proof["repo_id"], 141001);
+    assert_eq!(out_proof["node_id"], "R_kgDOOX141CONFIRMED");
+    assert_eq!(out_proof["owner"], "Alice-Dev");
+    assert_eq!(out_proof["repo_name"], repo_name);
+
+    // AC-1..AC-7 negative cases: missing confirmed ID, 404, ID mismatch, owner/full_name/UUID mismatch, missing fields.
+    let other_uuid = "99999999-1414-4141-8141-141141141141";
+    let rejections = [
+        (
+            "missing_confirmed_create_201",
+            serde_json::json!({
+                "confirmed_create_201": null,
+                "http_status": 200,
+                "payload": valid_get_payload,
+            }),
+        ),
+        (
+            "incomplete_confirmed_create_201",
+            serde_json::json!({
+                "confirmed_create_201": {
+                    "kind": "RepoIdentityProof",
+                    "source": "create_201",
+                    "run_uuid": uuid,
+                    "repo_id": null,
+                    "node_id": "R_kgDOOX141CONFIRMED",
+                    "owner": "Alice-Dev",
+                    "repo_name": repo_name,
+                    "full_name": format!("Alice-Dev/{repo_name}"),
+                },
+                "http_status": 200,
+                "payload": valid_get_payload,
+            }),
+        ),
+        (
+            "non_200_get_status",
+            serde_json::json!({
+                "confirmed_create_201": confirmed,
+                "http_status": 404,
+                "payload": valid_get_payload,
+            }),
+        ),
+        (
+            "get_repo_id_mismatch",
+            serde_json::json!({
+                "confirmed_create_201": confirmed,
+                "http_status": 200,
+                "payload": {
+                    "id": 999999,
+                    "node_id": "R_kgDOOX141CONFIRMED",
+                    "name": repo_name,
+                    "full_name": format!("Alice-Dev/{repo_name}"),
+                    "owner": { "login": "Alice-Dev" }
+                },
+            }),
+        ),
+        (
+            "get_owner_mismatch",
+            serde_json::json!({
+                "confirmed_create_201": confirmed,
+                "http_status": 200,
+                "payload": {
+                    "id": 141001,
+                    "name": repo_name,
+                    "full_name": format!("Alice-Dev/{repo_name}"),
+                    "owner": { "login": "Mallory" }
+                },
+            }),
+        ),
+        (
+            "get_repo_name_mismatch",
+            serde_json::json!({
+                "confirmed_create_201": confirmed,
+                "http_status": 200,
+                "payload": {
+                    "id": 141001,
+                    "name": format!("mega2-gs-live-{other_uuid}"),
+                    "full_name": format!("Alice-Dev/mega2-gs-live-{other_uuid}"),
+                    "owner": { "login": "Alice-Dev" }
+                },
+            }),
+        ),
+        (
+            "get_full_name_owner_mismatch",
+            serde_json::json!({
+                "confirmed_create_201": confirmed,
+                "http_status": 200,
+                "payload": {
+                    "id": 141001,
+                    "name": repo_name,
+                    "full_name": format!("OtherOwner/{repo_name}"),
+                    "owner": { "login": "Alice-Dev" }
+                },
+            }),
+        ),
+        (
+            "missing_get_owner",
+            serde_json::json!({
+                "confirmed_create_201": confirmed,
+                "http_status": 200,
+                "payload": {
+                    "id": 141001,
+                    "name": repo_name,
+                    "full_name": format!("Alice-Dev/{repo_name}"),
+                },
+            }),
+        ),
+    ];
+
+    for (expected_reason, input) in rejections {
+        let (ok, stdout, stderr) = run_guard(input);
+        assert!(!ok, "case {expected_reason} must fail");
+        assert_eq!(stdout.trim(), "null");
+        assert!(
+            stderr.contains(&format!("guard_reason={expected_reason}")),
+            "expected {expected_reason} in stderr: {stderr}"
+        );
+    }
+}
