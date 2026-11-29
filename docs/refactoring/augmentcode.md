@@ -139,7 +139,7 @@ mega2 对应缺口：
 
 - 现有 Vault 可作为 secret 地基，但缺少 Agent 级 secret scope、运行时注入和日志脱敏。
 - 现有 artifact service 可处理对象下载/上传，但没有和 agent_session/run 绑定。
-- 现有 bot token 可作为服务身份地基，但缺少 workflow/service account 的归因模型、
+- 原内置 bot 公开入口与鉴权已随 `BRH-02` 删除（数据表由 `BRH-11` 删除）；当前缺乏独立的 workflow/service account 归因模型、
   权限模板和审计视图。
 
 ## mega2 当前实现地基
@@ -148,7 +148,7 @@ mega2 对应缺口：
 
 | 领域 | 当前实现 | 与 Augment 类能力的差距 |
 | --- | --- | --- |
-| API 聚合 | `src/api/api_router.rs:28` 起已挂载 CL、reviewer、merge_queue、artifacts、code_review、build_trigger、webhook、bot、chat 等 router。 | 这些 router 还不是 Agent 工具注册表的一部分，缺少统一能力声明、权限、审计和工具调用协议。 |
+| API 聚合 | `src/api/api_router.rs` 挂载 CL、merge_queue、artifacts、webhook 等 router（原 bot 公开入口已随 `BRH-02` 删除，数据表由 `BRH-11` 删除）。 | 这些 router 还不是 Agent 工具注册表的一部分，缺少统一能力声明、权限、审计和工具调用协议。 |
 | 应用上下文 | `src/context/mod.rs:14` 起构建 Storage、Vault、Config、Redis、notification dispatcher。 | 可作为 Agent Runtime 依赖注入入口，但还没有运行时、队列、checkpoint、worker。 |
 | Storage/Service | `src/jupiter/storage/mod.rs:210` 起创建 code_review、build_trigger、bots、webhook、audit、chat 等 storage/service。 | 地基丰富，但领域边界仍按业务模块分散，缺少 Agent 聚合层。 |
 | CLI | `src/commands/mod.rs:33` 起仅有 `service`、`chat-migrate`、`config`。 | 无 Auggie 类 CLI、CI 自动化入口、MCP server 命令。 |
@@ -160,7 +160,7 @@ mega2 对应缺口：
 | Webhook | `src/api/router/webhook_router.rs:23` 起支持创建/列表/删除出站 webhook；`src/jupiter/service/webhook_service.rs:114` 起异步分发并校验 URL/HMAC。 | 当前主要是出站通知，不是入站事件源；需要反向接入 Agent trigger。 |
 | Notification | `src/notification/service.rs:65` 起注册 email 与 in-app；`src/notification/channels/mod.rs:1` 标注 Slack/webhook 为未来方向。 | 可承载 Agent 运行状态通知，但缺少 Slack/Teams/PagerDuty、用户审批交互和 Agent 事件模板。 |
 | Artifact | `src/api/router/artifacts_router.rs:35` 起支持 discovery、object、batch、commit、fallback upload；`src/jupiter/service/artifact_service.rs:46` 起提供对象服务。 | 可承载 Agent 输出，但缺少 session/run 关联、搜索、可视化报告和生命周期策略。 |
-| Bot/Service Identity | `src/api/router/bot_router.rs:70` 起支持 bot 安装和 token；`src/jupiter/storage/bots_storage.rs:237` 起生成 token hash。 | 可作为 workflow 身份地基，但缺少服务账号归因、权限模板、workflow audit 和 OAuth/user 集成。 |
+| Bot/Service Identity | 原内置 bot 公开入口（`/api/v1/bots*`）与鉴权（`BotIdentity`）已随 `BRH-02` 删除，数据表由 `BRH-11` 删除。 | 无内置 bot 身份地基；若后续需要 workflow/service account 归因模型、权限模板、workflow audit 和 OAuth/user 集成须另行立项。 |
 | Vault/Secret | `src/context/mod.rs:55` 起 notification 会从 Vault 解析 mail password；`src/contract/vault/` 提供 VaultCore 集成。 | 缺少 Agent secret scope、per-run 注入、日志脱敏、用户私有 secret 覆盖共享 secret。 |
 | 计划文档 | `docs/refactoring/README.md` 当时主线仍是 config/vault/mail/notification/integration；当时的 `docs/refactoring/chat.md`（**已随 plan-20260731 DOC-01 删除**，chat 产品面整体退场）把外部集成和 OpenAI 明确排除在聊天计划外。 | 还没有 Agent/Cosmos/Context Engine 方向的系统计划，本文件应作为后续 refactoring 入口。 |
 

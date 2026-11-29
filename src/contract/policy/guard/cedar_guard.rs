@@ -10,10 +10,7 @@ use http::StatusCode;
 use once_cell::sync::Lazy;
 
 use crate::{
-    api::{
-        MonoApiServiceState,
-        oauth::{BotIdentity, OptionalSessionUser},
-    },
+    api::{MonoApiServiceState, oauth::OptionalSessionUser},
     common::errors::{ApiError, MegaError},
     contract::policy::{
         ActionEnum,
@@ -324,26 +321,20 @@ fn authorization_denied(principal_id: &str, action: &str, error: MegaError) -> A
 
 /// The guard's authorization principal (UN-22).
 ///
-/// Bot identity, decided by the caller, takes precedence — its authorization
-/// semantics are UN-27's axis. Otherwise the subject comes from the
-/// request-scoped resolution, so the guard and the downstream handler
-/// extractors always agree: they used to resolve independently, and could
-/// observe different subjects for one request if the session expired in
-/// between. An anonymous request is a principal, not a rejection — whether it
-/// is allowed is the policy's decision, not this function's.
+/// The subject comes from the request-scoped browser session resolution, so the
+/// guard and the downstream handler extractors always agree: they used to
+/// resolve independently, and could observe different subjects for one request
+/// if the session expired in between. An anonymous request is a principal, not
+/// a rejection — whether it is allowed is the policy's decision, not this
+/// function's.
 pub(crate) async fn guard_principal<S>(
     parts: &mut http::request::Parts,
     state: &S,
-    bot: Option<String>,
 ) -> (String, String)
 where
     crate::api::oauth::api_store::BrowserSessionStore: FromRef<S>,
     S: Send + Sync,
 {
-    if let Some(bot_id) = bot {
-        return ("Bot".to_string(), bot_id);
-    }
-
     let OptionalSessionUser(user) = OptionalSessionUser::from_request_parts(parts, state)
         .await
         .unwrap_or(OptionalSessionUser(None));
@@ -392,11 +383,7 @@ pub async fn cedar_guard(
 
     let (mut parts, body) = req.into_parts();
 
-    let bot = BotIdentity::from_request_parts(&mut parts, &state)
-        .await
-        .ok()
-        .map(|bot| bot.bot.id.to_string());
-    let (principal_type, principal_id) = guard_principal(&mut parts, &state, bot).await;
+    let (principal_type, principal_id) = guard_principal(&mut parts, &state).await;
 
     let resource = resolve_guard_resource(&state, &link).await;
 
@@ -483,7 +470,7 @@ mod tests {
         ]);
         let mut parts = parts();
 
-        let first = guard_principal(&mut parts, &state, None).await;
+        let first = guard_principal(&mut parts, &state).await;
         assert_eq!(
             first,
             ("User".to_string(), "session-user".to_string()),
@@ -492,7 +479,7 @@ mod tests {
         assert_eq!(counter.call_count(), 1);
 
         // A later consumer on the same request sees the guard's answer.
-        let second = guard_principal(&mut parts, &state, None).await;
+        let second = guard_principal(&mut parts, &state).await;
         assert_eq!(second, first, "the resolution is reused, not repeated");
         assert_eq!(
             counter.call_count(),
@@ -512,7 +499,7 @@ mod tests {
                 "resolved-earlier",
             ))));
 
-        let principal = guard_principal(&mut parts, &state, None).await;
+        let principal = guard_principal(&mut parts, &state).await;
         assert_eq!(
             principal,
             ("User".to_string(), "resolved-earlier".to_string())
@@ -529,7 +516,7 @@ mod tests {
         let (state, counter) = counting_state(vec![Ok(None)]);
         let mut parts = parts();
 
-        let principal = guard_principal(&mut parts, &state, None).await;
+        let principal = guard_principal(&mut parts, &state).await;
         assert_eq!(
             principal,
             ("User".to_string(), ANONYMOUS_PRINCIPAL_ID.to_string()),
@@ -543,7 +530,7 @@ mod tests {
         let (state, counter) = counting_state(vec![Err(MegaError::Other("store down".into()))]);
         let mut parts = parts();
 
-        let principal = guard_principal(&mut parts, &state, None).await;
+        let principal = guard_principal(&mut parts, &state).await;
         assert_eq!(
             principal,
             ("User".to_string(), ANONYMOUS_PRINCIPAL_ID.to_string())
@@ -551,122 +538,63 @@ mod tests {
         assert_eq!(counter.call_count(), 1);
     }
 
-    // ---- UN-27: bot principals under the three states ----
-
-    /// A bot is not a principal type the schema knows: every action's principal
-    /// is `User` (`mega.cedarschema`). Evaluating a `Bot::"…"` principal
-    /// therefore cannot produce an allow, and the guard treats it as would-deny
-    /// rather than as an error to swallow. Bots using protected CL endpoints
-    /// must move to a user token before `enforce` is switched on; the full bot
-    /// authorization model (schema plus identity mapping) is deferred.
-    #[test]
-    fn un27_a_bot_principal_is_denied_under_enforce() {
-        let snapshot = snapshot_with_admin("admin-user");
-        assert!(
-            decide_guard(
-                Enforcement::Enforce,
-                &snapshot,
-                "Bot",
-                "42",
-                "viewRepo",
-                &root_resource(),
-            )
-            .is_err(),
-            "the schema has no Bot principal, so enforce must refuse rather than \
-             silently allow"
-        );
-    }
-
-    #[test]
-    fn un27_a_bot_principal_still_passes_under_shadow() {
-        let snapshot = snapshot_with_admin("admin-user");
-        assert!(
-            decide_guard(
-                Enforcement::Shadow,
-                &snapshot,
-                "Bot",
-                "42",
-                "viewRepo",
-                &root_resource(),
-            )
-            .is_ok(),
-            "shadow records the would-deny but must not change what runs — which \
-             is what gives bot owners a window to migrate"
-        );
-    }
-
-    // On the shadow would-deny record for bots: the emitting callsite is
-    // `decide_guard`'s, already asserted by UN-08's shadow-log gate and its
-    // structured-field script. Capturing it a second time from here proved
-    // order-fragile — tracing caches a callsite's interest the first time it is
-    // evaluated, so whichever test in this binary installs a subscriber first
-    // decides whether later ones can observe it. A test that passes alone and
-    // fails in a full run is worse than the division of labor.
-
-    #[test]
-    fn un27_a_bot_principal_is_unaffected_under_off() {
-        // `off` never reaches evaluation at all; asserted here so the
-        // three-state story for bots is complete in one place.
-        let snapshot = snapshot_with_admin("admin-user");
-        assert!(
-            decide_guard(
-                Enforcement::Off,
-                &snapshot,
-                "Bot",
-                "42",
-                "viewRepo",
-                &root_resource(),
-            )
-            .is_ok()
-        );
-    }
-
-    /// Even an ACL that names a user `42` must not lend its permissions to
-    /// `Bot::"42"` — the principal *type* is part of the identity.
-    #[test]
-    fn un27_a_bot_does_not_inherit_a_same_named_users_permissions() {
-        let snapshot = snapshot_with_admin("42");
-        assert!(
-            decide_guard(
-                Enforcement::Enforce,
-                &snapshot,
-                "User",
-                "42",
-                "deleteRepo",
-                &root_resource(),
-            )
-            .is_ok(),
-            "the user named 42 is an admin"
-        );
-        assert!(
-            decide_guard(
-                Enforcement::Enforce,
-                &snapshot,
-                "Bot",
-                "42",
-                "deleteRepo",
-                &root_resource(),
-            )
-            .is_err(),
-            "the bot with id 42 is not that user"
-        );
-    }
-
+    /// Carrying a `Bearer bot_*` header alongside a Feishu-projected website
+    /// session must no longer resolve to a bot principal: `guard_principal`
+    /// resolves the browser session via `WebsiteSessionStore` as `User::"fs_u"`.
     #[tokio::test]
-    async fn un22_guard_principal_keeps_bot_precedence_without_a_session_lookup() {
-        let (state, counter) = counting_state(vec![Ok(Some(login_user("session-user")))]);
-        let mut parts = parts();
+    async fn bot_bearer_with_session_resolves_user() {
+        use axum::{Json, Router, routing::get};
+        use http::header::{AUTHORIZATION, COOKIE};
 
-        let principal = guard_principal(&mut parts, &state, Some("42".to_string())).await;
+        use crate::api::oauth::website_session_store::WebsiteSessionStore;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stub website listener");
+        let addr = listener.local_addr().expect("stub local addr");
+        let stub = Router::new().route(
+            "/api/auth/get-session",
+            get(|| async {
+                Json(serde_json::json!({
+                    "user": {
+                        "id": "feishu-u",
+                        "name": "fs_u",
+                        "email": null,
+                        "image": null,
+                        "banned": false,
+                        "displayName": "Feishu User"
+                    }
+                }))
+            }),
+        );
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, stub).await;
+        });
+
+        let store = BrowserSessionStore::Website(
+            WebsiteSessionStore::new(
+                format!("http://{addr}"),
+                vec!["better-auth.session_token".to_string()],
+            )
+            .expect("build website session store"),
+        );
+
+        let mut parts = Request::builder()
+            .uri("/cl/ABC123/merge")
+            .header(AUTHORIZATION, "Bearer bot_x")
+            .header(COOKIE, "better-auth.session_token=feishu-session")
+            .body(Body::empty())
+            .unwrap()
+            .into_parts()
+            .0;
+
+        let principal = guard_principal(&mut parts, &store).await;
+        server.abort();
+
         assert_eq!(
             principal,
-            ("Bot".to_string(), "42".to_string()),
-            "bot identity keeps its existing precedence"
-        );
-        assert_eq!(
-            counter.call_count(),
-            0,
-            "a bot request must not resolve a browser session"
+            ("User".to_string(), "fs_u".to_string()),
+            "Bearer bot_x must be ignored in favor of the Feishu-projected session user"
         );
     }
 
@@ -1046,8 +974,8 @@ mod tests {
 
     #[test]
     fn un08_a_principal_type_outside_the_schema_is_would_deny() {
-        // `Bot` is not a principal type in the schema; UN-27 owns bot
-        // authorization semantics. Until then it must fail closed, not open.
+        // Any principal type absent from the Cedar schema (only `User` is
+        // declared) must fail closed rather than open.
         let snapshot = snapshot_with_admin("admin-user");
         assert!(
             decide_guard(

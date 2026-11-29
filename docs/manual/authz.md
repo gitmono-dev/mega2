@@ -4,7 +4,7 @@
 
 本文面向运维与平台所有者，说明 **website 负责认证、mega2 负责授权** 的边界与运维口径。开发契约细节见 [`../refactoring/website-auth.md`](../refactoring/website-auth.md) 与 [`../refactoring/contract.md`](../refactoring/contract.md)；Kill Switch 脚本实现细节见 [`../refactoring/integration.md`](../refactoring/integration.md)。
 
-术语约定：**认证** = website Better Auth 会话与 Mono access token / Bot / SSH 公钥身份；**授权** = mega2 Cedar 三态（`off` / `shadow` / `enforce`）对 HTTP guard 与 Git push 的判定。
+术语约定：**认证** = website Better Auth 会话与 Mono access token / SSH 公钥身份；**授权** = mega2 Cedar 三态（`off` / `shadow` / `enforce`）对 HTTP guard 与 Git push 的判定。
 
 本文中 **website** 是认证服务的角色名；Compose 服务名 `website-next`、隔离账户库名 `website` 与 `MEGA_OAUTH__WEBSITE_*` 配置键均按现有实现保留。
 
@@ -36,7 +36,6 @@ Cookie / CORS 要点（与 website-auth.md §1 一致）：默认按优先级尝
 |---|---|---|
 | `/api/v1` 浏览器 | Cookie → get-session → `SessionUser` | 已落地 |
 | API Bearer | Mono `access_token` → `AccessTokenUser` | 保留 |
-| Bot | `bot_` Bearer → `BotIdentity` | 保留（见下方 Bot 过渡语义） |
 | Git HTTP / LFS | Bearer 或 Basic password = token | 保留 |
 | SSH | 公钥 → `ssh_keys.username` | 保留 |
 
@@ -92,10 +91,6 @@ Cookie / CORS 要点（与 website-auth.md §1 一致）：默认按优先级尝
 - **快照传播（UN-16）：** 主干 `/.mega_cedar.json` 经 merge 漏斗、import 挂接、receive-pack 删除等出入口触发重建；撤权/授权即时生效。receive-pack **拒绝删除** `refs/heads/main`（安全收口，非 enforcement 门控）。
 - **重建语义：** 写锁内 **build-then-swap**——先构建完整新快照再整体替换；构建失败则**保留旧快照**并置 **dirty** 标记。`enforce` + dirty = 受护判定**全拒**（fail-closed），直至重建成功清除 dirty。`shadow` 下 dirty 仍记录 would-deny / 告警事件，不改变放行。
 - **ACL 变更保护（UN-19）：** 涉及 ACL 文件的合并仅 admin 可合；判定失败在 enforce 下 fail-closed（对外 503 / queue 冻结语义见 contract.md）。
-
-### Bot 过渡语义（UN-27）
-
-Cedar schema 的 principal 仅 `User`。`enforce` 下 Bot 主体在受保护端点求值为 deny。Bot 对受保护 CL 面的操作须在 enforce 前迁移到**用户 token**；完整 Bot 授权模型归后续计划。shadow 期应观察 Bot would-deny。
 
 ### 量化发布门（go / no-go）
 

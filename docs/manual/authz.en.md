@@ -4,7 +4,7 @@ English · [中文](authz.md)
 
 This document is for operators and platform owners. It describes the boundary **the website handles authentication, mega2 handles authorization** and how to operate it. For development contract details see [`../refactoring/website-auth.md`](../refactoring/website-auth.md) and [`../refactoring/contract.md`](../refactoring/contract.md); for Kill Switch script implementation details see [`../refactoring/integration.md`](../refactoring/integration.md).
 
-Terminology: **authentication** = website Better Auth sessions plus Mono access token / Bot / SSH public-key identities; **authorization** = mega2's three-state Cedar decision (`off` / `shadow` / `enforce`) on the HTTP guard and Git push.
+Terminology: **authentication** = website Better Auth sessions plus Mono access token / SSH public-key identities; **authorization** = mega2's three-state Cedar decision (`off` / `shadow` / `enforce`) on the HTTP guard and Git push.
 
 In this document, **website** is the role name of the authentication service; the Compose service name `website-next`, the isolated account database name `website`, and the `MEGA_OAUTH__WEBSITE_*` config keys are kept as in the current implementation.
 
@@ -36,7 +36,6 @@ Dual-track authentication (consistent with website-auth.md §3):
 |---|---|---|
 | `/api/v1` browser | Cookie → get-session → `SessionUser` | Implemented |
 | API Bearer | Mono `access_token` → `AccessTokenUser` | Kept |
-| Bot | `bot_` Bearer → `BotIdentity` | Kept (see Bot transition semantics below) |
 | Git HTTP / LFS | Bearer or Basic password = token | Kept |
 | SSH | Public key → `ssh_keys.username` | Kept |
 
@@ -92,10 +91,6 @@ Before enabling `enforce` in production, all of the following must hold:
 - **Snapshot propagation (UN-16):** trunk `/.mega_cedar.json` is rebuilt when triggered by entry/exit points such as the merge funnel, import mounting, and receive-pack deletion; revoking and granting take effect immediately. receive-pack **refuses to delete** `refs/heads/main` (a safety fix, not gated by enforcement).
 - **Rebuild semantics:** **build-then-swap** under the write lock — the complete new snapshot is built first, then swapped in as a whole; if the build fails, the **old snapshot is kept** and a **dirty** flag is set. `enforce` + dirty = protected decisions **all deny** (fail-closed) until a successful rebuild clears dirty. Under `shadow`, dirty still logs would-deny / alert events without changing what is allowed.
 - **ACL change protection (UN-19):** merges that touch the ACL file can be merged only by admin; a failed decision is fail-closed under enforce (for the external 503 / queue-freeze semantics see contract.md).
-
-### Bot transition semantics (UN-27)
-
-The Cedar schema's only principal is `User`. Under `enforce`, a Bot principal evaluates to deny on protected endpoints. Bot operations on the protected CL surface must move to **user tokens** before enforce; a full Bot authorization model belongs to a later plan. During shadow, watch for Bot would-deny.
 
 ### Quantified release gate (go / no-go)
 

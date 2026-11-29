@@ -180,19 +180,13 @@
 
 组层级为 admin → matainer → reader（`matainer` 为历史拼写现状，DEFER-UN-06）。
 
-## Bot 主体授权语义（UN-27）
+## Bot 主体入口已删除（BRH-02，替代原 UN-27）
 
-`mega.cedarschema` 里**每个 action 的 principal 都只有 `User`**，而 guard 把 bot 构造成 `Bot::"<id>"`——这不是 schema 认识的主体类型。因此（ADR-UN-06 ⑥）：
+mega2 内置 bot 体系的公开 HTTP 入口（`/api/v1/bots*`）、`BotIdentity` 提取器以及 `cedar_guard` 的 `Bot` principal 分支已在 `plan-20261128-bot-removal-hardening.md` `BRH-02` 中删除（服务/存储/实体/数据表由 `BRH-03`/`BRH-04`/`BRH-17`/`BRH-11` 依次退场）。
 
-- `enforce`：bot 主体在受保护端点求值为 **deny**（fail-closed，不是「求值出错就放行」）。
-- `shadow`：记录 would-deny 但仍放行——这个窗口正是 bot 所有者迁移到用户 token 的时间。
-- `off`：短路，与任何主体一样零变化。
-
-**过渡语义（公示）**：在切到 `enforce` 之前，使用受保护 CL 面的 bot 必须迁移到用户 token。完整的 bot 授权模型（schema 扩展 + 身份映射）归 DEFER-UN-01 后续设计。
-
-主体**类型**是身份的一部分：即便 ACL 里存在同名用户 `42`，`Bot::"42"` 也不会继承其权限（`un27_a_bot_does_not_inherit_a_same_named_users_permissions`）。
-
-解析顺序不变（UN-22 保证先 `BotIdentity` 后 session），并且 **bot 请求不产生任何 session store 调用**——`contract::policy::guard::http_enforcement` 用计数 double 断言为 0，而不是依赖代码顺序；非 bot 的 bearer 不会被误认成 bot，仍走一次会话解析。
+- `cedar_guard` 不再解析 `Bearer bot_*` 为 `Bot::"<id>"`；携带 `Bearer bot_*` 与浏览器会话的请求统一按会话主体解析为 `User::"<username>"`，无会话时按 `User::"__anonymous__"` 求值。
+- **DEFER-UN-01 处置**：原 `DEFER-UN-01` 中关于完整 bot 授权模型（Cedar `Bot` schema 扩展与身份映射）的部分因内置 bot 体系退场而**作废**（不再保留替代非人类主体）；`DEFER-UN-01` 中路径级 ACL（per-path/per-subrepo）部分不受本条影响。
+- schema 中未声明的任何外部 principal 类型在 `decide_guard` 中仍按 fail-closed would-deny 处理（`un08_a_principal_type_outside_the_schema_is_would_deny`）。
 
 ## ACL 可信基线审计核心（UN-26）
 
@@ -286,7 +280,7 @@
 - `enforce` 拒绝并返回 403。
 - **路径前缀**：guard 是挂在 `/api/v1` 之下那层路由的 route layer，请求到达时路径带该前缀，而映射是相对路由写的。resolver 先剥掉 `/api/v1` 再匹配——此前没有剥，导致没有任何受保护路径能匹配上，guard 实际上从未拦过任何请求。
 - **资源解析**：带 CL link 的受保护端点经 `get_cl(link)` 解析出 `mega_cl.path`（UN-10 的唯一索引使之成为等值探测），再按 ADR-UN-05 归一到根仓库；不带 link 的（`/cl/labels`、`/cl/assignees`）直接作用于根。
-- **fail-closed 的三种情形**：link 查不到（含存储查询失败）、根仓库实体缺失、快照未构建——在 `enforce` 下一律拒绝，在 `shadow` 下记录并放行。principal 类型不在 schema 内（如 Bot）同样按 would-deny 处理，其语义归 UN-27。
+- **fail-closed 的三种情形**：link 查不到（含存储查询失败）、根仓库实体缺失、快照未构建——在 `enforce` 下一律拒绝，在 `shadow` 下记录并放行。principal 类型不在 schema 内同样按 would-deny 处理（`un08_a_principal_type_outside_the_schema_is_would_deny`）。
 - **匿名主体**是保留字 `User::"__anonymous__"`（ADR-UN-06 ⑤）而不是 `"reader"`：后者与真实账号名冲突，一旦有人注册 `reader`，匿名请求就会继承该账号的权限。
 
 `decide_guard` 是纯函数（与 push 面的 `decide_push` 同形），三态 × principal × 资源可解析性的矩阵在其上逐条断言。
@@ -307,7 +301,7 @@
 - `resolve_session_principal(parts, store)` 是唯一解析入口：命中缓存直接返回；未命中则解析一次并回填。
 - **三种来源结果归一为一个值**：有会话 → `Some(user)`；无会话与 store 故障 → `None`。归一故障保持既有行为（查询失败一直按「未登录」处理，ADR-WA-03），但在解析点保留 warn 日志。
 - 消费方：`SessionUser` / `LoginUser`（`None` → `AuthRedirect`，行为不变）、新增的 `OptionalSessionUser`（匿名 → `None`，**永不返回 401**）、以及 guard 的 `guard_principal`（`src/contract/policy/guard/cedar_guard.rs`）。
-- guard 侧 Bot 分支保持既有优先级（其授权语义归 UN-27）；Bot 请求不解析浏览器会话。匿名请求在 guard 侧是一个主体而不是拒绝——是否放行由策略决定；该主体是保留字 `User::"__anonymous__"`（UN-08 起，ADR-UN-06 ⑤）。
+- guard 侧 `guard_principal` 只经 request-scoped 会话解析获取 `User` 主体（原 Bot 分支已随 BRH-02 删除）。匿名请求在 guard 侧是一个主体而不是拒绝——是否放行由策略决定；该主体是保留字 `User::"__anonymous__"`（UN-08 起，ADR-UN-06 ⑤）。
 
 测试用 `CountingSessionStore` 双：它**每次调用返回不同用户**，因此「两个消费方得到同一答案」只可能来自缓存——用固定用户的 double 无法证伪。
 

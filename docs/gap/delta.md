@@ -507,7 +507,9 @@ no-op 分支（`:3255-3257`）制造的是一个 `from_hash` 与 `to_hash` **不
 
 **另需规避原则 4「先追平、后扩展」**（`plan-long.md:83`）：新能力应强调**新增落点（新 module + 新表）**，避免声称要在已移植模块（ceres/jupiter/api）上叠加。
 
-### ME-B1 — Bot 成为一等 Cedar principal（唯一的真瓶颈，最高优先）
+### ME-B1 — Bot 成为一等 Cedar principal（不采纳 / 现状更新：公开入口与鉴权已由 BRH-02 删除，数据表由 BRH-11 删除）
+
+> **现状更新（2026-11-29，`plan-20261128-bot-removal-hardening.md` `BRH-02`）：** mega2 内置 bot 体系的公开入口（`/api/v1/bots*`）、`BotIdentity` 与 `cedar_guard` bot 分支已删除，数据表由 `BRH-11` 删除，不引入替代非人类主体（ADR-BRH-01）；下文保留 2026-08-27 分析快照作历史留档。
 
 **结论**：这是所有 agent 面的前置。全仓没有任何一处把非人主体建模为一等授权主体。
 

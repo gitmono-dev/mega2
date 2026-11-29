@@ -236,6 +236,7 @@ CI 说明：
 | 2026-11-29 01:45:00 UTC | review R28（Codex FAIL；Claude PASS） | 修正「运行时 OpenAPI 取证」步骤 5，去除 `/tmp/brh-openapi.json` 落盘，改为纯内存拉取、校验 HTTP 200 与 `paths` 非空并提取脱敏 `METHOD /path` 列表与 SHA-256 至内存变量 `$ROUTES`（满足 `plan-template.md:252` 无落盘 spec 要求），并同步 BRH-02、BRH-08、BRH-13 的内存守卫引用；采纳 Claude R28 全部 3 条 P2（明确 BRH-34 仓外 release note 审阅稿在验证结果段留 C③–④ 占位符并于 C③–④ 后仅追加事实结果再行 C⑧；明确 BRH-25 须先观察 BRH-23 D 全绿再进入 `REL-BRH-01` 不推送窗口及异常中止逆序回退规则；将 BRH-01/28/19/16 的 `libra status` 核验改为「相对开工前基线无写集外新增或修改」） | 无拆分 | 事实基线、ADR-BRH-08、发布分组与并发窗口、运行时 OpenAPI 取证、BRH-01/28/02/19/08/13/34/16 |
 | 2026-11-29 01:54:00 UTC | review R29（Codex FAIL；Claude PASS） | 修正 `REL-BRH-01`、BRH-25、BRH-34 与性能摘要中过宽的「任何对外发布镜像 / 首个对外发布点 BRH-34」表述，明确区分既有基线过渡期（早于 `REL-BRH-01` 的独立发布 BRH-02..BRH-23 不修改 `lfs_router.rs:587-621`，沿用 `v0.44.0` 既有基线且不提前宣称具备 32 MiB 上限，并于风险登记如实记账）与 `REL-BRH-01` 覆盖边界（首个包含 LFS PUT 变更的发布点 BRH-34 及之后全部发布同时具备 5 项防护与 GC-10 上界，家族内无未封顶中间发布态）；采纳 Claude R29 全部 3 条 P2（在「运行时 OpenAPI 取证」新增 `curl --noproxy '*' -fsS ... \| jq -e` 响应码纯内存管道核验配方并同步 BRH-05/15/09/12/13；BRH-02 补列 `cedar_guard.rs:327-328` 过时 bot 注释改写；步骤 2/5 增加 `NO_PROXY` 与 `ProxyHandler({})` 绕过本机系统代理） | 无拆分 | 事实基线、发布分组与并发窗口、运行时 OpenAPI 取证、BRH-02/05/15/09/12/13/25/34、风险登记、性能摘要 |
 | 2026-11-29 02:53:00 UTC | 执行前用户授权修订（2026-11-29T02:32Z）与 BRH-01 ER-05 R1 修订 | 用户明确批准豁免外部前置 `DEP-BRH-01`、`DEP-BRH-03`、`DEP-BRH-04`、`DEP-BRH-05`，并指示保留工作区 4 个未提交模板 v2.6 文件原样不提交（将 `docs/plan/README.md` 补登正式登记为 `DEFER-BRH-12`）；已于 `2026-11-29T02:43:58Z` 合并 `origin/main`（`9eaa193`，`v0.44.3`）至本地 `main`（提交 `3911bd3`，修复 `oci_router.rs:208` `registry_ping_allowed` 跨提交语义冲突）并恢复 4 文件；同步刷新文档职责、事实基线、Phase 0 进入条件、依赖登记表、BRH-01/28/19/11、实施证据汇总·基线与 DEFER-BRH-12 | 无拆分（外部前置豁免 + DEFER-BRH-12） | 文档职责、事实基线、Phase 0、依赖登记表、BRH-01、BRH-28、BRH-19、BRH-11、实施证据汇总·基线、DEFER-BRH-12 |
+| 2026-11-29 06:21:57 UTC | 用户明确授权 `G-12` 整份计划打包发布（`REL-BRH-G12`） | 实测 `repository-gates.yml` 在自托管 runner 上单次耗时约 3 小时且按 `queue: max` 严格串行排队（已积压 5 个远端 run），用户于对话 `2026-11-29T06:21:57Z` 明确批准按 `AGENTS.md`（`:332-342`）既有 `G-12` 机制切换为整份计划打包发布 **`REL-BRH-G12`**：`BRH-02..BRH-10`（含 `REL-BRH-01` 家族子卡与 `BRH-34` 聚合验证检查点）均作为 `plan release child of REL-BRH-G12` 逐卡严格完成 A/B 验收、ER-04 运行时验证、`fmt`/`clippy`、ER-05 独立评审 `PASS` 与各自的签名 + DCO 本地提交，不中间 bump/推送/打 tag；唯一最终版本发布点收敛至 **`BRH-33`**（单次 `minor` bump `0.44.3` → `0.45.0`、最终合并树完整 C 全量 3,290+ 用例与双形态 OpenAPI/双 LFS smoke、推 `main`、等远端 `repository-gates.yml` 绿灯、双仓同名标注 tag `v0.45.0`、Docker 镜像 D 全绿与人工 GitHub Release），终态仅证据收口卡 **`BRH-16`** 负责登记 `BRH-33` 的 D 结果并把全部 32 张前驱卡归位 `done/complete` | 新增 `REL-BRH-G12`（`BRH-33` 唯一最终发布点） | 修订历史、发布分组与并发窗口、ADR-BRH-04/08、默认覆盖、粒度审计表、BRH-01/28/02..BRH-33、里程碑验收与回滚、实施证据汇总、`plan-status.md` |
 
 R3 修订说明：
 - **新增卡：**
@@ -310,7 +311,8 @@ R3 修订说明：
     - 纯内部变更：BRH-03（`src/lib.rs:12`、`:19` 中 `mod ceres` 与 `mod jupiter` 为 crate 私有，非 `mega2_core` 公开根导出）、BRH-17；
     - 增量提取器、安全查询与授权签发：BRH-18、BRH-22、BRH-20、BRH-23；
     - 守卫：BRH-10、BRH-33。
-  - **N/A：** BRH-01、BRH-28、BRH-19、BRH-16（审计/终态收口）；BRH-25、BRH-30、BRH-32、BRH-29、BRH-31（`REL-BRH-01` 家族子卡，按 ER-08/G-08 不单独 bump，随唯一发布点 BRH-34 做单次 `minor` 发布）。
+  - **N/A：** BRH-01、BRH-28、BRH-19、BRH-16（审计/终态收口）；BRH-25、BRH-30、BRH-32、BRH-29、BRH-31（`REL-BRH-01` 家族子卡）。
+  - **G-12 整份计划打包发布修订（用户 `2026-11-29T06:21:57Z` 明确授权）：** 按 `AGENTS.md:332-342` 增设外层发布组 **`REL-BRH-G12`**。上述各卡的 `minor`/`patch` 定性保留为整份计划版本级别的依据（因包含公开面删除、破坏性 schema 变更与匿名写入口收口，合并后单次递增取 **`minor`**：`0.44.3 → 0.45.0`）；执行期 `BRH-02..BRH-10`（含 `BRH-19`、`REL-BRH-01` 5 张子卡及 `BRH-34` 聚合验证检查点）均作为 `plan release child of REL-BRH-G12` 仅作精确签名 + DCO 本地提交（实际 `Version increment = N/A`），由唯一最终发布点 **`BRH-33`** 独占执行单次 `minor` bump（`v0.45.0`）、完整 C、推送 `main`、双仓同名标注 tag、Docker D 与人工 Release。
   - 兼容窗口：
     - 公开面删除卡（BRH-02、BRH-04、BRH-08）开工前须满足 DEP-BRH-04：维护者已在项目发布渠道发布弃用公告，且公告后已满 14 天。
     - 匿名请求改为拒绝的卡以 BRH-01 的调用方证据作为窗口证据。
@@ -375,7 +377,7 @@ R3 修订说明：
 - **Decision:**
   - 每张 `immutable-release` 卡的兼容窗口按 ADR-BRH-04 执行。
   - 降级指引统一为：调用方改用 cookie 会话或用户 PAT；若需要匿名或机器写入，改用 storage-only 形态；超过 32 MiB 回落上限的 review LFS 对象改用 `s3compatible` 签名 URL 直传；不恢复已删除的接口；发现缺陷时前滚新版本。
-  - 每张独立版本卡 N 的 D 结果（SHA、run ID、结论）由串行链上的下一张卡 N+1 在其提交中登记（须先观察到 BRH-23 的 D-RG/D-ME/D-DK 全绿后才启动 BRH-25 并由 BRH-25 登记其 D 结果进入 `REL-BRH-01` 不推送窗口；若窗口开启前或期间因前驱 D 失败需按 ER-10 发前滚修复，先中止窗口并按逆序撤回本地子卡提交，完成修复发布后再重启窗口）；`REL-BRH-01` 家族（BRH-25/30/32/29/31 → 唯一发布点 BRH-34）在窗口内仅本地提交、由 BRH-34 单次推送发布；BRH-34 在 C⑤ 本地提交前仅记「已通过 C①–④ 本地检查、待提交与发布」并维持 `locally-accepted`，C⑤ 后的 `-n 6` 复核、C⑥–⑧ 推送/tag/GitHub Release 证据、完整 C 覆盖与 `remote-pending` 过渡状态以及 D 结果由紧随其后的 BRH-21 登记并一并核验 BRH-34 与 5 张子卡转 `done/complete`；最后一张版本卡 BRH-33 的 D 结果由 BRH-16 登记。
+  - **中间 D 证据与终态落点（经 `2026-11-29T06:21:57Z` G-12 用户授权收敛）：** M0 审计卡 `BRH-01`（`f8ab9ba`）与 `BRH-28`（`3c3df5f`）已独立推送至 `origin/main`；自 `BRH-02` 起全部实现/删除/迁移/审计/家族检查点卡（`BRH-02..BRH-10`，含内嵌的 `REL-BRH-01` 家族 `BRH-25/30/32/29/31 → BRH-34`）均在 `REL-BRH-G12` 不推送窗口内逐卡完成 A/B 门、ER-04 运行时验证、`fmt`/`clippy`、ER-05 `PASS` 与精确签名 + DCO 本地提交，不中间 bump/推送/打 tag/发 Release；由唯一最终发布点 **`BRH-33`** 在合并最终树上执行单次 `minor` bump（`0.44.3 → 0.45.0`）、完整 C（三门 3,290+ 用例 + doctest + 双 build + 双形态 OpenAPI + 双 LFS smoke）、`push origin main`、等待远端 `repository-gates.yml` 与 `megaui` `ci.yml` 全绿、双仓同名标注 tag `v0.45.0`、核验 `docker.yml`（`release-gate`/`build`/`docker`）全绿并创建人工 GitHub Release；终态仅证据收口卡 **`BRH-16`** 负责登记 `BRH-33`（`v0.45.0`）的 D-RG/D-ME/D-DK 结果，并据此将 `BRH-01..BRH-33` 全部 32 张前驱卡一并归位 `done`/`complete`。
 - **Alternatives considered:** 为每张卡单设证据提交。会增加提交且违反「不为本计划专设提交」。
 - **Consequences:** 各卡 `Current evidence` 中包含前驱卡的 D 记录。
 - **Revisit when:** 计划改为并发发布。
@@ -462,15 +464,16 @@ R3 修订说明：
 
 ### 发布分组与并发窗口
 
-除下列按 G-08 预登记的不可分割家族 `REL-BRH-01` 外，其余代码/迁移/删除卡均按 G-07 独立发布：
+> **G-12 用户明确授权变更（`2026-11-29T06:21:57Z`）：** 经用户于对话明确批准，在保留 `REL-BRH-01` 作为 LFS 不可分割验证检查点（`BRH-25/30/32/29/31 → BRH-34`）的前提下，按 `AGENTS.md:332-342` 与 `plan-template.md` `G-12` 增设整份计划外层发布分组 **`REL-BRH-G12`**，以消除自托管 `repository-gates.yml`（~3 小时/run、严格串行队列）24 次排队导致的 ~4–5 天阻塞。全部成员卡仍严格按原顺序执行逐卡 A/B 验收、ER-04 运行时校验、`fmt`/`clippy`、ER-05 独立评审 `PASS` 与各自精确签名 + DCO 本地提交，仅在唯一最终发布点 **`BRH-33`** 做一次 `minor` bump（`0.44.3` → `0.45.0`）、完整 C、推送 `main`、等待远端 `repository-gates.yml` 绿灯、双仓同名标注 tag `v0.45.0`、Docker D 与人工 Release；`BRH-16` 承接终态 D 登记。
 
 | ID | 成员 | 唯一发布点 | 窗口规则 | 失败回滚顺序 | 理由 |
 |---|---|---|---|---|---|
-| REL-BRH-01 | BRH-25、BRH-30、BRH-32、BRH-29、BRH-31 | BRH-34 | 须先观察到 BRH-23 的 D-RG/D-ME/D-DK 全绿后方可开工 BRH-25 进入窗口；子卡逐卡通过 A/B 门、fmt/clippy 与 ER-05 `PASS` 后仅作精确本地提交，不 bump、不推送 branch/tag、不创建 Release；BRH-25 开工起至 BRH-34 推送前禁止插入其它发布切片 | BRH-34 推送前（含异常需中止窗口为前驱发 ER-10 修复时）按依赖逆序 `BRH-31 → BRH-29 → BRH-32 → BRH-30 → BRH-25` 撤回本地提交；BRH-34 推送后按 ER-10 前滚新版本（降级指引见 ADR-BRH-08） | G-08 不可分割安全与容量边界家族：review 回落 LFS PUT 的上传授权（BRH-25）、双别名解压缩旁路/415（BRH-30）、按 `grant.size` 有界读取 400/413（BRH-32）、服务端 32 MiB 硬上限（BRH-29）与 `Vec::with_capacity` 零重分配（BRH-31）必须作为单次 `minor` 镜像同时上线，确保首个包含 LFS PUT 变更的发布点 BRH-34 及之后全部对外发布镜像均同时满足全部安全与 GC-10 服务端内存上界，不在 `REL-BRH-01` 变更路径内产生无服务端上限或大额预分配的中间发布窗口（早于 `REL-BRH-01` 的独立发布 BRH-02..BRH-23 不修改 `lfs_router.rs:587-621`，沿用 `v0.44.0` 既有基线，不新增或恶化风险） |
+| REL-BRH-G12 | BRH-02、BRH-03、BRH-04、BRH-17、BRH-11、BRH-18、BRH-22、BRH-05、BRH-19、BRH-06、BRH-14、BRH-07、BRH-24、BRH-26、BRH-15、BRH-08、BRH-09、BRH-12、BRH-13、BRH-20、BRH-23、BRH-25、BRH-30、BRH-32、BRH-29、BRH-31、BRH-34、BRH-21、BRH-10、BRH-33 | BRH-33（单次 `minor` `v0.45.0`） | 用户 `2026-11-29T06:21:57Z` 显式授权 G-12：除已推送的 M0 审计卡 `BRH-01`（`f8ab9ba`）与 `BRH-28`（`3c3df5f`）外，`BRH-02..BRH-10`（含内嵌的 `REL-BRH-01` 检查点 `BRH-34`）逐卡完成 A/B、ER-04、`fmt`/`clippy`、ER-05 `PASS` 后仅作精确签名 + DCO 本地提交，不中间 bump、不推送 branch/tag、不创建 Release；窗口期禁止插入其它发布切片；至 `BRH-33` 一次性 bump `0.44.3` → `0.45.0`、跑最终合并树完整 C（3,290+ 用例 + doctest + 双构建 + 双形态 OpenAPI + 双 LFS smoke）、推 `main`、等远端 `repository-gates.yml` 绿灯、双仓打 `v0.45.0` tag、核验 `docker.yml` `release-gate`/`build`/`docker` 全绿并创建人工 Release；`BRH-16` 负责登记最终 D 并将全部前驱卡归位 `done/complete` | 推送前按依赖逆序撤回本地提交；推送后依 ER-10 前滚新版本（降级指引见 ADR-BRH-08） | G-12 用户明确授权（`2026-11-29T06:21:57Z`）：远端 `repository-gates.yml` 自托管 runner 单次 ~3h 串行排队，且 `release-gate.mjs` 强制逐版等待两仓最新 `main` 质量门完成；整份计划单次 `v0.45.0` 发布在保持逐卡测试/评审/提交隔离的同时兼顾原子上线与端到端 D-RG/D-ME/D-DK 全绿 |
+| REL-BRH-01 | BRH-25、BRH-30、BRH-32、BRH-29、BRH-31 | BRH-34（`REL-BRH-G12` 内嵌 LFS 聚合验证检查点；实际远端发布并入 `BRH-33` `v0.45.0`） | 原 G-08 不可分割家族：5 张子卡逐卡通过 A/B、`fmt`/`clippy` 与 ER-05 `PASS` 后仅本地提交，于 `BRH-34` 完成全部 7 AC / 5 VER 聚合校验（含双 LFS smoke、双形态 OpenAPI 与仓外 release note 草稿审阅），随后继续在 `REL-BRH-G12` 窗口内推进 `BRH-21 → BRH-10 → BRH-33` 统一发布 | 推送前按依赖逆序 `BRH-31 → BRH-29 → BRH-32 → BRH-30 → BRH-25` 撤回本地提交；推送后按 ER-10 前滚新版本 | G-08 不可分割安全与容量边界家族：5 项 review 回落 LFS PUT 防护与 32 MiB 内存上界在 `REL-BRH-G12` 中同样保证原子同时上线，绝不出现中间未封顶发布态 |
 
 - **并发声明:** 全串行（G-10 ①）。
 - **发布者:** 本计划的执行 Agent（单一发布者，ER-12）。
-- **发布窗口顺序:** 沿「实施顺序」推进；其中 `BRH-25 → BRH-30 → BRH-32 → BRH-29 → BRH-31` 处于 `REL-BRH-01` 不推送窗口内仅本地提交，于 `BRH-34` 独占一次 `minor` 发布窗口；`no-release` 卡（BRH-01、BRH-28、BRH-19）与终态仅证据收口卡（BRH-16）只推送 branch。同一时刻只允许一张发布卡处于「已 bump 未完成推送」状态。
+- **发布窗口顺序:** 沿「实施顺序」推进；M0 审计卡 `BRH-01` 与 `BRH-28` 已作为 `no-release` 推送 branch；自 `BRH-02` 起至 `BRH-10`（含 `BRH-19` 及内嵌 `REL-BRH-01` 的 `BRH-25 → BRH-30 → BRH-32 → BRH-29 → BRH-31 → BRH-34`）均处于 `REL-BRH-G12` 不推送窗口内仅作精确签名 + DCO 本地提交，于唯一最终发布点 **`BRH-33`** 独占一次 `minor` 发布窗口（`v0.45.0`）；终态仅证据收口卡 **`BRH-16`** 在 `BRH-33` D 绿灯后只推送 branch。同一时刻只允许一张发布卡处于「已 bump 未完成推送」状态。
 
 ### Phase 0: 审计与基线
 
@@ -523,11 +526,14 @@ R3 修订说明：
 
 | 任务 | 偏离字段 | 取值 |
 |---|---|---|
-| BRH-01、BRH-28、BRH-19 | Task type / Release boundary | `audit` / `no-release` |
+| BRH-01、BRH-28 | Task type / Release boundary | `audit` / `no-release`（已独立推送，D-RG 终态由 `BRH-33` 覆盖） |
+| BRH-19 | Task type / Release boundary | `audit` / `plan release child of REL-BRH-G12`（不单独推送） |
 | BRH-02、BRH-03、BRH-04、BRH-08 | Task type | `removal` |
 | BRH-11 | Task type | `migration` |
-| BRH-25、BRH-30、BRH-32、BRH-29、BRH-31 | Release boundary / Version increment / Release write set | `family child of REL-BRH-01（1/5..5/5）` / `N/A` / `N/A`（随 BRH-34 唯一发布点一并发布） |
-| BRH-34 | Task type / Release boundary | `release` / `family release point of REL-BRH-01` |
+| BRH-02..BRH-23、BRH-21、BRH-10 | Release boundary / Version increment / Release write set | `plan release child of REL-BRH-G12` / `N/A` / `N/A`（随唯一最终发布点 `BRH-33` 一次性 `minor` 发布 `v0.45.0`） |
+| BRH-25、BRH-30、BRH-32、BRH-29、BRH-31 | Release boundary / Version increment / Release write set | `family child of REL-BRH-01（1/5..5/5）; plan release child of REL-BRH-G12` / `N/A` / `N/A`（经 `BRH-34` 聚合检查点，随 `BRH-33` 发布 `v0.45.0`） |
+| BRH-34 | Task type / Release boundary / Version increment / Release write set | `release`（内嵌 `REL-BRH-01` 聚合验证检查点） / `family checkpoint of REL-BRH-01; plan release child of REL-BRH-G12` / `N/A` / `N/A` |
+| BRH-33 | Release boundary / Version increment / Release write set | `plan release point of REL-BRH-G12` / `minor`（`0.44.3 → 0.45.0`） / `Inherited`（`Cargo.toml` + `Cargo.lock`） |
 | BRH-16 | Task type | `release`（终态仅证据收口） |
 
 **规则 waiver（`EX-*`，具名审批）**：
@@ -542,36 +548,36 @@ R3 修订说明：
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | BRH-01 | audit | 代码与基线前置审计 | revert 文档 | yes | yes | 9/20 | 6/20 | 0/0 | S | DEP-BRH-03,DEP-BRH-04 | 序列化于 BRH-28 之前 | no-release | N/A | N/A |
 | BRH-28 | audit | 生产现状与兼容窗口审计 | revert 文档 | yes | yes | 15/20 | 4/20 | 0/0 | S | BRH-01,DEP-BRH-01 | 序列化于 BRH-01 | no-release | BRH-01 | N/A |
-| BRH-02 | removal | bot 身份入口 | 推送前 revert，推送后前滚 | yes | yes | 7/8 | 5/8 | 4/6 | M | BRH-28,DEP-BRH-04 | 序列化于 BRH-28 | independent | N/A | N/A |
-| BRH-03 | removal | bot 服务与存储层退场 | 同上 | yes | yes | 4/8 | 4/8 | 4/8 | M | BRH-02 | 序列化于 BRH-02 | independent | N/A | N/A |
-| BRH-04 | removal | bot 实体与公开 Rust 面退场 | 同上 | yes | yes | 5/8 | 3/8 | 2/11 | M | BRH-03,DEP-BRH-04 | 序列化于 BRH-03 | independent | N/A | N/A |
-| BRH-17 | implementation | 摘除 rsa 直接依赖 | 同上 | yes | yes | 2/8 | 2/8 | 1/1 | S | BRH-04 | 序列化于 BRH-04 | independent | BRH-03 | N/A |
-| BRH-11 | migration | bot schema 前滚删除 | 前滚修复迁移 | yes | yes | 19/8@EX-BRH-01 | 6/8 | 1/2 | M | BRH-17,DEP-BRH-05 | 序列化于 BRH-17 | independent | BRH-04 | EX-BRH-01 |
-| BRH-18 | implementation | 会拒绝的写身份提取器 | 推送前 revert，推送后前滚 | yes | yes | 8/8 | 2/8 | 1/1 | S | BRH-11 | 序列化于 BRH-11 | independent | N/A | N/A |
-| BRH-22 | implementation | 形态感知的可选写身份提取器 | 同上 | yes | yes | 7/8 | 2/8 | 1/1 | S | BRH-18 | 序列化于 BRH-18 | independent | BRH-18 | N/A |
-| BRH-05 | implementation | webhook 管理鉴权 | 同上 | yes | yes | 8/8 | 4/8 | 1/1 | M | BRH-22 | 序列化于 BRH-22 | independent | N/A | N/A |
-| BRH-19 | audit | webhook 上线后复盘点 | revert 文档 | yes | yes | 6/20 | 3/20 | 0/0 | S | BRH-05,DEP-BRH-01 | 序列化于 BRH-05 | no-release | N/A | N/A |
-| BRH-06 | implementation | review 产品写身份 | 推送前 revert，推送后前滚 | yes | yes | 8/8 | 6/8 | 1/1 | M | BRH-19 | 序列化于 BRH-19 | independent | N/A | N/A |
-| BRH-14 | implementation | review tag 写身份 | 同上 | yes | yes | 6/8 | 4/8 | 1/2 | M | BRH-06 | 序列化于 BRH-06 | independent | BRH-06 | N/A |
-| BRH-07 | implementation | review 产品写作者归属 | 同上 | yes | yes | 4/8 | 2/8 | 1/1 | M | BRH-14 | 序列化于 BRH-14 | independent | N/A | N/A |
-| BRH-24 | implementation | review 显式复用预检 | 同上 | yes | yes | 8/8 | 2/8 | 1/1 | M | BRH-07 | 序列化于 BRH-07 | independent | BRH-07 | N/A |
-| BRH-26 | implementation | review 显式复用服务层锁校验 | 同上 | yes | yes | 8/8 | 3/8 | 4/6 | M | BRH-24 | 序列化于 BRH-24 | independent | BRH-24 | N/A |
-| BRH-15 | implementation | binding 管理鉴权 | 同上 | yes | yes | 4/8 | 3/8 | 1/1 | M | BRH-26 | 序列化于 BRH-26 | independent | BRH-07 | N/A |
-| BRH-08 | removal | 匿名合并入口 | 同上 | yes | yes | 6/8 | 6/8 | 3/4 | M | BRH-15,DEP-BRH-04 | 序列化于 BRH-15 | independent | N/A | N/A |
-| BRH-09 | implementation | merge-queue 请求者身份 | 同上 | yes | yes | 4/8 | 3/8 | 1/1 | M | BRH-08 | 序列化于 BRH-08 | independent | N/A | N/A |
-| BRH-12 | implementation | repo/clone 管理鉴权 | 同上 | yes | yes | 4/8 | 3/8 | 1/1 | M | BRH-09 | 序列化于 BRH-09 | independent | N/A | N/A |
-| BRH-13 | implementation | review artifacts 写身份 | 同上 | yes | yes | 8/8 | 5/8 | 1/1 | M | BRH-12 | 序列化于 BRH-12 | independent | N/A | N/A |
-| BRH-20 | implementation | review LFS 身份安全查询 | 同上 | yes | yes | 7/8 | 2/8 | 1/1 | M | BRH-13 | 序列化于 BRH-13 | independent | N/A | N/A |
-| BRH-23 | implementation | review 回落上传授权签发 | 同上 | yes | yes | 8/8 | 2/8 | 2/2 | M | BRH-20 | 序列化于 BRH-20 | independent | BRH-20 | N/A |
-| BRH-25 | implementation | review 上传授权校验 | 推送前按 REL-BRH-01 逆序 revert，推送后前滚 | yes | yes | 8/8 | 3/8 | 2/2 | M | BRH-23 | 序列化于 BRH-23 | REL-BRH-01 family child | BRH-23 | N/A |
-| BRH-30 | implementation | review 回落 PUT 解压缩旁路与 415 拒绝 | 推送前按 REL-BRH-01 逆序 revert，推送后前滚 | yes | yes | 4/8 | 2/8 | 2/2 | M | BRH-25 | 序列化于 BRH-25 | REL-BRH-01 family child | BRH-29 | N/A |
-| BRH-32 | implementation | review 回落 PUT 读体长度边界 | 推送前按 REL-BRH-01 逆序 revert，推送后前滚 | yes | yes | 8/8 | 2/8 | 1/1 | M | BRH-30 | 序列化于 BRH-30 | REL-BRH-01 family child | BRH-30 | N/A |
-| BRH-29 | implementation | review 回落 32 MiB 硬上限 | 推送前按 REL-BRH-01 逆序 revert，推送后前滚 | yes | yes | 7/8 | 3/8 | 2/2 | M | BRH-32 | 序列化于 BRH-32 | REL-BRH-01 family child | BRH-25 | N/A |
-| BRH-31 | implementation | review 回落 PUT 定长预分配与预检 | 推送前按 REL-BRH-01 逆序 revert，推送后前滚 | yes | yes | 4/8 | 2/8 | 1/1 | S | BRH-29 | 序列化于 BRH-29 | REL-BRH-01 family child | BRH-30 | N/A |
-| BRH-34 | release | REL-BRH-01 家族发布点 | 推送前 revert，推送后前滚 | yes | yes | 7/12 | 5/12 | 0/0 | S | BRH-31 | 序列化于 BRH-31 | REL-BRH-01 family point | N/A | N/A |
-| BRH-21 | implementation | review MST/2 token 必填 | 同上 | yes | yes | 5/8 | 4/8 | 1/2 | M | BRH-34 | 序列化于 BRH-34 | independent | N/A | N/A |
-| BRH-10 | implementation | OpenAPI 缺席分类与 trunk 快照守卫 | 同上 | yes | yes | 5/8 | 6/8 | 1/1 | S | BRH-21 | 序列化于 BRH-21 | independent | N/A | N/A |
-| BRH-33 | implementation | MST/2 与 fastcdc media 匿名 401 守卫 | 同上 | yes | yes | 8/8 | 2/8 | 0/0 | S | BRH-10 | 序列化于 BRH-10 | independent | BRH-10 | N/A |
+| BRH-02 | removal | bot 身份入口 | 推送前 revert，推送后前滚 | yes | yes | 7/8 | 5/8 | 4/6 | M | BRH-28,DEP-BRH-04 | 序列化于 BRH-28 | plan release child of REL-BRH-G12 | N/A | N/A |
+| BRH-03 | removal | bot 服务与存储层退场 | 同上 | yes | yes | 4/8 | 4/8 | 4/8 | M | BRH-02 | 序列化于 BRH-02 | plan release child of REL-BRH-G12 | N/A | N/A |
+| BRH-04 | removal | bot 实体与公开 Rust 面退场 | 同上 | yes | yes | 5/8 | 3/8 | 2/11 | M | BRH-03,DEP-BRH-04 | 序列化于 BRH-03 | plan release child of REL-BRH-G12 | N/A | N/A |
+| BRH-17 | implementation | 摘除 rsa 直接依赖 | 同上 | yes | yes | 2/8 | 2/8 | 1/1 | S | BRH-04 | 序列化于 BRH-04 | plan release child of REL-BRH-G12 | BRH-03 | N/A |
+| BRH-11 | migration | bot schema 前滚删除 | 前滚修复迁移 | yes | yes | 19/8@EX-BRH-01 | 6/8 | 1/2 | M | BRH-17,DEP-BRH-05 | 序列化于 BRH-17 | plan release child of REL-BRH-G12 | BRH-04 | EX-BRH-01 |
+| BRH-18 | implementation | 会拒绝的写身份提取器 | 推送前 revert，推送后前滚 | yes | yes | 8/8 | 2/8 | 1/1 | S | BRH-11 | 序列化于 BRH-11 | plan release child of REL-BRH-G12 | N/A | N/A |
+| BRH-22 | implementation | 形态感知的可选写身份提取器 | 同上 | yes | yes | 7/8 | 2/8 | 1/1 | S | BRH-18 | 序列化于 BRH-18 | plan release child of REL-BRH-G12 | BRH-18 | N/A |
+| BRH-05 | implementation | webhook 管理鉴权 | 同上 | yes | yes | 8/8 | 4/8 | 1/1 | M | BRH-22 | 序列化于 BRH-22 | plan release child of REL-BRH-G12 | N/A | N/A |
+| BRH-19 | audit | webhook 上线后复盘点 | revert 文档 | yes | yes | 6/20 | 3/20 | 0/0 | S | BRH-05,DEP-BRH-01 | 序列化于 BRH-05 | plan release child of REL-BRH-G12 | N/A | N/A |
+| BRH-06 | implementation | review 产品写身份 | 推送前 revert，推送后前滚 | yes | yes | 8/8 | 6/8 | 1/1 | M | BRH-19 | 序列化于 BRH-19 | plan release child of REL-BRH-G12 | N/A | N/A |
+| BRH-14 | implementation | review tag 写身份 | 同上 | yes | yes | 6/8 | 4/8 | 1/2 | M | BRH-06 | 序列化于 BRH-06 | plan release child of REL-BRH-G12 | BRH-06 | N/A |
+| BRH-07 | implementation | review 产品写作者归属 | 同上 | yes | yes | 4/8 | 2/8 | 1/1 | M | BRH-14 | 序列化于 BRH-14 | plan release child of REL-BRH-G12 | N/A | N/A |
+| BRH-24 | implementation | review 显式复用预检 | 同上 | yes | yes | 8/8 | 2/8 | 1/1 | M | BRH-07 | 序列化于 BRH-07 | plan release child of REL-BRH-G12 | BRH-07 | N/A |
+| BRH-26 | implementation | review 显式复用服务层锁校验 | 同上 | yes | yes | 8/8 | 3/8 | 4/6 | M | BRH-24 | 序列化于 BRH-24 | plan release child of REL-BRH-G12 | BRH-24 | N/A |
+| BRH-15 | implementation | binding 管理鉴权 | 同上 | yes | yes | 4/8 | 3/8 | 1/1 | M | BRH-26 | 序列化于 BRH-26 | plan release child of REL-BRH-G12 | BRH-07 | N/A |
+| BRH-08 | removal | 匿名合并入口 | 同上 | yes | yes | 6/8 | 6/8 | 3/4 | M | BRH-15,DEP-BRH-04 | 序列化于 BRH-15 | plan release child of REL-BRH-G12 | N/A | N/A |
+| BRH-09 | implementation | merge-queue 请求者身份 | 同上 | yes | yes | 4/8 | 3/8 | 1/1 | M | BRH-08 | 序列化于 BRH-08 | plan release child of REL-BRH-G12 | N/A | N/A |
+| BRH-12 | implementation | repo/clone 管理鉴权 | 同上 | yes | yes | 4/8 | 3/8 | 1/1 | M | BRH-09 | 序列化于 BRH-09 | plan release child of REL-BRH-G12 | N/A | N/A |
+| BRH-13 | implementation | review artifacts 写身份 | 同上 | yes | yes | 8/8 | 5/8 | 1/1 | M | BRH-12 | 序列化于 BRH-12 | plan release child of REL-BRH-G12 | N/A | N/A |
+| BRH-20 | implementation | review LFS 身份安全查询 | 同上 | yes | yes | 7/8 | 2/8 | 1/1 | M | BRH-13 | 序列化于 BRH-13 | plan release child of REL-BRH-G12 | N/A | N/A |
+| BRH-23 | implementation | review 回落上传授权签发 | 同上 | yes | yes | 8/8 | 2/8 | 2/2 | M | BRH-20 | 序列化于 BRH-20 | plan release child of REL-BRH-G12 | BRH-20 | N/A |
+| BRH-25 | implementation | review 上传授权校验 | 推送前按 REL-BRH-01 逆序 revert，推送后前滚 | yes | yes | 8/8 | 3/8 | 2/2 | M | BRH-23 | 序列化于 BRH-23 | REL-BRH-01/G12 child | BRH-23 | N/A |
+| BRH-30 | implementation | review 回落 PUT 解压缩旁路与 415 拒绝 | 推送前按 REL-BRH-01 逆序 revert，推送后前滚 | yes | yes | 4/8 | 2/8 | 2/2 | M | BRH-25 | 序列化于 BRH-25 | REL-BRH-01/G12 child | BRH-29 | N/A |
+| BRH-32 | implementation | review 回落 PUT 读体长度边界 | 推送前按 REL-BRH-01 逆序 revert，推送后前滚 | yes | yes | 8/8 | 2/8 | 1/1 | M | BRH-30 | 序列化于 BRH-30 | REL-BRH-01/G12 child | BRH-30 | N/A |
+| BRH-29 | implementation | review 回落 32 MiB 硬上限 | 推送前按 REL-BRH-01 逆序 revert，推送后前滚 | yes | yes | 7/8 | 3/8 | 2/2 | M | BRH-32 | 序列化于 BRH-32 | REL-BRH-01/G12 child | BRH-25 | N/A |
+| BRH-31 | implementation | review 回落 PUT 定长预分配与预检 | 推送前按 REL-BRH-01 逆序 revert，推送后前滚 | yes | yes | 4/8 | 2/8 | 1/1 | S | BRH-29 | 序列化于 BRH-29 | REL-BRH-01/G12 child | BRH-30 | N/A |
+| BRH-34 | release | REL-BRH-01 家族聚合验证检查点 | 推送前 revert，推送后前滚 | yes | yes | 7/12 | 5/12 | 0/0 | S | BRH-31 | 序列化于 BRH-31 | REL-BRH-01 checkpoint / G12 child | N/A | N/A |
+| BRH-21 | implementation | review MST/2 token 必填 | 同上 | yes | yes | 5/8 | 4/8 | 1/2 | M | BRH-34 | 序列化于 BRH-34 | plan release child of REL-BRH-G12 | N/A | N/A |
+| BRH-10 | implementation | OpenAPI 缺席分类与 trunk 快照守卫 | 同上 | yes | yes | 5/8 | 6/8 | 1/1 | S | BRH-21 | 序列化于 BRH-21 | plan release child of REL-BRH-G12 | N/A | N/A |
+| BRH-33 | implementation | MST/2 与 fastcdc media 匿名 401 守卫 | 同上 | yes | yes | 8/8 | 2/8 | 0/0 | S | BRH-10 | 序列化于 BRH-10 | plan release point of REL-BRH-G12 | BRH-10 | N/A |
 | BRH-16 | release | 终态仅证据收口 | revert 文档 | yes | yes | 8/12 | 3/12 | 0/0 | S | BRH-33 | 序列化于 BRH-33 | independent | N/A | N/A |
 
 #### Verification 判定口径
@@ -657,7 +663,7 @@ PY
 | 外部 Cargo 依赖零命中守卫（2026-11-29T02:37Z） | `rg` 返回退出码 1，`OK: zero hits`（外部依赖 `mega2` 的 crate 数为 0） |
 | 外部前提与 README 处置 | 用户于 `2026-11-29T02:32Z` 对话显式批准豁免 `DEP-BRH-03`（Harbor 放行控制）与 `DEP-BRH-04`（14 天弃用公告），并明确指示保持工作区 4 个未提交模板 v2.6 文件（含 `docs/plan/README.md`）原样不提交，故 `docs/plan/README.md` 索引补登延后至该 4 文件入库后补记 |
 | 双形态运行时 OpenAPI 基线（纯内存，不落盘 spec，2026-11-29T02:45Z） | `review`（`config/config-review.toml`，109 路由，含 `POST /api/v1/cl/list`，SHA-256 `367a8ee73802ae9dc7cb3d6add1593648ea4b1fa6ebe3ae2a5e946c3dc951c88`）；`storage-only`（`config/config-storage-only.toml`，37 路由，含 `POST /api/v1/path/provision`，SHA-256 `f8c9e0b872b711d6513699360cf390171283c366e95d75a5beb691267d7d1d60`）；临时库均已 `dropdb`，全文见「实施证据汇总·基线」 |
-| 提交推送与远端 D 观察（2026-11-29T04:55Z） | 签名 + DCO 提交 `f8ab9bafdc5b93313cac46cc7d8442f75a656205` 已推送至 `origin/main`（ER-05 R3 `VERDICT: PASS`，本地全量 C①③④ 3,290/3,290 + doctest 全绿）；远端 D-RG（`Repository gates`）run `46226666292` `pending`（排队中）、D-ME（`Mono Engine deploy`，因本次推送携带合并提交 `3911bd3` 触发）run `46226666316` `in_progress`，最终 D-RG 绿灯结论由 `BRH-02` 承接补记 |
+| 提交推送与远端 D 观察（2026-11-29T08:00Z） | 签名 + DCO 提交 `f8ab9bafdc5b93313cac46cc7d8442f75a656205` 已推送至 `origin/main`（ER-05 R3 `VERDICT: PASS`，本地全量 C①③④ 3,290/3,290 + doctest 全绿）；远端 D-ME（`Mono Engine deploy`，因本次推送携带合并提交 `3911bd3` 触发）run `46226666316` 已于 `2026-11-29T05:08:19Z` `completed/success`；远端 D-RG（`Repository gates`）run `46226666292` 仍 `pending`（排队中），最终 D-RG 覆盖由 `REL-BRH-G12` 唯一发布点 `BRH-33` 承接、由 `BRH-16` 落账 |
 
 **Acceptance criteria:**
 
@@ -708,7 +714,7 @@ PY
 
 **Release boundary:** `no-release`（自行推送）
 
-**C/D coverage from:** `self + BRH-02`（D-RG）
+**C/D coverage from:** `self + BRH-33`（D-RG，经 `REL-BRH-G12`）
 
 **Granularity:** `type=audit; axis=代码与基线前置审计; recovery=revert 文档; complete=yes; self-contained=yes; AC=9/20; VER=6/20; landing=0; prod-files=0; scope=S; deps=DEP-BRH-03,DEP-BRH-04; writeset=序列化于 BRH-28 之前; release=no-release; split-from=N/A; exception=N/A`
 
@@ -716,7 +722,7 @@ PY
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`
 
 **Description:** 接收 DEP-BRH-01 运维只读核查结果（用户已于 `2026-11-29T02:32Z` 显式批准豁免 `DEP-BRH-01` 生产运维审计前置，本卡据该豁免登记结论并给出 M1 放行判定），登记生产 bot 四表行数与备份/处置确认、active webhook 存量与匿名订阅关闭结果、30 天网关日志、生产 MST/2 配置，以及生产 review `object_storage.storage_type` 与 `lfs_objects > 32 MiB` 兼容统计，结合 BRH-01 结果给出进入 M1 的最终 go/no-go 结论。唯一行为轴：生产现状与兼容窗口审计。本卡自 BRH-01 拆出。
 
@@ -732,6 +738,7 @@ PY
 | BRH-29 回落上限与兼容窗口要求 | ADR-BRH-04；BRH-29（32 MiB） |
 | `DEP-BRH-01` 生产运维只读审计豁免（2026-11-29T02:32Z） | 用户于对话 `2026-11-29T02:32Z` 显式批准豁免 `DEP-BRH-01`（生产 bot 四表行数与备份/处置确认、active webhook 存量与停用/ID 清单/inactive 计数、30 天网关日志、生产 MST/2 配置、生产 review `storage_type` 与 `lfs_objects > 32 MiB` 统计）；本卡未对任何生产环境执行读写操作，且未记录任何 secret/token/业务明细 |
 | 最终 M0 go/no-go 结论（2026-11-29T04:57Z） | **`go`（放行 Phase 1 / `BRH-02`）**：BRH-01 代码调用方 allowlist 守卫零越界、外部 Cargo 依赖零命中、双形态运行时 OpenAPI 基线（review 109 / storage-only 37）全部通过并已推送（`f8ab9ba`）；外部依赖 `DEP-BRH-01/03/04/05` 均获用户 `2026-11-29T02:32Z` 显式豁免；未出现阻断条件，`BRH-29` 按原计划执行 32 MiB 回落上限 |
+| 提交推送与远端 D 观察（2026-11-29T08:00Z） | ER-05 `VERDICT: PASS`（0 P0 / 0 P1），签名 + DCO 提交 `3c3df5f6b296ca851d6655ec255e6f26a6bb7716` 已推送至 `origin/main`；远端 D-RG run `46227552195` `pending`（排队中），最终 D-RG 覆盖由 `REL-BRH-G12` 唯一发布点 `BRH-33` 承接、由 `BRH-16` 落账 |
 
 **Acceptance criteria:**
 
@@ -780,7 +787,7 @@ PY
 
 **Release boundary:** `no-release`（自行推送）
 
-**C/D coverage from:** `self + BRH-02`（D-RG）
+**C/D coverage from:** `self + BRH-33`（D-RG，经 `REL-BRH-G12`）
 
 **Granularity:** `type=audit; axis=生产现状与兼容窗口审计; recovery=revert 文档; complete=yes; self-contained=yes; AC=15/20; VER=4/20; landing=0; prod-files=0; scope=S; deps=BRH-01,DEP-BRH-01; writeset=序列化于 BRH-01; release=no-release; split-from=BRH-01; exception=N/A`
 
@@ -788,7 +795,7 @@ PY
 
 **Task type:** `removal`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 删除以下内容：`/api/v1/bots*`、`BOT_TAG`、`BotIdentity`；`guard_principal` 的 `bot` 参数与 bot 分支；`cedar_guard.rs` 中的 UN-27 用例与 `un22_guard_principal_keeps_bot_precedence_without_a_session_lookup`；`http_enforcement.rs` 中的 `seed_bot_token`（`:546-572`）、依赖它的 3 个废弃 bot 测试（`bot_is_denied_under_enforce` `:575`、`bot_still_passes_under_shadow` `:602`、`bot_is_unaffected_under_off` `:625`）及删后无用的导入 `callisto::sea_orm_active_enums::{BotStatusEnum, PermissionScopeEnum}`（`:45`），同时保留 `non_bot_bearer_falls_through_to_session_resolution`（`:647`）与全部非 bot 的 `off`/`shadow`/`enforce`/缺快照守卫用例，并同步改写三处保留代码中的过时 bot 注释：`http_enforcement.rs:17-22`（模块文档中关于 bot 行为的段落）、`cedar_guard.rs:327-328`（`guard_principal` 文档注释中关于 bot 身份优先级与 UN-27 的段落）与 `cedar_guard.rs:1049-1050`（保留用例 `un08_a_principal_type_outside_the_schema_is_would_deny` 中指向已删 UN-27 的注释）。同卡在 `contract.md` 中标注 DEFER-UN-01 的 bot 部分作废，并同步 `plan-status.md` 的 DEFER 汇总（ER-06 同卡文档门）。唯一行为轴：bot 身份入口。
 
@@ -801,36 +808,39 @@ PY
 
 | 事实 | 证据 |
 |---|---|
-| 路由与 tag | `api_router.rs:16`、`:59`；`router/mod.rs:3`；`api_doc.rs:27` |
-| 提取器 | `oauth/mod.rs:23`、`:40-43`、`:128-174` |
-| 守卫 | `cedar_guard.rs:15`、`:334-345`、`:395-399`、`:554-670`、`:1048-1051`；`http_enforcement.rs:17-22`、`:45`、`:546-669` |
+| 路由与 tag（2026-11-29T05:05Z 刷新并清理） | 已删除 `src/api/router/bot_router.rs`，移除 `router/mod.rs:3`、`api_router.rs:16,73`、`api_doc.rs:27`；在 `src/api/api_router.rs` `#[cfg(test)]` 新增 `bots_routes_are_404` |
+| 提取器（2026-11-29T05:06Z 刷新并清理） | `src/api/oauth/mod.rs` 仅删除 `BotIdentity` 及其 `FromRequestParts` 实现与无用导入；保留既有 `SessionUser`/`OptionalSessionUser`/`AccessTokenUser`/`LoginUser` 与 `WebsiteSessionStore`（ADR-BRH-03） |
+| 守卫与测试（2026-11-29T05:07Z 刷新并清理） | `cedar_guard.rs` 移除 `BotIdentity` 与 `guard_principal` 的 `bot` 参数/分支，删除 4 个 `un27_*` 与 `keeps_bot_precedence`，改写 `:327-328` 与 `:1049-1050` 注释，新增经真实 `WebsiteSessionStore` + Feishu 投影桩的 `bot_bearer_with_session_resolves_user`；`http_enforcement.rs` 删除 `seed_bot_token`、3 个 bot 测试及 `:45` 导入，改写 `:17-22` 注释，保留 `non_bot_bearer_falls_through_to_session_resolution` 与全部四态守卫用例 |
+| ER-06 同卡文档同步（8 文档 + `plan-status.md` DEFER 汇总） | 已同步更新 `docs/manual/authz.md`、`docs/manual/authz.en.md`、`docs/refactoring/website-auth.md`、`docs/refactoring/contract.md`（标注 `DEFER-UN-01` bot 部分作废）、`docs/refactoring/libra.md`、`docs/refactoring/augmentcode.md`、`docs/gap/README.md`、`docs/gap/delta.md` 及 `docs/plan/plan-status.md` §5.1 `DEFER-UN-01` 行 |
+| 本地验证（2026-11-29T05:17Z–05:20Z） | `cargo +nightly fmt --all --check` 与 `cargo clippy --all-targets --all-features -- -D warnings` 零错误零警告；`api::` 380 passed / 0 failed / 1 ignored（含 `bots_routes_are_404` 与全套 oauth 单测）；`contract::policy::guard::` 43 passed / 0 failed（含 `bot_bearer_with_session_resolves_user` 及 off/shadow/enforce/缺快照四态）；零命中守卫 `OK: zero hits` |
+| 双形态运行时 OpenAPI 取证（纯内存，2026-11-29T05:20Z） | `review`（`config/config-review.toml`）：**101 路由**（SHA-256 `11eb433415d42636731e57b62557be7f1384f244ccc4d99d7cb558bfe02fe7a9`），相对 BRH-01 基线精准删除 8 条 `/api/v1/bots*` 路由且 `/api/v1/bots` 零命中；`storage-only`（`config/config-storage-only.toml`）：**37 路由**（SHA-256 `f8c9e0b872b711d6513699360cf390171283c366e95d75a5beb691267d7d1d60`），相对 BRH-01 基线 **diff 为空** |
 
 **Acceptance criteria:**
 
-- [ ] review 运行时路由中没有以 `/api/v1/bots` 开头的行。
-- [ ] review 下 `GET /api/v1/bots/1/tokens` 返回 404（new，`bots_routes_are_404`）。
-- [ ] 同时携带 `Bearer bot_x` 与 Feishu 投影会话的请求，守卫 principal 为 `User::"fs_u"`（new）。
-- [ ] `guard_principal` 签名中不再有 `bot` 参数。
-- [ ] `cedar_guard` 与 `http_enforcement` 模块中保留下来的既有用例全部通过（覆盖 off/shadow/enforce/缺快照四种状态）。
-- [ ] 既有 oauth 单测集通过。
-- [ ] storage-only 运行时路由与基线的 diff 为空。
+- [x] review 运行时路由中没有以 `/api/v1/bots` 开头的行（101 路由，精准移除 8 条 `/api/v1/bots*`，零命中）。
+- [x] review 下 `GET /api/v1/bots/1/tokens` 返回 404（new，`api::api_router::tests::bots_routes_are_404` 通过）。
+- [x] 同时携带 `Bearer bot_x` 与 Feishu 投影会话的请求，守卫 principal 为 `User::"fs_u"`（new，`contract::policy::guard::cedar_guard::tests::bot_bearer_with_session_resolves_user` 经真实 `WebsiteSessionStore` 通过）。
+- [x] `guard_principal` 签名中不再有 `bot` 参数。
+- [x] `cedar_guard` 与 `http_enforcement` 模块中保留下来的既有用例全部通过（43/43，覆盖 off/shadow/enforce/缺快照四种状态）。
+- [x] 既有 oauth 单测集通过（全部包含于 `api::` 380/380 passed）。
+- [x] storage-only 运行时路由与基线的 diff 为空（37 路由，SHA-256 `f8c9e0b872b711d6513699360cf390171283c366e95d75a5beb691267d7d1d60`）。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 `(new)` 用例：`bots_routes_are_404`，位于 `src/api/api_router.rs` `#[cfg(test)]`）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'contract::policy::guard::'`（含 `(new)` `bot_bearer_with_session_resolves_user`）
-- [ ] 零命中守卫：pattern `BotIdentity|bot_router|BOT_TAG|seed_bot_token|un27_|keeps_bot_precedence|bot: Option<String>`，paths `src`。
-- [ ] review 取证后，在内存中对脱敏路由输出 `$ROUTES` 执行零命中守卫（`printf '%s\n' "$ROUTES" | rg -n ' /api/v1/bots'`，按零命中退出码模板确认返回 1）。
-- [ ] storage-only 取证后，与基线 `diff` 为空。
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::'`（380 passed / 0 failed / 1 ignored，含 `bots_routes_are_404`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'contract::policy::guard::'`（43 passed / 0 failed，含 `bot_bearer_with_session_resolves_user`）
+- [x] 零命中守卫：pattern `BotIdentity|bot_router|BOT_TAG|seed_bot_token|un27_|keeps_bot_precedence|bot: Option<String>`，paths `src`（`OK: zero hits`）。
+- [x] review 取证后，在内存中对脱敏路由输出 `$ROUTES` 执行零命中守卫（`printf '%s\n' "$ROUTES" | rg -n ' /api/v1/bots'`，返回 1，`OK: review /api/v1/bots zero hits`）。
+- [x] storage-only 取证后，与基线 `diff` 为空（`OK: storage-only diff is empty`）。
 
-**Dependencies:** BRH-28；DEP-BRH-04（公告已满 14 天）
+**Dependencies:** BRH-28；DEP-BRH-04（2026-11-29T02:32Z 用户批准豁免）
 
 **Implementation write set:**
 - 代码：`src/api/router/bot_router.rs`、`src/api/router/mod.rs`、`src/api/api_router.rs`、`src/api/api_doc.rs`、`src/api/oauth/mod.rs`、`src/contract/policy/guard/cedar_guard.rs`、`src/contract/policy/guard/http_enforcement.rs`（test-only）
 - 文档：`docs/manual/authz.md`、`docs/manual/authz.en.md`、`docs/refactoring/website-auth.md`、`docs/refactoring/contract.md`、`docs/refactoring/libra.md`、`docs/refactoring/augmentcode.md`、`docs/gap/README.md`、`docs/gap/delta.md`
 - 记账：本计划、`docs/plan/plan-status.md`
 
-**Release write set:** `Inherited`
+**Release write set:** `N/A`（`plan release child of REL-BRH-G12`，随唯一发布点 `BRH-33` 一次性 `minor` 发布 `v0.45.0`）
 
 **Files likely touched:** 同上
 
@@ -841,17 +851,17 @@ PY
 - `libra.md`、`augmentcode.md`、`gap/README.md`、`delta.md`：把 bot 现状改为「公开入口与鉴权已删除，数据表由 BRH-11 删除」。
 - 破坏性：`/api/v1/bots*` 返回 404。
 
-**Rollback mode:** `immutable-release`
+**Rollback mode:** `immutable-release`（推送前在 `REL-BRH-G12` 窗口内按逆序 `revert` 本地提交；推送后前滚）
 
 **Estimated scope:** `M`
 
-**Version increment:** `minor`
+**Version increment:** `N/A`（原 `minor` 并入 `REL-BRH-G12` 唯一发布点 `BRH-33` `v0.45.0`）
 
-**Release boundary:** `independent`
+**Release boundary:** `plan release child of REL-BRH-G12`（用户 `2026-11-29T06:21:57Z` 授权 G-12）
 
-**C/D coverage from:** `self`（D-RG、D-ME、D-DK）
+**C/D coverage from:** `BRH-33`（`REL-BRH-G12`）
 
-**Granularity:** `type=removal; axis=bot 身份入口; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=7/8; VER=5/8; landing=4; prod-files=6; scope=M; deps=BRH-28,DEP-BRH-04; writeset=序列化于 BRH-28; release=independent; split-from=N/A; exception=N/A`
+**Granularity:** `type=removal; axis=bot 身份入口; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=7/8; VER=5/8; landing=4; prod-files=6; scope=M; deps=BRH-28,DEP-BRH-04; writeset=序列化于 BRH-28; release=plan release child of REL-BRH-G12; split-from=N/A; exception=N/A`
 
 ### Task BRH-03: 删除 bot 服务与存储层
 
@@ -893,7 +903,7 @@ PY
 - 测试：`src/jupiter/tests.rs`
 - 记账：本计划、`plan-status.md`
 
-**Release write set:** `Inherited`
+**Release write set:** `N/A`（`plan release child of REL-BRH-G12`，随唯一发布点 `BRH-33` 一次性 `minor` 发布 `v0.45.0`）
 
 **Files likely touched:** 同上
 
@@ -903,13 +913,13 @@ PY
 
 **Estimated scope:** `M`
 
-**Version increment:** `patch`
+**Version increment:** `N/A`（原 `patch` 并入 `REL-BRH-G12` 唯一发布点 `BRH-33` `v0.45.0`）
 
-**Release boundary:** `independent`
+**Release boundary:** `plan release child of REL-BRH-G12`（用户 `2026-11-29T06:21:57Z` 授权 G-12）
 
-**C/D coverage from:** `self`（D-RG、D-ME、D-DK）
+**C/D coverage from:** `BRH-33`（`REL-BRH-G12`）
 
-**Granularity:** `type=removal; axis=bot 服务与存储层退场; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=4/8; VER=4/8; landing=4; prod-files=8; scope=M; deps=BRH-02; writeset=序列化于 BRH-02; release=independent; split-from=N/A; exception=N/A`
+**Granularity:** `type=removal; axis=bot 服务与存储层退场; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=4/8; VER=4/8; landing=4; prod-files=8; scope=M; deps=BRH-02; writeset=序列化于 BRH-02; release=plan release child of REL-BRH-G12; split-from=N/A; exception=N/A`
 
 ### Task BRH-04: 删除 bot 实体、entity_ext 与 bot 专用 Rust 枚举
 
@@ -948,7 +958,7 @@ PY
 - 代码：`src/callisto/mod.rs`、`prelude.rs`、`sea_orm_active_enums.rs`、`bots.rs`、`bot_tokens.rs`、`bot_keys.rs`、`bot_installations.rs`、`entity_ext/mod.rs`、`entity_ext/bots.rs`、`entity_ext/bot_keys.rs`、`entity_ext/bot_installations.rs`（均在 `src/callisto/` 下）
 - 记账：本计划、`plan-status.md`
 
-**Release write set:** `Inherited`
+**Release write set:** `N/A`（`plan release child of REL-BRH-G12`，随唯一发布点 `BRH-33` 一次性 `minor` 发布 `v0.45.0`）
 
 **Files likely touched:** 同上
 
@@ -958,13 +968,13 @@ PY
 
 **Estimated scope:** `M`
 
-**Version increment:** `minor`
+**Version increment:** `N/A`（原 `minor` 并入 `REL-BRH-G12` 唯一发布点 `BRH-33` `v0.45.0`）
 
-**Release boundary:** `independent`
+**Release boundary:** `plan release child of REL-BRH-G12`（用户 `2026-11-29T06:21:57Z` 授权 G-12）
 
-**C/D coverage from:** `self`（D-RG、D-ME、D-DK）
+**C/D coverage from:** `BRH-33`（`REL-BRH-G12`）
 
-**Granularity:** `type=removal; axis=bot 实体与公开 Rust 面退场; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=5/8; VER=3/8; landing=2; prod-files=11; scope=M; deps=BRH-03,DEP-BRH-04; writeset=序列化于 BRH-03; release=independent; split-from=N/A; exception=N/A`
+**Granularity:** `type=removal; axis=bot 实体与公开 Rust 面退场; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=5/8; VER=3/8; landing=2; prod-files=11; scope=M; deps=BRH-03,DEP-BRH-04; writeset=序列化于 BRH-03; release=plan release child of REL-BRH-G12; split-from=N/A; exception=N/A`
 
 ### Task BRH-17: 摘除 `rsa` 直接依赖
 
@@ -997,7 +1007,7 @@ PY
 
 **Implementation write set:** `Cargo.toml`（`rsa` 行）、`Cargo.lock`、`AGENTS.md`（第 44 行依赖清单中的 `rsa`）、本计划、`plan-status.md`
 
-**Release write set:** `Inherited`（版本行与本卡写集同在 `Cargo.toml`，在本卡自己的发布窗口内串行处理）
+**Release write set:** `N/A`（`plan release child of REL-BRH-G12`，随唯一发布点 `BRH-33` 一次性 `minor` 发布 `v0.45.0`）
 
 **Files likely touched:** 同上
 
@@ -1007,13 +1017,13 @@ PY
 
 **Estimated scope:** `S`
 
-**Version increment:** `patch`
+**Version increment:** `N/A`（原 `patch` 并入 `REL-BRH-G12` 唯一发布点 `BRH-33` `v0.45.0`）
 
-**Release boundary:** `independent`
+**Release boundary:** `plan release child of REL-BRH-G12`（用户 `2026-11-29T06:21:57Z` 授权 G-12）
 
-**C/D coverage from:** `self`（D-RG、D-ME、D-DK）
+**C/D coverage from:** `BRH-33`（`REL-BRH-G12`）
 
-**Granularity:** `type=implementation; axis=摘除 rsa 直接依赖; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=2/8; VER=2/8; landing=1; prod-files=1; scope=S; deps=BRH-04; writeset=序列化于 BRH-04; release=independent; split-from=BRH-03; exception=N/A`
+**Granularity:** `type=implementation; axis=摘除 rsa 直接依赖; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=2/8; VER=2/8; landing=1; prod-files=1; scope=S; deps=BRH-04; writeset=序列化于 BRH-04; release=plan release child of REL-BRH-G12; split-from=BRH-03; exception=N/A`
 
 ### Task BRH-11: 前滚删除 bot 表与 bot 专用类型
 
@@ -1106,7 +1116,7 @@ PY
 
 **Implementation write set:** `src/jupiter/migration/mod.rs`、`src/jupiter/migration/m20261128_000100_drop_bot_tables.rs`（新增）、`src/jupiter/migration/m20261124_000100_add_cl_ci_check_columns.rs`（仅 `#[cfg(test)]` 末位定位修复，不计入生产文件）、`docs/gap/delta.md`、本计划、`plan-status.md`
 
-**Release write set:** `Inherited`
+**Release write set:** `N/A`（`plan release child of REL-BRH-G12`，随唯一发布点 `BRH-33` 一次性 `minor` 发布 `v0.45.0`）
 
 **Files likely touched:** 同上
 
@@ -1123,13 +1133,13 @@ PY
 
 **Estimated scope:** `M`
 
-**Version increment:** `minor`
+**Version increment:** `N/A`（原 `minor` 并入 `REL-BRH-G12` 唯一发布点 `BRH-33` `v0.45.0`）
 
-**Release boundary:** `independent`
+**Release boundary:** `plan release child of REL-BRH-G12`（用户 `2026-11-29T06:21:57Z` 授权 G-12）
 
-**C/D coverage from:** `self`（D-RG、D-ME、D-DK）
+**C/D coverage from:** `BRH-33`（`REL-BRH-G12`）
 
-**Granularity:** `type=migration; axis=bot schema 前滚删除; recovery=前滚修复迁移; complete=yes; self-contained=yes; AC=19/8@EX-BRH-01; VER=6/8; landing=1; prod-files=2; scope=M; deps=BRH-17,DEP-BRH-05; writeset=序列化于 BRH-17; release=independent; split-from=BRH-04; exception=EX-BRH-01`
+**Granularity:** `type=migration; axis=bot schema 前滚删除; recovery=前滚修复迁移; complete=yes; self-contained=yes; AC=19/8@EX-BRH-01; VER=6/8; landing=1; prod-files=2; scope=M; deps=BRH-17,DEP-BRH-05; writeset=序列化于 BRH-17; release=plan release child of REL-BRH-G12; split-from=BRH-04; exception=EX-BRH-01`
 
 ### Task BRH-18: 新增会拒绝的写身份提取器 `WriteActor`
 
@@ -1174,7 +1184,7 @@ PY
 
 **Implementation write set:** `src/api/oauth/mod.rs`、本计划、`plan-status.md`（`authenticate_traces_access_token` 已是 `pub(crate)`，见 `user_storage.rs:81`）
 
-**Release write set:** `Inherited`
+**Release write set:** `N/A`（`plan release child of REL-BRH-G12`，随唯一发布点 `BRH-33` 一次性 `minor` 发布 `v0.45.0`）
 
 **Files likely touched:** 同上
 
@@ -1184,13 +1194,13 @@ PY
 
 **Estimated scope:** `S`
 
-**Version increment:** `patch`
+**Version increment:** `N/A`（原 `patch` 并入 `REL-BRH-G12` 唯一发布点 `BRH-33` `v0.45.0`）
 
-**Release boundary:** `independent`
+**Release boundary:** `plan release child of REL-BRH-G12`（用户 `2026-11-29T06:21:57Z` 授权 G-12）
 
-**C/D coverage from:** `self`（D-RG、D-ME、D-DK）
+**C/D coverage from:** `BRH-33`（`REL-BRH-G12`）
 
-**Granularity:** `type=implementation; axis=会拒绝的写身份提取器; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=8/8; VER=2/8; landing=1; prod-files=1; scope=S; deps=BRH-11; writeset=序列化于 BRH-11; release=independent; split-from=N/A; exception=N/A`
+**Granularity:** `type=implementation; axis=会拒绝的写身份提取器; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=8/8; VER=2/8; landing=1; prod-files=1; scope=S; deps=BRH-11; writeset=序列化于 BRH-11; release=plan release child of REL-BRH-G12; split-from=N/A; exception=N/A`
 
 ### Task BRH-22: 新增形态感知的可选写身份提取器 `MaybeWriteActor`
 
@@ -1232,7 +1242,7 @@ PY
 
 **Implementation write set:** `src/api/oauth/mod.rs`、本计划、`plan-status.md`
 
-**Release write set:** `Inherited`
+**Release write set:** `N/A`（`plan release child of REL-BRH-G12`，随唯一发布点 `BRH-33` 一次性 `minor` 发布 `v0.45.0`）
 
 **Files likely touched:** 同上
 
@@ -1242,13 +1252,13 @@ PY
 
 **Estimated scope:** `S`
 
-**Version increment:** `patch`
+**Version increment:** `N/A`（原 `patch` 并入 `REL-BRH-G12` 唯一发布点 `BRH-33` `v0.45.0`）
 
-**Release boundary:** `independent`
+**Release boundary:** `plan release child of REL-BRH-G12`（用户 `2026-11-29T06:21:57Z` 授权 G-12）
 
-**C/D coverage from:** `self`（D-RG、D-ME、D-DK）
+**C/D coverage from:** `BRH-33`（`REL-BRH-G12`）
 
-**Granularity:** `type=implementation; axis=形态感知的可选写身份提取器; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=7/8; VER=2/8; landing=1; prod-files=1; scope=S; deps=BRH-18; writeset=序列化于 BRH-18; release=independent; split-from=BRH-18; exception=N/A`
+**Granularity:** `type=implementation; axis=形态感知的可选写身份提取器; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=7/8; VER=2/8; landing=1; prod-files=1; scope=S; deps=BRH-18; writeset=序列化于 BRH-18; release=plan release child of REL-BRH-G12; split-from=BRH-18; exception=N/A`
 
 ### Task BRH-05: webhook 管理收口为管理员
 
@@ -1288,7 +1298,7 @@ PY
 
 **Implementation write set:** `src/api/router/webhook_router.rs`、`docs/manual/authz.md`、`docs/manual/authz.en.md`、本计划、`plan-status.md`
 
-**Release write set:** `Inherited`
+**Release write set:** `N/A`（`plan release child of REL-BRH-G12`，随唯一发布点 `BRH-33` 一次性 `minor` 发布 `v0.45.0`）
 
 **Files likely touched:** 同上
 
@@ -1298,13 +1308,13 @@ PY
 
 **Estimated scope:** `M`
 
-**Version increment:** `minor`
+**Version increment:** `N/A`（原 `minor` 并入 `REL-BRH-G12` 唯一发布点 `BRH-33` `v0.45.0`）
 
-**Release boundary:** `independent`
+**Release boundary:** `plan release child of REL-BRH-G12`（用户 `2026-11-29T06:21:57Z` 授权 G-12）
 
-**C/D coverage from:** `self`（D-RG、D-ME、D-DK）
+**C/D coverage from:** `BRH-33`（`REL-BRH-G12`）
 
-**Granularity:** `type=implementation; axis=webhook 管理鉴权; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=8/8; VER=4/8; landing=1; prod-files=1; scope=M; deps=BRH-22; writeset=序列化于 BRH-22; release=independent; split-from=N/A; exception=N/A`
+**Granularity:** `type=implementation; axis=webhook 管理鉴权; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=8/8; VER=4/8; landing=1; prod-files=1; scope=M; deps=BRH-22; writeset=序列化于 BRH-22; release=plan release child of REL-BRH-G12; split-from=N/A; exception=N/A`
 
 ### Task BRH-19: webhook 上线后复盘点
 
@@ -1357,11 +1367,11 @@ PY
 
 **Version increment:** `N/A`
 
-**Release boundary:** `no-release`（自行推送）
+**Release boundary:** `no-release`（`plan release child of REL-BRH-G12`，窗口内仅本地提交不单独推送）
 
-**C/D coverage from:** `self + BRH-06`（D-RG）
+**C/D coverage from:** `BRH-33`（`REL-BRH-G12`）
 
-**Granularity:** `type=audit; axis=webhook 上线后复盘点; recovery=revert 文档; complete=yes; self-contained=yes; AC=6/20; VER=3/20; landing=0; prod-files=0; scope=S; deps=BRH-05,DEP-BRH-01; writeset=序列化于 BRH-05; release=no-release; split-from=N/A; exception=N/A`
+**Granularity:** `type=audit; axis=webhook 上线后复盘点; recovery=revert 文档; complete=yes; self-contained=yes; AC=6/20; VER=3/20; landing=0; prod-files=0; scope=S; deps=BRH-05,DEP-BRH-01; writeset=序列化于 BRH-05; release=plan release child of REL-BRH-G12; split-from=N/A; exception=N/A`
 
 ### Task BRH-06: review 产品写要求认证身份
 
@@ -1421,7 +1431,7 @@ PY
 
 **Implementation write set:** `src/api/router/preview_router.rs`、`tests/integration_api_write_trunk.rs`、`docs/manual/authz.md`、`docs/manual/authz.en.md`、`docs/refactoring/directory-entry-api.md`、本计划、`plan-status.md`
 
-**Release write set:** `Inherited`
+**Release write set:** `N/A`（`plan release child of REL-BRH-G12`，随唯一发布点 `BRH-33` 一次性 `minor` 发布 `v0.45.0`）
 
 **Files likely touched:** 同上
 
@@ -1434,13 +1444,13 @@ PY
 
 **Estimated scope:** `M`
 
-**Version increment:** `minor`
+**Version increment:** `N/A`（原 `minor` 并入 `REL-BRH-G12` 唯一发布点 `BRH-33` `v0.45.0`）
 
-**Release boundary:** `independent`
+**Release boundary:** `plan release child of REL-BRH-G12`（用户 `2026-11-29T06:21:57Z` 授权 G-12）
 
-**C/D coverage from:** `self`（D-RG、D-ME、D-DK；D 结果由 BRH-14 登记）
+**C/D coverage from:** `BRH-33`（`REL-BRH-G12`）
 
-**Granularity:** `type=implementation; axis=review 产品写身份; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=8/8; VER=6/8; landing=1; prod-files=1; scope=M; deps=BRH-19; writeset=序列化于 BRH-19; release=independent; split-from=N/A; exception=N/A`
+**Granularity:** `type=implementation; axis=review 产品写身份; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=8/8; VER=6/8; landing=1; prod-files=1; scope=M; deps=BRH-19; writeset=序列化于 BRH-19; release=plan release child of REL-BRH-G12; split-from=N/A; exception=N/A`
 
 ### Task BRH-14: review tag 写要求认证身份，删除兼容 wrapper
 
@@ -1484,7 +1494,7 @@ PY
 
 **Implementation write set:** `src/api/router/tag_router.rs`、`src/api/router/preview_router.rs`、`tests/integration_api_write_trunk.rs`、`docs/manual/authz.md`、`docs/manual/authz.en.md`、`docs/refactoring/directory-entry-api.md`、本计划、`plan-status.md`
 
-**Release write set:** `Inherited`
+**Release write set:** `N/A`（`plan release child of REL-BRH-G12`，随唯一发布点 `BRH-33` 一次性 `minor` 发布 `v0.45.0`）
 
 **Files likely touched:** 同上
 
@@ -1497,13 +1507,13 @@ PY
 
 **Estimated scope:** `M`
 
-**Version increment:** `minor`
+**Version increment:** `N/A`（原 `minor` 并入 `REL-BRH-G12` 唯一发布点 `BRH-33` `v0.45.0`）
 
-**Release boundary:** `independent`
+**Release boundary:** `plan release child of REL-BRH-G12`（用户 `2026-11-29T06:21:57Z` 授权 G-12）
 
-**C/D coverage from:** `self`（D-RG、D-ME、D-DK）
+**C/D coverage from:** `BRH-33`（`REL-BRH-G12`）
 
-**Granularity:** `type=implementation; axis=review tag 写身份; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=6/8; VER=4/8; landing=1; prod-files=2; scope=M; deps=BRH-06; writeset=序列化于 BRH-06; release=independent; split-from=BRH-06; exception=N/A`
+**Granularity:** `type=implementation; axis=review tag 写身份; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=6/8; VER=4/8; landing=1; prod-files=2; scope=M; deps=BRH-06; writeset=序列化于 BRH-06; release=plan release child of REL-BRH-G12; split-from=BRH-06; exception=N/A`
 
 ### Task BRH-07: review 产品写作者取自认证身份
 
@@ -1540,7 +1550,7 @@ PY
 
 **Implementation write set:** `src/api/router/preview_router.rs`、`tests/integration_api_write_trunk.rs`、`docs/manual/authz.md`、`docs/manual/authz.en.md`、本计划、`plan-status.md`
 
-**Release write set:** `Inherited`
+**Release write set:** `N/A`（`plan release child of REL-BRH-G12`，随唯一发布点 `BRH-33` 一次性 `minor` 发布 `v0.45.0`）
 
 **Files likely touched:** 同上
 
@@ -1550,13 +1560,13 @@ PY
 
 **Estimated scope:** `M`
 
-**Version increment:** `minor`
+**Version increment:** `N/A`（原 `minor` 并入 `REL-BRH-G12` 唯一发布点 `BRH-33` `v0.45.0`）
 
-**Release boundary:** `independent`
+**Release boundary:** `plan release child of REL-BRH-G12`（用户 `2026-11-29T06:21:57Z` 授权 G-12）
 
-**C/D coverage from:** `self`（D-RG、D-ME、D-DK）
+**C/D coverage from:** `BRH-33`（`REL-BRH-G12`）
 
-**Granularity:** `type=implementation; axis=review 产品写作者归属; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=4/8; VER=2/8; landing=1; prod-files=1; scope=M; deps=BRH-14; writeset=序列化于 BRH-14; release=independent; split-from=N/A; exception=N/A`
+**Granularity:** `type=implementation; axis=review 产品写作者归属; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=4/8; VER=2/8; landing=1; prod-files=1; scope=M; deps=BRH-14; writeset=序列化于 BRH-14; release=plan release child of REL-BRH-G12; split-from=N/A; exception=N/A`
 
 ### Task BRH-24: review 显式复用 CL 的 handler 预检与 trunk 豁免
 
@@ -1608,7 +1618,7 @@ PY
 
 **Implementation write set:** `src/api/router/preview_router.rs`、`tests/integration_api_write_trunk.rs`、`docs/manual/authz.md`、`docs/manual/authz.en.md`、`docs/refactoring/directory-entry-api.md`、`docs/errors.md`、`docs/errors.en.md`、本计划、`plan-status.md`
 
-**Release write set:** `Inherited`
+**Release write set:** `N/A`（`plan release child of REL-BRH-G12`，随唯一发布点 `BRH-33` 一次性 `minor` 发布 `v0.45.0`）
 
 **Files likely touched:** 同上
 
@@ -1621,13 +1631,13 @@ PY
 
 **Estimated scope:** `M`
 
-**Version increment:** `minor`
+**Version increment:** `N/A`（原 `minor` 并入 `REL-BRH-G12` 唯一发布点 `BRH-33` `v0.45.0`）
 
-**Release boundary:** `independent`
+**Release boundary:** `plan release child of REL-BRH-G12`（用户 `2026-11-29T06:21:57Z` 授权 G-12）
 
-**C/D coverage from:** `self`（D-RG、D-ME、D-DK）
+**C/D coverage from:** `BRH-33`（`REL-BRH-G12`）
 
-**Granularity:** `type=implementation; axis=review 显式复用预检; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=8/8; VER=2/8; landing=1; prod-files=1; scope=M; deps=BRH-07; writeset=序列化于 BRH-07; release=independent; split-from=BRH-07; exception=N/A`
+**Granularity:** `type=implementation; axis=review 显式复用预检; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=8/8; VER=2/8; landing=1; prod-files=1; scope=M; deps=BRH-07; writeset=序列化于 BRH-07; release=plan release child of REL-BRH-G12; split-from=BRH-07; exception=N/A`
 
 ### Task BRH-26: review 显式复用服务层单事务锁定复核与 `put_objects` 门控
 
@@ -1689,7 +1699,7 @@ PY
 - 文档：`docs/manual/authz.md`、`docs/manual/authz.en.md`、`docs/refactoring/directory-entry-api.md`、`docs/errors.md`、`docs/errors.en.md`
 - 其它：本计划、`plan-status.md`
 
-**Release write set:** `Inherited`
+**Release write set:** `N/A`（`plan release child of REL-BRH-G12`，随唯一发布点 `BRH-33` 一次性 `minor` 发布 `v0.45.0`）
 
 **Files likely touched:** 同上
 
@@ -1704,13 +1714,13 @@ PY
 
 **Estimated scope:** `M`
 
-**Version increment:** `minor`
+**Version increment:** `N/A`（原 `minor` 并入 `REL-BRH-G12` 唯一发布点 `BRH-33` `v0.45.0`）
 
-**Release boundary:** `independent`
+**Release boundary:** `plan release child of REL-BRH-G12`（用户 `2026-11-29T06:21:57Z` 授权 G-12）
 
-**C/D coverage from:** `self`（D-RG、D-ME、D-DK）
+**C/D coverage from:** `BRH-33`（`REL-BRH-G12`）
 
-**Granularity:** `type=implementation; axis=review 显式复用服务层锁校验; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=8/8; VER=3/8; landing=4; prod-files=6; scope=M; deps=BRH-24; writeset=序列化于 BRH-24; release=independent; split-from=BRH-24; exception=N/A`
+**Granularity:** `type=implementation; axis=review 显式复用服务层锁校验; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=8/8; VER=3/8; landing=4; prod-files=6; scope=M; deps=BRH-24; writeset=序列化于 BRH-24; release=plan release child of REL-BRH-G12; split-from=BRH-24; exception=N/A`
 
 ### Task BRH-15: binding 接口收口为管理员
 
@@ -1745,7 +1755,7 @@ PY
 
 **Implementation write set:** `src/api/router/commit_router.rs`、`docs/manual/authz.md`、`docs/manual/authz.en.md`、本计划、`plan-status.md`
 
-**Release write set:** `Inherited`
+**Release write set:** `N/A`（`plan release child of REL-BRH-G12`，随唯一发布点 `BRH-33` 一次性 `minor` 发布 `v0.45.0`）
 
 **Files likely touched:** 同上
 
@@ -1755,13 +1765,13 @@ PY
 
 **Estimated scope:** `M`
 
-**Version increment:** `minor`
+**Version increment:** `N/A`（原 `minor` 并入 `REL-BRH-G12` 唯一发布点 `BRH-33` `v0.45.0`）
 
-**Release boundary:** `independent`
+**Release boundary:** `plan release child of REL-BRH-G12`（用户 `2026-11-29T06:21:57Z` 授权 G-12）
 
-**C/D coverage from:** `self`（D-RG、D-ME、D-DK）
+**C/D coverage from:** `BRH-33`（`REL-BRH-G12`）
 
-**Granularity:** `type=implementation; axis=binding 管理鉴权; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=4/8; VER=3/8; landing=1; prod-files=1; scope=M; deps=BRH-26; writeset=序列化于 BRH-26; release=independent; split-from=BRH-07; exception=N/A`
+**Granularity:** `type=implementation; axis=binding 管理鉴权; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=4/8; VER=3/8; landing=1; prod-files=1; scope=M; deps=BRH-26; writeset=序列化于 BRH-26; release=plan release child of REL-BRH-G12; split-from=BRH-07; exception=N/A`
 
 ### Task BRH-08: 删除 `POST /cl/{link}/merge-no-auth`
 
@@ -1807,7 +1817,7 @@ PY
 - 文档：`docs/manual/authz.md`、`authz.en.md`、`docs/refactoring/contract.md`、`integration.md`、`trunk-push.md`、`docs/errors.md`、`errors.en.md`
 - 记账：本计划、`plan-status.md`
 
-**Release write set:** `Inherited`
+**Release write set:** `N/A`（`plan release child of REL-BRH-G12`，随唯一发布点 `BRH-33` 一次性 `minor` 发布 `v0.45.0`）
 
 **Files likely touched:** 同上
 
@@ -1822,13 +1832,13 @@ PY
 
 **Estimated scope:** `M`
 
-**Version increment:** `minor`
+**Version increment:** `N/A`（原 `minor` 并入 `REL-BRH-G12` 唯一发布点 `BRH-33` `v0.45.0`）
 
-**Release boundary:** `independent`
+**Release boundary:** `plan release child of REL-BRH-G12`（用户 `2026-11-29T06:21:57Z` 授权 G-12）
 
-**C/D coverage from:** `self`（D-RG、D-ME、D-DK）
+**C/D coverage from:** `BRH-33`（`REL-BRH-G12`）
 
-**Granularity:** `type=removal; axis=匿名合并入口; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=6/8; VER=6/8; landing=3; prod-files=4; scope=M; deps=BRH-15,DEP-BRH-04; writeset=序列化于 BRH-15; release=independent; split-from=N/A; exception=N/A`
+**Granularity:** `type=removal; axis=匿名合并入口; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=6/8; VER=6/8; landing=3; prod-files=4; scope=M; deps=BRH-15,DEP-BRH-04; writeset=序列化于 BRH-15; release=plan release child of REL-BRH-G12; split-from=N/A; exception=N/A`
 
 ### Task BRH-09: merge-queue `add`/`retry` 要求认证身份
 
@@ -1864,7 +1874,7 @@ PY
 
 **Implementation write set:** `src/api/router/merge_queue_router.rs`、`docs/manual/authz.md`、`docs/manual/authz.en.md`、`docs/refactoring/integration.md`、`docs/refactoring/contract.md`、本计划、`plan-status.md`
 
-**Release write set:** `Inherited`
+**Release write set:** `N/A`（`plan release child of REL-BRH-G12`，随唯一发布点 `BRH-33` 一次性 `minor` 发布 `v0.45.0`）
 
 **Files likely touched:** 同上
 
@@ -1877,13 +1887,13 @@ PY
 
 **Estimated scope:** `M`
 
-**Version increment:** `minor`
+**Version increment:** `N/A`（原 `minor` 并入 `REL-BRH-G12` 唯一发布点 `BRH-33` `v0.45.0`）
 
-**Release boundary:** `independent`
+**Release boundary:** `plan release child of REL-BRH-G12`（用户 `2026-11-29T06:21:57Z` 授权 G-12）
 
-**C/D coverage from:** `self`（D-RG、D-ME、D-DK）
+**C/D coverage from:** `BRH-33`（`REL-BRH-G12`）
 
-**Granularity:** `type=implementation; axis=merge-queue 请求者身份; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=4/8; VER=3/8; landing=1; prod-files=1; scope=M; deps=BRH-08; writeset=序列化于 BRH-08; release=independent; split-from=N/A; exception=N/A`
+**Granularity:** `type=implementation; axis=merge-queue 请求者身份; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=4/8; VER=3/8; landing=1; prod-files=1; scope=M; deps=BRH-08; writeset=序列化于 BRH-08; release=plan release child of REL-BRH-G12; split-from=N/A; exception=N/A`
 
 ### Task BRH-12: `POST /repo/clone` 收口为管理员
 
@@ -1918,7 +1928,7 @@ PY
 
 **Implementation write set:** `src/api/router/repo_router.rs`、`docs/manual/authz.md`、`authz.en.md`、`docs/errors.md`、`errors.en.md`、本计划、`plan-status.md`
 
-**Release write set:** `Inherited`
+**Release write set:** `N/A`（`plan release child of REL-BRH-G12`，随唯一发布点 `BRH-33` 一次性 `minor` 发布 `v0.45.0`）
 
 **Files likely touched:** 同上
 
@@ -1931,13 +1941,13 @@ PY
 
 **Estimated scope:** `M`
 
-**Version increment:** `minor`
+**Version increment:** `N/A`（原 `minor` 并入 `REL-BRH-G12` 唯一发布点 `BRH-33` `v0.45.0`）
 
-**Release boundary:** `independent`
+**Release boundary:** `plan release child of REL-BRH-G12`（用户 `2026-11-29T06:21:57Z` 授权 G-12）
 
-**C/D coverage from:** `self`（D-RG、D-ME、D-DK）
+**C/D coverage from:** `BRH-33`（`REL-BRH-G12`）
 
-**Granularity:** `type=implementation; axis=repo/clone 管理鉴权; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=4/8; VER=3/8; landing=1; prod-files=1; scope=M; deps=BRH-09; writeset=序列化于 BRH-09; release=independent; split-from=N/A; exception=N/A`
+**Granularity:** `type=implementation; axis=repo/clone 管理鉴权; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=4/8; VER=3/8; landing=1; prod-files=1; scope=M; deps=BRH-09; writeset=序列化于 BRH-09; release=plan release child of REL-BRH-G12; split-from=N/A; exception=N/A`
 
 ### Task BRH-13: review artifacts 写要求认证身份
 
@@ -1982,7 +1992,7 @@ PY
 
 **Implementation write set:** `src/api/router/artifacts_router.rs`、`docs/manual/authz.md`、`authz.en.md`、`docs/refactoring/libra.md`、本计划、`plan-status.md`
 
-**Release write set:** `Inherited`
+**Release write set:** `N/A`（`plan release child of REL-BRH-G12`，随唯一发布点 `BRH-33` 一次性 `minor` 发布 `v0.45.0`）
 
 **Files likely touched:** 同上
 
@@ -1995,13 +2005,13 @@ PY
 
 **Estimated scope:** `M`
 
-**Version increment:** `minor`
+**Version increment:** `N/A`（原 `minor` 并入 `REL-BRH-G12` 唯一发布点 `BRH-33` `v0.45.0`）
 
-**Release boundary:** `independent`
+**Release boundary:** `plan release child of REL-BRH-G12`（用户 `2026-11-29T06:21:57Z` 授权 G-12）
 
-**C/D coverage from:** `self`（D-RG、D-ME、D-DK）
+**C/D coverage from:** `BRH-33`（`REL-BRH-G12`）
 
-**Granularity:** `type=implementation; axis=review artifacts 写身份; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=8/8; VER=5/8; landing=1; prod-files=1; scope=M; deps=BRH-12; writeset=序列化于 BRH-12; release=independent; split-from=N/A; exception=N/A`
+**Granularity:** `type=implementation; axis=review artifacts 写身份; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=8/8; VER=5/8; landing=1; prod-files=1; scope=M; deps=BRH-12; writeset=序列化于 BRH-12; release=plan release child of REL-BRH-G12; split-from=N/A; exception=N/A`
 
 ### Task BRH-20: review LFS 鉴权身份改用安全的唯一 owner 查询
 
@@ -2045,7 +2055,7 @@ PY
 
 **Implementation write set:** `src/api/router/lfs_router.rs`、`docs/manual/authz.md`、`docs/manual/authz.en.md`、本计划、`plan-status.md`
 
-**Release write set:** `Inherited`
+**Release write set:** `N/A`（`plan release child of REL-BRH-G12`，随唯一发布点 `BRH-33` 一次性 `minor` 发布 `v0.45.0`）
 
 **Files likely touched:** 同上
 
@@ -2055,13 +2065,13 @@ PY
 
 **Estimated scope:** `M`
 
-**Version increment:** `patch`
+**Version increment:** `N/A`（原 `patch` 并入 `REL-BRH-G12` 唯一发布点 `BRH-33` `v0.45.0`）
 
-**Release boundary:** `independent`
+**Release boundary:** `plan release child of REL-BRH-G12`（用户 `2026-11-29T06:21:57Z` 授权 G-12）
 
-**C/D coverage from:** `self`（D-RG、D-ME、D-DK）
+**C/D coverage from:** `BRH-33`（`REL-BRH-G12`）
 
-**Granularity:** `type=implementation; axis=review LFS 身份安全查询; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=7/8; VER=2/8; landing=1; prod-files=1; scope=M; deps=BRH-13; writeset=序列化于 BRH-13; release=independent; split-from=N/A; exception=N/A`
+**Granularity:** `type=implementation; axis=review LFS 身份安全查询; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=7/8; VER=2/8; landing=1; prod-files=1; scope=M; deps=BRH-13; writeset=序列化于 BRH-13; release=plan release child of REL-BRH-G12; split-from=N/A; exception=N/A`
 
 ### Task BRH-23: review LFS batch 签发上传授权
 
@@ -2113,7 +2123,7 @@ PY
 
 **Implementation write set:** `src/api/router/lfs_router.rs`、`src/ceres/lfs/handler.rs`、本计划、`plan-status.md`
 
-**Release write set:** `Inherited`
+**Release write set:** `N/A`（`plan release child of REL-BRH-G12`，随唯一发布点 `BRH-33` 一次性 `minor` 发布 `v0.45.0`）
 
 **Files likely touched:** 同上
 
@@ -2127,13 +2137,13 @@ PY
 
 **Estimated scope:** `M`
 
-**Version increment:** `patch`
+**Version increment:** `N/A`（原 `patch` 并入 `REL-BRH-G12` 唯一发布点 `BRH-33` `v0.45.0`）
 
-**Release boundary:** `independent`
+**Release boundary:** `plan release child of REL-BRH-G12`（用户 `2026-11-29T06:21:57Z` 授权 G-12）
 
-**C/D coverage from:** `self`（D-RG、D-ME、D-DK）
+**C/D coverage from:** `BRH-33`（`REL-BRH-G12`）
 
-**Granularity:** `type=implementation; axis=review 回落上传授权签发; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=8/8; VER=2/8; landing=2; prod-files=2; scope=M; deps=BRH-20; writeset=序列化于 BRH-20; release=independent; split-from=BRH-20; exception=N/A`
+**Granularity:** `type=implementation; axis=review 回落上传授权签发; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=8/8; VER=2/8; landing=2; prod-files=2; scope=M; deps=BRH-20; writeset=序列化于 BRH-20; release=plan release child of REL-BRH-G12; split-from=BRH-20; exception=N/A`
 
 ### Task BRH-25: review 下 mega2 承载的 LFS 传输 PUT 校验上传授权
 
@@ -2206,11 +2216,11 @@ repo 前缀形式的路径会被重写到 `/info/lfs`（`http_server.rs:1060-110
 
 **Version increment:** `N/A`（递增级别见 `REL-BRH-01` 唯一发布点 BRH-34：`minor`）
 
-**Release boundary:** `family child of REL-BRH-01（1/5）`
+**Release boundary:** `family child of REL-BRH-01（1/5）; plan release child of REL-BRH-G12`
 
-**C/D coverage from:** `BRH-34`（继承 `REL-BRH-01` 最终树 C 与 D-RG、D-ME、D-DK；`BRH-34` D 绿灯前不得标 `done/complete`）
+**C/D coverage from:** `BRH-33`（`REL-BRH-G12`，经 `BRH-34` 聚合验证）
 
-**Granularity:** `type=implementation; axis=review 上传授权校验; recovery=推送前按 REL-BRH-01 逆序 revert，推送后前滚; complete=yes; self-contained=yes; AC=8/8; VER=3/8; landing=2; prod-files=2; scope=M; deps=BRH-23; writeset=序列化于 BRH-23; release=REL-BRH-01 family child; split-from=BRH-23; exception=N/A`
+**Granularity:** `type=implementation; axis=review 上传授权校验; recovery=推送前按 REL-BRH-01 逆序 revert，推送后前滚; complete=yes; self-contained=yes; AC=8/8; VER=3/8; landing=2; prod-files=2; scope=M; deps=BRH-23; writeset=序列化于 BRH-23; release=REL-BRH-01/G12 child; split-from=BRH-23; exception=N/A`
 
 ### Task BRH-30: review 回落 LFS PUT 绕过解压缩与统一拒绝非 `identity` `Content-Encoding`（415）
 
@@ -2273,11 +2283,11 @@ repo 前缀形式的路径会被重写到 `/info/lfs`（`http_server.rs:1060-110
 
 **Version increment:** `N/A`（递增级别见 `REL-BRH-01` 唯一发布点 BRH-34：`minor`）
 
-**Release boundary:** `family child of REL-BRH-01（2/5）`
+**Release boundary:** `family child of REL-BRH-01（2/5）; plan release child of REL-BRH-G12`
 
-**C/D coverage from:** `BRH-34`（继承 `REL-BRH-01` 最终树 C 与 D-RG、D-ME、D-DK；`BRH-34` D 绿灯前不得标 `done/complete`）
+**C/D coverage from:** `BRH-33`（`REL-BRH-G12`，经 `BRH-34` 聚合验证）
 
-**Granularity:** `type=implementation; axis=review 回落 PUT 解压缩旁路与 415 拒绝; recovery=推送前按 REL-BRH-01 逆序 revert，推送后前滚; complete=yes; self-contained=yes; AC=4/8; VER=2/8; landing=2; prod-files=2; scope=M; deps=BRH-25; writeset=序列化于 BRH-25; release=REL-BRH-01 family child; split-from=BRH-29; exception=N/A`
+**Granularity:** `type=implementation; axis=review 回落 PUT 解压缩旁路与 415 拒绝; recovery=推送前按 REL-BRH-01 逆序 revert，推送后前滚; complete=yes; self-contained=yes; AC=4/8; VER=2/8; landing=2; prod-files=2; scope=M; deps=BRH-25; writeset=序列化于 BRH-25; release=REL-BRH-01/G12 child; split-from=BRH-29; exception=N/A`
 
 ### Task BRH-32: review 回落 LFS PUT 读体长度边界（400/413，兼容 `libra` 分块上传）
 
@@ -2352,11 +2362,11 @@ repo 前缀形式的路径会被重写到 `/info/lfs`（`http_server.rs:1060-110
 
 **Version increment:** `N/A`（递增级别见 `REL-BRH-01` 唯一发布点 BRH-34：`minor`）
 
-**Release boundary:** `family child of REL-BRH-01（3/5）`
+**Release boundary:** `family child of REL-BRH-01（3/5）; plan release child of REL-BRH-G12`
 
-**C/D coverage from:** `BRH-34`（继承 `REL-BRH-01` 最终树 C 与 D-RG、D-ME、D-DK；`BRH-34` D 绿灯前不得标 `done/complete`）
+**C/D coverage from:** `BRH-33`（`REL-BRH-G12`，经 `BRH-34` 聚合验证）
 
-**Granularity:** `type=implementation; axis=review 回落 PUT 读体长度边界; recovery=推送前按 REL-BRH-01 逆序 revert，推送后前滚; complete=yes; self-contained=yes; AC=8/8; VER=2/8; landing=1; prod-files=1; scope=M; deps=BRH-30; writeset=序列化于 BRH-30; release=REL-BRH-01 family child; split-from=BRH-30; exception=N/A`
+**Granularity:** `type=implementation; axis=review 回落 PUT 读体长度边界; recovery=推送前按 REL-BRH-01 逆序 revert，推送后前滚; complete=yes; self-contained=yes; AC=8/8; VER=2/8; landing=1; prod-files=1; scope=M; deps=BRH-30; writeset=序列化于 BRH-30; release=REL-BRH-01/G12 child; split-from=BRH-30; exception=N/A`
 
 ### Task BRH-29: review 回落 LFS 32 MiB 硬上限（batch 422 + PUT 授权上限复核）
 
@@ -2424,11 +2434,11 @@ repo 前缀形式的路径会被重写到 `/info/lfs`（`http_server.rs:1060-110
 
 **Version increment:** `N/A`（递增级别见 `REL-BRH-01` 唯一发布点 BRH-34：`minor`）
 
-**Release boundary:** `family child of REL-BRH-01（4/5）`
+**Release boundary:** `family child of REL-BRH-01（4/5）; plan release child of REL-BRH-G12`
 
-**C/D coverage from:** `BRH-34`（继承 `REL-BRH-01` 最终树 C 与 D-RG、D-ME、D-DK；`BRH-34` D 绿灯前不得标 `done/complete`）
+**C/D coverage from:** `BRH-33`（`REL-BRH-G12`，经 `BRH-34` 聚合验证）
 
-**Granularity:** `type=implementation; axis=review 回落 32 MiB 硬上限; recovery=推送前按 REL-BRH-01 逆序 revert，推送后前滚; complete=yes; self-contained=yes; AC=7/8; VER=3/8; landing=2; prod-files=2; scope=M; deps=BRH-32; writeset=序列化于 BRH-32; release=REL-BRH-01 family child; split-from=BRH-25; exception=N/A`
+**Granularity:** `type=implementation; axis=review 回落 32 MiB 硬上限; recovery=推送前按 REL-BRH-01 逆序 revert，推送后前滚; complete=yes; self-contained=yes; AC=7/8; VER=3/8; landing=2; prod-files=2; scope=M; deps=BRH-32; writeset=序列化于 BRH-32; release=REL-BRH-01/G12 child; split-from=BRH-25; exception=N/A`
 
 ### Task BRH-31: review 回落 LFS PUT 定长预分配与预检优化
 
@@ -2487,19 +2497,19 @@ repo 前缀形式的路径会被重写到 `/info/lfs`（`http_server.rs:1060-110
 
 **Version increment:** `N/A`（递增级别见 `REL-BRH-01` 唯一发布点 BRH-34：`minor`）
 
-**Release boundary:** `family child of REL-BRH-01（5/5）`
+**Release boundary:** `family child of REL-BRH-01（5/5）; plan release child of REL-BRH-G12`
 
-**C/D coverage from:** `BRH-34`（继承 `REL-BRH-01` 最终树 C 与 D-RG、D-ME、D-DK；`BRH-34` D 绿灯前不得标 `done/complete`）
+**C/D coverage from:** `BRH-33`（`REL-BRH-G12`，经 `BRH-34` 聚合验证）
 
-**Granularity:** `type=implementation; axis=review 回落 PUT 定长预分配与预检; recovery=推送前按 REL-BRH-01 逆序 revert，推送后前滚; complete=yes; self-contained=yes; AC=4/8; VER=2/8; landing=1; prod-files=1; scope=S; deps=BRH-29; writeset=序列化于 BRH-29; release=REL-BRH-01 family child; split-from=BRH-30; exception=N/A`
+**Granularity:** `type=implementation; axis=review 回落 PUT 定长预分配与预检; recovery=推送前按 REL-BRH-01 逆序 revert，推送后前滚; complete=yes; self-contained=yes; AC=4/8; VER=2/8; landing=1; prod-files=1; scope=S; deps=BRH-29; writeset=序列化于 BRH-29; release=REL-BRH-01/G12 child; split-from=BRH-30; exception=N/A`
 
-### Task BRH-34: `REL-BRH-01` 家族发布点（review 回落 LFS PUT 鉴权与 32 MiB 有界读体）
+### Task BRH-34: `REL-BRH-01` 家族聚合验证检查点（review 回落 LFS PUT 鉴权与 32 MiB 有界读体）
 
-**Task type:** `release`（G-08 不可分割家族唯一发布点）
+**Task type:** `release`（`REL-BRH-01` 聚合验证检查点；随 `REL-BRH-G12` 唯一最终发布点 `BRH-33` 一并发布）
 
 **Lifecycle / Acceptance:** `pending` / 空
 
-**Description:** 作为 G-08 家族 `REL-BRH-01`（成员 `BRH-25 → BRH-30 → BRH-32 → BRH-29 → BRH-31`）的唯一发布点，不引入任何新产品代码行为，只在全部 5 张子卡均已通过各自 A/B 门、fmt/clippy、ER-05 `PASS` 并完成连续本地提交后，于最终合并树上独占执行单次 `minor` 版本递增、完整 ER-04 C 组门（三门 + 双 build + 双 LFS smoke + 双形态 OpenAPI）、精确提交、分支推送、两仓同名标注 tag、人工 GitHub Release 与 D 组跟踪。由此确保首个包含 LFS PUT 变更的对外发布镜像（BRH-34）及之后全部发布同时具备 401 上传授权、415 解压缩旁路、400/413 有界读取（兼容 `libra` 分块）、32 MiB 服务端硬上限与 `Vec::with_capacity` 零重分配，彻底消除 `REL-BRH-01` 家族内无服务端上限或大额预分配的中间发布窗口（早于 `REL-BRH-01` 的独立发布 BRH-02..BRH-23 不修改 LFS PUT 路径，沿用既有 `v0.44.0` 基线）。唯一行为轴：`REL-BRH-01` 家族发布点。
+**Description:** 作为内嵌于 `REL-BRH-G12`（用户 `2026-11-29T06:21:57Z` 授权 G-12）中的 G-08 家族 `REL-BRH-01`（成员 `BRH-25 → BRH-30 → BRH-32 → BRH-29 → BRH-31`）聚合验证检查点，不引入任何新产品代码行为，在全部 5 张子卡均通过各自 A/B 门、fmt/clippy、ER-05 `PASS` 并完成连续本地提交后，于合并树上完成全部 7 项聚合 A/B 判据、5 项 VER、双 LFS smoke、双形态运行时 OpenAPI 与仓外人工 release note 审阅稿校验，并在 ER-05 `PASS` 后作精确签名 + DCO 本地提交（不中间 bump/推送/打 tag）；随后继续在 `REL-BRH-G12` 不推送窗口内推进 `BRH-21 → BRH-10 → BRH-33`，由唯一最终发布点 **`BRH-33`** 独占执行单次 `minor` bump（`v0.45.0`）、完整 C、推送、双仓 tag、Docker D 与人工 Release。由此确保对外发布镜像 `v0.45.0` 及之后全部发布同时具备全部 5 项 LFS PUT 防护与 32 MiB 内存上界。唯一行为轴：`REL-BRH-01` 家族聚合验证检查点。
 
 **Out of scope:** 新增产品代码或测试逻辑（全部行为已由 5 张子卡完成）。
 
@@ -2528,36 +2538,33 @@ repo 前缀形式的路径会被重写到 `/info/lfs`（`http_server.rs:1060-110
 - [ ] `PAGER=cat LIBRA_PAGER=cat libra log -n 5 --oneline </dev/null`（确认 `BRH-25 → BRH-30 → BRH-32 → BRH-29 → BRH-31` 五张子卡连续提交，窗口期内无插入其它发布切片）
 - [ ] 人工核验仓外 `<release-notes-file>` 非空且包含模板 ER-04 C⑧ 要求的全部必需段落（Highlights、用户可见变更、含 401/415/400/413 与 32 MiB 上限及 ADR-BRH-08 降级指引的兼容说明、验证结果段含 A/B 实测与 C③–④ 占位符、已知限制，无自动生成内容）
 
-> ER-04 全局门与 C/D 阶段证据（不计入本卡 A/B `Acceptance criteria` / `Verification` 条目，均在 A/B 通过 → `locally-accepted` → ER-05 `PASS` 之后按序执行）：
-> - **C①–④（本地发布门）：** 版本面 parity 预检（C①）→ `Cargo.toml` 单次 `minor` 递增并由工具链刷新 `Cargo.lock`（C②）→ 在 bump 后最终树上执行三门（fmt、clippy、`cargo test --all`）、双 build（`cargo build`、`cargo build --tests`）以及 review 与 storage-only 双 LFS smoke 和双形态运行时 OpenAPI 取证（C③–④ + ER-04 表面门）→ 在本计划与 `plan-status.md` 写入「已通过 C①–④ 本地检查、待提交与发布」（`BRH-34` 与 5 张子卡 `Acceptance` 均维持 `locally-accepted`，不提前宣称 C 完成或 `remote-pending`）。
-> - **C⑤–⑧（提交与发布）：** 精确本地提交（C⑤）→ 推送前执行 `PAGER=cat LIBRA_PAGER=cat libra log -n 6 --oneline </dev/null` 复核第 6 笔 `BRH-34` 提交无插入切片 → 推送 `main`（C⑥）→ 两仓创建并推送同名标注 tag（C⑦）→ 将 C③–④ 实测结果仅按事实回填至经 ER-05 审阅的仓外 `<release-notes-file>` 验证结果段占位符（不改其余段落、无须重审）后执行 `gh release create`（C⑧）。
-> - **发布后 C/D 落账（ADR-BRH-08）：** C⑤ 后 `-n 6` 输出、C⑥–⑧ 分支推送/两仓 tag/GitHub Release 证据、完整 C 覆盖与 `remote-pending` 过渡记录，以及 D-RG/D-ME/D-DK 全绿后的 `done/complete`（覆盖 `BRH-34` 及全部 5 张子卡），均由紧随其后的 `BRH-21` 在其提交中一并登记。
+> ER-04 全局门与 G-12 发布边界说明（不计入本卡 A/B `Acceptance criteria` / `Verification` 条目）：本卡在 `REL-BRH-G12` 不推送窗口内执行 review 与 storage-only 双 LFS smoke 及双形态运行时 OpenAPI 取证，完成 A/B 与 ER-05 `PASS` 后作精确签名 + DCO 本地提交并维持 `locally-accepted`；实际版本 bump（`0.44.3 → 0.45.0`）、完整 C①–⑧ 发布动作与双仓 tag/Docker D/人工 Release 由唯一最终发布点 **`BRH-33`** 统一承接，终态 D 落账与 `done/complete` 归位由 **`BRH-16`** 统一登记（ADR-BRH-08）。
 
 **Dependencies:** BRH-31
 
-**Deliverables:** `Cargo.toml` / `Cargo.lock`（`minor` 版本发布）；两仓同名标注 tag 与人工编写的 GitHub Release；本计划 `REL-BRH-01` 聚合验收与 C 覆盖记录；`plan-status.md` 同步行。
+**Deliverables:** 本计划 `REL-BRH-01` 聚合验收记录；仓外人工 release note 审阅稿（交 `BRH-33` 增补 M3/C③–④ 结果后用于 C⑧）；`plan-status.md` 同步行。
 
 **Implementation write set:** 本计划、`plan-status.md`
 
-**Release write set:** `Inherited`（`Cargo.toml` 版本行 + `Cargo.lock`）
+**Release write set:** `N/A`（`plan release child of REL-BRH-G12`，随唯一发布点 `BRH-33` 一次性 `minor` 发布 `v0.45.0`）
 
 **Files likely touched:** 同上
 
-**Docs and compatibility impact:** 汇总 `REL-BRH-01` 五张子卡的全部破坏性变更（401 上传授权、415 非 `identity` `Content-Encoding` 拒绝、400/413 读体长度边界且保持 `libra` 分块兼容、batch 422 与 PUT 32 MiB 硬上限）写入本版人工 GitHub Release note 与 ADR-BRH-08 降级指引；各产品与错误文档已由对应子卡同步。
+**Docs and compatibility impact:** 汇总 `REL-BRH-01` 五张子卡的全部破坏性变更（401 上传授权、415 非 `identity` `Content-Encoding` 拒绝、400/413 读体长度边界且保持 `libra` 分块兼容、batch 422 与 PUT 32 MiB 硬上限）写入 `v0.45.0` 人工 GitHub Release note 审阅稿与 ADR-BRH-08 降级指引；各产品与错误文档已由对应子卡同步。
 
-**Rollback mode:** `immutable-release`（推送前可按 `REL-BRH-01` 逆序撤回全部本地提交；推送后前滚新版本，降级指引见 ADR-BRH-08）
+**Rollback mode:** `immutable-release`（推送前可按 `REL-BRH-G12`/`REL-BRH-01` 逆序撤回本地提交；推送后前滚新版本，降级指引见 ADR-BRH-08）
 
-**Performance budget:** 本发布点合并全部 5 张子卡后，首个对外发布的 LFS PUT 变更镜像即同时具备 401 授权、415 解压缩旁路、400/413 有界读取、32 MiB 服务端硬上限与 `Vec::with_capacity(grant.size)` 零重分配：HTTP/1.1 读缓冲 `≤ 2 MiB`、`h2c` 读缓冲 `≤ 1 MiB`（统一 `≤ 2 MiB`），实际单块运行峰值 `≤ 66 MiB/req`，保守最坏多块上界 `≤ 130 MiB/req`（`REL-BRH-01` 家族内无无服务端上限或大额预分配中间发布态；早于本家族的 BRH-02..BRH-23 不修改 LFS PUT，沿用既有 `v0.44.0` 基线）。
+**Performance budget:** 本检查点合并全部 5 张子卡并随 `BRH-33`（`v0.45.0`）统一对外发布后，首个包含 LFS PUT 变更的镜像即同时具备 401 授权、415 解压缩旁路、400/413 有界读取、32 MiB 服务端硬上限与 `Vec::with_capacity(grant.size)` 零重分配：HTTP/1.1 读缓冲 `≤ 2 MiB`、`h2c` 读缓冲 `≤ 1 MiB`（统一 `≤ 2 MiB`），实际单块运行峰值 `≤ 66 MiB/req`，保守最坏多块上界 `≤ 130 MiB/req`。
 
 **Estimated scope:** `S`
 
-**Version increment:** `minor`
+**Version increment:** `N/A`（原 `minor` 并入 `REL-BRH-G12` 唯一发布点 `BRH-33` `v0.45.0`）
 
-**Release boundary:** `family release point of REL-BRH-01`
+**Release boundary:** `family checkpoint of REL-BRH-01; plan release child of REL-BRH-G12`
 
-**C/D coverage from:** `self`（D-RG、D-ME、D-DK；结果由 BRH-21 登记，同时为 BRH-25/30/32/29/31 提供继承覆盖）
+**C/D coverage from:** `BRH-33`（`REL-BRH-G12`）
 
-**Granularity:** `type=release; axis=REL-BRH-01 家族发布点; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=7/12; VER=5/12; landing=0; prod-files=0; scope=S; deps=BRH-31; writeset=序列化于 BRH-31; release=REL-BRH-01 family point; split-from=N/A; exception=N/A`
+**Granularity:** `type=release; axis=REL-BRH-01 家族聚合验证检查点; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=7/12; VER=5/12; landing=0; prod-files=0; scope=S; deps=BRH-31; writeset=序列化于 BRH-31; release=REL-BRH-01 checkpoint / G12 child; split-from=N/A; exception=N/A`
 
 ### Task BRH-21: review 下启用 MST/2 必须配置 `auth_token`
 
@@ -2565,7 +2572,7 @@ repo 前缀形式的路径会被重写到 `/info/lfs`（`http_server.rs:1060-110
 
 **Lifecycle / Acceptance:** `pending` / 空
 
-**Description:** 按 ADR-BRH-08，本卡提交中同时登记前驱发布点 BRH-34（`REL-BRH-01` 唯一发布点）的发布后 C/D 证据——包括 C⑤ 后 `libra log -n 6 --oneline` 复核输出、C⑥–⑧ 分支推送/两仓同名标注 tag/人工 GitHub Release 证据、完整 C 覆盖与 `remote-pending` 过渡记录及 D-RG/D-ME/D-DK 全绿结果，并将 BRH-34 及全部 5 张子卡（BRH-25、BRH-30、BRH-32、BRH-29、BRH-31）一并置为 `done`/`complete`（属 ADR-BRH-08 全局前驱证据落账，不引入额外行为轴）。
+**Description:** （注：经 `2026-11-29T06:21:57Z` G-12 授权后，`BRH-34` 仅作 `REL-BRH-01` 本地聚合检查点，最终发布与 D 落账统一归属 `BRH-33` → `BRH-16`，本卡专注 review MST/2 配置校验并在 `REL-BRH-G12` 窗口内本地提交。）
 
 本卡产品代码改四处：
 - **`src/config/validate.rs`**：将 `validate_mst2_config`（`:277-308`）签名改为 `fn validate_mst2_config(config: &Mst2Config, push_policy: &PushPolicy) -> Result<(), MegaError>`（`PushPolicy` 定义于 `src/config/model.rs:634-643`，仅 derive `Clone` 未 derive `Copy`，按共享引用传参避免 E0507），在 `Config::validate(&self)`（`validate.rs:122,132`）中以 `validate_mst2_config(&self.mst2, &self.monorepo.push_policy)` 调用；新增校验放在 `projection_observation_enabled` 检查（`:278-282`）与 `!config.enabled` 早退（`:283-285`）之后、既有空白 token 校验（`:297-306`）旁，当 `*push_policy == PushPolicy::Review` 且 `config.enabled` 而 `config.auth_token.is_none()` 时返回 `MegaError::Other`，错误信息包含 `mst2.auth_token`。
@@ -2609,7 +2616,7 @@ storage-only 的无 token 实验模式保持不变。唯一行为轴：review �
 
 **Implementation write set:** `src/config/validate.rs`、`src/config/model.rs`、`src/config/reload.rs`（仅 `#[cfg(test)]` 夹具，不计入生产文件）、`docs/architecture.md`、`docs/architecture.zh.md`、`docs/errors.md`、`docs/errors.en.md`、本计划、`plan-status.md`
 
-**Release write set:** `Inherited`
+**Release write set:** `N/A`（`plan release child of REL-BRH-G12`，随唯一发布点 `BRH-33` 一次性 `minor` 发布 `v0.45.0`）
 
 **Files likely touched:** 同上
 
@@ -2622,13 +2629,13 @@ storage-only 的无 token 实验模式保持不变。唯一行为轴：review �
 
 **Estimated scope:** `M`
 
-**Version increment:** `minor`
+**Version increment:** `N/A`（原 `minor` 并入 `REL-BRH-G12` 唯一发布点 `BRH-33` `v0.45.0`）
 
-**Release boundary:** `independent`
+**Release boundary:** `plan release child of REL-BRH-G12`（用户 `2026-11-29T06:21:57Z` 授权 G-12）
 
-**C/D coverage from:** `self`（D-RG、D-ME、D-DK）
+**C/D coverage from:** `BRH-33`（`REL-BRH-G12`）
 
-**Granularity:** `type=implementation; axis=review MST/2 token 必填; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=5/8; VER=4/8; landing=1; prod-files=2; scope=M; deps=BRH-34; writeset=序列化于 BRH-34; release=independent; split-from=N/A; exception=N/A`
+**Granularity:** `type=implementation; axis=review MST/2 token 必填; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=5/8; VER=4/8; landing=1; prod-files=2; scope=M; deps=BRH-34; writeset=序列化于 BRH-34; release=plan release child of REL-BRH-G12; split-from=N/A; exception=N/A`
 
 ### Task BRH-10: OpenAPI 路由缺席、写操作分类清单与 storage-only 快照守卫
 
@@ -2680,7 +2687,7 @@ storage-only 的无 token 实验模式保持不变。唯一行为轴：review �
 
 **Implementation write set:** `src/server/http_server.rs`、`docs/refactoring/integration.md`、本计划、`plan-status.md`
 
-**Release write set:** `Inherited`
+**Release write set:** `N/A`（`plan release child of REL-BRH-G12`，随唯一发布点 `BRH-33` 一次性 `minor` 发布 `v0.45.0`）
 
 **Files likely touched:** 同上
 
@@ -2690,13 +2697,13 @@ storage-only 的无 token 实验模式保持不变。唯一行为轴：review �
 
 **Estimated scope:** `S`
 
-**Version increment:** `patch`
+**Version increment:** `N/A`（原 `patch` 并入 `REL-BRH-G12` 唯一发布点 `BRH-33` `v0.45.0`）
 
-**Release boundary:** `independent`
+**Release boundary:** `plan release child of REL-BRH-G12`（用户 `2026-11-29T06:21:57Z` 授权 G-12）
 
-**C/D coverage from:** `self`（D-RG、D-ME、D-DK；结果由 BRH-33 登记）
+**C/D coverage from:** `BRH-33`（`REL-BRH-G12`）
 
-**Granularity:** `type=implementation; axis=OpenAPI 缺席分类与 trunk 快照守卫; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=5/8; VER=6/8; landing=1; prod-files=1; scope=S; deps=BRH-21; writeset=序列化于 BRH-21; release=independent; split-from=N/A; exception=N/A`
+**Granularity:** `type=implementation; axis=OpenAPI 缺席分类与 trunk 快照守卫; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=5/8; VER=6/8; landing=1; prod-files=1; scope=S; deps=BRH-21; writeset=序列化于 BRH-21; release=plan release child of REL-BRH-G12; split-from=N/A; exception=N/A`
 
 ### Task BRH-33: MST/2 与 `fastcdc` media 写入口逐端点匿名 401 回归守卫
 
@@ -2744,23 +2751,23 @@ storage-only 的无 token 实验模式保持不变。唯一行为轴：review �
 
 **Implementation write set:** `src/server/http_server.rs`（仅 `#[cfg(test)]` 守卫用例，不计入生产文件）、`docs/refactoring/integration.md`、本计划、`plan-status.md`
 
-**Release write set:** `Inherited`
+**Release write set:** `Inherited`（`REL-BRH-G12` 整份计划唯一最终发布点：`Cargo.toml` 单次 `minor` 递增 `0.44.3 → 0.45.0` + `Cargo.lock`）
 
 **Files likely touched:** 同上
 
-**Docs and compatibility impact:** 在 `integration.md` 登记 MST/2 与 `fastcdc` media 逐端点匿名 401 回归守卫。无用户可见变化。
+**Docs and compatibility impact:** 在 `integration.md` 登记 MST/2 与 `fastcdc` media 逐端点匿名 401 回归守卫；本卡作为 `REL-BRH-G12` 唯一最终发布点，同时承接整份计划 `v0.45.0` 的完整 C①–⑧ 发布、人工 GitHub Release note 与双仓同名标注 tag。
 
 **Rollback mode:** `immutable-release`（降级指引见 ADR-BRH-08）
 
 **Estimated scope:** `S`
 
-**Version increment:** `patch`
+**Version increment:** `minor`（`0.44.3 → 0.45.0`，`REL-BRH-G12` 整份计划唯一发布点）
 
-**Release boundary:** `independent`
+**Release boundary:** `plan release point of REL-BRH-G12`
 
-**C/D coverage from:** `self`（D-RG、D-ME、D-DK；结果由 BRH-16 登记）
+**C/D coverage from:** `self`（D-RG、D-ME、D-DK；覆盖本卡及 `REL-BRH-G12` 全部前驱成员 `BRH-02..BRH-10` 与 `BRH-01`/`BRH-28` D-RG，结果由 BRH-16 登记）
 
-**Granularity:** `type=implementation; axis=MST/2 与 fastcdc media 匿名 401 守卫; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=8/8; VER=2/8; landing=0; prod-files=0; scope=S; deps=BRH-10; writeset=序列化于 BRH-10; release=independent; split-from=BRH-10; exception=N/A`
+**Granularity:** `type=implementation; axis=MST/2 与 fastcdc media 匿名 401 守卫（兼 REL-BRH-G12 唯一最终发布点）; recovery=推送前 revert，推送后前滚; complete=yes; self-contained=yes; AC=8/8; VER=2/8; landing=0; prod-files=0; scope=S; deps=BRH-10; writeset=序列化于 BRH-10; release=plan release point of REL-BRH-G12; split-from=BRH-10; exception=N/A`
 
 ### Task BRH-16: 终态仅证据收口
 
@@ -2877,20 +2884,20 @@ storage-only 的无 token 实验模式保持不变。唯一行为轴：review �
 | BRH-32 | GAP-14 | `src/api/router` | protocol、errors | `'api::router::lfs_router::'`（完整装配 `app()` HTTP/1.1 + `h2c` 400/413 与 `libra` 分块兼容）、`--test integration_git_lfs`（ER-04 另附双 smoke） |
 | BRH-29 | GAP-14 | `src/ceres/lfs`、`src/api/router` | protocol、errors | `'api::router::lfs_router::'`、`'ceres::lfs::handler::'`、`--test integration_git_lfs`（ER-04 另附双 smoke） |
 | BRH-31 | GAP-14 | `src/api/router` | N/A | `'api::router::lfs_router::'`（`size_hint` 预检、停止 poll 与零重分配）、`--test integration_git_lfs`（ER-04 另附双 smoke） |
-| BRH-34 | GAP-14 | 发布点（`Cargo.toml`/`Cargo.lock`） | release note | `REL-BRH-01` 最终树聚合验证（`'api::router::lfs_router::'`、`'ceres::lfs::handler::'`、`integration_git_lfs`、ER-04 双 smoke 与双 OpenAPI） |
+| BRH-34 | GAP-14 | 聚合验证检查点（本计划） | release note 审阅稿 | `REL-BRH-01` 最终树聚合验证（`'api::router::lfs_router::'`、`'ceres::lfs::handler::'`、`integration_git_lfs`、ER-04 双 smoke 与双 OpenAPI） |
 | BRH-21 | GAP-15 | `src/config` | architecture.md / architecture.zh.md、errors、model 注释 | `'config::'` |
 | BRH-10 | GAP-16 | `src/server` | integration | `'server::'`（默认与 `--features fastcdc` OpenAPI 分类与快照） |
-| BRH-33 | GAP-16 | `src/server`（test-only） | integration | `'server::'`（3 个 MST/2 + 5 个 `fastcdc` media 匿名 401） |
+| BRH-33 | GAP-16 | `src/server`（test-only）与 `REL-BRH-G12` 发布点（`Cargo.toml`/`Cargo.lock`） | integration + `v0.45.0` release note | `'server::'`（3 个 MST/2 + 5 个 `fastcdc` media 匿名 401）+ 最终完整 C |
 | BRH-16 | 终态 | 计划 | plan-long | 守卫 |
 
 ## 里程碑验收与回滚
 
 | 里程碑 | 完成条件 | 发布/证据 | 回滚或前滚 |
 |---|---|---|---|
-| M0 | BRH-01 与 BRH-28 完成，最终结论为 go | 审计与基线 | N/A |
-| M1 | BRH-02、BRH-03、BRH-04、BRH-17、BRH-11 | 3 个 minor、2 个 patch | 前滚；BRH-11 forward-only |
-| M2 | BRH-18、BRH-22、BRH-05、BRH-19、BRH-06、BRH-14、BRH-07、BRH-24、BRH-26、BRH-15、BRH-08、BRH-09、BRH-12、BRH-13、BRH-20、BRH-23、`REL-BRH-01`（BRH-25、BRH-30、BRH-32、BRH-29、BRH-31 → BRH-34）、BRH-21 | 4 个 patch、13 个 minor（BRH-19 为 no-release；BRH-25/30/32/29/31 为 REL-BRH-01 子卡随 BRH-34 一并发布） | 前滚 |
-| M3 | BRH-10、BRH-33、BRH-16 | 2 个 patch + 终态 | 前滚 |
+| M0 | BRH-01 与 BRH-28 完成，最终结论为 go | 审计与基线（`f8ab9ba`、`3c3df5f` 已推 `main`，D-RG 由 `BRH-33` 终态覆盖） | N/A |
+| M1 | BRH-02、BRH-03、BRH-04、BRH-17、BRH-11 | `REL-BRH-G12` 成员本地签名提交（原 3 minor + 2 patch，并入 `BRH-33` `v0.45.0`） | 推送前逆序 `revert`；推送后前滚；BRH-11 forward-only |
+| M2 | BRH-18、BRH-22、BRH-05、BRH-19、BRH-06、BRH-14、BRH-07、BRH-24、BRH-26、BRH-15、BRH-08、BRH-09、BRH-12、BRH-13、BRH-20、BRH-23、`REL-BRH-01`（BRH-25、BRH-30、BRH-32、BRH-29、BRH-31 → BRH-34 检查点）、BRH-21 | `REL-BRH-G12` 成员本地签名提交（含 `BRH-19` 复盘与 `BRH-34` 聚合验证检查点，并入 `BRH-33` `v0.45.0`） | 推送前逆序 `revert`；推送后前滚 |
+| M3 | BRH-10、BRH-33、BRH-16 | `BRH-10` 本地提交；**`BRH-33` 作为 `REL-BRH-G12` 唯一最终发布点执行单次 `minor` 发布 `v0.45.0`**（完整 C + 双仓 tag + Docker D + 人工 Release）；`BRH-16` 终态仅证据收口 | 推送前逆序 `revert`；推送后前滚 |
 
 ### 故障恢复矩阵
 
@@ -3047,8 +3054,9 @@ R3（Claude）：
 ## 实施证据汇总
 
 - **基线合并（2026-11-29T02:43Z）：** `main` 合并 `origin/main`（`9eaa193`，`v0.44.3`）于 `3911bd36f4eeadfb908079b6d720adefcc63edc2`（修复 `src/api/router/oci_router.rs:208` `catalog` 跨提交 `registry_ping_allowed` 签名冲突；PGP + DCO；`cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo build -p mega2`、`cargo build --tests` 零错误零警告）。
-- **BRH-01（2026-11-29T04:55Z）：** `in-progress`/`remote-pending`（提交 `f8ab9bafdc5b93313cac46cc7d8442f75a656205`，PGP + DCO，已推 `origin/main`；远端 D-RG `46226666292` `pending`、D-ME `46226666316` `in_progress`，最终 D-RG 由 `BRH-02` 补记）；调用方 allowlist 零越界、外部 Cargo 依赖零命中、双形态纯内存 OpenAPI 基线已采录；ER-05 R3 `VERDICT: PASS`；全量三门 `cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo build -p mega2`、`cargo build --tests`、隔离栈 `mega2-brh-it` 全量 `3,290/3,290`（含 `git-lfs/3.8.0` 7/7 与 `libpq/psql` 1/1）及 doctest 全绿；`DEP-BRH-01/03/04/05` 已获用户于 `2026-11-29T02:32Z` 批准豁免，`docs/plan/README.md` 补登延后至 `DEFER-BRH-12`。
-- **BRH-28（2026-11-29T05:04Z）：** `in-progress`/`locally-accepted`（纯文档审计卡 `no-release`，代码树相对 `f8ab9ba` 零源码改动）；webhook/storage/entity 源码锚点已刷新，`DEP-BRH-01` 按用户 `2026-11-29T02:32Z` 授权登记豁免，最终 M0 结论 **`go`**，正式放行 Phase 1（`BRH-02`）；ER-05 独立只读审阅 `VERDICT: PASS`（0 P0 / 0 P1），`cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo build -p mega2`、`cargo build --tests` 通过（源码树与 `f8ab9ba` 完整 3,290/3,290 + doctest 门禁一致），待 C⑤–⑥ 推送与远端 D-RG 绿灯。
+- **BRH-01（2026-11-29T08:00Z）：** `in-progress`/`remote-pending`（提交 `f8ab9bafdc5b93313cac46cc7d8442f75a656205`，PGP + DCO，已推 `origin/main`；D-ME `46226666316` 已于 `05:08:19Z` `completed/success`，D-RG `46226666292` 仍 `pending`，由 `BRH-33` `REL-BRH-G12` 终态覆盖）；调用方 allowlist 零越界、外部 Cargo 依赖零命中、双形态纯内存 OpenAPI 基线已采录；ER-05 R3 `VERDICT: PASS`；全量三门 `3,290/3,290` + doctest 全绿；`DEP-BRH-01/03/04/05` 豁免、`docs/plan/README.md` 延后至 `DEFER-BRH-12`。
+- **BRH-28（2026-11-29T08:00Z）：** `in-progress`/`remote-pending`（提交 `3c3df5f6b296ca851d6655ec255e6f26a6bb7716`，PGP + DCO，已推 `origin/main`；D-RG `46227552195` `pending`，由 `BRH-33` `REL-BRH-G12` 终态覆盖）；ER-05 `VERDICT: PASS`（0 P0 / 0 P1）；`DEP-BRH-01` 按用户 `2026-11-29T02:32Z` 授权豁免，最终 M0 结论 **`go`** 放行 Phase 1（`BRH-02`）。
+- **BRH-02（2026-11-29T08:15Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，用户 `2026-11-29T06:21:57Z` 批准整份计划打包发布至唯一发布点 `BRH-33` `v0.45.0`）；删除 `bot_router.rs`、`/api/v1/bots*`、`BOT_TAG`、`BotIdentity` 及 `guard_principal` `bot` 分支，同步更新 8 份文档与 `plan-status.md` `DEFER-UN-01`；`fmt`/`clippy` 0 警告，`api::` 380/380（含 `bots_routes_are_404`）、`contract::policy::guard::` 43/43（含真实 `WebsiteSessionStore` Feishu 投影用例 `bot_bearer_with_session_resolves_user`）、零命中守卫 `OK: zero hits`；双形态运行时 OpenAPI：`review` 101 路由（SHA-256 `11eb433415d42636731e57b62557be7f1384f244ccc4d99d7cb558bfe02fe7a9`，仅删 8 条 `/api/v1/bots*`），`storage-only` 37 路由（diff 为空）；ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1），本地精确签名 + DCO 提交。
 
 ### 基线
 

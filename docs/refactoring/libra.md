@@ -34,14 +34,14 @@ mega2 的责任是中央接收、身分与授权、持久化、关系索引、�
 | CL／队列 | 已实现 | [`mega_cl.rs:10`](../../src/callisto/mega_cl.rs)、目前的 [`push_queue_service.rs`](../../src/jupiter/service/push_queue_service.rs)；既有队列本身不能证明本提案所需的跨进程根树串行化保证 |
 | 按任务隔离 CL | 未实现 | [`monorepo.rs:1250`](../../src/ceres/pack/monorepo.rs) 的 `fetch_or_new_cl_link` 仍以 path＋username 查找 open CL |
 | CL 至 landing 的完整追溯 | 部分完成 | [`mono_api_service/merge.rs`](../../src/ceres/api_service/mono_api_service/merge.rs) 的 `merge_cl` 合成更新；`mega_cl` 无直接的 `merge_commit_id` 字段，尚缺本文要求的完整关系契约 |
-| Bot 与授权 | 部分完成 | [`bot_router.rs:80`](../../src/api/router/bot_router.rs) 有 token 管理，`src/api/oauth/mod.rs` 有 `BotIdentity`；[`mega.cedarschema:1`](../../src/contract/policy/mega.cedarschema) 的 action principal 仍为 User。`src/contract/policy/enforcement.rs:71` 的 off／shadow 均放行，`config/config.toml:343` 的现行默认为 off；授权运行前置与完整 Agent 委托模型均需补齐 |
+| Bot 与授权 | 已删除入口（BRH-02） | 内置 bot 公开入口（`/api/v1/bots*`）与 `BotIdentity`/守卫分支已随 `BRH-02` 删除，数据表由 `BRH-11` 删除；[`mega.cedarschema:1`](../../src/contract/policy/mega.cedarschema) 的 action principal 为 User。`src/contract/policy/enforcement.rs:71` 的 off／shadow 均放行，`config/config.toml:343` 的现行默认为 off；后续若需服务主体须从零立项 |
 | Libra 捕获／模型 | 已实现 | [Agent 命令](../../../libra/docs/commands/agent.md)、[对象模型](../../../libra/docs/ai/object-model.md)：session、checkpoint、coverage、脱敏与 snapshot/event/projection 分层；外部捕获和 Libra 原生工作流的结构化程度不同 |
 | 多来源中央汇聚 | 未实现 | [`Libra agent/push.rs:1`](../../../libra/src/command/agent/push.rs) 使用固定 `refs/libra/traces`，有 force-with-lease；不是多人中央事件摄取契约 |
 | 大型工作区／依赖自动推导 | 部分完成 | Libra [sparse-view](../../../libra/docs/commands/sparse-view.md) 只过滤显示；[deps](../../../libra/docs/commands/deps.md) 为声明式边，不能当成完整 sandbox、按需 materialization 或自动依赖分析 |
 
 校正既有分析时需注意：
 
-1. mega2 已有 AI artifacts 与 bot 基础，不能将其写成全部从零构建。
+1. mega2 已有 AI artifacts 基础，不能将其写成全部从零构建（原内置 bot 公开入口与鉴权已随 `BRH-02` 删除，数据表由 `BRH-11` 删除）。
 2. `update_branch` 的空 diff 分支已将 `(from,to)` 一并移到 target head（`mono_api_service.rs:3353`）；不得沿用旧 [delta.md](../gap/delta.md) 的 no-op 回退推论作为尚未修复的现状。
 3. 根写入的 FIFO、锁、CAS 与 storage-only trunk 行为在 `trunk-push.md` 是需求，不是已交付能力。本文不以其已实现为前提。
 4. 两边 `Cargo.lock` 的 `git-internal` 分别是 `0.8.7`／`0.8.6`；不同版本不直接证明不兼容，仍需 wire fixtures 验证。
@@ -132,7 +132,7 @@ mega2 的责任是中央接收、身分与授权、持久化、关系索引、�
 
 ### REQ-LB-04 — 委托身分与证据授权（P0）
 
-- 在既有 BotIdentity／token 基础上创建 service principal 与 delegator 关系，Cedar schema／entity builder／HTTP／Git 解析与审计同步更新，不是只添加 `Bot` 名称。
+- （注：原内置 `BotIdentity`/bot token 公开入口与鉴权已随 `BRH-02` 删除，数据表由 `BRH-11` 删除）若未来引入 service principal 与 delegator 关系，须从零设计并同步更新 Cedar schema／entity builder／HTTP／Git 解析与审计，不是只添加 `Bot` 名称。
 - **启用前置**：添加 evidence 服务默认关闭；启用时必须同时满足 `cedar.enforcement=enforce`、证据端点完整 action／resource 登记、身分与 policy store 可用、v1 旁路已隔离。启动及 reload 均校验；off／shadow 与启用 evidence 互斥，拒绝不安全组合，不能先接收再期待 gate 挡住。gate 的 off／observe／required 与 Cedar enforcement 是两组不同设置。
 - evidence 的 negotiate、upload、finalize、查找、approval 与 landing gate 必须有专用 fail-closed 授权路径；不能落入现有 `UnprotectedRequest` 放行分支。未知 action、entity store 缺失、resolver 失败一律拒绝。required 的前置还包括 evidence 服务已启用且授权真正运行；授权失效时拒绝新操作并阻止 landing，不自动降级。
 - 授权范围至少有读代码、写候选修改、提交证据、读原始 trace、读衍生摘要、批准与运行 landing。批准身分不能由 Agent 上传 Evidence 冒充。
@@ -203,7 +203,7 @@ mega2 的责任是中央接收、身分与授权、持久化、关系索引、�
 |---|---|---|---|
 | LB-01／02 | 现有 artifacts／orbit；[contract.md](contract.md) 边界 | 前置 | 固定 wire schema、UUID 兼容及发布原子性；不重新拆 orbit package |
 | LB-03／06 | [trunk-push.md](trunk-push.md) 阶段 1–3、ADR-TP-10/14/15/16 | 前置／协同 | 共用 root writer 和 provenance；ADR-TP-10 只限制 push 行，merge 不添加路径唯一约束；no-op 无新根 commit |
-| LB-04／05 | 既有 Cedar、BotIdentity；[website-auth.md](website-auth.md) 的认证分工 | 前置 | 新服务身分不另建登录面；政策缓存、各入口及撤销一致 |
+| LB-04／05 | 既有 Cedar；[website-auth.md](website-auth.md) 的认证分工（原 `BotIdentity` 公开入口与鉴权已随 `BRH-02` 删除，数据表由 `BRH-11` 删除） | 前置 | 新服务身分不另建登录面；政策缓存、各入口及撤销一致 |
 | LB-01／04／09 | [config.md](config.md)、[vault.md](vault.md) 现行配置／SecretRef 约束 | 协同 | 使用既有启动与凭据加载次序；添加 config schema／validation／reload 需同步既有规则 |
 | LB-07 | website frontend API 消费 | 后置 | 后端契约先冻结；前端不读 artifact store 或 DB 旁路授权 |
 | LB-08 | 既有 CI／SCM provider adapter | 可选 | 固定测试集合即可完成首批 gate，不依赖 Orion 整体移植 |

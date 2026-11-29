@@ -13,8 +13,8 @@ use crate::{
         MonoApiServiceState,
         api_doc::SYSTEM_COMMON,
         router::{
-            admin_router, artifacts_router, bot_router, buck_router, cl_router, commit_router,
-            gpg_router, group_router, import_repo_router, merge_queue_router, preview_router,
+            admin_router, artifacts_router, buck_router, cl_router, commit_router, gpg_router,
+            group_router, import_repo_router, merge_queue_router, preview_router,
             push_queue_router, repo_router, tag_router, traces_router, user_router, view_router,
             webhook_router,
         },
@@ -70,7 +70,6 @@ pub fn routers() -> OpenApiRouter<MonoApiServiceState> {
         .merge(artifacts_router::routers())
         .merge(group_router::routers())
         .merge(webhook_router::routers())
-        .merge(bot_router::routers())
 }
 
 /// HTTP `/api/v1` surface keyed on [`PushPolicy`] (TP-18 / AW-03). Trunk is the
@@ -179,4 +178,62 @@ pub async fn get_tree_file(
         .header("Content-Disposition", file_name)
         .body(Body::from(data))
         .unwrap())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use axum::{
+        body::Body,
+        http::{Request, StatusCode},
+    };
+    use tower::ServiceExt;
+    use utoipa_axum::router::OpenApiRouter;
+
+    use super::*;
+    use crate::{
+        api::oauth::api_store::{BrowserSessionStore, CountingSessionStore},
+        ceres::api_service::cache::GitObjectCache,
+        contract::policy::entitystore::SharedEntityStore,
+        jupiter::storage::Storage,
+    };
+
+    #[tokio::test]
+    async fn bots_routes_are_404() {
+        let state = MonoApiServiceState {
+            session_store: BrowserSessionStore::Counting(CountingSessionStore::new(vec![])),
+            git_object_cache: Arc::new(GitObjectCache {
+                connection: ::redis::aio::ConnectionManager::new_lazy_with_config(
+                    ::redis::Client::open("redis://127.0.0.1:6379").expect("open redis client"),
+                    ::redis::aio::ConnectionManagerConfig::new(),
+                )
+                .expect("lazy connection manager"),
+                prefix: "api-router-bots-404-test".to_string(),
+            }),
+            listen_addr: "http://127.0.0.1:0".to_string(),
+            entity_store: Arc::new(SharedEntityStore::new()),
+            storage: Storage::mock(),
+        };
+
+        let (router, _openapi) = OpenApiRouter::new()
+            .nest("/api/v1", routers_for(PushPolicy::Review))
+            .split_for_parts();
+        let app = router.with_state(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/bots/1/tokens")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "review mode must no longer serve /api/v1/bots/* routes"
+        );
+    }
 }

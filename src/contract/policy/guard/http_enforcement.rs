@@ -14,12 +14,11 @@
 //! there would answer an authorization question with an authentication
 //! status, and a missing session can produce that status on its own.
 //!
-//! Every action in the schema takes a `User` principal. A bot is
-//! `Bot::"<id>"`, which is not that type, so under `enforce` a bot request
-//! to a protected CL endpoint is refused. `shadow` records the would-deny
-//! and still serves the request. A full bot authorization model (schema
-//! plus identity mapping) is deferred. A bot request must never consult the
-//! browser-session store; these cases count those lookups.
+//! Every action in the schema takes a `User` principal resolved from the
+//! request's browser session (or the reserved anonymous principal when no
+//! session is present). Carrying an arbitrary `Authorization: Bearer` header
+//! does not bypass session resolution; these cases count browser-session
+//! lookups to verify single-pass resolution.
 
 use std::sync::Arc;
 
@@ -42,7 +41,6 @@ use crate::{
             model::LoginUser,
         },
     },
-    callisto::sea_orm_active_enums::{BotStatusEnum, PermissionScopeEnum},
     ceres::api_service::cache::GitObjectCache,
     contract::policy::{
         entitystore::{SharedEntityStore, generate_entity},
@@ -541,108 +539,8 @@ async fn merge_no_auth_role_matrix() {
     }
 }
 
-/// A real, non-revoked bot token. The guard resolves bots through storage, so
-/// a made-up string would just be "no bot" and prove nothing.
-async fn seed_bot_token(storage: &Storage) -> String {
-    // The token hash is HMAC-keyed; the key comes from the environment and has
-    // a minimum length.
-    unsafe {
-        std::env::set_var(
-            "MEGA_BOT_TOKEN_HMAC_SECRET",
-            "guard-http-test-secret-at-least-32-characters",
-        )
-    };
-    let bot = storage
-        .bots_storage()
-        .new_bot_model(
-            "guard-http-bot",
-            None,
-            1,
-            PermissionScopeEnum::Read,
-            BotStatusEnum::Enabled,
-        )
-        .await
-        .expect("create bot");
-    let (_token, plain) = storage
-        .bots_storage()
-        .generate_bot_token(bot.id, "guard-http", None)
-        .await
-        .expect("issue bot token");
-    plain
-}
-
-#[tokio::test]
-async fn bot_is_denied_under_enforce() {
-    let temp = tempfile::tempdir().expect("temp dir");
-    let storage = storage_with_enforcement(temp.path(), "enforce").await;
-    seed_open_cl(&storage, 730_001, "BOTDENY").await;
-    let token = seed_bot_token(&storage).await;
-
-    let counting = CountingSessionStore::new(vec![Ok(Some(login_user("bot-admin")))]);
-    let state = api_state(
-        storage,
-        BrowserSessionStore::Counting(counting.clone()),
-        snapshot_store("bot-admin"),
-    );
-
-    assert_eq!(
-        get_detail_as_bearer(guarded_detail_router(state), "BOTDENY", &token).await,
-        StatusCode::FORBIDDEN,
-        "the schema has no Bot principal, so a bot cannot be authorized"
-    );
-    assert_eq!(
-        counting.call_count(),
-        0,
-        "a bot request must not consult the browser-session store — and must not \
-         fall back to whatever session happens to be resolvable"
-    );
-}
-
-#[tokio::test]
-async fn bot_still_passes_under_shadow() {
-    let temp = tempfile::tempdir().expect("temp dir");
-    let storage = storage_with_enforcement(temp.path(), "shadow").await;
-    seed_open_cl(&storage, 730_002, "BOTSHADOW").await;
-    let token = seed_bot_token(&storage).await;
-
-    let counting = CountingSessionStore::new(vec![Ok(None)]);
-    let state = api_state(
-        storage,
-        BrowserSessionStore::Counting(counting.clone()),
-        snapshot_store("bot-admin"),
-    );
-
-    assert_eq!(
-        get_detail_as_bearer(guarded_detail_router(state), "BOTSHADOW", &token).await,
-        StatusCode::OK,
-        "shadow records the would-deny but keeps serving — that window is how \
-         bot owners migrate before enforce"
-    );
-    assert_eq!(counting.call_count(), 0);
-}
-
-#[tokio::test]
-async fn bot_is_unaffected_under_off() {
-    let temp = tempfile::tempdir().expect("temp dir");
-    let storage = storage_with_enforcement(temp.path(), "off").await;
-    seed_open_cl(&storage, 730_003, "BOTOFF").await;
-    let token = seed_bot_token(&storage).await;
-
-    let state = api_state(
-        storage,
-        anonymous_session(),
-        Arc::new(SharedEntityStore::new()),
-    );
-
-    assert_eq!(
-        get_detail_as_bearer(guarded_detail_router(state), "BOTOFF", &token).await,
-        StatusCode::OK,
-        "off is a short circuit for every principal kind"
-    );
-}
-
-/// A bearer token that is not a bot token must not be mistaken for one: the
-/// request falls through to session resolution, which does get consulted.
+/// A bearer token on a guarded route must not bypass session resolution: the
+/// request falls through to session resolution, which is consulted once.
 #[tokio::test]
 async fn non_bot_bearer_falls_through_to_session_resolution() {
     let temp = tempfile::tempdir().expect("temp dir");
