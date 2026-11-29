@@ -848,6 +848,98 @@ pub fn classify_github_sync_descendant_advances(
     Ok(rows)
 }
 
+/// Classify exact-binding `Delete` outbox candidates for strict descendants
+/// deleted during this B3 transaction (`OX-69`). Requires ALL of:
+/// 1. Explicit `OX-184` provenance in `descendant_report.deleted` for exact
+///    `binding.path` (a bare `Some -> None` transition without provenance is
+///    never classified as delete).
+/// 2. `binding.path` is a strict descendant of `pushed_path` (`P` is never a
+///    descendant delete candidate).
+/// 3. Pre-snapshot (`OX-10`) has `Some(pre_oid)` matching `provenance.old_oid`.
+/// 4. Post-snapshot (`OX-183`) has `None`.
+pub fn classify_github_sync_descendant_deletes(
+    pushed_path: &str,
+    pre: &GithubSyncBindingSnapshot,
+    post: &GithubSyncBindingSnapshot,
+    descendant_report: &crate::jupiter::storage::mono_storage::DescendantAdvanceReport,
+    hash_kind: HashKind,
+) -> Result<Vec<crate::callisto::github_sync_outbox::ValidatedOutboxRow>, MegaError> {
+    if pre.bindings != post.bindings {
+        return Err(MegaError::Other(
+            "github_sync pre/post snapshots must share the same frozen binding set".into(),
+        ));
+    }
+    let provenance_by_path: std::collections::HashMap<&str, &str> = descendant_report
+        .deleted
+        .iter()
+        .map(|entry| (entry.path.as_str(), entry.old_oid.as_str()))
+        .collect();
+    if provenance_by_path.is_empty() {
+        return Ok(Vec::new());
+    }
+    let zero_oid = git_internal::hash::ObjectHash::zero_for_kind(hash_kind).to_string();
+    let mut rows = Vec::new();
+    for binding in &post.bindings.bindings {
+        if !is_strict_descendant_path(pushed_path, &binding.path) {
+            continue;
+        }
+        let Some(&prov_old_oid) = provenance_by_path.get(binding.path.as_str()) else {
+            continue;
+        };
+        let Some(pre_oid) = pre
+            .oids_by_path
+            .get(&binding.path)
+            .and_then(|opt| opt.as_deref())
+        else {
+            continue;
+        };
+        if pre_oid != prov_old_oid {
+            continue;
+        }
+        let post_oid = post
+            .oids_by_path
+            .get(&binding.path)
+            .and_then(|opt| opt.as_deref());
+        if post_oid.is_some() {
+            continue;
+        }
+        let candidate = crate::callisto::github_sync_outbox::OutboxRowCandidate::new(
+            binding.clone(),
+            prov_old_oid.to_owned(),
+            zero_oid.clone(),
+            crate::callisto::github_sync_outbox::OutboxEventKind::Delete,
+        );
+        rows.push(candidate.validate(hash_kind)?);
+    }
+    Ok(rows)
+}
+
+/// Combined B3 change-set classification (`OX-43` Upsert + `OX-152` Advance +
+/// `OX-69` Delete) over the frozen binding set.
+pub fn classify_github_sync_change_set(
+    pushed_path: &str,
+    pre: &GithubSyncBindingSnapshot,
+    post: &GithubSyncBindingSnapshot,
+    descendant_report: &crate::jupiter::storage::mono_storage::DescendantAdvanceReport,
+    hash_kind: HashKind,
+) -> Result<Vec<crate::callisto::github_sync_outbox::ValidatedOutboxRow>, MegaError> {
+    let mut rows = classify_github_sync_upserts(pushed_path, pre, post, hash_kind)?;
+    rows.extend(classify_github_sync_descendant_advances(
+        pushed_path,
+        pre,
+        post,
+        hash_kind,
+    )?);
+    rows.extend(classify_github_sync_descendant_deletes(
+        pushed_path,
+        pre,
+        post,
+        descendant_report,
+        hash_kind,
+    )?);
+    Ok(rows)
+}
+
 /// Callback signature invoked when B3 samples the pre/post native snapshot.
 pub type GithubSyncSnapshotCallback = Arc<dyn Fn(&GithubSyncBindingSnapshot) + Send + Sync>;
 
@@ -12881,5 +12973,662 @@ mod tests {
             }],
             "P, Changed, Unchanged, and out-of-band reaper_deleted must all be excluded"
         );
+    }
+
+    #[tokio::test]
+    async fn github_sync_change_set_descendant_delete() {
+        use std::sync::Mutex;
+
+        use git_internal::{
+            hash::{HashKind, ObjectHash},
+            internal::object::{
+                blob::Blob,
+                commit::Commit,
+                tree::{Tree, TreeItem, TreeItemMode},
+            },
+        };
+
+        use crate::{
+            callisto::github_sync_outbox::OutboxEventKind,
+            config::{GithubSyncBinding, GithubSyncConfig},
+            jupiter::storage::mono_storage::{
+                DeletedDescendantProvenance, DescendantAdvanceReport,
+            },
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut cfg = crate::config::Config::mock();
+        cfg.github_sync = GithubSyncConfig {
+            enabled: true,
+            ssh_host: "github.com".into(),
+            ssh_user: "git".into(),
+            ssh_host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestHostKey".into(),
+            ssh_key_ref: "github-sync-test".into(),
+            bindings: vec![
+                GithubSyncBinding {
+                    id: "b-app".into(),
+                    path: "/org/app".into(),
+                    remote: "git@github.com:org/app.git".into(),
+                },
+                GithubSyncBinding {
+                    id: "b-drop".into(),
+                    path: "/org/app/drop".into(),
+                    remote: "git@github.com:org/drop.git".into(),
+                },
+                GithubSyncBinding {
+                    id: "b-drop-prefix".into(),
+                    path: "/org/app/dr".into(),
+                    remote: "git@github.com:org/dr.git".into(),
+                },
+                GithubSyncBinding {
+                    id: "b-keep".into(),
+                    path: "/org/app/keep".into(),
+                    remote: "git@github.com:org/keep.git".into(),
+                },
+            ],
+            ..GithubSyncConfig::default()
+        };
+        let storage = crate::jupiter::tests::test_storage_with_config(temp.path(), cfg).await;
+        let storage = crate::jupiter::tests::with_test_vault(storage, temp.path()).await;
+
+        let b_keep1 = Blob::from_content_with_kind(HashKind::Sha1, "keep-v1\n").unwrap();
+        let b_drop = Blob::from_content_with_kind(HashKind::Sha1, "drop-v1\n").unwrap();
+        let b_unbound = Blob::from_content_with_kind(HashKind::Sha1, "unbound-v1\n").unwrap();
+
+        let t_keep1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b_keep1.id,
+            "k.txt".into(),
+        )])
+        .unwrap();
+        let t_drop = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b_drop.id,
+            "d.txt".into(),
+        )])
+        .unwrap();
+        let t_unbound = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b_unbound.id,
+            "u.txt".into(),
+        )])
+        .unwrap();
+        let t_app1 = Tree::from_tree_items(vec![
+            TreeItem::new(TreeItemMode::Tree, t_drop.id, "drop".into()),
+            TreeItem::new(TreeItemMode::Tree, t_keep1.id, "keep".into()),
+            TreeItem::new(TreeItemMode::Tree, t_unbound.id, "unbound_drop".into()),
+        ])
+        .unwrap();
+        let t_org1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            t_app1.id,
+            "app".into(),
+        )])
+        .unwrap();
+        let t_root1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            t_org1.id,
+            "org".into(),
+        )])
+        .unwrap();
+
+        let c_root1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_root1.id, vec![], "root1").unwrap();
+        let c_org1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_org1.id, vec![], "org1").unwrap();
+        let c_app1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_app1.id, vec![], "app1").unwrap();
+        let c_keep1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_keep1.id, vec![], "keep1").unwrap();
+        let c_drop =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_drop.id, vec![], "drop1").unwrap();
+        let c_unbound =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_unbound.id, vec![], "unbound1")
+                .unwrap();
+
+        for b in [&b_keep1, &b_drop, &b_unbound] {
+            storage
+                .git_service
+                .save_object_from_raw(bytes::Bytes::from(b.data.clone()))
+                .await
+                .unwrap();
+        }
+        storage
+            .mono_storage()
+            .save_mega_trees(
+                vec![
+                    t_keep1.clone(),
+                    t_drop.clone(),
+                    t_unbound.clone(),
+                    t_app1.clone(),
+                    t_org1.clone(),
+                    t_root1.clone(),
+                ],
+                c_root1.id,
+                None,
+            )
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_commits(
+                vec![
+                    c_root1.clone(),
+                    c_org1.clone(),
+                    c_app1.clone(),
+                    c_keep1.clone(),
+                    c_drop.clone(),
+                    c_unbound.clone(),
+                ],
+                None,
+            )
+            .await
+            .unwrap();
+        for (idx, (p, c, t)) in [
+            ("/", &c_root1, &t_root1),
+            ("/org", &c_org1, &t_org1),
+            ("/org/app", &c_app1, &t_app1),
+            ("/org/app/keep", &c_keep1, &t_keep1),
+            ("/org/app/drop", &c_drop, &t_drop),
+            ("/org/app/unbound_drop", &c_unbound, &t_unbound),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            storage
+                .mono_storage()
+                .save_refs(
+                    mega_refs::Model {
+                        id: (idx + 1) as i64,
+                        path: p.to_string(),
+                        ref_name: MEGA_BRANCH_NAME.to_string(),
+                        ref_commit_hash: c.id.to_string(),
+                        ref_tree_hash: t.id.to_string(),
+                        created_at: chrono::Utc::now().naive_utc(),
+                        updated_at: chrono::Utc::now().naive_utc(),
+                        is_cl: false,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        // Push removing `drop/` (bound) and `unbound_drop/` (unbound) while updating `keep/`.
+        let b_keep2 = Blob::from_content_with_kind(HashKind::Sha1, "keep-v2\n").unwrap();
+        let t_keep2 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b_keep2.id,
+            "k.txt".into(),
+        )])
+        .unwrap();
+        let t_app2 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            t_keep2.id,
+            "keep".into(),
+        )])
+        .unwrap();
+        let c_app2 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_app2.id, vec![c_app1.id], "app2")
+                .unwrap();
+        storage
+            .git_service
+            .save_object_from_raw(bytes::Bytes::from(b_keep2.data.clone()))
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_trees(vec![t_keep2.clone(), t_app2.clone()], c_app2.id, None)
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_commits(vec![c_app2.clone()], None)
+            .await
+            .unwrap();
+
+        let pre_captured: Arc<Mutex<Option<GithubSyncBindingSnapshot>>> =
+            Arc::new(Mutex::new(None));
+        let post_captured: Arc<Mutex<Option<GithubSyncBindingSnapshot>>> =
+            Arc::new(Mutex::new(None));
+        let report_captured: Arc<Mutex<Option<DescendantAdvanceReport>>> =
+            Arc::new(Mutex::new(None));
+        let pre_hook = Arc::clone(&pre_captured);
+        let post_hook = Arc::clone(&post_captured);
+        let report_hook = Arc::clone(&report_captured);
+        storage
+            .push_queue_service
+            .set_github_sync_b3_observer(Some(Arc::new(GithubSyncB3Observer {
+                on_pre_snapshot: Some(Arc::new(move |s| {
+                    *pre_hook.lock().unwrap() = Some(s.clone());
+                })),
+                on_descendant_report: Some(Arc::new(move |r| {
+                    *report_hook.lock().unwrap() = Some(r.clone());
+                })),
+                on_post_snapshot: Some(Arc::new(move |s| {
+                    *post_hook.lock().unwrap() = Some(s.clone());
+                })),
+            })));
+
+        let old_id = c_app1.id.to_string();
+        let new_id = c_app2.id.to_string();
+        let payload = PushPayload {
+            n: 1,
+            commits: vec![new_id.clone()],
+            fork_base: Some(old_id.clone()),
+        };
+        let id = wh03_enqueue_push(&storage, "/org/app", &old_id, &new_id, &payload).await;
+        let outcome = wh03_exec(&storage, id).await;
+        assert!(
+            matches!(outcome, ExecuteOutcome::Done { .. }),
+            "{outcome:?}"
+        );
+
+        let pre = pre_captured.lock().unwrap().clone().expect("pre snapshot");
+        let post = post_captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("post snapshot");
+        let report = report_captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("descendant report");
+
+        // Both `/org/app/drop` and `/org/app/unbound_drop` were deleted by B3.
+        assert_eq!(report.deleted.len(), 2);
+
+        let deletes = classify_github_sync_descendant_deletes(
+            "/org/app",
+            &pre,
+            &post,
+            &report,
+            HashKind::Sha1,
+        )
+        .unwrap();
+        assert_eq!(
+            deletes.len(),
+            1,
+            "only exact configured binding `/org/app/drop` should produce Delete: {deletes:?}"
+        );
+        let del = &deletes[0];
+        assert_eq!(del.candidate().identity.path, "/org/app/drop");
+        assert_eq!(del.candidate().kind, OutboxEventKind::Delete);
+        assert_eq!(del.candidate().old_oid, c_drop.id.to_string());
+        assert_eq!(
+            del.candidate().new_oid,
+            ObjectHash::zero_for_kind(HashKind::Sha1).to_string()
+        );
+        assert_eq!(del.candidate().new_oid.len(), 40);
+
+        // Verify SHA-256 and BLAKE3 zero-OID widths (64 hex zeros).
+        for kind in [HashKind::Sha256, HashKind::Blake3] {
+            let old_64 = "a".repeat(64);
+            let mut pre_map = std::collections::BTreeMap::new();
+            pre_map.insert("/org/app/drop".into(), Some(old_64.clone()));
+            let mut post_map = std::collections::BTreeMap::new();
+            post_map.insert("/org/app/drop".into(), None);
+            let pre_s = GithubSyncBindingSnapshot {
+                bindings: post.bindings.clone(),
+                oids_by_path: pre_map,
+            };
+            let post_s = GithubSyncBindingSnapshot {
+                bindings: post.bindings.clone(),
+                oids_by_path: post_map,
+            };
+            let rep = DescendantAdvanceReport {
+                deleted: vec![DeletedDescendantProvenance {
+                    path: "/org/app/drop".into(),
+                    old_oid: old_64.clone(),
+                }],
+            };
+            let rows =
+                classify_github_sync_descendant_deletes("/org/app", &pre_s, &post_s, &rep, kind)
+                    .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].candidate().old_oid, old_64);
+            assert_eq!(
+                rows[0].candidate().new_oid,
+                ObjectHash::zero_for_kind(kind).to_string()
+            );
+            assert_eq!(rows[0].candidate().new_oid.len(), 64);
+        }
+    }
+
+    #[tokio::test]
+    async fn github_sync_descendant_delete_requires_provenance() {
+        use std::sync::Mutex;
+
+        use git_internal::{
+            hash::HashKind,
+            internal::object::{
+                blob::Blob,
+                commit::Commit,
+                tree::{Tree, TreeItem, TreeItemMode},
+            },
+        };
+        use sea_orm::TransactionTrait;
+
+        use crate::{
+            config::{GithubSyncBinding, GithubSyncConfig},
+            jupiter::storage::mono_storage::{
+                DeletedDescendantProvenance, DescendantAdvanceReport,
+            },
+        };
+
+        let cfg = GithubSyncConfig {
+            enabled: true,
+            ssh_host: "github.com".into(),
+            ssh_user: "git".into(),
+            ssh_host_key: "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAITestHostKey".into(),
+            ssh_key_ref: "github-sync-test".into(),
+            bindings: vec![
+                GithubSyncBinding {
+                    id: "b-app".into(),
+                    path: "/org/app".into(),
+                    remote: "git@github.com:org/app.git".into(),
+                },
+                GithubSyncBinding {
+                    id: "b-drop".into(),
+                    path: "/org/app/drop".into(),
+                    remote: "git@github.com:org/drop.git".into(),
+                },
+            ],
+            ..GithubSyncConfig::default()
+        };
+        let frozen = FrozenGithubSyncBindings::freeze_from_config(&cfg);
+        let oid_a = "1".repeat(40);
+        let oid_b = "2".repeat(40);
+
+        // Case 1: Snapshot shows Some -> None, but OX-184 provenance is EMPTY -> MUST NOT classify.
+        let mut pre_map = std::collections::BTreeMap::new();
+        pre_map.insert("/org/app".into(), Some(oid_a.clone()));
+        pre_map.insert("/org/app/drop".into(), Some(oid_b.clone()));
+        let mut post_map = std::collections::BTreeMap::new();
+        post_map.insert("/org/app".into(), Some(oid_a.clone()));
+        post_map.insert("/org/app/drop".into(), None);
+
+        let pre_snap = GithubSyncBindingSnapshot {
+            bindings: frozen.clone(),
+            oids_by_path: pre_map.clone(),
+        };
+        let post_snap = GithubSyncBindingSnapshot {
+            bindings: frozen.clone(),
+            oids_by_path: post_map.clone(),
+        };
+        let empty_report = DescendantAdvanceReport::default();
+        let rows = classify_github_sync_descendant_deletes(
+            "/org/app",
+            &pre_snap,
+            &post_snap,
+            &empty_report,
+            HashKind::Sha1,
+        )
+        .unwrap();
+        assert!(
+            rows.is_empty(),
+            "Some->None without OX-184 provenance must never emit Delete: {rows:?}"
+        );
+
+        // Case 2: Provenance for pushed path P itself, or pre=None, or post=Some, or mismatched OID -> MUST NOT classify.
+        let bad_report = DescendantAdvanceReport {
+            deleted: vec![
+                DeletedDescendantProvenance {
+                    path: "/org/app".into(),
+                    old_oid: oid_a.clone(),
+                },
+                DeletedDescendantProvenance {
+                    path: "/org/app/drop".into(),
+                    old_oid: "9".repeat(40), // does not match pre_oid
+                },
+            ],
+        };
+        assert!(
+            classify_github_sync_descendant_deletes(
+                "/org/app",
+                &pre_snap,
+                &post_snap,
+                &bad_report,
+                HashKind::Sha1,
+            )
+            .unwrap()
+            .is_empty()
+        );
+
+        // Case 3: Post snapshot is still Some(...) even with matching provenance -> MUST NOT classify.
+        let still_present_post = GithubSyncBindingSnapshot {
+            bindings: frozen.clone(),
+            oids_by_path: pre_map.clone(),
+        };
+        let valid_prov = DescendantAdvanceReport {
+            deleted: vec![DeletedDescendantProvenance {
+                path: "/org/app/drop".into(),
+                old_oid: oid_b.clone(),
+            }],
+        };
+        assert!(
+            classify_github_sync_descendant_deletes(
+                "/org/app",
+                &pre_snap,
+                &still_present_post,
+                &valid_prov,
+                HashKind::Sha1,
+            )
+            .unwrap()
+            .is_empty()
+        );
+
+        // Case 4: Pre snapshot is None -> MUST NOT classify.
+        let mut none_pre_map = pre_map.clone();
+        none_pre_map.insert("/org/app/drop".into(), None);
+        let none_pre_snap = GithubSyncBindingSnapshot {
+            bindings: frozen,
+            oids_by_path: none_pre_map,
+        };
+        assert!(
+            classify_github_sync_descendant_deletes(
+                "/org/app",
+                &none_pre_snap,
+                &post_snap,
+                &valid_prov,
+                HashKind::Sha1,
+            )
+            .unwrap()
+            .is_empty()
+        );
+
+        // Case 5: Real Postgres out-of-band tombstone repair/reaper outside B3 produces NO delete event.
+        let temp = tempfile::tempdir().unwrap();
+        let mut full_cfg = crate::config::Config::mock();
+        full_cfg.github_sync = cfg;
+        let storage = crate::jupiter::tests::test_storage_with_config(temp.path(), full_cfg).await;
+        let storage = crate::jupiter::tests::with_test_vault(storage, temp.path()).await;
+
+        let b_file1 = Blob::from_content_with_kind(HashKind::Sha1, "f1\n").unwrap();
+        let b_drop = Blob::from_content_with_kind(HashKind::Sha1, "d1\n").unwrap();
+        let t_drop = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b_drop.id,
+            "d.txt".into(),
+        )])
+        .unwrap();
+        let t_app1 = Tree::from_tree_items(vec![
+            TreeItem::new(TreeItemMode::Blob, b_file1.id, "f.txt".into()),
+            TreeItem::new(TreeItemMode::Tree, t_drop.id, "drop".into()),
+        ])
+        .unwrap();
+        let t_org1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            t_app1.id,
+            "app".into(),
+        )])
+        .unwrap();
+        let t_root1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            t_org1.id,
+            "org".into(),
+        )])
+        .unwrap();
+        let c_root1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_root1.id, vec![], "root1").unwrap();
+        let c_org1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_org1.id, vec![], "org1").unwrap();
+        let c_app1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_app1.id, vec![], "app1").unwrap();
+        let c_drop =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_drop.id, vec![], "drop1").unwrap();
+        for b in [&b_file1, &b_drop] {
+            storage
+                .git_service
+                .save_object_from_raw(bytes::Bytes::from(b.data.clone()))
+                .await
+                .unwrap();
+        }
+        storage
+            .mono_storage()
+            .save_mega_trees(
+                vec![
+                    t_drop.clone(),
+                    t_app1.clone(),
+                    t_org1.clone(),
+                    t_root1.clone(),
+                ],
+                c_root1.id,
+                None,
+            )
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_commits(
+                vec![
+                    c_root1.clone(),
+                    c_org1.clone(),
+                    c_app1.clone(),
+                    c_drop.clone(),
+                ],
+                None,
+            )
+            .await
+            .unwrap();
+        for (idx, (p, c, t)) in [
+            ("/", &c_root1, &t_root1),
+            ("/org", &c_org1, &t_org1),
+            ("/org/app", &c_app1, &t_app1),
+            ("/org/app/drop", &c_drop, &t_drop),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            storage
+                .mono_storage()
+                .save_refs(
+                    mega_refs::Model {
+                        id: (idx + 1) as i64,
+                        path: p.to_string(),
+                        ref_name: MEGA_BRANCH_NAME.to_string(),
+                        ref_commit_hash: c.id.to_string(),
+                        ref_tree_hash: t.id.to_string(),
+                        created_at: chrono::Utc::now().naive_utc(),
+                        updated_at: chrono::Utc::now().naive_utc(),
+                        is_cl: false,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        // Reaper removes `/org/app/drop` out-of-band before B3 runs.
+        {
+            let mono = storage.mono_storage();
+            let txn = mono.get_connection().begin().await.unwrap();
+            assert!(
+                mono.tombstone_and_delete_main_ref_in_txn("/org/app/drop", &txn)
+                    .await
+                    .unwrap()
+            );
+            txn.commit().await.unwrap();
+        }
+
+        // Subsequent B3 push removes `drop/` from tree, but since reaper already deleted the ref,
+        // B3 has no provenance for `/org/app/drop` and must emit zero Delete events.
+        let b_file2 = Blob::from_content_with_kind(HashKind::Sha1, "f2\n").unwrap();
+        let t_app2 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b_file2.id,
+            "f.txt".into(),
+        )])
+        .unwrap();
+        let c_app2 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_app2.id, vec![c_app1.id], "app2")
+                .unwrap();
+        storage
+            .git_service
+            .save_object_from_raw(bytes::Bytes::from(b_file2.data.clone()))
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_trees(vec![t_app2.clone()], c_app2.id, None)
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_commits(vec![c_app2.clone()], None)
+            .await
+            .unwrap();
+
+        let pre_captured: Arc<Mutex<Option<GithubSyncBindingSnapshot>>> =
+            Arc::new(Mutex::new(None));
+        let post_captured: Arc<Mutex<Option<GithubSyncBindingSnapshot>>> =
+            Arc::new(Mutex::new(None));
+        let report_captured: Arc<Mutex<Option<DescendantAdvanceReport>>> =
+            Arc::new(Mutex::new(None));
+        let pre_hook = Arc::clone(&pre_captured);
+        let post_hook = Arc::clone(&post_captured);
+        let report_hook = Arc::clone(&report_captured);
+        storage
+            .push_queue_service
+            .set_github_sync_b3_observer(Some(Arc::new(GithubSyncB3Observer {
+                on_pre_snapshot: Some(Arc::new(move |s| {
+                    *pre_hook.lock().unwrap() = Some(s.clone());
+                })),
+                on_descendant_report: Some(Arc::new(move |r| {
+                    *report_hook.lock().unwrap() = Some(r.clone());
+                })),
+                on_post_snapshot: Some(Arc::new(move |s| {
+                    *post_hook.lock().unwrap() = Some(s.clone());
+                })),
+            })));
+
+        let old_id = c_app1.id.to_string();
+        let new_id = c_app2.id.to_string();
+        let payload = PushPayload {
+            n: 1,
+            commits: vec![new_id.clone()],
+            fork_base: Some(old_id.clone()),
+        };
+        let id = wh03_enqueue_push(&storage, "/org/app", &old_id, &new_id, &payload).await;
+        let outcome = wh03_exec(&storage, id).await;
+        assert!(
+            matches!(outcome, ExecuteOutcome::Done { .. }),
+            "{outcome:?}"
+        );
+
+        let pre = pre_captured.lock().unwrap().clone().expect("pre");
+        let post = post_captured.lock().unwrap().clone().expect("post");
+        let report = report_captured.lock().unwrap().clone().expect("report");
+        assert!(report.deleted.is_empty());
+        let deletes = classify_github_sync_descendant_deletes(
+            "/org/app",
+            &pre,
+            &post,
+            &report,
+            HashKind::Sha1,
+        )
+        .unwrap();
+        assert!(deletes.is_empty());
     }
 }

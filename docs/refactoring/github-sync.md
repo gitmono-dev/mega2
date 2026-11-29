@@ -421,7 +421,12 @@ same-transaction `DescendantAdvanceReport` carrying `DeletedDescendantProvenance
 (`path`, pre-delete native `old_oid`) populated strictly after
 `tombstone_and_delete_main_ref_in_txn` succeeds inside the
 `DescendantResolve::Delete` branch (excluding pushed path `P`, changed/unchanged
-descendants, and out-of-band repair/reaper deletes).
+descendants, and out-of-band repair/reaper deletes). `OX-69` adds
+`classify_github_sync_descendant_deletes` and `classify_github_sync_change_set`:
+a `Delete` outbox candidate is emitted only when exact `binding.path` has
+explicit `OX-184` provenance, pre-snapshot `Some(old_oid)` matching provenance,
+and post-snapshot `None`, with `new_oid` equal to the repository hash-kind
+all-zero OID.
 
 ### Q2 — pack closure and `have=[last_pushed]`
 
