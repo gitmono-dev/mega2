@@ -148,6 +148,28 @@ impl OneditCodeEdit {
             },
         }
     }
+
+    /// Update an explicit-reuse CL already locked via `SELECT ... FOR UPDATE`
+    /// inside the caller's single DB transaction (BRH-26).
+    pub async fn update_locked_cl_for_edit_in_txn(
+        &self,
+        storage: &Storage,
+        editor: &OneditCodeEdit,
+        locked_cl: mega_cl::Model,
+        to_hash: &str,
+        txn: &sea_orm::DatabaseTransaction,
+    ) -> Result<mega_cl::Model, GitError> {
+        if storage.config().monorepo.push_policy == PushPolicy::Trunk {
+            return Err(GitError::CustomError(
+                "push_policy=trunk: code_edit CL writes are closed; land changes with git push"
+                    .into(),
+            ));
+        }
+        let updated = editor
+            .update_existing_cl_in_txn(locked_cl, storage, to_hash, txn)
+            .await?;
+        Ok(updated)
+    }
 }
 
 #[cfg(test)]

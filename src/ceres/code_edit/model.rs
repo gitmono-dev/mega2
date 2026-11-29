@@ -40,6 +40,27 @@ pub(crate) async fn collect_cl_chain(
     from_hash: &str,
     to_hash: &str,
 ) -> Result<Vec<Commit>, MegaError> {
+    collect_cl_chain_with_txn(storage, from_hash, to_hash, None).await
+}
+
+/// Same cumulative CL chain walk as [`collect_cl_chain`], reading from the
+/// caller's `DatabaseTransaction` so uncommitted commits written in the same
+/// transaction are visible (BRH-26).
+pub(crate) async fn collect_cl_chain_in_txn(
+    storage: &Storage,
+    from_hash: &str,
+    to_hash: &str,
+    txn: &sea_orm::DatabaseTransaction,
+) -> Result<Vec<Commit>, MegaError> {
+    collect_cl_chain_with_txn(storage, from_hash, to_hash, Some(txn)).await
+}
+
+async fn collect_cl_chain_with_txn(
+    storage: &Storage,
+    from_hash: &str,
+    to_hash: &str,
+    txn: Option<&sea_orm::DatabaseTransaction>,
+) -> Result<Vec<Commit>, MegaError> {
     let mono_storage = storage.mono_storage();
     let mut chain = Vec::new();
     let mut visited = std::collections::HashSet::new();
@@ -56,15 +77,20 @@ pub(crate) async fn collect_cl_chain(
                  ({from_hash}..{to_hash}); cannot rebuild the listing"
             )));
         }
-        let model = mono_storage
-            .get_commit_by_hash(&current)
-            .await?
-            .ok_or_else(|| {
-                MegaError::Other(format!(
-                    "CL chain commit {current} is missing from storage; cannot rebuild the \
-                     listing (fail-closed)"
-                ))
-            })?;
+        let model = match txn {
+            Some(txn) => {
+                mono_storage
+                    .get_commit_by_hash_in_txn(&current, txn)
+                    .await?
+            }
+            None => mono_storage.get_commit_by_hash(&current).await?,
+        }
+        .ok_or_else(|| {
+            MegaError::Other(format!(
+                "CL chain commit {current} is missing from storage; cannot rebuild the \
+                 listing (fail-closed)"
+            ))
+        })?;
         let commit = Commit::from_mega_model(model);
         current = match commit.parent_commit_ids.first() {
             Some(parent) => parent.to_string(),
@@ -214,6 +240,61 @@ impl<
         }
     }
 
+    /// Advance an existing CL inside a caller-owned `DatabaseTransaction` (BRH-26),
+    /// reading the target commit and cumulative CL chain via `txn` so uncommitted
+    /// commits written earlier in the same transaction are visible without opening
+    /// a nested transaction.
+    pub async fn update_existing_cl_in_txn(
+        &self,
+        cl: mega_cl::Model,
+        storage: &Storage,
+        to_hash: &str,
+        txn: &sea_orm::DatabaseTransaction,
+    ) -> Result<mega_cl::Model, MegaError> {
+        reject_trunk_cl_write(storage)?;
+        let cl_stg = storage.cl_storage();
+
+        if cl.to_hash == to_hash {
+            tracing::info!("repeat commit with change_list: {}, do nothing", cl.id);
+            return Ok(cl);
+        }
+
+        // MC-04 / CLB-15 / BRH-26: to_hash advance, commit-listing rebuild, CL ref
+        // upsert, CI check invalidation, and transactional CL webhook outbox enqueue
+        // all share the caller's DB transaction.
+        let dst_commit = Commit::from_mega_model(
+            storage
+                .mono_storage()
+                .get_commit_by_hash_in_txn(to_hash, txn)
+                .await?
+                .ok_or_else(|| MegaError::Other(format!("invalid to_hash: {to_hash}")))?,
+        );
+        let chain = collect_cl_chain_in_txn(storage, &cl.from_hash, to_hash, txn).await?;
+        cl_stg
+            .update_cl_to_hash_in_txn(cl.clone(), to_hash, txn)
+            .await?;
+        cl_stg.save_cl_commits_in_txn(&cl.link, &chain, txn).await?;
+        let updated_cl = cl_stg.get_cl_in_txn(&cl.link, txn).await?.ok_or_else(|| {
+            MegaError::Other(format!("CL {} disappeared after hash update", cl.link))
+        })?;
+        self.clref_acceptor
+            .accept(
+                &self.clref_visitor,
+                &updated_cl,
+                to_hash,
+                &dst_commit.tree_id.to_string(),
+                txn,
+            )
+            .await?;
+        cl_stg
+            .invalidate_ci_check_in_txn(&updated_cl.link, txn)
+            .await?;
+        cl_stg
+            .enqueue_cl_webhook_outbox_in_txn(WebhookEvent::ClUpdated, &updated_cl, txn)
+            .await?;
+        Ok(updated_cl)
+    }
+
     pub async fn update_existing_cl(
         &self,
         cl: mega_cl::Model,
@@ -221,52 +302,14 @@ impl<
         to_hash: &str,
     ) -> Result<(), MegaError> {
         reject_trunk_cl_write(storage)?;
-        let cl_stg = storage.cl_storage();
-
-        let to_same = cl.to_hash == to_hash;
-        if to_same {
+        if cl.to_hash == to_hash {
             tracing::info!("repeat commit with change_list: {}, do nothing", cl.id);
-        } else {
-            // MC-04: the to_hash advance, commit-listing rebuild, CL ref
-            // upsert, CI check invalidation, and transactional CL webhook
-            // outbox enqueue share one DB transaction — neither takes effect
-            // without the other (CLB-15). The listing is the complete chain
-            // over the frozen `(from_hash, to_hash]`, never the push's increment.
-            let dst_commit = Commit::from_mega_model(
-                storage
-                    .mono_storage()
-                    .get_commit_by_hash(to_hash)
-                    .await?
-                    .ok_or_else(|| MegaError::Other(format!("invalid to_hash: {to_hash}")))?,
-            );
-            let chain = collect_cl_chain(storage, &cl.from_hash, to_hash).await?;
-            let txn = storage.begin_db_transaction().await?;
-            cl_stg
-                .update_cl_to_hash_in_txn(cl.clone(), to_hash, &txn)
-                .await?;
-            cl_stg
-                .save_cl_commits_in_txn(&cl.link, &chain, &txn)
-                .await?;
-            let updated_cl = cl_stg.get_cl_in_txn(&cl.link, &txn).await?.ok_or_else(|| {
-                MegaError::Other(format!("CL {} disappeared after hash update", cl.link))
-            })?;
-            self.clref_acceptor
-                .accept(
-                    &self.clref_visitor,
-                    &updated_cl,
-                    to_hash,
-                    &dst_commit.tree_id.to_string(),
-                    &txn,
-                )
-                .await?;
-            cl_stg
-                .invalidate_ci_check_in_txn(&updated_cl.link, &txn)
-                .await?;
-            cl_stg
-                .enqueue_cl_webhook_outbox_in_txn(WebhookEvent::ClUpdated, &updated_cl, &txn)
-                .await?;
-            txn.commit().await.map_err(MegaError::Db)?;
+            return Ok(());
         }
+        let txn = storage.begin_db_transaction().await?;
+        self.update_existing_cl_in_txn(cl, storage, to_hash, &txn)
+            .await?;
+        txn.commit().await.map_err(MegaError::Db)?;
         Ok(())
     }
 
@@ -1078,5 +1121,117 @@ mod tests {
             .expect("query advanced ref")
             .expect("refs/cl/<link> exists");
         assert_eq!(advanced_ref.ref_commit_hash, mc04_sha(902));
+    }
+
+    #[tokio::test]
+    async fn update_existing_cl_in_txn_sees_uncommitted_commit() {
+        use crate::{
+            callisto::cl_webhook_outbox, ceres::code_edit::on_edit::OneditCodeEdit,
+            jupiter::utils::converter::FromMegaModel,
+        };
+
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let storage = crate::jupiter::tests::test_storage(temp.path()).await;
+        let mono_stg = storage.mono_storage();
+        let conn = mono_stg.get_connection();
+        let api = crate::ceres::api_service::mono_api_service::MonoApiService {
+            storage: storage.clone(),
+            git_object_cache: std::sync::Arc::new(
+                crate::ceres::api_service::cache::GitObjectCache {
+                    connection: ::redis::aio::ConnectionManager::new_lazy_with_config(
+                        ::redis::Client::open("redis://127.0.0.1:6379").expect("redis client"),
+                        ::redis::aio::ConnectionManagerConfig::new(),
+                    )
+                    .expect("lazy connection manager"),
+                    prefix: String::new(),
+                },
+            ),
+        };
+
+        // Seed base commit 910 and initial CL commit 911 (committed).
+        mc04_seed(
+            &storage,
+            vec![mc04_commit_row(910, &[]), mc04_commit_row(911, &[910])],
+        )
+        .await;
+        let onedit =
+            OneditCodeEdit::from("/", "main", &mc04_sha(910), &api, storage.mono_storage());
+        let created = onedit
+            .create_new_cl(&storage, "/", &mc04_sha(910), &mc04_sha(911), "tester")
+            .await
+            .expect("create initial CL");
+
+        // Begin caller transaction, insert commit 912 ONLY inside txn (uncommitted outside).
+        let txn = storage.begin_db_transaction().await.expect("begin txn");
+        let uncommitted_sha = mc04_sha(912);
+        let new_commit = git_internal::internal::object::commit::Commit::from_mega_model(
+            mc04_commit_row(912, &[911]),
+        );
+        storage
+            .mono_storage()
+            .save_mega_commits(vec![new_commit], Some(&txn))
+            .await
+            .expect("save uncommitted commit inside txn");
+
+        // Positive witness: outside `txn`, commit 912 is not visible yet.
+        assert!(
+            storage
+                .mono_storage()
+                .get_commit_by_hash(&uncommitted_sha)
+                .await
+                .expect("outer lookup")
+                .is_none(),
+            "commit 912 must be uncommitted outside caller txn"
+        );
+
+        let locked_cl = storage
+            .cl_storage()
+            .get_cl_for_update_in_txn(&created.link, &txn)
+            .await
+            .expect("lock CL")
+            .expect("CL exists");
+        let updated = onedit
+            .update_existing_cl_in_txn(locked_cl, &storage, &uncommitted_sha, &txn)
+            .await
+            .expect("update_existing_cl_in_txn must see uncommitted commit inside caller txn");
+        assert_eq!(updated.to_hash, uncommitted_sha);
+
+        txn.commit().await.expect("commit caller txn");
+
+        // Verify committed state: CL to_hash, mega_cl_commits chain [912, 911], and CL ref.
+        let persisted_cl = storage
+            .cl_storage()
+            .get_cl(&created.link)
+            .await
+            .expect("get_cl")
+            .expect("CL exists");
+        assert_eq!(persisted_cl.to_hash, uncommitted_sha);
+
+        let cl_commits = storage
+            .cl_storage()
+            .get_cl_commits(&created.link)
+            .await
+            .expect("get_cl_commits");
+        let commit_shas: Vec<&str> = cl_commits.iter().map(|c| c.commit_sha.as_str()).collect();
+        assert!(
+            commit_shas.contains(&uncommitted_sha.as_str())
+                && commit_shas.contains(&mc04_sha(911).as_str()),
+            "CL commit listing must include full chain: {commit_shas:?}"
+        );
+
+        let cl_ref = storage
+            .mono_storage()
+            .get_ref_by_name(&format!("refs/cl/{}", created.link))
+            .await
+            .expect("get CL ref")
+            .expect("CL ref exists");
+        assert_eq!(cl_ref.ref_commit_hash, uncommitted_sha);
+
+        let outbox = cl_webhook_outbox::Entity::find()
+            .filter(cl_webhook_outbox::Column::ClLink.eq(&created.link))
+            .all(conn)
+            .await
+            .expect("query outbox");
+        assert_eq!(outbox.len(), 2, "cl.created + cl.updated outbox rows");
     }
 }

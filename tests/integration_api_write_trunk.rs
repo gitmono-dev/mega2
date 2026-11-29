@@ -5931,3 +5931,320 @@ fn trunk_ignores_try_reuse_mode() {
     );
     case.finish();
 }
+
+// ---------------------------------------------------------------------------
+// plan-20261128 BRH-26: review explicit TryReuse(Some(link)) single-txn lock
+// re-verification (409) & 5s lock_timeout (503, SQLSTATE 55P03) E2E HTTP tests.
+// ---------------------------------------------------------------------------
+
+fn object_row_counts(db_url: &str) -> (i64, i64, i64) {
+    with_runtime(async {
+        let db = Database::connect(db_url)
+            .await
+            .unwrap_or_else(|err| panic!("connect for object_row_counts: {err}"));
+        let count_table = |table: &'static str| {
+            let db = db.clone();
+            let sql = format!("SELECT COUNT(*)::bigint AS cnt FROM {table}");
+            async move {
+                db.query_one_raw(Statement::from_string(DatabaseBackend::Postgres, sql))
+                    .await
+                    .unwrap_or_else(|err| panic!("count {table}: {err}"))
+                    .expect("count row")
+                    .try_get::<i64>("", "cnt")
+                    .expect("cnt column")
+            }
+        };
+        let blobs = count_table("mega_blob").await;
+        let trees = count_table("mega_tree").await;
+        let commits = count_table("mega_commit").await;
+        (blobs, trees, commits)
+    })
+}
+
+struct ClRowLockGuard {
+    release_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ClRowLockGuard {
+    /// Acquire an exclusive `SELECT ... FOR UPDATE` row lock on `mega_cl.link`
+    /// from an independent PostgreSQL connection and hold it until dropped or
+    /// explicitly released.
+    fn acquire(db_url: &str, link: &str) -> Self {
+        use sea_orm::TransactionTrait;
+
+        let db_url = db_url.to_owned();
+        let link = link.to_owned();
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<Result<(), String>>();
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let handle = std::thread::spawn(move || {
+            with_runtime(async move {
+                let db = match Database::connect(&db_url).await {
+                    Ok(db) => db,
+                    Err(err) => {
+                        let _ = locked_tx.send(Err(format!("connect lock holder: {err}")));
+                        return;
+                    }
+                };
+                let txn = match db.begin().await {
+                    Ok(txn) => txn,
+                    Err(err) => {
+                        let _ = locked_tx.send(Err(format!("begin lock txn: {err}")));
+                        return;
+                    }
+                };
+                let sql = format!("SELECT id FROM mega_cl WHERE link = '{link}' FOR UPDATE");
+                match txn
+                    .query_one_raw(Statement::from_string(DatabaseBackend::Postgres, sql))
+                    .await
+                {
+                    Ok(Some(_)) => {
+                        let _ = locked_tx.send(Ok(()));
+                    }
+                    Ok(None) => {
+                        let _ = locked_tx.send(Err(format!("CL '{link}' not found to lock")));
+                        let _ = txn.rollback().await;
+                        return;
+                    }
+                    Err(err) => {
+                        let _ = locked_tx.send(Err(format!("FOR UPDATE lock failed: {err}")));
+                        let _ = txn.rollback().await;
+                        return;
+                    }
+                }
+                let _ = tokio::time::timeout(Duration::from_secs(20), release_rx).await;
+                let _ = txn.rollback().await;
+            });
+        });
+
+        locked_rx
+            .recv_timeout(Duration::from_secs(10))
+            .expect("timed out waiting for FOR UPDATE lock holder")
+            .expect("acquire FOR UPDATE lock on mega_cl");
+
+        Self {
+            release_tx: Some(release_tx),
+            handle: Some(handle),
+        }
+    }
+
+    fn release(mut self) {
+        if let Some(tx) = self.release_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            handle.join().expect("join FOR UPDATE lock holder thread");
+        }
+    }
+}
+
+impl Drop for ClRowLockGuard {
+    fn drop(&mut self) {
+        if let Some(tx) = self.release_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+#[test]
+fn http_create_entry_missing_parents_wrong_path_returns_409() {
+    let stub_port = spawn_multi_user_website_session_stub();
+    let case = EntryCase::boot(ApiWriteEnv::with_review_config().with_env(
+        "MEGA_OAUTH__WEBSITE_API_BASE_URL",
+        &format!("http://127.0.0.1:{stub_port}"),
+    ));
+    let (alice_cl, head_before) = open_review_cl_for_user(&case, "brh26-alice", "seed.txt");
+
+    // Re-home Alice's open CL to a different build_repo_path so owner and Open
+    // status match, passing BRH-24's create-entry handler precheck and hitting
+    // BRH-26's service-layer locked path verification after missing parents are
+    // synthesized and authoritative build_repo_path is resolved.
+    with_runtime(async {
+        let db = Database::connect(case.db_url())
+            .await
+            .expect("connect to re-home mega_cl.path");
+        execute_postgres(
+            &db,
+            format!("UPDATE mega_cl SET path = '/other-buck-root' WHERE link = '{alice_cl}'"),
+        )
+        .await;
+    });
+
+    let rows_before = object_row_counts(case.db_url());
+    let files_before = collect_files_recursive(&case.env.object_root);
+    let seed_oid = git_internal::internal::object::blob::Blob::from_content(
+        "initial content by brh26-alice\n",
+    )
+    .id
+    .to_string();
+    let seed_rel = git_object_rel_path(&seed_oid);
+    assert!(
+        files_before.contains(&seed_rel) && case.env.object_root.join(&seed_rel).is_file(),
+        "positive witness: Alice seed blob {} must exist",
+        seed_rel.display()
+    );
+
+    let rejected_content = "brh26-missing-parents-wrong-path-rejected\n";
+    let rejected_oid = git_internal::internal::object::blob::Blob::from_content(rejected_content)
+        .id
+        .to_string();
+    let rejected_rel = git_object_rel_path(&rejected_oid);
+
+    let (status, body) = post_with_user_cookie(
+        &case,
+        "create-entry",
+        "brh26-alice",
+        serde_json::json!({
+            "is_directory": false,
+            "name": "deep.txt",
+            "path": "/project/brh26-missing/deep",
+            "content": rejected_content,
+            "skip_build": true,
+            "mode": { "try_reuse": alice_cl }
+        }),
+    );
+    assert_eq!(
+        status, 409,
+        "create-entry with missing parents & mismatched CL build_repo_path must 409: {body}"
+    );
+    let body_text = body.to_string();
+    assert!(
+        !body_text.contains("[code:"),
+        "HTTP 409 response must strip internal [code:...] prefix: {body_text}"
+    );
+    assert_eq!(
+        object_row_counts(case.db_url()),
+        rows_before,
+        "409 service-layer rejection must not insert mega_blob/mega_tree/mega_commit rows"
+    );
+    let files_after = collect_files_recursive(&case.env.object_root);
+    assert_eq!(
+        files_after, files_before,
+        "409 service-layer rejection must write zero new objects to object storage"
+    );
+    assert!(
+        !files_after.contains(&rejected_rel) && !case.env.object_root.join(&rejected_rel).exists(),
+        "rejected blob {} must not exist in object storage",
+        rejected_rel.display()
+    );
+    assert_eq!(cl_head_hash(case.db_url(), &alice_cl), head_before);
+    case.finish();
+}
+
+#[test]
+fn http_reuse_lock_timeout_returns_503() {
+    let stub_port = spawn_multi_user_website_session_stub();
+    let case = EntryCase::boot(ApiWriteEnv::with_review_config().with_env(
+        "MEGA_OAUTH__WEBSITE_API_BASE_URL",
+        &format!("http://127.0.0.1:{stub_port}"),
+    ));
+    let (alice_cl, head_before) = open_review_cl_for_user(&case, "brh26-alice", "lock503.txt");
+
+    // Hold a real FOR UPDATE lock on mega_cl from an independent connection so
+    // the production mega2 process hits SET LOCAL lock_timeout = '5s' (SQLSTATE 55P03).
+    let lock_guard = ClRowLockGuard::acquire(case.db_url(), &alice_cl);
+    let started = std::time::Instant::now();
+    let (status, body) = post_with_user_cookie(
+        &case,
+        "edit/save",
+        "brh26-alice",
+        serde_json::json!({
+            "path": "/project/.gitkeep",
+            "content": "brh26-lock-timeout-edit\n",
+            "commit_message": "lock timeout edit",
+            "skip_build": true,
+            "mode": { "try_reuse": alice_cl }
+        }),
+    );
+    let elapsed = started.elapsed();
+    lock_guard.release();
+
+    assert_eq!(
+        status, 503,
+        "explicit CL reuse hitting 5s lock_timeout (55P03) must return 503: {body}"
+    );
+    assert!(
+        elapsed >= Duration::from_secs(4),
+        "expected real production 5s lock_timeout wait, elapsed was {:?}",
+        elapsed
+    );
+    let body_text = body.to_string();
+    assert!(
+        !body_text.contains("[code:"),
+        "HTTP 503 response must strip internal [code:...] prefix: {body_text}"
+    );
+    assert_eq!(cl_head_hash(case.db_url(), &alice_cl), head_before);
+    case.finish();
+}
+
+#[test]
+fn http_reuse_lock_timeout_keeps_object_rows() {
+    let stub_port = spawn_multi_user_website_session_stub();
+    let case = EntryCase::boot(ApiWriteEnv::with_review_config().with_env(
+        "MEGA_OAUTH__WEBSITE_API_BASE_URL",
+        &format!("http://127.0.0.1:{stub_port}"),
+    ));
+    let (alice_cl, head_before) = open_review_cl_for_user(&case, "brh26-alice", "lockrows.txt");
+    let rows_before = object_row_counts(case.db_url());
+    let files_before = collect_files_recursive(&case.env.object_root);
+
+    let rejected_content = "brh26-lock-timeout-must-not-write-objects\n";
+    let rejected_oid = git_internal::internal::object::blob::Blob::from_content(rejected_content)
+        .id
+        .to_string();
+    let rejected_rel = git_object_rel_path(&rejected_oid);
+
+    let lock_guard = ClRowLockGuard::acquire(case.db_url(), &alice_cl);
+    let started = std::time::Instant::now();
+    let (status, body) = post_with_user_cookie(
+        &case,
+        "create-entry",
+        "brh26-alice",
+        serde_json::json!({
+            "is_directory": false,
+            "name": "lock-timeout.txt",
+            "path": "/project",
+            "content": rejected_content,
+            "skip_build": true,
+            "mode": { "try_reuse": alice_cl }
+        }),
+    );
+    let elapsed = started.elapsed();
+    lock_guard.release();
+
+    assert_eq!(
+        status, 503,
+        "explicit CL reuse hitting 5s lock_timeout (55P03) must return 503: {body}"
+    );
+    assert!(
+        elapsed >= Duration::from_secs(4),
+        "expected real production 5s lock_timeout wait, elapsed was {:?}",
+        elapsed
+    );
+    let body_text = body.to_string();
+    assert!(
+        !body_text.contains("[code:"),
+        "HTTP 503 response must strip internal [code:...] prefix: {body_text}"
+    );
+    assert_eq!(
+        object_row_counts(case.db_url()),
+        rows_before,
+        "503 lock_timeout rejection must keep mega_blob/mega_tree/mega_commit row counts unchanged"
+    );
+    let files_after = collect_files_recursive(&case.env.object_root);
+    assert_eq!(
+        files_after, files_before,
+        "503 lock_timeout rejection must write zero new objects to object storage"
+    );
+    assert!(
+        !files_after.contains(&rejected_rel) && !case.env.object_root.join(&rejected_rel).exists(),
+        "rejected blob {} must not exist in object storage",
+        rejected_rel.display()
+    );
+    assert_eq!(cl_head_hash(case.db_url(), &alice_cl), head_before);
+    case.finish();
+}

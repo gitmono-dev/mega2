@@ -86,7 +86,7 @@ use crate::common::errors::{ApiError, MegaError, RvError};
 
 - **403 = 已识别主体但无权限**（授权拒绝）。
 - **401 = 认证失败**（必选 extractor 拿不到会话），不得用来冒充授权拒绝——两者含义不同，客户端的处理也不同（重新登录 vs 申请权限）。
-- **review 显式复用 CL 预检（BRH-24）：** 产品写（`create-entry` / `edit/save`）在 review 形态携带 `mode=TryReuse(Some(link))` 时，路由层预检目标 CL 不存在返回 **404**（`ApiError::not_found`），非当前认证用户所有、非 `Open` 状态或 `edit/save` 的 `build_repo_path` 不一致返回 **403**（`ApiError::forbidden`，不进入服务层、零对象写入）；与 BRH-26 服务层 `FOR UPDATE` 锁复核发现的并发状态/路径冲突返回 **409**（Conflict）作有意区分。`push_policy=trunk` 跳过该预检。
+- **review 显式复用 CL 预检与服务层行锁复核（BRH-24 / BRH-26）：** 产品写（`create-entry` / `edit/save`）在 review 形态携带 `mode=TryReuse(Some(link))` 时，路由层预检目标 CL 不存在返回 **404**（`ApiError::not_found`），非当前认证用户所有、非 `Open` 状态或 `edit/save` 的 `build_repo_path` 不一致返回 **403**（`ApiError::forbidden`，不进入服务层、零对象写入）；进入服务层后，在算出权威 `build_repo_path` 后、调用 `put_objects` 与写 DB 对象行之前开启单事务（`SET LOCAL lock_timeout = '5s'`）并 `SELECT … FOR UPDATE` 锁定 CL 行：若发生并发关闭/消失、属主不符或权威 `build_repo_path` 冲突（含 `create-entry` 自动补建父目录场景），有意区分于路由预检 403，返回 **409**（Conflict）；若行锁等待触发 PostgreSQL `SQLSTATE 55P03` 超时，返回 **503**（Service Unavailable，可重试）。因 `ApiHandler` trait 签名固定返回外部 crate 类型 `git_internal::errors::GitError`，服务层按本文件「扩展规则」第 6 条兼容边界例外沿用 `[code:409]` / `[code:503]` 内部前缀，由 `ApiError::from` 自动映射状态码并在输出响应前剥离 `[code:…]` 前缀；两种拒绝均回滚事务且零对象存储与 DB 行写入。`push_policy=trunk` 跳过预检与行锁复核。
 
 映射键为 `{method, path}`（`src/contract/policy/guard/guarded_endpoints.json`）：同一路径的不同方法可以是不同 action，例如 `GET /cl/{link}/reviewers` 是读（`viewRepo`），而 `POST`/`DELETE` 同路径是写（`editMergeRequest`）。未登记 `{method,path}` 的操作视为 unprotected，**不会**继承同路径其它方法的 action。
 

@@ -1651,7 +1651,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 闭合 BRH-24 预检通过后至写盘前的并发窗口，并在服务端权威 `build_repo_path` 算出之后统一校验全部产品写的显式复用路径一致性（含 `create-entry` 父目录尚不存在的场景）。在 review 形态（`push_policy != Trunk`）且 `mode=TryReuse(Some(link))` 的路径上（该分叉位置已登记于 GC-02）：
 
@@ -1684,20 +1684,20 @@ PY
 
 **Acceptance criteria:**
 
-- [ ] 锁定事务内正常显式复用推进 CL head（new，`service_valid_explicit_reuse_in_txn`）。
-- [ ] `update_existing_cl_in_txn` 在调用方事务内基于未提交新 commit 更新 CL（new，`update_existing_cl_in_txn_sees_uncommitted_commit`）。
-- [ ] 预检通过后、事务锁定前 CL 被并发关闭时，服务层返回带 `[code:409]` 前缀的 `GitError`（new，故障注入，`reuse_rejected_when_cl_closed_concurrently`）。
-- [ ] 并发关闭导致拒绝后，对象 DB 行数不变（new，`concurrent_close_rejection_keeps_object_rows`）。
-- [ ] 并发关闭导致拒绝后，对象存储中无新增对象（new，`concurrent_close_rejection_keeps_object_storage`）。
-- [ ] `create-entry` 在父目录尚不存在且目标 CL 的 `build_repo_path` 不符时，经真实 HTTP `POST /api/v1/create-entry` 返回剥离前缀后的 HTTP 409 响应（new，`http_create_entry_missing_parents_wrong_path_returns_409`）。
-- [ ] 另一连接持目标 CL 的 `FOR UPDATE` 行锁超过锁超时阈值（`55P03`）时，显式复用经真实 HTTP 入口返回剥离前缀后的 HTTP 503 响应（new，`http_reuse_lock_timeout_returns_503`）。
-- [ ] 锁超时返回 503 后，对象 DB 行数不变（new，`http_reuse_lock_timeout_keeps_object_rows`）。
+- [x] 锁定事务内正常显式复用推进 CL head（new，`service_valid_explicit_reuse_in_txn` 通过，覆盖 `commit_tree_update` 与 `save_file_edit` 双路径）。
+- [x] `update_existing_cl_in_txn` 在调用方事务内基于未提交新 commit 更新 CL（new，`update_existing_cl_in_txn_sees_uncommitted_commit` 通过，含事务外不可见正向见证）。
+- [x] 预检通过后、事务锁定前 CL 被并发关闭时，服务层返回带 `[code:409]` 前缀的 `GitError`（new，故障注入，`reuse_rejected_when_cl_closed_concurrently` 通过，覆盖 `create_monorepo_entry` 与 `save_file_edit`）。
+- [x] 并发关闭导致拒绝后，对象 DB 行数不变（new，`concurrent_close_rejection_keeps_object_rows` 通过）。
+- [x] 并发关闭导致拒绝后，对象存储中无新增对象（new，`concurrent_close_rejection_keeps_object_storage` 通过，含分片路径正向见证与本地对象根文件集合零增量断言）。
+- [x] `create-entry` 在父目录尚不存在且目标 CL 的 `build_repo_path` 不符时，经真实 HTTP `POST /api/v1/create-entry` 返回剥离前缀后的 HTTP 409 响应（new，`http_create_entry_missing_parents_wrong_path_returns_409` 通过，零 DB 与对象写入）。
+- [x] 另一连接持目标 CL 的 `FOR UPDATE` 行锁超过锁超时阈值（`55P03`）时，显式复用经真实 HTTP 入口返回剥离前缀后的 HTTP 503 响应（new，`http_reuse_lock_timeout_returns_503` 通过，实测等待真实生产 5s `lock_timeout`，零测试开关）。
+- [x] 锁超时返回 503 后，对象 DB 行数不变（new，`http_reuse_lock_timeout_keeps_object_rows` 通过，并校验本地对象根零新增对象）。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'ceres::api_service::mono_api_service::'`（含 `(new)` 用例：`service_valid_explicit_reuse_in_txn`、`reuse_rejected_when_cl_closed_concurrently`、`concurrent_close_rejection_keeps_object_rows`、`concurrent_close_rejection_keeps_object_storage`；对象存储用例校验被拒后 `new_blob` OID 不存在且本地对象根目录文件集合不变）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'ceres::code_edit::'`（含 `(new)` 用例：`update_existing_cl_in_txn_sees_uncommitted_commit`，并回归全部既有 MC-04/CLB-15 用例）
-- [ ] `source .env.test && cargo test -p mega2 --test integration_api_write_trunk -- --test-threads=1`（含 `(new)` 端到端真实 HTTP 用例：`http_create_entry_missing_parents_wrong_path_returns_409`、`http_reuse_lock_timeout_returns_503`、`http_reuse_lock_timeout_keeps_object_rows`，其中 409 与 503 均校验响应体不含 `[code:…]` 前缀；其中 `http_reuse_lock_timeout_*` 从独立 DB 连接持行锁超过真实生产 5 秒 `lock_timeout` 后验证 503，不新增任何生产测试开关；并回归既有 `trunk_ignores_try_reuse_mode` 验证 ADR-BRH-02）
+- [x] `source .env.test && cargo test -p mega2 --lib 'ceres::api_service::mono_api_service::'`（127 passed / 0 failed，含全部 4 个 `(new)` 用例：`service_valid_explicit_reuse_in_txn`、`reuse_rejected_when_cl_closed_concurrently`、`concurrent_close_rejection_keeps_object_rows`、`concurrent_close_rejection_keeps_object_storage`；对象存储用例校验被拒后 `new_blob` 分片 OID 不存在且本地对象根目录文件集合不变）
+- [x] `source .env.test && cargo test -p mega2 --lib 'ceres::code_edit::'`（15 passed / 0 failed，含 `(new)` 用例 `update_existing_cl_in_txn_sees_uncommitted_commit` 与全部既有 MC-04/CLB-15 用例）
+- [x] `source .env.test && cargo test -p mega2 --test integration_api_write_trunk -- --test-threads=1`（99 passed / 0 failed，含 3 个 `(new)` 端到端真实 HTTP 用例：`http_create_entry_missing_parents_wrong_path_returns_409`、`http_reuse_lock_timeout_returns_503`、`http_reuse_lock_timeout_keeps_object_rows`，其中 409 与 503 均校验响应体不含 `[code:…]` 前缀且实测真实生产 5s `lock_timeout`、不新增任何生产测试开关，并回归 `trunk_ignores_try_reuse_mode` 验证 ADR-BRH-02）
 
 **Dependencies:** BRH-24
 
@@ -3076,7 +3076,8 @@ R3（Claude）：
 - **BRH-06（2026-11-29T10:48Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `20ebd98604e947aa43ac2cec99eb162c5ee6a0bb`，PGP + DCO）；在 `src/api/router/preview_router.rs` 新增 `write_requester`（`:528-545`），将 `create_entry` / `delete_entry` / `move_entry`（保留两次路径校验） / `save_edit` 接入 `MaybeWriteActor` 并在 review 下匿名返回 401，同时保留 `trunk_write_requester`（`:550-560`）兼容包装供 `tag_router` 沿用至 BRH-14；在 `tests/integration_api_write_trunk.rs` 复用 website 会话桩升级 2 个既有 review 用例并新增 3 个匿名 401 集成用例（`tag_review_form_no_trunk_gate` 与全部 trunk 用例零改动），同步更新 `authz.md`/`authz.en.md`/`directory-entry-api.md:370`；`fmt`/`clippy` 0 警告，`preview_router::` 8/8，`integration_api_write_trunk` 81/81；运行时取证：review 匿名 `POST /api/v1/create-entry` 返回 `401`，storage-only 37 路由 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1）。
 - **BRH-14（2026-11-29T12:31Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `a18b7836746456792c32535932927ba7a0e2592e`，PGP + DCO）；在 `src/api/router/tag_router.rs` 的 `create_tag` 与 `delete_tag` 接入 `MaybeWriteActor` + `write_requester`，删除 `src/api/router/preview_router.rs` 中的 `trunk_write_requester` 兼容包装并机械重命名两处直调单测（`delete_entry_calls_write_requester`、`tag_writes_call_write_requester`，断言不变）；在 `tests/integration_api_write_trunk.rs` 为 `tag_review_form_no_trunk_gate` 挂载会话桩并新增 3 个匿名 401 集成用例（`review_tag_rejects_anonymous`、`review_tag_rejection_keeps_refs`、`review_tag_rejection_keeps_rows`），同步更新 `authz.md`/`authz.en.md` 并清零 `directory-entry-api.md` 中的 `trunk_write_requester` 引用；`fmt`/`clippy` 0 警告，`tag_router::` 3/3、`preview_router::` 8/8、`integration_api_write_trunk` 84/84、零命中守卫 `OK: zero hits`、storage-only 37 路由 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1）。
 - **BRH-07（2026-11-29T13:28Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `52e74e0bfa522172abb6fb28ff91344a253db115`，PGP + DCO）；在 `src/api/router/preview_router.rs` 新增 `bind_review_author` 并在全部 4 个产品写 handler 调用服务前将 review 载荷 `author_username` 覆盖为认证主体（trunk 原样保留，未触碰 `editing.rs` 与 `handler.rs`）；在 `tests/integration_api_write_trunk.rs` 新增多用户会话桩与 4 个具名集成用例（`review_author_is_actor` 覆盖全部 4 路由 `mega_cl.username` 归属，`review_binding_is_actor` 覆盖全部 4 路由 `commit_auths`），同步双语 `authz` 文档；`fmt`/`clippy` 0 警告、`api::router::preview_router::` 8/8、`integration_api_write_trunk` 88/88、`libra diff --stat src/` 仅含 `preview_router.rs`、双形态运行时 OpenAPI 核验（`review` 101 路由 SHA-256 `11eb433415d42636731e57b62557be7f1384f244ccc4d99d7cb558bfe02fe7a9` 仅差已删 8 条 bot 路由，`storage-only` 37 路由 diff 为空）；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
-- **BRH-24（2026-11-29T13:58Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`）；在 `src/api/router/preview_router.rs` 新增 review 显式 `TryReuse(Some(link))` 预检 `precheck_explicit_cl_reuse` 与 `resolve_save_edit_build_repo_path`（复用 `MonoServiceLogic::subtree_ref_path` + `resolve_build_repo_root` 及 `handler.rs:30-52` 回落语义）：CL 不存在返回 404，跨用户/非 `Open`/`save_edit` `build_repo_path` 不符在进入服务层前返回 403（零 DB/对象写入），trunk 跳过预检；未触碰 `editing.rs`/`handler.rs`/`code_edit/`/`mono_storage.rs`；在 `tests/integration_api_write_trunk.rs` 新增 8 个具名集成用例（对象存储用例含 `ObjectKey::default_sharding()` 正向见证与分片 OID 路径零写入校验），同步更新 `authz*.md`、`directory-entry-api.md`、`errors*.md`；`fmt`/`clippy` 0 警告、`preview_router::` 8/8、`integration_api_write_trunk` 96/96、双形态运行时 OpenAPI diff 为空（review 101 / storage-only 37）；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2），作精确 PGP + DCO 本地提交。
+- **BRH-24（2026-11-29T13:58Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `0fc0f38291a60255ef902084f17d828089028a7e`，PGP + DCO）；在 `src/api/router/preview_router.rs` 新增 review 显式 `TryReuse(Some(link))` 预检 `precheck_explicit_cl_reuse` 与 `resolve_save_edit_build_repo_path`（复用 `MonoServiceLogic::subtree_ref_path` + `resolve_build_repo_root` 及 `handler.rs:30-52` 回落语义）：CL 不存在返回 404，跨用户/非 `Open`/`save_edit` `build_repo_path` 不符在进入服务层前返回 403（零 DB/对象写入），trunk 跳过预检；未触碰 `editing.rs`/`handler.rs`/`code_edit/`/`mono_storage.rs`；在 `tests/integration_api_write_trunk.rs` 新增 8 个具名集成用例（对象存储用例含 `ObjectKey::default_sharding()` 正向见证与分片 OID 路径零写入校验），同步更新 `authz*.md`、`directory-entry-api.md`、`errors*.md`；`fmt`/`clippy` 0 警告、`preview_router::` 8/8、`integration_api_write_trunk` 96/96、双形态运行时 OpenAPI diff 为空（review 101 / storage-only 37）；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
+- **BRH-26（2026-11-29T14:43Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`）；在 `mono_service.rs` 新增 `save_blobs_with_txn`（`save_blobs` 委托其传 `None`）、`mono_storage.rs` 新增 `get_commit_by_hash_in_txn`、`code_edit/model.rs` 新增 `collect_cl_chain_in_txn` / `update_existing_cl_in_txn`、`code_edit/on_edit.rs` 新增 `update_locked_cl_for_edit_in_txn`、`editing.rs` 新增 `lock_explicit_reuse_cl_in_txn`（`SET LOCAL lock_timeout = '5s'` + `SELECT … FOR UPDATE`，`SQLSTATE 55P03` → `[code:503]`，缺失/非 `Open`/非属主/路径不符 → `[code:409]`，含 `#[cfg(test)] pub(crate) fn set_before_reuse_lock_hook` 并发故障注入钩子）与共享单事务入口 `commit_explicit_reuse_in_txn` 并接入 `editing.rs::commit_tree_update` 与 `handler.rs::save_file_edit`（锁定复核先于 `put_objects` 与 DB 行写入）；同步更新 `authz*.md`、`directory-entry-api.md`、`errors*.md`；`fmt`/`clippy` 0 警告，`ceres::code_edit::` 15/15、`ceres::api_service::mono_api_service::` 127/127、`integration_api_write_trunk` 99/99（含真实生产 5s `lock_timeout` 503 与缺失父目录 409 剥离前缀断言，零生产测试开关）；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2），作精确 PGP + DCO 本地提交。
 
 ### 基线
 

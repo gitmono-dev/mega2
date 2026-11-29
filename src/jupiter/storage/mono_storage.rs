@@ -1695,6 +1695,17 @@ impl MonoStorage {
             .await?)
     }
 
+    pub async fn get_commit_by_hash_in_txn(
+        &self,
+        hash: &str,
+        txn: &DatabaseTransaction,
+    ) -> Result<Option<mega_commit::Model>, MegaError> {
+        Ok(mega_commit::Entity::find()
+            .filter(mega_commit::Column::CommitId.eq(hash))
+            .one(txn)
+            .await?)
+    }
+
     /// One-query existence check across commit/tree/blob/tag.
     pub async fn object_exists(&self, hash: &str) -> Result<bool, MegaError> {
         let conn = self.get_connection();

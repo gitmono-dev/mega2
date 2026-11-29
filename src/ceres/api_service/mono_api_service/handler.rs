@@ -121,12 +121,6 @@ impl ApiHandler for super::MonoApiService {
             .clone()
             .unwrap_or("Anonymous".to_string());
 
-        self.storage
-            .mono_service
-            .mono_storage
-            .save_mega_commits(vec![dst_commit], None)
-            .await?;
-
         let mut all_trees = vec![new_tree];
         all_trees.extend(update_result.updated_trees);
         let save_trees: Vec<mega_tree::ActiveModel> = all_trees
@@ -137,6 +131,35 @@ impl ApiHandler for super::MonoApiService {
                 tree_model.into()
             })
             .collect();
+
+        if self.storage.config().monorepo.push_policy != PushPolicy::Trunk
+            && let EditCLMode::TryReuse(Some(link)) = &payload.mode
+        {
+            let cl = self
+                .commit_explicit_reuse_in_txn(
+                    link,
+                    &username,
+                    &build_repo_path,
+                    &src_commit.id.to_string(),
+                    dst_commit,
+                    save_trees,
+                    vec![new_blob.clone()],
+                    payload.skip_build,
+                )
+                .await?;
+            return Ok(EditFileResult {
+                commit_id: new_commit_id,
+                new_oid: new_blob.id.to_string(),
+                path: build_repo_path,
+                cl_link: Some(cl.link),
+            });
+        }
+
+        self.storage
+            .mono_service
+            .mono_storage
+            .save_mega_commits(vec![dst_commit], None)
+            .await?;
 
         self.storage
             .mono_service

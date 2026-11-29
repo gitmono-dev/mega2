@@ -301,9 +301,15 @@ impl MonoService {
         Ok(git_objects.commits)
     }
 
-    /// Writes blobs to object storage (S3) first, then to DB.
-    /// This order avoids leaving blob rows in DB when S3 write fails (same as save_entry).
-    pub async fn save_blobs(&self, commit_id: &str, blobs: Vec<Blob>) -> Result<(), MegaError> {
+    /// Writes blobs to object storage (S3) first, then to DB (optionally inside
+    /// a caller-owned transaction, BRH-26).
+    /// This order avoids leaving blob rows in DB when object-storage write fails.
+    pub async fn save_blobs_with_txn(
+        &self,
+        commit_id: &str,
+        blobs: Vec<Blob>,
+        txn: Option<&sea_orm::DatabaseTransaction>,
+    ) -> Result<(), MegaError> {
         let mega_blobs: Vec<mega_blob::ActiveModel> = blobs
             .iter()
             .map(|b| (*b).clone().into_mega_model(EntryMeta::default()))
@@ -313,7 +319,15 @@ impl MonoService {
             })
             .collect();
         self.git_service.put_objects(blobs).await?;
-        self.mono_storage.batch_save_model(mega_blobs).await
+        self.mono_storage
+            .batch_save_model_with_txn(mega_blobs, txn)
+            .await
+    }
+
+    /// Writes blobs to object storage (S3) first, then to DB.
+    /// This order avoids leaving blob rows in DB when S3 write fails (same as save_entry).
+    pub async fn save_blobs(&self, commit_id: &str, blobs: Vec<Blob>) -> Result<(), MegaError> {
+        self.save_blobs_with_txn(commit_id, blobs, None).await
     }
 }
 

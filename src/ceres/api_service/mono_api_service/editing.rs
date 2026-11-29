@@ -2,7 +2,237 @@ use super::{
     CreateEntryUpdate, MonoServiceLogic, PROVISION_STALE_SNAPSHOT, RefUpdate, TreeCommitInput,
     TreeCommitOutcome, TreeUpdateResult, logic::PATH_NOT_EXIST_RE, prelude::*,
 };
+
+fn is_lock_timeout_error(err: &MegaError) -> bool {
+    let runtime = match err {
+        MegaError::Db(sea_orm::DbErr::Query(runtime))
+        | MegaError::Db(sea_orm::DbErr::Exec(runtime)) => runtime,
+        _ => return false,
+    };
+    let sea_orm::RuntimeErr::SqlxError(sqlx_error) = runtime else {
+        return false;
+    };
+    sqlx_error
+        .as_database_error()
+        .and_then(|db_err| db_err.code())
+        .as_deref()
+        == Some("55P03")
+}
+
+#[cfg(test)]
+type BeforeReuseLockHook = std::sync::Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+>;
+
+#[cfg(test)]
+static BEFORE_REUSE_LOCK_HOOKS: LazyLock<std::sync::Mutex<HashMap<String, BeforeReuseLockHook>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
+
+#[cfg(test)]
+pub(crate) struct BeforeReuseLockHookGuard {
+    cl_link: String,
+}
+
+#[cfg(test)]
+impl Drop for BeforeReuseLockHookGuard {
+    fn drop(&mut self) {
+        if let Ok(mut hooks) = BEFORE_REUSE_LOCK_HOOKS.lock() {
+            hooks.remove(&self.cl_link);
+        }
+    }
+}
+
+/// Register a one-shot async fault-injection hook executed immediately before
+/// `begin_db_transaction` when locking `cl_link` for explicit CL reuse (BRH-26).
+#[cfg(test)]
+pub(crate) fn set_before_reuse_lock_hook<F, Fut>(
+    cl_link: impl Into<String>,
+    hook: F,
+) -> BeforeReuseLockHookGuard
+where
+    F: Fn() -> Fut + Send + Sync + 'static,
+    Fut: std::future::Future<Output = ()> + Send + 'static,
+{
+    let cl_link = cl_link.into();
+    let boxed: BeforeReuseLockHook = std::sync::Arc::new(move || Box::pin(hook()));
+    BEFORE_REUSE_LOCK_HOOKS
+        .lock()
+        .expect("before_reuse_lock_hooks lock")
+        .insert(cl_link.clone(), boxed);
+    BeforeReuseLockHookGuard { cl_link }
+}
+
 impl super::MonoApiService {
+    /// Lock an explicitly-reused CL row with `SELECT ... FOR UPDATE` inside a
+    /// bounded-wait DB transaction (`SET LOCAL lock_timeout = '5s'`, BRH-26),
+    /// re-verifying existence, `Open` status, owner, and authoritative
+    /// `build_repo_path` before any object storage or DB writes occur.
+    pub(in crate::ceres::api_service::mono_api_service) async fn lock_explicit_reuse_cl_in_txn(
+        &self,
+        link: &str,
+        username: &str,
+        build_repo_path: &str,
+    ) -> Result<(DatabaseTransaction, mega_cl::Model), GitError> {
+        #[cfg(test)]
+        {
+            let hook = BEFORE_REUSE_LOCK_HOOKS
+                .lock()
+                .ok()
+                .and_then(|mut map| map.remove(link));
+            if let Some(hook) = hook {
+                hook().await;
+            }
+        }
+
+        let txn = self
+            .storage
+            .begin_db_transaction()
+            .await
+            .map_err(|e| GitError::CustomError(e.to_string()))?;
+
+        if sea_orm::ConnectionTrait::get_database_backend(&txn)
+            == sea_orm::DatabaseBackend::Postgres
+            && let Err(err) =
+                sea_orm::ConnectionTrait::execute_unprepared(&txn, "SET LOCAL lock_timeout = '5s'")
+                    .await
+        {
+            let _ = txn.rollback().await;
+            return Err(GitError::CustomError(format!(
+                "Failed to set explicit CL reuse lock_timeout: {err}"
+            )));
+        }
+
+        let locked_cl = match self
+            .storage
+            .cl_storage()
+            .get_cl_for_update_in_txn(link, &txn)
+            .await
+        {
+            Ok(Some(cl)) => cl,
+            Ok(None) => {
+                let _ = txn.rollback().await;
+                return Err(GitError::CustomError(format!(
+                    "[code:409] explicit CL reuse conflict: CL '{link}' not found"
+                )));
+            }
+            Err(err) if is_lock_timeout_error(&err) => {
+                let _ = txn.rollback().await;
+                return Err(GitError::CustomError(
+                    "[code:503] explicit CL reuse lock timeout; retry".to_string(),
+                ));
+            }
+            Err(err) => {
+                let _ = txn.rollback().await;
+                return Err(GitError::CustomError(format!(
+                    "Failed to lock CL '{link}' for explicit reuse: {err}"
+                )));
+            }
+        };
+
+        if locked_cl.status != MergeStatusEnum::Open {
+            let _ = txn.rollback().await;
+            return Err(GitError::CustomError(format!(
+                "[code:409] explicit CL reuse conflict: CL '{link}' is not open"
+            )));
+        }
+        if locked_cl.username != username {
+            let _ = txn.rollback().await;
+            return Err(GitError::CustomError(format!(
+                "[code:409] explicit CL reuse conflict: CL '{link}' belongs to another user"
+            )));
+        }
+        if locked_cl.path != build_repo_path {
+            let _ = txn.rollback().await;
+            return Err(GitError::CustomError(format!(
+                "[code:409] explicit CL reuse conflict: CL '{link}' path '{}' does not match target '{build_repo_path}'",
+                locked_cl.path
+            )));
+        }
+
+        Ok((txn, locked_cl))
+    }
+
+    /// Single-transaction explicit CL reuse path shared by `commit_tree_update`
+    /// and `save_file_edit` in review mode (BRH-26, GC-02):
+    /// lock & re-verify CL first, then persist blobs/trees/commit and advance
+    /// the CL inside the same transaction, committing before `trigger_check`.
+    #[allow(clippy::too_many_arguments)]
+    pub(in crate::ceres::api_service::mono_api_service) async fn commit_explicit_reuse_in_txn(
+        &self,
+        link: &str,
+        username: &str,
+        build_repo_path: &str,
+        src_commit_id: &str,
+        dst_commit: Commit,
+        save_trees: Vec<mega_tree::ActiveModel>,
+        blobs: Vec<Blob>,
+        skip_build: bool,
+    ) -> Result<mega_cl::Model, GitError> {
+        let (txn, locked_cl) = self
+            .lock_explicit_reuse_cl_in_txn(link, username, build_repo_path)
+            .await?;
+        let new_commit_id = dst_commit.id.to_string();
+        let editor = OneditCodeEdit::from(
+            build_repo_path,
+            MEGA_BRANCH_NAME
+                .strip_prefix("refs/heads/")
+                .unwrap_or(MEGA_BRANCH_NAME),
+            src_commit_id,
+            self,
+            self.storage.mono_storage(),
+        );
+        let txn_result: Result<mega_cl::Model, GitError> = async {
+            if !blobs.is_empty() {
+                self.storage
+                    .mono_service
+                    .save_blobs_with_txn(&new_commit_id, blobs, Some(&txn))
+                    .await?;
+            }
+            self.storage
+                .mono_storage()
+                .batch_save_model_with_txn(save_trees, Some(&txn))
+                .await
+                .map_err(|e| GitError::CustomError(e.to_string()))?;
+            self.storage
+                .mono_service
+                .mono_storage
+                .save_mega_commits(vec![dst_commit], Some(&txn))
+                .await?;
+            editor
+                .update_locked_cl_for_edit_in_txn(
+                    &self.storage,
+                    &editor,
+                    locked_cl,
+                    &new_commit_id,
+                    &txn,
+                )
+                .await
+        }
+        .await;
+
+        let cl = match txn_result {
+            Ok(cl) => {
+                txn.commit().await.map_err(|e| {
+                    GitError::CustomError(format!(
+                        "Failed to commit explicit CL reuse transaction: {e}"
+                    ))
+                })?;
+                cl
+            }
+            Err(err) => {
+                let _ = txn.rollback().await;
+                return Err(err);
+            }
+        };
+
+        if !skip_build {
+            editor
+                .trigger_check(self.storage.clone(), username, &cl)
+                .await?;
+        }
+
+        Ok(cl)
+    }
     /// `search_tree_for_update` with the ADR-LB-03 error mapping: a missing
     /// component is the caller's 404, a component that names a blob (the walk
     /// then fails to load it as a tree: `tree not found: <hash>`) is the
@@ -210,6 +440,27 @@ impl super::MonoApiService {
                 tree_model.into()
             })
             .collect();
+        if self.storage.config().monorepo.push_policy != PushPolicy::Trunk
+            && let EditCLMode::TryReuse(Some(link)) = &mode
+        {
+            let cl = self
+                .commit_explicit_reuse_in_txn(
+                    link,
+                    &username,
+                    &build_repo_path,
+                    &src_commit.id.to_string(),
+                    dst_commit,
+                    save_trees,
+                    blobs,
+                    skip_build,
+                )
+                .await?;
+            return Ok(TreeCommitOutcome {
+                commit_id: new_commit_id,
+                cl_link: Some(cl.link),
+            });
+        }
+
         if !blobs.is_empty() {
             self.storage
                 .mono_service
@@ -960,5 +1211,541 @@ impl super::MonoApiService {
             pack_offset: 0,
             created_at: chrono::Utc::now().naive_utc(),
         }
+    }
+}
+
+#[cfg(test)]
+mod brh26_tests {
+    use std::collections::BTreeSet;
+
+    use sea_orm::{EntityTrait, PaginatorTrait};
+
+    use super::*;
+    use crate::{
+        callisto::{mega_blob, mega_commit, mega_tree},
+        ceres::api_service::mono_api_service::{MonoApiService, test_support::test_service},
+        jupiter::{
+            service::{git_service::GitService, mono_service::MonoService},
+            storage::object_storage::build_object_storage,
+            tests::test_storage_with_config,
+        },
+        orbit_api::factory::{LocalConfig, ObjectStorageBackend, ObjectStorageConfig},
+    };
+
+    struct Brh26Fixture {
+        _temp: tempfile::TempDir,
+        object_root: PathBuf,
+        storage: Storage,
+        service: MonoApiService,
+        cl_link: String,
+        initial_to_hash: String,
+        seed_blob_oid: String,
+    }
+
+    fn git_object_rel_path(oid: &str) -> PathBuf {
+        assert!(oid.len() >= 6, "unexpected short Git OID: {oid}");
+        PathBuf::from("git")
+            .join(&oid[0..2])
+            .join(&oid[2..4])
+            .join(&oid[4..6])
+            .join(&oid[6..])
+    }
+
+    fn collect_files_recursive(root: &Path) -> BTreeSet<PathBuf> {
+        let mut files = BTreeSet::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let entries = std::fs::read_dir(&dir)
+                .unwrap_or_else(|err| panic!("read_dir {} failed: {err}", dir.display()));
+            for entry in entries {
+                let entry = entry.unwrap_or_else(|err| {
+                    panic!("read_dir entry under {} failed: {err}", dir.display())
+                });
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    let rel = path.strip_prefix(root).unwrap_or_else(|err| {
+                        panic!(
+                            "strip_prefix {} from {} failed: {err}",
+                            root.display(),
+                            path.display()
+                        )
+                    });
+                    files.insert(rel.to_path_buf());
+                }
+            }
+        }
+        files
+    }
+
+    async fn object_row_counts(storage: &Storage) -> (u64, u64, u64) {
+        let mono_stg = storage.mono_storage();
+        let conn = mono_stg.get_connection();
+        let blobs = mega_blob::Entity::find()
+            .count(conn)
+            .await
+            .expect("count mega_blob");
+        let trees = mega_tree::Entity::find()
+            .count(conn)
+            .await
+            .expect("count mega_tree");
+        let commits = mega_commit::Entity::find()
+            .count(conn)
+            .await
+            .expect("count mega_commit");
+        (blobs, trees, commits)
+    }
+
+    async fn setup_fixture() -> Brh26Fixture {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let object_root = temp.path().join("objects");
+        std::fs::create_dir_all(&object_root).expect("create object_root");
+
+        let mut config = crate::config::testing::isolated_config(temp.path().join("config"));
+        config.monorepo.push_policy = PushPolicy::Review;
+        let mut storage = test_storage_with_config(temp.path(), config).await;
+
+        let obj_cfg = ObjectStorageConfig {
+            storage_type: ObjectStorageBackend::Local,
+            local: LocalConfig {
+                root_dir: object_root.to_string_lossy().into_owned(),
+            },
+            ..Default::default()
+        };
+        let obj_storage = build_object_storage(&obj_cfg)
+            .await
+            .expect("build local object storage");
+        let git_service = GitService { obj_storage };
+        storage.git_service = git_service.clone();
+        storage.mono_service = MonoService {
+            mono_storage: storage.mono_storage(),
+            git_service,
+        };
+        storage
+            .mono_service
+            .init_monorepo(&storage.config().monorepo)
+            .await
+            .expect("init_monorepo");
+
+        let service = test_service(&storage);
+        let seed_content = "brh26-seed-v1\n";
+        let seed_blob_oid = Blob::from_content(seed_content).id.to_string();
+        let created = service
+            .create_monorepo_entry(
+                CreateEntryInfo {
+                    is_directory: false,
+                    name: "seed.txt".to_string(),
+                    path: "/project".to_string(),
+                    content: Some(seed_content.to_string()),
+                    author_email: None,
+                    author_username: Some("alice".to_string()),
+                    skip_build: true,
+                    mode: EditCLMode::ForceCreate,
+                },
+                None,
+            )
+            .await
+            .expect("seed open CL");
+        let cl_link = created.cl_link.expect("seeded cl_link");
+
+        Brh26Fixture {
+            _temp: temp,
+            object_root,
+            storage,
+            service,
+            cl_link,
+            initial_to_hash: created.commit_id,
+            seed_blob_oid,
+        }
+    }
+
+    #[tokio::test]
+    async fn service_valid_explicit_reuse_in_txn() {
+        let fx = setup_fixture().await;
+
+        // 1. Explicit reuse through commit_tree_update (create_monorepo_entry).
+        let create_content = "brh26-valid-create-reuse\n";
+        let create_oid = Blob::from_content(create_content).id.to_string();
+        let res1 = fx
+            .service
+            .create_monorepo_entry(
+                CreateEntryInfo {
+                    is_directory: false,
+                    name: "second.txt".to_string(),
+                    path: "/project".to_string(),
+                    content: Some(create_content.to_string()),
+                    author_email: None,
+                    author_username: Some("alice".to_string()),
+                    skip_build: true,
+                    mode: EditCLMode::TryReuse(Some(fx.cl_link.clone())),
+                },
+                None,
+            )
+            .await
+            .expect("valid explicit reuse via create_monorepo_entry");
+        assert_eq!(res1.cl_link.as_deref(), Some(fx.cl_link.as_str()));
+        assert_ne!(res1.commit_id, fx.initial_to_hash);
+        let cl_after_create = fx
+            .storage
+            .cl_storage()
+            .get_cl(&fx.cl_link)
+            .await
+            .expect("get_cl")
+            .expect("CL exists");
+        assert_eq!(cl_after_create.to_hash, res1.commit_id);
+        assert_eq!(cl_after_create.status, MergeStatusEnum::Open);
+        assert!(
+            fx.object_root
+                .join(git_object_rel_path(&create_oid))
+                .is_file(),
+            "committed reuse blob must exist in object storage"
+        );
+
+        // 2. Explicit reuse through save_file_edit.
+        let edit_content = "brh26-valid-edit-reuse\n";
+        let edit_oid = Blob::from_content(edit_content).id.to_string();
+        let res2 = fx
+            .service
+            .save_file_edit(
+                EditFilePayload {
+                    path: "/project/.gitkeep".to_string(),
+                    content: edit_content.to_string(),
+                    commit_message: "valid explicit reuse edit".to_string(),
+                    author_email: None,
+                    author_username: Some("alice".to_string()),
+                    skip_build: true,
+                    mode: EditCLMode::TryReuse(Some(fx.cl_link.clone())),
+                },
+                None,
+            )
+            .await
+            .expect("valid explicit reuse via save_file_edit");
+        assert_eq!(res2.cl_link.as_deref(), Some(fx.cl_link.as_str()));
+        assert_ne!(res2.commit_id, res1.commit_id);
+        let cl_after_edit = fx
+            .storage
+            .cl_storage()
+            .get_cl(&fx.cl_link)
+            .await
+            .expect("get_cl")
+            .expect("CL exists");
+        assert_eq!(cl_after_edit.to_hash, res2.commit_id);
+        assert!(
+            fx.object_root
+                .join(git_object_rel_path(&edit_oid))
+                .is_file(),
+            "committed edit reuse blob must exist in object storage"
+        );
+    }
+
+    #[tokio::test]
+    async fn reuse_rejected_when_cl_closed_concurrently() {
+        // Case 1: commit_tree_update (create_monorepo_entry)
+        let fx = setup_fixture().await;
+        let storage_for_hook = fx.storage.clone();
+        let link_for_hook = fx.cl_link.clone();
+        let _guard = set_before_reuse_lock_hook(fx.cl_link.clone(), move || {
+            let stg = storage_for_hook.clone();
+            let link = link_for_hook.clone();
+            async move {
+                let cl = stg
+                    .cl_storage()
+                    .get_cl(&link)
+                    .await
+                    .expect("fetch CL in hook")
+                    .expect("CL exists in hook");
+                stg.cl_storage()
+                    .close_cl(cl)
+                    .await
+                    .expect("close CL concurrently");
+            }
+        });
+
+        let err = fx
+            .service
+            .create_monorepo_entry(
+                CreateEntryInfo {
+                    is_directory: false,
+                    name: "raced.txt".to_string(),
+                    path: "/project".to_string(),
+                    content: Some("brh26-raced-create\n".to_string()),
+                    author_email: None,
+                    author_username: Some("alice".to_string()),
+                    skip_build: true,
+                    mode: EditCLMode::TryReuse(Some(fx.cl_link.clone())),
+                },
+                None,
+            )
+            .await
+            .expect_err("concurrently closed CL must fail explicit reuse");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("[code:409]"),
+            "expected [code:409] conflict error on create_monorepo_entry, got: {msg}"
+        );
+
+        // Case 2: save_file_edit
+        let second = fx
+            .service
+            .create_monorepo_entry(
+                CreateEntryInfo {
+                    is_directory: false,
+                    name: "seed2.txt".to_string(),
+                    path: "/project".to_string(),
+                    content: Some("brh26-seed-v2\n".to_string()),
+                    author_email: None,
+                    author_username: Some("alice".to_string()),
+                    skip_build: true,
+                    mode: EditCLMode::ForceCreate,
+                },
+                None,
+            )
+            .await
+            .expect("seed second open CL");
+        let cl_link_2 = second.cl_link.expect("second cl_link");
+        let storage_for_hook2 = fx.storage.clone();
+        let link_for_hook2 = cl_link_2.clone();
+        let _guard2 = set_before_reuse_lock_hook(cl_link_2.clone(), move || {
+            let stg = storage_for_hook2.clone();
+            let link = link_for_hook2.clone();
+            async move {
+                let cl = stg
+                    .cl_storage()
+                    .get_cl(&link)
+                    .await
+                    .expect("fetch CL2 in hook")
+                    .expect("CL2 exists in hook");
+                stg.cl_storage()
+                    .close_cl(cl)
+                    .await
+                    .expect("close CL2 concurrently");
+            }
+        });
+
+        let edit_err = fx
+            .service
+            .save_file_edit(
+                EditFilePayload {
+                    path: "/project/.gitkeep".to_string(),
+                    content: "brh26-raced-edit\n".to_string(),
+                    commit_message: "raced edit".to_string(),
+                    author_email: None,
+                    author_username: Some("alice".to_string()),
+                    skip_build: true,
+                    mode: EditCLMode::TryReuse(Some(cl_link_2)),
+                },
+                None,
+            )
+            .await
+            .expect_err("concurrently closed CL must fail save_file_edit explicit reuse");
+        let edit_msg = edit_err.to_string();
+        assert!(
+            edit_msg.contains("[code:409]"),
+            "expected [code:409] conflict error on save_file_edit, got: {edit_msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn concurrent_close_rejection_keeps_object_rows() {
+        let fx = setup_fixture().await;
+        let counts_before = object_row_counts(&fx.storage).await;
+
+        let storage_for_hook = fx.storage.clone();
+        let link_for_hook = fx.cl_link.clone();
+        let _guard = set_before_reuse_lock_hook(fx.cl_link.clone(), move || {
+            let stg = storage_for_hook.clone();
+            let link = link_for_hook.clone();
+            async move {
+                let cl = stg
+                    .cl_storage()
+                    .get_cl(&link)
+                    .await
+                    .expect("fetch CL in hook")
+                    .expect("CL exists in hook");
+                stg.cl_storage()
+                    .close_cl(cl)
+                    .await
+                    .expect("close CL concurrently");
+            }
+        });
+
+        let err = fx
+            .service
+            .create_monorepo_entry(
+                CreateEntryInfo {
+                    is_directory: false,
+                    name: "no-rows.txt".to_string(),
+                    path: "/project".to_string(),
+                    content: Some("brh26-row-guard-payload\n".to_string()),
+                    author_email: None,
+                    author_username: Some("alice".to_string()),
+                    skip_build: true,
+                    mode: EditCLMode::TryReuse(Some(fx.cl_link.clone())),
+                },
+                None,
+            )
+            .await
+            .expect_err("concurrent close must reject");
+        assert!(err.to_string().contains("[code:409]"), "{err}");
+
+        let counts_after = object_row_counts(&fx.storage).await;
+        assert_eq!(
+            counts_after, counts_before,
+            "rejected concurrent-close explicit reuse must not insert mega_blob/mega_tree/mega_commit rows"
+        );
+        let cl = fx
+            .storage
+            .cl_storage()
+            .get_cl(&fx.cl_link)
+            .await
+            .expect("get_cl")
+            .expect("CL exists");
+        assert_eq!(cl.status, MergeStatusEnum::Closed);
+        assert_eq!(cl.to_hash, fx.initial_to_hash);
+    }
+
+    #[tokio::test]
+    async fn concurrent_close_rejection_keeps_object_storage() {
+        let fx = setup_fixture().await;
+
+        // Positive witness: seed blob exists at the exact sharded local object-storage path.
+        let seed_rel = git_object_rel_path(&fx.seed_blob_oid);
+        let files_before = collect_files_recursive(&fx.object_root);
+        assert!(
+            files_before.contains(&seed_rel) && fx.object_root.join(&seed_rel).is_file(),
+            "positive witness failed: seeded blob {} not found under {} (observed: {:?})",
+            seed_rel.display(),
+            fx.object_root.display(),
+            files_before
+        );
+
+        let rejected_content = "brh26-rejected-blob-must-not-hit-object-storage\n";
+        let new_blob_oid = Blob::from_content(rejected_content).id.to_string();
+        let new_blob_rel = git_object_rel_path(&new_blob_oid);
+        assert!(
+            !files_before.contains(&new_blob_rel),
+            "test invariant: rejected blob must not pre-exist"
+        );
+
+        let storage_for_hook = fx.storage.clone();
+        let link_for_hook = fx.cl_link.clone();
+        let _guard = set_before_reuse_lock_hook(fx.cl_link.clone(), move || {
+            let stg = storage_for_hook.clone();
+            let link = link_for_hook.clone();
+            async move {
+                let cl = stg
+                    .cl_storage()
+                    .get_cl(&link)
+                    .await
+                    .expect("fetch CL in hook")
+                    .expect("CL exists in hook");
+                stg.cl_storage()
+                    .close_cl(cl)
+                    .await
+                    .expect("close CL concurrently");
+            }
+        });
+
+        let err = fx
+            .service
+            .create_monorepo_entry(
+                CreateEntryInfo {
+                    is_directory: false,
+                    name: "no-object.txt".to_string(),
+                    path: "/project".to_string(),
+                    content: Some(rejected_content.to_string()),
+                    author_email: None,
+                    author_username: Some("alice".to_string()),
+                    skip_build: true,
+                    mode: EditCLMode::TryReuse(Some(fx.cl_link.clone())),
+                },
+                None,
+            )
+            .await
+            .expect_err("concurrent close must reject before put_objects");
+        assert!(err.to_string().contains("[code:409]"), "{err}");
+
+        let files_after = collect_files_recursive(&fx.object_root);
+        assert!(
+            !files_after.contains(&new_blob_rel) && !fx.object_root.join(&new_blob_rel).exists(),
+            "rejected new_blob OID sharded path {} must not exist in object storage",
+            new_blob_rel.display()
+        );
+        assert_eq!(
+            files_after, files_before,
+            "local object root file set must remain identical after concurrent-close rejection"
+        );
+
+        // Also verify save_file_edit under concurrent close writes zero objects.
+        let second = fx
+            .service
+            .create_monorepo_entry(
+                CreateEntryInfo {
+                    is_directory: false,
+                    name: "seed-edit.txt".to_string(),
+                    path: "/project".to_string(),
+                    content: Some("brh26-seed-edit-v1\n".to_string()),
+                    author_email: None,
+                    author_username: Some("alice".to_string()),
+                    skip_build: true,
+                    mode: EditCLMode::ForceCreate,
+                },
+                None,
+            )
+            .await
+            .expect("seed second CL");
+        let cl_link_2 = second.cl_link.expect("second cl_link");
+        let files_before_edit = collect_files_recursive(&fx.object_root);
+        let rejected_edit_content = "brh26-rejected-edit-blob-must-not-hit-object-storage\n";
+        let edit_blob_oid = Blob::from_content(rejected_edit_content).id.to_string();
+        let edit_blob_rel = git_object_rel_path(&edit_blob_oid);
+        assert!(!files_before_edit.contains(&edit_blob_rel));
+
+        let storage_for_hook2 = fx.storage.clone();
+        let link_for_hook2 = cl_link_2.clone();
+        let _guard2 = set_before_reuse_lock_hook(cl_link_2.clone(), move || {
+            let stg = storage_for_hook2.clone();
+            let link = link_for_hook2.clone();
+            async move {
+                let cl = stg
+                    .cl_storage()
+                    .get_cl(&link)
+                    .await
+                    .expect("fetch CL2 in hook")
+                    .expect("CL2 exists in hook");
+                stg.cl_storage()
+                    .close_cl(cl)
+                    .await
+                    .expect("close CL2 concurrently");
+            }
+        });
+
+        let edit_err = fx
+            .service
+            .save_file_edit(
+                EditFilePayload {
+                    path: "/project/.gitkeep".to_string(),
+                    content: rejected_edit_content.to_string(),
+                    commit_message: "rejected concurrent close edit".to_string(),
+                    author_email: None,
+                    author_username: Some("alice".to_string()),
+                    skip_build: true,
+                    mode: EditCLMode::TryReuse(Some(cl_link_2)),
+                },
+                None,
+            )
+            .await
+            .expect_err("concurrent close on save_file_edit must reject before put_objects");
+        assert!(edit_err.to_string().contains("[code:409]"), "{edit_err}");
+
+        let files_after_edit = collect_files_recursive(&fx.object_root);
+        assert!(
+            !files_after_edit.contains(&edit_blob_rel)
+                && !fx.object_root.join(&edit_blob_rel).exists(),
+            "rejected save_file_edit new_blob {} must not exist in object storage",
+            edit_blob_rel.display()
+        );
+        assert_eq!(files_after_edit, files_before_edit);
     }
 }
