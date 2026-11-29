@@ -636,6 +636,55 @@ pub fn classify_operator_abort(
     }
 }
 
+/// Fixed, allowlisted HTTP 200 response DTO for operator `abort` (`OX-135`, `OX-16`).
+///
+/// Exposes strictly `binding_id`, frozen Q7 `state`, `aborted`, `noop`, and
+/// fixed static `outcome` label — never carries operator tokens, vault secrets,
+/// SSH keys, or raw diagnostic stderr.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct GithubSyncAbortResponseDto {
+    pub binding_id: String,
+    pub state: GithubSyncBindingState,
+    pub aborted: bool,
+    pub noop: bool,
+    pub outcome: String,
+}
+
+impl GithubSyncAbortResponseDto {
+    pub fn aborted(binding_id: &str) -> Self {
+        Self {
+            binding_id: safe_audit_label(binding_id).to_owned(),
+            state: GithubSyncBindingState::Parked,
+            aborted: true,
+            noop: false,
+            outcome: "aborted".to_owned(),
+        }
+    }
+}
+
+/// Map an `OX-110` inactive abort classification (`idle`, `parked`, `disabled`)
+/// to its fixed, idempotent HTTP 200 DTO (`OX-135` AC-1..AC-8).
+pub fn project_abort_noop_response(
+    binding_id: &str,
+    noop_state: AbortNoopState,
+) -> (axum::http::StatusCode, GithubSyncAbortResponseDto) {
+    let outcome = match noop_state {
+        AbortNoopState::Idle => "noop_idle",
+        AbortNoopState::Parked => "noop_parked",
+        AbortNoopState::Disabled => "noop_disabled",
+    };
+    (
+        axum::http::StatusCode::OK,
+        GithubSyncAbortResponseDto {
+            binding_id: safe_audit_label(binding_id).to_owned(),
+            state: noop_state.as_binding_state(),
+            aborted: false,
+            noop: true,
+            outcome: outcome.to_owned(),
+        },
+    )
+}
+
 /// Mount `[github_sync]` operator HTTP routes under `/api/v1` (`OX-15`).
 pub fn routers() -> OpenApiRouter<MonoApiServiceState> {
     OpenApiRouter::new().routes(routes!(get_binding_status))
@@ -1992,5 +2041,100 @@ mod tests {
             before, after,
             "noop abort classification must not mutate cursor"
         );
+    }
+
+    /// `OX-135` VER-1 (AC-1..AC-4): `idle`, `parked`, and `disabled` no-op abort
+    /// states each map idempotently to HTTP 200 with strictly fixed DTO fields.
+    #[test]
+    fn abort_noop_states_are_idempotent() {
+        use super::{AbortNoopState, GithubSyncBindingState, project_abort_noop_response};
+
+        for (noop_state, expected_state, expected_outcome) in [
+            (
+                AbortNoopState::Idle,
+                GithubSyncBindingState::Idle,
+                "noop_idle",
+            ),
+            (
+                AbortNoopState::Parked,
+                GithubSyncBindingState::Parked,
+                "noop_parked",
+            ),
+            (
+                AbortNoopState::Disabled,
+                GithubSyncBindingState::Disabled,
+                "noop_disabled",
+            ),
+        ] {
+            let (s1, d1) = project_abort_noop_response("core", noop_state);
+            let (s2, d2) = project_abort_noop_response("core", noop_state);
+            assert_eq!(s1, StatusCode::OK);
+            assert_eq!(s1, s2);
+            assert_eq!(d1, d2, "repeat noop abort projection must be identical");
+            assert_eq!(d1.binding_id, "core");
+            assert_eq!(d1.state, expected_state);
+            assert!(!d1.aborted);
+            assert!(d1.noop);
+            assert_eq!(d1.outcome, expected_outcome);
+
+            let val = serde_json::to_value(&d1).expect("serialize abort dto");
+            let mut keys: Vec<&str> = val
+                .as_object()
+                .unwrap()
+                .keys()
+                .map(String::as_str)
+                .collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                vec!["aborted", "binding_id", "noop", "outcome", "state"],
+                "AC-4: response must contain ONLY fixed DTO fields: {val}"
+            );
+        }
+    }
+
+    /// `OX-135` VER-2 (AC-5..AC-8): no-op abort HTTP 200 response never contains
+    /// operator tokens, vault secrets, SSH keys, or raw diagnostic stderr.
+    #[tokio::test]
+    async fn abort_noop_response_redacts_credentials_and_stderr() {
+        use axum::{Json, response::IntoResponse};
+
+        use super::{AbortNoopState, project_abort_noop_response};
+
+        let op_token = "ox135-operator-token-secret";
+        let vault_secret = "vault://secret/config/prod/github_sync/ssh_key#value";
+        let ssh_secret = "-----BEGIN OPENSSH PRIVATE KEY-----AAAA";
+        let raw_stderr = "remote: fatal: unpack failed stderr trace";
+
+        let (status, dto) = project_abort_noop_response("core", AbortNoopState::Parked);
+        let resp = (status, Json(dto)).into_response();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8(
+            axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(!body.contains(op_token), "AC-5: {body}");
+        assert!(!body.contains(vault_secret), "AC-6: {body}");
+        assert!(!body.contains(ssh_secret), "AC-7: {body}");
+        assert!(!body.contains(raw_stderr), "AC-8: {body}");
+
+        for (ac, tainted) in [
+            ("AC-5", format!("Bearer {op_token}")),
+            ("AC-6", vault_secret.to_owned()),
+            ("AC-7", ssh_secret.to_owned()),
+            ("AC-8", raw_stderr.to_owned()),
+        ] {
+            let (st, d) = project_abort_noop_response(&tainted, AbortNoopState::Disabled);
+            assert_eq!(st, StatusCode::OK);
+            let s = serde_json::to_string(&d).unwrap();
+            assert!(!s.contains(&tainted), "{ac}: leaked tainted input: {s}");
+            assert!(
+                s.contains("[REDACTED]"),
+                "{ac}: must redact tainted input: {s}"
+            );
+        }
     }
 }

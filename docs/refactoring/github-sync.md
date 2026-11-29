@@ -1077,7 +1077,9 @@ only on a later cursor CAS (success or Q4 self-complete). Policy
 abort (nothing sent) may clear `in_flight` without a CAS. `parked` and `disabled` abort are idempotent 200 (no cursor write); pure
 inactive-state classification (`idle` / `parked` / `disabled`) is implemented by
 `classify_operator_abort` (`OX-110`, `src/api/router/github_sync.rs`) with zero
-worker cancels, cursor writes, or receive-pack sends.
+worker cancels, cursor writes, or receive-pack sends, and projected to the fixed
+HTTP 200 DTO `GithubSyncAbortResponseDto` by `project_abort_noop_response`
+(`OX-135`, strictly omitting tokens, vault/SSH secrets, and raw stderr).
 
 ### AC-5 — `abort` observable results
 
