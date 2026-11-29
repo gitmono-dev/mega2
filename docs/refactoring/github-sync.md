@@ -1082,21 +1082,39 @@ expected` on ciphertext; extending `libvault::Backend` in this
 plan; accepting the residual window forever; Redis fencing without
 a SQL claim (still last-writer-wins on `save`).
 
-### AC-7 — receiving-plan handoff
+### AC-7 — receiving-plan handoff & Q8 targeted repair runbook (`OX-64` / `OX-04` / `OX-31` / `OX-13` / `OX-236` / `OX-32` / `OX-08` / `OX-07`)
 
-DEP-01 (or the vault follow-up it names) must:
+Track 1 of `plan-20260920` has landed Q8:
 
-1. Add `vault_create_once` + `claim_create_once` (AC-1). Keep `save`.
-2. First-init of `ensure_server_signing_key`: fence `ACTIVE_POINTER`
-   **before** any of the three `write_secret`s; Conflict → read
-   pointer only (AC-2).
-3. First-init of `github_sync::key::ensure`: fence the configured
-   secret name the same way (AC-3).
-4. Leave generic KV and rotation on `write_secret`.
-5. Implement github_sync cursor CAS as SQL `UPDATE … WHERE`, not
-   vault and not this fence.
-6. Repair: stop replicas, delete fence row **and** vault secrets,
-   bootstrap one replica (GS-16).
+1. `vault_create_once` (`logical_name TEXT PRIMARY KEY`, `created_at TIMESTAMPTZ NOT NULL`) added by forward-only migration `m20261129_000100_vault_create_once`, plus `VaultStorage::claim_create_once` (`INSERT … ON CONFLICT (logical_name) DO NOTHING`, returning `CreateOnceFence::Applied | Conflict` and propagating SQL errors verbatim) and `VaultCore::claim_create_once`. Generic `VaultStorage::save` and `VaultCore::write_secret` stay last-writer-wins.
+2. `ensure_server_signing_key` first-init claims `ACTIVE_POINTER` before writing key entry, `KEY_INDEX`, and `ACTIVE_POINTER`; `Conflict` reads `ACTIVE_POINTER` only and fails closed if missing. Rotation (`rotate_server_signing_key`) remains operator-driven outside the fence.
+3. `github_sync::key::ensure` first-init claims the resolved physical `SecretRef::secret_name()` (shared across `#field` aliases); `Conflict` reads only and fails closed if missing.
+4. Full `config vault reset --force` calls `VaultStorage::reset_all_with_claims` to clear `vault` and `vault_create_once` in a single SQL transaction and backs up `core_key.json` to a non-colliding `json.bak.<timestamp>[.<seq>]` path.
+
+#### 定向修复手册（OX-32：部分初始化或 claim 残留）
+
+当赢家在写入 `vault_create_once` 后、写入目标 secret 前崩溃（例如 `ACTIVE_POINTER` 或某个 `github_sync` `SecretRef::secret_name()` 的 fence 已存在但对应 secret 缺失），启动期会 fail-closed 拒绝启动。**严禁**将全量 `config vault reset --force` 用作局部修复——全量 reset 会删除全库 vault secret 以及所有历史 server-signing `keys/*` 与 `KEY_INDEX`，导致既有签名无法验证。
+
+按以下可执行步骤做定向修复：
+
+1. **停所有副本**（`service http` / `service ssh` / `service multi` 全部停止）。
+2. **备份现场**：备份目标数据库 `vault` 与 `vault_create_once` 表（以及对应 `core_key.json`），核对报错中指出的精确 `logical_name`（`ACTIVE_POINTER` 对应 `server-signing/active`，GitHub 同步私钥对应解析后的物理 `SecretRef::secret_name()`，不含 `#field`）。
+3. **只读确认目标行**（绝不触碰其它命名空间或历史 server-signing 密钥）：
+   ```sql
+   SELECT logical_name, created_at FROM vault_create_once WHERE logical_name = '<logical_name>';
+   SELECT id, key FROM vault WHERE key LIKE '%<logical_name>%';
+   ```
+4. **受控事务仅删除该 `logical_name` 的 fence 与未完成 secret**（若历史 `server-signing` 的 `keys/*` 与 `index` 仍用于验证旧提交签名，必须保留，不得删除）：
+   ```sql
+   BEGIN;
+   DELETE FROM vault_create_once WHERE logical_name = '<logical_name>';
+   -- 仅当存在对应未完成/损坏的目标 secret 时，再按精确路径删除该条：
+   -- DELETE FROM vault WHERE key = 'logical/<mount-uuid>/<logical_name>';
+   COMMIT;
+   ```
+5. **单副本重启与复核**：仅启动**单副本**触发重新自举并核对启动成功与日志输出；若是 `github_sync` SSH 私钥，须把新公钥重新登记到 GitHub 机器账号后再恢复多副本。若涉及 `server-signing`，核对历史公钥列表（`list_server_signing_public_keys`）仍包含所有既有历史密钥。
+
+5. Implement github_sync cursor CAS as SQL `UPDATE … WHERE`, not vault and not this fence.
 
 ## 凭证
 

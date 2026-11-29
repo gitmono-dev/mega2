@@ -164,6 +164,7 @@ mod m20261015_000300_trace_projection;
 mod m20261015_000400_trace_legacy_purge;
 mod m20261111_000100_trace_legacy_fence_schema;
 mod m20261124_000100_add_cl_ci_check_columns;
+mod m20261129_000100_vault_create_once;
 pub(crate) mod qualified_native_runtime_upgrade;
 mod runner;
 pub mod traces_maintenance;
@@ -367,6 +368,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261015_000400_trace_legacy_purge::Migration),
             Box::new(m20261111_000100_trace_legacy_fence_schema::Migration),
             Box::new(m20261124_000100_add_cl_ci_check_columns::Migration),
+            Box::new(m20261129_000100_vault_create_once::Migration),
         ]
     }
 }
@@ -1373,6 +1375,7 @@ mod tests {
             "m20261015_000400_trace_legacy_purge",
             "m20261111_000100_trace_legacy_fence_schema",
             "m20261124_000100_add_cl_ci_check_columns",
+            "m20261129_000100_vault_create_once",
         ]
         .map(str::to_owned);
         assert_eq!(
@@ -1636,5 +1639,185 @@ mod tests {
             .unwrap()
             .expect("canonical lookup hits the rewritten row");
         assert_eq!(found.id, 21);
+    }
+
+    #[tokio::test]
+    async fn vault_create_once_registered_and_replayable() {
+        use crate::jupiter::{
+            storage::{
+                base_storage::{BaseStorage, StorageConnector},
+                vault_storage::VaultStorage,
+            },
+            tests::test_blank_db_connection,
+        };
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_blank_db_connection(temp.path()).await;
+
+        // Apply all migrations prior to vault_create_once so we can seed pre-existing vault rows.
+        let all = Migrator::migrations();
+        let target_name = "m20261129_000100_vault_create_once";
+        assert_eq!(
+            all.last().map(|m| m.name()),
+            Some(target_name),
+            "vault_create_once migration must be appended at the tail"
+        );
+        let prior_count = (all.len() - 1) as u32;
+        Migrator::up(&db, Some(prior_count))
+            .await
+            .expect("apply prior migrations");
+
+        let vault = VaultStorage {
+            base: BaseStorage::new(std::sync::Arc::new(db.clone())),
+        };
+        vault
+            .save("preexisting/key-a", b"ciphertext-a".to_vec())
+            .await
+            .expect("seed existing vault row a");
+        vault
+            .save("preexisting/key-b", b"ciphertext-b".to_vec())
+            .await
+            .expect("seed existing vault row b");
+
+        // First non-destructive apply creates vault_create_once and preserves existing vault rows.
+        apply_migrations(&db, false)
+            .await
+            .expect("first apply_migrations");
+        assert!(
+            scalar_bool(
+                &db,
+                "SELECT EXISTS (
+                    SELECT 1
+                    FROM information_schema.columns
+                    WHERE table_schema = current_schema()
+                      AND table_name = 'vault_create_once'
+                      AND column_name = 'logical_name'
+                ) AND EXISTS (
+                    SELECT 1
+                    FROM information_schema.columns
+                    WHERE table_schema = current_schema()
+                      AND table_name = 'vault_create_once'
+                      AND column_name = 'created_at'
+                ) AS v"
+            )
+            .await,
+            "vault_create_once table must have logical_name and created_at columns"
+        );
+        assert_eq!(
+            vault
+                .load("preexisting/key-a")
+                .await
+                .expect("load a")
+                .expect("row a")
+                .value,
+            b"ciphertext-a"
+        );
+        assert_eq!(
+            vault
+                .load("preexisting/key-b")
+                .await
+                .expect("load b")
+                .expect("row b")
+                .value,
+            b"ciphertext-b"
+        );
+
+        // Replay is idempotent and preserves existing vault rows.
+        apply_migrations(&db, false)
+            .await
+            .expect("replay apply_migrations");
+        assert_eq!(
+            vault
+                .load("preexisting/key-a")
+                .await
+                .expect("load a after replay")
+                .expect("row a")
+                .value,
+            b"ciphertext-a"
+        );
+        assert_eq!(
+            vault
+                .load("preexisting/key-b")
+                .await
+                .expect("load b after replay")
+                .expect("row b")
+                .value,
+            b"ciphertext-b"
+        );
+    }
+
+    #[tokio::test]
+    async fn vault_create_once_retry_preserves_existing_vault() {
+        use crate::jupiter::{
+            storage::{
+                base_storage::{BaseStorage, StorageConnector},
+                vault_storage::VaultStorage,
+            },
+            tests::test_blank_db_connection,
+        };
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_blank_db_connection(temp.path()).await;
+
+        let prior_count = (Migrator::migrations().len() - 1) as u32;
+        Migrator::up(&db, Some(prior_count))
+            .await
+            .expect("apply prior migrations");
+
+        let vault = VaultStorage {
+            base: BaseStorage::new(std::sync::Arc::new(db.clone())),
+        };
+        vault
+            .save("preexisting/retry-key", b"ciphertext-retry".to_vec())
+            .await
+            .expect("seed existing vault row");
+
+        // Inject a CREATE TABLE collision via a conflicting domain of the same name
+        // (a domain occupies pg_type without pg_class, so CREATE TABLE IF NOT EXISTS fails).
+        db.execute_unprepared("CREATE DOMAIN vault_create_once AS INT")
+            .await
+            .expect("inject conflicting domain");
+        assert!(
+            apply_migrations(&db, false).await.is_err(),
+            "migration must fail when vault_create_once name is blocked by a conflicting domain"
+        );
+        assert_eq!(
+            vault
+                .load("preexisting/retry-key")
+                .await
+                .expect("load after failure")
+                .expect("row after failure")
+                .value,
+            b"ciphertext-retry"
+        );
+
+        // Repair the conflicting object and retry forward-only migration.
+        db.execute_unprepared("DROP DOMAIN vault_create_once")
+            .await
+            .expect("remove conflicting domain");
+        apply_migrations(&db, false)
+            .await
+            .expect("retry apply_migrations after repair");
+        assert!(
+            scalar_bool(
+                &db,
+                "SELECT EXISTS (
+                    SELECT 1
+                    FROM information_schema.tables
+                    WHERE table_schema = current_schema()
+                      AND table_name = 'vault_create_once'
+                ) AS v"
+            )
+            .await
+        );
+        assert_eq!(
+            vault
+                .load("preexisting/retry-key")
+                .await
+                .expect("load after retry")
+                .expect("row after retry")
+                .value,
+            b"ciphertext-retry"
+        );
     }
 }

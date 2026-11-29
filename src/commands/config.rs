@@ -1605,6 +1605,197 @@ mod tests {
         let source = cedar_enforcement_winning_source(Some(&path), None);
         assert_eq!(source, "default");
     }
+
+    #[tokio::test]
+    #[allow(clippy::await_holding_lock)]
+    async fn vault_reset_claim_failure_recovery() {
+        use std::os::unix::fs::PermissionsExt;
+
+        use crate::{
+            config::testing::EnvVarGuard,
+            jupiter::{storage::vault_storage::CreateOnceFence, tests::test_db_config},
+        };
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let (db_config, _schema) = test_db_config(temp.path()).await;
+
+        // Isolate Config::load_vault_bootstrap_with_profile from MEGA_DATABASE__* env vars
+        // exported by `.env.test` so exec_vault_reset targets this test's isolated schema.
+        let lock = env_lock();
+        let _db_url_guard = EnvVarGuard::remove(&lock, "MEGA_DATABASE__DB_URL");
+        let _db_type_guard = EnvVarGuard::remove(&lock, "MEGA_DATABASE__DB_TYPE");
+
+        let config_path = temp.path().join("config.toml");
+        std::fs::write(
+            &config_path,
+            format!(
+                "[database]\n\
+                 db_type = \"postgres\"\n\
+                 db_url = \"{}\"\n\
+                 max_connection = {}\n\
+                 min_connection = {}\n\
+                 acquire_timeout = {}\n\
+                 connect_timeout = {}\n\
+                 sqlx_logging = {}\n",
+                db_config.db_url,
+                db_config.max_connection,
+                db_config.min_connection,
+                db_config.acquire_timeout,
+                db_config.connect_timeout,
+                db_config.sqlx_logging,
+            ),
+        )
+        .expect("write minimal vault bootstrap config");
+
+        let vault_dir = temp.path().join("vault-dir");
+        std::fs::create_dir_all(&vault_dir).expect("create vault dir");
+        let key_path = vault_dir.join("core_key.json");
+
+        // Bootstrap vault and insert a create-once fence.
+        let vault = VaultCore::from_database_config(&db_config, key_path.clone())
+            .await
+            .expect("bootstrap vault");
+        assert_eq!(
+            vault
+                .claim_create_once("ox13/cmd-fence")
+                .await
+                .expect("claim fence"),
+            CreateOnceFence::Applied
+        );
+
+        // AC-4: omitting `--force` is rejected by CLI parser and by exec_vault_reset before VaultCore::reset.
+        let missing_force = cli()
+            .try_get_matches_from(["config", "vault", "reset"])
+            .expect_err("omitting --force must fail CLI parse");
+        assert_eq!(
+            missing_force.kind(),
+            clap::error::ErrorKind::MissingRequiredArgument
+        );
+        let no_force_cmd =
+            Command::new("reset").arg(Arg::new("force").long("force").action(ArgAction::SetTrue));
+        let no_force_matches = no_force_cmd
+            .try_get_matches_from(["reset"])
+            .expect("synthetic matches without --force");
+        let err = exec_vault_reset(
+            CommandContext {
+                config_path: Some(config_path.clone()),
+                ..CommandContext::default()
+            },
+            &no_force_matches,
+        )
+        .await
+        .expect_err("exec_vault_reset without --force must fail before entering VaultCore::reset");
+        assert!(
+            err.to_string().contains("--force"),
+            "unexpected error: {err}"
+        );
+        // Fence must still be present (VaultCore::reset was never entered).
+        assert_eq!(
+            vault
+                .claim_create_once("ox13/cmd-fence")
+                .await
+                .expect("fence untouched"),
+            CreateOnceFence::Conflict
+        );
+
+        // AC-5: core key backup failure keeps a failed terminal state (non-zero/Err).
+        // Make parent directory read-only so renaming core_key.json to its backup fails.
+        std::fs::set_permissions(&vault_dir, std::fs::Permissions::from_mode(0o555))
+            .expect("make vault_dir read-only");
+        let matches = cli()
+            .try_get_matches_from([
+                "config",
+                "vault",
+                "reset",
+                "--force",
+                "--key-path",
+                key_path.to_str().expect("utf8 key path"),
+            ])
+            .expect("parse reset --force");
+        let Some(("vault", vault_args)) = matches.subcommand() else {
+            panic!("vault subcommand");
+        };
+        let Some(("reset", reset_args)) = vault_args.subcommand() else {
+            panic!("reset subcommand");
+        };
+        let backup_err = exec_vault_reset(
+            CommandContext {
+                config_path: Some(config_path.clone()),
+                ..CommandContext::default()
+            },
+            reset_args,
+        )
+        .await
+        .expect_err("backup failure must fail command");
+        assert!(
+            !backup_err.to_string().is_empty(),
+            "backup error must carry diagnostics"
+        );
+        assert!(
+            key_path.exists(),
+            "original core key file remains in place when rename fails"
+        );
+
+        // AC-6: core key rebuild failure (parent path is a regular file, so prepare_key_dir / write fails)
+        // keeps a failed terminal state.
+        std::fs::set_permissions(&vault_dir, std::fs::Permissions::from_mode(0o755))
+            .expect("restore vault_dir perms");
+        let not_a_dir = temp.path().join("not-a-dir");
+        std::fs::write(&not_a_dir, b"blocker").expect("write file blocker");
+        let unbuildable_key_path = not_a_dir.join("core_key.json");
+        let rebuild_matches = cli()
+            .try_get_matches_from([
+                "config",
+                "vault",
+                "reset",
+                "--force",
+                "--key-path",
+                unbuildable_key_path.to_str().expect("utf8 key path"),
+            ])
+            .expect("parse reset --force with unbuildable key path");
+        let Some(("vault", rebuild_vault_args)) = rebuild_matches.subcommand() else {
+            panic!("vault subcommand");
+        };
+        let Some(("reset", rebuild_reset_args)) = rebuild_vault_args.subcommand() else {
+            panic!("reset subcommand");
+        };
+        let rebuild_err = exec_vault_reset(
+            CommandContext {
+                config_path: Some(config_path.clone()),
+                ..CommandContext::default()
+            },
+            rebuild_reset_args,
+        )
+        .await
+        .expect_err("rebuild failure must fail command");
+        assert!(
+            !rebuild_err.to_string().is_empty(),
+            "rebuild error must carry diagnostics"
+        );
+
+        // Recovery: rerun `config vault reset --force` with writable key_path.
+        exec_vault_reset(
+            CommandContext {
+                config_path: Some(config_path),
+                ..CommandContext::default()
+            },
+            reset_args,
+        )
+        .await
+        .expect("recovery reset must succeed");
+        assert!(key_path.exists(), "recovered core key file must exist");
+
+        let recovered = VaultCore::from_database_config(&db_config, key_path)
+            .await
+            .expect("open recovered vault");
+        assert_eq!(
+            recovered
+                .claim_create_once("ox13/cmd-fence")
+                .await
+                .expect("claim after recovery"),
+            CreateOnceFence::Applied
+        );
+    }
 }
 
 #[cfg(test)]

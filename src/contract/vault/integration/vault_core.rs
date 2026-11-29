@@ -36,7 +36,7 @@ use crate::{
         Storage,
         base_storage::{BaseStorage, StorageConnector},
         init::database_connection,
-        vault_storage::VaultStorage,
+        vault_storage::{CreateOnceFence, VaultStorage},
     },
 };
 
@@ -492,6 +492,7 @@ async fn readonly_scan_leases(expiration: &Arc<ExpirationManager>) -> VaultResul
 #[derive(Clone)]
 pub struct VaultCore {
     rvault: Arc<RustyVault>,
+    vault_storage: VaultStorage,
     key: Arc<CoreKey>,
     runtime_tokens: Arc<RuntimeTokens>,
     audit: VaultAuditConfig,
@@ -603,22 +604,22 @@ impl VaultCore {
             .map_err(|e| VaultError::DatabaseStorage(e.to_string()))?;
         let connection = Arc::new(connection);
 
-        // Wipe the vault storage table first so that the next `config` call sees
-        // an uninitialized backend.
+        // Wipe the vault storage table and create-once fences in one SQL
+        // transaction so that the next `config` call sees an uninitialized
+        // backend and re-bootstrapped create-once keys can be claimed again.
         let vault_storage = VaultStorage {
             base: BaseStorage::new(connection.clone()),
         };
         vault_storage
-            .delete_all()
+            .reset_all_with_claims()
             .await
             .map_err(|e| VaultError::Reset(e.to_string()))?;
 
-        // Backup the old core key material rather than destroying it outright.
+        // Backup the old core key material rather than destroying it outright,
+        // picking a non-colliding backup path so repeated resets never overwrite
+        // an existing backup.
         let backup_path = if key_path.exists() {
-            let backup_path = key_path.with_extension(format!(
-                "json.bak.{}",
-                chrono::Utc::now().format("%Y%m%d%H%M%S")
-            ));
+            let backup_path = unique_core_key_backup_path(&key_path);
             fs::rename(&key_path, &backup_path).map_err(|source| VaultError::CoreKeyWrite {
                 path: backup_path.clone(),
                 source,
@@ -637,7 +638,7 @@ impl VaultCore {
             prepare_key_dir(dir)?;
         }
 
-        let backend: Arc<dyn Backend> = Arc::new(JupiterBackend::new(vault_storage));
+        let backend: Arc<dyn Backend> = Arc::new(JupiterBackend::new(vault_storage.clone()));
         let seal_config = libvault::core::SealConfig {
             secret_shares: 10,
             secret_threshold: 5,
@@ -714,6 +715,7 @@ impl VaultCore {
 
         Ok(Self {
             rvault,
+            vault_storage,
             key,
             runtime_tokens,
             audit: VaultAuditConfig::default(),
@@ -744,7 +746,7 @@ impl VaultCore {
         key_path: PathBuf,
     ) -> VaultResult<Self> {
         let backend = Arc::new(ReadonlyBackend::new(Arc::new(JupiterBackend::new(
-            vault_storage,
+            vault_storage.clone(),
         ))));
         let seal_config = libvault::core::SealConfig {
             secret_shares: 10,
@@ -787,11 +789,29 @@ impl VaultCore {
 
         Ok(Self {
             rvault: rvault.into(),
+            vault_storage,
             key: Arc::new(core_key),
             runtime_tokens,
             audit: VaultAuditConfig::default(),
             readonly: Some(backend),
         })
+    }
+
+    /// Acquire a SQL create-once fence for `logical_name` (`plan-20260920` /
+    /// `OX-31`). Distinguishes `Applied` (winner), `Conflict` (already claimed),
+    /// and propagated SQL / readonly errors. Does not change generic
+    /// `write_secret` or `VaultStorage::save` semantics.
+    pub async fn claim_create_once(
+        &self,
+        logical_name: &str,
+    ) -> Result<CreateOnceFence, MegaError> {
+        self.reject_if_readonly()?;
+        self.vault_storage.claim_create_once(logical_name).await
+    }
+
+    #[cfg(test)]
+    pub(crate) fn vault_storage(&self) -> &VaultStorage {
+        &self.vault_storage
     }
 
     /// Whether this handle was opened readonly.
@@ -1215,6 +1235,22 @@ fn append_audit_record(path: &Path, record: &serde_json::Value) -> std::io::Resu
     file.write_all(line.as_bytes())?;
     file.sync_all()?;
     Ok(())
+}
+
+fn unique_core_key_backup_path(key_path: &Path) -> PathBuf {
+    let ts = chrono::Utc::now().format("%Y%m%d%H%M%S");
+    let first = key_path.with_extension(format!("json.bak.{ts}"));
+    if !first.exists() {
+        return first;
+    }
+    let mut seq = 1u64;
+    loop {
+        let candidate = key_path.with_extension(format!("json.bak.{ts}.{seq}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+        seq += 1;
+    }
 }
 
 #[async_trait]
@@ -2478,6 +2514,144 @@ mod tests {
         assert!(
             key_path.exists(),
             "original key file should not be removed on failed restore"
+        );
+    }
+
+    #[tokio::test]
+    async fn create_once_seam_preserves_legacy_writes() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let connection = Arc::new(test_db_connection(temp.path()).await);
+        apply_migrations(&connection, true)
+            .await
+            .expect("apply migrations");
+        let key_path = temp.path().join("core_key.json");
+        let vault = VaultCore::from_database_connection(connection.clone(), key_path.clone())
+            .await
+            .expect("bootstrap vault");
+
+        // AC-1: Applied -> Conflict -> propagated SQL error.
+        assert_eq!(
+            vault
+                .claim_create_once("ox31/test-fence")
+                .await
+                .expect("first claim"),
+            CreateOnceFence::Applied
+        );
+        assert_eq!(
+            vault
+                .claim_create_once("ox31/test-fence")
+                .await
+                .expect("second claim"),
+            CreateOnceFence::Conflict
+        );
+
+        // Readonly handle refuses claims before touching storage.
+        let readonly = VaultCore::open_readonly(
+            VaultStorage {
+                base: BaseStorage::new(connection.clone()),
+            },
+            key_path,
+        )
+        .await
+        .expect("open readonly");
+        assert!(
+            readonly.claim_create_once("ox31/readonly").await.is_err(),
+            "readonly VaultCore must reject claim_create_once"
+        );
+
+        // AC-2: generic write_secret keeps last-writer-wins behavior without ciphertext CAS.
+        let mut v1 = Map::new();
+        v1.insert("k".to_string(), Value::String("first".to_string()));
+        vault
+            .write_secret("ox31/generic", Some(v1))
+            .await
+            .expect("write v1");
+        let mut v2 = Map::new();
+        v2.insert("k".to_string(), Value::String("second".to_string()));
+        vault
+            .write_secret("ox31/generic", Some(v2))
+            .await
+            .expect("overwrite v2");
+        let loaded = vault
+            .read_secret("ox31/generic")
+            .await
+            .expect("read")
+            .expect("present");
+        assert_eq!(loaded.get("k").and_then(Value::as_str), Some("second"));
+
+        // Propagate SQL errors when the fence table is missing.
+        use sea_orm::ConnectionTrait;
+        connection
+            .execute_unprepared("DROP TABLE vault_create_once")
+            .await
+            .expect("drop fence table");
+        assert!(
+            vault.claim_create_once("ox31/sql-err").await.is_err(),
+            "missing fence table must propagate SQL error, not Conflict"
+        );
+    }
+
+    #[tokio::test]
+    async fn reset_clears_create_once_fences() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let (db_config, _schema) = test_db_config(temp.path()).await;
+        let key_path = temp.path().join("core_key.json");
+
+        let vault = VaultCore::from_database_config(&db_config, key_path.clone())
+            .await
+            .expect("initial bootstrap");
+        assert_eq!(
+            vault
+                .claim_create_once("ox13/fence")
+                .await
+                .expect("initial claim"),
+            CreateOnceFence::Applied
+        );
+        assert_eq!(
+            vault
+                .claim_create_once("ox13/fence")
+                .await
+                .expect("duplicate claim"),
+            CreateOnceFence::Conflict
+        );
+
+        // First reset clears both vault rows and claim fences and creates backup 1.
+        let (vault_after_1, backup_1) = VaultCore::reset(&db_config, key_path.clone())
+            .await
+            .expect("first reset");
+        let backup_1 = backup_1.expect("first reset must produce backup");
+        assert!(backup_1.exists(), "backup 1 must exist");
+        let backup_1_bytes = std::fs::read(&backup_1).expect("read backup 1");
+        assert_eq!(
+            vault_after_1
+                .claim_create_once("ox13/fence")
+                .await
+                .expect("claim after first reset"),
+            CreateOnceFence::Applied
+        );
+
+        // Immediate second reset within the same second must pick a distinct
+        // backup path and preserve backup 1 untouched (AC-3).
+        let (vault_after_2, backup_2) = VaultCore::reset(&db_config, key_path.clone())
+            .await
+            .expect("second reset");
+        let backup_2 = backup_2.expect("second reset must produce backup");
+        assert_ne!(
+            backup_1, backup_2,
+            "repeated reset must not overwrite existing core key backup"
+        );
+        assert!(backup_2.exists(), "backup 2 must exist");
+        assert_eq!(
+            std::fs::read(&backup_1).expect("re-read backup 1"),
+            backup_1_bytes,
+            "backup 1 contents must stay untouched after second reset"
+        );
+        assert_eq!(
+            vault_after_2
+                .claim_create_once("ox13/fence")
+                .await
+                .expect("claim after second reset"),
+            CreateOnceFence::Applied
         );
     }
 }
