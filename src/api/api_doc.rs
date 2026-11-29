@@ -38,7 +38,9 @@ pub const GITHUB_SYNC_TAG: &str = "GitHub Sync Operator";
     crate::api::router::github_sync::GithubSyncBindingState,
     crate::api::router::github_sync::GithubSyncStatusCoreDto,
     crate::api::router::github_sync::GithubSyncStatusResponseDto,
-    crate::api::router::github_sync::GithubSyncAbortResponseDto
+    crate::api::router::github_sync::GithubSyncAbortResponseDto,
+    crate::api::router::github_sync::OperatorExpectedTipsRequest,
+    crate::api::router::github_sync::GithubSyncCursorResetResponseDto
 )))]
 pub struct ApiDoc;
 
@@ -73,6 +75,40 @@ mod tests {
         assert!(
             abort_schema.is_object(),
             "GithubSyncAbortResponseDto must be in OpenAPI components"
+        );
+    }
+
+    /// `OX-17` VER-3: OpenAPI documents `POST /api/v1/github-sync/bindings/{id}/cursor-reset`
+    /// with request body (`OperatorExpectedTipsRequest`) and 200/401/403/404/409/500 schemas.
+    #[test]
+    fn operator_cursor_reset_openapi_schema() {
+        let doc = OpenApiRouter::with_openapi(ApiDoc::openapi())
+            .nest("/api/v1", crate::api::router::github_sync::routers())
+            .split_for_parts()
+            .1;
+        let json = serde_json::to_value(&doc).expect("serialize openapi");
+        let post_op = &json["paths"]["/api/v1/github-sync/bindings/{id}/cursor-reset"]["post"];
+        assert!(
+            post_op.is_object(),
+            "POST /api/v1/github-sync/bindings/{{id}}/cursor-reset must be documented in OpenAPI: {json}"
+        );
+        assert!(
+            post_op["requestBody"].is_object(),
+            "cursor-reset OpenAPI must declare requestBody: {post_op}"
+        );
+        for status in ["200", "401", "403", "404", "409", "500"] {
+            assert!(
+                post_op["responses"][status].is_object(),
+                "missing HTTP {status} response on operator cursor-reset OpenAPI schema: {post_op}"
+            );
+        }
+        assert!(
+            json["components"]["schemas"]["OperatorExpectedTipsRequest"].is_object(),
+            "OperatorExpectedTipsRequest must be in OpenAPI components"
+        );
+        assert!(
+            json["components"]["schemas"]["GithubSyncCursorResetResponseDto"].is_object(),
+            "GithubSyncCursorResetResponseDto must be in OpenAPI components"
         );
     }
 }

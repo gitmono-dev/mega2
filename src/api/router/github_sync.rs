@@ -1055,11 +1055,180 @@ pub async fn revalidate_operator_expected_tips(
     })
 }
 
-/// Mount `[github_sync]` operator HTTP routes under `/api/v1` (`OX-15`, `OX-16`).
+/// Fixed, redacted HTTP 200 response DTO for `POST .../cursor-reset` (`OX-17`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct GithubSyncCursorResetResponseDto {
+    pub binding_id: String,
+    pub state: GithubSyncBindingState,
+    pub last_pushed: String,
+    pub generation: i64,
+    pub outcome: String,
+}
+
+/// Orchestrate operator `cursor-reset` across `OX-37` auth, `OX-45` preflight,
+/// `OX-78` live two-tip revalidation, `OX-46` fail-closed named audit, and
+/// `OX-137` no-push cursor CAS (`OX-17` AC-1..AC-8).
+pub async fn execute_operator_cursor_reset_with_revalidator<F, Fut>(
+    storage: &Storage,
+    headers: &HeaderMap,
+    binding_id: &str,
+    req: &OperatorExpectedTipsRequest,
+    revalidate: F,
+    audit_sink: &dyn OperatorAuditSink,
+) -> Result<(axum::http::StatusCode, GithubSyncCursorResetResponseDto), GithubSyncOperatorError>
+where
+    F: FnOnce(ValidatedExpectedTipsPreflight) -> Fut,
+    Fut: std::future::Future<Output = Result<RevalidatedOperatorTips, GithubSyncOperatorError>>,
+{
+    let config = storage.config();
+    // AC-2: OX-37 authorization specifically requiring `cursor_reset` scope on this binding.
+    let actor = authorize_operator_request(
+        &config.github_sync,
+        headers,
+        binding_id,
+        GithubSyncOperatorAction::CursorReset,
+    )?;
+
+    // AC-3: OX-45 shape, parked-state, and generation preflight (never writes cursor).
+    let preflight = preflight_operator_expected_tips(storage, binding_id, req).await?;
+
+    // AC-4: OX-78 live two-tip revalidation (fresh SSH advertise + fresh local `main`).
+    let revalidated = revalidate(preflight).await?;
+
+    // cursor-reset requires equal, non-zero remote & local tips (no receive-pack push).
+    if !revalidated.tips_equal() || revalidated.remote_tip() == ZERO_OID {
+        return Err(GithubSyncOperatorError::Conflict(
+            GithubSyncOperatorConflictKind::PreconditionMismatch,
+        ));
+    }
+
+    // AC-5: OX-46 fail-closed named audit BEFORE calling OX-137 cursor CAS.
+    let oid_prefix = &revalidated.local_oid()[..12.min(revalidated.local_oid().len())];
+    let key = OperatorAuditIdempotencyKey::parse(&format!(
+        "cursor_reset:{binding_id}:gen-{}:{oid_prefix}",
+        revalidated.observed_generation()
+    ))
+    .map_err(|_| GithubSyncOperatorError::Internal)?;
+    let audit_record = OperatorAuditRecord::new(&actor, key, OperatorAuditOutcomeCode::CursorReset);
+
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+    execute_audited_operator_write(audit_sink, &audit_record, || async {
+        // AC-6 & AC-7: zero receive-pack; invoke OX-137 single-SQL CAS.
+        match cursor_storage
+            .operator_cursor_reset_cas(
+                revalidated.binding_id(),
+                revalidated.observed_generation(),
+                revalidated.remote_tip(),
+                revalidated.local_oid(),
+            )
+            .await
+        {
+            Ok(updated) => Ok((
+                axum::http::StatusCode::OK,
+                GithubSyncCursorResetResponseDto {
+                    binding_id: safe_audit_label(binding_id).to_owned(),
+                    state: GithubSyncBindingState::Idle,
+                    last_pushed: updated
+                        .last_pushed
+                        .unwrap_or_else(|| revalidated.local_oid().to_owned()),
+                    generation: updated.generation,
+                    outcome: "cursor_reset".to_owned(),
+                },
+            )),
+            // AC-8: CAS contention failure maps cleanly to HTTP 409.
+            Err(CursorStorageError::PreconditionMismatch { .. }) => {
+                Err(GithubSyncOperatorError::Conflict(
+                    GithubSyncOperatorConflictKind::CursorCasConflict,
+                ))
+            }
+            Err(_) => Err(GithubSyncOperatorError::Internal),
+        }
+    })
+    .await
+}
+
+/// Production orchestration wrapper for `cursor-reset` using live `OX-78`
+/// revalidation (`OX-17` AC-1..AC-8).
+pub async fn execute_operator_cursor_reset(
+    storage: &Storage,
+    headers: &HeaderMap,
+    binding_id: &str,
+    req: &OperatorExpectedTipsRequest,
+    audit_sink: &dyn OperatorAuditSink,
+) -> Result<(axum::http::StatusCode, GithubSyncCursorResetResponseDto), GithubSyncOperatorError> {
+    execute_operator_cursor_reset_with_revalidator(
+        storage,
+        headers,
+        binding_id,
+        req,
+        |pre| revalidate_operator_expected_tips(storage, pre),
+        audit_sink,
+    )
+    .await
+}
+
+/// Operator `cursor-reset` HTTP endpoint (`OX-17` AC-1..AC-8).
+#[utoipa::path(
+    post,
+    path = "/github-sync/bindings/{id}/cursor-reset",
+    params(
+        ("id" = String, Path, description = "Configured github_sync binding ID")
+    ),
+    request_body = OperatorExpectedTipsRequest,
+    responses(
+        (status = 200, description = "Cursor reset to matching local/remote tip and binding unparked without receive-pack", body = GithubSyncCursorResetResponseDto),
+        (status = 401, description = "Missing or unknown operator token", body = GithubSyncOperatorErrorDto),
+        (status = 403, description = "Operator token lacks binding or cursor_reset scope", body = GithubSyncOperatorErrorDto),
+        (status = 404, description = "Unknown binding ID", body = GithubSyncOperatorErrorDto),
+        (status = 409, description = "Precondition mismatch, binding not parked, or concurrent cursor CAS conflict", body = GithubSyncOperatorErrorDto),
+        (status = 500, description = "Audit write failed (fail-closed) or internal error", body = GithubSyncOperatorErrorDto),
+    ),
+    tag = crate::api::api_doc::GITHUB_SYNC_TAG
+)]
+pub async fn post_binding_cursor_reset(
+    State(state): State<MonoApiServiceState>,
+    Path(binding_id): Path<String>,
+    headers: HeaderMap,
+    body: Result<Json<OperatorExpectedTipsRequest>, axum::extract::rejection::JsonRejection>,
+) -> Result<
+    (
+        axum::http::StatusCode,
+        Json<GithubSyncCursorResetResponseDto>,
+    ),
+    GithubSyncOperatorError,
+> {
+    let Json(req) = match body {
+        Ok(json) => json,
+        Err(_) => {
+            // Preserve fail-closed 401/403 before reporting body precondition failure.
+            authorize_operator_request(
+                &state.storage.config().github_sync,
+                &headers,
+                &binding_id,
+                GithubSyncOperatorAction::CursorReset,
+            )?;
+            return Err(GithubSyncOperatorError::Conflict(
+                GithubSyncOperatorConflictKind::PreconditionMismatch,
+            ));
+        }
+    };
+    let (status, dto) = execute_operator_cursor_reset(
+        &state.storage,
+        &headers,
+        &binding_id,
+        &req,
+        &TracingOperatorAuditSink,
+    )
+    .await?;
+    Ok((status, Json(dto)))
+}
+
+/// Mount `[github_sync]` operator HTTP routes under `/api/v1` (`OX-15`, `OX-16`, `OX-17`).
 pub fn routers() -> OpenApiRouter<MonoApiServiceState> {
     OpenApiRouter::new()
         .routes(routes!(get_binding_status))
         .routes(routes!(post_binding_abort))
+        .routes(routes!(post_binding_cursor_reset))
 }
 
 #[cfg(test)]
@@ -2775,5 +2944,346 @@ mod tests {
                 .generation,
             3
         );
+    }
+
+    /// `OX-17` VER-2 (AC-1..AC-8):
+    /// - Auth guard rejects 401 (missing/unknown token), 403 (wrong binding or wrong
+    ///   action such as `status`/`abort`/`force`), and 404 (unknown binding).
+    /// - Mismatched tips in revalidated proof fail closed with 409 without mutating cursor.
+    /// - Audit sink failure fails closed (500 `audit_unavailable`) without calling CAS.
+    /// - Concurrent generation CAS contention maps cleanly to 409 `cursor_cas_conflict`
+    ///   without overwriting the concurrent state.
+    /// - Valid parked + matching tips emits named `cursor_reset` audit and unparks to
+    ///   `idle` with `last_pushed = local_oid`, cleared `in_flight_*`, `generation + 1`.
+    #[tokio::test]
+    async fn cursor_reset_auth_and_conflict() {
+        use std::sync::{Arc, Mutex};
+
+        use axum::{
+            body::Body,
+            http::{Request, header::CONTENT_TYPE},
+        };
+        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+        use tower::ServiceExt;
+
+        use super::{
+            GithubSyncBindingState, OperatorAuditRecord, OperatorAuditSink,
+            OperatorExpectedTipsRequest, RevalidatedOperatorTips,
+            execute_operator_cursor_reset_with_revalidator, routers,
+        };
+        use crate::{
+            common::errors::{GithubSyncOperatorConflictKind, GithubSyncOperatorError},
+            jupiter::storage::{
+                base_storage::StorageConnector, github_sync_cursor::GithubSyncCursorStorage,
+            },
+        };
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let sync_cfg = GithubSyncConfig {
+            enabled: true,
+            bindings: vec![
+                GithubSyncBinding {
+                    id: "core".to_owned(),
+                    path: "/project/core".to_owned(),
+                    remote: "acme/core".to_owned(),
+                },
+                GithubSyncBinding {
+                    id: "web".to_owned(),
+                    path: "/project/web".to_owned(),
+                    remote: "acme/web".to_owned(),
+                },
+            ],
+            operator_tokens: vec![
+                GithubSyncOperatorToken {
+                    name: "ops-reset-core".to_owned(),
+                    token: "ox17-secret-reset-core".to_owned(),
+                    bindings: vec!["core".to_owned()],
+                    actions: vec!["cursor_reset".to_owned()],
+                },
+                GithubSyncOperatorToken {
+                    name: "ops-force-only".to_owned(),
+                    token: "ox17-secret-force-only".to_owned(),
+                    bindings: vec!["*".to_owned()],
+                    actions: vec!["force".to_owned()],
+                },
+                GithubSyncOperatorToken {
+                    name: "ops-wildcard-reset".to_owned(),
+                    token: "ox17-secret-wildcard-reset".to_owned(),
+                    bindings: vec!["*".to_owned()],
+                    actions: vec!["cursor_reset".to_owned()],
+                },
+            ],
+            ..GithubSyncConfig::default()
+        };
+
+        let state = build_test_api_state(dir.path(), sync_cfg).await;
+        let app = utoipa_axum::router::OpenApiRouter::new()
+            .nest("/api/v1", routers())
+            .with_state(state.clone())
+            .split_for_parts()
+            .0;
+
+        let oid_old = "a".repeat(40);
+        let oid_aligned = "b".repeat(40);
+        let oid_other = "c".repeat(40);
+        let req_json = serde_json::to_vec(&OperatorExpectedTipsRequest {
+            expected_remote_tip: oid_aligned.clone(),
+            expected_local_oid: oid_aligned.clone(),
+            expected_generation: Some(2),
+        })
+        .unwrap();
+
+        // 401 missing token (even with empty/invalid body!).
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/github-sync/bindings/core/cursor-reset")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 403 wrong action (`force` does NOT imply `cursor_reset`).
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/github-sync/bindings/core/cursor-reset")
+                    .header(AUTHORIZATION, "Bearer ox17-secret-force-only")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_json.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 403 wrong binding scope.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/github-sync/bindings/web/cursor-reset")
+                    .header(AUTHORIZATION, "Bearer ox17-secret-reset-core")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_json.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 404 unknown binding ID (wildcard token).
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/github-sync/bindings/no-such/cursor-reset")
+                    .header(AUTHORIZATION, "Bearer ox17-secret-wildcard-reset")
+                    .header(CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_json))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // Seed parked cursor on `core` with active in-flight intent at generation 2.
+        {
+            let mono = state.storage.mono_storage();
+            mono.base
+                .get_connection()
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Postgres,
+                    "INSERT INTO github_sync_cursor \
+                         (binding_id, path, remote, last_pushed, generation, state, park_reason, in_flight_new_oid, in_flight_remote_old) \
+                     VALUES ('core', '/project/core', 'acme/core', $1, 2, 'parked', 'remote_diverged', $2, $1)",
+                    [oid_old.clone().into(), oid_other.clone().into()],
+                ))
+                .await
+                .unwrap();
+        }
+        let cursor_storage =
+            GithubSyncCursorStorage::new(state.storage.mono_storage().base.clone());
+
+        struct RecordingSink(Arc<Mutex<Vec<OperatorAuditRecord>>>);
+        impl OperatorAuditSink for RecordingSink {
+            fn record(&self, event: &OperatorAuditRecord) -> Result<(), GithubSyncOperatorError> {
+                self.0.lock().unwrap().push(event.clone());
+                Ok(())
+            }
+        }
+        struct FailingSink;
+        impl OperatorAuditSink for FailingSink {
+            fn record(&self, _event: &OperatorAuditRecord) -> Result<(), GithubSyncOperatorError> {
+                Err(GithubSyncOperatorError::AuditUnavailable)
+            }
+        }
+
+        // Mismatched revalidated tips (`remote != local`) -> 409 precondition_mismatch, zero audit/CAS.
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let rec_sink = RecordingSink(Arc::clone(&recorded));
+        let mismatch_req = OperatorExpectedTipsRequest {
+            expected_remote_tip: oid_other.clone(),
+            expected_local_oid: oid_aligned.clone(),
+            expected_generation: Some(2),
+        };
+        let err = execute_operator_cursor_reset_with_revalidator(
+            &state.storage,
+            &bearer_headers("ox17-secret-reset-core"),
+            "core",
+            &mismatch_req,
+            |pre| {
+                let r = oid_other.clone();
+                let l = oid_aligned.clone();
+                async move {
+                    Ok(RevalidatedOperatorTips {
+                        preflight: pre,
+                        fresh_remote_tip: r,
+                        fresh_local_main_oid: l,
+                    })
+                }
+            },
+            &rec_sink,
+        )
+        .await
+        .expect_err("unequal tips must fail closed");
+        assert_eq!(
+            err,
+            GithubSyncOperatorError::Conflict(GithubSyncOperatorConflictKind::PreconditionMismatch)
+        );
+        assert!(recorded.lock().unwrap().is_empty());
+
+        // AC-5: audit sink failure returns 500 `audit_unavailable` and does NOT invoke CAS.
+        let valid_req = OperatorExpectedTipsRequest {
+            expected_remote_tip: oid_aligned.clone(),
+            expected_local_oid: oid_aligned.clone(),
+            expected_generation: Some(2),
+        };
+        let err = execute_operator_cursor_reset_with_revalidator(
+            &state.storage,
+            &bearer_headers("ox17-secret-reset-core"),
+            "core",
+            &valid_req,
+            |pre| {
+                let tip = oid_aligned.clone();
+                async move {
+                    Ok(RevalidatedOperatorTips {
+                        preflight: pre,
+                        fresh_remote_tip: tip.clone(),
+                        fresh_local_main_oid: tip,
+                    })
+                }
+            },
+            &FailingSink,
+        )
+        .await
+        .expect_err("audit failure must fail closed");
+        assert_eq!(err, GithubSyncOperatorError::AuditUnavailable);
+        let cur_still_parked = cursor_storage.get_cursor("core").await.unwrap().unwrap();
+        assert_eq!(cur_still_parked.state, "parked");
+        assert_eq!(cur_still_parked.generation, 2);
+        assert_eq!(
+            cur_still_parked.last_pushed.as_deref(),
+            Some(oid_old.as_str())
+        );
+
+        // AC-8: concurrent CAS contention (generation bumps 2 -> 3 right before CAS) -> 409 cursor_cas_conflict.
+        let cs_race = cursor_storage.clone();
+        let oid_aligned_race = oid_aligned.clone();
+        let race_err = execute_operator_cursor_reset_with_revalidator(
+            &state.storage,
+            &bearer_headers("ox17-secret-reset-core"),
+            "core",
+            &valid_req,
+            move |pre| {
+                let tip = oid_aligned_race.clone();
+                async move {
+                    // Simulate concurrent generation change after preflight/revalidation!
+                    cs_race
+                        .park_binding("core", 2, "concurrent_park")
+                        .await
+                        .expect("concurrent bump");
+                    Ok(RevalidatedOperatorTips {
+                        preflight: pre,
+                        fresh_remote_tip: tip.clone(),
+                        fresh_local_main_oid: tip,
+                    })
+                }
+            },
+            &rec_sink,
+        )
+        .await
+        .expect_err("concurrent CAS conflict must return 409");
+        assert_eq!(
+            race_err,
+            GithubSyncOperatorError::Conflict(GithubSyncOperatorConflictKind::CursorCasConflict)
+        );
+        let cur_after_race = cursor_storage.get_cursor("core").await.unwrap().unwrap();
+        assert_eq!(cur_after_race.state, "parked");
+        assert_eq!(cur_after_race.generation, 3);
+        assert_eq!(
+            cur_after_race.last_pushed.as_deref(),
+            Some(oid_old.as_str())
+        );
+
+        // AC-5/AC-7: valid parked + matching tips at generation 3 succeeds with named audit + CAS.
+        recorded.lock().unwrap().clear();
+        let ok_req = OperatorExpectedTipsRequest {
+            expected_remote_tip: oid_aligned.clone(),
+            expected_local_oid: oid_aligned.clone(),
+            expected_generation: Some(3),
+        };
+        let (status, dto) = execute_operator_cursor_reset_with_revalidator(
+            &state.storage,
+            &bearer_headers("ox17-secret-reset-core"),
+            "core",
+            &ok_req,
+            |pre| {
+                let tip = oid_aligned.clone();
+                async move {
+                    Ok(RevalidatedOperatorTips {
+                        preflight: pre,
+                        fresh_remote_tip: tip.clone(),
+                        fresh_local_main_oid: tip,
+                    })
+                }
+            },
+            &rec_sink,
+        )
+        .await
+        .expect("cursor_reset succeeds");
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(dto.binding_id, "core");
+        assert_eq!(dto.state, GithubSyncBindingState::Idle);
+        assert_eq!(dto.last_pushed, oid_aligned);
+        assert_eq!(dto.generation, 4);
+        assert_eq!(dto.outcome, "cursor_reset");
+
+        let audit_events = recorded.lock().unwrap();
+        assert_eq!(audit_events.len(), 1);
+        assert_eq!(audit_events[0].actor_name(), "ops-reset-core");
+        assert_eq!(audit_events[0].binding_id(), "core");
+        assert_eq!(
+            audit_events[0].action(),
+            GithubSyncOperatorAction::CursorReset
+        );
+        assert_eq!(audit_events[0].outcome_code().as_str(), "cursor_reset");
+
+        let cur_final = cursor_storage.get_cursor("core").await.unwrap().unwrap();
+        assert_eq!(cur_final.state, "idle");
+        assert_eq!(cur_final.park_reason, None);
+        assert_eq!(cur_final.last_pushed.as_deref(), Some(oid_aligned.as_str()));
+        assert_eq!(cur_final.in_flight_new_oid, None);
+        assert_eq!(cur_final.in_flight_remote_old, None);
+        assert_eq!(cur_final.generation, 4);
     }
 }

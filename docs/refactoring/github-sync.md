@@ -1121,7 +1121,13 @@ advertise equals `last_pushed` again or a legal `cursor_reset` /
    `GithubSyncCursorStorage::operator_cursor_reset_cas`: single-SQL CAS requiring
    `state = 'parked'`, exact `generation`, and equal non-zero remote/local OIDs;
    advances `last_pushed`, clears `in_flight_*`, unparks to `idle`, increments
-   `generation`, with zero mutation on any precondition failure).
+   `generation`, with zero mutation on any precondition failure). The HTTP
+   orchestration is mounted at `POST /api/v1/github-sync/bindings/{id}/cursor-reset`
+   (`OX-17`, `src/api/router/github_sync.rs::post_binding_cursor_reset` /
+   `execute_operator_cursor_reset`), chaining `OX-37` (`cursor_reset` scope) →
+   `OX-45` preflight → `OX-78` live two-tip revalidation (requiring equal non-zero
+   tips) → `OX-46` fail-closed named audit → `OX-137` CAS (mapping contention to
+   HTTP `409 cursor_cas_conflict`).
 
 **`force`** (history rewrite) when all of:
 
