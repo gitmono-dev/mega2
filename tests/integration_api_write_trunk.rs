@@ -962,6 +962,34 @@ struct EntryCase {
     api: String,
     client: reqwest::blocking::Client,
     stderr: PathBuf,
+    cookie: Option<String>,
+}
+
+const REVIEW_SESSION_COOKIE: &str = "better-auth.session_token=it-brh06-review-session";
+
+/// Minimal stand-in for the website's Better Auth `get-session` endpoint
+/// (copied from `tests/integration_git_ssh.rs:2908-2941`). Returns the port it listens on.
+fn spawn_website_session_stub(username: &str) -> u16 {
+    let listener = git_cli::bind_ephemeral_listener();
+    let port = listener.local_addr().expect("stub addr").port();
+    let body = format!(
+        r#"{{"session":{{"id":"it-session","userId":"{username}"}},"user":{{"id":"{username}","name":"{username}","email":"{username}@example.invalid"}}}}"#
+    );
+    std::thread::spawn(move || {
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut buf = [0u8; 4096];
+            let _ = stream.read(&mut buf);
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = std::io::Write::write_all(&mut stream, response.as_bytes());
+            let _ = std::io::Write::flush(&mut stream);
+        }
+    });
+    port
 }
 
 impl EntryCase {
@@ -974,7 +1002,13 @@ impl EntryCase {
             api: format!("http://127.0.0.1:{port}/api/v1"),
             client: http_client(),
             stderr,
+            cookie: None,
         }
+    }
+
+    fn with_session_cookie(mut self, cookie: &str) -> Self {
+        self.cookie = Some(cookie.to_owned());
+        self
     }
 
     /// Give `/project` a non-root tip so trunk writes can land (B0).
@@ -994,6 +1028,9 @@ impl EntryCase {
         if let Some(auth) = auth {
             request = request.header("Authorization", auth);
         }
+        if let Some(cookie) = self.cookie.as_deref() {
+            request = request.header("Cookie", cookie);
+        }
         let response = request
             .send()
             .unwrap_or_else(|err| panic!("POST {route}: {err}"));
@@ -1011,6 +1048,9 @@ impl EntryCase {
     ) -> (u16, Value) {
         if let Some(auth) = auth {
             request = request.header("Authorization", auth);
+        }
+        if let Some(cookie) = self.cookie.as_deref() {
+            request = request.header("Cookie", cookie);
         }
         let response = request.send().unwrap_or_else(|err| panic!("{what}: {err}"));
         let status = response.status().as_u16();
@@ -1645,7 +1685,12 @@ fn delete_entry_review_uses_existing_cl_branch() {
     // Review morphology: create-entry opens a CL for `/` (the buck root the
     // subtree resolves to); a delete by the same author reuses that open CL
     // (`EditCLMode::TryReuse(None)`), exactly like create-entry does.
-    let case = EntryCase::boot(ApiWriteEnv::with_review_config());
+    let stub_port = spawn_website_session_stub(LB02_AUTHOR);
+    let case = EntryCase::boot(ApiWriteEnv::with_review_config().with_env(
+        "MEGA_OAUTH__WEBSITE_API_BASE_URL",
+        &format!("http://127.0.0.1:{stub_port}"),
+    ))
+    .with_session_cookie(REVIEW_SESSION_COOKIE);
     let created = case.create_entry(None, "lb02-review-dir", true);
     let create_link = created["data"]["cl_link"]
         .as_str()
@@ -2304,7 +2349,12 @@ fn move_entry_rename_and_cross_parent() {
 fn move_entry_review_uses_existing_cl_branch() {
     // Review morphology: create-entry opens a CL for `/`; a move by the same
     // author reuses it (`EditCLMode::TryReuse(None)`), like create/delete.
-    let case = EntryCase::boot(ApiWriteEnv::with_review_config());
+    let stub_port = spawn_website_session_stub(LB02_AUTHOR);
+    let case = EntryCase::boot(ApiWriteEnv::with_review_config().with_env(
+        "MEGA_OAUTH__WEBSITE_API_BASE_URL",
+        &format!("http://127.0.0.1:{stub_port}"),
+    ))
+    .with_session_cookie(REVIEW_SESSION_COOKIE);
     let created = case.create_entry(None, "lb03-review-dir", true);
     let create_link = created["data"]["cl_link"]
         .as_str()
@@ -4712,5 +4762,105 @@ fn import_repo_remove_openapi() {
         serde_json::json!(["removed", "pending", "absent"])
     );
     assert!(!doc.to_string().contains(PUSH_TOKEN));
+    case.finish();
+}
+
+// ---------------------------------------------------------------------------
+// plan-20261128 BRH-06: review product writes require an authenticated actor.
+// ---------------------------------------------------------------------------
+
+fn fire_anonymous_review_product_writes(case: &EntryCase) -> [(u16, Value); 4] {
+    let create = case.post(
+        "create-entry",
+        None,
+        serde_json::json!({
+            "is_directory": true,
+            "name": "brh06-anon-dir",
+            "path": "/project",
+            "author_username": LB02_AUTHOR,
+            "skip_build": true
+        }),
+    );
+    let delete = case.post(
+        "delete-entry",
+        None,
+        serde_json::json!({
+            "is_directory": true,
+            "name": "doc",
+            "path": "/",
+            "author_username": LB02_AUTHOR,
+            "skip_build": true
+        }),
+    );
+    let mv = case.post(
+        "move-entry",
+        None,
+        serde_json::json!({
+            "from_path": "/",
+            "from_name": "doc",
+            "to_path": "/data",
+            "to_name": "doc",
+            "is_directory": true,
+            "author_username": LB02_AUTHOR,
+            "skip_build": true
+        }),
+    );
+    let save = case.post(
+        "edit/save",
+        None,
+        serde_json::json!({
+            "path": "/README.md",
+            "content": "anonymous edit\n",
+            "commit_message": "anonymous edit",
+            "skip_build": true
+        }),
+    );
+    [create, delete, mv, save]
+}
+
+#[test]
+fn review_write_rejects_anonymous() {
+    let case = EntryCase::boot(ApiWriteEnv::with_review_config());
+    let results = fire_anonymous_review_product_writes(&case);
+    for (route, (status, body)) in ["create-entry", "delete-entry", "move-entry", "edit/save"]
+        .into_iter()
+        .zip(results)
+    {
+        assert_eq!(
+            status, 401,
+            "review anonymous POST /{route} must return 401: {body}"
+        );
+    }
+    case.finish();
+}
+
+#[test]
+fn review_write_rejection_keeps_cl_count() {
+    let case = EntryCase::boot(ApiWriteEnv::with_review_config());
+    let before = count_cl_artifacts(case.db_url());
+    assert_eq!(before, (0, 0), "fresh review repo starts with 0 CLs");
+    for (status, body) in fire_anonymous_review_product_writes(&case) {
+        assert_eq!(status, 401, "expected 401 rejection: {body}");
+    }
+    let after = count_cl_artifacts(case.db_url());
+    assert_eq!(
+        after, before,
+        "anonymous review product write rejections must not create mega_cl or refs/cl/*"
+    );
+    case.finish();
+}
+
+#[test]
+fn review_write_rejection_keeps_ref() {
+    let case = EntryCase::boot(ApiWriteEnv::with_review_config());
+    let tip_before = path_tip(case.db_url(), "/");
+    for (status, body) in fire_anonymous_review_product_writes(&case) {
+        assert_eq!(status, 401, "expected 401 rejection: {body}");
+    }
+    let tip_after = path_tip(case.db_url(), "/");
+    assert_eq!(
+        tip_after, tip_before,
+        "anonymous review product write rejections must leave default branch ref unchanged"
+    );
     case.finish();
 }

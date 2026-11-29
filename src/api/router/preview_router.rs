@@ -4,12 +4,17 @@ use anyhow::Result;
 use axum::{
     Json,
     extract::{Query, State},
-    http::HeaderMap,
+    http::{HeaderMap, StatusCode},
 };
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{
-    api::{MonoApiServiceState, api_doc::CODE_PREVIEW, api_write_auth::authorize_trunk_api_write},
+    api::{
+        MonoApiServiceState,
+        api_doc::CODE_PREVIEW,
+        api_write_auth::authorize_trunk_api_write,
+        oauth::{MaybeWriteActor, model::LoginUser},
+    },
     ceres::{
         api_service::mono_api_service::run_path_provision,
         model::{
@@ -122,9 +127,10 @@ async fn get_blob_string(
 async fn create_entry(
     state: State<MonoApiServiceState>,
     headers: HeaderMap,
+    MaybeWriteActor(actor): MaybeWriteActor,
     Json(json): Json<CreateEntryInfo>,
 ) -> Result<Json<CommonResult<CreateEntryResult>>, ApiError> {
-    let requester = trunk_write_requester(&state, &headers, &json.path)?;
+    let requester = write_requester(&state, &headers, actor.as_ref(), &json.path)?;
     let handler = state.api_handler(json.path.as_ref()).await?;
     let result = handler
         .create_monorepo_entry(json.clone(), requester)
@@ -180,9 +186,10 @@ async fn provision_path(
 async fn delete_entry(
     state: State<MonoApiServiceState>,
     headers: HeaderMap,
+    MaybeWriteActor(actor): MaybeWriteActor,
     Json(json): Json<DeleteEntryInfo>,
 ) -> Result<Json<CommonResult<DeleteEntryResult>>, ApiError> {
-    let requester = trunk_write_requester(&state, &headers, &json.path)?;
+    let requester = write_requester(&state, &headers, actor.as_ref(), &json.path)?;
     let handler = state.api_handler(json.path.as_ref()).await?;
     // Bare `?`: the service's `[code:4xx]` prefixes map through
     // `From<E> for ApiError`.
@@ -195,7 +202,7 @@ async fn delete_entry(
 }
 
 /// Move or rename a directory (plan-20260917 LB-03): both parents must pass
-/// the trunk write gate before anything is read or written (ADR-LB-04).
+/// the write gate before anything is read or written (ADR-LB-04 / BRH-06).
 #[utoipa::path(
     post,
     path = "/move-entry",
@@ -208,12 +215,13 @@ async fn delete_entry(
 async fn move_entry(
     state: State<MonoApiServiceState>,
     headers: HeaderMap,
+    MaybeWriteActor(actor): MaybeWriteActor,
     Json(json): Json<MoveEntryInfo>,
 ) -> Result<Json<CommonResult<MoveEntryResult>>, ApiError> {
-    let requester = trunk_write_requester(&state, &headers, &json.from_path)?;
+    let requester = write_requester(&state, &headers, actor.as_ref(), &json.from_path)?;
     // The destination parent needs the same authorization; any failure
     // rejects the whole request before the handler runs.
-    trunk_write_requester(&state, &headers, &json.to_path)?;
+    write_requester(&state, &headers, actor.as_ref(), &json.to_path)?;
     let handler = state.api_handler(json.from_path.as_ref()).await?;
     let result = handler.move_monorepo_entry(json.clone(), requester).await?;
 
@@ -499,9 +507,10 @@ async fn preview_diff(
 async fn save_edit(
     state: State<MonoApiServiceState>,
     headers: HeaderMap,
+    MaybeWriteActor(actor): MaybeWriteActor,
     Json(payload): Json<EditFilePayload>,
 ) -> Result<Json<CommonResult<EditFileResult>>, ApiError> {
-    let requester = trunk_write_requester(&state, &headers, &payload.path)?;
+    let requester = write_requester(&state, &headers, actor.as_ref(), &payload.path)?;
     let handler = state.api_handler(payload.path.as_ref()).await?;
     let res = handler.save_file_edit(payload.clone(), requester).await?;
 
@@ -510,11 +519,34 @@ async fn save_edit(
     Ok(Json(CommonResult::success(Some(res))))
 }
 
-/// Trunk / storage-only product-write gate shared by the directory-change
-/// handlers and (plan-20260917 LB-04) the tag writes in `tag_router`: on
-/// `push_policy=trunk` it authorizes through `git.push_auth` and returns the
-/// requester name; on Review it returns `None` and the caller keeps its
-/// existing CL / session behaviour.
+/// Profile-aware product-write authorization gate (BRH-06):
+/// - `push_policy=trunk`: authorizes via `git.push_auth` (`authorize_trunk_api_write`)
+///   and returns the trunk requester name.
+/// - `push_policy=review`: requires an authenticated `actor` (browser session
+///   cookie or Mono PAT via [`MaybeWriteActor`]), rejecting anonymous requests
+///   with HTTP `401 Unauthorized`.
+pub(crate) fn write_requester(
+    state: &MonoApiServiceState,
+    headers: &HeaderMap,
+    actor: Option<&LoginUser>,
+    path: &str,
+) -> Result<Option<String>, ApiError> {
+    let config = state.storage.config();
+    if config.monorepo.push_policy == PushPolicy::Trunk {
+        return authorize_trunk_api_write(&config.git, headers, path).map(Some);
+    }
+    let user = actor.ok_or_else(|| {
+        ApiError::with_status(
+            StatusCode::UNAUTHORIZED,
+            anyhow::anyhow!("authentication required"),
+        )
+    })?;
+    Ok(Some(user.username.clone()))
+}
+
+/// Trunk / storage-only compatibility wrapper kept until BRH-14 migrates
+/// `tag_router` onto [`write_requester`]: on `push_policy=trunk` it authorizes
+/// through `git.push_auth`; on Review it returns `Ok(None)`.
 pub(crate) fn trunk_write_requester(
     state: &MonoApiServiceState,
     headers: &HeaderMap,
@@ -690,7 +722,13 @@ async fn delete_entry_calls_trunk_write_requester() {
         skip_build: true,
     };
 
-    let Err(err) = delete_entry(State(state.clone()), HeaderMap::new(), Json(body.clone())).await
+    let Err(err) = delete_entry(
+        State(state.clone()),
+        HeaderMap::new(),
+        MaybeWriteActor(None),
+        Json(body.clone()),
+    )
+    .await
     else {
         panic!("missing credential must be rejected");
     };
@@ -701,6 +739,7 @@ async fn delete_entry_calls_trunk_write_requester() {
     let Err(err) = delete_entry(
         State(state),
         headers,
+        MaybeWriteActor(None),
         Json(DeleteEntryInfo {
             path: "/other".to_owned(),
             ..body

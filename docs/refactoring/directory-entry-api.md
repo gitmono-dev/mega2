@@ -367,7 +367,7 @@ Git 客户端 push Tag 仍然**禁止**（见[使用指南](../user-guide.zh.md)
 
 目录变更写复用既有 `authorize_trunk_api_write`（`src/api/api_write_auth.rs`），与 LFS / create-entry 同一威胁模型；ImportRepo 清理端点例外，用更严格的 `authorize_import_repo_removal`（见「ImportRepo 叶子清理」）。
 
-> **整节的形态前提：** 这道闸**仅**在 `push_policy=trunk`（含 storage-only）时生效。Review 形态下 `trunk_write_requester` 返回 `Ok(None)` 并**跳过**鉴权（`preview_router.rs:475-485`；LB-04 起为 `pub(crate)`，`tag_router` 复用同一实现），目录变更走既有 CL 分支，tag 写沿用 Review 既有面。
+> **整节的形态前提：** 四个产品写（`create-entry` / `delete-entry` / `move-entry` / `edit/save`）统一经 `write_requester`（`preview_router.rs:528-545`，BRH-06）按形态鉴权：`push_policy=trunk`（含 storage-only）走 `authorize_trunk_api_write`；`push_policy=review` 要求经 `MaybeWriteActor` 解析的认证身份（cookie 会话或 Mono PAT），匿名返回 `401`（`libra` 指向 review 须使用 PAT），通过后继续走既有 CL 分支。兼容包装 `trunk_write_requester`（`preview_router.rs:550-560`）暂为 `tag_router` 保留（review 下返回 `Ok(None)`），待 BRH-14 统一迁至 `write_requester` 后删除。
 
 ### 不需要 Authorization
 
