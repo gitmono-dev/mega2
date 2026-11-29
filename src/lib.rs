@@ -228,13 +228,16 @@ pub mod github_sync {
                 },
                 ssh::{SshError, SshSession, SshStage, connect},
                 worker::{
+                    DEFAULT_WORKER_POLL_INTERVAL, DEFAULT_WORKER_SHUTDOWN_TIMEOUT,
                     GithubSyncWorker, WorkerAttemptOutcome, send_reported_pack,
                     send_reported_stream,
                 },
             },
             pack::{PackStreamError, ReportedPackStream},
         },
+        context::AppContext,
         jupiter::storage::github_sync_cursor::GithubSyncCursorStorage,
+        server::{CommonHttpOptions, http_server::start_http},
     };
 
     /// Construct a [`ReportedPackStream`] for integration tests (`OX-72`).

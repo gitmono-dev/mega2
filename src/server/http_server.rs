@@ -409,6 +409,21 @@ fn spawn_chunk_map_retention_task(
     }))
 }
 
+/// Spawn the outbound GitHub sync worker task at the HTTP service startup
+/// boundary (`OX-47` AC-1). `AppContext::new` only injects the passive
+/// `GithubSyncWorker` holder; background execution starts exclusively here.
+pub(crate) fn spawn_github_sync_worker_task(
+    ctx: &AppContext,
+    token: CancellationToken,
+) -> Option<JoinHandle<()>> {
+    let worker = ctx.github_sync_worker.clone()?;
+    tracing::info!("Starting outbound github_sync worker task");
+    Some(worker.spawn_background(
+        token,
+        crate::ceres::github_sync::worker::DEFAULT_WORKER_POLL_INTERVAL,
+    ))
+}
+
 /// Returns a future that completes when the cancellation token is triggered.
 async fn shutdown_signal(token: CancellationToken) {
     token.cancelled().await;
@@ -553,6 +568,8 @@ pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResu
         shutdown_token.clone(),
         chunk_map_retention_available,
     );
+    let github_sync_worker_handle =
+        spawn_github_sync_worker_task(&shutdown_context, shutdown_token.clone());
     let notification_shutdown = shutdown_context.notification_shutdown.clone();
     let server_token = shutdown_token.clone();
 
@@ -615,7 +632,13 @@ pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResu
         },
     };
 
-    let (cleanup_result, artifact_gc_result, view_worker_result, chunk_map_retention_result) = tokio::join!(
+    let (
+        cleanup_result,
+        artifact_gc_result,
+        view_worker_result,
+        chunk_map_retention_result,
+        github_sync_worker_result,
+    ) = tokio::join!(
         async {
             if let Some(handle) = cleanup_handle {
                 match tokio::time::timeout(std::time::Duration::from_secs(30), handle).await {
@@ -707,13 +730,36 @@ pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResu
             } else {
                 Ok(())
             }
+        },
+        async {
+            if let Some(handle) = github_sync_worker_handle {
+                match crate::ceres::github_sync::worker::GithubSyncWorker::shutdown_and_join(
+                    handle,
+                    &shutdown_token,
+                    crate::ceres::github_sync::worker::DEFAULT_WORKER_SHUTDOWN_TIMEOUT,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        tracing::info!("outbound github_sync worker stopped successfully");
+                        Ok(())
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "outbound github_sync worker shutdown error");
+                        Err(())
+                    }
+                }
+            } else {
+                Ok(())
+            }
         }
     );
 
     let shutdown_failed = cleanup_result.is_err()
         || artifact_gc_result.is_err()
         || view_worker_result.is_err()
-        || chunk_map_retention_result.is_err();
+        || chunk_map_retention_result.is_err()
+        || github_sync_worker_result.is_err();
     match (shutdown_failed, &server_result) {
         (false, Ok(())) => {
             tracing::info!("Graceful shutdown completed successfully");

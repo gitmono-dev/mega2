@@ -810,7 +810,7 @@ async fn worker_first_and_incremental_push() {
         ssh_host: addr.to_string(),
         ssh_user: "git".to_owned(),
         ssh_host_key: host_pub,
-        ssh_key_ref: "vault://github_sync/key".to_owned(),
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
         bindings: vec![binding.clone()],
         ..GithubSyncConfig::default()
     };
@@ -1042,7 +1042,7 @@ async fn worker_success_requires_full_report_and_trailer() {
         ssh_host: addr.to_string(),
         ssh_user: "git".to_owned(),
         ssh_host_key: host_pub,
-        ssh_key_ref: "vault://github_sync/key".to_owned(),
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
         bindings: vec![binding.clone()],
         ..GithubSyncConfig::default()
     };
@@ -1222,7 +1222,7 @@ async fn worker_failure_preserves_outbox_and_cursor_then_retries_same_row() {
         ssh_host: addr.to_string(),
         ssh_user: "git".to_owned(),
         ssh_host_key: host_pub,
-        ssh_key_ref: "vault://github_sync/key".to_owned(),
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
         bindings: vec![binding.clone()],
         ..GithubSyncConfig::default()
     };
@@ -1420,7 +1420,7 @@ async fn stale_worker_failure_cannot_complete_reclaimed_outbox() {
         ssh_host: addr.to_string(),
         ssh_user: "git".to_owned(),
         ssh_host_key: host_pub,
-        ssh_key_ref: "vault://github_sync/key".to_owned(),
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
         bindings: vec![binding.clone()],
         ..GithubSyncConfig::default()
     };
@@ -1617,7 +1617,7 @@ async fn worker_delete_ng_parks() {
         ssh_host: addr.to_string(),
         ssh_user: "git".to_owned(),
         ssh_host_key: host_pub,
-        ssh_key_ref: "vault://github_sync/key".to_owned(),
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
         bindings: vec![binding.clone()],
         ..GithubSyncConfig::default()
     };
@@ -1818,7 +1818,7 @@ async fn worker_crash_replay() {
         ssh_host: addr_a.to_string(),
         ssh_user: "git".to_owned(),
         ssh_host_key: host_pub_a,
-        ssh_key_ref: "vault://github_sync/key".to_owned(),
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
         bindings: vec![binding_a.clone()],
         ..GithubSyncConfig::default()
     };
@@ -1965,7 +1965,7 @@ async fn worker_crash_replay() {
         ssh_host: addr_b.to_string(),
         ssh_user: "git".to_owned(),
         ssh_host_key: host_pub_b,
-        ssh_key_ref: "vault://github_sync/key".to_owned(),
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
         bindings: vec![binding_b.clone()],
         ..GithubSyncConfig::default()
     };
@@ -2156,5 +2156,442 @@ async fn worker_crash_replay() {
 
     drop(storage_b);
     drop_worker_db(&db_name_b).await;
+    mega2_core::github_sync::clear_held();
+}
+
+/// Mock SSH server for `OX-47`: stalls on the first `receive-pack` session
+/// (holding the worker inside an active in-flight attempt) until the client
+/// cancels/disconnects, then accepts subsequent sessions after restart.
+#[derive(Clone)]
+struct StallingThenOkSshServer {
+    user: String,
+    expected_exec: String,
+    current_tip: Arc<Mutex<String>>,
+    connect_count: Arc<AtomicUsize>,
+    first_stalled_notify: Arc<tokio::sync::Notify>,
+    stall_first: Arc<std::sync::atomic::AtomicBool>,
+    current_buf: Arc<Mutex<Vec<u8>>>,
+}
+
+impl Handler for StallingThenOkSshServer {
+    type Error = russh::Error;
+
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        _public_key: russh::server::VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        if user == self.user {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::reject())
+        }
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.connect_count.fetch_add(1, Ordering::SeqCst);
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if data == self.expected_exec.as_bytes() {
+            session.channel_success(channel)?;
+            let tip = self.current_tip.lock().unwrap().clone();
+            let adv = advertise_bytes(&tip, "report-status");
+            session.data(channel, adv)?;
+        } else {
+            session.channel_failure(channel)?;
+        }
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        _channel: ChannelId,
+        data: &[u8],
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.current_buf.lock().unwrap().extend_from_slice(data);
+        Ok(())
+    }
+
+    async fn channel_eof(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let payload = std::mem::take(&mut *self.current_buf.lock().unwrap());
+        let new_oid = extract_new_oid_from_command(&payload);
+        if self
+            .stall_first
+            .compare_exchange(true, false, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            // Notify test that the worker is actively inside `read_report`, then
+            // stall indefinitely without replying so graceful shutdown MUST cancel it.
+            self.first_stalled_notify.notify_waiters();
+            std::future::pending::<()>().await;
+        }
+        if let Some(oid) = new_oid {
+            *self.current_tip.lock().unwrap() = oid;
+        }
+        let _ = session.data(channel, ok_report_bytes());
+        let _ = session.exit_status_request(channel, 0);
+        let _ = session.eof(channel);
+        let _ = session.close(channel);
+        Ok(())
+    }
+}
+
+async fn start_stalling_ssh_server(
+    server: StallingThenOkSshServer,
+) -> (std::net::SocketAddr, String) {
+    let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("host key");
+    let host_pub = host_key
+        .public_key()
+        .to_openssh()
+        .expect("host pub")
+        .trim()
+        .to_string();
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let cfg = Arc::new(russh::server::Config {
+        keys: vec![host_key],
+        ..Default::default()
+    });
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                break;
+            };
+            let cfg = Arc::clone(&cfg);
+            let mut srv = server.clone();
+            srv.current_buf = Arc::new(Mutex::new(Vec::new()));
+            tokio::spawn(async move {
+                let _ = russh::server::run_stream(cfg, stream, srv).await;
+            });
+        }
+    });
+    (addr, host_pub)
+}
+
+/// `OX-47` VER-1:
+/// - AC-1: `AppContext::new` only injects passive `GithubSyncWorker` dependency and NEVER
+///   implicitly initiates SSH pushes; background worker starts only at `http_server::start_http`.
+/// - AC-2: Graceful shutdown cancels active worker/pack tasks and bounded-joins cleanly;
+///   a restarted service instance re-reads the persisted pending outbox and completes the push.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn worker_shutdown_joins_and_cancels() {
+    use git_internal::{
+        hash::HashKind,
+        internal::object::{
+            blob::Blob,
+            commit::Commit,
+            tree::{Tree, TreeItem, TreeItemMode},
+        },
+    };
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig, testing::isolated_config},
+        github_sync::{
+            AppContext, CommonHttpOptions, GithubSyncCursorStorage,
+            b3_it::{
+                BindingIdentitySnapshot, GithubSyncOutboxEntity, GithubSyncOutboxStorage,
+                OutboxEventKind, OutboxRowCandidate, StorageConnector, apply_migrations,
+            },
+            start_http,
+        },
+    };
+    use sea_orm::{
+        ConnectionTrait, Database, DatabaseBackend, EntityTrait, Statement, TransactionTrait,
+    };
+
+    let _hold = IT_HOLD.lock().await;
+    mega2_core::github_sync::clear_held();
+    let zero_oid = "0".repeat(40);
+    let current_tip = Arc::new(Mutex::new(zero_oid.clone()));
+    let connect_count = Arc::new(AtomicUsize::new(0));
+    let first_stalled_notify = Arc::new(tokio::sync::Notify::new());
+    let stall_first = Arc::new(std::sync::atomic::AtomicBool::new(true));
+
+    let srv = StallingThenOkSshServer {
+        user: "git".to_owned(),
+        expected_exec: "git-receive-pack 'acme/ox47.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        connect_count: Arc::clone(&connect_count),
+        first_stalled_notify: Arc::clone(&first_stalled_notify),
+        stall_first: Arc::clone(&stall_first),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+    };
+    let (ssh_addr, host_pub) = start_stalling_ssh_server(srv).await;
+
+    // Create isolated Postgres DB and apply all migrations.
+    let admin_url = gs_postgres_url();
+    let db_name = format!(
+        "mega2_gs_ox47_{}_{}",
+        std::process::id(),
+        GS_DB_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let mut parsed = url::Url::parse(&admin_url).expect("valid postgres url");
+    parsed.set_path(&db_name);
+    let db_url = parsed.to_string();
+    let admin = Database::connect(&admin_url).await.expect("connect admin");
+    admin
+        .execute_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!("DROP DATABASE IF EXISTS {db_name}"),
+        ))
+        .await
+        .unwrap();
+    admin
+        .execute_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!("CREATE DATABASE {db_name}"),
+        ))
+        .await
+        .unwrap();
+    let seed_conn = Database::connect(&db_url).await.expect("connect test db");
+    apply_migrations(&seed_conn, false)
+        .await
+        .expect("apply migrations");
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let binding = GithubSyncBinding {
+        id: "bind-ox47".to_owned(),
+        path: "/project/ox47".to_owned(),
+        remote: "acme/ox47".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: ssh_addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding.clone()],
+        ..GithubSyncConfig::default()
+    };
+
+    let make_cfg = || {
+        let mut cfg = isolated_config(temp.path().join("cfg"));
+        cfg.database.db_url = db_url.clone();
+        cfg.database.db_type = "postgres".to_owned();
+        cfg.redis.url = gs_redis_url();
+        cfg.github_sync = sync_cfg.clone();
+        cfg.oauth = None;
+        cfg.monorepo.push_policy = mega2_core::config::PushPolicy::Trunk;
+        cfg.git.push_auth = Some(mega2_core::config::PushAuth::None);
+        cfg.git.ssh_receive_pack = Some(false);
+        cfg
+    };
+
+    // Build commit c1 to push.
+    let b1 = Blob::from_content_with_kind(HashKind::Sha1, "ox47-lifecycle\n").unwrap();
+    let t1 = Tree::from_tree_items(vec![TreeItem {
+        mode: TreeItemMode::Blob,
+        id: b1.id,
+        name: "life.txt".to_owned(),
+    }])
+    .unwrap();
+    let c1 = Commit::from_tree_id(t1.id, vec![], "ox47 commit 1");
+    let c1_hex = c1.id.to_string();
+
+    // AC-1: Construct `AppContext::new` FIRST and seed objects + pending outbox row.
+    let ctx1 = AppContext::new(make_cfg())
+        .await
+        .expect("AppContext::new should succeed");
+    assert!(
+        ctx1.github_sync_worker.is_some(),
+        "AppContext::new must inject passive GithubSyncWorker when enabled"
+    );
+
+    ctx1.storage
+        .git_service
+        .save_object_from_raw(bytes::Bytes::from(b1.data.clone()))
+        .await
+        .unwrap();
+    ctx1.storage
+        .mono_storage()
+        .save_mega_trees(vec![t1], c1.id, None)
+        .await
+        .unwrap();
+    ctx1.storage
+        .mono_storage()
+        .save_mega_commits(vec![c1.clone()], None)
+        .await
+        .unwrap();
+
+    let identity = BindingIdentitySnapshot::capture(&sync_cfg, &binding);
+    let cand = OutboxRowCandidate::new(
+        identity,
+        zero_oid.clone(),
+        c1_hex.clone(),
+        OutboxEventKind::Upsert,
+    )
+    .validate(HashKind::Sha1)
+    .unwrap();
+    let outbox_row_id = {
+        let mono = ctx1.storage.mono_storage();
+        let txn = mono.get_connection().begin().await.unwrap();
+        let res = GithubSyncOutboxStorage::insert_in_txn(&txn, 6001, &cand)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        res.model().row_id
+    };
+
+    // Wait briefly and prove `AppContext::new` NEVER implicitly triggered any SSH push!
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        connect_count.load(Ordering::SeqCst),
+        0,
+        "AppContext::new must NOT implicitly initiate outbound pushes"
+    );
+    let outbox_before_http = GithubSyncOutboxEntity::find_by_id(outbox_row_id)
+        .one(&seed_conn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(outbox_before_http.lease_owner.is_none());
+    assert!(outbox_before_http.completed_at.is_none());
+
+    // Pick a free loopback port for `start_http`.
+    let free_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let shutdown_1 = ctx1.service_shutdown.clone();
+    let worker_1 = ctx1.github_sync_worker.clone().unwrap();
+
+    // AC-1 & AC-2: Start real HTTP server -> worker starts, stalls mid-push -> graceful shutdown
+    // cancels active worker/pack tasks and bounded-joins cleanly.
+    let stalled_wait = first_stalled_notify.notified();
+    let http_task_1 = tokio::spawn(async move {
+        start_http(
+            ctx1,
+            CommonHttpOptions {
+                host: "127.0.0.1".to_owned(),
+                port: free_port,
+            },
+        )
+        .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(10), stalled_wait)
+        .await
+        .expect("http_server startup must launch worker and reach stalled receive-pack");
+    assert!(
+        connect_count.load(Ordering::SeqCst) >= 1,
+        "worker started at HTTP boundary should have connected"
+    );
+
+    // Trigger graceful shutdown while the worker is mid-attempt!
+    shutdown_1.cancel();
+    let http_res_1 = tokio::time::timeout(Duration::from_secs(10), http_task_1)
+        .await
+        .expect("start_http must bounded-join within shutdown deadline")
+        .expect("http_task_1 must not panic");
+    assert!(
+        http_res_1.is_ok(),
+        "graceful shutdown must complete cleanly: {http_res_1:?}"
+    );
+    assert_eq!(
+        worker_1.active_attempt_count(),
+        0,
+        "all worker/pack attempts must have joined before shutdown returned"
+    );
+
+    // Outbox remains persisted & uncompleted for restart replay.
+    let outbox_after_shutdown = GithubSyncOutboxEntity::find_by_id(outbox_row_id)
+        .one(&seed_conn)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        outbox_after_shutdown.completed_at.is_none(),
+        "cancelled in-flight attempt must keep outbox pending for restart"
+    );
+
+    // Fast-forward lease expiry to simulate restart after lease TTL elapses.
+    seed_conn
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE github_sync_outbox SET lease_expires_at = now() - interval '10 seconds' WHERE row_id = $1",
+            [outbox_row_id.into()],
+        ))
+        .await
+        .unwrap();
+
+    // AC-2 (restart): Boot a fresh `AppContext::new` + `start_http`; restarted worker
+    // re-reads the persisted outbox row, completes push `c1`, and advances cursor.
+    let ctx2 = AppContext::new(make_cfg())
+        .await
+        .expect("restarted AppContext::new");
+    let shutdown_2 = ctx2.service_shutdown.clone();
+    let storage_2 = ctx2.storage.clone();
+    let free_port_2 = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let http_task_2 = tokio::spawn(async move {
+        start_http(
+            ctx2,
+            CommonHttpOptions {
+                host: "127.0.0.1".to_owned(),
+                port: free_port_2,
+            },
+        )
+        .await
+    });
+
+    // Wait for restarted worker to re-read persisted outbox and complete the push.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let row = GithubSyncOutboxEntity::find_by_id(outbox_row_id)
+            .one(&seed_conn)
+            .await
+            .unwrap()
+            .unwrap();
+        if row.completed_at.is_some() {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "restarted worker did not re-read and complete persisted outbox within 10s"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+
+    let cursor_storage = GithubSyncCursorStorage::new(storage_2.mono_storage().base.clone());
+    let cur_final = cursor_storage
+        .get_cursor("bind-ox47")
+        .await
+        .unwrap()
+        .expect("cursor exists after restart");
+    assert_eq!(cur_final.state, "idle");
+    assert_eq!(cur_final.last_pushed.as_deref(), Some(c1_hex.as_str()));
+    assert_eq!(*current_tip.lock().unwrap(), c1_hex);
+
+    shutdown_2.cancel();
+    let http_res_2 = tokio::time::timeout(Duration::from_secs(10), http_task_2)
+        .await
+        .expect("restarted start_http must bounded-join")
+        .expect("http_task_2 must not panic");
+    assert!(http_res_2.is_ok(), "second shutdown failed: {http_res_2:?}");
+
+    drop(storage_2);
+    drop(seed_conn);
+    drop_worker_db(&db_name).await;
     mega2_core::github_sync::clear_held();
 }

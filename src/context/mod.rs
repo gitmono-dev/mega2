@@ -348,6 +348,10 @@ impl AppContext {
             }
         }
 
+        // OX-47 AC-1: `AppContext::new` only constructs and injects the passive
+        // `GithubSyncWorker` dependency; it NEVER spawns background push loops
+        // or implicitly triggers SSH sends. Execution starts solely at the HTTP
+        // service startup boundary (`http_server::spawn_github_sync_worker_task`).
         let github_sync_worker = if config.github_sync.enabled {
             let git_object_cache = Arc::new(crate::ceres::api_service::cache::GitObjectCache {
                 connection: connection.clone(),

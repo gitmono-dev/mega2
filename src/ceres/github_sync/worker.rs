@@ -5,11 +5,18 @@
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
+use bytes::Bytes;
+use futures::StreamExt;
 use tokio::sync::RwLock;
+use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     callisto::github_sync_cursor,
@@ -23,7 +30,7 @@ use crate::{
             },
             ssh,
         },
-        pack::{RepoHandler, ReportedPackStream, monorepo::Monorepo},
+        pack::{PackStreamError, RepoHandler, ReportedPackStream, monorepo::Monorepo},
     },
     common::{errors::MegaError, utils::MEGA_BRANCH_NAME},
     config::GithubSyncConfig,
@@ -40,6 +47,13 @@ use crate::{
 };
 
 const DEFAULT_WORKER_LEASE_TTL: Duration = Duration::from_secs(60);
+
+/// Default interval between outbound worker polling sweeps (`OX-47`).
+pub const DEFAULT_WORKER_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Bounded wait allowed for outbound worker + pack child tasks to finish on
+/// graceful shutdown (`OX-47` AC-2).
+pub const DEFAULT_WORKER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Input to pure Q2 `have` base selection (`OX-73`).
 /// Intentionally omits unnegotiated client `have`s and queue-wide landed IDs
@@ -337,6 +351,28 @@ pub enum WorkerAttemptOutcome {
     /// SSH, transport, pack-stream, or CAS failure; outbox stays pending and
     /// cursor stays unchanged for retry.
     Failed { row_id: i64, error: String },
+    /// Attempt was cancelled by graceful service shutdown (`OX-47`) or operator
+    /// abort (`OX-26`); outbox remains pending for replay on restart.
+    Cancelled { row_id: i64 },
+}
+
+struct ActiveAttemptGuard {
+    counter: Arc<AtomicUsize>,
+}
+
+impl ActiveAttemptGuard {
+    fn enter(counter: &Arc<AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self {
+            counter: Arc::clone(counter),
+        }
+    }
+}
+
+impl Drop for ActiveAttemptGuard {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// Outbound GitHub sync worker orchestrating FIFO outbox claims (`OX-34`),
@@ -345,7 +381,7 @@ pub enum WorkerAttemptOutcome {
 /// streaming via `OX-72`, and atomic `OX-14`/`OX-186` completion (`OX-01`).
 ///
 /// Pure passive dependency holder at construction time (`AppContext::new` only
-/// injects dependencies without implicitly spawning pushes).
+/// injects dependencies without implicitly spawning pushes — `OX-47` AC-1).
 #[derive(Clone)]
 pub struct GithubSyncWorker {
     storage: Storage,
@@ -353,6 +389,7 @@ pub struct GithubSyncWorker {
     config: GithubSyncConfig,
     lease_ttl: Duration,
     deadlines: ReceivePackDeadlines,
+    active_attempts: Arc<AtomicUsize>,
 }
 
 impl GithubSyncWorker {
@@ -368,6 +405,118 @@ impl GithubSyncWorker {
             config,
             lease_ttl: DEFAULT_WORKER_LEASE_TTL,
             deadlines,
+            active_attempts: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+
+    /// Number of currently executing outbound sync attempts (including pack
+    /// streaming / child task joins). Drops to `0` once shutdown joins (`OX-47`).
+    pub fn active_attempt_count(&self) -> usize {
+        self.active_attempts.load(Ordering::SeqCst)
+    }
+
+    /// Spawn the background outbound sync loop bound to `shutdown` (`OX-47`).
+    ///
+    /// Called exclusively from the HTTP service startup boundary
+    /// (`http_server.rs`); `AppContext::new` never invokes this automatically.
+    pub fn spawn_background(
+        self: Arc<Self>,
+        shutdown: CancellationToken,
+        poll_interval: Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        let interval_dur = if poll_interval.is_zero() {
+            Duration::from_millis(10)
+        } else {
+            poll_interval
+        };
+        tokio::spawn(async move {
+            loop {
+                if shutdown.is_cancelled() {
+                    break;
+                }
+                let mut did_work = false;
+                for binding in &self.config.bindings {
+                    if shutdown.is_cancelled() {
+                        break;
+                    }
+                    let claimed = tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => break,
+                        res = self.claim_next_for_binding(&binding.id) => match res {
+                            Ok(opt) => opt,
+                            Err(err) => {
+                                tracing::warn!(
+                                    binding_id = %binding.id,
+                                    error = %err,
+                                    "github_sync worker outbox claim failed"
+                                );
+                                None
+                            }
+                        },
+                    };
+                    if let Some(row) = claimed {
+                        did_work = true;
+                        match self.process_claimed_row_cancellable(row, &shutdown).await {
+                            Ok(WorkerAttemptOutcome::Cancelled { row_id }) => {
+                                tracing::info!(
+                                    binding_id = %binding.id,
+                                    row_id,
+                                    "github_sync worker cancelled in-flight attempt on shutdown"
+                                );
+                                break;
+                            }
+                            Ok(WorkerAttemptOutcome::Failed { row_id, error }) => {
+                                tracing::warn!(
+                                    binding_id = %binding.id,
+                                    row_id,
+                                    error = %error,
+                                    "github_sync worker attempt failed; outbox preserved for retry"
+                                );
+                            }
+                            Ok(_) => {}
+                            Err(err) => {
+                                tracing::warn!(
+                                    binding_id = %binding.id,
+                                    error = %err,
+                                    "github_sync worker attempt returned storage error"
+                                );
+                            }
+                        }
+                    }
+                }
+                if shutdown.is_cancelled() {
+                    break;
+                }
+                if !did_work {
+                    tokio::select! {
+                        biased;
+                        _ = shutdown.cancelled() => break,
+                        _ = tokio::time::sleep(interval_dur) => {}
+                    }
+                }
+            }
+        })
+    }
+
+    /// Cancel `shutdown` and bounded-join a background worker task (`OX-47` AC-2).
+    pub async fn shutdown_and_join(
+        mut handle: tokio::task::JoinHandle<()>,
+        shutdown: &CancellationToken,
+        timeout: Duration,
+    ) -> Result<(), MegaError> {
+        shutdown.cancel();
+        match tokio::time::timeout(timeout, &mut handle).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(MegaError::Other(format!(
+                "github_sync worker task panicked during shutdown: {err}"
+            ))),
+            Err(_) => {
+                handle.abort();
+                let _ = handle.await;
+                Err(MegaError::Other(
+                    "github_sync worker task exceeded shutdown deadline and was aborted".to_owned(),
+                ))
+            }
         }
     }
 
@@ -446,7 +595,24 @@ impl GithubSyncWorker {
         &self,
         claimed: ClaimedOutboxRow,
     ) -> Result<WorkerAttemptOutcome, MegaError> {
+        let never_cancel = CancellationToken::new();
+        self.process_claimed_row_cancellable(claimed, &never_cancel)
+            .await
+    }
+
+    /// Process a claimed outbox row while observing `cancel` to abort SSH I/O,
+    /// cancel and bounded-join `OX-33` pack child tasks, and leave the outbox
+    /// pending for restart replay (`OX-47` AC-2).
+    pub async fn process_claimed_row_cancellable(
+        &self,
+        claimed: ClaimedOutboxRow,
+        cancel: &CancellationToken,
+    ) -> Result<WorkerAttemptOutcome, MegaError> {
+        let _active_guard = ActiveAttemptGuard::enter(&self.active_attempts);
         let row_id = claimed.row_id();
+        if cancel.is_cancelled() {
+            return Ok(WorkerAttemptOutcome::Cancelled { row_id });
+        }
         let binding_id = claimed.binding_id().to_owned();
         let path = claimed.path().to_owned();
         let remote = claimed.remote().to_owned();
@@ -457,17 +623,23 @@ impl GithubSyncWorker {
         let cursor_storage = self.cursor_storage();
 
         // Step 1: Connect SSH and read remote receive-pack advertisement.
-        let mut session = match ssh::connect(&self.config).await {
-            Ok(s) => s,
-            Err(err) => {
-                return Ok(WorkerAttemptOutcome::Failed {
-                    row_id,
-                    error: format!("ssh connect failed: {err}"),
-                });
+        let mut session = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(WorkerAttemptOutcome::Cancelled { row_id }),
+            res = ssh::connect(&self.config) => match res {
+                Ok(s) => s,
+                Err(err) => {
+                    return Ok(WorkerAttemptOutcome::Failed {
+                        row_id,
+                        error: format!("ssh connect failed: {err}"),
+                    });
+                }
             }
         };
-        let mut receive =
-            match send_pack::begin_with_deadlines(&mut session, &remote, self.deadlines).await {
+        let mut receive = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Ok(WorkerAttemptOutcome::Cancelled { row_id }),
+            res = send_pack::begin_with_deadlines(&mut session, &remote, self.deadlines) => match res {
                 Ok(r) => r,
                 Err(err) => {
                     return Ok(WorkerAttemptOutcome::Failed {
@@ -475,7 +647,8 @@ impl GithubSyncWorker {
                         error: format!("receive-pack begin failed: {err}"),
                     });
                 }
-            };
+            }
+        };
         let advertised_tip = receive.advertisement.main_tip.clone();
 
         // Step 2: Check existing cursor state before preparing intent.
@@ -647,19 +820,31 @@ impl GithubSyncWorker {
                 });
             }
             // OX-44 AC-1: send `old=remote_old, new=zeros` with zero pack bytes (no pack built).
-            let stats = match receive
-                .write_pack(&fenced_new_oid, std::iter::empty::<&[u8]>())
-                .await
-            {
-                Ok(s) => s,
-                Err(err) => {
-                    return Ok(WorkerAttemptOutcome::Failed {
-                        row_id,
-                        error: format!("delete receive-pack write failed: {err}"),
-                    });
+            let stats = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    receive.abort().await;
+                    return Ok(WorkerAttemptOutcome::Cancelled { row_id });
+                }
+                res = receive.write_pack(&fenced_new_oid, std::iter::empty::<&[u8]>()) => match res {
+                    Ok(s) => s,
+                    Err(err) => {
+                        return Ok(WorkerAttemptOutcome::Failed {
+                            row_id,
+                            error: format!("delete receive-pack write failed: {err}"),
+                        });
+                    }
                 }
             };
-            if let Err(err) = receive.read_report(!stats.missing_sideband).await {
+            let report_res = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    receive.abort().await;
+                    return Ok(WorkerAttemptOutcome::Cancelled { row_id });
+                }
+                res = receive.read_report(!stats.missing_sideband) => res,
+            };
+            if let Err(err) = report_res {
                 let err_text = err.to_string();
                 // OX-44 AC-2: remote `ng` rejecting default-branch delete parks binding;
                 // cursor and outbox are never falsely marked succeeded.
@@ -687,31 +872,106 @@ impl GithubSyncWorker {
             .await?
             .into_have_list();
 
+            if cancel.is_cancelled() {
+                receive.abort().await;
+                return Ok(WorkerAttemptOutcome::Cancelled { row_id });
+            }
+
             // Step 6 (AC-4 & AC-5): Stream Q6a/Q6b reported pack via OX-72 bridge and wait for
             // complete GS-15 `unpack ok` + `ok refs/heads/main` + `exit-status=0`.
             let monorepo = self.build_monorepo(&path);
-            let pack_stream = match monorepo
-                .incremental_pack_reported(vec![fenced_new_oid.clone()], have_list.clone())
-                .await
-            {
-                Ok(s) => s,
-                Err(err) => {
+            let pack_stream = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
                     receive.abort().await;
-                    return Ok(WorkerAttemptOutcome::Failed {
-                        row_id,
-                        error: format!("incremental_pack_reported failed: {err}"),
-                    });
+                    return Ok(WorkerAttemptOutcome::Cancelled { row_id });
+                }
+                res = monorepo.incremental_pack_reported(vec![fenced_new_oid.clone()], have_list.clone()) => match res {
+                    Ok(s) => s,
+                    Err(err) => {
+                        receive.abort().await;
+                        return Ok(WorkerAttemptOutcome::Failed {
+                            row_id,
+                            error: format!("incremental_pack_reported failed: {err}"),
+                        });
+                    }
                 }
             };
 
-            let stats = match send_reported_stream(&mut receive, &fenced_new_oid, pack_stream).await
-            {
-                Ok(stats) => stats,
-                Err(err) => {
+            // Forward ReportedPackStream through a bounded 1-slot channel owned by a
+            // supervised guard task so cancellation deterministically runs
+            // `pack_stream.cancel_and_join().await` and joins all OX-33 child tasks
+            // before this attempt returns (`OX-47` AC-2).
+            let (fwd_tx, fwd_rx) = tokio::sync::mpsc::channel::<Result<Bytes, PackStreamError>>(1);
+            let guard_cancel = cancel.child_token();
+            let guard_cancel_for_task = guard_cancel.clone();
+            let pack_guard = tokio::spawn(async move {
+                let mut pack_stream = pack_stream;
+                loop {
+                    let item = tokio::select! {
+                        biased;
+                        _ = guard_cancel_for_task.cancelled() => {
+                            pack_stream.cancel_and_join().await;
+                            return;
+                        }
+                        next = pack_stream.next() => next,
+                    };
+                    match item {
+                        Some(Ok(chunk)) => {
+                            let sent = tokio::select! {
+                                biased;
+                                _ = guard_cancel_for_task.cancelled() => false,
+                                res = fwd_tx.send(Ok(chunk)) => res.is_ok(),
+                            };
+                            if !sent {
+                                pack_stream.cancel_and_join().await;
+                                return;
+                            }
+                        }
+                        Some(Err(err)) => {
+                            let _ = fwd_tx.send(Err(err)).await;
+                            pack_stream.cancel_and_join().await;
+                            return;
+                        }
+                        None => {
+                            pack_stream.cancel_and_join().await;
+                            return;
+                        }
+                    }
+                }
+            });
+
+            let bridge = PackBridge::spawn(ReceiverStream::new(fwd_rx));
+            let send_outcome = tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    guard_cancel.cancel();
+                    None
+                }
+                res = send_reported_pack(&mut receive, &fenced_new_oid, bridge) => Some(res),
+            };
+
+            if send_outcome.is_none() {
+                receive.abort().await;
+                let _ = tokio::time::timeout(DEFAULT_WORKER_SHUTDOWN_TIMEOUT, pack_guard).await;
+                return Ok(WorkerAttemptOutcome::Cancelled { row_id });
+            }
+
+            let stats = match send_outcome {
+                Some(Ok(stats)) => {
+                    let _ = tokio::time::timeout(DEFAULT_WORKER_SHUTDOWN_TIMEOUT, pack_guard).await;
+                    stats
+                }
+                Some(Err(err)) => {
+                    guard_cancel.cancel();
+                    let _ = tokio::time::timeout(DEFAULT_WORKER_SHUTDOWN_TIMEOUT, pack_guard).await;
                     return Ok(WorkerAttemptOutcome::Failed {
                         row_id,
                         error: err.to_string(),
                     });
+                }
+                None => {
+                    return Ok(WorkerAttemptOutcome::Cancelled { row_id });
                 }
             };
             (have_list, stats.pack_bytes)
