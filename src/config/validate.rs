@@ -1987,22 +1987,27 @@ fn source_fields(
 ) -> Vec<ConfigSourceField> {
     let mut fields = Vec::new();
 
-    if let Some((base_path, _)) = base_value {
+    if let Some((base_path, base_toml)) = base_value {
         let source = file_source_label("base file", base_path);
         fields.extend(
             source_field_paths(base_value)
                 .into_iter()
                 .map(|field_path| source_field(&field_path, &source)),
         );
+        fields.extend(github_sync_operator_token_source_fields(base_toml, &source));
     }
 
-    if let Some((profile_path, _)) = profile_value {
+    if let Some((profile_path, profile_toml)) = profile_value {
         let source = file_source_label("profile file", profile_path);
         fields.extend(
             source_field_paths(profile_value)
                 .into_iter()
                 .map(|field_path| source_field(&field_path, &source)),
         );
+        fields.extend(github_sync_operator_token_source_fields(
+            profile_toml,
+            &source,
+        ));
     }
 
     fields.extend(env_field_paths.iter().filter_map(|(variable, field_path)| {
@@ -2026,6 +2031,32 @@ fn source_fields(
     fields
 }
 
+fn github_sync_operator_token_source_fields(root: &Value, source: &str) -> Vec<ConfigSourceField> {
+    let mut entries = Vec::new();
+    let Some(tokens) = root
+        .get("github_sync")
+        .and_then(|gs| gs.get("operator_tokens"))
+        .and_then(Value::as_array)
+    else {
+        return entries;
+    };
+    for (index, item) in tokens.iter().enumerate() {
+        let name = item
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("<unnamed>");
+        let field_path = format!("github_sync.operator_tokens[{index}]");
+        entries.push(ConfigSourceField {
+            field_path: field_path.clone(),
+            source: source.to_string(),
+            message: format!("{field_path} (name={name}) came from {source} (token redacted)"),
+        });
+    }
+    entries
+}
+
 fn source_field_paths(source: &Option<(PathBuf, Value)>) -> BTreeSet<String> {
     let mut fields = BTreeSet::new();
     if let Some((_, value)) = source {
@@ -2044,6 +2075,12 @@ fn collect_value_field_paths(prefix: &str, value: &Value, fields: &mut BTreeSet<
         Value::Array(items) => {
             if is_effective_source_field_path(prefix) {
                 fields.insert(prefix.to_string());
+            }
+            // `github_sync.operator_tokens` entries are emitted with explicit
+            // redacted `name` + source attribution by
+            // `github_sync_operator_token_source_fields` (`OX-75` AC-1).
+            if prefix == "github_sync.operator_tokens" {
+                return;
             }
             for (index, item) in items.iter().enumerate() {
                 if let Value::Table(item_table) = item {

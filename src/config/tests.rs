@@ -1279,3 +1279,130 @@ actions = ["status"]
     assert!(loaded.validate().is_err());
     assert!(crate::context::AppContext::new(loaded).await.is_err());
 }
+
+#[tokio::test]
+async fn operator_token_redacts_sources_and_logs() {
+    use std::sync::{Arc, Mutex};
+
+    use crate::{
+        commands::config::format_source_diagnostics_for_show_sources,
+        config::{Config, validate::collect_source_diagnostics},
+    };
+
+    #[derive(Clone, Default)]
+    struct CaptureWriter(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for CaptureWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("lock").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let secret_sentinel = "ox75-super-secret-operator-token-9f8e7d6c";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let base = super::template::config_init_template(dir.path());
+    let config_path = dir.path().join("ox75.toml");
+    let toml_body = format!(
+        r#"{base}
+
+[github_sync]
+enabled = true
+ssh_host = "github.com"
+ssh_user = "git"
+ssh_host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+ssh_key_ref = "vault://secret/config/default/github_sync/ssh_key#value"
+
+[[github_sync.bindings]]
+id = "core"
+path = "/project/core"
+remote = "acme/core"
+
+[[github_sync.operator_tokens]]
+name = "ops-auditor"
+token = "{secret_sentinel}"
+bindings = ["core"]
+actions = ["status"]
+"#
+    );
+    std::fs::write(&config_path, &toml_body).expect("write ox75 config");
+
+    // AC-1: `config validate --show-sources` (both text and JSON) shows token `name`
+    // and config source path, NEVER the raw secret value.
+    let diagnostics =
+        collect_source_diagnostics(Some(&config_path), None).expect("collect source diagnostics");
+    let text_out =
+        format_source_diagnostics_for_show_sources(&diagnostics, Some(&config_path), None, "text");
+    assert!(
+        text_out.contains("name=ops-auditor"),
+        "text show-sources must include token name: {text_out}"
+    );
+    assert!(
+        text_out.contains(&config_path.display().to_string()),
+        "text show-sources must include source file path: {text_out}"
+    );
+    assert!(
+        !text_out.contains(secret_sentinel),
+        "text show-sources leaked operator token secret!"
+    );
+
+    let json_out =
+        format_source_diagnostics_for_show_sources(&diagnostics, Some(&config_path), None, "json");
+    assert!(
+        json_out.contains("name=ops-auditor"),
+        "json show-sources must include token name: {json_out}"
+    );
+    assert!(
+        !json_out.contains(secret_sentinel),
+        "json show-sources leaked operator token secret!"
+    );
+
+    // AC-2: validation & startup diagnostic logs never emit operator token secret.
+    let log_buf = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let writer_handle = CaptureWriter(Arc::clone(&log_buf));
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_writer(move || writer_handle.clone())
+        .finish();
+    let cfg = {
+        let _lock = super::testing::env_lock();
+        tracing::subscriber::with_default(subscriber, || {
+            let loaded = Config::new(config_path.to_str().expect("utf8")).expect("load config");
+            loaded.validate().expect("validate config");
+            diagnostics.emit_warnings();
+            tracing::info!(config = ?loaded, "startup config debug audit");
+            loaded
+        })
+    };
+    let captured_logs = String::from_utf8_lossy(&log_buf.lock().expect("lock")).into_owned();
+    assert!(
+        !captured_logs.contains(secret_sentinel),
+        "validation/startup logs leaked operator token secret: {captured_logs}"
+    );
+
+    // AC-3: Config Debug representation and every error path never leak raw token secret.
+    let cfg_debug = format!("{cfg:?}");
+    assert!(!cfg_debug.contains(secret_sentinel));
+    assert!(cfg_debug.contains("[REDACTED]"));
+
+    let mut bad_action = cfg.clone();
+    bad_action.github_sync.operator_tokens[0].actions = vec!["invalid_verb".into()];
+    let err1 = bad_action
+        .validate()
+        .expect_err("unknown action")
+        .to_string();
+    assert!(!err1.contains(secret_sentinel), "{err1}");
+    assert!(!err1.contains("GithubSyncOperatorToken"), "{err1}");
+
+    let mut bad_binding = cfg.clone();
+    bad_binding.github_sync.operator_tokens[0].bindings = vec!["missing".into()];
+    let err2 = crate::context::AppContext::new(bad_binding)
+        .await
+        .err()
+        .expect("startup fails")
+        .to_string();
+    assert!(!err2.contains(secret_sentinel), "{err2}");
+    assert!(!err2.contains("GithubSyncOperatorToken"), "{err2}");
+}

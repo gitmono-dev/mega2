@@ -679,10 +679,14 @@ async fn validate_config(
     let diagnostics = collect_source_diagnostics(config_path, config_profile_path)?;
     diagnostics.emit_warnings();
     if show_sources {
-        if format == "json" {
-            print_source_diagnostics_json(&diagnostics, config_path, config_profile_path);
-        } else {
-            print_source_diagnostics(&diagnostics);
+        let rendered = format_source_diagnostics_for_show_sources(
+            &diagnostics,
+            config_path,
+            config_profile_path,
+            format,
+        );
+        if !rendered.is_empty() {
+            println!("{rendered}");
         }
     }
     if deny_warnings && diagnostics.has_warnings() {
@@ -701,9 +705,16 @@ async fn validate_config(
     Ok(())
 }
 
-fn print_source_diagnostics(diagnostics: &ConfigSourceDiagnostics) {
-    for line in source_diagnostic_lines(diagnostics) {
-        println!("{line}");
+pub(crate) fn format_source_diagnostics_for_show_sources(
+    diagnostics: &ConfigSourceDiagnostics,
+    config_path: Option<&Path>,
+    config_profile_path: Option<&Path>,
+    format: &str,
+) -> String {
+    if format == "json" {
+        render_source_diagnostics_json(diagnostics, config_path, config_profile_path)
+    } else {
+        source_diagnostic_lines(diagnostics).join("\n")
     }
 }
 
@@ -734,14 +745,14 @@ fn source_diagnostic_lines(diagnostics: &ConfigSourceDiagnostics) -> Vec<String>
     lines
 }
 
-/// Print source diagnostics as JSON (frozen schema for `config validate
+/// Render source diagnostics as JSON (frozen schema for `config validate
 /// --show-sources --format json`). Includes the `cedar.enforcement` winning
 /// source field (ADR-UN-01). Human-readable output is unchanged.
-fn print_source_diagnostics_json(
+fn render_source_diagnostics_json(
     diagnostics: &ConfigSourceDiagnostics,
     config_path: Option<&Path>,
     config_profile_path: Option<&Path>,
-) {
+) -> String {
     let cedar_source = cedar_enforcement_winning_source(config_path, config_profile_path);
     let json = serde_json::json!({
         "valid": true,
@@ -774,10 +785,7 @@ fn print_source_diagnostics_json(
             })).collect::<Vec<_>>(),
         }
     });
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&json).unwrap_or_else(|_| "{}".to_string())
-    );
+    serde_json::to_string_pretty(&json).unwrap_or_else(|_| "{}".to_string())
 }
 
 /// Determine the winning source for `cedar.enforcement` (env > profile > base > default).
