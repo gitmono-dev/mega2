@@ -3364,6 +3364,109 @@ print(json.dumps({
 '
 }
 
+# OX-156 AC-1..AC-5: Structural guard for the single first-push send entrypoint
+# (`ReceivePack::write_pack`). Requires a valid OX-124 `FirstPushPreSendPermit`,
+# enforces `ReceivePack::write_pack` as the exclusive send path, forbids direct
+# ref-update or direct pack bypass writes, and verifies wire byte order
+# (ref-update pkt-line + flush `0000` strictly preceding `PACK` bytes).
+guard_first_send_dispatch_from_stdin() {
+    python3 -c '
+import json, re, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+ZERO_OID = "0" * 40
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=first_send_dispatch guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+# AC-1: Must hold a valid OX-124 FirstPushPreSendPermit acquired prior to send.
+permit = env.get("permit")
+if (
+    not isinstance(permit, dict)
+    or permit.get("kind") != "FirstPushPreSendPermit"
+    or not isinstance(permit.get("run_uuid"), str)
+    or not UUID_RE.match(permit["run_uuid"])
+    or not isinstance(permit.get("binding_id"), str)
+    or not permit["binding_id"].strip()
+    or permit.get("remote_old_oid") != ZERO_OID
+    or permit.get("have") != []
+    or not isinstance(permit.get("candidate_oid_1"), str)
+    or not HEX40_RE.match(permit["candidate_oid_1"].lower())
+    or permit["candidate_oid_1"].lower() == ZERO_OID
+):
+    fail("missing_ox124_permit")
+
+oid1 = permit["candidate_oid_1"].lower()
+
+# AC-2: First push may only dispatch through ReceivePack::write_pack.
+if env.get("dispatch_entrypoint") != "ReceivePack::write_pack":
+    fail("disallowed_send_entrypoint")
+
+# AC-4 & AC-5: Direct SSH writes bypassing ReceivePack::write_pack are forbidden.
+if env.get("direct_ref_update_writes", 0) != 0:
+    fail("bypass_direct_ref_update_forbidden")
+if env.get("direct_pack_writes", 0) != 0:
+    fail("bypass_direct_pack_forbidden")
+
+# AC-3: Wire bytes must carry ref-update pkt-line + flush 0000 BEFORE PACK magic.
+wire_hex = env.get("wire_bytes_hex")
+if not isinstance(wire_hex, str) or not wire_hex:
+    fail("missing_wire_bytes")
+try:
+    wire = bytes.fromhex(wire_hex)
+except Exception:
+    fail("invalid_wire_bytes_hex")
+
+if len(wire) < 8:
+    fail("invalid_wire_order")
+
+try:
+    cmd_pkt_len = int(wire[:4].decode("ascii"), 16)
+except Exception:
+    fail("invalid_wire_order")
+
+if cmd_pkt_len < 4 or cmd_pkt_len + 4 > len(wire):
+    fail("invalid_wire_order")
+
+cmd_payload = wire[4:cmd_pkt_len]
+flush_pkt = wire[cmd_pkt_len:cmd_pkt_len + 4]
+pack_bytes = wire[cmd_pkt_len + 4:]
+
+if flush_pkt != b"0000":
+    fail("invalid_wire_order")
+
+expected_prefix = f"{ZERO_OID} {oid1} refs/heads/main".encode("ascii")
+if not cmd_payload.startswith(expected_prefix):
+    fail("invalid_wire_order")
+
+if not pack_bytes.startswith(b"PACK"):
+    fail("invalid_wire_order")
+
+print(json.dumps({
+    "kind": "FirstPushDispatchResult",
+    "run_uuid": permit["run_uuid"],
+    "binding_id": permit["binding_id"],
+    "candidate_oid_1": oid1,
+    "entrypoint": "ReceivePack::write_pack",
+    "ref_update_precedes_pack": True,
+    "command_bytes": cmd_pkt_len + 4,
+    "pack_bytes": len(pack_bytes),
+    "direct_bypass_writes": 0,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live | --cleanup-only --run-uuid <uuid>]
@@ -3377,7 +3480,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
+            --worker-first-push|--worker-incremental-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
                 mode="$1"
                 shift
                 ;;
@@ -3507,6 +3610,10 @@ main() {
     fi
     if [[ "$mode" == "--guard-first-pre-send" ]]; then
         guard_first_pre_send_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--guard-first-send-dispatch" ]]; then
+        guard_first_send_dispatch_from_stdin
         exit 0
     fi
 

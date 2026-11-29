@@ -18424,3 +18424,235 @@ async fn live_first_pre_send_guard() {
     drop(storage);
     drop_worker_db(&db_name).await;
 }
+
+/// `OX-156` VER-1 (AC-1..AC-5):
+/// - First-push pre-send permit (`OX-124`) MUST be obtained before dispatch (AC-1).
+/// - First push dispatches exclusively through `ReceivePack::write_pack` (AC-2).
+/// - Real loopback `ReceivePack::write_pack` writes ref-update pkt-line + flush `0000`
+///   strictly before `PACK` bytes (AC-3).
+/// - Direct ref-update writes (AC-4) and direct pack writes (AC-5) bypassing
+///   `ReceivePack::write_pack` are rejected with zero permit acceptance.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_first_send_dispatch_guard() {
+    use std::io::Write as _;
+
+    let _hold = IT_HOLD.lock().await;
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let zero_oid = "0000000000000000000000000000000000000000";
+    let oid_1 = "1560156015601560156015601560156015601560";
+    let run_uuid = "15600001-1111-4222-8333-444444444444";
+
+    let to_hex =
+        |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect::<String>() };
+    let run_mode = |mode: &str, payload: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg(mode)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn script");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // Build valid OX-131 advertisement guard and OX-124 FirstPushPreSendPermit.
+    let mut no_refs_sentinel = pkt_line(&format!(
+        "{zero_oid} capabilities^{{}}\0report-status delete-refs side-band-64k\n"
+    ));
+    no_refs_sentinel.extend_from_slice(b"0000");
+    let (ok_adv, out_adv, _) = run_mode(
+        "--guard-first-advertisement",
+        serde_json::json!({ "raw_pkt_hex": to_hex(&no_refs_sentinel) }),
+    );
+    assert!(ok_adv);
+    let adv_guard: serde_json::Value = serde_json::from_str(&out_adv).unwrap();
+
+    let (ok_permit, out_permit, _) = run_mode(
+        "--guard-first-pre-send",
+        serde_json::json!({
+            "run_uuid": run_uuid,
+            "binding_id": "bind-ox156",
+            "advertisement_guard": adv_guard,
+            "candidate_oid_1": oid_1,
+            "outbox_row": {
+                "id": 15601,
+                "binding_id": "bind-ox156",
+                "new_oid": oid_1,
+                "status": "pending",
+            },
+            "have": [],
+        }),
+    );
+    assert!(ok_permit);
+    let permit: serde_json::Value = serde_json::from_str(&out_permit).unwrap();
+
+    // Real loopback SSH server capturing bytes sent via ReceivePack::write_pack.
+    let client_pub = install_client();
+    let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("host key");
+    let inbound = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let saw_eof = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut report = pkt_line("unpack ok\n");
+    report.extend_from_slice(&pkt_line("ok refs/heads/main\n"));
+    report.extend_from_slice(b"0000");
+
+    let mut session = connect_loopback(
+        LoopServer {
+            user: "git".to_owned(),
+            public: client_pub,
+            expected_exec: Some("git-receive-pack 'alice/ox156.git'".to_owned()),
+            advertisement: Some(no_refs_sentinel.clone()),
+            eof_after_advertisement: false,
+            inbound: Some(Arc::clone(&inbound)),
+            saw_eof: Some(Arc::clone(&saw_eof)),
+            report_on_eof: Some(report),
+            data_delay: None,
+        },
+        host_key,
+    )
+    .await;
+
+    let mut rp = mega2_core::github_sync::begin(&mut session, "alice/ox156")
+        .await
+        .expect("begin receive-pack");
+    assert_eq!(rp.advertisement.main_tip, zero_oid);
+
+    // AC-1: Missing permit rejects dispatch with zero SSH bytes written.
+    let (ok_no_permit, out_no_permit, err_no_permit) = run_mode(
+        "--guard-first-send-dispatch",
+        serde_json::json!({
+            "permit": null,
+            "dispatch_entrypoint": "ReceivePack::write_pack",
+            "direct_ref_update_writes": 0,
+            "direct_pack_writes": 0,
+            "wire_bytes_hex": "",
+        }),
+    );
+    assert!(!ok_no_permit);
+    assert_eq!(out_no_permit, "null");
+    assert!(err_no_permit.contains("guard_reason=missing_ox124_permit"));
+    assert!(inbound.lock().unwrap().is_empty());
+
+    // AC-2 & AC-3: Execute real ReceivePack::write_pack and assert exact wire byte ordering.
+    let pack_payload = b"PACK\x00\x00\x00\x02\x00\x00\x00\x00mockpackbody";
+    let stats = rp
+        .write_pack(oid_1, [pack_payload.as_slice()])
+        .await
+        .expect("ReceivePack::write_pack");
+    assert!(stats.command_bytes > 0);
+    assert_eq!(stats.pack_bytes as usize, pack_payload.len());
+
+    let expected_wire_len = stats.command_bytes + pack_payload.len();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if inbound.lock().unwrap().len() >= expected_wire_len
+                && saw_eof.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("loopback server receives command + pack + eof");
+
+    let captured_wire = inbound.lock().unwrap().clone();
+    let captured_hex = to_hex(&captured_wire);
+
+    let (ok_dispatch, out_dispatch, err_dispatch) = run_mode(
+        "--guard-first-send-dispatch",
+        serde_json::json!({
+            "permit": permit,
+            "dispatch_entrypoint": "ReceivePack::write_pack",
+            "direct_ref_update_writes": 0,
+            "direct_pack_writes": 0,
+            "wire_bytes_hex": captured_hex,
+        }),
+    );
+    assert!(
+        ok_dispatch,
+        "valid ReceivePack::write_pack dispatch must pass: {err_dispatch}"
+    );
+    let v_ok: serde_json::Value = serde_json::from_str(&out_dispatch).unwrap();
+    assert_eq!(v_ok["kind"], "FirstPushDispatchResult");
+    assert_eq!(v_ok["entrypoint"], "ReceivePack::write_pack");
+    assert_eq!(v_ok["ref_update_precedes_pack"], true);
+    assert_eq!(v_ok["direct_bypass_writes"], 0);
+
+    // AC-2: Non-ReceivePack::write_pack entrypoint rejected.
+    let (ok_bad_ep, out_bad_ep, err_bad_ep) = run_mode(
+        "--guard-first-send-dispatch",
+        serde_json::json!({
+            "permit": permit,
+            "dispatch_entrypoint": "raw_ssh_channel_write",
+            "direct_ref_update_writes": 0,
+            "direct_pack_writes": 0,
+            "wire_bytes_hex": captured_hex,
+        }),
+    );
+    assert!(!ok_bad_ep);
+    assert_eq!(out_bad_ep, "null");
+    assert!(err_bad_ep.contains("guard_reason=disallowed_send_entrypoint"));
+
+    // AC-4: Direct ref-update write bypassing ReceivePack::write_pack rejected.
+    let (ok_dir_ref, out_dir_ref, err_dir_ref) = run_mode(
+        "--guard-first-send-dispatch",
+        serde_json::json!({
+            "permit": permit,
+            "dispatch_entrypoint": "ReceivePack::write_pack",
+            "direct_ref_update_writes": 1,
+            "direct_pack_writes": 0,
+            "wire_bytes_hex": captured_hex,
+        }),
+    );
+    assert!(!ok_dir_ref);
+    assert_eq!(out_dir_ref, "null");
+    assert!(err_dir_ref.contains("guard_reason=bypass_direct_ref_update_forbidden"));
+
+    // AC-5: Direct pack write bypassing ReceivePack::write_pack rejected.
+    let (ok_dir_pack, out_dir_pack, err_dir_pack) = run_mode(
+        "--guard-first-send-dispatch",
+        serde_json::json!({
+            "permit": permit,
+            "dispatch_entrypoint": "ReceivePack::write_pack",
+            "direct_ref_update_writes": 0,
+            "direct_pack_writes": 1,
+            "wire_bytes_hex": captured_hex,
+        }),
+    );
+    assert!(!ok_dir_pack);
+    assert_eq!(out_dir_pack, "null");
+    assert!(err_dir_pack.contains("guard_reason=bypass_direct_pack_forbidden"));
+
+    // AC-3 negative: Reversed order (PACK before ref-update) rejected.
+    let mut reversed = pack_payload.to_vec();
+    reversed.extend_from_slice(&captured_wire[..stats.command_bytes]);
+    let (ok_rev, out_rev, err_rev) = run_mode(
+        "--guard-first-send-dispatch",
+        serde_json::json!({
+            "permit": permit,
+            "dispatch_entrypoint": "ReceivePack::write_pack",
+            "direct_ref_update_writes": 0,
+            "direct_pack_writes": 0,
+            "wire_bytes_hex": to_hex(&reversed),
+        }),
+    );
+    assert!(!ok_rev);
+    assert_eq!(out_rev, "null");
+    assert!(err_rev.contains("guard_reason=invalid_wire_order"));
+
+    drop(rp);
+    drop(session);
+    mega2_core::github_sync::clear_held();
+}
