@@ -37,6 +37,42 @@ pub const GITHUB_SYNC_TAG: &str = "GitHub Sync Operator";
     crate::common::errors::GithubSyncOperatorErrorDto,
     crate::api::router::github_sync::GithubSyncBindingState,
     crate::api::router::github_sync::GithubSyncStatusCoreDto,
-    crate::api::router::github_sync::GithubSyncStatusResponseDto
+    crate::api::router::github_sync::GithubSyncStatusResponseDto,
+    crate::api::router::github_sync::GithubSyncAbortResponseDto
 )))]
 pub struct ApiDoc;
+
+#[cfg(test)]
+mod tests {
+    use utoipa::OpenApi;
+    use utoipa_axum::router::OpenApiRouter;
+
+    use super::ApiDoc;
+
+    /// `OX-16` VER-3: OpenAPI documents `POST /api/v1/github-sync/bindings/{id}/abort`
+    /// with 200, 401, 403, 404, and 409 response schemas.
+    #[test]
+    fn operator_abort_openapi_schema() {
+        let doc = OpenApiRouter::with_openapi(ApiDoc::openapi())
+            .nest("/api/v1", crate::api::router::github_sync::routers())
+            .split_for_parts()
+            .1;
+        let json = serde_json::to_value(&doc).expect("serialize openapi");
+        let post_op = &json["paths"]["/api/v1/github-sync/bindings/{id}/abort"]["post"];
+        assert!(
+            post_op.is_object(),
+            "POST /api/v1/github-sync/bindings/{{id}}/abort must be documented in OpenAPI: {json}"
+        );
+        for status in ["200", "401", "403", "404", "409"] {
+            assert!(
+                post_op["responses"][status].is_object(),
+                "missing HTTP {status} response on operator abort OpenAPI schema: {post_op}"
+            );
+        }
+        let abort_schema = &json["components"]["schemas"]["GithubSyncAbortResponseDto"];
+        assert!(
+            abort_schema.is_object(),
+            "GithubSyncAbortResponseDto must be in OpenAPI components"
+        );
+    }
+}

@@ -1082,6 +1082,11 @@ inactive-state classification (`idle` / `parked` / `disabled`) is implemented by
 worker cancels, cursor writes, or receive-pack sends, and projected to the fixed
 HTTP 200 DTO `GithubSyncAbortResponseDto` by `project_abort_noop_response`
 (`OX-135`, strictly omitting tokens, vault/SSH secrets, and raw stderr).
+`POST /api/v1/github-sync/bindings/{id}/abort` (`OX-16`,
+`src/api/router/github_sync.rs::post_binding_abort` / `execute_operator_abort`)
+orchestrates `OX-37` auth → `OX-110`/`OX-135` inactive idempotent 200 → `OX-46`
+fail-closed named audit → `OX-136` generation CAS park (409 on race) → `OX-26`
+`worker::cancel_active_binding` cancellation.
 
 ### AC-5 — `abort` observable results
 

@@ -6,8 +6,8 @@ use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -408,9 +408,34 @@ impl Drop for ActiveAttemptGuard {
 /// active send/report (`OX-26` AC-2).
 pub const DEFAULT_GENERATION_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
+type GlobalCancelMap = HashMap<String, Vec<(u64, CancellationToken)>>;
+
+fn global_binding_cancels() -> &'static Mutex<GlobalCancelMap> {
+    static MAP: OnceLock<Mutex<GlobalCancelMap>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+static BINDING_CANCEL_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Signal cancellation to any active outbound worker attempt currently running
+/// for `binding_id` in this process (`OX-26` AC-1, `OX-16` AC-5).
+pub fn cancel_active_binding(binding_id: &str) -> bool {
+    let mut cancelled = false;
+    if let Ok(guard) = global_binding_cancels().lock()
+        && let Some(entries) = guard.get(binding_id)
+    {
+        for (_, token) in entries {
+            token.cancel();
+            cancelled = true;
+        }
+    }
+    cancelled
+}
+
 struct BindingCancelGuard {
     registry: Arc<Mutex<HashMap<String, CancellationToken>>>,
     binding_id: String,
+    global_id: u64,
 }
 
 impl BindingCancelGuard {
@@ -419,12 +444,20 @@ impl BindingCancelGuard {
         binding_id: &str,
         token: CancellationToken,
     ) -> Self {
+        let global_id = BINDING_CANCEL_SEQ.fetch_add(1, Ordering::Relaxed);
         if let Ok(mut guard) = registry.lock() {
-            guard.insert(binding_id.to_owned(), token);
+            guard.insert(binding_id.to_owned(), token.clone());
+        }
+        if let Ok(mut global) = global_binding_cancels().lock() {
+            global
+                .entry(binding_id.to_owned())
+                .or_default()
+                .push((global_id, token));
         }
         Self {
             registry: Arc::clone(registry),
             binding_id: binding_id.to_owned(),
+            global_id,
         }
     }
 }
@@ -433,6 +466,14 @@ impl Drop for BindingCancelGuard {
     fn drop(&mut self) {
         if let Ok(mut guard) = self.registry.lock() {
             guard.remove(&self.binding_id);
+        }
+        if let Ok(mut global) = global_binding_cancels().lock()
+            && let Some(entries) = global.get_mut(&self.binding_id)
+        {
+            entries.retain(|(id, _)| *id != self.global_id);
+            if entries.is_empty() {
+                global.remove(&self.binding_id);
+            }
         }
     }
 }

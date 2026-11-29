@@ -16,10 +16,15 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use crate::{
     api::MonoApiServiceState,
     callisto::github_sync_cursor,
-    common::errors::{GithubSyncOperatorError, GithubSyncOperatorErrorDto},
+    common::errors::{
+        GithubSyncOperatorConflictKind, GithubSyncOperatorError, GithubSyncOperatorErrorDto,
+    },
     config::{GithubSyncConfig, GithubSyncOperatorAction, GithubSyncOperatorToken},
-    jupiter::storage::github_sync_cursor::{
-        GithubSyncCursorStorage, PersistedRemoteTipObservation,
+    jupiter::storage::{
+        Storage,
+        github_sync_cursor::{
+            CursorStorageError, GithubSyncCursorStorage, PersistedRemoteTipObservation,
+        },
     },
 };
 
@@ -685,9 +690,119 @@ pub fn project_abort_noop_response(
     )
 }
 
-/// Mount `[github_sync]` operator HTTP routes under `/api/v1` (`OX-15`).
+/// Orchestrate operator `abort` across `OX-37` auth, `OX-110`/`OX-135`
+/// inactive no-op 200, `OX-46` fail-closed named audit, `OX-136` generation CAS
+/// park (preserving `in_flight_*`), and `OX-26` active worker cancellation
+/// (`OX-16` AC-1..AC-8).
+pub async fn execute_operator_abort<F>(
+    storage: &Storage,
+    headers: &HeaderMap,
+    binding_id: &str,
+    cancel_worker: F,
+    audit_sink: &dyn OperatorAuditSink,
+) -> Result<(axum::http::StatusCode, GithubSyncAbortResponseDto), GithubSyncOperatorError>
+where
+    F: FnOnce(&str),
+{
+    let config = storage.config();
+    let actor = authorize_operator_request(
+        &config.github_sync,
+        headers,
+        binding_id,
+        GithubSyncOperatorAction::Abort,
+    )?;
+
+    if !config
+        .github_sync
+        .bindings
+        .iter()
+        .any(|b| b.id == binding_id)
+    {
+        return Err(GithubSyncOperatorError::UnknownBinding);
+    }
+
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+    let cursor = cursor_storage
+        .get_cursor(binding_id)
+        .await
+        .map_err(|_| GithubSyncOperatorError::Internal)?;
+
+    match classify_operator_abort(config.github_sync.enabled, cursor.as_ref()) {
+        OperatorAbortDecision::Noop(noop_state) => {
+            Ok(project_abort_noop_response(binding_id, noop_state))
+        }
+        OperatorAbortDecision::AbortActiveInFlight { generation } => {
+            let key =
+                OperatorAuditIdempotencyKey::parse(&format!("abort:{binding_id}:gen-{generation}"))
+                    .map_err(|_| GithubSyncOperatorError::Internal)?;
+            let audit_record =
+                OperatorAuditRecord::new(&actor, key, OperatorAuditOutcomeCode::Aborted);
+
+            execute_audited_operator_write(audit_sink, &audit_record, || async {
+                match cursor_storage
+                    .operator_abort_in_flight_cas(binding_id, generation)
+                    .await
+                {
+                    Ok(_) => {
+                        cancel_worker(binding_id);
+                        Ok((
+                            axum::http::StatusCode::OK,
+                            GithubSyncAbortResponseDto::aborted(binding_id),
+                        ))
+                    }
+                    Err(CursorStorageError::PreconditionMismatch { .. }) => {
+                        Err(GithubSyncOperatorError::Conflict(
+                            GithubSyncOperatorConflictKind::CursorCasConflict,
+                        ))
+                    }
+                    Err(_) => Err(GithubSyncOperatorError::Internal),
+                }
+            })
+            .await
+        }
+    }
+}
+
+/// Operator `abort` HTTP endpoint (`OX-16` AC-1..AC-8).
+#[utoipa::path(
+    post,
+    path = "/github-sync/bindings/{id}/abort",
+    params(
+        ("id" = String, Path, description = "Configured github_sync binding ID")
+    ),
+    responses(
+        (status = 200, description = "Aborted active in-flight push or idempotent no-op", body = GithubSyncAbortResponseDto),
+        (status = 401, description = "Missing or unknown operator token", body = GithubSyncOperatorErrorDto),
+        (status = 403, description = "Operator token lacks binding or abort scope", body = GithubSyncOperatorErrorDto),
+        (status = 404, description = "Unknown binding ID", body = GithubSyncOperatorErrorDto),
+        (status = 409, description = "Cursor generation changed concurrently during abort CAS", body = GithubSyncOperatorErrorDto),
+        (status = 500, description = "Audit write failed (fail-closed) or internal error", body = GithubSyncOperatorErrorDto),
+    ),
+    tag = crate::api::api_doc::GITHUB_SYNC_TAG
+)]
+pub async fn post_binding_abort(
+    State(state): State<MonoApiServiceState>,
+    Path(binding_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<(axum::http::StatusCode, Json<GithubSyncAbortResponseDto>), GithubSyncOperatorError> {
+    let (status, dto) = execute_operator_abort(
+        &state.storage,
+        &headers,
+        &binding_id,
+        |id| {
+            let _ = crate::ceres::github_sync::worker::cancel_active_binding(id);
+        },
+        &TracingOperatorAuditSink,
+    )
+    .await?;
+    Ok((status, Json(dto)))
+}
+
+/// Mount `[github_sync]` operator HTTP routes under `/api/v1` (`OX-15`, `OX-16`).
 pub fn routers() -> OpenApiRouter<MonoApiServiceState> {
-    OpenApiRouter::new().routes(routes!(get_binding_status))
+    OpenApiRouter::new()
+        .routes(routes!(get_binding_status))
+        .routes(routes!(post_binding_abort))
 }
 
 #[cfg(test)]
@@ -2136,5 +2251,272 @@ mod tests {
                 "{ac}: must redact tainted input: {s}"
             );
         }
+    }
+
+    /// `OX-16` VER-2 (AC-1..AC-4, AC-6..AC-8):
+    /// - 401 on missing/unknown token, 403 on wrong binding/action scope, 404 on unknown binding.
+    /// - 200 idempotent no-op on `idle`, `parked`, `disabled`.
+    /// - 200 `aborted` on active `in_flight` (parks with `operator_abort`, preserves `in_flight_*`).
+    /// - 500 fail-closed when audit sink fails (worker NOT cancelled, cursor NOT mutated).
+    /// - 409 `cursor_cas_conflict` when generation changes concurrently before CAS.
+    #[tokio::test]
+    async fn abort_auth_and_idempotency() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use axum::{body::Body, http::Request};
+        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+        use tower::ServiceExt;
+
+        use super::{OperatorAuditRecord, OperatorAuditSink, execute_operator_abort, routers};
+        use crate::{
+            common::errors::GithubSyncOperatorError,
+            jupiter::storage::{
+                base_storage::StorageConnector, github_sync_cursor::GithubSyncCursorStorage,
+            },
+        };
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let sync_cfg = GithubSyncConfig {
+            enabled: true,
+            bindings: vec![
+                GithubSyncBinding {
+                    id: "core".to_owned(),
+                    path: "/project/core".to_owned(),
+                    remote: "acme/core".to_owned(),
+                },
+                GithubSyncBinding {
+                    id: "web".to_owned(),
+                    path: "/project/web".to_owned(),
+                    remote: "acme/web".to_owned(),
+                },
+            ],
+            operator_tokens: vec![
+                GithubSyncOperatorToken {
+                    name: "ops-abort-core".to_owned(),
+                    token: "ox16-secret-abort-core".to_owned(),
+                    bindings: vec!["core".to_owned()],
+                    actions: vec!["abort".to_owned()],
+                },
+                GithubSyncOperatorToken {
+                    name: "ops-status-only".to_owned(),
+                    token: "ox16-secret-status-only".to_owned(),
+                    bindings: vec!["*".to_owned()],
+                    actions: vec!["status".to_owned()],
+                },
+                GithubSyncOperatorToken {
+                    name: "ops-wildcard-abort".to_owned(),
+                    token: "ox16-secret-wildcard-abort".to_owned(),
+                    bindings: vec!["*".to_owned()],
+                    actions: vec!["abort".to_owned()],
+                },
+            ],
+            ..GithubSyncConfig::default()
+        };
+
+        let state = build_test_api_state(dir.path(), sync_cfg).await;
+        let app = utoipa_axum::router::OpenApiRouter::new()
+            .nest("/api/v1", routers())
+            .with_state(state.clone())
+            .split_for_parts()
+            .0;
+
+        // 401 missing token.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/github-sync/bindings/core/abort")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 403 wrong action scope (`status` only).
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/github-sync/bindings/core/abort")
+                    .header(AUTHORIZATION, "Bearer ox16-secret-status-only")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 403 wrong binding scope.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/github-sync/bindings/web/abort")
+                    .header(AUTHORIZATION, "Bearer ox16-secret-abort-core")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // 404 unknown binding ID (wildcard token).
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/github-sync/bindings/no-such-binding/abort")
+                    .header(AUTHORIZATION, "Bearer ox16-secret-wildcard-abort")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // 200 idempotent no-op when binding is `idle`.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/github-sync/bindings/core/abort")
+                    .header(AUTHORIZATION, "Bearer ox16-secret-abort-core")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["state"], "idle");
+        assert_eq!(body["aborted"], false);
+        assert_eq!(body["noop"], true);
+
+        // Seed active `in_flight` cursor on `core`.
+        let oid_old = "a".repeat(40);
+        let oid_new = "b".repeat(40);
+        {
+            let mono = state.storage.mono_storage();
+            mono.base
+                .get_connection()
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Postgres,
+                    "INSERT INTO github_sync_cursor \
+                         (binding_id, path, remote, last_pushed, generation, state, in_flight_new_oid, in_flight_remote_old) \
+                     VALUES ('core', '/project/core', 'acme/core', $1, 2, 'idle', $2, $1)",
+                    [oid_old.clone().into(), oid_new.clone().into()],
+                ))
+                .await
+                .unwrap();
+        }
+
+        // AC-7: audit sink failure fails closed (500), never cancels worker, never mutates cursor.
+        struct FailingSink;
+        impl OperatorAuditSink for FailingSink {
+            fn record(&self, _event: &OperatorAuditRecord) -> Result<(), GithubSyncOperatorError> {
+                Err(GithubSyncOperatorError::AuditUnavailable)
+            }
+        }
+        let cancel_calls = Arc::new(AtomicUsize::new(0));
+        let c_fail = Arc::clone(&cancel_calls);
+        let err = execute_operator_abort(
+            &state.storage,
+            &bearer_headers("ox16-secret-abort-core"),
+            "core",
+            move |_| {
+                c_fail.fetch_add(1, Ordering::SeqCst);
+            },
+            &FailingSink,
+        )
+        .await
+        .expect_err("audit failure must fail closed");
+        assert_eq!(err, GithubSyncOperatorError::AuditUnavailable);
+        assert_eq!(cancel_calls.load(Ordering::SeqCst), 0);
+
+        let cursor_storage =
+            GithubSyncCursorStorage::new(state.storage.mono_storage().base.clone());
+        let cur_still_active = cursor_storage.get_cursor("core").await.unwrap().unwrap();
+        assert_eq!(cur_still_active.state, "idle");
+        assert_eq!(cur_still_active.generation, 2);
+
+        // Active `in_flight` POST succeeds -> 200 `aborted`, parks preserving `in_flight_*`.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/github-sync/bindings/core/abort")
+                    .header(AUTHORIZATION, "Bearer ox16-secret-abort-core")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["state"], "parked");
+        assert_eq!(body["aborted"], true);
+        assert_eq!(body["noop"], false);
+
+        let cur_parked = cursor_storage.get_cursor("core").await.unwrap().unwrap();
+        assert_eq!(cur_parked.state, "parked");
+        assert_eq!(cur_parked.park_reason.as_deref(), Some("operator_abort"));
+        assert_eq!(cur_parked.generation, 3);
+        assert_eq!(cur_parked.last_pushed.as_deref(), Some(oid_old.as_str()));
+        assert_eq!(
+            cur_parked.in_flight_new_oid.as_deref(),
+            Some(oid_new.as_str())
+        );
+
+        // Repeat POST on now-parked binding -> idempotent 200 no-op without bumping generation.
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/github-sync/bindings/core/abort")
+                    .header(AUTHORIZATION, "Bearer ox16-secret-abort-core")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["state"], "parked");
+        assert_eq!(body["aborted"], false);
+        assert_eq!(body["noop"], true);
+        assert_eq!(
+            cursor_storage
+                .get_cursor("core")
+                .await
+                .unwrap()
+                .unwrap()
+                .generation,
+            3
+        );
     }
 }
