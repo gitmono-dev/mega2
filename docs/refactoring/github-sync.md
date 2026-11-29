@@ -1150,6 +1150,14 @@ advertise equals `last_pushed` again or a legal `cursor_reset` /
 | `force` `ng` / unpack fail / timeout | stays `parked` | `last_pushed` unchanged | GitHub tip unchanged |
 | 401 / 403 / 409 | unchanged | unchanged | none |
 
+Report and process-exit classification for `force` is implemented as pure
+strongly-typed values in `src/ceres/github_sync/send_pack.rs` (`OX-106`,
+`ForceReportOutcome` / `ForceReportFailureKind` / `classify_force_report_bytes`
+/ `classify_force_report_result`): `Success` strictly requires `unpack ok`,
+`ok refs/heads/main` (flushed), and process exit 0; `ng`, unpack failure,
+timeout, non-zero/missing exit, or truncated/fatal streams map to distinct
+`Failure` variants and never produce false success.
+
 A successful `force` is a **new** compensation key
 `(binding_id, remote, local_oid, expected_remote_tip)` (Q5). It is
 not a replay of the parked attempt.

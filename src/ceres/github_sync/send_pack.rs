@@ -737,6 +737,138 @@ enum ReportProgress {
     Pending,
 }
 
+/// Strongly-typed failure taxonomy for `force` receive-pack report/exit
+/// classification (`OX-106` AC-2).
+///
+/// Consumed by `OX-102` cursor convergence to ensure `ng`, unpack failure,
+/// timeout, non-zero exit, or truncated/disconnected reports NEVER produce a
+/// false success.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForceReportFailureKind {
+    /// Remote refused ref update (`ng refs/heads/main ...`, e.g. branch protection).
+    RefNg,
+    /// Remote failed to unpack the pack stream (`unpack <non-ok>`).
+    UnpackFailed,
+    /// Report, exit, or send deadline timed out before completion.
+    Timeout,
+    /// Remote `git-receive-pack` exited with a non-zero exit status.
+    NonZeroExit { exit_code: u32 },
+    /// Remote `git-receive-pack` was terminated by a signal.
+    ExitSignal,
+    /// Remote channel closed without delivering a process exit status.
+    MissingExitStatus,
+    /// Missing `unpack ok` or `ok refs/heads/main`, missing flush, fatal sideband, or transport error.
+    IncompleteOrDisconnect,
+}
+
+/// Strongly-typed success/failure classification for `force` receive-pack
+/// results (`OX-106` AC-1/AC-2).
+///
+/// Pure value type — touches neither cursor storage nor network I/O.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForceReportOutcome {
+    /// Strictly verified `unpack ok` + `ok refs/heads/main` + flush + process exit 0.
+    Success,
+    /// Any non-success report, non-zero/missing exit, or timeout.
+    Failure { kind: ForceReportFailureKind },
+}
+
+impl ForceReportOutcome {
+    pub const fn is_success(self) -> bool {
+        matches!(self, Self::Success)
+    }
+
+    pub const fn failure_kind(self) -> Option<ForceReportFailureKind> {
+        match self {
+            Self::Success => None,
+            Self::Failure { kind } => Some(kind),
+        }
+    }
+}
+
+/// Classify a `send_pack` error returned by GS-15 `parse_report_status` or
+/// `ReceivePack::read_report` into [`ForceReportFailureKind`] (`OX-106` AC-2).
+pub fn classify_force_report_error(err: &MegaError) -> ForceReportFailureKind {
+    let msg = err.to_string();
+    let lowered = msg.to_ascii_lowercase();
+    if lowered.contains("deadline exceeded")
+        || lowered.contains("timed out")
+        || lowered.contains("timeout")
+    {
+        return ForceReportFailureKind::Timeout;
+    }
+    if msg.contains(REPORT_NG) {
+        return ForceReportFailureKind::RefNg;
+    }
+    if msg.contains(REPORT_UNPACK) {
+        return ForceReportFailureKind::UnpackFailed;
+    }
+    if let Some(idx) = msg.find(SSH_EXIT_STATUS) {
+        let tail = &msg[idx + SSH_EXIT_STATUS.len()..];
+        let code = tail
+            .split(|c: char| !c.is_ascii_digit())
+            .find(|s| !s.is_empty())
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(1);
+        return ForceReportFailureKind::NonZeroExit { exit_code: code };
+    }
+    if msg.contains(SSH_EXIT_SIGNAL) {
+        return ForceReportFailureKind::ExitSignal;
+    }
+    if msg.contains(SSH_EXIT_MISSING) {
+        return ForceReportFailureKind::MissingExitStatus;
+    }
+    ForceReportFailureKind::IncompleteOrDisconnect
+}
+
+/// Classify raw receive-pack report bytes, process exit status, and timeout
+/// state into [`ForceReportOutcome`] (`OX-106` AC-1/AC-2).
+///
+/// Success requires ALL THREE:
+/// 1. `unpack ok`
+/// 2. `ok refs/heads/main` (terminated by report flush)
+/// 3. process `exit_status == Some(0)` (and `timed_out == false`)
+pub fn classify_force_report_bytes(
+    report_bytes: &[u8],
+    sideband: bool,
+    exit_status: Option<u32>,
+    timed_out: bool,
+) -> ForceReportOutcome {
+    if timed_out {
+        return ForceReportOutcome::Failure {
+            kind: ForceReportFailureKind::Timeout,
+        };
+    }
+    match parse_report_status(report_bytes, sideband, true) {
+        Ok(()) => match exit_status {
+            Some(0) => ForceReportOutcome::Success,
+            Some(exit_code) => ForceReportOutcome::Failure {
+                kind: ForceReportFailureKind::NonZeroExit { exit_code },
+            },
+            None => ForceReportOutcome::Failure {
+                kind: ForceReportFailureKind::MissingExitStatus,
+            },
+        },
+        Err(err) => ForceReportOutcome::Failure {
+            kind: classify_force_report_error(&err),
+        },
+    }
+}
+
+/// Classify a completed `ReceivePack::read_report` `Result<(), MegaError>` into
+/// [`ForceReportOutcome`] (`OX-106` AC-1/AC-2).
+///
+/// `ReceivePack::read_report` already enforces `unpack ok` + `ok refs/heads/main`
+/// + `exit 0` before returning `Ok(())`.
+pub fn classify_force_report_result(result: &Result<(), MegaError>) -> ForceReportOutcome {
+    match result {
+        Ok(()) => ForceReportOutcome::Success,
+        Err(err) => ForceReportOutcome::Failure {
+            kind: classify_force_report_error(err),
+        },
+    }
+}
+
 /// Judge a receive-pack report-status payload (plan-20260916 GS-15).
 pub fn parse_report_status(
     bytes: &[u8],
@@ -2371,5 +2503,120 @@ mod tests {
         assert_aborted_fast(&mut receive).await;
         drop(receive);
         assert_session_dead(&mut session).await;
+    }
+
+    /// `OX-106` VER-1 (AC-1):
+    /// Force report success requires ALL THREE of `unpack ok`, `ok refs/heads/main`,
+    /// and process exit 0 (for both plain and side-band-64k framing).
+    #[test]
+    fn force_report_classifier_success() {
+        let plain_ok = encode(&["unpack ok\n", "ok refs/heads/main\n"]);
+        let out_plain = classify_force_report_bytes(&plain_ok, false, Some(0), false);
+        assert_eq!(out_plain, ForceReportOutcome::Success);
+        assert!(out_plain.is_success());
+        assert_eq!(out_plain.failure_kind(), None);
+
+        // Sideband-64k channel 1 carrying report-status + channel 2 progress noise.
+        let mut sb = Vec::new();
+        sb.extend_from_slice(&encode_sideband(2, b"remote: Resolving deltas: 100%\n"));
+        sb.extend_from_slice(&encode_sideband(1, &plain_ok));
+        sb.extend_from_slice(b"0000");
+        let out_sb = classify_force_report_bytes(&sb, true, Some(0), false);
+        assert_eq!(out_sb, ForceReportOutcome::Success);
+
+        // `Ok(())` from GS-15 `ReceivePack::read_report` classifies as `Success`.
+        assert_eq!(
+            classify_force_report_result(&Ok(())),
+            ForceReportOutcome::Success
+        );
+    }
+
+    /// `OX-106` VER-2 (AC-1/AC-2):
+    /// `ng`, unpack failure, timeout, non-zero exit, missing exit, or incomplete
+    /// report (missing `unpack ok` or `ok refs/heads/main`) NEVER produce `Success`.
+    #[test]
+    fn force_report_classifier_failures() {
+        // 1. `ng refs/heads/main` (e.g. protected branch) -> `RefNg`.
+        let ng_report = encode(&[
+            "unpack ok\n",
+            "ng refs/heads/main protected branch hook declined\n",
+        ]);
+        assert_eq!(
+            classify_force_report_bytes(&ng_report, false, Some(0), false),
+            ForceReportOutcome::Failure {
+                kind: ForceReportFailureKind::RefNg,
+            }
+        );
+
+        // 2. `unpack` failure -> `UnpackFailed`.
+        let unpack_fail = encode(&["unpack index-pack failed\n", "ok refs/heads/main\n"]);
+        assert_eq!(
+            classify_force_report_bytes(&unpack_fail, false, Some(0), false),
+            ForceReportOutcome::Failure {
+                kind: ForceReportFailureKind::UnpackFailed,
+            }
+        );
+
+        // 3. Timeout (even if buffer happened to contain valid bytes) -> `Timeout`.
+        let ok_report = encode(&["unpack ok\n", "ok refs/heads/main\n"]);
+        assert_eq!(
+            classify_force_report_bytes(&ok_report, false, Some(0), true),
+            ForceReportOutcome::Failure {
+                kind: ForceReportFailureKind::Timeout,
+            }
+        );
+        assert_eq!(
+            classify_force_report_result(&Err(deadline_error(DeadlineStage::Report))),
+            ForceReportOutcome::Failure {
+                kind: ForceReportFailureKind::Timeout,
+            }
+        );
+
+        // 4. `unpack ok` + `ok refs/heads/main` BUT non-zero exit status -> `NonZeroExit`.
+        assert_eq!(
+            classify_force_report_bytes(&ok_report, false, Some(1), false),
+            ForceReportOutcome::Failure {
+                kind: ForceReportFailureKind::NonZeroExit { exit_code: 1 },
+            }
+        );
+        assert_eq!(
+            classify_force_report_result(&Err(report_error(SSH_EXIT_STATUS, "128"))),
+            ForceReportOutcome::Failure {
+                kind: ForceReportFailureKind::NonZeroExit { exit_code: 128 },
+            }
+        );
+
+        // 5. Missing exit status -> `MissingExitStatus`.
+        assert_eq!(
+            classify_force_report_bytes(&ok_report, false, None, false),
+            ForceReportOutcome::Failure {
+                kind: ForceReportFailureKind::MissingExitStatus,
+            }
+        );
+
+        // 6. Missing `ok refs/heads/main` or missing `unpack ok` -> `IncompleteOrDisconnect`.
+        let missing_ref_ok = encode(&["unpack ok\n"]);
+        assert_eq!(
+            classify_force_report_bytes(&missing_ref_ok, false, Some(0), false),
+            ForceReportOutcome::Failure {
+                kind: ForceReportFailureKind::IncompleteOrDisconnect,
+            }
+        );
+        let missing_unpack_ok = encode(&["ok refs/heads/main\n"]);
+        assert_eq!(
+            classify_force_report_bytes(&missing_unpack_ok, false, Some(0), false),
+            ForceReportOutcome::Failure {
+                kind: ForceReportFailureKind::IncompleteOrDisconnect,
+            }
+        );
+
+        // 7. Sideband channel 3 fatal -> `IncompleteOrDisconnect` (never Success).
+        let fatal_sb = encode_sideband(3, b"fatal: internal error");
+        assert_eq!(
+            classify_force_report_bytes(&fatal_sb, true, Some(0), false),
+            ForceReportOutcome::Failure {
+                kind: ForceReportFailureKind::IncompleteOrDisconnect,
+            }
+        );
     }
 }
