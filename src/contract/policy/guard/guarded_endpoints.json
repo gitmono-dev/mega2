@@ -7,7 +7,6 @@
             "/{link}/reopen": "editMergeRequest",
             "/{link}/close": "editMergeRequest",
             "/{link}/merge": "approveMergeRequest",
-            "/{link}/merge-no-auth": "approveMergeRequest",
             "/{link}/comment": "editMergeRequest",
             "/{link}/title": "editMergeRequest",
             "/{link}/status": "editMergeRequest",

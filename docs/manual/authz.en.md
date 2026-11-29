@@ -55,7 +55,7 @@ The source of truth for authorization is the in-repository `/.mega_cedar.json` e
 - **Review tag writes (BRH-14):** `POST /api/v1/tags` and `DELETE /api/v1/tags/{name}` require an authenticated identity in review mode (`MaybeWriteActor` + `write_requester`: browser session cookie or Mono PAT, returning `401` when unauthenticated; `libra` targeting review must send a PAT); `storage-only` (`push_policy=trunk`) continues to authorize through `git.push_auth` unchanged.
 - **Commit binding management (BRH-15):** `PUT /api/v1/commits/{sha}/binding` is mounted only in review mode and requires an authenticated identity (`WriteActor`: browser session cookie or Mono PAT, returning `401` when unauthenticated) and administrator privileges (`ensure_admin`, returning `403` for non-admins), evaluated before any storage read or write.
 - **`pushRepo`:** maintainer / admin only; reader / anonymous cannot push to a public repository.
-- **Merge surface:** merge / merge-no-auth / merge queue are subject to the guard and principal decision under enforce; a CL that changes `/.mega_cedar.json` can be merged **only by admin** (UN-19).
+- **Merge surface:** `/api/v1/cl/{link}/merge` and merge queue are subject to the guard and principal decision under enforce (the legacy anonymous `POST /api/v1/cl/{link}/merge-no-auth` route was deleted in BRH-08 and returns `404`); a CL that changes `/.mega_cedar.json` can be merged **only by admin** (UN-19).
 - **Anonymous principal:** the anonymous fallback is the reserved `User::"__anonymous__"`; it must not be claimed in ACL/config.
 
 After syncing with contract.md, the development source of truth is that file's sections; this manual gives only an operator-readable summary.

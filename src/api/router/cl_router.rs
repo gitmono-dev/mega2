@@ -15,7 +15,7 @@ use crate::{
         MonoApiServiceState,
         api_common::{self},
         api_doc::CL_TAG,
-        oauth::{OptionalSessionUser, model::LoginUser},
+        oauth::model::LoginUser,
     },
     callisto::sea_orm_active_enums::{ConvTypeEnum, MergeStatusEnum},
     ceres::model::{
@@ -27,10 +27,7 @@ use crate::{
         issue::ItemRes,
     },
     common::errors::{ApiError, MegaError},
-    contract::{
-        api::common::{CommonPage, CommonResult, PageParams},
-        policy::guard::cedar_guard::ANONYMOUS_PRINCIPAL_ID,
-    },
+    contract::api::common::{CommonPage, CommonResult, PageParams},
     jupiter::service::{cl_service::CLService, webhook_service::WebhookEvent},
 };
 
@@ -42,7 +39,6 @@ pub fn routers() -> OpenApiRouter<MonoApiServiceState> {
             .routes(routes!(cl_detail))
             .routes(routes!(merge))
             .routes(routes!(merge_box))
-            .routes(routes!(merge_no_auth))
             .routes(routes!(close_cl))
             .routes(routes!(reopen_cl))
             .routes(routes!(cl_mui_tree))
@@ -786,73 +782,6 @@ async fn merge(
         }
     }
     Ok(Json(CommonResult::success(None)))
-}
-
-/// Merge a Change List without an authenticated session.
-///
-/// "No auth" here means no *authentication* is required, not that authorization
-/// is skipped (UN-24): an anonymous caller is authorized as the reserved
-/// anonymous principal, which under `enforce` the guard rejects with 403.
-#[utoipa::path(
-    post,
-    params(
-        ("link", description = "CL link"),
-    ),
-    path = "/{link}/merge-no-auth",
-    responses(
-        (status = 200, body = CommonResult<String>, content_type = "application/json"),
-        (status = 403, description = "Authorization denied for this Change List operation"),
-        (status = 503, description = "Authorization is unavailable; the merge is not decidable right now and may be retried"),
-    ),
-    tag = CL_TAG
-)]
-async fn merge_no_auth(
-    Path(link): Path<String>,
-    // UN-24: the subject is optional, not absent. `OptionalSessionUser` never
-    // rejects, so an anonymous call still reaches the handler — and is then
-    // authorized as the reserved anonymous principal, which under `enforce`
-    // the guard has already turned into a 403.
-    OptionalSessionUser(requester): OptionalSessionUser,
-    state: State<MonoApiServiceState>,
-) -> Result<Json<CommonResult<String>>, ApiError> {
-    let res = state.cl_stg().get_cl(&link).await?;
-    let model = res.ok_or(MegaError::Other("CL Not Found".to_string()))?;
-
-    if model.status != MergeStatusEnum::Open {
-        return Err(ApiError::from(MegaError::Other(format!(
-            "CL is not in Open status, current status: {:?}",
-            model.status
-        ))));
-    }
-
-    // No *authentication* required — which is not the same as no
-    // authorization. An anonymous caller is authorized as the reserved
-    // anonymous principal (never as a name a real account could hold), and the
-    // merge is recorded as executed by `system`.
-    let authz_principal = requester
-        .as_ref()
-        .map(|user| user.username.as_str())
-        .unwrap_or(ANONYMOUS_PRINCIPAL_ID);
-    let execution_actor = requester
-        .as_ref()
-        .map(|user| user.username.as_str())
-        .unwrap_or("system");
-    state
-        .monorepo()
-        .merge_cl(authz_principal, execution_actor, model.clone())
-        .await?;
-    let updated_model = state
-        .cl_stg()
-        .get_cl(&link)
-        .await?
-        .ok_or(MegaError::Other("CL Not Found".to_string()))?;
-    state
-        .webhook_svc()
-        .dispatch(WebhookEvent::ClMerged, &updated_model);
-
-    Ok(Json(CommonResult::success(Some(
-        "Merge completed successfully".to_string(),
-    ))))
 }
 
 /// Fetch CL list
@@ -2782,5 +2711,48 @@ mod cl_commits_tests {
         assert_eq!(req.conditions.len(), 1);
         assert_eq!(req.conditions[0].result, ConditionResult::PASSED);
         assert_eq!(req.conditions[0].ci_task_id.as_deref(), Some("tsk_3"));
+    }
+
+    #[tokio::test]
+    async fn retired_anonymous_merge_route_is_404() {
+        let temp = TempDir::new().expect("tempdir");
+        let storage = test_storage(temp.path()).await;
+        let state = mc05_state(storage);
+        let (router, _openapi) = routers().split_for_parts();
+        let app = router.with_state(state);
+
+        // Positive witness: the active `/cl/{link}/merge` route is mounted on this router.
+        let active_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/cl/ABC123/merge")
+                    .body(Body::empty())
+                    .expect("build active merge request"),
+            )
+            .await
+            .expect("active merge response");
+        assert_ne!(
+            active_resp.status(),
+            StatusCode::NOT_FOUND,
+            "active /cl/{{link}}/merge must remain mounted"
+        );
+
+        let retired_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/cl/ABC123/merge-no-auth")
+                    .body(Body::empty())
+                    .expect("build retired merge request"),
+            )
+            .await
+            .expect("retired route response");
+        assert_eq!(
+            retired_resp.status(),
+            StatusCode::NOT_FOUND,
+            "retired anonymous merge route must return 404"
+        );
     }
 }

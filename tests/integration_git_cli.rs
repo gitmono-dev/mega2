@@ -371,11 +371,10 @@ const SESSION_COOKIE_VALUE: &str = "it-un16-session";
 
 /// Minimal stand-in for the website's Better Auth `get-session` endpoint.
 ///
-/// Since UN-24, `merge-no-auth` requires *authorization* (it never required
-/// authentication), so this test has to make its privileged merge call as a
-/// real subject. The service resolves browser sessions by asking the website;
-/// this stub answers with the admin, which is the subject whose ACL change the
-/// test is merging. Returns the port it listens on.
+/// `POST /api/v1/cl/{link}/merge` requires an authenticated and authorized
+/// subject (BRH-08). The service resolves browser sessions by asking the
+/// website; this stub answers with the subject whose CL is being merged.
+/// Returns the port it listens on.
 fn spawn_website_session_stub(username: &str) -> u16 {
     spawn_website_session_stub_for(&[(SESSION_COOKIE_VALUE, username)])
 }
@@ -437,15 +436,15 @@ fn spawn_website_session_stub_for(sessions: &[(&str, &str)]) -> u16 {
     port
 }
 
-/// Merge a CL through `POST /cl/{link}/merge-no-auth`, carrying the stub
-/// session so the call is authorized (UN-24). Returns the HTTP status code.
-fn merge_cl_no_auth(port: u16, cl_link: &str) -> u16 {
-    merge_cl_no_auth_as(port, cl_link, SESSION_COOKIE_VALUE)
+/// Merge a CL through `POST /cl/{link}/merge`, carrying the stub session so
+/// the call is authenticated and authorized (BRH-08). Returns the HTTP status code.
+fn merge_cl_via_api(port: u16, cl_link: &str) -> u16 {
+    merge_cl_via_api_as(port, cl_link, SESSION_COOKIE_VALUE)
 }
 
 /// Same call, carrying the cookie that maps to `session_value` in the stub.
-fn merge_cl_no_auth_as(port: u16, cl_link: &str, session_value: &str) -> u16 {
-    let url = format!("http://127.0.0.1:{port}/api/v1/cl/{cl_link}/merge-no-auth");
+fn merge_cl_via_api_as(port: u16, cl_link: &str, session_value: &str) -> u16 {
+    let url = format!("http://127.0.0.1:{port}/api/v1/cl/{cl_link}/merge");
     let mut command = Command::new("curl");
     command.args([
         "-sS",
@@ -461,10 +460,10 @@ fn merge_cl_no_auth_as(port: u16, cl_link: &str, session_value: &str) -> u16 {
         "30",
         &url,
     ]);
-    let output = command.output().expect("curl merge-no-auth");
+    let output = command.output().expect("curl merge");
     assert!(
         output.status.success(),
-        "curl merge-no-auth failed: {}",
+        "curl merge failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8_lossy(&output.stdout)
@@ -754,7 +753,9 @@ fn integration_git_cli_descendant_ref_continuation_after_parent_merge() {
 
     let env = GitCliEnv::new();
     let token = git_cli::resolve_seed_token();
-    let (mut service, port, _stdout_path, stderr_path) = boot_service_http(&env);
+    let session_stub_port = spawn_website_session_stub(git_cli::DEFAULT_GIT_AUTH_USER);
+    let (mut service, port, _stdout_path, stderr_path) =
+        boot_service_http_with_enforcement_and_session(&env, None, Some(session_stub_port));
     git_cli::seed_access_token(&env.database.db_url, git_cli::DEFAULT_GIT_AUTH_USER, &token);
 
     let root_url = git_cli::mega2_host_http_url(port, "/");
@@ -795,7 +796,7 @@ fn integration_git_cli_descendant_ref_continuation_after_parent_merge() {
     );
     let seed_cl = latest_cl_link_for_user(&env.database.db_url, git_cli::DEFAULT_GIT_AUTH_USER);
     assert_eq!(
-        merge_cl_no_auth(port, &seed_cl),
+        merge_cl_via_api(port, &seed_cl),
         200,
         "seed merge must succeed; stderr:\n{}",
         read_log(&stderr_path)
@@ -877,7 +878,7 @@ fn integration_git_cli_descendant_ref_continuation_after_parent_merge() {
     );
     let parent_cl = latest_cl_link_for_user(&env.database.db_url, git_cli::DEFAULT_GIT_AUTH_USER);
     assert_eq!(
-        merge_cl_no_auth(port, &parent_cl),
+        merge_cl_via_api(port, &parent_cl),
         200,
         "parent merge must succeed; stderr:\n{}",
         read_log(&stderr_path)
@@ -2855,8 +2856,8 @@ fn integration_git_cli_authz_revoke_grant_immediate_effect() {
         CASE_COUNTER.fetch_add(1, Ordering::Relaxed)
     );
 
-    // The ACL-change merges below go through `merge-no-auth`, which since
-    // UN-24 is authorized like any other merge entry point. The stub lets this
+    // The ACL-change merges below go through `POST /api/v1/cl/{link}/merge`
+    // (BRH-08 removed the legacy anonymous merge route). The stub lets this
     // test present the admin's session for those calls; the pushes it asserts
     // on stay anonymous-to-the-website (they authenticate with a git token).
     let session_stub_port = spawn_website_session_stub("benjamin_747");
@@ -3046,7 +3047,7 @@ fn integration_git_cli_authz_revoke_grant_immediate_effect() {
         "admin push grant change",
     );
     let grant_cl_link = latest_cl_link_for_user(&env.database.db_url, "benjamin_747");
-    let merge_status = merge_cl_no_auth(port, &grant_cl_link);
+    let merge_status = merge_cl_via_api(port, &grant_cl_link);
     assert_eq!(merge_status, 200, "grant merge must succeed");
 
     // --- grant takes effect immediately: non-admin push now allowed ---
@@ -3212,7 +3213,7 @@ fn integration_git_cli_authz_revoke_grant_immediate_effect() {
         "admin push revoke change",
     );
     let revoke_cl_link = latest_cl_link_for_user(&env.database.db_url, "benjamin_747");
-    let merge_status = merge_cl_no_auth(port, &revoke_cl_link);
+    let merge_status = merge_cl_via_api(port, &revoke_cl_link);
     assert_eq!(merge_status, 200, "revoke merge must succeed");
 
     // --- revoke takes effect immediately: non-admin push denied again ---
@@ -3398,7 +3399,7 @@ fn integration_git_cli_acl_change_requires_admin_to_merge() {
     let cl_link = latest_cl_link_for_user(&env.database.db_url, "benjamin_747");
 
     // A non-admin may not merge it, even though the CL itself is ordinary.
-    let refused = merge_cl_no_auth_as(port, &cl_link, MAINTAINER_SESSION);
+    let refused = merge_cl_via_api_as(port, &cl_link, MAINTAINER_SESSION);
     assert_eq!(
         refused, 403,
         "a non-admin merging an ACL change must be refused (403), not merely fail: \
@@ -3406,7 +3407,7 @@ fn integration_git_cli_acl_change_requires_admin_to_merge() {
     );
 
     // The admin may.
-    let allowed = merge_cl_no_auth_as(port, &cl_link, ADMIN_SESSION);
+    let allowed = merge_cl_via_api_as(port, &cl_link, ADMIN_SESSION);
     assert_eq!(
         allowed,
         200,
@@ -3511,7 +3512,9 @@ fn integration_git_cli_multicommit_chain_push_acceptance() {
 
     let env = GitCliEnv::new();
     let token = git_cli::resolve_seed_token();
-    let (mut service, port, _stdout_path, stderr_path) = boot_service_http(&env);
+    let session_stub_port = spawn_website_session_stub(git_cli::DEFAULT_GIT_AUTH_USER);
+    let (mut service, port, _stdout_path, stderr_path) =
+        boot_service_http_with_enforcement_and_session(&env, None, Some(session_stub_port));
     git_cli::seed_access_token(&env.database.db_url, git_cli::DEFAULT_GIT_AUTH_USER, &token);
 
     let remote_url = git_cli::mega2_http_repo_url(port);
@@ -3786,7 +3789,7 @@ fn integration_git_cli_multicommit_chain_push_acceptance() {
     // and `process_ref_updates` falls through to main's head. Once GAP-07 is
     // fixed (same-source link), the merge parent becomes the chain tip and
     // this assertion must be re-reviewed together with ADR-MC-01.
-    let merge_status = merge_cl_no_auth(port, &cl.link);
+    let merge_status = merge_cl_via_api(port, &cl.link);
     assert_eq!(merge_status, 200, "chain CL merge must succeed");
     let (main_commit, main_tree) = ref_commit_tree(&env.database.db_url, "/", "refs/heads/main")
         .expect("main ref must exist after merge");

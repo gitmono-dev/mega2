@@ -2582,8 +2582,8 @@ fn integration_git_ssh_authz_grant_immediate_effect() {
     // must exist under the case dir (GitSshEnv only prepares SSH material).
     git_cli::write_git_askpass(&env.case_dir.join("git-askpass.sh"));
 
-    // The ACL-change merge below goes through `merge-no-auth`, which since
-    // UN-24 is authorized like any other merge entry point; the stub lets this
+    // The ACL-change merge below goes through `POST /api/v1/cl/{link}/merge`
+    // (BRH-08 removed the legacy anonymous merge route); the stub lets this
     // test present the admin's session for that call.
     let session_stub_port = spawn_website_session_stub("benjamin_747");
     let (mut service, http_port, ssh_port, _stdout_path, stderr_path, git_ssh, remote) =
@@ -2744,7 +2744,7 @@ fn integration_git_ssh_authz_grant_immediate_effect() {
     );
     let grant_cl_link = latest_cl_link_for_user(&env.database.db_url, "benjamin_747");
     assert_eq!(
-        merge_cl_no_auth(http_port, &grant_cl_link),
+        merge_cl_via_api(http_port, &grant_cl_link),
         200,
         "grant merge must succeed"
     );
@@ -2907,9 +2907,8 @@ const SESSION_COOKIE: &str = "better-auth.session_token=it-un16-ssh-session";
 
 /// Minimal stand-in for the website's Better Auth `get-session` endpoint.
 ///
-/// Since UN-24, `merge-no-auth` requires *authorization* (it never required
-/// authentication), so this test has to make its privileged merge call as a
-/// real subject. The service resolves browser sessions by asking the website;
+/// `POST /api/v1/cl/{link}/merge` requires an authenticated & authorized
+/// subject. The service resolves browser sessions by asking the website;
 /// this stub answers with the admin whose ACL change is being merged. Returns
 /// the port it listens on.
 fn spawn_website_session_stub(username: &str) -> u16 {
@@ -2935,10 +2934,10 @@ fn spawn_website_session_stub(username: &str) -> u16 {
     port
 }
 
-/// Merge a CL through the `merge-no-auth` API, carrying the stub session so the
-/// call is authorized (UN-24). Returns the HTTP status code.
-fn merge_cl_no_auth(port: u16, cl_link: &str) -> u16 {
-    let url = format!("http://127.0.0.1:{port}/api/v1/cl/{cl_link}/merge-no-auth");
+/// Merge a CL through `POST /api/v1/cl/{link}/merge`, carrying the stub session
+/// so the call is authenticated and authorized (BRH-08). Returns the HTTP status code.
+fn merge_cl_via_api(port: u16, cl_link: &str) -> u16 {
+    let url = format!("http://127.0.0.1:{port}/api/v1/cl/{cl_link}/merge");
     let output = Command::new("curl")
         .args([
             "-sS",
@@ -2955,10 +2954,10 @@ fn merge_cl_no_auth(port: u16, cl_link: &str) -> u16 {
             &url,
         ])
         .output()
-        .expect("curl merge-no-auth");
+        .expect("curl merge");
     assert!(
         output.status.success(),
-        "curl merge-no-auth failed: {}",
+        "curl merge failed: {}",
         String::from_utf8_lossy(&output.stderr)
     );
     String::from_utf8_lossy(&output.stdout)

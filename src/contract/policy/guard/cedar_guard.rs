@@ -608,13 +608,6 @@ mod tests {
         ("POST", "/cl/ABC123/reopen", ActionEnum::EditMergeRequest),
         ("POST", "/cl/ABC123/close", ActionEnum::EditMergeRequest),
         ("POST", "/cl/ABC123/merge", ActionEnum::ApproveMergeRequest),
-        // UN-24 brought this entry point under authorization; it used to be
-        // unmapped and hardcoded a "system" actor.
-        (
-            "POST",
-            "/cl/ABC123/merge-no-auth",
-            ActionEnum::ApproveMergeRequest,
-        ),
         ("POST", "/cl/ABC123/comment", ActionEnum::EditMergeRequest),
         ("POST", "/cl/ABC123/title", ActionEnum::EditMergeRequest),
         ("POST", "/cl/ABC123/status", ActionEnum::EditMergeRequest),
@@ -762,21 +755,6 @@ mod tests {
     fn un23_non_cl_paths_stay_unprotected() {
         let (action, _) = resolve_cl_action("POST", "/merge-queue/add").unwrap();
         assert_eq!(action, ActionEnum::UnprotectedRequest);
-    }
-
-    /// UN-24: `merge-no-auth` is under authorization now. Its name is a
-    /// leftover from a local-testing shortcut — it no longer means the request
-    /// skips authorization, only that it needs no *authenticated session*.
-    #[test]
-    fn un24_merge_no_auth_is_mapped_like_merge() {
-        let (action, link) = resolve_cl_action("POST", "/cl/ABC123/merge-no-auth").unwrap();
-        assert_eq!(action, ActionEnum::ApproveMergeRequest);
-        assert_eq!(link, "ABC123");
-        assert_eq!(
-            action,
-            resolve_cl_action("POST", "/cl/ABC123/merge").unwrap().0,
-            "both merge entry points require the same action"
-        );
     }
 
     // ---- UN-08: three-state guard evaluation ----

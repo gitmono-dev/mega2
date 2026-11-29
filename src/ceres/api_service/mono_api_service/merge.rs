@@ -10,8 +10,7 @@ impl super::MonoApiService {
     /// The two subjects are deliberately separate (ADR-UN-06 ④):
     /// `authz_principal` is who the merge is *authorized as*, while
     /// `execution_actor` is who it is *recorded as* having run. They coincide
-    /// for a normal merge, but not for an anonymous `merge-no-auth` (a reserved
-    /// anonymous principal, executed as `system`) or a queued merge (the stored
+    /// for a normal `/merge` call, but not for a queued merge (the stored
     /// requester, executed as `system`). Collapsing them would either audit the
     /// wrong actor or authorize as the wrong subject.
     pub async fn merge_cl(
@@ -33,7 +32,7 @@ impl super::MonoApiService {
         .map(|_| ())
     }
 
-    /// Entry prechecks shared by `/merge`, `/merge-no-auth`, and queue-mode
+    /// Entry prechecks shared by `/merge` and queue-mode
     /// `/merge-queue/add` (TP-07): missing `main@P` refuse, GPG gate.
     /// `from_hash != main` is still refused here when the path tree hash is
     /// consistent. Queue mode defers that check to B3 when the tree hash is

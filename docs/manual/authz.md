@@ -55,7 +55,7 @@ Cookie / CORS 要点（与 website-auth.md §1 一致）：默认按优先级尝
 - **Review Tag 写（BRH-14）：** `POST /api/v1/tags` 与 `DELETE /api/v1/tags/{name}` 在 review 形态均要求经认证身份（`MaybeWriteActor` + `write_requester`：cookie 会话或 Mono PAT，匿名返回 `401`；`libra` 指向 review 时须携带 PAT）；`storage-only`（`push_policy=trunk`）继续按 `git.push_auth` 鉴权不变。
 - **Commit Binding 管理（BRH-15）：** `PUT /api/v1/commits/{sha}/binding` 仅在 review 形态挂载，要求经认证身份（`WriteActor`：cookie 会话或 Mono PAT，匿名返回 `401`）且具备管理员权限（`ensure_admin`，非管理员返回 `403`），鉴权先于任何存储读写。
 - **`pushRepo`：** 仅 maintainer / admin；公开仓库的 reader / 匿名不可 push。
-- **merge 面：** merge / merge-no-auth / merge queue 在 enforce 下受 guard 与主体判定约束；改动 `/.mega_cedar.json` 的 CL **仅 admin** 可合（UN-19）。
+- **merge 面：** `/api/v1/cl/{link}/merge` 与 merge queue 在 enforce 下受 guard 与主体判定约束（旧匿名入口 `POST /api/v1/cl/{link}/merge-no-auth` 已在 BRH-08 删除并返回 `404`）；改动 `/.mega_cedar.json` 的 CL **仅 admin** 可合（UN-19）。
 - **匿名主体：** 匿名 fallback 为保留字 `User::"__anonymous__"`，不得写入 ACL/config 占用。
 
 与 contract.md 同步后的开发事实源以该文件各节为准；本手册只给运维可读摘要。

@@ -155,7 +155,7 @@
 
 | 出入口 | 挂接点 | 备注 |
 | --- | --- | --- |
-| merge 漏斗 | `mono_api_service.rs::apply_update_result` 成功后 | 覆盖 merge / merge-no-auth / merge queue 三条路径 |
+| merge 漏斗 | `mono_api_service.rs::apply_update_result` 成功后 | 覆盖 `/merge` 与 merge queue 两条路径（原匿名直连入口已于 BRH-08 删除） |
 | import 根挂接 | `import_repo.rs::attach_to_monorepo_parent` 的 `txn.commit()` 之后 | CAS 推进根主干 |
 | receive-pack Delete | `monorepo.rs::apply_cl_mega_ref_for_push_command` 的 Delete 分支 | 同点**拒绝删除主干 ref**（`MEGA_BRANCH_NAME`），错误对 git 客户端可操作 |
 
@@ -207,7 +207,7 @@ mega2 内置 bot 体系的公开 HTTP 入口（`/api/v1/bots*`）、`BotIdentity
 
 编辑 `/.mega_cedar.json` **就是**授予权限的方式，因此谁能合并这种变更，谁就能给自己授予任何权限。maintainer 持有 `approveMergeRequest`——若不加限制，这正是一条自提权通道。
 
-检测挂在 merge 漏斗的唯一汇聚点 `merge_cl_unchecked`，因此 merge / merge-no-auth / merge queue 后台执行**三入口同判定**。涉及该文件时，`authz_principal` 必须经 `addAdmin` 判定（仅 admin 组持有）。
+检测挂在 merge 漏斗的唯一汇聚点 `merge_cl_unchecked`，因此 `/merge` 与 merge queue 后台执行**双入口同判定**（原匿名直连入口已于 BRH-08 删除）。涉及该文件时，`authz_principal` 必须经 `addAdmin` 判定（仅 admin 组持有）。
 
 **「判不出来」不等于「通过」。** 三类情况都意味着这次变更**没有被审查过**，`enforce` 一律拒绝、`shadow` 记录后放行：
 
@@ -256,20 +256,18 @@ mega2 内置 bot 体系的公开 HTTP 入口（`/api/v1/bots*`）、`BotIdentity
 
 **requester 为 NULL 的项**（早于 requester 捕获入队，或匿名入队）单独给出人工处理指引：这类项没有可授权的主体，单纯重试永远不会成功，必须由运维以具名用户重新入队。指引常量随代码固化，冻结消息与告警都带上它。
 
-## merge-no-auth 入口鉴权与双参数签名（UN-24）
+## merge 双参数签名（UN-24；匿名入口已于 BRH-08 删除）
 
-`merge-no-auth` 原本是本地调试的捷径：不在 guard 映射内、硬编码 `"system"` 执行者——**能连上端口的人就能合并**。UN-24 把它按 `{method, path}` 纳入映射（action = `approveMergeRequest`，与 `merge` 完全相同），并让 handler 经 `OptionalSessionUser` 取可选主体。名字里的 "no auth" 从此只表示**不需要认证会话**，不表示跳过授权。
+原本地调试快捷路由 `POST /api/v1/cl/{link}/merge-no-auth` 曾于 UN-24 纳入 guard 映射，现已于 `plan-20261128-bot-removal-hardening.md` `BRH-08` 彻底删除（路由、守卫映射与相关用例一并移除，请求返回 404）；直连合并统一走需要认证会话的 `POST /api/v1/cl/{link}/merge`。
 
-`merge_cl` / `merge_cl_unchecked` 的签名落地两个**独立**参数（ADR-UN-06 ④）：
+`merge_cl` / `merge_cl_unchecked` 的签名保持两个**独立**参数（ADR-UN-06 ④）：
 
-| 参数 | 含义 | merge | merge-no-auth | queue |
-|---|---|---|---|---|
-| `authz_principal` | 以谁的身份被**授权** | 登录用户 | 登录用户，匿名时为保留字 `User::"__anonymous__"` | `system`（UN-17 改为持久化的 requester） |
-| `execution_actor` | 记录为由谁**执行** | 登录用户 | 登录用户，匿名时为 `system` | `system` |
+| 参数 | 含义 | `/merge` | queue |
+|---|---|---|---|
+| `authz_principal` | 以谁的身份被**授权** | 登录用户 | 持久化的 requester（UN-17） |
+| `execution_actor` | 记录为由谁**执行** | 登录用户 | `system` |
 
-两者合一会导致二选一的错误：要么审计记错执行者，要么以错误主体授权。匿名调用在 `enforce` 下由 guard 返回 **403**——不是 401：后者是「没有会话」的回答，用在这里等于把认证问题冒充成授权答案，而且无会话本来就能产出 401，会成为假绿。
-
-四角色矩阵（`contract::policy::guard::http_enforcement` 的 `merge_role_matrix` / `merge_no_auth_role_matrix`）对两个入口断言**同一结果**。按当前 `mega_policies.cedar`，`approveMergeRequest` 是 maintainer 级动作（admin 经组继承同样具备），reader 与匿名被拒；「批准是否应当仅限 admin」属策略内容问题，归 UN-09/UN-04。
+两者合一会导致二选一的错误：要么审计记错执行者，要么以错误主体授权。四角色矩阵（`contract::policy::guard::http_enforcement` 的 `merge_role_matrix`）对 `/merge` 断言：按当前 `mega_policies.cedar`，`approveMergeRequest` 是 maintainer 级动作（admin 经组继承同样具备），reader 与匿名被拒为 403；「批准是否应当仅限 admin」属策略内容问题，归 UN-09/UN-04。
 
 ## guard 三态接线与真实资源解析（UN-08）
 
@@ -291,7 +289,7 @@ mega2 内置 bot 体系的公开 HTTP 入口（`/api/v1/bots*`）、`BotIdentity
 
 映射同时对齐了真实注册路由：`/{link}/approve` → `/{link}/reviewer/approve`、`/{link}/resolve` → `/{link}/review/resolve`、`/{link}/labels` → `/labels`、`/{link}/assignees` → `/assignees`；失效条目 `/reviewer/{link}` 与 `/reviewer` 移除（真实路由是 `/{link}/reviewers` 的 GET/POST/DELETE 三个方法）。
 
-固定 `{method, path, action}` 矩阵随卡以测试常量形式提交（`cedar_guard.rs` 的 `UN23_MATRIX`，21 条已登记 + `merge-no-auth` 显式留待 UN-24），因此路由新增或改名而未同步映射会直接让测试失败。受保护的 20 个操作在 OpenAPI 中声明 403（`docs/errors.md` 记录 403/401 的语义区分）。
+固定 `{method, path, action}` 矩阵随卡以测试常量形式提交（`cedar_guard.rs` 的 `UN23_MATRIX`，BRH-08 移除已删除的匿名合并映射后保持与现存 `/cl` 路由一致），因此路由新增或改名而未同步映射会直接让测试失败。受保护的 `/cl` 操作在 OpenAPI 中声明 403（`docs/errors.md` 记录 403/401 的语义区分）。
 
 ## 请求级认证主体单一解析（UN-22）
 

@@ -90,8 +90,6 @@ Guarded `/api/v1/cl` operations return **403** when authorization is denied, and
 
 The mapping key is `{method, path}` (`src/contract/policy/guard/guarded_endpoints.json`): different methods on the same path can be different actions. For example, `GET /cl/{link}/reviewers` is a read (`viewRepo`), while `POST`/`DELETE` on the same path are writes (`editMergeRequest`). An operation whose `{method,path}` is not registered is treated as unprotected and does **not** inherit the action of another method on the same path.
 
-Since UN-24, `POST /cl/{link}/merge-no-auth` maps to the **same** action as `POST /cl/{link}/merge` (`approveMergeRequest`) and declares 403. The "no auth" in its name only means no **authenticated session** is required; it does not skip authorization. Anonymous calls are evaluated as the reserved `User::"__anonymous__"` and are denied with 403 under `enforce`.
-
 ## 503 for "Authorization Undecidable" on the Merge Surface (UN-25)
 
 `[code:503]` maps to **503 Service Unavailable**. Previously, any unregistered code fell through to 500, which could not be told apart from a real bug and was not retryable by contract.
@@ -100,7 +98,7 @@ Since UN-24, `POST /cl/{link}/merge-no-auth` maps to the **same** action as `POS
 - **500 = server defect**; retrying from the client is pointless.
 - **403 = known principal without permission** (UN-23).
 
-`merge` and `merge-no-auth` both declare 403 and 503 in OpenAPI.
+`POST /cl/{link}/merge` declares both 403 and 503 in OpenAPI (the legacy anonymous merge endpoint was deleted in BRH-08 and returns 404).
 
 Queued items in the same situation are **frozen** rather than failed. The frozen row is written to **`push_queue`** (`kind=merge`) and reuses the existing terminal state `Failed` + `SystemError` (no new enum, no migration, and the existing retry entry points keep working). It keeps `requester` (the authorization principal re-evaluated on retry), and `error_message` states the condition for retrying. The freeze path also emits an in-process `error` log `event=merge_queue_authz_frozen` (fields `cl_link` / `requester` / `reason`). Alerting makes no external call, so there is no path by which an alerting failure can affect the freeze transaction. The event name stays unchanged (for stable alert queries).
 

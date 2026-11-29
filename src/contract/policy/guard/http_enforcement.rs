@@ -9,7 +9,7 @@
 //! this"), while 401 comes from a mandatory extractor that could not
 //! authenticate the request at all.
 //!
-//! `merge` and `merge-no-auth` are both mapped to `approveMergeRequest`. An
+//! `/cl/{link}/merge` is mapped to `approveMergeRequest`. An
 //! anonymous caller is authorized as the reserved anonymous principal. A 401
 //! there would answer an authorization question with an authentication
 //! status, and a missing session can produce that status on its own.
@@ -505,35 +505,6 @@ async fn merge_role_matrix() {
                 status,
                 StatusCode::UNAUTHORIZED,
                 "an anonymous merge must be denied as a principal, not bounced as unauthenticated"
-            );
-        }
-    }
-}
-
-#[tokio::test]
-async fn merge_no_auth_role_matrix() {
-    for (index, (role, expected)) in ROLE_MATRIX.iter().enumerate() {
-        let temp = tempfile::tempdir().expect("temp dir");
-        let storage = storage_with_enforcement(temp.path(), "enforce").await;
-        let link = format!("MERGENOAUTH{index}");
-        seed_open_cl(&storage, 700_200 + index as i64, &link).await;
-
-        let state = api_state(storage, session_for(*role), role_snapshot());
-        let status = post_status(
-            guarded_post(state, "/api/v1/cl/{link}/merge-no-auth"),
-            format!("/api/v1/cl/{link}/merge-no-auth"),
-        )
-        .await;
-
-        assert_eq!(
-            status, *expected,
-            "merge-no-auth as {role:?} must be {expected} — the same outcome as merge",
-        );
-        if role.is_none() {
-            assert_ne!(
-                status,
-                StatusCode::UNAUTHORIZED,
-                "403 is the authorization answer; 401 here would be a false green"
             );
         }
     }

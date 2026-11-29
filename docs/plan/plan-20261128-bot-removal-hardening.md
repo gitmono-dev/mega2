@@ -1785,7 +1785,7 @@ PY
 
 **Task type:** `removal`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 删除路由、守卫映射、守卫与 enforcement 中的相关用例，以及 `merge.rs` 中仅服务于匿名合并的分支（如有）。集成用例改为带桩会话调用 `/merge`。唯一行为轴：匿名合并入口。
 
@@ -1801,23 +1801,23 @@ PY
 
 **Acceptance criteria:**
 
-- [ ] review 运行时路由中没有 `merge-no-auth`。
-- [ ] 该路径返回 404（new `retired_anonymous_merge_route_is_404`）。
-- [ ] `guarded_endpoints.json` 中没有该映射。
-- [ ] `integration_git_ssh` 中的原场景改走 `/merge` 并通过。
-- [ ] `integration_git_cli` 中的原场景改走 `/merge` 并通过。
-- [ ] `/merge` 的既有用例集通过。
+- [x] review 运行时路由中没有 `merge-no-auth`（100 路由，SHA-256 `910a17a46bd88a6eb6c4b284b43d6a56546db1e1a2be507675438a5728dac96d`，相对 BRH-07 仅减 `-POST /api/v1/cl/{link}/merge-no-auth`）。
+- [x] 该路径返回 404（new `retired_anonymous_merge_route_is_404` 通过，含活跃 `/cl/{link}/merge` 正向见证）。
+- [x] `guarded_endpoints.json` 中没有该映射（`/{link}/merge-no-auth` 已删除）。
+- [x] `integration_git_ssh` 中的原场景改走 `/merge` 并通过（40 passed / 0 failed）。
+- [x] `integration_git_cli` 中的原场景改走 `/merge` 并通过（66 passed / 0 failed）。
+- [x] `/merge` 的既有用例集通过（`contract::policy::guard::` 41/41 含 `merge_role_matrix`）。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::cl_router::'`（含 `(new)` 用例：`retired_anonymous_merge_route_is_404`）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'contract::policy::guard::'`
-- [ ] `source .env.test && cargo test -p mega2 --test integration_git_ssh -- --test-threads=1`
-- [ ] `source .env.test && cargo test -p mega2 --test integration_git_cli -- --test-threads=1`
-- [ ] allowlist 守卫：`rg -n "merge-no-auth|merge_no_auth" src tests` 只允许命中 1 行，即 404 用例中请求该路径的那一行。
-- [ ] review 取证后，在内存中对脱敏路由输出 `$ROUTES` 执行零命中守卫（`printf '%s\n' "$ROUTES" | rg -n 'merge-no-auth'`，按零命中退出码模板确认返回 1）。
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::cl_router::'`（15 passed / 0 failed，含 `(new)` 用例 `retired_anonymous_merge_route_is_404`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'contract::policy::guard::'`（41 passed / 0 failed）
+- [x] `source .env.test && cargo test -p mega2 --test integration_git_ssh -- --test-threads=1`（40 passed / 0 failed）
+- [x] `source .env.test && cargo test -p mega2 --test integration_git_cli -- --test-threads=1`（66 passed / 0 failed）
+- [x] allowlist 守卫：`rg -n "merge-no-auth|merge_no_auth" src tests` 仅命中唯一 1 行（`src/api/router/cl_router.rs:2746` `.uri("/cl/ABC123/merge-no-auth")`）。
+- [x] review 取证后，在内存中对脱敏路由输出 `$ROUTES` 执行零命中守卫（`printf '%s\n' "$ROUTES" | rg -n 'merge-no-auth'` 返回 1，`REVIEW_MERGE_NO_AUTH_ZERO_HIT=OK`；另核验 storage-only 37 路由 SHA-256 `f8c9e0b872b711d6513699360cf390171283c366e95d75a5beb691267d7d1d60` diff 为空）。
 
-**Dependencies:** BRH-15；DEP-BRH-04（公告已满 14 天）
+**Dependencies:** BRH-15；DEP-BRH-04（2026-11-29T02:32Z 用户批准豁免）
 
 **Implementation write set:**
 - 代码：`src/api/router/cl_router.rs`、`src/contract/policy/guard/guarded_endpoints.json`、`src/contract/policy/guard/cedar_guard.rs`、`src/ceres/api_service/mono_api_service/merge.rs`
@@ -3078,7 +3078,8 @@ R3（Claude）：
 - **BRH-07（2026-11-29T13:28Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `52e74e0bfa522172abb6fb28ff91344a253db115`，PGP + DCO）；在 `src/api/router/preview_router.rs` 新增 `bind_review_author` 并在全部 4 个产品写 handler 调用服务前将 review 载荷 `author_username` 覆盖为认证主体（trunk 原样保留，未触碰 `editing.rs` 与 `handler.rs`）；在 `tests/integration_api_write_trunk.rs` 新增多用户会话桩与 4 个具名集成用例（`review_author_is_actor` 覆盖全部 4 路由 `mega_cl.username` 归属，`review_binding_is_actor` 覆盖全部 4 路由 `commit_auths`），同步双语 `authz` 文档；`fmt`/`clippy` 0 警告、`api::router::preview_router::` 8/8、`integration_api_write_trunk` 88/88、`libra diff --stat src/` 仅含 `preview_router.rs`、双形态运行时 OpenAPI 核验（`review` 101 路由 SHA-256 `11eb433415d42636731e57b62557be7f1384f244ccc4d99d7cb558bfe02fe7a9` 仅差已删 8 条 bot 路由，`storage-only` 37 路由 diff 为空）；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
 - **BRH-24（2026-11-29T13:58Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `0fc0f38291a60255ef902084f17d828089028a7e`，PGP + DCO）；在 `src/api/router/preview_router.rs` 新增 review 显式 `TryReuse(Some(link))` 预检 `precheck_explicit_cl_reuse` 与 `resolve_save_edit_build_repo_path`（复用 `MonoServiceLogic::subtree_ref_path` + `resolve_build_repo_root` 及 `handler.rs:30-52` 回落语义）：CL 不存在返回 404，跨用户/非 `Open`/`save_edit` `build_repo_path` 不符在进入服务层前返回 403（零 DB/对象写入），trunk 跳过预检；未触碰 `editing.rs`/`handler.rs`/`code_edit/`/`mono_storage.rs`；在 `tests/integration_api_write_trunk.rs` 新增 8 个具名集成用例（对象存储用例含 `ObjectKey::default_sharding()` 正向见证与分片 OID 路径零写入校验），同步更新 `authz*.md`、`directory-entry-api.md`、`errors*.md`；`fmt`/`clippy` 0 警告、`preview_router::` 8/8、`integration_api_write_trunk` 96/96、双形态运行时 OpenAPI diff 为空（review 101 / storage-only 37）；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
 - **BRH-26（2026-11-29T14:43Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `7a328c56c5a22425065ae0bc0e819d83e29bfb9c`，PGP + DCO）；在 `mono_service.rs` 新增 `save_blobs_with_txn`（`save_blobs` 委托其传 `None`）、`mono_storage.rs` 新增 `get_commit_by_hash_in_txn`、`code_edit/model.rs` 新增 `collect_cl_chain_in_txn` / `update_existing_cl_in_txn`、`code_edit/on_edit.rs` 新增 `update_locked_cl_for_edit_in_txn`、`editing.rs` 新增 `lock_explicit_reuse_cl_in_txn`（`SET LOCAL lock_timeout = '5s'` + `SELECT … FOR UPDATE`，`SQLSTATE 55P03` → `[code:503]`，缺失/非 `Open`/非属主/路径不符 → `[code:409]`，含 `#[cfg(test)] pub(crate) fn set_before_reuse_lock_hook` 并发故障注入钩子）与共享单事务入口 `commit_explicit_reuse_in_txn` 并接入 `editing.rs::commit_tree_update` 与 `handler.rs::save_file_edit`（锁定复核先于 `put_objects` 与 DB 行写入）；同步更新 `authz*.md`、`directory-entry-api.md`、`errors*.md`；`fmt`/`clippy` 0 警告，`ceres::code_edit::` 15/15、`ceres::api_service::mono_api_service::` 127/127、`integration_api_write_trunk` 99/99（含真实生产 5s `lock_timeout` 503 与缺失父目录 409 剥离前缀断言，零生产测试开关）；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
-- **BRH-15（2026-11-29T15:01Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`）；在 `src/api/router/commit_router.rs` 为 `PUT /commits/{sha}/binding` 接入 `WriteActor` + `ensure_admin`（鉴权先于任何存储读写）并补充 `#[utoipa::path]` 401/403 声明，新增 4 个具名单测（`binding_rejects_anonymous`、`binding_rejects_non_admin`、`binding_rejection_keeps_row`、`binding_admin_updates`），同步更新 `docs/manual/authz.md` 与 `docs/manual/authz.en.md`；`fmt`/`clippy` 0 警告，`api::router::commit_router::` 4/4；运行时取证：review 匿名 `PUT /api/v1/commits/0000.../binding` 返回 `401`、纯内存 OpenAPI 401/403 核验 `true`、storage-only 37 路由基线 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2），作精确 PGP + DCO 本地提交。
+- **BRH-15（2026-11-29T15:01Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `59a1775fcffdf0b90a48852aa9fb0b3a1b668ee7`，PGP + DCO）；在 `src/api/router/commit_router.rs` 为 `PUT /commits/{sha}/binding` 接入 `WriteActor` + `ensure_admin`（鉴权先于任何存储读写）并补充 `#[utoipa::path]` 401/403 声明，新增 4 个具名单测（`binding_rejects_anonymous`、`binding_rejects_non_admin`、`binding_rejection_keeps_row`、`binding_admin_updates`），同步更新 `docs/manual/authz.md` 与 `docs/manual/authz.en.md`；`fmt`/`clippy` 0 警告，`api::router::commit_router::` 4/4；运行时取证：review 匿名 `PUT /api/v1/commits/0000.../binding` 返回 `401`、纯内存 OpenAPI 401/403 核验 `true`、storage-only 37 路由基线 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
+- **BRH-08（2026-11-29T15:46Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`；`DEP-BRH-04` 获用户 `2026-11-29T02:32Z` 豁免）；删除 `src/api/router/cl_router.rs` 中的 `POST /{link}/merge-no-auth` 路由、handler 及未使用导入并新增 `retired_anonymous_merge_route_is_404`（含 `/merge` 正向见证），删除 `guarded_endpoints.json` 映射、`cedar_guard.rs` 矩阵条目与 `un24_merge_no_auth_is_mapped_like_merge`、`http_enforcement.rs` `merge_no_auth_role_matrix`，清理 `merge.rs` 注释，将 `tests/integration_git_ssh.rs` 与 `tests/integration_git_cli.rs` 的全部合并场景迁移至带桩会话的 `POST /api/v1/cl/{link}/merge`，同步更新 `authz*.md`、`contract.md`、`integration.md`、`trunk-push.md`、`errors*.md`；`fmt`/`clippy` 0 警告，allowlist 守卫严格命中唯一 1 行（`cl_router.rs:2746`），`cl_router::` 15/15、`contract::policy::guard::` 41/41、`integration_git_ssh` 40/40、`integration_git_cli` 66/66；运行时取证：review OpenAPI 100 路由（SHA-256 `910a17a46bd88a6eb6c4b284b43d6a56546db1e1a2be507675438a5728dac96d`，零命中 `merge-no-auth`）、storage-only 37 路由 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2），作精确 PGP + DCO 本地提交。
 
 ### 基线
 
