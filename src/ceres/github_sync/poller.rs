@@ -1088,6 +1088,108 @@ pub async fn apply_poll_recover_parked_to_idle(
     }
 }
 
+/// Sealed proof that a `parked` binding carrying a durable `in_flight` intent
+/// is eligible for idempotent in-flight retry via `OX-116` (`OX-94` AC-1..AC-2).
+///
+/// Intentionally carries NO `idle` state variant so `idle + in_flight` can
+/// never be represented or produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryCandidate {
+    binding_id: String,
+    path: String,
+    remote: String,
+    generation: i64,
+    in_flight_new_oid: String,
+    in_flight_remote_old: String,
+    outbox_row_id: Option<i64>,
+}
+
+impl RetryCandidate {
+    pub fn binding_id(&self) -> &str {
+        &self.binding_id
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn remote(&self) -> &str {
+        &self.remote
+    }
+
+    pub fn generation(&self) -> i64 {
+        self.generation
+    }
+
+    pub fn in_flight_new_oid(&self) -> &str {
+        &self.in_flight_new_oid
+    }
+
+    pub fn in_flight_remote_old(&self) -> &str {
+        &self.in_flight_remote_old
+    }
+
+    pub fn outbox_row_id(&self) -> Option<i64> {
+        self.outbox_row_id
+    }
+}
+
+/// Pure `OX-94` eligibility predicate following `OX-126`'s I/O-free signature
+/// (`OX-94` AC-1..AC-2).
+///
+/// Returns `Some(RetryCandidate)` ONLY when:
+/// 1. `snapshot.is_parked` is `true`,
+/// 2. `snapshot.in_flight` is `Some(intent)`, and
+/// 3. `advertised` equals `last_pushed` (or `AbsentOrZero` for a first-create
+///    intent with `last_pushed == None` and all-zero `intent.remote_old`).
+///
+/// Any other advertised tip, non-parked binding, or binding without `in_flight`
+/// returns `None` without mutating any state.
+pub fn classify_parked_intent_retry(
+    snapshot: &PollSnapshot,
+    advertised: &AdvertisedOid,
+) -> Option<RetryCandidate> {
+    if !snapshot.is_parked {
+        return None;
+    }
+    let intent = snapshot.in_flight.as_ref()?;
+    if Q4PollClassifier::classify(snapshot, advertised)
+        != (PollClassification::RemoteUnchanged {
+            has_in_flight: true,
+        })
+    {
+        return None;
+    }
+    let matches_expected_base = match (&snapshot.last_pushed, advertised) {
+        (Some(last), AdvertisedOid::Present(tip)) => {
+            !is_all_zero_oid(last) && tip == last && intent.remote_old == *last
+        }
+        (None, AdvertisedOid::AbsentOrZero) => is_all_zero_oid(&intent.remote_old),
+        _ => false,
+    };
+    if !matches_expected_base {
+        return None;
+    }
+    Some(RetryCandidate {
+        binding_id: snapshot.binding_id.clone(),
+        path: snapshot.path.clone(),
+        remote: snapshot.remote.clone(),
+        generation: snapshot.generation,
+        in_flight_new_oid: intent.new_oid.clone(),
+        in_flight_remote_old: intent.remote_old.clone(),
+        outbox_row_id: intent.outbox_row_id,
+    })
+}
+
+/// Pure `OX-94` eligibility wrapper over a single-round poll result: any
+/// advertise or cursor read error returns `None` (`OX-94` AC-2).
+pub fn classify_parked_intent_retry_from_result(
+    result: Result<&PollOnceVerdict, &PollOnceError>,
+) -> Option<RetryCandidate> {
+    let verdict = result.ok()?;
+    classify_parked_intent_retry(&verdict.snapshot, &verdict.advertised)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1514,5 +1616,104 @@ mod tests {
             .expect("mock park");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(matches!(outcome, PollParkOutcome::Parked { .. }));
+    }
+
+    /// `OX-94` VER-1 (AC-1..AC-2):
+    /// - Pure signature `fn(&PollSnapshot, &AdvertisedOid) -> Option<RetryCandidate>`
+    ///   with zero DB/SSH handles and NO `idle` state variant.
+    /// - Returns `Some(RetryCandidate)` ONLY when `is_parked == true`, `in_flight`
+    ///   is preserved, and `advertised == last_pushed` (or `AbsentOrZero` for
+    ///   first-create intent).
+    /// - Returns `None` for non-parked bindings, parked bindings without intent,
+    ///   self-complete/third-OID/absent tips, mismatched `remote_old`, or
+    ///   advertise/cursor errors.
+    #[test]
+    fn parked_intent_retry_eligibility() {
+        use super::{
+            PollAdvertiseError, PollOnceError, PollOnceVerdict, RetryCandidate,
+            classify_parked_intent_retry, classify_parked_intent_retry_from_result,
+        };
+
+        // AC-2: Compile-time proof that classifier uses OX-126's pure signature.
+        let pure_fn: fn(&PollSnapshot, &AdvertisedOid) -> Option<RetryCandidate> =
+            classify_parked_intent_retry;
+
+        let c1 = "1".repeat(40);
+        let c2 = "2".repeat(40);
+        let c3 = "3".repeat(40);
+        let zero = "0".repeat(40);
+
+        let parked_with_intent = PollSnapshot {
+            binding_id: "core".to_owned(),
+            path: "/project/core".to_owned(),
+            remote: "acme/core".to_owned(),
+            generation: 9,
+            is_parked: true,
+            last_pushed: Some(c1.clone()),
+            in_flight: Some(PollInFlightSnapshot {
+                new_oid: c2.clone(),
+                remote_old: c1.clone(),
+                outbox_row_id: Some(94),
+            }),
+        };
+
+        // AC-1: Parked + in_flight + advertise == last_pushed -> Some(RetryCandidate).
+        let candidate = pure_fn(&parked_with_intent, &AdvertisedOid::Present(c1.clone()))
+            .expect("eligible retry candidate");
+        assert_eq!(candidate.binding_id(), "core");
+        assert_eq!(candidate.generation(), 9);
+        assert_eq!(candidate.in_flight_new_oid(), c2);
+        assert_eq!(candidate.in_flight_remote_old(), c1);
+        assert_eq!(candidate.outbox_row_id(), Some(94));
+
+        // First-create parked intent (`last_pushed = None`, `remote_old = zeros`)
+        // with empty remote -> Some(RetryCandidate).
+        let parked_first_create = PollSnapshot {
+            binding_id: "new".to_owned(),
+            path: "/project/new".to_owned(),
+            remote: "acme/new".to_owned(),
+            generation: 3,
+            is_parked: true,
+            last_pushed: None,
+            in_flight: Some(PollInFlightSnapshot {
+                new_oid: c1.clone(),
+                remote_old: zero,
+                outbox_row_id: Some(95),
+            }),
+        };
+        let first_cand = pure_fn(&parked_first_create, &AdvertisedOid::AbsentOrZero)
+            .expect("eligible first-create retry candidate");
+        assert_eq!(first_cand.in_flight_new_oid(), c1);
+
+        // AC-2: Other tips return None.
+        assert!(pure_fn(&parked_with_intent, &AdvertisedOid::Present(c2.clone())).is_none());
+        assert!(pure_fn(&parked_with_intent, &AdvertisedOid::Present(c3.clone())).is_none());
+        assert!(pure_fn(&parked_with_intent, &AdvertisedOid::AbsentOrZero).is_none());
+        assert!(pure_fn(&parked_first_create, &AdvertisedOid::Present(c3.clone())).is_none());
+
+        // Non-parked binding returns None.
+        let mut not_parked = parked_with_intent.clone();
+        not_parked.is_parked = false;
+        assert!(pure_fn(&not_parked, &AdvertisedOid::Present(c1.clone())).is_none());
+
+        // Parked binding WITHOUT intent returns None (belongs to OX-63).
+        let mut no_intent = parked_with_intent.clone();
+        no_intent.in_flight = None;
+        assert!(pure_fn(&no_intent, &AdvertisedOid::Present(c1.clone())).is_none());
+
+        // AC-2: Advertise / cursor errors return None via result wrapper.
+        let err = PollOnceError::Advertise(PollAdvertiseError::Cancelled);
+        assert!(classify_parked_intent_retry_from_result(Err(&err)).is_none());
+        let ok_verdict = PollOnceVerdict {
+            snapshot: parked_with_intent,
+            advertised: AdvertisedOid::Present(c1),
+            classification: PollClassification::RemoteUnchanged {
+                has_in_flight: true,
+            },
+        };
+        assert_eq!(
+            classify_parked_intent_retry_from_result(Ok(&ok_verdict)),
+            Some(candidate)
+        );
     }
 }
