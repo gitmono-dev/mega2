@@ -405,7 +405,10 @@ after takeover. Inside B3 `b3_execute_push_inner`, `OX-10` freezes the exact
 configured `[github_sync].bindings` set once per round (`FrozenGithubSyncBindings`)
 and samples each path's pre-apply native `refs/heads/main` (`is_cl = false`) via
 `get_native_main_ref_in_txn` inside the `MONO_WRITE_LOCK` transaction prior to
-`apply_push_in_txn`.
+`apply_push_in_txn`. `OX-183` reuses that exact frozen binding set inside
+the same B3 transaction to sample the post-apply native `refs/heads/main`
+snapshot immediately after `advance_descendant_refs_with` and before
+`mark_done_if_running_in_txn`.
 
 ### Q2 — pack closure and `have=[last_pushed]`
 

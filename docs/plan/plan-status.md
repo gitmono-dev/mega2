@@ -1,3 +1,5 @@
+**2026-11-29 `plan-20260920.md` `OX-183`（B3 事务内绑定后快照）本地验收完成：** `in-progress / locally-accepted`（G-12）。在 `src/jupiter/service/push_queue_service.rs` 扩展 `GithubSyncB3Observer::on_post_snapshot`，于 `advance_descendant_refs_with` 后、`mark_done_if_running_in_txn` 前复用同事务与同冻结 binding 集完成原生 `main` 后快照采样；lib VER-1、`integration_git_cli::github_sync_b3_snapshot` 与 `OX-10` 回归全绿。下一卡：`OX-43`。
+
 **2026-11-29 `plan-20260920.md` `OX-10`（B3 事务内绑定前快照）本地验收完成：** `in-progress / locally-accepted`（G-12）。在 `src/jupiter/service/push_queue_service.rs` 新增 `FrozenGithubSyncBindings`、`GithubSyncBindingSnapshot`、`sample_github_sync_binding_snapshot_in_txn` 并在 `apply_push_in_txn` 前完成原事务精确采样；2 项 lib VER 与 `integration_git_cli::github_sync_b3_pre_snapshot` 全绿。下一卡：`OX-183`。
 
 **2026-11-29 `plan-20260920.md` `OX-186`（过期 outbox 租约持有者完成 fence）本地验收完成：** `in-progress / locally-accepted`（G-12）。在 `src/jupiter/storage/github_sync_outbox.rs` 新增 `OutboxCompleteOutcome` 与 `complete_if_token`（单条 SQL CAS 比较 `lease_owner` 并写入 `completed_at`）；`expired_holder_cannot_complete_after_takeover`、全套 `github_sync_outbox`（5/5）与 `fmt`/`clippy` 全绿。下一卡：`OX-10`。

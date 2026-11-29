@@ -9262,6 +9262,7 @@ fn github_sync_b3_pre_snapshot() {
                 on_pre_snapshot: Some(Arc::new(move |snap| {
                     observed_hook.lock().unwrap().push(snap.clone());
                 })),
+                ..Default::default()
             })));
 
         let old_id = c_p1.id.to_string();
@@ -9357,5 +9358,312 @@ fn github_sync_b3_pre_snapshot() {
             .unwrap()
             .expect("ref after B3");
         assert_eq!(after.ref_commit_hash, new_id);
+    });
+}
+
+#[test]
+fn github_sync_b3_snapshot() {
+    use std::sync::{Arc, Mutex};
+
+    use git_internal::{
+        hash::HashKind,
+        internal::object::{
+            blob::Blob,
+            commit::Commit,
+            tree::{Tree, TreeItem, TreeItemMode},
+        },
+    };
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig, PushPolicy, testing::isolated_config},
+        github_sync::b3_it::{
+            ClaimOutcome, EnqueueOutcome, EnqueueRequest, ExecuteOutcome, ExecuteRequest,
+            GitObjectCache, GithubSyncB3Observer, GithubSyncBindingSnapshot, MEGA_BRANCH_NAME,
+            PushExecContext, PushPayload, PushQueueKindEnum, Storage, VaultCore, apply_migrations,
+            mock_object_storage, push_operation_id,
+        },
+        mega_refs,
+    };
+    use sea_orm::Database;
+
+    let db = TestDatabase::create();
+    let temp = TempDir::new().expect("tempdir");
+
+    with_runtime(async {
+        let mut config = isolated_config(temp.path().join("config"));
+        config.database.db_url = db.db_url.clone();
+        config.database.db_type = "postgres".to_string();
+        config.redis.url = integration_redis_url();
+        config.monorepo.push_policy = PushPolicy::Trunk;
+        config.github_sync = GithubSyncConfig {
+            enabled: true,
+            ssh_host: "ssh.github.com:443".into(),
+            ssh_user: "git".into(),
+            ssh_host_key:
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+                    .into(),
+            ssh_key_ref: "vault://github_sync/deploy-key".into(),
+            bindings: vec![
+                GithubSyncBinding {
+                    id: "bind-anc".into(),
+                    path: "/projects".into(),
+                    remote: "example/projects".into(),
+                },
+                GithubSyncBinding {
+                    id: "bind-p".into(),
+                    path: "/projects/ox183".into(),
+                    remote: "example/ox183".into(),
+                },
+                GithubSyncBinding {
+                    id: "bind-desc".into(),
+                    path: "/projects/ox183/sub".into(),
+                    remote: "example/ox183-sub".into(),
+                },
+            ],
+            ..GithubSyncConfig::default()
+        };
+
+        let conn = Database::connect(&db.db_url)
+            .await
+            .expect("connect test db");
+        apply_migrations(&conn, false)
+            .await
+            .expect("apply migrations");
+
+        let config_arc = Arc::new(config);
+        let storage = Storage::new(Arc::clone(&config_arc), mock_object_storage())
+            .await
+            .expect("init storage");
+        let vault_core = VaultCore::config(
+            storage.vault_storage(),
+            temp.path().join("ox183_vault_core_key.json"),
+        )
+        .await
+        .expect("init vault");
+        let storage = storage.with_vault(vault_core);
+
+        let b1 = Blob::from_content_with_kind(HashKind::Sha1, "sub-v1").unwrap();
+        let t_sub1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b1.id,
+            "s.txt".into(),
+        )])
+        .unwrap();
+        let t_p1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            t_sub1.id,
+            "sub".into(),
+        )])
+        .unwrap();
+        let t_proj1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            t_p1.id,
+            "ox183".into(),
+        )])
+        .unwrap();
+        let t_root1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            t_proj1.id,
+            "projects".into(),
+        )])
+        .unwrap();
+
+        let c_root1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_root1.id, vec![], "root").unwrap();
+        let c_proj1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_proj1.id, vec![], "proj").unwrap();
+        let c_p1 = Commit::from_tree_id_with_kind(HashKind::Sha1, t_p1.id, vec![], "p1").unwrap();
+        let c_sub1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_sub1.id, vec![], "sub1").unwrap();
+
+        storage
+            .git_service
+            .save_object_from_raw(bytes::Bytes::from(b1.data.clone()))
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_trees(
+                vec![
+                    t_sub1.clone(),
+                    t_p1.clone(),
+                    t_proj1.clone(),
+                    t_root1.clone(),
+                ],
+                c_root1.id,
+                None,
+            )
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_commits(
+                vec![
+                    c_root1.clone(),
+                    c_proj1.clone(),
+                    c_p1.clone(),
+                    c_sub1.clone(),
+                ],
+                None,
+            )
+            .await
+            .unwrap();
+
+        for (idx, (p, c, t)) in [
+            ("/", &c_root1, &t_root1),
+            ("/projects", &c_proj1, &t_proj1),
+            ("/projects/ox183", &c_p1, &t_p1),
+            ("/projects/ox183/sub", &c_sub1, &t_sub1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            storage
+                .mono_storage()
+                .save_refs(
+                    mega_refs::Model {
+                        id: (idx + 1) as i64,
+                        path: p.to_string(),
+                        ref_name: MEGA_BRANCH_NAME.to_string(),
+                        ref_commit_hash: c.id.to_string(),
+                        ref_tree_hash: t.id.to_string(),
+                        created_at: chrono::Utc::now().naive_utc(),
+                        updated_at: chrono::Utc::now().naive_utc(),
+                        is_cl: false,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        // Push to `/projects/ox183` modifying `sub/s.txt`.
+        let b2 = Blob::from_content_with_kind(HashKind::Sha1, "sub-v2").unwrap();
+        let t_sub2 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b2.id,
+            "s.txt".into(),
+        )])
+        .unwrap();
+        let t_p2 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            t_sub2.id,
+            "sub".into(),
+        )])
+        .unwrap();
+        let c_p2 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_p2.id, vec![c_p1.id], "p2").unwrap();
+        storage
+            .git_service
+            .save_object_from_raw(bytes::Bytes::from(b2.data.clone()))
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_trees(vec![t_sub2.clone(), t_p2.clone()], c_p2.id, None)
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_commits(vec![c_p2.clone()], None)
+            .await
+            .unwrap();
+
+        let events: Arc<Mutex<Vec<(&'static str, GithubSyncBindingSnapshot)>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let ev_pre = Arc::clone(&events);
+        let ev_post = Arc::clone(&events);
+        storage
+            .push_queue_service
+            .set_github_sync_b3_observer(Some(Arc::new(GithubSyncB3Observer {
+                on_pre_snapshot: Some(Arc::new(move |s| {
+                    ev_pre.lock().unwrap().push(("pre", s.clone()));
+                })),
+                on_post_snapshot: Some(Arc::new(move |s| {
+                    ev_post.lock().unwrap().push(("post", s.clone()));
+                })),
+            })));
+
+        let old_id = c_p1.id.to_string();
+        let new_id = c_p2.id.to_string();
+        let payload = PushPayload {
+            n: 1,
+            commits: vec![new_id.clone()],
+            fork_base: Some(old_id.clone()),
+        };
+        let EnqueueOutcome::Inserted { id } = storage
+            .push_queue_service
+            .enqueue(EnqueueRequest {
+                kind: PushQueueKindEnum::Push,
+                operation_id: push_operation_id(&old_id, &new_id),
+                path: "/projects/ox183".to_string(),
+                old_id: old_id.clone(),
+                new_id: new_id.clone(),
+                payload: payload.to_json(),
+                requester: Some("ox183-tester".to_string()),
+                ref_name: Some(MEGA_BRANCH_NAME.to_string()),
+                is_delete: false,
+            })
+            .await
+            .expect("enqueue")
+        else {
+            panic!("expected Inserted");
+        };
+        assert_eq!(
+            storage
+                .push_queue_service
+                .storage()
+                .claim_for_execution(id)
+                .await
+                .unwrap(),
+            ClaimOutcome::Claimed
+        );
+
+        let redis_conn = ::redis::aio::ConnectionManager::new_lazy_with_config(
+            ::redis::Client::open(integration_redis_url()).expect("redis client"),
+            ::redis::aio::ConnectionManagerConfig::new(),
+        )
+        .expect("redis conn");
+        let ctx = PushExecContext {
+            storage: storage.clone(),
+            git_object_cache: Arc::new(GitObjectCache {
+                connection: redis_conn,
+                prefix: String::new(),
+            }),
+            pre_apply_enter_barrier: None,
+            pre_apply_release_barrier: None,
+        };
+        let outcome = storage
+            .push_queue_service
+            .execute_b3(
+                ExecuteRequest {
+                    id,
+                    ..Default::default()
+                },
+                None,
+                None,
+                Some(&ctx),
+            )
+            .await
+            .expect("execute_b3");
+        assert!(
+            matches!(outcome, ExecuteOutcome::Done { .. }),
+            "{outcome:?}"
+        );
+
+        let recorded = events.lock().unwrap();
+        assert_eq!(recorded.len(), 2);
+        assert_eq!(recorded[0].0, "pre");
+        assert_eq!(recorded[1].0, "post");
+        assert_eq!(recorded[0].1.bindings, recorded[1].1.bindings);
+
+        let pre = &recorded[0].1.oids_by_path;
+        let post = &recorded[1].1.oids_by_path;
+        assert_eq!(pre.get("/projects/ox183"), Some(&Some(old_id)));
+        assert_eq!(post.get("/projects/ox183"), Some(&Some(new_id.clone())));
+        assert_ne!(pre.get("/projects"), post.get("/projects"));
+        assert_ne!(
+            pre.get("/projects/ox183/sub"),
+            post.get("/projects/ox183/sub")
+        );
     });
 }

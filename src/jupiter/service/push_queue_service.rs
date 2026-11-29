@@ -723,6 +723,7 @@ pub type GithubSyncSnapshotCallback = Arc<dyn Fn(&GithubSyncBindingSnapshot) + S
 #[derive(Default)]
 pub struct GithubSyncB3Observer {
     pub on_pre_snapshot: Option<GithubSyncSnapshotCallback>,
+    pub on_post_snapshot: Option<GithubSyncSnapshotCallback>,
 }
 
 #[derive(Clone)]
@@ -3177,6 +3178,23 @@ impl PushQueueService {
                 },
             )
             .await?;
+
+        // OX-183: sample post-apply native `main` OIDs on the exact same frozen
+        // binding set inside the same B3 transaction after descendant continuation
+        // and before `mark_done_if_running_in_txn`.
+        let _github_sync_post_snapshot = if !frozen_github_sync_bindings.is_empty() {
+            let snap = self
+                .sample_github_sync_binding_snapshot_in_txn(&frozen_github_sync_bindings, &txn)
+                .await?;
+            if let Some(observer) = self.current_github_sync_b3_observer()
+                && let Some(ref cb) = observer.on_post_snapshot
+            {
+                cb(&snap);
+            }
+            Some(snap)
+        } else {
+            None
+        };
 
         let updated =
             PushQueueStorage::mark_done_if_running_in_txn(&txn, row.id, &landed_commit_id).await?;
@@ -11442,6 +11460,330 @@ mod tests {
             snap.oids_by_path.get("/org/both"),
             Some(&Some(native_oid)),
             "pre-snapshot must select only native is_cl=false main ref"
+        );
+    }
+
+    #[tokio::test]
+    async fn github_sync_b3_post_snapshot_after_descendants() {
+        use std::sync::Mutex;
+
+        use git_internal::{
+            hash::HashKind,
+            internal::object::{
+                blob::Blob,
+                commit::Commit,
+                tree::{Tree, TreeItem, TreeItemMode},
+            },
+        };
+
+        use crate::{
+            callisto::mega_refs,
+            config::{GithubSyncBinding, GithubSyncConfig},
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = crate::config::testing::isolated_config(temp.path().join("config"));
+        config.monorepo.push_policy = PushPolicy::Trunk;
+        config.github_sync = GithubSyncConfig {
+            enabled: true,
+            ssh_host: "ssh.github.com:443".into(),
+            ssh_user: "git".into(),
+            ssh_host_key:
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+                    .into(),
+            ssh_key_ref: "vault://github_sync/deploy-key".into(),
+            bindings: vec![
+                GithubSyncBinding {
+                    id: "bind-anc".into(),
+                    path: "/org".into(),
+                    remote: "example/org".into(),
+                },
+                GithubSyncBinding {
+                    id: "bind-p".into(),
+                    path: "/org/app".into(),
+                    remote: "example/app".into(),
+                },
+                GithubSyncBinding {
+                    id: "bind-adv".into(),
+                    path: "/org/app/keep".into(),
+                    remote: "example/keep".into(),
+                },
+                GithubSyncBinding {
+                    id: "bind-del".into(),
+                    path: "/org/app/drop".into(),
+                    remote: "example/drop".into(),
+                },
+            ],
+            ..GithubSyncConfig::default()
+        };
+        let storage = crate::jupiter::tests::test_storage_with_config(temp.path(), config).await;
+        let storage = crate::jupiter::tests::with_test_vault(storage, temp.path()).await;
+
+        // Build initial tree: / -> org -> app -> { keep/f.txt, drop/g.txt }
+        let b_keep1 = Blob::from_content_with_kind(HashKind::Sha1, "keep-v1").unwrap();
+        let b_drop1 = Blob::from_content_with_kind(HashKind::Sha1, "drop-v1").unwrap();
+        let t_keep1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b_keep1.id,
+            "f.txt".into(),
+        )])
+        .unwrap();
+        let t_drop1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b_drop1.id,
+            "g.txt".into(),
+        )])
+        .unwrap();
+        let t_app1 = Tree::from_tree_items(vec![
+            TreeItem::new(TreeItemMode::Tree, t_drop1.id, "drop".into()),
+            TreeItem::new(TreeItemMode::Tree, t_keep1.id, "keep".into()),
+        ])
+        .unwrap();
+        let t_org1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            t_app1.id,
+            "app".into(),
+        )])
+        .unwrap();
+        let t_root1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            t_org1.id,
+            "org".into(),
+        )])
+        .unwrap();
+
+        let c_root1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_root1.id, vec![], "root1").unwrap();
+        let c_org1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_org1.id, vec![], "org1").unwrap();
+        let c_app1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_app1.id, vec![], "app1").unwrap();
+        let c_keep1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_keep1.id, vec![], "keep1").unwrap();
+        let c_drop1 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_drop1.id, vec![], "drop1").unwrap();
+
+        storage
+            .git_service
+            .save_object_from_raw(bytes::Bytes::from(b_keep1.data.clone()))
+            .await
+            .unwrap();
+        storage
+            .git_service
+            .save_object_from_raw(bytes::Bytes::from(b_drop1.data.clone()))
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_trees(
+                vec![
+                    t_keep1.clone(),
+                    t_drop1.clone(),
+                    t_app1.clone(),
+                    t_org1.clone(),
+                    t_root1.clone(),
+                ],
+                c_root1.id,
+                None,
+            )
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_commits(
+                vec![
+                    c_root1.clone(),
+                    c_org1.clone(),
+                    c_app1.clone(),
+                    c_keep1.clone(),
+                    c_drop1.clone(),
+                ],
+                None,
+            )
+            .await
+            .unwrap();
+
+        for (idx, (p, c, t)) in [
+            ("/", &c_root1, &t_root1),
+            ("/org", &c_org1, &t_org1),
+            ("/org/app", &c_app1, &t_app1),
+            ("/org/app/keep", &c_keep1, &t_keep1),
+            ("/org/app/drop", &c_drop1, &t_drop1),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            storage
+                .mono_storage()
+                .save_refs(
+                    mega_refs::Model {
+                        id: (idx + 1) as i64,
+                        path: p.to_string(),
+                        ref_name: MEGA_BRANCH_NAME.to_string(),
+                        ref_commit_hash: c.id.to_string(),
+                        ref_tree_hash: t.id.to_string(),
+                        created_at: chrono::Utc::now().naive_utc(),
+                        updated_at: chrono::Utc::now().naive_utc(),
+                        is_cl: false,
+                    },
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+
+        // Push to `/org/app` updating `keep/f.txt` AND removing `drop/`!
+        let b_keep2 = Blob::from_content_with_kind(HashKind::Sha1, "keep-v2").unwrap();
+        let t_keep2 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b_keep2.id,
+            "f.txt".into(),
+        )])
+        .unwrap();
+        let t_app2 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            t_keep2.id,
+            "keep".into(),
+        )])
+        .unwrap();
+        let c_app2 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_app2.id, vec![c_app1.id], "app2")
+                .unwrap();
+        storage
+            .git_service
+            .save_object_from_raw(bytes::Bytes::from(b_keep2.data.clone()))
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_trees(vec![t_keep2.clone(), t_app2.clone()], c_app2.id, None)
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_commits(vec![c_app2.clone()], None)
+            .await
+            .unwrap();
+
+        let pre_captured: Arc<Mutex<Option<GithubSyncBindingSnapshot>>> =
+            Arc::new(Mutex::new(None));
+        let post_captured: Arc<Mutex<Option<GithubSyncBindingSnapshot>>> =
+            Arc::new(Mutex::new(None));
+        let pre_hook = Arc::clone(&pre_captured);
+        let post_hook = Arc::clone(&post_captured);
+        storage
+            .push_queue_service
+            .set_github_sync_b3_observer(Some(Arc::new(GithubSyncB3Observer {
+                on_pre_snapshot: Some(Arc::new(move |s| {
+                    *pre_hook.lock().unwrap() = Some(s.clone());
+                })),
+                on_post_snapshot: Some(Arc::new(move |s| {
+                    *post_hook.lock().unwrap() = Some(s.clone());
+                })),
+            })));
+
+        let old_id = c_app1.id.to_string();
+        let new_id = c_app2.id.to_string();
+        let payload = PushPayload {
+            n: 1,
+            commits: vec![new_id.clone()],
+            fork_base: Some(old_id.clone()),
+        };
+        let id = wh03_enqueue_push(&storage, "/org/app", &old_id, &new_id, &payload).await;
+        let outcome = wh03_exec(&storage, id).await;
+        assert!(
+            matches!(outcome, ExecuteOutcome::Done { .. }),
+            "{outcome:?}"
+        );
+
+        let pre = pre_captured.lock().unwrap().clone().expect("pre snapshot");
+        let post = post_captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("post snapshot");
+
+        // Same frozen binding set reused between pre and post.
+        assert_eq!(pre.bindings, post.bindings);
+
+        // Pre snapshot captured original OIDs for all 4 bindings.
+        assert_eq!(
+            pre.oids_by_path.get("/org"),
+            Some(&Some(c_org1.id.to_string()))
+        );
+        assert_eq!(
+            pre.oids_by_path.get("/org/app"),
+            Some(&Some(c_app1.id.to_string()))
+        );
+        assert_eq!(
+            pre.oids_by_path.get("/org/app/keep"),
+            Some(&Some(c_keep1.id.to_string()))
+        );
+        assert_eq!(
+            pre.oids_by_path.get("/org/app/drop"),
+            Some(&Some(c_drop1.id.to_string()))
+        );
+
+        // Post snapshot captured post-apply + post-descendant OIDs and Some->None for deleted descendant.
+        let post_org = post
+            .oids_by_path
+            .get("/org")
+            .unwrap()
+            .clone()
+            .expect("org post oid");
+        let post_app = post
+            .oids_by_path
+            .get("/org/app")
+            .unwrap()
+            .clone()
+            .expect("app post oid");
+        let post_keep = post
+            .oids_by_path
+            .get("/org/app/keep")
+            .unwrap()
+            .clone()
+            .expect("keep post oid");
+        assert_ne!(post_org, c_org1.id.to_string());
+        assert_eq!(post_app, new_id);
+        assert_ne!(post_keep, c_keep1.id.to_string());
+        assert_ne!(
+            post_keep, new_id,
+            "descendant uses its own continuation OID"
+        );
+        assert_eq!(
+            post.oids_by_path.get("/org/app/drop"),
+            Some(&None),
+            "deleted descendant must appear as None in post snapshot"
+        );
+
+        // Verify post snapshot matches persisted native main refs verbatim.
+        assert_eq!(
+            storage
+                .mono_storage()
+                .get_main_ref("/org")
+                .await
+                .unwrap()
+                .unwrap()
+                .ref_commit_hash,
+            post_org
+        );
+        assert_eq!(
+            storage
+                .mono_storage()
+                .get_main_ref("/org/app/keep")
+                .await
+                .unwrap()
+                .unwrap()
+                .ref_commit_hash,
+            post_keep
+        );
+        assert!(
+            storage
+                .mono_storage()
+                .get_main_ref("/org/app/drop")
+                .await
+                .unwrap()
+                .is_none()
         );
     }
 }
