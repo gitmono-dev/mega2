@@ -10,7 +10,10 @@ use utoipa::ToSchema;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{
-    api::{MonoApiServiceState, api_doc::WEBHOOK_TAG},
+    api::{
+        MonoApiServiceState, api_common::group_permission::ensure_admin, api_doc::WEBHOOK_TAG,
+        oauth::WriteActor,
+    },
     callisto::sea_orm_active_enums::WebhookEventTypeEnum,
     common::errors::ApiError,
     contract::api::common::{CommonPage, CommonResult, Pagination},
@@ -90,14 +93,18 @@ fn parse_event_types(raw: Vec<String>) -> Result<Vec<WebhookEventTypeEnum>, ApiE
     path = "/webhooks",
     request_body = CreateWebhookRequest,
     responses(
-        (status = 200, body = CommonResult<WebhookResponse>, content_type = "application/json")
+        (status = 200, body = CommonResult<WebhookResponse>, content_type = "application/json"),
+        (status = 401, description = "Authentication required"),
+        (status = 403, description = "Admin access required")
     ),
     tag = WEBHOOK_TAG
 )]
 async fn create_webhook(
     state: State<MonoApiServiceState>,
+    WriteActor(user): WriteActor,
     Json(payload): Json<CreateWebhookRequest>,
 ) -> Result<Json<CommonResult<WebhookResponse>>, ApiError> {
+    ensure_admin(&state, &user).await?;
     validate_webhook_target_url_with_config(
         &payload.target_url,
         &state.storage.config().webhook_delivery,
@@ -139,14 +146,18 @@ async fn create_webhook(
         ("per_page" = Option<u64>, Query, description = "Items per page. Default: 20")
     ),
     responses(
-        (status = 200, body = CommonResult<CommonPage<WebhookResponse>>, content_type = "application/json")
+        (status = 200, body = CommonResult<CommonPage<WebhookResponse>>, content_type = "application/json"),
+        (status = 401, description = "Authentication required"),
+        (status = 403, description = "Admin access required")
     ),
     tag = WEBHOOK_TAG
 )]
 async fn list_webhooks(
     state: State<MonoApiServiceState>,
+    WriteActor(user): WriteActor,
     Query(query): Query<ListWebhooksQuery>,
 ) -> Result<Json<CommonResult<CommonPage<WebhookResponse>>>, ApiError> {
+    ensure_admin(&state, &user).await?;
     let pagination = build_webhook_pagination(query)?;
     let (webhooks, total) = state.webhook_stg().list_webhooks(pagination).await?;
     let items: Vec<WebhookResponse> = webhooks.into_iter().map(|w| w.into()).collect();
@@ -163,14 +174,18 @@ async fn list_webhooks(
     path = "/webhooks/{id}",
     responses(
         (status = 200, body = CommonResult<String>, content_type = "application/json"),
+        (status = 401, description = "Authentication required"),
+        (status = 403, description = "Admin access required"),
         (status = 404, description = "Webhook not found")
     ),
     tag = WEBHOOK_TAG
 )]
 async fn delete_webhook(
     state: State<MonoApiServiceState>,
+    WriteActor(user): WriteActor,
     Path(id): Path<i64>,
 ) -> Result<Json<CommonResult<String>>, ApiError> {
+    ensure_admin(&state, &user).await?;
     state.webhook_stg().delete_webhook(id).await?;
     Ok(Json(CommonResult::success(None)))
 }
@@ -196,4 +211,352 @@ fn build_webhook_pagination(query: ListWebhooksQuery) -> Result<Pagination, ApiE
     }
 
     Ok(pagination)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    use axum::{
+        body::{Body, to_bytes},
+        http::{
+            Method, Request, StatusCode,
+            header::{AUTHORIZATION, CONTENT_TYPE, COOKIE},
+        },
+    };
+    use sea_orm::{ActiveModelTrait, EntityTrait, QueryOrder, Set};
+    use tower::ServiceExt;
+
+    use super::routers;
+    use crate::{
+        api::{
+            MonoApiServiceState,
+            oauth::{
+                api_store::{BrowserSessionStore, FixedUserSessionStore},
+                model::LoginUser,
+            },
+        },
+        callisto::{access_token, mega_webhook, sea_orm_active_enums::WebhookEventTypeEnum},
+        ceres::api_service::cache::GitObjectCache,
+        config::{
+            reload::ConfigHandle,
+            testing::{EnvVarGuard, env_lock},
+        },
+        contract::policy::entitystore::SharedEntityStore,
+        jupiter::{
+            storage::base_storage::StorageConnector, utils::id_generator::ensure_initialized,
+        },
+    };
+
+    static REDIS_PREFIX_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn login_user(name: &str) -> LoginUser {
+        LoginUser {
+            website_user_id: format!("website-{name}"),
+            username: name.to_owned(),
+            avatar_url: String::new(),
+            email: format!("{name}@example.invalid"),
+        }
+    }
+
+    async fn webhook_test_state(
+        admins: Vec<&str>,
+        session_store: BrowserSessionStore,
+    ) -> (tempfile::TempDir, MonoApiServiceState) {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let mut storage = crate::jupiter::tests::test_storage(temp.path()).await;
+        let mut config = (*storage.config()).clone();
+        config.monorepo.admin = admins.into_iter().map(str::to_owned).collect();
+        let config = Arc::new(config);
+        storage.config_handle = ConfigHandle::from_arc(config.clone());
+        storage.config = config;
+
+        let git_service = crate::jupiter::service::git_service::GitService {
+            obj_storage: crate::jupiter::storage::object_storage::mock_object_storage(),
+        };
+        storage.git_service = git_service.clone();
+        storage.mono_service = crate::jupiter::service::mono_service::MonoService {
+            mono_storage: storage.mono_storage(),
+            git_service,
+        };
+        storage
+            .mono_service
+            .init_monorepo(&storage.config().monorepo)
+            .await
+            .expect("init_monorepo seeds /.mega_cedar.json");
+
+        let redis_url =
+            std::env::var("MEGA_REDIS__URL").unwrap_or_else(|_| "redis://127.0.0.1:16379".into());
+        let prefix = format!(
+            "brh05-test-{}-{}",
+            std::process::id(),
+            REDIS_PREFIX_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let state = MonoApiServiceState {
+            session_store,
+            git_object_cache: Arc::new(GitObjectCache {
+                connection: ::redis::aio::ConnectionManager::new_lazy_with_config(
+                    ::redis::Client::open(redis_url).expect("open redis client"),
+                    ::redis::aio::ConnectionManagerConfig::new(),
+                )
+                .expect("lazy connection manager"),
+                prefix,
+            }),
+            listen_addr: "http://127.0.0.1:0".to_owned(),
+            entity_store: Arc::new(SharedEntityStore::new()),
+            storage,
+        };
+        (temp, state)
+    }
+
+    fn post_webhook_request(auth_header: Option<(&'static str, String)>) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri("/webhooks")
+            .header(CONTENT_TYPE, "application/json");
+        if let Some((name, value)) = auth_header {
+            builder = builder.header(name, value);
+        }
+        builder
+            .body(Body::from(
+                r#"{"target_url":"https://hooks.example.com/events","secret":"whsec-test","event_types":["cl.created"]}"#,
+            ))
+            .unwrap()
+    }
+
+    fn get_webhooks_request(auth_header: Option<(&'static str, String)>) -> Request<Body> {
+        let mut builder = Request::builder().method(Method::GET).uri("/webhooks");
+        if let Some((name, value)) = auth_header {
+            builder = builder.header(name, value);
+        }
+        builder.body(Body::empty()).unwrap()
+    }
+
+    fn delete_webhook_request(
+        id: i64,
+        auth_header: Option<(&'static str, String)>,
+    ) -> Request<Body> {
+        let mut builder = Request::builder()
+            .method(Method::DELETE)
+            .uri(format!("/webhooks/{id}"));
+        if let Some((name, value)) = auth_header {
+            builder = builder.header(name, value);
+        }
+        builder.body(Body::empty()).unwrap()
+    }
+
+    async fn send(state: MonoApiServiceState, request: Request<Body>) -> (StatusCode, String) {
+        let (router, _api) = routers().split_for_parts();
+        let response = router
+            .with_state(state)
+            .oneshot(request)
+            .await
+            .expect("router responds");
+        let status = response.status();
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("read body");
+        (status, String::from_utf8_lossy(&body).to_string())
+    }
+
+    async fn insert_pat(state: &MonoApiServiceState, id: i64, username: &str, token: &str) {
+        access_token::ActiveModel {
+            id: Set(id),
+            username: Set(username.to_owned()),
+            token: Set(token.to_owned()),
+            created_at: Set(chrono::Utc::now().naive_utc()),
+        }
+        .insert(state.storage.user_storage().get_connection())
+        .await
+        .expect("insert PAT");
+    }
+
+    async fn seed_webhook_row(state: &MonoApiServiceState, id: i64) {
+        let now = chrono::Utc::now().naive_utc();
+        let model = mega_webhook::Model {
+            id,
+            target_url: "https://hooks.example.com/seeded".to_owned(),
+            secret: "seeded-secret".to_owned(),
+            event_types: r#"["cl.created"]"#.to_owned(),
+            path_filter: None,
+            active: true,
+            created_at: now,
+            updated_at: now,
+        };
+        state
+            .webhook_stg()
+            .create_webhook(model, vec![WebhookEventTypeEnum::ClCreated])
+            .await
+            .expect("seed mega_webhook row");
+    }
+
+    async fn webhook_snapshot(state: &MonoApiServiceState) -> Vec<(i64, String, bool)> {
+        mega_webhook::Entity::find()
+            .order_by_asc(mega_webhook::Column::Id)
+            .all(state.webhook_stg().get_connection())
+            .await
+            .expect("query mega_webhook")
+            .into_iter()
+            .map(|m| (m.id, m.target_url, m.active))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn webhook_rejects_anonymous() {
+        let (_temp, state) =
+            webhook_test_state(vec!["brh05-admin"], BrowserSessionStore::Anonymous).await;
+
+        let (post_status, _) = send(state.clone(), post_webhook_request(None)).await;
+        let (get_status, _) = send(state.clone(), get_webhooks_request(None)).await;
+        let (del_status, _) = send(state, delete_webhook_request(50500, None)).await;
+
+        assert_eq!(post_status, StatusCode::UNAUTHORIZED);
+        assert_eq!(get_status, StatusCode::UNAUTHORIZED);
+        assert_eq!(del_status, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn webhook_rejects_non_admin() {
+        let (_temp, state) = webhook_test_state(
+            vec!["brh05-admin"],
+            BrowserSessionStore::Fixed(FixedUserSessionStore {
+                user: login_user("regular-user"),
+            }),
+        )
+        .await;
+
+        let cookie = Some((COOKIE.as_str(), "better-auth.session_token=user".to_owned()));
+        let (post_status, _) = send(state.clone(), post_webhook_request(cookie.clone())).await;
+        let (get_status, _) = send(state.clone(), get_webhooks_request(cookie.clone())).await;
+        let (del_status, _) = send(state.clone(), delete_webhook_request(50500, cookie)).await;
+
+        assert_eq!(post_status, StatusCode::FORBIDDEN);
+        assert_eq!(get_status, StatusCode::FORBIDDEN);
+        assert_eq!(del_status, StatusCode::FORBIDDEN);
+
+        // Also verify non-admin PAT receives 403 on all three endpoints.
+        let (_temp_pat, pat_state) =
+            webhook_test_state(vec!["brh05-admin"], BrowserSessionStore::Anonymous).await;
+        insert_pat(&pat_state, 50502, "regular-pat-user", "brh05-non-admin-pat").await;
+        let bearer = Some((
+            AUTHORIZATION.as_str(),
+            "Bearer brh05-non-admin-pat".to_owned(),
+        ));
+        let (p2, _) = send(pat_state.clone(), post_webhook_request(bearer.clone())).await;
+        let (g2, _) = send(pat_state.clone(), get_webhooks_request(bearer.clone())).await;
+        let (d2, _) = send(pat_state, delete_webhook_request(50500, bearer)).await;
+        assert_eq!(p2, StatusCode::FORBIDDEN);
+        assert_eq!(g2, StatusCode::FORBIDDEN);
+        assert_eq!(d2, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn webhook_rejections_have_no_side_effects() {
+        let (_temp, anon_state) =
+            webhook_test_state(vec!["brh05-admin"], BrowserSessionStore::Anonymous).await;
+        seed_webhook_row(&anon_state, 50501).await;
+        let before = webhook_snapshot(&anon_state).await;
+        assert_eq!(before.len(), 1);
+
+        // Anonymous POST / GET / DELETE targeting existing row.
+        assert_eq!(
+            send(anon_state.clone(), post_webhook_request(None)).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send(anon_state.clone(), get_webhooks_request(None)).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send(anon_state.clone(), delete_webhook_request(50501, None))
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Non-admin PAT POST / GET / DELETE targeting the exact same seeded row.
+        insert_pat(&anon_state, 50503, "non-admin", "brh05-side-effect-pat").await;
+        let bearer = Some((
+            AUTHORIZATION.as_str(),
+            "Bearer brh05-side-effect-pat".to_owned(),
+        ));
+        assert_eq!(
+            send(anon_state.clone(), post_webhook_request(bearer.clone()))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(anon_state.clone(), get_webhooks_request(bearer.clone()))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(anon_state.clone(), delete_webhook_request(50501, bearer))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+
+        let after = webhook_snapshot(&anon_state).await;
+        assert_eq!(
+            after, before,
+            "mega_webhook rows must remain unchanged after all anonymous and non-admin rejections"
+        );
+    }
+
+    #[test]
+    fn webhook_admin_creates() {
+        ensure_initialized();
+        let lock = env_lock();
+        // 32 zero bytes base64-encoded for AES-256-GCM test encryption.
+        let _enc_key = EnvVarGuard::set(
+            &lock,
+            "MEGA_WEBHOOK_SECRET_ENC_KEY",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build current-thread runtime");
+        rt.block_on(async {
+            let (_temp, state) = webhook_test_state(
+                vec!["brh05-admin"],
+                BrowserSessionStore::Fixed(FixedUserSessionStore {
+                    user: login_user("brh05-admin"),
+                }),
+            )
+            .await;
+
+            let cookie = Some((
+                COOKIE.as_str(),
+                "better-auth.session_token=admin".to_owned(),
+            ));
+            let (status, body) = send(state.clone(), post_webhook_request(cookie.clone())).await;
+            assert_eq!(status, StatusCode::OK, "admin POST should succeed: {body}");
+
+            let json: serde_json::Value = serde_json::from_str(&body).expect("json body");
+            assert_eq!(json["req_result"], serde_json::Value::Bool(true));
+            let created_id = json["data"]["id"].as_i64().expect("created webhook id");
+
+            let rows = webhook_snapshot(&state).await;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].0, created_id);
+            assert_eq!(rows[0].1, "https://hooks.example.com/events");
+            assert!(rows[0].2);
+
+            // Admin GET and DELETE also succeed.
+            let (list_status, _) = send(state.clone(), get_webhooks_request(cookie.clone())).await;
+            assert_eq!(list_status, StatusCode::OK);
+            let (del_status, _) =
+                send(state.clone(), delete_webhook_request(created_id, cookie)).await;
+            assert_eq!(del_status, StatusCode::OK);
+            assert!(webhook_snapshot(&state).await.is_empty());
+        });
+    }
 }

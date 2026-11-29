@@ -1271,7 +1271,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 三个 webhook handler 改用 `WriteActor` + `ensure_admin`，鉴权先于任何存储访问。webhook 路由只在 review 挂载。唯一行为轴：webhook 管理鉴权。
 
@@ -1285,21 +1285,21 @@ PY
 
 **Acceptance criteria:**
 
-- [ ] 匿名 POST 返回 401（new）。
-- [ ] 匿名 GET 返回 401（new）。
-- [ ] 匿名 DELETE 返回 401（new）。
-- [ ] 非管理员 POST 返回 403（new）。
-- [ ] 非管理员 GET 返回 403（new）。
-- [ ] 非管理员 DELETE 返回 403（new）。
-- [ ] 全部拒绝之后，`mega_webhook` 行集合不变（new）。
-- [ ] 管理员 POST 创建成功（new）。
+- [x] 匿名 POST 返回 401（new，`webhook_rejects_anonymous` 通过）。
+- [x] 匿名 GET 返回 401（new，`webhook_rejects_anonymous` 通过）。
+- [x] 匿名 DELETE 返回 401（new，`webhook_rejects_anonymous` 通过）。
+- [x] 非管理员 POST 返回 403（new，`webhook_rejects_non_admin` 通过）。
+- [x] 非管理员 GET 返回 403（new，`webhook_rejects_non_admin` 通过）。
+- [x] 非管理员 DELETE 返回 403（new，`webhook_rejects_non_admin` 通过）。
+- [x] 全部拒绝之后，`mega_webhook` 行集合不变（new，`webhook_rejections_have_no_side_effects` 通过）。
+- [x] 管理员 POST 创建成功（new，`webhook_admin_creates` 通过）。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::webhook_router::'`（含 `(new)` 用例：`webhook_rejects_anonymous`、`webhook_rejects_non_admin`、`webhook_rejections_have_no_side_effects`、`webhook_admin_creates`）
-- [ ] review 取证服务上执行 `curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"target_url":"https://example.invalid/h","secret":"s","event_types":["all"]}' "$BASE/api/v1/webhooks"`，输出 `401`。
-- [ ] storage-only 取证后与基线 diff 为空。
-- [ ] 按「响应码声明纯内存核验」管道执行 `curl --noproxy '*' -fsS "$BASE/api/openapi.json" | jq -e`，断言 review OpenAPI 中三个 webhook 操作都声明了 401 与 403（不落盘 spec）。
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::webhook_router::'`（4 passed / 0 failed，含全部 4 个 `(new)` 具名用例：`webhook_rejects_anonymous`、`webhook_rejects_non_admin`、`webhook_rejections_have_no_side_effects`、`webhook_admin_creates`）
+- [x] review 取证服务上执行 `curl -s -o /dev/null -w '%{http_code}' -X POST -H 'content-type: application/json' -d '{"target_url":"https://example.invalid/h","secret":"s","event_types":["all"]}' "$BASE/api/v1/webhooks"`，输出 `401`。
+- [x] storage-only 取证后与基线 diff 为空（37 路由，SHA-256 `f8c9e0b872b711d6513699360cf390171283c366e95d75a5beb691267d7d1d60`）。
+- [x] 按「响应码声明纯内存核验」管道执行 `curl --noproxy '*' -fsS "$BASE/api/openapi.json" | jq -e`，断言 review OpenAPI 中三个 webhook 操作都声明了 401 与 403（不落盘 spec，输出 `true`）。
 
 **Dependencies:** BRH-22
 
@@ -3069,7 +3069,8 @@ R3（Claude）：
 - **BRH-17（2026-11-29T08:56Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `bce0e34a14c9b166fed3ae0837598255370e3504`，PGP + DCO）；移除 `Cargo.toml:79` `rsa = "0.9.10"` 并由 `cargo build -p mega2` 自动刷新 `Cargo.lock`；`fmt`/`clippy` 0 警告、`cargo metadata` 零直接依赖 `rsa`（`true`）、`rsa::` allowlist 守卫仅命中 `pki.rs:216` 与 `storage_event_transport.rs:522`；`AGENTS.md:44` 延后至 `DEFER-BRH-13`；ER-05 `VERDICT: PASS`（0 P0 / 0 P1）。
 - **BRH-11（2026-11-29T09:32Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `50cb4e37dac7e9fa86361ef1daceb10e93ac8216`，PGP + DCO，M1 末卡）；新增单事务（显式 `use_transaction() -> Some(true)`）、schema 限定（`current_schema()` + 仅 `Alias::new`）、forward-only 迁移 `m20261128_000100_drop_bot_tables.rs` 删除 4 张 bot 表与 4 个 bot 专用类型并保留 3 个共享审计枚举与 `audit_logs`；完成外键前置查询（仅 3 条内部 FK，零外部引用）、`m20261124_000100` 仅测试段 `position()` 修复、`docs/gap/delta.md` 同步与 `DEP-BRH-05` 豁免登记；`fmt`/`clippy` 0 警告、`jupiter::migration::` 87/87（含 EX-BRH-01 全部 19/19 门测及 `search_path` `public` 二次 `up` 证伪测试与 `down()` no-op 运行时验证）、`jupiter::` 824/824；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2），M1 全清进入 M2。
 - **BRH-18（2026-11-29T09:47Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `71fa144694e568483edde1196a4dd1fc3f66339c`，PGP + DCO，M2 首卡）；在 `src/api/oauth/mod.rs` 增量新增 `WriteActor(LoginUser)` 与共享解析器 `resolve_write_actor`（cookie 会话优先经 `resolve_session_principal`，无会话时原样复用 `UserStorage::authenticate_traces_access_token` 校验 PAT，绝不打印凭据明文，否则 401）；未触碰 `website_session_store.rs`、`model.rs` 或既有提取器；`fmt`/`clippy` 0 警告，`api::oauth::` 23/23（含全部 8 个 `(new)` 具名用例，覆盖真实 `WebsiteSessionStore` Feishu 投影 `fs_u`、website 500 失败、重复 owner、debug 日志捕获零明文 PAT）；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1）。
-- **BRH-22（2026-11-29T10:01Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`）；在 `src/api/oauth/mod.rs` 增量新增 `MaybeWriteActor(Option<LoginUser>)`（`Rejection = Infallible`）与 `FromRef<MonoApiServiceState> for PushPolicy`：`push_policy=trunk` 时立即短路返回 `None`（0 次 website/PAT 后端调用），其余复用 `resolve_write_actor`；未触碰 `website_session_store.rs`、`model.rs` 或 handler；`fmt`/`clippy` 0 警告，`api::oauth::` 30/30（含全部 7 个 `(new)` 具名用例，验证 `trunk` 两种 `push_auth` 下零后端调用与同请求 `WriteActor`+`MaybeWriteActor` 单次会话查询）；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1），作精确 PGP + DCO 本地提交。
+- **BRH-22（2026-11-29T10:01Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `6f44f77e022d6aea4dd16156c24a199dddc9fc18`，PGP + DCO）；在 `src/api/oauth/mod.rs` 增量新增 `MaybeWriteActor(Option<LoginUser>)`（`Rejection = Infallible`）与 `FromRef<MonoApiServiceState> for PushPolicy`：`push_policy=trunk` 时立即短路返回 `None`（0 次 website/PAT 后端调用），其余复用 `resolve_write_actor`；未触碰 `website_session_store.rs`、`model.rs` 或 handler；`fmt`/`clippy` 0 警告，`api::oauth::` 30/30（含全部 7 个 `(new)` 具名用例，验证 `trunk` 两种 `push_auth` 下零后端调用与同请求 `WriteActor`+`MaybeWriteActor` 单次会话查询）；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1）。
+- **BRH-05（2026-11-29T10:21Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`）；在 `src/api/router/webhook_router.rs` 全部 3 个 handler（`create_webhook` / `list_webhooks` / `delete_webhook`）接入 `WriteActor` + `ensure_admin`（鉴权先于任何存储访问）并补充 `#[utoipa::path]` 401/403 声明，同步更新 `docs/manual/authz.md` 与 `docs/manual/authz.en.md`；`fmt`/`clippy` 0 警告，`api::router::webhook_router::` 4/4；运行时取证：review 匿名 `POST /api/v1/webhooks` 返回 `401`、纯内存 OpenAPI 三操作均声明 401/403（`true`）、storage-only 37 路由与基线 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2），作精确 PGP + DCO 本地提交。
 
 ### 基线
 

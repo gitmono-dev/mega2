@@ -50,6 +50,7 @@ The source of truth for authorization is the in-repository `/.mega_cedar.json` e
 - **Resource normalization (ADR-UN-05):** on a single-monorepo instance, the Cedar resource of any valid request path is **normalized** to the root repository `Repository::"/"`; the root ACL governs all paths. Path-level ACLs are not implemented (deferred).
 - **Group hierarchy:** admin → `matainer` → reader. `matainer` is the existing historical spelling (cleanup deferred, DEFER-UN-06); policies and fixtures are evaluated against that literal.
 - **Single admin source (UN-04):** under enforce, admin capability comes **only** from the entity store `UserGroup::"admin"` (seeded from config `monorepo.admin`). The policy file must not hard-code per-person admin exceptions.
+- **Webhook management (BRH-05):** `/api/v1/webhooks` (`POST` / `GET`) and `/api/v1/webhooks/{id}` (`DELETE`) are mounted only in review mode; all three require an authenticated identity (`WriteActor`: browser session cookie or Mono PAT, returning `401` when unauthenticated) and administrator privileges (`ensure_admin`, returning `403` for non-admins), evaluated before any storage access.
 - **`pushRepo`:** maintainer / admin only; reader / anonymous cannot push to a public repository.
 - **Merge surface:** merge / merge-no-auth / merge queue are subject to the guard and principal decision under enforce; a CL that changes `/.mega_cedar.json` can be merged **only by admin** (UN-19).
 - **Anonymous principal:** the anonymous fallback is the reserved `User::"__anonymous__"`; it must not be claimed in ACL/config.

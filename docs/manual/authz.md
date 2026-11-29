@@ -50,6 +50,7 @@ Cookie / CORS 要点（与 website-auth.md §1 一致）：默认按优先级尝
 - **资源归一（ADR-UN-05）：** 单 monorepo 实例下，任意合法请求路径的 Cedar resource **统一归一**到根仓库 `Repository::"/"`；根 ACL 治理全部路径。路径级 ACL 未实现（延后）。
 - **组层级：** admin → `matainer` → reader。`matainer` 为历史拼写现状（治理延后 DEFER-UN-06）；策略与 fixture 均按该字面量求值。
 - **admin 单源（UN-04）：** enforce 下 admin 能力**唯一**来自实体存储 `UserGroup::"admin"`（由 config `monorepo.admin` 播种）。策略文件中不得再硬编码个人 admin 特例。
+- **Webhook 管理（BRH-05）：** `/api/v1/webhooks`（`POST` / `GET`）与 `/api/v1/webhooks/{id}`（`DELETE`）仅在 review 形态挂载，全部要求经认证身份（`WriteActor`：cookie 会话或 Mono PAT，匿名返回 `401`）且具备管理员权限（`ensure_admin`，非管理员返回 `403`），鉴权先于任何存储访问。
 - **`pushRepo`：** 仅 maintainer / admin；公开仓库的 reader / 匿名不可 push。
 - **merge 面：** merge / merge-no-auth / merge queue 在 enforce 下受 guard 与主体判定约束；改动 `/.mega_cedar.json` 的 CL **仅 admin** 可合（UN-19）。
 - **匿名主体：** 匿名 fallback 为保留字 `User::"__anonymous__"`，不得写入 ACL/config 占用。
