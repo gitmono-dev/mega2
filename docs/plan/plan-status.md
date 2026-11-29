@@ -1,3 +1,5 @@
+**2026-11-30 `plan-20260920.md` `OX-107`（AI operator 远端与游标观察契约 spike）本地验收完成：** `in-progress / locally-accepted`（G-12，纯文档提交）。在 `docs/refactoring/github-sync.md` 冻结 `(last_observed_remote_tip, observed_at)` 非实时持久观察语义与 `last_pushed` / 可选 `in_flight.new_oid` / `generation` 游标恢复字段（无 intent 为空），裁决 **GO** 并放行 `OX-81`；VER-1/2/3 全绿（零生产路径改动）。下一卡：`OX-81`。
+
 **2026-11-30 `plan-20260920.md` `OX-80`（AI operator 状态观察契约冻结 spike）本地验收完成：** `in-progress / locally-accepted`（G-12，纯文档提交）。在 `docs/refactoring/github-sync.md` 冻结 Q7 `status` 核心字段表（`binding_id`、`idle`/`in_flight`/`parked`/`disabled` 四态、`reason`、本地原生 `main` `local_oid`/`local_main_oid`）并裁决 **GO**，放行 `OX-107`；VER-1/2/3 全绿（零生产路径改动）。下一卡：`OX-107`。
 
 **2026-11-30 `plan-20260920.md` `OX-56`（AI operator 交接协议冻结 spike）本地验收完成：** `in-progress / locally-accepted`（G-12，纯文档提交）。在 `docs/refactoring/github-sync.md` 冻结 `DEFER-GS-01` 具名 Q7 客户端授权边界（`operator_tokens` 具名身份、`bindings`/`actions` 双维隔离、`cursor_reset` 与 `force` 独立 scope、`401`/`403` 拒绝码）并裁决 **GO**，放行 `OX-80`；VER-1/2/3 全绿（零生产路径改动）。下一卡：`OX-80`。

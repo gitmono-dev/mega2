@@ -1436,6 +1436,19 @@ without a human.
 
 **裁决结论（GO）：** 现有 `OX-101`/`OX-15`/`OX-77` 只读 `status` 模型完整覆盖 binding ID、四态、`reason` 与本地原生 `main` `local_oid`，放行 `OX-107`。
 
+### 3. 远端与游标恢复观察契约（`OX-107`，决策：**GO**）
+
+为支撑具名 operator 客户端（含 AI operator）在只读 `GET /api/v1/github-sync/bindings/{id}/status` 响应中判断后续恢复动作而不触发实时 SSH 拨号，本节冻结远端观察与持久游标字段语义（由 `OX-109`/`OX-53` 落地为封闭安全 DTO）：
+
+| 字段 | 类型 | 冻结语义与空值规则 |
+| --- | --- | --- |
+| `last_observed_remote_tip` 与 `observed_at` | `(string \| null, string \| null)` | 成对表示最近一次持久化游标观察到的远端 `refs/heads/main` OID 及其观察时间戳；从未观察到时双双为 `null`。`status` **绝不为远端 tip 声称实时 SSH 新鲜度**（实时核验只发生在 `cursor-reset`/`force` 写命令的 `OX-78` 阶段）。 |
+| `last_pushed` | `string \| null` | 持久 `github_sync_cursor.last_pushed` OID；从未完成推送时为 `null`。 |
+| `in_flight_new_oid`（即 `in_flight.new_oid`） | `string \| null` | 存在活跃在途 intent（含 `operator_abort` 保留的待 Q4 自完成 intent）时暴露该 40-hex OID；**无 in-flight intent 时必须为 `null`**。 |
+| `generation` | `integer` | 持久 `github_sync_cursor.generation`，与写命令 CAS（`OX-45`/`OX-136`/`OX-137`/`OX-102`）读取同一 cursor 快照，用于防陈旧写竞争。 |
+
+**裁决结论（GO）：** 现有 `github_sync_cursor` 模型（`OX-70`/`OX-153`）已持久化全部所需字段（`last_pushed`、`in_flight_new_oid`、`generation`、`updated_at`），无需新增 schema 迁移即可由 `OX-109`/`OX-53` 投影，放行 `OX-81`。
+
 ## 模板漂移（GAP-07）
 
 **Closed 2026-09-20.** `docs/plan/plan-template.md` GC-12 / ER-01 /
