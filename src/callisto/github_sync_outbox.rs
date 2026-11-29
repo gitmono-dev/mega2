@@ -2,6 +2,7 @@
 //! transactional GitHub sync outbox (`github_sync_outbox`, plan-20260920 /
 //! `OX-67`, `OX-68`).
 
+use git_internal::hash::{HashKind, ObjectHash};
 use sea_orm::entity::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -220,6 +221,133 @@ impl OutboxRowCandidate {
         }
         Ok(candidate)
     }
+
+    /// Validate `old_oid` and `new_oid` against `hash_kind` width, canonical
+    /// lowercase hex encoding, and create/delete zero-OID boundaries (`OX-229`).
+    /// Only rows that pass all checks produce a [`ValidatedOutboxRow`] eligible
+    /// for SQL insertion (`OX-11`).
+    pub fn validate(self, hash_kind: HashKind) -> Result<ValidatedOutboxRow, MegaError> {
+        validate_oid_for_hash_kind(&self.old_oid, hash_kind, "old_oid")?;
+        validate_oid_for_hash_kind(&self.new_oid, hash_kind, "new_oid")?;
+
+        let zero = ObjectHash::zero_for_kind(hash_kind).to_string();
+        let old_is_zero = self.old_oid == zero;
+        let new_is_zero = self.new_oid == zero;
+
+        match self.kind {
+            OutboxEventKind::Upsert => {
+                // Create boundary allows all-zero `old_oid`, but `new_oid` must be a real commit.
+                if new_is_zero {
+                    return Err(MegaError::Other(
+                        "github_sync_outbox upsert new_oid must not be all-zero".to_string(),
+                    ));
+                }
+            }
+            OutboxEventKind::Advance => {
+                if old_is_zero || new_is_zero {
+                    return Err(MegaError::Other(
+                        "github_sync_outbox advance old_oid and new_oid must not be all-zero"
+                            .to_string(),
+                    ));
+                }
+            }
+            OutboxEventKind::Delete => {
+                // Delete boundary requires real `old_oid` and hash-kind-width all-zero `new_oid`.
+                if old_is_zero {
+                    return Err(MegaError::Other(
+                        "github_sync_outbox delete old_oid must not be all-zero".to_string(),
+                    ));
+                }
+                if !new_is_zero {
+                    return Err(MegaError::Other(format!(
+                        "github_sync_outbox delete new_oid must be all-zero ({zero})"
+                    )));
+                }
+            }
+        }
+
+        let payload_bytes = self.to_payload_bytes()?;
+        Ok(ValidatedOutboxRow {
+            candidate: self,
+            hash_kind,
+            payload_bytes,
+        })
+    }
+}
+
+fn expected_oid_hex_len(hash_kind: HashKind) -> usize {
+    match hash_kind {
+        HashKind::Sha1 => 40,
+        HashKind::Sha256 | HashKind::Blake3 => 64,
+    }
+}
+
+fn validate_oid_for_hash_kind(
+    oid: &str,
+    hash_kind: HashKind,
+    field: &str,
+) -> Result<(), MegaError> {
+    let expected_len = expected_oid_hex_len(hash_kind);
+    if oid.len() != expected_len {
+        return Err(MegaError::Other(format!(
+            "github_sync_outbox {field} length {} does not match {hash_kind:?} expected width {expected_len}",
+            oid.len()
+        )));
+    }
+    if !oid.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(MegaError::Other(format!(
+            "github_sync_outbox {field} contains invalid characters for {hash_kind:?} lowercase hex"
+        )));
+    }
+    ObjectHash::from_hex_for_kind(hash_kind, oid).map_err(|e| {
+        MegaError::Other(format!(
+            "github_sync_outbox {field} failed {hash_kind:?} parse: {e}"
+        ))
+    })?;
+    Ok(())
+}
+
+/// Proof-carrying outbox row validated against a repository [`HashKind`]
+/// (`OX-229`). Only this type is accepted by `OX-11` SQL persistence.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ValidatedOutboxRow {
+    candidate: OutboxRowCandidate,
+    hash_kind: HashKind,
+    payload_bytes: Vec<u8>,
+}
+
+impl ValidatedOutboxRow {
+    pub fn candidate(&self) -> &OutboxRowCandidate {
+        &self.candidate
+    }
+
+    pub fn identity(&self) -> &BindingIdentitySnapshot {
+        &self.candidate.identity
+    }
+
+    pub fn binding_id(&self) -> &str {
+        &self.candidate.identity.binding_id
+    }
+
+    pub fn old_oid(&self) -> &str {
+        &self.candidate.old_oid
+    }
+
+    pub fn new_oid(&self) -> &str {
+        &self.candidate.new_oid
+    }
+
+    pub fn kind(&self) -> OutboxEventKind {
+        self.candidate.kind
+    }
+
+    pub fn hash_kind(&self) -> HashKind {
+        self.hash_kind
+    }
+
+    pub fn payload_bytes(&self) -> &[u8] {
+        &self.payload_bytes
+    }
 }
 
 #[cfg(test)]
@@ -353,5 +481,166 @@ mod tests {
         )
         .expect_err("unknown kind must be rejected");
         assert!(err.to_string().contains("decode github_sync_outbox"));
+    }
+
+    #[test]
+    fn row_hash_kind_and_zero_boundary() {
+        let (cfg, binding) = sample_config("/projects/alpha", "org/alpha", "ssh.github.com:443");
+        let snap = BindingIdentitySnapshot::capture(&cfg, &binding);
+
+        for (kind, width) in [
+            (HashKind::Sha1, 40usize),
+            (HashKind::Sha256, 64usize),
+            (HashKind::Blake3, 64usize),
+        ] {
+            let zero = "0".repeat(width);
+            let oid_a = "a".repeat(width);
+            let oid_b = "b".repeat(width);
+
+            // AC-5: create boundary allows hash-kind-width all-zero old_oid on Upsert.
+            let create = OutboxRowCandidate::new(
+                snap.clone(),
+                zero.clone(),
+                oid_b.clone(),
+                OutboxEventKind::Upsert,
+            )
+            .validate(kind)
+            .expect("create upsert with zero old_oid must validate");
+            assert_eq!(create.old_oid(), zero);
+            assert_eq!(create.new_oid(), oid_b);
+            assert_eq!(create.hash_kind(), kind);
+
+            // AC-6: delete boundary allows hash-kind-width all-zero new_oid on Delete.
+            let delete = OutboxRowCandidate::new(
+                snap.clone(),
+                oid_a.clone(),
+                zero.clone(),
+                OutboxEventKind::Delete,
+            )
+            .validate(kind)
+            .expect("delete with zero new_oid must validate");
+            assert_eq!(delete.old_oid(), oid_a);
+            assert_eq!(delete.new_oid(), zero);
+
+            // Normal Advance validates.
+            let adv = OutboxRowCandidate::new(
+                snap.clone(),
+                oid_a.clone(),
+                oid_b.clone(),
+                OutboxEventKind::Advance,
+            )
+            .validate(kind)
+            .expect("advance with non-zero oids must validate");
+            assert_eq!(adv.kind(), OutboxEventKind::Advance);
+
+            // AC-1 / AC-3 / AC-7: wrong width on old_oid or new_oid (including empty string) rejected.
+            let wrong_width = if width == 40 { 64 } else { 40 };
+            for bad_old in [
+                "".to_string(),
+                "0".repeat(wrong_width),
+                "a".repeat(width - 1),
+            ] {
+                assert!(
+                    OutboxRowCandidate::new(
+                        snap.clone(),
+                        bad_old,
+                        oid_b.clone(),
+                        OutboxEventKind::Upsert,
+                    )
+                    .validate(kind)
+                    .is_err(),
+                    "wrong-width old_oid must not produce ValidatedOutboxRow"
+                );
+            }
+            for bad_new in [
+                "".to_string(),
+                "0".repeat(wrong_width),
+                "b".repeat(width + 1),
+            ] {
+                assert!(
+                    OutboxRowCandidate::new(
+                        snap.clone(),
+                        oid_a.clone(),
+                        bad_new,
+                        OutboxEventKind::Delete,
+                    )
+                    .validate(kind)
+                    .is_err(),
+                    "wrong-width new_oid must not produce ValidatedOutboxRow"
+                );
+            }
+
+            // AC-2 / AC-4 / AC-7: invalid encoding (non-hex / uppercase) rejected on both ends.
+            let bad_hex_non = format!("g{}", "a".repeat(width - 1));
+            let bad_hex_upper = format!("A{}", "a".repeat(width - 1));
+            for bad in [bad_hex_non, bad_hex_upper] {
+                assert!(
+                    OutboxRowCandidate::new(
+                        snap.clone(),
+                        bad.clone(),
+                        oid_b.clone(),
+                        OutboxEventKind::Upsert,
+                    )
+                    .validate(kind)
+                    .is_err()
+                );
+                assert!(
+                    OutboxRowCandidate::new(
+                        snap.clone(),
+                        oid_a.clone(),
+                        bad,
+                        OutboxEventKind::Upsert,
+                    )
+                    .validate(kind)
+                    .is_err()
+                );
+            }
+
+            // Invalid zero boundaries rejected.
+            assert!(
+                OutboxRowCandidate::new(
+                    snap.clone(),
+                    oid_a.clone(),
+                    zero.clone(),
+                    OutboxEventKind::Upsert,
+                )
+                .validate(kind)
+                .is_err(),
+                "upsert new_oid cannot be all-zero"
+            );
+            assert!(
+                OutboxRowCandidate::new(
+                    snap.clone(),
+                    zero.clone(),
+                    oid_b.clone(),
+                    OutboxEventKind::Advance,
+                )
+                .validate(kind)
+                .is_err(),
+                "advance old_oid cannot be all-zero"
+            );
+            assert!(
+                OutboxRowCandidate::new(
+                    snap.clone(),
+                    zero.clone(),
+                    zero.clone(),
+                    OutboxEventKind::Delete,
+                )
+                .validate(kind)
+                .is_err(),
+                "delete old_oid cannot be all-zero"
+            );
+            assert!(
+                OutboxRowCandidate::new(
+                    snap.clone(),
+                    oid_a.clone(),
+                    oid_b.clone(),
+                    OutboxEventKind::Delete,
+                )
+                .validate(kind)
+                .is_err(),
+                "delete new_oid must be all-zero"
+            );
+        }
     }
 }
