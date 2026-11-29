@@ -554,3 +554,7 @@ N>1 squash 对齐两例并增加 I3；其他缺省配置下的 trunk 用例仍�
 ### GitHub sync operator status cursor projection (`OX-109` / `OX-53`)
 
 `GET /api/v1/github-sync/bindings/{id}/status` exposes the closed `GithubSyncCursorStatusDto { last_pushed, in_flight_new_oid, generation }` under `cursor` in both HTTP JSON and OpenAPI (`#/components/schemas/GithubSyncCursorStatusDto`), read from the same persisted `github_sync_cursor` snapshot used by write CAS with zero live SSH probes and zero cursor mutations (`status_ai_cursor_http_shape`, `status_ai_cursor_openapi_shape`).
+
+### Fake Q7 operator auth & stale-tip contract (`OX-82`)
+
+`tests/integration_github_sync.rs::ai_operator_auth_and_stale_tip_contract` introduces `FakeQ7OperatorClient` (Q7 HTTP only, zero direct cursor access) and proves against live `start_http` + fake SSH that: (1) unauthenticated requests return `401`, (2) `cursor_reset`-only scope requesting `force` returns `403`, and (3) stale `expected_remote_tip` / `expected_local_oid` on `cursor-reset` or `force` return `409` without mutating the persisted cursor or sending receive-pack commands. Scope boundary (`OX-108` / `DEFER-OX-03`): local Q7 contract feasibility only; does not implement or claim completion of any real external AI consumer (`PT-16`).
