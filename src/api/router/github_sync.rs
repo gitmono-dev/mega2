@@ -3,15 +3,22 @@
 //! `OX-101`, `OX-15`, `OX-77`, `OX-111`, `OX-154`, `OX-46`, `OX-110`, `OX-135`,
 //! `OX-16`, `OX-45`, `OX-17`, `OX-18`, `OX-117`).
 
-use axum::http::{HeaderMap, header::AUTHORIZATION};
+use axum::{
+    Json,
+    extract::{Path, State},
+    http::{HeaderMap, header::AUTHORIZATION},
+};
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{
+    api::MonoApiServiceState,
     callisto::github_sync_cursor,
     common::errors::{GithubSyncOperatorError, GithubSyncOperatorErrorDto},
     config::{GithubSyncConfig, GithubSyncOperatorAction, GithubSyncOperatorToken},
+    jupiter::storage::github_sync_cursor::GithubSyncCursorStorage,
 };
 
 /// Frozen Q7 state machine values for outbound GitHub sync bindings (`OX-101` AC-1).
@@ -228,6 +235,66 @@ pub fn authorize_operator_request(
         binding_id: binding_id.to_owned(),
         action,
     })
+}
+
+/// Read-only operator status endpoint for one configured `[github_sync]` binding
+/// (`OX-15` AC-1..AC-3).
+///
+/// Reuses `OX-37` token scope guard and `OX-76` error projection, reads only
+/// persisted cursor state (never mutates cursor rows and never initiates SSH /
+/// receive-pack), and returns the allowlisted `OX-101` DTO.
+#[utoipa::path(
+    get,
+    path = "/github-sync/bindings/{id}/status",
+    params(
+        ("id" = String, Path, description = "Configured github_sync binding ID")
+    ),
+    responses(
+        (status = 200, description = "Binding status", body = GithubSyncStatusCoreDto),
+        (status = 401, description = "Missing or unknown operator token", body = GithubSyncOperatorErrorDto),
+        (status = 403, description = "Operator token lacks binding or action scope", body = GithubSyncOperatorErrorDto),
+        (status = 404, description = "Unknown binding ID", body = GithubSyncOperatorErrorDto),
+    ),
+    tag = crate::api::api_doc::GITHUB_SYNC_TAG
+)]
+pub async fn get_binding_status(
+    State(state): State<MonoApiServiceState>,
+    Path(binding_id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<GithubSyncStatusCoreDto>, GithubSyncOperatorError> {
+    let config = state.storage.config();
+    let _actor = authorize_operator_request(
+        &config.github_sync,
+        &headers,
+        &binding_id,
+        GithubSyncOperatorAction::Status,
+    )?;
+
+    if !config
+        .github_sync
+        .bindings
+        .iter()
+        .any(|b| b.id == binding_id)
+    {
+        return Err(GithubSyncOperatorError::UnknownBinding);
+    }
+
+    let cursor_storage = GithubSyncCursorStorage::new(state.storage.mono_storage().base.clone());
+    let cursor = cursor_storage
+        .get_cursor(&binding_id)
+        .await
+        .map_err(|_| GithubSyncOperatorError::Internal)?;
+
+    Ok(Json(project_binding_status_core(
+        &binding_id,
+        config.github_sync.enabled,
+        cursor.as_ref(),
+    )))
+}
+
+/// Mount `[github_sync]` operator HTTP routes under `/api/v1` (`OX-15`).
+pub fn routers() -> OpenApiRouter<MonoApiServiceState> {
+    OpenApiRouter::new().routes(routes!(get_binding_status))
 }
 
 #[cfg(test)]
@@ -668,5 +735,337 @@ mod tests {
         let mut schema_keys: Vec<&str> = props.keys().map(String::as_str).collect();
         schema_keys.sort_unstable();
         assert_eq!(schema_keys, vec!["binding_id", "reason", "state"]);
+    }
+
+    async fn build_test_api_state(
+        dir: &std::path::Path,
+        sync_cfg: GithubSyncConfig,
+    ) -> crate::api::MonoApiServiceState {
+        use std::sync::Arc;
+
+        use crate::{
+            api::{MonoApiServiceState, oauth::api_store::BrowserSessionStore},
+            ceres::api_service::cache::GitObjectCache,
+            config::testing::isolated_config,
+            contract::policy::entitystore::SharedEntityStore,
+            jupiter::tests::test_storage_with_config,
+        };
+
+        let mut cfg = isolated_config(dir.join("cfg"));
+        cfg.github_sync = sync_cfg;
+        let storage = test_storage_with_config(dir, cfg).await;
+        let redis_url = std::env::var("MEGA_REDIS__URL")
+            .unwrap_or_else(|_| "redis://127.0.0.1:16379".to_owned());
+        let redis_conn = ::redis::aio::ConnectionManager::new_lazy_with_config(
+            ::redis::Client::open(redis_url).expect("redis client"),
+            ::redis::aio::ConnectionManagerConfig::new(),
+        )
+        .expect("redis conn");
+        let git_object_cache = Arc::new(GitObjectCache {
+            connection: redis_conn,
+            prefix: String::new(),
+        });
+        MonoApiServiceState {
+            storage,
+            session_store: BrowserSessionStore::Anonymous,
+            git_object_cache,
+            listen_addr: "http://127.0.0.1:0".to_owned(),
+            entity_store: Arc::new(SharedEntityStore::new()),
+        }
+    }
+
+    /// `OX-15` VER-1:
+    /// - AC-1: `GET /api/v1/github-sync/bindings/{id}/status` enforces `OX-37` scope
+    ///   and returns `OX-101` `GithubSyncStatusCoreDto` for valid operator tokens.
+    /// - AC-2: missing/unknown tokens -> 401; insufficient binding/action scope -> 403
+    ///   via `OX-76` `{ code, message }` JSON.
+    #[tokio::test]
+    async fn status_route_auth_and_dto() {
+        use axum::{body::Body, http::Request};
+        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+        use tower::ServiceExt;
+
+        use super::routers;
+        use crate::jupiter::storage::base_storage::StorageConnector;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let sync_cfg = GithubSyncConfig {
+            enabled: true,
+            bindings: vec![
+                GithubSyncBinding {
+                    id: "core".to_owned(),
+                    path: "/project/core".to_owned(),
+                    remote: "acme/core".to_owned(),
+                },
+                GithubSyncBinding {
+                    id: "web".to_owned(),
+                    path: "/project/web".to_owned(),
+                    remote: "acme/web".to_owned(),
+                },
+            ],
+            operator_tokens: vec![
+                GithubSyncOperatorToken {
+                    name: "ops-status-core".to_owned(),
+                    token: "ox15-secret-status-core".to_owned(),
+                    bindings: vec!["core".to_owned()],
+                    actions: vec!["status".to_owned()],
+                },
+                GithubSyncOperatorToken {
+                    name: "ops-abort-only".to_owned(),
+                    token: "ox15-secret-abort-only".to_owned(),
+                    bindings: vec!["*".to_owned()],
+                    actions: vec!["abort".to_owned()],
+                },
+            ],
+            ..GithubSyncConfig::default()
+        };
+
+        let state = build_test_api_state(dir.path(), sync_cfg.clone()).await;
+        let app = utoipa_axum::router::OpenApiRouter::new()
+            .nest("/api/v1", routers())
+            .with_state(state.clone())
+            .split_for_parts()
+            .0;
+
+        // AC-2: missing token -> 401.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/github-sync/bindings/core/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["code"], "unauthenticated");
+
+        // AC-2: unknown token -> 401.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/github-sync/bindings/core/status")
+                    .header(AUTHORIZATION, "Bearer ox15-unknown-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // AC-2: wrong binding scope -> 403.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/github-sync/bindings/web/status")
+                    .header(AUTHORIZATION, "Bearer ox15-secret-status-core")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["code"], "forbidden");
+
+        // AC-2: wrong action scope (`abort` only, no `status`) -> 403.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/github-sync/bindings/core/status")
+                    .header(AUTHORIZATION, "Bearer ox15-secret-abort-only")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+        // AC-1: valid status token -> 200 idle DTO when no cursor row exists yet.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/github-sync/bindings/core/status")
+                    .header(AUTHORIZATION, "Bearer ox15-secret-status-core")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["binding_id"], "core");
+        assert_eq!(body["state"], "idle");
+        assert!(body["reason"].is_null());
+
+        // Seed parked cursor row -> 200 parked DTO with safe reason.
+        state
+            .storage
+            .mono_storage()
+            .get_connection()
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "INSERT INTO github_sync_cursor (binding_id, path, remote, generation, state, park_reason) \
+                 VALUES ('core', '/project/core', 'acme/core', 3, 'parked', 'operator_abort')",
+                [],
+            ))
+            .await
+            .unwrap();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/github-sync/bindings/core/status")
+                    .header(AUTHORIZATION, "Bearer ox15-secret-status-core")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["binding_id"], "core");
+        assert_eq!(body["state"], "parked");
+        assert_eq!(body["reason"], "operator_abort");
+    }
+
+    /// `OX-15` VER-2 (AC-3): GET status NEVER modifies persisted cursor rows and
+    /// NEVER opens an SSH connection or initiates receive-pack.
+    #[tokio::test]
+    async fn status_route_read_only() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use axum::{body::Body, http::Request};
+        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+        use tower::ServiceExt;
+
+        use super::routers;
+        use crate::jupiter::storage::{
+            base_storage::StorageConnector, github_sync_cursor::GithubSyncCursorStorage,
+        };
+
+        // Bind a sentinel loopback TCP listener to prove GET never dials SSH.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind sentinel");
+        let ssh_addr = listener.local_addr().expect("addr");
+        let ssh_dials = Arc::new(AtomicUsize::new(0));
+        let dials_srv = Arc::clone(&ssh_dials);
+        let accept_task = tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                dials_srv.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let sync_cfg = GithubSyncConfig {
+            enabled: true,
+            ssh_host: ssh_addr.to_string(),
+            ssh_user: "git".to_owned(),
+            bindings: vec![GithubSyncBinding {
+                id: "core".to_owned(),
+                path: "/project/core".to_owned(),
+                remote: "acme/core".to_owned(),
+            }],
+            operator_tokens: vec![GithubSyncOperatorToken {
+                name: "ops-ro".to_owned(),
+                token: "ox15-secret-ro".to_owned(),
+                bindings: vec!["core".to_owned()],
+                actions: vec!["status".to_owned()],
+            }],
+            ..GithubSyncConfig::default()
+        };
+
+        let state = build_test_api_state(dir.path(), sync_cfg).await;
+        let mono = state.storage.mono_storage();
+        let conn = mono.base.get_connection();
+        let last_pushed = "a".repeat(40);
+        let in_flight = "b".repeat(40);
+        conn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO github_sync_cursor \
+                 (binding_id, path, remote, last_pushed, generation, state, in_flight_new_oid, in_flight_remote_old) \
+             VALUES ('core', '/project/core', 'acme/core', $1, 7, 'idle', $2, $1)",
+            [last_pushed.clone().into(), in_flight.clone().into()],
+        ))
+        .await
+        .unwrap();
+
+        let cursor_storage =
+            GithubSyncCursorStorage::new(state.storage.mono_storage().base.clone());
+        let before = cursor_storage
+            .get_cursor("core")
+            .await
+            .unwrap()
+            .expect("cursor before");
+
+        let app = utoipa_axum::router::OpenApiRouter::new()
+            .nest("/api/v1", routers())
+            .with_state(state)
+            .split_for_parts()
+            .0;
+
+        for _ in 0..3 {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/v1/github-sync/bindings/core/status")
+                        .header(AUTHORIZATION, "Bearer ox15-secret-ro")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body: serde_json::Value = serde_json::from_slice(
+                &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            assert_eq!(body["state"], "in_flight");
+        }
+
+        let after = cursor_storage
+            .get_cursor("core")
+            .await
+            .unwrap()
+            .expect("cursor after");
+        assert_eq!(before, after, "GET status must not mutate cursor row");
+        assert_eq!(
+            ssh_dials.load(Ordering::SeqCst),
+            0,
+            "GET status must never dial SSH or initiate receive-pack"
+        );
+        accept_task.abort();
     }
 }

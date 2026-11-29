@@ -374,3 +374,7 @@ mega2 --config maintenance.toml traces prepare-legacy-capture --action revoke-dm
 ```
 
 使用 `freeze` 实际输出的 journal UUID；不能自行编造 journal 或直接写 journal 表。`preflight` 非零退出时先核 owner 范围。角色准备和撤权必须在激活 fence 前完成；随后按现有 `purge-legacy-capture --action fence|inventory|delete|drop` 流程使用同一 journal。准备入口不删除对象或表，任何失败都不算完成准备。部署控制面禁止旧 writer 恢复、旧镜像重启后的 DB/对象写拒绝、12 表缺失及新 traces 读写仍需分别留存实际收据。现有外围脚本仅发起凭据探针，不能独自证明旧镜像已被执行。
+
+### GitHub 出站同步 Operator API
+
+storage-only HTTP 服务在 `/api/v1/github-sync/bindings/{id}/status` 提供只读状态查询（`OX-15`）。请求必须携带 `[[github_sync.operator_tokens]]` 中配置的 operator token（支持 `Authorization: Bearer <token>` 或 `Authorization: Basic <base64(user:token)>`），且范围同时覆盖目标 binding ID（或 `"*"`）与 `status` 动作；不接受 `git.push_tokens`、浏览器会话或 `push_auth = "none"`。该 GET 接口只读持久状态，绝不修改游标，也不发起 SSH 连接。

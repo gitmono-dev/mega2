@@ -374,3 +374,7 @@ mega2 --config maintenance.toml traces prepare-legacy-capture --action revoke-dm
 ```
 
 Use the journal UUID actually returned by `freeze`; do not invent it or insert journal rows manually. Resolve owner coverage before proceeding if `preflight` fails. Prepare ownership and revoke DML before activating the fence, then use the existing `purge-legacy-capture --action fence|inventory|delete|drop` workflow with the same journal. Preparation deletes neither objects nor tables, and failures never count as completed preparation. Retain separate actual receipts for preventing old writers from restarting, denied DB/object writes after restarting the old image, absence of all 12 tables, and continued traces reads and writes. The existing perimeter script only probes credentials; by itself it does not prove that the old image ran.
+
+### GitHub Outbound Sync Operator API
+
+Storage-only HTTP servers mount read-only status inspection under `/api/v1/github-sync/bindings/{id}/status` (`OX-15`). Requests must authenticate with an operator token configured in `[[github_sync.operator_tokens]]` (via `Authorization: Bearer <token>` or `Authorization: Basic <base64(user:token)>`) with scope covering both the target binding ID (or `"*"`) and the `status` action. `git.push_tokens`, browser sessions, and `push_auth = "none"` are never accepted. The GET endpoint reads persisted state only and never mutates the cursor or connects over SSH.

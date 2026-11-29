@@ -1051,6 +1051,7 @@ fn resolve_session_store_and_origins(
 pub(crate) fn storage_only_api_v1(config: &Config) -> OpenApiRouter<MonoApiServiceState> {
     let router = api_router::storage_only_routers_with_views(false, mount_views(config));
     let router = api_router::merge_oci_user_tokens(router, mount_oci_user_tokens(config));
+    let router = router.merge(crate::api::router::github_sync::routers());
     with_traces(router, config)
 }
 
