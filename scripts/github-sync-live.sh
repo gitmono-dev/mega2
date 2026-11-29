@@ -114,6 +114,98 @@ build_run_repo_identity() {
     EXPECTED_REPO_NAME="mega2-gs-live-${RUN_UUID}"
 }
 
+require_loopback_api_base_while_dispatch_disabled() {
+    local api_base="${MEGA_TEST_GITHUB_API_BASE:-https://api.github.com}"
+    if [[ "$LIVE_DISPATCH_ENABLED" != "1" ]]; then
+        if ! printf '%s' "$api_base" | python3 -c 'import sys, urllib.parse
+u = urllib.parse.urlparse(sys.stdin.read().strip())
+ok = u.scheme == "http" and u.hostname in ("127.0.0.1", "localhost", "::1")
+sys.exit(0 if ok else 1)'; then
+            emit_guard "dispatch" "live_dispatch_disabled_until_ox238" "non-loopback api base blocked before OX-238"
+            return 3
+        fi
+    fi
+}
+
+# OX-148 AC-1..AC-2: Read-only GET /user probe using the exact same test PAT
+# for `personal` mode before any repo POST. Reads PAT strictly from env (never
+# argv) and never prints PAT or raw response body on error.
+PROBED_PAT_LOGIN=""
+probe_personal_identity() {
+    local kind="$1"
+    PROBED_PAT_LOGIN=""
+    if [[ "$kind" != "personal" ]]; then
+        return 0
+    fi
+    require_loopback_api_base_while_dispatch_disabled
+    local api_base="${MEGA_TEST_GITHUB_API_BASE:-https://api.github.com}"
+    local result
+    if ! result="$(
+        MEGA_PROBE_API_BASE="$api_base" python3 - <<'PY'
+import json, os, re, sys, urllib.error, urllib.request
+
+base = os.environ["MEGA_PROBE_API_BASE"].rstrip("/")
+token = os.environ.get("MEGA_TEST_GITHUB_TOKEN", "")
+req = urllib.request.Request(
+    f"{base}/user",
+    method="GET",
+    headers={
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "mega2-github-sync-live",
+        "X-GitHub-Api-Version": "2022-11-28",
+    },
+)
+try:
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        status = getattr(resp, "status", resp.getcode())
+        body = resp.read()
+except urllib.error.HTTPError as exc:
+    print(f"ERR:non_200:http_status_{exc.code}")
+    sys.exit(4)
+except Exception:
+    print("ERR:transport_error:get_user_failed")
+    sys.exit(4)
+
+if status != 200:
+    print(f"ERR:non_200:http_status_{status}")
+    sys.exit(4)
+
+try:
+    payload = json.loads(body.decode("utf-8"))
+except Exception:
+    print("ERR:invalid_json:get_user_body_not_json")
+    sys.exit(4)
+
+if not isinstance(payload, dict):
+    print("ERR:invalid_json:get_user_body_not_object")
+    sys.exit(4)
+
+login = payload.get("login")
+if not isinstance(login, str) or not re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?", login, re.ASCII):
+    print("ERR:missing_or_invalid_login:get_user_login_invalid")
+    sys.exit(4)
+
+print(f"OK:{login}")
+PY
+    )"; then
+        local reason="transport_error"
+        local detail="get_user_failed"
+        if [[ "$result" == ERR:* ]]; then
+            local rest="${result#ERR:}"
+            reason="${rest%%:*}"
+            detail="${rest#*:}"
+        fi
+        emit_guard "personal_probe" "$reason" "$detail"
+        return 4
+    fi
+    if [[ "$result" != OK:* ]]; then
+        emit_guard "personal_probe" "invalid_probe_result" "unexpected probe output"
+        return 4
+    fi
+    PROBED_PAT_LOGIN="${result#OK:}"
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -126,7 +218,7 @@ main() {
     local mode="--live"
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity)
+            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity)
                 mode="$1"
                 shift
                 ;;
@@ -172,6 +264,12 @@ main() {
     if [[ "$mode" == "--preflight-repo-identity" ]]; then
         python3 -c 'import json, sys; print(json.dumps({"run_uuid": sys.argv[1], "namespace_kind": sys.argv[2], "create_method": sys.argv[3], "create_path": sys.argv[4], "expected_owner": sys.argv[5], "expected_repo_name": sys.argv[6]}))' \
             "$RUN_UUID" "$VALIDATED_NAMESPACE_KIND" "$VALIDATED_CREATE_METHOD" "$VALIDATED_CREATE_PATH" "$EXPECTED_OWNER" "$EXPECTED_REPO_NAME"
+        exit 0
+    fi
+
+    if [[ "$mode" == "--probe-personal-identity" ]]; then
+        probe_personal_identity "$VALIDATED_NAMESPACE_KIND"
+        printf 'probed_login=%s\n' "$PROBED_PAT_LOGIN"
         exit 0
     fi
 

@@ -12589,3 +12589,151 @@ async fn live_unique_repo_name_and_identity_input() {
     rest_task.abort();
     ssh_task.abort();
 }
+
+/// `OX-148` VER-1 (AC-1..AC-2):
+/// - In `personal` mode, `GET /user` is issued using the exact test PAT in
+///   `Authorization: Bearer <PAT>` and returns the validated `login` for `OX-146`.
+/// - Non-200 status (401/500), missing `login`, invalid `login`, and malformed
+///   JSON all exit non-zero at `guard_stage=personal_probe` with ZERO repo
+///   `POST` requests and zero PAT leakage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_personal_identity_probe_before_create() {
+    use axum::{
+        Router,
+        extract::State,
+        http::{HeaderMap, StatusCode},
+        routing::{get, post},
+    };
+
+    #[derive(Clone)]
+    struct MockGhState {
+        status: Arc<Mutex<StatusCode>>,
+        body: Arc<Mutex<String>>,
+        auth_headers: Arc<Mutex<Vec<String>>>,
+        post_count: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    async fn handle_get_user(
+        State(st): State<MockGhState>,
+        headers: HeaderMap,
+    ) -> (StatusCode, String) {
+        if let Some(auth) = headers
+            .get(axum::http::header::AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+        {
+            st.auth_headers.lock().unwrap().push(auth.to_owned());
+        }
+        (*st.status.lock().unwrap(), st.body.lock().unwrap().clone())
+    }
+
+    async fn handle_any_post(State(st): State<MockGhState>) -> StatusCode {
+        st.post_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        StatusCode::CREATED
+    }
+
+    let state = MockGhState {
+        status: Arc::new(Mutex::new(StatusCode::OK)),
+        body: Arc::new(Mutex::new(r#"{"login":"Alice-Dev"}"#.to_owned())),
+        auth_headers: Arc::new(Mutex::new(Vec::new())),
+        post_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    };
+    let app = Router::new()
+        .route("/user", get(handle_get_user))
+        .route("/user/repos", post(handle_any_post))
+        .route("/orgs/{org}/repos", post(handle_any_post))
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock gh");
+    let addr = listener.local_addr().unwrap();
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let sentinel_pat = "ghp_ox148_probe_secret_token";
+
+    // AC-1: Valid 200 JSON returns validated login and sends exact Bearer PAT.
+    let out_ok = std::process::Command::new(&script)
+        .arg("--probe-personal-identity")
+        .env("MEGA_TEST_GITHUB_LIVE", "1")
+        .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+        .env("MEGA_TEST_GITHUB_NAMESPACE", "alice-dev")
+        .env("MEGA_TEST_GITHUB_NAMESPACE_KIND", "personal")
+        .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{addr}"))
+        .output()
+        .expect("run probe ok");
+    assert!(
+        out_ok.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out_ok.stdout).trim(),
+        "probed_login=Alice-Dev"
+    );
+    assert!(
+        !String::from_utf8_lossy(&out_ok.stdout).contains(sentinel_pat)
+            && !String::from_utf8_lossy(&out_ok.stderr).contains(sentinel_pat)
+    );
+    assert_eq!(
+        state.auth_headers.lock().unwrap().as_slice(),
+        &[format!("Bearer {sentinel_pat}")]
+    );
+
+    // AC-2: Non-200, missing login, invalid login, and invalid JSON fail closed with zero POSTs.
+    let failure_cases = [
+        (
+            StatusCode::UNAUTHORIZED,
+            r#"{"message":"Bad credentials"}"#,
+            "non_200",
+        ),
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            r#"{"message":"upstream down"}"#,
+            "non_200",
+        ),
+        (StatusCode::OK, r#"{"id":123}"#, "missing_or_invalid_login"),
+        (
+            StatusCode::OK,
+            r#"{"login":"bad/slash"}"#,
+            "missing_or_invalid_login",
+        ),
+        (StatusCode::OK, "not-valid-json{{{", "invalid_json"),
+    ];
+    for (status, body, expected_reason) in failure_cases {
+        *state.status.lock().unwrap() = status;
+        *state.body.lock().unwrap() = body.to_owned();
+        let out = std::process::Command::new(&script)
+            .arg("--probe-personal-identity")
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+            .env("MEGA_TEST_GITHUB_NAMESPACE", "alice-dev")
+            .env("MEGA_TEST_GITHUB_NAMESPACE_KIND", "personal")
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{addr}"))
+            .output()
+            .expect("run probe failure case");
+        assert!(!out.status.success(), "case {expected_reason} must fail");
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains("guard_stage=personal_probe")
+                && combined.contains(&format!("guard_reason={expected_reason}")),
+            "unexpected output for {expected_reason}: {combined}"
+        );
+        assert!(!combined.contains(sentinel_pat));
+    }
+
+    assert_eq!(
+        state.post_count.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "AC-2: probe must issue zero repo POST requests"
+    );
+
+    srv_task.abort();
+}
