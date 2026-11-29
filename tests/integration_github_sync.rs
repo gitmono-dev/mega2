@@ -15953,3 +15953,155 @@ async fn live_key_post_write_ahead_crash() {
 
     srv.abort();
 }
+
+/// `OX-169` VER-1 (AC-1..AC-5):
+/// - Pure offline deploy-key HTTP 201 candidate validator accepts ONLY a
+///   response from an `OX-160` permitted key POST with HTTP 201, positive
+///   integer `id`, and matching `run_uuid`/`repo_id`, emitting `Key201Candidate`.
+/// - Rejects non-positive/bool/string IDs, cross-run/cross-repo responses,
+///   GET-reported IDs, and non-201 HTTP statuses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_key_201_candidate_validation() {
+    use std::io::Write;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+
+    let run_val = |input: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg("--validate-key-201-candidate")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn key 201 candidate validator");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait validator");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let uuid = "16900001-1111-4222-8333-444444444444";
+    let permit = serde_json::json!({
+        "kind": "KeyPostWriteAheadPermit",
+        "cas_won": true,
+        "key_post_permitted": true,
+        "permit_id": "16999999-aaaa-4bbb-8ccc-dddddddddddd",
+        "run_uuid": uuid,
+        "repo_id": 169001,
+    });
+
+    // AC-1..AC-5: Valid permitted POST HTTP 201 with positive int id seals Key201Candidate.
+    let (ok, stdout, stderr) = run_val(serde_json::json!({
+        "permit": permit,
+        "response_source": "permitted_key_post",
+        "response_run_uuid": uuid,
+        "response_repo_id": 169001,
+        "http_status": 201,
+        "payload": { "id": 777169, "read_only": false },
+    }));
+    assert!(ok, "stderr={stderr}");
+    let cand: serde_json::Value = serde_json::from_str(&stdout).expect("candidate json");
+    assert_eq!(cand["kind"], "Key201Candidate");
+    assert_eq!(cand["source"], "permitted_key_post_201");
+    assert_eq!(cand["run_uuid"], uuid);
+    assert_eq!(cand["repo_id"], 169001);
+    assert_eq!(cand["key_id"], 777169);
+
+    // Negative cases: 0/negative/bool IDs, cross-run/cross-repo, GET source, non-201 status.
+    for (expected_reason, input) in [
+        (
+            "invalid_key_id",
+            serde_json::json!({
+                "permit": permit,
+                "response_source": "permitted_key_post",
+                "response_run_uuid": uuid,
+                "response_repo_id": 169001,
+                "http_status": 201,
+                "payload": { "id": 0 },
+            }),
+        ),
+        (
+            "invalid_key_id",
+            serde_json::json!({
+                "permit": permit,
+                "response_source": "permitted_key_post",
+                "response_run_uuid": uuid,
+                "response_repo_id": 169001,
+                "http_status": 201,
+                "payload": { "id": -5 },
+            }),
+        ),
+        (
+            "invalid_key_id",
+            serde_json::json!({
+                "permit": permit,
+                "response_source": "permitted_key_post",
+                "response_run_uuid": uuid,
+                "response_repo_id": 169001,
+                "http_status": 201,
+                "payload": { "id": true },
+            }),
+        ),
+        (
+            "cross_run_response_rejected",
+            serde_json::json!({
+                "permit": permit,
+                "response_source": "permitted_key_post",
+                "response_run_uuid": "99999999-1111-4222-8333-444444444444",
+                "response_repo_id": 169001,
+                "http_status": 201,
+                "payload": { "id": 777169 },
+            }),
+        ),
+        (
+            "cross_repo_response_rejected",
+            serde_json::json!({
+                "permit": permit,
+                "response_source": "permitted_key_post",
+                "response_run_uuid": uuid,
+                "response_repo_id": 999999,
+                "http_status": 201,
+                "payload": { "id": 777169 },
+            }),
+        ),
+        (
+            "non_permitted_post_source",
+            serde_json::json!({
+                "permit": permit,
+                "response_source": "get_deploy_keys",
+                "response_run_uuid": uuid,
+                "response_repo_id": 169001,
+                "http_status": 201,
+                "payload": { "id": 777169 },
+            }),
+        ),
+        (
+            "non_201_key_status",
+            serde_json::json!({
+                "permit": permit,
+                "response_source": "permitted_key_post",
+                "response_run_uuid": uuid,
+                "response_repo_id": 169001,
+                "http_status": 200,
+                "payload": { "id": 777169 },
+            }),
+        ),
+    ] {
+        let (ok, stdout, stderr) = run_val(input);
+        assert!(!ok, "case {expected_reason} must fail");
+        assert_eq!(stdout.trim(), "null");
+        assert!(
+            stderr.contains(&format!("guard_reason={expected_reason}")),
+            "expected {expected_reason} in stderr: {stderr}"
+        );
+    }
+}

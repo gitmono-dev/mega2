@@ -1982,6 +1982,83 @@ print(json.dumps({
 '
 }
 
+# OX-169 AC-1..AC-5: Pure offline deploy-key HTTP 201 candidate validator.
+# Accepts ONLY a response from an OX-160 permitted key POST with integer HTTP
+# 201, positive integer key ID, and matching run_uuid + repo_id, emitting
+# `Key201Candidate`. Rejects GET-reported IDs, non-201 statuses, non-positive /
+# bool IDs, and cross-run/cross-repo responses. Does not mutate manifest.
+validate_key_201_candidate_from_stdin() {
+    python3 -c '
+import json, sys
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=key_201_candidate guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+# AC-1: Must originate strictly from an OX-160 permitted key POST.
+permit = env.get("permit")
+if (
+    not isinstance(permit, dict)
+    or permit.get("kind") != "KeyPostWriteAheadPermit"
+    or permit.get("cas_won") is not True
+    or permit.get("key_post_permitted") is not True
+):
+    fail("missing_ox160_permit")
+
+p_permit_id = permit.get("permit_id")
+p_uuid = permit.get("run_uuid")
+p_repo_id = permit.get("repo_id")
+if (
+    not isinstance(p_permit_id, str) or not p_permit_id
+    or not isinstance(p_uuid, str) or not p_uuid
+    or type(p_repo_id) is not int or p_repo_id <= 0
+):
+    fail("incomplete_ox160_permit")
+
+if env.get("response_source") != "permitted_key_post":
+    fail("non_permitted_post_source")
+
+# AC-4: Response must bind strictly to the same run_uuid and repo_id.
+if env.get("response_run_uuid") != p_uuid:
+    fail("cross_run_response_rejected")
+if type(env.get("response_repo_id")) is not int or env.get("response_repo_id") != p_repo_id:
+    fail("cross_repo_response_rejected")
+
+# AC-2: Strictly HTTP 201 only.
+status = env.get("http_status")
+if type(status) is not int or status != 201:
+    fail("non_201_key_status")
+
+payload = env.get("payload")
+if not isinstance(payload, dict):
+    fail("invalid_key_payload")
+
+# AC-3: Positive integer key ID (reject bool/0/negative/string/missing).
+key_id = payload.get("id")
+if type(key_id) is not int or key_id <= 0:
+    fail("invalid_key_id")
+
+# AC-5: Seal typed Key201Candidate.
+print(json.dumps({
+    "kind": "Key201Candidate",
+    "source": "permitted_key_post_201",
+    "permit_id": p_permit_id,
+    "run_uuid": p_uuid,
+    "repo_id": p_repo_id,
+    "key_id": key_id,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -1995,7 +2072,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit)
+            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate)
                 mode="$1"
                 shift
                 ;;
@@ -2077,6 +2154,10 @@ main() {
     fi
     if [[ "$mode" == "--acquire-key-post-write-ahead-permit" ]]; then
         acquire_key_post_write_ahead_permit_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--validate-key-201-candidate" ]]; then
+        validate_key_201_candidate_from_stdin
         exit 0
     fi
 
