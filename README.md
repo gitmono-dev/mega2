@@ -93,7 +93,7 @@ docker compose -f macos-orbstack-mega2-compose.yml down -v   # or linux-mega2-co
 For a large change, follow this process:
 
 1. **Open an issue.** Describe the problem, motivation, scope, and non-goals. Get agreement on the direction before implementation.
-2. **Then write a plan.** Copy the structure from the [English Plan Template](docs/plan/plan-template.en.md) into `docs/plan/plan-YYYYMMDD.md`. Do not delete mandatory sections; write `N/A` and the reason when a section does not apply.
+2. **Then write a plan.** Copy the structure from the [English Plan Template](docs/plan/plan-template.en.md) into `docs/plan/plan-YYYYMMDD.md`, or `docs/plan/plan-YYYYMMDD-<word>[-<word>]{0,4}.md` when that day already has a plan. Each `<word>` is lowercase `[a-z]+`, 1 to 5 words. Do not delete mandatory sections; write `N/A` and the reason when a section does not apply.
 3. **Implement only after the plan is reviewed.** Split work into task cards, add tests and docs, and pass the submit gates before merge.
 
 A plan is not an implementation. When drafting one, verify assumptions against the current source, tests, config, and docs. Agreements in an issue do not replace the task card's verification commands.
