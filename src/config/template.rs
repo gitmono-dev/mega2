@@ -127,6 +127,11 @@ ssh_receive_pack = false
 # id = "core"
 # path = "/project/core"
 # remote = "example/core"
+# [[github_sync.operator_tokens]]
+# name = "ops-readonly"
+# token = "${{file:/run/secrets/github_sync_ops_token}}"
+# bindings = ["core"]   # or ["*"] for all configured bindings; never implies actions
+# actions = ["status"]  # subset of: status, abort, cursor_reset, force; empty denies all
 
 "#
     )

@@ -973,8 +973,11 @@ shape onto a **new** token family, not `git.push_tokens`.
 ### AC-1 — identity source
 
 **Scheme.** Operator identity is a named token from
-`[[github_sync.operator_tokens]]` (DEP-01 config; not added in this
-crate). Presentation is the same Basic-password / Bearer header as
+`[[github_sync.operator_tokens]]` (`OX-03`, `src/config/model.rs`:
+`GithubSyncOperatorToken` with redacted `Debug` and closed
+`GithubSyncOperatorAction`; empty `operator_tokens` or `actions = []` denies all
+operations without blocking startup, and `bindings = ["*"]` never implies any
+action). Presentation is the same Basic-password / Bearer header as
 `authorize_trunk_api_write` (`api_write_auth.rs:58`–`:71`). The
 requester name is `token.name`.
 

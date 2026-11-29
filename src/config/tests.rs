@@ -541,6 +541,7 @@ remote = "git@github.com:example/core.git"
                 path: "/project/core".into(),
                 remote: "git@github.com:example/core.git".into(),
             }],
+            operator_tokens: Vec::new(),
             advertise_timeout_seconds: crate::config::DEFAULT_GITHUB_SYNC_ADVERTISE_TIMEOUT_SECONDS,
             send_timeout_seconds: crate::config::DEFAULT_GITHUB_SYNC_SEND_TIMEOUT_SECONDS,
             report_timeout_seconds: crate::config::DEFAULT_GITHUB_SYNC_REPORT_TIMEOUT_SECONDS,
@@ -683,6 +684,7 @@ fn github_sync_rejects_unknown_key() {
             "ssh_host_key",
             "ssh_key_ref",
             "bindings",
+            "operator_tokens",
             "advertise_timeout_seconds",
             "send_timeout_seconds",
             "report_timeout_seconds",
@@ -693,6 +695,10 @@ fn github_sync_rejects_unknown_key() {
     assert_eq!(
         validate::known_fields("github_sync.bindings").expect("binding schema"),
         ["id", "path", "remote"]
+    );
+    assert_eq!(
+        validate::known_fields("github_sync.operator_tokens").expect("operator token schema"),
+        ["name", "token", "bindings", "actions"]
     );
 
     let value = toml::from_str::<toml::Value>(
@@ -1051,5 +1057,102 @@ fn server_identity_stability_credential_rotation_keeps_server_id() {
     assert_eq!(
         super::loader::reinitialized_server_id(&handle.snapshot().expect("snapshot")),
         Some(STABLE_SERVER_ID)
+    );
+}
+
+#[test]
+fn operator_tokens_syntax_and_scope_defaults() {
+    use crate::config::{Config, GithubSyncOperatorAction};
+    let dir = tempfile::tempdir().expect("temp dir");
+    let base = super::template::config_init_template(dir.path());
+    let toml_body = format!(
+        r#"{base}
+
+[github_sync]
+enabled = true
+ssh_host = "github.com"
+ssh_user = "git"
+ssh_host_key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+ssh_key_ref = "vault://secret/config/default/github_sync/ssh_key#value"
+
+[[github_sync.bindings]]
+id = "core"
+path = "/project/core"
+remote = "acme/core"
+
+[[github_sync.operator_tokens]]
+name = "wildcard-no-actions"
+token = "op-secret-wildcard-only"
+bindings = ["*"]
+
+[[github_sync.operator_tokens]]
+name = "explicit-empty-actions"
+token = "op-secret-empty-actions"
+bindings = ["core"]
+actions = []
+
+[[github_sync.operator_tokens]]
+name = "scoped-ops"
+token = "op-secret-scoped"
+bindings = ["core"]
+actions = ["status", "abort"]
+"#
+    );
+    let _lock = super::testing::env_lock();
+    let cfg = Config::load_str(&toml_body).expect("parse config");
+    cfg.validate().expect("valid config with operator_tokens");
+
+    assert_eq!(cfg.github_sync.operator_tokens.len(), 3);
+
+    // AC-1: `bindings = ["*"]` covers all bindings, NEVER implies any action.
+    let wildcard = &cfg.github_sync.operator_tokens[0];
+    assert_eq!(wildcard.name, "wildcard-no-actions");
+    assert_eq!(wildcard.token, "op-secret-wildcard-only");
+    assert!(wildcard.allows_binding("core"));
+    assert!(wildcard.allows_binding("any-binding"));
+    assert!(wildcard.actions.is_empty());
+    for action in GithubSyncOperatorAction::ALL {
+        assert!(
+            !wildcard.allows_action(action),
+            "bindings=[\"*\"] must not imply action {action:?}"
+        );
+        assert!(
+            !wildcard.authorizes("core", action),
+            "bindings=[\"*\"] with omitted actions must deny {action:?}"
+        );
+    }
+    // Redacted Debug never reveals secret.
+    let debug_str = format!("{wildcard:?}");
+    assert!(!debug_str.contains("op-secret-wildcard-only"));
+    assert!(debug_str.contains("[REDACTED]"));
+
+    // AC-2: explicit `actions = []` denies every action.
+    let empty_actions = &cfg.github_sync.operator_tokens[1];
+    assert_eq!(empty_actions.name, "explicit-empty-actions");
+    assert!(empty_actions.allows_binding("core"));
+    for action in GithubSyncOperatorAction::ALL {
+        assert!(!empty_actions.authorizes("core", action));
+    }
+
+    // AC-1: explicit binding + action list authorizes only the intersection.
+    let scoped = &cfg.github_sync.operator_tokens[2];
+    assert!(scoped.authorizes("core", GithubSyncOperatorAction::Status));
+    assert!(scoped.authorizes("core", GithubSyncOperatorAction::Abort));
+    assert!(!scoped.authorizes("core", GithubSyncOperatorAction::CursorReset));
+    assert!(!scoped.authorizes("core", GithubSyncOperatorAction::Force));
+    assert!(!scoped.authorizes("other", GithubSyncOperatorAction::Status));
+
+    // AC-2: empty `operator_tokens` denies all operations and does NOT prevent startup validation.
+    let mut empty_tokens_cfg = cfg.clone();
+    empty_tokens_cfg.github_sync.operator_tokens.clear();
+    empty_tokens_cfg
+        .validate()
+        .expect("empty operator_tokens list must not prevent startup");
+    assert!(
+        !empty_tokens_cfg
+            .github_sync
+            .operator_tokens
+            .iter()
+            .any(|t| t.authorizes("core", GithubSyncOperatorAction::Status))
     );
 }

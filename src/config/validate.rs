@@ -2393,6 +2393,7 @@ pub(crate) fn known_fields(path: &str) -> Option<&'static [&'static str]> {
             "ssh_host_key",
             "ssh_key_ref",
             "bindings",
+            "operator_tokens",
             "advertise_timeout_seconds",
             "send_timeout_seconds",
             "report_timeout_seconds",
@@ -2400,6 +2401,7 @@ pub(crate) fn known_fields(path: &str) -> Option<&'static [&'static str]> {
             "diagnostic_budget_bytes",
         ]),
         "github_sync.bindings" => Some(&["id", "path", "remote"]),
+        "github_sync.operator_tokens" => Some(&["name", "token", "bindings", "actions"]),
         "cedar" => Some(&["enforcement"]),
         "ci_checks" => Some(&[
             "enabled",
