@@ -1423,6 +1423,19 @@ without a human.
 
 **裁决结论（GO）：** 现有 Q7 `operator_tokens` 配置与 `OX-37`/`OX-48` 鉴权模型已完整表达具名身份、独立 `bindings`/`actions` 范围以及 `cursor_reset` 与 `force` 的权限隔离，允许推进 `OX-80`。
 
+### 2. 核心状态与本地 tip 观察契约（`OX-80`，决策：**GO**）
+
+具 `status` action scope 的 AI operator 客户端经只读 `GET /api/v1/github-sync/bindings/{id}/status` 观察核心状态字段表（本节仅冻结本地身份/状态/本地 tip 契约，不指定未知外部接收者；远端观察与游标恢复字段见 `OX-107`）：
+
+| 字段 | 类型 / 枚举 | 冻结语义 |
+| --- | --- | --- |
+| `binding_id` | `string` | 目标配置 binding ID；要求客户端具备该 binding（或 `"*"`）与 `status` action 权限。 |
+| `state` | `idle` \| `in_flight` \| `parked` \| `disabled` | 冻结四态枚举；不新增 `running` 或 `queued` 变体，在途推送统一归入 `in_flight`（`OX-101`）。 |
+| `reason` | `string \| null` | 脱敏后的受控状态原因（如 `remote_diverged`、`operator_abort`、`disabled`）；绝不透传原始凭据或未经脱敏 stderr。 |
+| `local_main_oid`（本地 `local_oid`） | `string \| null` | 对应 `binding.path` 当前本地原生 `refs/heads/main` 提交 OID（40 位 SHA-1 十六进制，未初始化或已删除时为 `null`）（`OX-77`）。 |
+
+**裁决结论（GO）：** 现有 `OX-101`/`OX-15`/`OX-77` 只读 `status` 模型完整覆盖 binding ID、四态、`reason` 与本地原生 `main` `local_oid`，放行 `OX-107`。
+
 ## 模板漂移（GAP-07）
 
 **Closed 2026-09-20.** `docs/plan/plan-template.md` GC-12 / ER-01 /
