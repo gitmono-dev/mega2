@@ -69,7 +69,7 @@ async fn add_to_queue(
                 .storage
                 .push_queue_service
                 .storage()
-                .list_merge_for_legacy_ui()
+                .list_merge_items_for_legacy_ui()
                 .await
             {
                 Ok(listed) => listed
@@ -133,7 +133,7 @@ async fn get_queue_list(
         .storage
         .push_queue_service
         .storage()
-        .list_merge_for_legacy_ui()
+        .list_merge_items_for_legacy_ui()
         .await?;
     let mut items: Vec<QueueItem> = rows.iter().map(QueueItem::from_push_queue).collect();
     for (idx, item) in items.iter_mut().enumerate() {
@@ -172,7 +172,7 @@ async fn get_cl_queue_status(
         .storage
         .push_queue_service
         .storage()
-        .list_merge_for_legacy_ui()
+        .list_merge_items_for_legacy_ui()
         .await?;
     let item_opt = rows
         .first()

@@ -631,7 +631,9 @@ impl PushQueueStorage {
     }
 
     /// Merge rows shown on the legacy merge-queue list (active + failed/cancelled).
-    pub async fn list_merge_for_legacy_ui(&self) -> Result<Vec<push_queue::Model>, MegaError> {
+    pub async fn list_merge_items_for_legacy_ui(
+        &self,
+    ) -> Result<Vec<push_queue::Model>, MegaError> {
         Ok(push_queue::Entity::find()
             .filter(push_queue::Column::Kind.eq(PushQueueKindEnum::Merge))
             .filter(push_queue::Column::Status.is_in([
