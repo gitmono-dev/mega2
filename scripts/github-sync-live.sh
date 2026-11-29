@@ -2835,11 +2835,191 @@ print(json.dumps({
 '
 }
 
+# OX-128 AC-1..AC-8: Literal `--cleanup-only --run-uuid <uuid>` local
+# compensation coordinator entrypoint. Admits ONLY an OX-143 same-run manifest
+# whose run_uuid matches the requested UUID, delivers ONE UUID-scoped
+# LocalCleanupPlan to the local coordinator, dispatches OX-23 (private key),
+# OX-204 (vault secret), and OX-134 (test DB) in order, propagates coordinator
+# or helper failures as non-zero exit while preserving manifest.json and the
+# source run directory (owned by OX-376/OX-379), and makes zero external REST
+# requests.
+run_cleanup_only_for_run() {
+    local run_uuid="$1"
+    local run_root="${MEGA_TEST_GITHUB_RUN_ROOT:-${TMPDIR:-/tmp}/mega2-gs-live-runs}"
+    local manifest_override="${MEGA_TEST_GITHUB_MANIFEST_PATH:-}"
+    local fault_coordinator="${MEGA_TEST_GITHUB_FAULT_CLEANUP_COORDINATOR:-0}"
+
+    local plan_json=""
+    local admit_rc=0
+    plan_json="$(MEGA_CLEANUP_UUID="$run_uuid" \
+        MEGA_RUN_ROOT="$run_root" \
+        MEGA_MANIFEST_OVERRIDE="$manifest_override" \
+        python3 -c '
+import json, os, re, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+run_uuid = os.environ.get("MEGA_CLEANUP_UUID", "")
+run_root = os.environ["MEGA_RUN_ROOT"]
+override = os.environ.get("MEGA_MANIFEST_OVERRIDE", "")
+
+def reject(reason):
+    print(f"guard_stage=cleanup_only guard_reason={reason}", file=sys.stderr)
+    print(json.dumps({
+        "kind": "LocalCleanupOnlyResult",
+        "status": "rejected",
+        "reason": reason,
+        "run_uuid": run_uuid,
+        "plan_deliveries": 0,
+        "helper_invocations": [],
+        "manifest_preserved": True,
+        "run_dir_preserved": True,
+        "remote_requests": 0,
+    }))
+    sys.exit(4)
+
+# AC-1 & AC-2: Missing or malformed run UUID exits non-zero with zero helper calls.
+if not run_uuid:
+    reject("missing_run_uuid")
+if not UUID_RE.match(run_uuid):
+    reject("invalid_run_uuid")
+
+# AC-3 & AC-4: Admit ONLY an OX-143 same-run manifest matching this run UUID.
+expected_manifest = os.path.abspath(os.path.join(run_root, run_uuid, "manifest.json"))
+manifest_path = os.path.abspath(override) if override else expected_manifest
+if not os.path.isfile(manifest_path):
+    reject("manifest_missing")
+
+try:
+    with open(manifest_path, "r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+except Exception:
+    reject("manifest_corrupt")
+
+if not isinstance(manifest, dict):
+    reject("manifest_corrupt")
+
+manifest_uuid = manifest.get("run_uuid")
+repo_name = manifest.get("repo_name")
+ns_kind = manifest.get("namespace_kind")
+canonical_owner = manifest.get("canonical_owner")
+
+if manifest_uuid != run_uuid:
+    reject("manifest_uuid_mismatch")
+if (
+    repo_name != f"mega2-gs-live-{run_uuid}"
+    or ns_kind not in ("personal", "org")
+    or not isinstance(canonical_owner, str)
+    or not canonical_owner
+):
+    reject("manifest_identity_invalid")
+if not override and os.path.basename(os.path.dirname(manifest_path)) != run_uuid:
+    reject("manifest_dir_uuid_mismatch")
+
+# AC-5: Construct the single UUID-scoped CleanupPlan for one-time coordinator delivery.
+print(json.dumps({
+    "kind": "LocalCleanupPlan",
+    "run_uuid": run_uuid,
+    "manifest_path": manifest_path,
+    "steps": [
+        "OX-23:cleanup_local_private_key",
+        "OX-204:cleanup_local_vault_secret",
+        "OX-134:cleanup_local_test_db",
+    ],
+    "remote_requests": 0,
+}))
+')" || admit_rc=$?
+
+    if [[ "$admit_rc" -ne 0 ]]; then
+        printf '%s\n' "$plan_json"
+        exit "$admit_rc"
+    fi
+
+    # AC-6: Coordinator failure exits non-zero while preserving manifest and run dir.
+    if [[ "$fault_coordinator" == "1" ]]; then
+        emit_guard "cleanup_only" "coordinator_failed" "injected coordinator failure"
+        MEGA_PLAN_JSON="$plan_json" python3 -c '
+import json, os
+plan = json.loads(os.environ["MEGA_PLAN_JSON"])
+print(json.dumps({
+    "kind": "LocalCleanupOnlyResult",
+    "status": "failed",
+    "reason": "coordinator_failed",
+    "run_uuid": plan["run_uuid"],
+    "plan_deliveries": 1,
+    "cleanup_plan": plan,
+    "helper_invocations": [],
+    "failed_helpers": ["coordinator"],
+    "manifest_preserved": True,
+    "run_dir_preserved": True,
+    "remote_requests": 0,
+}))
+'
+        exit 4
+    fi
+
+    # AC-5..AC-8: Deliver CleanupPlan once to local coordinator -> dispatch OX-23, OX-204, OX-134 in order.
+    local key_out="" key_rc=0
+    key_out="$(cleanup_local_private_key_for_run "$run_uuid")" || key_rc=$?
+
+    local vault_out="" vault_rc=0
+    vault_out="$(cleanup_local_vault_secret_for_run "$run_uuid")" || vault_rc=$?
+
+    local db_out="" db_rc=0
+    db_out="$(cleanup_local_test_db_for_run "$run_uuid")" || db_rc=$?
+
+    local final_rc=0
+    if [[ "$key_rc" -ne 0 || "$vault_rc" -ne 0 || "$db_rc" -ne 0 ]]; then
+        final_rc=4
+    fi
+
+    MEGA_PLAN_JSON="$plan_json" \
+    MEGA_KEY_OUT="$key_out" MEGA_KEY_RC="$key_rc" \
+    MEGA_VAULT_OUT="$vault_out" MEGA_VAULT_RC="$vault_rc" \
+    MEGA_DB_OUT="$db_out" MEGA_DB_RC="$db_rc" \
+    python3 -c '
+import json, os
+
+plan = json.loads(os.environ["MEGA_PLAN_JSON"])
+def parse_out(raw):
+    try:
+        return json.loads(raw)
+    except Exception:
+        return {"raw": raw}
+
+helpers = [
+    ("OX-23", "cleanup_local_private_key", int(os.environ["MEGA_KEY_RC"]), parse_out(os.environ["MEGA_KEY_OUT"])),
+    ("OX-204", "cleanup_local_vault_secret", int(os.environ["MEGA_VAULT_RC"]), parse_out(os.environ["MEGA_VAULT_OUT"])),
+    ("OX-134", "cleanup_local_test_db", int(os.environ["MEGA_DB_RC"]), parse_out(os.environ["MEGA_DB_OUT"])),
+]
+failed = [card for card, _name, rc, _res in helpers if rc != 0]
+manifest_still_present = os.path.isfile(plan["manifest_path"])
+run_dir_still_present = os.path.isdir(os.path.dirname(plan["manifest_path"]))
+
+print(json.dumps({
+    "kind": "LocalCleanupOnlyResult",
+    "status": "completed" if not failed else "failed",
+    "reason": None if not failed else "helper_failed",
+    "run_uuid": plan["run_uuid"],
+    "plan_deliveries": 1,
+    "cleanup_plan": plan,
+    "helper_invocations": [
+        {"card": card, "helper": name, "exit_code": rc, "result": res}
+        for card, name, rc, res in helpers
+    ],
+    "failed_helpers": failed,
+    "manifest_preserved": manifest_still_present,
+    "run_dir_preserved": run_dir_still_present,
+    "remote_requests": 0,
+}))
+'
+    exit "$final_rc"
+}
+
 usage() {
     cat >&2 <<'EOF'
-Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
+Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live | --cleanup-only --run-uuid <uuid>]
 
-Requires explicit opt-in: MEGA_TEST_GITHUB_LIVE=1.
+Requires explicit opt-in: MEGA_TEST_GITHUB_LIVE=1 (except pure offline guards and --cleanup-only).
 EOF
 }
 
@@ -2848,7 +3028,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
+            --worker-first-push|--worker-incremental-push|--live|--cleanup-only|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
                 mode="$1"
                 shift
                 ;;
@@ -2962,6 +3142,10 @@ main() {
     fi
     if [[ "$mode" == "--cleanup-local-test-db" ]]; then
         cleanup_local_test_db_for_run "$arg_run_uuid"
+        exit 0
+    fi
+    if [[ "$mode" == "--cleanup-only" ]]; then
+        run_cleanup_only_for_run "$arg_run_uuid"
         exit 0
     fi
 

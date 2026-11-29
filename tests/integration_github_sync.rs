@@ -17480,3 +17480,232 @@ async fn live_cleanup_only_run_db_scope() {
     assert_eq!(v_bad["status"], "blocked");
     assert_eq!(v_bad["manifest_preserved"], true);
 }
+
+/// `OX-128` VER-1 (AC-1..AC-8):
+/// - Literal `--cleanup-only --run-uuid <uuid>` rejects missing UUID (AC-1, AC-2)
+///   and mismatched/missing manifest UUID (AC-3, AC-4) with zero helper calls.
+/// - Valid UUID delivers exactly ONE UUID-scoped `LocalCleanupPlan` to the local
+///   coordinator and invokes `OX-23`, `OX-204`, `OX-134` in order (AC-5).
+/// - Coordinator failure and individual helper failure both propagate non-zero exit
+///   while preserving `manifest.json` and the source run directory for retry (AC-6, AC-7).
+/// - Zero external REST requests are issued across all `--cleanup-only` calls (AC-8).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_cleanup_only_run_local_scope() {
+    use std::io::Write as _;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_root = tempfile::TempDir::new().expect("run root tempdir");
+    let vault_root = run_root.path().join("vault");
+    let db_path = run_root.path().join("live_runs.sqlite3");
+
+    // Loopback REST server to prove AC-8 (zero external REST requests).
+    let rest_requests = Arc::new(Mutex::new(Vec::<String>::new()));
+    let rest_requests_srv = Arc::clone(&rest_requests);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let api_base = format!("http://{}", listener.local_addr().unwrap());
+    let srv = tokio::spawn(async move {
+        let app =
+            axum::Router::new().fallback(move |req: axum::http::Request<axum::body::Body>| {
+                let log = Arc::clone(&rest_requests_srv);
+                async move {
+                    log.lock()
+                        .unwrap()
+                        .push(format!("{} {}", req.method(), req.uri()));
+                    axum::http::StatusCode::INTERNAL_SERVER_ERROR
+                }
+            });
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let run_a = "12800001-1111-4222-8333-444444444444";
+    let run_b = "12800002-1111-4222-8333-555555555555";
+
+    // Build durable OX-143 manifest for run_a via OX-129 -> OX-207 -> OX-143.
+    let run_stdin = |mode: &str, payload: serde_json::Value| -> serde_json::Value {
+        let mut child = std::process::Command::new(&script)
+            .arg(mode)
+            .env("MEGA_TEST_GITHUB_RUN_ROOT", run_root.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn script");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(
+            out.status.success(),
+            "mode={mode} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).expect("stdout json")
+    };
+
+    let draft = run_stdin(
+        "--build-precreate-manifest-draft",
+        serde_json::json!({
+            "preflight_verified": true,
+            "run_uuid": run_a,
+            "namespace_kind": "personal",
+            "canonical_owner": "Alice-Dev",
+            "create_method": "POST",
+            "create_path": "/user/repos",
+            "expected_repo_name": format!("mega2-gs-live-{run_a}"),
+        }),
+    );
+    let safe_dto = run_stdin(
+        "--build-precreate-manifest-safe-dto",
+        serde_json::json!({
+            "draft": draft,
+            "deploy_key_public_fingerprint": "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
+        }),
+    );
+    let persisted = run_stdin("--persist-precreate-manifest-gate", safe_dto);
+    let manifest_a = std::path::PathBuf::from(persisted["manifest_path"].as_str().unwrap());
+    assert!(manifest_a.is_file());
+
+    // Populate run_a's three local resources (private key, vault secret, DB row).
+    let priv_key_a = run_root.path().join(run_a).join("id_ed25519");
+    let vault_secret_a = vault_root.join(run_a).join("ssh_key.secret");
+    std::fs::write(&priv_key_a, b"mock-private-key-a").unwrap();
+    std::fs::create_dir_all(vault_secret_a.parent().unwrap()).unwrap();
+    std::fs::write(&vault_secret_a, b"mock-vault-secret-a").unwrap();
+    let seed = std::process::Command::new("python3")
+        .args([
+            "-c",
+            "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); \
+             c.execute('CREATE TABLE live_run_state (run_uuid TEXT PRIMARY KEY, binding_id TEXT, state TEXT)'); \
+             c.execute('INSERT INTO live_run_state VALUES (?, ?, ?)', (sys.argv[2], 'bind-128', 'active')); \
+             c.commit(); c.close()",
+            db_path.to_str().unwrap(),
+            run_a,
+        ])
+        .status()
+        .expect("seed db");
+    assert!(seed.success());
+
+    let invoke_cleanup = |args: &[&str], extra_env: &[(&str, &str)]| -> (bool, String, String) {
+        let mut cmd = std::process::Command::new(&script);
+        cmd.args(args)
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("MEGA_TEST_GITHUB_API_BASE", &api_base)
+            .env("MEGA_TEST_GITHUB_RUN_ROOT", run_root.path())
+            .env("MEGA_TEST_GITHUB_VAULT_ROOT", &vault_root)
+            .env("MEGA_TEST_GITHUB_DB_PATH", &db_path);
+        for (k, v) in extra_env {
+            cmd.env(k, v);
+        }
+        let out = cmd.output().expect("run --cleanup-only");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // AC-1 & AC-2: Missing run UUID exits non-zero with zero helper calls and leaves resources intact.
+    let (ok_missing, out_missing, err_missing) = invoke_cleanup(&["--cleanup-only"], &[]);
+    assert!(!ok_missing, "missing UUID must fail");
+    assert!(err_missing.contains("guard_reason=missing_run_uuid"));
+    let v_missing: serde_json::Value = serde_json::from_str(&out_missing).unwrap();
+    assert_eq!(v_missing["plan_deliveries"], 0);
+    assert_eq!(v_missing["helper_invocations"].as_array().unwrap().len(), 0);
+    assert!(priv_key_a.is_file() && vault_secret_a.is_file());
+
+    // AC-3 & AC-4: UUID mismatch against manifest exits non-zero with zero helper calls.
+    let (ok_mismatch, out_mismatch, err_mismatch) = invoke_cleanup(
+        &["--cleanup-only", "--run-uuid", run_b],
+        &[(
+            "MEGA_TEST_GITHUB_MANIFEST_PATH",
+            manifest_a.to_str().unwrap(),
+        )],
+    );
+    assert!(!ok_mismatch, "mismatched UUID must fail");
+    assert!(err_mismatch.contains("guard_reason=manifest_uuid_mismatch"));
+    let v_mismatch: serde_json::Value = serde_json::from_str(&out_mismatch).unwrap();
+    assert_eq!(v_mismatch["plan_deliveries"], 0);
+    assert_eq!(
+        v_mismatch["helper_invocations"].as_array().unwrap().len(),
+        0
+    );
+    assert!(priv_key_a.is_file() && vault_secret_a.is_file());
+
+    // AC-6 & AC-7: Coordinator failure returns non-zero and preserves manifest + run dir.
+    let (ok_coord, out_coord, err_coord) = invoke_cleanup(
+        &["--cleanup-only", "--run-uuid", run_a],
+        &[("MEGA_TEST_GITHUB_FAULT_CLEANUP_COORDINATOR", "1")],
+    );
+    assert!(!ok_coord, "coordinator fault must fail");
+    assert!(err_coord.contains("guard_reason=coordinator_failed"));
+    let v_coord: serde_json::Value = serde_json::from_str(&out_coord).unwrap();
+    assert_eq!(v_coord["plan_deliveries"], 1);
+    assert_eq!(
+        v_coord["failed_helpers"],
+        serde_json::json!(["coordinator"])
+    );
+    assert!(manifest_a.is_file());
+    assert!(manifest_a.parent().unwrap().is_dir());
+
+    // AC-6 & AC-7: Helper failure (corrupt DB) propagates non-zero and preserves manifest for retry.
+    let bad_db = run_root.path().join("corrupt.sqlite3");
+    std::fs::write(&bad_db, b"NOT A SQLITE DB").unwrap();
+    let (ok_helper_fail, out_helper_fail, _) = invoke_cleanup(
+        &["--cleanup-only", "--run-uuid", run_a],
+        &[("MEGA_TEST_GITHUB_DB_PATH", bad_db.to_str().unwrap())],
+    );
+    assert!(
+        !ok_helper_fail,
+        "OX-134 helper failure must propagate non-zero"
+    );
+    let v_hf: serde_json::Value = serde_json::from_str(&out_helper_fail).unwrap();
+    assert_eq!(v_hf["plan_deliveries"], 1);
+    assert_eq!(v_hf["failed_helpers"], serde_json::json!(["OX-134"]));
+    assert_eq!(v_hf["manifest_preserved"], true);
+    assert_eq!(v_hf["run_dir_preserved"], true);
+    assert!(
+        manifest_a.is_file(),
+        "manifest must survive helper failure for retry"
+    );
+
+    // Re-seed key and vault secret to verify full 3-helper happy-path retry with same UUID.
+    std::fs::write(&priv_key_a, b"mock-private-key-a-retry").unwrap();
+    std::fs::write(&vault_secret_a, b"mock-vault-secret-a-retry").unwrap();
+
+    // AC-5 & AC-7 & AC-8: Valid UUID delivers ONE CleanupPlan, invokes OX-23/204/134, preserves manifest/run_dir.
+    let (ok_clean, out_clean, err_clean) =
+        invoke_cleanup(&["--cleanup-only", "--run-uuid", run_a], &[]);
+    assert!(ok_clean, "valid --cleanup-only must succeed: {err_clean}");
+    let v_clean: serde_json::Value = serde_json::from_str(&out_clean).unwrap();
+    assert_eq!(v_clean["status"], "completed");
+    assert_eq!(v_clean["plan_deliveries"], 1);
+    assert_eq!(v_clean["cleanup_plan"]["kind"], "LocalCleanupPlan");
+    assert_eq!(v_clean["cleanup_plan"]["run_uuid"], run_a);
+    assert_eq!(v_clean["remote_requests"], 0);
+    let invocations = v_clean["helper_invocations"].as_array().unwrap();
+    assert_eq!(invocations.len(), 3);
+    assert_eq!(invocations[0]["card"], "OX-23");
+    assert_eq!(invocations[1]["card"], "OX-204");
+    assert_eq!(invocations[2]["card"], "OX-134");
+    assert!(!priv_key_a.exists());
+    assert!(!vault_secret_a.exists());
+    assert!(
+        manifest_a.is_file(),
+        "manifest stays for OX-212/OX-376/OX-379"
+    );
+    assert!(manifest_a.parent().unwrap().is_dir());
+
+    // AC-8: Zero external REST requests across all invocations.
+    assert!(
+        rest_requests.lock().unwrap().is_empty(),
+        "cleanup-only must make zero REST requests: {:?}",
+        rest_requests.lock().unwrap()
+    );
+    srv.abort();
+}
