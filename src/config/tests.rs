@@ -1487,3 +1487,115 @@ actions = [{actions}]
         "new token & scope must take effect after restart"
     );
 }
+
+fn storage_events_subscription_base_config(events: Vec<&str>) -> super::Config {
+    let mut cfg = super::Config::mock();
+    cfg.monorepo.push_policy = super::PushPolicy::Trunk;
+    cfg.cedar.enforcement = "off".to_string();
+    cfg.git.push_auth = Some(super::PushAuth::None);
+    cfg.git.ssh_receive_pack = Some(false);
+    cfg.storage_events.enabled = true;
+    cfg.storage_events.installation_id = Some("prod-primary-01".to_string());
+    cfg.storage_events.targets = vec![super::StorageEventsTargetConfig {
+        id: "ops-sync".to_string(),
+        url: "https://events.example.invalid/ingest".to_string(),
+        secret_ref: "vault://secret/config/example/storage_events/targets/ops-sync/hmac#value"
+            .to_string(),
+        events: events.into_iter().map(str::to_string).collect(),
+        git_paths: vec!["/project/core".to_string()],
+        oci_repositories: Vec::new(),
+        lfs_paths: Vec::new(),
+        include_unscoped_lfs: false,
+    }];
+    cfg
+}
+
+/// `OX-57` VER-1 (AC-1..AC-2):
+/// - Accepts `github_sync.state_changed` as a subscribed event literal.
+/// - Raises per-target subscription cap to 7 literals; rejects 8th item,
+///   unknown literals, and duplicate entries.
+#[test]
+fn github_sync_storage_event_subscription_limit() {
+    // Valid single subscription to github_sync.state_changed.
+    let single = storage_events_subscription_base_config(vec!["github_sync.state_changed"]);
+    single
+        .validate()
+        .expect("github_sync.state_changed literal must be accepted");
+
+    // Combined with existing active literals passes.
+    let combined = storage_events_subscription_base_config(vec![
+        "repo.push",
+        "oci.manifest.published",
+        "lfs.object.uploaded",
+        "lfs.media.finalized",
+        "github_sync.state_changed",
+    ]);
+    combined
+        .validate()
+        .expect("all active literals including github_sync.state_changed must pass");
+
+    // Unknown literal rejected.
+    let unknown = storage_events_subscription_base_config(vec!["github_sync.unknown"]);
+    let err = unknown.validate().expect_err("unknown literal must fail");
+    assert!(err.to_string().contains("unknown literal"), "{err}");
+
+    // Duplicate literal rejected.
+    let duplicate = storage_events_subscription_base_config(vec![
+        "github_sync.state_changed",
+        "github_sync.state_changed",
+    ]);
+    let err = duplicate.validate().expect_err("duplicate must fail");
+    assert!(err.to_string().contains("duplicate"), "{err}");
+
+    // 8th literal rejected by the per-target limit of 7.
+    let over_limit = storage_events_subscription_base_config(vec![
+        "repo.push",
+        "oci.manifest.published",
+        "lfs.object.uploaded",
+        "lfs.media.finalized",
+        "github_sync.state_changed",
+        "extra.six",
+        "extra.seven",
+        "extra.eight",
+    ]);
+    let err = over_limit
+        .validate()
+        .expect_err("8th literal must exceed cap of 7");
+    assert!(err.to_string().contains("at most 7 literals"), "{err}");
+}
+
+/// `OX-57` VER-2 (AC-2):
+/// - All active legacy storage_events literals remain valid individually and
+///   together after adding `github_sync.state_changed` (while MTR-57 retired
+///   `agent_capture.*` literals remain rejected).
+#[test]
+fn storage_events_legacy_six_values_still_valid() {
+    let legacy_active = [
+        "repo.push",
+        "oci.manifest.published",
+        "lfs.object.uploaded",
+        "lfs.media.finalized",
+    ];
+    for literal in legacy_active {
+        let cfg = storage_events_subscription_base_config(vec![literal]);
+        cfg.validate()
+            .unwrap_or_else(|err| panic!("legacy literal {literal} should remain valid: {err}"));
+    }
+
+    let all_legacy = storage_events_subscription_base_config(legacy_active.to_vec());
+    all_legacy
+        .validate()
+        .expect("combined active legacy literals must remain valid");
+
+    // MTR-57 retired agent_capture.* literals remain rejected.
+    for retired in [
+        "agent_capture.events.committed",
+        "agent_capture.checkpoint.committed",
+    ] {
+        let cfg = storage_events_subscription_base_config(vec![retired]);
+        let err = cfg
+            .validate()
+            .expect_err("retired MTR-57 literal must stay rejected");
+        assert!(err.to_string().contains("unknown literal"), "{err}");
+    }
+}

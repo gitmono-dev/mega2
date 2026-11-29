@@ -5552,3 +5552,5078 @@ async fn operator_force_requires_scope_and_tips() {
     drop_worker_db(&db_name).await;
     mega2_core::github_sync::clear_held();
 }
+
+/// Local fake Q7 HTTP operator client fixture (`OX-82`, `OX-117`).
+///
+/// Communicates exclusively through Q7 HTTP endpoints (`/status`, `/abort`,
+/// `/cursor-reset`, `/force`) using a named operator token and NEVER holds
+/// direct DB or cursor handles (`OX-82` AC-1; `DEFER-OX-03` remains open).
+struct FakeQ7OperatorClient {
+    base_url: String,
+    token: String,
+    http: reqwest::Client,
+}
+
+impl FakeQ7OperatorClient {
+    fn new(base_url: impl Into<String>, token: impl Into<String>) -> Self {
+        Self {
+            base_url: base_url.into(),
+            token: token.into(),
+            http: reqwest::Client::new(),
+        }
+    }
+
+    async fn get_status(&self, binding_id: &str) -> (reqwest::StatusCode, serde_json::Value) {
+        let url = format!(
+            "{}/api/v1/github-sync/bindings/{binding_id}/status",
+            self.base_url
+        );
+        let resp = self
+            .http
+            .get(&url)
+            .bearer_auth(&self.token)
+            .send()
+            .await
+            .expect("GET status");
+        let status = resp.status();
+        let body: serde_json::Value = resp.json().await.expect("status json");
+        (status, body)
+    }
+
+    async fn post_cursor_reset(
+        &self,
+        binding_id: &str,
+        req: &mega2_core::github_sync::OperatorExpectedTipsRequest,
+    ) -> (reqwest::StatusCode, serde_json::Value) {
+        let url = format!(
+            "{}/api/v1/github-sync/bindings/{binding_id}/cursor-reset",
+            self.base_url
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.token)
+            .json(req)
+            .send()
+            .await
+            .expect("POST cursor-reset");
+        let status = resp.status();
+        let body: serde_json::Value = resp.json().await.expect("cursor-reset json");
+        (status, body)
+    }
+
+    async fn post_force(
+        &self,
+        binding_id: &str,
+        req: &mega2_core::github_sync::OperatorExpectedTipsRequest,
+    ) -> (reqwest::StatusCode, serde_json::Value) {
+        let url = format!(
+            "{}/api/v1/github-sync/bindings/{binding_id}/force",
+            self.base_url
+        );
+        let resp = self
+            .http
+            .post(&url)
+            .bearer_auth(&self.token)
+            .json(req)
+            .send()
+            .await
+            .expect("POST force");
+        let status = resp.status();
+        let body: serde_json::Value = resp.json().await.expect("force json");
+        (status, body)
+    }
+}
+
+/// `OX-82` VER-1 (AC-1..AC-4):
+/// Local fake Q7 operator client accesses `status`/`cursor-reset`/`force`
+/// strictly via Q7 HTTP (never writing cursor directly):
+/// - Rejects unauthorized client with 401.
+/// - Client with only `status` + `cursor_reset` requesting `force` receives 403.
+/// - Stale `expected_remote_tip` or `expected_local_oid` on `cursor-reset` or
+///   `force` returns 409 and leaves persisted cursor untouched with zero sends.
+/// Scope note (`OX-108` / `DEFER-OX-03`): proves local Q7 contract only, not a
+/// real external AI consumer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ai_operator_auth_and_stale_tip_contract() {
+    use std::str::FromStr;
+
+    use git_internal::{
+        hash::{HashKind, ObjectHash},
+        internal::object::{
+            ObjectTrait,
+            blob::Blob,
+            commit::Commit,
+            tree::{Tree, TreeItem, TreeItemMode},
+        },
+    };
+    use mega2_core::{
+        config::{
+            GithubSyncBinding, GithubSyncConfig, GithubSyncOperatorToken, PushAuth, PushPolicy,
+            testing::isolated_config,
+        },
+        github_sync::{
+            AppContext, CommonHttpOptions, GithubSyncCursorStorage, OperatorExpectedTipsRequest,
+            b3_it::{MEGA_BRANCH_NAME, StorageConnector, apply_migrations},
+            start_http,
+        },
+    };
+    use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement};
+
+    let _hold = IT_HOLD.lock().await;
+    mega2_core::github_sync::clear_held();
+
+    let b1 = Blob::from_content_with_kind(HashKind::Sha1, "ox82-ai-contract\n").unwrap();
+    let ox82_tree = Tree::from_tree_items(vec![TreeItem {
+        mode: TreeItemMode::Blob,
+        id: b1.id,
+        name: "README.md".to_owned(),
+    }])
+    .unwrap();
+    let c1 = Commit::from_tree_id(ox82_tree.id, vec![], "ox82 local commit");
+    let c1_hex = c1.id.to_string();
+    let oid_old = "a".repeat(40);
+    let oid_third = "b".repeat(40);
+
+    let tip = Arc::new(Mutex::new(oid_third.clone()));
+    let sessions = Arc::new(Mutex::new(Vec::new()));
+    let srv = Ox26MockSshServer {
+        user: "git".to_owned(),
+        expected_exec: "git-receive-pack 'acme/ox82.git'".to_owned(),
+        current_tip: Arc::clone(&tip),
+        accept_before_stall: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        stall_eof: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        before_ok_reply: None,
+        before_ok_proceed: None,
+        stalled_notify: Arc::new(tokio::sync::Notify::new()),
+        received_sessions: Arc::clone(&sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+    };
+    let (ssh_addr, host_pub) = start_ox26_ssh_server(srv).await;
+
+    let admin_url = gs_postgres_url();
+    let db_name = format!(
+        "mega2_gs_ox82_{}_{}",
+        std::process::id(),
+        GS_DB_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let mut parsed = url::Url::parse(&admin_url).expect("valid postgres url");
+    parsed.set_path(&db_name);
+    let db_url = parsed.to_string();
+    let admin = Database::connect(&admin_url).await.expect("connect admin");
+    admin
+        .execute_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!("DROP DATABASE IF EXISTS {db_name}"),
+        ))
+        .await
+        .unwrap();
+    admin
+        .execute_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!("CREATE DATABASE {db_name}"),
+        ))
+        .await
+        .unwrap();
+    let seed_conn = Database::connect(&db_url).await.expect("connect test db");
+    apply_migrations(&seed_conn, false)
+        .await
+        .expect("apply migrations");
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let reset_secret = "ox82-ai-client-reset-secret";
+    let force_secret = "ox82-ai-client-force-secret";
+    let binding = GithubSyncBinding {
+        id: "bind-ox82".to_owned(),
+        path: "/project/ox82".to_owned(),
+        remote: "acme/ox82".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: ssh_addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding],
+        operator_tokens: vec![
+            GithubSyncOperatorToken {
+                name: "ai-ops-reset".to_owned(),
+                token: reset_secret.to_owned(),
+                bindings: vec!["bind-ox82".to_owned()],
+                actions: vec!["status".to_owned(), "cursor_reset".to_owned()],
+            },
+            GithubSyncOperatorToken {
+                name: "ai-ops-force".to_owned(),
+                token: force_secret.to_owned(),
+                bindings: vec!["bind-ox82".to_owned()],
+                actions: vec!["status".to_owned(), "force".to_owned()],
+            },
+        ],
+        ..GithubSyncConfig::default()
+    };
+
+    let mut cfg = isolated_config(temp.path().join("cfg"));
+    cfg.database.db_url = db_url;
+    cfg.database.db_type = "postgres".to_owned();
+    cfg.redis.url = gs_redis_url();
+    cfg.github_sync = sync_cfg;
+    cfg.oauth = None;
+    cfg.monorepo.push_policy = PushPolicy::Trunk;
+    cfg.git.push_auth = Some(PushAuth::None);
+    cfg.git.ssh_receive_pack = Some(false);
+
+    let ctx = AppContext::new(cfg).await.expect("AppContext::new");
+
+    // Seed tree-consistent `/project/ox82` under `/` and parked cursor at generation 5.
+    {
+        let mono = ctx.storage.mono_storage();
+        let root_ref = mono.get_main_ref("/").await.unwrap().expect("root ref");
+        let root_tree_model = mono
+            .get_tree_by_hash(&root_ref.ref_tree_hash)
+            .await
+            .unwrap()
+            .expect("root tree");
+        let root_tree = Tree::from_bytes(
+            &root_tree_model.sub_trees,
+            ObjectHash::from_str(&root_ref.ref_tree_hash).unwrap(),
+        )
+        .unwrap();
+        let project_tree = Tree::from_tree_items(vec![TreeItem {
+            mode: TreeItemMode::Tree,
+            id: ox82_tree.id,
+            name: "ox82".to_owned(),
+        }])
+        .unwrap();
+        let mut new_root_items = root_tree.tree_items.clone();
+        for item in &mut new_root_items {
+            if item.name == "project" {
+                item.id = project_tree.id;
+            }
+        }
+        let new_root_tree = Tree::from_tree_items(new_root_items).unwrap();
+        let root_commit_id = ObjectHash::from_str(&root_ref.ref_commit_hash).unwrap();
+        mono.save_mega_trees(
+            vec![ox82_tree.clone(), project_tree, new_root_tree.clone()],
+            root_commit_id,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let conn = mono.base.get_connection();
+        conn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE mega_refs SET ref_tree_hash = $1 WHERE path = '/' AND ref_name = $2 AND is_cl = false",
+            [new_root_tree.id.to_string().into(), MEGA_BRANCH_NAME.into()],
+        ))
+        .await
+        .unwrap();
+        conn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO github_sync_cursor \
+                 (binding_id, path, remote, last_pushed, generation, state, park_reason) \
+             VALUES ('bind-ox82', '/project/ox82', 'acme/ox82', $1, 5, 'parked', 'remote_diverged')",
+            [oid_old.clone().into()],
+        ))
+        .await
+        .unwrap();
+        conn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO mega_refs (id, path, ref_name, ref_commit_hash, ref_tree_hash, created_at, updated_at, is_cl) \
+             VALUES (8201, '/project/ox82', $1, $2, $3, now(), now(), false)",
+            [
+                MEGA_BRANCH_NAME.into(),
+                c1_hex.clone().into(),
+                ox82_tree.id.to_string().into(),
+            ],
+        ))
+        .await
+        .unwrap();
+    }
+
+    let free_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let shutdown = ctx.service_shutdown.clone();
+    let storage_ref = ctx.storage.clone();
+    let http_task = tokio::spawn(async move {
+        start_http(
+            ctx,
+            CommonHttpOptions {
+                host: "127.0.0.1".to_owned(),
+                port: free_port,
+            },
+        )
+        .await
+    });
+
+    let base_url = format!("http://127.0.0.1:{free_port}");
+    let ai_reset = FakeQ7OperatorClient::new(&base_url, reset_secret);
+    let ai_force = FakeQ7OperatorClient::new(&base_url, force_secret);
+    let ai_unauth = FakeQ7OperatorClient::new(&base_url, "wrong-operator-token");
+
+    // Wait for server readiness via Q7 HTTP status.
+    let ready_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(r) = ai_reset
+            .http
+            .get(format!(
+                "{base_url}/api/v1/github-sync/bindings/bind-ox82/status"
+            ))
+            .bearer_auth(reset_secret)
+            .send()
+            .await
+            && r.status() == reqwest::StatusCode::OK
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < ready_deadline,
+            "HTTP server did not become ready"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    let cursor_storage = GithubSyncCursorStorage::new(storage_ref.mono_storage().base.clone());
+    let cursor_before = cursor_storage
+        .get_cursor("bind-ox82")
+        .await
+        .unwrap()
+        .expect("cursor before");
+
+    // AC-1: Fake client inspects status strictly via Q7 HTTP.
+    let (s401, _) = ai_unauth.get_status("bind-ox82").await;
+    assert_eq!(s401, reqwest::StatusCode::UNAUTHORIZED);
+
+    let (s200, status_json) = ai_reset.get_status("bind-ox82").await;
+    assert_eq!(s200, reqwest::StatusCode::OK);
+    assert_eq!(status_json["state"], "parked");
+    assert_eq!(status_json["reason"], "remote_diverged");
+    assert_eq!(status_json["local_main_oid"], c1_hex);
+    assert_eq!(status_json["cursor"]["last_pushed"], oid_old);
+    assert_eq!(status_json["cursor"]["generation"], 5);
+    assert!(status_json["cursor"]["in_flight_new_oid"].is_null());
+
+    // AC-3: Client holding ONLY `cursor_reset` scope requesting `force` -> 403 `forbidden`.
+    let (s403, err_403) = ai_reset
+        .post_force(
+            "bind-ox82",
+            &OperatorExpectedTipsRequest {
+                expected_remote_tip: oid_third.clone(),
+                expected_local_oid: c1_hex.clone(),
+                expected_generation: Some(5),
+            },
+        )
+        .await;
+    assert_eq!(s403, reqwest::StatusCode::FORBIDDEN);
+    assert_eq!(err_403["code"], "forbidden");
+
+    // AC-2: Stale expected remote tip on `cursor-reset` -> 409 `precondition_mismatch`.
+    let (s409_reset, err_reset) = ai_reset
+        .post_cursor_reset(
+            "bind-ox82",
+            &OperatorExpectedTipsRequest {
+                expected_remote_tip: oid_old.clone(),
+                expected_local_oid: c1_hex.clone(),
+                expected_generation: Some(5),
+            },
+        )
+        .await;
+    assert_eq!(s409_reset, reqwest::StatusCode::CONFLICT);
+    assert_eq!(err_reset["code"], "precondition_mismatch");
+
+    // AC-2: Stale expected remote tip on `force` -> 409 `precondition_mismatch`.
+    let (s409_force_remote, err_force_remote) = ai_force
+        .post_force(
+            "bind-ox82",
+            &OperatorExpectedTipsRequest {
+                expected_remote_tip: oid_old.clone(),
+                expected_local_oid: c1_hex.clone(),
+                expected_generation: Some(5),
+            },
+        )
+        .await;
+    assert_eq!(s409_force_remote, reqwest::StatusCode::CONFLICT);
+    assert_eq!(err_force_remote["code"], "precondition_mismatch");
+
+    // AC-2: Stale expected local tip on `force` -> 409 `precondition_mismatch`.
+    let (s409_force_local, err_force_local) = ai_force
+        .post_force(
+            "bind-ox82",
+            &OperatorExpectedTipsRequest {
+                expected_remote_tip: oid_third.clone(),
+                expected_local_oid: oid_old.clone(),
+                expected_generation: Some(5),
+            },
+        )
+        .await;
+    assert_eq!(s409_force_local, reqwest::StatusCode::CONFLICT);
+    assert_eq!(err_force_local["code"], "precondition_mismatch");
+
+    // AC-2: Persisted cursor row is completely untouched and zero receive-pack commands were sent.
+    let cursor_after = cursor_storage
+        .get_cursor("bind-ox82")
+        .await
+        .unwrap()
+        .expect("cursor after");
+    assert_eq!(cursor_before, cursor_after);
+    assert!(
+        sessions.lock().unwrap().iter().all(|b| b.is_empty()),
+        "stale/unauthorized Q7 commands must never send receive-pack bytes"
+    );
+
+    shutdown.cancel();
+    let http_res = tokio::time::timeout(Duration::from_secs(10), http_task)
+        .await
+        .expect("http shutdown bounded join")
+        .expect("no panic");
+    assert!(http_res.is_ok(), "http shutdown failed: {http_res:?}");
+
+    drop(storage_ref);
+    drop(seed_conn);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}
+
+/// `OX-117` VER-1 (AC-1..AC-4):
+/// Full end-to-end `park -> out-of-band align -> cursor-reset -> idle` sequence
+/// driven by `FakeQ7OperatorClient` against live `start_http` + real worker +
+/// fake SSH:
+/// - AC-1: Real worker hits fake SSH third OID and parks binding (`remote_diverged`);
+///   `FakeQ7OperatorClient` reads `state = "parked"` via Q7 HTTP `/status`.
+/// - AC-4: Stale `expected_remote_tip` negative cases fail closed with 409 both
+///   before and after out-of-band remote alignment without mutating cursor.
+/// - AC-2: After test aligns remote tip out-of-band to `local_main_oid`, fake
+///   client sends `POST /cursor-reset` with fresh `expected_remote_tip` &
+///   `expected_local_oid` -> 200 OK with zero receive-pack sends.
+/// - AC-3: Fake client reads `state = "idle"`, `cursor.last_pushed = local_main_oid`,
+///   `cursor.in_flight_new_oid = null` via Q7 HTTP `/status`.
+/// Scope note (`OX-108` / `DEFER-OX-03`): local fake client sequence only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ai_operator_park_align_reset_contract() {
+    use std::str::FromStr;
+
+    use git_internal::{
+        hash::{HashKind, ObjectHash},
+        internal::object::{
+            ObjectTrait,
+            blob::Blob,
+            commit::Commit,
+            tree::{Tree, TreeItem, TreeItemMode},
+        },
+    };
+    use mega2_core::{
+        config::{
+            GithubSyncBinding, GithubSyncConfig, GithubSyncOperatorToken, PushAuth, PushPolicy,
+            testing::isolated_config,
+        },
+        github_sync::{
+            AppContext, CommonHttpOptions, OperatorExpectedTipsRequest,
+            b3_it::{
+                BindingIdentitySnapshot, GithubSyncOutboxStorage, MEGA_BRANCH_NAME,
+                OutboxEventKind, OutboxRowCandidate, StorageConnector, apply_migrations,
+            },
+            start_http,
+        },
+    };
+    use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement, TransactionTrait};
+
+    let _hold = IT_HOLD.lock().await;
+    mega2_core::github_sync::clear_held();
+
+    let b1 = Blob::from_content_with_kind(HashKind::Sha1, "ox117-park-align-reset\n").unwrap();
+    let ox117_tree = Tree::from_tree_items(vec![TreeItem {
+        mode: TreeItemMode::Blob,
+        id: b1.id,
+        name: "README.md".to_owned(),
+    }])
+    .unwrap();
+    let c1 = Commit::from_tree_id(ox117_tree.id, vec![], "ox117 local commit");
+    let c1_hex = c1.id.to_string();
+    let oid_old = "1".repeat(40);
+    let oid_third = "2".repeat(40);
+
+    let tip = Arc::new(Mutex::new(oid_third.clone()));
+    let sessions = Arc::new(Mutex::new(Vec::new()));
+    let srv = Ox26MockSshServer {
+        user: "git".to_owned(),
+        expected_exec: "git-receive-pack 'acme/ox117.git'".to_owned(),
+        current_tip: Arc::clone(&tip),
+        accept_before_stall: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        stall_eof: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        before_ok_reply: None,
+        before_ok_proceed: None,
+        stalled_notify: Arc::new(tokio::sync::Notify::new()),
+        received_sessions: Arc::clone(&sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+    };
+    let (ssh_addr, host_pub) = start_ox26_ssh_server(srv).await;
+
+    let admin_url = gs_postgres_url();
+    let db_name = format!(
+        "mega2_gs_ox117_{}_{}",
+        std::process::id(),
+        GS_DB_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let mut parsed = url::Url::parse(&admin_url).expect("valid postgres url");
+    parsed.set_path(&db_name);
+    let db_url = parsed.to_string();
+    let admin = Database::connect(&admin_url).await.expect("connect admin");
+    admin
+        .execute_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!("DROP DATABASE IF EXISTS {db_name}"),
+        ))
+        .await
+        .unwrap();
+    admin
+        .execute_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!("CREATE DATABASE {db_name}"),
+        ))
+        .await
+        .unwrap();
+    let seed_conn = Database::connect(&db_url).await.expect("connect test db");
+    apply_migrations(&seed_conn, false)
+        .await
+        .expect("apply migrations");
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let op_secret = "ox117-ai-client-recovery-secret";
+    let binding = GithubSyncBinding {
+        id: "bind-ox117".to_owned(),
+        path: "/project/ox117".to_owned(),
+        remote: "acme/ox117".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: ssh_addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding.clone()],
+        operator_tokens: vec![GithubSyncOperatorToken {
+            name: "ai-ops-recovery".to_owned(),
+            token: op_secret.to_owned(),
+            bindings: vec!["bind-ox117".to_owned()],
+            actions: vec!["status".to_owned(), "cursor_reset".to_owned()],
+        }],
+        ..GithubSyncConfig::default()
+    };
+
+    let mut cfg = isolated_config(temp.path().join("cfg"));
+    cfg.database.db_url = db_url;
+    cfg.database.db_type = "postgres".to_owned();
+    cfg.redis.url = gs_redis_url();
+    cfg.github_sync = sync_cfg.clone();
+    cfg.oauth = None;
+    cfg.monorepo.push_policy = PushPolicy::Trunk;
+    cfg.git.push_auth = Some(PushAuth::None);
+    cfg.git.ssh_receive_pack = Some(false);
+
+    let ctx = AppContext::new(cfg).await.expect("AppContext::new");
+
+    // Seed tree-consistent `/project/ox117`, initial `idle` cursor with `last_pushed = oid_old`,
+    // and one pending outbox row so the real background worker observes third OID `oid_third` and parks!
+    let outbox_row_id = {
+        ctx.storage
+            .git_service
+            .save_object_from_raw(bytes::Bytes::from(b1.data.clone()))
+            .await
+            .unwrap();
+        let mono = ctx.storage.mono_storage();
+        let root_ref = mono.get_main_ref("/").await.unwrap().expect("root ref");
+        let root_tree_model = mono
+            .get_tree_by_hash(&root_ref.ref_tree_hash)
+            .await
+            .unwrap()
+            .expect("root tree");
+        let root_tree = Tree::from_bytes(
+            &root_tree_model.sub_trees,
+            ObjectHash::from_str(&root_ref.ref_tree_hash).unwrap(),
+        )
+        .unwrap();
+        let project_tree = Tree::from_tree_items(vec![TreeItem {
+            mode: TreeItemMode::Tree,
+            id: ox117_tree.id,
+            name: "ox117".to_owned(),
+        }])
+        .unwrap();
+        let mut new_root_items = root_tree.tree_items.clone();
+        for item in &mut new_root_items {
+            if item.name == "project" {
+                item.id = project_tree.id;
+            }
+        }
+        let new_root_tree = Tree::from_tree_items(new_root_items).unwrap();
+        let root_commit_id = ObjectHash::from_str(&root_ref.ref_commit_hash).unwrap();
+        mono.save_mega_trees(vec![ox117_tree.clone()], c1.id, None)
+            .await
+            .unwrap();
+        mono.save_mega_commits(vec![c1.clone()], None)
+            .await
+            .unwrap();
+        mono.save_mega_trees(
+            vec![project_tree, new_root_tree.clone()],
+            root_commit_id,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let conn = mono.base.get_connection();
+        conn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE mega_refs SET ref_tree_hash = $1 WHERE path = '/' AND ref_name = $2 AND is_cl = false",
+            [new_root_tree.id.to_string().into(), MEGA_BRANCH_NAME.into()],
+        ))
+        .await
+        .unwrap();
+        let identity = BindingIdentitySnapshot::capture(&sync_cfg, &binding);
+        conn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO github_sync_cursor \
+                 (binding_id, path, remote, last_pushed, generation, state, config_identity) \
+             VALUES ('bind-ox117', '/project/ox117', 'acme/ox117', $1, 1, 'idle', $2)",
+            [
+                oid_old.clone().into(),
+                identity.config_identity.clone().into(),
+            ],
+        ))
+        .await
+        .unwrap();
+        conn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO mega_refs (id, path, ref_name, ref_commit_hash, ref_tree_hash, created_at, updated_at, is_cl) \
+             VALUES (11701, '/project/ox117', $1, $2, $3, now(), now(), false)",
+            [
+                MEGA_BRANCH_NAME.into(),
+                c1_hex.clone().into(),
+                ox117_tree.id.to_string().into(),
+            ],
+        ))
+        .await
+        .unwrap();
+
+        let cand = OutboxRowCandidate::new(
+            identity,
+            oid_old.clone(),
+            c1_hex.clone(),
+            OutboxEventKind::Upsert,
+        )
+        .validate(HashKind::Sha1)
+        .unwrap();
+        let txn = conn.begin().await.unwrap();
+        let inserted = GithubSyncOutboxStorage::insert_in_txn(&txn, 11701, &cand)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        inserted.model().row_id
+    };
+
+    let free_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let shutdown = ctx.service_shutdown.clone();
+    let storage_ref = ctx.storage.clone();
+    let http_task = tokio::spawn(async move {
+        start_http(
+            ctx,
+            CommonHttpOptions {
+                host: "127.0.0.1".to_owned(),
+                port: free_port,
+            },
+        )
+        .await
+    });
+
+    let base_url = format!("http://127.0.0.1:{free_port}");
+    let ai_client = FakeQ7OperatorClient::new(&base_url, op_secret);
+
+    // AC-1: Poll Q7 HTTP `/status` until real worker detects third OID `oid_third` and parks!
+    let park_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let parked_status = loop {
+        if let Ok(resp) = ai_client
+            .http
+            .get(format!(
+                "{base_url}/api/v1/github-sync/bindings/bind-ox117/status"
+            ))
+            .bearer_auth(op_secret)
+            .send()
+            .await
+            && resp.status() == reqwest::StatusCode::OK
+        {
+            let body: serde_json::Value = resp.json().await.expect("status json");
+            if body["state"] == "parked" {
+                break body;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < park_deadline,
+            "worker did not park binding after observing third OID"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(parked_status["binding_id"], "bind-ox117");
+    assert_eq!(parked_status["state"], "parked");
+    assert_eq!(parked_status["reason"], "remote_diverged");
+    assert_eq!(parked_status["local_main_oid"], c1_hex);
+    assert_eq!(parked_status["cursor"]["last_pushed"], oid_old);
+    let parked_gen = parked_status["cursor"]["generation"]
+        .as_i64()
+        .expect("parked generation");
+    assert!(parked_gen >= 2);
+
+    // Mark the trigger outbox row completed so post-reset background ticks stay deterministic.
+    {
+        let mono = storage_ref.mono_storage();
+        mono.base
+            .get_connection()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE github_sync_outbox SET completed_at = now() WHERE row_id = $1",
+                [outbox_row_id.into()],
+            ))
+            .await
+            .unwrap();
+    }
+
+    // AC-4 (negative case 1): Before alignment, mismatched tips fail closed with 409.
+    let (s409_before, err_before) = ai_client
+        .post_cursor_reset(
+            "bind-ox117",
+            &OperatorExpectedTipsRequest {
+                expected_remote_tip: oid_third.clone(),
+                expected_local_oid: c1_hex.clone(),
+                expected_generation: Some(parked_gen),
+            },
+        )
+        .await;
+    assert_eq!(s409_before, reqwest::StatusCode::CONFLICT);
+    assert_eq!(err_before["code"], "precondition_mismatch");
+
+    // AC-2: Test aligns remote tip out-of-band to match local `c1_hex`.
+    *tip.lock().unwrap() = c1_hex.clone();
+
+    // AC-4 (negative case 2): Stale `expected_remote_tip` (`oid_third`) still fails with 409!
+    let (s409_stale, err_stale) = ai_client
+        .post_cursor_reset(
+            "bind-ox117",
+            &OperatorExpectedTipsRequest {
+                expected_remote_tip: oid_third.clone(),
+                expected_local_oid: c1_hex.clone(),
+                expected_generation: Some(parked_gen),
+            },
+        )
+        .await;
+    assert_eq!(s409_stale, reqwest::StatusCode::CONFLICT);
+    assert_eq!(err_stale["code"], "precondition_mismatch");
+
+    // AC-2: Valid `cursor-reset` with fresh aligned `expected_remote_tip` & `expected_local_oid` -> 200!
+    let (s200_reset, reset_json) = ai_client
+        .post_cursor_reset(
+            "bind-ox117",
+            &OperatorExpectedTipsRequest {
+                expected_remote_tip: c1_hex.clone(),
+                expected_local_oid: c1_hex.clone(),
+                expected_generation: Some(parked_gen),
+            },
+        )
+        .await;
+    assert_eq!(s200_reset, reqwest::StatusCode::OK, "body={reset_json}");
+    assert_eq!(reset_json["state"], "idle");
+    assert_eq!(reset_json["last_pushed"], c1_hex);
+    assert_eq!(reset_json["generation"], parked_gen + 1);
+    assert_eq!(reset_json["outcome"], "cursor_reset");
+
+    // AC-3: Fake client reads `state = "idle"` via Q7 HTTP `/status`!
+    let (s200_idle, idle_status) = ai_client.get_status("bind-ox117").await;
+    assert_eq!(s200_idle, reqwest::StatusCode::OK);
+    assert_eq!(idle_status["state"], "idle");
+    assert!(idle_status["reason"].is_null());
+    assert_eq!(idle_status["local_main_oid"], c1_hex);
+    assert_eq!(idle_status["cursor"]["last_pushed"], c1_hex);
+    assert!(idle_status["cursor"]["in_flight_new_oid"].is_null());
+    assert_eq!(idle_status["cursor"]["generation"], parked_gen + 1);
+
+    // Zero receive-pack update commands were sent during third-OID park or cursor-reset!
+    assert!(
+        sessions.lock().unwrap().iter().all(|b| b.is_empty()),
+        "park -> align -> cursor-reset must never send receive-pack commands"
+    );
+
+    shutdown.cancel();
+    let http_res = tokio::time::timeout(Duration::from_secs(10), http_task)
+        .await
+        .expect("http shutdown bounded join")
+        .expect("no panic");
+    assert!(http_res.is_ok(), "http shutdown failed: {http_res:?}");
+
+    drop(storage_ref);
+    drop(seed_conn);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}
+
+struct SyncEventCaptureTransport {
+    delivered: Arc<Mutex<Vec<(String, bytes::Bytes)>>>,
+}
+
+impl mega2_core::github_sync::EventTransport for SyncEventCaptureTransport {
+    fn post(
+        &self,
+        target: &mega2_core::github_sync::EventTarget,
+        body: bytes::Bytes,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        mega2_core::github_sync::TransportSuccess,
+                        mega2_core::github_sync::TransportError,
+                    >,
+                > + Send,
+        >,
+    > {
+        let delivered = Arc::clone(&self.delivered);
+        let id = target.id.clone();
+        Box::pin(async move {
+            delivered.lock().unwrap().push((id, body));
+            Ok(mega2_core::github_sync::TransportSuccess::Accepted2xx { status: 200 })
+        })
+    }
+}
+
+struct SyncEventBlockingTransport {
+    posted: Arc<std::sync::atomic::AtomicUsize>,
+    release: tokio::sync::watch::Sender<bool>,
+}
+
+impl mega2_core::github_sync::EventTransport for SyncEventBlockingTransport {
+    fn post(
+        &self,
+        _target: &mega2_core::github_sync::EventTarget,
+        _body: bytes::Bytes,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        mega2_core::github_sync::TransportSuccess,
+                        mega2_core::github_sync::TransportError,
+                    >,
+                > + Send,
+        >,
+    > {
+        let posted = Arc::clone(&self.posted);
+        let mut release = self.release.subscribe();
+        Box::pin(async move {
+            posted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if !*release.borrow() {
+                let _ = release.changed().await;
+            }
+            Ok(mega2_core::github_sync::TransportSuccess::Accepted2xx { status: 200 })
+        })
+    }
+}
+
+fn build_sync_event_emitter_for_it(
+    base_cfg: &mega2_core::config::Config,
+    installation_id: &str,
+    max_in_flight: u32,
+    git_paths: &[&str],
+    transport: Arc<dyn mega2_core::github_sync::EventTransport>,
+) -> mega2_core::github_sync::StorageEventEmitter {
+    use mega2_core::{
+        config::{StorageEventsTargetConfig, secret::SecretString},
+        github_sync::{EventTarget, StorageEventEmitter},
+    };
+    let mut cfg = base_cfg.clone();
+    cfg.storage_events.enabled = true;
+    cfg.storage_events.installation_id = Some(installation_id.to_owned());
+    cfg.storage_events.max_in_flight = max_in_flight;
+    cfg.storage_events.shutdown_grace_seconds = 2;
+
+    let secret = SecretString::new(format!("hex:{}", "cd".repeat(32)));
+    let target_url = "https://events.example.invalid/ingest/sync".to_owned();
+    let target_cfg = StorageEventsTargetConfig {
+        id: "sync-hook".to_owned(),
+        url: target_url.clone(),
+        secret_ref: "vault://secret/config/default/storage_events/targets/sync-hook/hmac#value"
+            .to_owned(),
+        events: vec!["github_sync.state_changed".to_owned()],
+        git_paths: git_paths.iter().map(|p| (*p).to_owned()).collect(),
+        oci_repositories: Vec::new(),
+        lfs_paths: Vec::new(),
+        include_unscoped_lfs: false,
+    };
+    let compiled = EventTarget::compile("sync-hook", &target_url, &secret).expect("compile target");
+    StorageEventEmitter::new_with_transport(&cfg, transport, vec![(target_cfg, compiled)])
+}
+
+/// `OX-52` VER-1 (AC-1..AC-3):
+/// - Full GS-15 push + committed cursor CAS emits exactly one `pushed` event.
+/// - No-op idle sweep, failed SSH `ng` (rollback/no CAS), and stale-generation
+///   CAS failure emit zero events.
+/// - Retrying emission for the same committed transition reuses `OX-60`'s
+///   deterministic `event_id`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_worker_push_event_commit_and_noop() {
+    use git_internal::{
+        hash::HashKind,
+        internal::object::{
+            blob::Blob,
+            commit::Commit,
+            tree::{Tree, TreeItem, TreeItemMode},
+        },
+    };
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            AdmissionDisposition, GithubSyncCursorStorage, GithubSyncStateTransition,
+            GithubSyncWorker, WorkerAttemptOutcome,
+            b3_it::{
+                BindingIdentitySnapshot, GithubSyncOutboxStorage, OutboxEventKind,
+                OutboxRowCandidate, StorageConnector,
+            },
+            emit_committed_pushed_event, github_sync_event_id,
+        },
+    };
+    use sea_orm::TransactionTrait;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let zero_oid = "0".repeat(40);
+    let current_tip = Arc::new(Mutex::new(zero_oid.clone()));
+    let received_sessions = Arc::new(Mutex::new(Vec::new()));
+    let scripted = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox52.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&received_sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::clone(&scripted),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let binding = GithubSyncBinding {
+        id: "bind-ox52".to_owned(),
+        path: "/org/app".to_owned(),
+        remote: "acme/ox52".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (mut storage, cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    let emitter = build_sync_event_emitter_for_it(
+        &storage.config(),
+        "inst-ox52",
+        4,
+        &["/org/app"],
+        Arc::new(SyncEventCaptureTransport {
+            delivered: Arc::clone(&delivered),
+        }),
+    );
+    storage.set_storage_event_emitter(emitter.clone());
+
+    let worker = GithubSyncWorker::new(storage.clone(), cache, sync_cfg.clone())
+        .with_lease_ttl(Duration::from_millis(10));
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    // AC-2a: No-op idle sweep (empty outbox) emits zero events.
+    let idle = worker
+        .process_next_for_binding("bind-ox52")
+        .await
+        .expect("idle sweep");
+    assert!(matches!(idle, WorkerAttemptOutcome::Idle));
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(delivered.lock().unwrap().len(), 0);
+
+    // Seed commit c1 and enqueue outbox row.
+    let b1 = Blob::from_content_with_kind(HashKind::Sha1, "ox52-commit-1\n").unwrap();
+    let t1 = Tree::from_tree_items(vec![TreeItem::new(
+        TreeItemMode::Blob,
+        b1.id,
+        "a.txt".into(),
+    )])
+    .unwrap();
+    let c1 = Commit::from_tree_id_with_kind(HashKind::Sha1, t1.id, vec![], "ox52 c1").unwrap();
+    storage
+        .git_service
+        .save_object_from_raw(bytes::Bytes::from(b1.data.clone()))
+        .await
+        .unwrap();
+    storage
+        .mono_storage()
+        .save_mega_trees(vec![t1.clone()], c1.id, None)
+        .await
+        .unwrap();
+    storage
+        .mono_storage()
+        .save_mega_commits(vec![c1.clone()], None)
+        .await
+        .unwrap();
+
+    let identity = BindingIdentitySnapshot::capture(&sync_cfg, &binding);
+    let row1 = OutboxRowCandidate::new(
+        identity.clone(),
+        zero_oid.clone(),
+        c1.id.to_string(),
+        OutboxEventKind::Upsert,
+    )
+    .validate(HashKind::Sha1)
+    .unwrap();
+    let row1_id = {
+        let mono = storage.mono_storage();
+        let txn = mono.get_connection().begin().await.unwrap();
+        let inserted = GithubSyncOutboxStorage::insert_in_txn(&txn, 5201, &row1)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        inserted.model().row_id
+    };
+
+    // AC-2b: Failed SSH `ng` (no cursor CAS commit) emits zero events.
+    {
+        let mut ng = Vec::new();
+        ng.extend_from_slice(&pkt_line("unpack ok\n"));
+        ng.extend_from_slice(&pkt_line("ng refs/heads/main rejected\n"));
+        ng.extend_from_slice(b"0000");
+        scripted.lock().unwrap().push_back((ng, 1_u32, false));
+    }
+    let failed = worker
+        .process_next_for_binding("bind-ox52")
+        .await
+        .expect("failed attempt");
+    assert!(
+        matches!(failed, WorkerAttemptOutcome::Failed { .. }),
+        "expected Failed, got {failed:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(delivered.lock().unwrap().len(), 0);
+
+    // Wait for short test lease TTL to expire so the same pending row is retried cleanly.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+
+    // AC-1: Full GS-15 success + committed cursor CAS emits exactly one `pushed` event.
+    let pushed = worker
+        .process_next_for_binding("bind-ox52")
+        .await
+        .expect("retry push");
+    let committed_gen = match pushed {
+        WorkerAttemptOutcome::Pushed {
+            row_id,
+            new_oid,
+            generation,
+            ..
+        } => {
+            assert_eq!(row_id, row1_id);
+            assert_eq!(new_oid, c1.id.to_string());
+            generation
+        }
+        other => panic!("expected Pushed, got {other:?}"),
+    };
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while delivered.lock().unwrap().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for pushed event delivery"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let first_event = {
+        let guard = delivered.lock().unwrap();
+        assert_eq!(guard.len(), 1);
+        assert_eq!(guard[0].0, "sync-hook");
+        serde_json::from_slice::<serde_json::Value>(&guard[0].1).expect("valid JSON")
+    };
+    let expected_event_id = github_sync_event_id(
+        "inst-ox52",
+        "bind-ox52",
+        committed_gen,
+        GithubSyncStateTransition::Pushed,
+    )
+    .to_string();
+    assert_eq!(first_event["schema_version"], 1);
+    assert_eq!(first_event["event_id"], expected_event_id);
+    assert_eq!(first_event["event_type"], "github_sync.state_changed");
+    assert_eq!(first_event["source"], "git");
+    assert_eq!(first_event["scope"]["repo_path"], "/org/app");
+    assert_eq!(first_event["data"]["binding_id"], "bind-ox52");
+    assert_eq!(first_event["data"]["path"], "/org/app");
+    assert_eq!(first_event["data"]["outbox_row_id"], row1_id);
+    assert_eq!(first_event["data"]["transition"], "pushed");
+    assert!(first_event["data"]["old_oid"].is_null());
+    assert_eq!(first_event["data"]["new_oid"], c1.id.to_string());
+
+    // AC-3: Retrying event emission for the same committed transition reuses OX-60 event_id.
+    let committed_cursor = cursor_storage
+        .get_cursor("bind-ox52")
+        .await
+        .unwrap()
+        .expect("committed cursor");
+    let retry_disp = emit_committed_pushed_event(
+        &emitter,
+        &committed_cursor,
+        row1_id,
+        None,
+        &c1.id.to_string(),
+    );
+    assert_eq!(
+        retry_disp,
+        Some(AdmissionDisposition::Accepted {
+            accepted_targets: 1,
+            dropped_targets: 0,
+        })
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while delivered.lock().unwrap().len() < 2 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let retry_event = {
+        let guard = delivered.lock().unwrap();
+        serde_json::from_slice::<serde_json::Value>(&guard[1].1).expect("valid JSON")
+    };
+    assert_eq!(retry_event["event_id"], expected_event_id);
+
+    // AC-2c: Stale-generation / parked cursor emits zero `pushed` events on next row.
+    let b2 = Blob::from_content_with_kind(HashKind::Sha1, "ox52-commit-2\n").unwrap();
+    let t2 = Tree::from_tree_items(vec![TreeItem::new(
+        TreeItemMode::Blob,
+        b2.id,
+        "b.txt".into(),
+    )])
+    .unwrap();
+    let c2 = Commit::from_tree_id_with_kind(HashKind::Sha1, t2.id, vec![c1.id], "ox52 c2").unwrap();
+    storage
+        .git_service
+        .save_object_from_raw(bytes::Bytes::from(b2.data.clone()))
+        .await
+        .unwrap();
+    storage
+        .mono_storage()
+        .save_mega_trees(vec![t2.clone()], c2.id, None)
+        .await
+        .unwrap();
+    storage
+        .mono_storage()
+        .save_mega_commits(vec![c2.clone()], None)
+        .await
+        .unwrap();
+    let row2 = OutboxRowCandidate::new(
+        identity,
+        c1.id.to_string(),
+        c2.id.to_string(),
+        OutboxEventKind::Upsert,
+    )
+    .validate(HashKind::Sha1)
+    .unwrap();
+    {
+        let mono = storage.mono_storage();
+        let txn = mono.get_connection().begin().await.unwrap();
+        GithubSyncOutboxStorage::insert_in_txn(&txn, 5202, &row2)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+    }
+    // Diverge remote tip so pre-send fence parks without pushing.
+    *current_tip.lock().unwrap() = "9".repeat(40);
+    let parked = worker
+        .process_next_for_binding("bind-ox52")
+        .await
+        .expect("parked attempt");
+    assert!(
+        matches!(parked, WorkerAttemptOutcome::Parked { .. }),
+        "expected Parked, got {parked:?}"
+    );
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let pushed_count = delivered
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, body)| {
+            serde_json::from_slice::<serde_json::Value>(body)
+                .ok()
+                .and_then(|v| v["data"]["transition"].as_str().map(|s| s == "pushed"))
+                .unwrap_or(false)
+        })
+        .count();
+    assert_eq!(
+        pushed_count, 2,
+        "park without push commit must not emit a pushed event"
+    );
+
+    emitter.shutdown().await;
+    drop(worker);
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}
+
+/// `OX-52` VER-2 (AC-4):
+/// - `DroppedDisabled`, `DroppedFilter`, and `DroppedCapacity` from `OX-89`
+///   never alter the worker's committed `Pushed` result, cursor `last_pushed`,
+///   or completed outbox state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_worker_push_event_drop_preserves_result() {
+    use git_internal::{
+        hash::HashKind,
+        internal::object::{
+            blob::Blob,
+            commit::Commit,
+            tree::{Tree, TreeItem, TreeItemMode},
+        },
+    };
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            GithubSyncCursorStorage, GithubSyncWorker, StorageEventEmitter, WorkerAttemptOutcome,
+            b3_it::{
+                BindingIdentitySnapshot, GithubSyncOutboxStorage, OutboxEventKind,
+                OutboxRowCandidate, StorageConnector,
+            },
+            emit_committed_pushed_event,
+        },
+    };
+    use sea_orm::TransactionTrait;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let zero_oid = "0".repeat(40);
+    let current_tip = Arc::new(Mutex::new(zero_oid.clone()));
+    let received_sessions = Arc::new(Mutex::new(Vec::new()));
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox52-drop.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&received_sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let binding = GithubSyncBinding {
+        id: "bind-ox52-drop".to_owned(),
+        path: "/org/app".to_owned(),
+        remote: "acme/ox52-drop".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (mut storage, cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+
+    // Seed 3 sequential commits for disabled, filter, and capacity drop cases.
+    let b1 = Blob::from_content_with_kind(HashKind::Sha1, "drop-1\n").unwrap();
+    let t1 = Tree::from_tree_items(vec![TreeItem::new(
+        TreeItemMode::Blob,
+        b1.id,
+        "1.txt".into(),
+    )])
+    .unwrap();
+    let c1 = Commit::from_tree_id_with_kind(HashKind::Sha1, t1.id, vec![], "drop c1").unwrap();
+
+    let b2 = Blob::from_content_with_kind(HashKind::Sha1, "drop-2\n").unwrap();
+    let t2 = Tree::from_tree_items(vec![TreeItem::new(
+        TreeItemMode::Blob,
+        b2.id,
+        "2.txt".into(),
+    )])
+    .unwrap();
+    let c2 = Commit::from_tree_id_with_kind(HashKind::Sha1, t2.id, vec![c1.id], "drop c2").unwrap();
+
+    let b3 = Blob::from_content_with_kind(HashKind::Sha1, "drop-3\n").unwrap();
+    let t3 = Tree::from_tree_items(vec![TreeItem::new(
+        TreeItemMode::Blob,
+        b3.id,
+        "3.txt".into(),
+    )])
+    .unwrap();
+    let c3 = Commit::from_tree_id_with_kind(HashKind::Sha1, t3.id, vec![c2.id], "drop c3").unwrap();
+
+    for b in [&b1, &b2, &b3] {
+        storage
+            .git_service
+            .save_object_from_raw(bytes::Bytes::from(b.data.clone()))
+            .await
+            .unwrap();
+    }
+    for (t, c) in [(&t1, &c1), (&t2, &c2), (&t3, &c3)] {
+        storage
+            .mono_storage()
+            .save_mega_trees(vec![t.clone()], c.id, None)
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_commits(vec![c.clone()], None)
+            .await
+            .unwrap();
+    }
+
+    let identity = BindingIdentitySnapshot::capture(&sync_cfg, &binding);
+    let rows = [
+        OutboxRowCandidate::new(
+            identity.clone(),
+            zero_oid.clone(),
+            c1.id.to_string(),
+            OutboxEventKind::Upsert,
+        )
+        .validate(HashKind::Sha1)
+        .unwrap(),
+        OutboxRowCandidate::new(
+            identity.clone(),
+            c1.id.to_string(),
+            c2.id.to_string(),
+            OutboxEventKind::Upsert,
+        )
+        .validate(HashKind::Sha1)
+        .unwrap(),
+        OutboxRowCandidate::new(
+            identity,
+            c2.id.to_string(),
+            c3.id.to_string(),
+            OutboxEventKind::Upsert,
+        )
+        .validate(HashKind::Sha1)
+        .unwrap(),
+    ];
+    {
+        let mono = storage.mono_storage();
+        let txn = mono.get_connection().begin().await.unwrap();
+        for (idx, row) in rows.iter().enumerate() {
+            GithubSyncOutboxStorage::insert_in_txn(&txn, 5210 + idx as i64, row)
+                .await
+                .unwrap();
+        }
+        txn.commit().await.unwrap();
+    }
+
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    // Case 1: DroppedDisabled preserves committed push result.
+    let disabled_emitter = StorageEventEmitter::from_config_disabled(&storage.config());
+    storage.set_storage_event_emitter(disabled_emitter.clone());
+    let worker1 = GithubSyncWorker::new(storage.clone(), Arc::clone(&cache), sync_cfg.clone());
+    let out1 = worker1
+        .process_next_for_binding("bind-ox52-drop")
+        .await
+        .expect("push under disabled emitter");
+    assert!(matches!(
+        out1,
+        WorkerAttemptOutcome::Pushed { ref new_oid, .. } if new_oid == &c1.id.to_string()
+    ));
+    assert_eq!(disabled_emitter.drop_counts().disabled, 1);
+    let cur1 = cursor_storage
+        .get_cursor("bind-ox52-drop")
+        .await
+        .unwrap()
+        .expect("cursor after disabled drop");
+    assert_eq!(
+        cur1.last_pushed.as_deref(),
+        Some(c1.id.to_string().as_str())
+    );
+
+    // Case 2: DroppedFilter (target watches /other/path) preserves committed push result.
+    let filter_emitter = build_sync_event_emitter_for_it(
+        &storage.config(),
+        "inst-ox52",
+        4,
+        &["/other/path"],
+        Arc::new(SyncEventCaptureTransport {
+            delivered: Arc::new(Mutex::new(Vec::new())),
+        }),
+    );
+    storage.set_storage_event_emitter(filter_emitter.clone());
+    let worker2 = GithubSyncWorker::new(storage.clone(), Arc::clone(&cache), sync_cfg.clone());
+    let out2 = worker2
+        .process_next_for_binding("bind-ox52-drop")
+        .await
+        .expect("push under filter drop");
+    assert!(matches!(
+        out2,
+        WorkerAttemptOutcome::Pushed { ref new_oid, .. } if new_oid == &c2.id.to_string()
+    ));
+    assert_eq!(filter_emitter.drop_counts().filter, 1);
+    let cur2 = cursor_storage
+        .get_cursor("bind-ox52-drop")
+        .await
+        .unwrap()
+        .expect("cursor after filter drop");
+    assert_eq!(
+        cur2.last_pushed.as_deref(),
+        Some(c2.id.to_string().as_str())
+    );
+    filter_emitter.shutdown().await;
+
+    // Case 3: DroppedCapacity (max_in_flight=1 saturated by blocked delivery) preserves push result.
+    let posted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (release_tx, _) = tokio::sync::watch::channel(false);
+    let cap_emitter = build_sync_event_emitter_for_it(
+        &storage.config(),
+        "inst-ox52",
+        1,
+        &["/org/app"],
+        Arc::new(SyncEventBlockingTransport {
+            posted: Arc::clone(&posted),
+            release: release_tx.clone(),
+        }),
+    );
+    // Saturate the single in-flight slot before the worker pushes c3.
+    let _ = emit_committed_pushed_event(&cap_emitter, &cur2, 1, None, &c2.id.to_string());
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while posted.load(std::sync::atomic::Ordering::SeqCst) < 1 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    storage.set_storage_event_emitter(cap_emitter.clone());
+    let worker3 = GithubSyncWorker::new(storage.clone(), cache, sync_cfg);
+    let out3 = worker3
+        .process_next_for_binding("bind-ox52-drop")
+        .await
+        .expect("push under capacity drop");
+    assert!(matches!(
+        out3,
+        WorkerAttemptOutcome::Pushed { ref new_oid, .. } if new_oid == &c3.id.to_string()
+    ));
+    assert_eq!(cap_emitter.drop_counts().capacity, 1);
+    let cur3 = cursor_storage
+        .get_cursor("bind-ox52-drop")
+        .await
+        .unwrap()
+        .expect("cursor after capacity drop");
+    assert_eq!(
+        cur3.last_pushed.as_deref(),
+        Some(c3.id.to_string().as_str())
+    );
+
+    let _ = release_tx.send(true);
+    cap_emitter.shutdown().await;
+    drop(worker1);
+    drop(worker2);
+    drop(worker3);
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}
+
+/// `OX-112` VER-1 (AC-1..AC-3):
+/// - Committed worker pre-send policy abort (remote divergence) emits exactly
+///   one `aborted` event without running receive-pack commands.
+/// - Re-attempting on an already-parked binding (no state change) and
+///   uncommitted/stale-generation checks emit zero `aborted` events.
+/// - Retrying emission for the same committed abort reuses `OX-60`'s
+///   deterministic `event_id`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_worker_policy_abort_event_commit_and_noop() {
+    use git_internal::{
+        hash::HashKind,
+        internal::object::{
+            blob::Blob,
+            commit::Commit,
+            tree::{Tree, TreeItem, TreeItemMode},
+        },
+    };
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            AdmissionDisposition, GithubSyncCursorStorage, GithubSyncStateTransition,
+            GithubSyncWorker, WorkerAttemptOutcome,
+            b3_it::{
+                BindingIdentitySnapshot, GithubSyncOutboxStorage, OutboxEventKind,
+                OutboxRowCandidate, StorageConnector,
+            },
+            emit_committed_policy_abort_event, github_sync_event_id,
+        },
+    };
+    use sea_orm::TransactionTrait;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let third_oid = "9".repeat(40);
+    let zero_oid = "0".repeat(40);
+    let current_tip = Arc::new(Mutex::new(third_oid.clone()));
+    let received_sessions = Arc::new(Mutex::new(Vec::new()));
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox112.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&received_sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let binding = GithubSyncBinding {
+        id: "bind-ox112".to_owned(),
+        path: "/org/app".to_owned(),
+        remote: "acme/ox112".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (mut storage, cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    let emitter = build_sync_event_emitter_for_it(
+        &storage.config(),
+        "inst-ox112",
+        4,
+        &["/org/app"],
+        Arc::new(SyncEventCaptureTransport {
+            delivered: Arc::clone(&delivered),
+        }),
+    );
+    storage.set_storage_event_emitter(emitter.clone());
+
+    let worker = GithubSyncWorker::new(storage.clone(), cache, sync_cfg.clone())
+        .with_lease_ttl(Duration::from_millis(10));
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    // AC-2a: No pending row -> Idle -> zero events.
+    let idle = worker
+        .process_next_for_binding("bind-ox112")
+        .await
+        .expect("idle");
+    assert!(matches!(idle, WorkerAttemptOutcome::Idle));
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(delivered.lock().unwrap().len(), 0);
+
+    // Seed c1 and enqueue outbox row while remote already advertises third_oid.
+    let b1 = Blob::from_content_with_kind(HashKind::Sha1, "ox112-c1\n").unwrap();
+    let t1 = Tree::from_tree_items(vec![TreeItem::new(
+        TreeItemMode::Blob,
+        b1.id,
+        "a.txt".into(),
+    )])
+    .unwrap();
+    let c1 = Commit::from_tree_id_with_kind(HashKind::Sha1, t1.id, vec![], "ox112 c1").unwrap();
+    storage
+        .git_service
+        .save_object_from_raw(bytes::Bytes::from(b1.data.clone()))
+        .await
+        .unwrap();
+    storage
+        .mono_storage()
+        .save_mega_trees(vec![t1], c1.id, None)
+        .await
+        .unwrap();
+    storage
+        .mono_storage()
+        .save_mega_commits(vec![c1.clone()], None)
+        .await
+        .unwrap();
+
+    let identity = BindingIdentitySnapshot::capture(&sync_cfg, &binding);
+    let row1 = OutboxRowCandidate::new(
+        identity,
+        zero_oid.clone(),
+        c1.id.to_string(),
+        OutboxEventKind::Upsert,
+    )
+    .validate(HashKind::Sha1)
+    .unwrap();
+    let row1_id = {
+        let mono = storage.mono_storage();
+        let txn = mono.get_connection().begin().await.unwrap();
+        let inserted = GithubSyncOutboxStorage::insert_in_txn(&txn, 11201, &row1)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        inserted.model().row_id
+    };
+
+    // AC-1: Pre-send policy abort commits park CAS and emits exactly one `aborted`
+    // event with zero receive-pack update commands sent.
+    let parked_out = worker
+        .process_next_for_binding("bind-ox112")
+        .await
+        .expect("policy abort attempt");
+    assert!(
+        matches!(parked_out, WorkerAttemptOutcome::Parked { row_id, .. } if row_id == row1_id),
+        "expected Parked, got {parked_out:?}"
+    );
+    assert!(
+        received_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|s| s.is_empty()),
+        "pre-send policy abort must never send receive-pack commands"
+    );
+
+    let parked_cursor = cursor_storage
+        .get_cursor("bind-ox112")
+        .await
+        .unwrap()
+        .expect("parked cursor");
+    assert_eq!(parked_cursor.state, "parked");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while delivered.lock().unwrap().is_empty() {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let first_event = {
+        let guard = delivered.lock().unwrap();
+        assert_eq!(guard.len(), 1);
+        serde_json::from_slice::<serde_json::Value>(&guard[0].1).expect("valid JSON")
+    };
+    let expected_event_id = github_sync_event_id(
+        "inst-ox112",
+        "bind-ox112",
+        parked_cursor.generation,
+        GithubSyncStateTransition::Aborted,
+    )
+    .to_string();
+    assert_eq!(first_event["event_id"], expected_event_id);
+    assert_eq!(first_event["event_type"], "github_sync.state_changed");
+    assert_eq!(first_event["data"]["transition"], "aborted");
+    assert_eq!(first_event["data"]["binding_id"], "bind-ox112");
+    assert_eq!(first_event["data"]["path"], "/org/app");
+    assert_eq!(first_event["data"]["outbox_row_id"], row1_id);
+    assert_eq!(
+        first_event["data"]["reason"],
+        "policy_abort_remote_diverged"
+    );
+    assert_eq!(first_event["data"]["observed_remote_oid"], third_oid);
+
+    // AC-2b: Re-attempting after lease expiry on the already-parked binding
+    // causes zero state change and emits zero new events.
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    let second_out = worker
+        .process_next_for_binding("bind-ox112")
+        .await
+        .expect("already parked attempt");
+    assert!(matches!(second_out, WorkerAttemptOutcome::Parked { .. }));
+    let cursor_after_noop = cursor_storage
+        .get_cursor("bind-ox112")
+        .await
+        .unwrap()
+        .expect("cursor unchanged");
+    assert_eq!(cursor_after_noop.generation, parked_cursor.generation);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        delivered.lock().unwrap().len(),
+        1,
+        "already-parked no-op must not emit a duplicate aborted event"
+    );
+
+    // AC-2c: Failed park CAS (stale generation) returns Err and emits zero events.
+    assert!(
+        cursor_storage
+            .park_binding("bind-ox112", parked_cursor.generation + 99, "stale cas")
+            .await
+            .is_err()
+    );
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    assert_eq!(delivered.lock().unwrap().len(), 1);
+
+    // AC-3: Retrying emission for the same committed abort reuses OX-60 event_id.
+    let retry_disp = emit_committed_policy_abort_event(
+        &emitter,
+        &parked_cursor,
+        Some(row1_id),
+        "policy_abort_remote_diverged",
+        None,
+        Some(&c1.id.to_string()),
+        Some(&third_oid),
+    );
+    assert_eq!(
+        retry_disp,
+        Some(AdmissionDisposition::Accepted {
+            accepted_targets: 1,
+            dropped_targets: 0,
+        })
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while delivered.lock().unwrap().len() < 2 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let retry_event = {
+        let guard = delivered.lock().unwrap();
+        serde_json::from_slice::<serde_json::Value>(&guard[1].1).expect("valid JSON")
+    };
+    assert_eq!(retry_event["event_id"], expected_event_id);
+
+    emitter.shutdown().await;
+    drop(worker);
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}
+
+/// `OX-112` VER-2 (AC-4):
+/// - `DroppedDisabled`, `DroppedFilter`, and `DroppedCapacity` from `OX-89`
+///   never alter the committed pre-send policy abort parked cursor state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn sync_policy_abort_event_drop_preserves_state() {
+    use git_internal::{
+        hash::HashKind,
+        internal::object::{
+            blob::Blob,
+            commit::Commit,
+            tree::{Tree, TreeItem, TreeItemMode},
+        },
+    };
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            GithubSyncCursorStorage, GithubSyncWorker, StorageEventEmitter, WorkerAttemptOutcome,
+            b3_it::{
+                BindingIdentitySnapshot, GithubSyncOutboxStorage, OutboxEventKind,
+                OutboxRowCandidate, StorageConnector,
+            },
+            emit_committed_policy_abort_event,
+        },
+    };
+    use sea_orm::TransactionTrait;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let third_oid = "8".repeat(40);
+    let zero_oid = "0".repeat(40);
+    let current_tip = Arc::new(Mutex::new(third_oid.clone()));
+    let received_sessions = Arc::new(Mutex::new(Vec::new()));
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox112-drop.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&received_sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let bindings = [
+        GithubSyncBinding {
+            id: "bind-ox112-disabled".to_owned(),
+            path: "/org/a".to_owned(),
+            remote: "acme/ox112-drop".to_owned(),
+        },
+        GithubSyncBinding {
+            id: "bind-ox112-filter".to_owned(),
+            path: "/org/b".to_owned(),
+            remote: "acme/ox112-drop".to_owned(),
+        },
+        GithubSyncBinding {
+            id: "bind-ox112-cap".to_owned(),
+            path: "/org/c".to_owned(),
+            remote: "acme/ox112-drop".to_owned(),
+        },
+    ];
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: bindings.to_vec(),
+        ..GithubSyncConfig::default()
+    };
+    let (mut storage, cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+
+    let b1 = Blob::from_content_with_kind(HashKind::Sha1, "ox112-drop\n").unwrap();
+    let t1 = Tree::from_tree_items(vec![TreeItem::new(
+        TreeItemMode::Blob,
+        b1.id,
+        "a.txt".into(),
+    )])
+    .unwrap();
+    let c1 = Commit::from_tree_id_with_kind(HashKind::Sha1, t1.id, vec![], "ox112 drop").unwrap();
+    storage
+        .git_service
+        .save_object_from_raw(bytes::Bytes::from(b1.data.clone()))
+        .await
+        .unwrap();
+    storage
+        .mono_storage()
+        .save_mega_trees(vec![t1], c1.id, None)
+        .await
+        .unwrap();
+    storage
+        .mono_storage()
+        .save_mega_commits(vec![c1.clone()], None)
+        .await
+        .unwrap();
+
+    {
+        let mono = storage.mono_storage();
+        let txn = mono.get_connection().begin().await.unwrap();
+        for (idx, binding) in bindings.iter().enumerate() {
+            let identity = BindingIdentitySnapshot::capture(&sync_cfg, binding);
+            let row = OutboxRowCandidate::new(
+                identity,
+                zero_oid.clone(),
+                c1.id.to_string(),
+                OutboxEventKind::Upsert,
+            )
+            .validate(HashKind::Sha1)
+            .unwrap();
+            GithubSyncOutboxStorage::insert_in_txn(&txn, 11220 + idx as i64, &row)
+                .await
+                .unwrap();
+        }
+        txn.commit().await.unwrap();
+    }
+
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    // Case 1: DroppedDisabled preserves parked abort state.
+    let disabled_emitter = StorageEventEmitter::from_config_disabled(&storage.config());
+    storage.set_storage_event_emitter(disabled_emitter.clone());
+    let worker1 = GithubSyncWorker::new(storage.clone(), Arc::clone(&cache), sync_cfg.clone());
+    let out1 = worker1
+        .process_next_for_binding("bind-ox112-disabled")
+        .await
+        .expect("abort under disabled emitter");
+    assert!(matches!(out1, WorkerAttemptOutcome::Parked { .. }));
+    assert_eq!(disabled_emitter.drop_counts().disabled, 1);
+    let cur1 = cursor_storage
+        .get_cursor("bind-ox112-disabled")
+        .await
+        .unwrap()
+        .expect("parked cursor 1");
+    assert_eq!(cur1.state, "parked");
+
+    // Case 2: DroppedFilter preserves parked abort state.
+    let filter_emitter = build_sync_event_emitter_for_it(
+        &storage.config(),
+        "inst-ox112",
+        4,
+        &["/unrelated/path"],
+        Arc::new(SyncEventCaptureTransport {
+            delivered: Arc::new(Mutex::new(Vec::new())),
+        }),
+    );
+    storage.set_storage_event_emitter(filter_emitter.clone());
+    let worker2 = GithubSyncWorker::new(storage.clone(), Arc::clone(&cache), sync_cfg.clone());
+    let out2 = worker2
+        .process_next_for_binding("bind-ox112-filter")
+        .await
+        .expect("abort under filter drop");
+    assert!(matches!(out2, WorkerAttemptOutcome::Parked { .. }));
+    assert_eq!(filter_emitter.drop_counts().filter, 1);
+    let cur2 = cursor_storage
+        .get_cursor("bind-ox112-filter")
+        .await
+        .unwrap()
+        .expect("parked cursor 2");
+    assert_eq!(cur2.state, "parked");
+    filter_emitter.shutdown().await;
+
+    // Case 3: DroppedCapacity preserves parked abort state.
+    let posted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (release_tx, _) = tokio::sync::watch::channel(false);
+    let cap_emitter = build_sync_event_emitter_for_it(
+        &storage.config(),
+        "inst-ox112",
+        1,
+        &["/org"],
+        Arc::new(SyncEventBlockingTransport {
+            posted: Arc::clone(&posted),
+            release: release_tx.clone(),
+        }),
+    );
+    let _ = emit_committed_policy_abort_event(
+        &cap_emitter,
+        &cur2,
+        None,
+        "policy_abort_remote_diverged",
+        None,
+        None,
+        Some(&third_oid),
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while posted.load(std::sync::atomic::Ordering::SeqCst) < 1 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    storage.set_storage_event_emitter(cap_emitter.clone());
+    let worker3 = GithubSyncWorker::new(storage.clone(), cache, sync_cfg);
+    let out3 = worker3
+        .process_next_for_binding("bind-ox112-cap")
+        .await
+        .expect("abort under capacity drop");
+    assert!(matches!(out3, WorkerAttemptOutcome::Parked { .. }));
+    assert_eq!(cap_emitter.drop_counts().capacity, 1);
+    let cur3 = cursor_storage
+        .get_cursor("bind-ox112-cap")
+        .await
+        .unwrap()
+        .expect("parked cursor 3");
+    assert_eq!(cur3.state, "parked");
+    assert!(
+        received_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|s| s.is_empty()),
+        "drop cases must never send receive-pack commands"
+    );
+
+    let _ = release_tx.send(true);
+    cap_emitter.shutdown().await;
+    drop(worker1);
+    drop(worker2);
+    drop(worker3);
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}
+
+/// `OX-62` VER-1 (AC-1..AC-4):
+/// - Active `in_flight` operator `abort` commits CAS, passes `OX-113`
+///   eligibility, and emits exactly one `aborted` event.
+/// - Ineligible no-op states (`parked`, `idle`, `disabled`) return HTTP 200
+///   without invoking `OX-89` admission at all (zero deliveries and zero drop
+///   count increments).
+/// - Retrying emission for the same committed abort transition reuses `OX-60`'s
+///   deterministic `event_id`.
+/// - `OX-89` `DroppedDisabled`, `DroppedFilter`, and `DroppedCapacity` drops do
+///   not alter the HTTP 200 response or committed parked cursor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn operator_abort_event_commit_noop_and_drop() {
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig, GithubSyncOperatorToken},
+        github_sync::{
+            AdmissionDisposition, CommittedAbortTransition, GithubSyncCursorStorage,
+            GithubSyncStateTransition, PrepareIntentRequest, StorageEventEmitter, SyncIntentKey,
+            TracingOperatorAuditSink, emit_committed_operator_abort_event, execute_operator_abort,
+            github_sync_event_id,
+        },
+    };
+
+    let _hold = IT_HOLD.lock().await;
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let bindings = vec![
+        GithubSyncBinding {
+            id: "bind-ox62-ok".to_owned(),
+            path: "/org/ox62-ok".to_owned(),
+            remote: "acme/ox62".to_owned(),
+        },
+        GithubSyncBinding {
+            id: "bind-ox62-idle".to_owned(),
+            path: "/org/ox62-idle".to_owned(),
+            remote: "acme/ox62".to_owned(),
+        },
+        GithubSyncBinding {
+            id: "bind-ox62-disabled-drop".to_owned(),
+            path: "/org/ox62-dis".to_owned(),
+            remote: "acme/ox62".to_owned(),
+        },
+        GithubSyncBinding {
+            id: "bind-ox62-filter-drop".to_owned(),
+            path: "/org/ox62-flt".to_owned(),
+            remote: "acme/ox62".to_owned(),
+        },
+        GithubSyncBinding {
+            id: "bind-ox62-cap-drop".to_owned(),
+            path: "/org/ox62-cap".to_owned(),
+            remote: "acme/ox62".to_owned(),
+        },
+    ];
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: "127.0.0.1:22".to_owned(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: "ssh-ed25519 AAAA".to_owned(),
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings,
+        operator_tokens: vec![GithubSyncOperatorToken {
+            name: "ops-ox62".to_owned(),
+            token: "ox62-operator-secret".to_owned(),
+            bindings: vec!["*".to_owned()],
+            actions: vec!["abort".to_owned(), "status".to_owned()],
+        }],
+        ..GithubSyncConfig::default()
+    };
+    let (mut storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::AUTHORIZATION,
+        axum::http::HeaderValue::from_static("Bearer ox62-operator-secret"),
+    );
+
+    let zero_oid = "0".repeat(40);
+    let new_oid = "a".repeat(40);
+
+    // Seed active in-flight intent on bind-ox62-ok.
+    cursor_storage
+        .prepare_in_flight_intent(&PrepareIntentRequest {
+            key: SyncIntentKey {
+                binding_id: "bind-ox62-ok".to_owned(),
+                remote: "acme/ox62".to_owned(),
+                local_oid: new_oid.clone(),
+                remote_old: zero_oid.clone(),
+            },
+            path: "/org/ox62-ok".to_owned(),
+            config_identity: Some("cfg-ox62".to_owned()),
+            outbox_row_id: Some(6201),
+        })
+        .await
+        .expect("prepare in_flight ok");
+
+    // AC-1: Active in_flight abort commits CAS and emits exactly one `aborted` event.
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    let emitter = build_sync_event_emitter_for_it(
+        &storage.config(),
+        "inst-ox62",
+        4,
+        &["/org/ox62-ok"],
+        Arc::new(SyncEventCaptureTransport {
+            delivered: Arc::clone(&delivered),
+        }),
+    );
+    storage.set_storage_event_emitter(emitter.clone());
+
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancelled_flag = Arc::clone(&cancelled);
+    let (status, dto) = execute_operator_abort(
+        &storage,
+        &headers,
+        "bind-ox62-ok",
+        move |_| {
+            cancelled_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        },
+        &TracingOperatorAuditSink,
+    )
+    .await
+    .expect("stateful abort 200");
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(dto.outcome, "aborted");
+    assert!(cancelled.load(std::sync::atomic::Ordering::SeqCst));
+
+    let parked_cursor = cursor_storage
+        .get_cursor("bind-ox62-ok")
+        .await
+        .unwrap()
+        .expect("parked cursor");
+    assert_eq!(parked_cursor.state, "parked");
+    assert_eq!(parked_cursor.park_reason.as_deref(), Some("operator_abort"));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while delivered.lock().unwrap().is_empty() {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let first_event = {
+        let guard = delivered.lock().unwrap();
+        assert_eq!(guard.len(), 1);
+        serde_json::from_slice::<serde_json::Value>(&guard[0].1).expect("valid JSON")
+    };
+    let expected_event_id = github_sync_event_id(
+        "inst-ox62",
+        "bind-ox62-ok",
+        parked_cursor.generation,
+        GithubSyncStateTransition::Aborted,
+    )
+    .to_string();
+    assert_eq!(first_event["event_id"], expected_event_id);
+    assert_eq!(first_event["event_type"], "github_sync.state_changed");
+    assert_eq!(first_event["data"]["transition"], "aborted");
+    assert_eq!(first_event["data"]["binding_id"], "bind-ox62-ok");
+    assert_eq!(first_event["data"]["path"], "/org/ox62-ok");
+    assert_eq!(first_event["data"]["reason"], "operator_abort");
+    assert_eq!(first_event["data"]["new_oid"], new_oid);
+
+    // AC-3: Retrying emission for the same committed abort transition reuses OX-60 event_id.
+    let retry_disp = emit_committed_operator_abort_event(
+        &emitter,
+        &parked_cursor,
+        CommittedAbortTransition {
+            generation: parked_cursor.generation,
+        },
+    );
+    assert_eq!(
+        retry_disp,
+        Some(AdmissionDisposition::Accepted {
+            accepted_targets: 1,
+            dropped_targets: 0,
+        })
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while delivered.lock().unwrap().len() < 2 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let retry_event = {
+        let guard = delivered.lock().unwrap();
+        serde_json::from_slice::<serde_json::Value>(&guard[1].1).expect("valid JSON")
+    };
+    assert_eq!(retry_event["event_id"], expected_event_id);
+    emitter.shutdown().await;
+
+    // AC-2: Idempotent `parked` and `idle` no-op aborts MUST NOT call OX-89 admission
+    // at all (verified by zero drop_counts increment even on a disabled emitter!).
+    let probe_disabled = StorageEventEmitter::from_config_disabled(&storage.config());
+    storage.set_storage_event_emitter(probe_disabled.clone());
+
+    let (status_noop_parked, dto_noop_parked) = execute_operator_abort(
+        &storage,
+        &headers,
+        "bind-ox62-ok",
+        |_| panic!("idempotent parked abort must not cancel worker"),
+        &TracingOperatorAuditSink,
+    )
+    .await
+    .expect("idempotent parked 200");
+    assert_eq!(status_noop_parked, axum::http::StatusCode::OK);
+    assert_eq!(dto_noop_parked.outcome, "noop_parked");
+    assert_eq!(
+        probe_disabled.drop_counts().disabled,
+        0,
+        "ineligible parked no-op must never call OX-89 admission"
+    );
+
+    let (status_noop_idle, dto_noop_idle) = execute_operator_abort(
+        &storage,
+        &headers,
+        "bind-ox62-idle",
+        |_| panic!("idempotent idle abort must not cancel worker"),
+        &TracingOperatorAuditSink,
+    )
+    .await
+    .expect("idempotent idle 200");
+    assert_eq!(status_noop_idle, axum::http::StatusCode::OK);
+    assert_eq!(dto_noop_idle.outcome, "noop_idle");
+    assert_eq!(
+        probe_disabled.drop_counts().disabled,
+        0,
+        "ineligible idle no-op must never call OX-89 admission"
+    );
+
+    // AC-4: OX-89 drops (disabled, filter, capacity) do not alter HTTP 200 or parked cursor.
+    for (bid, path) in [
+        ("bind-ox62-disabled-drop", "/org/ox62-dis"),
+        ("bind-ox62-filter-drop", "/org/ox62-flt"),
+        ("bind-ox62-cap-drop", "/org/ox62-cap"),
+    ] {
+        cursor_storage
+            .prepare_in_flight_intent(&PrepareIntentRequest {
+                key: SyncIntentKey {
+                    binding_id: bid.to_owned(),
+                    remote: "acme/ox62".to_owned(),
+                    local_oid: new_oid.clone(),
+                    remote_old: zero_oid.clone(),
+                },
+                path: path.to_owned(),
+                config_identity: Some("cfg-ox62".to_owned()),
+                outbox_row_id: Some(6202),
+            })
+            .await
+            .expect("prepare drop binding");
+    }
+
+    // Drop case 1: DroppedDisabled.
+    let dis_emitter = StorageEventEmitter::from_config_disabled(&storage.config());
+    storage.set_storage_event_emitter(dis_emitter.clone());
+    let (s_dis, d_dis) = execute_operator_abort(
+        &storage,
+        &headers,
+        "bind-ox62-disabled-drop",
+        |_| {},
+        &TracingOperatorAuditSink,
+    )
+    .await
+    .expect("abort under disabled drop");
+    assert_eq!(s_dis, axum::http::StatusCode::OK);
+    assert_eq!(d_dis.outcome, "aborted");
+    assert_eq!(dis_emitter.drop_counts().disabled, 1);
+    assert_eq!(
+        cursor_storage
+            .get_cursor("bind-ox62-disabled-drop")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "parked"
+    );
+
+    // Drop case 2: DroppedFilter.
+    let flt_emitter = build_sync_event_emitter_for_it(
+        &storage.config(),
+        "inst-ox62",
+        4,
+        &["/unrelated/path"],
+        Arc::new(SyncEventCaptureTransport {
+            delivered: Arc::new(Mutex::new(Vec::new())),
+        }),
+    );
+    storage.set_storage_event_emitter(flt_emitter.clone());
+    let (s_flt, d_flt) = execute_operator_abort(
+        &storage,
+        &headers,
+        "bind-ox62-filter-drop",
+        |_| {},
+        &TracingOperatorAuditSink,
+    )
+    .await
+    .expect("abort under filter drop");
+    assert_eq!(s_flt, axum::http::StatusCode::OK);
+    assert_eq!(d_flt.outcome, "aborted");
+    assert_eq!(flt_emitter.drop_counts().filter, 1);
+    assert_eq!(
+        cursor_storage
+            .get_cursor("bind-ox62-filter-drop")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "parked"
+    );
+    flt_emitter.shutdown().await;
+
+    // Drop case 3: DroppedCapacity.
+    let posted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (release_tx, _) = tokio::sync::watch::channel(false);
+    let cap_emitter = build_sync_event_emitter_for_it(
+        &storage.config(),
+        "inst-ox62",
+        1,
+        &["/org"],
+        Arc::new(SyncEventBlockingTransport {
+            posted: Arc::clone(&posted),
+            release: release_tx.clone(),
+        }),
+    );
+    let _ = emit_committed_operator_abort_event(
+        &cap_emitter,
+        &parked_cursor,
+        CommittedAbortTransition {
+            generation: parked_cursor.generation,
+        },
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while posted.load(std::sync::atomic::Ordering::SeqCst) < 1 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    storage.set_storage_event_emitter(cap_emitter.clone());
+    let (s_cap, d_cap) = execute_operator_abort(
+        &storage,
+        &headers,
+        "bind-ox62-cap-drop",
+        |_| {},
+        &TracingOperatorAuditSink,
+    )
+    .await
+    .expect("abort under capacity drop");
+    assert_eq!(s_cap, axum::http::StatusCode::OK);
+    assert_eq!(d_cap.outcome, "aborted");
+    assert_eq!(cap_emitter.drop_counts().capacity, 1);
+    assert_eq!(
+        cursor_storage
+            .get_cursor("bind-ox62-cap-drop")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "parked"
+    );
+
+    let _ = release_tx.send(true);
+    cap_emitter.shutdown().await;
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}
+
+/// `OX-90` VER-1 (AC-1, AC-3):
+/// - Real wired operator `force` returning `OX-114` `Some(CommittedOperatorPushTransition)`
+///   emits exactly one `pushed` event owned solely by the operator route (not
+///   duplicated by the ordinary worker).
+/// - Retrying emission for the same committed transition reuses `OX-60`'s
+///   deterministic `event_id`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn operator_force_event_commit_and_retry() {
+    use git_internal::{
+        hash::HashKind,
+        internal::object::{
+            blob::Blob,
+            commit::Commit,
+            tree::{Tree, TreeItem, TreeItemMode},
+        },
+    };
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig, GithubSyncOperatorToken},
+        github_sync::{
+            AdmissionDisposition, CommittedOperatorPushTransition, GithubSyncCursorStorage,
+            GithubSyncStateTransition, GithubSyncWorker, OperatorExpectedTipsRequest,
+            TracingOperatorAuditSink, WorkerAttemptOutcome,
+            b3_it::{
+                BindingIdentitySnapshot, GithubSyncOutboxStorage, OutboxEventKind,
+                OutboxRowCandidate, StorageConnector,
+            },
+            emit_committed_operator_force_event, execute_operator_force, github_sync_event_id,
+        },
+    };
+    use sea_orm::TransactionTrait;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let zero_oid = "0".repeat(40);
+    let current_tip = Arc::new(Mutex::new(zero_oid.clone()));
+    let received_sessions = Arc::new(Mutex::new(Vec::new()));
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox90.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&received_sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let binding = GithubSyncBinding {
+        id: "bind-ox90".to_owned(),
+        path: "/org/ox90".to_owned(),
+        remote: "acme/ox90".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding.clone()],
+        operator_tokens: vec![GithubSyncOperatorToken {
+            name: "ops-ox90-force".to_owned(),
+            token: "ox90-force-secret".to_owned(),
+            bindings: vec!["bind-ox90".to_owned()],
+            actions: vec!["status".to_owned(), "force".to_owned()],
+        }],
+        ..GithubSyncConfig::default()
+    };
+    let (mut storage, cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+
+    // Seed c1 (previously pushed) and c2 (local native main to force-push).
+    let b1 = Blob::from_content_with_kind(HashKind::Sha1, "ox90-c1\n").unwrap();
+    let t1 = Tree::from_tree_items(vec![TreeItem::new(
+        TreeItemMode::Blob,
+        b1.id,
+        "a.txt".into(),
+    )])
+    .unwrap();
+    let c1 = Commit::from_tree_id_with_kind(HashKind::Sha1, t1.id, vec![], "ox90 c1").unwrap();
+
+    let b2 = Blob::from_content_with_kind(HashKind::Sha1, "ox90-c2\n").unwrap();
+    let t2 = Tree::from_tree_items(vec![TreeItem::new(
+        TreeItemMode::Blob,
+        b2.id,
+        "b.txt".into(),
+    )])
+    .unwrap();
+    let c2 = Commit::from_tree_id_with_kind(HashKind::Sha1, t2.id, vec![c1.id], "ox90 c2").unwrap();
+
+    for b in [&b1, &b2] {
+        storage
+            .git_service
+            .save_object_from_raw(bytes::Bytes::from(b.data.clone()))
+            .await
+            .unwrap();
+    }
+    for (t, c) in [(&t1, &c1), (&t2, &c2)] {
+        storage
+            .mono_storage()
+            .save_mega_trees(vec![t.clone()], c.id, None)
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_commits(vec![c.clone()], None)
+            .await
+            .unwrap();
+    }
+
+    // Push c1 first with a disabled emitter so cursor starts at `last_pushed = c1`.
+    let identity = BindingIdentitySnapshot::capture(&sync_cfg, &binding);
+    let row1 = OutboxRowCandidate::new(
+        identity,
+        zero_oid.clone(),
+        c1.id.to_string(),
+        OutboxEventKind::Upsert,
+    )
+    .validate(HashKind::Sha1)
+    .unwrap();
+    {
+        let mono = storage.mono_storage();
+        let txn = mono.get_connection().begin().await.unwrap();
+        GithubSyncOutboxStorage::insert_in_txn(&txn, 9001, &row1)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+    }
+    let worker = GithubSyncWorker::new(storage.clone(), Arc::clone(&cache), sync_cfg.clone());
+    let first = worker
+        .process_next_for_binding("bind-ox90")
+        .await
+        .expect("seed push c1");
+    assert!(matches!(first, WorkerAttemptOutcome::Pushed { .. }));
+
+    // Park the binding with remote diverged to a third OID and advance local native main to c2.
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+    let cur_before_park = cursor_storage
+        .get_cursor("bind-ox90")
+        .await
+        .unwrap()
+        .expect("cursor after c1");
+    let parked = cursor_storage
+        .park_binding("bind-ox90", cur_before_park.generation, "remote_diverged")
+        .await
+        .expect("park binding");
+    let third_oid = "7".repeat(40);
+    *current_tip.lock().unwrap() = third_oid.clone();
+    let now = chrono::Utc::now().naive_utc();
+    storage
+        .mono_storage()
+        .save_refs(
+            mega2_core::mega_refs::Model {
+                id: 90010,
+                path: "/org/ox90".to_owned(),
+                ref_name: "refs/heads/main".to_owned(),
+                ref_commit_hash: c2.id.to_string(),
+                ref_tree_hash: t2.id.to_string(),
+                created_at: now,
+                updated_at: now,
+                is_cl: false,
+            },
+            None,
+        )
+        .await
+        .expect("seed local main c2");
+
+    // Install capturing emitter BEFORE invoking wired operator `force`.
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    let emitter = build_sync_event_emitter_for_it(
+        &storage.config(),
+        "inst-ox90",
+        4,
+        &["/org/ox90"],
+        Arc::new(SyncEventCaptureTransport {
+            delivered: Arc::clone(&delivered),
+        }),
+    );
+    storage.set_storage_event_emitter(emitter.clone());
+
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::AUTHORIZATION,
+        axum::http::HeaderValue::from_static("Bearer ox90-force-secret"),
+    );
+
+    // AC-1: Wired operator `force` commits CAS and emits exactly ONE `pushed` event.
+    let (status, dto) = execute_operator_force(
+        &storage,
+        Arc::clone(&cache),
+        &headers,
+        "bind-ox90",
+        &OperatorExpectedTipsRequest {
+            expected_remote_tip: third_oid.clone(),
+            expected_local_oid: c2.id.to_string(),
+            expected_generation: Some(parked.generation),
+        },
+        &TracingOperatorAuditSink,
+    )
+    .await
+    .expect("operator force 200");
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(dto.outcome, "forced");
+    assert_eq!(dto.last_pushed, c2.id.to_string());
+    assert_eq!(dto.generation, parked.generation + 1);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while delivered.lock().unwrap().is_empty() {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // AC-3: Ordinary worker idle sweep does NOT duplicate the operator force event.
+    let worker_after = GithubSyncWorker::new(storage.clone(), cache, sync_cfg);
+    let sweep = worker_after
+        .process_next_for_binding("bind-ox90")
+        .await
+        .expect("worker sweep");
+    assert!(matches!(sweep, WorkerAttemptOutcome::Idle));
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let first_event = {
+        let guard = delivered.lock().unwrap();
+        assert_eq!(
+            guard.len(),
+            1,
+            "operator force must emit exactly one pushed event with zero worker duplicate"
+        );
+        serde_json::from_slice::<serde_json::Value>(&guard[0].1).expect("valid JSON")
+    };
+    let expected_event_id = github_sync_event_id(
+        "inst-ox90",
+        "bind-ox90",
+        dto.generation,
+        GithubSyncStateTransition::Pushed,
+    )
+    .to_string();
+    assert_eq!(first_event["event_id"], expected_event_id);
+    assert_eq!(first_event["event_type"], "github_sync.state_changed");
+    assert_eq!(first_event["data"]["transition"], "pushed");
+    assert_eq!(first_event["data"]["binding_id"], "bind-ox90");
+    assert_eq!(first_event["data"]["path"], "/org/ox90");
+    assert!(first_event["data"]["outbox_row_id"].is_null());
+    assert_eq!(first_event["data"]["reason"], "operator_force");
+    assert_eq!(first_event["data"]["old_oid"], c1.id.to_string());
+    assert_eq!(first_event["data"]["new_oid"], c2.id.to_string());
+
+    // AC-3: Retrying emission for the same committed force transition reuses OX-60 event_id.
+    let committed_cursor = cursor_storage
+        .get_cursor("bind-ox90")
+        .await
+        .unwrap()
+        .expect("cursor after force");
+    let retry_disp = emit_committed_operator_force_event(
+        &emitter,
+        &committed_cursor,
+        Some(&c1.id.to_string()),
+        &c2.id.to_string(),
+        CommittedOperatorPushTransition {
+            generation: committed_cursor.generation,
+        },
+    );
+    assert_eq!(
+        retry_disp,
+        Some(AdmissionDisposition::Accepted {
+            accepted_targets: 1,
+            dropped_targets: 0,
+        })
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while delivered.lock().unwrap().len() < 2 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let retry_event = {
+        let guard = delivered.lock().unwrap();
+        serde_json::from_slice::<serde_json::Value>(&guard[1].1).expect("valid JSON")
+    };
+    assert_eq!(retry_event["event_id"], expected_event_id);
+
+    emitter.shutdown().await;
+    drop(worker);
+    drop(worker_after);
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}
+
+/// `OX-90` VER-2 (AC-2):
+/// - After real wiring, every `OX-114` ineligible vector (403 missing force
+///   scope, 409 stale expected tips, remote `ng` failure, non-zero exit failure,
+///   409 stale generation CAS conflict, and successful 200 `cursor-reset`) skips
+///   the emitter completely (zero deliveries AND zero drop count increments).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn operator_sync_event_ineligible_outcomes_after_wiring() {
+    use git_internal::{
+        hash::HashKind,
+        internal::object::{
+            blob::Blob,
+            commit::Commit,
+            tree::{Tree, TreeItem, TreeItemMode},
+        },
+    };
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig, GithubSyncOperatorToken},
+        github_sync::{
+            GithubSyncCursorStorage, GithubSyncWorker, OperatorExpectedTipsRequest,
+            StorageEventEmitter, TracingOperatorAuditSink, WorkerAttemptOutcome,
+            b3_it::{
+                BindingIdentitySnapshot, GithubSyncOutboxStorage, OutboxEventKind,
+                OutboxRowCandidate, StorageConnector,
+            },
+            execute_operator_cursor_reset, execute_operator_force,
+        },
+    };
+    use sea_orm::TransactionTrait;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let zero_oid = "0".repeat(40);
+    let current_tip = Arc::new(Mutex::new(zero_oid.clone()));
+    let received_sessions = Arc::new(Mutex::new(Vec::new()));
+    let scripted = Arc::new(Mutex::new(std::collections::VecDeque::new()));
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox90-ineligible.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&received_sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::clone(&scripted),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let binding = GithubSyncBinding {
+        id: "bind-ox90-in".to_owned(),
+        path: "/org/ox90-in".to_owned(),
+        remote: "acme/ox90-ineligible".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding.clone()],
+        operator_tokens: vec![
+            GithubSyncOperatorToken {
+                name: "ops-ox90-force".to_owned(),
+                token: "ox90-in-force-secret".to_owned(),
+                bindings: vec!["bind-ox90-in".to_owned()],
+                actions: vec!["status".to_owned(), "force".to_owned()],
+            },
+            GithubSyncOperatorToken {
+                name: "ops-ox90-reset".to_owned(),
+                token: "ox90-in-reset-secret".to_owned(),
+                bindings: vec!["bind-ox90-in".to_owned()],
+                actions: vec!["status".to_owned(), "cursor_reset".to_owned()],
+            },
+        ],
+        ..GithubSyncConfig::default()
+    };
+    let (mut storage, cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+
+    let b1 = Blob::from_content_with_kind(HashKind::Sha1, "ox90-in-c1\n").unwrap();
+    let t1 = Tree::from_tree_items(vec![TreeItem::new(
+        TreeItemMode::Blob,
+        b1.id,
+        "a.txt".into(),
+    )])
+    .unwrap();
+    let c1 = Commit::from_tree_id_with_kind(HashKind::Sha1, t1.id, vec![], "ox90-in c1").unwrap();
+
+    let b2 = Blob::from_content_with_kind(HashKind::Sha1, "ox90-in-c2\n").unwrap();
+    let t2 = Tree::from_tree_items(vec![TreeItem::new(
+        TreeItemMode::Blob,
+        b2.id,
+        "b.txt".into(),
+    )])
+    .unwrap();
+    let c2 =
+        Commit::from_tree_id_with_kind(HashKind::Sha1, t2.id, vec![c1.id], "ox90-in c2").unwrap();
+
+    for b in [&b1, &b2] {
+        storage
+            .git_service
+            .save_object_from_raw(bytes::Bytes::from(b.data.clone()))
+            .await
+            .unwrap();
+    }
+    for (t, c) in [(&t1, &c1), (&t2, &c2)] {
+        storage
+            .mono_storage()
+            .save_mega_trees(vec![t.clone()], c.id, None)
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_commits(vec![c.clone()], None)
+            .await
+            .unwrap();
+    }
+
+    // Seed cursor at c1, then park with third_oid.
+    let identity = BindingIdentitySnapshot::capture(&sync_cfg, &binding);
+    let row1 = OutboxRowCandidate::new(
+        identity,
+        zero_oid.clone(),
+        c1.id.to_string(),
+        OutboxEventKind::Upsert,
+    )
+    .validate(HashKind::Sha1)
+    .unwrap();
+    {
+        let mono = storage.mono_storage();
+        let txn = mono.get_connection().begin().await.unwrap();
+        GithubSyncOutboxStorage::insert_in_txn(&txn, 9020, &row1)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+    }
+    let worker = GithubSyncWorker::new(storage.clone(), Arc::clone(&cache), sync_cfg.clone());
+    assert!(matches!(
+        worker
+            .process_next_for_binding("bind-ox90-in")
+            .await
+            .unwrap(),
+        WorkerAttemptOutcome::Pushed { .. }
+    ));
+
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+    let cur = cursor_storage
+        .get_cursor("bind-ox90-in")
+        .await
+        .unwrap()
+        .expect("cursor");
+    let parked = cursor_storage
+        .park_binding("bind-ox90-in", cur.generation, "remote_diverged")
+        .await
+        .expect("parked");
+    let third_oid = "6".repeat(40);
+    *current_tip.lock().unwrap() = third_oid.clone();
+    let now = chrono::Utc::now().naive_utc();
+    storage
+        .mono_storage()
+        .save_refs(
+            mega2_core::mega_refs::Model {
+                id: 90020,
+                path: "/org/ox90-in".to_owned(),
+                ref_name: "refs/heads/main".to_owned(),
+                ref_commit_hash: c2.id.to_string(),
+                ref_tree_hash: t2.id.to_string(),
+                created_at: now,
+                updated_at: now,
+                is_cl: false,
+            },
+            None,
+        )
+        .await
+        .expect("seed local main c2");
+
+    // Use a disabled probe emitter: ANY accidental call to `try_emit_github_sync`
+    // immediately bumps `drop_counts().disabled` above 0!
+    let probe_disabled = StorageEventEmitter::from_config_disabled(&storage.config());
+    storage.set_storage_event_emitter(probe_disabled.clone());
+
+    let mut force_headers = axum::http::HeaderMap::new();
+    force_headers.insert(
+        axum::http::header::AUTHORIZATION,
+        axum::http::HeaderValue::from_static("Bearer ox90-in-force-secret"),
+    );
+    let mut reset_headers = axum::http::HeaderMap::new();
+    reset_headers.insert(
+        axum::http::header::AUTHORIZATION,
+        axum::http::HeaderValue::from_static("Bearer ox90-in-reset-secret"),
+    );
+
+    // 1. Missing force scope -> 403 -> emitter NOT called.
+    let err_403 = execute_operator_force(
+        &storage,
+        Arc::clone(&cache),
+        &reset_headers,
+        "bind-ox90-in",
+        &OperatorExpectedTipsRequest {
+            expected_remote_tip: third_oid.clone(),
+            expected_local_oid: c2.id.to_string(),
+            expected_generation: Some(parked.generation),
+        },
+        &TracingOperatorAuditSink,
+    )
+    .await
+    .expect_err("cursor_reset token must get 403 on force");
+    assert_eq!(err_403.status(), axum::http::StatusCode::FORBIDDEN);
+    assert_eq!(probe_disabled.drop_counts().disabled, 0);
+
+    // 2. Stale expected tips -> 409 -> emitter NOT called.
+    let err_tips = execute_operator_force(
+        &storage,
+        Arc::clone(&cache),
+        &force_headers,
+        "bind-ox90-in",
+        &OperatorExpectedTipsRequest {
+            expected_remote_tip: "5".repeat(40),
+            expected_local_oid: c2.id.to_string(),
+            expected_generation: Some(parked.generation),
+        },
+        &TracingOperatorAuditSink,
+    )
+    .await
+    .expect_err("stale tips must get 409");
+    assert_eq!(err_tips.status(), axum::http::StatusCode::CONFLICT);
+    assert_eq!(probe_disabled.drop_counts().disabled, 0);
+
+    // 3. Stale generation -> 409 -> emitter NOT called.
+    let err_gen = execute_operator_force(
+        &storage,
+        Arc::clone(&cache),
+        &force_headers,
+        "bind-ox90-in",
+        &OperatorExpectedTipsRequest {
+            expected_remote_tip: third_oid.clone(),
+            expected_local_oid: c2.id.to_string(),
+            expected_generation: Some(parked.generation + 99),
+        },
+        &TracingOperatorAuditSink,
+    )
+    .await
+    .expect_err("stale generation must get 409");
+    assert_eq!(err_gen.status(), axum::http::StatusCode::CONFLICT);
+    assert_eq!(probe_disabled.drop_counts().disabled, 0);
+
+    // 4. Remote `ng` force failure -> 409, stays parked, emitter NOT called.
+    {
+        let mut ng = Vec::new();
+        ng.extend_from_slice(&pkt_line("unpack ok\n"));
+        ng.extend_from_slice(&pkt_line("ng refs/heads/main protected branch\n"));
+        ng.extend_from_slice(b"0000");
+        scripted.lock().unwrap().push_back((ng, 1_u32, false));
+    }
+    let err_ng = execute_operator_force(
+        &storage,
+        Arc::clone(&cache),
+        &force_headers,
+        "bind-ox90-in",
+        &OperatorExpectedTipsRequest {
+            expected_remote_tip: third_oid.clone(),
+            expected_local_oid: c2.id.to_string(),
+            expected_generation: Some(parked.generation),
+        },
+        &TracingOperatorAuditSink,
+    )
+    .await
+    .expect_err("remote ng must fail force");
+    assert_eq!(err_ng.status(), axum::http::StatusCode::CONFLICT);
+    assert_eq!(probe_disabled.drop_counts().disabled, 0);
+
+    // 5. Remote non-zero exit failure -> 500, stays parked, emitter NOT called.
+    {
+        let mut ok_nonzero = Vec::new();
+        ok_nonzero.extend_from_slice(&pkt_line("unpack ok\n"));
+        ok_nonzero.extend_from_slice(&pkt_line("ok refs/heads/main\n"));
+        ok_nonzero.extend_from_slice(b"0000");
+        scripted
+            .lock()
+            .unwrap()
+            .push_back((ok_nonzero, 2_u32, false));
+    }
+    let err_nonzero = execute_operator_force(
+        &storage,
+        Arc::clone(&cache),
+        &force_headers,
+        "bind-ox90-in",
+        &OperatorExpectedTipsRequest {
+            expected_remote_tip: third_oid.clone(),
+            expected_local_oid: c2.id.to_string(),
+            expected_generation: Some(parked.generation),
+        },
+        &TracingOperatorAuditSink,
+    )
+    .await
+    .expect_err("non-zero exit must fail force");
+    assert_eq!(
+        err_nonzero.status(),
+        axum::http::StatusCode::INTERNAL_SERVER_ERROR
+    );
+    assert_eq!(probe_disabled.drop_counts().disabled, 0);
+
+    // 6. Successful `cursor-reset` (after aligning remote tip == local c2) -> 200,
+    // cursor returns to `idle`, emitter STILL NOT called!
+    *current_tip.lock().unwrap() = c2.id.to_string();
+    let (s_reset, dto_reset) = execute_operator_cursor_reset(
+        &storage,
+        &reset_headers,
+        "bind-ox90-in",
+        &OperatorExpectedTipsRequest {
+            expected_remote_tip: c2.id.to_string(),
+            expected_local_oid: c2.id.to_string(),
+            expected_generation: Some(parked.generation),
+        },
+        &TracingOperatorAuditSink,
+    )
+    .await
+    .expect("cursor-reset 200");
+    assert_eq!(s_reset, axum::http::StatusCode::OK);
+    assert_eq!(dto_reset.outcome, "cursor_reset");
+    assert_eq!(
+        probe_disabled.drop_counts().disabled,
+        0,
+        "cursor-reset and all rejected/failed force outcomes must skip OX-89 emitter"
+    );
+
+    drop(worker);
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}
+
+struct StallingAdvertiseHandler {
+    user: String,
+    public: PublicKey,
+    exec_started: Arc<tokio::sync::Notify>,
+    active_sessions: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for StallingAdvertiseHandler {
+    fn drop(&mut self) {
+        self.active_sessions
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl server::Handler for StallingAdvertiseHandler {
+    type Error = russh::Error;
+
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        public_key: russh::server::VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        if user == self.user
+            && *public_key.algorithm == self.public.algorithm()
+            && public_key.public_key.key_data() == self.public.key_data()
+        {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::reject())
+        }
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        _data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        // Intentionally never send the advertisement pkt-lines so the client
+        // blocks in `begin_with_deadlines` until timeout or cancellation.
+        self.exec_started.notify_one();
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct StallingAdvertiseServer {
+    user: String,
+    public: PublicKey,
+    exec_started: Arc<tokio::sync::Notify>,
+    active_sessions: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl server::Server for StallingAdvertiseServer {
+    type Handler = StallingAdvertiseHandler;
+
+    fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self::Handler {
+        self.active_sessions
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        StallingAdvertiseHandler {
+            user: self.user.clone(),
+            public: self.public.clone(),
+            exec_started: Arc::clone(&self.exec_started),
+            active_sessions: Arc::clone(&self.active_sessions),
+        }
+    }
+}
+
+async fn start_stalling_advertise_ssh_server(
+    srv: StallingAdvertiseServer,
+) -> (std::net::SocketAddr, String) {
+    let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("host key");
+    let host_pub = host_key
+        .public_key()
+        .to_openssh()
+        .expect("host pub")
+        .trim()
+        .to_string();
+    let config = Arc::new(server::Config {
+        auth_rejection_time: Duration::from_millis(0),
+        auth_rejection_time_initial: Some(Duration::from_millis(0)),
+        keys: vec![host_key],
+        inactivity_timeout: Some(Duration::from_secs(10)),
+        ..Default::default()
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let mut s = srv;
+    tokio::spawn(async move {
+        let _ = s.run_on_socket(config, &listener).await;
+    });
+    (addr, host_pub)
+}
+
+/// `OX-115` VER-1 (AC-1..AC-3):
+/// - Reads `refs/heads/main` tip strictly through configured pinned-host-key
+///   SSH with zero receive-pack update commands sent and zero cursor/intent
+///   write handles.
+/// - Returns typed errors on auth rejection, host-key mismatch, and advertise
+///   deadline timeout.
+/// - Cancelling a blocked advertise exits promptly within deadline and closes
+///   the underlying SSH transport so zero background SSH sessions linger.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_advertise_auth_timeout_cancel() {
+    use mega2_core::{
+        config::GithubSyncConfig,
+        github_sync::{AdvertisedOid, PollAdvertiseError, ReceivePackDeadlines, SshPollAdvertiser},
+    };
+    use tokio_util::sync::CancellationToken;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let tip_oid = "a".repeat(40);
+    let current_tip = Arc::new(Mutex::new(tip_oid.clone()));
+    let received_sessions = Arc::new(Mutex::new(Vec::new()));
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub.clone(),
+        expected_exec: "git-receive-pack 'acme/ox115.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&received_sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let base_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub.clone(),
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        ..GithubSyncConfig::default()
+    };
+    let never_cancel = CancellationToken::new();
+
+    // AC-1: Valid pinned host key reads `refs/heads/main` tip cleanly with zero commands.
+    let advertiser = SshPollAdvertiser::new(base_cfg.clone());
+    let observed = advertiser
+        .advertise_main_tip("acme/ox115", &never_cancel)
+        .await
+        .expect("pinned SSH advertise succeeds");
+    assert_eq!(observed, AdvertisedOid::Present(tip_oid.clone()));
+    assert!(
+        received_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|s| s.is_empty()),
+        "poll advertise must never send receive-pack commands"
+    );
+
+    // AC-1 & AC-2: Mismatched pinned host key rejected before auth.
+    let other_host_key =
+        PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("other key");
+    let bad_host_cfg = GithubSyncConfig {
+        ssh_host_key: other_host_key.public_key().to_openssh().expect("openssh"),
+        ..base_cfg.clone()
+    };
+    let bad_host_err = SshPollAdvertiser::new(bad_host_cfg)
+        .advertise_main_tip("acme/ox115", &never_cancel)
+        .await
+        .expect_err("wrong host key must fail");
+    assert!(
+        matches!(bad_host_err, PollAdvertiseError::HostKey { .. }),
+        "expected HostKey error, got {bad_host_err:?}"
+    );
+
+    // AC-2: Rejected SSH user returns Auth error.
+    let bad_auth_cfg = GithubSyncConfig {
+        ssh_user: "wrong-user".to_owned(),
+        ..base_cfg.clone()
+    };
+    let bad_auth_err = SshPollAdvertiser::new(bad_auth_cfg)
+        .advertise_main_tip("acme/ox115", &never_cancel)
+        .await
+        .expect_err("wrong user must fail auth");
+    assert!(
+        matches!(bad_auth_err, PollAdvertiseError::Auth { .. }),
+        "expected Auth error, got {bad_auth_err:?}"
+    );
+
+    // AC-2: Stalled advertisement hits deadline -> Timeout error.
+    let exec_started = Arc::new(tokio::sync::Notify::new());
+    let active_sessions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (stall_addr, stall_host_pub) =
+        start_stalling_advertise_ssh_server(StallingAdvertiseServer {
+            user: "git".to_owned(),
+            public: client_pub,
+            exec_started: Arc::clone(&exec_started),
+            active_sessions: Arc::clone(&active_sessions),
+        })
+        .await;
+    let stall_cfg = GithubSyncConfig {
+        ssh_host: stall_addr.to_string(),
+        ssh_host_key: stall_host_pub,
+        ..base_cfg
+    };
+    let fast_deadlines = ReceivePackDeadlines {
+        advertise: Duration::from_millis(300),
+        send: Duration::from_secs(5),
+        report: Duration::from_secs(5),
+        exit: Duration::from_secs(5),
+    };
+    let timeout_adv = SshPollAdvertiser::new(stall_cfg.clone()).with_deadlines(fast_deadlines);
+    let started = tokio::time::Instant::now();
+    let timeout_err = timeout_adv
+        .advertise_main_tip("acme/ox115", &never_cancel)
+        .await
+        .expect_err("stalled advertise must time out");
+    assert!(
+        matches!(timeout_err, PollAdvertiseError::Timeout { .. }),
+        "expected Timeout error, got {timeout_err:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "timeout must return promptly: {:?}",
+        started.elapsed()
+    );
+
+    // Wait for server-side session drop from timed-out probe.
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while active_sessions.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        assert!(tokio::time::Instant::now() < drain_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // AC-3: Cancelling a blocked advertise exits promptly well within the long
+    // advertise deadline and closes the SSH connection leaving 0 active sessions.
+    let long_deadlines = ReceivePackDeadlines {
+        advertise: Duration::from_secs(30),
+        send: Duration::from_secs(5),
+        report: Duration::from_secs(5),
+        exit: Duration::from_secs(5),
+    };
+    let cancel_adv = SshPollAdvertiser::new(stall_cfg).with_deadlines(long_deadlines);
+    let cancel_token = CancellationToken::new();
+    let cancel_child = cancel_token.clone();
+    let probe_task = tokio::spawn(async move {
+        cancel_adv
+            .advertise_main_tip("acme/ox115", &cancel_child)
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), exec_started.notified())
+        .await
+        .expect("stalling SSH server received exec");
+
+    let cancel_started = tokio::time::Instant::now();
+    cancel_token.cancel();
+    let cancel_res = tokio::time::timeout(Duration::from_secs(3), probe_task)
+        .await
+        .expect("cancelled advertise exited within deadline")
+        .expect("probe task did not panic");
+    assert_eq!(cancel_res, Err(PollAdvertiseError::Cancelled));
+    assert!(
+        cancel_started.elapsed() < Duration::from_secs(2),
+        "cancel must not wait for 30s advertise deadline: {:?}",
+        cancel_started.elapsed()
+    );
+
+    // Server must observe TCP close -> zero lingering background SSH tasks!
+    let close_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while active_sessions.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        assert!(
+            tokio::time::Instant::now() < close_deadline,
+            "lingering SSH session detected after cancel"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    mega2_core::github_sync::clear_held();
+}
+
+/// `OX-61` VER-1 (AC-1..AC-3):
+/// - Calls `OX-115` `SshPollAdvertiser` against fake SSH and classifies the
+///   persisted DB cursor snapshot via `OX-54`/`OX-91`/`OX-122` into a read-only
+///   `PollOnceVerdict` without mutating cursor rows or sending receive-pack
+///   commands.
+/// - Advertise failure returns `Err(PollOnceError::Advertise(_))` without
+///   producing a classification.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_once_advertise_and_classify() {
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            AdvertisedOid, GithubSyncCursorStorage, PollAdvertiseError, PollClassification,
+            PollOnceError, PrepareIntentRequest, SshPollAdvertiser, SyncIntentKey,
+            b3_it::StorageConnector, poll_once_classify,
+        },
+    };
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    use tokio_util::sync::CancellationToken;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let zero_oid = "0".repeat(40);
+    let current_tip = Arc::new(Mutex::new(zero_oid.clone()));
+    let received_sessions = Arc::new(Mutex::new(Vec::new()));
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox61.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&received_sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let binding = GithubSyncBinding {
+        id: "bind-ox61".to_owned(),
+        path: "/org/ox61".to_owned(),
+        remote: "acme/ox61".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+    let advertiser = SshPollAdvertiser::new(sync_cfg.clone());
+    let cancel = CancellationToken::new();
+
+    // 1. Empty binding + absent/zero remote -> FirstCreate (cursor still None).
+    let v_first = poll_once_classify(&binding, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("poll first create");
+    assert_eq!(v_first.advertised, AdvertisedOid::AbsentOrZero);
+    assert_eq!(v_first.classification, PollClassification::FirstCreate);
+    assert!(
+        cursor_storage
+            .get_cursor("bind-ox61")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    // 2. Seed existing cursor (`last_pushed = c1`, active `in_flight` -> `c2`).
+    let c1 = "1".repeat(40);
+    let c2 = "2".repeat(40);
+    let c3 = "3".repeat(40);
+    {
+        let mono = storage.mono_storage();
+        mono.base
+            .get_connection()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO github_sync_cursor \
+                     (binding_id, path, remote, last_pushed, generation, state) \
+                 VALUES ('bind-ox61', '/org/ox61', 'acme/ox61', $1, 2, 'idle')",
+                [c1.clone().into()],
+            ))
+            .await
+            .expect("seed cursor");
+    }
+    cursor_storage
+        .prepare_in_flight_intent(&PrepareIntentRequest {
+            key: SyncIntentKey {
+                binding_id: "bind-ox61".to_owned(),
+                remote: "acme/ox61".to_owned(),
+                local_oid: c2.clone(),
+                remote_old: c1.clone(),
+            },
+            path: "/org/ox61".to_owned(),
+            config_identity: Some("cfg-ox61".to_owned()),
+            outbox_row_id: Some(6101),
+        })
+        .await
+        .expect("prepare intent");
+    let cursor_before = cursor_storage
+        .get_cursor("bind-ox61")
+        .await
+        .unwrap()
+        .expect("seeded cursor");
+
+    // 2a. Remote == last_pushed (c1) with active intent -> RemoteUnchanged { has_in_flight: true }.
+    *current_tip.lock().unwrap() = c1.clone();
+    let v_unchanged = poll_once_classify(&binding, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("poll unchanged");
+    assert_eq!(
+        v_unchanged.classification,
+        PollClassification::RemoteUnchanged {
+            has_in_flight: true,
+        }
+    );
+    assert_eq!(v_unchanged.snapshot.generation, cursor_before.generation);
+
+    // 2b. Remote == in_flight.new_oid (c2) -> SelfComplete (still read-only!).
+    *current_tip.lock().unwrap() = c2.clone();
+    let v_self = poll_once_classify(&binding, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("poll self_complete");
+    assert_eq!(
+        v_self.classification,
+        PollClassification::SelfComplete {
+            matched_new_oid: c2.clone(),
+        }
+    );
+
+    // 2c. Remote == third OID (c3) -> RemoteDiverged (still read-only!).
+    *current_tip.lock().unwrap() = c3.clone();
+    let v_div = poll_once_classify(&binding, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("poll diverged");
+    assert_eq!(
+        v_div.classification,
+        PollClassification::RemoteDiverged {
+            observed_remote_oid: c3,
+            has_in_flight: true,
+        }
+    );
+
+    // AC-3: Zero cursor mutations and zero receive-pack commands sent.
+    let cursor_after = cursor_storage
+        .get_cursor("bind-ox61")
+        .await
+        .unwrap()
+        .expect("cursor after read-only polls");
+    assert_eq!(cursor_before, cursor_after);
+    assert!(
+        received_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|s| s.is_empty()),
+        "poll_once_classify must never send receive-pack commands"
+    );
+
+    // AC-1: Advertise failure returns Err(PollOnceError::Advertise(_)) without classification.
+    let bad_adv = SshPollAdvertiser::new(GithubSyncConfig {
+        ssh_user: "bad-user".to_owned(),
+        ..sync_cfg
+    });
+    let err = poll_once_classify(&binding, &cursor_storage, &bad_adv, &cancel)
+        .await
+        .expect_err("advertise error must abort round without classification");
+    assert!(
+        matches!(
+            err,
+            PollOnceError::Advertise(PollAdvertiseError::Auth { .. })
+        ),
+        "expected Advertise(Auth), got {err:?}"
+    );
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}
+
+/// `OX-100` VER-1 (AC-1..AC-4):
+/// - Consumes `OX-61` `SelfComplete` verdict and atomically advances
+///   `last_pushed` to `in_flight.new_oid`, clears `in_flight_*`, sets `idle`,
+///   increments `generation`, marks intent/outbox completed while preserving
+///   `remote_old`, and sends ZERO receive-pack commands / pack bytes.
+/// - Re-polling the already-completed OID yields `RemoteUnchanged` ->
+///   `NotApplicable` (zero state change); re-applying the stale `SelfComplete`
+///   verdict yields `CasConflict` without modifying cursor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_self_complete_cas_and_no_resend() {
+    use git_internal::hash::HashKind;
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            GithubSyncCursorStorage, PollClassification, PollSelfCompleteOutcome,
+            PrepareIntentRequest, SshPollAdvertiser, SyncIntentKey, apply_poll_self_complete,
+            b3_it::{
+                BindingIdentitySnapshot, GithubSyncOutboxEntity, GithubSyncOutboxStorage,
+                OutboxEventKind, OutboxRowCandidate, StorageConnector,
+            },
+            poll_once_classify,
+        },
+    };
+    use sea_orm::{ConnectionTrait, DatabaseBackend, EntityTrait, Statement, TransactionTrait};
+    use tokio_util::sync::CancellationToken;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let c1 = "1".repeat(40);
+    let c2 = "2".repeat(40);
+    let current_tip = Arc::new(Mutex::new(c2.clone()));
+    let received_sessions = Arc::new(Mutex::new(Vec::new()));
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox100.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&received_sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let binding = GithubSyncBinding {
+        id: "bind-ox100".to_owned(),
+        path: "/org/ox100".to_owned(),
+        remote: "acme/ox100".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    // Seed outbox row + cursor with `last_pushed = c1` and `in_flight` -> `c2`.
+    let identity = BindingIdentitySnapshot::capture(&sync_cfg, &binding);
+    let candidate =
+        OutboxRowCandidate::new(identity, c1.clone(), c2.clone(), OutboxEventKind::Upsert)
+            .validate(HashKind::Sha1)
+            .unwrap();
+    let outbox_row_id = {
+        let mono = storage.mono_storage();
+        let txn = mono.get_connection().begin().await.unwrap();
+        let res = GithubSyncOutboxStorage::insert_in_txn(&txn, 10001, &candidate)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        res.model().row_id
+    };
+    {
+        let mono = storage.mono_storage();
+        mono.base
+            .get_connection()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO github_sync_cursor \
+                     (binding_id, path, remote, last_pushed, generation, state) \
+                 VALUES ('bind-ox100', '/org/ox100', 'acme/ox100', $1, 3, 'idle')",
+                [c1.clone().into()],
+            ))
+            .await
+            .expect("seed cursor");
+    }
+    let prepared = cursor_storage
+        .prepare_in_flight_intent(&PrepareIntentRequest {
+            key: SyncIntentKey {
+                binding_id: "bind-ox100".to_owned(),
+                remote: "acme/ox100".to_owned(),
+                local_oid: c2.clone(),
+                remote_old: c1.clone(),
+            },
+            path: "/org/ox100".to_owned(),
+            config_identity: Some("cfg-ox100".to_owned()),
+            outbox_row_id: Some(outbox_row_id),
+        })
+        .await
+        .expect("prepare intent");
+
+    let advertiser = SshPollAdvertiser::new(sync_cfg);
+    let cancel = CancellationToken::new();
+
+    // Non-SelfComplete verdict (remote == c1) -> NotApplicable, cursor untouched.
+    *current_tip.lock().unwrap() = c1.clone();
+    let v_unchanged = poll_once_classify(&binding, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("poll unchanged");
+    assert_eq!(
+        apply_poll_self_complete(&v_unchanged, &cursor_storage)
+            .await
+            .expect("not applicable"),
+        PollSelfCompleteOutcome::NotApplicable
+    );
+
+    // AC-1 & AC-2: Remote advertises `in_flight.new_oid` (`c2`) -> SelfComplete -> CAS commits.
+    *current_tip.lock().unwrap() = c2.clone();
+    let v_self = poll_once_classify(&binding, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("poll self_complete");
+    assert_eq!(
+        v_self.classification,
+        PollClassification::SelfComplete {
+            matched_new_oid: c2.clone(),
+        }
+    );
+    let applied = apply_poll_self_complete(&v_self, &cursor_storage)
+        .await
+        .expect("self-complete CAS");
+    let committed_cursor = match applied {
+        PollSelfCompleteOutcome::Completed {
+            cursor,
+            previous_last_pushed,
+            outbox_row_id: completed_row_id,
+        } => {
+            assert_eq!(previous_last_pushed.as_deref(), Some(c1.as_str()));
+            assert_eq!(completed_row_id, Some(outbox_row_id));
+            *cursor
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    };
+    assert_eq!(committed_cursor.last_pushed.as_deref(), Some(c2.as_str()));
+    assert!(committed_cursor.in_flight_new_oid.is_none());
+    assert!(committed_cursor.in_flight_remote_old.is_none());
+    assert!(committed_cursor.in_flight_outbox_row_id.is_none());
+    assert_eq!(committed_cursor.state, "idle");
+    assert_eq!(committed_cursor.generation, prepared.cursor.generation + 1);
+
+    // Outbox row completed and intent row preserves original `remote_old`.
+    let outbox_after = GithubSyncOutboxEntity::find_by_id(outbox_row_id)
+        .one(storage.mono_storage().base.get_connection())
+        .await
+        .unwrap()
+        .expect("outbox row");
+    assert!(outbox_after.completed_at.is_some());
+
+    // AC-3: Repeated observation of completed OID is a no-state-change RemoteUnchanged -> NotApplicable.
+    let v_repeat = poll_once_classify(&binding, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("repeat poll");
+    assert_eq!(
+        v_repeat.classification,
+        PollClassification::RemoteUnchanged {
+            has_in_flight: false,
+        }
+    );
+    assert_eq!(
+        apply_poll_self_complete(&v_repeat, &cursor_storage)
+            .await
+            .expect("repeat not applicable"),
+        PollSelfCompleteOutcome::NotApplicable
+    );
+
+    // AC-3: Stale SelfComplete verdict CAS fails cleanly without modifying cursor.
+    let stale_res = apply_poll_self_complete(&v_self, &cursor_storage)
+        .await
+        .expect("stale cas conflict");
+    assert!(
+        matches!(stale_res, PollSelfCompleteOutcome::CasConflict { .. }),
+        "expected CasConflict, got {stale_res:?}"
+    );
+    let cursor_final = cursor_storage
+        .get_cursor("bind-ox100")
+        .await
+        .unwrap()
+        .expect("final cursor");
+    assert_eq!(cursor_final, committed_cursor);
+
+    // AC-4: Zero receive-pack commands / pack bytes ever sent.
+    assert!(
+        received_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|s| s.is_empty()),
+        "poll self-complete must never resend pack or commands"
+    );
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}
+
+/// `OX-100` VER-2 (AC-2, AC-3):
+/// - Races `apply_poll_self_complete` concurrently against the worker's
+///   `OX-14` `complete_push_atomic` CAS on the exact same `in_flight` cursor.
+/// - Exactly one wins (advancing `generation` by +1, updating `last_pushed`,
+///   clearing `in_flight_*`); the loser observes CAS conflict without
+///   corrupting or double-advancing cursor state.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_self_complete_worker_race() {
+    use git_internal::hash::HashKind;
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            AdvertisedOid, CursorCasPrecondition, CursorStorageError, GithubSyncCursorStorage,
+            PollClassification, PollInFlightSnapshot, PollOnceVerdict, PollSelfCompleteOutcome,
+            PollSnapshot, PrepareIntentRequest, SyncIntentKey, apply_poll_self_complete,
+            b3_it::{
+                BindingIdentitySnapshot, GithubSyncOutboxStorage, OutboxEventKind,
+                OutboxRowCandidate, StorageConnector,
+            },
+        },
+    };
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement, TransactionTrait};
+
+    let _hold = IT_HOLD.lock().await;
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let binding = GithubSyncBinding {
+        id: "bind-ox100-race".to_owned(),
+        path: "/org/ox100-race".to_owned(),
+        remote: "acme/ox100-race".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: "127.0.0.1:22".to_owned(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: "ssh-ed25519 AAAA".to_owned(),
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    let c1 = "a".repeat(40);
+    let c2 = "b".repeat(40);
+    let identity = BindingIdentitySnapshot::capture(&sync_cfg, &binding);
+    let candidate =
+        OutboxRowCandidate::new(identity, c1.clone(), c2.clone(), OutboxEventKind::Upsert)
+            .validate(HashKind::Sha1)
+            .unwrap();
+    {
+        let mono = storage.mono_storage();
+        let txn = mono.get_connection().begin().await.unwrap();
+        GithubSyncOutboxStorage::insert_in_txn(&txn, 10020, &candidate)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+    }
+    let claimed = GithubSyncOutboxStorage::claim_next_fifo(
+        storage.mono_storage().base.get_connection(),
+        "bind-ox100-race",
+        Duration::from_secs(60),
+    )
+    .await
+    .unwrap()
+    .expect("claimed outbox row");
+
+    {
+        let mono = storage.mono_storage();
+        mono.base
+            .get_connection()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO github_sync_cursor \
+                     (binding_id, path, remote, last_pushed, generation, state) \
+                 VALUES ('bind-ox100-race', '/org/ox100-race', 'acme/ox100-race', $1, 5, 'idle')",
+                [c1.clone().into()],
+            ))
+            .await
+            .expect("seed cursor");
+    }
+    let prepared = cursor_storage
+        .prepare_in_flight_intent(&PrepareIntentRequest {
+            key: SyncIntentKey {
+                binding_id: "bind-ox100-race".to_owned(),
+                remote: "acme/ox100-race".to_owned(),
+                local_oid: c2.clone(),
+                remote_old: c1.clone(),
+            },
+            path: "/org/ox100-race".to_owned(),
+            config_identity: Some("cfg-ox100-race".to_owned()),
+            outbox_row_id: Some(claimed.row_id()),
+        })
+        .await
+        .expect("prepare intent");
+
+    let verdict = PollOnceVerdict {
+        snapshot: PollSnapshot {
+            binding_id: "bind-ox100-race".to_owned(),
+            path: "/org/ox100-race".to_owned(),
+            remote: "acme/ox100-race".to_owned(),
+            generation: prepared.cursor.generation,
+            is_parked: false,
+            last_pushed: Some(c1.clone()),
+            in_flight: Some(PollInFlightSnapshot {
+                new_oid: c2.clone(),
+                remote_old: c1.clone(),
+                outbox_row_id: Some(claimed.row_id()),
+            }),
+        },
+        advertised: AdvertisedOid::Present(c2.clone()),
+        classification: PollClassification::SelfComplete {
+            matched_new_oid: c2.clone(),
+        },
+    };
+    let worker_pre = CursorCasPrecondition {
+        expected_last_pushed: Some(c1.clone()),
+        intent_key: prepared.intent.key.clone(),
+        expected_generation: prepared.cursor.generation,
+        outbox_row_id: claimed.row_id(),
+        lease_token: claimed.lease_token.clone(),
+    };
+
+    let cs_poll = cursor_storage.clone();
+    let cs_worker = cursor_storage.clone();
+    let (poll_res, worker_res) = tokio::join!(
+        apply_poll_self_complete(&verdict, &cs_poll),
+        cs_worker.complete_push_atomic(&worker_pre),
+    );
+
+    let poll_won = matches!(poll_res, Ok(PollSelfCompleteOutcome::Completed { .. }));
+    let worker_won = worker_res.is_ok();
+    assert_ne!(
+        poll_won, worker_won,
+        "exactly one of poller or worker must win the CAS race: poll={poll_res:?}, worker={worker_res:?}"
+    );
+    if poll_won {
+        assert!(
+            matches!(
+                worker_res,
+                Err(CursorStorageError::PreconditionMismatch { .. })
+            ),
+            "worker loser must observe PreconditionMismatch: {worker_res:?}"
+        );
+    } else {
+        assert!(
+            matches!(poll_res, Ok(PollSelfCompleteOutcome::CasConflict { .. })),
+            "poller loser must observe CasConflict: {poll_res:?}"
+        );
+    }
+
+    let final_cursor = cursor_storage
+        .get_cursor("bind-ox100-race")
+        .await
+        .unwrap()
+        .expect("final cursor");
+    assert_eq!(final_cursor.last_pushed.as_deref(), Some(c2.as_str()));
+    assert!(final_cursor.in_flight_new_oid.is_none());
+    assert_eq!(final_cursor.state, "idle");
+    assert_eq!(final_cursor.generation, prepared.cursor.generation + 1);
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+}
+
+/// `OX-92` VER-1 (AC-1..AC-7):
+/// - Constructs sealed `DivergedWithIntent` from `OX-61`'s `RemoteDiverged`
+///   verdict and parks via cursor-only `PollParkCursorWriter` (`OX-36` CAS).
+/// - Preserves original `in_flight` and `remote_old`, records the observed
+///   third remote OID, rejects stale CAS without overwriting newer state, and
+///   never triggers a second park transition on duplicate poll.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_third_oid_parks_preserving_intent() {
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            DivergedWithIntent, GithubSyncCursorStorage, PollClassification, PollParkOutcome,
+            PrepareIntentRequest, SshPollAdvertiser, SyncIntentKey,
+            apply_poll_park_diverged_with_intent, b3_it::StorageConnector, poll_once_classify,
+        },
+    };
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    use tokio_util::sync::CancellationToken;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let c1 = "1".repeat(40);
+    let c2 = "2".repeat(40);
+    let c3 = "3".repeat(40);
+    let current_tip = Arc::new(Mutex::new(c3.clone()));
+    let received_sessions = Arc::new(Mutex::new(Vec::new()));
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox92.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&received_sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let binding = GithubSyncBinding {
+        id: "bind-ox92".to_owned(),
+        path: "/org/ox92".to_owned(),
+        remote: "acme/ox92".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    // Seed cursor with `last_pushed = c1` and active `in_flight` (`c2`, `remote_old = c1`).
+    {
+        let mono = storage.mono_storage();
+        mono.base
+            .get_connection()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO github_sync_cursor \
+                     (binding_id, path, remote, last_pushed, generation, state) \
+                 VALUES ('bind-ox92', '/org/ox92', 'acme/ox92', $1, 6, 'idle')",
+                [c1.clone().into()],
+            ))
+            .await
+            .expect("seed cursor");
+    }
+    let prepared = cursor_storage
+        .prepare_in_flight_intent(&PrepareIntentRequest {
+            key: SyncIntentKey {
+                binding_id: "bind-ox92".to_owned(),
+                remote: "acme/ox92".to_owned(),
+                local_oid: c2.clone(),
+                remote_old: c1.clone(),
+            },
+            path: "/org/ox92".to_owned(),
+            config_identity: Some("cfg-ox92".to_owned()),
+            outbox_row_id: Some(9201),
+        })
+        .await
+        .expect("prepare intent");
+
+    let advertiser = SshPollAdvertiser::new(sync_cfg);
+    let cancel = CancellationToken::new();
+
+    // AC-1: Poll sees third OID c3 -> RemoteDiverged with intent -> sealed DivergedWithIntent.
+    let verdict = poll_once_classify(&binding, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("poll third oid");
+    assert_eq!(
+        verdict.classification,
+        PollClassification::RemoteDiverged {
+            observed_remote_oid: c3.clone(),
+            has_in_flight: true,
+        }
+    );
+    let diverged =
+        DivergedWithIntent::from_verdict(&verdict).expect("sealed DivergedWithIntent DTO");
+
+    // AC-2, AC-3, AC-4: Park CAS preserves `in_flight` and `remote_old` and records third OID.
+    let outcome = apply_poll_park_diverged_with_intent(&diverged, &cursor_storage)
+        .await
+        .expect("park CAS");
+    let parked_cursor = match outcome {
+        PollParkOutcome::Parked {
+            cursor,
+            observed_remote_oid,
+            outbox_row_id,
+        } => {
+            assert_eq!(observed_remote_oid, c3);
+            assert_eq!(outbox_row_id, Some(9201));
+            *cursor
+        }
+        other => panic!("expected Parked, got {other:?}"),
+    };
+    assert_eq!(parked_cursor.state, "parked");
+    assert_eq!(parked_cursor.generation, prepared.cursor.generation + 1);
+    assert_eq!(parked_cursor.last_pushed.as_deref(), Some(c1.as_str()));
+    assert_eq!(
+        parked_cursor.in_flight_new_oid.as_deref(),
+        Some(c2.as_str()),
+        "AC-2: in_flight.new_oid preserved"
+    );
+    assert_eq!(
+        parked_cursor.in_flight_remote_old.as_deref(),
+        Some(c1.as_str()),
+        "AC-3: in_flight.remote_old preserved"
+    );
+    assert_eq!(parked_cursor.in_flight_outbox_row_id, Some(9201));
+    assert_eq!(
+        GithubSyncCursorStorage::extract_parked_observed_oid(parked_cursor.park_reason.as_deref()),
+        Some(c3.as_str()),
+        "AC-4: observed third OID recorded"
+    );
+
+    // AC-5: Stale DivergedWithIntent CAS fails without overwriting newer cursor.
+    let stale_outcome = apply_poll_park_diverged_with_intent(&diverged, &cursor_storage)
+        .await
+        .expect("stale park CAS conflict");
+    assert!(
+        matches!(stale_outcome, PollParkOutcome::CasConflict { .. }),
+        "expected CasConflict on stale DTO, got {stale_outcome:?}"
+    );
+
+    // AC-6: Duplicate poll of the same already-parked state does NOT construct a
+    // second parkable DivergedWithIntent and does NOT advance generation.
+    let repeat_verdict = poll_once_classify(&binding, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("repeat poll");
+    assert!(repeat_verdict.snapshot.is_parked);
+    assert!(
+        DivergedWithIntent::from_verdict(&repeat_verdict).is_none(),
+        "AC-6: duplicate poll must not yield second park transition"
+    );
+    let cursor_final = cursor_storage
+        .get_cursor("bind-ox92")
+        .await
+        .unwrap()
+        .expect("final cursor");
+    assert_eq!(cursor_final, parked_cursor);
+
+    // AC-7: Zero receive-pack commands sent.
+    assert!(
+        received_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|s| s.is_empty()),
+        "third-OID park must never send receive-pack commands"
+    );
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}
+
+/// `OX-127` VER-1 (AC-1..AC-4):
+/// - Existing `idle` binding with `last_pushed = c1` and NO `in_flight` observes
+///   third OID `c3`: constructs sealed `DivergedWithoutIntent`, commits
+///   `parked/remote_diverged` + observed `c3` + incremented generation while
+///   preserving `last_pushed = c1` and creating zero intent/outbox rows.
+/// - Brand-new binding with no cursor row (`last_pushed = None`) observes
+///   non-empty `c3`: commits `parked/remote_diverged` at `generation = 1`,
+///   preserving `last_pushed = None` with zero intent/outbox rows.
+/// - Stale CAS returns `CasConflict` and repeat polls of already-parked state
+///   yield `None` (no second transition).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_third_oid_without_intent_parks() {
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            DivergedWithoutIntent, GithubSyncCursorStorage, PollClassification, PollParkOutcome,
+            SshPollAdvertiser, apply_poll_park_diverged_without_intent, b3_it::StorageConnector,
+            poll_once_classify,
+        },
+    };
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    use tokio_util::sync::CancellationToken;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let c1 = "1".repeat(40);
+    let c3 = "3".repeat(40);
+    let current_tip = Arc::new(Mutex::new(c3.clone()));
+    let received_sessions = Arc::new(Mutex::new(Vec::new()));
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox127.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&received_sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let binding_existing = GithubSyncBinding {
+        id: "bind-ox127-existing".to_owned(),
+        path: "/org/ox127-existing".to_owned(),
+        remote: "acme/ox127".to_owned(),
+    };
+    let binding_empty = GithubSyncBinding {
+        id: "bind-ox127-empty".to_owned(),
+        path: "/org/ox127-empty".to_owned(),
+        remote: "acme/ox127".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding_existing.clone(), binding_empty.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    // Seed existing idle cursor with `last_pushed = c1` and NO `in_flight`.
+    {
+        let mono = storage.mono_storage();
+        mono.base
+            .get_connection()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO github_sync_cursor \
+                     (binding_id, path, remote, last_pushed, generation, state) \
+                 VALUES ('bind-ox127-existing', '/org/ox127-existing', 'acme/ox127', $1, 4, 'idle')",
+                [c1.clone().into()],
+            ))
+            .await
+            .expect("seed existing cursor");
+    }
+
+    let advertiser = SshPollAdvertiser::new(sync_cfg);
+    let cancel = CancellationToken::new();
+
+    // Case 1: Existing cursor without intent observes third OID `c3`.
+    let verdict1 = poll_once_classify(&binding_existing, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("poll existing");
+    assert_eq!(
+        verdict1.classification,
+        PollClassification::RemoteDiverged {
+            observed_remote_oid: c3.clone(),
+            has_in_flight: false,
+        }
+    );
+    let diverged1 =
+        DivergedWithoutIntent::from_verdict(&verdict1).expect("sealed DivergedWithoutIntent");
+    let outcome1 = apply_poll_park_diverged_without_intent(&diverged1, &cursor_storage)
+        .await
+        .expect("park without intent");
+    let parked1 = match outcome1 {
+        PollParkOutcome::Parked {
+            cursor,
+            observed_remote_oid,
+            outbox_row_id,
+        } => {
+            assert_eq!(observed_remote_oid, c3);
+            assert_eq!(outbox_row_id, None);
+            *cursor
+        }
+        other => panic!("expected Parked, got {other:?}"),
+    };
+    assert_eq!(parked1.state, "parked");
+    assert_eq!(parked1.generation, 5);
+    assert_eq!(
+        parked1.last_pushed.as_deref(),
+        Some(c1.as_str()),
+        "AC-3: original last_pushed preserved"
+    );
+    assert!(parked1.in_flight_new_oid.is_none());
+    assert!(parked1.in_flight_remote_old.is_none());
+    assert_eq!(
+        GithubSyncCursorStorage::extract_parked_observed_oid(parked1.park_reason.as_deref()),
+        Some(c3.as_str()),
+        "AC-2: observed tip recorded"
+    );
+
+    // AC-4: Stale CAS conflict + repeat poll produces no second transition.
+    let stale1 = apply_poll_park_diverged_without_intent(&diverged1, &cursor_storage)
+        .await
+        .expect("stale CAS");
+    assert!(matches!(stale1, PollParkOutcome::CasConflict { .. }));
+    let repeat1 = poll_once_classify(&binding_existing, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("repeat poll existing");
+    assert!(repeat1.snapshot.is_parked);
+    assert!(DivergedWithoutIntent::from_verdict(&repeat1).is_none());
+    assert_eq!(
+        cursor_storage
+            .get_cursor("bind-ox127-existing")
+            .await
+            .unwrap()
+            .unwrap(),
+        parked1
+    );
+
+    // Case 2: Brand-new binding (no cursor row yet, last_pushed = None) observes `c3`.
+    let verdict2 = poll_once_classify(&binding_empty, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("poll empty");
+    assert_eq!(
+        verdict2.classification,
+        PollClassification::RemoteDiverged {
+            observed_remote_oid: c3.clone(),
+            has_in_flight: false,
+        }
+    );
+    let diverged2 =
+        DivergedWithoutIntent::from_verdict(&verdict2).expect("sealed DivergedWithoutIntent empty");
+    let outcome2 = apply_poll_park_diverged_without_intent(&diverged2, &cursor_storage)
+        .await
+        .expect("park empty binding");
+    let parked2 = match outcome2 {
+        PollParkOutcome::Parked {
+            cursor,
+            observed_remote_oid,
+            outbox_row_id,
+        } => {
+            assert_eq!(observed_remote_oid, c3);
+            assert_eq!(outbox_row_id, None);
+            *cursor
+        }
+        other => panic!("expected Parked for empty binding, got {other:?}"),
+    };
+    assert_eq!(parked2.state, "parked");
+    assert_eq!(parked2.generation, 1);
+    assert!(parked2.last_pushed.is_none());
+    assert!(parked2.in_flight_new_oid.is_none());
+    assert_eq!(
+        GithubSyncCursorStorage::extract_parked_observed_oid(parked2.park_reason.as_deref()),
+        Some(c3.as_str())
+    );
+
+    // Stale retry on brand-new binding -> CasConflict; repeat poll -> None.
+    let stale2 = apply_poll_park_diverged_without_intent(&diverged2, &cursor_storage)
+        .await
+        .expect("stale empty CAS");
+    assert!(matches!(stale2, PollParkOutcome::CasConflict { .. }));
+    let repeat2 = poll_once_classify(&binding_empty, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("repeat poll empty");
+    assert!(DivergedWithoutIntent::from_verdict(&repeat2).is_none());
+
+    // AC-3: Zero intent or outbox rows created anywhere in DB.
+    let mono = storage.mono_storage();
+    let conn = mono.base.get_connection();
+    let intent_count: i64 = conn
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT COUNT(*) AS cnt FROM github_sync_intent".to_owned(),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "cnt")
+        .unwrap();
+    let outbox_count: i64 = conn
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT COUNT(*) AS cnt FROM github_sync_outbox".to_owned(),
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get("", "cnt")
+        .unwrap();
+    assert_eq!(intent_count, 0, "OX-127 must never create intent rows");
+    assert_eq!(outbox_count, 0, "OX-127 must never create outbox rows");
+    assert!(
+        received_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|s| s.is_empty()),
+        "poll-only park must never send receive-pack commands"
+    );
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}
+
+/// `OX-93` VER-1 (AC-1..AC-4):
+/// - Committed `OX-100` self-complete emits exactly one `self_completed` event
+///   with `OX-60` generation-based `event_id`.
+/// - Committed `OX-92` park emits exactly one `parked` event with `OX-60`
+///   generation-based `event_id`.
+/// - `NotApplicable` and `CasConflict` outcomes cannot construct
+///   `CommittedPollTransition` (zero events).
+/// - `OX-89` `disabled`/`filter`/`capacity` drops are observational only and
+///   never alter committed cursor rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_event_commit_noop_and_drop() {
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            AdmissionDisposition, CommittedPollTransition, DivergedWithIntent,
+            GithubSyncCursorStorage, GithubSyncStateTransition, PollParkOutcome,
+            PollSelfCompleteOutcome, PrepareIntentRequest, SshPollAdvertiser, StorageEventEmitter,
+            SyncIntentKey, apply_poll_park_diverged_with_intent, apply_poll_self_complete,
+            b3_it::StorageConnector, emit_committed_poll_transition, github_sync_event_id,
+            poll_once_classify,
+        },
+    };
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    use tokio_util::sync::CancellationToken;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let c1 = "1".repeat(40);
+    let c2 = "2".repeat(40);
+    let c3 = "3".repeat(40);
+    let current_tip = Arc::new(Mutex::new(c2.clone()));
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox93.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::new(Mutex::new(Vec::new())),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let binding_sc = GithubSyncBinding {
+        id: "bind-ox93-sc".to_owned(),
+        path: "/org/ox93-sc".to_owned(),
+        remote: "acme/ox93".to_owned(),
+    };
+    let binding_pk = GithubSyncBinding {
+        id: "bind-ox93-pk".to_owned(),
+        path: "/org/ox93-pk".to_owned(),
+        remote: "acme/ox93".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding_sc.clone(), binding_pk.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    // Seed two cursors with active in-flight intents.
+    {
+        let mono = storage.mono_storage();
+        let conn = mono.base.get_connection();
+        conn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO github_sync_cursor \
+                 (binding_id, path, remote, last_pushed, generation, state) \
+             VALUES ('bind-ox93-sc', '/org/ox93-sc', 'acme/ox93', $1, 2, 'idle'), \
+                    ('bind-ox93-pk', '/org/ox93-pk', 'acme/ox93', $1, 4, 'idle')",
+            [c1.clone().into()],
+        ))
+        .await
+        .expect("seed cursors");
+    }
+    cursor_storage
+        .prepare_in_flight_intent(&PrepareIntentRequest {
+            key: SyncIntentKey {
+                binding_id: "bind-ox93-sc".to_owned(),
+                remote: "acme/ox93".to_owned(),
+                local_oid: c2.clone(),
+                remote_old: c1.clone(),
+            },
+            path: "/org/ox93-sc".to_owned(),
+            config_identity: Some("cfg-ox93".to_owned()),
+            outbox_row_id: Some(9301),
+        })
+        .await
+        .expect("prepare sc intent");
+    cursor_storage
+        .prepare_in_flight_intent(&PrepareIntentRequest {
+            key: SyncIntentKey {
+                binding_id: "bind-ox93-pk".to_owned(),
+                remote: "acme/ox93".to_owned(),
+                local_oid: c2.clone(),
+                remote_old: c1.clone(),
+            },
+            path: "/org/ox93-pk".to_owned(),
+            config_identity: Some("cfg-ox93".to_owned()),
+            outbox_row_id: Some(9302),
+        })
+        .await
+        .expect("prepare pk intent");
+
+    let delivered = Arc::new(Mutex::new(Vec::<(String, bytes::Bytes)>::new()));
+    let transport = Arc::new(SyncEventCaptureTransport {
+        delivered: Arc::clone(&delivered),
+    });
+    let emitter = build_sync_event_emitter_for_it(
+        &storage.config(),
+        "inst-ox93",
+        8,
+        &["/org/ox93-sc", "/org/ox93-pk"],
+        transport,
+    );
+    let advertiser = SshPollAdvertiser::new(sync_cfg);
+    let cancel = CancellationToken::new();
+
+    // 1. Committed self-complete -> emits exactly one `self_completed` event.
+    let v_sc = poll_once_classify(&binding_sc, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("poll sc");
+    let sc_outcome = apply_poll_self_complete(&v_sc, &cursor_storage)
+        .await
+        .expect("apply sc");
+    let sc_committed =
+        CommittedPollTransition::from_self_complete(&sc_outcome).expect("committed sc transition");
+    assert_eq!(
+        sc_committed.transition(),
+        GithubSyncStateTransition::SelfCompleted
+    );
+    let disp_sc = emit_committed_poll_transition(&emitter, &sc_committed);
+    assert_eq!(
+        disp_sc,
+        Some(AdmissionDisposition::Accepted {
+            accepted_targets: 1,
+            dropped_targets: 0,
+        })
+    );
+
+    // AC-2: Stale CAS conflict & NotApplicable cannot construct CommittedPollTransition.
+    let sc_conflict = apply_poll_self_complete(&v_sc, &cursor_storage)
+        .await
+        .expect("stale sc conflict");
+    assert!(matches!(
+        sc_conflict,
+        PollSelfCompleteOutcome::CasConflict { .. }
+    ));
+    assert!(CommittedPollTransition::from_self_complete(&sc_conflict).is_none());
+    assert!(
+        CommittedPollTransition::from_self_complete(&PollSelfCompleteOutcome::NotApplicable)
+            .is_none()
+    );
+
+    // 2. Committed park -> emits exactly one `parked` event.
+    *current_tip.lock().unwrap() = c3.clone();
+    let v_pk = poll_once_classify(&binding_pk, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("poll pk");
+    let diverged = DivergedWithIntent::from_verdict(&v_pk).expect("diverged");
+    let pk_outcome = apply_poll_park_diverged_with_intent(&diverged, &cursor_storage)
+        .await
+        .expect("apply pk");
+    let pk_committed =
+        CommittedPollTransition::from_park(&pk_outcome).expect("committed pk transition");
+    assert_eq!(pk_committed.transition(), GithubSyncStateTransition::Parked);
+    let disp_pk = emit_committed_poll_transition(&emitter, &pk_committed);
+    assert_eq!(
+        disp_pk,
+        Some(AdmissionDisposition::Accepted {
+            accepted_targets: 1,
+            dropped_targets: 0,
+        })
+    );
+
+    // AC-2: CasConflict park outcome cannot construct CommittedPollTransition.
+    let pk_conflict = apply_poll_park_diverged_with_intent(&diverged, &cursor_storage)
+        .await
+        .expect("stale pk conflict");
+    assert!(matches!(pk_conflict, PollParkOutcome::CasConflict { .. }));
+    assert!(CommittedPollTransition::from_park(&pk_conflict).is_none());
+
+    emitter.shutdown().await;
+    let msgs = delivered.lock().unwrap().clone();
+    assert_eq!(msgs.len(), 2, "expected exactly 2 committed poll events");
+    let ev_sc: serde_json::Value = serde_json::from_slice(&msgs[0].1).unwrap();
+    let ev_pk: serde_json::Value = serde_json::from_slice(&msgs[1].1).unwrap();
+    assert_eq!(ev_sc["event_type"], "github_sync.state_changed");
+    assert_eq!(ev_sc["data"]["transition"], "self_completed");
+    assert_eq!(
+        ev_sc["event_id"],
+        github_sync_event_id(
+            "inst-ox93",
+            "bind-ox93-sc",
+            sc_committed.generation(),
+            GithubSyncStateTransition::SelfCompleted
+        )
+        .to_string()
+    );
+    assert_eq!(ev_pk["event_type"], "github_sync.state_changed");
+    assert_eq!(ev_pk["data"]["transition"], "parked");
+    assert_eq!(ev_pk["data"]["reason"], "remote_diverged");
+    assert_eq!(ev_pk["data"]["observed_remote_oid"], c3);
+    assert_eq!(
+        ev_pk["event_id"],
+        github_sync_event_id(
+            "inst-ox93",
+            "bind-ox93-pk",
+            pk_committed.generation(),
+            GithubSyncStateTransition::Parked
+        )
+        .to_string()
+    );
+
+    // AC-4: disabled / filter / capacity drops never alter committed cursor rows.
+    let sc_before = cursor_storage
+        .get_cursor("bind-ox93-sc")
+        .await
+        .unwrap()
+        .unwrap();
+    let pk_before = cursor_storage
+        .get_cursor("bind-ox93-pk")
+        .await
+        .unwrap()
+        .unwrap();
+
+    let disabled_emitter = StorageEventEmitter::from_config_disabled(&storage.config());
+    assert_eq!(
+        emit_committed_poll_transition(&disabled_emitter, &sc_committed),
+        Some(AdmissionDisposition::DroppedDisabled)
+    );
+    let filtered_emitter = build_sync_event_emitter_for_it(
+        &storage.config(),
+        "inst-ox93",
+        4,
+        &["/org/other-path"],
+        Arc::new(SyncEventCaptureTransport {
+            delivered: Arc::new(Mutex::new(Vec::new())),
+        }),
+    );
+    assert_eq!(
+        emit_committed_poll_transition(&filtered_emitter, &pk_committed),
+        Some(AdmissionDisposition::DroppedFilter)
+    );
+    let (release_tx, _) = tokio::sync::watch::channel(false);
+    let blocking = Arc::new(SyncEventBlockingTransport {
+        posted: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        release: release_tx.clone(),
+    });
+    let cap_emitter = build_sync_event_emitter_for_it(
+        &storage.config(),
+        "inst-ox93",
+        1,
+        &["/org/ox93-sc", "/org/ox93-pk"],
+        blocking,
+    );
+    assert_eq!(
+        emit_committed_poll_transition(&cap_emitter, &sc_committed),
+        Some(AdmissionDisposition::Accepted {
+            accepted_targets: 1,
+            dropped_targets: 0,
+        })
+    );
+    assert_eq!(
+        emit_committed_poll_transition(&cap_emitter, &pk_committed),
+        Some(AdmissionDisposition::DroppedCapacity)
+    );
+    let _ = release_tx.send(true);
+    cap_emitter.shutdown().await;
+
+    assert_eq!(
+        cursor_storage
+            .get_cursor("bind-ox93-sc")
+            .await
+            .unwrap()
+            .unwrap(),
+        sc_before
+    );
+    assert_eq!(
+        cursor_storage
+            .get_cursor("bind-ox93-pk")
+            .await
+            .unwrap()
+            .unwrap(),
+        pk_before
+    );
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}
+
+/// `OX-93` VER-2 (AC-3, AC-5):
+/// - `OX-127` poll-only third-OID park with NO `in_flight` and NO `outbox_row_id`
+///   constructs `CommittedPollTransition` and emits a `parked` event whose
+///   `event_id` is deterministically derived from committed `generation` via
+///   `OX-60` `github_sync_event_id`, with `outbox_row_id` omitted/null.
+/// - Re-emitting the same committed transition produces the exact same `event_id`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_no_intent_park_stable_event_id() {
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            AdmissionDisposition, CommittedPollTransition, DivergedWithoutIntent,
+            GithubSyncCursorStorage, GithubSyncStateTransition, SshPollAdvertiser,
+            apply_poll_park_diverged_without_intent, emit_committed_poll_transition,
+            github_sync_event_id, poll_once_classify,
+        },
+    };
+    use tokio_util::sync::CancellationToken;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let c3 = "3".repeat(40);
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox93-no-intent.git'".to_owned(),
+        current_tip: Arc::new(Mutex::new(c3.clone())),
+        received_sessions: Arc::new(Mutex::new(Vec::new())),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let binding = GithubSyncBinding {
+        id: "bind-ox93-empty".to_owned(),
+        path: "/org/ox93-empty".to_owned(),
+        remote: "acme/ox93-no-intent".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    let advertiser = SshPollAdvertiser::new(sync_cfg);
+    let cancel = CancellationToken::new();
+    let verdict = poll_once_classify(&binding, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("poll empty");
+    let diverged = DivergedWithoutIntent::from_verdict(&verdict).expect("diverged without intent");
+    let outcome = apply_poll_park_diverged_without_intent(&diverged, &cursor_storage)
+        .await
+        .expect("park without intent");
+    let committed = CommittedPollTransition::from_park(&outcome).expect("committed park");
+    assert_eq!(committed.outbox_row_id(), None);
+    assert_eq!(committed.generation(), 1);
+
+    let delivered = Arc::new(Mutex::new(Vec::<(String, bytes::Bytes)>::new()));
+    let emitter = build_sync_event_emitter_for_it(
+        &storage.config(),
+        "inst-ox93-empty",
+        4,
+        &["/org/ox93-empty"],
+        Arc::new(SyncEventCaptureTransport {
+            delivered: Arc::clone(&delivered),
+        }),
+    );
+
+    assert_eq!(
+        emit_committed_poll_transition(&emitter, &committed),
+        Some(AdmissionDisposition::Accepted {
+            accepted_targets: 1,
+            dropped_targets: 0,
+        })
+    );
+    assert_eq!(
+        emit_committed_poll_transition(&emitter, &committed),
+        Some(AdmissionDisposition::Accepted {
+            accepted_targets: 1,
+            dropped_targets: 0,
+        })
+    );
+    emitter.shutdown().await;
+
+    let msgs = delivered.lock().unwrap().clone();
+    assert_eq!(msgs.len(), 2);
+    let ev1: serde_json::Value = serde_json::from_slice(&msgs[0].1).unwrap();
+    let ev2: serde_json::Value = serde_json::from_slice(&msgs[1].1).unwrap();
+    let expected_id = github_sync_event_id(
+        "inst-ox93-empty",
+        "bind-ox93-empty",
+        1,
+        GithubSyncStateTransition::Parked,
+    )
+    .to_string();
+    assert_eq!(ev1["event_id"], expected_id);
+    assert_eq!(ev2["event_id"], expected_id);
+    assert_eq!(ev1["data"]["transition"], "parked");
+    assert_eq!(ev1["data"]["reason"], "remote_diverged");
+    assert_eq!(ev1["data"]["observed_remote_oid"], c3);
+    assert!(ev1["data"].get("outbox_row_id").is_none() || ev1["data"]["outbox_row_id"].is_null());
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}
+
+/// `OX-63` VER-1 (AC-1..AC-3):
+/// - Parked binding WITHOUT `in_flight` whose remote returns to `last_pushed`
+///   recovers to `idle` via generation CAS (`park_reason = NULL`, `generation + 1`).
+/// - Parked binding WITH `in_flight` returns `NotApplicable` and NEVER forms
+///   `idle + in_flight`.
+/// - Stale generation CAS returns `CasConflict` without overwriting newer state;
+///   repeat poll of already-`idle` binding returns `NotApplicable` with no
+///   second transition.
+/// - Recovery emits zero `github_sync.state_changed` events (`OX-104`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_parked_returns_to_last_pushed() {
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            GithubSyncCursorStorage, PollClassification, PollRecoverIdleOutcome,
+            PrepareIntentRequest, SshPollAdvertiser, SyncIntentKey,
+            apply_poll_recover_parked_to_idle, b3_it::StorageConnector, poll_once_classify,
+        },
+    };
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    use tokio_util::sync::CancellationToken;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let c1 = "1".repeat(40);
+    let c2 = "2".repeat(40);
+    let c3 = "3".repeat(40);
+    let current_tip = Arc::new(Mutex::new(c3.clone()));
+    let received_sessions = Arc::new(Mutex::new(Vec::new()));
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox63.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&received_sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let binding_no_intent = GithubSyncBinding {
+        id: "bind-ox63-no-intent".to_owned(),
+        path: "/org/ox63-no-intent".to_owned(),
+        remote: "acme/ox63".to_owned(),
+    };
+    let binding_with_intent = GithubSyncBinding {
+        id: "bind-ox63-with-intent".to_owned(),
+        path: "/org/ox63-with-intent".to_owned(),
+        remote: "acme/ox63".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding_no_intent.clone(), binding_with_intent.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    // Seed parked cursor WITHOUT intent (gen 7) and parked cursor WITH intent.
+    {
+        let mono = storage.mono_storage();
+        let conn = mono.base.get_connection();
+        conn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO github_sync_cursor \
+                 (binding_id, path, remote, last_pushed, generation, state, park_reason) \
+             VALUES ('bind-ox63-no-intent', '/org/ox63-no-intent', 'acme/ox63', $1, 7, 'parked', 'remote_diverged:observed=3333333333333333333333333333333333333333'), \
+                    ('bind-ox63-with-intent', '/org/ox63-with-intent', 'acme/ox63', $1, 2, 'idle', NULL)",
+            [c1.clone().into()],
+        ))
+        .await
+        .expect("seed cursors");
+    }
+    let prepared = cursor_storage
+        .prepare_in_flight_intent(&PrepareIntentRequest {
+            key: SyncIntentKey {
+                binding_id: "bind-ox63-with-intent".to_owned(),
+                remote: "acme/ox63".to_owned(),
+                local_oid: c2.clone(),
+                remote_old: c1.clone(),
+            },
+            path: "/org/ox63-with-intent".to_owned(),
+            config_identity: Some("cfg-ox63".to_owned()),
+            outbox_row_id: Some(6301),
+        })
+        .await
+        .expect("prepare intent");
+    cursor_storage
+        .poll_park_diverged_with_intent_cas(
+            "bind-ox63-with-intent",
+            "acme/ox63",
+            prepared.cursor.generation,
+            &c2,
+            &c1,
+            &c3,
+        )
+        .await
+        .expect("park with intent");
+
+    let advertiser = SshPollAdvertiser::new(sync_cfg);
+    let cancel = CancellationToken::new();
+
+    // While remote is still diverged at c3, recovery is NotApplicable.
+    let v_still_diverged =
+        poll_once_classify(&binding_no_intent, &cursor_storage, &advertiser, &cancel)
+            .await
+            .expect("poll diverged");
+    assert_eq!(
+        apply_poll_recover_parked_to_idle(&v_still_diverged, &cursor_storage)
+            .await
+            .expect("diverged not applicable"),
+        PollRecoverIdleOutcome::NotApplicable
+    );
+
+    // Remote returns to `last_pushed = c1`.
+    *current_tip.lock().unwrap() = c1.clone();
+
+    // AC-1: Parked binding WITH `in_flight` must NEVER recover to `idle`!
+    let v_with_intent =
+        poll_once_classify(&binding_with_intent, &cursor_storage, &advertiser, &cancel)
+            .await
+            .expect("poll with intent");
+    assert_eq!(
+        v_with_intent.classification,
+        PollClassification::RemoteUnchanged {
+            has_in_flight: true,
+        }
+    );
+    assert_eq!(
+        apply_poll_recover_parked_to_idle(&v_with_intent, &cursor_storage)
+            .await
+            .expect("with intent not applicable"),
+        PollRecoverIdleOutcome::NotApplicable
+    );
+    let still_parked = cursor_storage
+        .get_cursor("bind-ox63-with-intent")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_parked.state, "parked");
+    assert_eq!(still_parked.in_flight_new_oid.as_deref(), Some(c2.as_str()));
+
+    // AC-1: Parked binding WITHOUT `in_flight` recovers to `idle` via generation CAS.
+    let v_recover = poll_once_classify(&binding_no_intent, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("poll recover");
+    assert_eq!(
+        v_recover.classification,
+        PollClassification::RemoteUnchanged {
+            has_in_flight: false,
+        }
+    );
+    let recovered = match apply_poll_recover_parked_to_idle(&v_recover, &cursor_storage)
+        .await
+        .expect("recover CAS")
+    {
+        PollRecoverIdleOutcome::RecoveredToIdle { cursor } => *cursor,
+        other => panic!("expected RecoveredToIdle, got {other:?}"),
+    };
+    assert_eq!(recovered.state, "idle");
+    assert!(recovered.park_reason.is_none());
+    assert_eq!(recovered.last_pushed.as_deref(), Some(c1.as_str()));
+    assert!(recovered.in_flight_new_oid.is_none());
+    assert_eq!(recovered.generation, 8);
+
+    // AC-2: Stale generation verdict returns CasConflict without overwriting newer state.
+    let stale_res = apply_poll_recover_parked_to_idle(&v_recover, &cursor_storage)
+        .await
+        .expect("stale recovery CAS");
+    assert!(matches!(
+        stale_res,
+        PollRecoverIdleOutcome::CasConflict { .. }
+    ));
+
+    // AC-2: Repeat poll of now-idle binding returns NotApplicable and does not advance generation.
+    let v_repeat = poll_once_classify(&binding_no_intent, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("repeat poll");
+    assert!(!v_repeat.snapshot.is_parked);
+    assert_eq!(
+        apply_poll_recover_parked_to_idle(&v_repeat, &cursor_storage)
+            .await
+            .expect("repeat not applicable"),
+        PollRecoverIdleOutcome::NotApplicable
+    );
+    let final_cursor = cursor_storage
+        .get_cursor("bind-ox63-no-intent")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(final_cursor, recovered);
+
+    // AC-3: Zero receive-pack commands sent; function accepts no emitter (zero events emitted).
+    assert!(
+        received_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|s| s.is_empty())
+    );
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}

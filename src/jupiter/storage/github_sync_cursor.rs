@@ -1173,6 +1173,314 @@ impl GithubSyncCursorStorage {
         Ok(updated)
     }
 
+    /// Atomically self-complete an active `in_flight` intent from a Q4 poll
+    /// observation without holding a worker outbox lease (`OX-100` AC-1..AC-4).
+    ///
+    /// Executes a single-transaction identity + generation CAS on
+    /// `github_sync_cursor` (`binding_id`, `remote`, `generation`,
+    /// `in_flight_new_oid`, `in_flight_remote_old`, `in_flight_outbox_row_id`),
+    /// advancing `last_pushed` to `expected_new_oid`, clearing `in_flight_*`,
+    /// setting `state = 'idle'`, incrementing `generation`, marking the
+    /// matching `github_sync_intent` completed (preserving `remote_old`), and
+    /// completing any linked uncompleted outbox row. Zero rows matched rolls
+    /// back and returns `PreconditionMismatch` without mutating cursor.
+    pub async fn poll_self_complete_cas(
+        &self,
+        binding_id: &str,
+        remote: &str,
+        expected_generation: i64,
+        expected_new_oid: &str,
+        expected_remote_old: &str,
+        expected_outbox_row_id: Option<i64>,
+    ) -> Result<github_sync_cursor::Model, CursorStorageError> {
+        if expected_new_oid.is_empty() || is_all_zero_oid(expected_new_oid) {
+            return Err(CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.to_owned(),
+                reason: "poll self-complete CAS requires a non-zero in_flight.new_oid".to_owned(),
+            });
+        }
+
+        let txn = self.get_connection().begin().await?;
+        let Some(row) = txn
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                format!(
+                    "UPDATE github_sync_cursor \
+                     SET last_pushed = $4, \
+                         in_flight_new_oid = NULL, \
+                         in_flight_remote_old = NULL, \
+                         in_flight_outbox_row_id = NULL, \
+                         state = 'idle', \
+                         park_reason = NULL, \
+                         generation = generation + 1, \
+                         updated_at = now() \
+                     WHERE binding_id = $1 \
+                       AND remote = $2 \
+                       AND generation = $3 \
+                       AND in_flight_new_oid = $4 \
+                       AND in_flight_remote_old = $5 \
+                       AND in_flight_outbox_row_id IS NOT DISTINCT FROM $6 \
+                     RETURNING {CURSOR_COLUMNS}"
+                ),
+                [
+                    binding_id.into(),
+                    remote.into(),
+                    expected_generation.into(),
+                    expected_new_oid.into(),
+                    expected_remote_old.into(),
+                    expected_outbox_row_id.into(),
+                ],
+            ))
+            .await?
+        else {
+            txn.rollback().await?;
+            return Err(CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.to_owned(),
+                reason: format!(
+                    "poll self-complete CAS affected 0 rows for expected generation {expected_generation}"
+                ),
+            });
+        };
+
+        let updated = cursor_from_row(&row)?;
+        txn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE github_sync_intent \
+             SET status = 'completed', completed_at = COALESCE(completed_at, now()) \
+             WHERE binding_id = $1 \
+               AND remote = $2 \
+               AND local_oid = $3 \
+               AND remote_old = $4",
+            [
+                updated.binding_id.clone().into(),
+                updated.remote.clone().into(),
+                expected_new_oid.into(),
+                expected_remote_old.into(),
+            ],
+        ))
+        .await?;
+
+        if let Some(row_id) = expected_outbox_row_id {
+            txn.execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "UPDATE github_sync_outbox \
+                 SET completed_at = COALESCE(completed_at, now()) \
+                 WHERE row_id = $1 \
+                   AND binding_id = $2 \
+                   AND completed_at IS NULL",
+                [row_id.into(), updated.binding_id.clone().into()],
+            ))
+            .await?;
+        }
+
+        txn.commit().await?;
+        Ok(updated)
+    }
+
+    /// Format the allowlisted `park_reason` carrying the observed third remote
+    /// OID (`OX-92` AC-4, `OX-127` AC-2).
+    pub fn format_poll_diverged_park_reason(observed_remote_oid: &str) -> String {
+        format!("remote_diverged:observed={observed_remote_oid}")
+    }
+
+    /// Extract the observed third remote OID from a poll-diverged `park_reason`
+    /// (`OX-92` AC-4, `OX-127` AC-2).
+    pub fn extract_parked_observed_oid(park_reason: Option<&str>) -> Option<&str> {
+        let raw = park_reason?.strip_prefix("remote_diverged:observed=")?;
+        if raw.is_empty() { None } else { Some(raw) }
+    }
+
+    /// Single-SQL cursor-only generation CAS parking a binding with an active
+    /// `in_flight` intent upon observing a third remote OID (`OX-92` AC-2..AC-6).
+    ///
+    /// Preserves `in_flight_new_oid`, `in_flight_remote_old`,
+    /// `in_flight_outbox_row_id`, and `last_pushed`; records the observed third
+    /// OID in `park_reason`; increments `generation`. Requires `state <> 'parked'`
+    /// so duplicate polls or concurrent updates never trigger a second transition.
+    pub async fn poll_park_diverged_with_intent_cas(
+        &self,
+        binding_id: &str,
+        remote: &str,
+        expected_generation: i64,
+        expected_in_flight_new_oid: &str,
+        expected_in_flight_remote_old: &str,
+        observed_remote_oid: &str,
+    ) -> Result<github_sync_cursor::Model, CursorStorageError> {
+        let reason = Self::format_poll_diverged_park_reason(observed_remote_oid);
+        let row = self
+            .get_connection()
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                format!(
+                    "UPDATE github_sync_cursor \
+                     SET state = 'parked', \
+                         park_reason = $6, \
+                         generation = generation + 1, \
+                         updated_at = now() \
+                     WHERE binding_id = $1 \
+                       AND remote = $2 \
+                       AND generation = $3 \
+                       AND state <> 'parked' \
+                       AND in_flight_new_oid = $4 \
+                       AND in_flight_remote_old = $5 \
+                     RETURNING {CURSOR_COLUMNS}"
+                ),
+                [
+                    binding_id.into(),
+                    remote.into(),
+                    expected_generation.into(),
+                    expected_in_flight_new_oid.into(),
+                    expected_in_flight_remote_old.into(),
+                    reason.into(),
+                ],
+            ))
+            .await?
+            .ok_or_else(|| CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.to_owned(),
+                reason: format!(
+                    "poll diverged-with-intent park CAS affected 0 rows for expected generation {expected_generation}"
+                ),
+            })?;
+        cursor_from_row(&row)
+    }
+
+    /// Single-SQL cursor-only generation CAS parking a binding WITHOUT any
+    /// `in_flight` intent upon observing a third remote OID (`OX-127` AC-1..AC-4).
+    ///
+    /// - Preserves `last_pushed` and never creates `github_sync_intent` or
+    ///   `github_sync_outbox` rows.
+    /// - For an existing cursor row, requires `generation = expected_generation`,
+    ///   `last_pushed IS NOT DISTINCT FROM expected_last_pushed`, `state <> 'parked'`,
+    ///   and `in_flight_new_oid IS NULL AND in_flight_remote_old IS NULL`.
+    /// - For a brand-new binding with no cursor row (`expected_generation == 0`
+    ///   and `expected_last_pushed.is_none()`), atomically inserts a single
+    ///   `parked` row at `generation = 1` with `ON CONFLICT (binding_id) DO NOTHING`.
+    pub async fn poll_park_diverged_without_intent_cas(
+        &self,
+        binding_id: &str,
+        path: &str,
+        remote: &str,
+        expected_generation: i64,
+        expected_last_pushed: Option<&str>,
+        observed_remote_oid: &str,
+    ) -> Result<github_sync_cursor::Model, CursorStorageError> {
+        let reason = Self::format_poll_diverged_park_reason(observed_remote_oid);
+        let updated = self
+            .get_connection()
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                format!(
+                    "UPDATE github_sync_cursor \
+                     SET state = 'parked', \
+                         park_reason = $5, \
+                         generation = generation + 1, \
+                         updated_at = now() \
+                     WHERE binding_id = $1 \
+                       AND remote = $2 \
+                       AND generation = $3 \
+                       AND last_pushed IS NOT DISTINCT FROM $4 \
+                       AND state <> 'parked' \
+                       AND in_flight_new_oid IS NULL \
+                       AND in_flight_remote_old IS NULL \
+                     RETURNING {CURSOR_COLUMNS}"
+                ),
+                [
+                    binding_id.into(),
+                    remote.into(),
+                    expected_generation.into(),
+                    Value::String(expected_last_pushed.map(str::to_owned)),
+                    reason.clone().into(),
+                ],
+            ))
+            .await?;
+        if let Some(row) = updated {
+            return cursor_from_row(&row);
+        }
+
+        if expected_generation == 0 && expected_last_pushed.is_none() {
+            let inserted = self
+                .get_connection()
+                .query_one_raw(Statement::from_sql_and_values(
+                    DbBackend::Postgres,
+                    format!(
+                        "INSERT INTO github_sync_cursor \
+                             (binding_id, path, remote, last_pushed, generation, state, park_reason) \
+                         VALUES ($1, $2, $3, NULL, 1, 'parked', $4) \
+                         ON CONFLICT (binding_id) DO NOTHING \
+                         RETURNING {CURSOR_COLUMNS}"
+                    ),
+                    [
+                        binding_id.into(),
+                        path.into(),
+                        remote.into(),
+                        reason.into(),
+                    ],
+                ))
+                .await?;
+            if let Some(row) = inserted {
+                return cursor_from_row(&row);
+            }
+        }
+
+        Err(CursorStorageError::PreconditionMismatch {
+            binding_id: binding_id.to_owned(),
+            reason: format!(
+                "poll diverged-without-intent park CAS affected 0 rows for expected generation {expected_generation}"
+            ),
+        })
+    }
+
+    /// Single-SQL generation CAS automatically recovering a `parked` binding
+    /// WITHOUT any `in_flight` intent back to `idle` when poll observes that
+    /// remote `refs/heads/main` has returned to `last_pushed` (`OX-63` AC-1..AC-3).
+    ///
+    /// Strictly requires `state = 'parked'`, `in_flight_new_oid IS NULL`,
+    /// `in_flight_remote_old IS NULL`, `last_pushed = expected_last_pushed`,
+    /// and `generation = expected_generation` so it can never form
+    /// `idle + in_flight` or overwrite a newer cursor generation.
+    pub async fn poll_recover_parked_without_intent_cas(
+        &self,
+        binding_id: &str,
+        remote: &str,
+        expected_generation: i64,
+        expected_last_pushed: &str,
+    ) -> Result<github_sync_cursor::Model, CursorStorageError> {
+        let row = self
+            .get_connection()
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                format!(
+                    "UPDATE github_sync_cursor \
+                     SET state = 'idle', \
+                         park_reason = NULL, \
+                         generation = generation + 1, \
+                         updated_at = now() \
+                     WHERE binding_id = $1 \
+                       AND remote = $2 \
+                       AND generation = $3 \
+                       AND state = 'parked' \
+                       AND last_pushed = $4 \
+                       AND in_flight_new_oid IS NULL \
+                       AND in_flight_remote_old IS NULL \
+                     RETURNING {CURSOR_COLUMNS}"
+                ),
+                [
+                    binding_id.into(),
+                    remote.into(),
+                    expected_generation.into(),
+                    expected_last_pushed.into(),
+                ],
+            ))
+            .await?
+            .ok_or_else(|| CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.to_owned(),
+                reason: format!(
+                    "poll parked->idle recovery CAS affected 0 rows for expected generation {expected_generation}"
+                ),
+            })?;
+        cursor_from_row(&row)
+    }
+
     /// Read-only verification that `binding_id` is still `parked` at
     /// `expected_generation` (`OX-45` AC-1/AC-2). Never mutates the cursor row.
     pub async fn verify_parked_generation(

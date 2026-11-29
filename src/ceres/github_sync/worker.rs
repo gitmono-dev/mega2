@@ -39,15 +39,26 @@ use crate::{
         utils::MEGA_BRANCH_NAME,
     },
     config::GithubSyncConfig,
-    jupiter::storage::{
-        Storage,
-        base_storage::StorageConnector,
-        github_sync_cursor::{
-            CompletedCursorCas, CursorCasPrecondition, CursorStorageError, GithubSyncCursorStorage,
-            PrepareIntentRequest, SyncIntentKey, is_all_zero_oid,
+    jupiter::{
+        service::{
+            storage_event::EventType,
+            storage_event_emitter::{
+                AdmissionDisposition, StorageEventEmitter, SyncTransitionSnapshot,
+                build_github_sync_aborted_payload, build_github_sync_pushed_payload,
+                log_github_sync_event_diagnostic, project_github_sync_event_diagnostic,
+                project_safe_sync_event_fields,
+            },
         },
-        github_sync_outbox::{ClaimedOutboxRow, GithubSyncOutboxStorage},
-        mono_storage::MonoStorage,
+        storage::{
+            Storage,
+            base_storage::StorageConnector,
+            github_sync_cursor::{
+                CompletedCursorCas, CursorCasPrecondition, CursorStorageError,
+                GithubSyncCursorStorage, PrepareIntentRequest, SyncIntentKey, is_all_zero_oid,
+            },
+            github_sync_outbox::{ClaimedOutboxRow, GithubSyncOutboxStorage},
+            mono_storage::MonoStorage,
+        },
     },
 };
 
@@ -181,6 +192,9 @@ pub enum PreSendDecision {
     Parked {
         cursor: github_sync_cursor::Model,
         reason: String,
+        /// `true` iff this evaluation committed a new transition into `parked`
+        /// (`OX-112` AC-1/AC-2); `false` if the binding was already `parked`.
+        newly_parked: bool,
     },
     /// Denied because preflight `generation` went stale before send (`OX-74` AC-6).
     StaleGeneration {
@@ -224,6 +238,7 @@ pub async fn evaluate_pre_send_fence(
         || cursor.remote != input.expected_remote
         || cursor.config_identity.as_deref() != Some(input.expected_config_identity.as_str())
     {
+        let was_parked = cursor.state == "parked";
         let reason = format!(
             "pre-send binding identity mismatch: cursor (path='{}', remote='{}', cfg={:?}) != \
              expected (path='{}', remote='{}', cfg='{}')",
@@ -240,6 +255,7 @@ pub async fn evaluate_pre_send_fence(
         return Ok(PreSendDecision::Parked {
             cursor: parked,
             reason,
+            newly_parked: !was_parked,
         });
     }
 
@@ -248,6 +264,7 @@ pub async fn evaluate_pre_send_fence(
         cursor.in_flight_new_oid.clone(),
         cursor.in_flight_remote_old.clone(),
     ) else {
+        let was_parked = cursor.state == "parked";
         let reason = "pre-send fence missing durable in_flight intent".to_owned();
         let parked = cursor_storage
             .park_binding(&input.binding_id, cursor.generation, &reason)
@@ -255,6 +272,7 @@ pub async fn evaluate_pre_send_fence(
         return Ok(PreSendDecision::Parked {
             cursor: parked,
             reason,
+            newly_parked: !was_parked,
         });
     };
 
@@ -279,7 +297,11 @@ pub async fn evaluate_pre_send_fence(
             .park_reason
             .clone()
             .unwrap_or_else(|| "binding is parked".to_owned());
-        return Ok(PreSendDecision::Parked { cursor, reason });
+        return Ok(PreSendDecision::Parked {
+            cursor,
+            reason,
+            newly_parked: false,
+        });
     }
 
     let adv_is_zero =
@@ -306,6 +328,7 @@ pub async fn evaluate_pre_send_fence(
     Ok(PreSendDecision::Parked {
         cursor: parked,
         reason,
+        newly_parked: true,
     })
 }
 
@@ -814,6 +837,16 @@ impl GithubSyncWorker {
                 // Active in-flight intent: preserve its original remote_old for Q4/Q5 recovery.
                 existing_old.clone()
             } else {
+                // Already parked with no in-flight intent: no state transition,
+                // never mutate cursor, never send receive-pack, and emit zero events (`OX-112` AC-2).
+                if cur.state == "parked" {
+                    let reason = cur
+                        .park_reason
+                        .clone()
+                        .unwrap_or_else(|| "binding is parked".to_owned());
+                    receive.abort().await;
+                    return Ok(WorkerAttemptOutcome::Parked { row_id, reason });
+                }
                 // Check identity and divergence against existing cursor before mutating in_flight.
                 let identity_mismatch = cur.path != path
                     || cur.remote != remote
@@ -825,10 +858,19 @@ impl GithubSyncWorker {
                          outbox ({}, {}, {})",
                         cur.path, cur.remote, cur.config_identity, path, remote, config_identity
                     );
-                    let _ = cursor_storage
+                    let parked = cursor_storage
                         .park_binding(&binding_id, cur.generation, &reason)
                         .await?;
                     receive.abort().await;
+                    let _disposition = emit_committed_policy_abort_event(
+                        &self.storage.storage_event_emitter,
+                        &parked,
+                        Some(row_id),
+                        "policy_abort_identity_mismatch",
+                        cur.last_pushed.as_deref(),
+                        Some(&new_oid),
+                        non_zero_oid_opt(&advertised_tip),
+                    );
                     return Ok(WorkerAttemptOutcome::Parked { row_id, reason });
                 }
                 let expected_tip = cur.last_pushed.as_deref().unwrap_or(ZERO_OID);
@@ -841,10 +883,19 @@ impl GithubSyncWorker {
                     let reason = format!(
                         "remote diverged before prepare: advertised '{adv_norm}' != expected '{expected_tip}'"
                     );
-                    let _ = cursor_storage
+                    let parked = cursor_storage
                         .park_binding(&binding_id, cur.generation, &reason)
                         .await?;
                     receive.abort().await;
+                    let _disposition = emit_committed_policy_abort_event(
+                        &self.storage.storage_event_emitter,
+                        &parked,
+                        Some(row_id),
+                        "policy_abort_remote_diverged",
+                        cur.last_pushed.as_deref(),
+                        Some(&new_oid),
+                        non_zero_oid_opt(&advertised_tip),
+                    );
                     return Ok(WorkerAttemptOutcome::Parked { row_id, reason });
                 }
                 advertised_tip.clone()
@@ -871,10 +922,19 @@ impl GithubSyncWorker {
                     let reason = format!(
                         "non-empty remote '{advertised_tip}' on binding without prior last_pushed"
                     );
-                    let _ = cursor_storage
+                    let parked = cursor_storage
                         .park_binding(&binding_id, prep.cursor.generation, &reason)
                         .await?;
                     receive.abort().await;
+                    let _disposition = emit_committed_policy_abort_event(
+                        &self.storage.storage_event_emitter,
+                        &parked,
+                        Some(row_id),
+                        "policy_abort_remote_diverged",
+                        None,
+                        Some(&new_oid),
+                        non_zero_oid_opt(&advertised_tip),
+                    );
                     return Ok(WorkerAttemptOutcome::Parked { row_id, reason });
                 }
             }
@@ -945,8 +1005,24 @@ impl GithubSyncWorker {
                     generation: done.cursor.generation,
                 });
             }
-            PreSendDecision::Parked { reason, .. } => {
+            PreSendDecision::Parked {
+                cursor,
+                reason,
+                newly_parked,
+            } => {
                 receive.abort().await;
+                if newly_parked {
+                    let reason_code = policy_abort_reason_code(&reason);
+                    let _disposition = emit_committed_policy_abort_event(
+                        &self.storage.storage_event_emitter,
+                        &cursor,
+                        Some(row_id),
+                        reason_code,
+                        cas_pre.expected_last_pushed.as_deref(),
+                        Some(&new_oid),
+                        non_zero_oid_opt(&advertised_tip),
+                    );
+                }
                 return Ok(WorkerAttemptOutcome::Parked { row_id, reason });
             }
             PreSendDecision::StaleGeneration {
@@ -1039,9 +1115,18 @@ impl GithubSyncWorker {
                                 // cursor and outbox are never falsely marked succeeded.
                                 if err_text.contains(send_pack::REPORT_NG) {
                                     let reason = format!("remote rejected main delete: {err_text}");
-                                    let _ = cursor_storage
+                                    let parked = cursor_storage
                                         .park_binding(&binding_id, preflight_generation, &reason)
                                         .await?;
+                                    let _disposition = emit_committed_policy_abort_event(
+                                        &self.storage.storage_event_emitter,
+                                        &parked,
+                                        Some(row_id),
+                                        "policy_abort_delete_rejected",
+                                        cas_pre.expected_last_pushed.as_deref(),
+                                        Some(&fenced_new_oid),
+                                        non_zero_oid_opt(&advertised_tip),
+                                    );
                                     Err(WorkerAttemptOutcome::Parked { row_id, reason })
                                 } else {
                                     Err(WorkerAttemptOutcome::Failed {
@@ -1194,13 +1279,25 @@ impl GithubSyncWorker {
         // row with OX-186 lease token via OX-14 SQL CAS. A stale `preflight_generation`
         // (e.g. from a cross-replica park) MUST NOT overwrite the newer park.
         match cursor_storage.complete_push_atomic(&cas_pre).await {
-            Ok(done) => Ok(WorkerAttemptOutcome::Pushed {
-                row_id,
-                new_oid: fenced_new_oid,
-                have_used: have_list,
-                pack_bytes,
-                generation: done.cursor.generation,
-            }),
+            Ok(done) => {
+                // OX-52 AC-1..AC-4: Best-effort post-commit `pushed` event after
+                // OX-14 cursor CAS commits. Drop dispositions never alter the
+                // committed push outcome.
+                let _disposition = emit_committed_pushed_event(
+                    &self.storage.storage_event_emitter,
+                    &done.cursor,
+                    row_id,
+                    cas_pre.expected_last_pushed.as_deref(),
+                    &fenced_new_oid,
+                );
+                Ok(WorkerAttemptOutcome::Pushed {
+                    row_id,
+                    new_oid: fenced_new_oid,
+                    have_used: have_list,
+                    pack_bytes,
+                    generation: done.cursor.generation,
+                })
+            }
             Err(CursorStorageError::PreconditionMismatch { reason, .. }) => {
                 if let Ok(Some(actual_generation)) =
                     cursor_storage.current_generation(&binding_id).await
@@ -1225,6 +1322,104 @@ impl GithubSyncWorker {
     }
 }
 
+/// Best-effort post-commit `pushed` event admission for a committed worker push
+/// CAS (`OX-52` AC-1..AC-4).
+///
+/// Projects safe fields via `OX-138`, derives deterministic `event_id` via
+/// `OX-60`/`OX-88`, logs redacted diagnostic via `OX-140`, and admits through
+/// `OX-89`'s `StorageEventEmitter::try_emit_github_sync`. Any drop disposition
+/// is observational only and never alters committed sync state.
+pub fn emit_committed_pushed_event(
+    emitter: &StorageEventEmitter,
+    cursor: &github_sync_cursor::Model,
+    outbox_row_id: i64,
+    old_oid: Option<&str>,
+    new_oid: &str,
+) -> Option<AdmissionDisposition> {
+    let installation_id = emitter.installation_id().unwrap_or("");
+    let occurred_at = cursor.updated_at.timestamp().max(0) as u64;
+    let snapshot = SyncTransitionSnapshot {
+        binding_id: &cursor.binding_id,
+        path: Some(&cursor.path),
+        outbox_row_id: Some(outbox_row_id),
+        reason: None,
+        old_oid,
+        new_oid: Some(new_oid),
+        observed_remote_oid: None,
+    };
+    let fields = match project_safe_sync_event_fields(&snapshot) {
+        Ok(fields) => fields,
+        Err(_) => {
+            emitter.record_invalid_event(EventType::GithubSyncStateChanged);
+            return None;
+        }
+    };
+    let payload =
+        build_github_sync_pushed_payload(installation_id, cursor.generation, occurred_at, &fields);
+    let diag = project_github_sync_event_diagnostic(&payload);
+    log_github_sync_event_diagnostic(emitter.installation_id(), &diag);
+    Some(emitter.try_emit_github_sync(payload))
+}
+
+fn non_zero_oid_opt(raw: &str) -> Option<&str> {
+    if raw.is_empty() || is_all_zero_oid(raw) {
+        None
+    } else {
+        Some(raw)
+    }
+}
+
+fn policy_abort_reason_code(reason: &str) -> &'static str {
+    if reason.contains("identity mismatch") {
+        "policy_abort_identity_mismatch"
+    } else if reason.contains("delete") {
+        "policy_abort_delete_rejected"
+    } else {
+        "policy_abort_remote_diverged"
+    }
+}
+
+/// Best-effort post-commit `aborted` event admission for a worker pre-send
+/// policy abort park CAS (`OX-112` AC-1..AC-4).
+///
+/// Reuses `OX-138` (`project_safe_sync_event_fields`), `OX-88`
+/// (`build_github_sync_aborted_payload`), `OX-60` (`github_sync_event_id`),
+/// `OX-140` diagnostic projection, and `OX-89` bounded admission. Any drop
+/// disposition is observational only and never alters committed parked state.
+pub fn emit_committed_policy_abort_event(
+    emitter: &StorageEventEmitter,
+    cursor: &github_sync_cursor::Model,
+    outbox_row_id: Option<i64>,
+    reason_code: &str,
+    old_oid: Option<&str>,
+    new_oid: Option<&str>,
+    observed_remote_oid: Option<&str>,
+) -> Option<AdmissionDisposition> {
+    let installation_id = emitter.installation_id().unwrap_or("");
+    let occurred_at = cursor.updated_at.timestamp().max(0) as u64;
+    let snapshot = SyncTransitionSnapshot {
+        binding_id: &cursor.binding_id,
+        path: Some(&cursor.path),
+        outbox_row_id,
+        reason: Some(reason_code),
+        old_oid,
+        new_oid,
+        observed_remote_oid,
+    };
+    let fields = match project_safe_sync_event_fields(&snapshot) {
+        Ok(fields) => fields,
+        Err(_) => {
+            emitter.record_invalid_event(EventType::GithubSyncStateChanged);
+            return None;
+        }
+    };
+    let payload =
+        build_github_sync_aborted_payload(installation_id, cursor.generation, occurred_at, &fields);
+    let diag = project_github_sync_event_diagnostic(&payload);
+    log_github_sync_event_diagnostic(emitter.installation_id(), &diag);
+    Some(emitter.try_emit_github_sync(payload))
+}
+
 /// Parameters identifying the parked binding and expected tips for converging an
 /// `OX-106` [`ForceReportOutcome`] onto `github_sync_cursor` (`OX-102`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1244,7 +1439,9 @@ pub struct ForceConvergenceInput {
 pub enum ForceConvergenceOutcome {
     /// `ForceReportOutcome::Success` converged via generation CAS (`last_pushed`
     /// advanced, `in_flight` cleared, binding unparked to `idle`, `generation + 1`).
-    Converged { cursor: github_sync_cursor::Model },
+    Converged {
+        cursor: Box<github_sync_cursor::Model>,
+    },
     /// `ForceReportOutcome::Failure` preserved `parked` state and original
     /// `last_pushed` with zero cursor mutation.
     PreservedParked {
@@ -1281,7 +1478,9 @@ pub async fn converge_force_report_outcome(
             )
             .await
         {
-            Ok(cursor) => Ok(ForceConvergenceOutcome::Converged { cursor }),
+            Ok(cursor) => Ok(ForceConvergenceOutcome::Converged {
+                cursor: Box::new(cursor),
+            }),
             Err(CursorStorageError::PreconditionMismatch { reason, .. }) => {
                 Ok(ForceConvergenceOutcome::CasConflict { reason })
             }

@@ -215,9 +215,15 @@ pub use common::errors::MegaError;
 pub mod github_sync {
     pub use crate::{
         api::router::github_sync::{
-            OperatorExpectedTipsRequest, RevalidatedOperatorTips, ValidatedExpectedTipsPreflight,
-            preflight_operator_expected_tips, revalidate_operator_expected_tips,
-            verify_preflight_generation_unchanged,
+            AbortCommitResult, CommittedAbortTransition, CommittedOperatorPushTransition,
+            OperatorExpectedTipsRequest, OperatorForceOrResetOutcome, RevalidatedOperatorTips,
+            TracingOperatorAuditSink, ValidatedExpectedTipsPreflight,
+            classify_operator_abort_event_eligibility,
+            classify_operator_force_or_reset_event_eligibility,
+            emit_committed_operator_abort_event, emit_committed_operator_force_event,
+            execute_operator_abort, execute_operator_cursor_reset, execute_operator_force,
+            execute_operator_force_with_hooks, preflight_operator_expected_tips,
+            revalidate_operator_expected_tips, verify_preflight_generation_unchanged,
         },
         ceres::{
             github_sync::{
@@ -225,6 +231,17 @@ pub mod github_sync {
                 pack_bridge::{
                     PACK_BRIDGE_CAPACITY, PACK_BRIDGE_MAX_CHUNK_BYTES, PackBridge,
                     PackBridgeControl, PackBridgeTerminal,
+                },
+                poller::{
+                    AdvertisedOid, CommittedPollTransition, DivergedWithIntent,
+                    DivergedWithoutIntent, PollAdvertiseError, PollAdvertiser, PollClassification,
+                    PollClassifier, PollInFlightSnapshot, PollOnceError, PollOnceVerdict,
+                    PollParkCursorWriter, PollParkOutcome, PollParkWithoutIntentCursorWriter,
+                    PollRecoverIdleOutcome, PollSelfCompleteOutcome, PollSnapshot,
+                    Q4PollClassifier, SshPollAdvertiser, apply_poll_park_diverged_with_intent,
+                    apply_poll_park_diverged_without_intent, apply_poll_recover_parked_to_idle,
+                    apply_poll_self_complete, classify_poll_snapshot,
+                    emit_committed_poll_transition, poll_once_classify, poll_snapshot_from_cursor,
                 },
                 send_pack::{
                     Advertisement, ForceReportFailureKind, ForceReportOutcome, PACK_WRITE_WINDOW,
@@ -237,13 +254,28 @@ pub mod github_sync {
                     DEFAULT_WORKER_POLL_INTERVAL, DEFAULT_WORKER_SHUTDOWN_TIMEOUT,
                     ForceConvergenceInput, ForceConvergenceOutcome, ForceExecutionResult,
                     GithubSyncWorker, ValidatedForce, WorkerAttemptOutcome,
-                    converge_force_report_outcome, send_reported_pack, send_reported_stream,
+                    converge_force_report_outcome, emit_committed_policy_abort_event,
+                    emit_committed_pushed_event, send_reported_pack, send_reported_stream,
                 },
             },
             pack::{PackStreamError, ReportedPackStream},
         },
         context::AppContext,
-        jupiter::storage::github_sync_cursor::{GithubSyncCursorStorage, SyncIntentKey},
+        jupiter::{
+            service::{
+                storage_event::GithubSyncStateTransition,
+                storage_event_emitter::{
+                    AdmissionDisposition, StorageEventEmitter, github_sync_event_id,
+                },
+                storage_event_transport::{
+                    EventTarget, EventTransport, TransportError, TransportSuccess,
+                },
+            },
+            storage::github_sync_cursor::{
+                CursorCasPrecondition, CursorStorageError, GithubSyncCursorStorage,
+                PrepareIntentRequest, SyncIntentKey,
+            },
+        },
         server::{CommonHttpOptions, http_server::start_http},
     };
 

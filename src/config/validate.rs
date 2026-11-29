@@ -857,9 +857,9 @@ pub(crate) fn validate_storage_events_config(config: &Config) -> Result<(), Mega
                 "[[storage_events.targets]] events must be a non-empty list".to_string(),
             ));
         }
-        if target.events.len() > 6 {
+        if target.events.len() > 7 {
             return Err(MegaError::Other(
-                "[[storage_events.targets]] events must contain at most 6 literals".to_string(),
+                "[[storage_events.targets]] events must contain at most 7 literals".to_string(),
             ));
         }
         let mut seen_events = std::collections::BTreeSet::new();
@@ -1241,6 +1241,7 @@ const STORAGE_EVENTS_EVENT_LITERALS: &[&str] = &[
     "oci.manifest.published",
     "lfs.object.uploaded",
     "lfs.media.finalized",
+    "github_sync.state_changed",
 ];
 
 fn is_storage_events_event_literal(value: &str) -> bool {

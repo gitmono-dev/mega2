@@ -19,7 +19,7 @@ use crate::{
     ceres::{
         api_service::cache::GitObjectCache,
         github_sync::{
-            send_pack::{self, ForceReportFailureKind, ZERO_OID},
+            send_pack::{self, ForceReportFailureKind, ForceReportOutcome, ZERO_OID},
             ssh,
             worker::{
                 ForceConvergenceOutcome, ForceExecutionResult, GithubSyncWorker, ValidatedForce,
@@ -30,10 +30,22 @@ use crate::{
         GithubSyncOperatorConflictKind, GithubSyncOperatorError, GithubSyncOperatorErrorDto,
     },
     config::{GithubSyncConfig, GithubSyncOperatorAction, GithubSyncOperatorToken},
-    jupiter::storage::{
-        Storage,
-        github_sync_cursor::{
-            CursorStorageError, GithubSyncCursorStorage, PersistedRemoteTipObservation,
+    jupiter::{
+        service::{
+            storage_event::EventType,
+            storage_event_emitter::{
+                AdmissionDisposition, StorageEventEmitter, SyncTransitionSnapshot,
+                build_github_sync_aborted_payload, build_github_sync_pushed_payload,
+                log_github_sync_event_diagnostic, project_github_sync_event_diagnostic,
+                project_safe_sync_event_fields,
+            },
+        },
+        storage::{
+            Storage,
+            github_sync_cursor::{
+                CursorStorageError, GithubSyncCursorStorage, PersistedRemoteTipObservation,
+                is_all_zero_oid,
+            },
         },
     },
 };
@@ -757,10 +769,110 @@ pub fn project_abort_noop_response(
     )
 }
 
+/// Pure immutable result value of an `OX-16` operator `abort` execution for
+/// `OX-113` event eligibility classification.
+///
+/// Carries zero emitter, cursor, or outbox handles (`OX-113` AC-6).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AbortCommitResult {
+    /// Stateful operator `abort` committed the cursor park CAS at `generation`.
+    Committed { generation: i64 },
+    /// Idempotent HTTP 200 because the binding was already `idle`.
+    IdempotentIdle,
+    /// Idempotent HTTP 200 because the binding was already `parked`.
+    IdempotentParked,
+    /// Idempotent HTTP 200 because the binding was already `disabled`.
+    IdempotentDisabled,
+    /// Stale `generation` cursor CAS failed (409 conflict).
+    StaleGenerationCasFailed,
+    /// Transaction / storage error rolled back without committing.
+    RolledBack,
+}
+
+/// Pure immutable proof of a committed operator `abort` transition eligible for
+/// `OX-62` `aborted` event emission (`OX-113` AC-1, AC-6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommittedAbortTransition {
+    pub generation: i64,
+}
+
+/// Pure eligibility classifier for operator `abort` `github_sync.state_changed`
+/// events (`OX-113` AC-1..AC-6).
+///
+/// Maps only `AbortCommitResult::Committed { generation }` to
+/// `Some(CommittedAbortTransition { generation })`. Idempotent `parked` /
+/// `disabled` / `idle` no-ops, stale-generation CAS failures, and transaction
+/// rollbacks all map to `None`. Holds no emitter, cursor, or outbox handles.
+pub fn classify_operator_abort_event_eligibility(
+    result: &AbortCommitResult,
+) -> Option<CommittedAbortTransition> {
+    match *result {
+        AbortCommitResult::Committed { generation } => {
+            Some(CommittedAbortTransition { generation })
+        }
+        AbortCommitResult::IdempotentIdle
+        | AbortCommitResult::IdempotentParked
+        | AbortCommitResult::IdempotentDisabled
+        | AbortCommitResult::StaleGenerationCasFailed
+        | AbortCommitResult::RolledBack => None,
+    }
+}
+
+/// Best-effort post-commit `aborted` event admission for an operator `abort`
+/// transition certified by `OX-113` [`CommittedAbortTransition`] (`OX-62` AC-1..AC-4).
+///
+/// Reuses `OX-138` (`project_safe_sync_event_fields`), `OX-88`
+/// (`build_github_sync_aborted_payload`), `OX-60` (`github_sync_event_id`),
+/// `OX-140` diagnostic projection, and `OX-89` bounded admission. Any drop
+/// disposition is observational only and never alters the HTTP response or cursor.
+pub fn emit_committed_operator_abort_event(
+    emitter: &StorageEventEmitter,
+    cursor: &github_sync_cursor::Model,
+    committed: CommittedAbortTransition,
+) -> Option<AdmissionDisposition> {
+    let installation_id = emitter.installation_id().unwrap_or("");
+    let occurred_at = cursor.updated_at.timestamp().max(0) as u64;
+    let old_oid = cursor
+        .in_flight_remote_old
+        .as_deref()
+        .filter(|oid| !oid.is_empty() && !is_all_zero_oid(oid))
+        .or(cursor.last_pushed.as_deref());
+    let new_oid = cursor
+        .in_flight_new_oid
+        .as_deref()
+        .filter(|oid| !oid.is_empty() && !is_all_zero_oid(oid));
+    let snapshot = SyncTransitionSnapshot {
+        binding_id: &cursor.binding_id,
+        path: Some(&cursor.path),
+        outbox_row_id: cursor.in_flight_outbox_row_id,
+        reason: Some("operator_abort"),
+        old_oid,
+        new_oid,
+        observed_remote_oid: None,
+    };
+    let fields = match project_safe_sync_event_fields(&snapshot) {
+        Ok(fields) => fields,
+        Err(_) => {
+            emitter.record_invalid_event(EventType::GithubSyncStateChanged);
+            return None;
+        }
+    };
+    let payload = build_github_sync_aborted_payload(
+        installation_id,
+        committed.generation,
+        occurred_at,
+        &fields,
+    );
+    let diag = project_github_sync_event_diagnostic(&payload);
+    log_github_sync_event_diagnostic(emitter.installation_id(), &diag);
+    Some(emitter.try_emit_github_sync(payload))
+}
+
 /// Orchestrate operator `abort` across `OX-37` auth, `OX-110`/`OX-135`
 /// inactive no-op 200, `OX-46` fail-closed named audit, `OX-136` generation CAS
-/// park (preserving `in_flight_*`), and `OX-26` active worker cancellation
-/// (`OX-16` AC-1..AC-8).
+/// park (preserving `in_flight_*`), `OX-26` active worker cancellation, and
+/// `OX-113`/`OX-62` best-effort post-commit `aborted` event emission
+/// (`OX-16` AC-1..AC-8, `OX-62` AC-1..AC-4).
 pub async fn execute_operator_abort<F>(
     storage: &Storage,
     headers: &HeaderMap,
@@ -796,6 +908,13 @@ where
 
     match classify_operator_abort(config.github_sync.enabled, cursor.as_ref()) {
         OperatorAbortDecision::Noop(noop_state) => {
+            let commit_result = match noop_state {
+                AbortNoopState::Idle => AbortCommitResult::IdempotentIdle,
+                AbortNoopState::Parked => AbortCommitResult::IdempotentParked,
+                AbortNoopState::Disabled => AbortCommitResult::IdempotentDisabled,
+            };
+            // OX-62 AC-2: OX-113 returns None for idempotent no-op states -> never call OX-89 admission.
+            debug_assert!(classify_operator_abort_event_eligibility(&commit_result).is_none());
             Ok(project_abort_noop_response(binding_id, noop_state))
         }
         OperatorAbortDecision::AbortActiveInFlight { generation } => {
@@ -810,19 +929,45 @@ where
                     .operator_abort_in_flight_cas(binding_id, generation)
                     .await
                 {
-                    Ok(_) => {
+                    Ok(parked_cursor) => {
                         cancel_worker(binding_id);
+                        let commit_result = AbortCommitResult::Committed {
+                            generation: parked_cursor.generation,
+                        };
+                        if let Some(committed) =
+                            classify_operator_abort_event_eligibility(&commit_result)
+                        {
+                            let _disposition = emit_committed_operator_abort_event(
+                                &storage.storage_event_emitter,
+                                &parked_cursor,
+                                committed,
+                            );
+                        }
                         Ok((
                             axum::http::StatusCode::OK,
                             GithubSyncAbortResponseDto::aborted(binding_id),
                         ))
                     }
                     Err(CursorStorageError::PreconditionMismatch { .. }) => {
+                        debug_assert!(
+                            classify_operator_abort_event_eligibility(
+                                &AbortCommitResult::StaleGenerationCasFailed
+                            )
+                            .is_none()
+                        );
                         Err(GithubSyncOperatorError::Conflict(
                             GithubSyncOperatorConflictKind::CursorCasConflict,
                         ))
                     }
-                    Err(_) => Err(GithubSyncOperatorError::Internal),
+                    Err(_) => {
+                        debug_assert!(
+                            classify_operator_abort_event_eligibility(
+                                &AbortCommitResult::RolledBack
+                            )
+                            .is_none()
+                        );
+                        Err(GithubSyncOperatorError::Internal)
+                    }
                 }
             })
             .await
@@ -1286,6 +1431,113 @@ pub async fn post_binding_cursor_reset(
     Ok((status, Json(dto)))
 }
 
+/// Pure immutable route outcome for operator `force` / `cursor-reset` commands
+/// used by `OX-114` event eligibility classification.
+///
+/// Consumes `OX-106`'s already-classified [`ForceReportOutcome`] directly
+/// without re-parsing `ng`, unpack, or timeout wire output, and carries zero
+/// emitter, cursor, or outbox handles.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OperatorForceOrResetOutcome {
+    /// `OX-106` classified [`ForceReportOutcome::Success`] AND `OX-102` cursor
+    /// CAS committed at `generation`.
+    ForceCommitted {
+        report: ForceReportOutcome,
+        generation: i64,
+    },
+    /// `OX-106` classified a force failure (`ForceReportOutcome::Failure(_)`).
+    ForceReportFailed(ForceReportOutcome),
+    /// Stale `generation` cursor CAS failed (409 `cursor_cas_conflict`).
+    StaleGenerationCasFailed,
+    /// Stale expected tips precondition failed (409 `precondition_mismatch`).
+    ExpectedTipsConflict409,
+    /// Caller lacked explicit `force` scope (403 `forbidden`).
+    MissingForceScope403,
+    /// `cursor-reset` succeeded (200) — explicitly a non-event transition (`OX-104`).
+    CursorResetSucceeded { generation: i64 },
+}
+
+/// Pure immutable proof of a committed operator `force` push transition
+/// eligible for `OX-90` `pushed` event emission (`OX-114` AC-6).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommittedOperatorPushTransition {
+    pub generation: i64,
+}
+
+/// Pure route-outcome eligibility classifier for operator `force` / `cursor-reset`
+/// `github_sync.state_changed` events (`OX-114` AC-1..AC-6).
+///
+/// Maps ONLY `ForceCommitted { report: ForceReportOutcome::Success, generation }`
+/// to `Some(CommittedOperatorPushTransition { generation })`. Every other
+/// outcome — stale generation CAS failure, stale expected tips 409, missing
+/// force scope 403, `cursor-reset` 200, and any `OX-106` failure classification —
+/// maps to `None`. Never calls an emitter or re-parses receive-pack wire output.
+pub fn classify_operator_force_or_reset_event_eligibility(
+    outcome: &OperatorForceOrResetOutcome,
+) -> Option<CommittedOperatorPushTransition> {
+    match outcome {
+        OperatorForceOrResetOutcome::ForceCommitted {
+            report: ForceReportOutcome::Success,
+            generation,
+        } => Some(CommittedOperatorPushTransition {
+            generation: *generation,
+        }),
+        OperatorForceOrResetOutcome::ForceCommitted {
+            report: ForceReportOutcome::Failure { .. },
+            ..
+        }
+        | OperatorForceOrResetOutcome::ForceReportFailed(_)
+        | OperatorForceOrResetOutcome::StaleGenerationCasFailed
+        | OperatorForceOrResetOutcome::ExpectedTipsConflict409
+        | OperatorForceOrResetOutcome::MissingForceScope403
+        | OperatorForceOrResetOutcome::CursorResetSucceeded { .. } => None,
+    }
+}
+
+/// Best-effort post-commit `pushed` event admission for an operator `force`
+/// push transition certified by `OX-114` [`CommittedOperatorPushTransition`]
+/// (`OX-90` AC-1..AC-3).
+///
+/// Sole owner of `pushed` events for operator `force` (ordinary worker never
+/// duplicates it). Reuses `OX-138` safe fields, `OX-88`/`OX-60` deterministic
+/// `event_id`, `OX-140` redacted diagnostic log, and `OX-89` bounded admission.
+/// Any drop disposition is observational only and never alters HTTP 200 or cursor.
+pub fn emit_committed_operator_force_event(
+    emitter: &StorageEventEmitter,
+    cursor: &github_sync_cursor::Model,
+    old_oid: Option<&str>,
+    new_oid: &str,
+    committed: CommittedOperatorPushTransition,
+) -> Option<AdmissionDisposition> {
+    let installation_id = emitter.installation_id().unwrap_or("");
+    let occurred_at = cursor.updated_at.timestamp().max(0) as u64;
+    let snapshot = SyncTransitionSnapshot {
+        binding_id: &cursor.binding_id,
+        path: Some(&cursor.path),
+        outbox_row_id: None,
+        reason: Some("operator_force"),
+        old_oid,
+        new_oid: Some(new_oid),
+        observed_remote_oid: None,
+    };
+    let fields = match project_safe_sync_event_fields(&snapshot) {
+        Ok(fields) => fields,
+        Err(_) => {
+            emitter.record_invalid_event(EventType::GithubSyncStateChanged);
+            return None;
+        }
+    };
+    let payload = build_github_sync_pushed_payload(
+        installation_id,
+        committed.generation,
+        occurred_at,
+        &fields,
+    );
+    let diag = project_github_sync_event_diagnostic(&payload);
+    log_github_sync_event_diagnostic(emitter.installation_id(), &diag);
+    Some(emitter.try_emit_github_sync(payload))
+}
+
 /// Fixed, redacted HTTP 200 response DTO for `POST .../force` (`OX-18`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct GithubSyncForceResponseDto {
@@ -1358,31 +1610,69 @@ where
     .map_err(|_| GithubSyncOperatorError::Internal)?;
     let audit_record = OperatorAuditRecord::new(&actor, key, OperatorAuditOutcomeCode::Forced);
 
+    let previous_last_pushed = persisted.last_pushed.clone();
     execute_audited_operator_write(audit_sink, &audit_record, || async {
         let local_oid_fallback = validated.expected_local_oid().to_owned();
         let exec_res = execute_force(validated)
             .await
             .map_err(|_| GithubSyncOperatorError::Internal)?;
         match exec_res.convergence {
-            ForceConvergenceOutcome::Converged { cursor } => Ok((
-                axum::http::StatusCode::OK,
-                GithubSyncForceResponseDto {
-                    binding_id: safe_audit_label(binding_id).to_owned(),
-                    state: GithubSyncBindingState::Idle,
-                    last_pushed: cursor.last_pushed.unwrap_or(local_oid_fallback),
+            ForceConvergenceOutcome::Converged { cursor } => {
+                let last_pushed = cursor
+                    .last_pushed
+                    .clone()
+                    .unwrap_or_else(|| local_oid_fallback.clone());
+                let route_outcome = OperatorForceOrResetOutcome::ForceCommitted {
+                    report: exec_res.report_outcome,
                     generation: cursor.generation,
-                    outcome: "forced".to_owned(),
-                },
-            )),
-            ForceConvergenceOutcome::CasConflict { .. } => Err(GithubSyncOperatorError::Conflict(
-                GithubSyncOperatorConflictKind::CursorCasConflict,
-            )),
-            ForceConvergenceOutcome::PreservedParked { failure_kind } => match failure_kind {
-                ForceReportFailureKind::RefNg => Err(GithubSyncOperatorError::Conflict(
-                    GithubSyncOperatorConflictKind::PreconditionMismatch,
-                )),
-                _ => Err(GithubSyncOperatorError::Internal),
-            },
+                };
+                if let Some(committed) =
+                    classify_operator_force_or_reset_event_eligibility(&route_outcome)
+                {
+                    let _disposition = emit_committed_operator_force_event(
+                        &storage.storage_event_emitter,
+                        &cursor,
+                        previous_last_pushed.as_deref(),
+                        &last_pushed,
+                        committed,
+                    );
+                }
+                Ok((
+                    axum::http::StatusCode::OK,
+                    GithubSyncForceResponseDto {
+                        binding_id: safe_audit_label(binding_id).to_owned(),
+                        state: GithubSyncBindingState::Idle,
+                        last_pushed,
+                        generation: cursor.generation,
+                        outcome: "forced".to_owned(),
+                    },
+                ))
+            }
+            ForceConvergenceOutcome::CasConflict { .. } => {
+                debug_assert!(
+                    classify_operator_force_or_reset_event_eligibility(
+                        &OperatorForceOrResetOutcome::StaleGenerationCasFailed
+                    )
+                    .is_none()
+                );
+                Err(GithubSyncOperatorError::Conflict(
+                    GithubSyncOperatorConflictKind::CursorCasConflict,
+                ))
+            }
+            ForceConvergenceOutcome::PreservedParked { failure_kind } => {
+                debug_assert!(
+                    classify_operator_force_or_reset_event_eligibility(
+                        &OperatorForceOrResetOutcome::ForceReportFailed(exec_res.report_outcome)
+                    )
+                    .is_none()
+                );
+                match failure_kind {
+                    ForceReportFailureKind::RefNg => Err(GithubSyncOperatorError::Conflict(
+                        GithubSyncOperatorConflictKind::PreconditionMismatch,
+                    )),
+                    _ => Err(GithubSyncOperatorError::Internal),
+                }
+            }
         }
     })
     .await
@@ -3947,7 +4237,9 @@ mod tests {
                     },
                     intent_id: 42,
                     report_outcome: ForceReportOutcome::Success,
-                    convergence: ForceConvergenceOutcome::Converged { cursor: updated },
+                    convergence: ForceConvergenceOutcome::Converged {
+                        cursor: Box::new(updated),
+                    },
                 })
             },
             &rec_sink,
@@ -4267,6 +4559,156 @@ mod tests {
             keys,
             vec!["generation", "in_flight_new_oid", "last_pushed"],
             "named cursor status schema must remain closed: {cursor_schema}"
+        );
+    }
+
+    /// `OX-113` VER-1 (AC-1..AC-5):
+    /// Table-driven verification of operator `abort` event eligibility across
+    /// committed CAS generation, idempotent parked/disabled/idle 200s, stale
+    /// generation CAS failure, and transaction rollback.
+    #[test]
+    fn operator_abort_event_eligibility() {
+        use super::{
+            AbortCommitResult, CommittedAbortTransition, classify_operator_abort_event_eligibility,
+        };
+
+        let cases: [(AbortCommitResult, Option<CommittedAbortTransition>); 7] = [
+            (
+                AbortCommitResult::Committed { generation: 1 },
+                Some(CommittedAbortTransition { generation: 1 }),
+            ),
+            (
+                AbortCommitResult::Committed { generation: 42 },
+                Some(CommittedAbortTransition { generation: 42 }),
+            ),
+            (AbortCommitResult::IdempotentParked, None),
+            (AbortCommitResult::IdempotentDisabled, None),
+            (AbortCommitResult::IdempotentIdle, None),
+            (AbortCommitResult::StaleGenerationCasFailed, None),
+            (AbortCommitResult::RolledBack, None),
+        ];
+
+        for (input, expected) in cases {
+            assert_eq!(
+                classify_operator_abort_event_eligibility(&input),
+                expected,
+                "eligibility mismatch for {input:?}"
+            );
+        }
+    }
+
+    /// `OX-113` VER-2 (AC-6):
+    /// Compile-time function-pointer assertion proving the classifier accepts
+    /// only an immutable `&AbortCommitResult` and returns a pure
+    /// `Option<CommittedAbortTransition>` with no emitter/cursor/outbox handles.
+    #[test]
+    fn operator_abort_eligibility_type_boundary() {
+        use super::{
+            AbortCommitResult, CommittedAbortTransition, classify_operator_abort_event_eligibility,
+        };
+
+        let classifier: fn(&AbortCommitResult) -> Option<CommittedAbortTransition> =
+            classify_operator_abort_event_eligibility;
+        assert_eq!(
+            classifier(&AbortCommitResult::Committed { generation: 9 }),
+            Some(CommittedAbortTransition { generation: 9 })
+        );
+        assert_eq!(classifier(&AbortCommitResult::IdempotentParked), None);
+    }
+
+    /// `OX-114` VER-1 (AC-5, AC-6):
+    /// - `OX-106` `ForceReportOutcome::Success` + committed cursor CAS maps to
+    ///   `Some(CommittedOperatorPushTransition { generation })`.
+    /// - Every `OX-106` `ForceReportOutcome::Failure(_)` variant (`RefNg`,
+    ///   `UnpackFailed`, `Timeout`, `NonZeroExit`, `ExitSignal`,
+    ///   `MissingExitStatus`, `IncompleteOrDisconnect`) maps to `None` directly
+    ///   without re-parsing wire output.
+    #[test]
+    fn operator_event_eligibility_force_results() {
+        use super::{
+            CommittedOperatorPushTransition, ForceReportFailureKind, ForceReportOutcome,
+            OperatorForceOrResetOutcome, classify_operator_force_or_reset_event_eligibility,
+        };
+
+        // Compile-time pure classifier boundary.
+        let classifier: fn(
+            &OperatorForceOrResetOutcome,
+        ) -> Option<CommittedOperatorPushTransition> =
+            classify_operator_force_or_reset_event_eligibility;
+
+        // AC-6: OX-106 Success + committed cursor CAS -> Some(committed transition).
+        assert_eq!(
+            classifier(&OperatorForceOrResetOutcome::ForceCommitted {
+                report: ForceReportOutcome::Success,
+                generation: 17,
+            }),
+            Some(CommittedOperatorPushTransition { generation: 17 })
+        );
+
+        // AC-5: Every OX-106 Failure variant -> None (both via ForceReportFailed
+        // and defensively even if paired with ForceCommitted).
+        let failures = [
+            ForceReportFailureKind::RefNg,
+            ForceReportFailureKind::UnpackFailed,
+            ForceReportFailureKind::Timeout,
+            ForceReportFailureKind::NonZeroExit { exit_code: 1 },
+            ForceReportFailureKind::ExitSignal,
+            ForceReportFailureKind::MissingExitStatus,
+            ForceReportFailureKind::IncompleteOrDisconnect,
+        ];
+        for kind in failures {
+            assert_eq!(
+                classifier(&OperatorForceOrResetOutcome::ForceReportFailed(
+                    ForceReportOutcome::Failure { kind }
+                )),
+                None,
+                "OX-106 failure {kind:?} must map to None"
+            );
+            assert_eq!(
+                classifier(&OperatorForceOrResetOutcome::ForceCommitted {
+                    report: ForceReportOutcome::Failure { kind },
+                    generation: 17,
+                }),
+                None,
+                "defensive ForceCommitted with OX-106 failure {kind:?} must map to None"
+            );
+        }
+    }
+
+    /// `OX-114` VER-2 (AC-1..AC-4):
+    /// - Stale generation CAS failure -> `None`.
+    /// - Stale expected tips 409 -> `None`.
+    /// - Missing force scope 403 -> `None`.
+    /// - `cursor-reset` 200 success -> `None`.
+    #[test]
+    fn operator_event_eligibility_rejections_and_reset() {
+        use super::{
+            OperatorForceOrResetOutcome, classify_operator_force_or_reset_event_eligibility,
+        };
+
+        assert_eq!(
+            classify_operator_force_or_reset_event_eligibility(
+                &OperatorForceOrResetOutcome::StaleGenerationCasFailed
+            ),
+            None
+        );
+        assert_eq!(
+            classify_operator_force_or_reset_event_eligibility(
+                &OperatorForceOrResetOutcome::ExpectedTipsConflict409
+            ),
+            None
+        );
+        assert_eq!(
+            classify_operator_force_or_reset_event_eligibility(
+                &OperatorForceOrResetOutcome::MissingForceScope403
+            ),
+            None
+        );
+        assert_eq!(
+            classify_operator_force_or_reset_event_eligibility(
+                &OperatorForceOrResetOutcome::CursorResetSucceeded { generation: 5 }
+            ),
+            None
         );
     }
 }
