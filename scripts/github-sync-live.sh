@@ -2371,6 +2371,99 @@ print(json.dumps({
 '
 }
 
+# OX-145 AC-1..AC-2: Read-only diagnostic for an unconfirmed repo create (when
+# POST was sent but no OX-144 confirmed_201 repo ID was persisted). Issues ONLY
+# a single read-only GET /repos/{canonical_owner}/{repo_name} (zero POST/DELETE),
+# never mutates the unconfirmed manifest or creates a RepoIdentityProof, and
+# unconditionally returns `ManualCleanupRequired` for 200, 404, or any error.
+diagnose_unconfirmed_repo_readonly_from_stdin() {
+    require_live_opt_in
+    require_live_pat_present
+    require_loopback_api_base_while_dispatch_disabled
+    local api_base="${MEGA_TEST_GITHUB_API_BASE:-https://api.github.com}"
+
+    MEGA_API_BASE="$api_base" python3 -c '
+import json, os, sys, urllib.error, urllib.request
+
+api_base = os.environ["MEGA_API_BASE"].rstrip("/")
+token = os.environ["MEGA_TEST_GITHUB_TOKEN"]
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=unconfirmed_repo_diag guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+manifest_path = env.get("manifest_path")
+if not isinstance(manifest_path, str) or not os.path.isfile(manifest_path):
+    fail("manifest_missing")
+
+try:
+    with open(manifest_path, "r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+except Exception:
+    fail("corrupt_manifest")
+
+if not isinstance(manifest, dict):
+    fail("corrupt_manifest")
+
+if manifest.get("repo_id_state") != "unconfirmed" or manifest.get("repo_id") is not None:
+    fail("repo_already_confirmed")
+
+run_uuid = manifest.get("run_uuid")
+owner = manifest.get("canonical_owner")
+repo_name = manifest.get("repo_name")
+if not isinstance(run_uuid, str) or not run_uuid or not isinstance(owner, str) or not owner or not isinstance(repo_name, str) or not repo_name:
+    fail("incomplete_manifest")
+
+req_path = f"/repos/{owner}/{repo_name}"
+req = urllib.request.Request(
+    f"{api_base}{req_path}",
+    method="GET",
+    headers={
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "mega2-github-sync-live-harness",
+    },
+)
+
+observed_status = None
+observed_error = None
+try:
+    with urllib.request.urlopen(req, timeout=10) as resp:
+        observed_status = resp.status
+        _ = resp.read()
+except urllib.error.HTTPError as exc:
+    observed_status = exc.code
+    _ = exc.read()
+except Exception as exc:
+    observed_error = type(exc).__name__
+
+# AC-2: 200, 404, and all errors unconditionally yield ManualCleanupRequired (zero proof generated).
+print(json.dumps({
+    "kind": "ManualCleanupRequired",
+    "status": "blocked",
+    "create_proof_generated": False,
+    "repo_id_state": "unconfirmed",
+    "diagnostic_method": "GET",
+    "diagnostic_path": req_path,
+    "observed_http_status": observed_status,
+    "observed_error": observed_error,
+    "handoff_to": "OX-155_manual_verification",
+    "next_action": "operator_cleanup_then_rerun_with_new_uuid",
+    "run_uuid": run_uuid,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -2384,7 +2477,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result)
+            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly)
                 mode="$1"
                 shift
                 ;;
@@ -2482,6 +2575,10 @@ main() {
     fi
     if [[ "$mode" == "--seal-key-ambiguous-result" ]]; then
         seal_key_ambiguous_result_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--diagnose-unconfirmed-repo-readonly" ]]; then
+        diagnose_unconfirmed_repo_readonly_from_stdin
         exit 0
     fi
 

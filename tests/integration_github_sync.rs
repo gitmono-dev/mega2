@@ -16807,3 +16807,144 @@ async fn live_key_ambiguous_create_result() {
 
     srv.abort();
 }
+
+/// `OX-145` VER-1 (AC-1..AC-2):
+/// - When repo POST was sent without an `OX-144` confirmed create=201 ID,
+///   issues ONLY a single read-only `GET /repos/{owner}/{name}` from the
+///   persisted pre-POST manifest (zero POST, zero DELETE).
+/// - Matching 200, 404, and 500/transport errors all unconditionally return
+///   `ManualCleanupRequired` without generating any creation proof or mutating
+///   the unconfirmed manifest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_lost_create_response_read_only_diagnostic() {
+    use std::io::Write;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_root = tempfile::TempDir::new().expect("run root tempdir");
+
+    let recorded = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let next_status = Arc::new(Mutex::new(200u16));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let api_addr = listener.local_addr().expect("addr");
+    let rec_srv = Arc::clone(&recorded);
+    let st_srv = Arc::clone(&next_status);
+    let srv = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = listener.accept().await else {
+                break;
+            };
+            let rec = Arc::clone(&rec_srv);
+            let st = Arc::clone(&st_srv);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap_or(0);
+                let head = String::from_utf8_lossy(&buf[..n]);
+                let first = head.lines().next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("").to_owned();
+                let path = parts.next().unwrap_or("").to_owned();
+                rec.lock().unwrap().push((method, path));
+
+                let code = *st.lock().unwrap();
+                let body = match code {
+                    200 => r#"{"id":145999,"name":"mega2-gs-live","owner":{"login":"Alice-Dev"}}"#,
+                    404 => r#"{"message":"Not Found"}"#,
+                    _ => r#"{"message":"Internal Server Error"}"#,
+                };
+                let resp = format!(
+                    "HTTP/1.1 {code} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let run_mode = |mode: &str, input: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg(mode)
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("MEGA_TEST_GITHUB_TOKEN", "ghp_ox145_diag_token")
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{api_addr}"))
+            .env("MEGA_TEST_GITHUB_RUN_ROOT", run_root.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn mode");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait mode");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let uuid = "14500001-1111-4222-8333-444444444444";
+    let repo_name = format!("mega2-gs-live-{uuid}");
+    let (ok_seed, out_seed, err_seed) = run_mode(
+        "--persist-precreate-manifest-gate",
+        serde_json::json!({
+            "kind": "PrecreateManifestSafeDto",
+            "run_uuid": uuid,
+            "reusable": false,
+            "namespace_kind": "personal",
+            "canonical_owner": "Alice-Dev",
+            "repo_name": repo_name,
+            "created_at": "2026-11-30T05:46:00Z",
+            "deploy_key_public_fingerprint": "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
+            "repo_id_state": "unconfirmed",
+            "repo_id": null,
+            "repo_node_id": null,
+            "key_id_state": "unconfirmed",
+            "key_id": null,
+            "remote_delete_allowed": false,
+        }),
+    );
+    assert!(ok_seed, "seed failed: {err_seed}");
+    let mpath = serde_json::from_str::<serde_json::Value>(&out_seed).unwrap()["manifest_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // AC-1 & AC-2: 200, 404, and 500 all produce ManualCleanupRequired with zero proof and zero POST/DELETE.
+    for code in [200u16, 404, 500] {
+        *next_status.lock().unwrap() = code;
+        let (ok, stdout, stderr) = run_mode(
+            "--diagnose-unconfirmed-repo-readonly",
+            serde_json::json!({ "manifest_path": mpath }),
+        );
+        assert!(ok, "diag {code} failed: {stderr}");
+        let res: serde_json::Value = serde_json::from_str(&stdout).expect("diag json");
+        assert_eq!(res["kind"], "ManualCleanupRequired");
+        assert_eq!(res["status"], "blocked");
+        assert_eq!(res["create_proof_generated"], false);
+        assert_eq!(res["repo_id_state"], "unconfirmed");
+        assert_eq!(res["observed_http_status"], code);
+
+        // Manifest remains untouched (unconfirmed).
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&mpath).unwrap()).unwrap();
+        assert_eq!(on_disk["repo_id_state"], "unconfirmed");
+        assert!(on_disk["repo_id"].is_null());
+    }
+
+    let reqs = recorded.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 3);
+    let expected_path = format!("/repos/Alice-Dev/{repo_name}");
+    for (method, path) in &reqs {
+        assert_eq!(method, "GET", "only read-only GET allowed, saw {method}");
+        assert_eq!(path, &expected_path);
+    }
+
+    srv.abort();
+}
