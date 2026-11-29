@@ -37,6 +37,7 @@ pub const GITHUB_SYNC_TAG: &str = "GitHub Sync Operator";
     crate::common::errors::GithubSyncOperatorErrorDto,
     crate::api::router::github_sync::GithubSyncBindingState,
     crate::api::router::github_sync::GithubSyncStatusCoreDto,
+    crate::api::router::github_sync::GithubSyncCursorStatusDto,
     crate::api::router::github_sync::GithubSyncStatusResponseDto,
     crate::api::router::github_sync::GithubSyncAbortResponseDto,
     crate::api::router::github_sync::OperatorExpectedTipsRequest,

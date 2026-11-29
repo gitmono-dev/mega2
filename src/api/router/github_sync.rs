@@ -148,6 +148,55 @@ pub fn sanitize_status_reason(raw: Option<&str>) -> Option<String> {
     Some(label.to_owned())
 }
 
+/// Closed, allowlisted cursor recovery projection for operator `status`
+/// (`OX-109` AC-1..AC-4).
+///
+/// Projects strictly `last_pushed`, optional `in_flight_new_oid`, and
+/// `generation` from the same `github_sync_cursor` snapshot used by write CAS;
+/// never serializes raw `github_sync_cursor::Model`, `park_reason`,
+/// `config_identity`, `path`, `remote`, or internal outbox IDs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct GithubSyncCursorStatusDto {
+    /// Persisted `github_sync_cursor.last_pushed` OID, or `null` if never pushed.
+    pub last_pushed: Option<String>,
+    /// Active `in_flight.new_oid`, or `null` when no in-flight intent exists.
+    pub in_flight_new_oid: Option<String>,
+    /// Persisted `github_sync_cursor.generation` read from the same snapshot as write CAS.
+    pub generation: i64,
+}
+
+impl GithubSyncCursorStatusDto {
+    pub const ALLOWLISTED_FIELDS: [&'static str; 3] =
+        ["last_pushed", "in_flight_new_oid", "generation"];
+}
+
+/// Project a persisted `github_sync_cursor` snapshot into the closed
+/// [`GithubSyncCursorStatusDto`] (`OX-109` AC-1..AC-4).
+pub fn project_binding_cursor_status(
+    cursor: Option<&github_sync_cursor::Model>,
+) -> GithubSyncCursorStatusDto {
+    match cursor {
+        Some(cur) => GithubSyncCursorStatusDto {
+            last_pushed: cur
+                .last_pushed
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            in_flight_new_oid: cur
+                .in_flight_new_oid
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            generation: cur.generation,
+        },
+        None => GithubSyncCursorStatusDto {
+            last_pushed: None,
+            in_flight_new_oid: None,
+            generation: 0,
+        },
+    }
+}
+
 /// Project a binding's persisted cursor + enabled flag into the closed four-state
 /// core status DTO (`OX-101`).
 pub fn project_binding_status_core(
@@ -3905,5 +3954,134 @@ mod tests {
         assert_eq!(events[0].actor_name(), "ops-force-core");
         assert_eq!(events[0].action(), GithubSyncOperatorAction::Force);
         assert_eq!(events[0].outcome_code().as_str(), "forced");
+    }
+
+    /// `OX-109` VER-1 (AC-1..AC-3):
+    /// `project_binding_cursor_status` projects persisted `last_pushed`,
+    /// `in_flight_new_oid`, and `generation` from the exact same Postgres cursor
+    /// snapshot read by write-command CAS (`verify_parked_generation`).
+    #[tokio::test]
+    async fn status_cursor_projection_values() {
+        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+        use super::{GithubSyncCursorStatusDto, project_binding_cursor_status};
+        use crate::jupiter::storage::{
+            base_storage::StorageConnector, github_sync_cursor::GithubSyncCursorStorage,
+        };
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let sync_cfg = GithubSyncConfig {
+            enabled: true,
+            bindings: vec![GithubSyncBinding {
+                id: "core".to_owned(),
+                path: "/project/core".to_owned(),
+                remote: "acme/core".to_owned(),
+            }],
+            ..GithubSyncConfig::default()
+        };
+        let state = build_test_api_state(dir.path(), sync_cfg).await;
+        let oid_last = "a".repeat(40);
+        let oid_inflight = "b".repeat(40);
+        {
+            let mono = state.storage.mono_storage();
+            mono.base
+                .get_connection()
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Postgres,
+                    "INSERT INTO github_sync_cursor \
+                         (binding_id, path, remote, last_pushed, generation, state, park_reason, in_flight_new_oid, in_flight_remote_old, in_flight_outbox_row_id, config_identity) \
+                     VALUES ('core', '/project/core', 'acme/core', $1, 7, 'parked', 'operator_abort', $2, $1, 99, 'cfg-secret-digest')",
+                    [oid_last.clone().into(), oid_inflight.clone().into()],
+                ))
+                .await
+                .unwrap();
+        }
+
+        let cursor_storage =
+            GithubSyncCursorStorage::new(state.storage.mono_storage().base.clone());
+        let snap = cursor_storage
+            .get_cursor("core")
+            .await
+            .unwrap()
+            .expect("cursor row");
+        // Verify generation matches the exact same snapshot seen by write-command CAS preflight.
+        let cas_snap = cursor_storage
+            .verify_parked_generation("core", snap.generation)
+            .await
+            .expect("same cursor snapshot generation");
+        assert_eq!(cas_snap.generation, 7);
+
+        let dto = project_binding_cursor_status(Some(&snap));
+        assert_eq!(
+            dto,
+            GithubSyncCursorStatusDto {
+                last_pushed: Some(oid_last),
+                in_flight_new_oid: Some(oid_inflight),
+                generation: 7,
+            }
+        );
+    }
+
+    /// `OX-109` VER-2 (AC-2, AC-4):
+    /// Absent cursor / absent in-flight intent yields `None` for nullable fields,
+    /// and serialized JSON obeys the strict 3-field allowlist without leaking
+    /// raw cursor model fields, config_identity, park_reason, or secrets.
+    #[test]
+    fn status_cursor_projection_nullable_and_safe() {
+        use chrono::Utc;
+
+        use super::{GithubSyncCursorStatusDto, project_binding_cursor_status};
+        use crate::callisto::github_sync_cursor;
+
+        // Absent cursor -> null OIDs and generation 0.
+        let empty = project_binding_cursor_status(None);
+        assert_eq!(
+            empty,
+            GithubSyncCursorStatusDto {
+                last_pushed: None,
+                in_flight_new_oid: None,
+                generation: 0,
+            }
+        );
+
+        // Cursor without in-flight intent -> `in_flight_new_oid` is `None`.
+        let oid_last = "c".repeat(40);
+        let raw_cursor = github_sync_cursor::Model {
+            binding_id: "core".to_owned(),
+            path: "/project/core".to_owned(),
+            remote: "acme/core".to_owned(),
+            last_pushed: Some(oid_last.clone()),
+            generation: 11,
+            state: "parked".to_owned(),
+            park_reason: Some("fatal: remote stderr token=ghp_secret_leak".to_owned()),
+            config_identity: Some("internal-config-identity-hash".to_owned()),
+            in_flight_new_oid: None,
+            in_flight_remote_old: Some("d".repeat(40)),
+            in_flight_outbox_row_id: Some(777),
+            updated_at: Utc::now().fixed_offset(),
+        };
+        let projected = project_binding_cursor_status(Some(&raw_cursor));
+        assert_eq!(projected.last_pushed.as_deref(), Some(oid_last.as_str()));
+        assert_eq!(projected.in_flight_new_oid, None);
+        assert_eq!(projected.generation, 11);
+
+        let json_val = serde_json::to_value(&projected).expect("serialize dto");
+        let mut keys: Vec<&str> = json_val
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec!["generation", "in_flight_new_oid", "last_pushed"],
+            "AC-4: closed field allowlist must reject raw cursor fields: {json_val}"
+        );
+        let json_text = json_val.to_string();
+        assert!(!json_text.contains("ghp_secret_leak"));
+        assert!(!json_text.contains("internal-config-identity-hash"));
+        assert!(!json_text.contains("777"));
+        assert!(!json_text.contains("/project/core"));
     }
 }
