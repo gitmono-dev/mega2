@@ -12737,3 +12737,112 @@ async fn live_personal_identity_probe_before_create() {
 
     srv_task.abort();
 }
+
+/// `OX-146` VER-1 (AC-1..AC-2):
+/// - `personal` mode matches `OX-148`'s probed `login` against `OX-149`'s
+///   namespace using ASCII case-insensitive equality and hands off GitHub's
+///   canonical `login` casing as `canonical_expected_owner` for `OX-42`.
+/// - Mismatched PAT owner fails closed at `guard_stage=personal_owner_match`
+///   with zero repo POST, deploy-key, or worker requests and zero PAT echo.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_personal_namespace_matches_token_owner() {
+    use axum::{
+        Router,
+        extract::State,
+        http::StatusCode,
+        routing::{get, post},
+    };
+
+    #[derive(Clone)]
+    struct MockGhState {
+        login: Arc<Mutex<String>>,
+        post_count: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    async fn handle_get_user(State(st): State<MockGhState>) -> (StatusCode, String) {
+        let login = st.login.lock().unwrap().clone();
+        (StatusCode::OK, format!(r#"{{"login":"{login}"}}"#))
+    }
+
+    async fn handle_post(State(st): State<MockGhState>) -> StatusCode {
+        st.post_count
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        StatusCode::CREATED
+    }
+
+    let state = MockGhState {
+        login: Arc::new(Mutex::new("Alice-Dev".to_owned())),
+        post_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    };
+    let app = Router::new()
+        .route("/user", get(handle_get_user))
+        .route("/user/repos", post(handle_post))
+        .route("/repos/{owner}/{repo}/keys", post(handle_post))
+        .with_state(state.clone());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock gh");
+    let addr = listener.local_addr().unwrap();
+    let srv_task = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let sentinel_pat = "ghp_ox146_secret_never_echo";
+
+    // AC-1: ASCII case-insensitive match succeeds and outputs canonical login `Alice-Dev`.
+    let out_match = std::process::Command::new(&script)
+        .arg("--verify-personal-owner")
+        .env("MEGA_TEST_GITHUB_LIVE", "1")
+        .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+        .env("MEGA_TEST_GITHUB_NAMESPACE", "alice-dev")
+        .env("MEGA_TEST_GITHUB_NAMESPACE_KIND", "personal")
+        .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{addr}"))
+        .output()
+        .expect("run verify-personal-owner match");
+    assert!(
+        out_match.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out_match.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&out_match.stdout).trim(),
+        "canonical_expected_owner=Alice-Dev"
+    );
+    assert!(
+        !String::from_utf8_lossy(&out_match.stdout).contains(sentinel_pat)
+            && !String::from_utf8_lossy(&out_match.stderr).contains(sentinel_pat)
+    );
+
+    // AC-2: Mismatched PAT owner fails closed with zero POSTs.
+    *state.login.lock().unwrap() = "Other-Owner".to_owned();
+    let out_mismatch = std::process::Command::new(&script)
+        .arg("--verify-personal-owner")
+        .env("MEGA_TEST_GITHUB_LIVE", "1")
+        .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+        .env("MEGA_TEST_GITHUB_NAMESPACE", "alice-dev")
+        .env("MEGA_TEST_GITHUB_NAMESPACE_KIND", "personal")
+        .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{addr}"))
+        .output()
+        .expect("run verify-personal-owner mismatch");
+    assert!(!out_mismatch.status.success());
+    let combined = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out_mismatch.stdout),
+        String::from_utf8_lossy(&out_mismatch.stderr)
+    );
+    assert!(
+        combined.contains("guard_stage=personal_owner_match")
+            && combined.contains("guard_reason=token_owner_mismatch"),
+        "unexpected mismatch output: {combined}"
+    );
+    assert!(!combined.contains(sentinel_pat));
+    assert_eq!(
+        state.post_count.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "AC-2: owner mismatch must send zero repo/key POST requests"
+    );
+
+    srv_task.abort();
+}

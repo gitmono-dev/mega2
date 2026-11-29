@@ -206,6 +206,24 @@ PY
     PROBED_PAT_LOGIN="${result#OK:}"
 }
 
+# OX-146 AC-1..AC-2: Match OX-148's probed PAT login against OX-149's validated
+# namespace using ASCII case-insensitive comparison for `personal` mode, and
+# promote GitHub's canonical login into EXPECTED_OWNER for OX-42.
+verify_personal_owner_match() {
+    local kind="$1"
+    local namespace="$2"
+    local probed_login="$3"
+    if [[ "$kind" != "personal" ]]; then
+        return 0
+    fi
+    if ! python3 -c 'import sys; sys.exit(0 if sys.argv[1].encode("ascii").lower() == sys.argv[2].encode("ascii").lower() else 1)' \
+        "$probed_login" "$namespace"; then
+        emit_guard "personal_owner_match" "token_owner_mismatch" "configured personal namespace does not match PAT owner"
+        return 4
+    fi
+    EXPECTED_OWNER="$probed_login"
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -218,7 +236,7 @@ main() {
     local mode="--live"
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity)
+            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner)
                 mode="$1"
                 shift
                 ;;
@@ -270,6 +288,13 @@ main() {
     if [[ "$mode" == "--probe-personal-identity" ]]; then
         probe_personal_identity "$VALIDATED_NAMESPACE_KIND"
         printf 'probed_login=%s\n' "$PROBED_PAT_LOGIN"
+        exit 0
+    fi
+
+    if [[ "$mode" == "--verify-personal-owner" ]]; then
+        probe_personal_identity "$VALIDATED_NAMESPACE_KIND"
+        verify_personal_owner_match "$VALIDATED_NAMESPACE_KIND" "$VALIDATED_NAMESPACE" "$PROBED_PAT_LOGIN"
+        printf 'canonical_expected_owner=%s\n' "$EXPECTED_OWNER"
         exit 0
     fi
 
