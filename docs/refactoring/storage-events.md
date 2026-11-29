@@ -64,7 +64,7 @@ LFS basic 上传在本次请求实际 `put_stream` 成功后发一次 `lfs.objec
 
 ## 事件投影与过滤（WH-10 / OX-51 / OX-87）
 
-`CommittedEvent` 支持既有四类存储事件（`repo.push`、`oci.manifest.published`、`lfs.object.uploaded`、`lfs.media.finalized`）以及 `plan-20260920` `OX-51`/`OX-87` 新增的出站同步事件 `github_sync.state_changed`（`GithubSyncStateTransition::{Pushed, Parked, Aborted, SelfCompleted}`，未知 transition 拒绝，强制要求 `EventSource::Git` + `EventScope::Git` + 规范 canonical path 且 `scope.repo_path == data.path`；超过 16 KiB 整事件返回 `ProjectionDrop::Size` 不截断，保持既有四类事件 golden 与 scope 校验不变；在后续订阅与发射卡接线前生产路径不可达）。投影结果为固定 envelope：`schema_version=1`、`event_id`、`event_type`、`occurred_at`、`source`、`scope{tenant_id,repo_path,oci_repository}`、`data`。超过 16 KiB 整事件丢弃，不截断。不含 actor、raw、object key、URL。
+`CommittedEvent` 支持既有四类存储事件（`repo.push`、`oci.manifest.published`、`lfs.object.uploaded`、`lfs.media.finalized`）以及 `plan-20260920` `OX-51`/`OX-87` 新增的出站同步事件 `github_sync.state_changed`（`GithubSyncStateTransition::{Pushed, Parked, Aborted, SelfCompleted}`，未知 transition 拒绝，强制要求 `EventSource::Git` + `EventScope::Git` + 规范 canonical path 且 `scope.repo_path == data.path`；超过 16 KiB 整事件返回 `ProjectionDrop::Size` 不截断，保持既有四类事件 golden 与 scope 校验不变；`OX-60` 在 `storage_event_emitter.rs` 提供确定性 `github_sync_event_id(installation_id, binding_id, committed_generation, transition)` UUIDv5 派生 helper；在后续订阅与发射卡接线前生产路径不可达）。投影结果为固定 envelope：`schema_version=1`、`event_id`、`event_type`、`occurred_at`、`source`、`scope{tenant_id,repo_path,oci_repository}`、`data`。超过 16 KiB 整事件丢弃，不截断。不含 actor、raw、object key、URL。
 
 路径过滤：仅 `/` 可表示全树；其它过滤为 `p==f` 或 `p.starts_with(f + "/")`。非法 canonical path 丢弃。OCI 精确匹配；Agent 为 tenant 集合与 repo 集合的交集；LFS unscoped 仅 `include_unscoped_lfs=true`。
 

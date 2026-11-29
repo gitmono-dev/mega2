@@ -31,8 +31,9 @@ use crate::{
     config::{Config, StorageEventsTargetConfig},
     jupiter::service::{
         storage_event::{
-            CommittedEvent, EventData, EventScope, EventSource, EventType, ProjectionDrop, project,
-            select_targets, validate_canonical_path,
+            CommittedEvent, EventData, EventScope, EventSource, EventType,
+            GithubSyncStateTransition, ProjectionDrop, project, select_targets,
+            validate_canonical_path,
         },
         storage_event_transport::{EventTarget, EventTransport, TransportSuccess},
     },
@@ -167,6 +168,37 @@ fn repo_push_event_id(
     hasher.update(operation_id.as_bytes());
     hasher.update(b"\0");
     hasher.update(landed_commit_id.as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+
+/// Deterministic UUIDv5-layout event identity for `github_sync.state_changed`
+/// (`OX-60` AC-1..AC-3, `OX-84`, `OX-103`).
+///
+/// Computed from `sha256("github_sync.state_changed\0" + installation_id + "\0"
+/// + binding_id + "\0" + committed_generation + "\0" + transition)`.
+/// Intentionally omits any outbox or in-flight intent ID so poll-only parks
+/// with no outbox/intent still obtain a stable deterministic ID strictly from
+/// their committed cursor `generation`.
+pub fn github_sync_event_id(
+    installation_id: &str,
+    binding_id: &str,
+    committed_generation: i64,
+    transition: GithubSyncStateTransition,
+) -> Uuid {
+    let mut hasher = Sha256::new();
+    hasher.update(b"github_sync.state_changed\0");
+    hasher.update(installation_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(binding_id.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(committed_generation.to_string().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(transition.as_str().as_bytes());
     let digest = hasher.finalize();
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&digest[..16]);
@@ -1905,6 +1937,105 @@ mod tests {
         drop(mid_drain);
         wait_until(|| mid_drain_transport.cancelled.load(Ordering::SeqCst)).await;
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    /// `OX-60` VER-1 (AC-1..AC-3):
+    /// - AC-1: identical `(installation, binding, generation, transition)` yields
+    ///   identical deterministic UUIDv5 `event_id`.
+    /// - AC-2: changing `installation`, `binding`, `generation`, or `transition`
+    ///   never reuses the same `event_id`.
+    /// - AC-3: poll-only park with no outbox/intent derives a stable `event_id`
+    ///   solely from committed `generation`.
+    #[test]
+    fn github_sync_event_id() {
+        let base = super::github_sync_event_id(
+            "inst-prod-1",
+            "core",
+            7,
+            GithubSyncStateTransition::Pushed,
+        );
+        // AC-1: deterministic across retries + UUIDv5 layout.
+        let retry = super::github_sync_event_id(
+            "inst-prod-1",
+            "core",
+            7,
+            GithubSyncStateTransition::Pushed,
+        );
+        assert_eq!(base, retry);
+        assert_eq!(base.get_version_num(), 5);
+
+        // AC-2: changing any single axis yields a distinct event_id.
+        let diff_inst = super::github_sync_event_id(
+            "inst-prod-2",
+            "core",
+            7,
+            GithubSyncStateTransition::Pushed,
+        );
+        let diff_binding =
+            super::github_sync_event_id("inst-prod-1", "web", 7, GithubSyncStateTransition::Pushed);
+        let diff_gen = super::github_sync_event_id(
+            "inst-prod-1",
+            "core",
+            8,
+            GithubSyncStateTransition::Pushed,
+        );
+        let diff_parked = super::github_sync_event_id(
+            "inst-prod-1",
+            "core",
+            7,
+            GithubSyncStateTransition::Parked,
+        );
+        let diff_aborted = super::github_sync_event_id(
+            "inst-prod-1",
+            "core",
+            7,
+            GithubSyncStateTransition::Aborted,
+        );
+        let diff_self = super::github_sync_event_id(
+            "inst-prod-1",
+            "core",
+            7,
+            GithubSyncStateTransition::SelfCompleted,
+        );
+        let all = [
+            base,
+            diff_inst,
+            diff_binding,
+            diff_gen,
+            diff_parked,
+            diff_aborted,
+            diff_self,
+        ];
+        for (i, a) in all.iter().enumerate() {
+            for (j, b) in all.iter().enumerate() {
+                if i != j {
+                    assert_ne!(a, b, "axis collision between index {i} and {j}");
+                }
+            }
+        }
+
+        // AC-3: poll-only park (no outbox or intent ID needed) is stable for a
+        // committed generation and changes on subsequent committed park generations.
+        let poll_park_1 = super::github_sync_event_id(
+            "inst-prod-1",
+            "poll-only-bind",
+            1,
+            GithubSyncStateTransition::Parked,
+        );
+        let poll_park_1_retry = super::github_sync_event_id(
+            "inst-prod-1",
+            "poll-only-bind",
+            1,
+            GithubSyncStateTransition::Parked,
+        );
+        let poll_park_2 = super::github_sync_event_id(
+            "inst-prod-1",
+            "poll-only-bind",
+            2,
+            GithubSyncStateTransition::Parked,
+        );
+        assert_eq!(poll_park_1, poll_park_1_retry);
+        assert_ne!(poll_park_1, poll_park_2);
     }
 }
 

@@ -1539,7 +1539,7 @@ GitHub 出站同步状态变更复用既有 `storage_events` version-1 envelope�
 - **单次转换数量边界：** 同一 binding 的同一次已提交转换至多发起一次通知尝试（best-effort `try_emit`）。
 - **B3 多 binding 无静默截断：** 单次 B3 推送影响多个 binding 时，各 binding 拥有独立的 `binding_id` 与独立 `generation`，各自生成独立 `event_id`，绝不按单轮固定件数静默截断（受限于下游 emitter 容量时仅走显式可观测的 `capacity` drop）。
 
-**裁决结论（GO）：** 四元组命名空间完整覆盖 poll-only 稳定身份且对 B3 多 binding 零静默截断，放行 `OX-85`。
+**裁决结论（GO）：** 四元组命名空间完整覆盖 poll-only 稳定身份且对 B3 多 binding 零静默截断，放行 `OX-85`。`OX-60` 已在 `src/jupiter/service/storage_event_emitter.rs` 实现确定性 `github_sync_event_id(installation_id, binding_id, committed_generation, transition)`（SHA-256 + UUIDv5 布局，无 outbox/intent 的 poll-only park 同样由已提交 `generation` 派生稳定 ID）。
 
 ### 4. Worker 与 Operator 转换的唯一发射 Owner（`OX-85`，决策：**GO**）
 
