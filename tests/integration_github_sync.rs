@@ -24041,3 +24041,335 @@ async fn live_dispatch_wires_rest_and_ssh_modes() {
     rest_srv.abort();
     ssh_srv.abort();
 }
+
+/// `OX-379` VER-1 (AC-1..AC-6):
+/// - Every controlled terminal outcome (`PASS`, `FAIL`, `BLOCKED`, `TIMEOUT`) invokes
+///   `OX-376` archiver exactly once before return (`archive_invocations == 1`).
+/// - ONLY same-UUID `OX-210` `TerminalPassProofCandidate` classifies `PASS`, and ONLY
+///   after verified durable `OX-376` bundle/index does invocation permit `exit == 0`.
+/// - `FAIL` bundle explicitly records missing proofs and never emits `PASS`; `BLOCKED`
+///   and `TIMEOUT` preserve status and never emit `PASS`; missing/cross-UUID `OX-210`
+///   proof downgrades `PASS` request to `FAIL` (non-zero exit).
+/// - Source run directory is preserved before and after archive verification (AC-6).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_terminal_exit_requires_durable_archive() {
+    use std::io::Write as _;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let archive_root = tempfile::TempDir::new().expect("archive root");
+
+    let run_gate =
+        |run_dir: &std::path::Path, payload: serde_json::Value| -> (i32, String, String) {
+            let mut child = std::process::Command::new(&script)
+                .arg("--terminal-archive-exit-gate")
+                .env("OX_LIVE_RUN_DIR", run_dir)
+                .env("OX_LIVE_ARCHIVE_ROOT", archive_root.path())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn --terminal-archive-exit-gate");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(payload.to_string().as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            (
+                out.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+
+    let seed_dir = |uuid: &str| -> tempfile::TempDir {
+        let td = tempfile::TempDir::new().expect("run dir");
+        std::fs::write(
+            td.path().join("manifest.json"),
+            serde_json::json!({
+                "run_uuid": uuid,
+                "namespace_kind": "personal",
+                "canonical_owner": "Alice-Dev",
+                "repo_name": format!("mega2-gs-live-{uuid}"),
+                "repo_id": 379001,
+                "repo_node_id": "R_kgDO379001",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        td
+    };
+
+    // 1. Valid same-UUID OX-210 PASS + verified OX-376 bundle -> exit 0.
+    let u_pass = "37900001-1111-4222-8333-444444444444";
+    let td_pass = seed_dir(u_pass);
+    let (rc_p, out_p, err_p) = run_gate(
+        td_pass.path(),
+        serde_json::json!({
+            "expected_run_uuid": u_pass,
+            "requested_outcome": "PASS",
+            "terminal_gate_decision": {
+                "decision": "terminal_pass_candidate",
+                "terminal_pass_proof_candidate": {
+                    "kind": "TerminalPassProofCandidate",
+                    "run_uuid": u_pass,
+                    "key_cleanup_verified": true,
+                    "repo_cleanup_verified": true,
+                    "local_cleanup_verified": true,
+                    "original_push_status": "pass",
+                },
+            },
+        }),
+    );
+    assert_eq!(rc_p, 0, "valid PASS + archive must exit 0: {err_p}");
+    let vp: serde_json::Value = serde_json::from_str(&out_p).unwrap();
+    assert_eq!(vp["terminal_result"], "PASS");
+    assert_eq!(vp["archive_invocations"], 1);
+    assert_eq!(vp["archive_verified"], true);
+    assert_eq!(vp["exit_zero_permitted"], true);
+    assert_eq!(vp["run_dir_preserved"], true);
+    assert!(td_pass.path().join("manifest.json").is_file());
+
+    // 2. PASS requested WITHOUT valid same-UUID OX-210 proof -> downgraded to FAIL, non-zero exit.
+    let u_nop = "37900002-1111-4222-8333-444444444444";
+    let td_nop = seed_dir(u_nop);
+    let (rc_np, out_np, _) = run_gate(
+        td_nop.path(),
+        serde_json::json!({
+            "expected_run_uuid": u_nop,
+            "requested_outcome": "PASS",
+            "terminal_gate_decision": {
+                "decision": "terminal_pass_candidate",
+                "terminal_pass_proof_candidate": {
+                    "kind": "TerminalPassProofCandidate",
+                    "run_uuid": u_pass,
+                    "key_cleanup_verified": true,
+                    "repo_cleanup_verified": true,
+                    "local_cleanup_verified": true,
+                    "original_push_status": "pass",
+                },
+            },
+        }),
+    );
+    assert_ne!(rc_np, 0);
+    let vnp: serde_json::Value = serde_json::from_str(&out_np).unwrap();
+    assert_eq!(vnp["terminal_result"], "FAIL");
+    assert_eq!(vnp["archive_invocations"], 1);
+    assert_eq!(vnp["exit_zero_permitted"], false);
+    assert!(!vnp["missing_proofs"].as_array().unwrap().is_empty());
+
+    // 3. FAIL, BLOCKED, TIMEOUT each archive once, keep exact status, never emit PASS, exit non-zero.
+    for (idx, outcome) in ["FAIL", "BLOCKED", "TIMEOUT"].iter().enumerate() {
+        let u = format!("3790001{idx}-1111-4222-8333-444444444444");
+        let td = seed_dir(&u);
+        let (rc, out, _) = run_gate(
+            td.path(),
+            serde_json::json!({
+                "expected_run_uuid": u,
+                "requested_outcome": outcome,
+                "missing_proofs": if *outcome == "FAIL" { serde_json::json!(["repo_cleanup_evidence"]) } else { serde_json::json!([]) },
+            }),
+        );
+        assert_ne!(rc, 0, "{outcome} must never exit 0");
+        let v: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(v["terminal_result"], *outcome);
+        assert_eq!(v["archive_invocations"], 1);
+        assert_eq!(v["archive_verified"], true);
+        assert_eq!(v["exit_zero_permitted"], false);
+        assert_eq!(v["run_dir_preserved"], true);
+
+        let idx_doc: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(archive_root.path().join(&u).join("bundle-index.json"))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(idx_doc["terminal_result"], *outcome);
+        if *outcome == "FAIL" {
+            assert_eq!(
+                idx_doc["missing_proofs"],
+                serde_json::json!(["repo_cleanup_evidence"])
+            );
+        }
+    }
+}
+
+/// `OX-379` VER-2 (AC-3, AC-6, AC-7, AC-8):
+/// - Archive SHA-256 tamper failure or secret-leak redaction failure prevents `exit == 0`
+///   even with valid `OX-210` PASS candidate, and preserves source run directory.
+/// - Uncontrollable hard crash leaves source run directory intact as same-UUID recovery
+///   input (AC-7).
+/// - Crash recovery on an old UUID can NEVER replay or upgrade that old UUID to `PASS`,
+///   even if supplied a valid `TerminalPassProofCandidate` (AC-8).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_terminal_archive_failure_and_crash_recovery() {
+    use std::io::Write as _;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let archive_root = tempfile::TempDir::new().expect("archive root");
+
+    let run_gate =
+        |run_dir: &std::path::Path, payload: serde_json::Value| -> (i32, String, String) {
+            let mut child = std::process::Command::new(&script)
+                .arg("--terminal-archive-exit-gate")
+                .env("OX_LIVE_RUN_DIR", run_dir)
+                .env("OX_LIVE_ARCHIVE_ROOT", archive_root.path())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(payload.to_string().as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().unwrap();
+            (
+                out.status.code().unwrap_or(-1),
+                String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+
+    let pass_decision = |uuid: &str| {
+        serde_json::json!({
+            "decision": "terminal_pass_candidate",
+            "terminal_pass_proof_candidate": {
+                "kind": "TerminalPassProofCandidate",
+                "run_uuid": uuid,
+                "key_cleanup_verified": true,
+                "repo_cleanup_verified": true,
+                "local_cleanup_verified": true,
+                "original_push_status": "pass",
+            },
+        })
+    };
+
+    // 1. Archive SHA-256 tamper failure prevents exit=0 and preserves source run dir.
+    let u_hash = "37900101-1111-4222-8333-444444444444";
+    let td_hash = tempfile::TempDir::new().expect("td_hash");
+    std::fs::write(
+        td_hash.path().join("manifest.json"),
+        serde_json::json!({
+            "run_uuid": u_hash,
+            "namespace_kind": "personal",
+            "canonical_owner": "Alice-Dev",
+            "repo_name": format!("mega2-gs-live-{u_hash}"),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (rc_h, out_h, err_h) = run_gate(
+        td_hash.path(),
+        serde_json::json!({
+            "expected_run_uuid": u_hash,
+            "requested_outcome": "PASS",
+            "terminal_gate_decision": pass_decision(u_hash),
+            "fault_tamper_file": "manifest.json",
+        }),
+    );
+    assert_ne!(rc_h, 0);
+    assert!(err_h.contains("guard_reason=archive_verification_failed"));
+    let vh: serde_json::Value = serde_json::from_str(&out_h).unwrap();
+    assert_eq!(vh["archive_invocations"], 1);
+    assert_eq!(vh["archive_verified"], false);
+    assert_eq!(vh["exit_zero_permitted"], false);
+    assert_eq!(vh["run_dir_preserved"], true);
+    assert!(td_hash.path().join("manifest.json").is_file());
+
+    // 2. Redaction/secret leak failure prevents exit=0 and preserves source run dir.
+    let u_sec = "37900102-1111-4222-8333-444444444444";
+    let td_sec = tempfile::TempDir::new().expect("td_sec");
+    std::fs::write(
+        td_sec.path().join("manifest.json"),
+        serde_json::json!({
+            "run_uuid": u_sec,
+            "namespace_kind": "personal",
+            "canonical_owner": "Alice-Dev",
+            "repo_name": format!("mega2-gs-live-{u_sec}"),
+        })
+        .to_string(),
+    )
+    .unwrap();
+    std::fs::write(
+        td_sec.path().join("terminal-proof.json"),
+        r#"{"leak":"ghp_ox379_secret_never_allow_exit_zero"}"#,
+    )
+    .unwrap();
+    let (rc_s, out_s, err_s) = run_gate(
+        td_sec.path(),
+        serde_json::json!({
+            "expected_run_uuid": u_sec,
+            "requested_outcome": "PASS",
+            "terminal_gate_decision": pass_decision(u_sec),
+        }),
+    );
+    assert_ne!(rc_s, 0);
+    assert!(err_s.contains("guard_reason=archive_verification_failed"));
+    let vs: serde_json::Value = serde_json::from_str(&out_s).unwrap();
+    assert_eq!(vs["archive_verified"], false);
+    assert_eq!(vs["exit_zero_permitted"], false);
+    assert_eq!(vs["run_dir_preserved"], true);
+    assert!(td_sec.path().join("manifest.json").is_file());
+
+    // 3. Uncontrollable hard crash preserves source run dir (AC-7), and subsequent
+    //    crash recovery can NEVER replay or upgrade old UUID to PASS (AC-8).
+    let u_crash = "37900103-1111-4222-8333-444444444444";
+    let td_crash = tempfile::TempDir::new().expect("td_crash");
+    std::fs::write(
+        td_crash.path().join("manifest.json"),
+        serde_json::json!({
+            "run_uuid": u_crash,
+            "namespace_kind": "personal",
+            "canonical_owner": "Alice-Dev",
+            "repo_name": format!("mega2-gs-live-{u_crash}"),
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let (rc_c, out_c, err_c) = run_gate(
+        td_crash.path(),
+        serde_json::json!({
+            "expected_run_uuid": u_crash,
+            "simulate_hard_crash": true,
+        }),
+    );
+    assert_eq!(rc_c, 99);
+    assert!(err_c.contains("guard_reason=simulated_hard_crash"));
+    let vc: serde_json::Value = serde_json::from_str(&out_c).unwrap();
+    assert_eq!(vc["hard_crashed"], true);
+    assert_eq!(vc["run_dir_preserved"], true);
+    assert!(td_crash.path().join("manifest.json").is_file());
+    assert!(td_crash.path().join("hard-crash-marker.json").is_file());
+
+    // Recovery attempt on crashed old UUID with valid PASS candidate MUST NOT promote to PASS.
+    let (rc_rec, out_rec, err_rec) = run_gate(
+        td_crash.path(),
+        serde_json::json!({
+            "expected_run_uuid": u_crash,
+            "requested_outcome": "PASS",
+            "crash_recovery": true,
+            "terminal_gate_decision": pass_decision(u_crash),
+        }),
+    );
+    assert_ne!(rc_rec, 0, "crash-recovered old UUID must NEVER exit 0");
+    assert!(err_rec.contains("guard_reason=crash_recovery_old_uuid_cannot_pass"));
+    let vrec: serde_json::Value = serde_json::from_str(&out_rec).unwrap();
+    assert_eq!(vrec["terminal_result"], "FAIL");
+    assert_eq!(vrec["prior_crash_detected"], true);
+    assert_eq!(vrec["archive_invocations"], 1);
+    assert_eq!(vrec["archive_verified"], true);
+    assert_eq!(vrec["exit_zero_permitted"], false);
+    assert!(
+        vrec["missing_proofs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|x| x == "crash_recovery_old_uuid_cannot_pass")
+    );
+}

@@ -7930,6 +7930,265 @@ print(json.dumps({
 '
 }
 
+# OX-379 AC-1..AC-8: Sole safe terminal exit gate for live invocations. Routes
+# every controlled terminal outcome through OX-376 `--write-evidence-archive`
+# exactly once before exit (AC-1). ONLY same-UUID OX-210 TerminalPassProofCandidate
+# classifies `PASS` (AC-2), ONLY verified durable OX-376 bundle/index permits
+# `exit 0` (AC-3), FAIL bundles explicitly list missing proofs and never PASS (AC-4),
+# BLOCKED/TIMEOUT preserve status and never PASS (AC-5), source run dir is never
+# removed before verified archive index (AC-6), hard crashes preserve source run
+# dir (AC-7), and crash-recovered old UUIDs can never be replayed or promoted to
+# PASS (AC-8). Pure offline; zero network I/O.
+terminal_archive_exit_gate_from_stdin() {
+    local run_dir="${OX_LIVE_RUN_DIR:-}"
+    local archive_root="${OX_LIVE_ARCHIVE_ROOT:-plan-20260920.md（本文件）§已删除工件}"
+    local script_path="$0"
+
+    MEGA_RUN_DIR="$run_dir" MEGA_ARCHIVE_ROOT="$archive_root" MEGA_SCRIPT_PATH="$script_path" python3 -c '
+import json, os, re, secrets, subprocess, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+run_dir = os.environ.get("MEGA_RUN_DIR", "")
+archive_root = os.environ.get("MEGA_ARCHIVE_ROOT", "")
+script_path = os.environ["MEGA_SCRIPT_PATH"]
+
+def emit(obj, code, reason=""):
+    print(json.dumps(obj, sort_keys=True))
+    if reason:
+        print(f"guard_stage=terminal_archive_exit_gate guard_reason={reason}", file=sys.stderr)
+    sys.exit(code)
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+def write_atomic_0600(dst_path, data_bytes):
+    parent = os.path.dirname(os.path.abspath(dst_path))
+    tmp_path = os.path.join(parent, f".exitgate.tmp.{os.getpid()}.{secrets.token_hex(6)}")
+    old_umask = os.umask(0o077)
+    try:
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, data_bytes)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp_path, dst_path)
+        fsync_dir(parent)
+    finally:
+        os.umask(old_umask)
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+raw_stdin = sys.stdin.read().strip()
+try:
+    env = json.loads(raw_stdin) if raw_stdin else {}
+except Exception:
+    emit({"kind": "TerminalArchiveExitResult", "terminal_result": "FAIL", "archive_verified": False, "archive_invocations": 0}, 4, "invalid_envelope_json")
+if not isinstance(env, dict):
+    emit({"kind": "TerminalArchiveExitResult", "terminal_result": "FAIL", "archive_verified": False, "archive_invocations": 0}, 4, "invalid_envelope_type")
+
+if not run_dir or os.path.islink(run_dir) or not os.path.isdir(run_dir):
+    emit({"kind": "TerminalArchiveExitResult", "terminal_result": "FAIL", "archive_verified": False, "archive_invocations": 0}, 4, "live_run_dir_missing")
+run_dir = os.path.abspath(run_dir)
+
+manifest_path = os.path.join(run_dir, "manifest.json")
+if os.path.islink(manifest_path) or not os.path.isfile(manifest_path):
+    emit({"kind": "TerminalArchiveExitResult", "terminal_result": "FAIL", "archive_verified": False, "archive_invocations": 0, "run_dir_preserved": True}, 4, "manifest_missing")
+try:
+    manifest = json.loads(open(manifest_path, "r", encoding="utf-8").read())
+except Exception:
+    emit({"kind": "TerminalArchiveExitResult", "terminal_result": "FAIL", "archive_verified": False, "archive_invocations": 0, "run_dir_preserved": True}, 4, "manifest_corrupt")
+
+m_uuid = manifest.get("run_uuid") if isinstance(manifest, dict) else None
+expected_uuid = env.get("expected_run_uuid", m_uuid)
+if not isinstance(m_uuid, str) or not UUID_RE.match(m_uuid) or expected_uuid != m_uuid:
+    emit({"kind": "TerminalArchiveExitResult", "terminal_result": "FAIL", "archive_verified": False, "archive_invocations": 0, "run_dir_preserved": True}, 4, "run_uuid_mismatch")
+
+crash_marker_path = os.path.join(run_dir, "hard-crash-marker.json")
+exit_state_path = os.path.join(run_dir, "terminal-exit-state.json")
+
+# AC-7: Uncontrollable hard crash preserves source run directory intact as same-UUID recovery input.
+if env.get("simulate_hard_crash") is True:
+    write_atomic_0600(
+        crash_marker_path,
+        (json.dumps({
+            "schema_version": 1,
+            "run_uuid": m_uuid,
+            "status": "hard_crashed",
+            "replay_as_pass_forbidden": True,
+        }, sort_keys=True) + "\n").encode("utf-8"),
+    )
+    emit({
+        "kind": "TerminalArchiveExitResult",
+        "run_uuid": m_uuid,
+        "terminal_result": "BLOCKED",
+        "hard_crashed": True,
+        "archive_invocations": 0,
+        "archive_verified": False,
+        "run_dir_preserved": os.path.isdir(run_dir),
+    }, 99, "simulated_hard_crash")
+
+# AC-8: Detect prior hard crash or prior non-PASS terminal state on old UUID.
+prior_crash = bool(env.get("crash_recovery", False)) or os.path.isfile(crash_marker_path)
+prior_non_pass = False
+if os.path.isfile(exit_state_path):
+    try:
+        prev = json.loads(open(exit_state_path, "r", encoding="utf-8").read())
+        if isinstance(prev, dict) and prev.get("terminal_result") != "PASS":
+            prior_non_pass = True
+    except Exception:
+        prior_non_pass = True
+
+# AC-2: Validate same-UUID OX-210 TerminalPassProofCandidate.
+tg = env.get("terminal_gate_decision")
+cand = tg.get("terminal_pass_proof_candidate") if isinstance(tg, dict) else None
+ox210_pass_valid = (
+    isinstance(tg, dict)
+    and tg.get("decision") == "terminal_pass_candidate"
+    and isinstance(cand, dict)
+    and cand.get("kind") == "TerminalPassProofCandidate"
+    and cand.get("run_uuid") == m_uuid
+    and cand.get("key_cleanup_verified") is True
+    and cand.get("repo_cleanup_verified") is True
+    and cand.get("local_cleanup_verified") is True
+    and cand.get("original_push_status") == "pass"
+)
+
+req_outcome = env.get("requested_outcome", "FAIL")
+missing_proofs = []
+if isinstance(env.get("missing_proofs"), list):
+    missing_proofs.extend([x for x in env["missing_proofs"] if isinstance(x, str) and x.strip()])
+if isinstance(tg, dict) and isinstance(tg.get("missing_proofs"), list):
+    missing_proofs.extend([x for x in tg["missing_proofs"] if isinstance(x, str) and x.strip()])
+
+if prior_crash or prior_non_pass:
+    # AC-8: Old UUID after crash recovery or prior failure can NEVER be replayed or promoted to PASS.
+    terminal_result = "BLOCKED" if req_outcome == "BLOCKED" else "FAIL"
+    missing_proofs.append("crash_recovery_old_uuid_cannot_pass")
+elif req_outcome == "BLOCKED":
+    # AC-5: Preserve BLOCKED status; never PASS.
+    terminal_result = "BLOCKED"
+elif req_outcome == "TIMEOUT":
+    # AC-5: Preserve TIMEOUT status; never PASS.
+    terminal_result = "TIMEOUT"
+elif req_outcome == "FAIL":
+    # AC-4: FAIL explicitly records missing proofs; never PASS.
+    terminal_result = "FAIL"
+    if not missing_proofs:
+        fr = env.get("failure_reason")
+        missing_proofs.append(fr if isinstance(fr, str) and fr.strip() else "missing_terminal_pass_proof")
+elif req_outcome == "PASS":
+    if ox210_pass_valid:
+        terminal_result = "PASS"
+    else:
+        # AC-2 & AC-4: Missing or cross-UUID OX-210 proof cannot classify PASS -> downgrade to FAIL with explicit missing proof.
+        terminal_result = "FAIL"
+        if not missing_proofs:
+            missing_proofs.append("ox210_terminal_pass_proof_candidate")
+else:
+    terminal_result = "FAIL"
+    missing_proofs.append("invalid_requested_outcome")
+
+missing_proofs = sorted(set(missing_proofs))
+
+# AC-1: Invoke OX-376 archiver EXACTLY ONCE for this controlled terminal outcome.
+archive_payload = {
+    "terminal_result": terminal_result,
+    "missing_proofs": missing_proofs,
+}
+if isinstance(env.get("fault_tamper_file"), str) and env["fault_tamper_file"]:
+    archive_payload["fault_tamper_file"] = env["fault_tamper_file"]
+
+sub_env = dict(os.environ)
+sub_env["OX_LIVE_RUN_DIR"] = run_dir
+sub_env["OX_LIVE_ARCHIVE_ROOT"] = archive_root
+
+arc = subprocess.run(
+    [script_path, "--write-evidence-archive"],
+    input=json.dumps(archive_payload),
+    text=True,
+    capture_output=True,
+    env=sub_env,
+)
+archive_invocations = 1
+archive_verified = False
+bundle_dir = None
+archive_res = None
+if arc.returncode == 0:
+    try:
+        archive_res = json.loads(arc.stdout)
+    except Exception:
+        archive_res = None
+    if isinstance(archive_res, dict) and archive_res.get("verified") is True:
+        bundle_dir = archive_res.get("bundle_dir")
+        if isinstance(bundle_dir, str) and os.path.isdir(bundle_dir):
+            ver = subprocess.run(
+                [script_path, "--verify-archive", bundle_dir],
+                text=True,
+                capture_output=True,
+                env=sub_env,
+            )
+            archive_verified = (ver.returncode == 0)
+
+# AC-6: Source run directory is strictly preserved before and across archive verification failure.
+run_dir_preserved = os.path.isdir(run_dir) and os.path.isfile(manifest_path)
+
+# Persist terminal exit state (0600) so non-PASS runs cannot be replayed later as PASS.
+write_atomic_0600(
+    exit_state_path,
+    (json.dumps({
+        "schema_version": 1,
+        "run_uuid": m_uuid,
+        "terminal_result": terminal_result,
+        "archive_verified": archive_verified,
+        "bundle_dir": bundle_dir,
+        "prior_crash": prior_crash,
+        "missing_proofs": missing_proofs,
+    }, sort_keys=True) + "\n").encode("utf-8"),
+)
+
+# AC-3: ONLY verified durable OX-376 bundle/index AND valid non-crashed OX-210 PASS allows exit=0.
+allow_exit_zero = (
+    terminal_result == "PASS"
+    and ox210_pass_valid
+    and not prior_crash
+    and not prior_non_pass
+    and archive_verified
+)
+
+out = {
+    "kind": "TerminalArchiveExitResult",
+    "run_uuid": m_uuid,
+    "terminal_result": terminal_result,
+    "ox210_pass_valid": ox210_pass_valid,
+    "prior_crash_detected": prior_crash or prior_non_pass,
+    "archive_invocations": archive_invocations,
+    "archive_verified": archive_verified,
+    "bundle_dir": bundle_dir,
+    "missing_proofs": missing_proofs,
+    "run_dir_preserved": run_dir_preserved,
+    "exit_zero_permitted": allow_exit_zero,
+}
+
+if allow_exit_zero:
+    emit(out, 0)
+elif not archive_verified:
+    emit(out, 4, "archive_verification_failed")
+elif prior_crash or prior_non_pass:
+    emit(out, 4, "crash_recovery_old_uuid_cannot_pass")
+else:
+    emit(out, 4, f"non_pass_terminal_outcome:{terminal_result}")
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live | --cleanup-only --run-uuid <uuid>]
@@ -7946,7 +8205,7 @@ main() {
     local arg_max_held_open_seconds="1800"
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--worker-two-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--admit-repo-post-delete-read-permit|--verify-repo-absence|--evaluate-same-case-terminal-gate|--held-open-deadline-gate|--two-push-saga-mock|--persist-operator-preflight-wait-marker|--evaluate-operator-preflight-wait-deadline|--validate-operator-preflight-schema-v1|--validate-operator-preflight-created-at|--match-operator-preflight-authority|--accept-operator-preflight-receipt|--verify-operator-preflight-accepted-receipt|--write-evidence-archive|--write-operator-done-marker|--validate-operator-done-marker|--held-open-marker-wake-recheck|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
+            --worker-first-push|--worker-incremental-push|--worker-two-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--admit-repo-post-delete-read-permit|--verify-repo-absence|--evaluate-same-case-terminal-gate|--held-open-deadline-gate|--two-push-saga-mock|--persist-operator-preflight-wait-marker|--evaluate-operator-preflight-wait-deadline|--validate-operator-preflight-schema-v1|--validate-operator-preflight-created-at|--match-operator-preflight-authority|--accept-operator-preflight-receipt|--verify-operator-preflight-accepted-receipt|--write-evidence-archive|--write-operator-done-marker|--validate-operator-done-marker|--held-open-marker-wake-recheck|--terminal-archive-exit-gate|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
                 mode="$1"
                 shift
                 ;;
@@ -8210,6 +8469,10 @@ main() {
     fi
     if [[ "$mode" == "--held-open-marker-wake-recheck" ]]; then
         held_open_marker_wake_recheck_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--terminal-archive-exit-gate" ]]; then
+        terminal_archive_exit_gate_from_stdin
         exit 0
     fi
 
