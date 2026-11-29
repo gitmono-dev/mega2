@@ -1432,6 +1432,9 @@ pub struct ForceConvergenceInput {
 
 /// Typed outcome of converging an `OX-106` [`ForceReportOutcome`] onto
 /// `github_sync_cursor` (`OX-102` AC-1/AC-2).
+// Cold-path operator return value built once per force call; boxing buys
+// nothing and churns public match sites.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ForceConvergenceOutcome {
     /// `ForceReportOutcome::Success` converged via generation CAS (`last_pushed`

@@ -73,16 +73,16 @@ pub fn resolve_cl_action(method: &str, req_path: &str) -> Result<(ActionEnum, St
         return Ok((ActionEnum::UnprotectedRequest, String::new()));
     };
 
-    let Some((action, mr_link)) = match_operation(path, method_config) else {
+    let Some((action, cl_link)) = match_operation(path, method_config) else {
         tracing::warn!("No matching CL action for {} {}", method, req_path);
         return Ok((ActionEnum::UnprotectedRequest, String::new()));
     };
 
-    Ok((action, mr_link))
+    Ok((action, cl_link))
 }
 
 //TODO: Only match cl api paths for now, extend when need in the future
-/// return (ActionEnum, mr_link)
+/// return (ActionEnum, cl_link)
 fn match_operation(
     suffix: &str,
     patterns: &HashMap<String, String>,
@@ -119,11 +119,11 @@ fn match_operation(
                         continue;
                     }
 
-                    let mr_link = &suffix[start..end];
+                    let cl_link = &suffix[start..end];
 
                     return Some((
                         ActionEnum::from(action.as_str()),
-                        mr_link.trim_matches('/').to_string(),
+                        cl_link.trim_matches('/').to_string(),
                     ));
                 }
             }

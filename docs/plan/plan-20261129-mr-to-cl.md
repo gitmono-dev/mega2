@@ -48,7 +48,7 @@
 | 错误类型 | 不新增 `MegaError` 变体。授权重建失败沿用 `BuilderError` 与 dirty 快照 | `src/contract/policy/entitystore.rs:221-256` |
 | 迁移 | 已注册末尾是 `m20261129_000500_github_sync_intent`。SeaORM 2.0.2 在库里有二进制不认识的 `version` 时，`get_migration_with_status` 返回错误，旧二进制无法启动 | `src/jupiter/migration/mod.rs:171`、`:379`、`:1388-1391`；`sea-orm-migration-2.0.2` `src/migrator/exec.rs:52-85` |
 | 文档 | 错误契约和重构说明仍写 `editMergeRequest` / `approveMergeRequest` / `merge_requests` | `docs/errors.md:90-92`；`docs/refactoring/contract.md:166`、`:247` |
-| 测试 | 迁移后缀断言在 `import_repo_alias_rows_canonicalized`。策略测试在 `contract::policy` | `src/jupiter/migration/mod.rs:1355-1397`；`src/contract/policy/mod.rs` |
+| 测试 | 迁移后缀断言在 `import_repo_alias_rows_canonicalized`。策略测试在 `contract::policy`。另：开工实测 `origin/main` 存量 `m20261124_000100_add_cl_ci_check_columns` 的 `#[cfg(test)]` 单测硬编码 `all_migrations.len() - 1` 且误用已迁移模板库 `test_db_connection` 阻断 `cargo test --all`，已在独立非 MRCL 前置提交 `73618d4` 里仅修该 `#[cfg(test)]` 用例（零 DDL/`up`/`down`/注释改动），不进任何 MRCL 写集 | `src/jupiter/migration/mod.rs:1355-1397`；`src/contract/policy/mod.rs`；`src/jupiter/migration/m20261124_000100_add_cl_ci_check_columns.rs:238-307` |
 | 工作区前置 | 迁移与策略集成测试需要 `.env.test` 与测试栈 Postgres。本计划成稿不启动该栈 | `.env.test.example`；`docker/docker-compose.test.yml` |
 | 外部参照 | 无 Mega pin。本计划只清理本仓已落地的残留，不对照 Mega 浮动 `main` | N/A |
 
@@ -99,6 +99,7 @@
 | 2026-11-29 | R2 FAIL | digest 不改写旧段。allowlist 列出既有测试文件。权限不足单独成条 | 无卡号变化 | ADR-MRCL-02、MRCL-02 AC、MRCL-04 AC、发布窗口 |
 | 2026-11-29 | R3 FAIL | ADR 与 MRCL-04 对齐。保存点增加 `42P01`。守卫改成单次 `rg` 与允许清单子集 | 无卡号变化 | ADR-MRCL-03、ADR-MRCL-02、三张卡的 Verification、Phase 1、DEP-MRCL-TAG |
 | 2026-11-29 | R4 FAIL | `rg` 覆盖整个 `src/callisto`。生产区段与测试分开。改名前持锁重验 OID | 无卡号变化 | ADR-MRCL-02、MRCL-01 Verification、MRCL-03 AC 与 Verification |
+| 2026-11-30 | 现状核对（ER-10 前置 CI 阻断） | 记录非 MRCL 独立前置修复：`origin/main` 既有 `github_sync` clippy 报错（`dfd508e`）与 `m20261124_000100_add_cl_ci_check_columns.rs` 的 `#[cfg(test)]` 回归修复（`73618d4`，零 DDL/`up`/`down`/注释改动，不进 MRCL 写集，GC-MRCL-01 对所有 MRCL 卡保持不变） | 无卡号变化 | 事实基线、Review log |
 
 ## 已决议设计决策
 
@@ -274,7 +275,7 @@ fi
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（2026-11-30：A/B/VER 全绿，新增 `mega_conversation` 单元与 `apply_migrations(&db, true)` DB join 测试，Cedar `cedar_guard` 30/30 通过且未改变既有求值前提，Codex 与 Claude R2 双 `PASS`，`v0.44.4` 本地 C 门待推与远端 D 门 / `DEP-MRCL-TAG` 待结案）
 
 **Description:** 本卡唯一行为轴是把不会进数据库和协议的两个 `mr` 名字改成 `cl`。`Relation::MegaMr` 改为 `Relation::MegaCl`，`belongs_to` 的目标仍是 `mega_cl` 的 `link`。`cedar_guard.rs` 里两处 `mr_link` 局部绑定和 `match_operation` 的注释改为 `cl_link`。函数仍返回 `(ActionEnum, String)`，本卡不改 action 字符串。
 
@@ -289,19 +290,19 @@ fi
 | 事实 | 证据 |
 |---|---|
 | `MegaMr` 只出现在该 relation 的三处，并指向 `mega_cl` | `src/callisto/entity_ext/mega_conversation.rs:11-27` |
-| `mr_link` 只出现在 `match_cl_action` 与 `match_operation` | `src/contract/policy/guard/cedar_guard.rs:76-126` |
+| `mr_link` 只出现在 `resolve_cl_action` 与 `match_operation` | `src/contract/policy/guard/cedar_guard.rs:76-126` |
 
 **Acceptance criteria:**
 
-- [ ] `Relation` 的唯一变体是 `MegaCl`
-- [ ] 该变体从 `mega_conversation.link` 指向 `mega_cl.link`
-- [ ] `src/callisto` 中 `MegaMr` 的命中数为 0
-- [ ] `cedar_guard.rs` 中标识符 `mr_link` 的命中数为 0
+- [x] `Relation` 的唯一变体是 `MegaCl`
+- [x] 该变体从 `mega_conversation.link` 指向 `mega_cl.link`
+- [x] `src/callisto` 中 `MegaMr` 的命中数为 0
+- [x] `cedar_guard.rs` 中标识符 `mr_link` 的命中数为 0
 
 **Verification:**
 
-- [ ] `if rg -n 'MegaMr|mr_link' src/callisto src/contract/policy/guard/cedar_guard.rs; then echo FAIL; exit 1; else rc=$?; if [ "$rc" -ne 1 ]; then echo "ERROR: rg failed with exit $rc"; exit "$rc"; fi; echo OK; fi`
-- [ ] `source .env.test && cargo test -p mega2 --lib 'contract::policy::guard::cedar_guard'`
+- [x] `if rg -n 'MegaMr|mr_link' src/callisto src/contract/policy/guard/cedar_guard.rs; then echo FAIL; exit 1; else rc=$?; if [ "$rc" -ne 1 ]; then echo "ERROR: rg failed with exit $rc"; exit "$rc"; fi; echo OK; fi`
+- [x] `source .env.test && cargo test -p mega2 --lib 'contract::policy::guard::cedar_guard'`
 
 **Dependencies:** 实现无前置。发布 tag 消费 `DEP-MRCL-TAG`
 
@@ -634,6 +635,11 @@ Result 只允许 `PASS` 或 `FAIL`。
 | R6 | 第五次修订 | FAIL | 等锁之后才记录 OID，可能改到同名替换索引 | 未接受 | 本轮在等锁前记录原 OID，持锁后只重验该 OID |
 | R7 | 第六次修订 | FAIL | 表锁挡不住重验之后、改名之前的同名替换 | 未接受 | 释放保存点前确认新名字指向原 OID。不符则回滚保存点并成功返回 |
 | R8 | 第七次修订 | PASS | 无未关闭的 P0/P1 | 残留 P2，不阻塞：改名后 OID 查核可写明 schema。替换用例未规定测试注入点。MRCL-02 的 AC 已满 8 条，OID 替换只写在 ADR 与 VER。MRCL-03 的 AC 1 仍写不含 `#[cfg(test)]`，守卫扫整文件。`http_enforcement.rs` 与 `guard/mod.rs` 的旧注释未纳入写集。非 owner 测试须 `DROP ROLE`。MRCL-03 与 MRCL-04 都改 `http_enforcement.rs`，已有依赖边串行 | Claude 与 Codex 对同一修订版均为 PASS |
+| MRCL-01-R1 | MRCL-01 实现 | FAIL | Codex P1：缺少 `src/callisto/**` 的 ER-04 A 门证据（`migrations()` 列表断言与 `apply_migrations(&db, true)` 集成用例）。Claude PASS（P2 建议简化单测并覆盖 `--all-targets` clippy） | 采纳 Codex P1 与 Claude P2 | 补 `mega_conversation_mega_cl_relation_joins_after_apply_migrations` 与 `import_repo_alias_rows_canonicalized` |
+| MRCL-01-R2 | MRCL-01 实现修订 | PASS | 无未关闭的 P0/P1 | Claude P2（Cedar 前提说明、plan 证据函数名 `resolve_cl_action` 订正、前序 `github_sync` clippy 独立修复）均已处理 | Codex 与 Claude 对同一 R2 diff 均为 PASS |
+| PRE-CLIPPY | 非 MRCL 前置 `github_sync` clippy 修复（`dfd508e`） | PASS | 无未关闭的 P0/P1 | Claude P2 建议改写无瞬时状态词的注释，已采纳 | Codex 与 Claude 双 PASS，`clippy --all-targets --all-features -- -D warnings` 退出 0 |
+| PRE-MIG-R1 | 非 MRCL 前置 `m20261124_000100` `#[cfg(test)]` 修复提案 | FAIL | Codex：需在计划中显式记录非 MRCL 豁免并保持 `GC-MRCL-01`，且 `up(&db, None)` 耦合后续迁移。Claude：原测试误用已迁移模板 `test_db_connection` 导致升级测试空转 | 采纳全部意见 | 改用 `test_blank_db_connection`、`.position(...)`、`Migrator::up(&db, Some(1))` 并在计划登记 |
+| PRE-MIG-R2 | 非 MRCL 前置 `m20261124_000100` `#[cfg(test)]` 修复（`73618d4`） | PASS | 无未关闭的 P0/P1 | Claude P2（补登 Review log、写入提交号 `73618d4`、行号 `:238-307` 与全量测试证据）已处理 | Codex 与 Claude 双 PASS，`m20261124_000100` 空白库 2/2 通过 |
 
 ## 非目标与延后项
 
