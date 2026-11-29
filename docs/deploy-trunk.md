@@ -368,7 +368,9 @@ SELECT ref_name, ref_git_id FROM import_refs WHERE repo_id = <同一 id> ORDER B
 1. storage-only：配置显式 `git.push_auth`（`token` 或 `none`）——与第 3 节相同；
 2. `[oci] enabled = true`。
 
-缺一则**不挂载** `/v2`（裸 404）。`enabled=true` 且非 storage-only → **启动拒绝**。`config/config-storage-only.toml` 样例已含启用段；review / 省略 `push_auth` 的形态不得打开本开关。
+缺一则**不挂载** `/v2`（裸 404）。`enabled=true` 且非 storage-only → **启动拒绝**。`config/config-storage-only.toml` 样例已含启用段；review / 省略 `push_auth` 的形态不得打开本开关（review 形态保留既有 `/api/v1/user/ssh` 等路由）。
+
+若要让同一 storage-only OCI 进程经 website 会话签发/吊销 `access_token`，必须同时满足 `oci.enabled = true`、`oci.accept_user_tokens = true`（默认 `false`）以及 `[oauth].website_api_base_url` 非空；此时进程把浏览器会话切换为 `WebsiteSessionStore`，并仅挂载 `/api/v1/user/token/generate`、`/api/v1/user/token/list`、`/api/v1/user/token/{key_id}` 三条路由（不挂 SSH、通知或 `GET /api/v1/user`）。只打开 `oci.enabled` 不挂这些路由，也不切换会话；`accept_user_tokens` 不改变 `/v2` 对 `access_token` 的接受。部署时 megaui 的 mega2 基址必须指向这个同时提供 `/v2` 与 token API 的进程，并且共用同一个 Postgres。
 
 ### 10.2 `docker login` 与推送
 

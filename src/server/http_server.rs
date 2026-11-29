@@ -837,24 +837,7 @@ pub async fn app(ctx: AppContext, host: String, port: u16) -> Result<Router, Meg
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| format!("http://{host}:{port}"));
 
-    let (session_store, origins) = if storage_only {
-        (
-            BrowserSessionStore::Anonymous,
-            cors_allow_origins(config.oauth.as_ref()),
-        )
-    } else {
-        let oauth = config.oauth.clone().ok_or_else(|| {
-            MegaError::Other("OAuth configuration is required for the HTTP service".to_string())
-        })?;
-        let session_store = WebsiteSessionStore::new(
-            oauth.website_api_base_url.clone(),
-            oauth.session_cookie_names.clone(),
-        )?;
-        (
-            BrowserSessionStore::Website(session_store),
-            cors_allow_origins(Some(&oauth)),
-        )
-    };
+    let (session_store, origins) = resolve_session_store_and_origins(config.as_ref())?;
 
     let api_state = MonoApiServiceState {
         storage: storage.clone(),
@@ -987,11 +970,42 @@ pub(crate) fn mount_views(config: &Config) -> bool {
     config.views.enabled
 }
 
+pub(crate) fn mount_oci_user_tokens(config: &Config) -> bool {
+    config.git.storage_only()
+        && config.oci.enabled
+        && config.oci.accept_user_tokens
+        && config
+            .oauth
+            .as_ref()
+            .is_some_and(|oauth| !oauth.website_api_base_url.trim().is_empty())
+}
+
+fn resolve_session_store_and_origins(
+    config: &Config,
+) -> Result<(BrowserSessionStore, Vec<HeaderValue>), MegaError> {
+    if config.git.storage_only() && !mount_oci_user_tokens(config) {
+        return Ok((
+            BrowserSessionStore::Anonymous,
+            cors_allow_origins(config.oauth.as_ref()),
+        ));
+    }
+    let oauth = config.oauth.clone().ok_or_else(|| {
+        MegaError::Other("OAuth configuration is required for the HTTP service".to_string())
+    })?;
+    let session_store = WebsiteSessionStore::new(
+        oauth.website_api_base_url.clone(),
+        oauth.session_cookie_names.clone(),
+    )?;
+    Ok((
+        BrowserSessionStore::Website(session_store),
+        cors_allow_origins(Some(&oauth)),
+    ))
+}
+
 pub(crate) fn storage_only_api_v1(config: &Config) -> OpenApiRouter<MonoApiServiceState> {
-    with_traces(
-        api_router::storage_only_routers_with_views(false, mount_views(config)),
-        config,
-    )
+    let router = api_router::storage_only_routers_with_views(false, mount_views(config));
+    let router = api_router::merge_oci_user_tokens(router, mount_oci_user_tokens(config));
+    with_traces(router, config)
 }
 
 fn with_traces(
@@ -2241,5 +2255,312 @@ mod tests {
             err.to_string().contains("Root ref not found")
                 || err.to_string().contains("first-build")
         );
+    }
+
+    #[tokio::test]
+    async fn oci_token_routes_follow_oci_and_oauth() {
+        use std::collections::BTreeSet;
+
+        use axum::{body::to_bytes, http::header::COOKIE, routing::get};
+        use tokio::net::TcpListener;
+
+        use crate::{
+            config::{OAuthConfig, PushTokenConfig, testing::isolated_config},
+            contract::api::common::CommonResult,
+        };
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let base_storage_only = |name: &str| {
+            let mut cfg = isolated_config(temp.path().join(name));
+            cfg.monorepo.push_policy = PushPolicy::Trunk;
+            cfg.git.push_auth = Some(PushAuth::Token);
+            cfg.git.ssh_receive_pack = Some(false);
+            cfg.git.push_tokens = vec![PushTokenConfig {
+                name: "ci".to_owned(),
+                token: "ocr02-static-secret".to_owned(),
+                paths: Some(vec!["/team".to_owned()]),
+            }];
+            cfg.oauth = None;
+            cfg
+        };
+
+        // Start a real local mock website session server on 127.0.0.1:0.
+        let mock_app = axum::Router::new().route(
+            "/api/auth/get-session",
+            get(|headers: http::HeaderMap| async move {
+                let cookie = headers
+                    .get(COOKIE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or_default();
+                if cookie.contains("better-auth.session_token=valid-ocr02-session") {
+                    (
+                        StatusCode::OK,
+                        r#"{"session":{"id":"sess-ocr02"},"user":{"id":"u-alice","name":"alice","email":"alice@example.test","image":null,"banned":false}}"#,
+                    )
+                } else {
+                    (StatusCode::OK, "null")
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock website");
+        let mock_addr = listener.local_addr().expect("local addr");
+        let mock_server = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+        let website_base = format!("http://{mock_addr}");
+        let valid_oauth = || {
+            Some(OAuthConfig {
+                website_api_base_url: website_base.clone(),
+                session_cookie_names: vec!["better-auth.session_token".to_owned()],
+                ..OAuthConfig::default()
+            })
+        };
+
+        // AC1: oci.accept_user_tokens=true with no [oauth] section -> no /api/v1/user/token prefix.
+        let mut no_oauth = base_storage_only("no-oauth");
+        no_oauth.oci.enabled = true;
+        no_oauth.oci.accept_user_tokens = true;
+        no_oauth.oauth = None;
+        assert!(!mount_oci_user_tokens(&no_oauth));
+        let (no_oauth_router, no_oauth_api) = OpenApiRouter::new()
+            .nest("/api/v1", storage_only_api_v1(&no_oauth))
+            .split_for_parts();
+        assert!(
+            no_oauth_api
+                .paths
+                .paths
+                .keys()
+                .all(|p| !p.starts_with("/api/v1/user/token")),
+            "AC1: no [oauth] must not register /api/v1/user/token*"
+        );
+        let resp = no_oauth_router
+            .with_state(dummy_api_state())
+            .oneshot(
+                Request::post("/api/v1/user/token/generate")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // AC2: storage_only=true, oci.enabled=true, oci.accept_user_tokens=false -> no /api/v1/user/token prefix.
+        let mut flag_off = base_storage_only("flag-off");
+        flag_off.oci.enabled = true;
+        flag_off.oci.accept_user_tokens = false;
+        flag_off.oauth = valid_oauth();
+        assert!(!mount_oci_user_tokens(&flag_off));
+        let (flag_off_router, flag_off_api) = OpenApiRouter::new()
+            .nest("/api/v1", storage_only_api_v1(&flag_off))
+            .split_for_parts();
+        assert!(
+            flag_off_api
+                .paths
+                .paths
+                .keys()
+                .all(|p| !p.starts_with("/api/v1/user/token")),
+            "AC2: accept_user_tokens=false must not register /api/v1/user/token*"
+        );
+        let resp = flag_off_router
+            .with_state(dummy_api_state())
+            .oneshot(
+                Request::get("/api/v1/user/token/list")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+
+        // Enabled configuration: storage_only=true, oci.enabled=true, oci.accept_user_tokens=true, non-empty website_api_base_url.
+        let mut enabled = base_storage_only("enabled");
+        enabled.oci.enabled = true;
+        enabled.oci.accept_user_tokens = true;
+        enabled.oauth = valid_oauth();
+        assert!(mount_oci_user_tokens(&enabled));
+        let (enabled_session_store, _) =
+            resolve_session_store_and_origins(&enabled).expect("enabled session store");
+        assert!(
+            matches!(enabled_session_store, BrowserSessionStore::Website(_)),
+            "enabled storage-only OCI with website base URL must use WebsiteSessionStore"
+        );
+
+        let (enabled_router, enabled_api) = OpenApiRouter::new()
+            .nest("/api/v1", storage_only_api_v1(&enabled))
+            .split_for_parts();
+
+        // AC6: added path set vs baseline storage-only equals exactly the 3 token routes.
+        let baseline_paths: BTreeSet<String> = flag_off_api.paths.paths.keys().cloned().collect();
+        let enabled_paths: BTreeSet<String> = enabled_api.paths.paths.keys().cloned().collect();
+        let added: BTreeSet<String> = enabled_paths.difference(&baseline_paths).cloned().collect();
+        let removed: BTreeSet<String> =
+            baseline_paths.difference(&enabled_paths).cloned().collect();
+        let expected_added: BTreeSet<String> = [
+            "/api/v1/user/token/generate".to_owned(),
+            "/api/v1/user/token/list".to_owned(),
+            "/api/v1/user/token/{key_id}".to_owned(),
+        ]
+        .into_iter()
+        .collect();
+        assert_eq!(added, expected_added, "AC6: exact 3 token paths added");
+        assert!(removed.is_empty(), "AC6: no baseline paths removed");
+
+        // Build live router backed by real test Postgres + WebsiteSessionStore.
+        let storage = test_storage_with_config(temp.path(), enabled.clone()).await;
+        let mut state = dummy_api_state();
+        state.storage = storage.clone();
+        state.session_store = enabled_session_store;
+        let app = enabled_router.with_state(state);
+
+        // Verify SSH, notifications, and GET /api/v1/user are NOT mounted.
+        for absent in [
+            ("GET", "/api/v1/user"),
+            ("POST", "/api/v1/user/ssh"),
+            ("GET", "/api/v1/user/notifications/preferences"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(absent.0)
+                        .uri(absent.1)
+                        .body(Body::empty())
+                        .expect("request"),
+                )
+                .await
+                .expect("response");
+            assert_eq!(resp.status(), StatusCode::NOT_FOUND, "absent: {absent:?}");
+        }
+
+        // AC5: no cookie on POST /api/v1/user/token/generate returns 401.
+        let unauth_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/user/token/generate")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("unauth response");
+        assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            storage
+                .user_storage()
+                .list_token("alice".to_owned())
+                .await
+                .expect("list before")
+                .is_empty()
+        );
+
+        // AC3: website session cookie on POST /api/v1/user/token/generate inserts a row into access_token.
+        let gen_resp = app
+            .clone()
+            .oneshot(
+                Request::post("/api/v1/user/token/generate")
+                    .header(COOKIE, "better-auth.session_token=valid-ocr02-session")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("generate response");
+        assert_eq!(gen_resp.status(), StatusCode::OK);
+        let gen_body = to_bytes(gen_resp.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let parsed: CommonResult<String> =
+            serde_json::from_slice(&gen_body).expect("parse generate response");
+        let generated_token = parsed.data.expect("generated token string");
+        let rows = storage
+            .user_storage()
+            .list_token("alice".to_owned())
+            .await
+            .expect("list after generate");
+        assert_eq!(
+            rows.len(),
+            1,
+            "AC3: generate must insert one access_token row"
+        );
+        assert_eq!(rows[0].token, generated_token);
+        let key_id = rows[0].id;
+
+        // AC4: DELETE /api/v1/user/token/{key_id} removes the access_token row.
+        let del_resp = app
+            .clone()
+            .oneshot(
+                Request::delete(format!("/api/v1/user/token/{key_id}"))
+                    .header(COOKIE, "better-auth.session_token=valid-ocr02-session")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("delete response");
+        assert_eq!(del_resp.status(), StatusCode::OK);
+        let rows_after_delete = storage
+            .user_storage()
+            .list_token("alice".to_owned())
+            .await
+            .expect("list after delete");
+        assert!(
+            rows_after_delete.is_empty(),
+            "AC4: delete must remove the access_token row"
+        );
+
+        // AC7: review mode (git.storage_only()==false) still registers /api/v1/user/ssh and uses WebsiteSessionStore.
+        let mut review_cfg = isolated_config(temp.path().join("review"));
+        review_cfg.monorepo.push_policy = PushPolicy::Review;
+        review_cfg.git.push_auth = None;
+        review_cfg.oauth = valid_oauth();
+        assert!(!review_cfg.git.storage_only());
+        let (review_store, _) =
+            resolve_session_store_and_origins(&review_cfg).expect("review session store");
+        assert!(matches!(review_store, BrowserSessionStore::Website(_)));
+        let review_api = OpenApiRouter::new()
+            .nest("/api/v1", api_router::routers())
+            .split_for_parts()
+            .1;
+        assert!(
+            review_api.paths.paths.contains_key("/api/v1/user/ssh"),
+            "AC7: review mode must keep /api/v1/user/ssh"
+        );
+
+        // AC8: all storage-only configurations other than (oci.enabled && oci.accept_user_tokens && non-empty website URL)
+        // keep BrowserSessionStore::Anonymous.
+        let mut oci_disabled = base_storage_only("oci-disabled");
+        oci_disabled.oci.enabled = false;
+        oci_disabled.oci.accept_user_tokens = true;
+        oci_disabled.oauth = valid_oauth();
+
+        let mut blank_url = base_storage_only("blank-url");
+        blank_url.oci.enabled = true;
+        blank_url.oci.accept_user_tokens = true;
+        blank_url.oauth = Some(OAuthConfig {
+            website_api_base_url: "   ".to_owned(),
+            ..OAuthConfig::default()
+        });
+
+        let default_storage_only = base_storage_only("default-storage-only");
+
+        for (label, cfg) in [
+            ("default storage-only", &default_storage_only),
+            ("accept_user_tokens=false with oauth", &flag_off),
+            ("no oauth section", &no_oauth),
+            (
+                "oci.enabled=false with accept_user_tokens=true",
+                &oci_disabled,
+            ),
+            ("whitespace website_api_base_url", &blank_url),
+        ] {
+            assert!(!mount_oci_user_tokens(cfg), "AC8: {label}");
+            let (store, _) =
+                resolve_session_store_and_origins(cfg).expect("anonymous session store");
+            assert!(
+                matches!(store, BrowserSessionStore::Anonymous),
+                "AC8: {label} must keep BrowserSessionStore::Anonymous"
+            );
+        }
+
+        mock_server.abort();
     }
 }

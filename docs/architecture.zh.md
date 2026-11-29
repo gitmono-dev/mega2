@@ -119,6 +119,7 @@ HTTP router 在 `server::http_server::app`（`src/server/http_server.rs:681`）�
 | Git 视图 URL（只读） | `/.filter/<filter_id>.git`、`/.view/<name>.git`、`/.view/<name>@<version>.git`（HTTP 与 SSH upload-pack） | `[views].enabled` 缺省关闭，重启生效；receive-pack 拒绝，视图前缀 LFS 返回 404 |
 | 视图 API | `/api/v1/views`（`POST ?wait=true` 注册、`GET ?name=&version=`）、`GET /api/v1/views/{filter_id}`、`GET /api/v1/views/metrics`；请求见[视图运维](./deploy-trunk.md) | `[views].enabled` 缺省关闭，重启生效；只在 trunk / storage-only 挂载，关闭时返回 404 |
 | OCI registry | `/v2/` | `[oci].enabled` 且 storage-only；review 形态 fail-closed 不注册 |
+| OCI 用户 token API | `/api/v1/user/token`（`list`、`generate`、`{key_id}`） | storage-only 下仅当 `oci.enabled = true`、`oci.accept_user_tokens = true` 且 `[oauth].website_api_base_url` 非空同时成立时挂载并切换 `WebsiteSessionStore`（只开 `oci.enabled` 保持匿名会话且不挂路由；`accept_user_tokens` 不改变 `/v2` 接受 `access_token`；review 形态保留 `/api/v1/user/ssh`） |
 | Traces Git 传输 | `/.traces/<target_id>.git`（HTTP / SSH `refs/libra/traces`，支持 upload-pack 与 receive-pack） | `[traces].enabled`，需配置 `server_id` UUID；关闭时根命名空间返回 404 |
 | Traces API | `/api/v1/traces/*`（capabilities、targets/resolve、streams、sessions、checkpoints、search） | `[traces].enabled`，只在启用时挂载；运行时 OpenAPI 同步包含 |
 | 旧 Agent Capture（已退场） | `/api/v1/agent-capture`（永不挂载） | MTR-26/MTR-28 已移除表面与运行时，loader 显式拒绝旧配置 |

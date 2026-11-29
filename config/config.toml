@@ -359,8 +359,15 @@ ssh_receive_pack = false
 # enabled=true requires an explicit [git].push_auth ("token" | "none") above,
 # otherwise startup is rejected (fail-closed). The /v2 protocol surface
 # (docker push/pull) is only mounted when both conditions hold.
+# accept_user_tokens (default false, plan-20261107) only controls mounting the
+# three /api/v1/user/token* routes and switching storage-only browser sessions
+# to WebsiteSessionStore (requires enabled=true, accept_user_tokens=true, and a
+# non-empty [oauth].website_api_base_url). Setting enabled=true alone neither
+# mounts token routes nor switches sessions; accept_user_tokens does not change
+# whether /v2 accepts access_token.
 # [oci]
 # enabled = true
+# accept_user_tokens = false
 
 # Storage-only committed-write outbound events (plan-20260912). Storage-only
 # only: enabled=true requires git.push_auth ("token" | "none") and a persistent

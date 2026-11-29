@@ -2353,7 +2353,7 @@ pub(crate) fn known_fields(path: &str) -> Option<&'static [&'static str]> {
             "ssh_receive_pack",
         ]),
         "git.push_tokens" => Some(&["name", "token", "paths"]),
-        "oci" => Some(&["enabled"]),
+        "oci" => Some(&["enabled", "accept_user_tokens"]),
         "agent_capture" => Some(&[
             "enabled",
             "tenant_id",
