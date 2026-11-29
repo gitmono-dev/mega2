@@ -167,6 +167,7 @@ mod m20261124_000100_add_cl_ci_check_columns;
 mod m20261129_000100_vault_create_once;
 mod m20261129_000200_github_sync_outbox;
 mod m20261129_000300_github_sync_outbox_fifo_lease;
+mod m20261129_000400_github_sync_cursor;
 pub(crate) mod qualified_native_runtime_upgrade;
 mod runner;
 pub mod traces_maintenance;
@@ -373,6 +374,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261129_000100_vault_create_once::Migration),
             Box::new(m20261129_000200_github_sync_outbox::Migration),
             Box::new(m20261129_000300_github_sync_outbox_fifo_lease::Migration),
+            Box::new(m20261129_000400_github_sync_cursor::Migration),
         ]
     }
 }
@@ -1382,6 +1384,7 @@ mod tests {
             "m20261129_000100_vault_create_once",
             "m20261129_000200_github_sync_outbox",
             "m20261129_000300_github_sync_outbox_fifo_lease",
+            "m20261129_000400_github_sync_cursor",
         ]
         .map(str::to_owned);
         assert_eq!(
@@ -2150,13 +2153,19 @@ mod tests {
 
         let all = Migrator::migrations();
         let target_name = "m20261129_000300_github_sync_outbox_fifo_lease";
-        assert_eq!(
-            all.last().map(|m| m.name()),
-            Some(target_name),
-            "fifo_lease migration must be appended at tail"
+        let target_idx = all
+            .iter()
+            .position(|m| m.name() == target_name)
+            .expect("fifo_lease migration registered");
+        let base_idx = all
+            .iter()
+            .position(|m| m.name() == "m20261129_000200_github_sync_outbox")
+            .expect("base outbox migration registered");
+        assert!(
+            target_idx > base_idx,
+            "fifo_lease migration must follow base outbox migration"
         );
-        let prior_count = (all.len() - 1) as u32;
-        Migrator::up(&db, Some(prior_count))
+        Migrator::up(&db, Some(target_idx as u32))
             .await
             .expect("apply migrations prior to fifo_lease");
 
@@ -2320,5 +2329,162 @@ mod tests {
             schema_first
         );
         assert_eq!(snapshot_outbox_base_rows(&db).await, pre_rows);
+    }
+
+    #[tokio::test]
+    async fn github_sync_cursor_registered_and_replayable() {
+        use crate::jupiter::tests::test_blank_db_connection;
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_blank_db_connection(temp.path()).await;
+
+        let all = Migrator::migrations();
+        let target_name = "m20261129_000400_github_sync_cursor";
+        let target_idx = all
+            .iter()
+            .position(|m| m.name() == target_name)
+            .expect("github_sync_cursor registered");
+        let prev_idx = all
+            .iter()
+            .position(|m| m.name() == "m20261129_000300_github_sync_outbox_fifo_lease")
+            .expect("fifo_lease registered");
+        assert!(
+            target_idx > prev_idx,
+            "cursor migration must be registered after outbox fifo_lease"
+        );
+
+        // Fresh Postgres up succeeds.
+        apply_migrations(&db, false)
+            .await
+            .expect("first apply_migrations");
+
+        // Verify expected columns and primary key on `github_sync_cursor`.
+        let schema_first = snapshot_table_schema(&db, "github_sync_cursor").await;
+        for (col, nullable) in [
+            ("binding_id", "NO"),
+            ("path", "NO"),
+            ("remote", "NO"),
+            ("last_pushed", "YES"),
+            ("generation", "NO"),
+            ("state", "NO"),
+            ("park_reason", "YES"),
+        ] {
+            assert!(
+                schema_first
+                    .iter()
+                    .any(|(c, _, n)| c == col && n == nullable),
+                "missing or mismatched column ({col}, nullable={nullable}) in {schema_first:?}"
+            );
+        }
+
+        // Insert a row and verify PK uniqueness on `binding_id` and nullable `last_pushed`.
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO github_sync_cursor (binding_id, path, remote, last_pushed, generation) \
+             VALUES ($1, $2, $3, NULL, 7)",
+            [
+                "bind-cursor-1".into(),
+                "/org/app".into(),
+                "git@github.com:org/app.git".into(),
+            ],
+        ))
+        .await
+        .expect("insert base cursor row");
+
+        // Duplicate binding_id violates primary key.
+        assert!(
+            db.execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "INSERT INTO github_sync_cursor (binding_id, path, remote) VALUES ($1, $2, $3)",
+                [
+                    "bind-cursor-1".into(),
+                    "/org/other".into(),
+                    "git@github.com:org/other.git".into(),
+                ],
+            ))
+            .await
+            .is_err(),
+            "binding_id must be unique primary key"
+        );
+
+        // Replay is idempotent and preserves existing cursor row.
+        apply_migrations(&db, false)
+            .await
+            .expect("second apply_migrations");
+        super::m20261129_000400_github_sync_cursor::Migration
+            .up(&SchemaManager::new(&db))
+            .await
+            .expect("direct up replay");
+        assert_eq!(
+            snapshot_table_schema(&db, "github_sync_cursor").await,
+            schema_first
+        );
+        let row = db
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT binding_id, path, remote, last_pushed, generation \
+                 FROM github_sync_cursor WHERE binding_id = 'bind-cursor-1'"
+                    .to_owned(),
+            ))
+            .await
+            .unwrap()
+            .expect("cursor row preserved");
+        assert_eq!(row.try_get::<String>("", "path").unwrap(), "/org/app");
+        assert_eq!(
+            row.try_get::<String>("", "remote").unwrap(),
+            "git@github.com:org/app.git"
+        );
+        assert_eq!(
+            row.try_get::<Option<String>>("", "last_pushed").unwrap(),
+            None
+        );
+        assert_eq!(row.try_get::<i64>("", "generation").unwrap(), 7);
+    }
+
+    #[tokio::test]
+    async fn github_sync_cursor_failed_up_retry() {
+        use crate::jupiter::tests::test_blank_db_connection;
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_blank_db_connection(temp.path()).await;
+
+        let all = Migrator::migrations();
+        let target_idx = all
+            .iter()
+            .position(|m| m.name() == "m20261129_000400_github_sync_cursor")
+            .expect("github_sync_cursor registered");
+        Migrator::up(&db, Some(target_idx as u32))
+            .await
+            .expect("apply prior migrations");
+
+        // Inject a colliding view occupying the name `github_sync_cursor` so `up` fails.
+        db.execute_unprepared("CREATE VIEW github_sync_cursor AS SELECT 1 AS dummy")
+            .await
+            .expect("inject colliding view");
+        assert!(
+            apply_migrations(&db, false).await.is_err(),
+            "colliding view must fail cursor migration"
+        );
+
+        // Clear collision and retry forward-only upgrade without running down.
+        db.execute_unprepared("DROP VIEW github_sync_cursor")
+            .await
+            .expect("drop colliding view");
+        apply_migrations(&db, false)
+            .await
+            .expect("retry apply_migrations succeeds");
+        assert!(
+            scalar_bool(
+                &db,
+                "SELECT EXISTS (
+                    SELECT 1 FROM information_schema.tables
+                    WHERE table_schema = current_schema()
+                      AND table_name = 'github_sync_cursor'
+                      AND table_type = 'BASE TABLE'
+                ) AS v"
+            )
+            .await,
+            "github_sync_cursor base table must exist after forward-only retry"
+        );
     }
 }

@@ -509,6 +509,12 @@ treat our own in-flight tip as a remote edit.
 - `in_flight` — `(new_oid, remote_old)` written **before** the
   command/pack; cleared only after the cursor CAS.
 
+**Implementation note (`plan-20260920` `OX-70`):** Forward-only migration
+`m20261129_000400_github_sync_cursor` creates the base cursor table
+`github_sync_cursor (binding_id TEXT PRIMARY KEY, path TEXT NOT NULL, remote TEXT NOT NULL, last_pushed TEXT NULL, generation BIGINT NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'idle', park_reason TEXT NULL, updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`
+and SeaORM entity `src/callisto/github_sync_cursor.rs`. Additive in-flight
+intent/config-identity columns are appended by `OX-153`.
+
 Poller classification:
 
 | Advertised tip | Meaning |
