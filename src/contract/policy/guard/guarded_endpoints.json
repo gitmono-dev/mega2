@@ -2,20 +2,20 @@
     "/cl": {
         "post": {
             "/list": "unprotectedRequest",
-            "/labels": "editMergeRequest",
-            "/assignees": "editMergeRequest",
-            "/{link}/reopen": "editMergeRequest",
-            "/{link}/close": "editMergeRequest",
-            "/{link}/merge": "approveMergeRequest",
-            "/{link}/merge-no-auth": "approveMergeRequest",
-            "/{link}/comment": "editMergeRequest",
-            "/{link}/title": "editMergeRequest",
-            "/{link}/status": "editMergeRequest",
-            "/{link}/update-branch": "editMergeRequest",
+            "/labels": "editChangeList",
+            "/assignees": "editChangeList",
+            "/{link}/reopen": "editChangeList",
+            "/{link}/close": "editChangeList",
+            "/{link}/merge": "approveChangeList",
+            "/{link}/merge-no-auth": "approveChangeList",
+            "/{link}/comment": "editChangeList",
+            "/{link}/title": "editChangeList",
+            "/{link}/status": "editChangeList",
+            "/{link}/update-branch": "editChangeList",
             "/{link}/files-changed": "viewRepo",
-            "/{link}/reviewers": "editMergeRequest",
-            "/{link}/reviewer/approve": "approveMergeRequest",
-            "/{link}/review/resolve": "editMergeRequest"
+            "/{link}/reviewers": "editChangeList",
+            "/{link}/reviewer/approve": "approveChangeList",
+            "/{link}/review/resolve": "editChangeList"
         },
         "get": {
             "/{link}/detail": "viewRepo",
@@ -28,7 +28,7 @@
             "/{link}/ci-authz": "unprotectedRequest"
         },
         "delete": {
-            "/{link}/reviewers": "editMergeRequest"
+            "/{link}/reviewers": "editChangeList"
         },
         "put": {
             "/{link}/checks/ci": "unprotectedRequest"

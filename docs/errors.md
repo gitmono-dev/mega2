@@ -87,9 +87,9 @@ use crate::common::errors::{ApiError, MegaError, RvError};
 - **403 = 已识别主体但无权限**（授权拒绝）。
 - **401 = 认证失败**（必选 extractor 拿不到会话），不得用来冒充授权拒绝——两者含义不同，客户端的处理也不同（重新登录 vs 申请权限）。
 
-映射键为 `{method, path}`（`src/contract/policy/guard/guarded_endpoints.json`）：同一路径的不同方法可以是不同 action，例如 `GET /cl/{link}/reviewers` 是读（`viewRepo`），而 `POST`/`DELETE` 同路径是写（`editMergeRequest`）。未登记 `{method,path}` 的操作视为 unprotected，**不会**继承同路径其它方法的 action。
+映射键为 `{method, path}`（`src/contract/policy/guard/guarded_endpoints.json`）：同一路径的不同方法可以是不同 action，例如 `GET /cl/{link}/reviewers` 是读（`viewRepo`），而 `POST`/`DELETE` 同路径是写（`editChangeList`）。未登记 `{method,path}` 的操作视为 unprotected，**不会**继承同路径其它方法的 action。
 
-`POST /cl/{link}/merge-no-auth` 自 UN-24 起与 `POST /cl/{link}/merge` 映射到**同一** action（`approveMergeRequest`）并声明 403。其名字里的 "no auth" 只表示不需要**认证会话**，不表示跳过授权：匿名调用以保留字 `User::"__anonymous__"` 参与求值，在 `enforce` 下被拒为 403。
+`POST /cl/{link}/merge-no-auth` 自 UN-24 起与 `POST /cl/{link}/merge` 映射到**同一** action（`approveChangeList`）并声明 403。其名字里的 "no auth" 只表示不需要**认证会话**，不表示跳过授权：匿名调用以保留字 `User::"__anonymous__"` 参与求值，在 `enforce` 下被拒为 403。
 
 ## merge 面「授权不可判定」的 503（UN-25）
 

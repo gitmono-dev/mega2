@@ -87,9 +87,9 @@ Guarded `/api/v1/cl` operations return **403** when authorization is denied, and
 - **403 = known principal without permission** (authorization denied).
 - **401 = authentication failure** (a required extractor cannot get a session), and must not stand in for an authorization denial. The two mean different things and clients handle them differently (sign in again vs. request access).
 
-The mapping key is `{method, path}` (`src/contract/policy/guard/guarded_endpoints.json`): different methods on the same path can be different actions. For example, `GET /cl/{link}/reviewers` is a read (`viewRepo`), while `POST`/`DELETE` on the same path are writes (`editMergeRequest`). An operation whose `{method,path}` is not registered is treated as unprotected and does **not** inherit the action of another method on the same path.
+The mapping key is `{method, path}` (`src/contract/policy/guard/guarded_endpoints.json`): different methods on the same path can be different actions. For example, `GET /cl/{link}/reviewers` is a read (`viewRepo`), while `POST`/`DELETE` on the same path are writes (`editChangeList`). An operation whose `{method,path}` is not registered is treated as unprotected and does **not** inherit the action of another method on the same path.
 
-Since UN-24, `POST /cl/{link}/merge-no-auth` maps to the **same** action as `POST /cl/{link}/merge` (`approveMergeRequest`) and declares 403. The "no auth" in its name only means no **authenticated session** is required; it does not skip authorization. Anonymous calls are evaluated as the reserved `User::"__anonymous__"` and are denied with 403 under `enforce`.
+Since UN-24, `POST /cl/{link}/merge-no-auth` maps to the **same** action as `POST /cl/{link}/merge` (`approveChangeList`) and declares 403. The "no auth" in its name only means no **authenticated session** is required; it does not skip authorization. Anonymous calls are evaluated as the reserved `User::"__anonymous__"` and are denied with 403 under `enforce`.
 
 ## 503 for "Authorization Undecidable" on the Merge Surface (UN-25)
 

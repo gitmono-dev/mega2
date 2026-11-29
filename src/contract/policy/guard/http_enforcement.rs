@@ -9,7 +9,7 @@
 //! this"), while 401 comes from a mandatory extractor that could not
 //! authenticate the request at all.
 //!
-//! `merge` and `merge-no-auth` are both mapped to `approveMergeRequest`. An
+//! `merge` and `merge-no-auth` are both mapped to `approveChangeList`. An
 //! anonymous caller is authorized as the reserved anonymous principal. A 401
 //! there would answer an authorization question with an authentication
 //! status, and a missing session can produce that status on its own.
@@ -475,7 +475,7 @@ async fn post_status(router: Router, uri: String) -> StatusCode {
         .status()
 }
 
-/// `(role, expected)` for `approveMergeRequest` under the current policy: it
+/// `(role, expected)` for `approveChangeList` under the current policy: it
 /// is a maintainer-level action, and admin inherits it through the group
 /// hierarchy. A reader may not approve, and an anonymous caller is denied as
 /// a principal — 403, not the 401 of an unauthenticated request.
@@ -665,5 +665,51 @@ async fn non_bot_bearer_falls_through_to_session_resolution() {
         counting.call_count(),
         1,
         "a non-bot request resolves its session exactly once"
+    );
+}
+
+#[test]
+fn mrcl03_action_enum_rejects_legacy_merge_request_action_names() {
+    use crate::contract::policy::ActionEnum;
+
+    for legacy in [
+        "createMergeRequest",
+        "editMergeRequest",
+        "deleteMergeRequest",
+        "approveMergeRequest",
+    ] {
+        assert_eq!(
+            ActionEnum::from(legacy),
+            ActionEnum::UnprotectedRequest,
+            "legacy action `{legacy}` must not be registered as an alias"
+        );
+    }
+
+    for (name, expected) in [
+        ("createChangeList", ActionEnum::CreateChangeList),
+        ("editChangeList", ActionEnum::EditChangeList),
+        ("deleteChangeList", ActionEnum::DeleteChangeList),
+        ("approveChangeList", ActionEnum::ApproveChangeList),
+    ] {
+        assert_eq!(ActionEnum::from(name), expected);
+        assert_eq!(expected.to_string(), name);
+    }
+}
+
+#[test]
+fn mrcl03_cl_router_keeps_cl_nest_and_openapi_uses_changelist_action() {
+    let (_router, api) = crate::api::router::cl_router::routers().split_for_parts();
+    let openapi_json = serde_json::to_string(&api).expect("serialize cl_router openapi");
+    assert!(
+        api.paths.paths.contains_key("/cl/{link}/ci-authz"),
+        "cl_router::routers() must keep nesting under /cl"
+    );
+    assert!(
+        openapi_json.contains("editChangeList"),
+        "ci-authz OpenAPI description must reference editChangeList"
+    );
+    assert!(
+        !openapi_json.contains("editMergeRequest"),
+        "cl_router OpenAPI must not retain editMergeRequest"
     );
 }
