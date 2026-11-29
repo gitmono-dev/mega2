@@ -430,7 +430,7 @@ fn role_acl_json() -> String {
             },
             "UserGroup::\"reader\"": { "euid": "UserGroup::\"reader\"", "parents": [] }
         },
-        "merge_requests": {},
+        "changelists": {},
         "issues": {}
     })
     .to_string()

@@ -185,7 +185,14 @@ fn digest_of(normalized: &str) -> String {
 
 /// Every section's map key must equal the entity's own `euid`.
 fn check_key_euid_agreement(value: &Value) -> Result<(), AuditError> {
-    for section in ["users", "repos", "user_groups", "merge_requests", "issues"] {
+    for section in [
+        "users",
+        "repos",
+        "user_groups",
+        "changelists",
+        "merge_requests",
+        "issues",
+    ] {
         let Some(obj) = value.get(section).and_then(Value::as_object) else {
             continue;
         };

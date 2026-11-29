@@ -72,7 +72,14 @@ fn validate_semantics(value: &Value) -> Result<(), BuilderError> {
         groups.extend(user_groups.keys().cloned());
     }
 
-    for section in ["users", "repos", "user_groups", "merge_requests", "issues"] {
+    for section in [
+        "users",
+        "repos",
+        "user_groups",
+        "changelists",
+        "merge_requests",
+        "issues",
+    ] {
         let Some(obj) = value.get(section).and_then(Value::as_object) else {
             continue;
         };
@@ -132,7 +139,7 @@ mod tests {
 
     #[test]
     fn rejects_invalid_uid() {
-        let json = r#"{"users":{"not-a-uid":{"euid":"not-a-uid","parents":[]}},"repos":{},"user_groups":{},"merge_requests":{},"issues":{}}"#;
+        let json = r#"{"users":{"not-a-uid":{"euid":"not-a-uid","parents":[]}},"repos":{},"user_groups":{},"changelists":{},"issues":{}}"#;
         let err = build_from_json(json).expect_err("invalid UID should fail");
         assert!(matches!(err, BuilderError::InvalidUid(_)));
     }
@@ -140,21 +147,21 @@ mod tests {
     #[test]
     fn rejects_invalid_attribute() {
         // repo missing required is_private/admins/maintainers/readers
-        let json = r#"{"users":{},"repos":{"Repository::\"repo\"":{"euid":"Repository::\"repo\"","parents":[]}},"user_groups":{},"merge_requests":{},"issues":{}}"#;
+        let json = r#"{"users":{},"repos":{"Repository::\"repo\"":{"euid":"Repository::\"repo\"","parents":[]}},"user_groups":{},"changelists":{},"issues":{}}"#;
         let err = build_from_json(json).expect_err("missing repo attribute should fail");
         assert!(matches!(err, BuilderError::Json(_)));
     }
 
     #[test]
     fn rejects_invalid_parent_relationship() {
-        let json = r#"{"users":{"User::\"alice\"":{"euid":"User::\"alice\"","parents":["UserGroup::\"nope\""]}},"repos":{},"user_groups":{},"merge_requests":{},"issues":{}}"#;
+        let json = r#"{"users":{"User::\"alice\"":{"euid":"User::\"alice\"","parents":["UserGroup::\"nope\""]}},"repos":{},"user_groups":{},"changelists":{},"issues":{}}"#;
         let err = build_from_json(json).expect_err("unknown parent group should fail");
         assert!(matches!(err, BuilderError::InvalidParent(_)));
     }
 
     #[test]
     fn rejects_reserved_anonymous_principal() {
-        let json = r#"{"users":{"User::\"__anonymous__\"":{"euid":"User::\"__anonymous__\"","parents":[]}},"repos":{},"user_groups":{},"merge_requests":{},"issues":{}}"#;
+        let json = r#"{"users":{"User::\"__anonymous__\"":{"euid":"User::\"__anonymous__\"","parents":[]}},"repos":{},"user_groups":{},"changelists":{},"issues":{}}"#;
         let err = build_from_json(json).expect_err("reserved anonymous should fail");
         assert!(matches!(err, BuilderError::ReservedAnonymous));
     }
@@ -173,7 +180,7 @@ mod tests {
             "users": users,
             "repos": {},
             "user_groups": {},
-            "merge_requests": {},
+            "changelists": {},
             "issues": {},
         })
         .to_string();
@@ -192,5 +199,47 @@ mod tests {
             );
         }
         assert!(!snapshot.entities().is_empty());
+    }
+
+    #[test]
+    fn mrcl04_builds_legacy_merge_requests_section_and_rejects_bad_changelists() {
+        let legacy = serde_json::json!({
+            "users": {},
+            "repos": {
+                r#"Repository::"/""#: {
+                    "euid": r#"Repository::"/""#,
+                    "is_private": true,
+                    "admins": r#"UserGroup::"admin""#,
+                    "maintainers": r#"UserGroup::"matainer""#,
+                    "readers": r#"UserGroup::"reader""#,
+                    "parents": []
+                }
+            },
+            "user_groups": {
+                r#"UserGroup::"admin""#: { "euid": r#"UserGroup::"admin""#, "parents": [] },
+                r#"UserGroup::"matainer""#: { "euid": r#"UserGroup::"matainer""#, "parents": [] },
+                r#"UserGroup::"reader""#: { "euid": r#"UserGroup::"reader""#, "parents": [] }
+            },
+            "merge_requests": {
+                r#"MergeRequest::"cl-1""#: {
+                    "euid": r#"MergeRequest::"cl-1""#,
+                    "repo": r#"Repository::"/""#,
+                    "parents": []
+                }
+            },
+            "issues": {}
+        })
+        .to_string();
+        let snap = build_from_json(&legacy).expect("legacy merge_requests must build");
+        assert!(
+            snap.entities()
+                .get(&r#"ChangeList::"cl-1""#.parse().unwrap())
+                .is_some(),
+            "legacy MergeRequest:: entity must be normalized to ChangeList:: in Cedar Entities"
+        );
+
+        let bad_uid = r#"{"users":{},"repos":{},"user_groups":{},"changelists":{"not-a-uid":{"euid":"not-a-uid","repo":"Repository::\"/\"","parents":[]}},"issues":{}}"#;
+        let err = build_from_json(bad_uid).expect_err("invalid UID in changelists must fail");
+        assert!(matches!(err, BuilderError::InvalidUid(_)));
     }
 }

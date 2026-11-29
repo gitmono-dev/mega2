@@ -1,20 +1,24 @@
 use std::{
     collections::{HashMap, HashSet},
+    str::FromStr,
     sync::{Arc, RwLock},
 };
 
-use cedar_policy::{Entities, Schema};
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use cedar_policy::{Entities, EntityTypeName, EntityUid, Schema};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de::Error as DeError};
 use serde_json::{json, to_string_pretty};
 
 use crate::{
     common::errors::SaturnContextError,
     contract::policy::{
         builder::{BuilderError, EntitySnapshot, build_from_json},
-        objects::{Issue, MergeRequest, Repo, User, UserGroup},
+        objects::{ChangeList, Issue, Repo, User, UserGroup},
         util::SaturnEUid,
     },
 };
+
+const LEGACY_MR_TYPE: &str = "MergeRequest";
+const CHANGELIST_TYPE: &str = "ChangeList";
 
 /// An in-memory store for entities used in Cedar policies.
 ///
@@ -26,13 +30,163 @@ pub struct EntityStore {
     inner: Arc<RwLock<Inner>>,
 }
 
-#[derive(Debug, Default, Deserialize, Serialize)]
+#[derive(Debug, Default, Serialize)]
 struct Inner {
     users: HashMap<SaturnEUid, User>,
     repos: HashMap<SaturnEUid, Repo>,
-    merge_requests: HashMap<SaturnEUid, MergeRequest>,
+    changelists: HashMap<SaturnEUid, ChangeList>,
     issues: HashMap<SaturnEUid, Issue>,
     user_groups: HashMap<SaturnEUid, UserGroup>,
+}
+
+/// Distinguish an omitted field (`None`) from an explicit JSON `null`
+/// (`Some(Value::Null)`), so `null` is rejected as an invalid section rather
+/// than treated as absent.
+fn deserialize_present<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+struct RawInner {
+    users: HashMap<SaturnEUid, User>,
+    repos: HashMap<SaturnEUid, Repo>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    changelists: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "deserialize_present")]
+    merge_requests: Option<serde_json::Value>,
+    issues: HashMap<SaturnEUid, Issue>,
+    user_groups: HashMap<SaturnEUid, UserGroup>,
+}
+
+fn is_legacy_mr_uid(s: &str) -> bool {
+    s.parse::<SaturnEUid>()
+        .is_ok_and(|uid| uid.type_name().to_string() == LEGACY_MR_TYPE)
+        || s.starts_with("MergeRequest::")
+}
+
+fn normalize_legacy_mr_uid(uid: SaturnEUid) -> Result<SaturnEUid, String> {
+    if uid.type_name().to_string() != LEGACY_MR_TYPE {
+        return Ok(uid);
+    }
+    let cl_type = EntityTypeName::from_str(CHANGELIST_TYPE)
+        .map_err(|e| format!("failed to build ChangeList entity type: {e}"))?;
+    Ok(EntityUid::from_type_name_and_id(cl_type, uid.id().clone()).into())
+}
+
+fn rewrite_legacy_mr_uid(s: &str) -> Result<String, String> {
+    let Ok(uid) = s.parse::<SaturnEUid>() else {
+        return Ok(s.to_owned());
+    };
+    Ok(normalize_legacy_mr_uid(uid)?.to_string())
+}
+
+fn value_contains_legacy_mr_uid(value: &serde_json::Value) -> bool {
+    match value {
+        serde_json::Value::String(s) => is_legacy_mr_uid(s),
+        serde_json::Value::Array(items) => items.iter().any(value_contains_legacy_mr_uid),
+        serde_json::Value::Object(map) => map
+            .iter()
+            .any(|(k, v)| is_legacy_mr_uid(k) || value_contains_legacy_mr_uid(v)),
+        _ => false,
+    }
+}
+
+fn rewrite_legacy_changelist_section<E: DeError>(
+    value: serde_json::Value,
+) -> Result<HashMap<SaturnEUid, ChangeList>, E> {
+    let serde_json::Value::Object(map) = value else {
+        return Err(E::custom(
+            "changelists/merge_requests section must be a JSON object",
+        ));
+    };
+    let mut result = HashMap::with_capacity(map.len());
+    for (key, mut entry) in map {
+        let parsed_key: SaturnEUid = key.parse().map_err(E::custom)?;
+        let normalized_key = normalize_legacy_mr_uid(parsed_key).map_err(E::custom)?;
+        if result.contains_key(&normalized_key) {
+            return Err(E::custom(
+                "duplicate entity UID after normalizing legacy MergeRequest:: prefix",
+            ));
+        }
+        if let serde_json::Value::Object(ref mut obj) = entry {
+            if let Some(serde_json::Value::String(euid)) = obj.get_mut("euid") {
+                *euid = rewrite_legacy_mr_uid(euid).map_err(E::custom)?;
+            }
+            // Rewrite `repo` uniformly; Cedar schema validation still requires `Repository`.
+            if let Some(serde_json::Value::String(repo)) = obj.get_mut("repo") {
+                *repo = rewrite_legacy_mr_uid(repo).map_err(E::custom)?;
+            }
+            if let Some(serde_json::Value::Array(parents)) = obj.get_mut("parents") {
+                for parent in parents {
+                    if let serde_json::Value::String(p) = parent {
+                        *p = rewrite_legacy_mr_uid(p).map_err(E::custom)?;
+                    }
+                }
+            }
+        }
+        let changelist: ChangeList = serde_json::from_value(entry).map_err(E::custom)?;
+        result.insert(normalized_key, changelist);
+    }
+    Ok(result)
+}
+
+fn parse_changelists_only_section<E: DeError>(
+    value: serde_json::Value,
+) -> Result<HashMap<SaturnEUid, ChangeList>, E> {
+    let serde_json::Value::Object(map) = value else {
+        return Err(E::custom("changelists section must be a JSON object"));
+    };
+    if map
+        .iter()
+        .any(|(k, v)| is_legacy_mr_uid(k) || value_contains_legacy_mr_uid(v))
+    {
+        return Err(E::custom(
+            "changelists section must not contain legacy MergeRequest:: entity UIDs",
+        ));
+    }
+    let mut result = HashMap::with_capacity(map.len());
+    for (key, entry) in map {
+        let parsed_key: SaturnEUid = key.parse().map_err(E::custom)?;
+        if result.contains_key(&parsed_key) {
+            return Err(E::custom("duplicate entity UID in changelists section"));
+        }
+        let changelist: ChangeList = serde_json::from_value(entry).map_err(E::custom)?;
+        result.insert(parsed_key, changelist);
+    }
+    Ok(result)
+}
+
+impl<'de> Deserialize<'de> for Inner {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = RawInner::deserialize(deserializer)?;
+        let changelists = match (raw.changelists, raw.merge_requests) {
+            (Some(cl), Some(mr)) => {
+                if cl != mr {
+                    return Err(D::Error::custom(
+                        "conflicting `changelists` and `merge_requests` sections",
+                    ));
+                }
+                rewrite_legacy_changelist_section(cl)?
+            }
+            (None, Some(mr)) => rewrite_legacy_changelist_section(mr)?,
+            (Some(cl), None) => parse_changelists_only_section(cl)?,
+            (None, None) => return Err(D::Error::missing_field("changelists")),
+        };
+
+        Ok(Self {
+            users: raw.users,
+            repos: raw.repos,
+            changelists,
+            issues: raw.issues,
+            user_groups: raw.user_groups,
+        })
+    }
 }
 
 impl Clone for EntityStore {
@@ -76,16 +230,13 @@ impl EntityStore {
         let inner = self.inner.read().unwrap();
         let users = inner.users.values().map(|user| user.clone().into());
         let repos = inner.repos.values().map(|repo| repo.clone().into());
-        let merge_requests = inner
-            .merge_requests
-            .values()
-            .map(|user| user.clone().into());
-        let issues = inner.issues.values().map(|repo| repo.clone().into());
+        let changelists = inner.changelists.values().map(|cl| cl.clone().into());
+        let issues = inner.issues.values().map(|issue| issue.clone().into());
         let user_groups = inner.user_groups.values().map(|group| group.clone().into());
         let all = users
             .chain(repos)
             .chain(user_groups)
-            .chain(merge_requests)
+            .chain(changelists)
             .chain(issues);
         Entities::from_entities(all, Some(schema))
             .map_err(|e| SaturnContextError::Entities(e.to_string()))
@@ -100,8 +251,8 @@ impl EntityStore {
         self_inner.users.extend(other_inner.users.clone());
         self_inner.repos.extend(other_inner.repos.clone());
         self_inner
-            .merge_requests
-            .extend(other_inner.merge_requests.clone());
+            .changelists
+            .extend(other_inner.changelists.clone());
         self_inner.issues.extend(other_inner.issues.clone());
         self_inner
             .user_groups
@@ -118,7 +269,7 @@ impl EntityStore {
         let inner = self.inner.read().unwrap();
         inner.users.is_empty()
             && inner.repos.is_empty()
-            && inner.merge_requests.is_empty()
+            && inner.changelists.is_empty()
             && inner.issues.is_empty()
             && inner.user_groups.is_empty()
     }
@@ -317,7 +468,7 @@ pub fn generate_entity(
                 "parents": []
             }
         },
-        "merge_requests": {
+        "changelists": {
         },
         "issues": {
         }
@@ -546,6 +697,400 @@ mod tests {
             snap.store()
                 .contains_repository(&r#"Repository::"deleted-acl""#.parse().unwrap()),
             "dirty refresh must install latest ACL when no versioned publish raced"
+        );
+    }
+
+    fn seeded_acl_with_sections(sections: serde_json::Map<String, serde_json::Value>) -> String {
+        let mut root = serde_json::json!({
+            "users": {
+                r#"User::"admin""#: {
+                    "euid": r#"User::"admin""#,
+                    "parents": [r#"UserGroup::"admin""#]
+                }
+            },
+            "repos": {
+                r#"Repository::"repo""#: {
+                    "euid": r#"Repository::"repo""#,
+                    "is_private": true,
+                    "admins": r#"UserGroup::"admin""#,
+                    "maintainers": r#"UserGroup::"matainer""#,
+                    "readers": r#"UserGroup::"reader""#,
+                    "parents": []
+                }
+            },
+            "user_groups": {
+                r#"UserGroup::"admin""#: {
+                    "euid": r#"UserGroup::"admin""#,
+                    "parents": [r#"UserGroup::"matainer""#]
+                },
+                r#"UserGroup::"matainer""#: {
+                    "euid": r#"UserGroup::"matainer""#,
+                    "parents": [r#"UserGroup::"reader""#]
+                },
+                r#"UserGroup::"reader""#: {
+                    "euid": r#"UserGroup::"reader""#,
+                    "parents": []
+                }
+            },
+            "issues": {}
+        });
+        let obj = root.as_object_mut().expect("root object");
+        for (k, v) in sections {
+            obj.insert(k, v);
+        }
+        root.to_string()
+    }
+
+    fn legacy_mr_section() -> serde_json::Value {
+        serde_json::json!({
+            r#"MergeRequest::"cl-1""#: {
+                "euid": r#"MergeRequest::"cl-1""#,
+                "repo": r#"Repository::"repo""#,
+                "parents": []
+            }
+        })
+    }
+
+    fn new_cl_section() -> serde_json::Value {
+        serde_json::json!({
+            r#"ChangeList::"cl-1""#: {
+                "euid": r#"ChangeList::"cl-1""#,
+                "repo": r#"Repository::"repo""#,
+                "parents": []
+            }
+        })
+    }
+
+    #[test]
+    fn mrcl04_ac1_reads_seeded_json_with_only_merge_requests() {
+        let mut sections = serde_json::Map::new();
+        sections.insert("merge_requests".to_string(), json!({}));
+        let json = seeded_acl_with_sections(sections);
+
+        let store: EntityStore = serde_json::from_str(&json).expect("legacy merge_requests JSON");
+        assert!(!store.is_empty());
+        assert!(store.contains_repository(&r#"Repository::"repo""#.parse().unwrap()));
+    }
+
+    #[test]
+    fn mrcl04_ac2_reads_json_with_only_changelists() {
+        let mut sections = serde_json::Map::new();
+        sections.insert("changelists".to_string(), new_cl_section());
+        let json = seeded_acl_with_sections(sections);
+
+        let store: EntityStore = serde_json::from_str(&json).expect("new changelists JSON");
+        let inner = store.inner.read().unwrap();
+        let expected_uid: SaturnEUid = r#"ChangeList::"cl-1""#.parse().unwrap();
+        let cl = inner
+            .changelists
+            .get(&expected_uid)
+            .expect("changelist entry");
+        assert_eq!(cl.euid(), &expected_uid);
+    }
+
+    #[test]
+    fn mrcl04_ac3_equal_changelists_and_merge_requests_succeed_including_legacy_uids() {
+        // Both empty
+        let mut empty_sections = serde_json::Map::new();
+        empty_sections.insert("changelists".to_string(), json!({}));
+        empty_sections.insert("merge_requests".to_string(), json!({}));
+        let empty_json = seeded_acl_with_sections(empty_sections);
+        let empty_store: EntityStore =
+            serde_json::from_str(&empty_json).expect("equal empty sections must succeed");
+        assert!(empty_store.inner.read().unwrap().changelists.is_empty());
+
+        // Both identical and both containing legacy MergeRequest:: UIDs
+        let mut legacy_sections = serde_json::Map::new();
+        legacy_sections.insert("changelists".to_string(), legacy_mr_section());
+        legacy_sections.insert("merge_requests".to_string(), legacy_mr_section());
+        let legacy_json = seeded_acl_with_sections(legacy_sections);
+        let store: EntityStore = serde_json::from_str(&legacy_json)
+            .expect("equal sections with legacy MergeRequest:: UIDs must succeed");
+
+        let expected_uid: SaturnEUid = r#"ChangeList::"cl-1""#.parse().unwrap();
+        {
+            let inner = store.inner.read().unwrap();
+            assert_eq!(inner.changelists.len(), 1);
+            let cl = inner
+                .changelists
+                .get(&expected_uid)
+                .expect("normalized ChangeList key");
+            assert_eq!(cl.euid(), &expected_uid);
+        }
+        let (schema, _) =
+            Schema::from_cedarschema_str(include_str!("mega.cedarschema")).expect("schema");
+        let entities = store
+            .as_entities(&schema)
+            .expect("normalized entities must satisfy ChangeList schema");
+        assert!(entities.get(expected_uid.as_ref()).is_some());
+    }
+
+    #[test]
+    fn mrcl04_ac4_unequal_changelists_and_merge_requests_fail_and_mark_shared_store_dirty() {
+        // Different raw JSON: one has ChangeList::, the other has MergeRequest::
+        let mut mismatch_prefix = serde_json::Map::new();
+        mismatch_prefix.insert("changelists".to_string(), new_cl_section());
+        mismatch_prefix.insert("merge_requests".to_string(), legacy_mr_section());
+        let mismatch_prefix_json = seeded_acl_with_sections(mismatch_prefix);
+        assert!(
+            serde_json::from_str::<EntityStore>(&mismatch_prefix_json).is_err(),
+            "different raw JSON between changelists and merge_requests must fail"
+        );
+
+        // Different raw JSON: empty vs populated
+        let mut mismatch_content = serde_json::Map::new();
+        mismatch_content.insert("changelists".to_string(), json!({}));
+        mismatch_content.insert("merge_requests".to_string(), legacy_mr_section());
+        let mismatch_content_json = seeded_acl_with_sections(mismatch_content);
+        assert!(serde_json::from_str::<EntityStore>(&mismatch_content_json).is_err());
+
+        // SharedEntityStore swap must fail-closed, preserve old snapshot, and set dirty=true
+        let shared = SharedEntityStore::new();
+        let valid = generate_entity(&["admin".to_string()], "repo").expect("generate");
+        shared.swap(&valid).expect("seed valid snapshot");
+        let before = shared.snapshot().expect("before snapshot");
+
+        let err = shared
+            .swap(&mismatch_content_json)
+            .expect_err("conflicting sections must fail rebuild");
+        assert!(matches!(err, BuilderError::Json(_)));
+        let err_msg = err.to_string();
+        assert!(
+            !err_msg.contains("cl-1") && !err_msg.contains("Repository::"),
+            "rebuild error must not echo ACL body: {err_msg}"
+        );
+        assert!(shared.is_dirty(), "rebuild failure must set dirty=true");
+        let after = shared.snapshot().expect("after snapshot");
+        assert!(Arc::ptr_eq(&before, &after), "previous snapshot preserved");
+    }
+
+    #[test]
+    fn mrcl04_ac5_legacy_merge_requests_prefix_rewrites_to_changelist() {
+        let mut sections = serde_json::Map::new();
+        sections.insert("merge_requests".to_string(), legacy_mr_section());
+        let json = seeded_acl_with_sections(sections);
+
+        let store: EntityStore =
+            serde_json::from_str(&json).expect("legacy merge_requests with MergeRequest:: UID");
+        let expected_uid: SaturnEUid = r#"ChangeList::"cl-1""#.parse().unwrap();
+        let legacy_uid: SaturnEUid = r#"MergeRequest::"cl-1""#.parse().unwrap();
+        {
+            let inner = store.inner.read().unwrap();
+            assert!(!inner.changelists.contains_key(&legacy_uid));
+            let cl = inner.changelists.get(&expected_uid).expect("rewritten key");
+            assert_eq!(cl.euid(), &expected_uid);
+        }
+
+        // Serialized form uses only `changelists` and `ChangeList::`
+        let serialized = serde_json::to_value(&store).expect("serialize");
+        assert!(serialized.get("merge_requests").is_none());
+        let cl_obj = serialized["changelists"]
+            .as_object()
+            .expect("changelists object");
+        assert!(cl_obj.contains_key(r#"ChangeList::"cl-1""#));
+        assert_eq!(
+            cl_obj[r#"ChangeList::"cl-1""#]["euid"],
+            r#"ChangeList::"cl-1""#
+        );
+
+        // Cedar schema validation succeeds against `entity ChangeList`
+        let (schema, _) =
+            Schema::from_cedarschema_str(include_str!("mega.cedarschema")).expect("schema");
+        let entities = store.as_entities(&schema).expect("as_entities");
+        assert!(entities.get(expected_uid.as_ref()).is_some());
+    }
+
+    #[test]
+    fn mrcl04_ac6_changelists_only_with_legacy_merge_request_uid_fails() {
+        // Legacy key + legacy euid in changelists-only section
+        let mut sections = serde_json::Map::new();
+        sections.insert("changelists".to_string(), legacy_mr_section());
+        let json = seeded_acl_with_sections(sections);
+        assert!(
+            serde_json::from_str::<EntityStore>(&json).is_err(),
+            "changelists-only containing MergeRequest:: must fail"
+        );
+
+        // New key but legacy euid in changelists-only section
+        let mut mixed_euid = serde_json::Map::new();
+        mixed_euid.insert(
+            "changelists".to_string(),
+            json!({
+                r#"ChangeList::"cl-1""#: {
+                    "euid": r#"MergeRequest::"cl-1""#,
+                    "repo": r#"Repository::"repo""#,
+                    "parents": []
+                }
+            }),
+        );
+        let mixed_json = seeded_acl_with_sections(mixed_euid);
+        assert!(
+            serde_json::from_str::<EntityStore>(&mixed_json).is_err(),
+            "changelists-only with legacy MergeRequest:: euid must fail"
+        );
+
+        // Cedar whitespace variant `MergeRequest :: "cl-1"` must also be rejected
+        let mut spaced = serde_json::Map::new();
+        spaced.insert(
+            "changelists".to_string(),
+            json!({
+                r#"MergeRequest :: "cl-1""#: {
+                    "euid": r#"MergeRequest :: "cl-1""#,
+                    "repo": r#"Repository::"repo""#,
+                    "parents": []
+                }
+            }),
+        );
+        let spaced_json = seeded_acl_with_sections(spaced);
+        assert!(
+            serde_json::from_str::<EntityStore>(&spaced_json).is_err(),
+            "changelists-only with whitespace-separated MergeRequest :: UID must fail"
+        );
+    }
+
+    #[test]
+    fn mrcl04_ac7_generate_entity_outputs_only_empty_changelists_fixture() {
+        let generated = generate_entity(&["admin".to_string()], "repo").expect("generate");
+        let parsed: serde_json::Value = serde_json::from_str(&generated).expect("valid json");
+
+        let mut expected_sections = serde_json::Map::new();
+        expected_sections.insert("changelists".to_string(), json!({}));
+        let expected: serde_json::Value =
+            serde_json::from_str(&seeded_acl_with_sections(expected_sections))
+                .expect("expected fixture");
+
+        assert_eq!(parsed, expected);
+        assert!(
+            parsed.get("merge_requests").is_none(),
+            "generate_entity must not emit merge_requests"
+        );
+        assert!(
+            !generated.contains("merge_requests"),
+            "raw output must not contain merge_requests"
+        );
+    }
+
+    #[test]
+    fn mrcl04_rejects_missing_section_null_section_and_rewrite_collision() {
+        // Missing both sections
+        let missing = seeded_acl_with_sections(serde_json::Map::new());
+        assert!(serde_json::from_str::<EntityStore>(&missing).is_err());
+
+        // Explicit JSON null for changelists, merge_requests, or both
+        for null_sections in [
+            vec![("changelists", serde_json::Value::Null)],
+            vec![("merge_requests", serde_json::Value::Null)],
+            vec![
+                ("changelists", serde_json::Value::Null),
+                ("merge_requests", serde_json::Value::Null),
+            ],
+        ] {
+            let mut map = serde_json::Map::new();
+            for (k, v) in null_sections {
+                map.insert(k.to_string(), v);
+            }
+            assert!(serde_json::from_str::<EntityStore>(&seeded_acl_with_sections(map)).is_err());
+        }
+
+        // Non-object section values must be rejected
+        for bad_section in [
+            ("merge_requests", json!([])),
+            ("changelists", json!("not-an-object")),
+        ] {
+            let mut map = serde_json::Map::new();
+            map.insert(bad_section.0.to_string(), bad_section.1);
+            assert!(serde_json::from_str::<EntityStore>(&seeded_acl_with_sections(map)).is_err());
+        }
+
+        // Valid ChangeList ID containing the substring "MergeRequest::" must still be accepted
+        let mut literal_id = serde_json::Map::new();
+        literal_id.insert(
+            "changelists".to_string(),
+            json!({
+                r#"ChangeList::"MergeRequest::x""#: {
+                    "euid": r#"ChangeList::"MergeRequest::x""#,
+                    "repo": r#"Repository::"repo""#,
+                    "parents": []
+                }
+            }),
+        );
+        let literal_store: EntityStore =
+            serde_json::from_str(&seeded_acl_with_sections(literal_id))
+                .expect("ChangeList ID containing substring MergeRequest:: must succeed");
+        assert!(
+            literal_store
+                .inner
+                .read()
+                .unwrap()
+                .changelists
+                .contains_key(&r#"ChangeList::"MergeRequest::x""#.parse().unwrap())
+        );
+
+        // Collision when merge_requests contains both MergeRequest::"cl-1" and ChangeList::"cl-1"
+        let mut collision = serde_json::Map::new();
+        collision.insert(
+            "merge_requests".to_string(),
+            json!({
+                r#"MergeRequest::"cl-1""#: {
+                    "euid": r#"MergeRequest::"cl-1""#,
+                    "repo": r#"Repository::"repo""#,
+                    "parents": []
+                },
+                r#"ChangeList::"cl-1""#: {
+                    "euid": r#"ChangeList::"cl-1""#,
+                    "repo": r#"Repository::"repo""#,
+                    "parents": []
+                }
+            }),
+        );
+        assert!(
+            serde_json::from_str::<EntityStore>(&seeded_acl_with_sections(collision)).is_err(),
+            "rewriting colliding MergeRequest:: and ChangeList:: keys must fail"
+        );
+
+        // Semantic collision with whitespace-formatted non-legacy key and different entity contents
+        let mut spaced_collision = serde_json::Map::new();
+        spaced_collision.insert(
+            "merge_requests".to_string(),
+            json!({
+                r#"MergeRequest::"cl-1""#: {
+                    "euid": r#"MergeRequest::"cl-1""#,
+                    "repo": r#"Repository::"repo""#,
+                    "parents": []
+                },
+                r#"ChangeList :: "cl-1""#: {
+                    "euid": r#"ChangeList :: "cl-1""#,
+                    "repo": r#"Repository::"other""#,
+                    "parents": []
+                }
+            }),
+        );
+        assert!(
+            serde_json::from_str::<EntityStore>(&seeded_acl_with_sections(spaced_collision))
+                .is_err(),
+            "whitespace-formatted ChangeList key colliding with normalized MergeRequest key must fail"
+        );
+
+        // Semantic collision inside changelists-only section
+        let mut spaced_cl_only = serde_json::Map::new();
+        spaced_cl_only.insert(
+            "changelists".to_string(),
+            json!({
+                r#"ChangeList::"cl-1""#: {
+                    "euid": r#"ChangeList::"cl-1""#,
+                    "repo": r#"Repository::"repo""#,
+                    "parents": []
+                },
+                r#"ChangeList :: "cl-1""#: {
+                    "euid": r#"ChangeList :: "cl-1""#,
+                    "repo": r#"Repository::"other""#,
+                    "parents": []
+                }
+            }),
+        );
+        assert!(
+            serde_json::from_str::<EntityStore>(&seeded_acl_with_sections(spaced_cl_only)).is_err(),
+            "whitespace-formatted duplicate keys in changelists-only section must fail"
         );
     }
 }
