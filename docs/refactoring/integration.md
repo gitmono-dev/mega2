@@ -550,3 +550,7 @@ N>1 squash 对齐两例并增加 I3；其他缺省配置下的 trunk 用例仍�
 ### Legacy schema maintenance migrator (MTR-32)
 
 `jupiter::migration::traces_maintenance::TracesMaintenanceMigrator` is the only migrator that carries `drop_legacy_capture`; the normal startup migrator keeps the historic add migration. The maintenance ledger is `traces_maintenance_schema_migrations`, written only after the single-transaction DROP succeeds. `cargo test --test integration_traces -E "test(/^legacy_drop_guard_/)"` is the black-box gate.
+
+### GitHub sync operator status cursor projection (`OX-109` / `OX-53`)
+
+`GET /api/v1/github-sync/bindings/{id}/status` exposes the closed `GithubSyncCursorStatusDto { last_pushed, in_flight_new_oid, generation }` under `cursor` in both HTTP JSON and OpenAPI (`#/components/schemas/GithubSyncCursorStatusDto`), read from the same persisted `github_sync_cursor` snapshot used by write CAS with zero live SSH probes and zero cursor mutations (`status_ai_cursor_http_shape`, `status_ai_cursor_openapi_shape`).

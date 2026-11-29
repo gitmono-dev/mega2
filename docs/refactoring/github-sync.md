@@ -1447,7 +1447,7 @@ without a human.
 | `in_flight_new_oid`（即 `in_flight.new_oid`） | `string \| null` | 存在活跃在途 intent（含 `operator_abort` 保留的待 Q4 自完成 intent）时暴露该 40-hex OID；**无 in-flight intent 时必须为 `null`**。 |
 | `generation` | `integer` | 持久 `github_sync_cursor.generation`，与写命令 CAS（`OX-45`/`OX-136`/`OX-137`/`OX-102`）读取同一 cursor 快照，用于防陈旧写竞争。 |
 
-**裁决结论（GO）：** 现有 `github_sync_cursor` 模型（`OX-70`/`OX-153`）已持久化全部所需字段（`last_pushed`、`in_flight_new_oid`、`generation`、`updated_at`），无需新增 schema 迁移即可由 `OX-109`/`OX-53` 投影，放行 `OX-81`。`OX-109` 已在 `src/api/router/github_sync.rs` 落地封闭白名单 DTO `GithubSyncCursorStatusDto { last_pushed, in_flight_new_oid, generation }` 与纯投影函数 `project_binding_cursor_status`（并注册至 `ApiDoc` OpenAPI components，不序列化原始 `github_sync_cursor::Model`）。
+**裁决结论（GO）：** 现有 `github_sync_cursor` 模型（`OX-70`/`OX-153`）已持久化全部所需字段（`last_pushed`、`in_flight_new_oid`、`generation`、`updated_at`），无需新增 schema 迁移即可由 `OX-109`/`OX-53` 投影，放行 `OX-81`。`OX-109` 已在 `src/api/router/github_sync.rs` 落地封闭白名单 DTO `GithubSyncCursorStatusDto { last_pushed, in_flight_new_oid, generation }` 与纯投影函数 `project_binding_cursor_status`（并注册至 `ApiDoc` OpenAPI components，不序列化原始 `github_sync_cursor::Model`）；`OX-53` 已将该具名 schema 接入 `GET /api/v1/github-sync/bindings/{id}/status`（`GithubSyncStatusResponseDto.cursor`），复用既有 `OX-37` 鉴权与单次持久快照读取（零额外 SSH 拨号或游标写入）。
 
 ### 4. `parked` 后的显式恢复顺序裁决（`OX-81`，决策：**GO**）
 

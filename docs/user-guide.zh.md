@@ -377,7 +377,7 @@ mega2 --config maintenance.toml traces prepare-legacy-capture --action revoke-dm
 
 ### GitHub 出站同步 Operator API
 
-storage-only HTTP 服务在 `/api/v1/github-sync/bindings/{id}/status` 提供只读状态查询（`OX-15`、`OX-77`）。请求必须携带 `[[github_sync.operator_tokens]]` 中配置的 operator token（支持 `Authorization: Bearer <token>` 或 `Authorization: Basic <base64(user:token)>`），且范围同时覆盖目标 binding ID（或 `"*"`）与 `status` 动作；不接受 `git.push_tokens`、浏览器会话或 `push_auth = "none"`。响应返回 `binding_id`、`state`、`reason`、本地原生 `main` OID（`local_main_oid`）以及最近一次持久化远端 tip 观察（`last_observed_remote_tip`、`observed_at`，无观察时返回 `null`）。远端 tip 仅代表持久游标中的历史观察，不在 GET 内实时 SSH advertise，也不暗示实时新鲜度；已授权但未知的 binding ID 返回 `404`。
+storage-only HTTP 服务在 `/api/v1/github-sync/bindings/{id}/status` 提供只读状态查询（`OX-15`、`OX-77`、`OX-53`）。请求必须携带 `[[github_sync.operator_tokens]]` 中配置的 operator token（支持 `Authorization: Bearer <token>` 或 `Authorization: Basic <base64(user:token)>`），且范围同时覆盖目标 binding ID（或 `"*"`）与 `status` 动作；不接受 `git.push_tokens`、浏览器会话或 `push_auth = "none"`。响应返回 `binding_id`、`state`、`reason`、本地原生 `main` OID（`local_main_oid`）、最近一次持久化远端 tip 观察（`last_observed_remote_tip`、`observed_at`，无观察时返回 `null`）以及与写命令 CAS 读取同一游标快照的封闭 `cursor` 投影（`last_pushed`、`in_flight_new_oid`、`generation`）。远端 tip 仅代表持久游标中的历史观察，不在 GET 内实时 SSH advertise，也不暗示实时新鲜度；已授权但未知的 binding ID 返回 `404`。
 
 如需中断在途推送且不改写远端历史，可使用具 `abort` 权限的 operator token 调用 `POST /api/v1/github-sync/bindings/{id}/abort`（`OX-16`）。对非活动状态（`idle`/`parked`/`disabled`）返回幂等 `200` 且不写游标；对活跃 `in_flight` 先完成 fail-closed 具名审计，再经 generation CAS 将游标置为 `parked`（`operator_abort`）并保留 `in_flight` intent 以支持 Q4 自完成，同时取消本机阻塞发送（并发 generation 竞争返回 `409`，审计失败返回 `500`）。
 

@@ -82,7 +82,8 @@ impl GithubSyncStatusCoreDto {
 }
 
 /// Operator status HTTP response DTO extending [`GithubSyncStatusCoreDto`] with
-/// read-only tip observations (`OX-77` AC-1..AC-3).
+/// read-only tip observations (`OX-77`) and closed cursor recovery fields
+/// (`OX-109`, `OX-53`).
 ///
 /// `last_observed_remote_tip` and `observed_at` reflect ONLY the most recent
 /// persisted cursor observation — GET never runs live SSH `advertise` and does
@@ -101,6 +102,9 @@ pub struct GithubSyncStatusResponseDto {
     /// RFC 3339 timestamp of the last persisted remote tip observation, or
     /// `null` when never observed.
     pub observed_at: Option<String>,
+    /// Closed cursor recovery snapshot (`OX-109` / `OX-53`) read from the same
+    /// persisted cursor row as write-command CAS (zero extra SSH or DB writes).
+    pub cursor: GithubSyncCursorStatusDto,
 }
 
 impl GithubSyncStatusResponseDto {
@@ -108,6 +112,7 @@ impl GithubSyncStatusResponseDto {
         core: GithubSyncStatusCoreDto,
         local_main_oid: Option<String>,
         observation: Option<PersistedRemoteTipObservation>,
+        cursor: GithubSyncCursorStatusDto,
     ) -> Self {
         let (last_observed_remote_tip, observed_at) = match observation {
             Some(obs) => (Some(obs.remote_tip), Some(obs.observed_at)),
@@ -120,6 +125,7 @@ impl GithubSyncStatusResponseDto {
             local_main_oid,
             last_observed_remote_tip,
             observed_at,
+            cursor,
         }
     }
 }
@@ -402,11 +408,13 @@ pub async fn get_binding_status(
     let core =
         project_binding_status_core(&binding_id, config.github_sync.enabled, cursor.as_ref());
     let observation = GithubSyncCursorStorage::extract_last_observed_remote_tip(cursor.as_ref());
+    let cursor_dto = project_binding_cursor_status(cursor.as_ref());
 
     Ok(Json(GithubSyncStatusResponseDto::from_parts(
         core,
         local_main_oid,
         observation,
+        cursor_dto,
     )))
 }
 
@@ -4083,5 +4091,178 @@ mod tests {
         assert!(!json_text.contains("internal-config-identity-hash"));
         assert!(!json_text.contains("777"));
         assert!(!json_text.contains("/project/core"));
+    }
+
+    /// `OX-53` VER-1 (AC-1, AC-3):
+    /// - HTTP `GET /api/v1/github-sync/bindings/{id}/status` with `status` scope
+    ///   returns the `OX-109` `cursor` DTO (`last_pushed`, `in_flight_new_oid`,
+    ///   `generation`) without altering `OX-37` auth (401/403 preserved).
+    /// - Assembling the cursor fields triggers ZERO SSH requests (configured with
+    ///   unreachable `127.0.0.1:1` host) and ZERO cursor row mutations.
+    #[tokio::test]
+    async fn status_ai_cursor_http_shape() {
+        use axum::{body::Body, http::Request};
+        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+        use tower::ServiceExt;
+
+        use super::routers;
+        use crate::jupiter::storage::{
+            base_storage::StorageConnector, github_sync_cursor::GithubSyncCursorStorage,
+        };
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let sync_cfg = GithubSyncConfig {
+            enabled: true,
+            // Unreachable SSH endpoint proves GET status performs zero SSH calls.
+            ssh_host: "127.0.0.1:1".to_owned(),
+            bindings: vec![GithubSyncBinding {
+                id: "core".to_owned(),
+                path: "/project/core".to_owned(),
+                remote: "acme/core".to_owned(),
+            }],
+            operator_tokens: vec![
+                GithubSyncOperatorToken {
+                    name: "ai-ops-status".to_owned(),
+                    token: "ox53-secret-status".to_owned(),
+                    bindings: vec!["core".to_owned()],
+                    actions: vec!["status".to_owned()],
+                },
+                GithubSyncOperatorToken {
+                    name: "ai-ops-reset-only".to_owned(),
+                    token: "ox53-secret-reset-only".to_owned(),
+                    bindings: vec!["core".to_owned()],
+                    actions: vec!["cursor_reset".to_owned()],
+                },
+            ],
+            ..GithubSyncConfig::default()
+        };
+
+        let state = build_test_api_state(dir.path(), sync_cfg).await;
+        let app = utoipa_axum::router::OpenApiRouter::new()
+            .nest("/api/v1", routers())
+            .with_state(state.clone())
+            .split_for_parts()
+            .0;
+
+        // Auth unchanged: missing token -> 401; non-`status` scope -> 403.
+        let r401 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/github-sync/bindings/core/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r401.status(), StatusCode::UNAUTHORIZED);
+        let r403 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/github-sync/bindings/core/status")
+                    .header(AUTHORIZATION, "Bearer ox53-secret-reset-only")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r403.status(), StatusCode::FORBIDDEN);
+
+        // Seed parked cursor with `last_pushed`, `in_flight_new_oid`, and `generation = 9`.
+        let oid_last = "1".repeat(40);
+        let oid_inflight = "2".repeat(40);
+        {
+            let mono = state.storage.mono_storage();
+            mono.base
+                .get_connection()
+                .execute_raw(Statement::from_sql_and_values(
+                    DbBackend::Postgres,
+                    "INSERT INTO github_sync_cursor \
+                         (binding_id, path, remote, last_pushed, generation, state, park_reason, in_flight_new_oid, in_flight_remote_old, config_identity) \
+                     VALUES ('core', '/project/core', 'acme/core', $1, 9, 'parked', 'operator_abort', $2, $1, 'secret-cfg-id')",
+                    [oid_last.clone().into(), oid_inflight.clone().into()],
+                ))
+                .await
+                .unwrap();
+        }
+        let cursor_storage =
+            GithubSyncCursorStorage::new(state.storage.mono_storage().base.clone());
+        let cursor_before = cursor_storage.get_cursor("core").await.unwrap().unwrap();
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/github-sync/bindings/core/status")
+                    .header(AUTHORIZATION, "Bearer ox53-secret-status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(!text.contains("secret-cfg-id"));
+        assert!(!text.contains("ox53-secret-status"));
+
+        let body: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(body["binding_id"], "core");
+        assert_eq!(body["state"], "parked");
+        assert_eq!(body["reason"], "operator_abort");
+        assert_eq!(body["cursor"]["last_pushed"], oid_last);
+        assert_eq!(body["cursor"]["in_flight_new_oid"], oid_inflight);
+        assert_eq!(body["cursor"]["generation"], 9);
+
+        let mut cursor_keys: Vec<&str> = body["cursor"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        cursor_keys.sort_unstable();
+        assert_eq!(
+            cursor_keys,
+            vec!["generation", "in_flight_new_oid", "last_pushed"]
+        );
+
+        // AC-3: zero cursor mutation.
+        let cursor_after = cursor_storage.get_cursor("core").await.unwrap().unwrap();
+        assert_eq!(cursor_before, cursor_after);
+    }
+
+    /// `OX-53` VER-2 (AC-2):
+    /// OpenAPI `GithubSyncStatusResponseDto.properties.cursor` reuses the exact
+    /// named `OX-109` `GithubSyncCursorStatusDto` component schema.
+    #[test]
+    fn status_ai_cursor_openapi_shape() {
+        use utoipa::OpenApi;
+
+        let doc = utoipa_axum::router::OpenApiRouter::with_openapi(
+            crate::api::api_doc::ApiDoc::openapi(),
+        )
+        .nest("/api/v1", super::routers())
+        .split_for_parts()
+        .1;
+        let json = serde_json::to_value(&doc).expect("serialize openapi");
+        let status_schema = &json["components"]["schemas"]["GithubSyncStatusResponseDto"];
+        let cursor_prop = &status_schema["properties"]["cursor"];
+        assert_eq!(
+            cursor_prop["$ref"], "#/components/schemas/GithubSyncCursorStatusDto",
+            "status response OpenAPI must reuse named OX-109 GithubSyncCursorStatusDto schema: {status_schema}"
+        );
+        let cursor_schema = &json["components"]["schemas"]["GithubSyncCursorStatusDto"];
+        let props = cursor_schema["properties"]
+            .as_object()
+            .expect("GithubSyncCursorStatusDto properties");
+        let mut keys: Vec<&str> = props.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec!["generation", "in_flight_new_oid", "last_pushed"],
+            "named cursor status schema must remain closed: {cursor_schema}"
+        );
     }
 }
