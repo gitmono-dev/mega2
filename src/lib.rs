@@ -215,8 +215,9 @@ pub use common::errors::MegaError;
 pub mod github_sync {
     pub use crate::{
         api::router::github_sync::{
-            OperatorExpectedTipsRequest, ValidatedExpectedTipsPreflight,
-            preflight_operator_expected_tips, verify_preflight_generation_unchanged,
+            OperatorExpectedTipsRequest, RevalidatedOperatorTips, ValidatedExpectedTipsPreflight,
+            preflight_operator_expected_tips, revalidate_operator_expected_tips,
+            verify_preflight_generation_unchanged,
         },
         ceres::{
             github_sync::{

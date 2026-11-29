@@ -1112,7 +1112,10 @@ advertise equals `last_pushed` again or a legal `cursor_reset` /
 2. Binding is `parked`.
 3. Current advertise **equals** `local_oid` (Q3 already required
    this). Request repeats `expected_remote_tip` and
-   `expected_local_oid`; mismatch → **409**, no write.
+   `expected_local_oid`; mismatch → **409**, no write (`OX-45`
+   `preflight_operator_expected_tips` + `OX-78`
+   `revalidate_operator_expected_tips`, which always re-runs live SSH
+   `advertise` and re-reads local native `main` without reusing cached status).
 4. No receive-pack. Cursor CAS `last_pushed := local_oid`, unpark.
    The CAS primitive is GS-28.
 

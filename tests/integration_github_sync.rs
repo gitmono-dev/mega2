@@ -3801,3 +3801,181 @@ async fn operator_expected_tips_shape_and_generation() {
     drop_worker_db(&db_name).await;
     mega2_core::github_sync::clear_held();
 }
+
+/// `OX-78` VER-1 (AC-1..AC-4):
+/// - Every write revalidation performs a fresh SSH advertise (never reusing
+///   cached cursor `last_pushed`) and a fresh read of native local `main`.
+/// - Concurrent remote tip drift returns 409 `precondition_mismatch` without
+///   writing cursor.
+/// - Concurrent local native `main` drift returns 409 `precondition_mismatch`
+///   without writing cursor.
+/// - Fresh matching tips produce sealed `RevalidatedOperatorTips`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn operator_expected_tips_fresh_revalidation() {
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            GithubSyncCursorStorage, OperatorExpectedTipsRequest,
+            b3_it::{MEGA_BRANCH_NAME, StorageConnector},
+            preflight_operator_expected_tips, revalidate_operator_expected_tips,
+        },
+    };
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+
+    let oid_cached_stale = "1".repeat(40);
+    let oid_remote_v1 = "2".repeat(40);
+    let oid_remote_v2 = "3".repeat(40);
+    let oid_local_v1 = "4".repeat(40);
+    let oid_local_v2 = "5".repeat(40);
+
+    let current_tip = Arc::new(Mutex::new(oid_remote_v1.clone()));
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox78.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::new(Mutex::new(Vec::new())),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+    };
+    let (ssh_addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let binding = GithubSyncBinding {
+        id: "bind-ox78".to_owned(),
+        path: "/project/ox78".to_owned(),
+        remote: "acme/ox78".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: ssh_addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+    let mono = storage.mono_storage();
+    let conn = mono.base.get_connection();
+
+    // Seed parked cursor with stale cached `last_pushed = oid_cached_stale` (NOT live tip!).
+    conn.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "INSERT INTO github_sync_cursor \
+             (binding_id, path, remote, last_pushed, generation, state, park_reason) \
+         VALUES ('bind-ox78', '/project/ox78', 'acme/ox78', $1, 6, 'parked', 'remote_diverged')",
+        [oid_cached_stale.clone().into()],
+    ))
+    .await
+    .unwrap();
+
+    // Seed local native `main` at `oid_local_v1`.
+    conn.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "INSERT INTO mega_refs (id, path, ref_name, ref_commit_hash, ref_tree_hash, created_at, updated_at, is_cl) \
+         VALUES (7801, '/project/ox78', $1, $2, $3, now(), now(), false)",
+        [
+            MEGA_BRANCH_NAME.into(),
+            oid_local_v1.clone().into(),
+            "9".repeat(40).into(),
+        ],
+    ))
+    .await
+    .unwrap();
+
+    let cursor_before = cursor_storage
+        .get_cursor("bind-ox78")
+        .await
+        .unwrap()
+        .expect("cursor before");
+
+    // AC-1 & AC-3: presenting cached status `oid_cached_stale` fails closed with 409 because
+    // revalidation runs live SSH advertise (which returns `oid_remote_v1`).
+    let stale_cached_req = OperatorExpectedTipsRequest {
+        expected_remote_tip: oid_cached_stale.clone(),
+        expected_local_oid: oid_local_v1.clone(),
+        expected_generation: Some(6),
+    };
+    let pre = preflight_operator_expected_tips(&storage, "bind-ox78", &stale_cached_req)
+        .await
+        .expect("preflight ok");
+    let err = revalidate_operator_expected_tips(&storage, pre)
+        .await
+        .expect_err("cached remote tip must fail against live SSH advertise");
+    assert_eq!(err.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(err.to_dto().code, "precondition_mismatch");
+
+    // AC-1 & AC-3: remote tip concurrently moves `v1 -> v2` right after preflight -> 409!
+    let v1_req = OperatorExpectedTipsRequest {
+        expected_remote_tip: oid_remote_v1.clone(),
+        expected_local_oid: oid_local_v1.clone(),
+        expected_generation: Some(6),
+    };
+    let pre_v1 = preflight_operator_expected_tips(&storage, "bind-ox78", &v1_req)
+        .await
+        .expect("preflight v1");
+    *current_tip.lock().unwrap() = oid_remote_v2.clone();
+    let remote_drift_err = revalidate_operator_expected_tips(&storage, pre_v1)
+        .await
+        .expect_err("concurrent remote tip drift must fail 409");
+    assert_eq!(remote_drift_err.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(remote_drift_err.to_dto().code, "precondition_mismatch");
+
+    // AC-2 & AC-4: local native `main` concurrently moves `v1 -> v2` right after preflight -> 409!
+    let remote_v2_local_v1_req = OperatorExpectedTipsRequest {
+        expected_remote_tip: oid_remote_v2.clone(),
+        expected_local_oid: oid_local_v1.clone(),
+        expected_generation: Some(6),
+    };
+    let pre_local_drift =
+        preflight_operator_expected_tips(&storage, "bind-ox78", &remote_v2_local_v1_req)
+            .await
+            .expect("preflight");
+    conn.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "UPDATE mega_refs SET ref_commit_hash = $1 WHERE id = 7801",
+        [oid_local_v2.clone().into()],
+    ))
+    .await
+    .unwrap();
+    let local_drift_err = revalidate_operator_expected_tips(&storage, pre_local_drift)
+        .await
+        .expect_err("concurrent local main drift must fail 409");
+    assert_eq!(local_drift_err.status(), reqwest::StatusCode::CONFLICT);
+    assert_eq!(local_drift_err.to_dto().code, "precondition_mismatch");
+
+    // Cursor MUST remain completely unmodified after all 409 rejections!
+    let cursor_after_409s = cursor_storage
+        .get_cursor("bind-ox78")
+        .await
+        .unwrap()
+        .expect("cursor after 409s");
+    assert_eq!(cursor_before, cursor_after_409s);
+
+    // Fresh matching live remote (`v2`) + fresh local (`v2`) succeeds!
+    let fresh_req = OperatorExpectedTipsRequest {
+        expected_remote_tip: oid_remote_v2.clone(),
+        expected_local_oid: oid_local_v2.clone(),
+        expected_generation: Some(6),
+    };
+    let pre_ok = preflight_operator_expected_tips(&storage, "bind-ox78", &fresh_req)
+        .await
+        .expect("preflight ok");
+    let proof = revalidate_operator_expected_tips(&storage, pre_ok)
+        .await
+        .expect("fresh matching tips revalidate cleanly");
+    assert_eq!(proof.binding_id(), "bind-ox78");
+    assert_eq!(proof.remote_tip(), oid_remote_v2);
+    assert_eq!(proof.local_oid(), oid_local_v2);
+    assert_eq!(proof.observed_generation(), 6);
+    assert!(!proof.tips_equal());
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}

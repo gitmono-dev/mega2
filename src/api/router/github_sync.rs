@@ -16,6 +16,10 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use crate::{
     api::MonoApiServiceState,
     callisto::github_sync_cursor,
+    ceres::github_sync::{
+        send_pack::{self, ZERO_OID},
+        ssh,
+    },
     common::errors::{
         GithubSyncOperatorConflictKind, GithubSyncOperatorError, GithubSyncOperatorErrorDto,
     },
@@ -939,6 +943,116 @@ pub async fn verify_preflight_generation_unchanged(
         ),
         Err(_) => Err(GithubSyncOperatorError::Internal),
     }
+}
+
+/// Sealed, immutable proof that BOTH live remote SSH `refs/heads/main` and
+/// fresh local native `main` OID matched the operator's `expected_*` values and
+/// `generation` remained unchanged (`OX-78` AC-1..AC-4).
+///
+/// Consumed exclusively by `OX-137`/`OX-17` (`cursor-reset`) and `OX-79`/`OX-18`
+/// (`force`). Cannot be constructed outside [`revalidate_operator_expected_tips`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RevalidatedOperatorTips {
+    preflight: ValidatedExpectedTipsPreflight,
+    fresh_remote_tip: String,
+    fresh_local_main_oid: String,
+}
+
+impl RevalidatedOperatorTips {
+    pub fn binding_id(&self) -> &str {
+        self.preflight.binding_id()
+    }
+
+    pub fn path(&self) -> &str {
+        self.preflight.path()
+    }
+
+    pub fn remote(&self) -> &str {
+        self.preflight.remote()
+    }
+
+    pub fn observed_generation(&self) -> i64 {
+        self.preflight.observed_generation()
+    }
+
+    pub fn park_reason(&self) -> Option<&str> {
+        self.preflight.park_reason()
+    }
+
+    pub fn remote_tip(&self) -> &str {
+        &self.fresh_remote_tip
+    }
+
+    pub fn local_oid(&self) -> &str {
+        &self.fresh_local_main_oid
+    }
+
+    pub fn tips_equal(&self) -> bool {
+        self.fresh_remote_tip == self.fresh_local_main_oid
+    }
+}
+
+/// Live two-tip revalidation executed after `OX-45` preflight (`OX-78` AC-1..AC-4).
+///
+/// - AC-1: Always runs a fresh SSH `git-receive-pack` advertisement for the
+///   binding remote; NEVER reuses cached `status` observations.
+/// - AC-2: Always re-reads the binding's native local `main` ref from storage;
+///   NEVER reuses old request/cached local tips.
+/// - AC-3/AC-4: Any mismatch on remote or local tip fails closed with HTTP 409
+///   (`precondition_mismatch`) and performs ZERO cursor writes.
+pub async fn revalidate_operator_expected_tips(
+    storage: &Storage,
+    preflight: ValidatedExpectedTipsPreflight,
+) -> Result<RevalidatedOperatorTips, GithubSyncOperatorError> {
+    let config = storage.config();
+
+    // AC-1: live SSH advertise (never cached status observation).
+    let mut session = ssh::connect(&config.github_sync)
+        .await
+        .map_err(|_| GithubSyncOperatorError::Internal)?;
+    let adv = send_pack::advertise(&mut session, preflight.remote())
+        .await
+        .map_err(|_| GithubSyncOperatorError::Internal)?;
+    let fresh_remote_tip = if adv.main_tip.is_empty() {
+        ZERO_OID.to_owned()
+    } else {
+        adv.main_tip
+    };
+
+    // AC-3: remote tip mismatch -> 409, zero cursor write.
+    if fresh_remote_tip != preflight.expected_remote_tip() {
+        return Err(GithubSyncOperatorError::Conflict(
+            GithubSyncOperatorConflictKind::PreconditionMismatch,
+        ));
+    }
+
+    // AC-2: fresh read of native local `main` OID (never stale request value).
+    let mono = storage.mono_storage();
+    let fresh_local_main_oid = mono
+        .get_main_ref(preflight.path())
+        .await
+        .map_err(|_| GithubSyncOperatorError::Internal)?
+        .map(|r| r.ref_commit_hash)
+        .ok_or(GithubSyncOperatorError::Conflict(
+            GithubSyncOperatorConflictKind::PreconditionMismatch,
+        ))?;
+
+    // AC-4: local tip mismatch -> 409, zero cursor write.
+    if fresh_local_main_oid != preflight.expected_local_oid() {
+        return Err(GithubSyncOperatorError::Conflict(
+            GithubSyncOperatorConflictKind::PreconditionMismatch,
+        ));
+    }
+
+    // Re-check generation after SSH + DB reads before handing out sealed proof.
+    let cursor_storage = GithubSyncCursorStorage::new(mono.base.clone());
+    verify_preflight_generation_unchanged(&cursor_storage, &preflight).await?;
+
+    Ok(RevalidatedOperatorTips {
+        preflight,
+        fresh_remote_tip,
+        fresh_local_main_oid,
+    })
 }
 
 /// Mount `[github_sync]` operator HTTP routes under `/api/v1` (`OX-15`, `OX-16`).
