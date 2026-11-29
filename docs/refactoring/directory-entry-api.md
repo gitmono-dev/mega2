@@ -153,7 +153,7 @@
 - 校验顺序：源目标相同 → 移进自己的子树（**仅** `is_directory=true`：目标父 = 源目录或其后代；文件源不做子树检查）→ 目标父落在 ImportRepo 下（router 只按 `from_path` 分派，monorepo handler 自查 `git_repo` 后以 **409** 拒绝）→ 源父不存在 / 源不存在 / 源 mode 不符 → 目标父不存在 → 目标名已存在（**任何 mode** 的同名项都算已存在）。全部检查在任何写入之前完成。省略字段只移目录；`is_directory=false` 移 `Blob` / `BlobExecutable` 并保留同一 oid。
 - 改写 = 源父 tree 去掉该项、目标父 tree 插入**同一 oid 与同一 mode**（改名只改 `TreeItem.name`），两条父链自底向上重算到根，一次 commit；目标父的项按 Git 顺序排序；源父被移空时补写带时间戳的 `.gitkeep`（同 delete-entry）。
 - 落地路径 = 两个父目录的最深公共目录：trunk 上经 `land_api_tip_push` 前进**覆盖该路径的最深非根 path tip**（`resolve_trunk_land_path`，AW-03：落地 `/project/a`（本身无 tip）时前进的是 `/project` 的 tip），因此**跨顶层目录**的移动（公共目录为 `/`）在 trunk 上返回 **400** `MONO_PATH_NOT_ALLOWED`（产品写从不在 `/` 落地，[`plan-20260923.md`](../plan/plan-20260923.md) ADR-FU-06；此前为 B0 文本 `no non-root path tip …`）；Review 形态在该公共目录（或 `/`）的 CL 上进行，与 create/delete 相同的政策分流。
-- 鉴权：`from_path` 与 `to_path` 各调一次 `trunk_write_requester`，任一失败（401/403）即拒绝，此时尚未读任何 tree。
+- 鉴权：`from_path` 与 `to_path` 各调一次 `write_requester`，任一失败（401/403）即拒绝，此时尚未读任何 tree。
 
 ### `POST /api/v1/path/provision` — `implemented`（plan-20260923 FU-07）
 
@@ -367,7 +367,7 @@ Git 客户端 push Tag 仍然**禁止**（见[使用指南](../user-guide.zh.md)
 
 目录变更写复用既有 `authorize_trunk_api_write`（`src/api/api_write_auth.rs`），与 LFS / create-entry 同一威胁模型；ImportRepo 清理端点例外，用更严格的 `authorize_import_repo_removal`（见「ImportRepo 叶子清理」）。
 
-> **整节的形态前提：** 四个产品写（`create-entry` / `delete-entry` / `move-entry` / `edit/save`）统一经 `write_requester`（`preview_router.rs:528-545`，BRH-06）按形态鉴权：`push_policy=trunk`（含 storage-only）走 `authorize_trunk_api_write`；`push_policy=review` 要求经 `MaybeWriteActor` 解析的认证身份（cookie 会话或 Mono PAT），匿名返回 `401`（`libra` 指向 review 须使用 PAT），通过后继续走既有 CL 分支。兼容包装 `trunk_write_requester`（`preview_router.rs:550-560`）暂为 `tag_router` 保留（review 下返回 `Ok(None)`），待 BRH-14 统一迁至 `write_requester` 后删除。
+> **整节的形态前提：** 四个产品写（`create-entry` / `delete-entry` / `move-entry` / `edit/save`）与两个 tag 写（`POST /tags` / `DELETE /tags/{name}`）统一经 `write_requester`（`preview_router.rs:528-545`，BRH-06 / BRH-14）按形态鉴权：`push_policy=trunk`（含 storage-only）走 `authorize_trunk_api_write`；`push_policy=review` 要求经 `MaybeWriteActor` 解析的认证身份（cookie 会话或 Mono PAT），匿名返回 `401`（`libra` 指向 review 须使用 PAT），通过后目录变更走既有 CL 分支、tag 写继续写入 `refs/tags`。
 
 ### 不需要 Authorization
 
@@ -377,14 +377,14 @@ Git 客户端 push Tag 仍然**禁止**（见[使用指南](../user-guide.zh.md)
 
 | 路由 | 状态 |
 |---|---|
-| `POST /create-entry` | `implemented`——今日确实鉴权（`preview_router.rs:114-117` 取 `HeaderMap` 并调 `trunk_write_requester`） |
-| `POST /delete-entry` | `implemented`（LB-02）——`delete_entry`（`preview_router.rs:138`）取 `HeaderMap` 并调 `trunk_write_requester(path = 父目录)`，鉴权先于任何存储访问 |
-| `POST /move-entry` | `implemented`（LB-03）——`move_entry`（`preview_router.rs:166`）对 `from_path` 与 `to_path` 各调一次 `trunk_write_requester`，任一失败即拒绝，先于任何存储访问 |
+| `POST /create-entry` | `implemented`（BRH-06）——`create_entry` 取 `HeaderMap` + `MaybeWriteActor` 并调 `write_requester` |
+| `POST /delete-entry` | `implemented`（LB-02 / BRH-06）——`delete_entry` 取 `HeaderMap` + `MaybeWriteActor` 并调 `write_requester(path = 父目录)`，鉴权先于任何存储访问 |
+| `POST /move-entry` | `implemented`（LB-03 / BRH-06）——`move_entry` 取 `HeaderMap` + `MaybeWriteActor`，对 `from_path` 与 `to_path` 各调一次 `write_requester`，任一失败即拒绝，先于任何存储访问 |
 | `POST /path/provision` | `implemented`（plan-20260923 FU-07）——先以目标路径调用 `authorize_trunk_api_write`（先于任何树读取），再每轮以**最高新建组件**重新鉴权，见该小节 |
 | `POST /import-repo/remove` | `implemented`（plan-20260923 FU-20）——严格路径校验之后、任何查询之前以 `authorize_import_repo_removal` 鉴权；只接受覆盖目标路径的 token；`push_auth=none` 或未配置一律 403；401 / 403 为固定体 |
-| `POST /tags` / `DELETE /tags/{name}` | `implemented`（LB-04 / FT-06）——`create_tag` 以 `path_context.unwrap_or("/")`、`delete_tag` 以选择器 `path`（省略或空 = `/`）各调一次 `trunk_write_requester`，先于任何存储访问 |
+| `POST /tags` / `DELETE /tags/{name}` | `implemented`（LB-04 / FT-06 / BRH-14）——`create_tag` 以 `path_context.unwrap_or("/")`、`delete_tag` 以选择器 `path`（省略或空 = `/`）取 `HeaderMap` + `MaybeWriteActor` 并各调一次 `write_requester`，先于任何存储访问 |
 
-> **落地状态（LB-04，安全相关）：** `create_tag`（`tag_router.rs:162`）与 `delete_tag`（`:321`）都接收 `HeaderMap`，并在任何存储访问之前调用 `trunk_write_requester`；这关闭了计划里的 `GAP-LB-04`（裸挂会让 `token` 部署匿名写 `refs/tags`）。Review 形态该函数返回 `Ok(None)`，tag 写沿用 Review 既有面（cedar_guard 只覆盖 `/cl`，不覆盖 `/tags`）——本卡不为 Review 新增 401（IT `tag_review_form_no_trunk_gate`）。
+> **落地状态（LB-04 / BRH-14，安全相关）：** `create_tag` 与 `delete_tag` 都接收 `HeaderMap` 与 `MaybeWriteActor`，并在任何存储访问之前调用 `write_requester`：trunk / storage-only 走 `git.push_auth`（关闭 `GAP-LB-04`），review 形态要求经认证身份（cookie 会话或 Mono PAT），匿名返回 `401`（IT `review_tag_rejects_anonymous` / `tag_review_form_no_trunk_gate`）。
 
 trunk / storage-only 上的 `push_auth` 行为（IT `tag_create_unauth_401` / `tag_delete_unauth_401` / `tag_auth_none_write_ok`）：
 

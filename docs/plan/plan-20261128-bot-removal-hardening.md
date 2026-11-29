@@ -1464,7 +1464,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 本卡做三件事：
 - `create_tag`、`delete_tag` 增加 `MaybeWriteActor`，改为调用 `write_requester`。
@@ -1484,19 +1484,19 @@ PY
 
 **Acceptance criteria:**
 
-- [ ] review 匿名 create tag 返回 401（new）。
-- [ ] review 匿名 delete tag 返回 401（new）。
-- [ ] 拒绝后 `refs/tags` 不变（new）。
-- [ ] 拒绝后 `git_tag` 行不变（new）。
-- [ ] 既有 review tag 正向序列（`tag_review_form_no_trunk_gate`）带会话运行通过。
-- [ ] trunk 的 tag 用例集通过。
+- [x] review 匿名 create tag 返回 401（new，`review_tag_rejects_anonymous` 通过）。
+- [x] review 匿名 delete tag 返回 401（new，`review_tag_rejects_anonymous` 通过）。
+- [x] 拒绝后 `refs/tags` 不变（new，`review_tag_rejection_keeps_refs` 通过）。
+- [x] 拒绝后 `git_tag` 行不变（new，`review_tag_rejection_keeps_rows` 同时验证 `git_tag` 与 `mega_tag` 行数不变）。
+- [x] 既有 review tag 正向序列（`tag_review_form_no_trunk_gate`）带会话运行通过。
+- [x] trunk 的 tag 用例集通过（`tag_create_unauth_401`、`tag_delete_unauth_401`、`tag_auth_none_write_ok`、`tag_write_path_scoped_token_403`、`tag_root_token_lifecycle`、`tag_path_isolation_same_name`、`tag_list_requires_query_keys` 全部通过）。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::tag_router::'`
-- [ ] `source .env.test && cargo test -p mega2 --test integration_api_write_trunk -- --test-threads=1`（含 `(new)` 用例：`review_tag_rejects_anonymous`、`review_tag_rejection_keeps_refs`、`review_tag_rejection_keeps_rows`）
-- [ ] 零命中守卫：pattern `trunk_write_requester`，paths `src`（测试名与文档注释已同卡改名）。
-- [ ] storage-only 取证后与基线 diff 为空。
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::tag_router::'`（3 passed / 0 failed；另同步回归 `api::router::preview_router::` 8 passed / 0 failed）
+- [x] `source .env.test && cargo test -p mega2 --test integration_api_write_trunk -- --test-threads=1`（84 passed / 0 failed，含全部 3 个 `(new)` 用例：`review_tag_rejects_anonymous`、`review_tag_rejection_keeps_refs`、`review_tag_rejection_keeps_rows`）
+- [x] 零命中守卫：pattern `trunk_write_requester`，paths `src` 与 `docs/refactoring/directory-entry-api.md`（测试名与文档注释已同卡改名，`OK: zero hits`）。
+- [x] storage-only 取证后与基线 diff 为空（37 路由，SHA-256 `f8c9e0b872b711d6513699360cf390171283c366e95d75a5beb691267d7d1d60`）。
 
 **Dependencies:** BRH-06
 
@@ -3073,7 +3073,8 @@ R3（Claude）：
 - **BRH-22（2026-11-29T10:01Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `6f44f77e022d6aea4dd16156c24a199dddc9fc18`，PGP + DCO）；在 `src/api/oauth/mod.rs` 增量新增 `MaybeWriteActor(Option<LoginUser>)`（`Rejection = Infallible`）与 `FromRef<MonoApiServiceState> for PushPolicy`：`push_policy=trunk` 时立即短路返回 `None`（0 次 website/PAT 后端调用），其余复用 `resolve_write_actor`；未触碰 `website_session_store.rs`、`model.rs` 或 handler；`fmt`/`clippy` 0 警告，`api::oauth::` 30/30（含全部 7 个 `(new)` 具名用例，验证 `trunk` 两种 `push_auth` 下零后端调用与同请求 `WriteActor`+`MaybeWriteActor` 单次会话查询）；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1）。
 - **BRH-05（2026-11-29T10:21Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `7ec25261a77187d863b2e35a5e9e500ee503dd09`，PGP + DCO）；在 `src/api/router/webhook_router.rs` 全部 3 个 handler（`create_webhook` / `list_webhooks` / `delete_webhook`）接入 `WriteActor` + `ensure_admin`（鉴权先于任何存储访问）并补充 `#[utoipa::path]` 401/403 声明，同步更新 `docs/manual/authz.md` 与 `docs/manual/authz.en.md`；`fmt`/`clippy` 0 警告，`api::router::webhook_router::` 4/4；运行时取证：review 匿名 `POST /api/v1/webhooks` 返回 `401`、纯内存 OpenAPI 三操作均声明 401/403（`true`）、storage-only 37 路由与基线 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
 - **BRH-19（2026-11-29T10:26Z）：** `in-progress`/`locally-accepted`（`no-release` / `plan release child of REL-BRH-G12`，本地提交 `2fb7c54b793db50c751a83e72e1dd8668e46deb0`，PGP + DCO，纯文档复盘点检查）；已按 ER-02 刷新 `webhook_router.rs:122-136` / `webhook_storage.rs:104-121` / `mega_webhook.rs:7-19` 锚点，按用户 `2026-11-29T02:32Z` 对 `DEP-BRH-01` 的豁免授权登记 6 项运维 AC 与 2 项 VER 为 `[WAIVED]`，核验 `libra status` 仅含本计划与 `plan-status.md`（保留 4 个他人未提交模板文件）；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2），放行 `BRH-06`。
-- **BRH-06（2026-11-29T10:48Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`）；在 `src/api/router/preview_router.rs` 新增 `write_requester`（`:528-545`），将 `create_entry` / `delete_entry` / `move_entry`（保留两次路径校验） / `save_edit` 接入 `MaybeWriteActor` 并在 review 下匿名返回 401，同时保留 `trunk_write_requester`（`:550-560`）兼容包装供 `tag_router` 沿用至 BRH-14；在 `tests/integration_api_write_trunk.rs` 复用 website 会话桩升级 2 个既有 review 用例并新增 3 个匿名 401 集成用例（`tag_review_form_no_trunk_gate` 与全部 trunk 用例零改动），同步更新 `authz.md`/`authz.en.md`/`directory-entry-api.md:370`；`fmt`/`clippy` 0 警告，`preview_router::` 8/8，`integration_api_write_trunk` 81/81；运行时取证：review 匿名 `POST /api/v1/create-entry` 返回 `401`，storage-only 37 路由 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1），作精确 PGP + DCO 本地提交。
+- **BRH-06（2026-11-29T10:48Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `20ebd98604e947aa43ac2cec99eb162c5ee6a0bb`，PGP + DCO）；在 `src/api/router/preview_router.rs` 新增 `write_requester`（`:528-545`），将 `create_entry` / `delete_entry` / `move_entry`（保留两次路径校验） / `save_edit` 接入 `MaybeWriteActor` 并在 review 下匿名返回 401，同时保留 `trunk_write_requester`（`:550-560`）兼容包装供 `tag_router` 沿用至 BRH-14；在 `tests/integration_api_write_trunk.rs` 复用 website 会话桩升级 2 个既有 review 用例并新增 3 个匿名 401 集成用例（`tag_review_form_no_trunk_gate` 与全部 trunk 用例零改动），同步更新 `authz.md`/`authz.en.md`/`directory-entry-api.md:370`；`fmt`/`clippy` 0 警告，`preview_router::` 8/8，`integration_api_write_trunk` 81/81；运行时取证：review 匿名 `POST /api/v1/create-entry` 返回 `401`，storage-only 37 路由 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1）。
+- **BRH-14（2026-11-29T12:31Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`）；在 `src/api/router/tag_router.rs` 的 `create_tag` 与 `delete_tag` 接入 `MaybeWriteActor` + `write_requester`，删除 `src/api/router/preview_router.rs` 中的 `trunk_write_requester` 兼容包装并机械重命名两处直调单测（`delete_entry_calls_write_requester`、`tag_writes_call_write_requester`，断言不变）；在 `tests/integration_api_write_trunk.rs` 为 `tag_review_form_no_trunk_gate` 挂载会话桩并新增 3 个匿名 401 集成用例（`review_tag_rejects_anonymous`、`review_tag_rejection_keeps_refs`、`review_tag_rejection_keeps_rows`），同步更新 `authz.md`/`authz.en.md` 并清零 `directory-entry-api.md` 中的 `trunk_write_requester` 引用；`fmt`/`clippy` 0 警告，`tag_router::` 3/3、`preview_router::` 8/8、`integration_api_write_trunk` 84/84、零命中守卫 `OK: zero hits`、storage-only 37 路由 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1），作精确 PGP + DCO 本地提交。
 
 ### 基线
 

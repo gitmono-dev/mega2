@@ -2657,7 +2657,12 @@ fn tag_auth_none_write_ok() {
 /// and delete without a header keep answering 200.
 #[test]
 fn tag_review_form_no_trunk_gate() {
-    let case = EntryCase::boot(ApiWriteEnv::with_review_config());
+    let stub_port = spawn_website_session_stub("lb04-reviewer");
+    let case = EntryCase::boot(ApiWriteEnv::with_review_config().with_env(
+        "MEGA_OAUTH__WEBSITE_API_BASE_URL",
+        &format!("http://127.0.0.1:{stub_port}"),
+    ))
+    .with_session_cookie(REVIEW_SESSION_COOKIE);
     let (status, json) = case.post("tags", None, tag_body("lb04-review", None, None));
     assert_eq!(status, 200, "Review create-tag must not 401: {json}");
     assert!(tag_ref_exists(case.db_url(), "lb04-review"));
@@ -4861,6 +4866,161 @@ fn review_write_rejection_keeps_ref() {
     assert_eq!(
         tip_after, tip_before,
         "anonymous review product write rejections must leave default branch ref unchanged"
+    );
+    case.finish();
+}
+
+// ---------------------------------------------------------------------------
+// plan-20261128 BRH-14: review tag writes require an authenticated actor.
+// ---------------------------------------------------------------------------
+
+fn tag_refs_snapshot(db_url: &str) -> Vec<(String, String)> {
+    with_runtime(async {
+        let db = Database::connect(db_url)
+            .await
+            .unwrap_or_else(|err| panic!("connect for tag refs: {err}"));
+        let rows = db
+            .query_all_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT ref_name, ref_commit_hash FROM mega_refs \
+                 WHERE ref_name LIKE 'refs/tags/%' \
+                 ORDER BY ref_name ASC"
+                    .to_string(),
+            ))
+            .await
+            .expect("query tag refs");
+        rows.into_iter()
+            .map(|row| {
+                (
+                    row.try_get::<String>("", "ref_name").expect("ref_name"),
+                    row.try_get::<String>("", "ref_commit_hash")
+                        .expect("ref_commit_hash"),
+                )
+            })
+            .collect()
+    })
+}
+
+fn tag_table_counts(db_url: &str) -> (i64, i64) {
+    with_runtime(async {
+        let db = Database::connect(db_url)
+            .await
+            .unwrap_or_else(|err| panic!("connect for tag rows: {err}"));
+        let git_tag = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT COUNT(*)::bigint AS n FROM git_tag".to_string(),
+            ))
+            .await
+            .expect("count git_tag")
+            .expect("git_tag row")
+            .try_get::<i64>("", "n")
+            .expect("git_tag n");
+        let mega_tag = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT COUNT(*)::bigint AS n FROM mega_tag".to_string(),
+            ))
+            .await
+            .expect("count mega_tag")
+            .expect("mega_tag row")
+            .try_get::<i64>("", "n")
+            .expect("mega_tag n");
+        (git_tag, mega_tag)
+    })
+}
+
+fn seed_review_tag(case: &EntryCase, name: &str, message: Option<&str>) {
+    let response = case
+        .client
+        .post(format!("{}/tags", case.api))
+        .header("Cookie", REVIEW_SESSION_COOKIE)
+        .json(&tag_body(name, None, message))
+        .send()
+        .expect("authenticated seed POST /tags");
+    let status = response.status().as_u16();
+    let text = response.text().expect("seed body");
+    assert_eq!(
+        status, 200,
+        "authenticated seed tag {name} must 200: {text}"
+    );
+}
+
+#[test]
+fn review_tag_rejects_anonymous() {
+    let stub_port = spawn_website_session_stub("brh14-seeder");
+    let case = EntryCase::boot(ApiWriteEnv::with_review_config().with_env(
+        "MEGA_OAUTH__WEBSITE_API_BASE_URL",
+        &format!("http://127.0.0.1:{stub_port}"),
+    ));
+    seed_review_tag(&case, "brh14-seeded", Some("seeded tag"));
+
+    let (create_status, create_body) = case.post(
+        "tags",
+        None,
+        tag_body("brh14-anon-create", None, Some("anon")),
+    );
+    assert_eq!(
+        create_status, 401,
+        "review anonymous POST /tags must return 401: {create_body}"
+    );
+
+    let (delete_status, delete_body) = case.delete("tags/brh14-seeded", None);
+    assert_eq!(
+        delete_status, 401,
+        "review anonymous DELETE /tags/{{name}} must return 401: {delete_body}"
+    );
+    case.finish();
+}
+
+#[test]
+fn review_tag_rejection_keeps_refs() {
+    let stub_port = spawn_website_session_stub("brh14-seeder");
+    let case = EntryCase::boot(ApiWriteEnv::with_review_config().with_env(
+        "MEGA_OAUTH__WEBSITE_API_BASE_URL",
+        &format!("http://127.0.0.1:{stub_port}"),
+    ));
+    seed_review_tag(&case, "brh14-ref-seed", None);
+    let before = tag_refs_snapshot(case.db_url());
+    assert_eq!(before.len(), 1, "seeded tag ref must exist: {before:?}");
+
+    let (create_status, create_body) =
+        case.post("tags", None, tag_body("brh14-ref-anon", None, None));
+    assert_eq!(create_status, 401, "expected 401: {create_body}");
+    let (delete_status, delete_body) = case.delete("tags/brh14-ref-seed", None);
+    assert_eq!(delete_status, 401, "expected 401: {delete_body}");
+
+    let after = tag_refs_snapshot(case.db_url());
+    assert_eq!(
+        after, before,
+        "anonymous review tag write rejections must leave refs/tags unchanged"
+    );
+    case.finish();
+}
+
+#[test]
+fn review_tag_rejection_keeps_rows() {
+    let stub_port = spawn_website_session_stub("brh14-seeder");
+    let case = EntryCase::boot(ApiWriteEnv::with_review_config().with_env(
+        "MEGA_OAUTH__WEBSITE_API_BASE_URL",
+        &format!("http://127.0.0.1:{stub_port}"),
+    ));
+    seed_review_tag(&case, "brh14-row-seed", Some("annotated seed"));
+    let before = tag_table_counts(case.db_url());
+
+    let (create_status, create_body) = case.post(
+        "tags",
+        None,
+        tag_body("brh14-row-anon", None, Some("annotated anon")),
+    );
+    assert_eq!(create_status, 401, "expected 401: {create_body}");
+    let (delete_status, delete_body) = case.delete("tags/brh14-row-seed", None);
+    assert_eq!(delete_status, 401, "expected 401: {delete_body}");
+
+    let after = tag_table_counts(case.db_url());
+    assert_eq!(
+        after, before,
+        "anonymous review tag write rejections must leave git_tag and mega_tag rows unchanged"
     );
     case.finish();
 }

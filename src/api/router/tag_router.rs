@@ -10,7 +10,8 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{
     api::{
-        MonoApiServiceState, api_doc::TAG_MANAGE, router::preview_router::trunk_write_requester,
+        MonoApiServiceState, api_doc::TAG_MANAGE, oauth::MaybeWriteActor,
+        router::preview_router::write_requester,
     },
     ceres::model::tag::{
         CreateTagRequest, DeleteTagResponse, TagListQuery, TagListResponse, TagPathQuery,
@@ -145,11 +146,11 @@ fn validate_tag_name(name: &str) -> Result<(), ApiError> {
 
 /// Create Tag
 ///
-/// plan-20260917 LB-04 (ADR-LB-05 item 5): on trunk / storage-only the write
-/// is gated by `git.push_auth` through [`trunk_write_requester`], with
-/// `path_context` (default `/`) as the authorization path, before the name is
-/// validated or storage is touched. The handler answers **200** (the utoipa
-/// annotation used to claim 201).
+/// plan-20260917 LB-04 (ADR-LB-05 item 5) & BRH-14: authorizes through
+/// [`write_requester`] before the name is validated or storage is touched
+/// (`git.push_auth` with `path_context` default `/` on trunk / storage-only;
+/// authenticated `MaybeWriteActor` required on review). The handler answers
+/// **200** (the utoipa annotation used to claim 201).
 #[utoipa::path(
     post,
     path = "/tags",
@@ -165,9 +166,15 @@ fn validate_tag_name(name: &str) -> Result<(), ApiError> {
 async fn create_tag(
     State(state): State<MonoApiServiceState>,
     headers: HeaderMap,
+    MaybeWriteActor(actor): MaybeWriteActor,
     Json(req): Json<CreateTagRequest>,
 ) -> Result<Json<CommonResult<TagResponse>>, ApiError> {
-    trunk_write_requester(&state, &headers, req.path_context.as_deref().unwrap_or("/"))?;
+    write_requester(
+        &state,
+        &headers,
+        actor.as_ref(),
+        req.path_context.as_deref().unwrap_or("/"),
+    )?;
     // We ignore query path_context for tag creation; use request target commit directly.
     validate_tag_name(&req.name)?;
     // Resolve target commit: if caller provided a target, use it; otherwise resolve using optional path_context.
@@ -332,11 +339,12 @@ async fn get_tag(
 async fn delete_tag(
     State(state): State<MonoApiServiceState>,
     headers: HeaderMap,
+    MaybeWriteActor(actor): MaybeWriteActor,
     Path(name): Path<String>,
     Query(query): Query<TagPathQuery>,
 ) -> Result<Json<CommonResult<DeleteTagResponse>>, ApiError> {
     let repo_path = normalize_tag_selector_path(query.path.as_deref()).to_string();
-    trunk_write_requester(&state, &headers, &repo_path)?;
+    write_requester(&state, &headers, actor.as_ref(), &repo_path)?;
     let api = state
         .api_handler(std::path::Path::new(&repo_path))
         .await
@@ -397,14 +405,14 @@ fn tag_create_openapi_status_is_200() {
     assert!(codes.iter().all(|c| c.as_str() != "201"), "{codes:?}");
 }
 
-/// LB-04 AC-3: both tag writes authorize through `trunk_write_requester`
+/// LB-04 AC-3: both tag writes authorize through `write_requester`
 /// before any storage access — a missing credential is 401; a token scoped
 /// to `/project` is 403 for delete (authorization path `/`) and for a create
 /// whose `path_context` is omitted or `/`, while `path_context = "/project"`
 /// passes the gate.
 #[cfg(test)]
 #[tokio::test]
-async fn tag_writes_call_trunk_write_requester() {
+async fn tag_writes_call_write_requester() {
     use std::sync::Arc;
 
     use axum::{
@@ -455,13 +463,21 @@ async fn tag_writes_call_trunk_write_requester() {
         storage,
     };
 
-    let Err(err) = create_tag(State(state.clone()), HeaderMap::new(), body(None)).await else {
+    let Err(err) = create_tag(
+        State(state.clone()),
+        HeaderMap::new(),
+        MaybeWriteActor(None),
+        body(None),
+    )
+    .await
+    else {
         panic!("create without credential must be rejected");
     };
     assert_eq!(err.into_response().status(), StatusCode::UNAUTHORIZED);
     let Err(err) = delete_tag(
         State(state.clone()),
         HeaderMap::new(),
+        MaybeWriteActor(None),
         Path("lb04-v1".to_owned()),
         Query(TagPathQuery::default()),
     )
@@ -474,7 +490,13 @@ async fn tag_writes_call_trunk_write_requester() {
     let mut headers = HeaderMap::new();
     headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer secret-ok"));
     for path_context in [None, Some("/")] {
-        let Err(err) = create_tag(State(state.clone()), headers.clone(), body(path_context)).await
+        let Err(err) = create_tag(
+            State(state.clone()),
+            headers.clone(),
+            MaybeWriteActor(None),
+            body(path_context),
+        )
+        .await
         else {
             panic!(
                 "create with a /project-scoped token and path_context {path_context:?} must be 403"
@@ -486,6 +508,7 @@ async fn tag_writes_call_trunk_write_requester() {
     let Err(err) = delete_tag(
         State(state.clone()),
         headers.clone(),
+        MaybeWriteActor(None),
         Path("lb04-v1".to_owned()),
         Query(TagPathQuery::default()),
     )
@@ -497,7 +520,14 @@ async fn tag_writes_call_trunk_write_requester() {
 
     // `path_context = "/project"` is covered: the gate passes and the handler
     // proceeds to storage (no `/project` tip in this bare store, hence not 401/403).
-    match create_tag(State(state), headers, body(Some("/project"))).await {
+    match create_tag(
+        State(state),
+        headers,
+        MaybeWriteActor(None),
+        body(Some("/project")),
+    )
+    .await
+    {
         Ok(_) => {}
         Err(err) => {
             let status = err.into_response().status();

@@ -519,7 +519,7 @@ async fn save_edit(
     Ok(Json(CommonResult::success(Some(res))))
 }
 
-/// Profile-aware product-write authorization gate (BRH-06):
+/// Profile-aware product-write and tag-write authorization gate (BRH-06 / BRH-14):
 /// - `push_policy=trunk`: authorizes via `git.push_auth` (`authorize_trunk_api_write`)
 ///   and returns the trunk requester name.
 /// - `push_policy=review`: requires an authenticated `actor` (browser session
@@ -542,21 +542,6 @@ pub(crate) fn write_requester(
         )
     })?;
     Ok(Some(user.username.clone()))
-}
-
-/// Trunk / storage-only compatibility wrapper kept until BRH-14 migrates
-/// `tag_router` onto [`write_requester`]: on `push_policy=trunk` it authorizes
-/// through `git.push_auth`; on Review it returns `Ok(None)`.
-pub(crate) fn trunk_write_requester(
-    state: &MonoApiServiceState,
-    headers: &HeaderMap,
-    path: &str,
-) -> Result<Option<String>, ApiError> {
-    let config = state.storage.config();
-    if config.monorepo.push_policy != PushPolicy::Trunk {
-        return Ok(None);
-    }
-    authorize_trunk_api_write(&config.git, headers, path).map(Some)
 }
 
 #[cfg(test)]
@@ -670,12 +655,12 @@ fn delete_entry_registered_on_write_routers() {
     );
 }
 
-/// LB-02 AC-3d: the handler authorizes through `trunk_write_requester`
+/// LB-02 AC-3d: the handler authorizes through `write_requester`
 /// before it touches storage — a missing credential is 401 and a credential
 /// that does not cover the parent path is 403.
 #[cfg(test)]
 #[tokio::test]
-async fn delete_entry_calls_trunk_write_requester() {
+async fn delete_entry_calls_write_requester() {
     use std::sync::Arc;
 
     use axum::{

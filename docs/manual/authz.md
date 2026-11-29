@@ -52,6 +52,7 @@ Cookie / CORS 要点（与 website-auth.md §1 一致）：默认按优先级尝
 - **admin 单源（UN-04）：** enforce 下 admin 能力**唯一**来自实体存储 `UserGroup::"admin"`（由 config `monorepo.admin` 播种）。策略文件中不得再硬编码个人 admin 特例。
 - **Webhook 管理（BRH-05）：** `/api/v1/webhooks`（`POST` / `GET`）与 `/api/v1/webhooks/{id}`（`DELETE`）仅在 review 形态挂载，全部要求经认证身份（`WriteActor`：cookie 会话或 Mono PAT，匿名返回 `401`）且具备管理员权限（`ensure_admin`，非管理员返回 `403`），鉴权先于任何存储访问。
 - **Review 产品写（BRH-06）：** `POST /api/v1/create-entry`、`POST /api/v1/delete-entry`、`POST /api/v1/move-entry` 与 `POST /api/v1/edit/save` 在 review 形态均要求经认证身份（`MaybeWriteActor` + `write_requester`：cookie 会话或 Mono PAT，匿名返回 `401`；`libra` 指向 review 时须携带 PAT）；`storage-only`（`push_policy=trunk`）继续按 `git.push_auth` 鉴权不变。
+- **Review Tag 写（BRH-14）：** `POST /api/v1/tags` 与 `DELETE /api/v1/tags/{name}` 在 review 形态均要求经认证身份（`MaybeWriteActor` + `write_requester`：cookie 会话或 Mono PAT，匿名返回 `401`；`libra` 指向 review 时须携带 PAT）；`storage-only`（`push_policy=trunk`）继续按 `git.push_auth` 鉴权不变。
 - **`pushRepo`：** 仅 maintainer / admin；公开仓库的 reader / 匿名不可 push。
 - **merge 面：** merge / merge-no-auth / merge queue 在 enforce 下受 guard 与主体判定约束；改动 `/.mega_cedar.json` 的 CL **仅 admin** 可合（UN-19）。
 - **匿名主体：** 匿名 fallback 为保留字 `User::"__anonymous__"`，不得写入 ACL/config 占用。
