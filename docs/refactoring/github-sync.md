@@ -1554,6 +1554,19 @@ GitHub 出站同步状态变更复用既有 `storage_events` version-1 envelope�
 
 **裁决结论（GO）：** 四类 worker/operator 已提交转换均存在无歧义的单一提交方作为唯一事件 owner，无归属冲突，放行 `OX-104`。
 
+### 5. Poll 唯一 Owner 与无事件转换表（`OX-104`，决策：**GO**）
+
+补齐 Q4 周期轮询提交转换的唯一 owner，以及明确**不**发射 `github_sync.state_changed` 的无事件转换：
+
+| 状态变化 | 是否发射 `github_sync.state_changed` | 唯一发射 Owner / 无事件理由 |
+| --- | --- | --- |
+| poll 观测到第三 OID（无论有或无 `in_flight` intent）并提交 park CAS | **发 `parked`** | 提交该 park CAS 的 **poller**（`OX-93`）唯一发射，worker/operator 不重复发。 |
+| Q4 远端已接受 `in_flight.new_oid` 并经自完成 CAS 收敛 | **发 `self_completed`** | 提交该自完成 CAS 的 **poller**（或对应唯一自完成 CAS 提交者）唯一发射，无双 owner。 |
+| 具名 operator `cursor-reset` 成功（无推送游标复位） | **不发射** | `cursor-reset` 不属于 `pushed`/`parked`/`aborted`/`self_completed` 四种结果转换（`OX-114`）。 |
+| 无 intent 且远端恢复为 `last_pushed` 的 `parked -> idle` 自动恢复 | **不发射** | 无新推送/无自完成/无 park/无 abort，不属于四种结果转换（`OX-59`）。 |
+
+**裁决结论（GO）：** poll 提交转换均具备唯一 owner 且无事件边界清晰，无双 owner 冲突，放行 `OX-86`。
+
 ## 模板漂移（GAP-07）
 
 **Closed 2026-09-20.** `docs/plan/plan-template.md` GC-12 / ER-01 /
