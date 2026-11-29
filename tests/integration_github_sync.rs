@@ -14397,11 +14397,12 @@ async fn live_held_open_failure_guard() {
     };
 
     // AC-1..AC-4: REST error, SSH error, GS-15 report error, and catchable panic.
-    let cases: [(
-        &str,
-        &str,
+    type FailureCase = (
+        &'static str,
+        &'static str,
         Box<dyn FnOnce() -> Result<(), &'static str> + std::panic::UnwindSafe>,
-    ); 4] = [
+    );
+    let cases: [FailureCase; 4] = [
         (
             "39000001-1111-4222-8333-444444444444",
             "rest_error",
@@ -19405,4 +19406,231 @@ async fn live_second_push_verified_receipt_rejects_ng_or_transport_failure() {
             "case {label} stderr={stderr}"
         );
     }
+}
+
+/// `OX-159` VER-1 (AC-1..AC-4):
+/// - Incremental pre-send permit (`OX-125`) MUST be obtained before second dispatch (AC-1).
+/// - Second push dispatches exclusively through `ReceivePack::write_pack` (AC-2).
+/// - Real loopback `ReceivePack::write_pack` writes `<OID-1> <OID-2> refs/heads/main`
+///   pkt-line + flush `0000` strictly before `PACK` bytes (AC-3).
+/// - Direct ref-update or direct pack bypass writes and wrong permits fail closed (AC-4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_incremental_send_dispatch_guard() {
+    use std::io::Write as _;
+
+    let _hold = IT_HOLD.lock().await;
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_uuid = "15900001-1111-4222-8333-444444444444";
+    let oid_1 = "1591159115911591159115911591159115911591";
+    let oid_2 = "1592159215921592159215921592159215921592";
+
+    let to_hex =
+        |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect::<String>() };
+    let run_mode = |mode: &str, payload: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg(mode)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn script");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // Build valid OX-125 IncrementalPushPreSendPermit.
+    let (ok_permit, out_permit, err_permit) = run_mode(
+        "--guard-incremental-pre-send",
+        serde_json::json!({
+            "expected_run_uuid": run_uuid,
+            "binding_id": "bind-ox159",
+            "first_push_receipt": {
+                "kind": "VerifiedFirstPushReceipt",
+                "run_uuid": run_uuid,
+                "binding_id": "bind-ox159",
+                "oid_1": oid_1,
+                "transport_kind": "mock",
+                "unpack": "ok",
+                "ref_name": "refs/heads/main",
+                "ref_status": "ok",
+                "receive_pack_exit_code": 0,
+            },
+            "candidate_oid_2": oid_2,
+            "outbox_row": {
+                "id": 15902,
+                "binding_id": "bind-ox159",
+                "new_oid": oid_2,
+                "status": "pending",
+            },
+            "have": [oid_1],
+        }),
+    );
+    assert!(ok_permit, "OX-125 permit failed: {err_permit}");
+    let permit: serde_json::Value = serde_json::from_str(&out_permit).unwrap();
+
+    // Real loopback SSH server advertising OID-1 on refs/heads/main.
+    let client_pub = install_client();
+    let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("host key");
+    let inbound = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let saw_eof = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut report = pkt_line("unpack ok\n");
+    report.extend_from_slice(&pkt_line("ok refs/heads/main\n"));
+    report.extend_from_slice(b"0000");
+
+    let mut session = connect_loopback(
+        LoopServer {
+            user: "git".to_owned(),
+            public: client_pub,
+            expected_exec: Some("git-receive-pack 'alice/ox159.git'".to_owned()),
+            advertisement: Some(advertise_bytes(oid_1, "report-status side-band-64k")),
+            eof_after_advertisement: false,
+            inbound: Some(Arc::clone(&inbound)),
+            saw_eof: Some(Arc::clone(&saw_eof)),
+            report_on_eof: Some(report),
+            data_delay: None,
+        },
+        host_key,
+    )
+    .await;
+
+    let mut rp = mega2_core::github_sync::begin(&mut session, "alice/ox159")
+        .await
+        .expect("begin incremental receive-pack");
+    assert_eq!(rp.advertisement.main_tip, oid_1);
+
+    // AC-1: Missing/invalid OX-125 permit rejects with zero SSH bytes written.
+    let (ok_no_permit, out_no_permit, err_no_permit) = run_mode(
+        "--guard-incremental-send-dispatch",
+        serde_json::json!({
+            "permit": null,
+            "dispatch_entrypoint": "ReceivePack::write_pack",
+            "direct_ref_update_writes": 0,
+            "direct_pack_writes": 0,
+            "wire_bytes_hex": "",
+        }),
+    );
+    assert!(!ok_no_permit);
+    assert_eq!(out_no_permit, "null");
+    assert!(err_no_permit.contains("guard_reason=missing_ox125_permit"));
+    assert!(inbound.lock().unwrap().is_empty());
+
+    // AC-2 & AC-3: Real ReceivePack::write_pack writes <OID-1> <OID-2> refs/heads/main + 0000 + PACK.
+    let pack_payload = b"PACK\x00\x00\x00\x02\x00\x00\x00\x00ox159inc";
+    let stats = rp
+        .write_pack(oid_2, [pack_payload.as_slice()])
+        .await
+        .expect("second ReceivePack::write_pack");
+    let expected_wire_len = stats.command_bytes + pack_payload.len();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            if inbound.lock().unwrap().len() >= expected_wire_len
+                && saw_eof.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("loopback server receives second push wire bytes");
+
+    let captured_wire = inbound.lock().unwrap().clone();
+    let captured_hex = to_hex(&captured_wire);
+
+    let (ok_disp, out_disp, err_disp) = run_mode(
+        "--guard-incremental-send-dispatch",
+        serde_json::json!({
+            "permit": permit,
+            "dispatch_entrypoint": "ReceivePack::write_pack",
+            "direct_ref_update_writes": 0,
+            "direct_pack_writes": 0,
+            "wire_bytes_hex": captured_hex,
+        }),
+    );
+    assert!(
+        ok_disp,
+        "valid incremental ReceivePack::write_pack must pass: {err_disp}"
+    );
+    let v_ok: serde_json::Value = serde_json::from_str(&out_disp).unwrap();
+    assert_eq!(v_ok["kind"], "IncrementalPushDispatchResult");
+    assert_eq!(v_ok["entrypoint"], "ReceivePack::write_pack");
+    assert_eq!(v_ok["remote_old_oid"], oid_1);
+    assert_eq!(v_ok["candidate_oid_2"], oid_2);
+    assert_eq!(v_ok["ref_update_precedes_pack"], true);
+    assert_eq!(v_ok["direct_bypass_writes"], 0);
+
+    // AC-2 & AC-4: Disallowed entrypoint, direct ref-update bypass, direct pack bypass, and reversed bytes all rejected.
+    let mut reversed = pack_payload.to_vec();
+    reversed.extend_from_slice(&captured_wire[..stats.command_bytes]);
+    let bad_cases: [(&str, serde_json::Value, &str); 4] = [
+        (
+            "wrong_entrypoint",
+            serde_json::json!({
+                "permit": permit,
+                "dispatch_entrypoint": "direct_ssh_write",
+                "direct_ref_update_writes": 0,
+                "direct_pack_writes": 0,
+                "wire_bytes_hex": captured_hex,
+            }),
+            "disallowed_send_entrypoint",
+        ),
+        (
+            "direct_ref_bypass",
+            serde_json::json!({
+                "permit": permit,
+                "dispatch_entrypoint": "ReceivePack::write_pack",
+                "direct_ref_update_writes": 1,
+                "direct_pack_writes": 0,
+                "wire_bytes_hex": captured_hex,
+            }),
+            "bypass_direct_ref_update_forbidden",
+        ),
+        (
+            "direct_pack_bypass",
+            serde_json::json!({
+                "permit": permit,
+                "dispatch_entrypoint": "ReceivePack::write_pack",
+                "direct_ref_update_writes": 0,
+                "direct_pack_writes": 1,
+                "wire_bytes_hex": captured_hex,
+            }),
+            "bypass_direct_pack_forbidden",
+        ),
+        (
+            "reversed_wire_order",
+            serde_json::json!({
+                "permit": permit,
+                "dispatch_entrypoint": "ReceivePack::write_pack",
+                "direct_ref_update_writes": 0,
+                "direct_pack_writes": 0,
+                "wire_bytes_hex": to_hex(&reversed),
+            }),
+            "invalid_wire_order",
+        ),
+    ];
+
+    for (label, payload, expected_reason) in bad_cases {
+        let (ok, stdout, stderr) = run_mode("--guard-incremental-send-dispatch", payload);
+        assert!(!ok, "case {label} must reject");
+        assert_eq!(stdout, "null");
+        assert!(
+            stderr.contains(&format!("guard_reason={expected_reason}")),
+            "case {label} stderr={stderr}"
+        );
+    }
+
+    drop(rp);
+    drop(session);
+    mega2_core::github_sync::clear_held();
 }

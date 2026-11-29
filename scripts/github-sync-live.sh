@@ -3800,6 +3800,118 @@ print(json.dumps({
 '
 }
 
+# OX-159 AC-1..AC-4: Structural guard for the single incremental second-push
+# send entrypoint (`ReceivePack::write_pack`). Requires a valid OX-125
+# `IncrementalPushPreSendPermit` (`remote_old_oid == OID-1`, `candidate_oid_2`,
+# `have == [OID-1]`), enforces `ReceivePack::write_pack` as exclusive entrypoint,
+# forbids direct ref-update or pack bypass writes, and verifies wire byte order
+# (`<OID-1> <OID-2> refs/heads/main` pkt-line + flush `0000` before `PACK`).
+guard_incremental_send_dispatch_from_stdin() {
+    python3 -c '
+import json, re, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+ZERO_OID = "0" * 40
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=incremental_send_dispatch guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+# AC-1: Must hold a valid OX-125 IncrementalPushPreSendPermit prior to second send.
+permit = env.get("permit")
+if (
+    not isinstance(permit, dict)
+    or permit.get("kind") != "IncrementalPushPreSendPermit"
+    or not isinstance(permit.get("run_uuid"), str)
+    or not UUID_RE.match(permit["run_uuid"])
+    or not isinstance(permit.get("binding_id"), str)
+    or not permit["binding_id"].strip()
+):
+    fail("missing_ox125_permit")
+
+oid1 = permit.get("remote_old_oid")
+oid2 = permit.get("candidate_oid_2")
+have = permit.get("have")
+if (
+    not isinstance(oid1, str) or not HEX40_RE.match(oid1.lower()) or oid1.lower() == ZERO_OID
+    or not isinstance(oid2, str) or not HEX40_RE.match(oid2.lower()) or oid2.lower() == ZERO_OID
+    or oid1.lower() == oid2.lower()
+    or not isinstance(have, list) or len(have) != 1
+    or not isinstance(have[0], str) or have[0].lower() != oid1.lower()
+):
+    fail("missing_ox125_permit")
+oid1 = oid1.lower()
+oid2 = oid2.lower()
+
+# AC-2: Second push may only dispatch through ReceivePack::write_pack.
+if env.get("dispatch_entrypoint") != "ReceivePack::write_pack":
+    fail("disallowed_send_entrypoint")
+
+# AC-4: Direct SSH writes bypassing ReceivePack::write_pack are forbidden.
+if env.get("direct_ref_update_writes", 0) != 0:
+    fail("bypass_direct_ref_update_forbidden")
+if env.get("direct_pack_writes", 0) != 0:
+    fail("bypass_direct_pack_forbidden")
+
+# AC-3: Second ref-update pkt-line (`<OID-1> <OID-2> refs/heads/main`) + flush `0000` precedes `PACK`.
+wire_hex = env.get("wire_bytes_hex")
+if not isinstance(wire_hex, str) or not wire_hex:
+    fail("missing_wire_bytes")
+try:
+    wire = bytes.fromhex(wire_hex)
+except Exception:
+    fail("invalid_wire_bytes_hex")
+
+if len(wire) < 8:
+    fail("invalid_wire_order")
+
+try:
+    cmd_pkt_len = int(wire[:4].decode("ascii"), 16)
+except Exception:
+    fail("invalid_wire_order")
+
+if cmd_pkt_len < 4 or cmd_pkt_len + 4 > len(wire):
+    fail("invalid_wire_order")
+
+cmd_payload = wire[4:cmd_pkt_len]
+flush_pkt = wire[cmd_pkt_len:cmd_pkt_len + 4]
+pack_bytes = wire[cmd_pkt_len + 4:]
+
+if flush_pkt != b"0000":
+    fail("invalid_wire_order")
+
+expected_prefix = f"{oid1} {oid2} refs/heads/main".encode("ascii")
+if not cmd_payload.startswith(expected_prefix):
+    fail("invalid_wire_order")
+
+if not pack_bytes.startswith(b"PACK"):
+    fail("invalid_wire_order")
+
+print(json.dumps({
+    "kind": "IncrementalPushDispatchResult",
+    "run_uuid": permit["run_uuid"],
+    "binding_id": permit["binding_id"],
+    "remote_old_oid": oid1,
+    "candidate_oid_2": oid2,
+    "entrypoint": "ReceivePack::write_pack",
+    "ref_update_precedes_pack": True,
+    "command_bytes": cmd_pkt_len + 4,
+    "pack_bytes": len(pack_bytes),
+    "direct_bypass_writes": 0,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live | --cleanup-only --run-uuid <uuid>]
@@ -3813,7 +3925,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
+            --worker-first-push|--worker-incremental-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
                 mode="$1"
                 shift
                 ;;
@@ -3959,6 +4071,10 @@ main() {
     fi
     if [[ "$mode" == "--build-second-push-receipt" ]]; then
         build_second_push_receipt_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--guard-incremental-send-dispatch" ]]; then
+        guard_incremental_send_dispatch_from_stdin
         exit 0
     fi
 
