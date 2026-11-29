@@ -3467,6 +3467,100 @@ print(json.dumps({
 '
 }
 
+# OX-213 AC-1..AC-7: Same-run typed positive receipt (`VerifiedFirstPushReceipt`)
+# constructor consuming an OX-156 `FirstPushDispatchResult`, parsed GS-15 report
+# (`unpack == ok`, exact single `ok refs/heads/main`), and receive-pack process
+# `exit_code == 0` uniformly across mock and real SSH transports. Rejects `ng`
+# reports, non-zero exit codes, missing/zero OID-1, and cross-run mismatches.
+build_first_push_receipt_from_stdin() {
+    python3 -c '
+import json, re, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+ZERO_OID = "0" * 40
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=first_push_receipt guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+expected_uuid = env.get("expected_run_uuid")
+if not isinstance(expected_uuid, str) or not UUID_RE.match(expected_uuid):
+    fail("invalid_expected_run_uuid")
+
+dispatch = env.get("dispatch_result")
+if (
+    not isinstance(dispatch, dict)
+    or dispatch.get("kind") != "FirstPushDispatchResult"
+    or dispatch.get("entrypoint") != "ReceivePack::write_pack"
+    or dispatch.get("ref_update_precedes_pack") is not True
+):
+    fail("missing_ox156_dispatch_result")
+
+# AC-1 & AC-7: Strict same-run UUID binding.
+if dispatch.get("run_uuid") != expected_uuid:
+    fail("cross_run_uuid_mismatch")
+
+# AC-2 & AC-7: Strict non-zero 40-hex OID-1 binding.
+oid1 = dispatch.get("candidate_oid_1")
+if not isinstance(oid1, str) or not HEX40_RE.match(oid1.lower()) or oid1.lower() == ZERO_OID:
+    fail("missing_or_invalid_oid_1")
+oid1 = oid1.lower()
+
+binding_id = dispatch.get("binding_id")
+if not isinstance(binding_id, str) or not binding_id.strip():
+    fail("invalid_binding_id")
+
+transport_kind = env.get("transport_kind")
+if transport_kind not in ("mock", "real_ssh"):
+    fail("invalid_transport_kind")
+
+# AC-5: Receive-pack process must exit strictly with integer 0.
+exit_code = env.get("receive_pack_exit_code")
+if type(exit_code) is not int or exit_code != 0:
+    fail("non_zero_receive_pack_exit")
+
+# AC-3, AC-4, AC-6: Parsed GS-15 report must have unpack=ok and exact single ok refs/heads/main.
+report = env.get("gs15_report")
+if not isinstance(report, dict):
+    fail("missing_gs15_report")
+if report.get("unpack_status") != "ok":
+    fail("gs15_unpack_not_ok")
+
+refs = report.get("ref_results")
+if not isinstance(refs, list) or len(refs) != 1:
+    fail("gs15_ref_results_invalid")
+ref0 = refs[0]
+if (
+    not isinstance(ref0, dict)
+    or ref0.get("status") != "ok"
+    or ref0.get("ref_name") != "refs/heads/main"
+):
+    fail("gs15_main_ref_not_ok")
+
+print(json.dumps({
+    "kind": "VerifiedFirstPushReceipt",
+    "run_uuid": expected_uuid,
+    "binding_id": binding_id,
+    "oid_1": oid1,
+    "transport_kind": transport_kind,
+    "unpack": "ok",
+    "ref_name": "refs/heads/main",
+    "ref_status": "ok",
+    "receive_pack_exit_code": 0,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live | --cleanup-only --run-uuid <uuid>]
@@ -3480,7 +3574,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
+            --worker-first-push|--worker-incremental-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
                 mode="$1"
                 shift
                 ;;
@@ -3614,6 +3708,10 @@ main() {
     fi
     if [[ "$mode" == "--guard-first-send-dispatch" ]]; then
         guard_first_send_dispatch_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--build-first-push-receipt" ]]; then
+        build_first_push_receipt_from_stdin
         exit 0
     fi
 

@@ -18656,3 +18656,260 @@ async fn live_first_send_dispatch_guard() {
     drop(session);
     mega2_core::github_sync::clear_held();
 }
+
+/// `OX-213` VER-1 (AC-1..AC-7):
+/// - Real loopback `ReceivePack::write_pack` + `read_report` positive GS-15 report
+///   (`unpack ok` + `ok refs/heads/main`) with exit 0 builds `VerifiedFirstPushReceipt`
+///   bound to same `run_uuid` and `OID-1` uniformly for `mock` and `real_ssh` (AC-1..AC-5).
+/// - Rejects `ng` unpack/ref reports (AC-6), non-zero receive-pack exit (AC-5),
+///   wrong/duplicate ref (AC-4), cross-run UUID, and missing/zero OID-1 (AC-7).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_first_push_typed_receipt() {
+    use std::io::Write as _;
+
+    let _hold = IT_HOLD.lock().await;
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let zero_oid = "0000000000000000000000000000000000000000";
+    let oid_1 = "2130213021302130213021302130213021302130";
+    let run_a = "21300001-1111-4222-8333-444444444444";
+    let run_b = "21300002-1111-4222-8333-555555555555";
+
+    let to_hex =
+        |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect::<String>() };
+    let run_mode = |mode: &str, payload: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg(mode)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn script");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // Execute real loopback ReceivePack::write_pack + GS-15 read_report for positive report.
+    let mut no_refs_sentinel = pkt_line(&format!(
+        "{zero_oid} capabilities^{{}}\0report-status delete-refs\n"
+    ));
+    no_refs_sentinel.extend_from_slice(b"0000");
+    let mut ok_report = pkt_line("unpack ok\n");
+    ok_report.extend_from_slice(&pkt_line("ok refs/heads/main\n"));
+    ok_report.extend_from_slice(b"0000");
+
+    let client_pub = install_client();
+    let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("host key");
+    let inbound = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let saw_eof = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut session = connect_loopback(
+        LoopServer {
+            user: "git".to_owned(),
+            public: client_pub,
+            expected_exec: Some("git-receive-pack 'alice/ox213.git'".to_owned()),
+            advertisement: Some(no_refs_sentinel.clone()),
+            eof_after_advertisement: false,
+            inbound: Some(Arc::clone(&inbound)),
+            saw_eof: Some(Arc::clone(&saw_eof)),
+            report_on_eof: Some(ok_report),
+            data_delay: None,
+        },
+        host_key,
+    )
+    .await;
+
+    let mut rp = mega2_core::github_sync::begin(&mut session, "alice/ox213")
+        .await
+        .expect("begin");
+    let pack_payload = b"PACK\x00\x00\x00\x02\x00\x00\x00\x00ox213";
+    let stats = rp
+        .write_pack(oid_1, [pack_payload.as_slice()])
+        .await
+        .expect("write_pack");
+    rp.read_report(!stats.missing_sideband)
+        .await
+        .expect("GS-15 positive report must succeed");
+
+    let captured_wire = inbound.lock().unwrap().clone();
+    drop(rp);
+    drop(session);
+    mega2_core::github_sync::clear_held();
+
+    // Build OX-131 -> OX-124 -> OX-156 chain.
+    let (ok_adv, out_adv, _) = run_mode(
+        "--guard-first-advertisement",
+        serde_json::json!({ "raw_pkt_hex": to_hex(&no_refs_sentinel) }),
+    );
+    assert!(ok_adv);
+    let adv_guard: serde_json::Value = serde_json::from_str(&out_adv).unwrap();
+
+    let (ok_permit, out_permit, _) = run_mode(
+        "--guard-first-pre-send",
+        serde_json::json!({
+            "run_uuid": run_a,
+            "binding_id": "bind-ox213",
+            "advertisement_guard": adv_guard,
+            "candidate_oid_1": oid_1,
+            "outbox_row": {
+                "id": 21301,
+                "binding_id": "bind-ox213",
+                "new_oid": oid_1,
+                "status": "pending",
+            },
+            "have": [],
+        }),
+    );
+    assert!(ok_permit);
+    let permit: serde_json::Value = serde_json::from_str(&out_permit).unwrap();
+
+    let (ok_disp, out_disp, err_disp) = run_mode(
+        "--guard-first-send-dispatch",
+        serde_json::json!({
+            "permit": permit,
+            "dispatch_entrypoint": "ReceivePack::write_pack",
+            "direct_ref_update_writes": 0,
+            "direct_pack_writes": 0,
+            "wire_bytes_hex": to_hex(&captured_wire),
+        }),
+    );
+    assert!(ok_disp, "dispatch guard failed: {err_disp}");
+    let dispatch: serde_json::Value = serde_json::from_str(&out_disp).unwrap();
+
+    // AC-1..AC-5: Unified constructor accepts mock and real_ssh with positive GS-15 + exit 0.
+    for transport in ["mock", "real_ssh"] {
+        let (ok, stdout, stderr) = run_mode(
+            "--build-first-push-receipt",
+            serde_json::json!({
+                "expected_run_uuid": run_a,
+                "dispatch_result": dispatch,
+                "transport_kind": transport,
+                "gs15_report": {
+                    "unpack_status": "ok",
+                    "ref_results": [{ "status": "ok", "ref_name": "refs/heads/main" }],
+                },
+                "receive_pack_exit_code": 0,
+            }),
+        );
+        assert!(ok, "transport={transport} must succeed: {stderr}");
+        let receipt: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(receipt["kind"], "VerifiedFirstPushReceipt");
+        assert_eq!(receipt["run_uuid"], run_a);
+        assert_eq!(receipt["oid_1"], oid_1);
+        assert_eq!(receipt["transport_kind"], transport);
+        assert_eq!(receipt["unpack"], "ok");
+        assert_eq!(receipt["ref_name"], "refs/heads/main");
+        assert_eq!(receipt["ref_status"], "ok");
+        assert_eq!(receipt["receive_pack_exit_code"], 0);
+    }
+
+    // AC-4, AC-5, AC-6, AC-7: Negative cases never construct VerifiedFirstPushReceipt.
+    let mut missing_oid_dispatch = dispatch.clone();
+    missing_oid_dispatch["candidate_oid_1"] = serde_json::json!(zero_oid);
+
+    let bad_cases: [(&str, serde_json::Value, &str); 6] = [
+        (
+            "unpack_ng",
+            serde_json::json!({
+                "expected_run_uuid": run_a,
+                "dispatch_result": dispatch,
+                "transport_kind": "mock",
+                "gs15_report": {
+                    "unpack_status": "ng",
+                    "ref_results": [{ "status": "ok", "ref_name": "refs/heads/main" }],
+                },
+                "receive_pack_exit_code": 0,
+            }),
+            "gs15_unpack_not_ok",
+        ),
+        (
+            "ref_ng",
+            serde_json::json!({
+                "expected_run_uuid": run_a,
+                "dispatch_result": dispatch,
+                "transport_kind": "mock",
+                "gs15_report": {
+                    "unpack_status": "ok",
+                    "ref_results": [{ "status": "ng", "ref_name": "refs/heads/main" }],
+                },
+                "receive_pack_exit_code": 0,
+            }),
+            "gs15_main_ref_not_ok",
+        ),
+        (
+            "wrong_ref_name",
+            serde_json::json!({
+                "expected_run_uuid": run_a,
+                "dispatch_result": dispatch,
+                "transport_kind": "mock",
+                "gs15_report": {
+                    "unpack_status": "ok",
+                    "ref_results": [{ "status": "ok", "ref_name": "refs/heads/other" }],
+                },
+                "receive_pack_exit_code": 0,
+            }),
+            "gs15_main_ref_not_ok",
+        ),
+        (
+            "nonzero_exit",
+            serde_json::json!({
+                "expected_run_uuid": run_a,
+                "dispatch_result": dispatch,
+                "transport_kind": "mock",
+                "gs15_report": {
+                    "unpack_status": "ok",
+                    "ref_results": [{ "status": "ok", "ref_name": "refs/heads/main" }],
+                },
+                "receive_pack_exit_code": 1,
+            }),
+            "non_zero_receive_pack_exit",
+        ),
+        (
+            "cross_run_uuid",
+            serde_json::json!({
+                "expected_run_uuid": run_b,
+                "dispatch_result": dispatch,
+                "transport_kind": "mock",
+                "gs15_report": {
+                    "unpack_status": "ok",
+                    "ref_results": [{ "status": "ok", "ref_name": "refs/heads/main" }],
+                },
+                "receive_pack_exit_code": 0,
+            }),
+            "cross_run_uuid_mismatch",
+        ),
+        (
+            "missing_or_zero_oid1",
+            serde_json::json!({
+                "expected_run_uuid": run_a,
+                "dispatch_result": missing_oid_dispatch,
+                "transport_kind": "mock",
+                "gs15_report": {
+                    "unpack_status": "ok",
+                    "ref_results": [{ "status": "ok", "ref_name": "refs/heads/main" }],
+                },
+                "receive_pack_exit_code": 0,
+            }),
+            "missing_or_invalid_oid_1",
+        ),
+    ];
+
+    for (label, payload, expected_reason) in bad_cases {
+        let (ok, stdout, stderr) = run_mode("--build-first-push-receipt", payload);
+        assert!(!ok, "case {label} must fail");
+        assert_eq!(stdout, "null");
+        assert!(
+            stderr.contains(&format!("guard_reason={expected_reason}")),
+            "case {label} stderr={stderr}"
+        );
+    }
+}
