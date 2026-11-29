@@ -1005,6 +1005,16 @@ fn validate_github_sync_deadlines(sync: &GithubSyncConfig) -> Result<(), MegaErr
             crate::config::MIN_GITHUB_SYNC_DIAGNOSTIC_BUDGET_BYTES
         )));
     }
+    if !(crate::config::MIN_GITHUB_SYNC_POLL_INTERVAL_SECONDS
+        ..=crate::config::MAX_GITHUB_SYNC_POLL_INTERVAL_SECONDS)
+        .contains(&sync.poll_interval_seconds)
+    {
+        return Err(MegaError::Other(format!(
+            "[github_sync] poll_interval_seconds must be {}..={}",
+            crate::config::MIN_GITHUB_SYNC_POLL_INTERVAL_SECONDS,
+            crate::config::MAX_GITHUB_SYNC_POLL_INTERVAL_SECONDS
+        )));
+    }
     Ok(())
 }
 
@@ -2499,6 +2509,7 @@ pub(crate) fn known_fields(path: &str) -> Option<&'static [&'static str]> {
             "report_timeout_seconds",
             "exit_timeout_seconds",
             "diagnostic_budget_bytes",
+            "poll_interval_seconds",
         ]),
         "github_sync.bindings" => Some(&["id", "path", "remote"]),
         "github_sync.operator_tokens" => Some(&["name", "token", "bindings", "actions"]),

@@ -1075,8 +1075,16 @@ self-complete (`advertise == in_flight.new_oid`) must still run if
 GitHub already accepted (`OX-136`, `GithubSyncCursorStorage::operator_abort_in_flight_cas`:
 single-SQL generation-fenced CAS from active `in_flight` to `parked/operator_abort`
 preserving `last_pushed` and `in_flight_*` with zero mutation on stale generation). After an operator abort, clear `in_flight`
-only on a later cursor CAS (success or Q4 self-complete). Policy
-abort (nothing sent) may clear `in_flight` without a CAS. `parked` and `disabled` abort are idempotent 200 (no cursor write); pure
+only on a later cursor CAS (success or Q4 self-complete).
+
+**Pre-send Policy abort vs. in-flight third-OID poll park (`OX-123` source-of-truth clarification):**
+
+- **Pre-send Policy abort (no command sent yet):** When the worker detects Q3 divergence before any receive-pack command has been sent on the wire, that policy abort may clear its corresponding pending `in_flight` intent without a remote acceptance race (nothing was sent).
+- **In-flight third-OID poll park (command already in flight):** Once an `in_flight` command has been durably prepared/sent and a Q4 poll observes a third remote OID (`advertise ≠ last_pushed` and `advertise ≠ in_flight.new_oid`), poll **must** park the binding (`state = 'parked'`, `reason = remote_diverged`) while **preserving** the original `in_flight` intent and `remote_old` (`OX-92`) so Q4/Q5 idempotent retry (`OX-94`/`OX-116`) or explicit Q7 operator recovery (`cursor-reset`/`force`) can inspect or replay the exact original command identity.
+- **State invariants:** `idle` **must never** coexist with `in_flight` (a `parked` binding without `in_flight` recovers to `idle` on `advertise == last_pushed` via `OX-63`, whereas a `parked` binding retaining `in_flight` may only promote back to retryable `in_flight` via `OX-94`/`OX-116`, never `idle`). A third remote OID — including any GitHub-side merge commit — **never** auto-unparks a `parked` binding.
+- **Operator abort boundary unchanged:** Operator abort authentication (`operator_tokens` with `bindings`/`actions` scope, `401`/`403`), the four frozen states (`idle`/`in_flight`/`parked`/`disabled`), and the no-force boundary remain identical to AC-1–AC-4.
+
+`parked` and `disabled` abort are idempotent 200 (no cursor write); pure
 inactive-state classification (`idle` / `parked` / `disabled`) is implemented by
 `classify_operator_abort` (`OX-110`, `src/api/router/github_sync.rs`) with zero
 worker cancels, cursor writes, or receive-pack sends, and projected to the fixed
@@ -1092,14 +1100,15 @@ fail-closed named audit → `OX-136` generation CAS park (409 on race) → `OX-2
 
 | Case | Binding | Cursor | Remote | Report |
 |---|---|---|---|---|
-| Policy abort (divergence) | `parked`, reason `remote_diverged` | `last_pushed` unchanged; `in_flight` cleared (nothing was sent) | no receive-pack | outbox / event `aborted` |
+| Policy abort (pre-send divergence, nothing sent) | `parked`, reason `remote_diverged` | `last_pushed` unchanged; pending `in_flight` may be cleared (nothing was sent) | no receive-pack | outbox / event `aborted` |
+| In-flight third-OID poll park (`OX-92` / `OX-123`) | `parked`, reason `remote_diverged` | `last_pushed` unchanged; **original `in_flight` and `remote_old` preserved** (never `idle + in_flight`) | no receive-pack; Q4/Q5 idempotent retry if remote returns to `last_pushed`, or Q7 operator recovery; GitHub-side merge never auto-unparks | event `parked` (`OX-93`) |
 | Operator abort of `in_flight` | `parked`, reason `operator_abort` | `last_pushed` unchanged; **`in_flight` kept** | local pack cancelled; if advertise later equals `in_flight.new_oid`, Q4 self-complete still CAS-es | `aborted` + token `name` |
 | Operator abort of already `parked` | stays `parked` | unchanged | none | 200 idempotent |
 | Operator abort of `disabled` | stays `disabled` | unchanged | none | 200 idempotent |
 
 After either abort the next automatic attempt stays parked until
-advertise equals `last_pushed` again or a legal `cursor_reset` /
-`force` runs (Q3).
+advertise equals `last_pushed` again (recovering to `idle` only when `in_flight` is absent, or promoting to retryable `in_flight` with the preserved intent/remote_old when `in_flight` is present — never `idle + in_flight`) or a legal `cursor_reset` /
+`force` runs (Q3). A third OID or GitHub-side merge never auto-unparks.
 
 ### AC-6 — `force` conditions
 
@@ -1351,62 +1360,59 @@ Track 1 of `plan-20260920` has landed Q8:
 
 ## 凭证
 
-Mirrors plan-20260916 「开工前凭证与密钥清单」. Three layers. **Do not mix.** Product path never uses a GitHub PAT,
-deploy key, or `gh auth token` (ADR-GS-03). This crate’s `gh release`
+Mirrors plan-20260916 「开工前凭证与密钥清单」并由 `plan-20260920` **ADR-OX-01**（`OX-96` 事实源兼容订正）限定覆盖历史 60916 测试禁令。Three layers. **Do not mix.** Product path never uses a GitHub PAT,
+deploy key, or `gh auth token` (ADR-GS-03 / ADR-OX-01). This crate’s `gh release`
 is publisher-layer only.
 
 ### 层 A — 测试（本仓；无 GitHub 账号）
 
 Postgres / Redis from `.env.test`, in-process vault, fixture SSH host
-keys. **No** GitHub token. All receive-pack tests are loopback
-(`DEFER-GS-08` → **现由 plan-20260920 OX-06 承接 live 验收**).
+keys. **No** GitHub token. All normal full-gate receive-pack tests remain loopback
+(`DEFER-GS-08` → **现由 plan-20260920 OX-24 / OX-06 承接隔离 live 验收**).
 
-### 层 A′ — live 验收（plan-20260920 OX-06；测试侧，可选）
+### 层 A′ — live 验收（plan-20260920 `ADR-OX-01` / `OX-24` / `OX-06`；隔离测试夹具）
 
-Real-GitHub **one-shot** acceptance using `MEGA_TEST_GITHUB_TOKEN`
-(PAT) + `MEGA_TEST_GITHUB_NAMESPACE` (e.g. `genedna`). It performs at
-least one real receive-pack push to `namespace/repo`, verifies GS-15
-`ok` (or records a readable `ng` diagnostic), and checks the remote
-`main` tip advanced. The PAT is **test-side only** — it may create/
-verify a temporary `namespace/mega2-gs-<runid>` repo and does **not**
-enter the product read/write path (ADR-GS-03). When either env var is
-unset, OX-06 is recorded `not-run / env-not-set` and does **not**
-fail-close the loopback cards (OX-01..OX-05).
+> **对 plan-20260916 历史测试禁令的限定覆盖（ADR-OX-01 / `OX-96`）：** 60916 曾禁止在测试侧使用任何 GitHub PAT 或 deploy key；`plan-20260920` ADR-OX-01 对该历史禁令作出**严格限定覆盖**——仅允许在显式 `MEGA_TEST_GITHUB_LIVE=1` opt-in 的独立隔离测试夹具内，使用测试侧 PAT（`MEGA_TEST_GITHUB_TOKEN`）与**一次性可写 deploy key** 完成受控私有空仓验收；产品读写路径仍绝对禁止 PAT、deploy key 或 REST 客户端（ADR-GS-03）。
+
+- **显式 opt-in 与零伪通过门（AC-1）：** 只有在显式设置 `MEGA_TEST_GITHUB_LIVE=1` 且提供有效 `MEGA_TEST_GITHUB_TOKEN` 与 `MEGA_TEST_GITHUB_NAMESPACE`（以及 namespace kind 预检通过）后才执行 live 夹具。以下任一情形**一律不算 live PASS**：
+  - 远端返回 `ng`（含分支保护或权限拒绝 `ng` 诊断）；
+  - 环境变量缺失导致的 `not-run / env-not-set`；
+  - 未显式设置 `MEGA_TEST_GITHUB_LIVE=1` opt-in；
+  - 用例被跳过或未执行；
+  - 测试后清理失败（含人工补偿未关闭）或 held-open 原 case 提前退出。
+- **同 run 双推正回执门（AC-2）：** 必须在同一 run 隔离私有空仓内先后完成**一次首推（空仓 → C1）**与**一次增量推送（C1 → C2）**，且**两次推送**均获得完整 GS-15 正回执（`unpack ok` + `ok refs/heads/main`）、SSH `exit-status=0` 以及远端 `refs/heads/main` OID 与预期提交精确对齐，方可关闭 live 验收（`OX-24` / `OX-06`）。
+- **测试夹具 vs 产品配置边界（AC-3 / AC-4）：** 一次性可写 deploy key 与测试侧 PAT（`MEGA_TEST_GITHUB_TOKEN`）**仅属于**本隔离测试夹具，绝不进入产品代码路径或生产配置；产品配置始终是**专用 GitHub 机器用户（machine user）SSH 身份**、有写权限的仓库绑定与官方钉住的 `ssh_host_key`（见下方「层 C」与「上线检查清单」）。
 
 ### 层 B — 本仓发版（仅 `Version increment=patch` 卡）
 
 Publisher `gh` on `gitmono-dev/mega2` plus Libra push to `origin`.
 Docs / spike / handoff cards do not need `gh`.
 
-### 层 C — 上线对接 GitHub（不在 plan-20260916 验收）
+### 层 C — 上线对接 GitHub（产品配置；遵循 ADR-GS-03 与 ADR-OX-01 产品边界）
 
-Machine-user SSH public key + pinned `ssh_host_key`. Implementation
-of the push worker is `plan-20260920`. Tests must not require layer C.
+Dedicated **GitHub 机器用户（machine user）** SSH public key + writable repository bindings + pinned `ssh_host_key`. Product path never uses PAT or deploy key. Implementation
+of the push worker is `plan-20260920`. Normal loopback tests must not require layer C.
 
 ## 上线检查清单
 
 Operator checklist before the first **real** GitHub push
-(`plan-20260920`). Not a 60916 test gate. Before this list, run the
-plan-20260920 **OX-06** live acceptance (层 A′) as an automated smoke:
-with `MEGA_TEST_GITHUB_TOKEN` + `MEGA_TEST_GITHUB_NAMESPACE` set, it
-performs a real receive-pack push and verifies the remote `main` tip
-advanced — catching branch-protection / credential problems early
-without a human.
+(`plan-20260920`, 引用 **ADR-OX-01** 测试/产品边界及对 60916 历史测试禁令的限定覆盖). Not a 60916 test gate. Before this list, run the
+plan-20260920 **OX-24 / OX-06** isolated live acceptance (层 A′) with explicit `MEGA_TEST_GITHUB_LIVE=1`, `MEGA_TEST_GITHUB_TOKEN`, and `MEGA_TEST_GITHUB_NAMESPACE`: both the initial empty-repo push and the subsequent incremental push must receive GS-15 `unpack ok` + `ok refs/heads/main`, `exit-status=0`, and exact remote OID alignment (`ng`, `env-not-set`, missing opt-in, skipped runs, cleanup failures, or premature held-open exit are **never** PASS).
 
-1. Use a **dedicated GitHub machine account**, not a human account.
+1. Use a **dedicated GitHub 机器用户（machine user）**, not a human account.
    A human token/key would couple personal access to every binding
    and break ADR-GS-03’s single-credential model.
 2. Paste the startup `ssh-ed25519 … mega2-github-sync` line onto that
-   machine user (Settings → SSH keys). **Not** a deploy key.
+   machine user (Settings → SSH keys). **Not** a deploy key (one-shot writable deploy keys belong solely to ADR-OX-01 isolated test fixtures, never production).
 3. Pin `ssh_host_key` from GitHub’s published host-key document.
    Accept-any is forbidden.
-4. Confirm the machine user can push each `binding.remote`.
+4. Confirm the 机器用户（machine user）has write permission on each configured `binding.remote`.
 5. **Manually confirm `main` branch protection will not block a
    direct push.** There is **no** automatic preflight: the bootstrap
    SSH key cannot call GitHub REST (ADR-GS-03). First-push `ng` is
-   the diagnostic.
-6. Do **not** introduce a PAT / `gh` / REST client on the product
-   path.
+   a failure diagnostic, never a live PASS.
+6. Do **not** introduce a PAT / `gh` / REST client or deploy key on the product
+   path (ADR-OX-01 product boundary).
 
 ## AI Operator 交接协议（`DEFER-GS-01` / `ADR-OX-05`）
 
@@ -1600,6 +1606,17 @@ GitHub 出站同步状态变更复用既有 `storage_events` version-1 envelope�
 - **`OX-127`（无 intent poll-only 第三 OID park）：** 在 `src/jupiter/storage/github_sync_cursor.rs` 新增单 SQL cursor-only CAS `poll_park_diverged_without_intent_cas`（既有游标要求 `in_flight IS NULL`、`state <> 'parked'` 与 `last_pushed`/`generation` 精确匹配；尚无游标行的新绑定按 `ON CONFLICT (binding_id) DO NOTHING` 原子插入 `generation = 1` 的 `parked` 行），在 `src/ceres/github_sync/poller.rs` 新增封闭 DTO `DivergedWithoutIntent`、cursor-only writer trait `PollParkWithoutIntentCursorWriter` 与 `apply_poll_park_diverged_without_intent`（保留原 `last_pushed`，零 `github_sync_intent`/`github_sync_outbox` 创建入口，陈旧 CAS 或重复 poll 零二次状态转换）。
 - **`OX-93`（poll 已提交转换事件）：** 在 `src/ceres/github_sync/poller.rs` 新增封闭证明类型 `CommittedPollTransition`（仅由已提交的 `OX-100` `PollSelfCompleteOutcome::Completed` 或 `OX-92`/`OX-127` `PollParkOutcome::Parked` 构造，`NotApplicable`/`CasConflict`/错误无法构造）与 `emit_committed_poll_transition`（自完成发一件 `self_completed`、park 发一件 `parked`，事件身份完全经 `OX-60`/`OX-88` 基于已提交 `generation` 生成——`OX-127` 无 outbox ID 同样得稳定 `event_id`；投递经 `OX-89` `try_emit_github_sync` 且 drop 绝不改写已提交游标）。
 - **`OX-63`（轮询 `parked -> idle` 自动恢复）：** 在 `src/jupiter/storage/github_sync_cursor.rs` 新增单 SQL generation CAS `poll_recover_parked_without_intent_cas`（严格要求 `state = 'parked'`、`in_flight_new_oid IS NULL`、`in_flight_remote_old IS NULL`、`last_pushed = expected_last_pushed` 与 `generation = expected_generation`），在 `src/ceres/github_sync/poller.rs` 新增 `PollRecoverIdleOutcome` 与 `apply_poll_recover_parked_to_idle`（有 `in_flight` 时返回 `NotApplicable` 绝不形成 `idle + in_flight`，陈旧 generation 不覆盖新状态，重复 poll 无二次转换；按 `OX-104` 不接收 emitter 从而零 `github_sync.state_changed` 事件）。
+- **`OX-94`（parked intent 重试资格判定）：** 在 `src/ceres/github_sync/poller.rs` 新增封闭类型 `RetryCandidate`（不含 `idle` 态变体，杜绝 `idle + in_flight`）与纯判定函数 `classify_parked_intent_retry(&PollSnapshot, &AdvertisedOid) -> Option<RetryCandidate>`（及错误包装 `classify_parked_intent_retry_from_result`）：仅当 `is_parked == true`、保留 `in_flight` 且 `advertised == last_pushed`（或首建空远端 `AbsentOrZero`）时返回 `Some(RetryCandidate)`，其余 tip 与 advertise/cursor 错误返回 `None`，严格沿用 `OX-126` 纯接口且不修改 `parked` 状态。
+- **`OX-116`（parked intent 原命令重试 CAS）：** 在 `src/jupiter/storage/github_sync_cursor.rs` 新增单 SQL identity/generation CAS `poll_promote_parked_intent_cas`（严格要求 `state = 'parked'`、精确 `generation` 与原 `in_flight` 4-tuple 且存在匹配 `github_sync_intent` 行，原子提升为 `in_flight`、清除 `park_reason`、递增 `generation` 并保留原 `in_flight_*` tuple），在 `src/ceres/github_sync/poller.rs` 新增 `PollRetryPromoteOutcome` 与 `apply_poll_parked_intent_retry(&RetryCandidate, &GithubSyncCursorStorage)`（仅接受 `OX-94` 封闭候选，陈旧 CAS 返回 `CasConflict` 不覆盖并发更新，重复 poll 不新建 intent 行，零 Git/SSH 写句柄）。
+- **`OX-121`（Q4 单轮结果分派）：** 在 `src/ceres/github_sync/poller.rs` 新增 `PollRoundError`、`PollRoundDispatchOutcome`、穷尽式单轮分派器 `dispatch_poll_verdict` 与组合入口 `run_poll_round`（单次穷尽 `match` 至多执行一条状态转换：`SelfComplete` → `OX-100` + `OX-93`，`RemoteDiverged { has_in_flight: true }` → `OX-92` + `OX-93`，`RemoteDiverged { has_in_flight: false }` → `OX-127` + `OX-93`，其余分类暂返 `NoTransition` 待 `OX-132` 扩展，零 Git 写句柄）。
+- **`OX-132`（Q4 unchanged 恢复分派）：** 在 `src/ceres/github_sync/poller.rs` 扩展 `PollRoundDispatchOutcome` 与 `dispatch_poll_verdict` 的 `RemoteUnchanged` 两条已 parked 分支：无 `in_flight` → `OX-63`（`RecoveredToIdle`，无事件），有 `in_flight` → 先 `OX-94` 资格判定再 `OX-116`（`PromotedParkedIntent`，保留原 intent tuple）；其余非 parked `RemoteUnchanged` 与 `FirstCreate` 保持 `NoTransition`，advertise 错误或 CAS 冲突即终态返回、不在同轮改选另一分支且零 Git 写。
+- **`OX-55`（轮询频率配置）：** 在 `src/config/{model,validate,reload,template}.rs`、`config/config.toml` 与中英文配置指南新增 `github_sync.poll_interval_seconds`（默认 `60`，有效范围 `10..=3600`，超界 fail-closed 拒载，热加载记录为 `restart_required_fields` 保持快照不变，旧配置省略该字段自动按默认 `60` 加载）。
+- **`OX-95`（poll 选择与有界节奏）：** 在 `src/ceres/github_sync/poller.rs` 新增只读标识 `PollBindingIdentity` 与有界选择器 `PollTickSelector`（仅在 `config.enabled` 时从当前配置 binding 产出 tick，相邻 tick 遵循 `OX-55` 的 `poll_interval_seconds`，同 binding 活跃 poll 数经 `active_bindings`/`mark_finished` 严格限制 `<= 1`，返回类型仅含只读身份且零 GitHub/SSH/cursor 写句柄）。
+- **`OX-59`（轮询服务生命周期 — Track 7 收官 19/19）：** 在 `src/ceres/github_sync/poller.rs` 新增 `PollClock`/`TokioPollClock` 与 `GithubSyncPollerService`（消费 `OX-95` `PollTickSelector` tick、将每个 eligible binding 分派至 `OX-121`/`OX-132` `run_poll_round`，自带实例与服务级单例守卫、关停时向全部活跃子任务传播 `CancellationToken` 并等待全部 join，阻塞中的 SSH advertise 通过 `abort_transport()` 在既定 deadline 内退出），并在 `src/server/http_server.rs` 挂载 `spawn_github_sync_poller_task` 与优雅关停 `shutdown_and_join`（禁用时零启动、重复启动不产生第二个 poller、关停后零后台 SSH 任务）。
+
+## 隔离 Live GitHub 验收夹具（Track 8，`OX-96` 起）
+
+- **`OX-21`（live runner 显式 opt-in）：** 新增独立 runner `scripts/github-sync-live.sh`（默认不随普通 `cargo test` 触发）：缺少显式 `MEGA_TEST_GITHUB_LIVE=1` 时立即以非零退出并输出 `guard_stage=opt_in guard_reason=missing_explicit_opt_in`，零 REST/SSH 网络请求且零凭据回显；在 `OX-238` 首次接通 dispatch 前，所有真网 mode 均由 `LIVE_DISPATCH_ENABLED=0` 在任何请求前非零拒绝。
 
 ## 模板漂移（GAP-07）
 

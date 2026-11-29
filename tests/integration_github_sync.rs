@@ -10627,3 +10627,1965 @@ async fn poll_parked_returns_to_last_pushed() {
     drop_worker_db(&db_name).await;
     mega2_core::github_sync::clear_held();
 }
+
+/// `OX-116` VER-1 (AC-1..AC-4):
+/// - Parked binding retaining an original `in_flight` intent (`c2`, `remote_old = c1`)
+///   whose remote returns to `last_pushed = c1` produces `OX-94` `RetryCandidate`
+///   and promotes atomically from `parked` to `in_flight` via identity/generation
+///   CAS while preserving the exact original intent tuple and command identity.
+/// - Stale `RetryCandidate` CAS returns `CasConflict` without overwriting newer
+///   worker/operator updates.
+/// - Repeat poll creates zero new `github_sync_intent` rows and returns `None`
+///   from `classify_parked_intent_retry`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_parked_intent_retry_cas() {
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            GithubSyncCursorStorage, PollRetryPromoteOutcome, PrepareIntentRequest,
+            SshPollAdvertiser, SyncIntentKey, apply_poll_parked_intent_retry,
+            b3_it::StorageConnector, classify_parked_intent_retry, poll_once_classify,
+        },
+    };
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    use tokio_util::sync::CancellationToken;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let c1 = "1".repeat(40);
+    let c2 = "2".repeat(40);
+    let c3 = "3".repeat(40);
+    let current_tip = Arc::new(Mutex::new(c1.clone()));
+    let received_sessions = Arc::new(Mutex::new(Vec::new()));
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox116.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&received_sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let binding = GithubSyncBinding {
+        id: "bind-ox116".to_owned(),
+        path: "/org/ox116".to_owned(),
+        remote: "acme/ox116".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    // Seed cursor with `last_pushed = c1`, prepare intent `(c2, remote_old = c1)`,
+    // then park via OX-92 third-OID CAS preserving original intent.
+    {
+        let mono = storage.mono_storage();
+        mono.base
+            .get_connection()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO github_sync_cursor \
+                     (binding_id, path, remote, last_pushed, generation, state) \
+                 VALUES ('bind-ox116', '/org/ox116', 'acme/ox116', $1, 3, 'idle')",
+                [c1.clone().into()],
+            ))
+            .await
+            .expect("seed cursor");
+    }
+    let prepared = cursor_storage
+        .prepare_in_flight_intent(&PrepareIntentRequest {
+            key: SyncIntentKey {
+                binding_id: "bind-ox116".to_owned(),
+                remote: "acme/ox116".to_owned(),
+                local_oid: c2.clone(),
+                remote_old: c1.clone(),
+            },
+            path: "/org/ox116".to_owned(),
+            config_identity: Some("cfg-ox116".to_owned()),
+            outbox_row_id: Some(11601),
+        })
+        .await
+        .expect("prepare intent");
+    let parked = cursor_storage
+        .poll_park_diverged_with_intent_cas(
+            "bind-ox116",
+            "acme/ox116",
+            prepared.cursor.generation,
+            &c2,
+            &c1,
+            &c3,
+        )
+        .await
+        .expect("park preserving intent");
+    assert_eq!(parked.state, "parked");
+
+    let advertiser = SshPollAdvertiser::new(sync_cfg);
+    let cancel = CancellationToken::new();
+
+    // Remote is back at `last_pushed = c1`: OX-94 produces RetryCandidate.
+    let verdict = poll_once_classify(&binding, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("poll");
+    let candidate = classify_parked_intent_retry(&verdict.snapshot, &verdict.advertised)
+        .expect("OX-94 RetryCandidate");
+
+    // AC-1, AC-2: Atomic CAS promotes parked -> in_flight preserving exact original intent tuple.
+    let promoted = match apply_poll_parked_intent_retry(&candidate, &cursor_storage)
+        .await
+        .expect("retry promote CAS")
+    {
+        PollRetryPromoteOutcome::PromotedToInFlight { cursor } => *cursor,
+        other => panic!("expected PromotedToInFlight, got {other:?}"),
+    };
+    assert_eq!(promoted.state, "in_flight");
+    assert!(promoted.park_reason.is_none());
+    assert_eq!(promoted.generation, parked.generation + 1);
+    assert_eq!(promoted.last_pushed.as_deref(), Some(c1.as_str()));
+    assert_eq!(promoted.in_flight_new_oid.as_deref(), Some(c2.as_str()));
+    assert_eq!(promoted.in_flight_remote_old.as_deref(), Some(c1.as_str()));
+    assert_eq!(promoted.in_flight_outbox_row_id, Some(11601));
+
+    // AC-3: Stale RetryCandidate CAS returns CasConflict and preserves newer cursor.
+    let stale = apply_poll_parked_intent_retry(&candidate, &cursor_storage)
+        .await
+        .expect("stale CAS");
+    assert!(matches!(stale, PollRetryPromoteOutcome::CasConflict { .. }));
+
+    // AC-4: Repeat poll yields None (already in_flight) and never creates a second intent row.
+    let repeat = poll_once_classify(&binding, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("repeat poll");
+    assert!(!repeat.snapshot.is_parked);
+    assert!(classify_parked_intent_retry(&repeat.snapshot, &repeat.advertised).is_none());
+
+    let mono = storage.mono_storage();
+    let conn = mono.base.get_connection();
+    let intent_rows = conn
+        .query_all_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT intent_id, local_oid, remote_old FROM github_sync_intent \
+             WHERE binding_id = 'bind-ox116'"
+                .to_owned(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(
+        intent_rows.len(),
+        1,
+        "AC-4: must reuse exact original intent without creating a new row"
+    );
+    let intent_id: i64 = intent_rows[0].try_get("", "intent_id").unwrap();
+    assert_eq!(intent_id, prepared.intent.intent_id);
+    assert_eq!(
+        cursor_storage
+            .get_cursor("bind-ox116")
+            .await
+            .unwrap()
+            .unwrap(),
+        promoted
+    );
+    assert!(
+        received_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|s| s.is_empty()),
+        "retry CAS must not send receive-pack bytes"
+    );
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}
+
+/// `OX-121` VER-1 (AC-1..AC-4):
+/// - `SelfComplete` dispatches to `OX-100` (+ `OX-93` `self_completed` event).
+/// - `RemoteDiverged` with active `in_flight` dispatches to `OX-92` (+ `OX-93`
+///   `parked` event, preserving `in_flight`/`remote_old`).
+/// - `RemoteDiverged` without `in_flight` dispatches to `OX-127` (+ `OX-93`
+///   `parked` event with `outbox_row_id = None`, zero intent rows created).
+/// - `FirstCreate` and `RemoteUnchanged` (on non-parked bindings) return
+///   `NoTransition` with zero cursor writes and zero events.
+/// - Zero receive-pack write commands sent across the entire test.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_round_dispatch_self_and_diverged() {
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            AdmissionDisposition, GithubSyncCursorStorage, PollParkOutcome,
+            PollRoundDispatchOutcome, PollSelfCompleteOutcome, PrepareIntentRequest,
+            SshPollAdvertiser, SyncIntentKey, b3_it::StorageConnector, run_poll_round,
+        },
+    };
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    use tokio_util::sync::CancellationToken;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let zero = "0".repeat(40);
+    let c1 = "1".repeat(40);
+    let c2 = "2".repeat(40);
+    let c3 = "3".repeat(40);
+    let current_tip = Arc::new(Mutex::new(c2.clone()));
+    let received_sessions = Arc::new(Mutex::new(Vec::new()));
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox121.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&received_sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let b_sc = GithubSyncBinding {
+        id: "bind-ox121-sc".to_owned(),
+        path: "/org/ox121-sc".to_owned(),
+        remote: "acme/ox121".to_owned(),
+    };
+    let b_div_intent = GithubSyncBinding {
+        id: "bind-ox121-div-intent".to_owned(),
+        path: "/org/ox121-div-intent".to_owned(),
+        remote: "acme/ox121".to_owned(),
+    };
+    let b_div_no_intent = GithubSyncBinding {
+        id: "bind-ox121-div-no-intent".to_owned(),
+        path: "/org/ox121-div-no-intent".to_owned(),
+        remote: "acme/ox121".to_owned(),
+    };
+    let b_first_create = GithubSyncBinding {
+        id: "bind-ox121-first-create".to_owned(),
+        path: "/org/ox121-first-create".to_owned(),
+        remote: "acme/ox121".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![
+            b_sc.clone(),
+            b_div_intent.clone(),
+            b_div_no_intent.clone(),
+            b_first_create.clone(),
+        ],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    // Seed cursors for self-complete, diverged-with-intent, and diverged-without-intent.
+    {
+        let mono = storage.mono_storage();
+        mono.base
+            .get_connection()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO github_sync_cursor \
+                     (binding_id, path, remote, last_pushed, generation, state) \
+                 VALUES ('bind-ox121-sc', '/org/ox121-sc', 'acme/ox121', $1, 1, 'idle'), \
+                        ('bind-ox121-div-intent', '/org/ox121-div-intent', 'acme/ox121', $1, 1, 'idle'), \
+                        ('bind-ox121-div-no-intent', '/org/ox121-div-no-intent', 'acme/ox121', $1, 2, 'idle')",
+                [c1.clone().into()],
+            ))
+            .await
+            .expect("seed cursors");
+    }
+    cursor_storage
+        .prepare_in_flight_intent(&PrepareIntentRequest {
+            key: SyncIntentKey {
+                binding_id: "bind-ox121-sc".to_owned(),
+                remote: "acme/ox121".to_owned(),
+                local_oid: c2.clone(),
+                remote_old: c1.clone(),
+            },
+            path: "/org/ox121-sc".to_owned(),
+            config_identity: Some("cfg-ox121".to_owned()),
+            outbox_row_id: Some(12101),
+        })
+        .await
+        .expect("prepare sc");
+    cursor_storage
+        .prepare_in_flight_intent(&PrepareIntentRequest {
+            key: SyncIntentKey {
+                binding_id: "bind-ox121-div-intent".to_owned(),
+                remote: "acme/ox121".to_owned(),
+                local_oid: c2.clone(),
+                remote_old: c1.clone(),
+            },
+            path: "/org/ox121-div-intent".to_owned(),
+            config_identity: Some("cfg-ox121".to_owned()),
+            outbox_row_id: Some(12102),
+        })
+        .await
+        .expect("prepare div-intent");
+
+    let delivered = Arc::new(Mutex::new(Vec::<(String, bytes::Bytes)>::new()));
+    let emitter = build_sync_event_emitter_for_it(
+        &storage.config(),
+        "inst-ox121",
+        8,
+        &[
+            "/org/ox121-sc",
+            "/org/ox121-div-intent",
+            "/org/ox121-div-no-intent",
+            "/org/ox121-first-create",
+        ],
+        Arc::new(SyncEventCaptureTransport {
+            delivered: Arc::clone(&delivered),
+        }),
+    );
+    let advertiser = SshPollAdvertiser::new(sync_cfg);
+    let cancel = CancellationToken::new();
+
+    // AC-1: SelfComplete dispatches to OX-100 + OX-93.
+    let res_sc = run_poll_round(&b_sc, &cursor_storage, &advertiser, Some(&emitter), &cancel)
+        .await
+        .expect("round sc");
+    match res_sc {
+        PollRoundDispatchOutcome::SelfComplete {
+            outcome: PollSelfCompleteOutcome::Completed { cursor, .. },
+            event_disposition,
+        } => {
+            assert_eq!(cursor.last_pushed.as_deref(), Some(c2.as_str()));
+            assert_eq!(cursor.state, "idle");
+            assert_eq!(
+                event_disposition,
+                Some(AdmissionDisposition::Accepted {
+                    accepted_targets: 1,
+                    dropped_targets: 0,
+                })
+            );
+        }
+        other => panic!("expected SelfComplete Completed, got {other:?}"),
+    }
+
+    // AC-3: Repeat poll of now-idle `b_sc` (RemoteUnchanged) -> NoTransition.
+    let res_noop = run_poll_round(&b_sc, &cursor_storage, &advertiser, Some(&emitter), &cancel)
+        .await
+        .expect("round unchanged");
+    assert_eq!(res_noop, PollRoundDispatchOutcome::NoTransition);
+
+    // AC-2a: RemoteDiverged WITH intent -> OX-92 + OX-93.
+    *current_tip.lock().unwrap() = c3.clone();
+    let res_div_intent = run_poll_round(
+        &b_div_intent,
+        &cursor_storage,
+        &advertiser,
+        Some(&emitter),
+        &cancel,
+    )
+    .await
+    .expect("round div-intent");
+    match res_div_intent {
+        PollRoundDispatchOutcome::ParkedWithIntent {
+            outcome:
+                PollParkOutcome::Parked {
+                    cursor,
+                    observed_remote_oid,
+                    outbox_row_id,
+                },
+            event_disposition,
+        } => {
+            assert_eq!(cursor.state, "parked");
+            assert_eq!(cursor.in_flight_new_oid.as_deref(), Some(c2.as_str()));
+            assert_eq!(cursor.in_flight_remote_old.as_deref(), Some(c1.as_str()));
+            assert_eq!(observed_remote_oid, c3);
+            assert_eq!(outbox_row_id, Some(12102));
+            assert_eq!(
+                event_disposition,
+                Some(AdmissionDisposition::Accepted {
+                    accepted_targets: 1,
+                    dropped_targets: 0,
+                })
+            );
+        }
+        other => panic!("expected ParkedWithIntent, got {other:?}"),
+    }
+
+    // AC-2b: RemoteDiverged WITHOUT intent -> OX-127 + OX-93.
+    let res_div_no = run_poll_round(
+        &b_div_no_intent,
+        &cursor_storage,
+        &advertiser,
+        Some(&emitter),
+        &cancel,
+    )
+    .await
+    .expect("round div-no-intent");
+    match res_div_no {
+        PollRoundDispatchOutcome::ParkedWithoutIntent {
+            outcome:
+                PollParkOutcome::Parked {
+                    cursor,
+                    observed_remote_oid,
+                    outbox_row_id,
+                },
+            event_disposition,
+        } => {
+            assert_eq!(cursor.state, "parked");
+            assert_eq!(cursor.last_pushed.as_deref(), Some(c1.as_str()));
+            assert!(cursor.in_flight_new_oid.is_none());
+            assert_eq!(observed_remote_oid, c3);
+            assert_eq!(outbox_row_id, None);
+            assert_eq!(
+                event_disposition,
+                Some(AdmissionDisposition::Accepted {
+                    accepted_targets: 1,
+                    dropped_targets: 0,
+                })
+            );
+        }
+        other => panic!("expected ParkedWithoutIntent, got {other:?}"),
+    }
+
+    // AC-3: FirstCreate -> NoTransition (zero cursor row created).
+    *current_tip.lock().unwrap() = zero;
+    let res_fc = run_poll_round(
+        &b_first_create,
+        &cursor_storage,
+        &advertiser,
+        Some(&emitter),
+        &cancel,
+    )
+    .await
+    .expect("round first-create");
+    assert_eq!(res_fc, PollRoundDispatchOutcome::NoTransition);
+    assert!(
+        cursor_storage
+            .get_cursor("bind-ox121-first-create")
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    emitter.shutdown().await;
+    let msgs = delivered.lock().unwrap().clone();
+    assert_eq!(msgs.len(), 3, "expected 1 self_completed + 2 parked events");
+    let transitions: Vec<String> = msgs
+        .iter()
+        .map(|(_, body)| {
+            let v: serde_json::Value = serde_json::from_slice(body).unwrap();
+            v["data"]["transition"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(transitions, vec!["self_completed", "parked", "parked"]);
+
+    // AC-4: Zero receive-pack write commands sent.
+    assert!(
+        received_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|s| s.is_empty())
+    );
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}
+
+/// `OX-132` VER-1 (AC-1..AC-3):
+/// - `RemoteUnchanged` on a `parked` binding WITHOUT `in_flight` dispatches to
+///   `OX-63` (`RecoveredToIdle`, eventless, zero `github_sync.state_changed`).
+/// - `RemoteUnchanged` on a `parked` binding WITH `in_flight` runs `OX-94`
+///   eligibility then dispatches to `OX-116` (`PromotedParkedIntent`, preserving
+///   original intent tuple, never `idle + in_flight`).
+/// - Non-parked `RemoteUnchanged` and `FirstCreate` remain `NoTransition`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_round_unchanged_recovery_dispatch() {
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            GithubSyncCursorStorage, PollRecoverIdleOutcome, PollRetryPromoteOutcome,
+            PollRoundDispatchOutcome, PrepareIntentRequest, SshPollAdvertiser, SyncIntentKey,
+            b3_it::StorageConnector, run_poll_round,
+        },
+    };
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    use tokio_util::sync::CancellationToken;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let c1 = "1".repeat(40);
+    let c2 = "2".repeat(40);
+    let c3 = "3".repeat(40);
+    let current_tip = Arc::new(Mutex::new(c1.clone()));
+    let received_sessions = Arc::new(Mutex::new(Vec::new()));
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox132.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&received_sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let b_no_intent = GithubSyncBinding {
+        id: "bind-ox132-no-intent".to_owned(),
+        path: "/org/ox132-no-intent".to_owned(),
+        remote: "acme/ox132".to_owned(),
+    };
+    let b_with_intent = GithubSyncBinding {
+        id: "bind-ox132-with-intent".to_owned(),
+        path: "/org/ox132-with-intent".to_owned(),
+        remote: "acme/ox132".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![b_no_intent.clone(), b_with_intent.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    {
+        let mono = storage.mono_storage();
+        mono.base
+            .get_connection()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO github_sync_cursor \
+                     (binding_id, path, remote, last_pushed, generation, state, park_reason) \
+                 VALUES ('bind-ox132-no-intent', '/org/ox132-no-intent', 'acme/ox132', $1, 4, 'parked', 'remote_diverged:observed=3333333333333333333333333333333333333333'), \
+                        ('bind-ox132-with-intent', '/org/ox132-with-intent', 'acme/ox132', $1, 2, 'idle', NULL)",
+                [c1.clone().into()],
+            ))
+            .await
+            .expect("seed cursors");
+    }
+    let prep = cursor_storage
+        .prepare_in_flight_intent(&PrepareIntentRequest {
+            key: SyncIntentKey {
+                binding_id: "bind-ox132-with-intent".to_owned(),
+                remote: "acme/ox132".to_owned(),
+                local_oid: c2.clone(),
+                remote_old: c1.clone(),
+            },
+            path: "/org/ox132-with-intent".to_owned(),
+            config_identity: Some("cfg-ox132".to_owned()),
+            outbox_row_id: Some(13201),
+        })
+        .await
+        .expect("prepare intent");
+    cursor_storage
+        .poll_park_diverged_with_intent_cas(
+            "bind-ox132-with-intent",
+            "acme/ox132",
+            prep.cursor.generation,
+            &c2,
+            &c1,
+            &c3,
+        )
+        .await
+        .expect("park with intent");
+
+    let delivered = Arc::new(Mutex::new(Vec::<(String, bytes::Bytes)>::new()));
+    let emitter = build_sync_event_emitter_for_it(
+        &storage.config(),
+        "inst-ox132",
+        8,
+        &["/org/ox132-no-intent", "/org/ox132-with-intent"],
+        Arc::new(SyncEventCaptureTransport {
+            delivered: Arc::clone(&delivered),
+        }),
+    );
+    let advertiser = SshPollAdvertiser::new(sync_cfg);
+    let cancel = CancellationToken::new();
+
+    // AC-1: RemoteUnchanged + parked + no intent -> OX-63 RecoveredToIdle (eventless).
+    let r1 = run_poll_round(
+        &b_no_intent,
+        &cursor_storage,
+        &advertiser,
+        Some(&emitter),
+        &cancel,
+    )
+    .await
+    .expect("round recover idle");
+    match r1 {
+        PollRoundDispatchOutcome::RecoveredToIdle(PollRecoverIdleOutcome::RecoveredToIdle {
+            cursor,
+        }) => {
+            assert_eq!(cursor.state, "idle");
+            assert!(cursor.park_reason.is_none());
+            assert_eq!(cursor.generation, 5);
+        }
+        other => panic!("expected RecoveredToIdle, got {other:?}"),
+    }
+
+    // AC-2: RemoteUnchanged + parked + with intent -> OX-94 + OX-116 PromotedParkedIntent.
+    let r2 = run_poll_round(
+        &b_with_intent,
+        &cursor_storage,
+        &advertiser,
+        Some(&emitter),
+        &cancel,
+    )
+    .await
+    .expect("round promote intent");
+    match r2 {
+        PollRoundDispatchOutcome::PromotedParkedIntent(
+            PollRetryPromoteOutcome::PromotedToInFlight { cursor },
+        ) => {
+            assert_eq!(cursor.state, "in_flight");
+            assert!(cursor.park_reason.is_none());
+            assert_eq!(cursor.in_flight_new_oid.as_deref(), Some(c2.as_str()));
+            assert_eq!(cursor.in_flight_remote_old.as_deref(), Some(c1.as_str()));
+        }
+        other => panic!("expected PromotedParkedIntent, got {other:?}"),
+    }
+
+    // AC-3: Repeat polls of now-idle / now-in_flight bindings remain NoTransition.
+    assert_eq!(
+        run_poll_round(
+            &b_no_intent,
+            &cursor_storage,
+            &advertiser,
+            Some(&emitter),
+            &cancel
+        )
+        .await
+        .expect("repeat idle"),
+        PollRoundDispatchOutcome::NoTransition
+    );
+    assert_eq!(
+        run_poll_round(
+            &b_with_intent,
+            &cursor_storage,
+            &advertiser,
+            Some(&emitter),
+            &cancel
+        )
+        .await
+        .expect("repeat in_flight"),
+        PollRoundDispatchOutcome::NoTransition
+    );
+
+    emitter.shutdown().await;
+    assert!(
+        delivered.lock().unwrap().is_empty(),
+        "unchanged recovery transitions must emit zero storage events"
+    );
+    assert!(
+        received_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|s| s.is_empty())
+    );
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}
+
+/// `OX-132` VER-2 (AC-4):
+/// - Advertise failure terminates the poll round with `PollRoundError::Once`
+///   without touching the cursor or selecting any alternate branch.
+/// - Stale generation CAS conflict terminates the round with `CasConflict`
+///   without falling back to another branch, emitting events, or writing Git.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_round_error_no_git_write() {
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            AdvertisedOid, GithubSyncCursorStorage, PollAdvertiseError, PollAdvertiser,
+            PollClassification, PollOnceError, PollOnceVerdict, PollRecoverIdleOutcome,
+            PollRoundDispatchOutcome, PollRoundError, PollSnapshot, b3_it::StorageConnector,
+            dispatch_poll_verdict, run_poll_round,
+        },
+    };
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    use tokio_util::sync::CancellationToken;
+
+    struct FailingAdvertiser;
+    impl PollAdvertiser for FailingAdvertiser {
+        fn advertise_main_tip<'a>(
+            &'a self,
+            _remote: &'a str,
+            _cancel: &'a CancellationToken,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<AdvertisedOid, PollAdvertiseError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            Box::pin(async {
+                Err(PollAdvertiseError::Connect {
+                    message: "injected advertise outage".to_owned(),
+                })
+            })
+        }
+    }
+
+    let _hold = IT_HOLD.lock().await;
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let c1 = "1".repeat(40);
+    let binding = GithubSyncBinding {
+        id: "bind-ox132-err".to_owned(),
+        path: "/org/ox132-err".to_owned(),
+        remote: "acme/ox132-err".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        bindings: vec![binding.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    {
+        let mono = storage.mono_storage();
+        mono.base
+            .get_connection()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO github_sync_cursor \
+                     (binding_id, path, remote, last_pushed, generation, state, park_reason) \
+                 VALUES ('bind-ox132-err', '/org/ox132-err', 'acme/ox132-err', $1, 10, 'parked', 'remote_diverged:observed=3333333333333333333333333333333333333333')",
+                [c1.clone().into()],
+            ))
+            .await
+            .expect("seed cursor");
+    }
+    let before = cursor_storage
+        .get_cursor("bind-ox132-err")
+        .await
+        .unwrap()
+        .unwrap();
+
+    let delivered = Arc::new(Mutex::new(Vec::<(String, bytes::Bytes)>::new()));
+    let emitter = build_sync_event_emitter_for_it(
+        &storage.config(),
+        "inst-ox132-err",
+        4,
+        &["/org/ox132-err"],
+        Arc::new(SyncEventCaptureTransport {
+            delivered: Arc::clone(&delivered),
+        }),
+    );
+    let cancel = CancellationToken::new();
+
+    // 1. Advertise error is terminal: returns PollRoundError::Once, cursor unchanged.
+    let adv_res = run_poll_round(
+        &binding,
+        &cursor_storage,
+        &FailingAdvertiser,
+        Some(&emitter),
+        &cancel,
+    )
+    .await;
+    assert!(matches!(
+        adv_res,
+        Err(PollRoundError::Once(PollOnceError::Advertise(
+            PollAdvertiseError::Connect { .. }
+        )))
+    ));
+    assert_eq!(
+        cursor_storage
+            .get_cursor("bind-ox132-err")
+            .await
+            .unwrap()
+            .unwrap(),
+        before
+    );
+
+    // 2. Stale generation CAS failure is terminal: returns CasConflict, no alternate branch.
+    let stale_verdict = PollOnceVerdict {
+        snapshot: PollSnapshot {
+            binding_id: "bind-ox132-err".to_owned(),
+            path: "/org/ox132-err".to_owned(),
+            remote: "acme/ox132-err".to_owned(),
+            generation: 9, // stale vs persisted 10
+            is_parked: true,
+            last_pushed: Some(c1.clone()),
+            in_flight: None,
+        },
+        advertised: AdvertisedOid::Present(c1),
+        classification: PollClassification::RemoteUnchanged {
+            has_in_flight: false,
+        },
+    };
+    let cas_res = dispatch_poll_verdict(&stale_verdict, &cursor_storage, Some(&emitter))
+        .await
+        .expect("dispatch stale verdict");
+    assert!(matches!(
+        cas_res,
+        PollRoundDispatchOutcome::RecoveredToIdle(PollRecoverIdleOutcome::CasConflict { .. })
+    ));
+    assert_eq!(
+        cursor_storage
+            .get_cursor("bind-ox132-err")
+            .await
+            .unwrap()
+            .unwrap(),
+        before
+    );
+
+    emitter.shutdown().await;
+    assert!(delivered.lock().unwrap().is_empty());
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}
+
+/// `OX-59` VER-1 (AC-1..AC-3):
+/// - Disabled config spawns zero poller tasks and issues zero SSH advertisements.
+/// - Enabled config spawns a single poller consuming `OX-95` ticks and running
+///   `OX-121`/`OX-132` poll rounds at `OX-55`'s `poll_interval_seconds` cadence
+///   (verified with `tokio::time::pause()` fake clock).
+/// - Repeated start while active returns `None` (no second poller).
+/// - Shutdown cancels and joins cleanly, leaving zero background tasks issuing
+///   advertisements after shutdown.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_service_cadence_shutdown_and_disabled() {
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            AdvertisedOid, GithubSyncCursorStorage, GithubSyncPollerService, PollAdvertiseError,
+            PollAdvertiser, PollClock, b3_it::StorageConnector,
+        },
+    };
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    use tokio_util::sync::CancellationToken;
+
+    struct FakePollClock {
+        now_secs: std::sync::atomic::AtomicU64,
+        notify: tokio::sync::Notify,
+    }
+
+    impl FakePollClock {
+        fn new() -> Self {
+            Self {
+                now_secs: std::sync::atomic::AtomicU64::new(0),
+                notify: tokio::sync::Notify::new(),
+            }
+        }
+
+        fn advance(&self, secs: u64) {
+            self.now_secs
+                .fetch_add(secs, std::sync::atomic::Ordering::SeqCst);
+            self.notify.notify_waiters();
+        }
+    }
+
+    impl PollClock for FakePollClock {
+        fn now(&self) -> Duration {
+            Duration::from_secs(self.now_secs.load(std::sync::atomic::Ordering::SeqCst))
+        }
+
+        fn sleep<'a>(
+            &'a self,
+            duration: Duration,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'a>> {
+            let target = self
+                .now_secs
+                .load(std::sync::atomic::Ordering::SeqCst)
+                .saturating_add(duration.as_secs());
+            Box::pin(async move {
+                loop {
+                    if self.now_secs.load(std::sync::atomic::Ordering::SeqCst) >= target {
+                        return;
+                    }
+                    self.notify.notified().await;
+                }
+            })
+        }
+    }
+
+    struct CountingAdvertiser {
+        tip: Arc<Mutex<String>>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+        notify: Arc<tokio::sync::Notify>,
+    }
+
+    impl PollAdvertiser for CountingAdvertiser {
+        fn advertise_main_tip<'a>(
+            &'a self,
+            _remote: &'a str,
+            cancel: &'a CancellationToken,
+        ) -> std::pin::Pin<
+            Box<
+                dyn std::future::Future<Output = Result<AdvertisedOid, PollAdvertiseError>>
+                    + Send
+                    + 'a,
+            >,
+        > {
+            let tip = Arc::clone(&self.tip);
+            let calls = Arc::clone(&self.calls);
+            let notify = Arc::clone(&self.notify);
+            Box::pin(async move {
+                if cancel.is_cancelled() {
+                    return Err(PollAdvertiseError::Cancelled);
+                }
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                notify.notify_waiters();
+                let current = tip.lock().unwrap().clone();
+                Ok(AdvertisedOid::from_raw_tip(&current))
+            })
+        }
+    }
+
+    let _hold = IT_HOLD.lock().await;
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let c1 = "1".repeat(40);
+    let c3 = "3".repeat(40);
+    let binding = GithubSyncBinding {
+        id: "bind-ox59-cadence".to_owned(),
+        path: "/org/ox59-cadence".to_owned(),
+        remote: "acme/ox59-cadence".to_owned(),
+    };
+
+    // 1. Disabled config -> returns None, zero advertise calls.
+    let disabled_cfg = GithubSyncConfig {
+        enabled: false,
+        poll_interval_seconds: 10,
+        bindings: vec![binding.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), disabled_cfg.clone()).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    let tip = Arc::new(Mutex::new(c3.clone()));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let notify = Arc::new(tokio::sync::Notify::new());
+    let advertiser: Arc<dyn PollAdvertiser> = Arc::new(CountingAdvertiser {
+        tip: Arc::clone(&tip),
+        calls: Arc::clone(&calls),
+        notify: Arc::clone(&notify),
+    });
+    let fake_clock = Arc::new(FakePollClock::new());
+
+    let disabled_poller = Arc::new(GithubSyncPollerService::with_advertiser_and_clock(
+        disabled_cfg,
+        cursor_storage.clone(),
+        Arc::clone(&advertiser),
+        fake_clock.clone(),
+        None,
+    ));
+    let disabled_shutdown = CancellationToken::new();
+    assert!(
+        disabled_poller
+            .clone()
+            .spawn_background(disabled_shutdown)
+            .is_none(),
+        "disabled config must not spawn poller task"
+    );
+    assert!(!disabled_poller.is_running());
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    // Seed idle cursor with `last_pushed = c1` so tick 1 observes third OID `c3` and parks it.
+    {
+        let mono = storage.mono_storage();
+        mono.base
+            .get_connection()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO github_sync_cursor \
+                     (binding_id, path, remote, last_pushed, generation, state) \
+                 VALUES ('bind-ox59-cadence', '/org/ox59-cadence', 'acme/ox59-cadence', $1, 1, 'idle')",
+                [c1.clone().into()],
+            ))
+            .await
+            .expect("seed cursor");
+    }
+
+    // 2. Enabled config with fake clock: cadence = 10s, singleton enforced, clean shutdown.
+    let enabled_cfg = GithubSyncConfig {
+        enabled: true,
+        poll_interval_seconds: 10,
+        bindings: vec![binding],
+        ..GithubSyncConfig::default()
+    };
+    let poller = Arc::new(GithubSyncPollerService::with_advertiser_and_clock(
+        enabled_cfg,
+        cursor_storage.clone(),
+        advertiser,
+        fake_clock.clone(),
+        None,
+    ));
+    let shutdown = CancellationToken::new();
+    let handle = poller
+        .clone()
+        .spawn_background(shutdown.clone())
+        .expect("enabled poller spawns once");
+    assert!(poller.is_running());
+
+    // AC-3: Repeated start while running does NOT spawn a second poller.
+    assert!(
+        poller.clone().spawn_background(shutdown.clone()).is_none(),
+        "AC-3: repeated start must not create a second poller"
+    );
+
+    // Wait for tick 1 (t = 0s) to execute and park cursor via OX-121/OX-127.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(cur) = cursor_storage
+                .get_cursor("bind-ox59-cadence")
+                .await
+                .unwrap()
+                && cur.state == "parked"
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("tick 1 parks cursor");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Advance fake clock 9s (< 10s interval): still 1 advertise call.
+    fake_clock.advance(9);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // Restore remote tip to `c1`, then advance 2s (total 11s >= 10s): tick 2 fires
+    // and recovers parked -> idle via OX-132/OX-63!
+    *tip.lock().unwrap() = c1.clone();
+    fake_clock.advance(2);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(cur) = cursor_storage
+                .get_cursor("bind-ox59-cadence")
+                .await
+                .unwrap()
+                && cur.state == "idle"
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("tick 2 recovers parked -> idle");
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    // AC-2 & AC-3: Shutdown joins cleanly and leaves zero further advertise calls.
+    GithubSyncPollerService::shutdown_and_join(handle, &shutdown, Duration::from_secs(2))
+        .await
+        .expect("poller shutdown clean");
+    assert!(!poller.is_running());
+
+    fake_clock.advance(60);
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        calls.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "AC-3: no SSH advertisements may run after shutdown"
+    );
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}
+
+/// `OX-59` VER-2 (AC-2, AC-3):
+/// - Real SSH server accepts `git-receive-pack` exec and stalls before sending
+///   any ref advertisement (blocking `SshPollAdvertiser` indefinitely while
+///   `advertise_timeout_seconds = 30`).
+/// - Cancelling shutdown propagates immediately into the blocked SSH advertise
+///   (`abort_transport()`), joins the poller within a tight deadline (<< 30s),
+///   and leaves zero subsequent SSH connections.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_shutdown_blocked_advertisement_joins() {
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{GithubSyncCursorStorage, GithubSyncPollerService},
+    };
+    use russh::server::{Auth, ChannelOpenHandle, Msg, Server as _, Session};
+    use russh::{Channel, ChannelId};
+    use tokio_util::sync::CancellationToken;
+
+    #[derive(Clone)]
+    struct StallingAdvertiseServer {
+        user: String,
+        public: russh::keys::PublicKey,
+        exec_started: Arc<tokio::sync::Notify>,
+        exec_count: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl russh::server::Server for StallingAdvertiseServer {
+        type Handler = Self;
+        fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self::Handler {
+            self.clone()
+        }
+    }
+
+    impl russh::server::Handler for StallingAdvertiseServer {
+        type Error = russh::Error;
+
+        async fn auth_publickey(
+            &mut self,
+            user: &str,
+            public_key: russh::server::VerifiedPublicKey<'_>,
+        ) -> Result<Auth, Self::Error> {
+            if user == self.user
+                && *public_key.algorithm == self.public.algorithm()
+                && public_key.public_key.key_data() == self.public.key_data()
+            {
+                Ok(Auth::Accept)
+            } else {
+                Ok(Auth::reject())
+            }
+        }
+
+        async fn channel_open_session(
+            &mut self,
+            _channel: Channel<Msg>,
+            reply: ChannelOpenHandle,
+            _session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            reply.accept().await;
+            Ok(())
+        }
+
+        async fn exec_request(
+            &mut self,
+            channel: ChannelId,
+            _data: &[u8],
+            session: &mut Session,
+        ) -> Result<(), Self::Error> {
+            session.channel_success(channel)?;
+            self.exec_count
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.exec_started.notify_waiters();
+            // Intentionally send NO ref advertisement and keep the channel open so
+            // the poller blocks inside SSH advertise until shutdown cancellation.
+            Ok(())
+        }
+    }
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+
+    let host_key =
+        russh::keys::PrivateKey::random(&mut rand::rng(), russh::keys::Algorithm::Ed25519)
+            .expect("generate host key");
+    let host_pub = host_key
+        .public_key()
+        .to_openssh()
+        .expect("host pub openssh");
+    let ssh_cfg = Arc::new(russh::server::Config {
+        keys: vec![host_key],
+        ..Default::default()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ssh");
+    let ssh_addr = listener.local_addr().unwrap();
+
+    let exec_started = Arc::new(tokio::sync::Notify::new());
+    let exec_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut srv = StallingAdvertiseServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        exec_started: Arc::clone(&exec_started),
+        exec_count: Arc::clone(&exec_count),
+    };
+    let server_task = tokio::spawn(async move {
+        let _ = srv.run_on_socket(ssh_cfg, &listener).await;
+    });
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let binding = GithubSyncBinding {
+        id: "bind-ox59-stall".to_owned(),
+        path: "/org/ox59-stall".to_owned(),
+        remote: "acme/ox59-stall".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: ssh_addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        advertise_timeout_seconds: 30,
+        poll_interval_seconds: 10,
+        bindings: vec![binding],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    let poller = Arc::new(GithubSyncPollerService::new(sync_cfg, cursor_storage, None));
+    let shutdown = CancellationToken::new();
+    let handle = poller
+        .clone()
+        .spawn_background(shutdown.clone())
+        .expect("poller spawns");
+
+    // Wait until the poller is actively blocked inside the SSH ref-advertisement read.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while exec_count.load(std::sync::atomic::Ordering::SeqCst) == 0 {
+            exec_started.notified().await;
+        }
+    })
+    .await
+    .expect("poller must reach stalled SSH advertise");
+    assert_eq!(exec_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    // AC-2: Shutdown cancels blocked advertise and joins well before the 30s advertise timeout!
+    let t0 = std::time::Instant::now();
+    GithubSyncPollerService::shutdown_and_join(handle, &shutdown, Duration::from_secs(4))
+        .await
+        .expect("blocked advertise must join within shutdown deadline");
+    assert!(
+        t0.elapsed() < Duration::from_secs(4),
+        "shutdown took too long: {:?}",
+        t0.elapsed()
+    );
+    assert!(!poller.is_running());
+
+    // AC-3: No new SSH attempts after shutdown.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(exec_count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    server_task.abort();
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}
+
+/// `OX-21` VER-1 (AC-1..AC-3):
+/// - Running `scripts/github-sync-live.sh` without `MEGA_TEST_GITHUB_LIVE=1`
+///   (unset, `"0"`, `"true"`) fails non-zero before any REST or SSH request
+///   with `guard_stage=opt_in` / `guard_reason=missing_explicit_opt_in`.
+/// - Even with `MEGA_TEST_GITHUB_LIVE=1` and non-empty test PAT/namespace
+///   present in the environment, pre-OX-238 live modes fail closed before any
+///   REST or SSH request (`guard_stage=dispatch`), with zero TCP connections
+///   observed on mock REST/SSH listeners and zero credential leakage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_opt_in_isolation() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    assert!(script.is_file(), "runner script missing at {script:?}");
+
+    // Spin up mock loopback REST and SSH TCP listeners to assert ZERO connections.
+    let rest_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock rest");
+    let rest_addr = rest_listener.local_addr().unwrap();
+    let ssh_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock ssh");
+    let ssh_addr = ssh_listener.local_addr().unwrap();
+
+    let rest_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ssh_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rest_hits_c = Arc::clone(&rest_hits);
+    let rest_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = rest_listener.accept().await {
+            rest_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let ssh_hits_c = Arc::clone(&ssh_hits);
+    let ssh_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = ssh_listener.accept().await {
+            ssh_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    let sentinel_pat = "ghp_ox21_sentinel_never_leak_9999";
+
+    // AC-1: Missing or non-"1" MEGA_TEST_GITHUB_LIVE fails closed at opt_in.
+    for opt_in in [None, Some(""), Some("0"), Some("true")] {
+        let mut cmd = std::process::Command::new(&script);
+        cmd.arg("--worker-first-push")
+            .env_remove("MEGA_TEST_GITHUB_LIVE")
+            .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+            .env("MEGA_TEST_GITHUB_NAMESPACE", "example-owner")
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{rest_addr}"))
+            .env("MEGA_TEST_GITHUB_SSH_HOST", ssh_addr.to_string());
+        if let Some(val) = opt_in {
+            cmd.env("MEGA_TEST_GITHUB_LIVE", val);
+        }
+        let out = cmd.output().expect("execute github-sync-live.sh");
+        assert!(
+            !out.status.success(),
+            "expected non-zero exit for opt_in={opt_in:?}"
+        );
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains("guard_stage=opt_in")
+                && combined.contains("guard_reason=missing_explicit_opt_in"),
+            "unexpected output for opt_in={opt_in:?}: {combined}"
+        );
+        assert!(
+            !combined.contains(sentinel_pat),
+            "sentinel PAT leaked in output"
+        );
+    }
+
+    // AC-3: With MEGA_TEST_GITHUB_LIVE=1, pre-OX-238 dispatch gate still fails
+    // non-zero before any network call across all live modes.
+    for mode in ["--worker-first-push", "--worker-incremental-push", "--live"] {
+        let out = std::process::Command::new(&script)
+            .arg(mode)
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+            .env("MEGA_TEST_GITHUB_NAMESPACE", "example-owner")
+            .env("MEGA_TEST_GITHUB_NAMESPACE_KIND", "personal")
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{rest_addr}"))
+            .env("MEGA_TEST_GITHUB_SSH_HOST", ssh_addr.to_string())
+            .output()
+            .expect("execute github-sync-live.sh");
+        assert!(
+            !out.status.success(),
+            "pre-OX-238 live mode {mode} must fail non-zero"
+        );
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains("guard_stage=dispatch")
+                && combined.contains("guard_reason=live_dispatch_disabled_until_ox238"),
+            "unexpected output for mode={mode}: {combined}"
+        );
+        assert!(
+            !combined.contains(sentinel_pat),
+            "sentinel PAT leaked in output"
+        );
+    }
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(
+        rest_hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "AC-1/AC-3: mock REST listener must observe zero requests"
+    );
+    assert_eq!(
+        ssh_hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "AC-1/AC-3: mock SSH listener must observe zero requests"
+    );
+
+    rest_task.abort();
+    ssh_task.abort();
+}
+
+/// `OX-119` VER-1 (AC-1..AC-2):
+/// - Explicit opt-in with missing or whitespace-only `MEGA_TEST_GITHUB_TOKEN`
+///   fails closed at `guard_stage=credentials` with zero REST/SSH requests.
+/// - Non-empty PAT passes `credentials` preflight without printing the secret
+///   and still hits `OX-21`'s pre-OX-238 `guard_stage=dispatch` gate with zero
+///   REST/SSH requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_credentials_preflight_no_requests() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+
+    let rest_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock rest");
+    let rest_addr = rest_listener.local_addr().unwrap();
+    let ssh_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock ssh");
+    let ssh_addr = ssh_listener.local_addr().unwrap();
+
+    let rest_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ssh_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rest_hits_c = Arc::clone(&rest_hits);
+    let rest_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = rest_listener.accept().await {
+            rest_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let ssh_hits_c = Arc::clone(&ssh_hits);
+    let ssh_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = ssh_listener.accept().await {
+            ssh_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    // AC-1: Missing or whitespace-only PAT fails closed at `credentials`.
+    for pat_case in [None, Some(""), Some("   \t\n  ")] {
+        let mut cmd = std::process::Command::new(&script);
+        cmd.arg("--worker-first-push")
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env_remove("MEGA_TEST_GITHUB_TOKEN")
+            .env("MEGA_TEST_GITHUB_NAMESPACE", "example-owner")
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{rest_addr}"))
+            .env("MEGA_TEST_GITHUB_SSH_HOST", ssh_addr.to_string());
+        if let Some(val) = pat_case {
+            cmd.env("MEGA_TEST_GITHUB_TOKEN", val);
+        }
+        let out = cmd.output().expect("execute github-sync-live.sh");
+        assert!(
+            !out.status.success(),
+            "missing/blank PAT {pat_case:?} must exit non-zero"
+        );
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains("guard_stage=credentials")
+                && combined.contains("guard_reason=missing_or_blank_pat")
+                && combined.contains("MEGA_TEST_GITHUB_TOKEN"),
+            "unexpected output for pat_case={pat_case:?}: {combined}"
+        );
+    }
+
+    // AC-2: Valid non-empty PAT passes `credentials` preflight without leaking PAT,
+    // and remains blocked by `OX-21`'s `dispatch` gate with zero network calls.
+    let sentinel_pat = "ghp_ox119_secret_token_never_echo";
+    let out_ok = std::process::Command::new(&script)
+        .arg("--worker-first-push")
+        .env("MEGA_TEST_GITHUB_LIVE", "1")
+        .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+        .env("MEGA_TEST_GITHUB_NAMESPACE", "example-owner")
+        .env("MEGA_TEST_GITHUB_NAMESPACE_KIND", "personal")
+        .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{rest_addr}"))
+        .env("MEGA_TEST_GITHUB_SSH_HOST", ssh_addr.to_string())
+        .output()
+        .expect("execute github-sync-live.sh");
+    assert!(!out_ok.status.success());
+    let combined_ok = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&out_ok.stdout),
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    assert!(
+        combined_ok.contains("guard_stage=dispatch")
+            && combined_ok.contains("guard_reason=live_dispatch_disabled_until_ox238"),
+        "expected OX-21 dispatch gate after PAT preflight: {combined_ok}"
+    );
+    assert!(
+        !combined_ok.contains(sentinel_pat),
+        "PAT secret must never be echoed in diagnostics"
+    );
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(rest_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(ssh_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    rest_task.abort();
+    ssh_task.abort();
+}
+
+/// `OX-149` VER-1 (AC-1..AC-3):
+/// - Missing or whitespace-only `MEGA_TEST_GITHUB_NAMESPACE` fails closed at
+///   `guard_stage=namespace_syntax` with zero REST/SSH requests.
+/// - Slugs containing slashes, URL injection, leading/trailing hyphens,
+///   length > 39, or control characters fail closed at `namespace_syntax`
+///   without echoing the raw value and with zero REST/SSH requests.
+/// - Valid single-segment personal/org slugs pass `namespace_syntax` without
+///   echoing the raw value and proceed to the next guard (`dispatch` until
+///   `OX-147`/`OX-238`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_namespace_syntax_preflight() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+
+    let rest_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock rest");
+    let rest_addr = rest_listener.local_addr().unwrap();
+    let ssh_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock ssh");
+    let ssh_addr = ssh_listener.local_addr().unwrap();
+
+    let rest_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ssh_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rest_hits_c = Arc::clone(&rest_hits);
+    let rest_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = rest_listener.accept().await {
+            rest_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let ssh_hits_c = Arc::clone(&ssh_hits);
+    let ssh_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = ssh_listener.accept().await {
+            ssh_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    let sentinel_pat = "ghp_ox149_secret_never_echo";
+
+    // AC-1: Missing or blank namespace rejected before any network call.
+    for blank in [None, Some(""), Some("  \t\n ")] {
+        let mut cmd = std::process::Command::new(&script);
+        cmd.arg("--worker-first-push")
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+            .env_remove("MEGA_TEST_GITHUB_NAMESPACE")
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{rest_addr}"))
+            .env("MEGA_TEST_GITHUB_SSH_HOST", ssh_addr.to_string());
+        if let Some(val) = blank {
+            cmd.env("MEGA_TEST_GITHUB_NAMESPACE", val);
+        }
+        let out = cmd.output().expect("execute github-sync-live.sh");
+        assert!(!out.status.success());
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains("guard_stage=namespace_syntax")
+                && combined.contains("guard_reason=missing_or_blank_namespace"),
+            "unexpected output for blank={blank:?}: {combined}"
+        );
+    }
+
+    // AC-2 & AC-3: Invalid slugs rejected without echoing raw input.
+    let too_long = "a".repeat(40);
+    let invalid_slugs = [
+        "owner/repo",
+        "../admin",
+        "owner?foo=bar",
+        "owner\nInjected",
+        "owner\x07bell",
+        "-leading-hyphen",
+        "trailing-hyphen-",
+        "has_underscore",
+        too_long.as_str(),
+    ];
+    for bad in invalid_slugs {
+        let out = std::process::Command::new(&script)
+            .arg("--worker-first-push")
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+            .env("MEGA_TEST_GITHUB_NAMESPACE", bad)
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{rest_addr}"))
+            .env("MEGA_TEST_GITHUB_SSH_HOST", ssh_addr.to_string())
+            .output()
+            .expect("execute github-sync-live.sh");
+        assert!(!out.status.success(), "bad slug {bad:?} must fail");
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains("guard_stage=namespace_syntax")
+                && combined.contains("guard_reason=invalid_namespace_syntax"),
+            "unexpected output for bad={bad:?}: {combined}"
+        );
+        assert!(
+            !combined.contains(bad),
+            "AC-3: diagnostic must not echo raw namespace {bad:?}: {combined}"
+        );
+        assert!(!combined.contains(sentinel_pat));
+    }
+
+    // AC-3: Valid single-segment personal/org slugs pass `namespace_syntax` without echoing raw value.
+    let max_len_slug = "a".repeat(39);
+    for good in [
+        "a",
+        "personal-user-1",
+        "Acme-Org-2026",
+        max_len_slug.as_str(),
+    ] {
+        let out = std::process::Command::new(&script)
+            .arg("--worker-first-push")
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+            .env("MEGA_TEST_GITHUB_NAMESPACE", good)
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{rest_addr}"))
+            .env("MEGA_TEST_GITHUB_SSH_HOST", ssh_addr.to_string())
+            .output()
+            .expect("execute github-sync-live.sh");
+        assert!(!out.status.success());
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !combined.contains("guard_stage=namespace_syntax"),
+            "valid slug {good:?} must pass namespace_syntax: {combined}"
+        );
+        assert!(
+            !combined.contains(good) || good.len() == 1,
+            "AC-3: diagnostic must not echo raw namespace {good:?}: {combined}"
+        );
+        assert!(!combined.contains(sentinel_pat));
+    }
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(rest_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(ssh_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    rest_task.abort();
+    ssh_task.abort();
+}
+
+/// `OX-147` VER-1 (AC-1..AC-2):
+/// - Missing, whitespace-only, or unknown `MEGA_TEST_GITHUB_NAMESPACE_KIND`
+///   fails closed at `guard_stage=namespace_kind` with zero REST/SSH requests.
+/// - Valid `"personal"` and `"org"` normalize strictly to typed `personal`/`org`
+///   values for `OX-97`, without echoing any credentials and with zero network
+///   requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_namespace_kind_guard() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+
+    let rest_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock rest");
+    let rest_addr = rest_listener.local_addr().unwrap();
+    let ssh_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock ssh");
+    let ssh_addr = ssh_listener.local_addr().unwrap();
+
+    let rest_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ssh_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rest_hits_c = Arc::clone(&rest_hits);
+    let rest_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = rest_listener.accept().await {
+            rest_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let ssh_hits_c = Arc::clone(&ssh_hits);
+    let ssh_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = ssh_listener.accept().await {
+            ssh_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    let sentinel_pat = "ghp_ox147_secret_never_echo";
+
+    // AC-1: Missing, blank, or unknown kind fails closed before any network call.
+    for (kind_opt, expected_reason) in [
+        (None, "missing_or_blank_namespace_kind"),
+        (Some(""), "missing_or_blank_namespace_kind"),
+        (Some("  \t "), "missing_or_blank_namespace_kind"),
+        (Some("user"), "invalid_namespace_kind"),
+        (Some("organization"), "invalid_namespace_kind"),
+        (Some("Personal"), "invalid_namespace_kind"),
+        (Some("ORG"), "invalid_namespace_kind"),
+    ] {
+        let mut cmd = std::process::Command::new(&script);
+        cmd.arg("--worker-first-push")
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+            .env("MEGA_TEST_GITHUB_NAMESPACE", "example-owner")
+            .env_remove("MEGA_TEST_GITHUB_NAMESPACE_KIND")
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{rest_addr}"))
+            .env("MEGA_TEST_GITHUB_SSH_HOST", ssh_addr.to_string());
+        if let Some(val) = kind_opt {
+            cmd.env("MEGA_TEST_GITHUB_NAMESPACE_KIND", val);
+        }
+        let out = cmd.output().expect("execute github-sync-live.sh");
+        assert!(!out.status.success(), "kind={kind_opt:?} must fail");
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains("guard_stage=namespace_kind")
+                && combined.contains(&format!("guard_reason={expected_reason}")),
+            "unexpected output for kind={kind_opt:?}: {combined}"
+        );
+        assert!(!combined.contains(sentinel_pat));
+    }
+
+    // AC-2: Valid `personal` and `org` normalize cleanly without echoing PAT.
+    for valid in ["personal", "org"] {
+        let out = std::process::Command::new(&script)
+            .arg("--preflight-namespace-kind")
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+            .env("MEGA_TEST_GITHUB_NAMESPACE", "example-owner")
+            .env("MEGA_TEST_GITHUB_NAMESPACE_KIND", valid)
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{rest_addr}"))
+            .env("MEGA_TEST_GITHUB_SSH_HOST", ssh_addr.to_string())
+            .output()
+            .expect("execute preflight-namespace-kind");
+        assert!(out.status.success(), "valid kind={valid} must succeed");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(stdout.trim(), format!("namespace_kind={valid}"));
+        assert!(!stdout.contains(sentinel_pat) && !stderr.contains(sentinel_pat));
+    }
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(rest_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(ssh_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    rest_task.abort();
+    ssh_task.abort();
+}
+
+/// `OX-97` VER-1 (AC-1..AC-2):
+/// - `personal` kind selects pure route `POST /user/repos` with zero REST/SSH requests.
+/// - `org` kind selects pure route `POST /orgs/{namespace}/repos` with zero REST/SSH requests.
+/// - Neither route echoes credentials or initiates network I/O.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_namespace_route_selection() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+
+    let rest_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock rest");
+    let rest_addr = rest_listener.local_addr().unwrap();
+    let ssh_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock ssh");
+    let ssh_addr = ssh_listener.local_addr().unwrap();
+
+    let rest_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ssh_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rest_hits_c = Arc::clone(&rest_hits);
+    let rest_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = rest_listener.accept().await {
+            rest_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let ssh_hits_c = Arc::clone(&ssh_hits);
+    let ssh_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = ssh_listener.accept().await {
+            ssh_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    let sentinel_pat = "ghp_ox97_secret_never_echo";
+
+    // AC-1: `personal` -> `POST /user/repos`.
+    let out_personal = std::process::Command::new(&script)
+        .arg("--preflight-route")
+        .env("MEGA_TEST_GITHUB_LIVE", "1")
+        .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+        .env("MEGA_TEST_GITHUB_NAMESPACE", "alice-dev")
+        .env("MEGA_TEST_GITHUB_NAMESPACE_KIND", "personal")
+        .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{rest_addr}"))
+        .env("MEGA_TEST_GITHUB_SSH_HOST", ssh_addr.to_string())
+        .output()
+        .expect("execute preflight-route personal");
+    assert!(out_personal.status.success());
+    let stdout_p = String::from_utf8_lossy(&out_personal.stdout);
+    let stderr_p = String::from_utf8_lossy(&out_personal.stderr);
+    assert_eq!(stdout_p.trim(), "create_route=POST /user/repos");
+    assert!(!stdout_p.contains(sentinel_pat) && !stderr_p.contains(sentinel_pat));
+
+    // AC-1: `org` -> `POST /orgs/{namespace}/repos`.
+    let out_org = std::process::Command::new(&script)
+        .arg("--preflight-route")
+        .env("MEGA_TEST_GITHUB_LIVE", "1")
+        .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+        .env("MEGA_TEST_GITHUB_NAMESPACE", "acme-org")
+        .env("MEGA_TEST_GITHUB_NAMESPACE_KIND", "org")
+        .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{rest_addr}"))
+        .env("MEGA_TEST_GITHUB_SSH_HOST", ssh_addr.to_string())
+        .output()
+        .expect("execute preflight-route org");
+    assert!(out_org.status.success());
+    let stdout_o = String::from_utf8_lossy(&out_org.stdout);
+    let stderr_o = String::from_utf8_lossy(&out_org.stderr);
+    assert_eq!(stdout_o.trim(), "create_route=POST /orgs/acme-org/repos");
+    assert!(!stdout_o.contains(sentinel_pat) && !stderr_o.contains(sentinel_pat));
+
+    // AC-2: Pure route selection sends zero REST/SSH requests.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(rest_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(ssh_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    rest_task.abort();
+    ssh_task.abort();
+}
+
+/// `OX-150` VER-1 (AC-1..AC-3):
+/// - Two consecutive runs generate distinct fresh UUIDs and distinct unique
+///   repository names embedding their run UUID.
+/// - Outputs immutable `expected_owner`, `expected_repo_name`, and `OX-97`
+///   route without making any REST/SSH requests or echoing credentials.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_unique_repo_name_and_identity_input() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+
+    let rest_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock rest");
+    let rest_addr = rest_listener.local_addr().unwrap();
+    let ssh_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock ssh");
+    let ssh_addr = ssh_listener.local_addr().unwrap();
+
+    let rest_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ssh_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rest_hits_c = Arc::clone(&rest_hits);
+    let rest_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = rest_listener.accept().await {
+            rest_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let ssh_hits_c = Arc::clone(&ssh_hits);
+    let ssh_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = ssh_listener.accept().await {
+            ssh_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    let sentinel_pat = "ghp_ox150_secret_never_echo";
+    let run_once = || {
+        let out = std::process::Command::new(&script)
+            .arg("--preflight-repo-identity")
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+            .env("MEGA_TEST_GITHUB_NAMESPACE", "acme-owner")
+            .env("MEGA_TEST_GITHUB_NAMESPACE_KIND", "org")
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{rest_addr}"))
+            .env("MEGA_TEST_GITHUB_SSH_HOST", ssh_addr.to_string())
+            .output()
+            .expect("execute preflight-repo-identity");
+        assert!(
+            out.status.success(),
+            "stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
+        let stderr = String::from_utf8_lossy(&out.stderr).into_owned();
+        assert!(!stdout.contains(sentinel_pat) && !stderr.contains(sentinel_pat));
+        serde_json::from_str::<serde_json::Value>(&stdout).expect("valid identity json")
+    };
+
+    let run1 = run_once();
+    let run2 = run_once();
+
+    let uuid1 = run1["run_uuid"].as_str().expect("run1 uuid");
+    let uuid2 = run2["run_uuid"].as_str().expect("run2 uuid");
+    assert!(
+        uuid::Uuid::parse_str(uuid1).is_ok(),
+        "invalid uuid1: {uuid1}"
+    );
+    assert!(
+        uuid::Uuid::parse_str(uuid2).is_ok(),
+        "invalid uuid2: {uuid2}"
+    );
+    assert_ne!(
+        uuid1, uuid2,
+        "AC-1: consecutive runs must generate distinct UUIDs"
+    );
+
+    let name1 = run1["expected_repo_name"].as_str().expect("name1");
+    let name2 = run2["expected_repo_name"].as_str().expect("name2");
+    assert!(name1.contains(uuid1), "AC-1: repo name must embed run UUID");
+    assert!(name2.contains(uuid2), "AC-1: repo name must embed run UUID");
+    assert_ne!(
+        name1, name2,
+        "AC-1: consecutive runs must not reuse repo name"
+    );
+
+    // AC-2: Expected owner/name + OX-97 route handed off cleanly.
+    assert_eq!(run1["expected_owner"], "acme-owner");
+    assert_eq!(run1["namespace_kind"], "org");
+    assert_eq!(run1["create_method"], "POST");
+    assert_eq!(run1["create_path"], "/orgs/acme-owner/repos");
+
+    // AC-3: Zero network traffic and no REST DELETE request in script.
+    let script_src = std::fs::read_to_string(&script).expect("read script");
+    assert!(
+        !script_src.contains("-X DELETE") && !script_src.contains("--request DELETE"),
+        "OX-150 must not introduce REST DELETE"
+    );
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(rest_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(ssh_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    rest_task.abort();
+    ssh_task.abort();
+}

@@ -1,8 +1,19 @@
 //! Q4 periodic poller pure classification interface and orchestration
 //! (`plan-20260920` Track 7: `OX-126` .. `OX-59`).
 
-use std::{fmt, future::Future, pin::Pin};
+use std::{
+    collections::HashSet,
+    fmt,
+    future::Future,
+    pin::Pin,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -1088,6 +1099,712 @@ pub async fn apply_poll_recover_parked_to_idle(
     }
 }
 
+/// Sealed proof that a `parked` binding carrying a durable `in_flight` intent
+/// is eligible for idempotent in-flight retry via `OX-116` (`OX-94` AC-1..AC-2).
+///
+/// Intentionally carries NO `idle` state variant so `idle + in_flight` can
+/// never be represented or produced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetryCandidate {
+    binding_id: String,
+    path: String,
+    remote: String,
+    generation: i64,
+    in_flight_new_oid: String,
+    in_flight_remote_old: String,
+    outbox_row_id: Option<i64>,
+}
+
+impl RetryCandidate {
+    pub fn binding_id(&self) -> &str {
+        &self.binding_id
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn remote(&self) -> &str {
+        &self.remote
+    }
+
+    pub fn generation(&self) -> i64 {
+        self.generation
+    }
+
+    pub fn in_flight_new_oid(&self) -> &str {
+        &self.in_flight_new_oid
+    }
+
+    pub fn in_flight_remote_old(&self) -> &str {
+        &self.in_flight_remote_old
+    }
+
+    pub fn outbox_row_id(&self) -> Option<i64> {
+        self.outbox_row_id
+    }
+}
+
+/// Pure `OX-94` eligibility predicate following `OX-126`'s I/O-free signature
+/// (`OX-94` AC-1..AC-2).
+///
+/// Returns `Some(RetryCandidate)` ONLY when:
+/// 1. `snapshot.is_parked` is `true`,
+/// 2. `snapshot.in_flight` is `Some(intent)`, and
+/// 3. `advertised` equals `last_pushed` (or `AbsentOrZero` for a first-create
+///    intent with `last_pushed == None` and all-zero `intent.remote_old`).
+///
+/// Any other advertised tip, non-parked binding, or binding without `in_flight`
+/// returns `None` without mutating any state.
+pub fn classify_parked_intent_retry(
+    snapshot: &PollSnapshot,
+    advertised: &AdvertisedOid,
+) -> Option<RetryCandidate> {
+    if !snapshot.is_parked {
+        return None;
+    }
+    let intent = snapshot.in_flight.as_ref()?;
+    if Q4PollClassifier::classify(snapshot, advertised)
+        != (PollClassification::RemoteUnchanged {
+            has_in_flight: true,
+        })
+    {
+        return None;
+    }
+    let matches_expected_base = match (&snapshot.last_pushed, advertised) {
+        (Some(last), AdvertisedOid::Present(tip)) => {
+            !is_all_zero_oid(last) && tip == last && intent.remote_old == *last
+        }
+        (None, AdvertisedOid::AbsentOrZero) => is_all_zero_oid(&intent.remote_old),
+        _ => false,
+    };
+    if !matches_expected_base {
+        return None;
+    }
+    Some(RetryCandidate {
+        binding_id: snapshot.binding_id.clone(),
+        path: snapshot.path.clone(),
+        remote: snapshot.remote.clone(),
+        generation: snapshot.generation,
+        in_flight_new_oid: intent.new_oid.clone(),
+        in_flight_remote_old: intent.remote_old.clone(),
+        outbox_row_id: intent.outbox_row_id,
+    })
+}
+
+/// Pure `OX-94` eligibility wrapper over a single-round poll result: any
+/// advertise or cursor read error returns `None` (`OX-94` AC-2).
+pub fn classify_parked_intent_retry_from_result(
+    result: Result<&PollOnceVerdict, &PollOnceError>,
+) -> Option<RetryCandidate> {
+    let verdict = result.ok()?;
+    classify_parked_intent_retry(&verdict.snapshot, &verdict.advertised)
+}
+
+/// Outcome of `OX-116`'s identity/generation CAS promoting a `parked` binding's
+/// preserved `in_flight` intent back to retryable `in_flight` (`OX-116` AC-1..AC-4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollRetryPromoteOutcome {
+    /// Atomically promoted `parked -> in_flight` while preserving the exact
+    /// original `in_flight_*` tuple and durable command identity.
+    PromotedToInFlight {
+        cursor: Box<github_sync_cursor::Model>,
+    },
+    /// Identity/generation CAS failed due to stale generation or concurrent
+    /// worker/operator mutation; current cursor state preserved (`OX-116` AC-3).
+    CasConflict { reason: String },
+}
+
+/// Promote a `parked` binding carrying a preserved `in_flight` intent back to
+/// retryable `in_flight`, accepting ONLY an `OX-94` sealed [`RetryCandidate`]
+/// (`OX-116` AC-1..AC-4).
+///
+/// Reuses the exact original command identity without creating any new intent
+/// or outbox row and holds zero SSH or Git write handles.
+pub async fn apply_poll_parked_intent_retry(
+    candidate: &RetryCandidate,
+    cursor_storage: &GithubSyncCursorStorage,
+) -> Result<PollRetryPromoteOutcome, CursorStorageError> {
+    match cursor_storage
+        .poll_promote_parked_intent_cas(
+            candidate.binding_id(),
+            candidate.remote(),
+            candidate.generation(),
+            candidate.in_flight_new_oid(),
+            candidate.in_flight_remote_old(),
+            candidate.outbox_row_id(),
+        )
+        .await
+    {
+        Ok(cursor) => Ok(PollRetryPromoteOutcome::PromotedToInFlight {
+            cursor: Box::new(cursor),
+        }),
+        Err(CursorStorageError::PreconditionMismatch { reason, .. }) => {
+            Ok(PollRetryPromoteOutcome::CasConflict { reason })
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Typed error returned by a full Q4 poll round (`OX-121` / `OX-132`).
+#[derive(Debug)]
+pub enum PollRoundError {
+    /// Read-only advertise or cursor snapshot read failed before dispatch.
+    Once(PollOnceError),
+    /// Cursor CAS storage error (database I/O failure).
+    CursorCas(CursorStorageError),
+}
+
+impl fmt::Display for PollRoundError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Once(err) => write!(f, "poll round once failed: {err}"),
+            Self::CursorCas(err) => write!(f, "poll round cursor CAS failed: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for PollRoundError {}
+
+/// Result of dispatching a single read-only `OX-61` [`PollOnceVerdict`] through
+/// `OX-121`/`OX-132`'s exhaustive Q4 state-transition dispatcher.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollRoundDispatchOutcome {
+    /// `SelfComplete` dispatched to `OX-100` (+ best-effort `OX-93` event on commit).
+    SelfComplete {
+        outcome: PollSelfCompleteOutcome,
+        event_disposition: Option<AdmissionDisposition>,
+    },
+    /// `RemoteDiverged` with active `in_flight` dispatched to `OX-92`
+    /// (+ best-effort `OX-93` event on commit).
+    ParkedWithIntent {
+        outcome: PollParkOutcome,
+        event_disposition: Option<AdmissionDisposition>,
+    },
+    /// `RemoteDiverged` without `in_flight` dispatched to `OX-127`
+    /// (+ best-effort `OX-93` event on commit).
+    ParkedWithoutIntent {
+        outcome: PollParkOutcome,
+        event_disposition: Option<AdmissionDisposition>,
+    },
+    /// `RemoteUnchanged` on a `parked` binding without `in_flight` dispatched
+    /// to `OX-63` (`parked -> idle`, eventless per `OX-104`, `OX-132` AC-1).
+    RecoveredToIdle(PollRecoverIdleOutcome),
+    /// `RemoteUnchanged` on a `parked` binding with `in_flight` passed `OX-94`
+    /// eligibility and dispatched to `OX-116` (`parked -> in_flight`, `OX-132` AC-2).
+    PromotedParkedIntent(PollRetryPromoteOutcome),
+    /// No cursor transition applied in this round (non-parked `RemoteUnchanged`,
+    /// `FirstCreate`, ineligible `RemoteUnchanged`, or already-`parked`
+    /// `RemoteDiverged`).
+    NoTransition,
+}
+
+/// Exhaustive single-round Q4 verdict dispatcher (`OX-121` AC-1..AC-4,
+/// `OX-132` AC-1..AC-4).
+///
+/// Performs a single exhaustive `match` on `verdict.classification`, executing
+/// at most ONE cursor transition (`OX-100`, `OX-92`, `OX-127`, `OX-63`, or
+/// `OX-94` + `OX-116`). CAS conflict or storage errors are terminal with zero
+/// fallback to another branch. Holds zero SSH or Git write handles.
+pub async fn dispatch_poll_verdict(
+    verdict: &PollOnceVerdict,
+    cursor_storage: &GithubSyncCursorStorage,
+    emitter: Option<&StorageEventEmitter>,
+) -> Result<PollRoundDispatchOutcome, CursorStorageError> {
+    match &verdict.classification {
+        PollClassification::SelfComplete { .. } => {
+            let outcome = apply_poll_self_complete(verdict, cursor_storage).await?;
+            let event_disposition = emitter.and_then(|em| {
+                CommittedPollTransition::from_self_complete(&outcome)
+                    .and_then(|tx| emit_committed_poll_transition(em, &tx))
+            });
+            Ok(PollRoundDispatchOutcome::SelfComplete {
+                outcome,
+                event_disposition,
+            })
+        }
+        PollClassification::RemoteDiverged {
+            has_in_flight: true,
+            ..
+        } => {
+            let Some(diverged) = DivergedWithIntent::from_verdict(verdict) else {
+                return Ok(PollRoundDispatchOutcome::NoTransition);
+            };
+            let outcome = apply_poll_park_diverged_with_intent(&diverged, cursor_storage).await?;
+            let event_disposition = emitter.and_then(|em| {
+                CommittedPollTransition::from_park(&outcome)
+                    .and_then(|tx| emit_committed_poll_transition(em, &tx))
+            });
+            Ok(PollRoundDispatchOutcome::ParkedWithIntent {
+                outcome,
+                event_disposition,
+            })
+        }
+        PollClassification::RemoteDiverged {
+            has_in_flight: false,
+            ..
+        } => {
+            let Some(diverged) = DivergedWithoutIntent::from_verdict(verdict) else {
+                return Ok(PollRoundDispatchOutcome::NoTransition);
+            };
+            let outcome =
+                apply_poll_park_diverged_without_intent(&diverged, cursor_storage).await?;
+            let event_disposition = emitter.and_then(|em| {
+                CommittedPollTransition::from_park(&outcome)
+                    .and_then(|tx| emit_committed_poll_transition(em, &tx))
+            });
+            Ok(PollRoundDispatchOutcome::ParkedWithoutIntent {
+                outcome,
+                event_disposition,
+            })
+        }
+        PollClassification::RemoteUnchanged {
+            has_in_flight: false,
+        } if verdict.snapshot.is_parked => {
+            let outcome = apply_poll_recover_parked_to_idle(verdict, cursor_storage).await?;
+            Ok(PollRoundDispatchOutcome::RecoveredToIdle(outcome))
+        }
+        PollClassification::RemoteUnchanged {
+            has_in_flight: true,
+        } if verdict.snapshot.is_parked => {
+            let Some(candidate) =
+                classify_parked_intent_retry(&verdict.snapshot, &verdict.advertised)
+            else {
+                return Ok(PollRoundDispatchOutcome::NoTransition);
+            };
+            let outcome = apply_poll_parked_intent_retry(&candidate, cursor_storage).await?;
+            Ok(PollRoundDispatchOutcome::PromotedParkedIntent(outcome))
+        }
+        PollClassification::RemoteUnchanged { .. } | PollClassification::FirstCreate => {
+            Ok(PollRoundDispatchOutcome::NoTransition)
+        }
+    }
+}
+
+/// Execute one complete Q4 poll round (`OX-61` read-only advertise + snapshot
+/// classification followed by `OX-121` single-transition dispatch and `OX-93`
+/// best-effort event hook). Holds zero Git write handles.
+pub async fn run_poll_round(
+    binding: &GithubSyncBinding,
+    cursor_storage: &GithubSyncCursorStorage,
+    advertiser: &dyn PollAdvertiser,
+    emitter: Option<&StorageEventEmitter>,
+    cancel: &CancellationToken,
+) -> Result<PollRoundDispatchOutcome, PollRoundError> {
+    let verdict = poll_once_classify(binding, cursor_storage, advertiser, cancel)
+        .await
+        .map_err(PollRoundError::Once)?;
+    dispatch_poll_verdict(&verdict, cursor_storage, emitter)
+        .await
+        .map_err(PollRoundError::CursorCas)
+}
+
+/// Read-only binding identity emitted by `OX-95`'s [`PollTickSelector`]
+/// (`OX-95` AC-4). Holds zero GitHub, SSH, or cursor write handles.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PollBindingIdentity {
+    pub id: String,
+    pub path: String,
+    pub remote: String,
+}
+
+impl From<&GithubSyncBinding> for PollBindingIdentity {
+    fn from(binding: &GithubSyncBinding) -> Self {
+        Self {
+            id: binding.id.clone(),
+            path: binding.path.clone(),
+            remote: binding.remote.clone(),
+        }
+    }
+}
+
+/// Pure, bounded eligible-binding tick selector driven by `OX-55`'s validated
+/// `poll_interval_seconds` (`OX-95` AC-1..AC-4).
+///
+/// - Selects only bindings from an enabled `GithubSyncConfig` (AC-1).
+/// - Enforces the validated `poll_interval_seconds` between adjacent ticks (AC-2).
+/// - Bounds concurrent active polls per binding to `<= 1` (AC-3).
+/// - Emits ONLY read-only [`PollBindingIdentity`] values and holds zero SSH,
+///   GitHub, or cursor write handles (AC-4).
+#[derive(Debug, Clone)]
+pub struct PollTickSelector {
+    enabled: bool,
+    interval: Duration,
+    eligible: Vec<PollBindingIdentity>,
+    last_tick_at: Option<Duration>,
+    active_bindings: HashSet<String>,
+}
+
+impl PollTickSelector {
+    /// Construct a selector from a validated `GithubSyncConfig` (`OX-55` / `OX-95`).
+    pub fn from_config(config: &GithubSyncConfig) -> Self {
+        let eligible = if config.enabled {
+            config
+                .bindings
+                .iter()
+                .map(PollBindingIdentity::from)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            enabled: config.enabled,
+            interval: Duration::from_secs(config.poll_interval_seconds),
+            eligible,
+            last_tick_at: None,
+            active_bindings: HashSet::new(),
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    pub fn interval(&self) -> Duration {
+        self.interval
+    }
+
+    /// Current eligible binding identities (read-only).
+    pub fn eligible_bindings(&self) -> &[PollBindingIdentity] {
+        &self.eligible
+    }
+
+    /// Number of active polls tracked for `binding_id` (always `0` or `1`, AC-3).
+    pub fn active_count(&self, binding_id: &str) -> usize {
+        usize::from(self.active_bindings.contains(binding_id))
+    }
+
+    /// Duration remaining until the next tick is due relative to monotonic `now`.
+    /// Returns `None` when sync is disabled or no bindings are configured.
+    pub fn next_tick_delay(&self, now: Duration) -> Option<Duration> {
+        if !self.enabled || self.eligible.is_empty() {
+            return None;
+        }
+        match self.last_tick_at {
+            None => Some(Duration::ZERO),
+            Some(last) => Some(self.interval.saturating_sub(now.saturating_sub(last))),
+        }
+    }
+
+    /// Select eligible bindings due for polling at monotonic timestamp `now`
+    /// (`OX-95` AC-1..AC-4).
+    ///
+    /// - Returns an empty list if disabled, if no bindings are configured, or
+    ///   if `now - last_tick_at < interval`.
+    /// - Marks each returned binding active so the same binding can never have
+    ///   more than 1 active poll simultaneously; caller releases the slot via
+    ///   [`Self::mark_finished`].
+    pub fn select_due(&mut self, now: Duration) -> Vec<PollBindingIdentity> {
+        if !self.enabled || self.eligible.is_empty() {
+            return Vec::new();
+        }
+        if let Some(last) = self.last_tick_at
+            && now.saturating_sub(last) < self.interval
+        {
+            return Vec::new();
+        }
+        self.last_tick_at = Some(now);
+        let mut selected = Vec::with_capacity(self.eligible.len());
+        for binding in &self.eligible {
+            if self.active_bindings.insert(binding.id.clone()) {
+                selected.push(binding.clone());
+            }
+        }
+        selected
+    }
+
+    /// Release the active poll slot for `binding_id` once its poll round completes
+    /// or is cancelled (`OX-95` AC-3).
+    pub fn mark_finished(&mut self, binding_id: &str) {
+        self.active_bindings.remove(binding_id);
+    }
+
+    /// Refresh the eligible binding list from an updated config snapshot so
+    /// removed or disabled bindings never enter future ticks (`OX-95` AC-1).
+    pub fn refresh_eligible(&mut self, config: &GithubSyncConfig) {
+        self.enabled = config.enabled;
+        self.interval = Duration::from_secs(config.poll_interval_seconds);
+        self.eligible = if config.enabled {
+            config
+                .bindings
+                .iter()
+                .map(PollBindingIdentity::from)
+                .collect()
+        } else {
+            Vec::new()
+        };
+    }
+}
+
+/// Default bounded shutdown wait for the periodic Q4 poll service (`OX-59` AC-2).
+pub const DEFAULT_POLLER_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Monotonic clock + timer abstraction for [`GithubSyncPollerService`] so
+/// production uses `tokio::time` while tests can drive exact `OX-55` cadence
+/// deterministically (`OX-59` VER-1).
+pub trait PollClock: Send + Sync {
+    fn now(&self) -> Duration;
+    fn sleep<'a>(&'a self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+}
+
+/// Production [`PollClock`] backed by `tokio::time::Instant` and `tokio::time::sleep`.
+pub struct TokioPollClock {
+    origin: tokio::time::Instant,
+}
+
+impl Default for TokioPollClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl TokioPollClock {
+    pub fn new() -> Self {
+        Self {
+            origin: tokio::time::Instant::now(),
+        }
+    }
+}
+
+impl PollClock for TokioPollClock {
+    fn now(&self) -> Duration {
+        self.origin.elapsed()
+    }
+
+    fn sleep<'a>(&'a self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(tokio::time::sleep(duration))
+    }
+}
+
+struct PollerActiveGuard {
+    instance_flag: Arc<AtomicBool>,
+    service_flag: Option<&'static AtomicBool>,
+}
+
+impl Drop for PollerActiveGuard {
+    fn drop(&mut self) {
+        if let Some(flag) = self.service_flag {
+            flag.store(false, Ordering::SeqCst);
+        }
+        self.instance_flag.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Periodic Q4 poll background service consuming `OX-95`'s [`PollTickSelector`]
+/// ticks and dispatching each eligible binding through `OX-121`/`OX-132`'s
+/// [`run_poll_round`] (`OX-59` AC-1..AC-3).
+pub struct GithubSyncPollerService {
+    config: GithubSyncConfig,
+    cursor_storage: GithubSyncCursorStorage,
+    advertiser: Arc<dyn PollAdvertiser>,
+    clock: Arc<dyn PollClock>,
+    emitter: Option<StorageEventEmitter>,
+    running: Arc<AtomicBool>,
+}
+
+impl GithubSyncPollerService {
+    /// Construct a production periodic poller backed by `OX-115`'s pinned
+    /// [`SshPollAdvertiser`]. Passive until [`Self::spawn_background`] is called.
+    pub fn new(
+        config: GithubSyncConfig,
+        cursor_storage: GithubSyncCursorStorage,
+        emitter: Option<StorageEventEmitter>,
+    ) -> Self {
+        let advertiser: Arc<dyn PollAdvertiser> = Arc::new(SshPollAdvertiser::new(config.clone()));
+        Self::with_advertiser(config, cursor_storage, advertiser, emitter)
+    }
+
+    /// Construct a periodic poller with an injected [`PollAdvertiser`] (used by
+    /// integration tests with deterministic fake SSH).
+    pub fn with_advertiser(
+        config: GithubSyncConfig,
+        cursor_storage: GithubSyncCursorStorage,
+        advertiser: Arc<dyn PollAdvertiser>,
+        emitter: Option<StorageEventEmitter>,
+    ) -> Self {
+        Self::with_advertiser_and_clock(
+            config,
+            cursor_storage,
+            advertiser,
+            Arc::new(TokioPollClock::new()),
+            emitter,
+        )
+    }
+
+    /// Construct a periodic poller with injected [`PollAdvertiser`] and
+    /// [`PollClock`] for deterministic cadence testing (`OX-59` VER-1).
+    pub fn with_advertiser_and_clock(
+        config: GithubSyncConfig,
+        cursor_storage: GithubSyncCursorStorage,
+        advertiser: Arc<dyn PollAdvertiser>,
+        clock: Arc<dyn PollClock>,
+        emitter: Option<StorageEventEmitter>,
+    ) -> Self {
+        Self {
+            config,
+            cursor_storage,
+            advertiser,
+            clock,
+            emitter,
+            running: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.load(Ordering::SeqCst)
+    }
+
+    /// Start the single periodic poller task (`OX-59` AC-1..AC-3).
+    ///
+    /// Returns `None` if `github_sync.enabled` is `false`, `bindings` is empty,
+    /// or this poller instance is already running.
+    pub fn spawn_background(
+        self: Arc<Self>,
+        shutdown: CancellationToken,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        self.spawn_background_with_singleton(shutdown, None)
+    }
+
+    /// Start the single periodic poller task with an optional process-wide
+    /// singleton guard (`OX-59` AC-3) so repeated service startups never spawn a
+    /// second background poller.
+    pub fn spawn_background_with_singleton(
+        self: Arc<Self>,
+        shutdown: CancellationToken,
+        service_flag: Option<&'static AtomicBool>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        if !self.config.enabled || self.config.bindings.is_empty() {
+            return None;
+        }
+        if self
+            .running
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return None;
+        }
+        if let Some(flag) = service_flag
+            && flag
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+        {
+            self.running.store(false, Ordering::SeqCst);
+            return None;
+        }
+
+        let guard = PollerActiveGuard {
+            instance_flag: Arc::clone(&self.running),
+            service_flag,
+        };
+
+        Some(tokio::spawn(async move {
+            let _guard = guard;
+            let mut selector = PollTickSelector::from_config(&self.config);
+            let mut in_flight: JoinSet<(String, Result<PollRoundDispatchOutcome, PollRoundError>)> =
+                JoinSet::new();
+
+            loop {
+                if shutdown.is_cancelled() {
+                    break;
+                }
+
+                let now = self.clock.now();
+                let due = selector.select_due(now);
+                for ident in due {
+                    if shutdown.is_cancelled() {
+                        selector.mark_finished(&ident.id);
+                        break;
+                    }
+                    let binding = GithubSyncBinding {
+                        id: ident.id.clone(),
+                        path: ident.path,
+                        remote: ident.remote,
+                    };
+                    let cursor_storage = self.cursor_storage.clone();
+                    let advertiser = Arc::clone(&self.advertiser);
+                    let emitter = self.emitter.clone();
+                    let child_cancel = shutdown.child_token();
+                    in_flight.spawn(async move {
+                        let res = run_poll_round(
+                            &binding,
+                            &cursor_storage,
+                            advertiser.as_ref(),
+                            emitter.as_ref(),
+                            &child_cancel,
+                        )
+                        .await;
+                        (binding.id, res)
+                    });
+                }
+
+                let next_delay = selector.next_tick_delay(self.clock.now());
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => {
+                        break;
+                    }
+                    Some(joined) = in_flight.join_next(), if !in_flight.is_empty() => {
+                        match joined {
+                            Ok((binding_id, Ok(_outcome))) => {
+                                selector.mark_finished(&binding_id);
+                            }
+                            Ok((binding_id, Err(err))) => {
+                                selector.mark_finished(&binding_id);
+                                tracing::warn!(
+                                    binding_id = %binding_id,
+                                    error = %err,
+                                    "github_sync periodic poll round failed"
+                                );
+                            }
+                            Err(err) => {
+                                tracing::error!(error = %err, "github_sync periodic poll task panicked");
+                            }
+                        }
+                    }
+                    _ = async {
+                        if let Some(delay) = next_delay {
+                            self.clock.sleep(delay).await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {}
+                }
+            }
+
+            // AC-2 & AC-3: `shutdown` is already cancelled, which propagates to
+            // every `child_cancel` token; join every in-flight poll round before
+            // exiting so zero background SSH tasks remain after shutdown.
+            while let Some(joined) = in_flight.join_next().await {
+                if let Ok((binding_id, _)) = joined {
+                    selector.mark_finished(&binding_id);
+                }
+            }
+        }))
+    }
+
+    /// Cancel `shutdown` and wait for the periodic poller task (and all its
+    /// in-flight poll rounds) to exit within `timeout` (`OX-59` AC-2).
+    pub async fn shutdown_and_join(
+        handle: tokio::task::JoinHandle<()>,
+        shutdown: &CancellationToken,
+        timeout: Duration,
+    ) -> Result<(), String> {
+        shutdown.cancel();
+        let abort_handle = handle.abort_handle();
+        match tokio::time::timeout(timeout, handle).await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(err)) => Err(format!("github_sync poller task join error: {err}")),
+            Err(_) => {
+                abort_handle.abort();
+                Err(format!(
+                    "github_sync poller did not stop within {}ms and was aborted",
+                    timeout.as_millis()
+                ))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
@@ -1514,5 +2231,206 @@ mod tests {
             .expect("mock park");
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         assert!(matches!(outcome, PollParkOutcome::Parked { .. }));
+    }
+
+    /// `OX-94` VER-1 (AC-1..AC-2):
+    /// - Pure signature `fn(&PollSnapshot, &AdvertisedOid) -> Option<RetryCandidate>`
+    ///   with zero DB/SSH handles and NO `idle` state variant.
+    /// - Returns `Some(RetryCandidate)` ONLY when `is_parked == true`, `in_flight`
+    ///   is preserved, and `advertised == last_pushed` (or `AbsentOrZero` for
+    ///   first-create intent).
+    /// - Returns `None` for non-parked bindings, parked bindings without intent,
+    ///   self-complete/third-OID/absent tips, mismatched `remote_old`, or
+    ///   advertise/cursor errors.
+    #[test]
+    fn parked_intent_retry_eligibility() {
+        use super::{
+            PollAdvertiseError, PollOnceError, PollOnceVerdict, RetryCandidate,
+            classify_parked_intent_retry, classify_parked_intent_retry_from_result,
+        };
+
+        // AC-2: Compile-time proof that classifier uses OX-126's pure signature.
+        let pure_fn: fn(&PollSnapshot, &AdvertisedOid) -> Option<RetryCandidate> =
+            classify_parked_intent_retry;
+
+        let c1 = "1".repeat(40);
+        let c2 = "2".repeat(40);
+        let c3 = "3".repeat(40);
+        let zero = "0".repeat(40);
+
+        let parked_with_intent = PollSnapshot {
+            binding_id: "core".to_owned(),
+            path: "/project/core".to_owned(),
+            remote: "acme/core".to_owned(),
+            generation: 9,
+            is_parked: true,
+            last_pushed: Some(c1.clone()),
+            in_flight: Some(PollInFlightSnapshot {
+                new_oid: c2.clone(),
+                remote_old: c1.clone(),
+                outbox_row_id: Some(94),
+            }),
+        };
+
+        // AC-1: Parked + in_flight + advertise == last_pushed -> Some(RetryCandidate).
+        let candidate = pure_fn(&parked_with_intent, &AdvertisedOid::Present(c1.clone()))
+            .expect("eligible retry candidate");
+        assert_eq!(candidate.binding_id(), "core");
+        assert_eq!(candidate.generation(), 9);
+        assert_eq!(candidate.in_flight_new_oid(), c2);
+        assert_eq!(candidate.in_flight_remote_old(), c1);
+        assert_eq!(candidate.outbox_row_id(), Some(94));
+
+        // First-create parked intent (`last_pushed = None`, `remote_old = zeros`)
+        // with empty remote -> Some(RetryCandidate).
+        let parked_first_create = PollSnapshot {
+            binding_id: "new".to_owned(),
+            path: "/project/new".to_owned(),
+            remote: "acme/new".to_owned(),
+            generation: 3,
+            is_parked: true,
+            last_pushed: None,
+            in_flight: Some(PollInFlightSnapshot {
+                new_oid: c1.clone(),
+                remote_old: zero,
+                outbox_row_id: Some(95),
+            }),
+        };
+        let first_cand = pure_fn(&parked_first_create, &AdvertisedOid::AbsentOrZero)
+            .expect("eligible first-create retry candidate");
+        assert_eq!(first_cand.in_flight_new_oid(), c1);
+
+        // AC-2: Other tips return None.
+        assert!(pure_fn(&parked_with_intent, &AdvertisedOid::Present(c2.clone())).is_none());
+        assert!(pure_fn(&parked_with_intent, &AdvertisedOid::Present(c3.clone())).is_none());
+        assert!(pure_fn(&parked_with_intent, &AdvertisedOid::AbsentOrZero).is_none());
+        assert!(pure_fn(&parked_first_create, &AdvertisedOid::Present(c3.clone())).is_none());
+
+        // Non-parked binding returns None.
+        let mut not_parked = parked_with_intent.clone();
+        not_parked.is_parked = false;
+        assert!(pure_fn(&not_parked, &AdvertisedOid::Present(c1.clone())).is_none());
+
+        // Parked binding WITHOUT intent returns None (belongs to OX-63).
+        let mut no_intent = parked_with_intent.clone();
+        no_intent.in_flight = None;
+        assert!(pure_fn(&no_intent, &AdvertisedOid::Present(c1.clone())).is_none());
+
+        // AC-2: Advertise / cursor errors return None via result wrapper.
+        let err = PollOnceError::Advertise(PollAdvertiseError::Cancelled);
+        assert!(classify_parked_intent_retry_from_result(Err(&err)).is_none());
+        let ok_verdict = PollOnceVerdict {
+            snapshot: parked_with_intent,
+            advertised: AdvertisedOid::Present(c1),
+            classification: PollClassification::RemoteUnchanged {
+                has_in_flight: true,
+            },
+        };
+        assert_eq!(
+            classify_parked_intent_retry_from_result(Ok(&ok_verdict)),
+            Some(candidate)
+        );
+    }
+
+    /// `OX-95` VER-1 (AC-1..AC-4):
+    /// - Fake monotonic clock verifies:
+    ///   - Disabled config produces zero ticks; enabled config emits only
+    ///     configured bindings (and stops emitting removed bindings on refresh).
+    ///   - Adjacent ticks obey `OX-55`'s validated `poll_interval_seconds`.
+    ///   - Active polls per binding remain `<= 1`: an unfinished binding is
+    ///     skipped on the next tick until `mark_finished` releases it.
+    ///   - Returned items are read-only `PollBindingIdentity` values with zero
+    ///     GitHub/SSH/cursor write handles.
+    #[test]
+    fn eligible_cadence_and_bound() {
+        use std::time::Duration;
+
+        use super::{PollBindingIdentity, PollTickSelector};
+        use crate::config::{GithubSyncBinding, GithubSyncConfig};
+
+        let b_a = GithubSyncBinding {
+            id: "alpha".to_owned(),
+            path: "/project/alpha".to_owned(),
+            remote: "acme/alpha".to_owned(),
+        };
+        let b_b = GithubSyncBinding {
+            id: "beta".to_owned(),
+            path: "/project/beta".to_owned(),
+            remote: "acme/beta".to_owned(),
+        };
+
+        // AC-1: Disabled config yields zero ticks and no next delay.
+        let disabled_cfg = GithubSyncConfig {
+            enabled: false,
+            poll_interval_seconds: 30,
+            bindings: vec![b_a.clone()],
+            ..GithubSyncConfig::default()
+        };
+        let mut disabled_sel = PollTickSelector::from_config(&disabled_cfg);
+        assert!(!disabled_sel.is_enabled());
+        assert_eq!(disabled_sel.next_tick_delay(Duration::ZERO), None);
+        assert!(disabled_sel.select_due(Duration::ZERO).is_empty());
+
+        // AC-1 & AC-2: Enabled config emits configured bindings spaced by `poll_interval_seconds`.
+        let mut enabled_cfg = GithubSyncConfig {
+            enabled: true,
+            poll_interval_seconds: 30,
+            bindings: vec![b_a.clone(), b_b.clone()],
+            ..GithubSyncConfig::default()
+        };
+        let mut sel = PollTickSelector::from_config(&enabled_cfg);
+        assert_eq!(sel.interval(), Duration::from_secs(30));
+        assert_eq!(sel.next_tick_delay(Duration::ZERO), Some(Duration::ZERO));
+
+        // Tick 1 at t = 0s emits both configured bindings.
+        let tick1: Vec<PollBindingIdentity> = sel.select_due(Duration::from_secs(0));
+        assert_eq!(
+            tick1,
+            vec![
+                PollBindingIdentity::from(&b_a),
+                PollBindingIdentity::from(&b_b),
+            ]
+        );
+        assert_eq!(sel.active_count("alpha"), 1);
+        assert_eq!(sel.active_count("beta"), 1);
+
+        // AC-2: Before 30s elapsed (t = 29s), no tick fires and delay is 1s.
+        assert_eq!(
+            sel.next_tick_delay(Duration::from_secs(29)),
+            Some(Duration::from_secs(1))
+        );
+        assert!(sel.select_due(Duration::from_secs(29)).is_empty());
+
+        // AC-3: Finish ONLY `beta`; leave `alpha` still active when tick 2 fires at t = 30s.
+        sel.mark_finished("beta");
+        assert_eq!(sel.active_count("alpha"), 1);
+        assert_eq!(sel.active_count("beta"), 0);
+
+        let tick2 = sel.select_due(Duration::from_secs(30));
+        assert_eq!(
+            tick2,
+            vec![PollBindingIdentity::from(&b_b)],
+            "AC-3: active binding `alpha` must be skipped so active count stays <= 1"
+        );
+        assert_eq!(sel.active_count("alpha"), 1);
+        assert_eq!(sel.active_count("beta"), 1);
+
+        // Finish both before tick 3 at t = 60s.
+        sel.mark_finished("alpha");
+        sel.mark_finished("beta");
+        assert_eq!(sel.active_count("alpha"), 0);
+        assert_eq!(sel.active_count("beta"), 0);
+
+        // AC-1: Refresh config removing `beta`; tick 3 at t = 60s emits ONLY `alpha`.
+        enabled_cfg.bindings = vec![b_a.clone()];
+        sel.refresh_eligible(&enabled_cfg);
+        let tick3 = sel.select_due(Duration::from_secs(60));
+        assert_eq!(tick3, vec![PollBindingIdentity::from(&b_a)]);
+        assert_eq!(sel.active_count("alpha"), 1);
+        assert_eq!(sel.active_count("beta"), 0);
+
+        // AC-4: Selector returns pure read-only values with zero write handles.
+        let _: fn(&mut PollTickSelector, Duration) -> Vec<PollBindingIdentity> =
+            PollTickSelector::select_due;
     }
 }

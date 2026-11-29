@@ -233,15 +233,21 @@ pub mod github_sync {
                     PackBridgeControl, PackBridgeTerminal,
                 },
                 poller::{
-                    AdvertisedOid, CommittedPollTransition, DivergedWithIntent,
-                    DivergedWithoutIntent, PollAdvertiseError, PollAdvertiser, PollClassification,
-                    PollClassifier, PollInFlightSnapshot, PollOnceError, PollOnceVerdict,
-                    PollParkCursorWriter, PollParkOutcome, PollParkWithoutIntentCursorWriter,
-                    PollRecoverIdleOutcome, PollSelfCompleteOutcome, PollSnapshot,
-                    Q4PollClassifier, SshPollAdvertiser, apply_poll_park_diverged_with_intent,
-                    apply_poll_park_diverged_without_intent, apply_poll_recover_parked_to_idle,
-                    apply_poll_self_complete, classify_poll_snapshot,
-                    emit_committed_poll_transition, poll_once_classify, poll_snapshot_from_cursor,
+                    AdvertisedOid, CommittedPollTransition, DEFAULT_POLLER_SHUTDOWN_TIMEOUT,
+                    DivergedWithIntent, DivergedWithoutIntent, GithubSyncPollerService,
+                    PollAdvertiseError, PollAdvertiser, PollBindingIdentity, PollClassification,
+                    PollClassifier, PollClock, PollInFlightSnapshot, PollOnceError,
+                    PollOnceVerdict, PollParkCursorWriter, PollParkOutcome,
+                    PollParkWithoutIntentCursorWriter, PollRecoverIdleOutcome,
+                    PollRetryPromoteOutcome, PollRoundDispatchOutcome, PollRoundError,
+                    PollSelfCompleteOutcome, PollSnapshot, PollTickSelector, Q4PollClassifier,
+                    RetryCandidate, SshPollAdvertiser, TokioPollClock,
+                    apply_poll_park_diverged_with_intent, apply_poll_park_diverged_without_intent,
+                    apply_poll_parked_intent_retry, apply_poll_recover_parked_to_idle,
+                    apply_poll_self_complete, classify_parked_intent_retry,
+                    classify_parked_intent_retry_from_result, classify_poll_snapshot,
+                    dispatch_poll_verdict, emit_committed_poll_transition, poll_once_classify,
+                    poll_snapshot_from_cursor, run_poll_round,
                 },
                 send_pack::{
                     Advertisement, ForceReportFailureKind, ForceReportOutcome, PACK_WRITE_WINDOW,
@@ -276,7 +282,10 @@ pub mod github_sync {
                 PrepareIntentRequest, SyncIntentKey,
             },
         },
-        server::{CommonHttpOptions, http_server::start_http},
+        server::{
+            CommonHttpOptions,
+            http_server::{spawn_github_sync_poller_task, start_http},
+        },
     };
 
     /// Construct a [`ReportedPackStream`] for integration tests (`OX-72`).

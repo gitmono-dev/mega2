@@ -415,6 +415,10 @@ pub struct GithubSyncConfig {
     pub exit_timeout_seconds: u64,
     #[serde(default = "default_github_sync_diagnostic_budget_bytes")]
     pub diagnostic_budget_bytes: u64,
+    /// Periodic Q4 poll interval in seconds (`OX-55`). Default 60, range 10..=3600,
+    /// restart-required on reload.
+    #[serde(default = "default_github_sync_poll_interval_seconds")]
+    pub poll_interval_seconds: u64,
 }
 
 pub const DEFAULT_GITHUB_SYNC_ADVERTISE_TIMEOUT_SECONDS: u64 = 30;
@@ -424,6 +428,9 @@ pub const DEFAULT_GITHUB_SYNC_EXIT_TIMEOUT_SECONDS: u64 = 15;
 pub const DEFAULT_GITHUB_SYNC_DIAGNOSTIC_BUDGET_BYTES: u64 = 4096;
 /// Smallest budget that can still hold the complete `truncated` marker.
 pub const MIN_GITHUB_SYNC_DIAGNOSTIC_BUDGET_BYTES: u64 = 9;
+pub const DEFAULT_GITHUB_SYNC_POLL_INTERVAL_SECONDS: u64 = 60;
+pub const MIN_GITHUB_SYNC_POLL_INTERVAL_SECONDS: u64 = 10;
+pub const MAX_GITHUB_SYNC_POLL_INTERVAL_SECONDS: u64 = 3600;
 
 fn default_github_sync_advertise_timeout_seconds() -> u64 {
     DEFAULT_GITHUB_SYNC_ADVERTISE_TIMEOUT_SECONDS
@@ -445,6 +452,10 @@ fn default_github_sync_diagnostic_budget_bytes() -> u64 {
     DEFAULT_GITHUB_SYNC_DIAGNOSTIC_BUDGET_BYTES
 }
 
+fn default_github_sync_poll_interval_seconds() -> u64 {
+    DEFAULT_GITHUB_SYNC_POLL_INTERVAL_SECONDS
+}
+
 impl Default for GithubSyncConfig {
     fn default() -> Self {
         Self {
@@ -460,6 +471,7 @@ impl Default for GithubSyncConfig {
             report_timeout_seconds: DEFAULT_GITHUB_SYNC_REPORT_TIMEOUT_SECONDS,
             exit_timeout_seconds: DEFAULT_GITHUB_SYNC_EXIT_TIMEOUT_SECONDS,
             diagnostic_budget_bytes: DEFAULT_GITHUB_SYNC_DIAGNOSTIC_BUDGET_BYTES,
+            poll_interval_seconds: DEFAULT_GITHUB_SYNC_POLL_INTERVAL_SECONDS,
         }
     }
 }

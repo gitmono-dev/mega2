@@ -1481,6 +1481,69 @@ impl GithubSyncCursorStorage {
         cursor_from_row(&row)
     }
 
+    /// Single-SQL identity/generation CAS promoting a `parked` binding carrying
+    /// a preserved `in_flight` intent back to retryable `state = 'in_flight'`
+    /// (`OX-116` AC-1..AC-4).
+    ///
+    /// Strictly requires `state = 'parked'`, exact `generation`, exact
+    /// preserved `(in_flight_new_oid, in_flight_remote_old, in_flight_outbox_row_id)`,
+    /// and a matching durable `github_sync_intent` row for the original 4-tuple.
+    /// Clears `park_reason`, preserves the exact original `in_flight_*` tuple
+    /// without creating any new intent, and increments `generation`.
+    pub async fn poll_promote_parked_intent_cas(
+        &self,
+        binding_id: &str,
+        remote: &str,
+        expected_generation: i64,
+        expected_in_flight_new_oid: &str,
+        expected_in_flight_remote_old: &str,
+        expected_outbox_row_id: Option<i64>,
+    ) -> Result<github_sync_cursor::Model, CursorStorageError> {
+        let row = self
+            .get_connection()
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                format!(
+                    "UPDATE github_sync_cursor \
+                     SET state = 'in_flight', \
+                         park_reason = NULL, \
+                         generation = generation + 1, \
+                         updated_at = now() \
+                     WHERE binding_id = $1 \
+                       AND remote = $2 \
+                       AND generation = $3 \
+                       AND state = 'parked' \
+                       AND in_flight_new_oid = $4 \
+                       AND in_flight_remote_old = $5 \
+                       AND in_flight_outbox_row_id IS NOT DISTINCT FROM $6 \
+                       AND EXISTS ( \
+                           SELECT 1 FROM github_sync_intent i \
+                           WHERE i.binding_id = $1 \
+                             AND i.remote = $2 \
+                             AND i.local_oid = $4 \
+                             AND i.remote_old = $5 \
+                       ) \
+                     RETURNING {CURSOR_COLUMNS}"
+                ),
+                [
+                    binding_id.into(),
+                    remote.into(),
+                    expected_generation.into(),
+                    expected_in_flight_new_oid.into(),
+                    expected_in_flight_remote_old.into(),
+                    expected_outbox_row_id.into(),
+                ],
+            ))
+            .await?
+            .ok_or_else(|| CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.to_owned(),
+                reason: format!(
+                    "poll parked-intent retry CAS affected 0 rows for expected generation {expected_generation}"
+                ),
+            })?;
+        cursor_from_row(&row)
+    }
+
     /// Read-only verification that `binding_id` is still `parked` at
     /// `expected_generation` (`OX-45` AC-1/AC-2). Never mutates the cursor row.
     pub async fn verify_parked_generation(
