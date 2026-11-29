@@ -401,7 +401,11 @@ frozen `remote` and `config_identity`. `GithubSyncOutboxStorage::complete_if_tok
 (`OX-186`) performs a single-statement SQL compare-and-set
 (`WHERE row_id = $1 AND lease_owner = $2 AND completed_at IS NULL`) so an
 expired holder cannot mark a row completed or alter the new holder's lease
-after takeover.
+after takeover. Inside B3 `b3_execute_push_inner`, `OX-10` freezes the exact
+configured `[github_sync].bindings` set once per round (`FrozenGithubSyncBindings`)
+and samples each path's pre-apply native `refs/heads/main` (`is_cl = false`) via
+`get_native_main_ref_in_txn` inside the `MONO_WRITE_LOCK` transaction prior to
+`apply_push_in_txn`.
 
 ### Q2 — pack closure and `have=[last_pushed]`
 

@@ -229,6 +229,31 @@ pub mod github_sync {
     pub fn clear_held() {
         crate::ceres::github_sync::key::clear_held_for_it();
     }
+
+    /// Internal seam for B3 transactional github_sync ITs (`OX-10`, `OX-183`, `OX-35`).
+    pub mod b3_it {
+        pub use crate::{
+            callisto::sea_orm_active_enums::PushQueueKindEnum,
+            ceres::api_service::cache::GitObjectCache,
+            common::utils::MEGA_BRANCH_NAME,
+            contract::vault::integration::vault_core::VaultCore,
+            jupiter::{
+                migration::apply_migrations,
+                service::push_queue_service::{
+                    EnqueueRequest, ExecuteOutcome, ExecuteRequest, FrozenGithubSyncBindings,
+                    GithubSyncB3Observer, GithubSyncBindingSnapshot, PushExecContext, PushPayload,
+                    push_operation_id,
+                },
+                storage::{
+                    Storage,
+                    base_storage::StorageConnector,
+                    github_sync_outbox::GithubSyncOutboxStorage,
+                    object_storage::mock_object_storage,
+                    push_queue_storage::{ClaimOutcome, EnqueueOutcome},
+                },
+            },
+        };
+    }
 }
 
 /// Hidden re-exports for the `migrate_local_to_s3` auxiliary binary (ORB-06).

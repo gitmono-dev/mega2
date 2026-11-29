@@ -681,6 +681,50 @@ pub struct PushQueueMetrics {
     pub reconcile_tombstoned: Arc<AtomicU64>,
 }
 
+/// Frozen per-round `[github_sync].bindings` identity snapshot (`OX-10`).
+/// Captured once per B3 push round with exact `binding.path` entries only
+/// (never prefix-expanded).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrozenGithubSyncBindings {
+    pub bindings: Vec<crate::callisto::github_sync_outbox::BindingIdentitySnapshot>,
+}
+
+impl FrozenGithubSyncBindings {
+    pub fn freeze_from_config(config: &crate::config::GithubSyncConfig) -> Self {
+        let bindings = config
+            .bindings
+            .iter()
+            .filter(|b| !b.path.is_empty() && b.path != "/")
+            .map(|b| {
+                crate::callisto::github_sync_outbox::BindingIdentitySnapshot::capture(config, b)
+            })
+            .collect();
+        Self { bindings }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.bindings.is_empty()
+    }
+}
+
+/// Native `refs/heads/main` (`is_cl = false`) OID snapshot across a frozen set
+/// of exact binding paths inside a B3 transaction (`OX-10`, `OX-183`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GithubSyncBindingSnapshot {
+    pub bindings: FrozenGithubSyncBindings,
+    pub oids_by_path: std::collections::BTreeMap<String, Option<String>>,
+}
+
+/// Callback signature invoked when B3 samples the pre-apply native snapshot.
+pub type GithubSyncSnapshotCallback = Arc<dyn Fn(&GithubSyncBindingSnapshot) + Send + Sync>;
+
+/// Optional observation hook attached to [`PushQueueService`] for verifying
+/// B3 transactional snapshot timing and atomicity (`OX-10`, `OX-183`, `OX-35`).
+#[derive(Default)]
+pub struct GithubSyncB3Observer {
+    pub on_pre_snapshot: Option<GithubSyncSnapshotCallback>,
+}
+
 #[derive(Clone)]
 pub struct PushQueueService {
     push_queue_storage: PushQueueStorage,
@@ -692,6 +736,7 @@ pub struct PushQueueService {
     metrics: PushQueueMetrics,
     view_signal: Option<ViewSignal>,
     blob_path_hash_kind: Option<HashKind>,
+    github_sync_b3_observer: Arc<std::sync::Mutex<Option<Arc<GithubSyncB3Observer>>>>,
 }
 
 impl PushQueueService {
@@ -706,7 +751,45 @@ impl PushQueueService {
             metrics: PushQueueMetrics::default(),
             view_signal: None,
             blob_path_hash_kind: None,
+            github_sync_b3_observer: Arc::new(std::sync::Mutex::new(None)),
         }
+    }
+
+    /// Attach or clear an observation hook for B3 github_sync snapshot/outbox checkpoints.
+    pub fn set_github_sync_b3_observer(&self, observer: Option<Arc<GithubSyncB3Observer>>) {
+        if let Ok(mut guard) = self.github_sync_b3_observer.lock() {
+            *guard = observer;
+        }
+    }
+
+    fn current_github_sync_b3_observer(&self) -> Option<Arc<GithubSyncB3Observer>> {
+        self.github_sync_b3_observer
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    /// Sample exact native `refs/heads/main` (`is_cl = false`) OIDs for every
+    /// frozen binding path inside the caller's B3 transaction (`OX-10`).
+    /// Missing native refs are preserved as `None` without synthesizing an OID.
+    pub async fn sample_github_sync_binding_snapshot_in_txn(
+        &self,
+        frozen: &FrozenGithubSyncBindings,
+        txn: &sea_orm::DatabaseTransaction,
+    ) -> Result<GithubSyncBindingSnapshot, MegaError> {
+        let mut oids_by_path = std::collections::BTreeMap::new();
+        for snap in &frozen.bindings {
+            let native_oid = self
+                .mono_storage
+                .get_native_main_ref_in_txn(&snap.path, txn)
+                .await?
+                .map(|m| m.ref_commit_hash);
+            oids_by_path.insert(snap.path.clone(), native_oid);
+        }
+        Ok(GithubSyncBindingSnapshot {
+            bindings: frozen.clone(),
+            oids_by_path,
+        })
     }
 
     pub fn with_timeouts(mut self, wait_timeout: Duration, poll_interval: Duration) -> Self {
@@ -3013,6 +3096,24 @@ impl PushQueueService {
         if let Some(barrier) = &ctx.pre_apply_release_barrier {
             barrier.wait().await;
         }
+        // OX-10: freeze exact `[github_sync].bindings` once per B3 round and sample
+        // pre-apply native `main` OIDs inside the same MONO_WRITE_LOCK transaction
+        // before `apply_push_in_txn`.
+        let frozen_github_sync_bindings =
+            FrozenGithubSyncBindings::freeze_from_config(&ctx.storage.config().github_sync);
+        let _github_sync_pre_snapshot = if !frozen_github_sync_bindings.is_empty() {
+            let snap = self
+                .sample_github_sync_binding_snapshot_in_txn(&frozen_github_sync_bindings, &txn)
+                .await?;
+            if let Some(observer) = self.current_github_sync_b3_observer()
+                && let Some(ref cb) = observer.on_pre_snapshot
+            {
+                cb(&snap);
+            }
+            Some(snap)
+        } else {
+            None
+        };
         PushQueueStorage::savepoint(&txn, "b3_kind").await?;
         let apply = mono_api
             .apply_push_in_txn(
@@ -11127,5 +11228,220 @@ mod tests {
                 assert_eq!(get_hash_kind(), kind);
             }
         }
+    }
+
+    // -------------------------------------------------------------------------
+    // Plan-20260920 Track 3 B3 transactional snapshot & change-set tests
+    // -------------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn github_sync_change_set_exact_paths() {
+        use sea_orm::{ActiveModelTrait, Set, TransactionTrait};
+
+        use crate::{
+            callisto::mega_refs,
+            config::{GithubSyncBinding, GithubSyncConfig},
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = crate::config::testing::isolated_config(temp.path().join("config"));
+        config.monorepo.push_policy = PushPolicy::Trunk;
+        config.github_sync = GithubSyncConfig {
+            enabled: true,
+            ssh_host: "ssh.github.com:443".into(),
+            ssh_user: "git".into(),
+            ssh_host_key:
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+                    .into(),
+            ssh_key_ref: "vault://github_sync/deploy-key".into(),
+            bindings: vec![
+                GithubSyncBinding {
+                    id: "bind-ancestor".into(),
+                    path: "/org".into(),
+                    remote: "example/org".into(),
+                },
+                GithubSyncBinding {
+                    id: "bind-p".into(),
+                    path: "/org/app".into(),
+                    remote: "example/app".into(),
+                },
+                GithubSyncBinding {
+                    id: "bind-desc".into(),
+                    path: "/org/app/sub".into(),
+                    remote: "example/sub".into(),
+                },
+                GithubSyncBinding {
+                    id: "bind-missing".into(),
+                    path: "/org/uncreated".into(),
+                    remote: "example/uncreated".into(),
+                },
+            ],
+            ..GithubSyncConfig::default()
+        };
+
+        let storage = crate::jupiter::tests::test_storage_with_config(temp.path(), config).await;
+        let mono = storage.mono_storage();
+        let conn = mono.get_connection();
+
+        let seed_ref = |id: i64, path: &str, commit: &str, tree: &str| mega_refs::ActiveModel {
+            id: Set(id),
+            path: Set(path.to_string()),
+            ref_name: Set(MEGA_BRANCH_NAME.to_string()),
+            ref_commit_hash: Set(commit.to_string()),
+            ref_tree_hash: Set(tree.to_string()),
+            created_at: Set(chrono::Utc::now().naive_utc()),
+            updated_at: Set(chrono::Utc::now().naive_utc()),
+            is_cl: Set(false),
+        };
+
+        let oid_anc = "1".repeat(40);
+        let oid_p = "2".repeat(40);
+        let oid_desc = "3".repeat(40);
+        let oid_unbound_sibling = "4".repeat(40);
+        let tree_oid = "9".repeat(40);
+
+        seed_ref(101, "/org", &oid_anc, &tree_oid)
+            .insert(conn)
+            .await
+            .unwrap();
+        seed_ref(102, "/org/app", &oid_p, &tree_oid)
+            .insert(conn)
+            .await
+            .unwrap();
+        seed_ref(103, "/org/app/sub", &oid_desc, &tree_oid)
+            .insert(conn)
+            .await
+            .unwrap();
+        // Unbound sibling under /org/app/sub/extra must NOT be expanded into snapshot.
+        seed_ref(104, "/org/app/sub/extra", &oid_unbound_sibling, &tree_oid)
+            .insert(conn)
+            .await
+            .unwrap();
+
+        let frozen = FrozenGithubSyncBindings::freeze_from_config(&storage.config().github_sync);
+        assert_eq!(frozen.bindings.len(), 4);
+
+        let txn = conn.begin().await.unwrap();
+        let snap = storage
+            .push_queue_service
+            .sample_github_sync_binding_snapshot_in_txn(&frozen, &txn)
+            .await
+            .expect("pre snapshot");
+        txn.commit().await.unwrap();
+
+        // Exact paths only, no prefix expansion, missing path preserved as None.
+        assert_eq!(snap.oids_by_path.len(), 4);
+        assert_eq!(snap.oids_by_path.get("/org"), Some(&Some(oid_anc)));
+        assert_eq!(snap.oids_by_path.get("/org/app"), Some(&Some(oid_p)));
+        assert_eq!(snap.oids_by_path.get("/org/app/sub"), Some(&Some(oid_desc)));
+        assert_eq!(snap.oids_by_path.get("/org/uncreated"), Some(&None));
+        assert!(!snap.oids_by_path.contains_key("/org/app/sub/extra"));
+    }
+
+    #[tokio::test]
+    async fn github_sync_change_set_exact_native_main() {
+        use sea_orm::{ActiveModelTrait, Set, TransactionTrait};
+
+        use crate::{
+            callisto::mega_refs,
+            config::{GithubSyncBinding, GithubSyncConfig},
+        };
+
+        let temp = tempfile::tempdir().unwrap();
+        let mut config = crate::config::testing::isolated_config(temp.path().join("config"));
+        config.monorepo.push_policy = PushPolicy::Trunk;
+        config.github_sync = GithubSyncConfig {
+            enabled: true,
+            ssh_host: "ssh.github.com:443".into(),
+            ssh_user: "git".into(),
+            ssh_host_key:
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+                    .into(),
+            ssh_key_ref: "vault://github_sync/deploy-key".into(),
+            bindings: vec![
+                GithubSyncBinding {
+                    id: "bind-cl-only".into(),
+                    path: "/org/cl-only".into(),
+                    remote: "example/cl-only".into(),
+                },
+                GithubSyncBinding {
+                    id: "bind-both".into(),
+                    path: "/org/both".into(),
+                    remote: "example/both".into(),
+                },
+            ],
+            ..GithubSyncConfig::default()
+        };
+
+        let storage = crate::jupiter::tests::test_storage_with_config(temp.path(), config).await;
+        let mono = storage.mono_storage();
+        let conn = mono.get_connection();
+
+        let cl_oid = "c".repeat(40);
+        let native_oid = "a".repeat(40);
+        let tree_oid = "9".repeat(40);
+
+        // Path `/org/cl-only` has ONLY an `is_cl=true` row -> must appear as `None`.
+        mega_refs::ActiveModel {
+            id: Set(201),
+            path: Set("/org/cl-only".to_string()),
+            ref_name: Set(MEGA_BRANCH_NAME.to_string()),
+            ref_commit_hash: Set(cl_oid.clone()),
+            ref_tree_hash: Set(tree_oid.clone()),
+            created_at: Set(chrono::Utc::now().naive_utc()),
+            updated_at: Set(chrono::Utc::now().naive_utc()),
+            is_cl: Set(true),
+        }
+        .insert(conn)
+        .await
+        .unwrap();
+
+        // Path `/org/both` has a CL ref (`is_cl=true`) and a native `main` ref (`is_cl=false`) -> must pick only native `is_cl=false`.
+        mega_refs::ActiveModel {
+            id: Set(202),
+            path: Set("/org/both".to_string()),
+            ref_name: Set("refs/cl/OX10CL".to_string()),
+            ref_commit_hash: Set(cl_oid),
+            ref_tree_hash: Set(tree_oid.clone()),
+            created_at: Set(chrono::Utc::now().naive_utc()),
+            updated_at: Set(chrono::Utc::now().naive_utc()),
+            is_cl: Set(true),
+        }
+        .insert(conn)
+        .await
+        .unwrap();
+        mega_refs::ActiveModel {
+            id: Set(203),
+            path: Set("/org/both".to_string()),
+            ref_name: Set(MEGA_BRANCH_NAME.to_string()),
+            ref_commit_hash: Set(native_oid.clone()),
+            ref_tree_hash: Set(tree_oid),
+            created_at: Set(chrono::Utc::now().naive_utc()),
+            updated_at: Set(chrono::Utc::now().naive_utc()),
+            is_cl: Set(false),
+        }
+        .insert(conn)
+        .await
+        .unwrap();
+
+        let frozen = FrozenGithubSyncBindings::freeze_from_config(&storage.config().github_sync);
+        let txn = conn.begin().await.unwrap();
+        let snap = storage
+            .push_queue_service
+            .sample_github_sync_binding_snapshot_in_txn(&frozen, &txn)
+            .await
+            .expect("native main snapshot");
+        txn.commit().await.unwrap();
+
+        assert_eq!(
+            snap.oids_by_path.get("/org/cl-only"),
+            Some(&None),
+            "is_cl=true row must never leak into pre-snapshot"
+        );
+        assert_eq!(
+            snap.oids_by_path.get("/org/both"),
+            Some(&Some(native_oid)),
+            "pre-snapshot must select only native is_cl=false main ref"
+        );
     }
 }

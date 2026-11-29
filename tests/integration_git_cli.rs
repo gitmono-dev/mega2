@@ -9073,3 +9073,289 @@ fn import_repo_remove_cli_interrupted() {
     assert_eq!(fu21_repo_id(&db, path), None);
     fu10_shutdown(service, &stderr_path);
 }
+
+#[test]
+fn github_sync_b3_pre_snapshot() {
+    use std::sync::{Arc, Mutex};
+
+    use git_internal::{
+        hash::HashKind,
+        internal::object::{
+            blob::Blob,
+            commit::Commit,
+            tree::{Tree, TreeItem, TreeItemMode},
+        },
+    };
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig, PushPolicy, testing::isolated_config},
+        github_sync::b3_it::{
+            ClaimOutcome, EnqueueOutcome, EnqueueRequest, ExecuteOutcome, ExecuteRequest,
+            GitObjectCache, GithubSyncB3Observer, GithubSyncBindingSnapshot, MEGA_BRANCH_NAME,
+            PushExecContext, PushPayload, PushQueueKindEnum, Storage, VaultCore, apply_migrations,
+            mock_object_storage, push_operation_id,
+        },
+        mega_refs,
+    };
+    use sea_orm::Database;
+
+    let db = TestDatabase::create();
+    let temp = TempDir::new().expect("tempdir");
+
+    with_runtime(async {
+        let mut config = isolated_config(temp.path().join("config"));
+        config.database.db_url = db.db_url.clone();
+        config.database.db_type = "postgres".to_string();
+        config.redis.url = integration_redis_url();
+        config.monorepo.push_policy = PushPolicy::Trunk;
+        config.github_sync = GithubSyncConfig {
+            enabled: true,
+            ssh_host: "ssh.github.com:443".into(),
+            ssh_user: "git".into(),
+            ssh_host_key:
+                "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+                    .into(),
+            ssh_key_ref: "vault://github_sync/deploy-key".into(),
+            bindings: vec![
+                GithubSyncBinding {
+                    id: "bind-p".into(),
+                    path: "/projects/ox10".into(),
+                    remote: "example/ox10".into(),
+                },
+                GithubSyncBinding {
+                    id: "bind-missing".into(),
+                    path: "/projects/not-created".into(),
+                    remote: "example/not-created".into(),
+                },
+            ],
+            ..GithubSyncConfig::default()
+        };
+
+        let conn = Database::connect(&db.db_url)
+            .await
+            .expect("connect test db");
+        apply_migrations(&conn, false)
+            .await
+            .expect("apply migrations");
+
+        let config_arc = Arc::new(config);
+        let storage = Storage::new(Arc::clone(&config_arc), mock_object_storage())
+            .await
+            .expect("init storage");
+        let vault_core = VaultCore::config(
+            storage.vault_storage(),
+            temp.path().join("ox10_vault_core_key.json"),
+        )
+        .await
+        .expect("init vault");
+        let storage = storage.with_vault(vault_core);
+
+        // Seed root `/` and `/projects/ox10` initial native main ref.
+        let b1 = Blob::from_content_with_kind(HashKind::Sha1, "v1").unwrap();
+        let t_p1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b1.id,
+            "a.txt".into(),
+        )])
+        .unwrap();
+        let t_projects = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            t_p1.id,
+            "ox10".into(),
+        )])
+        .unwrap();
+        let t_root = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Tree,
+            t_projects.id,
+            "projects".into(),
+        )])
+        .unwrap();
+        let c_root =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_root.id, vec![], "root").unwrap();
+        let c_p1 = Commit::from_tree_id_with_kind(HashKind::Sha1, t_p1.id, vec![], "p1").unwrap();
+
+        storage
+            .git_service
+            .save_object_from_raw(bytes::Bytes::from(b1.data.clone()))
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_trees(
+                vec![t_p1.clone(), t_projects.clone(), t_root.clone()],
+                c_root.id,
+                None,
+            )
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_commits(vec![c_root.clone(), c_p1.clone()], None)
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_refs(
+                mega_refs::Model {
+                    id: 1,
+                    path: "/".to_string(),
+                    ref_name: MEGA_BRANCH_NAME.to_string(),
+                    ref_commit_hash: c_root.id.to_string(),
+                    ref_tree_hash: t_root.id.to_string(),
+                    created_at: chrono::Utc::now().naive_utc(),
+                    updated_at: chrono::Utc::now().naive_utc(),
+                    is_cl: false,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_refs(
+                mega_refs::Model {
+                    id: 2,
+                    path: "/projects/ox10".to_string(),
+                    ref_name: MEGA_BRANCH_NAME.to_string(),
+                    ref_commit_hash: c_p1.id.to_string(),
+                    ref_tree_hash: t_p1.id.to_string(),
+                    created_at: chrono::Utc::now().naive_utc(),
+                    updated_at: chrono::Utc::now().naive_utc(),
+                    is_cl: false,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Prepare new commit on `/projects/ox10` (n=1 push).
+        let b2 = Blob::from_content_with_kind(HashKind::Sha1, "v2").unwrap();
+        let t_p2 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b2.id,
+            "a.txt".into(),
+        )])
+        .unwrap();
+        let c_p2 =
+            Commit::from_tree_id_with_kind(HashKind::Sha1, t_p2.id, vec![c_p1.id], "p2").unwrap();
+        storage
+            .git_service
+            .save_object_from_raw(bytes::Bytes::from(b2.data.clone()))
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_trees(vec![t_p2.clone()], c_p2.id, None)
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_commits(vec![c_p2.clone()], None)
+            .await
+            .unwrap();
+
+        // Attach pre-snapshot observer before B3 execution.
+        let observed: Arc<Mutex<Vec<GithubSyncBindingSnapshot>>> = Arc::new(Mutex::new(Vec::new()));
+        let observed_hook = Arc::clone(&observed);
+        storage
+            .push_queue_service
+            .set_github_sync_b3_observer(Some(Arc::new(GithubSyncB3Observer {
+                on_pre_snapshot: Some(Arc::new(move |snap| {
+                    observed_hook.lock().unwrap().push(snap.clone());
+                })),
+            })));
+
+        let old_id = c_p1.id.to_string();
+        let new_id = c_p2.id.to_string();
+        let payload = PushPayload {
+            n: 1,
+            commits: vec![new_id.clone()],
+            fork_base: Some(old_id.clone()),
+        };
+        let EnqueueOutcome::Inserted { id } = storage
+            .push_queue_service
+            .enqueue(EnqueueRequest {
+                kind: PushQueueKindEnum::Push,
+                operation_id: push_operation_id(&old_id, &new_id),
+                path: "/projects/ox10".to_string(),
+                old_id: old_id.clone(),
+                new_id: new_id.clone(),
+                payload: payload.to_json(),
+                requester: Some("ox10-tester".to_string()),
+                ref_name: Some(MEGA_BRANCH_NAME.to_string()),
+                is_delete: false,
+            })
+            .await
+            .expect("enqueue push")
+        else {
+            panic!("expected Inserted");
+        };
+        assert_eq!(
+            storage
+                .push_queue_service
+                .storage()
+                .claim_for_execution(id)
+                .await
+                .unwrap(),
+            ClaimOutcome::Claimed
+        );
+
+        let redis_conn = ::redis::aio::ConnectionManager::new_lazy_with_config(
+            ::redis::Client::open(integration_redis_url()).expect("redis client"),
+            ::redis::aio::ConnectionManagerConfig::new(),
+        )
+        .expect("redis connection manager");
+        let ctx = PushExecContext {
+            storage: storage.clone(),
+            git_object_cache: Arc::new(GitObjectCache {
+                connection: redis_conn,
+                prefix: String::new(),
+            }),
+            pre_apply_enter_barrier: None,
+            pre_apply_release_barrier: None,
+        };
+        let outcome = storage
+            .push_queue_service
+            .execute_b3(
+                ExecuteRequest {
+                    id,
+                    ..Default::default()
+                },
+                None,
+                None,
+                Some(&ctx),
+            )
+            .await
+            .expect("execute_b3");
+        assert!(
+            matches!(outcome, ExecuteOutcome::Done { .. }),
+            "{outcome:?}"
+        );
+
+        // Verify pre-snapshot ran exactly once BEFORE apply_push_in_txn.
+        let snaps = observed.lock().unwrap();
+        assert_eq!(
+            snaps.len(),
+            1,
+            "B3 round must freeze & sample pre-snapshot once"
+        );
+        assert_eq!(
+            snaps[0].oids_by_path.get("/projects/ox10"),
+            Some(&Some(old_id.clone())),
+            "pre-snapshot must capture pre-apply OID before apply_push_in_txn"
+        );
+        assert_eq!(
+            snaps[0].oids_by_path.get("/projects/not-created"),
+            Some(&None),
+            "missing native main must stay None"
+        );
+
+        // Confirm DB moved to `new_id` after apply (proving snapshot was pre-apply).
+        let after = storage
+            .mono_storage()
+            .get_main_ref("/projects/ox10")
+            .await
+            .unwrap()
+            .expect("ref after B3");
+        assert_eq!(after.ref_commit_hash, new_id);
+    });
+}
