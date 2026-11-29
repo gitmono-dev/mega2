@@ -20391,3 +20391,216 @@ async fn live_repo_post_delete_read_permit() {
     assert_eq!(rest_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
     srv.abort();
 }
+
+/// `OX-41` VER-1 (AC-1..AC-6):
+/// - Requires valid same-UUID `OX-228` `RepoReadPermit` + continuous operator identity/scopes.
+/// - Issues no-redirect read-only `GET /repos/{owner}/{repo}` (404 required, AC-1) AND
+///   read-only GraphQL `node(id:)` trace on persisted `repo_node_id` (AC-2).
+/// - Blocks when GraphQL still returns original repo ID (AC-3), when bare 404 or bare GraphQL
+///   null lacks full prerequisites (AC-4), on auth/scope drift (AC-5), and on redirect or
+///   GET/GraphQL errors (AC-6), with zero runner REST DELETE requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_same_case_repo_absence_verify() {
+    use axum::response::IntoResponse as _;
+    use std::io::Write as _;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_a = "41000001-1111-4222-8333-444444444444";
+    let repo_a = format!("mega2-gs-live-{run_a}");
+
+    #[derive(Clone)]
+    struct MockState {
+        user_status: u16,
+        user_login: String,
+        user_scopes: String,
+        repo_status: u16,
+        gql_status: u16,
+        gql_body: serde_json::Value,
+    }
+    let state = Arc::new(Mutex::new(MockState {
+        user_status: 200,
+        user_login: "Alice-Dev".to_owned(),
+        user_scopes: "repo, delete_repo".to_owned(),
+        repo_status: 404,
+        gql_status: 200,
+        gql_body: serde_json::json!({ "data": { "node": null } }),
+    }));
+    let state_srv = Arc::clone(&state);
+    let recorded = Arc::new(Mutex::new(Vec::<(String, String)>::new()));
+    let recorded_srv = Arc::clone(&recorded);
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let api_base = format!("http://{}", listener.local_addr().unwrap());
+    let srv = tokio::spawn(async move {
+        let app =
+            axum::Router::new().fallback(move |req: axum::http::Request<axum::body::Body>| {
+                let st = Arc::clone(&state_srv);
+                let rec = Arc::clone(&recorded_srv);
+                async move {
+                    let method = req.method().to_string();
+                    let path = req.uri().path().to_owned();
+                    rec.lock().unwrap().push((method, path.clone()));
+                    let cur = st.lock().unwrap().clone();
+                    if path == "/user" {
+                        let mut resp = (
+                            axum::http::StatusCode::from_u16(cur.user_status).unwrap(),
+                            serde_json::json!({ "login": cur.user_login }).to_string(),
+                        )
+                            .into_response();
+                        resp.headers_mut().insert(
+                            "X-OAuth-Scopes",
+                            axum::http::HeaderValue::from_str(&cur.user_scopes).unwrap(),
+                        );
+                        resp
+                    } else if path == "/graphql" {
+                        (
+                            axum::http::StatusCode::from_u16(cur.gql_status).unwrap(),
+                            cur.gql_body.to_string(),
+                        )
+                            .into_response()
+                    } else {
+                        (
+                            axum::http::StatusCode::from_u16(cur.repo_status).unwrap(),
+                            "{}",
+                        )
+                            .into_response()
+                    }
+                }
+            });
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base_payload = || {
+        serde_json::json!({
+            "expected_run_uuid": run_a,
+            "now_utc": "2026-11-30T06:24:00Z",
+            "repo_read_permit": {
+                "kind": "RepoReadPermit",
+                "run_uuid": run_a,
+                "namespace_kind": "personal",
+                "canonical_owner": "Alice-Dev",
+                "repo_name": repo_a,
+                "repo_id": 410001,
+                "repo_node_id": "R_kgDO_OX41",
+                "operator_login": "Alice-Dev",
+                "window_started_at": "2026-11-30T06:00:00Z",
+                "window_expires_at": "2026-11-30T06:30:00Z",
+            },
+        })
+    };
+
+    let run_verify = |payload: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg("--verify-repo-absence")
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("MEGA_TEST_GITHUB_TOKEN", "ghp_ox41_mock_token")
+            .env("MEGA_TEST_GITHUB_API_BASE", &api_base)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // AC-4: Missing OX-228 RepoReadPermit rejects before any request (GraphQL null alone cannot pass).
+    {
+        let mut p = base_payload();
+        p["repo_read_permit"] = serde_json::json!(null);
+        let (ok, out, err) = run_verify(p);
+        assert!(!ok);
+        assert_eq!(out, "null");
+        assert!(err.contains("guard_reason=missing_or_mismatched_ox228_read_permit"));
+        assert!(recorded.lock().unwrap().is_empty());
+    }
+
+    // AC-3: Path GET 404 but GraphQL node(id:) still resolves original repo -> blocked!
+    state.lock().unwrap().gql_body = serde_json::json!({
+        "data": {
+            "node": {
+                "id": "R_kgDO_OX41",
+                "fullDatabaseId": "410001",
+                "nameWithOwner": "Alice-Dev/renamed-repo",
+            }
+        }
+    });
+    {
+        let (ok, out, err) = run_verify(base_payload());
+        assert!(!ok);
+        assert_eq!(out, "null");
+        assert!(err.contains("guard_reason=graphql_orig_repo_still_visible_blocked"));
+    }
+
+    // AC-5: Auth failure (401) and scope loss stay blocked.
+    state.lock().unwrap().gql_body = serde_json::json!({ "data": { "node": null } });
+    state.lock().unwrap().user_status = 401;
+    {
+        let (ok, out, err) = run_verify(base_payload());
+        assert!(!ok);
+        assert_eq!(out, "null");
+        assert!(err.contains("guard_reason=auth_failed_blocked_401"));
+    }
+    state.lock().unwrap().user_status = 200;
+    state.lock().unwrap().user_scopes = "repo".to_owned();
+    {
+        let (ok, out, err) = run_verify(base_payload());
+        assert!(!ok);
+        assert_eq!(out, "null");
+        assert!(err.contains("guard_reason=operator_scopes_lost_blocked"));
+    }
+
+    // AC-1 & AC-6: Redirect 307 on repo GET and 500 on GraphQL stay blocked.
+    state.lock().unwrap().user_scopes = "repo, delete_repo".to_owned();
+    state.lock().unwrap().repo_status = 307;
+    {
+        let (ok, out, err) = run_verify(base_payload());
+        assert!(!ok);
+        assert_eq!(out, "null");
+        assert!(err.contains("guard_reason=repo_get_redirect_blocked_307"));
+    }
+    state.lock().unwrap().repo_status = 404;
+    state.lock().unwrap().gql_status = 500;
+    {
+        let (ok, out, err) = run_verify(base_payload());
+        assert!(!ok);
+        assert_eq!(out, "null");
+        assert!(err.contains("guard_reason=graphql_read_error_status_500"));
+    }
+
+    // AC-1, AC-2, AC-4: OX-228 permit + continuous auth + GET 404 + GraphQL null -> RepoCleanupEvidence!
+    state.lock().unwrap().gql_status = 200;
+    let (ok_all, out_all, err_all) = run_verify(base_payload());
+    assert!(
+        ok_all,
+        "valid full repo absence verification must pass: {err_all}"
+    );
+    let ev: serde_json::Value = serde_json::from_str(&out_all).unwrap();
+    assert_eq!(ev["kind"], "RepoCleanupEvidence");
+    assert_eq!(ev["run_uuid"], run_a);
+    assert_eq!(ev["repo_id"], 410001);
+    assert_eq!(ev["repo_node_id"], "R_kgDO_OX41");
+    assert_eq!(ev["path_get_status"], 404);
+    assert_eq!(ev["graphql_node_is_null"], true);
+    assert_eq!(ev["repo_absent_observed"], true);
+    assert_eq!(ev["runner_delete_sent"], 0);
+
+    // Zero DELETE requests sent across the entire run.
+    let reqs = recorded.lock().unwrap().clone();
+    assert!(reqs.iter().all(|(m, _)| m != "DELETE"));
+
+    srv.abort();
+}

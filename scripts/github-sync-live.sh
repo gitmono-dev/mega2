@@ -4481,6 +4481,180 @@ print(json.dumps({
 '
 }
 
+# OX-41 AC-1..AC-6: Read-only same-case private-repo absence verifier for the
+# held-open top-level live case. Requires a valid same-UUID OX-228
+# `RepoReadPermit`, checks continuous operator identity/scopes via GET /user,
+# observes no-redirect GET /repos/{owner}/{repo} == 404 (AC-1), and performs
+# read-only GraphQL `node(id:)` trace on persisted `repo_node_id` (AC-2).
+# Blocks if original repo still resolves via GraphQL (AC-3), if auth fails
+# (AC-5), if any read request errors or redirects (AC-6), or if GraphQL null
+# / bare 404 occurs without all prerequisites (AC-4). Zero runner REST DELETE.
+verify_repo_absence_from_stdin() {
+    require_live_opt_in
+    require_live_pat_present
+    require_loopback_api_base_while_dispatch_disabled
+    local api_base="${MEGA_TEST_GITHUB_API_BASE:-https://api.github.com}"
+
+    MEGA_API_BASE="$api_base" python3 -c '
+import datetime, http.client, json, os, re, sys, urllib.parse
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+api_base = os.environ["MEGA_API_BASE"].rstrip("/")
+token = os.environ["MEGA_TEST_GITHUB_TOKEN"]
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=same_case_repo_absence guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+def parse_utc(val):
+    if not isinstance(val, str) or not val.endswith("Z"):
+        return None
+    try:
+        return datetime.datetime.fromisoformat(val.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+expected_uuid = env.get("expected_run_uuid")
+if not isinstance(expected_uuid, str) or not UUID_RE.match(expected_uuid):
+    fail("invalid_expected_run_uuid")
+
+permit = env.get("repo_read_permit")
+if (
+    not isinstance(permit, dict)
+    or permit.get("kind") != "RepoReadPermit"
+    or permit.get("run_uuid") != expected_uuid
+    or not isinstance(permit.get("canonical_owner"), str) or not permit["canonical_owner"]
+    or permit.get("repo_name") != f"mega2-gs-live-{expected_uuid}"
+    or type(permit.get("repo_id")) is not int or permit["repo_id"] <= 0
+    or not isinstance(permit.get("repo_node_id"), str) or not permit["repo_node_id"].strip()
+    or not isinstance(permit.get("operator_login"), str) or not permit["operator_login"].strip()
+):
+    fail("missing_or_mismatched_ox228_read_permit")
+
+w_start = parse_utc(permit.get("window_started_at"))
+w_exp = parse_utc(permit.get("window_expires_at"))
+now_utc = parse_utc(env.get("now_utc")) if env.get("now_utc") is not None else datetime.datetime.now(datetime.timezone.utc)
+if w_start is None or w_exp is None or now_utc is None or w_exp <= w_start or now_utc < w_start or now_utc > w_exp:
+    fail("exclusive_window_not_active")
+
+owner = permit["canonical_owner"]
+repo_name = permit["repo_name"]
+repo_id = permit["repo_id"]
+node_id = permit["repo_node_id"]
+operator_login = permit["operator_login"]
+
+parsed = urllib.parse.urlsplit(api_base)
+conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+
+def do_req(method, path, body_bytes=None):
+    headers = {
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+        "User-Agent": "mega2-github-sync-live-harness",
+    }
+    if body_bytes is not None:
+        headers["Content-Type"] = "application/json"
+    conn = conn_cls(parsed.hostname, parsed.port, timeout=10)
+    try:
+        conn.request(method, path, body=body_bytes, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+        return resp.status, {k.lower(): v for k, v in resp.getheaders()}, raw
+    finally:
+        conn.close()
+
+# AC-5: Re-verify continuous operator identity & scopes via GET /user.
+try:
+    u_status, u_hdrs, u_raw = do_req("GET", "/user")
+except Exception as exc:
+    fail(f"user_get_error_{type(exc).__name__}")
+
+if u_status in (401, 403):
+    fail(f"auth_failed_blocked_{u_status}")
+if u_status != 200:
+    fail(f"user_get_non_200_{u_status}")
+try:
+    u_json = json.loads(u_raw.decode("utf-8"))
+except Exception:
+    fail("user_get_invalid_json")
+if u_json.get("login") != operator_login:
+    fail("operator_identity_drift_blocked")
+raw_scopes = u_hdrs.get("x-oauth-scopes", "")
+scope_set = {s.strip() for s in raw_scopes.split(",") if s.strip()}
+if "repo" not in scope_set or "delete_repo" not in scope_set:
+    fail("operator_scopes_lost_blocked")
+
+# AC-1 & AC-6: No-redirect read-only GET /repos/{owner}/{repo} must observe 404.
+try:
+    r_status, _r_hdrs, _r_raw = do_req("GET", f"/repos/{owner}/{repo_name}")
+except Exception as exc:
+    fail(f"repo_get_error_{type(exc).__name__}")
+
+if 300 <= r_status < 400:
+    fail(f"repo_get_redirect_blocked_{r_status}")
+if r_status in (401, 403):
+    fail(f"auth_failed_blocked_{r_status}")
+if r_status == 200:
+    fail("repo_still_accessible_blocked")
+if r_status != 404:
+    fail(f"repo_get_error_status_{r_status}")
+
+# AC-2, AC-3, AC-4, AC-6: Read-only GraphQL node(id:) trace on persisted repo_node_id.
+gql_body = json.dumps({
+    "query": "query ($id: ID!) { node(id: $id) { ... on Repository { id fullDatabaseId nameWithOwner } } }",
+    "variables": {"id": node_id},
+}).encode("utf-8")
+try:
+    g_status, _g_hdrs, g_raw = do_req("POST", "/graphql", gql_body)
+except Exception as exc:
+    fail(f"graphql_read_error_{type(exc).__name__}")
+
+if g_status in (401, 403):
+    fail(f"auth_failed_blocked_{g_status}")
+if g_status != 200:
+    fail(f"graphql_read_error_status_{g_status}")
+try:
+    g_json = json.loads(g_raw.decode("utf-8"))
+except Exception:
+    fail("graphql_invalid_json_blocked")
+
+if not isinstance(g_json, dict) or g_json.get("errors"):
+    fail("graphql_errors_blocked")
+data = g_json.get("data")
+if not isinstance(data, dict) or "node" not in data:
+    fail("graphql_missing_node_field_blocked")
+
+node_val = data["node"]
+if node_val is not None:
+    fail("graphql_orig_repo_still_visible_blocked")
+
+# AC-4: Seal RepoCleanupEvidence ONLY when permit + continuous auth + GET 404 + GraphQL null all hold.
+print(json.dumps({
+    "kind": "RepoCleanupEvidence",
+    "run_uuid": expected_uuid,
+    "canonical_owner": owner,
+    "repo_name": repo_name,
+    "repo_id": repo_id,
+    "repo_node_id": node_id,
+    "operator_login": operator_login,
+    "path_get_status": 404,
+    "graphql_node_is_null": True,
+    "repo_absent_observed": True,
+    "runner_delete_sent": 0,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live | --cleanup-only --run-uuid <uuid>]
@@ -4494,7 +4668,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--admit-repo-post-delete-read-permit|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
+            --worker-first-push|--worker-incremental-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--admit-repo-post-delete-read-permit|--verify-repo-absence|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
                 mode="$1"
                 shift
                 ;;
@@ -4664,6 +4838,10 @@ main() {
     fi
     if [[ "$mode" == "--admit-repo-post-delete-read-permit" ]]; then
         admit_repo_post_delete_read_permit_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--verify-repo-absence" ]]; then
+        verify_repo_absence_from_stdin
         exit 0
     fi
 
