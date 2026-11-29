@@ -13510,3 +13510,150 @@ async fn live_repo_get_payload_requires_confirmed_201() {
         );
     }
 }
+
+/// `OX-98` VER-1 (AC-1..AC-4):
+/// - Constructs an immutable operator-only `ManualCleanupIdentityTarget` carrying
+///   UUID, canonical owner/name, and numeric repo ID strictly from this run's
+///   create=201 `RepoIdentityProof` (+ optional `OX-141` read-only GET verification).
+/// - Rejects bare repo names, GET-self-reported IDs, and cross-run proofs.
+/// - Grants zero runner repo DELETE capability (`runner_delete_allowed == false`
+///   and zero HTTP DELETE requests in `scripts/github-sync-live.sh`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_cleanup_target_rejects_reuse() {
+    use std::io::Write;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let script_src = std::fs::read_to_string(&script).expect("read script");
+    assert!(
+        !script_src.contains("-X DELETE") && !script_src.contains("--request DELETE"),
+        "runner must never expose HTTP DELETE capability"
+    );
+
+    let run_guard = |input: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg("--guard-manual-cleanup-target")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn guard");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait guard");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let run_a_uuid = "98000000-1111-4222-8333-444444444444";
+    let run_b_uuid = "98999999-1111-4222-8333-555555555555";
+    let repo_a = format!("mega2-gs-live-{run_a_uuid}");
+    let proof_a = serde_json::json!({
+        "kind": "RepoIdentityProof",
+        "source": "create_201",
+        "run_uuid": run_a_uuid,
+        "repo_id": 980001,
+        "node_id": "R_kgDOOX98A",
+        "owner": "Alice-Dev",
+        "repo_name": repo_a,
+        "full_name": format!("Alice-Dev/{repo_a}"),
+    });
+    let get_ver_a = serde_json::json!({
+        "kind": "RepoIdentityProof",
+        "source": "create_201",
+        "verified_by": "get_200",
+        "run_uuid": run_a_uuid,
+        "repo_id": 980001,
+        "node_id": "R_kgDOOX98A",
+        "owner": "Alice-Dev",
+        "repo_name": repo_a,
+        "full_name": format!("Alice-Dev/{repo_a}"),
+    });
+
+    // AC-1, AC-2, AC-4: Valid same-run create=201 proof + GET verification builds immutable target with zero DELETE.
+    let (ok, stdout, stderr) = run_guard(serde_json::json!({
+        "expected_run_uuid": run_a_uuid,
+        "create_201_proof": proof_a,
+        "get_200_verification": get_ver_a,
+    }));
+    assert!(ok, "stderr={stderr}");
+    let target: serde_json::Value = serde_json::from_str(&stdout).expect("target json");
+    assert_eq!(target["kind"], "ManualCleanupIdentityTarget");
+    assert_eq!(target["immutable"], true);
+    assert_eq!(target["runner_delete_allowed"], false);
+    assert_eq!(target["operator_verification_only"], true);
+    assert_eq!(target["run_uuid"], run_a_uuid);
+    assert_eq!(target["repo_id"], 980001);
+    assert_eq!(target["canonical_owner"], "Alice-Dev");
+    assert_eq!(target["repo_name"], repo_a);
+    assert_eq!(target["full_name"], format!("Alice-Dev/{repo_a}"));
+
+    // AC-3: Reject bare repo name, GET-self-reported ID, and cross-run proof reuse.
+    let rejections = [
+        (
+            "bare_or_missing_create_201_proof",
+            serde_json::json!({
+                "expected_run_uuid": run_a_uuid,
+                "create_201_proof": format!("Alice-Dev/{repo_a}"),
+            }),
+        ),
+        (
+            "non_create_201_proof_source",
+            serde_json::json!({
+                "expected_run_uuid": run_a_uuid,
+                "create_201_proof": {
+                    "kind": "RepoIdentityProof",
+                    "source": "get_200",
+                    "run_uuid": run_a_uuid,
+                    "repo_id": 980001,
+                    "node_id": "R_kgDOOX98A",
+                    "owner": "Alice-Dev",
+                    "repo_name": repo_a,
+                    "full_name": format!("Alice-Dev/{repo_a}"),
+                },
+            }),
+        ),
+        (
+            "cross_run_proof_rejected",
+            serde_json::json!({
+                "expected_run_uuid": run_b_uuid,
+                "create_201_proof": proof_a,
+            }),
+        ),
+        (
+            "get_verification_identity_mismatch",
+            serde_json::json!({
+                "expected_run_uuid": run_a_uuid,
+                "create_201_proof": proof_a,
+                "get_200_verification": {
+                    "kind": "RepoIdentityProof",
+                    "source": "create_201",
+                    "verified_by": "get_200",
+                    "run_uuid": run_a_uuid,
+                    "repo_id": 999999,
+                    "node_id": "R_kgDOOX98A",
+                    "owner": "Alice-Dev",
+                    "repo_name": repo_a,
+                    "full_name": format!("Alice-Dev/{repo_a}"),
+                },
+            }),
+        ),
+    ];
+
+    for (expected_reason, input) in rejections {
+        let (ok, stdout, stderr) = run_guard(input);
+        assert!(!ok, "case {expected_reason} must fail");
+        assert_eq!(stdout.trim(), "null");
+        assert!(
+            stderr.contains(&format!("guard_reason={expected_reason}")),
+            "expected {expected_reason} in stderr: {stderr}"
+        );
+    }
+}

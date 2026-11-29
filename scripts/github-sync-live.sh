@@ -586,6 +586,116 @@ print(json.dumps({
 '
 }
 
+# OX-98 AC-1..AC-4: Pure offline manual-cleanup identity target guard.
+# Binds this run's OX-42/OX-225 create=201 proof and optional OX-141 read-only
+# GET verification to the expected run UUID, emitting an immutable operator-only
+# target carrying UUID, canonical owner/name, and numeric repo_id. Never accepts
+# bare repo names, GET-self-reported IDs, or cross-run proofs, and never grants
+# the runner any repo DELETE capability.
+guard_manual_cleanup_target_from_stdin() {
+    python3 -c '
+import json, sys
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=manual_cleanup_target guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+expected_uuid = env.get("expected_run_uuid")
+if not isinstance(expected_uuid, str) or not expected_uuid.strip() or expected_uuid != expected_uuid.strip():
+    fail("missing_expected_run_uuid")
+
+# AC-1 & AC-3: Must come strictly from this run create=201 RepoIdentityProof (no bare names, no GET-only source).
+proof = env.get("create_201_proof")
+if not isinstance(proof, dict):
+    fail("bare_or_missing_create_201_proof")
+if proof.get("kind") != "RepoIdentityProof" or proof.get("source") != "create_201":
+    fail("non_create_201_proof_source")
+if proof.get("verified_by") == "get_200" and env.get("allow_get_only"):
+    fail("get_only_proof_forbidden")
+
+p_uuid = proof.get("run_uuid")
+p_repo_id = proof.get("repo_id")
+p_node_id = proof.get("node_id")
+p_owner = proof.get("owner")
+p_repo_name = proof.get("repo_name")
+p_full_name = proof.get("full_name")
+
+if (
+    not isinstance(p_uuid, str) or not p_uuid
+    or type(p_repo_id) is not int or p_repo_id <= 0
+    or not isinstance(p_node_id, str) or not p_node_id.strip() or p_node_id != p_node_id.strip()
+    or not isinstance(p_owner, str) or not p_owner
+    or not isinstance(p_repo_name, str) or not p_repo_name
+    or not isinstance(p_full_name, str) or "/" not in p_full_name
+):
+    fail("incomplete_create_201_proof")
+
+# AC-3: Reject cross-run proof reuse.
+if p_uuid != expected_uuid or expected_uuid not in p_repo_name:
+    fail("cross_run_proof_rejected")
+
+parts = p_full_name.split("/")
+if len(parts) != 2 or parts[1] != p_repo_name:
+    fail("invalid_proof_full_name")
+try:
+    if parts[0].encode("ascii").lower() != p_owner.encode("ascii").lower():
+        fail("proof_full_name_owner_mismatch")
+except UnicodeEncodeError:
+    fail("non_ascii_proof_owner")
+
+# Optional OX-141 read-only GET verification must bind to the exact same UUID + repo_id + owner/name.
+get_ver = env.get("get_200_verification")
+if get_ver is not None:
+    if not isinstance(get_ver, dict):
+        fail("invalid_get_verification")
+    if (
+        get_ver.get("kind") != "RepoIdentityProof"
+        or get_ver.get("source") != "create_201"
+        or get_ver.get("verified_by") != "get_200"
+    ):
+        fail("invalid_get_verification_source")
+    if (
+        get_ver.get("run_uuid") != expected_uuid
+        or type(get_ver.get("repo_id")) is not int
+        or get_ver.get("repo_id") != p_repo_id
+        or get_ver.get("node_id") != p_node_id
+        or get_ver.get("repo_name") != p_repo_name
+    ):
+        fail("get_verification_identity_mismatch")
+    gv_owner = get_ver.get("owner")
+    if not isinstance(gv_owner, str) or not gv_owner:
+        fail("get_verification_owner_mismatch")
+    try:
+        if gv_owner.encode("ascii").lower() != p_owner.encode("ascii").lower():
+            fail("get_verification_owner_mismatch")
+    except UnicodeEncodeError:
+        fail("get_verification_owner_mismatch")
+
+# AC-2 & AC-4: Immutable operator-only verification target, zero runner DELETE capability.
+print(json.dumps({
+    "kind": "ManualCleanupIdentityTarget",
+    "immutable": True,
+    "runner_delete_allowed": False,
+    "operator_verification_only": True,
+    "run_uuid": expected_uuid,
+    "repo_id": p_repo_id,
+    "node_id": p_node_id,
+    "canonical_owner": p_owner,
+    "repo_name": p_repo_name,
+    "full_name": f"{p_owner}/{p_repo_name}",
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -598,7 +708,7 @@ main() {
     local mode="--live"
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload)
+            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target)
                 mode="$1"
                 shift
                 ;;
@@ -613,7 +723,7 @@ main() {
         esac
     done
 
-    # Pure offline guard modes (OX-42, OX-225, OX-141) require no network and validate stdin directly.
+    # Pure offline guard modes (OX-42, OX-225, OX-141, OX-98) require no network and validate stdin directly.
     if [[ "$mode" == "--guard-repo-identity-core" ]]; then
         guard_repo_identity_core_from_stdin
         exit 0
@@ -624,6 +734,10 @@ main() {
     fi
     if [[ "$mode" == "--guard-repo-get-payload" ]]; then
         guard_repo_get_payload_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--guard-manual-cleanup-target" ]]; then
+        guard_manual_cleanup_target_from_stdin
         exit 0
     fi
 
