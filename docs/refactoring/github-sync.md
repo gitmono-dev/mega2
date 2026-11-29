@@ -554,6 +554,11 @@ consume that bounded iterator inside `spawn_blocking`, send SSH `eof` and read
 report on terminal `PackStreamError` (returned verbatim via
 `ReceivePackBridgeError::PackStream`), and on transport/deadline abort cancel
 the bridge and bounded-join upstream `OX-33` producer/encoder tasks.
+`worker::select_proven_have_base` / `resolve_proven_have_base` (`OX-73`)
+enforces the Q2 `have=[C]` predicate: selects incremental `have=[C]` only when
+`cursor.last_pushed == Some(C)` (non-zero), `cursor.remote == current_remote`,
+`advertised_main_tip == C`, and `C` exists locally, falling back to `have=[]`
+otherwise.
 
 Poller classification:
 
