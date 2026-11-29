@@ -28,7 +28,7 @@ mega2 的责任是中央接收、身分与授权、持久化、关系索引、�
 
 | 能力／组件 | 实现状态 | 事实、锚点与限制 |
 |---|---|---|
-| Repo artifacts HTTP 面 | 已实现 | [`artifacts_router.rs:35`](../../src/api/router/artifacts_router.rs)：discovery、batch、commit、sets、读写对象。**目前没有 repo 授权保护**：`src/contract/policy/guard/cedar_guard.rs:52` 的 `resolve_cl_action` 只映射 `/cl`；artifacts 落入 `UnprotectedRequest` 并在 `:374` 直接放行，handler 无独立授权；不是可直接承载可信证据的安全入口 |
+| Repo artifacts HTTP 面 | 已实现（BRH-13 补齐 review 写身份认证） | [`artifacts_router.rs:35`](../../src/api/router/artifacts_router.rs)：discovery、batch、commit、sets、读写对象。自 BRH-13 起，review 形态下三个写入口（`batch` / `objects/{oid}` PUT / `commit`）经 `MaybeWriteActor` 强制要求认证身份（cookie 会话或 Mono PAT，匿名返回 `401`），`storage-only` 继续按 `git.push_auth` 鉴权；**按仓库的细粒度 Cedar 授权仍未实现**：`src/contract/policy/guard/cedar_guard.rs:52` 的 `resolve_cl_action` 只映射 `/cl`，artifacts 落入 `UnprotectedRequest` |
 | AI artifact 类型 | 已实现 | [`artifacts/mod.rs:15`](../../src/contract/api/artifacts/mod.rs)：Intent、Run、Evidence、Decision、Provenance 等枚举；UUID OID 与 Git hash 不同 |
 | 证据不可替换保证 | 部分完成 | [`artifact_service.rs:677`](../../src/jupiter/service/artifact_service.rs) 的 `commit_artifacts` 拒绝同 set ID 的不同 manifest；但 `upload_artifact_object_bytes`（`:233`）对既有同大小 UUID 仍调用 `put_stream`，不是内容不可变保证 |
 | CL／队列 | 已实现 | [`mega_cl.rs:10`](../../src/callisto/mega_cl.rs)、目前的 [`push_queue_service.rs`](../../src/jupiter/service/push_queue_service.rs)；既有队列本身不能证明本提案所需的跨进程根树串行化保证 |

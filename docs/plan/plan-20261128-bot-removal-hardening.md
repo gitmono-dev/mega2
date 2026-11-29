@@ -1961,7 +1961,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** `authorize_artifacts_write` 增加 `actor: Option<&LoginUser>`：
 - `push_auth` 未设置且 `actor` 为空时返回 401；
@@ -1979,22 +1979,22 @@ PY
 
 **Acceptance criteria:**
 
-- [ ] review 匿名 batch 返回 401（new）。
-- [ ] review 匿名 commit 返回 401（new）。
-- [ ] review 匿名对象上传返回 401（new）。
-- [ ] 拒绝之后 artifact 集数量不变（new）。
-- [ ] 拒绝之后对象存储中没有新增对象（new）。
-- [ ] review 带会话执行 batch、upload 后，最终 commit 返回成功（new）。
-- [ ] storage-only token 用例 `artifact_writes_call_trunk_write_gate` 通过。
-- [ ] storage-only `push_auth=none` 下匿名 artifacts 完整写入流程（batch→upload→commit）返回成功（new）。
+- [x] review 匿名 batch 返回 401（new，`review_artifact_writes_reject_anonymous` 通过）。
+- [x] review 匿名 commit 返回 401（new，`review_artifact_writes_reject_anonymous` 通过）。
+- [x] review 匿名对象上传返回 401（new，`review_artifact_writes_reject_anonymous` 通过，含非法 Bearer 401）。
+- [x] 拒绝之后 artifact 集数量不变（new，`review_artifact_rejection_keeps_sets` 通过，`artifact_sets` 与 `artifact_objects` 行数不变）。
+- [x] 拒绝之后对象存储中没有新增对象（new，`review_artifact_rejection_keeps_objects` 通过，含本地对象存储正向见证与递归文件集零增量断言）。
+- [x] review 带会话执行 batch、upload 后，最终 commit 返回成功（new，`review_artifact_flow_with_session` 通过，`status == "ok"` 且 `missing_objects` 为空）。
+- [x] storage-only token 用例 `artifact_writes_call_trunk_write_gate` 通过（及 `artifacts_storage_only_token_lifecycle` 1/1 通过）。
+- [x] storage-only `push_auth=none` 下匿名 artifacts 完整写入流程（batch→upload→commit）返回成功（new，`artifacts_push_auth_none_allows_anonymous_writes` 通过）。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::artifacts_router::'`（含 `(new)` 用例：`review_artifact_writes_reject_anonymous`、`review_artifact_rejection_keeps_sets`、`review_artifact_rejection_keeps_objects`、`review_artifact_flow_with_session`、`artifacts_push_auth_none_allows_anonymous_writes`）
-- [ ] `source .env.test && cargo test -p mega2 --test integration_api_write_trunk -- artifacts_storage_only_token_lifecycle --test-threads=1`
-- [ ] review 取证服务上，对内存提取的脱敏路由输出 `$ROUTES` 中唯一匹配 `POST /api/v1/repos/{repo}/artifacts/batch` 的路径（`{repo}` 取 `demo`）匿名发送合法 JSON 的 POST，返回 `401`。
-- [ ] 按「响应码声明纯内存核验」管道执行 `curl --noproxy '*' -fsS "$BASE/api/openapi.json" | jq -e`，断言 review 运行时 `/api/openapi.json` 中三个写操作均声明了 401（不落盘 spec）。
-- [ ] storage-only 取证后与基线 diff 为空。
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::artifacts_router::'`（8 passed / 0 failed，含全部 5 个 `(new)` 用例：`review_artifact_writes_reject_anonymous`、`review_artifact_rejection_keeps_sets`、`review_artifact_rejection_keeps_objects`、`review_artifact_flow_with_session`、`artifacts_push_auth_none_allows_anonymous_writes` 及 `artifact_writes_call_trunk_write_gate`）
+- [x] `source .env.test && cargo test -p mega2 --test integration_api_write_trunk -- artifacts_storage_only_token_lifecycle --test-threads=1`（1 passed / 0 failed）
+- [x] review 取证服务上，对内存提取的脱敏路由输出 `$ROUTES` 中唯一匹配 `POST /api/v1/repos/{repo}/artifacts/batch`（`BATCH_ROUTE_MATCHES=1`）的路径（`{repo}` 取 `demo`）匿名发送合法 JSON 的 POST，返回 `401`（`ANON_ARTIFACTS_BATCH_HTTP=401`）。
+- [x] 按「响应码声明纯内存核验」管道执行 `curl --noproxy '*' -fsS "$BASE/api/openapi.json" | jq -e`，断言 review 运行时 `/api/openapi.json` 中三个写操作（`batch` / `commit` / `objects/{oid}` PUT）均声明了 401（`OPENAPI_ARTIFACTS_401=true`，不落盘 spec）。
+- [x] storage-only 取证后与基线 diff 为空（37 路由，SHA-256 `f8c9e0b872b711d6513699360cf390171283c366e95d75a5beb691267d7d1d60`，`STORAGE_ONLY_DIFF=EMPTY`）。
 
 **Dependencies:** BRH-12
 
@@ -3081,7 +3081,8 @@ R3（Claude）：
 - **BRH-15（2026-11-29T15:01Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `59a1775fcffdf0b90a48852aa9fb0b3a1b668ee7`，PGP + DCO）；在 `src/api/router/commit_router.rs` 为 `PUT /commits/{sha}/binding` 接入 `WriteActor` + `ensure_admin`（鉴权先于任何存储读写）并补充 `#[utoipa::path]` 401/403 声明，新增 4 个具名单测（`binding_rejects_anonymous`、`binding_rejects_non_admin`、`binding_rejection_keeps_row`、`binding_admin_updates`），同步更新 `docs/manual/authz.md` 与 `docs/manual/authz.en.md`；`fmt`/`clippy` 0 警告，`api::router::commit_router::` 4/4；运行时取证：review 匿名 `PUT /api/v1/commits/0000.../binding` 返回 `401`、纯内存 OpenAPI 401/403 核验 `true`、storage-only 37 路由基线 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
 - **BRH-08（2026-11-29T15:46Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `d6710ae125786461713dc6497de1d83a06f8857b`，PGP + DCO；`DEP-BRH-04` 获用户 `2026-11-29T02:32Z` 豁免）；删除 `src/api/router/cl_router.rs` 中的 `POST /{link}/merge-no-auth` 路由、handler 及未使用导入并新增 `retired_anonymous_merge_route_is_404`（含 `/merge` 正向见证），删除 `guarded_endpoints.json` 映射、`cedar_guard.rs` 矩阵条目与 `un24_merge_no_auth_is_mapped_like_merge`、`http_enforcement.rs` `merge_no_auth_role_matrix`，清理 `merge.rs` 注释，将 `tests/integration_git_ssh.rs` 与 `tests/integration_git_cli.rs` 的全部合并场景迁移至带桩会话的 `POST /api/v1/cl/{link}/merge`，同步更新 `authz*.md`、`contract.md`、`integration.md`、`trunk-push.md`、`errors*.md`；`fmt`/`clippy` 0 警告，allowlist 守卫严格命中唯一 1 行（`cl_router.rs:2746`），`cl_router::` 15/15、`contract::policy::guard::` 41/41、`integration_git_ssh` 40/40、`integration_git_cli` 66/66；运行时取证：review OpenAPI 100 路由（SHA-256 `910a17a46bd88a6eb6c4b284b43d6a56546db1e1a2be507675438a5728dac96d`，零命中 `merge-no-auth`）、storage-only 37 路由 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
 - **BRH-09（2026-11-29T15:57Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `4183c7159822909effbd1a0a03f6df83e8be7b9a`，PGP + DCO）；将 `src/api/router/merge_queue_router.rs` 中的 `add_to_queue` 与 `retry_queue_item` 由 `OptionalSessionUser` 改为 `WriteActor`（鉴权先于入队）并补充 `#[utoipa::path]` 401 声明，替换 `add_accepts_an_anonymous_request_and_records_null` 为 `add_rejects_anonymous` 并新增 `retry_rejects_anonymous` 与 `queue_rejection_keeps_rows`，同步更新 `authz*.md`、`integration.md`、`contract.md`（保留历史 NULL 行人工指引）；`fmt`/`clippy` 0 警告，`OptionalSessionUser` 零命中守卫通过，`merge_queue_router::` 6/6；运行时取证：review OpenAPI 两操作均声明 401（`EXTRA_JQ=PASS`）、review 100 路由与 storage-only 37 路由 diff 均为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
-- **BRH-12（2026-11-29T16:10Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`）；在 `src/api/router/repo_router.rs` 为 `POST /repo/clone` 接入 `WriteActor` + `ensure_admin`（鉴权先于 `sync_third_party_repo`）并补充 `#[utoipa::path]` 401/403 声明，新增 4 个具名单测（`clone_rejects_anonymous`、`clone_rejects_non_admin`、`clone_rejection_keeps_rows`、`clone_admin_passes_auth` via `env_lock` + `HTTPS_PROXY=http://127.0.0.1:1`），同步更新 `authz*.md` 与 `errors*.md:159`；`fmt`/`clippy` 0 警告，`api::router::repo_router::` 4/4；运行时取证：review 匿名 `POST /api/v1/repo/clone` 返回 `401`、纯内存 OpenAPI 401/403 核验 `true`、storage-only 37 路由基线 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2），作精确 PGP + DCO 本地提交。
+- **BRH-12（2026-11-29T16:10Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `818c68a768c7c49c16aeeca6132fadb57698f95c`，PGP + DCO）；在 `src/api/router/repo_router.rs` 为 `POST /repo/clone` 接入 `WriteActor` + `ensure_admin`（鉴权先于 `sync_third_party_repo`）并补充 `#[utoipa::path]` 401/403 声明，新增 4 个具名单测（`clone_rejects_anonymous`、`clone_rejects_non_admin`、`clone_rejection_keeps_rows`、`clone_admin_passes_auth` via `env_lock` + `HTTPS_PROXY=http://127.0.0.1:1`），同步更新 `authz*.md` 与 `errors*.md:159`；`fmt`/`clippy` 0 警告，`api::router::repo_router::` 4/4；运行时取证：review 匿名 `POST /api/v1/repo/clone` 返回 `401`、纯内存 OpenAPI 401/403 核验 `true`、storage-only 37 路由基线 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
+- **BRH-13（2026-11-29T16:25Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，M2 Phase A 末卡）；在 `src/api/router/artifacts_router.rs` 为 `authorize_artifacts_write` 增加 `actor: Option<&LoginUser>`（`push_auth=None` 匿名返回 401，`push_auth=Some(...)` 保持 `authorize_trunk_api_write` 不变），三个写 handler（`batch`/`commit`/`upload_object_fallback`）接入 `MaybeWriteActor` 并声明 OpenAPI 401，机械适配 `artifact_writes_call_trunk_write_gate`（断言不变），新增 5 个具名单测（含真实本地对象存储正向见证与 `push_auth=none` 匿名全流程），同步更新 `authz*.md` 与 `docs/refactoring/libra.md:31`；`fmt`/`clippy` 0 警告，`artifacts_router::` 8/8、`artifacts_storage_only_token_lifecycle` 1/1；运行时取证：review 路由唯一匹配 `POST /api/v1/repos/{repo}/artifacts/batch` 且匿名 POST `/demo/artifacts/batch` 返回 `401`、OpenAPI 三写操作 401 核验 `true`、storage-only 37 路由 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2），作精确 PGP + DCO 本地提交。
 
 ### 基线
 

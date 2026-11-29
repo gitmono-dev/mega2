@@ -14,7 +14,12 @@ use percent_encoding::percent_decode_str;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{
-    api::{MonoApiServiceState, api_doc::ARTIFACTS_TAG, api_write_auth::authorize_trunk_api_write},
+    api::{
+        MonoApiServiceState,
+        api_doc::ARTIFACTS_TAG,
+        api_write_auth::authorize_trunk_api_write,
+        oauth::{MaybeWriteActor, model::LoginUser},
+    },
     common::errors::{ApiError, MegaError},
     contract::api::artifacts::{
         ARTIFACT_PRESIGN_URL_TTL_SECS, ArtifactBatchRequest, ArtifactBatchResponse,
@@ -51,18 +56,27 @@ fn decode_path_segment(segment: &str) -> String {
     percent_decode_str(segment).decode_utf8_lossy().into_owned()
 }
 
-/// Trunk / storage-only write gate (plan-20260921 AR-01 / ADR-AR-01):
-/// `git.push_auth` exists exactly on the storage-only morphology, so when it
-/// is set the write is authorized through `authorize_trunk_api_write` against
-/// the decoded repo path with a leading `/` (ADR-AR-02). On Review
-/// (`push_auth = None`) this is a no-op and `cedar_guard` keeps deciding.
+/// Morphology-aware artifacts write gate (plan-20260921 AR-01 / plan-20261128 BRH-13):
+/// - On storage-only (`git.push_auth` is `Some(...)`), authorize through
+///   `authorize_trunk_api_write` against the decoded repo path with a leading `/`
+///   (ADR-AR-02; `push_auth=none` allows anonymous writes, `push_auth=token` enforces
+///   scoped Bearer tokens).
+/// - On Review (`git.push_auth` is `None`), require an authenticated identity from
+///   `MaybeWriteActor` (browser session cookie or Mono PAT), returning `401` when absent.
 fn authorize_artifacts_write(
     state: &MonoApiServiceState,
     headers: &HeaderMap,
     repo: &str,
+    actor: Option<&LoginUser>,
 ) -> Result<(), ApiError> {
     let config = state.storage.config();
     if config.git.push_auth.is_none() {
+        if actor.is_none() {
+            return Err(ApiError::with_status(
+                StatusCode::UNAUTHORIZED,
+                anyhow::anyhow!("authentication required"),
+            ));
+        }
         return Ok(());
     }
     let path = if repo.starts_with('/') {
@@ -394,6 +408,7 @@ pub async fn head_artifact_object(
     responses(
         (status = 200, description = "Batch response with upload actions", body = ArtifactBatchResponse, content_type = "application/json"),
         (status = 400, description = "Invalid request (namespace, oid, path, size, limits)", content_type = "application/json"),
+        (status = 401, description = "Authentication required", content_type = "application/json"),
         (status = 500, description = "Database error", content_type = "application/json")
     ),
     tag = ARTIFACTS_TAG
@@ -402,10 +417,11 @@ pub async fn batch(
     State(state): State<MonoApiServiceState>,
     Path(repo): Path<String>,
     headers: HeaderMap,
+    MaybeWriteActor(actor): MaybeWriteActor,
     Json(req): Json<ArtifactBatchRequest>,
 ) -> Result<Json<ArtifactBatchResponse>, ApiError> {
     let repo = decode_path_segment(&repo);
-    authorize_artifacts_write(&state, &headers, &repo)?;
+    authorize_artifacts_write(&state, &headers, &repo, actor.as_ref())?;
     let body = state
         .storage
         .artifact_service
@@ -426,6 +442,7 @@ pub async fn batch(
     responses(
         (status = 200, description = "Commit response (ok or missing_objects)", body = ArtifactCommitResponse, content_type = "application/json"),
         (status = 400, description = "Invalid request or size mismatch", content_type = "application/json"),
+        (status = 401, description = "Authentication required", content_type = "application/json"),
         (status = 409, description = "artifact_set_id already committed with a different manifest", content_type = "application/json"),
         (status = 500, description = "Database error", content_type = "application/json")
     ),
@@ -435,10 +452,11 @@ pub async fn commit(
     State(state): State<MonoApiServiceState>,
     Path(repo): Path<String>,
     headers: HeaderMap,
+    MaybeWriteActor(actor): MaybeWriteActor,
     Json(req): Json<ArtifactCommitRequest>,
 ) -> Result<Json<ArtifactCommitResponse>, ApiError> {
     let repo = decode_path_segment(&repo);
-    authorize_artifacts_write(&state, &headers, &repo)?;
+    authorize_artifacts_write(&state, &headers, &repo, actor.as_ref())?;
     let body = state
         .storage
         .artifact_service
@@ -460,6 +478,7 @@ pub async fn commit(
     responses(
         (status = 204, description = "Uploaded (or already exists)"),
         (status = 400, description = "Invalid oid or body", content_type = "application/json"),
+        (status = 401, description = "Authentication required", content_type = "application/json"),
         (status = 409, description = "Oid exists with a different size", content_type = "application/json"),
         (status = 500, description = "Storage or database error", content_type = "application/json")
     ),
@@ -469,11 +488,12 @@ pub async fn upload_object_fallback(
     State(state): State<MonoApiServiceState>,
     Path((repo, oid)): Path<(String, String)>,
     headers: HeaderMap,
+    MaybeWriteActor(actor): MaybeWriteActor,
     req: Request<Body>,
 ) -> Result<StatusCode, ApiError> {
     let repo = decode_path_segment(&repo);
     let oid = decode_path_segment(&oid);
-    authorize_artifacts_write(&state, &headers, &repo)?;
+    authorize_artifacts_write(&state, &headers, &repo, actor.as_ref())?;
     let content_length = req
         .headers()
         .get(header::CONTENT_LENGTH)
@@ -625,6 +645,7 @@ mod tests {
             State(state.clone()),
             Path("project".to_owned()),
             HeaderMap::new(),
+            MaybeWriteActor(None),
             batch_body(),
         )
         .await
@@ -647,6 +668,7 @@ mod tests {
             State(state.clone()),
             Path("project".to_owned()),
             HeaderMap::new(),
+            MaybeWriteActor(None),
             commit_req("ar01"),
         )
         .await
@@ -665,6 +687,7 @@ mod tests {
             State(state.clone()),
             Path(("project".to_owned(), oid.clone())),
             HeaderMap::new(),
+            MaybeWriteActor(None),
             upload_req(),
         )
         .await
@@ -680,6 +703,7 @@ mod tests {
             State(state.clone()),
             Path("other".to_owned()),
             headers.clone(),
+            MaybeWriteActor(None),
             batch_body(),
         )
         .await
@@ -693,11 +717,489 @@ mod tests {
             State(state),
             Path("project".to_owned()),
             headers,
+            MaybeWriteActor(None),
             batch_body(),
         )
         .await;
         let Json(body) = result.expect("covered token must pass the write gate");
         assert_eq!(body.objects.len(), 1);
         assert!(!body.objects[0].exists);
+    }
+
+    // --- BRH-13: review artifacts write auth & storage-only push_auth=none invariant ---
+
+    fn brh13_collect_files(
+        root: &std::path::Path,
+    ) -> std::collections::BTreeSet<std::path::PathBuf> {
+        let mut files = std::collections::BTreeSet::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            let entries = std::fs::read_dir(&dir)
+                .unwrap_or_else(|err| panic!("read_dir {} failed: {err}", dir.display()));
+            for entry in entries {
+                let entry = entry.unwrap_or_else(|err| {
+                    panic!("read_dir entry under {} failed: {err}", dir.display())
+                });
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    let rel = path.strip_prefix(root).expect("strip_prefix");
+                    files.insert(rel.to_path_buf());
+                }
+            }
+        }
+        files
+    }
+
+    async fn brh13_state(
+        push_policy: crate::config::PushPolicy,
+        push_auth: Option<crate::config::PushAuth>,
+        session_store: crate::api::oauth::api_store::BrowserSessionStore,
+    ) -> (tempfile::TempDir, std::path::PathBuf, MonoApiServiceState) {
+        use std::sync::Arc;
+
+        use crate::{
+            ceres::api_service::cache::GitObjectCache,
+            contract::policy::entitystore::SharedEntityStore,
+            jupiter::storage::object_storage::build_object_storage,
+            orbit_api::factory::{LocalConfig, ObjectStorageBackend, ObjectStorageConfig},
+        };
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let object_root = temp.path().join("artifact-objects");
+        std::fs::create_dir_all(&object_root).expect("create object_root");
+
+        let mut config = crate::config::testing::isolated_config(temp.path().join("config"));
+        config.monorepo.push_policy = push_policy;
+        config.git.push_auth = push_auth;
+        let mut storage =
+            crate::jupiter::tests::test_storage_with_config(temp.path(), config).await;
+
+        let obj_cfg = ObjectStorageConfig {
+            storage_type: ObjectStorageBackend::Local,
+            local: LocalConfig {
+                root_dir: object_root.to_string_lossy().into_owned(),
+            },
+            ..Default::default()
+        };
+        let obj_storage = build_object_storage(&obj_cfg)
+            .await
+            .expect("build local object storage");
+        storage.artifact_service =
+            ArtifactService::new(storage.mono_storage().base.clone(), obj_storage);
+
+        let redis_url =
+            std::env::var("MEGA_REDIS__URL").unwrap_or_else(|_| "redis://127.0.0.1:16379".into());
+        let state = MonoApiServiceState {
+            session_store,
+            git_object_cache: Arc::new(GitObjectCache {
+                connection: ::redis::aio::ConnectionManager::new_lazy_with_config(
+                    ::redis::Client::open(redis_url).expect("open redis client"),
+                    ::redis::aio::ConnectionManagerConfig::new(),
+                )
+                .expect("lazy connection manager"),
+                prefix: format!("brh13-{}", uuid::Uuid::new_v4()),
+            }),
+            listen_addr: "http://127.0.0.1:0".to_owned(),
+            entity_store: Arc::new(SharedEntityStore::new()),
+            storage,
+        };
+        (temp, object_root, state)
+    }
+
+    fn brh13_batch_payload(oid: &str, size: i64) -> String {
+        serde_json::json!({
+            "namespace": "brh13",
+            "object_type": "snapshot",
+            "intent": "upload",
+            "objects": [{
+                "path": "bin/app",
+                "oid": oid,
+                "size": size
+            }]
+        })
+        .to_string()
+    }
+
+    fn brh13_commit_payload(oid: &str, size: i64) -> String {
+        serde_json::json!({
+            "namespace": "brh13",
+            "object_type": "snapshot",
+            "files": [{
+                "path": "bin/app",
+                "oid": oid,
+                "size": size
+            }]
+        })
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn review_artifact_writes_reject_anonymous() {
+        use tower::ServiceExt;
+
+        use crate::{api::oauth::api_store::BrowserSessionStore, config::PushPolicy};
+
+        let (_temp, _root, state) =
+            brh13_state(PushPolicy::Review, None, BrowserSessionStore::Anonymous).await;
+        let (router, _) = routers().with_state(state).split_for_parts();
+        let oid = uuid::Uuid::new_v4().to_string();
+
+        // 1. Anonymous batch -> 401
+        let batch_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/repos/demo/artifacts/batch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(brh13_batch_payload(&oid, 5)))
+                    .unwrap(),
+            )
+            .await
+            .expect("batch response");
+        assert_eq!(batch_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 2. Anonymous upload -> 401
+        let upload_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/repos/demo/artifacts/objects/{oid}"))
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .body(Body::from(b"hello".to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .expect("upload response");
+        assert_eq!(upload_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 3. Anonymous commit -> 401
+        let commit_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/repos/demo/artifacts/commit")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(brh13_commit_payload(&oid, 5)))
+                    .unwrap(),
+            )
+            .await
+            .expect("commit response");
+        assert_eq!(commit_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // 4. Invalid Bearer token -> 401
+        let invalid_bearer = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/repos/demo/artifacts/batch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::AUTHORIZATION, "Bearer bot_invalid_token")
+                    .body(Body::from(brh13_batch_payload(&oid, 5)))
+                    .unwrap(),
+            )
+            .await
+            .expect("invalid bearer batch response");
+        assert_eq!(invalid_bearer.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn review_artifact_rejection_keeps_sets() {
+        use sea_orm::{EntityTrait, PaginatorTrait};
+        use tower::ServiceExt;
+
+        use crate::{
+            api::oauth::api_store::BrowserSessionStore,
+            callisto::{artifact_objects, artifact_sets},
+            config::PushPolicy,
+            jupiter::storage::base_storage::StorageConnector,
+        };
+
+        let (_temp, _root, state) =
+            brh13_state(PushPolicy::Review, None, BrowserSessionStore::Anonymous).await;
+        let oid = uuid::Uuid::new_v4().to_string();
+
+        let count_rows = || async {
+            let mono = state.storage.mono_storage();
+            let conn = mono.get_connection();
+            let sets = artifact_sets::Entity::find()
+                .count(conn)
+                .await
+                .expect("count artifact_sets");
+            let objects = artifact_objects::Entity::find()
+                .count(conn)
+                .await
+                .expect("count artifact_objects");
+            (sets, objects)
+        };
+        let before = count_rows().await;
+
+        let (router, _) = routers().with_state(state.clone()).split_for_parts();
+        let r1 = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/repos/demo/artifacts/batch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(brh13_batch_payload(&oid, 5)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::UNAUTHORIZED);
+
+        let r2 = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/repos/demo/artifacts/objects/{oid}"))
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .body(Body::from(b"hello".to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::UNAUTHORIZED);
+
+        let r3 = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/repos/demo/artifacts/commit")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(brh13_commit_payload(&oid, 5)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r3.status(), StatusCode::UNAUTHORIZED);
+
+        assert_eq!(
+            count_rows().await,
+            before,
+            "rejected anonymous artifact writes must leave artifact_sets and artifact_objects unchanged"
+        );
+    }
+
+    #[tokio::test]
+    async fn review_artifact_rejection_keeps_objects() {
+        use tower::ServiceExt;
+
+        use crate::{
+            api::oauth::{
+                api_store::{BrowserSessionStore, FixedUserSessionStore},
+                model::LoginUser,
+            },
+            config::PushPolicy,
+        };
+
+        // Positive witness: authenticated upload writes an object into local object_root.
+        let (_temp, object_root, mut state) = brh13_state(
+            PushPolicy::Review,
+            None,
+            BrowserSessionStore::Fixed(FixedUserSessionStore {
+                user: LoginUser {
+                    username: "alice".to_owned(),
+                    ..Default::default()
+                },
+            }),
+        )
+        .await;
+        let witness_oid = uuid::Uuid::new_v4().to_string();
+        let (authed_router, _) = routers().with_state(state.clone()).split_for_parts();
+        let witness_resp = authed_router
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/repos/demo/artifacts/objects/{witness_oid}"))
+                    .header(header::COOKIE, "better-auth.session_token=alice")
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .body(Body::from(b"witness-bytes".to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(witness_resp.status(), StatusCode::NO_CONTENT);
+
+        let files_before = brh13_collect_files(&object_root);
+        assert!(
+            !files_before.is_empty(),
+            "positive witness: authenticated artifact upload must write into {}",
+            object_root.display()
+        );
+
+        // Switch to anonymous session store sharing the exact same storage/object_root.
+        state.session_store = BrowserSessionStore::Anonymous;
+        let rejected_oid = uuid::Uuid::new_v4().to_string();
+        let (anon_router, _) = routers().with_state(state).split_for_parts();
+        let rejected_resp = anon_router
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/repos/demo/artifacts/objects/{rejected_oid}"))
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .body(Body::from(b"rejected-artifact-bytes".to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected_resp.status(), StatusCode::UNAUTHORIZED);
+
+        let files_after = brh13_collect_files(&object_root);
+        assert_eq!(
+            files_after, files_before,
+            "rejected anonymous artifact upload must write zero new objects to object storage"
+        );
+    }
+
+    #[tokio::test]
+    async fn review_artifact_flow_with_session() {
+        use axum::body::to_bytes;
+        use tower::ServiceExt;
+
+        use crate::{
+            api::oauth::{
+                api_store::{BrowserSessionStore, FixedUserSessionStore},
+                model::LoginUser,
+            },
+            config::PushPolicy,
+        };
+
+        let (_temp, _root, state) = brh13_state(
+            PushPolicy::Review,
+            None,
+            BrowserSessionStore::Fixed(FixedUserSessionStore {
+                user: LoginUser {
+                    username: "alice".to_owned(),
+                    ..Default::default()
+                },
+            }),
+        )
+        .await;
+        let (router, _) = routers().with_state(state).split_for_parts();
+        let oid = uuid::Uuid::new_v4().to_string();
+        let payload = b"brh13-review-artifact-payload";
+
+        let batch_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/repos/demo/artifacts/batch")
+                    .header(header::COOKIE, "better-auth.session_token=alice")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(brh13_batch_payload(&oid, payload.len() as i64)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch_resp.status(), StatusCode::OK);
+
+        let upload_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/repos/demo/artifacts/objects/{oid}"))
+                    .header(header::COOKIE, "better-auth.session_token=alice")
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .body(Body::from(payload.to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upload_resp.status(), StatusCode::NO_CONTENT);
+
+        let commit_resp = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/repos/demo/artifacts/commit")
+                    .header(header::COOKIE, "better-auth.session_token=alice")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(brh13_commit_payload(&oid, payload.len() as i64)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(commit_resp.status(), StatusCode::OK);
+        let body = to_bytes(commit_resp.into_body(), 64 * 1024).await.unwrap();
+        let parsed: ArtifactCommitResponse = serde_json::from_slice(&body).expect("commit JSON");
+        assert_eq!(parsed.status, "ok");
+        assert!(parsed.missing_objects.is_empty());
+        assert!(!parsed.artifact_set_id.is_empty());
+    }
+
+    #[tokio::test]
+    async fn artifacts_push_auth_none_allows_anonymous_writes() {
+        use axum::body::to_bytes;
+        use tower::ServiceExt;
+
+        use crate::{
+            api::oauth::api_store::BrowserSessionStore,
+            config::{PushAuth, PushPolicy},
+        };
+
+        let (_temp, _root, state) = brh13_state(
+            PushPolicy::Trunk,
+            Some(PushAuth::None),
+            BrowserSessionStore::Anonymous,
+        )
+        .await;
+        let (router, _) = routers().with_state(state).split_for_parts();
+        let oid = uuid::Uuid::new_v4().to_string();
+        let payload = b"brh13-trunk-anon-artifact";
+
+        let batch_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/repos/demo/artifacts/batch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(brh13_batch_payload(&oid, payload.len() as i64)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch_resp.status(), StatusCode::OK);
+
+        let upload_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/repos/demo/artifacts/objects/{oid}"))
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .body(Body::from(payload.to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upload_resp.status(), StatusCode::NO_CONTENT);
+
+        let commit_resp = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/repos/demo/artifacts/commit")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(brh13_commit_payload(&oid, payload.len() as i64)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(commit_resp.status(), StatusCode::OK);
+        let body = to_bytes(commit_resp.into_body(), 64 * 1024).await.unwrap();
+        let parsed: ArtifactCommitResponse = serde_json::from_slice(&body).expect("commit JSON");
+        assert_eq!(parsed.status, "ok");
+        assert!(parsed.missing_objects.is_empty());
+        assert!(!parsed.artifact_set_id.is_empty());
     }
 }
