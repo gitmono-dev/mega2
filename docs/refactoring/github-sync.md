@@ -1074,8 +1074,10 @@ force-push. **Do not clear `in_flight` on operator abort** — Q4
 self-complete (`advertise == in_flight.new_oid`) must still run if
 GitHub already accepted. After an operator abort, clear `in_flight`
 only on a later cursor CAS (success or Q4 self-complete). Policy
-abort (nothing sent) may clear `in_flight` without a CAS. `parked`
-and `disabled` abort are idempotent 200 (no cursor write).
+abort (nothing sent) may clear `in_flight` without a CAS. `parked` and `disabled` abort are idempotent 200 (no cursor write); pure
+inactive-state classification (`idle` / `parked` / `disabled`) is implemented by
+`classify_operator_abort` (`OX-110`, `src/api/router/github_sync.rs`) with zero
+worker cancels, cursor writes, or receive-pack sends.
 
 ### AC-5 — `abort` observable results
 

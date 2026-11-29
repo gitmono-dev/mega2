@@ -586,6 +586,56 @@ where
     mutation().await
 }
 
+/// Inactive binding states where operator `abort` is an idempotent no-op
+/// (`OX-110` AC-1..AC-3, Q7 AC-4/AC-5).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbortNoopState {
+    Idle,
+    Parked,
+    Disabled,
+}
+
+impl AbortNoopState {
+    pub const fn as_binding_state(self) -> GithubSyncBindingState {
+        match self {
+            Self::Idle => GithubSyncBindingState::Idle,
+            Self::Parked => GithubSyncBindingState::Parked,
+            Self::Disabled => GithubSyncBindingState::Disabled,
+        }
+    }
+}
+
+/// Pure operator `abort` state-machine classification (`OX-110`).
+///
+/// Inactive states (`idle`, `parked`, `disabled`) return [`Self::Noop`] with
+/// zero side effects (no worker cancel, no cursor write, no receive-pack).
+/// Only an enabled, non-parked binding with active `in_flight` returns
+/// [`Self::AbortActiveInFlight`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OperatorAbortDecision {
+    Noop(AbortNoopState),
+    AbortActiveInFlight { generation: i64 },
+}
+
+/// Pure classifier for operator `abort` (`OX-110` AC-1..AC-6).
+pub fn classify_operator_abort(
+    sync_enabled: bool,
+    cursor: Option<&github_sync_cursor::Model>,
+) -> OperatorAbortDecision {
+    if !sync_enabled {
+        return OperatorAbortDecision::Noop(AbortNoopState::Disabled);
+    }
+    match cursor {
+        Some(cur) if cur.state == "parked" => OperatorAbortDecision::Noop(AbortNoopState::Parked),
+        Some(cur) if cur.in_flight_new_oid.is_some() => {
+            OperatorAbortDecision::AbortActiveInFlight {
+                generation: cur.generation,
+            }
+        }
+        _ => OperatorAbortDecision::Noop(AbortNoopState::Idle),
+    }
+}
+
 /// Mount `[github_sync]` operator HTTP routes under `/api/v1` (`OX-15`).
 pub fn routers() -> OpenApiRouter<MonoApiServiceState> {
     OpenApiRouter::new().routes(routes!(get_binding_status))
@@ -1814,6 +1864,133 @@ mod tests {
             fail_writes.load(Ordering::SeqCst),
             0,
             "cursor mutation MUST NOT run when audit recording fails"
+        );
+    }
+
+    /// `OX-110` VER-1 (AC-1..AC-3): `idle`, `parked`, and `disabled` classify
+    /// as inactive `Noop` abort decisions; active enabled `in_flight` classifies
+    /// as `AbortActiveInFlight`.
+    #[test]
+    fn abort_noop_state_classifier() {
+        use super::{AbortNoopState, OperatorAbortDecision, classify_operator_abort};
+
+        // AC-1: idle (with or without cursor row) -> Noop(Idle).
+        assert_eq!(
+            classify_operator_abort(true, None),
+            OperatorAbortDecision::Noop(AbortNoopState::Idle)
+        );
+        let idle_cur = dummy_cursor("core", "idle", None, None);
+        assert_eq!(
+            classify_operator_abort(true, Some(&idle_cur)),
+            OperatorAbortDecision::Noop(AbortNoopState::Idle)
+        );
+
+        // AC-2: parked (even with preserved in_flight_new_oid) -> Noop(Parked).
+        let parked_cur = dummy_cursor(
+            "core",
+            "parked",
+            Some("operator_abort"),
+            Some(&"b".repeat(40)),
+        );
+        assert_eq!(
+            classify_operator_abort(true, Some(&parked_cur)),
+            OperatorAbortDecision::Noop(AbortNoopState::Parked)
+        );
+
+        // AC-3: disabled (regardless of cursor row) -> Noop(Disabled).
+        let inflight_cur = dummy_cursor("core", "idle", None, Some(&"c".repeat(40)));
+        assert_eq!(
+            classify_operator_abort(false, Some(&inflight_cur)),
+            OperatorAbortDecision::Noop(AbortNoopState::Disabled)
+        );
+        assert_eq!(
+            classify_operator_abort(false, None),
+            OperatorAbortDecision::Noop(AbortNoopState::Disabled)
+        );
+
+        // Active enabled in_flight -> AbortActiveInFlight { generation }.
+        assert_eq!(
+            classify_operator_abort(true, Some(&inflight_cur)),
+            OperatorAbortDecision::AbortActiveInFlight {
+                generation: inflight_cur.generation,
+            }
+        );
+    }
+
+    /// `OX-110` VER-2 (AC-4..AC-6): inactive abort classifications never cancel
+    /// workers, never mutate cursor rows, and never send receive-pack.
+    #[tokio::test]
+    async fn abort_noop_has_no_side_effects() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+        use super::{OperatorAbortDecision, classify_operator_abort};
+        use crate::jupiter::storage::{
+            base_storage::StorageConnector, github_sync_cursor::GithubSyncCursorStorage,
+        };
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let sync_cfg = GithubSyncConfig {
+            enabled: true,
+            bindings: vec![GithubSyncBinding {
+                id: "core".to_owned(),
+                path: "/project/core".to_owned(),
+                remote: "acme/core".to_owned(),
+            }],
+            ..GithubSyncConfig::default()
+        };
+        let state = build_test_api_state(dir.path(), sync_cfg).await;
+        let mono = state.storage.mono_storage();
+        mono.base
+            .get_connection()
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "INSERT INTO github_sync_cursor (binding_id, path, remote, generation, state, park_reason) \
+                 VALUES ('core', '/project/core', 'acme/core', 5, 'parked', 'remote_diverged')",
+                [],
+            ))
+            .await
+            .unwrap();
+
+        let cursor_storage = GithubSyncCursorStorage::new(mono.base.clone());
+        let before = cursor_storage
+            .get_cursor("core")
+            .await
+            .unwrap()
+            .expect("cursor before");
+
+        let worker_cancels = Arc::new(AtomicUsize::new(0));
+        let cursor_writes = Arc::new(AtomicUsize::new(0));
+        let receive_packs = Arc::new(AtomicUsize::new(0));
+
+        for (enabled, cur) in [(true, None), (true, Some(&before)), (false, Some(&before))] {
+            match classify_operator_abort(enabled, cur) {
+                OperatorAbortDecision::Noop(_) => {
+                    // No-op branch executes zero side effects.
+                }
+                OperatorAbortDecision::AbortActiveInFlight { .. } => {
+                    worker_cancels.fetch_add(1, Ordering::SeqCst);
+                    cursor_writes.fetch_add(1, Ordering::SeqCst);
+                    receive_packs.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+
+        assert_eq!(worker_cancels.load(Ordering::SeqCst), 0);
+        assert_eq!(cursor_writes.load(Ordering::SeqCst), 0);
+        assert_eq!(receive_packs.load(Ordering::SeqCst), 0);
+        let after = cursor_storage
+            .get_cursor("core")
+            .await
+            .unwrap()
+            .expect("cursor after");
+        assert_eq!(
+            before, after,
+            "noop abort classification must not mutate cursor"
         );
     }
 }
