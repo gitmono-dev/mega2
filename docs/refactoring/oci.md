@@ -64,7 +64,7 @@ OpenAPI 无法为 catch-all 生成细粒度路径；运行时聚合说明由 DR-
 
 ## 认证矩阵（ADR-DR-02）
 
-不实现独立 OCI token 服务。凭据复用 git push token：
+不实现独立 OCI token 服务。静态 token 未命中时 /v2 接受 access_token：请求先对 `[[git.push_tokens]]` 做常数时间匹配（命中后零次查库），未命中时再查本地 `access_token`（要求恰好一行且用户名非空；查库错误返回 401 且不打印秘密）：
 
 | 输入 | 解析 |
 |---|---|
@@ -74,10 +74,11 @@ OpenAPI 无法为 catch-all 生成细粒度路径；运行时聚合说明由 DR-
 
 | 操作 | `anonymous_access=true` | `anonymous_access=false` | `push_auth=none` | `push_auth=token` |
 |---|---|---|---|---|
-| 读（GET/HEAD manifest/blob、tags/list、`GET /v2/` ping） | 无凭据放行；无效凭据仍 401 | 需有效 token | 读策略同上 | 读策略同上；token 覆盖检查仅写侧 |
-| 写（POST/PATCH/PUT/DELETE） | — | — | 全放行 | `lookup_push_token` + `token_covers_repo("/" + repo)`；覆盖失败 → `DENIED` |
+| `GET /v2/` ping | 无凭据放行；无效凭据或查库错误仍 401 | 需有效静态 token 或用户 `access_token` | 按凭据有效性返回 200 / 401 | 按凭据有效性返回 200 / 401 |
+| 仓库读（GET/HEAD manifest/blob、tags/list） | 无凭据放行；无效凭据仍 401 | 需有效静态 token（OCR-03 前用户 token 仓库读返回 `DENIED`） | 静态 token 放行；OCR-03 前用户 token 返回 `DENIED` | 静态 token 放行；OCR-03 前用户 token 返回 `DENIED` |
+| 写（POST/PATCH/PUT/DELETE） | — | — | 全放行（不检查凭据） | 静态 token 走 `lookup_push_token` + `token_covers_repo("/" + repo)`，覆盖失败 → `DENIED`；OCR-03 前用户 token 返回 `DENIED` |
 
-`docker login <host> -u <任意> -p <push token>` 即完成认证。跨仓 mount 要求**目标写授权 + 源读授权**（GC-DR-02）。
+`docker login <host> -u <任意> -p <token>`（push token 或 Mono `access_token`）即完成认证。跨仓 mount 要求**目标写授权 + 源读授权**（GC-DR-02）。
 
 ## 错误码清单（DR-05，16 码）
 

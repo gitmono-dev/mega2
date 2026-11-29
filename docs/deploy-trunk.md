@@ -372,11 +372,11 @@ SELECT ref_name, ref_git_id FROM import_refs WHERE repo_id = <同一 id> ORDER B
 
 ### 10.2 `docker login` 与推送
 
-认证复用 `[[git.push_tokens]]`（无独立 OCI token 服务）：
+认证优先匹配 `[[git.push_tokens]]`（命中不查库），静态 token 未命中时 /v2 接受 access_token（无独立 OCI token 服务）：
 
 ```bash
-# username 可为任意值；password = push token 密文
-docker login <host> -u oci -p '<push-token>'
+# username 可为任意值；password = push token 或 Mono access_token 明文
+docker login <host> -u oci -p '<token>'
 docker tag <local-image> <host>/<repo>:<tag>   # repo 可为多段，如 team/app
 docker push <host>/<repo>:<tag>
 docker pull <host>/<repo>:<tag>

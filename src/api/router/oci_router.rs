@@ -38,7 +38,8 @@ use crate::{
     config::PushAuth,
     contract::git_protocol::{lookup_push_token, token_covers_repo},
     jupiter::{
-        service::oci_service::DEFAULT_MAX_UPLOAD_CHUNK, utils::into_obj_stream::IntoObjectStream,
+        service::oci_service::DEFAULT_MAX_UPLOAD_CHUNK, storage::user_storage::UserStorage,
+        utils::into_obj_stream::IntoObjectStream,
     },
 };
 
@@ -104,7 +105,13 @@ async fn ping(
     State(state): State<MonoApiServiceState>,
     request: Request,
 ) -> Result<Response, OciError> {
-    registry_ping_allowed(&state.storage.config().git, request.headers())?;
+    let user_storage = state.storage.user_storage();
+    registry_ping_allowed(
+        &state.storage.config().git,
+        &user_storage,
+        request.headers(),
+    )
+    .await?;
     let mut response = StatusCode::OK.into_response();
     response.headers_mut().insert(
         "Docker-Distribution-API-Version",
@@ -188,7 +195,14 @@ async fn list_tags(
     if !valid_repository_name(&repo) {
         return Err(OciError::NameInvalid);
     }
-    authorize_repo_read(&state.storage.config().git, request.headers(), &repo)?;
+    let user_storage = state.storage.user_storage();
+    authorize_repo_read(
+        &state.storage.config().git,
+        &user_storage,
+        request.headers(),
+        &repo,
+    )
+    .await?;
 
     let query = request.uri().query();
     let limit = parse_tags_page_limit(query)?;
@@ -268,7 +282,14 @@ async fn get_or_head_blob(
     if !valid_repository_name(&repo) {
         return Err(OciError::NameInvalid);
     }
-    authorize_repo_read(&state.storage.config().git, request.headers(), &repo)?;
+    let user_storage = state.storage.user_storage();
+    authorize_repo_read(
+        &state.storage.config().git,
+        &user_storage,
+        request.headers(),
+        &repo,
+    )
+    .await?;
 
     let digest = parse_digest(digest_raw)?;
     let blob_ref = state
@@ -412,7 +433,14 @@ async fn post_blob_upload(
         return monolithic_blob_upload(state, repo, &digest, request).await;
     }
 
-    authorize_repo_write(&state.storage.config().git, request.headers(), &repo)?;
+    let user_storage = state.storage.user_storage();
+    authorize_repo_write(
+        &state.storage.config().git,
+        &user_storage,
+        request.headers(),
+        &repo,
+    )
+    .await?;
     start_upload_session(state, &repo).await
 }
 
@@ -446,8 +474,21 @@ async fn mount_blob(
         return Err(OciError::NameInvalid);
     }
 
-    authorize_repo_write(&state.storage.config().git, request.headers(), &repo)?;
-    authorize_mount_source(&state.storage.config().git, request.headers(), &from)?;
+    let user_storage = state.storage.user_storage();
+    authorize_repo_write(
+        &state.storage.config().git,
+        &user_storage,
+        request.headers(),
+        &repo,
+    )
+    .await?;
+    authorize_mount_source(
+        &state.storage.config().git,
+        &user_storage,
+        request.headers(),
+        &from,
+    )
+    .await?;
 
     let digest = parse_digest(&mount)?;
     let source_ref = state
@@ -474,12 +515,13 @@ async fn mount_blob(
 
 /// Mount requires target write auth plus source pull auth (GC-DR-02). When a
 /// push token is presented, it must also cover the source repository path.
-fn authorize_mount_source(
+async fn authorize_mount_source(
     git: &crate::config::GitConfig,
+    user_storage: &UserStorage,
     headers: &HeaderMap,
     source: &str,
 ) -> Result<(), OciError> {
-    authorize_repo_read(git, headers, source)?;
+    authorize_repo_read(git, user_storage, headers, source).await?;
     if !matches!(git.push_auth, Some(PushAuth::Token)) {
         return Ok(());
     }
@@ -500,7 +542,14 @@ async fn monolithic_blob_upload(
     digest_raw: &str,
     request: Request,
 ) -> Result<Response, OciError> {
-    authorize_repo_write(&state.storage.config().git, request.headers(), &repo)?;
+    let user_storage = state.storage.user_storage();
+    authorize_repo_write(
+        &state.storage.config().git,
+        &user_storage,
+        request.headers(),
+        &repo,
+    )
+    .await?;
     let expected = parse_digest(digest_raw)?;
 
     let uuid = state
@@ -534,7 +583,14 @@ async fn put_blob_upload_complete(
     if !valid_repository_name(&repo) {
         return Err(OciError::NameInvalid);
     }
-    authorize_repo_write(&state.storage.config().git, request.headers(), &repo)?;
+    let user_storage = state.storage.user_storage();
+    authorize_repo_write(
+        &state.storage.config().git,
+        &user_storage,
+        request.headers(),
+        &repo,
+    )
+    .await?;
 
     let expected_raw =
         query_param(request.uri().query(), "digest").ok_or(OciError::DigestInvalid)?;
@@ -564,7 +620,14 @@ async fn delete_blob_upload(
     if !valid_repository_name(&repo) {
         return Err(OciError::NameInvalid);
     }
-    authorize_repo_write(&state.storage.config().git, request.headers(), &repo)?;
+    let user_storage = state.storage.user_storage();
+    authorize_repo_write(
+        &state.storage.config().git,
+        &user_storage,
+        request.headers(),
+        &repo,
+    )
+    .await?;
 
     let upload = state
         .storage
@@ -714,7 +777,14 @@ async fn patch_blob_upload(
     if !valid_repository_name(&repo) {
         return Err(OciError::NameInvalid);
     }
-    authorize_repo_write(&state.storage.config().git, request.headers(), &repo)?;
+    let user_storage = state.storage.user_storage();
+    authorize_repo_write(
+        &state.storage.config().git,
+        &user_storage,
+        request.headers(),
+        &repo,
+    )
+    .await?;
 
     let upload = state
         .storage
@@ -776,7 +846,14 @@ async fn get_blob_upload_status(
     if !valid_repository_name(&repo) {
         return Err(OciError::NameInvalid);
     }
-    authorize_repo_write(&state.storage.config().git, request.headers(), &repo)?;
+    let user_storage = state.storage.user_storage();
+    authorize_repo_write(
+        &state.storage.config().git,
+        &user_storage,
+        request.headers(),
+        &repo,
+    )
+    .await?;
 
     let upload = state
         .storage
@@ -884,7 +961,14 @@ async fn get_or_head_manifest(
     if !valid_repository_name(&repo) {
         return Err(OciError::NameInvalid);
     }
-    authorize_repo_read(&state.storage.config().git, request.headers(), &repo)?;
+    let user_storage = state.storage.user_storage();
+    authorize_repo_read(
+        &state.storage.config().git,
+        &user_storage,
+        request.headers(),
+        &repo,
+    )
+    .await?;
 
     let oci_storage = &state.storage.oci_service.oci_storage;
     let digest = if reference.starts_with("sha256:") {
@@ -982,7 +1066,14 @@ async fn put_manifest(
     if !valid_repository_name(&repo) {
         return Err(OciError::NameInvalid);
     }
-    authorize_repo_write(&state.storage.config().git, request.headers(), &repo)?;
+    let user_storage = state.storage.user_storage();
+    authorize_repo_write(
+        &state.storage.config().git,
+        &user_storage,
+        request.headers(),
+        &repo,
+    )
+    .await?;
 
     let body = to_bytes(request.into_body(), MAX_MANIFEST_BYTES + 1)
         .await
