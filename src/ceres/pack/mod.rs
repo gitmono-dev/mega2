@@ -5,6 +5,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
+    task::{Context, Poll},
     time::Instant,
 };
 
@@ -26,6 +27,7 @@ use git_internal::{
 use sysinfo::System;
 use tokio::sync::{Semaphore, mpsc::UnboundedReceiver};
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     ceres::protocol::import_refs::{RefCommand, Refs},
@@ -36,6 +38,7 @@ use crate::{
 use crate::orbit_api::{error::IoOrbitError, object_storage::MultiObjectByteStream};
 
 pub mod api_tip_lander;
+pub mod bounded_encoder;
 pub mod import_repo;
 pub mod materialize;
 pub mod monorepo;
@@ -44,6 +47,114 @@ pub mod push_chain;
 pub mod traces_repo;
 pub mod trunk_provenance;
 pub mod view_repo;
+
+/// Closed error taxonomy for [`ReportedPackStream`] (plan-20260920 Q6a `OX-65`).
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum PackStreamError {
+    #[error("pack storage error: {0}")]
+    Storage(String),
+    #[error("pack encode error: {0}")]
+    Encode(String),
+    #[error("pack stream canceled: {0}")]
+    Canceled(String),
+    #[error("pack protocol error: {0}")]
+    Protocol(String),
+}
+
+/// Bounded pack byte stream with explicit terminal error reporting and
+/// drop-triggered producer/encoder cancellation (plan-20260920 Q6a `OX-65`,
+/// `OX-02`, `OX-33`).
+///
+/// Contract:
+/// - `Some(Ok(chunk))` carries a pack window (`<= 16 KiB`).
+/// - `Some(Err(err))` is terminal: no further chunks are emitted after it.
+/// - `None` indicates clean completion only after pack trailer write, producer
+///   completion, and encoder join have all succeeded.
+/// - Dropping the stream cancels the underlying [`CancellationToken`], stopping
+///   both the walker/blob-folder and the encoder without panicking.
+pub struct ReportedPackStream {
+    rx: tokio::sync::mpsc::Receiver<Result<Bytes, PackStreamError>>,
+    cancel: CancellationToken,
+    terminated: bool,
+    coordinator_handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for ReportedPackStream {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReportedPackStream")
+            .field("terminated", &self.terminated)
+            .field("canceled", &self.cancel.is_cancelled())
+            .finish()
+    }
+}
+
+impl ReportedPackStream {
+    pub(crate) fn new(
+        rx: tokio::sync::mpsc::Receiver<Result<Bytes, PackStreamError>>,
+        cancel: CancellationToken,
+        coordinator_handle: Option<tokio::task::JoinHandle<()>>,
+    ) -> Self {
+        Self {
+            rx,
+            cancel,
+            terminated: false,
+            coordinator_handle,
+        }
+    }
+
+    /// Explicitly cancel the underlying producer and encoder tasks.
+    pub fn cancel(&self) {
+        self.cancel.cancel();
+    }
+
+    /// Cancel the stream and await bounded completion of the producer/encoder
+    /// coordinator task.
+    pub async fn cancel_and_join(mut self) {
+        self.cancel.cancel();
+        self.rx.close();
+        if let Some(handle) = self.coordinator_handle.take() {
+            let _ = handle.await;
+        }
+    }
+
+    /// Detach the coordinator `JoinHandle` so tests can verify that dropping
+    /// the stream itself triggers bounded child cancellation and join.
+    #[cfg(test)]
+    pub(crate) fn take_coordinator_handle(&mut self) -> Option<tokio::task::JoinHandle<()>> {
+        self.coordinator_handle.take()
+    }
+}
+
+impl Stream for ReportedPackStream {
+    type Item = Result<Bytes, PackStreamError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        if self.terminated {
+            return Poll::Ready(None);
+        }
+        match self.rx.poll_recv(cx) {
+            Poll::Ready(Some(Ok(bytes))) => Poll::Ready(Some(Ok(bytes))),
+            Poll::Ready(Some(Err(err))) => {
+                self.terminated = true;
+                self.cancel.cancel();
+                self.rx.close();
+                Poll::Ready(Some(Err(err)))
+            }
+            Poll::Ready(None) => {
+                self.terminated = true;
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for ReportedPackStream {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.rx.close();
+    }
+}
 
 /// Upload-pack options passed to [`RepoHandler::pack_with_options`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -368,6 +479,22 @@ pub trait RepoHandler: Send + Sync + 'static {
         want: Vec<String>,
         have: Vec<String>,
     ) -> Result<ReceiverStream<Vec<u8>>, GitError>;
+
+    /// Parallel reported pack stream for outbound sync (plan-20260920 Q6a `OX-65`).
+    ///
+    /// Live upload-pack call sites (`smart.rs`, `v2.rs`, `full_pack`, `filtered_pack`)
+    /// stay on [`RepoHandler::incremental_pack`]. Handlers that do not support
+    /// reported streaming keep this default unsupported error so `ImportRepo` and
+    /// `Arc<dyn RepoHandler>` require no changes.
+    async fn incremental_pack_reported(
+        &self,
+        _want: Vec<String>,
+        _have: Vec<String>,
+    ) -> Result<ReportedPackStream, GitError> {
+        Err(GitError::CustomError(
+            "incremental_pack_reported is unsupported for this repository handler".to_string(),
+        ))
+    }
 
     async fn shallow_pack(
         &self,
@@ -875,5 +1002,745 @@ mod tests {
 
         ObjectHash::from_hex_for_kind(HashKind::Blake3, &"a".repeat(40))
             .expect_err("40-hex is not a blake3 object id");
+    }
+
+    /// Minimal dummy `RepoHandler` inheriting the default `incremental_pack_reported`.
+    struct DummyLiveRepoHandler;
+
+    #[async_trait::async_trait]
+    impl crate::ceres::pack::RepoHandler for DummyLiveRepoHandler {
+        fn is_monorepo(&self) -> bool {
+            false
+        }
+
+        fn object_hash_kind(&self) -> Result<HashKind, crate::common::errors::MegaError> {
+            Ok(HashKind::Sha1)
+        }
+
+        async fn refs_with_head_hash(
+            &self,
+        ) -> Result<
+            (String, Vec<crate::ceres::protocol::import_refs::Refs>),
+            crate::common::errors::MegaError,
+        > {
+            Ok((
+                ObjectHash::zero_for_kind(HashKind::Sha1).to_string(),
+                vec![],
+            ))
+        }
+
+        async fn finalize_receive_pack(&self) -> Result<(), crate::common::errors::MegaError> {
+            Ok(())
+        }
+
+        async fn save_entry(
+            &self,
+            _entry_list: Vec<MetaAttached<Entry, EntryMeta>>,
+        ) -> Result<(), crate::common::errors::MegaError> {
+            Ok(())
+        }
+
+        async fn update_pack_id(
+            &self,
+            _temp_pack_id: &str,
+            _pack_id: &str,
+        ) -> Result<(), crate::common::errors::MegaError> {
+            Ok(())
+        }
+
+        async fn check_entry(&self, _entry: &Entry) -> Result<(), git_internal::errors::GitError> {
+            Ok(())
+        }
+
+        async fn full_pack(
+            &self,
+            want: Vec<String>,
+        ) -> Result<tokio_stream::wrappers::ReceiverStream<Vec<u8>>, git_internal::errors::GitError>
+        {
+            self.incremental_pack(want, Vec::new()).await
+        }
+
+        async fn incremental_pack(
+            &self,
+            _want: Vec<String>,
+            _have: Vec<String>,
+        ) -> Result<tokio_stream::wrappers::ReceiverStream<Vec<u8>>, git_internal::errors::GitError>
+        {
+            let (tx, rx) = mpsc::channel(4);
+            tx.send(b"LIVE-PACK".to_vec()).await.unwrap();
+            Ok(tokio_stream::wrappers::ReceiverStream::new(rx))
+        }
+
+        async fn get_trees_by_hashes(
+            &self,
+            _hashes: Vec<String>,
+        ) -> Result<Vec<git_internal::internal::object::tree::Tree>, crate::common::errors::MegaError>
+        {
+            Ok(vec![])
+        }
+
+        async fn get_blobs_by_hashes(
+            &self,
+            _hashes: Vec<String>,
+        ) -> Result<
+            crate::orbit_api::object_storage::MultiObjectByteStream<'_>,
+            crate::common::errors::MegaError,
+        > {
+            Ok(Box::pin(futures::stream::empty()))
+        }
+
+        async fn get_blob_metadata_by_hashes(
+            &self,
+            _hashes: Vec<String>,
+        ) -> Result<std::collections::HashMap<String, EntryMeta>, crate::common::errors::MegaError>
+        {
+            Ok(std::collections::HashMap::new())
+        }
+
+        async fn update_refs(
+            &self,
+            _refs: &crate::ceres::protocol::import_refs::RefCommand,
+        ) -> Result<(), git_internal::errors::GitError> {
+            Ok(())
+        }
+
+        async fn check_commit_exist(&self, _hash: &str) -> bool {
+            false
+        }
+
+        async fn check_object_exist(&self, _hash: &str) -> bool {
+            false
+        }
+
+        async fn check_default_branch(&self) -> bool {
+            false
+        }
+
+        async fn traverses_tree_and_update_filepath(
+            &self,
+        ) -> Result<(), crate::common::errors::MegaError> {
+            Ok(())
+        }
+    }
+
+    fn pseudo_random_incompressible(len: usize, seed: u64) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        let mut x = seed ^ 0x9e37_79b9_7f4a_7c15;
+        let mut i = 0;
+        while i < len {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let bytes = x.to_le_bytes();
+            let take = (len - i).min(8);
+            out[i..i + take].copy_from_slice(&bytes[..take]);
+            i += take;
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn reported_default_unsupported_keeps_live_path() {
+        use futures::StreamExt;
+
+        use crate::ceres::pack::{PackStreamError, RepoHandler, ReportedPackStream};
+
+        // Arc<dyn RepoHandler> supports both live incremental_pack and default incremental_pack_reported.
+        let handler: Arc<dyn RepoHandler> = Arc::new(DummyLiveRepoHandler);
+
+        let err = handler
+            .incremental_pack_reported(vec!["a".repeat(40)], vec![])
+            .await
+            .expect_err("default incremental_pack_reported must return unsupported");
+        assert!(
+            err.to_string().to_lowercase().contains("unsupported"),
+            "unexpected default error: {err}"
+        );
+
+        let mut live_stream = handler
+            .incremental_pack(vec!["a".repeat(40)], vec![])
+            .await
+            .expect("live incremental_pack stays unchanged");
+        let chunk = live_stream.next().await.expect("live chunk");
+        assert_eq!(chunk, b"LIVE-PACK");
+        assert!(live_stream.next().await.is_none());
+
+        // Verify closed PackStreamError taxonomy variants and ReportedPackStream item type.
+        let all_variants = [
+            PackStreamError::Storage("s".into()),
+            PackStreamError::Encode("e".into()),
+            PackStreamError::Canceled("c".into()),
+            PackStreamError::Protocol("p".into()),
+        ];
+        assert_eq!(all_variants.len(), 4);
+
+        let (tx, rx) = mpsc::channel(4);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        tx.send(Ok(bytes::Bytes::from_static(b"chunk-1")))
+            .await
+            .unwrap();
+        tx.send(Err(PackStreamError::Storage("boom".into())))
+            .await
+            .unwrap();
+        tx.send(Ok(bytes::Bytes::from_static(b"after-err-ignored")))
+            .await
+            .unwrap();
+        drop(tx);
+
+        let mut reported = ReportedPackStream::new(rx, cancel, None);
+        assert_eq!(
+            reported.next().await,
+            Some(Ok(bytes::Bytes::from_static(b"chunk-1")))
+        );
+        assert_eq!(
+            reported.next().await,
+            Some(Err(PackStreamError::Storage("boom".into())))
+        );
+        assert_eq!(
+            reported.next().await,
+            None,
+            "stream must terminate immediately after first Err"
+        );
+    }
+
+    #[tokio::test]
+    async fn reported_encoder_object_count_headers_and_trailer() {
+        use std::io::Read;
+
+        use flate2::read::ZlibDecoder;
+        use git_internal::internal::object::{
+            ObjectTrait,
+            commit::Commit,
+            signature::{Signature, SignatureType},
+            tree::{Tree, TreeItem, TreeItemMode},
+        };
+        use sha1::{Digest, Sha1};
+
+        use crate::ceres::pack::bounded_encoder::{
+            BoundedPackEncoder, BudgetedEntry, EncodeBudgetTracker,
+        };
+
+        let blob = Blob::from_content_with_kind(HashKind::Sha1, "hello reported pack").unwrap();
+        let tree = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            blob.id,
+            "hello.txt".to_string(),
+        )])
+        .unwrap();
+        let commit = Commit::new(
+            Signature::new(
+                SignatureType::Author,
+                "Test".to_string(),
+                "test@example.invalid".to_string(),
+            ),
+            Signature::new(
+                SignatureType::Committer,
+                "Test".to_string(),
+                "test@example.invalid".to_string(),
+            ),
+            tree.id,
+            vec![],
+            "initial commit",
+        );
+
+        let expected_objects = vec![
+            (3u8, blob.data.clone()),
+            (2u8, tree.to_data().unwrap()),
+            (1u8, commit.to_data().unwrap()),
+        ];
+
+        let (entry_tx, entry_rx) = mpsc::channel(8);
+        let (stream_tx, mut stream_rx) = mpsc::channel(64);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let tracker = EncodeBudgetTracker::default_q6b();
+
+        entry_tx
+            .send(BudgetedEntry::unbudgeted(
+                Entry::from(blob),
+                EntryMeta::new(),
+            ))
+            .await
+            .unwrap();
+        entry_tx
+            .send(BudgetedEntry::unbudgeted(
+                Entry::from(tree),
+                EntryMeta::new(),
+            ))
+            .await
+            .unwrap();
+        entry_tx
+            .send(BudgetedEntry::unbudgeted(
+                Entry::from(commit),
+                EntryMeta::new(),
+            ))
+            .await
+            .unwrap();
+        drop(entry_tx);
+
+        let encoder = BoundedPackEncoder::new(HashKind::Sha1, 3, Arc::clone(&tracker));
+        let completion = encoder
+            .encode(entry_rx, stream_tx, cancel)
+            .await
+            .expect("bounded encode succeeds");
+        assert!(completion.trailer_written);
+        assert_eq!(completion.encoded_objects, 3);
+
+        let mut pack = Vec::new();
+        while let Some(item) = stream_rx.recv().await {
+            let chunk = item.expect("pack chunk ok");
+            assert!(chunk.len() <= crate::ceres::pack::bounded_encoder::PACK_OUTPUT_WINDOW_BYTES);
+            pack.extend_from_slice(&chunk);
+        }
+
+        // Verify pack header: magic, version 2, object count 3.
+        assert_eq!(&pack[0..4], b"PACK");
+        assert_eq!(u32::from_be_bytes(pack[4..8].try_into().unwrap()), 2);
+        assert_eq!(u32::from_be_bytes(pack[8..12].try_into().unwrap()), 3);
+
+        // Verify running SHA-1 trailer.
+        let body = &pack[..pack.len() - 20];
+        let trailer = &pack[pack.len() - 20..];
+        let mut sha1 = Sha1::new();
+        sha1.update(body);
+        assert_eq!(sha1.finalize().as_slice(), trailer);
+        assert_eq!(completion.trailer.to_data().as_slice(), trailer);
+
+        // Parse each object header (type + uncompressed size) and zlib body.
+        let mut cursor = 12usize;
+        for (expected_type, expected_payload) in expected_objects {
+            let first = body[cursor];
+            cursor += 1;
+            let obj_type = (first >> 4) & 0x07;
+            let mut size: usize = (first & 0x0f) as usize;
+            let mut shift = 4usize;
+            let mut cont = (first & 0x80) != 0;
+            while cont {
+                let b = body[cursor];
+                cursor += 1;
+                size |= ((b & 0x7f) as usize) << shift;
+                shift += 7;
+                cont = (b & 0x80) != 0;
+            }
+            assert_eq!(obj_type, expected_type, "object type bits must match");
+            assert_eq!(
+                size,
+                expected_payload.len(),
+                "object size header must match"
+            );
+
+            let mut decoder = ZlibDecoder::new(&body[cursor..]);
+            let mut inflated = Vec::new();
+            decoder.read_to_end(&mut inflated).expect("zlib inflate");
+            assert_eq!(inflated, expected_payload);
+            cursor += decoder.total_in() as usize;
+        }
+        assert_eq!(cursor, body.len(), "all pack body bytes consumed");
+    }
+
+    #[tokio::test]
+    async fn reported_encoder_sequential_without_full_object_buffer() {
+        use crate::ceres::pack::bounded_encoder::{
+            BoundedPackEncoder, BudgetedEntry, EncodeBudgetTracker, PACK_MAX_ENCODE_BYTES,
+            PACK_OUTPUT_WINDOW_BYTES,
+        };
+
+        // Four incompressible blobs (2 MiB each = 8 MiB total) prove sequential
+        // single-entry holding and zero full-object compressed buffer.
+        let blob_size = 2 * 1024 * 1024;
+        let entry_count = 4usize;
+
+        let (entry_tx, entry_rx) = mpsc::channel(4);
+        let (stream_tx, mut stream_rx) = mpsc::channel(16);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let tracker = EncodeBudgetTracker::default_q6b();
+
+        let encoder = BoundedPackEncoder::new(HashKind::Sha1, entry_count, Arc::clone(&tracker));
+        let enc_handle = tokio::spawn(encoder.encode(entry_rx, stream_tx, cancel));
+
+        let producer_handle = tokio::spawn(async move {
+            for idx in 0..entry_count {
+                let data = pseudo_random_incompressible(blob_size, 0x100 + idx as u64);
+                let hash = ObjectHash::from_type_and_data_for_kind(
+                    HashKind::Sha1,
+                    git_internal::internal::object::types::ObjectType::Blob,
+                    &data,
+                )
+                .unwrap();
+                let entry = Entry {
+                    obj_type: git_internal::internal::object::types::ObjectType::Blob,
+                    data,
+                    hash,
+                    chain_len: 0,
+                };
+                entry_tx
+                    .send(BudgetedEntry::unbudgeted(entry, EntryMeta::new()))
+                    .await
+                    .unwrap();
+            }
+        });
+
+        let mut total_out = 0usize;
+        while let Some(item) = stream_rx.recv().await {
+            let chunk = item.expect("chunk ok");
+            assert!(chunk.len() <= PACK_OUTPUT_WINDOW_BYTES);
+            total_out += chunk.len();
+        }
+
+        producer_handle.await.unwrap();
+        let completion = enc_handle.await.unwrap().expect("encode succeeds");
+        assert!(completion.trailer_written);
+        assert_eq!(completion.encoded_objects, entry_count);
+        assert!(
+            total_out > blob_size * entry_count,
+            "incompressible 8 MiB pack must exceed 8 MiB: got {total_out}"
+        );
+        assert_eq!(
+            tracker.peak_active_entries(),
+            1,
+            "encoder must hold at most one Entry at any time"
+        );
+        assert!(
+            tracker.peak_bytes() < blob_size,
+            "encoder peak scratch {} must be far below single-object size {blob_size} (no full-object compressed Vec)",
+            tracker.peak_bytes()
+        );
+        assert!(tracker.peak_bytes() <= PACK_MAX_ENCODE_BYTES);
+        assert_eq!(tracker.current_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn reported_encoder_git_index_pack_strict() {
+        use std::process::Command;
+
+        use git_internal::internal::object::{
+            commit::Commit,
+            signature::{Signature, SignatureType},
+            tree::{Tree, TreeItem, TreeItemMode},
+        };
+
+        use crate::ceres::pack::bounded_encoder::{
+            BoundedPackEncoder, BudgetedEntry, EncodeBudgetTracker,
+        };
+
+        let blob_a = Blob::from_content_with_kind(HashKind::Sha1, "alpha file content\n").unwrap();
+        let blob_b = Blob::from_content_bytes_with_kind(
+            HashKind::Sha1,
+            pseudo_random_incompressible(64 * 1024, 42),
+        )
+        .unwrap();
+        let tree = Tree::from_tree_items(vec![
+            TreeItem::new(TreeItemMode::Blob, blob_a.id, "a.txt".to_string()),
+            TreeItem::new(TreeItemMode::Blob, blob_b.id, "b.bin".to_string()),
+        ])
+        .unwrap();
+        let commit = Commit::new(
+            Signature::new(
+                SignatureType::Author,
+                "Pack Tester".to_string(),
+                "pack@example.invalid".to_string(),
+            ),
+            Signature::new(
+                SignatureType::Committer,
+                "Pack Tester".to_string(),
+                "pack@example.invalid".to_string(),
+            ),
+            tree.id,
+            vec![],
+            "\nverify strict git index-pack\n",
+        );
+
+        let expected_ids = vec![
+            blob_a.id.to_string(),
+            blob_b.id.to_string(),
+            tree.id.to_string(),
+            commit.id.to_string(),
+        ];
+
+        let (entry_tx, entry_rx) = mpsc::channel(8);
+        let (stream_tx, mut stream_rx) = mpsc::channel(64);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let tracker = EncodeBudgetTracker::default_q6b();
+
+        for entry in [
+            Entry::from(blob_a),
+            Entry::from(blob_b),
+            Entry::from(tree),
+            Entry::from(commit),
+        ] {
+            entry_tx
+                .send(BudgetedEntry::unbudgeted(entry, EntryMeta::new()))
+                .await
+                .unwrap();
+        }
+        drop(entry_tx);
+
+        let completion = BoundedPackEncoder::new(HashKind::Sha1, 4, tracker)
+            .encode(entry_rx, stream_tx, cancel)
+            .await
+            .expect("encode succeeds");
+        assert!(completion.trailer_written);
+
+        let mut pack_bytes = Vec::new();
+        while let Some(item) = stream_rx.recv().await {
+            pack_bytes.extend_from_slice(&item.expect("chunk ok"));
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let init = Command::new("git")
+            .args(["init", "--bare"])
+            .current_dir(tmp.path())
+            .output()
+            .expect("git init --bare");
+        assert!(
+            init.status.success(),
+            "git init --bare failed: {}",
+            String::from_utf8_lossy(&init.stderr)
+        );
+
+        let pack_path = tmp.path().join("objects/pack/test-reported.pack");
+        std::fs::write(&pack_path, &pack_bytes).expect("write packfile");
+
+        let index_out = Command::new("git")
+            .args(["index-pack", "--strict", pack_path.to_str().unwrap()])
+            .current_dir(tmp.path())
+            .output()
+            .expect("git index-pack --strict");
+        assert!(
+            index_out.status.success(),
+            "git index-pack --strict failed: {}",
+            String::from_utf8_lossy(&index_out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&index_out.stdout).trim(),
+            completion.trailer.to_string()
+        );
+
+        for oid in &expected_ids {
+            let cat = Command::new("git")
+                .args(["cat-file", "-e", oid])
+                .current_dir(tmp.path())
+                .output()
+                .expect("git cat-file -e");
+            assert!(
+                cat.status.success(),
+                "expected object {oid} missing from indexed pack: {}",
+                String::from_utf8_lossy(&cat.stderr)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reported_encoder_peak_excludes_owned_entry() {
+        use crate::ceres::pack::bounded_encoder::{
+            BlobBudget, BoundedPackEncoder, BudgetedEntry, EncodeBudgetTracker,
+            PACK_MAX_BLOB_BYTES, PACK_MAX_ENCODE_BYTES, PACK_OUTPUT_WINDOW_BYTES,
+        };
+
+        // 64 MiB incompressible Entry under output backpressure -> >64 MiB total pack (>4 MiB),
+        // while encoder scratch + compression state + un-enqueued output peak stays <= 4 MiB.
+        let payload = pseudo_random_incompressible(PACK_MAX_BLOB_BYTES, 0x55aa_1234);
+        let hash = ObjectHash::from_type_and_data_for_kind(
+            HashKind::Sha1,
+            git_internal::internal::object::types::ObjectType::Blob,
+            &payload,
+        )
+        .unwrap();
+
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let blob_budget = BlobBudget::default_q6b();
+        let credit = blob_budget
+            .acquire_direct(payload.len(), &cancel)
+            .await
+            .expect("64 MiB blob credit");
+
+        let (entry_tx, entry_rx) = mpsc::channel(2);
+        // Tight output channel forces backpressure during the 64 MiB stream.
+        let (stream_tx, mut stream_rx) = mpsc::channel(4);
+        let tracker = EncodeBudgetTracker::default_q6b();
+
+        entry_tx
+            .send(BudgetedEntry::with_credit(
+                Entry {
+                    obj_type: git_internal::internal::object::types::ObjectType::Blob,
+                    data: payload,
+                    hash,
+                    chain_len: 0,
+                },
+                EntryMeta::new(),
+                credit,
+            ))
+            .await
+            .unwrap();
+        drop(entry_tx);
+
+        let enc_handle = tokio::spawn(
+            BoundedPackEncoder::new(HashKind::Sha1, 1, Arc::clone(&tracker))
+                .encode(entry_rx, stream_tx, cancel),
+        );
+
+        let mut total_bytes = 0usize;
+        let mut chunks = 0usize;
+        while let Some(item) = stream_rx.recv().await {
+            let chunk = item.expect("chunk ok");
+            assert!(chunk.len() <= PACK_OUTPUT_WINDOW_BYTES);
+            total_bytes += chunk.len();
+            chunks += 1;
+            if chunks == 8 {
+                // Induce real backpressure while encoder holds the 64 MiB entry.
+                tokio::task::yield_now().await;
+            }
+        }
+
+        let completion = enc_handle.await.unwrap().expect("64 MiB pack succeeds");
+        assert!(completion.trailer_written);
+        assert!(
+            total_bytes > PACK_MAX_ENCODE_BYTES,
+            "cumulative pack {total_bytes} must exceed 4 MiB"
+        );
+        assert!(
+            total_bytes > PACK_MAX_BLOB_BYTES,
+            "incompressible 64 MiB entry produces >64 MiB pack: {total_bytes}"
+        );
+        assert!(
+            tracker.peak_bytes() <= PACK_MAX_ENCODE_BYTES,
+            "encoder peak {} must stay <= 4 MiB even with 64 MiB owned Entry",
+            tracker.peak_bytes()
+        );
+        assert_eq!(
+            tracker.current_bytes(),
+            0,
+            "all encoder scratch leases released on completion"
+        );
+        assert_eq!(
+            blob_budget.current_bytes().await,
+            0,
+            "owned Entry blob credit released after encoder dropped Entry"
+        );
+        assert_eq!(blob_budget.peak_bytes().await, PACK_MAX_BLOB_BYTES);
+    }
+
+    #[tokio::test]
+    async fn reported_encoder_overbudget_fails_before_allocation() {
+        use crate::ceres::pack::{
+            PackStreamError,
+            bounded_encoder::{
+                BoundedPackEncoder, BudgetedEntry, EncodeBudgetTracker, PACK_MAX_ENCODE_BYTES,
+            },
+        };
+
+        let (entry_tx, entry_rx) = mpsc::channel(2);
+        let (stream_tx, mut stream_rx) = mpsc::channel(8);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let tracker = EncodeBudgetTracker::default_q6b();
+
+        let blob = Blob::from_content_with_kind(HashKind::Sha1, "tiny").unwrap();
+        entry_tx
+            .send(BudgetedEntry::unbudgeted(
+                Entry::from(blob),
+                EntryMeta::new(),
+            ))
+            .await
+            .unwrap();
+        drop(entry_tx);
+
+        // Request an extra reservation that pushes encoder scratch above 4 MiB.
+        let encoder = BoundedPackEncoder::new(HashKind::Sha1, 1, Arc::clone(&tracker))
+            .with_extra_reserve(PACK_MAX_ENCODE_BYTES);
+        let err = encoder
+            .encode(entry_rx, stream_tx, cancel)
+            .await
+            .expect_err("over-budget scratch must fail before allocation");
+        assert!(
+            matches!(err, PackStreamError::Encode(_)),
+            "expected Encode error, got {err:?}"
+        );
+        assert!(
+            tracker.peak_bytes() <= PACK_MAX_ENCODE_BYTES,
+            "peak {} must never cross 4 MiB cap on rejected reservation",
+            tracker.peak_bytes()
+        );
+        assert_eq!(
+            tracker.current_bytes(),
+            0,
+            "prior leases rolled back on overbudget error"
+        );
+        assert!(
+            stream_rx.recv().await.is_none(),
+            "no pack bytes emitted after pre-allocation budget rejection"
+        );
+    }
+
+    #[tokio::test]
+    async fn reported_encoder_cancel_releases_scratch() {
+        use crate::ceres::pack::{
+            PackStreamError,
+            bounded_encoder::{BoundedPackEncoder, BudgetedEntry, EncodeBudgetTracker},
+        };
+
+        let payload = pseudo_random_incompressible(512 * 1024, 99);
+        let hash = ObjectHash::from_type_and_data_for_kind(
+            HashKind::Sha1,
+            git_internal::internal::object::types::ObjectType::Blob,
+            &payload,
+        )
+        .unwrap();
+
+        let (entry_tx, entry_rx) = mpsc::channel(2);
+        // 1-slot output channel will fill immediately and block encoder on send.
+        let (stream_tx, _stream_rx) = mpsc::channel(1);
+        let cancel = tokio_util::sync::CancellationToken::new();
+        let tracker = EncodeBudgetTracker::default_q6b();
+
+        entry_tx
+            .send(BudgetedEntry::unbudgeted(
+                Entry {
+                    obj_type: git_internal::internal::object::types::ObjectType::Blob,
+                    data: payload,
+                    hash,
+                    chain_len: 0,
+                },
+                EntryMeta::new(),
+            ))
+            .await
+            .unwrap();
+        drop(entry_tx);
+
+        let enc_cancel = cancel.clone();
+        let enc_tracker = Arc::clone(&tracker);
+        let handle = tokio::spawn(async move {
+            BoundedPackEncoder::new(HashKind::Sha1, 1, enc_tracker)
+                .encode(entry_rx, stream_tx, enc_cancel)
+                .await
+        });
+
+        // Wait until encoder has reserved scratch and enqueued the first blocking window.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tracker.enqueued_chunks() == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "encoder did not enqueue first chunk in time"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        assert!(
+            tracker.current_bytes() > 0,
+            "encoder should hold active scratch leases while blocked on output"
+        );
+
+        cancel.cancel();
+        let res = tokio::time::timeout(std::time::Duration::from_secs(5), handle)
+            .await
+            .expect("encoder exits promptly after cancel")
+            .expect("encoder task must not panic");
+        assert!(
+            matches!(res, Err(PackStreamError::Canceled(_))),
+            "expected Canceled, got {res:?}"
+        );
+        assert_eq!(
+            tracker.current_bytes(),
+            0,
+            "all encoder scratch leases must be released on cancel"
+        );
+        assert_eq!(tracker.active_entries(), 0);
     }
 }

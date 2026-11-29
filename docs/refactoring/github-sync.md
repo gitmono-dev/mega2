@@ -608,11 +608,18 @@ pack windows) is a child of the same token:
   (budget numbers are GS-27). Cancel must stop scheduling new
   concurrent folds.
 
-Completion is the encoder finishing the pack trailer and closing
-the chunk channel. The worker treats a clean `None` as success
-only if it had already written that stream to receive-pack; a
-cancel mid-trailer is `Canceled` and the GitHub attempt is not
-recorded as success (GS-09 Q4/Q5).
+Completion is **not** defined by channel close alone (`plan-20260920`
+`OX-02` AC-8 correction): `ReportedPackStream` only emits a clean `None`
+after (1) the full pack trailer has been written into the output channel,
+(2) the producer completion coordinator has exited cleanly, and (3) the
+encoder `JoinHandle` has been awaited and returned `Ok` with
+`trailer_written = true`. Any sender close before trailer, producer join
+failure, encoder panic (including after trailer write), or unexpected
+encoder task cancellation emits a terminal `PackStreamError::Encode`
+before ending the stream. The worker treats a clean `None` as success
+only if it had already written that stream to receive-pack; a cancel
+mid-trailer is `Canceled` and the GitHub attempt is not recorded as
+success (GS-09 Q4/Q5).
 
 ### AC-5 — storage failure chain
 
@@ -701,10 +708,14 @@ concurrency; DEP-01 may lower it, not raise it. Each fold has a
 aborts that fold, cancels the other 15 (GS-18 AC-4), and emits
 `PackStreamError::Encode`.
 
-**Aggregate in-flight blob bytes** (AC-2 + AC-3 share this number):
+**Aggregate in-flight blob bytes** (AC-2 + AC-3 + encoder input hold share
+this number, per `plan-20260920` ADR-OX-02 / `OX-27` / `OX-178`):
 `pack_max_inflight_blob_bytes` = `16 * pack_max_blob_bytes` (1 GiB).
-That is the only blob-`Vec` residency allowed across concurrent
-folds **and** the entry channel.
+Each folded blob carries an owned credit token (`BlobCredit`) inside
+`BudgetedEntry` across concurrent folds, the 16-slot entry channel, and
+the single input `Entry` currently held by `BoundedPackEncoder` until
+that `Entry` is dropped — never cloning a second full raw payload and
+never releasing the credit early.
 
 This budget is independent of Git LFS (LFS payloads are not pack
 blobs). A blob that exceeds the per-blob cap is not chunked into
@@ -727,24 +738,30 @@ in flight (folding or queued). Backpressure is “send awaits or
 cancel” (GS-18 AC-3). A full channel is not an error. The live pack
 path may keep today’s slot count until a later plan migrates it.
 
-`PACK_WRITE_WINDOW` is a **writer-side** re-chunk
-(`send_pack.rs` `chunk.chunks(...)`), not a `PackEncoder` output
-size. The 1 MiB stream residency is only true if DEP-01 inserts an
-in-repo re-chunk between encoder and `stream_tx`. Do not patch
-`git-internal`; wrap the encoder output. Without that wrap, 64
-slots × arbitrary encoder chunks is the real residency.
+`PACK_WRITE_WINDOW` (16 KiB) is enforced directly by the in-repo
+`BoundedPackEncoder` (`src/ceres/pack/bounded_encoder.rs`, `OX-12` /
+`OX-151`) before enqueueing onto `stream_tx`, so the 64-slot output
+channel is strictly bounded to 64 × 16 KiB = 1 MiB. Live `incremental_pack`
+remains untouched on `git-internal::PackEncoder`.
 
 ### AC-4 — encode-process budget
 
-**Scheme.** Encoder live residency is one in-flight `Entry` plus one
-output window (16 KiB). It must not assemble the whole pack in
-memory. `obj_num` from `traverse_for_count` is a count hint, not a
-byte budget. `pack_max_encode_bytes` = 4 MiB is enforced **in-repo**
-by counting bytes the wrapper hands to `stream_tx` (same wrap as
-AC-3), not by patching `git-internal::PackEncoder`. Crossing the
-cap is `PackStreamError::Encode`. Cancel drops the in-flight `Vec`
-(GS-18 AC-4). Completion is still a clean stream `None` after the
-trailer.
+**Scheme.** (`plan-20260920` ADR-OX-02 / `OX-12` / `OX-178` correction):
+The reported path uses the in-repo sequential, no-delta streaming zlib
+encoder `BoundedPackEncoder` (`src/ceres/pack/bounded_encoder.rs`) rather
+than pinned `git-internal::PackEncoder` (which batches ≥1000 entries and
+buffers full compressed objects). At any moment the encoder holds at most
+one owned input `Entry` (up to 64 MiB), which continues to occupy the
+1 GiB `pack_max_inflight_blob_bytes` budget (AC-2) until dropped.
+`pack_max_encode_bytes` = **4 MiB** bounds the **peak** residency of
+encoder-owned scratch buffers, zlib compression state, and un-enqueued
+output window bytes — it does **not** reject packs whose cumulative
+streamed size exceeds 4 MiB, and it does not double-count the owned
+input `Entry.data` (AC-2) or already-enqueued `stream_tx` windows (AC-3,
+1 MiB). Any scratch reservation that would exceed 4 MiB fails closed
+with `PackStreamError::Encode` before allocating. Cancel releases all
+encoder-owned scratch immediately via RAII. Completion still requires
+trailer write + producer join + encoder join (`OX-02` AC-8).
 
 ### AC-5 — two meanings of `have`
 
