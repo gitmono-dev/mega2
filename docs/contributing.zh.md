@@ -12,7 +12,9 @@
    （或讨论）认可方向后再往下走。
 2. **再写计划。** 从 [`plan/plan-template.md`](plan/plan-template.md)（中文规范原文）
    或 [`plan/plan-template.en.md`](plan/plan-template.en.md)（English contributor
-   edition）复制结构，落盘为 `docs/plan/plan-YYYYMMDD.md`。强制章节不得删除，
+   edition）复制结构，落盘为 `docs/plan/plan-YYYYMMDD.md`；同一天已有计划时
+   使用 `docs/plan/plan-YYYYMMDD-<word>[-<word>]{0,4}.md`（`<word>` 为 1 至 5 个
+   小写英文词）。强制章节不得删除，
    不适用时写 `N/A` 并说明原因。计划规则（命名、事实基线、任务卡、索引登记）
    见 [`plan/README.md`](plan/README.md)。
 3. **计划过审后才实现。** 把工作拆成可独立执行的任务卡（范围 / 依赖 / 文件落点 /

@@ -1,3 +1,5 @@
+**2026-11-29 13:45:32 UTC 新计划索引：** [`plan-20261129.md`](plan-20261129.md) 规划 Traces 类型化对象与 blob 元数据迁入 PostgreSQL，blob 正文沿用对象存储，保留独立 stream 授权与代码 clone 隔离。当前仅计划编制，Codex / Claude 双评待完成，产品实现未启动；不改 PT-17 原交付与延后项的历史状态。
+
 **2026-11-27 `plan-20261015.md` 完全关闭：** Libra `1a221a78` 已闭合 `DEP-TR-FINAL-LTR08`（LTR-08/09 `done/complete`、live 25/25、main D `43598604901`）；Mega2 `plan-20261015.md` 138/142 非延后卡全 `done/complete`（4 张 FIX3 依 `DEFER-TR-FIX3-AC` 具名延后），`兼容与文档收口` 8/8 与 `完成判据` 10/10 已勾选，计划正式关闭；PT-17 仅留长期延后项 `DEFER-MTR-01..04`。
 
 **2026-11-14 `v0.43.0` Release 与双卡终态：** 人工 GitHub Release `445018444`（`v0.43.0`→`44b32b33`，正文逐字一致）创建；MTR-29 转 done/complete（C7 3347/0/3、VER-1 16/16、Docker `43485395266`、DROP receipt `13cc5125…`、traces 200），MTR-30 转 done/complete（138/142 done，4 张 FIX3 家族具名延后，H0..H6/781 链接/双语门全闭），MTR-01 覆盖由 MTR-30 承接。Libra `DEP-TR-FINAL-LTR08` 仍开放。
@@ -1030,7 +1032,7 @@ FIX08采纳候选待双审；Mega109/活动108、Libra26/活动25、联合135/�
 
 ## 文档职责与维护协议
 
-本文是 mega2 不绑定具体发布日期和版本号的长期移植路线图，目标是**把 Mega 项目（`/media/eli/sky/mega`）的 Rust 后端能力完整移植到 mega2**，并在移植过程中保留 mega2 已确立的架构改进。同时，本文承载前端一致性约束：Mega 目标项目的前端与账户系统由 moon + campsite（`/media/eli/sky/campsite`）承载，mega2 的前端与账户系统是 monoui 仓库（`gitmono-dev/monoui`，sibling `../monoui`）`mega2` 分支的 `apps/next-app`；两个前端体系的功能必须保持一致（见规划原则 11 与 PT-12）。它回答"哪些 Mega 能力尚未移植、为什么、依赖什么、何时具备进入日期计划的条件"，不是 release 承诺、owner 清单或逐项实施任务表。自 PT-13 起也可登记 **mega2 原生**长期能力（事实基线是本仓 checkout，不要求 Mega revision）。具体设计、迁移、拆分、发布和回滚只进入按日期计划（`plan-YYYYMMDD.md`）或后续 RFC/ADR。
+本文是 mega2 不绑定具体发布日期和版本号的长期移植路线图，目标是**把 Mega 项目（`/media/eli/sky/mega`）的 Rust 后端能力完整移植到 mega2**，并在移植过程中保留 mega2 已确立的架构改进。同时，本文承载前端一致性约束：Mega 目标项目的前端与账户系统由 moon + campsite（`/media/eli/sky/campsite`）承载，mega2 的前端与账户系统是 monoui 仓库（`gitmono-dev/monoui`，sibling `../monoui`）`mega2` 分支的 `apps/next-app`；两个前端体系的功能必须保持一致（见规划原则 11 与 PT-12）。它回答"哪些 Mega 能力尚未移植、为什么、依赖什么、何时具备进入日期计划的条件"，不是 release 承诺、owner 清单或逐项实施任务表。自 PT-13 起也可登记 **mega2 原生**长期能力（事实基线是本仓 checkout，不要求 Mega revision）。具体设计、迁移、拆分、发布和回滚只进入日期计划（`plan-YYYYMMDD.md`，或模板 v2.6 起的 `plan-YYYYMMDD-<word>[-<word>]{0,4}.md`）或后续 RFC/ADR。
 
 > **术语（2026-08-21）**：本文其余处出现的 *website* 是**角色名**（mega2 的
 > 前端 / 认证与产品邮件投递面），不再是仓库名——其实现仓库自 2026-08-21 起为
@@ -1662,7 +1664,7 @@ mega2 的后端能力（CL、issue、评审、通知、构建等）必须有前�
 
 ## PT-13：storage-only 统一推送密文（HTTP + SSH receive-pack）
 
-mega2 原生能力，不是 Mega 移植。承接 [`plan-20260908.md`](plan-20260908.md) `DEFER-SP-02`（重启条件：产品明确要求 SSH 推送）。本文只冻结方案与进入日期计划的条件；接线、测试与发布必须另开 `plan-YYYYMMDD.md`。
+mega2 原生能力，不是 Mega 移植。承接 [`plan-20260908.md`](plan-20260908.md) `DEFER-SP-02`（重启条件：产品明确要求 SSH 推送）。本文只冻结方案与进入日期计划的条件；接线、测试与发布必须另开日期计划（`plan-YYYYMMDD.md` 或 `plan-YYYYMMDD-<words>.md`）。
 
 ### 现状缺口
 

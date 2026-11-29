@@ -17,7 +17,9 @@ implementation:
    non-goals. Wait until maintainers (or the discussion) accept the direction.
 2. **Then write a plan.** Start from the English contributor template
    [`plan/plan-template.en.md`](plan/plan-template.en.md) and save the working
-   plan as `docs/plan/plan-YYYYMMDD.md`. Do not
+   plan as `docs/plan/plan-YYYYMMDD.md`, or
+   `docs/plan/plan-YYYYMMDD-<word>[-<word>]{0,4}.md` when that day already has
+   a plan (`<word>` is lowercase `[a-z]+`, 1 to 5 words). Do not
    delete mandatory sections; write `N/A` and the reason when a section does
    not apply. The canonical template is
    [`plan/plan-template.md`](plan/plan-template.md) (Chinese), and plan rules

@@ -5,13 +5,15 @@ follow the patterns already in the codebase, and verify with the commands below
 before submitting.
 
 Normative task-card rules are defined in
-[`docs/plan/plan-template.md`](docs/plan/plan-template.md), currently **v2.5**
-(effective 2026-10-15): ER-* execution gates, GC-* engineering constraints, and
-G-01–G-13 granularity/release boundaries. Follow its incremental migration
-policy for existing plans; this file is a synchronized entry point, not a
-separate waiver. G-13 permits only a predeclared, reviewed aggregate of 2–3
-independent code defects actually blocking strict gates in one unpublished
-repair frontier; it preserves each card's behavior axis and full final C/D.
+[`docs/plan/plan-template.md`](docs/plan/plan-template.md), currently **v2.6**
+(effective 2026-11-29): ER-* execution gates, GC-* engineering constraints, and
+G-01–G-13 granularity/release boundaries. v2.6 only adds a dated-plan filename
+suffix, `plan-YYYYMMDD-<word>[-<word>]{0,4}.md`, so several plans may share one
+calendar day. Follow its incremental migration policy for existing plans; this
+file is a synchronized entry point, not a separate waiver. G-13 permits only a
+predeclared, reviewed aggregate of 2–3 independent code defects actually
+blocking strict gates in one unpublished repair frontier; it preserves each
+card's behavior axis and full final C/D.
 
 ## Project Overview
 

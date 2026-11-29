@@ -93,7 +93,7 @@ docker compose -f macos-orbstack-mega2-compose.yml down -v   # 或 linux-mega2-c
 大改动按以下流程推进：
 
 1. **先开 Issue**，说明问题、动机、范围和不包含的内容；先与维护者确认方向，再开始实现。
-2. **再写计划**。从[计划模板](docs/plan/plan-template.md)（中文规范原文）复制结构，写成 `docs/plan/plan-YYYYMMDD.md`。强制章节不得删；不适用写 `N/A` 和原因。
+2. **再写计划**。从[计划模板](docs/plan/plan-template.md)（中文规范原文）复制结构，写成 `docs/plan/plan-YYYYMMDD.md`；同一天已有计划时写成 `docs/plan/plan-YYYYMMDD-<word>[-<word>]{0,4}.md`（`<word>` 为 1 至 5 个小写英文词）。强制章节不得删；不适用写 `N/A` 和原因。
 3. **计划评审通过后再执行**。按任务卡拆分实现、补测试与文档，跑通提交门禁后再合入。
 
 计划不等于实现：落笔时以当前 checkout 的源码、测试、配置和文档为事实基线。Issue 里达成的口头约定不能替代任务卡上的验收命令。
