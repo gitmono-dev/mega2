@@ -7196,6 +7196,258 @@ print(json.dumps({
 '
 }
 
+# OX-378 AC-1..AC-7: Operator-done marker wake and terminal proof recheck for the
+# original held-open OX-210/OX-240 invocation. Validates poll_interval_seconds <= 1.0
+# (AC-7), enforces OX-240 1800s deadline without ever resetting or extending it (AC-6),
+# validates same-run OX-377 marker strictly as a wake signal without creating a new
+# run (AC-1) and without generating any proof (AC-5), and on wake rechecks all three
+# proofs (`key_absence`, `repo_absence`, `local_cleanup`) via OX-210 (AC-2..AC-4).
+held_open_marker_wake_recheck_from_stdin() {
+    local run_dir="${OX_LIVE_RUN_DIR:-}"
+    local script_path="$0"
+
+    MEGA_RUN_DIR="$run_dir" MEGA_SCRIPT_PATH="$script_path" python3 -c '
+import json, os, re, subprocess, sys, time
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+run_dir = os.environ.get("MEGA_RUN_DIR", "")
+script_path = os.environ["MEGA_SCRIPT_PATH"]
+
+def emit(obj, code, reason=""):
+    print(json.dumps(obj, sort_keys=True))
+    if reason:
+        print(f"guard_stage=held_open_marker_wake guard_reason={reason}", file=sys.stderr)
+    sys.exit(code)
+
+raw_stdin = sys.stdin.read().strip()
+try:
+    env = json.loads(raw_stdin) if raw_stdin else {}
+except Exception:
+    emit({"kind": "HeldOpenMarkerWakeResult", "status": "fail_closed", "reason": "invalid_envelope_json"}, 4, "invalid_envelope_json")
+if not isinstance(env, dict):
+    emit({"kind": "HeldOpenMarkerWakeResult", "status": "fail_closed", "reason": "invalid_envelope_type"}, 4, "invalid_envelope_type")
+
+if not run_dir or os.path.islink(run_dir) or not os.path.isdir(run_dir):
+    emit({"kind": "HeldOpenMarkerWakeResult", "status": "fail_closed", "reason": "live_run_dir_missing"}, 4, "live_run_dir_missing")
+run_dir = os.path.abspath(run_dir)
+
+manifest_path = os.path.join(run_dir, "manifest.json")
+if os.path.islink(manifest_path) or not os.path.isfile(manifest_path):
+    emit({"kind": "HeldOpenMarkerWakeResult", "status": "fail_closed", "reason": "manifest_missing"}, 4, "manifest_missing")
+try:
+    manifest = json.loads(open(manifest_path, "r", encoding="utf-8").read())
+except Exception:
+    emit({"kind": "HeldOpenMarkerWakeResult", "status": "fail_closed", "reason": "manifest_corrupt"}, 4, "manifest_corrupt")
+
+m_uuid = manifest.get("run_uuid") if isinstance(manifest, dict) else None
+expected_uuid = env.get("expected_run_uuid", m_uuid)
+if not isinstance(m_uuid, str) or not UUID_RE.match(m_uuid) or expected_uuid != m_uuid:
+    emit({"kind": "HeldOpenMarkerWakeResult", "status": "fail_closed", "reason": "run_uuid_mismatch"}, 4, "run_uuid_mismatch")
+
+# AC-7: Marker poll interval MUST be > 0 and <= 1.0 seconds.
+poll_interval = env.get("poll_interval_seconds", 0.25)
+if (
+    isinstance(poll_interval, bool)
+    or not isinstance(poll_interval, (int, float))
+    or float(poll_interval) <= 0.0
+    or float(poll_interval) > 1.0
+):
+    emit({"kind": "HeldOpenMarkerWakeResult", "status": "fail_closed", "reason": "invalid_poll_interval", "poll_interval_seconds": poll_interval}, 4, "invalid_poll_interval")
+poll_interval = float(poll_interval)
+
+max_polls = env.get("max_polls", 1)
+if type(max_polls) is not int or max_polls < 1 or max_polls > 20:
+    emit({"kind": "HeldOpenMarkerWakeResult", "status": "fail_closed", "reason": "invalid_max_polls"}, 4, "invalid_max_polls")
+
+sub_env = dict(os.environ)
+sub_env["OX_LIVE_RUN_DIR"] = run_dir
+deadline_path = os.path.join(run_dir, "held-open-deadline.json")
+
+def read_persisted_deadline_at():
+    if os.path.isfile(deadline_path):
+        try:
+            d = json.loads(open(deadline_path, "r", encoding="utf-8").read())
+            if isinstance(d, dict):
+                return d.get("deadline_at")
+        except Exception:
+            return None
+    return None
+
+before_deadline_at = read_persisted_deadline_at()
+
+def check_ox240_deadline():
+    req = {
+        "manifest_path": manifest_path,
+        "run_uuid": m_uuid,
+        "max_held_open_seconds": 1800,
+    }
+    for k in ("now_utc", "monotonic_start_seconds", "monotonic_now_seconds", "process_restarted"):
+        if k in env:
+            req[k] = env[k]
+    r = subprocess.run(
+        [script_path, "--held-open-deadline-gate"],
+        input=json.dumps(req),
+        text=True,
+        capture_output=True,
+        env=sub_env,
+    )
+    parsed = None
+    try:
+        parsed = json.loads(r.stdout)
+    except Exception:
+        parsed = {"raw": r.stdout.strip()}
+    return r.returncode, parsed
+
+# AC-6: Check OX-240 deadline BEFORE waking; marker can NEVER extend or reset deadline.
+dl_rc, dl_res = check_ox240_deadline()
+recorded_deadline_at = read_persisted_deadline_at()
+if before_deadline_at is not None and recorded_deadline_at != before_deadline_at:
+    emit({
+        "kind": "HeldOpenMarkerWakeResult",
+        "status": "fail_closed",
+        "reason": "deadline_mutated",
+        "run_uuid": m_uuid,
+        "new_run_created": False,
+        "deadline_extended": True,
+    }, 4, "deadline_mutated")
+
+if dl_rc != 0:
+    emit({
+        "kind": "HeldOpenMarkerWakeResult",
+        "status": "timed_out",
+        "terminal_result": "TIMEOUT",
+        "run_uuid": m_uuid,
+        "same_invocation_woken": False,
+        "new_run_created": False,
+        "deadline_at": recorded_deadline_at,
+        "deadline_extended": False,
+        "poll_interval_seconds": poll_interval,
+        "rechecked_proofs": [],
+        "marker_generated_proofs": [],
+        "deadline_gate_result": dl_res,
+    }, 4, "held_open_deadline_expired")
+
+# Poll for valid same-run OX-377 marker at interval <= 1.0s.
+woken = False
+marker_val = None
+polls_executed = 0
+for idx in range(max_polls):
+    polls_executed += 1
+    vm = subprocess.run(
+        [script_path, "--validate-operator-done-marker"],
+        input=json.dumps({"expected_run_uuid": m_uuid}),
+        text=True,
+        capture_output=True,
+        env=sub_env,
+    )
+    if vm.returncode == 0:
+        woken = True
+        marker_val = json.loads(vm.stdout)
+        break
+    if idx + 1 < max_polls:
+        time.sleep(poll_interval)
+        dl_rc2, dl_res2 = check_ox240_deadline()
+        if dl_rc2 != 0:
+            emit({
+                "kind": "HeldOpenMarkerWakeResult",
+                "status": "timed_out",
+                "terminal_result": "TIMEOUT",
+                "run_uuid": m_uuid,
+                "same_invocation_woken": False,
+                "new_run_created": False,
+                "deadline_at": read_persisted_deadline_at(),
+                "deadline_extended": False,
+                "poll_interval_seconds": poll_interval,
+                "polls_executed": polls_executed,
+                "rechecked_proofs": [],
+                "marker_generated_proofs": [],
+                "deadline_gate_result": dl_res2,
+            }, 4, "held_open_deadline_expired")
+
+if not woken:
+    emit({
+        "kind": "HeldOpenMarkerWakeResult",
+        "status": "hold_open",
+        "run_uuid": m_uuid,
+        "same_invocation_woken": False,
+        "new_run_created": False,
+        "deadline_at": read_persisted_deadline_at(),
+        "deadline_extended": False,
+        "poll_interval_seconds": poll_interval,
+        "polls_executed": polls_executed,
+        "rechecked_proofs": [],
+        "marker_generated_proofs": [],
+    }, 3, "awaiting_valid_operator_done_marker")
+
+# AC-1..AC-5: Valid same-run marker wakes original invocation ONLY (no new run, no proof generated)
+# and rechecks all three proofs via OX-210.
+def load_proof(key_name, filename):
+    if key_name in env:
+        return env[key_name]
+    p = os.path.join(run_dir, filename)
+    if os.path.isfile(p) and not os.path.islink(p):
+        try:
+            return json.loads(open(p, "r", encoding="utf-8").read())
+        except Exception:
+            return None
+    return None
+
+key_ev = load_proof("key_cleanup_evidence", "key-absence-proof.json")
+repo_ev = load_proof("repo_cleanup_evidence", "repo-absence-proof.json")
+local_ev = load_proof("local_cleanup_proof", "local-cleanup-proof.json")
+push_out = env.get("original_push_outcome", {"status": "pass"})
+
+rechecked_proofs = ["key_absence", "repo_absence", "local_cleanup"]
+
+tg = subprocess.run(
+    [script_path, "--evaluate-same-case-terminal-gate"],
+    input=json.dumps({
+        "expected_run_uuid": m_uuid,
+        "operator_done_marker": marker_val,
+        "key_cleanup_evidence": key_ev,
+        "repo_cleanup_evidence": repo_ev,
+        "local_cleanup_proof": local_ev,
+        "original_push_outcome": push_out,
+    }),
+    text=True,
+    capture_output=True,
+    env=sub_env,
+)
+tg_json = json.loads(tg.stdout)
+after_deadline_at = read_persisted_deadline_at()
+deadline_extended = (after_deadline_at != recorded_deadline_at)
+
+base_out = {
+    "kind": "HeldOpenMarkerWakeResult",
+    "run_uuid": m_uuid,
+    "same_invocation_woken": True,
+    "new_run_created": False,
+    "rechecked_proofs": rechecked_proofs,
+    "marker_generated_proofs": [],
+    "deadline_at": after_deadline_at,
+    "deadline_extended": deadline_extended,
+    "poll_interval_seconds": poll_interval,
+    "polls_executed": polls_executed,
+    "terminal_gate_decision": tg_json,
+}
+
+if deadline_extended:
+    base_out["status"] = "fail_closed"
+    emit(base_out, 4, "deadline_extended_forbidden")
+
+if tg.returncode == 0:
+    base_out["status"] = "terminal_pass_candidate"
+    emit(base_out, 0)
+elif tg.returncode == 5:
+    base_out["status"] = "terminal_fail"
+    emit(base_out, 5, "preserved_original_fail")
+else:
+    base_out["status"] = "hold_open"
+    base_out["missing_proofs"] = tg_json.get("missing_proofs", [])
+    emit(base_out, 3, "recheck_incomplete_hold_open")
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live | --cleanup-only --run-uuid <uuid>]
@@ -7211,7 +7463,7 @@ main() {
     local arg_archive_dir=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--worker-two-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--admit-repo-post-delete-read-permit|--verify-repo-absence|--evaluate-same-case-terminal-gate|--held-open-deadline-gate|--two-push-saga-mock|--persist-operator-preflight-wait-marker|--evaluate-operator-preflight-wait-deadline|--validate-operator-preflight-schema-v1|--validate-operator-preflight-created-at|--match-operator-preflight-authority|--accept-operator-preflight-receipt|--verify-operator-preflight-accepted-receipt|--write-evidence-archive|--write-operator-done-marker|--validate-operator-done-marker|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
+            --worker-first-push|--worker-incremental-push|--worker-two-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--admit-repo-post-delete-read-permit|--verify-repo-absence|--evaluate-same-case-terminal-gate|--held-open-deadline-gate|--two-push-saga-mock|--persist-operator-preflight-wait-marker|--evaluate-operator-preflight-wait-deadline|--validate-operator-preflight-schema-v1|--validate-operator-preflight-created-at|--match-operator-preflight-authority|--accept-operator-preflight-receipt|--verify-operator-preflight-accepted-receipt|--write-evidence-archive|--write-operator-done-marker|--validate-operator-done-marker|--held-open-marker-wake-recheck|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
                 mode="$1"
                 shift
                 ;;
@@ -7463,6 +7715,10 @@ main() {
     fi
     if [[ "$mode" == "--validate-operator-done-marker" ]]; then
         validate_operator_done_marker_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--held-open-marker-wake-recheck" ]]; then
+        held_open_marker_wake_recheck_from_stdin
         exit 0
     fi
 

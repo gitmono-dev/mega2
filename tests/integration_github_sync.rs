@@ -23370,3 +23370,300 @@ async fn live_operator_done_marker_schema_and_atomic_file() {
     assert!(!ok_mf);
     assert!(err_mf.contains("guard_reason=marker_malformed_json"));
 }
+
+/// `OX-378` VER-1 (AC-1..AC-5):
+/// - Valid same-run marker only wakes the original held-open invocation without
+///   creating a new run/case (`new_run_created == false`, `same_invocation_woken == true`).
+/// - Rechecks all three independent proofs (`key_absence`, `repo_absence`, `local_cleanup`).
+/// - Marker never generates, substitutes, or passes any proof: with a valid marker
+///   but any missing proof, the invocation stays `hold_open`; only when all three
+///   same-UUID proofs exist does `OX-210` emit `TerminalPassProofCandidate`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_operator_done_marker_only_wakes_proof_recheck() {
+    use std::io::Write as _;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let td = tempfile::TempDir::new().expect("run dir");
+    let uuid = "37800001-1111-4222-8333-444444444444";
+
+    std::fs::write(
+        td.path().join("manifest.json"),
+        serde_json::json!({
+            "run_uuid": uuid,
+            "namespace_kind": "personal",
+            "canonical_owner": "Alice-Dev",
+            "repo_name": format!("mega2-gs-live-{uuid}"),
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let run_mode = |mode: &str, payload: serde_json::Value| -> (i32, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg(mode)
+            .env("OX_LIVE_RUN_DIR", td.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // Without marker -> stays hold_open, does not wake.
+    let (rc_none, out_none, _) = run_mode(
+        "--held-open-marker-wake-recheck",
+        serde_json::json!({
+            "expected_run_uuid": uuid,
+            "poll_interval_seconds": 0.25,
+            "now_utc": "2026-11-30T07:00:00Z",
+            "monotonic_start_seconds": 100.0,
+            "monotonic_now_seconds": 100.0,
+        }),
+    );
+    assert_eq!(rc_none, 3);
+    let v_none: serde_json::Value = serde_json::from_str(&out_none).unwrap();
+    assert_eq!(v_none["status"], "hold_open");
+    assert_eq!(v_none["same_invocation_woken"], false);
+    assert_eq!(v_none["new_run_created"], false);
+
+    // Write valid same-run OX-377 marker.
+    let (rc_w, _, err_w) = run_mode(
+        "--write-operator-done-marker",
+        serde_json::json!({ "signaled_at": "2026-11-30T07:01:00Z" }),
+    );
+    assert_eq!(rc_w, 0, "write marker failed: {err_w}");
+
+    // Valid marker alone (no proofs!) wakes & rechecks all 3 proofs, generates ZERO proofs, stays hold_open.
+    let (rc_partial, out_partial, _) = run_mode(
+        "--held-open-marker-wake-recheck",
+        serde_json::json!({
+            "expected_run_uuid": uuid,
+            "poll_interval_seconds": 0.25,
+            "now_utc": "2026-11-30T07:01:05Z",
+            "monotonic_start_seconds": 100.0,
+            "monotonic_now_seconds": 165.0,
+        }),
+    );
+    assert_eq!(rc_partial, 3);
+    let v_part: serde_json::Value = serde_json::from_str(&out_partial).unwrap();
+    assert_eq!(v_part["status"], "hold_open");
+    assert_eq!(v_part["same_invocation_woken"], true);
+    assert_eq!(v_part["new_run_created"], false);
+    assert_eq!(
+        v_part["rechecked_proofs"],
+        serde_json::json!(["key_absence", "repo_absence", "local_cleanup"])
+    );
+    assert_eq!(v_part["marker_generated_proofs"], serde_json::json!([]));
+    assert_eq!(v_part["missing_proofs"].as_array().unwrap().len(), 3);
+
+    // Populate all three independent same-UUID proofs -> wake rechecks all 3 and emits TerminalPassProofCandidate.
+    let key_ev = serde_json::json!({
+        "kind": "KeyCleanupEvidence",
+        "run_uuid": uuid,
+        "key_absent": true,
+        "observed_key_get_status": 404,
+    });
+    let repo_ev = serde_json::json!({
+        "kind": "RepoCleanupEvidence",
+        "run_uuid": uuid,
+        "repo_absent_observed": true,
+        "path_get_status": 404,
+        "graphql_node_is_null": true,
+    });
+    let local_ev = serde_json::json!({
+        "kind": "LocalCleanupProof",
+        "run_uuid": uuid,
+        "checks": {
+            "private_key": "absent",
+            "vault_secret": "absent",
+            "test_db": "absent",
+        },
+    });
+
+    let (rc_pass, out_pass, err_pass) = run_mode(
+        "--held-open-marker-wake-recheck",
+        serde_json::json!({
+            "expected_run_uuid": uuid,
+            "poll_interval_seconds": 0.5,
+            "now_utc": "2026-11-30T07:02:00Z",
+            "monotonic_start_seconds": 100.0,
+            "monotonic_now_seconds": 220.0,
+            "key_cleanup_evidence": key_ev,
+            "repo_cleanup_evidence": repo_ev,
+            "local_cleanup_proof": local_ev,
+            "original_push_outcome": { "status": "pass" },
+        }),
+    );
+    assert_eq!(rc_pass, 0, "stderr={err_pass}");
+    let v_pass: serde_json::Value = serde_json::from_str(&out_pass).unwrap();
+    assert_eq!(v_pass["status"], "terminal_pass_candidate");
+    assert_eq!(v_pass["run_uuid"], uuid);
+    assert_eq!(v_pass["same_invocation_woken"], true);
+    assert_eq!(v_pass["new_run_created"], false);
+    assert_eq!(v_pass["marker_generated_proofs"], serde_json::json!([]));
+    assert_eq!(v_pass["deadline_extended"], false);
+    assert_eq!(
+        v_pass["rechecked_proofs"],
+        serde_json::json!(["key_absence", "repo_absence", "local_cleanup"])
+    );
+    assert_eq!(
+        v_pass["terminal_gate_decision"]["terminal_pass_proof_candidate"]["kind"],
+        "TerminalPassProofCandidate"
+    );
+}
+
+/// `OX-378` VER-2 (AC-5, AC-6, AC-7):
+/// - Mock clock proves marker never resets or extends the persisted OX-240 1800s deadline.
+/// - Once the original 1800s deadline expires, even with a valid same-run marker and all
+///   proofs present, the invocation fails closed with `timed_out` (`TIMEOUT`).
+/// - Poll intervals > 1.0s or <= 0s are rejected (AC-7).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_operator_done_marker_does_not_extend_deadline() {
+    use std::io::Write as _;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let td = tempfile::TempDir::new().expect("run dir");
+    let uuid = "37800002-1111-4222-8333-444444444444";
+
+    std::fs::write(
+        td.path().join("manifest.json"),
+        serde_json::json!({
+            "run_uuid": uuid,
+            "namespace_kind": "personal",
+            "canonical_owner": "Alice-Dev",
+            "repo_name": format!("mega2-gs-live-{uuid}"),
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let run_mode = |mode: &str, payload: serde_json::Value| -> (i32, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg(mode)
+            .env("OX_LIVE_RUN_DIR", td.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.code().unwrap_or(-1),
+            String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // AC-7: Poll interval > 1.0s or <= 0.0s rejected immediately.
+    for bad_poll in [1.01, 2.0, 0.0, -0.5] {
+        let (rc_p, _, err_p) = run_mode(
+            "--held-open-marker-wake-recheck",
+            serde_json::json!({
+                "expected_run_uuid": uuid,
+                "poll_interval_seconds": bad_poll,
+                "now_utc": "2026-11-30T07:00:00Z",
+            }),
+        );
+        assert_eq!(rc_p, 4, "poll {bad_poll} must be rejected");
+        assert!(err_p.contains("guard_reason=invalid_poll_interval"));
+    }
+
+    // Establish initial 1800s deadline at T=07:00:00Z (deadline=07:30:00Z).
+    let (rc0, out0, _) = run_mode(
+        "--held-open-marker-wake-recheck",
+        serde_json::json!({
+            "expected_run_uuid": uuid,
+            "poll_interval_seconds": 1.0,
+            "now_utc": "2026-11-30T07:00:00Z",
+            "monotonic_start_seconds": 500.0,
+            "monotonic_now_seconds": 500.0,
+        }),
+    );
+    assert_eq!(rc0, 3);
+    let dl0 = serde_json::from_str::<serde_json::Value>(&out0).unwrap()["deadline_at"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(dl0, "2026-11-30T07:30:00Z");
+
+    // Write valid same-run marker at T+1000s -> deadline_at MUST stay 07:30:00Z (not reset!).
+    let (rc_w, _, _) = run_mode(
+        "--write-operator-done-marker",
+        serde_json::json!({ "signaled_at": "2026-11-30T07:16:40Z" }),
+    );
+    assert_eq!(rc_w, 0);
+
+    let (rc_mid, out_mid, _) = run_mode(
+        "--held-open-marker-wake-recheck",
+        serde_json::json!({
+            "expected_run_uuid": uuid,
+            "poll_interval_seconds": 0.5,
+            "now_utc": "2026-11-30T07:16:40Z",
+            "monotonic_start_seconds": 500.0,
+            "monotonic_now_seconds": 1500.0,
+        }),
+    );
+    assert_eq!(rc_mid, 3);
+    let v_mid: serde_json::Value = serde_json::from_str(&out_mid).unwrap();
+    assert_eq!(v_mid["deadline_at"], dl0);
+    assert_eq!(v_mid["deadline_extended"], false);
+    assert_eq!(v_mid["status"], "hold_open");
+
+    // At T+1801s (after original deadline), even with valid marker + all proofs -> TIMEOUT (fail closed).
+    let (rc_exp, out_exp, err_exp) = run_mode(
+        "--held-open-marker-wake-recheck",
+        serde_json::json!({
+            "expected_run_uuid": uuid,
+            "poll_interval_seconds": 0.5,
+            "now_utc": "2026-11-30T07:30:01Z",
+            "monotonic_start_seconds": 500.0,
+            "monotonic_now_seconds": 2301.0,
+            "key_cleanup_evidence": {
+                "kind": "KeyCleanupEvidence",
+                "run_uuid": uuid,
+                "key_absent": true,
+                "observed_key_get_status": 404,
+            },
+            "repo_cleanup_evidence": {
+                "kind": "RepoCleanupEvidence",
+                "run_uuid": uuid,
+                "repo_absent_observed": true,
+                "path_get_status": 404,
+                "graphql_node_is_null": true,
+            },
+            "local_cleanup_proof": {
+                "kind": "LocalCleanupProof",
+                "run_uuid": uuid,
+                "checks": { "private_key": "absent", "vault_secret": "absent", "test_db": "absent" },
+            },
+        }),
+    );
+    assert_eq!(rc_exp, 4);
+    assert!(err_exp.contains("guard_reason=held_open_deadline_expired"));
+    let v_exp: serde_json::Value = serde_json::from_str(&out_exp).unwrap();
+    assert_eq!(v_exp["status"], "timed_out");
+    assert_eq!(v_exp["terminal_result"], "TIMEOUT");
+    assert_eq!(v_exp["deadline_at"], dl0);
+    assert_eq!(v_exp["deadline_extended"], false);
+    assert_eq!(v_exp["new_run_created"], false);
+}
