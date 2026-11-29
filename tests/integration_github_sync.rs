@@ -20237,3 +20237,157 @@ async fn live_same_case_key_absence_verify() {
 
     srv.abort();
 }
+
+/// `OX-228` VER-1 (AC-1..AC-7):
+/// - Combines same-UUID `OX-40` `KeyCleanupEvidence` (AC-1), `OX-219` `RepoDeleteTranscript` (AC-2),
+///   active `OX-211` exclusive window (AC-3), continuous `OX-203` operator identity (AC-4),
+///   and active owner/admin read authority (AC-5) to seal `RepoReadPermit` (`proves_repo_absent == false`).
+/// - Rejects cross-UUID, expired window, operator/authority drift, and forged non-204 transcripts
+///   with zero runner REST DELETE requests (AC-6, AC-7).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_repo_post_delete_read_permit() {
+    use std::io::Write as _;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_a = "22800001-1111-4222-8333-444444444444";
+    let run_b = "22800002-1111-4222-8333-555555555555";
+    let repo_a = format!("mega2-gs-live-{run_a}");
+
+    let rest_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rest_hits_srv = Arc::clone(&rest_hits);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let api_base = format!("http://{}", listener.local_addr().unwrap());
+    let srv = tokio::spawn(async move {
+        let app = axum::Router::new().fallback(move || {
+            let hits = Arc::clone(&rest_hits_srv);
+            async move {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            }
+        });
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = || {
+        serde_json::json!({
+            "expected_run_uuid": run_a,
+            "preflight_operator_login": "Alice-Dev",
+            "now_utc": "2026-11-30T06:22:00Z",
+            "key_cleanup_evidence": {
+                "kind": "KeyCleanupEvidence",
+                "run_uuid": run_a,
+                "canonical_owner": "Alice-Dev",
+                "repo_name": repo_a,
+                "repo_id": 228001,
+                "repo_node_id": "R_kgDO_OX228",
+                "key_id": 88228,
+                "observed_key_get_status": 404,
+                "key_absent": true,
+            },
+            "repo_delete_transcript": {
+                "kind": "RepoDeleteTranscript",
+                "run_uuid": run_a,
+                "namespace_kind": "personal",
+                "canonical_owner": "Alice-Dev",
+                "repo_name": repo_a,
+                "repo_id": 228001,
+                "repo_node_id": "R_kgDO_OX228",
+                "operator_login": "Alice-Dev",
+                "delete_http_status": 204,
+                "delete_attempts": 1,
+                "redirect_count": 0,
+                "window_started_at": "2026-11-30T06:00:00Z",
+                "window_expires_at": "2026-11-30T06:30:00Z",
+            },
+            "current_reader_identity": {
+                "login": "Alice-Dev",
+                "has_namespace_owner_or_admin": true,
+                "scopes": ["delete_repo", "repo"],
+            },
+        })
+    };
+
+    let run_admit = |payload: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg("--admit-repo-post-delete-read-permit")
+            .env("MEGA_TEST_GITHUB_API_BASE", &api_base)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let (ok, stdout, stderr) = run_admit(base());
+    assert!(ok, "valid admission must pass: {stderr}");
+    let permit: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(permit["kind"], "RepoReadPermit");
+    assert_eq!(permit["run_uuid"], run_a);
+    assert_eq!(permit["repo_id"], 228001);
+    assert_eq!(permit["repo_node_id"], "R_kgDO_OX228");
+    assert_eq!(permit["proves_repo_absent"], false);
+    assert_eq!(permit["runner_delete_sent"], 0);
+
+    let mut bad_cases: Vec<(&str, serde_json::Value, &str)> = Vec::new();
+    {
+        let mut p = base();
+        p["key_cleanup_evidence"]["run_uuid"] = serde_json::json!(run_b);
+        bad_cases.push((
+            "wrong_uuid_key_ev",
+            p,
+            "missing_or_mismatched_ox40_key_evidence",
+        ));
+    }
+    {
+        let mut p = base();
+        p["now_utc"] = serde_json::json!("2026-11-30T06:45:00Z");
+        bad_cases.push(("expired_window", p, "exclusive_window_expired_or_invalid"));
+    }
+    {
+        let mut p = base();
+        p["current_reader_identity"]["login"] = serde_json::json!("Bob-Other");
+        bad_cases.push(("operator_drift", p, "reader_operator_drift"));
+    }
+    {
+        let mut p = base();
+        p["current_reader_identity"]["has_namespace_owner_or_admin"] = serde_json::json!(false);
+        bad_cases.push(("authority_lost", p, "reader_authority_lost"));
+    }
+    {
+        let mut p = base();
+        p["repo_delete_transcript"]["delete_http_status"] = serde_json::json!(404);
+        bad_cases.push((
+            "forged_non_204",
+            p,
+            "missing_or_mismatched_ox219_repo_transcript",
+        ));
+    }
+
+    for (label, payload, expected_reason) in bad_cases {
+        let (ok_b, out_b, err_b) = run_admit(payload);
+        assert!(!ok_b, "case {label} must reject");
+        assert_eq!(out_b, "null");
+        assert!(
+            err_b.contains(&format!("guard_reason={expected_reason}")),
+            "case {label} stderr={err_b}"
+        );
+    }
+
+    assert_eq!(rest_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    srv.abort();
+}

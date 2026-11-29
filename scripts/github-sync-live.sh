@@ -4375,6 +4375,112 @@ print(json.dumps({
 '
 }
 
+# OX-228 AC-1..AC-7: Post-delete read-only verification admission gate.
+# Combines same-UUID OX-40 KeyCleanupEvidence (AC-1), same-UUID OX-219
+# RepoDeleteTranscript (AC-2), still-active OX-211 exclusive window (AC-3),
+# continuous OX-203 named operator login (AC-4), and active owner/admin
+# namespace read authority (AC-5) to seal `RepoReadPermit` for OX-41.
+# Never proves repo absence on its own and sends zero REST DELETE requests.
+admit_repo_post_delete_read_permit_from_stdin() {
+    python3 -c '
+import datetime, json, re, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=repo_post_delete_read_permit guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+def parse_utc(val):
+    if not isinstance(val, str) or not val.endswith("Z"):
+        return None
+    try:
+        return datetime.datetime.fromisoformat(val.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+expected_uuid = env.get("expected_run_uuid")
+preflight_operator = env.get("preflight_operator_login")
+if not isinstance(expected_uuid, str) or not UUID_RE.match(expected_uuid):
+    fail("invalid_expected_run_uuid")
+if not isinstance(preflight_operator, str) or not preflight_operator.strip():
+    fail("missing_preflight_operator_login")
+
+# AC-1: Accept ONLY same-UUID OX-40 KeyCleanupEvidence.
+key_ev = env.get("key_cleanup_evidence")
+if (
+    not isinstance(key_ev, dict)
+    or key_ev.get("kind") != "KeyCleanupEvidence"
+    or key_ev.get("run_uuid") != expected_uuid
+    or key_ev.get("key_absent") is not True
+    or key_ev.get("observed_key_get_status") != 404
+):
+    fail("missing_or_mismatched_ox40_key_evidence")
+
+# AC-2: Accept ONLY same-UUID OX-219 RepoDeleteTranscript.
+repo_tr = env.get("repo_delete_transcript")
+if (
+    not isinstance(repo_tr, dict)
+    or repo_tr.get("kind") != "RepoDeleteTranscript"
+    or repo_tr.get("run_uuid") != expected_uuid
+    or repo_tr.get("delete_http_status") != 204
+    or repo_tr.get("delete_attempts") != 1
+    or repo_tr.get("redirect_count") != 0
+    or repo_tr.get("operator_login") != preflight_operator
+    or repo_tr.get("repo_id") != key_ev.get("repo_id")
+    or repo_tr.get("repo_node_id") != key_ev.get("repo_node_id")
+    or repo_tr.get("canonical_owner") != key_ev.get("canonical_owner")
+    or repo_tr.get("repo_name") != key_ev.get("repo_name")
+):
+    fail("missing_or_mismatched_ox219_repo_transcript")
+
+# AC-3: OX-211 exclusive window must still be active at this read check.
+w_start = parse_utc(repo_tr.get("window_started_at"))
+w_exp = parse_utc(repo_tr.get("window_expires_at"))
+now_utc = parse_utc(env.get("now_utc")) if env.get("now_utc") is not None else datetime.datetime.now(datetime.timezone.utc)
+if w_start is None or w_exp is None or now_utc is None or w_exp <= w_start or now_utc < w_start or now_utc > w_exp:
+    fail("exclusive_window_expired_or_invalid")
+
+# AC-4 & AC-5: Current reader identity must still equal OX-203 operator with owner/admin authority & scopes.
+reader = env.get("current_reader_identity")
+if not isinstance(reader, dict):
+    fail("missing_current_reader_identity")
+if reader.get("login") != preflight_operator:
+    fail("reader_operator_drift")
+if reader.get("has_namespace_owner_or_admin") is not True:
+    fail("reader_authority_lost")
+scopes = reader.get("scopes")
+if not isinstance(scopes, list) or "repo" not in scopes or "delete_repo" not in scopes:
+    fail("reader_scopes_missing")
+
+# AC-6 & AC-7: Seal RepoReadPermit (does NOT prove absence; zero runner DELETE).
+print(json.dumps({
+    "kind": "RepoReadPermit",
+    "run_uuid": expected_uuid,
+    "namespace_kind": repo_tr.get("namespace_kind"),
+    "canonical_owner": repo_tr["canonical_owner"],
+    "repo_name": repo_tr["repo_name"],
+    "repo_id": repo_tr["repo_id"],
+    "repo_node_id": repo_tr["repo_node_id"],
+    "operator_login": preflight_operator,
+    "window_started_at": repo_tr["window_started_at"],
+    "window_expires_at": repo_tr["window_expires_at"],
+    "key_id": key_ev["key_id"],
+    "proves_repo_absent": False,
+    "runner_delete_sent": 0,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live | --cleanup-only --run-uuid <uuid>]
@@ -4388,7 +4494,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
+            --worker-first-push|--worker-incremental-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--admit-repo-post-delete-read-permit|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
                 mode="$1"
                 shift
                 ;;
@@ -4554,6 +4660,10 @@ main() {
     fi
     if [[ "$mode" == "--verify-key-absence" ]]; then
         verify_key_absence_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--admit-repo-post-delete-read-permit" ]]; then
+        admit_repo_post_delete_read_permit_from_stdin
         exit 0
     fi
 
