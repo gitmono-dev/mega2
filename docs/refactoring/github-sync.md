@@ -1117,7 +1117,11 @@ advertise equals `last_pushed` again or a legal `cursor_reset` /
    `revalidate_operator_expected_tips`, which always re-runs live SSH
    `advertise` and re-reads local native `main` without reusing cached status).
 4. No receive-pack. Cursor CAS `last_pushed := local_oid`, unpark.
-   The CAS primitive is GS-28.
+   The CAS primitive is GS-28 (`OX-137`,
+   `GithubSyncCursorStorage::operator_cursor_reset_cas`: single-SQL CAS requiring
+   `state = 'parked'`, exact `generation`, and equal non-zero remote/local OIDs;
+   advances `last_pushed`, clears `in_flight_*`, unparks to `idle`, increments
+   `generation`, with zero mutation on any precondition failure).
 
 **`force`** (history rewrite) when all of:
 

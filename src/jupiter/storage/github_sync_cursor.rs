@@ -1021,6 +1021,70 @@ impl GithubSyncCursorStorage {
         cursor_from_row(&row)
     }
 
+    /// Generation-fenced SQL CAS for operator `cursor_reset` (`OX-137` AC-1..AC-7).
+    ///
+    /// - Rejects unequal or zero/empty `revalidated_remote_tip` vs `revalidated_local_oid` (AC-3).
+    /// - Requires `state = 'parked'` and exact `generation = expected_generation` in
+    ///   a single SQL `UPDATE … WHERE` (AC-1, AC-2, AC-7).
+    /// - On success, sets `last_pushed = local_oid`, clears all `in_flight_*` columns,
+    ///   resets `state = 'idle'` / `park_reason = NULL`, and increments `generation`
+    ///   (AC-4, AC-5, AC-6) without sending any receive-pack.
+    pub async fn operator_cursor_reset_cas(
+        &self,
+        binding_id: &str,
+        expected_generation: i64,
+        revalidated_remote_tip: &str,
+        revalidated_local_oid: &str,
+    ) -> Result<github_sync_cursor::Model, CursorStorageError> {
+        if revalidated_remote_tip.is_empty()
+            || revalidated_local_oid.is_empty()
+            || is_all_zero_oid(revalidated_local_oid)
+            || revalidated_remote_tip != revalidated_local_oid
+        {
+            return Err(CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.to_owned(),
+                reason: format!(
+                    "cursor_reset requires equal non-zero remote_tip ('{revalidated_remote_tip}') \
+                     and local_oid ('{revalidated_local_oid}')"
+                ),
+            });
+        }
+
+        let row = self
+            .get_connection()
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                format!(
+                    "UPDATE github_sync_cursor \
+                     SET last_pushed = $3, \
+                         in_flight_new_oid = NULL, \
+                         in_flight_remote_old = NULL, \
+                         in_flight_outbox_row_id = NULL, \
+                         state = 'idle', \
+                         park_reason = NULL, \
+                         generation = generation + 1, \
+                         updated_at = now() \
+                     WHERE binding_id = $1 \
+                       AND generation = $2 \
+                       AND state = 'parked' \
+                     RETURNING {CURSOR_COLUMNS}"
+                ),
+                [
+                    binding_id.into(),
+                    expected_generation.into(),
+                    revalidated_local_oid.into(),
+                ],
+            ))
+            .await?
+            .ok_or_else(|| CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.to_owned(),
+                reason: format!(
+                    "cursor_reset CAS affected 0 rows for expected parked generation {expected_generation}"
+                ),
+            })?;
+        cursor_from_row(&row)
+    }
+
     /// Read-only verification that `binding_id` is still `parked` at
     /// `expected_generation` (`OX-45` AC-1/AC-2). Never mutates the cursor row.
     pub async fn verify_parked_generation(
@@ -2313,5 +2377,150 @@ mod tests {
         assert_eq!(completed.cursor.generation, 2);
         assert_eq!(completed.intent.key.remote_old, oid_old);
         assert_eq!(completed.intent.status, "completed");
+    }
+
+    /// `OX-137` VER-1 (AC-1..AC-6): `operator_cursor_reset_cas` transitions a
+    /// parked binding with matching remote/local OIDs to `idle`, sets
+    /// `last_pushed = local_oid`, clears all `in_flight_*`, and increments `generation`.
+    #[tokio::test]
+    async fn operator_cursor_reset_cas_unparks_without_inflight() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let storage = test_storage(temp.path()).await;
+        let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+        let oid_old = "a".repeat(40);
+        let oid_converged = "b".repeat(40);
+        let prep = cursor_storage
+            .prepare_in_flight_intent(&PrepareIntentRequest {
+                key: SyncIntentKey {
+                    binding_id: "bind-ox137-ok".to_owned(),
+                    remote: "acme/ox137".to_owned(),
+                    local_oid: oid_converged.clone(),
+                    remote_old: oid_old.clone(),
+                },
+                path: "/project/ox137".to_owned(),
+                config_identity: Some("cfg-ox137".to_owned()),
+                outbox_row_id: Some(9137),
+            })
+            .await
+            .expect("prepare");
+        let parked = cursor_storage
+            .operator_abort_in_flight_cas("bind-ox137-ok", prep.cursor.generation)
+            .await
+            .expect("parked with preserved in_flight");
+        assert_eq!(parked.state, "parked");
+        assert_eq!(parked.generation, 1);
+        assert!(parked.in_flight_new_oid.is_some());
+
+        let reset = cursor_storage
+            .operator_cursor_reset_cas(
+                "bind-ox137-ok",
+                parked.generation,
+                &oid_converged,
+                &oid_converged,
+            )
+            .await
+            .expect("cursor_reset CAS succeeds");
+        assert_eq!(reset.state, "idle");
+        assert_eq!(reset.park_reason, None);
+        assert_eq!(reset.last_pushed.as_deref(), Some(oid_converged.as_str()));
+        assert_eq!(reset.in_flight_new_oid, None);
+        assert_eq!(reset.in_flight_remote_old, None);
+        assert_eq!(reset.in_flight_outbox_row_id, None);
+        assert_eq!(reset.generation, 2);
+    }
+
+    /// `OX-137` VER-2 (AC-1, AC-2, AC-3, AC-7): rejects non-parked bindings,
+    /// stale generation, and unequal/zero tips with ZERO cursor mutation.
+    #[tokio::test]
+    async fn operator_cursor_reset_stale_precondition_no_mutation() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let storage = test_storage(temp.path()).await;
+        let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+        let oid_a = "1".repeat(40);
+        let oid_b = "2".repeat(40);
+        let oid_zero = "0".repeat(40);
+        cursor_storage
+            .get_connection()
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "INSERT INTO github_sync_cursor \
+                     (binding_id, path, remote, last_pushed, generation, state) \
+                 VALUES ('bind-ox137-neg', '/project/ox137n', 'acme/ox137n', $1, 5, 'idle')",
+                [oid_a.clone().into()],
+            ))
+            .await
+            .unwrap();
+        let idle_before = cursor_storage
+            .get_cursor("bind-ox137-neg")
+            .await
+            .unwrap()
+            .expect("idle cursor");
+
+        // AC-1: idle (non-parked) binding -> PreconditionMismatch, zero mutation.
+        let err_idle = cursor_storage
+            .operator_cursor_reset_cas("bind-ox137-neg", 5, &oid_b, &oid_b)
+            .await
+            .expect_err("idle binding must be rejected");
+        assert!(matches!(
+            err_idle,
+            CursorStorageError::PreconditionMismatch { .. }
+        ));
+        assert_eq!(
+            cursor_storage
+                .get_cursor("bind-ox137-neg")
+                .await
+                .unwrap()
+                .unwrap(),
+            idle_before
+        );
+
+        // Park at generation 6.
+        let parked = cursor_storage
+            .park_binding("bind-ox137-neg", 5, "remote_diverged")
+            .await
+            .expect("parked");
+        assert_eq!(parked.generation, 6);
+
+        // AC-2: stale generation -> PreconditionMismatch, zero mutation.
+        let err_stale = cursor_storage
+            .operator_cursor_reset_cas("bind-ox137-neg", 5, &oid_b, &oid_b)
+            .await
+            .expect_err("stale generation must fail");
+        assert!(matches!(
+            err_stale,
+            CursorStorageError::PreconditionMismatch { .. }
+        ));
+
+        // AC-3: unequal remote vs local tip -> PreconditionMismatch, zero mutation.
+        let err_unequal = cursor_storage
+            .operator_cursor_reset_cas("bind-ox137-neg", 6, &oid_a, &oid_b)
+            .await
+            .expect_err("unequal tips must fail");
+        assert!(matches!(
+            err_unequal,
+            CursorStorageError::PreconditionMismatch { .. }
+        ));
+
+        // AC-3: all-zero OID -> PreconditionMismatch, zero mutation.
+        let err_zero = cursor_storage
+            .operator_cursor_reset_cas("bind-ox137-neg", 6, &oid_zero, &oid_zero)
+            .await
+            .expect_err("zero oid must fail");
+        assert!(matches!(
+            err_zero,
+            CursorStorageError::PreconditionMismatch { .. }
+        ));
+
+        // AC-7: cursor row stayed 100% untouched through all rejected attempts.
+        assert_eq!(
+            cursor_storage
+                .get_cursor("bind-ox137-neg")
+                .await
+                .unwrap()
+                .unwrap(),
+            parked
+        );
     }
 }
