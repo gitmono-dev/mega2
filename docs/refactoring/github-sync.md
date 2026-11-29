@@ -1460,6 +1460,16 @@ without a human.
 
 **裁决结论（GO）：** 现有 Q7 `status` / `cursor-reset` / `force` 命令及 `409` 双端 expected-tip 预条件已完整表达第三 OID 后的显式恢复顺序，放行 `OX-108`。
 
+### 5. 外部交接与证据边界裁决（`OX-108`，决策：**GO**）
+
+为防止将本仓本地协议测试误记为真实外部 AI 已接管生产恢复，本节冻结以下不可逾越的证据与交接边界（`ADR-OX-05`、`DEP-OX-06`、`DEFER-OX-03`）：
+
+1. **本地 fake 客户端证据范围：** `OX-82`/`OX-117` 的本地 fake Q7 operator 客户端测试仅验证本仓 Q7 HTTP 状态、权限、冲突与恢复时序契约，**绝不**作为真实外部 AI operator 已上线或已接管的运行证据。
+2. **`storage_events` best-effort 语义：** Track 6 的 `github_sync.state_changed` 属于 `storage_events` best-effort 出站通知，**不**构成外部 AI 接收/处理成功回执；本仓不为外部 AI 新增专用 webhook 目标、新通知协议或回执 wire。
+3. **跨计划移交与延后保持 open：** `DEFER-OX-03`（真实外部 AI operator 消费者实现与联调）在本计划全生命周期保持 **`open`**；`DEP-OX-06` 指向的 `PT-16` 仅为待外部接收的契约移交条目，不记为已完成。
+
+**裁决结论（GO）：** 上述本地契约与外部交接边界清晰可表达，无需新增 target、webhook 或回执 wire，放行 `OX-109`。
+
 ## 模板漂移（GAP-07）
 
 **Closed 2026-09-20.** `docs/plan/plan-template.md` GC-12 / ER-01 /
