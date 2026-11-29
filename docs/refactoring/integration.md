@@ -947,3 +947,37 @@ PY
 | `OX-216-R3` | `DELETE /repos/{owner}/{repo}` 返回 `307` redirect | **`blocked`（禁跟随 redirect、零重试、转 `OX-155`）** |
 | `OX-216-R4` | 有效 `OX-211` `exclusive` 窗口 + 预删除 GET 200 同 `id`/`node_id` + 单次 `DELETE /repos/{owner}/{repo}` 返回 `204` + Request-Id + UTC 时间 + 具名账号 | **记录 204 删除响应（`proves_atomic_id_deletion=false`，交 `OX-217`/`OX-215`/`OX-219`）** |
 | `OX-216-R5` | `DELETE /repos/{owner}/{repo}` 超时/断连结果不明 | **`blocked`（零自动重试、转 `OX-155`）** |
+
+
+### 仓库人工删除后的同身份观察边界与证据表（`OX-217`）
+
+`OX-216` 记录的 HTTP `204` 只是按 `owner/name` 路径发出的删除响应。为防范 GitHub 私仓 `404` 权限歧义与同名重绑，具名操作员必须在同一连续身份与受控窗口内完成后续路径缺席与原 `node_id` GraphQL 追查，并遵守以下八项观察边界：
+
+1. **连续操作员身份：** 删除后同一凭据再次执行 `GET /user`，返回的 `login` 仍严格等于 `OX-203` 预检的原具名操作员。
+2. **连续作用域：** 删除后响应头 `X-OAuth-Scopes` 仍同时包含 `repo` 与 `delete_repo`。
+3. **连续 Namespace 权限：** 该操作员对目标 namespace 的 owner/admin 管理权限连续有效（无吊销/降权）。
+4. **同身份路径 `GET 404`：** 对原 `/repos/{owner}/{repo}` 路径在同身份下观察 HTTP `404`（禁 redirect）；**单独 `404` 仅记录为“路径缺席”，绝不单独构成原仓已删除证明**。
+5. **原 `node_id` GraphQL 追查：** 以 201 manifest 持久化的 `node_id` 执行只读 GraphQL 查询：
+   ```graphql
+   query ($id: ID!) {
+     node(id: $id) {
+       ... on Repository {
+         id
+         fullDatabaseId
+         nameWithOwner
+       }
+     }
+   }
+   ```
+   若仍返回原 `fullDatabaseId` 或任何（含改名/转移后的）新 `nameWithOwner`，直接证明原仓库残留，立即判定 **`blocked`**。
+6. **GraphQL `null` 不可单独放行：** GraphQL `node(id:)` 返回 `null`、查询报错或操作员权限不明时，均**不得单独**解除 `blocked`；仅当 `OX-211` 有效排他窗口、`OX-216` 单次 `204` 回执、连续身份/作用域/owner-admin 权限、路径 `404` 与 GraphQL `node == null` 全部同时成立时，方可产出供 held-open case（`OX-41`/`OX-210`）复核的人工观察记录。
+7. **缺前置不产记录：** 缺少 `OX-211` 有效排他窗口或 `OX-216` 本次 `204` 回执时，严禁产出人工观察记录。
+8. **异常一律 `FAIL/blocked`：** 出现任何残留、权限漂移、3xx redirect 或同名重绑迹象时，旧 run 永久保留 `FAIL/blocked` 并交 `OX-155` 处置。
+
+#### `OX-217` 四场景脱敏桌面演练证据表
+| 场景 | 脱敏观察结果 | 旧 run 终态判定 |
+| --- | --- | --- |
+| `OX-217-O1` | 路径 GET 404，但 GraphQL `node(id:)` 仍返回原 `fullDatabaseId`（或新 `nameWithOwner`） | **`FAIL / blocked`（证明原仓仍存活，交 `OX-155`）** |
+| `OX-217-O2` | GraphQL `node(id:)` 返回 `null`，但凭据 `repo` 或 `delete_repo` 作用域/namespace 权限已丢失 | **`FAIL / blocked`（权限不明时 `null` 不可放行）** |
+| `OX-217-O3` | 原路径观察到 `404`，但 `GET /user` 账号已变更为另一非 `OX-203` 操作员 | **`FAIL / blocked`（账号漂移，裸 404 不可判成功）** |
+| `OX-217-O4` | 有效 `OX-211` 窗口 + `OX-216` 204 回执 + 同一 `OX-203` 账号且 `repo`/`delete_repo` 与 owner/admin 权限连续 + 路径 `404` + GraphQL `node(id:)` 返回 `null` | **产出受限人工观察记录（供 `OX-41` / `OX-210` 独立复核）** |
