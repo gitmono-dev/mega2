@@ -164,6 +164,7 @@ mod m20261015_000300_trace_projection;
 mod m20261015_000400_trace_legacy_purge;
 mod m20261111_000100_trace_legacy_fence_schema;
 mod m20261124_000100_add_cl_ci_check_columns;
+mod m20261128_000100_drop_bot_tables;
 pub(crate) mod qualified_native_runtime_upgrade;
 mod runner;
 pub mod traces_maintenance;
@@ -367,6 +368,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261015_000400_trace_legacy_purge::Migration),
             Box::new(m20261111_000100_trace_legacy_fence_schema::Migration),
             Box::new(m20261124_000100_add_cl_ci_check_columns::Migration),
+            Box::new(m20261128_000100_drop_bot_tables::Migration),
         ]
     }
 }
@@ -1373,6 +1375,7 @@ mod tests {
             "m20261015_000400_trace_legacy_purge",
             "m20261111_000100_trace_legacy_fence_schema",
             "m20261124_000100_add_cl_ci_check_columns",
+            "m20261128_000100_drop_bot_tables",
         ]
         .map(str::to_owned);
         assert_eq!(
@@ -1636,5 +1639,378 @@ mod tests {
             .unwrap()
             .expect("canonical lookup hits the rewritten row");
         assert_eq!(found.id, 21);
+    }
+
+    // ---- BRH-11 (EX-BRH-01): 19 atomic schema verification gates ----
+
+    const DROP_BOT_TABLES_MIGRATION_NAME: &str = "m20261128_000100_drop_bot_tables";
+
+    async fn brh11_current_schema(db: &sea_orm::DatabaseConnection) -> String {
+        db.query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT current_schema() AS s",
+        ))
+        .await
+        .unwrap()
+        .unwrap()
+        .try_get::<String>("", "s")
+        .unwrap()
+    }
+
+    async fn brh11_table_exists_in_schema(
+        db: &sea_orm::DatabaseConnection,
+        schema: &str,
+        table: &str,
+    ) -> bool {
+        let row = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT EXISTS (
+                    SELECT 1 FROM information_schema.tables
+                    WHERE table_schema = $1 AND table_name = $2
+                 ) AS present",
+                [schema.into(), table.into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        row.try_get::<bool>("", "present").unwrap()
+    }
+
+    async fn brh11_type_exists_in_schema(
+        db: &sea_orm::DatabaseConnection,
+        schema: &str,
+        type_name: &str,
+    ) -> bool {
+        let row = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT EXISTS (
+                    SELECT 1 FROM pg_type t
+                    JOIN pg_namespace n ON n.oid = t.typnamespace
+                    WHERE n.nspname = $1 AND t.typname = $2
+                 ) AS present",
+                [schema.into(), type_name.into()],
+            ))
+            .await
+            .unwrap()
+            .unwrap();
+        row.try_get::<bool>("", "present").unwrap()
+    }
+
+    async fn brh11_migrate_to_prior(db: &sea_orm::DatabaseConnection) {
+        let all = Migrator::migrations();
+        let idx = all
+            .iter()
+            .position(|m| m.name() == DROP_BOT_TABLES_MIGRATION_NAME)
+            .expect("BRH-11 migration must be registered");
+        Migrator::up(db, Some(idx as u32))
+            .await
+            .expect("migrations prior to BRH-11 should apply");
+    }
+
+    async fn brh11_assert_rollback_keeps_table(table: &str) {
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::jupiter::tests::test_blank_db_connection(root.path()).await;
+        brh11_migrate_to_prior(&db).await;
+        let schema = brh11_current_schema(&db).await;
+
+        // Fault injection: create a dependent view on `bots` so the final
+        // `DROP TABLE bots` inside the migration's single transaction fails.
+        db.execute_unprepared("CREATE VIEW v_brh11_block_bots AS SELECT id FROM bots")
+            .await
+            .expect("create dependent view on bots");
+
+        let err = Migrator::up(&db, None).await;
+        assert!(
+            err.is_err(),
+            "dependent view on bots must cause BRH-11 migration to fail and roll back"
+        );
+        assert!(
+            brh11_table_exists_in_schema(&db, &schema, table).await,
+            "after single-transaction rollback, {table} must still exist in {schema}"
+        );
+    }
+
+    #[test]
+    fn drop_bot_tables_is_last() {
+        let names = migration_names();
+        assert_eq!(
+            names.last().map(String::as_str),
+            Some(DROP_BOT_TABLES_MIGRATION_NAME),
+            "BRH-11 migration must be registered at the end of Migrator::migrations()"
+        );
+    }
+
+    #[tokio::test]
+    async fn drop_bot_tables_removes_bot_installations() {
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::jupiter::tests::test_db_connection(root.path()).await;
+        apply_migrations(&db, true).await.unwrap();
+        let schema = brh11_current_schema(&db).await;
+        assert!(!brh11_table_exists_in_schema(&db, &schema, "bot_installations").await);
+    }
+
+    #[tokio::test]
+    async fn drop_bot_tables_removes_bot_tokens() {
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::jupiter::tests::test_db_connection(root.path()).await;
+        apply_migrations(&db, true).await.unwrap();
+        let schema = brh11_current_schema(&db).await;
+        assert!(!brh11_table_exists_in_schema(&db, &schema, "bot_tokens").await);
+    }
+
+    #[tokio::test]
+    async fn drop_bot_tables_removes_bot_keys() {
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::jupiter::tests::test_db_connection(root.path()).await;
+        apply_migrations(&db, true).await.unwrap();
+        let schema = brh11_current_schema(&db).await;
+        assert!(!brh11_table_exists_in_schema(&db, &schema, "bot_keys").await);
+    }
+
+    #[tokio::test]
+    async fn drop_bot_tables_removes_bots() {
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::jupiter::tests::test_db_connection(root.path()).await;
+        apply_migrations(&db, true).await.unwrap();
+        let schema = brh11_current_schema(&db).await;
+        assert!(!brh11_table_exists_in_schema(&db, &schema, "bots").await);
+    }
+
+    #[tokio::test]
+    async fn drop_bot_tables_removes_bot_status_enum() {
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::jupiter::tests::test_db_connection(root.path()).await;
+        apply_migrations(&db, true).await.unwrap();
+        let schema = brh11_current_schema(&db).await;
+        assert!(!brh11_type_exists_in_schema(&db, &schema, "bot_status_enum").await);
+    }
+
+    #[tokio::test]
+    async fn drop_bot_tables_removes_permission_scope_enum() {
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::jupiter::tests::test_db_connection(root.path()).await;
+        apply_migrations(&db, true).await.unwrap();
+        let schema = brh11_current_schema(&db).await;
+        assert!(!brh11_type_exists_in_schema(&db, &schema, "permission_scope_enum").await);
+    }
+
+    #[tokio::test]
+    async fn drop_bot_tables_removes_installation_target_type_enum() {
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::jupiter::tests::test_db_connection(root.path()).await;
+        apply_migrations(&db, true).await.unwrap();
+        let schema = brh11_current_schema(&db).await;
+        assert!(!brh11_type_exists_in_schema(&db, &schema, "installation_target_type_enum").await);
+    }
+
+    #[tokio::test]
+    async fn drop_bot_tables_removes_installation_bot_status_enum() {
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::jupiter::tests::test_db_connection(root.path()).await;
+        apply_migrations(&db, true).await.unwrap();
+        let schema = brh11_current_schema(&db).await;
+        assert!(!brh11_type_exists_in_schema(&db, &schema, "installation_bot_status_enum").await);
+    }
+
+    #[tokio::test]
+    async fn drop_bot_tables_keeps_actor_type_enum() {
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::jupiter::tests::test_db_connection(root.path()).await;
+        apply_migrations(&db, true).await.unwrap();
+        let schema = brh11_current_schema(&db).await;
+        assert!(brh11_type_exists_in_schema(&db, &schema, "actor_type_enum").await);
+    }
+
+    #[tokio::test]
+    async fn drop_bot_tables_keeps_target_type_enum() {
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::jupiter::tests::test_db_connection(root.path()).await;
+        apply_migrations(&db, true).await.unwrap();
+        let schema = brh11_current_schema(&db).await;
+        assert!(brh11_type_exists_in_schema(&db, &schema, "target_type_enum").await);
+    }
+
+    #[tokio::test]
+    async fn drop_bot_tables_keeps_audit_action_enum() {
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::jupiter::tests::test_db_connection(root.path()).await;
+        apply_migrations(&db, true).await.unwrap();
+        let schema = brh11_current_schema(&db).await;
+        assert!(brh11_type_exists_in_schema(&db, &schema, "audit_action_enum").await);
+    }
+
+    #[tokio::test]
+    async fn drop_bot_tables_keeps_audit_rows() {
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::jupiter::tests::test_blank_db_connection(root.path()).await;
+        brh11_migrate_to_prior(&db).await;
+
+        db.execute_unprepared(
+            "INSERT INTO audit_logs \
+             (id, actor_id, actor_type, action, target_type, target_id, metadata, created_at) \
+             VALUES (911001, 42, 'bot'::actor_type_enum, 'create'::audit_action_enum, \
+                     'bot'::target_type_enum, 42, NULL, now())",
+        )
+        .await
+        .expect("seed bot audit row prior to BRH-11");
+
+        Migrator::up(&db, None)
+            .await
+            .expect("BRH-11 migration must apply with existing bot audit rows");
+
+        let row = db
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT actor_type::text AS actor_type, target_type::text AS target_type \
+                 FROM audit_logs WHERE id = 911001",
+            ))
+            .await
+            .unwrap()
+            .expect("audit row must remain readable after BRH-11");
+        assert_eq!(row.try_get::<String>("", "actor_type").unwrap(), "bot");
+        assert_eq!(row.try_get::<String>("", "target_type").unwrap(), "bot");
+    }
+
+    #[tokio::test]
+    async fn drop_bot_tables_sql_is_idempotent() {
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::jupiter::tests::test_db_connection(root.path()).await;
+        apply_migrations(&db, true).await.unwrap();
+
+        // Execute BRH-11 up SQL directly a second time on an already-migrated schema,
+        // and verify forward-only down() is a no-op.
+        let manager = SchemaManager::new(&db);
+        super::m20261128_000100_drop_bot_tables::Migration
+            .up(&manager)
+            .await
+            .expect("re-running BRH-11 up SQL must succeed idempotently");
+        super::m20261128_000100_drop_bot_tables::Migration
+            .down(&manager)
+            .await
+            .expect("BRH-11 down must be a forward-only no-op");
+    }
+
+    #[tokio::test]
+    async fn drop_bot_tables_is_schema_scoped() {
+        const TABLES: [&str; 4] = ["bot_installations", "bot_tokens", "bot_keys", "bots"];
+        const ENUMS: [&str; 4] = [
+            "bot_status_enum",
+            "permission_scope_enum",
+            "installation_target_type_enum",
+            "installation_bot_status_enum",
+        ];
+
+        let root = tempfile::tempdir().unwrap();
+        let db = crate::jupiter::tests::test_blank_db_connection(root.path()).await;
+        brh11_migrate_to_prior(&db).await;
+        let schema = brh11_current_schema(&db).await;
+        assert_ne!(
+            schema, "public",
+            "test_blank_db_connection must isolate active schema ahead of public on search_path"
+        );
+
+        // Seed all 4 bot tables and all 4 bot-only enum types in `public`, which sits
+        // directly behind `schema` on search_path (`{schema},public`) in this isolated test DB.
+        db.execute_unprepared(
+            "CREATE TYPE public.bot_status_enum AS ENUM ('enabled'); \
+             CREATE TYPE public.permission_scope_enum AS ENUM ('read_only'); \
+             CREATE TYPE public.installation_target_type_enum AS ENUM ('repository'); \
+             CREATE TYPE public.installation_bot_status_enum AS ENUM ('enabled'); \
+             CREATE TABLE public.bots (id BIGINT PRIMARY KEY); \
+             CREATE TABLE public.bot_keys (id BIGINT PRIMARY KEY); \
+             CREATE TABLE public.bot_tokens (id BIGINT PRIMARY KEY); \
+             CREATE TABLE public.bot_installations (id BIGINT PRIMARY KEY);",
+        )
+        .await
+        .expect("seed same-named bot tables and enums in public schema");
+
+        // Run BRH-11 via Migrator::up (drops objects in `schema`), then invoke up() a second
+        // time after `schema` is empty so any unqualified DROP TABLE/TYPE would fall through
+        // search_path into `public` and fail this test.
+        let run_result = Migrator::up(&db, None).await;
+        let second_run_result = if run_result.is_ok() {
+            super::m20261128_000100_drop_bot_tables::Migration
+                .up(&SchemaManager::new(&db))
+                .await
+        } else {
+            Ok(())
+        };
+
+        let mut active_tables = Vec::with_capacity(TABLES.len());
+        let mut public_tables = Vec::with_capacity(TABLES.len());
+        for table in TABLES {
+            active_tables.push((
+                table,
+                brh11_table_exists_in_schema(&db, &schema, table).await,
+            ));
+            public_tables.push((
+                table,
+                brh11_table_exists_in_schema(&db, "public", table).await,
+            ));
+        }
+
+        let mut active_enums = Vec::with_capacity(ENUMS.len());
+        let mut public_enums = Vec::with_capacity(ENUMS.len());
+        for ty in ENUMS {
+            active_enums.push((ty, brh11_type_exists_in_schema(&db, &schema, ty).await));
+            public_enums.push((ty, brh11_type_exists_in_schema(&db, "public", ty).await));
+        }
+
+        // ER-13: always clean up seeded `public` objects before asserting.
+        db.execute_unprepared(
+            "DROP TABLE IF EXISTS public.bot_installations; \
+             DROP TABLE IF EXISTS public.bot_tokens; \
+             DROP TABLE IF EXISTS public.bot_keys; \
+             DROP TABLE IF EXISTS public.bots; \
+             DROP TYPE IF EXISTS public.bot_status_enum; \
+             DROP TYPE IF EXISTS public.permission_scope_enum; \
+             DROP TYPE IF EXISTS public.installation_target_type_enum; \
+             DROP TYPE IF EXISTS public.installation_bot_status_enum;",
+        )
+        .await
+        .expect("clean up seeded public objects");
+
+        run_result.expect("BRH-11 migration should succeed");
+        second_run_result.expect("second schema-qualified BRH-11 up should succeed");
+        for (table, exists) in active_tables {
+            assert!(!exists, "{table} must be dropped in active schema {schema}");
+        }
+        for (ty, exists) in active_enums {
+            assert!(!exists, "{ty} must be dropped in active schema {schema}");
+        }
+        for (table, exists) in public_tables {
+            assert!(
+                exists,
+                "same-named table public.{table} on search_path must remain untouched"
+            );
+        }
+        for (ty, exists) in public_enums {
+            assert!(
+                exists,
+                "same-named enum public.{ty} on search_path must remain untouched"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn drop_bot_tables_rollback_keeps_bot_installations() {
+        brh11_assert_rollback_keeps_table("bot_installations").await;
+    }
+
+    #[tokio::test]
+    async fn drop_bot_tables_rollback_keeps_bot_tokens() {
+        brh11_assert_rollback_keeps_table("bot_tokens").await;
+    }
+
+    #[tokio::test]
+    async fn drop_bot_tables_rollback_keeps_bot_keys() {
+        brh11_assert_rollback_keeps_table("bot_keys").await;
+    }
+
+    #[tokio::test]
+    async fn drop_bot_tables_rollback_keeps_bots() {
+        brh11_assert_rollback_keeps_table("bots").await;
     }
 }

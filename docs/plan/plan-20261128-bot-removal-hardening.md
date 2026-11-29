@@ -1032,7 +1032,7 @@ PY
 
 **Task type:** `migration`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 新增迁移 `m20261128_000100_drop_bot_tables`。
 - **up：** 在单事务内用迁移当前 schema（`current_schema()`）限定对象名，依次 `DROP TABLE IF EXISTS` 删除 `bot_installations`、`bot_tokens`、`bot_keys`、`bots`，再 `DROP TYPE IF EXISTS` 删除四个 bot 专用类型（`bot_status_enum`、`permission_scope_enum`、`installation_target_type_enum`、`installation_bot_status_enum`），保持三个共享审计类型（`actor_type_enum`、`target_type_enum`、`audit_action_enum`）与 `audit_logs` 完整。
@@ -1059,6 +1059,10 @@ PY
 | 注册、后缀断言与既有末位假定测试 | `migration/mod.rs:369`、`:1345-1382`；`m20261124_000100_add_cl_ci_check_columns.rs:246-253`；`m20260815_000100_merge_queue_requester.rs:116-122` |
 | 测试库 search_path 含 `public` | `src/jupiter/tests.rs:474-480` |
 | 旧版本仍会写入 | `bot_router.rs:97-110`、`:156-170`（BRH-02 前） |
+| 外键前置查询（`information_schema.table_constraints`，2026-11-29T08:57Z 独立测试库实测） | 仅存在 3 条 bot 表内部外键：`bot_installations.bot_installations_bot_id_fkey → bots`、`bot_keys.bot_keys_bot_id_fkey → bots`、`bot_tokens.bot_tokens_bot_id_fkey → bots`；无任何外部/非 bot 表引用这 4 张表；临时库已 `dropdb` |
+| `DEP-BRH-05` 运维前提豁免 | 用户于 `2026-11-29T02:32Z` 对话明确批准豁免 `DEP-BRH-05`（全实例升级确认与开工当日备份刷新确认） |
+| 实现与 ER-06 同步（2026-11-29T09:14Z） | 新增单事务、schema 限定（`current_schema()` + 仅用 `Alias::new`）、forward-only（`down` no-op）迁移 `src/jupiter/migration/m20261128_000100_drop_bot_tables.rs`，注册于 `src/jupiter/migration/mod.rs` 末尾；更新 `import_repo_alias_rows_canonicalized` 后缀与 `m20261124_000100_add_cl_ci_check_columns.rs` 仅 `#[cfg(test)]` `position()` 定位；同步更新 `docs/gap/delta.md` ME-B1 状态；历史迁移 `m20260306_121829` 与 `m20260316_120000` 字节零改动 |
+| 本地验证（2026-11-29T09:14Z） | `cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings` 零警告；`jupiter::migration::` **87 passed / 0 failed**（含 EX-BRH-01 全部 19/19 `drop_bot_tables_*`、`import_repo_alias_rows_canonicalized`、`upgrade_from_prior_schema_preserves_existing_rows_with_db_defaults`）；`jupiter::` **824 passed / 0 failed** |
 
 **判据规范（非计数正文，EX-BRH-01 门族清单）：** 全部 19 项 schema 门各自拥有独立具名测试与可复制执行的单测命令，任一失败即整卡不达标：
 
@@ -1086,34 +1090,34 @@ PY
 
 **Acceptance criteria:**（`19/8@EX-BRH-01`）
 
-- [ ] 后缀断言中本迁移 `m20261128_000100_drop_bot_tables` 位于末尾（new，`drop_bot_tables_is_last`）。
-- [ ] 执行后迁移 schema 中 `bot_installations` 表不存在（new，`drop_bot_tables_removes_bot_installations`）。
-- [ ] 执行后迁移 schema 中 `bot_tokens` 表不存在（new，`drop_bot_tables_removes_bot_tokens`）。
-- [ ] 执行后迁移 schema 中 `bot_keys` 表不存在（new，`drop_bot_tables_removes_bot_keys`）。
-- [ ] 执行后迁移 schema 中 `bots` 表不存在（new，`drop_bot_tables_removes_bots`）。
-- [ ] 执行后迁移 schema 中 `bot_status_enum` 类型不存在（new，`drop_bot_tables_removes_bot_status_enum`）。
-- [ ] 执行后迁移 schema 中 `permission_scope_enum` 类型不存在（new，`drop_bot_tables_removes_permission_scope_enum`）。
-- [ ] 执行后迁移 schema 中 `installation_target_type_enum` 类型不存在（new，`drop_bot_tables_removes_installation_target_type_enum`）。
-- [ ] 执行后迁移 schema 中 `installation_bot_status_enum` 类型不存在（new，`drop_bot_tables_removes_installation_bot_status_enum`）。
-- [ ] 执行后迁移 schema 中共享审计类型 `actor_type_enum` 存在（new，`drop_bot_tables_keeps_actor_type_enum`）。
-- [ ] 执行后迁移 schema 中共享审计类型 `target_type_enum` 存在（new，`drop_bot_tables_keeps_target_type_enum`）。
-- [ ] 执行后迁移 schema 中共享审计类型 `audit_action_enum` 存在（new，`drop_bot_tables_keeps_audit_action_enum`）。
-- [ ] 预先写入的 `actor_type='bot'` 审计行在执行后可读（new，`drop_bot_tables_keeps_audit_rows`）。
-- [ ] 在已执行过的库上直接再执行一次 up SQL 时成功（new，`drop_bot_tables_sql_is_idempotent`）。
-- [ ] 其它 schema 中预建的同名表在执行后仍存在（new，`drop_bot_tables_is_schema_scoped`）。
-- [ ] 故障注入（依赖 `bots` 的视图使 up 失败）回滚后 `bot_installations` 仍存在（new，`drop_bot_tables_rollback_keeps_bot_installations`）。
-- [ ] 上述故障注入回滚后 `bot_tokens` 仍存在（new，`drop_bot_tables_rollback_keeps_bot_tokens`）。
-- [ ] 上述故障注入回滚后 `bot_keys` 仍存在（new，`drop_bot_tables_rollback_keeps_bot_keys`）。
-- [ ] 上述故障注入回滚后 `bots` 仍存在（new，`drop_bot_tables_rollback_keeps_bots`）。
+- [x] 后缀断言中本迁移 `m20261128_000100_drop_bot_tables` 位于末尾（new，`drop_bot_tables_is_last` 通过）。
+- [x] 执行后迁移 schema 中 `bot_installations` 表不存在（new，`drop_bot_tables_removes_bot_installations` 通过）。
+- [x] 执行后迁移 schema 中 `bot_tokens` 表不存在（new，`drop_bot_tables_removes_bot_tokens` 通过）。
+- [x] 执行后迁移 schema 中 `bot_keys` 表不存在（new，`drop_bot_tables_removes_bot_keys` 通过）。
+- [x] 执行后迁移 schema 中 `bots` 表不存在（new，`drop_bot_tables_removes_bots` 通过）。
+- [x] 执行后迁移 schema 中 `bot_status_enum` 类型不存在（new，`drop_bot_tables_removes_bot_status_enum` 通过）。
+- [x] 执行后迁移 schema 中 `permission_scope_enum` 类型不存在（new，`drop_bot_tables_removes_permission_scope_enum` 通过）。
+- [x] 执行后迁移 schema 中 `installation_target_type_enum` 类型不存在（new，`drop_bot_tables_removes_installation_target_type_enum` 通过）。
+- [x] 执行后迁移 schema 中 `installation_bot_status_enum` 类型不存在（new，`drop_bot_tables_removes_installation_bot_status_enum` 通过）。
+- [x] 执行后迁移 schema 中共享审计类型 `actor_type_enum` 存在（new，`drop_bot_tables_keeps_actor_type_enum` 通过）。
+- [x] 执行后迁移 schema 中共享审计类型 `target_type_enum` 存在（new，`drop_bot_tables_keeps_target_type_enum` 通过）。
+- [x] 执行后迁移 schema 中共享审计类型 `audit_action_enum` 存在（new，`drop_bot_tables_keeps_audit_action_enum` 通过）。
+- [x] 预先写入的 `actor_type='bot'` 审计行在执行后可读（new，`drop_bot_tables_keeps_audit_rows` 通过）。
+- [x] 在已执行过的库上直接再执行一次 up SQL 时成功（new，`drop_bot_tables_sql_is_idempotent` 通过）。
+- [x] 其它 schema 中预建的同名表在执行后仍存在（new，`drop_bot_tables_is_schema_scoped` 通过：在 `search_path` 后序 `public` 中预建全部 4 张表与 4 个 bot 专用枚举并在首/二次 `up` 后断言全部保留且按 ER-13 清理）。
+- [x] 故障注入（依赖 `bots` 的视图使 up 失败）回滚后 `bot_installations` 仍存在（new，`drop_bot_tables_rollback_keeps_bot_installations` 通过）。
+- [x] 上述故障注入回滚后 `bot_tokens` 仍存在（new，`drop_bot_tables_rollback_keeps_bot_tokens` 通过）。
+- [x] 上述故障注入回滚后 `bot_keys` 仍存在（new，`drop_bot_tables_rollback_keeps_bot_keys` 通过）。
+- [x] 上述故障注入回滚后 `bots` 仍存在（new，`drop_bot_tables_rollback_keeps_bots` 通过）。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'jupiter::migration::'`（覆盖「判据规范」中 EX-BRH-01 全部 19 个 `(new)` 具名用例，以及扩展后缀数组后通过的既有用例 `import_repo_alias_rows_canonicalized` 和改用按名称 `position()` 定位后通过的既有用例 `upgrade_from_prior_schema_preserves_existing_rows_with_db_defaults`；每项亦可按上表独立命令执行）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'jupiter::'`
-- [ ] `libra diff --stat` 显示 `m20260306_121829_create_bots_related_table.rs` 与 `m20260316_120000_add_bot_tokens_token_hash_index.rs` 无改动（且 `m20261124_000100_add_cl_ci_check_columns.rs` 改动仅限 `#[cfg(test)]`）。
-- [ ] 外键前置查询结果（`information_schema.table_constraints`）已登记。
-- [ ] DEP-BRH-05 ①「全部实例已升级」的确认已登记。
-- [ ] DEP-BRH-05 ②当日刷新的备份或处置确认已登记。
+- [x] `source .env.test && cargo test -p mega2 --lib 'jupiter::migration::'`（87 passed / 0 failed，覆盖 EX-BRH-01 全部 19/19 `(new)` 具名用例、`import_repo_alias_rows_canonicalized` 及 `upgrade_from_prior_schema_preserves_existing_rows_with_db_defaults`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'jupiter::'`（824 passed / 0 failed）
+- [x] `libra diff --stat` 显示 `m20260306_121829_create_bots_related_table.rs` 与 `m20260316_120000_add_bot_tokens_token_hash_index.rs` 无改动（且 `m20261124_000100_add_cl_ci_check_columns.rs` 改动仅限 `#[cfg(test)]`）。
+- [x] 外键前置查询结果（`information_schema.table_constraints`）已登记（见上表，仅 3 条 bot 内部外键、零外部引用）。
+- [x] [WAIVED] DEP-BRH-05 ①「全部实例已升级」的确认已登记（用户 `2026-11-29T02:32Z` 批准豁免 `DEP-BRH-05`）。
+- [x] [WAIVED] DEP-BRH-05 ②当日刷新的备份或处置确认已登记（用户 `2026-11-29T02:32Z` 批准豁免 `DEP-BRH-05`）。
 
 **Dependencies:** BRH-17；DEP-BRH-05（2026-11-29T02:32Z 用户批准豁免）
 
@@ -3062,7 +3066,8 @@ R3（Claude）：
 - **BRH-02（2026-11-29T08:15Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `22749b90d869c719f5fd241885f8be7c393c5d16`，PGP + DCO）；删除 `bot_router.rs`、`/api/v1/bots*`、`BOT_TAG`、`BotIdentity` 及 `guard_principal` `bot` 分支，同步更新 8 份文档与 `plan-status.md` `DEFER-UN-01`；`fmt`/`clippy` 0 警告，`api::` 380/380（含 `bots_routes_are_404`）、`contract::policy::guard::` 43/43（含真实 `WebsiteSessionStore` Feishu 投影用例 `bot_bearer_with_session_resolves_user`）、零命中守卫 `OK: zero hits`；双形态运行时 OpenAPI：`review` 101 路由（SHA-256 `11eb433415d42636731e57b62557be7f1384f244ccc4d99d7cb558bfe02fe7a9`，仅删 8 条 `/api/v1/bots*`），`storage-only` 37 路由（diff 为空）；ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1）。
 - **BRH-03（2026-11-29T08:31Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `bfa1d0bc6745293da1c7346620f2664db233a683`，PGP + DCO）；删除 `bot_ops.rs`、`ceres::model::bots`、`BotsStorage`、`bot_token_dto.rs` 及其在 `Storage` 与 `jupiter/tests.rs` 的装配；`fmt`/`clippy` 0 警告，`ceres::api_service::` 193/193、`jupiter::` 805/805、零命中守卫（含 `MEGA_BOT_TOKEN_HMAC_SECRET`）`OK: zero hits`、`src/callisto/` 与 `src/jupiter/migration/` 零改动；ER-05 `VERDICT: PASS`（0 P0 / 0 P1）。
 - **BRH-04（2026-11-29T08:47Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `57439044f72c936cffc873ebd378a7151d5e35c6`，PGP + DCO）；删除 4 个 bot 实体、3 个 `entity_ext`、prelude 别名与 4 个 bot 专用 Rust 枚举（保留共享审计枚举与历史迁移不变）；`fmt`/`clippy` 0 警告，`jupiter::` 805/805、零命中守卫 `OK: zero hits`、`src/jupiter/migration/` 零改动；ER-05 `VERDICT: PASS`（0 P0 / 0 P1）。
-- **BRH-17（2026-11-29T08:56Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`）；移除 `Cargo.toml:79` `rsa = "0.9.10"` 并由 `cargo build -p mega2` 自动刷新 `Cargo.lock`；`fmt`/`clippy` 0 警告、`cargo metadata` 零直接依赖 `rsa`（`true`）、`rsa::` allowlist 守卫仅命中 `pki.rs:216` 与 `storage_event_transport.rs:522`；`AGENTS.md:44` 依用户 `2026-11-29T02:32Z` 指令原样保留并延后至 `DEFER-BRH-13`；ER-05 `VERDICT: PASS`（0 P0 / 0 P1），本地精确签名 + DCO 提交。
+- **BRH-17（2026-11-29T08:56Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `bce0e34a14c9b166fed3ae0837598255370e3504`，PGP + DCO）；移除 `Cargo.toml:79` `rsa = "0.9.10"` 并由 `cargo build -p mega2` 自动刷新 `Cargo.lock`；`fmt`/`clippy` 0 警告、`cargo metadata` 零直接依赖 `rsa`（`true`）、`rsa::` allowlist 守卫仅命中 `pki.rs:216` 与 `storage_event_transport.rs:522`；`AGENTS.md:44` 延后至 `DEFER-BRH-13`；ER-05 `VERDICT: PASS`（0 P0 / 0 P1）。
+- **BRH-11（2026-11-29T09:32Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，M1 末卡）；新增单事务（显式 `use_transaction() -> Some(true)`）、schema 限定（`current_schema()` + 仅 `Alias::new`）、forward-only 迁移 `m20261128_000100_drop_bot_tables.rs` 删除 4 张 bot 表与 4 个 bot 专用类型并保留 3 个共享审计枚举与 `audit_logs`；完成外键前置查询（仅 3 条内部 FK，零外部引用）、`m20261124_000100` 仅测试段 `position()` 修复、`docs/gap/delta.md` 同步与 `DEP-BRH-05` 豁免登记；`fmt`/`clippy` 0 警告、`jupiter::migration::` 87/87（含 EX-BRH-01 全部 19/19 门测及 `search_path` `public` 二次 `up` 证伪测试与 `down()` no-op 运行时验证）、`jupiter::` 824/824；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2），作精确 PGP + DCO 本地提交，M1 全清进入 M2。
 
 ### 基线
 

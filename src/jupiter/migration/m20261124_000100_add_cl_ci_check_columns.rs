@@ -244,7 +244,10 @@ mod tests {
 
         // Apply every historical migration strictly prior to this migration via Migrator::up.
         let all_migrations = crate::jupiter::migration::Migrator::migrations();
-        let prior_count = all_migrations.len() - 1;
+        let prior_count = all_migrations
+            .iter()
+            .position(|m| m.name() == "m20261124_000100_add_cl_ci_check_columns")
+            .expect("m20261124_000100_add_cl_ci_check_columns must remain registered");
         assert_eq!(
             all_migrations[prior_count].name(),
             "m20261124_000100_add_cl_ci_check_columns"
