@@ -10400,3 +10400,230 @@ async fn poll_no_intent_park_stable_event_id() {
     drop_worker_db(&db_name).await;
     mega2_core::github_sync::clear_held();
 }
+
+/// `OX-63` VER-1 (AC-1..AC-3):
+/// - Parked binding WITHOUT `in_flight` whose remote returns to `last_pushed`
+///   recovers to `idle` via generation CAS (`park_reason = NULL`, `generation + 1`).
+/// - Parked binding WITH `in_flight` returns `NotApplicable` and NEVER forms
+///   `idle + in_flight`.
+/// - Stale generation CAS returns `CasConflict` without overwriting newer state;
+///   repeat poll of already-`idle` binding returns `NotApplicable` with no
+///   second transition.
+/// - Recovery emits zero `github_sync.state_changed` events (`OX-104`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_parked_returns_to_last_pushed() {
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            GithubSyncCursorStorage, PollClassification, PollRecoverIdleOutcome,
+            PrepareIntentRequest, SshPollAdvertiser, SyncIntentKey,
+            apply_poll_recover_parked_to_idle, b3_it::StorageConnector, poll_once_classify,
+        },
+    };
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    use tokio_util::sync::CancellationToken;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let c1 = "1".repeat(40);
+    let c2 = "2".repeat(40);
+    let c3 = "3".repeat(40);
+    let current_tip = Arc::new(Mutex::new(c3.clone()));
+    let received_sessions = Arc::new(Mutex::new(Vec::new()));
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox63.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&received_sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let binding_no_intent = GithubSyncBinding {
+        id: "bind-ox63-no-intent".to_owned(),
+        path: "/org/ox63-no-intent".to_owned(),
+        remote: "acme/ox63".to_owned(),
+    };
+    let binding_with_intent = GithubSyncBinding {
+        id: "bind-ox63-with-intent".to_owned(),
+        path: "/org/ox63-with-intent".to_owned(),
+        remote: "acme/ox63".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding_no_intent.clone(), binding_with_intent.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    // Seed parked cursor WITHOUT intent (gen 7) and parked cursor WITH intent.
+    {
+        let mono = storage.mono_storage();
+        let conn = mono.base.get_connection();
+        conn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO github_sync_cursor \
+                 (binding_id, path, remote, last_pushed, generation, state, park_reason) \
+             VALUES ('bind-ox63-no-intent', '/org/ox63-no-intent', 'acme/ox63', $1, 7, 'parked', 'remote_diverged:observed=3333333333333333333333333333333333333333'), \
+                    ('bind-ox63-with-intent', '/org/ox63-with-intent', 'acme/ox63', $1, 2, 'idle', NULL)",
+            [c1.clone().into()],
+        ))
+        .await
+        .expect("seed cursors");
+    }
+    let prepared = cursor_storage
+        .prepare_in_flight_intent(&PrepareIntentRequest {
+            key: SyncIntentKey {
+                binding_id: "bind-ox63-with-intent".to_owned(),
+                remote: "acme/ox63".to_owned(),
+                local_oid: c2.clone(),
+                remote_old: c1.clone(),
+            },
+            path: "/org/ox63-with-intent".to_owned(),
+            config_identity: Some("cfg-ox63".to_owned()),
+            outbox_row_id: Some(6301),
+        })
+        .await
+        .expect("prepare intent");
+    cursor_storage
+        .poll_park_diverged_with_intent_cas(
+            "bind-ox63-with-intent",
+            "acme/ox63",
+            prepared.cursor.generation,
+            &c2,
+            &c1,
+            &c3,
+        )
+        .await
+        .expect("park with intent");
+
+    let advertiser = SshPollAdvertiser::new(sync_cfg);
+    let cancel = CancellationToken::new();
+
+    // While remote is still diverged at c3, recovery is NotApplicable.
+    let v_still_diverged =
+        poll_once_classify(&binding_no_intent, &cursor_storage, &advertiser, &cancel)
+            .await
+            .expect("poll diverged");
+    assert_eq!(
+        apply_poll_recover_parked_to_idle(&v_still_diverged, &cursor_storage)
+            .await
+            .expect("diverged not applicable"),
+        PollRecoverIdleOutcome::NotApplicable
+    );
+
+    // Remote returns to `last_pushed = c1`.
+    *current_tip.lock().unwrap() = c1.clone();
+
+    // AC-1: Parked binding WITH `in_flight` must NEVER recover to `idle`!
+    let v_with_intent =
+        poll_once_classify(&binding_with_intent, &cursor_storage, &advertiser, &cancel)
+            .await
+            .expect("poll with intent");
+    assert_eq!(
+        v_with_intent.classification,
+        PollClassification::RemoteUnchanged {
+            has_in_flight: true,
+        }
+    );
+    assert_eq!(
+        apply_poll_recover_parked_to_idle(&v_with_intent, &cursor_storage)
+            .await
+            .expect("with intent not applicable"),
+        PollRecoverIdleOutcome::NotApplicable
+    );
+    let still_parked = cursor_storage
+        .get_cursor("bind-ox63-with-intent")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(still_parked.state, "parked");
+    assert_eq!(still_parked.in_flight_new_oid.as_deref(), Some(c2.as_str()));
+
+    // AC-1: Parked binding WITHOUT `in_flight` recovers to `idle` via generation CAS.
+    let v_recover = poll_once_classify(&binding_no_intent, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("poll recover");
+    assert_eq!(
+        v_recover.classification,
+        PollClassification::RemoteUnchanged {
+            has_in_flight: false,
+        }
+    );
+    let recovered = match apply_poll_recover_parked_to_idle(&v_recover, &cursor_storage)
+        .await
+        .expect("recover CAS")
+    {
+        PollRecoverIdleOutcome::RecoveredToIdle { cursor } => *cursor,
+        other => panic!("expected RecoveredToIdle, got {other:?}"),
+    };
+    assert_eq!(recovered.state, "idle");
+    assert!(recovered.park_reason.is_none());
+    assert_eq!(recovered.last_pushed.as_deref(), Some(c1.as_str()));
+    assert!(recovered.in_flight_new_oid.is_none());
+    assert_eq!(recovered.generation, 8);
+
+    // AC-2: Stale generation verdict returns CasConflict without overwriting newer state.
+    let stale_res = apply_poll_recover_parked_to_idle(&v_recover, &cursor_storage)
+        .await
+        .expect("stale recovery CAS");
+    assert!(matches!(
+        stale_res,
+        PollRecoverIdleOutcome::CasConflict { .. }
+    ));
+
+    // AC-2: Repeat poll of now-idle binding returns NotApplicable and does not advance generation.
+    let v_repeat = poll_once_classify(&binding_no_intent, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("repeat poll");
+    assert!(!v_repeat.snapshot.is_parked);
+    assert_eq!(
+        apply_poll_recover_parked_to_idle(&v_repeat, &cursor_storage)
+            .await
+            .expect("repeat not applicable"),
+        PollRecoverIdleOutcome::NotApplicable
+    );
+    let final_cursor = cursor_storage
+        .get_cursor("bind-ox63-no-intent")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(final_cursor, recovered);
+
+    // AC-3: Zero receive-pack commands sent; function accepts no emitter (zero events emitted).
+    assert!(
+        received_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|s| s.is_empty())
+    );
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}

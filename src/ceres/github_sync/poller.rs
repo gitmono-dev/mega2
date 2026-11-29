@@ -1022,6 +1022,72 @@ pub fn emit_committed_poll_transition(
     Some(emitter.try_emit_github_sync(payload))
 }
 
+/// Outcome of `OX-63`'s automatic `parked -> idle` recovery CAS when poll
+/// observes remote `refs/heads/main` returned to `last_pushed` on a binding
+/// with NO `in_flight` intent (`OX-63` AC-1..AC-3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollRecoverIdleOutcome {
+    /// Snapshot was not `parked`, had an active `in_flight` intent (handled by
+    /// `OX-94`/`OX-116` instead), or advertised tip did not equal `last_pushed`.
+    NotApplicable,
+    /// Generation CAS committed `state = 'idle'`, `park_reason = NULL`,
+    /// `generation = generation + 1`. Emits zero `github_sync.state_changed`
+    /// events (`OX-63` AC-3, `OX-104`).
+    RecoveredToIdle {
+        cursor: Box<github_sync_cursor::Model>,
+    },
+    /// Stale generation or concurrent cursor mutation; cursor left untouched
+    /// (`OX-63` AC-2).
+    CasConflict { reason: String },
+}
+
+/// Recover a `parked` binding WITHOUT any `in_flight` intent back to `idle`
+/// when `OX-61`'s read-only verdict proves `advertised == last_pushed`
+/// (`OX-63` AC-1..AC-3).
+///
+/// Intentionally accepts NO [`StorageEventEmitter`] so `parked -> idle`
+/// recovery can never emit `github_sync.state_changed` (`OX-63` AC-3, `OX-104`).
+pub async fn apply_poll_recover_parked_to_idle(
+    verdict: &PollOnceVerdict,
+    cursor_storage: &GithubSyncCursorStorage,
+) -> Result<PollRecoverIdleOutcome, CursorStorageError> {
+    if !verdict.snapshot.is_parked || verdict.snapshot.in_flight.is_some() {
+        return Ok(PollRecoverIdleOutcome::NotApplicable);
+    }
+    let PollClassification::RemoteUnchanged {
+        has_in_flight: false,
+    } = &verdict.classification
+    else {
+        return Ok(PollRecoverIdleOutcome::NotApplicable);
+    };
+    let (Some(last_pushed), AdvertisedOid::Present(adv_tip)) =
+        (verdict.snapshot.last_pushed.as_deref(), &verdict.advertised)
+    else {
+        return Ok(PollRecoverIdleOutcome::NotApplicable);
+    };
+    if adv_tip != last_pushed {
+        return Ok(PollRecoverIdleOutcome::NotApplicable);
+    }
+
+    match cursor_storage
+        .poll_recover_parked_without_intent_cas(
+            &verdict.snapshot.binding_id,
+            &verdict.snapshot.remote,
+            verdict.snapshot.generation,
+            last_pushed,
+        )
+        .await
+    {
+        Ok(cursor) => Ok(PollRecoverIdleOutcome::RecoveredToIdle {
+            cursor: Box::new(cursor),
+        }),
+        Err(CursorStorageError::PreconditionMismatch { reason, .. }) => {
+            Ok(PollRecoverIdleOutcome::CasConflict { reason })
+        }
+        Err(err) => Err(err),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
