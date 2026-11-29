@@ -1360,62 +1360,59 @@ Track 1 of `plan-20260920` has landed Q8:
 
 ## 凭证
 
-Mirrors plan-20260916 「开工前凭证与密钥清单」. Three layers. **Do not mix.** Product path never uses a GitHub PAT,
-deploy key, or `gh auth token` (ADR-GS-03). This crate’s `gh release`
+Mirrors plan-20260916 「开工前凭证与密钥清单」并由 `plan-20260920` **ADR-OX-01**（`OX-96` 事实源兼容订正）限定覆盖历史 60916 测试禁令。Three layers. **Do not mix.** Product path never uses a GitHub PAT,
+deploy key, or `gh auth token` (ADR-GS-03 / ADR-OX-01). This crate’s `gh release`
 is publisher-layer only.
 
 ### 层 A — 测试（本仓；无 GitHub 账号）
 
 Postgres / Redis from `.env.test`, in-process vault, fixture SSH host
-keys. **No** GitHub token. All receive-pack tests are loopback
-(`DEFER-GS-08` → **现由 plan-20260920 OX-06 承接 live 验收**).
+keys. **No** GitHub token. All normal full-gate receive-pack tests remain loopback
+(`DEFER-GS-08` → **现由 plan-20260920 OX-24 / OX-06 承接隔离 live 验收**).
 
-### 层 A′ — live 验收（plan-20260920 OX-06；测试侧，可选）
+### 层 A′ — live 验收（plan-20260920 `ADR-OX-01` / `OX-24` / `OX-06`；隔离测试夹具）
 
-Real-GitHub **one-shot** acceptance using `MEGA_TEST_GITHUB_TOKEN`
-(PAT) + `MEGA_TEST_GITHUB_NAMESPACE` (e.g. `genedna`). It performs at
-least one real receive-pack push to `namespace/repo`, verifies GS-15
-`ok` (or records a readable `ng` diagnostic), and checks the remote
-`main` tip advanced. The PAT is **test-side only** — it may create/
-verify a temporary `namespace/mega2-gs-<runid>` repo and does **not**
-enter the product read/write path (ADR-GS-03). When either env var is
-unset, OX-06 is recorded `not-run / env-not-set` and does **not**
-fail-close the loopback cards (OX-01..OX-05).
+> **对 plan-20260916 历史测试禁令的限定覆盖（ADR-OX-01 / `OX-96`）：** 60916 曾禁止在测试侧使用任何 GitHub PAT 或 deploy key；`plan-20260920` ADR-OX-01 对该历史禁令作出**严格限定覆盖**——仅允许在显式 `MEGA_TEST_GITHUB_LIVE=1` opt-in 的独立隔离测试夹具内，使用测试侧 PAT（`MEGA_TEST_GITHUB_TOKEN`）与**一次性可写 deploy key** 完成受控私有空仓验收；产品读写路径仍绝对禁止 PAT、deploy key 或 REST 客户端（ADR-GS-03）。
+
+- **显式 opt-in 与零伪通过门（AC-1）：** 只有在显式设置 `MEGA_TEST_GITHUB_LIVE=1` 且提供有效 `MEGA_TEST_GITHUB_TOKEN` 与 `MEGA_TEST_GITHUB_NAMESPACE`（以及 namespace kind 预检通过）后才执行 live 夹具。以下任一情形**一律不算 live PASS**：
+  - 远端返回 `ng`（含分支保护或权限拒绝 `ng` 诊断）；
+  - 环境变量缺失导致的 `not-run / env-not-set`；
+  - 未显式设置 `MEGA_TEST_GITHUB_LIVE=1` opt-in；
+  - 用例被跳过或未执行；
+  - 测试后清理失败（含人工补偿未关闭）或 held-open 原 case 提前退出。
+- **同 run 双推正回执门（AC-2）：** 必须在同一 run 隔离私有空仓内先后完成**一次首推（空仓 → C1）**与**一次增量推送（C1 → C2）**，且**两次推送**均获得完整 GS-15 正回执（`unpack ok` + `ok refs/heads/main`）、SSH `exit-status=0` 以及远端 `refs/heads/main` OID 与预期提交精确对齐，方可关闭 live 验收（`OX-24` / `OX-06`）。
+- **测试夹具 vs 产品配置边界（AC-3 / AC-4）：** 一次性可写 deploy key 与测试侧 PAT（`MEGA_TEST_GITHUB_TOKEN`）**仅属于**本隔离测试夹具，绝不进入产品代码路径或生产配置；产品配置始终是**专用 GitHub 机器用户（machine user）SSH 身份**、有写权限的仓库绑定与官方钉住的 `ssh_host_key`（见下方「层 C」与「上线检查清单」）。
 
 ### 层 B — 本仓发版（仅 `Version increment=patch` 卡）
 
 Publisher `gh` on `gitmono-dev/mega2` plus Libra push to `origin`.
 Docs / spike / handoff cards do not need `gh`.
 
-### 层 C — 上线对接 GitHub（不在 plan-20260916 验收）
+### 层 C — 上线对接 GitHub（产品配置；遵循 ADR-GS-03 与 ADR-OX-01 产品边界）
 
-Machine-user SSH public key + pinned `ssh_host_key`. Implementation
-of the push worker is `plan-20260920`. Tests must not require layer C.
+Dedicated **GitHub 机器用户（machine user）** SSH public key + writable repository bindings + pinned `ssh_host_key`. Product path never uses PAT or deploy key. Implementation
+of the push worker is `plan-20260920`. Normal loopback tests must not require layer C.
 
 ## 上线检查清单
 
 Operator checklist before the first **real** GitHub push
-(`plan-20260920`). Not a 60916 test gate. Before this list, run the
-plan-20260920 **OX-06** live acceptance (层 A′) as an automated smoke:
-with `MEGA_TEST_GITHUB_TOKEN` + `MEGA_TEST_GITHUB_NAMESPACE` set, it
-performs a real receive-pack push and verifies the remote `main` tip
-advanced — catching branch-protection / credential problems early
-without a human.
+(`plan-20260920`, 引用 **ADR-OX-01** 测试/产品边界及对 60916 历史测试禁令的限定覆盖). Not a 60916 test gate. Before this list, run the
+plan-20260920 **OX-24 / OX-06** isolated live acceptance (层 A′) with explicit `MEGA_TEST_GITHUB_LIVE=1`, `MEGA_TEST_GITHUB_TOKEN`, and `MEGA_TEST_GITHUB_NAMESPACE`: both the initial empty-repo push and the subsequent incremental push must receive GS-15 `unpack ok` + `ok refs/heads/main`, `exit-status=0`, and exact remote OID alignment (`ng`, `env-not-set`, missing opt-in, skipped runs, cleanup failures, or premature held-open exit are **never** PASS).
 
-1. Use a **dedicated GitHub machine account**, not a human account.
+1. Use a **dedicated GitHub 机器用户（machine user）**, not a human account.
    A human token/key would couple personal access to every binding
    and break ADR-GS-03’s single-credential model.
 2. Paste the startup `ssh-ed25519 … mega2-github-sync` line onto that
-   machine user (Settings → SSH keys). **Not** a deploy key.
+   machine user (Settings → SSH keys). **Not** a deploy key (one-shot writable deploy keys belong solely to ADR-OX-01 isolated test fixtures, never production).
 3. Pin `ssh_host_key` from GitHub’s published host-key document.
    Accept-any is forbidden.
-4. Confirm the machine user can push each `binding.remote`.
+4. Confirm the 机器用户（machine user）has write permission on each configured `binding.remote`.
 5. **Manually confirm `main` branch protection will not block a
    direct push.** There is **no** automatic preflight: the bootstrap
    SSH key cannot call GitHub REST (ADR-GS-03). First-push `ng` is
-   the diagnostic.
-6. Do **not** introduce a PAT / `gh` / REST client on the product
-   path.
+   a failure diagnostic, never a live PASS.
+6. Do **not** introduce a PAT / `gh` / REST client or deploy key on the product
+   path (ADR-OX-01 product boundary).
 
 ## AI Operator 交接协议（`DEFER-GS-01` / `ADR-OX-05`）
 
