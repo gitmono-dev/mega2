@@ -9957,3 +9957,446 @@ async fn poll_third_oid_without_intent_parks() {
     drop_worker_db(&db_name).await;
     mega2_core::github_sync::clear_held();
 }
+
+/// `OX-93` VER-1 (AC-1..AC-4):
+/// - Committed `OX-100` self-complete emits exactly one `self_completed` event
+///   with `OX-60` generation-based `event_id`.
+/// - Committed `OX-92` park emits exactly one `parked` event with `OX-60`
+///   generation-based `event_id`.
+/// - `NotApplicable` and `CasConflict` outcomes cannot construct
+///   `CommittedPollTransition` (zero events).
+/// - `OX-89` `disabled`/`filter`/`capacity` drops are observational only and
+///   never alter committed cursor rows.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_event_commit_noop_and_drop() {
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            AdmissionDisposition, CommittedPollTransition, DivergedWithIntent,
+            GithubSyncCursorStorage, GithubSyncStateTransition, PollParkOutcome,
+            PollSelfCompleteOutcome, PrepareIntentRequest, SshPollAdvertiser, StorageEventEmitter,
+            SyncIntentKey, apply_poll_park_diverged_with_intent, apply_poll_self_complete,
+            b3_it::StorageConnector, emit_committed_poll_transition, github_sync_event_id,
+            poll_once_classify,
+        },
+    };
+    use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+    use tokio_util::sync::CancellationToken;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let c1 = "1".repeat(40);
+    let c2 = "2".repeat(40);
+    let c3 = "3".repeat(40);
+    let current_tip = Arc::new(Mutex::new(c2.clone()));
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox93.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::new(Mutex::new(Vec::new())),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let binding_sc = GithubSyncBinding {
+        id: "bind-ox93-sc".to_owned(),
+        path: "/org/ox93-sc".to_owned(),
+        remote: "acme/ox93".to_owned(),
+    };
+    let binding_pk = GithubSyncBinding {
+        id: "bind-ox93-pk".to_owned(),
+        path: "/org/ox93-pk".to_owned(),
+        remote: "acme/ox93".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding_sc.clone(), binding_pk.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    // Seed two cursors with active in-flight intents.
+    {
+        let mono = storage.mono_storage();
+        let conn = mono.base.get_connection();
+        conn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO github_sync_cursor \
+                 (binding_id, path, remote, last_pushed, generation, state) \
+             VALUES ('bind-ox93-sc', '/org/ox93-sc', 'acme/ox93', $1, 2, 'idle'), \
+                    ('bind-ox93-pk', '/org/ox93-pk', 'acme/ox93', $1, 4, 'idle')",
+            [c1.clone().into()],
+        ))
+        .await
+        .expect("seed cursors");
+    }
+    cursor_storage
+        .prepare_in_flight_intent(&PrepareIntentRequest {
+            key: SyncIntentKey {
+                binding_id: "bind-ox93-sc".to_owned(),
+                remote: "acme/ox93".to_owned(),
+                local_oid: c2.clone(),
+                remote_old: c1.clone(),
+            },
+            path: "/org/ox93-sc".to_owned(),
+            config_identity: Some("cfg-ox93".to_owned()),
+            outbox_row_id: Some(9301),
+        })
+        .await
+        .expect("prepare sc intent");
+    cursor_storage
+        .prepare_in_flight_intent(&PrepareIntentRequest {
+            key: SyncIntentKey {
+                binding_id: "bind-ox93-pk".to_owned(),
+                remote: "acme/ox93".to_owned(),
+                local_oid: c2.clone(),
+                remote_old: c1.clone(),
+            },
+            path: "/org/ox93-pk".to_owned(),
+            config_identity: Some("cfg-ox93".to_owned()),
+            outbox_row_id: Some(9302),
+        })
+        .await
+        .expect("prepare pk intent");
+
+    let delivered = Arc::new(Mutex::new(Vec::<(String, bytes::Bytes)>::new()));
+    let transport = Arc::new(SyncEventCaptureTransport {
+        delivered: Arc::clone(&delivered),
+    });
+    let emitter = build_sync_event_emitter_for_it(
+        &storage.config(),
+        "inst-ox93",
+        8,
+        &["/org/ox93-sc", "/org/ox93-pk"],
+        transport,
+    );
+    let advertiser = SshPollAdvertiser::new(sync_cfg);
+    let cancel = CancellationToken::new();
+
+    // 1. Committed self-complete -> emits exactly one `self_completed` event.
+    let v_sc = poll_once_classify(&binding_sc, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("poll sc");
+    let sc_outcome = apply_poll_self_complete(&v_sc, &cursor_storage)
+        .await
+        .expect("apply sc");
+    let sc_committed =
+        CommittedPollTransition::from_self_complete(&sc_outcome).expect("committed sc transition");
+    assert_eq!(
+        sc_committed.transition(),
+        GithubSyncStateTransition::SelfCompleted
+    );
+    let disp_sc = emit_committed_poll_transition(&emitter, &sc_committed);
+    assert_eq!(
+        disp_sc,
+        Some(AdmissionDisposition::Accepted {
+            accepted_targets: 1,
+            dropped_targets: 0,
+        })
+    );
+
+    // AC-2: Stale CAS conflict & NotApplicable cannot construct CommittedPollTransition.
+    let sc_conflict = apply_poll_self_complete(&v_sc, &cursor_storage)
+        .await
+        .expect("stale sc conflict");
+    assert!(matches!(
+        sc_conflict,
+        PollSelfCompleteOutcome::CasConflict { .. }
+    ));
+    assert!(CommittedPollTransition::from_self_complete(&sc_conflict).is_none());
+    assert!(
+        CommittedPollTransition::from_self_complete(&PollSelfCompleteOutcome::NotApplicable)
+            .is_none()
+    );
+
+    // 2. Committed park -> emits exactly one `parked` event.
+    *current_tip.lock().unwrap() = c3.clone();
+    let v_pk = poll_once_classify(&binding_pk, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("poll pk");
+    let diverged = DivergedWithIntent::from_verdict(&v_pk).expect("diverged");
+    let pk_outcome = apply_poll_park_diverged_with_intent(&diverged, &cursor_storage)
+        .await
+        .expect("apply pk");
+    let pk_committed =
+        CommittedPollTransition::from_park(&pk_outcome).expect("committed pk transition");
+    assert_eq!(pk_committed.transition(), GithubSyncStateTransition::Parked);
+    let disp_pk = emit_committed_poll_transition(&emitter, &pk_committed);
+    assert_eq!(
+        disp_pk,
+        Some(AdmissionDisposition::Accepted {
+            accepted_targets: 1,
+            dropped_targets: 0,
+        })
+    );
+
+    // AC-2: CasConflict park outcome cannot construct CommittedPollTransition.
+    let pk_conflict = apply_poll_park_diverged_with_intent(&diverged, &cursor_storage)
+        .await
+        .expect("stale pk conflict");
+    assert!(matches!(pk_conflict, PollParkOutcome::CasConflict { .. }));
+    assert!(CommittedPollTransition::from_park(&pk_conflict).is_none());
+
+    emitter.shutdown().await;
+    let msgs = delivered.lock().unwrap().clone();
+    assert_eq!(msgs.len(), 2, "expected exactly 2 committed poll events");
+    let ev_sc: serde_json::Value = serde_json::from_slice(&msgs[0].1).unwrap();
+    let ev_pk: serde_json::Value = serde_json::from_slice(&msgs[1].1).unwrap();
+    assert_eq!(ev_sc["event_type"], "github_sync.state_changed");
+    assert_eq!(ev_sc["data"]["transition"], "self_completed");
+    assert_eq!(
+        ev_sc["event_id"],
+        github_sync_event_id(
+            "inst-ox93",
+            "bind-ox93-sc",
+            sc_committed.generation(),
+            GithubSyncStateTransition::SelfCompleted
+        )
+        .to_string()
+    );
+    assert_eq!(ev_pk["event_type"], "github_sync.state_changed");
+    assert_eq!(ev_pk["data"]["transition"], "parked");
+    assert_eq!(ev_pk["data"]["reason"], "remote_diverged");
+    assert_eq!(ev_pk["data"]["observed_remote_oid"], c3);
+    assert_eq!(
+        ev_pk["event_id"],
+        github_sync_event_id(
+            "inst-ox93",
+            "bind-ox93-pk",
+            pk_committed.generation(),
+            GithubSyncStateTransition::Parked
+        )
+        .to_string()
+    );
+
+    // AC-4: disabled / filter / capacity drops never alter committed cursor rows.
+    let sc_before = cursor_storage
+        .get_cursor("bind-ox93-sc")
+        .await
+        .unwrap()
+        .unwrap();
+    let pk_before = cursor_storage
+        .get_cursor("bind-ox93-pk")
+        .await
+        .unwrap()
+        .unwrap();
+
+    let disabled_emitter = StorageEventEmitter::from_config_disabled(&storage.config());
+    assert_eq!(
+        emit_committed_poll_transition(&disabled_emitter, &sc_committed),
+        Some(AdmissionDisposition::DroppedDisabled)
+    );
+    let filtered_emitter = build_sync_event_emitter_for_it(
+        &storage.config(),
+        "inst-ox93",
+        4,
+        &["/org/other-path"],
+        Arc::new(SyncEventCaptureTransport {
+            delivered: Arc::new(Mutex::new(Vec::new())),
+        }),
+    );
+    assert_eq!(
+        emit_committed_poll_transition(&filtered_emitter, &pk_committed),
+        Some(AdmissionDisposition::DroppedFilter)
+    );
+    let (release_tx, _) = tokio::sync::watch::channel(false);
+    let blocking = Arc::new(SyncEventBlockingTransport {
+        posted: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        release: release_tx.clone(),
+    });
+    let cap_emitter = build_sync_event_emitter_for_it(
+        &storage.config(),
+        "inst-ox93",
+        1,
+        &["/org/ox93-sc", "/org/ox93-pk"],
+        blocking,
+    );
+    assert_eq!(
+        emit_committed_poll_transition(&cap_emitter, &sc_committed),
+        Some(AdmissionDisposition::Accepted {
+            accepted_targets: 1,
+            dropped_targets: 0,
+        })
+    );
+    assert_eq!(
+        emit_committed_poll_transition(&cap_emitter, &pk_committed),
+        Some(AdmissionDisposition::DroppedCapacity)
+    );
+    let _ = release_tx.send(true);
+    cap_emitter.shutdown().await;
+
+    assert_eq!(
+        cursor_storage
+            .get_cursor("bind-ox93-sc")
+            .await
+            .unwrap()
+            .unwrap(),
+        sc_before
+    );
+    assert_eq!(
+        cursor_storage
+            .get_cursor("bind-ox93-pk")
+            .await
+            .unwrap()
+            .unwrap(),
+        pk_before
+    );
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}
+
+/// `OX-93` VER-2 (AC-3, AC-5):
+/// - `OX-127` poll-only third-OID park with NO `in_flight` and NO `outbox_row_id`
+///   constructs `CommittedPollTransition` and emits a `parked` event whose
+///   `event_id` is deterministically derived from committed `generation` via
+///   `OX-60` `github_sync_event_id`, with `outbox_row_id` omitted/null.
+/// - Re-emitting the same committed transition produces the exact same `event_id`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_no_intent_park_stable_event_id() {
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            AdmissionDisposition, CommittedPollTransition, DivergedWithoutIntent,
+            GithubSyncCursorStorage, GithubSyncStateTransition, SshPollAdvertiser,
+            apply_poll_park_diverged_without_intent, emit_committed_poll_transition,
+            github_sync_event_id, poll_once_classify,
+        },
+    };
+    use tokio_util::sync::CancellationToken;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let c3 = "3".repeat(40);
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox93-no-intent.git'".to_owned(),
+        current_tip: Arc::new(Mutex::new(c3.clone())),
+        received_sessions: Arc::new(Mutex::new(Vec::new())),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let binding = GithubSyncBinding {
+        id: "bind-ox93-empty".to_owned(),
+        path: "/org/ox93-empty".to_owned(),
+        remote: "acme/ox93-no-intent".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    let advertiser = SshPollAdvertiser::new(sync_cfg);
+    let cancel = CancellationToken::new();
+    let verdict = poll_once_classify(&binding, &cursor_storage, &advertiser, &cancel)
+        .await
+        .expect("poll empty");
+    let diverged = DivergedWithoutIntent::from_verdict(&verdict).expect("diverged without intent");
+    let outcome = apply_poll_park_diverged_without_intent(&diverged, &cursor_storage)
+        .await
+        .expect("park without intent");
+    let committed = CommittedPollTransition::from_park(&outcome).expect("committed park");
+    assert_eq!(committed.outbox_row_id(), None);
+    assert_eq!(committed.generation(), 1);
+
+    let delivered = Arc::new(Mutex::new(Vec::<(String, bytes::Bytes)>::new()));
+    let emitter = build_sync_event_emitter_for_it(
+        &storage.config(),
+        "inst-ox93-empty",
+        4,
+        &["/org/ox93-empty"],
+        Arc::new(SyncEventCaptureTransport {
+            delivered: Arc::clone(&delivered),
+        }),
+    );
+
+    assert_eq!(
+        emit_committed_poll_transition(&emitter, &committed),
+        Some(AdmissionDisposition::Accepted {
+            accepted_targets: 1,
+            dropped_targets: 0,
+        })
+    );
+    assert_eq!(
+        emit_committed_poll_transition(&emitter, &committed),
+        Some(AdmissionDisposition::Accepted {
+            accepted_targets: 1,
+            dropped_targets: 0,
+        })
+    );
+    emitter.shutdown().await;
+
+    let msgs = delivered.lock().unwrap().clone();
+    assert_eq!(msgs.len(), 2);
+    let ev1: serde_json::Value = serde_json::from_slice(&msgs[0].1).unwrap();
+    let ev2: serde_json::Value = serde_json::from_slice(&msgs[1].1).unwrap();
+    let expected_id = github_sync_event_id(
+        "inst-ox93-empty",
+        "bind-ox93-empty",
+        1,
+        GithubSyncStateTransition::Parked,
+    )
+    .to_string();
+    assert_eq!(ev1["event_id"], expected_id);
+    assert_eq!(ev2["event_id"], expected_id);
+    assert_eq!(ev1["data"]["transition"], "parked");
+    assert_eq!(ev1["data"]["reason"], "remote_diverged");
+    assert_eq!(ev1["data"]["observed_remote_oid"], c3);
+    assert!(ev1["data"].get("outbox_row_id").is_none() || ev1["data"]["outbox_row_id"].is_null());
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}

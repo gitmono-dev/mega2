@@ -12,7 +12,20 @@ use crate::{
         ssh::{self, SshStage},
     },
     config::{GithubSyncBinding, GithubSyncConfig},
-    jupiter::storage::github_sync_cursor::{CursorStorageError, GithubSyncCursorStorage},
+    jupiter::{
+        service::{
+            storage_event::{EventType, GithubSyncStateTransition},
+            storage_event_emitter::{
+                AdmissionDisposition, StorageEventEmitter, SyncTransitionSnapshot,
+                build_github_sync_parked_payload, build_github_sync_self_completed_payload,
+                log_github_sync_event_diagnostic, project_github_sync_event_diagnostic,
+                project_safe_sync_event_fields,
+            },
+        },
+        storage::github_sync_cursor::{
+            CursorStorageError, GithubSyncCursorStorage, is_all_zero_oid,
+        },
+    },
 };
 
 /// Read-only projection of an active persisted `in_flight` intent carried by
@@ -827,6 +840,186 @@ pub async fn apply_poll_park_diverged_without_intent(
         }
         Err(err) => Err(err),
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CommittedPollTransitionKind {
+    SelfCompleted {
+        cursor: Box<github_sync_cursor::Model>,
+        previous_last_pushed: Option<String>,
+        outbox_row_id: Option<i64>,
+    },
+    Parked {
+        cursor: Box<github_sync_cursor::Model>,
+        observed_remote_oid: String,
+        outbox_row_id: Option<i64>,
+    },
+}
+
+/// Sealed proof of a committed poll cursor CAS (`OX-100` self-complete or
+/// `OX-92`/`OX-127` third-OID park) eligible for best-effort
+/// `github_sync.state_changed` admission (`OX-93` AC-1, AC-2, AC-5).
+///
+/// Cannot be constructed from `NotApplicable`, `CasConflict`, or error results.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedPollTransition {
+    kind: CommittedPollTransitionKind,
+}
+
+impl CommittedPollTransition {
+    /// Construct a `SelfCompleted` transition strictly from a committed `OX-100`
+    /// [`PollSelfCompleteOutcome::Completed`]; returns `None` for `NotApplicable`
+    /// and `CasConflict` (`OX-93` AC-1, AC-2).
+    pub fn from_self_complete(outcome: &PollSelfCompleteOutcome) -> Option<Self> {
+        match outcome {
+            PollSelfCompleteOutcome::Completed {
+                cursor,
+                previous_last_pushed,
+                outbox_row_id,
+            } => Some(Self {
+                kind: CommittedPollTransitionKind::SelfCompleted {
+                    cursor: cursor.clone(),
+                    previous_last_pushed: previous_last_pushed.clone(),
+                    outbox_row_id: *outbox_row_id,
+                },
+            }),
+            PollSelfCompleteOutcome::NotApplicable
+            | PollSelfCompleteOutcome::CasConflict { .. } => None,
+        }
+    }
+
+    /// Construct a `Parked` transition strictly from a committed `OX-92` or
+    /// `OX-127` [`PollParkOutcome::Parked`]; returns `None` for `CasConflict`
+    /// (`OX-93` AC-1, AC-2, AC-5).
+    pub fn from_park(outcome: &PollParkOutcome) -> Option<Self> {
+        match outcome {
+            PollParkOutcome::Parked {
+                cursor,
+                observed_remote_oid,
+                outbox_row_id,
+            } => Some(Self {
+                kind: CommittedPollTransitionKind::Parked {
+                    cursor: cursor.clone(),
+                    observed_remote_oid: observed_remote_oid.clone(),
+                    outbox_row_id: *outbox_row_id,
+                },
+            }),
+            PollParkOutcome::CasConflict { .. } => None,
+        }
+    }
+
+    pub fn transition(&self) -> GithubSyncStateTransition {
+        match &self.kind {
+            CommittedPollTransitionKind::SelfCompleted { .. } => {
+                GithubSyncStateTransition::SelfCompleted
+            }
+            CommittedPollTransitionKind::Parked { .. } => GithubSyncStateTransition::Parked,
+        }
+    }
+
+    pub fn binding_id(&self) -> &str {
+        match &self.kind {
+            CommittedPollTransitionKind::SelfCompleted { cursor, .. }
+            | CommittedPollTransitionKind::Parked { cursor, .. } => &cursor.binding_id,
+        }
+    }
+
+    pub fn generation(&self) -> i64 {
+        match &self.kind {
+            CommittedPollTransitionKind::SelfCompleted { cursor, .. }
+            | CommittedPollTransitionKind::Parked { cursor, .. } => cursor.generation,
+        }
+    }
+
+    pub fn outbox_row_id(&self) -> Option<i64> {
+        match &self.kind {
+            CommittedPollTransitionKind::SelfCompleted { outbox_row_id, .. }
+            | CommittedPollTransitionKind::Parked { outbox_row_id, .. } => *outbox_row_id,
+        }
+    }
+}
+
+fn non_zero_oid_opt(raw: Option<&str>) -> Option<&str> {
+    raw.filter(|s| !s.is_empty() && !is_all_zero_oid(s))
+}
+
+/// Best-effort post-commit `github_sync.state_changed` admission for a committed
+/// poll transition (`OX-93` AC-1..AC-5).
+///
+/// Accepts ONLY a sealed [`CommittedPollTransition`] and [`StorageEventEmitter`],
+/// derives `event_id` exclusively via `OX-60`/`OX-88` (using committed
+/// `generation`, working identically when `outbox_row_id` is `None` for `OX-127`),
+/// logs redacted diagnostics via `OX-140`, and admits through `OX-89`'s
+/// `try_emit_github_sync`. Holds zero cursor or Git write handles.
+pub fn emit_committed_poll_transition(
+    emitter: &StorageEventEmitter,
+    transition: &CommittedPollTransition,
+) -> Option<AdmissionDisposition> {
+    let installation_id = emitter.installation_id().unwrap_or("");
+    let payload = match &transition.kind {
+        CommittedPollTransitionKind::SelfCompleted {
+            cursor,
+            previous_last_pushed,
+            outbox_row_id,
+        } => {
+            let occurred_at = cursor.updated_at.timestamp().max(0) as u64;
+            let new_oid = non_zero_oid_opt(cursor.last_pushed.as_deref());
+            let snapshot = SyncTransitionSnapshot {
+                binding_id: &cursor.binding_id,
+                path: Some(&cursor.path),
+                outbox_row_id: *outbox_row_id,
+                reason: None,
+                old_oid: non_zero_oid_opt(previous_last_pushed.as_deref()),
+                new_oid,
+                observed_remote_oid: new_oid,
+            };
+            let fields = match project_safe_sync_event_fields(&snapshot) {
+                Ok(fields) => fields,
+                Err(_) => {
+                    emitter.record_invalid_event(EventType::GithubSyncStateChanged);
+                    return None;
+                }
+            };
+            build_github_sync_self_completed_payload(
+                installation_id,
+                cursor.generation,
+                occurred_at,
+                &fields,
+            )
+        }
+        CommittedPollTransitionKind::Parked {
+            cursor,
+            observed_remote_oid,
+            outbox_row_id,
+        } => {
+            let occurred_at = cursor.updated_at.timestamp().max(0) as u64;
+            let snapshot = SyncTransitionSnapshot {
+                binding_id: &cursor.binding_id,
+                path: Some(&cursor.path),
+                outbox_row_id: *outbox_row_id,
+                reason: Some("remote_diverged"),
+                old_oid: non_zero_oid_opt(cursor.last_pushed.as_deref()),
+                new_oid: non_zero_oid_opt(cursor.in_flight_new_oid.as_deref()),
+                observed_remote_oid: non_zero_oid_opt(Some(observed_remote_oid.as_str())),
+            };
+            let fields = match project_safe_sync_event_fields(&snapshot) {
+                Ok(fields) => fields,
+                Err(_) => {
+                    emitter.record_invalid_event(EventType::GithubSyncStateChanged);
+                    return None;
+                }
+            };
+            build_github_sync_parked_payload(
+                installation_id,
+                cursor.generation,
+                occurred_at,
+                &fields,
+            )
+        }
+    };
+    let diag = project_github_sync_event_diagnostic(&payload);
+    log_github_sync_event_diagnostic(emitter.installation_id(), &diag);
+    Some(emitter.try_emit_github_sync(payload))
 }
 
 #[cfg(test)]
