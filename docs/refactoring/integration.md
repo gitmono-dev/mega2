@@ -562,3 +562,7 @@ N>1 squash 对齐两例并增加 I3；其他缺省配置下的 trunk 用例仍�
 ### Fake Q7 operator park -> align -> reset sequence (`OX-117`)
 
 `tests/integration_github_sync.rs::ai_operator_park_align_reset_contract` reuses `FakeQ7OperatorClient` against live `start_http` + real background `GithubSyncWorker` + fake SSH: the worker parks on a third remote OID (`remote_diverged`), the fake client reads `parked` over Q7 `/status`, stale-tip resets return `409` both before and after out-of-band remote alignment, a fresh aligned `cursor-reset` returns `200` with zero receive-pack commands, and subsequent `/status` reads `idle` with updated `cursor.last_pushed` and `generation`. Real external AI operator integration remains deferred under `DEFER-OX-03`.
+
+### Q4 periodic poll pure classification (`OX-126` / `OX-54`)
+
+`ceres::github_sync::poller` defines the pure, I/O-free `PollClassifier::classify(&PollSnapshot, &AdvertisedOid) -> PollClassification` interface (`OX-126`, `classifier_type_is_pure`) and existing-cursor three-tip classifier `ExistingCursorPollClassifier` (`OX-54`, `classify_existing_three_tips`), preserving `has_in_flight` on `RemoteUnchanged` so active intents are never conflated with `idle`, returning `SelfComplete` only when `advertised == in_flight.new_oid`, and returning `RemoteDiverged` on any third OID without inferring GitHub-side merges.

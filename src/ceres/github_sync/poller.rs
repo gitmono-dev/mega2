@@ -1,6 +1,8 @@
 //! Q4 periodic poller pure classification interface and orchestration
 //! (`plan-20260920` Track 7: `OX-126` .. `OX-59`).
 
+use crate::ceres::github_sync::send_pack::ZERO_OID;
+
 /// Read-only projection of an active persisted `in_flight` intent carried by
 /// [`PollSnapshot`] (`OX-126` AC-1).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,6 +63,71 @@ pub enum PollClassification {
 /// `OX-122`.
 pub trait PollClassifier {
     fn classify(snapshot: &PollSnapshot, advertised: &AdvertisedOid) -> PollClassification;
+}
+
+/// Pure Q4 three-tip classifier for bindings with an existing `last_pushed`
+/// cursor (`OX-54` AC-1..AC-2).
+///
+/// - `advertised == in_flight.new_oid` (distinct from `last_pushed`) -> `SelfComplete`
+/// - `advertised == last_pushed` -> `RemoteUnchanged { has_in_flight }` (an
+///   active intent is never conflated with `idle`)
+/// - Any third OID (or vanished remote branch) -> `RemoteDiverged`, never
+///   inferring GitHub-side merge completion.
+///
+/// Empty-cursor (`last_pushed == None`) classification is deferred to `OX-91`
+/// and `OX-122`.
+pub struct ExistingCursorPollClassifier;
+
+impl PollClassifier for ExistingCursorPollClassifier {
+    fn classify(snapshot: &PollSnapshot, advertised: &AdvertisedOid) -> PollClassification {
+        classify_existing_cursor(snapshot, advertised)
+    }
+}
+
+/// Pure three-tip classification for a binding that already has a persisted
+/// `last_pushed` OID (`OX-54` AC-1..AC-2).
+pub fn classify_existing_cursor(
+    snapshot: &PollSnapshot,
+    advertised: &AdvertisedOid,
+) -> PollClassification {
+    let has_in_flight = snapshot.in_flight.is_some();
+    let Some(last_pushed) = snapshot.last_pushed.as_deref() else {
+        // Empty cursor without last_pushed is handled by OX-91 / OX-122;
+        // remain conservative here.
+        return match advertised {
+            AdvertisedOid::Present(tip) => PollClassification::RemoteDiverged {
+                observed_remote_oid: tip.clone(),
+                has_in_flight,
+            },
+            AdvertisedOid::AbsentOrZero => PollClassification::RemoteUnchanged { has_in_flight },
+        };
+    };
+
+    match advertised {
+        AdvertisedOid::Present(tip) => {
+            if let Some(intent) = snapshot.in_flight.as_ref()
+                && !intent.new_oid.is_empty()
+                && tip == &intent.new_oid
+                && tip != last_pushed
+            {
+                return PollClassification::SelfComplete {
+                    matched_new_oid: tip.clone(),
+                };
+            }
+            if tip == last_pushed {
+                PollClassification::RemoteUnchanged { has_in_flight }
+            } else {
+                PollClassification::RemoteDiverged {
+                    observed_remote_oid: tip.clone(),
+                    has_in_flight,
+                }
+            }
+        }
+        AdvertisedOid::AbsentOrZero => PollClassification::RemoteDiverged {
+            observed_remote_oid: ZERO_OID.to_owned(),
+            has_in_flight,
+        },
+    }
 }
 
 #[cfg(test)]
@@ -154,6 +221,105 @@ mod tests {
                 "self_complete",
                 "remote_diverged",
             ]
+        );
+    }
+
+    /// `OX-54` VER-1 (AC-1..AC-2):
+    /// - `advertised == last_pushed` returns `RemoteUnchanged` with accurate
+    ///   `has_in_flight` flag (`false` without intent, `true` with intent —
+    ///   never conflating an active intent with `idle`).
+    /// - `advertised == in_flight.new_oid` returns `SelfComplete`.
+    /// - Third remote OID (including a GitHub-side merge commit) or absent
+    ///   remote branch returns `RemoteDiverged`.
+    #[test]
+    fn classify_existing_three_tips() {
+        use super::{ExistingCursorPollClassifier, ZERO_OID, classify_existing_cursor};
+
+        let last = "1".repeat(40);
+        let new_oid = "2".repeat(40);
+        let third_oid = "3".repeat(40);
+
+        let snap_no_intent = PollSnapshot {
+            binding_id: "core".to_owned(),
+            path: "/project/core".to_owned(),
+            remote: "acme/core".to_owned(),
+            generation: 5,
+            is_parked: false,
+            last_pushed: Some(last.clone()),
+            in_flight: None,
+        };
+        let snap_with_intent = PollSnapshot {
+            in_flight: Some(PollInFlightSnapshot {
+                new_oid: new_oid.clone(),
+                remote_old: last.clone(),
+                outbox_row_id: Some(11),
+            }),
+            ..snap_no_intent.clone()
+        };
+
+        // AC-1: advertised == last_pushed without intent -> RemoteUnchanged { has_in_flight: false }.
+        assert_eq!(
+            ExistingCursorPollClassifier::classify(
+                &snap_no_intent,
+                &AdvertisedOid::Present(last.clone()),
+            ),
+            PollClassification::RemoteUnchanged {
+                has_in_flight: false,
+            }
+        );
+
+        // AC-1: advertised == last_pushed WITH intent -> RemoteUnchanged { has_in_flight: true } (not idle!).
+        let with_intent_unchanged = ExistingCursorPollClassifier::classify(
+            &snap_with_intent,
+            &AdvertisedOid::Present(last.clone()),
+        );
+        assert_eq!(
+            with_intent_unchanged,
+            PollClassification::RemoteUnchanged {
+                has_in_flight: true,
+            }
+        );
+        assert_ne!(
+            with_intent_unchanged,
+            PollClassification::RemoteUnchanged {
+                has_in_flight: false,
+            }
+        );
+
+        // AC-2: advertised == in_flight.new_oid -> SelfComplete.
+        assert_eq!(
+            classify_existing_cursor(&snap_with_intent, &AdvertisedOid::Present(new_oid.clone())),
+            PollClassification::SelfComplete {
+                matched_new_oid: new_oid,
+            }
+        );
+
+        // AC-2: third OID (both with and without intent) -> RemoteDiverged (never infers GitHub merge).
+        assert_eq!(
+            classify_existing_cursor(&snap_no_intent, &AdvertisedOid::Present(third_oid.clone())),
+            PollClassification::RemoteDiverged {
+                observed_remote_oid: third_oid.clone(),
+                has_in_flight: false,
+            }
+        );
+        assert_eq!(
+            classify_existing_cursor(
+                &snap_with_intent,
+                &AdvertisedOid::Present(third_oid.clone()),
+            ),
+            PollClassification::RemoteDiverged {
+                observed_remote_oid: third_oid,
+                has_in_flight: true,
+            }
+        );
+
+        // AC-2: vanished remote main when last_pushed is Some -> RemoteDiverged.
+        assert_eq!(
+            classify_existing_cursor(&snap_no_intent, &AdvertisedOid::AbsentOrZero),
+            PollClassification::RemoteDiverged {
+                observed_remote_oid: ZERO_OID.to_owned(),
+                has_in_flight: false,
+            }
         );
     }
 }
