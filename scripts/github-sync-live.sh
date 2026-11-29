@@ -5762,6 +5762,68 @@ print(json.dumps({
 '
 }
 
+# OX-386 AC-1..AC-4: Strict UTC RFC 3339 `created_at` time-range validator for
+# operator preflight. Enforces UTC RFC 3339 parsing on manifest, trusted
+# expected, API-derived artifact, and injected `now_utc` (AC-1), and enforces
+# `manifest.created_at <= expected.created_at <= artifact.created_at <= now_utc`
+# (AC-2, AC-3, AC-4). Pure offline; zero network I/O.
+validate_operator_preflight_created_at_from_stdin() {
+    python3 -c '
+import datetime, json, re, sys
+
+RFC3339_UTC_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|\+00:00)$")
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=operator_preflight_created_at guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+def parse_utc(val, label):
+    if not isinstance(val, str) or not RFC3339_UTC_RE.match(val):
+        fail(f"invalid_utc_timestamp_{label}")
+    try:
+        dt = datetime.datetime.fromisoformat(val.replace("Z", "+00:00"))
+    except ValueError:
+        fail(f"invalid_utc_timestamp_{label}")
+    if dt.tzinfo is None or dt.utcoffset() != datetime.timedelta(0):
+        fail(f"invalid_utc_timestamp_{label}")
+    return dt
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+m_ts = parse_utc(env.get("manifest_created_at"), "manifest")
+e_ts = parse_utc(env.get("expected_created_at"), "expected")
+a_ts = parse_utc(env.get("artifact_created_at"), "artifact")
+now_ts = parse_utc(env.get("now_utc"), "now")
+
+# AC-2: expected.created_at >= manifest.created_at
+if e_ts < m_ts:
+    fail("expected_earlier_than_manifest")
+
+# AC-3: artifact.created_at >= expected.created_at
+if a_ts < e_ts:
+    fail("artifact_earlier_than_expected")
+
+# AC-4: artifact.created_at <= now_utc
+if a_ts > now_ts:
+    fail("artifact_later_than_now")
+
+print(json.dumps({
+    "kind": "ValidatedOperatorPreflightCreatedAt",
+    "manifest_created_at": env["manifest_created_at"],
+    "expected_created_at": env["expected_created_at"],
+    "artifact_created_at": env["artifact_created_at"],
+    "now_utc": env["now_utc"],
+}, sort_keys=True))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live | --cleanup-only --run-uuid <uuid>]
@@ -5776,7 +5838,7 @@ main() {
     local arg_evidence_path=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--worker-two-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--admit-repo-post-delete-read-permit|--verify-repo-absence|--evaluate-same-case-terminal-gate|--held-open-deadline-gate|--two-push-saga-mock|--persist-operator-preflight-wait-marker|--evaluate-operator-preflight-wait-deadline|--validate-operator-preflight-schema-v1|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
+            --worker-first-push|--worker-incremental-push|--worker-two-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--admit-repo-post-delete-read-permit|--verify-repo-absence|--evaluate-same-case-terminal-gate|--held-open-deadline-gate|--two-push-saga-mock|--persist-operator-preflight-wait-marker|--evaluate-operator-preflight-wait-deadline|--validate-operator-preflight-schema-v1|--validate-operator-preflight-created-at|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
                 mode="$1"
                 shift
                 ;;
@@ -5987,6 +6049,10 @@ main() {
     fi
     if [[ "$mode" == "--validate-operator-preflight-schema-v1" ]]; then
         validate_operator_preflight_schema_v1_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--validate-operator-preflight-created-at" ]]; then
+        validate_operator_preflight_created_at_from_stdin
         exit 0
     fi
 

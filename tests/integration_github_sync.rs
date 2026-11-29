@@ -21863,3 +21863,129 @@ async fn live_operator_preflight_schema_v1_rejects_invalid_fields() {
         );
     }
 }
+
+/// `OX-386` VER-1 (AC-1..AC-4):
+/// - Accepts valid UTC RFC 3339 equality and ordered bounds
+///   `manifest <= expected <= artifact <= now` (AC-1..AC-4).
+/// - Rejects expected earlier than manifest, artifact earlier than expected,
+///   artifact later than now, non-UTC offset, and malformed timestamps.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_operator_preflight_created_at_bounds() {
+    use std::io::Write as _;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+
+    let run_check = |payload: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg("--validate-operator-preflight-created-at")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // Valid equality boundary & strictly ordered bounds.
+    for (label, payload) in [
+        (
+            "equal_bounds",
+            serde_json::json!({
+                "manifest_created_at": "2026-11-30T07:00:00Z",
+                "expected_created_at": "2026-11-30T07:00:00Z",
+                "artifact_created_at": "2026-11-30T07:00:00Z",
+                "now_utc": "2026-11-30T07:00:00Z",
+            }),
+        ),
+        (
+            "ordered_bounds",
+            serde_json::json!({
+                "manifest_created_at": "2026-11-30T07:00:00Z",
+                "expected_created_at": "2026-11-30T07:00:05Z",
+                "artifact_created_at": "2026-11-30T07:00:10Z",
+                "now_utc": "2026-11-30T07:00:15Z",
+            }),
+        ),
+    ] {
+        let (ok, stdout, stderr) = run_check(payload);
+        assert!(ok, "case {label} must pass: {stderr}");
+        let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+        assert_eq!(v["kind"], "ValidatedOperatorPreflightCreatedAt");
+    }
+
+    // Negative cases: out-of-order & invalid timestamps.
+    let bad_cases = [
+        (
+            "expected_before_manifest",
+            serde_json::json!({
+                "manifest_created_at": "2026-11-30T07:00:10Z",
+                "expected_created_at": "2026-11-30T07:00:09Z",
+                "artifact_created_at": "2026-11-30T07:00:10Z",
+                "now_utc": "2026-11-30T07:00:20Z",
+            }),
+            "expected_earlier_than_manifest",
+        ),
+        (
+            "artifact_before_expected",
+            serde_json::json!({
+                "manifest_created_at": "2026-11-30T07:00:00Z",
+                "expected_created_at": "2026-11-30T07:00:10Z",
+                "artifact_created_at": "2026-11-30T07:00:09Z",
+                "now_utc": "2026-11-30T07:00:20Z",
+            }),
+            "artifact_earlier_than_expected",
+        ),
+        (
+            "artifact_after_now",
+            serde_json::json!({
+                "manifest_created_at": "2026-11-30T07:00:00Z",
+                "expected_created_at": "2026-11-30T07:00:05Z",
+                "artifact_created_at": "2026-11-30T07:00:21Z",
+                "now_utc": "2026-11-30T07:00:20Z",
+            }),
+            "artifact_later_than_now",
+        ),
+        (
+            "non_utc_offset",
+            serde_json::json!({
+                "manifest_created_at": "2026-11-30T07:00:00+08:00",
+                "expected_created_at": "2026-11-30T07:00:05Z",
+                "artifact_created_at": "2026-11-30T07:00:10Z",
+                "now_utc": "2026-11-30T07:00:20Z",
+            }),
+            "invalid_utc_timestamp_manifest",
+        ),
+        (
+            "malformed_artifact_ts",
+            serde_json::json!({
+                "manifest_created_at": "2026-11-30T07:00:00Z",
+                "expected_created_at": "2026-11-30T07:00:05Z",
+                "artifact_created_at": "not-a-timestamp",
+                "now_utc": "2026-11-30T07:00:20Z",
+            }),
+            "invalid_utc_timestamp_artifact",
+        ),
+    ];
+
+    for (label, payload, expected_reason) in bad_cases {
+        let (ok, stdout, stderr) = run_check(payload);
+        assert!(!ok, "case {label} must fail");
+        assert_eq!(stdout, "null");
+        assert!(
+            stderr.contains(&format!("guard_reason={expected_reason}")),
+            "case {label} stderr={stderr}"
+        );
+    }
+}
