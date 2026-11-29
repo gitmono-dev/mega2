@@ -19,6 +19,7 @@ use std::{
     time::Duration,
 };
 
+use bytes::Bytes;
 use sha2::{Digest, Sha256};
 use tokio::{
     sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch},
@@ -32,8 +33,8 @@ use crate::{
     jupiter::service::{
         storage_event::{
             CommittedEvent, EventData, EventScope, EventSource, EventType,
-            GithubSyncStateTransition, ProjectionDrop, project, select_targets,
-            validate_canonical_path,
+            GithubSyncStateTransition, ProjectionDrop, project, project_github_sync_wire_json,
+            select_targets, validate_canonical_path,
         },
         storage_event_transport::{EventTarget, EventTransport, TransportSuccess},
     },
@@ -542,6 +543,17 @@ pub fn build_github_sync_self_completed_payload(
         committed_occurred_at,
         fields,
     )
+}
+
+/// Safe JSON wire serializer for `github_sync.state_changed` (`OX-139` AC-1..AC-3).
+///
+/// Accepts ONLY `OX-88`'s typed [`GithubSyncEventPayload`] and guarantees that
+/// private keys, tokens, credentialed URLs, stderr, and raw pack bytes never
+/// appear in the projected JSON envelope. Does not invoke `try_emit`.
+pub fn project_github_sync_event_json(
+    payload: &GithubSyncEventPayload,
+) -> Result<Bytes, ProjectionDrop> {
+    project_github_sync_wire_json(payload.committed_event())
 }
 
 #[derive(Clone)]
@@ -2567,6 +2579,114 @@ mod tests {
                     observed_remote_oid: Some(oid_obs.clone()),
                     occurred_at: committed_ts,
                 }
+            );
+        }
+    }
+
+    /// `OX-139` VER-1 (AC-1..AC-3):
+    /// - JSON serializer accepts only `OX-88`'s typed `GithubSyncEventPayload`.
+    /// - Serialized JSON never contains private keys, tokens, credentialed
+    ///   remote URLs, stderr, or raw pack bytes (all 5 sentinel classes asserted
+    ///   absent individually).
+    #[test]
+    fn github_sync_json_projection_redaction() {
+        // AC-1: compile-time type boundary ensuring serializer only accepts GithubSyncEventPayload.
+        let serializer_fn: fn(&GithubSyncEventPayload) -> Result<Bytes, ProjectionDrop> =
+            project_github_sync_event_json;
+
+        let oid_old = "1".repeat(40);
+        let oid_new = "2".repeat(40);
+        let oid_obs = "3".repeat(40);
+        let committed_ts = 1_780_000_456_u64;
+
+        let sentinels: [(&str, &str, &str); 5] = [
+            (
+                "private_key",
+                "-----BEGIN OPENSSH PRIVATE KEY-----\nSENSITIVE_KEY_BODY_XYZ",
+                "SENSITIVE_KEY_BODY_XYZ",
+            ),
+            (
+                "token",
+                "ghp_SENTINEL_TOKEN_9876543210",
+                "ghp_SENTINEL_TOKEN_9876543210",
+            ),
+            (
+                "credentialed_url",
+                "https://bot:super_secret_pw@github.com/acme/private-repo.git",
+                "super_secret_pw@github.com",
+            ),
+            (
+                "stderr",
+                "remote: fatal: unpack failed stderr STDERR_SENTINEL_DETAIL",
+                "STDERR_SENTINEL_DETAIL",
+            ),
+            (
+                "raw_pack",
+                "PACK\0\0\0\x02RAWPACK_SENTINEL_BYTES",
+                "RAWPACK_SENTINEL_BYTES",
+            ),
+        ];
+
+        for (idx, (label, tainted_input, sentinel_needle)) in sentinels.iter().enumerate() {
+            let safe_fields = project_safe_sync_event_fields(&SyncTransitionSnapshot {
+                binding_id: "core-sync",
+                path: Some("/project/core"),
+                outbox_row_id: Some(77 + idx as i64),
+                reason: Some(tainted_input),
+                old_oid: Some(&oid_old),
+                new_oid: Some(&oid_new),
+                observed_remote_oid: Some(&oid_obs),
+            })
+            .expect("safe field projection");
+
+            let payload = build_github_sync_parked_payload(
+                "inst-prod-1",
+                100 + idx as i64,
+                committed_ts,
+                &safe_fields,
+            );
+            let wire_bytes = serializer_fn(&payload).expect("safe wire JSON");
+            let wire_str = std::str::from_utf8(&wire_bytes).expect("utf-8 JSON");
+            assert!(
+                !wire_str.contains(sentinel_needle),
+                "sentinel {label} leaked into wire JSON: {wire_str}"
+            );
+            assert!(
+                !wire_str.contains(tainted_input),
+                "raw tainted input {label} leaked into wire JSON: {wire_str}"
+            );
+            let parsed: serde_json::Value =
+                serde_json::from_str(wire_str).expect("valid JSON envelope");
+            assert_eq!(parsed["event_type"], "github_sync.state_changed");
+            assert_eq!(parsed["data"]["reason"], "redacted_reason");
+
+            // Defense-in-depth: even if someone bypasses OX-138/OX-88 and
+            // constructs a raw CommittedEvent with any sentinel, wire projection
+            // rejects it with ProjectionDrop::InvalidEvent.
+            let raw_tainted_event = CommittedEvent {
+                event_id: payload.event_id(),
+                event_type: EventType::GithubSyncStateChanged,
+                occurred_at: committed_ts,
+                source: EventSource::Git,
+                scope: EventScope::Git {
+                    repo_path: "/project/core".to_owned(),
+                },
+                data: EventData::GithubSyncStateChanged {
+                    binding_id: "core-sync".to_owned(),
+                    path: "/project/core".to_owned(),
+                    outbox_row_id: Some(77),
+                    transition: GithubSyncStateTransition::Parked,
+                    reason: Some((*tainted_input).to_owned()),
+                    old_oid: Some(oid_old.clone()),
+                    new_oid: Some(oid_new.clone()),
+                    observed_remote_oid: Some(oid_obs.clone()),
+                    occurred_at: committed_ts,
+                },
+            };
+            assert_eq!(
+                project(&raw_tainted_event),
+                Err(ProjectionDrop::InvalidEvent),
+                "defense-in-depth must reject raw tainted sentinel {label}"
             );
         }
     }

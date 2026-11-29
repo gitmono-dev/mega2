@@ -170,6 +170,57 @@ pub fn project(event: &CommittedEvent) -> Result<Bytes, ProjectionDrop> {
     Ok(Bytes::from(body))
 }
 
+/// Defense-in-depth wire safety check for `github_sync.state_changed` (`OX-139`).
+///
+/// Rejects strings carrying private-key headers, bearer/GitHub tokens,
+/// credentialed or raw remote URLs, git/SSH stderr markers, or raw pack markers.
+pub(crate) fn contains_sync_event_sensitive_wire_marker(value: &str) -> bool {
+    if value.bytes().any(|b| b.is_ascii_control()) {
+        return true;
+    }
+    let lowered = value.to_ascii_lowercase();
+    [
+        "ghp_",
+        "github_pat_",
+        "gho_",
+        "begin ",
+        "private key",
+        "openssh",
+        "bearer ",
+        "basic ",
+        "vault://",
+        "https://",
+        "http://",
+        "ssh://",
+        "git@",
+        "://",
+        "stderr",
+        "fatal:",
+        "remote:",
+        "pack\0",
+        "packfile",
+    ]
+    .iter()
+    .any(|needle| lowered.contains(needle))
+}
+
+/// Crate-internal JSON wire projection for `github_sync.state_changed`,
+/// invoked exclusively through `OX-139`'s typed serializer accepting `OX-88`'s
+/// `GithubSyncEventPayload`.
+pub(crate) fn project_github_sync_wire_json(
+    event: &CommittedEvent,
+) -> Result<Bytes, ProjectionDrop> {
+    if event.event_type != EventType::GithubSyncStateChanged {
+        return Err(ProjectionDrop::InvalidEvent);
+    }
+    let bytes = project(event)?;
+    let text = std::str::from_utf8(&bytes).map_err(|_| ProjectionDrop::InvalidEvent)?;
+    if contains_sync_event_sensitive_wire_marker(text) {
+        return Err(ProjectionDrop::InvalidEvent);
+    }
+    Ok(bytes)
+}
+
 pub fn select_targets<'a>(
     event: &CommittedEvent,
     targets: &'a [StorageEventsTargetConfig],
@@ -303,6 +354,9 @@ fn validate_scope_and_data(event: &CommittedEvent) -> Result<(), ProjectionDrop>
                 return Err(ProjectionDrop::InvalidEvent);
             }
             require_nonempty(binding_id)?;
+            if contains_sync_event_sensitive_wire_marker(binding_id) {
+                return Err(ProjectionDrop::InvalidEvent);
+            }
             validate_canonical_path(path).map_err(|_| ProjectionDrop::InvalidScope)?;
             require_nonempty(path)?;
             if let EventScope::Git { repo_path } = &event.scope
@@ -312,6 +366,9 @@ fn validate_scope_and_data(event: &CommittedEvent) -> Result<(), ProjectionDrop>
             }
             if let Some(reason) = reason {
                 require_nonempty(reason)?;
+                if contains_sync_event_sensitive_wire_marker(reason) {
+                    return Err(ProjectionDrop::InvalidEvent);
+                }
             }
             if let Some(oid) = old_oid {
                 require_oid(oid)?;
