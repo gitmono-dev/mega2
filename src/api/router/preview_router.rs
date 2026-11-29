@@ -15,16 +15,19 @@ use crate::{
         api_write_auth::authorize_trunk_api_write,
         oauth::{MaybeWriteActor, model::LoginUser},
     },
+    callisto::sea_orm_active_enums::MergeStatusEnum,
     ceres::{
-        api_service::mono_api_service::run_path_provision,
+        api_service::mono_api_service::{MonoServiceLogic, run_path_provision},
+        code_edit::utils::resolve_build_repo_root,
         model::{
             blame::{BlameQuery, BlameRequest, BlameResult},
             change_list::DiffItemSchema,
             git::{
                 BlobContentQuery, CodePreviewQuery, CreateEntryInfo, CreateEntryResult,
-                DeleteEntryInfo, DeleteEntryResult, DiffPreviewPayload, EditFilePayload,
-                EditFileResult, FileTreeItem, MoveEntryInfo, MoveEntryResult, PathProvisionRequest,
-                PathProvisionResult, TreeCommitItem, TreeHashItem, TreeResponse,
+                DeleteEntryInfo, DeleteEntryResult, DiffPreviewPayload, EditCLMode,
+                EditFilePayload, EditFileResult, FileTreeItem, MoveEntryInfo, MoveEntryResult,
+                PathProvisionRequest, PathProvisionResult, TreeCommitItem, TreeHashItem,
+                TreeResponse,
             },
         },
         pack::path_policy::strict_creation_path_input,
@@ -132,6 +135,7 @@ async fn create_entry(
 ) -> Result<Json<CommonResult<CreateEntryResult>>, ApiError> {
     let requester = write_requester(&state, &headers, actor.as_ref(), &json.path)?;
     bind_review_author(&state, actor.as_ref(), &mut json.author_username);
+    precheck_explicit_cl_reuse(&state, actor.as_ref(), &json.mode, None).await?;
     let handler = state.api_handler(json.path.as_ref()).await?;
     let result = handler
         .create_monorepo_entry(json.clone(), requester)
@@ -515,12 +519,102 @@ async fn save_edit(
 ) -> Result<Json<CommonResult<EditFileResult>>, ApiError> {
     let requester = write_requester(&state, &headers, actor.as_ref(), &payload.path)?;
     bind_review_author(&state, actor.as_ref(), &mut payload.author_username);
+    if state.storage.config().monorepo.push_policy != PushPolicy::Trunk
+        && matches!(payload.mode, EditCLMode::TryReuse(Some(_)))
+    {
+        let expected_path = resolve_save_edit_build_repo_path(&state, &payload.path).await?;
+        precheck_explicit_cl_reuse(
+            &state,
+            actor.as_ref(),
+            &payload.mode,
+            Some(expected_path.as_str()),
+        )
+        .await?;
+    }
     let handler = state.api_handler(payload.path.as_ref()).await?;
     let res = handler.save_file_edit(payload.clone(), requester).await?;
 
     upsert_commit_binding(&state, &res.commit_id, payload.author_username.as_deref()).await?;
 
     Ok(Json(CommonResult::success(Some(res))))
+}
+
+/// Resolve the authoritative `build_repo_path` for `save_edit` explicit CL reuse
+/// precheck (BRH-24), preserving `handler.rs:30-52` fallback semantics: if
+/// `resolve_build_repo_root` returns `Err`, fall back to `cl_root_path`.
+async fn resolve_save_edit_build_repo_path(
+    state: &MonoApiServiceState,
+    raw_path: &str,
+) -> Result<String, ApiError> {
+    let file_path = PathBuf::from("/").join(PathBuf::from(raw_path));
+    let parent_path = file_path
+        .parent()
+        .ok_or_else(|| ApiError::bad_request(anyhow::anyhow!("Invalid file path")))?;
+    let cl_root_path = MonoServiceLogic::subtree_ref_path(parent_path)
+        .map_err(|e| ApiError::bad_request(anyhow::anyhow!("{e}")))?;
+    let build_repo_path = match resolve_build_repo_root(&state.storage, &cl_root_path).await {
+        Ok(path) => path,
+        Err(e) => {
+            tracing::warn!(
+                repo_path = %cl_root_path,
+                "Failed to resolve build repo root for explicit CL reuse precheck, fallback to CL subtree root: {}",
+                e
+            );
+            cl_root_path
+        }
+    };
+    Ok(build_repo_path)
+}
+
+/// Review-mode handler precheck for explicit `EditCLMode::TryReuse(Some(link))` (BRH-24).
+///
+/// - Trunk mode (`PushPolicy::Trunk`) skips this precheck completely (ADR-BRH-02).
+/// - Non-explicit modes (`ForceCreate`, `TryReuse(None)`) skip this precheck.
+/// - Missing CL returns HTTP `404 Not Found`.
+/// - Wrong owner, non-`Open` status, or (for `save_edit`) mismatched `build_repo_path`
+///   returns HTTP `403 Forbidden` before entering the service layer (zero DB/object writes).
+async fn precheck_explicit_cl_reuse(
+    state: &MonoApiServiceState,
+    actor: Option<&LoginUser>,
+    mode: &EditCLMode,
+    expected_build_repo_path: Option<&str>,
+) -> Result<(), ApiError> {
+    if state.storage.config().monorepo.push_policy == PushPolicy::Trunk {
+        return Ok(());
+    }
+    let EditCLMode::TryReuse(Some(link)) = mode else {
+        return Ok(());
+    };
+    let actor = actor.ok_or_else(|| {
+        ApiError::with_status(
+            StatusCode::UNAUTHORIZED,
+            anyhow::anyhow!("authentication required"),
+        )
+    })?;
+    let cl = state
+        .cl_stg()
+        .get_cl(link)
+        .await?
+        .ok_or_else(|| ApiError::not_found(anyhow::anyhow!("CL '{link}' not found")))?;
+
+    if cl.username != actor.username {
+        return Err(ApiError::forbidden(anyhow::anyhow!(
+            "cannot reuse CL owned by another user"
+        )));
+    }
+    if cl.status != MergeStatusEnum::Open {
+        return Err(ApiError::forbidden(anyhow::anyhow!(
+            "cannot reuse CL that is not open"
+        )));
+    }
+    if let Some(expected_path) = expected_build_repo_path
+        && cl.path != expected_path
+    {
+        return Err(ApiError::forbidden(anyhow::anyhow!(
+            "cannot reuse CL for a different build repo path"
+        )));
+    }
+    Ok(())
 }
 
 /// Bind `author_username` to the authenticated actor in review mode (BRH-07),

@@ -1580,7 +1580,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 在 review 形态下（`push_policy != Trunk`），`preview_router.rs` 的四个产品写入口对 `mode=TryReuse(Some(link))` 先做 handler 预检：
 - 四个入口均校验目标 CL 满足 `username == actor.username` 与 `status == Open`；
@@ -1608,19 +1608,19 @@ PY
 
 **Acceptance criteria:**
 
-- [ ] 同用户、同 `build_repo_path`、open 状态的 `TryReuse(Some(link))` 编辑成功推进 CL head（new）。
-- [ ] A 以 `TryReuse(Some(<B 的 CL>))` 编辑时返回 403（new）。
-- [ ] `save_edit` 以 `build_repo_path` 不一致的 CL 复用时返回 403（new）。
-- [ ] 以非 open 状态的 CL 复用时返回 403（new）。
-- [ ] 跨用户复用被拒后，B 的 CL head 不变（new）。
-- [ ] 跨用户复用在预检阶段被拒后，对象存储中无新增对象（new）。
-- [ ] review 形态下 `TryReuse(Some("nonexistent"))` 返回 404（new，`review_reuse_missing_cl_is_404`）。
-- [ ] trunk 形态下携带 `TryReuse(Some("nonexistent"))` 仍正常落地（new，storage-only 不变量）。
+- [x] 同用户、同 `build_repo_path`、open 状态的 `TryReuse(Some(link))` 编辑成功推进 CL head（new，`review_valid_explicit_reuse_advances_cl` 通过）。
+- [x] A 以 `TryReuse(Some(<B 的 CL>))` 编辑时返回 403（new，`review_cross_user_reuse_rejected` 通过）。
+- [x] `save_edit` 以 `build_repo_path` 不一致的 CL 复用时返回 403（new，`review_reuse_wrong_path_rejected` 通过）。
+- [x] 以非 open 状态的 CL 复用时返回 403（new，`review_reuse_not_open_rejected` 通过）。
+- [x] 跨用户复用被拒后，B 的 CL head 不变（new，`review_cross_user_reuse_keeps_head` 通过）。
+- [x] 跨用户复用在预检阶段被拒后，对象存储中无新增对象（new，`review_cross_user_reuse_keeps_object_storage` 通过）。
+- [x] review 形态下 `TryReuse(Some("nonexistent"))` 返回 404（new，`review_reuse_missing_cl_is_404` 通过）。
+- [x] trunk 形态下携带 `TryReuse(Some("nonexistent"))` 仍正常落地（new，`trunk_ignores_try_reuse_mode` 通过，storage-only 不变量）。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --test integration_api_write_trunk -- --test-threads=1`（含 `(new)` 用例：`review_valid_explicit_reuse_advances_cl`、`review_cross_user_reuse_rejected`、`review_reuse_wrong_path_rejected`、`review_reuse_not_open_rejected`、`review_cross_user_reuse_keeps_head`、`review_cross_user_reuse_keeps_object_storage`、`review_reuse_missing_cl_is_404`、`trunk_ignores_try_reuse_mode`；其中对象存储用例对比请求前后本地对象根目录文件集合并确认新 blob OID 不存在）
-- [ ] `libra diff --stat` 中不出现 `editing.rs`、`handler.rs`、`code_edit/` 与 `mono_storage.rs`。
+- [x] `source .env.test && cargo test -p mega2 --test integration_api_write_trunk -- --test-threads=1`（96 passed / 0 failed，含全部 8 个 `(new)` 用例：`review_valid_explicit_reuse_advances_cl`、`review_cross_user_reuse_rejected`、`review_reuse_wrong_path_rejected`、`review_reuse_not_open_rejected`、`review_cross_user_reuse_keeps_head`、`review_cross_user_reuse_keeps_object_storage`、`review_reuse_missing_cl_is_404`、`trunk_ignores_try_reuse_mode`；其中对象存储用例对比请求前后本地对象根目录文件集合并确认新 blob OID 不存在；另同步回归 `api::router::preview_router::` 8/8 与双形态 OpenAPI 无漂移）
+- [x] `libra diff --stat` 中不出现 `editing.rs`、`handler.rs`、`code_edit/` 与 `mono_storage.rs`（`src/` 仅改动 `src/api/router/preview_router.rs`）。
 
 **Dependencies:** BRH-07
 
@@ -3075,7 +3075,8 @@ R3（Claude）：
 - **BRH-19（2026-11-29T10:26Z）：** `in-progress`/`locally-accepted`（`no-release` / `plan release child of REL-BRH-G12`，本地提交 `2fb7c54b793db50c751a83e72e1dd8668e46deb0`，PGP + DCO，纯文档复盘点检查）；已按 ER-02 刷新 `webhook_router.rs:122-136` / `webhook_storage.rs:104-121` / `mega_webhook.rs:7-19` 锚点，按用户 `2026-11-29T02:32Z` 对 `DEP-BRH-01` 的豁免授权登记 6 项运维 AC 与 2 项 VER 为 `[WAIVED]`，核验 `libra status` 仅含本计划与 `plan-status.md`（保留 4 个他人未提交模板文件）；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2），放行 `BRH-06`。
 - **BRH-06（2026-11-29T10:48Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `20ebd98604e947aa43ac2cec99eb162c5ee6a0bb`，PGP + DCO）；在 `src/api/router/preview_router.rs` 新增 `write_requester`（`:528-545`），将 `create_entry` / `delete_entry` / `move_entry`（保留两次路径校验） / `save_edit` 接入 `MaybeWriteActor` 并在 review 下匿名返回 401，同时保留 `trunk_write_requester`（`:550-560`）兼容包装供 `tag_router` 沿用至 BRH-14；在 `tests/integration_api_write_trunk.rs` 复用 website 会话桩升级 2 个既有 review 用例并新增 3 个匿名 401 集成用例（`tag_review_form_no_trunk_gate` 与全部 trunk 用例零改动），同步更新 `authz.md`/`authz.en.md`/`directory-entry-api.md:370`；`fmt`/`clippy` 0 警告，`preview_router::` 8/8，`integration_api_write_trunk` 81/81；运行时取证：review 匿名 `POST /api/v1/create-entry` 返回 `401`，storage-only 37 路由 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1）。
 - **BRH-14（2026-11-29T12:31Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `a18b7836746456792c32535932927ba7a0e2592e`，PGP + DCO）；在 `src/api/router/tag_router.rs` 的 `create_tag` 与 `delete_tag` 接入 `MaybeWriteActor` + `write_requester`，删除 `src/api/router/preview_router.rs` 中的 `trunk_write_requester` 兼容包装并机械重命名两处直调单测（`delete_entry_calls_write_requester`、`tag_writes_call_write_requester`，断言不变）；在 `tests/integration_api_write_trunk.rs` 为 `tag_review_form_no_trunk_gate` 挂载会话桩并新增 3 个匿名 401 集成用例（`review_tag_rejects_anonymous`、`review_tag_rejection_keeps_refs`、`review_tag_rejection_keeps_rows`），同步更新 `authz.md`/`authz.en.md` 并清零 `directory-entry-api.md` 中的 `trunk_write_requester` 引用；`fmt`/`clippy` 0 警告，`tag_router::` 3/3、`preview_router::` 8/8、`integration_api_write_trunk` 84/84、零命中守卫 `OK: zero hits`、storage-only 37 路由 diff 为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1）。
-- **BRH-07（2026-11-29T13:28Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`）；在 `src/api/router/preview_router.rs` 新增 `bind_review_author` 并在全部 4 个产品写 handler 调用服务前将 review 载荷 `author_username` 覆盖为认证主体（trunk 原样保留，未触碰 `editing.rs` 与 `handler.rs`）；在 `tests/integration_api_write_trunk.rs` 新增多用户会话桩与 4 个具名集成用例（`review_author_is_actor` 覆盖全部 4 路由 `mega_cl.username` 归属，`review_binding_is_actor` 覆盖全部 4 路由 `commit_auths`），同步双语 `authz` 文档；`fmt`/`clippy` 0 警告、`api::router::preview_router::` 8/8、`integration_api_write_trunk` 88/88、`libra diff --stat src/` 仅含 `preview_router.rs`、双形态运行时 OpenAPI 核验（`review` 101 路由 SHA-256 `11eb433415d42636731e57b62557be7f1384f244ccc4d99d7cb558bfe02fe7a9` 仅差已删 8 条 bot 路由，`storage-only` 37 路由 diff 为空）；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2），作精确 PGP + DCO 本地提交。
+- **BRH-07（2026-11-29T13:28Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `52e74e0bfa522172abb6fb28ff91344a253db115`，PGP + DCO）；在 `src/api/router/preview_router.rs` 新增 `bind_review_author` 并在全部 4 个产品写 handler 调用服务前将 review 载荷 `author_username` 覆盖为认证主体（trunk 原样保留，未触碰 `editing.rs` 与 `handler.rs`）；在 `tests/integration_api_write_trunk.rs` 新增多用户会话桩与 4 个具名集成用例（`review_author_is_actor` 覆盖全部 4 路由 `mega_cl.username` 归属，`review_binding_is_actor` 覆盖全部 4 路由 `commit_auths`），同步双语 `authz` 文档；`fmt`/`clippy` 0 警告、`api::router::preview_router::` 8/8、`integration_api_write_trunk` 88/88、`libra diff --stat src/` 仅含 `preview_router.rs`、双形态运行时 OpenAPI 核验（`review` 101 路由 SHA-256 `11eb433415d42636731e57b62557be7f1384f244ccc4d99d7cb558bfe02fe7a9` 仅差已删 8 条 bot 路由，`storage-only` 37 路由 diff 为空）；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
+- **BRH-24（2026-11-29T13:58Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`）；在 `src/api/router/preview_router.rs` 新增 review 显式 `TryReuse(Some(link))` 预检 `precheck_explicit_cl_reuse` 与 `resolve_save_edit_build_repo_path`（复用 `MonoServiceLogic::subtree_ref_path` + `resolve_build_repo_root` 及 `handler.rs:30-52` 回落语义）：CL 不存在返回 404，跨用户/非 `Open`/`save_edit` `build_repo_path` 不符在进入服务层前返回 403（零 DB/对象写入），trunk 跳过预检；未触碰 `editing.rs`/`handler.rs`/`code_edit/`/`mono_storage.rs`；在 `tests/integration_api_write_trunk.rs` 新增 8 个具名集成用例（对象存储用例含 `ObjectKey::default_sharding()` 正向见证与分片 OID 路径零写入校验），同步更新 `authz*.md`、`directory-entry-api.md`、`errors*.md`；`fmt`/`clippy` 0 警告、`preview_router::` 8/8、`integration_api_write_trunk` 96/96、双形态运行时 OpenAPI diff 为空（review 101 / storage-only 37）；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2），作精确 PGP + DCO 本地提交。
 
 ### 基线
 

@@ -86,6 +86,7 @@ Guarded `/api/v1/cl` operations return **403** when authorization is denied, and
 
 - **403 = known principal without permission** (authorization denied).
 - **401 = authentication failure** (a required extractor cannot get a session), and must not stand in for an authorization denial. The two mean different things and clients handle them differently (sign in again vs. request access).
+- **Review explicit CL reuse precheck (BRH-24):** when review-mode product writes (`create-entry` / `edit/save`) pass `mode=TryReuse(Some(link))`, router precheck returns **404** (`ApiError::not_found`) if the target CL does not exist, and **403** (`ApiError::forbidden`, before entering the service layer with zero object writes) if the CL belongs to another user, is not `Open`, or (for `edit/save`) has a mismatched `build_repo_path`; this is intentionally distinct from **409** (Conflict) returned by BRH-26's service-layer `FOR UPDATE` lock recheck on concurrent close or path conflict. `push_policy=trunk` skips this precheck.
 
 The mapping key is `{method, path}` (`src/contract/policy/guard/guarded_endpoints.json`): different methods on the same path can be different actions. For example, `GET /cl/{link}/reviewers` is a read (`viewRepo`), while `POST`/`DELETE` on the same path are writes (`editMergeRequest`). An operation whose `{method,path}` is not registered is treated as unprotected and does **not** inherit the action of another method on the same path.
 

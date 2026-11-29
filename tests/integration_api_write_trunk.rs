@@ -5417,3 +5417,517 @@ fn trunk_binding_keeps_author_username() {
     );
     case.finish();
 }
+
+// ---------------------------------------------------------------------------
+// plan-20261128 BRH-24: review explicit TryReuse(Some(link)) handler precheck.
+// ---------------------------------------------------------------------------
+
+fn cl_head_hash(db_url: &str, link: &str) -> String {
+    with_runtime(async {
+        let db = Database::connect(db_url)
+            .await
+            .unwrap_or_else(|err| panic!("connect for cl to_hash: {err}"));
+        db.query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!("SELECT to_hash FROM mega_cl WHERE link = '{link}' LIMIT 1"),
+        ))
+        .await
+        .expect("query mega_cl.to_hash")
+        .expect("mega_cl row")
+        .try_get::<String>("", "to_hash")
+        .expect("to_hash column")
+    })
+}
+
+fn collect_files_recursive(root: &Path) -> std::collections::BTreeSet<PathBuf> {
+    let mut files = std::collections::BTreeSet::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = fs::read_dir(&dir)
+            .unwrap_or_else(|err| panic!("read_dir {} failed: {err}", dir.display()));
+        for entry in entries {
+            let entry = entry.unwrap_or_else(|err| {
+                panic!("read_dir entry under {} failed: {err}", dir.display())
+            });
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                let rel = path.strip_prefix(root).unwrap_or_else(|err| {
+                    panic!(
+                        "strip_prefix {} from {} failed: {err}",
+                        root.display(),
+                        path.display()
+                    )
+                });
+                files.insert(rel.to_path_buf());
+            }
+        }
+    }
+    files
+}
+
+/// Sharded local object-storage path matching `ObjectKey::default_sharding()`
+/// (`git/<oid[0..2]>/<oid[2..4]>/<oid[4..6]>/<oid[6..]>`).
+fn git_object_rel_path(oid: &str) -> PathBuf {
+    assert!(oid.len() >= 6, "unexpected short Git OID: {oid}");
+    PathBuf::from("git")
+        .join(&oid[0..2])
+        .join(&oid[2..4])
+        .join(&oid[4..6])
+        .join(&oid[6..])
+}
+
+fn open_review_cl_for_user(case: &EntryCase, username: &str, name: &str) -> (String, String) {
+    let (status, resp) = post_with_user_cookie(
+        case,
+        "create-entry",
+        username,
+        serde_json::json!({
+            "is_directory": false,
+            "name": name,
+            "path": "/project",
+            "content": format!("initial content by {username}\n"),
+            "skip_build": true
+        }),
+    );
+    assert_eq!(status, 200, "seed CL for {username} must 200: {resp}");
+    let link = resp["data"]["cl_link"]
+        .as_str()
+        .expect("seeded cl_link")
+        .to_owned();
+    let commit_id = resp["data"]["commit_id"]
+        .as_str()
+        .expect("seeded commit_id")
+        .to_owned();
+    (link, commit_id)
+}
+
+#[test]
+fn review_valid_explicit_reuse_advances_cl() {
+    let stub_port = spawn_multi_user_website_session_stub();
+    let case = EntryCase::boot(ApiWriteEnv::with_review_config().with_env(
+        "MEGA_OAUTH__WEBSITE_API_BASE_URL",
+        &format!("http://127.0.0.1:{stub_port}"),
+    ));
+    let (cl_link, head_0) = open_review_cl_for_user(&case, "brh24-alice", "seed.txt");
+    assert_eq!(cl_head_hash(case.db_url(), &cl_link), head_0);
+
+    // Valid explicit reuse via edit/save advances the CL head.
+    let (edit_status, edited) = post_with_user_cookie(
+        &case,
+        "edit/save",
+        "brh24-alice",
+        serde_json::json!({
+            "path": "/project/.gitkeep",
+            "content": "explicit reuse edit\n",
+            "commit_message": "explicit reuse edit",
+            "skip_build": true,
+            "mode": { "try_reuse": cl_link }
+        }),
+    );
+    assert_eq!(
+        edit_status, 200,
+        "valid explicit TryReuse(Some) edit/save must 200: {edited}"
+    );
+    assert_eq!(edited["data"]["cl_link"].as_str(), Some(cl_link.as_str()));
+    let head_1 = edited["data"]["commit_id"]
+        .as_str()
+        .expect("head_1")
+        .to_owned();
+    assert_ne!(head_1, head_0);
+    assert_eq!(cl_head_hash(case.db_url(), &cl_link), head_1);
+
+    // Valid explicit reuse via create-entry also advances the same CL head.
+    let (create_status, created) = post_with_user_cookie(
+        &case,
+        "create-entry",
+        "brh24-alice",
+        serde_json::json!({
+            "is_directory": false,
+            "name": "second.txt",
+            "path": "/project",
+            "content": "explicit reuse create\n",
+            "skip_build": true,
+            "mode": { "try_reuse": cl_link }
+        }),
+    );
+    assert_eq!(
+        create_status, 200,
+        "valid explicit TryReuse(Some) create-entry must 200: {created}"
+    );
+    assert_eq!(created["data"]["cl_link"].as_str(), Some(cl_link.as_str()));
+    let head_2 = created["data"]["commit_id"]
+        .as_str()
+        .expect("head_2")
+        .to_owned();
+    assert_ne!(head_2, head_1);
+    assert_eq!(cl_head_hash(case.db_url(), &cl_link), head_2);
+    case.finish();
+}
+
+#[test]
+fn review_cross_user_reuse_rejected() {
+    let stub_port = spawn_multi_user_website_session_stub();
+    let case = EntryCase::boot(ApiWriteEnv::with_review_config().with_env(
+        "MEGA_OAUTH__WEBSITE_API_BASE_URL",
+        &format!("http://127.0.0.1:{stub_port}"),
+    ));
+    let (bob_cl, _) = open_review_cl_for_user(&case, "brh24-bob", "bob.txt");
+
+    let (create_status, create_body) = post_with_user_cookie(
+        &case,
+        "create-entry",
+        "brh24-alice",
+        serde_json::json!({
+            "is_directory": false,
+            "name": "hijack.txt",
+            "path": "/project",
+            "content": "hijack\n",
+            "skip_build": true,
+            "mode": { "try_reuse": bob_cl }
+        }),
+    );
+    assert_eq!(
+        create_status, 403,
+        "cross-user TryReuse(Some) create-entry must 403: {create_body}"
+    );
+
+    let (edit_status, edit_body) = post_with_user_cookie(
+        &case,
+        "edit/save",
+        "brh24-alice",
+        serde_json::json!({
+            "path": "/project/.gitkeep",
+            "content": "hijack edit\n",
+            "commit_message": "hijack edit",
+            "skip_build": true,
+            "mode": { "try_reuse": bob_cl }
+        }),
+    );
+    assert_eq!(
+        edit_status, 403,
+        "cross-user TryReuse(Some) edit/save must 403: {edit_body}"
+    );
+    case.finish();
+}
+
+#[test]
+fn review_reuse_wrong_path_rejected() {
+    let stub_port = spawn_multi_user_website_session_stub();
+    let case = EntryCase::boot(ApiWriteEnv::with_review_config().with_env(
+        "MEGA_OAUTH__WEBSITE_API_BASE_URL",
+        &format!("http://127.0.0.1:{stub_port}"),
+    ));
+    let (alice_cl, _) = open_review_cl_for_user(&case, "brh24-alice", "alice.txt");
+
+    // Re-home Alice's open CL to a different build_repo_path so save_edit on `/project/.gitkeep`
+    // (build_repo_path `/`) has same owner & open status, differing only in build_repo_path.
+    with_runtime(async {
+        let db = Database::connect(case.db_url())
+            .await
+            .expect("connect to update mega_cl.path");
+        execute_postgres(
+            &db,
+            format!("UPDATE mega_cl SET path = '/other-buck-root' WHERE link = '{alice_cl}'"),
+        )
+        .await;
+    });
+
+    let (status, body) = post_with_user_cookie(
+        &case,
+        "edit/save",
+        "brh24-alice",
+        serde_json::json!({
+            "path": "/project/.gitkeep",
+            "content": "wrong path reuse\n",
+            "commit_message": "wrong path reuse",
+            "skip_build": true,
+            "mode": { "try_reuse": alice_cl }
+        }),
+    );
+    assert_eq!(
+        status, 403,
+        "save_edit explicit TryReuse(Some) with mismatched build_repo_path must 403: {body}"
+    );
+    case.finish();
+}
+
+#[test]
+fn review_reuse_not_open_rejected() {
+    let stub_port = spawn_multi_user_website_session_stub();
+    let case = EntryCase::boot(ApiWriteEnv::with_review_config().with_env(
+        "MEGA_OAUTH__WEBSITE_API_BASE_URL",
+        &format!("http://127.0.0.1:{stub_port}"),
+    ));
+    let (alice_cl, _) = open_review_cl_for_user(&case, "brh24-alice", "alice.txt");
+
+    with_runtime(async {
+        let db = Database::connect(case.db_url())
+            .await
+            .expect("connect to close mega_cl");
+        execute_postgres(
+            &db,
+            format!("UPDATE mega_cl SET status = 'closed' WHERE link = '{alice_cl}'"),
+        )
+        .await;
+    });
+
+    let (create_status, create_body) = post_with_user_cookie(
+        &case,
+        "create-entry",
+        "brh24-alice",
+        serde_json::json!({
+            "is_directory": false,
+            "name": "closed-reuse.txt",
+            "path": "/project",
+            "content": "closed reuse\n",
+            "skip_build": true,
+            "mode": { "try_reuse": alice_cl }
+        }),
+    );
+    assert_eq!(
+        create_status, 403,
+        "non-open TryReuse(Some) create-entry must 403: {create_body}"
+    );
+
+    let (edit_status, edit_body) = post_with_user_cookie(
+        &case,
+        "edit/save",
+        "brh24-alice",
+        serde_json::json!({
+            "path": "/project/.gitkeep",
+            "content": "closed reuse edit\n",
+            "commit_message": "closed reuse edit",
+            "skip_build": true,
+            "mode": { "try_reuse": alice_cl }
+        }),
+    );
+    assert_eq!(
+        edit_status, 403,
+        "non-open TryReuse(Some) edit/save must 403: {edit_body}"
+    );
+    case.finish();
+}
+
+#[test]
+fn review_cross_user_reuse_keeps_head() {
+    let stub_port = spawn_multi_user_website_session_stub();
+    let case = EntryCase::boot(ApiWriteEnv::with_review_config().with_env(
+        "MEGA_OAUTH__WEBSITE_API_BASE_URL",
+        &format!("http://127.0.0.1:{stub_port}"),
+    ));
+    let (bob_cl, bob_head_before) = open_review_cl_for_user(&case, "brh24-bob", "bob-head.txt");
+    assert_eq!(cl_head_hash(case.db_url(), &bob_cl), bob_head_before);
+
+    let (create_status, create_body) = post_with_user_cookie(
+        &case,
+        "create-entry",
+        "brh24-alice",
+        serde_json::json!({
+            "is_directory": false,
+            "name": "bob-head-hijack.txt",
+            "path": "/project",
+            "content": "hijack head\n",
+            "skip_build": true,
+            "mode": { "try_reuse": bob_cl }
+        }),
+    );
+    assert_eq!(create_status, 403, "{create_body}");
+
+    let (edit_status, edit_body) = post_with_user_cookie(
+        &case,
+        "edit/save",
+        "brh24-alice",
+        serde_json::json!({
+            "path": "/project/.gitkeep",
+            "content": "hijack head edit\n",
+            "commit_message": "hijack head edit",
+            "skip_build": true,
+            "mode": { "try_reuse": bob_cl }
+        }),
+    );
+    assert_eq!(edit_status, 403, "{edit_body}");
+
+    assert_eq!(
+        cl_head_hash(case.db_url(), &bob_cl),
+        bob_head_before,
+        "Bob's CL head must remain unchanged after rejected cross-user reuse"
+    );
+    case.finish();
+}
+
+#[test]
+fn review_cross_user_reuse_keeps_object_storage() {
+    let stub_port = spawn_multi_user_website_session_stub();
+    let case = EntryCase::boot(ApiWriteEnv::with_review_config().with_env(
+        "MEGA_OAUTH__WEBSITE_API_BASE_URL",
+        &format!("http://127.0.0.1:{stub_port}"),
+    ));
+    let (bob_cl, _) = open_review_cl_for_user(&case, "brh24-bob", "bob-obj.txt");
+    let files_before = collect_files_recursive(&case.env.object_root);
+
+    // Positive witness: verify our collector observes the real sharded local object layout.
+    let bob_oid =
+        git_internal::internal::object::blob::Blob::from_content("initial content by brh24-bob\n")
+            .id
+            .to_string();
+    let bob_rel = git_object_rel_path(&bob_oid);
+    assert!(
+        files_before.contains(&bob_rel) && case.env.object_root.join(&bob_rel).exists(),
+        "seeded Bob blob sharded path {} must exist under {} (observed: {:?})",
+        bob_rel.display(),
+        case.env.object_root.display(),
+        files_before
+    );
+
+    let create_content = "brh24-unique-rejected-create-blob-99901\n";
+    let edit_content = "brh24-unique-rejected-edit-blob-99902\n";
+    let create_oid = git_internal::internal::object::blob::Blob::from_content(create_content)
+        .id
+        .to_string();
+    let edit_oid = git_internal::internal::object::blob::Blob::from_content(edit_content)
+        .id
+        .to_string();
+    let create_rel = git_object_rel_path(&create_oid);
+    let edit_rel = git_object_rel_path(&edit_oid);
+
+    let (create_status, create_body) = post_with_user_cookie(
+        &case,
+        "create-entry",
+        "brh24-alice",
+        serde_json::json!({
+            "is_directory": false,
+            "name": "rejected-blob.txt",
+            "path": "/project",
+            "content": create_content,
+            "skip_build": true,
+            "mode": { "try_reuse": bob_cl }
+        }),
+    );
+    assert_eq!(create_status, 403, "{create_body}");
+
+    let (edit_status, edit_body) = post_with_user_cookie(
+        &case,
+        "edit/save",
+        "brh24-alice",
+        serde_json::json!({
+            "path": "/project/.gitkeep",
+            "content": edit_content,
+            "commit_message": "rejected blob edit",
+            "skip_build": true,
+            "mode": { "try_reuse": bob_cl }
+        }),
+    );
+    assert_eq!(edit_status, 403, "{edit_body}");
+
+    let files_after = collect_files_recursive(&case.env.object_root);
+    assert_eq!(
+        files_after, files_before,
+        "precheck rejection must write zero new objects to object storage"
+    );
+    assert!(
+        !files_after.contains(&create_rel) && !case.env.object_root.join(&create_rel).exists(),
+        "rejected create blob sharded path {} must not exist in object storage",
+        create_rel.display()
+    );
+    assert!(
+        !files_after.contains(&edit_rel) && !case.env.object_root.join(&edit_rel).exists(),
+        "rejected edit blob sharded path {} must not exist in object storage",
+        edit_rel.display()
+    );
+    case.finish();
+}
+
+#[test]
+fn review_reuse_missing_cl_is_404() {
+    let stub_port = spawn_multi_user_website_session_stub();
+    let case = EntryCase::boot(ApiWriteEnv::with_review_config().with_env(
+        "MEGA_OAUTH__WEBSITE_API_BASE_URL",
+        &format!("http://127.0.0.1:{stub_port}"),
+    ));
+
+    let (create_status, create_body) = post_with_user_cookie(
+        &case,
+        "create-entry",
+        "brh24-alice",
+        serde_json::json!({
+            "is_directory": false,
+            "name": "missing-cl.txt",
+            "path": "/project",
+            "content": "missing\n",
+            "skip_build": true,
+            "mode": { "try_reuse": "nonexistent" }
+        }),
+    );
+    assert_eq!(
+        create_status, 404,
+        "review create-entry with TryReuse(Some(nonexistent)) must 404: {create_body}"
+    );
+
+    let (edit_status, edit_body) = post_with_user_cookie(
+        &case,
+        "edit/save",
+        "brh24-alice",
+        serde_json::json!({
+            "path": "/project/.gitkeep",
+            "content": "missing edit\n",
+            "commit_message": "missing edit",
+            "skip_build": true,
+            "mode": { "try_reuse": "nonexistent" }
+        }),
+    );
+    assert_eq!(
+        edit_status, 404,
+        "review edit/save with TryReuse(Some(nonexistent)) must 404: {edit_body}"
+    );
+    case.finish();
+}
+
+#[test]
+fn trunk_ignores_try_reuse_mode() {
+    let case = EntryCase::boot(ApiWriteEnv::with_token_config());
+    case.seed();
+
+    let (create_status, created) = case.post(
+        "create-entry",
+        Some(&EntryCase::bearer()),
+        serde_json::json!({
+            "is_directory": false,
+            "name": "trunk-try-reuse.txt",
+            "path": "/project",
+            "content": "trunk mode ignored\n",
+            "author_username": LB02_AUTHOR,
+            "skip_build": true,
+            "mode": { "try_reuse": "nonexistent" }
+        }),
+    );
+    assert_eq!(
+        create_status, 200,
+        "trunk create-entry must ignore TryReuse(Some(nonexistent)) and land: {created}"
+    );
+    assert!(created["data"]["cl_link"].is_null(), "{created}");
+
+    let (edit_status, edited) = case.post(
+        "edit/save",
+        Some(&EntryCase::bearer()),
+        serde_json::json!({
+            "path": "/project/trunk-try-reuse.txt",
+            "content": "trunk edit mode ignored\n",
+            "commit_message": "trunk edit ignores try_reuse",
+            "author_username": LB02_AUTHOR,
+            "skip_build": true,
+            "mode": { "try_reuse": "nonexistent" }
+        }),
+    );
+    assert_eq!(
+        edit_status, 200,
+        "trunk edit/save must ignore TryReuse(Some(nonexistent)) and land: {edited}"
+    );
+    assert!(edited["data"]["cl_link"].is_null(), "{edited}");
+    assert_eq!(
+        path_tip(case.db_url(), "/project"),
+        edited["data"]["commit_id"].as_str().expect("commit_id")
+    );
+    case.finish();
+}

@@ -86,6 +86,7 @@ use crate::common::errors::{ApiError, MegaError, RvError};
 
 - **403 = 已识别主体但无权限**（授权拒绝）。
 - **401 = 认证失败**（必选 extractor 拿不到会话），不得用来冒充授权拒绝——两者含义不同，客户端的处理也不同（重新登录 vs 申请权限）。
+- **review 显式复用 CL 预检（BRH-24）：** 产品写（`create-entry` / `edit/save`）在 review 形态携带 `mode=TryReuse(Some(link))` 时，路由层预检目标 CL 不存在返回 **404**（`ApiError::not_found`），非当前认证用户所有、非 `Open` 状态或 `edit/save` 的 `build_repo_path` 不一致返回 **403**（`ApiError::forbidden`，不进入服务层、零对象写入）；与 BRH-26 服务层 `FOR UPDATE` 锁复核发现的并发状态/路径冲突返回 **409**（Conflict）作有意区分。`push_policy=trunk` 跳过该预检。
 
 映射键为 `{method, path}`（`src/contract/policy/guard/guarded_endpoints.json`）：同一路径的不同方法可以是不同 action，例如 `GET /cl/{link}/reviewers` 是读（`viewRepo`），而 `POST`/`DELETE` 同路径是写（`editMergeRequest`）。未登记 `{method,path}` 的操作视为 unprotected，**不会**继承同路径其它方法的 action。
 
