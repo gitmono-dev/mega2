@@ -346,6 +346,137 @@ pub async fn get_binding_status(
     )))
 }
 
+/// Closed outcome code taxonomy for operator write-command audit records
+/// (`OX-111` AC-1/AC-3). Free-form diagnostic strings are prohibited.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OperatorAuditOutcomeCode {
+    Aborted,
+    AbortNoop,
+    CursorReset,
+    Forced,
+    Conflict,
+    Rejected,
+}
+
+impl OperatorAuditOutcomeCode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Aborted => "aborted",
+            Self::AbortNoop => "abort_noop",
+            Self::CursorReset => "cursor_reset",
+            Self::Forced => "forced",
+            Self::Conflict => "conflict",
+            Self::Rejected => "rejected",
+        }
+    }
+}
+
+/// Validated idempotency key for [`OperatorAuditRecord`] (`OX-111` AC-3).
+///
+/// Rejects empty strings, lengths > 128, whitespace/control characters,
+/// stderr/diagnostic fragments, and credential/key prefixes.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OperatorAuditIdempotencyKey(String);
+
+impl OperatorAuditIdempotencyKey {
+    pub const MAX_LEN: usize = 128;
+
+    pub fn parse(raw: &str) -> Result<Self, &'static str> {
+        if raw.is_empty() || raw.len() > Self::MAX_LEN {
+            return Err("idempotency key length must be 1..=128");
+        }
+        if !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b':' | b'.' | b'_' | b'-'))
+        {
+            return Err("idempotency key must contain only ASCII [A-Za-z0-9:._-]");
+        }
+        let lowered = raw.to_ascii_lowercase();
+        for forbidden in [
+            "ghp_",
+            "github_pat_",
+            "gho_",
+            "vault:",
+            "bearer",
+            "basic",
+            "begin",
+            "private",
+            "stderr",
+            "fatal",
+        ] {
+            if lowered.contains(forbidden) {
+                return Err("idempotency key must not contain credential or diagnostic markers");
+            }
+        }
+        Ok(Self(raw.to_owned()))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// Allowlisted, closed-constructor operator audit DTO (`OX-111` AC-1..AC-3).
+///
+/// Field allowlist: `actor_name`, `binding_id`, `action`, `idempotency_key`,
+/// `outcome_code`. Cannot be constructed from arbitrary internal objects or
+/// unvalidated diagnostic strings.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OperatorAuditRecord {
+    actor_name: String,
+    binding_id: String,
+    action: GithubSyncOperatorAction,
+    idempotency_key: OperatorAuditIdempotencyKey,
+    outcome_code: OperatorAuditOutcomeCode,
+}
+
+impl OperatorAuditRecord {
+    pub const ALLOWLISTED_FIELDS: [&'static str; 5] = [
+        "actor_name",
+        "binding_id",
+        "action",
+        "idempotency_key",
+        "outcome_code",
+    ];
+
+    /// Restricted constructor accepting ONLY an already-verified
+    /// [`AuthorizedOperator`], a validated [`OperatorAuditIdempotencyKey`],
+    /// and a closed [`OperatorAuditOutcomeCode`] (`OX-111` AC-2/AC-3).
+    pub fn new(
+        actor: &AuthorizedOperator,
+        idempotency_key: OperatorAuditIdempotencyKey,
+        outcome_code: OperatorAuditOutcomeCode,
+    ) -> Self {
+        Self {
+            actor_name: actor.actor_name.clone(),
+            binding_id: actor.binding_id.clone(),
+            action: actor.action,
+            idempotency_key,
+            outcome_code,
+        }
+    }
+
+    pub fn actor_name(&self) -> &str {
+        &self.actor_name
+    }
+
+    pub fn binding_id(&self) -> &str {
+        &self.binding_id
+    }
+
+    pub fn action(&self) -> GithubSyncOperatorAction {
+        self.action
+    }
+
+    pub fn idempotency_key(&self) -> &str {
+        self.idempotency_key.as_str()
+    }
+
+    pub fn outcome_code(&self) -> OperatorAuditOutcomeCode {
+        self.outcome_code
+    }
+}
+
 /// Mount `[github_sync]` operator HTTP routes under `/api/v1` (`OX-15`).
 pub fn routers() -> OpenApiRouter<MonoApiServiceState> {
     OpenApiRouter::new().routes(routes!(get_binding_status))
@@ -1332,6 +1463,64 @@ mod tests {
             assert!(
                 props.contains_key(required_field),
                 "missing status observation field '{required_field}' in OpenAPI schema: {schema}"
+            );
+        }
+    }
+
+    /// `OX-111` VER-1:
+    /// - AC-1: audit DTO allowlist contains strictly `actor_name`, `binding_id`,
+    ///   `action`, `idempotency_key`, and closed `outcome_code`.
+    /// - AC-2: constructor accepts ONLY `&AuthorizedOperator`, validated
+    ///   `OperatorAuditIdempotencyKey`, and closed `OperatorAuditOutcomeCode`
+    ///   (no generic internal objects).
+    /// - AC-3: unvalidated external diagnostic strings, whitespace/newlines,
+    ///   PAT/PEM/stderr markers are rejected at key validation time.
+    #[test]
+    fn operator_audit_dto_allowlist_and_constructor() {
+        use super::{
+            AuthorizedOperator, OperatorAuditIdempotencyKey, OperatorAuditOutcomeCode,
+            OperatorAuditRecord,
+        };
+
+        assert_eq!(
+            OperatorAuditRecord::ALLOWLISTED_FIELDS,
+            [
+                "actor_name",
+                "binding_id",
+                "action",
+                "idempotency_key",
+                "outcome_code",
+            ]
+        );
+
+        let actor = AuthorizedOperator {
+            actor_name: "ops-oncall".to_owned(),
+            binding_id: "core".to_owned(),
+            action: GithubSyncOperatorAction::Abort,
+        };
+        let key = OperatorAuditIdempotencyKey::parse("abort:core:gen-3").expect("valid key");
+        let record = OperatorAuditRecord::new(&actor, key, OperatorAuditOutcomeCode::Aborted);
+
+        assert_eq!(record.actor_name(), "ops-oncall");
+        assert_eq!(record.binding_id(), "core");
+        assert_eq!(record.action(), GithubSyncOperatorAction::Abort);
+        assert_eq!(record.idempotency_key(), "abort:core:gen-3");
+        assert_eq!(record.outcome_code().as_str(), "aborted");
+
+        // AC-3: reject unvalidated diagnostic strings, control/whitespace, PATs, PEMs, stderr.
+        for bad in [
+            "",
+            &"a".repeat(129),
+            "remote: fatal: unpack error\n",
+            "abort with spaces",
+            "ghp_1234567890abcdef",
+            "github_pat_secretvalue",
+            "-----BEGIN_OPENSSH_PRIVATE_KEY-----",
+            "stderr_raw_diagnostic",
+        ] {
+            assert!(
+                OperatorAuditIdempotencyKey::parse(bad).is_err(),
+                "must reject unvalidated diagnostic/secret input: {bad:?}"
             );
         }
     }
