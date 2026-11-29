@@ -207,6 +207,194 @@ pub fn github_sync_event_id(
     Uuid::from_bytes(bytes)
 }
 
+/// Named projection error returned when an immutable sync transition snapshot
+/// cannot produce [`SafeSyncEventFields`] (`OX-138` AC-4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncEventFieldProjectionError {
+    MissingCanonicalPath,
+    InvalidCanonicalPath,
+    MissingBindingId,
+    InvalidOid { field: &'static str },
+}
+
+impl std::fmt::Display for SyncEventFieldProjectionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingCanonicalPath => write!(f, "missing canonical path for sync event"),
+            Self::InvalidCanonicalPath => write!(f, "invalid canonical path for sync event"),
+            Self::MissingBindingId => write!(f, "missing or invalid binding_id for sync event"),
+            Self::InvalidOid { field } => write!(f, "invalid hex OID in sync event field {field}"),
+        }
+    }
+}
+
+impl std::error::Error for SyncEventFieldProjectionError {}
+
+/// Immutable input snapshot of a committed GitHub sync transition projected into
+/// [`SafeSyncEventFields`] (`OX-138`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SyncTransitionSnapshot<'a> {
+    pub binding_id: &'a str,
+    pub path: Option<&'a str>,
+    pub outbox_row_id: Option<i64>,
+    pub reason: Option<&'a str>,
+    pub old_oid: Option<&'a str>,
+    pub new_oid: Option<&'a str>,
+    pub observed_remote_oid: Option<&'a str>,
+}
+
+/// Allowlisted, validated field projection for `github_sync.state_changed`
+/// (`OX-138` AC-1..AC-4).
+///
+/// Sealed fields ensure downstream payload builders (`OX-88`) receive only
+/// validated binding ID, canonical path, optional outbox row ID, redacted safe
+/// reason, and validated hex OIDs — never credentials, URLs, stderr, or pack bytes.
+/// Generates no `event_id`, JSON, or logs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SafeSyncEventFields {
+    binding_id: String,
+    path: String,
+    outbox_row_id: Option<i64>,
+    reason: Option<String>,
+    old_oid: Option<String>,
+    new_oid: Option<String>,
+    observed_remote_oid: Option<String>,
+}
+
+impl SafeSyncEventFields {
+    pub fn binding_id(&self) -> &str {
+        &self.binding_id
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn outbox_row_id(&self) -> Option<i64> {
+        self.outbox_row_id
+    }
+
+    pub fn reason(&self) -> Option<&str> {
+        self.reason.as_deref()
+    }
+
+    pub fn old_oid(&self) -> Option<&str> {
+        self.old_oid.as_deref()
+    }
+
+    pub fn new_oid(&self) -> Option<&str> {
+        self.new_oid.as_deref()
+    }
+
+    pub fn observed_remote_oid(&self) -> Option<&str> {
+        self.observed_remote_oid.as_deref()
+    }
+}
+
+fn validate_optional_sync_oid(
+    raw: Option<&str>,
+    field: &'static str,
+) -> Result<Option<String>, SyncEventFieldProjectionError> {
+    match raw {
+        None => Ok(None),
+        Some(oid) => {
+            if !oid.is_empty()
+                && oid.len() <= 64
+                && oid
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            {
+                Ok(Some(oid.to_owned()))
+            } else {
+                Err(SyncEventFieldProjectionError::InvalidOid { field })
+            }
+        }
+    }
+}
+
+fn sanitize_sync_event_reason(raw: Option<&str>) -> Option<String> {
+    let text = raw?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let lowered = text.to_ascii_lowercase();
+    let is_tainted = text.len() > 128
+        || text.bytes().any(|b| b.is_ascii_control())
+        || [
+            "ghp_",
+            "github_pat_",
+            "gho_",
+            "begin ",
+            "private key",
+            "openssh",
+            "bearer ",
+            "basic ",
+            "vault://",
+            "https://",
+            "http://",
+            "ssh://",
+            "git@",
+            "://",
+            "stderr",
+            "fatal:",
+            "remote:",
+            "pack\0",
+            "packfile",
+        ]
+        .iter()
+        .any(|needle| lowered.contains(needle));
+    if is_tainted {
+        return Some("redacted_reason".to_owned());
+    }
+    if text
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b':'))
+    {
+        Some(text.to_owned())
+    } else {
+        Some("redacted_reason".to_owned())
+    }
+}
+
+/// Project an immutable [`SyncTransitionSnapshot`] into [`SafeSyncEventFields`]
+/// (`OX-138` AC-1..AC-4).
+pub fn project_safe_sync_event_fields(
+    snapshot: &SyncTransitionSnapshot<'_>,
+) -> Result<SafeSyncEventFields, SyncEventFieldProjectionError> {
+    let raw_path = snapshot
+        .path
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .ok_or(SyncEventFieldProjectionError::MissingCanonicalPath)?;
+    validate_canonical_path(raw_path)
+        .map_err(|_| SyncEventFieldProjectionError::InvalidCanonicalPath)?;
+
+    let binding_id = snapshot.binding_id.trim();
+    if binding_id.is_empty()
+        || binding_id.len() > 64
+        || !binding_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
+        return Err(SyncEventFieldProjectionError::MissingBindingId);
+    }
+
+    let old_oid = validate_optional_sync_oid(snapshot.old_oid, "old_oid")?;
+    let new_oid = validate_optional_sync_oid(snapshot.new_oid, "new_oid")?;
+    let observed_remote_oid =
+        validate_optional_sync_oid(snapshot.observed_remote_oid, "observed_remote_oid")?;
+
+    Ok(SafeSyncEventFields {
+        binding_id: binding_id.to_owned(),
+        path: raw_path.to_owned(),
+        outbox_row_id: snapshot.outbox_row_id,
+        reason: sanitize_sync_event_reason(snapshot.reason),
+        old_oid,
+        new_oid,
+        observed_remote_oid,
+    })
+}
+
 #[derive(Clone)]
 pub struct StorageEventEmitter {
     inner: Arc<Inner>,
@@ -2036,6 +2224,104 @@ mod tests {
         );
         assert_eq!(poll_park_1, poll_park_1_retry);
         assert_ne!(poll_park_1, poll_park_2);
+    }
+
+    /// `OX-138` VER-1 (AC-1..AC-4):
+    /// - Preserves binding_id, canonical path, optional outbox_row_id, safe reason,
+    ///   and distinct old_oid / new_oid / observed_remote_oid.
+    /// - Redacts sensitive reason strings (tokens, keys, credentialed URLs, stderr, raw pack).
+    /// - Returns named `MissingCanonicalPath` / `InvalidCanonicalPath` errors when
+    ///   canonical path is absent or malformed (never yields `SafeSyncEventFields`).
+    #[test]
+    fn github_sync_safe_fields_projection() {
+        let oid_old = "1".repeat(40);
+        let oid_new = "2".repeat(40);
+        let oid_obs = "3".repeat(40);
+
+        let snap = SyncTransitionSnapshot {
+            binding_id: "core-sync",
+            path: Some("/project/core"),
+            outbox_row_id: Some(99),
+            reason: Some("remote_diverged"),
+            old_oid: Some(&oid_old),
+            new_oid: Some(&oid_new),
+            observed_remote_oid: Some(&oid_obs),
+        };
+        let fields = project_safe_sync_event_fields(&snap).expect("valid projection");
+        assert_eq!(fields.binding_id(), "core-sync");
+        assert_eq!(fields.path(), "/project/core");
+        assert_eq!(fields.outbox_row_id(), Some(99));
+        assert_eq!(fields.reason(), Some("remote_diverged"));
+        assert_eq!(fields.old_oid(), Some(oid_old.as_str()));
+        assert_eq!(fields.new_oid(), Some(oid_new.as_str()));
+        assert_eq!(fields.observed_remote_oid(), Some(oid_obs.as_str()));
+
+        // Optional fields absent (e.g., poll-only park with no outbox or new_oid).
+        let minimal = project_safe_sync_event_fields(&SyncTransitionSnapshot {
+            binding_id: "core-sync",
+            path: Some("/project/core"),
+            outbox_row_id: None,
+            reason: None,
+            old_oid: None,
+            new_oid: None,
+            observed_remote_oid: Some(&oid_obs),
+        })
+        .expect("minimal projection");
+        assert_eq!(minimal.outbox_row_id(), None);
+        assert_eq!(minimal.reason(), None);
+        assert_eq!(minimal.old_oid(), None);
+        assert_eq!(minimal.new_oid(), None);
+        assert_eq!(minimal.observed_remote_oid(), Some(oid_obs.as_str()));
+
+        // Tainted reason (credentials / URL / stderr / pack marker) is redacted.
+        for tainted in [
+            "ghp_secret_token_123",
+            "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "https://user:pass@github.com/acme/repo.git",
+            "remote: fatal: unpack failed stderr",
+            "raw PACK\0 bytes",
+        ] {
+            let projected = project_safe_sync_event_fields(&SyncTransitionSnapshot {
+                reason: Some(tainted),
+                ..snap.clone()
+            })
+            .expect("tainted reason redacted");
+            assert_eq!(projected.reason(), Some("redacted_reason"));
+        }
+
+        // AC-4: Missing or non-canonical path returns named error, no SafeSyncEventFields.
+        assert_eq!(
+            project_safe_sync_event_fields(&SyncTransitionSnapshot {
+                path: None,
+                ..snap.clone()
+            }),
+            Err(SyncEventFieldProjectionError::MissingCanonicalPath)
+        );
+        assert_eq!(
+            project_safe_sync_event_fields(&SyncTransitionSnapshot {
+                path: Some(""),
+                ..snap.clone()
+            }),
+            Err(SyncEventFieldProjectionError::MissingCanonicalPath)
+        );
+        for bad_path in ["project/core", "/project/core/", "/project/../core"] {
+            assert_eq!(
+                project_safe_sync_event_fields(&SyncTransitionSnapshot {
+                    path: Some(bad_path),
+                    ..snap.clone()
+                }),
+                Err(SyncEventFieldProjectionError::InvalidCanonicalPath)
+            );
+        }
+
+        // Invalid OID rejected with named field error.
+        assert_eq!(
+            project_safe_sync_event_fields(&SyncTransitionSnapshot {
+                new_oid: Some("NOT-HEX"),
+                ..snap.clone()
+            }),
+            Err(SyncEventFieldProjectionError::InvalidOid { field: "new_oid" })
+        );
     }
 }
 
