@@ -377,4 +377,4 @@ mega2 --config maintenance.toml traces prepare-legacy-capture --action revoke-dm
 
 ### GitHub 出站同步 Operator API
 
-storage-only HTTP 服务在 `/api/v1/github-sync/bindings/{id}/status` 提供只读状态查询（`OX-15`）。请求必须携带 `[[github_sync.operator_tokens]]` 中配置的 operator token（支持 `Authorization: Bearer <token>` 或 `Authorization: Basic <base64(user:token)>`），且范围同时覆盖目标 binding ID（或 `"*"`）与 `status` 动作；不接受 `git.push_tokens`、浏览器会话或 `push_auth = "none"`。该 GET 接口只读持久状态，绝不修改游标，也不发起 SSH 连接。
+storage-only HTTP 服务在 `/api/v1/github-sync/bindings/{id}/status` 提供只读状态查询（`OX-15`、`OX-77`）。请求必须携带 `[[github_sync.operator_tokens]]` 中配置的 operator token（支持 `Authorization: Bearer <token>` 或 `Authorization: Basic <base64(user:token)>`），且范围同时覆盖目标 binding ID（或 `"*"`）与 `status` 动作；不接受 `git.push_tokens`、浏览器会话或 `push_auth = "none"`。响应返回 `binding_id`、`state`、`reason`、本地原生 `main` OID（`local_main_oid`）以及最近一次持久化远端 tip 观察（`last_observed_remote_tip`、`observed_at`，无观察时返回 `null`）。远端 tip 仅代表持久游标中的历史观察，不在 GET 内实时 SSH advertise，也不暗示实时新鲜度；已授权但未知的 binding ID 返回 `404`。

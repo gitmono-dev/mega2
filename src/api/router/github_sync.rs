@@ -18,7 +18,9 @@ use crate::{
     callisto::github_sync_cursor,
     common::errors::{GithubSyncOperatorError, GithubSyncOperatorErrorDto},
     config::{GithubSyncConfig, GithubSyncOperatorAction, GithubSyncOperatorToken},
-    jupiter::storage::github_sync_cursor::GithubSyncCursorStorage,
+    jupiter::storage::github_sync_cursor::{
+        GithubSyncCursorStorage, PersistedRemoteTipObservation,
+    },
 };
 
 /// Frozen Q7 state machine values for outbound GitHub sync bindings (`OX-101` AC-1).
@@ -60,6 +62,49 @@ impl GithubSyncStatusCoreDto {
             binding_id,
             state,
             reason,
+        }
+    }
+}
+
+/// Operator status HTTP response DTO extending [`GithubSyncStatusCoreDto`] with
+/// read-only tip observations (`OX-77` AC-1..AC-3).
+///
+/// `last_observed_remote_tip` and `observed_at` reflect ONLY the most recent
+/// persisted cursor observation — GET never runs live SSH `advertise` and does
+/// not imply real-time freshness.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct GithubSyncStatusResponseDto {
+    pub binding_id: String,
+    pub state: GithubSyncBindingState,
+    pub reason: Option<String>,
+    /// Current local native `main` commit OID at the binding's monorepo path,
+    /// or `null` if the path has no materialized native `main` ref.
+    pub local_main_oid: Option<String>,
+    /// Persisted last-observed remote `refs/heads/main` tip from cursor state
+    /// (not a live SSH probe), or `null` when never observed.
+    pub last_observed_remote_tip: Option<String>,
+    /// RFC 3339 timestamp of the last persisted remote tip observation, or
+    /// `null` when never observed.
+    pub observed_at: Option<String>,
+}
+
+impl GithubSyncStatusResponseDto {
+    pub fn from_parts(
+        core: GithubSyncStatusCoreDto,
+        local_main_oid: Option<String>,
+        observation: Option<PersistedRemoteTipObservation>,
+    ) -> Self {
+        let (last_observed_remote_tip, observed_at) = match observation {
+            Some(obs) => (Some(obs.remote_tip), Some(obs.observed_at)),
+            None => (None, None),
+        };
+        Self {
+            binding_id: core.binding_id,
+            state: core.state,
+            reason: core.reason,
+            local_main_oid,
+            last_observed_remote_tip,
+            observed_at,
         }
     }
 }
@@ -238,11 +283,11 @@ pub fn authorize_operator_request(
 }
 
 /// Read-only operator status endpoint for one configured `[github_sync]` binding
-/// (`OX-15` AC-1..AC-3).
+/// (`OX-15` AC-1..AC-3, `OX-77` AC-1..AC-4).
 ///
 /// Reuses `OX-37` token scope guard and `OX-76` error projection, reads only
-/// persisted cursor state (never mutates cursor rows and never initiates SSH /
-/// receive-pack), and returns the allowlisted `OX-101` DTO.
+/// persisted cursor state and local native `main` ref (never mutates cursor rows
+/// and never initiates SSH / receive-pack), and returns `GithubSyncStatusResponseDto`.
 #[utoipa::path(
     get,
     path = "/github-sync/bindings/{id}/status",
@@ -250,7 +295,7 @@ pub fn authorize_operator_request(
         ("id" = String, Path, description = "Configured github_sync binding ID")
     ),
     responses(
-        (status = 200, description = "Binding status", body = GithubSyncStatusCoreDto),
+        (status = 200, description = "Binding status and persisted tip observations (non-live)", body = GithubSyncStatusResponseDto),
         (status = 401, description = "Missing or unknown operator token", body = GithubSyncOperatorErrorDto),
         (status = 403, description = "Operator token lacks binding or action scope", body = GithubSyncOperatorErrorDto),
         (status = 404, description = "Unknown binding ID", body = GithubSyncOperatorErrorDto),
@@ -261,7 +306,7 @@ pub async fn get_binding_status(
     State(state): State<MonoApiServiceState>,
     Path(binding_id): Path<String>,
     headers: HeaderMap,
-) -> Result<Json<GithubSyncStatusCoreDto>, GithubSyncOperatorError> {
+) -> Result<Json<GithubSyncStatusResponseDto>, GithubSyncOperatorError> {
     let config = state.storage.config();
     let _actor = authorize_operator_request(
         &config.github_sync,
@@ -270,25 +315,34 @@ pub async fn get_binding_status(
         GithubSyncOperatorAction::Status,
     )?;
 
-    if !config
+    let binding = config
         .github_sync
         .bindings
         .iter()
-        .any(|b| b.id == binding_id)
-    {
-        return Err(GithubSyncOperatorError::UnknownBinding);
-    }
+        .find(|b| b.id == binding_id)
+        .ok_or(GithubSyncOperatorError::UnknownBinding)?;
 
-    let cursor_storage = GithubSyncCursorStorage::new(state.storage.mono_storage().base.clone());
+    let mono = state.storage.mono_storage();
+    let local_main_oid = mono
+        .get_main_ref(&binding.path)
+        .await
+        .map_err(|_| GithubSyncOperatorError::Internal)?
+        .map(|r| r.ref_commit_hash);
+
+    let cursor_storage = GithubSyncCursorStorage::new(mono.base.clone());
     let cursor = cursor_storage
         .get_cursor(&binding_id)
         .await
         .map_err(|_| GithubSyncOperatorError::Internal)?;
 
-    Ok(Json(project_binding_status_core(
-        &binding_id,
-        config.github_sync.enabled,
-        cursor.as_ref(),
+    let core =
+        project_binding_status_core(&binding_id, config.github_sync.enabled, cursor.as_ref());
+    let observation = GithubSyncCursorStorage::extract_last_observed_remote_tip(cursor.as_ref());
+
+    Ok(Json(GithubSyncStatusResponseDto::from_parts(
+        core,
+        local_main_oid,
+        observation,
     )))
 }
 
@@ -1067,5 +1121,218 @@ mod tests {
             "GET status must never dial SSH or initiate receive-pack"
         );
         accept_task.abort();
+    }
+
+    /// `OX-77` VER-1:
+    /// - AC-1: includes local native `main` OID (`local_main_oid`).
+    /// - AC-2: includes persisted `last_observed_remote_tip` and `observed_at`
+    ///   (explicit `null` when never observed).
+    /// - AC-3: never performs live SSH advertise on GET.
+    /// - AC-4: authorized token querying unknown binding ID returns 404.
+    #[tokio::test]
+    async fn status_tip_observation() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use axum::{body::Body, http::Request};
+        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+        use tower::ServiceExt;
+
+        use super::routers;
+        use crate::{
+            callisto::mega_refs, common::utils::MEGA_BRANCH_NAME,
+            jupiter::storage::base_storage::StorageConnector,
+        };
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind sentinel");
+        let ssh_addr = listener.local_addr().expect("addr");
+        let ssh_dials = Arc::new(AtomicUsize::new(0));
+        let dials_srv = Arc::clone(&ssh_dials);
+        let accept_task = tokio::spawn(async move {
+            while listener.accept().await.is_ok() {
+                dials_srv.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let sync_cfg = GithubSyncConfig {
+            enabled: true,
+            ssh_host: ssh_addr.to_string(),
+            ssh_user: "git".to_owned(),
+            bindings: vec![GithubSyncBinding {
+                id: "core".to_owned(),
+                path: "/project/core".to_owned(),
+                remote: "acme/core".to_owned(),
+            }],
+            operator_tokens: vec![GithubSyncOperatorToken {
+                name: "ops-wildcard-ro".to_owned(),
+                token: "ox77-secret-wildcard-ro".to_owned(),
+                bindings: vec!["*".to_owned()],
+                actions: vec!["status".to_owned()],
+            }],
+            ..GithubSyncConfig::default()
+        };
+
+        let state = build_test_api_state(dir.path(), sync_cfg).await;
+        let app = utoipa_axum::router::OpenApiRouter::new()
+            .nest("/api/v1", routers())
+            .with_state(state.clone())
+            .split_for_parts()
+            .0;
+
+        // Case 1: No local ref & no persisted cursor observation -> explicit nulls.
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/github-sync/bindings/core/status")
+                    .header(AUTHORIZATION, "Bearer ox77-secret-wildcard-ro")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["binding_id"], "core");
+        assert!(body["local_main_oid"].is_null());
+        assert!(body["last_observed_remote_tip"].is_null());
+        assert!(body["observed_at"].is_null());
+
+        // Case 2: Seed native local `main` ref + persisted cursor observation.
+        let local_oid = "1".repeat(40);
+        let remote_oid = "2".repeat(40);
+        let now = chrono::Utc::now().naive_utc();
+        state
+            .storage
+            .mono_storage()
+            .save_refs(
+                mega_refs::Model {
+                    id: 7701,
+                    path: "/project/core".to_owned(),
+                    ref_name: MEGA_BRANCH_NAME.to_owned(),
+                    ref_commit_hash: local_oid.clone(),
+                    ref_tree_hash: "3".repeat(40),
+                    created_at: now,
+                    updated_at: now,
+                    is_cl: false,
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        let mono = state.storage.mono_storage();
+        mono.base
+            .get_connection()
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "INSERT INTO github_sync_cursor \
+                     (binding_id, path, remote, last_pushed, generation, state) \
+                 VALUES ('core', '/project/core', 'acme/core', $1, 4, 'idle')",
+                [remote_oid.clone().into()],
+            ))
+            .await
+            .unwrap();
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/github-sync/bindings/core/status")
+                    .header(AUTHORIZATION, "Bearer ox77-secret-wildcard-ro")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(body["local_main_oid"], local_oid);
+        assert_eq!(body["last_observed_remote_tip"], remote_oid);
+        assert!(
+            body["observed_at"]
+                .as_str()
+                .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+                .is_some(),
+            "observed_at must be a valid RFC 3339 timestamp: {body}"
+        );
+
+        // AC-4: Authorized wildcard token querying unknown binding ID -> 404.
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/v1/github-sync/bindings/does-not-exist/status")
+                    .header(AUTHORIZATION, "Bearer ox77-secret-wildcard-ro")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        let err_body: serde_json::Value = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(err_body["code"], "unknown_binding");
+
+        // AC-3: Zero SSH connections attempted during GET status.
+        assert_eq!(ssh_dials.load(Ordering::SeqCst), 0);
+        accept_task.abort();
+    }
+
+    /// `OX-77` VER-2: OpenAPI status route & schema expose `local_main_oid`,
+    /// `last_observed_remote_tip`, `observed_at`, and 404 response.
+    #[test]
+    fn status_openapi_observation_shape() {
+        use utoipa::OpenApi;
+
+        let doc = utoipa_axum::router::OpenApiRouter::with_openapi(
+            crate::api::api_doc::ApiDoc::openapi(),
+        )
+        .nest("/api/v1", super::routers())
+        .split_for_parts()
+        .1;
+        let json = serde_json::to_value(&doc).expect("serialize openapi");
+        let get_op = &json["paths"]["/api/v1/github-sync/bindings/{id}/status"]["get"];
+        assert!(
+            get_op.is_object(),
+            "status GET path must appear in OpenAPI: {json}"
+        );
+        assert!(get_op["responses"]["200"].is_object());
+        assert!(get_op["responses"]["404"].is_object());
+
+        let schema = &json["components"]["schemas"]["GithubSyncStatusResponseDto"];
+        let props = schema["properties"]
+            .as_object()
+            .expect("GithubSyncStatusResponseDto properties");
+        for required_field in [
+            "binding_id",
+            "state",
+            "reason",
+            "local_main_oid",
+            "last_observed_remote_tip",
+            "observed_at",
+        ] {
+            assert!(
+                props.contains_key(required_field),
+                "missing status observation field '{required_field}' in OpenAPI schema: {schema}"
+            );
+        }
     }
 }

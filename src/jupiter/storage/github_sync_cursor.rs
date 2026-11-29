@@ -363,9 +363,35 @@ const INTENT_COLUMNS: &str = "\
     intent_id, outbox_row_id, binding_id, remote, local_oid, remote_old, \
     config_identity, status, created_at, completed_at";
 
+/// Last persisted remote tip observation derived purely from `github_sync_cursor`
+/// (`OX-77` AC-2/AC-3). Never implies live SSH freshness.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PersistedRemoteTipObservation {
+    pub remote_tip: String,
+    pub observed_at: String,
+}
+
 impl GithubSyncCursorStorage {
     pub fn new(base: BaseStorage) -> Self {
         Self { base }
+    }
+
+    /// Extract the last persisted remote tip observation from a cursor snapshot
+    /// without touching SSH (`OX-77` AC-2/AC-3). Returns `None` when no remote
+    /// tip has ever been observed for this binding.
+    pub fn extract_last_observed_remote_tip(
+        cursor: Option<&github_sync_cursor::Model>,
+    ) -> Option<PersistedRemoteTipObservation> {
+        let cur = cursor?;
+        let tip = cur
+            .in_flight_remote_old
+            .as_deref()
+            .or(cur.last_pushed.as_deref())
+            .filter(|s| !s.is_empty())?;
+        Some(PersistedRemoteTipObservation {
+            remote_tip: tip.to_owned(),
+            observed_at: cur.updated_at.to_rfc3339(),
+        })
     }
 
     async fn upsert_intent_record_in_txn<C: ConnectionTrait>(

@@ -1063,7 +1063,10 @@ Frozen states (DEP-01 must not invent others):
 and allowlisted `GithubSyncStatusCoreDto { binding_id, state, reason }`
 registered in `ApiDoc` OpenAPI components; mounted at read-only
 `GET /api/v1/github-sync/bindings/{id}/status` by `OX-15` in
-`http_server::storage_only_api_v1` without DB writes or SSH I/O). Operator abort of `idle` is a no-op 200.
+`http_server::storage_only_api_v1` without DB writes or SSH I/O, extended by
+`OX-77` (`GithubSyncStatusResponseDto`) with `local_main_oid` and persisted
+`last_observed_remote_tip` / `observed_at` (non-live, `null` when unobserved,
+404 on unknown binding ID)). Operator abort of `idle` is a no-op 200.
 
 It is **not** a GitHub update. It cancels the local pack (GS-18
 token+drop), leaves `last_pushed` unchanged, and does not invent a

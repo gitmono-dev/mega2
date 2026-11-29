@@ -36,6 +36,7 @@ pub const GITHUB_SYNC_TAG: &str = "GitHub Sync Operator";
 #[openapi(components(schemas(
     crate::common::errors::GithubSyncOperatorErrorDto,
     crate::api::router::github_sync::GithubSyncBindingState,
-    crate::api::router::github_sync::GithubSyncStatusCoreDto
+    crate::api::router::github_sync::GithubSyncStatusCoreDto,
+    crate::api::router::github_sync::GithubSyncStatusResponseDto
 )))]
 pub struct ApiDoc;
