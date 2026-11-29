@@ -14978,3 +14978,191 @@ async fn live_manifest_persisted_before_create() {
 
     srv.abort();
 }
+
+/// `OX-144` VER-1 (AC-1..AC-5):
+/// - Atomically commits `OX-225` create=201 `RepoIdentityProof` (`repo_id`,
+///   `repo_node_id`, and `repo_id_state = "confirmed_201"`) into an `OX-143`
+///   pre-create manifest in a single fsynced version.
+/// - Rejects non-create=201 (GET-sourced) proofs and pre-create identity
+///   mismatches; mid-commit failure leaves the manifest cleanly `unconfirmed`
+///   with zero half-confirmed fields.
+/// - Conflicting repo replay against an already-confirmed manifest is blocked
+///   without overwriting the committed record.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_create_201_manifest_commit() {
+    use std::io::Write;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_root = tempfile::TempDir::new().expect("run root tempdir");
+
+    let run_mode =
+        |mode: &str, input: serde_json::Value, fault: Option<&str>| -> (bool, String, String) {
+            let mut cmd = std::process::Command::new(&script);
+            cmd.arg(mode)
+                .env("MEGA_TEST_GITHUB_RUN_ROOT", run_root.path())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped());
+            if let Some(f) = fault {
+                cmd.env("MEGA_TEST_GITHUB_FAULT_CONFIRM_STEP", f);
+            }
+            let mut child = cmd.spawn().expect("spawn mode");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(input.to_string().as_bytes())
+                .unwrap();
+            let out = child.wait_with_output().expect("wait mode");
+            (
+                out.status.success(),
+                String::from_utf8_lossy(&out.stdout).into_owned(),
+                String::from_utf8_lossy(&out.stderr).into_owned(),
+            )
+        };
+
+    let uuid = "14400000-1111-4222-8333-444444444444";
+    let repo_name = format!("mega2-gs-live-{uuid}");
+
+    // Seed an OX-143 durable pre-create manifest.
+    let (ok_seed, seed_out, seed_err) = run_mode(
+        "--persist-precreate-manifest-gate",
+        serde_json::json!({
+            "kind": "PrecreateManifestSafeDto",
+            "run_uuid": uuid,
+            "reusable": false,
+            "namespace_kind": "personal",
+            "canonical_owner": "Alice-Dev",
+            "repo_name": repo_name,
+            "created_at": "2026-11-30T05:25:00Z",
+            "deploy_key_public_fingerprint": "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
+            "repo_id_state": "unconfirmed",
+            "repo_id": null,
+            "repo_node_id": null,
+            "key_id_state": "unconfirmed",
+            "key_id": null,
+            "remote_delete_allowed": false,
+        }),
+        None,
+    );
+    assert!(ok_seed, "stderr={seed_err}");
+    let seed: serde_json::Value = serde_json::from_str(&seed_out).expect("seed json");
+    let manifest_path = seed["manifest_path"].as_str().expect("manifest_path");
+
+    let valid_proof = serde_json::json!({
+        "kind": "RepoIdentityProof",
+        "source": "create_201",
+        "run_uuid": uuid,
+        "repo_id": 144001,
+        "node_id": "R_kgDOOX144OK",
+        "owner": "Alice-Dev",
+        "repo_name": repo_name,
+        "full_name": format!("Alice-Dev/{repo_name}"),
+    });
+
+    // AC-1: GET-sourced proof cannot trigger confirmation write.
+    let (ok_get, out_get, err_get) = run_mode(
+        "--commit-create-201-manifest",
+        serde_json::json!({
+            "manifest_path": manifest_path,
+            "proof": {
+                "kind": "RepoIdentityProof",
+                "source": "get_200",
+                "run_uuid": uuid,
+                "repo_id": 144001,
+                "node_id": "R_kgDOOX144OK",
+                "owner": "Alice-Dev",
+                "repo_name": repo_name,
+                "full_name": format!("Alice-Dev/{repo_name}"),
+            },
+        }),
+        None,
+    );
+    assert!(!ok_get);
+    assert_eq!(out_get.trim(), "null");
+    assert!(err_get.contains("guard_reason=non_create_201_proof"));
+
+    // AC-2: Proof with mismatched repo_name / owner / run_uuid is rejected.
+    let (ok_mis, _out_mis, err_mis) = run_mode(
+        "--commit-create-201-manifest",
+        serde_json::json!({
+            "manifest_path": manifest_path,
+            "proof": {
+                "kind": "RepoIdentityProof",
+                "source": "create_201",
+                "run_uuid": uuid,
+                "repo_id": 144001,
+                "node_id": "R_kgDOOX144OK",
+                "owner": "Other-Owner",
+                "repo_name": repo_name,
+                "full_name": format!("Other-Owner/{repo_name}"),
+            },
+        }),
+        None,
+    );
+    assert!(!ok_mis);
+    assert!(err_mis.contains("guard_reason=manifest_owner_mismatch"));
+
+    // AC-3 & AC-4: Mid-commit failure leaves manifest untouched (unconfirmed, no half-confirmed fields).
+    let (ok_fault, _out_fault, err_fault) = run_mode(
+        "--commit-create-201-manifest",
+        serde_json::json!({
+            "manifest_path": manifest_path,
+            "proof": valid_proof,
+        }),
+        Some("temp_file_fsync"),
+    );
+    assert!(!ok_fault);
+    assert!(err_fault.contains("guard_reason=temp_file_fsync_failed"));
+    let after_fault: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(manifest_path).unwrap()).unwrap();
+    assert_eq!(after_fault["repo_id_state"], "unconfirmed");
+    assert!(after_fault["repo_id"].is_null());
+    assert!(after_fault["repo_node_id"].is_null());
+
+    // AC-3 & AC-4: Clean atomic commit writes repo_id, repo_node_id, and confirmed_201 together.
+    let (ok_commit, commit_out, commit_err) = run_mode(
+        "--commit-create-201-manifest",
+        serde_json::json!({
+            "manifest_path": manifest_path,
+            "proof": valid_proof,
+        }),
+        None,
+    );
+    assert!(ok_commit, "stderr={commit_err}");
+    let commit_res: serde_json::Value = serde_json::from_str(&commit_out).expect("commit json");
+    assert_eq!(commit_res["status"], "committed");
+
+    let persisted: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(manifest_path).unwrap()).unwrap();
+    assert_eq!(persisted["repo_id_state"], "confirmed_201");
+    assert_eq!(persisted["repo_id"], 144001);
+    assert_eq!(persisted["repo_node_id"], "R_kgDOOX144OK");
+
+    // AC-5: Conflicting replay against already-confirmed manifest is blocked without overwriting.
+    let (ok_replay, _out_replay, err_replay) = run_mode(
+        "--commit-create-201-manifest",
+        serde_json::json!({
+            "manifest_path": manifest_path,
+            "proof": {
+                "kind": "RepoIdentityProof",
+                "source": "create_201",
+                "run_uuid": uuid,
+                "repo_id": 999999,
+                "node_id": "R_kgDOFORGED",
+                "owner": "Alice-Dev",
+                "repo_name": repo_name,
+                "full_name": format!("Alice-Dev/{repo_name}"),
+            },
+        }),
+        None,
+    );
+    assert!(!ok_replay, "conflicting replay must be blocked");
+    assert!(err_replay.contains("guard_reason=confirmed_repo_replay_conflict"));
+
+    let persisted_after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(manifest_path).unwrap()).unwrap();
+    assert_eq!(persisted_after["repo_id"], 144001);
+    assert_eq!(persisted_after["repo_node_id"], "R_kgDOOX144OK");
+}

@@ -1442,6 +1442,153 @@ print(json.dumps({
 '
 }
 
+# OX-144 AC-1..AC-5: Atomically commit an OX-225 create=201 RepoIdentityProof
+# (repo_id, repo_node_id, repo_id_state=confirmed_201) into an OX-143 manifest
+# in a single fsynced atomic version. Rejects non-create=201 proofs, identity
+# mismatches with pre-create manifest, and conflicting replays against an
+# already-confirmed manifest. Zero remote REST requests.
+commit_create_201_repo_manifest_from_stdin() {
+    MEGA_FAULT_STEP="${MEGA_TEST_GITHUB_FAULT_CONFIRM_STEP:-}" python3 -c '
+import json, os, sys
+
+fault_step = os.environ.get("MEGA_FAULT_STEP", "")
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=confirm_repo_201 guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+manifest_path = env.get("manifest_path")
+proof = env.get("proof")
+if not isinstance(manifest_path, str) or not os.path.isfile(manifest_path):
+    fail("manifest_missing")
+
+# AC-1: Only OX-225 create=201 RepoIdentityProof may trigger confirmation write.
+if (
+    not isinstance(proof, dict)
+    or proof.get("kind") != "RepoIdentityProof"
+    or proof.get("source") != "create_201"
+):
+    fail("non_create_201_proof")
+
+p_uuid = proof.get("run_uuid")
+p_repo_id = proof.get("repo_id")
+p_node_id = proof.get("node_id")
+p_owner = proof.get("owner")
+p_repo_name = proof.get("repo_name")
+if (
+    not isinstance(p_uuid, str) or not p_uuid
+    or type(p_repo_id) is not int or p_repo_id <= 0
+    or not isinstance(p_node_id, str) or not p_node_id.strip() or p_node_id != p_node_id.strip()
+    or not isinstance(p_owner, str) or not p_owner
+    or not isinstance(p_repo_name, str) or not p_repo_name
+):
+    fail("incomplete_create_201_proof")
+
+try:
+    with open(manifest_path, "r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+except Exception:
+    fail("corrupt_manifest")
+
+if not isinstance(manifest, dict):
+    fail("corrupt_manifest")
+
+# AC-5: Existing confirmed record must never be overwritten by a different repo identity.
+if manifest.get("repo_id_state") == "confirmed_201":
+    if (
+        manifest.get("repo_id") != p_repo_id
+        or manifest.get("repo_node_id") != p_node_id
+        or manifest.get("run_uuid") != p_uuid
+        or manifest.get("repo_name") != p_repo_name
+        or str(manifest.get("canonical_owner", "")).lower() != p_owner.lower()
+    ):
+        fail("confirmed_repo_replay_conflict")
+    print(json.dumps({
+        "kind": "ConfirmedRepoManifestCommit",
+        "status": "already_confirmed_idempotent",
+        "manifest_path": os.path.abspath(manifest_path),
+        "manifest": manifest,
+    }))
+    sys.exit(0)
+
+if manifest.get("repo_id_state") != "unconfirmed":
+    fail("unexpected_repo_id_state")
+
+# AC-2: Proof identity must match the pre-create manifest identity.
+if manifest.get("run_uuid") != p_uuid:
+    fail("manifest_run_uuid_mismatch")
+if manifest.get("repo_name") != p_repo_name:
+    fail("manifest_repo_name_mismatch")
+m_owner = manifest.get("canonical_owner")
+if not isinstance(m_owner, str) or m_owner.lower() != p_owner.lower():
+    fail("manifest_owner_mismatch")
+
+# AC-3: Update repo_id, repo_node_id, and repo_id_state=confirmed_201 in ONE atomic version.
+updated = dict(manifest)
+updated["canonical_owner"] = p_owner
+updated["repo_id_state"] = "confirmed_201"
+updated["repo_id"] = p_repo_id
+updated["repo_node_id"] = p_node_id
+
+run_dir = os.path.dirname(os.path.abspath(manifest_path))
+tmp_path = os.path.join(run_dir, f".manifest.json.confirm.{os.getpid()}")
+payload_bytes = (json.dumps(updated, sort_keys=True) + "\n").encode("utf-8")
+
+# AC-4: Write 0600 temp file, fsync file, atomic rename, fsync directory.
+old_umask = os.umask(0o077)
+try:
+    if fault_step == "temp_write":
+        fail("temp_write_failed")
+    fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, payload_bytes)
+        if fault_step == "temp_file_fsync":
+            fail("temp_file_fsync_failed")
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+    if fault_step == "atomic_rename":
+        fail("atomic_rename_failed")
+    if fault_step == "run_dir_fsync":
+        # Simulate crash / unsynced directory entry: rename never became durable.
+        try:
+            os.unlink(tmp_path)
+        except OSError:
+            pass
+        fail("run_dir_fsync_failed")
+
+    os.replace(tmp_path, manifest_path)
+    fsync_dir(run_dir)
+finally:
+    os.umask(old_umask)
+
+print(json.dumps({
+    "kind": "ConfirmedRepoManifestCommit",
+    "status": "committed",
+    "manifest_path": os.path.abspath(manifest_path),
+    "manifest": updated,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -1455,7 +1602,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate)
+            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest)
                 mode="$1"
                 shift
                 ;;
@@ -1521,6 +1668,10 @@ main() {
     fi
     if [[ "$mode" == "--persist-precreate-manifest-gate" ]]; then
         persist_precreate_manifest_gate_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--commit-create-201-manifest" ]]; then
+        commit_create_201_repo_manifest_from_stdin
         exit 0
     fi
 
