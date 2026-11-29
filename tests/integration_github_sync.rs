@@ -12406,3 +12406,81 @@ async fn live_namespace_kind_guard() {
     rest_task.abort();
     ssh_task.abort();
 }
+
+/// `OX-97` VER-1 (AC-1..AC-2):
+/// - `personal` kind selects pure route `POST /user/repos` with zero REST/SSH requests.
+/// - `org` kind selects pure route `POST /orgs/{namespace}/repos` with zero REST/SSH requests.
+/// - Neither route echoes credentials or initiates network I/O.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_namespace_route_selection() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+
+    let rest_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock rest");
+    let rest_addr = rest_listener.local_addr().unwrap();
+    let ssh_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock ssh");
+    let ssh_addr = ssh_listener.local_addr().unwrap();
+
+    let rest_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ssh_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rest_hits_c = Arc::clone(&rest_hits);
+    let rest_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = rest_listener.accept().await {
+            rest_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let ssh_hits_c = Arc::clone(&ssh_hits);
+    let ssh_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = ssh_listener.accept().await {
+            ssh_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    let sentinel_pat = "ghp_ox97_secret_never_echo";
+
+    // AC-1: `personal` -> `POST /user/repos`.
+    let out_personal = std::process::Command::new(&script)
+        .arg("--preflight-route")
+        .env("MEGA_TEST_GITHUB_LIVE", "1")
+        .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+        .env("MEGA_TEST_GITHUB_NAMESPACE", "alice-dev")
+        .env("MEGA_TEST_GITHUB_NAMESPACE_KIND", "personal")
+        .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{rest_addr}"))
+        .env("MEGA_TEST_GITHUB_SSH_HOST", ssh_addr.to_string())
+        .output()
+        .expect("execute preflight-route personal");
+    assert!(out_personal.status.success());
+    let stdout_p = String::from_utf8_lossy(&out_personal.stdout);
+    let stderr_p = String::from_utf8_lossy(&out_personal.stderr);
+    assert_eq!(stdout_p.trim(), "create_route=POST /user/repos");
+    assert!(!stdout_p.contains(sentinel_pat) && !stderr_p.contains(sentinel_pat));
+
+    // AC-1: `org` -> `POST /orgs/{namespace}/repos`.
+    let out_org = std::process::Command::new(&script)
+        .arg("--preflight-route")
+        .env("MEGA_TEST_GITHUB_LIVE", "1")
+        .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+        .env("MEGA_TEST_GITHUB_NAMESPACE", "acme-org")
+        .env("MEGA_TEST_GITHUB_NAMESPACE_KIND", "org")
+        .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{rest_addr}"))
+        .env("MEGA_TEST_GITHUB_SSH_HOST", ssh_addr.to_string())
+        .output()
+        .expect("execute preflight-route org");
+    assert!(out_org.status.success());
+    let stdout_o = String::from_utf8_lossy(&out_org.stdout);
+    let stderr_o = String::from_utf8_lossy(&out_org.stderr);
+    assert_eq!(stdout_o.trim(), "create_route=POST /orgs/acme-org/repos");
+    assert!(!stdout_o.contains(sentinel_pat) && !stderr_o.contains(sentinel_pat));
+
+    // AC-2: Pure route selection sends zero REST/SSH requests.
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(rest_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(ssh_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+
+    rest_task.abort();
+    ssh_task.abort();
+}

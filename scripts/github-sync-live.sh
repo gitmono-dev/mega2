@@ -78,6 +78,29 @@ require_valid_namespace_kind() {
     esac
 }
 
+# OX-97 AC-1..AC-2: Pure route selection consuming OX-147's validated kind and
+# OX-149's validated namespace. Holds no REST client and sends zero requests.
+VALIDATED_CREATE_METHOD=""
+VALIDATED_CREATE_PATH=""
+select_create_repo_route() {
+    local kind="$1"
+    local namespace="$2"
+    case "$kind" in
+        personal)
+            VALIDATED_CREATE_METHOD="POST"
+            VALIDATED_CREATE_PATH="/user/repos"
+            ;;
+        org)
+            VALIDATED_CREATE_METHOD="POST"
+            VALIDATED_CREATE_PATH="/orgs/${namespace}/repos"
+            ;;
+        *)
+            emit_guard "route_select" "invalid_namespace_kind" "unexpected kind in pure route selector"
+            return 2
+            ;;
+    esac
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -90,7 +113,7 @@ main() {
     local mode="--live"
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind)
+            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route)
                 mode="$1"
                 shift
                 ;;
@@ -119,6 +142,14 @@ main() {
 
     if [[ "$mode" == "--preflight-namespace-kind" ]]; then
         printf 'namespace_kind=%s\n' "$VALIDATED_NAMESPACE_KIND"
+        exit 0
+    fi
+
+    # OX-97 AC-1..AC-2: Pure create-repo route selection (no network I/O).
+    select_create_repo_route "$VALIDATED_NAMESPACE_KIND" "$VALIDATED_NAMESPACE"
+
+    if [[ "$mode" == "--preflight-route" ]]; then
+        printf 'create_route=%s %s\n' "$VALIDATED_CREATE_METHOD" "$VALIDATED_CREATE_PATH"
         exit 0
     fi
 
