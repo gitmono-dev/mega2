@@ -8628,3 +8628,288 @@ async fn operator_sync_event_ineligible_outcomes_after_wiring() {
     drop_worker_db(&db_name).await;
     mega2_core::github_sync::clear_held();
 }
+
+struct StallingAdvertiseHandler {
+    user: String,
+    public: PublicKey,
+    exec_started: Arc<tokio::sync::Notify>,
+    active_sessions: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Drop for StallingAdvertiseHandler {
+    fn drop(&mut self) {
+        self.active_sessions
+            .fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl server::Handler for StallingAdvertiseHandler {
+    type Error = russh::Error;
+
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        public_key: russh::server::VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        if user == self.user
+            && *public_key.algorithm == self.public.algorithm()
+            && public_key.public_key.key_data() == self.public.key_data()
+        {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::reject())
+        }
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        _data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        // Intentionally never send the advertisement pkt-lines so the client
+        // blocks in `begin_with_deadlines` until timeout or cancellation.
+        self.exec_started.notify_one();
+        Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct StallingAdvertiseServer {
+    user: String,
+    public: PublicKey,
+    exec_started: Arc<tokio::sync::Notify>,
+    active_sessions: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl server::Server for StallingAdvertiseServer {
+    type Handler = StallingAdvertiseHandler;
+
+    fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self::Handler {
+        self.active_sessions
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        StallingAdvertiseHandler {
+            user: self.user.clone(),
+            public: self.public.clone(),
+            exec_started: Arc::clone(&self.exec_started),
+            active_sessions: Arc::clone(&self.active_sessions),
+        }
+    }
+}
+
+async fn start_stalling_advertise_ssh_server(
+    srv: StallingAdvertiseServer,
+) -> (std::net::SocketAddr, String) {
+    let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("host key");
+    let host_pub = host_key
+        .public_key()
+        .to_openssh()
+        .expect("host pub")
+        .trim()
+        .to_string();
+    let config = Arc::new(server::Config {
+        auth_rejection_time: Duration::from_millis(0),
+        auth_rejection_time_initial: Some(Duration::from_millis(0)),
+        keys: vec![host_key],
+        inactivity_timeout: Some(Duration::from_secs(10)),
+        ..Default::default()
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let mut s = srv;
+    tokio::spawn(async move {
+        let _ = s.run_on_socket(config, &listener).await;
+    });
+    (addr, host_pub)
+}
+
+/// `OX-115` VER-1 (AC-1..AC-3):
+/// - Reads `refs/heads/main` tip strictly through configured pinned-host-key
+///   SSH with zero receive-pack update commands sent and zero cursor/intent
+///   write handles.
+/// - Returns typed errors on auth rejection, host-key mismatch, and advertise
+///   deadline timeout.
+/// - Cancelling a blocked advertise exits promptly within deadline and closes
+///   the underlying SSH transport so zero background SSH sessions linger.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn poll_advertise_auth_timeout_cancel() {
+    use mega2_core::{
+        config::GithubSyncConfig,
+        github_sync::{AdvertisedOid, PollAdvertiseError, ReceivePackDeadlines, SshPollAdvertiser},
+    };
+    use tokio_util::sync::CancellationToken;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let tip_oid = "a".repeat(40);
+    let current_tip = Arc::new(Mutex::new(tip_oid.clone()));
+    let received_sessions = Arc::new(Mutex::new(Vec::new()));
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub.clone(),
+        expected_exec: "git-receive-pack 'acme/ox115.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&received_sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let base_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub.clone(),
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        ..GithubSyncConfig::default()
+    };
+    let never_cancel = CancellationToken::new();
+
+    // AC-1: Valid pinned host key reads `refs/heads/main` tip cleanly with zero commands.
+    let advertiser = SshPollAdvertiser::new(base_cfg.clone());
+    let observed = advertiser
+        .advertise_main_tip("acme/ox115", &never_cancel)
+        .await
+        .expect("pinned SSH advertise succeeds");
+    assert_eq!(observed, AdvertisedOid::Present(tip_oid.clone()));
+    assert!(
+        received_sessions
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|s| s.is_empty()),
+        "poll advertise must never send receive-pack commands"
+    );
+
+    // AC-1 & AC-2: Mismatched pinned host key rejected before auth.
+    let other_host_key =
+        PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("other key");
+    let bad_host_cfg = GithubSyncConfig {
+        ssh_host_key: other_host_key.public_key().to_openssh().expect("openssh"),
+        ..base_cfg.clone()
+    };
+    let bad_host_err = SshPollAdvertiser::new(bad_host_cfg)
+        .advertise_main_tip("acme/ox115", &never_cancel)
+        .await
+        .expect_err("wrong host key must fail");
+    assert!(
+        matches!(bad_host_err, PollAdvertiseError::HostKey { .. }),
+        "expected HostKey error, got {bad_host_err:?}"
+    );
+
+    // AC-2: Rejected SSH user returns Auth error.
+    let bad_auth_cfg = GithubSyncConfig {
+        ssh_user: "wrong-user".to_owned(),
+        ..base_cfg.clone()
+    };
+    let bad_auth_err = SshPollAdvertiser::new(bad_auth_cfg)
+        .advertise_main_tip("acme/ox115", &never_cancel)
+        .await
+        .expect_err("wrong user must fail auth");
+    assert!(
+        matches!(bad_auth_err, PollAdvertiseError::Auth { .. }),
+        "expected Auth error, got {bad_auth_err:?}"
+    );
+
+    // AC-2: Stalled advertisement hits deadline -> Timeout error.
+    let exec_started = Arc::new(tokio::sync::Notify::new());
+    let active_sessions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (stall_addr, stall_host_pub) =
+        start_stalling_advertise_ssh_server(StallingAdvertiseServer {
+            user: "git".to_owned(),
+            public: client_pub,
+            exec_started: Arc::clone(&exec_started),
+            active_sessions: Arc::clone(&active_sessions),
+        })
+        .await;
+    let stall_cfg = GithubSyncConfig {
+        ssh_host: stall_addr.to_string(),
+        ssh_host_key: stall_host_pub,
+        ..base_cfg
+    };
+    let fast_deadlines = ReceivePackDeadlines {
+        advertise: Duration::from_millis(300),
+        send: Duration::from_secs(5),
+        report: Duration::from_secs(5),
+        exit: Duration::from_secs(5),
+    };
+    let timeout_adv = SshPollAdvertiser::new(stall_cfg.clone()).with_deadlines(fast_deadlines);
+    let started = tokio::time::Instant::now();
+    let timeout_err = timeout_adv
+        .advertise_main_tip("acme/ox115", &never_cancel)
+        .await
+        .expect_err("stalled advertise must time out");
+    assert!(
+        matches!(timeout_err, PollAdvertiseError::Timeout { .. }),
+        "expected Timeout error, got {timeout_err:?}"
+    );
+    assert!(
+        started.elapsed() < Duration::from_secs(3),
+        "timeout must return promptly: {:?}",
+        started.elapsed()
+    );
+
+    // Wait for server-side session drop from timed-out probe.
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while active_sessions.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        assert!(tokio::time::Instant::now() < drain_deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    // AC-3: Cancelling a blocked advertise exits promptly well within the long
+    // advertise deadline and closes the SSH connection leaving 0 active sessions.
+    let long_deadlines = ReceivePackDeadlines {
+        advertise: Duration::from_secs(30),
+        send: Duration::from_secs(5),
+        report: Duration::from_secs(5),
+        exit: Duration::from_secs(5),
+    };
+    let cancel_adv = SshPollAdvertiser::new(stall_cfg).with_deadlines(long_deadlines);
+    let cancel_token = CancellationToken::new();
+    let cancel_child = cancel_token.clone();
+    let probe_task = tokio::spawn(async move {
+        cancel_adv
+            .advertise_main_tip("acme/ox115", &cancel_child)
+            .await
+    });
+
+    tokio::time::timeout(Duration::from_secs(3), exec_started.notified())
+        .await
+        .expect("stalling SSH server received exec");
+
+    let cancel_started = tokio::time::Instant::now();
+    cancel_token.cancel();
+    let cancel_res = tokio::time::timeout(Duration::from_secs(3), probe_task)
+        .await
+        .expect("cancelled advertise exited within deadline")
+        .expect("probe task did not panic");
+    assert_eq!(cancel_res, Err(PollAdvertiseError::Cancelled));
+    assert!(
+        cancel_started.elapsed() < Duration::from_secs(2),
+        "cancel must not wait for 30s advertise deadline: {:?}",
+        cancel_started.elapsed()
+    );
+
+    // Server must observe TCP close -> zero lingering background SSH tasks!
+    let close_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while active_sessions.load(std::sync::atomic::Ordering::SeqCst) > 0 {
+        assert!(
+            tokio::time::Instant::now() < close_deadline,
+            "lingering SSH session detected after cancel"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    mega2_core::github_sync::clear_held();
+}

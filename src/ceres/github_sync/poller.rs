@@ -1,7 +1,17 @@
 //! Q4 periodic poller pure classification interface and orchestration
 //! (`plan-20260920` Track 7: `OX-126` .. `OX-59`).
 
-use crate::ceres::github_sync::send_pack::ZERO_OID;
+use std::{fmt, future::Future, pin::Pin};
+
+use tokio_util::sync::CancellationToken;
+
+use crate::{
+    ceres::github_sync::{
+        send_pack::{self, ReceivePackDeadlines, ZERO_OID},
+        ssh::{self, SshStage},
+    },
+    config::GithubSyncConfig,
+};
 
 /// Read-only projection of an active persisted `in_flight` intent carried by
 /// [`PollSnapshot`] (`OX-126` AC-1).
@@ -223,6 +233,154 @@ pub fn classify_poll_snapshot(
         };
     }
     classify_empty_without_intent(snapshot, advertised)
+}
+
+/// Typed transport / cancellation error returned by `OX-115`'s pinned SSH
+/// poll advertiser (`OX-115` AC-2..AC-3).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PollAdvertiseError {
+    Auth { message: String },
+    HostKey { message: String },
+    Connect { message: String },
+    Timeout { message: String },
+    Cancelled,
+    Protocol { message: String },
+}
+
+impl fmt::Display for PollAdvertiseError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Auth { message } => write!(f, "poll advertise auth error: {message}"),
+            Self::HostKey { message } => write!(f, "poll advertise host key error: {message}"),
+            Self::Connect { message } => write!(f, "poll advertise connect error: {message}"),
+            Self::Timeout { message } => write!(f, "poll advertise timed out: {message}"),
+            Self::Cancelled => write!(f, "poll advertise cancelled"),
+            Self::Protocol { message } => write!(f, "poll advertise protocol error: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for PollAdvertiseError {}
+
+/// Read-only advertiser trait used by `OX-61` single-round polling (`OX-115`).
+/// Implementations hold zero cursor, intent, or Git write handles.
+pub trait PollAdvertiser: Send + Sync {
+    fn advertise_main_tip<'a>(
+        &'a self,
+        remote: &'a str,
+        cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<AdvertisedOid, PollAdvertiseError>> + Send + 'a>>;
+}
+
+/// Pinned host-key SSH `refs/heads/main` tip advertiser for Q4 polling
+/// (`OX-115` AC-1..AC-3).
+///
+/// Uses ONLY the configured host and pinned `ssh_host_key` (`ssh::connect` +
+/// `send_pack::begin_with_deadlines`) and holds zero cursor, intent, or Git
+/// write handles.
+#[derive(Clone)]
+pub struct SshPollAdvertiser {
+    config: GithubSyncConfig,
+    deadlines: ReceivePackDeadlines,
+}
+
+impl SshPollAdvertiser {
+    pub fn new(config: GithubSyncConfig) -> Self {
+        let deadlines = ReceivePackDeadlines::from_config(&config);
+        Self { config, deadlines }
+    }
+
+    pub fn with_deadlines(mut self, deadlines: ReceivePackDeadlines) -> Self {
+        self.deadlines = deadlines;
+        self
+    }
+
+    /// Perform one read-only SSH `git-receive-pack` advertisement probe for
+    /// `remote` respecting `self.deadlines.advertise` and `cancel`.
+    ///
+    /// On cancellation or error, immediately aborts the underlying SSH TCP
+    /// transport so no background SSH task lingers (`OX-115` AC-3).
+    pub async fn advertise_main_tip(
+        &self,
+        remote: &str,
+        cancel: &CancellationToken,
+    ) -> Result<AdvertisedOid, PollAdvertiseError> {
+        if cancel.is_cancelled() {
+            return Err(PollAdvertiseError::Cancelled);
+        }
+
+        let mut session = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return Err(PollAdvertiseError::Cancelled),
+            res = tokio::time::timeout(self.deadlines.advertise, ssh::connect(&self.config)) => {
+                match res {
+                    Ok(Ok(session)) => session,
+                    Ok(Err(err)) => {
+                        let message = err.to_string();
+                        return Err(match err.stage() {
+                            SshStage::Auth => PollAdvertiseError::Auth { message },
+                            SshStage::HostKey => PollAdvertiseError::HostKey { message },
+                            SshStage::Connect => {
+                                if message.to_ascii_lowercase().contains("timed out")
+                                    || message.to_ascii_lowercase().contains("deadline")
+                                {
+                                    PollAdvertiseError::Timeout { message }
+                                } else {
+                                    PollAdvertiseError::Connect { message }
+                                }
+                            }
+                        });
+                    }
+                    Err(_) => {
+                        return Err(PollAdvertiseError::Timeout {
+                            message: format!(
+                                "ssh connect exceeded advertise deadline ({:?})",
+                                self.deadlines.advertise
+                            ),
+                        });
+                    }
+                }
+            }
+        };
+
+        let begin_res = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                session.abort_transport();
+                return Err(PollAdvertiseError::Cancelled);
+            }
+            res = send_pack::begin_with_deadlines(&mut session, remote, self.deadlines) => res,
+        };
+
+        match begin_res {
+            Ok(mut receive) => {
+                let advertised = AdvertisedOid::from_raw_tip(&receive.advertisement.main_tip);
+                receive.abort().await;
+                session.abort_transport();
+                Ok(advertised)
+            }
+            Err(err) => {
+                session.abort_transport();
+                let message = err.to_string();
+                let lowered = message.to_ascii_lowercase();
+                if lowered.contains("deadline") || lowered.contains("timed out") {
+                    Err(PollAdvertiseError::Timeout { message })
+                } else {
+                    Err(PollAdvertiseError::Protocol { message })
+                }
+            }
+        }
+    }
+}
+
+impl PollAdvertiser for SshPollAdvertiser {
+    fn advertise_main_tip<'a>(
+        &'a self,
+        remote: &'a str,
+        cancel: &'a CancellationToken,
+    ) -> Pin<Box<dyn Future<Output = Result<AdvertisedOid, PollAdvertiseError>> + Send + 'a>> {
+        Box::pin(async move { SshPollAdvertiser::advertise_main_tip(self, remote, cancel).await })
+    }
 }
 
 #[cfg(test)]

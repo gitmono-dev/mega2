@@ -232,6 +232,11 @@ pub mod github_sync {
                     PACK_BRIDGE_CAPACITY, PACK_BRIDGE_MAX_CHUNK_BYTES, PackBridge,
                     PackBridgeControl, PackBridgeTerminal,
                 },
+                poller::{
+                    AdvertisedOid, PollAdvertiseError, PollAdvertiser, PollClassification,
+                    PollClassifier, PollInFlightSnapshot, PollSnapshot, Q4PollClassifier,
+                    SshPollAdvertiser, classify_poll_snapshot,
+                },
                 send_pack::{
                     Advertisement, ForceReportFailureKind, ForceReportOutcome, PACK_WRITE_WINDOW,
                     ReceivePack, ReceivePackBridgeError, ReceivePackDeadlines, WriteStats,
