@@ -1518,7 +1518,7 @@ GitHub 出站同步状态变更复用既有 `storage_events` version-1 envelope�
   }
   ```
 
-**裁决结论（GO）：** 既有 `storage_events` version-1 envelope 与 `EventScope::Git` 完全承载 `github_sync.state_changed` wire 与 golden，放行 `OX-84`。
+**裁决结论（GO）：** 既有 `storage_events` version-1 envelope 与 `EventScope::Git` 完全承载 `github_sync.state_changed` wire 与 golden，放行 `OX-84`。`OX-51` 已在 `src/jupiter/service/storage_event.rs` 落地 `EventType::GithubSyncStateChanged`、`GithubSyncStateTransition`（`pushed`/`parked`/`aborted`/`self_completed` 闭合枚举，未知值拒绝）与 `EventData::GithubSyncStateChanged` 投影及 golden 测试（生产发射接线前不可达）。
 
 ### 2. 已提交转换的 `generation` 与 `transition` 身份核心（`OX-84`，决策：**GO**）
 

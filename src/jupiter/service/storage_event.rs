@@ -17,6 +17,8 @@ pub enum EventType {
     OciManifestPublished,
     LfsObjectUploaded,
     LfsMediaFinalized,
+    /// Outbound GitHub sync committed state transition (`plan-20260920` `OX-51`).
+    GithubSyncStateChanged,
 }
 
 impl EventType {
@@ -26,6 +28,39 @@ impl EventType {
             Self::OciManifestPublished => "oci.manifest.published",
             Self::LfsObjectUploaded => "lfs.object.uploaded",
             Self::LfsMediaFinalized => "lfs.media.finalized",
+            Self::GithubSyncStateChanged => "github_sync.state_changed",
+        }
+    }
+}
+
+/// Closed transition enum for `github_sync.state_changed` (`OX-51` AC-2, `ADR-OX-04`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GithubSyncStateTransition {
+    Pushed,
+    Parked,
+    Aborted,
+    SelfCompleted,
+}
+
+impl GithubSyncStateTransition {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pushed => "pushed",
+            Self::Parked => "parked",
+            Self::Aborted => "aborted",
+            Self::SelfCompleted => "self_completed",
+        }
+    }
+
+    /// Strictly parse one of the four frozen transition literals; rejects unknown
+    /// transitions (`OX-51` AC-2).
+    pub fn parse(raw: &str) -> Result<Self, ProjectionDrop> {
+        match raw {
+            "pushed" => Ok(Self::Pushed),
+            "parked" => Ok(Self::Parked),
+            "aborted" => Ok(Self::Aborted),
+            "self_completed" => Ok(Self::SelfCompleted),
+            _ => Err(ProjectionDrop::InvalidEvent),
         }
     }
 }
@@ -79,6 +114,18 @@ pub enum EventData {
         oid: String,
         size: u64,
         manifest_id: String,
+    },
+    /// Typed payload for `github_sync.state_changed` (`OX-51`, `ADR-OX-04`).
+    GithubSyncStateChanged {
+        binding_id: String,
+        path: String,
+        outbox_row_id: Option<i64>,
+        transition: GithubSyncStateTransition,
+        reason: Option<String>,
+        old_oid: Option<String>,
+        new_oid: Option<String>,
+        observed_remote_oid: Option<String>,
+        occurred_at: u64,
     },
 }
 
@@ -173,6 +220,10 @@ fn scope_matches_type(event: &CommittedEvent) -> bool {
             EventSource::Git,
             EventScope::Git { .. }
         ) | (
+            EventType::GithubSyncStateChanged,
+            EventSource::Git,
+            EventScope::Git { .. }
+        ) | (
             EventType::OciManifestPublished,
             EventSource::Oci,
             EventScope::Oci { .. }
@@ -231,6 +282,41 @@ fn validate_scope_and_data(event: &CommittedEvent) -> Result<(), ProjectionDrop>
         } => {
             require_oid(oid)?;
             require_nonempty(manifest_id)?;
+        }
+        EventData::GithubSyncStateChanged {
+            binding_id,
+            path,
+            outbox_row_id: _,
+            transition: _,
+            reason,
+            old_oid,
+            new_oid,
+            observed_remote_oid,
+            occurred_at: _,
+        } => {
+            if event.event_type != EventType::GithubSyncStateChanged {
+                return Err(ProjectionDrop::InvalidEvent);
+            }
+            require_nonempty(binding_id)?;
+            validate_canonical_path(path).map_err(|_| ProjectionDrop::InvalidScope)?;
+            require_nonempty(path)?;
+            if let EventScope::Git { repo_path } = &event.scope
+                && repo_path != path
+            {
+                return Err(ProjectionDrop::InvalidScope);
+            }
+            if let Some(reason) = reason {
+                require_nonempty(reason)?;
+            }
+            if let Some(oid) = old_oid {
+                require_oid(oid)?;
+            }
+            if let Some(oid) = new_oid {
+                require_oid(oid)?;
+            }
+            if let Some(oid) = observed_remote_oid {
+                require_oid(oid)?;
+            }
         }
     }
     Ok(())
@@ -345,6 +431,27 @@ fn data_value(data: &EventData) -> Result<serde_json::Value, ProjectionDrop> {
             "size": size,
             "manifest_id": manifest_id,
             "transfer": "fastcdc",
+        })),
+        EventData::GithubSyncStateChanged {
+            binding_id,
+            path,
+            outbox_row_id,
+            transition,
+            reason,
+            old_oid,
+            new_oid,
+            observed_remote_oid,
+            occurred_at,
+        } => Ok(serde_json::json!({
+            "binding_id": binding_id,
+            "path": path,
+            "outbox_row_id": outbox_row_id,
+            "transition": transition.as_str(),
+            "reason": reason,
+            "old_oid": old_oid,
+            "new_oid": new_oid,
+            "observed_remote_oid": observed_remote_oid,
+            "occurred_at": occurred_at,
         })),
     }
 }
@@ -572,6 +679,106 @@ mod tests {
         assert_eq!(select_targets(&lfs, std::slice::from_ref(&target)).len(), 1);
         target.include_unscoped_lfs = false;
         assert!(select_targets(&lfs, std::slice::from_ref(&target)).is_empty());
+    }
+
+    /// `OX-51` VER-1 (AC-1, AC-2):
+    /// - `github_sync.state_changed` projects onto version-1 envelope matching
+    ///   the frozen `ADR-OX-04` / `OX-50` golden JSON.
+    /// - All four typed `GithubSyncStateTransition` variants (`pushed`, `parked`,
+    ///   `aborted`, `self_completed`) project cleanly; unknown transition literals
+    ///   are rejected with `ProjectionDrop::InvalidEvent`.
+    #[test]
+    fn github_sync_state_changed_golden() {
+        let event_id = Uuid::parse_str("0195a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b").expect("uuid");
+        let oid_old = "1".repeat(40);
+        let oid_new = "2".repeat(40);
+
+        let pushed = CommittedEvent {
+            event_id,
+            event_type: EventType::GithubSyncStateChanged,
+            occurred_at: 1_764_400_000,
+            source: EventSource::Git,
+            scope: EventScope::Git {
+                repo_path: "/project/core".to_owned(),
+            },
+            data: EventData::GithubSyncStateChanged {
+                binding_id: "core".to_owned(),
+                path: "/project/core".to_owned(),
+                outbox_row_id: Some(42),
+                transition: GithubSyncStateTransition::Pushed,
+                reason: None,
+                old_oid: Some(oid_old.clone()),
+                new_oid: Some(oid_new.clone()),
+                observed_remote_oid: Some(oid_new.clone()),
+                occurred_at: 1_764_400_000,
+            },
+        };
+        let bytes = project(&pushed).expect("project pushed golden");
+        assert_no_leak(&bytes);
+        let actual: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        let expected = serde_json::json!({
+            "schema_version": 1,
+            "event_id": "0195a1b2-c3d4-7e5f-8a9b-0c1d2e3f4a5b",
+            "event_type": "github_sync.state_changed",
+            "occurred_at": 1_764_400_000_u64,
+            "source": "git",
+            "scope": {
+                "tenant_id": null,
+                "repo_path": "/project/core",
+                "oci_repository": null
+            },
+            "data": {
+                "binding_id": "core",
+                "path": "/project/core",
+                "outbox_row_id": 42,
+                "transition": "pushed",
+                "reason": null,
+                "old_oid": oid_old,
+                "new_oid": oid_new,
+                "observed_remote_oid": oid_new,
+                "occurred_at": 1_764_400_000_u64
+            }
+        });
+        assert_eq!(actual, expected, "golden JSON mismatch");
+
+        // AC-2: all four typed transitions round-trip through parse + projection.
+        for (literal, variant) in [
+            ("pushed", GithubSyncStateTransition::Pushed),
+            ("parked", GithubSyncStateTransition::Parked),
+            ("aborted", GithubSyncStateTransition::Aborted),
+            ("self_completed", GithubSyncStateTransition::SelfCompleted),
+        ] {
+            assert_eq!(GithubSyncStateTransition::parse(literal), Ok(variant));
+            assert_eq!(variant.as_str(), literal);
+            let ev = CommittedEvent {
+                data: EventData::GithubSyncStateChanged {
+                    binding_id: "core".to_owned(),
+                    path: "/project/core".to_owned(),
+                    outbox_row_id: None,
+                    transition: variant,
+                    reason: (variant != GithubSyncStateTransition::Pushed)
+                        .then(|| "remote_diverged".to_owned()),
+                    old_oid: Some("a".repeat(40)),
+                    new_oid: Some("b".repeat(40)),
+                    observed_remote_oid: Some("c".repeat(40)),
+                    occurred_at: 1_764_400_001,
+                },
+                ..pushed.clone()
+            };
+            let body = project(&ev).expect("project variant");
+            let val: serde_json::Value = serde_json::from_slice(&body).expect("json");
+            assert_eq!(val["event_type"], "github_sync.state_changed");
+            assert_eq!(val["data"]["transition"], literal);
+        }
+
+        // AC-2: unknown transitions are rejected.
+        for unknown in ["", "cursor_reset", "idle", "running", "PUSHED", "failed"] {
+            assert_eq!(
+                GithubSyncStateTransition::parse(unknown),
+                Err(ProjectionDrop::InvalidEvent),
+                "unknown transition '{unknown}' must be rejected"
+            );
+        }
     }
 }
 
