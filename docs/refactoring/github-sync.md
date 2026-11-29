@@ -372,7 +372,7 @@ path**, not a single queue-wide id:
   this freeze. First-create in Q5 is the inverse (`old=zeros`,
   `new=local_oid`).
 
-**Implementation note (`plan-20260920` `OX-67`, `OX-68`, `OX-182`, `OX-229`):** Forward-only
+**Implementation note (`plan-20260920` `OX-67`, `OX-68`, `OX-182`, `OX-229`, `OX-11`):** Forward-only
 migration `m20261129_000200_github_sync_outbox` creates
 `github_sync_outbox (row_id BIGSERIAL PRIMARY KEY, queue_id BIGINT NOT NULL, binding_id TEXT NOT NULL, payload BYTEA NOT NULL, completed_at TIMESTAMPTZ NULL, created_at TIMESTAMPTZ NOT NULL DEFAULT now(), UNIQUE (queue_id, binding_id))`
 and SeaORM entity `src/callisto/github_sync_outbox.rs`. Monotonic
@@ -385,7 +385,10 @@ never recomputes old row identity from reloaded configuration.
 `advance` / `delete`) pair that frozen identity with `old_oid` and
 `new_oid`, and `OutboxRowCandidate::validate(hash_kind)` enforces
 hash-kind width, lowercase hex encoding, and create/delete zero-OID
-boundaries before producing a `ValidatedOutboxRow` for SQL insert (`OX-11`).
+boundaries before producing a `ValidatedOutboxRow` for SQL insert
+via `GithubSyncOutboxStorage::insert_in_txn` (`src/jupiter/storage/github_sync_outbox.rs`),
+which deduplicates only on full frozen payload equality and returns
+`OutboxStorageError::IdentityConflict` on any field mismatch.
 
 ### Q2 — pack closure and `have=[last_pushed]`
 

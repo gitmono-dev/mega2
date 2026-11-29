@@ -8,6 +8,7 @@ pub mod cl_storage;
 pub mod commit_binding_storage;
 pub mod conversation_storage;
 pub mod git_db_storage;
+pub mod github_sync_outbox;
 pub mod gpg_storage;
 pub mod group_storage;
 pub mod init;
