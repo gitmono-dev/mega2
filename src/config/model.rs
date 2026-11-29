@@ -464,6 +464,37 @@ impl Default for GithubSyncConfig {
     }
 }
 
+impl GithubSyncConfig {
+    /// Constant-time lookup of a presented operator token strictly within
+    /// `self.operator_tokens` (`OX-48`, Q7 AC-1/2/3).
+    ///
+    /// Never consults `git.push_tokens`, session stores, SSH keys, or
+    /// `git.push_auth = "none"` anonymous mode.
+    pub fn lookup_operator_token(&self, presented: &str) -> Option<&GithubSyncOperatorToken> {
+        use sha2::{Digest, Sha256};
+
+        if presented.is_empty() {
+            return None;
+        }
+        let presented_digest: [u8; 32] = Sha256::digest(presented.as_bytes()).into();
+        let mut matched: Option<&GithubSyncOperatorToken> = None;
+        for candidate in &self.operator_tokens {
+            if candidate.token.is_empty() {
+                continue;
+            }
+            let stored_digest: [u8; 32] = Sha256::digest(candidate.token.as_bytes()).into();
+            let mut diff = 0u8;
+            for (a, b) in presented_digest.iter().zip(stored_digest.iter()) {
+                diff |= a ^ b;
+            }
+            if diff == 0 && matched.is_none() {
+                matched = Some(candidate);
+            }
+        }
+        matched
+    }
+}
+
 /// One monorepo-path → GitHub remote binding (plan-20260916 GS-03).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
 pub struct GithubSyncBinding {

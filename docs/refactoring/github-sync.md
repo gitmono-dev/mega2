@@ -983,7 +983,11 @@ requester name is `token.name`.
 
 Not an identity source: session cookies, `UserStorage`, Cedar
 principals, the bootstrap SSH key, `git.push_tokens`, or the
-`anonymous` string. The SSH key authenticates **to GitHub**
+`anonymous` string (`OX-48`, `src/api/router/github_sync.rs`:
+`resolve_operator_token_identity` and `GithubSyncConfig::lookup_operator_token`
+enforce strict credential-family isolation so operator tokens never grant Git
+push or session permissions and `push_auth = "none"` never synthesizes an
+operator identity or scope). The SSH key authenticates **to GitHub**
 (ADR-GS-03); it never authenticates an operator to mega2.
 
 ### AC-2 — credential scope
