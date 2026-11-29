@@ -841,3 +841,109 @@ PY
 | `OX-211-W2` | 仓库存在其它具有 admin/maintain 权限的管理员或 collaborator | **`blocked`（禁止进入 `OX-216`，转 `OX-155`）** |
 | `OX-211-W3` | 窗口内存在未停止的仓库管理 automation 或并发会话 | **`blocked`（禁止进入 `OX-216`，转 `OX-155`）** |
 | `OX-211-W4` | `org` namespace 缺失等效排他管理证据或未引用 `OX-203` 脱敏 authority evidence | **`blocked`（禁止进入 `OX-216`，转 `OX-155`）** |
+
+
+### 具名人工私有仓库 Name-Path DELETE 命令与回执模板（`OX-216`）
+
+在 `OX-202` 完成 deploy key 补偿且 `OX-211` 有效排他窗口（`exclusive` window）仍在有效期内时，具名操作员在独立 shell 中即时核对 `OX-209` 的原 repo 数字 `id` 与 `node_id`，并对该 `/repos/{owner}/{repo}` 仅发送**一次**官方 REST `DELETE`。
+
+> **语义提醒：** GitHub 无按不可变数字 ID 原子删除仓库的 REST 接口；HTTP `204` 仅记录为本次 name-path DELETE 响应，绝不等同于“原数字 ID 原子删除证明”，后续必须由 `OX-217`/`OX-41` 完成同身份路径缺席与 GraphQL `node(id:)` 追查。
+
+#### 1. 可复制执行的一次性 Python 标准库命令（消费 `OX-211` 窗口、禁 redirect、单次 DELETE、零 argv 令牌）
+```bash
+unset MEGA_TEST_GITHUB_TOKEN GH_TOKEN GITHUB_TOKEN
+python3 - <<'PY'
+import datetime, http.client, json, os, pathlib, sys, urllib.parse
+
+token = pathlib.Path(os.environ["OX_OPERATOR_TOKEN_FILE"]).read_bytes()
+if token.endswith(b"\r\n"):
+    token = token[:-2]
+elif token.endswith(b"\n"):
+    token = token[:-1]
+token_str = token.decode("utf-8")
+
+run_dir = pathlib.Path(os.environ["OX_LIVE_RUN_DIR"])
+manifest = json.loads((run_dir / "manifest.json").read_text("utf-8"))
+window = json.loads((run_dir / "exclusive-window.json").read_text("utf-8"))
+
+# AC-1: Consume valid OX-211 exclusive window record for the same run UUID & repo.
+assert window.get("kind") == "ExclusiveRepoNameWindowRecord"
+assert window.get("run_uuid") == manifest["run_uuid"]
+assert window.get("repo_name") == manifest["repo_name"]
+assert window.get("other_admins_or_collaborators_absent") is True
+assert window.get("other_automation_or_sessions_stopped") is True
+assert window.get("runner_quiesced_and_locks_released") is True
+now_utc = datetime.datetime.now(datetime.timezone.utc)
+exp_utc = datetime.datetime.fromisoformat(window["window_expires_at"].replace("Z", "+00:00"))
+assert now_utc <= exp_utc, "OX-211 exclusive window expired"
+
+assert manifest.get("repo_id_state") == "confirmed_201"
+owner = manifest["canonical_owner"]
+repo = manifest["repo_name"]
+expected_repo_id = int(manifest["repo_id"])
+expected_node_id = manifest["repo_node_id"]
+operator_login = window["operator_login"]
+
+api_base = urllib.parse.urlsplit(os.environ.get("OX_OPERATOR_API_BASE", "https://api.github.com"))
+def single_request(method, path):
+    conn_cls = http.client.HTTPSConnection if api_base.scheme == "https" else http.client.HTTPConnection
+    conn = conn_cls(api_base.hostname, api_base.port, timeout=30)
+    try:
+        conn.request(method, path, headers={
+            "Authorization": f"Bearer {token_str}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "mega2-ox216-operator-manual-repo-cleanup",
+        })
+        resp = conn.getresponse()
+        body = resp.read()
+        return resp.status, resp.getheader("X-GitHub-Request-Id", ""), body
+    finally:
+        conn.close()
+
+# AC-2..AC-4: Immediate pre-delete GET /repos/{owner}/{repo} == 200, no 3xx redirect, matching id & node_id.
+get_status, get_req_id, get_body = single_request("GET", f"/repos/{owner}/{repo}")
+if 300 <= get_status < 400 or get_status != 200:
+    print(json.dumps({"status": "blocked", "stage": "pre_delete_get", "http_status": get_status, "request_id": get_req_id}))
+    sys.exit(4)
+repo_obj = json.loads(get_body.decode("utf-8"))
+if repo_obj.get("id") != expected_repo_id or repo_obj.get("node_id") != expected_node_id:
+    print(json.dumps({"status": "blocked", "stage": "pre_delete_identity_rebind_detected"}))
+    sys.exit(4)
+
+# AC-5..AC-8: Single-shot DELETE /repos/{owner}/{repo} (no redirect following, never auto-retry).
+del_status, del_req_id, _ = single_request("DELETE", f"/repos/{owner}/{repo}")
+del_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+if 300 <= del_status < 400 or del_status != 204:
+    print(json.dumps({"status": "blocked", "stage": "repo_delete", "http_status": del_status, "request_id": del_req_id, "at": del_at}))
+    sys.exit(4)
+
+print(json.dumps({
+    "kind": "OperatorRepoDeleteRecord",
+    "run_uuid": manifest["run_uuid"],
+    "operator_login": operator_login,
+    "canonical_owner": owner,
+    "repo_name": repo,
+    "pre_delete_get_status": 200,
+    "pre_delete_get_request_id": get_req_id,
+    "pre_delete_repo_id": expected_repo_id,
+    "pre_delete_node_id": expected_node_id,
+    "delete_path": f"/repos/{owner}/{repo}",
+    "delete_http_status": 204,
+    "delete_request_id": del_req_id,
+    "delete_attempts": 1,
+    "redirect_count": 0,
+    "deleted_at": del_at,
+    "proves_atomic_id_deletion": False,
+}))
+PY
+```
+
+#### 2. `OX-216` 五场景脱敏桌面演练表
+| 场景 | 脱敏响应与模拟情形 | 判定结果 |
+| --- | --- | --- |
+| `OX-216-R1` | 发生 A→B 同名重绑：预删除 `GET /repos/{owner}/{repo}` 返回 `200` 但 `id`/`node_id` 变为仓库 B | **`blocked`（立即阻断 `DELETE /repos/{owner}/{repo}`）** |
+| `OX-216-R2` | 预删除 `GET /repos/{owner}/{repo}` 返回 `307` redirect | **`blocked`（禁跟随 redirect、阻断 DELETE）** |
+| `OX-216-R3` | `DELETE /repos/{owner}/{repo}` 返回 `307` redirect | **`blocked`（禁跟随 redirect、零重试、转 `OX-155`）** |
+| `OX-216-R4` | 有效 `OX-211` `exclusive` 窗口 + 预删除 GET 200 同 `id`/`node_id` + 单次 `DELETE /repos/{owner}/{repo}` 返回 `204` + Request-Id + UTC 时间 + 具名账号 | **记录 204 删除响应（`proves_atomic_id_deletion=false`，交 `OX-217`/`OX-215`/`OX-219`）** |
+| `OX-216-R5` | `DELETE /repos/{owner}/{repo}` 超时/断连结果不明 | **`blocked`（零自动重试、转 `OX-155`）** |
