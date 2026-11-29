@@ -68,6 +68,11 @@ pub struct AppContext {
     /// `new()`; the same `Arc` is injected into `Storage` and the HTTP state so
     /// the write path (notify) and read path (guard/push) share one instance.
     pub entity_store: Arc<SharedEntityStore>,
+
+    /// Passive outbound GitHub sync worker injected when `[github_sync].enabled`
+    /// is true (`OX-01`). `AppContext::new` only injects dependencies and never
+    /// spawns pushes implicitly (`OX-47` starts/stops it on the server boundary).
+    pub github_sync_worker: Option<Arc<crate::ceres::github_sync::worker::GithubSyncWorker>>,
 }
 
 /// Initializes a Monorepo without bringing up normal service dependencies.
@@ -343,6 +348,22 @@ impl AppContext {
             }
         }
 
+        let github_sync_worker = if config.github_sync.enabled {
+            let git_object_cache = Arc::new(crate::ceres::api_service::cache::GitObjectCache {
+                connection: connection.clone(),
+                prefix: String::new(),
+            });
+            Some(Arc::new(
+                crate::ceres::github_sync::worker::GithubSyncWorker::new(
+                    storage.clone(),
+                    git_object_cache,
+                    config.github_sync.clone(),
+                ),
+            ))
+        } else {
+            None
+        };
+
         Ok(Self {
             storage,
             vault,
@@ -352,6 +373,7 @@ impl AppContext {
             notification_shutdown,
             service_shutdown: CancellationToken::new(),
             entity_store,
+            github_sync_worker,
         })
     }
 

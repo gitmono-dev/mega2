@@ -2,24 +2,44 @@
 //! (`plan-20260920` `OX-72`, `OX-73`, `OX-74`, `OX-01`, `OX-235`, `OX-44`,
 //! `OX-25`, `OX-47`, `OX-26`).
 
+use std::{
+    collections::{HashMap, HashSet},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+
+use tokio::sync::RwLock;
+
 use crate::{
     callisto::github_sync_cursor,
     ceres::{
+        api_service::cache::GitObjectCache,
         github_sync::{
             pack_bridge::PackBridge,
-            send_pack::{ReceivePack, ReceivePackBridgeError, WriteStats},
+            send_pack::{
+                self, ReceivePack, ReceivePackBridgeError, ReceivePackDeadlines, WriteStats,
+                ZERO_OID,
+            },
+            ssh,
         },
-        pack::ReportedPackStream,
+        pack::{RepoHandler, ReportedPackStream, monorepo::Monorepo},
     },
-    common::errors::MegaError,
+    common::{errors::MegaError, utils::MEGA_BRANCH_NAME},
+    config::GithubSyncConfig,
     jupiter::storage::{
+        Storage,
+        base_storage::StorageConnector,
         github_sync_cursor::{
             CompletedCursorCas, CursorCasPrecondition, CursorStorageError, GithubSyncCursorStorage,
-            is_all_zero_oid,
+            PrepareIntentRequest, SyncIntentKey, is_all_zero_oid,
         },
+        github_sync_outbox::{ClaimedOutboxRow, GithubSyncOutboxStorage},
         mono_storage::MonoStorage,
     },
 };
+
+const DEFAULT_WORKER_LEASE_TTL: Duration = Duration::from_secs(60);
 
 /// Input to pure Q2 `have` base selection (`OX-73`).
 /// Intentionally omits unnegotiated client `have`s and queue-wide landed IDs
@@ -282,6 +302,371 @@ pub async fn send_reported_stream(
 ) -> Result<WriteStats, ReceivePackBridgeError> {
     let bridge = PackBridge::from_reported_stream(stream);
     send_reported_pack(receive, new_oid, bridge).await
+}
+
+/// Outcome of a single worker processing attempt on a binding (`OX-01`, `OX-235`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkerAttemptOutcome {
+    /// No uncompleted claimable outbox row available for this binding.
+    Idle,
+    /// Full GS-15 receive-pack succeeded and `OX-14` SQL CAS atomically updated
+    /// cursor + completed outbox.
+    Pushed {
+        row_id: i64,
+        new_oid: String,
+        have_used: Vec<String>,
+        pack_bytes: u64,
+        generation: i64,
+    },
+    /// GitHub already advertised `in_flight.new_oid`; self-completed via
+    /// `OX-36`/`OX-14` without re-sending receive-pack.
+    SelfCompleted {
+        row_id: i64,
+        new_oid: String,
+        generation: i64,
+    },
+    /// Binding was parked via `OX-36` due to identity mismatch, remote
+    /// divergence, or rejection; outbox stays pending.
+    Parked { row_id: i64, reason: String },
+    /// Preflight `generation` changed before send; attempt aborted cleanly.
+    StaleGeneration {
+        row_id: i64,
+        expected_generation: i64,
+        actual_generation: i64,
+    },
+    /// SSH, transport, pack-stream, or CAS failure; outbox stays pending and
+    /// cursor stays unchanged for retry.
+    Failed { row_id: i64, error: String },
+}
+
+/// Outbound GitHub sync worker orchestrating FIFO outbox claims (`OX-34`),
+/// durable pre-send intent preparation (`OX-71`), Q2 `have` base selection
+/// (`OX-73`), pre-send identity/tip fencing (`OX-74`), Q6a/Q6b reported pack
+/// streaming via `OX-72`, and atomic `OX-14`/`OX-186` completion (`OX-01`).
+///
+/// Pure passive dependency holder at construction time (`AppContext::new` only
+/// injects dependencies without implicitly spawning pushes).
+#[derive(Clone)]
+pub struct GithubSyncWorker {
+    storage: Storage,
+    git_object_cache: Arc<GitObjectCache>,
+    config: GithubSyncConfig,
+    lease_ttl: Duration,
+    deadlines: ReceivePackDeadlines,
+}
+
+impl GithubSyncWorker {
+    pub fn new(
+        storage: Storage,
+        git_object_cache: Arc<GitObjectCache>,
+        config: GithubSyncConfig,
+    ) -> Self {
+        let deadlines = ReceivePackDeadlines::from_config(&config);
+        Self {
+            storage,
+            git_object_cache,
+            config,
+            lease_ttl: DEFAULT_WORKER_LEASE_TTL,
+            deadlines,
+        }
+    }
+
+    pub fn with_lease_ttl(mut self, lease_ttl: Duration) -> Self {
+        self.lease_ttl = lease_ttl;
+        self
+    }
+
+    pub fn with_deadlines(mut self, deadlines: ReceivePackDeadlines) -> Self {
+        self.deadlines = deadlines;
+        self
+    }
+
+    pub fn config(&self) -> &GithubSyncConfig {
+        &self.config
+    }
+
+    pub fn cursor_storage(&self) -> GithubSyncCursorStorage {
+        GithubSyncCursorStorage::new(self.storage.mono_storage().base.clone())
+    }
+
+    fn build_monorepo(&self, path: &str) -> Monorepo {
+        Monorepo {
+            storage: self.storage.clone(),
+            git_object_cache: Arc::clone(&self.git_object_cache),
+            path: PathBuf::from(path),
+            base_branch: MEGA_BRANCH_NAME.to_owned(),
+            pack_commit_ids: Mutex::new(HashSet::new()),
+            new_commit_ids: Mutex::new(HashSet::new()),
+            no_op_notice: Mutex::new(None),
+            push_chain_cache: Mutex::new(HashMap::new()),
+            cl_link: Arc::new(RwLock::new(None)),
+            username: None,
+            command_list: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Claim the oldest uncompleted outbox row for `binding_id` via `OX-34`
+    /// FIFO lease (committing the claim txn before network I/O) and process one
+    /// outbound sync attempt (`OX-01`).
+    pub async fn process_next_for_binding(
+        &self,
+        binding_id: &str,
+    ) -> Result<WorkerAttemptOutcome, MegaError> {
+        let conn = self.storage.mono_storage().get_connection().clone();
+        let Some(claimed) =
+            GithubSyncOutboxStorage::claim_next_fifo(&conn, binding_id, self.lease_ttl).await?
+        else {
+            return Ok(WorkerAttemptOutcome::Idle);
+        };
+        self.process_claimed_row(claimed).await
+    }
+
+    /// Process a specific claimed outbox row using its frozen identity and
+    /// `OX-186` lease token (`OX-01`, `OX-235`).
+    pub async fn process_claimed_row(
+        &self,
+        claimed: ClaimedOutboxRow,
+    ) -> Result<WorkerAttemptOutcome, MegaError> {
+        let row_id = claimed.row_id();
+        let binding_id = claimed.binding_id().to_owned();
+        let path = claimed.path().to_owned();
+        let remote = claimed.remote().to_owned();
+        let config_identity = claimed.config_identity().to_owned();
+        let new_oid = claimed.event.new_oid.clone();
+        let lease_token = claimed.lease_token.clone();
+
+        let cursor_storage = self.cursor_storage();
+
+        // Step 1: Connect SSH and read remote receive-pack advertisement.
+        let mut session = match ssh::connect(&self.config).await {
+            Ok(s) => s,
+            Err(err) => {
+                return Ok(WorkerAttemptOutcome::Failed {
+                    row_id,
+                    error: format!("ssh connect failed: {err}"),
+                });
+            }
+        };
+        let mut receive =
+            match send_pack::begin_with_deadlines(&mut session, &remote, self.deadlines).await {
+                Ok(r) => r,
+                Err(err) => {
+                    return Ok(WorkerAttemptOutcome::Failed {
+                        row_id,
+                        error: format!("receive-pack begin failed: {err}"),
+                    });
+                }
+            };
+        let advertised_tip = receive.advertisement.main_tip.clone();
+
+        // Step 2: Check existing cursor state before preparing intent.
+        let existing_cursor = cursor_storage.get_cursor(&binding_id).await?;
+        let remote_old = if let Some(ref cur) = existing_cursor {
+            if let Some(existing_old) = cur.in_flight_remote_old.as_ref() {
+                // Active in-flight intent: preserve its original remote_old for Q4/Q5 recovery.
+                existing_old.clone()
+            } else {
+                // Check identity and divergence against existing cursor before mutating in_flight.
+                let identity_mismatch = cur.path != path
+                    || cur.remote != remote
+                    || (cur.config_identity.is_some()
+                        && cur.config_identity.as_deref() != Some(config_identity.as_str()));
+                if identity_mismatch {
+                    let reason = format!(
+                        "cursor identity mismatch before prepare: cursor ({}, {}, {:?}) != \
+                         outbox ({}, {}, {})",
+                        cur.path, cur.remote, cur.config_identity, path, remote, config_identity
+                    );
+                    let _ = cursor_storage
+                        .park_binding(&binding_id, cur.generation, &reason)
+                        .await?;
+                    receive.abort().await;
+                    return Ok(WorkerAttemptOutcome::Parked { row_id, reason });
+                }
+                let expected_tip = cur.last_pushed.as_deref().unwrap_or(ZERO_OID);
+                let adv_norm = if advertised_tip.is_empty() || is_all_zero_oid(&advertised_tip) {
+                    ZERO_OID
+                } else {
+                    advertised_tip.as_str()
+                };
+                if adv_norm != expected_tip {
+                    let reason = format!(
+                        "remote diverged before prepare: advertised '{adv_norm}' != expected '{expected_tip}'"
+                    );
+                    let _ = cursor_storage
+                        .park_binding(&binding_id, cur.generation, &reason)
+                        .await?;
+                    receive.abort().await;
+                    return Ok(WorkerAttemptOutcome::Parked { row_id, reason });
+                }
+                advertised_tip.clone()
+            }
+        } else {
+            // Brand-new binding with no cursor row yet: remote must be empty/zeros.
+            if !advertised_tip.is_empty() && !is_all_zero_oid(&advertised_tip) {
+                // Seed base cursor row via prepare? No — don't set in_flight on a diverged repo;
+                // park cleanly by seeding a cursor row if needed or failing closed.
+                let prepared = cursor_storage
+                    .prepare_in_flight_intent(&PrepareIntentRequest {
+                        key: SyncIntentKey {
+                            binding_id: binding_id.clone(),
+                            remote: remote.clone(),
+                            local_oid: new_oid.clone(),
+                            remote_old: ZERO_OID.to_owned(),
+                        },
+                        path: path.clone(),
+                        config_identity: Some(config_identity.clone()),
+                        outbox_row_id: Some(row_id),
+                    })
+                    .await;
+                if let Ok(prep) = prepared {
+                    let reason = format!(
+                        "non-empty remote '{advertised_tip}' on binding without prior last_pushed"
+                    );
+                    let _ = cursor_storage
+                        .park_binding(&binding_id, prep.cursor.generation, &reason)
+                        .await?;
+                    receive.abort().await;
+                    return Ok(WorkerAttemptOutcome::Parked { row_id, reason });
+                }
+            }
+            if advertised_tip.is_empty() {
+                ZERO_OID.to_owned()
+            } else {
+                advertised_tip.clone()
+            }
+        };
+
+        // Step 3 (AC-2): Durably commit pre-send `in_flight` intent via OX-71 BEFORE sending.
+        let prepared = match cursor_storage
+            .prepare_in_flight_intent(&PrepareIntentRequest {
+                key: SyncIntentKey {
+                    binding_id: binding_id.clone(),
+                    remote: remote.clone(),
+                    local_oid: new_oid.clone(),
+                    remote_old: remote_old.clone(),
+                },
+                path: path.clone(),
+                config_identity: Some(config_identity.clone()),
+                outbox_row_id: Some(row_id),
+            })
+            .await
+        {
+            Ok(p) => p,
+            Err(err) => {
+                receive.abort().await;
+                return Ok(WorkerAttemptOutcome::Failed {
+                    row_id,
+                    error: format!("prepare in_flight intent failed: {err}"),
+                });
+            }
+        };
+
+        let preflight_generation = prepared.cursor.generation;
+        let cas_pre = CursorCasPrecondition {
+            expected_last_pushed: prepared.cursor.last_pushed.clone(),
+            intent_key: prepared.intent.key.clone(),
+            expected_generation: preflight_generation,
+            outbox_row_id: row_id,
+            lease_token,
+        };
+
+        // Step 4 (AC-3): Evaluate OX-74 pre-send identity, generation, and tip fence.
+        let (fenced_cursor, fenced_new_oid) = match evaluate_pre_send_fence(
+            &cursor_storage,
+            &PreSendFenceInput {
+                binding_id: binding_id.clone(),
+                expected_path: path.clone(),
+                expected_remote: remote.clone(),
+                expected_config_identity: config_identity.clone(),
+                preflight_generation,
+                advertised_main_tip: advertised_tip.clone(),
+                cas_precondition: Some(cas_pre.clone()),
+            },
+        )
+        .await?
+        {
+            PreSendDecision::AllowSend {
+                cursor, new_oid, ..
+            } => (cursor, new_oid),
+            PreSendDecision::SelfCompleted(done) => {
+                receive.abort().await;
+                return Ok(WorkerAttemptOutcome::SelfCompleted {
+                    row_id,
+                    new_oid,
+                    generation: done.cursor.generation,
+                });
+            }
+            PreSendDecision::Parked { reason, .. } => {
+                receive.abort().await;
+                return Ok(WorkerAttemptOutcome::Parked { row_id, reason });
+            }
+            PreSendDecision::StaleGeneration {
+                expected_generation,
+                actual_generation,
+            } => {
+                receive.abort().await;
+                return Ok(WorkerAttemptOutcome::StaleGeneration {
+                    row_id,
+                    expected_generation,
+                    actual_generation,
+                });
+            }
+        };
+
+        // Step 5 (AC-3): Select proven Q2 `have` base via OX-73.
+        let have_list = resolve_proven_have_base(
+            &self.storage.mono_storage(),
+            Some(&fenced_cursor),
+            &remote,
+            &advertised_tip,
+        )
+        .await?
+        .into_have_list();
+
+        // Step 6 (AC-4 & AC-5): Stream Q6a/Q6b reported pack via OX-72 bridge and wait for
+        // complete GS-15 `unpack ok` + `ok refs/heads/main` + `exit-status=0`.
+        let monorepo = self.build_monorepo(&path);
+        let pack_stream = match monorepo
+            .incremental_pack_reported(vec![fenced_new_oid.clone()], have_list.clone())
+            .await
+        {
+            Ok(s) => s,
+            Err(err) => {
+                receive.abort().await;
+                return Ok(WorkerAttemptOutcome::Failed {
+                    row_id,
+                    error: format!("incremental_pack_reported failed: {err}"),
+                });
+            }
+        };
+
+        let stats = match send_reported_stream(&mut receive, &fenced_new_oid, pack_stream).await {
+            Ok(stats) => stats,
+            Err(err) => {
+                return Ok(WorkerAttemptOutcome::Failed {
+                    row_id,
+                    error: err.to_string(),
+                });
+            }
+        };
+
+        // Step 7 (AC-6): Atomically advance cursor and complete outbox row with
+        // OX-186 lease token via OX-14 SQL CAS.
+        match cursor_storage.complete_push_atomic(&cas_pre).await {
+            Ok(done) => Ok(WorkerAttemptOutcome::Pushed {
+                row_id,
+                new_oid: fenced_new_oid,
+                have_used: have_list,
+                pack_bytes: stats.pack_bytes,
+                generation: done.cursor.generation,
+            }),
+            Err(err) => Ok(WorkerAttemptOutcome::Failed {
+                row_id,
+                error: format!("atomic cursor/outbox completion failed: {err}"),
+            }),
+        }
+    }
 }
 
 #[cfg(test)]

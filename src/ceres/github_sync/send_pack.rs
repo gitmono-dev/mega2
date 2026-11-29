@@ -565,7 +565,7 @@ impl ReceivePack {
         Ok(())
     }
 
-    async fn abort(&mut self) {
+    pub(crate) async fn abort(&mut self) {
         self.aborted = true;
         self.tcp_abort.abort();
         abort_channel(&self.channel).await;

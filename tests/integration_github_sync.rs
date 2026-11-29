@@ -495,3 +495,668 @@ async fn worker_bridge_stalled_transport_bounds_memory_and_cancels() {
     drop(session);
     mega2_core::github_sync::clear_held();
 }
+
+const DEFAULT_POSTGRES_URL: &str = "postgres://mega2:mega2_test_password@127.0.0.1:15432/mega2";
+const DEFAULT_REDIS_URL: &str = "redis://127.0.0.1:16379";
+static GS_DB_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+fn gs_postgres_url() -> String {
+    std::env::var("MEGA_DATABASE__DB_URL").unwrap_or_else(|_| DEFAULT_POSTGRES_URL.to_string())
+}
+
+fn gs_redis_url() -> String {
+    std::env::var("MEGA_REDIS__URL").unwrap_or_else(|_| DEFAULT_REDIS_URL.to_string())
+}
+
+struct DynamicReceivePackServer {
+    user: String,
+    public: PublicKey,
+    expected_exec: String,
+    current_tip: Arc<Mutex<String>>,
+    received_sessions: Arc<Mutex<Vec<Vec<u8>>>>,
+    current_buf: Arc<Mutex<Vec<u8>>>,
+    scripted_responses: Arc<Mutex<std::collections::VecDeque<(Vec<u8>, u32, bool)>>>,
+}
+
+impl Clone for DynamicReceivePackServer {
+    fn clone(&self) -> Self {
+        Self {
+            user: self.user.clone(),
+            public: self.public.clone(),
+            expected_exec: self.expected_exec.clone(),
+            current_tip: Arc::clone(&self.current_tip),
+            received_sessions: Arc::clone(&self.received_sessions),
+            current_buf: Arc::new(Mutex::new(Vec::new())),
+            scripted_responses: Arc::clone(&self.scripted_responses),
+        }
+    }
+}
+
+impl server::Server for DynamicReceivePackServer {
+    type Handler = Self;
+
+    fn new_client(&mut self, _: Option<std::net::SocketAddr>) -> Self {
+        self.clone()
+    }
+}
+
+fn ok_report_bytes() -> Vec<u8> {
+    let mut r = pkt_line("unpack ok\n");
+    r.extend_from_slice(&pkt_line("ok refs/heads/main\n"));
+    r.extend_from_slice(b"0000");
+    r
+}
+
+fn extract_new_oid_from_command(buf: &[u8]) -> Option<String> {
+    if buf.len() < 4 {
+        return None;
+    }
+    let hex_len = std::str::from_utf8(&buf[..4]).ok()?;
+    let len = usize::from_str_radix(hex_len, 16).ok()?;
+    if len < 4 || buf.len() < len {
+        return None;
+    }
+    let line = std::str::from_utf8(&buf[4..len]).ok()?;
+    let mut parts = line.split(' ');
+    let _old = parts.next()?;
+    let new = parts.next()?;
+    Some(new.to_owned())
+}
+
+impl Handler for DynamicReceivePackServer {
+    type Error = russh::Error;
+
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        public_key: russh::server::VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        if user == self.user
+            && *public_key.algorithm == self.public.algorithm()
+            && public_key.public_key.key_data() == self.public.key_data()
+        {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::reject())
+        }
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        _channel: Channel<Msg>,
+        reply: ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        reply.accept().await;
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if data == self.expected_exec.as_bytes() {
+            session.channel_success(channel)?;
+            let tip = self.current_tip.lock().unwrap().clone();
+            let adv = advertise_bytes(&tip, "report-status");
+            session.data(channel, adv)?;
+        } else {
+            session.channel_failure(channel)?;
+        }
+        Ok(())
+    }
+
+    async fn data(
+        &mut self,
+        _channel: ChannelId,
+        data: &[u8],
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.current_buf.lock().unwrap().extend_from_slice(data);
+        Ok(())
+    }
+
+    async fn channel_eof(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let payload = std::mem::take(&mut *self.current_buf.lock().unwrap());
+        let new_oid = extract_new_oid_from_command(&payload);
+        self.received_sessions.lock().unwrap().push(payload);
+
+        let (report, exit_code, should_advance) = self
+            .scripted_responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| (ok_report_bytes(), 0, true));
+
+        if should_advance && let Some(oid) = new_oid {
+            *self.current_tip.lock().unwrap() = oid;
+        }
+        let _ = session.data(channel, report);
+        let _ = session.exit_status_request(channel, exit_code);
+        let _ = session.eof(channel);
+        let _ = session.close(channel);
+        Ok(())
+    }
+}
+
+async fn start_dynamic_ssh_server(
+    server: DynamicReceivePackServer,
+) -> (std::net::SocketAddr, String) {
+    let host_key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("host key");
+    let host_pub = host_key
+        .public_key()
+        .to_openssh()
+        .expect("host pub")
+        .trim()
+        .to_string();
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback");
+    let addr = listener.local_addr().expect("local addr");
+    let cfg = Arc::new(server::Config {
+        auth_rejection_time: Duration::from_millis(0),
+        auth_rejection_time_initial: Some(Duration::from_millis(0)),
+        keys: vec![host_key],
+        inactivity_timeout: Some(Duration::from_secs(10)),
+        ..Default::default()
+    });
+    let mut srv = server;
+    tokio::spawn(async move {
+        let _ = srv.run_on_socket(cfg, &listener).await;
+    });
+    (addr, host_pub)
+}
+
+async fn setup_worker_storage(
+    temp_dir: &std::path::Path,
+    sync_cfg: mega2_core::config::GithubSyncConfig,
+) -> (
+    mega2_core::github_sync::b3_it::Storage,
+    Arc<mega2_core::github_sync::b3_it::GitObjectCache>,
+    String,
+) {
+    use mega2_core::{
+        config::testing::isolated_config,
+        github_sync::b3_it::{GitObjectCache, Storage, apply_migrations, mock_object_storage},
+    };
+    use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement};
+
+    let admin_url = gs_postgres_url();
+    let db_name = format!(
+        "mega2_gs_{}_{}",
+        std::process::id(),
+        GS_DB_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let mut parsed = url::Url::parse(&admin_url).expect("valid postgres url");
+    parsed.set_path(&db_name);
+    let db_url = parsed.to_string();
+
+    let admin = Database::connect(&admin_url)
+        .await
+        .expect("connect admin postgres");
+    admin
+        .execute_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!("DROP DATABASE IF EXISTS {db_name}"),
+        ))
+        .await
+        .expect("drop old db");
+    admin
+        .execute_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!("CREATE DATABASE {db_name}"),
+        ))
+        .await
+        .expect("create db");
+
+    let conn = Database::connect(&db_url).await.expect("connect test db");
+    apply_migrations(&conn, false)
+        .await
+        .expect("apply migrations");
+
+    let mut cfg = isolated_config(temp_dir.join("cfg"));
+    cfg.database.db_url = db_url;
+    cfg.database.db_type = "postgres".to_owned();
+    cfg.redis.url = gs_redis_url();
+    cfg.github_sync = sync_cfg;
+
+    let storage = Storage::new(Arc::new(cfg), mock_object_storage())
+        .await
+        .expect("init storage");
+    let redis_conn = ::redis::aio::ConnectionManager::new_lazy_with_config(
+        ::redis::Client::open(gs_redis_url()).expect("redis client"),
+        ::redis::aio::ConnectionManagerConfig::new(),
+    )
+    .expect("redis conn");
+    let cache = Arc::new(GitObjectCache {
+        connection: redis_conn,
+        prefix: String::new(),
+    });
+    (storage, cache, db_name)
+}
+
+async fn drop_worker_db(db_name: &str) {
+    use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement};
+    if let Ok(admin) = Database::connect(&gs_postgres_url()).await {
+        let _ = admin
+            .execute_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                format!(
+                    "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{db_name}'"
+                ),
+            ))
+            .await;
+        let _ = admin
+            .execute_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                format!("DROP DATABASE IF EXISTS {db_name}"),
+            ))
+            .await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_first_and_incremental_push() {
+    use git_internal::{
+        hash::HashKind,
+        internal::object::{
+            blob::Blob,
+            commit::Commit,
+            tree::{Tree, TreeItem, TreeItemMode},
+        },
+    };
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            GithubSyncCursorStorage, GithubSyncWorker, WorkerAttemptOutcome,
+            b3_it::{
+                BindingIdentitySnapshot, GithubSyncOutboxStorage, OutboxEventKind,
+                OutboxRowCandidate, StorageConnector,
+            },
+        },
+    };
+    use sea_orm::TransactionTrait;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let zero_oid = "0".repeat(40);
+    let current_tip = Arc::new(Mutex::new(zero_oid.clone()));
+    let received_sessions = Arc::new(Mutex::new(Vec::new()));
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox01.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&received_sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let binding = GithubSyncBinding {
+        id: "bind-ox01".to_owned(),
+        path: "/org/app".to_owned(),
+        remote: "acme/ox01".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://github_sync/key".to_owned(),
+        bindings: vec![binding.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+
+    let b1 =
+        Blob::from_content_with_kind(HashKind::Sha1, &"first-commit-payload-".repeat(256)).unwrap();
+    let t1 = Tree::from_tree_items(vec![TreeItem::new(
+        TreeItemMode::Blob,
+        b1.id,
+        "a.txt".into(),
+    )])
+    .unwrap();
+    let c1 = Commit::from_tree_id_with_kind(HashKind::Sha1, t1.id, vec![], "commit 1").unwrap();
+
+    let b2 = Blob::from_content_with_kind(HashKind::Sha1, "tiny delta\n").unwrap();
+    let t2 = Tree::from_tree_items(vec![
+        TreeItem::new(TreeItemMode::Blob, b1.id, "a.txt".into()),
+        TreeItem::new(TreeItemMode::Blob, b2.id, "b.txt".into()),
+    ])
+    .unwrap();
+    let c2 =
+        Commit::from_tree_id_with_kind(HashKind::Sha1, t2.id, vec![c1.id], "commit 2").unwrap();
+
+    for b in [&b1, &b2] {
+        storage
+            .git_service
+            .save_object_from_raw(bytes::Bytes::from(b.data.clone()))
+            .await
+            .unwrap();
+    }
+    storage
+        .mono_storage()
+        .save_mega_trees(vec![t1.clone()], c1.id, None)
+        .await
+        .unwrap();
+    storage
+        .mono_storage()
+        .save_mega_commits(vec![c1.clone()], None)
+        .await
+        .unwrap();
+    storage
+        .mono_storage()
+        .save_mega_trees(vec![t2.clone()], c2.id, None)
+        .await
+        .unwrap();
+    storage
+        .mono_storage()
+        .save_mega_commits(vec![c2.clone()], None)
+        .await
+        .unwrap();
+
+    let identity = BindingIdentitySnapshot::capture(&sync_cfg, &binding);
+    let row1 = OutboxRowCandidate::new(
+        identity.clone(),
+        zero_oid.clone(),
+        c1.id.to_string(),
+        OutboxEventKind::Upsert,
+    )
+    .validate(HashKind::Sha1)
+    .unwrap();
+    let row2 = OutboxRowCandidate::new(
+        identity,
+        c1.id.to_string(),
+        c2.id.to_string(),
+        OutboxEventKind::Upsert,
+    )
+    .validate(HashKind::Sha1)
+    .unwrap();
+
+    {
+        let mono = storage.mono_storage();
+        let txn = mono.get_connection().begin().await.unwrap();
+        GithubSyncOutboxStorage::insert_in_txn(&txn, 1001, &row1)
+            .await
+            .unwrap();
+        GithubSyncOutboxStorage::insert_in_txn(&txn, 1002, &row2)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+    }
+
+    let worker = GithubSyncWorker::new(storage.clone(), cache, sync_cfg);
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    // Push 1 (first create): full pack (`have = []`), cursor advances to c1, gen = 1.
+    let out1 = worker
+        .process_next_for_binding("bind-ox01")
+        .await
+        .expect("first push attempt");
+    let pack1_bytes = match out1 {
+        WorkerAttemptOutcome::Pushed {
+            new_oid,
+            have_used,
+            pack_bytes,
+            generation,
+            ..
+        } => {
+            assert_eq!(new_oid, c1.id.to_string());
+            assert!(have_used.is_empty(), "first push must use have=[]");
+            assert!(pack_bytes > 0);
+            assert_eq!(generation, 1);
+            pack_bytes
+        }
+        other => panic!("expected first Pushed, got {other:?}"),
+    };
+    let cur1 = cursor_storage
+        .get_cursor("bind-ox01")
+        .await
+        .unwrap()
+        .expect("cursor after push 1");
+    assert_eq!(
+        cur1.last_pushed.as_deref(),
+        Some(c1.id.to_string().as_str())
+    );
+    assert_eq!(cur1.in_flight_new_oid, None);
+    assert_eq!(cur1.generation, 1);
+    assert_eq!(*current_tip.lock().unwrap(), c1.id.to_string());
+
+    // Push 2 (incremental): server advertises c1 -> OX-73 selects `have = [c1]`,
+    // cursor advances to c2, gen = 2.
+    let out2 = worker
+        .process_next_for_binding("bind-ox01")
+        .await
+        .expect("incremental push attempt");
+    match out2 {
+        WorkerAttemptOutcome::Pushed {
+            new_oid,
+            have_used,
+            pack_bytes,
+            generation,
+            ..
+        } => {
+            assert_eq!(new_oid, c2.id.to_string());
+            assert_eq!(
+                have_used,
+                vec![c1.id.to_string()],
+                "second push must use proven incremental have=[c1]"
+            );
+            assert!(pack_bytes > 0);
+            assert!(
+                pack_bytes < pack1_bytes,
+                "incremental pack ({pack_bytes}B) must exclude c1's tree/blob ({pack1_bytes}B)"
+            );
+            assert_eq!(generation, 2);
+        }
+        other => panic!("expected incremental Pushed, got {other:?}"),
+    }
+    let cur2 = cursor_storage
+        .get_cursor("bind-ox01")
+        .await
+        .unwrap()
+        .expect("cursor after push 2");
+    assert_eq!(
+        cur2.last_pushed.as_deref(),
+        Some(c2.id.to_string().as_str())
+    );
+    assert_eq!(cur2.in_flight_new_oid, None);
+    assert_eq!(cur2.generation, 2);
+    assert_eq!(*current_tip.lock().unwrap(), c2.id.to_string());
+
+    assert_eq!(
+        worker
+            .process_next_for_binding("bind-ox01")
+            .await
+            .expect("idle check"),
+        WorkerAttemptOutcome::Idle
+    );
+    assert_eq!(received_sessions.lock().unwrap().len(), 2);
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_success_requires_full_report_and_trailer() {
+    use git_internal::{
+        hash::HashKind,
+        internal::object::{
+            blob::Blob,
+            commit::Commit,
+            tree::{Tree, TreeItem, TreeItemMode},
+        },
+    };
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            GithubSyncCursorStorage, GithubSyncWorker, WorkerAttemptOutcome,
+            b3_it::{
+                BindingIdentitySnapshot, GithubSyncOutboxStorage, OutboxEventKind,
+                OutboxRowCandidate, StorageConnector,
+            },
+        },
+    };
+    use sea_orm::TransactionTrait;
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let zero_oid = "0".repeat(40);
+    let current_tip = Arc::new(Mutex::new(zero_oid.clone()));
+    let received_sessions = Arc::new(Mutex::new(Vec::new()));
+
+    let mut bad_unpack = pkt_line("unpack ng bad trailer\n");
+    bad_unpack.extend_from_slice(b"0000");
+    let mut scripted = std::collections::VecDeque::new();
+    scripted.push_back((ok_report_bytes(), 1, false));
+    scripted.push_back((bad_unpack, 0, false));
+
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/report.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&received_sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(scripted)),
+    };
+    let (addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let binding = GithubSyncBinding {
+        id: "bind-report".to_owned(),
+        path: "/org/rep".to_owned(),
+        remote: "acme/report".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://github_sync/key".to_owned(),
+        bindings: vec![binding.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+
+    let b1 = Blob::from_content_with_kind(HashKind::Sha1, "hello\n").unwrap();
+    let t1 = Tree::from_tree_items(vec![TreeItem::new(
+        TreeItemMode::Blob,
+        b1.id,
+        "h.txt".into(),
+    )])
+    .unwrap();
+    let c1 = Commit::from_tree_id_with_kind(HashKind::Sha1, t1.id, vec![], "commit 1").unwrap();
+    storage
+        .git_service
+        .save_object_from_raw(bytes::Bytes::from(b1.data.clone()))
+        .await
+        .unwrap();
+    storage
+        .mono_storage()
+        .save_mega_trees(vec![t1], c1.id, None)
+        .await
+        .unwrap();
+    storage
+        .mono_storage()
+        .save_mega_commits(vec![c1.clone()], None)
+        .await
+        .unwrap();
+
+    let identity = BindingIdentitySnapshot::capture(&sync_cfg, &binding);
+    let row = OutboxRowCandidate::new(
+        identity,
+        zero_oid.clone(),
+        c1.id.to_string(),
+        OutboxEventKind::Upsert,
+    )
+    .validate(HashKind::Sha1)
+    .unwrap();
+    {
+        let mono = storage.mono_storage();
+        let txn = mono.get_connection().begin().await.unwrap();
+        GithubSyncOutboxStorage::insert_in_txn(&txn, 2001, &row)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+    }
+
+    let worker = GithubSyncWorker::new(storage.clone(), cache, sync_cfg)
+        .with_lease_ttl(Duration::from_millis(1));
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    // Attempt 1: exit-status=1 despite ok report -> MUST NOT mark success.
+    let out1 = worker
+        .process_next_for_binding("bind-report")
+        .await
+        .expect("attempt 1");
+    assert!(
+        matches!(out1, WorkerAttemptOutcome::Failed { .. }),
+        "non-zero exit-status must fail: {out1:?}"
+    );
+    let cur1 = cursor_storage
+        .get_cursor("bind-report")
+        .await
+        .unwrap()
+        .expect("cursor exists with durable in_flight");
+    assert_eq!(cur1.last_pushed, None);
+    assert_eq!(
+        cur1.in_flight_new_oid.as_deref(),
+        Some(c1.id.to_string().as_str())
+    );
+
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    // Attempt 2: `unpack ng` with exit-status=0 -> MUST NOT mark success.
+    let out2 = worker
+        .process_next_for_binding("bind-report")
+        .await
+        .expect("attempt 2");
+    assert!(
+        matches!(out2, WorkerAttemptOutcome::Failed { .. }),
+        "unpack ng must fail: {out2:?}"
+    );
+    let cur2 = cursor_storage
+        .get_cursor("bind-report")
+        .await
+        .unwrap()
+        .expect("cursor still uncompleted");
+    assert_eq!(cur2.last_pushed, None);
+
+    tokio::time::sleep(Duration::from_millis(10)).await;
+
+    // Attempt 3: Full valid report (`unpack ok` + `ok refs/heads/main` + `exit-status=0`) ->
+    // atomically completes cursor and outbox!
+    let out3 = worker
+        .process_next_for_binding("bind-report")
+        .await
+        .expect("attempt 3");
+    assert!(
+        matches!(out3, WorkerAttemptOutcome::Pushed { generation: 1, .. }),
+        "full GS-15 report + exit 0 should succeed: {out3:?}"
+    );
+    let cur3 = cursor_storage
+        .get_cursor("bind-report")
+        .await
+        .unwrap()
+        .expect("cursor completed");
+    assert_eq!(
+        cur3.last_pushed.as_deref(),
+        Some(c1.id.to_string().as_str())
+    );
+    assert_eq!(cur3.in_flight_new_oid, None);
+    assert_eq!(cur3.generation, 1);
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}

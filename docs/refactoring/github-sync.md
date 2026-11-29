@@ -562,6 +562,11 @@ otherwise. `worker::evaluate_pre_send_fence` (`OX-74`) checks `generation`,
 `path`, `remote`, `config_identity`, and `advertised_main_tip == in_flight.remote_old`
 immediately before `write_pack`, refusing stale preflight generations and
 parking via `OX-36` `park_binding` on any identity mismatch or third remote OID.
+`GithubSyncWorker` (`OX-01`, `src/ceres/github_sync/worker.rs`, injected passively
+into `AppContext`) orchestrates FIFO `OX-34` claim → SSH advertise → durable
+`OX-71` `in_flight` prepare → `OX-74` pre-send fence → `OX-73` proven `have`
+selection → `Monorepo::incremental_pack_reported` over `OX-72` bridge → full
+GS-15 report check → atomic `OX-14`/`OX-186` cursor + outbox CAS.
 
 Poller classification:
 
