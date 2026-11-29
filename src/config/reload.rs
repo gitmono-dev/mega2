@@ -1072,6 +1072,11 @@ fn collect_github_sync_restart_fields(
             .restart_required_fields
             .push("github_sync.diagnostic_budget_bytes");
     }
+    if current.github_sync.poll_interval_seconds != candidate.github_sync.poll_interval_seconds {
+        report
+            .restart_required_fields
+            .push("github_sync.poll_interval_seconds");
+    }
 }
 
 fn collect_storage_events_restart_fields(

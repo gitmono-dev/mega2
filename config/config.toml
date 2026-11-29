@@ -403,6 +403,7 @@ ssh_receive_pack = false
 # report_timeout_seconds = 60
 # exit_timeout_seconds = 15
 # diagnostic_budget_bytes = 4096
+# poll_interval_seconds = 60  # range 10..=3600; restart-required
 # [[github_sync.bindings]]
 # id = "core"
 # path = "/project/core"

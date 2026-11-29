@@ -547,6 +547,7 @@ remote = "git@github.com:example/core.git"
             report_timeout_seconds: crate::config::DEFAULT_GITHUB_SYNC_REPORT_TIMEOUT_SECONDS,
             exit_timeout_seconds: crate::config::DEFAULT_GITHUB_SYNC_EXIT_TIMEOUT_SECONDS,
             diagnostic_budget_bytes: crate::config::DEFAULT_GITHUB_SYNC_DIAGNOSTIC_BUDGET_BYTES,
+            poll_interval_seconds: crate::config::DEFAULT_GITHUB_SYNC_POLL_INTERVAL_SECONDS,
         }
     );
 
@@ -669,6 +670,96 @@ diagnostic_budget_bytes = 128
 }
 
 #[test]
+fn github_sync_poll_interval_validation() {
+    // AC-1 & AC-2: Default is 60 and legacy configs omitting `poll_interval_seconds` still load.
+    let defaulted = GithubSyncConfig::default();
+    assert_eq!(defaulted.poll_interval_seconds, 60);
+    assert_eq!(
+        defaulted.poll_interval_seconds,
+        crate::config::DEFAULT_GITHUB_SYNC_POLL_INTERVAL_SECONDS
+    );
+
+    let legacy: GithubSyncConfig = toml::from_str(
+        r#"
+enabled = true
+ssh_host = "github.com"
+ssh_user = "git"
+ssh_host_key = "ssh-ed25519 AAAAEXAMPLE"
+ssh_key_ref = "vault://secret/config/prod/github_sync/ssh_key#value"
+[[bindings]]
+id = "core"
+path = "/project/core"
+remote = "acme/core"
+"#,
+    )
+    .expect("legacy config without poll_interval_seconds must deserialize");
+    assert_eq!(legacy.poll_interval_seconds, 60);
+
+    // Helper for valid enabled storage-only config.
+    let make_enabled = |interval: u64| {
+        let mut cfg = isolated_config(std::env::temp_dir().join("mega2-ox55-poll-interval"));
+        cfg.monorepo.push_policy = crate::config::PushPolicy::Trunk;
+        cfg.git.push_auth = Some(crate::config::PushAuth::None);
+        cfg.git.ssh_receive_pack = Some(false);
+        cfg.github_sync = legacy.clone();
+        cfg.github_sync.poll_interval_seconds = interval;
+        cfg
+    };
+
+    // AC-1: Valid bounds 10..=3600 accepted.
+    make_enabled(10).validate().expect("min bound 10 accepted");
+    make_enabled(60).validate().expect("default 60 accepted");
+    make_enabled(3600)
+        .validate()
+        .expect("max bound 3600 accepted");
+
+    // AC-1: Out-of-range values fail closed.
+    for invalid in [0_u64, 9, 3601, u64::MAX] {
+        let err = make_enabled(invalid)
+            .validate()
+            .expect_err("out-of-range poll_interval_seconds must fail");
+        assert!(
+            err.to_string().contains("poll_interval_seconds"),
+            "invalid={invalid}, err={err}"
+        );
+    }
+
+    // AC-1: Reload reports `github_sync.poll_interval_seconds` as restart-required
+    // and leaves live snapshot unchanged.
+    let temp_dir = tempfile::tempdir().expect("temp dir");
+    let current = isolated_config(temp_dir.path().join("current"));
+    let handle = ConfigHandle::new(current);
+    let mut candidate = handle.snapshot().expect("snapshot").as_ref().clone();
+    candidate.github_sync.poll_interval_seconds = 120;
+    let report = handle.reload(candidate).expect("reload");
+    assert!(
+        report
+            .restart_required_fields
+            .contains(&"github_sync.poll_interval_seconds"),
+        "{report:?}"
+    );
+    assert_eq!(
+        handle
+            .snapshot()
+            .expect("snapshot after reload")
+            .github_sync
+            .poll_interval_seconds,
+        60
+    );
+
+    // AC-2: Rendered template documents `poll_interval_seconds`, default 60, range 10..=3600,
+    // and restart-required.
+    let rendered =
+        crate::config::template::default_config_template("mega2").expect("default template");
+    assert!(
+        rendered.contains("poll_interval_seconds = 60")
+            && rendered.contains("10..=3600")
+            && rendered.contains("restart-required"),
+        "template missing poll_interval_seconds guidance"
+    );
+}
+
+#[test]
 fn github_sync_rejects_unknown_key() {
     assert!(
         validate::known_fields("")
@@ -690,6 +781,7 @@ fn github_sync_rejects_unknown_key() {
             "report_timeout_seconds",
             "exit_timeout_seconds",
             "diagnostic_budget_bytes",
+            "poll_interval_seconds",
         ]
     );
     assert_eq!(
