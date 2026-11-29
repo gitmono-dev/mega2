@@ -14,6 +14,13 @@
 - 每次服务启动时，`Context::new` 调用 `MonoService::init_monorepo`（`src/context/mod.rs` → `src/jupiter/service/mono_service.rs::init_monorepo`）。
 - **幂等**：若根路径 `/` 已存在 `main` ref，直接跳过（日志输出 `Monorepo Directory Already Inited`）。因此目录结构只在**全新数据库首次启动**时生成一次。
 - **事务性**：初始 commit、`main` ref、tree/blob 元数据在同一 Postgres 事务内批量写入；blob 原始内容经 `GitService::put_objects` 写入对象存储。
+- **一次性引导**：不启动监听、只完成初始化时运行：
+
+  ```bash
+  mega2 --config config/config.toml service init --yes
+  ```
+
+  该命令沿用现有配置，建好初始图后退出，不启动 HTTP 或 Git 监听。
 
 ## 2. 配置输入（`[monorepo]`）
 
@@ -115,7 +122,12 @@ root_dirs = ["third-party", "project", "doc", "artifact", "release", "model", "d
 1. **在首次启动前**编辑 `config/config.toml` 的 `[monorepo].root_dirs`，增删一级目录名。
 2. 若把 `third-party` 改名或移除，必须同步调整 `import_dir`，使其首组件仍列在 `root_dirs` 中，否则 `config validate` 与启动都会失败。
 3. 设置 `admin` 为真实的系统管理员账号列表（写入 Cedar 实体与默认 reviewer）。
-4. 用 `cargo run -p mega2 -- --config config/config.toml config validate` 预检配置合法性。
+4. 预检配置合法性：
+
+   ```bash
+   cargo run -p mega2 -- --config config/config.toml config validate
+   ```
+
 5. 以**空数据库**（或未初始化过的库）启动服务，初始化自动完成；可用 `git ls-remote` 或 clone 后 `git ls-tree` 核对根树与本文第 4 节一致。
 
 ### 目录层级限制：只初始化一级目录

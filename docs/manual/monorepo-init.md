@@ -209,6 +209,41 @@ docker run -d --name mega2 \
   -p 8000:8000 mega2:local
 ```
 
+The `mega2` service in this repository's `docker/docker-compose.test.yml` is a
+complete reference for the "image defaults + env overrides" pattern.
+
+On Kubernetes, ship the config through a ConfigMap and inject data-plane
+credentials from a Secret:
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mega2-config
+data:
+  config.toml: |
+    base_dir = "/var/lib/mega2"
+    [monorepo]
+    import_dir = "/third-party"
+    admin = ["admin"]
+    root_dirs = ["third-party", "project", "doc", "artifact", "release", "model", "data", "toolchains"]
+---
+# Pod excerpt:
+volumeMounts:
+  - name: config
+    mountPath: /etc/mega2/config.toml
+    subPath: config.toml
+    readOnly: true
+env:
+  - name: MEGA_DATABASE__DB_URL
+    valueFrom: { secretKeyRef: { name: mega2-data-plane, key: database-url } }
+  - name: MEGA_REDIS__URL
+    valueFrom: { secretKeyRef: { name: mega2-data-plane, key: redis-url } }
+volumes:
+  - name: config
+    configMap: { name: mega2-config }
+```
+
 ### Validate and apply mounted config
 
 Database credentials cannot use Vault SecretRef because database access is
@@ -220,6 +255,9 @@ before starting the service:
 docker run --rm -v /srv/mega2/config.toml:/etc/mega2/config.toml:ro \
   mega2:local config validate --deny-warnings
 ```
+
+Add `--show-sources` when troubleshooting to see whether each key came from the
+file or from the environment.
 
 Finalize `root_dirs`, `import_dir`, and `admin` before the first startup. A
 restart applies config changes, but does not regenerate an existing tree.

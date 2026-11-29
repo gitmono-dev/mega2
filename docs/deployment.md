@@ -2,7 +2,7 @@ English · [中文](deployment.zh.md)
 
 # Mega2 Deployment Guide
 
-Mega2 is the second-generation Mega engine built for Agents. Its Monorepo service is a core capability; Agent Session Capture is an optional API. The open-source edition is deployed in **trunk / storage-only** mode and has no Web UI; Libra's `libra mega2 browser` provides basic terminal directory browsing and supported tag operations. This guide covers installation, runtime behavior, authentication, and mode changes. Repository and push behavior is summarized in the [User Guide](./user-guide.md). The commented [`config.toml`](../config/config.toml) lists the configuration keys.
+Mega2 is the second-generation Mega engine built for Agents. Its Monorepo service is a core capability; the Agent Traces archive is an optional service surface (the legacy Agent Session Capture API is retired). The open-source edition is deployed in **trunk / storage-only** mode and has no Web UI; Libra's `libra mega2 browser` provides basic terminal directory browsing and supported tag operations. This guide covers installation, runtime behavior, authentication, and mode changes. Repository and push behavior is summarized in the [User Guide](./user-guide.md). The commented [`config.toml`](../config/config.toml) lists the configuration keys.
 
 ## 1. Deployment shape
 
@@ -121,10 +121,17 @@ Process management: mega2 is a single long-running process; manage it with syste
 
 | Dependency | Notes |
 | --- | --- |
-| PostgreSQL | Required. The compose stack uses 18.x. A fresh storage-only database runs [`docker/traces_pg_trgm_init.sql`](../docker/traces_pg_trgm_init.sql), which installs `pg_trgm` 1.6 in schema `mega2_extensions`, owned by the NOLOGIN role `mega2_traces_ext_owner`. An existing volume does not rerun that init. Set `MEGA2_TRACES_PG_ADMIN_URL` to the target database and `MEGA2_TRACES_PG_APP_ROLE` to the application role, then run `scripts/traces_pg_trgm_bootstrap.sh --check` or `--apply`. `--apply` grants that role `USAGE` on the schema and `EXECUTE` on its functions. It does not grant `CREATE` or ownership. If `pg_trgm` is already in another schema, the script stops with `wrong_namespace` and does not move or drop it. The views database `mega2_hp25_views` is separate: point the admin URL at that database and run the same script. [`docker-compose-storage-only.auth-none.yml`](../docker/docker-compose-storage-only.auth-none.yml) does not replace the Postgres service, so it keeps the init mount. The trace fragment GIN index is built by a background task after startup, not by the ordinary migration: a missing or wrong-namespace extension, or a role that cannot create the index, leaves search unavailable but does not stop ordinary startup or traces Git publication. After the operator completes the extension setup, the same running service picks up a valid catalog on its next 60-second check. For controlled recovery, run `mega2 --config "$MEGA2_TRACES_CONFIG" traces search-index --action inspect --descriptor-file "$MEGA2_TRACES_GIN_DESCRIPTOR"` with `MEGA2_TRACES_PG_ADMIN_URL` pointing at the target database, then `--action repair --execution-timeout 1800` (allowed range 60..7200 seconds). `repair` rebuilds only a missing index or an exact own invalid index; an unknown or mismatched object is never dropped. |
+| PostgreSQL | Required. The compose stack uses 18.x. Extension setup, the bootstrap script, and index recovery for traces search are in the PostgreSQL notes after this table. |
 | Redis | Required. The compose stack uses 8.x. |
 | Object storage | Required, one of: local filesystem (`storage_type="local"`, single node only), S3-compatible (default; RustFS / MinIO / cloud S3), GCS. Built via `build_object_storage` per [`architecture.md`](./architecture.md). |
 | Vault | No external service: the embedded Vault comes from crates.io `libvault` + [`src/contract/vault/`](../src/contract/vault/), see [`architecture.md`](./architecture.md). |
+
+**PostgreSQL notes:**
+
+- **Extension setup:** A fresh storage-only database runs [`docker/traces_pg_trgm_init.sql`](../docker/traces_pg_trgm_init.sql), which installs `pg_trgm` 1.6 in schema `mega2_extensions`, owned by the NOLOGIN role `mega2_traces_ext_owner`. An existing volume does not rerun that init. [`docker-compose-storage-only.auth-none.yml`](../docker/docker-compose-storage-only.auth-none.yml) does not replace the Postgres service, so it keeps the init mount.
+- **Bootstrap script:** Set `MEGA2_TRACES_PG_ADMIN_URL` to the target database and `MEGA2_TRACES_PG_APP_ROLE` to the application role, then run `scripts/traces_pg_trgm_bootstrap.sh --check` or `--apply`. `--apply` grants that role `USAGE` on the schema and `EXECUTE` on its functions. It does not grant `CREATE` or ownership. If `pg_trgm` is already in another schema, the script stops with `wrong_namespace` and does not move or drop it. The views database `mega2_hp25_views` is separate: point the admin URL at that database and run the same script.
+- **Search index:** The trace fragment GIN index is built by a background task after startup, not by the ordinary migration: a missing or wrong-namespace extension, or a role that cannot create the index, leaves search unavailable but does not stop ordinary startup or traces Git publication. After the operator completes the extension setup, the same running service picks up a valid catalog on its next 60-second check.
+- **Controlled recovery:** Run `mega2 --config "$MEGA2_TRACES_CONFIG" traces search-index --action inspect --descriptor-file "$MEGA2_TRACES_GIN_DESCRIPTOR"` with `MEGA2_TRACES_PG_ADMIN_URL` pointing at the target database, then `--action repair --execution-timeout 1800` (allowed range 60..7200 seconds). `repair` rebuilds only a missing index or an exact own invalid index; an unknown or mismatched object is never dropped.
 
 Resource sizing scales with repository size and push concurrency; the write path is globally serialized (MonoWriteQueue), and read-path horizontal scaling is bounded by Postgres / object storage. Validate configuration before deploying with `mega2 --config <path> config validate` (optionally `--show-sources` / `--deny-warnings`); see [`configuration.md`](./configuration.md).
 
@@ -136,11 +143,19 @@ Resource sizing scales with repository size and push concurrency; the write path
 - [ ] `log.print_std = false` so logs land under `mega_cache()/logs`; the compose stack's `print_std=true` suits containers only.
 - [ ] Bind host ports to loopback / internal addresses; open only what is needed.
 - [ ] Keep `cedar.enforcement` at `off` (a trunk-mode startup requirement; see the [Deployment shape](#1-deployment-shape)).
-- [ ] Enable OCI `/v2` and Agent Capture explicitly, only when needed (not mounted by default).
+- [ ] Enable OCI `/v2` explicitly, only when needed (not mounted by default). The legacy `[agent_capture]` section is rejected at startup; remove it from old configs.
 - [ ] Leave `[traces].enabled` false until an operator writes a persistent `server_id` UUID. The process does not generate that id. A reload or a new process keeps it. TLS certificate rotation and credential rotation do not replace it.
 - [ ] Backups, three parts: Postgres dump, object storage bucket, `mega2 --config <path> config vault backup <destination>` (Vault core key; restore with `config vault restore`, see [`src/commands/config.rs`](../src/commands/config.rs)).
 
-HTTP traces permits one receive request and one fetch per process; overload returns a retryable 503. A cancelled receive keeps its permit until the actual decoder worker exits. Reserve at least 4 GiB of available memory for the process and qualify deployment capacity against measured RSS at the maximum allowed push size; this reservation is not proof of production qualification. Give `TMPDIR` a dedicated writable filesystem, provision for the full history’s bytes and approximately 4–5 inodes per object, and monitor free space and inodes. Fetch does not truncate history at a fixed size or 300 seconds; full-tip closure reads, synchronous compression, file IO and cleanup can still occupy the runtime. Each fetch negotiation round without `done` also reads and spools the full tip closure to validate want reachability before returning NAK; clients with existing history may incur that cost repeatedly. An existing publication lock wait or stuck rollback can retain the sole receive permit, causing all other pushes to receive 503. Monitor database locks and active transactions and resolve the occupancy before restoring traffic. Admission limits do not resolve that database wait automatically. See the [traces protocol](./refactoring/traces.md) for fixed protocol limits and object-store conditional-create qualification.
+**HTTP traces admission:** HTTP traces permits one receive request and one fetch per process; overload returns a retryable 503. A cancelled receive keeps its permit until the actual decoder worker exits.
+
+**Memory and disk:** Reserve at least 4 GiB of available memory for the process and qualify deployment capacity against measured RSS at the maximum allowed push size; this reservation is not proof of production qualification. Give `TMPDIR` a dedicated writable filesystem, provision for the full history’s bytes and approximately 4–5 inodes per object, and monitor free space and inodes.
+
+**Fetch cost:** Fetch does not truncate history at a fixed size or 300 seconds; full-tip closure reads, synchronous compression, file IO and cleanup can still occupy the runtime. Each fetch negotiation round without `done` also reads and spools the full tip closure to validate want reachability before returning NAK; clients with existing history may incur that cost repeatedly.
+
+**Database waits:** An existing publication lock wait or stuck rollback can retain the sole receive permit, causing all other pushes to receive 503. Monitor database locks and active transactions and resolve the occupancy before restoring traffic. Admission limits do not resolve that database wait automatically.
+
+See the [traces protocol](./refactoring/traces.md) for fixed protocol limits and object-store conditional-create qualification.
 
 ## 6. Upgrades and mode changes
 
@@ -157,13 +172,16 @@ HTTP traces permits one receive request and one fetch per process; overload retu
 ## 8. Further reading
 
 - Guides for use and development: [`quick-start.md`](./quick-start.md) · [`recipes.md`](./recipes.md) · [`user-guide.md`](./user-guide.md) · [`configuration.md`](./configuration.md) · [`architecture.md`](./architecture.md) · [`contributing.md`](./contributing.md)
+- [`deploy-trunk.en.md`](./deploy-trunk.en.md) — the trunk / storage-only operations reference (authentication, SSH, LFS, mode changes, OCI, smoke tests).
 - [`user-guide.md`](./user-guide.md) — repository paths, branch and tag behavior, and push workflows.
-- [`contributing.md`](./contributing.md) — local development and testing.
-- [`config/config.toml`](../config/config.toml) — the commented list of configuration keys and defaults.
-- [`architecture.md`](./architecture.md) — storage, protocol, authorization, and optional service boundaries.
+- [`development.en.md`](./development.en.md) — local development and testing.
+- [`config/config.toml`](../config/config.toml) + [`refactoring/config.md`](./refactoring/config.md) — configuration keys and their loading / validation semantics.
+- [`refactoring/orbit.md`](./refactoring/orbit.md), [`refactoring/vault.md`](./refactoring/vault.md), [`refactoring/oci.md`](./refactoring/oci.md), [`refactoring/agent-capture.md`](./refactoring/agent-capture.md) — subsystem contracts.
 
-### Legacy Capture role preparation (MTR-61)
+### Legacy Capture role preparation
 
-Before the legacy writer fence is activated, the deployment DBA runs the role preparation against the maintenance connection: the old app role must be a plain role (no SUPERUSER, no BYPASSRLS, no CREATEROLE) and distinct from the maintenance role, ownership of the 12 legacy tables and `trace_legacy_write_fence()` moves to the maintenance role, and the app role is proved unable to ALTER those tables or disable their triggers. DML revocation and fence activation stay separate steps: the revocation removes INSERT/UPDATE/DELETE from the app role and PUBLIC on all 12 tables, fails on an inherited grant, and proves the result with a refused write while no fence is active.
+Before the legacy writer fence is activated, the deployment DBA runs the role preparation against the maintenance connection: the old app role must be a plain role (no SUPERUSER, no BYPASSRLS, no CREATEROLE) and distinct from the maintenance role, ownership of the 12 legacy tables and `trace_legacy_write_fence()` moves to the maintenance role, and the app role is proved unable to ALTER those tables or disable their triggers.
+
+DML revocation and fence activation stay separate steps: the revocation removes INSERT/UPDATE/DELETE from the app role and PUBLIC on all 12 tables, fails on an inherited grant, and proves the result with a refused write while no fence is active.
 
 The legacy purge inventory step lists only the frozen manifest prefixes and stores one journal item per object. It requires the journal's active writer fence and does not migrate the database; a cloud backend must prove its native version inventory before the step can pass.

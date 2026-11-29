@@ -1,3 +1,5 @@
+[English](errors.en.md) · 中文
+
 # 错误定义集中化方案
 
 本文档定义 mega2 的错误类型归属、接口映射和后续扩展规则。目标是让项目自定义错误只在 `crate::common::errors` 下定义，避免 API、Vault、业务模块各自维护错误枚举。
@@ -220,9 +222,11 @@ N/A：未新增用户可见的 `MegaError` 枚举变体。跨 kind / 错宽度 I
 
 N/A：未新增用户可见的 `MegaError` 枚举变体。Media HTTP 用领域错误映射 400/404/409/500（见 [`docs/refactoring/fastcdc-media.md`](./refactoring/fastcdc-media.md)）；`MegaError::is_retryable_db_serialization` 仅供 batch insert 内部重试分类，不改变对外错误面。
 
-## plan-20260911（storage-only Agent Capture）
+## plan-20260911（storage-only Agent Capture，已退场）
 
-N/A：未新增用户可见的 `MegaError` 枚举变体。`/api/v1/agent-capture` 使用固定 HTTP envelope `{ "error": { "code", "message" } }`（`unauthorized` / `not_found` / `conflict` / `bad_request` / `payload_too_large` / `missing_raw`），不登记新的 `MegaError` 类型。
+> 历史记录：`/api/v1/agent-capture` 已由 MTR-26/MTR-28 移除，路由不再挂载，旧 `[agent_capture]` 配置会被 loader 拒绝；Agent 会话历史改经 scoped traces Git 上传、经 `/api/v1/traces` 查询（见 [`refactoring/traces.md`](./refactoring/traces.md)）。以下内容仅描述该接口在役时的行为。
+
+N/A：未新增用户可见的 `MegaError` 枚举变体。`/api/v1/agent-capture` 当时使用固定 HTTP envelope `{ "error": { "code", "message" } }`（`unauthorized` / `not_found` / `conflict` / `bad_request` / `payload_too_large` / `missing_raw`），不登记新的 `MegaError` 类型。
 
 ## plan-20260912（storage-only 提交后出站事件）
 

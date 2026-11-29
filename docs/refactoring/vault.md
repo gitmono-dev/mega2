@@ -2,6 +2,8 @@
 
 本文档记录 `mega2` 当前 `vault` 模块的实现形态、主要风险、与配置系统的依赖关系，以及后续分阶段改进计划。本文与 `config.md` 中关于敏感配置、`SecretRef`、最小 DB/Vault bootstrap 和 `core_key.json` 加固的约束保持一致。
 
+> **当前形态（2026-11-17 核对）**：Vault 库来自 crates.io 依赖 `libvault = "0.3.0"`（特性 `storage_pg` + `crypto_adaptor_openssl`），vendored 的 `src/vault/` 已于 2026-08-21 删除（`plan-20260820`），`src/` 中 `crate::vault` 零命中；mega2 集成层在 `src/contract/vault/integration/`（`vault_core.rs`、`jupiter_backend.rs`、`readonly_backend.rs`）。下文「事实校准」与「依赖迁移修订（2026-06-15）」描述的是 vendored 时期，凡提到 `src/vault/...` 路径或行号的内容均为历史；当前迁移事实见 [反向迁移](#反向迁移vendored-rustyvault--libvault-crate核对日-2026-08-21计划-plan-20260820) 一节。
+
 > **治理规范**：本文档遵循 **`../general.md`** 中定义的统一结构、共同约束和执行标准。在审阅或执行本计划前，请先查阅 general.md 了解共同需求。
 
 > **集成测试指引**：本计划的各阶段应通过 **`integration.md`** 中定义的集成测试进行端到端验证，特别是 Vault 初始化、Secret 存储与轮换、fail-closed 行为和最小 bootstrap 能力应在 Docker 环境中完整测试。

@@ -25,10 +25,13 @@ WORKDIR /src/mega2
 COPY . /src/mega2
 
 ARG TARGETARCH
+# A different checkout can have older source timestamps than the shared Cargo
+# cache. Rebuild this package on a Docker cache miss and retain its dependencies.
 RUN --mount=type=cache,target=/usr/local/cargo/registry,id=mega2-it-cargo-registry-${TARGETARCH},sharing=locked \
     --mount=type=cache,target=/usr/local/cargo/git,id=mega2-it-cargo-git-${TARGETARCH},sharing=locked \
     --mount=type=cache,target=/src/mega2/target,id=mega2-it-target-${TARGETARCH},sharing=locked \
-    cargo build --release -p mega2 \
+    cargo clean --release -p mega2 \
+    && cargo build --release -p mega2 \
     && cp /src/mega2/target/release/mega2 /usr/local/bin/mega2
 
 FROM debian:bookworm-slim AS runtime

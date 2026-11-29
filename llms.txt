@@ -1,6 +1,6 @@
 # Mega2
 
-> Mega2 is a monorepo engine and Git hosting server for AI agents, written in Rust. It runs as a trunk / storage-only service that hosts a monorepo over Git Smart HTTP, with Git LFS, an OCI registry, build artifacts, and optional Agent Session Capture for ingesting and querying agent sessions. Licensed MIT OR Apache-2.0. Website: https://gitmega.ai. Repository: https://github.com/gitmono-dev/mega2.
+> Mega2 is a monorepo engine and Git hosting server for AI agents, written in Rust. It runs as a trunk / storage-only service that hosts a monorepo over Git Smart HTTP, with Git LFS, an OCI registry, build artifacts, and an optional Agent Traces archive (sessions uploaded through scoped `refs/libra/traces` Git refs and queried through read-only `/api/v1/traces/*` APIs). Licensed MIT OR Apache-2.0. Website: https://gitmega.ai. Repository: https://github.com/gitmono-dev/mega2.
 
 ## Docs
 
@@ -12,6 +12,10 @@
 - [Deployment Guide](https://github.com/gitmono-dev/mega2/blob/main/docs/deployment.md): deploying and hardening a trunk / storage-only service
 - [Architecture](https://github.com/gitmono-dev/mega2/blob/main/docs/architecture.md): module boundaries, storage, and the write path
 - [Contributing Guide](https://github.com/gitmono-dev/mega2/blob/main/docs/contributing.md): development environment, submit gates, and code conventions
+- [Trunk Deployment Manual](https://github.com/gitmono-dev/mega2/blob/main/docs/deploy-trunk.en.md): trunk / storage-only operations, push auth, LFS, SSH, and mode changes
+- [Local Development and Testing](https://github.com/gitmono-dev/mega2/blob/main/docs/development.en.md): Compose data plane, integration-test stack, and troubleshooting
+- [Error Model](https://github.com/gitmono-dev/mega2/blob/main/docs/errors.en.md): error types and their HTTP status mapping
+- [Authentication and Authorization](https://github.com/gitmono-dev/mega2/blob/main/docs/manual/authz.en.md): website authentication vs mega2 authorization, Cedar operations
 - [AGENTS.md](https://github.com/gitmono-dev/mega2/blob/main/AGENTS.md): build commands, required checks, and conventions for coding agents
 
 ## Optional

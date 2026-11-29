@@ -65,7 +65,23 @@ pub fn oci_routes() -> Router<MonoApiServiceState> {
 pub fn routers() -> OpenApiRouter<MonoApiServiceState> {
     OpenApiRouter::new()
         .routes(routes!(openapi_registry_ping))
+        .routes(routes!(openapi_catalog))
         .routes(routes!(openapi_tags_list))
+}
+
+#[utoipa::path(
+    get,
+    path = "/v2/_catalog",
+    params(
+        ("n" = Option<u64>, Query, description = "Maximum number of repositories"),
+        ("last" = Option<String>, Query, description = "Last repository from the preceding page"),
+        ("q" = Option<String>, Query, description = "Repository name filter")
+    ),
+    responses((status = 200, description = "Registry repository catalog")),
+    tag = OCI_TAG
+)]
+async fn openapi_catalog() -> StatusCode {
+    StatusCode::OK
 }
 
 #[derive(Serialize)]
@@ -127,6 +143,7 @@ async fn dispatch(
 ) -> Result<Response, OciError> {
     let segments: Vec<&str> = tail.split('/').collect();
     match segments.as_slice() {
+        ["_catalog"] if request.method() == Method::GET => catalog(state, request).await,
         [name @ .., "manifests", reference]
             if !name.is_empty() && request.method() == Method::PUT =>
         {
@@ -185,6 +202,45 @@ async fn dispatch(
         }
         _ => Err(OciError::NameInvalid),
     }
+}
+
+async fn catalog(state: MonoApiServiceState, request: Request) -> Result<Response, OciError> {
+    let user_storage = state.storage.user_storage();
+    registry_ping_allowed(
+        &state.storage.config().git,
+        &user_storage,
+        request.headers(),
+    )
+    .await?;
+    let query = request.uri().query();
+    let limit = parse_tags_page_limit(query)?;
+    let after = query_param(query, "last");
+    let search = query_param(query, "q");
+    let mut repositories = state
+        .storage
+        .oci_service
+        .oci_storage
+        .list_repositories(after.as_deref(), search.as_deref(), limit.saturating_add(1))
+        .await
+        .map_err(|_| OciError::Internal)?;
+    let more = repositories.len() as u64 > limit;
+    repositories.truncate(limit as usize);
+    let mut response = Json(serde_json::json!({ "repositories": repositories })).into_response();
+    if more && let Some(last) = repositories.last() {
+        let mut params = form_urlencoded::Serializer::new(String::new());
+        params
+            .append_pair("n", &limit.to_string())
+            .append_pair("last", last);
+        if let Some(search) = search.as_deref() {
+            params.append_pair("q", search);
+        }
+        let link = format!("</v2/_catalog?{}>; rel=\"next\"", params.finish());
+        response.headers_mut().insert(
+            LINK,
+            HeaderValue::from_str(&link).map_err(|_| OciError::NameInvalid)?,
+        );
+    }
+    Ok(response)
 }
 
 async fn list_tags(
@@ -1292,6 +1348,69 @@ mod tests {
             .await
             .expect("seed manifest config blob");
         state_with_storage(storage)
+    }
+
+    #[tokio::test]
+    async fn catalog_obeys_registry_read_policy_and_pages() {
+        let closed = oci_routes().with_state(state(false).await);
+        let response = closed
+            .oneshot(
+                Request::builder()
+                    .uri("/_catalog")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+        let state = state(true).await;
+        for repo in ["team/a", "team/b"] {
+            state
+                .storage
+                .oci_service
+                .oci_storage
+                .put_manifest(
+                    repo,
+                    "sha256:synthetic",
+                    "application/vnd.oci.image.manifest.v1+json",
+                    1,
+                )
+                .await
+                .unwrap();
+        }
+        let router = oci_routes().with_state(state);
+        let first = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/_catalog?n=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        assert!(first.headers().contains_key(axum::http::header::LINK));
+        let body = to_bytes(first.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["repositories"],
+            serde_json::json!(["team/a"])
+        );
+        let second = router
+            .oneshot(
+                Request::builder()
+                    .uri("/_catalog?n=1&last=team%2Fa")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = to_bytes(second.into_body(), 4096).await.unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["repositories"],
+            serde_json::json!(["team/b"])
+        );
     }
 
     fn state_with_storage(storage: Storage) -> MonoApiServiceState {

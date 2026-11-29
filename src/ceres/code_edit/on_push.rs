@@ -5,9 +5,6 @@ use crate::{
     jupiter::storage::mono_storage::MonoStorage,
 };
 
-pub struct OnpushFormator;
-impl crate::ceres::code_edit::model::ConversationMessageFormater for OnpushFormator {}
-
 pub struct OnpushVisitor {
     mono_storage: MonoStorage,
 }
@@ -70,7 +67,6 @@ pub struct OnpushChecker {}
 impl crate::ceres::code_edit::model::Checker for OnpushChecker {}
 
 pub(crate) type OnpushCodeEdit = crate::ceres::code_edit::model::CodeEditService<
-    OnpushFormator,
     OnpushVisitor,
     OnpushAcceptor,
     OnpushChecker,
@@ -90,7 +86,6 @@ impl OnpushCodeEdit {
             repo_path,
             base_branch,
             from_hash,
-            OnpushFormator {},
             OnpushVisitor { mono_storage },
             OnpushAcceptor {},
             OnpushChecker {},

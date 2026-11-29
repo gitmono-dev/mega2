@@ -167,6 +167,10 @@
 - **website-auth.md** / **website-mail.md**：Website 会话与产品邮件契约（见 `plan-20260731.md`）
 - **protocol.md**：协议定义相关；分支和 Tag 的用户可见规则见 `../user-guide.zh.md`
 - 本仓 Campsite 风格 chat/Notes 产品面已退场；不再维护独立 chat 改进文档
+- **[`trunk-push-writers-audit.md`](trunk-push-writers-audit.md)**：trunk 写入者审计清单（TP-23，2026-09-06 快照），`trunk-push.md` 阶段 1 的证据底稿
+- **[`mega-git-fixtures-audit.md`](mega-git-fixtures-audit.md)**：上游 Mega `tests/` Git fixtures 审计（plan-20260803 / GM-09，2026-08-03 快照）
+- **[`web-integration-history.md`](web-integration-history.md)**（[English](web-integration-history.en.md)）：website 集成栈变更记录（2026-09-04）
+- **[`augmentcode.md`](augmentcode.md)**：Augment Code 功能对比快照（2026-06-21）；其中「当前实现」描述早于后续重构，以文首现状注记为准
 
 ---
 
@@ -492,6 +496,7 @@ SecretRef 消费者（第 3 轮，现行）
 
 ## 📝 最后一次更新
 
+- **2026-11-17 补登**：在「6. 其他文档」登记此前未入索引的 `trunk-push-writers-audit.md`、`mega-git-fixtures-audit.md`、`web-integration-history(.en).md`、`augmentcode.md`；只补索引，不改各文档内容。
 - **日期**：2026-09-06（历史：2026-06-14 起稿；2026-06-19 orbit；2026-06-23 Scope 内交付 v0.1.49；2026-08-01 DOC-01 收口）
 - **本次更新**：登记 libra.md（5b、专项执行支线及 P0–P2 排序）、trunk-push 协同与 AC-LB 验收；仅新增重构需求，不宣称实现完成。
 - **更新内容**：新增 `trunk-push.md`（Trunk 直推形态与 Monorepo 写入序列化）并登记到文档概览（5a）、执行顺序（第 8 阶段）与优先级排序；该文档的阶段 1-3 属独立于 config/vault 主线的写入路径缺陷修复。历史：2026-08-01 DOC-01 收口——`mail.md` 标废止；执行顺序/依赖图去掉本仓 SMTP/`password_ref` 主线，改为 website-mail + 现行 SecretRef 消费者；integration 验收对齐 `test-infra.md`（mailpit = website IT）。

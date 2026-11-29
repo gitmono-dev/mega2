@@ -2,7 +2,7 @@
 
 # Mega2 部署指南
 
-mega2 是面向 Agent 的第二代 Mega 引擎，其 Monorepo 服务是核心能力，Agent Session Capture 是可选接口。开源版以 **trunk / storage-only** 模式部署，不提供 Web UI；Libra 命令 `libra mega2 browser` 提供基础的终端目录浏览及受支持的 Tag 操作。本文说明安装、运行时行为、鉴权和模式切换。仓库与推送规则见[使用指南](./user-guide.zh.md)，配置项以带注释的 [`config/config.toml`](../config/config.toml) 为准。
+mega2 是面向 Agent 的第二代 Mega 引擎，其 Monorepo 服务是核心能力，Agent Traces 轨迹归档是可选服务面（旧 Agent Session Capture 接口已退场）。开源版以 **trunk / storage-only** 模式部署，不提供 Web UI；Libra 命令 `libra mega2 browser` 提供基础的终端目录浏览及受支持的 Tag 操作。本文说明安装、运行时行为、鉴权和模式切换。仓库与推送规则见[使用指南](./user-guide.zh.md)，配置项以带注释的 [`config/config.toml`](../config/config.toml) 为准。
 
 ## 1. 部署形态
 
@@ -121,10 +121,17 @@ cargo build --release -p mega2   # 产物 target/release/mega2
 
 | 依赖 | 说明 |
 | --- | --- |
-| PostgreSQL | 必需。compose 栈用 18.x。全新 storage-only 库会执行 [`docker/traces_pg_trgm_init.sql`](../docker/traces_pg_trgm_init.sql)，在 NOLOGIN 角色 `mega2_traces_ext_owner` 拥有的 schema `mega2_extensions` 中安装 `pg_trgm` 1.6。已有 volume 不会重跑这段 init。把 `MEGA2_TRACES_PG_ADMIN_URL` 指到目标库，把 `MEGA2_TRACES_PG_APP_ROLE` 设为应用角色，再运行 `scripts/traces_pg_trgm_bootstrap.sh --check` 或 `--apply`。`--apply` 授予该角色 schema 的 `USAGE` 和其中函数的 `EXECUTE`，不授予 `CREATE` 或所有权。若 `pg_trgm` 已装在其它 schema，脚本以 `wrong_namespace` 停止，不移动也不删除它。views 库 `mega2_hp25_views` 是独立数据库：把管理员 URL 指到该库后运行同一脚本。[`docker-compose-storage-only.auth-none.yml`](../docker/docker-compose-storage-only.auth-none.yml) 不替换 Postgres 服务，因此保留这份 init 挂载。trace fragment 的 GIN 索引由启动后的后台任务创建，不在普通迁移里建：扩展缺失、namespace 不符或角色无建索引权限时，搜索保持不可用，但不影响普通启动和 traces Git 发布。operator 补齐扩展配置后，同一运行中的服务会在下一次 60 秒检查时采纳合格的 catalog，无需重启。受控恢复时，把 `MEGA2_TRACES_PG_ADMIN_URL` 指到目标库，先运行 `mega2 --config "$MEGA2_TRACES_CONFIG" traces search-index --action inspect --descriptor-file "$MEGA2_TRACES_GIN_DESCRIPTOR"`，再运行 `--action repair --execution-timeout 1800`（允许 60..7200 秒）。`repair` 只处理索引缺失或确切自有的 invalid 索引，未知或定义不符的对象不会被 DROP。 |
+| PostgreSQL | 必需。compose 栈用 18.x。traces 搜索所需的扩展初始化、bootstrap 脚本与索引恢复见表后的「PostgreSQL 说明」。 |
 | Redis | 必需。compose 栈用 8.x。 |
 | 对象存储 | 必需，三选一：本地文件系统（`storage_type="local"`，仅单节点）、S3 兼容（默认，RustFS / MinIO / 云 S3）、GCS。经 [`refactoring/orbit.md`](./refactoring/orbit.md) 的 `build_object_storage` 构建。 |
 | Vault | 无外部服务：内嵌 Vault 来自 crates.io `libvault` + [`src/contract/vault/`](../src/contract/vault/)，见 [`refactoring/vault.md`](./refactoring/vault.md)。 |
+
+**PostgreSQL 说明：**
+
+- **扩展初始化：**全新 storage-only 库会执行 [`docker/traces_pg_trgm_init.sql`](../docker/traces_pg_trgm_init.sql)，在 NOLOGIN 角色 `mega2_traces_ext_owner` 拥有的 schema `mega2_extensions` 中安装 `pg_trgm` 1.6。已有 volume 不会重跑这段 init。[`docker-compose-storage-only.auth-none.yml`](../docker/docker-compose-storage-only.auth-none.yml) 不替换 Postgres 服务，因此保留这份 init 挂载。
+- **bootstrap 脚本：**把 `MEGA2_TRACES_PG_ADMIN_URL` 指到目标库，把 `MEGA2_TRACES_PG_APP_ROLE` 设为应用角色，再运行 `scripts/traces_pg_trgm_bootstrap.sh --check` 或 `--apply`。`--apply` 授予该角色 schema 的 `USAGE` 和其中函数的 `EXECUTE`，不授予 `CREATE` 或所有权。若 `pg_trgm` 已装在其它 schema，脚本以 `wrong_namespace` 停止，不移动也不删除它。views 库 `mega2_hp25_views` 是独立数据库：把管理员 URL 指到该库后运行同一脚本。
+- **搜索索引：**trace fragment 的 GIN 索引由启动后的后台任务创建，不在普通迁移里建：扩展缺失、namespace 不符或角色无建索引权限时，搜索保持不可用，但不影响普通启动和 traces Git 发布。operator 补齐扩展配置后，同一运行中的服务会在下一次 60 秒检查时采纳合格的 catalog，无需重启。
+- **受控恢复：**把 `MEGA2_TRACES_PG_ADMIN_URL` 指到目标库，先运行 `mega2 --config "$MEGA2_TRACES_CONFIG" traces search-index --action inspect --descriptor-file "$MEGA2_TRACES_GIN_DESCRIPTOR"`，再运行 `--action repair --execution-timeout 1800`（允许 60..7200 秒）。`repair` 只处理索引缺失或确切自有的 invalid 索引，未知或定义不符的对象不会被 DROP。
 
 资源规格随仓库规模与推送并发而定；写路径全局串行（MonoWriteQueue），读路径水平伸缩受 Postgres / 对象存储限制。部署前用 `mega2 --config <path> config validate`（可加 `--show-sources` / `--deny-warnings`）验证配置，见 [`refactoring/config.md`](./refactoring/config.md)。
 
@@ -136,11 +143,19 @@ cargo build --release -p mega2   # 产物 target/release/mega2
 - [ ] `log.print_std = false`，日志落盘到 `mega_cache()/logs`；compose 栈的 `print_std=true` 仅适合容器场景。
 - [ ] 宿主端口绑定回环 / 内网地址，按需放行。
 - [ ] `cedar.enforcement` 保持 `off`（trunk 形态的启动前置，见 [`deploy-trunk.md`](./deploy-trunk.md) §1）。
-- [ ] OCI `/v2` 与 Agent Capture 按需显式开启（缺省不挂载）。
+- [ ] OCI `/v2` 按需显式开启（缺省不挂载）。旧 `[agent_capture]` 配置节会在启动时被拒绝，需从旧配置中删除。
 - [ ] `[traces].enabled` 保持 false，直到操作者写入持久的 `server_id` UUID。进程不会生成这个 id。配置重载和新进程都保留它。轮换 TLS 证书或凭据不会替换它。
 - [ ] 备份三件套：Postgres dump、对象存储 bucket、`mega2 --config <path> config vault backup <destination>`（Vault core key；恢复用 `config vault restore`，见 [`src/commands/config.rs`](../src/commands/config.rs)）。
 
-HTTP traces 每进程分别允许一个接收请求和一个 fetch；过载返回可重试的 503。接收请求取消后，实际解码 worker 退出之前仍占用接收许可。为进程至少预留 4 GiB 可用内存，并用最大允许推送的实测 RSS 核定部署容量；该预留值不等于生产环境已经通过资格验收。为 `TMPDIR` 配置专用可写磁盘，按完整历史对象字节及约每对象 4–5 个 inode 预留空间并监控剩余量。fetch 不以固定历史大小或 300 秒截断；完整 tip 闭包读取、同步压缩、文件 IO 和清理仍可能占用运行时。尚未发送 `done` 的每轮 fetch 协商也会读取并暂存完整 tip 闭包以验证 want 的可达性，随后返回 NAK；已有历史的客户端可能多次产生该成本。发布事务的既有锁等待或 rollback 卡住时，单个接收许可可能持续被占用，其余推送均返回 503；监测数据库锁与活动事务，排查占用后再恢复流量。容量限制不会自动解决该数据库等待。固定协议限制和对象存储条件创建资格见 [traces 协议](./refactoring/traces.md)。
+**HTTP traces 准入：**HTTP traces 每进程分别允许一个接收请求和一个 fetch；过载返回可重试的 503。接收请求取消后，实际解码 worker 退出之前仍占用接收许可。
+
+**内存与磁盘：**为进程至少预留 4 GiB 可用内存，并用最大允许推送的实测 RSS 核定部署容量；该预留值不等于生产环境已经通过资格验收。为 `TMPDIR` 配置专用可写磁盘，按完整历史对象字节及约每对象 4–5 个 inode 预留空间并监控剩余量。
+
+**fetch 成本：**fetch 不以固定历史大小或 300 秒截断；完整 tip 闭包读取、同步压缩、文件 IO 和清理仍可能占用运行时。尚未发送 `done` 的每轮 fetch 协商也会读取并暂存完整 tip 闭包以验证 want 的可达性，随后返回 NAK；已有历史的客户端可能多次产生该成本。
+
+**数据库等待：**发布事务的既有锁等待或 rollback 卡住时，单个接收许可可能持续被占用，其余推送均返回 503；监测数据库锁与活动事务，排查占用后再恢复流量。容量限制不会自动解决该数据库等待。
+
+固定协议限制和对象存储条件创建资格见 [traces 协议](./refactoring/traces.md)。
 
 ## 6. 升级与形态切换
 
@@ -163,8 +178,10 @@ HTTP traces 每进程分别允许一个接收请求和一个 fetch；过载返�
 - [`config/config.toml`](../config/config.toml) + [`refactoring/config.md`](./refactoring/config.md) — 配置键与加载 / 校验语义。
 - [`refactoring/orbit.md`](./refactoring/orbit.md)、[`refactoring/vault.md`](./refactoring/vault.md)、[`refactoring/oci.md`](./refactoring/oci.md)、[`refactoring/agent-capture.md`](./refactoring/agent-capture.md) — 各子系统契约。
 
-### 旧 Capture 角色准备（MTR-61）
+### 旧 Capture 角色准备
 
-激活旧 writer fence 前，部署 DBA 在维护连接上执行角色准备：旧 app role 必须是普通角色（无 SUPERUSER、BYPASSRLS、CREATEROLE）且与 maintenance role 不同，12 张旧表与 `trace_legacy_write_fence()` 的 ownership 转交 maintenance role，并证明旧 app role 不能 ALTER 这些表或禁用其 trigger。DML 撤销与 fence 激活仍是独立步骤：撤销会移除旧 app role 与 PUBLIC 在 12 张表上的 INSERT/UPDATE/DELETE，继承授权会显式失败，并在无 active fence 时以真实拒绝写入证明结果。
+激活旧 writer fence 前，部署 DBA 在维护连接上执行角色准备：旧 app role 必须是普通角色（无 SUPERUSER、BYPASSRLS、CREATEROLE）且与 maintenance role 不同，12 张旧表与 `trace_legacy_write_fence()` 的 ownership 转交 maintenance role，并证明旧 app role 不能 ALTER 这些表或禁用其 trigger。
+
+DML 撤销与 fence 激活仍是独立步骤：撤销会移除旧 app role 与 PUBLIC 在 12 张表上的 INSERT/UPDATE/DELETE，继承授权会显式失败，并在无 active fence 时以真实拒绝写入证明结果。
 
 旧 Capture 清除的 inventory 步骤只枚举冻结 manifest 中的前缀，并为每个对象写入一条 journal item；它要求该 journal 的 active writer fence，且不会执行数据库迁移；云 backend 必须先证明其原生版本清单能力才能通过。
