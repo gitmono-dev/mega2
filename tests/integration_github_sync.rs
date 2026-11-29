@@ -17387,3 +17387,96 @@ async fn live_fixture_permission_denial_partial_cleanup() {
 
     srv.abort();
 }
+
+/// `OX-134` VER-1 (AC-1..AC-4):
+/// - Deletes ONLY rows for the specified `run_uuid` from the isolated test DB,
+///   preserving another run's rows untouched.
+/// - Repeat invocation for the same UUID is idempotent (`already_absent`).
+/// - DB errors (corrupt DB / missing table) return non-zero with `status == "blocked"`
+///   without reporting cleanup success and preserve the run manifest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_cleanup_only_run_db_scope() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_root = tempfile::TempDir::new().expect("run root tempdir");
+    let db_path = run_root.path().join("live_runs.sqlite3");
+
+    let run_a = "13400001-1111-4222-8333-444444444444";
+    let run_b = "13400002-1111-4222-8333-555555555555";
+
+    // Seed isolated SQLite test DB with rows for run_a and run_b.
+    let seed_status = std::process::Command::new("python3")
+        .args([
+            "-c",
+            "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); \
+             c.execute('CREATE TABLE live_run_state (run_uuid TEXT PRIMARY KEY, binding_id TEXT, state TEXT)'); \
+             c.execute('INSERT INTO live_run_state VALUES (?, ?, ?)', (sys.argv[2], 'bind-a', 'active')); \
+             c.execute('INSERT INTO live_run_state VALUES (?, ?, ?)', (sys.argv[3], 'bind-b', 'active')); \
+             c.commit(); c.close()",
+            db_path.to_str().unwrap(),
+            run_a,
+            run_b,
+        ])
+        .status()
+        .expect("seed sqlite db");
+    assert!(seed_status.success());
+
+    let query_rows = || -> Vec<String> {
+        let out = std::process::Command::new("python3")
+            .args([
+                "-c",
+                "import json, sqlite3, sys; c = sqlite3.connect(sys.argv[1]); \
+                 rows = [r[0] for r in c.execute('SELECT run_uuid FROM live_run_state ORDER BY run_uuid')]; \
+                 c.close(); print(json.dumps(rows))",
+                db_path.to_str().unwrap(),
+            ])
+            .output()
+            .expect("query sqlite db");
+        assert!(out.status.success());
+        serde_json::from_slice(&out.stdout).expect("rows json")
+    };
+
+    let run_db_cleanup = |uuid: &str, db: &std::path::Path| -> (bool, String, String) {
+        let out = std::process::Command::new(&script)
+            .args(["--cleanup-local-test-db", "--run-uuid", uuid])
+            .env("MEGA_TEST_GITHUB_RUN_ROOT", run_root.path())
+            .env("MEGA_TEST_GITHUB_DB_PATH", db)
+            .output()
+            .expect("run db cleanup");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // AC-1 & AC-2: Cleaning run_a removes ONLY run_a's row and leaves run_b intact.
+    let (ok1, out1, err1) = run_db_cleanup(run_a, &db_path);
+    assert!(ok1, "stderr={err1}");
+    let v1: serde_json::Value = serde_json::from_str(&out1).unwrap();
+    assert_eq!(v1["status"], "deleted");
+    assert_eq!(v1["rows_deleted"], 1);
+    assert_eq!(v1["remote_requests"], 0);
+    assert_eq!(query_rows(), vec![run_b.to_owned()]);
+
+    // AC-3: Repeat cleanup on run_a is idempotent success (`already_absent`).
+    let (ok2, out2, err2) = run_db_cleanup(run_a, &db_path);
+    assert!(ok2, "stderr={err2}");
+    let v2: serde_json::Value = serde_json::from_str(&out2).unwrap();
+    assert_eq!(v2["status"], "already_absent");
+    assert_eq!(v2["rows_deleted"], 0);
+    assert_eq!(query_rows(), vec![run_b.to_owned()]);
+
+    // AC-4: Corrupt DB returns non-zero with status=blocked and never reports success.
+    let bad_db = run_root.path().join("corrupt.sqlite3");
+    std::fs::write(&bad_db, b"NOT A SQLITE DATABASE").unwrap();
+    let (ok_bad, out_bad, err_bad) = run_db_cleanup(run_b, &bad_db);
+    assert!(!ok_bad, "corrupt DB must fail closed");
+    assert!(
+        err_bad.contains("guard_reason=db_cleanup_blocked"),
+        "stderr={err_bad}"
+    );
+    let v_bad: serde_json::Value = serde_json::from_str(&out_bad).unwrap();
+    assert_eq!(v_bad["status"], "blocked");
+    assert_eq!(v_bad["manifest_preserved"], true);
+}

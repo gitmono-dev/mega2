@@ -2771,6 +2771,70 @@ print(json.dumps({
 '
 }
 
+# OX-134 AC-1..AC-4: Run-scoped isolated test DB cleanup helper.
+# Deletes ONLY rows matching the given run_uuid from the isolated live-test DB
+# (`MEGA_TEST_GITHUB_DB_PATH`, defaulting to `<run_root>/live_runs.sqlite3`),
+# preserves other runs' rows and this run's manifest, is idempotent on repeat
+# invocations, returns status=blocked (exit 4) on any DB failure, and sends
+# zero remote REST requests.
+cleanup_local_test_db_for_run() {
+    local run_uuid="$1"
+    local run_root="${MEGA_TEST_GITHUB_RUN_ROOT:-${TMPDIR:-/tmp}/mega2-gs-live-runs}"
+    local db_path="${MEGA_TEST_GITHUB_DB_PATH:-${run_root}/live_runs.sqlite3}"
+
+    MEGA_CLEANUP_UUID="$run_uuid" MEGA_DB_PATH="$db_path" python3 -c '
+import json, os, re, sqlite3, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+run_uuid = os.environ.get("MEGA_CLEANUP_UUID", "")
+db_path = os.environ["MEGA_DB_PATH"]
+
+if not UUID_RE.match(run_uuid):
+    print("guard_stage=local_test_db_cleanup guard_reason=invalid_run_uuid", file=sys.stderr)
+    sys.exit(4)
+
+if not os.path.lexists(db_path):
+    print(json.dumps({
+        "kind": "LocalTestDbCleanupResult",
+        "run_uuid": run_uuid,
+        "status": "already_absent",
+        "rows_deleted": 0,
+        "manifest_preserved": True,
+        "remote_requests": 0,
+    }))
+    sys.exit(0)
+
+try:
+    conn = sqlite3.connect(db_path)
+    try:
+        cur = conn.execute("DELETE FROM live_run_state WHERE run_uuid = ?", (run_uuid,))
+        deleted = cur.rowcount if cur.rowcount is not None else 0
+        conn.commit()
+    finally:
+        conn.close()
+except (sqlite3.Error, OSError) as exc:
+    print(f"guard_stage=local_test_db_cleanup guard_reason=db_cleanup_blocked detail={type(exc).__name__}", file=sys.stderr)
+    print(json.dumps({
+        "kind": "LocalTestDbCleanupResult",
+        "run_uuid": run_uuid,
+        "status": "blocked",
+        "rows_deleted": 0,
+        "manifest_preserved": True,
+        "remote_requests": 0,
+    }))
+    sys.exit(4)
+
+print(json.dumps({
+    "kind": "LocalTestDbCleanupResult",
+    "run_uuid": run_uuid,
+    "status": "deleted" if deleted > 0 else "already_absent",
+    "rows_deleted": deleted,
+    "manifest_preserved": True,
+    "remote_requests": 0,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -2784,7 +2848,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock)
+            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
                 mode="$1"
                 shift
                 ;;
@@ -2894,6 +2958,10 @@ main() {
     fi
     if [[ "$mode" == "--provision-fixture-mock" ]]; then
         provision_fixture_mock_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--cleanup-local-test-db" ]]; then
+        cleanup_local_test_db_for_run "$arg_run_uuid"
         exit 0
     fi
 
