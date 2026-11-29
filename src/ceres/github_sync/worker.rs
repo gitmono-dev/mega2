@@ -428,6 +428,18 @@ impl GithubSyncWorker {
         self.process_claimed_row(claimed).await
     }
 
+    /// Run one FIFO replay/sync pass across all configured bindings (`OX-25`, `OX-47`).
+    pub async fn replay_once_all_bindings(
+        &self,
+    ) -> Result<Vec<(String, WorkerAttemptOutcome)>, MegaError> {
+        let mut outcomes = Vec::with_capacity(self.config.bindings.len());
+        for binding in &self.config.bindings {
+            let outcome = self.process_next_for_binding(&binding.id).await?;
+            outcomes.push((binding.id.clone(), outcome));
+        }
+        Ok(outcomes)
+    }
+
     /// Process a specific claimed outbox row using its frozen identity and
     /// `OX-186` lease token (`OX-01`, `OX-235`).
     pub async fn process_claimed_row(

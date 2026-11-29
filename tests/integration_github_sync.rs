@@ -1726,3 +1726,435 @@ async fn worker_delete_ng_parks() {
     drop_worker_db(&db_name).await;
     mega2_core::github_sync::clear_held();
 }
+
+/// `OX-25` VER-1:
+/// 1. First-create (`remote_old = zeros`) crash BEFORE GitHub accept: restarted worker replays
+///    idempotently by `(binding, remote, local_oid, remote_old)` and sends `<zeros> <c1>` create,
+///    NEVER sending a remote `refs/heads/main` delete compensation.
+/// 2. First-create (`remote_old = zeros`) crash AFTER GitHub accept (`advertise == c1`):
+///    restarted worker self-completes via `OX-36` without sending any receive-pack command,
+///    advances cursor to `idle` with `last_pushed = c1`, completes outbox, and preserves
+///    `github_sync_intent.remote_old = zeros`.
+/// 3. Incremental push (`c1 -> c2`) crash AFTER GitHub accept (`advertise == c2`):
+///    restarted worker self-completes via `OX-36` with zero receive-pack commands sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn worker_crash_replay() {
+    use git_internal::{
+        hash::HashKind,
+        internal::object::{
+            blob::Blob,
+            commit::Commit,
+            tree::{Tree, TreeItem, TreeItemMode},
+        },
+    };
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            GithubSyncCursorStorage, GithubSyncWorker, WorkerAttemptOutcome,
+            b3_it::{
+                BindingIdentitySnapshot, GithubSyncOutboxEntity, GithubSyncOutboxStorage,
+                OutboxEventKind, OutboxRowCandidate, StorageConnector,
+            },
+        },
+    };
+    use sea_orm::{ConnectionTrait, DbBackend, EntityTrait, Statement, TransactionTrait};
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+    let zero_oid = "0".repeat(40);
+
+    // Build two commits c1 -> c2.
+    let b1 = Blob::from_content_with_kind(HashKind::Sha1, "ox25-v1\n").unwrap();
+    let t1 = Tree::from_tree_items(vec![TreeItem {
+        mode: TreeItemMode::Blob,
+        id: b1.id,
+        name: "a.txt".to_owned(),
+    }])
+    .unwrap();
+    let c1 = Commit::from_tree_id(t1.id, vec![], "ox25 commit 1");
+    let c1_hex = c1.id.to_string();
+
+    let b2 = Blob::from_content_with_kind(HashKind::Sha1, "ox25-v2\n").unwrap();
+    let t2 = Tree::from_tree_items(vec![TreeItem {
+        mode: TreeItemMode::Blob,
+        id: b2.id,
+        name: "a.txt".to_owned(),
+    }])
+    .unwrap();
+    let c2 = Commit::from_tree_id(t2.id, vec![c1.id], "ox25 commit 2");
+    let c2_hex = c2.id.to_string();
+
+    let mut ok_report = pkt_line("unpack ok\n");
+    ok_report.extend_from_slice(&pkt_line("ok refs/heads/main\n"));
+    ok_report.extend_from_slice(b"0000");
+
+    // ── Server for Scenario A (crash BEFORE remote accepts) & Scenario B/C (crash AFTER remote accepts)
+    let tip_a = Arc::new(Mutex::new(zero_oid.clone()));
+    let sessions_a = Arc::new(Mutex::new(Vec::new()));
+    let mut scripted_a = std::collections::VecDeque::new();
+    // Attempt 1 on bind-a: crash before remote accepts (truncated report, exit 1, update_tip=false).
+    scripted_a.push_back((Vec::new(), 1, false));
+    // Attempt 2 on bind-a (restarted worker): succeeds (ok_report, exit 0, update_tip=true).
+    scripted_a.push_back((ok_report.clone(), 0, true));
+    let srv_a = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub.clone(),
+        expected_exec: "git-receive-pack 'acme/ox25-a.git'".to_owned(),
+        current_tip: Arc::clone(&tip_a),
+        received_sessions: Arc::clone(&sessions_a),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(scripted_a)),
+    };
+    let (addr_a, host_pub_a) = start_dynamic_ssh_server(srv_a).await;
+
+    let temp_a = tempfile::TempDir::new().expect("tempdir a");
+    let binding_a = GithubSyncBinding {
+        id: "bind-ox25-a".to_owned(),
+        path: "/org/ox25-a".to_owned(),
+        remote: "acme/ox25-a".to_owned(),
+    };
+    let sync_cfg_a = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr_a.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub_a,
+        ssh_key_ref: "vault://github_sync/key".to_owned(),
+        bindings: vec![binding_a.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage_a, cache_a, db_name_a) =
+        setup_worker_storage(temp_a.path(), sync_cfg_a.clone()).await;
+
+    // Seed c1 in storage_a.
+    storage_a
+        .git_service
+        .save_object_from_raw(bytes::Bytes::from(b1.data.clone()))
+        .await
+        .unwrap();
+    storage_a
+        .mono_storage()
+        .save_mega_trees(vec![t1.clone()], c1.id, None)
+        .await
+        .unwrap();
+    storage_a
+        .mono_storage()
+        .save_mega_commits(vec![c1.clone()], None)
+        .await
+        .unwrap();
+
+    let id_a = BindingIdentitySnapshot::capture(&sync_cfg_a, &binding_a);
+    let cand_a1 = OutboxRowCandidate::new(
+        id_a,
+        zero_oid.clone(),
+        c1_hex.clone(),
+        OutboxEventKind::Upsert,
+    )
+    .validate(HashKind::Sha1)
+    .unwrap();
+    let row_a1 = {
+        let mono = storage_a.mono_storage();
+        let txn = mono.get_connection().begin().await.unwrap();
+        let res = GithubSyncOutboxStorage::insert_in_txn(&txn, 5001, &cand_a1)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        res.model().row_id
+    };
+
+    // Scenario A: first worker crashes AFTER preparing `in_flight` (`remote_old=zeros`), BEFORE remote accepts.
+    let worker_a1 = GithubSyncWorker::new(storage_a.clone(), cache_a.clone(), sync_cfg_a.clone())
+        .with_lease_ttl(Duration::from_millis(5));
+    let crash_a = worker_a1
+        .process_next_for_binding("bind-ox25-a")
+        .await
+        .expect("attempt a1");
+    assert!(
+        matches!(crash_a, WorkerAttemptOutcome::Failed { row_id, .. } if row_id == row_a1),
+        "expected Failed on pre-accept crash, got {crash_a:?}"
+    );
+    assert_eq!(*tip_a.lock().unwrap(), zero_oid);
+    let cursor_storage_a = GithubSyncCursorStorage::new(storage_a.mono_storage().base.clone());
+    let cur_a_mid = cursor_storage_a
+        .get_cursor("bind-ox25-a")
+        .await
+        .unwrap()
+        .expect("cursor a mid");
+    assert_eq!(cur_a_mid.state, "idle");
+    assert_eq!(
+        cur_a_mid.in_flight_new_oid.as_deref(),
+        Some(c1_hex.as_str())
+    );
+    assert_eq!(
+        cur_a_mid.in_flight_remote_old.as_deref(),
+        Some(zero_oid.as_str())
+    );
+
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    // Restarted worker replays across configured bindings.
+    let worker_a2 = GithubSyncWorker::new(storage_a.clone(), cache_a.clone(), sync_cfg_a.clone());
+    let outcomes_a = worker_a2
+        .replay_once_all_bindings()
+        .await
+        .expect("replay a");
+    assert_eq!(outcomes_a.len(), 1);
+    assert_eq!(outcomes_a[0].0, "bind-ox25-a");
+    match &outcomes_a[0].1 {
+        WorkerAttemptOutcome::Pushed {
+            row_id,
+            new_oid,
+            have_used,
+            pack_bytes,
+            ..
+        } => {
+            assert_eq!(*row_id, row_a1);
+            assert_eq!(new_oid, &c1_hex);
+            assert!(have_used.is_empty());
+            assert!(*pack_bytes > 0);
+        }
+        other => panic!("Scenario A expected Pushed replay, got {other:?}"),
+    }
+
+    // AC-2: Both wire attempts were `<zeros> <c1> refs/heads/main`, NEVER a delete compensation.
+    {
+        let sessions = sessions_a.lock().unwrap();
+        assert_eq!(sessions.len(), 2);
+        for sent in sessions.iter() {
+            let wire = String::from_utf8_lossy(sent);
+            assert!(
+                wire.contains(&format!("{zero_oid} {c1_hex} refs/heads/main\0")),
+                "expected first-create command, got: {wire:?}"
+            );
+            assert!(
+                !wire.contains(&format!("{c1_hex} {zero_oid} refs/heads/main")),
+                "first-create crash replay must NEVER send remote main delete compensation"
+            );
+        }
+    }
+
+    drop(storage_a);
+    drop_worker_db(&db_name_a).await;
+
+    // ── Scenarios B & C: Crash AFTER GitHub accepts (first-create AND incremental) ──
+    let tip_b = Arc::new(Mutex::new(zero_oid.clone()));
+    let sessions_b = Arc::new(Mutex::new(Vec::new()));
+    let mut scripted_b = std::collections::VecDeque::new();
+    // Scenario B attempt 1: remote ACCEPTS c1 (`update_tip=true`), then connection crashes (exit 1, empty report).
+    scripted_b.push_back((Vec::new(), 1, true));
+    // Scenario C attempt 1: remote ACCEPTS c2 (`update_tip=true`), then connection crashes (exit 1, empty report).
+    scripted_b.push_back((Vec::new(), 1, true));
+    let srv_b = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox25-b.git'".to_owned(),
+        current_tip: Arc::clone(&tip_b),
+        received_sessions: Arc::clone(&sessions_b),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(scripted_b)),
+    };
+    let (addr_b, host_pub_b) = start_dynamic_ssh_server(srv_b).await;
+
+    let temp_b = tempfile::TempDir::new().expect("tempdir b");
+    let binding_b = GithubSyncBinding {
+        id: "bind-ox25-b".to_owned(),
+        path: "/org/ox25-b".to_owned(),
+        remote: "acme/ox25-b".to_owned(),
+    };
+    let sync_cfg_b = GithubSyncConfig {
+        enabled: true,
+        ssh_host: addr_b.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub_b,
+        ssh_key_ref: "vault://github_sync/key".to_owned(),
+        bindings: vec![binding_b.clone()],
+        ..GithubSyncConfig::default()
+    };
+    let (storage_b, cache_b, db_name_b) =
+        setup_worker_storage(temp_b.path(), sync_cfg_b.clone()).await;
+
+    // Seed c1 and c2 in storage_b.
+    storage_b
+        .git_service
+        .save_object_from_raw(bytes::Bytes::from(b1.data.clone()))
+        .await
+        .unwrap();
+    storage_b
+        .git_service
+        .save_object_from_raw(bytes::Bytes::from(b2.data.clone()))
+        .await
+        .unwrap();
+    storage_b
+        .mono_storage()
+        .save_mega_trees(vec![t1], c1.id, None)
+        .await
+        .unwrap();
+    storage_b
+        .mono_storage()
+        .save_mega_trees(vec![t2], c2.id, None)
+        .await
+        .unwrap();
+    storage_b
+        .mono_storage()
+        .save_mega_commits(vec![c1.clone(), c2.clone()], None)
+        .await
+        .unwrap();
+
+    let id_b = BindingIdentitySnapshot::capture(&sync_cfg_b, &binding_b);
+    let cand_b1 = OutboxRowCandidate::new(
+        id_b.clone(),
+        zero_oid.clone(),
+        c1_hex.clone(),
+        OutboxEventKind::Upsert,
+    )
+    .validate(HashKind::Sha1)
+    .unwrap();
+    let row_b1 = {
+        let mono = storage_b.mono_storage();
+        let txn = mono.get_connection().begin().await.unwrap();
+        let res = GithubSyncOutboxStorage::insert_in_txn(&txn, 5002, &cand_b1)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        res.model().row_id
+    };
+
+    let worker_b1 = GithubSyncWorker::new(storage_b.clone(), cache_b.clone(), sync_cfg_b.clone())
+        .with_lease_ttl(Duration::from_millis(5));
+    let crash_b = worker_b1
+        .process_next_for_binding("bind-ox25-b")
+        .await
+        .expect("attempt b1");
+    assert!(matches!(crash_b, WorkerAttemptOutcome::Failed { row_id, .. } if row_id == row_b1));
+    assert_eq!(
+        *tip_b.lock().unwrap(),
+        c1_hex,
+        "remote accepted c1 before crash"
+    );
+    let sessions_after_b1 = sessions_b.lock().unwrap().len();
+    assert_eq!(sessions_after_b1, 1);
+
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    // Restarted worker sees advertise == c1 and self-completes via OX-36 with 0 commands sent.
+    let worker_b2 = GithubSyncWorker::new(storage_b.clone(), cache_b.clone(), sync_cfg_b.clone())
+        .with_lease_ttl(Duration::from_millis(5));
+    let outcomes_b = worker_b2
+        .replay_once_all_bindings()
+        .await
+        .expect("replay b");
+    assert_eq!(outcomes_b.len(), 1);
+    match &outcomes_b[0].1 {
+        WorkerAttemptOutcome::SelfCompleted {
+            row_id, new_oid, ..
+        } => {
+            assert_eq!(*row_id, row_b1);
+            assert_eq!(new_oid, &c1_hex);
+        }
+        other => panic!("Scenario B expected SelfCompleted via OX-36, got {other:?}"),
+    }
+    assert_eq!(
+        sessions_b.lock().unwrap().len(),
+        sessions_after_b1,
+        "first-create crash-after-accept self-completion must send zero new receive-pack commands"
+    );
+
+    let cursor_storage_b = GithubSyncCursorStorage::new(storage_b.mono_storage().base.clone());
+    let cur_b1 = cursor_storage_b
+        .get_cursor("bind-ox25-b")
+        .await
+        .unwrap()
+        .expect("cursor b1");
+    assert_eq!(cur_b1.state, "idle");
+    assert_eq!(cur_b1.last_pushed.as_deref(), Some(c1_hex.as_str()));
+    assert!(cur_b1.in_flight_new_oid.is_none());
+
+    let mono_b = storage_b.mono_storage();
+    let conn_b = mono_b.get_connection();
+    let outbox_b1 = GithubSyncOutboxEntity::find_by_id(row_b1)
+        .one(conn_b)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(outbox_b1.completed_at.is_some());
+
+    // Q5: `github_sync_intent` keeps original `remote_old = zeros` and marks status `completed`.
+    let intent_row = conn_b
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT remote_old, status FROM github_sync_intent \
+             WHERE binding_id = $1 AND local_oid = $2",
+            ["bind-ox25-b".into(), c1_hex.clone().into()],
+        ))
+        .await
+        .unwrap()
+        .expect("intent row for c1");
+    let intent_remote_old: String = intent_row.try_get("", "remote_old").unwrap();
+    let intent_status: String = intent_row.try_get("", "status").unwrap();
+    assert_eq!(intent_remote_old, zero_oid);
+    assert_eq!(intent_status, "completed");
+
+    // Scenario C: Incremental push (`c1 -> c2`) crash AFTER GitHub accepts `c2`.
+    let cand_b2 = OutboxRowCandidate::new(
+        id_b,
+        c1_hex.clone(),
+        c2_hex.clone(),
+        OutboxEventKind::Upsert,
+    )
+    .validate(HashKind::Sha1)
+    .unwrap();
+    let row_b2 = {
+        let txn = conn_b.begin().await.unwrap();
+        let res = GithubSyncOutboxStorage::insert_in_txn(&txn, 5003, &cand_b2)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        res.model().row_id
+    };
+
+    let crash_c = worker_b2
+        .process_next_for_binding("bind-ox25-b")
+        .await
+        .expect("attempt c1");
+    assert!(matches!(crash_c, WorkerAttemptOutcome::Failed { row_id, .. } if row_id == row_b2));
+    assert_eq!(
+        *tip_b.lock().unwrap(),
+        c2_hex,
+        "remote accepted c2 before crash"
+    );
+    let sessions_after_c1 = sessions_b.lock().unwrap().len();
+    assert_eq!(sessions_after_c1, 2);
+
+    tokio::time::sleep(Duration::from_millis(15)).await;
+
+    let worker_b3 = GithubSyncWorker::new(storage_b.clone(), cache_b, sync_cfg_b);
+    let outcome_c = worker_b3
+        .process_next_for_binding("bind-ox25-b")
+        .await
+        .expect("replay c");
+    match outcome_c {
+        WorkerAttemptOutcome::SelfCompleted {
+            row_id, new_oid, ..
+        } => {
+            assert_eq!(row_id, row_b2);
+            assert_eq!(new_oid, c2_hex);
+        }
+        other => panic!("Scenario C expected SelfCompleted via OX-36, got {other:?}"),
+    }
+    assert_eq!(
+        sessions_b.lock().unwrap().len(),
+        sessions_after_c1,
+        "incremental crash-after-accept self-completion must send zero new receive-pack commands"
+    );
+
+    let cur_b2 = cursor_storage_b
+        .get_cursor("bind-ox25-b")
+        .await
+        .unwrap()
+        .expect("cursor b2");
+    assert_eq!(cur_b2.state, "idle");
+    assert_eq!(cur_b2.last_pushed.as_deref(), Some(c2_hex.as_str()));
+
+    drop(storage_b);
+    drop_worker_db(&db_name_b).await;
+    mega2_core::github_sync::clear_held();
+}
