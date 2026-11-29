@@ -1449,6 +1449,17 @@ without a human.
 
 **裁决结论（GO）：** 现有 `github_sync_cursor` 模型（`OX-70`/`OX-153`）已持久化全部所需字段（`last_pushed`、`in_flight_new_oid`、`generation`、`updated_at`），无需新增 schema 迁移即可由 `OX-109`/`OX-53` 投影，放行 `OX-81`。
 
+### 4. `parked` 后的显式恢复顺序裁决（`OX-81`，决策：**GO**）
+
+当远端出现第三 OID 分歧导致 binding 进入 `parked`（`reason = remote_diverged`）后，自动同步永不擅自解除 park，亦不把 GitHub 侧合并视为自动恢复信号（Q3）。任何人类或 AI operator 必须严格按下列显式顺序恢复：
+
+1. **观察阶段（只读）：** 经 `GET /api/v1/github-sync/bindings/{id}/status` 确认 `state = parked`、`reason = remote_diverged`，获取 `local_main_oid`、`last_pushed`、`in_flight_new_oid` 与 `generation`。
+2. **带外核对与对齐：** 外部人员或系统先在 GitHub 侧带外核对分歧提交并对齐远端 `refs/heads/main` tip（首选无历史重写路径，使远端 `main` 等于本地 `local_main_oid`）。
+3. **显式授权恢复命令（首选 `cursor_reset`）：** 持 `cursor_reset` scope 的具名 token 调用 `POST /api/v1/github-sync/bindings/{id}/cursor-reset`，请求体显式携带 `expected_remote_tip` 与 `expected_local_oid`（及可选 `expected_generation`）。
+4. **失败态与冲突保护：** 服务端实时重新执行 SSH `advertise` 并重读本地原生 `main`（`OX-78`）；若两端不相等、任一端与请求值漂移或并发 `generation` 变化，一律 fail-closed 返回 **`409`** 且零游标写入、零 receive-pack；仅当确实需覆写第三 OID 且持有独立 `force` scope 时，才可显式调用 `POST .../force`（同样携带 `expected_remote_tip` 与 `expected_local_oid`）。
+
+**裁决结论（GO）：** 现有 Q7 `status` / `cursor-reset` / `force` 命令及 `409` 双端 expected-tip 预条件已完整表达第三 OID 后的显式恢复顺序，放行 `OX-108`。
+
 ## 模板漂移（GAP-07）
 
 **Closed 2026-09-20.** `docs/plan/plan-template.md` GC-12 / ER-01 /

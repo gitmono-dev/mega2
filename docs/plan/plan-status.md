@@ -1,3 +1,5 @@
+**2026-11-30 `plan-20260920.md` `OX-81`（AI operator 显式恢复顺序裁决 spike）本地验收完成：** `in-progress / locally-accepted`（G-12，纯文档提交）。在 `docs/refactoring/github-sync.md` 裁决 `remote_diverged` 第三 OID `parked` 后的显式恢复顺序（只读观察 → 带外对齐 GitHub tip → 携 `expected_remote_tip`/`expected_local_oid` 调用 `cursor-reset` 或独立授权 `force`，漂移/竞争 `409` fail-closed）并裁决 **GO**，放行 `OX-108`；VER-1/2/3 全绿（零生产路径改动）。下一卡：`OX-108`。
+
 **2026-11-30 `plan-20260920.md` `OX-107`（AI operator 远端与游标观察契约 spike）本地验收完成：** `in-progress / locally-accepted`（G-12，纯文档提交）。在 `docs/refactoring/github-sync.md` 冻结 `(last_observed_remote_tip, observed_at)` 非实时持久观察语义与 `last_pushed` / 可选 `in_flight.new_oid` / `generation` 游标恢复字段（无 intent 为空），裁决 **GO** 并放行 `OX-81`；VER-1/2/3 全绿（零生产路径改动）。下一卡：`OX-81`。
 
 **2026-11-30 `plan-20260920.md` `OX-80`（AI operator 状态观察契约冻结 spike）本地验收完成：** `in-progress / locally-accepted`（G-12，纯文档提交）。在 `docs/refactoring/github-sync.md` 冻结 Q7 `status` 核心字段表（`binding_id`、`idle`/`in_flight`/`parked`/`disabled` 四态、`reason`、本地原生 `main` `local_oid`/`local_main_oid`）并裁决 **GO**，放行 `OX-107`；VER-1/2/3 全绿（零生产路径改动）。下一卡：`OX-107`。
