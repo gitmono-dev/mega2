@@ -21266,3 +21266,166 @@ async fn live_proof_file_uses_private_mode() {
         "AC-1: live-proof.json must be strictly mode 0600, got {mode:04o}"
     );
 }
+
+/// `OX-372` VER-1 (AC-1..AC-8):
+/// - Rejects entering `AwaitingOperatorPreflight` when `OX-143` manifest is absent (AC-1).
+/// - Uses create-only semantics at `$OX_LIVE_RUN_DIR/operator-preflight-wait.json` (AC-2),
+///   strictly mode `0600` (AC-3), failing closed on file fsync (AC-4) and parent dir fsync
+///   faults (AC-5).
+/// - Persists exact integer `schema_version == 1` (AC-6) with exact 5-field set
+///   `{schema_version, run_uuid, started_at, deadline_at, timeout_seconds}` (AC-7)
+///   and `run_uuid` matching the `OX-143` manifest (AC-8).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_operator_preflight_wait_marker_is_durable() {
+    use std::collections::BTreeSet;
+    use std::io::Write as _;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_uuid = "37200001-1111-4222-8333-444444444444";
+
+    let invoke = |dir: &std::path::Path,
+                  payload: serde_json::Value,
+                  fault: Option<&str>|
+     -> (bool, String, String) {
+        let mut cmd = std::process::Command::new(&script);
+        cmd.arg("--persist-operator-preflight-wait-marker")
+            .env("OX_LIVE_RUN_DIR", dir)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if let Some(f) = fault {
+            cmd.env("MEGA_TEST_GITHUB_FAULT_PREFLIGHT_WAIT_STEP", f);
+        }
+        let mut child = cmd.spawn().expect("spawn");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // AC-1: Missing OX-143 manifest rejects before creating wait marker.
+    let empty_dir = tempfile::TempDir::new().expect("empty dir");
+    let (ok_no_m, out_no_m, err_no_m) = invoke(empty_dir.path(), serde_json::json!({}), None);
+    assert!(!ok_no_m);
+    assert_eq!(out_no_m, "null");
+    assert!(err_no_m.contains("guard_reason=ox143_manifest_missing"));
+    assert!(
+        !empty_dir
+            .path()
+            .join("operator-preflight-wait.json")
+            .exists()
+    );
+
+    // AC-4 & AC-5: File fsync and parent dir fsync faults fail closed before entering waiting state.
+    for (fault_step, expected_reason) in [
+        ("file_fsync", "wait_marker_file_fsync_failed"),
+        ("dir_fsync", "wait_marker_dir_fsync_failed"),
+    ] {
+        let fault_dir = tempfile::TempDir::new().expect("fault dir");
+        std::fs::write(
+            fault_dir.path().join("manifest.json"),
+            serde_json::json!({
+                "run_uuid": run_uuid,
+                "repo_name": format!("mega2-gs-live-{run_uuid}"),
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (ok_f, out_f, err_f) =
+            invoke(fault_dir.path(), serde_json::json!({}), Some(fault_step));
+        assert!(!ok_f, "fault {fault_step} must fail");
+        assert_eq!(out_f, "null");
+        assert!(err_f.contains(&format!("guard_reason={expected_reason}")));
+    }
+
+    // Happy path: durable OX-143 manifest -> create-only 0600 exact 5-field marker.
+    let run_dir = tempfile::TempDir::new().expect("run dir");
+    std::fs::write(
+        run_dir.path().join("manifest.json"),
+        serde_json::json!({
+            "run_uuid": run_uuid,
+            "namespace_kind": "personal",
+            "canonical_owner": "Alice-Dev",
+            "repo_name": format!("mega2-gs-live-{run_uuid}"),
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // AC-8: Mismatched requested run_uuid rejected.
+    let (ok_bad_uuid, out_bad_uuid, err_bad_uuid) = invoke(
+        run_dir.path(),
+        serde_json::json!({ "run_uuid": "37200002-1111-4222-8333-555555555555" }),
+        None,
+    );
+    assert!(!ok_bad_uuid);
+    assert_eq!(out_bad_uuid, "null");
+    assert!(err_bad_uuid.contains("guard_reason=run_uuid_mismatch"));
+
+    let (ok, stdout, stderr) = invoke(
+        run_dir.path(),
+        serde_json::json!({ "started_at": "2026-11-30T07:00:00Z" }),
+        None,
+    );
+    assert!(ok, "valid wait marker must persist: {stderr}");
+    let entered: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(entered["state"], "AwaitingOperatorPreflight");
+
+    let marker_path = run_dir.path().join("operator-preflight-wait.json");
+    assert!(marker_path.is_file());
+    assert_eq!(
+        std::fs::metadata(&marker_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o600,
+        "AC-3: wait marker must be mode 0600"
+    );
+
+    let marker: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&marker_path).unwrap()).unwrap();
+    let keys: BTreeSet<&str> = marker
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    let expected_keys: BTreeSet<&str> = [
+        "schema_version",
+        "run_uuid",
+        "started_at",
+        "deadline_at",
+        "timeout_seconds",
+    ]
+    .into_iter()
+    .collect();
+    assert_eq!(keys, expected_keys, "AC-7: exact 5-field set required");
+    assert_eq!(
+        marker["schema_version"], 1,
+        "AC-6: integer schema_version=1"
+    );
+    assert_eq!(
+        marker["run_uuid"], run_uuid,
+        "AC-8: run_uuid matches manifest"
+    );
+    assert_eq!(marker["started_at"], "2026-11-30T07:00:00Z");
+    assert_eq!(marker["deadline_at"], "2026-11-30T07:05:00Z");
+    assert_eq!(marker["timeout_seconds"], 300);
+
+    // AC-2: Second create attempt fails closed (create-only O_EXCL).
+    let (ok_dup, out_dup, err_dup) = invoke(run_dir.path(), serde_json::json!({}), None);
+    assert!(!ok_dup, "create-only marker must reject overwrite");
+    assert_eq!(out_dup, "null");
+    assert!(err_dup.contains("guard_reason=wait_marker_already_exists"));
+}

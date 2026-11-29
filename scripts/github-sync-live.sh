@@ -5316,6 +5316,145 @@ print(json.dumps({
 '
 }
 
+# OX-372 AC-1..AC-8: Create-only, mode 0600, file+dir fsynced operator preflight
+# wait marker (`$OX_LIVE_RUN_DIR/operator-preflight-wait.json`). Admits ONLY
+# after OX-143 durable manifest exists (AC-1), enforces create-only O_EXCL
+# (AC-2), mode 0600 (AC-3), file fsync (AC-4), parent dir fsync (AC-5), exact
+# integer schema_version=1 (AC-6), exact 5-field set {schema_version, run_uuid,
+# started_at, deadline_at, timeout_seconds} (AC-7), and run_uuid matching
+# OX-143 manifest (AC-8). Pure offline; zero network I/O.
+persist_operator_preflight_wait_marker_from_stdin() {
+    local run_dir="${OX_LIVE_RUN_DIR:-}"
+
+    MEGA_RUN_DIR="$run_dir" \
+    MEGA_FAULT_STEP="${MEGA_TEST_GITHUB_FAULT_PREFLIGHT_WAIT_STEP:-}" \
+    python3 -c '
+import datetime, json, os, re, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+run_dir = os.environ.get("MEGA_RUN_DIR", "")
+fault_step = os.environ.get("MEGA_FAULT_STEP", "")
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+def parse_utc(val):
+    if not isinstance(val, str) or not val.endswith("Z"):
+        return None
+    try:
+        return datetime.datetime.fromisoformat(val.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+
+def fmt_utc(dt):
+    return dt.astimezone(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=operator_preflight_wait_marker guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+raw_stdin = sys.stdin.read().strip()
+env = {}
+if raw_stdin:
+    try:
+        env = json.loads(raw_stdin)
+    except Exception:
+        fail("invalid_envelope_json")
+    if not isinstance(env, dict):
+        fail("invalid_envelope_type")
+
+if not run_dir or not os.path.isdir(run_dir):
+    fail("live_run_dir_missing")
+
+run_dir = os.path.abspath(run_dir)
+manifest_path = os.path.join(run_dir, "manifest.json")
+
+# AC-1: Only enter AwaitingOperatorPreflight after OX-143 durable manifest exists.
+if not os.path.isfile(manifest_path):
+    fail("ox143_manifest_missing")
+try:
+    manifest = json.loads(open(manifest_path, "r", encoding="utf-8").read())
+except Exception:
+    fail("ox143_manifest_corrupt")
+
+m_uuid = manifest.get("run_uuid") if isinstance(manifest, dict) else None
+if (
+    not isinstance(m_uuid, str)
+    or not UUID_RE.match(m_uuid)
+    or manifest.get("repo_name") != f"mega2-gs-live-{m_uuid}"
+):
+    fail("ox143_manifest_invalid")
+
+req_uuid = env.get("run_uuid", m_uuid)
+if req_uuid != m_uuid:
+    fail("run_uuid_mismatch")
+
+started_dt = parse_utc(env.get("started_at")) if env.get("started_at") is not None else datetime.datetime.now(datetime.timezone.utc)
+if started_dt is None:
+    fail("invalid_started_at")
+
+timeout_secs = env.get("timeout_seconds", 300)
+if type(timeout_secs) is not int or timeout_secs != 300:
+    fail("invalid_timeout_seconds")
+
+deadline_dt = started_dt + datetime.timedelta(seconds=timeout_secs)
+
+# AC-6, AC-7, AC-8: Exact 5-field schema_version=1 marker matching manifest run_uuid.
+marker = {
+    "schema_version": 1,
+    "run_uuid": m_uuid,
+    "started_at": fmt_utc(started_dt),
+    "deadline_at": fmt_utc(deadline_dt),
+    "timeout_seconds": 300,
+}
+payload_bytes = (json.dumps(marker, sort_keys=True) + "\n").encode("utf-8")
+
+# AC-2..AC-5: Create-only O_EXCL at fixed path, mode 0600, file fsync, parent dir fsync.
+marker_path = os.path.join(run_dir, "operator-preflight-wait.json")
+old_umask = os.umask(0o077)
+try:
+    try:
+        fd = os.open(marker_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    except FileExistsError:
+        fail("wait_marker_already_exists")
+    except OSError:
+        fail("wait_marker_create_failed")
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, payload_bytes)
+        if fault_step == "file_fsync":
+            fail("wait_marker_file_fsync_failed")
+        os.fsync(fd)
+    except SystemExit:
+        raise
+    except OSError:
+        fail("wait_marker_file_fsync_failed")
+    finally:
+        os.close(fd)
+
+    if fault_step == "dir_fsync":
+        fail("wait_marker_dir_fsync_failed")
+    try:
+        fsync_dir(run_dir)
+    except OSError:
+        fail("wait_marker_dir_fsync_failed")
+finally:
+    os.umask(old_umask)
+
+print(json.dumps({
+    "kind": "OperatorPreflightWaitEntered",
+    "state": "AwaitingOperatorPreflight",
+    "marker_path": marker_path,
+    "marker": marker,
+}, sort_keys=True))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live | --cleanup-only --run-uuid <uuid>]
@@ -5330,7 +5469,7 @@ main() {
     local arg_evidence_path=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--worker-two-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--admit-repo-post-delete-read-permit|--verify-repo-absence|--evaluate-same-case-terminal-gate|--held-open-deadline-gate|--two-push-saga-mock|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
+            --worker-first-push|--worker-incremental-push|--worker-two-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--admit-repo-post-delete-read-permit|--verify-repo-absence|--evaluate-same-case-terminal-gate|--held-open-deadline-gate|--two-push-saga-mock|--persist-operator-preflight-wait-marker|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
                 mode="$1"
                 shift
                 ;;
@@ -5529,6 +5668,10 @@ main() {
     fi
     if [[ "$mode" == "--verify-evidence" ]]; then
         verify_live_evidence_file "$arg_evidence_path"
+        exit 0
+    fi
+    if [[ "$mode" == "--persist-operator-preflight-wait-marker" ]]; then
+        persist_operator_preflight_wait_marker_from_stdin
         exit 0
     fi
 
