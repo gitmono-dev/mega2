@@ -681,3 +681,29 @@ N>1 squash 对齐两例并增加 I3；其他缺省配置下的 trunk 用例仍�
 | `OX-203-B5` | `X-OAuth-Scopes: repo, delete_repo, admin:org`（出现额外 scope） | `FAIL / blocked` |
 | `OX-203-B6` | `expected` 与 `artifact` 的 `operator_login` / `token_fingerprint_sha256` / `scopes` 不一致 | `FAIL / blocked` |
 | `OX-203-B7` | 凭证来源混入 runner `MEGA_TEST_GITHUB_TOKEN`、`GH_TOKEN`、`GITHUB_TOKEN` 或 `gh auth cache` | `FAIL / blocked` |
+
+
+### 操作员同 Run 远端目标身份核对清单与脱敏证据表（`OX-209`）
+
+在通过 `OX-203` 操作员独立凭据与权限 preflight 后、执行任何 `OX-202`/`OX-216` 远端人工删除之前，具名操作员必须仅凭已通过 `OX-203` 的自身 `OX_OPERATOR_TOKEN_FILE` 凭据完成同 run 远端目标核对；任一项不明即停在 `blocked`，禁止转入 key 或 repo DELETE 命令。
+
+#### 1. 同 Run 目标核对九项硬约束
+1. **不可复用 `run UUID`：** 从同一受限 `0600` `$OX_LIVE_RUN_DIR/manifest.json` 读取不可复用 `run UUID`。
+2. **已确认 201 repo 数字 ID：** `manifest.repo_id_state == "confirmed_201"` 且 `repo_id` 必须来自本次 create=201 持久化记录（禁止 GET 自报 ID）。
+3. **已确认 201 deploy-key 数字 ID：** `manifest.key_id_state == "confirmed_201"` 且 `key_id` 必须来自本次 create=201 持久化记录（`unknown_after_request` 转 `OX-155`）。
+4. **唯一仓名与命名空间：** `namespace_kind`（`personal|org`）、`canonical_owner` 与 `repo_name == "mega2-gs-live-<run_uuid>"` 严格匹配本次唯一仓名。
+5. **只读 `GET /repos/{owner}/{repo}` 禁 redirect：** 删除前对 `GET /repos/{owner}/{repo}` 发单次只读请求，必须返回 HTTP `200`，任何 `3xx redirect`（如 `301`/`307`/`308`）立即拒绝且禁跟随。
+6. **数字 `id` 严格一致：** `GET /repos/{owner}/{repo}` 返回的正整数 `id` 必须等于 manifest 已持久的 201 `repo_id`。
+7. **`node_id` 严格一致：** `GET /repos/{owner}/{repo}` 返回的 `node_id` 必须等于 manifest 已持久的 201 `repo_node_id`。
+8. **Namespace 权限归属核验：** `personal` 目标由具名操作员本人拥有（`GET /user` `login` == `canonical_owner`）；`org` 目标须具备 `state=active`、`role=admin` 及实际仓库管理权限的独立脱敏证据（关联 `OX-203` `operator-authority-evidence.json`）。
+9. **Fail-Closed 阻断：** 任一 ID、owner/name、权限或响应状态不明时立即停在 `blocked`，绝不向 `OX-202`/`OX-216` 交付 DELETE 命令。
+
+#### 2. `OX-209` 六份脱敏回包桌面演练证据表
+| 场景 | 脱敏输入与模拟 `GET /repos/{owner}/{repo}` 回包 | 判定结论（可删除 / `blocked`） |
+| --- | --- | --- |
+| `OX-209-T1` | 同 `run UUID` manifest（201 `repo_id=209001`、`node_id=R_kgDO_209`、201 `key_id=880209`）、`GET /repos` HTTP `200`（无 redirect）且 `id`/`node_id`/owner/name 全匹配、personal owner 本人拥有 | **可转入 `OX-202` 删除** |
+| `OX-209-T2` | `GET /repos` 返回 HTTP `200` 但 `id=999999` 与 manifest 201 `repo_id=209001` 不符 | **`blocked`（禁止 DELETE）** |
+| `OX-209-T3` | manifest `key_id_state=unknown_after_request` 或待删 `key_id` 与 201 manifest `key_id` 不匹配 | **`blocked`（禁止 DELETE，转 `OX-155`）** |
+| `OX-209-T4` | `GET /repos/{owner}/{repo}` 返回 HTTP `307` redirect（疑似改名或转移） | **`blocked`（禁跟随 redirect，禁止 DELETE）** |
+| `OX-209-T5` | `namespace_kind=personal`，但操作员 `GET /user` `login=Bob-Other` != `canonical_owner=Alice-Dev` | **`blocked`（个人 owner 不符，禁止 DELETE）** |
+| `OX-209-T6` | `namespace_kind=org`，但缺失 `active`/`admin` 成员资格或实际仓库管理权限独立证据 | **`blocked`（org 权限不明，禁止 DELETE）** |
