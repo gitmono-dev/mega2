@@ -985,6 +985,62 @@ print(json.dumps({
 '
 }
 
+# OX-204 AC-1..AC-5: Run-scoped isolated local vault secret idempotent deletion primitive.
+# Deletes ONLY the specified run UUID's isolated vault secret, leaves other runs
+# and this run's manifest untouched, returns idempotent success when already absent,
+# exits non-zero while preserving manifest on vault deletion failure, and sends
+# zero remote REST/SSH requests.
+cleanup_local_vault_secret_for_run() {
+    local run_uuid="$1"
+    local run_root="${MEGA_TEST_GITHUB_RUN_ROOT:-${TMPDIR:-/tmp}/mega2-gs-live-runs}"
+    local vault_root="${MEGA_TEST_GITHUB_VAULT_ROOT:-${run_root}/vault}"
+
+    MEGA_CLEANUP_UUID="$run_uuid" MEGA_VAULT_ROOT="$vault_root" python3 -c '
+import json, os, re, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+run_uuid = os.environ.get("MEGA_CLEANUP_UUID", "")
+vault_root = os.environ["MEGA_VAULT_ROOT"]
+
+if not UUID_RE.match(run_uuid):
+    print("guard_stage=local_vault_secret_cleanup guard_reason=invalid_run_uuid", file=sys.stderr)
+    sys.exit(4)
+
+secret_path = os.path.join(vault_root, run_uuid, "ssh_key.secret")
+
+if not os.path.lexists(secret_path):
+    print(json.dumps({
+        "kind": "LocalVaultSecretCleanupResult",
+        "run_uuid": run_uuid,
+        "status": "already_absent",
+        "manifest_preserved": True,
+        "remote_requests": 0,
+    }))
+    sys.exit(0)
+
+try:
+    os.unlink(secret_path)
+except OSError as exc:
+    print(f"guard_stage=local_vault_secret_cleanup guard_reason=vault_delete_failed detail={type(exc).__name__}", file=sys.stderr)
+    print(json.dumps({
+        "kind": "LocalVaultSecretCleanupResult",
+        "run_uuid": run_uuid,
+        "status": "failed",
+        "manifest_preserved": True,
+        "remote_requests": 0,
+    }))
+    sys.exit(4)
+
+print(json.dumps({
+    "kind": "LocalVaultSecretCleanupResult",
+    "run_uuid": run_uuid,
+    "status": "deleted",
+    "manifest_preserved": True,
+    "remote_requests": 0,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -998,7 +1054,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key)
+            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret)
                 mode="$1"
                 shift
                 ;;
@@ -1044,6 +1100,10 @@ main() {
     fi
     if [[ "$mode" == "--cleanup-local-private-key" ]]; then
         cleanup_local_private_key_for_run "$arg_run_uuid"
+        exit 0
+    fi
+    if [[ "$mode" == "--cleanup-local-vault-secret" ]]; then
+        cleanup_local_vault_secret_for_run "$arg_run_uuid"
         exit 0
     fi
 

@@ -14157,3 +14157,116 @@ async fn live_fixture_local_private_key_cleanup() {
     assert_eq!(hit_count.load(Ordering::SeqCst), 0);
     srv.abort();
 }
+
+/// `OX-204` VER-1 (AC-1..AC-5):
+/// - Deletes ONLY the specified run UUID's isolated vault secret, leaving
+///   another run's vault secret and this run's manifest untouched.
+/// - Repeat deletion on an already-absent vault secret returns idempotent success.
+/// - Vault deletion failure returns non-zero while preserving this run's manifest.
+/// - Sends zero remote REST requests.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_fixture_local_vault_secret_cleanup() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_root = tempfile::TempDir::new().expect("run root tempdir");
+    let vault_root = tempfile::TempDir::new().expect("vault root tempdir");
+
+    // Bind a loopback listener to assert zero REST traffic.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let api_addr = listener.local_addr().expect("addr");
+    let hit_count = Arc::new(AtomicUsize::new(0));
+    let hit_srv = Arc::clone(&hit_count);
+    let srv = tokio::spawn(async move {
+        while let Ok((_sock, _)) = listener.accept().await {
+            hit_srv.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let run_a = "20400000-1111-4222-8333-444444444444";
+    let run_b = "20499999-1111-4222-8333-555555555555";
+    let dir_a = run_root.path().join(run_a);
+    let dir_b = run_root.path().join(run_b);
+    let vdir_a = vault_root.path().join(run_a);
+    let vdir_b = vault_root.path().join(run_b);
+    std::fs::create_dir_all(&dir_a).unwrap();
+    std::fs::create_dir_all(&dir_b).unwrap();
+    std::fs::create_dir_all(&vdir_a).unwrap();
+    std::fs::create_dir_all(&vdir_b).unwrap();
+
+    let manifest_a = dir_a.join("manifest.json");
+    let manifest_b = dir_b.join("manifest.json");
+    let secret_a = vdir_a.join("ssh_key.secret");
+    let secret_b = vdir_b.join("ssh_key.secret");
+    std::fs::write(&manifest_a, r#"{"run_uuid":"run-a"}"#).unwrap();
+    std::fs::write(&manifest_b, r#"{"run_uuid":"run-b"}"#).unwrap();
+    std::fs::write(&secret_a, "VAULT-SECRET-A").unwrap();
+    std::fs::write(&secret_b, "VAULT-SECRET-B").unwrap();
+
+    let run_cleanup = |uuid: &str| -> (bool, String, String) {
+        let out = std::process::Command::new(&script)
+            .args(["--cleanup-local-vault-secret", "--run-uuid", uuid])
+            .env("MEGA_TEST_GITHUB_RUN_ROOT", run_root.path())
+            .env("MEGA_TEST_GITHUB_VAULT_ROOT", vault_root.path())
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{api_addr}"))
+            .output()
+            .expect("run local vault secret cleanup");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    // AC-1 & AC-2: Deleting run A removes ONLY run A's vault secret, preserving run B and manifests.
+    let (ok1, out1, err1) = run_cleanup(run_a);
+    assert!(ok1, "stderr={err1}");
+    let v1: serde_json::Value = serde_json::from_str(&out1).expect("json 1");
+    assert_eq!(v1["status"], "deleted");
+    assert_eq!(v1["manifest_preserved"], true);
+    assert_eq!(v1["remote_requests"], 0);
+    assert!(!secret_a.exists(), "run A vault secret must be deleted");
+    assert!(manifest_a.exists(), "run A manifest must remain");
+    assert!(
+        secret_b.exists(),
+        "run B vault secret must remain untouched"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&secret_b).unwrap(),
+        "VAULT-SECRET-B"
+    );
+
+    // AC-3: Repeat deletion on already-absent run A secret is idempotent success.
+    let (ok2, out2, err2) = run_cleanup(run_a);
+    assert!(ok2, "stderr={err2}");
+    let v2: serde_json::Value = serde_json::from_str(&out2).expect("json 2");
+    assert_eq!(v2["status"], "already_absent");
+    assert!(manifest_a.exists(), "run A manifest must still remain");
+
+    // AC-4: Vault delete fault injection (directory at secret path fails os.unlink on all UIDs)
+    // -> must return non-zero AND preserve manifest.
+    let run_c = "204ccccc-1111-4222-8333-666666666666";
+    let dir_c = run_root.path().join(run_c);
+    let manifest_c = dir_c.join("manifest.json");
+    let bogus_secret_dir = vault_root.path().join(run_c).join("ssh_key.secret");
+    std::fs::create_dir_all(&dir_c).unwrap();
+    std::fs::create_dir_all(&bogus_secret_dir).unwrap();
+    std::fs::write(&manifest_c, r#"{"run_uuid":"run-c"}"#).unwrap();
+
+    let (ok3, out3, err3) = run_cleanup(run_c);
+    assert!(!ok3, "vault delete failure must return non-zero");
+    assert!(
+        err3.contains("guard_reason=vault_delete_failed"),
+        "expected vault_delete_failed in stderr: {err3}"
+    );
+    let v3: serde_json::Value = serde_json::from_str(&out3).expect("json 3");
+    assert_eq!(v3["status"], "failed");
+    assert_eq!(v3["manifest_preserved"], true);
+    assert!(
+        manifest_c.exists(),
+        "manifest must be preserved on vault delete failure"
+    );
+
+    // AC-5: Zero remote REST requests were made.
+    assert_eq!(hit_count.load(Ordering::SeqCst), 0);
+    srv.abort();
+}
