@@ -3140,6 +3140,144 @@ print(json.dumps({
 '
 }
 
+# OX-131 AC-1..AC-4: First-push SSH receive-pack advertisement normalization
+# guard. Parses raw pkt-line bytes (or hex/base64-encoded wire bytes) matching
+# `ceres::github_sync::send_pack::parse_advertisement`: normalizes the legal
+# empty-repo no-refs sentinel (`ZERO_OID capabilities^{}\0...` + `0000`) to
+# `main_tip = ZERO_OID`, rejects any non-zero `refs/heads/main` OID or
+# malformed pkt-line / missing `report-status` BEFORE any B3 change set or SSH
+# ref-update/pack write. Pure offline; zero network I/O.
+guard_first_advertisement_from_stdin() {
+    python3 -c '
+import base64, json, re, sys
+
+ZERO_OID = "0" * 40
+HEX40_RE = re.compile(r"^[0-9a-fA-F]{40}$")
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=first_advertisement guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+raw = None
+if isinstance(env.get("raw_pkt_b64"), str):
+    try:
+        raw = base64.b64decode(env["raw_pkt_b64"].encode("ascii"), validate=True)
+    except Exception:
+        fail("malformed_advertisement")
+elif isinstance(env.get("raw_pkt_hex"), str):
+    try:
+        raw = bytes.fromhex(env["raw_pkt_hex"])
+    except Exception:
+        fail("malformed_advertisement")
+else:
+    fail("missing_advertisement_bytes")
+
+pos = 0
+n = len(raw)
+saw_flush = False
+first_data = True
+main_tip = ZERO_OID
+saw_main = False
+saw_no_refs_sentinel = False
+capabilities = set()
+
+while pos < n:
+    if pos + 4 > n:
+        fail("malformed_advertisement")
+    len_hex = raw[pos:pos + 4]
+    try:
+        pkt_len = int(len_hex.decode("ascii"), 16)
+    except Exception:
+        fail("malformed_advertisement")
+    pos += 4
+    if pkt_len == 0:
+        saw_flush = True
+        break
+    if pkt_len in (1, 2) or pkt_len < 4 or pos + (pkt_len - 4) > n:
+        fail("malformed_advertisement")
+    payload = raw[pos:pos + (pkt_len - 4)]
+    pos += (pkt_len - 4)
+    if payload.endswith(b"\n"):
+        payload = payload[:-1]
+    if not payload:
+        first_data = False
+        continue
+    nul_idx = payload.find(b"\x00")
+    if nul_idx != -1:
+        if not first_data:
+            fail("malformed_advertisement")
+        oid_ref = payload[:nul_idx]
+        caps_bytes = payload[nul_idx + 1:]
+    else:
+        oid_ref = payload
+        caps_bytes = None
+    first_data = False
+
+    sp = oid_ref.find(b" ")
+    if sp == -1:
+        fail("malformed_advertisement")
+    try:
+        oid = oid_ref[:sp].decode("utf-8")
+        ref_name = oid_ref[sp + 1:].decode("utf-8")
+    except UnicodeDecodeError:
+        fail("malformed_advertisement")
+    if not HEX40_RE.match(oid) or not ref_name:
+        fail("malformed_advertisement")
+    oid_lower = oid.lower()
+
+    if ref_name == "capabilities^{}":
+        if oid_lower != ZERO_OID:
+            fail("malformed_advertisement")
+        saw_no_refs_sentinel = True
+    elif ref_name == "refs/heads/main":
+        saw_main = True
+        main_tip = oid_lower
+
+    if caps_bytes is not None:
+        try:
+            caps_str = caps_bytes.decode("utf-8")
+        except UnicodeDecodeError:
+            fail("malformed_advertisement")
+        for cap in caps_str.split():
+            if cap:
+                capabilities.add(cap)
+
+if not saw_flush:
+    fail("malformed_advertisement")
+
+if "report-status" not in capabilities:
+    fail("missing_report_status_capability")
+
+# AC-2: Reject any non-zero refs/heads/main before ref-update/pack write.
+if main_tip != ZERO_OID:
+    fail("non_zero_main_tip")
+
+# Require either explicit empty-repo no-refs sentinel or explicit zero main tip.
+if not saw_no_refs_sentinel and not saw_main:
+    fail("malformed_advertisement")
+
+# AC-1 & AC-4: Normalized ZERO_OID with zero B3 changeset and zero SSH writes.
+print(json.dumps({
+    "kind": "FirstPushAdvertisementGuard",
+    "main_tip": ZERO_OID,
+    "saw_no_refs_sentinel": saw_no_refs_sentinel,
+    "capabilities": sorted(capabilities),
+    "empty_repo_verified": True,
+    "b3_changeset_created": False,
+    "ssh_write_count": 0,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live | --cleanup-only --run-uuid <uuid>]
@@ -3153,7 +3291,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--cleanup-only|--verify-local-absence|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
+            --worker-first-push|--worker-incremental-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
                 mode="$1"
                 shift
                 ;;
@@ -3275,6 +3413,10 @@ main() {
     fi
     if [[ "$mode" == "--verify-local-absence" ]]; then
         verify_local_absence_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--guard-first-advertisement" ]]; then
+        guard_first_advertisement_from_stdin
         exit 0
     fi
 

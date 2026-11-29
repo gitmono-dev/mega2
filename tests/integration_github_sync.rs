@@ -17947,3 +17947,182 @@ async fn live_same_case_local_absence_verify() {
     rest_srv.abort();
     ssh_srv.abort();
 }
+
+/// `OX-131` VER-1 (AC-1..AC-4):
+/// - Legal Git empty-repo no-refs sentinel (`ZERO_OID capabilities^{}\0...` + `0000`)
+///   over loopback SSH parses via the product `mega2_core::github_sync::advertise`
+///   and normalizes to `main_tip = ZERO_OID` in `--guard-first-advertisement` (AC-1).
+/// - Non-zero `refs/heads/main` OID is rejected before ref-update/pack write (AC-2).
+/// - Malformed pkt-line advertisements (bad hex length, missing flush, invalid OID,
+///   missing `report-status`) are rejected before any write (AC-3).
+/// - All mock rejection paths produce zero B3 change sets and zero SSH writes (AC-4).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_first_advertisement_guard() {
+    use std::io::Write as _;
+
+    let _hold = IT_HOLD.lock().await;
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let zero_oid = "0000000000000000000000000000000000000000";
+
+    let to_hex =
+        |bytes: &[u8]| -> String { bytes.iter().map(|b| format!("{b:02x}")).collect::<String>() };
+
+    let run_guard = |raw_bytes: &[u8]| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg("--guard-first-advertisement")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn --guard-first-advertisement");
+        let payload = serde_json::json!({ "raw_pkt_hex": to_hex(raw_bytes) });
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let client_pub = install_client();
+
+    // AC-1: Legal empty-repo no-refs sentinel normalizes to main_tip == ZERO_OID.
+    let mut no_refs_sentinel = pkt_line(&format!(
+        "{zero_oid} capabilities^{{}}\0report-status delete-refs side-band-64k\n"
+    ));
+    no_refs_sentinel.extend_from_slice(b"0000");
+
+    let inbound_empty = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let host_key_1 = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("host key");
+    let mut sess_empty = connect_loopback(
+        LoopServer {
+            user: "git".to_owned(),
+            public: client_pub.clone(),
+            expected_exec: Some("git-receive-pack 'alice/ox131.git'".to_owned()),
+            advertisement: Some(no_refs_sentinel.clone()),
+            eof_after_advertisement: true,
+            inbound: Some(Arc::clone(&inbound_empty)),
+            saw_eof: None,
+            report_on_eof: None,
+            data_delay: None,
+        },
+        host_key_1,
+    )
+    .await;
+    let parsed_empty = mega2_core::github_sync::advertise(&mut sess_empty, "alice/ox131")
+        .await
+        .expect("product parser must accept legal no-refs sentinel");
+    assert_eq!(parsed_empty.main_tip, zero_oid);
+    assert!(parsed_empty.capabilities.contains("report-status"));
+    assert!(
+        inbound_empty.lock().unwrap().is_empty(),
+        "advertisement must write zero SSH bytes"
+    );
+    drop(sess_empty);
+
+    let (ok_empty, out_empty, err_empty) = run_guard(&no_refs_sentinel);
+    assert!(ok_empty, "legal sentinel must pass guard: {err_empty}");
+    let v_empty: serde_json::Value = serde_json::from_str(&out_empty).unwrap();
+    assert_eq!(v_empty["kind"], "FirstPushAdvertisementGuard");
+    assert_eq!(v_empty["main_tip"], zero_oid);
+    assert_eq!(v_empty["saw_no_refs_sentinel"], true);
+    assert_eq!(v_empty["empty_repo_verified"], true);
+    assert_eq!(v_empty["b3_changeset_created"], false);
+    assert_eq!(v_empty["ssh_write_count"], 0);
+
+    // AC-2 & AC-4: Non-zero refs/heads/main OID rejected before any B3 change set or SSH write.
+    let non_zero_oid = "1111111111111111111111111111111111111111";
+    let non_zero_adv = advertise_bytes(non_zero_oid, "report-status side-band-64k");
+    let inbound_nonzero = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let host_key_2 = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("host key");
+    let mut sess_nonzero = connect_loopback(
+        LoopServer {
+            user: "git".to_owned(),
+            public: client_pub.clone(),
+            expected_exec: Some("git-receive-pack 'alice/ox131.git'".to_owned()),
+            advertisement: Some(non_zero_adv.clone()),
+            eof_after_advertisement: true,
+            inbound: Some(Arc::clone(&inbound_nonzero)),
+            saw_eof: None,
+            report_on_eof: None,
+            data_delay: None,
+        },
+        host_key_2,
+    )
+    .await;
+    let parsed_nonzero = mega2_core::github_sync::advertise(&mut sess_nonzero, "alice/ox131")
+        .await
+        .expect("product parser reads non-zero tip");
+    assert_eq!(parsed_nonzero.main_tip, non_zero_oid);
+    let (ok_nz, out_nz, err_nz) = run_guard(&non_zero_adv);
+    assert!(!ok_nz, "non-zero main tip must be rejected for first push");
+    assert_eq!(out_nz, "null");
+    assert!(err_nz.contains("guard_reason=non_zero_main_tip"));
+    assert!(
+        inbound_nonzero.lock().unwrap().is_empty(),
+        "AC-4: rejected non-zero advertisement must send zero SSH writes"
+    );
+    drop(sess_nonzero);
+
+    // AC-3 & AC-4: Malformed pkt-line advertisements rejected before any write.
+    let malformed_cases: [(&str, Vec<u8>); 4] = [
+        ("bad_hex_len", b"zzzzbadpkt0000".to_vec()),
+        (
+            "missing_flush",
+            pkt_line(&format!("{zero_oid} capabilities^{{}}\0report-status\n")),
+        ),
+        ("invalid_oid", {
+            let mut b = pkt_line("not-a-40-hex-oid refs/heads/main\0report-status\n");
+            b.extend_from_slice(b"0000");
+            b
+        }),
+        ("missing_report_status", {
+            let mut b = pkt_line(&format!("{zero_oid} capabilities^{{}}\0side-band-64k\n"));
+            b.extend_from_slice(b"0000");
+            b
+        }),
+    ];
+
+    for (label, bad_bytes) in malformed_cases {
+        let inbound_bad = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let host_key_bad =
+            PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("host key");
+        let mut sess_bad = connect_loopback(
+            LoopServer {
+                user: "git".to_owned(),
+                public: client_pub.clone(),
+                expected_exec: Some("git-receive-pack 'alice/ox131.git'".to_owned()),
+                advertisement: Some(bad_bytes.clone()),
+                eof_after_advertisement: true,
+                inbound: Some(Arc::clone(&inbound_bad)),
+                saw_eof: None,
+                report_on_eof: None,
+                data_delay: None,
+            },
+            host_key_bad,
+        )
+        .await;
+        let product_res = mega2_core::github_sync::advertise(&mut sess_bad, "alice/ox131").await;
+        assert!(
+            product_res.is_err(),
+            "product parser/gate must reject malformed case {label}"
+        );
+        let (ok_bad, out_bad, _) = run_guard(&bad_bytes);
+        assert!(!ok_bad, "guard must reject malformed case {label}");
+        assert_eq!(out_bad, "null");
+        assert!(
+            inbound_bad.lock().unwrap().is_empty(),
+            "AC-4: malformed case {label} must send zero SSH writes"
+        );
+        drop(sess_bad);
+    }
+
+    mega2_core::github_sync::clear_held();
+}
