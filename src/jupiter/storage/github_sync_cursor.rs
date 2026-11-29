@@ -868,6 +868,88 @@ impl GithubSyncCursorStorage {
         cursor_from_row(&row)
     }
 
+    /// Read only the current `generation` for `binding_id` (`OX-26` AC-2
+    /// cross-replica cancel generation observation).
+    pub async fn current_generation(
+        &self,
+        binding_id: &str,
+    ) -> Result<Option<i64>, CursorStorageError> {
+        let row = self
+            .get_connection()
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT generation FROM github_sync_cursor WHERE binding_id = $1",
+                [binding_id.into()],
+            ))
+            .await?;
+        match row {
+            Some(r) => Ok(Some(r.try_get("", "generation")?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Operator abort park (`OX-26` AC-2/AC-3, Q7 AC-4/AC-5).
+    ///
+    /// - When the binding has an active `in_flight` intent (`in_flight_new_oid IS NOT NULL`)
+    ///   and is not already `parked`, atomically transitions `state = 'parked'`, sets
+    ///   `park_reason`, and increments `generation` while **preserving `last_pushed` and
+    ///   `in_flight_*`** so a concurrent remote accept can still Q4 self-complete via `OX-36`.
+    /// - When the binding has no cursor row, is already `parked`, or is `idle` with no
+    ///   `in_flight`, returns the existing cursor idempotently without modifying it.
+    pub async fn operator_abort_park(
+        &self,
+        binding_id: &str,
+        reason: &str,
+    ) -> Result<Option<github_sync_cursor::Model>, CursorStorageError> {
+        let txn = self.get_connection().begin().await?;
+        let locked = txn
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                format!(
+                    "SELECT {CURSOR_COLUMNS} FROM github_sync_cursor \
+                     WHERE binding_id = $1 FOR UPDATE"
+                ),
+                [binding_id.into()],
+            ))
+            .await?;
+        let Some(row) = locked else {
+            txn.commit().await?;
+            return Ok(None);
+        };
+        let cursor = cursor_from_row(&row)?;
+        if cursor.state == "parked" || cursor.in_flight_new_oid.is_none() {
+            txn.commit().await?;
+            return Ok(Some(cursor));
+        }
+
+        let updated = txn
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                format!(
+                    "UPDATE github_sync_cursor \
+                     SET state = 'parked', \
+                         park_reason = $3, \
+                         generation = generation + 1, \
+                         updated_at = now() \
+                     WHERE binding_id = $1 \
+                       AND generation = $2 \
+                     RETURNING {CURSOR_COLUMNS}"
+                ),
+                [binding_id.into(), cursor.generation.into(), reason.into()],
+            ))
+            .await?
+            .ok_or_else(|| CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.to_owned(),
+                reason: format!(
+                    "operator abort park CAS affected 0 rows for expected generation {}",
+                    cursor.generation
+                ),
+            })?;
+        let updated_cursor = cursor_from_row(&updated)?;
+        txn.commit().await?;
+        Ok(Some(updated_cursor))
+    }
+
     /// Complete an in-flight push without re-sending receive-pack when GitHub
     /// already advertises `in_flight.new_oid` (`OX-36` AC-1, Q4).
     pub async fn self_complete_in_flight(

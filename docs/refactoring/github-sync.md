@@ -571,6 +571,22 @@ GS-15 report check → atomic `OX-14`/`OX-186` cursor + outbox CAS. For
 delete (`old=remote_old`, `new=zeros`, zero pack bytes) without building a pack
 and parks the binding via `OX-36` if GitHub rejects deleting `refs/heads/main`
 with `report_ng` (leaving cursor `last_pushed` and outbox uncompleted).
+`GithubSyncWorker::replay_once_all_bindings` (`OX-25`) replays persisted pending
+outbox rows across configured bindings after crashes (preserving first-create
+`remote_old = zeros` without ever sending a remote `main` delete compensation,
+and self-completing crash-after-accept intents via `OX-36` with zero commands).
+The background loop starts exclusively at the HTTP service startup boundary
+(`http_server::spawn_github_sync_worker_task`, `OX-47`), leaving `AppContext::new`
+passive and bounded-joining all worker/pack child tasks on graceful shutdown.
+For operator aborts (`OX-26`), `GithubSyncWorker` maintains a per-binding
+cancellation handle (`cancel_binding` / `operator_abort_binding`) paired with
+cancellation-aware `ReceivePack::write_bridged_pack_cancellable` and
+`read_report_cancellable` (boundedly aborting blocked SSH I/O, dropping
+`ReportedPackStream`, and joining `OX-33` child tasks), observes cross-replica
+`generation` increments via `GithubSyncCursorStorage::current_generation` /
+`operator_abort_park` (preventing stale-generation CAS from overwriting a newer
+park), and preserves `in_flight_*` across `operator_abort` so an abort-vs-accept
+race still self-completes via `OX-36` when remote advertises `in_flight.new_oid`.
 
 Poller classification:
 
