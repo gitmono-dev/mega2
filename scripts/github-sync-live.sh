@@ -5824,6 +5824,142 @@ print(json.dumps({
 '
 }
 
+# OX-374 AC-1..AC-8: Semantic run/repo/operator/authority/scope matcher for
+# operator preflight. Consumes OX-143 manifest, OX-203 trusted expected input,
+# and API-derived artifact (invoking OX-373 schema v1 & OX-386 created_at
+# checks), never using artifact fields as expected baselines, never reading
+# non-existent `artifact.namespace_owner`, and enforcing exact sorted scope set
+# `["delete_repo", "repo"]`. Pure offline; zero REST/SSH requests.
+match_operator_preflight_authority_from_stdin() {
+    local script_path="$0"
+    MEGA_SCRIPT_PATH="$script_path" python3 -c '
+import json, os, subprocess, sys
+
+EXPECTED_SCOPES = ["delete_repo", "repo"]
+script_path = os.environ["MEGA_SCRIPT_PATH"]
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=operator_preflight_match guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+manifest = env.get("manifest")
+if not isinstance(manifest, dict):
+    mpath = env.get("manifest_path")
+    if isinstance(mpath, str) and os.path.isfile(mpath):
+        try:
+            manifest = json.loads(open(mpath, "r", encoding="utf-8").read())
+        except Exception:
+            fail("manifest_corrupt")
+    else:
+        fail("missing_manifest")
+
+# Delegate schema-v1 & token fingerprint binding to OX-373.
+s373 = subprocess.run(
+    [script_path, "--validate-operator-preflight-schema-v1"],
+    input=json.dumps({
+        "artifact": env.get("artifact", env.get("artifact_path")),
+        "expected": env.get("expected", env.get("expected_path")),
+    }),
+    text=True,
+    capture_output=True,
+)
+if s373.returncode != 0:
+    fail("ox373_schema_validation_failed")
+v373 = json.loads(s373.stdout)
+artifact = v373["artifact"]
+expected = v373["expected"]
+
+# Delegate UTC created_at bounds to OX-386 when now_utc & manifest.created_at are supplied.
+if env.get("now_utc") is not None and manifest.get("created_at") is not None:
+    s386 = subprocess.run(
+        [script_path, "--validate-operator-preflight-created-at"],
+        input=json.dumps({
+            "manifest_created_at": manifest.get("created_at"),
+            "expected_created_at": expected.get("created_at"),
+            "artifact_created_at": artifact.get("created_at"),
+            "now_utc": env.get("now_utc"),
+        }),
+        text=True,
+        capture_output=True,
+    )
+    if s386.returncode != 0:
+        fail("ox386_created_at_validation_failed")
+
+m_uuid = manifest.get("run_uuid")
+m_owner = manifest.get("canonical_owner")
+m_repo = manifest.get("repo_name")
+m_ns_kind = manifest.get("namespace_kind")
+if (
+    not isinstance(m_uuid, str) or not m_uuid
+    or not isinstance(m_owner, str) or not m_owner
+    or not isinstance(m_repo, str) or m_repo != f"mega2-gs-live-{m_uuid}"
+    or m_ns_kind not in ("personal", "org")
+):
+    fail("invalid_manifest_identity")
+
+# AC-1: Both artifact and expected run_uuid match OX-143 manifest UUID.
+if artifact["run_uuid"] != m_uuid or expected["run_uuid"] != m_uuid:
+    fail("run_uuid_mismatch")
+
+# AC-2: artifact.repo_owner == manifest owner AND expected.namespace_owner == manifest owner.
+if artifact["repo_owner"] != m_owner or expected["namespace_owner"] != m_owner:
+    fail("repo_owner_mismatch")
+
+# AC-3: artifact.repo_name == manifest repo_name.
+if artifact["repo_name"] != m_repo:
+    fail("repo_name_mismatch")
+
+# AC-4: artifact.namespace_kind == expected.namespace_kind == manifest.namespace_kind.
+if artifact["namespace_kind"] != m_ns_kind or expected["namespace_kind"] != m_ns_kind:
+    fail("namespace_kind_mismatch")
+
+# AC-5: artifact.operator_login == trusted expected.operator_login (never self-referenced).
+# For personal namespace, operator_login must ALSO equal manifest owner.
+if artifact["operator_login"] != expected["operator_login"]:
+    fail("operator_login_mismatch")
+if m_ns_kind == "personal" and artifact["operator_login"] != m_owner:
+    fail("personal_operator_must_equal_owner")
+
+# AC-6 & AC-7: Compare artifact.namespace_authority strictly against trusted expected label.
+if artifact["namespace_authority"] != expected["namespace_authority"]:
+    fail("namespace_authority_mismatch")
+if m_ns_kind == "personal":
+    if expected["namespace_authority"] != "personal-owner":
+        fail("personal_authority_must_be_personal_owner")
+else:
+    if expected["namespace_authority"] != "org-admin-create-delete-verified":
+        fail("org_authority_must_be_verified_label")
+
+# AC-8: Deduplicated sorted scopes of BOTH expected and artifact must equal ["delete_repo", "repo"] exactly.
+exp_scopes = sorted(set(expected["scopes"]))
+art_scopes = sorted(set(artifact["scopes"]))
+if exp_scopes != EXPECTED_SCOPES or art_scopes != EXPECTED_SCOPES or art_scopes != exp_scopes:
+    fail("scopes_exact_set_mismatch")
+
+print(json.dumps({
+    "kind": "MatchedOperatorPreflight",
+    "run_uuid": m_uuid,
+    "namespace_kind": m_ns_kind,
+    "repo_owner": m_owner,
+    "repo_name": m_repo,
+    "operator_login": expected["operator_login"],
+    "namespace_authority": expected["namespace_authority"],
+    "scopes": EXPECTED_SCOPES,
+    "token_fingerprint_sha256": artifact["token_fingerprint_sha256"],
+    "remote_requests": 0,
+}, sort_keys=True))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live | --cleanup-only --run-uuid <uuid>]
@@ -5838,7 +5974,7 @@ main() {
     local arg_evidence_path=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--worker-two-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--admit-repo-post-delete-read-permit|--verify-repo-absence|--evaluate-same-case-terminal-gate|--held-open-deadline-gate|--two-push-saga-mock|--persist-operator-preflight-wait-marker|--evaluate-operator-preflight-wait-deadline|--validate-operator-preflight-schema-v1|--validate-operator-preflight-created-at|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
+            --worker-first-push|--worker-incremental-push|--worker-two-push|--live|--cleanup-only|--verify-local-absence|--guard-first-advertisement|--guard-first-pre-send|--guard-first-send-dispatch|--build-first-push-receipt|--guard-incremental-pre-send|--build-second-push-receipt|--guard-incremental-send-dispatch|--guard-operator-repo-target|--guard-operator-repo-delete-transcript|--guard-key-delete-transcript|--verify-key-absence|--admit-repo-post-delete-read-permit|--verify-repo-absence|--evaluate-same-case-terminal-gate|--held-open-deadline-gate|--two-push-saga-mock|--persist-operator-preflight-wait-marker|--evaluate-operator-preflight-wait-deadline|--validate-operator-preflight-schema-v1|--validate-operator-preflight-created-at|--match-operator-preflight-authority|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result|--diagnose-unconfirmed-repo-readonly|--revalidate-confirmed-repo-readonly|--provision-fixture-mock|--cleanup-local-test-db)
                 mode="$1"
                 shift
                 ;;
@@ -6053,6 +6189,10 @@ main() {
     fi
     if [[ "$mode" == "--validate-operator-preflight-created-at" ]]; then
         validate_operator_preflight_created_at_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--match-operator-preflight-authority" ]]; then
+        match_operator_preflight_authority_from_stdin
         exit 0
     fi
 

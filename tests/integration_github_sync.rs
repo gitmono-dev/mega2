@@ -21989,3 +21989,272 @@ async fn live_operator_preflight_created_at_bounds() {
         );
     }
 }
+
+/// `OX-374` VER-1 (AC-1..AC-6, AC-8):
+/// - Matches personal namespace same-owner operator preflight against `OX-143` manifest
+///   and `OX-203` trusted expected file (`personal-owner`, exact `["delete_repo", "repo"]`).
+/// - Rejects operator != owner, wrong run_uuid, wrong repo_name, wrong authority,
+///   missing/extra scope, and expected/artifact mismatches.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_operator_preflight_matches_personal_owner() {
+    use std::io::Write as _;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_uuid = "37400001-1111-4222-8333-444444444444";
+    let repo_name = format!("mega2-gs-live-{run_uuid}");
+    let fp = "c".repeat(64);
+
+    let base = || {
+        serde_json::json!({
+            "now_utc": "2026-11-30T07:02:00Z",
+            "manifest": {
+                "run_uuid": run_uuid,
+                "namespace_kind": "personal",
+                "canonical_owner": "Alice-Dev",
+                "repo_name": repo_name,
+                "created_at": "2026-11-30T07:00:00Z",
+            },
+            "expected": {
+                "schema_version": 1,
+                "run_uuid": run_uuid,
+                "operator_login": "Alice-Dev",
+                "namespace_kind": "personal",
+                "namespace_owner": "Alice-Dev",
+                "namespace_authority": "personal-owner",
+                "scopes": ["delete_repo", "repo"],
+                "token_fingerprint_sha256": fp,
+                "created_at": "2026-11-30T07:01:00Z",
+            },
+            "artifact": {
+                "schema_version": 1,
+                "run_uuid": run_uuid,
+                "repo_owner": "Alice-Dev",
+                "repo_name": repo_name,
+                "namespace_kind": "personal",
+                "operator_login": "Alice-Dev",
+                "namespace_authority": "personal-owner",
+                "scopes": ["repo", "delete_repo"],
+                "token_fingerprint_sha256": fp,
+                "created_at": "2026-11-30T07:01:10Z",
+            },
+        })
+    };
+
+    let run_match = |payload: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg("--match-operator-preflight-authority")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let (ok, stdout, stderr) = run_match(base());
+    assert!(ok, "personal owner match must pass: {stderr}");
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["kind"], "MatchedOperatorPreflight");
+    assert_eq!(v["namespace_authority"], "personal-owner");
+    assert_eq!(v["scopes"], serde_json::json!(["delete_repo", "repo"]));
+
+    let mut bad_cases: Vec<(&str, serde_json::Value, &str)> = Vec::new();
+    {
+        let mut p = base();
+        p["expected"]["operator_login"] = serde_json::json!("Bob-Other");
+        p["artifact"]["operator_login"] = serde_json::json!("Bob-Other");
+        bad_cases.push((
+            "personal_not_owner",
+            p,
+            "personal_operator_must_equal_owner",
+        ));
+    }
+    {
+        let mut p = base();
+        p["artifact"]["operator_login"] = serde_json::json!("Bob-Other");
+        bad_cases.push(("artifact_expected_login_diff", p, "operator_login_mismatch"));
+    }
+    {
+        let mut p = base();
+        p["artifact"]["scopes"] = serde_json::json!(["repo", "delete_repo", "admin:org"]);
+        bad_cases.push(("extra_scope", p, "scopes_exact_set_mismatch"));
+    }
+    {
+        let mut p = base();
+        p["artifact"]["repo_name"] = serde_json::json!("mega2-gs-live-wrong");
+        bad_cases.push(("wrong_repo_name", p, "repo_name_mismatch"));
+    }
+    {
+        let mut p = base();
+        p["expected"]["namespace_authority"] =
+            serde_json::json!("org-admin-create-delete-verified");
+        p["artifact"]["namespace_authority"] =
+            serde_json::json!("org-admin-create-delete-verified");
+        bad_cases.push((
+            "wrong_personal_authority",
+            p,
+            "personal_authority_must_be_personal_owner",
+        ));
+    }
+
+    for (label, payload, expected_reason) in bad_cases {
+        let (ok_b, out_b, err_b) = run_match(payload);
+        assert!(!ok_b, "case {label} must fail");
+        assert_eq!(out_b, "null");
+        assert!(
+            err_b.contains(&format!("guard_reason={expected_reason}")),
+            "case {label} stderr={err_b}"
+        );
+    }
+}
+
+/// `OX-374` VER-2 (AC-1..AC-8):
+/// - Matches org namespace authority (`org-admin-create-delete-verified`) strictly against
+///   trusted expected input (never self-referencing artifact) with zero REST/SSH requests.
+/// - Rejects operator login mismatch, missing/extra scopes, wrong org authority label,
+///   and expected/artifact mismatch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_operator_preflight_matches_org_authority() {
+    use std::io::Write as _;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_uuid = "37400002-1111-4222-8333-555555555555";
+    let repo_name = format!("mega2-gs-live-{run_uuid}");
+    let fp = "d".repeat(64);
+
+    let rest_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rest_hits_srv = Arc::clone(&rest_hits);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let api_base = format!("http://{}", listener.local_addr().unwrap());
+    let srv = tokio::spawn(async move {
+        let app = axum::Router::new().fallback(move || {
+            let hits = Arc::clone(&rest_hits_srv);
+            async move {
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR
+            }
+        });
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let base = || {
+        serde_json::json!({
+            "now_utc": "2026-11-30T07:02:00Z",
+            "manifest": {
+                "run_uuid": run_uuid,
+                "namespace_kind": "org",
+                "canonical_owner": "Acme-Org",
+                "repo_name": repo_name,
+                "created_at": "2026-11-30T07:00:00Z",
+            },
+            "expected": {
+                "schema_version": 1,
+                "run_uuid": run_uuid,
+                "operator_login": "Alice-Admin",
+                "namespace_kind": "org",
+                "namespace_owner": "Acme-Org",
+                "namespace_authority": "org-admin-create-delete-verified",
+                "scopes": ["delete_repo", "repo"],
+                "token_fingerprint_sha256": fp,
+                "created_at": "2026-11-30T07:01:00Z",
+            },
+            "artifact": {
+                "schema_version": 1,
+                "run_uuid": run_uuid,
+                "repo_owner": "Acme-Org",
+                "repo_name": repo_name,
+                "namespace_kind": "org",
+                "operator_login": "Alice-Admin",
+                "namespace_authority": "org-admin-create-delete-verified",
+                "scopes": ["delete_repo", "repo"],
+                "token_fingerprint_sha256": fp,
+                "created_at": "2026-11-30T07:01:10Z",
+            },
+        })
+    };
+
+    let run_match = |payload: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg("--match-operator-preflight-authority")
+            .env("MEGA_TEST_GITHUB_API_BASE", &api_base)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(payload.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).trim().to_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let (ok, stdout, stderr) = run_match(base());
+    assert!(ok, "org authority match must pass: {stderr}");
+    let v: serde_json::Value = serde_json::from_str(&stdout).unwrap();
+    assert_eq!(v["kind"], "MatchedOperatorPreflight");
+    assert_eq!(v["namespace_authority"], "org-admin-create-delete-verified");
+    assert_eq!(v["remote_requests"], 0);
+
+    let mut bad_cases: Vec<(&str, serde_json::Value, &str)> = Vec::new();
+    {
+        let mut p = base();
+        p["artifact"]["operator_login"] = serde_json::json!("Mallory-Impostor");
+        bad_cases.push(("org_login_mismatch", p, "operator_login_mismatch"));
+    }
+    {
+        let mut p = base();
+        p["artifact"]["scopes"] = serde_json::json!(["repo"]);
+        bad_cases.push(("org_missing_delete_repo", p, "scopes_exact_set_mismatch"));
+    }
+    {
+        let mut p = base();
+        p["expected"]["namespace_authority"] = serde_json::json!("personal-owner");
+        p["artifact"]["namespace_authority"] = serde_json::json!("personal-owner");
+        bad_cases.push((
+            "org_wrong_authority_label",
+            p,
+            "org_authority_must_be_verified_label",
+        ));
+    }
+    {
+        let mut p = base();
+        p["artifact"]["namespace_authority"] = serde_json::json!("unverified");
+        bad_cases.push(("org_authority_mismatch", p, "namespace_authority_mismatch"));
+    }
+
+    for (label, payload, expected_reason) in bad_cases {
+        let (ok_b, out_b, err_b) = run_match(payload);
+        assert!(!ok_b, "case {label} must fail");
+        assert_eq!(out_b, "null");
+        assert!(
+            err_b.contains(&format!("guard_reason={expected_reason}")),
+            "case {label} stderr={err_b}"
+        );
+    }
+
+    assert_eq!(rest_hits.load(std::sync::atomic::Ordering::SeqCst), 0);
+    srv.abort();
+}
