@@ -11932,3 +11932,125 @@ async fn poll_shutdown_blocked_advertisement_joins() {
     drop_worker_db(&db_name).await;
     mega2_core::github_sync::clear_held();
 }
+
+/// `OX-21` VER-1 (AC-1..AC-3):
+/// - Running `scripts/github-sync-live.sh` without `MEGA_TEST_GITHUB_LIVE=1`
+///   (unset, `"0"`, `"true"`) fails non-zero before any REST or SSH request
+///   with `guard_stage=opt_in` / `guard_reason=missing_explicit_opt_in`.
+/// - Even with `MEGA_TEST_GITHUB_LIVE=1` and non-empty test PAT/namespace
+///   present in the environment, pre-OX-238 live modes fail closed before any
+///   REST or SSH request (`guard_stage=dispatch`), with zero TCP connections
+///   observed on mock REST/SSH listeners and zero credential leakage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_opt_in_isolation() {
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    assert!(script.is_file(), "runner script missing at {script:?}");
+
+    // Spin up mock loopback REST and SSH TCP listeners to assert ZERO connections.
+    let rest_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock rest");
+    let rest_addr = rest_listener.local_addr().unwrap();
+    let ssh_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock ssh");
+    let ssh_addr = ssh_listener.local_addr().unwrap();
+
+    let rest_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ssh_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rest_hits_c = Arc::clone(&rest_hits);
+    let rest_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = rest_listener.accept().await {
+            rest_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    let ssh_hits_c = Arc::clone(&ssh_hits);
+    let ssh_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = ssh_listener.accept().await {
+            ssh_hits_c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+
+    let sentinel_pat = "ghp_ox21_sentinel_never_leak_9999";
+
+    // AC-1: Missing or non-"1" MEGA_TEST_GITHUB_LIVE fails closed at opt_in.
+    for opt_in in [None, Some(""), Some("0"), Some("true")] {
+        let mut cmd = std::process::Command::new(&script);
+        cmd.arg("--worker-first-push")
+            .env_remove("MEGA_TEST_GITHUB_LIVE")
+            .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+            .env("MEGA_TEST_GITHUB_NAMESPACE", "example-owner")
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{rest_addr}"))
+            .env("MEGA_TEST_GITHUB_SSH_HOST", ssh_addr.to_string());
+        if let Some(val) = opt_in {
+            cmd.env("MEGA_TEST_GITHUB_LIVE", val);
+        }
+        let out = cmd.output().expect("execute github-sync-live.sh");
+        assert!(
+            !out.status.success(),
+            "expected non-zero exit for opt_in={opt_in:?}"
+        );
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains("guard_stage=opt_in")
+                && combined.contains("guard_reason=missing_explicit_opt_in"),
+            "unexpected output for opt_in={opt_in:?}: {combined}"
+        );
+        assert!(
+            !combined.contains(sentinel_pat),
+            "sentinel PAT leaked in output"
+        );
+    }
+
+    // AC-3: With MEGA_TEST_GITHUB_LIVE=1, pre-OX-238 dispatch gate still fails
+    // non-zero before any network call across all live modes.
+    for mode in ["--worker-first-push", "--worker-incremental-push", "--live"] {
+        let out = std::process::Command::new(&script)
+            .arg(mode)
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("MEGA_TEST_GITHUB_TOKEN", sentinel_pat)
+            .env("MEGA_TEST_GITHUB_NAMESPACE", "example-owner")
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{rest_addr}"))
+            .env("MEGA_TEST_GITHUB_SSH_HOST", ssh_addr.to_string())
+            .output()
+            .expect("execute github-sync-live.sh");
+        assert!(
+            !out.status.success(),
+            "pre-OX-238 live mode {mode} must fail non-zero"
+        );
+        let combined = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains("guard_stage=dispatch")
+                && combined.contains("guard_reason=live_dispatch_disabled_until_ox238"),
+            "unexpected output for mode={mode}: {combined}"
+        );
+        assert!(
+            !combined.contains(sentinel_pat),
+            "sentinel PAT leaked in output"
+        );
+    }
+
+    tokio::time::sleep(Duration::from_millis(25)).await;
+    assert_eq!(
+        rest_hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "AC-1/AC-3: mock REST listener must observe zero requests"
+    );
+    assert_eq!(
+        ssh_hits.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "AC-1/AC-3: mock SSH listener must observe zero requests"
+    );
+
+    rest_task.abort();
+    ssh_task.abort();
+}
