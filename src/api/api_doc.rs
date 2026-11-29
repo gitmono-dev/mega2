@@ -29,6 +29,9 @@ pub const BOT_TAG: &str = AUTOMATION_TAG;
 /// OpenAPI tag for repo-scoped artifact HTTP APIs (`/api/v1/repos/.../artifacts/...`).
 pub const ARTIFACTS_TAG: &str = "Repo Artifacts";
 
+/// OpenAPI tag for outbound GitHub sync operator APIs (`/api/v1/github-sync/...`, `OX-76`).
+pub const GITHUB_SYNC_TAG: &str = "GitHub Sync Operator";
+
 #[derive(OpenApi)]
-#[openapi()]
+#[openapi(components(schemas(crate::common::errors::GithubSyncOperatorErrorDto)))]
 pub struct ApiDoc;

@@ -6,7 +6,10 @@
 use axum::http::{HeaderMap, header::AUTHORIZATION};
 use base64::Engine;
 
-use crate::config::{GithubSyncConfig, GithubSyncOperatorAction, GithubSyncOperatorToken};
+use crate::{
+    common::errors::{GithubSyncOperatorError, GithubSyncOperatorErrorDto},
+    config::{GithubSyncConfig, GithubSyncOperatorAction, GithubSyncOperatorToken},
+};
 
 /// Structured operator authentication/authorization classification (`OX-37`).
 ///
@@ -20,6 +23,25 @@ pub enum OperatorAuthError {
     ForbiddenBinding,
     /// Authenticated token lacks scope for the requested action (`OX-37` AC-4) -> HTTP 403.
     ForbiddenAction,
+}
+
+impl From<OperatorAuthError> for GithubSyncOperatorError {
+    fn from(err: OperatorAuthError) -> Self {
+        match err {
+            OperatorAuthError::Unauthenticated => Self::Unauthenticated,
+            OperatorAuthError::ForbiddenBinding | OperatorAuthError::ForbiddenAction => {
+                Self::Forbidden
+            }
+        }
+    }
+}
+
+/// Project an operator error into its closed HTTP `(StatusCode, GithubSyncOperatorErrorDto)`
+/// pair (`OX-76`).
+pub fn project_operator_error(
+    err: GithubSyncOperatorError,
+) -> (axum::http::StatusCode, GithubSyncOperatorErrorDto) {
+    (err.status(), err.to_dto())
 }
 
 /// Verified operator identity and checked scope produced by
@@ -351,5 +373,98 @@ mod tests {
                 action: GithubSyncOperatorAction::Abort,
             })
         );
+    }
+
+    /// `OX-76` VER-1:
+    /// - AC-1: `Unauthenticated` -> 401, `ForbiddenBinding`/`ForbiddenAction` -> 403.
+    /// - AC-2: `UnknownBinding` -> 404, `Conflict(...)` -> 409.
+    /// - AC-3: serialized JSON body contains ONLY fixed `code` and `message` fields.
+    #[tokio::test]
+    async fn operator_error_projection() {
+        use axum::response::IntoResponse;
+
+        use super::{OperatorAuthError, project_operator_error};
+        use crate::common::errors::{GithubSyncOperatorConflictKind, GithubSyncOperatorError};
+
+        let cases: Vec<(GithubSyncOperatorError, StatusCode, &str)> = vec![
+            (
+                OperatorAuthError::Unauthenticated.into(),
+                StatusCode::UNAUTHORIZED,
+                "unauthenticated",
+            ),
+            (
+                OperatorAuthError::ForbiddenBinding.into(),
+                StatusCode::FORBIDDEN,
+                "forbidden",
+            ),
+            (
+                OperatorAuthError::ForbiddenAction.into(),
+                StatusCode::FORBIDDEN,
+                "forbidden",
+            ),
+            (
+                GithubSyncOperatorError::UnknownBinding,
+                StatusCode::NOT_FOUND,
+                "unknown_binding",
+            ),
+            (
+                GithubSyncOperatorError::Conflict(
+                    GithubSyncOperatorConflictKind::PreconditionMismatch,
+                ),
+                StatusCode::CONFLICT,
+                "precondition_mismatch",
+            ),
+            (
+                GithubSyncOperatorError::Conflict(
+                    GithubSyncOperatorConflictKind::CursorCasConflict,
+                ),
+                StatusCode::CONFLICT,
+                "cursor_cas_conflict",
+            ),
+        ];
+
+        for (err, expected_status, expected_code) in cases {
+            let (status, dto) = project_operator_error(err);
+            assert_eq!(status, expected_status);
+            assert_eq!(dto.code, expected_code);
+            assert!(!dto.message.is_empty());
+
+            let resp = err.into_response();
+            assert_eq!(resp.status(), expected_status);
+            let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("collect body");
+            let val: serde_json::Value = serde_json::from_slice(&bytes).expect("valid error json");
+            let obj = val.as_object().expect("json object");
+            let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+            keys.sort_unstable();
+            assert_eq!(
+                keys,
+                vec!["code", "message"],
+                "operator error JSON must expose ONLY fixed code/message keys: {val}"
+            );
+            assert_eq!(obj["code"], expected_code);
+        }
+    }
+
+    /// `OX-76` VER-2: `GithubSyncOperatorErrorDto` is registered as an OpenAPI
+    /// component schema with strictly `code` and `message` string fields.
+    #[test]
+    fn operator_error_openapi_component() {
+        use utoipa::OpenApi;
+
+        let doc = crate::api::api_doc::ApiDoc::openapi();
+        let json = serde_json::to_value(&doc).expect("serialize openapi");
+        let schema = &json["components"]["schemas"]["GithubSyncOperatorErrorDto"];
+        assert!(
+            schema.is_object(),
+            "GithubSyncOperatorErrorDto must be registered in OpenAPI components: {json}"
+        );
+        let props = schema["properties"].as_object().expect("schema properties");
+        let mut keys: Vec<&str> = props.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["code", "message"]);
+        assert_eq!(props["code"]["type"], "string");
+        assert_eq!(props["message"]["type"], "string");
     }
 }

@@ -982,7 +982,11 @@ action). Presentation is the same Basic-password / Bearer header as
 `authorize_operator_request` (`OX-37`, `src/api/router/github_sync.rs`), which
 classifies missing/unknown tokens as `Unauthenticated`, out-of-scope bindings or
 actions as `ForbiddenBinding` / `ForbiddenAction`, and returns a named
-`AuthorizedOperator` for downstream routes. The requester name is `token.name`.
+`AuthorizedOperator` for downstream routes. HTTP error projection (`OX-76`,
+`src/common/errors/api.rs` `GithubSyncOperatorError` / `GithubSyncOperatorErrorDto`,
+registered in `ApiDoc` OpenAPI components) maps `Unauthenticated` → `401`,
+`Forbidden` → `403`, `UnknownBinding` → `404`, and `Conflict` → `409` using
+strictly fixed `{ code, message }` JSON with no raw context fields. The requester name is `token.name`.
 
 Not an identity source: session cookies, `UserStorage`, Cedar
 principals, the bootstrap SSH key, `git.push_tokens`, or the

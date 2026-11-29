@@ -240,3 +240,13 @@ WH-14 补齐两条同类 `MegaError::Other` 配置错误，两者在 enabled 与
 - `[[storage_events.targets]] oci_repositories contains an invalid OCI repository name` —— 过滤项必须是 canonical distribution `remoteName`，与入站 `/v2` 同一判定（`src/common/oci_name.rs` 单一实现，大小写敏感、不折叠）。router 永不会产生的名字也永不会匹配，属于静默失效的订阅，故 fail-closed。
 
 两条诊断都只命名字段路径与规则，不回显 target `url`、`secret_ref` 或任何 secret。
+
+## plan-20260920（GitHub 出站同步 operator HTTP 错误投影，`OX-76`）
+
+`[github_sync]` operator HTTP 错误不暴露任意内部错误字符串或原始上下文类型，而是统一投影为闭合 DTO `GithubSyncOperatorErrorDto { code, message }`（已登记于 `ApiDoc` OpenAPI components）：
+
+- `401 Unauthorized` — `code = "unauthenticated"`（缺失或未知 operator token）
+- `403 Forbidden` — `code = "forbidden"`（已识别 token 越 binding 或 action scope）
+- `404 Not Found` — `code = "unknown_binding"`（已授权但 binding ID 不存在）
+- `409 Conflict` — `code = "precondition_mismatch" | "cursor_cas_conflict" | "state_not_allowed"`
+- `500 Internal Server Error` — `code = "audit_unavailable" | "internal_error"`（审计写入失败 fail-closed）
