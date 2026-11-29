@@ -16595,3 +16595,215 @@ async fn live_key_non201_stays_unknown() {
     assert!(!bad_src);
     assert!(err_src.contains("guard_reason=non_permitted_post_source"));
 }
+
+/// `OX-170` VER-1 (AC-1..AC-7):
+/// - Preserves `unknown_after_request` across POST timeout, response loss,
+///   201 confirmation persistence failure, and GET self-reported key IDs.
+/// - GET self-reported key IDs never upgrade `unknown_after_request`.
+/// - Restarting on `unknown_after_request` emits ZERO duplicate key POSTs and
+///   ZERO automatic key DELETEs, and never claims key absence.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_key_ambiguous_create_result() {
+    use std::io::Write;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_root = tempfile::TempDir::new().expect("run root tempdir");
+
+    // Loopback listener verifying zero duplicate key POST / DELETE requests on restart.
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let api_addr = listener.local_addr().expect("addr");
+    let hit_count = Arc::new(AtomicUsize::new(0));
+    let hit_srv = Arc::clone(&hit_count);
+    let srv = tokio::spawn(async move {
+        while let Ok((_sock, _)) = listener.accept().await {
+            hit_srv.fetch_add(1, Ordering::SeqCst);
+        }
+    });
+
+    let run_mode = |mode: &str,
+                    input: serde_json::Value,
+                    fault: Option<&str>,
+                    invoke_post: bool|
+     -> (bool, String, String) {
+        let mut cmd = std::process::Command::new(&script);
+        cmd.arg(mode)
+            .env("MEGA_TEST_GITHUB_LIVE", "1")
+            .env("MEGA_TEST_GITHUB_TOKEN", "ghp_ox170_mock_token")
+            .env("MEGA_TEST_GITHUB_API_BASE", format!("http://{api_addr}"))
+            .env("MEGA_TEST_GITHUB_RUN_ROOT", run_root.path())
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        if invoke_post {
+            cmd.env("MEGA_TEST_GITHUB_INVOKE_KEY_POST", "1");
+        }
+        if let Some(f) = fault {
+            cmd.env("MEGA_TEST_GITHUB_FAULT_KEY_CONFIRM_STEP", f);
+        }
+        let mut child = cmd.spawn().expect("spawn mode");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait mode");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let uuid = "17000001-1111-4222-8333-444444444444";
+    let repo_name = format!("mega2-gs-live-{uuid}");
+
+    let (ok1, out1, _) = run_mode(
+        "--persist-precreate-manifest-gate",
+        serde_json::json!({
+            "kind": "PrecreateManifestSafeDto",
+            "run_uuid": uuid,
+            "reusable": false,
+            "namespace_kind": "personal",
+            "canonical_owner": "Alice-Dev",
+            "repo_name": repo_name,
+            "created_at": "2026-11-30T05:43:00Z",
+            "deploy_key_public_fingerprint": "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU",
+            "repo_id_state": "unconfirmed",
+            "repo_id": null,
+            "repo_node_id": null,
+            "key_id_state": "unconfirmed",
+            "key_id": null,
+            "remote_delete_allowed": false,
+        }),
+        None,
+        false,
+    );
+    assert!(ok1);
+    let mpath = serde_json::from_str::<serde_json::Value>(&out1).unwrap()["manifest_path"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        run_mode(
+            "--commit-create-201-manifest",
+            serde_json::json!({
+                "manifest_path": mpath,
+                "proof": {
+                    "kind": "RepoIdentityProof",
+                    "source": "create_201",
+                    "run_uuid": uuid,
+                    "repo_id": 170001,
+                    "node_id": "R_kgDOOX170",
+                    "owner": "Alice-Dev",
+                    "repo_name": repo_name,
+                    "full_name": format!("Alice-Dev/{repo_name}"),
+                },
+            }),
+            None,
+            false,
+        )
+        .0
+    );
+    assert!(
+        run_mode(
+            "--init-key-not-attempted-manifest",
+            serde_json::json!({ "manifest_path": mpath }),
+            None,
+            false,
+        )
+        .0
+    );
+    let (ok_p, out_p, _) = run_mode(
+        "--acquire-key-post-write-ahead-permit",
+        serde_json::json!({
+            "manifest_path": mpath,
+            "expected_run_uuid": uuid,
+            "expected_repo_id": 170001,
+        }),
+        None,
+        false,
+    );
+    assert!(ok_p);
+    let permit: serde_json::Value = serde_json::from_str(&out_p).unwrap();
+
+    // AC-3: Simulate 201 confirmation persistence failure via OX-163 fault injection -> stays unknown.
+    let (ok_cand, out_cand, _) = run_mode(
+        "--validate-key-201-candidate",
+        serde_json::json!({
+            "permit": permit,
+            "response_source": "permitted_key_post",
+            "response_run_uuid": uuid,
+            "response_repo_id": 170001,
+            "http_status": 201,
+            "payload": { "id": 777170 },
+        }),
+        None,
+        false,
+    );
+    assert!(ok_cand);
+    let candidate: serde_json::Value = serde_json::from_str(&out_cand).unwrap();
+    let (ok_cf, _, _) = run_mode(
+        "--commit-key-201-confirmation",
+        serde_json::json!({
+            "manifest_path": mpath,
+            "candidate": candidate,
+        }),
+        Some("temp_file_fsync"),
+        false,
+    );
+    assert!(!ok_cf, "faulted 201 confirmation must fail");
+
+    // AC-1..AC-4, AC-6, AC-7: All 4 ambiguous outcomes remain unknown_after_request without GET promotion, auto DELETE, or absence claim.
+    for amb in [
+        "post_timeout",
+        "response_lost",
+        "confirm_persist_failed",
+        "get_self_reported_id",
+    ] {
+        let (ok, stdout, stderr) = run_mode(
+            "--seal-key-ambiguous-result",
+            serde_json::json!({
+                "manifest_path": mpath,
+                "permit": permit,
+                "ambiguity_kind": amb,
+                "get_reported_key_id": 777170,
+            }),
+            None,
+            false,
+        );
+        assert!(ok, "ambiguity {amb} failed: {stderr}");
+        let res: serde_json::Value = serde_json::from_str(&stdout).expect("ambiguous json");
+        assert_eq!(res["kind"], "DeployKeyAmbiguousOutcome");
+        assert_eq!(res["ambiguity_kind"], amb);
+        assert_eq!(res["key_state"], "unknown_after_request");
+        assert_eq!(res["promoted_by_get"], false);
+        assert_eq!(res["retry_post_permitted"], false);
+        assert_eq!(res["auto_key_delete_permitted"], false);
+        assert_eq!(res["key_absent_proven"], false);
+
+        let on_disk: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&mpath).unwrap()).unwrap();
+        assert_eq!(on_disk["key_id_state"], "unknown_after_request");
+        assert!(on_disk["key_id"].is_null());
+    }
+
+    // AC-5: Restarting on unknown_after_request with invoke_post=true emits ZERO duplicate POST/DELETE requests.
+    let (ok_retry, out_retry, err_retry) = run_mode(
+        "--acquire-key-post-write-ahead-permit",
+        serde_json::json!({
+            "manifest_path": mpath,
+            "expected_run_uuid": uuid,
+            "expected_repo_id": 170001,
+        }),
+        None,
+        true,
+    );
+    assert!(!ok_retry, "unknown restart must never re-permit POST");
+    assert_eq!(out_retry.trim(), "null");
+    assert!(err_retry.contains("guard_reason=cas_lost_or_not_initial"));
+    assert_eq!(hit_count.load(Ordering::SeqCst), 0);
+
+    srv.abort();
+}

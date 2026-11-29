@@ -2291,6 +2291,86 @@ print(json.dumps({
 '
 }
 
+# OX-170 AC-1..AC-7: Conservative seal for ambiguous deploy-key POST outcomes
+# (post_timeout, response_lost, confirm_persist_failed, get_self_reported_id).
+# Keeps manifest strictly in `unknown_after_request`, refuses GET-based
+# promotion, prohibits automatic POST retry / key DELETE, never claims key
+# absence, and hands off to OX-155 manual compensation.
+seal_key_ambiguous_result_from_stdin() {
+    python3 -c '
+import json, os, sys
+
+ALLOWED_AMBIGUITY = {
+    "post_timeout",
+    "response_lost",
+    "confirm_persist_failed",
+    "get_self_reported_id",
+}
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=key_ambiguous_seal guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+manifest_path = env.get("manifest_path")
+permit = env.get("permit")
+amb_kind = env.get("ambiguity_kind")
+if not isinstance(manifest_path, str) or not os.path.isfile(manifest_path):
+    fail("manifest_missing")
+if amb_kind not in ALLOWED_AMBIGUITY:
+    fail("invalid_ambiguity_kind")
+if (
+    not isinstance(permit, dict)
+    or permit.get("kind") != "KeyPostWriteAheadPermit"
+    or permit.get("cas_won") is not True
+    or permit.get("key_post_permitted") is not True
+):
+    fail("missing_ox160_permit")
+
+try:
+    with open(manifest_path, "r", encoding="utf-8") as fh:
+        manifest = json.load(fh)
+except Exception:
+    fail("corrupt_manifest")
+
+p_uuid = permit.get("run_uuid")
+p_repo_id = permit.get("repo_id")
+p_permit_id = permit.get("permit_id")
+rec = manifest.get("key_state_record")
+if (
+    manifest.get("run_uuid") != p_uuid
+    or manifest.get("repo_id") != p_repo_id
+    or manifest.get("key_id_state") != "unknown_after_request"
+    or manifest.get("key_id") is not None
+    or not isinstance(rec, dict)
+    or rec.get("permit_id") != p_permit_id
+):
+    fail("manifest_not_unknown_after_request")
+
+# AC-1..AC-7: Never promote via GET, never retry POST, never allow auto DELETE, never claim absence.
+print(json.dumps({
+    "kind": "DeployKeyAmbiguousOutcome",
+    "ambiguity_kind": amb_kind,
+    "key_state": "unknown_after_request",
+    "promoted_by_get": False,
+    "retry_post_permitted": False,
+    "auto_key_delete_permitted": False,
+    "key_absent_proven": False,
+    "handoff_to": "OX-155_manual_verification",
+    "run_uuid": p_uuid,
+    "repo_id": p_repo_id,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -2304,7 +2384,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response)
+            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit|--validate-key-201-candidate|--commit-key-201-confirmation|--classify-key-non201-response|--seal-key-ambiguous-result)
                 mode="$1"
                 shift
                 ;;
@@ -2398,6 +2478,10 @@ main() {
     fi
     if [[ "$mode" == "--classify-key-non201-response" ]]; then
         classify_key_non201_response_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--seal-key-ambiguous-result" ]]; then
+        seal_key_ambiguous_result_from_stdin
         exit 0
     fi
 
