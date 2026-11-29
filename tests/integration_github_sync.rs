@@ -4646,3 +4646,519 @@ async fn force_report_rejects_ng_and_timeout() {
     drop(storage);
     drop_worker_db(&db_name).await;
 }
+
+/// `OX-79` VER-1 (AC-1, AC-2, AC-3, AC-4):
+/// - `ValidatedForce::from_revalidated` rejects `remote == local` (`cursor_reset` case)
+///   and `remote == last_pushed` (`idle` case), and accepts third-OID divergence.
+/// - `GithubSyncWorker::execute_force_push` sends exact receive-pack command
+///   `old=expected_remote_tip new=expected_local_oid refs/heads/main`.
+/// - Delegates success convergence to `OX-102`, advancing `last_pushed`, clearing
+///   `in_flight_*`, and unparking to `idle`.
+/// - Repeat execution with the same `(binding, remote, local_oid, expected_remote_tip)`
+///   reuses the exact same Q5 `github_sync_intent` row (idempotency key).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn force_executor_uses_expected_old_new() {
+    use git_internal::{
+        hash::HashKind,
+        internal::object::{
+            blob::Blob,
+            commit::Commit,
+            tree::{Tree, TreeItem, TreeItemMode},
+        },
+    };
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            ForceConvergenceOutcome, ForceReportOutcome, GithubSyncCursorStorage, GithubSyncWorker,
+            OperatorExpectedTipsRequest, SyncIntentKey, ValidatedForce,
+            b3_it::{MEGA_BRANCH_NAME, StorageConnector},
+            preflight_operator_expected_tips, revalidate_operator_expected_tips,
+        },
+    };
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+
+    let b1 = Blob::from_content_with_kind(HashKind::Sha1, "ox79-force-payload\n").unwrap();
+    let t1 = Tree::from_tree_items(vec![TreeItem {
+        mode: TreeItemMode::Blob,
+        id: b1.id,
+        name: "f.txt".to_owned(),
+    }])
+    .unwrap();
+    let c1 = Commit::from_tree_id(t1.id, vec![], "ox79 local force commit");
+    let c1_hex = c1.id.to_string();
+    let oid_last_pushed = "1".repeat(40);
+    let oid_third_remote = "2".repeat(40);
+
+    let current_tip = Arc::new(Mutex::new(oid_third_remote.clone()));
+    let sessions = Arc::new(Mutex::new(Vec::new()));
+    let srv = DynamicReceivePackServer {
+        user: "git".to_owned(),
+        public: client_pub,
+        expected_exec: "git-receive-pack 'acme/ox79-ok.git'".to_owned(),
+        current_tip: Arc::clone(&current_tip),
+        received_sessions: Arc::clone(&sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+        scripted_responses: Arc::new(Mutex::new(std::collections::VecDeque::new())),
+    };
+    let (ssh_addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    let binding = GithubSyncBinding {
+        id: "bind-ox79-ok".to_owned(),
+        path: "/project/ox79-ok".to_owned(),
+        remote: "acme/ox79-ok".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: ssh_addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding],
+        ..GithubSyncConfig::default()
+    };
+    let (storage, cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+
+    storage
+        .git_service
+        .save_object_from_raw(bytes::Bytes::from(b1.data.clone()))
+        .await
+        .unwrap();
+    storage
+        .mono_storage()
+        .save_mega_trees(vec![t1.clone()], c1.id, None)
+        .await
+        .unwrap();
+    storage
+        .mono_storage()
+        .save_mega_commits(vec![c1.clone()], None)
+        .await
+        .unwrap();
+
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+    let mono = storage.mono_storage();
+    let conn = mono.base.get_connection();
+    conn.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "INSERT INTO github_sync_cursor \
+             (binding_id, path, remote, last_pushed, generation, state, park_reason) \
+         VALUES ('bind-ox79-ok', '/project/ox79-ok', 'acme/ox79-ok', $1, 4, 'parked', 'remote_diverged')",
+        [oid_last_pushed.clone().into()],
+    ))
+    .await
+    .unwrap();
+    conn.execute_raw(Statement::from_sql_and_values(
+        DbBackend::Postgres,
+        "INSERT INTO mega_refs (id, path, ref_name, ref_commit_hash, ref_tree_hash, created_at, updated_at, is_cl) \
+         VALUES (7901, '/project/ox79-ok', $1, $2, $3, now(), now(), false)",
+        [
+            MEGA_BRANCH_NAME.into(),
+            c1_hex.clone().into(),
+            t1.id.to_string().into(),
+        ],
+    ))
+    .await
+    .unwrap();
+
+    // Build OX-45 + OX-78 revalidated proof for third-OID divergence.
+    let req = OperatorExpectedTipsRequest {
+        expected_remote_tip: oid_third_remote.clone(),
+        expected_local_oid: c1_hex.clone(),
+        expected_generation: Some(4),
+    };
+    let preflight = preflight_operator_expected_tips(&storage, "bind-ox79-ok", &req)
+        .await
+        .expect("preflight");
+    let proof = revalidate_operator_expected_tips(&storage, preflight)
+        .await
+        .expect("revalidate");
+
+    // AC-1: `remote == last_pushed` rejected; third OID accepted.
+    assert!(
+        ValidatedForce::from_revalidated(&proof, Some(&oid_third_remote)).is_err(),
+        "remote == last_pushed is not a third-OID force"
+    );
+    let validated = ValidatedForce::from_revalidated(&proof, Some(&oid_last_pushed))
+        .expect("third-OID force validated");
+    assert_eq!(
+        validated.idempotency_key(),
+        &SyncIntentKey {
+            binding_id: "bind-ox79-ok".to_owned(),
+            remote: "acme/ox79-ok".to_owned(),
+            local_oid: c1_hex.clone(),
+            remote_old: oid_third_remote.clone(),
+        }
+    );
+
+    let worker = GithubSyncWorker::new(storage.clone(), cache, sync_cfg);
+    let exec_res = worker
+        .execute_force_push(&validated)
+        .await
+        .expect("force execute");
+    assert_eq!(
+        exec_res.report_outcome,
+        ForceReportOutcome::Success,
+        "exec_res={exec_res:?}, sessions_len={}",
+        sessions.lock().unwrap().len()
+    );
+    let ForceConvergenceOutcome::Converged { cursor } = exec_res.convergence else {
+        panic!("expected Converged, got {:?}", exec_res.convergence);
+    };
+    assert_eq!(cursor.state, "idle");
+    assert_eq!(cursor.park_reason, None);
+    assert_eq!(cursor.last_pushed.as_deref(), Some(c1_hex.as_str()));
+    assert_eq!(cursor.generation, 5);
+
+    // AC-2: Verify exact receive-pack command frame used `old=expected_remote_tip` and `new=expected_local_oid`.
+    let captured = sessions.lock().unwrap().clone();
+    let non_empty: Vec<&Vec<u8>> = captured.iter().filter(|b| !b.is_empty()).collect();
+    assert_eq!(non_empty.len(), 1, "expected exactly 1 force send session");
+    let expected_cmd = format!("{oid_third_remote} {c1_hex} refs/heads/main\0");
+    assert!(
+        String::from_utf8_lossy(non_empty[0]).contains(&expected_cmd),
+        "force command must contain exact old/new tips: {:?}",
+        String::from_utf8_lossy(&non_empty[0][..non_empty[0].len().min(160)])
+    );
+    assert_eq!(*current_tip.lock().unwrap(), c1_hex);
+
+    // AC-4: Repeat call with identical `(binding, remote, local_oid, expected_remote_tip)`
+    // reuses the exact same Q5 `github_sync_intent` row (`intent_id`).
+    *current_tip.lock().unwrap() = oid_third_remote.clone();
+    let repeat_res = worker
+        .execute_force_push(&validated)
+        .await
+        .expect("repeat force execute");
+    assert_eq!(repeat_res.intent_id, exec_res.intent_id);
+    let count_row = conn
+        .query_one_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "SELECT COUNT(*)::bigint AS cnt FROM github_sync_intent \
+             WHERE binding_id = 'bind-ox79-ok' AND remote = 'acme/ox79-ok' \
+               AND local_oid = $1 AND remote_old = $2",
+            [c1_hex.clone().into(), oid_third_remote.clone().into()],
+        ))
+        .await
+        .unwrap()
+        .expect("count row");
+    let cnt: i64 = count_row.try_get("", "cnt").unwrap();
+    assert_eq!(cnt, 1, "Q5 idempotency key must not duplicate intent rows");
+
+    // Verify cursor remained consistent (generation 5 from first convergence; repeat was CasConflict).
+    assert!(matches!(
+        repeat_res.convergence,
+        ForceConvergenceOutcome::CasConflict { .. }
+    ));
+    let cur_final = cursor_storage
+        .get_cursor("bind-ox79-ok")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(cur_final.generation, 5);
+    assert_eq!(cur_final.last_pushed.as_deref(), Some(c1_hex.as_str()));
+
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}
+
+/// `OX-79` VER-2 (AC-3):
+/// Both GS-15 `ng` report and transport/report timeout are delegated to `OX-102`
+/// `converge_force_report_outcome`, keeping the binding `parked` and leaving
+/// `last_pushed` / `generation` completely unchanged (send layer never mutates cursor).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn force_executor_report_and_timeout_delegate() {
+    use git_internal::{
+        hash::HashKind,
+        internal::object::{
+            blob::Blob,
+            commit::Commit,
+            tree::{Tree, TreeItem, TreeItemMode},
+        },
+    };
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig},
+        github_sync::{
+            ForceConvergenceOutcome, ForceReportFailureKind, ForceReportOutcome,
+            GithubSyncCursorStorage, GithubSyncWorker, OperatorExpectedTipsRequest,
+            ReceivePackDeadlines, ValidatedForce,
+            b3_it::{MEGA_BRANCH_NAME, StorageConnector},
+            preflight_operator_expected_tips, revalidate_operator_expected_tips,
+        },
+    };
+    use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+    let _hold = IT_HOLD.lock().await;
+    let client_pub = install_client();
+
+    let b1 = Blob::from_content_with_kind(HashKind::Sha1, "ox79-fail-payload\n").unwrap();
+    let t1 = Tree::from_tree_items(vec![TreeItem {
+        mode: TreeItemMode::Blob,
+        id: b1.id,
+        name: "f.txt".to_owned(),
+    }])
+    .unwrap();
+    let c1 = Commit::from_tree_id(t1.id, vec![], "ox79 local fail commit");
+    let c1_hex = c1.id.to_string();
+    let oid_last_pushed = "3".repeat(40);
+    let oid_third_remote = "4".repeat(40);
+
+    // ── Subcase A: GS-15 `ng refs/heads/main` delegates to OX-102 -> PreservedParked(RefNg) ──
+    {
+        let current_tip = Arc::new(Mutex::new(oid_third_remote.clone()));
+        let mut ng_report = Vec::new();
+        ng_report.extend_from_slice(&pkt_line("unpack ok\n"));
+        ng_report.extend_from_slice(&pkt_line("ng refs/heads/main protected branch\n"));
+        ng_report.extend_from_slice(b"0000");
+
+        let mut scripted = std::collections::VecDeque::new();
+        scripted.push_back((ng_report, 0_u32, false));
+
+        let srv = DynamicReceivePackServer {
+            user: "git".to_owned(),
+            public: client_pub.clone(),
+            expected_exec: "git-receive-pack 'acme/ox79-ng.git'".to_owned(),
+            current_tip: Arc::clone(&current_tip),
+            received_sessions: Arc::new(Mutex::new(Vec::new())),
+            current_buf: Arc::new(Mutex::new(Vec::new())),
+            scripted_responses: Arc::new(Mutex::new(scripted)),
+        };
+        let (ssh_addr, host_pub) = start_dynamic_ssh_server(srv).await;
+
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let binding = GithubSyncBinding {
+            id: "bind-ox79-ng".to_owned(),
+            path: "/project/ox79-ng".to_owned(),
+            remote: "acme/ox79-ng".to_owned(),
+        };
+        let sync_cfg = GithubSyncConfig {
+            enabled: true,
+            ssh_host: ssh_addr.to_string(),
+            ssh_user: "git".to_owned(),
+            ssh_host_key: host_pub,
+            ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+            bindings: vec![binding],
+            ..GithubSyncConfig::default()
+        };
+        let (storage, cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+        storage
+            .git_service
+            .save_object_from_raw(bytes::Bytes::from(b1.data.clone()))
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_trees(vec![t1.clone()], c1.id, None)
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_commits(vec![c1.clone()], None)
+            .await
+            .unwrap();
+
+        let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+        let mono = storage.mono_storage();
+        let conn = mono.base.get_connection();
+        conn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO github_sync_cursor \
+                 (binding_id, path, remote, last_pushed, generation, state, park_reason) \
+             VALUES ('bind-ox79-ng', '/project/ox79-ng', 'acme/ox79-ng', $1, 8, 'parked', 'remote_diverged')",
+            [oid_last_pushed.clone().into()],
+        ))
+        .await
+        .unwrap();
+        conn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO mega_refs (id, path, ref_name, ref_commit_hash, ref_tree_hash, created_at, updated_at, is_cl) \
+             VALUES (7902, '/project/ox79-ng', $1, $2, $3, now(), now(), false)",
+            [
+                MEGA_BRANCH_NAME.into(),
+                c1_hex.clone().into(),
+                t1.id.to_string().into(),
+            ],
+        ))
+        .await
+        .unwrap();
+
+        let before = cursor_storage
+            .get_cursor("bind-ox79-ng")
+            .await
+            .unwrap()
+            .unwrap();
+        let pre = preflight_operator_expected_tips(
+            &storage,
+            "bind-ox79-ng",
+            &OperatorExpectedTipsRequest {
+                expected_remote_tip: oid_third_remote.clone(),
+                expected_local_oid: c1_hex.clone(),
+                expected_generation: Some(8),
+            },
+        )
+        .await
+        .unwrap();
+        let proof = revalidate_operator_expected_tips(&storage, pre)
+            .await
+            .unwrap();
+        let validated = ValidatedForce::from_revalidated(&proof, Some(&oid_last_pushed)).unwrap();
+
+        let worker = GithubSyncWorker::new(storage.clone(), cache, sync_cfg);
+        let res = worker.execute_force_push(&validated).await.unwrap();
+        assert_eq!(
+            res.report_outcome,
+            ForceReportOutcome::Failure {
+                kind: ForceReportFailureKind::RefNg,
+            }
+        );
+        assert_eq!(
+            res.convergence,
+            ForceConvergenceOutcome::PreservedParked {
+                failure_kind: ForceReportFailureKind::RefNg,
+            }
+        );
+        let after = cursor_storage
+            .get_cursor("bind-ox79-ng")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after, before);
+
+        drop(storage);
+        drop_worker_db(&db_name).await;
+    }
+
+    // ── Subcase B: Report timeout delegates to OX-102 -> PreservedParked(Timeout) ──
+    {
+        let current_tip = Arc::new(Mutex::new(oid_third_remote.clone()));
+        let stalled = Arc::new(tokio::sync::Notify::new());
+        let srv = Ox26MockSshServer {
+            user: "git".to_owned(),
+            expected_exec: "git-receive-pack 'acme/ox79-timeout.git'".to_owned(),
+            current_tip: Arc::clone(&current_tip),
+            accept_before_stall: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            stall_eof: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            before_ok_reply: None,
+            before_ok_proceed: None,
+            stalled_notify: stalled,
+            received_sessions: Arc::new(Mutex::new(Vec::new())),
+            current_buf: Arc::new(Mutex::new(Vec::new())),
+        };
+        let (ssh_addr, host_pub) = start_ox26_ssh_server(srv).await;
+
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let binding = GithubSyncBinding {
+            id: "bind-ox79-to".to_owned(),
+            path: "/project/ox79-to".to_owned(),
+            remote: "acme/ox79-timeout".to_owned(),
+        };
+        let sync_cfg = GithubSyncConfig {
+            enabled: true,
+            ssh_host: ssh_addr.to_string(),
+            ssh_user: "git".to_owned(),
+            ssh_host_key: host_pub,
+            ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+            bindings: vec![binding],
+            ..GithubSyncConfig::default()
+        };
+        let (storage, cache, db_name) = setup_worker_storage(temp.path(), sync_cfg.clone()).await;
+        storage
+            .git_service
+            .save_object_from_raw(bytes::Bytes::from(b1.data.clone()))
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_trees(vec![t1.clone()], c1.id, None)
+            .await
+            .unwrap();
+        storage
+            .mono_storage()
+            .save_mega_commits(vec![c1.clone()], None)
+            .await
+            .unwrap();
+
+        let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+        let mono = storage.mono_storage();
+        let conn = mono.base.get_connection();
+        conn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO github_sync_cursor \
+                 (binding_id, path, remote, last_pushed, generation, state, park_reason) \
+             VALUES ('bind-ox79-to', '/project/ox79-to', 'acme/ox79-timeout', $1, 9, 'parked', 'remote_diverged')",
+            [oid_last_pushed.clone().into()],
+        ))
+        .await
+        .unwrap();
+        conn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO mega_refs (id, path, ref_name, ref_commit_hash, ref_tree_hash, created_at, updated_at, is_cl) \
+             VALUES (7903, '/project/ox79-to', $1, $2, $3, now(), now(), false)",
+            [
+                MEGA_BRANCH_NAME.into(),
+                c1_hex.clone().into(),
+                t1.id.to_string().into(),
+            ],
+        ))
+        .await
+        .unwrap();
+
+        let before = cursor_storage
+            .get_cursor("bind-ox79-to")
+            .await
+            .unwrap()
+            .unwrap();
+        let pre = preflight_operator_expected_tips(
+            &storage,
+            "bind-ox79-to",
+            &OperatorExpectedTipsRequest {
+                expected_remote_tip: oid_third_remote.clone(),
+                expected_local_oid: c1_hex.clone(),
+                expected_generation: Some(9),
+            },
+        )
+        .await
+        .unwrap();
+        let proof = revalidate_operator_expected_tips(&storage, pre)
+            .await
+            .unwrap();
+        let validated = ValidatedForce::from_revalidated(&proof, Some(&oid_last_pushed)).unwrap();
+
+        let worker = GithubSyncWorker::new(storage.clone(), cache, sync_cfg);
+        let short_deadlines = ReceivePackDeadlines {
+            advertise: Duration::from_secs(5),
+            send: Duration::from_secs(5),
+            report: Duration::from_millis(250),
+            exit: Duration::from_millis(250),
+        };
+        let res = worker
+            .execute_force_push_with_deadlines(&validated, short_deadlines)
+            .await
+            .unwrap();
+        assert_eq!(
+            res.report_outcome,
+            ForceReportOutcome::Failure {
+                kind: ForceReportFailureKind::Timeout,
+            }
+        );
+        assert_eq!(
+            res.convergence,
+            ForceConvergenceOutcome::PreservedParked {
+                failure_kind: ForceReportFailureKind::Timeout,
+            }
+        );
+        let after = cursor_storage
+            .get_cursor("bind-ox79-to")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(after, before);
+
+        drop(storage);
+        drop_worker_db(&db_name).await;
+    }
+
+    mega2_core::github_sync::clear_held();
+}

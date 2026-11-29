@@ -235,15 +235,15 @@ pub mod github_sync {
                 ssh::{SshError, SshSession, SshStage, connect},
                 worker::{
                     DEFAULT_WORKER_POLL_INTERVAL, DEFAULT_WORKER_SHUTDOWN_TIMEOUT,
-                    ForceConvergenceInput, ForceConvergenceOutcome, GithubSyncWorker,
-                    WorkerAttemptOutcome, converge_force_report_outcome, send_reported_pack,
-                    send_reported_stream,
+                    ForceConvergenceInput, ForceConvergenceOutcome, ForceExecutionResult,
+                    GithubSyncWorker, ValidatedForce, WorkerAttemptOutcome,
+                    converge_force_report_outcome, send_reported_pack, send_reported_stream,
                 },
             },
             pack::{PackStreamError, ReportedPackStream},
         },
         context::AppContext,
-        jupiter::storage::github_sync_cursor::GithubSyncCursorStorage,
+        jupiter::storage::github_sync_cursor::{GithubSyncCursorStorage, SyncIntentKey},
         server::{CommonHttpOptions, http_server::start_http},
     };
 

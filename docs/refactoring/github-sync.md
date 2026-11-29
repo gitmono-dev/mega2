@@ -1166,7 +1166,15 @@ zero cursor writes, preserving `parked` state and original `last_pushed`.
 
 A successful `force` is a **new** compensation key
 `(binding_id, remote, local_oid, expected_remote_tip)` (Q5). It is
-not a replay of the parked attempt.
+not a replay of the parked attempt. The internal send primitive is implemented
+in `src/ceres/github_sync/worker.rs::GithubSyncWorker::execute_force_push`
+(`OX-79`): it accepts ONLY an immutable `ValidatedForce` derived from `OX-45`/
+`OX-78` (enforcing third-OID divergence), persists/reuses the Q5 compensation
+key in `github_sync_intent`, sends `old=expected_remote_tip`,
+`new=expected_local_oid` to `refs/heads/main` via
+`ReceivePack::write_bridged_pack_with_old`, classifies GS-15 report/timeout via
+`OX-106`, and delegates cursor convergence exclusively to `OX-102`
+`converge_force_report_outcome`.
 
 ### 三分支判定
 

@@ -19,6 +19,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
 
 use crate::{
+    api::router::github_sync::RevalidatedOperatorTips,
     callisto::github_sync_cursor,
     ceres::{
         api_service::cache::GitObjectCache,
@@ -27,12 +28,16 @@ use crate::{
             send_pack::{
                 self, ForceReportFailureKind, ForceReportOutcome, ReceivePack,
                 ReceivePackBridgeError, ReceivePackDeadlines, WriteStats, ZERO_OID,
+                classify_force_report_error, classify_force_report_result,
             },
             ssh,
         },
         pack::{PackStreamError, RepoHandler, ReportedPackStream, monorepo::Monorepo},
     },
-    common::{errors::MegaError, utils::MEGA_BRANCH_NAME},
+    common::{
+        errors::{GithubSyncOperatorConflictKind, GithubSyncOperatorError, MegaError},
+        utils::MEGA_BRANCH_NAME,
+    },
     config::GithubSyncConfig,
     jupiter::storage::{
         Storage,
@@ -1279,6 +1284,341 @@ pub async fn converge_force_report_outcome(
             }
             Err(err) => Err(MegaError::Other(err.to_string())),
         },
+    }
+}
+
+/// Sealed, immutable input to the internal `force` send primitive (`OX-79` AC-1).
+///
+/// Can ONLY be constructed from an `OX-45`/`OX-78` [`RevalidatedOperatorTips`]
+/// proof whose remote tip is a diverged third OID (neither equal to `local_oid`
+/// nor equal to persisted `last_pushed`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedForce {
+    binding_id: String,
+    path: String,
+    remote: String,
+    observed_generation: i64,
+    expected_remote_tip: String,
+    expected_local_oid: String,
+    idempotency_key: SyncIntentKey,
+}
+
+impl ValidatedForce {
+    /// Construct a [`ValidatedForce`] strictly from an `OX-78` revalidated proof
+    /// and the binding's persisted `last_pushed` (`OX-79` AC-1, Q7 AC-6 #4).
+    ///
+    /// Rejects with `409 precondition_mismatch` when:
+    /// - `local_oid` is all-zero;
+    /// - `remote_tip == local_oid` (use `cursor-reset`, not `force`);
+    /// - `Some(remote_tip) == persisted_last_pushed` (not a third-OID divergence).
+    pub fn from_revalidated(
+        proof: &RevalidatedOperatorTips,
+        persisted_last_pushed: Option<&str>,
+    ) -> Result<Self, GithubSyncOperatorError> {
+        if proof.local_oid().is_empty() || is_all_zero_oid(proof.local_oid()) {
+            return Err(GithubSyncOperatorError::Conflict(
+                GithubSyncOperatorConflictKind::PreconditionMismatch,
+            ));
+        }
+        if proof.tips_equal() {
+            return Err(GithubSyncOperatorError::Conflict(
+                GithubSyncOperatorConflictKind::PreconditionMismatch,
+            ));
+        }
+        if persisted_last_pushed == Some(proof.remote_tip()) {
+            return Err(GithubSyncOperatorError::Conflict(
+                GithubSyncOperatorConflictKind::PreconditionMismatch,
+            ));
+        }
+        let idempotency_key = SyncIntentKey {
+            binding_id: proof.binding_id().to_owned(),
+            remote: proof.remote().to_owned(),
+            local_oid: proof.local_oid().to_owned(),
+            remote_old: proof.remote_tip().to_owned(),
+        };
+        Ok(Self {
+            binding_id: proof.binding_id().to_owned(),
+            path: proof.path().to_owned(),
+            remote: proof.remote().to_owned(),
+            observed_generation: proof.observed_generation(),
+            expected_remote_tip: proof.remote_tip().to_owned(),
+            expected_local_oid: proof.local_oid().to_owned(),
+            idempotency_key,
+        })
+    }
+
+    pub fn binding_id(&self) -> &str {
+        &self.binding_id
+    }
+
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    pub fn remote(&self) -> &str {
+        &self.remote
+    }
+
+    pub fn observed_generation(&self) -> i64 {
+        self.observed_generation
+    }
+
+    pub fn expected_remote_tip(&self) -> &str {
+        &self.expected_remote_tip
+    }
+
+    pub fn expected_local_oid(&self) -> &str {
+        &self.expected_local_oid
+    }
+
+    /// Q5 compensation idempotency key `(binding, remote, local_oid, expected_remote_tip)`.
+    pub fn idempotency_key(&self) -> &SyncIntentKey {
+        &self.idempotency_key
+    }
+}
+
+/// Result returned by [`GithubSyncWorker::execute_force_push`] (`OX-79`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForceExecutionResult {
+    pub intent_key: SyncIntentKey,
+    pub intent_id: i64,
+    pub report_outcome: ForceReportOutcome,
+    pub convergence: ForceConvergenceOutcome,
+}
+
+impl GithubSyncWorker {
+    /// Record or reuse the Q5 compensation idempotency key
+    /// `(binding_id, remote, local_oid, expected_remote_tip)` in
+    /// `github_sync_intent` without touching `github_sync_cursor` (`OX-79` AC-4).
+    async fn record_force_compensation_intent(
+        &self,
+        key: &SyncIntentKey,
+    ) -> Result<i64, MegaError> {
+        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+        let mono = self.storage.mono_storage();
+        let conn = mono.base.get_connection();
+        conn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO github_sync_intent \
+                 (outbox_row_id, binding_id, remote, local_oid, remote_old, config_identity, status) \
+             VALUES (NULL, $1, $2, $3, $4, NULL, 'in_flight') \
+             ON CONFLICT (binding_id, remote, local_oid, remote_old) DO NOTHING",
+            [
+                key.binding_id.clone().into(),
+                key.remote.clone().into(),
+                key.local_oid.clone().into(),
+                key.remote_old.clone().into(),
+            ],
+        ))
+        .await?;
+        let row = conn
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT intent_id FROM github_sync_intent \
+                 WHERE binding_id = $1 AND remote = $2 AND local_oid = $3 AND remote_old = $4",
+                [
+                    key.binding_id.clone().into(),
+                    key.remote.clone().into(),
+                    key.local_oid.clone().into(),
+                    key.remote_old.clone().into(),
+                ],
+            ))
+            .await?
+            .ok_or_else(|| {
+                MegaError::Other("github_sync_intent row missing after Q5 upsert".to_owned())
+            })?;
+        let intent_id: i64 = row.try_get("", "intent_id")?;
+        Ok(intent_id)
+    }
+
+    /// Internal `force` send primitive using production receive-pack deadlines
+    /// (`OX-79` AC-1..AC-4). Does NOT expose any HTTP route.
+    pub async fn execute_force_push(
+        &self,
+        validated: &ValidatedForce,
+    ) -> Result<ForceExecutionResult, MegaError> {
+        self.execute_force_push_with_deadlines(
+            validated,
+            ReceivePackDeadlines::from_config(&self.config),
+        )
+        .await
+    }
+
+    /// Internal `force` send primitive with configurable deadlines for
+    /// deterministic timeout testing (`OX-79` AC-1..AC-4).
+    ///
+    /// - AC-1: Accepts ONLY immutable [`ValidatedForce`] derived from `OX-45`/`OX-78`.
+    /// - AC-2: Sends `old=expected_remote_tip`, `new=expected_local_oid` to `refs/heads/main`.
+    /// - AC-3: Delegates GS-15 report or transport timeout exclusively to `OX-102`
+    ///   [`converge_force_report_outcome`]; never mutates `github_sync_cursor` here.
+    /// - AC-4: Reuses durable Q5 idempotency key `(binding, remote, local_oid, expected_remote_tip)`.
+    pub async fn execute_force_push_with_deadlines(
+        &self,
+        validated: &ValidatedForce,
+        deadlines: ReceivePackDeadlines,
+    ) -> Result<ForceExecutionResult, MegaError> {
+        let intent_key = validated.idempotency_key().clone();
+        let intent_id = self.record_force_compensation_intent(&intent_key).await?;
+
+        let cursor_storage = GithubSyncCursorStorage::new(self.storage.mono_storage().base.clone());
+        let conv_input = ForceConvergenceInput {
+            binding_id: validated.binding_id().to_owned(),
+            expected_generation: validated.observed_generation(),
+            expected_remote_tip: validated.expected_remote_tip().to_owned(),
+            expected_local_oid: validated.expected_local_oid().to_owned(),
+        };
+
+        let mut session = match ssh::connect(&self.config).await {
+            Ok(s) => s,
+            Err(err) => {
+                let report_outcome = ForceReportOutcome::Failure {
+                    kind: classify_force_report_error(&MegaError::Other(err.to_string())),
+                };
+                let convergence =
+                    converge_force_report_outcome(&cursor_storage, &conv_input, report_outcome)
+                        .await?;
+                return Ok(ForceExecutionResult {
+                    intent_key,
+                    intent_id,
+                    report_outcome,
+                    convergence,
+                });
+            }
+        };
+
+        let mut receive = match send_pack::begin_with_deadlines(
+            &mut session,
+            validated.remote(),
+            deadlines,
+        )
+        .await
+        {
+            Ok(r) => r,
+            Err(err) => {
+                let report_outcome = ForceReportOutcome::Failure {
+                    kind: classify_force_report_error(&err),
+                };
+                let convergence =
+                    converge_force_report_outcome(&cursor_storage, &conv_input, report_outcome)
+                        .await?;
+                return Ok(ForceExecutionResult {
+                    intent_key,
+                    intent_id,
+                    report_outcome,
+                    convergence,
+                });
+            }
+        };
+
+        let live_adv = if receive.advertisement.main_tip.is_empty() {
+            ZERO_OID.to_owned()
+        } else {
+            receive.advertisement.main_tip.clone()
+        };
+        if live_adv != validated.expected_remote_tip() {
+            receive.abort().await;
+            return Ok(ForceExecutionResult {
+                intent_key,
+                intent_id,
+                report_outcome: ForceReportOutcome::Failure {
+                    kind: ForceReportFailureKind::IncompleteOrDisconnect,
+                },
+                convergence: ForceConvergenceOutcome::CasConflict {
+                    reason: format!(
+                        "live remote tip '{live_adv}' drifted from expected '{}'",
+                        validated.expected_remote_tip()
+                    ),
+                },
+            });
+        }
+
+        // Produce full pack for `expected_local_oid` (`have=[]` because diverged
+        // remote tip is a third OID not guaranteed to be a local ancestor).
+        let monorepo = self.build_monorepo(validated.path());
+        let pack_stream = match monorepo
+            .incremental_pack_reported(vec![validated.expected_local_oid().to_owned()], vec![])
+            .await
+        {
+            Ok(stream) => stream,
+            Err(err) => {
+                receive.abort().await;
+                let report_outcome = ForceReportOutcome::Failure {
+                    kind: ForceReportFailureKind::IncompleteOrDisconnect,
+                };
+                let convergence =
+                    converge_force_report_outcome(&cursor_storage, &conv_input, report_outcome)
+                        .await?;
+                tracing::warn!(
+                    binding_id = validated.binding_id(),
+                    error = %err,
+                    "github_sync force pack generation failed"
+                );
+                return Ok(ForceExecutionResult {
+                    intent_key,
+                    intent_id,
+                    report_outcome,
+                    convergence,
+                });
+            }
+        };
+
+        let (fwd_tx, fwd_rx) = tokio::sync::mpsc::channel::<Result<Bytes, PackStreamError>>(1);
+        let pack_guard = tokio::spawn(async move {
+            let mut pack_stream = pack_stream;
+            while let Some(item) = pack_stream.next().await {
+                match item {
+                    Ok(chunk) => {
+                        if fwd_tx.send(Ok(chunk)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(err) => {
+                        let _ = fwd_tx.send(Err(err)).await;
+                        break;
+                    }
+                }
+            }
+            pack_stream.cancel_and_join().await;
+        });
+
+        let bridge = PackBridge::spawn(ReceiverStream::new(fwd_rx));
+        let report_outcome = match receive
+            .write_bridged_pack_with_old(
+                validated.expected_remote_tip(),
+                validated.expected_local_oid(),
+                bridge,
+            )
+            .await
+        {
+            Ok(stats) => {
+                let _ = tokio::time::timeout(DEFAULT_WORKER_SHUTDOWN_TIMEOUT, pack_guard).await;
+                let report_res = receive.read_report(!stats.missing_sideband).await;
+                classify_force_report_result(&report_res)
+            }
+            Err(ReceivePackBridgeError::Transport(err)) => {
+                let _ = tokio::time::timeout(DEFAULT_WORKER_SHUTDOWN_TIMEOUT, pack_guard).await;
+                ForceReportOutcome::Failure {
+                    kind: classify_force_report_error(&err),
+                }
+            }
+            Err(_) => {
+                let _ = tokio::time::timeout(DEFAULT_WORKER_SHUTDOWN_TIMEOUT, pack_guard).await;
+                ForceReportOutcome::Failure {
+                    kind: ForceReportFailureKind::IncompleteOrDisconnect,
+                }
+            }
+        };
+
+        // AC-3: delegate cursor convergence exclusively to `OX-102`.
+        let convergence =
+            converge_force_report_outcome(&cursor_storage, &conv_input, report_outcome).await?;
+        Ok(ForceExecutionResult {
+            intent_key,
+            intent_id,
+            report_outcome,
+            convergence,
+        })
     }
 }
 

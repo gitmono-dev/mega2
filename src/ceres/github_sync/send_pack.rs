@@ -378,6 +378,34 @@ impl ReceivePack {
         bridge: PackBridge,
         cancel: &CancellationToken,
     ) -> Result<WriteStats, ReceivePackBridgeError> {
+        let advertised_old = self.advertisement.main_tip.clone();
+        self.write_bridged_pack_with_old_cancellable(&advertised_old, new_oid, bridge, cancel)
+            .await
+    }
+
+    /// Stream pack bytes with an explicit operator-confirmed `expected_old_oid`
+    /// (`OX-79` AC-2: sends `old=expected_remote_tip`, `new=expected_local_oid`
+    /// to `refs/heads/main`). Fails closed without sending any command if the
+    /// session's advertised tip does not equal `expected_old_oid`.
+    pub async fn write_bridged_pack_with_old(
+        &mut self,
+        expected_old_oid: &str,
+        new_oid: &str,
+        bridge: PackBridge,
+    ) -> Result<WriteStats, ReceivePackBridgeError> {
+        let never = CancellationToken::new();
+        self.write_bridged_pack_with_old_cancellable(expected_old_oid, new_oid, bridge, &never)
+            .await
+    }
+
+    /// Cancellation-aware variant of [`Self::write_bridged_pack_with_old`] (`OX-79`).
+    pub async fn write_bridged_pack_with_old_cancellable(
+        &mut self,
+        expected_old_oid: &str,
+        new_oid: &str,
+        bridge: PackBridge,
+        cancel: &CancellationToken,
+    ) -> Result<WriteStats, ReceivePackBridgeError> {
         self.ensure_live()?;
         if cancel.is_cancelled() {
             self.abort().await;
@@ -387,7 +415,24 @@ impl ReceivePack {
                 .await;
             return Err(ReceivePackBridgeError::Cancelled);
         }
-        let plan = build_command_frame(&self.advertisement.main_tip, new_oid, &self.advertisement)?;
+        let advertised_old = if self.advertisement.main_tip.is_empty() {
+            ZERO_OID.to_owned()
+        } else {
+            self.advertisement.main_tip.clone()
+        };
+        if advertised_old != expected_old_oid {
+            self.abort().await;
+            let _ = bridge
+                .control
+                .cancel_and_join(BRIDGE_CLEANUP_JOIN_TIMEOUT)
+                .await;
+            return Err(ReceivePackBridgeError::Transport(MegaError::Other(
+                format!(
+                    "github_sync receive-pack advertised tip '{advertised_old}' != expected old '{expected_old_oid}'"
+                ),
+            )));
+        }
+        let plan = build_command_frame(expected_old_oid, new_oid, &self.advertisement)?;
         let command_bytes = plan.bytes.len();
         let missing_sideband = plan.missing_sideband;
         let command = plan.bytes;
