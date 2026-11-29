@@ -7602,3 +7602,380 @@ async fn sync_policy_abort_event_drop_preserves_state() {
     drop_worker_db(&db_name).await;
     mega2_core::github_sync::clear_held();
 }
+
+/// `OX-62` VER-1 (AC-1..AC-4):
+/// - Active `in_flight` operator `abort` commits CAS, passes `OX-113`
+///   eligibility, and emits exactly one `aborted` event.
+/// - Ineligible no-op states (`parked`, `idle`, `disabled`) return HTTP 200
+///   without invoking `OX-89` admission at all (zero deliveries and zero drop
+///   count increments).
+/// - Retrying emission for the same committed abort transition reuses `OX-60`'s
+///   deterministic `event_id`.
+/// - `OX-89` `DroppedDisabled`, `DroppedFilter`, and `DroppedCapacity` drops do
+///   not alter the HTTP 200 response or committed parked cursor.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn operator_abort_event_commit_noop_and_drop() {
+    use mega2_core::{
+        config::{GithubSyncBinding, GithubSyncConfig, GithubSyncOperatorToken},
+        github_sync::{
+            AdmissionDisposition, CommittedAbortTransition, GithubSyncCursorStorage,
+            GithubSyncStateTransition, PrepareIntentRequest, StorageEventEmitter, SyncIntentKey,
+            TracingOperatorAuditSink, emit_committed_operator_abort_event, execute_operator_abort,
+            github_sync_event_id,
+        },
+    };
+
+    let _hold = IT_HOLD.lock().await;
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let bindings = vec![
+        GithubSyncBinding {
+            id: "bind-ox62-ok".to_owned(),
+            path: "/org/ox62-ok".to_owned(),
+            remote: "acme/ox62".to_owned(),
+        },
+        GithubSyncBinding {
+            id: "bind-ox62-idle".to_owned(),
+            path: "/org/ox62-idle".to_owned(),
+            remote: "acme/ox62".to_owned(),
+        },
+        GithubSyncBinding {
+            id: "bind-ox62-disabled-drop".to_owned(),
+            path: "/org/ox62-dis".to_owned(),
+            remote: "acme/ox62".to_owned(),
+        },
+        GithubSyncBinding {
+            id: "bind-ox62-filter-drop".to_owned(),
+            path: "/org/ox62-flt".to_owned(),
+            remote: "acme/ox62".to_owned(),
+        },
+        GithubSyncBinding {
+            id: "bind-ox62-cap-drop".to_owned(),
+            path: "/org/ox62-cap".to_owned(),
+            remote: "acme/ox62".to_owned(),
+        },
+    ];
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: "127.0.0.1:22".to_owned(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: "ssh-ed25519 AAAA".to_owned(),
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings,
+        operator_tokens: vec![GithubSyncOperatorToken {
+            name: "ops-ox62".to_owned(),
+            token: "ox62-operator-secret".to_owned(),
+            bindings: vec!["*".to_owned()],
+            actions: vec!["abort".to_owned(), "status".to_owned()],
+        }],
+        ..GithubSyncConfig::default()
+    };
+    let (mut storage, _cache, db_name) = setup_worker_storage(temp.path(), sync_cfg).await;
+    let cursor_storage = GithubSyncCursorStorage::new(storage.mono_storage().base.clone());
+
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::AUTHORIZATION,
+        axum::http::HeaderValue::from_static("Bearer ox62-operator-secret"),
+    );
+
+    let zero_oid = "0".repeat(40);
+    let new_oid = "a".repeat(40);
+
+    // Seed active in-flight intent on bind-ox62-ok.
+    cursor_storage
+        .prepare_in_flight_intent(&PrepareIntentRequest {
+            key: SyncIntentKey {
+                binding_id: "bind-ox62-ok".to_owned(),
+                remote: "acme/ox62".to_owned(),
+                local_oid: new_oid.clone(),
+                remote_old: zero_oid.clone(),
+            },
+            path: "/org/ox62-ok".to_owned(),
+            config_identity: Some("cfg-ox62".to_owned()),
+            outbox_row_id: Some(6201),
+        })
+        .await
+        .expect("prepare in_flight ok");
+
+    // AC-1: Active in_flight abort commits CAS and emits exactly one `aborted` event.
+    let delivered = Arc::new(Mutex::new(Vec::new()));
+    let emitter = build_sync_event_emitter_for_it(
+        &storage.config(),
+        "inst-ox62",
+        4,
+        &["/org/ox62-ok"],
+        Arc::new(SyncEventCaptureTransport {
+            delivered: Arc::clone(&delivered),
+        }),
+    );
+    storage.set_storage_event_emitter(emitter.clone());
+
+    let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let cancelled_flag = Arc::clone(&cancelled);
+    let (status, dto) = execute_operator_abort(
+        &storage,
+        &headers,
+        "bind-ox62-ok",
+        move |_| {
+            cancelled_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        },
+        &TracingOperatorAuditSink,
+    )
+    .await
+    .expect("stateful abort 200");
+    assert_eq!(status, axum::http::StatusCode::OK);
+    assert_eq!(dto.outcome, "aborted");
+    assert!(cancelled.load(std::sync::atomic::Ordering::SeqCst));
+
+    let parked_cursor = cursor_storage
+        .get_cursor("bind-ox62-ok")
+        .await
+        .unwrap()
+        .expect("parked cursor");
+    assert_eq!(parked_cursor.state, "parked");
+    assert_eq!(parked_cursor.park_reason.as_deref(), Some("operator_abort"));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while delivered.lock().unwrap().len() < 1 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let first_event = {
+        let guard = delivered.lock().unwrap();
+        assert_eq!(guard.len(), 1);
+        serde_json::from_slice::<serde_json::Value>(&guard[0].1).expect("valid JSON")
+    };
+    let expected_event_id = github_sync_event_id(
+        "inst-ox62",
+        "bind-ox62-ok",
+        parked_cursor.generation,
+        GithubSyncStateTransition::Aborted,
+    )
+    .to_string();
+    assert_eq!(first_event["event_id"], expected_event_id);
+    assert_eq!(first_event["event_type"], "github_sync.state_changed");
+    assert_eq!(first_event["data"]["transition"], "aborted");
+    assert_eq!(first_event["data"]["binding_id"], "bind-ox62-ok");
+    assert_eq!(first_event["data"]["path"], "/org/ox62-ok");
+    assert_eq!(first_event["data"]["reason"], "operator_abort");
+    assert_eq!(first_event["data"]["new_oid"], new_oid);
+
+    // AC-3: Retrying emission for the same committed abort transition reuses OX-60 event_id.
+    let retry_disp = emit_committed_operator_abort_event(
+        &emitter,
+        &parked_cursor,
+        CommittedAbortTransition {
+            generation: parked_cursor.generation,
+        },
+    );
+    assert_eq!(
+        retry_disp,
+        Some(AdmissionDisposition::Accepted {
+            accepted_targets: 1,
+            dropped_targets: 0,
+        })
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while delivered.lock().unwrap().len() < 2 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let retry_event = {
+        let guard = delivered.lock().unwrap();
+        serde_json::from_slice::<serde_json::Value>(&guard[1].1).expect("valid JSON")
+    };
+    assert_eq!(retry_event["event_id"], expected_event_id);
+    emitter.shutdown().await;
+
+    // AC-2: Idempotent `parked` and `idle` no-op aborts MUST NOT call OX-89 admission
+    // at all (verified by zero drop_counts increment even on a disabled emitter!).
+    let probe_disabled = StorageEventEmitter::from_config_disabled(&storage.config());
+    storage.set_storage_event_emitter(probe_disabled.clone());
+
+    let (status_noop_parked, dto_noop_parked) = execute_operator_abort(
+        &storage,
+        &headers,
+        "bind-ox62-ok",
+        |_| panic!("idempotent parked abort must not cancel worker"),
+        &TracingOperatorAuditSink,
+    )
+    .await
+    .expect("idempotent parked 200");
+    assert_eq!(status_noop_parked, axum::http::StatusCode::OK);
+    assert_eq!(dto_noop_parked.outcome, "noop_parked");
+    assert_eq!(
+        probe_disabled.drop_counts().disabled,
+        0,
+        "ineligible parked no-op must never call OX-89 admission"
+    );
+
+    let (status_noop_idle, dto_noop_idle) = execute_operator_abort(
+        &storage,
+        &headers,
+        "bind-ox62-idle",
+        |_| panic!("idempotent idle abort must not cancel worker"),
+        &TracingOperatorAuditSink,
+    )
+    .await
+    .expect("idempotent idle 200");
+    assert_eq!(status_noop_idle, axum::http::StatusCode::OK);
+    assert_eq!(dto_noop_idle.outcome, "noop_idle");
+    assert_eq!(
+        probe_disabled.drop_counts().disabled,
+        0,
+        "ineligible idle no-op must never call OX-89 admission"
+    );
+
+    // AC-4: OX-89 drops (disabled, filter, capacity) do not alter HTTP 200 or parked cursor.
+    for (bid, path) in [
+        ("bind-ox62-disabled-drop", "/org/ox62-dis"),
+        ("bind-ox62-filter-drop", "/org/ox62-flt"),
+        ("bind-ox62-cap-drop", "/org/ox62-cap"),
+    ] {
+        cursor_storage
+            .prepare_in_flight_intent(&PrepareIntentRequest {
+                key: SyncIntentKey {
+                    binding_id: bid.to_owned(),
+                    remote: "acme/ox62".to_owned(),
+                    local_oid: new_oid.clone(),
+                    remote_old: zero_oid.clone(),
+                },
+                path: path.to_owned(),
+                config_identity: Some("cfg-ox62".to_owned()),
+                outbox_row_id: Some(6202),
+            })
+            .await
+            .expect("prepare drop binding");
+    }
+
+    // Drop case 1: DroppedDisabled.
+    let dis_emitter = StorageEventEmitter::from_config_disabled(&storage.config());
+    storage.set_storage_event_emitter(dis_emitter.clone());
+    let (s_dis, d_dis) = execute_operator_abort(
+        &storage,
+        &headers,
+        "bind-ox62-disabled-drop",
+        |_| {},
+        &TracingOperatorAuditSink,
+    )
+    .await
+    .expect("abort under disabled drop");
+    assert_eq!(s_dis, axum::http::StatusCode::OK);
+    assert_eq!(d_dis.outcome, "aborted");
+    assert_eq!(dis_emitter.drop_counts().disabled, 1);
+    assert_eq!(
+        cursor_storage
+            .get_cursor("bind-ox62-disabled-drop")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "parked"
+    );
+
+    // Drop case 2: DroppedFilter.
+    let flt_emitter = build_sync_event_emitter_for_it(
+        &storage.config(),
+        "inst-ox62",
+        4,
+        &["/unrelated/path"],
+        Arc::new(SyncEventCaptureTransport {
+            delivered: Arc::new(Mutex::new(Vec::new())),
+        }),
+    );
+    storage.set_storage_event_emitter(flt_emitter.clone());
+    let (s_flt, d_flt) = execute_operator_abort(
+        &storage,
+        &headers,
+        "bind-ox62-filter-drop",
+        |_| {},
+        &TracingOperatorAuditSink,
+    )
+    .await
+    .expect("abort under filter drop");
+    assert_eq!(s_flt, axum::http::StatusCode::OK);
+    assert_eq!(d_flt.outcome, "aborted");
+    assert_eq!(flt_emitter.drop_counts().filter, 1);
+    assert_eq!(
+        cursor_storage
+            .get_cursor("bind-ox62-filter-drop")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "parked"
+    );
+    flt_emitter.shutdown().await;
+
+    // Drop case 3: DroppedCapacity.
+    let posted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let (release_tx, _) = tokio::sync::watch::channel(false);
+    let cap_emitter = build_sync_event_emitter_for_it(
+        &storage.config(),
+        "inst-ox62",
+        1,
+        &["/org"],
+        Arc::new(SyncEventBlockingTransport {
+            posted: Arc::clone(&posted),
+            release: release_tx.clone(),
+        }),
+    );
+    let _ = emit_committed_operator_abort_event(
+        &cap_emitter,
+        &parked_cursor,
+        CommittedAbortTransition {
+            generation: parked_cursor.generation,
+        },
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while posted.load(std::sync::atomic::Ordering::SeqCst) < 1 {
+        assert!(tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    storage.set_storage_event_emitter(cap_emitter.clone());
+    let (s_cap, d_cap) = execute_operator_abort(
+        &storage,
+        &headers,
+        "bind-ox62-cap-drop",
+        |_| {},
+        &TracingOperatorAuditSink,
+    )
+    .await
+    .expect("abort under capacity drop");
+    assert_eq!(s_cap, axum::http::StatusCode::OK);
+    assert_eq!(d_cap.outcome, "aborted");
+    assert_eq!(cap_emitter.drop_counts().capacity, 1);
+    assert_eq!(
+        cursor_storage
+            .get_cursor("bind-ox62-cap-drop")
+            .await
+            .unwrap()
+            .unwrap()
+            .state,
+        "parked"
+    );
+
+    let _ = release_tx.send(true);
+    cap_emitter.shutdown().await;
+    drop(storage);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}

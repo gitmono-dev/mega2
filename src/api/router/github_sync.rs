@@ -30,10 +30,21 @@ use crate::{
         GithubSyncOperatorConflictKind, GithubSyncOperatorError, GithubSyncOperatorErrorDto,
     },
     config::{GithubSyncConfig, GithubSyncOperatorAction, GithubSyncOperatorToken},
-    jupiter::storage::{
-        Storage,
-        github_sync_cursor::{
-            CursorStorageError, GithubSyncCursorStorage, PersistedRemoteTipObservation,
+    jupiter::{
+        service::{
+            storage_event::EventType,
+            storage_event_emitter::{
+                AdmissionDisposition, StorageEventEmitter, SyncTransitionSnapshot,
+                build_github_sync_aborted_payload, log_github_sync_event_diagnostic,
+                project_github_sync_event_diagnostic, project_safe_sync_event_fields,
+            },
+        },
+        storage::{
+            Storage,
+            github_sync_cursor::{
+                CursorStorageError, GithubSyncCursorStorage, PersistedRemoteTipObservation,
+                is_all_zero_oid,
+            },
         },
     },
 };
@@ -806,10 +817,61 @@ pub fn classify_operator_abort_event_eligibility(
     }
 }
 
+/// Best-effort post-commit `aborted` event admission for an operator `abort`
+/// transition certified by `OX-113` [`CommittedAbortTransition`] (`OX-62` AC-1..AC-4).
+///
+/// Reuses `OX-138` (`project_safe_sync_event_fields`), `OX-88`
+/// (`build_github_sync_aborted_payload`), `OX-60` (`github_sync_event_id`),
+/// `OX-140` diagnostic projection, and `OX-89` bounded admission. Any drop
+/// disposition is observational only and never alters the HTTP response or cursor.
+pub fn emit_committed_operator_abort_event(
+    emitter: &StorageEventEmitter,
+    cursor: &github_sync_cursor::Model,
+    committed: CommittedAbortTransition,
+) -> Option<AdmissionDisposition> {
+    let installation_id = emitter.installation_id().unwrap_or("");
+    let occurred_at = cursor.updated_at.timestamp().max(0) as u64;
+    let old_oid = cursor
+        .in_flight_remote_old
+        .as_deref()
+        .filter(|oid| !oid.is_empty() && !is_all_zero_oid(oid))
+        .or(cursor.last_pushed.as_deref());
+    let new_oid = cursor
+        .in_flight_new_oid
+        .as_deref()
+        .filter(|oid| !oid.is_empty() && !is_all_zero_oid(oid));
+    let snapshot = SyncTransitionSnapshot {
+        binding_id: &cursor.binding_id,
+        path: Some(&cursor.path),
+        outbox_row_id: cursor.in_flight_outbox_row_id,
+        reason: Some("operator_abort"),
+        old_oid,
+        new_oid,
+        observed_remote_oid: None,
+    };
+    let fields = match project_safe_sync_event_fields(&snapshot) {
+        Ok(fields) => fields,
+        Err(_) => {
+            emitter.record_invalid_event(EventType::GithubSyncStateChanged);
+            return None;
+        }
+    };
+    let payload = build_github_sync_aborted_payload(
+        installation_id,
+        committed.generation,
+        occurred_at,
+        &fields,
+    );
+    let diag = project_github_sync_event_diagnostic(&payload);
+    log_github_sync_event_diagnostic(emitter.installation_id(), &diag);
+    Some(emitter.try_emit_github_sync(payload))
+}
+
 /// Orchestrate operator `abort` across `OX-37` auth, `OX-110`/`OX-135`
 /// inactive no-op 200, `OX-46` fail-closed named audit, `OX-136` generation CAS
-/// park (preserving `in_flight_*`), and `OX-26` active worker cancellation
-/// (`OX-16` AC-1..AC-8).
+/// park (preserving `in_flight_*`), `OX-26` active worker cancellation, and
+/// `OX-113`/`OX-62` best-effort post-commit `aborted` event emission
+/// (`OX-16` AC-1..AC-8, `OX-62` AC-1..AC-4).
 pub async fn execute_operator_abort<F>(
     storage: &Storage,
     headers: &HeaderMap,
@@ -845,6 +907,13 @@ where
 
     match classify_operator_abort(config.github_sync.enabled, cursor.as_ref()) {
         OperatorAbortDecision::Noop(noop_state) => {
+            let commit_result = match noop_state {
+                AbortNoopState::Idle => AbortCommitResult::IdempotentIdle,
+                AbortNoopState::Parked => AbortCommitResult::IdempotentParked,
+                AbortNoopState::Disabled => AbortCommitResult::IdempotentDisabled,
+            };
+            // OX-62 AC-2: OX-113 returns None for idempotent no-op states -> never call OX-89 admission.
+            debug_assert!(classify_operator_abort_event_eligibility(&commit_result).is_none());
             Ok(project_abort_noop_response(binding_id, noop_state))
         }
         OperatorAbortDecision::AbortActiveInFlight { generation } => {
@@ -859,19 +928,45 @@ where
                     .operator_abort_in_flight_cas(binding_id, generation)
                     .await
                 {
-                    Ok(_) => {
+                    Ok(parked_cursor) => {
                         cancel_worker(binding_id);
+                        let commit_result = AbortCommitResult::Committed {
+                            generation: parked_cursor.generation,
+                        };
+                        if let Some(committed) =
+                            classify_operator_abort_event_eligibility(&commit_result)
+                        {
+                            let _disposition = emit_committed_operator_abort_event(
+                                &storage.storage_event_emitter,
+                                &parked_cursor,
+                                committed,
+                            );
+                        }
                         Ok((
                             axum::http::StatusCode::OK,
                             GithubSyncAbortResponseDto::aborted(binding_id),
                         ))
                     }
                     Err(CursorStorageError::PreconditionMismatch { .. }) => {
+                        debug_assert!(
+                            classify_operator_abort_event_eligibility(
+                                &AbortCommitResult::StaleGenerationCasFailed
+                            )
+                            .is_none()
+                        );
                         Err(GithubSyncOperatorError::Conflict(
                             GithubSyncOperatorConflictKind::CursorCasConflict,
                         ))
                     }
-                    Err(_) => Err(GithubSyncOperatorError::Internal),
+                    Err(_) => {
+                        debug_assert!(
+                            classify_operator_abort_event_eligibility(
+                                &AbortCommitResult::RolledBack
+                            )
+                            .is_none()
+                        );
+                        Err(GithubSyncOperatorError::Internal)
+                    }
                 }
             })
             .await

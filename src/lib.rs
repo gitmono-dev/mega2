@@ -215,9 +215,11 @@ pub use common::errors::MegaError;
 pub mod github_sync {
     pub use crate::{
         api::router::github_sync::{
-            OperatorExpectedTipsRequest, RevalidatedOperatorTips, ValidatedExpectedTipsPreflight,
-            preflight_operator_expected_tips, revalidate_operator_expected_tips,
-            verify_preflight_generation_unchanged,
+            AbortCommitResult, CommittedAbortTransition, OperatorExpectedTipsRequest,
+            RevalidatedOperatorTips, TracingOperatorAuditSink, ValidatedExpectedTipsPreflight,
+            classify_operator_abort_event_eligibility, emit_committed_operator_abort_event,
+            execute_operator_abort, preflight_operator_expected_tips,
+            revalidate_operator_expected_tips, verify_preflight_generation_unchanged,
         },
         ceres::{
             github_sync::{
@@ -254,7 +256,9 @@ pub mod github_sync {
                     EventTarget, EventTransport, TransportError, TransportSuccess,
                 },
             },
-            storage::github_sync_cursor::{GithubSyncCursorStorage, SyncIntentKey},
+            storage::github_sync_cursor::{
+                GithubSyncCursorStorage, PrepareIntentRequest, SyncIntentKey,
+            },
         },
         server::{CommonHttpOptions, http_server::start_http},
     };
