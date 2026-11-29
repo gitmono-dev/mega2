@@ -5,11 +5,113 @@
 
 use axum::http::{HeaderMap, header::AUTHORIZATION};
 use base64::Engine;
+use serde::{Deserialize, Serialize};
+use utoipa::ToSchema;
 
 use crate::{
+    callisto::github_sync_cursor,
     common::errors::{GithubSyncOperatorError, GithubSyncOperatorErrorDto},
     config::{GithubSyncConfig, GithubSyncOperatorAction, GithubSyncOperatorToken},
 };
+
+/// Frozen Q7 state machine values for outbound GitHub sync bindings (`OX-101` AC-1).
+///
+/// `running` and `queued` are intentionally NOT states; they collapse into `in_flight`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GithubSyncBindingState {
+    Idle,
+    InFlight,
+    Parked,
+    Disabled,
+}
+
+impl GithubSyncBindingState {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::InFlight => "in_flight",
+            Self::Parked => "parked",
+            Self::Disabled => "disabled",
+        }
+    }
+}
+
+/// Allowlisted core status DTO containing strictly `binding_id`, frozen Q7
+/// `state`, and safe optional `reason` (`OX-101` AC-1..AC-3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct GithubSyncStatusCoreDto {
+    pub binding_id: String,
+    pub state: GithubSyncBindingState,
+    pub reason: Option<String>,
+}
+
+impl GithubSyncStatusCoreDto {
+    /// Explicit allowlisted field constructor (`OX-101` AC-3).
+    pub fn new(binding_id: String, state: GithubSyncBindingState, reason: Option<String>) -> Self {
+        Self {
+            binding_id,
+            state,
+            reason,
+        }
+    }
+}
+
+/// Map a stored `park_reason` into a safe, closed reason label so raw SSH
+/// diagnostics or secret material can never leak through status DTOs.
+pub fn sanitize_status_reason(raw: Option<&str>) -> Option<String> {
+    let text = raw?.trim();
+    if text.is_empty() {
+        return None;
+    }
+    let lowered = text.to_ascii_lowercase();
+    let label = if lowered.contains("operator_abort") {
+        "operator_abort"
+    } else if lowered.contains("diverged") || lowered.contains("divergence") {
+        "remote_diverged"
+    } else if lowered.contains("identity mismatch") {
+        "binding_identity_mismatch"
+    } else if lowered.contains("rejected main delete") || lowered.contains("report_ng") {
+        "remote_delete_rejected"
+    } else if lowered.contains("non-empty remote") {
+        "remote_non_empty"
+    } else {
+        "parked"
+    };
+    Some(label.to_owned())
+}
+
+/// Project a binding's persisted cursor + enabled flag into the closed four-state
+/// core status DTO (`OX-101`).
+pub fn project_binding_status_core(
+    binding_id: &str,
+    sync_enabled: bool,
+    cursor: Option<&github_sync_cursor::Model>,
+) -> GithubSyncStatusCoreDto {
+    if !sync_enabled {
+        return GithubSyncStatusCoreDto::new(
+            binding_id.to_owned(),
+            GithubSyncBindingState::Disabled,
+            Some("sync_disabled".to_owned()),
+        );
+    }
+    match cursor {
+        Some(cur) if cur.state == "parked" => GithubSyncStatusCoreDto::new(
+            binding_id.to_owned(),
+            GithubSyncBindingState::Parked,
+            sanitize_status_reason(cur.park_reason.as_deref())
+                .or_else(|| Some("parked".to_owned())),
+        ),
+        Some(cur) if cur.in_flight_new_oid.is_some() => GithubSyncStatusCoreDto::new(
+            binding_id.to_owned(),
+            GithubSyncBindingState::InFlight,
+            None,
+        ),
+        _ => {
+            GithubSyncStatusCoreDto::new(binding_id.to_owned(), GithubSyncBindingState::Idle, None)
+        }
+    }
+}
 
 /// Structured operator authentication/authorization classification (`OX-37`).
 ///
@@ -466,5 +568,105 @@ mod tests {
         assert_eq!(keys, vec!["code", "message"]);
         assert_eq!(props["code"]["type"], "string");
         assert_eq!(props["message"]["type"], "string");
+    }
+
+    fn dummy_cursor(
+        binding_id: &str,
+        state: &str,
+        park_reason: Option<&str>,
+        in_flight_new_oid: Option<&str>,
+    ) -> crate::callisto::github_sync_cursor::Model {
+        crate::callisto::github_sync_cursor::Model {
+            binding_id: binding_id.to_owned(),
+            path: "/project/core".to_owned(),
+            remote: "acme/core".to_owned(),
+            last_pushed: Some("a".repeat(40)),
+            generation: 2,
+            state: state.to_owned(),
+            park_reason: park_reason.map(str::to_owned),
+            config_identity: Some("cfg-digest-1".to_owned()),
+            in_flight_new_oid: in_flight_new_oid.map(str::to_owned),
+            in_flight_remote_old: in_flight_new_oid.map(|_| "0".repeat(40)),
+            in_flight_outbox_row_id: in_flight_new_oid.map(|_| 42),
+            updated_at: chrono::Utc::now().fixed_offset(),
+        }
+    }
+
+    /// `OX-101` VER-1: core status DTO serializes all four frozen Q7 states
+    /// (`idle`, `in_flight`, `parked`, `disabled`) with binding ID and reason.
+    #[test]
+    fn status_core_projection_four_states() {
+        use super::{GithubSyncBindingState, project_binding_status_core};
+
+        let idle = project_binding_status_core(
+            "core",
+            true,
+            Some(&dummy_cursor("core", "idle", None, None)),
+        );
+        assert_eq!(idle.binding_id, "core");
+        assert_eq!(idle.state, GithubSyncBindingState::Idle);
+        assert_eq!(idle.reason, None);
+        assert_eq!(serde_json::to_value(&idle).unwrap()["state"], "idle");
+
+        let in_flight_cur = dummy_cursor("core", "idle", None, Some(&"b".repeat(40)));
+        let in_flight = project_binding_status_core("core", true, Some(&in_flight_cur));
+        assert_eq!(in_flight.state, GithubSyncBindingState::InFlight);
+        assert_eq!(
+            serde_json::to_value(&in_flight).unwrap()["state"],
+            "in_flight"
+        );
+
+        let parked_cur = dummy_cursor(
+            "core",
+            "parked",
+            Some("pre-send remote tip divergence: secret-stderr-not-leaked"),
+            None,
+        );
+        let parked = project_binding_status_core("core", true, Some(&parked_cur));
+        assert_eq!(parked.state, GithubSyncBindingState::Parked);
+        assert_eq!(parked.reason.as_deref(), Some("remote_diverged"));
+        let parked_json = serde_json::to_value(&parked).unwrap();
+        assert_eq!(parked_json["state"], "parked");
+        assert_eq!(parked_json["reason"], "remote_diverged");
+
+        let disabled = project_binding_status_core("core", false, Some(&in_flight_cur));
+        assert_eq!(disabled.state, GithubSyncBindingState::Disabled);
+        assert_eq!(disabled.reason.as_deref(), Some("sync_disabled"));
+        assert_eq!(
+            serde_json::to_value(&disabled).unwrap()["state"],
+            "disabled"
+        );
+    }
+
+    /// `OX-101` VER-2: core status DTO exposes strictly the allowlisted fields
+    /// (`binding_id`, `state`, `reason`) in both JSON serialization and OpenAPI.
+    #[test]
+    fn status_core_projection_allowlist() {
+        use utoipa::OpenApi;
+
+        use super::project_binding_status_core;
+
+        let raw_cursor = dummy_cursor(
+            "core",
+            "parked",
+            Some("operator_abort raw-token=secret-should-never-appear"),
+            Some(&"c".repeat(40)),
+        );
+        let dto = project_binding_status_core("core", true, Some(&raw_cursor));
+        let val = serde_json::to_value(&dto).expect("serialize core status dto");
+        let obj = val.as_object().expect("json object");
+        let mut keys: Vec<&str> = obj.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec!["binding_id", "reason", "state"]);
+        assert_eq!(obj["reason"], "operator_abort");
+        assert!(!val.to_string().contains("secret-should-never-appear"));
+
+        let doc = serde_json::to_value(crate::api::api_doc::ApiDoc::openapi()).unwrap();
+        let props = doc["components"]["schemas"]["GithubSyncStatusCoreDto"]["properties"]
+            .as_object()
+            .expect("GithubSyncStatusCoreDto properties");
+        let mut schema_keys: Vec<&str> = props.keys().map(String::as_str).collect();
+        schema_keys.sort_unstable();
+        assert_eq!(schema_keys, vec!["binding_id", "reason", "state"]);
     }
 }

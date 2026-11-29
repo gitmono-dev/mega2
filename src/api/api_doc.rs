@@ -33,5 +33,9 @@ pub const ARTIFACTS_TAG: &str = "Repo Artifacts";
 pub const GITHUB_SYNC_TAG: &str = "GitHub Sync Operator";
 
 #[derive(OpenApi)]
-#[openapi(components(schemas(crate::common::errors::GithubSyncOperatorErrorDto)))]
+#[openapi(components(schemas(
+    crate::common::errors::GithubSyncOperatorErrorDto,
+    crate::api::router::github_sync::GithubSyncBindingState,
+    crate::api::router::github_sync::GithubSyncStatusCoreDto
+)))]
 pub struct ApiDoc;

@@ -1059,7 +1059,9 @@ Frozen states (DEP-01 must not invent others):
 | `disabled` | binding exists in config but sync is off |
 
 `running` / `queued` are **not** states; they collapse into
-`in_flight`. Operator abort of `idle` is a no-op 200.
+`in_flight` (`OX-101`, `src/api/router/github_sync.rs`: `GithubSyncBindingState`
+and allowlisted `GithubSyncStatusCoreDto { binding_id, state, reason }`
+registered in `ApiDoc` OpenAPI components). Operator abort of `idle` is a no-op 200.
 
 It is **not** a GitHub update. It cancels the local pack (GS-18
 token+drop), leaves `last_pushed` unchanged, and does not invent a
