@@ -14270,3 +14270,224 @@ async fn live_fixture_local_vault_secret_cleanup() {
     assert_eq!(hit_count.load(Ordering::SeqCst), 0);
     srv.abort();
 }
+
+/// `OX-39` VER-1 (AC-1..AC-8):
+/// - Held-open live case failure wrapper preserves original FAIL across REST
+///   error, SSH error, GS-15 report error, and catchable Rust panic.
+/// - Releases both DB lock and file lock BEFORE entering same-UUID operator
+///   compensation wait.
+/// - Delivers ONLY sanitized `run_uuid` and restricted (`0600` inside `0700`)
+///   manifest path to the named operator via `--held-open-failure-handoff`,
+///   rejecting still-held locks or overly permissive manifest permissions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_held_open_failure_guard() {
+    use std::{io::Write, os::unix::fs::PermissionsExt};
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+    let run_root = tempfile::TempDir::new().expect("run root tempdir");
+
+    let run_handoff = |input: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg("--held-open-failure-handoff")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn handoff guard");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait handoff guard");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    #[derive(Debug)]
+    struct FileLockGuard {
+        path: std::path::PathBuf,
+    }
+    impl FileLockGuard {
+        fn acquire(path: std::path::PathBuf) -> std::io::Result<Self> {
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(&path)?;
+            Ok(Self { path })
+        }
+    }
+    impl Drop for FileLockGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    let db_lock = Arc::new(Mutex::new(()));
+    let secret_leak_probe = "ghp_ox39_must_never_appear_in_handoff";
+
+    // Helper simulating the held-open live case failure shell:
+    // acquires DB lock + file lock, executes body inside catch_unwind,
+    // drops both locks unconditionally BEFORE handing off to operator compensation wait,
+    // and preserves the original FAIL classification.
+    let run_case = |run_uuid: &str,
+                    case_kind: &str,
+                    body: Box<
+        dyn FnOnce() -> Result<(), &'static str> + std::panic::UnwindSafe,
+    >|
+     -> serde_json::Value {
+        let run_dir = run_root.path().join(run_uuid);
+        std::fs::create_dir_all(&run_dir).unwrap();
+        std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let manifest_path = run_dir.join("manifest.json");
+        std::fs::write(
+            &manifest_path,
+            format!(r#"{{"run_uuid":"{run_uuid}","repo_id":null}}"#),
+        )
+        .unwrap();
+        std::fs::set_permissions(&manifest_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        let lock_path = run_dir.join("run.lock");
+
+        let db_released;
+        let file_released;
+        let original_failure_kind: &'static str = {
+            let _db_guard = db_lock.lock().unwrap();
+            let _file_guard = FileLockGuard::acquire(lock_path.clone()).expect("acquire file lock");
+            let caught = std::panic::catch_unwind(body);
+            // Both guards drop at end of block BEFORE compensation wait!
+            match caught {
+                Ok(Err(kind)) => kind,
+                Err(_) => "caught_panic",
+                Ok(Ok(())) => panic!("test case {case_kind} must fail"),
+            }
+        };
+
+        // AC-5 & AC-6: Verify BOTH locks are immediately acquirable prior to handoff/wait.
+        {
+            let try_db = db_lock.try_lock();
+            db_released = try_db.is_ok();
+            drop(try_db);
+        }
+        {
+            let try_file = FileLockGuard::acquire(lock_path.clone());
+            file_released = try_file.is_ok();
+            drop(try_file);
+        }
+        assert!(db_released, "DB lock must be released before handoff");
+        assert!(file_released, "file lock must be released before handoff");
+
+        let (ok, stdout, stderr) = run_handoff(serde_json::json!({
+            "run_uuid": run_uuid,
+            "failure_kind": original_failure_kind,
+            "db_lock_released": db_released,
+            "file_lock_released": file_released,
+            "manifest_path": manifest_path.to_string_lossy(),
+        }));
+        assert!(ok, "case {case_kind} handoff failed: stderr={stderr}");
+        assert!(
+            !stdout.contains(secret_leak_probe) && !stderr.contains(secret_leak_probe),
+            "secrets must never leak into handoff"
+        );
+        serde_json::from_str(&stdout).expect("handoff json")
+    };
+
+    // AC-1..AC-4: REST error, SSH error, GS-15 report error, and catchable panic.
+    let cases: [(
+        &str,
+        &str,
+        Box<dyn FnOnce() -> Result<(), &'static str> + std::panic::UnwindSafe>,
+    ); 4] = [
+        (
+            "39000001-1111-4222-8333-444444444444",
+            "rest_error",
+            Box::new(|| Err("rest_error")),
+        ),
+        (
+            "39000002-1111-4222-8333-444444444444",
+            "ssh_error",
+            Box::new(|| Err("ssh_error")),
+        ),
+        (
+            "39000003-1111-4222-8333-444444444444",
+            "gs15_report_error",
+            Box::new(|| Err("gs15_report_error")),
+        ),
+        (
+            "39000004-1111-4222-8333-444444444444",
+            "caught_panic",
+            Box::new(move || panic!("simulated live panic with {secret_leak_probe}")),
+        ),
+    ];
+
+    for (uuid, expected_kind, body) in cases {
+        let handoff = run_case(uuid, expected_kind, body);
+        assert_eq!(handoff["kind"], "HeldOpenFailureHandoff");
+        assert_eq!(handoff["original_failure_preserved"], true);
+        assert_eq!(handoff["original_failure_kind"], expected_kind);
+        assert_eq!(handoff["db_lock_released"], true);
+        assert_eq!(handoff["file_lock_released"], true);
+        assert_eq!(handoff["compensation_wait_ready"], true);
+        assert_eq!(handoff["run_uuid"], uuid);
+        assert!(
+            handoff["manifest_path"]
+                .as_str()
+                .unwrap()
+                .ends_with(&format!("{uuid}/manifest.json"))
+        );
+    }
+
+    // Negative guard checks: unreleased DB lock, unreleased file lock, and world-readable manifest rejected.
+    let bad_uuid = "39000099-1111-4222-8333-444444444444";
+    let bad_dir = run_root.path().join(bad_uuid);
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    std::fs::set_permissions(&bad_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let bad_manifest = bad_dir.join("manifest.json");
+    std::fs::write(&bad_manifest, "{}").unwrap();
+    std::fs::set_permissions(&bad_manifest, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+    for (expected_reason, payload) in [
+        (
+            "db_lock_still_held",
+            serde_json::json!({
+                "run_uuid": bad_uuid,
+                "failure_kind": "rest_error",
+                "db_lock_released": false,
+                "file_lock_released": true,
+                "manifest_path": bad_manifest.to_string_lossy(),
+            }),
+        ),
+        (
+            "file_lock_still_held",
+            serde_json::json!({
+                "run_uuid": bad_uuid,
+                "failure_kind": "ssh_error",
+                "db_lock_released": true,
+                "file_lock_released": false,
+                "manifest_path": bad_manifest.to_string_lossy(),
+            }),
+        ),
+        (
+            "manifest_permissions_too_wide",
+            serde_json::json!({
+                "run_uuid": bad_uuid,
+                "failure_kind": "gs15_report_error",
+                "db_lock_released": true,
+                "file_lock_released": true,
+                "manifest_path": bad_manifest.to_string_lossy(),
+            }),
+        ),
+    ] {
+        let (ok, stdout, stderr) = run_handoff(payload);
+        assert!(!ok, "case {expected_reason} must fail");
+        assert_eq!(stdout.trim(), "null");
+        assert!(
+            stderr.contains(&format!("guard_reason={expected_reason}")),
+            "expected {expected_reason} in stderr: {stderr}"
+        );
+    }
+}

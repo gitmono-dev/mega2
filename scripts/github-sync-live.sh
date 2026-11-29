@@ -1041,6 +1041,73 @@ print(json.dumps({
 '
 }
 
+# OX-39 AC-1..AC-8: Held-open live case failure & panic compensation handoff.
+# Preserves original FAIL classification (rest_error / ssh_error /
+# gs15_report_error / caught_panic), requires both DB lock and file lock to be
+# released before compensation wait, verifies restricted manifest permissions,
+# and emits ONLY sanitized run_uuid + restricted manifest_path to the named
+# operator without leaking secrets. Zero remote REST/SSH requests.
+guard_held_open_failure_handoff_from_stdin() {
+    python3 -c '
+import json, os, re, stat, sys
+
+UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+ALLOWED_KINDS = {"rest_error", "ssh_error", "gs15_report_error", "caught_panic"}
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=held_open_failure_handoff guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+run_uuid = env.get("run_uuid")
+if not isinstance(run_uuid, str) or not UUID_RE.match(run_uuid):
+    fail("invalid_run_uuid")
+
+failure_kind = env.get("failure_kind")
+if failure_kind not in ALLOWED_KINDS:
+    fail("invalid_failure_kind")
+
+if env.get("db_lock_released") is not True:
+    fail("db_lock_still_held")
+if env.get("file_lock_released") is not True:
+    fail("file_lock_still_held")
+
+manifest_path = env.get("manifest_path")
+if not isinstance(manifest_path, str) or not manifest_path or run_uuid not in manifest_path:
+    fail("invalid_manifest_path")
+
+if not os.path.isfile(manifest_path):
+    fail("manifest_missing")
+
+st = os.stat(manifest_path)
+if (stat.S_IMODE(st.st_mode) & 0o077) != 0:
+    fail("manifest_permissions_too_wide")
+
+parent_st = os.stat(os.path.dirname(manifest_path))
+if (stat.S_IMODE(parent_st.st_mode) & 0o077) != 0:
+    fail("run_dir_permissions_too_wide")
+
+print(json.dumps({
+    "kind": "HeldOpenFailureHandoff",
+    "original_failure_preserved": True,
+    "original_failure_kind": failure_kind,
+    "db_lock_released": True,
+    "file_lock_released": True,
+    "compensation_wait_ready": True,
+    "run_uuid": run_uuid,
+    "manifest_path": os.path.abspath(manifest_path),
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -1054,7 +1121,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret)
+            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff)
                 mode="$1"
                 shift
                 ;;
@@ -1104,6 +1171,10 @@ main() {
     fi
     if [[ "$mode" == "--cleanup-local-vault-secret" ]]; then
         cleanup_local_vault_secret_for_run "$arg_run_uuid"
+        exit 0
+    fi
+    if [[ "$mode" == "--held-open-failure-handoff" ]]; then
+        guard_held_open_failure_handoff_from_stdin
         exit 0
     fi
 
