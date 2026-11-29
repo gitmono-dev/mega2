@@ -1,3 +1,5 @@
+**2026-11-29 `plan-20260920.md` `OX-46`（operator 具名审计事件）本地验收完成：** `in-progress / locally-accepted`（G-12）。在 `src/api/router/github_sync.rs` 新增 `OperatorAuditSink`、`TracingOperatorAuditSink` 与 fail-closed 审计写门 `execute_audited_operator_write`（审计写入失败直接返回 `500 audit_unavailable` 且绝不执行下游游标修改），并更新 `docs/errors.md`；VER-1（`operator_audit_record_fails_closed`）与 `fmt --check` 全绿。下一卡：`OX-110`。
+
 **2026-11-29 `plan-20260920.md` `OX-154`（operator 审计 DTO 的安全输出）本地验收完成：** `in-progress / locally-accepted`（G-12）。在 `src/api/router/github_sync.rs` 为 `OperatorAuditRecord` 实现自定义 `Serialize`/`Debug` 与 `safe_audit_label` 纵深脱敏，实证两类输出均不含原始 operator token、PAT、SSH 私钥或 stderr，并更新 `docs/errors.md`；VER-1（`operator_audit_dto_output_redaction`）与 `fmt --check` 全绿。下一卡：`OX-46`。
 
 **2026-11-29 `plan-20260920.md` `OX-111`（operator 审计安全 DTO）本地验收完成：** `in-progress / locally-accepted`（G-12）。在 `src/api/router/github_sync.rs` 新增五字段白名单 `OperatorAuditRecord`、受限校验 `OperatorAuditIdempotencyKey::parse` 与闭合 `OperatorAuditOutcomeCode`（拒绝通用内部对象与未校验外部诊断字符串），更新 `docs/errors.md`；VER-1（`operator_audit_dto_allowlist_and_constructor`）与 `fmt --check` 全绿。下一卡：`OX-154`。

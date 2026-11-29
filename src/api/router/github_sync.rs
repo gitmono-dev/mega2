@@ -539,6 +539,53 @@ impl std::fmt::Debug for OperatorAuditRecord {
     }
 }
 
+/// Fail-closed operator audit recording seam consumed by all mutating operator
+/// commands (`OX-46`, `OX-16`, `OX-17`, `OX-18`).
+pub trait OperatorAuditSink: Send + Sync {
+    fn record(&self, event: &OperatorAuditRecord) -> Result<(), GithubSyncOperatorError>;
+}
+
+/// Default production audit sink emitting redacted structured audit events on
+/// the `github_sync_operator_audit` tracing target (`OX-46`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct TracingOperatorAuditSink;
+
+impl OperatorAuditSink for TracingOperatorAuditSink {
+    fn record(&self, event: &OperatorAuditRecord) -> Result<(), GithubSyncOperatorError> {
+        let payload =
+            serde_json::to_string(event).map_err(|_| GithubSyncOperatorError::AuditUnavailable)?;
+        tracing::info!(
+            target: "github_sync_operator_audit",
+            actor_name = %safe_audit_label(event.actor_name()),
+            binding_id = %safe_audit_label(event.binding_id()),
+            action = %event.action().as_str(),
+            idempotency_key = %safe_audit_label(event.idempotency_key()),
+            outcome_code = %event.outcome_code().as_str(),
+            audit_json = %payload,
+            "github_sync_operator_audit_event"
+        );
+        Ok(())
+    }
+}
+
+/// Fail-closed audit gate for mutating operator commands (`OX-46` AC-1/AC-2).
+///
+/// Records `event` through `sink` BEFORE invoking `mutation`. If audit
+/// recording fails, returns `Err(GithubSyncOperatorError::AuditUnavailable)`
+/// and NEVER executes `mutation` (leaving persisted cursors untouched).
+pub async fn execute_audited_operator_write<F, Fut, T>(
+    sink: &dyn OperatorAuditSink,
+    event: &OperatorAuditRecord,
+    mutation: F,
+) -> Result<T, GithubSyncOperatorError>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<T, GithubSyncOperatorError>>,
+{
+    sink.record(event)?;
+    mutation().await
+}
+
 /// Mount `[github_sync]` operator HTTP routes under `/api/v1` (`OX-15`).
 pub fn routers() -> OpenApiRouter<MonoApiServiceState> {
     OpenApiRouter::new().routes(routes!(get_binding_status))
@@ -1690,5 +1737,83 @@ mod tests {
             assert!(!d.contains(tainted), "Debug leaked {label}: {d}");
             assert!(d.contains("[REDACTED]"), "Debug must redact {label}: {d}");
         }
+    }
+
+    /// `OX-46` VER-1:
+    /// - AC-1: audit sink records `token.name`, `binding_id`, `action`, and
+    ///   `idempotency_key` before executing a mutating operator command.
+    /// - AC-2: audit write failure fails closed (`AuditUnavailable`, HTTP 500)
+    ///   and prevents the downstream cursor mutation from running at all.
+    #[tokio::test]
+    async fn operator_audit_record_fails_closed() {
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+        };
+
+        use super::{
+            AuthorizedOperator, OperatorAuditIdempotencyKey, OperatorAuditOutcomeCode,
+            OperatorAuditRecord, OperatorAuditSink, execute_audited_operator_write,
+        };
+        use crate::common::errors::GithubSyncOperatorError;
+
+        struct RecordingSink(Arc<Mutex<Vec<OperatorAuditRecord>>>);
+        impl OperatorAuditSink for RecordingSink {
+            fn record(&self, event: &OperatorAuditRecord) -> Result<(), GithubSyncOperatorError> {
+                self.0.lock().expect("lock").push(event.clone());
+                Ok(())
+            }
+        }
+
+        struct FailingSink;
+        impl OperatorAuditSink for FailingSink {
+            fn record(&self, _event: &OperatorAuditRecord) -> Result<(), GithubSyncOperatorError> {
+                Err(GithubSyncOperatorError::AuditUnavailable)
+            }
+        }
+
+        let actor = AuthorizedOperator {
+            actor_name: "ops-primary".to_owned(),
+            binding_id: "core".to_owned(),
+            action: GithubSyncOperatorAction::Abort,
+        };
+        let key = OperatorAuditIdempotencyKey::parse("abort:core:gen-1").expect("valid key");
+        let record = OperatorAuditRecord::new(&actor, key, OperatorAuditOutcomeCode::Aborted);
+
+        // AC-1: successful audit records named actor, binding, action, idempotency key, then runs mutation.
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let rec_sink = RecordingSink(Arc::clone(&recorded));
+        let cursor_writes = Arc::new(AtomicUsize::new(0));
+        let writes_ok = Arc::clone(&cursor_writes);
+        let res = execute_audited_operator_write(&rec_sink, &record, || async move {
+            writes_ok.fetch_add(1, Ordering::SeqCst);
+            Ok("mutated")
+        })
+        .await;
+        assert_eq!(res, Ok("mutated"));
+        assert_eq!(cursor_writes.load(Ordering::SeqCst), 1);
+        let events = recorded.lock().expect("lock");
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].actor_name(), "ops-primary");
+        assert_eq!(events[0].binding_id(), "core");
+        assert_eq!(events[0].action(), GithubSyncOperatorAction::Abort);
+        assert_eq!(events[0].idempotency_key(), "abort:core:gen-1");
+
+        // AC-2: failed audit returns `AuditUnavailable` (500) and NEVER runs cursor mutation.
+        let fail_writes = Arc::new(AtomicUsize::new(0));
+        let writes_fail = Arc::clone(&fail_writes);
+        let err = execute_audited_operator_write(&FailingSink, &record, || async move {
+            writes_fail.fetch_add(1, Ordering::SeqCst);
+            Ok("should-not-run")
+        })
+        .await
+        .expect_err("audit failure must fail closed");
+        assert_eq!(err, GithubSyncOperatorError::AuditUnavailable);
+        assert_eq!(err.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            fail_writes.load(Ordering::SeqCst),
+            0,
+            "cursor mutation MUST NOT run when audit recording fails"
+        );
     }
 }

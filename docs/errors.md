@@ -251,4 +251,4 @@ WH-14 补齐两条同类 `MegaError::Other` 配置错误，两者在 enabled 与
 - `409 Conflict` — `code = "precondition_mismatch" | "cursor_cas_conflict" | "state_not_allowed"`
 - `500 Internal Server Error` — `code = "audit_unavailable" | "internal_error"`（审计写入失败 fail-closed）
 
-operator 写命令审计 DTO（`OX-111` `OperatorAuditRecord`）严格限定五个白名单字段（`actor_name`、`binding_id`、`action`、`idempotency_key`、`outcome_code`），构造器仅接受已鉴权的 `AuthorizedOperator`、经 `OperatorAuditIdempotencyKey::parse` 校验的键与闭合 `OperatorAuditOutcomeCode` 枚举，拒绝通用内部对象或未校验诊断文本。其自定义 `Serialize` 与 `Debug` 输出（`OX-154`）对所有字段做纵深脱敏，绝不输出原始 operator token、GitHub PAT、SSH 私钥或原始 stderr。
+operator 写命令审计 DTO（`OX-111` `OperatorAuditRecord`）严格限定五个白名单字段（`actor_name`、`binding_id`、`action`、`idempotency_key`、`outcome_code`），构造器仅接受已鉴权的 `AuthorizedOperator`、经 `OperatorAuditIdempotencyKey::parse` 校验的键与闭合 `OperatorAuditOutcomeCode` 枚举，拒绝通用内部对象或未校验诊断文本。其自定义 `Serialize` 与 `Debug` 输出（`OX-154`）对所有字段做纵深脱敏，绝不输出原始 operator token、GitHub PAT、SSH 私钥或原始 stderr。所有写命令均须先经 `execute_audited_operator_write`（`OX-46`）通过 `OperatorAuditSink` 记录具名审计事件，审计写入失败即 fail-closed 返回 `500 audit_unavailable`，绝不推进游标。
