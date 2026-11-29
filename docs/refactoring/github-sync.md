@@ -1520,6 +1520,16 @@ GitHub 出站同步状态变更复用既有 `storage_events` version-1 envelope�
 
 **裁决结论（GO）：** 既有 `storage_events` version-1 envelope 与 `EventScope::Git` 完全承载 `github_sync.state_changed` wire 与 golden，放行 `OX-84`。
 
+### 2. 已提交转换的 `generation` 与 `transition` 身份核心（`OX-84`，决策：**GO**）
+
+每次已提交的 `github_sync_cursor` CAS 均单调递增持久 `generation`（`OX-14`/`OX-36`/`OX-136`/`OX-102`）。`github_sync.state_changed` 的确定性 UUIDv5 `event_id` 必须以该**已提交后的持久 cursor `generation`** 与 **`transition`** 作为核心身份输入（`installation`/`binding` 命名空间与数量边界见 `OX-103`）：
+
+- **重试稳定向量：** 同一已提交转换 `(generation = 7, transition = "pushed")` 的重复构造/重试生成完全相同的 `event_id`。
+- **代数变化隔离向量：** `generation` 递增（如 `generation = 7` vs `generation = 8`，即使 `transition` 均为 `"pushed"`）必须生成不同 `event_id`，绝不复用。
+- **结果变化隔离向量：** `transition` 不同（如 `"parked"` vs `"aborted"` 或 `"self_completed"`）必须生成不同 `event_id`，绝不复用。
+
+**裁决结论（GO）：** 现有 `github_sync_cursor.generation` 已在每次状态 CAS 成功时持久递增，足以稳定唯一区分已提交转换，放行 `OX-103`。
+
 ## 模板漂移（GAP-07）
 
 **Closed 2026-09-20.** `docs/plan/plan-template.md` GC-12 / ER-01 /
