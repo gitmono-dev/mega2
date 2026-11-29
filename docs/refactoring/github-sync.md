@@ -536,6 +536,12 @@ issuing `&DatabaseTransaction` and Postgres `(pg_backend_pid, virtualxid)`.
 completed via `OX-186` `complete_if_token`, and finalize `github_sync_intent`
 (`status = 'completed'`) while preserving original `remote_old`; any failure in
 cursor or outbox completion rolls back the entire transaction.
+`classify_cursor_recovery`, `park_binding`, `self_complete_in_flight`, and
+`reconcile_before_send` (`OX-36`) implement Q3/Q4/Q5 divergence & crash
+recovery: `advertise == in_flight.new_oid` self-completes without resending,
+first-create (`remote_old == zeros`) crash before accept retries create without
+ever deleting remote `main`, third remote OID parks without sending, and
+`path`/`remote` changes park and stay parked.
 
 Poller classification:
 

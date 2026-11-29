@@ -70,6 +70,137 @@ pub struct CompletedCursorCas {
     pub intent: SyncIntentRecord,
 }
 
+/// Pure Q3/Q4/Q5 recovery classification before sending receive-pack (`OX-36`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CursorRecoveryDecision {
+    /// Advertised tip equals `in_flight.new_oid` (crash after GitHub accept):
+    /// complete cursor + outbox via `OX-14` CAS without re-sending.
+    SelfComplete { new_oid: String },
+    /// Advertised tip matches expected `remote_old` (or empty/zeros for first
+    /// create): safe to proceed with receive-pack (never a remote delete on
+    /// first-create retry).
+    ProceedToSend { remote_old: String, is_retry: bool },
+    /// Divergence, third remote OID, or `path`/`remote` change: park binding
+    /// and do not send receive-pack.
+    Park { reason: String },
+}
+
+/// Persisted outcome of [`GithubSyncCursorStorage::reconcile_before_send`]
+/// (`OX-36`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum CursorReconcileOutcome {
+    SelfCompleted(CompletedCursorCas),
+    ProceedToSend { remote_old: String, is_retry: bool },
+    Parked(github_sync_cursor::Model),
+}
+
+pub(crate) fn is_all_zero_oid(oid: &str) -> bool {
+    !oid.is_empty() && oid.bytes().all(|b| b == b'0')
+}
+
+/// Classify Q3/Q4/Q5 cursor recovery against the currently configured
+/// `(current_path, current_remote)` and SSH-advertised `refs/heads/main` tip
+/// (`OX-36`).
+pub fn classify_cursor_recovery(
+    cursor: &github_sync_cursor::Model,
+    current_path: &str,
+    current_remote: &str,
+    advertised_tip: Option<&str>,
+) -> CursorRecoveryDecision {
+    let adv_normalized = advertised_tip.filter(|tip| !tip.is_empty() && !is_all_zero_oid(tip));
+
+    // AC-3: `path` or `remote` identity change always parks and stays parked.
+    if cursor.path != current_path || cursor.remote != current_remote {
+        return CursorRecoveryDecision::Park {
+            reason: format!(
+                "binding identity changed: cursor ({}, {}) != current ({}, {})",
+                cursor.path, cursor.remote, current_path, current_remote
+            ),
+        };
+    }
+
+    // Q4/Q5: Active in-flight intent present.
+    if let (Some(in_flight_new), Some(in_flight_old)) = (
+        cursor.in_flight_new_oid.as_deref(),
+        cursor.in_flight_remote_old.as_deref(),
+    ) {
+        // AC-1: Advertised tip matches in_flight.new_oid -> self-complete without resend.
+        if !is_all_zero_oid(in_flight_new) && adv_normalized == Some(in_flight_new) {
+            return CursorRecoveryDecision::SelfComplete {
+                new_oid: in_flight_new.to_owned(),
+            };
+        }
+
+        // AC-3: First-create (`remote_old == zeros`) crash before accept retries create,
+        // never deletes remote `main`.
+        if is_all_zero_oid(in_flight_old) {
+            if adv_normalized.is_none() {
+                return CursorRecoveryDecision::ProceedToSend {
+                    remote_old: in_flight_old.to_owned(),
+                    is_retry: true,
+                };
+            }
+            return CursorRecoveryDecision::Park {
+                reason: format!(
+                    "first-create divergence: advertised {} != in_flight.new_oid {}",
+                    adv_normalized.unwrap_or("<empty>"),
+                    in_flight_new
+                ),
+            };
+        }
+
+        // Non-zero `remote_old`: if remote is still at `remote_old`, retry idempotently.
+        if adv_normalized == Some(in_flight_old) {
+            return CursorRecoveryDecision::ProceedToSend {
+                remote_old: in_flight_old.to_owned(),
+                is_retry: true,
+            };
+        }
+
+        // AC-2: Third remote OID -> park without sending.
+        return CursorRecoveryDecision::Park {
+            reason: format!(
+                "in-flight divergence: advertised {:?} matches neither remote_old {} nor in_flight.new_oid {}",
+                adv_normalized, in_flight_old, in_flight_new
+            ),
+        };
+    }
+
+    // Q3: No active in-flight intent — advertised tip must match `last_pushed`.
+    match cursor.last_pushed.as_deref() {
+        Some(lp) if !is_all_zero_oid(lp) => {
+            if adv_normalized == Some(lp) {
+                CursorRecoveryDecision::ProceedToSend {
+                    remote_old: lp.to_owned(),
+                    is_retry: false,
+                }
+            } else {
+                CursorRecoveryDecision::Park {
+                    reason: format!(
+                        "remote diverged: advertised {:?} != last_pushed {}",
+                        adv_normalized, lp
+                    ),
+                }
+            }
+        }
+        _ => {
+            if adv_normalized.is_none() {
+                CursorRecoveryDecision::ProceedToSend {
+                    remote_old: advertised_tip.unwrap_or_default().to_owned(),
+                    is_retry: false,
+                }
+            } else {
+                CursorRecoveryDecision::Park {
+                    reason: format!(
+                        "remote non-empty without last_pushed: advertised {:?}",
+                        adv_normalized
+                    ),
+                }
+            }
+        }
+    }
+}
+
 /// Caller-supplied preconditions checked read-only inside the completion SQL
 /// transaction before issuing a [`CursorCasPermit`] (`OX-189`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -698,6 +829,102 @@ impl GithubSyncCursorStorage {
             Err(err) => {
                 let _ = txn.rollback().await;
                 Err(err)
+            }
+        }
+    }
+
+    /// Park a binding cursor via generation-fenced SQL CAS (`OX-36`, Q3).
+    /// Preserves `last_pushed` and any active `in_flight` fields for operator
+    /// inspection/recovery while incrementing `generation`.
+    pub async fn park_binding(
+        &self,
+        binding_id: &str,
+        expected_generation: i64,
+        reason: &str,
+    ) -> Result<github_sync_cursor::Model, CursorStorageError> {
+        let row = self
+            .get_connection()
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                format!(
+                    "UPDATE github_sync_cursor \
+                     SET state = 'parked', \
+                         park_reason = $3, \
+                         generation = generation + 1, \
+                         updated_at = now() \
+                     WHERE binding_id = $1 \
+                       AND generation = $2 \
+                     RETURNING {CURSOR_COLUMNS}"
+                ),
+                [binding_id.into(), expected_generation.into(), reason.into()],
+            ))
+            .await?
+            .ok_or_else(|| CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.to_owned(),
+                reason: format!(
+                    "park CAS affected 0 rows for expected generation {expected_generation}"
+                ),
+            })?;
+        cursor_from_row(&row)
+    }
+
+    /// Complete an in-flight push without re-sending receive-pack when GitHub
+    /// already advertises `in_flight.new_oid` (`OX-36` AC-1, Q4).
+    pub async fn self_complete_in_flight(
+        &self,
+        pre: &CursorCasPrecondition,
+        advertised_tip: &str,
+    ) -> Result<CompletedCursorCas, CursorStorageError> {
+        if advertised_tip != pre.intent_key.local_oid || is_all_zero_oid(advertised_tip) {
+            return Err(CursorStorageError::PreconditionMismatch {
+                binding_id: pre.intent_key.binding_id.clone(),
+                reason: format!(
+                    "cannot self-complete: advertised '{}' != in_flight.new_oid '{}'",
+                    advertised_tip, pre.intent_key.local_oid
+                ),
+            });
+        }
+        self.complete_push_atomic(pre).await
+    }
+
+    /// Reconcile a binding's persisted cursor against current config identity
+    /// and SSH-advertised tip prior to sending (`OX-36`).
+    pub async fn reconcile_before_send(
+        &self,
+        binding_id: &str,
+        current_path: &str,
+        current_remote: &str,
+        advertised_tip: Option<&str>,
+        cas_pre: Option<&CursorCasPrecondition>,
+    ) -> Result<CursorReconcileOutcome, CursorStorageError> {
+        let cursor = self.get_cursor(binding_id).await?.ok_or_else(|| {
+            CursorStorageError::PreconditionMismatch {
+                binding_id: binding_id.to_owned(),
+                reason: "cursor row not found".to_owned(),
+            }
+        })?;
+
+        match classify_cursor_recovery(&cursor, current_path, current_remote, advertised_tip) {
+            CursorRecoveryDecision::SelfComplete { new_oid } => {
+                let pre = cas_pre.ok_or_else(|| CursorStorageError::PreconditionMismatch {
+                    binding_id: binding_id.to_owned(),
+                    reason: "self-complete requires active CursorCasPrecondition".to_owned(),
+                })?;
+                let done = self.self_complete_in_flight(pre, &new_oid).await?;
+                Ok(CursorReconcileOutcome::SelfCompleted(done))
+            }
+            CursorRecoveryDecision::ProceedToSend {
+                remote_old,
+                is_retry,
+            } => Ok(CursorReconcileOutcome::ProceedToSend {
+                remote_old,
+                is_retry,
+            }),
+            CursorRecoveryDecision::Park { reason } => {
+                let parked = self
+                    .park_binding(binding_id, cursor.generation, &reason)
+                    .await?;
+                Ok(CursorReconcileOutcome::Parked(parked))
             }
         }
     }
@@ -1475,5 +1702,194 @@ mod tests {
         assert_eq!(done.cursor.in_flight_new_oid, None);
         assert_eq!(done.intent.status, "completed");
         assert_eq!(done.intent.key.remote_old, zero_oid);
+    }
+
+    #[tokio::test]
+    async fn first_create_retry_and_remote_change_park() {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let storage = test_storage(temp.path()).await;
+        let zero_oid = "0".repeat(40);
+        let oid_1 = "1".repeat(40);
+        let oid_third = "9".repeat(40);
+
+        // Scenario 1 (AC-3a + AC-1): First-create (`remote_old = zeros`):
+        // - Crash before GitHub accept (advertised empty/zeros) -> retries create (`remote_old = zeros`),
+        //   never deletes remote `main`.
+        // - Crash after GitHub accept (advertised == `in_flight.new_oid`) -> self-completes CAS
+        //   without re-sending receive-pack!
+        let (cursor_storage, outbox_storage, claimed1, prep1) =
+            seed_claimed_outbox_and_prepared_intent(
+                &storage,
+                "bind-fc",
+                "git@github.com:org/fc.git",
+                &zero_oid,
+                &oid_1,
+            )
+            .await;
+
+        let pre1 = CursorCasPrecondition {
+            expected_last_pushed: None,
+            intent_key: prep1.intent.key.clone(),
+            expected_generation: prep1.cursor.generation,
+            outbox_row_id: claimed1.row_id(),
+            lease_token: claimed1.lease_token.clone(),
+        };
+
+        let retry_empty = cursor_storage
+            .reconcile_before_send(
+                "bind-fc",
+                "/org/bind-fc",
+                "git@github.com:org/fc.git",
+                None,
+                Some(&pre1),
+            )
+            .await
+            .expect("first-create retry on empty remote");
+        assert_eq!(
+            retry_empty,
+            CursorReconcileOutcome::ProceedToSend {
+                remote_old: zero_oid.clone(),
+                is_retry: true,
+            },
+            "first-create crash before accept must retry create with remote_old=zeros"
+        );
+        // Same if remote explicitly advertises 40 zeros.
+        let retry_zeros = cursor_storage
+            .reconcile_before_send(
+                "bind-fc",
+                "/org/bind-fc",
+                "git@github.com:org/fc.git",
+                Some(&zero_oid),
+                Some(&pre1),
+            )
+            .await
+            .expect("first-create retry on all-zero advertise");
+        assert_eq!(
+            retry_zeros,
+            CursorReconcileOutcome::ProceedToSend {
+                remote_old: zero_oid.clone(),
+                is_retry: true,
+            }
+        );
+
+        // Now GitHub already has `in_flight.new_oid` (`oid_1`): self-complete without re-send!
+        let self_done = cursor_storage
+            .reconcile_before_send(
+                "bind-fc",
+                "/org/bind-fc",
+                "git@github.com:org/fc.git",
+                Some(&oid_1),
+                Some(&pre1),
+            )
+            .await
+            .expect("self-complete when advertise == in_flight.new_oid");
+        let CursorReconcileOutcome::SelfCompleted(done) = self_done else {
+            panic!("expected SelfCompleted, got {self_done:?}");
+        };
+        assert_eq!(done.cursor.last_pushed.as_deref(), Some(oid_1.as_str()));
+        assert_eq!(done.cursor.in_flight_new_oid, None);
+        assert_eq!(done.cursor.state, "idle");
+        assert_eq!(done.intent.key.remote_old, zero_oid);
+        assert!(
+            GithubSyncOutboxStorage::claim_next_fifo(
+                outbox_storage.get_connection(),
+                "bind-fc",
+                std::time::Duration::from_secs(60),
+            )
+            .await
+            .unwrap()
+            .is_none(),
+            "self-complete must atomically mark outbox completed"
+        );
+
+        // Scenario 2 (AC-2): Third remote OID during active in-flight parks binding and does NOT send.
+        let (_cs2, _ob2, claimed2, prep2) = seed_claimed_outbox_and_prepared_intent(
+            &storage,
+            "bind-div",
+            "git@github.com:org/div.git",
+            &zero_oid,
+            &oid_1,
+        )
+        .await;
+        let pre2 = CursorCasPrecondition {
+            expected_last_pushed: None,
+            intent_key: prep2.intent.key.clone(),
+            expected_generation: prep2.cursor.generation,
+            outbox_row_id: claimed2.row_id(),
+            lease_token: claimed2.lease_token.clone(),
+        };
+        let parked_div = cursor_storage
+            .reconcile_before_send(
+                "bind-div",
+                "/org/bind-div",
+                "git@github.com:org/div.git",
+                Some(&oid_third),
+                Some(&pre2),
+            )
+            .await
+            .expect("third remote OID parks binding");
+        let CursorReconcileOutcome::Parked(p_div) = parked_div else {
+            panic!("expected Parked, got {parked_div:?}");
+        };
+        assert_eq!(p_div.state, "parked");
+        assert!(p_div.park_reason.is_some());
+        assert_eq!(p_div.last_pushed, None);
+        assert_eq!(p_div.generation, prep2.cursor.generation + 1);
+
+        // Scenario 3 (AC-3b): `remote` change or `path` change parks and STAYS parked even when
+        // GitHub advertises `last_pushed`.
+        let parked_remote = cursor_storage
+            .reconcile_before_send(
+                "bind-fc",
+                "/org/bind-fc",
+                "git@github.com:org/renamed-remote.git",
+                Some(&oid_1),
+                None,
+            )
+            .await
+            .expect("remote change parks binding");
+        let CursorReconcileOutcome::Parked(p_rem) = parked_remote else {
+            panic!("expected Parked on remote change, got {parked_remote:?}");
+        };
+        assert_eq!(p_rem.state, "parked");
+        assert!(
+            p_rem
+                .park_reason
+                .as_deref()
+                .unwrap_or_default()
+                .contains("binding identity changed")
+        );
+
+        // Reconciling again with changed remote stays parked (never auto-resumes).
+        let still_parked_remote = cursor_storage
+            .reconcile_before_send(
+                "bind-fc",
+                "/org/bind-fc",
+                "git@github.com:org/renamed-remote.git",
+                Some(&oid_1),
+                None,
+            )
+            .await
+            .expect("remote change stays parked");
+        assert!(matches!(
+            still_parked_remote,
+            CursorReconcileOutcome::Parked(_)
+        ));
+
+        // Changing `path` also parks and stays parked.
+        let still_parked_path = cursor_storage
+            .reconcile_before_send(
+                "bind-fc",
+                "/org/renamed-path",
+                "git@github.com:org/fc.git",
+                Some(&oid_1),
+                None,
+            )
+            .await
+            .expect("path change parks binding");
+        assert!(matches!(
+            still_parked_path,
+            CursorReconcileOutcome::Parked(_)
+        ));
     }
 }
