@@ -1614,10 +1614,15 @@ GitHub 出站同步状态变更复用既有 `storage_events` version-1 envelope�
 - **`OX-95`（poll 选择与有界节奏）：** 在 `src/ceres/github_sync/poller.rs` 新增只读标识 `PollBindingIdentity` 与有界选择器 `PollTickSelector`（仅在 `config.enabled` 时从当前配置 binding 产出 tick，相邻 tick 遵循 `OX-55` 的 `poll_interval_seconds`，同 binding 活跃 poll 数经 `active_bindings`/`mark_finished` 严格限制 `<= 1`，返回类型仅含只读身份且零 GitHub/SSH/cursor 写句柄）。
 - **`OX-59`（轮询服务生命周期 — Track 7 收官 19/19）：** 在 `src/ceres/github_sync/poller.rs` 新增 `PollClock`/`TokioPollClock` 与 `GithubSyncPollerService`（消费 `OX-95` `PollTickSelector` tick、将每个 eligible binding 分派至 `OX-121`/`OX-132` `run_poll_round`，自带实例与服务级单例守卫、关停时向全部活跃子任务传播 `CancellationToken` 并等待全部 join，阻塞中的 SSH advertise 通过 `abort_transport()` 在既定 deadline 内退出），并在 `src/server/http_server.rs` 挂载 `spawn_github_sync_poller_task` 与优雅关停 `shutdown_and_join`（禁用时零启动、重复启动不产生第二个 poller、关停后零后台 SSH 任务）。
 
-## 隔离 Live GitHub 验收夹具（Track 8，`OX-96` 起）
+## 隔离 Live GitHub 验收夹具（Track 8，`OX-96`..`OX-379` & `OX-05` 实现契约收口）
 
-- **`OX-21`（live runner 显式 opt-in）：** 新增独立 runner `scripts/github-sync-live.sh`（默认不随普通 `cargo test` 触发）：缺少显式 `MEGA_TEST_GITHUB_LIVE=1` 时立即以非零退出并输出 `guard_stage=opt_in guard_reason=missing_explicit_opt_in`，零 REST/SSH 网络请求且零凭据回显；在 `OX-238` 首次接通 dispatch 前，所有真网 mode 均由 `LIVE_DISPATCH_ENABLED=0` 在任何请求前非零拒绝。
+- **`OX-21`（live runner 显式 opt-in）：** 新增独立 runner `scripts/github-sync-live.sh`（默认不随普通 `cargo test` 触发）：缺少显式 `MEGA_TEST_GITHUB_LIVE=1` 时立即以非零退出并输出 `guard_stage=opt_in guard_reason=missing_explicit_opt_in`，零 REST/SSH 网络请求且零凭据回显。
 - **`OX-38`（官方 SSH 主机钥钉住）：** 在 `scripts/github-sync-live.sh` 新增纯离线守卫 `guard_official_ssh_host_pin_from_stdin`（`--guard-official-host-pin`），强制钉住 `ssh_host=ssh.github.com:443`、`ssh_user=git`（禁止默认端口 22）及官方 Ed25519 OpenSSH 公钥（严格核验官方指纹 `SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU`，并由 `russh::keys::PublicKey::from_openssh` 解析验证）；拒绝空 pin、`known_hosts` 整行、非官方指纹与 `ssh-keyscan`/TOFU 来源（VER-1 `live_official_host_pin`）。
+- **`OX-05`（实现契约与索引收口 — Q1–Q8 / ADR-OX-01 / ADR-OX-02 实现锚点核对）：**
+  - **Q1–Q8 产品实现锚点：** Q1/Q2/Q3/Q5 推送引擎与三态/游标 CAS（`src/ceres/github_sync/`、`src/jupiter/storage/github_sync_{outbox,cursor}.rs`）、Q4 周期轮询与 `parked -> idle` 自动恢复（Track 7 `OX-126`..`OX-59`）、Q6a/Q6b 有界 pack 编码器与峰值 4 MiB 驻留预算（ADR-OX-02 `OX-27`/`OX-12`/`OX-178`，不限制累计流大小，不保留累计 4 MiB 口径）、Q7 具名 operator HTTP API / 鉴权 / 审计 / AI 协议（Track 5 `OX-37`..`OX-117`）、Q8 配置/Vault/主机钥（Track 1），以及 `ADR-OX-04` `github_sync.state_changed` 通知（Track 6）均已本地验收。
+  - **ADR-OX-01 测试/产品隔离边界：** 产品路径严禁任何 GitHub PAT、deploy key 或 REST 客户端；仅 `scripts/github-sync-live.sh` 在显式 `MEGA_TEST_GITHUB_LIVE=1` + `OX-375` 同 UUID durable accepted receipt 放行下于隔离私仓使用测试 PAT（仅 REST 建仓/登记 deploy key，runner 零 DELETE 路径）与一次性 `0600` deploy 私钥（仅 SSH 推送）。
+  - **Live dispatch、脱敏归档与安全退出归属：** `OX-238` 唯一拥有真实 REST/SSH dispatch（`--worker-first-push` / `--worker-two-push`），`OX-376` 拥有 UUID-scoped 脱敏 bundle/index 归档（`--write-evidence-archive` / `--verify-archive`），`OX-379` 拥有唯一安全退出门（`--terminal-archive-exit-gate`）。
+  - **Live 验收与发布状态：** `OX-24`（独立新仓真实首推）与 `OX-06`（新 UUID 同仓真实双推与终态清理）两张有界 live spike **仍待真网验收**；唯一末尾 patch 发布与 tag D 由 `OX-284` 承接，`OX-283`/`OX-20` 在 D 后关闭 `DEFER-GS-08`。
 
 ## 模板漂移（GAP-07）
 
