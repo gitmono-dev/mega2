@@ -6001,3 +6001,400 @@ async fn ai_operator_auth_and_stale_tip_contract() {
     drop_worker_db(&db_name).await;
     mega2_core::github_sync::clear_held();
 }
+
+/// `OX-117` VER-1 (AC-1..AC-4):
+/// Full end-to-end `park -> out-of-band align -> cursor-reset -> idle` sequence
+/// driven by `FakeQ7OperatorClient` against live `start_http` + real worker +
+/// fake SSH:
+/// - AC-1: Real worker hits fake SSH third OID and parks binding (`remote_diverged`);
+///   `FakeQ7OperatorClient` reads `state = "parked"` via Q7 HTTP `/status`.
+/// - AC-4: Stale `expected_remote_tip` negative cases fail closed with 409 both
+///   before and after out-of-band remote alignment without mutating cursor.
+/// - AC-2: After test aligns remote tip out-of-band to `local_main_oid`, fake
+///   client sends `POST /cursor-reset` with fresh `expected_remote_tip` &
+///   `expected_local_oid` -> 200 OK with zero receive-pack sends.
+/// - AC-3: Fake client reads `state = "idle"`, `cursor.last_pushed = local_main_oid`,
+///   `cursor.in_flight_new_oid = null` via Q7 HTTP `/status`.
+/// Scope note (`OX-108` / `DEFER-OX-03`): local fake client sequence only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ai_operator_park_align_reset_contract() {
+    use std::str::FromStr;
+
+    use git_internal::{
+        hash::{HashKind, ObjectHash},
+        internal::object::{
+            ObjectTrait,
+            blob::Blob,
+            commit::Commit,
+            tree::{Tree, TreeItem, TreeItemMode},
+        },
+    };
+    use mega2_core::{
+        config::{
+            GithubSyncBinding, GithubSyncConfig, GithubSyncOperatorToken, PushAuth, PushPolicy,
+            testing::isolated_config,
+        },
+        github_sync::{
+            AppContext, CommonHttpOptions, OperatorExpectedTipsRequest,
+            b3_it::{
+                BindingIdentitySnapshot, GithubSyncOutboxStorage, MEGA_BRANCH_NAME,
+                OutboxEventKind, OutboxRowCandidate, StorageConnector, apply_migrations,
+            },
+            start_http,
+        },
+    };
+    use sea_orm::{ConnectionTrait, Database, DatabaseBackend, Statement, TransactionTrait};
+
+    let _hold = IT_HOLD.lock().await;
+    mega2_core::github_sync::clear_held();
+
+    let b1 = Blob::from_content_with_kind(HashKind::Sha1, "ox117-park-align-reset\n").unwrap();
+    let ox117_tree = Tree::from_tree_items(vec![TreeItem {
+        mode: TreeItemMode::Blob,
+        id: b1.id,
+        name: "README.md".to_owned(),
+    }])
+    .unwrap();
+    let c1 = Commit::from_tree_id(ox117_tree.id, vec![], "ox117 local commit");
+    let c1_hex = c1.id.to_string();
+    let oid_old = "1".repeat(40);
+    let oid_third = "2".repeat(40);
+
+    let tip = Arc::new(Mutex::new(oid_third.clone()));
+    let sessions = Arc::new(Mutex::new(Vec::new()));
+    let srv = Ox26MockSshServer {
+        user: "git".to_owned(),
+        expected_exec: "git-receive-pack 'acme/ox117.git'".to_owned(),
+        current_tip: Arc::clone(&tip),
+        accept_before_stall: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        stall_eof: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        before_ok_reply: None,
+        before_ok_proceed: None,
+        stalled_notify: Arc::new(tokio::sync::Notify::new()),
+        received_sessions: Arc::clone(&sessions),
+        current_buf: Arc::new(Mutex::new(Vec::new())),
+    };
+    let (ssh_addr, host_pub) = start_ox26_ssh_server(srv).await;
+
+    let admin_url = gs_postgres_url();
+    let db_name = format!(
+        "mega2_gs_ox117_{}_{}",
+        std::process::id(),
+        GS_DB_COUNTER.fetch_add(1, Ordering::Relaxed)
+    );
+    let mut parsed = url::Url::parse(&admin_url).expect("valid postgres url");
+    parsed.set_path(&db_name);
+    let db_url = parsed.to_string();
+    let admin = Database::connect(&admin_url).await.expect("connect admin");
+    admin
+        .execute_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!("DROP DATABASE IF EXISTS {db_name}"),
+        ))
+        .await
+        .unwrap();
+    admin
+        .execute_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            format!("CREATE DATABASE {db_name}"),
+        ))
+        .await
+        .unwrap();
+    let seed_conn = Database::connect(&db_url).await.expect("connect test db");
+    apply_migrations(&seed_conn, false)
+        .await
+        .expect("apply migrations");
+
+    let temp = tempfile::TempDir::new().expect("tempdir");
+    struct BaseDirGuard(Option<std::ffi::OsString>);
+    impl Drop for BaseDirGuard {
+        fn drop(&mut self) {
+            unsafe {
+                match self.0.take() {
+                    Some(prev) => std::env::set_var("MEGA_BASE_DIR", prev),
+                    None => std::env::remove_var("MEGA_BASE_DIR"),
+                }
+            }
+        }
+    }
+    let _base_dir_guard = BaseDirGuard(std::env::var_os("MEGA_BASE_DIR"));
+    unsafe {
+        std::env::set_var("MEGA_BASE_DIR", temp.path().join("mega_base"));
+    }
+
+    let op_secret = "ox117-ai-client-recovery-secret";
+    let binding = GithubSyncBinding {
+        id: "bind-ox117".to_owned(),
+        path: "/project/ox117".to_owned(),
+        remote: "acme/ox117".to_owned(),
+    };
+    let sync_cfg = GithubSyncConfig {
+        enabled: true,
+        ssh_host: ssh_addr.to_string(),
+        ssh_user: "git".to_owned(),
+        ssh_host_key: host_pub,
+        ssh_key_ref: "vault://secret/config/default/github_sync/ssh_key#private_key".to_owned(),
+        bindings: vec![binding.clone()],
+        operator_tokens: vec![GithubSyncOperatorToken {
+            name: "ai-ops-recovery".to_owned(),
+            token: op_secret.to_owned(),
+            bindings: vec!["bind-ox117".to_owned()],
+            actions: vec!["status".to_owned(), "cursor_reset".to_owned()],
+        }],
+        ..GithubSyncConfig::default()
+    };
+
+    let mut cfg = isolated_config(temp.path().join("cfg"));
+    cfg.database.db_url = db_url;
+    cfg.database.db_type = "postgres".to_owned();
+    cfg.redis.url = gs_redis_url();
+    cfg.github_sync = sync_cfg.clone();
+    cfg.oauth = None;
+    cfg.monorepo.push_policy = PushPolicy::Trunk;
+    cfg.git.push_auth = Some(PushAuth::None);
+    cfg.git.ssh_receive_pack = Some(false);
+
+    let ctx = AppContext::new(cfg).await.expect("AppContext::new");
+
+    // Seed tree-consistent `/project/ox117`, initial `idle` cursor with `last_pushed = oid_old`,
+    // and one pending outbox row so the real background worker observes third OID `oid_third` and parks!
+    let outbox_row_id = {
+        ctx.storage
+            .git_service
+            .save_object_from_raw(bytes::Bytes::from(b1.data.clone()))
+            .await
+            .unwrap();
+        let mono = ctx.storage.mono_storage();
+        let root_ref = mono.get_main_ref("/").await.unwrap().expect("root ref");
+        let root_tree_model = mono
+            .get_tree_by_hash(&root_ref.ref_tree_hash)
+            .await
+            .unwrap()
+            .expect("root tree");
+        let root_tree = Tree::from_bytes(
+            &root_tree_model.sub_trees,
+            ObjectHash::from_str(&root_ref.ref_tree_hash).unwrap(),
+        )
+        .unwrap();
+        let project_tree = Tree::from_tree_items(vec![TreeItem {
+            mode: TreeItemMode::Tree,
+            id: ox117_tree.id,
+            name: "ox117".to_owned(),
+        }])
+        .unwrap();
+        let mut new_root_items = root_tree.tree_items.clone();
+        for item in &mut new_root_items {
+            if item.name == "project" {
+                item.id = project_tree.id;
+            }
+        }
+        let new_root_tree = Tree::from_tree_items(new_root_items).unwrap();
+        let root_commit_id = ObjectHash::from_str(&root_ref.ref_commit_hash).unwrap();
+        mono.save_mega_trees(vec![ox117_tree.clone()], c1.id, None)
+            .await
+            .unwrap();
+        mono.save_mega_commits(vec![c1.clone()], None)
+            .await
+            .unwrap();
+        mono.save_mega_trees(
+            vec![project_tree, new_root_tree.clone()],
+            root_commit_id,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let conn = mono.base.get_connection();
+        conn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE mega_refs SET ref_tree_hash = $1 WHERE path = '/' AND ref_name = $2 AND is_cl = false",
+            [new_root_tree.id.to_string().into(), MEGA_BRANCH_NAME.into()],
+        ))
+        .await
+        .unwrap();
+        let identity = BindingIdentitySnapshot::capture(&sync_cfg, &binding);
+        conn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO github_sync_cursor \
+                 (binding_id, path, remote, last_pushed, generation, state, config_identity) \
+             VALUES ('bind-ox117', '/project/ox117', 'acme/ox117', $1, 1, 'idle', $2)",
+            [
+                oid_old.clone().into(),
+                identity.config_identity.clone().into(),
+            ],
+        ))
+        .await
+        .unwrap();
+        conn.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO mega_refs (id, path, ref_name, ref_commit_hash, ref_tree_hash, created_at, updated_at, is_cl) \
+             VALUES (11701, '/project/ox117', $1, $2, $3, now(), now(), false)",
+            [
+                MEGA_BRANCH_NAME.into(),
+                c1_hex.clone().into(),
+                ox117_tree.id.to_string().into(),
+            ],
+        ))
+        .await
+        .unwrap();
+
+        let cand = OutboxRowCandidate::new(
+            identity,
+            oid_old.clone(),
+            c1_hex.clone(),
+            OutboxEventKind::Upsert,
+        )
+        .validate(HashKind::Sha1)
+        .unwrap();
+        let txn = conn.begin().await.unwrap();
+        let inserted = GithubSyncOutboxStorage::insert_in_txn(&txn, 11701, &cand)
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+        inserted.model().row_id
+    };
+
+    let free_port = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+    let shutdown = ctx.service_shutdown.clone();
+    let storage_ref = ctx.storage.clone();
+    let http_task = tokio::spawn(async move {
+        start_http(
+            ctx,
+            CommonHttpOptions {
+                host: "127.0.0.1".to_owned(),
+                port: free_port,
+            },
+        )
+        .await
+    });
+
+    let base_url = format!("http://127.0.0.1:{free_port}");
+    let ai_client = FakeQ7OperatorClient::new(&base_url, op_secret);
+
+    // AC-1: Poll Q7 HTTP `/status` until real worker detects third OID `oid_third` and parks!
+    let park_deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let parked_status = loop {
+        if let Ok(resp) = ai_client
+            .http
+            .get(format!(
+                "{base_url}/api/v1/github-sync/bindings/bind-ox117/status"
+            ))
+            .bearer_auth(op_secret)
+            .send()
+            .await
+            && resp.status() == reqwest::StatusCode::OK
+        {
+            let body: serde_json::Value = resp.json().await.expect("status json");
+            if body["state"] == "parked" {
+                break body;
+            }
+        }
+        assert!(
+            tokio::time::Instant::now() < park_deadline,
+            "worker did not park binding after observing third OID"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    assert_eq!(parked_status["binding_id"], "bind-ox117");
+    assert_eq!(parked_status["state"], "parked");
+    assert_eq!(parked_status["reason"], "remote_diverged");
+    assert_eq!(parked_status["local_main_oid"], c1_hex);
+    assert_eq!(parked_status["cursor"]["last_pushed"], oid_old);
+    let parked_gen = parked_status["cursor"]["generation"]
+        .as_i64()
+        .expect("parked generation");
+    assert!(parked_gen >= 2);
+
+    // Mark the trigger outbox row completed so post-reset background ticks stay deterministic.
+    {
+        let mono = storage_ref.mono_storage();
+        mono.base
+            .get_connection()
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE github_sync_outbox SET completed_at = now() WHERE row_id = $1",
+                [outbox_row_id.into()],
+            ))
+            .await
+            .unwrap();
+    }
+
+    // AC-4 (negative case 1): Before alignment, mismatched tips fail closed with 409.
+    let (s409_before, err_before) = ai_client
+        .post_cursor_reset(
+            "bind-ox117",
+            &OperatorExpectedTipsRequest {
+                expected_remote_tip: oid_third.clone(),
+                expected_local_oid: c1_hex.clone(),
+                expected_generation: Some(parked_gen),
+            },
+        )
+        .await;
+    assert_eq!(s409_before, reqwest::StatusCode::CONFLICT);
+    assert_eq!(err_before["code"], "precondition_mismatch");
+
+    // AC-2: Test aligns remote tip out-of-band to match local `c1_hex`.
+    *tip.lock().unwrap() = c1_hex.clone();
+
+    // AC-4 (negative case 2): Stale `expected_remote_tip` (`oid_third`) still fails with 409!
+    let (s409_stale, err_stale) = ai_client
+        .post_cursor_reset(
+            "bind-ox117",
+            &OperatorExpectedTipsRequest {
+                expected_remote_tip: oid_third.clone(),
+                expected_local_oid: c1_hex.clone(),
+                expected_generation: Some(parked_gen),
+            },
+        )
+        .await;
+    assert_eq!(s409_stale, reqwest::StatusCode::CONFLICT);
+    assert_eq!(err_stale["code"], "precondition_mismatch");
+
+    // AC-2: Valid `cursor-reset` with fresh aligned `expected_remote_tip` & `expected_local_oid` -> 200!
+    let (s200_reset, reset_json) = ai_client
+        .post_cursor_reset(
+            "bind-ox117",
+            &OperatorExpectedTipsRequest {
+                expected_remote_tip: c1_hex.clone(),
+                expected_local_oid: c1_hex.clone(),
+                expected_generation: Some(parked_gen),
+            },
+        )
+        .await;
+    assert_eq!(s200_reset, reqwest::StatusCode::OK, "body={reset_json}");
+    assert_eq!(reset_json["state"], "idle");
+    assert_eq!(reset_json["last_pushed"], c1_hex);
+    assert_eq!(reset_json["generation"], parked_gen + 1);
+    assert_eq!(reset_json["outcome"], "cursor_reset");
+
+    // AC-3: Fake client reads `state = "idle"` via Q7 HTTP `/status`!
+    let (s200_idle, idle_status) = ai_client.get_status("bind-ox117").await;
+    assert_eq!(s200_idle, reqwest::StatusCode::OK);
+    assert_eq!(idle_status["state"], "idle");
+    assert!(idle_status["reason"].is_null());
+    assert_eq!(idle_status["local_main_oid"], c1_hex);
+    assert_eq!(idle_status["cursor"]["last_pushed"], c1_hex);
+    assert!(idle_status["cursor"]["in_flight_new_oid"].is_null());
+    assert_eq!(idle_status["cursor"]["generation"], parked_gen + 1);
+
+    // Zero receive-pack update commands were sent during third-OID park or cursor-reset!
+    assert!(
+        sessions.lock().unwrap().iter().all(|b| b.is_empty()),
+        "park -> align -> cursor-reset must never send receive-pack commands"
+    );
+
+    shutdown.cancel();
+    let http_res = tokio::time::timeout(Duration::from_secs(10), http_task)
+        .await
+        .expect("http shutdown bounded join")
+        .expect("no panic");
+    assert!(http_res.is_ok(), "http shutdown failed: {http_res:?}");
+
+    drop(storage_ref);
+    drop(seed_conn);
+    drop_worker_db(&db_name).await;
+    mega2_core::github_sync::clear_held();
+}

@@ -558,3 +558,7 @@ N>1 squash 对齐两例并增加 I3；其他缺省配置下的 trunk 用例仍�
 ### Fake Q7 operator auth & stale-tip contract (`OX-82`)
 
 `tests/integration_github_sync.rs::ai_operator_auth_and_stale_tip_contract` introduces `FakeQ7OperatorClient` (Q7 HTTP only, zero direct cursor access) and proves against live `start_http` + fake SSH that: (1) unauthenticated requests return `401`, (2) `cursor_reset`-only scope requesting `force` returns `403`, and (3) stale `expected_remote_tip` / `expected_local_oid` on `cursor-reset` or `force` return `409` without mutating the persisted cursor or sending receive-pack commands. Scope boundary (`OX-108` / `DEFER-OX-03`): local Q7 contract feasibility only; does not implement or claim completion of any real external AI consumer (`PT-16`).
+
+### Fake Q7 operator park -> align -> reset sequence (`OX-117`)
+
+`tests/integration_github_sync.rs::ai_operator_park_align_reset_contract` reuses `FakeQ7OperatorClient` against live `start_http` + real background `GithubSyncWorker` + fake SSH: the worker parks on a third remote OID (`remote_diverged`), the fake client reads `parked` over Q7 `/status`, stale-tip resets return `409` both before and after out-of-band remote alignment, a fresh aligned `cursor-reset` returns `200` with zero receive-pack commands, and subsequent `/status` reads `idle` with updated `cursor.last_pushed` and `generation`. Real external AI operator integration remains deferred under `DEFER-OX-03`.
