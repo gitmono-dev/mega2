@@ -1799,6 +1799,189 @@ print(json.dumps({
 '
 }
 
+# OX-160 AC-1..AC-4: One-time cross-process CAS write-ahead manifest gate before
+# deploy-key POST. Under an exclusive flock on `.key_post_cas.lock`, verifies the
+# persisted OX-168 `not_attempted` state for the exact run_uuid/repo_id, durably
+# writes `unknown_after_request` to the same 0600 manifest (fsync file + atomic
+# rename + fsync dir), and grants the single CAS winner exactly one POST permit.
+# Losers, non-initial states (unknown/confirmed), cross-run inputs, and any
+# persistence failure emit zero key POSTs.
+acquire_key_post_write_ahead_permit_from_stdin() {
+    local invoke_post="${MEGA_TEST_GITHUB_INVOKE_KEY_POST:-0}"
+    if [[ "$invoke_post" == "1" ]]; then
+        require_live_opt_in
+        require_live_pat_present
+        require_loopback_api_base_while_dispatch_disabled
+    fi
+
+    MEGA_INVOKE_KEY_POST="$invoke_post" \
+    MEGA_API_BASE="${MEGA_TEST_GITHUB_API_BASE:-}" \
+    MEGA_FAULT_STEP="${MEGA_TEST_GITHUB_FAULT_KEY_CAS_STEP:-}" \
+    python3 -c '
+import fcntl, json, os, sys, urllib.error, urllib.request, uuid
+
+invoke_post = os.environ.get("MEGA_INVOKE_KEY_POST") == "1"
+api_base = os.environ.get("MEGA_API_BASE", "").rstrip("/")
+fault_step = os.environ.get("MEGA_FAULT_STEP", "")
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=key_post_write_ahead guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+def fsync_dir(path):
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+manifest_path = env.get("manifest_path")
+expected_uuid = env.get("expected_run_uuid")
+expected_repo_id = env.get("expected_repo_id")
+if (
+    not isinstance(manifest_path, str) or not os.path.isfile(manifest_path)
+    or not isinstance(expected_uuid, str) or not expected_uuid
+    or type(expected_repo_id) is not int or expected_repo_id <= 0
+):
+    fail("invalid_cas_input")
+
+run_dir = os.path.dirname(os.path.abspath(manifest_path))
+lock_path = os.path.join(run_dir, ".key_post_cas.lock")
+
+old_umask = os.umask(0o077)
+try:
+    lock_fd = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(lock_fd, fcntl.LOCK_EX)
+        try:
+            with open(manifest_path, "r", encoding="utf-8") as fh:
+                manifest = json.load(fh)
+        except Exception:
+            fail("corrupt_manifest")
+
+        if not isinstance(manifest, dict):
+            fail("corrupt_manifest")
+
+        # Cross-run / repo identity check.
+        if manifest.get("run_uuid") != expected_uuid:
+            fail("cross_run_cas_rejected")
+        if manifest.get("repo_id_state") != "confirmed_201" or manifest.get("repo_id") != expected_repo_id:
+            fail("repo_identity_mismatch")
+
+        # AC-1 & AC-4: Must strictly be OX-168 typed `not_attempted` state.
+        rec = manifest.get("key_state_record")
+        if (
+            manifest.get("key_id_state") != "not_attempted"
+            or not isinstance(rec, dict)
+            or rec.get("kind") != "DeployKeyNotAttemptedState"
+            or rec.get("state") != "not_attempted"
+            or rec.get("run_uuid") != expected_uuid
+            or rec.get("repo_id") != expected_repo_id
+        ):
+            fail("cas_lost_or_not_initial")
+
+        # AC-2: Persist write-ahead `unknown_after_request` durably BEFORE granting POST permit.
+        permit_id = str(uuid.uuid4())
+        updated = dict(manifest)
+        updated["key_id_state"] = "unknown_after_request"
+        updated["key_id"] = None
+        updated["key_state_record"] = {
+            "kind": "DeployKeyUnknownAfterRequestState",
+            "state": "unknown_after_request",
+            "run_uuid": expected_uuid,
+            "repo_id": expected_repo_id,
+            "permit_id": permit_id,
+        }
+
+        tmp_path = os.path.join(run_dir, f".manifest.json.keycas.{os.getpid()}")
+        payload_bytes = (json.dumps(updated, sort_keys=True) + "\n").encode("utf-8")
+
+        if fault_step == "temp_write":
+            fail("temp_write_failed")
+        fd = os.open(tmp_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, payload_bytes)
+            if fault_step == "temp_file_fsync":
+                fail("temp_file_fsync_failed")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+        if fault_step == "atomic_rename":
+            fail("atomic_rename_failed")
+        if fault_step == "run_dir_fsync":
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+            fail("run_dir_fsync_failed")
+
+        os.replace(tmp_path, manifest_path)
+        fsync_dir(run_dir)
+    finally:
+        fcntl.flock(lock_fd, fcntl.LOCK_UN)
+        os.close(lock_fd)
+finally:
+    os.umask(old_umask)
+
+# AC-3: CAS winner now holds the single POST permit.
+post_status = None
+post_sent = 0
+if invoke_post:
+    token = os.environ["MEGA_TEST_GITHUB_TOKEN"]
+    owner = manifest["canonical_owner"]
+    repo_name = manifest["repo_name"]
+    req_path = f"/repos/{owner}/{repo_name}/keys"
+    body = json.dumps({
+        "title": f"mega2-gs-live-{expected_uuid}",
+        "key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl",
+        "read_only": False,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        f"{api_base}{req_path}",
+        data=body,
+        method="POST",
+        headers={
+            "Authorization": f"Bearer {token}",
+            "Accept": "application/vnd.github+json",
+            "Content-Type": "application/json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "mega2-github-sync-live-harness",
+        },
+    )
+    post_sent = 1
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            post_status = resp.status
+    except urllib.error.HTTPError as exc:
+        post_status = exc.code
+    except Exception:
+        fail("key_post_transport_error")
+
+print(json.dumps({
+    "kind": "KeyPostWriteAheadPermit",
+    "cas_won": True,
+    "key_post_permitted": True,
+    "permit_id": permit_id,
+    "run_uuid": expected_uuid,
+    "repo_id": expected_repo_id,
+    "manifest_path": os.path.abspath(manifest_path),
+    "post_sent": post_sent,
+    "post_status": post_status,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -1812,7 +1995,7 @@ main() {
     local arg_run_uuid=""
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest)
+            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof|--guard-repo-get-payload|--guard-manual-cleanup-target|--register-deploy-key-adapter|--guard-official-host-pin|--cleanup-local-private-key|--cleanup-local-vault-secret|--held-open-failure-handoff|--build-precreate-manifest-draft|--build-precreate-manifest-safe-dto|--persist-precreate-manifest-gate|--commit-create-201-manifest|--admit-confirmed-repo-target|--init-key-not-attempted-manifest|--acquire-key-post-write-ahead-permit)
                 mode="$1"
                 shift
                 ;;
@@ -1890,6 +2073,10 @@ main() {
     fi
     if [[ "$mode" == "--init-key-not-attempted-manifest" ]]; then
         init_key_not_attempted_manifest_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--acquire-key-post-write-ahead-permit" ]]; then
+        acquire_key_post_write_ahead_permit_from_stdin
         exit 0
     fi
 
