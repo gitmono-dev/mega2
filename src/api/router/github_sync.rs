@@ -477,6 +477,68 @@ impl OperatorAuditRecord {
     }
 }
 
+/// Defense-in-depth redaction applied when rendering `OperatorAuditRecord`
+/// fields for `Serialize` and `Debug` (`OX-154` AC-1..AC-8).
+fn safe_audit_label(raw: &str) -> &str {
+    let lowered = raw.to_ascii_lowercase();
+    let has_forbidden = raw.is_empty()
+        || raw.len() > 128
+        || raw
+            .bytes()
+            .any(|b| b.is_ascii_control() || b == b'\n' || b == b'\r')
+        || [
+            "ghp_",
+            "github_pat_",
+            "gho_",
+            "begin ",
+            "private key",
+            "openssh",
+            "bearer ",
+            "basic ",
+            "vault://",
+            "stderr",
+            "fatal:",
+            "remote:",
+        ]
+        .iter()
+        .any(|needle| lowered.contains(needle));
+    if has_forbidden { "[REDACTED]" } else { raw }
+}
+
+impl Serialize for OperatorAuditRecord {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        use serde::ser::SerializeStruct;
+        let mut state = serializer.serialize_struct("OperatorAuditRecord", 5)?;
+        state.serialize_field("actor_name", safe_audit_label(&self.actor_name))?;
+        state.serialize_field("binding_id", safe_audit_label(&self.binding_id))?;
+        state.serialize_field("action", self.action.as_str())?;
+        state.serialize_field(
+            "idempotency_key",
+            safe_audit_label(self.idempotency_key.as_str()),
+        )?;
+        state.serialize_field("outcome_code", self.outcome_code.as_str())?;
+        state.end()
+    }
+}
+
+impl std::fmt::Debug for OperatorAuditRecord {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OperatorAuditRecord")
+            .field("actor_name", &safe_audit_label(&self.actor_name))
+            .field("binding_id", &safe_audit_label(&self.binding_id))
+            .field("action", &self.action.as_str())
+            .field(
+                "idempotency_key",
+                &safe_audit_label(self.idempotency_key.as_str()),
+            )
+            .field("outcome_code", &self.outcome_code.as_str())
+            .finish()
+    }
+}
+
 /// Mount `[github_sync]` operator HTTP routes under `/api/v1` (`OX-15`).
 pub fn routers() -> OpenApiRouter<MonoApiServiceState> {
     OpenApiRouter::new().routes(routes!(get_binding_status))
@@ -1522,6 +1584,111 @@ mod tests {
                 OperatorAuditIdempotencyKey::parse(bad).is_err(),
                 "must reject unvalidated diagnostic/secret input: {bad:?}"
             );
+        }
+    }
+
+    /// `OX-154` VER-1 (AC-1..AC-8):
+    /// Verifies BOTH `Serialize` (AC-1..4) and `Debug` (AC-5..8) outputs of
+    /// `OperatorAuditRecord` never emit raw operator tokens, GitHub PATs,
+    /// SSH private keys, or raw stderr diagnostics.
+    #[test]
+    fn operator_audit_dto_output_redaction() {
+        use super::{
+            AuthorizedOperator, OperatorAuditIdempotencyKey, OperatorAuditOutcomeCode,
+            OperatorAuditRecord, authorize_operator_request,
+        };
+
+        let raw_token = "ox154-raw-operator-secret-token";
+        let raw_pat = "ghp_Ox154SecretPatValue9999999999";
+        let raw_private_key = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE=\n-----END OPENSSH PRIVATE KEY-----";
+        let raw_stderr = "remote: fatal: unpack failed with internal trace";
+
+        let sync_cfg = GithubSyncConfig {
+            enabled: true,
+            bindings: vec![GithubSyncBinding {
+                id: "core".to_owned(),
+                path: "/project/core".to_owned(),
+                remote: "acme/core".to_owned(),
+            }],
+            operator_tokens: vec![GithubSyncOperatorToken {
+                name: "ops-sec".to_owned(),
+                token: raw_token.to_owned(),
+                bindings: vec!["core".to_owned()],
+                actions: vec!["abort".to_owned()],
+            }],
+            ..GithubSyncConfig::default()
+        };
+
+        let actor = authorize_operator_request(
+            &sync_cfg,
+            &bearer_headers(raw_token),
+            "core",
+            GithubSyncOperatorAction::Abort,
+        )
+        .expect("authorized");
+        let key = OperatorAuditIdempotencyKey::parse("abort:core:gen-5").expect("valid key");
+        let record = OperatorAuditRecord::new(&actor, key, OperatorAuditOutcomeCode::Aborted);
+
+        let serialized = serde_json::to_string(&record).expect("serialize audit record");
+        let debug_text = format!("{record:?}");
+
+        // Exact 5 allowlisted keys in JSON output.
+        let val: serde_json::Value = serde_json::from_str(&serialized).unwrap();
+        let mut keys: Vec<&str> = val
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            vec![
+                "action",
+                "actor_name",
+                "binding_id",
+                "idempotency_key",
+                "outcome_code",
+            ]
+        );
+
+        // AC-1..4: Serialize never contains raw token, PAT, private key, or stderr.
+        assert!(!serialized.contains(raw_token), "AC-1: {serialized}");
+        assert!(!serialized.contains(raw_pat), "AC-2: {serialized}");
+        assert!(!serialized.contains(raw_private_key), "AC-3: {serialized}");
+        assert!(!serialized.contains(raw_stderr), "AC-4: {serialized}");
+
+        // AC-5..8: Debug never contains raw token, PAT, private key, or stderr.
+        assert!(!debug_text.contains(raw_token), "AC-5: {debug_text}");
+        assert!(!debug_text.contains(raw_pat), "AC-6: {debug_text}");
+        assert!(!debug_text.contains(raw_private_key), "AC-7: {debug_text}");
+        assert!(!debug_text.contains(raw_stderr), "AC-8: {debug_text}");
+
+        // Defense-in-depth: even if a synthetic actor_name contains any forbidden pattern,
+        // both Serialize and Debug redact it to `[REDACTED]`.
+        for (label, tainted) in [
+            ("pat", raw_pat),
+            ("private_key", raw_private_key),
+            ("stderr", raw_stderr),
+            ("bearer", "Bearer ox154-leaked"),
+        ] {
+            let tainted_actor = AuthorizedOperator {
+                actor_name: tainted.to_owned(),
+                binding_id: "core".to_owned(),
+                action: GithubSyncOperatorAction::Abort,
+            };
+            let k = OperatorAuditIdempotencyKey::parse("abort:core:gen-6").unwrap();
+            let rec =
+                OperatorAuditRecord::new(&tainted_actor, k, OperatorAuditOutcomeCode::Aborted);
+            let s = serde_json::to_string(&rec).unwrap();
+            let d = format!("{rec:?}");
+            assert!(!s.contains(tainted), "Serialize leaked {label}: {s}");
+            assert!(
+                s.contains("[REDACTED]"),
+                "Serialize must redact {label}: {s}"
+            );
+            assert!(!d.contains(tainted), "Debug leaked {label}: {d}");
+            assert!(d.contains("[REDACTED]"), "Debug must redact {label}: {d}");
         }
     }
 }
