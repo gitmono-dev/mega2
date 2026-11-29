@@ -13197,3 +13197,131 @@ async fn live_repo_identity_payload_guard() {
         );
     }
 }
+
+/// `OX-225` VER-1 (AC-1..AC-5):
+/// - Extends `OX-42` `RepoIdentityCore` with non-empty `node_id` strictly from
+///   the same-run create=201 payload to seal `RepoIdentityProof`.
+/// - Rejects empty/missing `node_id`, GET-sourced `node_id`, substituted
+///   `node_id`, and cross-run forgery, returning `null` with zero network I/O.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_repo_create_node_id_proof() {
+    use std::io::Write;
+
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let script = manifest_dir.join("scripts/github-sync-live.sh");
+
+    let run_mode = |mode: &str, input: serde_json::Value| -> (bool, String, String) {
+        let mut child = std::process::Command::new(&script)
+            .arg(mode)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn guard");
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(input.to_string().as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().expect("wait guard");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+
+    let uuid = "22222222-3333-4444-8555-666666666666";
+    let repo_name = format!("mega2-gs-live-{uuid}");
+    let raw_201 = serde_json::json!({
+        "id": 225001,
+        "node_id": "R_kgDOOX225REAL",
+        "name": repo_name,
+        "full_name": format!("Alice-Dev/{repo_name}"),
+        "owner": { "login": "Alice-Dev" }
+    });
+
+    // Step 1: Produce OX-42 RepoIdentityCore.
+    let (ok_core, core_stdout, core_stderr) = run_mode(
+        "--guard-repo-identity-core",
+        serde_json::json!({
+            "source": "create_201",
+            "http_status": 201,
+            "run_uuid": uuid,
+            "expected_owner": "Alice-Dev",
+            "expected_repo_name": repo_name,
+            "payload": raw_201,
+        }),
+    );
+    assert!(ok_core, "stderr={core_stderr}");
+    let core: serde_json::Value = serde_json::from_str(&core_stdout).expect("core json");
+
+    // AC-1..AC-3: Valid same-run create=201 payload seals RepoIdentityProof with exact node_id.
+    let (ok_proof, proof_stdout, proof_stderr) = run_mode(
+        "--guard-repo-identity-proof",
+        serde_json::json!({
+            "core": core,
+            "payload_source": "create_201",
+            "payload_run_uuid": uuid,
+            "payload": raw_201,
+        }),
+    );
+    assert!(ok_proof, "stderr={proof_stderr}");
+    let proof: serde_json::Value = serde_json::from_str(&proof_stdout).expect("proof json");
+    assert_eq!(proof["kind"], "RepoIdentityProof");
+    assert_eq!(proof["repo_id"], 225001);
+    assert_eq!(proof["node_id"], "R_kgDOOX225REAL");
+    assert_eq!(proof["run_uuid"], uuid);
+
+    // AC-2, AC-4, AC-5: Empty node_id, GET source, substituted node_id, and cross-run forgery fail.
+    let rejections = [
+        (
+            "missing_or_empty_node_id",
+            serde_json::json!({
+                "core": core,
+                "payload_source": "create_201",
+                "payload_run_uuid": uuid,
+                "payload": { "id": 225001, "node_id": "", "name": repo_name },
+            }),
+        ),
+        (
+            "non_create_201_source",
+            serde_json::json!({
+                "core": core,
+                "payload_source": "get_repo",
+                "payload_run_uuid": uuid,
+                "payload": raw_201,
+            }),
+        ),
+        (
+            "substituted_node_id",
+            serde_json::json!({
+                "core": core,
+                "payload_source": "create_201",
+                "payload_run_uuid": uuid,
+                "payload": raw_201,
+                "claimed_node_id": "R_kgDOFORGED",
+            }),
+        ),
+        (
+            "cross_run_mismatch",
+            serde_json::json!({
+                "core": core,
+                "payload_source": "create_201",
+                "payload_run_uuid": "99999999-8888-4777-8666-555555555555",
+                "payload": raw_201,
+            }),
+        ),
+    ];
+
+    for (expected_reason, input) in rejections {
+        let (ok, stdout, stderr) = run_mode("--guard-repo-identity-proof", input);
+        assert!(!ok, "case {expected_reason} must fail");
+        assert_eq!(stdout.trim(), "null");
+        assert!(
+            stderr.contains(&format!("guard_reason={expected_reason}")),
+            "expected {expected_reason} in stderr: {stderr}"
+        );
+    }
+}

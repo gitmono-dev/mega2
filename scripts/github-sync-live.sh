@@ -394,6 +394,86 @@ print(json.dumps({
 '
 }
 
+# OX-225 AC-1..AC-5: Pure create=201 Node ID extension consuming ONLY OX-42
+# RepoIdentityCore and the same-run create=201 payload to seal RepoIdentityProof.
+# Rejects empty/missing node_id, GET payloads, cross-run payloads, and substituted
+# node_ids. Sends zero REST requests.
+guard_repo_identity_proof_from_stdin() {
+    python3 -c '
+import json, sys
+
+def fail(reason):
+    print("null")
+    print(f"guard_stage=repo_identity_proof guard_reason={reason}", file=sys.stderr)
+    sys.exit(4)
+
+try:
+    env = json.loads(sys.stdin.read())
+except Exception:
+    fail("invalid_envelope_json")
+
+if not isinstance(env, dict):
+    fail("invalid_envelope_type")
+
+# AC-1: Must consume OX-42 same-run create=201 RepoIdentityCore.
+core = env.get("core")
+if not isinstance(core, dict) or core.get("kind") != "RepoIdentityCore" or core.get("source") != "create_201":
+    fail("invalid_core_proof")
+
+core_run_uuid = core.get("run_uuid")
+core_repo_id = core.get("repo_id")
+core_owner = core.get("owner")
+core_repo_name = core.get("repo_name")
+core_full_name = core.get("full_name")
+if (
+    not isinstance(core_run_uuid, str) or not core_run_uuid
+    or type(core_repo_id) is not int or core_repo_id <= 0
+    or not isinstance(core_owner, str) or not core_owner
+    or not isinstance(core_repo_name, str) or not core_repo_name
+    or not isinstance(core_full_name, str) or not core_full_name
+):
+    fail("incomplete_core_proof")
+
+# AC-4: GET payloads or other non-create=201 sources cannot enter proof construction.
+if env.get("payload_source") != "create_201":
+    fail("non_create_201_source")
+
+# AC-5: Same-run & same-repo binding check (blocks cross-run forgery).
+payload_run_uuid = env.get("payload_run_uuid")
+if payload_run_uuid != core_run_uuid:
+    fail("cross_run_mismatch")
+
+payload = env.get("payload")
+if not isinstance(payload, dict):
+    fail("invalid_payload_type")
+if type(payload.get("id")) is not int or payload.get("id") != core_repo_id:
+    fail("payload_repo_id_mismatch")
+if payload.get("name") != core_repo_name:
+    fail("payload_repo_name_mismatch")
+
+# AC-2: Raw create=201 node_id must be non-empty non-whitespace string.
+node_id = payload.get("node_id")
+if not isinstance(node_id, str) or not node_id.strip() or node_id != node_id.strip():
+    fail("missing_or_empty_node_id")
+
+# AC-3 & AC-5: Reject any claimed/substituted node_id differing from raw 201 value.
+if "claimed_node_id" in env and env["claimed_node_id"] is not None:
+    if env["claimed_node_id"] != node_id:
+        fail("substituted_node_id")
+
+print(json.dumps({
+    "kind": "RepoIdentityProof",
+    "source": "create_201",
+    "run_uuid": core_run_uuid,
+    "repo_id": core_repo_id,
+    "node_id": node_id,
+    "owner": core_owner,
+    "repo_name": core_repo_name,
+    "full_name": core_full_name,
+}))
+'
+}
+
 usage() {
     cat >&2 <<'EOF'
 Usage: scripts/github-sync-live.sh [--worker-first-push | --worker-incremental-push | --live]
@@ -406,7 +486,7 @@ main() {
     local mode="--live"
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core)
+            --worker-first-push|--worker-incremental-push|--live|--preflight-namespace-kind|--preflight-route|--preflight-repo-identity|--probe-personal-identity|--verify-personal-owner|--create-repo-adapter|--guard-repo-identity-core|--guard-repo-identity-proof)
                 mode="$1"
                 shift
                 ;;
@@ -421,9 +501,13 @@ main() {
         esac
     done
 
-    # Pure offline guard modes (OX-42) require no network and validate stdin directly.
+    # Pure offline guard modes (OX-42, OX-225) require no network and validate stdin directly.
     if [[ "$mode" == "--guard-repo-identity-core" ]]; then
         guard_repo_identity_core_from_stdin
+        exit 0
+    fi
+    if [[ "$mode" == "--guard-repo-identity-proof" ]]; then
+        guard_repo_identity_proof_from_stdin
         exit 0
     fi
 
