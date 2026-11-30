@@ -22070,6 +22070,17 @@ async fn live_operator_preflight_matches_personal_owner() {
     assert_eq!(v["namespace_authority"], "personal-owner");
     assert_eq!(v["scopes"], serde_json::json!(["delete_repo", "repo"]));
 
+    // 2026-11-30 owner amendment: superset scopes containing both delete_repo and repo are accepted.
+    {
+        let mut p_sup = base();
+        p_sup["artifact"]["scopes"] = serde_json::json!(["repo", "delete_repo", "read:org"]);
+        let (ok_sup, _, err_sup) = run_match(p_sup);
+        assert!(
+            ok_sup,
+            "superset scopes containing required pair must pass: {err_sup}"
+        );
+    }
+
     let mut bad_cases: Vec<(&str, serde_json::Value, &str)> = Vec::new();
     {
         let mut p = base();
@@ -22088,8 +22099,13 @@ async fn live_operator_preflight_matches_personal_owner() {
     }
     {
         let mut p = base();
-        p["artifact"]["scopes"] = serde_json::json!(["repo", "delete_repo", "admin:org"]);
-        bad_cases.push(("extra_scope", p, "scopes_exact_set_mismatch"));
+        p["artifact"]["scopes"] = serde_json::json!(["repo"]);
+        bad_cases.push(("missing_delete_repo", p, "scopes_exact_set_mismatch"));
+    }
+    {
+        let mut p = base();
+        p["artifact"]["scopes"] = serde_json::json!(["delete_repo"]);
+        bad_cases.push(("missing_repo", p, "scopes_exact_set_mismatch"));
     }
     {
         let mut p = base();

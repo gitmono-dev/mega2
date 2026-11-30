@@ -5940,10 +5940,13 @@ else:
     if expected["namespace_authority"] != "org-admin-create-delete-verified":
         fail("org_authority_must_be_verified_label")
 
-# AC-8: Deduplicated sorted scopes of BOTH expected and artifact must equal ["delete_repo", "repo"] exactly.
-exp_scopes = sorted(set(expected["scopes"]))
-art_scopes = sorted(set(artifact["scopes"]))
-if exp_scopes != EXPECTED_SCOPES or art_scopes != EXPECTED_SCOPES or art_scopes != exp_scopes:
+# AC-8 (2026-11-30 owner genedna amendment): Both expected and artifact scopes
+# MUST contain the required minimum set {"delete_repo", "repo"} (missing either
+# is rejected; additional scopes on the operator PAT are permitted).
+required_scopes = set(EXPECTED_SCOPES)
+exp_scopes = set(expected["scopes"])
+art_scopes = set(artifact["scopes"])
+if not required_scopes.issubset(exp_scopes) or not required_scopes.issubset(art_scopes):
     fail("scopes_exact_set_mismatch")
 
 print(json.dumps({
