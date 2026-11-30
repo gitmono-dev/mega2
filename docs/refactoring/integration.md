@@ -560,3 +560,12 @@ N>1 squash 对齐两例并增加 I3；其他缺省配置下的 trunk 用例仍�
 - `storage_only_route_snapshot`：基于 `config/config-storage-only.toml`（`oci.enabled=true`、`views.enabled=false`、`traces.enabled=false`）断言 storage-only 37 路由集合与 BRH-01 基线 SHA-256（`f8c9e0b872b711d6513699360cf390171283c366e95d75a5beb691267d7d1d60`）完全一致（`--features fastcdc` 时另精确匹配 13 条 media 路由）。
 
 验证命令：`source .env.test && cargo test -p mega2 --lib 'server::'` 与 `source .env.test && cargo test -p mega2 --features fastcdc --lib 'server::'`。
+
+### Review MST/2 与 FastCDC Media 逐端点匿名 401 运行时守卫（BRH-33）
+
+`src/server/http_server.rs` 的 `#[cfg(test)]` 模块经完整装配 `http_server::app()` 对两类非 Phase 2 逐端点实测的 review 写入口执行匿名拒绝 401 回归守卫：
+
+- **MST/2 三写入口**（review、`mst2.enabled=true`、`mst2.auth_token` 已配置）：`review_mst2_resolve_rejects_anonymous_401`（`POST /api/v2/snapshots/resolve`）、`review_mst2_lease_renew_rejects_anonymous_401`（`POST /api/v2/snapshots/leases/{lease_id}/renew`）、`review_mst2_lease_release_rejects_anonymous_401`（`DELETE /api/v2/snapshots/leases/{lease_id}`）。
+- **`fastcdc` media 五写入口**（`#[cfg(feature = "fastcdc")]`）：`review_media_prepare_rejects_anonymous_401`（`POST /api/v1/lfs/libra/media/v1/manifests`）、`review_media_put_page_rejects_anonymous_401`（`PUT .../pages/{page_no}`）、`review_media_seal_rejects_anonymous_401`（`POST .../seal`）、`review_media_upload_chunk_rejects_anonymous_401`（`PUT .../chunks/{chunk_hash}`）、`review_media_finalize_rejects_anonymous_401`（`POST .../finalize`）。
+
+验证命令：`source .env.test && cargo test -p mega2 --lib 'server::'` 与 `source .env.test && cargo test -p mega2 --features fastcdc --lib 'server::'`。

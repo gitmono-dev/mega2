@@ -3146,4 +3146,288 @@ mod tests {
             );
         }
     }
+
+    // ------------------------------------------------------------------
+    // BRH-33: MST/2 & fastcdc media endpoint-by-endpoint anonymous 401 guards
+    // ------------------------------------------------------------------
+
+    async fn review_guard_app() -> (tempfile::TempDir, Router) {
+        use tokio_util::sync::CancellationToken;
+
+        use crate::{
+            config::{OAuthConfig, reload::ConfigHandle},
+            contract::vault::integration::vault_core::VaultCore,
+            jupiter::{
+                service::{lfs_service::LfsService, storage_event_emitter::StorageEventEmitter},
+                storage::object_storage::mock_object_storage,
+                tests::test_storage_with_config,
+            },
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir for review_guard_app");
+        let mut config = Config::mock();
+        config.monorepo.push_policy = PushPolicy::Review;
+        config.git.anonymous_access = true;
+        config.oauth = Some(OAuthConfig {
+            website_api_base_url: "http://127.0.0.1:3000".to_owned(),
+            ..OAuthConfig::default()
+        });
+        config.mst2.enabled = true;
+        config.mst2.instance_uuid = Some("12345678-1234-4234-9234-123456789abc".to_owned());
+        config.mst2.auth_token = Some("brh33-review-mst2-token".to_owned());
+
+        let mut storage = test_storage_with_config(temp.path(), config.clone()).await;
+        storage.lfs_service = LfsService {
+            lfs_storage: storage.lfs_db_storage(),
+            obj_storage: mock_object_storage(),
+            storage_event_emitter: StorageEventEmitter::disabled(),
+        };
+
+        let redis_url = std::env::var("MEGA_REDIS__URL")
+            .unwrap_or_else(|_| "redis://127.0.0.1:16379".to_owned());
+        let connection = ::redis::aio::ConnectionManager::new_lazy_with_config(
+            ::redis::Client::open(redis_url).expect("open redis client"),
+            ::redis::aio::ConnectionManagerConfig::new(),
+        )
+        .expect("lazy connection manager");
+        let vault = VaultCore::config(storage.vault_storage(), temp.path().join("vault.key"))
+            .await
+            .expect("init test vault");
+        let entity_store = Arc::new(SharedEntityStore::new());
+        let config_arc = Arc::new(config.clone());
+        let config_handle = ConfigHandle::new(config);
+        let ctx = AppContext {
+            storage,
+            vault,
+            config: config_arc,
+            config_handle,
+            connection,
+            notification_shutdown: CancellationToken::new(),
+            service_shutdown: CancellationToken::new(),
+            entity_store,
+        };
+        let router = super::app(ctx, "127.0.0.1".to_owned(), 0)
+            .await
+            .expect("build review http_server::app");
+        (temp, router)
+    }
+
+    #[tokio::test]
+    async fn review_mst2_resolve_rejects_anonymous_401() {
+        let (_temp, app) = review_guard_app().await;
+        let resp = app
+            .oneshot(
+                Request::post("/api/v2/snapshots/resolve")
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        r#"{"target":{"kind":"latest"},"scope":"/","lease_seconds":600}"#,
+                    ))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "anonymous POST /api/v2/snapshots/resolve must return 401 in review mode"
+        );
+    }
+
+    #[tokio::test]
+    async fn review_mst2_lease_renew_rejects_anonymous_401() {
+        let (_temp, app) = review_guard_app().await;
+        let resp = app
+            .oneshot(
+                Request::post("/api/v2/snapshots/leases/lease-brh33-probe/renew")
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"lease_seconds":600}"#))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "anonymous POST /api/v2/snapshots/leases/{{lease_id}}/renew must return 401 in review mode"
+        );
+    }
+
+    #[tokio::test]
+    async fn review_mst2_lease_release_rejects_anonymous_401() {
+        let (_temp, app) = review_guard_app().await;
+        let resp = app
+            .oneshot(
+                Request::delete("/api/v2/snapshots/leases/lease-brh33-probe")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "anonymous DELETE /api/v2/snapshots/leases/{{lease_id}} must return 401 in review mode"
+        );
+    }
+
+    #[cfg(feature = "fastcdc")]
+    fn sample_media_manifest_and_page() -> (String, String, String, String, Vec<u8>) {
+        use sha2::{Digest, Sha256};
+
+        use crate::ceres::lfs::media::protocol::{
+            COMPRESSION_NONE, ChunkEntry, CreatedBy, HASH_ALGORITHM, MANIFEST_VERSION,
+            ManifestPage, MediaManifest,
+        };
+
+        let chunk_bytes = b"brh33-anonymous-guard-chunk-payload".to_vec();
+        let chunk_hash = hex::encode(Sha256::digest(&chunk_bytes));
+        let manifest = MediaManifest {
+            version: MANIFEST_VERSION,
+            algorithm: "fastcdc-v2020-32k".to_owned(),
+            hash_algorithm: HASH_ALGORITHM.to_owned(),
+            media_oid: chunk_hash.clone(),
+            media_size: chunk_bytes.len() as u64,
+            chunks: vec![ChunkEntry {
+                offset: 0,
+                length: chunk_bytes.len() as u64,
+                chunk_hash: chunk_hash.clone(),
+                encoded_length: chunk_bytes.len() as u64,
+                compression: COMPRESSION_NONE.to_owned(),
+                checksum: None,
+            }],
+            created_by: CreatedBy {
+                client: "libra".to_owned(),
+                version: "0.1.0".to_owned(),
+                capabilities: vec!["fastcdc".to_owned()],
+            },
+            fallback_oid: None,
+        };
+        let manifest_json = serde_json::to_string(&manifest).expect("serialize MediaManifest");
+        let parsed = MediaManifest::from_json(&manifest_json).expect("valid MediaManifest JSON");
+        let manifest_id = parsed.id().expect("canonical manifest_id");
+        let page = ManifestPage {
+            page_no: 0,
+            entries: parsed.chunks,
+        };
+        let page_json = serde_json::to_string(&page).expect("serialize ManifestPage");
+        ManifestPage::from_json(&page_json).expect("valid ManifestPage JSON");
+        (
+            manifest_json,
+            page_json,
+            manifest_id,
+            chunk_hash,
+            chunk_bytes,
+        )
+    }
+
+    #[cfg(feature = "fastcdc")]
+    #[tokio::test]
+    async fn review_media_prepare_rejects_anonymous_401() {
+        let (_temp, app) = review_guard_app().await;
+        let (manifest_json, _, _, _, _) = sample_media_manifest_and_page();
+        let resp = app
+            .oneshot(
+                Request::post("/api/v1/lfs/libra/media/v1/manifests")
+                    .header(http::header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(manifest_json))
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "anonymous POST /api/v1/lfs/libra/media/v1/manifests must return 401"
+        );
+    }
+
+    #[cfg(feature = "fastcdc")]
+    #[tokio::test]
+    async fn review_media_put_page_rejects_anonymous_401() {
+        let (_temp, app) = review_guard_app().await;
+        let (_, page_json, manifest_id, _, _) = sample_media_manifest_and_page();
+        let resp = app
+            .oneshot(
+                Request::put(format!(
+                    "/api/v1/lfs/libra/media/v1/manifests/{manifest_id}/pages/0"
+                ))
+                .header(http::header::CONTENT_TYPE, "application/json")
+                .body(Body::from(page_json))
+                .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "anonymous PUT /api/v1/lfs/libra/media/v1/manifests/{{manifest_id}}/pages/{{page_no}} must return 401"
+        );
+    }
+
+    #[cfg(feature = "fastcdc")]
+    #[tokio::test]
+    async fn review_media_seal_rejects_anonymous_401() {
+        let (_temp, app) = review_guard_app().await;
+        let (_, _, manifest_id, _, _) = sample_media_manifest_and_page();
+        let resp = app
+            .oneshot(
+                Request::post(format!(
+                    "/api/v1/lfs/libra/media/v1/manifests/{manifest_id}/seal"
+                ))
+                .body(Body::empty())
+                .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "anonymous POST /api/v1/lfs/libra/media/v1/manifests/{{manifest_id}}/seal must return 401"
+        );
+    }
+
+    #[cfg(feature = "fastcdc")]
+    #[tokio::test]
+    async fn review_media_upload_chunk_rejects_anonymous_401() {
+        let (_temp, app) = review_guard_app().await;
+        let (_, _, manifest_id, chunk_hash, chunk_bytes) = sample_media_manifest_and_page();
+        let resp = app
+            .oneshot(
+                Request::put(format!(
+                    "/api/v1/lfs/libra/media/v1/manifests/{manifest_id}/chunks/{chunk_hash}"
+                ))
+                .header(http::header::CONTENT_TYPE, "application/octet-stream")
+                .body(Body::from(chunk_bytes))
+                .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "anonymous PUT /api/v1/lfs/libra/media/v1/manifests/{{manifest_id}}/chunks/{{chunk_hash}} must return 401"
+        );
+    }
+
+    #[cfg(feature = "fastcdc")]
+    #[tokio::test]
+    async fn review_media_finalize_rejects_anonymous_401() {
+        let (_temp, app) = review_guard_app().await;
+        let (_, _, manifest_id, _, _) = sample_media_manifest_and_page();
+        let resp = app
+            .oneshot(
+                Request::post(format!(
+                    "/api/v1/lfs/libra/media/v1/manifests/{manifest_id}/finalize"
+                ))
+                .body(Body::empty())
+                .expect("request"),
+            )
+            .await
+            .expect("response");
+        assert_eq!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED,
+            "anonymous POST /api/v1/lfs/libra/media/v1/manifests/{{manifest_id}}/finalize must return 401"
+        );
+    }
 }

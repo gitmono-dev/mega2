@@ -4270,11 +4270,13 @@ mod tests {
 
     #[tokio::test]
     async fn review_put_stream_overrun_stops_polling() {
-        use std::sync::{
-            Arc,
-            atomic::{AtomicUsize, Ordering},
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+            },
+            task::Poll,
         };
-        use std::task::Poll;
 
         use tower::ServiceExt;
 

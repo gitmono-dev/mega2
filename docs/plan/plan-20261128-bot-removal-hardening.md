@@ -2654,7 +2654,7 @@ storage-only 的无 token 实验模式保持不变。唯一行为轴：review �
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`plan release child of REL-BRH-G12`，ER-05 R2 `PASS`）
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `a27a732`，ER-05 R2 `PASS`）
 
 **Description:** 在 `src/server/http_server.rs` 新增装配期回归守卫测试（若尚无可测入口，本卡抽出 `build_openapi(config)`）：
 
@@ -2723,14 +2723,14 @@ storage-only 的无 token 实验模式保持不变。唯一行为轴：review �
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`plan release point of REL-BRH-G12`，`0.44.3 → 0.45.0`，ER-05 R2 `PASS`）
 
 **Description:** 在 `src/server/http_server.rs` 的 `#[cfg(test)]` 模块中，针对未在 Phase 2 逐端点实测运行时匿名拒绝的两类 review 写入口，逐端点新增独立运行时匿名探测测试（经 `http_server::app()` 发送带合法请求体的匿名请求，断言返回 401）：
 
 1. **MST/2 三个写入口（`snapshot_router.rs:41-46`，非 OpenAPI）：** review、`mst2.enabled=true` 且配置 `auth_token` 时，分别探测 `POST /api/v2/snapshots/resolve`、`POST /api/v2/snapshots/leases/{lease_id}/renew`、`DELETE /api/v2/snapshots/leases/{lease_id}`。
 2. **`fastcdc` media 五个写入口（`lfs_media.rs:39-59,161-380`，`#[cfg(feature = "fastcdc")]`）：** 分别探测 `POST /api/v1/lfs/libra/media/v1/manifests`、`PUT /api/v1/lfs/libra/media/v1/manifests/{manifest_id}/pages/{page_no}`、`POST /api/v1/lfs/libra/media/v1/manifests/{manifest_id}/seal`、`PUT /api/v1/lfs/libra/media/v1/manifests/{manifest_id}/chunks/{chunk_hash}`、`POST /api/v1/lfs/libra/media/v1/manifests/{manifest_id}/finalize`。
 
-本卡不改动任何生产代码，仅新增测试与同步 `integration.md`。唯一行为轴：MST/2 与 fastcdc media 匿名 401 守卫。本卡自 BRH-10 拆出。
+本卡不改动任何生产代码，仅新增测试与同步 `integration.md`（另随 `REL-BRH-G12` C③ `cargo +nightly fmt --all --check` 合并对 `src/api/router/lfs_router.rs:4273-4279` 仅 `#[cfg(test)]` 内的 nightly 导入分组对齐，零生产改动、零行为变化）。唯一行为轴：MST/2 与 fastcdc media 匿名 401 守卫。本卡自 BRH-10 拆出。
 
 **Out of scope:**
 - OpenAPI 路由缺席、分类清单与 storage-only 快照：已由 BRH-10 完成。
@@ -2740,30 +2740,32 @@ storage-only 的无 token 实验模式保持不变。唯一行为轴：review �
 
 | 事实 | 证据 |
 |---|---|
-| MST/2 三个写入口 | `src/api/router/snapshot_router.rs:41-46`；`src/server/http_server.rs:959-964` |
-| `fastcdc` media 五个写入口（均经 `AccessTokenUser`） | `Cargo.toml:26-28`；`src/api/router/lfs_router.rs:106-107`；`src/api/router/lfs_media.rs:39-59`、`:161-178`、`:200-222`、`:253-270`、`:320-342`、`:360-380` |
+| 8 个 `(new)` 逐端点匿名 401 运行时守卫（经完整 `http_server::app()`） | `src/server/http_server.rs:3154-3432`：`review_guard_app`（`:3154`，review + `mst2.enabled=true` + `mst2.auth_token` 装配真实 `http_server::app()`）；3 个 MST/2 写入口用例（`review_mst2_resolve_rejects_anonymous_401` `:3216` 使用合法 `ResolveRequest` `{"target":{"kind":"latest"},"scope":"/","lease_seconds":600}`、`review_mst2_lease_renew_rejects_anonymous_401` `:3237`、`review_mst2_lease_release_rejects_anonymous_401` `:3256`）；5 个 `#[cfg(feature = "fastcdc")]` media 写入口用例（`sample_media_manifest_and_page` 构造并自检合法 `MediaManifest`/`ManifestPage` JSON 及规范 `parsed.id()` `manifest_id`：`review_media_prepare_rejects_anonymous_401` `:3325`、`review_media_put_page_rejects_anonymous_401` `:3346`、`review_media_seal_rejects_anonymous_401` `:3369`、`review_media_upload_chunk_rejects_anonymous_401` `:3391`、`review_media_finalize_rejects_anonymous_401` `:3414`） |
+| ER-06 文档同步与版本面 | `docs/refactoring/integration.md:564-571`（登记 BRH-33 8 个逐端点匿名 401 守卫）；`Cargo.toml:3` 与 `Cargo.lock` 递增 `0.44.3 → 0.45.0`；`src/api/router/lfs_router.rs:4273-4279` `#[cfg(test)]` 导入分组对齐（C③ `cargo +nightly fmt --all --check` 零差异前置） |
+| VER1/VER2、C③/C④ 全量本地门与 ER-04 实测（2026-11-30T06:25Z–08:03Z） | `cargo +nightly fmt --all --check` exit 0；`cargo clippy --all-targets --all-features -- -D warnings` 0 警告；VER1 `server::`（默认）41/41；VER2 `server::`（`--features fastcdc`）47/47；C④ `cargo build -p mega2` / `cargo build --features fastcdc -p mega2` / `cargo build --bins --tests` 均 exit 0（零项目警告）；C③ 全量工作区 `cargo nextest run --workspace --no-fail-fast`（隔离 `mega2-brh-it` PostgreSQL/Redis/RustFS/`git-cli` 栈，`Cargo.toml` `doctest = false`）：**24 suites、3,419 passed / 0 failed / 3 pre-existing ignored**（exit 0）；ER-04 review LFS smoke（`local`）`10 passed, 0 failed`（含 `PASS: HTTP LFS push and clone`）、storage-only LFS smoke（`local`）`1 passed, 0 failed (0 skipped)`；双形态运行时 OpenAPI review 100 路由（`910a17a4…`）与 storage-only 37 路由（`f8c9e0b8…`）diff 均为空 |
+| 仓外最终 `v0.45.0` 人工 Release Note 与 ER-05（2026-11-30T08:25Z） | `<outside-repo>/scratch/release-notes-v0.45.0.md`（77 行 / 12873 字节，SHA-256 `90e769debec0df23e717f2ca44ffcfeb870a90298a7dea674142cec70a6eb58c`，已补齐 `BRH-21`/`BRH-10`/`BRH-33` 与完整 C③–④ 实测结果，无占位符与自动生成套话）；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2） |
 
 **Acceptance criteria:**
 
-- [ ] review、`mst2.enabled=true` 且配置 `auth_token` 时，匿名 `POST /api/v2/snapshots/resolve` 返回 401（new，`review_mst2_resolve_rejects_anonymous_401`）。
-- [ ] 上述配置下，匿名 `POST /api/v2/snapshots/leases/{lease_id}/renew` 返回 401（new，`review_mst2_lease_renew_rejects_anonymous_401`）。
-- [ ] 上述配置下，匿名 `DELETE /api/v2/snapshots/leases/{lease_id}` 返回 401（new，`review_mst2_lease_release_rejects_anonymous_401`）。
-- [ ] 启用 `fastcdc` 特性时，匿名 `POST /api/v1/lfs/libra/media/v1/manifests` 返回 401（new，`review_media_prepare_rejects_anonymous_401`）。
-- [ ] 启用 `fastcdc` 特性时，匿名 `PUT /api/v1/lfs/libra/media/v1/manifests/{manifest_id}/pages/{page_no}` 返回 401（new，`review_media_put_page_rejects_anonymous_401`）。
-- [ ] 启用 `fastcdc` 特性时，匿名 `POST /api/v1/lfs/libra/media/v1/manifests/{manifest_id}/seal` 返回 401（new，`review_media_seal_rejects_anonymous_401`）。
-- [ ] 启用 `fastcdc` 特性时，匿名 `PUT /api/v1/lfs/libra/media/v1/manifests/{manifest_id}/chunks/{chunk_hash}` 返回 401（new，`review_media_upload_chunk_rejects_anonymous_401`）。
-- [ ] 启用 `fastcdc` 特性时，匿名 `POST /api/v1/lfs/libra/media/v1/manifests/{manifest_id}/finalize` 返回 401（new，`review_media_finalize_rejects_anonymous_401`）。
+- [x] review、`mst2.enabled=true` 且配置 `auth_token` 时，匿名 `POST /api/v2/snapshots/resolve` 返回 401（new，`review_mst2_resolve_rejects_anonymous_401`）。
+- [x] 上述配置下，匿名 `POST /api/v2/snapshots/leases/{lease_id}/renew` 返回 401（new，`review_mst2_lease_renew_rejects_anonymous_401`）。
+- [x] 上述配置下，匿名 `DELETE /api/v2/snapshots/leases/{lease_id}` 返回 401（new，`review_mst2_lease_release_rejects_anonymous_401`）。
+- [x] 启用 `fastcdc` 特性时，匿名 `POST /api/v1/lfs/libra/media/v1/manifests` 返回 401（new，`review_media_prepare_rejects_anonymous_401`）。
+- [x] 启用 `fastcdc` 特性时，匿名 `PUT /api/v1/lfs/libra/media/v1/manifests/{manifest_id}/pages/{page_no}` 返回 401（new，`review_media_put_page_rejects_anonymous_401`）。
+- [x] 启用 `fastcdc` 特性时，匿名 `POST /api/v1/lfs/libra/media/v1/manifests/{manifest_id}/seal` 返回 401（new，`review_media_seal_rejects_anonymous_401`）。
+- [x] 启用 `fastcdc` 特性时，匿名 `PUT /api/v1/lfs/libra/media/v1/manifests/{manifest_id}/chunks/{chunk_hash}` 返回 401（new，`review_media_upload_chunk_rejects_anonymous_401`）。
+- [x] 启用 `fastcdc` 特性时，匿名 `POST /api/v1/lfs/libra/media/v1/manifests/{manifest_id}/finalize` 返回 401（new，`review_media_finalize_rejects_anonymous_401`）。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'server::'`（含 3 个 MST/2 `(new)` 用例：`review_mst2_resolve_rejects_anonymous_401`、`review_mst2_lease_renew_rejects_anonymous_401`、`review_mst2_lease_release_rejects_anonymous_401`）
-- [ ] `source .env.test && cargo test -p mega2 --features fastcdc --lib 'server::'`（含 5 个 media `(new)` 用例：`review_media_prepare_rejects_anonymous_401`、`review_media_put_page_rejects_anonymous_401`、`review_media_seal_rejects_anonymous_401`、`review_media_upload_chunk_rejects_anonymous_401`、`review_media_finalize_rejects_anonymous_401`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'server::'`（含 3 个 MST/2 `(new)` 用例：`review_mst2_resolve_rejects_anonymous_401`、`review_mst2_lease_renew_rejects_anonymous_401`、`review_mst2_lease_release_rejects_anonymous_401`）
+- [x] `source .env.test && cargo test -p mega2 --features fastcdc --lib 'server::'`（含 5 个 media `(new)` 用例：`review_media_prepare_rejects_anonymous_401`、`review_media_put_page_rejects_anonymous_401`、`review_media_seal_rejects_anonymous_401`、`review_media_upload_chunk_rejects_anonymous_401`、`review_media_finalize_rejects_anonymous_401`）
 
 > ER-04 全局表面门（不计入本卡 Verification 条目）：本卡改动 `src/server/http_server.rs`（`#[cfg(test)]`），验收时按「执行检查必备需求·ER-04」另行执行 review 与 storage-only 两个 LFS smoke 及双形态运行时 OpenAPI 取证。
 
 **Dependencies:** BRH-10
 
-**Implementation write set:** `src/server/http_server.rs`（仅 `#[cfg(test)]` 守卫用例，不计入生产文件）、`docs/refactoring/integration.md`、本计划、`plan-status.md`
+**Implementation write set:** `src/server/http_server.rs`（仅 `#[cfg(test)]` 守卫用例，不计入生产文件）、`src/api/router/lfs_router.rs`（仅 `#[cfg(test)]` `:4273-4279` nightly rustfmt 导入分组对齐，不计入生产文件）、`docs/refactoring/integration.md`、本计划、`plan-status.md`
 
 **Release write set:** `Inherited`（`REL-BRH-G12` 整份计划唯一最终发布点：`Cargo.toml` 单次 `minor` 递增 `0.44.3 → 0.45.0` + `Cargo.lock`）
 
@@ -3098,7 +3100,8 @@ R3（Claude）：
 - **BRH-31（2026-11-30T04:21Z）：** `in-progress`/`locally-accepted`（`family child of REL-BRH-01（5/5）; plan release child of REL-BRH-G12`，本地提交 `74900650ed9da51923359faff2074af7ecdd303e`，PGP + DCO）；在 `src/api/router/lfs_router.rs` 为 `read_review_lfs_body_bounded` 新增预分配前 `body.size_hint().lower() > expected_len as u64` 413 预检（零分配、零 poll、零写入），并在已由 BRH-29 锁定的 `<= 32 MiB` 上界下改为 `Vec::with_capacity(expected_len)` 零重分配读体（保留逐块超限立即中止 poll 返 413 与 trunk 路径不变）；新增全部 4 个 `(new)` 具名单测，`fmt`/`clippy` 0 警告、`cargo build -p mega2` exit 0，`lfs_router::` 70/70、`integration_git_lfs` 7/7，ER-04 双 LFS smoke（review `10 passed, 0 failed`、storage-only `1 passed, 0 failed`）与双形态 OpenAPI diff 均为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 3 P2）。
 - **BRH-34（2026-11-30T04:33Z）：** `in-progress`/`locally-accepted`（`family checkpoint of REL-BRH-01; plan release child of REL-BRH-G12`，本地提交 `2bae930a2aad5d0c02889553d2277f3b01a85284`，PGP + DCO）；核验 `REL-BRH-01` 五张子卡连续提交链 `b94c3d0`（`BRH-25`）→ `4285c9c`（`BRH-30`）→ `6d111d3`（`BRH-32`）→ `1a8856a`（`BRH-29`）→ `7490065`（`BRH-31`）均已 `locally-accepted` 且 ER-05 `PASS`；最终合并树聚合实测 `lfs_router::` 70/70、`ceres::lfs::handler::` 17/17、`integration_git_lfs` 7/7、ER-04 双 LFS smoke（review `10 passed, 0 failed`、storage-only `1 passed, 0 failed`）与双形态 OpenAPI（review 100 路由 `910a17a4…`、storage-only 37 路由 `f8c9e0b8…`）diff 均为空；仓外人工 `v0.45.0` release note 审阅稿（`<outside-repo>/scratch/release-notes-v0.45.0.md`，SHA-256 `fc9256ae…`）齐备全部必需段落且无自动生成套话；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
 - **BRH-21（2026-11-30T04:51Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，M2 Phase B 末卡，本地提交 `669d5981763ced3a1ebf44824abc918119d16b58`，PGP + DCO）；将 `src/config/validate.rs::validate_mst2_config` 扩展接收 `&PushPolicy`，在 `PushPolicy::Review && config.enabled && config.auth_token.is_none()` 时返回包含 `mst2.auth_token` 的 `MegaError::Other`（`storage-only` 无 token 实验模式保持不变），适配 2 处 review 测试夹具（`validate.rs:2606-2629`、`reload.rs:1314-1339`）与 `config_validate_mst2_checks_enabled_identity_and_configured_token`，新增全部 5 个 `(new)` 具名用例，同步更新 `src/config/model.rs`、`docs/architecture.md`、`docs/architecture.zh.md`、`docs/errors.md`、`docs/errors.en.md`；`fmt`/`rustfmt +nightly`（本卡 3 文件）/`clippy` 0 警告、`cargo build -p mega2` exit 0、`config::` 279/279、CLI `config validate` VER2/VER3/VER4 及 storage-only 对照均通过；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 3 P2）。
-- **BRH-10（2026-11-30T05:53Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，M3 首卡，PGP + DCO 本地提交，提交哈希由下一卡回填）；在 `src/server/http_server.rs` 抽出与 `app()` 共享单一真源的 `build_openapi(config)` 并新增全部 5 个 `(new)` OpenAPI 缺席/写操作分类/storage-only 快照守卫单测（覆盖默认 59 写操作 + `--features fastcdc` 5 media 写操作共 64 项、6 项非 OpenAPI 补充清单、`env_lock()` 并发隔离与 storage-only 37 路由 `f8c9e0b8…` 基线），同步更新 `docs/refactoring/integration.md:55,554-562`；`rustfmt +nightly`（本卡文件）/`clippy` 0 警告、`cargo build -p mega2` exit 0、`server::` 默认 38/38、`server:: --features fastcdc` 39/39、VER3 受控负例（注入未分类路由即 FAIL、撤销后 PASS）、VER4 零命中守卫 0 命中、ER-04 双 LFS smoke（review `10 passed, 0 failed`、storage-only `1 passed, 0 failed`）与 VER5/VER6 双形态运行时 OpenAPI（storage-only diff 为空、review 相对 BRH-01 仅删预期 9 行）全绿；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
+- **BRH-10（2026-11-30T05:54Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，M3 首卡，本地提交 `a27a7329fa678eb2c01f06f76dec9973133e3c1c`，PGP + DCO）；在 `src/server/http_server.rs` 抽出与 `app()` 共享单一真源的 `build_openapi(config)` 并新增全部 5 个 `(new)` OpenAPI 缺席/写操作分类/storage-only 快照守卫单测（覆盖默认 59 写操作 + `--features fastcdc` 5 media 写操作共 64 项、6 项非 OpenAPI 补充清单、`env_lock()` 并发隔离与 storage-only 37 路由 `f8c9e0b8…` 基线），同步更新 `docs/refactoring/integration.md:55,554-562`；`rustfmt +nightly`（本卡文件）/`clippy` 0 警告、`cargo build -p mega2` exit 0、`server::` 默认 38/38、`server:: --features fastcdc` 39/39、VER3 受控负例（注入未分类路由即 FAIL、撤销后 PASS）、VER4 零命中守卫 0 命中、ER-04 双 LFS smoke（review `10 passed, 0 failed`、storage-only `1 passed, 0 failed`）与 VER5/VER6 双形态运行时 OpenAPI（storage-only diff 为空、review 相对 BRH-01 仅删预期 9 行）全绿；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
+- **BRH-33（2026-11-30T08:25Z）：** `in-progress`/`locally-accepted`（`plan release point of REL-BRH-G12`，`0.44.3 → 0.45.0`，PGP + DCO 本地提交，提交哈希由下一卡/合并收口回填）；在 `src/server/http_server.rs`（仅 `#[cfg(test)]`）新增 3 个 MST/2 + 5 个 `fastcdc` media 逐端点匿名 401 运行时守卫（含合法 `ResolveRequest`/`RenewRequest`/`MediaManifest`/`ManifestPage` 与规范 `manifest_id`）并同步 `docs/refactoring/integration.md:564-571`，对齐 `src/api/router/lfs_router.rs:4273-4279` `#[cfg(test)]` nightly rustfmt 导入分组并递增 `Cargo.toml`/`Cargo.lock` 至 `0.45.0`；完整 C③/C④/ER-04 全绿：`cargo +nightly fmt --all --check` exit 0、`cargo clippy --all-targets --all-features -- -D warnings` 0 警告、`server::` 默认 41/41、`server:: --features fastcdc` 47/47、`cargo build`（默认/`--features fastcdc`/`--bins --tests`）零项目警告、`cargo nextest run --workspace --no-fail-fast` **24 suites / 3,419 passed / 0 failed / 3 pre-existing ignored**、ER-04 双 LFS smoke（review `10 passed, 0 failed`、storage-only `1 passed, 0 failed`）与双形态 OpenAPI diff 为空；仓外最终 `v0.45.0` release note（`<outside-repo>/scratch/release-notes-v0.45.0.md`，SHA-256 `90e769de…`）已定稿；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
 
 ### 基线
 
