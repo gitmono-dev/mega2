@@ -170,6 +170,7 @@ mod m20261129_000200_github_sync_outbox;
 mod m20261129_000300_github_sync_outbox_fifo_lease;
 mod m20261129_000400_github_sync_cursor;
 mod m20261129_000500_github_sync_intent;
+mod m20261129_000700_rename_idx_mr_path_link;
 pub(crate) mod qualified_native_runtime_upgrade;
 mod runner;
 pub mod traces_maintenance;
@@ -379,6 +380,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261129_000400_github_sync_cursor::Migration),
             Box::new(m20261129_000500_github_sync_intent::Migration),
             Box::new(m20261128_000100_drop_bot_tables::Migration),
+            Box::new(m20261129_000700_rename_idx_mr_path_link::Migration),
         ]
     }
 }
@@ -1391,6 +1393,7 @@ mod tests {
             "m20261129_000400_github_sync_cursor",
             "m20261129_000500_github_sync_intent",
             "m20261128_000100_drop_bot_tables",
+            "m20261129_000700_rename_idx_mr_path_link",
         ]
         .map(str::to_owned);
         assert_eq!(
@@ -1747,13 +1750,25 @@ mod tests {
         );
     }
 
+    /// Preserves BRH-11's historical ordering slot immediately after
+    /// `m20261129_000500_github_sync_intent` (the test name is retained for
+    /// BRH-11's `--exact` verification command; MRCL-02 later appended
+    /// `m20261129_000700_rename_idx_mr_path_link` after BRH-11).
     #[test]
     fn drop_bot_tables_is_last() {
         let names = migration_names();
+        let intent_pos = names
+            .iter()
+            .position(|n| n == "m20261129_000500_github_sync_intent")
+            .expect("m20261129_000500_github_sync_intent must be registered");
+        let drop_pos = names
+            .iter()
+            .position(|n| n == DROP_BOT_TABLES_MIGRATION_NAME)
+            .expect("BRH-11 migration must be registered");
         assert_eq!(
-            names.last().map(String::as_str),
-            Some(DROP_BOT_TABLES_MIGRATION_NAME),
-            "BRH-11 migration must be registered at the end of Migrator::migrations()"
+            drop_pos,
+            intent_pos + 1,
+            "BRH-11 migration must remain registered immediately after m20261129_000500_github_sync_intent"
         );
     }
 

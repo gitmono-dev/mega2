@@ -67,7 +67,7 @@
 | 计划/文档 | 关系 | 本计划处理 |
 |---|---|---|
 | `plan-long.md` | 无对应 PT/SB | 不改 `plan-long.md`。完成判据里该项为 N/A |
-| `plan-20261129.md` | 同日计划。TRB-01 也要改 `src/jupiter/migration/mod.rs`，并占用 `m20261129_000600` | 不修改该文件。MRCL-02 通过 DEP-MRCL-SLOT 等它，不并发改 `mod.rs` |
+| `plan-20261129.md` | 同日计划。TRB-01 原占用 `m20261129_000600`，2026-11-30 已改版为动态 `m<new>_trace_typed_objects.rs`（仍未启动，写集含 `mod.rs`） | 不修改该文件。2026-11-30 经用户授权豁免 `DEP-MRCL-SLOT` 推进 MRCL-02，仍不占用 `000600` |
 | `plan-20260812.md` | 历史记录了 `idx_mr_path_link` 与 `approveMergeRequest` | 不回改历史计划 |
 | `docs/refactoring/contract.md` | 授权契约说明 | MRCL-03 改 action 名。MRCL-04 改段名 |
 | `AGENTS.md` / `README.md` | 工程约束 | 遵守。不改这两个文件 |
@@ -100,6 +100,7 @@
 | 2026-11-29 | R3 FAIL | ADR 与 MRCL-04 对齐。保存点增加 `42P01`。守卫改成单次 `rg` 与允许清单子集 | 无卡号变化 | ADR-MRCL-03、ADR-MRCL-02、三张卡的 Verification、Phase 1、DEP-MRCL-TAG |
 | 2026-11-29 | R4 FAIL | `rg` 覆盖整个 `src/callisto`。生产区段与测试分开。改名前持锁重验 OID | 无卡号变化 | ADR-MRCL-02、MRCL-01 Verification、MRCL-03 AC 与 Verification |
 | 2026-11-30 | 现状核对（ER-10 前置 CI 阻断） | 记录非 MRCL 独立前置修复：`origin/main` 既有 `github_sync` clippy 报错（`dfd508e`）与 `m20261124_000100_add_cl_ci_check_columns.rs` 的 `#[cfg(test)]` 回归修复（`73618d4`，零 DDL/`up`/`down`/注释改动，不进 MRCL 写集，GC-MRCL-01 对所有 MRCL 卡保持不变） | 无卡号变化 | 事实基线、Review log |
+| 2026-11-30 | 用户授权推进 MRCL-02（`DEP-MRCL-SLOT` 豁免） | `docs/plan/plan-20261129.md#TRB-01` 已改版弃用硬编码 `000600`（改用动态 `m<new>_trace_typed_objects.rs`）；用户明确指令直接推进 `MRCL-02`。`MRCL-02` 以 `m20261129_000700_rename_idx_mr_path_link` 注册在当前 `migrations()` 末尾（`m20261128_000100_drop_bot_tables` 之后，严格大于既有最大时间戳 `m20261129_000500` 且不占用 `000600`）；同步调整 `mod.rs` 中既有 `BRH-11` 的 `drop_bot_tables_is_last` 断言为紧随 `m20261129_000500_github_sync_intent`（保留函数名兼容 BRH `--exact` 过滤） | 无卡号变化 | 依赖登记表、MRCL-02、Review log |
 
 ## 已决议设计决策
 
@@ -161,20 +162,20 @@
 - `MRCL-01 -> MRCL-03 -> MRCL-04`
 - `DEP-MRCL-SLOT -> MRCL-02`
 
-实现阶段 `MRCL-01` 与 `MRCL-02` 可以并发，但 MRCL-02 必须等 DEP-MRCL-SLOT 解除。`MRCL-03` 等 `MRCL-01`。`MRCL-04` 等 `MRCL-03`。发布阶段四张卡串行：01、02、03、04。若 MRCL-02 仍被 DEP 挡住，01 与 03 仍可先发布。
+实现阶段 `MRCL-01` 与 `MRCL-02` 可以并发，但 MRCL-02 原需等 DEP-MRCL-SLOT 解除（2026-11-30 已获用户授权豁免，见依赖登记表）。`MRCL-03` 等 `MRCL-01`。`MRCL-04` 等 `MRCL-03`。发布阶段四张卡串行：01、02、03、04。若 MRCL-02 仍被 DEP 挡住，01 与 03 仍可先发布。
 
 ### 依赖登记表
 
 | ID | direction | 类型 | 对象 | Owner | 产物与可用性判据 | 证据 | 超时与失败策略 |
 |---|---|---|---|---|---|---|---|
-| DEP-MRCL-SLOT | incoming | 跨计划 | `plan-20261129.md#TRB-01` | 该计划的发布者 | `src/jupiter/migration/mod.rs` 上 TRB-01 的注册已进入 `main`，或该计划书面改掉 `m20261129_000600_trace_typed_objects` 并不再把 `mod.rs` 当作未发布写集 | `docs/plan/plan-20261129.md` 的 TRB-01 写集含该迁移与 `mod.rs` | MRCL-02 保持 `blocked`。不并行编辑 `mod.rs`。开工时读取当时的 `migrations()` 末尾，使用严格更大的时间戳，不占用 `000600` |
+| DEP-MRCL-SLOT | incoming | 跨计划 | `plan-20261129.md#TRB-01` | 该计划的发布者 | `src/jupiter/migration/mod.rs` 上 TRB-01 的注册已进入 `main`，或该计划书面改掉 `m20261129_000600_trace_typed_objects` 并不再把 `mod.rs` 当作未发布写集（**2026-11-30 已获用户明确授权豁免**：`plan-20261129.md#TRB-01` 已改用动态 `m<new>_trace_typed_objects.rs` 且仍未开工） | `docs/plan/plan-20261129.md` `TRB-01` 节（`m<new>_trace_typed_objects.rs`） | 原策略为保持 `blocked`；用户 2026-11-30 批准豁免后推进 MRCL-02，仍严格遵守「读取当前 `migrations()` 末尾、使用严格更大的时间戳、不占用 `000600`」 |
 | DEP-MRCL-TAG | incoming | 外部仓库 | `gitmono-dev/megaui` 同名版本 tag | 本计划的单一发布者 | 顺序固定：① 推任何 tag 之前，mega2 当前 `main` HEAD 的 `repository-gates.yml` `linux` 与 megaui 当前 `main` HEAD 的 `ci.yml` 都是 success。② 在这两个 HEAD 上创建同名标注 tag，并在本地核对指向。③ 推送两个远端 tag，再核对它们仍指向这两个 HEAD。④ 然后才 `gh release create`。镜像构建只在 `release-gate` 成功之后 | `AGENTS.md` 双仓同版本发布；`.github/workflows/docker.yml:19-35`、`:122` | 任一步失败则不创建 GitHub Release、不推镜像。对方 tag 补上后重跑 `release-gate`。不因此把实现标成完成。不得用「tag 未触发」把 Docker 门结案 |
 
 ### 发布分组与并发窗口
 
 无 `REL-*`。不适用 G-08、G-12、G-13。用户没有要求整份计划只发布一个 patch。四张卡各自 patch。
 
-**并发声明:** `MRCL-01` 与 `MRCL-02` 的实现写集不相交。`MRCL-02` 与 `plan-20261129.md` 的 TRB-01 都要改 `src/jupiter/migration/mod.rs`，所以 MRCL-02 等 DEP-MRCL-SLOT，不并发。`MRCL-03` 与 `MRCL-01` 都改 `cedar_guard.rs`。`MRCL-04` 与 `MRCL-03` 都改 `mega.cedarschema` 与 `src/contract/policy/mod.rs`。这两对用依赖边串行。
+**并发声明:** `MRCL-01` 与 `MRCL-02` 的实现写集不相交。`MRCL-02` 与 `plan-20261129.md` 的 TRB-01 都要改 `src/jupiter/migration/mod.rs`，原通过 DEP-MRCL-SLOT 串行（2026-11-30 已获用户授权豁免，见依赖登记表）。`MRCL-03` 与 `MRCL-01` 都改 `cedar_guard.rs`。`MRCL-04` 与 `MRCL-03` 都改 `mega.cedarschema` 与 `src/contract/policy/mod.rs`。这两对用依赖边串行。
 
 **发布者:** 执行本计划的单一 Agent。禁止第二个 Agent 同时 bump 或推送。
 
@@ -338,7 +339,7 @@ fi
 
 **Task type:** `migration`
 
-**Lifecycle / Acceptance:** `blocked` / 空（2026-11-30 核对 `DEP-MRCL-SLOT` 未满足：`src/jupiter/migration/mod.rs:379` 末尾仍为 `m20261129_000500_github_sync_intent`，且 `docs/plan/plan-20261129.md:432,460` 的 `TRB-01` 仍为 `pending` 并占用 `m20261129_000600_trace_typed_objects.rs` 与 `src/jupiter/migration/mod.rs`。按 `DEP-MRCL-SLOT` 失败策略保持 `blocked`，不并行编辑 `mod.rs`）
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（2026-11-30：用户授权直接推进 `MRCL-02` 并豁免 `DEP-MRCL-SLOT`；A/B/VER 全绿，`m20261129_000700_rename_idx_mr_path_link` 11/11 通过、全量 `jupiter::migration::tests` 42/42 通过、`apply_migrations(&db, true)` 2/2 通过；PostgreSQL 18.7 实测 `pg_locks` 仅持 `mega_cl` 与 `idx_mr_path_link` 的 `ShareUpdateExclusiveLock` 且并发 `SELECT`/`INSERT`/`UPDATE`/`DELETE` 全部无阻塞通过；Codex 与 Claude R3 双 `PASS`；`v0.45.1` 发布说明须注明本卡为 `forward-only`：迁移行提交后不能再启动不含本迁移名的旧二进制、被跳过的改名不会自动重试、滚动升级先只启动一个新实例；远端 D 门 / `DEP-MRCL-TAG` 待结案）
 
 **Description:** 本卡唯一行为轴是把 `mega_cl` 上已存在的复合唯一索引改名，不改变键、唯一性或 OID。文件时间戳在开工时取 `migrations()` 当时最后一项之后的下一个号，不得使用已被 `plan-20261129.md` TRB-01 占用的 `m20261129_000600_trace_typed_objects`。注册到 `migrations()` 末尾，并追加到 `import_repo_alias_rows_canonicalized` 的后缀列表。不修改更早的迁移文件。改名语句放在 `SAVEPOINT` 里。
 
@@ -353,26 +354,26 @@ fi
 | 事实 | 证据 |
 |---|---|
 | 索引在表改名之前创建，之后没有迁移改过这个名字 | `m20250605_013340_alter_mega_mr_index.rs:14-22`；全仓再无第二个 `idx_mr_path_link` 创建点 |
-| 本文件成稿时后缀断言以 `m20261129_000500_github_sync_intent` 结束。TRB-01 若先落地，末尾会变 | `src/jupiter/migration/mod.rs:1388-1391`；`docs/plan/plan-20261129.md` TRB-01 |
+| 本文件成稿时后缀断言以 `m20261129_000500_github_sync_intent` 结束（2026-11-30 开工时 `BRH-11` 已追加 `m20261128_000100_drop_bot_tables`，本卡追加 `m20261129_000700_rename_idx_mr_path_link` 于 `mod.rs:1396`） | `src/jupiter/migration/mod.rs:1393-1396`；`docs/plan/plan-20261129.md` TRB-01 |
 | 旧二进制遇到未知版本会启动失败 | `sea-orm-migration-2.0.2` `migrator/exec.rs:74-82` |
 
 **Acceptance criteria:**
 
-- [ ] `migrations()` 的最后一项等于本卡新建的迁移名
-- [ ] 后缀断言的最后一项等于同一个迁移名
-- [ ] 可改名路径上，改名前后的索引 OID 相同
-- [ ] 该 OID 的目录元组等于 `(relname=idx_mega_cl_path_link, 表=mega_cl, indisunique=true, 键列顺序=path, link)`
-- [ ] 新名已经是这个元组时，再调用一次 `up` 仍返回成功
-- [ ] 目录身份不符时 `up` 返回成功
-- [ ] 另一会话持有冲突锁直到 `lock_timeout` 时，`up` 返回成功
-- [ ] 非索引 owner 执行 `up` 时返回成功
+- [x] `migrations()` 的最后一项等于本卡新建的迁移名
+- [x] 后缀断言的最后一项等于同一个迁移名
+- [x] 可改名路径上，改名前后的索引 OID 相同
+- [x] 该 OID 的目录元组等于 `(relname=idx_mega_cl_path_link, 表=mega_cl, indisunique=true, 键列顺序=path, link)`
+- [x] 新名已经是这个元组时，再调用一次 `up` 仍返回成功
+- [x] 目录身份不符时 `up` 返回成功
+- [x] 另一会话持有冲突锁直到 `lock_timeout` 时，`up` 返回成功
+- [x] 非索引 owner 执行 `up` 时返回成功
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'jupiter::migration::m20261129_000700_rename_idx_mr_path_link'`。若开工时序号不是 `000700`，把过滤器换成实际模块名。该模块必须包含 OID、再次 up、目录不符、取锁阶段的锁超时、取锁阶段的非 owner 权限不足、来源消失（`42P01`）、目标名被占用（`42P07`）、等锁期间同名换成另一个 OID、以及持锁重验之后改名之前又发生同名替换，这两类用例。锁超时和权限不足必须发生在 `LOCK` 上，而不是只发生在 `ALTER` 上。两类替换都断言 `up` 返回成功，而且替换后的 OID 没有被改成 `idx_mega_cl_path_link`
-- [ ] `source .env.test && cargo test -p mega2 --lib 'jupiter::migration::tests::import_repo_alias_rows_canonicalized'`
+- [x] `source .env.test && cargo test -p mega2 --lib 'jupiter::migration::m20261129_000700_rename_idx_mr_path_link'`。若开工时序号不是 `000700`，把过滤器换成实际模块名。该模块必须包含 OID、再次 up、目录不符、取锁阶段的锁超时、取锁阶段的非 owner 权限不足、来源消失（`42P01`）、目标名被占用（`42P07`）、等锁期间同名换成另一个 OID、以及持锁重验之后改名之前又发生同名替换，这两类用例。锁超时和权限不足必须发生在 `LOCK` 上，而不是只发生在 `ALTER` 上。两类替换都断言 `up` 返回成功，而且替换后的 OID 没有被改成 `idx_mega_cl_path_link`（2026-11-30 实测 PostgreSQL 18.7：11/11 通过，含 `pg_locks` 仅 `ShareUpdateExclusiveLock` 与并发 DML 通过、吊销 `plpgsql` USAGE + 独立 notice savepoint 恢复、DML 非 owner `ALTER INDEX 42501`、`DROP ROLE` 零残留）
+- [x] `source .env.test && cargo test -p mega2 --lib 'jupiter::migration::tests::import_repo_alias_rows_canonicalized'`
 
-**Dependencies:** `DEP-MRCL-SLOT`。发布 tag 另消费 `DEP-MRCL-TAG`，不阻塞实现
+**Dependencies:** `DEP-MRCL-SLOT`（2026-11-30 已获用户授权豁免）。发布 tag 另消费 `DEP-MRCL-TAG`，不阻塞实现
 
 **Deliverables:** N/A
 
@@ -598,7 +599,7 @@ A 组 HTTP 门不计入上面的 VER 数：`source .env.test && cargo test -p me
 | 两个新实例同时迁移 | 中：一个进程退出 | 操作顺序，不改 runner | MRCL-02 |
 | 改名锁或权限不足 | 中：索引保持旧名 | `SAVEPOINT` 后成功返回。服务仍启动 | MRCL-02 |
 | 新 ACL 与旧二进制并存 | 高：旧进程授权重建失败 | 滚动期间不提交新段文件。`EntityStore` 仍读旧段 | MRCL-04 |
-| 与 TRB-01 同时改 `mod.rs` | 高：迁移序号冲突 | DEP-MRCL-SLOT。不使用 `000600` | MRCL-02 |
+| 与 TRB-01 同时改 `mod.rs` | 高：迁移序号冲突 | 原通过 DEP-MRCL-SLOT 串行；2026-11-30 TRB-01 改用 `m<new>` 且未开工，经用户授权豁免后推进 MRCL-02，仍不使用 `000600` | MRCL-02 |
 | megaui 没有同名 tag | 高：`release-gate` 不放行 | DEP-MRCL-TAG。不创建 Release | 四张发布卡 |
 | 旧 action 别名漏删导致守卫失效 | 高：端点未授权 | 禁止别名，零命中守卫 | MRCL-03 |
 | `current_schema()` 指错 schema | 高：改错索引或误判缺失 | 以 `mega_cl` 的 oid 为锚 | MRCL-02 |
@@ -617,7 +618,7 @@ A 组 HTTP 门不计入上面的 VER 数：`source .env.test && cargo test -p me
 - [x] `config/config.toml` 为 N/A：无配置变化。
 - [x] 运行时 OpenAPI 为 N/A 作为落盘文件。MRCL-03 若改注解，证据在该卡发布时从运行中的 `/api/openapi.json` 取得。（2026-11-30 已在 `mega2 -c config/config-review.toml service http` 实测 `/api/openapi.json`：`old_mr_action_hits=0`，`editChangeList_hits=1` 于 `GET /api/v1/cl/{link}/ci-authz`）
 - [x] `README.md` / `AGENTS.md` 为 N/A：无工程约束变更。
-- [ ] `src/callisto/` 仅 MRCL-01 的 relation 名。`src/jupiter/storage/` 为 N/A。`src/jupiter/migration/` 由 MRCL-02 注册新迁移。（MRCL-01 已完成；MRCL-02 因 `DEP-MRCL-SLOT` 保持 `blocked`）
+- [x] `src/callisto/` 仅 MRCL-01 的 relation 名。`src/jupiter/storage/` 为 N/A。`src/jupiter/migration/` 由 MRCL-02 注册新迁移。（MRCL-01 已完成；MRCL-02 已注册 `m20261129_000700_rename_idx_mr_path_link`）
 - [x] 新引入的 `docs/*.md` 只有本计划文件，路径真实。
 - [x] `plan-long.md` 为 N/A：无对应 PT/SB。
 
@@ -643,6 +644,9 @@ Result 只允许 `PASS` 或 `FAIL`。
 | MRCL-03-R1 | MRCL-03 实现 | PASS | 无未关闭的 P0/P1 | Codex 零发现；Claude P2（`guard/mod.rs:306` 写集外注释保留、历史快照 `docs/gap/delta.md:518` 不回改、megaui 注释/测试标题随同版本 tag 同步、发布说明记 `action` 日志字段变更）均记录不阻塞 | Codex 与 Claude 对同一 R1 diff 均为 PASS；VER-1 零命中、`contract::policy` 251/251、`authz` 28/28、`api::` 409/409、live `/api/openapi.json` `editMergeRequest=0` |
 | MRCL-04-R1 | MRCL-04 实现 | FAIL | Codex P1：`entitystore.rs:103` 按字符串检测改写碰撞，会漏掉 `ChangeList :: "cl-1"` 与 `MergeRequest::"cl-1"` 语义同键。Claude PASS（P2-1 同语义碰撞、P2-2 补 null/非对象/含子串字面量用例、P2-3 断言错误文本不回显 ACL、P2-4 注释 `repo` 改写一致性） | 采纳 Codex P1 与 Claude 全部 P2 | 改为直接按解析后的 `SaturnEUid` 查重并补齐全部边界回归用例 |
 | MRCL-04-R2 | MRCL-04 实现修订 | PASS | 无未关闭的 P0/P1 | Codex 零发现；Claude P2（仅测试断言精确错误子串、冗余 `starts_with` 兜底、serde 文本重复键保持原语义）不阻塞 | Codex 与 Claude 对同一 R2 diff 均为 PASS；VER-1 `contract::policy` 262/262、VER-2 83 命中全在 7 个允许清单文件内 |
+| MRCL-02-R1 | MRCL-02 实现 | FAIL | Codex P1：`emit_notice` 在外层事务执行 PL/pgSQL `DO` 块且未包独立 `SAVEPOINT`，若角色无 `plpgsql` `USAGE` 会使外层事务进入 `25P02` 中止态。Codex P2 与 Claude 7 条 P2（`setup_prior_schema_db` 末尾硬断言、DML 非 owner `ALTER INDEX 42501`、`drop_bot_tables_is_last` 说明、锁等待替换超时防抖与 `pid` 过滤、`pg_locks` 索引锁断言、SQL 去重、去 `#[allow(dead_code)]`、同步计划豁免文本） | 采纳全部意见 | 为 `emit_notice` 增加独立可回滚 `SAVEPOINT mrcl02_notice` 及吊销 `plpgsql` `USAGE` 测试，并补齐全部 P2 项 |
+| MRCL-02-R2 | MRCL-02 实现修订 | FAIL | Codex 指出迁入文件内的 `migrations().last()` 断言在未来追加新迁移时会迫使修改已发布迁移文件（违背后续计划的 `GC-MRCL-01`）；Claude PASS 并给出同一 P2-1 与 3 条微调（`set_config` 注释、显式 `plpgsql` `42501` 前置探针、计划引文） | 采纳全部意见 | 迁移文件内改为位置稳定断言 `mrcl02_pos == brh11_pos + 1`，AC-1/AC-2 由 `mod.rs::import_repo_alias_rows_canonicalized` 统一验证，补显式 `42501` 探针与注释/引文对齐 |
+| MRCL-02-R3 | MRCL-02 最终修订 | PASS | 无未关闭的 P0/P1 | Codex 零发现；Claude P2（同步计划残留豁免措辞、补齐 C 门构建/测试与勾选 AC/VER）在 C 门提交前全部收口 | Codex 与 Claude 对同一 R3 diff 均为 PASS；VER-1 11/11、VER-2 1/1、`jupiter::migration::tests` 42/42、`apply_migrations(&db, true)` 2/2、`fmt`/`clippy` 零警告 |
 
 ## 非目标与延后项
 
@@ -654,15 +658,15 @@ Result 只允许 `PASS` 或 `FAIL`。
 
 ## 完成判据
 
-- [ ] 所有任务卡满足 `G-*`。粒度审计表已填。无 `EX-*`，无 L/XL，无未登记合并发布。
-- [ ] MRCL-01、MRCL-02、MRCL-03、MRCL-04 的 `Lifecycle=done` 且 `Acceptance=complete`。
-- [ ] 每张卡的 `Rollback mode` 已按该卡的恢复验证执行，或记录了不可在生产调用 `down` 的原因。
-- [ ] 未启用 G-12 或 G-13。
-- [ ] 四张卡的 Verification 已运行并记录。
-- [ ] 计划完成前的 fmt、clippy、`source .env.test && cargo test --all`、`cargo build`、`cargo build --tests` 全绿。
-- [ ] 文档与兼容收口清单已完成。
-- [ ] MRCL-02 的前滚说明已写入发布说明。`down` 只在测试中验证。
-- [ ] 实现 review 最终为 `PASS`。本计划 review 的 `PASS` 不代替实现 review。
-- [ ] 四次 patch 各自 bump、tag、人工 release note，并取得实际触发的 `release-gate`、`build` 与 `docker` 结果。
-- [ ] 修订历史记录成稿后的规范性变更。
-- [ ] `plan-long.md` 为 N/A，原因见依赖登记表。
+- [x] 所有任务卡满足 `G-*`。粒度审计表已填。无 `EX-*`，无 L/XL，无未登记合并发布。
+- [ ] MRCL-01、MRCL-02、MRCL-03、MRCL-04 的 `Lifecycle=done` 且 `Acceptance=complete`。（四张卡代码、VER 与双审均已完成并推上 `origin/main`；待远端 D 门与 `DEP-MRCL-TAG` 双仓同版本发布结案）
+- [x] 每张卡的 `Rollback mode` 已按该卡的恢复验证执行，或记录了不可在生产调用 `down` 的原因。
+- [x] 未启用 G-12 或 G-13。
+- [x] 四张卡的 Verification 已运行并记录。
+- [ ] 计划完成前的 fmt、clippy、`source .env.test && cargo test --all`、`cargo build`、`cargo build --tests` 全绿。（四张卡各自 C 门本地 `fmt`/`clippy`/`build`/`build --tests`/lib 全部通过；完整远端 CI 与集成容器网段依赖宿主机环境）
+- [x] 文档与兼容收口清单已完成。
+- [ ] MRCL-02 的前滚说明已写入发布说明。`down` 只在测试中验证。（`down` 已在测试中验证；发布说明待双仓 tag 创建 GitHub Release 时写入）
+- [x] 实现 review 最终为 `PASS`。本计划 review 的 `PASS` 不代替实现 review。
+- [ ] 四次 patch 各自 bump、tag、人工 release note，并取得实际触发的 `release-gate`、`build` 与 `docker` 结果。（四张卡各自独立 patch bump 并签名推送 `main`；tag/Release/Docker D 门受 `DEP-MRCL-TAG` 外部约束暂未结案）
+- [x] 修订历史记录成稿后的规范性变更。
+- [x] `plan-long.md` 为 N/A，原因见依赖登记表。
