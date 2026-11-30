@@ -1,0 +1,14 @@
+{
+  "checks": {
+    "private_key": "absent",
+    "test_db": "absent",
+    "vault_secret": "absent"
+  },
+  "kind": "LocalCleanupProof",
+  "manifest_path": "/home/genedna/.local/state/mega2/github-sync-live/run.0py8lhut/manifest.json",
+  "manifest_preserved": true,
+  "network_handles": 0,
+  "remote_requests": 0,
+  "run_dir_preserved": true,
+  "run_uuid": "465a960a-dd30-41b6-913a-60d12954c909"
+}
