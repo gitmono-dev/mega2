@@ -237,6 +237,7 @@ CI 说明：
 | 2026-11-29 01:54:00 UTC | review R29（Codex FAIL；Claude PASS） | 修正 `REL-BRH-01`、BRH-25、BRH-34 与性能摘要中过宽的「任何对外发布镜像 / 首个对外发布点 BRH-34」表述，明确区分既有基线过渡期（早于 `REL-BRH-01` 的独立发布 BRH-02..BRH-23 不修改 `lfs_router.rs:587-621`，沿用 `v0.44.0` 既有基线且不提前宣称具备 32 MiB 上限，并于风险登记如实记账）与 `REL-BRH-01` 覆盖边界（首个包含 LFS PUT 变更的发布点 BRH-34 及之后全部发布同时具备 5 项防护与 GC-10 上界，家族内无未封顶中间发布态）；采纳 Claude R29 全部 3 条 P2（在「运行时 OpenAPI 取证」新增 `curl --noproxy '*' -fsS ... \| jq -e` 响应码纯内存管道核验配方并同步 BRH-05/15/09/12/13；BRH-02 补列 `cedar_guard.rs:327-328` 过时 bot 注释改写；步骤 2/5 增加 `NO_PROXY` 与 `ProxyHandler({})` 绕过本机系统代理） | 无拆分 | 事实基线、发布分组与并发窗口、运行时 OpenAPI 取证、BRH-02/05/15/09/12/13/25/34、风险登记、性能摘要 |
 | 2026-11-29 02:53:00 UTC | 执行前用户授权修订（2026-11-29T02:32Z）与 BRH-01 ER-05 R1 修订 | 用户明确批准豁免外部前置 `DEP-BRH-01`、`DEP-BRH-03`、`DEP-BRH-04`、`DEP-BRH-05`，并指示保留工作区 4 个未提交模板 v2.6 文件原样不提交（将 `docs/plan/README.md` 补登正式登记为 `DEFER-BRH-12`）；已于 `2026-11-29T02:43:58Z` 合并 `origin/main`（`9eaa193`，`v0.44.3`）至本地 `main`（提交 `3911bd3`，修复 `oci_router.rs:208` `registry_ping_allowed` 跨提交语义冲突）并恢复 4 文件；同步刷新文档职责、事实基线、Phase 0 进入条件、依赖登记表、BRH-01/28/19/11、实施证据汇总·基线与 DEFER-BRH-12 | 无拆分（外部前置豁免 + DEFER-BRH-12） | 文档职责、事实基线、Phase 0、依赖登记表、BRH-01、BRH-28、BRH-19、BRH-11、实施证据汇总·基线、DEFER-BRH-12 |
 | 2026-11-29 06:21:57 UTC | 用户明确授权 `G-12` 整份计划打包发布（`REL-BRH-G12`） | 实测 `repository-gates.yml` 在自托管 runner 上单次耗时约 3 小时且按 `queue: max` 严格串行排队（已积压 5 个远端 run），用户于对话 `2026-11-29T06:21:57Z` 明确批准按 `AGENTS.md`（`:332-342`）既有 `G-12` 机制切换为整份计划打包发布 **`REL-BRH-G12`**：`BRH-02..BRH-10`（含 `REL-BRH-01` 家族子卡与 `BRH-34` 聚合验证检查点）均作为 `plan release child of REL-BRH-G12` 逐卡严格完成 A/B 验收、ER-04 运行时验证、`fmt`/`clippy`、ER-05 独立评审 `PASS` 与各自的签名 + DCO 本地提交，不中间 bump/推送/打 tag；唯一最终版本发布点收敛至 **`BRH-33`**（单次 `minor` bump `0.44.3` → `0.45.0`、最终合并树完整 C 全量 3,290+ 用例与双形态 OpenAPI/双 LFS smoke、推 `main`、等远端 `repository-gates.yml` 绿灯、双仓同名标注 tag `v0.45.0`、Docker 镜像 D 全绿与人工 GitHub Release），终态仅证据收口卡 **`BRH-16`** 负责登记 `BRH-33` 的 D 结果并把全部 32 张前驱卡归位 `done/complete` | 新增 `REL-BRH-G12`（`BRH-33` 唯一最终发布点） | 修订历史、发布分组与并发窗口、ADR-BRH-04/08、默认覆盖、粒度审计表、BRH-01/28/02..BRH-33、里程碑验收与回滚、实施证据汇总、`plan-status.md` |
+| 2026-11-30 09:15:00 UTC | `BRH-33` ER-09 合并、`v0.45.0` 发布与 `BRH-16` 终态仅证据收口 | `BRH-33`（`53bd31b`，`0.44.3 → 0.45.0`）本地完整 C 全绿后按 ER-09 合并 `origin/main`（`fc807bf`，`v0.44.7`）于签名合并提交 `daeb8282c3b9b6c48a647af68a9b1a5ad11c65a6`，完成合树复验并推送 `main`、创建并推送 PGP 签名标注 tag `v0.45.0`（`f748558`）与人工 GitHub Release `v0.45.0`；依用户 `2026-11-29T08:38Z` 免等远端 CI 指示与 ER-07 诚实登记 `daeb8282` 远端 D 实测（`2026-11-30T09:13Z`：D-ME `46386141747` `completed/success` `09:11:22Z`、D-RG `46386141740` `pending`、D-DK `46386446016` `completed/failure` `09:02:12Z`，`release-gate` `141737885914` 因 `gitmono-dev/megaui` 缺 `v0.45.0` tag 拒单、`build` `141739054208` `skipped`、`docker` `141739053217` `failure`；`megaui` 属 `DEFER-BRH-01`/`DEP-BRH-03` 豁免范围外）并执行 `BRH-16` 终态仅证据收口（30 张 `REL-BRH-G12` 卡 `BRH-02..15, BRH-17..26, BRH-29..34` 由 `locally-accepted` 推进为 `in-progress`/`remote-pending`，连同 M0 `BRH-01`/`BRH-28` 共 32 张前驱卡统一为 `in-progress`/`remote-pending`，`BRH-16` 按 ER-08 记为 `in-progress`/`remote-pending`，`plan-long.md` SB-02 与 `plan-status.md` `DEFER-BRH-*` 同步） | 无拆分 | 修订历史、`BRH-02..BRH-33`、`BRH-16`、兼容与文档收口、实施证据汇总、完成判据、`plan-status.md`、`plan-long.md` |
 
 R3 修订说明：
 - **新增卡：**
@@ -795,7 +796,7 @@ PY
 
 **Task type:** `removal`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（`plan release child of REL-BRH-G12`，已随 `BRH-33` `v0.45.0` / `daeb8282` 推送至 `origin/main`，待远端 D 完结）
 
 **Description:** 删除以下内容：`/api/v1/bots*`、`BOT_TAG`、`BotIdentity`；`guard_principal` 的 `bot` 参数与 bot 分支；`cedar_guard.rs` 中的 UN-27 用例与 `un22_guard_principal_keeps_bot_precedence_without_a_session_lookup`；`http_enforcement.rs` 中的 `seed_bot_token`（`:546-572`）、依赖它的 3 个废弃 bot 测试（`bot_is_denied_under_enforce` `:575`、`bot_still_passes_under_shadow` `:602`、`bot_is_unaffected_under_off` `:625`）及删后无用的导入 `callisto::sea_orm_active_enums::{BotStatusEnum, PermissionScopeEnum}`（`:45`），同时保留 `non_bot_bearer_falls_through_to_session_resolution`（`:647`）与全部非 bot 的 `off`/`shadow`/`enforce`/缺快照守卫用例，并同步改写三处保留代码中的过时 bot 注释：`http_enforcement.rs:17-22`（模块文档中关于 bot 行为的段落）、`cedar_guard.rs:327-328`（`guard_principal` 文档注释中关于 bot 身份优先级与 UN-27 的段落）与 `cedar_guard.rs:1049-1050`（保留用例 `un08_a_principal_type_outside_the_schema_is_would_deny` 中指向已删 UN-27 的注释）。同卡在 `contract.md` 中标注 DEFER-UN-01 的 bot 部分作废，并同步 `plan-status.md` 的 DEFER 汇总（ER-06 同卡文档门）。唯一行为轴：bot 身份入口。
 
@@ -867,7 +868,7 @@ PY
 
 **Task type:** `removal`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（`plan release child of REL-BRH-G12`，已随 `BRH-33` `v0.45.0` / `daeb8282` 推送至 `origin/main`，待远端 D 完结）
 
 **Description:** 删除 `bot_ops`、`ceres::model::bots`、`BotsStorage`、`bot_token_dto`，以及它们在 `Storage` 中的装配。唯一行为轴：bot 服务与存储层退场。本卡拆出 BRH-17。
 
@@ -925,7 +926,7 @@ PY
 
 **Task type:** `removal`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（`plan release child of REL-BRH-G12`，已随 `BRH-33` `v0.45.0` / `daeb8282` 推送至 `origin/main`，待远端 D 完结）
 
 **Description:** 删除四个实体、三个 entity_ext、prelude 别名，以及四个 bot 专用枚举，即删除 `mega2_core` 的这部分公开 Rust 面。兼容窗口证据来自 BRH-01（外部依赖方为 0）。唯一行为轴：bot 实体与公开 Rust 面退场。本卡拆出 BRH-11。
 
@@ -981,7 +982,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（`plan release child of REL-BRH-G12`，已随 `BRH-33` `v0.45.0` / `daeb8282` 推送至 `origin/main`，待远端 D 完结）
 
 **Description:** `bots_storage.rs` 已删除，`rsa` 不再有使用方。删除 `Cargo.toml` 中的 `rsa` 依赖，`Cargo.lock` 由工具链刷新。唯一行为轴：依赖摘除。本卡自 BRH-03 拆出。
 
@@ -1032,7 +1033,7 @@ PY
 
 **Task type:** `migration`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（`plan release child of REL-BRH-G12`，已随 `BRH-33` `v0.45.0` / `daeb8282` 推送至 `origin/main`，待远端 D 完结）
 
 **Description:** 新增迁移 `m20261128_000100_drop_bot_tables`。
 - **up：** 在单事务内用迁移当前 schema（`current_schema()`）限定对象名，依次 `DROP TABLE IF EXISTS` 删除 `bot_installations`、`bot_tokens`、`bot_keys`、`bots`，再 `DROP TYPE IF EXISTS` 删除四个 bot 专用类型（`bot_status_enum`、`permission_scope_enum`、`installation_target_type_enum`、`installation_bot_status_enum`），保持三个共享审计类型（`actor_type_enum`、`target_type_enum`、`audit_action_enum`）与 `audit_logs` 完整。
@@ -1152,7 +1153,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（`plan release child of REL-BRH-G12`，已随 `BRH-33` `v0.45.0` / `daeb8282` 推送至 `origin/main`，待远端 D 完结）
 
 **Description:** 在 `src/api/oauth/mod.rs` 增量新增 `WriteActor(LoginUser)`，按以下顺序解析：
 1. 经 `resolve_session_principal` 取 cookie 会话；
@@ -1213,7 +1214,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（`plan release child of REL-BRH-G12`，已随 `BRH-33` `v0.45.0` / `daeb8282` 推送至 `origin/main`，待远端 D 完结）
 
 **Description:** 新增 `MaybeWriteActor(Option<LoginUser>)`，以不拒绝的 `FromRequestParts` 实现：
 - `push_policy=trunk` 时立即返回 `None`，不调用任何身份后端（website 会话、PAT）。
@@ -1271,7 +1272,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（`plan release child of REL-BRH-G12`，已随 `BRH-33` `v0.45.0` / `daeb8282` 推送至 `origin/main`，待远端 D 完结）
 
 **Description:** 三个 webhook handler 改用 `WriteActor` + `ensure_admin`，鉴权先于任何存储访问。webhook 路由只在 review 挂载。唯一行为轴：webhook 管理鉴权。
 
@@ -1327,7 +1328,7 @@ PY
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（`plan release child of REL-BRH-G12`，已随 `BRH-33` `v0.45.0` / `daeb8282` 推送至 `origin/main`，待远端 D 完结）
 
 **Description:** BRH-05 部署到全部实例后，接收并登记 DEP-BRH-01 运维对 BRH-28 至 BRH-05 窗口期新增 active webhook 的复盘盘点与停用处置结果（本卡为纯文档记录，不执行生产数据库写操作；生产停用与误停用按 `mega_webhook.id` 的幂等补偿恢复均由运维在 DEP-BRH-01 中承担）。唯一行为轴：webhook 存量复核。
 
@@ -1385,7 +1386,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（`plan release child of REL-BRH-G12`，已随 `BRH-33` `v0.45.0` / `daeb8282` 推送至 `origin/main`，待远端 D 完结）
 
 **Description:** 新增 `write_requester(state, headers, actor: Option<&LoginUser>, path)`：
 - trunk 分支：调用 `authorize_trunk_api_write`。
@@ -1464,7 +1465,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（`plan release child of REL-BRH-G12`，已随 `BRH-33` `v0.45.0` / `daeb8282` 推送至 `origin/main`，待远端 D 完结）
 
 **Description:** 本卡做三件事：
 - `create_tag`、`delete_tag` 增加 `MaybeWriteActor`，改为调用 `write_requester`。
@@ -1527,7 +1528,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（`plan release child of REL-BRH-G12`，已随 `BRH-33` `v0.45.0` / `daeb8282` 推送至 `origin/main`，待远端 D 完结）
 
 **Description:** 在 review 形态下，四个产品写 handler 调用服务之前，把载荷中的 `author_username` 覆盖为认证用户名。这样 CL 的创建/复用、`trigger_check` 与 commit binding 都使用认证身份。trunk 形态不变。唯一行为轴：review 产品写作者归属。本卡拆出 BRH-15、BRH-24。
 
@@ -1580,7 +1581,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（`plan release child of REL-BRH-G12`，已随 `BRH-33` `v0.45.0` / `daeb8282` 推送至 `origin/main`，待远端 D 完结）
 
 **Description:** 在 review 形态下（`push_policy != Trunk`），`preview_router.rs` 的四个产品写入口对 `mode=TryReuse(Some(link))` 先做 handler 预检：
 - 四个入口均校验目标 CL 满足 `username == actor.username` 与 `status == Open`；
@@ -1651,7 +1652,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（`plan release child of REL-BRH-G12`，已随 `BRH-33` `v0.45.0` / `daeb8282` 推送至 `origin/main`，待远端 D 完结）
 
 **Description:** 闭合 BRH-24 预检通过后至写盘前的并发窗口，并在服务端权威 `build_repo_path` 算出之后统一校验全部产品写的显式复用路径一致性（含 `create-entry` 父目录尚不存在的场景）。在 review 形态（`push_policy != Trunk`）且 `mode=TryReuse(Some(link))` 的路径上（该分叉位置已登记于 GC-02）：
 
@@ -1734,7 +1735,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（`plan release child of REL-BRH-G12`，已随 `BRH-33` `v0.45.0` / `daeb8282` 推送至 `origin/main`，待远端 D 完结）
 
 **Description:** `PUT /commits/{sha}/binding` 改用 `WriteActor` + `ensure_admin`，鉴权先于读写。该路由只在 review 挂载。唯一行为轴：binding 管理鉴权。本卡自 BRH-07 拆出。
 
@@ -1785,7 +1786,7 @@ PY
 
 **Task type:** `removal`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（`plan release child of REL-BRH-G12`，已随 `BRH-33` `v0.45.0` / `daeb8282` 推送至 `origin/main`，待远端 D 完结）
 
 **Description:** 删除路由、守卫映射、守卫与 enforcement 中的相关用例，以及 `merge.rs` 中仅服务于匿名合并的分支（如有）。集成用例改为带桩会话调用 `/merge`。唯一行为轴：匿名合并入口。
 
@@ -1852,7 +1853,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（`plan release child of REL-BRH-G12`，已随 `BRH-33` `v0.45.0` / `daeb8282` 推送至 `origin/main`，待远端 D 完结）
 
 **Description:** 两个 handler 把 `OptionalSessionUser` 换成 `WriteActor`，鉴权先于入队。该路由只在 review 挂载。唯一行为轴：merge-queue 请求者身份。
 
@@ -1907,7 +1908,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（`plan release child of REL-BRH-G12`，已随 `BRH-33` `v0.45.0` / `daeb8282` 推送至 `origin/main`，待远端 D 完结）
 
 **Description:** 在 `sync_third_party_repo` 之前加上 `WriteActor` + `ensure_admin`。唯一行为轴：repo/clone 管理鉴权。
 
@@ -1961,7 +1962,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（`plan release child of REL-BRH-G12`，已随 `BRH-33` `v0.45.0` / `daeb8282` 推送至 `origin/main`，待远端 D 完结）
 
 **Description:** `authorize_artifacts_write` 增加 `actor: Option<&LoginUser>`：
 - `push_auth` 未设置且 `actor` 为空时返回 401；
@@ -2025,7 +2026,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `4f848c5`，ER-05 `PASS`）
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（`plan release child of REL-BRH-G12`，已推提交（`daeb8282`） `4f848c5`，ER-05 `PASS`）
 
 **Description:** `lfs_authenticated_user` 由 `enforce_lfs_access` 调用，覆盖 review 形态下的全部认证 LFS 操作：upload batch、非匿名 download batch（`anonymous_access=false`）、非匿名 lock 读取与校验（`GET /locks`、`POST /locks/verify`）以及 lock 写操作（`POST /locks`、`POST /locks/{id}/unlock`）（`lfs_router.rs:208-219`、`:272-302`、`:331`、`:371`、`:410`、`:457`、`:509`）。
 
@@ -2087,7 +2088,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `4a0a3a2`，ER-05 `PASS`）
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（`plan release child of REL-BRH-G12`，已推提交（`daeb8282`） `4a0a3a2`，ER-05 `PASS`）
 
 **Description:** 本卡只作用于 review 形态，判定条件与 `enforce_lfs_access` 一致，为 `is_review = (push_policy != PushPolicy::Trunk)`（`lfs_router.rs:286-289`），由 `lfs_router.rs` 作为显式参数传给 `handler::lfs_process_batch`（该分叉点已登记于 GC-02）。
 
@@ -2161,7 +2162,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`family child of REL-BRH-01（1/5）; plan release child of REL-BRH-G12`，本地提交 `b94c3d0`，ER-05 `PASS`）
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（`family child of REL-BRH-01（1/5）; plan release child of REL-BRH-G12`，已推提交（`daeb8282`） `b94c3d0`，ER-05 `PASS`）
 
 **Description:** 在 review 形态下（`push_policy != PushPolicy::Trunk`），`/info/lfs/objects/{oid}` 与 `/api/v1/lfs/objects/{oid}` 两个 PUT 别名一律要求携带与 OID 匹配的有效授权（由 BRH-23 签发）：
 - 授权缺失、过期、OID 不匹配或无效时，在读取请求体、写入对象之前直接返回 401；
@@ -2237,7 +2238,7 @@ repo 前缀形式的路径会被重写到 `/info/lfs`（`http_server.rs:1060-110
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`family child of REL-BRH-01（2/5）; plan release child of REL-BRH-G12`，本地提交 `4285c9c`，ER-05 `PASS`）
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（`family child of REL-BRH-01（2/5）; plan release child of REL-BRH-G12`，已推提交（`daeb8282`） `4285c9c`，ER-05 `PASS`）
 
 **Description:** 在 BRH-25 落实 review PUT 上传授权后，于 `src/server/http_server.rs` 与 `src/api/router/lfs_router.rs` 消除 `/api/v1/lfs/objects/{oid}` 与 `/info/lfs/objects/{oid}` 两个 review PUT 别名在 `RequestDecompressionLayer` 上的行为分叉并消除压缩体解压炸弹风险，同时保持 `storage-only`（`http_server.rs:907-924`）、非 PUT 路由解压缩与既有 `handler::lfs_upload_object`（`handler.rs:320-409`）不变：
 
@@ -2306,7 +2307,7 @@ repo 前缀形式的路径会被重写到 `/info/lfs`（`http_server.rs:1060-110
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`family child of REL-BRH-01（3/5）; plan release child of REL-BRH-G12`，本地提交 `6d111d3`，ER-05 `PASS`）
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（`family child of REL-BRH-01（3/5）; plan release child of REL-BRH-G12`，已推提交（`daeb8282`） `6d111d3`，ER-05 `PASS`）
 
 **Description:** 在 BRH-30 统一双别名原始请求头后，于 `src/api/router/lfs_router.rs` 为 review PUT 建立以 batch 授权 `grant.size` 为权威长度的读体边界，同时保持 `libra` / `libra-lvc02-main` 的分块上传兼容（`libra/src/internal/protocol/lfs_client.rs:483-514` 原样透传 action `header` 并用 `reqwest::Body::wrap_stream` 发送无 `Content-Length` 的分块请求）、既有 `handler::lfs_upload_object`（`handler.rs:320-409`）与 trunk（storage-only）PUT 路径不变：
 
@@ -2385,7 +2386,7 @@ repo 前缀形式的路径会被重写到 `/info/lfs`（`http_server.rs:1060-110
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`family child of REL-BRH-01（4/5）; plan release child of REL-BRH-G12`，本地提交 `1a8856a`，ER-05 `PASS`）
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（`family child of REL-BRH-01（4/5）; plan release child of REL-BRH-G12`，已推提交（`daeb8282`） `1a8856a`，ER-05 `PASS`）
 
 **Description:** 在前序卡 BRH-30（415 解压缩旁路）与 BRH-32（HTTP/1.1 与 `h2c` 按 `grant.size` 有界读取 400/413，兼容 `libra` 分块上传）落库就绪后，本卡同时在 `src/ceres/lfs/handler.rs`（batch 入口）与 `src/api/router/lfs_router.rs`（PUT 入口）锁定单对象硬上限 `MAX_REVIEW_FALLBACK_LFS_BYTES = 32 * 1024 * 1024`（`33554432` 字节），确保自 `REL-BRH-01` 唯一发布点 BRH-34 发布起任意时刻（含滚动升级窗口内的旧 Redis 授权）线上回落上传载荷严格 `<= 32 MiB`，并为紧随其后的 BRH-31 启用 `Vec::with_capacity(grant.size)` 预分配提供安全前置上界（防止超大 `grant.size` 触发 OOM/abort），同时保持已存在大对象幂等、`s3compatible` 签名直传与 trunk（storage-only）行为不变：
 
@@ -2457,7 +2458,7 @@ repo 前缀形式的路径会被重写到 `/info/lfs`（`http_server.rs:1060-110
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`family child of REL-BRH-01（5/5）; plan release child of REL-BRH-G12`，本地提交 `7490065`，ER-05 `PASS`）
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（`family child of REL-BRH-01（5/5）; plan release child of REL-BRH-G12`，已推提交（`daeb8282`） `7490065`，ER-05 `PASS`）
 
 **Description:** 在 BRH-29 已于 batch 与 PUT 两端强制锁定 `0 <= grant.size <= 32 MiB` 且 BRH-32 已落实按 `grant.size` 有界读取（400/413）后，于 `src/api/router/lfs_router.rs` 将 review PUT 读体缓冲安全地改为一次性定长预分配并补齐预分配前 `size_hint` 预检与停止 poll 验证（兼顾 GC-10 与 `SinglePut` 二次缓冲现实），不改变线上 HTTP 协议状态码（413/400 已由 BRH-32 落地并文档化），且保持既有 `handler::lfs_upload_object`（`handler.rs:320-409`）与 trunk（storage-only）路径不变：
 
@@ -2520,7 +2521,7 @@ repo 前缀形式的路径会被重写到 `/info/lfs`（`http_server.rs:1060-110
 
 **Task type:** `release`（`REL-BRH-01` 聚合验证检查点；随 `REL-BRH-G12` 唯一最终发布点 `BRH-33` 一并发布）
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`family checkpoint of REL-BRH-01; plan release child of REL-BRH-G12`，本地提交 `2bae930`，ER-05 R2 `PASS`）
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（`family checkpoint of REL-BRH-01; plan release child of REL-BRH-G12`，已推提交（`daeb8282`） `2bae930`，ER-05 R2 `PASS`）
 
 **Description:** 作为内嵌于 `REL-BRH-G12`（用户 `2026-11-29T06:21:57Z` 授权 G-12）中的 G-08 家族 `REL-BRH-01`（成员 `BRH-25 → BRH-30 → BRH-32 → BRH-29 → BRH-31`）聚合验证检查点，不引入任何新产品代码行为，在全部 5 张子卡均通过各自 A/B 门、fmt/clippy、ER-05 `PASS` 并完成连续本地提交后，于合并树上完成全部 7 项聚合 A/B 判据、5 项 VER、双 LFS smoke、双形态运行时 OpenAPI 与仓外人工 release note 审阅稿校验，并在 ER-05 `PASS` 后作精确签名 + DCO 本地提交（不中间 bump/推送/打 tag）；随后继续在 `REL-BRH-G12` 不推送窗口内推进 `BRH-21 → BRH-10 → BRH-33`，由唯一最终发布点 **`BRH-33`** 独占执行单次 `minor` bump（`v0.45.0`）、完整 C、推送、双仓 tag、Docker D 与人工 Release。由此确保对外发布镜像 `v0.45.0` 及之后全部发布同时具备全部 5 项 LFS PUT 防护与 32 MiB 内存上界。唯一行为轴：`REL-BRH-01` 家族聚合验证检查点。
 
@@ -2584,7 +2585,7 @@ repo 前缀形式的路径会被重写到 `/info/lfs`（`http_server.rs:1060-110
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `669d598`，ER-05 `PASS`）
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（`plan release child of REL-BRH-G12`，已推提交（`daeb8282`） `669d598`，ER-05 `PASS`）
 
 **Description:** （注：经 `2026-11-29T06:21:57Z` G-12 授权后，`BRH-34` 仅作 `REL-BRH-01` 本地聚合检查点，最终发布与 D 落账统一归属 `BRH-33` → `BRH-16`，本卡专注 review MST/2 配置校验并在 `REL-BRH-G12` 窗口内本地提交。）
 
@@ -2654,7 +2655,7 @@ storage-only 的无 token 实验模式保持不变。唯一行为轴：review �
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `a27a732`，ER-05 R2 `PASS`）
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（`plan release child of REL-BRH-G12`，已推提交（`daeb8282`） `a27a732`，ER-05 R2 `PASS`）
 
 **Description:** 在 `src/server/http_server.rs` 新增装配期回归守卫测试（若尚无可测入口，本卡抽出 `build_openapi(config)`）：
 
@@ -2723,7 +2724,7 @@ storage-only 的无 token 实验模式保持不变。唯一行为轴：review �
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`plan release point of REL-BRH-G12`，`0.44.3 → 0.45.0`，ER-05 R2 `PASS`）
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（`plan release point of REL-BRH-G12`，`0.44.3 → 0.45.0`，提交 `53bd31b` + ER-09 合并 `daeb8282`，已推 `origin/main` 与 `v0.45.0` tag/Release；远端 D 实测 `2026-11-30T09:13Z`：D-ME `46386141747` `completed/success`、D-RG `46386141740` `pending`、D-DK `46386446016` `completed/failure`〔`release-gate` 缺 `megaui` `v0.45.0` tag〕）
 
 **Description:** 在 `src/server/http_server.rs` 的 `#[cfg(test)]` 模块中，针对未在 Phase 2 逐端点实测运行时匿名拒绝的两类 review 写入口，逐端点新增独立运行时匿名探测测试（经 `http_server::app()` 发送带合法请求体的匿名请求，断言返回 401）：
 
@@ -2743,7 +2744,8 @@ storage-only 的无 token 实验模式保持不变。唯一行为轴：review �
 | 8 个 `(new)` 逐端点匿名 401 运行时守卫（经完整 `http_server::app()`） | `src/server/http_server.rs:3154-3432`：`review_guard_app`（`:3154`，review + `mst2.enabled=true` + `mst2.auth_token` 装配真实 `http_server::app()`）；3 个 MST/2 写入口用例（`review_mst2_resolve_rejects_anonymous_401` `:3216` 使用合法 `ResolveRequest` `{"target":{"kind":"latest"},"scope":"/","lease_seconds":600}`、`review_mst2_lease_renew_rejects_anonymous_401` `:3237`、`review_mst2_lease_release_rejects_anonymous_401` `:3256`）；5 个 `#[cfg(feature = "fastcdc")]` media 写入口用例（`sample_media_manifest_and_page` 构造并自检合法 `MediaManifest`/`ManifestPage` JSON 及规范 `parsed.id()` `manifest_id`：`review_media_prepare_rejects_anonymous_401` `:3325`、`review_media_put_page_rejects_anonymous_401` `:3346`、`review_media_seal_rejects_anonymous_401` `:3369`、`review_media_upload_chunk_rejects_anonymous_401` `:3391`、`review_media_finalize_rejects_anonymous_401` `:3414`） |
 | ER-06 文档同步与版本面 | `docs/refactoring/integration.md:564-571`（登记 BRH-33 8 个逐端点匿名 401 守卫）；`Cargo.toml:3` 与 `Cargo.lock` 递增 `0.44.3 → 0.45.0`；`src/api/router/lfs_router.rs:4273-4279` `#[cfg(test)]` 导入分组对齐（C③ `cargo +nightly fmt --all --check` 零差异前置） |
 | VER1/VER2、C③/C④ 全量本地门与 ER-04 实测（2026-11-30T06:25Z–08:03Z） | `cargo +nightly fmt --all --check` exit 0；`cargo clippy --all-targets --all-features -- -D warnings` 0 警告；VER1 `server::`（默认）41/41；VER2 `server::`（`--features fastcdc`）47/47；C④ `cargo build -p mega2` / `cargo build --features fastcdc -p mega2` / `cargo build --bins --tests` 均 exit 0（零项目警告）；C③ 全量工作区 `cargo nextest run --workspace --no-fail-fast`（隔离 `mega2-brh-it` PostgreSQL/Redis/RustFS/`git-cli` 栈，`Cargo.toml` `doctest = false`）：**24 suites、3,419 passed / 0 failed / 3 pre-existing ignored**（exit 0）；ER-04 review LFS smoke（`local`）`10 passed, 0 failed`（含 `PASS: HTTP LFS push and clone`）、storage-only LFS smoke（`local`）`1 passed, 0 failed (0 skipped)`；双形态运行时 OpenAPI review 100 路由（`910a17a4…`）与 storage-only 37 路由（`f8c9e0b8…`）diff 均为空 |
-| 仓外最终 `v0.45.0` 人工 Release Note 与 ER-05（2026-11-30T08:25Z） | `<outside-repo>/scratch/release-notes-v0.45.0.md`（77 行 / 12873 字节，SHA-256 `90e769debec0df23e717f2ca44ffcfeb870a90298a7dea674142cec70a6eb58c`，已补齐 `BRH-21`/`BRH-10`/`BRH-33` 与完整 C③–④ 实测结果，无占位符与自动生成套话）；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2） |
+| 仓外最终 `v0.45.0` 人工 Release Note 与 ER-05（2026-11-30T08:25Z） | `<outside-repo>/scratch/release-notes-v0.45.0.md`（最终发布稿 78 行，SHA-256 `b5df810a9fbdbaaddf3d99de48a1e44ce8286da5a65851fefd81303a6167abb8`，含 `BRH-33` 完整 C③–④ 与 ER-09 合树复验结果，无占位符与自动生成套话；合树前定稿 SHA-256 `90e769de…`）；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2） |
+| C⑤–⑧ 发布、ER-09 合并与远端 D 登记（2026-11-30T08:56Z–09:13Z） | `BRH-33` 签名+DCO 提交 `53bd31b61237a5377b59478d01c5292525b9a451`；ER-09 合并 `origin/main`（`fc807bf3b865552aff22f9409144946cc6edf396`，`v0.44.7`，解决 11 处冲突并将 `m20261128_000100_drop_bot_tables` 置于 `Migrator::migrations()` 末尾）于签名+DCO 合并提交 `daeb8282c3b9b6c48a647af68a9b1a5ad11c65a6`；合树复验全绿（`cargo +nightly fmt --all --check` exit 0、`clippy --all-targets --all-features -- -D warnings` 0 警告、`cargo build` 默认/`fastcdc`/`--bins --tests` 均 exit 0、`jupiter::migration::` 99/99、`config::` 287/287、`lfs_router::` 70/70、`github_sync::` 28/28、`cl_router::` 15/15、`api::oauth::` 30/30、`bot_bearer_with_session_resolves_user` 1/1、`server::` 默认 41/41 & `fastcdc` 47/47、零命中守卫 0 命中、ER-04 双 LFS smoke 通过、双形态 OpenAPI：review 100 路由 `910a17a4…` 与 storage-only 41 路由 `62f1f5b1…`〔含 37 条核心 `BRH-01` 基线零 diff + `origin/main` 4 条 `github-sync`〕）；已推 `origin/main`、创建并推送 PGP 签名标注 tag `v0.45.0`（tag 对象 `f748558`，`Good signature`）与人工 GitHub Release `https://github.com/gitmono-dev/mega2/releases/tag/v0.45.0`。远端 D 实测快照（`2026-11-30T09:13Z`，`headSha=daeb8282c3b9b6c48a647af68a9b1a5ad11c65a6`）：D-ME（`Mono Engine deploy`）run `46386141747` **`completed/success`**（`09:11:22Z`）、D-RG（`Repository gates`）run `46386141740` **`pending`**（`updatedAt: 08:57:34Z`）、D-DK（`docker-build-push`，tag `v0.45.0`）run `46386446016` **`completed/failure`**（`09:02:12Z`：job `release-gate` `141737885914` 于 `09:02:03Z` `failure` — `tag v0.45.0 did not appear in gitmono-dev/megaui within 120 s`，job `build` `141739054208` `skipped`，job `docker` `141739053217` 于 `09:02:11Z` `failure` `BUILD_RESULT: skipped`；与 `OX-284` `v0.44.7` `fc807bf` 先例相同，且 `megaui` 跨仓 tag 属 `DEFER-BRH-01`/`DEP-BRH-03` 用户豁免范围外；按用户 `2026-11-29T08:38Z` 指示免等 CI 并依 ER-07 诚实保持 `remote-pending`） |
 
 **Acceptance criteria:**
 
@@ -2789,7 +2791,7 @@ storage-only 的无 token 实验模式保持不变。唯一行为轴：review �
 
 **Task type:** `release`（ER-08 终态仅证据收口）
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `remote-pending`（ER-08 终止链末端提交：不 bump、不打 tag、不发布 Release；提交并推送至 `origin/main` 后自身 D-RG 与前驱 `BRH-33` 远端 D 终态结论由下一次 `plan-status.md` 例行同步补记）
 
 **Description:** 在 BRH-33 的 D 结果取得之后执行：
 - 登记 BRH-33 的 D 证据；
@@ -2809,24 +2811,26 @@ storage-only 的无 token 实验模式保持不变。唯一行为轴：review �
 | 事实 | 证据 |
 |---|---|
 | 终态规则 | `plan-template.md` ER-08 与「使用规则」 |
-| 状态取值 | `plan-status.md:1262`（`未启动` / `实施中` / `已收口` / `已排期`） |
+| 状态取值 | `plan-status.md:1622`（`未启动` / `实施中` / `已收口` / `已排期`） |
+| `BRH-33` 发布与远端 D 快照（`2026-11-30T09:13Z`） | `BRH-33` 提交 `53bd31b61237a5377b59478d01c5292525b9a451`，ER-09 合并 `origin/main` `fc807bf`（`v0.44.7`）于 `daeb8282c3b9b6c48a647af68a9b1a5ad11c65a6`（PGP + DCO），已推 `origin/main`；PGP 签名标注 tag `v0.45.0`（`f748558`，`Good signature`）与人工 GitHub Release `https://github.com/gitmono-dev/mega2/releases/tag/v0.45.0`（仓外文案 SHA-256 `b5df810a…`）已发布；`daeb8282` 远端 D 实测（`2026-11-30T09:13Z`）：D-ME `46386141747`（`Mono Engine deploy`，**`completed/success`**，`09:11:22Z`）、D-RG `46386141740`（`Repository gates`，**`pending`**，`updatedAt: 08:57:34Z`）、D-DK `46386446016`（`docker-build-push` on `v0.45.0`，**`completed/failure`**，`09:02:12Z`：`release-gate` `141737885914` 因 `gitmono-dev/megaui` 缺 `v0.45.0` tag 拒单、`build` `141739054208` `skipped`、`docker` `141739053217` `failure`，与 `OX-284` `v0.44.7` 先例相同且 `megaui` 属 `DEFER-BRH-01`/`DEP-BRH-03` 豁免范围外）。按用户 `2026-11-29T08:38Z` 免等 CI 指示与 ER-07，严禁虚构远端 D 绿灯，全部 32 张前驱卡（`BRH-01..15, BRH-17..26, BRH-28..34`）诚实记为 `in-progress`/`remote-pending` |
+| 终态文档同步与 VER1–VER3 实测（`2026-11-30T09:15Z`） | `docs/plan/plan-long.md` SB-02 新增唯一 1 行 `BRH` 备注（VER1 严格命中 1 行）；`docs/plan/plan-status.md` `计划一览` 保持 `**实施中**` 并写明 `BRH-16 D 待补记`（VER2 通过），`## 五` 5.4 完整登记 `DEFER-BRH-01..05, 08..13`；`libra status --short --branch` 相对开工前基线仅含本计划、`plan-status.md`、`plan-long.md` 及保留的 5 个他人未提交文件（VER3 通过）；跨 `3c3df5f..53bd31b` 零新增 crate 级 `#![allow(...)]`；最终树 `daeb8282` Feishu 投影用例 `write_actor_feishu_projection`（`api::oauth::` 30/30）与 `bot_bearer_with_session_resolves_user`（1/1）均 PASS |
 
 **Acceptance criteria:**
 
-- [ ] BRH-33 的 D-RG、D-ME、D-DK 结果（SHA、run ID、结论）已登记。
-- [ ] BRH-16 以外的全部卡为 `done`/`complete`。
-- [ ] 完成判据中不依赖 BRH-16 自身 D 的各项已勾选。
-- [ ] 每个已勾选项都附有依据。
-- [ ] `plan-long.md` SB-02 已登记一行备注。
-- [ ] `plan-status.md` 中本计划状态列为 `实施中`。
-- [ ] `plan-status.md` 中本计划一句话进度写明「BRH-16 D 待补记」。
-- [ ] DEFER-BRH-* 已在 `plan-status.md` 的 DEFER 汇总中登记。
+- [ ] BRH-33 的 D-RG、D-ME、D-DK 结果（SHA、run ID、结论）已登记。（按 ER-07 留空待补记：`daeb8282` 与 run ID 及 `2026-11-30T09:13Z` 实测均已诚实登记 — D-ME `46386141747` `completed/success`、D-RG `46386141740` `pending`、D-DK `46386446016` `completed/failure`〔`release-gate` 缺 `megaui` `v0.45.0` tag〕；因 D-RG 仍在排队且 D-DK 受跨仓 `megaui` tag 阻塞，按用户 `2026-11-29T08:38Z` 免等 CI 指示不虚构全绿，待 D-RG 完成与 `megaui` 配对发版/前滚裁定后补记。）
+- [ ] BRH-16 以外的全部卡为 `done`/`complete`。（按 ER-07 留空待补记：`BRH-01..15, BRH-17..26, BRH-28..34` 全部 32 张前驱卡均已 ER-05 `PASS`、签名提交并推送至 `origin/main` `daeb8282` / `v0.45.0`，因 `BRH-33` 远端 D-RG `pending` 且 D-DK `completed/failure`〔跨仓 `megaui` 缺 tag〕诚实保持 `in-progress`/`remote-pending`、零 `blocked`，待远端 D 终态闭合后统一归位 `done`/`complete`。）
+- [ ] 完成判据中不依赖 BRH-16 自身 D 的各项已勾选。（按 ER-07 留空待补记：13 项完成判据中不依赖远端 D 的 11 项已勾选并附依据；依赖 `BRH-33` 远端 D 绿灯的第 2、8 项留空待远端 D 完成后补记。）
+- [x] 每个已勾选项都附有依据。（`## 完成判据` 全部 11 个已勾选项均逐条附实测依据、提交 SHA 或运行计数。）
+- [x] `plan-long.md` SB-02 已登记一行备注。
+- [x] `plan-status.md` 中本计划状态列为 `实施中`。
+- [x] `plan-status.md` 中本计划一句话进度写明「BRH-16 D 待补记」。
+- [x] DEFER-BRH-* 已在 `plan-status.md` 的 DEFER 汇总中登记。（`DEFER-BRH-01..05, 08..13` 全部登记于 `plan-status.md` `## 五` 5.4。）
 
 **Verification:**
 
-- [ ] allowlist 守卫：`rg -n "BRH" docs/plan/plan-long.md` 只允许命中 SB-02 下的 1 行。
-- [ ] `rg -n "plan-20261128-bot-removal-hardening" docs/plan/plan-status.md` 命中「计划一览」中的一行，且该行状态列为 `实施中`（锚点定位，以状态列为判据）。
-- [ ] `libra status --short --branch` 相对开工前基线无本计划、`plan-status.md` 与 `plan-long.md` 以外的新增或修改（保留 GC-12 下开工前既有的他人未提交改动）。
+- [x] allowlist 守卫：`rg -n "BRH" docs/plan/plan-long.md` 只允许命中 SB-02 下的 1 行。
+- [x] `rg -n "plan-20261128-bot-removal-hardening" docs/plan/plan-status.md` 命中「计划一览」中的一行，且该行状态列为 `实施中`（锚点定位，以状态列为判据）。
+- [x] `libra status --short --branch` 相对开工前基线无本计划、`plan-status.md` 与 `plan-long.md` 以外的新增或修改（保留 GC-12 下开工前既有的他人未提交改动）。
 
 **Dependencies:** BRH-33
 
@@ -2959,13 +2963,13 @@ storage-only 的无 token 实验模式保持不变。唯一行为轴：review �
 
 ## 兼容与文档收口
 
-- [ ] `errors.md`、`errors.en.md` 已更新（BRH-08、BRH-12、BRH-24、BRH-26、BRH-30、BRH-32、BRH-29、BRH-21）。
-- [ ] `docs/refactoring/*.md` 已更新：website-auth、contract、libra、augmentcode、trunk-push、integration、directory-entry-api、protocol；`docs/architecture.md` 与 `docs/architecture.zh.md` 已更新（BRH-21）。
-- [ ] 两种 profile 的运行时 OpenAPI 证据已取得。
-- [ ] `AGENTS.md` 依赖清单已删除 `rsa`（BRH-17）；`README.md`：N/A。
-- [ ] `src/callisto/`、`src/jupiter/storage/`、`src/jupiter/migration/` 已同步。
-- [ ] 新引入的 docs 引用均存在。
-- [ ] `plan-long.md` SB-02 已更新（BRH-16）。
+- [x] `errors.md`、`errors.en.md` 已更新（BRH-08、BRH-12、BRH-24、BRH-26、BRH-30、BRH-32、BRH-29、BRH-21；均已合入 `daeb8282`）。
+- [x] `docs/refactoring/*.md` 已更新：website-auth、contract、libra、augmentcode、trunk-push、integration、directory-entry-api、protocol；`docs/architecture.md` 与 `docs/architecture.zh.md` 已更新（BRH-21；均已合入 `daeb8282`）。
+- [x] 两种 profile 的运行时 OpenAPI 证据已取得（`BRH-01` 基线、`BRH-02..BRH-33` 及合树 `daeb8282`：review 100 路由 `910a17a4…`、storage-only 41 路由 `62f1f5b1…` 含核心 37 路由 `f8c9e0b8…` 零 diff）。
+- [ ] `AGENTS.md` 依赖清单已删除 `rsa`（BRH-17）；`README.md`：N/A。（`[DEFERRED→DEFER-BRH-13]`：按用户 `2026-11-29T02:32Z` 指令保留工作区 4 个他人未提交模板 v2.6 文件原样不触碰，待该 4 文件入库后补删；`Cargo.toml`/`Cargo.lock` 已由 `BRH-17` `bce0e34` 移除 `rsa` 且 `cargo metadata` 零直接依赖。）
+- [x] `src/callisto/`、`src/jupiter/storage/`、`src/jupiter/migration/` 已同步（`BRH-03` `bfa1d0b`、`BRH-04` `5743904`、`BRH-11` `50cb4e3` 及合树 `daeb8282` `jupiter::migration::` 99/99）。
+- [x] 新引入的 docs 引用均存在（全量 15 份触达文档 `test -f` 实测全部存在）。
+- [x] `plan-long.md` SB-02 已更新（BRH-16，VER1 严格命中 1 行）。
 
 ## Review log
 
@@ -3101,7 +3105,9 @@ R3（Claude）：
 - **BRH-34（2026-11-30T04:33Z）：** `in-progress`/`locally-accepted`（`family checkpoint of REL-BRH-01; plan release child of REL-BRH-G12`，本地提交 `2bae930a2aad5d0c02889553d2277f3b01a85284`，PGP + DCO）；核验 `REL-BRH-01` 五张子卡连续提交链 `b94c3d0`（`BRH-25`）→ `4285c9c`（`BRH-30`）→ `6d111d3`（`BRH-32`）→ `1a8856a`（`BRH-29`）→ `7490065`（`BRH-31`）均已 `locally-accepted` 且 ER-05 `PASS`；最终合并树聚合实测 `lfs_router::` 70/70、`ceres::lfs::handler::` 17/17、`integration_git_lfs` 7/7、ER-04 双 LFS smoke（review `10 passed, 0 failed`、storage-only `1 passed, 0 failed`）与双形态 OpenAPI（review 100 路由 `910a17a4…`、storage-only 37 路由 `f8c9e0b8…`）diff 均为空；仓外人工 `v0.45.0` release note 审阅稿（`<outside-repo>/scratch/release-notes-v0.45.0.md`，SHA-256 `fc9256ae…`）齐备全部必需段落且无自动生成套话；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
 - **BRH-21（2026-11-30T04:51Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，M2 Phase B 末卡，本地提交 `669d5981763ced3a1ebf44824abc918119d16b58`，PGP + DCO）；将 `src/config/validate.rs::validate_mst2_config` 扩展接收 `&PushPolicy`，在 `PushPolicy::Review && config.enabled && config.auth_token.is_none()` 时返回包含 `mst2.auth_token` 的 `MegaError::Other`（`storage-only` 无 token 实验模式保持不变），适配 2 处 review 测试夹具（`validate.rs:2606-2629`、`reload.rs:1314-1339`）与 `config_validate_mst2_checks_enabled_identity_and_configured_token`，新增全部 5 个 `(new)` 具名用例，同步更新 `src/config/model.rs`、`docs/architecture.md`、`docs/architecture.zh.md`、`docs/errors.md`、`docs/errors.en.md`；`fmt`/`rustfmt +nightly`（本卡 3 文件）/`clippy` 0 警告、`cargo build -p mega2` exit 0、`config::` 279/279、CLI `config validate` VER2/VER3/VER4 及 storage-only 对照均通过；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 3 P2）。
 - **BRH-10（2026-11-30T05:54Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，M3 首卡，本地提交 `a27a7329fa678eb2c01f06f76dec9973133e3c1c`，PGP + DCO）；在 `src/server/http_server.rs` 抽出与 `app()` 共享单一真源的 `build_openapi(config)` 并新增全部 5 个 `(new)` OpenAPI 缺席/写操作分类/storage-only 快照守卫单测（覆盖默认 59 写操作 + `--features fastcdc` 5 media 写操作共 64 项、6 项非 OpenAPI 补充清单、`env_lock()` 并发隔离与 storage-only 37 路由 `f8c9e0b8…` 基线），同步更新 `docs/refactoring/integration.md:55,554-562`；`rustfmt +nightly`（本卡文件）/`clippy` 0 警告、`cargo build -p mega2` exit 0、`server::` 默认 38/38、`server:: --features fastcdc` 39/39、VER3 受控负例（注入未分类路由即 FAIL、撤销后 PASS）、VER4 零命中守卫 0 命中、ER-04 双 LFS smoke（review `10 passed, 0 failed`、storage-only `1 passed, 0 failed`）与 VER5/VER6 双形态运行时 OpenAPI（storage-only diff 为空、review 相对 BRH-01 仅删预期 9 行）全绿；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
-- **BRH-33（2026-11-30T08:25Z）：** `in-progress`/`locally-accepted`（`plan release point of REL-BRH-G12`，`0.44.3 → 0.45.0`，PGP + DCO 本地提交，提交哈希由下一卡/合并收口回填）；在 `src/server/http_server.rs`（仅 `#[cfg(test)]`）新增 3 个 MST/2 + 5 个 `fastcdc` media 逐端点匿名 401 运行时守卫（含合法 `ResolveRequest`/`RenewRequest`/`MediaManifest`/`ManifestPage` 与规范 `manifest_id`）并同步 `docs/refactoring/integration.md:564-571`，对齐 `src/api/router/lfs_router.rs:4273-4279` `#[cfg(test)]` nightly rustfmt 导入分组并递增 `Cargo.toml`/`Cargo.lock` 至 `0.45.0`；完整 C③/C④/ER-04 全绿：`cargo +nightly fmt --all --check` exit 0、`cargo clippy --all-targets --all-features -- -D warnings` 0 警告、`server::` 默认 41/41、`server:: --features fastcdc` 47/47、`cargo build`（默认/`--features fastcdc`/`--bins --tests`）零项目警告、`cargo nextest run --workspace --no-fail-fast` **24 suites / 3,419 passed / 0 failed / 3 pre-existing ignored**、ER-04 双 LFS smoke（review `10 passed, 0 failed`、storage-only `1 passed, 0 failed`）与双形态 OpenAPI diff 为空；仓外最终 `v0.45.0` release note（`<outside-repo>/scratch/release-notes-v0.45.0.md`，SHA-256 `90e769de…`）已定稿；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
+- **BRH-33（2026-11-30T08:25Z–09:01Z）：** `in-progress`/`remote-pending`（`plan release point of REL-BRH-G12`，`0.44.3 → 0.45.0`，PGP + DCO 提交 `53bd31b61237a5377b59478d01c5292525b9a451`）；在 `src/server/http_server.rs`（仅 `#[cfg(test)]`）新增 3 个 MST/2 + 5 个 `fastcdc` media 逐端点匿名 401 运行时守卫（含合法 `ResolveRequest`/`RenewRequest`/`MediaManifest`/`ManifestPage` 与规范 `manifest_id`）并同步 `docs/refactoring/integration.md:564-571`，对齐 `src/api/router/lfs_router.rs:4273-4279` `#[cfg(test)]` nightly rustfmt 导入分组并递增 `Cargo.toml`/`Cargo.lock` 至 `0.45.0`；完整 C③/C④/ER-04 全绿：`cargo +nightly fmt --all --check` exit 0、`cargo clippy --all-targets --all-features -- -D warnings` 0 警告、`server::` 默认 41/41、`server:: --features fastcdc` 47/47、`cargo build`（默认/`--features fastcdc`/`--bins --tests`）零项目警告、`cargo nextest run --workspace --no-fail-fast` **24 suites / 3,419 passed / 0 failed / 3 pre-existing ignored**、ER-04 双 LFS smoke（review `10 passed, 0 failed`、storage-only `1 passed, 0 failed`）与双形态 OpenAPI diff 为空；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
+- **ER-09 合并与 `v0.45.0` 发布（2026-11-30T08:56Z–09:13Z）：** `main` 按 ER-09 合并 `origin/main`（`fc807bf3b865552aff22f9409144946cc6edf396`，`v0.44.7`）于 PGP + DCO 合并提交 `daeb8282c3b9b6c48a647af68a9b1a5ad11c65a6`（解决 11 处冲突，将 `m20261128_000100_drop_bot_tables` 置于 `Migrator::migrations()` 末尾以保持已发布 `v0.44.7` 迁移顺序与 `drop_bot_tables_is_last` 通过）；合树复验全绿（`fmt`/`clippy -D warnings` 0 警告、3 构建 exit 0、`jupiter::migration::` 99/99、`config::` 287/287、`lfs_router::` 70/70、`github_sync::` 28/28、`cl_router::` 15/15、`api::oauth::` 30/30、`bot_bearer_with_session_resolves_user` 1/1、`server::` 默认 41/41 & `fastcdc` 47/47、零命中守卫 0 命中、ER-04 双 LFS smoke 通过、双形态 OpenAPI：review 100 路由 `910a17a4…`、storage-only 41 路由 `62f1f5b1…` 含核心 37 路由 `f8c9e0b8…` 零 diff）；已推送 `origin/main`、创建并推送 PGP 签名标注 tag `v0.45.0`（`f748558`，`Good signature`）与人工 GitHub Release `https://github.com/gitmono-dev/mega2/releases/tag/v0.45.0`（仓外文案 `<outside-repo>/scratch/release-notes-v0.45.0.md` SHA-256 `b5df810a…`）；远端 D 实测快照（`2026-11-30T09:13Z`，`daeb8282`）：D-ME `46386141747` **`completed/success`**（`09:11:22Z`）、D-RG `46386141740` **`pending`**（`updatedAt: 08:57:34Z`）、D-DK `46386446016` **`completed/failure`**（`09:02:12Z`，`release-gate` `141737885914` 因 `gitmono-dev/megaui` 缺同名 tag `v0.45.0` 拒单、`build` `141739054208` `skipped`、`docker` `141739053217` `failure`；与 `OX-284` `v0.44.7` 先例相同且 `megaui` 属 `DEFER-BRH-01`/`DEP-BRH-03` 豁免范围外），依用户 `2026-11-29T08:38Z` 免等 CI 指示与 ER-07 诚实保持 `remote-pending`。
+- **BRH-16（2026-11-30T09:17Z）：** `in-progress`/`remote-pending`（ER-08 终态仅证据收口，不 bump、不打 tag、不发布 Release）；登记 `BRH-33`（`53bd31b`）+ ER-09 合并（`daeb8282`）+ `v0.45.0` tag/Release 与 3 项远端 D run ID 及 `2026-11-30T09:13Z` 实测状态（D-ME `completed/success`、D-RG `pending`、D-DK `completed/failure` 跨仓 `megaui` 缺 tag），将 30 张 `REL-BRH-G12` 卡（`BRH-02..15, BRH-17..26, BRH-29..34`）由 `locally-accepted` 推进为 `in-progress`/`remote-pending`（连同 M0 `BRH-01`/`BRH-28` 共 32 张前驱卡统一为 `in-progress`/`remote-pending`；上方 `BRH-02..BRH-10` 条目保留各自本地提交时点快照，各卡权威现行状态以 `## 任务卡` 为准），勾选 `## 兼容与文档收口`（6/7，第 4 项 `AGENTS.md` `rsa` 标 `[DEFERRED→DEFER-BRH-13]`）与 `## 完成判据`（11/13，依赖远端 D 的第 2、8 项按 ER-07 留空），同步 `docs/plan/plan-long.md` SB-02（VER1 严格 1 行命中）与 `docs/plan/plan-status.md`（VER2 `实施中` + `BRH-16 D 待补记`、§五 5.4 全量 `DEFER-BRH-*`），VER3 `libra status` 仅含本卡 3 文件及既有 5 个未提交文件；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
 
 ### 基线
 
@@ -3278,7 +3284,7 @@ PUT /api/v1/repos/{repo}/artifacts/objects/{oid}
 | DEFER-BRH-03 | 生产 profile 禁止 `push_auth=none` | 影响演示场景 | 引入 profile 校验时 | 新计划 |
 | DEFER-BRH-04 | PAT scope 与过期 | 需要 megaui 配合 | SB-02 下一阶段 | `plan-long.md` |
 | DEFER-BRH-05 | 删除共享审计枚举中的 bot 值 | 需要重建类型 | 审计表迁移时 | ADR-BRH-05 |
-| DEFER-BRH-09 | Git smart HTTP（`git_protocol/http.rs:265`）与 `AccessTokenUser`（`oauth/mod.rs:194`，fastcdc media 路由使用）仍走 `find_user_by_token`，可能把 PAT 写入 SQL 调试输出 | 不属于 review REST 写入口收口；改动 Git 协议鉴权需独立冒烟 | SB-02 下一阶段 | `plan-long.md` SB-02 |
+| DEFER-BRH-09 | Git smart HTTP（`git_protocol/http.rs:265`）与 `AccessTokenUser`（`oauth/mod.rs:178`）仍走 `find_user_by_token`，可能把 PAT 写入 SQL 调试输出 | 不属于 review REST 写入口收口；改动 Git 协议鉴权需独立冒烟 | SB-02 下一阶段 | `plan-long.md` SB-02 |
 | DEFER-BRH-08 | `mono-engine-deploy` 分支镜像与双仓放行规则的长期统一 | 仓库既有行为 | 维护者评估 | 新计划 |
 | DEFER-BRH-10 | 刷新 `scripts/authz_write_points_guard.sh` 的 `EXPECTED` allowlist（含 BRH-26 事务写点）并评估接入 CI | 该脚本当前未接入 CI 且在现行树上已有漂移（`contract.md:154`、`integration.md:129`） | 治理写点守卫专项 | 新计划 |
 | DEFER-BRH-11 | 将 mega2 承载的 LFS PUT 重构为经全后端验证（Local/S3/GCS/RustFS/MinIO）的端到端流式零全量缓冲上传（保留幂等、失败清元数据与 `lfs.object.uploaded` webhook） | `SinglePut` 后端（GCS/RustFS/MinIO，`orbit/factory.rs:44-87`、`adapter/mod.rs:385-399`）的 multipart 兼容性独立于权限收口；`REL-BRH-01`（BRH-25、BRH-30、BRH-32、BRH-29、BRH-31 → 唯一发布点 BRH-34）已将 401 上传授权、双别名 415、按 `grant.size` 有界读取（400/413，兼容 `libra` 分块上传）、32 MiB 服务端硬上限与定长 `Vec::with_capacity` 作为单次原子发布整体交付 把实际单块峰值控制在 ≤ 66 MiB、假设多块最坏总分配封顶于 ≤ 130 MiB（统一覆盖 HTTP/1.1 `408 KiB`/`BytesMut` 倍增 `≤ 2 MiB` 与 `h2c` `1 MiB` 窗口） | 需突破 32 MiB 回落上传上限且无法迁至 `s3compatible` 签名直传时 | 新计划 |
@@ -3289,16 +3295,16 @@ PUT /api/v1/repos/{repo}/artifacts/objects/{oid}
 
 ## 完成判据
 
-- [ ] 所有卡满足 `G-*`，审计表填写完整。
-- [ ] 所有非延后卡为 `done`/`complete`，无 `blocked`、无 `remote-pending`。
-- [ ] 全部 Verification 已运行并记录。
-- [ ] **计划完成门：** fmt、clippy（`-D warnings`）、`source .env.test && cargo test --all` 全绿；`cargo build`、`cargo build --tests` 零错误零警告；未新增 crate 级 `#[allow]`。
-- [ ] 文档、错误契约、测试矩阵已更新。
-- [ ] BRH-11 的 forward-only 验证已完成；各卡的 `Rollback mode` 已记录。
-- [ ] 代码 review 结论为 `PASS`。
-- [ ] 每次 bump 都完成提交、推送、两仓同名 tag、人工 Release，D 成功。
-- [ ] 未新建证据文件；BRH-16 自身的 D 按终止链例外补记。
-- [ ] `plan-status.md` 已同步最终状态。
-- [ ] 修订历史完整。
-- [ ] `plan-long.md` SB-02 已同步。
-- [ ] storage-only 基线 diff 为空；Feishu 投影用例在最终树上通过。
+- [x] 所有卡满足 `G-*`，审计表填写完整。（依据：33 张活动卡 `BRH-01..26, BRH-28..34` 全部具备完整 `Granularity` 与审计表字段；`BRH-27` 撤销转 `DEFER-BRH-11`；`EX-BRH-01` 获用户 `2026-11-29T00:48Z` 批准；`REL-BRH-G12` 获用户 `2026-11-29T06:21:57Z` 批准。）
+- [ ] 所有非延后卡为 `done`/`complete`，无 `blocked`、无 `remote-pending`。（按 ER-07 留空待补记：0 张 `blocked`；全部 32 张前驱卡已推 `origin/main` `daeb8282` / `v0.45.0`，`BRH-16` 已收口；因用户 `2026-11-29T08:38Z` 免等远端 CI 指示，全部 33 卡诚实保持 `in-progress`/`remote-pending` 待远端 D 完成补记。）
+- [x] 全部 Verification 已运行并记录。（依据：`BRH-01..15, BRH-17..26, BRH-28..34` 全部 32 张前驱卡及 `BRH-16` VER1–3 均已实测并登记于各卡 `Current evidence` 与 `## 实施证据汇总`；其中 `BRH-19` VER1/2 按用户 `2026-11-29T02:32Z` 对 `DEP-BRH-01` 的授权标为 `[WAIVED]`。）
+- [x] **计划完成门：** fmt、clippy（`-D warnings`）、`source .env.test && cargo test --all` 全绿；`cargo build`、`cargo build --tests` 零错误零警告；未新增 crate 级 `#[allow]`。（依据：`BRH-33` `53bd31b` 完整 C③–④：`cargo +nightly fmt --all --check` exit 0、`cargo clippy --all-targets --all-features -- -D warnings` 0 警告、`cargo nextest run --workspace --no-fail-fast` 24 suites / 3,419 passed / 0 failed / 3 pre-existing ignored、`cargo build`（默认/`fastcdc`/`--bins --tests`）均 exit 0；ER-09 合树 `daeb8282` 复验 `fmt`/`clippy`/3 构建/`migration` 99/99/`config` 287/287/`lfs_router` 70/70/`server` 41/41 & 47/47/`oauth` 30/30 均绿；`libra diff 3c3df5f..53bd31b -- src/` 零新增 `#![allow`。）
+- [x] 文档、错误契约、测试矩阵已更新。（依据：`errors.md`/`errors.en.md`、`docs/refactoring/*`、`docs/manual/authz*.md`、`docs/architecture*.md`、`docs/gap/delta.md` 已同步入库；`docs/plan/README.md` 与 `AGENTS.md` `rsa` 依用户 `2026-11-29T02:32Z` GC-12 指示延后至 `DEFER-BRH-12/13`。）
+- [x] BRH-11 的 forward-only 验证已完成；各卡的 `Rollback mode` 已记录。（依据：`BRH-11` `50cb4e3` 与合树 `daeb8282` `jupiter::migration::` 99/99 含 `EX-BRH-01` 全部 19 项 schema 门测、`down()` no-op 运行时验证与 `drop_bot_tables_is_last` 全绿；全部 33 张卡均记录 `Rollback mode`。）
+- [x] 代码 review 结论为 `PASS`。（依据：计划双审 R30 Codex + Claude 双 `PASS`；全部 33 张活动卡 `BRH-01..26, BRH-28..34` 含 `BRH-16` 均已取得独立只读 ER-05 `VERDICT: PASS`。）
+- [ ] 每次 bump 都完成提交、推送、两仓同名 tag、人工 Release，D 成功。（按 ER-07 留空待补记：`REL-BRH-G12` 单次 bump `v0.45.0` 已完成提交 `53bd31b`/合树 `daeb8282`、推送 `origin/main`、PGP 签名标注 tag `v0.45.0` `f748558` 与人工 GitHub Release `v0.45.0`；`megaui` 跨仓 tag 按 `DEFER-BRH-01`/`DEP-BRH-03` 豁免不在本仓写集；`2026-11-30T09:13Z` 实测 D-ME `46386141747` `completed/success`、D-RG `46386141740` `pending`、D-DK `46386446016` `completed/failure`〔`release-gate` 缺 `megaui` `v0.45.0` tag〕，依用户 `2026-11-29T08:38Z` 免等指示保持 `remote-pending`。）
+- [x] 未新建证据文件；BRH-16 自身的 D 按终止链例外补记。（依据：仓内零新增证据文件，仓外草稿与日志仅存于 `<outside-repo>/scratch/`；`BRH-16` 已按 ER-08 在 `plan-status.md` 写明 `BRH-16 D 待补记`。）
+- [x] `plan-status.md` 已同步最终状态。（依据：`docs/plan/plan-status.md` `计划一览` 行状态为 `**实施中**` 并写明 `BRH-16 D 待补记`，`## 五` 5.4 已全量登记 `DEFER-BRH-01..05, 08..13`。）
+- [x] 修订历史完整。（依据：`### 修订历史` 与 `## 实施证据汇总` 完整覆盖 R1–R30、用户豁免、`REL-BRH-G12`、`BRH-01..34`、ER-09 合并 `daeb8282`、`v0.45.0` 发布与 `BRH-16`。）
+- [x] `plan-long.md` SB-02 已同步。（依据：`docs/plan/plan-long.md` `### SB-02` 已新增唯一 1 行备注，VER1 `rg -n "BRH" docs/plan/plan-long.md` 严格命中 1 行。）
+- [x] storage-only 基线 diff 为空；Feishu 投影用例在最终树上通过。（依据：`BRH-33` `53bd31b` storage-only OpenAPI 37 路由 `f8c9e0b8…` 相对 `BRH-01` diff 为空；ER-09 合树 `daeb8282` storage-only OpenAPI 41 路由 `62f1f5b1…` 剥离 `origin/main` 4 条 `github-sync` 后 37 核心路由相对 `BRH-01` diff 为空且 `storage_only_route_snapshot` 通过；最终树 `daeb8282` 上 `write_actor_feishu_projection`（`api::oauth::` 30/30）与 `bot_bearer_with_session_resolves_user`（1/1）均通过。）

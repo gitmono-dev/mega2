@@ -1192,6 +1192,7 @@ Mega workspace crate 审计表（15 个 Rust crate + 前端与非 Rust 资产）
 #### 当前风险
 
 - 本仓 SMTP / `mail.password` 与 website-mail bearer 已移除（ADR-WA-08 / plan-20260919）；对象存储、Redis 与 `[notification.webhook]` 等凭据的 SecretRef / 脱敏覆盖仍须持续收敛。
+- `plan-20261128-bot-removal-hardening.md`（`v0.45.0`）已移除内置 bot 体系并收口 review REST/LFS 写入口与唯一 owner PAT 脱敏查询；PAT scope/过期（`DEFER-BRH-04`）及 Git smart HTTP / `AccessTokenUser` 仍走 `find_user_by_token` 的日志脱敏缺口（`DEFER-BRH-09`）由本切片下一阶段承接。
 - redaction/SecretString 覆盖面（对象存储 key、外部服务 URL、webhook secret）未完全扩展。
 - 凭据变更时 resolver 缓存失效语义（`evict`/`evict_all` 的调用点）未逐点确认。
 
