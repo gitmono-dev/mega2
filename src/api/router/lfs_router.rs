@@ -212,8 +212,9 @@ fn reject_non_identity_content_encoding(headers: &HeaderMap) -> Result<(), Box<R
     Ok(())
 }
 
-/// Validates the authorized size and any declared `Content-Length` header(s) on
-/// a review LFS object PUT before reading body bytes (BRH-32). Requests without
+/// Validates the authorized size (including the BRH-29 32 MiB review fallback
+/// hard cap) and any declared `Content-Length` header(s) on a review LFS object
+/// PUT before reading body bytes (BRH-32 / BRH-29). Requests without
 /// `Content-Length` (such as `libra`'s HTTP/1.1 `Transfer-Encoding: chunked` or
 /// `h2c` streaming uploads) are permitted and bounded by `grant_size` during
 /// body reading instead of returning 411.
@@ -221,6 +222,16 @@ fn validate_review_put_content_length(
     headers: &HeaderMap,
     grant_size: i64,
 ) -> Result<usize, Box<Response<Body>>> {
+    if grant_size > handler::MAX_REVIEW_FALLBACK_LFS_BYTES {
+        return Err(Box::new(lfs_error_response(
+            StatusCode::BAD_REQUEST,
+            format!(
+                "LFS upload grant size {} exceeds review fallback limit of {} bytes; configure s3compatible presigned uploads for larger objects",
+                grant_size,
+                handler::MAX_REVIEW_FALLBACK_LFS_BYTES
+            ),
+        )));
+    }
     let expected = usize::try_from(grant_size).map_err(|_| {
         Box::new(lfs_error_response(
             StatusCode::BAD_REQUEST,
@@ -241,10 +252,10 @@ fn validate_review_put_content_length(
 }
 
 /// Reads a review LFS PUT request body up to `expected_len` bytes using
-/// incremental `Vec::new()` growth (BRH-32; preallocation is deferred to BRH-31
-/// after BRH-29 locks the 32 MiB cap). Aborts immediately with `413` if any
-/// incoming chunk pushes the cumulative total past `expected_len`, or `400` if
-/// EOF arrives with fewer than `expected_len` bytes.
+/// incremental `Vec::new()` growth (BRH-32; preallocation is enabled in BRH-31
+/// now that BRH-29 locks `expected_len <= 32 MiB`). Aborts immediately with
+/// `413` if any incoming chunk pushes the cumulative total past `expected_len`,
+/// or `400` if EOF arrives with fewer than `expected_len` bytes.
 async fn read_review_lfs_body_bounded(
     body: Body,
     expected_len: usize,
@@ -258,7 +269,11 @@ async fn read_review_lfs_body_bounded(
                 format!("failed to read LFS object request body: {e}"),
             ))
         })?;
-        if buf.len().saturating_add(chunk.len()) > expected_len {
+        if buf
+            .len()
+            .checked_add(chunk.len())
+            .is_none_or(|total| total > expected_len)
+        {
             return Err(Box::new(lfs_error_response(
                 StatusCode::PAYLOAD_TOO_LARGE,
                 "LFS object upload exceeds authorized size".to_owned(),
@@ -3801,5 +3816,316 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    async fn seed_raw_grant_in_redis(
+        state: &MonoApiServiceState,
+        raw_grant: &str,
+        record: &LfsUploadGrantRecord,
+    ) {
+        let grant = RedactedLfsUploadGrant(raw_grant.to_owned());
+        let key = lfs_upload_grant_redis_key(&state.git_object_cache.prefix, &grant);
+        let payload = serde_json::to_string(record).expect("serialize grant record");
+        let mut conn = state.git_object_cache.connection.clone();
+        let _: () = ::redis::cmd("SET")
+            .arg(&key)
+            .arg(payload)
+            .arg("EX")
+            .arg(LFS_UPLOAD_GRANT_TTL_SECS)
+            .query_async(&mut conn)
+            .await
+            .expect("seed raw grant in Redis");
+    }
+
+    #[tokio::test]
+    async fn fallback_batch_rejects_oversize_object_422() {
+        use tower::ServiceExt;
+
+        let (_temp, state) = review_lfs_state(true).await;
+        let pat = "brh29-oversize-422-pat";
+        insert_pat(&state, 951, "alice", pat).await;
+        let auth = bearer_headers(pat);
+        let oid = "1212121212121212121212121212121212121212121212121212121212121212";
+        let oversize = handler::MAX_REVIEW_FALLBACK_LFS_BYTES + 1;
+
+        let resp = lfs_dual_alias_app(state.clone())
+            .oneshot(batch_request(
+                "upload",
+                oid,
+                oversize,
+                auth.get(AUTHORIZATION),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let batch = read_batch_response(resp).await;
+        assert_eq!(batch.objects.len(), 1);
+        assert!(batch.objects[0].actions.is_none());
+        let err = batch.objects[0]
+            .error
+            .as_ref()
+            .expect("oversize fallback object must return object error");
+        assert_eq!(err.code, 422);
+        assert!(err.message.contains("s3compatible"));
+        cleanup_redis_prefix(&state).await;
+    }
+
+    #[tokio::test]
+    async fn fallback_batch_oversize_issues_no_grant() {
+        use tower::ServiceExt;
+
+        let (_temp, state) = review_lfs_state(true).await;
+        let pat = "brh29-oversize-no-grant-pat";
+        insert_pat(&state, 952, "bob", pat).await;
+        let auth = bearer_headers(pat);
+        let oid = "1313131313131313131313131313131313131313131313131313131313131313";
+        let oversize = handler::MAX_REVIEW_FALLBACK_LFS_BYTES + 1;
+
+        let resp = lfs_dual_alias_app(state.clone())
+            .oneshot(batch_request(
+                "upload",
+                oid,
+                oversize,
+                auth.get(AUTHORIZATION),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let batch = read_batch_response(resp).await;
+        assert_eq!(batch.objects[0].error.as_ref().unwrap().code, 422);
+        let keys = redis_keys_with_prefix(&state).await;
+        assert!(
+            keys.is_empty(),
+            "oversize rejected fallback batch must not persist any Redis grant key"
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_batch_oversize_creates_no_meta_row() {
+        use tower::ServiceExt;
+
+        let (_temp, state) = review_lfs_state(true).await;
+        let pat = "brh29-oversize-no-meta-pat";
+        insert_pat(&state, 953, "carol", pat).await;
+        let auth = bearer_headers(pat);
+        let oid = "1414141414141414141414141414141414141414141414141414141414141414";
+        let oversize = handler::MAX_REVIEW_FALLBACK_LFS_BYTES + 1;
+
+        let resp = lfs_dual_alias_app(state.clone())
+            .oneshot(batch_request(
+                "upload",
+                oid,
+                oversize,
+                auth.get(AUTHORIZATION),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let batch = read_batch_response(resp).await;
+        assert_eq!(batch.objects[0].error.as_ref().unwrap().code, 422);
+        let meta = state
+            .storage
+            .lfs_db_storage()
+            .get_lfs_object(oid)
+            .await
+            .expect("query lfs_objects");
+        assert!(
+            meta.is_none(),
+            "oversize rejected fallback batch must not insert orphan lfs_objects metadata row"
+        );
+    }
+
+    #[tokio::test]
+    async fn fallback_batch_existing_oversize_is_idempotent() {
+        use tower::ServiceExt;
+
+        let (_temp, state) = review_lfs_state(true).await;
+        let pat = "brh29-existing-oversize-pat";
+        insert_pat(&state, 954, "dave", pat).await;
+        let auth = bearer_headers(pat);
+        let oid = "1515151515151515151515151515151515151515151515151515151515151515";
+        let oversize = handler::MAX_REVIEW_FALLBACK_LFS_BYTES + 4096;
+
+        // Seed existing DB metadata row and object presence in object storage.
+        let meta = crate::ceres::lfs::lfs_structs::MetaObject {
+            oid: oid.to_owned(),
+            size: oversize,
+            exist: true,
+        };
+        state
+            .storage
+            .lfs_db_storage()
+            .new_lfs_object(meta.into())
+            .await
+            .expect("seed existing oversize metadata");
+        state
+            .storage
+            .lfs_service
+            .obj_storage
+            .inner
+            .put_stream(
+                &lfs_test_object_key(oid),
+                Box::pin(futures::stream::iter([Ok(bytes::Bytes::from_static(b"x"))])),
+                crate::orbit_api::object_storage::ObjectMeta {
+                    size: oversize,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("seed existing object key");
+
+        let resp = lfs_dual_alias_app(state.clone())
+            .oneshot(batch_request(
+                "upload",
+                oid,
+                oversize,
+                auth.get(AUTHORIZATION),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let batch = read_batch_response(resp).await;
+        assert_eq!(batch.objects.len(), 1);
+        assert!(
+            batch.objects[0].error.is_none(),
+            "already-stored oversize object must succeed idempotently"
+        );
+        assert!(
+            batch.objects[0].actions.is_none(),
+            "already-stored oversize object must omit upload action"
+        );
+        let keys = redis_keys_with_prefix(&state).await;
+        assert!(keys.is_empty());
+    }
+
+    #[tokio::test]
+    async fn trunk_fallback_batch_has_no_size_cap() {
+        use tower::ServiceExt;
+
+        let token = "brh29-trunk-uncapped-token";
+        let (_temp, state) = trunk_lfs_state_local(token).await;
+        let auth = bearer_headers(token);
+        let oid = "1616161616161616161616161616161616161616161616161616161616161616";
+        let oversize = handler::MAX_REVIEW_FALLBACK_LFS_BYTES + 1;
+
+        let resp = lfs_dual_alias_app(state.clone())
+            .oneshot(batch_request(
+                "upload",
+                oid,
+                oversize,
+                auth.get(AUTHORIZATION),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let batch = read_batch_response(resp).await;
+        assert_eq!(batch.objects.len(), 1);
+        assert!(
+            batch.objects[0].error.is_none(),
+            "trunk fallback batch must not enforce the 32 MiB review cap"
+        );
+        let upload = &batch.objects[0].actions.as_ref().unwrap()[&Action::Upload];
+        assert!(upload.href.ends_with(&format!("/info/lfs/objects/{oid}")));
+        assert!(!upload.header.contains_key(LFS_UPLOAD_GRANT_HEADER));
+    }
+
+    #[tokio::test]
+    async fn review_put_oversize_grant_is_400() {
+        use tower::ServiceExt;
+
+        let (_temp, state) = review_lfs_state(true).await;
+        let oid = "1717171717171717171717171717171717171717171717171717171717171717";
+        let oversize = handler::MAX_REVIEW_FALLBACK_LFS_BYTES + 1;
+        let raw_grant = "brh29-legacy-oversize-grant-token-value";
+        seed_raw_grant_in_redis(
+            &state,
+            raw_grant,
+            &LfsUploadGrantRecord {
+                oid: oid.to_owned(),
+                size: oversize,
+                username: "alice".to_owned(),
+            },
+        )
+        .await;
+
+        let app = lfs_dual_alias_app(state.clone());
+        let r_info = app
+            .clone()
+            .oneshot(
+                Request::put(format!("/info/lfs/objects/{oid}"))
+                    .header(LFS_UPLOAD_GRANT_HEADER, raw_grant)
+                    .body(Body::from("ignored"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_info.status(), StatusCode::BAD_REQUEST);
+        assert!(!r_info.headers().contains_key(WWW_AUTHENTICATE));
+
+        let r_api = app
+            .oneshot(
+                Request::put(format!("/api/v1/lfs/objects/{oid}"))
+                    .header(LFS_UPLOAD_GRANT_HEADER, raw_grant)
+                    .body(Body::from("ignored"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_api.status(), StatusCode::BAD_REQUEST);
+        assert!(!r_api.headers().contains_key(WWW_AUTHENTICATE));
+        cleanup_redis_prefix(&state).await;
+    }
+
+    #[tokio::test]
+    async fn review_put_oversize_grant_writes_nothing() {
+        use std::sync::atomic::Ordering;
+
+        use tower::ServiceExt;
+
+        let (_temp, mut state) = review_lfs_state(true).await;
+        let (counted_store, put_calls) =
+            CountingObjectStorage::wrap(state.storage.lfs_service.obj_storage.clone());
+        state.storage.lfs_service.obj_storage = counted_store;
+
+        let oid = "1818181818181818181818181818181818181818181818181818181818181818";
+        let oversize = handler::MAX_REVIEW_FALLBACK_LFS_BYTES + 1;
+        let raw_grant = "brh29-oversize-zero-write-grant";
+        seed_raw_grant_in_redis(
+            &state,
+            raw_grant,
+            &LfsUploadGrantRecord {
+                oid: oid.to_owned(),
+                size: oversize,
+                username: "bob".to_owned(),
+            },
+        )
+        .await;
+
+        let resp = lfs_dual_alias_app(state.clone())
+            .oneshot(
+                Request::put(format!("/info/lfs/objects/{oid}"))
+                    .header(LFS_UPLOAD_GRANT_HEADER, raw_grant)
+                    .body(Body::from("ignored"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            put_calls.load(Ordering::SeqCst),
+            0,
+            "oversize-grant 400 rejection must never invoke object storage put_stream"
+        );
+        assert!(
+            !state
+                .storage
+                .lfs_service
+                .obj_storage
+                .inner
+                .exists(&lfs_test_object_key(oid))
+                .await
+                .unwrap()
+        );
+        cleanup_redis_prefix(&state).await;
     }
 }

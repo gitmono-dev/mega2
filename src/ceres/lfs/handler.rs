@@ -200,6 +200,12 @@ pub async fn lfs_delete_lock(
     }
 }
 
+/// Hard per-object size cap (32 MiB) for review-mode LFS fallback uploads
+/// hosted directly by mega2 (BRH-29). Objects larger than this in review mode
+/// must use presigned direct-to-storage (`s3compatible`) uploads; already
+/// stored objects remain idempotent and `storage-only` (`trunk`) is uncapped.
+pub(crate) const MAX_REVIEW_FALLBACK_LFS_BYTES: i64 = 32 * 1024 * 1024;
+
 /// Upload target returned by [`lfs_upload_url`], distinguishing presigned
 /// direct-to-storage URLs (`is_fallback = false`) from mega2 fallback URLs
 /// (`is_fallback = true`, `{host}/info/lfs/objects/{oid}`).
@@ -250,6 +256,51 @@ pub async fn lfs_process_batch(
             ));
             continue;
         }
+        // BRH-29: Only on the review oversize upload branch, check object
+        // existence and whether upload falls back to mega2 BEFORE `new_lfs_object`
+        // so rejected objects create zero orphan `lfs_objects` metadata rows
+        // and zero Redis upload grants. Existing large objects stay idempotent;
+        // trunk (`!is_review`), presigned (`!is_fallback`), and `<= 32 MiB`
+        // uploads keep the exact original order and behavior.
+        let mut prechecked_file_exist: Option<bool> = None;
+        let mut prechecked_upload_target: Option<LfsUploadTarget> = None;
+        if request.operation == Operation::Upload
+            && is_review
+            && object.size > MAX_REVIEW_FALLBACK_LFS_BYTES
+        {
+            let exists = lfs_object_exists(&file_storage, &object.oid).await;
+            prechecked_file_exist = Some(exists);
+            if !exists {
+                let target = match lfs_upload_url(&file_storage, &object.oid, listen_addr).await {
+                    Ok(target) => target,
+                    Err(e) => {
+                        tracing::error!("Failed to generate upload URL for {}: {}", object.oid, e);
+                        response_objects.push(ResponseObject::failed_with_err(
+                            &object,
+                            ObjectError {
+                                code: 500,
+                                message: format!("Failed to generate upload URL: {}", e),
+                            },
+                        ));
+                        continue;
+                    }
+                };
+                if target.is_fallback {
+                    response_objects.push(ResponseObject::failed_with_err(
+                        &object,
+                        ObjectError {
+                            code: 422,
+                            message: format!(
+                                "LFS object size {} exceeds review fallback upload limit of {} bytes; configure s3compatible presigned uploads for larger objects",
+                                object.size, MAX_REVIEW_FALLBACK_LFS_BYTES
+                            ),
+                        },
+                    ));
+                    continue;
+                }
+                prechecked_upload_target = Some(target);
+            }
+        }
         let meta_res = lfs_get_meta(&db_storage, &object.oid).await?;
         let meta = match meta_res {
             Some(meta) => meta,
@@ -284,7 +335,10 @@ pub async fn lfs_process_batch(
             ));
             continue;
         }
-        let file_exist = lfs_object_exists(&file_storage, &meta.oid).await;
+        let file_exist = match prechecked_file_exist {
+            Some(exists) => exists,
+            None => lfs_object_exists(&file_storage, &meta.oid).await,
+        };
         let download_url = match lfs_download_url(&file_storage, &meta.oid, listen_addr).await {
             Ok(url) => url,
             Err(e) => {
@@ -299,19 +353,22 @@ pub async fn lfs_process_batch(
                 continue;
             }
         };
-        let upload_target = match lfs_upload_url(&file_storage, &meta.oid, listen_addr).await {
-            Ok(target) => target,
-            Err(e) => {
-                tracing::error!("Failed to generate upload URL for {}: {}", meta.oid, e);
-                response_objects.push(ResponseObject::failed_with_err(
-                    &object,
-                    ObjectError {
-                        code: 500,
-                        message: format!("Failed to generate upload URL: {}", e),
-                    },
-                ));
-                continue;
-            }
+        let upload_target = match prechecked_upload_target {
+            Some(target) => target,
+            None => match lfs_upload_url(&file_storage, &meta.oid, listen_addr).await {
+                Ok(target) => target,
+                Err(e) => {
+                    tracing::error!("Failed to generate upload URL for {}: {}", meta.oid, e);
+                    response_objects.push(ResponseObject::failed_with_err(
+                        &object,
+                        ObjectError {
+                            code: 500,
+                            message: format!("Failed to generate upload URL: {}", e),
+                        },
+                    ));
+                    continue;
+                }
+            },
         };
 
         let response_object = ResponseObject::new(
