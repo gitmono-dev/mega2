@@ -1679,15 +1679,12 @@ fn storage_events_legacy_six_values_still_valid() {
         .validate()
         .expect("combined active legacy literals must remain valid");
 
-    // MTR-57 retired agent_capture.* literals remain rejected.
-    for retired in [
-        "agent_capture.events.committed",
-        "agent_capture.checkpoint.committed",
-    ] {
-        let cfg = storage_events_subscription_base_config(vec![retired]);
+    // Unknown event literals outside the active allowlist remain rejected.
+    for unknown in ["github_sync.unknown_event", "unknown.event.type"] {
+        let cfg = storage_events_subscription_base_config(vec![unknown]);
         let err = cfg
             .validate()
-            .expect_err("retired MTR-57 literal must stay rejected");
+            .expect_err("unknown storage_events literal must stay rejected");
         assert!(err.to_string().contains("unknown literal"), "{err}");
     }
 }
