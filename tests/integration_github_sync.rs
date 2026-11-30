@@ -20598,6 +20598,41 @@ async fn live_same_case_repo_absence_verify() {
     assert_eq!(ev["repo_absent_observed"], true);
     assert_eq!(ev["runner_delete_sent"], 0);
 
+    // Real GitHub GraphQL deleted-node response includes `errors: [{type: "NOT_FOUND", path: ["node"]}]`
+    // alongside `data: {node: null}`; accept strictly `NOT_FOUND` on `["node"]`, reject `FORBIDDEN`.
+    state.lock().unwrap().gql_body = serde_json::json!({
+        "data": { "node": null },
+        "errors": [{
+            "type": "NOT_FOUND",
+            "path": ["node"],
+            "message": "Could not resolve to a node with the global id of 'R_kgDO_OX41'."
+        }]
+    });
+    {
+        let (ok, out, err) = run_verify(base_payload());
+        assert!(
+            ok,
+            "GitHub GraphQL NOT_FOUND on node must be accepted: {err}"
+        );
+        let ev_nf: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(ev_nf["graphql_node_is_null"], true);
+        assert_eq!(ev_nf["repo_absent_observed"], true);
+    }
+    state.lock().unwrap().gql_body = serde_json::json!({
+        "data": { "node": null },
+        "errors": [{
+            "type": "FORBIDDEN",
+            "path": ["node"],
+            "message": "Forbidden"
+        }]
+    });
+    {
+        let (ok, out, err) = run_verify(base_payload());
+        assert!(!ok);
+        assert_eq!(out, "null");
+        assert!(err.contains("guard_reason=graphql_errors_blocked"));
+    }
+
     // Zero DELETE requests sent across the entire run.
     let reqs = recorded.lock().unwrap().clone();
     assert!(reqs.iter().all(|(m, _)| m != "DELETE"));

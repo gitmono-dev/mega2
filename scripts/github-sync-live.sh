@@ -4629,8 +4629,17 @@ try:
 except Exception:
     fail("graphql_invalid_json_blocked")
 
-if not isinstance(g_json, dict) or g_json.get("errors"):
+if not isinstance(g_json, dict):
     fail("graphql_errors_blocked")
+g_errs = g_json.get("errors")
+if g_errs:
+    # GitHub GraphQL returns `{"data":{"node":null},"errors":[{"type":"NOT_FOUND","path":["node"],...}]}`
+    # for deleted repositories; accept ONLY strict `NOT_FOUND` on `path == ["node"]`, reject all other errors.
+    if not isinstance(g_errs, list) or not all(
+        isinstance(e, dict) and e.get("type") == "NOT_FOUND" and e.get("path") == ["node"]
+        for e in g_errs
+    ):
+        fail("graphql_errors_blocked")
 data = g_json.get("data")
 if not isinstance(data, dict) or "node" not in data:
     fail("graphql_missing_node_field_blocked")
