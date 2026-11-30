@@ -1,0 +1,16 @@
+{
+  "allow_exit": false,
+  "decision": "terminal_pass_candidate",
+  "kind": "TerminalGateDecision",
+  "marker_generated_any_proof": false,
+  "requires_ox376_archive_and_ox379_exit_gate": true,
+  "run_uuid": "0f344912-1d91-4819-bdbf-dca55b93017a",
+  "terminal_pass_proof_candidate": {
+    "key_cleanup_verified": true,
+    "kind": "TerminalPassProofCandidate",
+    "local_cleanup_verified": true,
+    "original_push_status": "pass",
+    "repo_cleanup_verified": true,
+    "run_uuid": "0f344912-1d91-4819-bdbf-dca55b93017a"
+  }
+}

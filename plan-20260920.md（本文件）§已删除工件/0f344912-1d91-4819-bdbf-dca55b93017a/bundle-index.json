@@ -1,0 +1,78 @@
+{
+  "created_at": "2026-11-30T05:52:41Z",
+  "files": [
+    {
+      "path": "held-open-deadline.json",
+      "sha256": "70de3f3743a84471d573e58f05b13893a7a6fab96a70d3e3f4f527093396177b",
+      "size_bytes": 194
+    },
+    {
+      "path": "key-absence-proof.json",
+      "sha256": "6181eca5e89107beb19209b9e44486984b91e4502421e7cd26a2526f8a9189fb",
+      "size_bytes": 386
+    },
+    {
+      "path": "live-proof.json",
+      "sha256": "e0cd1643c46c51a71ba15d85bf1e87ef1de44eeda614ae6cd9a7dad2634be9f1",
+      "size_bytes": 1100
+    },
+    {
+      "path": "local-cleanup-proof.json",
+      "sha256": "2eaa792d0642148d2dc307b716f4b0c25ddcb32b0316ddc5df3ad517dad01555",
+      "size_bytes": 396
+    },
+    {
+      "path": "manifest.json",
+      "sha256": "dce8eda7005d0a2a6e45971c97cdb420ef461d959b79d573d828f935b1971180",
+      "size_bytes": 494
+    },
+    {
+      "path": "operator-done.json",
+      "sha256": "2cc6bde0797ff125c21fa966a7ffd636f6839ec513e73cdafd30546d66743c53",
+      "size_bytes": 147
+    },
+    {
+      "path": "operator-preflight-accepted.json",
+      "sha256": "0e1bf0774b8b82e2cc5d176f53808aaac4afaece042db97329fb0cf2310fb981",
+      "size_bytes": 402
+    },
+    {
+      "path": "operator-preflight-wait.json",
+      "sha256": "93e2d0540cee9214041cd2be96fe50f437541e8a6bbbad654c7ec4dbf0b285c3",
+      "size_bytes": 175
+    },
+    {
+      "path": "operator-preflight.expected.json",
+      "sha256": "cb39aa60c650ae249ae39973a33b3e3cc61f7818c9f93a0ed671624cc1377bde",
+      "size_bytes": 405
+    },
+    {
+      "path": "operator-preflight.json",
+      "sha256": "79db856d0982a8a964dfcf618775446f210f91deaced60dc83ef4448404c7266",
+      "size_bytes": 858
+    },
+    {
+      "path": "repo-absence-proof.json",
+      "sha256": "ef22cc04e49f672586df5d08dae59d6b5862ccf9a121bb51186e85bba228b934",
+      "size_bytes": 398
+    },
+    {
+      "path": "terminal-proof.json",
+      "sha256": "b13fe4444fe72e1cb761268d4e00c2d546cd40f2b84ab0ba22be980249c7b11d",
+      "size_bytes": 528
+    }
+  ],
+  "missing_proofs": [],
+  "namespace_kind": "personal",
+  "org_authority_evidence_included": false,
+  "repo_identity": {
+    "name": "mega2-gs-live-0f344912-1d91-4819-bdbf-dca55b93017a",
+    "owner": "genedna",
+    "repo_id": 1477407564,
+    "repo_node_id": "R_kgDOWA9zTA"
+  },
+  "run_uuid": "0f344912-1d91-4819-bdbf-dca55b93017a",
+  "schema_version": 1,
+  "source_refs": [],
+  "terminal_result": "PASS"
+}
