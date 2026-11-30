@@ -45,7 +45,7 @@ use std::fmt;
 
 use axum::{
     Extension, Json,
-    body::Body,
+    body::{Body, HttpBody},
     extract::{Path, Query, State},
     http::{
         HeaderMap, HeaderValue, Request, StatusCode,
@@ -251,16 +251,58 @@ fn validate_review_put_content_length(
     Ok(expected)
 }
 
-/// Reads a review LFS PUT request body up to `expected_len` bytes using
-/// incremental `Vec::new()` growth (BRH-32; preallocation is enabled in BRH-31
-/// now that BRH-29 locks `expected_len <= 32 MiB`). Aborts immediately with
-/// `413` if any incoming chunk pushes the cumulative total past `expected_len`,
-/// or `400` if EOF arrives with fewer than `expected_len` bytes.
+#[cfg(test)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct ReviewBodyReadStats {
+    rejected_by_size_hint: bool,
+    ptr_before: usize,
+    cap_before: usize,
+    ptr_after: usize,
+    cap_after: usize,
+}
+
+/// Reads a review LFS PUT request body up to `expected_len` bytes (which
+/// `validate_review_put_content_length` already guarantees is in
+/// `0..=MAX_REVIEW_FALLBACK_LFS_BYTES`, BRH-29). Checks
+/// `body.size_hint().lower() > expected_len as u64` before allocating or
+/// polling any frame (returning `413` with zero allocation, BRH-31), then
+/// preallocates `Vec::with_capacity(expected_len)` for zero-reallocation
+/// reading. Aborts immediately with `413` if any incoming chunk pushes the
+/// cumulative total past `expected_len` (without polling subsequent frames),
+/// or `400` if EOF arrives with fewer than `expected_len` bytes (BRH-32).
 async fn read_review_lfs_body_bounded(
     body: Body,
     expected_len: usize,
 ) -> Result<Vec<u8>, Box<Response<Body>>> {
-    let mut buf = Vec::new();
+    read_review_lfs_body_bounded_inner(
+        body,
+        expected_len,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+async fn read_review_lfs_body_bounded_inner(
+    body: Body,
+    expected_len: usize,
+    #[cfg(test)] stats: Option<&mut ReviewBodyReadStats>,
+) -> Result<Vec<u8>, Box<Response<Body>>> {
+    if body.size_hint().lower() > expected_len as u64 {
+        #[cfg(test)]
+        if let Some(s) = stats {
+            s.rejected_by_size_hint = true;
+        }
+        return Err(Box::new(lfs_error_response(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "LFS object upload exceeds authorized size".to_owned(),
+        )));
+    }
+    let mut buf = Vec::with_capacity(expected_len);
+    #[cfg(test)]
+    let ptr_before = buf.as_ptr() as usize;
+    #[cfg(test)]
+    let cap_before = buf.capacity();
     let mut stream = body.into_data_stream();
     while let Some(chunk_res) = stream.next().await {
         let chunk = chunk_res.map_err(|e| {
@@ -286,6 +328,13 @@ async fn read_review_lfs_body_bounded(
             StatusCode::BAD_REQUEST,
             "LFS object upload body shorter than authorized size".to_owned(),
         )));
+    }
+    #[cfg(test)]
+    if let Some(s) = stats {
+        s.ptr_before = ptr_before;
+        s.cap_before = cap_before;
+        s.ptr_after = buf.as_ptr() as usize;
+        s.cap_after = buf.capacity();
     }
     Ok(buf)
 }
@@ -883,11 +932,13 @@ pub async fn lfs_upload_object(
     // Under review morphology (push_policy != Trunk), both `/info/lfs/objects/{oid}`
     // and `/api/v1/lfs/objects/{oid}` require a valid `X-Mega-LFS-Upload-Grant`
     // issued by `lfs_process_batch` (BRH-23/BRH-25), reject any non-`identity`
-    // `Content-Encoding` with 415 (BRH-30), and enforce the authorized `grant.size`
-    // length bound (400/413 while preserving chunked/h2c uploads without
-    // `Content-Length`, BRH-32) before touching object storage, regardless of
-    // backend. Under trunk/storage-only morphology, the existing capability-URL
-    // model remains unchanged (ADR-BRH-02).
+    // `Content-Encoding` with 415 (BRH-30), enforce the 32 MiB fallback grant cap
+    // (400, BRH-29) and authorized `grant.size` length bound (400/413 while
+    // preserving chunked/h2c uploads without `Content-Length`, BRH-32), and
+    // precheck `size_hint().lower()` before fixed-capacity reading (BRH-31)
+    // before touching object storage, regardless of backend. Under
+    // trunk/storage-only morphology, the existing capability-URL model remains
+    // unchanged (ADR-BRH-02).
     let is_review = state.storage.config().monorepo.push_policy != PushPolicy::Trunk;
     let review_expected_len = if is_review {
         let grant = match verify_review_lfs_upload_grant(&state, req.headers(), &oid).await {
@@ -4127,5 +4178,252 @@ mod tests {
                 .unwrap()
         );
         cleanup_redis_prefix(&state).await;
+    }
+
+    // ------------------------------------------------------------------
+    // BRH-31: review fallback PUT size_hint precheck & zero-realloc read
+    // ------------------------------------------------------------------
+
+    #[tokio::test]
+    async fn review_put_size_hint_overrun_returns_413() {
+        use std::sync::atomic::Ordering;
+
+        use tower::ServiceExt;
+
+        let (_temp, mut state) = review_lfs_state(true).await;
+        let (counted_store, put_calls) =
+            CountingObjectStorage::wrap(state.storage.lfs_service.obj_storage.clone());
+        state.storage.lfs_service.obj_storage = counted_store;
+
+        let payload = vec![b's'; 33];
+        let probe_body = Body::from(payload.clone());
+        assert_eq!(probe_body.size_hint().lower(), 33);
+
+        // Directly verify the pre-allocation size_hint gate fires before
+        // `Vec::with_capacity` or polling any frames.
+        let mut stats = ReviewBodyReadStats::default();
+        let err_resp = read_review_lfs_body_bounded_inner(probe_body, 32, Some(&mut stats))
+            .await
+            .expect_err("body with size_hint().lower() > expected_len must fail with 413");
+        assert_eq!(err_resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(
+            stats.rejected_by_size_hint,
+            "rejection must happen in the pre-allocation size_hint check"
+        );
+        assert_eq!(
+            stats.cap_before, 0,
+            "must not preallocate before size_hint check"
+        );
+        assert_eq!(
+            stats.ptr_before, 0,
+            "must not allocate before size_hint check"
+        );
+
+        // End-to-end in-process review PUT across both aliases without a
+        // Content-Length header so the body size_hint gate is exercised.
+        let oid = "1919191919191919191919191919191919191919191919191919191919191919";
+        let raw_grant = "brh31-size-hint-overrun-grant";
+        seed_raw_grant_in_redis(
+            &state,
+            raw_grant,
+            &LfsUploadGrantRecord {
+                oid: oid.to_owned(),
+                size: 32,
+                username: "alice".to_owned(),
+            },
+        )
+        .await;
+
+        for path in [
+            format!("/info/lfs/objects/{oid}"),
+            format!("/api/v1/lfs/objects/{oid}"),
+        ] {
+            let resp = lfs_dual_alias_app(state.clone())
+                .oneshot(
+                    Request::put(&path)
+                        .header(LFS_UPLOAD_GRANT_HEADER, raw_grant)
+                        .body(Body::from(payload.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "size_hint overrun on {path} must return 413"
+            );
+            assert!(!resp.headers().contains_key(WWW_AUTHENTICATE));
+        }
+        assert_eq!(put_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            !state
+                .storage
+                .lfs_service
+                .obj_storage
+                .inner
+                .exists(&lfs_test_object_key(oid))
+                .await
+                .unwrap()
+        );
+        cleanup_redis_prefix(&state).await;
+    }
+
+    #[tokio::test]
+    async fn review_put_stream_overrun_stops_polling() {
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        use std::task::Poll;
+
+        use tower::ServiceExt;
+
+        let (_temp, mut state) = review_lfs_state(true).await;
+        let (counted_store, put_calls) =
+            CountingObjectStorage::wrap(state.storage.lfs_service.obj_storage.clone());
+        state.storage.lfs_service.obj_storage = counted_store;
+
+        let oid = "1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a";
+        let raw_grant = "brh31-stream-overrun-stop-poll-grant";
+        seed_raw_grant_in_redis(
+            &state,
+            raw_grant,
+            &LfsUploadGrantRecord {
+                oid: oid.to_owned(),
+                size: 16,
+                username: "alice".to_owned(),
+            },
+        )
+        .await;
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let polls_clone = polls.clone();
+        let synthetic_stream = futures::stream::poll_fn(move |_cx| {
+            let step = polls_clone.fetch_add(1, Ordering::SeqCst);
+            match step {
+                0 => Poll::Ready(Some(Ok::<bytes::Bytes, std::io::Error>(
+                    bytes::Bytes::from_static(&[b'a'; 10]),
+                ))),
+                1 => Poll::Ready(Some(Ok(bytes::Bytes::from_static(&[b'b'; 7])))),
+                _ => panic!("tail chunk must never be polled after overrun exceeds grant.size"),
+            }
+        });
+        let body = Body::from_stream(synthetic_stream);
+        assert_eq!(
+            body.size_hint().lower(),
+            0,
+            "streaming body must bypass size_hint gate to test chunk-level overrun stop"
+        );
+
+        let resp = lfs_dual_alias_app(state.clone())
+            .oneshot(
+                Request::put(format!("/api/v1/lfs/objects/{oid}"))
+                    .header(LFS_UPLOAD_GRANT_HEADER, raw_grant)
+                    .body(body)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(!resp.headers().contains_key(WWW_AUTHENTICATE));
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            2,
+            "reader must stop polling immediately upon the overflowing chunk"
+        );
+        assert_eq!(put_calls.load(Ordering::SeqCst), 0);
+        assert!(
+            !state
+                .storage
+                .lfs_service
+                .obj_storage
+                .inner
+                .exists(&lfs_test_object_key(oid))
+                .await
+                .unwrap()
+        );
+        cleanup_redis_prefix(&state).await;
+    }
+
+    #[tokio::test]
+    async fn review_put_no_realloc_ptr_unchanged() {
+        use tower::ServiceExt;
+
+        let chunks: Vec<Result<bytes::Bytes, std::io::Error>> = (0..4u8)
+            .map(|idx| Ok(bytes::Bytes::from(vec![b'a' + idx; 4096])))
+            .collect();
+        let expected_len = 4 * 4096;
+        let body = Body::from_stream(futures::stream::iter(chunks));
+        assert_eq!(body.size_hint().lower(), 0);
+
+        let mut stats = ReviewBodyReadStats::default();
+        let bytes = read_review_lfs_body_bounded_inner(body, expected_len, Some(&mut stats))
+            .await
+            .expect("multi-chunk body matching expected_len must succeed");
+        assert_eq!(bytes.len(), expected_len);
+        assert!(!stats.rejected_by_size_hint);
+        assert_ne!(stats.ptr_before, 0);
+        assert_eq!(
+            stats.ptr_before, stats.ptr_after,
+            "preallocated buffer pointer must stay unchanged across all chunks (zero realloc)"
+        );
+
+        // End-to-end review batch + multi-chunk PUT with the same payload succeeds.
+        let (_temp, state) = review_lfs_state(true).await;
+        let pat = "brh31-no-realloc-ptr-pat";
+        insert_pat(&state, 811, "alice", pat).await;
+        let auth = bearer_headers(pat);
+        let (oid, grant) =
+            issue_batch_grant(&state, auth.get(AUTHORIZATION).unwrap(), &bytes).await;
+        let e2e_chunks: Vec<Result<bytes::Bytes, std::io::Error>> = (0..4u8)
+            .map(|idx| Ok(bytes::Bytes::from(vec![b'a' + idx; 4096])))
+            .collect();
+        let resp = lfs_dual_alias_app(state.clone())
+            .oneshot(
+                Request::put(format!("/info/lfs/objects/{oid}"))
+                    .header(LFS_UPLOAD_GRANT_HEADER, grant)
+                    .body(Body::from_stream(futures::stream::iter(e2e_chunks)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            state
+                .storage
+                .lfs_service
+                .obj_storage
+                .inner
+                .exists(&lfs_test_object_key(&oid))
+                .await
+                .unwrap()
+        );
+        cleanup_redis_prefix(&state).await;
+    }
+
+    #[tokio::test]
+    async fn review_put_no_realloc_cap_unchanged() {
+        // Non-power-of-two total length (5 * 4000 = 20_000 bytes) across
+        // multiple chunks ensures `Vec::new()` doubling would have diverged
+        // from `expected_len`, whereas `Vec::with_capacity(expected_len)` keeps
+        // capacity identical before and after reading.
+        let chunks: Vec<Result<bytes::Bytes, std::io::Error>> = (0..5u8)
+            .map(|idx| Ok(bytes::Bytes::from(vec![b'0' + idx; 4000])))
+            .collect();
+        let expected_len = 5 * 4000;
+        let body = Body::from_stream(futures::stream::iter(chunks));
+        assert_eq!(body.size_hint().lower(), 0);
+
+        let mut stats = ReviewBodyReadStats::default();
+        let bytes = read_review_lfs_body_bounded_inner(body, expected_len, Some(&mut stats))
+            .await
+            .expect("multi-chunk body matching expected_len must succeed");
+        assert_eq!(bytes.len(), expected_len);
+        assert!(!stats.rejected_by_size_hint);
+        assert_eq!(stats.cap_before, expected_len);
+        assert_eq!(
+            stats.cap_before, stats.cap_after,
+            "preallocated buffer capacity must remain identical before and after reading"
+        );
     }
 }
