@@ -898,7 +898,7 @@ pub async fn app(ctx: AppContext, host: String, port: u16) -> Result<Router, Meg
     // OpenApiRouter: those stub routes conflict with the runtime `/{*tail}`
     // dispatcher nested at `/v2` below. Merge OpenAPI paths into `api` only.
     let include_oci = protocol_surface && storage_only && config.oci.enabled;
-    let (router, mut api) = if protocol_surface {
+    let (router, _) = if protocol_surface {
         OpenApiRouter::with_openapi(ApiDoc::openapi())
             .merge(lfs_router::routers().with_state(api_state.clone()))
             .nest(
@@ -938,10 +938,7 @@ pub async fn app(ctx: AppContext, host: String, port: u16) -> Result<Router, Meg
             .split_for_parts()
     };
 
-    if include_oci {
-        let (_, oci_api) = oci_router::routers().split_for_parts();
-        api.merge(oci_api);
-    }
+    let api = build_openapi(config.as_ref());
 
     // Nest `/info/lfs` for both trunk/storage-only and review so Git LFS
     // discovery does not fall through to the smart-protocol catch-all.
@@ -1120,6 +1117,33 @@ fn with_traces(
     config: &Config,
 ) -> OpenApiRouter<MonoApiServiceState> {
     api_router::merge_traces(router, config.traces.enabled)
+}
+
+/// Assembles the runtime OpenAPI document for `config` using the exact same
+/// morphology (`storage_only` / `PushPolicy::Trunk` vs `Review`), `oci`,
+/// `views`, `oci.accept_user_tokens`, and `traces` rules served by [`app`].
+pub(crate) fn build_openapi(config: &Config) -> utoipa::openapi::OpenApi {
+    let storage_only = config.git.storage_only();
+    let protocol_surface = storage_only || config.monorepo.push_policy == PushPolicy::Trunk;
+    let include_oci = protocol_surface && storage_only && config.oci.enabled;
+    let mut api = if protocol_surface {
+        OpenApiRouter::with_openapi(ApiDoc::openapi())
+            .merge(lfs_router::routers())
+            .nest("/api/v1", storage_only_api_v1(config))
+            .split_for_parts()
+            .1
+    } else {
+        OpenApiRouter::with_openapi(ApiDoc::openapi())
+            .merge(lfs_router::routers())
+            .nest("/api/v1", with_traces(api_router::routers(), config))
+            .split_for_parts()
+            .1
+    };
+    if include_oci {
+        let (_, oci_api) = oci_router::routers().split_for_parts();
+        api.merge(oci_api);
+    }
+    api
 }
 
 /// OpenAPI for the storage-only surface plus the traces capabilities route.
@@ -2669,5 +2693,457 @@ mod tests {
         }
 
         mock_server.abort();
+    }
+
+    // ------------------------------------------------------------------
+    // BRH-10: OpenAPI route absence, write classification & trunk snapshot
+    // ------------------------------------------------------------------
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum ReviewWriteAuthClass {
+        Actor,
+        Admin,
+        CiHmac,
+        Retired410,
+        ReadViaPost,
+        LfsToken,
+        LfsGrant,
+    }
+
+    /// Supplementary non-OpenAPI review write surfaces tracked alongside the
+    /// OpenAPI classification inventory (MST/2 and `fastcdc` media runtime
+    /// anonymous 401 probes live in BRH-33; Git smart HTTP is out of scope).
+    const NON_OPENAPI_REVIEW_WRITE_SURFACES: &[(&str, &str)] = &[
+        (
+            "/info/lfs/*",
+            "LFS alias mirroring /api/v1/lfs/* (lfs-token / lfs-grant)",
+        ),
+        (
+            "/api/v1/file/*",
+            "raw read-only file preview surface (no writes)",
+        ),
+        (
+            "POST /api/v2/snapshots/resolve",
+            "MST/2 bearer token write (BRH-21 / BRH-33)",
+        ),
+        (
+            "POST /api/v2/snapshots/leases/{lease_id}/renew",
+            "MST/2 bearer token write (BRH-21 / BRH-33)",
+        ),
+        (
+            "DELETE /api/v2/snapshots/leases/{lease_id}",
+            "MST/2 bearer token write (BRH-21 / BRH-33)",
+        ),
+        (
+            "POST /*/git-receive-pack",
+            "Git smart HTTP push (authenticated via Git protocol layer)",
+        ),
+    ];
+
+    fn load_repo_config_for_openapi(rel_path: &str) -> Config {
+        let _env_lock = crate::config::testing::env_lock();
+        let full_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(rel_path);
+        let raw = std::fs::read_to_string(&full_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", full_path.display()));
+        let temp = tempfile::tempdir().expect("tempdir for dummy push token");
+        let token_path = temp.path().join("mega2-push-token");
+        std::fs::write(&token_path, "brh10-snapshot-test-token").expect("write dummy token");
+        let patched = raw.replace(
+            "${file:/run/secrets/mega2-push-token}",
+            &format!("${{file:{}}}", token_path.display()),
+        );
+        Config::load_str(&patched)
+            .unwrap_or_else(|e| panic!("failed to load {rel_path} via Config::load_str: {e}"))
+    }
+
+    fn collect_openapi_routes(doc: &utoipa::openapi::OpenApi) -> Vec<(String, String)> {
+        let mut routes = Vec::new();
+        for (path, item) in &doc.paths.paths {
+            let methods: [(&str, bool); 8] = [
+                ("DELETE", item.delete.is_some()),
+                ("GET", item.get.is_some()),
+                ("HEAD", item.head.is_some()),
+                ("OPTIONS", item.options.is_some()),
+                ("PATCH", item.patch.is_some()),
+                ("POST", item.post.is_some()),
+                ("PUT", item.put.is_some()),
+                ("TRACE", item.trace.is_some()),
+            ];
+            for (method, present) in methods {
+                if present {
+                    routes.push((method.to_owned(), path.clone()));
+                }
+            }
+        }
+        routes.sort();
+        routes
+    }
+
+    fn collect_openapi_write_routes(
+        doc: &utoipa::openapi::OpenApi,
+    ) -> std::collections::BTreeSet<(String, String)> {
+        collect_openapi_routes(doc)
+            .into_iter()
+            .filter(|(method, _)| matches!(method.as_str(), "POST" | "PUT" | "DELETE" | "PATCH"))
+            .collect()
+    }
+
+    fn expected_review_write_classifications()
+    -> std::collections::BTreeMap<(String, String), ReviewWriteAuthClass> {
+        use ReviewWriteAuthClass::*;
+
+        #[allow(unused_mut)]
+        let mut entries: Vec<(&str, &str, ReviewWriteAuthClass)> = vec![
+            // Admin-only write / admin-gated list endpoints
+            ("DELETE", "/api/v1/admin/groups/{group_id}", Admin),
+            (
+                "DELETE",
+                "/api/v1/admin/groups/{group_id}/members/{username}",
+                Admin,
+            ),
+            ("DELETE", "/api/v1/webhooks/{id}", Admin),
+            ("POST", "/api/v1/admin/groups", Admin),
+            ("POST", "/api/v1/admin/groups/list", Admin),
+            ("POST", "/api/v1/admin/groups/{group_id}/members", Admin),
+            (
+                "POST",
+                "/api/v1/admin/groups/{group_id}/members/list",
+                Admin,
+            ),
+            ("POST", "/api/v1/push-queue/cancel/{id}", Admin),
+            ("POST", "/api/v1/push-queue/clear-hard-stop", Admin),
+            ("POST", "/api/v1/push-queue/pause", Admin),
+            ("POST", "/api/v1/push-queue/resume", Admin),
+            ("POST", "/api/v1/repo/clone", Admin),
+            ("POST", "/api/v1/webhooks", Admin),
+            ("PUT", "/api/v1/admin/groups/{group_id}", Admin),
+            (
+                "PUT",
+                "/api/v1/admin/notification-event-types/{code}",
+                Admin,
+            ),
+            ("PUT", "/api/v1/commits/{sha}/binding", Admin),
+            // Authenticated actor write endpoints (LoginUser / WriteActor / MaybeWriteActor)
+            ("DELETE", "/api/v1/gpg/remove", Actor),
+            ("DELETE", "/api/v1/tags/{name}", Actor),
+            ("DELETE", "/api/v1/user/ssh/{key_id}", Actor),
+            ("DELETE", "/api/v1/user/token/{key_id}", Actor),
+            ("POST", "/api/v1/buck/session/start", Actor),
+            ("POST", "/api/v1/buck/session/{cl_link}/complete", Actor),
+            ("POST", "/api/v1/buck/session/{cl_link}/file", Actor),
+            ("POST", "/api/v1/buck/session/{cl_link}/manifest", Actor),
+            ("POST", "/api/v1/cl/{link}/close", Actor),
+            ("POST", "/api/v1/cl/{link}/comment", Actor),
+            ("POST", "/api/v1/cl/{link}/merge", Actor),
+            ("POST", "/api/v1/cl/{link}/reopen", Actor),
+            ("POST", "/api/v1/cl/{link}/status", Actor),
+            ("POST", "/api/v1/cl/{link}/title", Actor),
+            ("POST", "/api/v1/cl/{link}/update-branch", Actor),
+            ("POST", "/api/v1/create-entry", Actor),
+            ("POST", "/api/v1/delete-entry", Actor),
+            ("POST", "/api/v1/edit/save", Actor),
+            ("POST", "/api/v1/gpg/add", Actor),
+            ("POST", "/api/v1/merge-queue/add", Actor),
+            ("POST", "/api/v1/merge-queue/retry/{cl_link}", Actor),
+            ("POST", "/api/v1/move-entry", Actor),
+            ("POST", "/api/v1/repos/{repo}/artifacts/batch", Actor),
+            ("POST", "/api/v1/repos/{repo}/artifacts/commit", Actor),
+            ("POST", "/api/v1/tags", Actor),
+            ("POST", "/api/v1/user/ssh", Actor),
+            ("POST", "/api/v1/user/token/generate", Actor),
+            ("PUT", "/api/v1/repos/{repo}/artifacts/objects/{oid}", Actor),
+            ("PUT", "/api/v1/user/notification/preferences", Actor),
+            (
+                "PUT",
+                "/api/v1/user/notification/preferences/{event_type_code}",
+                Actor,
+            ),
+            // Orion CI HMAC-signed callback
+            ("PUT", "/api/v1/cl/{link}/checks/ci", CiHmac),
+            // Permanently retired 410 Gone endpoints
+            ("DELETE", "/api/v1/merge-queue/remove/{cl_link}", Retired410),
+            ("POST", "/api/v1/merge-queue/cancel-all", Retired410),
+            // Read-only POST queries
+            ("POST", "/api/v1/cl/list", ReadViaPost),
+            ("POST", "/api/v1/cl/{link}/files-changed", ReadViaPost),
+            ("POST", "/api/v1/commits/history", ReadViaPost),
+            ("POST", "/api/v1/commits/{sha}/files-changed", ReadViaPost),
+            ("POST", "/api/v1/edit/diff-preview", ReadViaPost),
+            // Review LFS PAT-authenticated operations (upload batch and lock
+            // mutations always require PAT; read-only `locks/verify` and
+            // `batch` download use `LfsAccess::Read` and follow
+            // `git.anonymous_access`, BRH-20).
+            ("POST", "/api/v1/lfs/locks", LfsToken),
+            ("POST", "/api/v1/lfs/locks/verify", LfsToken),
+            ("POST", "/api/v1/lfs/locks/{id}/unlock", LfsToken),
+            ("POST", "/api/v1/lfs/objects/batch", LfsToken),
+            // Review LFS batch-issued grant-authenticated PUT
+            ("PUT", "/api/v1/lfs/objects/{object_id}", LfsGrant),
+        ];
+
+        #[cfg(feature = "fastcdc")]
+        entries.extend([
+            ("POST", "/api/v1/lfs/libra/media/v1/manifests", LfsToken),
+            (
+                "PUT",
+                "/api/v1/lfs/libra/media/v1/manifests/{manifest_id}/pages/{page_no}",
+                LfsToken,
+            ),
+            (
+                "POST",
+                "/api/v1/lfs/libra/media/v1/manifests/{manifest_id}/seal",
+                LfsToken,
+            ),
+            (
+                "PUT",
+                "/api/v1/lfs/libra/media/v1/manifests/{manifest_id}/chunks/{chunk_hash}",
+                LfsToken,
+            ),
+            (
+                "POST",
+                "/api/v1/lfs/libra/media/v1/manifests/{manifest_id}/finalize",
+                LfsToken,
+            ),
+        ]);
+
+        let mut map = std::collections::BTreeMap::new();
+        for (method, path, class) in entries {
+            let prev = map.insert((method.to_owned(), path.to_owned()), class);
+            assert!(
+                prev.is_none(),
+                "duplicate write classification entry for {method} {path}"
+            );
+        }
+        map
+    }
+
+    fn assert_review_write_classifications(doc: &utoipa::openapi::OpenApi) {
+        let actual = collect_openapi_write_routes(doc);
+        let expected = expected_review_write_classifications();
+        let expected_keys: std::collections::BTreeSet<(String, String)> =
+            expected.keys().cloned().collect();
+
+        let unclassified: Vec<String> = actual
+            .difference(&expected_keys)
+            .map(|(m, p)| format!("{m} {p}"))
+            .collect();
+        let stale: Vec<String> = expected_keys
+            .difference(&actual)
+            .map(|(m, p)| format!("{m} {p}"))
+            .collect();
+
+        assert!(
+            unclassified.is_empty() && stale.is_empty(),
+            "review OpenAPI write classification mismatch!\nunclassified routes: {unclassified:?}\nstale table entries: {stale:?}"
+        );
+    }
+
+    #[test]
+    fn bot_routes_absent_from_review_openapi() {
+        for rel_path in [
+            "config/config-review.toml",
+            "config/config-storage-only.toml",
+        ] {
+            let cfg = load_repo_config_for_openapi(rel_path);
+            let doc = build_openapi(&cfg);
+            let bot_paths: Vec<&String> = doc
+                .paths
+                .paths
+                .keys()
+                .filter(|path| path.contains("/bots"))
+                .collect();
+            assert!(
+                bot_paths.is_empty(),
+                "{rel_path} OpenAPI must not contain /bots routes, found: {bot_paths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn anonymous_merge_route_absent_from_review_openapi() {
+        for rel_path in [
+            "config/config-review.toml",
+            "config/config-storage-only.toml",
+        ] {
+            let cfg = load_repo_config_for_openapi(rel_path);
+            let doc = build_openapi(&cfg);
+            let anonymous_merge_paths: Vec<&String> = doc
+                .paths
+                .paths
+                .keys()
+                .filter(|path| path.contains("merge-no-auth"))
+                .collect();
+            assert!(
+                anonymous_merge_paths.is_empty(),
+                "{rel_path} OpenAPI must not contain merge-no-auth routes, found: {anonymous_merge_paths:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn review_write_operations_are_classified() {
+        let cfg = load_repo_config_for_openapi("config/config-review.toml");
+        assert_eq!(cfg.monorepo.push_policy, PushPolicy::Review);
+        let doc = build_openapi(&cfg);
+        assert_review_write_classifications(&doc);
+        assert_eq!(
+            NON_OPENAPI_REVIEW_WRITE_SURFACES.len(),
+            6,
+            "supplementary non-OpenAPI review surface inventory must track all 6 entries"
+        );
+    }
+
+    #[cfg(feature = "fastcdc")]
+    #[test]
+    fn review_fastcdc_write_operations_are_classified() {
+        let cfg = load_repo_config_for_openapi("config/config-review.toml");
+        assert_eq!(cfg.monorepo.push_policy, PushPolicy::Review);
+        let doc = build_openapi(&cfg);
+        assert_review_write_classifications(&doc);
+
+        let expected = expected_review_write_classifications();
+        let actual = collect_openapi_write_routes(&doc);
+        let media_writes = [
+            ("POST", "/api/v1/lfs/libra/media/v1/manifests"),
+            (
+                "PUT",
+                "/api/v1/lfs/libra/media/v1/manifests/{manifest_id}/pages/{page_no}",
+            ),
+            (
+                "POST",
+                "/api/v1/lfs/libra/media/v1/manifests/{manifest_id}/seal",
+            ),
+            (
+                "PUT",
+                "/api/v1/lfs/libra/media/v1/manifests/{manifest_id}/chunks/{chunk_hash}",
+            ),
+            (
+                "POST",
+                "/api/v1/lfs/libra/media/v1/manifests/{manifest_id}/finalize",
+            ),
+        ];
+        for (method, path) in media_writes {
+            let key = (method.to_owned(), path.to_owned());
+            assert!(
+                actual.contains(&key),
+                "fastcdc review OpenAPI must contain {method} {path}"
+            );
+            assert_eq!(
+                expected.get(&key),
+                Some(&ReviewWriteAuthClass::LfsToken),
+                "fastcdc media write {method} {path} must be classified as lfs-token"
+            );
+        }
+    }
+
+    #[test]
+    fn storage_only_route_snapshot() {
+        let cfg = load_repo_config_for_openapi("config/config-storage-only.toml");
+        assert!(cfg.git.storage_only());
+        assert!(cfg.oci.enabled);
+        assert!(!cfg.views.enabled);
+        assert!(!cfg.traces.enabled);
+
+        let doc = build_openapi(&cfg);
+        let all_routes = collect_openapi_routes(&doc);
+        let extra_methods: Vec<String> = all_routes
+            .iter()
+            .filter(|(m, _)| !matches!(m.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE"))
+            .map(|(m, p)| format!("{m} {p}"))
+            .collect();
+        assert_eq!(
+            extra_methods,
+            vec!["HEAD /api/v1/repos/{repo}/artifacts/objects/{oid}"],
+            "unexpected non-CRUD OpenAPI operations in storage-only snapshot"
+        );
+
+        let actual: Vec<String> = all_routes
+            .into_iter()
+            .filter(|(m, _)| matches!(m.as_str(), "GET" | "POST" | "PUT" | "PATCH" | "DELETE"))
+            .map(|(m, p)| format!("{m} {p}"))
+            .collect();
+
+        #[allow(unused_mut)]
+        let mut expected: Vec<String> = [
+            "DELETE /api/v1/tags/{name}",
+            "GET /api/v1/blame",
+            "GET /api/v1/blob",
+            "GET /api/v1/latest-commit",
+            "GET /api/v1/lfs/locks",
+            "GET /api/v1/lfs/objects/{object_id}",
+            "GET /api/v1/repos/{repo}/artifacts/discovery",
+            "GET /api/v1/repos/{repo}/artifacts/objects/{oid}",
+            "GET /api/v1/repos/{repo}/artifacts/resolve-file",
+            "GET /api/v1/repos/{repo}/artifacts/sets",
+            "GET /api/v1/repos/{repo}/artifacts/sets/{artifact_set_id}",
+            "GET /api/v1/status",
+            "GET /api/v1/tags/list",
+            "GET /api/v1/tags/{name}",
+            "GET /api/v1/tree",
+            "GET /api/v1/tree/commit-info",
+            "GET /api/v1/tree/content-hash",
+            "GET /api/v1/tree/dir-hash",
+            "GET /api/v1/tree/path-can-clone",
+            "GET /v2/",
+            "GET /v2/_catalog",
+            "GET /v2/{name}/tags/list",
+            "POST /api/v1/create-entry",
+            "POST /api/v1/delete-entry",
+            "POST /api/v1/edit/save",
+            "POST /api/v1/import-repo/remove",
+            "POST /api/v1/lfs/locks",
+            "POST /api/v1/lfs/locks/verify",
+            "POST /api/v1/lfs/locks/{id}/unlock",
+            "POST /api/v1/lfs/objects/batch",
+            "POST /api/v1/move-entry",
+            "POST /api/v1/path/provision",
+            "POST /api/v1/repos/{repo}/artifacts/batch",
+            "POST /api/v1/repos/{repo}/artifacts/commit",
+            "POST /api/v1/tags",
+            "PUT /api/v1/lfs/objects/{object_id}",
+            "PUT /api/v1/repos/{repo}/artifacts/objects/{oid}",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect();
+
+        #[cfg(feature = "fastcdc")]
+        expected.extend(
+            [
+                "GET /api/v1/lfs/libra/media/v1/capabilities",
+                "GET /api/v1/lfs/libra/media/v1/finalized/{manifest_id}",
+                "GET /api/v1/lfs/libra/media/v1/finalized/{manifest_id}/chunks/{chunk_hash}",
+                "GET /api/v1/lfs/libra/media/v1/finalized/{manifest_id}/pages",
+                "GET /api/v1/lfs/libra/media/v1/manifests/by-media/{oid}",
+                "GET /api/v1/lfs/libra/media/v1/manifests/by-media/{oid}/chunks/{chunk_hash}",
+                "GET /api/v1/lfs/libra/media/v1/manifests/{manifest_id}/missing",
+                "GET /api/v1/lfs/libra/media/v1/tasks/{task_id}",
+                "POST /api/v1/lfs/libra/media/v1/manifests",
+                "POST /api/v1/lfs/libra/media/v1/manifests/{manifest_id}/finalize",
+                "POST /api/v1/lfs/libra/media/v1/manifests/{manifest_id}/seal",
+                "PUT /api/v1/lfs/libra/media/v1/manifests/{manifest_id}/chunks/{chunk_hash}",
+                "PUT /api/v1/lfs/libra/media/v1/manifests/{manifest_id}/pages/{page_no}",
+            ]
+            .into_iter()
+            .map(str::to_owned),
+        );
+
+        expected.sort();
+        assert_eq!(
+            actual, expected,
+            "storage-only OpenAPI route set must match the BRH-01 baseline exactly"
+        );
+
+        #[cfg(not(feature = "fastcdc"))]
+        {
+            use sha2::{Digest, Sha256};
+
+            let joined = format!("{}\n", actual.join("\n"));
+            let digest = hex::encode(Sha256::digest(joined.as_bytes()));
+            assert_eq!(
+                digest, "f8c9e0b872b711d6513699360cf390171283c366e95d75a5beb691267d7d1d60",
+                "storage-only 37-route OpenAPI baseline SHA-256 must match BRH-01"
+            );
+        }
     }
 }

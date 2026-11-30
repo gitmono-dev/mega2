@@ -2584,7 +2584,7 @@ repo 前缀形式的路径会被重写到 `/info/lfs`（`http_server.rs:1060-110
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`plan release child of REL-BRH-G12`，ER-05 `PASS`）
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `669d598`，ER-05 `PASS`）
 
 **Description:** （注：经 `2026-11-29T06:21:57Z` G-12 授权后，`BRH-34` 仅作 `REL-BRH-01` 本地聚合检查点，最终发布与 D 落账统一归属 `BRH-33` → `BRH-16`，本卡专注 review MST/2 配置校验并在 `REL-BRH-G12` 窗口内本地提交。）
 
@@ -2654,7 +2654,7 @@ storage-only 的无 token 实验模式保持不变。唯一行为轴：review �
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`plan release child of REL-BRH-G12`，ER-05 R2 `PASS`）
 
 **Description:** 在 `src/server/http_server.rs` 新增装配期回归守卫测试（若尚无可测入口，本卡抽出 `build_openapi(config)`）：
 
@@ -2673,26 +2673,27 @@ storage-only 的无 token 实验模式保持不变。唯一行为轴：review �
 
 | 事实 | 证据 |
 |---|---|
-| 装配 | `http_server.rs:819`、`:908-964` |
-| 既有缺席断言 | `src/api/router/mod.rs:48-91` |
-| `fastcdc` 特性门控 | `Cargo.toml:26-28`（不在默认 feature 中）；`lfs_router.rs:106-107`；`lfs_media.rs:4-6,39-59` |
+| `build_openapi(config)` 单一真源与 5 个 `(new)` 守卫 | `src/server/http_server.rs:941`（`app()` 直接调用 `build_openapi(config.as_ref())`）、`:1125-1147`（`pub(crate) fn build_openapi(config: &Config) -> utoipa::openapi::OpenApi`）、`:2703-3148`（`ReviewWriteAuthClass` 7 类、`NON_OPENAPI_REVIEW_WRITE_SURFACES` 6 项补充清单、`load_repo_config_for_openapi` `:2743` 持 `env_lock()` 避免与环境变量负例测试竞态、默认 59 写操作 + `fastcdc` 5 media 写操作共 64 项、5 个 `(new)` 用例：`bot_routes_absent_from_review_openapi` `:2942`、`anonymous_merge_route_absent_from_review_openapi` `:2963`、`review_write_operations_are_classified` `:2984`、`review_fastcdc_write_operations_are_classified` `:2998`、`storage_only_route_snapshot` `:3040`） |
+| ER-06 文档同步 | `docs/refactoring/integration.md:55`（补齐 `integration_api_write_trunk` 的 BRH-06/14/07/24/26 review 鉴权与显式复用覆盖说明）与 `:554-562`（登记 BRH-10 OpenAPI 缺席/分类/快照守卫与验证命令） |
+| VER1–VER4、fmt/clippy、ER-04 与 ER-05（2026-11-30T05:53Z） | `rustfmt +nightly --edition 2024 --check src/server/http_server.rs` exit 0；`cargo clippy --all-targets --all-features -- -D warnings` 0 警告；`cargo build -p mega2` exit 0；VER1 `server::`（默认）38/38；VER2 `server::`（`--features fastcdc`）39/39；VER3 受控负例：临时在 `build_openapi` 注入未分类 `POST /api/v1/__brh10_unclassified_probe` 后 `review_write_operations_are_classified` 立即 FAIL（`unclassified routes: ["POST /api/v1/__brh10_unclassified_probe"]`），撤销后全绿通过；VER4 零命中守卫 `rg -n "BotIdentity|BotsStorage|merge_no_auth|MEGA_BOT_TOKEN_HMAC_SECRET|BOT_TAG" src tests config` 退出码 `1`（0 命中）；ER-04 review LFS smoke（`local`）`10 passed, 0 failed`（含 `PASS: HTTP LFS push and clone`）；ER-04 storage-only LFS smoke（`local`）`1 passed, 0 failed (0 skipped)`；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2） |
+| VER5/VER6 双形态运行时 OpenAPI 基线逐行比对（2026-11-30T05:27Z） | storage-only：37 路由、SHA-256 `f8c9e0b872b711d6513699360cf390171283c366e95d75a5beb691267d7d1d60`，与 BRH-01 基线 diff 为空；review：100 路由、SHA-256 `910a17a46bd88a6eb6c4b284b43d6a56546db1e1a2be507675438a5728dac96d`，相对 BRH-01 109 路由基线仅删除预期的 9 行（无任何新增或意外删除）：`-DELETE /api/v1/bots/{bot_id}/tokens/{id}`、`-DELETE /api/v1/bots/{id}/installations/{installation_id}`、`-GET /api/v1/bots/{bot_id}/tokens`、`-GET /api/v1/bots/{id}/installations`、`-PATCH /api/v1/bots/{id}/installations/{installation_id}`、`-POST /api/v1/bots/{bot_id}/tokens`、`-POST /api/v1/bots/{bot_id}/tokens/revoke_all`、`-POST /api/v1/bots/{id}/installations`、`-POST /api/v1/cl/{link}/merge-no-auth` |
 
 **Acceptance criteria:**
 
-- [ ] review 装配后的 OpenAPI 中不存在 `/bots` 路由（new，`bot_routes_absent_from_review_openapi`）。
-- [ ] review 装配后的 OpenAPI 中不存在 `merge-no-auth` 路由（new，`anonymous_merge_route_absent_from_review_openapi`）。
-- [ ] 默认特性下，固定分类清单覆盖 review 装配后的全部写操作（new，`review_write_operations_are_classified`）。
-- [ ] 启用 `fastcdc` 特性时，固定分类清单覆盖含 media 写路由的 review 全部写操作（new，`review_fastcdc_write_operations_are_classified`）。
-- [ ] 以 `config/config-storage-only.toml`（含与 BRH-01 一致的 `oci`/`views`/`traces` 开关）经 `build_openapi(config)` 生成的 storage-only 装配快照与 BRH-01 基线一致（new，`storage_only_route_snapshot`）。
+- [x] review 装配后的 OpenAPI 中不存在 `/bots` 路由（new，`bot_routes_absent_from_review_openapi`）。
+- [x] review 装配后的 OpenAPI 中不存在 `merge-no-auth` 路由（new，`anonymous_merge_route_absent_from_review_openapi`）。
+- [x] 默认特性下，固定分类清单覆盖 review 装配后的全部写操作（new，`review_write_operations_are_classified`）。
+- [x] 启用 `fastcdc` 特性时，固定分类清单覆盖含 media 写路由的 review 全部写操作（new，`review_fastcdc_write_operations_are_classified`）。
+- [x] 以 `config/config-storage-only.toml`（含与 BRH-01 一致的 `oci`/`views`/`traces` 开关）经 `build_openapi(config)` 生成的 storage-only 装配快照与 BRH-01 基线一致（new，`storage_only_route_snapshot`）。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'server::'`（含 4 个默认特性 `(new)` 用例：`bot_routes_absent_from_review_openapi`、`anonymous_merge_route_absent_from_review_openapi`、`review_write_operations_are_classified`、`storage_only_route_snapshot`）
-- [ ] `source .env.test && cargo test -p mega2 --features fastcdc --lib 'server::'`（含 `(new)` 用例 `review_fastcdc_write_operations_are_classified`）
-- [ ] 手工证据：临时加入的未分类路由使分类用例失败，撤销后通过。
-- [ ] 零命中守卫：pattern `BotIdentity|BotsStorage|merge_no_auth|MEGA_BOT_TOKEN_HMAC_SECRET|BOT_TAG`，paths `src tests config`。
-- [ ] storage-only 取证后与基线 diff 为空。
-- [ ] review 取证后与基线的 diff 只包含本计划预期删除的行（逐行列出）。
+- [x] `source .env.test && cargo test -p mega2 --lib 'server::'`（含 4 个默认特性 `(new)` 用例：`bot_routes_absent_from_review_openapi`、`anonymous_merge_route_absent_from_review_openapi`、`review_write_operations_are_classified`、`storage_only_route_snapshot`）
+- [x] `source .env.test && cargo test -p mega2 --features fastcdc --lib 'server::'`（含 `(new)` 用例 `review_fastcdc_write_operations_are_classified`）
+- [x] 手工证据：临时加入的未分类路由使分类用例失败，撤销后通过。
+- [x] 零命中守卫：pattern `BotIdentity|BotsStorage|merge_no_auth|MEGA_BOT_TOKEN_HMAC_SECRET|BOT_TAG`，paths `src tests config`。
+- [x] storage-only 取证后与基线 diff 为空。
+- [x] review 取证后与基线的 diff 只包含本计划预期删除的行（逐行列出）。
 
 > ER-04 全局表面门（不计入本卡 Verification 条目）：本卡改动 `src/server/http_server.rs`，验收时按「执行检查必备需求·ER-04」另行执行 review 与 storage-only 两个 LFS smoke 及双形态运行时 OpenAPI 取证。
 
@@ -3096,7 +3097,8 @@ R3（Claude）：
 - **BRH-29（2026-11-30T03:56Z）：** `in-progress`/`locally-accepted`（`family child of REL-BRH-01（4/5）; plan release child of REL-BRH-G12`，本地提交 `1a8856a06afd14774fe56896182d5e36df304429`，PGP + DCO）；在 `src/ceres/lfs/handler.rs` 定义 `MAX_REVIEW_FALLBACK_LFS_BYTES = 32 * 1024 * 1024`，仅于 `Upload && is_review && object.size > 32 MiB` 分支先于 `new_lfs_object` 检查 `lfs_object_exists` 与 `lfs_upload_url`（未存储且回落直接返回对象级 `422`，零 `lfs_objects` 孤儿元数据、零 Redis 授权键；已存在大对象保持幂等、trunk 与 `s3compatible` 签名直传不受限）；在 `src/api/router/lfs_router.rs` `validate_review_put_content_length` 率先复核 `grant.size <= 32 MiB`（超限授权返回 `400` 零读体零写入）并强化 `checked_add`，同步 `docs/refactoring/protocol.md`、`docs/errors.md`、`docs/errors.en.md`；新增全部 7 个 `(new)` 具名单测，`fmt`/`clippy` 0 警告，`lfs_router::` 66/66、`ceres::lfs::handler::` 17/17、`integration_git_lfs` 7/7，ER-04 双 LFS smoke（review `10 passed, 0 failed`、storage-only `1 passed, 0 failed`）与双形态 OpenAPI diff 均为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 3 P2）。
 - **BRH-31（2026-11-30T04:21Z）：** `in-progress`/`locally-accepted`（`family child of REL-BRH-01（5/5）; plan release child of REL-BRH-G12`，本地提交 `74900650ed9da51923359faff2074af7ecdd303e`，PGP + DCO）；在 `src/api/router/lfs_router.rs` 为 `read_review_lfs_body_bounded` 新增预分配前 `body.size_hint().lower() > expected_len as u64` 413 预检（零分配、零 poll、零写入），并在已由 BRH-29 锁定的 `<= 32 MiB` 上界下改为 `Vec::with_capacity(expected_len)` 零重分配读体（保留逐块超限立即中止 poll 返 413 与 trunk 路径不变）；新增全部 4 个 `(new)` 具名单测，`fmt`/`clippy` 0 警告、`cargo build -p mega2` exit 0，`lfs_router::` 70/70、`integration_git_lfs` 7/7，ER-04 双 LFS smoke（review `10 passed, 0 failed`、storage-only `1 passed, 0 failed`）与双形态 OpenAPI diff 均为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 3 P2）。
 - **BRH-34（2026-11-30T04:33Z）：** `in-progress`/`locally-accepted`（`family checkpoint of REL-BRH-01; plan release child of REL-BRH-G12`，本地提交 `2bae930a2aad5d0c02889553d2277f3b01a85284`，PGP + DCO）；核验 `REL-BRH-01` 五张子卡连续提交链 `b94c3d0`（`BRH-25`）→ `4285c9c`（`BRH-30`）→ `6d111d3`（`BRH-32`）→ `1a8856a`（`BRH-29`）→ `7490065`（`BRH-31`）均已 `locally-accepted` 且 ER-05 `PASS`；最终合并树聚合实测 `lfs_router::` 70/70、`ceres::lfs::handler::` 17/17、`integration_git_lfs` 7/7、ER-04 双 LFS smoke（review `10 passed, 0 failed`、storage-only `1 passed, 0 failed`）与双形态 OpenAPI（review 100 路由 `910a17a4…`、storage-only 37 路由 `f8c9e0b8…`）diff 均为空；仓外人工 `v0.45.0` release note 审阅稿（`<outside-repo>/scratch/release-notes-v0.45.0.md`，SHA-256 `fc9256ae…`）齐备全部必需段落且无自动生成套话；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
-- **BRH-21（2026-11-30T04:50Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，M2 Phase B 末卡，PGP + DCO 本地提交，提交哈希由下一卡回填）；将 `src/config/validate.rs::validate_mst2_config` 扩展接收 `&PushPolicy`，在 `PushPolicy::Review && config.enabled && config.auth_token.is_none()` 时返回包含 `mst2.auth_token` 的 `MegaError::Other`（`storage-only` 无 token 实验模式保持不变），适配 2 处 review 测试夹具（`validate.rs:2606-2629`、`reload.rs:1314-1339`）与 `config_validate_mst2_checks_enabled_identity_and_configured_token`，新增全部 5 个 `(new)` 具名用例，同步更新 `src/config/model.rs`、`docs/architecture.md`、`docs/architecture.zh.md`、`docs/errors.md`、`docs/errors.en.md`；`fmt`/`rustfmt +nightly`（本卡 3 文件）/`clippy` 0 警告、`cargo build -p mega2` exit 0、`config::` 279/279、CLI `config validate` VER2/VER3/VER4 及 storage-only 对照均通过；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 3 P2）。
+- **BRH-21（2026-11-30T04:51Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，M2 Phase B 末卡，本地提交 `669d5981763ced3a1ebf44824abc918119d16b58`，PGP + DCO）；将 `src/config/validate.rs::validate_mst2_config` 扩展接收 `&PushPolicy`，在 `PushPolicy::Review && config.enabled && config.auth_token.is_none()` 时返回包含 `mst2.auth_token` 的 `MegaError::Other`（`storage-only` 无 token 实验模式保持不变），适配 2 处 review 测试夹具（`validate.rs:2606-2629`、`reload.rs:1314-1339`）与 `config_validate_mst2_checks_enabled_identity_and_configured_token`，新增全部 5 个 `(new)` 具名用例，同步更新 `src/config/model.rs`、`docs/architecture.md`、`docs/architecture.zh.md`、`docs/errors.md`、`docs/errors.en.md`；`fmt`/`rustfmt +nightly`（本卡 3 文件）/`clippy` 0 警告、`cargo build -p mega2` exit 0、`config::` 279/279、CLI `config validate` VER2/VER3/VER4 及 storage-only 对照均通过；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 3 P2）。
+- **BRH-10（2026-11-30T05:53Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，M3 首卡，PGP + DCO 本地提交，提交哈希由下一卡回填）；在 `src/server/http_server.rs` 抽出与 `app()` 共享单一真源的 `build_openapi(config)` 并新增全部 5 个 `(new)` OpenAPI 缺席/写操作分类/storage-only 快照守卫单测（覆盖默认 59 写操作 + `--features fastcdc` 5 media 写操作共 64 项、6 项非 OpenAPI 补充清单、`env_lock()` 并发隔离与 storage-only 37 路由 `f8c9e0b8…` 基线），同步更新 `docs/refactoring/integration.md:55,554-562`；`rustfmt +nightly`（本卡文件）/`clippy` 0 警告、`cargo build -p mega2` exit 0、`server::` 默认 38/38、`server:: --features fastcdc` 39/39、VER3 受控负例（注入未分类路由即 FAIL、撤销后 PASS）、VER4 零命中守卫 0 命中、ER-04 双 LFS smoke（review `10 passed, 0 failed`、storage-only `1 passed, 0 failed`）与 VER5/VER6 双形态运行时 OpenAPI（storage-only diff 为空、review 相对 BRH-01 仅删预期 9 行）全绿；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
 
 ### 基线
 
