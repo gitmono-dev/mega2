@@ -1001,9 +1001,9 @@ FIX08采纳候选待双审；Mega109/活动108、Libra26/活动25、联合135/�
    - 长期能力：`plan-long.md`（唯一一份，条目化管理长期路线图）。
 3. **事实基线优先。** 每个计划必须以当前 checkout 的源码、测试、配置和文档为事实基线，历史计划或对 Mega 目标项目的历史描述只能作为线索。
 4. **任务可执行。** 每个任务卡必须能交给 Agent 独立执行：范围明确、依赖明确、文件落点明确、验收标准明确、验证命令明确。
-5. **三门验收。** 每个任务至少通过 `cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`source .env.test && cargo test ...` 指定用例。
+5. **验收门分层。** 每张卡的 focused 证据按模板 ER-04 的 A 表面门（按实际改动的表面取行）与 B 类型门（按 `Task type` 取行）确定，强制的 A / B 门结果登记在计划的实施证据小节（或卡内 `Current evidence`），卡内 `Verification` 只登记本卡特有的判据；只改文档的卡没有 A 门。focused 证据不替代 C 组。任何会推送的卡在最终待提交树上必须通过 `AGENTS.md` 三门——`cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`source .env.test && cargo test --all`——以及 `cargo build` 与 `cargo build --tests`（均 0 错误 0 警告）。
 6. **计划不等于实现。** 文档只规划任务，不宣称实现完成。落地时每个任务都必须先刷新源码锚点，再按任务卡验收。
-7. **索引与状态必须同步。** 新建计划成稿即登记进下方「文件列表」；收口时同步三处并保持一致：① 计划内每张卡的 `Lifecycle / Acceptance`、② 计划的「完成判据」勾选、③ 本表状态列。三者不一致就是待修复的数据落差（历史实例见 `plan-20260824.md` 2026-09-15 回填记录）。执行状况的逐卡粒度汇总见同目录的 [`plan-status.md`](plan-status.md)（单一执行状况视图，含 `DEFER-*` / `DEP-*` 汇总与数据落差登记）。
+7. **索引与状态必须同步。** 新建计划成稿即登记进下方「文件列表」，并在 [`plan-status.md`](plan-status.md)「计划一览」登记一行（按该文件文首的维护规则）；收口时同步三处并保持一致：① 计划内每张卡的 `Lifecycle / Acceptance`、② 计划的「完成判据」勾选、③ 本表状态列。三者不一致就是待修复的数据落差（历史实例见 `plan-20260824.md` 2026-09-15 回填记录）。执行状况的逐卡粒度汇总见同目录的 [`plan-status.md`](plan-status.md)（单一执行状况视图，含 `DEFER-*` / `DEP-*` 汇总与数据落差登记）。
 
 ## 文件列表
 
@@ -1013,7 +1013,7 @@ FIX08采纳候选待双审；Mega109/活动108、Libra26/活动25、联合135/�
 
 | 文件 | 类型 | 状态 |
 |---|---|---|
-| `plan-template.md` | 模板（中文规范原文） | v2.6（2026-11-29 起；保留 v2.5 的 G-12 与 G-13；同一天可有多份后缀不同的日期计划） |
+| `plan-template.md` | 模板（中文规范原文） | v2.6（2026-11-26 起；对照 Libra 计划模板 v2.16 核对并采纳可移植条款：文件名后缀、UTC 时钟时间、`plan-status.md` 同步、证据只写入计划文件、ER-06 文档门计数与每卡登记、ER-07 同一提交校验、`no-release` 推送语义、G-03 门族型验收 waiver；G-12 新增 megaui 成员推送变体；G-12 / G-13 唯一版本 tag 的 Docker D 仍不可延期；发布流程在并发与中断之后的行为沿用 v2.5 文字，登记为存量问题） |
 | `plan-template.en.md` | 模板（English contributor edition） | v2.6；与中文原文同结构，冲突以中文为准 |
 | `plan-long.md` | 长期能力 | 当前（2026-07-27 首版 Mega 移植路线图；2026-09-16 起含 mega2 原生 **PT-13** 统一推送密文） |
 | `plan-20260727.md` | 日期计划 | 已完成（承接 PT-01 集成测试基建） |

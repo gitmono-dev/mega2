@@ -6,14 +6,16 @@ before submitting.
 
 Normative task-card rules are defined in
 [`docs/plan/plan-template.md`](docs/plan/plan-template.md), currently **v2.6**
-(effective 2026-11-29): ER-* execution gates, GC-* engineering constraints, and
-G-01–G-13 granularity/release boundaries. v2.6 only adds a dated-plan filename
-suffix, `plan-YYYYMMDD-<word>[-<word>]{0,4}.md`, so several plans may share one
-calendar day. Follow its incremental migration policy for existing plans; this
-file is a synchronized entry point, not a separate waiver. G-13 permits only a
-predeclared, reviewed aggregate of 2–3 independent code defects actually
-blocking strict gates in one unpublished repair frontier; it preserves each
-card's behavior axis and full final C/D.
+(effective 2026-11-26): ER-* execution gates, GC-* engineering constraints, and
+G-01–G-13 granularity/release boundaries. v2.6 reconciles the template with the
+Libra plan template v2.16: dated-plan filename suffixes
+(`plan-YYYYMMDD-<word>[-<word>]{0,4}.md`), UTC clock times, evidence kept in
+plan files, `plan-status.md` sync, per-card docs impact, same-commit
+signature/DCO checks, and a gate-family G-03 waiver. Follow its incremental
+migration policy for existing plans; this file is a synchronized entry point,
+not a separate waiver. G-13 permits only a predeclared, reviewed aggregate of
+2–3 independent code defects actually blocking strict gates in one unpublished
+repair frontier; it preserves each card's behavior axis and full final C/D.
 
 ## Project Overview
 
@@ -318,8 +320,13 @@ gates are resolved. VCS is Libra (no `git`).
    the card complete. Start the next release card only after this card's C
    actions finish; release remains serial.
 
-Family, plan-release, repair-aggregate children, and no-release cards inherit
-C/D coverage from the carrier named in the card. See [`docs/plan/plan-template.md`](docs/plan/plan-template.md)
+Family, plan-release, and repair-aggregate children inherit C/D coverage from
+the carrier named in the card. A no-release card that is not pushed on its own
+inherits from its named carrier; one that pushes its own commit to `main` runs
+the non-version C steps itself and records the runs its push triggered, writing
+`self`, or `self + <carrier>` when a later versioned point also covers it. A
+no-release card in a plan that uses the G-12 megaui member-push variant pushes
+megaui `main` under that variant. See [`docs/plan/plan-template.md`](docs/plan/plan-template.md)
 ER-04, ER-07, ER-08, G-12, and G-13 for the full gates, deferral rule, and release
 order.
 

@@ -2,19 +2,51 @@
 
 本文是 `docs/plan/` 下新建计划的标准模板。新计划应复制本文件结构，替换 `<...>` 占位符，并删除不适用的说明性文字；强制章节不得删除，不适用时写 `N/A` 和原因。英文贡献者使用 [`plan-template.en.md`](plan-template.en.md)；两份冲突时以本文为准。
 
-**模板版本:** `v2.6`（2026-11-29 起生效；保留 v2.5 的 G-12 与 G-13。相对 v2.5 的唯一规范性变更：日期计划除 `plan-YYYYMMDD.md` 外，允许 `plan-YYYYMMDD-<word>[-<word>]{0,4}.md`，同一日历日可以并存多份后缀不同的计划。命名句取自 Libra `docs/development/plan/plan-template.md` 的同日多计划规则；Libra 把该句写入自身 v2.11，本仓版本号按 mega2 序列升为 v2.6。不引入 Libra v2.6 的 nextest 全量执行器，本仓全量门仍是 `source .env.test && cargo test --all`。）
+**模板版本:** `v2.6`（2026-11-26 起生效；相对 v2.5 的规范性变更：对照 Libra 计划模板 v2.16 逐条核对后，采纳其中与本仓事实相容的条款——① 计划文件名可带 1 至 5 个小写英文单词后缀；② 状态推进与修订历史记录 UTC 时钟时间；③ 推进任务卡时同步 `plan-status.md`；④ 证据只写入计划文件，不新建证据文件或文件夹，并给出终止链末端提交的 D 组证据落点；⑤ ER-06 同卡必需文档同步门不计入 G-03 条目上限，`Docs and compatibility impact` 改为每卡必填并逐文件登记；⑥ ER-07 改为先读 `commit.gpgSign`、对同一提交校验签名头与 DCO trailer，并订正 `-S` 的可用性；⑦ 澄清 G-10 中 `no-release` 卡「不推送」的语义；⑧ waiver 白名单新增「G-03 门族型验收」并扩充 G-04 `L-exception` 的理由范围。另为 G-12 新增本仓自有的具名「megaui 成员推送变体」。未采纳的 Libra 条款及原因见「与 Libra 模板的对照」。）
+
+**历史版本 — v2.5**（2026-10-15 起生效；保留 v2.4 的 G-12 计划级单次发布规则；新增 G-13：仅将同一未发布修复 frontier 中 2–3 个已实际阻断严格质量门的独立代码缺陷预登记为修复聚合，逐卡验收、review、本地提交，由唯一发布点在最终树执行完整 C/D。）
 
 ### 模板版本与迁移政策
 
-- 生效日期之后**新建**的计划必须整份符合本版模板。
-- v2.6 只放宽日期计划文件名。v2.6 之前成稿的计划不因文件名回迁；已经存在、且符合本版后缀规则的文件保持原名。不符合字符规则的存量文件名也保持原样，不追溯改名。
-- 生效日期之前成稿的计划（当前为 `plan-20260727.md`）按**增量迁移**：只有本次被新增或做规范性修改的任务卡需要满足本版 `G-*` 与新增字段；未触碰的卡保持原样，不构成违规，也不要求整份回填。
+- 生效日期当日及之后（本版为 2026-11-26 起）**新建**的计划必须整份符合本版模板。
+- 生效日期之前成稿的计划（即本版生效日之前已存在的全部存量计划）按**增量迁移**：只有本次被新增或做规范性修改的任务卡需要满足本版 `G-*` 与新增字段；未触碰的卡保持原样，不构成违规，也不要求整份回填。
 - 存量计划整份迁移是一次独立的计划工作，必须单独立卡；不得作为其它任务的附带产物。
 - 若某份存量计划因迁移成本暂时保留与本版冲突的口径（例如旧的字段集、L/XL 卡），在该计划的「修订历史」登记一行例外与预期迁移时机即可。
+- v2.6 的 UTC 时钟时间与可选文件名后缀自生效日起适用于此后写入的状态推进、修订历史行和新建的计划文件。此前写下的纯日期记录保持原样，不补写时钟时间；已存在的计划文件不改名。
+- v2.6 的证据规则自生效日起适用于此后产生的证据。此前已入库的证据文件保持原样，不要求并入计划。
+- v2.6 的 ER-06 计数口径与 `Docs and compatibility impact` 每卡必填只适用于生效日起**新建**的计划，以及存量计划中此后**新增或做规范性修改**的任务卡。存量计划中未触碰的卡——无论 `pending`、`in-progress` 还是已完成——都按上面的增量迁移规则保持原样，不要求补字段或重算计数；两条规则不一致时以增量迁移规则为准。ER-07 的校验命令是提交工作流规则，自生效日起适用于此后的每一次提交。已执行卡的提交、文档与验收记录保持事实原状，不倒改。
+
+### 与 Libra 模板的对照（v2.6）
+
+本模板与 Libra 计划模板结构同源，但两边的版本号各自演进、互不对应。2026-11-26 以 Libra `docs/development/plan/plan-template.md` v2.16 为对照逐条核对，结论如下。对照对象：Libra 仓库 `main` HEAD `e8088ac80cc7e0d2507dd7a1ae1d64dc4028553f` 的工作区文件，SHA-256 `f47c7d9bc6fb0954de4991b2f59a2c6d3530b590ee9c080dc6860510ad9ea7f9`。之后再次对照时在本表追加行，不改写既有行。
+
+| Libra 条款 | 处理 | 说明 |
+|---|---|---|
+| v2.1 每卡 `patch + 1` 并经 `gh` 发布；G-07a 废止「成员推迟 bump、收口时一次发版」（保留 `REL-*` 协调窗口） | 不采纳 | 本仓按 G-07 / G-08 / G-12 / G-13 与 `AGENTS.md` 的双仓同版本发布执行 |
+| v2.2 ER-13 测试执行分层与 `Full-suite trigger` 字段 | 不采纳 | 本仓 `AGENTS.md` 要求任何改动都通过三门；本模板的 ER-13 另有含义（测试不得残留共享状态），编号不重排 |
+| v2.3 ER-06a 命令与网站文档同步 | 部分采纳 | 只采纳「每卡必须判定并逐文件登记文档影响」，并入 ER-06；`docs/commands/` 与 `../libra-backend` 的路径约定是 Libra 专属 |
+| v2.4 GC-13 数据库迁移作用域与全局配置隔离 | 不采纳 | 针对 Libra 的 SQLite 全局 / 系统配置库；本仓的迁移约束见 G-11 的 `migration` 类型 |
+| v2.6、v2.7 nextest 全量执行器与 ER-14 | 不采纳 | 本仓的**本地提交门**是 `source .env.test && cargo test --all`（`AGENTS.md`）；托管的 `repository-gates.yml` / `linux` 另以 nextest 运行，属远端结果 |
+| v2.8 版本面集合以 `compat_version_surface_sync` 为权威 | 不采纳 | 本仓版本面只有 `Cargo.toml` 一处（ER-08） |
+| v2.9 ER-06 文档门不计入 G-03；ER-07 对同一提交校验签名与 DCO | 采纳（适配） | 见 G-03、ER-06、ER-07。ER-06 的迁移口径是本仓的适配：Libra 对生效日起尚未执行的任务卡一律适用；本仓只适用于新建的计划和此后新增或做规范性修改的卡，未触碰的卡保持原样（见「模板版本与迁移政策」） |
+| v2.10、v2.12 证据只写入计划文件 | 采纳（适配） | 见「使用规则」；被忽略的 `target/` 下的本地运行产物不入库，不属此列 |
+| v2.11 UTC 时钟时间与文件名后缀 | 采纳 | 见「使用规则」「修订历史」与 G-09。Libra 的规则同时覆盖 Issue 计划文件名；本仓没有 Issue 计划目录，只采纳日期计划的文件名形式 |
+| v2.13 `no-release`「不推送」的语义 | 采纳（适配） | 见 G-10；G-08 / G-13 与默认 G-12 的不推送窗口不受影响。G-12 的 megaui 成员推送变体是本仓 v2.6 的本地新增，不来自 Libra |
+| v2.14 终止链末端提交的 D 组证据落点 | 采纳（适配） | 见「使用规则」。本仓的适配：下一工作日的期限约束的是一次观察，可以登记仍在排队或运行中的实际状态，结论之后补记；Libra 要求该次例行同步登记结论与观察时间 |
+| 2026-08-06 与 v2.15 的 G-03 门族型验收 waiver；G-04 `L-exception` 理由扩充 | 采纳 | 见「字段全局默认与例外」与 G-04 |
+| v2.16 受限代码交付模式（`code-only`） | 不采纳 | 只对 Libra 具名的两份计划生效 |
+| v2.16 ER-07 对 `-S` / `--gpg-sign` 可用性的订正 | 采纳 | 见 ER-07；与同版的 `code-only` 模式分开处理，采纳这一项不引入 `code-only` |
+| `plan-status.md` 单一执行状况视图 | 采纳 | 本仓已有该文件（`README.md` 规则 7），本版写入「使用规则」 |
+| 「Codex review log」章节名与默认审查者 | 不采纳 | 本仓章节名为「Review log」；ER-05 不指定默认审查者。G-13 适用性评审所要求的相互隔离的 Claude 与 Codex 明确 `PASS` 不受影响 |
+
+**v2.6 的修订范围与未处理的存量问题：** v2.6 只修订上表所列条款及与之直接关联的文字。核对过程中另有四处存量问题，未在 v2.6 处理，留待单独修订；引用到它们的计划以执行时的仓库事实为准：① ER-01 的测试服务预检与 Git 协议冒烟行仍提到已退场的 Mailpit，以及 `rustfs-init` 的旧用法；② GC-07 与 Cedar 表面门仍按「permit-all、启动时 `EntityStore` 为空」描述授权基线；③ 英文版是精简版，ER-05、ER-08、ER-10、ER-12 与部分 focused 门修饰规则的细则只在中文版，冲突时以中文版为准；④ 发布流程在并发与中断之后的行为——核对与推送之间的竞态、发布期间冻结 `main`、中断后续推成对的 tag、重跑镜像 job、重跑分支部署、交付分支的保护——仍是未改动的 v2.5 文字，已知不完整（十轮评审列出了具体缺口，评审输出由维护者保存），留待单独修订；v2.6 既不修复它，也不加重它。
 
 ## 使用规则
 
-- 日期计划用于可执行的实现、迁移、重构或发布任务，命名为 `plan-YYYYMMDD.md`，或 `plan-YYYYMMDD-<word>[-<word>]{0,4}.md`。`<word>` 是一个或多个小写英文字母（`[a-z]+`），词与词用单个 `-` 连接，共 1 至 5 个词，用来简短说明这份计划的内容。不带后缀的 `plan-YYYYMMDD.md` 仍然合法，并且同一天仍然只能有一份不带后缀的文件。同一日历日可以并存多份后缀不同的日期计划；后缀只作简述，不代替日期，也不使用大写、数字、下划线或空格。两份计划不得使用完全相同的文件名。
+- 日期计划用于可执行的实现、迁移、重构或发布任务，命名为 `plan-YYYYMMDD.md`，或 `plan-YYYYMMDD-<word>[-<word>]{0,4}.md`。`<word>` 由小写英文字母组成（`[a-z]+`），词与词用单个 `-` 连接，共 1 至 5 个词，用来简短说明这份计划的内容。不带后缀的 `plan-YYYYMMDD.md` 仍然合法，并且同一天仍然只能有一份不带后缀的文件；同一日历日可以并存多份后缀不同的日期计划。后缀只作简述，不代替日期，也不使用大写、数字、下划线或空格。两份计划不得使用完全相同的文件名。
+- **更新时间（强制）：** 状态推进、`plan-status.md` 的记录，以及计划「修订历史」的每一新行，都记录写入时的 UTC 时钟时间，格式 `YYYY-MM-DD HH:MM:SS UTC`（24 小时制，精确到秒），便于多个 Agent 区分先后。
+- **计划执行状况单一视图（强制）：** 本目录的 [`plan-status.md`](plan-status.md) 按任务卡粒度汇总各计划的执行状况，并登记 `DEFER-*` 与跨计划依赖。推进或完成一张任务卡时，在同一变更中同步更新 `plan-status.md`（状态、发布版本或 commit、UTC 时间）；新建计划成稿即在 `README.md`「文件列表」与 `plan-status.md`「计划一览」各登记一行（状态取 `plan-status.md` 规定的 `未启动` / `实施中` / `已收口` / `已排期` 之一），并把本条同步义务写入新计划的「使用规则」或修订历史。更新 `plan-status.md` 时遵守该文件文首的维护规则：同步对应的状态小节、刷新快照时间、更新相关的 `DEFER-*` / `DEP-*`；G-09 拆分同样要同步。汇总与任务卡不一致时，按该文件的规则以任务卡自身的 `Lifecycle / Acceptance` 与 `plan-long.md` 的日期索引交叉核对后修正。以上两处登记和按小节维护的要求针对本仓。计划文件位于其它仓库时（例如 megaui 的 `docs/plan/`：该仓没有 `plan-status.md` 和 `plan-long.md`，其 `docs/plan/README.md` 是一张每份计划一行、共三列的索引表），计划在说明自己如何适配本模板的小节（megaui 的计划记作 [适配]）声明一次自己的**状态索引路径**（megaui 为其 `docs/plan/README.md`），并按下面的口径执行：新建计划只在该索引登记一行；逐卡的状态、依赖与 `DEFER-*` / `DEP-*` 明细留在日期计划自身，推进任务卡时在同一变更中更新计划内该卡的字段；索引中本计划的那一行只写计划级的状态与摘要，摘要随卡的推进而变化时在同一变更中更新；状态小节、快照时间和与 `plan-long.md` 交叉核对的要求对它不适用。本模板其余写 `plan-status.md` 的地方——共享记账文件的归属、终止链末端的补记及其下一工作日的观察期限、完成判据——对该计划都指该索引中本计划的那一行。
+- **证据只写入计划文件（强制）：** 执行、验收或评审计划时，不得在仓库内新建证据文件或证据文件夹（`evidence/`、`baseline/`、`scratch/`、JUnit XML、逐文件 hash 清单、截图、日志摘录等）。本目录只承载计划正文、`README.md`、`plan-status.md`、`plan-long.md` 与模板。测试摘要与计数、SHA-256、run ID、基线与快照，以及强制的 A–D 组门结果，写入对应计划文件的「实施证据汇总」小节或该卡的 `Current evidence`，并在该计划的修订历史登记；`Verification` 只登记本卡特有的判据（ER-04、G-03），可以在各条目下记录该判据自身的执行结果，不用来存放强制门的结果或基线；原始输出过长时写成表格、计数或代码块。被忽略的 `target/` 下的本地运行产物不入库，不属此列；`docs/` 下面向读者的产品与实现文档不是证据文件。**终止链末端提交例外：** 纯文档记账的最终登记提交，其 D 组门结果只能在推送后取得，允许不在该提交自身内登记；其 SHA、run ID、结论与观察时间由下一次 `plan-status.md` 例行同步补记，该补记即库内证据落点，同一次例行同步可以一并把终止卡的状态与完成判据的勾选更正为终态；补记搭车既有的例行同步提交，不为本计划专设提交。期限约束的是一次观察，不是结论：至迟在推送后的下一工作日，操作者查看一次该运行，并登记提交 SHA、已有的 run ID、观察时的 UTC 时间与当时的实际状态（排队、运行中或已有结论）；届时没有例行同步可以搭车的，以一笔明确的计划状态例行同步提交登记——该提交属 `plan-status.md` 维护，不属于本计划的终止链，也不重启终止链。观察时运行尚未结束的（例如自托管 runner 仍在排队），终止卡保持 `remote-pending`，结论在之后观察到时按同样方式补记，或者登记「字段全局默认与例外」中适用且已获批准的 D 延期；不得为了赶期限把未结束的运行记成成功。采用该做法的计划须在执行前把它写入计划正文。
 - 长期能力只进入 `plan-long.md`（当前使用 `PT-*` 与 `SB-*` 编号）。日期计划可以链接长期能力编号，但不得把长期路线图复制成重复任务表。
 - 每个计划必须以当前 checkout 的源码、测试、配置和文档为事实基线。历史计划、截图、会议记录只能作为线索；Mega 是移植目标项目，其 pinned revision 的当前源码是移植基线，但对 Mega 的历史描述同样不能作为已实现证据。
 - 每个任务卡必须能交给 Agent 独立执行：范围明确、依赖明确、文件落点明确、验收标准明确、验证命令明确。
@@ -139,11 +171,11 @@
 
 ### 修订历史
 
-计划成稿后的每次规范性变更（任务卡拆分/合并、依赖调整、发布边界变化、决策反转）都必须在此登记一行；G-09 的拆分同步以本表为闭环凭证。
+计划成稿后的每次规范性变更（任务卡拆分/合并、依赖调整、发布边界变化、决策反转）都必须在此登记一行，时间用 `YYYY-MM-DD HH:MM:SS UTC`；G-09 的拆分同步以本表为闭环凭证。
 
-| 日期 | 触发 | 变更内容 | 原卡 → 新卡 | 受影响的引用 |
+| 时间 | 触发 | 变更内容 | 原卡 → 新卡 | 受影响的引用 |
 |---|---|---|---|---|
-| `<YYYY-MM-DD>` | `<自审 / review R<n> / 现状核对>` | `<做了什么规范性修改>` | `<TASK-ID> → <TASK-ID>, <TASK-ID>` | `<实施顺序、依赖登记表、REL-*、追溯表、测试矩阵、里程碑、风险表>` |
+| `<YYYY-MM-DD HH:MM:SS UTC>` | `<自审 / review R<n> / 现状核对>` | `<做了什么规范性修改>` | `<TASK-ID> → <TASK-ID>, <TASK-ID>` | `<实施顺序、依赖登记表、REL-*、追溯表、测试矩阵、里程碑、风险表>` |
 
 ## 已决议设计决策
 
@@ -166,7 +198,7 @@
 - **GC-02 单一事实源:** entity 定义、配置解析、API schema、权限策略、错误类型和共享 helper 必须有单一事实源。禁止 CLI handler、HTTP handler、migration 和测试 fixture 各自复制等价逻辑。
 - **GC-03 Mega 目标项目与 mega2 扩展边界:** 直接从 Mega 移植的代码表面必须标注来源和差异；mega2-only 表面必须说明替代方案、用户影响和机器接口。
 - **GC-04 输出与错误契约:** 用户可见错误使用 `MegaError` 稳定变体并同步 `docs/errors.md`。HTTP 状态码、JSON 响应、CLI 退出码和人读输出必须分别验收。注意 `MegaError` 目前**没有**数值错误码注册表，变体→HTTP 状态的映射只存在于 `src/common/errors/api.rs` 的转换实现里；改动该映射必须同时更新 `docs/errors.md` 或在卡内说明为何不需要。
-- **GC-05 文档同步:** 命令、配置、HTTP API 或公开行为变化必须同步对应 `docs/` 下文档、`config/config.toml` 注释与 `README.md`。本仓 `docs/` 为中文单语，无 EN/zh 双份要求；OpenAPI 由 `utoipa` 在运行时聚合、**磁盘上没有落盘的 spec 文件**，因此 API schema 证据只能取自运行中的 `/api/openapi.json`。
+- **GC-05 文档同步:** 命令、配置、HTTP API 或公开行为变化必须同步对应 `docs/` 下文档、`config/config.toml` 注释与 `README.md`。`docs/` 的语言约定以 `AGENTS.md`「Documentation Conventions」为准：用户指南成对维护（英文 `<name>.md` 与中文 `<name>.zh.md`；早期中文优先文档的英文版为 `<name>.en.md`），改动其一必须同卡同步另一份，并把两份路径都列入 `Docs and compatibility impact` 与 `Implementation write set`；`docs/plan/` 与 `docs/refactoring/` 为中文优先。OpenAPI 由 `utoipa` 在运行时聚合、**磁盘上没有落盘的 spec 文件**，因此 API schema 证据只能取自运行中的 `/api/openapi.json`。
 - **GC-06 测试覆盖:** 新增 entity / storage / migration 必须附带 `#[cfg(test)] mod tests`，使用 `test_db_connection` + `apply_migrations` 集成测试。新增 CLI 子命令必须附解析测试，并覆盖 `builtin()` / `builtin_exec()` / `load_mode()` 三处注册。新增集成 test target 直接在 `tests/<name>.rs` 建文件（cargo 自动发现，无需 `[[test]]` 声明），但必须同步本计划「测试矩阵」与 `docs/refactoring/integration.md` 的覆盖矩阵。
 - **GC-07 安全默认值:** 未满足认证、授权（Cedar）、路径归属、schema 版本、对象闭包或 secret redaction 前置时默认 fail-closed。任何 fail-open 必须有显式用户选择、日志和测试。已知现状：Cedar guard 当前使用硬编码 permit-all 且 `EntityStore` 启动时为空，任何依赖「授权已生效」的验收判据都必须先验证该前提，不得假定。
 - **GC-08 原子性与恢复:** 修改 DB 事务、redis 状态、对象存储、配置、vault secret 或发布状态时，必须定义事务边界、幂等键、崩溃窗口和回滚/前滚策略。
@@ -185,7 +217,7 @@
    - 确认 `.env.test` 是否存在（仓库只提供 `.env.test.example`，`.env.test` 本身被忽略）。缺失时按 `AGENTS.md` 的规定停下来确认，**不得**静默降级为不 source 的 `cargo test --all`。
    - 确认需要的测试服务是否已启动：`docker compose -f docker/docker-compose.test.yml up -d --wait`（Postgres `15432`、Redis `16379`、Mailpit `11025/18025`、RustFS `19000/19001`；RustFS 桶初始化需要额外的 `--profile init run --rm rustfs-init`）。Postgres 缺失会让相关用例直接 panic 而不是跳过。
 2. **ER-02 先核对后实现:** 刷新本任务相关源码锚点、文档锚点、测试 target 和外部参照 revision，再决定实现、补测、补文档、关闭或降级。
-3. **ER-03 粒度门禁:** 开工前按粒度规则 `G-*` 逐条复核本任务卡，并逐字段核对该卡的 `Granularity` 摘要行。若核对后发现范围已扩大（新增行为轴、AC/Verification 超限、scope 升到 L、写集与其它在跑任务重叠），先修改计划拆卡再开工，不得在实现中静默扩张任务范围。
+3. **ER-03 粒度门禁:** 开工前按粒度规则 `G-*` 逐条复核本任务卡，并逐字段核对该卡的 `Granularity` 摘要行。若核对后发现范围已扩大（新增行为轴、AC/Verification 超出该 Task type 的上限且没有已登记的 `EX-*` 覆盖、scope 升到 L 且没有已登记的 `L-exception`、写集与其它在跑任务重叠），先修改计划拆卡或登记白名单内的豁免再开工，不得在实现中静默扩张任务范围。
 4. **ER-04 每卡验收门:** 门由 **A 表面 focused 门**（按实际改动的表面）+ **B 类型门**（按 `Task type`）+ **C 发布收口门**（覆盖要求对所有非延后卡生效，执行归属见下）+ **D 远端后置门**（有不可本地复现的 CI 语义时）四组组成，**所有适用行累加**，全部通过才算验收。权威口径分层：`AGENTS.md`「Required Checks Before Submitting Code Changes」的三门（`cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`source .env.test && cargo test --all`）是**任何会提交的改动**的完成契约，模板不得削弱；`AGENTS.md` 另强制 `cargo build` 与 `cargo build --tests` 均 0 错误 0 警告。任务卡指定的 focused 用例是在此之上的**附加**门，用来证明本卡行为，不是三门的替代品。权威口径变更时必须同批同步 `AGENTS.md`、`docs/plan/README.md`，以及**采用本模板当前版本的计划**（存量计划按「模板版本与迁移政策」处理，不因本条被追认为违规）。
 
    **门不计入条目上限：** 本条列出的门是全局强制门，**不计入**任务卡 `Verification` 的 G-03 条目计数；`Verification` 只登记本卡特有的判据（指定用例、新增守卫、手工证据）。
@@ -201,8 +233,8 @@
 
    **C 组覆盖与执行归属（每张非延后卡都必须取得 C 覆盖，但不都自己执行）:**
    - **独立发布卡（`Release boundary = independent`）与发布点卡（`release` / `family release point` / `plan release point` / `repair aggregate release point`）**：自行执行完整 C 组门。
-   - **`family child`、`plan release child` 与 `repair aggregate child`**：逐卡取得 A/B、fmt/clippy、ER-05 `PASS` 和精确本地提交；不 bump、不构建发布产物、不推送 branch/tag、不创建 GitHub Release。**继承**具名唯一发布点的 C 覆盖——前提是发布点的三门运行其被测最终树包含本子卡全部最终变更；同时继承该发布点适用的 D 组。G-12 与 G-13 子卡在唯一发布点的 C/D 取得前不得记 `done/complete`；未取得 C 时最多为 `locally-accepted`。
-   - **`no-release` 卡（`docs` / `audit` / `spike` / `handoff`）**：**继承**任务卡显式声明的承载发布点（或计划收口点）的 C 覆盖与其 D 组；该承载点必须在卡内写明 ID，不得留空。
+   - **`family child`、`plan release child` 与 `repair aggregate child`**：逐卡取得 A/B、fmt/clippy、ER-05 `PASS` 和精确本地提交；不 bump、不构建发布产物、不推送 branch/tag、不创建 GitHub Release。**继承**具名唯一发布点的 C 覆盖——前提是发布点的三门运行其被测最终树包含本子卡全部最终变更；同时继承该发布点适用的 D 组。G-12 与 G-13 子卡在唯一发布点的 C/D 取得前不得记 `done/complete`；未取得 C 时最多为 `locally-accepted`。采用 G-12 megaui 成员推送变体的组例外：成员按该变体逐卡推送 megaui `main`，其本地检查与推送后的检查由该计划自己的门定义给出；版本化的 C 与 D 仍继承唯一发布点。
+   - **`no-release` 卡（`docs` / `audit` / `spike` / `handoff`）**：不 bump、不打 tag、不创建 Release；按是否自行推送分两种，卡内 `C/D coverage from` 必须写明，不得留空。**(a) 不自行推送**（处于 G-08 / G-12 / G-13 不推送窗口内，或随承载点一并推送）：继承具名承载发布点（或计划收口点）的 C 覆盖与其 D 组，承载点的被测最终树必须包含本卡提交；`C/D coverage from` 写该承载点 ID。**(b) 按 G-10 自行把提交推送到 `main`**：本卡就是「会推送的卡」，自行执行 C 的①③④⑤⑥（②⑦⑧不适用），并把这次推送实际触发的远端运行登记为本卡自己的 D 项。没有版本发布点为它提供额外覆盖时（例如只含文档卡的计划，或在计划最后一次版本发布之后才推送的卡），`C/D coverage from` 写 `self`；存在具名的后续版本发布点、且该发布点的被测最终树包含本卡提交时，版本化门（tag、GitHub Release 与 tag 触发的 Docker D）另由该发布点提供，写 `self + <版本承载点 ID>`。(b) 类卡不是 ER-08 的终态仅证据收口 `release` 卡，不得借用该卡型的规则。G-12 megaui 成员推送变体中随组的 `no-release` 卡按该变体执行。
    - 继承 D 组的卡同样按上述路径处理；具名延期必须明确覆盖本卡及承载发布点。
    - **不存在「用零命中守卫替代三门」的通道**——零命中守卫只用于证明这类卡未改代码，不改变其在取得 C 覆盖前仍是 `locally-accepted` 的事实。
 
@@ -225,9 +257,9 @@
    | 仓库配置与 CI（`Cargo.toml` 非版本行、`rustfmt.toml`、`docker/docker-compose.test.yml`、`scripts/**`、`.github/workflows/**`） | 受影响 CI job 的本地等价命令，按下文「仓库配置与 CI 展开规则」现场提取；不可本地复现的部分归 D 组 |
    | 只改文档 / 索引（无代码、无配置） | 无表面 focused 门，只走 B 组的结构与链接门 |
 
-   **Rust 行的修饰规则（不是独立表面）:** env 约束与线程约束是上面几条 Rust 行的**修饰条件**，不构成独立表面：先按测试归属唯一选中 `-p mega2 --lib` 或 `-p mega2 --test <target>` 中的一行，再把该 target 实际需要的 env 变量与线程约束**并入同一条命令**，例如 `source .env.test && cargo test -p mega2 --test integration_vault -- --test-threads=1`（`source .env.test &&` 前缀不可省略）。当前工作区**没有任何 cargo feature**（唯一 package `mega2` 的 `Cargo.toml` 无 `[features]` 段，2026-08-27 核对），因此 `--all-features` 不改变本仓编译内容，不要用它冒充一条独立的 focused 门；它只保留在 clippy 全局门里。
+   **Rust 行的修饰规则（不是独立表面）:** env 约束与线程约束是上面几条 Rust 行的**修饰条件**，不构成独立表面：先按测试归属唯一选中 `-p mega2 --lib` 或 `-p mega2 --test <target>` 中的一行，再把该 target 实际需要的 env 变量与线程约束**并入同一条命令**，例如 `source .env.test && cargo test -p mega2 --test integration_vault -- --test-threads=1`（`source .env.test &&` 前缀不可省略）。`Cargo.toml` 的 `[features]` 段当前声明 `default = []` 与可选特性 `fastcdc`（2026-11-26 核对），因此 `--all-features` 会额外启用 `fastcdc`。focused 门只在本卡改动涉及该特性时才带 `--features fastcdc`，不要用 `--all-features` 冒充一条独立的 focused 门；全局 clippy 门保持 `--all-features`。
 
-   **默认包与默认 target 选择（本仓事实，2026-08-27 核对；直接影响门的覆盖面）:** 自 `plan-20260824` 单体内联后本仓是**单 package** 仓库——根 `Cargo.toml` 只有 `[package] name = "mega2"`，**没有** `[workspace]` 段，也没有任何子 package（`rg '^\[workspace\]' Cargo.toml` 零命中，全仓只有一个 `Cargo.toml`）。因此 `-p mega2` 在本地命令里与省略它**等价**；模板和任务卡仍统一写全，只是为了命令可直接复制、且在未来重新拆包时不失效。真正需要显式限定的是 **target**：这一个 package 同时含 lib target `mega2_core`、两个 bin target（`mega2`、`migrate_local_to_s3`）和 `tests/` 下的 8 个集成 target，不带 `--lib` / `--test <target>` 的 `cargo test` 会把它们全跑一遍，focused 门必须靠 `--lib` 或 `--test <target>` 收窄（这也是上表每行都带 target 限定的原因）。反过来，`cargo build`、`cargo build --tests`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo +nightly fmt --all --check`、`source .env.test && cargo test --all` 在单包形态下**都覆盖全部 target**（含两个 bin），旧模板记录的「全局 clippy 门漏掉 `bin` 包」缺口已随单体内联消失。唯一仍需消歧的是 `cargo run`：两个 bin target 由 `Cargo.toml` 的 `default-run = "mega2"` 兜底，要跑另一个必须显式 `--bin migrate_local_to_s3`。
+   **默认包与默认 target 选择（本仓事实，2026-08-27 核对；直接影响门的覆盖面）:** 自 `plan-20260824` 单体内联后本仓是**单 package** 仓库——根 `Cargo.toml` 只有 `[package] name = "mega2"`，**没有** `[workspace]` 段，也没有任何子 package（`rg '^\[workspace\]' Cargo.toml` 零命中，全仓只有一个 `Cargo.toml`）。因此 `-p mega2` 在本地命令里与省略它**等价**；模板和任务卡仍统一写全，只是为了命令可直接复制、且在未来重新拆包时不失效。真正需要显式限定的是 **target**：这一个 package 同时含 lib target `mega2_core`、两个 bin target（`mega2`、`migrate_local_to_s3`）和 `tests/` 下的集成 target（2026-11-26 核对为 21 个 `tests/*.rs`，以执行时的实际文件为准），不带 `--lib` / `--test <target>` 的 `cargo test` 会把它们全跑一遍，focused 门必须靠 `--lib` 或 `--test <target>` 收窄（这也是上表每行都带 target 限定的原因）。反过来，`cargo build`、`cargo build --tests`、`cargo clippy --all-targets --all-features -- -D warnings`、`cargo +nightly fmt --all --check`、`source .env.test && cargo test --all` 在单包形态下**都覆盖全部 target**（含两个 bin），旧模板记录的「全局 clippy 门漏掉 `bin` 包」缺口已随单体内联消失。唯一仍需消歧的是 `cargo run`：两个 bin target 由 `Cargo.toml` 的 `default-run = "mega2"` 兜底，要跑另一个必须显式 `--bin migrate_local_to_s3`。
 
    **不得**为了凑一条 Rust 命令而制造与本卡无关的用例；也不得因为「C 组已有全量测试」就跳过 A 组某个表面的行。
 
@@ -251,7 +283,7 @@
    |---|---|
    | `implementation` / `migration` / `removal` | 无额外类型门（由 A 组 + C 组构成完整验收；`family child` / `plan release child` / `repair aggregate child` 自跑 A 组 + fmt/clippy，C 覆盖继承自具名唯一发布点） |
    | `docs` / `audit` / `handoff` | 结构与链接门：本卡产物文件存在且章节完整、内部链接与 `file:line` 锚点可解析、新引入的 `docs/*.md` 路径全部真实存在（本仓已有多处悬空文档引用，不得新增）、`libra status --short --branch` 无越界改动。这三类**必须保持 no-code / no-config**：一旦发现需要改动代码或配置，不得「就地升级门」，必须先按 ER-03 把卡重分类为 `implementation` / `migration` / `removal`，同步 `Release boundary`、`Version increment`、`Release write set`，重跑粒度门后再执行 |
-   | `spike` | 产物门：结论文档或 ADR 已落盘、go/no-go 已判定、承接卡已登记；**allowlist diff 门**——`libra status --short --branch` 的全部变更必须落在本卡 `Deliverables` 声明的产物内，且生产表面零改动（至少覆盖 `src/**`、`tests/**`、`config/**`、`scripts/**`、`Cargo.toml`、`Cargo.lock`、`rustfmt.toml`、`docker/docker-compose.test.yml`、`.github/workflows/**`），用「Verification 判定口径」的退出码模板逐条守卫 |
+   | `spike` | 产物门：结论文档或 ADR 已落盘、go/no-go 已判定、承接卡已登记；**allowlist diff 门**——spike 在隔离的候选上执行，或者逐路径比较开工前后的文件类型、可执行位与实际内容（含开工时已是修改状态或未跟踪的文件——只比较状态行无法发现对它们的再次修改，只比较内容又会漏掉文件模式的变化，例如生产脚本被去掉可执行位）；归属于本卡的全部变更必须落在本卡 `Deliverables` 声明的产物与共享记账文件之内，开工前已存在的他人改动不计入；且生产表面零改动（至少覆盖 `src/**`、`tests/**`、`config/**`、`scripts/**`、`Cargo.toml`、`Cargo.lock`、`rustfmt.toml`、`docker/docker-compose.test.yml`、`.github/workflows/**`），用「Verification 判定口径」的退出码模板逐条守卫 |
    | `release` | 实际版本发布点：聚合守卫（本组引入的全部新守卫用例）+ release note / 兼容证据；终态仅证据收口卡：核对既有版本的 D 证据、计划状态、文档链接与兼容记录，不生成新版本的 release note |
 
    **C 发布收口门（由会推送的卡执行，顺序强制）:** ① 版本面 parity 预检（ER-08）→ ② 仅在 `Version increment` 非 `N/A` 时按其值 bump 版本面（当前为**一处**：`Cargo.toml` 的 `version`，处数以 ER-08 的开工日核对为准）+ 让工具链刷新 `Cargo.lock` 的对应条目（不手改）→ ③ 在**最终待提交树**上（实际 bump 时须在 bump 后）跑 `AGENTS.md` 三门（fmt、clippy、`source .env.test && cargo test --all`）→ ④ `cargo build` 与 `cargo build --tests` 均 0 错误 0 警告；需要可执行产物时另跑 `cargo build --release -p mega2` → ⑤ `libra add <相关路径>` + `libra commit -s -m` → ⑥ 推送并确认 branch ref：`libra push origin main` 成功且远端 ref 已更新 → ⑦ 对每次实际版本 bump，在该提交上创建同名标注 tag：`libra tag -m "v<version>: <summary>" v<version>`，并以 `libra push origin refs/tags/v<version>` 推送 → ⑧ 分析该版本最终 diff，人工撰写标准 release note 后执行 `gh release create v<version> -R gitmono-dev/mega2 --title "v<version>" --notes-file <release-notes-file>`。release note 必须包含 Highlights、用户可见变更、兼容性 / 配置 / 迁移说明（无则写 `N/A`）、验证结果和已知限制；禁止使用 `--generate-notes` 或其它自动生成内容。`Version increment=N/A` 的卡不创建 tag 或 release。
@@ -282,11 +314,13 @@
    「完成判据」的计划级门是最后一次总检查，不替代每张会推送的卡各自跑过的发布收口门。
 5. **ER-05 代码 review 闭环:** 实现和本地验收完成后进行代码 review；review 问题修复后重跑相关验收，直到 review 明确给出 `PASS`。P0/P1 必须关闭，不得以「residual risk 已接受」替代 `PASS`（仅 P2 可由具名责任人书面接受）。
 6. **ER-06 文档与兼容同步:** 涉及公开行为的任务必须同步用户文档、开发文档、`config/config.toml` 示例、错误契约、运行时 OpenAPI 证据和测试矩阵。
+   - **每卡必判定：** 每张卡的 `Docs and compatibility impact` 必须逐文件列出受影响的文档与配置示例，并把这些文件列入 `Implementation write set`；没有影响时写 `N/A` 并给出基于当前源码或用户表面的理由。不得因任务是内部实现或测试卡而省略判定，也不得用后续「补文档」卡拆开同一行为轴（G-02）。
+   - **计数口径：** 由本卡公开行为变更触发的必需文档与兼容同步是全局强制门，与 ER-04 的强制门一样不计入 G-03 的 `Acceptance criteria` / `Verification` 条目上限。该口径不豁免逐文件登记、逐文件验收与同卡交付；独立文档任务和本卡特有的文档语义判据仍按独立谓词计数。
 7. **ER-07 提交工作流与提交签名:** 本仓库使用 **Libra** 工作流：`libra status`、`libra add <相关路径>`、`libra commit -s -m "<scope>: <summary>"`、`libra push origin main`。**禁止 `git`**（无 `.git`）。**禁止 `--force`**；本地与 `origin/main` 分叉时停止并报告，按 ER-09 rebase/integrate 后再推。权威源：`AGENTS.md`「Task card release」与本模板 ER-04 / ER-07 / ER-08。（**2026-09-20 订正：** 2026-08-27 本条曾改写为 Git 工作流并声称 `.libra` 已删除——该记录与当前 checkout 不符。存量计划里的 `git *` 命令是当时的事实记录，不回改。）
-   - 签名策略：Libra 默认 `vault.signing=true`，用仓库 vault 钥做 PGP 签名（`.libra/vault.db`），**不走**外部 `gpg` / `user.signingkey`。**不暴露** `-S` / `--gpg-sign`（传入即用法错误）。覆盖优先级：命令行 `--no-gpg-sign`（最高）> `commit.gpgSign=true|false` > `vault.signing`。`-s` / `--signoff` 是 `Signed-off-by` trailer，与 vault PGP 签名是两件事。
-   - 预检读 `libra config --get vault.signing`；值为 `true` 才可当作「已启用 vault 签名」。`commit.gpgSign` 未配置时走 vault 默认，不得去读 `git config`。
-   - 每次提交后强制校验：`libra cat-file -p HEAD` 含本仓惯例的 `Signed-off-by` trailer（用 `libra commit -s`）。若同时存在 `gpgsig` 头，一并记录。`gpgsig` 在 vault 未解封时可能缺失——必须记录 sanitized 原因，不得改用 `git`，也不得把「无 `gpgsig`」静默当成未签名成功。确需以 sign-off-only 作为仓库策略时，仍按「字段全局默认与例外」登记 `豁免项 = ER-07 签名要求` 的 `EX-*`。
-   - **本仓已知现状（2026-09-20 核对）:** `vault.signing=true`；`commit.gpgSign` 未配置；近期提交带 `Signed-off-by`（`libra commit -s`）。`EX-*` 豁免路径当前无需启用。
+   - 签名策略：`-s` / `--signoff` 只添加 `Signed-off-by` trailer，与 PGP 签名是两件事。Libra 用仓库 vault 钥做 PGP 签名（`.libra/vault.db`），**不走**外部 `gpg` / `user.signingkey`。当前 `libra commit` 支持 `-S` / `--gpg-sign[=<KEYID>]`（强制用 vault 钥签名，KEYID 被忽略）与 `--no-gpg-sign`，两者同时出现时最后一个生效；显式使用 `-S` 覆盖配置时，在提交记录中登记这一事实。未显式指定时，`commit.gpgSign`（`true` 强制、`false` 关闭）优先于 `vault.signing` 默认（为 `true` 且 vault 可解封时签名）。严禁以 `--no-gpg-sign` 绕过本卡要求。（**2026-11-26 订正：** 此前本条称 `-S` / `--gpg-sign` 不暴露，与当前 `libra commit --help` 不符。）
+   - 预检**先读** `libra config get commit.gpgSign`；该键未设置时再读 `libra config get vault.signing`。`commit.gpgSign=false` 且未显式 `-S` 时不得当作「已启用签名」。不得去读 `git config`。
+   - 每次提交后先固定提交 SHA（`COMMIT_SHA="$(libra rev-parse HEAD)"`），再对**同一提交**做两项校验：`libra log -1 --pretty=raw "$COMMIT_SHA" | rg -q '^gpgsig '` 核对签名头，`libra log -1 --only-trailers --trailer Signed-off-by "$COMMIT_SHA" | rg -q '^    Signed-off-by: '` 核对 DCO trailer。缺少 `Signed-off-by` 时一律不得推送；缺少 `gpgsig` 时，只有「字段全局默认与例外」中存在有效的 `豁免项 = ER-07 签名要求`（sign-off-only）`EX-*` 才可推送，否则不得推送，并记录 sanitized 原因（例如 vault 未解封）。不得改用 `git`，也不得把「无 `gpgsig`」静默当成签名成功。签名头只是结构证据，不等于密码学验签。
+   - **本仓已知现状（2026-11-26 核对）:** `commit.gpgSign` 未配置；`vault.signing=true`；`main` HEAD 同时带 `gpgsig` 头与 `Signed-off-by`。`EX-*` 豁免路径当前无需启用。
    - **与 `README.md` / `AGENTS.md` 的优先级（必须按此执行）:** `README.md` Contributing 只列三门 cargo 命令并指向 `AGENTS.md`，不写提交命令。`AGENTS.md`「Task card release」已写 Libra 流程（`libra add` / `libra commit -s -m` / `libra push origin main`，禁止 `git` 与 `--force`）。计划执行时**以 ER-07 + GC-12 + `AGENTS.md` 为准**：`libra add <相关路径>` → `libra commit -s -m` → `libra push origin main`。
    - 提交信息沿用本仓已观察到的两种既有风格：发布类改动用 `v<version>: <summary>`；文档/测试/CI 类改动用 `<type>(<scope>): <summary>`。
 8. **ER-08 版本与发布:** 版本权威源是根 `Cargo.toml` 的 `version`。**版本面自 plan-20260824 单体内联后只有一处**（2026-08-27 核对）：唯一 package 是 `mega2`（`Cargo.toml` `[package] name`，lib target 名 `mega2_core`，另有两个 `[[bin]]` target `mega2` / `migrate_local_to_s3`）；`bin/Cargo.toml` **已不存在**，`crates/orbit*` workspace 成员与 sibling `../orbit` 也已随内联移除。因此发布前的「版本面 parity 预检」在当前拓扑下退化为空操作，但**开工时仍须重新核对版本面文件数量**（`rg -n '^version' Cargo.toml` 与 `rg -l '^\[package\]' --glob '**/Cargo.toml'`）——若未来重新拆包，parity 预检与「不一致时先建立修复卡对齐、禁止直接 bump」的规则立即恢复适用。仅在实际版本递增时按任务卡的 `Version increment` 修改该处 version，让工具链刷新 `Cargo.lock` 的对应条目，其余步骤与顺序按 ER-04 的「发布收口门」执行（bump 后必须重跑三门）。
@@ -332,7 +366,7 @@
 
 | ID | 成员 | 唯一发布点 | 窗口规则 | 失败回滚顺序 | 理由 |
 |---|---|---|---|---|---|
-| REL-01 | `<G-08 成员 / G-12 整份计划范围 / G-13 的 2–3 个 implementation 子卡及另列的 no-release 承载卡>` | `<唯一 release TASK-ID>` | `<子卡只本地提交，不 bump、不推送 branch/tag、不创建 Release；窗口期禁止插入其它发布切片>` | `<push 前按依赖逆序撤回；push 后依 ER-10 前滚>` | `<G-08 不可分割理由 / G-12 用户原话与日期 / G-13 各缺陷真实阻断与来源树、准入及失效退出>` |
+| REL-01 | `<G-08 成员 / G-12 整份计划范围 / G-13 的 2–3 个 implementation 子卡及另列的 no-release 承载卡>` | `<唯一 release TASK-ID>` | `<子卡只本地提交，不 bump、不推送 branch/tag、不创建 Release；窗口期禁止插入其它发布切片。采用 G-12 megaui 成员推送变体时改写为：成员逐卡推送 megaui main，不 bump、不推送 tag、不创建 Release>` | `<push 前按依赖逆序撤回；push 后依 ER-10 前滚>` | `<G-08 不可分割理由 / G-12 用户原话与日期 / G-13 各缺陷真实阻断与来源树、准入及失效退出>` |
 
 **并发声明:** `<实现阶段可并发的卡组（实现写集互不相交）/ 全串行>`（G-10）
 
@@ -380,7 +414,7 @@
   - `compensating`：对外部服务已有副作用（远端写入、邮件发送、外部对象删除），撤销靠补偿动作；必须写出补偿命令与幂等键。
   - `immutable-release`：已推送的提交不可撤回，只能前滚新版本；必须写出降级指引与兼容窗口。
 - **G-02 完整可交付（下限）:** 一张卡必须是一个自洽的可验收增量。同一行为轴的实现、测试、文档与索引同步是**同一张卡**的验收内容，禁止拆成「实现卡 / 补测试卡 / 补文档卡」。只有当被拆出的部分本身就是独立可恢复的行为轴（G-01 意义上：有单一已声明的恢复动作——独立迁移、独立 deprecation 收口、独立性能门、独立 API 切面、跨计划移交）时才允许单独成卡。
-- **G-03 条目上限与计数口径:** 上限按 `Task type` 取值，计数按**独立判据**而非行数。ER-04 的强制门（fmt / clippy / 全量测试 / 表面门）**不计入**本条计数，`Verification` 只登记本卡特有的判据：
+- **G-03 条目上限与计数口径:** 上限按 `Task type` 取值，计数按**独立判据**而非行数。ER-04 的强制门（fmt / clippy / 全量测试 / 表面门）和 ER-06 由本卡公开行为变更触发的同卡必需文档同步门**不计入**本条计数；每个受影响文件仍须在 `Docs and compatibility impact` 与 `Implementation write set` 逐文件列明并逐文件验收，独立文档任务与本卡特有的文档语义判据仍计数。`Verification` 只登记本卡特有的判据：
 
   | Task type | AC 上限 | Verification 上限 |
   |---|---|---|
@@ -392,24 +426,25 @@
   计数细则：
   - AC 按「独立 pass/fail 谓词」计。一条 checklist 内用「且 / 并且 / 以及 / 同时」连接的多个可分别失败的断言按多条计；嵌套子列表逐项计；表格行逐行计。
   - Verification 按「独立验证门」计。判据是「是否构成一次独立的通过/失败判定」：环境准备前缀（`source .env.test`、`MEGA_*=…` 赋值、`docker compose … up -d --wait`、`export`）与其后的命令合计为**一门**；一条命令中的多个 `--test` target 分别计；`&&` 串联两个都会独立判定的验收命令按两门计；手工证据按项计。
-  - 超限视为多轴信号，必须拆卡，**不得**通过合并长句、塞进表格或改写成「等等」来规避。
+  - 未被已登记 `EX-*` 覆盖的超限视为多轴信号，必须拆卡，**不得**通过合并长句、塞进表格或改写成「等等」来规避；已按白名单登记豁免的卡如实写出分子与 `@EX-ID`。
   - 文档 / 审计 / 索引-only 卡的条目是清单项、不构成独立行为轴，故适用 20 条上限；这类卡仍受 G-01 约束，且必须在任务卡 `Deliverables` 字段登记产物范围（具体文件清单）——这是常规登记，不是例外，无需进 waiver 表。需要突破本表上限时，只能在 waiver 白名单登记 `EX-*`（具名审批），不得私自改写分母。
-- **G-04 规模上限（可计数）:** `Estimated scope` 的开工态只允许 `S` 或 `M`。`L`/`XL` 只能作为「必须再拆」的中间标注，计划成稿后不得存在 L/XL 卡。计数**只统计行为实现落点与生产文件**，不统计「随附同步集」：
+- **G-04 规模上限（可计数）:** `Estimated scope` 的开工态只允许 `S`、`M`，或已登记的 `L-exception:EX-<n>`。未登记的 `L` 与任何 `XL` 只能作为「必须再拆」的中间标注，计划成稿后不得存在。计数**只统计行为实现落点与生产文件**，不统计「随附同步集」：
   - **计入**：承载本卡行为变更的生产代码落点与文件（`src/**`、`config/**`、`scripts/**` 等）。
   - **不计入（随附同步集）**：本卡自己的测试文件、按 GC-05/ER-06 强制同步的文档集（`docs/**`、`README.md`、`config/config.toml` 注释）、以及 ER-08 的版本面（当前一处）。这些是每张卡的固定成本，不构成粒度信号；但仍要在写集字段中如实列出（文档/测试进 `Implementation write set`，版本面进 `Release write set`）。
   - **仓库根文件**（`Cargo.toml`、`rustfmt.toml`、`docker/docker-compose.test.yml` 等）按「单个文件」计，不各占一个落点；若某张卡的行为变更**就发生在**根文件本身（例如改 `docker/docker-compose.test.yml` 的服务拓扑），则该文件计为一个落点。
   - `S`：≤ 2 个行为落点、≤ 3 个生产文件，无 schema / 协议 / 公开接口变更。
   - `M`：≤ 4 个行为落点、≤ 12 个生产文件，最多一处公开行为或接口变化，仍是单一行为轴。
-  - 超出 `M` 的计数即为 L：默认必须拆分。确实不可拆的机械变更（全仓重命名、批量删除、格式化）可在「字段全局默认与例外」的 waiver 白名单中登记 `EX-*`（需具名审批人与 review 轮次），写明为何不可拆、如何 review、如何恢复；此时该卡 `Estimated scope` 写 `L-exception:EX-<n>`，这是全文唯一允许出现 `L` 字样的形式，`XL` 永不允许。
+  - 超出 `M` 的计数即为 L：默认必须拆分。确实不可拆的机械变更（全仓重命名、批量删除、格式化、编译或类型系统强制的枚举或接口同型接线、跨文件同型 API 机械替换）可在「字段全局默认与例外」的 waiver 白名单中登记 `EX-*`（需具名审批人与 review 轮次），写明为何不可拆、如何 review、如何恢复；此时该卡 `Estimated scope` 写 `L-exception:EX-<n>`，这是全文唯一允许出现 `L` 字样的形式，`XL` 永不允许。
   - 把 `src/`、`tests/`、`docs/` 或仓库根算作「一个落点」是规避行为，按「粒度反模式速查」的「落点注水」处理。
 - **G-05 Agent 可独立执行:** 一张卡必须能在不阅读其它卡正文的前提下被执行：`Current evidence` 给出可核对的 `file:line` 锚点，`Acceptance criteria` 自洽可判定，`Verification` 是可直接复制执行的确切命令，`Dependencies` 只引用「依赖登记表」中的 `DEP-*` / 任务 ID。禁止「见上文」「同上一卡」式跨卡隐式约定；确属跨卡共享的约定要提升为全局工程约束或 ADR。
 - **G-06 依赖闭合且无环:** 依赖必须有向无环。本计划内依赖直接引用任务 ID；跨计划与外部前置必须先在「依赖登记表」登记为 `DEP-*` 再引用，不得在卡内自由描述。互相等待、循环依赖、以及「等某个 Phase 整体完成」都是拆分错误——把依赖收敛到具体前置卡。「实施顺序」的依赖边与各卡 `Dependencies` 必须一致；不一致时以「实施顺序」为准并当场修正卡片。
 - **G-07 发布切片对齐（按任务类型）:** 默认「一张卡 = 一个发布切片」（独立 review + ER-04 门 + 版本 + 提交 + 推送）。适用范围按 `Task type`（G-11）区分：`implementation` / `migration` / `removal` 默认走完整发布切片；`docs` / `audit` / `spike` / `handoff` 卡不 bump 版本，`Release boundary` 写 `no-release` 并说明其产物随哪次提交进入仓库；承担版本发布的 `release` 卡本身就是发布点。ER-08 允许的终态仅证据收口 `release` 卡只提交已有发布的 D 证据与文档，不承担版本发布点职责。多卡共用发布点只可按 G-08（不可分割家族）、G-12（具名用户指令的整份计划单次发布）或 G-13（受限修复聚合）事先登记 `REL-*`：成员、唯一发布点、窗口期禁止插入的内容、失败时的逆序回滚顺序。必须先在计划登记并通过 review 才可开工；若需修改规范性条款则先修订模板并 bump 模板版本，**不得**在开工时凭笔记临时合并。
 - **G-08 家族卡（不可分割变更路径）:** 当一次公开 surface 删除、或 schema 与 reader 必须同时上线这类变更确实无法切成可独立发布的切片时，用「家族卡」表达：拆成多张各自 review、各自通过全部适用 ER-04 门、各自本地提交的子卡，共用一个唯一发布点卡；**该发布点卡的 `Task type` 必须是 `release`**（不引入新行为，只做版本、构建、聚合守卫与发布证据），以保证它在 ER-04 的 B 组中唯一命中 `release` 行。家族内子卡仍受除 G-07 外的全部 `G-*` 约束；子卡 `Release boundary` 写 `family child`，发布点卡写 `family release point`，家族边界与「不推送窗口」写进 `REL-*` 登记。
-- **G-09 拆分协议:** 拆分已被引用的卡时，原编号保留给主轴，新子卡在所属 Phase 末尾追加新编号，不重排既有编号。原卡必须写明「拆出 `<ID>`、`<ID>`」，新卡写明「自 `<ID>` 拆出」，并同步实施顺序、依赖登记表、「发布分组与并发窗口」、追溯表、测试矩阵、里程碑、风险表，以及「修订历史」中的一行（日期、原因、原卡、新卡、受影响引用）。
+- **G-09 拆分协议:** 拆分已被引用的卡时，原编号保留给主轴，新子卡在所属 Phase 末尾追加新编号，不重排既有编号。原卡必须写明「拆出 `<ID>`、`<ID>`」，新卡写明「自 `<ID>` 拆出」，并同步实施顺序、依赖登记表、「发布分组与并发窗口」、追溯表、测试矩阵、里程碑、风险表，以及「修订历史」中的一行（时间、原因、原卡、新卡、受影响引用；时间格式为 `YYYY-MM-DD HH:MM:SS UTC`）。
 - **G-10 写集与并发:** 写集分三类，每张卡必须声明前两类（第三类由 ER-12 统一定义，卡内不重复）：
   - **`Implementation write set`（I）**：承载本卡行为的代码、测试、文档文件。
-  - **`Release write set`（R）**：实际版本发布时为 ER-08 的版本面（当前**一处**：`Cargo.toml` 的 `version`，2026-08-27 核对）+ `Cargo.lock`。`family child`、G-12 的 `plan release child`、G-13 的 `repair aggregate child` 与 `no-release` 卡写 `N/A`（它们不 bump、不推送）；符合 ER-08 的终态仅证据收口 `release` 卡也写 `N/A`（它仍自行执行 C 的适用步骤并推送证据/文档，不修改版本面）。
+  - **`Release write set`（R）**：实际版本发布时为 ER-08 的版本面（当前**一处**：`Cargo.toml` 的 `version`，2026-08-27 核对）+ `Cargo.lock`。`family child`、G-12 的 `plan release child`、G-13 的 `repair aggregate child` 与 `no-release` 卡写 `N/A`（它们不 bump，也不触发发布面推送——没有版本 tag、GitHub Release 或 Docker 版本发布；独立的 `no-release` 卡仍可把自己的提交推送到 `main`，其验收归属见 ER-04「C 组覆盖与执行归属」的 (b)；处于 G-08 / G-12 / G-13 不推送窗口内的卡则受该窗口约束）；符合 ER-08 的终态仅证据收口 `release` 卡也写 `N/A`（它仍自行执行 C 的适用步骤并推送证据/文档，不修改版本面）。
+  - **共享记账文件**：推进任务卡时必须更新的计划文件、`plan-status.md`，以及索引行变化时的 `README.md`。计划必须二选一并写明：① 由各卡在自己的提交中更新，此时它们列入每张卡的 `Implementation write set`，这些卡因写集相交而**必须串行**（补顺序边）；② 把这些路径独占地交给一位具名的集成负责人，各卡的写集不再包含它们，由负责人在每张卡推进时以单独的提交登记该卡的状态与证据。计划文件位于 megaui 时只能选 ①：megaui `AGENTS.md`「计划维护」要求各卡在本卡的精确提交中更新计划的状态字段（发布之后才能确定的状态，按 G-12 megaui 成员推送变体的记录链登记）。
   - **协调写集（C）**：计划级的发布顺序与窗口记录（「发布分组与并发窗口」的发布者、发布顺序、`REL-*` 登记）。由 ER-12 的单一发布者串行维护，**不计入**任何卡的 I 或 R，也不参与并发判定。
 
   冲突规则：
@@ -427,6 +462,8 @@
   - `handoff`：跨计划移交，默认 `no-release`。**移入**（本计划承接他人）在「依赖登记表」登记 `direction: incoming`；**移出**（本计划把范围交给别的计划或 `plan-long.md` 的 PT 项）登记 `direction: outgoing`，并写明接收方、移交日期、本计划不再重做的部分，以及接收方未接手时的回落处理。
 
 - **G-12 具名用户指令的计划级单次 patch 发布:** 仅当用户明确指定**本计划**在全部卡之后只递增并发布一个 patch 版本，才可启用；默认 G-07 与 G-08 对其它计划不变。继续成员工作或任何发布动作前，先在「发布分组与并发窗口」登记一个 `REL-*`，写明用户原话与日期、全部代码成员和 no-release 承载卡、唯一末尾 `Task type=release` 发布点、完整不推送窗口、回滚/前滚顺序及最终树 C/D 证据归属，并通过计划 review；依赖 DAG 须将发布点置于全部预发布成员之后，新增或拆分卡须先更新本组与 G-09 的全局引用；唯一 Docker D 之后的终态仅证据收口卡在本组之外，按 ER-04/ER-08 只作无版本的证据提交与 branch 推送；若指令发生在部分本地工作之后，修订历史还须记录切换点，逐项重核已有编辑的 A/B、review、精确本地提交和未发布状态，不追认未执行的门。全部 `implementation` / `migration` / `removal` 成员的 `Release boundary=plan release child of REL-<n>`、`Version increment=N/A`、`Release write set=N/A`、`C/D coverage from=<唯一发布点 ID>`；预发布的 docs/audit/spike/handoff 仍为 `no-release`，具名继承末尾版本发布点，其受审产物也须精确本地提交并进入最终被测树；只在 Docker D 后才产生的纯证据 docs/audit 卡可留在组外，具名继承后置终态仅证据收口卡的 C/D，不得追认为预发布被测树或引入新产品行为。成员逐卡完成独立 A/B、ER-05 `PASS` 和精确**本地**提交；依赖后继可使用已 `locally-accepted` 且受审的本地产物，不能把未发布伪称为远端可用。直到唯一末尾点前，**不得**修改版本面、推送本计划代码分支、创建或推送版本 tag、创建 GitHub Release、触发 Docker 版本发布，也不得插入其它发布切片；真实私有验收仓库的临时测试推送依本卡清理契约处理，不等同版本发布。末尾发布点在**所有成员** A/B、review 与本地提交齐备、兼容审计确认 patch 足够后，独占执行一次 patch bump、ER-04 完整 C（bump 后最终树三门与构建、精确提交及 branch/tag 推送、人工 GitHub Release）和适用 D；其三门的被测树必须包含全部成员最终变更。**唯一末尾版本 tag 的 Docker D 必须实际成功，不适用 EX-* 的 D 延期；**此前成员最多 `locally-accepted` 或 `remote-pending`，**不得** `done/complete`。D 成功后逐卡核验继承覆盖并收口。若任一卡实际需要 minor/major、依赖必须提前远端发布，或最终树 C/D 失败，则阻断本组，先按 ER-03/ER-10 修计划或前滚，绝不凭本条跳过测试、review、兼容或远端门。
+
+  - **megaui 成员推送变体（具名，v2.6）：** 计划文件位于 megaui、成员卡只修改 megaui 的计划可以采用本变体，前提是用户对该计划的指示同时写明成员逐卡推送；采用本变体的 `REL-*` 逐字登记这条指示。megaui 没有版本面文件，其 `main` 推送不产生版本 tag、GitHub Release 或版本镜像，所以本变体只把本条的「不推送窗口」换成「megaui 推送窗口」，本条其余规定不变。成员（含随组的 `no-release` 卡）在取得 A/B 与 ER-05 `PASS` 之后，按 megaui `AGENTS.md`「提交流程」逐卡提交并推送 megaui `main`；不改版本面、不打 tag、不创建 Release、不触发版本镜像发布。成员的本地检查、推送前后的检查与 CI 结果的判定，由该计划自己的门定义给出，本模板不作规定。`C/D coverage from`：代码成员写 `<唯一发布点 ID>`，随组的 `no-release` 卡写 `self + <唯一发布点 ID>`。**记录链：** 一次推送的结果（远端 tip 的确认与 CI 运行）在推送之后才有，写不进它自己的提交——成员的推送结果由下一个成员的提交补记，最后一个成员的由唯一发布点在 megaui 的提交补记，发布点的发布结果，以及成员与发布点在发布之后才能确定的状态，由组外的终态仅证据收口卡补记，采用本变体的计划因此必须设这张收口卡；收口卡自己那次推送的结果按「使用规则」的终止链末端提交例外登记。唯一发布点按现有的发布规则执行，本变体不另行规定：mega2 `AGENTS.md`「双仓同版本发布」与本模板 ER-04 的 C 步骤；mega2 只在这里修改版本面。本条关于「三门的被测树包含全部成员最终变更」的要求，对 megaui 成员改为由该计划在 megaui 一侧自行定义并执行最终验收。
 
 - **G-13 未发布质量门缺陷的受限修复聚合:** 仅用于同一未发布修复 frontier 中 **2–3 个**已实际阻断严格仓库质量门的独立**代码缺陷**，每项仍为单一行为轴的 `implementation` 卡。逐项保存真实脱敏失败日志及可追溯的 source cohort/commit；后一个缺陷可在已包含前项修复的未发布树上暴露，不得伪称所有缺陷在同一字节树上都失败。本条不把独立缺陷改称 G-08 家族，不替代 G-12 的具名用户指令，也不允许新功能、schema 或公开 surface/兼容变更加入；这些仍走 G-07/G-08 或适用的 G-12。
   - **准入与登记：** 允许以 `pending` 登记待诊断缺陷，但该状态不代表根因、修复或发布资格。继续成员实施前，在 `REL-*` 逐项登记 2–3 个代码成员、共同未发布基线、各失败来源树与未发布证据、唯一 `Task type=release` 发布点、单一发布者、完整不推送窗口、push 前按依赖逆序恢复/push 后前滚、最终树 C/D 归属及失效退出；DAG 令发布点后于所有预发布承载卡。真实且相互隔离的 Claude、Codex 计划 review 均须明确 `PASS` 本组的 G-13 适用性；已有本地改动须记录切换点并逐项重核，未执行的门不得追认。
@@ -451,7 +488,7 @@
 
 | 反模式 | 症状 | 处理 |
 |---|---|---|
-| 巨型卡 | `Estimated scope` = L；AC > 8；Description 含多个并列目标 | 按「推荐拆分维度」拆分（G-01/G-03/G-04） |
+| 巨型卡 | `Estimated scope` = L 且无 `L-exception`；AC 超过该 Task type 的上限且无 `@EX-ID`；Description 含多个并列目标 | 按「推荐拆分维度」拆分（G-01/G-03/G-04） |
 | 碎片卡 | 「补测试」「补文档」「改个字段名」单独成卡 | 合并回所属行为轴（G-02） |
 | 多轴伪装 | 把多条 AC 合成一条长句、塞进表格或写「等等」以压到 8 条以内 | 按独立谓词还原计数后重新判定（G-03） |
 | 落点注水 | 把 `src/` 或仓库根算作「一个落点」以保住 S/M | 按目录级落点重新计数（G-04） |
@@ -464,7 +501,7 @@
 
 #### 字段全局默认与例外
 
-计划在本节声明字段的全局默认值后，任务卡中**取默认值的字段可以整行省略**，或写 `Inherited`；只有偏离默认的字段才在卡内展开并在下表登记。`Task type`、`Lifecycle / Acceptance`、`Rollback mode`、`Implementation write set`、`Version increment`、`C/D coverage from`、`Granularity` 摘要行是每卡必填，不可省略；`Release write set` 可写 `Inherited` 或 `N/A`；`Deliverables` 对 `docs` / `audit` / `spike` / `handoff` 卡必填。
+计划在本节声明字段的全局默认值后，任务卡中**取默认值的字段可以整行省略**，或写 `Inherited`；只有偏离默认的字段才在卡内展开并在下表登记。`Task type`、`Lifecycle / Acceptance`、`Docs and compatibility impact`、`Rollback mode`、`Implementation write set`、`Version increment`、`C/D coverage from`、`Granularity` 摘要行是每卡必填，不可省略；`Release write set` 可写 `Inherited` 或 `N/A`；`Deliverables` 对 `docs` / `audit` / `spike` / `handoff` 卡必填。
 
 - **Release boundary 默认:** `<每张卡独立发布切片 / 其它>`
 - **Task type 默认:** `<implementation / 其它>`
@@ -472,21 +509,21 @@
 - **Migration and rollback 默认:** `<N/A：无 schema 迁移 / 其它>`
 - **Security and privacy 默认:** `<继承 GC-07、GC-11 / 其它>`
 - **Performance budget 默认:** `<继承 GC-10 / 其它>`
-- **Docs and compatibility impact 默认:** `<按 GC-05 同步相关 docs/ 文档与 config 示例 / 其它>`
 
 **默认覆盖**（不是例外，只是取了非默认值，无需审批）：
 
 | 任务 | 偏离的字段 | 取值与理由 |
 |---|---|---|
 | `<ID>` | `<Rollback mode>` | `<forward-only：既有迁移 down 为空实现，只能前滚 + 校验>` |
-| `<ID>` | `<Docs and compatibility impact>` | `<仅开发文档，无用户可见命令或配置变化>` |
+| `<ID>` | `<Performance budget>` | `<本卡给出具体的数据规模与断言，不继承 GC-10 的默认表述>` |
 
-**规则 waiver（`EX-*`，需具名审批）**：可豁免的规则是**白名单**，只有下表四项；`G-01`、`G-02`、`G-05`、`G-06`、`G-07`、`G-08`、`G-09`、`G-10`、`G-11`、`G-12`、`G-13` **永不可豁免**（它们是可 review、可恢复、可并发的前提；G-12 与 G-13 是受限发布边界规则，不是 waiver）。
+**规则 waiver（`EX-*`，需具名审批）**：可豁免的规则是**白名单**，只有下表五项；`G-01`、`G-02`、`G-05`、`G-06`、`G-07`、`G-08`、`G-09`、`G-10`、`G-11`、`G-12`、`G-13` **永不可豁免**（它们是可 review、可恢复、可并发的前提；G-12 与 G-13 是受限发布边界规则，不是 waiver）。
 
 | 可豁免项 | 允许的理由范围 |
 |---|---|
 | G-03 条目上限 | 清单型产物（文档 / 审计 / 索引）确实需要超过本类上限，且已写明产物文件清单 |
-| G-04 规模上限（`L-exception`） | 不可拆的机械变更：全仓重命名、批量删除、格式化 |
+| G-03 条目上限（**门族型验收**） | `implementation` 或 `migration` 卡的验收本质是**同一恢复轴上的机械门族 / fixture 清单**（schema、绑定、投影、逐字段校验等），逐门计数必然超过本类上限，而按门拆卡会违反 G-01 / G-02 并落入「碎片卡」反模式。准入条件（缺一不可）：① 每个门都是**可复制执行的具名命令**，失败即整卡不达标；② 门族清单在卡内「判据规范（非计数正文）」块逐条枚举；③ 分子如实写作 `n/上限@EX-ID`，不得以合并长句掩盖；④ 门族增减时同批更新 waiver 行与粒度审计表 |
+| G-04 规模上限（`L-exception`） | 不可拆的机械变更：全仓重命名、批量删除、格式化、编译或类型系统强制的枚举或接口同型接线、跨文件同型 API 机械替换 |
 | ER-07 签名要求 | 仓库策略层面的具名豁免（sign-off-only） |
 | ER-04 D 组完成证据 | 远端 CI 配额耗尽或外部运行能力不可用；须由用户或维护者具名批准，发布者不得自批；逐卡标明适用的 workflow/job/ref，登记 `DEFER-*` 债务与重启条件。只延期 D，不豁免 A/B/C、本地三门、ER-05 review（适用独立复核的卡另审）、提交、tag 或人工 GitHub Release；远端后续失败按 ER-10 前滚处理。**不适用于 G-12/G-13 唯一版本 tag 的 Docker D**，该门须实际成功才可完成本组 |
 
@@ -501,7 +538,7 @@
 
 | 任务 | type | axis | recovery | complete | self-contained | AC | VER | landing / prod-files | scope | deps | writeset | release | split-from | exception |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
-| `<ID>` | `<Task type>` | `<行为轴>` | `<恢复动作>` | `<yes>` | `<yes>` | `<n/上限[@EX-ID]>` | `<n/上限[@EX-ID]>` | `<n>/<n>` | `<S/M/L-exception:EX-n>` | `<TASK-ID/DEP-ID/none>` | `<no-overlap/序列化于 ID>` | `<independent/REL-n family child/REL-n family point/REL-n plan child/REL-n plan point/REL-n repair child/REL-n repair point/no-release>` | `<ID/N/A>` | `<EX-ID/N/A>` |
+| `<ID>` | `<Task type>` | `<行为轴>` | `<恢复动作>` | `<yes>` | `<yes>` | `<n/上限[@EX-ID]>` | `<n/上限[@EX-ID]>` | `<n>/<n>` | `<S/M/L-exception:EX-n>` | `<TASK-ID/DEP-ID/none>` | `<no-overlap/序列化于 ID>` | `<independent/REL-n family child/REL-n family point/REL-n plan child/REL-n plan point/REL-n repair child/REL-n repair point/no-release>` | `<ID/N/A>` | `<EX-ID[,EX-ID…]/N/A>` |
 
 #### Verification 判定口径
 
@@ -544,7 +581,8 @@
 - [ ] `<用户可见或系统行为判据>`
 - [ ] `<API/配置/schema/错误契约判据>`
 - [ ] `<失败路径/边界条件判据>`
-- [ ] `<文档/兼容/迁移同步判据>`
+- [ ] `<兼容/迁移判据>`
+- [ ] `<ER-06 同卡强制门：由本卡公开行为变更触发、列在 Docs and compatibility impact 中的随附文档同步均已交付，并在计划内逐文件登记路径、核对方式与结果；不计入 AC 上限。独立文档卡的主要产物不适用本行，按独立判据计数>`
 
 **Verification:**
 
@@ -556,13 +594,13 @@
 
 **Deliverables:** `<docs / audit / spike / handoff 卡必填：产物文件清单（G-03 的产物范围登记位置）。代码卡写 N/A 或 Inherited。>`
 
-**Implementation write set:** `<承载本卡行为的代码/测试/文档文件或目录。并发判定只看这一项：与并发在跑的卡不得相交，相交时只能补顺序边或合并到唯一集成卡>`（G-10）
+**Implementation write set:** `<承载本卡行为的代码/测试/文档文件或目录，含本卡 Deliverables 的全部产物；ER-06 命中的文档须逐文件列出；按 G-10 ① 由本卡在自己的提交中更新的共享记账文件（计划文件、状态索引、README.md 索引）也列在这里。并发判定只看这一项：与并发在跑的卡不得相交，相交时只能补顺序边或合并到唯一集成卡>`（G-10）
 
 **Release write set:** `<Inherited（= Cargo.toml 的 version 一处 + Cargo.lock）/ N/A（family child / plan release child / repair aggregate child / no-release / ER-08 终态仅证据收口 release 卡）>`（不用于实现阶段并发分组；进入发布窗口后按 G-10 的 I–R / R–R 规则串行化）
 
 **Files likely touched:** `<src/...>, <tests/...>, <config/...>, <docs/...>`（估计值；并发判定以 `Implementation write set` 为准）
 
-**Docs and compatibility impact:** `<Inherited / 具体文件>`
+**Docs and compatibility impact:** `<每卡必填：逐文件列出受影响的 docs/ 文档、README、config/config.toml 示例与错误契约文档；或 N/A + 基于当前源码/用户表面的理由>`（ER-06）
 
 **Rollback mode:** `<revert | forward-only | compensating | immutable-release>`（G-01）
 
@@ -578,11 +616,11 @@
 
 **Release boundary:** `<independent（默认；终态仅证据收口 release 卡也填此值）| family child of REL-<n>（k/n）| family release point of REL-<n> | plan release child of REL-<n> | plan release point of REL-<n> | repair aggregate child of REL-<n> | repair aggregate release point of REL-<n> | no-release（docs/audit/spike/handoff）>`（合并发布须先按 G-07/G-08/G-12/G-13 登记 `REL-*`）
 
-**C/D coverage from:** `<self（自行执行 C 组）| <TASK-ID>（继承该发布点/收口点的 C 覆盖与其 D 组）>`（ER-04；`family child`、`plan release child`、`repair aggregate child` 与 `no-release` 卡必填具体 ID，不得留空）
+**C/D coverage from:** `<self（自行执行 C 组；含自行推送且没有版本承载点的 no-release 卡）| <TASK-ID>（继承该发布点/收口点的 C 覆盖与其 D 组）| self + <TASK-ID>（自行推送的 no-release 卡：推送自担，版本门另由该承载点提供）>`（ER-04；`family child`、`plan release child`、`repair aggregate child` 与不自行推送的 `no-release` 卡必填具体 ID，不得留空）
 
 **Granularity:** `type=<Task type>; axis=<本卡唯一的行为轴>; recovery=<失败/撤回时的单一恢复动作与恢复后的自洽状态>; complete=<yes：实现+测试+文档同步都在本卡内>; self-contained=<yes：不读其它卡正文即可执行>; AC=<n>/<上限>[@EX-ID]; VER=<n>/<上限>[@EX-ID]; landing=<n>; prod-files=<n>; scope=<S|M|L-exception:EX-n>; deps=<none|TASK-ID,…|DEP-ID,…>; writeset=<no-overlap|序列化于 TASK-ID>; release=<independent|REL-n family child|REL-n family point|REL-n plan child|REL-n plan point|REL-n repair child|REL-n repair point|no-release>; split-from=<TASK-ID|N/A>; exception=<EX-ID[,EX-ID…]|N/A>`
 
-字段与规则的对应：`type`→G-11，`axis`/`recovery`→G-01，`complete`→G-02，`AC`/`VER`→G-03（分母按 G-03 的 Task type 上限表取值：代码卡与 spike 为 8，`release` 为 12，docs/audit/handoff 为 20；ER-04 的强制门不计入）。**超限只有一种合规写法**：`AC=21/20@EX-01` —— 分子超过分母时必须紧跟豁免该列的 `EX-ID`，否则审计判为不达标；一张卡可同时需要多个豁免，`exception` 用逗号分隔并逐个说明所豁免的列。`landing`/`prod-files`/`scope`→G-04，`self-contained`→G-05，`deps`→G-06，`release`→G-07/G-08/G-12/G-13，`split-from`→G-09，`writeset`→G-10，`exception`→已登记的 `EX-*`。这一行是 `G-*` 的机器可核对摘要，ER-03 开工前逐字段核对；写不出来就说明卡还没拆干净。计划级汇总见「任务卡粒度审计表」。
+字段与规则的对应：`type`→G-11，`axis`/`recovery`→G-01，`complete`→G-02，`AC`/`VER`→G-03（分母按 G-03 的 Task type 上限表取值：代码卡与 spike 为 8，`release` 为 12，docs/audit/handoff 为 20；ER-04 的强制门与 ER-06 同卡必需文档同步门不计入）。**超限只有一种合规写法**：`AC=21/20@EX-01` —— 分子超过分母时必须紧跟豁免该列的 `EX-ID`，否则审计判为不达标；一张卡可同时需要多个豁免，`exception` 用逗号分隔并逐个说明所豁免的列。`landing`/`prod-files`/`scope`→G-04，`self-contained`→G-05，`deps`→G-06，`release`→G-07/G-08/G-12/G-13，`split-from`→G-09，`writeset`→G-10，`exception`→已登记的 `EX-*`。这一行是 `G-*` 的机器可核对摘要，ER-03 开工前逐字段核对；写不出来就说明卡还没拆干净。计划级汇总见「任务卡粒度审计表」。
 
 ## 测试矩阵
 
@@ -670,5 +708,7 @@ Result 只允许 `PASS` 或 `FAIL`。`FAIL` 必须列出 P0/P1 条目并在下�
 - [ ] 必要的 migration、rollback、failure-recovery 验证已完成；每张卡的 `Rollback mode` 都已被实际验证或记录为不可验证的原因。
 - [ ] 代码 review 最终结论为 `PASS`，P0/P1 全部关闭；仅 P2 residual risk 允许保留，且有具名接受人。
 - [ ] 每次实际版本 bump 的版本面（ER-08 开工日核对的处数，当前为一处）已自洽、构建、提交、推送，并已创建和推送同名 `v<version>` tag；对应 GitHub Release 已通过 `gh` 使用人工编写的标准 release note 发布，未使用自动生成内容。
+- [ ] 自 v2.6 生效日（2026-11-26）起，本计划未新建证据文件或证据文件夹；此后产生的验收摘要、计数、SHA-256、run ID 与门结果都写在本计划文件内（此前已入库的证据文件与被忽略的 `target/` 本地产物不在此列）。唯一例外是终止链末端提交的 D 组结果：按「使用规则」由状态索引（本仓为 `plan-status.md`）补记；期限内的那次观察已登记，结论也已登记，或者已有适用且获批准的 D 延期。
+- [ ] 状态索引已同步本计划的最终状态：本仓为 `plan-status.md`，逐卡同步；计划声明了其它状态索引路径时，为该索引中本计划一行的计划级状态，各卡的最终状态在计划自身。
 - [ ] 「修订历史」已记录成稿后的全部规范性变更（G-09）。
 - [ ] `plan-long.md` 相关 PT/SB 状态或日期计划索引已同步，或明确 `N/A`。
