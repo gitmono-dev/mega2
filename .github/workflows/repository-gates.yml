@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: repository-gates-${{ github.event.pull_request.number || github.ref }}
-  queue: max
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/main' }}
 
 jobs:
   linux:
