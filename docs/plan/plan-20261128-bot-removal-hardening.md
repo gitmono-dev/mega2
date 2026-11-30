@@ -2025,7 +2025,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`plan release child of REL-BRH-G12`，ER-05 `PASS`，待本地签名提交）
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `4f848c5`，ER-05 `PASS`）
 
 **Description:** `lfs_authenticated_user` 由 `enforce_lfs_access` 调用，覆盖 review 形态下的全部认证 LFS 操作：upload batch、非匿名 download batch（`anonymous_access=false`）、非匿名 lock 读取与校验（`GET /locks`、`POST /locks/verify`）以及 lock 写操作（`POST /locks`、`POST /locks/{id}/unlock`）（`lfs_router.rs:208-219`、`:272-302`、`:331`、`:371`、`:410`、`:457`、`:509`）。
 
@@ -2087,7 +2087,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`plan release child of REL-BRH-G12`，ER-05 `PASS`，待本地签名提交）
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`plan release child of REL-BRH-G12`，本地提交 `4a0a3a2`，ER-05 `PASS`）
 
 **Description:** 本卡只作用于 review 形态，判定条件与 `enforce_lfs_access` 一致，为 `is_review = (push_policy != PushPolicy::Trunk)`（`lfs_router.rs:286-289`），由 `lfs_router.rs` 作为显式参数传给 `handler::lfs_process_batch`（该分叉点已登记于 GC-02）。
 
@@ -2161,7 +2161,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`family child of REL-BRH-01（1/5）; plan release child of REL-BRH-G12`，ER-05 `PASS`，待本地签名提交）
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`family child of REL-BRH-01（1/5）; plan release child of REL-BRH-G12`，本地提交 `b94c3d0`，ER-05 `PASS`）
 
 **Description:** 在 review 形态下（`push_policy != PushPolicy::Trunk`），`/info/lfs/objects/{oid}` 与 `/api/v1/lfs/objects/{oid}` 两个 PUT 别名一律要求携带与 OID 匹配的有效授权（由 BRH-23 签发）：
 - 授权缺失、过期、OID 不匹配或无效时，在读取请求体、写入对象之前直接返回 401；
@@ -2237,7 +2237,7 @@ repo 前缀形式的路径会被重写到 `/info/lfs`（`http_server.rs:1060-110
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`family child of REL-BRH-01（2/5）; plan release child of REL-BRH-G12`，ER-05 `PASS`，待本地签名提交）
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`family child of REL-BRH-01（2/5）; plan release child of REL-BRH-G12`，本地提交 `4285c9c`，ER-05 `PASS`）
 
 **Description:** 在 BRH-25 落实 review PUT 上传授权后，于 `src/server/http_server.rs` 与 `src/api/router/lfs_router.rs` 消除 `/api/v1/lfs/objects/{oid}` 与 `/info/lfs/objects/{oid}` 两个 review PUT 别名在 `RequestDecompressionLayer` 上的行为分叉并消除压缩体解压炸弹风险，同时保持 `storage-only`（`http_server.rs:907-924`）、非 PUT 路由解压缩与既有 `handler::lfs_upload_object`（`handler.rs:320-409`）不变：
 
@@ -2306,7 +2306,7 @@ repo 前缀形式的路径会被重写到 `/info/lfs`（`http_server.rs:1060-110
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`family child of REL-BRH-01（3/5）; plan release child of REL-BRH-G12`，ER-05 `PASS`，待本地签名提交）
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`family child of REL-BRH-01（3/5）; plan release child of REL-BRH-G12`，本地提交 `6d111d3`，ER-05 `PASS`）
 
 **Description:** 在 BRH-30 统一双别名原始请求头后，于 `src/api/router/lfs_router.rs` 为 review PUT 建立以 batch 授权 `grant.size` 为权威长度的读体边界，同时保持 `libra` / `libra-lvc02-main` 的分块上传兼容（`libra/src/internal/protocol/lfs_client.rs:483-514` 原样透传 action `header` 并用 `reqwest::Body::wrap_stream` 发送无 `Content-Length` 的分块请求）、既有 `handler::lfs_upload_object`（`handler.rs:320-409`）与 trunk（storage-only）PUT 路径不变：
 
@@ -2457,7 +2457,7 @@ repo 前缀形式的路径会被重写到 `/info/lfs`（`http_server.rs:1060-110
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`family child of REL-BRH-01（5/5）; plan release child of REL-BRH-G12`，ER-05 `PASS`）
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`family child of REL-BRH-01（5/5）; plan release child of REL-BRH-G12`，本地提交 `7490065`，ER-05 `PASS`）
 
 **Description:** 在 BRH-29 已于 batch 与 PUT 两端强制锁定 `0 <= grant.size <= 32 MiB` 且 BRH-32 已落实按 `grant.size` 有界读取（400/413）后，于 `src/api/router/lfs_router.rs` 将 review PUT 读体缓冲安全地改为一次性定长预分配并补齐预分配前 `size_hint` 预检与停止 poll 验证（兼顾 GC-10 与 `SinglePut` 二次缓冲现实），不改变线上 HTTP 协议状态码（413/400 已由 BRH-32 落地并文档化），且保持既有 `handler::lfs_upload_object`（`handler.rs:320-409`）与 trunk（storage-only）路径不变：
 
@@ -2520,7 +2520,7 @@ repo 前缀形式的路径会被重写到 `/info/lfs`（`http_server.rs:1060-110
 
 **Task type:** `release`（`REL-BRH-01` 聚合验证检查点；随 `REL-BRH-G12` 唯一最终发布点 `BRH-33` 一并发布）
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`family checkpoint of REL-BRH-01; plan release child of REL-BRH-G12`，ER-05 R2 `PASS`）
 
 **Description:** 作为内嵌于 `REL-BRH-G12`（用户 `2026-11-29T06:21:57Z` 授权 G-12）中的 G-08 家族 `REL-BRH-01`（成员 `BRH-25 → BRH-30 → BRH-32 → BRH-29 → BRH-31`）聚合验证检查点，不引入任何新产品代码行为，在全部 5 张子卡均通过各自 A/B 门、fmt/clippy、ER-05 `PASS` 并完成连续本地提交后，于合并树上完成全部 7 项聚合 A/B 判据、5 项 VER、双 LFS smoke、双形态运行时 OpenAPI 与仓外人工 release note 审阅稿校验，并在 ER-05 `PASS` 后作精确签名 + DCO 本地提交（不中间 bump/推送/打 tag）；随后继续在 `REL-BRH-G12` 不推送窗口内推进 `BRH-21 → BRH-10 → BRH-33`，由唯一最终发布点 **`BRH-33`** 独占执行单次 `minor` bump（`v0.45.0`）、完整 C、推送、双仓 tag、Docker D 与人工 Release。由此确保对外发布镜像 `v0.45.0` 及之后全部发布同时具备全部 5 项 LFS PUT 防护与 32 MiB 内存上界。唯一行为轴：`REL-BRH-01` 家族聚合验证检查点。
 
@@ -2530,26 +2530,27 @@ repo 前缀形式的路径会被重写到 `/info/lfs`（`http_server.rs:1060-110
 
 | 事实 | 证据 |
 |---|---|
-| G-08 家族卡发布规则 | `docs/plan/plan-template.md:330`、`:365-370`、`:442`、`:446`、`:541` |
-| 家族 5 张子卡成员与顺序 | 本文档「发布分组与并发窗口」`REL-BRH-01` 表（`BRH-25 → BRH-30 → BRH-32 → BRH-29 → BRH-31`） |
+| G-08 家族卡发布规则与 5 张子卡连续提交链 | `PAGER=cat LIBRA_PAGER=cat libra log -n 5 --oneline </dev/null`（2026-11-30T04:22Z）严格依次为 `b94c3d0`（`BRH-25`）→ `4285c9c`（`BRH-30`）→ `6d111d3`（`BRH-32`）→ `1a8856a`（`BRH-29`）→ `7490065`（`BRH-31`），窗口期内无插入其它发布切片；5 张子卡在本计划与 `plan-status.md` 均已达到 `locally-accepted` 且独立 ER-05 均记录 `VERDICT: PASS` |
+| 最终合并树聚合实测与 ER-04（2026-11-30T04:24Z） | `api::router::lfs_router::` 70/70（含全部 31 个 `REL-BRH-01` `(new)` 用例及 45 个 M2 Phase B LFS `(new)` 用例）；`ceres::lfs::handler::` 17/17；`integration_git_lfs -- --test-threads=1` 7/7；ER-04 review LFS smoke（`local`）`10 passed, 0 failed`（含 `PASS: HTTP LFS push and clone`）；ER-04 storage-only LFS smoke（`local`）`1 passed, 0 failed (0 skipped)`；双形态运行时 OpenAPI review 100 路由（`910a17a4…`）与 storage-only 37 路由（`f8c9e0b8…`）diff 均为空 |
+| 仓外人工 `v0.45.0` release note 审阅稿与 ER-05（2026-11-30T04:33Z） | `<outside-repo>/scratch/release-notes-v0.45.0.md`（非空，72 行 / 11871 字节，SHA-256 `fc9256ae2346e74d58ea55b44494daea60ea1995601dd353d5ae5650a3b65664`；含 Highlights、用户可见变更、401/415/400/413/422 与 32 MiB 回落上限兼容说明、ADR-BRH-08 完整升级/迁移/降级指引、A/B 聚合验证结果与 C③–④ 占位符、已知限制，不含任何自动生成套话）；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2） |
 
 **Acceptance criteria:**（全部 7 项均为 ER-05 之前可独立核验的 A/B 判据）
 
-- [ ] `REL-BRH-01` 全部 5 张子卡（`BRH-25`、`BRH-30`、`BRH-32`、`BRH-29`、`BRH-31`）在本计划与 `plan-status.md` 中均已达到 `locally-accepted`。
-- [ ] 上述 5 张子卡的 ER-05 代码审查均已记录为 `PASS`。
-- [ ] 本地仓库最近 5 笔提交依次为 `BRH-25 → BRH-30 → BRH-32 → BRH-29 → BRH-31`，不推送窗口期内无插入其它发布切片。
-- [ ] 在包含全部 5 张子卡的最终合并树上，`api::router::lfs_router::` 全部新增与回归用例通过。
-- [ ] 在上述最终合并树上，`ceres::lfs::handler::` 全部新增与回归用例通过。
-- [ ] 在上述最终合并树上，`integration_git_lfs` 集成测试通过。
-- [ ] 依据 `REL-BRH-01` 最终合并树 diff 人工撰写的本版 release note 审阅稿（置于仓外临时文件供 C⑧ `--notes-file` 使用，含 Highlights、用户可见变更、401/415/400/413 与 32 MiB 回落上限兼容说明、ADR-BRH-08 降级指引、A/B 验证结果与 C③–④ 结果占位符、已知限制，不含自动生成内容）已就绪供 ER-05 审阅。
+- [x] `REL-BRH-01` 全部 5 张子卡（`BRH-25`、`BRH-30`、`BRH-32`、`BRH-29`、`BRH-31`）在本计划与 `plan-status.md` 中均已达到 `locally-accepted`。
+- [x] 上述 5 张子卡的 ER-05 代码审查均已记录为 `PASS`。
+- [x] 本地仓库最近 5 笔提交依次为 `BRH-25 → BRH-30 → BRH-32 → BRH-29 → BRH-31`，不推送窗口期内无插入其它发布切片。
+- [x] 在包含全部 5 张子卡的最终合并树上，`api::router::lfs_router::` 全部新增与回归用例通过。
+- [x] 在上述最终合并树上，`ceres::lfs::handler::` 全部新增与回归用例通过。
+- [x] 在上述最终合并树上，`integration_git_lfs` 集成测试通过。
+- [x] 依据 `REL-BRH-01` 最终合并树 diff 人工撰写的本版 release note 审阅稿（置于仓外临时文件供 C⑧ `--notes-file` 使用，含 Highlights、用户可见变更、401/415/400/413 与 32 MiB 回落上限兼容说明、ADR-BRH-08 降级指引、A/B 验证结果与 C③–④ 结果占位符、已知限制，不含自动生成内容）已就绪供 ER-05 审阅。
 
 **Verification:**（全部 5 项均于 A/B 阶段、ER-05 之前执行）
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::lfs_router::'`（验证 5 张子卡全部 `(new)` 用例在最终合并树全绿）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'ceres::lfs::handler::'`
-- [ ] `source .env.test && cargo test -p mega2 --test integration_git_lfs -- --test-threads=1`
-- [ ] `PAGER=cat LIBRA_PAGER=cat libra log -n 5 --oneline </dev/null`（确认 `BRH-25 → BRH-30 → BRH-32 → BRH-29 → BRH-31` 五张子卡连续提交，窗口期内无插入其它发布切片）
-- [ ] 人工核验仓外 `<release-notes-file>` 非空且包含模板 ER-04 C⑧ 要求的全部必需段落（Highlights、用户可见变更、含 401/415/400/413 与 32 MiB 上限及 ADR-BRH-08 降级指引的兼容说明、验证结果段含 A/B 实测与 C③–④ 占位符、已知限制，无自动生成内容）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::lfs_router::'`（验证 5 张子卡全部 `(new)` 用例在最终合并树全绿）
+- [x] `source .env.test && cargo test -p mega2 --lib 'ceres::lfs::handler::'`
+- [x] `source .env.test && cargo test -p mega2 --test integration_git_lfs -- --test-threads=1`
+- [x] `PAGER=cat LIBRA_PAGER=cat libra log -n 5 --oneline </dev/null`（确认 `BRH-25 → BRH-30 → BRH-32 → BRH-29 → BRH-31` 五张子卡连续提交，窗口期内无插入其它发布切片）
+- [x] 人工核验仓外 `<release-notes-file>` 非空且包含模板 ER-04 C⑧ 要求的全部必需段落（Highlights、用户可见变更、含 401/415/400/413 与 32 MiB 上限及 ADR-BRH-08 降级指引的兼容说明、验证结果段含 A/B 实测与 C③–④ 占位符、已知限制，无自动生成内容）
 
 > ER-04 全局门与 G-12 发布边界说明（不计入本卡 A/B `Acceptance criteria` / `Verification` 条目）：本卡在 `REL-BRH-G12` 不推送窗口内执行 review 与 storage-only 双 LFS smoke 及双形态运行时 OpenAPI 取证，完成 A/B 与 ER-05 `PASS` 后作精确签名 + DCO 本地提交并维持 `locally-accepted`；实际版本 bump（`0.44.3 → 0.45.0`）、完整 C①–⑧ 发布动作与双仓 tag/Docker D/人工 Release 由唯一最终发布点 **`BRH-33`** 统一承接，终态 D 落账与 `done/complete` 归位由 **`BRH-16`** 统一登记（ADR-BRH-08）。
 
@@ -3094,7 +3095,8 @@ R3（Claude）：
 - **BRH-30（2026-11-29T17:54Z）：** `in-progress`/`locally-accepted`（`family child of REL-BRH-01（2/5）; plan release child of REL-BRH-G12`，本地提交 `4285c9ca3f135b535752e44f5cf74650e21d8dad`，PGP + DCO）；在 `src/server/http_server.rs` 仅于 review 分支以 `ReviewSelectiveDecompressionLayer` 替换裸 `RequestDecompressionLayer::new()`（仅对精确单段 `PUT /api/v1/lfs/objects/{oid}` 绕过解压缩并保留原始 header，其余路由如 `POST /api/v1/lfs/objects/batch` 照常解压，`storage_only` 分支保持不动）；在 `src/api/router/lfs_router.rs` 授权校验后、读体前以 `reject_non_identity_content_encoding` 对双别名非 `identity` 或非 UTF-8 `Content-Encoding` 统一返回 `415`（无 `WWW-Authenticate`、零读取、零写入），同步 `docs/refactoring/protocol.md`、`docs/errors.md`、`docs/errors.en.md`；新增全部 4 个经完整 `http_server::app()` 验证的 `(new)` 具名单测，`fmt`/`clippy` 0 警告，`lfs_router::` 51/51、`integration_git_lfs` 7/7，ER-04 双 LFS smoke（review `10 passed, 0 failed`、storage-only `1 passed, 0 failed`）与双形态 OpenAPI diff 均为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 3 P2）。
 - **BRH-32（2026-11-30T03:28Z）：** `in-progress`/`locally-accepted`（`family child of REL-BRH-01（3/5）; plan release child of REL-BRH-G12`，本地提交 `6d111d3a381a1632700cbdd82064eaab6aa96ea2`，PGP + DCO）；在 `src/api/router/lfs_router.rs` 为 review PUT 新增读体前 `validate_review_put_content_length`（`grant.size < 0` 或声明 `Content-Length` 非法/`!= grant.size` 返回 `400`，无 CL 不返回 `411` 以兼容 `libra` 分块/`h2c` 上传）与 `read_review_lfs_body_bounded`（保持 `Vec::new()` 增量读体，逐块累加超 `grant.size` 立即中止返回 `413`，EOF 不足返回 `400`，均零存储写入；trunk 保持原路径不变），同步 `docs/refactoring/protocol.md`、`docs/errors.md`、`docs/errors.en.md`；新增全部 8 个经真实 loopback `axum::serve` + 完整 `http_server::app()` 验证的 HTTP/1.1 + `h2c` `(new)` 具名单测，`fmt`/`clippy` 0 警告，`lfs_router::` 59/59、`integration_git_lfs` 7/7，ER-04 双 LFS smoke（review `10 passed, 0 failed`、storage-only `1 passed, 0 failed`）与双形态 OpenAPI diff 均为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 3 P2）。
 - **BRH-29（2026-11-30T03:56Z）：** `in-progress`/`locally-accepted`（`family child of REL-BRH-01（4/5）; plan release child of REL-BRH-G12`，本地提交 `1a8856a06afd14774fe56896182d5e36df304429`，PGP + DCO）；在 `src/ceres/lfs/handler.rs` 定义 `MAX_REVIEW_FALLBACK_LFS_BYTES = 32 * 1024 * 1024`，仅于 `Upload && is_review && object.size > 32 MiB` 分支先于 `new_lfs_object` 检查 `lfs_object_exists` 与 `lfs_upload_url`（未存储且回落直接返回对象级 `422`，零 `lfs_objects` 孤儿元数据、零 Redis 授权键；已存在大对象保持幂等、trunk 与 `s3compatible` 签名直传不受限）；在 `src/api/router/lfs_router.rs` `validate_review_put_content_length` 率先复核 `grant.size <= 32 MiB`（超限授权返回 `400` 零读体零写入）并强化 `checked_add`，同步 `docs/refactoring/protocol.md`、`docs/errors.md`、`docs/errors.en.md`；新增全部 7 个 `(new)` 具名单测，`fmt`/`clippy` 0 警告，`lfs_router::` 66/66、`ceres::lfs::handler::` 17/17、`integration_git_lfs` 7/7，ER-04 双 LFS smoke（review `10 passed, 0 failed`、storage-only `1 passed, 0 failed`）与双形态 OpenAPI diff 均为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 3 P2）。
-- **BRH-31（2026-11-30T04:21Z）：** `in-progress`/`locally-accepted`（`family child of REL-BRH-01（5/5）; plan release child of REL-BRH-G12`，PGP + DCO 本地提交，提交哈希由下一卡回填）；在 `src/api/router/lfs_router.rs` 为 `read_review_lfs_body_bounded` 新增预分配前 `body.size_hint().lower() > expected_len as u64` 413 预检（零分配、零 poll、零写入），并在已由 BRH-29 锁定的 `<= 32 MiB` 上界下改为 `Vec::with_capacity(expected_len)` 零重分配读体（保留逐块超限立即中止 poll 返 413 与 trunk 路径不变）；新增全部 4 个 `(new)` 具名单测，`fmt`/`clippy` 0 警告、`cargo build -p mega2` exit 0，`lfs_router::` 70/70、`integration_git_lfs` 7/7，ER-04 双 LFS smoke（review `10 passed, 0 failed`、storage-only `1 passed, 0 failed`）与双形态 OpenAPI diff 均为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 3 P2）。
+- **BRH-31（2026-11-30T04:21Z）：** `in-progress`/`locally-accepted`（`family child of REL-BRH-01（5/5）; plan release child of REL-BRH-G12`，本地提交 `74900650ed9da51923359faff2074af7ecdd303e`，PGP + DCO）；在 `src/api/router/lfs_router.rs` 为 `read_review_lfs_body_bounded` 新增预分配前 `body.size_hint().lower() > expected_len as u64` 413 预检（零分配、零 poll、零写入），并在已由 BRH-29 锁定的 `<= 32 MiB` 上界下改为 `Vec::with_capacity(expected_len)` 零重分配读体（保留逐块超限立即中止 poll 返 413 与 trunk 路径不变）；新增全部 4 个 `(new)` 具名单测，`fmt`/`clippy` 0 警告、`cargo build -p mega2` exit 0，`lfs_router::` 70/70、`integration_git_lfs` 7/7，ER-04 双 LFS smoke（review `10 passed, 0 failed`、storage-only `1 passed, 0 failed`）与双形态 OpenAPI diff 均为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 3 P2）。
+- **BRH-34（2026-11-30T04:33Z）：** `in-progress`/`locally-accepted`（`family checkpoint of REL-BRH-01; plan release child of REL-BRH-G12`，PGP + DCO 本地提交，提交哈希由下一卡回填）；核验 `REL-BRH-01` 五张子卡连续提交链 `b94c3d0`（`BRH-25`）→ `4285c9c`（`BRH-30`）→ `6d111d3`（`BRH-32`）→ `1a8856a`（`BRH-29`）→ `7490065`（`BRH-31`）均已 `locally-accepted` 且 ER-05 `PASS`；最终合并树聚合实测 `lfs_router::` 70/70、`ceres::lfs::handler::` 17/17、`integration_git_lfs` 7/7、ER-04 双 LFS smoke（review `10 passed, 0 failed`、storage-only `1 passed, 0 failed`）与双形态 OpenAPI（review 100 路由 `910a17a4…`、storage-only 37 路由 `f8c9e0b8…`）diff 均为空；仓外人工 `v0.45.0` release note 审阅稿（`<outside-repo>/scratch/release-notes-v0.45.0.md`，SHA-256 `fc9256ae…`）齐备全部必需段落且无自动生成套话；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
 
 ### 基线
 
