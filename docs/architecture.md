@@ -124,7 +124,7 @@ See the [Configuration Guide](./configuration.md) for SecretRef settings and val
 | Traces Git transport | `/.traces/<target_id>.git` (HTTP / SSH `refs/libra/traces`, upload-pack and receive-pack) | `[traces].enabled`, requires operator `server_id` UUID; returns 404 on root namespace when disabled |
 | Traces API | `/api/v1/traces/*` (capabilities, targets/resolve, streams, sessions, checkpoints, search) | `[traces].enabled`, mounted only when enabled; included in runtime OpenAPI |
 | Legacy Agent Capture (retired) | `/api/v1/agent-capture` (never mounted) | surface and runtime removed; the config loader rejects the legacy section |
-| MST/2 snapshot surface | `/api/v2` | nest is static; handlers fail closed unless `[mst2].enabled`; toggling needs a restart |
+| MST/2 snapshot surface | `/api/v2` | nest is static; handlers fail closed unless `[mst2].enabled`; under `review` mode enabling `[mst2]` requires `[mst2].auth_token` (unauthenticated lab mode remains available only under `storage-only`); toggling needs a restart |
 | Swagger UI / OpenAPI | `/swagger-ui`, `/api/openapi.json` | always mounted; document content varies by mode |
 
 Ports and container deployment parameters are covered in the [Deployment Guide](./deployment.md); the repo-root `Dockerfile` builds the release image.

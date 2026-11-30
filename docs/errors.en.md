@@ -195,6 +195,10 @@ Under `push_policy=review`, mega2-hosted fallback LFS uploads (`POST /info/lfs/o
 
 `storage-only` (`push_policy=trunk`) deployments are not affected by these review-only restrictions.
 
+## Review-Mode MST/2 Configuration Validation Error (BRH-21)
+
+When `[mst2]` is enabled (`mst2.enabled = true`) under `push_policy=review`, `Config::validate` (enforced on both `config validate` CLI and `AppContext::new` startup) requires a non-empty `mst2.auth_token`. Omitting it fails with the existing `MegaError::Other` variant (`"mst2.auth_token is required when mst2.enabled is true in review mode"`), naming only the config field without echoing any secret material. `storage-only` (`push_policy=trunk`) retains the unauthenticated lab mode when `mst2.auth_token` is unset.
+
 ## Response Safety
 
 - `ApiError` only exposes 4xx details to clients.

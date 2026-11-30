@@ -129,7 +129,7 @@ impl Config {
         validate_lfs_config(&self.lfs)?;
         validate_redis_config(&self.redis)?;
         validate_cedar_config(&self.cedar)?;
-        validate_mst2_config(&self.mst2)?;
+        validate_mst2_config(&self.mst2, &self.monorepo.push_policy)?;
         if let Some(buck_config) = &self.buck {
             validate_buck_config(buck_config)?;
         }
@@ -274,7 +274,7 @@ fn parse_traces_server_id(server_id: &str) -> Result<(), MegaError> {
     Ok(())
 }
 
-fn validate_mst2_config(config: &Mst2Config) -> Result<(), MegaError> {
+fn validate_mst2_config(config: &Mst2Config, push_policy: &PushPolicy) -> Result<(), MegaError> {
     if config.projection_observation_enabled && (!config.enabled || !config.publication_enabled) {
         return Err(MegaError::Other(
             "mst2.projection_observation_enabled requires mst2.enabled and mst2.publication_enabled".into(),
@@ -292,6 +292,11 @@ fn validate_mst2_config(config: &Mst2Config) -> Result<(), MegaError> {
     if instance_uuid.is_nil() {
         return Err(MegaError::Other(
             "mst2.instance_uuid must be a valid non-nil UUID".to_string(),
+        ));
+    }
+    if *push_policy == PushPolicy::Review && config.auth_token.is_none() {
+        return Err(MegaError::Other(
+            "mst2.auth_token is required when mst2.enabled is true in review mode".to_string(),
         ));
     }
     if config
@@ -2605,6 +2610,7 @@ mod tests {
         let mut config = valid_config();
         config.mst2.projection_observation_enabled = true;
         config.mst2.instance_uuid = Some("12345678-1234-4234-9234-123456789abc".into());
+        config.mst2.auth_token = Some("test-mst2-token".into());
         for (enabled, publication) in [(false, false), (false, true), (true, false)] {
             config.mst2.enabled = enabled;
             config.mst2.publication_enabled = publication;
@@ -2654,9 +2660,23 @@ mod tests {
             assert!(message.contains("mst2.auth_token"), "{message}");
         }
         config.mst2.auth_token = None;
-        config
+        let review_missing = config
             .validate()
-            .expect("existing unauthenticated lab mode remains valid");
+            .expect_err("review mode with mst2.enabled=true must require mst2.auth_token")
+            .to_string();
+        assert!(
+            review_missing.contains("mst2.auth_token"),
+            "{review_missing}"
+        );
+
+        let mut trunk = storage_only_token();
+        trunk.mst2.enabled = true;
+        trunk.mst2.instance_uuid = Some("12345678-1234-4234-9234-123456789abc".to_string());
+        trunk.mst2.auth_token = None;
+        trunk
+            .validate()
+            .expect("trunk + push_auth=token unauthenticated lab mode remains valid");
+
         config.mst2.auth_token = Some("mst2-test-token".to_string());
         config.mst2.publication_enabled = true;
         config
@@ -2669,6 +2689,70 @@ mod tests {
         config
             .validate()
             .expect("disabled MST/2 defaults remain valid");
+    }
+
+    #[test]
+    fn review_mst2_requires_token() {
+        let mut config = valid_config();
+        assert_eq!(config.monorepo.push_policy, PushPolicy::Review);
+        config.mst2.enabled = true;
+        config.mst2.instance_uuid = Some("12345678-1234-4234-9234-123456789abc".to_string());
+        config.mst2.auth_token = None;
+        assert!(
+            config.validate().is_err(),
+            "review mode with enabled MST/2 and missing auth_token must fail validation"
+        );
+    }
+
+    #[test]
+    fn review_mst2_error_names_token() {
+        let mut config = valid_config();
+        assert_eq!(config.monorepo.push_policy, PushPolicy::Review);
+        config.mst2.enabled = true;
+        config.mst2.instance_uuid = Some("12345678-1234-4234-9234-123456789abc".to_string());
+        config.mst2.auth_token = None;
+        let err = config
+            .validate()
+            .expect_err("review mode enabled MST/2 without auth_token must fail")
+            .to_string();
+        assert!(err.contains("mst2.auth_token"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn review_mst2_with_token_ok() {
+        let mut config = valid_config();
+        assert_eq!(config.monorepo.push_policy, PushPolicy::Review);
+        config.mst2.enabled = true;
+        config.mst2.instance_uuid = Some("12345678-1234-4234-9234-123456789abc".to_string());
+        config.mst2.auth_token = Some("review-mst2-token".to_string());
+        config
+            .validate()
+            .expect("review mode enabled MST/2 with auth_token must pass validation");
+    }
+
+    #[test]
+    fn storage_only_mst2_lab_mode_ok() {
+        let mut config = storage_only_token();
+        assert_eq!(config.monorepo.push_policy, PushPolicy::Trunk);
+        assert_eq!(config.git.push_auth, Some(PushAuth::Token));
+        config.mst2.enabled = true;
+        config.mst2.instance_uuid = Some("12345678-1234-4234-9234-123456789abc".to_string());
+        config.mst2.auth_token = None;
+        config.validate().expect(
+            "storage-only (trunk + push_auth=token) enabled MST/2 without auth_token remains valid",
+        );
+    }
+
+    #[test]
+    fn review_mst2_disabled_ok() {
+        let mut config = valid_config();
+        assert_eq!(config.monorepo.push_policy, PushPolicy::Review);
+        config.mst2.enabled = false;
+        config.mst2.instance_uuid = None;
+        config.mst2.auth_token = None;
+        config
+            .validate()
+            .expect("review mode with mst2.enabled=false and no auth_token must pass validation");
     }
 
     #[test]

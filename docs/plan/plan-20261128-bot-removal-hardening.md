@@ -2520,7 +2520,7 @@ repo 前缀形式的路径会被重写到 `/info/lfs`（`http_server.rs:1060-110
 
 **Task type:** `release`（`REL-BRH-01` 聚合验证检查点；随 `REL-BRH-G12` 唯一最终发布点 `BRH-33` 一并发布）
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`family checkpoint of REL-BRH-01; plan release child of REL-BRH-G12`，ER-05 R2 `PASS`）
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`family checkpoint of REL-BRH-01; plan release child of REL-BRH-G12`，本地提交 `2bae930`，ER-05 R2 `PASS`）
 
 **Description:** 作为内嵌于 `REL-BRH-G12`（用户 `2026-11-29T06:21:57Z` 授权 G-12）中的 G-08 家族 `REL-BRH-01`（成员 `BRH-25 → BRH-30 → BRH-32 → BRH-29 → BRH-31`）聚合验证检查点，不引入任何新产品代码行为，在全部 5 张子卡均通过各自 A/B 门、fmt/clippy、ER-05 `PASS` 并完成连续本地提交后，于合并树上完成全部 7 项聚合 A/B 判据、5 项 VER、双 LFS smoke、双形态运行时 OpenAPI 与仓外人工 release note 审阅稿校验，并在 ER-05 `PASS` 后作精确签名 + DCO 本地提交（不中间 bump/推送/打 tag）；随后继续在 `REL-BRH-G12` 不推送窗口内推进 `BRH-21 → BRH-10 → BRH-33`，由唯一最终发布点 **`BRH-33`** 独占执行单次 `minor` bump（`v0.45.0`）、完整 C、推送、双仓 tag、Docker D 与人工 Release。由此确保对外发布镜像 `v0.45.0` 及之后全部发布同时具备全部 5 项 LFS PUT 防护与 32 MiB 内存上界。唯一行为轴：`REL-BRH-01` 家族聚合验证检查点。
 
@@ -2584,7 +2584,7 @@ repo 前缀形式的路径会被重写到 `/info/lfs`（`http_server.rs:1060-110
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`plan release child of REL-BRH-G12`，ER-05 `PASS`）
 
 **Description:** （注：经 `2026-11-29T06:21:57Z` G-12 授权后，`BRH-34` 仅作 `REL-BRH-01` 本地聚合检查点，最终发布与 D 落账统一归属 `BRH-33` → `BRH-16`，本卡专注 review MST/2 配置校验并在 `REL-BRH-G12` 窗口内本地提交。）
 
@@ -2605,26 +2605,25 @@ storage-only 的无 token 实验模式保持不变。唯一行为轴：review �
 
 | 事实 | 证据 |
 |---|---|
-| `Config::validate` 调用点、`MonoConfig.push_policy` 与当前允许无 token | `validate.rs:122`、`:132`、`:277-308`、`:2626`、`:2656-2659`；`src/config/model.rs:634-658` |
-| 注释 | `model.rs:1200-1204` |
-| 需补 token 的两处 review 夹具 | `src/config/validate.rs:2601-2623`；`src/config/reload.rs:125`、`:1314-1324`；`src/config/testing.rs:309-313,330` |
-| lease 变更 | `snapshot_router.rs:41-46`、`:393-415`、`:1029-1067` |
-| 前驱 `REL-BRH-01` 发布点 C/D 落账 | 本文档 ADR-BRH-08 与 `REL-BRH-01`（BRH-34 及 BRH-25/30/32/29/31） |
+| `validate_mst2_config` 签名与校验规则 | `src/config/validate.rs:132`（传 `(&self.mst2, &self.monorepo.push_policy)`）、`:277-313`（`*push_policy == PushPolicy::Review && config.auth_token.is_none()` 返回 `MegaError::Other("mst2.auth_token is required when mst2.enabled is true in review mode")`）；`src/config/model.rs:1206-1212` 注释已同步 |
+| 夹具与全部 5 个 `(new)` 具名用例 | `src/config/validate.rs:2606-2629`（`typed_projection_writer_is_default_off_and_requires_native_publication` 补 `auth_token`）、`:2632-2692`（`config_validate_mst2_checks_enabled_identity_and_configured_token` 改写为 review 拒绝 + trunk `storage_only_token` 通过）、`:2695-2756`（全部 5 个 `(new)` 用例）；`src/config/reload.rs:1314-1339`（`projection_writer_toggle_requires_restart_and_preserves_live_snapshot` 夹具 `:1320` 补 `auth_token`） |
+| ER-06 文档同步 | `docs/architecture.md:127`、`docs/architecture.zh.md:126`、`docs/errors.md:198-200`、`docs/errors.en.md:198-200`（中英成对登记 review 形态启用 MST/2 必填 `mst2.auth_token` 与 `storage-only` 保留实验模式） |
+| A/B、fmt/clippy、CLI 与 ER-05（2026-11-30T04:50Z） | `cargo fmt --check` 及 `rustfmt +nightly --edition 2024 --check`（3 个 BRH-21 Rust 文件）均 exit 0；`cargo clippy --all-targets --all-features -- -D warnings` 0 警告；`cargo build -p mega2` exit 0；`config::` 279/279（含全部 5 个 `(new)` 用例及 3 处既有测试）；CLI VER2（review + `MST2__ENABLED=true` 无 token）退出码 `1`，输出 `Other error: mst2.auth_token is required when mst2.enabled is true in review mode` 且零 secret；CLI VER3（补 `MEGA_MST2__AUTH_TOKEN=<测试值>`）退出码 `0` 且不回显 secret；CLI VER4（默认 `config/config-review.toml`）退出码 `0`；额外验证 storage-only 形态（临时 secret 文件替换 `config/config-storage-only.toml` 与 `config/config-storage-only.none.toml`）启用 MST/2 无 token 退出码 `0`；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 3 P2） |
 
 **Acceptance criteria:**
 
-- [ ] review + 启用 + 无 token 时校验失败（new）。
-- [ ] 上一条的错误信息包含 `mst2.auth_token`（new）。
-- [ ] review + 启用 + 有 token 时校验通过（new）。
-- [ ] trunk + `push_auth=token` + 启用 + 无 token 时校验通过（new）。
-- [ ] review + 未启用时校验通过（new）。
+- [x] review + 启用 + 无 token 时校验失败（new）。
+- [x] 上一条的错误信息包含 `mst2.auth_token`（new）。
+- [x] review + 启用 + 有 token 时校验通过（new）。
+- [x] trunk + `push_auth=token` + 启用 + 无 token 时校验通过（new）。
+- [x] review + 未启用时校验通过（new）。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'config::'`（含 `(new)` 用例：`review_mst2_requires_token`、`review_mst2_error_names_token`、`review_mst2_with_token_ok`、`storage_only_mst2_lab_mode_ok`、`review_mst2_disabled_ok`，以及改写后的 `config_validate_mst2_checks_enabled_identity_and_configured_token`、夹具补 token 后的 `typed_projection_writer_is_default_off_and_requires_native_publication` 与 `projection_writer_toggle_requires_restart_and_preserves_live_snapshot`）
-- [ ] `MEGA_MST2__ENABLED=true MEGA_MST2__INSTANCE_UUID=12345678-1234-4234-9234-123456789abc cargo run -p mega2 -- --config config/config-review.toml config validate`：退出码非 0，输出包含 `mst2.auth_token`，且不包含 secret。
-- [ ] 在上一条基础上再加 `MEGA_MST2__AUTH_TOKEN=<测试值>`：退出码为 0。
-- [ ] `cargo run -p mega2 -- --config config/config-review.toml config validate`：退出码为 0。
+- [x] `source .env.test && cargo test -p mega2 --lib 'config::'`（含 `(new)` 用例：`review_mst2_requires_token`、`review_mst2_error_names_token`、`review_mst2_with_token_ok`、`storage_only_mst2_lab_mode_ok`、`review_mst2_disabled_ok`，以及改写后的 `config_validate_mst2_checks_enabled_identity_and_configured_token`、夹具补 token 后的 `typed_projection_writer_is_default_off_and_requires_native_publication` 与 `projection_writer_toggle_requires_restart_and_preserves_live_snapshot`）
+- [x] `MEGA_MST2__ENABLED=true MEGA_MST2__INSTANCE_UUID=12345678-1234-4234-9234-123456789abc cargo run -p mega2 -- --config config/config-review.toml config validate`：退出码非 0，输出包含 `mst2.auth_token`，且不包含 secret。
+- [x] 在上一条基础上再加 `MEGA_MST2__AUTH_TOKEN=<测试值>`：退出码为 0。
+- [x] `cargo run -p mega2 -- --config config/config-review.toml config validate`：退出码为 0。
 
 **Dependencies:** BRH-34
 
@@ -3096,7 +3095,8 @@ R3（Claude）：
 - **BRH-32（2026-11-30T03:28Z）：** `in-progress`/`locally-accepted`（`family child of REL-BRH-01（3/5）; plan release child of REL-BRH-G12`，本地提交 `6d111d3a381a1632700cbdd82064eaab6aa96ea2`，PGP + DCO）；在 `src/api/router/lfs_router.rs` 为 review PUT 新增读体前 `validate_review_put_content_length`（`grant.size < 0` 或声明 `Content-Length` 非法/`!= grant.size` 返回 `400`，无 CL 不返回 `411` 以兼容 `libra` 分块/`h2c` 上传）与 `read_review_lfs_body_bounded`（保持 `Vec::new()` 增量读体，逐块累加超 `grant.size` 立即中止返回 `413`，EOF 不足返回 `400`，均零存储写入；trunk 保持原路径不变），同步 `docs/refactoring/protocol.md`、`docs/errors.md`、`docs/errors.en.md`；新增全部 8 个经真实 loopback `axum::serve` + 完整 `http_server::app()` 验证的 HTTP/1.1 + `h2c` `(new)` 具名单测，`fmt`/`clippy` 0 警告，`lfs_router::` 59/59、`integration_git_lfs` 7/7，ER-04 双 LFS smoke（review `10 passed, 0 failed`、storage-only `1 passed, 0 failed`）与双形态 OpenAPI diff 均为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 3 P2）。
 - **BRH-29（2026-11-30T03:56Z）：** `in-progress`/`locally-accepted`（`family child of REL-BRH-01（4/5）; plan release child of REL-BRH-G12`，本地提交 `1a8856a06afd14774fe56896182d5e36df304429`，PGP + DCO）；在 `src/ceres/lfs/handler.rs` 定义 `MAX_REVIEW_FALLBACK_LFS_BYTES = 32 * 1024 * 1024`，仅于 `Upload && is_review && object.size > 32 MiB` 分支先于 `new_lfs_object` 检查 `lfs_object_exists` 与 `lfs_upload_url`（未存储且回落直接返回对象级 `422`，零 `lfs_objects` 孤儿元数据、零 Redis 授权键；已存在大对象保持幂等、trunk 与 `s3compatible` 签名直传不受限）；在 `src/api/router/lfs_router.rs` `validate_review_put_content_length` 率先复核 `grant.size <= 32 MiB`（超限授权返回 `400` 零读体零写入）并强化 `checked_add`，同步 `docs/refactoring/protocol.md`、`docs/errors.md`、`docs/errors.en.md`；新增全部 7 个 `(new)` 具名单测，`fmt`/`clippy` 0 警告，`lfs_router::` 66/66、`ceres::lfs::handler::` 17/17、`integration_git_lfs` 7/7，ER-04 双 LFS smoke（review `10 passed, 0 failed`、storage-only `1 passed, 0 failed`）与双形态 OpenAPI diff 均为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 3 P2）。
 - **BRH-31（2026-11-30T04:21Z）：** `in-progress`/`locally-accepted`（`family child of REL-BRH-01（5/5）; plan release child of REL-BRH-G12`，本地提交 `74900650ed9da51923359faff2074af7ecdd303e`，PGP + DCO）；在 `src/api/router/lfs_router.rs` 为 `read_review_lfs_body_bounded` 新增预分配前 `body.size_hint().lower() > expected_len as u64` 413 预检（零分配、零 poll、零写入），并在已由 BRH-29 锁定的 `<= 32 MiB` 上界下改为 `Vec::with_capacity(expected_len)` 零重分配读体（保留逐块超限立即中止 poll 返 413 与 trunk 路径不变）；新增全部 4 个 `(new)` 具名单测，`fmt`/`clippy` 0 警告、`cargo build -p mega2` exit 0，`lfs_router::` 70/70、`integration_git_lfs` 7/7，ER-04 双 LFS smoke（review `10 passed, 0 failed`、storage-only `1 passed, 0 failed`）与双形态 OpenAPI diff 均为空；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 3 P2）。
-- **BRH-34（2026-11-30T04:33Z）：** `in-progress`/`locally-accepted`（`family checkpoint of REL-BRH-01; plan release child of REL-BRH-G12`，PGP + DCO 本地提交，提交哈希由下一卡回填）；核验 `REL-BRH-01` 五张子卡连续提交链 `b94c3d0`（`BRH-25`）→ `4285c9c`（`BRH-30`）→ `6d111d3`（`BRH-32`）→ `1a8856a`（`BRH-29`）→ `7490065`（`BRH-31`）均已 `locally-accepted` 且 ER-05 `PASS`；最终合并树聚合实测 `lfs_router::` 70/70、`ceres::lfs::handler::` 17/17、`integration_git_lfs` 7/7、ER-04 双 LFS smoke（review `10 passed, 0 failed`、storage-only `1 passed, 0 failed`）与双形态 OpenAPI（review 100 路由 `910a17a4…`、storage-only 37 路由 `f8c9e0b8…`）diff 均为空；仓外人工 `v0.45.0` release note 审阅稿（`<outside-repo>/scratch/release-notes-v0.45.0.md`，SHA-256 `fc9256ae…`）齐备全部必需段落且无自动生成套话；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
+- **BRH-34（2026-11-30T04:33Z）：** `in-progress`/`locally-accepted`（`family checkpoint of REL-BRH-01; plan release child of REL-BRH-G12`，本地提交 `2bae930a2aad5d0c02889553d2277f3b01a85284`，PGP + DCO）；核验 `REL-BRH-01` 五张子卡连续提交链 `b94c3d0`（`BRH-25`）→ `4285c9c`（`BRH-30`）→ `6d111d3`（`BRH-32`）→ `1a8856a`（`BRH-29`）→ `7490065`（`BRH-31`）均已 `locally-accepted` 且 ER-05 `PASS`；最终合并树聚合实测 `lfs_router::` 70/70、`ceres::lfs::handler::` 17/17、`integration_git_lfs` 7/7、ER-04 双 LFS smoke（review `10 passed, 0 failed`、storage-only `1 passed, 0 failed`）与双形态 OpenAPI（review 100 路由 `910a17a4…`、storage-only 37 路由 `f8c9e0b8…`）diff 均为空；仓外人工 `v0.45.0` release note 审阅稿（`<outside-repo>/scratch/release-notes-v0.45.0.md`，SHA-256 `fc9256ae…`）齐备全部必需段落且无自动生成套话；独立 ER-05 R2 `VERDICT: PASS`（0 P0 / 0 P1 / 0 P2）。
+- **BRH-21（2026-11-30T04:50Z）：** `in-progress`/`locally-accepted`（`plan release child of REL-BRH-G12`，M2 Phase B 末卡，PGP + DCO 本地提交，提交哈希由下一卡回填）；将 `src/config/validate.rs::validate_mst2_config` 扩展接收 `&PushPolicy`，在 `PushPolicy::Review && config.enabled && config.auth_token.is_none()` 时返回包含 `mst2.auth_token` 的 `MegaError::Other`（`storage-only` 无 token 实验模式保持不变），适配 2 处 review 测试夹具（`validate.rs:2606-2629`、`reload.rs:1314-1339`）与 `config_validate_mst2_checks_enabled_identity_and_configured_token`，新增全部 5 个 `(new)` 具名用例，同步更新 `src/config/model.rs`、`docs/architecture.md`、`docs/architecture.zh.md`、`docs/errors.md`、`docs/errors.en.md`；`fmt`/`rustfmt +nightly`（本卡 3 文件）/`clippy` 0 警告、`cargo build -p mega2` exit 0、`config::` 279/279、CLI `config validate` VER2/VER3/VER4 及 storage-only 对照均通过；独立 ER-05 `VERDICT: PASS`（0 P0 / 0 P1 / 3 P2）。
 
 ### 基线
 

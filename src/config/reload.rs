@@ -1317,6 +1317,7 @@ mod tests {
         current.mst2.enabled = true;
         current.mst2.publication_enabled = true;
         current.mst2.instance_uuid = Some("12345678-1234-4234-9234-123456789abc".into());
+        current.mst2.auth_token = Some("test-mst2-token".into());
         let handle = ConfigHandle::new(current);
         let before = handle.snapshot().unwrap();
         let mut candidate = before.as_ref().clone();

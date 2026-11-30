@@ -195,6 +195,10 @@ protocol message。两个变体原样映射为相应的 `ProtocolError` 变体�
 
 `storage-only`（`push_policy=trunk`）形态不适用上述 review 限制。
 
+## Review 形态 MST/2 配置校验错误（BRH-21）
+
+在 `push_policy=review` 形态下启用 `[mst2]`（`mst2.enabled = true`）时，`Config::validate`（作用于 `config validate` CLI 与 `AppContext::new` 启动路径）要求必须配置非空 `mst2.auth_token`；缺失时返回既有 `MegaError::Other`（`"mst2.auth_token is required when mst2.enabled is true in review mode"`），错误输出仅含字段名、不含任何凭据明文。`storage-only`（`push_policy=trunk`）形态继续保留无 token 实验模式。
+
 ## 响应安全
 
 - `ApiError` 只向客户端暴露 4xx 细节。

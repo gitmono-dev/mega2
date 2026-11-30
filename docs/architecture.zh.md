@@ -123,7 +123,7 @@ HTTP router 在 `server::http_server::app`（`src/server/http_server.rs:681`）�
 | Traces Git 传输 | `/.traces/<target_id>.git`（HTTP / SSH `refs/libra/traces`，支持 upload-pack 与 receive-pack） | `[traces].enabled`，需配置 `server_id` UUID；关闭时根命名空间返回 404 |
 | Traces API | `/api/v1/traces/*`（capabilities、targets/resolve、streams、sessions、checkpoints、search） | `[traces].enabled`，只在启用时挂载；运行时 OpenAPI 同步包含 |
 | 旧 Agent Capture（已退场） | `/api/v1/agent-capture`（永不挂载） | 表面与运行时已移除，loader 显式拒绝旧配置 |
-| MST/2 快照面 | `/api/v2` | nest 静态注册，handler 在 `[mst2].enabled` 为 false 时 fail-closed；切换需重启 |
+| MST/2 快照面 | `/api/v2` | nest 静态注册，handler 在 `[mst2].enabled` 为 false 时 fail-closed；`review` 形态启用 `[mst2]` 时必须配置 `[mst2].auth_token`（无 token 实验模式仅保留于 `storage-only`）；切换需重启 |
 | Swagger UI / OpenAPI | `/swagger-ui`、`/api/openapi.json` | 始终挂载；文档内容随形态裁剪 |
 
 端口、compose 栈与容器部署参数见 [`deploy-trunk.md`](./deploy-trunk.md)（本地 compose）与仓库根 `Dockerfile`（release 构建，默认 `service http --host 0.0.0.0 -p 8000`）。

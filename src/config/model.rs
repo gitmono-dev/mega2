@@ -1204,8 +1204,10 @@ pub struct Mst2Config {
     #[serde(default)]
     pub publication_enabled: bool,
     /// Bearer token required on every snapshot endpoint except
-    /// `capabilities` (spec 04 §1). Unset keeps the unauthenticated
-    /// lab-only mode: local evaluation stacks only, never a deployment.
+    /// `capabilities` (spec 04 §1). Mandatory when `mst2.enabled = true`
+    /// under `monorepo.push_policy = "review"` (BRH-21); under
+    /// `storage-only` (`push_policy = "trunk"`), leaving it unset keeps the
+    /// unauthenticated lab-only mode for local evaluation stacks only.
     #[serde(default)]
     pub auth_token: Option<String>,
 }
