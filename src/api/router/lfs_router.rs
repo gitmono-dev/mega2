@@ -49,13 +49,13 @@ use axum::{
     extract::{Path, Query, State},
     http::{
         HeaderMap, HeaderValue, Request, StatusCode,
-        header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, WWW_AUTHENTICATE},
+        header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, WWW_AUTHENTICATE},
     },
     response::Response,
 };
 use base64::Engine;
 use chrono::{Duration as ChronoDuration, Utc};
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use rand::RngExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -210,6 +210,69 @@ fn reject_non_identity_content_encoding(headers: &HeaderMap) -> Result<(), Box<R
         }
     }
     Ok(())
+}
+
+/// Validates the authorized size and any declared `Content-Length` header(s) on
+/// a review LFS object PUT before reading body bytes (BRH-32). Requests without
+/// `Content-Length` (such as `libra`'s HTTP/1.1 `Transfer-Encoding: chunked` or
+/// `h2c` streaming uploads) are permitted and bounded by `grant_size` during
+/// body reading instead of returning 411.
+fn validate_review_put_content_length(
+    headers: &HeaderMap,
+    grant_size: i64,
+) -> Result<usize, Box<Response<Body>>> {
+    let expected = usize::try_from(grant_size).map_err(|_| {
+        Box::new(lfs_error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid authorized LFS object size".to_owned(),
+        ))
+    })?;
+    let expected_u64 = expected as u64;
+    for raw in headers.get_all(CONTENT_LENGTH) {
+        let parsed = raw.to_str().ok().and_then(|s| s.trim().parse::<u64>().ok());
+        if parsed != Some(expected_u64) {
+            return Err(Box::new(lfs_error_response(
+                StatusCode::BAD_REQUEST,
+                "Content-Length does not match authorized LFS object size".to_owned(),
+            )));
+        }
+    }
+    Ok(expected)
+}
+
+/// Reads a review LFS PUT request body up to `expected_len` bytes using
+/// incremental `Vec::new()` growth (BRH-32; preallocation is deferred to BRH-31
+/// after BRH-29 locks the 32 MiB cap). Aborts immediately with `413` if any
+/// incoming chunk pushes the cumulative total past `expected_len`, or `400` if
+/// EOF arrives with fewer than `expected_len` bytes.
+async fn read_review_lfs_body_bounded(
+    body: Body,
+    expected_len: usize,
+) -> Result<Vec<u8>, Box<Response<Body>>> {
+    let mut buf = Vec::new();
+    let mut stream = body.into_data_stream();
+    while let Some(chunk_res) = stream.next().await {
+        let chunk = chunk_res.map_err(|e| {
+            Box::new(lfs_error_response(
+                StatusCode::BAD_REQUEST,
+                format!("failed to read LFS object request body: {e}"),
+            ))
+        })?;
+        if buf.len().saturating_add(chunk.len()) > expected_len {
+            return Err(Box::new(lfs_error_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "LFS object upload exceeds authorized size".to_owned(),
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    if buf.len() != expected_len {
+        return Err(Box::new(lfs_error_response(
+            StatusCode::BAD_REQUEST,
+            "LFS object upload body shorter than authorized size".to_owned(),
+        )));
+    }
+    Ok(buf)
 }
 
 async fn issue_review_fallback_upload_grants(
@@ -790,6 +853,7 @@ pub async fn lfs_download_object(
         (status = 400, description = "Bad request", content_type = "application/vnd.git-lfs+json"),
         (status = 401, description = "Unauthorized (review mode requires a valid upload grant)", content_type = "application/vnd.git-lfs+json"),
         (status = 404, description = "Object not found", content_type = "application/vnd.git-lfs+json"),
+        (status = 413, description = "Payload too large (review LFS object upload exceeds authorized size)", content_type = "application/vnd.git-lfs+json"),
         (status = 415, description = "Unsupported Content-Encoding on review LFS object upload", content_type = "application/vnd.git-lfs+json"),
         (status = 500, description = "Internal server error")
     ),
@@ -803,13 +867,14 @@ pub async fn lfs_upload_object(
 ) -> Result<Response<Body>, (StatusCode, String)> {
     // Under review morphology (push_policy != Trunk), both `/info/lfs/objects/{oid}`
     // and `/api/v1/lfs/objects/{oid}` require a valid `X-Mega-LFS-Upload-Grant`
-    // issued by `lfs_process_batch` (BRH-23/BRH-25) and reject any non-`identity`
-    // `Content-Encoding` with 415 (BRH-30) before reading any request body bytes
-    // or touching object storage, regardless of backend.
-    // Under trunk/storage-only morphology, the existing capability-URL model
-    // remains unchanged (ADR-BRH-02).
+    // issued by `lfs_process_batch` (BRH-23/BRH-25), reject any non-`identity`
+    // `Content-Encoding` with 415 (BRH-30), and enforce the authorized `grant.size`
+    // length bound (400/413 while preserving chunked/h2c uploads without
+    // `Content-Length`, BRH-32) before touching object storage, regardless of
+    // backend. Under trunk/storage-only morphology, the existing capability-URL
+    // model remains unchanged (ADR-BRH-02).
     let is_review = state.storage.config().monorepo.push_policy != PushPolicy::Trunk;
-    let _review_grant = if is_review {
+    let review_expected_len = if is_review {
         let grant = match verify_review_lfs_upload_grant(&state, req.headers(), &oid).await {
             Ok(record) => record,
             Err(resp) => return Ok(*resp),
@@ -817,7 +882,10 @@ pub async fn lfs_upload_object(
         if let Err(resp) = reject_non_identity_content_encoding(req.headers()) {
             return Ok(*resp);
         }
-        Some(grant)
+        match validate_review_put_content_length(req.headers(), grant.size) {
+            Ok(expected) => Some(expected),
+            Err(resp) => return Ok(*resp),
+        }
     } else {
         None
     };
@@ -827,21 +895,27 @@ pub async fn lfs_upload_object(
         ..Default::default()
     };
 
-    // Collect bytes asynchronously from the stream into a Vec<u8>
-    let body_bytes: Vec<u8> = req
-        .into_body()
-        .into_data_stream()
-        .try_fold(Vec::new(), |mut acc, chunk| async move {
-            acc.extend_from_slice(&chunk);
-            Ok(acc)
-        })
-        .await
-        .map_err(|e| {
-            (
-                StatusCode::BAD_REQUEST,
-                format!("failed to read LFS object request body: {e}"),
-            )
-        })?;
+    let body_bytes: Vec<u8> = if let Some(expected_len) = review_expected_len {
+        match read_review_lfs_body_bounded(req.into_body(), expected_len).await {
+            Ok(bytes) => bytes,
+            Err(resp) => return Ok(*resp),
+        }
+    } else {
+        // Trunk/storage-only path: collect bytes asynchronously unchanged.
+        req.into_body()
+            .into_data_stream()
+            .try_fold(Vec::new(), |mut acc, chunk| async move {
+                acc.extend_from_slice(&chunk);
+                Ok(acc)
+            })
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    format!("failed to read LFS object request body: {e}"),
+                )
+            })?
+    };
 
     let result = handler::lfs_upload_object(&state.storage.lfs_service, &req_obj, body_bytes).await;
     match result {
@@ -3292,6 +3366,433 @@ mod tests {
         );
         assert!(
             !state
+                .storage
+                .lfs_service
+                .obj_storage
+                .inner
+                .exists(&lfs_test_object_key(&oid))
+                .await
+                .unwrap()
+        );
+    }
+
+    struct LoopbackReviewServer {
+        _temp: tempfile::TempDir,
+        state: MonoApiServiceState,
+        addr: std::net::SocketAddr,
+        shutdown: Option<tokio::sync::oneshot::Sender<()>>,
+        handle: Option<tokio::task::JoinHandle<()>>,
+    }
+
+    impl Drop for LoopbackReviewServer {
+        fn drop(&mut self) {
+            if let Some(tx) = self.shutdown.take() {
+                let _ = tx.send(());
+            }
+            if let Some(handle) = self.handle.take() {
+                handle.abort();
+            }
+        }
+    }
+
+    async fn spawn_review_loopback(
+        obj_storage: Option<crate::jupiter::storage::object_storage::MegaObjectStorageWrapper>,
+    ) -> LoopbackReviewServer {
+        let (temp, state, router) = review_full_app(obj_storage).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback listener");
+        let addr = listener.local_addr().expect("listener local_addr");
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, router)
+                .with_graceful_shutdown(async {
+                    let _ = rx.await;
+                })
+                .await;
+        });
+        LoopbackReviewServer {
+            _temp: temp,
+            state,
+            addr,
+            shutdown: Some(tx),
+            handle: Some(handle),
+        }
+    }
+
+    async fn issue_batch_grant_http(
+        addr: std::net::SocketAddr,
+        pat: &str,
+        payload: &[u8],
+    ) -> (String, String) {
+        let oid = hex::encode(Sha256::digest(payload));
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .build()
+            .expect("build reqwest client");
+        let resp = client
+            .post(format!("http://{addr}/info/lfs/objects/batch"))
+            .header(AUTHORIZATION, format!("Bearer {pat}"))
+            .header(CONTENT_TYPE, LFS_CONTENT_TYPE)
+            .json(&serde_json::json!({
+                "operation": "upload",
+                "transfers": ["basic"],
+                "objects": [{ "oid": oid, "size": payload.len() as i64 }],
+            }))
+            .send()
+            .await
+            .expect("batch request over loopback");
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+        let batch: BatchResponse = resp.json().await.expect("parse BatchResponse");
+        let grant = batch.objects[0].actions.as_ref().unwrap()[&Action::Upload]
+            .header
+            .get(LFS_UPLOAD_GRANT_HEADER)
+            .expect("fallback grant header")
+            .clone();
+        (oid, grant)
+    }
+
+    async fn send_raw_http1(addr: std::net::SocketAddr, raw: &[u8]) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let mut stream = tokio::net::TcpStream::connect(addr)
+            .await
+            .expect("connect loopback tcp");
+        stream
+            .write_all(raw)
+            .await
+            .expect("write raw http1 request");
+        let mut resp_buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n =
+                tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut chunk))
+                    .await
+                    .expect("http1 response timeout")
+                    .expect("read http1 response");
+            if n == 0 {
+                break;
+            }
+            resp_buf.extend_from_slice(&chunk[..n]);
+            if resp_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                break;
+            }
+        }
+        let text = String::from_utf8_lossy(&resp_buf).into_owned();
+        let status_line = text.lines().next().expect("HTTP status line");
+        let code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .expect("status code")
+            .parse()
+            .expect("numeric status code");
+        (code, text)
+    }
+
+    fn encode_http1_chunked(chunks: &[&[u8]]) -> Vec<u8> {
+        let mut out = Vec::new();
+        for c in chunks {
+            out.extend_from_slice(format!("{:x}\r\n", c.len()).as_bytes());
+            out.extend_from_slice(c);
+            out.extend_from_slice(b"\r\n");
+        }
+        out.extend_from_slice(b"0\r\n\r\n");
+        out
+    }
+
+    #[tokio::test]
+    async fn review_put_http1_chunked_exact_size_succeeds() {
+        let srv = spawn_review_loopback(None).await;
+        let pat = "brh32-chunked-exact-pat";
+        insert_pat(&srv.state, 901, "alice", pat).await;
+        let payload = b"brh32-libra-compatible-chunked-upload".to_vec();
+        let (oid, grant) = issue_batch_grant_http(srv.addr, pat, &payload).await;
+
+        let mut raw = format!(
+            "PUT /info/lfs/objects/{oid} HTTP/1.1\r\n\
+             Host: {}\r\n\
+             {LFS_UPLOAD_GRANT_HEADER}: {grant}\r\n\
+             Transfer-Encoding: chunked\r\n\
+             Connection: close\r\n\r\n",
+            srv.addr
+        )
+        .into_bytes();
+        raw.extend_from_slice(&encode_http1_chunked(&[&payload[..12], &payload[12..]]));
+
+        let (code, _head) = send_raw_http1(srv.addr, &raw).await;
+        assert_eq!(code, 200);
+        let (mut stream, _) = srv
+            .state
+            .storage
+            .lfs_service
+            .obj_storage
+            .inner
+            .get_stream(&lfs_test_object_key(&oid))
+            .await
+            .expect("stored chunked object");
+        let mut stored = Vec::new();
+        while let Some(part) = stream.next().await {
+            stored.extend_from_slice(&part.expect("chunk bytes"));
+        }
+        assert_eq!(stored, payload);
+    }
+
+    #[tokio::test]
+    async fn review_put_http1_chunked_overrun_is_413() {
+        let srv = spawn_review_loopback(None).await;
+        let pat = "brh32-chunked-overrun-pat";
+        insert_pat(&srv.state, 902, "bob", pat).await;
+        let payload = b"0123456789abcdef".to_vec();
+        let (oid, grant) = issue_batch_grant_http(srv.addr, pat, &payload).await;
+
+        let mut raw = format!(
+            "PUT /info/lfs/objects/{oid} HTTP/1.1\r\n\
+             Host: {}\r\n\
+             {LFS_UPLOAD_GRANT_HEADER}: {grant}\r\n\
+             Transfer-Encoding: chunked\r\n\
+             Connection: close\r\n\r\n",
+            srv.addr
+        )
+        .into_bytes();
+        raw.extend_from_slice(&encode_http1_chunked(&[&payload[..], b"EXTRA"]));
+
+        let (code, head) = send_raw_http1(srv.addr, &raw).await;
+        assert_eq!(code, 413);
+        assert!(!head.to_ascii_lowercase().contains("www-authenticate"));
+    }
+
+    #[tokio::test]
+    async fn review_put_h2c_overrun_is_413() {
+        let srv = spawn_review_loopback(None).await;
+        let pat = "brh32-h2c-overrun-pat";
+        insert_pat(&srv.state, 903, "carol", pat).await;
+        let payload = b"0123456789abcdef".to_vec();
+        let (oid, grant) = issue_batch_grant_http(srv.addr, pat, &payload).await;
+
+        let h2_client = reqwest::Client::builder()
+            .http2_prior_knowledge()
+            .no_proxy()
+            .build()
+            .expect("build h2c reqwest client");
+        let body_stream = futures::stream::iter(vec![
+            Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from_static(b"0123456789abcdef")),
+            Ok::<bytes::Bytes, std::io::Error>(bytes::Bytes::from_static(b"overflow-bytes")),
+        ]);
+        let resp = h2_client
+            .put(format!("http://{}/info/lfs/objects/{oid}", srv.addr))
+            .header(LFS_UPLOAD_GRANT_HEADER, grant)
+            .body(reqwest::Body::wrap_stream(body_stream))
+            .send()
+            .await
+            .expect("h2c PUT request");
+        assert_eq!(resp.version(), reqwest::Version::HTTP_2);
+        assert_eq!(resp.status(), reqwest::StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(!resp.headers().contains_key(WWW_AUTHENTICATE));
+    }
+
+    #[tokio::test]
+    async fn review_put_mismatched_cl_is_400() {
+        let srv = spawn_review_loopback(None).await;
+        let pat = "brh32-mismatched-cl-pat";
+        insert_pat(&srv.state, 904, "dave", pat).await;
+        let payload = b"brh32-exact-size-18".to_vec();
+        let (oid, grant) = issue_batch_grant_http(srv.addr, pat, &payload).await;
+
+        // Larger Content-Length than grant.size
+        let mut raw_larger = format!(
+            "PUT /info/lfs/objects/{oid} HTTP/1.1\r\n\
+             Host: {}\r\n\
+             {LFS_UPLOAD_GRANT_HEADER}: {grant}\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            srv.addr,
+            payload.len() + 5
+        )
+        .into_bytes();
+        raw_larger.extend_from_slice(&payload);
+        raw_larger.extend_from_slice(b"12345");
+        let (code_larger, head_larger) = send_raw_http1(srv.addr, &raw_larger).await;
+        assert_eq!(code_larger, 400);
+        assert!(
+            !head_larger
+                .to_ascii_lowercase()
+                .contains("www-authenticate")
+        );
+
+        // Smaller Content-Length than grant.size
+        let mut raw_smaller = format!(
+            "PUT /api/v1/lfs/objects/{oid} HTTP/1.1\r\n\
+             Host: {}\r\n\
+             {LFS_UPLOAD_GRANT_HEADER}: {grant}\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            srv.addr,
+            payload.len() - 4
+        )
+        .into_bytes();
+        raw_smaller.extend_from_slice(&payload[..payload.len() - 4]);
+        let (code_smaller, _) = send_raw_http1(srv.addr, &raw_smaller).await;
+        assert_eq!(code_smaller, 400);
+    }
+
+    #[tokio::test]
+    async fn review_put_chunked_underflow_is_400() {
+        let srv = spawn_review_loopback(None).await;
+        let pat = "brh32-underflow-pat";
+        insert_pat(&srv.state, 905, "eve", pat).await;
+        let payload = b"brh32-underflow-full-body".to_vec();
+        let (oid, grant) = issue_batch_grant_http(srv.addr, pat, &payload).await;
+
+        let mut raw = format!(
+            "PUT /info/lfs/objects/{oid} HTTP/1.1\r\n\
+             Host: {}\r\n\
+             {LFS_UPLOAD_GRANT_HEADER}: {grant}\r\n\
+             Transfer-Encoding: chunked\r\n\
+             Connection: close\r\n\r\n",
+            srv.addr
+        )
+        .into_bytes();
+        raw.extend_from_slice(&encode_http1_chunked(&[&payload[..10]]));
+
+        let (code, head) = send_raw_http1(srv.addr, &raw).await;
+        assert_eq!(code, 400);
+        assert!(!head.to_ascii_lowercase().contains("www-authenticate"));
+    }
+
+    #[tokio::test]
+    async fn review_put_tcp_exact_cl_bounds_body() {
+        let srv = spawn_review_loopback(None).await;
+        let pat = "brh32-tcp-cl-bound-pat";
+        insert_pat(&srv.state, 906, "frank", pat).await;
+        let payload = b"brh32-exact-cl-payload".to_vec();
+        let (oid, grant) = issue_batch_grant_http(srv.addr, pat, &payload).await;
+
+        let mut raw = format!(
+            "PUT /info/lfs/objects/{oid} HTTP/1.1\r\n\
+             Host: {}\r\n\
+             {LFS_UPLOAD_GRANT_HEADER}: {grant}\r\n\
+             Content-Length: {}\r\n\r\n",
+            srv.addr,
+            payload.len()
+        )
+        .into_bytes();
+        raw.extend_from_slice(&payload);
+        // Trailing malformed bytes on the same TCP connection after Content-Length boundary.
+        raw.extend_from_slice(b"NOT_A_VALID_HTTP_REQUEST_GARBAGE\r\n\r\n");
+
+        let (code, _head) = send_raw_http1(srv.addr, &raw).await;
+        assert_eq!(code, 200);
+        let (mut stream, meta) = srv
+            .state
+            .storage
+            .lfs_service
+            .obj_storage
+            .inner
+            .get_stream(&lfs_test_object_key(&oid))
+            .await
+            .expect("stored object");
+        let mut stored = Vec::new();
+        while let Some(part) = stream.next().await {
+            stored.extend_from_slice(&part.expect("object bytes"));
+        }
+        assert_eq!(meta.size as usize, payload.len());
+        assert_eq!(stored.len(), payload.len());
+        assert_eq!(stored, payload);
+    }
+
+    #[tokio::test]
+    async fn review_put_413_writes_nothing() {
+        use std::sync::atomic::Ordering;
+
+        let (counted_store, put_calls) = CountingObjectStorage::wrap(
+            crate::jupiter::storage::object_storage::mock_object_storage(),
+        );
+        let srv = spawn_review_loopback(Some(counted_store)).await;
+        let pat = "brh32-413-zero-write-pat";
+        insert_pat(&srv.state, 907, "grace", pat).await;
+        let payload = b"0123456789".to_vec();
+        let (oid, grant) = issue_batch_grant_http(srv.addr, pat, &payload).await;
+
+        let mut raw = format!(
+            "PUT /info/lfs/objects/{oid} HTTP/1.1\r\n\
+             Host: {}\r\n\
+             {LFS_UPLOAD_GRANT_HEADER}: {grant}\r\n\
+             Transfer-Encoding: chunked\r\n\
+             Connection: close\r\n\r\n",
+            srv.addr
+        )
+        .into_bytes();
+        raw.extend_from_slice(&encode_http1_chunked(&[&payload[..], b"overflow"]));
+
+        let (code, _) = send_raw_http1(srv.addr, &raw).await;
+        assert_eq!(code, 413);
+        assert_eq!(
+            put_calls.load(Ordering::SeqCst),
+            0,
+            "413-rejected PUT must never write to object storage"
+        );
+        assert!(
+            !srv.state
+                .storage
+                .lfs_service
+                .obj_storage
+                .inner
+                .exists(&lfs_test_object_key(&oid))
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn review_put_400_writes_nothing() {
+        use std::sync::atomic::Ordering;
+
+        let (counted_store, put_calls) = CountingObjectStorage::wrap(
+            crate::jupiter::storage::object_storage::mock_object_storage(),
+        );
+        let srv = spawn_review_loopback(Some(counted_store)).await;
+        let pat = "brh32-400-zero-write-pat";
+        insert_pat(&srv.state, 908, "heidi", pat).await;
+        let payload = b"brh32-400-zero-write-body".to_vec();
+        let (oid, grant) = issue_batch_grant_http(srv.addr, pat, &payload).await;
+
+        // Mismatched Content-Length -> 400
+        let mut raw_cl = format!(
+            "PUT /info/lfs/objects/{oid} HTTP/1.1\r\n\
+             Host: {}\r\n\
+             {LFS_UPLOAD_GRANT_HEADER}: {grant}\r\n\
+             Content-Length: {}\r\n\
+             Connection: close\r\n\r\n",
+            srv.addr,
+            payload.len() + 3
+        )
+        .into_bytes();
+        raw_cl.extend_from_slice(&payload);
+        raw_cl.extend_from_slice(b"xyz");
+        let (code_cl, _) = send_raw_http1(srv.addr, &raw_cl).await;
+        assert_eq!(code_cl, 400);
+
+        // Chunked underflow -> 400
+        let mut raw_under = format!(
+            "PUT /api/v1/lfs/objects/{oid} HTTP/1.1\r\n\
+             Host: {}\r\n\
+             {LFS_UPLOAD_GRANT_HEADER}: {grant}\r\n\
+             Transfer-Encoding: chunked\r\n\
+             Connection: close\r\n\r\n",
+            srv.addr
+        )
+        .into_bytes();
+        raw_under.extend_from_slice(&encode_http1_chunked(&[&payload[..5]]));
+        let (code_under, _) = send_raw_http1(srv.addr, &raw_under).await;
+        assert_eq!(code_under, 400);
+
+        assert_eq!(
+            put_calls.load(Ordering::SeqCst),
+            0,
+            "400-rejected PUTs must never write to object storage"
+        );
+        assert!(
+            !srv.state
                 .storage
                 .lfs_service
                 .obj_storage
