@@ -123,10 +123,16 @@ ssh_receive_pack = false
 # report_timeout_seconds = 60
 # exit_timeout_seconds = 15
 # diagnostic_budget_bytes = 4096
+# poll_interval_seconds = 60  # range 10..=3600; restart-required
 # [[github_sync.bindings]]
 # id = "core"
 # path = "/project/core"
 # remote = "example/core"
+# [[github_sync.operator_tokens]]  # restart-required (never hot-reloaded)
+# name = "ops-readonly"
+# token = "${{file:/run/secrets/github_sync_ops_token}}"
+# bindings = ["core"]   # or ["*"] for all configured bindings; never implies actions
+# actions = ["status"]  # subset of: status, abort, cursor_reset, force; empty denies all
 
 "#
     )

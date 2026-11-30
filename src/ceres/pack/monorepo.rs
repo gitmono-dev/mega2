@@ -8,30 +8,46 @@ use std::{
 };
 
 use async_trait::async_trait;
-use futures::TryStreamExt;
+use futures::{StreamExt, TryStreamExt};
 use git_internal::{
     errors::GitError,
     hash::{HashKind, ObjectHash},
     internal::{
         metadata::{EntryMeta, MetaAttached},
-        object::{blob::Blob, commit::Commit, tree::Tree, types::ObjectType},
+        object::{
+            ObjectTrait,
+            blob::Blob,
+            commit::Commit,
+            tree::{Tree, TreeItemMode},
+            types::ObjectType,
+        },
         pack::{encode::PackEncoder, entry::Entry},
     },
 };
 use sea_orm::{DatabaseTransaction, TransactionTrait};
-use tokio::sync::{RwLock, mpsc};
+use tokio::{
+    sync::{RwLock, Semaphore, mpsc},
+    task::JoinSet,
+};
 use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
-    callisto::sea_orm_active_enums::RefTypeEnum,
+    callisto::{mega_commit, mega_tree, sea_orm_active_enums::RefTypeEnum},
     ceres::{
         api_service::{cache::GitObjectCache, mono_api_service::MonoApiService},
         code_edit::{model::collect_cl_chain, on_push::OnpushCodeEdit},
         merge_checker::MAX_CL_CHAIN_COMMITS,
         model::change_list::ClDiffFile,
         pack::{
-            RepoHandler,
+            PackStreamError, RepoHandler, ReportedPackStream,
             api_tip_lander::{land_api_tip_push, trunk_nff_align_message},
+            bounded_encoder::{
+                BlobBudget, BoundedEncodeCompletion, BoundedPackEncoder, BudgetedEntry,
+                EncodeBudgetTracker, PACK_ENTRY_QUEUE_SLOTS, PACK_FOLD_CONCURRENCY,
+                PACK_MAX_BLOB_BYTES, PACK_MAX_ENCODE_BYTES, PACK_MAX_INFLIGHT_BLOB_BYTES,
+                PACK_OUTPUT_QUEUE_SLOTS,
+            },
             path_policy,
             push_chain::{self, PushChain, PushChainResolution},
         },
@@ -48,7 +64,10 @@ use crate::{
     },
     jupiter::{
         service::push_queue_service::PushPayload,
-        storage::{Storage, base_storage::StorageConnector, blob_path_index::BlobPathIndexMode},
+        storage::{
+            Storage, base_storage::StorageConnector, blob_path_index::BlobPathIndexMode,
+            mono_storage::MonoStorage,
+        },
         utils::converter::{
             FromMegaModel, commit_from_mega_model_with_kind, tree_from_mega_model_with_kind,
         },
@@ -638,6 +657,27 @@ impl RepoHandler for Monorepo {
         drop(entry_tx);
 
         Ok(ReceiverStream::new(stream_rx))
+    }
+
+    async fn incremental_pack_reported(
+        &self,
+        want: Vec<String>,
+        have: Vec<String>,
+    ) -> Result<ReportedPackStream, GitError> {
+        let hash_kind = self.object_hash_kind()?;
+        validate_reported_pack_oids(hash_kind, &want, &have)?;
+        let backend = Arc::new(MonorepoReportedBackend {
+            storage: self.storage.clone(),
+        });
+        Ok(spawn_reported_pack_stream(
+            backend,
+            hash_kind,
+            want,
+            have,
+            ReportedPackLimits::default_q6b(),
+            #[cfg(test)]
+            ReportedPackHooks::default(),
+        ))
     }
 
     async fn get_trees_by_hashes(&self, hashes: Vec<String>) -> Result<Vec<Tree>, MegaError> {
@@ -1384,6 +1424,1173 @@ impl Monorepo {
         let api_service: MonoApiService = self.into();
         api_service.cl_files_list(old_files, new_files).await
     }
+}
+
+/// Default Q6b incremental commit-walk limit (`have = [last_pushed]`).
+pub(crate) const PACK_MAX_WALK_COMMITS_INCREMENTAL: usize = 4096;
+/// Default Q6b full-history commit-walk limit (`have = []` or cursor fallback).
+pub(crate) const PACK_MAX_WALK_COMMITS_FULL: usize = 65536;
+/// Default Q6b tracked object-id set limit across `exist_objs` / `counted_obj`.
+pub(crate) const PACK_MAX_OBJECT_IDS: usize = 1_000_000;
+
+/// Q6b reported pack resource limits (`OX-09`, `OX-66`, `OX-151`, `OX-27`, `OX-178`).
+#[derive(Debug, Clone)]
+pub(crate) struct ReportedPackLimits {
+    pub(crate) max_walk_commits_incremental: usize,
+    pub(crate) max_walk_commits_full: usize,
+    pub(crate) max_object_ids: usize,
+    pub(crate) entry_queue_slots: usize,
+    pub(crate) fold_concurrency: usize,
+    pub(crate) output_queue_slots: usize,
+    pub(crate) max_blob_bytes: usize,
+    pub(crate) max_inflight_blob_bytes: usize,
+    pub(crate) max_encode_bytes: usize,
+}
+
+impl ReportedPackLimits {
+    pub(crate) fn default_q6b() -> Self {
+        Self {
+            max_walk_commits_incremental: PACK_MAX_WALK_COMMITS_INCREMENTAL,
+            max_walk_commits_full: PACK_MAX_WALK_COMMITS_FULL,
+            max_object_ids: PACK_MAX_OBJECT_IDS,
+            entry_queue_slots: PACK_ENTRY_QUEUE_SLOTS,
+            fold_concurrency: PACK_FOLD_CONCURRENCY,
+            output_queue_slots: PACK_OUTPUT_QUEUE_SLOTS,
+            max_blob_bytes: PACK_MAX_BLOB_BYTES,
+            max_inflight_blob_bytes: PACK_MAX_INFLIGHT_BLOB_BYTES,
+            max_encode_bytes: PACK_MAX_ENCODE_BYTES,
+        }
+    }
+}
+
+/// Raw storage lookup surface wrapped by [`ReportedStorageLookup`] (`OX-187`).
+#[async_trait]
+pub(crate) trait ReportedStorageBackend: Send + Sync + 'static {
+    async fn get_commits_by_hashes(
+        &self,
+        hashes: &[String],
+    ) -> Result<Vec<mega_commit::Model>, MegaError>;
+
+    async fn get_commit_by_hash(&self, hash: &str)
+    -> Result<Option<mega_commit::Model>, MegaError>;
+
+    async fn get_trees_by_hashes(
+        &self,
+        hashes: Vec<String>,
+    ) -> Result<Vec<mega_tree::Model>, MegaError>;
+}
+
+/// Blob streaming + metadata surface for the reported monorepo producer.
+#[async_trait]
+pub(crate) trait ReportedPackBackend: ReportedStorageBackend {
+    async fn get_blobs_stream(
+        &self,
+        hashes: Vec<String>,
+    ) -> Result<MultiObjectByteStream<'_>, MegaError>;
+
+    async fn get_blob_metadata(
+        &self,
+        hashes: Vec<String>,
+    ) -> Result<HashMap<String, EntryMeta>, MegaError>;
+}
+
+#[async_trait]
+impl ReportedStorageBackend for MonoStorage {
+    async fn get_commits_by_hashes(
+        &self,
+        hashes: &[String],
+    ) -> Result<Vec<mega_commit::Model>, MegaError> {
+        let hashes_vec = hashes.to_vec();
+        MonoStorage::get_commits_by_hashes(self, &hashes_vec).await
+    }
+
+    async fn get_commit_by_hash(
+        &self,
+        hash: &str,
+    ) -> Result<Option<mega_commit::Model>, MegaError> {
+        MonoStorage::get_commit_by_hash(self, hash).await
+    }
+
+    async fn get_trees_by_hashes(
+        &self,
+        hashes: Vec<String>,
+    ) -> Result<Vec<mega_tree::Model>, MegaError> {
+        MonoStorage::get_trees_by_hashes(self, hashes).await
+    }
+}
+
+struct MonorepoReportedBackend {
+    storage: Storage,
+}
+
+#[async_trait]
+impl ReportedStorageBackend for MonorepoReportedBackend {
+    async fn get_commits_by_hashes(
+        &self,
+        hashes: &[String],
+    ) -> Result<Vec<mega_commit::Model>, MegaError> {
+        let hashes_vec = hashes.to_vec();
+        self.storage
+            .mono_storage()
+            .get_commits_by_hashes(&hashes_vec)
+            .await
+    }
+
+    async fn get_commit_by_hash(
+        &self,
+        hash: &str,
+    ) -> Result<Option<mega_commit::Model>, MegaError> {
+        self.storage.mono_storage().get_commit_by_hash(hash).await
+    }
+
+    async fn get_trees_by_hashes(
+        &self,
+        hashes: Vec<String>,
+    ) -> Result<Vec<mega_tree::Model>, MegaError> {
+        self.storage
+            .mono_storage()
+            .get_trees_by_hashes(hashes)
+            .await
+    }
+}
+
+#[async_trait]
+impl ReportedPackBackend for MonorepoReportedBackend {
+    async fn get_blobs_stream(
+        &self,
+        hashes: Vec<String>,
+    ) -> Result<MultiObjectByteStream<'_>, MegaError> {
+        Ok(self.storage.git_service.get_objects_stream(hashes))
+    }
+
+    async fn get_blob_metadata(
+        &self,
+        hashes: Vec<String>,
+    ) -> Result<HashMap<String, EntryMeta>, MegaError> {
+        let models = self
+            .storage
+            .mono_storage()
+            .get_mega_blobs_by_hashes(hashes)
+            .await?;
+        let map = models
+            .into_iter()
+            .map(|blob| {
+                (
+                    blob.blob_id.clone(),
+                    EntryMeta {
+                        pack_id: Some(blob.pack_id.clone()),
+                        pack_offset: Some(blob.pack_offset as usize),
+                        file_path: Some(blob.file_path.clone()),
+                        is_delta: Some(blob.is_delta_in_pack),
+                        crc32: None,
+                    },
+                )
+            })
+            .collect();
+        Ok(map)
+    }
+}
+
+/// Typed storage lookup adapter for the reported pack path (`OX-187`).
+///
+/// Maps all three storage reads (`get_commits_by_hashes`, `get_commit_by_hash`,
+/// `get_trees_by_hashes`) and model conversions into [`PackStreamError::Storage`]
+/// without `unwrap` or `expect`. Live `incremental_pack` does not use this adapter.
+pub(crate) struct ReportedStorageLookup<B> {
+    backend: Arc<B>,
+    hash_kind: HashKind,
+}
+
+impl<B: ReportedStorageBackend> ReportedStorageLookup<B> {
+    pub(crate) fn new(backend: Arc<B>, hash_kind: HashKind) -> Self {
+        Self { backend, hash_kind }
+    }
+
+    pub(crate) async fn get_commits_by_hashes(
+        &self,
+        hashes: &[String],
+    ) -> Result<Vec<Commit>, PackStreamError> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let models = self
+            .backend
+            .get_commits_by_hashes(hashes)
+            .await
+            .map_err(|e| PackStreamError::Storage(format!("get_commits_by_hashes failed: {e}")))?;
+        models
+            .into_iter()
+            .map(|model| {
+                commit_from_mega_model_with_kind(model, self.hash_kind).map_err(|e| {
+                    PackStreamError::Storage(format!("decode commit model failed: {e}"))
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) async fn get_commit_by_hash(
+        &self,
+        hash: &str,
+    ) -> Result<Option<Commit>, PackStreamError> {
+        let model = self.backend.get_commit_by_hash(hash).await.map_err(|e| {
+            PackStreamError::Storage(format!("get_commit_by_hash({hash}) failed: {e}"))
+        })?;
+        match model {
+            Some(m) => commit_from_mega_model_with_kind(m, self.hash_kind)
+                .map(Some)
+                .map_err(|e| PackStreamError::Storage(format!("decode commit {hash} failed: {e}"))),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) async fn get_trees_by_hashes(
+        &self,
+        hashes: Vec<String>,
+    ) -> Result<Vec<Tree>, PackStreamError> {
+        if hashes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let models = self
+            .backend
+            .get_trees_by_hashes(hashes)
+            .await
+            .map_err(|e| PackStreamError::Storage(format!("get_trees_by_hashes failed: {e}")))?;
+        models
+            .into_iter()
+            .map(|model| {
+                tree_from_mega_model_with_kind(model, self.hash_kind)
+                    .map_err(|e| PackStreamError::Storage(format!("decode tree model failed: {e}")))
+            })
+            .collect()
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ReportedEncoderFault {
+    CloseSenderBeforeTrailer,
+    ProducerJoinFail,
+    EncoderPanicAfterTrailer,
+    EncoderUnexpectedCancel,
+}
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ReportedPackHooks {
+    pub(crate) tracker: Option<Arc<EncodeBudgetTracker>>,
+    pub(crate) blob_budget: Option<Arc<BlobBudget>>,
+    pub(crate) on_entry_start: Option<crate::ceres::pack::bounded_encoder::EntryStartObserver>,
+    pub(crate) on_fold_spawn: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(crate) on_entry_enqueued: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(crate) on_walk_done: Option<Arc<dyn Fn(bool, usize) + Send + Sync>>,
+    pub(crate) gate_encoder_recv: Option<Arc<tokio::sync::Notify>>,
+    pub(crate) encoder_fault: Option<ReportedEncoderFault>,
+}
+
+fn validate_reported_pack_oids(
+    hash_kind: HashKind,
+    want: &[String],
+    have: &[String],
+) -> Result<(), GitError> {
+    if want.is_empty() {
+        return Err(GitError::CustomError(
+            "reported pack requires at least one want OID".to_string(),
+        ));
+    }
+    for oid in want {
+        ObjectHash::from_hex_for_kind(hash_kind, oid)
+            .map_err(|e| GitError::CustomError(format!("malformed want OID '{oid}': {e}")))?;
+    }
+    for oid in have {
+        ObjectHash::from_hex_for_kind(hash_kind, oid)
+            .map_err(|e| GitError::CustomError(format!("malformed have OID '{oid}': {e}")))?;
+    }
+    Ok(())
+}
+
+struct ReportedWalkPlan {
+    want_commits: Vec<Commit>,
+    want_trees: HashMap<ObjectHash, Tree>,
+    exist_objs: HashSet<String>,
+    obj_num: usize,
+    is_full: bool,
+}
+
+fn insert_bounded_object_id(
+    set: &mut HashSet<String>,
+    other_len: usize,
+    id: String,
+    cap: usize,
+) -> Result<bool, PackStreamError> {
+    if set.contains(&id) {
+        return Ok(false);
+    }
+    if set.len().saturating_add(other_len) >= cap {
+        return Err(PackStreamError::Encode(format!(
+            "reported pack object-id set exceeded cap {cap}"
+        )));
+    }
+    Ok(set.insert(id))
+}
+
+async fn plan_reported_walk<B: ReportedStorageBackend>(
+    lookup: &ReportedStorageLookup<B>,
+    want: &[String],
+    have: &[String],
+    limits: &ReportedPackLimits,
+    cancel: &CancellationToken,
+) -> Result<ReportedWalkPlan, PackStreamError> {
+    if cancel.is_cancelled() {
+        return Err(PackStreamError::Canceled(
+            "reported walk canceled before start".to_string(),
+        ));
+    }
+
+    // Deduplicate have/want while preserving order.
+    let mut unique_have = Vec::new();
+    let mut have_dedup = HashSet::new();
+    for h in have {
+        if have_dedup.insert(h.clone()) {
+            unique_have.push(h.clone());
+        }
+    }
+
+    let mut unique_want = Vec::new();
+    let mut want_dedup = HashSet::new();
+    for w in want {
+        if want_dedup.insert(w.clone()) {
+            unique_want.push(w.clone());
+        }
+    }
+
+    // Q6b OX-28: only locally present cursor tips qualify as sync `have`;
+    // any missing cursor tip invalidates incremental have and falls back to full.
+    let (effective_have, have_commits, is_full) = if unique_have.is_empty() {
+        (HashSet::new(), Vec::new(), true)
+    } else {
+        let found = lookup.get_commits_by_hashes(&unique_have).await?;
+        let found_ids: HashSet<String> = found.iter().map(|c| c.id.to_string()).collect();
+        if found_ids.len() == unique_have.len() {
+            (found_ids, found, false)
+        } else {
+            (HashSet::new(), Vec::new(), true)
+        }
+    };
+
+    let walk_cap = if is_full {
+        limits.max_walk_commits_full
+    } else {
+        limits.max_walk_commits_incremental
+    };
+
+    let mut want_commits = lookup.get_commits_by_hashes(&unique_want).await?;
+    let loaded_wants: HashSet<String> = want_commits.iter().map(|c| c.id.to_string()).collect();
+    if loaded_wants.len() != unique_want.len() {
+        return Err(PackStreamError::Storage(
+            "wanted commit missing from local storage".to_string(),
+        ));
+    }
+    if want_commits.len() > walk_cap {
+        return Err(PackStreamError::Encode(format!(
+            "want commit count {} exceeds walk cap {walk_cap}",
+            want_commits.len()
+        )));
+    }
+
+    let mut seen_commits = loaded_wants;
+    let mut traversal_list = want_commits.clone();
+    while let Some(commit) = traversal_list.pop() {
+        if cancel.is_cancelled() {
+            return Err(PackStreamError::Canceled(
+                "reported commit walk canceled".to_string(),
+            ));
+        }
+        for parent_oid in commit.parent_commit_ids {
+            let parent_id = parent_oid.to_string();
+            if !effective_have.contains(&parent_id) && seen_commits.insert(parent_id.clone()) {
+                if want_commits.len() >= walk_cap {
+                    return Err(PackStreamError::Encode(format!(
+                        "reported commit walk exceeded cap {walk_cap} (full={is_full})"
+                    )));
+                }
+                let parent = lookup
+                    .get_commit_by_hash(&parent_id)
+                    .await?
+                    .ok_or_else(|| {
+                        PackStreamError::Storage(format!(
+                            "required ancestor commit {parent_id} missing from storage"
+                        ))
+                    })?;
+                want_commits.push(parent.clone());
+                traversal_list.push(parent);
+            }
+        }
+    }
+
+    // Deduplicate commit root trees and enforce walk_cap on trees as well.
+    let mut want_tree_ids = Vec::new();
+    let mut want_tree_dedup = HashSet::new();
+    for c in &want_commits {
+        let tid = c.tree_id.to_string();
+        if want_tree_dedup.insert(tid.clone()) {
+            want_tree_ids.push(tid);
+        }
+    }
+    if want_tree_ids.len() > walk_cap {
+        return Err(PackStreamError::Encode(format!(
+            "want tree count {} exceeds walk cap {walk_cap}",
+            want_tree_ids.len()
+        )));
+    }
+    let want_trees: HashMap<ObjectHash, Tree> = lookup
+        .get_trees_by_hashes(want_tree_ids)
+        .await?
+        .into_iter()
+        .map(|t| (t.id, t))
+        .collect();
+    for c in &want_commits {
+        if !want_trees.contains_key(&c.tree_id) {
+            return Err(PackStreamError::Storage(format!(
+                "commit {} root tree {} missing from storage",
+                c.id, c.tree_id
+            )));
+        }
+    }
+
+    // Populate exist_objs from have commits' trees (iterative, bounded by max_object_ids).
+    let mut exist_objs: HashSet<String> = HashSet::new();
+    if !have_commits.is_empty() {
+        let mut have_tree_ids = Vec::new();
+        let mut have_tree_dedup = HashSet::new();
+        for hc in &have_commits {
+            let tid = hc.tree_id.to_string();
+            if have_tree_dedup.insert(tid.clone()) {
+                have_tree_ids.push(tid);
+            }
+        }
+        let have_trees = lookup.get_trees_by_hashes(have_tree_ids).await?;
+        let mut stack = Vec::new();
+        for t in have_trees {
+            if insert_bounded_object_id(
+                &mut exist_objs,
+                0,
+                t.id.to_string(),
+                limits.max_object_ids,
+            )? {
+                stack.push(t);
+            }
+        }
+        while let Some(tree) = stack.pop() {
+            if cancel.is_cancelled() {
+                return Err(PackStreamError::Canceled(
+                    "reported have-tree walk canceled".to_string(),
+                ));
+            }
+            let mut child_tree_ids = Vec::new();
+            for item in &tree.tree_items {
+                let hash = item.id.to_string();
+                if insert_bounded_object_id(
+                    &mut exist_objs,
+                    0,
+                    hash.clone(),
+                    limits.max_object_ids,
+                )? && item.mode == TreeItemMode::Tree
+                {
+                    child_tree_ids.push(hash);
+                }
+            }
+            if !child_tree_ids.is_empty() {
+                let subtrees = lookup.get_trees_by_hashes(child_tree_ids).await?;
+                stack.extend(subtrees);
+            }
+        }
+    }
+
+    // Count exact objects to emit (trees + blobs + want_commits) under max_object_ids.
+    let mut counted_obj: HashSet<String> = HashSet::new();
+    let mut obj_num: usize = want_commits.len();
+    for c in &want_commits {
+        if cancel.is_cancelled() {
+            return Err(PackStreamError::Canceled(
+                "reported count walk canceled".to_string(),
+            ));
+        }
+        let root_tid = c.tree_id.to_string();
+        if exist_objs.contains(&root_tid) {
+            continue;
+        }
+        if !insert_bounded_object_id(
+            &mut counted_obj,
+            exist_objs.len(),
+            root_tid,
+            limits.max_object_ids,
+        )? {
+            continue;
+        }
+        let Some(root_tree) = want_trees.get(&c.tree_id) else {
+            return Err(PackStreamError::Storage(format!(
+                "commit {} tree {} missing",
+                c.id, c.tree_id
+            )));
+        };
+        let mut stack = vec![root_tree.clone()];
+        while let Some(tree) = stack.pop() {
+            if cancel.is_cancelled() {
+                return Err(PackStreamError::Canceled(
+                    "reported count traversal canceled".to_string(),
+                ));
+            }
+            obj_num = obj_num.saturating_add(1);
+            let mut child_tree_ids = Vec::new();
+            let mut child_blob_count = 0usize;
+            for item in &tree.tree_items {
+                let hash = item.id.to_string();
+                if exist_objs.contains(&hash) {
+                    continue;
+                }
+                if insert_bounded_object_id(
+                    &mut counted_obj,
+                    exist_objs.len(),
+                    hash.clone(),
+                    limits.max_object_ids,
+                )? {
+                    if item.mode == TreeItemMode::Tree {
+                        child_tree_ids.push(hash);
+                    } else {
+                        child_blob_count += 1;
+                    }
+                }
+            }
+            obj_num = obj_num.saturating_add(child_blob_count);
+            if !child_tree_ids.is_empty() {
+                let expected = child_tree_ids.len();
+                let subtrees = lookup.get_trees_by_hashes(child_tree_ids).await?;
+                if subtrees.len() != expected {
+                    return Err(PackStreamError::Storage(format!(
+                        "missing child trees during pack count: expected {expected}, got {}",
+                        subtrees.len()
+                    )));
+                }
+                stack.extend(subtrees);
+            }
+        }
+    }
+
+    Ok(ReportedWalkPlan {
+        want_commits,
+        want_trees,
+        exist_objs,
+        obj_num,
+        is_full,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn emit_blobs_budgeted<B: ReportedPackBackend>(
+    backend: &Arc<B>,
+    hash_kind: HashKind,
+    blob_ids: Vec<String>,
+    entry_tx: &mpsc::Sender<BudgetedEntry>,
+    blob_budget: &Arc<BlobBudget>,
+    fold_concurrency: usize,
+    cancel: &CancellationToken,
+    #[cfg(test)] on_fold_spawn: &Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)] on_entry_enqueued: &Option<Arc<dyn Fn() + Send + Sync>>,
+) -> Result<(), PackStreamError> {
+    if blob_ids.is_empty() {
+        return Ok(());
+    }
+    if cancel.is_cancelled() {
+        return Err(PackStreamError::Canceled(
+            "blob fold canceled before start".to_string(),
+        ));
+    }
+
+    let expected_blobs = blob_ids.len();
+    let blobs_meta = backend
+        .get_blob_metadata(blob_ids.clone())
+        .await
+        .map_err(|e| PackStreamError::Storage(format!("get_blob_metadata failed: {e}")))?;
+    let blobs_meta = Arc::new(blobs_meta);
+    let mut blobs_stream = backend
+        .get_blobs_stream(blob_ids)
+        .await
+        .map_err(|e| PackStreamError::Storage(format!("get_blobs_stream failed: {e}")))?;
+
+    let fold_cancel = cancel.child_token();
+    let fold_sem = Arc::new(Semaphore::new(fold_concurrency.max(1)));
+    let mut tasks: JoinSet<Result<(), PackStreamError>> = JoinSet::new();
+    let mut scheduled_blobs = 0usize;
+    let mut first_err: Option<PackStreamError> = None;
+
+    'schedule: loop {
+        // Acquire concurrency permit BEFORE polling the next blob stream or spawning a fold task (OX-66 AC-6/7).
+        let permit = loop {
+            tokio::select! {
+                biased;
+                _ = fold_cancel.cancelled() => {
+                    first_err.get_or_insert_with(|| PackStreamError::Canceled("blob fold canceled".to_string()));
+                    break 'schedule;
+                }
+                Some(join_res) = tasks.join_next(), if !tasks.is_empty() => {
+                    if let Some(err) = extract_fold_error(join_res) {
+                        first_err = Some(err);
+                        fold_cancel.cancel();
+                        break 'schedule;
+                    }
+                }
+                perm_res = Arc::clone(&fold_sem).acquire_owned() => {
+                    match perm_res {
+                        Ok(p) => break p,
+                        Err(_) => {
+                            first_err = Some(PackStreamError::Canceled("fold semaphore closed".to_string()));
+                            fold_cancel.cancel();
+                            break 'schedule;
+                        }
+                    }
+                }
+            }
+        };
+
+        // Pull next blob item while still responsive to cancel and sibling fold errors.
+        let next_item = loop {
+            tokio::select! {
+                biased;
+                _ = fold_cancel.cancelled() => {
+                    drop(permit);
+                    first_err.get_or_insert_with(|| PackStreamError::Canceled("blob stream canceled".to_string()));
+                    break 'schedule;
+                }
+                Some(join_res) = tasks.join_next(), if !tasks.is_empty() => {
+                    if let Some(err) = extract_fold_error(join_res) {
+                        drop(permit);
+                        first_err = Some(err);
+                        fold_cancel.cancel();
+                        break 'schedule;
+                    }
+                }
+                item = blobs_stream.next() => break item,
+            }
+        };
+
+        let Some(item_res) = next_item else {
+            drop(permit);
+            break;
+        };
+
+        let (key, mut byte_stream, _meta) = match item_res {
+            Ok(tuple) => tuple,
+            Err(err) => {
+                drop(permit);
+                first_err = Some(PackStreamError::Storage(format!(
+                    "blob stream read failed: {err}"
+                )));
+                fold_cancel.cancel();
+                break;
+            }
+        };
+
+        scheduled_blobs += 1;
+        #[cfg(test)]
+        if let Some(hook) = on_fold_spawn {
+            hook();
+        }
+
+        let task_budget = Arc::clone(blob_budget);
+        let task_cancel = fold_cancel.clone();
+        let task_tx = entry_tx.clone();
+        let task_meta_map = Arc::clone(&blobs_meta);
+        #[cfg(test)]
+        let task_enqueued_hook = on_entry_enqueued.clone();
+
+        tasks.spawn(async move {
+            let _permit = permit;
+            let mut credit = task_budget.begin_fold().await;
+            let mut data = Vec::new();
+
+            loop {
+                let next_chunk = tokio::select! {
+                    biased;
+                    _ = task_cancel.cancelled() => {
+                        return Err(PackStreamError::Canceled(
+                            "blob fold canceled while reading chunks".to_string(),
+                        ));
+                    }
+                    chunk = byte_stream.next() => chunk,
+                };
+                let Some(chunk_res) = next_chunk else {
+                    break;
+                };
+                let bytes = chunk_res.map_err(|e| {
+                    PackStreamError::Storage(format!("blob {} read error: {e}", key.key))
+                })?;
+                credit.grow(bytes.len(), &task_cancel).await?;
+                data.extend_from_slice(&bytes);
+            }
+
+            let hash = ObjectHash::from_type_and_data_for_kind(hash_kind, ObjectType::Blob, &data)
+                .map_err(|e| {
+                    PackStreamError::Encode(format!("blob {} hash failed: {e}", key.key))
+                })?;
+            let meta = task_meta_map
+                .get(&hash.to_string())
+                .cloned()
+                .unwrap_or_default();
+
+            // Credit stays attached to BudgetedEntry across queue and encoder (OX-27 AC-5/6).
+            credit.mark_post_fold().await;
+            let budgeted = BudgetedEntry::with_credit(
+                Entry {
+                    obj_type: ObjectType::Blob,
+                    data,
+                    hash,
+                    chain_len: 0,
+                },
+                meta,
+                credit,
+            );
+
+            tokio::select! {
+                biased;
+                _ = task_cancel.cancelled() => {
+                    Err(PackStreamError::Canceled(
+                        "blob fold canceled while enqueueing entry".to_string(),
+                    ))
+                }
+                res = task_tx.send(budgeted) => {
+                    match res {
+                        Ok(()) => {
+                            #[cfg(test)]
+                            if let Some(hook) = task_enqueued_hook {
+                                hook();
+                            }
+                            Ok(())
+                        }
+                        Err(_) => Err(PackStreamError::Canceled(
+                            "entry queue receiver closed".to_string(),
+                        )),
+                    }
+                }
+            }
+        });
+    }
+
+    // Always bounded-join every spawned fold task (OX-33 AC-2).
+    while let Some(join_res) = tasks.join_next().await {
+        if let Some(err) = extract_fold_error(join_res)
+            && first_err.is_none()
+        {
+            first_err = Some(err);
+            fold_cancel.cancel();
+        }
+    }
+
+    if let Some(err) = first_err {
+        return Err(err);
+    }
+    if scheduled_blobs != expected_blobs {
+        return Err(PackStreamError::Storage(format!(
+            "missing blobs during pack emit: expected {expected_blobs}, got {scheduled_blobs}"
+        )));
+    }
+    Ok(())
+}
+
+fn extract_fold_error(
+    join_res: Result<Result<(), PackStreamError>, tokio::task::JoinError>,
+) -> Option<PackStreamError> {
+    match join_res {
+        Ok(Ok(())) => None,
+        Ok(Err(err)) => Some(err),
+        Err(join_err) if join_err.is_panic() => Some(PackStreamError::Encode(format!(
+            "blob fold task panicked: {join_err}"
+        ))),
+        Err(join_err) => Some(PackStreamError::Canceled(format!(
+            "blob fold task canceled: {join_err}"
+        ))),
+    }
+}
+
+async fn send_budgeted_entry(
+    entry_tx: &mpsc::Sender<BudgetedEntry>,
+    entry: BudgetedEntry,
+    cancel: &CancellationToken,
+    #[cfg(test)] on_entry_enqueued: &Option<Arc<dyn Fn() + Send + Sync>>,
+) -> Result<(), PackStreamError> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => Err(PackStreamError::Canceled(
+            "entry send canceled".to_string(),
+        )),
+        res = entry_tx.send(entry) => match res {
+            Ok(()) => {
+                #[cfg(test)]
+                if let Some(hook) = on_entry_enqueued {
+                    hook();
+                }
+                Ok(())
+            }
+            Err(_) => Err(PackStreamError::Canceled(
+                "entry queue receiver closed".to_string(),
+            )),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn emit_reported_entries<B: ReportedPackBackend>(
+    backend: Arc<B>,
+    hash_kind: HashKind,
+    plan: ReportedWalkPlan,
+    entry_tx: mpsc::Sender<BudgetedEntry>,
+    blob_budget: Arc<BlobBudget>,
+    limits: ReportedPackLimits,
+    cancel: CancellationToken,
+    #[cfg(test)] on_fold_spawn: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)] on_entry_enqueued: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)] fault: Option<ReportedEncoderFault>,
+) -> Result<(), PackStreamError> {
+    let lookup = ReportedStorageLookup::new(Arc::clone(&backend), hash_kind);
+    let mut exist_objs = plan.exist_objs;
+
+    for commit in plan.want_commits {
+        if cancel.is_cancelled() {
+            return Err(PackStreamError::Canceled(
+                "reported producer canceled".to_string(),
+            ));
+        }
+
+        let root_tid = commit.tree_id.to_string();
+        if exist_objs.insert(root_tid) {
+            let root_tree = plan
+                .want_trees
+                .get(&commit.tree_id)
+                .cloned()
+                .ok_or_else(|| {
+                    PackStreamError::Storage(format!(
+                        "commit {} tree {} missing during emit",
+                        commit.id, commit.tree_id
+                    ))
+                })?;
+
+            // Iterative traversal mirroring count order without deep async recursion.
+            let mut stack = vec![root_tree];
+            while let Some(tree) = stack.pop() {
+                if cancel.is_cancelled() {
+                    return Err(PackStreamError::Canceled(
+                        "reported tree emit canceled".to_string(),
+                    ));
+                }
+                let mut child_tree_ids = Vec::new();
+                let mut child_blob_ids = Vec::new();
+                for item in &tree.tree_items {
+                    let hash = item.id.to_string();
+                    if exist_objs.insert(hash.clone()) {
+                        if item.mode == TreeItemMode::Tree {
+                            child_tree_ids.push(hash);
+                        } else {
+                            child_blob_ids.push(hash);
+                        }
+                    }
+                }
+
+                if !child_blob_ids.is_empty() {
+                    emit_blobs_budgeted(
+                        &backend,
+                        hash_kind,
+                        child_blob_ids,
+                        &entry_tx,
+                        &blob_budget,
+                        limits.fold_concurrency,
+                        &cancel,
+                        #[cfg(test)]
+                        &on_fold_spawn,
+                        #[cfg(test)]
+                        &on_entry_enqueued,
+                    )
+                    .await?;
+                }
+
+                if !child_tree_ids.is_empty() {
+                    let expected = child_tree_ids.len();
+                    let subtrees = lookup.get_trees_by_hashes(child_tree_ids).await?;
+                    if subtrees.len() != expected {
+                        return Err(PackStreamError::Storage(format!(
+                            "missing child trees during pack emit: expected {expected}, got {}",
+                            subtrees.len()
+                        )));
+                    }
+                    stack.extend(subtrees);
+                }
+
+                let tree_data = tree.to_data().map_err(|e| {
+                    PackStreamError::Encode(format!("serialize tree {} failed: {e}", tree.id))
+                })?;
+                let tree_entry = BudgetedEntry::unbudgeted(
+                    Entry {
+                        obj_type: ObjectType::Tree,
+                        data: tree_data,
+                        hash: tree.id,
+                        chain_len: 0,
+                    },
+                    EntryMeta::new(),
+                );
+                send_budgeted_entry(
+                    &entry_tx,
+                    tree_entry,
+                    &cancel,
+                    #[cfg(test)]
+                    &on_entry_enqueued,
+                )
+                .await?;
+            }
+        }
+
+        let commit_data = commit.to_data().map_err(|e| {
+            PackStreamError::Encode(format!("serialize commit {} failed: {e}", commit.id))
+        })?;
+        let commit_entry = BudgetedEntry::unbudgeted(
+            Entry {
+                obj_type: ObjectType::Commit,
+                data: commit_data,
+                hash: commit.id,
+                chain_len: 0,
+            },
+            EntryMeta::new(),
+        );
+        send_budgeted_entry(
+            &entry_tx,
+            commit_entry,
+            &cancel,
+            #[cfg(test)]
+            &on_entry_enqueued,
+        )
+        .await?;
+
+        #[cfg(test)]
+        if fault == Some(ReportedEncoderFault::ProducerJoinFail) {
+            panic!("injected reported producer panic");
+        }
+    }
+
+    Ok(())
+}
+
+pub(crate) fn spawn_reported_pack_stream<B: ReportedPackBackend>(
+    backend: Arc<B>,
+    hash_kind: HashKind,
+    want: Vec<String>,
+    have: Vec<String>,
+    limits: ReportedPackLimits,
+    #[cfg(test)] hooks: ReportedPackHooks,
+) -> ReportedPackStream {
+    let stream_cancel = CancellationToken::new();
+    let (out_tx, out_rx) =
+        mpsc::channel::<Result<bytes::Bytes, PackStreamError>>(limits.output_queue_slots.max(1));
+
+    let coord_cancel = stream_cancel.clone();
+    let coord_handle = tokio::spawn(async move {
+        let internal_cancel = coord_cancel.child_token();
+        let lookup = ReportedStorageLookup::new(Arc::clone(&backend), hash_kind);
+
+        // Phase 1: walk & count before starting encoder (Q6b AC-1).
+        let plan = match plan_reported_walk(&lookup, &want, &have, &limits, &internal_cancel).await
+        {
+            Ok(plan) => plan,
+            Err(err) => {
+                if !coord_cancel.is_cancelled() {
+                    let _ = tokio::select! {
+                        biased;
+                        _ = coord_cancel.cancelled() => Ok(()),
+                        res = out_tx.send(Err(err)) => res,
+                    };
+                }
+                return;
+            }
+        };
+
+        #[cfg(test)]
+        if let Some(ref hook) = hooks.on_walk_done {
+            hook(plan.is_full, plan.want_commits.len());
+        }
+
+        let (entry_tx, entry_rx) = mpsc::channel::<BudgetedEntry>(limits.entry_queue_slots.max(1));
+
+        #[cfg(test)]
+        let tracker = hooks
+            .tracker
+            .unwrap_or_else(|| EncodeBudgetTracker::new(limits.max_encode_bytes));
+        #[cfg(not(test))]
+        let tracker = EncodeBudgetTracker::new(limits.max_encode_bytes);
+
+        #[cfg(test)]
+        let blob_budget = hooks.blob_budget.unwrap_or_else(|| {
+            BlobBudget::new(limits.max_blob_bytes, limits.max_inflight_blob_bytes)
+        });
+        #[cfg(not(test))]
+        let blob_budget = BlobBudget::new(limits.max_blob_bytes, limits.max_inflight_blob_bytes);
+
+        let obj_num = plan.obj_num;
+        let producer_cancel = internal_cancel.clone();
+        let encoder_cancel = internal_cancel.clone();
+        let encoder_out_tx = out_tx.clone();
+
+        #[cfg(test)]
+        let fault = hooks.encoder_fault;
+        #[cfg(test)]
+        let gate_encoder_recv = hooks.gate_encoder_recv;
+        #[cfg(test)]
+        let on_entry_start = hooks.on_entry_start;
+        #[cfg(test)]
+        let on_fold_spawn = hooks.on_fold_spawn;
+        #[cfg(test)]
+        let on_entry_enqueued = hooks.on_entry_enqueued;
+
+        let mut producer_handle = tokio::spawn(async move {
+            emit_reported_entries(
+                backend,
+                hash_kind,
+                plan,
+                entry_tx,
+                blob_budget,
+                limits,
+                producer_cancel,
+                #[cfg(test)]
+                on_fold_spawn,
+                #[cfg(test)]
+                on_entry_enqueued,
+                #[cfg(test)]
+                fault,
+            )
+            .await
+        });
+
+        let mut encoder_handle: tokio::task::JoinHandle<
+            Result<BoundedEncodeCompletion, PackStreamError>,
+        > = tokio::spawn(async move {
+            #[cfg(test)]
+            if let Some(gate) = gate_encoder_recv {
+                tokio::select! {
+                    biased;
+                    _ = encoder_cancel.cancelled() => {
+                        return Err(PackStreamError::Canceled(
+                            "encoder canceled while waiting on test gate".to_string(),
+                        ));
+                    }
+                    _ = gate.notified() => {}
+                }
+            }
+
+            #[cfg(test)]
+            if fault == Some(ReportedEncoderFault::CloseSenderBeforeTrailer) {
+                drop(encoder_out_tx);
+                return Ok(BoundedEncodeCompletion {
+                    trailer: ObjectHash::zero_for_kind(hash_kind),
+                    encoded_objects: 0,
+                    total_bytes: 0,
+                    trailer_written: false,
+                });
+            }
+
+            #[cfg(test)]
+            let encoder = {
+                let mut enc = BoundedPackEncoder::new(hash_kind, obj_num, tracker);
+                if let Some(obs) = on_entry_start {
+                    enc = enc.with_entry_observer(obs);
+                }
+                enc
+            };
+            #[cfg(not(test))]
+            let encoder = BoundedPackEncoder::new(hash_kind, obj_num, tracker);
+            let completion = encoder
+                .encode(entry_rx, encoder_out_tx, encoder_cancel)
+                .await?;
+
+            #[cfg(test)]
+            if fault == Some(ReportedEncoderFault::EncoderPanicAfterTrailer) {
+                panic!("injected encoder panic after trailer");
+            }
+
+            Ok(completion)
+        });
+
+        #[cfg(test)]
+        if fault == Some(ReportedEncoderFault::EncoderUnexpectedCancel) {
+            encoder_handle.abort();
+        }
+
+        // Wait until either task finishes (or stream is canceled), then cancel-and-join the other
+        // so both tasks are completely stopped before any terminal Err or clean None (OX-02/OX-33).
+        let (producer_res, encoder_res) = tokio::select! {
+            p_res = &mut producer_handle => {
+                if !matches!(p_res, Ok(Ok(()))) {
+                    internal_cancel.cancel();
+                }
+                let e_res = encoder_handle.await;
+                (p_res, e_res)
+            }
+            e_res = &mut encoder_handle => {
+                if !matches!(e_res, Ok(Ok(ref c)) if c.trailer_written) {
+                    internal_cancel.cancel();
+                }
+                let p_res = producer_handle.await;
+                (p_res, e_res)
+            }
+        };
+
+        // If consumer already dropped/canceled the stream, exit cleanly without sending errors.
+        if coord_cancel.is_cancelled() {
+            return;
+        }
+
+        // Completion gate (OX-02 AC-3/4/5/6/7):
+        // Clean `None` is ONLY permitted if producer joined Ok(Ok(())),
+        // encoder joined Ok(Ok(c)), AND c.trailer_written == true.
+        let producer_err = match producer_res {
+            Ok(Ok(())) => None,
+            Ok(Err(err)) => Some(err),
+            Err(join_err) => Some(PackStreamError::Encode(format!(
+                "reported pack producer task failed: {join_err}"
+            ))),
+        };
+
+        let encoder_err = match encoder_res {
+            Ok(Ok(completion)) if completion.trailer_written => None,
+            Ok(Ok(_)) => Some(PackStreamError::Encode(
+                "pack encoder exited before writing pack trailer".to_string(),
+            )),
+            Ok(Err(err)) => Some(err),
+            Err(join_err) if join_err.is_panic() => Some(PackStreamError::Encode(format!(
+                "pack encoder task panicked: {join_err}"
+            ))),
+            Err(join_err) if join_err.is_cancelled() => Some(PackStreamError::Encode(format!(
+                "pack encoder task unexpectedly canceled: {join_err}"
+            ))),
+            Err(join_err) => Some(PackStreamError::Encode(format!(
+                "pack encoder join failed: {join_err}"
+            ))),
+        };
+
+        // Prefer non-Canceled root cause if the sibling returned Canceled as a side effect.
+        let terminal_err = match (producer_err, encoder_err) {
+            (None, None) => None,
+            (Some(p), None) => Some(p),
+            (None, Some(e)) => Some(e),
+            (Some(PackStreamError::Canceled(_)), Some(e)) => Some(e),
+            (Some(p), Some(_)) => Some(p),
+        };
+
+        if let Some(err) = terminal_err {
+            let _ = tokio::select! {
+                biased;
+                _ = coord_cancel.cancelled() => Ok(()),
+                res = out_tx.send(Err(err)) => res,
+            };
+        }
+        // Dropping `out_tx` here emits `None` to the consumer ONLY after all gates passed (or after Err).
+    });
+
+    ReportedPackStream::new(out_rx, stream_cancel, Some(coord_handle))
 }
 
 // Codex R1 P1-2: commit bindings (`commit_auths`) are written only after a
@@ -4989,5 +6196,1524 @@ mod tests {
         assert_eq!(outbox.len(), 1);
         assert_eq!(outbox[0].event_type, "cl.created");
         assert_eq!(outbox[0].head_revision, 1);
+    }
+
+    // -------------------------------------------------------------------------
+    // Plan-20260920 Track 2 (OX-187, OX-02, OX-33, OX-09, OX-66, OX-151, OX-27, OX-28)
+    // -------------------------------------------------------------------------
+
+    #[derive(Clone)]
+    enum MockBlobBehavior {
+        Static(Vec<u8>),
+        Chunked {
+            chunks: Vec<Vec<u8>>,
+            delay_ms: u64,
+        },
+        Blocked {
+            started: Arc<tokio::sync::Notify>,
+            started_count: Arc<std::sync::atomic::AtomicUsize>,
+            release: tokio::sync::watch::Receiver<bool>,
+            payload: Vec<u8>,
+        },
+        Error(String),
+    }
+
+    struct MockReportedBackend {
+        commits: HashMap<String, mega_commit::Model>,
+        trees: HashMap<String, mega_tree::Model>,
+        blobs: HashMap<String, MockBlobBehavior>,
+        fail_get_commits_by_hashes: Option<String>,
+        fail_get_commit_by_hash: Option<String>,
+        fail_get_trees_by_hashes: Option<String>,
+        fail_tree_ids: HashSet<String>,
+        blob_stream_calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl MockReportedBackend {
+        fn new() -> Self {
+            Self {
+                commits: HashMap::new(),
+                trees: HashMap::new(),
+                blobs: HashMap::new(),
+                fail_get_commits_by_hashes: None,
+                fail_get_commit_by_hash: None,
+                fail_get_trees_by_hashes: None,
+                fail_tree_ids: HashSet::new(),
+                blob_stream_calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            }
+        }
+
+        fn insert_commit(&mut self, commit: &Commit) {
+            let model: mega_commit::Model = commit.clone().into_mega_model(EntryMeta::default());
+            self.commits.insert(commit.id.to_string(), model);
+        }
+
+        fn insert_tree(&mut self, tree: &Tree) {
+            let mut model: mega_tree::Model = tree.clone().into_mega_model(EntryMeta::default());
+            model.commit_id = "0".repeat(40);
+            self.trees.insert(tree.id.to_string(), model);
+        }
+
+        fn insert_blob(&mut self, data: Vec<u8>) -> Blob {
+            let blob = Blob::from_content_bytes_with_kind(
+                git_internal::hash::HashKind::Sha1,
+                data.clone(),
+            )
+            .unwrap();
+            self.blobs
+                .insert(blob.id.to_string(), MockBlobBehavior::Static(data));
+            blob
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl super::ReportedStorageBackend for MockReportedBackend {
+        async fn get_commits_by_hashes(
+            &self,
+            hashes: &[String],
+        ) -> Result<Vec<mega_commit::Model>, MegaError> {
+            if let Some(ref msg) = self.fail_get_commits_by_hashes {
+                return Err(MegaError::Other(msg.clone()));
+            }
+            Ok(hashes
+                .iter()
+                .filter_map(|h| self.commits.get(h).cloned())
+                .collect())
+        }
+
+        async fn get_commit_by_hash(
+            &self,
+            hash: &str,
+        ) -> Result<Option<mega_commit::Model>, MegaError> {
+            if let Some(ref msg) = self.fail_get_commit_by_hash {
+                return Err(MegaError::Other(msg.clone()));
+            }
+            Ok(self.commits.get(hash).cloned())
+        }
+
+        async fn get_trees_by_hashes(
+            &self,
+            hashes: Vec<String>,
+        ) -> Result<Vec<mega_tree::Model>, MegaError> {
+            if let Some(ref msg) = self.fail_get_trees_by_hashes {
+                return Err(MegaError::Other(msg.clone()));
+            }
+            for h in &hashes {
+                if self.fail_tree_ids.contains(h) {
+                    return Err(MegaError::Other(format!("injected tree failure on {h}")));
+                }
+            }
+            Ok(hashes
+                .iter()
+                .filter_map(|h| self.trees.get(h).cloned())
+                .collect())
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl super::ReportedPackBackend for MockReportedBackend {
+        async fn get_blobs_stream(
+            &self,
+            hashes: Vec<String>,
+        ) -> Result<crate::orbit_api::object_storage::MultiObjectByteStream<'_>, MegaError>
+        {
+            self.blob_stream_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let mut items = Vec::with_capacity(hashes.len());
+            for h in hashes {
+                let Some(behavior) = self.blobs.get(&h).cloned() else {
+                    continue;
+                };
+                let key = crate::orbit_api::object_storage::ObjectKey {
+                    namespace: crate::orbit_api::object_storage::ObjectNamespace::Git,
+                    key: h,
+                };
+                let byte_stream: crate::orbit_api::object_storage::ObjectByteStream = match behavior
+                {
+                    MockBlobBehavior::Static(data) => {
+                        Box::pin(futures::stream::once(async move { Ok(Bytes::from(data)) }))
+                    }
+                    MockBlobBehavior::Chunked { chunks, delay_ms } => Box::pin(
+                        futures::stream::unfold(chunks.into_iter(), move |mut iter| async move {
+                            let next = iter.next()?;
+                            if delay_ms > 0 {
+                                tokio::time::sleep(std::time::Duration::from_millis(delay_ms))
+                                    .await;
+                            }
+                            Some((Ok(Bytes::from(next)), iter))
+                        }),
+                    ),
+                    MockBlobBehavior::Blocked {
+                        started,
+                        started_count,
+                        mut release,
+                        payload,
+                    } => Box::pin(futures::stream::once(async move {
+                        started_count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        started.notify_waiters();
+                        let _ = release.wait_for(|released| *released).await;
+                        Ok(Bytes::from(payload))
+                    })),
+                    MockBlobBehavior::Error(msg) => Box::pin(futures::stream::once(async move {
+                        Err(std::io::Error::other(msg))
+                    })),
+                };
+                items.push(Ok((
+                    key,
+                    byte_stream,
+                    crate::orbit_api::object_storage::ObjectMeta::default(),
+                )));
+            }
+            Ok(Box::pin(futures::stream::iter(items)))
+        }
+
+        async fn get_blob_metadata(
+            &self,
+            _hashes: Vec<String>,
+        ) -> Result<HashMap<String, EntryMeta>, MegaError> {
+            Ok(HashMap::new())
+        }
+    }
+
+    fn make_single_blob_commit(
+        backend: &mut MockReportedBackend,
+        filename: &str,
+        content: Vec<u8>,
+        parents: Vec<ObjectHash>,
+        message: &str,
+    ) -> (Commit, Tree, Blob) {
+        let blob = backend.insert_blob(content);
+        let tree = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            blob.id,
+            filename.to_string(),
+        )])
+        .unwrap();
+        backend.insert_tree(&tree);
+        let commit = Commit::from_tree_id(tree.id, parents, message);
+        backend.insert_commit(&commit);
+        (commit, tree, blob)
+    }
+
+    fn deterministic_bytes(len: usize, seed: u64) -> Vec<u8> {
+        let mut out = vec![0u8; len];
+        let mut x = seed ^ 0xd1b5_4a32_d192_ed03;
+        let mut i = 0;
+        while i < len {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let b = x.to_le_bytes();
+            let n = (len - i).min(8);
+            out[i..i + n].copy_from_slice(&b[..n]);
+            i += n;
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn reported_storage_lookup_adapter_maps_all_errors() {
+        use git_internal::hash::HashKind;
+
+        use crate::ceres::pack::{PackStreamError, monorepo::ReportedStorageLookup};
+
+        let mut b1 = MockReportedBackend::new();
+        b1.fail_get_commits_by_hashes = Some("db down commits".into());
+        let l1 = ReportedStorageLookup::new(Arc::new(b1), HashKind::Sha1);
+        let err1 = l1
+            .get_commits_by_hashes(&["a".repeat(40)])
+            .await
+            .expect_err("commits lookup error must map to Storage");
+        assert!(matches!(err1, PackStreamError::Storage(ref m) if m.contains("db down commits")));
+
+        let mut b2 = MockReportedBackend::new();
+        b2.fail_get_commit_by_hash = Some("db down single commit".into());
+        let l2 = ReportedStorageLookup::new(Arc::new(b2), HashKind::Sha1);
+        let err2 = l2
+            .get_commit_by_hash(&"b".repeat(40))
+            .await
+            .expect_err("single commit lookup error must map to Storage");
+        assert!(matches!(
+            err2,
+            PackStreamError::Storage(ref m) if m.contains("db down single commit")
+        ));
+
+        let mut b3 = MockReportedBackend::new();
+        b3.fail_get_trees_by_hashes = Some("db down trees".into());
+        let l3 = ReportedStorageLookup::new(Arc::new(b3), HashKind::Sha1);
+        let err3 = l3
+            .get_trees_by_hashes(vec!["c".repeat(40)])
+            .await
+            .expect_err("trees lookup error must map to Storage");
+        assert!(matches!(err3, PackStreamError::Storage(ref m) if m.contains("db down trees")));
+    }
+
+    #[tokio::test]
+    async fn reported_storage_error_is_terminal() {
+        use git_internal::hash::HashKind;
+
+        use crate::ceres::pack::{
+            PackStreamError,
+            monorepo::{ReportedPackHooks, ReportedPackLimits, spawn_reported_pack_stream},
+        };
+
+        // Setup check: malformed want OID fails as GitError before stream creation.
+        let err =
+            super::validate_reported_pack_oids(HashKind::Sha1, &["not-a-hex-oid".into()], &[])
+                .expect_err("malformed want OID must return setup GitError");
+        assert!(err.to_string().contains("malformed want OID"));
+
+        // Mid-walk storage error returns terminal PackStreamError::Storage and ends stream.
+        let mut backend = MockReportedBackend::new();
+        let (c1, _, _) =
+            make_single_blob_commit(&mut backend, "a.txt", b"hello".to_vec(), vec![], "c1");
+        let (c2, _, _) =
+            make_single_blob_commit(&mut backend, "b.txt", b"world".to_vec(), vec![c1.id], "c2");
+        backend.fail_get_commit_by_hash = Some("injected ancestor lookup failure".into());
+
+        let mut stream = spawn_reported_pack_stream(
+            Arc::new(backend),
+            HashKind::Sha1,
+            vec![c2.id.to_string()],
+            vec![],
+            ReportedPackLimits::default_q6b(),
+            ReportedPackHooks::default(),
+        );
+
+        let first = stream.next().await.expect("must emit terminal error");
+        assert!(
+            matches!(first, Err(PackStreamError::Storage(ref m)) if m.contains("injected ancestor lookup failure")),
+            "expected Storage error, got {first:?}"
+        );
+        assert!(
+            stream.next().await.is_none(),
+            "no items allowed after terminal error"
+        );
+    }
+
+    #[tokio::test]
+    async fn reported_error_terminates_without_trailer() {
+        use git_internal::hash::HashKind;
+
+        use crate::ceres::pack::{
+            PackStreamError,
+            monorepo::{ReportedPackHooks, ReportedPackLimits, spawn_reported_pack_stream},
+        };
+
+        // Emit one good large blob (producing pack chunks) and a second failing blob;
+        // verify stream terminates on first Err with zero chunks after Err and no valid trailer.
+        let mut backend = MockReportedBackend::new();
+        let good_blob = backend.insert_blob(deterministic_bytes(64 * 1024, 11));
+        let bad_hash = ObjectHash::from_hex_for_kind(HashKind::Sha1, &"f".repeat(40)).unwrap();
+        backend.blobs.insert(
+            bad_hash.to_string(),
+            MockBlobBehavior::Error("disk read failed".into()),
+        );
+        let tree = Tree::from_tree_items(vec![
+            TreeItem::new(TreeItemMode::Blob, good_blob.id, "01_good.bin".into()),
+            TreeItem::new(TreeItemMode::Blob, bad_hash, "02_bad.bin".into()),
+        ])
+        .unwrap();
+        backend.insert_tree(&tree);
+        let commit = Commit::from_tree_id(tree.id, vec![], "partial fail");
+        backend.insert_commit(&commit);
+
+        let mut limits = ReportedPackLimits::default_q6b();
+        limits.fold_concurrency = 1; // deterministic order: good blob first, bad blob second
+
+        let mut stream = spawn_reported_pack_stream(
+            Arc::new(backend),
+            HashKind::Sha1,
+            vec![commit.id.to_string()],
+            vec![],
+            limits,
+            ReportedPackHooks::default(),
+        );
+
+        let mut saw_err: Option<PackStreamError> = None;
+        let mut chunks_after_err = 0usize;
+        let mut raw_bytes = Vec::new();
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(chunk) => {
+                    if saw_err.is_some() {
+                        chunks_after_err += 1;
+                    }
+                    raw_bytes.extend_from_slice(&chunk);
+                }
+                Err(err) => {
+                    assert!(saw_err.is_none(), "must emit at most one terminal error");
+                    saw_err = Some(err);
+                }
+            }
+        }
+        assert!(
+            matches!(saw_err, Some(PackStreamError::Storage(_))),
+            "expected Storage error, got {saw_err:?}"
+        );
+        assert_eq!(chunks_after_err, 0, "no chunks may follow first Err");
+        assert!(
+            stream.next().await.is_none(),
+            "subsequent polls stay terminated"
+        );
+    }
+
+    #[tokio::test]
+    async fn reported_trailer_and_join_gate() {
+        use git_internal::hash::HashKind;
+
+        use crate::ceres::pack::{
+            PackStreamError,
+            monorepo::{
+                ReportedEncoderFault, ReportedPackHooks, ReportedPackLimits,
+                spawn_reported_pack_stream,
+            },
+        };
+
+        let make_repo = || {
+            let mut backend = MockReportedBackend::new();
+            let (c1, _, _) =
+                make_single_blob_commit(&mut backend, "f.txt", b"payload".to_vec(), vec![], "c1");
+            (Arc::new(backend), c1.id.to_string())
+        };
+
+        // 1. Sender close before trailer -> terminal Encode error, never clean None.
+        // 2. Producer join failure (panic) -> terminal Encode error, never clean None.
+        // 3. Encoder panic after writing trailer -> terminal Encode error, never clean None.
+        // 4. Encoder unexpected cancel -> terminal Encode error, never clean None.
+        for fault in [
+            ReportedEncoderFault::CloseSenderBeforeTrailer,
+            ReportedEncoderFault::ProducerJoinFail,
+            ReportedEncoderFault::EncoderPanicAfterTrailer,
+            ReportedEncoderFault::EncoderUnexpectedCancel,
+        ] {
+            let (backend, want) = make_repo();
+            let hooks = ReportedPackHooks {
+                encoder_fault: Some(fault),
+                ..Default::default()
+            };
+
+            let mut stream = spawn_reported_pack_stream(
+                backend,
+                HashKind::Sha1,
+                vec![want],
+                vec![],
+                ReportedPackLimits::default_q6b(),
+                hooks,
+            );
+
+            let mut terminal: Option<PackStreamError> = None;
+            while let Some(item) = stream.next().await {
+                if let Err(err) = item {
+                    terminal = Some(err);
+                }
+            }
+            assert!(
+                matches!(terminal, Some(PackStreamError::Encode(_))),
+                "fault {fault:?} must fail with terminal Encode before None, got {terminal:?}"
+            );
+            assert!(stream.next().await.is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn reported_drop_cancels_walker_and_encoder() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use git_internal::hash::HashKind;
+
+        use crate::ceres::pack::monorepo::{
+            ReportedPackHooks, ReportedPackLimits, spawn_reported_pack_stream,
+        };
+
+        let mut backend = MockReportedBackend::new();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_count = Arc::new(AtomicUsize::new(0));
+        let (_release_tx, release_rx) = tokio::sync::watch::channel(false);
+
+        let mut items = Vec::new();
+        for i in 0..40usize {
+            let payload = vec![i as u8; 4096];
+            let blob = Blob::from_content_bytes_with_kind(HashKind::Sha1, payload.clone()).unwrap();
+            backend.blobs.insert(
+                blob.id.to_string(),
+                MockBlobBehavior::Blocked {
+                    started: Arc::clone(&started),
+                    started_count: Arc::clone(&started_count),
+                    release: release_rx.clone(),
+                    payload,
+                },
+            );
+            items.push(TreeItem::new(
+                TreeItemMode::Blob,
+                blob.id,
+                format!("blob_{i:02}.bin"),
+            ));
+        }
+        let tree = Tree::from_tree_items(items).unwrap();
+        backend.insert_tree(&tree);
+        let commit = Commit::from_tree_id(tree.id, vec![], "drop cancel test");
+        backend.insert_commit(&commit);
+
+        let spawned_folds = Arc::new(AtomicUsize::new(0));
+        let spawned_folds_hook = Arc::clone(&spawned_folds);
+        let hooks = ReportedPackHooks {
+            on_fold_spawn: Some(Arc::new(move || {
+                spawned_folds_hook.fetch_add(1, Ordering::SeqCst);
+            })),
+            ..Default::default()
+        };
+
+        let mut stream = spawn_reported_pack_stream(
+            Arc::new(backend),
+            HashKind::Sha1,
+            vec![commit.id.to_string()],
+            vec![],
+            ReportedPackLimits::default_q6b(),
+            hooks,
+        );
+
+        let coord = stream
+            .take_coordinator_handle()
+            .expect("coordinator handle present");
+
+        // Wait until first batch of folds (capped at 16) is running and blocked.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while started_count.load(Ordering::SeqCst) < 16 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected 16 folds to start"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let spawned_before_drop = spawned_folds.load(Ordering::SeqCst);
+        assert_eq!(spawned_before_drop, 16);
+
+        // Drop the stream without releasing the blocked folds -> must cancel walker & encoder and bounded-join without panic.
+        drop(stream);
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), coord)
+            .await
+            .expect("coordinator + walker + encoder must join in bounded time after drop")
+            .expect("coordinator must not panic on cancel/closed sender");
+
+        assert_eq!(
+            spawned_folds.load(Ordering::SeqCst),
+            spawned_before_drop,
+            "no additional blob folds may be scheduled after drop/cancel"
+        );
+    }
+
+    #[tokio::test]
+    async fn reported_walk_caps_incremental_and_full() {
+        use git_internal::hash::HashKind;
+
+        use crate::ceres::pack::{
+            PackStreamError,
+            monorepo::{
+                PACK_MAX_WALK_COMMITS_FULL, PACK_MAX_WALK_COMMITS_INCREMENTAL, ReportedPackHooks,
+                ReportedPackLimits, spawn_reported_pack_stream,
+            },
+        };
+
+        assert_eq!(PACK_MAX_WALK_COMMITS_INCREMENTAL, 4096);
+        assert_eq!(PACK_MAX_WALK_COMMITS_FULL, 65536);
+
+        // Build one shared blob/tree and a 65,537-commit linear chain in memory.
+        let mut backend = MockReportedBackend::new();
+        let blob = backend.insert_blob(b"x".to_vec());
+        let tree =
+            Tree::from_tree_items(vec![TreeItem::new(TreeItemMode::Blob, blob.id, "x".into())])
+                .unwrap();
+        backend.insert_tree(&tree);
+
+        let mut commits: Vec<ObjectHash> = Vec::with_capacity(65_537);
+        let mut prev: Option<ObjectHash> = None;
+        for i in 0..65_537usize {
+            let parents = prev.into_iter().collect();
+            let c = Commit::from_tree_id(tree.id, parents, &format!("c{i}"));
+            backend.insert_commit(&c);
+            commits.push(c.id);
+            prev = Some(c.id);
+        }
+        let backend = Arc::new(backend);
+
+        // 1. Incremental walk of 4097 commits (have = commits[0], want = commits[4097]) exceeds 4096 -> Encode.
+        let mut inc_over = spawn_reported_pack_stream(
+            Arc::clone(&backend),
+            HashKind::Sha1,
+            vec![commits[4097].to_string()],
+            vec![commits[0].to_string()],
+            ReportedPackLimits::default_q6b(),
+            ReportedPackHooks::default(),
+        );
+        let inc_err = inc_over.next().await.expect("incremental overflow error");
+        assert!(
+            matches!(inc_err, Err(PackStreamError::Encode(ref m)) if m.contains("4096")),
+            "expected incremental 4096 cap Encode error, got {inc_err:?}"
+        );
+        assert!(inc_over.next().await.is_none());
+
+        // 2. Full walk of 4098 commits (have = [], want = commits[4097]) is UNDER 65536 -> succeeds!
+        let walked_full = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let walked_full_hook = Arc::clone(&walked_full);
+        let hooks = ReportedPackHooks {
+            on_walk_done: Some(Arc::new(move |is_full, count| {
+                assert!(is_full, "have=[] must use full walk");
+                walked_full_hook.store(count, std::sync::atomic::Ordering::SeqCst);
+            })),
+            ..Default::default()
+        };
+        let mut full_ok = spawn_reported_pack_stream(
+            Arc::clone(&backend),
+            HashKind::Sha1,
+            vec![commits[4097].to_string()],
+            vec![],
+            ReportedPackLimits::default_q6b(),
+            hooks,
+        );
+        let mut total_bytes = 0usize;
+        while let Some(item) = full_ok.next().await {
+            total_bytes += item.expect("full walk <= 65536 succeeds").len();
+        }
+        assert!(total_bytes > 32);
+        assert_eq!(walked_full.load(std::sync::atomic::Ordering::SeqCst), 4098);
+
+        // 3. Full walk of 65,537 commits (have = [], want = commits[65536]) exceeds 65536 -> Encode (no truncate).
+        let mut full_over = spawn_reported_pack_stream(
+            Arc::clone(&backend),
+            HashKind::Sha1,
+            vec![commits[65_536].to_string()],
+            vec![],
+            ReportedPackLimits::default_q6b(),
+            ReportedPackHooks::default(),
+        );
+        let full_err = full_over.next().await.expect("full overflow error");
+        assert!(
+            matches!(full_err, Err(PackStreamError::Encode(ref m)) if m.contains("65536")),
+            "expected full 65536 cap Encode error, got {full_err:?}"
+        );
+        assert!(full_over.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn reported_object_id_cap() {
+        use git_internal::hash::HashKind;
+
+        use crate::ceres::pack::{
+            PackStreamError,
+            monorepo::{
+                PACK_MAX_OBJECT_IDS, ReportedPackHooks, ReportedPackLimits,
+                insert_bounded_object_id, spawn_reported_pack_stream,
+            },
+        };
+
+        assert_eq!(PACK_MAX_OBJECT_IDS, 1_000_000);
+
+        // Verify the exact default 1,000,000 cap rejects insertion #1,000,001 with Encode.
+        let mut exact_set = HashSet::with_capacity(1_000_000);
+        for i in 0..PACK_MAX_OBJECT_IDS {
+            assert!(
+                insert_bounded_object_id(
+                    &mut exact_set,
+                    0,
+                    format!("{i:040x}"),
+                    PACK_MAX_OBJECT_IDS
+                )
+                .expect("within 1_000_000 cap")
+            );
+        }
+        let exact_err = insert_bounded_object_id(
+            &mut exact_set,
+            0,
+            format!("{:040x}", PACK_MAX_OBJECT_IDS),
+            PACK_MAX_OBJECT_IDS,
+        )
+        .expect_err("1,000,001st object id must fail closed with Encode");
+        assert!(matches!(exact_err, PackStreamError::Encode(_)));
+        drop(exact_set);
+
+        // Also verify end-to-end stream aborts before encode when object-id cap is exceeded.
+        let mut backend = MockReportedBackend::new();
+        let mut items = Vec::new();
+        for i in 0..8usize {
+            let blob = backend.insert_blob(format!("b{i}").into_bytes());
+            items.push(TreeItem::new(TreeItemMode::Blob, blob.id, format!("f{i}")));
+        }
+        let tree = Tree::from_tree_items(items).unwrap();
+        backend.insert_tree(&tree);
+        let commit = Commit::from_tree_id(tree.id, vec![], "obj id cap");
+        backend.insert_commit(&commit);
+
+        let mut limits = ReportedPackLimits::default_q6b();
+        limits.max_object_ids = 4;
+
+        let mut stream = spawn_reported_pack_stream(
+            Arc::new(backend),
+            HashKind::Sha1,
+            vec![commit.id.to_string()],
+            vec![],
+            limits,
+            ReportedPackHooks::default(),
+        );
+        let first = stream.next().await.expect("must emit Encode error");
+        assert!(
+            matches!(first, Err(PackStreamError::Encode(ref m)) if m.contains("object-id")),
+            "expected object-id Encode error, got {first:?}"
+        );
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn missing_required_parent_is_storage() {
+        use git_internal::hash::HashKind;
+
+        use crate::ceres::pack::{
+            PackStreamError,
+            monorepo::{ReportedPackHooks, ReportedPackLimits, spawn_reported_pack_stream},
+        };
+
+        let mut backend = MockReportedBackend::new();
+        let missing_parent =
+            ObjectHash::from_hex_for_kind(HashKind::Sha1, &"1".repeat(40)).unwrap();
+        let (tip, _, _) = make_single_blob_commit(
+            &mut backend,
+            "file.txt",
+            b"content".to_vec(),
+            vec![missing_parent],
+            "child with missing parent",
+        );
+
+        let mut stream = spawn_reported_pack_stream(
+            Arc::new(backend),
+            HashKind::Sha1,
+            vec![tip.id.to_string()],
+            vec![],
+            ReportedPackLimits::default_q6b(),
+            ReportedPackHooks::default(),
+        );
+
+        let first = stream.next().await.expect("missing parent error");
+        assert!(
+            matches!(first, Err(PackStreamError::Storage(ref m)) if m.contains(&missing_parent.to_string())),
+            "missing required parent must return Storage, got {first:?}"
+        );
+        assert!(stream.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn reported_queue_stall_backpressures_without_drop() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use git_internal::hash::HashKind;
+
+        use crate::ceres::pack::{
+            bounded_encoder::PACK_ENTRY_QUEUE_SLOTS,
+            monorepo::{ReportedPackHooks, ReportedPackLimits, spawn_reported_pack_stream},
+        };
+
+        assert_eq!(PACK_ENTRY_QUEUE_SLOTS, 16);
+
+        let mut backend = MockReportedBackend::new();
+        let mut items = Vec::new();
+        for i in 0..32usize {
+            let blob = backend.insert_blob(format!("queued-blob-{i:02}").into_bytes());
+            items.push(TreeItem::new(
+                TreeItemMode::Blob,
+                blob.id,
+                format!("f{i:02}.txt"),
+            ));
+        }
+        let tree = Tree::from_tree_items(items).unwrap();
+        backend.insert_tree(&tree);
+        let commit = Commit::from_tree_id(tree.id, vec![], "queue stall backpressure");
+        backend.insert_commit(&commit);
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let enqueued = Arc::new(AtomicUsize::new(0));
+        let enqueued_hook = Arc::clone(&enqueued);
+        let encoded_entries = Arc::new(AtomicUsize::new(0));
+        let encoded_entries_hook = Arc::clone(&encoded_entries);
+
+        let hooks = ReportedPackHooks {
+            gate_encoder_recv: Some(Arc::clone(&gate)),
+            on_entry_enqueued: Some(Arc::new(move || {
+                enqueued_hook.fetch_add(1, Ordering::SeqCst);
+            })),
+            on_entry_start: Some(Arc::new(move |_| {
+                encoded_entries_hook.fetch_add(1, Ordering::SeqCst);
+            })),
+            ..Default::default()
+        };
+
+        let mut stream = spawn_reported_pack_stream(
+            Arc::new(backend),
+            HashKind::Sha1,
+            vec![commit.id.to_string()],
+            vec![],
+            ReportedPackLimits::default_q6b(),
+            hooks,
+        );
+
+        // Encoder is stalled at gate: entry queue fills to exactly 16 slots and backpressures.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while enqueued.load(Ordering::SeqCst) < PACK_ENTRY_QUEUE_SLOTS {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "expected entry queue to fill to 16 slots"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(
+            enqueued.load(Ordering::SeqCst),
+            PACK_ENTRY_QUEUE_SLOTS,
+            "producer must backpressure once 16 entry slots are full"
+        );
+
+        // Release encoder -> all 32 blobs + 1 tree + 1 commit = 34 entries arrive with zero loss.
+        gate.notify_waiters();
+        let mut pack = Vec::new();
+        while let Some(item) = stream.next().await {
+            pack.extend_from_slice(&item.expect("pack chunk ok"));
+        }
+        assert_eq!(encoded_entries.load(Ordering::SeqCst), 34);
+        assert_eq!(u32::from_be_bytes(pack[8..12].try_into().unwrap()), 34);
+    }
+
+    #[tokio::test]
+    async fn reported_entry_queue_cancel_stops_wait() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use git_internal::hash::HashKind;
+
+        use crate::ceres::pack::{
+            bounded_encoder::PACK_ENTRY_QUEUE_SLOTS,
+            monorepo::{ReportedPackHooks, ReportedPackLimits, spawn_reported_pack_stream},
+        };
+
+        let mut backend = MockReportedBackend::new();
+        let mut items = Vec::new();
+        for i in 0..24usize {
+            let blob = backend.insert_blob(format!("cancel-wait-{i:02}").into_bytes());
+            items.push(TreeItem::new(
+                TreeItemMode::Blob,
+                blob.id,
+                format!("c{i:02}.txt"),
+            ));
+        }
+        let tree = Tree::from_tree_items(items).unwrap();
+        backend.insert_tree(&tree);
+        let commit = Commit::from_tree_id(tree.id, vec![], "queue cancel wait");
+        backend.insert_commit(&commit);
+
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let enqueued = Arc::new(AtomicUsize::new(0));
+        let enqueued_hook = Arc::clone(&enqueued);
+
+        let hooks = ReportedPackHooks {
+            gate_encoder_recv: Some(Arc::clone(&gate)),
+            on_entry_enqueued: Some(Arc::new(move || {
+                enqueued_hook.fetch_add(1, Ordering::SeqCst);
+            })),
+            ..Default::default()
+        };
+
+        let mut stream = spawn_reported_pack_stream(
+            Arc::new(backend),
+            HashKind::Sha1,
+            vec![commit.id.to_string()],
+            vec![],
+            ReportedPackLimits::default_q6b(),
+            hooks,
+        );
+        let coord = stream.take_coordinator_handle().expect("coordinator");
+
+        // Wait until the 16-slot entry queue is full and producers are waiting for capacity.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while enqueued.load(Ordering::SeqCst) < PACK_ENTRY_QUEUE_SLOTS {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        stream.cancel();
+        drop(stream);
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), coord)
+            .await
+            .expect("waiting entry queue send must exit promptly on cancel")
+            .expect("coordinator must not panic");
+    }
+
+    #[tokio::test]
+    async fn live_incremental_pack_channel_unchanged() {
+        let _tmp = TempDir::new().unwrap();
+        let storage = test_storage(_tmp.path()).await;
+        let expected_channel_size = storage.config().pack.channel_message_size;
+        assert!(
+            expected_channel_size > crate::ceres::pack::bounded_encoder::PACK_ENTRY_QUEUE_SLOTS,
+            "live PackConfig.channel_message_size ({expected_channel_size}) must stay independent of reported 16-slot queue"
+        );
+
+        let blob = Blob::from_content("live-pack-blob");
+        storage
+            .git_service
+            .save_object_from_raw(Bytes::from(blob.data.clone()))
+            .await
+            .expect("save blob");
+        let tree = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            blob.id,
+            "live.txt".into(),
+        )])
+        .unwrap();
+        let commit = Commit::from_tree_id(tree.id, vec![], "live pack commit");
+        storage
+            .mono_storage()
+            .save_mega_trees(vec![tree], commit.id, None)
+            .await
+            .expect("save tree");
+        storage
+            .mono_storage()
+            .save_mega_commits(vec![commit.clone()], None)
+            .await
+            .expect("save commit");
+
+        let repo = test_monorepo(&storage, vec![], HashSet::new(), HashSet::new());
+        let mut live_stream = repo
+            .incremental_pack(vec![commit.id.to_string()], vec![])
+            .await
+            .expect("live incremental_pack succeeds");
+        let mut bytes = Vec::new();
+        while let Some(chunk) = live_stream.next().await {
+            bytes.extend_from_slice(&chunk);
+        }
+        assert!(bytes.starts_with(b"PACK"));
+        assert_eq!(u32::from_be_bytes(bytes[8..12].try_into().unwrap()), 3);
+    }
+
+    #[tokio::test]
+    async fn reported_fold_permit_blocks_before_spawn() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use git_internal::hash::HashKind;
+
+        use crate::ceres::pack::{
+            bounded_encoder::PACK_FOLD_CONCURRENCY,
+            monorepo::{ReportedPackHooks, ReportedPackLimits, spawn_reported_pack_stream},
+        };
+
+        assert_eq!(PACK_FOLD_CONCURRENCY, 16);
+
+        let mut backend = MockReportedBackend::new();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_count = Arc::new(AtomicUsize::new(0));
+        let (release_tx, release_rx) = tokio::sync::watch::channel(false);
+
+        let mut items = Vec::new();
+        for i in 0..20usize {
+            let payload = format!("fold-permit-{i:02}").into_bytes();
+            let blob = Blob::from_content_bytes_with_kind(HashKind::Sha1, payload.clone()).unwrap();
+            backend.blobs.insert(
+                blob.id.to_string(),
+                MockBlobBehavior::Blocked {
+                    started: Arc::clone(&started),
+                    started_count: Arc::clone(&started_count),
+                    release: release_rx.clone(),
+                    payload,
+                },
+            );
+            items.push(TreeItem::new(
+                TreeItemMode::Blob,
+                blob.id,
+                format!("p{i:02}.txt"),
+            ));
+        }
+        let tree = Tree::from_tree_items(items).unwrap();
+        backend.insert_tree(&tree);
+        let commit = Commit::from_tree_id(tree.id, vec![], "fold permit test");
+        backend.insert_commit(&commit);
+
+        let spawned = Arc::new(AtomicUsize::new(0));
+        let spawned_hook = Arc::clone(&spawned);
+        let hooks = ReportedPackHooks {
+            on_fold_spawn: Some(Arc::new(move || {
+                spawned_hook.fetch_add(1, Ordering::SeqCst);
+            })),
+            ..Default::default()
+        };
+
+        let mut stream = spawn_reported_pack_stream(
+            Arc::new(backend),
+            HashKind::Sha1,
+            vec![commit.id.to_string()],
+            vec![],
+            ReportedPackLimits::default_q6b(),
+            hooks,
+        );
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while started_count.load(Ordering::SeqCst) < 16 {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert_eq!(
+            spawned.load(Ordering::SeqCst),
+            16,
+            "17th fold must wait for concurrency permit BEFORE spawning"
+        );
+
+        let _ = release_tx.send(true);
+        let mut pack = Vec::new();
+        while let Some(item) = stream.next().await {
+            pack.extend_from_slice(&item.expect("pack chunk ok"));
+        }
+        assert_eq!(spawned.load(Ordering::SeqCst), 20);
+        assert_eq!(u32::from_be_bytes(pack[8..12].try_into().unwrap()), 22);
+    }
+
+    #[tokio::test]
+    async fn reported_output_windows_bound_channel_bytes() {
+        use git_internal::hash::HashKind;
+
+        use crate::ceres::pack::{
+            bounded_encoder::{
+                EncodeBudgetTracker, PACK_MAX_OUTPUT_RESIDENT_BYTES, PACK_OUTPUT_QUEUE_SLOTS,
+                PACK_OUTPUT_WINDOW_BYTES,
+            },
+            monorepo::{ReportedPackHooks, ReportedPackLimits, spawn_reported_pack_stream},
+        };
+
+        assert_eq!(PACK_OUTPUT_QUEUE_SLOTS, 64);
+        assert_eq!(PACK_OUTPUT_WINDOW_BYTES, 16 * 1024);
+        assert_eq!(PACK_MAX_OUTPUT_RESIDENT_BYTES, 1024 * 1024);
+
+        // 2 MiB incompressible blob -> > 128 output windows (> 1 MiB total), proving 64-slot backpressure
+        // and <= 16 KiB per window with zero dropped windows on slow receiver.
+        let mut backend = MockReportedBackend::new();
+        let payload = deterministic_bytes(2 * 1024 * 1024, 0x777);
+        let (commit, _, _) = make_single_blob_commit(
+            &mut backend,
+            "big.bin",
+            payload,
+            vec![],
+            "output window cap",
+        );
+
+        let tracker = EncodeBudgetTracker::default_q6b();
+        let hooks = ReportedPackHooks {
+            tracker: Some(Arc::clone(&tracker)),
+            ..Default::default()
+        };
+
+        let mut stream = spawn_reported_pack_stream(
+            Arc::new(backend),
+            HashKind::Sha1,
+            vec![commit.id.to_string()],
+            vec![],
+            ReportedPackLimits::default_q6b(),
+            hooks,
+        );
+
+        // Pause consumer briefly so encoder saturates the 64-slot output channel.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while tracker.enqueued_chunks() < PACK_OUTPUT_QUEUE_SLOTS {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert_eq!(
+            tracker.enqueued_chunks(),
+            PACK_OUTPUT_QUEUE_SLOTS,
+            "stalled consumer must bound enqueued output slots to 64"
+        );
+        assert!(
+            tracker.enqueued_bytes() <= PACK_MAX_OUTPUT_RESIDENT_BYTES,
+            "enqueued output bytes {} must stay <= 1 MiB while receiver is stalled",
+            tracker.enqueued_bytes()
+        );
+
+        // Slowly drain all windows and verify every window <= 16 KiB and valid pack integrity.
+        let mut pack = Vec::new();
+        let mut received_chunks = 0usize;
+        while let Some(item) = stream.next().await {
+            let chunk = item.expect("window ok");
+            assert!(
+                chunk.len() <= PACK_OUTPUT_WINDOW_BYTES,
+                "window len {} exceeded 16 KiB",
+                chunk.len()
+            );
+            pack.extend_from_slice(&chunk);
+            received_chunks += 1;
+        }
+        assert_eq!(received_chunks, tracker.enqueued_chunks());
+        assert_eq!(pack.len(), tracker.enqueued_bytes());
+        assert!(tracker.max_chunk_bytes() <= PACK_OUTPUT_WINDOW_BYTES);
+        assert!(pack.len() > PACK_MAX_OUTPUT_RESIDENT_BYTES);
+        assert!(pack.starts_with(b"PACK"));
+
+        // Receiver drop / close stops further enqueueing immediately.
+        let mut backend2 = MockReportedBackend::new();
+        let (c2, _, _) = make_single_blob_commit(
+            &mut backend2,
+            "big2.bin",
+            deterministic_bytes(2 * 1024 * 1024, 0x888),
+            vec![],
+            "close stops enqueue",
+        );
+        let tracker2 = EncodeBudgetTracker::default_q6b();
+        let hooks2 = ReportedPackHooks {
+            tracker: Some(Arc::clone(&tracker2)),
+            ..Default::default()
+        };
+        let mut stream2 = spawn_reported_pack_stream(
+            Arc::new(backend2),
+            HashKind::Sha1,
+            vec![c2.id.to_string()],
+            vec![],
+            ReportedPackLimits::default_q6b(),
+            hooks2,
+        );
+        let coord2 = stream2.take_coordinator_handle().expect("coord2");
+        let _first = stream2.next().await.expect("first window").expect("ok");
+        drop(stream2);
+        tokio::time::timeout(std::time::Duration::from_secs(5), coord2)
+            .await
+            .expect("closed receiver stops encoder")
+            .expect("no panic");
+        let enqueued_after_close = tracker2.enqueued_chunks();
+        assert!(
+            enqueued_after_close < received_chunks,
+            "dropping receiver must stop enqueueing before full pack ({enqueued_after_close} < {received_chunks})"
+        );
+    }
+
+    #[tokio::test]
+    async fn live_incremental_pack_channel_compat() {
+        let _tmp = TempDir::new().unwrap();
+        let storage = test_storage(_tmp.path()).await;
+
+        let blob = Blob::from_content_bytes_with_kind(
+            git_internal::hash::HashKind::Sha1,
+            deterministic_bytes(128 * 1024, 0xabc),
+        )
+        .unwrap();
+        storage
+            .git_service
+            .save_object_from_raw(Bytes::from(blob.data.clone()))
+            .await
+            .expect("save blob");
+        let tree = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            blob.id,
+            "compat.bin".into(),
+        )])
+        .unwrap();
+        let commit = Commit::from_tree_id(tree.id, vec![], "live compat");
+        storage
+            .mono_storage()
+            .save_mega_trees(vec![tree], commit.id, None)
+            .await
+            .expect("save tree");
+        storage
+            .mono_storage()
+            .save_mega_commits(vec![commit.clone()], None)
+            .await
+            .expect("save commit");
+
+        let repo = test_monorepo(&storage, vec![], HashSet::new(), HashSet::new());
+        let mut live = repo
+            .incremental_pack(vec![commit.id.to_string()], vec![])
+            .await
+            .expect("live incremental_pack compat");
+        let mut pack = Vec::new();
+        while let Some(chunk) = live.next().await {
+            pack.extend_from_slice(&chunk);
+        }
+        assert!(pack.starts_with(b"PACK"));
+        assert!(pack.len() > 128 * 1024);
+    }
+
+    #[tokio::test]
+    async fn reported_blob_budget_includes_queued_entries() {
+        use git_internal::hash::HashKind;
+
+        use crate::ceres::pack::{
+            bounded_encoder::BlobBudget,
+            monorepo::{ReportedPackHooks, ReportedPackLimits, spawn_reported_pack_stream},
+        };
+
+        // 8 blobs of 64 KiB each = 512 KiB total, aggregate cap = 256 KiB (4 blobs).
+        // With encoder initially stalled, fold + queued + encoder aggregate must stay <= 256 KiB.
+        let blob_len = 64 * 1024usize;
+        let agg_cap = 256 * 1024usize;
+
+        let mut backend = MockReportedBackend::new();
+        let mut items = Vec::new();
+        for i in 0..8usize {
+            let payload = deterministic_bytes(blob_len, 1000 + i as u64);
+            let blob = backend.insert_blob(payload);
+            items.push(TreeItem::new(
+                TreeItemMode::Blob,
+                blob.id,
+                format!("b{i:02}.bin"),
+            ));
+        }
+        let tree = Tree::from_tree_items(items).unwrap();
+        backend.insert_tree(&tree);
+        let commit = Commit::from_tree_id(tree.id, vec![], "aggregate blob budget");
+        backend.insert_commit(&commit);
+
+        let blob_budget = BlobBudget::new(blob_len, agg_cap);
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let hooks = ReportedPackHooks {
+            blob_budget: Some(Arc::clone(&blob_budget)),
+            gate_encoder_recv: Some(Arc::clone(&gate)),
+            ..Default::default()
+        };
+
+        let mut limits = ReportedPackLimits::default_q6b();
+        limits.max_blob_bytes = blob_len;
+        limits.max_inflight_blob_bytes = agg_cap;
+        limits.fold_concurrency = 4;
+
+        let mut stream = spawn_reported_pack_stream(
+            Arc::new(backend),
+            HashKind::Sha1,
+            vec![commit.id.to_string()],
+            vec![],
+            limits,
+            hooks,
+        );
+
+        // Wait while encoder is stalled until queued blobs saturate the 256 KiB aggregate cap.
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        while blob_budget.current_bytes().await < agg_cap {
+            assert!(tokio::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        assert!(
+            blob_budget.peak_bytes().await <= agg_cap,
+            "fold+queue+encoder peak {} must stay <= aggregate cap {agg_cap}",
+            blob_budget.peak_bytes().await
+        );
+
+        gate.notify_waiters();
+        let mut pack = Vec::new();
+        while let Some(item) = stream.next().await {
+            pack.extend_from_slice(&item.expect("chunk ok"));
+        }
+        assert!(pack.starts_with(b"PACK"));
+        assert!(
+            blob_budget.peak_bytes().await <= agg_cap,
+            "aggregate peak {} never exceeds {agg_cap}",
+            blob_budget.peak_bytes().await
+        );
+        assert_eq!(
+            blob_budget.current_bytes().await,
+            0,
+            "all blob credits returned after encoder drops entries"
+        );
+    }
+
+    #[tokio::test]
+    async fn reported_oversized_blob_cancels_folds() {
+        use std::sync::atomic::AtomicUsize;
+
+        use git_internal::hash::HashKind;
+
+        use crate::ceres::pack::{
+            PackStreamError,
+            bounded_encoder::BlobBudget,
+            monorepo::{ReportedPackHooks, ReportedPackLimits, spawn_reported_pack_stream},
+        };
+
+        let per_blob_cap = 64 * 1024usize;
+        let mut backend = MockReportedBackend::new();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let started_count = Arc::new(AtomicUsize::new(0));
+        let (_release_tx, release_rx) = tokio::sync::watch::channel(false);
+
+        let mut items = Vec::new();
+        // 4 sibling folds blocked indefinitely + 1 oversized blob (> per_blob_cap).
+        for i in 0..4usize {
+            let payload = vec![i as u8; 1024];
+            let blob = Blob::from_content_bytes_with_kind(HashKind::Sha1, payload.clone()).unwrap();
+            backend.blobs.insert(
+                blob.id.to_string(),
+                MockBlobBehavior::Blocked {
+                    started: Arc::clone(&started),
+                    started_count: Arc::clone(&started_count),
+                    release: release_rx.clone(),
+                    payload,
+                },
+            );
+            items.push(TreeItem::new(
+                TreeItemMode::Blob,
+                blob.id,
+                format!("0_blocked_{i}.bin"),
+            ));
+        }
+
+        let oversized = vec![0xABu8; per_blob_cap + 1];
+        let oversized_blob =
+            Blob::from_content_bytes_with_kind(HashKind::Sha1, oversized.clone()).unwrap();
+        backend.blobs.insert(
+            oversized_blob.id.to_string(),
+            MockBlobBehavior::Chunked {
+                chunks: vec![vec![0xABu8; 32 * 1024], vec![0xABu8; 32 * 1024 + 1]],
+                delay_ms: 5,
+            },
+        );
+        items.push(TreeItem::new(
+            TreeItemMode::Blob,
+            oversized_blob.id,
+            "1_oversized.bin".into(),
+        ));
+
+        let tree = Tree::from_tree_items(items).unwrap();
+        backend.insert_tree(&tree);
+        let commit = Commit::from_tree_id(tree.id, vec![], "oversized blob cancels folds");
+        backend.insert_commit(&commit);
+
+        let blob_budget = BlobBudget::new(per_blob_cap, 16 * per_blob_cap);
+        let hooks = ReportedPackHooks {
+            blob_budget: Some(Arc::clone(&blob_budget)),
+            ..Default::default()
+        };
+
+        let mut limits = ReportedPackLimits::default_q6b();
+        limits.max_blob_bytes = per_blob_cap;
+        limits.max_inflight_blob_bytes = 16 * per_blob_cap;
+
+        let mut stream = spawn_reported_pack_stream(
+            Arc::new(backend),
+            HashKind::Sha1,
+            vec![commit.id.to_string()],
+            vec![],
+            limits,
+            hooks,
+        );
+        let coord = stream.take_coordinator_handle().expect("coord");
+
+        // Never notify `release` — oversized blob error must cancel the 4 blocked sibling folds!
+        let mut terminal: Option<PackStreamError> = None;
+        while let Some(item) = stream.next().await {
+            if let Err(err) = item {
+                terminal = Some(err);
+            }
+        }
+        assert!(
+            matches!(terminal, Some(PackStreamError::Encode(ref m)) if m.contains("per-blob cap")),
+            "expected per-blob Encode error, got {terminal:?}"
+        );
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), coord)
+            .await
+            .expect("sibling folds must cancel and join promptly")
+            .expect("no panic");
+        assert_eq!(
+            blob_budget.current_bytes().await,
+            0,
+            "all canceled fold credits released"
+        );
+    }
+
+    #[tokio::test]
+    async fn reported_blob_credit_survives_encoder_handoff() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use git_internal::hash::HashKind;
+
+        use crate::ceres::pack::{
+            bounded_encoder::{BlobBudget, PACK_MAX_BLOB_BYTES},
+            monorepo::{ReportedPackHooks, ReportedPackLimits, spawn_reported_pack_stream},
+        };
+
+        // 64 MiB blob moves through fold -> entry queue -> BoundedPackEncoder:
+        // credit remains 64 MiB upon entering encoder (never reset/doubled),
+        // and payload pointer is not duplicated during handoff.
+        let mut backend = MockReportedBackend::new();
+        let payload = vec![0x42u8; PACK_MAX_BLOB_BYTES];
+        let (commit, _, blob) = make_single_blob_commit(
+            &mut backend,
+            "max64m.bin",
+            payload,
+            vec![],
+            "64 MiB handoff",
+        );
+
+        let blob_budget = BlobBudget::default_q6b();
+        let observed_credit_in_encoder = Arc::new(AtomicUsize::new(0));
+        let observed_credit_hook = Arc::clone(&observed_credit_in_encoder);
+        let observed_blob_len = Arc::new(AtomicUsize::new(0));
+        let observed_blob_len_hook = Arc::clone(&observed_blob_len);
+        let observed_ptr = Arc::new(AtomicUsize::new(0));
+        let observed_ptr_hook = Arc::clone(&observed_ptr);
+        let blob_id = blob.id;
+
+        let hooks = ReportedPackHooks {
+            blob_budget: Some(Arc::clone(&blob_budget)),
+            on_entry_start: Some(Arc::new(move |budgeted| {
+                if budgeted.entry.hash == blob_id {
+                    observed_blob_len_hook.store(budgeted.entry.data.len(), Ordering::SeqCst);
+                    observed_ptr_hook
+                        .store(budgeted.entry.data.as_ptr() as usize, Ordering::SeqCst);
+                    let credit_bytes = budgeted
+                        ._blob_credit
+                        .as_ref()
+                        .map(|c| c.bytes())
+                        .unwrap_or(0);
+                    observed_credit_hook.store(credit_bytes, Ordering::SeqCst);
+                }
+            })),
+            ..Default::default()
+        };
+
+        let mut stream = spawn_reported_pack_stream(
+            Arc::new(backend),
+            HashKind::Sha1,
+            vec![commit.id.to_string()],
+            vec![],
+            ReportedPackLimits::default_q6b(),
+            hooks,
+        );
+
+        let mut total_bytes = 0usize;
+        while let Some(item) = stream.next().await {
+            total_bytes += item.expect("chunk ok").len();
+        }
+        assert!(total_bytes > 32);
+        assert_eq!(
+            observed_blob_len.load(Ordering::SeqCst),
+            PACK_MAX_BLOB_BYTES
+        );
+        assert_ne!(observed_ptr.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            observed_credit_in_encoder.load(Ordering::SeqCst),
+            PACK_MAX_BLOB_BYTES,
+            "64 MiB BlobCredit must stay attached until encoder drops Entry"
+        );
+        assert_eq!(
+            blob_budget.peak_bytes().await,
+            PACK_MAX_BLOB_BYTES,
+            "handoff across fold -> queue -> encoder must not double-count or clone payload"
+        );
+        assert_eq!(
+            blob_budget.current_bytes().await,
+            0,
+            "credit released once encoder finishes and drops Entry"
+        );
+    }
+
+    #[tokio::test]
+    async fn reported_cursor_have_vs_client_have() {
+        let _tmp = TempDir::new().unwrap();
+        let storage = test_storage(_tmp.path()).await;
+
+        let b1 = Blob::from_content("commit-1-content");
+        let b2 = Blob::from_content("commit-2-content");
+        storage
+            .git_service
+            .save_object_from_raw(Bytes::from(b1.data.clone()))
+            .await
+            .expect("save b1");
+        storage
+            .git_service
+            .save_object_from_raw(Bytes::from(b2.data.clone()))
+            .await
+            .expect("save b2");
+
+        let t1 = Tree::from_tree_items(vec![TreeItem::new(
+            TreeItemMode::Blob,
+            b1.id,
+            "a.txt".into(),
+        )])
+        .unwrap();
+        let c1 = Commit::from_tree_id(t1.id, vec![], "base commit");
+        let t2 = Tree::from_tree_items(vec![
+            TreeItem::new(TreeItemMode::Blob, b1.id, "a.txt".into()),
+            TreeItem::new(TreeItemMode::Blob, b2.id, "b.txt".into()),
+        ])
+        .unwrap();
+        let c2 = Commit::from_tree_id(t2.id, vec![c1.id], "tip commit");
+
+        storage
+            .mono_storage()
+            .save_mega_trees(vec![t1], c1.id, None)
+            .await
+            .expect("save t1");
+        storage
+            .mono_storage()
+            .save_mega_commits(vec![c1.clone()], None)
+            .await
+            .expect("save c1");
+        storage
+            .mono_storage()
+            .save_mega_trees(vec![t2], c2.id, None)
+            .await
+            .expect("save t2");
+        storage
+            .mono_storage()
+            .save_mega_commits(vec![c2.clone()], None)
+            .await
+            .expect("save c2");
+
+        let repo = test_monorepo(&storage, vec![], HashSet::new(), HashSet::new());
+
+        // 1. Reported incremental with locally present cursor tip `have = [c1]` packs ONLY delta (c2, t2, b2 = 3 objects).
+        let mut inc_reported = repo
+            .incremental_pack_reported(vec![c2.id.to_string()], vec![c1.id.to_string()])
+            .await
+            .expect("reported incremental");
+        let mut inc_pack = Vec::new();
+        while let Some(item) = inc_reported.next().await {
+            inc_pack.extend_from_slice(&item.expect("inc chunk"));
+        }
+        assert_eq!(
+            u32::from_be_bytes(inc_pack[8..12].try_into().unwrap()),
+            3,
+            "incremental reported pack with present cursor tip must contain only 3 delta objects"
+        );
+
+        // 2. Reported with missing cursor tip falls back to full pack (c2, c1, t2, t1, b2, b1 = 6 objects).
+        let missing_cursor = "d".repeat(40);
+        let mut fallback_reported = repo
+            .incremental_pack_reported(vec![c2.id.to_string()], vec![missing_cursor.clone()])
+            .await
+            .expect("reported missing cursor fallback");
+        let mut full_pack = Vec::new();
+        while let Some(item) = fallback_reported.next().await {
+            full_pack.extend_from_slice(&item.expect("fallback chunk"));
+        }
+        assert_eq!(
+            u32::from_be_bytes(full_pack[8..12].try_into().unwrap()),
+            6,
+            "missing cursor tip must fall back to full pack (6 objects)"
+        );
+
+        // 3. Live client negotiated unknown `have` keeps old upload-pack ACK behavior:
+        //    check_commit_exist returns false (not ACKed) and live incremental_pack still succeeds without error.
+        assert!(
+            !repo.check_commit_exist(&missing_cursor).await,
+            "unknown client have must not be ACKed"
+        );
+        assert!(
+            repo.check_commit_exist(&c1.id.to_string()).await,
+            "known client have is ACKed"
+        );
+        let mut live = repo
+            .incremental_pack(vec![c2.id.to_string()], vec![missing_cursor])
+            .await
+            .expect("live incremental_pack with unknown client have succeeds");
+        let mut live_pack = Vec::new();
+        while let Some(chunk) = live.next().await {
+            live_pack.extend_from_slice(&chunk);
+        }
+        assert!(live_pack.starts_with(b"PACK"));
+        assert_eq!(u32::from_be_bytes(live_pack[8..12].try_into().unwrap()), 6);
     }
 }

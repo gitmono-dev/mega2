@@ -73,6 +73,22 @@ enum DescendantResolve {
     Delete,
 }
 
+/// Provenance proof that a descendant native `refs/heads/main` (`is_cl = false`)
+/// was tombstoned and deleted inside [`MonoStorage::advance_descendant_refs_with`]'s
+/// `DescendantResolve::Delete` branch (`OX-184`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletedDescendantProvenance {
+    pub path: String,
+    pub old_oid: String,
+}
+
+/// Typed report returned by [`MonoStorage::advance_descendant_refs_with`] inside
+/// the same B3 transaction (`OX-184`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DescendantAdvanceReport {
+    pub deleted: Vec<DeletedDescendantProvenance>,
+}
+
 /// How to construct descendant continuation commits (TP-16).
 /// Review/CL merge keeps [`Self::Legacy`]; trunk push uses [`Self::Trunk`].
 pub enum DescendantCommitStyle {
@@ -574,8 +590,8 @@ impl MonoStorage {
             txn,
         )
         .await?;
-        mega_refs::Entity::delete_by_id(row.id).exec(txn).await?;
-        Ok(true)
+        let deleted = mega_refs::Entity::delete_by_id(row.id).exec(txn).await?;
+        Ok(deleted.rows_affected > 0)
     }
 
     /// Parents for a lazy-materialized commit: tombstone `last_commit_hash` if
@@ -700,6 +716,7 @@ impl MonoStorage {
             DescendantCommitStyle::Legacy,
         )
         .await
+        .map(|_| ())
     }
 
     /// Advance descendants with an explicit object kind and continuation-commit
@@ -708,6 +725,10 @@ impl MonoStorage {
     /// `kind` is the configured repository object algorithm. Every dependent
     /// hash parse and the synthesized continuation commit derive their OID from
     /// it, so the landed objects never depend on the thread-local [`HashKind`].
+    ///
+    /// Returns a [`DescendantAdvanceReport`] carrying explicit provenance for
+    /// every native `main` descendant deleted by the `DescendantResolve::Delete`
+    /// branch in this transaction (`OX-184`).
     pub async fn advance_descendant_refs_with(
         &self,
         path: &str,
@@ -716,17 +737,18 @@ impl MonoStorage {
         txn: &DatabaseTransaction,
         kind: HashKind,
         style: DescendantCommitStyle,
-    ) -> Result<(), MegaError> {
+    ) -> Result<DescendantAdvanceReport, MegaError> {
         let normalized = if path.is_empty() { "/" } else { path };
         let candidates = self.descendant_main_refs(normalized, txn).await?;
         if candidates.is_empty() {
-            return Ok(());
+            return Ok(DescendantAdvanceReport::default());
         }
 
         let mut cache: HashMap<String, Arc<Tree>> = HashMap::new();
         let mut unchanged: HashSet<String> = HashSet::new();
         let mut updates: Vec<RefUpdateData> = Vec::new();
         let mut commits: Vec<Commit> = Vec::new();
+        let mut deleted: Vec<DeletedDescendantProvenance> = Vec::new();
 
         for row in candidates {
             if unchanged.iter().any(|p| path_is_under(&row.path, p)) {
@@ -812,8 +834,15 @@ impl MonoStorage {
                     commits.push(commit);
                 }
                 DescendantResolve::Delete => {
-                    self.tombstone_and_delete_main_ref_in_txn(&row.path, txn)
-                        .await?;
+                    if self
+                        .tombstone_and_delete_main_ref_in_txn(&row.path, txn)
+                        .await?
+                    {
+                        deleted.push(DeletedDescendantProvenance {
+                            path: row.path.clone(),
+                            old_oid: row.ref_commit_hash.clone(),
+                        });
+                    }
                 }
             }
         }
@@ -824,7 +853,7 @@ impl MonoStorage {
         if !updates.is_empty() {
             self.batch_update_by_path_in_txn(txn, updates).await?;
         }
-        Ok(())
+        Ok(DescendantAdvanceReport { deleted })
     }
 
     async fn resolve_descendant_tree(
@@ -4110,5 +4139,248 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn b3_descendant_delete_reports_provenance() {
+        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let storage = test_storage(temp.path()).await;
+        let mono = storage.mono_storage();
+
+        let leaf_same = Tree::from_tree_items(vec![blob_item(
+            "same.txt",
+            "1111111111111111111111111111111111111111",
+        )])
+        .unwrap();
+        let leaf_chg_old = Tree::from_tree_items(vec![blob_item(
+            "chg.txt",
+            "2222222222222222222222222222222222222222",
+        )])
+        .unwrap();
+        let leaf_chg_new = Tree::from_tree_items(vec![blob_item(
+            "chg.txt",
+            "3333333333333333333333333333333333333333",
+        )])
+        .unwrap();
+        let leaf_drop = Tree::from_tree_items(vec![blob_item(
+            "drop.txt",
+            "4444444444444444444444444444444444444444",
+        )])
+        .unwrap();
+        let leaf_fail_drop = Tree::from_tree_items(vec![blob_item(
+            "fail.txt",
+            "5555555555555555555555555555555555555555",
+        )])
+        .unwrap();
+        let leaf_veto_drop = Tree::from_tree_items(vec![blob_item(
+            "veto.txt",
+            "6666666666666666666666666666666666666666",
+        )])
+        .unwrap();
+
+        let old_p = Tree::from_tree_items(vec![
+            tree_item_tree("chg", &leaf_chg_old),
+            tree_item_tree("drop", &leaf_drop),
+            tree_item_tree("fail_drop", &leaf_fail_drop),
+            tree_item_tree("same", &leaf_same),
+            tree_item_tree("veto_drop", &leaf_veto_drop),
+        ])
+        .unwrap();
+        let new_p_step1 = Tree::from_tree_items(vec![
+            tree_item_tree("chg", &leaf_chg_new),
+            tree_item_tree("fail_drop", &leaf_fail_drop),
+            tree_item_tree("same", &leaf_same),
+            tree_item_tree("veto_drop", &leaf_veto_drop),
+        ])
+        .unwrap();
+        let new_p_step2 = Tree::from_tree_items(vec![
+            tree_item_tree("chg", &leaf_chg_new),
+            tree_item_tree("same", &leaf_same),
+            tree_item_tree("veto_drop", &leaf_veto_drop),
+        ])
+        .unwrap();
+        let new_p_step3 = Tree::from_tree_items(vec![
+            tree_item_tree("chg", &leaf_chg_new),
+            tree_item_tree("same", &leaf_same),
+        ])
+        .unwrap();
+
+        let c_p = Commit::from_tree_id(old_p.id, vec![], "p");
+        let c_same = Commit::from_tree_id(leaf_same.id, vec![], "same");
+        let c_chg = Commit::from_tree_id(leaf_chg_old.id, vec![], "chg");
+        let c_drop = Commit::from_tree_id(leaf_drop.id, vec![], "drop");
+        let c_fail = Commit::from_tree_id(leaf_fail_drop.id, vec![], "fail");
+        let c_veto = Commit::from_tree_id(leaf_veto_drop.id, vec![], "veto");
+        let c_cl = Commit::from_tree_id(leaf_drop.id, vec![], "cl_only");
+
+        mono.save_mega_trees(
+            vec![
+                leaf_same.clone(),
+                leaf_chg_old.clone(),
+                leaf_chg_new.clone(),
+                leaf_drop.clone(),
+                leaf_fail_drop.clone(),
+                leaf_veto_drop.clone(),
+                old_p.clone(),
+                new_p_step1.clone(),
+                new_p_step2.clone(),
+                new_p_step3.clone(),
+            ],
+            c_p.id,
+            None,
+        )
+        .await
+        .unwrap();
+        mono.save_mega_commits(
+            vec![
+                c_p.clone(),
+                c_same.clone(),
+                c_chg.clone(),
+                c_drop.clone(),
+                c_fail.clone(),
+                c_veto.clone(),
+                c_cl.clone(),
+            ],
+            None,
+        )
+        .await
+        .unwrap();
+
+        save_main_ref(&mono, "/org/app", &c_p, &old_p, false).await;
+        save_main_ref(&mono, "/org/app/same", &c_same, &leaf_same, false).await;
+        save_main_ref(&mono, "/org/app/chg", &c_chg, &leaf_chg_old, false).await;
+        save_main_ref(&mono, "/org/app/drop", &c_drop, &leaf_drop, false).await;
+        save_main_ref(&mono, "/org/app/fail_drop", &c_fail, &leaf_fail_drop, false).await;
+        save_main_ref(&mono, "/org/app/veto_drop", &c_veto, &leaf_veto_drop, false).await;
+        // Non-native CL ref under `/org/app` must never be treated as a native candidate.
+        save_main_ref(&mono, "/org/app/cl_only", &c_cl, &leaf_drop, true).await;
+
+        // Step 1: Successful Delete produces exact provenance with pre-delete native main old_oid;
+        // P, Changed, Unchanged, and is_cl=true paths are excluded.
+        let conn = mono.get_connection();
+        let txn = conn.begin().await.unwrap();
+        let report = mono
+            .advance_descendant_refs_with(
+                "/org/app",
+                &new_p_step1.id.to_string(),
+                Some(&old_p.id.to_string()),
+                &txn,
+                HashKind::Sha1,
+                DescendantCommitStyle::Legacy,
+            )
+            .await
+            .unwrap();
+        txn.commit().await.unwrap();
+
+        assert_eq!(
+            report.deleted,
+            vec![DeletedDescendantProvenance {
+                path: "/org/app/drop".to_owned(),
+                old_oid: c_drop.id.to_string(),
+            }],
+            "only the deleted native descendant may appear in provenance report"
+        );
+        assert!(mono.get_main_ref("/org/app/drop").await.unwrap().is_none());
+        let tomb = mono
+            .get_tombstone("/org/app/drop", MEGA_BRANCH_NAME)
+            .await
+            .unwrap()
+            .expect("tombstone persisted");
+        assert_eq!(tomb.last_commit_hash, c_drop.id.to_string());
+
+        // Step 2: Tombstone/delete SQL failure returns Err and produces no report.
+        for sql in [
+            r#"
+            CREATE OR REPLACE FUNCTION ox184_fail_tombstone() RETURNS trigger AS $$
+            BEGIN
+                IF NEW.path = '/org/app/fail_drop' THEN
+                    RAISE EXCEPTION 'ox184 injected tombstone failure';
+                END IF;
+                RETURN NEW;
+            END;
+            $$ LANGUAGE plpgsql
+            "#,
+            r#"
+            CREATE TRIGGER trg_ox184_fail_tombstone
+                BEFORE INSERT OR UPDATE ON mega_ref_tombstones
+                FOR EACH ROW EXECUTE FUNCTION ox184_fail_tombstone()
+            "#,
+        ] {
+            conn.execute_raw(Statement::from_string(DbBackend::Postgres, sql.to_owned()))
+                .await
+                .unwrap();
+        }
+
+        let txn_fail = conn.begin().await.unwrap();
+        let err = mono
+            .advance_descendant_refs_with(
+                "/org/app",
+                &new_p_step2.id.to_string(),
+                Some(&new_p_step1.id.to_string()),
+                &txn_fail,
+                HashKind::Sha1,
+                DescendantCommitStyle::Legacy,
+            )
+            .await
+            .expect_err("tombstone failure must abort and produce no report");
+        assert!(
+            err.to_string().contains("ox184 injected tombstone failure"),
+            "unexpected error: {err}"
+        );
+        txn_fail.rollback().await.unwrap();
+        assert!(
+            mono.get_main_ref("/org/app/fail_drop")
+                .await
+                .unwrap()
+                .is_some(),
+            "failed delete transaction must leave ref intact"
+        );
+
+        // Step 3: Even if delete silently affects 0 rows (`Ok(false)`), no provenance is recorded.
+        for sql in [
+            "DROP TRIGGER trg_ox184_fail_tombstone ON mega_ref_tombstones",
+            r#"
+            CREATE OR REPLACE FUNCTION ox184_veto_delete() RETURNS trigger AS $$
+            BEGIN
+                IF OLD.path = '/org/app/veto_drop' THEN
+                    RETURN NULL;
+                END IF;
+                RETURN OLD;
+            END;
+            $$ LANGUAGE plpgsql
+            "#,
+            r#"
+            CREATE TRIGGER trg_ox184_veto_delete
+                BEFORE DELETE ON mega_refs
+                FOR EACH ROW EXECUTE FUNCTION ox184_veto_delete()
+            "#,
+        ] {
+            conn.execute_raw(Statement::from_string(DbBackend::Postgres, sql.to_owned()))
+                .await
+                .unwrap();
+        }
+
+        let txn_veto = conn.begin().await.unwrap();
+        let veto_report = mono
+            .advance_descendant_refs_with(
+                "/org/app",
+                &new_p_step3.id.to_string(),
+                Some(&new_p_step2.id.to_string()),
+                &txn_veto,
+                HashKind::Sha1,
+                DescendantCommitStyle::Legacy,
+            )
+            .await
+            .unwrap();
+        txn_veto.rollback().await.unwrap();
+        assert!(
+            !veto_report
+                .deleted
+                .iter()
+                .any(|d| d.path == "/org/app/veto_drop"),
+            "0-row delete must not emit provenance: {veto_report:?}"
+        );
     }
 }

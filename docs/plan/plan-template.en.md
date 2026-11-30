@@ -4,20 +4,21 @@ This is the English edition of `docs/plan/plan-template.md` for contributors. Ne
 
 The Chinese file remains the in-repo operational original. If the two texts ever diverge on a gate or field, follow the Chinese file and open an Issue to sync this copy.
 
-**Template version:** `v2.5` (effective 2026-10-15). G-12 remains unchanged from v2.4. G-13 adds a narrowly predeclared aggregate of 2–3 independent code defects that actually blocked strict repository quality gates in one unpublished repair frontier; each child is accepted, reviewed, and committed locally, and the unique point runs full C/D on their final tree.
+**Template version:** `v2.6` (effective 2026-11-29). G-12 and G-13 are unchanged from v2.5. The only normative change is the dated-plan filename: `plan-YYYYMMDD.md` or `plan-YYYYMMDD-<word>[-<word>]{0,4}.md`, so more than one plan may exist on the same calendar day when the suffixes differ. The sentence follows Libra `docs/development/plan/plan-template.md` (Libra recorded it in its own v2.11). This repo's version number advances to v2.6. Libra v2.6's nextest full-suite runner is not adopted; mega2's full suite remains `source .env.test && cargo test --all`.
 
 Product name is **mega2**. The Cargo package and binaries are `mega2` / `mega2_core`. mega2 inherits from the same organization's [Mega](https://github.com/web3infra-foundation/mega) project. Mega is the transplant source and contract baseline, not a competitor.
 
 ### Version and migration policy
 
 - Plans **created after** the effective date must match this version in full.
+- v2.6 only widens dated-plan filenames. Plans written before v2.6 are not renamed for that reason. An existing suffixed filename that already matches this rule stays. A legacy filename that does not match the character rule also stays; do not rename it retroactively.
 - Plans already written before that date migrate **incrementally**: only cards you add or normatively edit must satisfy current `G-*` and new fields. Untouched cards stay as-is.
 - Migrating an entire legacy plan is its own piece of work. Do not sneak it into another task.
 - If a legacy plan temporarily keeps a conflicting field set, record one exception row in that plan's revision history with an expected migration time.
 
 ## Usage rules
 
-- Name dated plans `plan-YYYYMMDD.md`. Use them for executable implementation, migration, refactor, or release work.
+- Dated plans are executable implementation, migration, refactor, or release work. Name them `plan-YYYYMMDD.md`, or `plan-YYYYMMDD-<word>[-<word>]{0,4}.md`. Each `<word>` is one or more lowercase letters (`[a-z]+`). Join words with a single `-`, and use 1 to 5 words that briefly say what the plan is. The unsuffixed `plan-YYYYMMDD.md` remains valid, and there is still only one unsuffixed file per calendar day. Several plans may share a day when their suffixes differ. The suffix is a label, not a replacement for the date. Do not use uppercase letters, digits, underscores, or spaces. Two plans must not use the same filename.
 - Long-lived capabilities belong only in `plan-long.md` (`PT-*` and `SB-*`). Dated plans may link those IDs. Do not copy the long-term roadmap into a second task table.
 - Every plan's fact baseline is the current checkout: source, tests, config, and docs. Older plans, screenshots, and meeting notes are clues only. Mega's pinned revision is the transplant baseline; Mega's historical prose is not proof of what mega2 already does.
 - Every task card must be executable by one Agent alone: clear scope, clear dependencies, concrete file landings, pass/fail acceptance, and copy-paste verification commands.
@@ -117,7 +118,7 @@ This file only plans work. It does not claim the work is done. At execution time
 | Plan / doc | Relation | This plan does |
 |---|---|---|
 | `plan-long.md` | `<PT / SB IDs>` | `<link, consume, update status, or leave untouched>` |
-| `plan-YYYYMMDD.md` | `<blocked-by / parallel / supersede / conflict>` | `<reuse, do not redo, migrate, close>` |
+| `plan-YYYYMMDD[-<words>].md` | `<blocked-by / parallel / supersede / conflict>` | `<reuse, do not redo, migrate, close>` |
 | `docs/refactoring/*.md` | `<fact source or contract>` | `<how we sync>` |
 | `AGENTS.md` / `README.md` | `<engineering baseline>` | `<obey, propose a revision, or register drift>` |
 
@@ -298,7 +299,7 @@ Every dependency outside this plan (other dated plans, external services, human 
 
 | ID | direction | Type | Object | Owner | Artifact and ready predicate | Evidence | Timeout / failure |
 |---|---|---|---|---|---|---|---|
-| DEP-01 | `<incoming / outgoing>` | `<cross-plan / external service / approval / upstream revision>` | `<plan-YYYYMMDD#TASK-ID, plan-long#PT-NN, or external>` | `<person / system / receiving plan>` | `<what is delivered and how we know it is usable>` | `<file:line / commit / URL + check date>` | `<wait cap, degrade or fallback>` |
+| DEP-01 | `<incoming / outgoing>` | `<cross-plan / external service / approval / upstream revision>` | `<plan-YYYYMMDD[-<words>]#TASK-ID, plan-long#PT-NN, or external>` | `<person / system / receiving plan>` | `<what is delivered and how we know it is usable>` | `<file:line / commit / URL + check date>` | `<wait cap, degrade or fallback>` |
 
 ### Release groups and concurrency windows
 

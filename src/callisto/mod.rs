@@ -21,6 +21,8 @@ pub mod git_commit;
 pub mod git_repo;
 pub mod git_tag;
 pub mod git_tree;
+pub mod github_sync_cursor;
+pub mod github_sync_outbox;
 pub mod gpg_key;
 pub mod import_refs;
 pub mod import_repo_cleanups;
@@ -96,6 +98,7 @@ pub mod trace_target;
 pub mod user_notification_preferences;
 pub mod user_notification_settings;
 pub mod vault;
+pub mod vault_create_once;
 
 pub mod mst2_snapshot_context;
 pub mod mst2_snapshot_lease;

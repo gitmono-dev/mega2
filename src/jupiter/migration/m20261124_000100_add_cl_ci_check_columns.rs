@@ -240,7 +240,7 @@ mod tests {
         use sea_orm_migration::MigratorTrait;
 
         let root = tempfile::tempdir().unwrap();
-        let db = test_db_connection(root.path()).await;
+        let db = crate::jupiter::tests::test_blank_db_connection(root.path()).await;
 
         // Apply every historical migration strictly prior to this migration via Migrator::up.
         let all_migrations = crate::jupiter::migration::Migrator::migrations();
@@ -271,7 +271,7 @@ mod tests {
         .unwrap();
 
         // Now apply the pending forward-only migration on top of pre-existing data.
-        crate::jupiter::migration::Migrator::up(&db, None)
+        crate::jupiter::migration::Migrator::up(&db, Some(1))
             .await
             .unwrap();
 

@@ -1,0 +1,14 @@
+{
+  "created_at": "2026-11-30T05:55:05Z",
+  "namespace_authority": "personal-owner",
+  "namespace_kind": "personal",
+  "namespace_owner": "genedna",
+  "operator_login": "genedna",
+  "run_uuid": "465a960a-dd30-41b6-913a-60d12954c909",
+  "schema_version": 1,
+  "scopes": [
+    "delete_repo",
+    "repo"
+  ],
+  "token_fingerprint_sha256": "e12a606ab8c390c67c5df83a9d4efa5023066abafdbb6c16d9025a6c5e1413ad"
+}

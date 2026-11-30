@@ -420,6 +420,54 @@ fn spawn_chunk_map_retention_task(
     }))
 }
 
+/// Spawn the outbound GitHub sync worker task at the HTTP service startup
+/// boundary (`OX-47` AC-1). `AppContext::new` only injects the passive
+/// `GithubSyncWorker` holder; background execution starts exclusively here.
+pub(crate) fn spawn_github_sync_worker_task(
+    ctx: &AppContext,
+    token: CancellationToken,
+) -> Option<JoinHandle<()>> {
+    let worker = ctx.github_sync_worker.clone()?;
+    tracing::info!("Starting outbound github_sync worker task");
+    Some(worker.spawn_background(
+        token,
+        crate::ceres::github_sync::worker::DEFAULT_WORKER_POLL_INTERVAL,
+    ))
+}
+
+static GITHUB_SYNC_POLLER_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Spawn the single periodic Q4 GitHub sync poller task at the HTTP service
+/// startup boundary (`OX-59` AC-1..AC-3).
+///
+/// Consumes `OX-95`'s [`PollTickSelector`] ticks, dispatches each eligible
+/// binding to `OX-121`/`OX-132`'s `run_poll_round`, enforces singleton startup
+/// via `GITHUB_SYNC_POLLER_ACTIVE`, and returns `None` when disabled or
+/// already running.
+pub fn spawn_github_sync_poller_task(
+    ctx: &AppContext,
+    token: CancellationToken,
+) -> Option<JoinHandle<()>> {
+    let sync_cfg = ctx.storage.config().github_sync.clone();
+    if !sync_cfg.enabled || sync_cfg.bindings.is_empty() {
+        return None;
+    }
+    let cursor_storage = crate::jupiter::storage::github_sync_cursor::GithubSyncCursorStorage::new(
+        ctx.storage.mono_storage().base.clone(),
+    );
+    let poller = Arc::new(
+        crate::ceres::github_sync::poller::GithubSyncPollerService::new(
+            sync_cfg,
+            cursor_storage,
+            Some(ctx.storage.storage_event_emitter.clone()),
+        ),
+    );
+    let handle = poller.spawn_background_with_singleton(token, Some(&GITHUB_SYNC_POLLER_ACTIVE))?;
+    tracing::info!("Starting periodic github_sync Q4 poller task");
+    Some(handle)
+}
+
 /// Returns a future that completes when the cancellation token is triggered.
 async fn shutdown_signal(token: CancellationToken) {
     token.cancelled().await;
@@ -564,6 +612,10 @@ pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResu
         shutdown_token.clone(),
         chunk_map_retention_available,
     );
+    let github_sync_worker_handle =
+        spawn_github_sync_worker_task(&shutdown_context, shutdown_token.clone());
+    let github_sync_poller_handle =
+        spawn_github_sync_poller_task(&shutdown_context, shutdown_token.clone());
     let notification_shutdown = shutdown_context.notification_shutdown.clone();
     let server_token = shutdown_token.clone();
 
@@ -626,7 +678,14 @@ pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResu
         },
     };
 
-    let (cleanup_result, artifact_gc_result, view_worker_result, chunk_map_retention_result) = tokio::join!(
+    let (
+        cleanup_result,
+        artifact_gc_result,
+        view_worker_result,
+        chunk_map_retention_result,
+        github_sync_worker_result,
+        github_sync_poller_result,
+    ) = tokio::join!(
         async {
             if let Some(handle) = cleanup_handle {
                 match tokio::time::timeout(std::time::Duration::from_secs(30), handle).await {
@@ -718,13 +777,59 @@ pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResu
             } else {
                 Ok(())
             }
+        },
+        async {
+            if let Some(handle) = github_sync_worker_handle {
+                match crate::ceres::github_sync::worker::GithubSyncWorker::shutdown_and_join(
+                    handle,
+                    &shutdown_token,
+                    crate::ceres::github_sync::worker::DEFAULT_WORKER_SHUTDOWN_TIMEOUT,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        tracing::info!("outbound github_sync worker stopped successfully");
+                        Ok(())
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "outbound github_sync worker shutdown error");
+                        Err(())
+                    }
+                }
+            } else {
+                Ok(())
+            }
+        },
+        async {
+            if let Some(handle) = github_sync_poller_handle {
+                match crate::ceres::github_sync::poller::GithubSyncPollerService::shutdown_and_join(
+                    handle,
+                    &shutdown_token,
+                    crate::ceres::github_sync::poller::DEFAULT_POLLER_SHUTDOWN_TIMEOUT,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        tracing::info!("periodic github_sync Q4 poller stopped successfully");
+                        Ok(())
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "periodic github_sync Q4 poller shutdown error");
+                        Err(())
+                    }
+                }
+            } else {
+                Ok(())
+            }
         }
     );
 
     let shutdown_failed = cleanup_result.is_err()
         || artifact_gc_result.is_err()
         || view_worker_result.is_err()
-        || chunk_map_retention_result.is_err();
+        || chunk_map_retention_result.is_err()
+        || github_sync_worker_result.is_err()
+        || github_sync_poller_result.is_err();
     match (shutdown_failed, &server_result) {
         (false, Ok(())) => {
             tracing::info!("Graceful shutdown completed successfully");
@@ -1109,6 +1214,7 @@ fn resolve_session_store_and_origins(
 pub(crate) fn storage_only_api_v1(config: &Config) -> OpenApiRouter<MonoApiServiceState> {
     let router = api_router::storage_only_routers_with_views(false, mount_views(config));
     let router = api_router::merge_oci_user_tokens(router, mount_oci_user_tokens(config));
+    let router = router.merge(crate::api::router::github_sync::routers());
     with_traces(router, config)
 }
 
@@ -3068,6 +3174,7 @@ mod tests {
             "DELETE /api/v1/tags/{name}",
             "GET /api/v1/blame",
             "GET /api/v1/blob",
+            "GET /api/v1/github-sync/bindings/{id}/status",
             "GET /api/v1/latest-commit",
             "GET /api/v1/lfs/locks",
             "GET /api/v1/lfs/objects/{object_id}",
@@ -3090,6 +3197,9 @@ mod tests {
             "POST /api/v1/create-entry",
             "POST /api/v1/delete-entry",
             "POST /api/v1/edit/save",
+            "POST /api/v1/github-sync/bindings/{id}/abort",
+            "POST /api/v1/github-sync/bindings/{id}/cursor-reset",
+            "POST /api/v1/github-sync/bindings/{id}/force",
             "POST /api/v1/import-repo/remove",
             "POST /api/v1/lfs/locks",
             "POST /api/v1/lfs/locks/verify",
@@ -3131,18 +3241,26 @@ mod tests {
         expected.sort();
         assert_eq!(
             actual, expected,
-            "storage-only OpenAPI route set must match the BRH-01 baseline exactly"
+            "storage-only OpenAPI route set must match the BRH-01 baseline plus origin/main github-sync routes"
         );
 
         #[cfg(not(feature = "fastcdc"))]
         {
             use sha2::{Digest, Sha256};
 
-            let joined = format!("{}\n", actual.join("\n"));
+            // Excluding the 4 post-BRH-01 `github-sync` operator routes added
+            // on origin/main (OX-15..18), the core 37-route BRH-01 baseline
+            // digest must stay byte-identical.
+            let core_routes: Vec<&str> = actual
+                .iter()
+                .map(String::as_str)
+                .filter(|r| !r.contains("/api/v1/github-sync/"))
+                .collect();
+            let joined = format!("{}\n", core_routes.join("\n"));
             let digest = hex::encode(Sha256::digest(joined.as_bytes()));
             assert_eq!(
                 digest, "f8c9e0b872b711d6513699360cf390171283c366e95d75a5beb691267d7d1d60",
-                "storage-only 37-route OpenAPI baseline SHA-256 must match BRH-01"
+                "storage-only core 37-route OpenAPI baseline SHA-256 must match BRH-01"
             );
         }
     }
@@ -3205,6 +3323,7 @@ mod tests {
             notification_shutdown: CancellationToken::new(),
             service_shutdown: CancellationToken::new(),
             entity_store,
+            github_sync_worker: None,
         };
         let router = super::app(ctx, "127.0.0.1".to_owned(), 0)
             .await

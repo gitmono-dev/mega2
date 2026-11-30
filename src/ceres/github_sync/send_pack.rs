@@ -2,15 +2,36 @@ use std::{collections::BTreeSet, future::Future, io::Write, time::Duration};
 
 use bytes::{Bytes, BytesMut};
 use russh::{ChannelMsg, client};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     ceres::{
-        github_sync::ssh::SshSession,
+        github_sync::{
+            pack_bridge::{PackBridge, PackBridgeTerminal},
+            ssh::SshSession,
+        },
+        pack::PackStreamError,
         protocol::smart::{PktLine, try_read_pkt_line},
     },
     common::errors::MegaError,
     config::{DEFAULT_GITHUB_SYNC_DIAGNOSTIC_BUDGET_BYTES, GithubSyncConfig},
 };
+
+const BRIDGE_CLEANUP_JOIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Error returned by bridged reported-stream receive-pack writes (`OX-72`, `OX-26`).
+/// Preserves upstream [`PackStreamError`] verbatim without generalizing it.
+#[derive(Debug, thiserror::Error)]
+pub enum ReceivePackBridgeError {
+    #[error("reported pack stream failed: {0}")]
+    PackStream(#[from] PackStreamError),
+    #[error("pack bridge closed before clean pack EOF")]
+    BridgeClosedEarly,
+    #[error("receive-pack aborted by cancellation handle")]
+    Cancelled,
+    #[error("receive-pack transport failed: {0}")]
+    Transport(#[from] MegaError),
+}
 
 pub const ZERO_OID: &str = "0000000000000000000000000000000000000000";
 /// Max bytes copied into one outbound pack write. Larger caller chunks are split.
@@ -319,6 +340,217 @@ pub async fn advertise(session: &mut SshSession, remote: &str) -> Result<Adverti
 }
 
 impl ReceivePack {
+    pub fn is_aborted(&self) -> bool {
+        self.aborted
+    }
+
+    /// Stream pack bytes from an `OX-49` [`PackBridge`] into `git-receive-pack`
+    /// (`OX-72`).
+    ///
+    /// - Consumes [`PackBridge::iter`] (`BoundedPackIterator`) strictly inside
+    ///   `tokio::task::spawn_blocking` so Tokio async workers are never blocked.
+    /// - Sends SSH `eof` ONLY when the bridge finishes with
+    ///   [`PackBridgeTerminal::CleanEof`].
+    /// - On [`PackBridgeTerminal::StreamError(err)`], aborts receive-pack
+    ///   without sending `eof` or reading a success report, returning `err`
+    ///   verbatim via [`ReceivePackBridgeError::PackStream`].
+    /// - On SSH write / deadline error, aborts receive-pack, closes the bridge
+    ///   (dropping the upstream stream), and bounded-joins `OX-33` child tasks.
+    pub async fn write_bridged_pack(
+        &mut self,
+        new_oid: &str,
+        bridge: PackBridge,
+    ) -> Result<WriteStats, ReceivePackBridgeError> {
+        let never = CancellationToken::new();
+        self.write_bridged_pack_cancellable(new_oid, bridge, &never)
+            .await
+    }
+
+    /// Cancellation-aware variant of [`Self::write_bridged_pack`] (`OX-26` AC-1).
+    ///
+    /// When `cancel` fires while writing a blocked pack or waiting for EOF,
+    /// aborts the SSH channel + TCP socket immediately, drops the relay
+    /// receiver, cancels the bridge (dropping `ReportedPackStream`), and
+    /// bounded-joins both the bridge pump and blocking iterator tasks.
+    pub async fn write_bridged_pack_cancellable(
+        &mut self,
+        new_oid: &str,
+        bridge: PackBridge,
+        cancel: &CancellationToken,
+    ) -> Result<WriteStats, ReceivePackBridgeError> {
+        let advertised_old = self.advertisement.main_tip.clone();
+        self.write_bridged_pack_with_old_cancellable(&advertised_old, new_oid, bridge, cancel)
+            .await
+    }
+
+    /// Stream pack bytes with an explicit operator-confirmed `expected_old_oid`
+    /// (`OX-79` AC-2: sends `old=expected_remote_tip`, `new=expected_local_oid`
+    /// to `refs/heads/main`). Fails closed without sending any command if the
+    /// session's advertised tip does not equal `expected_old_oid`.
+    pub async fn write_bridged_pack_with_old(
+        &mut self,
+        expected_old_oid: &str,
+        new_oid: &str,
+        bridge: PackBridge,
+    ) -> Result<WriteStats, ReceivePackBridgeError> {
+        let never = CancellationToken::new();
+        self.write_bridged_pack_with_old_cancellable(expected_old_oid, new_oid, bridge, &never)
+            .await
+    }
+
+    /// Cancellation-aware variant of [`Self::write_bridged_pack_with_old`] (`OX-79`).
+    pub async fn write_bridged_pack_with_old_cancellable(
+        &mut self,
+        expected_old_oid: &str,
+        new_oid: &str,
+        bridge: PackBridge,
+        cancel: &CancellationToken,
+    ) -> Result<WriteStats, ReceivePackBridgeError> {
+        self.ensure_live()?;
+        if cancel.is_cancelled() {
+            self.abort().await;
+            let _ = bridge
+                .control
+                .cancel_and_join(BRIDGE_CLEANUP_JOIN_TIMEOUT)
+                .await;
+            return Err(ReceivePackBridgeError::Cancelled);
+        }
+        let advertised_old = if self.advertisement.main_tip.is_empty() {
+            ZERO_OID.to_owned()
+        } else {
+            self.advertisement.main_tip.clone()
+        };
+        if advertised_old != expected_old_oid {
+            self.abort().await;
+            let _ = bridge
+                .control
+                .cancel_and_join(BRIDGE_CLEANUP_JOIN_TIMEOUT)
+                .await;
+            return Err(ReceivePackBridgeError::Transport(MegaError::Other(
+                format!(
+                    "github_sync receive-pack advertised tip '{advertised_old}' != expected old '{expected_old_oid}'"
+                ),
+            )));
+        }
+        let plan = build_command_frame(expected_old_oid, new_oid, &self.advertisement)?;
+        let command_bytes = plan.bytes.len();
+        let missing_sideband = plan.missing_sideband;
+        let command = plan.bytes;
+
+        let PackBridge { iter, control } = bridge;
+        let (relay_tx, mut relay_rx) = tokio::sync::mpsc::channel::<Bytes>(1);
+        let blocking_handle = tokio::task::spawn_blocking(move || {
+            for chunk in iter {
+                if relay_tx.blocking_send(chunk).is_err() {
+                    // Transport stopped reading; dropping `iter` closes the bridge
+                    // and signals cancellation to the upstream stream.
+                    break;
+                }
+            }
+        });
+
+        let send_future = with_deadline(DeadlineStage::Send, self.deadlines.send, async {
+            self.channel
+                .data_bytes(Bytes::from(command))
+                .await
+                .map_err(|err| {
+                    MegaError::Other(format!(
+                        "github_sync receive-pack command write failed: {err}"
+                    ))
+                })?;
+            let mut pack_bytes = 0_u64;
+            let mut peak_chunk = 0_usize;
+            while let Some(chunk) = relay_rx.recv().await {
+                for window in pack_windows(chunk.as_ref()) {
+                    peak_chunk = peak_chunk.max(window.len());
+                    pack_bytes += window.len() as u64;
+                    self.channel
+                        .data_bytes(Bytes::copy_from_slice(window))
+                        .await
+                        .map_err(|err| {
+                            MegaError::Other(format!(
+                                "github_sync receive-pack pack write failed: {err}"
+                            ))
+                        })?;
+                }
+            }
+            Ok((pack_bytes, peak_chunk))
+        });
+
+        let send_outcome: Option<Result<(u64, usize), MegaError>> = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => None,
+            res = send_future => Some(res),
+        };
+
+        let (pack_bytes, peak_chunk) = match send_outcome {
+            Some(Ok(v)) => v,
+            Some(Err(err)) => {
+                // AC-5 & AC-6: abort transport, drop relay receiver so blocking
+                // iterator drops, cancel bridge, and bounded-join OX-33 tasks.
+                self.abort().await;
+                drop(relay_rx);
+                let _ = control.cancel_and_join(BRIDGE_CLEANUP_JOIN_TIMEOUT).await;
+                let _ = tokio::time::timeout(BRIDGE_CLEANUP_JOIN_TIMEOUT, blocking_handle).await;
+                return Err(ReceivePackBridgeError::Transport(err));
+            }
+            None => {
+                // OX-26 AC-1: bounded interruption of blocked write_pack + drop reported stream + join.
+                self.abort().await;
+                drop(relay_rx);
+                let _ = control.cancel_and_join(BRIDGE_CLEANUP_JOIN_TIMEOUT).await;
+                let _ = tokio::time::timeout(BRIDGE_CLEANUP_JOIN_TIMEOUT, blocking_handle).await;
+                return Err(ReceivePackBridgeError::Cancelled);
+            }
+        };
+
+        let _ = tokio::time::timeout(BRIDGE_CLEANUP_JOIN_TIMEOUT, blocking_handle).await;
+        let terminal = control.finish().await;
+
+        match terminal {
+            PackBridgeTerminal::CleanEof => {
+                // AC-7: only send SSH channel EOF after clean pack completion.
+                let eof_outcome = tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => None,
+                    res = with_deadline(DeadlineStage::Send, self.deadlines.send, async {
+                        self.channel.eof().await.map_err(|err| {
+                            MegaError::Other(format!(
+                                "github_sync receive-pack pack eof failed: {err}"
+                            ))
+                        })
+                    }) => Some(res),
+                };
+                match eof_outcome {
+                    Some(Ok(())) => Ok(WriteStats {
+                        command_bytes,
+                        pack_bytes,
+                        peak_chunk,
+                        missing_sideband,
+                    }),
+                    Some(Err(err)) => {
+                        self.abort().await;
+                        Err(ReceivePackBridgeError::Transport(err))
+                    }
+                    None => {
+                        self.abort().await;
+                        Err(ReceivePackBridgeError::Cancelled)
+                    }
+                }
+            }
+            PackBridgeTerminal::StreamError(pack_err) => {
+                // AC-2, AC-3, AC-4, AC-7: abort receive-pack without EOF/report
+                // and preserve exact PackStreamError verbatim.
+                self.abort().await;
+                Err(ReceivePackBridgeError::PackStream(pack_err))
+            }
+            PackBridgeTerminal::ClosedEarly => {
+                self.abort().await;
+                Err(ReceivePackBridgeError::BridgeClosedEarly)
+            }
+        }
+    }
+
     pub async fn write_pack<I, B>(
         &mut self,
         new_oid: &str,
@@ -379,7 +611,28 @@ impl ReceivePack {
     }
 
     pub async fn read_report(&mut self, sideband: bool) -> Result<(), MegaError> {
+        let never = CancellationToken::new();
+        self.read_report_cancellable(sideband, &never)
+            .await
+            .map_err(|err| match err {
+                ReceivePackBridgeError::Transport(mega) => mega,
+                other => MegaError::Other(other.to_string()),
+            })
+    }
+
+    /// Cancellation-aware variant of [`Self::read_report`] (`OX-26` AC-1).
+    /// Interrupts blocked `report-status` / `exit-status` waits boundedly when
+    /// `cancel` fires and aborts the underlying SSH channel + TCP socket.
+    pub async fn read_report_cancellable(
+        &mut self,
+        sideband: bool,
+        cancel: &CancellationToken,
+    ) -> Result<(), ReceivePackBridgeError> {
         self.ensure_live()?;
+        if cancel.is_cancelled() {
+            self.abort().await;
+            return Err(ReceivePackBridgeError::Cancelled);
+        }
         let mut transport = ReportTransport::with_budget(self.diag_limit);
         let report_phase = async {
             loop {
@@ -391,16 +644,24 @@ impl ReceivePack {
                 }
             }
         };
-        let after_report =
-            match with_deadline(DeadlineStage::Report, self.deadlines.report, report_phase).await {
-                Ok(outcome) => outcome,
-                Err(err) => {
-                    self.abort().await;
-                    return Err(err);
+        let after_report = tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
+                self.abort().await;
+                return Err(ReceivePackBridgeError::Cancelled);
+            }
+            res = with_deadline(DeadlineStage::Report, self.deadlines.report, report_phase) => {
+                match res {
+                    Ok(outcome) => outcome,
+                    Err(err) => {
+                        self.abort().await;
+                        return Err(ReceivePackBridgeError::Transport(err));
+                    }
                 }
-            };
+            }
+        };
         if let Some(result) = after_report {
-            return result;
+            return result.map_err(ReceivePackBridgeError::Transport);
         }
         let exit_phase = async {
             loop {
@@ -411,11 +672,20 @@ impl ReceivePack {
                 }
             }
         };
-        match with_deadline(DeadlineStage::Report, self.deadlines.exit, exit_phase).await {
-            Ok(()) => Ok(()),
-            Err(err) => {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => {
                 self.abort().await;
-                Err(err)
+                Err(ReceivePackBridgeError::Cancelled)
+            }
+            res = with_deadline(DeadlineStage::Report, self.deadlines.exit, exit_phase) => {
+                match res {
+                    Ok(()) => Ok(()),
+                    Err(err) => {
+                        self.abort().await;
+                        Err(ReceivePackBridgeError::Transport(err))
+                    }
+                }
             }
         }
     }
@@ -429,7 +699,7 @@ impl ReceivePack {
         Ok(())
     }
 
-    async fn abort(&mut self) {
+    pub(crate) async fn abort(&mut self) {
         self.aborted = true;
         self.tcp_abort.abort();
         abort_channel(&self.channel).await;
@@ -493,7 +763,7 @@ fn accept_advertisement(bytes: &[u8]) -> Result<Advertisement, MegaError> {
     Ok(advertisement)
 }
 
-const REPORT_NG: &str = "report_ng";
+pub(crate) const REPORT_NG: &str = "report_ng";
 const REPORT_UNPACK: &str = "report_unpack";
 const REPORT_INCOMPLETE: &str = "report_incomplete";
 const REPORT_DISCONNECT: &str = "report_disconnect";
@@ -510,6 +780,138 @@ enum ReportProgress {
     Ok,
     Fail(MegaError),
     Pending,
+}
+
+/// Strongly-typed failure taxonomy for `force` receive-pack report/exit
+/// classification (`OX-106` AC-2).
+///
+/// Consumed by `OX-102` cursor convergence to ensure `ng`, unpack failure,
+/// timeout, non-zero exit, or truncated/disconnected reports NEVER produce a
+/// false success.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForceReportFailureKind {
+    /// Remote refused ref update (`ng refs/heads/main ...`, e.g. branch protection).
+    RefNg,
+    /// Remote failed to unpack the pack stream (`unpack <non-ok>`).
+    UnpackFailed,
+    /// Report, exit, or send deadline timed out before completion.
+    Timeout,
+    /// Remote `git-receive-pack` exited with a non-zero exit status.
+    NonZeroExit { exit_code: u32 },
+    /// Remote `git-receive-pack` was terminated by a signal.
+    ExitSignal,
+    /// Remote channel closed without delivering a process exit status.
+    MissingExitStatus,
+    /// Missing `unpack ok` or `ok refs/heads/main`, missing flush, fatal sideband, or transport error.
+    IncompleteOrDisconnect,
+}
+
+/// Strongly-typed success/failure classification for `force` receive-pack
+/// results (`OX-106` AC-1/AC-2).
+///
+/// Pure value type — touches neither cursor storage nor network I/O.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForceReportOutcome {
+    /// Strictly verified `unpack ok` + `ok refs/heads/main` + flush + process exit 0.
+    Success,
+    /// Any non-success report, non-zero/missing exit, or timeout.
+    Failure { kind: ForceReportFailureKind },
+}
+
+impl ForceReportOutcome {
+    pub const fn is_success(self) -> bool {
+        matches!(self, Self::Success)
+    }
+
+    pub const fn failure_kind(self) -> Option<ForceReportFailureKind> {
+        match self {
+            Self::Success => None,
+            Self::Failure { kind } => Some(kind),
+        }
+    }
+}
+
+/// Classify a `send_pack` error returned by GS-15 `parse_report_status` or
+/// `ReceivePack::read_report` into [`ForceReportFailureKind`] (`OX-106` AC-2).
+pub fn classify_force_report_error(err: &MegaError) -> ForceReportFailureKind {
+    let msg = err.to_string();
+    let lowered = msg.to_ascii_lowercase();
+    if lowered.contains("deadline exceeded")
+        || lowered.contains("timed out")
+        || lowered.contains("timeout")
+    {
+        return ForceReportFailureKind::Timeout;
+    }
+    if msg.contains(REPORT_NG) {
+        return ForceReportFailureKind::RefNg;
+    }
+    if msg.contains(REPORT_UNPACK) {
+        return ForceReportFailureKind::UnpackFailed;
+    }
+    if let Some(idx) = msg.find(SSH_EXIT_STATUS) {
+        let tail = &msg[idx + SSH_EXIT_STATUS.len()..];
+        let code = tail
+            .split(|c: char| !c.is_ascii_digit())
+            .find(|s| !s.is_empty())
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(1);
+        return ForceReportFailureKind::NonZeroExit { exit_code: code };
+    }
+    if msg.contains(SSH_EXIT_SIGNAL) {
+        return ForceReportFailureKind::ExitSignal;
+    }
+    if msg.contains(SSH_EXIT_MISSING) {
+        return ForceReportFailureKind::MissingExitStatus;
+    }
+    ForceReportFailureKind::IncompleteOrDisconnect
+}
+
+/// Classify raw receive-pack report bytes, process exit status, and timeout
+/// state into [`ForceReportOutcome`] (`OX-106` AC-1/AC-2).
+///
+/// Success requires ALL THREE:
+/// 1. `unpack ok`
+/// 2. `ok refs/heads/main` (terminated by report flush)
+/// 3. process `exit_status == Some(0)` (and `timed_out == false`)
+pub fn classify_force_report_bytes(
+    report_bytes: &[u8],
+    sideband: bool,
+    exit_status: Option<u32>,
+    timed_out: bool,
+) -> ForceReportOutcome {
+    if timed_out {
+        return ForceReportOutcome::Failure {
+            kind: ForceReportFailureKind::Timeout,
+        };
+    }
+    match parse_report_status(report_bytes, sideband, true) {
+        Ok(()) => match exit_status {
+            Some(0) => ForceReportOutcome::Success,
+            Some(exit_code) => ForceReportOutcome::Failure {
+                kind: ForceReportFailureKind::NonZeroExit { exit_code },
+            },
+            None => ForceReportOutcome::Failure {
+                kind: ForceReportFailureKind::MissingExitStatus,
+            },
+        },
+        Err(err) => ForceReportOutcome::Failure {
+            kind: classify_force_report_error(&err),
+        },
+    }
+}
+
+/// Classify a completed `ReceivePack::read_report` `Result<(), MegaError>` into
+/// [`ForceReportOutcome`] (`OX-106` AC-1/AC-2).
+///
+/// `ReceivePack::read_report` already enforces `unpack ok` + `ok refs/heads/main`
+/// + `exit 0` before returning `Ok(())`.
+pub fn classify_force_report_result(result: &Result<(), MegaError>) -> ForceReportOutcome {
+    match result {
+        Ok(()) => ForceReportOutcome::Success,
+        Err(err) => ForceReportOutcome::Failure {
+            kind: classify_force_report_error(err),
+        },
+    }
 }
 
 /// Judge a receive-pack report-status payload (plan-20260916 GS-15).
@@ -2146,5 +2548,120 @@ mod tests {
         assert_aborted_fast(&mut receive).await;
         drop(receive);
         assert_session_dead(&mut session).await;
+    }
+
+    /// `OX-106` VER-1 (AC-1):
+    /// Force report success requires ALL THREE of `unpack ok`, `ok refs/heads/main`,
+    /// and process exit 0 (for both plain and side-band-64k framing).
+    #[test]
+    fn force_report_classifier_success() {
+        let plain_ok = encode(&["unpack ok\n", "ok refs/heads/main\n"]);
+        let out_plain = classify_force_report_bytes(&plain_ok, false, Some(0), false);
+        assert_eq!(out_plain, ForceReportOutcome::Success);
+        assert!(out_plain.is_success());
+        assert_eq!(out_plain.failure_kind(), None);
+
+        // Sideband-64k channel 1 carrying report-status + channel 2 progress noise.
+        let mut sb = Vec::new();
+        sb.extend_from_slice(&encode_sideband(2, b"remote: Resolving deltas: 100%\n"));
+        sb.extend_from_slice(&encode_sideband(1, &plain_ok));
+        sb.extend_from_slice(b"0000");
+        let out_sb = classify_force_report_bytes(&sb, true, Some(0), false);
+        assert_eq!(out_sb, ForceReportOutcome::Success);
+
+        // `Ok(())` from GS-15 `ReceivePack::read_report` classifies as `Success`.
+        assert_eq!(
+            classify_force_report_result(&Ok(())),
+            ForceReportOutcome::Success
+        );
+    }
+
+    /// `OX-106` VER-2 (AC-1/AC-2):
+    /// `ng`, unpack failure, timeout, non-zero exit, missing exit, or incomplete
+    /// report (missing `unpack ok` or `ok refs/heads/main`) NEVER produce `Success`.
+    #[test]
+    fn force_report_classifier_failures() {
+        // 1. `ng refs/heads/main` (e.g. protected branch) -> `RefNg`.
+        let ng_report = encode(&[
+            "unpack ok\n",
+            "ng refs/heads/main protected branch hook declined\n",
+        ]);
+        assert_eq!(
+            classify_force_report_bytes(&ng_report, false, Some(0), false),
+            ForceReportOutcome::Failure {
+                kind: ForceReportFailureKind::RefNg,
+            }
+        );
+
+        // 2. `unpack` failure -> `UnpackFailed`.
+        let unpack_fail = encode(&["unpack index-pack failed\n", "ok refs/heads/main\n"]);
+        assert_eq!(
+            classify_force_report_bytes(&unpack_fail, false, Some(0), false),
+            ForceReportOutcome::Failure {
+                kind: ForceReportFailureKind::UnpackFailed,
+            }
+        );
+
+        // 3. Timeout (even if buffer happened to contain valid bytes) -> `Timeout`.
+        let ok_report = encode(&["unpack ok\n", "ok refs/heads/main\n"]);
+        assert_eq!(
+            classify_force_report_bytes(&ok_report, false, Some(0), true),
+            ForceReportOutcome::Failure {
+                kind: ForceReportFailureKind::Timeout,
+            }
+        );
+        assert_eq!(
+            classify_force_report_result(&Err(deadline_error(DeadlineStage::Report))),
+            ForceReportOutcome::Failure {
+                kind: ForceReportFailureKind::Timeout,
+            }
+        );
+
+        // 4. `unpack ok` + `ok refs/heads/main` BUT non-zero exit status -> `NonZeroExit`.
+        assert_eq!(
+            classify_force_report_bytes(&ok_report, false, Some(1), false),
+            ForceReportOutcome::Failure {
+                kind: ForceReportFailureKind::NonZeroExit { exit_code: 1 },
+            }
+        );
+        assert_eq!(
+            classify_force_report_result(&Err(report_error(SSH_EXIT_STATUS, "128"))),
+            ForceReportOutcome::Failure {
+                kind: ForceReportFailureKind::NonZeroExit { exit_code: 128 },
+            }
+        );
+
+        // 5. Missing exit status -> `MissingExitStatus`.
+        assert_eq!(
+            classify_force_report_bytes(&ok_report, false, None, false),
+            ForceReportOutcome::Failure {
+                kind: ForceReportFailureKind::MissingExitStatus,
+            }
+        );
+
+        // 6. Missing `ok refs/heads/main` or missing `unpack ok` -> `IncompleteOrDisconnect`.
+        let missing_ref_ok = encode(&["unpack ok\n"]);
+        assert_eq!(
+            classify_force_report_bytes(&missing_ref_ok, false, Some(0), false),
+            ForceReportOutcome::Failure {
+                kind: ForceReportFailureKind::IncompleteOrDisconnect,
+            }
+        );
+        let missing_unpack_ok = encode(&["ok refs/heads/main\n"]);
+        assert_eq!(
+            classify_force_report_bytes(&missing_unpack_ok, false, Some(0), false),
+            ForceReportOutcome::Failure {
+                kind: ForceReportFailureKind::IncompleteOrDisconnect,
+            }
+        );
+
+        // 7. Sideband channel 3 fatal -> `IncompleteOrDisconnect` (never Success).
+        let fatal_sb = encode_sideband(3, b"fatal: internal error");
+        assert_eq!(
+            classify_force_report_bytes(&fatal_sb, true, Some(0), false),
+            ForceReportOutcome::Failure {
+                kind: ForceReportFailureKind::IncompleteOrDisconnect,
+            }
+        );
     }
 }

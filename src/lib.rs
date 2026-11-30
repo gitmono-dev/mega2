@@ -213,14 +213,89 @@ pub use common::errors::MegaError;
 /// Internal seam for github_sync loopback ITs (plan-20260916 GS-07).
 #[doc(hidden)]
 pub mod github_sync {
-    pub use crate::ceres::github_sync::{
-        key::{GithubSyncKey, held},
-        send_pack::{
-            Advertisement, PACK_WRITE_WINDOW, ReceivePack, WriteStats, advertise, begin,
-            build_command_frame,
+    pub use crate::{
+        api::router::github_sync::{
+            AbortCommitResult, CommittedAbortTransition, CommittedOperatorPushTransition,
+            OperatorExpectedTipsRequest, OperatorForceOrResetOutcome, RevalidatedOperatorTips,
+            TracingOperatorAuditSink, ValidatedExpectedTipsPreflight,
+            classify_operator_abort_event_eligibility,
+            classify_operator_force_or_reset_event_eligibility,
+            emit_committed_operator_abort_event, emit_committed_operator_force_event,
+            execute_operator_abort, execute_operator_cursor_reset, execute_operator_force,
+            execute_operator_force_with_hooks, preflight_operator_expected_tips,
+            revalidate_operator_expected_tips, verify_preflight_generation_unchanged,
         },
-        ssh::{SshError, SshSession, SshStage, connect},
+        ceres::{
+            github_sync::{
+                key::{GithubSyncKey, held},
+                pack_bridge::{
+                    PACK_BRIDGE_CAPACITY, PACK_BRIDGE_MAX_CHUNK_BYTES, PackBridge,
+                    PackBridgeControl, PackBridgeTerminal,
+                },
+                poller::{
+                    AdvertisedOid, CommittedPollTransition, DEFAULT_POLLER_SHUTDOWN_TIMEOUT,
+                    DivergedWithIntent, DivergedWithoutIntent, GithubSyncPollerService,
+                    PollAdvertiseError, PollAdvertiser, PollBindingIdentity, PollClassification,
+                    PollClassifier, PollClock, PollInFlightSnapshot, PollOnceError,
+                    PollOnceVerdict, PollParkCursorWriter, PollParkOutcome,
+                    PollParkWithoutIntentCursorWriter, PollRecoverIdleOutcome,
+                    PollRetryPromoteOutcome, PollRoundDispatchOutcome, PollRoundError,
+                    PollSelfCompleteOutcome, PollSnapshot, PollTickSelector, Q4PollClassifier,
+                    RetryCandidate, SshPollAdvertiser, TokioPollClock,
+                    apply_poll_park_diverged_with_intent, apply_poll_park_diverged_without_intent,
+                    apply_poll_parked_intent_retry, apply_poll_recover_parked_to_idle,
+                    apply_poll_self_complete, classify_parked_intent_retry,
+                    classify_parked_intent_retry_from_result, classify_poll_snapshot,
+                    dispatch_poll_verdict, emit_committed_poll_transition, poll_once_classify,
+                    poll_snapshot_from_cursor, run_poll_round,
+                },
+                send_pack::{
+                    Advertisement, ForceReportFailureKind, ForceReportOutcome, PACK_WRITE_WINDOW,
+                    ReceivePack, ReceivePackBridgeError, ReceivePackDeadlines, WriteStats,
+                    advertise, begin, begin_with_deadlines, build_command_frame,
+                    classify_force_report_bytes, classify_force_report_result,
+                },
+                ssh::{SshError, SshSession, SshStage, connect},
+                worker::{
+                    DEFAULT_WORKER_POLL_INTERVAL, DEFAULT_WORKER_SHUTDOWN_TIMEOUT,
+                    ForceConvergenceInput, ForceConvergenceOutcome, ForceExecutionResult,
+                    GithubSyncWorker, ValidatedForce, WorkerAttemptOutcome,
+                    converge_force_report_outcome, emit_committed_policy_abort_event,
+                    emit_committed_pushed_event, send_reported_pack, send_reported_stream,
+                },
+            },
+            pack::{PackStreamError, ReportedPackStream},
+        },
+        context::AppContext,
+        jupiter::{
+            service::{
+                storage_event::GithubSyncStateTransition,
+                storage_event_emitter::{
+                    AdmissionDisposition, StorageEventEmitter, github_sync_event_id,
+                },
+                storage_event_transport::{
+                    EventTarget, EventTransport, TransportError, TransportSuccess,
+                },
+            },
+            storage::github_sync_cursor::{
+                CursorCasPrecondition, CursorStorageError, GithubSyncCursorStorage,
+                PrepareIntentRequest, SyncIntentKey,
+            },
+        },
+        server::{
+            CommonHttpOptions,
+            http_server::{spawn_github_sync_poller_task, start_http},
+        },
     };
+
+    /// Construct a [`ReportedPackStream`] for integration tests (`OX-72`).
+    pub fn reported_pack_stream_for_it(
+        rx: tokio::sync::mpsc::Receiver<Result<bytes::Bytes, PackStreamError>>,
+        cancel: tokio_util::sync::CancellationToken,
+        coordinator: Option<tokio::task::JoinHandle<()>>,
+    ) -> ReportedPackStream {
+        ReportedPackStream::new(rx, cancel, coordinator)
+    }
 
     pub fn install_openssh(openssh: &str) -> Result<GithubSyncKey, crate::MegaError> {
         crate::ceres::github_sync::key::install_openssh_for_it(openssh)
@@ -228,6 +303,37 @@ pub mod github_sync {
 
     pub fn clear_held() {
         crate::ceres::github_sync::key::clear_held_for_it();
+    }
+
+    /// Internal seam for B3 transactional github_sync ITs (`OX-10`, `OX-183`, `OX-35`).
+    pub mod b3_it {
+        pub use crate::{
+            callisto::{
+                github_sync_outbox::{
+                    BindingIdentitySnapshot, Entity as GithubSyncOutboxEntity, OutboxEventKind,
+                    OutboxRowCandidate, compute_binding_config_identity,
+                },
+                sea_orm_active_enums::PushQueueKindEnum,
+            },
+            ceres::api_service::cache::GitObjectCache,
+            common::utils::MEGA_BRANCH_NAME,
+            contract::vault::integration::vault_core::VaultCore,
+            jupiter::{
+                migration::apply_migrations,
+                service::push_queue_service::{
+                    EnqueueRequest, ExecuteOutcome, ExecuteRequest, FrozenGithubSyncBindings,
+                    GithubSyncB3Observer, GithubSyncBindingSnapshot, PushExecContext, PushPayload,
+                    push_operation_id,
+                },
+                storage::{
+                    Storage,
+                    base_storage::StorageConnector,
+                    github_sync_outbox::GithubSyncOutboxStorage,
+                    object_storage::mock_object_storage,
+                    push_queue_storage::{ClaimOutcome, EnqueueOutcome},
+                },
+            },
+        };
     }
 }
 

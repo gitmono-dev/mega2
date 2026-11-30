@@ -267,13 +267,28 @@ impl VaultCore {
         let result: Result<ServerSigningKey, MegaError> = async {
             // Re-read inside the lock: another replica may have initialized
             // while we waited.
-            match self.load_active_server_signing_key().await? {
-                Some(key) => Ok(key),
-                None => {
+            if let Some(key) = self.load_active_server_signing_key().await? {
+                return Ok(key);
+            }
+
+            // Acquire the SQL create-once fence on ACTIVE_POINTER before writing
+            // any of the three first-init secrets (Q8 / OX-08).
+            match self.claim_create_once(ACTIVE_POINTER).await? {
+                crate::jupiter::storage::vault_storage::CreateOnceFence::Applied => {
                     let key = self.generate_server_signing_key()?;
                     self.persist_new_key_generation(&key, true).await?;
                     tracing::info!(key_id = %key.key_id, "initialized server signing key");
                     Ok(key)
+                }
+                crate::jupiter::storage::vault_storage::CreateOnceFence::Conflict => {
+                    match self.load_active_server_signing_key().await? {
+                        Some(key) => Ok(key),
+                        None => Err(MegaError::Other(format!(
+                            "server signing first-init fence '{ACTIVE_POINTER}' already exists \
+                             but the active pointer secret is missing; stop all replicas and \
+                             perform targeted repair before single-replica startup"
+                        ))),
+                    }
                 }
             }
         }
@@ -1247,5 +1262,114 @@ mod tests {
             native_signing_assert_valid(&key, &unsigned, &signed);
             assert_eq!(get_hash_kind(), HashKind::Sha1);
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn first_init_claim_is_single_winner() {
+        let temp = TempDir::new().expect("temp dir");
+        let vault = test_vault(&temp).await;
+        let redis = test_redis().await;
+
+        let left = {
+            let v = vault.clone();
+            let r = redis.clone();
+            tokio::spawn(async move { v.ensure_server_signing_key(r).await })
+        };
+        let right = {
+            let v = vault.clone();
+            let r = redis.clone();
+            tokio::spawn(async move { v.ensure_server_signing_key(r).await })
+        };
+        let left_key = left.await.expect("left join").expect("left ensure");
+        let right_key = right.await.expect("right join").expect("right ensure");
+        assert_eq!(
+            left_key.key_id, right_key.key_id,
+            "AC-1: racing replicas must converge on the single winner's key"
+        );
+
+        let listed = vault
+            .list_server_signing_public_keys()
+            .await
+            .expect("list public keys");
+        assert_eq!(
+            listed.len(),
+            1,
+            "AC-1: loser must not write an orphan key entry or overwrite KEY_INDEX"
+        );
+        assert_eq!(listed[0].key_id, left_key.key_id);
+
+        // Rotation remains operator-driven outside the create-once fence.
+        let rotated = vault
+            .rotate_server_signing_key(redis)
+            .await
+            .expect("rotation still works");
+        assert_ne!(rotated.key_id, left_key.key_id);
+        let listed_after_rotate = vault
+            .list_server_signing_public_keys()
+            .await
+            .expect("list after rotate");
+        assert_eq!(listed_after_rotate.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn claim_crash_fails_closed_and_repairs() {
+        use crate::jupiter::storage::vault_storage::CreateOnceFence;
+
+        let temp = TempDir::new().expect("temp dir");
+        let vault = test_vault(&temp).await;
+        let redis = test_redis().await;
+
+        // Simulate winner crashing after inserting ACTIVE_POINTER claim but before writing secrets.
+        assert_eq!(
+            vault
+                .claim_create_once(ACTIVE_POINTER)
+                .await
+                .expect("seed crashed claim"),
+            CreateOnceFence::Applied
+        );
+
+        // AC-2: ensure_server_signing_key fails closed and writes no secrets.
+        let Err(err) = vault.ensure_server_signing_key(redis.clone()).await else {
+            panic!("missing pointer with existing claim must fail closed");
+        };
+        assert!(
+            err.to_string().contains(ACTIVE_POINTER),
+            "error should identify ACTIVE_POINTER fence: {err}"
+        );
+        assert!(
+            vault
+                .read_secret(ACTIVE_POINTER)
+                .await
+                .expect("read pointer")
+                .is_none(),
+            "failed init must not write ACTIVE_POINTER"
+        );
+        assert!(
+            vault
+                .read_secret(KEY_INDEX)
+                .await
+                .expect("read index")
+                .is_none(),
+            "failed init must not write KEY_INDEX"
+        );
+
+        // Targeted OX-32 repair: remove only the ACTIVE_POINTER fence row, then boot single replica.
+        let deleted = vault
+            .vault_storage()
+            .delete_create_once(ACTIVE_POINTER)
+            .await
+            .expect("targeted fence delete");
+        assert_eq!(deleted, 1);
+
+        let initialized = vault
+            .ensure_server_signing_key(redis)
+            .await
+            .expect("single replica startup after targeted repair must succeed");
+        let listed = vault
+            .list_server_signing_public_keys()
+            .await
+            .expect("list after repair");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].key_id, initialized.key_id);
     }
 }

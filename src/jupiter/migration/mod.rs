@@ -165,6 +165,11 @@ mod m20261015_000400_trace_legacy_purge;
 mod m20261111_000100_trace_legacy_fence_schema;
 mod m20261124_000100_add_cl_ci_check_columns;
 mod m20261128_000100_drop_bot_tables;
+mod m20261129_000100_vault_create_once;
+mod m20261129_000200_github_sync_outbox;
+mod m20261129_000300_github_sync_outbox_fifo_lease;
+mod m20261129_000400_github_sync_cursor;
+mod m20261129_000500_github_sync_intent;
 pub(crate) mod qualified_native_runtime_upgrade;
 mod runner;
 pub mod traces_maintenance;
@@ -368,6 +373,11 @@ impl MigratorTrait for Migrator {
             Box::new(m20261015_000400_trace_legacy_purge::Migration),
             Box::new(m20261111_000100_trace_legacy_fence_schema::Migration),
             Box::new(m20261124_000100_add_cl_ci_check_columns::Migration),
+            Box::new(m20261129_000100_vault_create_once::Migration),
+            Box::new(m20261129_000200_github_sync_outbox::Migration),
+            Box::new(m20261129_000300_github_sync_outbox_fifo_lease::Migration),
+            Box::new(m20261129_000400_github_sync_cursor::Migration),
+            Box::new(m20261129_000500_github_sync_intent::Migration),
             Box::new(m20261128_000100_drop_bot_tables::Migration),
         ]
     }
@@ -1375,6 +1385,11 @@ mod tests {
             "m20261015_000400_trace_legacy_purge",
             "m20261111_000100_trace_legacy_fence_schema",
             "m20261124_000100_add_cl_ci_check_columns",
+            "m20261129_000100_vault_create_once",
+            "m20261129_000200_github_sync_outbox",
+            "m20261129_000300_github_sync_outbox_fifo_lease",
+            "m20261129_000400_github_sync_cursor",
+            "m20261129_000500_github_sync_intent",
             "m20261128_000100_drop_bot_tables",
         ]
         .map(str::to_owned);
@@ -2012,5 +2027,1072 @@ mod tests {
     #[tokio::test]
     async fn drop_bot_tables_rollback_keeps_bots() {
         brh11_assert_rollback_keeps_table("bots").await;
+    }
+
+    #[tokio::test]
+    async fn vault_create_once_registered_and_replayable() {
+        use crate::jupiter::{
+            storage::{
+                base_storage::{BaseStorage, StorageConnector},
+                vault_storage::VaultStorage,
+            },
+            tests::test_blank_db_connection,
+        };
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_blank_db_connection(temp.path()).await;
+
+        // Apply all migrations prior to vault_create_once so we can seed pre-existing vault rows.
+        let all = Migrator::migrations();
+        let target_name = "m20261129_000100_vault_create_once";
+        let target_idx = all
+            .iter()
+            .position(|m| m.name() == target_name)
+            .expect("vault_create_once migration must be registered");
+        let prior_count = target_idx as u32;
+        Migrator::up(&db, Some(prior_count))
+            .await
+            .expect("apply prior migrations");
+
+        let vault = VaultStorage {
+            base: BaseStorage::new(std::sync::Arc::new(db.clone())),
+        };
+        vault
+            .save("preexisting/key-a", b"ciphertext-a".to_vec())
+            .await
+            .expect("seed existing vault row a");
+        vault
+            .save("preexisting/key-b", b"ciphertext-b".to_vec())
+            .await
+            .expect("seed existing vault row b");
+
+        // First non-destructive apply creates vault_create_once and preserves existing vault rows.
+        apply_migrations(&db, false)
+            .await
+            .expect("first apply_migrations");
+        assert!(
+            scalar_bool(
+                &db,
+                "SELECT EXISTS (
+                    SELECT 1
+                    FROM information_schema.columns
+                    WHERE table_schema = current_schema()
+                      AND table_name = 'vault_create_once'
+                      AND column_name = 'logical_name'
+                ) AND EXISTS (
+                    SELECT 1
+                    FROM information_schema.columns
+                    WHERE table_schema = current_schema()
+                      AND table_name = 'vault_create_once'
+                      AND column_name = 'created_at'
+                ) AS v"
+            )
+            .await,
+            "vault_create_once table must have logical_name and created_at columns"
+        );
+        assert_eq!(
+            vault
+                .load("preexisting/key-a")
+                .await
+                .expect("load a")
+                .expect("row a")
+                .value,
+            b"ciphertext-a"
+        );
+        assert_eq!(
+            vault
+                .load("preexisting/key-b")
+                .await
+                .expect("load b")
+                .expect("row b")
+                .value,
+            b"ciphertext-b"
+        );
+
+        // Replay is idempotent and preserves existing vault rows.
+        apply_migrations(&db, false)
+            .await
+            .expect("replay apply_migrations");
+        assert_eq!(
+            vault
+                .load("preexisting/key-a")
+                .await
+                .expect("load a after replay")
+                .expect("row a")
+                .value,
+            b"ciphertext-a"
+        );
+        assert_eq!(
+            vault
+                .load("preexisting/key-b")
+                .await
+                .expect("load b after replay")
+                .expect("row b")
+                .value,
+            b"ciphertext-b"
+        );
+    }
+
+    #[tokio::test]
+    async fn vault_create_once_retry_preserves_existing_vault() {
+        use crate::jupiter::{
+            storage::{
+                base_storage::{BaseStorage, StorageConnector},
+                vault_storage::VaultStorage,
+            },
+            tests::test_blank_db_connection,
+        };
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_blank_db_connection(temp.path()).await;
+
+        let all = Migrator::migrations();
+        let target_idx = all
+            .iter()
+            .position(|m| m.name() == "m20261129_000100_vault_create_once")
+            .expect("vault_create_once registered");
+        let prior_count = target_idx as u32;
+        Migrator::up(&db, Some(prior_count))
+            .await
+            .expect("apply prior migrations");
+
+        let vault = VaultStorage {
+            base: BaseStorage::new(std::sync::Arc::new(db.clone())),
+        };
+        vault
+            .save("preexisting/retry-key", b"ciphertext-retry".to_vec())
+            .await
+            .expect("seed existing vault row");
+
+        // Inject a CREATE TABLE collision via a conflicting domain of the same name
+        // (a domain occupies pg_type without pg_class, so CREATE TABLE IF NOT EXISTS fails).
+        db.execute_unprepared("CREATE DOMAIN vault_create_once AS INT")
+            .await
+            .expect("inject conflicting domain");
+        assert!(
+            apply_migrations(&db, false).await.is_err(),
+            "migration must fail when vault_create_once name is blocked by a conflicting domain"
+        );
+        assert_eq!(
+            vault
+                .load("preexisting/retry-key")
+                .await
+                .expect("load after failure")
+                .expect("row after failure")
+                .value,
+            b"ciphertext-retry"
+        );
+
+        // Repair the conflicting object and retry forward-only migration.
+        db.execute_unprepared("DROP DOMAIN vault_create_once")
+            .await
+            .expect("remove conflicting domain");
+        apply_migrations(&db, false)
+            .await
+            .expect("retry apply_migrations after repair");
+        assert!(
+            scalar_bool(
+                &db,
+                "SELECT EXISTS (
+                    SELECT 1
+                    FROM information_schema.tables
+                    WHERE table_schema = current_schema()
+                      AND table_name = 'vault_create_once'
+                ) AS v"
+            )
+            .await
+        );
+        assert_eq!(
+            vault
+                .load("preexisting/retry-key")
+                .await
+                .expect("load after retry")
+                .expect("row after retry")
+                .value,
+            b"ciphertext-retry"
+        );
+    }
+
+    async fn seed_push_queue_row_for_outbox_migration_test(
+        db: &sea_orm::DatabaseConnection,
+        operation_id: &str,
+        path: &str,
+    ) -> i64 {
+        let row = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "INSERT INTO push_queue (kind, operation_id, path, old_id, new_id, payload, status, heartbeat_at, enqueued_at, updated_at)
+                 VALUES ('push'::push_queue_kind_enum, $1, $2, $3, $4, '{}'::jsonb, 'Done'::push_queue_status_enum, now(), now(), now())
+                 RETURNING id",
+                [
+                    operation_id.into(),
+                    path.into(),
+                    "0".repeat(40).into(),
+                    "1".repeat(40).into(),
+                ],
+            ))
+            .await
+            .expect("seed push_queue row")
+            .expect("returning id");
+        row.try_get::<i64>("", "id").expect("id column")
+    }
+
+    async fn snapshot_push_queue_rows(
+        db: &sea_orm::DatabaseConnection,
+    ) -> Vec<(i64, String, String, String, String)> {
+        let rows = db
+            .query_all_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT id, operation_id, path, old_id, new_id FROM push_queue ORDER BY id",
+            ))
+            .await
+            .expect("query push_queue snapshot");
+        rows.into_iter()
+            .map(|r| {
+                (
+                    r.try_get::<i64>("", "id").unwrap(),
+                    r.try_get::<String>("", "operation_id").unwrap(),
+                    r.try_get::<String>("", "path").unwrap(),
+                    r.try_get::<String>("", "old_id").unwrap(),
+                    r.try_get::<String>("", "new_id").unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    async fn snapshot_table_schema(
+        db: &sea_orm::DatabaseConnection,
+        table_name: &str,
+    ) -> Vec<(String, String, String)> {
+        let rows = db
+            .query_all_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT column_name, data_type, is_nullable
+                 FROM information_schema.columns
+                 WHERE table_schema = current_schema() AND table_name = $1
+                 ORDER BY ordinal_position",
+                [table_name.into()],
+            ))
+            .await
+            .expect("query schema snapshot");
+        rows.into_iter()
+            .map(|r| {
+                (
+                    r.try_get::<String>("", "column_name").unwrap(),
+                    r.try_get::<String>("", "data_type").unwrap(),
+                    r.try_get::<String>("", "is_nullable").unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn github_sync_outbox_registered_and_upgrades() {
+        use crate::jupiter::tests::test_blank_db_connection;
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_blank_db_connection(temp.path()).await;
+
+        let all = Migrator::migrations();
+        let target_name = "m20261129_000200_github_sync_outbox";
+        let target_idx = all
+            .iter()
+            .position(|m| m.name() == target_name)
+            .expect("github_sync_outbox migration must be registered");
+        let prior_count = target_idx as u32;
+        Migrator::up(&db, Some(prior_count))
+            .await
+            .expect("apply migrations prior to github_sync_outbox");
+
+        let seeded_id =
+            seed_push_queue_row_for_outbox_migration_test(&db, "op-ox67-pre", "/projects/alpha")
+                .await;
+        let pre_rows = snapshot_push_queue_rows(&db).await;
+
+        apply_migrations(&db, false)
+            .await
+            .expect("non-destructive upgrade applies github_sync_outbox");
+
+        assert_eq!(
+            snapshot_push_queue_rows(&db).await,
+            pre_rows,
+            "existing push_queue rows must be preserved verbatim"
+        );
+
+        let schema = snapshot_table_schema(&db, "github_sync_outbox").await;
+        assert!(
+            schema.iter().any(|(c, _, _)| c == "row_id")
+                && schema.iter().any(|(c, _, _)| c == "queue_id")
+                && schema.iter().any(|(c, _, _)| c == "binding_id")
+                && schema
+                    .iter()
+                    .any(|(c, t, _)| c == "payload" && t == "bytea"),
+            "unexpected github_sync_outbox schema: {schema:?}"
+        );
+
+        // AC-2 + AC-3: opaque binary payload roundtrips byte-for-byte and allocates persistent row_id.
+        let payload_bytes: Vec<u8> = vec![0x00, 0x01, 0x7f, 0x80, 0xfe, 0xff, b'a', b'z'];
+        let inserted = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "INSERT INTO github_sync_outbox (queue_id, binding_id, payload)
+                 VALUES ($1, $2, $3) RETURNING row_id, payload",
+                [
+                    seeded_id.into(),
+                    "bind-alpha".into(),
+                    payload_bytes.clone().into(),
+                ],
+            ))
+            .await
+            .expect("insert outbox row")
+            .expect("returning row");
+        let row_id: i64 = inserted.try_get("", "row_id").expect("row_id");
+        let roundtrip: Vec<u8> = inserted.try_get("", "payload").expect("payload");
+        assert!(row_id >= 1);
+        assert_eq!(roundtrip, payload_bytes);
+
+        // AC-1: (queue_id, binding_id) is unique.
+        let dup_err = db
+            .execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "INSERT INTO github_sync_outbox (queue_id, binding_id, payload)
+                 VALUES ($1, $2, $3)",
+                [
+                    seeded_id.into(),
+                    "bind-alpha".into(),
+                    b"other".to_vec().into(),
+                ],
+            ))
+            .await;
+        assert!(
+            dup_err.is_err(),
+            "(queue_id, binding_id) unique constraint must reject duplicate key"
+        );
+    }
+
+    #[tokio::test]
+    async fn github_sync_outbox_failure_retry_preserves_rows() {
+        use crate::jupiter::tests::test_blank_db_connection;
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_blank_db_connection(temp.path()).await;
+
+        let all = Migrator::migrations();
+        let target_idx = all
+            .iter()
+            .position(|m| m.name() == "m20261129_000200_github_sync_outbox")
+            .expect("github_sync_outbox registered");
+        Migrator::up(&db, Some(target_idx as u32))
+            .await
+            .expect("apply prior migrations");
+
+        let _ =
+            seed_push_queue_row_for_outbox_migration_test(&db, "op-ox67-retry", "/projects/beta")
+                .await;
+        let pre_rows = snapshot_push_queue_rows(&db).await;
+
+        // Inject a conflicting pg_type domain so CREATE TABLE IF NOT EXISTS fails cleanly.
+        db.execute_unprepared("CREATE DOMAIN github_sync_outbox AS INT")
+            .await
+            .expect("inject conflicting domain");
+        assert!(
+            apply_migrations(&db, false).await.is_err(),
+            "conflicting catalog object must fail migration"
+        );
+        assert!(
+            snapshot_table_schema(&db, "github_sync_outbox")
+                .await
+                .is_empty(),
+            "failed migration must not leave partial github_sync_outbox table"
+        );
+        assert_eq!(
+            snapshot_push_queue_rows(&db).await,
+            pre_rows,
+            "failed migration must preserve existing push_queue rows"
+        );
+
+        // Repair collision and forward-only retry via apply_migrations(&db, false).
+        db.execute_unprepared("DROP DOMAIN github_sync_outbox")
+            .await
+            .expect("drop conflicting domain");
+        apply_migrations(&db, false)
+            .await
+            .expect("forward-only retry must succeed");
+        assert!(
+            !snapshot_table_schema(&db, "github_sync_outbox")
+                .await
+                .is_empty(),
+            "repaired retry must create github_sync_outbox"
+        );
+        assert_eq!(
+            snapshot_push_queue_rows(&db).await,
+            pre_rows,
+            "repaired retry must preserve existing push_queue rows"
+        );
+    }
+
+    #[tokio::test]
+    async fn github_sync_outbox_up_replay_preserves_rows() {
+        use crate::jupiter::tests::test_blank_db_connection;
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_blank_db_connection(temp.path()).await;
+
+        let all = Migrator::migrations();
+        let target_idx = all
+            .iter()
+            .position(|m| m.name() == "m20261129_000200_github_sync_outbox")
+            .expect("github_sync_outbox registered");
+        Migrator::up(&db, Some(target_idx as u32))
+            .await
+            .expect("apply prior migrations");
+
+        let _ =
+            seed_push_queue_row_for_outbox_migration_test(&db, "op-ox67-replay", "/projects/gamma")
+                .await;
+        let pre_rows = snapshot_push_queue_rows(&db).await;
+
+        apply_migrations(&db, false)
+            .await
+            .expect("first apply_migrations");
+        let schema_first = snapshot_table_schema(&db, "github_sync_outbox").await;
+        assert_eq!(snapshot_push_queue_rows(&db).await, pre_rows);
+
+        // Repeated runner apply_migrations(&db, false).
+        apply_migrations(&db, false)
+            .await
+            .expect("second apply_migrations");
+        assert_eq!(
+            snapshot_table_schema(&db, "github_sync_outbox").await,
+            schema_first
+        );
+        assert_eq!(snapshot_push_queue_rows(&db).await, pre_rows);
+
+        // Direct migration up() replay.
+        super::m20261129_000200_github_sync_outbox::Migration
+            .up(&SchemaManager::new(&db))
+            .await
+            .expect("direct up replay");
+        assert_eq!(
+            snapshot_table_schema(&db, "github_sync_outbox").await,
+            schema_first
+        );
+        assert_eq!(snapshot_push_queue_rows(&db).await, pre_rows);
+    }
+
+    async fn seed_base_outbox_row(
+        db: &sea_orm::DatabaseConnection,
+        queue_id: i64,
+        binding_id: &str,
+        payload: &[u8],
+    ) -> i64 {
+        let row = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "INSERT INTO github_sync_outbox (queue_id, binding_id, payload)
+                 VALUES ($1, $2, $3) RETURNING row_id",
+                [queue_id.into(), binding_id.into(), payload.to_vec().into()],
+            ))
+            .await
+            .expect("seed base outbox row")
+            .expect("returning row_id");
+        row.try_get::<i64>("", "row_id").expect("row_id")
+    }
+
+    async fn snapshot_outbox_base_rows(
+        db: &sea_orm::DatabaseConnection,
+    ) -> Vec<(i64, i64, String, Vec<u8>)> {
+        let rows = db
+            .query_all_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT row_id, queue_id, binding_id, payload
+                 FROM github_sync_outbox
+                 ORDER BY row_id",
+            ))
+            .await
+            .expect("query outbox snapshot");
+        rows.into_iter()
+            .map(|r| {
+                (
+                    r.try_get::<i64>("", "row_id").unwrap(),
+                    r.try_get::<i64>("", "queue_id").unwrap(),
+                    r.try_get::<String>("", "binding_id").unwrap(),
+                    r.try_get::<Vec<u8>>("", "payload").unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn github_sync_outbox_fifo_lease_upgrades() {
+        use crate::jupiter::tests::test_blank_db_connection;
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_blank_db_connection(temp.path()).await;
+
+        let all = Migrator::migrations();
+        let target_name = "m20261129_000300_github_sync_outbox_fifo_lease";
+        let target_idx = all
+            .iter()
+            .position(|m| m.name() == target_name)
+            .expect("fifo_lease migration registered");
+        let base_idx = all
+            .iter()
+            .position(|m| m.name() == "m20261129_000200_github_sync_outbox")
+            .expect("base outbox migration registered");
+        assert!(
+            target_idx > base_idx,
+            "fifo_lease migration must follow base outbox migration"
+        );
+        Migrator::up(&db, Some(target_idx as u32))
+            .await
+            .expect("apply migrations prior to fifo_lease");
+
+        // Seed two bindings' outbox rows before upgrading.
+        let r1 = seed_base_outbox_row(&db, 10, "bind-a", b"payload-a-1").await;
+        let r2 = seed_base_outbox_row(&db, 11, "bind-b", b"payload-b-1").await;
+        assert!(r2 > r1);
+        let pre_rows = snapshot_outbox_base_rows(&db).await;
+
+        apply_migrations(&db, false)
+            .await
+            .expect("apply fifo_lease migration");
+
+        // Existing rows preserved verbatim with NULL lease_owner / lease_expires_at.
+        assert_eq!(snapshot_outbox_base_rows(&db).await, pre_rows);
+        let non_null_leases = db
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT count(*) AS cnt
+                 FROM github_sync_outbox
+                 WHERE lease_owner IS NOT NULL OR lease_expires_at IS NOT NULL",
+            ))
+            .await
+            .expect("query lease defaults")
+            .expect("cnt row")
+            .try_get::<i64>("", "cnt")
+            .unwrap();
+        assert_eq!(non_null_leases, 0);
+
+        // Verify FIFO index on (binding_id, row_id) and nullable columns exist.
+        let schema = snapshot_table_schema(&db, "github_sync_outbox").await;
+        assert!(
+            schema
+                .iter()
+                .any(|(c, _, n)| c == "lease_owner" && n == "YES")
+        );
+        assert!(
+            schema
+                .iter()
+                .any(|(c, _, n)| c == "lease_expires_at" && n == "YES")
+        );
+        assert!(
+            scalar_bool(
+                &db,
+                "SELECT EXISTS (
+                    SELECT 1
+                    FROM pg_indexes
+                    WHERE schemaname = current_schema()
+                      AND tablename = 'github_sync_outbox'
+                      AND indexname = 'idx_github_sync_outbox_binding_fifo'
+                      AND indexdef LIKE '%(binding_id, row_id)%'
+                ) AS v"
+            )
+            .await,
+            "FIFO index on (binding_id, row_id) must exist"
+        );
+    }
+
+    #[tokio::test]
+    async fn github_sync_outbox_fifo_lease_failure_retry() {
+        use crate::jupiter::tests::test_blank_db_connection;
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_blank_db_connection(temp.path()).await;
+
+        let all = Migrator::migrations();
+        let target_idx = all
+            .iter()
+            .position(|m| m.name() == "m20261129_000300_github_sync_outbox_fifo_lease")
+            .expect("fifo_lease registered");
+        Migrator::up(&db, Some(target_idx as u32))
+            .await
+            .expect("apply prior migrations");
+
+        let _ = seed_base_outbox_row(&db, 20, "bind-retry", b"payload-retry").await;
+        let pre_rows = snapshot_outbox_base_rows(&db).await;
+        let pre_schema = snapshot_table_schema(&db, "github_sync_outbox").await;
+
+        // Inject same-name catalog collision occupying the FIFO index name.
+        db.execute_unprepared("CREATE TABLE idx_github_sync_outbox_binding_fifo (id INT)")
+            .await
+            .expect("inject colliding table");
+        assert!(
+            apply_migrations(&db, false).await.is_err(),
+            "colliding catalog object must fail fifo_lease migration"
+        );
+        assert_eq!(
+            snapshot_table_schema(&db, "github_sync_outbox").await,
+            pre_schema,
+            "failed migration must not leave partial lease columns"
+        );
+        assert_eq!(
+            snapshot_outbox_base_rows(&db).await,
+            pre_rows,
+            "failed migration must preserve existing outbox rows"
+        );
+
+        // Remove collision and retry forward-only upgrade.
+        db.execute_unprepared("DROP TABLE idx_github_sync_outbox_binding_fifo")
+            .await
+            .expect("drop colliding table");
+        apply_migrations(&db, false)
+            .await
+            .expect("retry after clearing collision succeeds");
+        assert_eq!(snapshot_outbox_base_rows(&db).await, pre_rows);
+        assert!(
+            scalar_bool(
+                &db,
+                "SELECT EXISTS (
+                    SELECT 1
+                    FROM pg_indexes
+                    WHERE schemaname = current_schema()
+                      AND tablename = 'github_sync_outbox'
+                      AND indexname = 'idx_github_sync_outbox_binding_fifo'
+                ) AS v"
+            )
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn github_sync_outbox_fifo_lease_replays() {
+        use crate::jupiter::tests::test_blank_db_connection;
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_blank_db_connection(temp.path()).await;
+
+        let all = Migrator::migrations();
+        let target_idx = all
+            .iter()
+            .position(|m| m.name() == "m20261129_000300_github_sync_outbox_fifo_lease")
+            .expect("fifo_lease registered");
+        Migrator::up(&db, Some(target_idx as u32))
+            .await
+            .expect("apply prior migrations");
+
+        let _ = seed_base_outbox_row(&db, 30, "bind-replay", b"payload-replay").await;
+        let pre_rows = snapshot_outbox_base_rows(&db).await;
+
+        apply_migrations(&db, false)
+            .await
+            .expect("first apply_migrations");
+        let schema_first = snapshot_table_schema(&db, "github_sync_outbox").await;
+        assert_eq!(snapshot_outbox_base_rows(&db).await, pre_rows);
+
+        apply_migrations(&db, false)
+            .await
+            .expect("second apply_migrations");
+        assert_eq!(
+            snapshot_table_schema(&db, "github_sync_outbox").await,
+            schema_first
+        );
+        assert_eq!(snapshot_outbox_base_rows(&db).await, pre_rows);
+
+        super::m20261129_000300_github_sync_outbox_fifo_lease::Migration
+            .up(&SchemaManager::new(&db))
+            .await
+            .expect("direct up replay");
+        assert_eq!(
+            snapshot_table_schema(&db, "github_sync_outbox").await,
+            schema_first
+        );
+        assert_eq!(snapshot_outbox_base_rows(&db).await, pre_rows);
+    }
+
+    #[tokio::test]
+    async fn github_sync_cursor_registered_and_replayable() {
+        use crate::jupiter::tests::test_blank_db_connection;
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_blank_db_connection(temp.path()).await;
+
+        let all = Migrator::migrations();
+        let target_name = "m20261129_000400_github_sync_cursor";
+        let target_idx = all
+            .iter()
+            .position(|m| m.name() == target_name)
+            .expect("github_sync_cursor registered");
+        let prev_idx = all
+            .iter()
+            .position(|m| m.name() == "m20261129_000300_github_sync_outbox_fifo_lease")
+            .expect("fifo_lease registered");
+        assert!(
+            target_idx > prev_idx,
+            "cursor migration must be registered after outbox fifo_lease"
+        );
+
+        // Fresh Postgres up succeeds.
+        apply_migrations(&db, false)
+            .await
+            .expect("first apply_migrations");
+
+        // Verify expected columns and primary key on `github_sync_cursor`.
+        let schema_first = snapshot_table_schema(&db, "github_sync_cursor").await;
+        for (col, nullable) in [
+            ("binding_id", "NO"),
+            ("path", "NO"),
+            ("remote", "NO"),
+            ("last_pushed", "YES"),
+            ("generation", "NO"),
+            ("state", "NO"),
+            ("park_reason", "YES"),
+        ] {
+            assert!(
+                schema_first
+                    .iter()
+                    .any(|(c, _, n)| c == col && n == nullable),
+                "missing or mismatched column ({col}, nullable={nullable}) in {schema_first:?}"
+            );
+        }
+
+        // Insert a row and verify PK uniqueness on `binding_id` and nullable `last_pushed`.
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO github_sync_cursor (binding_id, path, remote, last_pushed, generation) \
+             VALUES ($1, $2, $3, NULL, 7)",
+            [
+                "bind-cursor-1".into(),
+                "/org/app".into(),
+                "git@github.com:org/app.git".into(),
+            ],
+        ))
+        .await
+        .expect("insert base cursor row");
+
+        // Duplicate binding_id violates primary key.
+        assert!(
+            db.execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "INSERT INTO github_sync_cursor (binding_id, path, remote) VALUES ($1, $2, $3)",
+                [
+                    "bind-cursor-1".into(),
+                    "/org/other".into(),
+                    "git@github.com:org/other.git".into(),
+                ],
+            ))
+            .await
+            .is_err(),
+            "binding_id must be unique primary key"
+        );
+
+        // Replay is idempotent and preserves existing cursor row.
+        apply_migrations(&db, false)
+            .await
+            .expect("second apply_migrations");
+        super::m20261129_000400_github_sync_cursor::Migration
+            .up(&SchemaManager::new(&db))
+            .await
+            .expect("direct up replay");
+        assert_eq!(
+            snapshot_table_schema(&db, "github_sync_cursor").await,
+            schema_first
+        );
+        let row = db
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT binding_id, path, remote, last_pushed, generation \
+                 FROM github_sync_cursor WHERE binding_id = 'bind-cursor-1'"
+                    .to_owned(),
+            ))
+            .await
+            .unwrap()
+            .expect("cursor row preserved");
+        assert_eq!(row.try_get::<String>("", "path").unwrap(), "/org/app");
+        assert_eq!(
+            row.try_get::<String>("", "remote").unwrap(),
+            "git@github.com:org/app.git"
+        );
+        assert_eq!(
+            row.try_get::<Option<String>>("", "last_pushed").unwrap(),
+            None
+        );
+        assert_eq!(row.try_get::<i64>("", "generation").unwrap(), 7);
+    }
+
+    #[tokio::test]
+    async fn github_sync_cursor_failed_up_retry() {
+        use crate::jupiter::tests::test_blank_db_connection;
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_blank_db_connection(temp.path()).await;
+
+        let all = Migrator::migrations();
+        let target_idx = all
+            .iter()
+            .position(|m| m.name() == "m20261129_000400_github_sync_cursor")
+            .expect("github_sync_cursor registered");
+        Migrator::up(&db, Some(target_idx as u32))
+            .await
+            .expect("apply prior migrations");
+
+        // Inject a colliding view occupying the name `github_sync_cursor` so `up` fails.
+        db.execute_unprepared("CREATE VIEW github_sync_cursor AS SELECT 1 AS dummy")
+            .await
+            .expect("inject colliding view");
+        assert!(
+            apply_migrations(&db, false).await.is_err(),
+            "colliding view must fail cursor migration"
+        );
+
+        // Clear collision and retry forward-only upgrade without running down.
+        db.execute_unprepared("DROP VIEW github_sync_cursor")
+            .await
+            .expect("drop colliding view");
+        apply_migrations(&db, false)
+            .await
+            .expect("retry apply_migrations succeeds");
+        assert!(
+            scalar_bool(
+                &db,
+                "SELECT EXISTS (
+                    SELECT 1 FROM information_schema.tables
+                    WHERE table_schema = current_schema()
+                      AND table_name = 'github_sync_cursor'
+                      AND table_type = 'BASE TABLE'
+                ) AS v"
+            )
+            .await,
+            "github_sync_cursor base table must exist after forward-only retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn github_sync_intent_extension_replay_preserves_cursor() {
+        use crate::jupiter::tests::test_blank_db_connection;
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_blank_db_connection(temp.path()).await;
+
+        let all = Migrator::migrations();
+        let target_name = "m20261129_000500_github_sync_intent";
+        let target_idx = all
+            .iter()
+            .position(|m| m.name() == target_name)
+            .expect("github_sync_intent registered");
+        let prev_idx = all
+            .iter()
+            .position(|m| m.name() == "m20261129_000400_github_sync_cursor")
+            .expect("github_sync_cursor registered");
+        assert!(
+            target_idx > prev_idx,
+            "intent migration must follow base cursor migration"
+        );
+
+        // Apply migrations up to OX-70 (base cursor table), seed existing cursor row.
+        Migrator::up(&db, Some(target_idx as u32))
+            .await
+            .expect("apply migrations prior to intent extension");
+        let existing_oid = "a".repeat(40);
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO github_sync_cursor (binding_id, path, remote, last_pushed, generation) \
+             VALUES ($1, $2, $3, $4, 42)",
+            [
+                "bind-preserve".into(),
+                "/org/app".into(),
+                "git@github.com:org/app.git".into(),
+                existing_oid.clone().into(),
+            ],
+        ))
+        .await
+        .expect("seed base cursor row");
+
+        // First up adds nullable intent/config_identity columns and `github_sync_intent`.
+        apply_migrations(&db, false)
+            .await
+            .expect("first apply_migrations with intent extension");
+        let schema_first = snapshot_table_schema(&db, "github_sync_cursor").await;
+        for col in [
+            "config_identity",
+            "in_flight_new_oid",
+            "in_flight_remote_old",
+            "in_flight_outbox_row_id",
+        ] {
+            assert!(
+                schema_first
+                    .iter()
+                    .any(|(c, _, nullable)| c == col && nullable == "YES"),
+                "expected nullable column `{col}` in {schema_first:?}"
+            );
+        }
+
+        // Verify existing last_pushed and generation are untouched and new columns are NULL.
+        let check_row = |row: sea_orm::QueryResult| {
+            assert_eq!(
+                row.try_get::<Option<String>>("", "last_pushed").unwrap(),
+                Some(existing_oid.clone())
+            );
+            assert_eq!(row.try_get::<i64>("", "generation").unwrap(), 42);
+            assert_eq!(
+                row.try_get::<Option<String>>("", "config_identity")
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                row.try_get::<Option<String>>("", "in_flight_new_oid")
+                    .unwrap(),
+                None
+            );
+            assert_eq!(
+                row.try_get::<Option<String>>("", "in_flight_remote_old")
+                    .unwrap(),
+                None
+            );
+        };
+
+        let row1 = db
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT last_pushed, generation, config_identity, in_flight_new_oid, in_flight_remote_old \
+                 FROM github_sync_cursor WHERE binding_id = 'bind-preserve'"
+                    .to_owned(),
+            ))
+            .await
+            .unwrap()
+            .expect("preserved cursor row");
+        check_row(row1);
+
+        // Replay is idempotent and preserves cursor state.
+        apply_migrations(&db, false)
+            .await
+            .expect("second apply_migrations");
+        super::m20261129_000500_github_sync_intent::Migration
+            .up(&SchemaManager::new(&db))
+            .await
+            .expect("direct up replay");
+        assert_eq!(
+            snapshot_table_schema(&db, "github_sync_cursor").await,
+            schema_first
+        );
+        let row2 = db
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT last_pushed, generation, config_identity, in_flight_new_oid, in_flight_remote_old \
+                 FROM github_sync_cursor WHERE binding_id = 'bind-preserve'"
+                    .to_owned(),
+            ))
+            .await
+            .unwrap()
+            .expect("preserved cursor row after replay");
+        check_row(row2);
+    }
+
+    #[tokio::test]
+    async fn github_sync_intent_extension_failed_up_retry() {
+        use crate::jupiter::tests::test_blank_db_connection;
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_blank_db_connection(temp.path()).await;
+
+        let all = Migrator::migrations();
+        let target_idx = all
+            .iter()
+            .position(|m| m.name() == "m20261129_000500_github_sync_intent")
+            .expect("github_sync_intent registered");
+        Migrator::up(&db, Some(target_idx as u32))
+            .await
+            .expect("apply migrations prior to intent extension");
+
+        let existing_oid = "b".repeat(40);
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO github_sync_cursor (binding_id, path, remote, last_pushed, generation) \
+             VALUES ($1, $2, $3, $4, 9)",
+            [
+                "bind-retry-intent".into(),
+                "/org/retry".into(),
+                "git@github.com:org/retry.git".into(),
+                existing_oid.clone().into(),
+            ],
+        ))
+        .await
+        .expect("seed cursor row before injected failure");
+        let pre_schema = snapshot_table_schema(&db, "github_sync_cursor").await;
+
+        // Inject colliding view occupying `github_sync_intent` so `up` fails cleanly.
+        db.execute_unprepared("CREATE VIEW github_sync_intent AS SELECT 1 AS dummy")
+            .await
+            .expect("inject colliding view");
+        assert!(
+            apply_migrations(&db, false).await.is_err(),
+            "colliding view must fail intent migration"
+        );
+        assert_eq!(
+            snapshot_table_schema(&db, "github_sync_cursor").await,
+            pre_schema,
+            "failed intent migration must not leave partial columns on cursor table"
+        );
+
+        // Existing cursor row preserved after failed up.
+        let preserved = db
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT last_pushed, generation FROM github_sync_cursor \
+                 WHERE binding_id = 'bind-retry-intent'"
+                    .to_owned(),
+            ))
+            .await
+            .unwrap()
+            .expect("cursor row preserved across failed up");
+        assert_eq!(
+            preserved
+                .try_get::<Option<String>>("", "last_pushed")
+                .unwrap(),
+            Some(existing_oid.clone())
+        );
+        assert_eq!(preserved.try_get::<i64>("", "generation").unwrap(), 9);
+
+        // Clear collision and retry forward-only upgrade.
+        db.execute_unprepared("DROP VIEW github_sync_intent")
+            .await
+            .expect("drop colliding view");
+        apply_migrations(&db, false)
+            .await
+            .expect("forward-only retry succeeds");
+
+        let after = db
+            .query_one_raw(Statement::from_string(
+                DbBackend::Postgres,
+                "SELECT last_pushed, generation, config_identity, in_flight_new_oid, in_flight_remote_old \
+                 FROM github_sync_cursor WHERE binding_id = 'bind-retry-intent'"
+                    .to_owned(),
+            ))
+            .await
+            .unwrap()
+            .expect("cursor row preserved after retry");
+        assert_eq!(
+            after.try_get::<Option<String>>("", "last_pushed").unwrap(),
+            Some(existing_oid)
+        );
+        assert_eq!(after.try_get::<i64>("", "generation").unwrap(), 9);
+        assert_eq!(
+            after
+                .try_get::<Option<String>>("", "config_identity")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            after
+                .try_get::<Option<String>>("", "in_flight_new_oid")
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            after
+                .try_get::<Option<String>>("", "in_flight_remote_old")
+                .unwrap(),
+            None
+        );
     }
 }

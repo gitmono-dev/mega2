@@ -163,12 +163,12 @@
 
 ## 快照重建全维即时生效矩阵（UN-21）
 
-`/.mega_cedar.json` 的授权输入维度由 `src/contract/policy/objects.rs` 与 `mega.cedarschema` 的真实 schema 决定，共八维；`merge_requests` / `issues` 播种为空且不参与求值，不是输入维度。八维与其判定翻转的对应关系逐维锁定在 `src/contract/policy/mod.rs` 的 `snapshot_matrix` 测试模块（每维一个具名测试函数）：
+`/.mega_cedar.json` 的授权输入维度由 `src/contract/policy/objects.rs` 与 `mega.cedarschema` 的真实 schema 决定，共八维；`changelists`（旧版 `merge_requests` 段仍兼容可读） / `issues` 播种为空且不参与求值，不是输入维度。八维与其判定翻转的对应关系逐维锁定在 `src/contract/policy/mod.rs` 的 `snapshot_matrix` 测试模块（每维一个具名测试函数）：
 
 | 维 | 数据源字段 | 翻转的判定 |
 |---|---|---|
 | 一 | `users[].parents` 加入 `admin` | admin 专属 action（`addAdmin`） |
-| 二 | `users[].parents` 移出 `matainer` | maintainer 专属 action（`approveMergeRequest`） |
+| 二 | `users[].parents` 移出 `matainer` | maintainer 专属 action（`approveChangeList`） |
 | 三 | `users[].parents` 移出 `reader` | reader action（`pullRepo`） |
 | 四 | `user_groups[].parents` 断开继承链 | 继承链上的 reader action |
 | 五 | `repos[].is_private` 翻转 | 无角色主体的可见性（`viewRepo`） |
@@ -205,7 +205,7 @@ mega2 内置 bot 体系的公开 HTTP 入口（`/api/v1/bots*`）、`BotIdentity
 
 ## ACL 文件变更仅 admin 可合（UN-19）
 
-编辑 `/.mega_cedar.json` **就是**授予权限的方式，因此谁能合并这种变更，谁就能给自己授予任何权限。maintainer 持有 `approveMergeRequest`——若不加限制，这正是一条自提权通道。
+编辑 `/.mega_cedar.json` **就是**授予权限的方式，因此谁能合并这种变更，谁就能给自己授予任何权限。maintainer 持有 `approveChangeList`——若不加限制，这正是一条自提权通道。
 
 检测挂在 merge 漏斗的唯一汇聚点 `merge_cl_unchecked`，因此 `/merge` 与 merge queue 后台执行**双入口同判定**（原匿名直连入口已于 BRH-08 删除）。涉及该文件时，`authz_principal` 必须经 `addAdmin` 判定（仅 admin 组持有）。
 
@@ -238,13 +238,13 @@ mega2 内置 bot 体系的公开 HTTP 入口（`/api/v1/bots*`）、`BotIdentity
 
 两者都与角色名的承诺相反。现在 `pushRepo` 只在 maintainer 与 admin 动作集中；admin 单独列出而不依赖它继承 maintainer 组，因为那条继承关系是 ACL 数据，可能被改掉。
 
-矩阵（`src/contract/policy/mod.rs` 的 `push_matrix` 测试模块）在**真实 init 产物派生**的 fixture 上求值（`generate_entity` 生成与服务端播种同形的实体，含历史拼写 `matainer`，DEFER-UN-06），再补入各角色成员：admin/maintainer 在公开与私有下均可 push，reader 与无组主体均不可；同时断言两个被编辑块的**其它动作**一字未改（公开仓库仍可 view/pull/fork/openIssue/createMergeRequest）。
+矩阵（`src/contract/policy/mod.rs` 的 `push_matrix` 测试模块）在**真实 init 产物派生**的 fixture 上求值（`generate_entity` 生成与服务端播种同形的实体，含历史拼写 `matainer`，DEFER-UN-06），再补入各角色成员：admin/maintainer 在公开与私有下均可 push，reader 与无组主体均不可；同时断言两个被编辑块的**其它动作**一字未改（公开仓库仍可 view/pull/fork/openIssue/createChangeList）。
 
 `off` 默认下策略内容是惰性的——没有求值方，因此无行为变化。
 
 ## merge queue 后台执行主体判定（UN-17）
 
-排队的合并在**入队请求早已结束之后**才执行——ACL 可能已经变了，而 worker 本身不是一个主体。因此后台执行以 UN-20 持久化的 `requester` 作为 `authz_principal`，在**执行时刻**重新按 `approveMergeRequest` 判定；`execution_actor` 仍是 `system`（保留既有审计语义，ADR-UN-06 ④）。
+排队的合并在**入队请求早已结束之后**才执行——ACL 可能已经变了，而 worker 本身不是一个主体。因此后台执行以 UN-20 持久化的 `requester` 作为 `authz_principal`，在**执行时刻**重新按 `approveChangeList` 判定；`execution_actor` 仍是 `system`（保留既有审计语义，ADR-UN-06 ④）。
 
 `decide_queue_execution(enforcement, snapshot, requester)` 是纯函数：
 
@@ -267,7 +267,7 @@ mega2 内置 bot 体系的公开 HTTP 入口（`/api/v1/bots*`）、`BotIdentity
 | `authz_principal` | 以谁的身份被**授权** | 登录用户 | 持久化的 requester（UN-17） |
 | `execution_actor` | 记录为由谁**执行** | 登录用户 | `system` |
 
-两者合一会导致二选一的错误：要么审计记错执行者，要么以错误主体授权。四角色矩阵（`contract::policy::guard::http_enforcement` 的 `merge_role_matrix`）对 `/merge` 断言：按当前 `mega_policies.cedar`，`approveMergeRequest` 是 maintainer 级动作（admin 经组继承同样具备），reader 与匿名被拒为 403；「批准是否应当仅限 admin」属策略内容问题，归 UN-09/UN-04。
+两者合一会导致二选一的错误：要么审计记错执行者，要么以错误主体授权。四角色矩阵（`contract::policy::guard::http_enforcement` 的 `merge_role_matrix`）对 `/merge` 断言：按当前 `mega_policies.cedar`，`approveChangeList` 是 maintainer 级动作（admin 经组继承同样具备），reader 与匿名被拒为 403；「批准是否应当仅限 admin」属策略内容问题，归 UN-09/UN-04。
 
 ## guard 三态接线与真实资源解析（UN-08）
 

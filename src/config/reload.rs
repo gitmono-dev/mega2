@@ -1039,6 +1039,11 @@ fn collect_github_sync_restart_fields(
     if current.github_sync.bindings != candidate.github_sync.bindings {
         report.restart_required_fields.push("github_sync.bindings");
     }
+    if current.github_sync.operator_tokens != candidate.github_sync.operator_tokens {
+        report
+            .restart_required_fields
+            .push("github_sync.operator_tokens");
+    }
     if current.github_sync.advertise_timeout_seconds
         != candidate.github_sync.advertise_timeout_seconds
     {
@@ -1066,6 +1071,11 @@ fn collect_github_sync_restart_fields(
         report
             .restart_required_fields
             .push("github_sync.diagnostic_budget_bytes");
+    }
+    if current.github_sync.poll_interval_seconds != candidate.github_sync.poll_interval_seconds {
+        report
+            .restart_required_fields
+            .push("github_sync.poll_interval_seconds");
     }
 }
 

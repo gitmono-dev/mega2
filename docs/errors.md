@@ -88,7 +88,7 @@ use crate::common::errors::{ApiError, MegaError, RvError};
 - **401 = 认证失败**（必选 extractor 拿不到会话），不得用来冒充授权拒绝——两者含义不同，客户端的处理也不同（重新登录 vs 申请权限）。
 - **review 显式复用 CL 预检与服务层行锁复核（BRH-24 / BRH-26）：** 产品写（`create-entry` / `edit/save`）在 review 形态携带 `mode=TryReuse(Some(link))` 时，路由层预检目标 CL 不存在返回 **404**（`ApiError::not_found`），非当前认证用户所有、非 `Open` 状态或 `edit/save` 的 `build_repo_path` 不一致返回 **403**（`ApiError::forbidden`，不进入服务层、零对象写入）；进入服务层后，在算出权威 `build_repo_path` 后、调用 `put_objects` 与写 DB 对象行之前开启单事务（`SET LOCAL lock_timeout = '5s'`）并 `SELECT … FOR UPDATE` 锁定 CL 行：若发生并发关闭/消失、属主不符或权威 `build_repo_path` 冲突（含 `create-entry` 自动补建父目录场景），有意区分于路由预检 403，返回 **409**（Conflict）；若行锁等待触发 PostgreSQL `SQLSTATE 55P03` 超时，返回 **503**（Service Unavailable，可重试）。因 `ApiHandler` trait 签名固定返回外部 crate 类型 `git_internal::errors::GitError`，服务层按本文件「扩展规则」第 6 条兼容边界例外沿用 `[code:409]` / `[code:503]` 内部前缀，由 `ApiError::from` 自动映射状态码并在输出响应前剥离 `[code:…]` 前缀；两种拒绝均回滚事务且零对象存储与 DB 行写入。`push_policy=trunk` 跳过预检与行锁复核。
 
-映射键为 `{method, path}`（`src/contract/policy/guard/guarded_endpoints.json`）：同一路径的不同方法可以是不同 action，例如 `GET /cl/{link}/reviewers` 是读（`viewRepo`），而 `POST`/`DELETE` 同路径是写（`editMergeRequest`）。未登记 `{method,path}` 的操作视为 unprotected，**不会**继承同路径其它方法的 action。
+映射键为 `{method, path}`（`src/contract/policy/guard/guarded_endpoints.json`）：同一路径的不同方法可以是不同 action，例如 `GET /cl/{link}/reviewers` 是读（`viewRepo`），而 `POST`/`DELETE` 同路径是写（`editChangeList`）。未登记 `{method,path}` 的操作视为 unprotected，**不会**继承同路径其它方法的 action。
 
 ## merge 面「授权不可判定」的 503（UN-25）
 
@@ -257,3 +257,15 @@ WH-14 补齐两条同类 `MegaError::Other` 配置错误，两者在 enabled 与
 - `[[storage_events.targets]] oci_repositories contains an invalid OCI repository name` —— 过滤项必须是 canonical distribution `remoteName`，与入站 `/v2` 同一判定（`src/common/oci_name.rs` 单一实现，大小写敏感、不折叠）。router 永不会产生的名字也永不会匹配，属于静默失效的订阅，故 fail-closed。
 
 两条诊断都只命名字段路径与规则，不回显 target `url`、`secret_ref` 或任何 secret。
+
+## plan-20260920（GitHub 出站同步 operator HTTP 错误投影，`OX-76`）
+
+`[github_sync]` operator HTTP 错误不暴露任意内部错误字符串或原始上下文类型，而是统一投影为闭合 DTO `GithubSyncOperatorErrorDto { code, message }`（已登记于 `ApiDoc` OpenAPI components）：
+
+- `401 Unauthorized` — `code = "unauthenticated"`（缺失或未知 operator token）
+- `403 Forbidden` — `code = "forbidden"`（已识别 token 越 binding 或 action scope）
+- `404 Not Found` — `code = "unknown_binding"`（已授权但 binding ID 不存在）
+- `409 Conflict` — `code = "precondition_mismatch" | "cursor_cas_conflict" | "state_not_allowed"`
+- `500 Internal Server Error` — `code = "audit_unavailable" | "internal_error"`（审计写入失败 fail-closed）
+
+operator 写命令审计 DTO（`OX-111` `OperatorAuditRecord`）严格限定五个白名单字段（`actor_name`、`binding_id`、`action`、`idempotency_key`、`outcome_code`），构造器仅接受已鉴权的 `AuthorizedOperator`、经 `OperatorAuditIdempotencyKey::parse` 校验的键与闭合 `OperatorAuditOutcomeCode` 枚举，拒绝通用内部对象或未校验诊断文本。其自定义 `Serialize` 与 `Debug` 输出（`OX-154`）对所有字段做纵深脱敏，绝不输出原始 operator token、GitHub PAT、SSH 私钥或原始 stderr。所有写命令均须先经 `execute_audited_operator_write`（`OX-46`）通过 `OperatorAuditSink` 记录具名审计事件，审计写入失败即 fail-closed 返回 `500 audit_unavailable`，绝不推进游标。`cursor-reset` 与 `force` 共享的两端 tip 预检（`OX-45` `preflight_operator_expected_tips` / `verify_preflight_generation_unchanged`）在缺少或非法 `expected_remote_tip`/`expected_local_oid`、binding 非 `parked`、或请求中途 `generation` 变更时一律 fail-closed 返回 `409` 且不写游标、不改派为 `force`。随后的实时两端复核（`OX-78` `revalidate_operator_expected_tips`）每次都会重新执行实时 SSH `advertise` 并重读本地原生 `main` OID，绝不复用 `status` 缓存观察值；任一端与请求不符即返回 `409 precondition_mismatch` 且零游标写入。`POST /api/v1/github-sync/bindings/{id}/cursor-reset`（`OX-17`）串联 `OX-37`（`cursor_reset` 范围）→ `OX-45` 预检 → `OX-78` 实时复核并要求两端非零 tip 相等 → `OX-46` 具名审计 → `OX-137` 游标 CAS（零 receive-pack），并发 CAS 竞争映射为 `409 cursor_cas_conflict`。`POST /api/v1/github-sync/bindings/{id}/force`（`OX-18`）严格要求 `force` 范围（`cursor_reset` 不授 `force`），经 `OX-45`/`OX-78` 实时复核并验证第三 OID 构造 `ValidatedForce`，先经 `OX-46` fail-closed 具名审计再调用 `OX-79` 发送原语；远端 `ng` 映射 `409 precondition_mismatch`、并发 CAS 映射 `409 cursor_cas_conflict`、审计或远端/传输失败映射 `500` 且均保持 `parked` 游标不变。

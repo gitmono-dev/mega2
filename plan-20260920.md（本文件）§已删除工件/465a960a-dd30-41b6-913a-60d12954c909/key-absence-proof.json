@@ -1,0 +1,13 @@
+{
+  "canonical_owner": "genedna",
+  "key_absent": true,
+  "key_id": 171547867,
+  "kind": "KeyCleanupEvidence",
+  "observed_key_get_status": 404,
+  "operator_login": "genedna",
+  "repo_id": 1477428000,
+  "repo_name": "mega2-gs-live-465a960a-dd30-41b6-913a-60d12954c909",
+  "repo_node_id": "R_kgDOWA_DIA",
+  "run_uuid": "465a960a-dd30-41b6-913a-60d12954c909",
+  "runner_delete_sent": 0
+}

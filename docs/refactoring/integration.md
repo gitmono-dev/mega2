@@ -56,7 +56,7 @@ Git 用户场景的完整矩阵（HTTP/SSH/auth/repo-shape、字面 `git pull`�
 | `integration_agent_capture` | 旧 Capture HTTP 退场断言（MTR-26）：真实服务、`agent_capture.enabled=true` 下 12 条旧路径 404，运行时 OpenAPI 不含旧路径/DTO；新 traces GET 仍由 `integration_traces` 覆盖 | PostgreSQL, Redis；隔离 local object backend；raw HTTP（reqwest）；`--test-threads=1` |
 | `integration_storage_events_runtime` | storage-only 出站事件关停接线进程级门（plan-20260912 / WH-13）：默认 disabled 的 `service http` SIGINT 优雅退出并记录 `storage_events_shutdown_complete`、占用端口启动失败仍经清理尾段、`service multi http` SIGINT 退出、`config validate` 无清理日志的 AC7 回归；WH-11 `secret_binding`：enabled+valid secret 经 `config secret set` 种子后启动/SIGINT 退出、enabled+missing 与 wrong-namespace 快速失败且日志无 SecretRef URI（脱敏）、disabled+dangling ref 正常启动 | PostgreSQL, Redis；`--test-threads=1` |
 | `integration_storage_events_git` | storage-only 出站 `repo.push` 进程级门（plan-20260912 / WH-03）：enabled+已播种 secret 下真实 host-git trunk push 落地、真实运输记录一次有界投递尝试（类别日志）、SIGINT 经清理尾段退出；review 形态拒绝 enabled；review 分支 push 建 CL 回归。WH-15 追加：每条 emitter 投递/drop 行带播种的 `installation_id`、drop 行不命中投递过滤器、被静态过滤的 seed push 恰好产生一条 `dropped_filter` 行（API 写用例为零条） | PostgreSQL, Redis；host git；`--test-threads=1` |
-| `integration_github_sync` | outbound GitHub-sync SSH session（plan-20260916 / GS-07）：`ssh_connect_authenticates` 钉住回环主机钥并对本地 russh 服务端完成 Ed25519 公钥认证 | 回环 only；不连 GitHub；`--test-threads=1` |
+| `integration_github_sync` | outbound GitHub-sync SSH session（plan-20260916 / GS-07）与出站 worker（`plan-20260920` `OX-72`/`OX-01`/`OX-235`/`OX-44`/`OX-25`）：回环 `russh` 服务端覆盖公钥认证、advertise、有界 reported pack 桥接错误/取消、首推 full + 增量 `have=[C]` 推送及 GS-15 完整 report 要求、失败保留与旧 lease 失效、无 packfile 删除与远端 `ng` park、以及首推/增量 crash replay 与 `OX-36` 自完成；`AppContext::new` 仅被动注入 `GithubSyncWorker` 依赖；Q8 `vault_create_once` 并发自举与定向修复手册（`OX-64`..`OX-07`）见 [`github-sync.md`](./github-sync.md) | 回环 only；不连 GitHub；`--test-threads=1` |
 | `integration_traces` filter `schema_identity_` | traces 身份 schema（plan-20261015 / MTR-02）：`schema_identity_principal_persists`、`schema_identity_namespaces_are_independent`、`schema_identity_path_rebuild_keeps_code_and_capture_tables`。经 `traces_migration_ops::apply_migrations` 跑真实 runner，再按公开实体与 SQL 观察 | PostgreSQL；`--test-threads=1` |
 | `integration_traces` filter `schema_publication_` | traces 发布 schema（plan-20261015 / MTR-03）：`schema_publication_stream_natural_key`、`schema_publication_ref_journal_unique`、`schema_publication_keeps_code_and_capture_rows` | PostgreSQL；`--test-threads=1` |
 | `integration_traces` filter `schema_projection_` | traces 投影 schema（plan-20261015 / MTR-04）：`schema_projection_checkpoint_resource_and_fragment`。经 `traces_migration_ops::apply_migrations` 跑真实 runner，再按公开实体与 SQL 观察 checkpoint 键、`original_tree`、resource 序数与字节范围、fragment `index_version`/`ascii_fold` 和 membership 出处 | PostgreSQL；`--test-threads=1` |
@@ -569,3 +569,445 @@ N>1 squash 对齐两例并增加 I3；其他缺省配置下的 trunk 用例仍�
 - **`fastcdc` media 五写入口**（`#[cfg(feature = "fastcdc")]`）：`review_media_prepare_rejects_anonymous_401`（`POST /api/v1/lfs/libra/media/v1/manifests`）、`review_media_put_page_rejects_anonymous_401`（`PUT .../pages/{page_no}`）、`review_media_seal_rejects_anonymous_401`（`POST .../seal`）、`review_media_upload_chunk_rejects_anonymous_401`（`PUT .../chunks/{chunk_hash}`）、`review_media_finalize_rejects_anonymous_401`（`POST .../finalize`）。
 
 验证命令：`source .env.test && cargo test -p mega2 --lib 'server::'` 与 `source .env.test && cargo test -p mega2 --features fastcdc --lib 'server::'`。
+
+### GitHub sync operator status cursor projection (`OX-109` / `OX-53`)
+
+`GET /api/v1/github-sync/bindings/{id}/status` exposes the closed `GithubSyncCursorStatusDto { last_pushed, in_flight_new_oid, generation }` under `cursor` in both HTTP JSON and OpenAPI (`#/components/schemas/GithubSyncCursorStatusDto`), read from the same persisted `github_sync_cursor` snapshot used by write CAS with zero live SSH probes and zero cursor mutations (`status_ai_cursor_http_shape`, `status_ai_cursor_openapi_shape`).
+
+### Fake Q7 operator auth & stale-tip contract (`OX-82`)
+
+`tests/integration_github_sync.rs::ai_operator_auth_and_stale_tip_contract` introduces `FakeQ7OperatorClient` (Q7 HTTP only, zero direct cursor access) and proves against live `start_http` + fake SSH that: (1) unauthenticated requests return `401`, (2) `cursor_reset`-only scope requesting `force` returns `403`, and (3) stale `expected_remote_tip` / `expected_local_oid` on `cursor-reset` or `force` return `409` without mutating the persisted cursor or sending receive-pack commands. Scope boundary (`OX-108` / `DEFER-OX-03`): local Q7 contract feasibility only; does not implement or claim completion of any real external AI consumer (`PT-16`).
+
+### Fake Q7 operator park -> align -> reset sequence (`OX-117`)
+
+`tests/integration_github_sync.rs::ai_operator_park_align_reset_contract` reuses `FakeQ7OperatorClient` against live `start_http` + real background `GithubSyncWorker` + fake SSH: the worker parks on a third remote OID (`remote_diverged`), the fake client reads `parked` over Q7 `/status`, stale-tip resets return `409` both before and after out-of-band remote alignment, a fresh aligned `cursor-reset` returns `200` with zero receive-pack commands, and subsequent `/status` reads `idle` with updated `cursor.last_pushed` and `generation`. Real external AI operator integration remains deferred under `DEFER-OX-03`.
+
+### Q4 periodic poll pure classification (`OX-126` / `OX-54` / `OX-91` / `OX-122` / `OX-115` / `OX-61` / `OX-100` / `OX-92` / `OX-127` / `OX-63` / `OX-94` / `OX-116` / `OX-121` / `OX-132` / `OX-55` / `OX-95` / `OX-59`)
+
+`ceres::github_sync::poller` defines the pure, I/O-free `PollClassifier::classify(&PollSnapshot, &AdvertisedOid) -> PollClassification` interface (`OX-126`, `classifier_type_is_pure`), existing-cursor three-tip classifier (`OX-54`, `classify_existing_three_tips`), empty-cursor classifiers with and without persisted intent (`OX-91` `classify_empty_without_intent`, `OX-122` `classify_empty_with_persisted_intent`), pinned host-key read-only SSH advertiser with bounded cancel (`OX-115`, `poll_advertise_auth_timeout_cancel`), single-round read-only verdict `poll_once_classify` (`OX-61`, `poll_once_advertise_and_classify`, verifying zero cursor writes and zero receive-pack commands), atomic poll self-complete cursor CAS `apply_poll_self_complete` / `poll_self_complete_cas` (`OX-100`, `poll_self_complete_cas_and_no_resend`, `poll_self_complete_worker_race`), sealed cursor-only third-OID park with intent `DivergedWithIntent` / `PollParkCursorWriter` / `apply_poll_park_diverged_with_intent` (`OX-92`, `poll_third_oid_parks_preserving_intent`, `diverged_with_intent_cursor_only_signature`), poll-only third-OID park without intent `DivergedWithoutIntent` / `PollParkWithoutIntentCursorWriter` / `apply_poll_park_diverged_without_intent` (`OX-127`, `poll_third_oid_without_intent_parks`, preserving `last_pushed` with zero intent/outbox creation), eventless `parked -> idle` recovery `apply_poll_recover_parked_to_idle` / `poll_recover_parked_without_intent_cas` (`OX-63`, `poll_parked_returns_to_last_pushed`, rejecting active `in_flight`, stale generation, and repeat polls), pure parked-intent retry eligibility `RetryCandidate` / `classify_parked_intent_retry` (`OX-94`, `parked_intent_retry_eligibility`, containing no `idle` variant), identity/generation-fenced `parked -> in_flight` retry CAS `apply_poll_parked_intent_retry` / `poll_promote_parked_intent_cas` (`OX-116`, `poll_parked_intent_retry_cas`, preserving exact original command identity without creating new intents), exhaustive single-round verdict dispatcher `dispatch_poll_verdict` / `run_poll_round` (`OX-121`, `poll_round_dispatch_self_and_diverged`), parked `RemoteUnchanged` recovery dispatch (`OX-132`, `poll_round_unchanged_recovery_dispatch`, `poll_round_error_no_git_write`, keeping advertise/CAS errors terminal with zero Git writes), bounded `github_sync.poll_interval_seconds` config (`OX-55`, `config::tests::github_sync_poll_interval_validation`, default `60`, range `10..=3600`, restart-required, backward-compatible when omitted), bounded eligible-binding tick selector `PollTickSelector` (`OX-95`, `eligible_cadence_and_bound`), and singleton HTTP service lifecycle wiring `GithubSyncPollerService` / `spawn_github_sync_poller_task` (`OX-59`, `poll_service_cadence_shutdown_and_disabled`, `poll_shutdown_blocked_advertisement_joins`, proving cadence, disabled no-op, singleton start, and bounded join on blocked SSH advertisement).
+
+### Isolated live GitHub acceptance runner (`OX-21`..`OX-234` / `OX-237` / `OX-372`..`OX-379` / `OX-238` / `OX-05`)
+
+**Test-tier boundary (`OX-05`):** Default cargo gates (`cargo test --all`, focused `cargo test -p mega2 --test integration_github_sync`, and loopback SSH/REST mocks) **do NOT count as live GitHub acceptance**; real GitHub acceptance remains strictly gated on explicit `MEGA_TEST_GITHUB_LIVE=1` + `OX-375` durable accepted receipt in `OX-24` (first push) and `OX-06` (same-run two-push + terminal cleanup), both of which are still pending live execution:
+
+- **Focused & loopback suites (default / offline, zero GitHub traffic):** `source .env.test && cargo test -p mega2 --test integration_github_sync -- --test-threads=1` (covers Q1–Q8 product paths, loopback SSH `LoopServer`, fake Q7 operator contract, Q4 poller, and all 73 Track 8 `live_*` offline/loopback harness guards).
+- **Isolated live runner (`scripts/github-sync-live.sh`, explicit `MEGA_TEST_GITHUB_LIVE=1` only):**
+  - Mode-0600 live proof permission guard (`OX-237`, `live_proof_file_uses_private_mode`);
+  - Durable operator preflight wait marker (`OX-372`, `--persist-operator-preflight-wait-marker`), 300s bounded monotonic wait & restart recovery (`OX-385`, `--evaluate-operator-preflight-wait-deadline`), schema v1 & fingerprint equality validator (`OX-373`, `--validate-operator-preflight-schema-v1`), UTC `created_at` bounds (`OX-386`, `--validate-operator-preflight-created-at`), semantic manifest/authority/scope matcher (`OX-374`, `--match-operator-preflight-authority`), and durable immutable accepted receipt gate (`OX-375`, `--accept-operator-preflight-receipt`, `--verify-operator-preflight-accepted-receipt`);
+  - Sanitized UUID-scoped evidence bundle writer & verifier (`OX-376`, `--write-evidence-archive`, `--verify-archive <dir>`);
+  - Atomic mode-0600 operator-done marker (`OX-377`, `--write-operator-done-marker`, `--validate-operator-done-marker`) and wake-only proof recheck (`OX-378`, `--held-open-marker-wake-recheck`);
+  - Sole live REST/SSH dispatch (`OX-238`, `--worker-first-push` / `--worker-two-push` gated on `MEGA_TEST_GITHUB_LIVE=1` + `OX-375` receipt, PAT REST-only, deploy key SSH-only, zero runner DELETE paths);
+  - Sole safe terminal exit gate (`OX-379`, `--terminal-archive-exit-gate`, requiring same-UUID `OX-210` PASS proof + verified `OX-376` archive before `exit 0` and blocking old-UUID crash replay as PASS).
+
+`scripts/github-sync-live.sh` isolates live GitHub acceptance away from standard `cargo test` loopback gates: missing or non-`"1"` `MEGA_TEST_GITHUB_LIVE` exits non-zero at `guard_stage=opt_in` with zero REST/SSH requests, and live modes without a durable `OX-375` accepted receipt fail closed at `guard_stage=dispatch` before any network traffic (`OX-21`, `live_opt_in_isolation`); after explicit opt-in, missing or whitespace-only `MEGA_TEST_GITHUB_TOKEN` fails closed at `guard_stage=credentials` naming only the variable without echoing any secret (`OX-119`, `live_credentials_preflight_no_requests`), `MEGA_TEST_GITHUB_NAMESPACE` is strictly validated as a single ASCII owner slug `^[A-Za-z0-9](?:[A-Za-z0-9-]{0,37}[A-Za-z0-9])?$` without echoing raw values (`OX-149`, `live_namespace_syntax_preflight`), `MEGA_TEST_GITHUB_NAMESPACE_KIND` is strictly gated to `personal` or `org` before any network traffic (`OX-147`, `live_namespace_kind_guard`), pure route selection maps `personal` to `POST /user/repos` and `org` to `POST /orgs/{namespace}/repos` with zero REST/SSH requests (`OX-97`, `live_namespace_route_selection`), `build_run_repo_identity` generates a fresh per-run UUIDv4 repository name and immutable expected owner/name identity input without network I/O or DELETE capability (`OX-150`, `live_unique_repo_name_and_identity_input`), `probe_personal_identity` performs a read-only `GET /user` probe in `personal` mode using the same PAT (env-only, never argv/logs), rejecting non-200/missing-login/malformed-JSON before any repo `POST` (`OX-148`, `live_personal_identity_probe_before_create`), `verify_personal_owner_match` verifies ASCII case-insensitive equality between probed PAT login and configured personal namespace, promoting GitHub's canonical login into `EXPECTED_OWNER` or failing closed with zero POSTs (`OX-146`, `live_personal_namespace_matches_token_owner`), `create_private_empty_repo` sends `private=true, auto_init=false` using `OX-97`/`OX-150`, accepting only HTTP 201 for `OX-42` handoff and failing closed on non-201 without advancing to deploy-key/worker stages (`OX-19`, `live_repo_create_status`), pure offline `guard_repo_identity_core_from_stdin` accepts only `source=create_201` HTTP 201 payloads matching positive integer `id`, ASCII case-insensitive `owner.login`, `full_name`, and `OX-150` UUID `name` while rejecting non-201 and pre-create manifests (`OX-42`, `live_repo_identity_payload_guard`), `guard_repo_identity_proof_from_stdin` extends `RepoIdentityCore` strictly with the same-run create=201 non-empty `node_id` to seal `RepoIdentityProof` while rejecting GET payloads, substituted node IDs, and cross-run forgery (`OX-225`, `live_repo_create_node_id_proof`), `guard_repo_get_payload_from_stdin` verifies read-only GET HTTP 200 payloads strictly against a caller-supplied confirmed create=201 `RepoIdentityProof` (matching positive integer `repo_id`, canonical `owner`, `full_name`, and UUID `name`) while returning `null` with zero network I/O whenever the confirmed create=201 proof is missing or any field mismatches (`OX-141`, `live_repo_get_payload_requires_confirmed_201`), `guard_manual_cleanup_target_from_stdin` binds this run's create=201 proof (+ optional `OX-141` GET verification) to the expected run UUID to produce an immutable operator-only `ManualCleanupIdentityTarget` (`runner_delete_allowed=false`) while rejecting bare repo names, GET-self-reported IDs, and cross-run proof reuse (`OX-98`, `live_cleanup_target_rejects_reuse`), `register_deploy_key_adapter_from_stdin` generates a run-scoped Ed25519 identity under a `0700` run directory (`0600` private key), posts a writable (`read_only=false`) deploy key strictly against an `OX-98` target using fixture-only PAT headers, and matches the public key reloaded into the product SSH worker hold (`OX-22`, `live_deploy_key_matches_held_key`), `cleanup_local_private_key_for_run` (`--cleanup-local-private-key --run-uuid <uuid>`) provides the idempotent run-scoped local private-key deletion primitive that isolates other runs, preserves the run manifest on failure, and sends zero remote REST requests (`OX-23`, `live_fixture_local_private_key_cleanup`), `cleanup_local_vault_secret_for_run` (`--cleanup-local-vault-secret --run-uuid <uuid>`) provides the independent idempotent run-scoped isolated vault-secret deletion primitive preserving other runs and this run's manifest with zero remote REST requests (`OX-204`, `live_fixture_local_vault_secret_cleanup`), `guard_held_open_failure_handoff_from_stdin` (`--held-open-failure-handoff`) provides the held-open live case failure/panic compensation wrapper that preserves original FAIL across REST/SSH/GS-15/panic errors, enforces release of both DB and file locks prior to compensation wait, verifies restricted `0600`/`0700` manifest permissions, and delivers only sanitized `run_uuid` and `manifest_path` to the named operator (`OX-39`, `live_held_open_failure_guard`), `build_precreate_manifest_identity_draft_from_stdin` (`--build-precreate-manifest-draft`) constructs the pre-POST fixture identity manifest draft strictly from preflight-verified `OX-97`/`OX-146`/`OX-150` inputs with non-reusable `run_uuid`, `namespace_kind`, `canonical_owner`, unique UUID `repo_name`, and UTC RFC 3339 `created_at` (`OX-129`, `live_manifest_precreate_identity`), `build_precreate_manifest_safe_dto_from_stdin` (`--build-precreate-manifest-safe-dto`) extends `OX-129` into a closed manifest DTO carrying only the pending deploy key SHA-256 public fingerprint and two `unconfirmed` ID slots while strictly excluding test PATs, Ed25519 private keys, and raw REST bodies (`OX-207`, `live_manifest_precreate_safe_fields`), `persist_precreate_manifest_gate_from_stdin` (`--persist-precreate-manifest-gate`) exclusively creates the `0700` run directory (rejecting collisions), fsyncs the parent directory, writes a `<=0600` temp file, fsyncs temp file data, atomically renames `manifest.json`, and fsyncs the run directory before permitting `OX-19` repo create POST (`OX-143`, `live_manifest_persisted_before_create`), `commit_create_201_repo_manifest_from_stdin` (`--commit-create-201-manifest`) atomically persists `repo_id`, `repo_node_id`, and `repo_id_state=confirmed_201` from an `OX-225` create=201 proof into the matching `OX-143` manifest with file/dir fsync while rejecting non-201 proofs, identity mismatches, and conflicting replays (`OX-144`, `live_create_201_manifest_commit`), `admit_confirmed_repo_cleanup_target_from_stdin` (`--admit-confirmed-repo-target`) enforces crash/restart admission so write/fsync/rename faults stay strictly `unconfirmed`, half-confirmed or GET-promoted records are rejected, and only a complete persisted `OX-144` `confirmed_201` manifest admits `CleanupTarget` (`OX-226`, `live_confirmed_repo_crash_admission`), `init_key_not_attempted_manifest_from_stdin` (`--init-key-not-attempted-manifest`) atomically initializes durable `not_attempted` deploy-key state on a confirmed `OX-144`/`OX-226` repo manifest while forbidding rollback from non-initial states and sending zero key POSTs (`OX-168`, `live_key_not_attempted_manifest`), `acquire_key_post_write_ahead_permit_from_stdin` (`--acquire-key-post-write-ahead-permit`) runs a cross-process `flock` one-time CAS over `OX-168` `not_attempted`, durably persisting `unknown_after_request` before permitting a single key POST while blocking losers, restarts on `unknown`/`confirmed`, and persistence failures with zero key POSTs (`OX-160`, `live_key_post_write_ahead_gate`, `live_key_post_write_ahead_crash`), `validate_key_201_candidate_from_stdin` (`--validate-key-201-candidate`) validates HTTP 201 positive integer key IDs strictly from `OX-160`-permitted key POST responses bound to the same `run_uuid`/`repo_id` to seal `Key201Candidate` while rejecting GET sources, non-201 statuses, non-positive/bool IDs, and cross-run/cross-repo responses (`OX-169`, `live_key_201_candidate_validation`), `commit_key_201_confirmation_from_stdin` (`--commit-key-201-confirmation`) atomically commits `confirmed_201` + `key_id` from a matching `OX-169` candidate with file/dir fsync (`runner_delete_allowed=false`), leaving `unknown_after_request` intact on durability faults and rejecting conflicting key ID replays (`OX-163`, `live_key_201_durable_confirmation`, `live_key_201_confirmation_crash`), `classify_key_non201_response_from_stdin` (`--classify-key-non201-response`) conservatively keeps `unknown_after_request` across all non-201 HTTP responses (`401`/`403`/`422`/other) with zero automatic key DELETE permits and zero key-absence conclusions (`OX-166`, `live_key_non201_stays_unknown`), `seal_key_ambiguous_result_from_stdin` (`--seal-key-ambiguous-result`) preserves `unknown_after_request` across POST timeout, response loss, 201 confirmation persistence failure, and GET self-reported key IDs without GET promotion, POST retry, automatic DELETE, or absence claims (`OX-170`, `live_key_ambiguous_create_result`), `diagnose_unconfirmed_repo_readonly_from_stdin` (`--diagnose-unconfirmed-repo-readonly`) issues only a single read-only `GET /repos/{owner}/{name}` for an unconfirmed repo create and unconditionally returns `ManualCleanupRequired` for 200, 404, or any error with zero POST/DELETE requests (`OX-145`, `live_lost_create_response_read_only_diagnostic`), `revalidate_confirmed_repo_readonly_from_stdin` (`--revalidate-confirmed-repo-readonly`) requires a persisted `OX-144` `confirmed_201` repo ID, issues only a read-only `GET /repos/{owner}/{name}`, and revalidates HTTP 200 strictly via `OX-141` while staying blocked on 404, errors, or identity drift with zero DELETE calls (`OX-130`, `live_confirmed_create_get_revalidates_identity`), `provision_fixture_mock_from_stdin` (`--provision-fixture-mock`) persists write-ahead `unknown_after_request` before repo/key POSTs, stops all downstream writes/worker start/live PASS/automatic DELETE on 401/403/422 or ambiguous failures, refuses duplicate POST retries on durable `unknown_after_request`, and keeps real-network dispatch blocked until `OX-238` (`OX-99`, `live_fixture_permission_denial_partial_cleanup`), and `cleanup_local_test_db_for_run` (`--cleanup-local-test-db --run-uuid <uuid>`) provides the idempotent run-scoped isolated test DB row cleanup helper preserving other runs and returning `status=blocked` on DB faults (`OX-134`, `live_cleanup_only_run_db_scope`), while literal `--cleanup-only --run-uuid <uuid>` (`run_cleanup_only_for_run`) admits ONLY a matching `OX-143` same-run manifest, delivers one UUID-scoped `LocalCleanupPlan` to the local coordinator invoking `OX-23`/`OX-204`/`OX-134` in order, propagates coordinator or helper failures while preserving `manifest.json` and the run directory, and sends zero external REST requests (`OX-128`, `live_cleanup_only_run_local_scope`), and `verify_local_absence_from_stdin` (`--verify-local-absence`) independently re-checks the same-UUID private key, vault secret, and test DB row in read-only mode with zero network handles before sealing `LocalCleanupProof` (`OX-212`, `live_same_case_local_absence_verify`), and `guard_first_advertisement_from_stdin` (`--guard-first-advertisement`) pairs with `ceres::github_sync::send_pack::advertise` to normalize legal empty-repo no-refs sentinels to `ZERO_OID` while rejecting non-zero `refs/heads/main` or malformed pkt-lines before any B3 change set or SSH write (`OX-131`, `live_first_advertisement_guard`), and `guard_first_pre_send_from_stdin` (`--guard-first-pre-send`) consumes `OX-131` together with a real B3 candidate `OID-1`, visible pending `github_sync_outbox` row, and `have=[]` to emit `FirstPushPreSendPermit` for `OX-156` while blocking non-zero remote main, missing/non-pending outbox, or non-empty `have` with zero `ReceivePack::write_pack` calls (`OX-124`, `live_first_pre_send_guard`), and `guard_first_send_dispatch_from_stdin` (`--guard-first-send-dispatch`) enforces that first-push delivery requires a valid `OX-124` permit, routes exclusively through `ReceivePack::write_pack` with ref-update pkt-line + flush strictly preceding `PACK` bytes, and forbids direct ref-update or pack bypass writes (`OX-156`, `live_first_send_dispatch_guard`), and `build_first_push_receipt_from_stdin` (`--build-first-push-receipt`) seals `VerifiedFirstPushReceipt` strictly from an `OX-156` same-run dispatch, `unpack=ok`, exact single `ok refs/heads/main`, and receive-pack `exit=0` uniformly across mock and real SSH transports (`OX-213`, `live_first_push_typed_receipt`), and `guard_incremental_pre_send_from_stdin` (`--guard-incremental-pre-send`) consumes ONLY a same-run `OX-213` receipt together with a real second B3 `OID-2 != OID-1`, visible pending outbox row, and exact `have=[OID-1]` to seal `IncrementalPushPreSendPermit` with zero second `write_pack` calls on gate failure (`OX-125`, `live_incremental_pre_send_guard`), and `build_second_push_receipt_from_stdin` (`--build-second-push-receipt`) seals `VerifiedSecondPushReceipt` strictly when manifest `run_uuid`/repo identity, same-run `OX-125` permit, SSH `exit=0`, GS-15 `unpack=ok`, exact single `ok refs/heads/main`, and reported `OID-2` all match (`OX-382`, `live_second_push_verified_receipt_accepts_positive_report`, `live_second_push_verified_receipt_rejects_ng_or_transport_failure`), and `guard_incremental_send_dispatch_from_stdin` (`--guard-incremental-send-dispatch`) enforces that incremental second-push delivery requires a valid `OX-125` permit, routes exclusively through `ReceivePack::write_pack` with `<OID-1> <OID-2> refs/heads/main` pkt-line + flush strictly preceding `PACK`, and rejects any direct ref-update or pack bypass (`OX-159`, `live_incremental_send_dispatch_guard`), and `guard_operator_repo_target_from_stdin` (`--guard-operator-repo-target`) admits ONLY same-run confirmed 201 `repo_id`/`node_id` + active `OX-211` exclusive window + immediate pre-delete GET 200 to seal `RepoDeleteTargetProof` with zero runner DELETE (`OX-215`, `live_operator_repo_target_guard`), and `guard_operator_repo_delete_transcript_from_stdin` (`--guard-operator-repo-delete-transcript`) consumes ONLY a same-run `OX-215` proof with exact `/repos/{owner}/{repo}` targeting, `OX-203` operator identity, HTTP 204, zero redirects, and 1 attempt to seal `RepoDeleteTranscript` (`proves_repo_absent=false`, zero runner DELETE) (`OX-219`, `live_operator_repo_delete_transcript_guard`), and `guard_key_delete_transcript_from_stdin` (`--guard-key-delete-transcript`) validates same-run manifest UUID, persisted 201 numeric `key_id`, `OX-203` operator login, HTTP 204, zero redirects, and 1 attempt to seal `KeyDeleteTranscript` (`key_cleanup_evidence_generated=false`, zero runner DELETE) (`OX-227`, `live_key_delete_transcript_guard`), and `verify_key_absence_from_stdin` (`--verify-key-absence`) consumes same-UUID confirmed manifest + `OX-227` transcript + `OX-130` repo revalidation and issues a single read-only `GET /repos/{owner}/{repo}/keys/{key_id}` (zero DELETE) sealing `KeyCleanupEvidence` strictly on 404 while blocking on 401/403/200 (`OX-40`, `live_same_case_key_absence_verify`), and `admit_repo_post_delete_read_permit_from_stdin` (`--admit-repo-post-delete-read-permit`) combines same-UUID `OX-40` `KeyCleanupEvidence`, `OX-219` `RepoDeleteTranscript`, still-active `OX-211` exclusive window, continuous `OX-203` operator identity, and owner/admin authority into `RepoReadPermit` (`proves_repo_absent=false`, zero runner DELETE) (`OX-228`, `live_repo_post_delete_read_permit`), and `verify_repo_absence_from_stdin` (`--verify-repo-absence`) consumes `OX-228` `RepoReadPermit` to re-check continuous operator auth/scopes, observe no-redirect `GET /repos/{owner}/{repo} == 404`, and execute read-only GraphQL `node(id:)` trace on persisted `repo_node_id`, sealing `RepoCleanupEvidence` only when all hold with zero runner DELETE (`OX-41`, `live_same_case_repo_absence_verify`), and `evaluate_same_case_terminal_gate_from_stdin` (`--evaluate-same-case-terminal-gate`) requires all three same-UUID restricted proofs (`OX-40`, `OX-41`, `OX-212`), treats operator done markers strictly as wake-only, preserves `OX-39` original FAIL outcomes, and emits `TerminalPassProofCandidate` (with process exit 0 still gated by `OX-376`/`OX-379`) only when all three proofs and positive push outcome hold (`OX-210`, `live_same_case_terminal_gate`), and `held_open_deadline_gate_from_stdin` (`--held-open-deadline-gate`) persists a create-only `0600` fsynced 1800s deadline on first entry into `AwaitingHumanCleanup`, tracks elapsed time via monotonic clock, reloads the persisted deadline on restart without resetting, and fails `FAIL/blocked` on expiration while preserving `manifest.json` and never inferring remote absence (`OX-240`, `live_held_open_deadline_survives_restart_and_times_out`), and `run_two_push_saga_mock_from_stdin` (`--two-push-saga-mock`) + `verify_live_evidence_file` (`--verify-evidence <path>`) implement the single-invocation same-run two-push saga (`FirstPushProof` -> same-UUID `OX-125` permit -> `OX-382` `SecondPushProof` -> `AwaitingHumanCleanup`), atomic `0600` `$OX_LIVE_RUN_DIR/live-proof.json` persistence, and explicit-path proof verification (`OX-234`, `live_two_push_single_invocation_saga_and_proof`).
+
+
+### 歧义 Live Run 人工补偿手册与五资源证据模板（`OX-155`）
+
+当隔离 live GitHub 验收出现远端或进程状态歧义时，原 run **永久保持 `FAIL/blocked`**，绝不自动重发 `POST`/`DELETE`，也不得由 `GET` 自报数字 ID、可编辑日志或私仓裸 `GET 404` 补造成功。具名操作员须依据 `0700` run 目录下 `0600` 持久 manifest（`OX-143`/`OX-144`/`OX-160`/`OX-163`）在 runner 外核查并收口全部五项资源，随后以**全新 `run UUID` 与新私有仓库**重跑验收。
+
+#### 1. 四类 Blocked 入口与处置边界
+
+| 编号 | 歧义入口 | 触发条件 | 0600 Manifest 保留字段（未确认项显式 `unknown`） | Runner 禁止动作 | 具名操作员人工补偿动作 |
+| --- | --- | --- | --- | --- | --- |
+| `SC-1` | `repo POST unknown` | repo 创建 POST 超时、响应丢失或 `OX-144` 201 确认持久失败 | `run UUID`、`canonical_owner`、`repo_name`、`namespace_kind`、`created_at`、`repo_id_state=unconfirmed`（`repo_id=unknown`）、`key_id_state=unconfirmed`、`original_failure_reason` | 零自动重发 repo POST、零自动 DELETE、不凭 `OX-145` 只读 GET 200/404 生成创建证明 | 操作员在 runner 外核实远端同名仓库是否已创建，若存在则核对创建者与名称后手工删除，并记录五资源证据；原 run 保持 `FAIL/blocked`，以新 `run UUID` 重跑 |
+| `SC-2` | `key POST unknown` | `OX-160` write-ahead 已落盘 `unknown_after_request`，但 key POST 返回非 201（`OX-166`）、超时/丢包或 `OX-163` 确认持久失败（`OX-170`） | `run UUID`、`canonical_owner`、`repo_name`、`namespace_kind`、已确认 `repo_id` / `repo_node_id`、`key_id_state=unknown_after_request`（`key_id=unknown`）、`deploy_key_public_fingerprint`、`original_failure_reason` | 零重启重发 key POST、零自动 key DELETE、拒绝以 GET 自报 key ID 升级 `confirmed_201`、不宣称 key 缺席 | 操作员按 `deploy_key_public_fingerprint` 在 runner 外列查该确认 `repo_id` 下的 deploy keys，手工删除匹配 key（如有）再按 key→repo 顺序删除测试私仓，填报五资源证据；原 run 保持 `FAIL/blocked`，以新 `run UUID` 重跑 |
+| `SC-3` | `DELETE unknown` | 操作员在 runner 外执行 key/repo DELETE 时超时、5xx 或回执不明 | `run UUID`、`canonical_owner`、`repo_name`、`namespace_kind`、已确认 `repo_id` / `repo_node_id`、已确认或 `unknown` 的 `key_id`、`original_failure_reason` | 零由私仓裸 `GET 404` 或可编辑文本日志单方宣称缺席并放行 | 操作员凭独立权威会话/命名空间查询核实 key 与 repo 是否真实消除；未决资源标为 `pending_operator` 并继续保持 `blocked`，待确认消除且本地三项归零后以新 `run UUID` 重跑 |
+| `SC-4` | `SIGKILL` / 断电硬崩溃 | 进程遭遇不可捕获 `SIGKILL`、OOM 或主机断电 | 重启后以磁盘 0600 `manifest.json` 权威版本为准：保留 `run UUID`、`canonical_owner`、`repo_name`、`namespace_kind`、已持久的确认数字 ID（未持久项仍为 `unknown`）及 `crash_recovery=blocked` | 零自动恢复推送、零自动重发 POST/DELETE、零自动清除源 manifest | 操作员先定位磁盘 manifest 版本，核清远端 deploy key 与 repo，再按同 `run UUID` 执行本地清理（临时私钥、隔离 `vault` secret、run-scoped `测试 DB`）并填写五资源证据；原 run 永久 `FAIL/blocked`，清完后仅以新 `run UUID` 重跑 |
+
+#### 2. 具名 Mock Manifest 演练夹具（`OX-155-M1`..`OX-155-M4`）
+
+1. **`OX-155-M1`（`repo POST unknown`）：** `{ "run_uuid": "15500001-1111-4222-8333-444444444444", "namespace_kind": "personal", "canonical_owner": "Alice-Dev", "repo_name": "mega2-gs-live-15500001-1111-4222-8333-444444444444", "repo_id_state": "unconfirmed", "repo_id": "unknown", "key_id_state": "unconfirmed", "key_id": "unknown", "original_failure_reason": "repo_post_response_lost" }` → 演练核验：`blocked`、零自动重发 POST/DELETE、五资源槽齐备、提示使用新 `run UUID` 重跑。
+2. **`OX-155-M2`（`key POST unknown`）：** `{ "run_uuid": "15500002-1111-4222-8333-444444444444", "namespace_kind": "personal", "canonical_owner": "Alice-Dev", "repo_name": "mega2-gs-live-15500002-1111-4222-8333-444444444444", "repo_id_state": "confirmed_201", "repo_id": 155002, "key_id_state": "unknown_after_request", "key_id": "unknown", "deploy_key_public_fingerprint": "SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU", "original_failure_reason": "key_post_timeout" }` → 演练核验：`blocked`、零自动重发 POST/DELETE、拒绝 GET 自报 key ID 升级、五资源槽齐备、提示使用新 `run UUID` 重跑。
+3. **`OX-155-M3`（`DELETE unknown`）：** `{ "run_uuid": "15500003-1111-4222-8333-444444444444", "namespace_kind": "org", "canonical_owner": "Acme-Org", "repo_name": "mega2-gs-live-15500003-1111-4222-8333-444444444444", "repo_id_state": "confirmed_201", "repo_id": 155003, "key_id_state": "confirmed_201", "key_id": 888155, "original_failure_reason": "operator_delete_timeout" }` → 演练核验：`blocked`、拒绝私仓裸 `GET 404` 或可编辑日志单方解除 blocked、零自动重发 POST/DELETE、五资源槽齐备、提示使用新 `run UUID` 重跑。
+4. **`OX-155-M4`（`SIGKILL` / 断电）：** `{ "run_uuid": "15500004-1111-4222-8333-444444444444", "namespace_kind": "personal", "canonical_owner": "Alice-Dev", "repo_name": "mega2-gs-live-15500004-1111-4222-8333-444444444444", "repo_id_state": "confirmed_201", "repo_id": 155004, "key_id_state": "unknown_after_request", "key_id": "unknown", "original_failure_reason": "sigkill_hard_crash" }` → 演练核验：`blocked`、零自动重发 POST/DELETE、五资源槽齐备、原 run 永久 `FAIL/blocked` 并提示以新 `run UUID` 重跑。
+
+#### 3. 具名操作员五资源证据模板（runner 外填写）
+
+| 序号 | 资源项 | 权威定位标识（来自 0600 manifest） | 清理/核验状态（`cleaned` / `pending_operator` / `not_created_verified`） | 具名操作员、UTC 时间戳与独立证据引用（禁止凭裸私仓 404 或可编辑日志结案） |
+| --- | --- | --- | --- | --- |
+| 1 | 远端私有仓库（repo） | `run UUID` + `canonical_owner/repo_name` + `repo_id`（或 `unknown`） | `<status>` | `<operator> / <UTC RFC 3339> / <authoritative delete/list proof>` |
+| 2 | 远端 deploy key | `run UUID` + `repo_id` + `key_id`（或 `unknown`）+ `deploy_key_public_fingerprint` | `<status>` | `<operator> / <UTC RFC 3339> / <authoritative delete/list proof>` |
+| 3 | 本地临时私钥 | `<run_root>/<run_uuid>/id_ed25519` | `<status>` | `<operator> / <UTC RFC 3339> / OX-23 cleanup + absence check>` |
+| 4 | 隔离 `vault` secret | `<vault_root>/<run_uuid>/ssh_key.secret` | `<status>` | `<operator> / <UTC RFC 3339> / OX-204 cleanup + absence check>` |
+| 5 | run-scoped `测试 DB` | `<run_uuid>` 对应测试数据库/表行 | `<status>` | `<operator> / <UTC RFC 3339> / OX-134 cleanup + absence check>` |
+
+> **终态铁律：** 原歧义 run 永不从 `FAIL/blocked` 改写为 `PASS`；全部五项资源由具名操作员清零并留档后，必须启动带**全新 `run UUID` 与新私有仓库**的新 live run 重新验收。
+
+
+### 具名操作员手工删除前独立身份与权限 Preflight 手册（`OX-203`）
+
+在任何真实 GitHub `POST /user/repos` 或 `POST /orgs/{org}/repos` 发出之前，具名人类操作员必须在**与 runner 完全隔离的独立 shell** 完成自身凭据、账号与目标 namespace 权限 preflight，并产出两份 `mode 0600` 的脱敏 JSON 工件（`operator-preflight.expected.json` 与 `operator-preflight.json`），供 `OX-372`/`OX-385`/`OX-373`/`OX-386`/`OX-374`/`OX-375` 校验放行。本手册不赋予 runner 任何 REST DELETE 能力。
+
+#### 1. 凭据隔离铁律
+- 具名操作员**仅**从本地受限文件 `OX_OPERATOR_TOKEN_FILE`（权限 `0600`）读取自己的 classic PAT；计算 `token_fingerprint_sha256` 时仅移除单个可选末尾 `\r\n` 或 `\n`（不做其他空白 trim），再对精确 bearer token 字节取 64 位小写 SHA-256。
+- **严禁继承** runner 环境变量 `MEGA_TEST_GITHUB_TOKEN`。
+- **严禁继承** `GH_TOKEN`、`GITHUB_TOKEN` 或本地 `gh auth` 缓存（执行前须 `unset MEGA_TEST_GITHUB_TOKEN GH_TOKEN GITHUB_TOKEN`）。
+- Token 原文、完整 `Authorization` header 与任何 secret 绝不得出现在命令行 `argv`、终端日志、`operator-preflight.expected.json`、`operator-preflight.json`、`operator-authority-evidence.json` 或可提交计划证据中。
+
+#### 2. Step A（API 请求前）：生成 Trusted Input `$OX_LIVE_RUN_DIR/operator-preflight.expected.json`（`mode 0600`）
+发出任何 `GET /user` 或 scope 查询请求前，操作员在独立 shell 依据 `OX-143` 持久化 manifest 的 `run_uuid`、预先声明的 `MEGA_TEST_GITHUB_EXPECTED_OPERATOR_LOGIN`、`MEGA_TEST_GITHUB_NAMESPACE_KIND`（`personal|org`）、`MEGA_TEST_GITHUB_NAMESPACE`、带外核实的 `namespace_authority` 与 `OX_OPERATOR_TOKEN_FILE` 字节指纹，原子写入 `mode 0600` 的 `$OX_LIVE_RUN_DIR/operator-preflight.expected.json`。**严禁**由 `/user` 或 `X-OAuth-Scopes` 响应或事后复制 `operator-preflight.json` 生成该文件。
+
+精确 9 字段（禁止未知字段、禁止 secret 原文）：
+```json
+{
+  "schema_version": 1,
+  "run_uuid": "<same-run OX-143 manifest UUID>",
+  "operator_login": "<canonical MEGA_TEST_GITHUB_EXPECTED_OPERATOR_LOGIN>",
+  "namespace_kind": "personal | org",
+  "namespace_owner": "<canonical owner slug>",
+  "namespace_authority": "personal-owner | org-admin-create-delete-verified",
+  "scopes": ["delete_repo", "repo"],
+  "token_fingerprint_sha256": "<64-hex lowercase SHA-256 of bearer token bytes>",
+  "created_at": "<UTC RFC 3339 generated BEFORE /user API request>"
+}
+```
+
+#### 3. Step B（Org Namespace 专属，真实 repo POST 前）：生成 `$OX_LIVE_RUN_DIR/operator-authority-evidence.json`（`mode 0600`）
+- **`personal` namespace：** 由 `GET /user` 返回的 `login` 与 expected owner 相等证明 `namespace_authority=personal-owner`（不要求 org-only 权限证据文件）。
+- **`org` namespace：** 仅 `X-OAuth-Scopes` 名称不足以证明组织内创建/删除私仓权限；具名操作员须在真实 repo POST 前额外写入 `mode 0600` 的 `$OX_LIVE_RUN_DIR/operator-authority-evidence.json`：
+  ```json
+  {
+    "run_uuid": "<same-run UUID>",
+    "operator_login": "<canonical operator login>",
+    "namespace_kind": "org",
+    "namespace_owner": "<canonical org slug>",
+    "authority": "org-admin-create-delete-verified",
+    "verified_at": "<UTC RFC 3339 <= expected.created_at>",
+    "source_refs": [
+      { "file": "org-membership-admin.redacted.json", "sha256": "<64-hex>" },
+      { "file": "org-private-repo-create-policy.redacted.json", "sha256": "<64-hex>" },
+      { "file": "org-repo-delete-policy.redacted.json", "sha256": "<64-hex>" }
+    ]
+  }
+  ```
+  `source_refs` 仅包含脱敏证据文件名与 SHA-256，不含凭证；runner 仅按 `OX-375`/`OX-376` 核验文件、schema、权限、同 run 身份绑定与文件哈希，底层权限充分性由 `OX-118` 人工独立复核。
+
+#### 4. Step C（独立身份查询）：调用 `GET /user` 并原子写入 `$OX_LIVE_RUN_DIR/operator-preflight.json`（`mode 0600`）
+使用 `OX_OPERATOR_TOKEN_FILE` 同一 classic PAT 发起只读 `GET /user`（禁跟随 3xx redirect，凭据经 stdin/文件传入 Python 标准库 `urllib.request`，绝不进 argv），校验响应账号身份与 `X-OAuth-Scopes` 明示 `repo` 与 `delete_repo`（排序去重后精确为 `["delete_repo", "repo"]`，缺任一项或含额外未授权 scope 均拒绝），再通过同目录临时文件 + `fsync` + 原子 `rename` 写入 `mode 0600` 的 `$OX_LIVE_RUN_DIR/operator-preflight.json`（精确 10 字段，禁止未知字段与 token/header/secret 原文）：
+```json
+{
+  "schema_version": 1,
+  "run_uuid": "<same-run UUID>",
+  "repo_owner": "<manifest canonical owner>",
+  "repo_name": "mega2-gs-live-<run_uuid>",
+  "namespace_kind": "personal | org",
+  "operator_login": "<login from GET /user>",
+  "namespace_authority": "personal-owner | org-admin-create-delete-verified",
+  "scopes": ["delete_repo", "repo"],
+  "token_fingerprint_sha256": "<64-hex lowercase SHA-256>",
+  "created_at": "<UTC RFC 3339 >= expected.created_at>"
+}
+```
+任一账号、namespace 权限/作用域不明、鉴权失败、`expected` 与 `artifact` 错配或凭证来源混入 runner/`GH_TOKEN`/`GITHUB_TOKEN` 时，**禁止**任何 live POST 与 `OX-209`，旧 run 保持 `blocked`。
+
+#### 5. `OX-203` 七分支脱敏桌面演练矩阵
+| 分支 | 脱敏输入与模拟回包 | 预期结论 |
+| --- | --- | --- |
+| `OX-203-B1` | 独立 `OX_OPERATOR_TOKEN_FILE`，`/user` 返回 `Alice-Dev` 匹配 personal owner，`X-OAuth-Scopes: repo, delete_repo`，`expected` 与 `artifact` 两份 schema 精确匹配 | `PASS`（允许进入 `OX-373..375`） |
+| `OX-203-B2` | `/user` 返回 `Bob-Other` 与 personal owner `Alice-Dev` 不匹配 | `FAIL / blocked`（禁 live POST 与 `OX-209`） |
+| `OX-203-B3` | `X-OAuth-Scopes: delete_repo`（缺 `repo`） | `FAIL / blocked` |
+| `OX-203-B4` | `X-OAuth-Scopes: repo`（缺 `delete_repo`） | `FAIL / blocked` |
+| `OX-203-B5` | `X-OAuth-Scopes: repo, delete_repo, admin:org`（出现额外 scope） | `FAIL / blocked` |
+| `OX-203-B6` | `expected` 与 `artifact` 的 `operator_login` / `token_fingerprint_sha256` / `scopes` 不一致 | `FAIL / blocked` |
+| `OX-203-B7` | 凭证来源混入 runner `MEGA_TEST_GITHUB_TOKEN`、`GH_TOKEN`、`GITHUB_TOKEN` 或 `gh auth cache` | `FAIL / blocked` |
+
+
+### 操作员同 Run 远端目标身份核对清单与脱敏证据表（`OX-209`）
+
+在通过 `OX-203` 操作员独立凭据与权限 preflight 后、执行任何 `OX-202`/`OX-216` 远端人工删除之前，具名操作员必须仅凭已通过 `OX-203` 的自身 `OX_OPERATOR_TOKEN_FILE` 凭据完成同 run 远端目标核对；任一项不明即停在 `blocked`，禁止转入 key 或 repo DELETE 命令。
+
+#### 1. 同 Run 目标核对九项硬约束
+1. **不可复用 `run UUID`：** 从同一受限 `0600` `$OX_LIVE_RUN_DIR/manifest.json` 读取不可复用 `run UUID`。
+2. **已确认 201 repo 数字 ID：** `manifest.repo_id_state == "confirmed_201"` 且 `repo_id` 必须来自本次 create=201 持久化记录（禁止 GET 自报 ID）。
+3. **已确认 201 deploy-key 数字 ID：** `manifest.key_id_state == "confirmed_201"` 且 `key_id` 必须来自本次 create=201 持久化记录（`unknown_after_request` 转 `OX-155`）。
+4. **唯一仓名与命名空间：** `namespace_kind`（`personal|org`）、`canonical_owner` 与 `repo_name == "mega2-gs-live-<run_uuid>"` 严格匹配本次唯一仓名。
+5. **只读 `GET /repos/{owner}/{repo}` 禁 redirect：** 删除前对 `GET /repos/{owner}/{repo}` 发单次只读请求，必须返回 HTTP `200`，任何 `3xx redirect`（如 `301`/`307`/`308`）立即拒绝且禁跟随。
+6. **数字 `id` 严格一致：** `GET /repos/{owner}/{repo}` 返回的正整数 `id` 必须等于 manifest 已持久的 201 `repo_id`。
+7. **`node_id` 严格一致：** `GET /repos/{owner}/{repo}` 返回的 `node_id` 必须等于 manifest 已持久的 201 `repo_node_id`。
+8. **Namespace 权限归属核验：** `personal` 目标由具名操作员本人拥有（`GET /user` `login` == `canonical_owner`）；`org` 目标须具备 `state=active`、`role=admin` 及实际仓库管理权限的独立脱敏证据（关联 `OX-203` `operator-authority-evidence.json`）。
+9. **Fail-Closed 阻断：** 任一 ID、owner/name、权限或响应状态不明时立即停在 `blocked`，绝不向 `OX-202`/`OX-216` 交付 DELETE 命令。
+
+#### 2. `OX-209` 六份脱敏回包桌面演练证据表
+| 场景 | 脱敏输入与模拟 `GET /repos/{owner}/{repo}` 回包 | 判定结论（可删除 / `blocked`） |
+| --- | --- | --- |
+| `OX-209-T1` | 同 `run UUID` manifest（201 `repo_id=209001`、`node_id=R_kgDO_209`、201 `key_id=880209`）、`GET /repos` HTTP `200`（无 redirect）且 `id`/`node_id`/owner/name 全匹配、personal owner 本人拥有 | **可转入 `OX-202` 删除** |
+| `OX-209-T2` | `GET /repos` 返回 HTTP `200` 但 `id=999999` 与 manifest 201 `repo_id=209001` 不符 | **`blocked`（禁止 DELETE）** |
+| `OX-209-T3` | manifest `key_id_state=unknown_after_request` 或待删 `key_id` 与 201 manifest `key_id` 不匹配 | **`blocked`（禁止 DELETE，转 `OX-155`）** |
+| `OX-209-T4` | `GET /repos/{owner}/{repo}` 返回 HTTP `307` redirect（疑似改名或转移） | **`blocked`（禁跟随 redirect，禁止 DELETE）** |
+| `OX-209-T5` | `namespace_kind=personal`，但操作员 `GET /user` `login=Bob-Other` != `canonical_owner=Alice-Dev` | **`blocked`（个人 owner 不符，禁止 DELETE）** |
+| `OX-209-T6` | `namespace_kind=org`，但缺失 `active`/`admin` 成员资格或实际仓库管理权限独立证据 | **`blocked`（org 权限不明，禁止 DELETE）** |
+
+
+### 具名人工 Deploy Key 补偿命令与回执证据模板（`OX-202`）
+
+本步骤仅在 `OX-209` 核准本 run 已确认 201 `repo_id`、`node_id` 与 201 `key_id` 后、且在**删除私有仓库之前**由具名人类操作员在独立 shell 中执行；本步骤不删除仓库，也绝不向 runner 交付任何可自动重放的 DELETE 凭据。
+
+#### 1. 可复制执行的一次性 Python 标准库命令（禁 redirect、单次尝试、零 argv 令牌）
+```bash
+unset MEGA_TEST_GITHUB_TOKEN GH_TOKEN GITHUB_TOKEN
+python3 - <<'PY'
+import datetime, http.client, json, os, pathlib, sys, urllib.parse
+
+token = pathlib.Path(os.environ["OX_OPERATOR_TOKEN_FILE"]).read_bytes()
+if token.endswith(b"\r\n"):
+    token = token[:-2]
+elif token.endswith(b"\n"):
+    token = token[:-1]
+token_str = token.decode("utf-8")
+
+manifest = json.loads(pathlib.Path(os.environ["OX_LIVE_RUN_DIR"], "manifest.json").read_text("utf-8"))
+assert manifest.get("repo_id_state") == "confirmed_201", "repo_id must be confirmed_201"
+assert manifest.get("key_id_state") == "confirmed_201", "key_id must be confirmed_201"
+owner = manifest["canonical_owner"]
+repo = manifest["repo_name"]
+key_id = int(manifest["key_id"])
+expected_repo_id = int(manifest["repo_id"])
+expected_node_id = manifest["repo_node_id"]
+
+api_base = urllib.parse.urlsplit(os.environ.get("OX_OPERATOR_API_BASE", "https://api.github.com"))
+def single_request(method, path):
+    conn_cls = http.client.HTTPSConnection if api_base.scheme == "https" else http.client.HTTPConnection
+    conn = conn_cls(api_base.hostname, api_base.port, timeout=30)
+    try:
+        conn.request(method, path, headers={
+            "Authorization": f"Bearer {token_str}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "mega2-ox202-operator-manual-key-cleanup",
+        })
+        resp = conn.getresponse()
+        body = resp.read()
+        return resp.status, resp.getheader("X-GitHub-Request-Id", ""), body
+    finally:
+        conn.close()
+
+# 1) Single-shot DELETE /repos/{owner}/{repo}/keys/{key_id} (no 3xx redirect following, never retry)
+del_status, del_req_id, _ = single_request("DELETE", f"/repos/{owner}/{repo}/keys/{key_id}")
+del_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+if 300 <= del_status < 400 or del_status != 204:
+    print(json.dumps({"status": "blocked", "stage": "key_delete", "http_status": del_status, "request_id": del_req_id, "at": del_at}))
+    sys.exit(4)
+
+# 2) While original repo still returns confirmed 200 identity, read same key_id and observe GET 404
+repo_status, repo_req_id, repo_body = single_request("GET", f"/repos/{owner}/{repo}")
+if repo_status != 200:
+    print(json.dumps({"status": "blocked", "stage": "repo_reverify", "http_status": repo_status, "request_id": repo_req_id}))
+    sys.exit(4)
+repo_json = json.loads(repo_body.decode("utf-8"))
+if repo_json.get("id") != expected_repo_id or repo_json.get("node_id") != expected_node_id:
+    print(json.dumps({"status": "blocked", "stage": "repo_identity_drift"}))
+    sys.exit(4)
+
+key_get_status, key_get_req_id, _ = single_request("GET", f"/repos/{owner}/{repo}/keys/{key_id}")
+if key_get_status != 404:
+    print(json.dumps({"status": "blocked", "stage": "key_absence_get", "http_status": key_get_status, "request_id": key_get_req_id}))
+    sys.exit(4)
+
+print(json.dumps({
+    "kind": "OperatorKeyDeleteRecord",
+    "run_uuid": manifest["run_uuid"],
+    "canonical_owner": owner,
+    "repo_name": repo,
+    "repo_id": expected_repo_id,
+    "key_id": key_id,
+    "delete_http_status": 204,
+    "delete_request_id": del_req_id,
+    "delete_attempts": 1,
+    "redirect_count": 0,
+    "deleted_at": del_at,
+    "post_delete_repo_get_status": 200,
+    "post_delete_key_get_status": 404,
+    "post_delete_key_get_request_id": key_get_req_id,
+}))
+PY
+```
+
+#### 2. `OX-202` 五场景脱敏桌面演练记录
+| 场景 | 脱敏输入与模拟回包 | 判定结果 |
+| --- | --- | --- |
+| `OX-202-K1` | 同 run 201 `key_id=880202`、`DELETE /repos/{owner}/{repo}/keys/880202` 仅发 1 次返回 `204` + Request-Id、repo `GET` 200 身份一致后 `GET /repos/{owner}/{repo}/keys/880202` 返回 `404` | **PASS（交 `OX-227` / `OX-40`，仓库未删）** |
+| `OX-202-K2` | `DELETE /repos/{owner}/{repo}/keys/{key_id}` 返回 `307` redirect | **`blocked`（禁跟随 redirect、零重试、转 `OX-155`）** |
+| `OX-202-K3` | `DELETE` 或 `GET` 返回 `401` / `403`（权限失效或凭据错误） | **`blocked`（不声称已删、零重试、转 `OX-155`）** |
+| `OX-202-K4` | `DELETE` 发生网络超时/结果不明 | **`blocked`（零自动重发、转 `OX-155`）** |
+| `OX-202-K5` | `DELETE` 返回 `204` 但随后 repo `GET` 身份漂移或 `GET /keys/{key_id}` 返回 `200`/`500`（非 `404`） | **`blocked`（不声称 key 缺席、转 `OX-155`）** |
+
+
+### 受控排他命名窗口前提与操作员确认记录（`OX-211`）
+
+由于 GitHub REST 仓库删除接口仅支持按 `owner/name` 路径定址、无法按数字 `repo_id` 执行原子删除，在执行 `OX-216` 仓库 DELETE 前，具名 owner/admin 必须先建立并登记本 `run UUID` 仓名的**受控排他变更窗口（exclusive window）**。
+
+> **重要边界声明：** 排他窗口是降低同名重绑/转移风险的**操作性前提（operational precondition）**，绝不能将按路径返回的 `204 + 404` 当作数学意义上的“原数字 ID 原子删除证明”；删除后仍须由 `OX-217`/`OX-41` 经同一具名身份与 GraphQL `node(id:)` 复核。
+
+#### 1. 排他变更窗口六项前提与确认记录模板
+```json
+{
+  "kind": "ExclusiveRepoNameWindowRecord",
+  "run_uuid": "<same-run UUID>",
+  "namespace_kind": "personal | org",
+  "namespace_owner": "<canonical owner slug>",
+  "repo_name": "mega2-gs-live-<run_uuid>",
+  "operator_login": "<named operator from OX-203>",
+  "authority_evidence_ref": "<personal: null | org: OX-203 operator-authority-evidence.json ref>",
+  "window_started_at": "<UTC RFC 3339>",
+  "window_expires_at": "<UTC RFC 3339>",
+  "other_admins_or_collaborators_absent": true,
+  "other_automation_or_sessions_stopped": true,
+  "runner_quiesced_and_locks_released": true,
+  "org_equivalent_exclusive_admin_verified": "<personal: null | org: true>"
+}
+```
+1. 具名 owner/admin 登记本 UUID 仓名的 `window_started_at`/`window_expires_at`、`namespace_kind` 与受控 `namespace_owner`；`personal` 记录 owner 身份，`org` 还须引用 `OX-203` 的脱敏 `operator-authority-evidence.json`。
+2. 删除前核对私仓没有其它可改名或转移仓库的管理员或 `collaborator`。
+3. 具名 owner 确认窗口内没有其它操作该仓名的 `automation` 或并发登录会话。
+4. `runner` 在窗口内已停止全部远端写入并释放 DB 锁与文件锁。
+5. `org` namespace 若缺乏等效排他管理证据，禁止进入 `OX-216` 删除命令。
+6. 任一排他前提无法由具名操作员确认时，旧 run 必须保持 `blocked` 并交 `OX-155` 处置。
+
+#### 2. `OX-211` 四场景脱敏桌面演练表
+| 场景 | 脱敏窗口条件 | 判定结果 |
+| --- | --- | --- |
+| `OX-211-W1` | `personal` 具名 owner 本人、无其它管理员/collaborator、无并发 automation/会话、`runner` 已静止并释放锁、窗口未过期 | **PASS（允许进入 `OX-216`）** |
+| `OX-211-W2` | 仓库存在其它具有 admin/maintain 权限的管理员或 collaborator | **`blocked`（禁止进入 `OX-216`，转 `OX-155`）** |
+| `OX-211-W3` | 窗口内存在未停止的仓库管理 automation 或并发会话 | **`blocked`（禁止进入 `OX-216`，转 `OX-155`）** |
+| `OX-211-W4` | `org` namespace 缺失等效排他管理证据或未引用 `OX-203` 脱敏 authority evidence | **`blocked`（禁止进入 `OX-216`，转 `OX-155`）** |
+
+
+### 具名人工私有仓库 Name-Path DELETE 命令与回执模板（`OX-216`）
+
+在 `OX-202` 完成 deploy key 补偿且 `OX-211` 有效排他窗口（`exclusive` window）仍在有效期内时，具名操作员在独立 shell 中即时核对 `OX-209` 的原 repo 数字 `id` 与 `node_id`，并对该 `/repos/{owner}/{repo}` 仅发送**一次**官方 REST `DELETE`。
+
+> **语义提醒：** GitHub 无按不可变数字 ID 原子删除仓库的 REST 接口；HTTP `204` 仅记录为本次 name-path DELETE 响应，绝不等同于“原数字 ID 原子删除证明”，后续必须由 `OX-217`/`OX-41` 完成同身份路径缺席与 GraphQL `node(id:)` 追查。
+
+#### 1. 可复制执行的一次性 Python 标准库命令（消费 `OX-211` 窗口、禁 redirect、单次 DELETE、零 argv 令牌）
+```bash
+unset MEGA_TEST_GITHUB_TOKEN GH_TOKEN GITHUB_TOKEN
+python3 - <<'PY'
+import datetime, http.client, json, os, pathlib, sys, urllib.parse
+
+token = pathlib.Path(os.environ["OX_OPERATOR_TOKEN_FILE"]).read_bytes()
+if token.endswith(b"\r\n"):
+    token = token[:-2]
+elif token.endswith(b"\n"):
+    token = token[:-1]
+token_str = token.decode("utf-8")
+
+run_dir = pathlib.Path(os.environ["OX_LIVE_RUN_DIR"])
+manifest = json.loads((run_dir / "manifest.json").read_text("utf-8"))
+window = json.loads((run_dir / "exclusive-window.json").read_text("utf-8"))
+
+# AC-1: Consume valid OX-211 exclusive window record for the same run UUID & repo.
+assert window.get("kind") == "ExclusiveRepoNameWindowRecord"
+assert window.get("run_uuid") == manifest["run_uuid"]
+assert window.get("repo_name") == manifest["repo_name"]
+assert window.get("other_admins_or_collaborators_absent") is True
+assert window.get("other_automation_or_sessions_stopped") is True
+assert window.get("runner_quiesced_and_locks_released") is True
+now_utc = datetime.datetime.now(datetime.timezone.utc)
+exp_utc = datetime.datetime.fromisoformat(window["window_expires_at"].replace("Z", "+00:00"))
+assert now_utc <= exp_utc, "OX-211 exclusive window expired"
+
+assert manifest.get("repo_id_state") == "confirmed_201"
+owner = manifest["canonical_owner"]
+repo = manifest["repo_name"]
+expected_repo_id = int(manifest["repo_id"])
+expected_node_id = manifest["repo_node_id"]
+operator_login = window["operator_login"]
+
+api_base = urllib.parse.urlsplit(os.environ.get("OX_OPERATOR_API_BASE", "https://api.github.com"))
+def single_request(method, path):
+    conn_cls = http.client.HTTPSConnection if api_base.scheme == "https" else http.client.HTTPConnection
+    conn = conn_cls(api_base.hostname, api_base.port, timeout=30)
+    try:
+        conn.request(method, path, headers={
+            "Authorization": f"Bearer {token_str}",
+            "Accept": "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "mega2-ox216-operator-manual-repo-cleanup",
+        })
+        resp = conn.getresponse()
+        body = resp.read()
+        return resp.status, resp.getheader("X-GitHub-Request-Id", ""), body
+    finally:
+        conn.close()
+
+# AC-2..AC-4: Immediate pre-delete GET /repos/{owner}/{repo} == 200, no 3xx redirect, matching id & node_id.
+get_status, get_req_id, get_body = single_request("GET", f"/repos/{owner}/{repo}")
+if 300 <= get_status < 400 or get_status != 200:
+    print(json.dumps({"status": "blocked", "stage": "pre_delete_get", "http_status": get_status, "request_id": get_req_id}))
+    sys.exit(4)
+repo_obj = json.loads(get_body.decode("utf-8"))
+if repo_obj.get("id") != expected_repo_id or repo_obj.get("node_id") != expected_node_id:
+    print(json.dumps({"status": "blocked", "stage": "pre_delete_identity_rebind_detected"}))
+    sys.exit(4)
+
+# AC-5..AC-8: Single-shot DELETE /repos/{owner}/{repo} (no redirect following, never auto-retry).
+del_status, del_req_id, _ = single_request("DELETE", f"/repos/{owner}/{repo}")
+del_at = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+if 300 <= del_status < 400 or del_status != 204:
+    print(json.dumps({"status": "blocked", "stage": "repo_delete", "http_status": del_status, "request_id": del_req_id, "at": del_at}))
+    sys.exit(4)
+
+print(json.dumps({
+    "kind": "OperatorRepoDeleteRecord",
+    "run_uuid": manifest["run_uuid"],
+    "operator_login": operator_login,
+    "canonical_owner": owner,
+    "repo_name": repo,
+    "pre_delete_get_status": 200,
+    "pre_delete_get_request_id": get_req_id,
+    "pre_delete_repo_id": expected_repo_id,
+    "pre_delete_node_id": expected_node_id,
+    "delete_path": f"/repos/{owner}/{repo}",
+    "delete_http_status": 204,
+    "delete_request_id": del_req_id,
+    "delete_attempts": 1,
+    "redirect_count": 0,
+    "deleted_at": del_at,
+    "proves_atomic_id_deletion": False,
+}))
+PY
+```
+
+#### 2. `OX-216` 五场景脱敏桌面演练表
+| 场景 | 脱敏响应与模拟情形 | 判定结果 |
+| --- | --- | --- |
+| `OX-216-R1` | 发生 A→B 同名重绑：预删除 `GET /repos/{owner}/{repo}` 返回 `200` 但 `id`/`node_id` 变为仓库 B | **`blocked`（立即阻断 `DELETE /repos/{owner}/{repo}`）** |
+| `OX-216-R2` | 预删除 `GET /repos/{owner}/{repo}` 返回 `307` redirect | **`blocked`（禁跟随 redirect、阻断 DELETE）** |
+| `OX-216-R3` | `DELETE /repos/{owner}/{repo}` 返回 `307` redirect | **`blocked`（禁跟随 redirect、零重试、转 `OX-155`）** |
+| `OX-216-R4` | 有效 `OX-211` `exclusive` 窗口 + 预删除 GET 200 同 `id`/`node_id` + 单次 `DELETE /repos/{owner}/{repo}` 返回 `204` + Request-Id + UTC 时间 + 具名账号 | **记录 204 删除响应（`proves_atomic_id_deletion=false`，交 `OX-217`/`OX-215`/`OX-219`）** |
+| `OX-216-R5` | `DELETE /repos/{owner}/{repo}` 超时/断连结果不明 | **`blocked`（零自动重试、转 `OX-155`）** |
+
+
+### 仓库人工删除后的同身份观察边界与证据表（`OX-217`）
+
+`OX-216` 记录的 HTTP `204` 只是按 `owner/name` 路径发出的删除响应。为防范 GitHub 私仓 `404` 权限歧义与同名重绑，具名操作员必须在同一连续身份与受控窗口内完成后续路径缺席与原 `node_id` GraphQL 追查，并遵守以下八项观察边界：
+
+1. **连续操作员身份：** 删除后同一凭据再次执行 `GET /user`，返回的 `login` 仍严格等于 `OX-203` 预检的原具名操作员。
+2. **连续作用域：** 删除后响应头 `X-OAuth-Scopes` 仍同时包含 `repo` 与 `delete_repo`。
+3. **连续 Namespace 权限：** 该操作员对目标 namespace 的 owner/admin 管理权限连续有效（无吊销/降权）。
+4. **同身份路径 `GET 404`：** 对原 `/repos/{owner}/{repo}` 路径在同身份下观察 HTTP `404`（禁 redirect）；**单独 `404` 仅记录为“路径缺席”，绝不单独构成原仓已删除证明**。
+5. **原 `node_id` GraphQL 追查：** 以 201 manifest 持久化的 `node_id` 执行只读 GraphQL 查询：
+   ```graphql
+   query ($id: ID!) {
+     node(id: $id) {
+       ... on Repository {
+         id
+         fullDatabaseId
+         nameWithOwner
+       }
+     }
+   }
+   ```
+   若仍返回原 `fullDatabaseId` 或任何（含改名/转移后的）新 `nameWithOwner`，直接证明原仓库残留，立即判定 **`blocked`**。
+6. **GraphQL `null` 不可单独放行：** GraphQL `node(id:)` 返回 `null`、查询报错或操作员权限不明时，均**不得单独**解除 `blocked`；仅当 `OX-211` 有效排他窗口、`OX-216` 单次 `204` 回执、连续身份/作用域/owner-admin 权限、路径 `404` 与 GraphQL `node == null` 全部同时成立时，方可产出供 held-open case（`OX-41`/`OX-210`）复核的人工观察记录。
+7. **缺前置不产记录：** 缺少 `OX-211` 有效排他窗口或 `OX-216` 本次 `204` 回执时，严禁产出人工观察记录。
+8. **异常一律 `FAIL/blocked`：** 出现任何残留、权限漂移、3xx redirect 或同名重绑迹象时，旧 run 永久保留 `FAIL/blocked` 并交 `OX-155` 处置。
+
+#### `OX-217` 四场景脱敏桌面演练证据表
+| 场景 | 脱敏观察结果 | 旧 run 终态判定 |
+| --- | --- | --- |
+| `OX-217-O1` | 路径 GET 404，但 GraphQL `node(id:)` 仍返回原 `fullDatabaseId`（或新 `nameWithOwner`） | **`FAIL / blocked`（证明原仓仍存活，交 `OX-155`）** |
+| `OX-217-O2` | GraphQL `node(id:)` 返回 `null`，但凭据 `repo` 或 `delete_repo` 作用域/namespace 权限已丢失 | **`FAIL / blocked`（权限不明时 `null` 不可放行）** |
+| `OX-217-O3` | 原路径观察到 `404`，但 `GET /user` 账号已变更为另一非 `OX-203` 操作员 | **`FAIL / blocked`（账号漂移，裸 404 不可判成功）** |
+| `OX-217-O4` | 有效 `OX-211` 窗口 + `OX-216` 204 回执 + 同一 `OX-203` 账号且 `repo`/`delete_repo` 与 owner/admin 权限连续 + 路径 `404` + GraphQL `node(id:)` 返回 `null` | **产出受限人工观察记录（供 `OX-41` / `OX-210` 独立复核）** |

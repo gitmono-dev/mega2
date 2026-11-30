@@ -23,7 +23,7 @@ pub enum AclChangeDecision {
 ///
 /// Editing the authorization file is how permissions are granted, so anyone who
 /// can merge such a change can grant themselves anything. A maintainer holds
-/// `approveMergeRequest` and would otherwise have had exactly that: a
+/// `approveChangeList` and would otherwise have had exactly that: a
 /// self-promotion path. The check therefore demands `addAdmin`, which only the
 /// admin group holds.
 pub fn decide_acl_change(
@@ -181,7 +181,7 @@ pub fn decide_queue_execution(
             event = "authz_would_deny",
             principal = %requester.unwrap_or("<none>"),
             principal_type = "User",
-            action = "approveMergeRequest",
+            action = "approveChangeList",
             resource = "/",
             "would-deny recorded: this queued merge would be frozen under enforce"
         );
@@ -208,7 +208,7 @@ pub(in crate::ceres::api_service::mono_api_service) fn queue_euids(
         )),
         SaturnEUid::from(EntityUid::from_type_name_and_id(
             action_type,
-            EntityId::from_str("approveMergeRequest").ok()?,
+            EntityId::from_str("approveChangeList").ok()?,
         )),
     ))
 }
@@ -552,7 +552,7 @@ mod merge_acl_change {
     //!
     //! Editing `/.mega_cedar.json` *is* how permissions are granted, so whoever can
     //! merge such a change can grant themselves anything. A maintainer holds
-    //! `approveMergeRequest`, which would have been exactly that: a self-promotion
+    //! `approveChangeList`, which would have been exactly that: a self-promotion
     //! path. The check therefore asks for `addAdmin`, which only the admin group
     //! holds — the same decision for every merge entry, because they all land
     //! through `merge_cl_via_queue` → B3.
@@ -1509,7 +1509,7 @@ mod merge_queue_execution {
         }
     }
 
-    /// Under `enforce`, `approveMergeRequest` is a maintainer-level action in the
+    /// Under `enforce`, `approveChangeList` is a maintainer-level action in the
     /// current policy (admin inherits it), so the four recorded requesters split
     /// two and two. Whether approving should be admin-only is policy content
     /// (UN-09/UN-04), not this card.

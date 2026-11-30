@@ -1,0 +1,13 @@
+{
+  "canonical_owner": "genedna",
+  "graphql_node_is_null": true,
+  "kind": "RepoCleanupEvidence",
+  "operator_login": "genedna",
+  "path_get_status": 404,
+  "repo_absent_observed": true,
+  "repo_id": 1477407564,
+  "repo_name": "mega2-gs-live-0f344912-1d91-4819-bdbf-dca55b93017a",
+  "repo_node_id": "R_kgDOWA9zTA",
+  "run_uuid": "0f344912-1d91-4819-bdbf-dca55b93017a",
+  "runner_delete_sent": 0
+}

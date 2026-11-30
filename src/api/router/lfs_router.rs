@@ -3239,6 +3239,7 @@ mod tests {
             notification_shutdown: CancellationToken::new(),
             service_shutdown: CancellationToken::new(),
             entity_store: entity_store.clone(),
+            github_sync_worker: None,
         };
         let router = crate::server::http_server::app(ctx, "127.0.0.1".to_owned(), 0)
             .await

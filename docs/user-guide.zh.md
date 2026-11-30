@@ -374,3 +374,13 @@ mega2 --config maintenance.toml traces prepare-legacy-capture --action revoke-dm
 ```
 
 使用 `freeze` 实际输出的 journal UUID；不能自行编造 journal 或直接写 journal 表。`preflight` 非零退出时先核 owner 范围。角色准备和撤权必须在激活 fence 前完成；随后按现有 `purge-legacy-capture --action fence|inventory|delete|drop` 流程使用同一 journal。准备入口不删除对象或表，任何失败都不算完成准备。部署控制面禁止旧 writer 恢复、旧镜像重启后的 DB/对象写拒绝、12 表缺失及新 traces 读写仍需分别留存实际收据。现有外围脚本仅发起凭据探针，不能独自证明旧镜像已被执行。
+
+### GitHub 出站同步 Operator API
+
+storage-only HTTP 服务在 `/api/v1/github-sync/bindings/{id}/status` 提供只读状态查询（`OX-15`、`OX-77`、`OX-53`）。请求必须携带 `[[github_sync.operator_tokens]]` 中配置的 operator token（支持 `Authorization: Bearer <token>` 或 `Authorization: Basic <base64(user:token)>`），且范围同时覆盖目标 binding ID（或 `"*"`）与 `status` 动作；不接受 `git.push_tokens`、浏览器会话或 `push_auth = "none"`。响应返回 `binding_id`、`state`、`reason`、本地原生 `main` OID（`local_main_oid`）、最近一次持久化远端 tip 观察（`last_observed_remote_tip`、`observed_at`，无观察时返回 `null`）以及与写命令 CAS 读取同一游标快照的封闭 `cursor` 投影（`last_pushed`、`in_flight_new_oid`、`generation`）。远端 tip 仅代表持久游标中的历史观察，不在 GET 内实时 SSH advertise，也不暗示实时新鲜度；已授权但未知的 binding ID 返回 `404`。
+
+如需中断在途推送且不改写远端历史，可使用具 `abort` 权限的 operator token 调用 `POST /api/v1/github-sync/bindings/{id}/abort`（`OX-16`）。对非活动状态（`idle`/`parked`/`disabled`）返回幂等 `200` 且不写游标；对活跃 `in_flight` 先完成 fail-closed 具名审计，再经 generation CAS 将游标置为 `parked`（`operator_abort`）并保留 `in_flight` intent 以支持 Q4 自完成，同时取消本机阻塞发送（并发 generation 竞争返回 `409`，审计失败返回 `500`）。
+
+在带外完成远端对齐、使 GitHub `refs/heads/main` 与本地 monorepo `main` OID 一致后，可使用具 `cursor_reset` 权限的 operator token 调用 `POST /api/v1/github-sync/bindings/{id}/cursor-reset`，携带 JSON `{ "expected_remote_tip": "<40位十六进制>", "expected_local_oid": "<40位十六进制>" }`（可选 `expected_generation`）（`OX-17`）。服务端校验 `parked` 状态与 `generation`（`OX-45`），强制重新执行实时 SSH `advertise` 与本地 `main` 读取（`OX-78`）并验证两端非零 tip 相等，先完成 fail-closed 具名审计（`OX-46`），再经 generation CAS 推进 `last_pushed`、清除 `in_flight` 并解除 park 置为 `idle`（`OX-137`），全程不发送任何 `receive-pack` 命令（tip/状态/CAS 冲突返回 `409`，审计失败返回 `500`）。
+
+当确实需要以本地 monorepo `main` 显式覆盖远端第三 OID 分歧历史时，须使用显式授予 `force` 权限的 operator token（仅有 `cursor_reset` 返回 `403`）调用 `POST /api/v1/github-sync/bindings/{id}/force`，携带 JSON `{ "expected_remote_tip": "<40位十六进制>", "expected_local_oid": "<40位十六进制>" }`（可选 `expected_generation`）（`OX-18`）。服务端要求处于 `parked` 且远端为既不等于 `local_oid` 也不等于 `last_pushed` 的第三 OID，完成实时两端复核（`OX-45`/`OX-78`）与 fail-closed 具名审计（`OX-46`）后才调用 `OX-79` 发送 `old=expected_remote_tip new=expected_local_oid refs/heads/main`，仅在 `unpack ok` + `ok refs/heads/main` + exit 0 时收敛游标解除 park（`OX-106`/`OX-102`）；远端 `ng` 返回 `409`，unpack/timeout 等失败返回 `500`，均保持 `parked` 与原 `last_pushed` 不变。

@@ -233,9 +233,31 @@ async fn ensure_inner(
             log_loaded(&key)?;
             return Ok(key);
         }
-        let key = generate_and_store(vault, &secret_ref).await?;
-        log_generated(&key)?;
-        Ok(key)
+
+        // Acquire the SQL create-once fence on the resolved physical secret name
+        // (shared across different `#field` aliases; Q8 / OX-07).
+        match vault.claim_create_once(secret_ref.secret_name()).await? {
+            crate::jupiter::storage::vault_storage::CreateOnceFence::Applied => {
+                let key = generate_and_store(vault, &secret_ref).await?;
+                log_generated(&key)?;
+                Ok(key)
+            }
+            crate::jupiter::storage::vault_storage::CreateOnceFence::Conflict => {
+                match load_existing(vault, &secret_ref).await? {
+                    Some(key) => {
+                        let key = install(key);
+                        log_loaded(&key)?;
+                        Ok(key)
+                    }
+                    None => Err(MegaError::Other(format!(
+                        "github_sync ssh key create-once fence '{}' already exists but the secret \
+                         field is missing; stop all replicas and run targeted repair for this \
+                         secret and fence before single-replica startup",
+                        secret_ref.secret_name()
+                    ))),
+                }
+            }
+        }
     }
     .await;
     let unlock_result = guard.unlock().await;
@@ -400,29 +422,199 @@ mod tests {
         );
     }
 
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn delete_then_rebootstrap_yields_new_key() {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn claim_create_once_single_key() {
         let _serial = TEST_SERIAL.lock().await;
         clear_held();
         let (_temp, vault, _schema) = test_vault().await;
-
         let redis = test_redis().await;
+
+        // AC-1/AC-2/AC-3/AC-4: concurrent replicas converge on a single key;
+        // loser reads winner's key without overwriting vault.
+        let left = {
+            let config = enabled_config();
+            let vault = vault.clone();
+            let redis = redis.clone();
+            tokio::spawn(async move { ensure(&config, &vault, redis).await })
+        };
+        let right = {
+            let config = enabled_config();
+            let vault = vault.clone();
+            let redis = redis.clone();
+            tokio::spawn(async move { ensure(&config, &vault, redis).await })
+        };
+        let left_pub = left
+            .await
+            .expect("left join")
+            .expect("left ensure")
+            .expect("left key")
+            .public_openssh()
+            .expect("left pub");
+        let right_pub = right
+            .await
+            .expect("right join")
+            .expect("right ensure")
+            .expect("right key")
+            .public_openssh()
+            .expect("right pub");
+        assert_eq!(left_pub, right_pub);
+
+        let stored_before = vault
+            .read_secret(SECRET_NAME)
+            .await
+            .expect("read secret")
+            .expect("stored secret");
+
+        // Different `#field` alias pointing to the same physical secret_name shares
+        // the same create-once fence (Conflict -> fails closed without overwriting).
+        let mut alt_field_config = enabled_config();
+        alt_field_config.ssh_key_ref =
+            "vault://secret/config/example/github_sync/ssh_key#alt_field".to_string();
+        clear_held();
+        let alt_err = ensure(&alt_field_config, &vault, redis).await.expect_err(
+            "different #field on already-claimed secret_name must share fence and fail closed",
+        );
+        assert!(
+            alt_err.to_string().contains(SECRET_NAME),
+            "error should name physical secret: {alt_err}"
+        );
+        let stored_after = vault
+            .read_secret(SECRET_NAME)
+            .await
+            .expect("re-read secret")
+            .expect("stored secret untouched");
+        assert_eq!(
+            stored_before, stored_after,
+            "AC-4: Conflict loser must never overwrite vault secret"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn claimed_missing_secret_fails_closed() {
+        use crate::jupiter::storage::vault_storage::CreateOnceFence;
+
+        let _serial = TEST_SERIAL.lock().await;
+        clear_held();
+        let (_temp, vault, _schema) = test_vault().await;
+        let redis = test_redis().await;
+
+        assert_eq!(
+            vault
+                .claim_create_once(SECRET_NAME)
+                .await
+                .expect("seed fence"),
+            CreateOnceFence::Applied
+        );
+
+        // AC-5: existing fence + missing secret -> immediate fail-closed, no write, no process hold.
+        let err = ensure(&enabled_config(), &vault, redis)
+            .await
+            .expect_err("claimed missing secret must fail closed");
+        assert!(
+            err.to_string().contains(SECRET_NAME),
+            "error must reference fence logical_name: {err}"
+        );
+        assert!(
+            vault
+                .read_secret(SECRET_NAME)
+                .await
+                .expect("read secret")
+                .is_none(),
+            "failed ensure must not write any secret"
+        );
+        assert!(
+            held().is_none(),
+            "failed ensure must not install a process key"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn delete_then_claim_fails_closed_until_targeted_repair() {
+        use sea_orm::{EntityTrait, QueryOrder};
+
+        let _serial = TEST_SERIAL.lock().await;
+        clear_held();
+        let (_temp, vault, _schema) = test_vault().await;
+        let redis = test_redis().await;
+
+        // Seed server-signing keys (initial + rotated) so historical keys/index exist.
+        let signing_v1 = vault
+            .ensure_server_signing_key(redis.clone())
+            .await
+            .expect("init server signing key");
+        let signing_v2 = vault
+            .rotate_server_signing_key(redis.clone())
+            .await
+            .expect("rotate server signing key");
+        assert_ne!(signing_v1.key_id, signing_v2.key_id);
+
+        let snapshot_server_signing = |vault: VaultCore| async move {
+            let rows = crate::callisto::vault::Entity::find()
+                .order_by_asc(crate::callisto::vault::Column::Key)
+                .all(vault.vault_storage().get_connection())
+                .await
+                .expect("read vault rows")
+                .into_iter()
+                .filter(|r| r.key.contains("server-signing"))
+                .map(|r| (r.key, r.value))
+                .collect::<Vec<_>>();
+            let pub_keys = vault
+                .list_server_signing_public_keys()
+                .await
+                .expect("list server signing public keys")
+                .into_iter()
+                .map(|k| k.key_id)
+                .collect::<Vec<_>>();
+            (rows, pub_keys)
+        };
+
         let first = ensure(&enabled_config(), &vault, redis.clone())
             .await
             .expect("generate")
             .expect("hold");
         let first_pub = first.public_openssh().expect("public");
 
-        vault.delete_secret(SECRET_NAME).await.expect("delete");
-        clear_held();
+        let signing_before = snapshot_server_signing(vault.clone()).await;
+        assert_eq!(
+            signing_before.1,
+            vec![signing_v1.key_id.clone(), signing_v2.key_id.clone()]
+        );
 
+        // Delete ONLY the SSH secret while keeping its create-once fence -> ensure fails closed.
+        vault
+            .delete_secret(SECRET_NAME)
+            .await
+            .expect("delete ssh secret");
+        clear_held();
+        assert!(
+            ensure(&enabled_config(), &vault, redis.clone())
+                .await
+                .is_err(),
+            "deleting secret without removing fence must fail closed"
+        );
+        assert!(held().is_none());
+
+        // AC-6: targeted OX-32 repair removes ONLY this SSH secret's fence (secret already deleted).
+        let removed_fences = vault
+            .vault_storage()
+            .delete_create_once(SECRET_NAME)
+            .await
+            .expect("targeted fence delete");
+        assert_eq!(removed_fences, 1);
+
+        // AC-7: single-replica startup regenerates a new SSH key with a different public key.
         let second = ensure(&enabled_config(), &vault, redis)
             .await
-            .expect("regenerate")
+            .expect("regenerate after targeted repair")
             .expect("hold");
         let second_pub = second.public_openssh().expect("public");
         assert_ne!(first_pub, second_pub);
         assert!(second_pub.starts_with("ssh-ed25519 "), "{second_pub}");
+
+        // AC-8: full server-signing vault namespace snapshot (including historical keys/* and index)
+        // is byte-for-byte identical before and after targeted repair.
+        let signing_after = snapshot_server_signing(vault).await;
+        assert_eq!(signing_before, signing_after);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -724,9 +916,19 @@ mod tests {
         let _ = take_generated_openssh();
         let (_temp_ro, readonly, _schema_ro) = test_readonly_vault().await;
         let capture = LogCapture::start();
-        let vault_err = ensure(&enabled_config(), &readonly, redis)
+        let claim_ro_err = ensure(&enabled_config(), &readonly, redis)
             .await
-            .expect_err("readonly");
+            .expect_err("readonly ensure fails at claim");
+        let claim_ro_logs = capture.finish();
+        assert!(!claim_ro_err.to_string().contains("OPENSSH PRIVATE KEY"));
+        assert!(!claim_ro_logs.contains("OPENSSH PRIVATE KEY"));
+
+        // Also exercise the post-generation write failure path directly on readonly vault.
+        let secret_ref = parse_secret_ref_for_field(FIELD, KEY_REF).expect("parse secret ref");
+        let capture = LogCapture::start();
+        let vault_err = generate_and_store(&readonly, &secret_ref)
+            .await
+            .expect_err("readonly write");
         let vault_logs = capture.finish();
         let generated_on_fail = take_generated_openssh().expect("generated before write fail");
         assert_detector_sees_pem(&generated_on_fail);

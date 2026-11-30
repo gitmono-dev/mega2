@@ -38,17 +38,17 @@ pub enum ActionEnum {
     PushRepo,
     // OpenIssue,
     // ** Maintainer
-    CreateMergeRequest,
+    CreateChangeList,
     EditIssue,
-    EditMergeRequest,
+    EditChangeList,
     AssignIssue,
-    ApproveMergeRequest,
+    ApproveChangeList,
     // ** Admin
     AddMaintainer,
     AddAdmin,
     DeleteRepo,
     DeleteIssue,
-    DeleteMergeRequest,
+    DeleteChangeList,
 }
 
 impl Display for ActionEnum {
@@ -57,16 +57,16 @@ impl Display for ActionEnum {
             ActionEnum::UnprotectedRequest => "unprotectedRequest",
             ActionEnum::ViewRepo => "viewRepo",
             ActionEnum::PushRepo => "pushRepo",
-            ActionEnum::CreateMergeRequest => "createMergeRequest",
+            ActionEnum::CreateChangeList => "createChangeList",
             ActionEnum::EditIssue => "editIssue",
-            ActionEnum::EditMergeRequest => "editMergeRequest",
+            ActionEnum::EditChangeList => "editChangeList",
             ActionEnum::AssignIssue => "assignIssue",
-            ActionEnum::ApproveMergeRequest => "approveMergeRequest",
+            ActionEnum::ApproveChangeList => "approveChangeList",
             ActionEnum::AddMaintainer => "addMaintainer",
             ActionEnum::AddAdmin => "addAdmin",
             ActionEnum::DeleteRepo => "deleteRepo",
             ActionEnum::DeleteIssue => "deleteIssue",
-            ActionEnum::DeleteMergeRequest => "deleteMergeRequest",
+            ActionEnum::DeleteChangeList => "deleteChangeList",
         };
         write!(f, "{s}")
     }
@@ -77,16 +77,16 @@ impl From<&str> for ActionEnum {
         match s {
             "viewRepo" => ActionEnum::ViewRepo,
             "pushRepo" => ActionEnum::PushRepo,
-            "createMergeRequest" => ActionEnum::CreateMergeRequest,
+            "createChangeList" => ActionEnum::CreateChangeList,
             "editIssue" => ActionEnum::EditIssue,
-            "editMergeRequest" => ActionEnum::EditMergeRequest,
+            "editChangeList" => ActionEnum::EditChangeList,
             "assignIssue" => ActionEnum::AssignIssue,
-            "approveMergeRequest" => ActionEnum::ApproveMergeRequest,
+            "approveChangeList" => ActionEnum::ApproveChangeList,
             "addMaintainer" => ActionEnum::AddMaintainer,
             "addAdmin" => ActionEnum::AddAdmin,
             "deleteRepo" => ActionEnum::DeleteRepo,
             "deleteIssue" => ActionEnum::DeleteIssue,
-            "deleteMergeRequest" => ActionEnum::DeleteMergeRequest,
+            "deleteChangeList" => ActionEnum::DeleteChangeList,
             _ => ActionEnum::UnprotectedRequest,
         }
     }
@@ -218,7 +218,7 @@ mod test {
             app_context
                 .is_authorized(
                     &anyone,
-                    r#"Action::"approveMergeRequest""#.parse::<SaturnEUid>().unwrap(),
+                    r#"Action::"approveChangeList""#.parse::<SaturnEUid>().unwrap(),
                     &resource,
                     Context::empty()
                 )
@@ -229,7 +229,7 @@ mod test {
             app_context
                 .is_authorized(
                     &maintainer,
-                    r#"Action::"approveMergeRequest""#.parse::<SaturnEUid>().unwrap(),
+                    r#"Action::"approveChangeList""#.parse::<SaturnEUid>().unwrap(),
                     &resource,
                     Context::empty()
                 )
@@ -309,7 +309,7 @@ mod acl_audit_scenarios {
             "users": users,
             "repos": { r#"Repository::"/""#: repo },
             "user_groups": groups,
-            "merge_requests": {},
+            "changelists": {},
             "issues": {}
         })
         .to_string()
@@ -393,7 +393,7 @@ mod acl_audit_scenarios {
             },
             "repos": { r#"Repository::"/""#: standard_repo() },
             "user_groups": standard_groups(),
-            "merge_requests": {},
+            "changelists": {},
             "issues": {}
         })
         .to_string();
@@ -688,6 +688,127 @@ mod acl_audit_scenarios {
             "reordering keys is not a change"
         );
     }
+
+    /// MRCL-04 AC-8: a baseline generated BEFORE MRCL-04 from an unchanged legacy
+    /// `merge_requests` ACL (both empty and containing `MergeRequest::` entries)
+    /// must still compare as `DiffVerdict::Match` after MRCL-04 — digest
+    /// computation preserves the file's actual section name and UIDs.
+    #[test]
+    fn mrcl04_ac8_pre_upgrade_legacy_merge_requests_baseline_compares_as_match() {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        use crate::contract::policy::authz_audit::{RepoRoleRefs, RoleProjection};
+
+        let expected_roles = || {
+            let admin_set = BTreeSet::from([r#"User::"un26-admin""#.to_owned()]);
+            let mut repo_role_refs = BTreeMap::new();
+            repo_role_refs.insert(
+                r#"Repository::"/""#.to_owned(),
+                RepoRoleRefs {
+                    admins: r#"UserGroup::"admin""#.to_owned(),
+                    maintainers: r#"UserGroup::"matainer""#.to_owned(),
+                    readers: r#"UserGroup::"reader""#.to_owned(),
+                },
+            );
+            RoleProjection {
+                admins: admin_set.clone(),
+                maintainers: admin_set.clone(),
+                readers: admin_set,
+                repo_role_refs,
+            }
+        };
+
+        // Case 1: pre-upgrade baseline from seeded legacy ACL with empty `"merge_requests": {}`
+        let (admin_key, admin_val) = user("un26-admin", "admin");
+        let legacy_empty_acl = serde_json::json!({
+            "users": { admin_key.clone(): admin_val.clone() },
+            "repos": { r#"Repository::"/""#: standard_repo() },
+            "user_groups": standard_groups(),
+            "merge_requests": {},
+            "issues": {}
+        })
+        .to_string();
+        let pre_upgrade_empty = BaselineArtifact {
+            digest: "365f4fc922a47c6260c9d0b4a23a7a2e56c16799da858cfb44fdf7ebb6c58450".to_owned(),
+            normalized_snapshot: r#"{"issues":{},"merge_requests":{},"repos":{"Repository::\"/\"":{"admins":"UserGroup::\"admin\"","euid":"Repository::\"/\"","is_private":true,"maintainers":"UserGroup::\"matainer\"","parents":[],"readers":"UserGroup::\"reader\""}},"user_groups":{"UserGroup::\"admin\"":{"euid":"UserGroup::\"admin\"","parents":["UserGroup::\"matainer\""]},"UserGroup::\"matainer\"":{"euid":"UserGroup::\"matainer\"","parents":["UserGroup::\"reader\""]},"UserGroup::\"reader\"":{"euid":"UserGroup::\"reader\"","parents":[]}},"users":{"User::\"un26-admin\"":{"euid":"User::\"un26-admin\"","parents":["UserGroup::\"admin\""]}}}"#.to_owned(),
+            roles: expected_roles(),
+        };
+        let empty_outcome = compare(
+            &legacy_empty_acl,
+            &pre_upgrade_empty,
+            &pre_upgrade_empty.digest,
+        )
+        .expect("compare unchanged legacy empty merge_requests ACL against pre-upgrade baseline");
+        assert_eq!(empty_outcome.report.diff_verdict, DiffVerdict::Match);
+        assert!(empty_outcome.findings.role_differences.is_empty());
+
+        // Case 2: pre-upgrade baseline from legacy ACL containing `MergeRequest::"cl-1"`
+        let legacy_populated_acl = serde_json::json!({
+            "users": { admin_key: admin_val },
+            "repos": { r#"Repository::"/""#: standard_repo() },
+            "user_groups": standard_groups(),
+            "merge_requests": {
+                r#"MergeRequest::"cl-1""#: {
+                    "euid": r#"MergeRequest::"cl-1""#,
+                    "repo": r#"Repository::"/""#,
+                    "parents": []
+                }
+            },
+            "issues": {}
+        })
+        .to_string();
+        let pre_upgrade_populated = BaselineArtifact {
+            digest: "4afc1a1e972848dd7d74b98aefe87c20045d121c6fa44f37d8da603c93f3c19b".to_owned(),
+            normalized_snapshot: r#"{"issues":{},"merge_requests":{"MergeRequest::\"cl-1\"":{"euid":"MergeRequest::\"cl-1\"","parents":[],"repo":"Repository::\"/\""}},"repos":{"Repository::\"/\"":{"admins":"UserGroup::\"admin\"","euid":"Repository::\"/\"","is_private":true,"maintainers":"UserGroup::\"matainer\"","parents":[],"readers":"UserGroup::\"reader\""}},"user_groups":{"UserGroup::\"admin\"":{"euid":"UserGroup::\"admin\"","parents":["UserGroup::\"matainer\""]},"UserGroup::\"matainer\"":{"euid":"UserGroup::\"matainer\"","parents":["UserGroup::\"reader\""]},"UserGroup::\"reader\"":{"euid":"UserGroup::\"reader\"","parents":[]}},"users":{"User::\"un26-admin\"":{"euid":"User::\"un26-admin\"","parents":["UserGroup::\"admin\""]}}}"#.to_owned(),
+            roles: expected_roles(),
+        };
+        let populated_outcome = compare(
+            &legacy_populated_acl,
+            &pre_upgrade_populated,
+            &pre_upgrade_populated.digest,
+        )
+        .expect(
+            "compare unchanged legacy populated merge_requests ACL against pre-upgrade baseline",
+        );
+        assert_eq!(populated_outcome.report.diff_verdict, DiffVerdict::Match);
+        assert!(populated_outcome.findings.role_differences.is_empty());
+    }
+
+    #[test]
+    fn mrcl04_audit_checks_key_euid_agreement_in_changelists_and_merge_requests() {
+        for (section, key, euid) in [
+            (
+                "changelists",
+                r#"ChangeList::"cl-1""#,
+                r#"ChangeList::"cl-2""#,
+            ),
+            (
+                "merge_requests",
+                r#"MergeRequest::"cl-1""#,
+                r#"MergeRequest::"cl-2""#,
+            ),
+        ] {
+            let json = serde_json::json!({
+                "users": {},
+                "repos": { r#"Repository::"/""#: standard_repo() },
+                "user_groups": standard_groups(),
+                section: {
+                    key: {
+                        "euid": euid,
+                        "repo": r#"Repository::"/""#,
+                        "parents": []
+                    }
+                },
+                "issues": {}
+            })
+            .to_string();
+            let err = bootstrap_candidate(&json).expect_err("key/euid mismatch must fail");
+            assert!(
+                matches!(err, AuditError::KeyEuidMismatch { .. }),
+                "expected KeyEuidMismatch for {section}, got {err}"
+            );
+        }
+    }
 }
 
 #[cfg(test)]
@@ -720,7 +841,7 @@ mod admin_source {
         "addAdmin",
         "deleteRepo",
         "deleteIssue",
-        "deleteMergeRequest",
+        "deleteChangeList",
     ];
 
     fn entities_with_admin(admin: &str) -> Entities {
@@ -972,7 +1093,7 @@ mod push_matrix {
         for entities in [fixture(true), fixture(false)] {
             assert!(allows(&entities, READER, "viewRepo"));
             assert!(allows(&entities, READER, "pullRepo"));
-            assert!(allows(&entities, READER, "createMergeRequest"));
+            assert!(allows(&entities, READER, "createChangeList"));
             assert!(
                 !allows(&entities, READER, "pushRepo"),
                 "a reader proposes changes; it does not write to the repository"
@@ -1007,7 +1128,7 @@ mod push_matrix {
                 r#"UserGroup::"matainer""#: { "euid": r#"UserGroup::"matainer""#, "parents": [] },
                 r#"UserGroup::"reader""#: { "euid": r#"UserGroup::"reader""#, "parents": [] }
             },
-            "merge_requests": {},
+            "changelists": {},
             "issues": {}
         })
         .to_string();
@@ -1030,7 +1151,7 @@ mod push_matrix {
             "pullRepo",
             "forkRepo",
             "openIssue",
-            "createMergeRequest",
+            "createChangeList",
         ] {
             assert!(
                 allows(&public, OUTSIDER, action),
@@ -1039,6 +1160,49 @@ mod push_matrix {
             assert!(
                 allows(&private, READER, action),
                 "reader block still grants {action}"
+            );
+        }
+    }
+
+    #[test]
+    fn mrcl03_changelist_actions_preserve_exact_role_sets() {
+        let public = fixture(false);
+        let private = fixture(true);
+
+        // (action, role, allowed_on_private, allowed_on_public)
+        let matrix: &[(&str, &str, bool, bool)] = &[
+            // createChangeList: public anyone, plus readers (and inherited maintainer/admin)
+            ("createChangeList", ADMIN, true, true),
+            ("createChangeList", MAINTAINER, true, true),
+            ("createChangeList", READER, true, true),
+            ("createChangeList", OUTSIDER, false, true),
+            // editChangeList: maintainers (and inherited admin)
+            ("editChangeList", ADMIN, true, true),
+            ("editChangeList", MAINTAINER, true, true),
+            ("editChangeList", READER, false, false),
+            ("editChangeList", OUTSIDER, false, false),
+            // approveChangeList: maintainers (and inherited admin)
+            ("approveChangeList", ADMIN, true, true),
+            ("approveChangeList", MAINTAINER, true, true),
+            ("approveChangeList", READER, false, false),
+            ("approveChangeList", OUTSIDER, false, false),
+            // deleteChangeList: admins only
+            ("deleteChangeList", ADMIN, true, true),
+            ("deleteChangeList", MAINTAINER, false, false),
+            ("deleteChangeList", READER, false, false),
+            ("deleteChangeList", OUTSIDER, false, false),
+        ];
+
+        for (action, role, on_private, on_public) in matrix {
+            assert_eq!(
+                allows(&private, role, action),
+                *on_private,
+                "{role} performing {action} on private repo"
+            );
+            assert_eq!(
+                allows(&public, role, action),
+                *on_public,
+                "{role} performing {action} on public repo"
             );
         }
     }
@@ -1220,7 +1384,7 @@ mod snapshot_matrix {
     //! | 七 | `repos[].maintainers` 组引用 | maintainer-only action |
     //! | 八 | `repos[].readers` 组引用 | reader action |
     //!
-    //! `merge_requests` / `issues` are seeded empty and do not participate in
+    //! `changelists` / `issues` are seeded empty and do not participate in
     //! evaluation, so they are not input dimensions (see the card's evidence
     //! table).
     //!
@@ -1256,7 +1420,7 @@ mod snapshot_matrix {
                     }}
                 }},
                 "user_groups": {{ {groups} }},
-                "merge_requests": {{}},
+                "changelists": {{}},
                 "issues": {{}}
             }}"#
         )
@@ -1381,7 +1545,7 @@ mod snapshot_matrix {
             &before,
             &after,
             r#"User::"dim2""#,
-            r#"Action::"approveMergeRequest""#,
+            r#"Action::"approveChangeList""#,
             true,
             false,
             "维二 users[].parents 移出 matainer",
@@ -1521,7 +1685,7 @@ mod snapshot_matrix {
             &before,
             &after,
             r#"User::"dim7""#,
-            r#"Action::"approveMergeRequest""#,
+            r#"Action::"approveChangeList""#,
             true,
             false,
             "维七 repos[].maintainers 组引用改指",

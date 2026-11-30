@@ -401,6 +401,10 @@ pub struct GithubSyncConfig {
     pub ssh_key_ref: String,
     #[serde(default)]
     pub bindings: Vec<GithubSyncBinding>,
+    /// Named operator tokens for github_sync operator commands (`OX-03`, Q7).
+    /// Empty list denies all operator commands without preventing startup.
+    #[serde(default)]
+    pub operator_tokens: Vec<GithubSyncOperatorToken>,
     #[serde(default = "default_github_sync_advertise_timeout_seconds")]
     pub advertise_timeout_seconds: u64,
     #[serde(default = "default_github_sync_send_timeout_seconds")]
@@ -411,6 +415,10 @@ pub struct GithubSyncConfig {
     pub exit_timeout_seconds: u64,
     #[serde(default = "default_github_sync_diagnostic_budget_bytes")]
     pub diagnostic_budget_bytes: u64,
+    /// Periodic Q4 poll interval in seconds (`OX-55`). Default 60, range 10..=3600,
+    /// restart-required on reload.
+    #[serde(default = "default_github_sync_poll_interval_seconds")]
+    pub poll_interval_seconds: u64,
 }
 
 pub const DEFAULT_GITHUB_SYNC_ADVERTISE_TIMEOUT_SECONDS: u64 = 30;
@@ -420,6 +428,9 @@ pub const DEFAULT_GITHUB_SYNC_EXIT_TIMEOUT_SECONDS: u64 = 15;
 pub const DEFAULT_GITHUB_SYNC_DIAGNOSTIC_BUDGET_BYTES: u64 = 4096;
 /// Smallest budget that can still hold the complete `truncated` marker.
 pub const MIN_GITHUB_SYNC_DIAGNOSTIC_BUDGET_BYTES: u64 = 9;
+pub const DEFAULT_GITHUB_SYNC_POLL_INTERVAL_SECONDS: u64 = 60;
+pub const MIN_GITHUB_SYNC_POLL_INTERVAL_SECONDS: u64 = 10;
+pub const MAX_GITHUB_SYNC_POLL_INTERVAL_SECONDS: u64 = 3600;
 
 fn default_github_sync_advertise_timeout_seconds() -> u64 {
     DEFAULT_GITHUB_SYNC_ADVERTISE_TIMEOUT_SECONDS
@@ -441,6 +452,10 @@ fn default_github_sync_diagnostic_budget_bytes() -> u64 {
     DEFAULT_GITHUB_SYNC_DIAGNOSTIC_BUDGET_BYTES
 }
 
+fn default_github_sync_poll_interval_seconds() -> u64 {
+    DEFAULT_GITHUB_SYNC_POLL_INTERVAL_SECONDS
+}
+
 impl Default for GithubSyncConfig {
     fn default() -> Self {
         Self {
@@ -450,12 +465,45 @@ impl Default for GithubSyncConfig {
             ssh_host_key: String::new(),
             ssh_key_ref: String::new(),
             bindings: Vec::new(),
+            operator_tokens: Vec::new(),
             advertise_timeout_seconds: DEFAULT_GITHUB_SYNC_ADVERTISE_TIMEOUT_SECONDS,
             send_timeout_seconds: DEFAULT_GITHUB_SYNC_SEND_TIMEOUT_SECONDS,
             report_timeout_seconds: DEFAULT_GITHUB_SYNC_REPORT_TIMEOUT_SECONDS,
             exit_timeout_seconds: DEFAULT_GITHUB_SYNC_EXIT_TIMEOUT_SECONDS,
             diagnostic_budget_bytes: DEFAULT_GITHUB_SYNC_DIAGNOSTIC_BUDGET_BYTES,
+            poll_interval_seconds: DEFAULT_GITHUB_SYNC_POLL_INTERVAL_SECONDS,
         }
+    }
+}
+
+impl GithubSyncConfig {
+    /// Constant-time lookup of a presented operator token strictly within
+    /// `self.operator_tokens` (`OX-48`, Q7 AC-1/2/3).
+    ///
+    /// Never consults `git.push_tokens`, session stores, SSH keys, or
+    /// `git.push_auth = "none"` anonymous mode.
+    pub fn lookup_operator_token(&self, presented: &str) -> Option<&GithubSyncOperatorToken> {
+        use sha2::{Digest, Sha256};
+
+        if presented.is_empty() {
+            return None;
+        }
+        let presented_digest: [u8; 32] = Sha256::digest(presented.as_bytes()).into();
+        let mut matched: Option<&GithubSyncOperatorToken> = None;
+        for candidate in &self.operator_tokens {
+            if candidate.token.is_empty() {
+                continue;
+            }
+            let stored_digest: [u8; 32] = Sha256::digest(candidate.token.as_bytes()).into();
+            let mut diff = 0u8;
+            for (a, b) in presented_digest.iter().zip(stored_digest.iter()) {
+                diff |= a ^ b;
+            }
+            if diff == 0 && matched.is_none() {
+                matched = Some(candidate);
+            }
+        }
+        matched
     }
 }
 
@@ -468,6 +516,94 @@ pub struct GithubSyncBinding {
     pub path: String,
     #[serde(default)]
     pub remote: String,
+}
+
+/// Closed set of operator actions authorized by `[[github_sync.operator_tokens]]`
+/// (`plan-20260920` `OX-03`, Q7 AC-2).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum GithubSyncOperatorAction {
+    Status,
+    Abort,
+    CursorReset,
+    Force,
+}
+
+impl GithubSyncOperatorAction {
+    pub const ALL: [Self; 4] = [Self::Status, Self::Abort, Self::CursorReset, Self::Force];
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "status" => Some(Self::Status),
+            "abort" => Some(Self::Abort),
+            "cursor_reset" => Some(Self::CursorReset),
+            "force" => Some(Self::Force),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Status => "status",
+            Self::Abort => "abort",
+            Self::CursorReset => "cursor_reset",
+            Self::Force => "force",
+        }
+    }
+}
+
+/// Named operator token for `[github_sync]` control commands (`OX-03`, Q7 AC-1/2).
+///
+/// Fail-closed by construction:
+/// - `bindings = ["*"]` covers every configured binding id, but NEVER implies
+///   any action.
+/// - Omitted or empty `actions` denies every action.
+/// - Omitted or empty `bindings` denies every binding.
+/// - `Debug` always redacts `token` so raw secrets never appear in diagnostics.
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq, Default)]
+pub struct GithubSyncOperatorToken {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub token: String,
+    #[serde(default)]
+    pub bindings: Vec<String>,
+    #[serde(default)]
+    pub actions: Vec<String>,
+}
+
+impl std::fmt::Debug for GithubSyncOperatorToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GithubSyncOperatorToken")
+            .field("name", &self.name)
+            .field("token", &"[REDACTED]")
+            .field("bindings", &self.bindings)
+            .field("actions", &self.actions)
+            .finish()
+    }
+}
+
+impl GithubSyncOperatorToken {
+    /// Returns true iff `binding_id` is explicitly covered by `self.bindings`
+    /// (exact match or `"*"`). Empty `bindings` denies all bindings.
+    pub fn allows_binding(&self, binding_id: &str) -> bool {
+        self.bindings
+            .iter()
+            .any(|entry| entry == "*" || entry == binding_id)
+    }
+
+    /// Returns true iff `action` is explicitly listed in `self.actions`.
+    /// `bindings = ["*"]` never implies any action; empty `actions` denies all.
+    pub fn allows_action(&self, action: GithubSyncOperatorAction) -> bool {
+        self.actions
+            .iter()
+            .any(|entry| GithubSyncOperatorAction::parse(entry) == Some(action))
+    }
+
+    /// Returns true iff BOTH `binding_id` and `action` are in scope (`OX-03`).
+    pub fn authorizes(&self, binding_id: &str, action: GithubSyncOperatorAction) -> bool {
+        self.allows_binding(binding_id) && self.allows_action(action)
+    }
 }
 
 /// OCI Distribution (container registry) settings (ADR-DR-01).

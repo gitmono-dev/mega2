@@ -46,6 +46,7 @@ ctrlc = "3.5.2"
 directories = "6.0.0"
 ed25519-dalek = { version = "3.0.0", features = ["pkcs8"] }
 envsubst = "0.2.1"
+flate2 = "1.1.10"
 futures = "0.3.34"
 git-internal = "0.10.2"
 # Shared MST/2 wire codec (specs 03/05/06/07). Registry crate 0.3.1

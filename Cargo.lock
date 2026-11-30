@@ -4171,6 +4171,7 @@ dependencies = [
  "ed25519-dalek 3.0.0",
  "envsubst",
  "fastcdc",
+ "flate2",
  "futures",
  "git-internal",
  "hex",
