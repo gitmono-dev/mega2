@@ -270,7 +270,7 @@ fn scope_matches_type(event: &CommittedEvent) -> bool {
             EventType::RepoPush,
             EventSource::Git,
             EventScope::Git { .. },
-            EventData::RepoPush { .. }
+            _
         ) | (
             EventType::GithubSyncStateChanged,
             EventSource::Git,
@@ -280,17 +280,17 @@ fn scope_matches_type(event: &CommittedEvent) -> bool {
             EventType::OciManifestPublished,
             EventSource::Oci,
             EventScope::Oci { .. },
-            EventData::OciManifestPublished { .. }
+            _
         ) | (
             EventType::LfsObjectUploaded,
             EventSource::Lfs,
             EventScope::LfsUnscoped,
-            EventData::LfsObjectUploaded { .. }
+            _
         ) | (
             EventType::LfsMediaFinalized,
             EventSource::Lfs,
             EventScope::Media { .. },
-            EventData::LfsMediaFinalized { .. }
+            _
         )
     )
 }
