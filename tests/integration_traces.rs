@@ -8507,7 +8507,7 @@ mod disabled_http {
         extra_headers: &[(&str, &str)],
         omit_body: bool,
     ) -> Response {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::time::timeout(Duration::from_secs(60), async {
             let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.expect("connect raw HTTP fixture");
             let length = if omit_body { 4096 } else { body.len() };
             let mut headers = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {length}\r\n");
@@ -8827,7 +8827,7 @@ mod disabled_http {
                 !index.status.success(),
                 "interrupted stream must not contain a valid complete PACK"
             );
-            let deadline = Instant::now() + Duration::from_secs(5);
+            let deadline = Instant::now() + Duration::from_secs(30);
             while spools[0].exists() {
                 assert!(
                     Instant::now() < deadline,

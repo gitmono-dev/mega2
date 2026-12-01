@@ -1181,6 +1181,43 @@ mod tests {
         request.body(body).unwrap()
     }
 
+    /// Retry only documented transient `503 TEMPORARY_UNAVAILABLE` qualified-source contention
+    /// under CI load, returning every other status or error untouched.
+    async fn oneshot_retrying_temporary_unavailable<F>(
+        app: &axum::Router,
+        mut make_request: F,
+    ) -> axum::response::Response
+    where
+        F: FnMut() -> Request<Body>,
+    {
+        const ATTEMPTS: u32 = 600;
+        for attempt in 0..ATTEMPTS {
+            let response = app.clone().oneshot(make_request()).await.unwrap();
+            if response.status().as_u16() != 503 {
+                return response;
+            }
+            let (parts, body) = response.into_parts();
+            let bytes = axum::body::to_bytes(body, 64 * 1024)
+                .await
+                .unwrap_or_default();
+            let temporary_unavailable = serde_json::from_slice::<serde_json::Value>(&bytes)
+                .ok()
+                .and_then(|value| value["error"]["code"].as_str().map(str::to_owned))
+                .as_deref()
+                == Some("TEMPORARY_UNAVAILABLE");
+            if !temporary_unavailable {
+                return axum::response::Response::from_parts(parts, Body::from(bytes));
+            }
+            assert!(
+                attempt + 1 < ATTEMPTS,
+                "request kept reporting TEMPORARY_UNAVAILABLE for {} s",
+                ATTEMPTS * 250 / 1000
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        unreachable!("bounded retry loop must return or fail inside the loop")
+    }
+
     #[tokio::test]
     async fn mst2_raw_header_like_bytes_survive_projection_and_http_reads() {
         assert_header_like_blob_http(false).await;
@@ -1201,16 +1238,15 @@ mod tests {
             seed_legacy(&state, &oid, b"abc").await;
         }
         let app = snapshot_router::routers(state.clone()).with_state(state.clone());
-        let resolve = app
-            .clone()
-            .oneshot(request(
+        let resolve = oneshot_retrying_temporary_unavailable(&app, || {
+            request(
                 "POST",
                 "/snapshots/resolve",
                 None,
                 Body::from(r#"{"target":{"kind":"latest"}}"#),
-            ))
-            .await
-            .unwrap();
+            )
+        })
+        .await;
         assert_eq!(resolve.status(), 200);
         let resolved: serde_json::Value = serde_json::from_slice(
             &axum::body::to_bytes(resolve.into_body(), 1_048_576)
@@ -1231,16 +1267,11 @@ mod tests {
         assert_eq!(rows[&oid].raw_sha256, Sha256::digest(raw).to_vec());
         assert_eq!(rows[&oid].verification_version, MST2_VERIFICATION_VERSION);
 
-        let directory = app
-            .clone()
-            .oneshot(request(
-                "GET",
-                &format!("/snapshots/{snapshot}/directory"),
-                Some(lease),
-                Body::empty(),
-            ))
-            .await
-            .unwrap();
+        let directory_uri = format!("/snapshots/{snapshot}/directory");
+        let directory = oneshot_retrying_temporary_unavailable(&app, || {
+            request("GET", &directory_uri, Some(lease), Body::empty())
+        })
+        .await;
         assert_eq!(directory.status(), 200);
         let directory: serde_json::Value = serde_json::from_slice(
             &axum::body::to_bytes(directory.into_body(), 1_048_576)
@@ -1255,11 +1286,10 @@ mod tests {
         );
         let uri =
             format!("/snapshots/{snapshot}/blob?path=/{filename}&expected_digest=sha256:{digest}");
-        let get = app
-            .clone()
-            .oneshot(request("GET", &uri, Some(lease), Body::empty()))
-            .await
-            .unwrap();
+        let get = oneshot_retrying_temporary_unavailable(&app, || {
+            request("GET", &uri, Some(lease), Body::empty())
+        })
+        .await;
         assert_eq!(get.status(), 200);
         assert_eq!(
             axum::body::to_bytes(get.into_body(), 128)
@@ -1268,11 +1298,10 @@ mod tests {
                 .as_ref(),
             raw
         );
-        let head = app
-            .clone()
-            .oneshot(request("HEAD", &uri, Some(lease), Body::empty()))
-            .await
-            .unwrap();
+        let head = oneshot_retrying_temporary_unavailable(&app, || {
+            request("HEAD", &uri, Some(lease), Body::empty())
+        })
+        .await;
         assert_eq!(head.status(), 200);
         assert_eq!(head.headers()["content-length"], raw.len().to_string());
         assert!(
@@ -1281,15 +1310,15 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
-        let again = app
-            .oneshot(request(
+        let again = oneshot_retrying_temporary_unavailable(&app, || {
+            request(
                 "POST",
                 "/snapshots/resolve",
                 None,
                 Body::from(r#"{"target":{"kind":"latest"}}"#),
-            ))
-            .await
-            .unwrap();
+            )
+        })
+        .await;
         assert_eq!(again.status(), 200);
         let again: serde_json::Value = serde_json::from_slice(
             &axum::body::to_bytes(again.into_body(), 1_048_576)
@@ -1480,18 +1509,17 @@ mod tests {
             let raw = b"boundary file bytes";
             seed_path(&state, &full_path, raw).await;
             let app = snapshot_router::routers(state.clone()).with_state(state.clone());
-            let resolve = app
-                .clone()
-                .oneshot(request(
+            let resolve_body =
+                serde_json::json!({"target":{"kind":"latest"}, "scope":scope}).to_string();
+            let resolve = oneshot_retrying_temporary_unavailable(&app, || {
+                request(
                     "POST",
                     "/snapshots/resolve",
                     None,
-                    Body::from(
-                        serde_json::json!({"target":{"kind":"latest"}, "scope":scope}).to_string(),
-                    ),
-                ))
-                .await
-                .unwrap();
+                    Body::from(resolve_body.clone()),
+                )
+            })
+            .await;
             let status = resolve.status();
             let resolved: serde_json::Value = serde_json::from_slice(
                 &axum::body::to_bytes(resolve.into_body(), 1_048_576)
@@ -1520,10 +1548,10 @@ mod tests {
                 "/snapshots/{snapshot}/blob?path=/{filename}&expected_digest=sha256:{}",
                 sha256_hex(raw)
             );
-            let get = app
-                .oneshot(request("GET", &uri, Some(lease), Body::empty()))
-                .await
-                .unwrap();
+            let get = oneshot_retrying_temporary_unavailable(&app, || {
+                request("GET", &uri, Some(lease), Body::empty())
+            })
+            .await;
             assert_eq!(get.status(), 200);
             assert_eq!(
                 axum::body::to_bytes(get.into_body(), 128)

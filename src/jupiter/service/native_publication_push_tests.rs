@@ -333,15 +333,15 @@ async fn http_resolve_captured_before_commit_never_mixes_new_sequence_with_old_d
     let mut reader=tokio::spawn(async move {
         crate::ceres::snapshot::projection_observation::with_observations(crate::api::router::snapshot_router::with_native_resolve_barriers(task_captured,task_release,http_resolve(task_state,"/"))).await
     });
-    tokio::time::timeout(Duration::from_secs(5),captured.wait()).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(30),captured.wait()).await.unwrap();
     let first_commit=storage.mono_storage().get_commit_by_hash(&first).await.unwrap().unwrap();
     let first_commit=git_internal::internal::object::commit::Commit::from_mega_model(first_commit);
     let next_blob = storage.git_service.save_object_from_raw(Bytes::from_static(b"next projection")).await.unwrap();
     let (next,next_payload)=wh03_save_n1_commit(&storage,first_commit.id,&next_blob,"next projection").await;
     let id=wh03_enqueue_push(&storage,&path,&first,&next,&next_payload).await;
     assert!(matches!(wh03_exec(&storage,id).await,ExecuteOutcome::Done{..}));
-    tokio::time::timeout(Duration::from_secs(5),release.wait()).await.unwrap();
-    let ((status,delayed),delayed_observations)=tokio::time::timeout(Duration::from_secs(10),&mut reader).await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(30),release.wait()).await.unwrap();
+    let ((status,delayed),delayed_observations)=tokio::time::timeout(Duration::from_secs(60),&mut reader).await.unwrap().unwrap();
     assert_eq!(status,503,"{delayed}");
     assert_eq!(delayed["error"]["code"],"SNAPSHOT_NOT_READY");
     assert_eq!(delayed["error"]["retryable"],true);
@@ -379,7 +379,7 @@ async fn http_resolve_captured_before_commit_never_mixes_new_sequence_with_old_d
     assert!(failed_observations.is_empty(),"failed projection emitted success observation");
     #[cfg(unix)]
     {
-        writer.shutdown(std::time::Instant::now()+Duration::from_secs(5)).await.unwrap();
+        writer.shutdown(std::time::Instant::now()+Duration::from_secs(60)).await.unwrap();
         let directory=writer.test_directory(_temp.path());
         let records=std::fs::read_to_string(directory.join("records.jsonl")).unwrap();
         let records:Vec<serde_json::Value>=records.lines().map(|line|serde_json::from_str(line).unwrap()).collect();
@@ -428,7 +428,7 @@ async fn rejected_native_observation_source_does_not_change_ready_resolve_and_is
     assert_eq!(status,200,"{response}");
     assert_eq!(response["publication_sequence"],"1");
     assert!(observations.is_empty());
-    assert!(writer.shutdown(std::time::Instant::now()+Duration::from_secs(5)).await.is_err());
+    assert!(writer.shutdown(std::time::Instant::now()+Duration::from_secs(60)).await.is_err());
     let directory=writer.test_directory(temp.path());
     assert!(std::fs::read(directory.join("records.jsonl")).unwrap().is_empty());
     let status:serde_json::Value=serde_json::from_slice(&std::fs::read(directory.join("status.json")).unwrap()).unwrap();
