@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use mst2_codec::metapage::{Entry, EntryKind};
-use sea_orm::Database;
 use sea_orm_migration::MigratorTrait;
 
 use super::{
@@ -12,6 +11,7 @@ use crate::{
     ceres::snapshot::retention_dag::MetadataDagBuilder,
     jupiter::{
         migration::Migrator,
+        storage::init::postgres_connection,
         tests::{TestSchemaGuard, test_db_config},
     },
 };
@@ -36,9 +36,9 @@ fn prepared() -> PreparedNativeMetadataRetention {
 async fn fixture() -> (DatabaseConnection, DatabaseConnection, TestSchemaGuard) {
     let temp = tempfile::tempdir().unwrap();
     let (config, schema) = test_db_config(temp.path()).await;
-    let first = Database::connect(config.db_url.clone()).await.unwrap();
+    let first = postgres_connection(&config).await.unwrap();
     Migrator::up(&first, None).await.unwrap();
-    let second = Database::connect(config.db_url).await.unwrap();
+    let second = postgres_connection(&config).await.unwrap();
     (first, second, schema)
 }
 

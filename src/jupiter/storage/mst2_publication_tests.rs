@@ -949,7 +949,7 @@ async fn sigkill_recovery_and_commit_without_response_use_original_receipt() {
             mono.publication_sequence("/").await.unwrap(),
             i64::from(committed)
         );
-        let retry_db = sea_orm::Database::connect(config.db_url.as_str())
+        let retry_db = crate::jupiter::storage::init::postgres_connection(&config)
             .await
             .unwrap();
         let retry_mono = MonoStorage {
@@ -1048,7 +1048,7 @@ async fn noop_sigkill_and_lost_commit_response_never_create_a_publication() {
             txn.commit().await.unwrap();
         }
         // Reconnect after the worker died; committed no-op identity survives a later root.
-        let retry_db = sea_orm::Database::connect(config.db_url.as_str())
+        let retry_db = crate::jupiter::storage::init::postgres_connection(&config)
             .await
             .unwrap();
         let retry_mono = MonoStorage {

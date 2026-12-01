@@ -37,9 +37,19 @@ filter = 'kind(test) | (kind(lib) & test(/^jupiter::(storage::trace_object_stora
 test-group = 'it-serial'
 
 [[profile.default.overrides]]
-# These parents re-run a database test in child processes (`db_cleanup_repro`
-# starts 16 at once), so one of them takes the whole `pg` lane.
-filter = 'kind(lib) & test(/^jupiter::tests::schema_guard_tests::(db_cleanup_repro|db_cleanup_parallel_parent|db_namespace_pid_reuse_parent)$/)'
+# `db_cleanup_repro` spawns 16 child processes at once (64 DB clones and drops),
+# which exceeds the combined concurrency of `pg`, `git-cli`, and `it-serial`.
+# Keep it in `@global` with `threads-required = "num-cpus"` so its 16 lockstep
+# children run exclusively on the shared Postgres container without contending
+# with full-service integration tests on the CI runner.
+filter = 'kind(lib) & test(=jupiter::tests::schema_guard_tests::db_cleanup_repro)'
+test-group = '@global'
+threads-required = "num-cpus"
+
+[[profile.default.overrides]]
+# These parents re-run a database test in child processes, so one of them takes
+# the whole `pg` lane.
+filter = 'kind(lib) & test(/^jupiter::tests::schema_guard_tests::(db_cleanup_parallel_parent|db_namespace_pid_reuse_parent)$/)'
 test-group = 'pg'
 threads-required = 4
 

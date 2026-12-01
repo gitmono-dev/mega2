@@ -466,7 +466,7 @@ fn seed_target_secret(case: &MediaCase, off_binary: &Path) {
             db_url = "{}"
             max_connection = 4
             min_connection = 1
-            acquire_timeout = 60
+            acquire_timeout = 120
             connect_timeout = 60
             sqlx_logging = false
             "#,
@@ -519,17 +519,20 @@ fn seed_target_secret(case: &MediaCase, off_binary: &Path) {
         .write_all(HMAC_VALUE.as_bytes())
         .expect("write stdin");
     drop(child.stdin.take());
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(180);
     let status = loop {
         if let Some(status) = child.try_wait().expect("poll secret set") {
             break status;
         }
-        assert!(
-            Instant::now() < deadline,
-            "config secret set did not finish within the bound:\nstdout:\n{}\nstderr:\n{}",
-            read_log(&out_path),
-            read_log(&err_path),
-        );
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "config secret set did not finish within the bound:\nstdout:\n{}\nstderr:\n{}",
+                read_log(&out_path),
+                read_log(&err_path),
+            );
+        }
         sleep(Duration::from_millis(100));
     };
     assert!(

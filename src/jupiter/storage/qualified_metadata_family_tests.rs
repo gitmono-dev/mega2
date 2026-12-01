@@ -1,7 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
 use mst2_codec::metapage::{Entry, EntryKind, Page, page_id};
-use sea_orm::Database;
 use sea_orm_migration::MigratorTrait;
 
 use super::*;
@@ -362,9 +361,13 @@ async fn q_actual_schema_rr_temp_shadow_and_admitted_ledgers_keep_their_guards()
 async fn provisioning_locks_candidate_and_registered_union_in_uuid_order() {
     let temp = tempfile::tempdir().unwrap();
     let (config, _guard) = crate::jupiter::tests::test_unprovisioned_db_config(temp.path()).await;
-    let core = Database::connect(config.db_url.clone()).await.unwrap();
+    let core = crate::jupiter::storage::init::postgres_connection(&config)
+        .await
+        .unwrap();
     Migrator::up(&core, None).await.unwrap();
-    let other = Database::connect(config.db_url).await.unwrap();
+    let other = crate::jupiter::storage::init::postgres_connection(&config)
+        .await
+        .unwrap();
     let captured = captured_core(&core).await.unwrap();
     let candidate = "00000000-0000-4000-8000-000000000001";
     let schema = format!("mst2q_{}", candidate.replace('-', ""));
@@ -474,7 +477,9 @@ async fn first_registration_cannot_self_sign_a_minimal_or_half_installed_family(
         let temp = tempfile::tempdir().unwrap();
         let (config, _guard) =
             crate::jupiter::tests::test_unprovisioned_db_config(temp.path()).await;
-        let core = Database::connect(config.db_url).await.unwrap();
+        let core = crate::jupiter::storage::init::postgres_connection(&config)
+            .await
+            .unwrap();
         Migrator::up(&core, None).await.unwrap();
         let captured = captured_core(&core).await.unwrap();
         let candidate = uuid::Uuid::new_v4().to_string();

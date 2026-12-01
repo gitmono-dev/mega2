@@ -47,9 +47,13 @@ async fn fixture() -> (
 ) {
     let temp = tempfile::TempDir::new().unwrap();
     let (config, schema) = test_db_config(temp.path()).await;
-    let first = Database::connect(config.db_url.clone()).await.unwrap();
+    let first = crate::jupiter::storage::init::postgres_connection(&config)
+        .await
+        .unwrap();
     Migrator::up(&first, None).await.unwrap();
-    let second = Database::connect(config.db_url.clone()).await.unwrap();
+    let second = crate::jupiter::storage::init::postgres_connection(&config)
+        .await
+        .unwrap();
     (first, second, schema, config.db_url)
 }
 

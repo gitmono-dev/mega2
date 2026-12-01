@@ -71,12 +71,37 @@ impl Drop for TestDatabase {
         let name = self.name.clone();
         with_runtime(async move {
             if let Ok(db) = Database::connect(&admin_url).await {
+                // Avoid `DROP DATABASE ... WITH (FORCE)`: PostgreSQL's FORCE
+                // path waits on every backend that is still starting cluster-wide,
+                // deadlocking concurrent tests on other databases.
                 let _ = db
-                    .execute_raw(Statement::from_string(
-                        DatabaseBackend::Postgres,
-                        format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"),
+                    .execute_unprepared(&format!(
+                        "ALTER DATABASE {name} WITH ALLOW_CONNECTIONS false"
                     ))
                     .await;
+                let terminate_sql = format!(
+                    "SELECT pg_terminate_backend(pid, 0) FROM pg_stat_activity \
+                     WHERE datname = '{name}' AND pid <> pg_backend_pid()"
+                );
+                let _ = db.execute_unprepared(&terminate_sql).await;
+                let _ = db.execute_unprepared("SET statement_timeout = '5s'").await;
+                let drop_sql = format!("DROP DATABASE IF EXISTS {name}");
+                let mut dropped = db.execute_unprepared(&drop_sql).await;
+                for _ in 0..20 {
+                    if dropped.is_ok() {
+                        break;
+                    }
+                    let text = format!("{dropped:?}");
+                    if !text.contains("being accessed by other users")
+                        && !text.contains("statement timeout")
+                        && !text.contains("canceling statement")
+                    {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                    let _ = db.execute_unprepared(&terminate_sql).await;
+                    dropped = db.execute_unprepared(&drop_sql).await;
+                }
             }
         });
     }

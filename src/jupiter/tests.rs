@@ -2013,6 +2013,8 @@ mod schema_guard_tests {
         }
     }
 
+    const DB_CLEANUP_REPRO_CHILD_TIMEOUT_SECS: u64 = 300;
+
     #[test]
     fn db_cleanup_repro() {
         let parent_pid = std::process::id();
@@ -2037,7 +2039,7 @@ mod schema_guard_tests {
                 "parent_pid": parent_pid, "parent_start": parent_start,
                 "raw_log_dir": artifacts, "baseline_admin_closed": true,
                 "child_case": DB_CLEANUP_REPRO_CASE, "child_count": 16,
-                "child_timeout_seconds": 120, "blocked_pids": [],
+                "child_timeout_seconds": DB_CLEANUP_REPRO_CHILD_TIMEOUT_SECS, "blocked_pids": [],
                 "unix_pid_collision_gate": false,
             }),
         )
@@ -2086,7 +2088,10 @@ mod schema_guard_tests {
                     .child
                     .try_wait()
                     .expect("FIX_MTR14_REPRO_SETUP: wait child");
-                if child.status.is_none() && child.started.elapsed() >= Duration::from_secs(120) {
+                if child.status.is_none()
+                    && child.started.elapsed()
+                        >= Duration::from_secs(DB_CLEANUP_REPRO_CHILD_TIMEOUT_SECS)
+                {
                     child.timed_out = true;
                     child
                         .child
@@ -2117,10 +2122,32 @@ mod schema_guard_tests {
                 std::thread::sleep(Duration::from_millis(10));
             }
         }
-        assert!(
-            children.iter().all(|child| child.one_pass == Some(true)),
-            "FIX_MTR14_REPRO_CHILD_FAILURE: all 16 children must exit normally with exactly one pass"
-        );
+        if !children.iter().all(|child| child.one_pass == Some(true)) {
+            let diagnostics = children
+                .iter()
+                .enumerate()
+                .filter(|(_, child)| child.one_pass != Some(true))
+                .take(4)
+                .map(|(index, child)| {
+                    let stdout = std::fs::read_to_string(child.raw_log_dir.join("stdout.log"))
+                        .unwrap_or_default();
+                    let stderr = std::fs::read_to_string(child.raw_log_dir.join("stderr.log"))
+                        .unwrap_or_default();
+                    format!(
+                        "child-{index:02}(pid={}, timed_out={}, status={:?}): stdout={:?} stderr={:?}",
+                        child.child.id(),
+                        child.timed_out,
+                        child.status,
+                        stdout.chars().take(400).collect::<String>(),
+                        stderr.chars().take(400).collect::<String>(),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            panic!(
+                "FIX_MTR14_REPRO_CHILD_FAILURE: all 16 children must exit normally with exactly one pass\n{diagnostics}"
+            );
+        }
         let prefixes = children
             .iter()
             .map(|child| format!("mega2_test_{}_", child.child.id()))

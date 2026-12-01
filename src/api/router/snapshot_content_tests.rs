@@ -1057,6 +1057,26 @@ impl Fixture {
         .await
     }
 
+    /// Retry only transient `503 TEMPORARY_UNAVAILABLE` qualified-source contention, leaving
+    /// fault-injected terminal errors (`502 INTEGRITY_ERROR`, `503 OBJECT_UNAVAILABLE`, etc.)
+    /// untouched. Resets object-read counters before each retry attempt so callers can still
+    /// strictly assert the definitive attempt's read counts.
+    async fn send_retrying_temporary_unavailable<F: Fn() -> Body>(
+        &self,
+        method: &str,
+        suffix: &str,
+        make_body: F,
+    ) -> Response {
+        retrying_temporary_unavailable(
+            || {
+                let body = make_body();
+                async move { self.send(method, suffix, body).await }
+            },
+            || self.counts.reset(),
+        )
+        .await
+    }
+
     /// FIX-OX-26: the same bounded retry for tests that build a request and drive it through
     /// `app.clone().oneshot(...)`. The qualified serving path documents its `55P03`-derived
     /// `503 TEMPORARY_UNAVAILABLE` ("qualified source is being updated; retry the operation") as
@@ -1202,6 +1222,39 @@ where
             "request kept reporting its documented transient state for {} s",
             ATTEMPTS * 250 / 1000
         );
+    }
+    unreachable!("bounded retry loop must return or fail inside the loop")
+}
+
+async fn retrying_temporary_unavailable<F, Fut, R>(mut make: F, mut on_retry: R) -> Response
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Response>,
+    R: FnMut(),
+{
+    const ATTEMPTS: u32 = 600;
+    for attempt in 0..ATTEMPTS {
+        let response = make().await;
+        if response.status().as_u16() != 503 {
+            return response;
+        }
+        let (parts, body) = response.into_parts();
+        let bytes = to_bytes(body, 64 * 1024).await.unwrap_or_default();
+        let temporary_unavailable = serde_json::from_slice::<Value>(&bytes)
+            .ok()
+            .and_then(|value| value["error"]["code"].as_str().map(str::to_owned))
+            .as_deref()
+            == Some("TEMPORARY_UNAVAILABLE");
+        if !temporary_unavailable {
+            return Response::from_parts(parts, Body::from(bytes));
+        }
+        assert!(
+            attempt + 1 < ATTEMPTS,
+            "request kept reporting TEMPORARY_UNAVAILABLE for {} s",
+            ATTEMPTS * 250 / 1000
+        );
+        on_retry();
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
     unreachable!("bounded retry loop must return or fail inside the loop")
 }
@@ -2088,7 +2141,7 @@ async fn mst2_fixed_cold_corrupt_or_missing_bodies_publish_no_projection_and_ret
         };
         error(
             fixture
-                .send("GET", "chunk-map?path=/file", Body::empty())
+                .send_retrying_temporary_unavailable("GET", "chunk-map?path=/file", Body::empty)
                 .await,
             status,
             code,

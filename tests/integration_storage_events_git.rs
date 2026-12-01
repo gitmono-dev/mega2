@@ -562,7 +562,7 @@ fn seed_storage_events_hmac(case: &GitCase, value: &str) {
             db_url = "{}"
             max_connection = 4
             min_connection = 1
-            acquire_timeout = 60
+            acquire_timeout = 120
             connect_timeout = 60
             sqlx_logging = false
             "#,
@@ -605,9 +605,11 @@ fn seed_storage_events_hmac(case: &GitCase, value: &str) {
         .expect("stdin pipe")
         .write_all(value.as_bytes())
         .expect("write stdin");
-    // Close stdin so `--value-stdin` sees EOF, then wait with a bound.
+    // Close stdin so `--value-stdin` sees EOF, then wait with a bound strictly
+    // above the bootstrap DB acquire/connect timeout so real DB errors surface
+    // on stderr instead of being killed silently under CI load.
     drop(child.stdin.take());
-    let deadline = Instant::now() + Duration::from_secs(60);
+    let deadline = Instant::now() + Duration::from_secs(180);
     let status = loop {
         if let Some(status) = child.try_wait().expect("poll secret set") {
             break status;
@@ -615,7 +617,11 @@ fn seed_storage_events_hmac(case: &GitCase, value: &str) {
         if Instant::now() >= deadline {
             let _ = child.kill();
             let _ = child.wait();
-            panic!("config secret set did not finish within the bound");
+            panic!(
+                "config secret set did not finish within the bound:\nstdout:\n{}\nstderr:\n{}",
+                read_log(&out_path),
+                read_log(&err_path),
+            );
         }
         sleep(Duration::from_millis(100));
     };
