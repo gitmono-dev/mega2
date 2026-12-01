@@ -2872,7 +2872,7 @@ fn authz_json_with_admins(admins: &[&str]) -> Vec<u8> {
                 "parents": []
             }
         },
-        "merge_requests": {},
+        "changelists": {},
         "issues": {}
     });
     serde_json::to_vec_pretty(&json).expect("serialize authz json")
@@ -3181,7 +3181,7 @@ fn expected_mega_cedar_json_bytes() -> Vec<u8> {
                 "parents": []
             }
         },
-        "merge_requests": {},
+        "changelists": {},
         "issues": {}
     });
     serde_json::to_string_pretty(&json)
