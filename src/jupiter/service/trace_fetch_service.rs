@@ -858,7 +858,10 @@ mod tests {
 
         async fn cleanup(mut self) {
             use futures::{StreamExt, stream};
-            use object_store::{ClientOptions, ObjectStore, aws::AmazonS3Builder};
+            use object_store::{
+                BackoffConfig, ClientOptions, ObjectStore, ObjectStoreExt, RetryConfig,
+                aws::AmazonS3Builder,
+            };
 
             self.proxy.release.cancel();
             let paths: Vec<_> = self
@@ -875,7 +878,9 @@ mod tests {
                 // Batch-delete directly against upstream RustFS rather than sending
                 // hundreds of sequential single-object POST ?delete calls through the
                 // single-threaded test proxy, which can exceed the 30s default timeout
-                // under concurrent CI RustFS load.
+                // under concurrent CI RustFS load. Match production S3Compatible retry
+                // settings and fall back to individual deletes for any keys that fail
+                // inside a batch DeleteObjects XML response (e.g. ServiceUnavailable).
                 let direct = AmazonS3Builder::new()
                     .with_region("us-east-1")
                     .with_bucket_name("mega2")
@@ -886,35 +891,85 @@ mod tests {
                     .with_client_options(
                         ClientOptions::new()
                             .with_allow_http(true)
-                            .with_timeout(std::time::Duration::from_secs(60)),
+                            .with_timeout(std::time::Duration::from_secs(120)),
                     )
+                    .with_retry(RetryConfig {
+                        backoff: BackoffConfig {
+                            init_backoff: std::time::Duration::from_millis(500),
+                            max_backoff: std::time::Duration::from_secs(15),
+                            base: 2.0,
+                        },
+                        max_retries: 10,
+                        retry_timeout: std::time::Duration::from_secs(180),
+                    })
                     .build()
                     .expect("direct RustFS cleanup client");
+                let mut remaining: std::collections::BTreeSet<_> = paths.into_iter().collect();
                 let mut last_err = None;
-                for attempt in 0..3 {
-                    let locations = stream::iter(paths.clone().into_iter().map(Ok)).boxed();
+                for attempt in 0..3u64 {
+                    if remaining.is_empty() {
+                        break;
+                    }
+                    let batch: Vec<_> = remaining.iter().cloned().collect();
+                    let locations = stream::iter(batch.into_iter().map(Ok)).boxed();
                     let mut results = direct.delete_stream(locations);
-                    let mut failed = None;
+                    let mut batch_err = None;
                     while let Some(res) = results.next().await {
                         match res {
-                            Ok(_) | Err(object_store::Error::NotFound { .. }) => {}
+                            Ok(deleted) => {
+                                remaining.remove(&deleted);
+                            }
+                            Err(object_store::Error::NotFound { .. }) => {}
                             Err(err) => {
-                                failed = Some(err);
-                                break;
+                                batch_err = Some(err);
                             }
                         }
                     }
-                    if let Some(err) = failed {
+                    if let Some(err) = batch_err {
                         last_err = Some(err);
-                        tokio::time::sleep(std::time::Duration::from_millis(250 * (attempt + 1)))
+                        if !remaining.is_empty() {
+                            tokio::time::sleep(std::time::Duration::from_millis(
+                                500 * (attempt + 1),
+                            ))
                             .await;
+                        }
                     } else {
+                        remaining.clear();
                         last_err = None;
                         break;
                     }
                 }
-                if let Some(err) = last_err {
-                    panic!("RustFS fixture cleanup failed after retries: {err}");
+                if !remaining.is_empty() {
+                    for attempt in 0..10u32 {
+                        let pending: Vec<_> = remaining.iter().cloned().collect();
+                        let mut round_err = None;
+                        for path in pending {
+                            match direct.delete(&path).await {
+                                Ok(()) | Err(object_store::Error::NotFound { .. }) => {
+                                    remaining.remove(&path);
+                                }
+                                Err(err) => {
+                                    round_err = Some(err);
+                                }
+                            }
+                        }
+                        if remaining.is_empty() {
+                            last_err = None;
+                            break;
+                        }
+                        if let Some(err) = round_err {
+                            last_err = Some(err);
+                        }
+                        let backoff_ms = (500u64 << attempt.min(3)).min(5_000);
+                        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                    }
+                }
+                if !remaining.is_empty() {
+                    panic!(
+                        "RustFS fixture cleanup failed after retries ({} objects remaining): {:?}",
+                        remaining.len(),
+                        last_err
+                    );
                 }
             }
             self.shutdown.cancel();
