@@ -500,19 +500,8 @@ async fn first_registration_cannot_self_sign_a_minimal_or_half_installed_family(
         ))
         .await
         .unwrap();
-        txn.execute_unprepared(&format!("CREATE SCHEMA {}", identifier(&schema)))
+        let oid = create_qualified_schema_with_safe_oid(&txn, &schema)
             .await
-            .unwrap();
-        let oid: i64 = txn
-            .query_one_raw(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                "SELECT oid::bigint FROM pg_catalog.pg_namespace WHERE nspname=$1",
-                [schema.clone().into()],
-            ))
-            .await
-            .unwrap()
-            .unwrap()
-            .try_get_by_index(0)
             .unwrap();
         if complete {
             txn.execute_unprepared(&render_family(
@@ -685,17 +674,9 @@ async fn random_q_templates_have_one_trusted_shape_and_changed_composite_signatu
         let schema = format!("mst2q_{}", namespace.replace('-', ""));
         let storage = uuid::Uuid::new_v4().to_string();
         let txn = core.begin().await.unwrap();
-        txn.execute_unprepared(&format!("CREATE SCHEMA {}", identifier(&schema)))
+        let oid = create_qualified_schema_with_safe_oid(&txn, &schema)
             .await
             .unwrap();
-        let oid = count(
-            &txn,
-            &format!(
-                "SELECT oid::bigint FROM pg_catalog.pg_namespace WHERE nspname={}",
-                literal(&schema),
-            ),
-        )
-        .await;
         txn.execute_unprepared(&render_family(
             &captured.0,
             captured.1,
@@ -857,5 +838,42 @@ async fn fresh_q_core_authority_exempts_only_exact_q_ri_and_restart_keeps_full_c
         );
         txn.rollback().await.unwrap();
         assert_eq!(registered(&core, &captured).await.unwrap(), Some(namespace));
+    }
+}
+
+#[test]
+fn q_oid_literal_collision_guard_covers_all_family_and_captured_literals() {
+    for colliding in [40_000, 40_001, 100_640, 100_644, 100_664, 100_755, 120_000] {
+        assert!(
+            q_oid_collides_with_shape_literals(colliding),
+            "expected OID {colliding} to be flagged as colliding with Q SQL literal"
+        );
+    }
+    for safe in [16_384, 20_001, 39_999, 40_002, 100_645, 2_000_100] {
+        assert!(
+            !q_oid_collides_with_shape_literals(safe),
+            "expected OID {safe} not to be flagged as colliding"
+        );
+    }
+    let mut doubled = std::collections::BTreeSet::new();
+    collect_quoted_integer_literals("SELECT ''40000'' || '40001' || '040002'", &mut doubled);
+    assert!(doubled.contains(&40_000));
+    assert!(doubled.contains(&40_001));
+    assert!(!doubled.contains(&40_002));
+
+    let mut historical = std::collections::BTreeSet::new();
+    for sql in [
+        include_str!("../migration/m20261008_000500_previous_rooted_decoder.sql"),
+        include_str!("../migration/m20261008_000500_previous_reader_family.sql"),
+        include_str!("../migration/m20261008_000600_previous_descriptor.sql"),
+        include_str!("../migration/m20261009_000100_previous_publication_handoff_family.sql"),
+    ] {
+        collect_quoted_integer_literals(sql, &mut historical);
+    }
+    for oid in historical {
+        assert!(
+            q_oid_collides_with_shape_literals(oid),
+            "historical migration SQL literal OID {oid} must be covered by collision guard"
+        );
     }
 }

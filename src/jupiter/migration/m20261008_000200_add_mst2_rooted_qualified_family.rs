@@ -63,18 +63,12 @@ impl MigrationTrait for Migration {
         let template_uuid = uuid::Uuid::new_v4().to_string();
         let template_schema = format!("mst2q_{}", template_uuid.replace('-', ""));
         let template_quoted = format!("\"{template_schema}\"");
-        connection
-            .execute_unprepared(&format!("CREATE SCHEMA {template_quoted}"))
+        let template_oid =
+            super::super::storage::qualified_metadata_family::create_qualified_schema_with_safe_oid(
+                connection,
+                &template_schema,
+            )
             .await?;
-        let template_oid: i64 = connection
-            .query_one_raw(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                "SELECT oid::bigint AS oid FROM pg_catalog.pg_namespace WHERE nspname=$1",
-                [template_schema.clone().into()],
-            ))
-            .await?
-            .ok_or_else(|| DbErr::Custom("qualified family template schema is missing".into()))?
-            .try_get("", "oid")?;
         let template_storage = uuid::Uuid::new_v4().to_string();
         connection
             .execute_unprepared(

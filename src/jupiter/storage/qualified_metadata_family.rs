@@ -1,11 +1,11 @@
 //! Captured physical Q provisioning and the sealed rooted production repository.
 
-use std::sync::OnceLock;
+use std::{collections::BTreeSet, sync::OnceLock};
 
 use mst2_codec::metapage::{HEADER_LEN, PAGE_MAX_BYTES};
 use sea_orm::{
-    ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, IsolationLevel, Statement,
-    TransactionTrait,
+    ConnectionTrait, DatabaseConnection, DatabaseTransaction, DbBackend, DbErr, IsolationLevel,
+    Statement, TransactionTrait,
 };
 use sha2::{Digest, Sha256};
 use url::Url;
@@ -234,6 +234,96 @@ pub(crate) fn render_family(
         .replace("$HEADER_LEN$", &HEADER_LEN.to_string())
         .replace("$PAGE_MAX_BYTES$", &PAGE_MAX_BYTES.to_string())
 }
+fn collect_quoted_integer_literals(sql: &str, out: &mut BTreeSet<i64>) {
+    let bytes = sql.as_bytes();
+    for (i, &byte) in bytes.iter().enumerate() {
+        if byte != b'\'' {
+            continue;
+        }
+        let start = i + 1;
+        let mut end = start;
+        while end < bytes.len() && bytes[end].is_ascii_digit() {
+            end += 1;
+        }
+        if end > start
+            && bytes.get(end) == Some(&b'\'')
+            && bytes[start] != b'0'
+            && let Ok(token) = std::str::from_utf8(&bytes[start..end])
+            && let Ok(oid) = token.parse::<i64>()
+            && oid >= 16_384
+        {
+            out.insert(oid);
+        }
+    }
+}
+
+fn family_quoted_integer_literals() -> &'static BTreeSet<i64> {
+    static LITERALS: OnceLock<BTreeSet<i64>> = OnceLock::new();
+    LITERALS.get_or_init(|| {
+        let mut set = BTreeSet::new();
+        for sql in [
+            FAMILY_SQL,
+            CANONICAL_SQL,
+            CERTIFICATES_SQL,
+            ANCHORS_SQL,
+            SOURCE_READ_SQL,
+            ROOTED_SQL,
+            SERVING_SQL,
+            GC_SQL,
+            READER_LIFECYCLE_SQL,
+        ] {
+            collect_quoted_integer_literals(sql, &mut set);
+        }
+        set
+    })
+}
+
+pub(crate) fn q_oid_collides_with_shape_literals(oid: i64) -> bool {
+    family_quoted_integer_literals().contains(&oid)
+}
+
+/// Create a physical Q schema whose assigned PostgreSQL OID does not collide
+/// with any single-quoted decimal literal inside the Q family SQL bodies.
+///
+/// `qualified_family_shape.sql` normalizes `p.prosrc` via
+/// `pg_catalog.replace(p.prosrc, pg_catalog.quote_literal(q_oid::text), '''$Q_OID$''')`.
+/// On a fresh PostgreSQL cluster whose `NextOid` passes through literals such
+/// as Git mode `'40000'`/`'100644'` or SQLSTATE `'40001'`, a schema assigned
+/// that OID would rewrite an unrelated constant inside `prosrc` and fail shape
+/// verification. Dropping and recreating the empty schema advances PostgreSQL's
+/// cluster-wide `NextOid` past the colliding value without changing any
+/// fingerprinted SQL source.
+pub(crate) async fn create_qualified_schema_with_safe_oid<C: ConnectionTrait>(
+    connection: &C,
+    schema: &str,
+) -> Result<i64, DbErr> {
+    let quoted = identifier(schema);
+    let max_attempts = family_quoted_integer_literals().len() + 2;
+    for _ in 0..max_attempts {
+        connection
+            .execute_unprepared(&format!("CREATE SCHEMA {quoted}"))
+            .await?;
+        let oid: i64 = connection
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT oid::bigint AS oid FROM pg_catalog.pg_namespace WHERE nspname=$1",
+                [schema.to_owned().into()],
+            ))
+            .await?
+            .ok_or_else(|| DbErr::Custom("qualified provisioning schema was not created".into()))?
+            .try_get("", "oid")?;
+        if !q_oid_collides_with_shape_literals(oid) {
+            return Ok(oid);
+        }
+        connection
+            .execute_unprepared(&format!("DROP SCHEMA {quoted}"))
+            .await?;
+    }
+    Err(DbErr::Custom(
+        "qualified provisioning could not allocate a non-colliding schema OID".into(),
+    ))
+}
+
 fn rejected(message: &str) -> MegaError {
     MegaError::Other(message.into())
 }
@@ -473,17 +563,7 @@ pub(crate) async fn provision_or_verify_rooted_qualified_family(
             }
             return Err(error.into());
         }
-        txn.execute_unprepared(&format!("CREATE SCHEMA {}", identifier(&schema)))
-            .await?;
-        let row = txn
-            .query_one_raw(Statement::from_sql_and_values(
-                DbBackend::Postgres,
-                "SELECT oid::bigint AS oid FROM pg_catalog.pg_namespace WHERE nspname=$1",
-                [schema.clone().into()],
-            ))
-            .await?
-            .ok_or_else(|| rejected("qualified provisioning schema was not created"))?;
-        let schema_oid: i64 = row.try_get("", "oid")?;
+        let schema_oid = create_qualified_schema_with_safe_oid(&txn, &schema).await?;
         let storage_uuid = uuid::Uuid::new_v4().to_string();
         let sql = render_family(
             &core.0,

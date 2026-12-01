@@ -701,18 +701,13 @@ async fn refresh_unprovisioned_family_policy(db: &DatabaseConnection) {
     let template_uuid = uuid::Uuid::new_v4().to_string();
     let template_schema = format!("mst2q_{}", template_uuid.replace('-', ""));
     let template_storage = uuid::Uuid::new_v4().to_string();
-    execute_postgres(db, format!("CREATE SCHEMA \"{template_schema}\"")).await;
-    let template_oid: i64 = db
-        .query_one_raw(Statement::from_sql_and_values(
-            DatabaseBackend::Postgres,
-            "SELECT oid::bigint FROM pg_catalog.pg_namespace WHERE nspname=$1",
-            [template_schema.clone().into()],
-        ))
+    let template_oid =
+        crate::jupiter::storage::qualified_metadata_family::create_qualified_schema_with_safe_oid(
+            db,
+            &template_schema,
+        )
         .await
-        .expect("template schema oid")
-        .expect("template schema oid row")
-        .try_get_by_index(0)
-        .expect("template schema oid value");
+        .expect("create template schema");
     db.execute_unprepared(
         &crate::jupiter::storage::qualified_metadata_family::render_family(
             &schema,

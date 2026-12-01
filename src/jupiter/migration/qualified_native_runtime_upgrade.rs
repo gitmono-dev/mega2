@@ -5,7 +5,7 @@ use sea_orm_migration::prelude::*;
 use sha2::{Digest, Sha256};
 
 use crate::jupiter::storage::qualified_metadata_family::{
-    implementation_fingerprint, render_family,
+    create_qualified_schema_with_safe_oid, implementation_fingerprint, render_family,
 };
 
 const PUBLICATION_HANDOFF_CAPTURE: &str =
@@ -409,18 +409,7 @@ async fn template_shapes_with<C: ConnectionTrait>(
     let storage = uuid::Uuid::new_v4().to_string();
     let q = identifier(&schema);
     let c = identifier(core);
-    connection
-        .execute_unprepared(&format!("CREATE SCHEMA {q}"))
-        .await?;
-    let oid: i64 = connection
-        .query_one_raw(Statement::from_sql_and_values(
-            DbBackend::Postgres,
-            "SELECT oid::bigint FROM pg_catalog.pg_namespace WHERE nspname=$1",
-            [schema.clone().into()],
-        ))
-        .await?
-        .ok_or_else(|| rejected("native runtime trusted template schema is missing"))?
-        .try_get("", "oid")?;
+    let oid = create_qualified_schema_with_safe_oid(connection, &schema).await?;
     let version = hex::encode(implementation);
     let source =
         if publication_handoff_prior && implementation != implementation_fingerprint().as_slice() {
