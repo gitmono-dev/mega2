@@ -54,7 +54,7 @@ proc = subprocess.run(
         "docker", "run", "--rm", "--network", "host",
         "-e", "PGHOST", "-e", "PGPORT", "-e", "PGUSER",
         "-e", "PGPASSWORD", "-e", "PGDATABASE", "-e", "PGCONNECT_TIMEOUT",
-        "postgres:18.6-alpine3.24",
+        "postgres:18.7-alpine3.24",
         "psql", "-v", "ON_ERROR_STOP=1", "-At", "-c", sql,
     ],
     env=env,
