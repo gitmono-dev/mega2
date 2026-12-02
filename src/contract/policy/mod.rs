@@ -26,9 +26,10 @@ mod tests;
 // elsewhere): their guarantees rest on renameat2/RENAME_NOREPLACE and flock
 // semantics. `capacity_policy`, `admission`, and `producer_mapping` stay
 // portable because they only lock formulas and pure judgments.
+pub mod scope;
 pub mod util;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ActionEnum {
     // ** Anyone
     UnprotectedRequest,

@@ -873,7 +873,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 为 `ActionEnum` 补 `Hash` derive，并在 `src/contract/policy/scope.rs` 定义 `CanonicalPathPrefix` 与 `RequestScope::{Unconstrained, Restricted}` 原语供 HTTP 写路由与 Plan B 委托交集求值复用（`OnceLock` 缓存求值器已归口 `CPS-16`，`cedar_guard` 入口接线已拆出至 `CPS-10`）。
 
@@ -889,20 +889,20 @@
 
 **Acceptance criteria:**
 
-- [ ] `ActionEnum`（`src/contract/policy/mod.rs:31`）补充 `#[derive(Hash)]`
-- [ ] `src/contract/policy/scope.rs` (new) 公开提供 `CanonicalPathPrefix`（复用 `CPS-02` `canonicalize_request_path` 构造）
-- [ ] `src/contract/policy/scope.rs` (new) 公开提供 `RequestScope::{Unconstrained, Restricted}`
-- [ ] `RequestScope::Unconstrained::allows` 对合法动作与规范路径返回允许
-- [ ] `RequestScope::Restricted::allows` 在动作命中且规范路径按组件边界命中任一前缀时返回允许
-- [ ] `RequestScope::Restricted::allows` 在动作未命中允许集合时返回拒绝（fail-closed）
-- [ ] `RequestScope::Restricted::allows` 在允许前缀集合为空时返回拒绝（fail-closed）
-- [ ] `RequestScope::Restricted::allows` 在仅字符前缀重叠（`/app` 对 `/app2`）时返回拒绝（fail-closed）
-- [ ] （ER-06 强制门，不计入 AC 上限）更新 `docs/refactoring/contract.md` 登记 `RequestScope` 与 `CanonicalPathPrefix` 契约
+- [x] `ActionEnum`（`src/contract/policy/mod.rs:31`）补充 `#[derive(Hash)]`
+- [x] `src/contract/policy/scope.rs` (new) 公开提供 `CanonicalPathPrefix`（复用 `CPS-02` `canonicalize_request_path` 构造）
+- [x] `src/contract/policy/scope.rs` (new) 公开提供 `RequestScope::{Unconstrained, Restricted}`
+- [x] `RequestScope::Unconstrained::allows` 对合法动作与规范路径返回允许
+- [x] `RequestScope::Restricted::allows` 在动作命中且规范路径按组件边界命中任一前缀时返回允许
+- [x] `RequestScope::Restricted::allows` 在动作未命中允许集合时返回拒绝（fail-closed）
+- [x] `RequestScope::Restricted::allows` 在允许前缀集合为空时返回拒绝（fail-closed）
+- [x] `RequestScope::Restricted::allows` 在仅字符前缀重叠（`/app` 对 `/app2`）时返回拒绝（fail-closed）
+- [x] （ER-06 强制门，不计入 AC 上限）更新 `docs/refactoring/contract.md` 登记 `RequestScope` 与 `CanonicalPathPrefix` 契约
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'contract::policy::scope::tests'` `(new)`（覆盖 `CanonicalPathPrefix`、`Unconstrained`、`Restricted` 动作命中、组件边界防 `/app`→`/app2`、动作未命中与空前缀集 fail-closed，断言非零通过）
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/contract/policy/scope.rs src/contract/policy/mod.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'contract::policy::scope::tests'` `(new)`（覆盖 `CanonicalPathPrefix`、`Unconstrained`、`Restricted` 动作命中、组件边界防 `/app`→`/app2`、动作未命中与空前缀集 fail-closed，断言非零通过）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/contract/policy/scope.rs src/contract/policy/mod.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-13`
 
@@ -2756,7 +2756,8 @@ done
 | `CPS-15` | `2026-12-02 10:37:20 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::authz_audit::tests` 5/5（0 ignored）、`contract::policy::acl_audit_scenarios` 13/13（0 ignored）；`GC-11` `authz_audit.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 已成对同步 | `befb8c4ca5dc20dbb92229555fad06ecf5a37bb5` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 | `CPS-02` | `2026-12-02 10:45:30 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::resource::tests` 12/12（0 ignored）；`GC-11` `resource.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/refactoring/contract.md` 已同步 | `44529458ad3671c16412692edaf67ac5d7613774` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 | `CPS-16` | `2026-12-02 10:52:00 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::context::tests` 6/6（0 ignored）；`evaluate_additive_path_action` 零 `as_entities` 命中 OK；`GC-11` `context.rs` full rc=0（`:49` `.unwrap()` 清零）；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 与 `docs/refactoring/contract.md` 已同步 | `60aba2f4bb08f11400e66b2773cfa8beedc6b82e` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
-| `CPS-13` | `2026-12-02 10:58:10 UTC` | `PASS`（0 P0 / 0 P1） | `contract::git_protocol::tests` 26/26（0 ignored）、`ceres::traces::auth::tests` 30/30（0 ignored）；`CedarContext::new` 零命中 OK；`GC-11` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | 本地提交（见 `libra log`） | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-13` | `2026-12-02 10:58:10 UTC` | `PASS`（0 P0 / 0 P1） | `contract::git_protocol::tests` 26/26（0 ignored）、`ceres::traces::auth::tests` 30/30（0 ignored）；`CedarContext::new` 零命中 OK；`GC-11` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `c9ff425e188f98c966542b15eb1ffe8899ebb609` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-03` | `2026-12-02 11:05:10 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::scope::tests` 7/7（0 ignored）；`GC-11` `scope.rs`/`mod.rs` full rc=0；新文件与 diff 零 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/refactoring/contract.md` 已同步 | 本地提交（见 `libra log`） | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 
 ## Review log
 
