@@ -1,6 +1,6 @@
 use std::{fmt, str::FromStr, sync::Arc};
 
-use cedar_policy::{Context, EntityId, EntityTypeName, EntityUid};
+use cedar_policy::{EntityId, EntityTypeName, EntityUid};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -14,9 +14,8 @@ use crate::{
     contract::{
         git_protocol::path::ViewLocator,
         policy::{
-            context::CedarContext,
+            context::evaluate_additive_path_action,
             enforcement::{Enforcement, EnforcementDecision, decide},
-            resource::resolve_resource,
             util::SaturnEUid,
         },
     },
@@ -294,9 +293,10 @@ fn ct_eq_bytes(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Pure three-state push decision (ADR-UN-01/05, UN-11). The request path is
-/// normalized to the single monorepo root repository; a missing root is
-/// fail-closed. `shadow` allows but records would-deny.
+/// Pure three-state push decision (ADR-UN-01/05, UN-11, CPS-13). Evaluates
+/// `pushRepo` along the canonical repository ancestor chain via the shared
+/// cached additive evaluator; invalid paths or a missing root repository fail
+/// closed. `shadow` allows but records would-deny.
 pub fn decide_push(
     enforcement: Enforcement,
     snapshot: &crate::contract::policy::builder::EntitySnapshot,
@@ -305,28 +305,17 @@ pub fn decide_push(
 ) -> Result<(), ProtocolError> {
     let entity_store = snapshot.store();
 
-    // Normalize the request path to the single monorepo root repository
-    // (ADR-UN-05, UN-11). A missing root is fail-closed.
-    let resolution = resolve_resource(repo_name, entity_store);
-    let would_deny = if let Some(resource) = resolution.resource() {
-        let cedar_context = CedarContext::new(entity_store.clone())
-            .map_err(|e| ProtocolError::Forbidden(format!("policy engine error: {e}")))?;
-        let principal = SaturnEUid::from(EntityUid::from_type_name_and_id(
-            EntityTypeName::from_str("User")
-                .map_err(|e| ProtocolError::Forbidden(e.to_string()))?,
-            EntityId::new(username),
-        ));
-        let action = SaturnEUid::from(EntityUid::from_type_name_and_id(
-            EntityTypeName::from_str("Action")
-                .map_err(|e| ProtocolError::Forbidden(e.to_string()))?,
-            EntityId::new("pushRepo"),
-        ));
-        cedar_context
-            .is_authorized(&principal, &action, resource, Context::empty())
-            .is_err()
-    } else {
-        true
-    };
+    let principal = SaturnEUid::from(EntityUid::from_type_name_and_id(
+        EntityTypeName::from_str("User").map_err(|e| ProtocolError::Forbidden(e.to_string()))?,
+        EntityId::new(username),
+    ));
+    let action = SaturnEUid::from(EntityUid::from_type_name_and_id(
+        EntityTypeName::from_str("Action").map_err(|e| ProtocolError::Forbidden(e.to_string()))?,
+        EntityId::new("pushRepo"),
+    ));
+    let allowed = evaluate_additive_path_action(snapshot, &principal, &action, repo_name)
+        .map_err(|e| ProtocolError::Forbidden(format!("policy engine error: {e}")))?;
+    let would_deny = !allowed;
 
     if enforcement.records_would_deny() && would_deny {
         tracing::warn!(
@@ -464,6 +453,107 @@ mod tests {
         let err = decide_push(Enforcement::Enforce, &snapshot, "admin", "/other")
             .expect_err("missing root repository should deny under enforce");
         assert!(matches!(err, ProtocolError::Forbidden(_)));
+    }
+
+    fn cps13_multi_repo_snapshot() -> crate::contract::policy::builder::EntitySnapshot {
+        let json = serde_json::json!({
+            "users": {
+                r#"User::"root-maint""#: {
+                    "euid": r#"User::"root-maint""#,
+                    "parents": [r#"UserGroup::"matainer""#]
+                },
+                r#"User::"sub-a-maint""#: {
+                    "euid": r#"User::"sub-a-maint""#,
+                    "parents": [r#"UserGroup::"sub_a_maint""#]
+                }
+            },
+            "repos": {
+                r#"Repository::"/""#: {
+                    "euid": r#"Repository::"/""#,
+                    "is_private": true,
+                    "admins": r#"UserGroup::"admin""#,
+                    "maintainers": r#"UserGroup::"matainer""#,
+                    "readers": r#"UserGroup::"reader""#,
+                    "parents": []
+                },
+                r#"Repository::"/project/a""#: {
+                    "euid": r#"Repository::"/project/a""#,
+                    "is_private": true,
+                    "admins": r#"UserGroup::"sub_a_admin""#,
+                    "maintainers": r#"UserGroup::"sub_a_maint""#,
+                    "readers": r#"UserGroup::"sub_a_reader""#,
+                    "parents": []
+                },
+                r#"Repository::"/project/b""#: {
+                    "euid": r#"Repository::"/project/b""#,
+                    "is_private": true,
+                    "admins": r#"UserGroup::"sub_b_admin""#,
+                    "maintainers": r#"UserGroup::"sub_b_maint""#,
+                    "readers": r#"UserGroup::"sub_b_reader""#,
+                    "parents": []
+                }
+            },
+            "user_groups": {
+                r#"UserGroup::"admin""#: { "euid": r#"UserGroup::"admin""#, "parents": [r#"UserGroup::"matainer""#] },
+                r#"UserGroup::"matainer""#: { "euid": r#"UserGroup::"matainer""#, "parents": [r#"UserGroup::"reader""#] },
+                r#"UserGroup::"reader""#: { "euid": r#"UserGroup::"reader""#, "parents": [] },
+                r#"UserGroup::"sub_a_admin""#: { "euid": r#"UserGroup::"sub_a_admin""#, "parents": [r#"UserGroup::"sub_a_maint""#] },
+                r#"UserGroup::"sub_a_maint""#: { "euid": r#"UserGroup::"sub_a_maint""#, "parents": [r#"UserGroup::"sub_a_reader""#] },
+                r#"UserGroup::"sub_a_reader""#: { "euid": r#"UserGroup::"sub_a_reader""#, "parents": [] },
+                r#"UserGroup::"sub_b_admin""#: { "euid": r#"UserGroup::"sub_b_admin""#, "parents": [r#"UserGroup::"sub_b_maint""#] },
+                r#"UserGroup::"sub_b_maint""#: { "euid": r#"UserGroup::"sub_b_maint""#, "parents": [r#"UserGroup::"sub_b_reader""#] },
+                r#"UserGroup::"sub_b_reader""#: { "euid": r#"UserGroup::"sub_b_reader""#, "parents": [] }
+            },
+            "changelists": {},
+            "issues": {}
+        })
+        .to_string();
+        build_from_json(&json).expect("build multi-repo snapshot")
+    }
+
+    #[test]
+    fn decide_push_allows_root_maintainer_on_subpath() {
+        let snapshot = cps13_multi_repo_snapshot();
+        assert!(
+            decide_push(
+                Enforcement::Enforce,
+                &snapshot,
+                "root-maint",
+                "/project/a/src"
+            )
+            .is_ok()
+        );
+        assert!(decide_push(Enforcement::Enforce, &snapshot, "root-maint", "/project/b").is_ok());
+    }
+
+    #[test]
+    fn decide_push_allows_subpath_maintainer() {
+        let snapshot = cps13_multi_repo_snapshot();
+        assert!(
+            decide_push(
+                Enforcement::Enforce,
+                &snapshot,
+                "sub-a-maint",
+                "/project/a/nested"
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn decide_push_denies_sibling_path() {
+        let snapshot = cps13_multi_repo_snapshot();
+        let sibling = decide_push(Enforcement::Enforce, &snapshot, "sub-a-maint", "/project/b");
+        assert!(matches!(sibling, Err(ProtocolError::Forbidden(_))));
+        let root = decide_push(Enforcement::Enforce, &snapshot, "sub-a-maint", "/");
+        assert!(matches!(root, Err(ProtocolError::Forbidden(_))));
+        let invalid = decide_push(
+            Enforcement::Enforce,
+            &snapshot,
+            "root-maint",
+            "/project/../secret",
+        );
+        assert!(matches!(invalid, Err(ProtocolError::Forbidden(_))));
     }
 
     #[tokio::test]

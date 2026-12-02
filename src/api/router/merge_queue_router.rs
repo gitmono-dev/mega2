@@ -1,5 +1,5 @@
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, State},
     http::StatusCode,
 };
@@ -14,8 +14,42 @@ use crate::{
         QueueStatsResponse, QueueStatus, QueueStatusResponse,
     },
     common::errors::ApiError,
-    contract::api::common::CommonResult,
+    contract::{
+        api::common::CommonResult,
+        policy::{
+            ActionEnum,
+            guard::cedar_guard::{GuardResource, authorize_http_action},
+            scope::RequestScope,
+        },
+    },
 };
+
+async fn authorize_merge_queue_cl(
+    state: &MonoApiServiceState,
+    username: &str,
+    cl_link: &str,
+    scope: Option<RequestScope>,
+) -> Result<(), ApiError> {
+    let resource = match state
+        .storage
+        .cl_storage()
+        .get_cl(cl_link)
+        .await
+        .map_err(|e| ApiError::from(anyhow::Error::from(e)))?
+    {
+        Some(cl) => GuardResource::Path(cl.path),
+        None => GuardResource::UnknownLink(cl_link.to_owned()),
+    };
+    let effective_scope = scope.unwrap_or(RequestScope::Unconstrained);
+    authorize_http_action(
+        state,
+        "User",
+        username,
+        ActionEnum::ApproveChangeList,
+        &resource,
+        &effective_scope,
+    )
+}
 
 fn retired_gone(feature: &str) -> ApiError {
     ApiError::with_status(
@@ -48,15 +82,24 @@ pub fn routers() -> OpenApiRouter<MonoApiServiceState> {
     request_body = AddToQueueRequest,
     responses(
         (status = 200, body = CommonResult<AddToQueueResponse>, content_type = "application/json"),
-        (status = 401, description = "Authentication required")
+        (status = 401, description = "Authentication required"),
+        (status = 403, description = "Forbidden by path authorization")
     ),
     tag = MERGE_QUEUE_TAG
 )]
 async fn add_to_queue(
     WriteActor(requester): WriteActor,
     state: State<MonoApiServiceState>,
+    scope: Option<Extension<RequestScope>>,
     Json(request): Json<AddToQueueRequest>,
 ) -> Result<Json<CommonResult<AddToQueueResponse>>, ApiError> {
+    authorize_merge_queue_cl(
+        &state,
+        &requester.username,
+        &request.cl_link,
+        scope.map(|Extension(s)| s),
+    )
+    .await?;
     match state
         .monorepo()
         .add_to_merge_queue_as(request.cl_link.clone(), Some(requester.username))
@@ -200,6 +243,7 @@ async fn get_cl_queue_status(
     responses(
         (status = 200, description = "Successfully retried item", body = CommonResult<Value>),
         (status = 401, description = "Authentication required"),
+        (status = 403, description = "Forbidden by path authorization"),
         (status = 404, description = "Item not found"),
         (status = 500, description = "Internal server error")
     ),
@@ -208,8 +252,16 @@ async fn get_cl_queue_status(
 async fn retry_queue_item(
     WriteActor(requester): WriteActor,
     state: State<MonoApiServiceState>,
+    scope: Option<Extension<RequestScope>>,
     Path(cl_link): Path<String>,
 ) -> Result<Json<CommonResult<Value>>, ApiError> {
+    authorize_merge_queue_cl(
+        &state,
+        &requester.username,
+        &cl_link,
+        scope.map(|Extension(s)| s),
+    )
+    .await?;
     match state
         .monorepo()
         .retry_merge_queue_item_as(&cl_link, Some(requester.username))
@@ -661,6 +713,378 @@ mod tests {
             row.requester.as_deref(),
             Some("retry-requester"),
             "the retry must record who asked for it on push_queue"
+        );
+    }
+
+    // --- CPS-06: POST /merge-queue/add Cedar ApproveChangeList ---
+
+    fn merge_queue_cedar_acl_json() -> String {
+        serde_json::json!({
+            "users": {
+                "User::\"root-maint\"": { "euid": "User::\"root-maint\"", "parents": ["UserGroup::\"root-maintainers\""] },
+                "User::\"org-maint\"": { "euid": "User::\"org-maint\"", "parents": ["UserGroup::\"org-maintainers\""] },
+                "User::\"proj-maint\"": { "euid": "User::\"proj-maint\"", "parents": ["UserGroup::\"proj-maintainers\""] },
+                "User::\"other-maint\"": { "euid": "User::\"other-maint\"", "parents": ["UserGroup::\"other-maintainers\""] },
+                "User::\"root-reader\"": { "euid": "User::\"root-reader\"", "parents": ["UserGroup::\"root-readers\""] }
+            },
+            "repos": {
+                "Repository::\"/\"": {
+                    "euid": "Repository::\"/\"",
+                    "is_private": true,
+                    "admins": "UserGroup::\"root-admins\"",
+                    "maintainers": "UserGroup::\"root-maintainers\"",
+                    "readers": "UserGroup::\"root-readers\"",
+                    "parents": []
+                },
+                "Repository::\"/org\"": {
+                    "euid": "Repository::\"/org\"",
+                    "is_private": true,
+                    "admins": "UserGroup::\"org-admins\"",
+                    "maintainers": "UserGroup::\"org-maintainers\"",
+                    "readers": "UserGroup::\"org-readers\"",
+                    "parents": []
+                },
+                "Repository::\"/org/project\"": {
+                    "euid": "Repository::\"/org/project\"",
+                    "is_private": true,
+                    "admins": "UserGroup::\"proj-admins\"",
+                    "maintainers": "UserGroup::\"proj-maintainers\"",
+                    "readers": "UserGroup::\"proj-readers\"",
+                    "parents": []
+                },
+                "Repository::\"/org/other\"": {
+                    "euid": "Repository::\"/org/other\"",
+                    "is_private": true,
+                    "admins": "UserGroup::\"other-admins\"",
+                    "maintainers": "UserGroup::\"other-maintainers\"",
+                    "readers": "UserGroup::\"other-readers\"",
+                    "parents": []
+                }
+            },
+            "user_groups": {
+                "UserGroup::\"root-admins\"": { "euid": "UserGroup::\"root-admins\"", "parents": ["UserGroup::\"root-maintainers\""] },
+                "UserGroup::\"root-maintainers\"": { "euid": "UserGroup::\"root-maintainers\"", "parents": ["UserGroup::\"root-readers\""] },
+                "UserGroup::\"root-readers\"": { "euid": "UserGroup::\"root-readers\"", "parents": [] },
+                "UserGroup::\"org-admins\"": { "euid": "UserGroup::\"org-admins\"", "parents": ["UserGroup::\"org-maintainers\""] },
+                "UserGroup::\"org-maintainers\"": { "euid": "UserGroup::\"org-maintainers\"", "parents": ["UserGroup::\"org-readers\""] },
+                "UserGroup::\"org-readers\"": { "euid": "UserGroup::\"org-readers\"", "parents": [] },
+                "UserGroup::\"proj-admins\"": { "euid": "UserGroup::\"proj-admins\"", "parents": ["UserGroup::\"proj-maintainers\""] },
+                "UserGroup::\"proj-maintainers\"": { "euid": "UserGroup::\"proj-maintainers\"", "parents": ["UserGroup::\"proj-readers\""] },
+                "UserGroup::\"proj-readers\"": { "euid": "UserGroup::\"proj-readers\"", "parents": [] },
+                "UserGroup::\"other-admins\"": { "euid": "UserGroup::\"other-admins\"", "parents": ["UserGroup::\"other-maintainers\""] },
+                "UserGroup::\"other-maintainers\"": { "euid": "UserGroup::\"other-maintainers\"", "parents": ["UserGroup::\"other-readers\""] },
+                "UserGroup::\"other-readers\"": { "euid": "UserGroup::\"other-readers\"", "parents": [] }
+            },
+            "changelists": {},
+            "issues": {}
+        })
+        .to_string()
+    }
+
+    async fn seed_mergeable_cl_at_path(storage: &Storage, path: &str, link: &str) {
+        let mono = storage.mono_storage();
+        let old_tree = Tree::from_tree_items(vec![blob_item(
+            ".gitkeep",
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        )])
+        .expect("old tree");
+        let new_tree = Tree::from_tree_items(vec![blob_item(
+            "queued.txt",
+            "cccccccccccccccccccccccccccccccccccccccc",
+        )])
+        .expect("new tree");
+        let old_commit = Commit::from_tree_id(old_tree.id, vec![], "base");
+        let new_commit = Commit::from_tree_id(new_tree.id, vec![old_commit.id], "cl tip");
+        mono.save_mega_trees(
+            vec![old_tree.clone(), new_tree.clone()],
+            old_commit.id,
+            None,
+        )
+        .await
+        .unwrap();
+        mono.save_mega_commits(vec![old_commit.clone(), new_commit.clone()], None)
+            .await
+            .unwrap();
+        mono.save_refs(
+            crate::callisto::mega_refs::Model {
+                id: 1,
+                path: path.to_string(),
+                ref_name: MEGA_BRANCH_NAME.to_string(),
+                ref_commit_hash: old_commit.id.to_string(),
+                ref_tree_hash: old_tree.id.to_string(),
+                created_at: chrono::Utc::now().naive_utc(),
+                updated_at: chrono::Utc::now().naive_utc(),
+                is_cl: false,
+            },
+            None,
+        )
+        .await
+        .unwrap();
+        mono.save_or_update_cl_ref(
+            path,
+            &format!("refs/cl/{link}"),
+            &new_commit.id.to_string(),
+            &new_tree.id.to_string(),
+        )
+        .await
+        .unwrap();
+        storage
+            .cl_storage()
+            .new_cl_model(
+                path,
+                link,
+                "queue add",
+                "main",
+                &old_commit.id.to_string(),
+                &new_commit.id.to_string(),
+                "gate-tester",
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn cedar_merge_queue_state(
+        enforcement: &str,
+        username: Option<&str>,
+    ) -> (tempfile::TempDir, Storage, MonoApiServiceState) {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut config = crate::config::testing::isolated_config(temp.path().join("config"));
+        config.cedar.enforcement = enforcement.to_owned();
+        let storage = crate::jupiter::tests::test_storage_with_config(temp.path(), config).await;
+        let session_store = match username {
+            Some(name) => fixed_session(name),
+            None => BrowserSessionStore::Anonymous,
+        };
+        let state = api_state(storage.clone(), session_store);
+        state
+            .entity_store
+            .ensure(&merge_queue_cedar_acl_json())
+            .expect("ensure merge queue ACL snapshot");
+        (temp, storage, state)
+    }
+
+    async fn capture_merge_queue_warn_logs_async<F, Fut, T>(f: F) -> (T, String)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        use std::sync::Mutex;
+
+        #[derive(Clone, Default)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("lock").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufWriter {
+            type Writer = Self;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(BufWriter(buf.clone()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        let out = f().await;
+        let captured = String::from_utf8(buf.lock().expect("lock").clone()).expect("utf8 logs");
+        (out, captured)
+    }
+
+    #[tokio::test]
+    async fn add_unknown_cl_fail_closed() {
+        let (_temp, _storage, state) = cedar_merge_queue_state("enforce", Some("root-maint")).await;
+        assert_eq!(
+            post_add(state, "UNKNOWNCL").await,
+            StatusCode::FORBIDDEN,
+            "unknown cl_link must fail closed with 403 under enforce"
+        );
+    }
+
+    #[tokio::test]
+    async fn add_enforce_unauthorized_403() {
+        for username in ["root-reader", "other-maint"] {
+            let (_temp, storage, state) = cedar_merge_queue_state("enforce", Some(username)).await;
+            seed_mergeable_cl_at_path(&storage, "/org/project", "CPS06DENY").await;
+            assert_eq!(
+                post_add(state, "CPS06DENY").await,
+                StatusCode::FORBIDDEN,
+                "unauthorized principal {username} must receive 403 on POST /merge-queue/add"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn add_enforce_403_zero_queue_effect() {
+        let (_temp, storage, state) = cedar_merge_queue_state("enforce", Some("root-reader")).await;
+        seed_mergeable_cl_at_path(&storage, "/org/project", "CPS06ZERO").await;
+        assert_eq!(post_add(state, "CPS06ZERO").await, StatusCode::FORBIDDEN);
+        let rows = push_queue::Entity::find()
+            .all(storage.cl_storage().get_connection())
+            .await
+            .expect("read push_queue");
+        assert!(
+            rows.is_empty(),
+            "403 rejection on POST /merge-queue/add must insert zero push_queue rows"
+        );
+    }
+
+    #[tokio::test]
+    async fn add_enforce_maintainer_allow() {
+        for username in ["proj-maint", "org-maint", "root-maint"] {
+            let (_temp, storage, state) = cedar_merge_queue_state("enforce", Some(username)).await;
+            seed_mergeable_cl_at_path(&storage, "/org/project", "CPS06ALLOW").await;
+            assert_eq!(
+                post_add(state, "CPS06ALLOW").await,
+                StatusCode::OK,
+                "maintainer/ancestor {username} must be allowed on POST /merge-queue/add"
+            );
+            let row = push_queue_merge_row(&storage, "CPS06ALLOW").await;
+            assert_eq!(row.requester.as_deref(), Some(username));
+        }
+    }
+
+    #[tokio::test]
+    async fn add_off_allows() {
+        let (_temp, storage, state) = cedar_merge_queue_state("off", Some("root-reader")).await;
+        seed_mergeable_cl_at_path(&storage, "/org/project", "CPS06OFF").await;
+        assert_eq!(post_add(state, "CPS06OFF").await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn add_shadow_reader_allows() {
+        let (_temp, storage, state) = cedar_merge_queue_state("shadow", Some("root-reader")).await;
+        seed_mergeable_cl_at_path(&storage, "/org/project", "CPS06SHAD").await;
+        let (status, logs) =
+            capture_merge_queue_warn_logs_async(|| async { post_add(state, "CPS06SHAD").await })
+                .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            logs.contains("authz_would_deny"),
+            "shadow POST /merge-queue/add for reader must emit authz_would_deny, got: {logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn add_unauth_401() {
+        let (_temp, storage, state) = cedar_merge_queue_state("enforce", None).await;
+        seed_mergeable_cl_at_path(&storage, "/org/project", "CPS06ANON").await;
+        assert_eq!(post_add(state, "CPS06ANON").await, StatusCode::UNAUTHORIZED);
+    }
+
+    // --- CPS-25: POST /merge-queue/retry/{cl_link} Cedar ApproveChangeList ---
+
+    #[tokio::test]
+    async fn retry_unknown_cl_fail_closed() {
+        let (_temp, _storage, state) = cedar_merge_queue_state("enforce", Some("root-maint")).await;
+        assert_eq!(
+            post_retry(state, "UNKNOWNRETRY").await,
+            StatusCode::FORBIDDEN,
+            "unknown cl_link must fail closed with 403 under enforce on retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_enforce_unauthorized_403() {
+        for username in ["root-reader", "other-maint"] {
+            let (_temp, storage, state) = cedar_merge_queue_state("enforce", Some(username)).await;
+            seed_mergeable_cl_at_path(&storage, "/org/project", "CPS25DENY").await;
+            assert_eq!(
+                post_retry(state, "CPS25DENY").await,
+                StatusCode::FORBIDDEN,
+                "unauthorized principal {username} must receive 403 on POST /merge-queue/retry"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_enforce_403_zero_queue_effect() {
+        let (_temp, storage, maint_state) =
+            cedar_merge_queue_state("enforce", Some("proj-maint")).await;
+        seed_mergeable_cl_at_path(&storage, "/org/project", "CPS25ZERO").await;
+        assert_eq!(post_add(maint_state, "CPS25ZERO").await, StatusCode::OK);
+        let rows_before = push_queue::Entity::find()
+            .all(storage.cl_storage().get_connection())
+            .await
+            .expect("read push_queue")
+            .len();
+
+        let reader_state = api_state(storage.clone(), fixed_session("root-reader"));
+        reader_state
+            .entity_store
+            .ensure(&merge_queue_cedar_acl_json())
+            .expect("ensure merge queue ACL snapshot");
+        assert_eq!(
+            post_retry(reader_state, "CPS25ZERO").await,
+            StatusCode::FORBIDDEN
+        );
+
+        let rows_after = push_queue::Entity::find()
+            .all(storage.cl_storage().get_connection())
+            .await
+            .expect("read push_queue")
+            .len();
+        assert_eq!(
+            rows_after, rows_before,
+            "403 rejection on POST /merge-queue/retry must not change push_queue rows"
+        );
+        let row = push_queue_merge_row(&storage, "CPS25ZERO").await;
+        assert_eq!(row.requester.as_deref(), Some("proj-maint"));
+    }
+
+    #[tokio::test]
+    async fn retry_enforce_maintainer_allow() {
+        for username in ["proj-maint", "org-maint", "root-maint"] {
+            let (_temp, storage, state) = cedar_merge_queue_state("enforce", Some(username)).await;
+            seed_mergeable_cl_at_path(&storage, "/org/project", "CPS25ALLOW").await;
+            assert_eq!(
+                post_retry(state, "CPS25ALLOW").await,
+                StatusCode::OK,
+                "maintainer/ancestor {username} must be allowed on POST /merge-queue/retry"
+            );
+            let row = push_queue_merge_row(&storage, "CPS25ALLOW").await;
+            assert_eq!(row.requester.as_deref(), Some(username));
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_off_allows() {
+        let (_temp, storage, state) = cedar_merge_queue_state("off", Some("root-reader")).await;
+        seed_mergeable_cl_at_path(&storage, "/org/project", "CPS25OFF").await;
+        assert_eq!(post_retry(state, "CPS25OFF").await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn retry_shadow_reader_allows() {
+        let (_temp, storage, state) = cedar_merge_queue_state("shadow", Some("root-reader")).await;
+        seed_mergeable_cl_at_path(&storage, "/org/project", "CPS25SHAD").await;
+        let (status, logs) =
+            capture_merge_queue_warn_logs_async(|| async { post_retry(state, "CPS25SHAD").await })
+                .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            logs.contains("authz_would_deny"),
+            "shadow POST /merge-queue/retry for reader must emit authz_would_deny, got: {logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_unauth_401() {
+        let (_temp, storage, state) = cedar_merge_queue_state("enforce", None).await;
+        seed_mergeable_cl_at_path(&storage, "/org/project", "CPS25ANON").await;
+        assert_eq!(
+            post_retry(state, "CPS25ANON").await,
+            StatusCode::UNAUTHORIZED
         );
     }
 }

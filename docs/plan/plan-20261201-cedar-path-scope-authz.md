@@ -529,7 +529,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 在 `builder.rs::validate_semantics` 对 `repos` 各项主动校验 `euid` 字段存在且为合法 `SaturnEUid` 字符串（缺失/非字符串/非法均返 `BuilderError::InvalidUid`），对 `/` 开头实体 `id` 执行规范路径与外层键一致性校验，对遗留非 `/` 实体 `id` 记录告警并在 `entitystore.rs` 路径解析索引中跳过（多仓 `authz_audit` 投影已按 G-09 拆出至 `CPS-15`）。
 
@@ -546,21 +546,21 @@
 
 **Acceptance criteria:**
 
-- [ ] `builder.rs::validate_semantics` 对 `repos` 各项主动校验存在可解析为 `SaturnEUid` 的字符串 `euid` 字段（缺失、非字符串或无法解析均返回 `BuilderError::InvalidUid`）
-- [ ] `builder.rs::build_from_json` 接受 `id` 以 `/` 开头的规范 EUID（`Repository::"/"` 或 `Repository::"/<seg>[/<seg>...]"`，外层键等于 `euid`）
-- [ ] `builder.rs::build_from_json` 对非法 `/` 开头 `id`（非根尾斜杠、`//`、`.`、`..`、NUL/控制字符）或外层键与 `euid` 不等返回 `BuilderError::InvalidUid`
-- [ ] 构建失败时 `SharedEntityStore` 保留上一有效快照不覆盖（沿用 UN-16 原子替换语义）
-- [ ] `builder.rs` 对 `id` 不以 `/` 开头的遗留实体（如 `Repository::"repo"`、`Repository::"other"`）记录 `authz_legacy_non_canonical_repo_key_ignored` 告警
-- [ ] `entitystore.rs` 在路径解析索引中跳过遗留非 `/` 实体（既有 `generate_entity` 夹具零破坏）
-- [ ] A 表面 Cedar 守卫前提回归断言通过（空 `EntityStore` 与既有 `permit-all` 语义不变）
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `/.mega_cedar.json` 多路径 `Repository::"/..."` EUID 规范与遗留非 `/` 键告警兼容规则
+- [x] `builder.rs::validate_semantics` 对 `repos` 各项主动校验存在可解析为 `SaturnEUid` 的字符串 `euid` 字段（缺失、非字符串或无法解析均返回 `BuilderError::InvalidUid`）
+- [x] `builder.rs::build_from_json` 接受 `id` 以 `/` 开头的规范 EUID（`Repository::"/"` 或 `Repository::"/<seg>[/<seg>...]"`，外层键等于 `euid`）
+- [x] `builder.rs::build_from_json` 对非法 `/` 开头 `id`（非根尾斜杠、`//`、`.`、`..`、NUL/控制字符）或外层键与 `euid` 不等返回 `BuilderError::InvalidUid`
+- [x] 构建失败时 `SharedEntityStore` 保留上一有效快照不覆盖（沿用 UN-16 原子替换语义）
+- [x] `builder.rs` 对 `id` 不以 `/` 开头的遗留实体（如 `Repository::"repo"`、`Repository::"other"`）记录 `authz_legacy_non_canonical_repo_key_ignored` 告警
+- [x] `entitystore.rs` 在路径解析索引中跳过遗留非 `/` 实体（既有 `generate_entity` 夹具零破坏）
+- [x] A 表面 Cedar 守卫前提回归断言通过（空 `EntityStore` 与既有 `permit-all` 语义不变）
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `/.mega_cedar.json` 多路径 `Repository::"/..."` EUID 规范与遗留非 `/` 键告警兼容规则
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'contract::policy::builder::tests'`（新增具名用例 `(new)`：`repos_canonical_slash_euid_accepted`、`repos_missing_or_non_string_euid_returns_invalid_uid`、`repos_illegal_slash_euid_returns_invalid_uid`、`repos_key_euid_mismatch_returns_invalid_uid`、`repos_invalid_update_preserves_previous_snapshot`、`repos_legacy_non_slash_warns`、`repos_legacy_non_slash_skips_index`［明确置于 `contract::policy::builder::tests` 内经 `build_from_json` → `EntityStore` 端到端验证索引跳过，确保被本过滤器精准执行］，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'contract::policy::tests'`（复核既有 `generate_entity` 夹具与 A 表面前提零回归，断言非零通过）
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/contract/policy/builder.rs`（断言退出码 `0`）
-- [ ] 本地提交前按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫增量模式，传入 `--diff-base "$CARD_BASE" src/contract/policy/entitystore.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'contract::policy::builder::tests'`（新增具名用例 `(new)`：`repos_canonical_slash_euid_accepted`、`repos_missing_or_non_string_euid_returns_invalid_uid`、`repos_illegal_slash_euid_returns_invalid_uid`、`repos_key_euid_mismatch_returns_invalid_uid`、`repos_invalid_update_preserves_previous_snapshot`、`repos_legacy_non_slash_warns`、`repos_legacy_non_slash_skips_index`［明确置于 `contract::policy::builder::tests` 内经 `build_from_json` → `EntityStore` 端到端验证索引跳过，确保被本过滤器精准执行］，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'contract::policy::tests'`（复核既有 `generate_entity` 夹具与 A 表面前提零回归，断言非零通过）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/contract/policy/builder.rs`（断言退出码 `0`）
+- [x] 本地提交前按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫增量模式，传入 `--diff-base "$CARD_BASE" src/contract/policy/entitystore.rs`（断言退出码 `0`）
 
 **Dependencies:** `DEP-CPS-01`、`DEP-CPS-04`
 
@@ -598,7 +598,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 在 `authz_audit.rs` 将 `RoleProjection` 根集合严格限定于 `Repository::"/"`，新增标注 `#[serde(default)]` 的按仓路径分键子仓角色投影字段以保持历史 `BaselineArtifact` JSON 反序列化兼容，并同步验证 `compare`（`:422-456`）在根仓与历史含子仓基线（`DiffVerdict::Match` 伴随非空 `role_differences`）两类场景下的行为及 `src/contract/policy/mod.rs:713-718` 夹具。
 
@@ -614,19 +614,19 @@
 
 **Acceptance criteria:**
 
-- [ ] `authz_audit.rs` 将 `RoleProjection` 全局根角色集合（`admins`/`maintainers`/`readers`）严格限定于 `Repository::"/"`
-- [ ] `authz_audit.rs` 不将仅具子仓管理员权限的用户误报为根仓 `closure_only_admins`
-- [ ] `authz_audit.rs` 在 `RoleProjection` 新增按仓路径分键的子仓角色投影字段并标注 `#[serde(default)]`
-- [ ] 历史已批准 `BaselineArtifact` JSON（不含新增子仓字段）经 `commands/authz_audit.rs:277-278` 反序列化成功
-- [ ] 对存量仅含根仓 `Repository::"/"` 的快照，`compare` 输出与改动前完全一致（零差异）
-- [ ] 对快照未变但历史基线含非根管理员的场景，`compare` 产出 `DiffVerdict::Match` 伴随非空 `role_differences`（升级说明交 `CPS-14` 表面 ③ 审计）
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 说明多仓角色投影及历史含子仓基线出现 `Match` 伴随 `role_differences` 的运维解读指引
+- [x] `authz_audit.rs` 将 `RoleProjection` 全局根角色集合（`admins`/`maintainers`/`readers`）严格限定于 `Repository::"/"`
+- [x] `authz_audit.rs` 不将仅具子仓管理员权限的用户误报为根仓 `closure_only_admins`
+- [x] `authz_audit.rs` 在 `RoleProjection` 新增按仓路径分键的子仓角色投影字段并标注 `#[serde(default)]`
+- [x] 历史已批准 `BaselineArtifact` JSON（不含新增子仓字段）经 `commands/authz_audit.rs:277-278` 反序列化成功
+- [x] 对存量仅含根仓 `Repository::"/"` 的快照，`compare` 输出与改动前完全一致（零差异）
+- [x] 对快照未变但历史基线含非根管理员的场景，`compare` 产出 `DiffVerdict::Match` 伴随非空 `role_differences`（升级说明交 `CPS-14` 表面 ③ 审计）
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 说明多仓角色投影及历史含子仓基线出现 `Match` 伴随 `role_differences` 的运维解读指引
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'contract::policy::authz_audit::tests'` `(new)`（新建单测模块，覆盖具名用例 `root_projection_excludes_subrepo_admins`、`subrepo_admins_not_flagged_as_root_closure_only`、`legacy_baseline_artifact_deserializes_with_default`、`compare_root_only_baseline_unchanged`、`compare_legacy_subrepo_baseline_match_with_role_differences`，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'contract::policy::acl_audit_scenarios'`（复核 `mod.rs:713-718` 审计基线场景零回归，断言非零通过）
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/contract/policy/authz_audit.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'contract::policy::authz_audit::tests'` `(new)`（新建单测模块，覆盖具名用例 `root_projection_excludes_subrepo_admins`、`subrepo_admins_not_flagged_as_root_closure_only`、`legacy_baseline_artifact_deserializes_with_default`、`compare_root_only_baseline_unchanged`、`compare_legacy_subrepo_baseline_match_with_role_differences`，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'contract::policy::acl_audit_scenarios'`（复核 `mod.rs:713-718` 审计基线场景零回归，断言非零通过）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/contract/policy/authz_audit.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-01`
 
@@ -664,7 +664,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 在 `src/contract/policy/resource.rs` 实现唯一权威请求路径规范化函数 `canonicalize_request_path` 与按组件边界沿最长前缀到根 `Repository::"/"` 收集规范仓库实体链的 `resolve_ancestor_resources`（`context.rs` `OnceLock` 缓存并集求值器与 Git/Traces 调用方迁移已按 G-09 分别拆出至 `CPS-16` 与 `CPS-13`）。
 
@@ -681,19 +681,19 @@
 
 **Acceptance criteria:**
 
-- [ ] `resource.rs` 公开提供 `canonicalize_request_path(input: &str) -> Result<String, PathNormalizeError>`，按 `ADR-CPS-01` 将合法路径规范化为 `"/"` 或无尾斜杠 `"/<seg>[/<seg>...]"`
-- [ ] `canonicalize_request_path` 拒绝含 `//`、`.`、`..`、NUL 或控制字符的非法路径并返回 `PathNormalizeError`
-- [ ] `resource.rs` 公开提供 `resolve_ancestor_resources(path, store)`，按从最长前缀到根 `Repository::"/"` 顺序返回 `store` 中全部匹配的规范仓库实体链
-- [ ] `resolve_ancestor_resources` 严格按路径组件边界匹配（`/app2/foo` 不命中 `Repository::"/app"`）
-- [ ] `resolve_ancestor_resources` 对 64 层深路径仅执行不超过 `depth + 1` 次哈希探查（O(depth)）
-- [ ] `resolve_ancestor_resources` 在输入非法路径时返回 `Missing`（fail-closed）
-- [ ] `resolve_ancestor_resources` 在 `store` 缺失根 `Repository::"/"` 时返回 `Missing`（fail-closed）
-- [ ] （ER-06 强制门，不计入 AC 上限）同步 `docs/refactoring/contract.md` 登记 `canonicalize_request_path` 与 `resolve_ancestor_resources` 路径规范化及祖先链查找契约
+- [x] `resource.rs` 公开提供 `canonicalize_request_path(input: &str) -> Result<String, PathNormalizeError>`，按 `ADR-CPS-01` 将合法路径规范化为 `"/"` 或无尾斜杠 `"/<seg>[/<seg>...]"`
+- [x] `canonicalize_request_path` 拒绝含 `//`、`.`、`..`、NUL 或控制字符的非法路径并返回 `PathNormalizeError`
+- [x] `resource.rs` 公开提供 `resolve_ancestor_resources(path, store)`，按从最长前缀到根 `Repository::"/"` 顺序返回 `store` 中全部匹配的规范仓库实体链
+- [x] `resolve_ancestor_resources` 严格按路径组件边界匹配（`/app2/foo` 不命中 `Repository::"/app"`）
+- [x] `resolve_ancestor_resources` 对 64 层深路径仅执行不超过 `depth + 1` 次哈希探查（O(depth)）
+- [x] `resolve_ancestor_resources` 在输入非法路径时返回 `Missing`（fail-closed）
+- [x] `resolve_ancestor_resources` 在 `store` 缺失根 `Repository::"/"` 时返回 `Missing`（fail-closed）
+- [x] （ER-06 强制门，不计入 AC 上限）同步 `docs/refactoring/contract.md` 登记 `canonicalize_request_path` 与 `resolve_ancestor_resources` 路径规范化及祖先链查找契约
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'contract::policy::resource::tests'`（新增具名用例 `(new)`：`canonicalize_valid_paths`、`canonicalize_rejects_traversal_and_control_chars`、`resolve_ancestor_chain_order`、`resolve_ancestor_respects_component_boundary_app2`、`resolve_ancestor_64_depth_bounded_probes`、`resolve_ancestor_invalid_path_missing`、`resolve_ancestor_missing_root_fail_closed`，断言非零通过）
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/contract/policy/resource.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'contract::policy::resource::tests'`（新增具名用例 `(new)`：`canonicalize_valid_paths`、`canonicalize_rejects_traversal_and_control_chars`、`resolve_ancestor_chain_order`、`resolve_ancestor_respects_component_boundary_app2`、`resolve_ancestor_64_depth_bounded_probes`、`resolve_ancestor_invalid_path_missing`、`resolve_ancestor_missing_root_fail_closed`，断言非零通过）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/contract/policy/resource.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-15`
 
@@ -731,7 +731,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 在 `src/contract/policy/context.rs` 移除 `:49` 生产 `.unwrap()`、建立 `OnceLock` 缓存的静态 `(Schema, PolicySet, Authorizer)` 引擎，并公开提供唯一权威同步求值函数 `evaluate_additive_path_action(snapshot, principal, action, path)`，直接借用 `EntitySnapshot::entities()` 对 `resolve_ancestor_resources` 祖先链执行逻辑或（并集）增量求值。
 
@@ -747,26 +747,26 @@
 
 **Acceptance criteria:**
 
-- [ ] `context.rs` 移除 `:49` 生产 `.unwrap()`，构造错误沿既定 `Result` 返回类型传播
-- [ ] `context.rs` 以 `OnceLock` 缓存静态 `(Schema, PolicySet, Authorizer)`
-- [ ] `context.rs` 公开提供同步函数 `evaluate_additive_path_action(snapshot, principal, action, path)`，直接借用 `EntitySnapshot::entities()` 求值
-- [ ] `evaluate_additive_path_action` 对根仓角色（`admins`/`maintainers`/`readers`）在后代子路径持续放行
-- [ ] `evaluate_additive_path_action` 对中间祖先仓库角色在更深后代路径持续放行
-- [ ] `evaluate_additive_path_action` 对根公开仓库（`is_private = false`）的公开动作在后代路径持续放行
-- [ ] `evaluate_additive_path_action` 对仅具 `/project/a` 角色的主体在兄弟路径 `/project/b/**` 返回拒绝
-- [ ] `evaluate_additive_path_action` 对仅具 `/project/a` 角色的主体在根路径 `/` 返回拒绝
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md`、`docs/manual/authz.en.md` 与 `docs/refactoring/contract.md`，写明祖先链并集增量语义、缓存同步求值器契约与 `DEFER-CPS-03`/`DEFER-CPS-04` 边界
+- [x] `context.rs` 移除 `:49` 生产 `.unwrap()`，构造错误沿既定 `Result` 返回类型传播
+- [x] `context.rs` 以 `OnceLock` 缓存静态 `(Schema, PolicySet, Authorizer)`
+- [x] `context.rs` 公开提供同步函数 `evaluate_additive_path_action(snapshot, principal, action, path)`，直接借用 `EntitySnapshot::entities()` 求值
+- [x] `evaluate_additive_path_action` 对根仓角色（`admins`/`maintainers`/`readers`）在后代子路径持续放行
+- [x] `evaluate_additive_path_action` 对中间祖先仓库角色在更深后代路径持续放行
+- [x] `evaluate_additive_path_action` 对根公开仓库（`is_private = false`）的公开动作在后代路径持续放行
+- [x] `evaluate_additive_path_action` 对仅具 `/project/a` 角色的主体在兄弟路径 `/project/b/**` 返回拒绝
+- [x] `evaluate_additive_path_action` 对仅具 `/project/a` 角色的主体在根路径 `/` 返回拒绝
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md`、`docs/manual/authz.en.md` 与 `docs/refactoring/contract.md`，写明祖先链并集增量语义、缓存同步求值器契约与 `DEFER-CPS-03`/`DEFER-CPS-04` 边界
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'contract::policy::context::tests'` `(new)`（新建单测模块，覆盖具名用例 `static_engine_reuses_snapshot_entities`、`additive_allows_root_role_on_descendant`、`additive_allows_intermediate_ancestor_on_descendant`、`additive_allows_root_public_on_descendant`、`additive_denies_sibling_path`、`additive_denies_root_for_subpath_only_role`，断言非零通过）
-- [ ] 函数体限定三分支 `rg` 零命中守卫确认 `evaluate_additive_path_action` 内部零 `as_entities` 调用（不误命中 `:81` 既有 `is_authorized`）：
+- [x] `source .env.test && cargo test -p mega2 --lib 'contract::policy::context::tests'` `(new)`（新建单测模块，覆盖具名用例 `static_engine_reuses_snapshot_entities`、`additive_allows_root_role_on_descendant`、`additive_allows_intermediate_ancestor_on_descendant`、`additive_allows_root_public_on_descendant`、`additive_denies_sibling_path`、`additive_denies_root_for_subpath_only_role`，断言非零通过）
+- [x] 函数体限定三分支 `rg` 零命中守卫确认 `evaluate_additive_path_action` 内部零 `as_entities` 调用（不误命中 `:81` 既有 `is_authorized`）：
   ```bash
   body="$(awk '/^pub fn evaluate_additive_path_action\(/{f=1} f{print} f&&/^}/{exit}' src/contract/policy/context.rs)"
   [ -n "$body" ] || { echo "ERROR: evaluate_additive_path_action not found"; exit 2; }
   if rg -n 'as_entities' <<< "$body"; then echo "FAIL: as_entities called"; exit 1; else rc=$?; [ "$rc" -eq 1 ] || exit "$rc"; echo "OK: zero hits"; fi
   ```
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/contract/policy/context.rs`（断言退出码 `0`，确认 `:49` `.unwrap()` 已清零）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/contract/policy/context.rs`（断言退出码 `0`，确认 `:49` `.unwrap()` 已清零）
 
 **Dependencies:** `CPS-02`
 
@@ -804,7 +804,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 将非 HTTP 的两条授权调用链路 `git_protocol::decide_push`（`src/contract/git_protocol/mod.rs:310-312`）与 `ceres::traces::auth::cedar_allows`（`src/ceres/traces/auth.rs:747-751`）统一迁移至调用 `CPS-16` 交付的唯一权威函数 `evaluate_additive_path_action`，消除两处局部每请求 `CedarContext::new` 重建并补齐多路径增量回归。
 
@@ -820,22 +820,22 @@
 
 **Acceptance criteria:**
 
-- [ ] `git_protocol::decide_push` 改为调用共享 `evaluate_additive_path_action`
-- [ ] `git_protocol::decide_push` 对目标路径或其任一祖先具备 `pushRepo` 权限的主体放行
-- [ ] `git_protocol::decide_push` 对仅具兄弟路径权限的主体返回拒绝
-- [ ] `git_protocol::decide_push` 在缺失根仓或非法路径时返回拒绝（保持 `git_protocol/mod.rs:462` 语义）
-- [ ] `ceres::traces::auth::cedar_allows` 改为调用共享 `evaluate_additive_path_action`
-- [ ] `ceres::traces::auth::cedar_allows` 对目标路径或其任一祖先允许 `viewRepo` 的主体放行
-- [ ] `ceres::traces::auth::cedar_allows` 对跨兄弟路径无 `viewRepo` 权限的主体返回拒绝
-- [ ] A 表面前提回归断言通过（存量仅含根仓 ACL、空 `EntityStore` 与 `permit-all` 语义不变）
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 Git `decide_push` 与 Traces `cedar_allows` 已正式接入祖先链增量求值（消除文档先于代码窗口）
+- [x] `git_protocol::decide_push` 改为调用共享 `evaluate_additive_path_action`
+- [x] `git_protocol::decide_push` 对目标路径或其任一祖先具备 `pushRepo` 权限的主体放行
+- [x] `git_protocol::decide_push` 对仅具兄弟路径权限的主体返回拒绝
+- [x] `git_protocol::decide_push` 在缺失根仓或非法路径时返回拒绝（保持 `git_protocol/mod.rs:462` 语义）
+- [x] `ceres::traces::auth::cedar_allows` 改为调用共享 `evaluate_additive_path_action`
+- [x] `ceres::traces::auth::cedar_allows` 对目标路径或其任一祖先允许 `viewRepo` 的主体放行
+- [x] `ceres::traces::auth::cedar_allows` 对跨兄弟路径无 `viewRepo` 权限的主体返回拒绝
+- [x] A 表面前提回归断言通过（存量仅含根仓 ACL、空 `EntityStore` 与 `permit-all` 语义不变）
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 Git `decide_push` 与 Traces `cedar_allows` 已正式接入祖先链增量求值（消除文档先于代码窗口）
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'contract::git_protocol::tests'`（新增具名用例 `(new)`：`decide_push_allows_root_maintainer_on_subpath`、`decide_push_allows_subpath_maintainer`、`decide_push_denies_sibling_path`，并复核既有 `git_protocol/mod.rs:462` 缺根回归，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'ceres::traces::auth::tests'`（新增具名用例 `(new)`：`cedar_allows_root_public_on_subpath`、`cedar_allows_root_role_on_subpath`、`cedar_allows_subpath_reader`、`cedar_allows_denies_sibling_path` 与 A 表面前提回归，断言非零通过）
-- [ ] 三分支 `rg` 零命中守卫确认 `src/contract/git_protocol/mod.rs` 与 `src/ceres/traces/auth.rs` 生产区零 `CedarContext::new` 调用（`if rg -n 'CedarContext::new' src/contract/git_protocol/mod.rs src/ceres/traces/auth.rs; then exit 1; else rc=$?; [ "$rc" -eq 1 ] || exit "$rc"; fi`）
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/contract/git_protocol/mod.rs src/ceres/traces/auth.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'contract::git_protocol::tests'`（新增具名用例 `(new)`：`decide_push_allows_root_maintainer_on_subpath`、`decide_push_allows_subpath_maintainer`、`decide_push_denies_sibling_path`，并复核既有 `git_protocol/mod.rs:462` 缺根回归，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'ceres::traces::auth::tests'`（新增具名用例 `(new)`：`cedar_allows_root_public_on_subpath`、`cedar_allows_root_role_on_subpath`、`cedar_allows_subpath_reader`、`cedar_allows_denies_sibling_path` 与 A 表面前提回归，断言非零通过）
+- [x] 三分支 `rg` 零命中守卫确认 `src/contract/git_protocol/mod.rs` 与 `src/ceres/traces/auth.rs` 生产区零 `CedarContext::new` 调用（`if rg -n 'CedarContext::new' src/contract/git_protocol/mod.rs src/ceres/traces/auth.rs; then exit 1; else rc=$?; [ "$rc" -eq 1 ] || exit "$rc"; fi`）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/contract/git_protocol/mod.rs src/ceres/traces/auth.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-16`
 
@@ -873,7 +873,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 为 `ActionEnum` 补 `Hash` derive，并在 `src/contract/policy/scope.rs` 定义 `CanonicalPathPrefix` 与 `RequestScope::{Unconstrained, Restricted}` 原语供 HTTP 写路由与 Plan B 委托交集求值复用（`OnceLock` 缓存求值器已归口 `CPS-16`，`cedar_guard` 入口接线已拆出至 `CPS-10`）。
 
@@ -889,20 +889,20 @@
 
 **Acceptance criteria:**
 
-- [ ] `ActionEnum`（`src/contract/policy/mod.rs:31`）补充 `#[derive(Hash)]`
-- [ ] `src/contract/policy/scope.rs` (new) 公开提供 `CanonicalPathPrefix`（复用 `CPS-02` `canonicalize_request_path` 构造）
-- [ ] `src/contract/policy/scope.rs` (new) 公开提供 `RequestScope::{Unconstrained, Restricted}`
-- [ ] `RequestScope::Unconstrained::allows` 对合法动作与规范路径返回允许
-- [ ] `RequestScope::Restricted::allows` 在动作命中且规范路径按组件边界命中任一前缀时返回允许
-- [ ] `RequestScope::Restricted::allows` 在动作未命中允许集合时返回拒绝（fail-closed）
-- [ ] `RequestScope::Restricted::allows` 在允许前缀集合为空时返回拒绝（fail-closed）
-- [ ] `RequestScope::Restricted::allows` 在仅字符前缀重叠（`/app` 对 `/app2`）时返回拒绝（fail-closed）
-- [ ] （ER-06 强制门，不计入 AC 上限）更新 `docs/refactoring/contract.md` 登记 `RequestScope` 与 `CanonicalPathPrefix` 契约
+- [x] `ActionEnum`（`src/contract/policy/mod.rs:31`）补充 `#[derive(Hash)]`
+- [x] `src/contract/policy/scope.rs` (new) 公开提供 `CanonicalPathPrefix`（复用 `CPS-02` `canonicalize_request_path` 构造）
+- [x] `src/contract/policy/scope.rs` (new) 公开提供 `RequestScope::{Unconstrained, Restricted}`
+- [x] `RequestScope::Unconstrained::allows` 对合法动作与规范路径返回允许
+- [x] `RequestScope::Restricted::allows` 在动作命中且规范路径按组件边界命中任一前缀时返回允许
+- [x] `RequestScope::Restricted::allows` 在动作未命中允许集合时返回拒绝（fail-closed）
+- [x] `RequestScope::Restricted::allows` 在允许前缀集合为空时返回拒绝（fail-closed）
+- [x] `RequestScope::Restricted::allows` 在仅字符前缀重叠（`/app` 对 `/app2`）时返回拒绝（fail-closed）
+- [x] （ER-06 强制门，不计入 AC 上限）更新 `docs/refactoring/contract.md` 登记 `RequestScope` 与 `CanonicalPathPrefix` 契约
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'contract::policy::scope::tests'` `(new)`（覆盖 `CanonicalPathPrefix`、`Unconstrained`、`Restricted` 动作命中、组件边界防 `/app`→`/app2`、动作未命中与空前缀集 fail-closed，断言非零通过）
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/contract/policy/scope.rs src/contract/policy/mod.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'contract::policy::scope::tests'` `(new)`（覆盖 `CanonicalPathPrefix`、`Unconstrained`、`Restricted` 动作命中、组件边界防 `/app`→`/app2`、动作未命中与空前缀集 fail-closed，断言非零通过）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/contract/policy/scope.rs src/contract/policy/mod.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-13`
 
@@ -940,7 +940,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 在 `cedar_guard.rs` 提供唯一权威的同步授权函数 `authorize_http_action`（复用 `CPS-03` 的 `RequestScope` 与 `CPS-16` 的 `evaluate_additive_path_action`），将 `shadow` 放行与 `authz_would_deny` 日志输出作为两条独立单谓词 AC 验收，供后续全部 HTTP 写路由与 `ensure_admin` 复用（`cedar_guard` 中间件接入 `Option<Extension<RequestScope>>` 与 `/cl/*` 回归已拆出至 `CPS-29`）。
 
@@ -956,24 +956,24 @@
 
 **Acceptance criteria:**
 
-- [ ] `cedar_guard.rs` 公开提供同步函数 `pub fn authorize_http_action(state, principal_type, principal_id, action, resource, scope) -> Result<(), ApiError>`，经 `RequestScope` 与 `evaluate_additive_path_action` 求值
-- [ ] `authorize_http_action` 在 `enforce` 下当 `scope` 或 Cedar 拒绝时返回 `403`
-- [ ] `authorize_http_action` 在 `enforce` 下当目标路径或其祖先具权且 `scope` 允许时放行
-- [ ] `authorize_http_action` 在 `shadow` 下当 `scope` 或 Cedar 拒绝时维持放行
-- [ ] `authorize_http_action` 在 `shadow` 下当 `scope` 或 Cedar 拒绝时输出 `authz_would_deny` 观测日志
-- [ ] `authorize_http_action` 在 `off` 下维持放行
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md`、`docs/manual/authz.en.md` 与 `docs/refactoring/contract.md` 登记 `authorize_http_action` 契约与 `shadow` 日志语义
+- [x] `cedar_guard.rs` 公开提供同步函数 `pub fn authorize_http_action(state, principal_type, principal_id, action, resource, scope) -> Result<(), ApiError>`，经 `RequestScope` 与 `evaluate_additive_path_action` 求值
+- [x] `authorize_http_action` 在 `enforce` 下当 `scope` 或 Cedar 拒绝时返回 `403`
+- [x] `authorize_http_action` 在 `enforce` 下当目标路径或其祖先具权且 `scope` 允许时放行
+- [x] `authorize_http_action` 在 `shadow` 下当 `scope` 或 Cedar 拒绝时维持放行
+- [x] `authorize_http_action` 在 `shadow` 下当 `scope` 或 Cedar 拒绝时输出 `authz_would_deny` 观测日志
+- [x] `authorize_http_action` 在 `off` 下维持放行
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md`、`docs/manual/authz.en.md` 与 `docs/refactoring/contract.md` 登记 `authorize_http_action` 契约与 `shadow` 日志语义
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'contract::policy::guard::cedar_guard::tests'`（新增具名用例 `(new)`：`authorize_http_action_enforce_scope_403`、`authorize_http_action_enforce_cedar_403`、`authorize_http_action_additive_ancestor_allows`、`authorize_http_action_shadow_scope_allows`、`authorize_http_action_shadow_cedar_allows`、`authorize_http_action_shadow_scope_emits_would_deny_log`、`authorize_http_action_shadow_cedar_emits_would_deny_log`、`authorize_http_action_off_allows`，断言非零通过）
-- [ ] 函数体限定三分支 `rg` 零命中守卫确认 `authorize_http_action` 内部零 `CedarContext::new` 调用：
+- [x] `source .env.test && cargo test -p mega2 --lib 'contract::policy::guard::cedar_guard::tests'`（新增具名用例 `(new)`：`authorize_http_action_enforce_scope_403`、`authorize_http_action_enforce_cedar_403`、`authorize_http_action_additive_ancestor_allows`、`authorize_http_action_shadow_scope_allows`、`authorize_http_action_shadow_cedar_allows`、`authorize_http_action_shadow_scope_emits_would_deny_log`、`authorize_http_action_shadow_cedar_emits_would_deny_log`、`authorize_http_action_off_allows`，断言非零通过）
+- [x] 函数体限定三分支 `rg` 零命中守卫确认 `authorize_http_action` 内部零 `CedarContext::new` 调用：
   ```bash
   body="$(awk '/^pub fn authorize_http_action\(/{f=1} f{print} f&&/^}/{exit}' src/contract/policy/guard/cedar_guard.rs)"
   [ -n "$body" ] || { echo "ERROR: authorize_http_action not found"; exit 2; }
   if rg -n 'CedarContext::new' <<< "$body"; then echo "FAIL: CedarContext::new called"; exit 1; else rc=$?; [ "$rc" -eq 1 ] || exit "$rc"; echo "OK: zero hits"; fi
   ```
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/contract/policy/guard/cedar_guard.rs`（断言退出码 `0`）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/contract/policy/guard/cedar_guard.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-03`
 
@@ -1011,7 +1011,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 将 `cedar_guard` 中间件切换为委托 `CPS-10` 的共享 `authorize_http_action`（消除 `:209` 局部 `CedarContext::new`）并从请求读取 `Option<Extension<RequestScope>>`（缺省 `Unconstrained`，保留 UN-22 `OptionalSessionUser` 单次解析），完成 `/cl/*` 子路径增量授权、兄弟路径拒绝及 A 表面四态回归验证。
 
@@ -1027,18 +1027,18 @@
 
 **Acceptance criteria:**
 
-- [ ] `cedar_guard` 中间件从请求 `Option<Extension<RequestScope>>` 读取作用域（缺省 `Unconstrained`，保留 UN-22 `OptionalSessionUser` 单次解析）并委托 `authorize_http_action`
-- [ ] `/cl/*` 在 `enforce` 下对目标路径或其祖先具备对应权限的主体放行
-- [ ] `/cl/*` 在 `enforce` 下对跨兄弟路径无权者（如仅具 `/project/a` 维护者请求 `/project/b` CL）返回 `403`
-- [ ] `/cl/*` 在 `enforce` 下当请求附带不覆盖目标动作或路径的 `Extension<RequestScope>` 时返回 `403`
-- [ ] A 表面 Cedar 守卫既有四态回归断言全部通过（`off`/`shadow`/`enforce`、空 `EntityStore`、dirty 快照、`UnknownLink` 与 `permit-all` 语义不变）
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md`、`docs/manual/authz.en.md` 与 `docs/refactoring/contract.md` 登记 `cedar_guard` 中间件 `Extension<RequestScope>` 接入契约
+- [x] `cedar_guard` 中间件从请求 `Option<Extension<RequestScope>>` 读取作用域（缺省 `Unconstrained`，保留 UN-22 `OptionalSessionUser` 单次解析）并委托 `authorize_http_action`
+- [x] `/cl/*` 在 `enforce` 下对目标路径或其祖先具备对应权限的主体放行
+- [x] `/cl/*` 在 `enforce` 下对跨兄弟路径无权者（如仅具 `/project/a` 维护者请求 `/project/b` CL）返回 `403`
+- [x] `/cl/*` 在 `enforce` 下当请求附带不覆盖目标动作或路径的 `Extension<RequestScope>` 时返回 `403`
+- [x] A 表面 Cedar 守卫既有四态回归断言全部通过（`off`/`shadow`/`enforce`、空 `EntityStore`、dirty 快照、`UnknownLink` 与 `permit-all` 语义不变）
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md`、`docs/manual/authz.en.md` 与 `docs/refactoring/contract.md` 登记 `cedar_guard` 中间件 `Extension<RequestScope>` 接入契约
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'contract::policy::guard::http_enforcement'`（新增具名用例 `(new)`：`cl_subpath_root_maintainer_allows`、`cl_subpath_maintainer_allows`、`cl_sibling_path_denies_403`、`cl_extension_request_scope_enforced` 与四态前提回归，断言非零通过）
-- [ ] 三分支 `rg` 零命中守卫确认 `src/contract/policy/guard/cedar_guard.rs` 全文件零 `CedarContext::new` 调用（`if rg -n 'CedarContext::new' src/contract/policy/guard/cedar_guard.rs; then exit 1; else rc=$?; [ "$rc" -eq 1 ] || exit "$rc"; fi`）
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/contract/policy/guard/cedar_guard.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'contract::policy::guard::http_enforcement'`（新增具名用例 `(new)`：`cl_subpath_root_maintainer_allows`、`cl_subpath_maintainer_allows`、`cl_sibling_path_denies_403`、`cl_extension_request_scope_enforced` 与四态前提回归，断言非零通过）
+- [x] 三分支 `rg` 零命中守卫确认 `src/contract/policy/guard/cedar_guard.rs` 全文件零 `CedarContext::new` 调用（`if rg -n 'CedarContext::new' src/contract/policy/guard/cedar_guard.rs; then exit 1; else rc=$?; [ "$rc" -eq 1 ] || exit "$rc"; fi`）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/contract/policy/guard/cedar_guard.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-10`
 
@@ -1076,7 +1076,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 在 `preview_router.rs` 的 `POST /api/v1/create-entry` handler 内（不修改与 `tag_router` 共用的 `write_requester`）按 `join(json.path, json.name)` 接入同步 `authorize_http_action(..., ActionEnum::PushRepo)`（其余 3 条写路由已逐端点拆出至 `CPS-20`/`CPS-17`/`CPS-21`）。
 
@@ -1093,21 +1093,21 @@
 
 **Acceptance criteria:**
 
-- [ ] `create-entry` 在 handler 内（不改共享 `write_requester`）按 `join(json.path, json.name)`（`name` 为空回退 `json.path`）结合 `Option<Extension<RequestScope>>` 调用 `authorize_http_action(..., ActionEnum::PushRepo)`
-- [ ] `enforce` 下仅具 `reader` 权限者请求 `create-entry` 返回 `403`
-- [ ] `enforce` 下 `create-entry` 被 `403` 拒绝时仓库树零新增条目
-- [ ] `enforce` 下对目标路径（含祖先增量）具 `maintainer` 权限者请求 `create-entry` 放行
-- [ ] `off` 下已登录用户请求 `create-entry` 维持放行
-- [ ] `shadow` 下已登录用户请求 `create-entry` 维持放行（`authz_would_deny` 日志由 `CPS-10` 共享 `authorize_http_action` 统一输出）
-- [ ] 无登录态请求 `create-entry` 在进入 Cedar 前先返 `401`
-- [ ] `push_policy = "trunk"` 下 `create-entry` 保持零回归
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `create-entry` 的 `join(path, name)` 映射
+- [x] `create-entry` 在 handler 内（不改共享 `write_requester`）按 `join(json.path, json.name)`（`name` 为空回退 `json.path`）结合 `Option<Extension<RequestScope>>` 调用 `authorize_http_action(..., ActionEnum::PushRepo)`
+- [x] `enforce` 下仅具 `reader` 权限者请求 `create-entry` 返回 `403`
+- [x] `enforce` 下 `create-entry` 被 `403` 拒绝时仓库树零新增条目
+- [x] `enforce` 下对目标路径（含祖先增量）具 `maintainer` 权限者请求 `create-entry` 放行
+- [x] `off` 下已登录用户请求 `create-entry` 维持放行
+- [x] `shadow` 下已登录用户请求 `create-entry` 维持放行（`authz_would_deny` 日志由 `CPS-10` 共享 `authorize_http_action` 统一输出）
+- [x] 无登录态请求 `create-entry` 在进入 Cedar 前先返 `401`
+- [x] `push_policy = "trunk"` 下 `create-entry` 保持零回归
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `create-entry` 的 `join(path, name)` 映射
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::preview_router::'`（新增具名用例 `(new)`：`create_entry_enforce_denies_reader_403`、`create_entry_enforce_403_zero_tree_mutation`、`create_entry_enforce_allows_maintainer`、`create_entry_off_allows`、`create_entry_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`create_entry_join_path_name_target`、`create_entry_unauth_401`、`create_entry_trunk_regression`，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
-- [ ] 本地提交前按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫增量模式，传入 `--diff-base "$CARD_BASE" src/api/router/preview_router.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::preview_router::'`（新增具名用例 `(new)`：`create_entry_enforce_denies_reader_403`、`create_entry_enforce_403_zero_tree_mutation`、`create_entry_enforce_allows_maintainer`、`create_entry_off_allows`、`create_entry_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`create_entry_join_path_name_target`、`create_entry_unauth_401`、`create_entry_trunk_regression`，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
+- [x] 本地提交前按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫增量模式，传入 `--diff-base "$CARD_BASE" src/api/router/preview_router.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-29`
 
@@ -1145,7 +1145,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 在 `preview_router.rs` 的 `POST /api/v1/delete-entry` handler 内（不改共享 `write_requester`）按 `join(json.path, json.name)` 接入同步 `authorize_http_action(..., ActionEnum::PushRepo)`，并回归验证顶层 `delete_entry_calls_write_requester`。
 
@@ -1160,21 +1160,21 @@
 
 **Acceptance criteria:**
 
-- [ ] `delete-entry` 在 handler 内（不改共享 `write_requester`）按 `join(json.path, json.name)`（`name` 为空回退 `json.path`）结合 `Option<Extension<RequestScope>>` 调用 `authorize_http_action(..., ActionEnum::PushRepo)`
-- [ ] `enforce` 下仅具 `reader` 权限者请求 `delete-entry` 返回 `403`
-- [ ] `enforce` 下 `delete-entry` 被 `403` 拒绝时仓库树零删除副作用
-- [ ] `enforce` 下对目标路径（含祖先增量）具 `maintainer` 权限者请求 `delete-entry` 放行
-- [ ] `off` 下已登录用户请求 `delete-entry` 维持放行
-- [ ] `shadow` 下已登录用户请求 `delete-entry` 维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
-- [ ] 无登录态请求 `delete-entry` 在进入 Cedar 前先返 `401`
-- [ ] `push_policy = "trunk"` 下 `delete-entry` 保持零回归
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `delete-entry` 映射
+- [x] `delete-entry` 在 handler 内（不改共享 `write_requester`）按 `join(json.path, json.name)`（`name` 为空回退 `json.path`）结合 `Option<Extension<RequestScope>>` 调用 `authorize_http_action(..., ActionEnum::PushRepo)`
+- [x] `enforce` 下仅具 `reader` 权限者请求 `delete-entry` 返回 `403`
+- [x] `enforce` 下 `delete-entry` 被 `403` 拒绝时仓库树零删除副作用
+- [x] `enforce` 下对目标路径（含祖先增量）具 `maintainer` 权限者请求 `delete-entry` 放行
+- [x] `off` 下已登录用户请求 `delete-entry` 维持放行
+- [x] `shadow` 下已登录用户请求 `delete-entry` 维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
+- [x] 无登录态请求 `delete-entry` 在进入 Cedar 前先返 `401`
+- [x] `push_policy = "trunk"` 下 `delete-entry` 保持零回归
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `delete-entry` 映射
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::preview_router::'`（保留顶层 `delete_entry_calls_write_requester`，新增具名用例 `(new)`：`delete_entry_enforce_denies_reader_403`、`delete_entry_enforce_403_zero_tree_mutation`、`delete_entry_enforce_allows_maintainer`、`delete_entry_off_allows`、`delete_entry_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`delete_entry_join_path_name_target`、`delete_entry_unauth_401`、`delete_entry_trunk_regression`，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
-- [ ] 本地提交前按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫增量模式，传入 `--diff-base "$CARD_BASE" src/api/router/preview_router.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::preview_router::'`（保留顶层 `delete_entry_calls_write_requester`，新增具名用例 `(new)`：`delete_entry_enforce_denies_reader_403`、`delete_entry_enforce_403_zero_tree_mutation`、`delete_entry_enforce_allows_maintainer`、`delete_entry_off_allows`、`delete_entry_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`delete_entry_join_path_name_target`、`delete_entry_unauth_401`、`delete_entry_trunk_regression`，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
+- [x] 本地提交前按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫增量模式，传入 `--diff-base "$CARD_BASE" src/api/router/preview_router.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-04`
 
@@ -1212,7 +1212,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 在 `preview_router.rs` 的 `POST /api/v1/edit/save` handler 内按 `json.path` 接入同步 `authorize_http_action(..., ActionEnum::PushRepo)`（`move-entry` 已拆出至 `CPS-21`）。
 
@@ -1227,21 +1227,21 @@
 
 **Acceptance criteria:**
 
-- [ ] `edit/save` 在 handler 内按 `json.path` 结合 `Option<Extension<RequestScope>>` 调用 `authorize_http_action(..., ActionEnum::PushRepo)`
-- [ ] `enforce` 下仅具 `reader` 权限者请求 `edit/save` 返回 `403`
-- [ ] `enforce` 下 `edit/save` 被 `403` 拒绝时仓库树零写入副作用
-- [ ] `enforce` 下对目标路径（含祖先增量）具 `maintainer` 权限者请求 `edit/save` 放行
-- [ ] `off` 下已登录用户请求 `edit/save` 维持放行
-- [ ] `shadow` 下已登录用户请求 `edit/save` 维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
-- [ ] 无登录态请求 `edit/save` 在进入 Cedar 前先返 `401`
-- [ ] `push_policy = "trunk"` 下 `edit/save` 保持零回归
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `edit/save` 映射
+- [x] `edit/save` 在 handler 内按 `json.path` 结合 `Option<Extension<RequestScope>>` 调用 `authorize_http_action(..., ActionEnum::PushRepo)`
+- [x] `enforce` 下仅具 `reader` 权限者请求 `edit/save` 返回 `403`
+- [x] `enforce` 下 `edit/save` 被 `403` 拒绝时仓库树零写入副作用
+- [x] `enforce` 下对目标路径（含祖先增量）具 `maintainer` 权限者请求 `edit/save` 放行
+- [x] `off` 下已登录用户请求 `edit/save` 维持放行
+- [x] `shadow` 下已登录用户请求 `edit/save` 维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
+- [x] 无登录态请求 `edit/save` 在进入 Cedar 前先返 `401`
+- [x] `push_policy = "trunk"` 下 `edit/save` 保持零回归
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `edit/save` 映射
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::preview_router::'`（新增具名用例 `(new)`：`edit_save_enforce_denies_reader_403`、`edit_save_enforce_403_zero_tree_mutation`、`edit_save_enforce_allows_maintainer`、`edit_save_off_allows`、`edit_save_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`edit_save_unauth_401`、`edit_save_trunk_regression`，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
-- [ ] 本地提交前按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫增量模式，传入 `--diff-base "$CARD_BASE" src/api/router/preview_router.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::preview_router::'`（新增具名用例 `(new)`：`edit_save_enforce_denies_reader_403`、`edit_save_enforce_403_zero_tree_mutation`、`edit_save_enforce_allows_maintainer`、`edit_save_off_allows`、`edit_save_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`edit_save_unauth_401`、`edit_save_trunk_regression`，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
+- [x] 本地提交前按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫增量模式，传入 `--diff-base "$CARD_BASE" src/api/router/preview_router.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-20`
 
@@ -1279,7 +1279,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 在 `preview_router.rs` 的 `POST /api/v1/move-entry` handler 内对 `from_path` 与 `to_path` 双路径分别调用同步 `authorize_http_action(..., ActionEnum::PushRepo)`，任一路径拒绝均返 `403` 且零仓库树副作用。
 
@@ -1294,21 +1294,21 @@
 
 **Acceptance criteria:**
 
-- [ ] `move-entry` 在 handler 内对 `from_path` 与 `to_path` 结合 `Option<Extension<RequestScope>>` 调用 `authorize_http_action(..., ActionEnum::PushRepo)`
-- [ ] `enforce` 下仅 `from_path` 权限不足时返回 `403`
-- [ ] `enforce` 下仅 `to_path` 权限不足时返回 `403`
-- [ ] `enforce` 下 `move-entry` 被 `403` 拒绝时仓库树零移动副作用
-- [ ] `enforce` 下 `from_path` 与 `to_path` 均具 `maintainer`（含祖先增量）权限时放行
-- [ ] `off` 下已登录用户请求 `move-entry` 维持放行
-- [ ] `shadow` 下已登录用户请求 `move-entry` 维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
-- [ ] 无登录态请求 `move-entry` 在进入 Cedar 前先返 `401`
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `move-entry`（`from_path` + `to_path`）双路径映射
+- [x] `move-entry` 在 handler 内对 `from_path` 与 `to_path` 结合 `Option<Extension<RequestScope>>` 调用 `authorize_http_action(..., ActionEnum::PushRepo)`
+- [x] `enforce` 下仅 `from_path` 权限不足时返回 `403`
+- [x] `enforce` 下仅 `to_path` 权限不足时返回 `403`
+- [x] `enforce` 下 `move-entry` 被 `403` 拒绝时仓库树零移动副作用
+- [x] `enforce` 下 `from_path` 与 `to_path` 均具 `maintainer`（含祖先增量）权限时放行
+- [x] `off` 下已登录用户请求 `move-entry` 维持放行
+- [x] `shadow` 下已登录用户请求 `move-entry` 维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
+- [x] 无登录态请求 `move-entry` 在进入 Cedar 前先返 `401`
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `move-entry`（`from_path` + `to_path`）双路径映射
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::preview_router::'`（新增具名用例 `(new)`：`move_entry_denies_when_from_path_forbidden`、`move_entry_denies_when_to_path_forbidden`、`move_entry_403_zero_tree_mutation`、`move_entry_allows_both_paths_maintainer`、`move_entry_off_allows`、`move_entry_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`move_entry_unauth_401`，断言非零通过；`trunk` 分支仍经未改动 `write_requester` 与既有 `preview_router` 用例覆盖）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
-- [ ] 本地提交前按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫增量模式，传入 `--diff-base "$CARD_BASE" src/api/router/preview_router.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::preview_router::'`（新增具名用例 `(new)`：`move_entry_denies_when_from_path_forbidden`、`move_entry_denies_when_to_path_forbidden`、`move_entry_403_zero_tree_mutation`、`move_entry_allows_both_paths_maintainer`、`move_entry_off_allows`、`move_entry_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`move_entry_unauth_401`，断言非零通过；`trunk` 分支仍经未改动 `write_requester` 与既有 `preview_router` 用例覆盖）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
+- [x] 本地提交前按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫增量模式，传入 `--diff-base "$CARD_BASE" src/api/router/preview_router.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-17`
 
@@ -1346,7 +1346,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 在 `tag_router.rs` 的 `POST /api/v1/tags` handler 内按规范化 `req.path_context`（空回退 `"/"`）接入同步 `authorize_http_action(..., ActionEnum::PushRepo)`（`DELETE /api/v1/tags/{name}` 已拆出至 `CPS-22`）。
 
@@ -1362,21 +1362,21 @@
 
 **Acceptance criteria:**
 
-- [ ] `POST /api/v1/tags` 在 handler 内以规范化 `req.path_context`（空/缺省回退 `"/"`）结合 `Option<Extension<RequestScope>>` 调用 `authorize_http_action(..., ActionEnum::PushRepo)`
-- [ ] `enforce` 下仅具 `reader` 权限者请求 `POST /api/v1/tags` 返回 `403`
-- [ ] `enforce` 下 `POST /api/v1/tags` 被 `403` 拒绝时 `mega_tag` 表零新增
-- [ ] `enforce` 下对目标路径（含祖先增量）具 `maintainer` 权限者请求 `POST /api/v1/tags` 放行
-- [ ] `off` 下已登录用户请求 `POST /api/v1/tags` 维持放行
-- [ ] `shadow` 下已登录用户请求 `POST /api/v1/tags` 维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
-- [ ] 无登录态请求 `POST /api/v1/tags` 仍先返 `401`
-- [ ] `push_policy = "trunk"` 下 `POST /api/v1/tags` 写鉴权保持零回归
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `POST /api/v1/tags` 映射
+- [x] `POST /api/v1/tags` 在 handler 内以规范化 `req.path_context`（空/缺省回退 `"/"`）结合 `Option<Extension<RequestScope>>` 调用 `authorize_http_action(..., ActionEnum::PushRepo)`
+- [x] `enforce` 下仅具 `reader` 权限者请求 `POST /api/v1/tags` 返回 `403`
+- [x] `enforce` 下 `POST /api/v1/tags` 被 `403` 拒绝时 `mega_tag` 表零新增
+- [x] `enforce` 下对目标路径（含祖先增量）具 `maintainer` 权限者请求 `POST /api/v1/tags` 放行
+- [x] `off` 下已登录用户请求 `POST /api/v1/tags` 维持放行
+- [x] `shadow` 下已登录用户请求 `POST /api/v1/tags` 维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
+- [x] 无登录态请求 `POST /api/v1/tags` 仍先返 `401`
+- [x] `push_policy = "trunk"` 下 `POST /api/v1/tags` 写鉴权保持零回归
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `POST /api/v1/tags` 映射
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::tag_router::tag_writes_call_write_requester'`（既有顶层测试零回归，断言 `1 passed`）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::tag_router::cedar_tests'` `(new)`（新建单测模块，覆盖具名用例 `post_tag_enforce_denies_reader_403`、`post_tag_enforce_403_zero_db_insert`、`post_tag_enforce_allows_maintainer`、`post_tag_off_allows`、`post_tag_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`post_tag_empty_path_falls_back_to_root`、`post_tag_unauth_401`、`post_tag_trunk_regression`，断言非零通过）
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/router/tag_router.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::tag_router::tag_writes_call_write_requester'`（既有顶层测试零回归，断言 `1 passed`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::tag_router::cedar_tests'` `(new)`（新建单测模块，覆盖具名用例 `post_tag_enforce_denies_reader_403`、`post_tag_enforce_403_zero_db_insert`、`post_tag_enforce_allows_maintainer`、`post_tag_off_allows`、`post_tag_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`post_tag_empty_path_falls_back_to_root`、`post_tag_unauth_401`、`post_tag_trunk_regression`，断言非零通过）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/router/tag_router.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-21`
 
@@ -1414,7 +1414,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 在 `tag_router.rs` 的 `DELETE /api/v1/tags/{name}` handler 内以 `normalize_tag_selector_path(query.path)`（`:346-347`，空回退 `"/"`）接入同步 `authorize_http_action(..., ActionEnum::PushRepo)`。
 
@@ -1429,21 +1429,21 @@
 
 **Acceptance criteria:**
 
-- [ ] `DELETE /api/v1/tags/{name}` 在 handler 内以 `normalize_tag_selector_path(query.path)`（`:346-347`，空/缺省回退 `"/"`）结合 `Option<Extension<RequestScope>>` 调用 `authorize_http_action(..., ActionEnum::PushRepo)`
-- [ ] `enforce` 下仅具 `reader` 权限者请求 `DELETE /api/v1/tags/{name}` 返回 `403`
-- [ ] `enforce` 下 `DELETE /api/v1/tags/{name}` 被 `403` 拒绝时 `mega_tag` 表零删除
-- [ ] `enforce` 下对目标路径（含祖先增量）具 `maintainer` 权限者请求 `DELETE /api/v1/tags/{name}` 放行
-- [ ] `off` 下已登录用户请求 `DELETE /api/v1/tags/{name}` 维持放行
-- [ ] `shadow` 下已登录用户请求 `DELETE /api/v1/tags/{name}` 维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
-- [ ] 无登录态请求 `DELETE /api/v1/tags/{name}` 仍先返 `401`
-- [ ] `push_policy = "trunk"` 下 `DELETE /api/v1/tags/{name}` 写鉴权保持零回归
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `DELETE /api/v1/tags/{name}` 映射
+- [x] `DELETE /api/v1/tags/{name}` 在 handler 内以 `normalize_tag_selector_path(query.path)`（`:346-347`，空/缺省回退 `"/"`）结合 `Option<Extension<RequestScope>>` 调用 `authorize_http_action(..., ActionEnum::PushRepo)`
+- [x] `enforce` 下仅具 `reader` 权限者请求 `DELETE /api/v1/tags/{name}` 返回 `403`
+- [x] `enforce` 下 `DELETE /api/v1/tags/{name}` 被 `403` 拒绝时 `mega_tag` 表零删除
+- [x] `enforce` 下对目标路径（含祖先增量）具 `maintainer` 权限者请求 `DELETE /api/v1/tags/{name}` 放行
+- [x] `off` 下已登录用户请求 `DELETE /api/v1/tags/{name}` 维持放行
+- [x] `shadow` 下已登录用户请求 `DELETE /api/v1/tags/{name}` 维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
+- [x] 无登录态请求 `DELETE /api/v1/tags/{name}` 仍先返 `401`
+- [x] `push_policy = "trunk"` 下 `DELETE /api/v1/tags/{name}` 写鉴权保持零回归
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `DELETE /api/v1/tags/{name}` 映射
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::tag_router::tag_writes_call_write_requester'`（既有顶层测试零回归，断言 `1 passed`）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::tag_router::cedar_tests'`（在 `CPS-11` 新建模块中新增具名用例 `(new)`：`delete_tag_enforce_denies_reader_403`、`delete_tag_enforce_403_zero_db_delete`、`delete_tag_enforce_allows_maintainer`、`delete_tag_off_allows`、`delete_tag_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`delete_tag_query_path_selector`、`delete_tag_unauth_401`、`delete_tag_trunk_regression`，断言非零通过）
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/router/tag_router.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::tag_router::tag_writes_call_write_requester'`（既有顶层测试零回归，断言 `1 passed`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::tag_router::cedar_tests'`（在 `CPS-11` 新建模块中新增具名用例 `(new)`：`delete_tag_enforce_denies_reader_403`、`delete_tag_enforce_403_zero_db_delete`、`delete_tag_enforce_allows_maintainer`、`delete_tag_off_allows`、`delete_tag_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`delete_tag_query_path_selector`、`delete_tag_unauth_401`、`delete_tag_trunk_regression`，断言非零通过）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/router/tag_router.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-11`
 
@@ -1481,7 +1481,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 在 `artifacts_router.rs` 消除 Axum `Path` 后的二次有损百分号解码，对 URL `repo` 参数执行严格单次校验与非法路径 `400` 拒收，保持 `artifact_sets.repo` 无前导 `/` 数据库键格式与既有读路由读回完全兼容，并提供规范 Cedar 路径 `/<repo>` 辅助映射（3 条 review 写路由 Cedar 接线已按 G-09 逐端点拆出至 `CPS-18`/`CPS-23`/`CPS-24`）。
 
@@ -1497,20 +1497,20 @@
 
 **Acceptance criteria:**
 
-- [ ] `artifacts_router` 移除 Axum `Path` 后的二次百分号解码与 `decode_utf8_lossy`
-- [ ] 合法单次编码 `org%2Fproject` 解析为无前导 `/` 持久化仓键 `org/project`
-- [ ] 合法单次编码 `org%2Fproject` 映射为规范 Cedar 路径 `/org/project`
-- [ ] 不合法仓路径输入类（双重编码、遍历段、空段或非法 UTF-8）统一返回 `400 Bad Request`
-- [ ] `upload_object_fallback` 在 `400` 非法路径拒绝时于读 body（`into_data_stream`）前中止
-- [ ] `trunk` 下合法单次编码维持既有 `push_auth=none`/`token` 语义（双重编码返 `400` 移交 `CPS-14` 表面 ⑤ 审计）
-- [ ] `off` 下真实 HTTP 经 `org%2Fproject` 写入后的制品可由既有读路由按无前导 `/` 键 `org/project` 查回
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md`、`docs/manual/authz.en.md` 与 `docs/errors.md`、`docs/errors.en.md` 登记 Artifacts 单次解码与非法仓路径 `400` 契约
+- [x] `artifacts_router` 移除 Axum `Path` 后的二次百分号解码与 `decode_utf8_lossy`
+- [x] 合法单次编码 `org%2Fproject` 解析为无前导 `/` 持久化仓键 `org/project`
+- [x] 合法单次编码 `org%2Fproject` 映射为规范 Cedar 路径 `/org/project`
+- [x] 不合法仓路径输入类（双重编码、遍历段、空段或非法 UTF-8）统一返回 `400 Bad Request`
+- [x] `upload_object_fallback` 在 `400` 非法路径拒绝时于读 body（`into_data_stream`）前中止
+- [x] `trunk` 下合法单次编码维持既有 `push_auth=none`/`token` 语义（双重编码返 `400` 移交 `CPS-14` 表面 ⑤ 审计）
+- [x] `off` 下真实 HTTP 经 `org%2Fproject` 写入后的制品可由既有读路由按无前导 `/` 键 `org/project` 查回
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md`、`docs/manual/authz.en.md` 与 `docs/errors.md`、`docs/errors.en.md` 登记 Artifacts 单次解码与非法仓路径 `400` 契约
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::artifacts_router::tests'`（新增具名用例 `(new)`：`repo_single_decode_preserves_db_key`、`repo_single_decode_maps_cedar_path`、`repo_rejects_double_encoded_and_traversal_400`、`repo_rejects_empty_segment_and_invalid_utf8_400`、`upload_fallback_400_aborts_before_body_read`、`artifacts_trunk_valid_single_decode_regression`、`artifacts_off_roundtrip_readback_without_leading_slash`，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/router/artifacts_router.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::artifacts_router::tests'`（新增具名用例 `(new)`：`repo_single_decode_preserves_db_key`、`repo_single_decode_maps_cedar_path`、`repo_rejects_double_encoded_and_traversal_400`、`repo_rejects_empty_segment_and_invalid_utf8_400`、`upload_fallback_400_aborts_before_body_read`、`artifacts_trunk_valid_single_decode_regression`、`artifacts_off_roundtrip_readback_without_leading_slash`，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/router/artifacts_router.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-22`
 
@@ -1548,7 +1548,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 复用 `CPS-05` 产出的规范 Cedar 路径 `/<repo>`，将 `artifacts_router.rs` 的 `batch` review 写路由接入同步 `authorize_http_action(..., ActionEnum::PushRepo)`（`upload_object_fallback` 与 `commit` 已分别拆出至 `CPS-23` 与 `CPS-24`）。
 
@@ -1564,20 +1564,20 @@
 
 **Acceptance criteria:**
 
-- [ ] `batch` review 写路由在调用 `batch_artifacts` 前按 `/<repo>` 结合 `Option<Extension<RequestScope>>` 执行 `authorize_http_action(..., ActionEnum::PushRepo)`
-- [ ] `enforce` 下无目标仓写权限的调用方（如 `reader` 或跨兄弟仓主体）请求 `batch` 返回 `403`
-- [ ] `enforce` 下 `batch` 被 `403` 拒绝时数据库零写副作用
-- [ ] `enforce` 下目标仓 `maintainer`（含祖先增量）请求 `batch` 放行
-- [ ] `off` 下合法单次编码请求 `batch` 维持放行
-- [ ] `shadow` 下合法单次编码请求 `batch` 维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
-- [ ] 无登录态请求 `batch` 仍先返 `401`
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 Artifacts `batch` 写路由 Cedar `PushRepo` 映射
+- [x] `batch` review 写路由在调用 `batch_artifacts` 前按 `/<repo>` 结合 `Option<Extension<RequestScope>>` 执行 `authorize_http_action(..., ActionEnum::PushRepo)`
+- [x] `enforce` 下无目标仓写权限的调用方（如 `reader` 或跨兄弟仓主体）请求 `batch` 返回 `403`
+- [x] `enforce` 下 `batch` 被 `403` 拒绝时数据库零写副作用
+- [x] `enforce` 下目标仓 `maintainer`（含祖先增量）请求 `batch` 放行
+- [x] `off` 下合法单次编码请求 `batch` 维持放行
+- [x] `shadow` 下合法单次编码请求 `batch` 维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
+- [x] 无登录态请求 `batch` 仍先返 `401`
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 Artifacts `batch` 写路由 Cedar `PushRepo` 映射
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::artifacts_router::tests'`（新增具名用例 `(new)`：`batch_cedar_enforce_denies_unauthorized_403`、`batch_cedar_enforce_403_zero_db_effect`、`batch_cedar_enforce_allows_maintainer`、`batch_cedar_off_allows`、`batch_cedar_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`batch_unauth_401`，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/router/artifacts_router.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::artifacts_router::tests'`（新增具名用例 `(new)`：`batch_cedar_enforce_denies_unauthorized_403`、`batch_cedar_enforce_403_zero_db_effect`、`batch_cedar_enforce_allows_maintainer`、`batch_cedar_off_allows`、`batch_cedar_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`batch_unauth_401`，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/router/artifacts_router.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-05`
 
@@ -1615,7 +1615,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 将 `artifacts_router.rs` 的 `upload_object_fallback` review 写路由在读 body（`into_data_stream` `:505`）前接入同步 `authorize_http_action(..., ActionEnum::PushRepo)`，确保 `401`/`403` 均在读体前中止。
 
@@ -1631,20 +1631,20 @@
 
 **Acceptance criteria:**
 
-- [ ] `upload_object_fallback` review 写路由在读 body（`into_data_stream`）前按 `/<repo>` 结合 `Option<Extension<RequestScope>>` 执行 `authorize_http_action(..., ActionEnum::PushRepo)`
-- [ ] `enforce` 下无目标仓写权限的调用方请求 `upload_object_fallback` 于读 body 前返回 `403`
-- [ ] `enforce` 下 `upload_object_fallback` 被 `403` 拒绝时对象存储零写入
-- [ ] `enforce` 下目标仓 `maintainer`（含祖先增量）请求 `upload_object_fallback` 放行
-- [ ] `off` 下合法单次编码请求 `upload_object_fallback` 维持放行
-- [ ] `shadow` 下合法单次编码请求 `upload_object_fallback` 维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
-- [ ] 无登录态请求 `upload_object_fallback` 于读 body 前先返 `401`
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 Artifacts `upload_object_fallback` 读体前 `PushRepo` 映射
+- [x] `upload_object_fallback` review 写路由在读 body（`into_data_stream`）前按 `/<repo>` 结合 `Option<Extension<RequestScope>>` 执行 `authorize_http_action(..., ActionEnum::PushRepo)`
+- [x] `enforce` 下无目标仓写权限的调用方请求 `upload_object_fallback` 于读 body 前返回 `403`
+- [x] `enforce` 下 `upload_object_fallback` 被 `403` 拒绝时对象存储零写入
+- [x] `enforce` 下目标仓 `maintainer`（含祖先增量）请求 `upload_object_fallback` 放行
+- [x] `off` 下合法单次编码请求 `upload_object_fallback` 维持放行
+- [x] `shadow` 下合法单次编码请求 `upload_object_fallback` 维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
+- [x] 无登录态请求 `upload_object_fallback` 于读 body 前先返 `401`
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 Artifacts `upload_object_fallback` 读体前 `PushRepo` 映射
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::artifacts_router::tests'`（新增具名用例 `(new)`：`upload_fallback_cedar_403_aborts_before_body_read`、`upload_fallback_cedar_403_zero_object_store_write`、`upload_fallback_cedar_allows_maintainer`、`upload_fallback_off_allows`、`upload_fallback_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`upload_fallback_unauth_401_before_body`，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/router/artifacts_router.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::artifacts_router::tests'`（新增具名用例 `(new)`：`upload_fallback_cedar_403_aborts_before_body_read`、`upload_fallback_cedar_403_zero_object_store_write`、`upload_fallback_cedar_allows_maintainer`、`upload_fallback_off_allows`、`upload_fallback_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`upload_fallback_unauth_401_before_body`，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/router/artifacts_router.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-18`
 
@@ -1682,7 +1682,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 将 `artifacts_router.rs` 的 `commit` review 写路由在调用 `commit_artifacts` 前接入同步 `authorize_http_action(..., ActionEnum::PushRepo)`，并成对同步 `docs/manual/authz{,.en}.md` 登记 Artifacts 全部 3 条写路由、单次解码规则与 `DEFER-CPS-05` 边界。
 
@@ -1698,20 +1698,20 @@
 
 **Acceptance criteria:**
 
-- [ ] `commit` review 写路由在调用 `commit_artifacts` 前按 `/<repo>` 结合 `Option<Extension<RequestScope>>` 执行 `authorize_http_action(..., ActionEnum::PushRepo)`
-- [ ] `enforce` 下无目标仓写权限的调用方请求 `commit` 返回 `403`
-- [ ] `enforce` 下 `commit` 被 `403` 拒绝时 `artifact_sets` 表零写入
-- [ ] `enforce` 下目标仓 `maintainer`（含祖先增量）完成真实 HTTP `batch → upload_object_fallback → commit` 流程成功
-- [ ] `off` 下合法单次编码请求 `commit` 维持放行
-- [ ] `shadow` 下合法单次编码请求 `commit` 维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
-- [ ] 无登录态请求 `commit` 仍先返 `401`
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 Artifacts 全部 3 条写路由映射、单次解码规则与 `DEFER-CPS-05` 边界
+- [x] `commit` review 写路由在调用 `commit_artifacts` 前按 `/<repo>` 结合 `Option<Extension<RequestScope>>` 执行 `authorize_http_action(..., ActionEnum::PushRepo)`
+- [x] `enforce` 下无目标仓写权限的调用方请求 `commit` 返回 `403`
+- [x] `enforce` 下 `commit` 被 `403` 拒绝时 `artifact_sets` 表零写入
+- [x] `enforce` 下目标仓 `maintainer`（含祖先增量）完成真实 HTTP `batch → upload_object_fallback → commit` 流程成功
+- [x] `off` 下合法单次编码请求 `commit` 维持放行
+- [x] `shadow` 下合法单次编码请求 `commit` 维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
+- [x] 无登录态请求 `commit` 仍先返 `401`
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 Artifacts 全部 3 条写路由映射、单次解码规则与 `DEFER-CPS-05` 边界
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::artifacts_router::tests'`（新增具名用例 `(new)`：`commit_cedar_enforce_denies_unauthorized_403`、`commit_cedar_enforce_403_zero_db_effect`、`artifacts_enforce_maintainer_e2e_commit_succeeds`、`commit_cedar_off_allows`、`commit_cedar_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`commit_unauth_401`，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/router/artifacts_router.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::artifacts_router::tests'`（新增具名用例 `(new)`：`commit_cedar_enforce_denies_unauthorized_403`、`commit_cedar_enforce_403_zero_db_effect`、`artifacts_enforce_maintainer_e2e_commit_succeeds`、`commit_cedar_off_allows`、`commit_cedar_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`commit_unauth_401`，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/router/artifacts_router.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-23`
 
@@ -1749,7 +1749,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 将 `merge_queue_router.rs` 的单一活动写端点 `POST /api/v1/merge-queue/add` 接入按目标 CL `cl.path` 求值的同步 `authorize_http_action(..., ActionEnum::ApproveChangeList)`（`POST /retry/{cl_link}` 与 `decide_queue_execution` 已分别拆出至 `CPS-25` 与 `CPS-19`，已退役 `410` 回归统一归口 `CPS-14` 表面 ⑧）。
 
@@ -1765,21 +1765,21 @@
 
 **Acceptance criteria:**
 
-- [ ] `POST /api/v1/merge-queue/add` 按目标 CL 真实 `cl.path` 结合 `Option<Extension<RequestScope>>` 调用 `authorize_http_action(..., ActionEnum::ApproveChangeList)`
-- [ ] `POST /api/v1/merge-queue/add` 对未知 `cl_link` 按 `GuardResource::UnknownLink` fail-closed（`enforce` 下返回 `403`）
-- [ ] `enforce` 下无目标路径写权限的调用方请求 `POST /add` 返回 `403`
-- [ ] `enforce` 下 `POST /add` 被 `403` 拒绝时 `push_queue` 表零新增记录
-- [ ] `enforce` 下对目标路径（含祖先增量）具 `maintainer` 权限者请求 `POST /add` 放行
-- [ ] `off` 下请求 `POST /add` 维持放行
-- [ ] `shadow` 下请求 `POST /add` 维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
-- [ ] 无登录态请求 `POST /add` 仍先返 `401`
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `POST /merge-queue/add` 授权映射
+- [x] `POST /api/v1/merge-queue/add` 按目标 CL 真实 `cl.path` 结合 `Option<Extension<RequestScope>>` 调用 `authorize_http_action(..., ActionEnum::ApproveChangeList)`
+- [x] `POST /api/v1/merge-queue/add` 对未知 `cl_link` 按 `GuardResource::UnknownLink` fail-closed（`enforce` 下返回 `403`）
+- [x] `enforce` 下无目标路径写权限的调用方请求 `POST /add` 返回 `403`
+- [x] `enforce` 下 `POST /add` 被 `403` 拒绝时 `push_queue` 表零新增记录
+- [x] `enforce` 下对目标路径（含祖先增量）具 `maintainer` 权限者请求 `POST /add` 放行
+- [x] `off` 下请求 `POST /add` 维持放行
+- [x] `shadow` 下请求 `POST /add` 维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
+- [x] 无登录态请求 `POST /add` 仍先返 `401`
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `POST /merge-queue/add` 授权映射
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::merge_queue_router::tests'`（新增具名用例 `(new)`：`add_unknown_cl_fail_closed`、`add_enforce_unauthorized_403`、`add_enforce_403_zero_queue_effect`、`add_enforce_maintainer_allow`、`add_off_allows`、`add_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`add_unauth_401`，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/router/merge_queue_router.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::merge_queue_router::tests'`（新增具名用例 `(new)`：`add_unknown_cl_fail_closed`、`add_enforce_unauthorized_403`、`add_enforce_403_zero_queue_effect`、`add_enforce_maintainer_allow`、`add_off_allows`、`add_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`add_unauth_401`，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/router/merge_queue_router.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-24`
 
@@ -1817,7 +1817,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 将 `merge_queue_router.rs` 的单一活动写端点 `POST /api/v1/merge-queue/retry/{cl_link}` 接入按目标 CL `cl.path` 求值的同步 `authorize_http_action(..., ActionEnum::ApproveChangeList)`（已退役 `410` 回归统一归口 `CPS-14` 表面 ⑧）。
 
@@ -1833,21 +1833,21 @@
 
 **Acceptance criteria:**
 
-- [ ] `POST /api/v1/merge-queue/retry/{cl_link}` 按目标 CL 真实 `cl.path` 结合 `Option<Extension<RequestScope>>` 调用 `authorize_http_action(..., ActionEnum::ApproveChangeList)`
-- [ ] `POST /api/v1/merge-queue/retry/{cl_link}` 对未知 `cl_link` 按 `GuardResource::UnknownLink` fail-closed（`enforce` 下返回 `403`）
-- [ ] `enforce` 下无目标路径写权限的调用方请求 `POST /retry/{cl_link}` 返回 `403`
-- [ ] `enforce` 下 `POST /retry/{cl_link}` 被 `403` 拒绝时 `push_queue` 表零变更
-- [ ] `enforce` 下对目标路径（含祖先增量）具 `maintainer` 权限者请求 `POST /retry/{cl_link}` 放行
-- [ ] `off` 下请求 `POST /retry/{cl_link}` 维持放行
-- [ ] `shadow` 下请求 `POST /retry/{cl_link}` 维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
-- [ ] 无登录态请求 `POST /retry/{cl_link}` 仍先返 `401`
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `POST /merge-queue/retry/{cl_link}` 授权映射
+- [x] `POST /api/v1/merge-queue/retry/{cl_link}` 按目标 CL 真实 `cl.path` 结合 `Option<Extension<RequestScope>>` 调用 `authorize_http_action(..., ActionEnum::ApproveChangeList)`
+- [x] `POST /api/v1/merge-queue/retry/{cl_link}` 对未知 `cl_link` 按 `GuardResource::UnknownLink` fail-closed（`enforce` 下返回 `403`）
+- [x] `enforce` 下无目标路径写权限的调用方请求 `POST /retry/{cl_link}` 返回 `403`
+- [x] `enforce` 下 `POST /retry/{cl_link}` 被 `403` 拒绝时 `push_queue` 表零变更
+- [x] `enforce` 下对目标路径（含祖先增量）具 `maintainer` 权限者请求 `POST /retry/{cl_link}` 放行
+- [x] `off` 下请求 `POST /retry/{cl_link}` 维持放行
+- [x] `shadow` 下请求 `POST /retry/{cl_link}` 维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
+- [x] 无登录态请求 `POST /retry/{cl_link}` 仍先返 `401`
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `POST /merge-queue/retry/{cl_link}` 授权映射
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::merge_queue_router::tests'`（新增具名用例 `(new)`：`retry_unknown_cl_fail_closed`、`retry_enforce_unauthorized_403`、`retry_enforce_403_zero_queue_effect`、`retry_enforce_maintainer_allow`、`retry_off_allows`、`retry_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`retry_unauth_401`，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/router/merge_queue_router.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::merge_queue_router::tests'`（新增具名用例 `(new)`：`retry_unknown_cl_fail_closed`、`retry_enforce_unauthorized_403`、`retry_enforce_403_zero_queue_effect`、`retry_enforce_maintainer_allow`、`retry_off_allows`、`retry_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`retry_unauth_401`，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/router/merge_queue_router.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-06`
 
@@ -1885,7 +1885,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 将 `mono_api_service/authz.rs::decide_queue_execution` 改为接受目标 CL 路径参数并调用 `CPS-16` 的唯一共享同步函数 `evaluate_additive_path_action`，同步更新其唯一生产调用方 `src/jupiter/service/push_queue_service.rs:3824` 传入 `cl.path`，并回归验证 `decide_acl_change`（`:48`）显式保持根路径 `"/"`（UN-19）。
 
@@ -1901,26 +1901,26 @@
 
 **Acceptance criteria:**
 
-- [ ] `mono_api_service/authz.rs::decide_queue_execution` 增加目标路径参数并调用共享 `evaluate_additive_path_action`
-- [ ] 唯一生产调用方 `src/jupiter/service/push_queue_service.rs:3824` 向 `decide_queue_execution` 传入目标 CL 真实 `cl.path`
-- [ ] `enforce` 下根维护者对子路径 CL 的队列执行判定放行
-- [ ] `enforce` 下子路径维护者对所属子路径 CL 的队列执行判定放行
-- [ ] `enforce` 下跨兄弟路径无权者或 `reader` 的队列执行判定返回 `QueueExecutionDecision::Freeze`
-- [ ] `mono_api_service/authz.rs::decide_acl_change`（`:48`）显式保持根路径 `"/"` 零回归（UN-19）
-- [ ] `shadow` 下 `decide_queue_execution` 输出的 `authz_would_deny` 日志（原 `authz.rs:185`）将 `resource` 字段记录为目标 CL 规范化路径（不再硬编码 `"/"`）
-- [ ] （ER-06 强制门，不计入 AC 上限）更新 `docs/refactoring/contract.md` 登记 `decide_queue_execution` 路径化契约与 `decide_acl_change` 根路径保留
+- [x] `mono_api_service/authz.rs::decide_queue_execution` 增加目标路径参数并调用共享 `evaluate_additive_path_action`
+- [x] 唯一生产调用方 `src/jupiter/service/push_queue_service.rs:3824` 向 `decide_queue_execution` 传入目标 CL 真实 `cl.path`
+- [x] `enforce` 下根维护者对子路径 CL 的队列执行判定放行
+- [x] `enforce` 下子路径维护者对所属子路径 CL 的队列执行判定放行
+- [x] `enforce` 下跨兄弟路径无权者或 `reader` 的队列执行判定返回 `QueueExecutionDecision::Freeze`
+- [x] `mono_api_service/authz.rs::decide_acl_change`（`:48`）显式保持根路径 `"/"` 零回归（UN-19）
+- [x] `shadow` 下 `decide_queue_execution` 输出的 `authz_would_deny` 日志（原 `authz.rs:185`）将 `resource` 字段记录为目标 CL 规范化路径（不再硬编码 `"/"`）
+- [x] （ER-06 强制门，不计入 AC 上限）更新 `docs/refactoring/contract.md` 登记 `decide_queue_execution` 路径化契约与 `decide_acl_change` 根路径保留
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'ceres::api_service::mono_api_service::authz::merge_queue_execution'`（新增具名用例 `(new)`：`queue_execution_allows_root_maintainer_on_subpath`、`queue_execution_allows_subpath_maintainer`、`queue_execution_freezes_sibling_or_reader`、`queue_execution_shadow_logs_cl_path_resource`，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'ceres::api_service::mono_api_service::authz::merge_acl_change'`（复核 `decide_acl_change` 维持根 `"/"` 零回归，断言非零通过）
-- [ ] 函数体限定三分支 `rg` 零命中守卫确认 `decide_queue_execution` 内部零 `CedarContext::new` 调用（不误命中 `authz.rs:50` 保留的 `decide_acl_change`）：
+- [x] `source .env.test && cargo test -p mega2 --lib 'ceres::api_service::mono_api_service::authz::merge_queue_execution'`（新增具名用例 `(new)`：`queue_execution_allows_root_maintainer_on_subpath`、`queue_execution_allows_subpath_maintainer`、`queue_execution_freezes_sibling_or_reader`、`queue_execution_shadow_logs_cl_path_resource`，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'ceres::api_service::mono_api_service::authz::merge_acl_change'`（复核 `decide_acl_change` 维持根 `"/"` 零回归，断言非零通过）
+- [x] 函数体限定三分支 `rg` 零命中守卫确认 `decide_queue_execution` 内部零 `CedarContext::new` 调用（不误命中 `authz.rs:50` 保留的 `decide_acl_change`）：
   ```bash
   body="$(awk '/^pub fn decide_queue_execution\(/{f=1} f{print} f&&/^}/{exit}' src/ceres/api_service/mono_api_service/authz.rs)"
   [ -n "$body" ] || { echo "ERROR: decide_queue_execution not found"; exit 2; }
   if rg -n 'CedarContext::new' <<< "$body"; then echo "FAIL: CedarContext::new called"; exit 1; else rc=$?; [ "$rc" -eq 1 ] || exit "$rc"; echo "OK: zero hits"; fi
   ```
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/ceres/api_service/mono_api_service/authz.rs src/jupiter/service/push_queue_service.rs`（断言退出码 `0`；验证 `push_queue_service.rs:595` 字段属性后 `:608-625` 生产代码完整受检）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/ceres/api_service/mono_api_service/authz.rs src/jupiter/service/push_queue_service.rs`（断言退出码 `0`；验证 `push_queue_service.rs:595` 字段属性后 `:608-625` 生产代码完整受检）
 
 **Dependencies:** `CPS-25`
 
@@ -1958,7 +1958,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 将 `buck_router.rs` 的 `POST /api/v1/buck/session/start` 接入按 `payload.path` 求值的同步 `authorize_http_action(..., ActionEnum::EditChangeList)`，彻底封堵只读用户在 `enforce` 下预建死 Draft CL 与上传会话的缺口（`/file`、`/manifest`、`/complete` 已按 G-09 逐端点拆出至 `CPS-26`/`CPS-27`/`CPS-28`）。
 
@@ -1974,20 +1974,20 @@
 
 **Acceptance criteria:**
 
-- [ ] `POST /api/v1/buck/session/start` 按 `payload.path` 结合 `Option<Extension<RequestScope>>` 同步调用 `authorize_http_action(..., ActionEnum::EditChangeList)`
-- [ ] `enforce` 下无目标路径写权限的调用方请求 `/session/start` 返回 `403`
-- [ ] `enforce` 下 `/session/start` 被 `403` 拒绝时零 Draft CL 与零上传会话落库
-- [ ] `enforce` 下对目标路径（含祖先增量）具 `maintainer` 权限者请求 `/session/start` 放行
-- [ ] `off` 下已登录用户请求 `/session/start` 维持放行
-- [ ] `shadow` 下已登录用户请求 `/session/start` 维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
-- [ ] 无 Cookie 登录态请求 `/session/start` 仍先由 `LoginUser` 返回 `401`
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `POST /buck/session/start` `EditChangeList` 映射
+- [x] `POST /api/v1/buck/session/start` 按 `payload.path` 结合 `Option<Extension<RequestScope>>` 同步调用 `authorize_http_action(..., ActionEnum::EditChangeList)`
+- [x] `enforce` 下无目标路径写权限的调用方请求 `/session/start` 返回 `403`
+- [x] `enforce` 下 `/session/start` 被 `403` 拒绝时零 Draft CL 与零上传会话落库
+- [x] `enforce` 下对目标路径（含祖先增量）具 `maintainer` 权限者请求 `/session/start` 放行
+- [x] `off` 下已登录用户请求 `/session/start` 维持放行
+- [x] `shadow` 下已登录用户请求 `/session/start` 维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
+- [x] 无 Cookie 登录态请求 `/session/start` 仍先由 `LoginUser` 返回 `401`
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `POST /buck/session/start` `EditChangeList` 映射
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::buck_router::tests'` `(new)`（新建单测模块，覆盖具名用例 `buck_start_enforce_denies_reader_403`、`buck_start_enforce_403_no_dead_session`、`buck_start_enforce_allows_maintainer`、`buck_start_enforce_allows_ancestor_maintainer`、`buck_start_off_allows`、`buck_start_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`buck_start_unauth_401`，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/router/buck_router.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::buck_router::tests'` `(new)`（新建单测模块，覆盖具名用例 `buck_start_enforce_denies_reader_403`、`buck_start_enforce_403_no_dead_session`、`buck_start_enforce_allows_maintainer`、`buck_start_enforce_allows_ancestor_maintainer`、`buck_start_off_allows`、`buck_start_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`buck_start_unauth_401`，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/router/buck_router.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-19`
 
@@ -2025,7 +2025,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 将 `buck_router.rs` 的 `POST /api/v1/buck/session/{cl_link}/file` 接入按目标 CL `cl.path` 求值的同步 `authorize_http_action(..., ActionEnum::EditChangeList)`，确保 `403` 在获取上传 permit（`:157`）与 `to_bytes`（`:208`）读体前中止。
 
@@ -2040,21 +2040,21 @@
 
 **Acceptance criteria:**
 
-- [ ] `POST /api/v1/buck/session/{cl_link}/file` 按目标 CL 真实 `cl.path` 结合 `Option<Extension<RequestScope>>` 同步调用 `authorize_http_action(..., ActionEnum::EditChangeList)`
-- [ ] `POST /api/v1/buck/session/{cl_link}/file` 对未知 `cl_link` 按 `GuardResource::UnknownLink` fail-closed（`enforce` 下返 `403`）
-- [ ] `enforce` 下无权用户在获取上传 permit（`:157`）之前中止并返回 `403`
-- [ ] `enforce` 下无权用户在调用 `to_bytes`（`:208`）读体之前中止（零对象写入副作用）
-- [ ] `enforce` 下对目标路径（含祖先增量）具 `maintainer` 权限者上传文件放行
-- [ ] `off` 下既有文件上传流程维持放行
-- [ ] `shadow` 下既有文件上传流程维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
-- [ ] 无 Cookie 登录态请求仍先由 `LoginUser` 返回 `401`
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `POST /buck/session/{cl_link}/file` `EditChangeList` 映射
+- [x] `POST /api/v1/buck/session/{cl_link}/file` 按目标 CL 真实 `cl.path` 结合 `Option<Extension<RequestScope>>` 同步调用 `authorize_http_action(..., ActionEnum::EditChangeList)`
+- [x] `POST /api/v1/buck/session/{cl_link}/file` 对未知 `cl_link` 按 `GuardResource::UnknownLink` fail-closed（`enforce` 下返 `403`）
+- [x] `enforce` 下无权用户在获取上传 permit（`:157`）之前中止并返回 `403`
+- [x] `enforce` 下无权用户在调用 `to_bytes`（`:208`）读体之前中止（零对象写入副作用）
+- [x] `enforce` 下对目标路径（含祖先增量）具 `maintainer` 权限者上传文件放行
+- [x] `off` 下既有文件上传流程维持放行
+- [x] `shadow` 下既有文件上传流程维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
+- [x] 无 Cookie 登录态请求仍先由 `LoginUser` 返回 `401`
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `POST /buck/session/{cl_link}/file` `EditChangeList` 映射
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::buck_router::tests'`（新增具名用例 `(new)`：`buck_file_enforce_403_aborts_before_permit`、`buck_file_enforce_403_aborts_before_body_read`、`buck_file_unknown_cl_fail_closed`、`buck_file_enforce_allows_maintainer`、`buck_file_off_allows`、`buck_file_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`buck_file_unauth_401`，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/router/buck_router.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::buck_router::tests'`（新增具名用例 `(new)`：`buck_file_enforce_403_aborts_before_permit`、`buck_file_enforce_403_aborts_before_body_read`、`buck_file_unknown_cl_fail_closed`、`buck_file_enforce_allows_maintainer`、`buck_file_off_allows`、`buck_file_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`buck_file_unauth_401`，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/router/buck_router.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-12`
 
@@ -2092,7 +2092,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 不推送窗口成员卡；待 `CPS-08` 统一推送发版并绿灯后升为 `done / complete`）
 
 **Description:** 将 `buck_router.rs` 的 `POST /api/v1/buck/session/{cl_link}/manifest` 接入按目标 CL `cl.path` 求值的同步 `authorize_http_action(..., ActionEnum::EditChangeList)`。
 
@@ -2107,21 +2107,21 @@
 
 **Acceptance criteria:**
 
-- [ ] `POST /api/v1/buck/session/{cl_link}/manifest` 按目标 CL 真实 `cl.path` 结合 `Option<Extension<RequestScope>>` 同步调用 `authorize_http_action(..., ActionEnum::EditChangeList)`
-- [ ] `POST /api/v1/buck/session/{cl_link}/manifest` 对未知 `cl_link` 按 `GuardResource::UnknownLink` fail-closed（`enforce` 下返 `403`）
-- [ ] `enforce` 下无目标路径写权限的调用方请求 `/manifest` 返回 `403`
-- [ ] `enforce` 下 `/manifest` 被 `403` 拒绝时零 manifest 状态落库
-- [ ] `enforce` 下对目标路径（含祖先增量）具 `maintainer` 权限者请求 `/manifest` 放行
-- [ ] `off` 下既有 `/manifest` 流程维持放行
-- [ ] `shadow` 下既有 `/manifest` 流程维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
-- [ ] 无 Cookie 登录态请求 `/manifest` 仍先由 `LoginUser` 返回 `401`
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `POST /buck/session/{cl_link}/manifest` `EditChangeList` 映射
+- [x] `POST /api/v1/buck/session/{cl_link}/manifest` 按目标 CL 真实 `cl.path` 结合 `Option<Extension<RequestScope>>` 同步调用 `authorize_http_action(..., ActionEnum::EditChangeList)`
+- [x] `POST /api/v1/buck/session/{cl_link}/manifest` 对未知 `cl_link` 按 `GuardResource::UnknownLink` fail-closed（`enforce` 下返 `403`）
+- [x] `enforce` 下无目标路径写权限的调用方请求 `/manifest` 返回 `403`
+- [x] `enforce` 下 `/manifest` 被 `403` 拒绝时零 manifest 状态落库
+- [x] `enforce` 下对目标路径（含祖先增量）具 `maintainer` 权限者请求 `/manifest` 放行
+- [x] `off` 下既有 `/manifest` 流程维持放行
+- [x] `shadow` 下既有 `/manifest` 流程维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
+- [x] 无 Cookie 登录态请求 `/manifest` 仍先由 `LoginUser` 返回 `401`
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `POST /buck/session/{cl_link}/manifest` `EditChangeList` 映射
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::buck_router::tests'`（新增具名用例 `(new)`：`buck_manifest_enforce_denies_unauthorized_403`、`buck_manifest_enforce_403_zero_state_write`、`buck_manifest_unknown_cl_fail_closed`、`buck_manifest_enforce_allows_maintainer`、`buck_manifest_off_allows`、`buck_manifest_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`buck_manifest_unauth_401`，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/router/buck_router.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::buck_router::tests'`（新增具名用例 `(new)`：`buck_manifest_enforce_denies_unauthorized_403`、`buck_manifest_enforce_403_zero_state_write`、`buck_manifest_unknown_cl_fail_closed`、`buck_manifest_enforce_allows_maintainer`、`buck_manifest_off_allows`、`buck_manifest_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`buck_manifest_unauth_401`，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/router/buck_router.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-26`
 
@@ -2159,7 +2159,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 不推送窗口成员卡；待 `CPS-08` 统一推送发版并绿灯后升为 `done / complete`）
 
 **Description:** 将 `buck_router.rs` 的 `POST /api/v1/buck/session/{cl_link}/complete` 接入按目标 CL `cl.path` 求值的同步 `authorize_http_action(..., ActionEnum::EditChangeList)`，并成对同步 `docs/manual/authz{,.en}.md` 登记 Buck 全部 4 条写路由映射。
 
@@ -2174,21 +2174,21 @@
 
 **Acceptance criteria:**
 
-- [ ] `POST /api/v1/buck/session/{cl_link}/complete` 按目标 CL 真实 `cl.path` 结合 `Option<Extension<RequestScope>>` 同步调用 `authorize_http_action(..., ActionEnum::EditChangeList)`
-- [ ] `POST /api/v1/buck/session/{cl_link}/complete` 对未知 `cl_link` 按 `GuardResource::UnknownLink` fail-closed（`enforce` 下返 `403`）
-- [ ] `enforce` 下无目标路径写权限的调用方请求 `/complete` 返回 `403`
-- [ ] `enforce` 下 `/complete` 被 `403` 拒绝时零 Git 提交副作用
-- [ ] `enforce` 下对目标路径（含祖先增量）具 `maintainer` 权限者完成全流程 `/start → /manifest → /file → /complete` 成功
-- [ ] `off` 下既有 `/complete` 流程维持放行
-- [ ] `shadow` 下既有 `/complete` 流程维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
-- [ ] 无 Cookie 登录态请求 `/complete` 仍先由 `LoginUser` 返回 `401`
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `buck_router` 全部 4 条写路由均按 `EditChangeList` 授权及防死会话设计说明
+- [x] `POST /api/v1/buck/session/{cl_link}/complete` 按目标 CL 真实 `cl.path` 结合 `Option<Extension<RequestScope>>` 同步调用 `authorize_http_action(..., ActionEnum::EditChangeList)`
+- [x] `POST /api/v1/buck/session/{cl_link}/complete` 对未知 `cl_link` 按 `GuardResource::UnknownLink` fail-closed（`enforce` 下返 `403`）
+- [x] `enforce` 下无目标路径写权限的调用方请求 `/complete` 返回 `403`
+- [x] `enforce` 下 `/complete` 被 `403` 拒绝时零 Git 提交副作用
+- [x] `enforce` 下对目标路径（含祖先增量）具 `maintainer` 权限者完成全流程 `/start → /manifest → /file → /complete` 成功
+- [x] `off` 下既有 `/complete` 流程维持放行
+- [x] `shadow` 下既有 `/complete` 流程维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
+- [x] 无 Cookie 登录态请求 `/complete` 仍先由 `LoginUser` 返回 `401`
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `buck_router` 全部 4 条写路由均按 `EditChangeList` 授权及防死会话设计说明
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::buck_router::tests'`（新增具名用例 `(new)`：`buck_complete_enforce_denies_unauthorized_403`、`buck_complete_enforce_403_zero_commit`、`buck_complete_unknown_cl_fail_closed`、`buck_complete_enforce_e2e_maintainer_succeeds`、`buck_complete_off_allows`、`buck_complete_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`buck_complete_unauth_401`，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/router/buck_router.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::buck_router::tests'`（新增具名用例 `(new)`：`buck_complete_enforce_denies_unauthorized_403`、`buck_complete_enforce_403_zero_commit`、`buck_complete_unknown_cl_fail_closed`、`buck_complete_enforce_e2e_maintainer_succeeds`、`buck_complete_off_allows`、`buck_complete_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`buck_complete_unauth_401`，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/router/buck_router.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-27`
 
@@ -2226,7 +2226,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 不推送窗口成员卡；待 `CPS-08` 统一推送发版并绿灯后升为 `done / complete`）
 
 **Description:** 在 `src/api/api_common/group_permission.rs` 拆出 `ensure_admin_with_scope(state, user, scope)` 并令现有 `ensure_admin(state, user)` 默认委托 `RequestScope::Unconstrained`，在不破坏 23 处调用签名的前提下将全仓 6 个管理路由域——18 处 `LoginUser`（`admin_router` 3、`group_router` 9、`push_queue_router` 6）与 5 处 `WriteActor`（`repo_router` 1、`commit_router` 1 `PUT /commits/{sha}/binding`、`webhook_router` 3 含只读 `GET /webhooks`）——在 `enforce` 下统一收口至根仓 Cedar `AddAdmin`，并在 6 个路由文件各自的 `#[cfg(test)]` 模块补齐三态回归。
 
@@ -2242,26 +2242,26 @@
 
 **Acceptance criteria:**
 
-- [ ] `group_permission.rs` 公开提供 `pub async fn ensure_admin_with_scope(state, user, scope: &RequestScope)`
-- [ ] 既有 `ensure_admin(state, user)` 委托 `ensure_admin_with_scope(..., &RequestScope::Unconstrained)`
-- [ ] `enforce` 下 `ensure_admin_with_scope` 对根仓直接/传递/自定义 `admins` 组成员经 `authorize_http_action(..., ActionEnum::AddAdmin, &GuardResource::Path("/"), scope)` 放行
-- [ ] `enforce` 下 `ensure_admin_with_scope` 对非根仓 `admins` 成员输入类（含子仓管理员与普通用户）返回 `403`
-- [ ] `enforce` 下 `ensure_admin_with_scope` 在 `SharedEntityStore` 根快照不可用时 fail-closed 返回 `403`
-- [ ] `enforce` 下 `ensure_admin_with_scope` 对不覆盖 `(AddAdmin, "/")` 的 `RequestScope::Restricted` 返回 `403`
-- [ ] `off` 下维持既有 `check_is_admin` 判定零回归
-- [ ] `shadow` 下维持既有 `check_is_admin` 放行/拒绝判定不变（经 `CPS-10` 共享 `authorize_http_action` 触发分歧观测）
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md`、`docs/manual/authz.en.md` 与 `docs/refactoring/contract.md` 登记全部 6 域 23 处管理路由（注明 18 处 `LoginUser` 与 5 处 `WriteActor`）在 `enforce` 下统一收口至根仓 `AddAdmin` 的语义
+- [x] `group_permission.rs` 公开提供 `pub async fn ensure_admin_with_scope(state, user, scope: &RequestScope)`
+- [x] 既有 `ensure_admin(state, user)` 委托 `ensure_admin_with_scope(..., &RequestScope::Unconstrained)`
+- [x] `enforce` 下 `ensure_admin_with_scope` 对根仓直接/传递/自定义 `admins` 组成员经 `authorize_http_action(..., ActionEnum::AddAdmin, &GuardResource::Path("/"), scope)` 放行
+- [x] `enforce` 下 `ensure_admin_with_scope` 对非根仓 `admins` 成员输入类（含子仓管理员与普通用户）返回 `403`
+- [x] `enforce` 下 `ensure_admin_with_scope` 在 `SharedEntityStore` 根快照不可用时 fail-closed 返回 `403`
+- [x] `enforce` 下 `ensure_admin_with_scope` 对不覆盖 `(AddAdmin, "/")` 的 `RequestScope::Restricted` 返回 `403`
+- [x] `off` 下维持既有 `check_is_admin` 判定零回归
+- [x] `shadow` 下维持既有 `check_is_admin` 放行/拒绝判定不变（经 `CPS-10` 共享 `authorize_http_action` 触发分歧观测）
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md`、`docs/manual/authz.en.md` 与 `docs/refactoring/contract.md` 登记全部 6 域 23 处管理路由（注明 18 处 `LoginUser` 与 5 处 `WriteActor`）在 `enforce` 下统一收口至根仓 `AddAdmin` 的语义
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::api_common::group_permission::tests'` `(new)`（覆盖 `ensure_admin_with_scope` 三态、自定义根管理员组、子仓管理员拒绝、缺快照/缺根 `403` 与 `Restricted` scope 拒绝，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::admin_router::tests'`（在 `admin_router::tests` 新增 `(new)` 3 处调用 `off`/`shadow`/`enforce` 三态回归用例，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::group_router::tests'` `(new)`（新建 `group_router` 单测模块覆盖 9 处 `ensure_admin` 调用三态回归，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::push_queue_router::tests'`（在 `push_queue_router::tests` 新增 `(new)` 6 处调用三态回归用例，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::repo_router::tests'`（在 `repo_router::tests` 新增 `(new)` `POST /clone`（`WriteActor`）三态回归用例，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::commit_router::tests'`（在 `commit_router::tests` 新增 `(new)` `PUT /commits/{sha}/binding`（`WriteActor`，`commit_router.rs:40-41,58`）三态回归用例，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::webhook_router::tests'`（在 `webhook_router::tests` 新增 `(new)` `POST /webhooks`、`DELETE /webhooks/{id}` 与只读 `GET /webhooks`（`WriteActor`）三态回归用例，断言非零通过）
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/api_common/group_permission.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::api_common::group_permission::tests'` `(new)`（覆盖 `ensure_admin_with_scope` 三态、自定义根管理员组、子仓管理员拒绝、缺快照/缺根 `403` 与 `Restricted` scope 拒绝，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::admin_router::tests'`（在 `admin_router::tests` 新增 `(new)` 3 处调用 `off`/`shadow`/`enforce` 三态回归用例，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::group_router::tests'` `(new)`（新建 `group_router` 单测模块覆盖 9 处 `ensure_admin` 调用三态回归，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::push_queue_router::tests'`（在 `push_queue_router::tests` 新增 `(new)` 6 处调用三态回归用例，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::repo_router::tests'`（在 `repo_router::tests` 新增 `(new)` `POST /clone`（`WriteActor`）三态回归用例，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::commit_router::tests'`（在 `commit_router::tests` 新增 `(new)` `PUT /commits/{sha}/binding`（`WriteActor`，`commit_router.rs:40-41,58`）三态回归用例，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::webhook_router::tests'`（在 `webhook_router::tests` 新增 `(new)` `POST /webhooks`、`DELETE /webhooks/{id}` 与只读 `GET /webhooks`（`WriteActor`）三态回归用例，断言非零通过）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/api_common/group_permission.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-28`
 
@@ -2299,7 +2299,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 不推送窗口成员卡；待 `CPS-08` 统一推送发版并绿灯后升为 `done / complete`）
 
 **Description:** 为 `ADR-CPS-04` 表面 ⑧ 补齐真实 HTTP 级 `404` 回归门禁：在 `src/api/api_router.rs` 的 `#[cfg(test)] mod tests` 中参照既有 `/api/v1/bots/1/tokens` 404 测试模式（测试函数 `api_router.rs:202-238`，状态构造 `:204-217`，`oneshot` `:219-238`：`Storage::mock()` + `OpenApiRouter::new().nest("/api/v1", routers_for(PushPolicy::Review))`）新增 `review_path_provision_returns_404`，向真实 review 路由树发送 HTTP `POST /api/v1/path/provision` 请求并断言响应状态码等于 `StatusCode::NOT_FOUND`（`404`），供独立审计卡 `CPS-14` VER4 直接引用。（G-02 / GC-01 独立成卡合规说明：被保护的 review 未挂载 `/path/provision` 属既有 `plan-20260923` ADR-FU-05 独立 API 切面［对应 `plan-template.md:416` G-02 例外］，本计划无对应生产实现卡可并回且 `CPS-14` 为只读 `audit` 卡不可写 Rust 代码，按 G-04 仅触及 `#[cfg(test)]` 记为 `landing=0; prod-files=0`。）
 
@@ -2315,15 +2315,15 @@
 
 **Acceptance criteria:**
 
-- [ ] `src/api/api_router.rs` `#[cfg(test)] mod tests` 新增 `review_path_provision_returns_404`，向 `OpenApiRouter::new().nest("/api/v1", routers_for(PushPolicy::Review))` 发送真实 HTTP `POST /api/v1/path/provision` 请求并断言响应状态码为 `StatusCode::NOT_FOUND`（`404`）
-- [ ] 既有 `api::api_router::tests`（含 `/api/v1/bots/1/tokens` `404` 回归用例）全部通过零回归
-- [ ] 既有 `preview_router::tests::path_provision_is_storage_only` OpenAPI 路由表隔离用例保持零回归
+- [x] `src/api/api_router.rs` `#[cfg(test)] mod tests` 新增 `review_path_provision_returns_404`，向 `OpenApiRouter::new().nest("/api/v1", routers_for(PushPolicy::Review))` 发送真实 HTTP `POST /api/v1/path/provision` 请求并断言响应状态码为 `StatusCode::NOT_FOUND`（`404`）
+- [x] 既有 `api::api_router::tests`（含 `/api/v1/bots/1/tokens` `404` 回归用例）全部通过零回归
+- [x] 既有 `preview_router::tests::path_provision_is_storage_only` OpenAPI 路由表隔离用例保持零回归
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::api_router::tests'`（同时运行新增 `(new)` `review_path_provision_returns_404` 真实 HTTP `oneshot` `404` 与既有 `/api/v1/bots/1/tokens` `404` 回归用例，断言 ≥ 2 passed）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::preview_router::tests::path_provision_is_storage_only'`（复核 OpenAPI 路由表隔离零回归，断言 `1 passed`）
-- [ ] 本地提交前按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫增量模式，传入 `--diff-base "$CARD_BASE" src/api/api_router.rs`（断言退出码 `0`；既有 `:156,:180` 无关生产 `.unwrap()` 按 GC-13 不夹带重构）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::api_router::tests'`（同时运行新增 `(new)` `review_path_provision_returns_404` 真实 HTTP `oneshot` `404` 与既有 `/api/v1/bots/1/tokens` `404` 回归用例，断言 ≥ 2 passed）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::preview_router::tests::path_provision_is_storage_only'`（复核 OpenAPI 路由表隔离零回归，断言 `1 passed`）
+- [x] 本地提交前按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫增量模式，传入 `--diff-base "$CARD_BASE" src/api/api_router.rs`（断言退出码 `0`；既有 `:156,:180` 无关生产 `.unwrap()` 按 GC-13 不夹带重构）
 
 **Dependencies:** `CPS-07`
 
@@ -2361,7 +2361,7 @@
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（发版前独立审计卡 `no-release`；待 `CPS-08` 消费并推送发版绿灯后升为 `done / complete`）
 
 **Description:** 在 27 张代码成员卡全部完成本地验收后、`CPS-08` 版本递增前，逐项执行 `ADR-CPS-04` 8 个表面的旧/新行为书面兼容性审计，正向验证 `config/config-review.toml` 保持 `enforcement = "off"` 并通过 `config validate`，汇总书面确认 `REL-CPS-01` 适用 `patch` 版本增量（任一表面不满足则立即阻断 `CPS-08`）。
 
@@ -2378,26 +2378,26 @@
 
 **Acceptance criteria:**
 
-- [ ] 出具 `ADR-CPS-04` 表面 ① 书面兼容审计（已有 `off`/`shadow`/`enforce` 部署行为变化）
-- [ ] 出具 `ADR-CPS-04` 表面 ② 书面兼容审计（`/.mega_cedar.json` `repos` 主动校验缺失/非法 `euid`、`/` 开头 EUID 校验与遗留非 `/` EUID 告警跳过）
-- [ ] 出具 `ADR-CPS-04` 表面 ③ 书面兼容审计（`RoleProjection` `#[serde(default)]` 历史反序列化兼容与历史含非根基线出现 `DiffVerdict::Match` 伴随 `role_differences`/`closure_count` 变化的运维说明评估）
-- [ ] 出具 `ADR-CPS-04` 表面 ④ 书面兼容审计（`ensure_admin` 全仓 6 域 23 处路由在 `enforce` 切至根仓 `AddAdmin`，`off`/`shadow` 保持旧判定）
-- [ ] 出具 `ADR-CPS-04` 表面 ⑤ 书面兼容审计（`artifacts_router` 移除二次解码在 review 与 `trunk` 对非法与双重编码改返 `400`，合法单次编码与 `artifact_sets.repo` 无前导 `/` 键零变化）
-- [ ] 出具 `ADR-CPS-04` 表面 ⑥ 书面兼容审计（`/cl/*` 维持 `OptionalSessionUser`/`LoginUser`，各写门与 23 处 `ensure_admin`——逐一列明 5 处 `WriteActor` 与 18 处 `LoginUser`——均维持先 `401` 后 `403`）
-- [ ] 出具 `ADR-CPS-04` 表面 ⑦ 书面兼容审计（`buck_router` 4 条写路由均按 `EditChangeList` 在 `enforce` 新增 `403`，`off`/`shadow` 零变化）
-- [ ] 出具 `ADR-CPS-04` 表面 ⑧ 书面兼容审计（退役 `merge-queue` `/cancel-all` 与 `/remove/{cl_link}` 维持 `410`，review 未挂载 `/path/provision` 维持 `404`）
-- [ ] 汇总 8 表面审计结论，书面确认 `REL-CPS-01` 适用 `patch` 版本增量（任一表面不满足则阻断 `CPS-08`，先修设计或取得用户 `minor` 决策）
-- [ ] `config/config-review.toml` 正向断言保持 `enforcement = "off"`
-- [ ] `config/config-review.toml` 通过 `cargo run -p mega2 -- --config config/config-review.toml config validate` 校验
+- [x] 出具 `ADR-CPS-04` 表面 ① 书面兼容审计（已有 `off`/`shadow`/`enforce` 部署行为变化）
+- [x] 出具 `ADR-CPS-04` 表面 ② 书面兼容审计（`/.mega_cedar.json` `repos` 主动校验缺失/非法 `euid`、`/` 开头 EUID 校验与遗留非 `/` EUID 告警跳过）
+- [x] 出具 `ADR-CPS-04` 表面 ③ 书面兼容审计（`RoleProjection` `#[serde(default)]` 历史反序列化兼容与历史含非根基线出现 `DiffVerdict::Match` 伴随 `role_differences`/`closure_count` 变化的运维说明评估）
+- [x] 出具 `ADR-CPS-04` 表面 ④ 书面兼容审计（`ensure_admin` 全仓 6 域 23 处路由在 `enforce` 切至根仓 `AddAdmin`，`off`/`shadow` 保持旧判定）
+- [x] 出具 `ADR-CPS-04` 表面 ⑤ 书面兼容审计（`artifacts_router` 移除二次解码在 review 与 `trunk` 对非法与双重编码改返 `400`，合法单次编码与 `artifact_sets.repo` 无前导 `/` 键零变化）
+- [x] 出具 `ADR-CPS-04` 表面 ⑥ 书面兼容审计（`/cl/*` 维持 `OptionalSessionUser`/`LoginUser`，各写门与 23 处 `ensure_admin`——逐一列明 5 处 `WriteActor` 与 18 处 `LoginUser`——均维持先 `401` 后 `403`）
+- [x] 出具 `ADR-CPS-04` 表面 ⑦ 书面兼容审计（`buck_router` 4 条写路由均按 `EditChangeList` 在 `enforce` 新增 `403`，`off`/`shadow` 零变化）
+- [x] 出具 `ADR-CPS-04` 表面 ⑧ 书面兼容审计（退役 `merge-queue` `/cancel-all` 与 `/remove/{cl_link}` 维持 `410`，review 未挂载 `/path/provision` 维持 `404`）
+- [x] 汇总 8 表面审计结论，书面确认 `REL-CPS-01` 适用 `patch` 版本增量（任一表面不满足则阻断 `CPS-08`，先修设计或取得用户 `minor` 决策）
+- [x] `config/config-review.toml` 正向断言保持 `enforcement = "off"`
+- [x] `config/config-review.toml` 通过 `cargo run -p mega2 -- --config config/config-review.toml config validate` 校验
 
 **Verification:**
 
-- [ ] `rg -q '^\s*enforcement\s*=\s*"off"\s*$' config/config-review.toml`（正向配置断言）
-- [ ] `cargo run -p mega2 -- --config config/config-review.toml config validate`（配置校验单门，注意 `--config` 位于顶层）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::push_queue_router::tests::tp06_gone_handlers_return_410'`（复核表面 ⑧ 已退役的 `POST /merge-queue/cancel-all` 与 `DELETE /merge-queue/remove/{cl_link}` 真实 HTTP `oneshot` 维持 `410 Gone` 零回归，源码见 `push_queue_router.rs:376-409`，断言 `1 passed`）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::api_router::tests::review_path_provision_returns_404'`（复核表面 ⑧ review 形态真实 HTTP `oneshot` 发送 `POST /api/v1/path/provision` 维持 `404 NOT_FOUND` 零回归，由 `CPS-30` 新增，断言 `1 passed`）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::preview_router::tests::path_provision_is_storage_only'`（复核表面 ⑧ OpenAPI 路由表隔离：`storage_only_routers()` 注册 `/path/provision` 而 review `routers()` 未注册，源码见 `preview_router.rs:733-741`，断言 `1 passed`）
-- [ ] 核对 `ADR-CPS-04` 全部 8 表面旧/新行为对比与 `patch` 结论已写入本计划「实施证据汇总」`CPS-14` 行
+- [x] `rg -q '^\s*enforcement\s*=\s*"off"\s*$' config/config-review.toml`（正向配置断言）
+- [x] `cargo run -p mega2 -- --config config/config-review.toml config validate`（配置校验单门，注意 `--config` 位于顶层）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::push_queue_router::tests::tp06_gone_handlers_return_410'`（复核表面 ⑧ 已退役的 `POST /merge-queue/cancel-all` 与 `DELETE /merge-queue/remove/{cl_link}` 真实 HTTP `oneshot` 维持 `410 Gone` 零回归，源码见 `push_queue_router.rs:376-409`，断言 `1 passed`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::api_router::tests::review_path_provision_returns_404'`（复核表面 ⑧ review 形态真实 HTTP `oneshot` 发送 `POST /api/v1/path/provision` 维持 `404 NOT_FOUND` 零回归，由 `CPS-30` 新增，断言 `1 passed`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::preview_router::tests::path_provision_is_storage_only'`（复核表面 ⑧ OpenAPI 路由表隔离：`storage_only_routers()` 注册 `/path/provision` 而 review `routers()` 未注册，源码见 `preview_router.rs:733-741`，断言 `1 passed`）
+- [x] 核对 `ADR-CPS-04` 全部 8 表面旧/新行为对比与 `patch` 结论已写入本计划「实施证据汇总」`CPS-14` 行
 
 **Dependencies:** `CPS-30`
 
@@ -2752,7 +2752,34 @@ done
 
 | 任务 | 时间（UTC） | review 结论 | Verification 摘要（命中 / 通过 / 跳过） | 文档门逐文件核对 | 提交 SHA | 推送门与发布证据（版本、tag、Release、D 门 run ID） |
 |---|---|---|---|---|---|---|
-| — | 尚未执行 | — | — | — | — | — |
+| `CPS-01` | `2026-12-02 10:29:11 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::builder::tests` 14/14（0 ignored）、`contract::policy::tests` 12/12（0 ignored）；`GC-11` `builder.rs` full rc=0、`entitystore.rs` `--diff-base 15ba530` rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 已成对同步 | `2785bd13d1c603376938c037c0c32b143661d651` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-15` | `2026-12-02 10:37:20 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::authz_audit::tests` 5/5（0 ignored）、`contract::policy::acl_audit_scenarios` 13/13（0 ignored）；`GC-11` `authz_audit.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 已成对同步 | `befb8c4ca5dc20dbb92229555fad06ecf5a37bb5` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-02` | `2026-12-02 10:45:30 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::resource::tests` 12/12（0 ignored）；`GC-11` `resource.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/refactoring/contract.md` 已同步 | `44529458ad3671c16412692edaf67ac5d7613774` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-16` | `2026-12-02 10:52:00 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::context::tests` 6/6（0 ignored）；`evaluate_additive_path_action` 零 `as_entities` 命中 OK；`GC-11` `context.rs` full rc=0（`:49` `.unwrap()` 清零）；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 与 `docs/refactoring/contract.md` 已同步 | `60aba2f4bb08f11400e66b2773cfa8beedc6b82e` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-13` | `2026-12-02 10:58:10 UTC` | `PASS`（0 P0 / 0 P1） | `contract::git_protocol::tests` 26/26（0 ignored）、`ceres::traces::auth::tests` 30/30（0 ignored）；`CedarContext::new` 零命中 OK；`GC-11` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `c9ff425e188f98c966542b15eb1ffe8899ebb609` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-03` | `2026-12-02 11:05:10 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::scope::tests` 7/7（0 ignored）；`GC-11` `scope.rs`/`mod.rs` full rc=0；新文件与 diff 零 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/refactoring/contract.md` 已同步 | `1e17bd4aa2025b0e0131018b7eb05a0c5d023c74` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-10` | `2026-12-02 11:19:21 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::guard::cedar_guard::tests` 33/33（0 ignored，含 8 个 `authorize_http_action_*` 新用例）；函数体 `CedarContext::new` 零命中 OK；`GC-11` `cedar_guard.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 与 `docs/refactoring/contract.md` 已同步 | `b8e844dd673a07ffe6db87c6953971577043f784` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-29` | `2026-12-02 11:27:10 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::guard::http_enforcement` 19/19（0 ignored，含 5 个新 `/cl/*` 子路径/兄弟/scope/四态用例）、`cedar_guard::tests` 33/33（0 ignored）；全文件 `CedarContext::new` 零命中 OK；`GC-11` `cedar_guard.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 与 `docs/refactoring/contract.md` 已同步 | `36f2edd07679ea4addf81053d8a8a1cb461902d4` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-04` | `2026-12-02 11:52:21 UTC` | `PASS`（0 P0 / 0 P1） | `api::router::preview_router::` 16/16（0 ignored，含 8 个新 `create_entry_*` 用例）、`api::` 498 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `preview_router.rs` `--diff-base 36f2edd` rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `0f571175cdf3b5b279b0cd3d19f39b04afef9007` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-20` | `2026-12-02 12:07:33 UTC` | `PASS`（0 P0 / 0 P1） | `api::router::preview_router::` 24/24（0 ignored，含 `delete_entry_calls_write_requester` 与 8 个新 `delete_entry_*` 用例）、`api::` 506 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `preview_router.rs` `--diff-base 0f57117` rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `fd276e3cd3011d012031f19eebfac052a22d538f` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-17` | `2026-12-02 12:18:03 UTC` | `PASS`（0 P0 / 0 P1） | `api::router::preview_router::` 31/31（0 ignored，含 7 个新 `edit_save_*` 用例）、`api::` 513 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `preview_router.rs` `--diff-base fd276e3` rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `bea1b8d3b885a5020e74a287cbbfc6cfb1831061` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-21` | `2026-12-02 12:27:21 UTC` | `PASS`（0 P0 / 0 P1） | `api::router::preview_router::` 38/38（0 ignored，含 7 个新 `move_entry_*` 用例）、`api::` 520 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `preview_router.rs` `--diff-base bea1b8d` rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `d6e2a68258df6caee568a3f082b7cc15eff9b135` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-11` | `2026-12-02 12:39:10 UTC` | `PASS`（0 P0 / 0 P1） | `tag_writes_call_write_requester` 1/1（0 ignored）、`tag_router::cedar_tests` 8/8（0 ignored）；`GC-11` `tag_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `5b7411c6d63be706da1a9d06d242eddf5d86ab21` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-22` | `2026-12-02 12:44:14 UTC` | `PASS`（0 P0 / 0 P1） | `tag_writes_call_write_requester` 1/1（0 ignored）、`tag_router::cedar_tests` 16/16（0 ignored）；`GC-11` `tag_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `2f9180ba2df9a383609fe2a58c1ec1ee5b72d5d6` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-05` | `2026-12-02 12:57:30 UTC` | `PASS`（0 P0 / 0 P1） | `artifacts_router::tests` 15/15（0 ignored，含 7 个新单次解码/400/读体前/trunk/off-readback 用例）、`api::` 543 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `artifacts_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 与 `docs/errors{,.en}.md` 已成对同步 | `cde95c1e8464551dcf4575fe8ed4d0040eee3942` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-18` | `2026-12-02 13:11:13 UTC` | `PASS`（0 P0 / 0 P1） | `artifacts_router::tests` 21/21（0 ignored，含 6 个新 `batch_*` 用例）、`api::` 549 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `artifacts_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `0bb2f6c5a99059d3b8f7285ad5d7d9e35a806d4a` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-23` | `2026-12-02 13:21:05 UTC` | `PASS`（0 P0 / 0 P1） | `artifacts_router::tests` 27/27（0 ignored，含 6 个新 `upload_fallback_*` 用例）、`api::` 555 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `artifacts_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `05ac16713f784cf516be43eed7523189a1cfb552` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-24` | `2026-12-02 13:30:18 UTC` | `PASS`（0 P0 / 0 P1） | `artifacts_router::tests` 33/33（0 ignored，含 6 个新 `commit_*` / e2e 用例）、`api::` 561 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `artifacts_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步（含 `DEFER-CPS-05` 边界） | `03a93a8548533527dce121c1bb60b459b0540f0c` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-06` | `2026-12-02 13:43:04 UTC` | `PASS`（0 P0 / 0 P1） | `merge_queue_router::tests` 13/13（0 ignored，含 7 个新 `add_*` 用例）、`api::` 568 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `merge_queue_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `522a9a803b787b421d143cb6fed708b922c84382` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-25` | `2026-12-02 13:52:25 UTC` | `PASS`（0 P0 / 0 P1） | `merge_queue_router::tests` 20/20（0 ignored，含 7 个新 `retry_*` 用例）、`api::` 575 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `merge_queue_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `2a8e9c95cdebd06dcd1beecf9b279cc2de4780d4` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-19` | `2026-12-02 15:04:04 UTC` | `PASS`（0 P0 / 0 P1） | `merge_queue_execution` 11/11（0 ignored，含 4 个新路径化/shadow 用例）、`merge_acl_change` 7/7（0 ignored）；`decide_queue_execution` 函数体零 `CedarContext::new` 命中 OK；`GC-11` `authz.rs` + `push_queue_service.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/refactoring/contract.md` 已同步 | `09cd03950fc56dca71c060defaa883505804518e` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-12` | `2026-12-02 15:18:32 UTC` | `PASS`（0 P0 / 0 P1） | `buck_router::tests` 7/7（0 ignored，新建模块含 7 个 `buck_start_*` 用例）、`api::` 582 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `buck_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `2b6139d3fee961d6fd3f8bdb024993d00e03a605` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-26` | `2026-12-02 15:28:38 UTC` | `PASS`（0 P0 / 0 P1） | `buck_router::tests` 14/14（0 ignored，含 7 个新 `buck_file_*` 用例）、`api::` 589 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `buck_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `53a3650c4b5541a83938e4720dfdcfffdcbe2791` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-27` | `2026-12-02 15:37:53 UTC` | `PASS`（0 P0 / 0 P1） | `buck_router::tests` 21/21（0 ignored，含 7 个新 `buck_manifest_*` 用例）、`api::` 596 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `buck_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `fbf2ac1ad22bbbb0997b34e235ff1116f8da6a7b` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-28` | `2026-12-02 15:49:19 UTC` | `PASS`（0 P0 / 0 P1） | `buck_router::tests` 28/28（0 ignored，含 7 个新 `buck_complete_*` / e2e 签名提交用例）、`api::` 603 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `buck_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步（含 Buck 4 路由映射与防死会话说明） | `4086b6d7309d83d2f51df4d3c9075b5993145fdd` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-07` | `2026-12-02 16:03:13 UTC` | `PASS`（0 P0 / 0 P1） | `group_permission::tests` 6/6、`admin_router::tests` 4/4（3 站三态）、`group_router::tests` 1/1（9 站三态）、`push_queue_router::tests` 8/8（6 站三态）、`repo_router::tests` 5/5（`WriteActor` 三态）、`commit_router::tests` 5/5（`WriteActor` 三态）、`webhook_router::tests` 5/5（3 站 `WriteActor` 三态），全零 ignored；`GC-11` `group_permission.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 与 `docs/refactoring/contract.md` 已同步 | `3377234fa624ab3dadd7ba9a611a2196cc4e1cbe` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-30` | `2026-12-02 16:07:59 UTC` | `PASS`（0 P0 / 0 P1） | `api::api_router::tests` 2/2（0 ignored，含新 `review_path_provision_returns_404` 与既有 `bots_routes_are_404`）、`path_provision_is_storage_only` 1/1（0 ignored）；`GC-11` `--diff-base 3377234 src/api/api_router.rs` rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `N/A`（纯测试守卫，无生产/公开行为改动） | `2f071c49c0f06221afc7c6980ba82b09fb5d43cb` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-14` | `2026-12-02 16:11:06 UTC` | `PASS`（0 P0 / 0 P1） | `rg -q '^\s*enforcement\s*=\s*"off"\s*$' config/config-review.toml` OK；`cargo run -p mega2 -- --config config/config-review.toml config validate` 输出 `config valid`（exit 0）；`tp06_gone_handlers_return_410` 1/1、`review_path_provision_returns_404` 1/1、`path_provision_is_storage_only` 1/1（均 0 ignored）。**`ADR-CPS-04` 8 表面书面兼容审计结论：** ① `off`/`shadow`/`enforce`：默认 `config-review.toml` 实测维持 `"off"`（既有部署零回归），`shadow` 仅增 `authz_would_deny` 观测不拒请求，`enforce` 获收口保护；② `/.mega_cedar.json` `repos` 校验：缺失/非字符串/非法 `euid` 返 `BuilderError::InvalidUid` 并保留上一有效快照，`/` 开头校验合法规范路径，遗留非 `/` 键向后兼容解析并打 `authz_legacy_non_canonical_repo_key_ignored` 跳过索引；③ `authz_audit` `RoleProjection`：`subrepo_roles` 带 `#[serde(default)]` 兼容历史已批准 `BaselineArtifact` 反序列化，存量根仓快照 `compare` 零变化，历史含非根管理员基线在快照未变时产生 `DiffVerdict::Match` 伴随非空 `role_differences` 与 `closure_count` 降低已在 `docs/manual/authz{,.en}.md` 书面说明属预期根投影收窄；④ `ensure_admin` 6 域 23 处：`off`/`shadow` 保持旧 `check_is_admin` 判定不变，`enforce` 统一收口至根仓 `AddAdmin`（已 34 用例验证）；⑤ `artifacts_router`：移除二次解码在 review/`trunk` 双形态对非法与双重编码（如 `%252e%252e`）改返 `400` 属安全缺陷收口，合法单次编码（`org%2Fproject`）与 `artifact_sets.repo` 无前导 `/` 数据库键零变化；⑥ 认证与授权边界：`/cl/*` 维持 `OptionalSessionUser`/`LoginUser`，各写门与 23 处 `ensure_admin`（5 处 `WriteActor`：`commit_router.rs` `PUT /commits/{sha}/binding`、`repo_router.rs` `POST /clone`、`webhook_router.rs` `POST`/`GET /webhooks` 与 `DELETE /webhooks/{id}`；18 处 `LoginUser`：`admin_router` 3、`group_router` 9、`push_queue_router` 6）全部维持先 `401` 后 `403`；⑦ `buck_router` 4 写路由（`/start`、`/manifest`、`/file`、`/complete`）：均按 `EditChangeList` 在 `enforce` 新增 `403`（`/start` 防死 Draft CL），`off`/`shadow` 零变化；⑧ 退役与隔离：`merge-queue` `/cancel-all` 与 `/remove/{cl_link}` 维持 `410 Gone`，review 未挂载 `POST /api/v1/path/provision` 维持真实 HTTP `404` 与 OpenAPI 隔离。**汇总裁决：全部 8 表面均满足向后兼容与安全收口要求，书面确认 `REL-CPS-01` 适用 `patch` 版本增量，放行 `CPS-08`。** | 审计证据写入本计划「实施证据汇总」（无代码与配置改动） | 本地提交（见 `libra log`） | `no-release`（发版前独立审计卡，供 `CPS-08` 消费） |
 
 ## Review log
 

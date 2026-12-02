@@ -276,4 +276,111 @@ mod tests {
             .is_err()
         );
     }
+
+    async fn send_admin_req(
+        state: MonoApiServiceState,
+        method: axum::http::Method,
+        uri: &str,
+        body: Option<&str>,
+    ) -> axum::http::StatusCode {
+        use axum::{
+            body::Body,
+            http::{Request, header},
+        };
+        use tower::ServiceExt;
+
+        let (router, _) = routers().with_state(state).split_for_parts();
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::COOKIE, "better-auth.session_token=test");
+        if body.is_some() {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+        }
+        router
+            .oneshot(
+                req.body(Body::from(body.unwrap_or("").to_owned()))
+                    .expect("build admin request"),
+            )
+            .await
+            .expect("admin response")
+            .status()
+    }
+
+    #[tokio::test]
+    async fn admin_router_three_sites_cedar_tri_state() {
+        use axum::http::{Method, StatusCode};
+
+        use crate::api::api_common::group_permission::test_support::{
+            admin_cedar_state, custom_root_admin_acl_json, with_session_user,
+        };
+
+        let acl = custom_root_admin_acl_json();
+        let put_body = r#"{"category":"cl","description":"desc","system_required":false,"default_enabled":true}"#;
+        let routes: [(Method, &str, Option<&str>); 3] = [
+            (Method::GET, "/admin/list", None),
+            (Method::GET, "/admin/notification-event-types", None),
+            (
+                Method::PUT,
+                "/admin/notification-event-types/cl.comment.created",
+                Some(put_body),
+            ),
+        ];
+
+        // off: legacy-admin passes ensure_admin; root-admin / sub-admin denied 403.
+        let (_t_off, state_off) = admin_cedar_state("off", Some("legacy-admin"), Some(&acl)).await;
+        for (method, uri, body) in &routes {
+            assert_ne!(
+                send_admin_req(state_off.clone(), method.clone(), uri, *body).await,
+                StatusCode::FORBIDDEN,
+                "off: legacy-admin must pass {method} {uri}"
+            );
+            for denied in ["root-admin", "sub-admin"] {
+                let s = with_session_user(&state_off, Some(denied));
+                assert_eq!(
+                    send_admin_req(s, method.clone(), uri, *body).await,
+                    StatusCode::FORBIDDEN,
+                    "off: {denied} must be denied on {method} {uri}"
+                );
+            }
+        }
+
+        // shadow: legacy-admin passes ensure_admin; root-admin still denied 403.
+        let (_t_sh, state_sh) = admin_cedar_state("shadow", Some("legacy-admin"), Some(&acl)).await;
+        for (method, uri, body) in &routes {
+            assert_ne!(
+                send_admin_req(state_sh.clone(), method.clone(), uri, *body).await,
+                StatusCode::FORBIDDEN,
+                "shadow: legacy-admin must pass {method} {uri}"
+            );
+            let s = with_session_user(&state_sh, Some("root-admin"));
+            assert_eq!(
+                send_admin_req(s, method.clone(), uri, *body).await,
+                StatusCode::FORBIDDEN,
+                "shadow: non-legacy root-admin must remain 403 on {method} {uri}"
+            );
+        }
+
+        // enforce: direct & transitive custom root admins pass; legacy-admin & sub-admin get 403.
+        let (_t_enf, state_enf) =
+            admin_cedar_state("enforce", Some("root-admin"), Some(&acl)).await;
+        for (method, uri, body) in &routes {
+            for allowed in ["root-admin", "trans-admin"] {
+                let s = with_session_user(&state_enf, Some(allowed));
+                assert_ne!(
+                    send_admin_req(s, method.clone(), uri, *body).await,
+                    StatusCode::FORBIDDEN,
+                    "enforce: {allowed} must pass {method} {uri}"
+                );
+            }
+            for denied in ["legacy-admin", "sub-admin", "bob"] {
+                let s = with_session_user(&state_enf, Some(denied));
+                assert_eq!(
+                    send_admin_req(s, method.clone(), uri, *body).await,
+                    StatusCode::FORBIDDEN,
+                    "enforce: {denied} must be denied 403 on {method} {uri}"
+                );
+            }
+        }
+    }
 }

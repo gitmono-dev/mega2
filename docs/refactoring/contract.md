@@ -126,6 +126,13 @@
 - `ROOT_REPOSITORY = Repository::"/"`：单 monorepo 根仓库实体标识，所有请求路径归一到此仓库，其 ACL 治理全部路径（ADR-UN-05）。
 - `normalize_resource(path)`：纯 O(1) 映射，任意合法请求路径（如 `/project`）→ 根仓库实体标识。
 - `root_repository_present(store)` / `resolve_resource(path, store)`：检查 store 是否含根仓库实体；缺失时返回 `ResourceResolution::Missing`（fail-closed）。
+- `canonicalize_request_path(input) -> Result<String, PathNormalizeError>`（CPS-02）：唯一权威请求路径规范化函数，将合法输入规约为 `"/"` 或无尾斜杠 `"/<seg>[/<seg>...]"`，拒绝 `//`、`.`、`..`、NUL 与控制字符。
+- `resolve_ancestor_resources(path, store) -> AncestorResolution`（CPS-02）：先经 `canonicalize_request_path` 规范化，按路径组件边界沿最长前缀到根 `Repository::"/"` 在 O(depth)（≤ `depth + 1` 次哈希探查）内收集 `store` 中匹配的规范仓库实体链；非法路径或缺失根仓 `Repository::"/"` 一律返回 `AncestorResolution::Missing`（fail-closed），且保证 `/app2/foo` 不误匹配 `Repository::"/app"`。
+- `evaluate_additive_path_action(snapshot, principal, action, path) -> Result<bool, SaturnContextError>`（CPS-16）：位于 `src/contract/policy/context.rs` 的唯一权威同步缓存求值器，经进程级 `OnceLock` 缓存 `(Schema, PolicySet, Authorizer)` 并直接借用 `EntitySnapshot::entities()`（零每请求 `as_entities` 重建与零 `.unwrap()`），对 `resolve_ancestor_resources` 返回的祖先链执行逻辑或（并集）增量求值；路径非法或缺失根仓时返回 `Ok(false)`（fail-closed）；`DEFER-CPS-03`（收窄型多文件子路径隔离）与 `DEFER-CPS-04`（`preview_router` HTTP 读路由 `viewRepo`）延后。
+- `CanonicalPathPrefix` 与 `RequestScope::{Unconstrained, Restricted}`（CPS-03）：位于 `src/contract/policy/scope.rs` 的请求级授权作用域原语（同时为 `ActionEnum` 补齐 `Hash` derive）。`CanonicalPathPrefix::new` 复用 `canonicalize_request_path` 校验路径前缀；`RequestScope::Restricted::allows(action, path)` 要求动作命中 `allowed_actions` 且规范路径按组件边界命中非空 `allowed_path_prefixes`（`/app` 不匹配 `/app2`），空集合或非法路径一律 fail-closed 返回 `false`。
+- `authorize_http_action(state, principal_type, principal_id, action, resource, scope) -> Result<(), ApiError>`（CPS-10）：位于 `src/contract/policy/guard/cedar_guard.rs` 的唯一权威同步 HTTP 授权入口。先判 `RequestScope::allows`、再经 `evaluate_additive_path_action` 执行祖先链并集求值（零局部 `CedarContext::new`）：`off` 放行，`shadow` 放行并在 scope/Cedar/dirty/缺快照拒绝时输出带 `reason` 字段的 `event=authz_would_deny` 观测日志，`enforce` 在任一失败路径返回 HTTP `403`。
+- `cedar_guard` 中间件（CPS-29）：位于 `src/contract/policy/guard/cedar_guard.rs`，从请求读取 `Option<Extension<RequestScope>>`（缺省 `RequestScope::Unconstrained`，保留 UN-22 `OptionalSessionUser` 单次会话解析与 `off` 零消耗短路）并直接委托 `authorize_http_action`；同文件 `decide_guard` 亦已切换至共享 `evaluate_additive_path_action`（全文件零 `CedarContext::new`）。
+- `ensure_admin_with_scope(state, user, scope)` / `ensure_admin(state, user)`（CPS-07）：位于 `src/api/api_common/group_permission.rs`，在不改动全仓 6 域 23 处管理路由签名的前提下（18 处 `LoginUser`：`admin_router` 3、`group_router` 9、`push_queue_router` 6；5 处 `WriteActor`：`repo_router` 1、`commit_router` 1 `PUT /commits/{sha}/binding`、`webhook_router` 3 含只读 `GET /webhooks`）将 `enforce` 统一收口至 `authorize_http_action(..., ActionEnum::AddAdmin, &GuardResource::Path("/"), scope)`（支持直接/传递/自定义根 `admins` 组、拒绝子仓管理员与普通用户、`SharedEntityStore` 根快照缺失/脏态 fail-closed `403`、`RequestScope::Restricted` 不覆盖 `(AddAdmin, "/")` 返 `403`）；`off` 零回归维持既有 `check_is_admin`；`shadow` 调用 `authorize_http_action` 记录 `authz_would_deny` 分歧并保持既有 `check_is_admin` 放行/拒绝判定不变。
 - `decide_resource(enforcement, resolution)`：根实体缺失视为 would-deny——`enforce` 拒绝、`shadow` 放行但记录、`off` 放行。
 
 默认初始化产物（`src/jupiter/utils/converter.rs` 经 `generate_entity(admin, "/")`）只生成 `Repository::"/"` 一个仓库实体，且只为 `admins` 参数创建用户（不生成 maintainer/reader 成员）。
@@ -246,11 +253,13 @@ mega2 内置 bot 体系的公开 HTTP 入口（`/api/v1/bots*`）、`BotIdentity
 
 排队的合并在**入队请求早已结束之后**才执行——ACL 可能已经变了，而 worker 本身不是一个主体。因此后台执行以 UN-20 持久化的 `requester` 作为 `authz_principal`，在**执行时刻**重新按 `approveChangeList` 判定；`execution_actor` 仍是 `system`（保留既有审计语义，ADR-UN-06 ④）。
 
-`decide_queue_execution(enforcement, snapshot, requester)` 是纯函数：
+`decide_queue_execution(enforcement, snapshot, requester, target_path)` 是纯函数（CPS-19 路径化升级，复用 `evaluate_additive_path_action` 与进程级缓存 Cedar 引擎，不再于队列执行路径内调用 `CedarContext::new`）：
 
+- 唯一生产调用方 `src/jupiter/service/push_queue_service.rs:3824` 传入目标 CL 真实 `cl.path`。
 - `off`：不构建不消费，执行与本卡之前完全一致（legacy 项仍以 `system` 跑）。
-- `shadow`：真实评估并记录 would-deny，但**不改变**执行。
-- `enforce`：requester 未授权、快照未构建、store 为空、requester 为 NULL —— 一律冻结（fail-closed）。
+- `shadow`：真实按目标路径（含祖先链增量）评估并记录 `authz_would_deny`（`resource` 字段记录规范化后的 `target_path`，不再硬编码 `"/"`），但**不改变**执行。
+- `enforce`：requester 对目标路径（含祖先链）未授权、路径不可规范化、快照未构建、store 为空、requester 为 NULL —— 一律返回 `QueueExecutionDecision::Freeze`（fail-closed）；目标子路径或其祖先（含根 `/`）的 maintainer/admin 放行。
+- `decide_acl_change`（`authz.rs:48`，UN-19）显式保留根路径 `"/"` 管理员语义零回归。
 
 冻结经 UN-25 的 helper 写入 **`push_queue`**（`Failed` + `SystemError`、保留 requester、消息含可重试条件）并产生 `event=merge_queue_authz_frozen` 告警；随后 worker 自身的失败写入发现该项已 Failed，因此**保留**这一诊断而不是覆盖它。
 

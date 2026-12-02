@@ -11,7 +11,7 @@ use serde_json::{json, to_string_pretty};
 use crate::{
     common::errors::SaturnContextError,
     contract::policy::{
-        builder::{BuilderError, EntitySnapshot, build_from_json},
+        builder::{BuilderError, EntitySnapshot, build_from_json, validate_repo_config_id},
         objects::{ChangeList, Issue, Repo, User, UserGroup},
         util::SaturnEUid,
     },
@@ -34,9 +34,22 @@ pub struct EntityStore {
 struct Inner {
     users: HashMap<SaturnEUid, User>,
     repos: HashMap<SaturnEUid, Repo>,
+    #[serde(skip)]
+    canonical_repo_paths: HashMap<String, SaturnEUid>,
     changelists: HashMap<SaturnEUid, ChangeList>,
     issues: HashMap<SaturnEUid, Issue>,
     user_groups: HashMap<SaturnEUid, UserGroup>,
+}
+
+fn build_canonical_repo_index(repos: &HashMap<SaturnEUid, Repo>) -> HashMap<String, SaturnEUid> {
+    let mut index = HashMap::new();
+    for euid in repos.keys() {
+        let id: &str = euid.id().as_ref();
+        if id.starts_with('/') && validate_repo_config_id(id).is_ok() {
+            index.insert(id.to_owned(), euid.clone());
+        }
+    }
+    index
 }
 
 /// Distinguish an omitted field (`None`) from an explicit JSON `null`
@@ -179,9 +192,11 @@ impl<'de> Deserialize<'de> for Inner {
             (None, None) => return Err(D::Error::missing_field("changelists")),
         };
 
+        let canonical_repo_paths = build_canonical_repo_index(&raw.repos);
         Ok(Self {
             users: raw.users,
             repos: raw.repos,
+            canonical_repo_paths,
             changelists,
             issues: raw.issues,
             user_groups: raw.user_groups,
@@ -251,6 +266,9 @@ impl EntityStore {
         self_inner.users.extend(other_inner.users.clone());
         self_inner.repos.extend(other_inner.repos.clone());
         self_inner
+            .canonical_repo_paths
+            .extend(other_inner.canonical_repo_paths.clone());
+        self_inner
             .changelists
             .extend(other_inner.changelists.clone());
         self_inner.issues.extend(other_inner.issues.clone());
@@ -263,6 +281,25 @@ impl EntityStore {
     pub fn contains_repository(&self, euid: &SaturnEUid) -> bool {
         let inner = self.inner.read().unwrap();
         inner.repos.contains_key(euid)
+    }
+
+    /// Look up a canonical `/`-prefixed repository entity UID in the path
+    /// resolution index (ADR-CPS-01). Legacy non-`/` repository keys are
+    /// intentionally absent from this index.
+    pub fn lookup_canonical_repo(&self, canonical_path: &str) -> Option<SaturnEUid> {
+        let Ok(inner) = self.inner.read() else {
+            return None;
+        };
+        inner.canonical_repo_paths.get(canonical_path).cloned()
+    }
+
+    /// Return the set of canonical `/`-prefixed repository paths indexed for
+    /// path-scoped resolution. Legacy non-`/` repository keys are skipped.
+    pub fn canonical_repo_paths(&self) -> HashSet<String> {
+        let Ok(inner) = self.inner.read() else {
+            return HashSet::new();
+        };
+        inner.canonical_repo_paths.keys().cloned().collect()
     }
 
     pub fn is_empty(&self) -> bool {

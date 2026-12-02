@@ -435,4 +435,104 @@ mod tests {
             storage,
         }
     }
+
+    async fn send_pq_req(
+        state: crate::api::MonoApiServiceState,
+        method: axum::http::Method,
+        uri: &str,
+    ) -> axum::http::StatusCode {
+        use axum::{
+            body::Body,
+            http::{Request, header},
+        };
+
+        let (router, _) = routers().with_state(state).split_for_parts();
+        router
+            .oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(header::COOKIE, "better-auth.session_token=test")
+                    .body(Body::empty())
+                    .expect("build push-queue request"),
+            )
+            .await
+            .expect("push-queue response")
+            .status()
+    }
+
+    #[tokio::test]
+    async fn push_queue_router_six_sites_cedar_tri_state() {
+        use axum::http::{Method, StatusCode};
+
+        use crate::api::api_common::group_permission::test_support::{
+            admin_cedar_state, custom_root_admin_acl_json, with_session_user,
+        };
+
+        let acl = custom_root_admin_acl_json();
+        let routes: [(Method, &str); 6] = [
+            (Method::GET, "/push-queue/snapshot"),
+            (Method::GET, "/push-queue/metrics"),
+            (Method::POST, "/push-queue/pause"),
+            (Method::POST, "/push-queue/resume"),
+            (Method::POST, "/push-queue/clear-hard-stop"),
+            (Method::POST, "/push-queue/cancel/999999"),
+        ];
+
+        // off: legacy-admin passes all 6 routes; root-admin & sub-admin denied 403.
+        let (_t_off, state_off) = admin_cedar_state("off", Some("legacy-admin"), Some(&acl)).await;
+        for (method, uri) in &routes {
+            assert_ne!(
+                send_pq_req(state_off.clone(), method.clone(), uri).await,
+                StatusCode::FORBIDDEN,
+                "off: legacy-admin must pass {method} {uri}"
+            );
+            for denied in ["root-admin", "sub-admin"] {
+                let s = with_session_user(&state_off, Some(denied));
+                assert_eq!(
+                    send_pq_req(s, method.clone(), uri).await,
+                    StatusCode::FORBIDDEN,
+                    "off: {denied} must be denied 403 on {method} {uri}"
+                );
+            }
+        }
+
+        // shadow: legacy-admin passes all 6 routes; root-admin remains 403.
+        let (_t_sh, state_sh) = admin_cedar_state("shadow", Some("legacy-admin"), Some(&acl)).await;
+        for (method, uri) in &routes {
+            assert_ne!(
+                send_pq_req(state_sh.clone(), method.clone(), uri).await,
+                StatusCode::FORBIDDEN,
+                "shadow: legacy-admin must pass {method} {uri}"
+            );
+            let s = with_session_user(&state_sh, Some("root-admin"));
+            assert_eq!(
+                send_pq_req(s, method.clone(), uri).await,
+                StatusCode::FORBIDDEN,
+                "shadow: non-legacy root-admin must remain 403 on {method} {uri}"
+            );
+        }
+
+        // enforce: root-admin & trans-admin pass all 6 routes; legacy-admin / sub-admin / bob get 403.
+        let (_t_enf, state_enf) =
+            admin_cedar_state("enforce", Some("root-admin"), Some(&acl)).await;
+        for (method, uri) in &routes {
+            for allowed in ["root-admin", "trans-admin"] {
+                let s = with_session_user(&state_enf, Some(allowed));
+                assert_ne!(
+                    send_pq_req(s, method.clone(), uri).await,
+                    StatusCode::FORBIDDEN,
+                    "enforce: {allowed} must pass {method} {uri}"
+                );
+            }
+            for denied in ["legacy-admin", "sub-admin", "bob"] {
+                let s = with_session_user(&state_enf, Some(denied));
+                assert_eq!(
+                    send_pq_req(s, method.clone(), uri).await,
+                    StatusCode::FORBIDDEN,
+                    "enforce: {denied} must be denied 403 on {method} {uri}"
+                );
+            }
+        }
+    }
 }

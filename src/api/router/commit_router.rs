@@ -557,4 +557,131 @@ mod tests {
         assert_eq!(row2.matched_username, None);
         assert!(row2.is_anonymous);
     }
+
+    #[tokio::test]
+    async fn commit_binding_write_actor_cedar_tri_state() {
+        use crate::api::api_common::group_permission::test_support::{
+            admin_cedar_state, custom_root_admin_acl_json, with_session_user,
+        };
+
+        let acl = custom_root_admin_acl_json();
+        let body = serde_json::json!({"username": "rebound-user", "is_anonymous": false});
+
+        // off: legacy-admin succeeds 200; root-admin & sub-admin get 403.
+        let (_t_off, state_off) = admin_cedar_state("off", Some("legacy-admin"), Some(&acl)).await;
+        let (r_off, _) = routers().with_state(state_off.clone()).split_for_parts();
+        assert_eq!(
+            r_off
+                .oneshot(put_binding_request(
+                    TEST_SHA,
+                    body.clone(),
+                    Some("better-auth.session_token=legacy-admin"),
+                    None,
+                ))
+                .await
+                .expect("off legacy-admin")
+                .status(),
+            StatusCode::OK
+        );
+        for denied in ["root-admin", "sub-admin"] {
+            let s = with_session_user(&state_off, Some(denied));
+            let (r, _) = routers().with_state(s).split_for_parts();
+            assert_eq!(
+                r.oneshot(put_binding_request(
+                    TEST_SHA,
+                    body.clone(),
+                    Some(&format!("better-auth.session_token={denied}")),
+                    None,
+                ))
+                .await
+                .expect("off denied")
+                .status(),
+                StatusCode::FORBIDDEN,
+                "off: {denied}"
+            );
+        }
+
+        // shadow: legacy-admin succeeds 200; non-legacy root-admin still 403.
+        let (_t_sh, state_sh) = admin_cedar_state("shadow", Some("legacy-admin"), Some(&acl)).await;
+        let (r_sh, _) = routers().with_state(state_sh.clone()).split_for_parts();
+        assert_eq!(
+            r_sh.oneshot(put_binding_request(
+                TEST_SHA,
+                body.clone(),
+                Some("better-auth.session_token=legacy-admin"),
+                None,
+            ))
+            .await
+            .expect("shadow legacy-admin")
+            .status(),
+            StatusCode::OK
+        );
+        let s_sh_denied = with_session_user(&state_sh, Some("root-admin"));
+        let (r_sh_d, _) = routers().with_state(s_sh_denied).split_for_parts();
+        assert_eq!(
+            r_sh_d
+                .oneshot(put_binding_request(
+                    TEST_SHA,
+                    body.clone(),
+                    Some("better-auth.session_token=root-admin"),
+                    None,
+                ))
+                .await
+                .expect("shadow root-admin")
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // enforce: root-admin (PAT) & trans-admin (cookie) succeed 200; legacy-admin / sub-admin / bob get 403.
+        let (_t_enf, state_enf) = admin_cedar_state("enforce", None, Some(&acl)).await;
+        seed_pat(&state_enf, "root-admin", "pat_cps07_commit_admin").await;
+        let (r_pat, _) = routers().with_state(state_enf.clone()).split_for_parts();
+        assert_eq!(
+            r_pat
+                .oneshot(put_binding_request(
+                    TEST_SHA,
+                    body.clone(),
+                    None,
+                    Some("pat_cps07_commit_admin"),
+                ))
+                .await
+                .expect("enforce PAT root-admin")
+                .status(),
+            StatusCode::OK
+        );
+
+        let s_trans = with_session_user(&state_enf, Some("trans-admin"));
+        let (r_trans, _) = routers().with_state(s_trans).split_for_parts();
+        assert_eq!(
+            r_trans
+                .oneshot(put_binding_request(
+                    TEST_SHA,
+                    body.clone(),
+                    Some("better-auth.session_token=trans-admin"),
+                    None,
+                ))
+                .await
+                .expect("enforce cookie trans-admin")
+                .status(),
+            StatusCode::OK
+        );
+
+        for denied in ["legacy-admin", "sub-admin", "bob"] {
+            let s = with_session_user(&state_enf, Some(denied));
+            let (r, _) = routers().with_state(s).split_for_parts();
+            assert_eq!(
+                r.oneshot(put_binding_request(
+                    TEST_SHA,
+                    body.clone(),
+                    Some(&format!("better-auth.session_token={denied}")),
+                    None,
+                ))
+                .await
+                .expect("enforce denied")
+                .status(),
+                StatusCode::FORBIDDEN,
+                "enforce: {denied}"
+            );
+        }
+    }
 }

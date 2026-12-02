@@ -130,6 +130,7 @@ pub fn decide_queue_execution(
     enforcement: Enforcement,
     snapshot: Option<&EntitySnapshot>,
     requester: Option<&str>,
+    target_path: &str,
 ) -> QueueExecutionDecision {
     let execute_as = |principal: &str| QueueExecutionDecision::Execute {
         authz_principal: principal.to_owned(),
@@ -144,6 +145,9 @@ pub fn decide_queue_execution(
         return execute_as(requester.unwrap_or("system"));
     }
 
+    let normalized_path = crate::contract::policy::resource::canonicalize_request_path(target_path);
+    let logged_resource = normalized_path.as_deref().unwrap_or(target_path);
+
     let (would_deny, reason) = match (requester, snapshot) {
         (None, _) => (true, QUEUE_MISSING_REQUESTER_GUIDANCE.to_owned()),
         (Some(_), None) => (
@@ -152,21 +156,16 @@ pub fn decide_queue_execution(
                 .to_owned(),
         ),
         (Some(requester), Some(snapshot)) => {
-            let store = snapshot.store();
-            let denied = match resolve_resource("/", store).resource() {
-                None => true,
-                Some(resource) => match CedarContext::new(store.clone()) {
-                    Err(_) => true,
-                    Ok(context) => {
-                        match queue_euids(requester) {
-                            None => true,
-                            Some((principal, action)) => context
-                                .is_authorized(&principal, &action, resource, CedarRequestContext::empty())
-                                .is_err(),
-                        }
-                    }
-                },
-            } || store.is_empty();
+            let allowed = match (&normalized_path, queue_euids(requester)) {
+                (Ok(path), Some((principal, action))) if !snapshot.store().is_empty() => {
+                    crate::contract::policy::context::evaluate_additive_path_action(
+                        snapshot, &principal, &action, path,
+                    )
+                    .unwrap_or(false)
+                }
+                _ => false,
+            };
+            let denied = !allowed;
             (
                 denied,
                 format!(
@@ -182,7 +181,7 @@ pub fn decide_queue_execution(
             principal = %requester.unwrap_or("<none>"),
             principal_type = "User",
             action = "approveChangeList",
-            resource = "/",
+            resource = %logged_resource,
             "would-deny recorded: this queued merge would be frozen under enforce"
         );
     }
@@ -1525,7 +1524,7 @@ mod merge_queue_execution {
 
         for (requester, should_execute) in cases {
             let decision =
-                decide_queue_execution(Enforcement::Enforce, Some(&snapshot), *requester);
+                decide_queue_execution(Enforcement::Enforce, Some(&snapshot), *requester, "/");
             assert_eq!(
                 executes_as(&decision).is_some(),
                 *should_execute,
@@ -1544,7 +1543,7 @@ mod merge_queue_execution {
     #[test]
     fn un17_a_queued_item_without_a_requester_is_frozen_with_guidance() {
         let snapshot = role_snapshot();
-        let decision = decide_queue_execution(Enforcement::Enforce, Some(&snapshot), None);
+        let decision = decide_queue_execution(Enforcement::Enforce, Some(&snapshot), None, "/");
 
         let reason = freeze_reason(&decision).expect("must freeze");
         assert_eq!(
@@ -1559,7 +1558,7 @@ mod merge_queue_execution {
 
     #[test]
     fn un17_a_missing_snapshot_freezes_with_a_retryable_reason() {
-        let decision = decide_queue_execution(Enforcement::Enforce, None, Some(ADMIN));
+        let decision = decide_queue_execution(Enforcement::Enforce, None, Some(ADMIN), "/");
         let reason = freeze_reason(&decision).expect("must freeze");
         assert!(
             reason.contains("retry"),
@@ -1577,12 +1576,13 @@ mod merge_queue_execution {
             executes_as(&decide_queue_execution(
                 Enforcement::Off,
                 Some(&snapshot),
-                Some(READER)
+                Some(READER),
+                "/"
             )),
             Some(READER)
         );
         assert_eq!(
-            executes_as(&decide_queue_execution(Enforcement::Off, None, None)),
+            executes_as(&decide_queue_execution(Enforcement::Off, None, None, "/")),
             Some("system"),
             "a legacy item keeps running as the worker under off"
         );
@@ -1596,7 +1596,8 @@ mod merge_queue_execution {
                 executes_as(&decide_queue_execution(
                     Enforcement::Shadow,
                     Some(&snapshot),
-                    requester
+                    requester,
+                    "/"
                 ))
                 .is_some(),
                 "shadow evaluates and records, but must not change what runs: {requester:?}"
@@ -1612,7 +1613,8 @@ mod merge_queue_execution {
             executes_as(&decide_queue_execution(
                 Enforcement::Shadow,
                 None,
-                Some(READER)
+                Some(READER),
+                "/"
             )),
             Some(READER)
         );
@@ -1629,10 +1631,186 @@ mod merge_queue_execution {
             freeze_reason(&decide_queue_execution(
                 Enforcement::Enforce,
                 Some(&empty),
-                Some(ADMIN)
+                Some(ADMIN),
+                "/"
             ))
             .is_some(),
             "enforce + empty store = deny (fail-closed, ADR-UN-01)"
+        );
+    }
+
+    // --- CPS-19: path-scoped decide_queue_execution ---
+
+    fn subpath_role_snapshot() -> EntitySnapshot {
+        let json = serde_json::json!({
+            "users": {
+                "User::\"root-maint\"": { "euid": "User::\"root-maint\"", "parents": ["UserGroup::\"root-maintainers\""] },
+                "User::\"org-maint\"": { "euid": "User::\"org-maint\"", "parents": ["UserGroup::\"org-maintainers\""] },
+                "User::\"proj-maint\"": { "euid": "User::\"proj-maint\"", "parents": ["UserGroup::\"proj-maintainers\""] },
+                "User::\"other-maint\"": { "euid": "User::\"other-maint\"", "parents": ["UserGroup::\"other-maintainers\""] },
+                "User::\"root-reader\"": { "euid": "User::\"root-reader\"", "parents": ["UserGroup::\"root-readers\""] }
+            },
+            "repos": {
+                "Repository::\"/\"": {
+                    "euid": "Repository::\"/\"",
+                    "is_private": true,
+                    "admins": "UserGroup::\"root-admins\"",
+                    "maintainers": "UserGroup::\"root-maintainers\"",
+                    "readers": "UserGroup::\"root-readers\"",
+                    "parents": []
+                },
+                "Repository::\"/org\"": {
+                    "euid": "Repository::\"/org\"",
+                    "is_private": true,
+                    "admins": "UserGroup::\"org-admins\"",
+                    "maintainers": "UserGroup::\"org-maintainers\"",
+                    "readers": "UserGroup::\"org-readers\"",
+                    "parents": []
+                },
+                "Repository::\"/org/project\"": {
+                    "euid": "Repository::\"/org/project\"",
+                    "is_private": true,
+                    "admins": "UserGroup::\"proj-admins\"",
+                    "maintainers": "UserGroup::\"proj-maintainers\"",
+                    "readers": "UserGroup::\"proj-readers\"",
+                    "parents": []
+                },
+                "Repository::\"/org/other\"": {
+                    "euid": "Repository::\"/org/other\"",
+                    "is_private": true,
+                    "admins": "UserGroup::\"other-admins\"",
+                    "maintainers": "UserGroup::\"other-maintainers\"",
+                    "readers": "UserGroup::\"other-readers\"",
+                    "parents": []
+                }
+            },
+            "user_groups": {
+                "UserGroup::\"root-admins\"": { "euid": "UserGroup::\"root-admins\"", "parents": ["UserGroup::\"root-maintainers\""] },
+                "UserGroup::\"root-maintainers\"": { "euid": "UserGroup::\"root-maintainers\"", "parents": ["UserGroup::\"root-readers\""] },
+                "UserGroup::\"root-readers\"": { "euid": "UserGroup::\"root-readers\"", "parents": [] },
+                "UserGroup::\"org-admins\"": { "euid": "UserGroup::\"org-admins\"", "parents": ["UserGroup::\"org-maintainers\""] },
+                "UserGroup::\"org-maintainers\"": { "euid": "UserGroup::\"org-maintainers\"", "parents": ["UserGroup::\"org-readers\""] },
+                "UserGroup::\"org-readers\"": { "euid": "UserGroup::\"org-readers\"", "parents": [] },
+                "UserGroup::\"proj-admins\"": { "euid": "UserGroup::\"proj-admins\"", "parents": ["UserGroup::\"proj-maintainers\""] },
+                "UserGroup::\"proj-maintainers\"": { "euid": "UserGroup::\"proj-maintainers\"", "parents": ["UserGroup::\"proj-readers\""] },
+                "UserGroup::\"proj-readers\"": { "euid": "UserGroup::\"proj-readers\"", "parents": [] },
+                "UserGroup::\"other-admins\"": { "euid": "UserGroup::\"other-admins\"", "parents": ["UserGroup::\"other-maintainers\""] },
+                "UserGroup::\"other-maintainers\"": { "euid": "UserGroup::\"other-maintainers\"", "parents": ["UserGroup::\"other-readers\""] },
+                "UserGroup::\"other-readers\"": { "euid": "UserGroup::\"other-readers\"", "parents": [] }
+            },
+            "merge_requests": {},
+            "issues": {}
+        })
+        .to_string();
+        crate::contract::policy::builder::build_from_json(&json).expect("build subpath snapshot")
+    }
+
+    #[test]
+    fn queue_execution_allows_root_maintainer_on_subpath() {
+        let snapshot = subpath_role_snapshot();
+        let decision = decide_queue_execution(
+            Enforcement::Enforce,
+            Some(&snapshot),
+            Some("root-maint"),
+            "/org/project/sub",
+        );
+        assert_eq!(executes_as(&decision), Some("root-maint"));
+    }
+
+    #[test]
+    fn queue_execution_allows_subpath_maintainer() {
+        let snapshot = subpath_role_snapshot();
+        for (principal, path) in [
+            ("proj-maint", "/org/project"),
+            ("proj-maint", "/org/project/nested"),
+            ("org-maint", "/org/project"),
+        ] {
+            let decision = decide_queue_execution(
+                Enforcement::Enforce,
+                Some(&snapshot),
+                Some(principal),
+                path,
+            );
+            assert_eq!(
+                executes_as(&decision),
+                Some(principal),
+                "subpath/ancestor maintainer {principal} must execute on {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn queue_execution_freezes_sibling_or_reader() {
+        let snapshot = subpath_role_snapshot();
+        for principal in ["other-maint", "root-reader"] {
+            let decision = decide_queue_execution(
+                Enforcement::Enforce,
+                Some(&snapshot),
+                Some(principal),
+                "/org/project",
+            );
+            assert!(
+                matches!(decision, QueueExecutionDecision::Freeze { .. }),
+                "unauthorized {principal} on /org/project must freeze, got {decision:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn queue_execution_shadow_logs_cl_path_resource() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("lock").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufWriter {
+            type Writer = Self;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let snapshot = subpath_role_snapshot();
+        // Ensure the `tracing::warn!` callsite inside `decide_queue_execution` is
+        // registered before rebuilding the interest cache under our scoped subscriber.
+        let _ = decide_queue_execution(
+            Enforcement::Shadow,
+            Some(&snapshot),
+            Some("root-reader"),
+            "/org/project/",
+        );
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(BufWriter(buf.clone()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+
+        let decision = decide_queue_execution(
+            Enforcement::Shadow,
+            Some(&snapshot),
+            Some("root-reader"),
+            "/org/project/",
+        );
+        assert_eq!(executes_as(&decision), Some("root-reader"));
+        let logs = String::from_utf8(buf.lock().expect("lock").clone()).expect("utf8 logs");
+        assert!(
+            logs.contains("authz_would_deny"),
+            "shadow must emit authz_would_deny, got: {logs}"
+        );
+        assert!(
+            logs.contains("resource=/org/project") || logs.contains("resource=\"/org/project\""),
+            "shadow log resource must record normalized CL path /org/project, got: {logs}"
         );
     }
 }

@@ -8,7 +8,7 @@
 
 use std::{fmt, str::FromStr};
 
-use cedar_policy::{Context, EntityId, EntityTypeName, EntityUid};
+use cedar_policy::{EntityId, EntityTypeName, EntityUid};
 use russh::keys::{HashAlg, PublicKey};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, EntityTrait, QueryFilter,
@@ -23,8 +23,8 @@ use crate::{
     contract::{
         git_protocol::token_covers_repo,
         policy::{
-            builder::EntitySnapshot, context::CedarContext, enforcement::Enforcement,
-            entitystore::SharedEntityStore, resource::resolve_resource, util::SaturnEUid,
+            builder::EntitySnapshot, context::evaluate_additive_path_action,
+            enforcement::Enforcement, entitystore::SharedEntityStore, util::SaturnEUid,
         },
     },
     jupiter::storage::user_storage::AuthenticatedAccessToken,
@@ -743,14 +743,6 @@ fn cedar_allows(
     canonical_target_path: &str,
     action_name: &str,
 ) -> bool {
-    let store = snapshot.store();
-    let resolution = resolve_resource(canonical_target_path, store);
-    let Some(resource) = resolution.resource() else {
-        return false;
-    };
-    let Ok(cedar) = CedarContext::new(store.clone()) else {
-        return false;
-    };
     let (Ok(user_type), Ok(action_type)) = (
         EntityTypeName::from_str("User"),
         EntityTypeName::from_str("Action"),
@@ -765,9 +757,8 @@ fn cedar_allows(
         action_type,
         EntityId::new(action_name),
     ));
-    cedar
-        .is_authorized(&principal, &action, resource, Context::empty())
-        .is_ok()
+    evaluate_additive_path_action(snapshot, &principal, &action, canonical_target_path)
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -2854,5 +2845,133 @@ mod tests {
                 .await
                 .unwrap_err(),
         );
+    }
+
+    fn cps13_traces_snapshot(root_is_private: bool) -> EntitySnapshot {
+        let json = serde_json::json!({
+            "users": {
+                r#"User::"root-reader""#: {
+                    "euid": r#"User::"root-reader""#,
+                    "parents": [r#"UserGroup::"reader""#]
+                },
+                r#"User::"sub-a-reader""#: {
+                    "euid": r#"User::"sub-a-reader""#,
+                    "parents": [r#"UserGroup::"sub_a_reader""#]
+                },
+                r#"User::"outsider""#: {
+                    "euid": r#"User::"outsider""#,
+                    "parents": []
+                }
+            },
+            "repos": {
+                r#"Repository::"/""#: {
+                    "euid": r#"Repository::"/""#,
+                    "is_private": root_is_private,
+                    "admins": r#"UserGroup::"admin""#,
+                    "maintainers": r#"UserGroup::"matainer""#,
+                    "readers": r#"UserGroup::"reader""#,
+                    "parents": []
+                },
+                r#"Repository::"/project/a""#: {
+                    "euid": r#"Repository::"/project/a""#,
+                    "is_private": true,
+                    "admins": r#"UserGroup::"sub_a_admin""#,
+                    "maintainers": r#"UserGroup::"sub_a_maint""#,
+                    "readers": r#"UserGroup::"sub_a_reader""#,
+                    "parents": []
+                },
+                r#"Repository::"/project/b""#: {
+                    "euid": r#"Repository::"/project/b""#,
+                    "is_private": true,
+                    "admins": r#"UserGroup::"sub_b_admin""#,
+                    "maintainers": r#"UserGroup::"sub_b_maint""#,
+                    "readers": r#"UserGroup::"sub_b_reader""#,
+                    "parents": []
+                }
+            },
+            "user_groups": {
+                r#"UserGroup::"admin""#: { "euid": r#"UserGroup::"admin""#, "parents": [r#"UserGroup::"matainer""#] },
+                r#"UserGroup::"matainer""#: { "euid": r#"UserGroup::"matainer""#, "parents": [r#"UserGroup::"reader""#] },
+                r#"UserGroup::"reader""#: { "euid": r#"UserGroup::"reader""#, "parents": [] },
+                r#"UserGroup::"sub_a_admin""#: { "euid": r#"UserGroup::"sub_a_admin""#, "parents": [r#"UserGroup::"sub_a_maint""#] },
+                r#"UserGroup::"sub_a_maint""#: { "euid": r#"UserGroup::"sub_a_maint""#, "parents": [r#"UserGroup::"sub_a_reader""#] },
+                r#"UserGroup::"sub_a_reader""#: { "euid": r#"UserGroup::"sub_a_reader""#, "parents": [] },
+                r#"UserGroup::"sub_b_admin""#: { "euid": r#"UserGroup::"sub_b_admin""#, "parents": [r#"UserGroup::"sub_b_maint""#] },
+                r#"UserGroup::"sub_b_maint""#: { "euid": r#"UserGroup::"sub_b_maint""#, "parents": [r#"UserGroup::"sub_b_reader""#] },
+                r#"UserGroup::"sub_b_reader""#: { "euid": r#"UserGroup::"sub_b_reader""#, "parents": [] }
+            },
+            "changelists": {},
+            "issues": {}
+        })
+        .to_string();
+        build_from_json(&json).expect("build traces snapshot")
+    }
+
+    #[test]
+    fn cedar_allows_root_public_on_subpath() {
+        let snapshot = cps13_traces_snapshot(false);
+        assert!(cedar_allows(
+            &snapshot,
+            "outsider",
+            "/project/a/trace",
+            "viewRepo"
+        ));
+        assert!(!cedar_allows(
+            &snapshot,
+            "outsider",
+            "/project/a/trace",
+            "pushRepo"
+        ));
+    }
+
+    #[test]
+    fn cedar_allows_root_role_on_subpath() {
+        let snapshot = cps13_traces_snapshot(true);
+        assert!(cedar_allows(
+            &snapshot,
+            "root-reader",
+            "/project/a/trace",
+            "viewRepo"
+        ));
+        assert!(cedar_allows(
+            &snapshot,
+            "root-reader",
+            "/project/b/trace",
+            "viewRepo"
+        ));
+    }
+
+    #[test]
+    fn cedar_allows_subpath_reader() {
+        let snapshot = cps13_traces_snapshot(true);
+        assert!(cedar_allows(
+            &snapshot,
+            "sub-a-reader",
+            "/project/a/deep",
+            "viewRepo"
+        ));
+    }
+
+    #[test]
+    fn cedar_allows_denies_sibling_path() {
+        let snapshot = cps13_traces_snapshot(true);
+        assert!(!cedar_allows(
+            &snapshot,
+            "sub-a-reader",
+            "/project/b/deep",
+            "viewRepo"
+        ));
+        assert!(!cedar_allows(&snapshot, "sub-a-reader", "/", "viewRepo"));
+        // A-surface premise regression: empty EntityStore fails closed.
+        let empty = build_from_json(
+            r#"{"users":{},"repos":{},"user_groups":{},"changelists":{},"issues":{}}"#,
+        )
+        .expect("empty snapshot");
+        assert!(!cedar_allows(
+            &empty,
+            "root-reader",
+            "/project/a",
+            "viewRepo"
+        ));
     }
 }

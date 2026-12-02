@@ -236,4 +236,44 @@ mod tests {
             "review mode must no longer serve /api/v1/bots/* routes"
         );
     }
+
+    #[tokio::test]
+    async fn review_path_provision_returns_404() {
+        let state = MonoApiServiceState {
+            session_store: BrowserSessionStore::Counting(CountingSessionStore::new(vec![])),
+            git_object_cache: Arc::new(GitObjectCache {
+                connection: ::redis::aio::ConnectionManager::new_lazy_with_config(
+                    ::redis::Client::open("redis://127.0.0.1:6379").expect("open redis client"),
+                    ::redis::aio::ConnectionManagerConfig::new(),
+                )
+                .expect("lazy connection manager"),
+                prefix: "api-router-path-provision-404-test".to_string(),
+            }),
+            listen_addr: "http://127.0.0.1:0".to_string(),
+            entity_store: Arc::new(SharedEntityStore::new()),
+            storage: Storage::mock(),
+        };
+
+        let (router, _openapi) = OpenApiRouter::new()
+            .nest("/api/v1", routers_for(PushPolicy::Review))
+            .split_for_parts();
+        let app = router.with_state(state);
+
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/v1/path/provision")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"path":"/org/project"}"#))
+                    .expect("build POST /api/v1/path/provision request"),
+            )
+            .await
+            .expect("review POST /api/v1/path/provision response");
+        assert_eq!(
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "review mode must not serve storage-only POST /api/v1/path/provision"
+        );
+    }
 }

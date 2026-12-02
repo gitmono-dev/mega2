@@ -63,6 +63,40 @@ pub fn build_from_json(json: &str) -> Result<EntitySnapshot, BuilderError> {
     Ok(EntitySnapshot { store, entities })
 }
 
+/// Validate a repository entity ID that starts with `/` (ADR-CPS-01).
+///
+/// Only `"/"` or canonical `"/<seg>[/<seg>...]"` (no trailing slash on non-root,
+/// no empty segments `//`, no `.` or `..`, and no NUL/control characters) is
+/// accepted.
+pub(crate) fn validate_repo_config_id(id: &str) -> Result<(), BuilderError> {
+    if !id.starts_with('/') {
+        return Err(BuilderError::InvalidUid(format!(
+            "repository path id must start with '/': {id}"
+        )));
+    }
+    if id.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(BuilderError::InvalidUid(format!(
+            "repository path id contains control or NUL character: {id:?}"
+        )));
+    }
+    if id == "/" {
+        return Ok(());
+    }
+    if id.ends_with('/') {
+        return Err(BuilderError::InvalidUid(format!(
+            "non-root repository path id must not end with '/': {id}"
+        )));
+    }
+    for segment in id[1..].split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(BuilderError::InvalidUid(format!(
+                "repository path id contains illegal segment '{segment}': {id}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Validate build-time semantics: UID format, required attributes, parent
 /// relationships reference existing groups, and the reserved anonymous
 /// principal is not occupied by ACL input.
@@ -84,12 +118,41 @@ fn validate_semantics(value: &Value) -> Result<(), BuilderError> {
             continue;
         };
         for (key, entity) in obj {
-            key.parse::<SaturnEUid>()
+            let parsed_key = key
+                .parse::<SaturnEUid>()
                 .map_err(|e| BuilderError::InvalidUid(format!("{key}: {e}")))?;
             if key == ANONYMOUS_RESERVED {
                 return Err(BuilderError::ReservedAnonymous);
             }
-            if let Some(euid) = entity.get("euid").and_then(Value::as_str) {
+            if section == "repos" {
+                let Some(euid) = entity.get("euid").and_then(Value::as_str) else {
+                    return Err(BuilderError::InvalidUid(format!(
+                        "repo {key}: missing or non-string euid"
+                    )));
+                };
+                let parsed_euid = euid
+                    .parse::<SaturnEUid>()
+                    .map_err(|e| BuilderError::InvalidUid(format!("{euid}: {e}")))?;
+                if euid == ANONYMOUS_RESERVED {
+                    return Err(BuilderError::ReservedAnonymous);
+                }
+                let key_id: &str = parsed_key.id().as_ref();
+                let euid_id: &str = parsed_euid.id().as_ref();
+                if euid_id.starts_with('/') || key_id.starts_with('/') {
+                    if key != euid {
+                        return Err(BuilderError::InvalidUid(format!(
+                            "repo key {key} does not match euid {euid}"
+                        )));
+                    }
+                    validate_repo_config_id(euid_id)?;
+                } else {
+                    tracing::warn!(
+                        event = "authz_legacy_non_canonical_repo_key_ignored",
+                        euid = %euid,
+                        "ignoring legacy non-canonical repository EUID in path resolution index"
+                    );
+                }
+            } else if let Some(euid) = entity.get("euid").and_then(Value::as_str) {
                 euid.parse::<SaturnEUid>()
                     .map_err(|e| BuilderError::InvalidUid(format!("{euid}: {e}")))?;
                 if euid == ANONYMOUS_RESERVED {
@@ -241,5 +304,284 @@ mod tests {
         let bad_uid = r#"{"users":{},"repos":{},"user_groups":{},"changelists":{"not-a-uid":{"euid":"not-a-uid","repo":"Repository::\"/\"","parents":[]}},"issues":{}}"#;
         let err = build_from_json(bad_uid).expect_err("invalid UID in changelists must fail");
         assert!(matches!(err, BuilderError::InvalidUid(_)));
+    }
+
+    fn base_groups_json() -> serde_json::Value {
+        serde_json::json!({
+            r#"UserGroup::"admin""#: { "euid": r#"UserGroup::"admin""#, "parents": [] },
+            r#"UserGroup::"matainer""#: { "euid": r#"UserGroup::"matainer""#, "parents": [] },
+            r#"UserGroup::"reader""#: { "euid": r#"UserGroup::"reader""#, "parents": [] }
+        })
+    }
+
+    fn repo_entry_json(euid: &str) -> serde_json::Value {
+        serde_json::json!({
+            "euid": euid,
+            "is_private": true,
+            "admins": r#"UserGroup::"admin""#,
+            "maintainers": r#"UserGroup::"matainer""#,
+            "readers": r#"UserGroup::"reader""#,
+            "parents": []
+        })
+    }
+
+    #[test]
+    fn repos_canonical_slash_euid_accepted() {
+        let json = serde_json::json!({
+            "users": {},
+            "repos": {
+                r#"Repository::"/""#: repo_entry_json(r#"Repository::"/""#),
+                r#"Repository::"/project/a""#: repo_entry_json(r#"Repository::"/project/a""#),
+                r#"Repository::"/a/b/c""#: repo_entry_json(r#"Repository::"/a/b/c""#),
+            },
+            "user_groups": base_groups_json(),
+            "changelists": {},
+            "issues": {}
+        })
+        .to_string();
+
+        let snap = build_from_json(&json).expect("canonical slash repo EUIDs must be accepted");
+        assert!(snap.store().lookup_canonical_repo("/").is_some());
+        assert!(snap.store().lookup_canonical_repo("/project/a").is_some());
+        assert!(snap.store().lookup_canonical_repo("/a/b/c").is_some());
+        assert_eq!(snap.store().canonical_repo_paths().len(), 3);
+    }
+
+    #[test]
+    fn repos_missing_or_non_string_euid_returns_invalid_uid() {
+        let missing_euid = serde_json::json!({
+            "users": {},
+            "repos": {
+                r#"Repository::"/""#: {
+                    "is_private": true,
+                    "admins": r#"UserGroup::"admin""#,
+                    "maintainers": r#"UserGroup::"matainer""#,
+                    "readers": r#"UserGroup::"reader""#,
+                    "parents": []
+                }
+            },
+            "user_groups": base_groups_json(),
+            "changelists": {},
+            "issues": {}
+        })
+        .to_string();
+        let err = build_from_json(&missing_euid).expect_err("missing repo euid must fail");
+        assert!(matches!(err, BuilderError::InvalidUid(_)));
+
+        let non_string_euid = serde_json::json!({
+            "users": {},
+            "repos": {
+                r#"Repository::"/""#: {
+                    "euid": 123,
+                    "is_private": true,
+                    "admins": r#"UserGroup::"admin""#,
+                    "maintainers": r#"UserGroup::"matainer""#,
+                    "readers": r#"UserGroup::"reader""#,
+                    "parents": []
+                }
+            },
+            "user_groups": base_groups_json(),
+            "changelists": {},
+            "issues": {}
+        })
+        .to_string();
+        let err = build_from_json(&non_string_euid).expect_err("non-string repo euid must fail");
+        assert!(matches!(err, BuilderError::InvalidUid(_)));
+
+        let invalid_euid = serde_json::json!({
+            "users": {},
+            "repos": {
+                r#"Repository::"/""#: repo_entry_json("not-a-valid-euid")
+            },
+            "user_groups": base_groups_json(),
+            "changelists": {},
+            "issues": {}
+        })
+        .to_string();
+        let err = build_from_json(&invalid_euid).expect_err("unparseable repo euid must fail");
+        assert!(matches!(err, BuilderError::InvalidUid(_)));
+    }
+
+    #[test]
+    fn repos_illegal_slash_euid_returns_invalid_uid() {
+        for bad_path in [
+            "/project/a/",
+            "//",
+            "/a//b",
+            "/.",
+            "/a/./b",
+            "/..",
+            "/a/../b",
+            "/a\0b",
+            "/a\nb",
+            "/a\x1fb",
+        ] {
+            let euid = format!("Repository::{bad_path:?}");
+            let json = serde_json::json!({
+                "users": {},
+                "repos": {
+                    euid.clone(): repo_entry_json(&euid)
+                },
+                "user_groups": base_groups_json(),
+                "changelists": {},
+                "issues": {}
+            })
+            .to_string();
+            let err = build_from_json(&json)
+                .expect_err(&format!("illegal slash repo path {bad_path:?} must fail"));
+            assert!(
+                matches!(err, BuilderError::InvalidUid(_)),
+                "expected InvalidUid for {bad_path:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn repos_key_euid_mismatch_returns_invalid_uid() {
+        let json = serde_json::json!({
+            "users": {},
+            "repos": {
+                r#"Repository::"/project/a""#: repo_entry_json(r#"Repository::"/project/b""#)
+            },
+            "user_groups": base_groups_json(),
+            "changelists": {},
+            "issues": {}
+        })
+        .to_string();
+        let err = build_from_json(&json).expect_err("mismatched repo key and euid must fail");
+        assert!(matches!(err, BuilderError::InvalidUid(_)));
+
+        let slash_key_legacy_euid = serde_json::json!({
+            "users": {},
+            "repos": {
+                r#"Repository::"/project/a""#: repo_entry_json(r#"Repository::"repo""#)
+            },
+            "user_groups": base_groups_json(),
+            "changelists": {},
+            "issues": {}
+        })
+        .to_string();
+        let err = build_from_json(&slash_key_legacy_euid)
+            .expect_err("slash repo key with legacy euid must fail");
+        assert!(matches!(err, BuilderError::InvalidUid(_)));
+    }
+
+    #[test]
+    fn repos_invalid_update_preserves_previous_snapshot() {
+        use crate::contract::policy::entitystore::SharedEntityStore;
+
+        let shared = SharedEntityStore::new();
+        let initial = serde_json::json!({
+            "users": {},
+            "repos": {
+                r#"Repository::"/""#: repo_entry_json(r#"Repository::"/""#),
+                r#"Repository::"/project/a""#: repo_entry_json(r#"Repository::"/project/a""#)
+            },
+            "user_groups": base_groups_json(),
+            "changelists": {},
+            "issues": {}
+        })
+        .to_string();
+        shared.swap(&initial).expect("initial swap must succeed");
+        assert!(!shared.is_dirty());
+
+        let invalid = serde_json::json!({
+            "users": {},
+            "repos": {
+                r#"Repository::"/bad/""#: repo_entry_json(r#"Repository::"/bad/""#)
+            },
+            "user_groups": base_groups_json(),
+            "changelists": {},
+            "issues": {}
+        })
+        .to_string();
+        let err = shared
+            .swap(&invalid)
+            .expect_err("invalid repo path swap must fail");
+        assert!(matches!(err, BuilderError::InvalidUid(_)));
+        assert!(shared.is_dirty());
+
+        let preserved = shared
+            .snapshot()
+            .expect("previous valid snapshot must be preserved");
+        assert!(preserved.store().lookup_canonical_repo("/").is_some());
+        assert!(
+            preserved
+                .store()
+                .lookup_canonical_repo("/project/a")
+                .is_some()
+        );
+        assert!(preserved.store().lookup_canonical_repo("/bad").is_none());
+    }
+
+    #[test]
+    fn repos_legacy_non_slash_warns() {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+
+        impl std::io::Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("lock").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let writer_buf = Arc::clone(&buf);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || BufWriter(Arc::clone(&writer_buf)))
+            .finish();
+
+        let json = generate_entity(&["admin".to_string()], "repo").expect("generate");
+        // Ensure the tracing::warn! callsite has completed one-time registration
+        // before installing the scoped subscriber (avoids tracing-core's
+        // concurrent REGISTERING->Interest::never() race under parallel tests).
+        let _ = build_from_json(&json);
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            build_from_json(&json).expect("legacy non-slash repo must still build");
+        });
+
+        let output = String::from_utf8(buf.lock().expect("lock").clone()).expect("utf8");
+        assert!(
+            output.contains("authz_legacy_non_canonical_repo_key_ignored"),
+            "expected legacy warning event in tracing output, got: {output}"
+        );
+    }
+
+    #[test]
+    fn repos_legacy_non_slash_skips_index() {
+        let json = serde_json::json!({
+            "users": {},
+            "repos": {
+                r#"Repository::"/""#: repo_entry_json(r#"Repository::"/""#),
+                r#"Repository::"repo""#: repo_entry_json(r#"Repository::"repo""#),
+                r#"Repository::"other""#: repo_entry_json(r#"Repository::"other""#)
+            },
+            "user_groups": base_groups_json(),
+            "changelists": {},
+            "issues": {}
+        })
+        .to_string();
+
+        let snap = build_from_json(&json).expect("mixed root + legacy non-slash repos must build");
+        let store = snap.store();
+        assert!(store.contains_repository(&r#"Repository::"repo""#.parse().unwrap()));
+        assert!(store.contains_repository(&r#"Repository::"other""#.parse().unwrap()));
+        assert!(store.lookup_canonical_repo("/").is_some());
+        assert!(store.lookup_canonical_repo("repo").is_none());
+        assert!(store.lookup_canonical_repo("/repo").is_none());
+        assert!(store.lookup_canonical_repo("other").is_none());
+        assert_eq!(
+            store.canonical_repo_paths(),
+            HashSet::from(["/".to_string()])
+        );
     }
 }

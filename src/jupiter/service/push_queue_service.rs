@@ -3825,6 +3825,7 @@ impl PushQueueService {
                 enforcement,
                 snapshot.as_deref(),
                 payload.requester.as_deref(),
+                &cl.path,
             ) {
                 QueueExecutionDecision::Execute {
                     authz_principal: decided,
