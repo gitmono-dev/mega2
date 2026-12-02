@@ -1145,7 +1145,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 在 `preview_router.rs` 的 `POST /api/v1/delete-entry` handler 内（不改共享 `write_requester`）按 `join(json.path, json.name)` 接入同步 `authorize_http_action(..., ActionEnum::PushRepo)`，并回归验证顶层 `delete_entry_calls_write_requester`。
 
@@ -1160,21 +1160,21 @@
 
 **Acceptance criteria:**
 
-- [ ] `delete-entry` 在 handler 内（不改共享 `write_requester`）按 `join(json.path, json.name)`（`name` 为空回退 `json.path`）结合 `Option<Extension<RequestScope>>` 调用 `authorize_http_action(..., ActionEnum::PushRepo)`
-- [ ] `enforce` 下仅具 `reader` 权限者请求 `delete-entry` 返回 `403`
-- [ ] `enforce` 下 `delete-entry` 被 `403` 拒绝时仓库树零删除副作用
-- [ ] `enforce` 下对目标路径（含祖先增量）具 `maintainer` 权限者请求 `delete-entry` 放行
-- [ ] `off` 下已登录用户请求 `delete-entry` 维持放行
-- [ ] `shadow` 下已登录用户请求 `delete-entry` 维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
-- [ ] 无登录态请求 `delete-entry` 在进入 Cedar 前先返 `401`
-- [ ] `push_policy = "trunk"` 下 `delete-entry` 保持零回归
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `delete-entry` 映射
+- [x] `delete-entry` 在 handler 内（不改共享 `write_requester`）按 `join(json.path, json.name)`（`name` 为空回退 `json.path`）结合 `Option<Extension<RequestScope>>` 调用 `authorize_http_action(..., ActionEnum::PushRepo)`
+- [x] `enforce` 下仅具 `reader` 权限者请求 `delete-entry` 返回 `403`
+- [x] `enforce` 下 `delete-entry` 被 `403` 拒绝时仓库树零删除副作用
+- [x] `enforce` 下对目标路径（含祖先增量）具 `maintainer` 权限者请求 `delete-entry` 放行
+- [x] `off` 下已登录用户请求 `delete-entry` 维持放行
+- [x] `shadow` 下已登录用户请求 `delete-entry` 维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
+- [x] 无登录态请求 `delete-entry` 在进入 Cedar 前先返 `401`
+- [x] `push_policy = "trunk"` 下 `delete-entry` 保持零回归
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `delete-entry` 映射
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::preview_router::'`（保留顶层 `delete_entry_calls_write_requester`，新增具名用例 `(new)`：`delete_entry_enforce_denies_reader_403`、`delete_entry_enforce_403_zero_tree_mutation`、`delete_entry_enforce_allows_maintainer`、`delete_entry_off_allows`、`delete_entry_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`delete_entry_join_path_name_target`、`delete_entry_unauth_401`、`delete_entry_trunk_regression`，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
-- [ ] 本地提交前按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫增量模式，传入 `--diff-base "$CARD_BASE" src/api/router/preview_router.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::preview_router::'`（保留顶层 `delete_entry_calls_write_requester`，新增具名用例 `(new)`：`delete_entry_enforce_denies_reader_403`、`delete_entry_enforce_403_zero_tree_mutation`、`delete_entry_enforce_allows_maintainer`、`delete_entry_off_allows`、`delete_entry_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`delete_entry_join_path_name_target`、`delete_entry_unauth_401`、`delete_entry_trunk_regression`，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
+- [x] 本地提交前按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫增量模式，传入 `--diff-base "$CARD_BASE" src/api/router/preview_router.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-04`
 
@@ -2760,7 +2760,8 @@ done
 | `CPS-03` | `2026-12-02 11:05:10 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::scope::tests` 7/7（0 ignored）；`GC-11` `scope.rs`/`mod.rs` full rc=0；新文件与 diff 零 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/refactoring/contract.md` 已同步 | `1e17bd4aa2025b0e0131018b7eb05a0c5d023c74` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 | `CPS-10` | `2026-12-02 11:19:21 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::guard::cedar_guard::tests` 33/33（0 ignored，含 8 个 `authorize_http_action_*` 新用例）；函数体 `CedarContext::new` 零命中 OK；`GC-11` `cedar_guard.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 与 `docs/refactoring/contract.md` 已同步 | `b8e844dd673a07ffe6db87c6953971577043f784` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 | `CPS-29` | `2026-12-02 11:27:10 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::guard::http_enforcement` 19/19（0 ignored，含 5 个新 `/cl/*` 子路径/兄弟/scope/四态用例）、`cedar_guard::tests` 33/33（0 ignored）；全文件 `CedarContext::new` 零命中 OK；`GC-11` `cedar_guard.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 与 `docs/refactoring/contract.md` 已同步 | `36f2edd07679ea4addf81053d8a8a1cb461902d4` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
-| `CPS-04` | `2026-12-02 11:52:21 UTC` | `PASS`（0 P0 / 0 P1） | `api::router::preview_router::` 16/16（0 ignored，含 8 个新 `create_entry_*` 用例）、`api::` 498 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `preview_router.rs` `--diff-base 36f2edd` rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | 本地提交（见 `libra log`） | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-04` | `2026-12-02 11:52:21 UTC` | `PASS`（0 P0 / 0 P1） | `api::router::preview_router::` 16/16（0 ignored，含 8 个新 `create_entry_*` 用例）、`api::` 498 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `preview_router.rs` `--diff-base 36f2edd` rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `0f571175cdf3b5b279b0cd3d19f39b04afef9007` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-20` | `2026-12-02 12:07:33 UTC` | `PASS`（0 P0 / 0 P1） | `api::router::preview_router::` 24/24（0 ignored，含 `delete_entry_calls_write_requester` 与 8 个新 `delete_entry_*` 用例）、`api::` 506 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `preview_router.rs` `--diff-base 0f57117` rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | 本地提交（见 `libra log`） | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 
 ## Review log
 
