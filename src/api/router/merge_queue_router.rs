@@ -243,6 +243,7 @@ async fn get_cl_queue_status(
     responses(
         (status = 200, description = "Successfully retried item", body = CommonResult<Value>),
         (status = 401, description = "Authentication required"),
+        (status = 403, description = "Forbidden by path authorization"),
         (status = 404, description = "Item not found"),
         (status = 500, description = "Internal server error")
     ),
@@ -251,8 +252,16 @@ async fn get_cl_queue_status(
 async fn retry_queue_item(
     WriteActor(requester): WriteActor,
     state: State<MonoApiServiceState>,
+    scope: Option<Extension<RequestScope>>,
     Path(cl_link): Path<String>,
 ) -> Result<Json<CommonResult<Value>>, ApiError> {
+    authorize_merge_queue_cl(
+        &state,
+        &requester.username,
+        &cl_link,
+        scope.map(|Extension(s)| s),
+    )
+    .await?;
     match state
         .monorepo()
         .retry_merge_queue_item_as(&cl_link, Some(requester.username))
@@ -971,5 +980,111 @@ mod tests {
         let (_temp, storage, state) = cedar_merge_queue_state("enforce", None).await;
         seed_mergeable_cl_at_path(&storage, "/org/project", "CPS06ANON").await;
         assert_eq!(post_add(state, "CPS06ANON").await, StatusCode::UNAUTHORIZED);
+    }
+
+    // --- CPS-25: POST /merge-queue/retry/{cl_link} Cedar ApproveChangeList ---
+
+    #[tokio::test]
+    async fn retry_unknown_cl_fail_closed() {
+        let (_temp, _storage, state) = cedar_merge_queue_state("enforce", Some("root-maint")).await;
+        assert_eq!(
+            post_retry(state, "UNKNOWNRETRY").await,
+            StatusCode::FORBIDDEN,
+            "unknown cl_link must fail closed with 403 under enforce on retry"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_enforce_unauthorized_403() {
+        for username in ["root-reader", "other-maint"] {
+            let (_temp, storage, state) = cedar_merge_queue_state("enforce", Some(username)).await;
+            seed_mergeable_cl_at_path(&storage, "/org/project", "CPS25DENY").await;
+            assert_eq!(
+                post_retry(state, "CPS25DENY").await,
+                StatusCode::FORBIDDEN,
+                "unauthorized principal {username} must receive 403 on POST /merge-queue/retry"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_enforce_403_zero_queue_effect() {
+        let (_temp, storage, maint_state) =
+            cedar_merge_queue_state("enforce", Some("proj-maint")).await;
+        seed_mergeable_cl_at_path(&storage, "/org/project", "CPS25ZERO").await;
+        assert_eq!(post_add(maint_state, "CPS25ZERO").await, StatusCode::OK);
+        let rows_before = push_queue::Entity::find()
+            .all(storage.cl_storage().get_connection())
+            .await
+            .expect("read push_queue")
+            .len();
+
+        let reader_state = api_state(storage.clone(), fixed_session("root-reader"));
+        reader_state
+            .entity_store
+            .ensure(&merge_queue_cedar_acl_json())
+            .expect("ensure merge queue ACL snapshot");
+        assert_eq!(
+            post_retry(reader_state, "CPS25ZERO").await,
+            StatusCode::FORBIDDEN
+        );
+
+        let rows_after = push_queue::Entity::find()
+            .all(storage.cl_storage().get_connection())
+            .await
+            .expect("read push_queue")
+            .len();
+        assert_eq!(
+            rows_after, rows_before,
+            "403 rejection on POST /merge-queue/retry must not change push_queue rows"
+        );
+        let row = push_queue_merge_row(&storage, "CPS25ZERO").await;
+        assert_eq!(row.requester.as_deref(), Some("proj-maint"));
+    }
+
+    #[tokio::test]
+    async fn retry_enforce_maintainer_allow() {
+        for username in ["proj-maint", "org-maint", "root-maint"] {
+            let (_temp, storage, state) = cedar_merge_queue_state("enforce", Some(username)).await;
+            seed_mergeable_cl_at_path(&storage, "/org/project", "CPS25ALLOW").await;
+            assert_eq!(
+                post_retry(state, "CPS25ALLOW").await,
+                StatusCode::OK,
+                "maintainer/ancestor {username} must be allowed on POST /merge-queue/retry"
+            );
+            let row = push_queue_merge_row(&storage, "CPS25ALLOW").await;
+            assert_eq!(row.requester.as_deref(), Some(username));
+        }
+    }
+
+    #[tokio::test]
+    async fn retry_off_allows() {
+        let (_temp, storage, state) = cedar_merge_queue_state("off", Some("root-reader")).await;
+        seed_mergeable_cl_at_path(&storage, "/org/project", "CPS25OFF").await;
+        assert_eq!(post_retry(state, "CPS25OFF").await, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn retry_shadow_reader_allows() {
+        let (_temp, storage, state) = cedar_merge_queue_state("shadow", Some("root-reader")).await;
+        seed_mergeable_cl_at_path(&storage, "/org/project", "CPS25SHAD").await;
+        let (status, logs) =
+            capture_merge_queue_warn_logs_async(|| async { post_retry(state, "CPS25SHAD").await })
+                .await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(
+            logs.contains("authz_would_deny"),
+            "shadow POST /merge-queue/retry for reader must emit authz_would_deny, got: {logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn retry_unauth_401() {
+        let (_temp, storage, state) = cedar_merge_queue_state("enforce", None).await;
+        seed_mergeable_cl_at_path(&storage, "/org/project", "CPS25ANON").await;
+        assert_eq!(
+            post_retry(state, "CPS25ANON").await,
+            StatusCode::UNAUTHORIZED
+        );
     }
 }
