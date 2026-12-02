@@ -1,11 +1,12 @@
 use std::{collections::HashMap, str::FromStr};
 
 use axum::{
+    Extension,
     extract::{FromRef, FromRequestParts, Request, State},
     middleware::Next,
     response::Response,
 };
-use cedar_policy::{Context, EntityId, EntityTypeName, EntityUid};
+use cedar_policy::{EntityId, EntityTypeName, EntityUid};
 use http::StatusCode;
 use once_cell::sync::Lazy;
 
@@ -15,9 +16,8 @@ use crate::{
     contract::policy::{
         ActionEnum,
         builder::EntitySnapshot,
-        context::{CedarContext, evaluate_additive_path_action},
+        context::evaluate_additive_path_action,
         enforcement::{Enforcement, EnforcementDecision, decide},
-        resource::resolve_resource,
         scope::RequestScope,
         util::SaturnEUid,
     },
@@ -186,11 +186,12 @@ async fn resolve_guard_resource(state: &MonoApiServiceState, link: &str) -> Guar
     }
 }
 
-/// Pure three-state guard decision (ADR-UN-01/05, UN-08).
+/// Pure three-state guard decision (ADR-UN-01/05, UN-08, CPS-29).
 ///
-/// The request path is normalized to the single monorepo root repository
-/// (ADR-UN-05, UN-11); a missing root, an unresolvable CL link, or a policy
-/// engine error all count as would-deny. `shadow` allows but records it.
+/// Evaluates along the canonical ancestor chain using the shared cached
+/// `evaluate_additive_path_action` engine; a missing root, an unresolvable CL
+/// link, or a policy engine error all count as would-deny. `shadow` allows but
+/// records it.
 pub fn decide_guard(
     enforcement: Enforcement,
     snapshot: &EntitySnapshot,
@@ -203,11 +204,12 @@ pub fn decide_guard(
 
     let would_deny = match resource {
         GuardResource::UnknownLink(_) => true,
-        GuardResource::Path(path) => {
-            let resolution = resolve_resource(path, entity_store);
-            match resolution.resource() {
-                None => true,
-                Some(resource_euid) => match CedarContext::new(entity_store.clone()) {
+        GuardResource::Path(path) => match guard_euids(principal_type, principal_id, action) {
+            None => true,
+            Some((principal, action_euid)) => {
+                match evaluate_additive_path_action(snapshot, &principal, &action_euid, path) {
+                    Ok(true) => false,
+                    Ok(false) => true,
                     Err(error) => {
                         tracing::error!(
                             event = "authz_policy_engine_error",
@@ -216,20 +218,9 @@ pub fn decide_guard(
                         );
                         true
                     }
-                    Ok(cedar_context) => match guard_euids(principal_type, principal_id, action) {
-                        None => true,
-                        Some((principal, action_euid)) => cedar_context
-                            .is_authorized(
-                                &principal,
-                                &action_euid,
-                                resource_euid,
-                                Context::empty(),
-                            )
-                            .is_err(),
-                    },
-                },
+                }
             }
-        }
+        },
     };
 
     if enforcement.records_would_deny() && would_deny {
@@ -461,6 +452,7 @@ where
 
 pub async fn cedar_guard(
     State(state): State<MonoApiServiceState>,
+    scope: Option<Extension<RequestScope>>,
     req: Request,
     next: Next,
 ) -> Result<Response, ApiError> {
@@ -502,26 +494,18 @@ pub async fn cedar_guard(
 
     let resource = resolve_guard_resource(&state, &link).await;
 
-    // A store that was never built cannot authorize anything. It takes the
-    // same path as any other would-deny — one event shape, one set of fields —
-    // so shadow-mode log processing does not need a special case.
-    match state.entity_store.snapshot() {
-        Some(snapshot) => decide_guard(
-            enforcement,
-            &snapshot,
-            &principal_type,
-            &principal_id,
-            &action.to_string(),
-            &resource,
-        )?,
-        None => decide_without_snapshot(
-            enforcement,
-            &principal_type,
-            &principal_id,
-            &action.to_string(),
-            &resource,
-        )?,
-    }
+    let effective_scope = scope
+        .map(|Extension(inner)| inner)
+        .unwrap_or(RequestScope::Unconstrained);
+
+    authorize_http_action(
+        &state,
+        &principal_type,
+        &principal_id,
+        action,
+        &resource,
+        &effective_scope,
+    )?;
 
     let req = Request::from_parts(parts, body);
     let response = next.run(req).await;

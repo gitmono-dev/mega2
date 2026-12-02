@@ -582,3 +582,247 @@ fn mrcl03_cl_router_keeps_cl_nest_and_openapi_uses_changelist_action() {
         "cl_router OpenAPI must not retain editMergeRequest"
     );
 }
+
+async fn seed_open_cl_at_path(storage: &Storage, id: i64, cl_link: &str, path: &str) {
+    storage
+        .cl_storage()
+        .get_connection()
+        .execute_unprepared(&format!(
+            "INSERT INTO mega_cl \
+             (id, link, title, status, path, from_hash, to_hash, created_at, updated_at, \
+              username, base_branch) \
+             VALUES ({id}, '{cl_link}', 'open', 'open', '{path}', 'from', 'to', now(), now(), \
+             'guard-http', 'main')"
+        ))
+        .await
+        .expect("seed open CL at path");
+}
+
+fn multi_repo_snapshot(root_is_private: bool) -> Arc<SharedEntityStore> {
+    let json = serde_json::json!({
+        "users": {
+            "User::\"root-maint\"": { "euid": "User::\"root-maint\"", "parents": ["UserGroup::\"root-maintainers\""] },
+            "User::\"proj-a-maint\"": { "euid": "User::\"proj-a-maint\"", "parents": ["UserGroup::\"proj-a-maintainers\""] },
+            "User::\"proj-b-maint\"": { "euid": "User::\"proj-b-maint\"", "parents": ["UserGroup::\"proj-b-maintainers\""] }
+        },
+        "repos": {
+            "Repository::\"/\"": {
+                "euid": "Repository::\"/\"",
+                "is_private": root_is_private,
+                "admins": "UserGroup::\"root-admins\"",
+                "maintainers": "UserGroup::\"root-maintainers\"",
+                "readers": "UserGroup::\"root-readers\"",
+                "parents": []
+            },
+            "Repository::\"/project/a\"": {
+                "euid": "Repository::\"/project/a\"",
+                "is_private": true,
+                "admins": "UserGroup::\"proj-a-admins\"",
+                "maintainers": "UserGroup::\"proj-a-maintainers\"",
+                "readers": "UserGroup::\"proj-a-readers\"",
+                "parents": []
+            },
+            "Repository::\"/project/b\"": {
+                "euid": "Repository::\"/project/b\"",
+                "is_private": true,
+                "admins": "UserGroup::\"proj-b-admins\"",
+                "maintainers": "UserGroup::\"proj-b-maintainers\"",
+                "readers": "UserGroup::\"proj-b-readers\"",
+                "parents": []
+            }
+        },
+        "user_groups": {
+            "UserGroup::\"root-admins\"": { "euid": "UserGroup::\"root-admins\"", "parents": ["UserGroup::\"root-maintainers\""] },
+            "UserGroup::\"root-maintainers\"": { "euid": "UserGroup::\"root-maintainers\"", "parents": ["UserGroup::\"root-readers\""] },
+            "UserGroup::\"root-readers\"": { "euid": "UserGroup::\"root-readers\"", "parents": [] },
+            "UserGroup::\"proj-a-admins\"": { "euid": "UserGroup::\"proj-a-admins\"", "parents": ["UserGroup::\"proj-a-maintainers\""] },
+            "UserGroup::\"proj-a-maintainers\"": { "euid": "UserGroup::\"proj-a-maintainers\"", "parents": ["UserGroup::\"proj-a-readers\""] },
+            "UserGroup::\"proj-a-readers\"": { "euid": "UserGroup::\"proj-a-readers\"", "parents": [] },
+            "UserGroup::\"proj-b-admins\"": { "euid": "UserGroup::\"proj-b-admins\"", "parents": ["UserGroup::\"proj-b-maintainers\""] },
+            "UserGroup::\"proj-b-maintainers\"": { "euid": "UserGroup::\"proj-b-maintainers\"", "parents": ["UserGroup::\"proj-b-readers\""] },
+            "UserGroup::\"proj-b-readers\"": { "euid": "UserGroup::\"proj-b-readers\"", "parents": [] }
+        },
+        "changelists": {},
+        "issues": {}
+    })
+    .to_string();
+    let store = Arc::new(SharedEntityStore::new());
+    store.ensure(&json).expect("build multi-repo snapshot");
+    store
+}
+
+#[tokio::test]
+async fn cl_subpath_root_maintainer_allows() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let storage = storage_with_enforcement(temp.path(), "enforce").await;
+    seed_open_cl_at_path(&storage, 991_001, "SUBROOT", "/project/a/service").await;
+
+    let state = api_state(
+        storage,
+        fixed_session("root-maint"),
+        multi_repo_snapshot(true),
+    );
+    let status = post_status(
+        guarded_post(state, "/api/v1/cl/{link}/merge"),
+        "/api/v1/cl/SUBROOT/merge".to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn cl_subpath_maintainer_allows() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let storage = storage_with_enforcement(temp.path(), "enforce").await;
+    seed_open_cl_at_path(&storage, 991_002, "SUBA", "/project/a/service").await;
+
+    let state = api_state(
+        storage,
+        fixed_session("proj-a-maint"),
+        multi_repo_snapshot(true),
+    );
+    let status = post_status(
+        guarded_post(state, "/api/v1/cl/{link}/merge"),
+        "/api/v1/cl/SUBA/merge".to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn cl_sibling_path_denies_403() {
+    let temp = tempfile::tempdir().expect("temp dir");
+    let storage = storage_with_enforcement(temp.path(), "enforce").await;
+    seed_open_cl_at_path(&storage, 991_003, "SUBB", "/project/b/service").await;
+
+    let state = api_state(
+        storage,
+        fixed_session("proj-a-maint"),
+        multi_repo_snapshot(true),
+    );
+    let status = post_status(
+        guarded_post(state, "/api/v1/cl/{link}/merge"),
+        "/api/v1/cl/SUBB/merge".to_string(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn cl_extension_request_scope_enforced() {
+    use std::collections::HashSet;
+
+    use axum::Extension;
+
+    use crate::contract::policy::{
+        ActionEnum,
+        scope::{CanonicalPathPrefix, RequestScope},
+    };
+
+    let temp = tempfile::tempdir().expect("temp dir");
+    let storage = storage_with_enforcement(temp.path(), "enforce").await;
+    seed_open_cl_at_path(&storage, 991_004, "SCOPEA", "/project/a/service").await;
+
+    // 1. Scope covers wrong path (/project/b) -> 403 even though principal is root-maint
+    let wrong_path_scope = RequestScope::Restricted {
+        allowed_actions: HashSet::from([ActionEnum::ApproveChangeList]),
+        allowed_path_prefixes: vec![CanonicalPathPrefix::new("/project/b").expect("prefix")],
+    };
+    let state = api_state(
+        storage.clone(),
+        fixed_session("root-maint"),
+        multi_repo_snapshot(true),
+    );
+    let router = guarded_post(state, "/api/v1/cl/{link}/merge").layer(Extension(wrong_path_scope));
+    assert_eq!(
+        post_status(router, "/api/v1/cl/SCOPEA/merge".to_string()).await,
+        StatusCode::FORBIDDEN
+    );
+
+    // 2. Scope covers wrong action (ViewRepo instead of ApproveChangeList) -> 403
+    let wrong_action_scope = RequestScope::Restricted {
+        allowed_actions: HashSet::from([ActionEnum::ViewRepo]),
+        allowed_path_prefixes: vec![CanonicalPathPrefix::new("/project/a").expect("prefix")],
+    };
+    let state = api_state(
+        storage.clone(),
+        fixed_session("root-maint"),
+        multi_repo_snapshot(true),
+    );
+    let router =
+        guarded_post(state, "/api/v1/cl/{link}/merge").layer(Extension(wrong_action_scope));
+    assert_eq!(
+        post_status(router, "/api/v1/cl/SCOPEA/merge".to_string()).await,
+        StatusCode::FORBIDDEN
+    );
+
+    // 3. Scope covers matching action and prefix -> 200
+    let matching_scope = RequestScope::Restricted {
+        allowed_actions: HashSet::from([ActionEnum::ApproveChangeList]),
+        allowed_path_prefixes: vec![CanonicalPathPrefix::new("/project/a").expect("prefix")],
+    };
+    let state = api_state(
+        storage,
+        fixed_session("root-maint"),
+        multi_repo_snapshot(true),
+    );
+    let router = guarded_post(state, "/api/v1/cl/{link}/merge").layer(Extension(matching_scope));
+    assert_eq!(
+        post_status(router, "/api/v1/cl/SCOPEA/merge".to_string()).await,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn cl_four_state_dirty_empty_and_public_repo_regression() {
+    let temp = tempfile::tempdir().expect("temp dir");
+
+    // 1. Dirty snapshot is fail-closed under enforce, allowed under shadow
+    let storage_enforce = storage_with_enforcement(temp.path(), "enforce").await;
+    seed_open_cl_at_path(&storage_enforce, 991_005, "DIRTYCL", "/project/a").await;
+    let dirty_store = multi_repo_snapshot(true);
+    dirty_store.mark_dirty();
+    let state = api_state(
+        storage_enforce.clone(),
+        fixed_session("root-maint"),
+        dirty_store.clone(),
+    );
+    assert_eq!(
+        get_detail(guarded_detail_router(state), "DIRTYCL").await,
+        StatusCode::FORBIDDEN
+    );
+
+    let storage_shadow = storage_with_enforcement(temp.path(), "shadow").await;
+    seed_open_cl_at_path(&storage_shadow, 991_006, "DIRTYSH", "/project/a").await;
+    let state = api_state(storage_shadow, fixed_session("root-maint"), dirty_store);
+    assert_eq!(
+        get_detail(guarded_detail_router(state), "DIRTYSH").await,
+        StatusCode::OK
+    );
+
+    // 2. Empty EntityStore denies under enforce
+    let empty_store = Arc::new(SharedEntityStore::new());
+    empty_store
+        .ensure(r#"{"users":{},"repos":{},"user_groups":{},"merge_requests":{},"issues":{}}"#)
+        .expect("empty snapshot");
+    let state = api_state(
+        storage_enforce.clone(),
+        fixed_session("root-maint"),
+        empty_store,
+    );
+    assert_eq!(
+        get_detail(guarded_detail_router(state), "DIRTYCL").await,
+        StatusCode::FORBIDDEN
+    );
+
+    // 3. Public root repo (is_private: false) permits anonymous ViewRepo on subpath
+    let state = api_state(
+        storage_enforce,
+        anonymous_session(),
+        multi_repo_snapshot(false),
+    );
+    assert_eq!(
+        get_detail(guarded_detail_router(state), "DIRTYCL").await,
+        StatusCode::OK
+    );
+}
