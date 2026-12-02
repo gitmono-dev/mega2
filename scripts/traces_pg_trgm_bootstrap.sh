@@ -33,6 +33,7 @@ fi
 python3 - "$MODE" <<'PY'
 import os
 import re
+import shutil
 import subprocess
 import sys
 from urllib.parse import unquote, urlparse
@@ -58,15 +59,19 @@ env.update({
 quoted_role = '"' + role.replace('"', '""') + '"'
 
 def psql(sql: str) -> str:
-    proc = subprocess.run(
-        [
-            "timeout", "30",
+    if shutil.which("psql"):
+        cmd = ["timeout", "30", "psql", "-v", "ON_ERROR_STOP=1", "-At", "-c", sql]
+    else:
+        cmd = [
+            "timeout", "180",
             "docker", "run", "--rm", "--network", "host",
             "-e", "PGHOST", "-e", "PGPORT", "-e", "PGUSER",
             "-e", "PGPASSWORD", "-e", "PGDATABASE", "-e", "PGCONNECT_TIMEOUT",
             "postgres:18.7-alpine3.24",
             "psql", "-v", "ON_ERROR_STOP=1", "-At", "-c", sql,
-        ],
+        ]
+    proc = subprocess.run(
+        cmd,
         env=env,
         text=True,
         capture_output=True,
