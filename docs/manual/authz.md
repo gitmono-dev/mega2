@@ -112,7 +112,7 @@ Cookie / CORS 要点（与 website-auth.md §1 一致）：默认按优先级尝
 | 值班 owner | 通知渠道与具名值班 owner 登记于附录「部署登记表」；未登记不得进入 shadow |
 | go 判据 | 窗口达标 + 分诊清零 + 上文 enforce 前提清单 |
 
-shadow 日志取证：结构化字段含 `event=authz_would_deny`（以及上表告警事件名）；禁止把 token/cookie 原文写入证据。
+shadow 日志取证：结构化字段含 `event=authz_would_deny`（HTTP 共享入口 `authorize_http_action` 同步区分 `reason=request_scope_denied` / `cedar_denied` / `unknown_link` / `store_dirty` / `store_not_built` 与上表告警事件名）；禁止把 token/cookie 原文写入证据。
 
 ### Kill Switch（紧急改回 off）
 

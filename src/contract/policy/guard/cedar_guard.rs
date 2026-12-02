@@ -15,9 +15,10 @@ use crate::{
     contract::policy::{
         ActionEnum,
         builder::EntitySnapshot,
-        context::CedarContext,
+        context::{CedarContext, evaluate_additive_path_action},
         enforcement::{Enforcement, EnforcementDecision, decide},
         resource::resolve_resource,
+        scope::RequestScope,
         util::SaturnEUid,
     },
 };
@@ -247,6 +248,120 @@ pub fn decide_guard(
         EnforcementDecision::Deny => Err(authorization_denied(
             principal_id,
             action,
+            MegaError::Other("not authorized for this operation".to_owned()),
+        )),
+    }
+}
+
+/// Single authoritative synchronous HTTP authorization entry point (ADR-CPS-02, CPS-10).
+///
+/// Enforces `RequestScope` first, then evaluates Cedar using the shared cached
+/// `evaluate_additive_path_action` engine along the canonical ancestor chain.
+/// Honors `off` / `shadow` / `enforce` states and fails closed on dirty/missing
+/// snapshots, `UnknownLink`, invalid paths, or denied scope/Cedar verdicts.
+pub fn authorize_http_action(
+    state: &MonoApiServiceState,
+    principal_type: &str,
+    principal_id: &str,
+    action: ActionEnum,
+    resource: &GuardResource,
+    scope: &RequestScope,
+) -> Result<(), ApiError> {
+    let enforcement =
+        Enforcement::parse(&state.storage.config().cedar.enforcement).ok_or_else(|| {
+            ApiError::with_status(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                MegaError::Other("invalid cedar.enforcement".to_owned()),
+            )
+        })?;
+
+    if !enforcement.builds() {
+        return Ok(());
+    }
+
+    let action_name = action.to_string();
+
+    if state.entity_store.is_dirty() {
+        if enforcement.records_would_deny() {
+            tracing::warn!(
+                event = "authz_would_deny",
+                principal = %principal_id,
+                principal_type = %principal_type,
+                action = %action_name,
+                resource = %resource.label(),
+                reason = "store_dirty",
+                "would-deny recorded: this request would be denied under enforce"
+            );
+        }
+        return match decide(enforcement, true, true) {
+            EnforcementDecision::Allow => Ok(()),
+            EnforcementDecision::Deny => Err(authorization_denied(
+                principal_id,
+                &action_name,
+                MegaError::Other("authorization store is dirty".to_owned()),
+            )),
+        };
+    }
+
+    let Some(snapshot) = state.entity_store.snapshot() else {
+        return decide_without_snapshot(
+            enforcement,
+            principal_type,
+            principal_id,
+            &action_name,
+            resource,
+        );
+    };
+
+    let (would_deny, deny_reason) = match resource {
+        GuardResource::UnknownLink(_) => (true, "unknown_link"),
+        GuardResource::Path(path) => {
+            if !scope.allows(action, path) {
+                (true, "request_scope_denied")
+            } else {
+                match guard_euids(principal_type, principal_id, &action_name) {
+                    None => (true, "invalid_euid"),
+                    Some((principal, action_euid)) => {
+                        match evaluate_additive_path_action(
+                            &snapshot,
+                            &principal,
+                            &action_euid,
+                            path,
+                        ) {
+                            Ok(true) => (false, ""),
+                            Ok(false) => (true, "cedar_denied"),
+                            Err(error) => {
+                                tracing::error!(
+                                    event = "authz_policy_engine_error",
+                                    error = %error,
+                                    "policy engine unavailable; treating as would-deny"
+                                );
+                                (true, "policy_engine_error")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    };
+
+    if enforcement.records_would_deny() && would_deny {
+        tracing::warn!(
+            event = "authz_would_deny",
+            principal = %principal_id,
+            principal_type = %principal_type,
+            action = %action_name,
+            resource = %resource.label(),
+            reason = %deny_reason,
+            "would-deny recorded: this request would be denied under enforce"
+        );
+    }
+
+    match decide(enforcement, would_deny, snapshot.store().is_empty()) {
+        EnforcementDecision::Allow => Ok(()),
+        EnforcementDecision::Deny => Err(authorization_denied(
+            principal_id,
+            &action_name,
             MegaError::Other("not authorized for this operation".to_owned()),
         )),
     }
@@ -1018,6 +1133,322 @@ mod tests {
         assert_eq!(
             result,
             Some((ActionEnum::EditChangeList, "path/subpath".to_string()))
+        );
+    }
+
+    fn cps10_state(mode: &str, multi_repo: bool) -> MonoApiServiceState {
+        use std::sync::Arc;
+
+        use crate::{
+            ceres::api_service::cache::GitObjectCache,
+            contract::policy::entitystore::SharedEntityStore, jupiter::storage::Storage,
+        };
+
+        let mut storage = Storage::mock();
+        let mut cfg = (*storage.config).clone();
+        cfg.cedar.enforcement = mode.to_owned();
+        let cfg = Arc::new(cfg);
+        storage.config_handle = crate::config::reload::ConfigHandle::from_arc(cfg.clone());
+        storage.config = cfg;
+
+        let entity_store = Arc::new(SharedEntityStore::new());
+        if multi_repo {
+            let json = serde_json::json!({
+                "users": {
+                    r#"User::"root-maint""#: {
+                        "euid": r#"User::"root-maint""#,
+                        "parents": [r#"UserGroup::"matainer""#]
+                    },
+                    r#"User::"sub-a-maint""#: {
+                        "euid": r#"User::"sub-a-maint""#,
+                        "parents": [r#"UserGroup::"sub_a_maint""#]
+                    },
+                    r#"User::"root-reader""#: {
+                        "euid": r#"User::"root-reader""#,
+                        "parents": [r#"UserGroup::"reader""#]
+                    }
+                },
+                "repos": {
+                    r#"Repository::"/""#: {
+                        "euid": r#"Repository::"/""#,
+                        "is_private": true,
+                        "admins": r#"UserGroup::"admin""#,
+                        "maintainers": r#"UserGroup::"matainer""#,
+                        "readers": r#"UserGroup::"reader""#,
+                        "parents": []
+                    },
+                    r#"Repository::"/project/a""#: {
+                        "euid": r#"Repository::"/project/a""#,
+                        "is_private": true,
+                        "admins": r#"UserGroup::"sub_a_admin""#,
+                        "maintainers": r#"UserGroup::"sub_a_maint""#,
+                        "readers": r#"UserGroup::"sub_a_reader""#,
+                        "parents": []
+                    },
+                    r#"Repository::"/project/b""#: {
+                        "euid": r#"Repository::"/project/b""#,
+                        "is_private": true,
+                        "admins": r#"UserGroup::"sub_b_admin""#,
+                        "maintainers": r#"UserGroup::"sub_b_maint""#,
+                        "readers": r#"UserGroup::"sub_b_reader""#,
+                        "parents": []
+                    }
+                },
+                "user_groups": {
+                    r#"UserGroup::"admin""#: { "euid": r#"UserGroup::"admin""#, "parents": [r#"UserGroup::"matainer""#] },
+                    r#"UserGroup::"matainer""#: { "euid": r#"UserGroup::"matainer""#, "parents": [r#"UserGroup::"reader""#] },
+                    r#"UserGroup::"reader""#: { "euid": r#"UserGroup::"reader""#, "parents": [] },
+                    r#"UserGroup::"sub_a_admin""#: { "euid": r#"UserGroup::"sub_a_admin""#, "parents": [r#"UserGroup::"sub_a_maint""#] },
+                    r#"UserGroup::"sub_a_maint""#: { "euid": r#"UserGroup::"sub_a_maint""#, "parents": [r#"UserGroup::"sub_a_reader""#] },
+                    r#"UserGroup::"sub_a_reader""#: { "euid": r#"UserGroup::"sub_a_reader""#, "parents": [] },
+                    r#"UserGroup::"sub_b_admin""#: { "euid": r#"UserGroup::"sub_b_admin""#, "parents": [r#"UserGroup::"sub_b_maint""#] },
+                    r#"UserGroup::"sub_b_maint""#: { "euid": r#"UserGroup::"sub_b_maint""#, "parents": [r#"UserGroup::"sub_b_reader""#] },
+                    r#"UserGroup::"sub_b_reader""#: { "euid": r#"UserGroup::"sub_b_reader""#, "parents": [] }
+                },
+                "changelists": {},
+                "issues": {}
+            })
+            .to_string();
+            entity_store.swap(&json).expect("swap multi-repo snapshot");
+        }
+
+        MonoApiServiceState {
+            session_store: BrowserSessionStore::Counting(CountingSessionStore::new(vec![])),
+            git_object_cache: Arc::new(GitObjectCache {
+                connection: ::redis::aio::ConnectionManager::new_lazy_with_config(
+                    ::redis::Client::open("redis://127.0.0.1:6379").expect("open redis client"),
+                    ::redis::aio::ConnectionManagerConfig::new(),
+                )
+                .expect("lazy connection manager"),
+                prefix: "cps10-test".to_owned(),
+            }),
+            listen_addr: "http://127.0.0.1:0".to_owned(),
+            entity_store,
+            storage,
+        }
+    }
+
+    fn capture_warn_logs<F: Fn()>(f: F) -> String {
+        use std::{
+            io::Write,
+            sync::{Arc, Mutex},
+        };
+
+        #[derive(Clone)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+
+        impl Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("lock").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // Warm up callsite registration before attaching scoped subscriber.
+        f();
+
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let writer_buf = Arc::clone(&buf);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || BufWriter(Arc::clone(&writer_buf)))
+            .finish();
+        tracing::subscriber::with_default(subscriber, || {
+            tracing::callsite::rebuild_interest_cache();
+            f();
+        });
+        String::from_utf8(buf.lock().expect("lock").clone()).expect("utf8")
+    }
+
+    #[tokio::test]
+    async fn authorize_http_action_enforce_scope_403() {
+        use std::collections::HashSet;
+
+        use crate::contract::policy::scope::CanonicalPathPrefix;
+
+        let state = cps10_state("enforce", true);
+        let scope = RequestScope::restricted(
+            HashSet::from([ActionEnum::PushRepo]),
+            vec![CanonicalPathPrefix::new("/project/a").expect("prefix")],
+        );
+        let err = authorize_http_action(
+            &state,
+            "User",
+            "root-maint",
+            ActionEnum::PushRepo,
+            &GuardResource::Path("/project/b/file.rs".to_owned()),
+            &scope,
+        )
+        .expect_err("scope mismatch must deny under enforce");
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn authorize_http_action_enforce_cedar_403() {
+        let state = cps10_state("enforce", true);
+        let err = authorize_http_action(
+            &state,
+            "User",
+            "sub-a-maint",
+            ActionEnum::PushRepo,
+            &GuardResource::Path("/project/b/file.rs".to_owned()),
+            &RequestScope::Unconstrained,
+        )
+        .expect_err("Cedar denial on sibling path must return 403 under enforce");
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn authorize_http_action_additive_ancestor_allows() {
+        use std::collections::HashSet;
+
+        use crate::contract::policy::scope::CanonicalPathPrefix;
+
+        let state = cps10_state("enforce", true);
+        let scope = RequestScope::restricted(
+            HashSet::from([ActionEnum::PushRepo]),
+            vec![CanonicalPathPrefix::new("/project/a").expect("prefix")],
+        );
+        assert!(
+            authorize_http_action(
+                &state,
+                "User",
+                "root-maint",
+                ActionEnum::PushRepo,
+                &GuardResource::Path("/project/a/src/lib.rs".to_owned()),
+                &scope,
+            )
+            .is_ok()
+        );
+        assert!(
+            authorize_http_action(
+                &state,
+                "User",
+                "sub-a-maint",
+                ActionEnum::PushRepo,
+                &GuardResource::Path("/project/a/src/lib.rs".to_owned()),
+                &scope,
+            )
+            .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn authorize_http_action_shadow_scope_allows() {
+        use std::collections::HashSet;
+
+        use crate::contract::policy::scope::CanonicalPathPrefix;
+
+        let state = cps10_state("shadow", true);
+        let scope = RequestScope::restricted(
+            HashSet::from([ActionEnum::ViewRepo]),
+            vec![CanonicalPathPrefix::new("/project/a").expect("prefix")],
+        );
+        assert!(
+            authorize_http_action(
+                &state,
+                "User",
+                "root-maint",
+                ActionEnum::PushRepo,
+                &GuardResource::Path("/project/a".to_owned()),
+                &scope,
+            )
+            .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn authorize_http_action_shadow_cedar_allows() {
+        let state = cps10_state("shadow", true);
+        assert!(
+            authorize_http_action(
+                &state,
+                "User",
+                "root-reader",
+                ActionEnum::PushRepo,
+                &GuardResource::Path("/project/a".to_owned()),
+                &RequestScope::Unconstrained,
+            )
+            .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn authorize_http_action_shadow_scope_emits_would_deny_log() {
+        use std::collections::HashSet;
+
+        use crate::contract::policy::scope::CanonicalPathPrefix;
+
+        let state = cps10_state("shadow", true);
+        let scope = RequestScope::restricted(
+            HashSet::from([ActionEnum::ViewRepo]),
+            vec![CanonicalPathPrefix::new("/project/a").expect("prefix")],
+        );
+        let logs = capture_warn_logs(|| {
+            let res = authorize_http_action(
+                &state,
+                "User",
+                "root-maint",
+                ActionEnum::PushRepo,
+                &GuardResource::Path("/project/a".to_owned()),
+                &scope,
+            );
+            assert!(res.is_ok());
+        });
+        assert!(
+            logs.contains("authz_would_deny"),
+            "expected authz_would_deny log on shadow scope denial, got: {logs}"
+        );
+        assert!(
+            logs.contains("request_scope_denied"),
+            "expected request_scope_denied reason, got: {logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn authorize_http_action_shadow_cedar_emits_would_deny_log() {
+        let state = cps10_state("shadow", true);
+        let logs = capture_warn_logs(|| {
+            let res = authorize_http_action(
+                &state,
+                "User",
+                "root-reader",
+                ActionEnum::PushRepo,
+                &GuardResource::Path("/project/a".to_owned()),
+                &RequestScope::Unconstrained,
+            );
+            assert!(res.is_ok());
+        });
+        assert!(
+            logs.contains("authz_would_deny"),
+            "expected authz_would_deny log on shadow Cedar denial, got: {logs}"
+        );
+        assert!(
+            logs.contains("cedar_denied"),
+            "expected cedar_denied reason, got: {logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn authorize_http_action_off_allows() {
+        use std::collections::HashSet;
+
+        let state = cps10_state("off", false);
+        let empty_scope = RequestScope::restricted(HashSet::new(), vec![]);
+        assert!(
+            authorize_http_action(
+                &state,
+                "User",
+                "nobody",
+                ActionEnum::DeleteRepo,
+                &GuardResource::Path("/".to_owned()),
+                &empty_scope,
+            )
+            .is_ok()
         );
     }
 }

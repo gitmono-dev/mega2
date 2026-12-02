@@ -940,7 +940,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 在 `cedar_guard.rs` 提供唯一权威的同步授权函数 `authorize_http_action`（复用 `CPS-03` 的 `RequestScope` 与 `CPS-16` 的 `evaluate_additive_path_action`），将 `shadow` 放行与 `authz_would_deny` 日志输出作为两条独立单谓词 AC 验收，供后续全部 HTTP 写路由与 `ensure_admin` 复用（`cedar_guard` 中间件接入 `Option<Extension<RequestScope>>` 与 `/cl/*` 回归已拆出至 `CPS-29`）。
 
@@ -956,24 +956,24 @@
 
 **Acceptance criteria:**
 
-- [ ] `cedar_guard.rs` 公开提供同步函数 `pub fn authorize_http_action(state, principal_type, principal_id, action, resource, scope) -> Result<(), ApiError>`，经 `RequestScope` 与 `evaluate_additive_path_action` 求值
-- [ ] `authorize_http_action` 在 `enforce` 下当 `scope` 或 Cedar 拒绝时返回 `403`
-- [ ] `authorize_http_action` 在 `enforce` 下当目标路径或其祖先具权且 `scope` 允许时放行
-- [ ] `authorize_http_action` 在 `shadow` 下当 `scope` 或 Cedar 拒绝时维持放行
-- [ ] `authorize_http_action` 在 `shadow` 下当 `scope` 或 Cedar 拒绝时输出 `authz_would_deny` 观测日志
-- [ ] `authorize_http_action` 在 `off` 下维持放行
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md`、`docs/manual/authz.en.md` 与 `docs/refactoring/contract.md` 登记 `authorize_http_action` 契约与 `shadow` 日志语义
+- [x] `cedar_guard.rs` 公开提供同步函数 `pub fn authorize_http_action(state, principal_type, principal_id, action, resource, scope) -> Result<(), ApiError>`，经 `RequestScope` 与 `evaluate_additive_path_action` 求值
+- [x] `authorize_http_action` 在 `enforce` 下当 `scope` 或 Cedar 拒绝时返回 `403`
+- [x] `authorize_http_action` 在 `enforce` 下当目标路径或其祖先具权且 `scope` 允许时放行
+- [x] `authorize_http_action` 在 `shadow` 下当 `scope` 或 Cedar 拒绝时维持放行
+- [x] `authorize_http_action` 在 `shadow` 下当 `scope` 或 Cedar 拒绝时输出 `authz_would_deny` 观测日志
+- [x] `authorize_http_action` 在 `off` 下维持放行
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md`、`docs/manual/authz.en.md` 与 `docs/refactoring/contract.md` 登记 `authorize_http_action` 契约与 `shadow` 日志语义
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'contract::policy::guard::cedar_guard::tests'`（新增具名用例 `(new)`：`authorize_http_action_enforce_scope_403`、`authorize_http_action_enforce_cedar_403`、`authorize_http_action_additive_ancestor_allows`、`authorize_http_action_shadow_scope_allows`、`authorize_http_action_shadow_cedar_allows`、`authorize_http_action_shadow_scope_emits_would_deny_log`、`authorize_http_action_shadow_cedar_emits_would_deny_log`、`authorize_http_action_off_allows`，断言非零通过）
-- [ ] 函数体限定三分支 `rg` 零命中守卫确认 `authorize_http_action` 内部零 `CedarContext::new` 调用：
+- [x] `source .env.test && cargo test -p mega2 --lib 'contract::policy::guard::cedar_guard::tests'`（新增具名用例 `(new)`：`authorize_http_action_enforce_scope_403`、`authorize_http_action_enforce_cedar_403`、`authorize_http_action_additive_ancestor_allows`、`authorize_http_action_shadow_scope_allows`、`authorize_http_action_shadow_cedar_allows`、`authorize_http_action_shadow_scope_emits_would_deny_log`、`authorize_http_action_shadow_cedar_emits_would_deny_log`、`authorize_http_action_off_allows`，断言非零通过）
+- [x] 函数体限定三分支 `rg` 零命中守卫确认 `authorize_http_action` 内部零 `CedarContext::new` 调用：
   ```bash
   body="$(awk '/^pub fn authorize_http_action\(/{f=1} f{print} f&&/^}/{exit}' src/contract/policy/guard/cedar_guard.rs)"
   [ -n "$body" ] || { echo "ERROR: authorize_http_action not found"; exit 2; }
   if rg -n 'CedarContext::new' <<< "$body"; then echo "FAIL: CedarContext::new called"; exit 1; else rc=$?; [ "$rc" -eq 1 ] || exit "$rc"; echo "OK: zero hits"; fi
   ```
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/contract/policy/guard/cedar_guard.rs`（断言退出码 `0`）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/contract/policy/guard/cedar_guard.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-03`
 
@@ -2757,7 +2757,8 @@ done
 | `CPS-02` | `2026-12-02 10:45:30 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::resource::tests` 12/12（0 ignored）；`GC-11` `resource.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/refactoring/contract.md` 已同步 | `44529458ad3671c16412692edaf67ac5d7613774` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 | `CPS-16` | `2026-12-02 10:52:00 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::context::tests` 6/6（0 ignored）；`evaluate_additive_path_action` 零 `as_entities` 命中 OK；`GC-11` `context.rs` full rc=0（`:49` `.unwrap()` 清零）；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 与 `docs/refactoring/contract.md` 已同步 | `60aba2f4bb08f11400e66b2773cfa8beedc6b82e` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 | `CPS-13` | `2026-12-02 10:58:10 UTC` | `PASS`（0 P0 / 0 P1） | `contract::git_protocol::tests` 26/26（0 ignored）、`ceres::traces::auth::tests` 30/30（0 ignored）；`CedarContext::new` 零命中 OK；`GC-11` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `c9ff425e188f98c966542b15eb1ffe8899ebb609` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
-| `CPS-03` | `2026-12-02 11:05:10 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::scope::tests` 7/7（0 ignored）；`GC-11` `scope.rs`/`mod.rs` full rc=0；新文件与 diff 零 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/refactoring/contract.md` 已同步 | 本地提交（见 `libra log`） | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-03` | `2026-12-02 11:05:10 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::scope::tests` 7/7（0 ignored）；`GC-11` `scope.rs`/`mod.rs` full rc=0；新文件与 diff 零 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/refactoring/contract.md` 已同步 | `1e17bd4aa2025b0e0131018b7eb05a0c5d023c74` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-10` | `2026-12-02 11:19:21 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::guard::cedar_guard::tests` 33/33（0 ignored，含 8 个 `authorize_http_action_*` 新用例）；函数体 `CedarContext::new` 零命中 OK；`GC-11` `cedar_guard.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 与 `docs/refactoring/contract.md` 已同步 | 本地提交（见 `libra log`） | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 
 ## Review log
 

@@ -112,7 +112,7 @@ Consistent with the plan's "Milestone acceptance and rollback" / "shadow→enfor
 | On-call owner | The notification channel and a named on-call owner are recorded in the appendix "Deployment registry"; shadow must not start until they are recorded |
 | go criterion | Window met + triage cleared + the enforce prerequisites above |
 
-Shadow log evidence: structured fields include `event=authz_would_deny` (and the alert event names in the table above); never put raw tokens/cookies into evidence.
+Shadow log evidence: structured fields include `event=authz_would_deny` (the shared HTTP authorization entry `authorize_http_action` records `reason=request_scope_denied` / `cedar_denied` / `unknown_link` / `store_dirty` / `store_not_built`, alongside the alert event names in the table above); never put raw tokens/cookies into evidence.
 
 ### Kill Switch (emergency switch back to off)
 
