@@ -536,9 +536,16 @@ async fn save_edit(
     state: State<MonoApiServiceState>,
     headers: HeaderMap,
     MaybeWriteActor(actor): MaybeWriteActor,
+    scope: Option<Extension<RequestScope>>,
     Json(mut payload): Json<EditFilePayload>,
 ) -> Result<Json<CommonResult<EditFileResult>>, ApiError> {
     let requester = write_requester(&state, &headers, actor.as_ref(), &payload.path)?;
+    authorize_review_push_repo(
+        &state,
+        requester.as_deref(),
+        join_entry_target(&payload.path, ""),
+        scope.map(|Extension(inner)| inner),
+    )?;
     bind_review_author(&state, actor.as_ref(), &mut payload.author_username);
     if state.storage.config().monorepo.push_policy != PushPolicy::Trunk
         && matches!(payload.mode, EditCLMode::TryReuse(Some(_)))
@@ -1668,6 +1675,284 @@ mod tests {
         )
         .await;
         assert!(res.is_ok(), "trunk delete must succeed: {res:?}");
+    }
+
+    async fn seed_trunk_file(state: &MonoApiServiceState, dir_path: &str, name: &str) {
+        use std::{sync::Arc, time::Duration};
+
+        use axum::http::{HeaderValue, header::AUTHORIZATION};
+
+        use crate::config::{PushAuth, PushTokenConfig};
+
+        seed_provisioned_dir(state, dir_path).await;
+        let mut seed_storage = state.storage.clone();
+        let mut cfg = (*seed_storage.config()).clone();
+        cfg.monorepo.push_policy = PushPolicy::Trunk;
+        cfg.git.push_auth = Some(PushAuth::Token);
+        cfg.git.push_tokens = vec![PushTokenConfig {
+            name: "seed-file-bot".to_owned(),
+            token: "seed-secret".to_owned(),
+            paths: Some(vec!["/project".to_owned()]),
+        }];
+        let cfg = Arc::new(cfg);
+        seed_storage.config_handle = crate::config::reload::ConfigHandle::from_arc(cfg.clone());
+        seed_storage.config = cfg.clone();
+        seed_storage.push_queue_service =
+            crate::jupiter::service::push_queue_service::PushQueueService::new(
+                seed_storage.mono_storage().base.clone(),
+                PushPolicy::Trunk,
+            )
+            .with_timeouts(Duration::from_secs(30), Duration::from_millis(20))
+            .with_max_push_commits(cfg.monorepo.max_push_commits)
+            .with_native_publication(cfg.mst2.publication_enabled);
+        let seed_state = MonoApiServiceState {
+            storage: seed_storage,
+            ..state.clone()
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer seed-secret"),
+        );
+        let _ = create_entry(
+            State(seed_state),
+            headers,
+            MaybeWriteActor(None),
+            None,
+            Json(sample_create_entry(dir_path, name)),
+        )
+        .await
+        .expect("seed trunk file");
+    }
+
+    fn sample_edit_payload(path: &str) -> EditFilePayload {
+        EditFilePayload {
+            path: path.to_owned(),
+            content: "updated content\n".to_owned(),
+            commit_message: "test edit save".to_owned(),
+            author_email: None,
+            author_username: None,
+            skip_build: true,
+            mode: EditCLMode::ForceCreate,
+        }
+    }
+
+    #[tokio::test]
+    async fn edit_save_enforce_denies_reader_403() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = review_preview_state(temp.path(), "enforce", false).await;
+        let err = save_edit(
+            State(state),
+            HeaderMap::new(),
+            MaybeWriteActor(Some(preview_login_user("root-reader"))),
+            None,
+            Json(sample_edit_payload("/project/a/readme.md")),
+        )
+        .await
+        .expect_err("reader must be denied under enforce");
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn edit_save_enforce_403_zero_tree_mutation() {
+        use sea_orm::{ConnectionTrait, Statement};
+
+        use crate::jupiter::storage::base_storage::StorageConnector;
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = review_preview_state(temp.path(), "enforce", true).await;
+        seed_trunk_file(&state, "/project/a", "readme.md").await;
+        let cl_storage = state.storage.cl_storage();
+        let conn = cl_storage.get_connection();
+        let before_refs: i64 = conn
+            .query_one_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT count(*) FROM mega_refs".to_owned(),
+            ))
+            .await
+            .expect("query refs")
+            .expect("count row")
+            .try_get_by_index(0)
+            .expect("count");
+        let before_cls: i64 = conn
+            .query_one_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT count(*) FROM mega_cl".to_owned(),
+            ))
+            .await
+            .expect("query cls")
+            .expect("count row")
+            .try_get_by_index(0)
+            .expect("count");
+
+        let err = save_edit(
+            State(state.clone()),
+            HeaderMap::new(),
+            MaybeWriteActor(Some(preview_login_user("root-reader"))),
+            None,
+            Json(sample_edit_payload("/project/a/readme.md")),
+        )
+        .await
+        .expect_err("reader must receive 403");
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+
+        let after_refs: i64 = conn
+            .query_one_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT count(*) FROM mega_refs".to_owned(),
+            ))
+            .await
+            .expect("query refs after")
+            .expect("count row")
+            .try_get_by_index(0)
+            .expect("count");
+        let after_cls: i64 = conn
+            .query_one_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT count(*) FROM mega_cl".to_owned(),
+            ))
+            .await
+            .expect("query cls after")
+            .expect("count row")
+            .try_get_by_index(0)
+            .expect("count");
+        assert_eq!(after_refs, before_refs, "403 must not create new refs");
+        assert_eq!(after_cls, before_cls, "403 must not create new CLs");
+    }
+
+    #[tokio::test]
+    async fn edit_save_enforce_allows_maintainer() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = review_preview_state(temp.path(), "enforce", true).await;
+        seed_trunk_file(&state, "/project/a", "readme.md").await;
+
+        // Direct subpath maintainer on /project/a
+        let sub_res = save_edit(
+            State(state.clone()),
+            HeaderMap::new(),
+            MaybeWriteActor(Some(preview_login_user("proj-a-maint"))),
+            None,
+            Json(sample_edit_payload("/project/a/readme.md")),
+        )
+        .await;
+        assert!(
+            sub_res.is_ok(),
+            "subpath maintainer must be allowed: {sub_res:?}"
+        );
+
+        // Root ancestor maintainer editing under /project/a
+        let root_res = save_edit(
+            State(state),
+            HeaderMap::new(),
+            MaybeWriteActor(Some(preview_login_user("root-maint"))),
+            None,
+            Json(sample_edit_payload("/project/a/readme.md")),
+        )
+        .await;
+        assert!(
+            root_res.is_ok(),
+            "root ancestor maintainer must be allowed: {root_res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_save_off_allows() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = review_preview_state(temp.path(), "off", true).await;
+        seed_trunk_file(&state, "/project/a", "readme.md").await;
+        let res = save_edit(
+            State(state),
+            HeaderMap::new(),
+            MaybeWriteActor(Some(preview_login_user("root-reader"))),
+            None,
+            Json(sample_edit_payload("/project/a/readme.md")),
+        )
+        .await;
+        assert!(res.is_ok(), "off mode must allow reader: {res:?}");
+    }
+
+    #[tokio::test]
+    async fn edit_save_shadow_reader_allows() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = review_preview_state(temp.path(), "shadow", true).await;
+        seed_trunk_file(&state, "/project/a", "readme.md").await;
+        let _ = authorize_review_push_repo(
+            &state,
+            Some("root-reader"),
+            "/project/a/warmup.md".to_owned(),
+            None,
+        );
+
+        let (res, logs) = capture_preview_warn_logs_async(|| {
+            save_edit(
+                State(state),
+                HeaderMap::new(),
+                MaybeWriteActor(Some(preview_login_user("root-reader"))),
+                None,
+                Json(sample_edit_payload("/project/a/readme.md")),
+            )
+        })
+        .await;
+        assert!(
+            res.is_ok(),
+            "shadow mode must allow reader through save_edit: {res:?}"
+        );
+        assert!(
+            logs.iter()
+                .any(|l| l.contains("authz_would_deny") && l.contains("root-reader")),
+            "expected authz_would_deny log from save_edit under shadow, got: {logs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn edit_save_unauth_401() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = review_preview_state(temp.path(), "enforce", false).await;
+        let err = save_edit(
+            State(state),
+            HeaderMap::new(),
+            MaybeWriteActor(None),
+            None,
+            Json(sample_edit_payload("/project/a/readme.md")),
+        )
+        .await
+        .expect_err("anonymous must return 401 before Cedar");
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn edit_save_trunk_regression() {
+        use axum::http::{HeaderValue, header::AUTHORIZATION};
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = trunk_preview_state(temp.path(), vec!["/project".to_owned()]).await;
+        seed_trunk_file(&state, "/project/a", "readme.md").await;
+
+        let err = save_edit(
+            State(state.clone()),
+            HeaderMap::new(),
+            MaybeWriteActor(None),
+            None,
+            Json(sample_edit_payload("/project/a/readme.md")),
+        )
+        .await
+        .expect_err("missing trunk token must return 401");
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer trunk-secret"),
+        );
+        let res = save_edit(
+            State(state),
+            headers,
+            MaybeWriteActor(None),
+            None,
+            Json(sample_edit_payload("/project/a/readme.md")),
+        )
+        .await;
+        assert!(res.is_ok(), "trunk save_edit must succeed: {res:?}");
     }
 }
 
