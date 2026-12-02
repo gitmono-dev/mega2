@@ -141,6 +141,8 @@ async fn create_session(
     responses(
         (status = 200, body = CommonResult<ManifestResponse>),
         (status = 400, description = "Invalid manifest format or empty"),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Forbidden"),
         (status = 404, description = "Session not found"),
         (status = 409, description = "Invalid session status"),
     ),
@@ -150,8 +152,16 @@ async fn upload_manifest(
     user: LoginUser,
     Path(cl_link): Path<String>,
     state: State<MonoApiServiceState>,
+    scope: Option<Extension<RequestScope>>,
     Json(payload): Json<ManifestPayload>,
 ) -> Result<Json<CommonResult<ManifestResponse>>, ApiError> {
+    authorize_buck_cl(
+        &state,
+        &user.username,
+        &cl_link,
+        scope.map(|Extension(s)| s),
+    )
+    .await?;
     let response = state
         .monorepo()
         .process_buck_manifest(&user.username, &cl_link, payload)
@@ -971,6 +981,168 @@ mod tests {
         let cl_link = start_and_manifest(state.clone(), "proj-maint").await;
         let anon_state = with_user(&state, None);
         let resp = post_file(anon_state, &cl_link, None, Body::from(HELLO_BYTES.to_vec())).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // --- CPS-27: POST /buck/session/{cl_link}/manifest Cedar EditChangeList ---
+
+    async fn start_only(state: MonoApiServiceState, username: &str) -> String {
+        let cookie = format!("better-auth.session_token={username}");
+        let start_resp = post_start(state, "/org/project", Some(&cookie)).await;
+        assert_eq!(start_resp.status(), StatusCode::OK);
+        let start_bytes = to_bytes(start_resp.into_body(), 64 * 1024).await.unwrap();
+        let start_json: serde_json::Value =
+            serde_json::from_slice(&start_bytes).expect("parse start json");
+        start_json["data"]["cl_link"]
+            .as_str()
+            .expect("cl_link")
+            .to_owned()
+    }
+
+    async fn post_manifest(
+        state: MonoApiServiceState,
+        cl_link: &str,
+        cookie: Option<&str>,
+    ) -> axum::response::Response {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri(format!("/buck/session/{cl_link}/manifest"))
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(c) = cookie {
+            req = req.header(header::COOKIE, c);
+        }
+        buck_app(state)
+            .oneshot(
+                req.body(Body::from(
+                    serde_json::json!({
+                        "files": [{
+                            "path": "hello.txt",
+                            "size": HELLO_BYTES.len(),
+                            "hash": HELLO_SHA1
+                        }],
+                        "commit_message": "buck manifest test"
+                    })
+                    .to_string(),
+                ))
+                .expect("manifest request"),
+            )
+            .await
+            .expect("manifest responds")
+    }
+
+    #[tokio::test]
+    async fn buck_manifest_enforce_denies_unauthorized_403() {
+        let (_temp, _storage, state) = buck_cedar_state("enforce", Some("proj-maint")).await;
+        let cl_link = start_only(state.clone(), "proj-maint").await;
+
+        for username in ["root-reader", "other-maint"] {
+            let unauth_state = with_user(&state, Some(username));
+            let resp = post_manifest(
+                unauth_state,
+                &cl_link,
+                Some(&format!("better-auth.session_token={username}")),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "unauthorized {username} must get 403 on /buck/session/{{cl_link}}/manifest"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn buck_manifest_enforce_403_zero_state_write() {
+        let (_temp, storage, state) = buck_cedar_state("enforce", Some("proj-maint")).await;
+        let cl_link = start_only(state.clone(), "proj-maint").await;
+        let files_before = count_table_rows(&storage, "buck_session_file").await;
+        assert_eq!(files_before, 0);
+
+        let reader_state = with_user(&state, Some("root-reader"));
+        let resp = post_manifest(
+            reader_state,
+            &cl_link,
+            Some("better-auth.session_token=root-reader"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            count_table_rows(&storage, "buck_session_file").await,
+            files_before,
+            "403 rejection on /manifest must write zero buck_session_file rows"
+        );
+    }
+
+    #[tokio::test]
+    async fn buck_manifest_unknown_cl_fail_closed() {
+        let (_temp, _storage, state) = buck_cedar_state("enforce", Some("root-maint")).await;
+        let resp = post_manifest(
+            state,
+            "UNKNOWN2",
+            Some("better-auth.session_token=root-maint"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn buck_manifest_enforce_allows_maintainer() {
+        for username in ["proj-maint", "org-maint", "root-maint"] {
+            let (_temp, _storage, state) = buck_cedar_state("enforce", Some(username)).await;
+            let cl_link = start_only(state.clone(), username).await;
+            let resp = post_manifest(
+                state,
+                &cl_link,
+                Some(&format!("better-auth.session_token={username}")),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "maintainer/ancestor {username} must be allowed on /buck/session/{{cl_link}}/manifest"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn buck_manifest_off_allows() {
+        let (_temp, _storage, state) = buck_cedar_state("off", Some("root-reader")).await;
+        let cl_link = start_only(state.clone(), "root-reader").await;
+        let resp = post_manifest(
+            state,
+            &cl_link,
+            Some("better-auth.session_token=root-reader"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn buck_manifest_shadow_reader_allows() {
+        let (_temp, _storage, state) = buck_cedar_state("shadow", Some("root-reader")).await;
+        let cl_link = start_only(state.clone(), "root-reader").await;
+        let (resp, logs) = capture_buck_warn_logs_async(|| async {
+            post_manifest(
+                state,
+                &cl_link,
+                Some("better-auth.session_token=root-reader"),
+            )
+            .await
+        })
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            logs.contains("authz_would_deny"),
+            "shadow /buck/session/{{cl_link}}/manifest for reader must emit authz_would_deny, got: {logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn buck_manifest_unauth_401() {
+        let (_temp, _storage, state) = buck_cedar_state("enforce", Some("proj-maint")).await;
+        let cl_link = start_only(state.clone(), "proj-maint").await;
+        let anon_state = with_user(&state, None);
+        let resp = post_manifest(anon_state, &cl_link, None).await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 }
