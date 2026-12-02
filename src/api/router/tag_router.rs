@@ -372,11 +372,18 @@ async fn delete_tag(
     State(state): State<MonoApiServiceState>,
     headers: HeaderMap,
     MaybeWriteActor(actor): MaybeWriteActor,
+    scope: Option<Extension<RequestScope>>,
     Path(name): Path<String>,
     Query(query): Query<TagPathQuery>,
 ) -> Result<Json<CommonResult<DeleteTagResponse>>, ApiError> {
     let repo_path = normalize_tag_selector_path(query.path.as_deref()).to_string();
-    write_requester(&state, &headers, actor.as_ref(), &repo_path)?;
+    let requester = write_requester(&state, &headers, actor.as_ref(), &repo_path)?;
+    authorize_review_tag_push(
+        &state,
+        requester.as_deref(),
+        &repo_path,
+        scope.map(|Extension(inner)| inner),
+    )?;
     let api = state
         .api_handler(std::path::Path::new(&repo_path))
         .await
@@ -511,6 +518,7 @@ async fn tag_writes_call_write_requester() {
         State(state.clone()),
         HeaderMap::new(),
         MaybeWriteActor(None),
+        None,
         Path("lb04-v1".to_owned()),
         Query(TagPathQuery::default()),
     )
@@ -543,6 +551,7 @@ async fn tag_writes_call_write_requester() {
         State(state.clone()),
         headers.clone(),
         MaybeWriteActor(None),
+        None,
         Path("lb04-v1".to_owned()),
         Query(TagPathQuery::default()),
     )
@@ -993,5 +1002,283 @@ mod cedar_tests {
         )
         .await;
         assert!(res.is_ok(), "trunk POST /tags must succeed: {res:?}");
+    }
+
+    async fn seed_tag(state: &MonoApiServiceState, name: &str, path_context: Option<&str>) {
+        let _ = create_tag(
+            State(state.clone()),
+            HeaderMap::new(),
+            MaybeWriteActor(Some(user("root-maint"))),
+            None,
+            Json(tag_req(name, path_context)),
+        )
+        .await
+        .expect("seed tag");
+    }
+
+    #[tokio::test]
+    async fn delete_tag_enforce_denies_reader_403() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = review_tag_state(temp.path(), "enforce", false).await;
+        let err = delete_tag(
+            State(state),
+            HeaderMap::new(),
+            MaybeWriteActor(Some(user("root-reader"))),
+            None,
+            Path("v-del-denied".to_owned()),
+            Query(TagPathQuery {
+                path: Some("/project/a".to_owned()),
+            }),
+        )
+        .await
+        .expect_err("reader must get 403");
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn delete_tag_enforce_403_zero_db_delete() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = review_tag_state(temp.path(), "enforce", true).await;
+        seed_tag(&state, "v-keep", Some("/")).await;
+        let before = count_mega_tags(&state).await;
+        assert!(before >= 1, "seeded tag must exist");
+
+        let err = delete_tag(
+            State(state.clone()),
+            HeaderMap::new(),
+            MaybeWriteActor(Some(user("root-reader"))),
+            None,
+            Path("v-keep".to_owned()),
+            Query(TagPathQuery {
+                path: Some("/".to_owned()),
+            }),
+        )
+        .await
+        .expect_err("reader must get 403");
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+
+        let after = count_mega_tags(&state).await;
+        assert_eq!(after, before, "403 must not delete from mega_tag");
+    }
+
+    #[tokio::test]
+    async fn delete_tag_enforce_allows_maintainer() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = review_tag_state(temp.path(), "enforce", true).await;
+        seed_tag(&state, "v-sub-del", Some("/project/a")).await;
+        seed_tag(&state, "v-root-del", Some("/project/a")).await;
+
+        let sub_res = delete_tag(
+            State(state.clone()),
+            HeaderMap::new(),
+            MaybeWriteActor(Some(user("proj-a-maint"))),
+            None,
+            Path("v-sub-del".to_owned()),
+            Query(TagPathQuery {
+                path: Some("/project/a".to_owned()),
+            }),
+        )
+        .await;
+        assert!(
+            sub_res.is_ok(),
+            "subpath maintainer must be allowed: {sub_res:?}"
+        );
+
+        let root_res = delete_tag(
+            State(state),
+            HeaderMap::new(),
+            MaybeWriteActor(Some(user("root-maint"))),
+            None,
+            Path("v-root-del".to_owned()),
+            Query(TagPathQuery {
+                path: Some("/project/a".to_owned()),
+            }),
+        )
+        .await;
+        assert!(
+            root_res.is_ok(),
+            "root ancestor maintainer must be allowed: {root_res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_tag_off_allows() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = review_tag_state(temp.path(), "off", true).await;
+        seed_tag(&state, "v-off-del", Some("/")).await;
+        let res = delete_tag(
+            State(state),
+            HeaderMap::new(),
+            MaybeWriteActor(Some(user("root-reader"))),
+            None,
+            Path("v-off-del".to_owned()),
+            Query(TagPathQuery {
+                path: Some("/".to_owned()),
+            }),
+        )
+        .await;
+        assert!(res.is_ok(), "off mode must allow reader: {res:?}");
+    }
+
+    #[tokio::test]
+    async fn delete_tag_shadow_reader_allows() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = review_tag_state(temp.path(), "shadow", true).await;
+        seed_tag(&state, "v-shadow-del", Some("/")).await;
+        let _ = authorize_review_tag_push(&state, Some("root-reader"), "/", None);
+
+        let (res, logs) = capture_tag_warn_logs_async(|| {
+            delete_tag(
+                State(state),
+                HeaderMap::new(),
+                MaybeWriteActor(Some(user("root-reader"))),
+                None,
+                Path("v-shadow-del".to_owned()),
+                Query(TagPathQuery {
+                    path: Some("/".to_owned()),
+                }),
+            )
+        })
+        .await;
+        assert!(
+            res.is_ok(),
+            "shadow mode must allow reader through delete_tag: {res:?}"
+        );
+        assert!(
+            logs.iter()
+                .any(|l| l.contains("authz_would_deny") && l.contains("root-reader")),
+            "expected authz_would_deny log from delete_tag under shadow, got: {logs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_tag_query_path_selector() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = review_tag_state(temp.path(), "enforce", true).await;
+        seed_tag(&state, "v-sel-a", Some("/project/a")).await;
+
+        // Omitted / empty query.path falls back to "/" -> denied for proj-a-maint
+        for path in [None, Some(""), Some("   "), Some("/project/b")] {
+            let err = delete_tag(
+                State(state.clone()),
+                HeaderMap::new(),
+                MaybeWriteActor(Some(user("proj-a-maint"))),
+                None,
+                Path("v-sel-a".to_owned()),
+                Query(TagPathQuery {
+                    path: path.map(str::to_owned),
+                }),
+            )
+            .await
+            .expect_err("non-/project/a selector must deny proj-a-maint");
+            assert_eq!(err.status(), StatusCode::FORBIDDEN, "{path:?}");
+        }
+
+        // Exact ?path=/project/a -> allowed for proj-a-maint
+        let ok_res = delete_tag(
+            State(state),
+            HeaderMap::new(),
+            MaybeWriteActor(Some(user("proj-a-maint"))),
+            None,
+            Path("v-sel-a".to_owned()),
+            Query(TagPathQuery {
+                path: Some("/project/a".to_owned()),
+            }),
+        )
+        .await;
+        assert!(
+            ok_res.is_ok(),
+            "matching ?path=/project/a must allow proj-a-maint: {ok_res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_tag_unauth_401() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = review_tag_state(temp.path(), "enforce", false).await;
+        let err = delete_tag(
+            State(state),
+            HeaderMap::new(),
+            MaybeWriteActor(None),
+            None,
+            Path("v-unauth-del".to_owned()),
+            Query(TagPathQuery::default()),
+        )
+        .await
+        .expect_err("anonymous must get 401 before Cedar");
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn delete_tag_trunk_regression() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut config = crate::config::testing::isolated_config(temp.path().join("config"));
+        config.monorepo.push_policy = PushPolicy::Trunk;
+        config.cedar.enforcement = "enforce".to_owned();
+        config.git.push_auth = Some(PushAuth::Token);
+        config.git.push_tokens = vec![PushTokenConfig {
+            name: "cps22-trunk-ci".to_owned(),
+            token: "trunk-del-secret".to_owned(),
+            paths: Some(vec!["/project".to_owned()]),
+        }];
+        let mut storage =
+            crate::jupiter::tests::test_storage_with_config(temp.path(), config).await;
+        let git_service = crate::jupiter::service::git_service::GitService {
+            obj_storage: crate::jupiter::storage::object_storage::mock_object_storage(),
+        };
+        storage.git_service = git_service.clone();
+        storage.mono_service = crate::jupiter::service::mono_service::MonoService {
+            mono_storage: storage.mono_storage(),
+            git_service,
+        };
+        storage
+            .mono_service
+            .init_monorepo(&storage.config().monorepo)
+            .await
+            .expect("init_monorepo");
+        let redis_url =
+            std::env::var("MEGA_REDIS__URL").unwrap_or_else(|_| "redis://127.0.0.1:16379".into());
+        let state = MonoApiServiceState {
+            session_store: BrowserSessionStore::Counting(CountingSessionStore::new(vec![Ok(None)])),
+            git_object_cache: Arc::new(GitObjectCache {
+                connection: ::redis::aio::ConnectionManager::new(
+                    ::redis::Client::open(redis_url).expect("open redis client"),
+                )
+                .await
+                .expect("redis connection"),
+                prefix: String::new(),
+            }),
+            listen_addr: "http://127.0.0.1:0".to_owned(),
+            entity_store: Arc::new(SharedEntityStore::new()),
+            storage,
+        };
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer trunk-del-secret"),
+        );
+        let _ = create_tag(
+            State(state.clone()),
+            headers.clone(),
+            MaybeWriteActor(None),
+            None,
+            Json(tag_req("v-trunk-del", Some("/project"))),
+        )
+        .await
+        .expect("seed trunk tag");
+
+        let res = delete_tag(
+            State(state),
+            headers,
+            MaybeWriteActor(None),
+            None,
+            Path("v-trunk-del".to_owned()),
+            Query(TagPathQuery {
+                path: Some("/project".to_owned()),
+            }),
+        )
+        .await;
+        assert!(res.is_ok(), "trunk DELETE /tags must succeed: {res:?}");
     }
 }
