@@ -2361,7 +2361,7 @@
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（发版前独立审计卡 `no-release`；待 `CPS-08` 消费并推送发版绿灯后升为 `done / complete`）
 
 **Description:** 在 27 张代码成员卡全部完成本地验收后、`CPS-08` 版本递增前，逐项执行 `ADR-CPS-04` 8 个表面的旧/新行为书面兼容性审计，正向验证 `config/config-review.toml` 保持 `enforcement = "off"` 并通过 `config validate`，汇总书面确认 `REL-CPS-01` 适用 `patch` 版本增量（任一表面不满足则立即阻断 `CPS-08`）。
 
@@ -2378,26 +2378,26 @@
 
 **Acceptance criteria:**
 
-- [ ] 出具 `ADR-CPS-04` 表面 ① 书面兼容审计（已有 `off`/`shadow`/`enforce` 部署行为变化）
-- [ ] 出具 `ADR-CPS-04` 表面 ② 书面兼容审计（`/.mega_cedar.json` `repos` 主动校验缺失/非法 `euid`、`/` 开头 EUID 校验与遗留非 `/` EUID 告警跳过）
-- [ ] 出具 `ADR-CPS-04` 表面 ③ 书面兼容审计（`RoleProjection` `#[serde(default)]` 历史反序列化兼容与历史含非根基线出现 `DiffVerdict::Match` 伴随 `role_differences`/`closure_count` 变化的运维说明评估）
-- [ ] 出具 `ADR-CPS-04` 表面 ④ 书面兼容审计（`ensure_admin` 全仓 6 域 23 处路由在 `enforce` 切至根仓 `AddAdmin`，`off`/`shadow` 保持旧判定）
-- [ ] 出具 `ADR-CPS-04` 表面 ⑤ 书面兼容审计（`artifacts_router` 移除二次解码在 review 与 `trunk` 对非法与双重编码改返 `400`，合法单次编码与 `artifact_sets.repo` 无前导 `/` 键零变化）
-- [ ] 出具 `ADR-CPS-04` 表面 ⑥ 书面兼容审计（`/cl/*` 维持 `OptionalSessionUser`/`LoginUser`，各写门与 23 处 `ensure_admin`——逐一列明 5 处 `WriteActor` 与 18 处 `LoginUser`——均维持先 `401` 后 `403`）
-- [ ] 出具 `ADR-CPS-04` 表面 ⑦ 书面兼容审计（`buck_router` 4 条写路由均按 `EditChangeList` 在 `enforce` 新增 `403`，`off`/`shadow` 零变化）
-- [ ] 出具 `ADR-CPS-04` 表面 ⑧ 书面兼容审计（退役 `merge-queue` `/cancel-all` 与 `/remove/{cl_link}` 维持 `410`，review 未挂载 `/path/provision` 维持 `404`）
-- [ ] 汇总 8 表面审计结论，书面确认 `REL-CPS-01` 适用 `patch` 版本增量（任一表面不满足则阻断 `CPS-08`，先修设计或取得用户 `minor` 决策）
-- [ ] `config/config-review.toml` 正向断言保持 `enforcement = "off"`
-- [ ] `config/config-review.toml` 通过 `cargo run -p mega2 -- --config config/config-review.toml config validate` 校验
+- [x] 出具 `ADR-CPS-04` 表面 ① 书面兼容审计（已有 `off`/`shadow`/`enforce` 部署行为变化）
+- [x] 出具 `ADR-CPS-04` 表面 ② 书面兼容审计（`/.mega_cedar.json` `repos` 主动校验缺失/非法 `euid`、`/` 开头 EUID 校验与遗留非 `/` EUID 告警跳过）
+- [x] 出具 `ADR-CPS-04` 表面 ③ 书面兼容审计（`RoleProjection` `#[serde(default)]` 历史反序列化兼容与历史含非根基线出现 `DiffVerdict::Match` 伴随 `role_differences`/`closure_count` 变化的运维说明评估）
+- [x] 出具 `ADR-CPS-04` 表面 ④ 书面兼容审计（`ensure_admin` 全仓 6 域 23 处路由在 `enforce` 切至根仓 `AddAdmin`，`off`/`shadow` 保持旧判定）
+- [x] 出具 `ADR-CPS-04` 表面 ⑤ 书面兼容审计（`artifacts_router` 移除二次解码在 review 与 `trunk` 对非法与双重编码改返 `400`，合法单次编码与 `artifact_sets.repo` 无前导 `/` 键零变化）
+- [x] 出具 `ADR-CPS-04` 表面 ⑥ 书面兼容审计（`/cl/*` 维持 `OptionalSessionUser`/`LoginUser`，各写门与 23 处 `ensure_admin`——逐一列明 5 处 `WriteActor` 与 18 处 `LoginUser`——均维持先 `401` 后 `403`）
+- [x] 出具 `ADR-CPS-04` 表面 ⑦ 书面兼容审计（`buck_router` 4 条写路由均按 `EditChangeList` 在 `enforce` 新增 `403`，`off`/`shadow` 零变化）
+- [x] 出具 `ADR-CPS-04` 表面 ⑧ 书面兼容审计（退役 `merge-queue` `/cancel-all` 与 `/remove/{cl_link}` 维持 `410`，review 未挂载 `/path/provision` 维持 `404`）
+- [x] 汇总 8 表面审计结论，书面确认 `REL-CPS-01` 适用 `patch` 版本增量（任一表面不满足则阻断 `CPS-08`，先修设计或取得用户 `minor` 决策）
+- [x] `config/config-review.toml` 正向断言保持 `enforcement = "off"`
+- [x] `config/config-review.toml` 通过 `cargo run -p mega2 -- --config config/config-review.toml config validate` 校验
 
 **Verification:**
 
-- [ ] `rg -q '^\s*enforcement\s*=\s*"off"\s*$' config/config-review.toml`（正向配置断言）
-- [ ] `cargo run -p mega2 -- --config config/config-review.toml config validate`（配置校验单门，注意 `--config` 位于顶层）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::push_queue_router::tests::tp06_gone_handlers_return_410'`（复核表面 ⑧ 已退役的 `POST /merge-queue/cancel-all` 与 `DELETE /merge-queue/remove/{cl_link}` 真实 HTTP `oneshot` 维持 `410 Gone` 零回归，源码见 `push_queue_router.rs:376-409`，断言 `1 passed`）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::api_router::tests::review_path_provision_returns_404'`（复核表面 ⑧ review 形态真实 HTTP `oneshot` 发送 `POST /api/v1/path/provision` 维持 `404 NOT_FOUND` 零回归，由 `CPS-30` 新增，断言 `1 passed`）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::preview_router::tests::path_provision_is_storage_only'`（复核表面 ⑧ OpenAPI 路由表隔离：`storage_only_routers()` 注册 `/path/provision` 而 review `routers()` 未注册，源码见 `preview_router.rs:733-741`，断言 `1 passed`）
-- [ ] 核对 `ADR-CPS-04` 全部 8 表面旧/新行为对比与 `patch` 结论已写入本计划「实施证据汇总」`CPS-14` 行
+- [x] `rg -q '^\s*enforcement\s*=\s*"off"\s*$' config/config-review.toml`（正向配置断言）
+- [x] `cargo run -p mega2 -- --config config/config-review.toml config validate`（配置校验单门，注意 `--config` 位于顶层）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::push_queue_router::tests::tp06_gone_handlers_return_410'`（复核表面 ⑧ 已退役的 `POST /merge-queue/cancel-all` 与 `DELETE /merge-queue/remove/{cl_link}` 真实 HTTP `oneshot` 维持 `410 Gone` 零回归，源码见 `push_queue_router.rs:376-409`，断言 `1 passed`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::api_router::tests::review_path_provision_returns_404'`（复核表面 ⑧ review 形态真实 HTTP `oneshot` 发送 `POST /api/v1/path/provision` 维持 `404 NOT_FOUND` 零回归，由 `CPS-30` 新增，断言 `1 passed`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::preview_router::tests::path_provision_is_storage_only'`（复核表面 ⑧ OpenAPI 路由表隔离：`storage_only_routers()` 注册 `/path/provision` 而 review `routers()` 未注册，源码见 `preview_router.rs:733-741`，断言 `1 passed`）
+- [x] 核对 `ADR-CPS-04` 全部 8 表面旧/新行为对比与 `patch` 结论已写入本计划「实施证据汇总」`CPS-14` 行
 
 **Dependencies:** `CPS-30`
 
@@ -2778,7 +2778,8 @@ done
 | `CPS-27` | `2026-12-02 15:37:53 UTC` | `PASS`（0 P0 / 0 P1） | `buck_router::tests` 21/21（0 ignored，含 7 个新 `buck_manifest_*` 用例）、`api::` 596 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `buck_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `fbf2ac1ad22bbbb0997b34e235ff1116f8da6a7b` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 | `CPS-28` | `2026-12-02 15:49:19 UTC` | `PASS`（0 P0 / 0 P1） | `buck_router::tests` 28/28（0 ignored，含 7 个新 `buck_complete_*` / e2e 签名提交用例）、`api::` 603 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `buck_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步（含 Buck 4 路由映射与防死会话说明） | `4086b6d7309d83d2f51df4d3c9075b5993145fdd` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 | `CPS-07` | `2026-12-02 16:03:13 UTC` | `PASS`（0 P0 / 0 P1） | `group_permission::tests` 6/6、`admin_router::tests` 4/4（3 站三态）、`group_router::tests` 1/1（9 站三态）、`push_queue_router::tests` 8/8（6 站三态）、`repo_router::tests` 5/5（`WriteActor` 三态）、`commit_router::tests` 5/5（`WriteActor` 三态）、`webhook_router::tests` 5/5（3 站 `WriteActor` 三态），全零 ignored；`GC-11` `group_permission.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 与 `docs/refactoring/contract.md` 已同步 | `3377234fa624ab3dadd7ba9a611a2196cc4e1cbe` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
-| `CPS-30` | `2026-12-02 16:07:59 UTC` | `PASS`（0 P0 / 0 P1） | `api::api_router::tests` 2/2（0 ignored，含新 `review_path_provision_returns_404` 与既有 `bots_routes_are_404`）、`path_provision_is_storage_only` 1/1（0 ignored）；`GC-11` `--diff-base 3377234 src/api/api_router.rs` rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `N/A`（纯测试守卫，无生产/公开行为改动） | 本地提交（见 `libra log`） | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-30` | `2026-12-02 16:07:59 UTC` | `PASS`（0 P0 / 0 P1） | `api::api_router::tests` 2/2（0 ignored，含新 `review_path_provision_returns_404` 与既有 `bots_routes_are_404`）、`path_provision_is_storage_only` 1/1（0 ignored）；`GC-11` `--diff-base 3377234 src/api/api_router.rs` rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `N/A`（纯测试守卫，无生产/公开行为改动） | `2f071c49c0f06221afc7c6980ba82b09fb5d43cb` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-14` | `2026-12-02 16:11:06 UTC` | `PASS`（0 P0 / 0 P1） | `rg -q '^\s*enforcement\s*=\s*"off"\s*$' config/config-review.toml` OK；`cargo run -p mega2 -- --config config/config-review.toml config validate` 输出 `config valid`（exit 0）；`tp06_gone_handlers_return_410` 1/1、`review_path_provision_returns_404` 1/1、`path_provision_is_storage_only` 1/1（均 0 ignored）。**`ADR-CPS-04` 8 表面书面兼容审计结论：** ① `off`/`shadow`/`enforce`：默认 `config-review.toml` 实测维持 `"off"`（既有部署零回归），`shadow` 仅增 `authz_would_deny` 观测不拒请求，`enforce` 获收口保护；② `/.mega_cedar.json` `repos` 校验：缺失/非字符串/非法 `euid` 返 `BuilderError::InvalidUid` 并保留上一有效快照，`/` 开头校验合法规范路径，遗留非 `/` 键向后兼容解析并打 `authz_legacy_non_canonical_repo_key_ignored` 跳过索引；③ `authz_audit` `RoleProjection`：`subrepo_roles` 带 `#[serde(default)]` 兼容历史已批准 `BaselineArtifact` 反序列化，存量根仓快照 `compare` 零变化，历史含非根管理员基线在快照未变时产生 `DiffVerdict::Match` 伴随非空 `role_differences` 与 `closure_count` 降低已在 `docs/manual/authz{,.en}.md` 书面说明属预期根投影收窄；④ `ensure_admin` 6 域 23 处：`off`/`shadow` 保持旧 `check_is_admin` 判定不变，`enforce` 统一收口至根仓 `AddAdmin`（已 34 用例验证）；⑤ `artifacts_router`：移除二次解码在 review/`trunk` 双形态对非法与双重编码（如 `%252e%252e`）改返 `400` 属安全缺陷收口，合法单次编码（`org%2Fproject`）与 `artifact_sets.repo` 无前导 `/` 数据库键零变化；⑥ 认证与授权边界：`/cl/*` 维持 `OptionalSessionUser`/`LoginUser`，各写门与 23 处 `ensure_admin`（5 处 `WriteActor`：`commit_router.rs` `PUT /commits/{sha}/binding`、`repo_router.rs` `POST /clone`、`webhook_router.rs` `POST`/`GET /webhooks` 与 `DELETE /webhooks/{id}`；18 处 `LoginUser`：`admin_router` 3、`group_router` 9、`push_queue_router` 6）全部维持先 `401` 后 `403`；⑦ `buck_router` 4 写路由（`/start`、`/manifest`、`/file`、`/complete`）：均按 `EditChangeList` 在 `enforce` 新增 `403`（`/start` 防死 Draft CL），`off`/`shadow` 零变化；⑧ 退役与隔离：`merge-queue` `/cancel-all` 与 `/remove/{cl_link}` 维持 `410 Gone`，review 未挂载 `POST /api/v1/path/provision` 维持真实 HTTP `404` 与 OpenAPI 隔离。**汇总裁决：全部 8 表面均满足向后兼容与安全收口要求，书面确认 `REL-CPS-01` 适用 `patch` 版本增量，放行 `CPS-08`。** | 审计证据写入本计划「实施证据汇总」（无代码与配置改动） | 本地提交（见 `libra log`） | `no-release`（发版前独立审计卡，供 `CPS-08` 消费） |
 
 ## Review log
 
