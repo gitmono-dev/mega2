@@ -804,7 +804,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 将非 HTTP 的两条授权调用链路 `git_protocol::decide_push`（`src/contract/git_protocol/mod.rs:310-312`）与 `ceres::traces::auth::cedar_allows`（`src/ceres/traces/auth.rs:747-751`）统一迁移至调用 `CPS-16` 交付的唯一权威函数 `evaluate_additive_path_action`，消除两处局部每请求 `CedarContext::new` 重建并补齐多路径增量回归。
 
@@ -820,22 +820,22 @@
 
 **Acceptance criteria:**
 
-- [ ] `git_protocol::decide_push` 改为调用共享 `evaluate_additive_path_action`
-- [ ] `git_protocol::decide_push` 对目标路径或其任一祖先具备 `pushRepo` 权限的主体放行
-- [ ] `git_protocol::decide_push` 对仅具兄弟路径权限的主体返回拒绝
-- [ ] `git_protocol::decide_push` 在缺失根仓或非法路径时返回拒绝（保持 `git_protocol/mod.rs:462` 语义）
-- [ ] `ceres::traces::auth::cedar_allows` 改为调用共享 `evaluate_additive_path_action`
-- [ ] `ceres::traces::auth::cedar_allows` 对目标路径或其任一祖先允许 `viewRepo` 的主体放行
-- [ ] `ceres::traces::auth::cedar_allows` 对跨兄弟路径无 `viewRepo` 权限的主体返回拒绝
-- [ ] A 表面前提回归断言通过（存量仅含根仓 ACL、空 `EntityStore` 与 `permit-all` 语义不变）
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 Git `decide_push` 与 Traces `cedar_allows` 已正式接入祖先链增量求值（消除文档先于代码窗口）
+- [x] `git_protocol::decide_push` 改为调用共享 `evaluate_additive_path_action`
+- [x] `git_protocol::decide_push` 对目标路径或其任一祖先具备 `pushRepo` 权限的主体放行
+- [x] `git_protocol::decide_push` 对仅具兄弟路径权限的主体返回拒绝
+- [x] `git_protocol::decide_push` 在缺失根仓或非法路径时返回拒绝（保持 `git_protocol/mod.rs:462` 语义）
+- [x] `ceres::traces::auth::cedar_allows` 改为调用共享 `evaluate_additive_path_action`
+- [x] `ceres::traces::auth::cedar_allows` 对目标路径或其任一祖先允许 `viewRepo` 的主体放行
+- [x] `ceres::traces::auth::cedar_allows` 对跨兄弟路径无 `viewRepo` 权限的主体返回拒绝
+- [x] A 表面前提回归断言通过（存量仅含根仓 ACL、空 `EntityStore` 与 `permit-all` 语义不变）
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 Git `decide_push` 与 Traces `cedar_allows` 已正式接入祖先链增量求值（消除文档先于代码窗口）
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'contract::git_protocol::tests'`（新增具名用例 `(new)`：`decide_push_allows_root_maintainer_on_subpath`、`decide_push_allows_subpath_maintainer`、`decide_push_denies_sibling_path`，并复核既有 `git_protocol/mod.rs:462` 缺根回归，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'ceres::traces::auth::tests'`（新增具名用例 `(new)`：`cedar_allows_root_public_on_subpath`、`cedar_allows_root_role_on_subpath`、`cedar_allows_subpath_reader`、`cedar_allows_denies_sibling_path` 与 A 表面前提回归，断言非零通过）
-- [ ] 三分支 `rg` 零命中守卫确认 `src/contract/git_protocol/mod.rs` 与 `src/ceres/traces/auth.rs` 生产区零 `CedarContext::new` 调用（`if rg -n 'CedarContext::new' src/contract/git_protocol/mod.rs src/ceres/traces/auth.rs; then exit 1; else rc=$?; [ "$rc" -eq 1 ] || exit "$rc"; fi`）
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/contract/git_protocol/mod.rs src/ceres/traces/auth.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'contract::git_protocol::tests'`（新增具名用例 `(new)`：`decide_push_allows_root_maintainer_on_subpath`、`decide_push_allows_subpath_maintainer`、`decide_push_denies_sibling_path`，并复核既有 `git_protocol/mod.rs:462` 缺根回归，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'ceres::traces::auth::tests'`（新增具名用例 `(new)`：`cedar_allows_root_public_on_subpath`、`cedar_allows_root_role_on_subpath`、`cedar_allows_subpath_reader`、`cedar_allows_denies_sibling_path` 与 A 表面前提回归，断言非零通过）
+- [x] 三分支 `rg` 零命中守卫确认 `src/contract/git_protocol/mod.rs` 与 `src/ceres/traces/auth.rs` 生产区零 `CedarContext::new` 调用（`if rg -n 'CedarContext::new' src/contract/git_protocol/mod.rs src/ceres/traces/auth.rs; then exit 1; else rc=$?; [ "$rc" -eq 1 ] || exit "$rc"; fi`）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/contract/git_protocol/mod.rs src/ceres/traces/auth.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-16`
 
@@ -2755,7 +2755,8 @@ done
 | `CPS-01` | `2026-12-02 10:29:11 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::builder::tests` 14/14（0 ignored）、`contract::policy::tests` 12/12（0 ignored）；`GC-11` `builder.rs` full rc=0、`entitystore.rs` `--diff-base 15ba530` rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 已成对同步 | `2785bd13d1c603376938c037c0c32b143661d651` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 | `CPS-15` | `2026-12-02 10:37:20 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::authz_audit::tests` 5/5（0 ignored）、`contract::policy::acl_audit_scenarios` 13/13（0 ignored）；`GC-11` `authz_audit.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 已成对同步 | `befb8c4ca5dc20dbb92229555fad06ecf5a37bb5` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 | `CPS-02` | `2026-12-02 10:45:30 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::resource::tests` 12/12（0 ignored）；`GC-11` `resource.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/refactoring/contract.md` 已同步 | `44529458ad3671c16412692edaf67ac5d7613774` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
-| `CPS-16` | `2026-12-02 10:52:00 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::context::tests` 6/6（0 ignored）；`evaluate_additive_path_action` 零 `as_entities` 命中 OK；`GC-11` `context.rs` full rc=0（`:49` `.unwrap()` 清零）；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 与 `docs/refactoring/contract.md` 已同步 | 本地提交（见 `libra log`） | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-16` | `2026-12-02 10:52:00 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::context::tests` 6/6（0 ignored）；`evaluate_additive_path_action` 零 `as_entities` 命中 OK；`GC-11` `context.rs` full rc=0（`:49` `.unwrap()` 清零）；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 与 `docs/refactoring/contract.md` 已同步 | `60aba2f4bb08f11400e66b2773cfa8beedc6b82e` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-13` | `2026-12-02 10:58:10 UTC` | `PASS`（0 P0 / 0 P1） | `contract::git_protocol::tests` 26/26（0 ignored）、`ceres::traces::auth::tests` 30/30（0 ignored）；`CedarContext::new` 零命中 OK；`GC-11` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | 本地提交（见 `libra log`） | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 
 ## Review log
 
