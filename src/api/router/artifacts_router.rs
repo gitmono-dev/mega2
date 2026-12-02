@@ -543,6 +543,7 @@ pub async fn commit(
         (status = 204, description = "Uploaded (or already exists)"),
         (status = 400, description = "Invalid oid or body", content_type = "application/json"),
         (status = 401, description = "Authentication required", content_type = "application/json"),
+        (status = 403, description = "Forbidden by path authorization", content_type = "application/json"),
         (status = 409, description = "Oid exists with a different size", content_type = "application/json"),
         (status = 500, description = "Storage or database error", content_type = "application/json")
     ),
@@ -553,10 +554,12 @@ pub async fn upload_object_fallback(
     Path((repo, oid)): Path<(String, String)>,
     headers: HeaderMap,
     MaybeWriteActor(actor): MaybeWriteActor,
+    scope: Option<Extension<RequestScope>>,
     req: Request<Body>,
 ) -> Result<StatusCode, ApiError> {
     let repo = validate_artifact_repo(&repo)?;
     authorize_artifacts_write(&state, &headers, &repo, actor.as_ref())?;
+    authorize_review_artifact_push(&state, actor.as_ref(), &repo, scope.map(|Extension(s)| s))?;
     let content_length = req
         .headers()
         .get(header::CONTENT_LENGTH)
@@ -752,6 +755,7 @@ mod tests {
             Path(("project".to_owned(), oid.clone())),
             HeaderMap::new(),
             MaybeWriteActor(None),
+            None,
             upload_req(),
         )
         .await
@@ -2001,5 +2005,218 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // --- CPS-23: upload_object_fallback review write route Cedar PushRepo ---
+
+    fn spy_body_stream() -> (std::sync::Arc<std::sync::atomic::AtomicBool>, Body) {
+        use std::{
+            pin::Pin,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+            task::{Context, Poll},
+        };
+
+        use bytes::Bytes;
+        use futures::Stream;
+
+        struct SpyStream {
+            polled: Arc<AtomicBool>,
+        }
+        impl Stream for SpyStream {
+            type Item = Result<Bytes, std::io::Error>;
+            fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                self.polled.store(true, Ordering::SeqCst);
+                Poll::Ready(Some(Ok(Bytes::from_static(b"should-not-be-read"))))
+            }
+        }
+
+        let polled = Arc::new(AtomicBool::new(false));
+        let body = Body::from_stream(SpyStream {
+            polled: Arc::clone(&polled),
+        });
+        (polled, body)
+    }
+
+    #[tokio::test]
+    async fn upload_fallback_cedar_403_aborts_before_body_read() {
+        use std::sync::atomic::Ordering;
+
+        use tower::ServiceExt;
+
+        let oid = uuid::Uuid::new_v4().to_string();
+        for username in ["root-reader", "other-maint"] {
+            let (_temp, _root, state) =
+                review_artifacts_cedar_state("enforce", Some(username)).await;
+            let (router, _) = routers().with_state(state).split_for_parts();
+            let (polled, body) = spy_body_stream();
+            let resp = router
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri(format!("/repos/org%2Fproject/artifacts/objects/{oid}"))
+                        .header(
+                            header::COOKIE,
+                            format!("better-auth.session_token={username}"),
+                        )
+                        .header(header::CONTENT_TYPE, "application/octet-stream")
+                        .body(body)
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "unauthorized principal {username} must get 403 on upload_object_fallback"
+            );
+            assert!(
+                !polled.load(Ordering::SeqCst),
+                "403 for {username} must abort before polling request body stream"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_fallback_cedar_403_zero_object_store_write() {
+        use tower::ServiceExt;
+
+        let (_temp, root, state) =
+            review_artifacts_cedar_state("enforce", Some("root-reader")).await;
+        let files_before = brh13_collect_files(&root);
+        let (router, _) = routers().with_state(state).split_for_parts();
+        let oid = uuid::Uuid::new_v4().to_string();
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/repos/org%2Fproject/artifacts/objects/{oid}"))
+                    .header(header::COOKIE, "better-auth.session_token=root-reader")
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .body(Body::from(b"forbidden-bytes".to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(brh13_collect_files(&root), files_before);
+    }
+
+    #[tokio::test]
+    async fn upload_fallback_cedar_allows_maintainer() {
+        use tower::ServiceExt;
+
+        for username in ["proj-maint", "org-maint"] {
+            let (_temp, root, state) =
+                review_artifacts_cedar_state("enforce", Some(username)).await;
+            let (router, _) = routers().with_state(state).split_for_parts();
+            let oid = uuid::Uuid::new_v4().to_string();
+            let resp = router
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri(format!("/repos/org%2Fproject/artifacts/objects/{oid}"))
+                        .header(
+                            header::COOKIE,
+                            format!("better-auth.session_token={username}"),
+                        )
+                        .header(header::CONTENT_TYPE, "application/octet-stream")
+                        .body(Body::from(b"allowed-bytes".to_vec()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::NO_CONTENT,
+                "maintainer/ancestor {username} must be allowed on upload_object_fallback"
+            );
+            assert!(
+                !brh13_collect_files(&root).is_empty(),
+                "allowed upload must write object to store"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_fallback_off_allows() {
+        use tower::ServiceExt;
+
+        let (_temp, _root, state) = review_artifacts_cedar_state("off", Some("root-reader")).await;
+        let (router, _) = routers().with_state(state).split_for_parts();
+        let oid = uuid::Uuid::new_v4().to_string();
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/repos/org%2Fproject/artifacts/objects/{oid}"))
+                    .header(header::COOKIE, "better-auth.session_token=root-reader")
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .body(Body::from(b"off-bytes".to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+    }
+
+    #[tokio::test]
+    async fn upload_fallback_shadow_reader_allows() {
+        use tower::ServiceExt;
+
+        let (_temp, _root, state) =
+            review_artifacts_cedar_state("shadow", Some("root-reader")).await;
+        let (router, _) = routers().with_state(state).split_for_parts();
+        let oid = uuid::Uuid::new_v4().to_string();
+        let (resp, logs) = capture_artifacts_warn_logs_async(|| async {
+            router
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri(format!("/repos/org%2Fproject/artifacts/objects/{oid}"))
+                        .header(header::COOKIE, "better-auth.session_token=root-reader")
+                        .header(header::CONTENT_TYPE, "application/octet-stream")
+                        .body(Body::from(b"shadow-bytes".to_vec()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(resp.status(), StatusCode::NO_CONTENT);
+        assert!(
+            logs.contains("authz_would_deny"),
+            "shadow upload_object_fallback for reader must emit authz_would_deny, got: {logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn upload_fallback_unauth_401_before_body() {
+        use std::sync::atomic::Ordering;
+
+        use tower::ServiceExt;
+
+        let (_temp, _root, state) = review_artifacts_cedar_state("enforce", None).await;
+        let (router, _) = routers().with_state(state).split_for_parts();
+        let oid = uuid::Uuid::new_v4().to_string();
+        let (polled, body) = spy_body_stream();
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/repos/org%2Fproject/artifacts/objects/{oid}"))
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .body(body)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(
+            !polled.load(Ordering::SeqCst),
+            "401 must abort before polling request body stream"
+        );
     }
 }
