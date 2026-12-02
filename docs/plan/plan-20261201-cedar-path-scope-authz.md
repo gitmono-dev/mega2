@@ -2299,7 +2299,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 不推送窗口成员卡；待 `CPS-08` 统一推送发版并绿灯后升为 `done / complete`）
 
 **Description:** 为 `ADR-CPS-04` 表面 ⑧ 补齐真实 HTTP 级 `404` 回归门禁：在 `src/api/api_router.rs` 的 `#[cfg(test)] mod tests` 中参照既有 `/api/v1/bots/1/tokens` 404 测试模式（测试函数 `api_router.rs:202-238`，状态构造 `:204-217`，`oneshot` `:219-238`：`Storage::mock()` + `OpenApiRouter::new().nest("/api/v1", routers_for(PushPolicy::Review))`）新增 `review_path_provision_returns_404`，向真实 review 路由树发送 HTTP `POST /api/v1/path/provision` 请求并断言响应状态码等于 `StatusCode::NOT_FOUND`（`404`），供独立审计卡 `CPS-14` VER4 直接引用。（G-02 / GC-01 独立成卡合规说明：被保护的 review 未挂载 `/path/provision` 属既有 `plan-20260923` ADR-FU-05 独立 API 切面［对应 `plan-template.md:416` G-02 例外］，本计划无对应生产实现卡可并回且 `CPS-14` 为只读 `audit` 卡不可写 Rust 代码，按 G-04 仅触及 `#[cfg(test)]` 记为 `landing=0; prod-files=0`。）
 
@@ -2315,15 +2315,15 @@
 
 **Acceptance criteria:**
 
-- [ ] `src/api/api_router.rs` `#[cfg(test)] mod tests` 新增 `review_path_provision_returns_404`，向 `OpenApiRouter::new().nest("/api/v1", routers_for(PushPolicy::Review))` 发送真实 HTTP `POST /api/v1/path/provision` 请求并断言响应状态码为 `StatusCode::NOT_FOUND`（`404`）
-- [ ] 既有 `api::api_router::tests`（含 `/api/v1/bots/1/tokens` `404` 回归用例）全部通过零回归
-- [ ] 既有 `preview_router::tests::path_provision_is_storage_only` OpenAPI 路由表隔离用例保持零回归
+- [x] `src/api/api_router.rs` `#[cfg(test)] mod tests` 新增 `review_path_provision_returns_404`，向 `OpenApiRouter::new().nest("/api/v1", routers_for(PushPolicy::Review))` 发送真实 HTTP `POST /api/v1/path/provision` 请求并断言响应状态码为 `StatusCode::NOT_FOUND`（`404`）
+- [x] 既有 `api::api_router::tests`（含 `/api/v1/bots/1/tokens` `404` 回归用例）全部通过零回归
+- [x] 既有 `preview_router::tests::path_provision_is_storage_only` OpenAPI 路由表隔离用例保持零回归
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::api_router::tests'`（同时运行新增 `(new)` `review_path_provision_returns_404` 真实 HTTP `oneshot` `404` 与既有 `/api/v1/bots/1/tokens` `404` 回归用例，断言 ≥ 2 passed）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::preview_router::tests::path_provision_is_storage_only'`（复核 OpenAPI 路由表隔离零回归，断言 `1 passed`）
-- [ ] 本地提交前按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫增量模式，传入 `--diff-base "$CARD_BASE" src/api/api_router.rs`（断言退出码 `0`；既有 `:156,:180` 无关生产 `.unwrap()` 按 GC-13 不夹带重构）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::api_router::tests'`（同时运行新增 `(new)` `review_path_provision_returns_404` 真实 HTTP `oneshot` `404` 与既有 `/api/v1/bots/1/tokens` `404` 回归用例，断言 ≥ 2 passed）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::preview_router::tests::path_provision_is_storage_only'`（复核 OpenAPI 路由表隔离零回归，断言 `1 passed`）
+- [x] 本地提交前按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫增量模式，传入 `--diff-base "$CARD_BASE" src/api/api_router.rs`（断言退出码 `0`；既有 `:156,:180` 无关生产 `.unwrap()` 按 GC-13 不夹带重构）
 
 **Dependencies:** `CPS-07`
 
@@ -2777,7 +2777,8 @@ done
 | `CPS-26` | `2026-12-02 15:28:38 UTC` | `PASS`（0 P0 / 0 P1） | `buck_router::tests` 14/14（0 ignored，含 7 个新 `buck_file_*` 用例）、`api::` 589 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `buck_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `53a3650c4b5541a83938e4720dfdcfffdcbe2791` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 | `CPS-27` | `2026-12-02 15:37:53 UTC` | `PASS`（0 P0 / 0 P1） | `buck_router::tests` 21/21（0 ignored，含 7 个新 `buck_manifest_*` 用例）、`api::` 596 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `buck_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `fbf2ac1ad22bbbb0997b34e235ff1116f8da6a7b` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 | `CPS-28` | `2026-12-02 15:49:19 UTC` | `PASS`（0 P0 / 0 P1） | `buck_router::tests` 28/28（0 ignored，含 7 个新 `buck_complete_*` / e2e 签名提交用例）、`api::` 603 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `buck_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步（含 Buck 4 路由映射与防死会话说明） | `4086b6d7309d83d2f51df4d3c9075b5993145fdd` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
-| `CPS-07` | `2026-12-02 16:03:13 UTC` | `PASS`（0 P0 / 0 P1） | `group_permission::tests` 6/6、`admin_router::tests` 4/4（3 站三态）、`group_router::tests` 1/1（9 站三态）、`push_queue_router::tests` 8/8（6 站三态）、`repo_router::tests` 5/5（`WriteActor` 三态）、`commit_router::tests` 5/5（`WriteActor` 三态）、`webhook_router::tests` 5/5（3 站 `WriteActor` 三态），全零 ignored；`GC-11` `group_permission.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 与 `docs/refactoring/contract.md` 已同步 | 本地提交（见 `libra log`） | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-07` | `2026-12-02 16:03:13 UTC` | `PASS`（0 P0 / 0 P1） | `group_permission::tests` 6/6、`admin_router::tests` 4/4（3 站三态）、`group_router::tests` 1/1（9 站三态）、`push_queue_router::tests` 8/8（6 站三态）、`repo_router::tests` 5/5（`WriteActor` 三态）、`commit_router::tests` 5/5（`WriteActor` 三态）、`webhook_router::tests` 5/5（3 站 `WriteActor` 三态），全零 ignored；`GC-11` `group_permission.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 与 `docs/refactoring/contract.md` 已同步 | `3377234fa624ab3dadd7ba9a611a2196cc4e1cbe` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-30` | `2026-12-02 16:07:59 UTC` | `PASS`（0 P0 / 0 P1） | `api::api_router::tests` 2/2（0 ignored，含新 `review_path_provision_returns_404` 与既有 `bots_routes_are_404`）、`path_provision_is_storage_only` 1/1（0 ignored）；`GC-11` `--diff-base 3377234 src/api/api_router.rs` rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `N/A`（纯测试守卫，无生产/公开行为改动） | 本地提交（见 `libra log`） | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 
 ## Review log
 
