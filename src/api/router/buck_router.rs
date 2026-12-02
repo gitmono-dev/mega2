@@ -325,6 +325,8 @@ async fn upload_file(
     responses(
         (status = 200, body = CommonResult<CompleteResponse>),
         (status = 400, description = "Files not fully uploaded"),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Forbidden"),
         (status = 404, description = "Session not found"),
         (status = 409, description = "Invalid session status"),
     ),
@@ -334,8 +336,16 @@ async fn complete_upload(
     user: LoginUser,
     Path(cl_link): Path<String>,
     state: State<MonoApiServiceState>,
+    scope: Option<Extension<RequestScope>>,
     payload: Option<Json<CompletePayload>>,
 ) -> Result<Json<CommonResult<CompleteResponse>>, ApiError> {
+    authorize_buck_cl(
+        &state,
+        &user.username,
+        &cl_link,
+        scope.map(|Extension(s)| s),
+    )
+    .await?;
     let payload = payload.map(|p| p.0).unwrap_or(CompletePayload {});
     let response = state
         .monorepo()
@@ -1143,6 +1153,199 @@ mod tests {
         let cl_link = start_only(state.clone(), "proj-maint").await;
         let anon_state = with_user(&state, None);
         let resp = post_manifest(anon_state, &cl_link, None).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    async fn buck_cedar_state_with_vault(
+        enforcement: &str,
+        username: Option<&str>,
+    ) -> (tempfile::TempDir, Storage, MonoApiServiceState) {
+        let (temp, storage, mut state) = buck_cedar_state(enforcement, username).await;
+        let vault = crate::contract::vault::integration::vault_core::VaultCore::config(
+            storage.vault_storage(),
+            temp.path().join("buck_vault_key.json"),
+        )
+        .await
+        .expect("init test vault");
+        let storage = storage.with_vault(vault);
+        state.storage = storage.clone();
+        (temp, storage, state)
+    }
+
+    async fn post_complete(
+        state: MonoApiServiceState,
+        cl_link: &str,
+        cookie: Option<&str>,
+    ) -> axum::response::Response {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri(format!("/buck/session/{cl_link}/complete"))
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(c) = cookie {
+            req = req.header(header::COOKIE, c);
+        }
+        buck_app(state)
+            .oneshot(req.body(Body::from("{}")).expect("build complete request"))
+            .await
+            .expect("oneshot complete")
+    }
+
+    async fn start_manifest_and_upload_file(state: MonoApiServiceState, username: &str) -> String {
+        let cl_link = start_and_manifest(state.clone(), username).await;
+        let cookie = format!("better-auth.session_token={username}");
+        let resp = post_file(
+            state,
+            &cl_link,
+            Some(&cookie),
+            Body::from(HELLO_BYTES.to_vec()),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "file upload setup must succeed for {username}"
+        );
+        cl_link
+    }
+
+    #[tokio::test]
+    async fn buck_complete_enforce_denies_unauthorized_403() {
+        let (_temp, _storage, state) =
+            buck_cedar_state_with_vault("enforce", Some("proj-maint")).await;
+        let cl_link = start_manifest_and_upload_file(state.clone(), "proj-maint").await;
+
+        for username in ["root-reader", "other-maint"] {
+            let denied_state = with_user(&state, Some(username));
+            let resp = post_complete(
+                denied_state,
+                &cl_link,
+                Some(&format!("better-auth.session_token={username}")),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "{username} must be denied 403 on /buck/session/{{cl_link}}/complete"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn buck_complete_enforce_403_zero_commit() {
+        let (_temp, storage, state) =
+            buck_cedar_state_with_vault("enforce", Some("proj-maint")).await;
+        let cl_link = start_manifest_and_upload_file(state.clone(), "proj-maint").await;
+        let commits_before = count_table_rows(&storage, "mega_commit").await;
+
+        let reader_state = with_user(&state, Some("root-reader"));
+        let resp = post_complete(
+            reader_state,
+            &cl_link,
+            Some("better-auth.session_token=root-reader"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            count_table_rows(&storage, "mega_commit").await,
+            commits_before,
+            "403 rejection on /complete must create zero Git commits"
+        );
+        let cl_ref = storage
+            .mono_storage()
+            .get_ref_by_name(&format!("refs/cl/{cl_link}"))
+            .await
+            .expect("query cl ref");
+        assert!(
+            cl_ref.is_none(),
+            "403 rejection on /complete must not create refs/cl/{{cl_link}}"
+        );
+    }
+
+    #[tokio::test]
+    async fn buck_complete_unknown_cl_fail_closed() {
+        let (_temp, _storage, state) =
+            buck_cedar_state_with_vault("enforce", Some("root-maint")).await;
+        let resp = post_complete(
+            state,
+            "UNKNOWN3",
+            Some("better-auth.session_token=root-maint"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn buck_complete_enforce_e2e_maintainer_succeeds() {
+        for username in ["proj-maint", "org-maint", "root-maint"] {
+            let (_temp, storage, state) =
+                buck_cedar_state_with_vault("enforce", Some(username)).await;
+            let commits_before = count_table_rows(&storage, "mega_commit").await;
+            let cl_link = start_manifest_and_upload_file(state.clone(), username).await;
+            let resp = post_complete(
+                state,
+                &cl_link,
+                Some(&format!("better-auth.session_token={username}")),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "maintainer/ancestor {username} must complete full /start -> /manifest -> /file -> /complete flow"
+            );
+            assert_eq!(
+                count_table_rows(&storage, "mega_commit").await,
+                commits_before + 1,
+                "successful /complete must create one new commit for {username}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn buck_complete_off_allows() {
+        let (_temp, storage, state) = buck_cedar_state_with_vault("off", Some("root-reader")).await;
+        let commits_before = count_table_rows(&storage, "mega_commit").await;
+        let cl_link = start_manifest_and_upload_file(state.clone(), "root-reader").await;
+        let resp = post_complete(
+            state,
+            &cl_link,
+            Some("better-auth.session_token=root-reader"),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            count_table_rows(&storage, "mega_commit").await,
+            commits_before + 1
+        );
+    }
+
+    #[tokio::test]
+    async fn buck_complete_shadow_reader_allows() {
+        let (_temp, _storage, state) =
+            buck_cedar_state_with_vault("shadow", Some("root-reader")).await;
+        let cl_link = start_manifest_and_upload_file(state.clone(), "root-reader").await;
+        let (resp, logs) = capture_buck_warn_logs_async(|| async {
+            post_complete(
+                state,
+                &cl_link,
+                Some("better-auth.session_token=root-reader"),
+            )
+            .await
+        })
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            logs.contains("authz_would_deny"),
+            "shadow /buck/session/{{cl_link}}/complete for reader must emit authz_would_deny, got: {logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn buck_complete_unauth_401() {
+        let (_temp, _storage, state) =
+            buck_cedar_state_with_vault("enforce", Some("proj-maint")).await;
+        let cl_link = start_manifest_and_upload_file(state.clone(), "proj-maint").await;
+        let anon_state = with_user(&state, None);
+        let resp = post_complete(anon_state, &cl_link, None).await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 }

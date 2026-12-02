@@ -2159,7 +2159,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 不推送窗口成员卡；待 `CPS-08` 统一推送发版并绿灯后升为 `done / complete`）
 
 **Description:** 将 `buck_router.rs` 的 `POST /api/v1/buck/session/{cl_link}/complete` 接入按目标 CL `cl.path` 求值的同步 `authorize_http_action(..., ActionEnum::EditChangeList)`，并成对同步 `docs/manual/authz{,.en}.md` 登记 Buck 全部 4 条写路由映射。
 
@@ -2174,21 +2174,21 @@
 
 **Acceptance criteria:**
 
-- [ ] `POST /api/v1/buck/session/{cl_link}/complete` 按目标 CL 真实 `cl.path` 结合 `Option<Extension<RequestScope>>` 同步调用 `authorize_http_action(..., ActionEnum::EditChangeList)`
-- [ ] `POST /api/v1/buck/session/{cl_link}/complete` 对未知 `cl_link` 按 `GuardResource::UnknownLink` fail-closed（`enforce` 下返 `403`）
-- [ ] `enforce` 下无目标路径写权限的调用方请求 `/complete` 返回 `403`
-- [ ] `enforce` 下 `/complete` 被 `403` 拒绝时零 Git 提交副作用
-- [ ] `enforce` 下对目标路径（含祖先增量）具 `maintainer` 权限者完成全流程 `/start → /manifest → /file → /complete` 成功
-- [ ] `off` 下既有 `/complete` 流程维持放行
-- [ ] `shadow` 下既有 `/complete` 流程维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
-- [ ] 无 Cookie 登录态请求 `/complete` 仍先由 `LoginUser` 返回 `401`
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `buck_router` 全部 4 条写路由均按 `EditChangeList` 授权及防死会话设计说明
+- [x] `POST /api/v1/buck/session/{cl_link}/complete` 按目标 CL 真实 `cl.path` 结合 `Option<Extension<RequestScope>>` 同步调用 `authorize_http_action(..., ActionEnum::EditChangeList)`
+- [x] `POST /api/v1/buck/session/{cl_link}/complete` 对未知 `cl_link` 按 `GuardResource::UnknownLink` fail-closed（`enforce` 下返 `403`）
+- [x] `enforce` 下无目标路径写权限的调用方请求 `/complete` 返回 `403`
+- [x] `enforce` 下 `/complete` 被 `403` 拒绝时零 Git 提交副作用
+- [x] `enforce` 下对目标路径（含祖先增量）具 `maintainer` 权限者完成全流程 `/start → /manifest → /file → /complete` 成功
+- [x] `off` 下既有 `/complete` 流程维持放行
+- [x] `shadow` 下既有 `/complete` 流程维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
+- [x] 无 Cookie 登录态请求 `/complete` 仍先由 `LoginUser` 返回 `401`
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `buck_router` 全部 4 条写路由均按 `EditChangeList` 授权及防死会话设计说明
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::buck_router::tests'`（新增具名用例 `(new)`：`buck_complete_enforce_denies_unauthorized_403`、`buck_complete_enforce_403_zero_commit`、`buck_complete_unknown_cl_fail_closed`、`buck_complete_enforce_e2e_maintainer_succeeds`、`buck_complete_off_allows`、`buck_complete_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`buck_complete_unauth_401`，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/router/buck_router.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::buck_router::tests'`（新增具名用例 `(new)`：`buck_complete_enforce_denies_unauthorized_403`、`buck_complete_enforce_403_zero_commit`、`buck_complete_unknown_cl_fail_closed`、`buck_complete_enforce_e2e_maintainer_succeeds`、`buck_complete_off_allows`、`buck_complete_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`buck_complete_unauth_401`，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/router/buck_router.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-27`
 
@@ -2775,7 +2775,8 @@ done
 | `CPS-19` | `2026-12-02 15:04:04 UTC` | `PASS`（0 P0 / 0 P1） | `merge_queue_execution` 11/11（0 ignored，含 4 个新路径化/shadow 用例）、`merge_acl_change` 7/7（0 ignored）；`decide_queue_execution` 函数体零 `CedarContext::new` 命中 OK；`GC-11` `authz.rs` + `push_queue_service.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/refactoring/contract.md` 已同步 | `09cd03950fc56dca71c060defaa883505804518e` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 | `CPS-12` | `2026-12-02 15:18:32 UTC` | `PASS`（0 P0 / 0 P1） | `buck_router::tests` 7/7（0 ignored，新建模块含 7 个 `buck_start_*` 用例）、`api::` 582 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `buck_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `2b6139d3fee961d6fd3f8bdb024993d00e03a605` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 | `CPS-26` | `2026-12-02 15:28:38 UTC` | `PASS`（0 P0 / 0 P1） | `buck_router::tests` 14/14（0 ignored，含 7 个新 `buck_file_*` 用例）、`api::` 589 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `buck_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `53a3650c4b5541a83938e4720dfdcfffdcbe2791` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
-| `CPS-27` | `2026-12-02 15:37:53 UTC` | `PASS`（0 P0 / 0 P1） | `buck_router::tests` 21/21（0 ignored，含 7 个新 `buck_manifest_*` 用例）、`api::` 596 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `buck_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | 本地提交（见 `libra log`） | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-27` | `2026-12-02 15:37:53 UTC` | `PASS`（0 P0 / 0 P1） | `buck_router::tests` 21/21（0 ignored，含 7 个新 `buck_manifest_*` 用例）、`api::` 596 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `buck_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `fbf2ac1ad22bbbb0997b34e235ff1116f8da6a7b` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-28` | `2026-12-02 15:49:19 UTC` | `PASS`（0 P0 / 0 P1） | `buck_router::tests` 28/28（0 ignored，含 7 个新 `buck_complete_*` / e2e 签名提交用例）、`api::` 603 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `buck_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步（含 Buck 4 路由映射与防死会话说明） | 本地提交（见 `libra log`） | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 
 ## Review log
 
