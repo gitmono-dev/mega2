@@ -2226,7 +2226,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 不推送窗口成员卡；待 `CPS-08` 统一推送发版并绿灯后升为 `done / complete`）
 
 **Description:** 在 `src/api/api_common/group_permission.rs` 拆出 `ensure_admin_with_scope(state, user, scope)` 并令现有 `ensure_admin(state, user)` 默认委托 `RequestScope::Unconstrained`，在不破坏 23 处调用签名的前提下将全仓 6 个管理路由域——18 处 `LoginUser`（`admin_router` 3、`group_router` 9、`push_queue_router` 6）与 5 处 `WriteActor`（`repo_router` 1、`commit_router` 1 `PUT /commits/{sha}/binding`、`webhook_router` 3 含只读 `GET /webhooks`）——在 `enforce` 下统一收口至根仓 Cedar `AddAdmin`，并在 6 个路由文件各自的 `#[cfg(test)]` 模块补齐三态回归。
 
@@ -2242,26 +2242,26 @@
 
 **Acceptance criteria:**
 
-- [ ] `group_permission.rs` 公开提供 `pub async fn ensure_admin_with_scope(state, user, scope: &RequestScope)`
-- [ ] 既有 `ensure_admin(state, user)` 委托 `ensure_admin_with_scope(..., &RequestScope::Unconstrained)`
-- [ ] `enforce` 下 `ensure_admin_with_scope` 对根仓直接/传递/自定义 `admins` 组成员经 `authorize_http_action(..., ActionEnum::AddAdmin, &GuardResource::Path("/"), scope)` 放行
-- [ ] `enforce` 下 `ensure_admin_with_scope` 对非根仓 `admins` 成员输入类（含子仓管理员与普通用户）返回 `403`
-- [ ] `enforce` 下 `ensure_admin_with_scope` 在 `SharedEntityStore` 根快照不可用时 fail-closed 返回 `403`
-- [ ] `enforce` 下 `ensure_admin_with_scope` 对不覆盖 `(AddAdmin, "/")` 的 `RequestScope::Restricted` 返回 `403`
-- [ ] `off` 下维持既有 `check_is_admin` 判定零回归
-- [ ] `shadow` 下维持既有 `check_is_admin` 放行/拒绝判定不变（经 `CPS-10` 共享 `authorize_http_action` 触发分歧观测）
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md`、`docs/manual/authz.en.md` 与 `docs/refactoring/contract.md` 登记全部 6 域 23 处管理路由（注明 18 处 `LoginUser` 与 5 处 `WriteActor`）在 `enforce` 下统一收口至根仓 `AddAdmin` 的语义
+- [x] `group_permission.rs` 公开提供 `pub async fn ensure_admin_with_scope(state, user, scope: &RequestScope)`
+- [x] 既有 `ensure_admin(state, user)` 委托 `ensure_admin_with_scope(..., &RequestScope::Unconstrained)`
+- [x] `enforce` 下 `ensure_admin_with_scope` 对根仓直接/传递/自定义 `admins` 组成员经 `authorize_http_action(..., ActionEnum::AddAdmin, &GuardResource::Path("/"), scope)` 放行
+- [x] `enforce` 下 `ensure_admin_with_scope` 对非根仓 `admins` 成员输入类（含子仓管理员与普通用户）返回 `403`
+- [x] `enforce` 下 `ensure_admin_with_scope` 在 `SharedEntityStore` 根快照不可用时 fail-closed 返回 `403`
+- [x] `enforce` 下 `ensure_admin_with_scope` 对不覆盖 `(AddAdmin, "/")` 的 `RequestScope::Restricted` 返回 `403`
+- [x] `off` 下维持既有 `check_is_admin` 判定零回归
+- [x] `shadow` 下维持既有 `check_is_admin` 放行/拒绝判定不变（经 `CPS-10` 共享 `authorize_http_action` 触发分歧观测）
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md`、`docs/manual/authz.en.md` 与 `docs/refactoring/contract.md` 登记全部 6 域 23 处管理路由（注明 18 处 `LoginUser` 与 5 处 `WriteActor`）在 `enforce` 下统一收口至根仓 `AddAdmin` 的语义
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::api_common::group_permission::tests'` `(new)`（覆盖 `ensure_admin_with_scope` 三态、自定义根管理员组、子仓管理员拒绝、缺快照/缺根 `403` 与 `Restricted` scope 拒绝，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::admin_router::tests'`（在 `admin_router::tests` 新增 `(new)` 3 处调用 `off`/`shadow`/`enforce` 三态回归用例，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::group_router::tests'` `(new)`（新建 `group_router` 单测模块覆盖 9 处 `ensure_admin` 调用三态回归，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::push_queue_router::tests'`（在 `push_queue_router::tests` 新增 `(new)` 6 处调用三态回归用例，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::repo_router::tests'`（在 `repo_router::tests` 新增 `(new)` `POST /clone`（`WriteActor`）三态回归用例，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::commit_router::tests'`（在 `commit_router::tests` 新增 `(new)` `PUT /commits/{sha}/binding`（`WriteActor`，`commit_router.rs:40-41,58`）三态回归用例，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::webhook_router::tests'`（在 `webhook_router::tests` 新增 `(new)` `POST /webhooks`、`DELETE /webhooks/{id}` 与只读 `GET /webhooks`（`WriteActor`）三态回归用例，断言非零通过）
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/api_common/group_permission.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::api_common::group_permission::tests'` `(new)`（覆盖 `ensure_admin_with_scope` 三态、自定义根管理员组、子仓管理员拒绝、缺快照/缺根 `403` 与 `Restricted` scope 拒绝，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::admin_router::tests'`（在 `admin_router::tests` 新增 `(new)` 3 处调用 `off`/`shadow`/`enforce` 三态回归用例，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::group_router::tests'` `(new)`（新建 `group_router` 单测模块覆盖 9 处 `ensure_admin` 调用三态回归，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::push_queue_router::tests'`（在 `push_queue_router::tests` 新增 `(new)` 6 处调用三态回归用例，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::repo_router::tests'`（在 `repo_router::tests` 新增 `(new)` `POST /clone`（`WriteActor`）三态回归用例，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::commit_router::tests'`（在 `commit_router::tests` 新增 `(new)` `PUT /commits/{sha}/binding`（`WriteActor`，`commit_router.rs:40-41,58`）三态回归用例，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::webhook_router::tests'`（在 `webhook_router::tests` 新增 `(new)` `POST /webhooks`、`DELETE /webhooks/{id}` 与只读 `GET /webhooks`（`WriteActor`）三态回归用例，断言非零通过）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/api_common/group_permission.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-28`
 
@@ -2776,7 +2776,8 @@ done
 | `CPS-12` | `2026-12-02 15:18:32 UTC` | `PASS`（0 P0 / 0 P1） | `buck_router::tests` 7/7（0 ignored，新建模块含 7 个 `buck_start_*` 用例）、`api::` 582 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `buck_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `2b6139d3fee961d6fd3f8bdb024993d00e03a605` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 | `CPS-26` | `2026-12-02 15:28:38 UTC` | `PASS`（0 P0 / 0 P1） | `buck_router::tests` 14/14（0 ignored，含 7 个新 `buck_file_*` 用例）、`api::` 589 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `buck_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `53a3650c4b5541a83938e4720dfdcfffdcbe2791` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 | `CPS-27` | `2026-12-02 15:37:53 UTC` | `PASS`（0 P0 / 0 P1） | `buck_router::tests` 21/21（0 ignored，含 7 个新 `buck_manifest_*` 用例）、`api::` 596 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `buck_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `fbf2ac1ad22bbbb0997b34e235ff1116f8da6a7b` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
-| `CPS-28` | `2026-12-02 15:49:19 UTC` | `PASS`（0 P0 / 0 P1） | `buck_router::tests` 28/28（0 ignored，含 7 个新 `buck_complete_*` / e2e 签名提交用例）、`api::` 603 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `buck_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步（含 Buck 4 路由映射与防死会话说明） | 本地提交（见 `libra log`） | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-28` | `2026-12-02 15:49:19 UTC` | `PASS`（0 P0 / 0 P1） | `buck_router::tests` 28/28（0 ignored，含 7 个新 `buck_complete_*` / e2e 签名提交用例）、`api::` 603 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `buck_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步（含 Buck 4 路由映射与防死会话说明） | `4086b6d7309d83d2f51df4d3c9075b5993145fdd` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-07` | `2026-12-02 16:03:13 UTC` | `PASS`（0 P0 / 0 P1） | `group_permission::tests` 6/6、`admin_router::tests` 4/4（3 站三态）、`group_router::tests` 1/1（9 站三态）、`push_queue_router::tests` 8/8（6 站三态）、`repo_router::tests` 5/5（`WriteActor` 三态）、`commit_router::tests` 5/5（`WriteActor` 三态）、`webhook_router::tests` 5/5（3 站 `WriteActor` 三态），全零 ignored；`GC-11` `group_permission.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 与 `docs/refactoring/contract.md` 已同步 | 本地提交（见 `libra log`） | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 
 ## Review log
 

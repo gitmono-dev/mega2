@@ -559,4 +559,104 @@ mod tests {
             assert!(webhook_snapshot(&state).await.is_empty());
         });
     }
+
+    #[test]
+    fn webhook_router_three_sites_write_actor_cedar_tri_state() {
+        use crate::api::api_common::group_permission::test_support::{
+            admin_cedar_state, custom_root_admin_acl_json, with_session_user,
+        };
+
+        ensure_initialized();
+        let lock = env_lock();
+        let _enc_key = EnvVarGuard::set(
+            &lock,
+            "MEGA_WEBHOOK_SECRET_ENC_KEY",
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        );
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build current-thread runtime");
+        rt.block_on(async {
+            let acl = custom_root_admin_acl_json();
+            let cookie = Some((
+                COOKIE.as_str(),
+                "better-auth.session_token=session".to_owned(),
+            ));
+
+            // Helper checking all 3 routes (POST /webhooks, GET /webhooks, DELETE /webhooks/{id}).
+            let assert_all_allowed =
+                |state: MonoApiServiceState, auth: Option<(&'static str, String)>| async move {
+                    let (post_st, body) =
+                        send(state.clone(), post_webhook_request(auth.clone())).await;
+                    assert_eq!(post_st, StatusCode::OK, "POST /webhooks failed: {body}");
+                    let json: serde_json::Value = serde_json::from_str(&body).expect("json");
+                    let id = json["data"]["id"].as_i64().expect("created webhook id");
+                    let (get_st, _) = send(state.clone(), get_webhooks_request(auth.clone())).await;
+                    assert_eq!(get_st, StatusCode::OK, "GET /webhooks failed");
+                    let (del_st, _) = send(state, delete_webhook_request(id, auth)).await;
+                    assert_eq!(del_st, StatusCode::OK, "DELETE /webhooks/{{id}} failed");
+                };
+
+            let assert_all_forbidden =
+                |state: MonoApiServiceState, auth: Option<(&'static str, String)>| async move {
+                    assert_eq!(
+                        send(state.clone(), post_webhook_request(auth.clone()))
+                            .await
+                            .0,
+                        StatusCode::FORBIDDEN
+                    );
+                    assert_eq!(
+                        send(state.clone(), get_webhooks_request(auth.clone()))
+                            .await
+                            .0,
+                        StatusCode::FORBIDDEN
+                    );
+                    assert_eq!(
+                        send(state, delete_webhook_request(999999, auth)).await.0,
+                        StatusCode::FORBIDDEN
+                    );
+                };
+
+            // off: legacy-admin allowed on all 3; root-admin & sub-admin get 403.
+            let (_t_off, state_off) =
+                admin_cedar_state("off", Some("legacy-admin"), Some(&acl)).await;
+            assert_all_allowed(state_off.clone(), cookie.clone()).await;
+            for denied in ["root-admin", "sub-admin"] {
+                assert_all_forbidden(with_session_user(&state_off, Some(denied)), cookie.clone())
+                    .await;
+            }
+
+            // shadow: legacy-admin allowed on all 3; non-legacy root-admin still 403.
+            let (_t_sh, state_sh) =
+                admin_cedar_state("shadow", Some("legacy-admin"), Some(&acl)).await;
+            assert_all_allowed(state_sh.clone(), cookie.clone()).await;
+            assert_all_forbidden(
+                with_session_user(&state_sh, Some("root-admin")),
+                cookie.clone(),
+            )
+            .await;
+
+            // enforce: root-admin (via PAT WriteActor) & trans-admin (cookie) allowed on all 3;
+            // legacy-admin, sub-admin, and bob denied 403 on all 3 (including read-only GET).
+            let (_t_enf, state_enf) = admin_cedar_state("enforce", None, Some(&acl)).await;
+            insert_pat(&state_enf, 70701, "root-admin", "pat_cps07_webhook_admin").await;
+            let pat_auth = Some((
+                AUTHORIZATION.as_str(),
+                "Bearer pat_cps07_webhook_admin".to_owned(),
+            ));
+            assert_all_allowed(state_enf.clone(), pat_auth).await;
+            assert_all_allowed(
+                with_session_user(&state_enf, Some("trans-admin")),
+                cookie.clone(),
+            )
+            .await;
+
+            for denied in ["legacy-admin", "sub-admin", "bob"] {
+                assert_all_forbidden(with_session_user(&state_enf, Some(denied)), cookie.clone())
+                    .await;
+            }
+        });
+    }
 }

@@ -412,3 +412,127 @@ fn validate_pagination(pagination: &Pagination) -> Result<(), ApiError> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use axum::{
+        body::Body,
+        http::{Method, Request, StatusCode, header},
+    };
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::api::api_common::group_permission::test_support::{
+        admin_cedar_state, custom_root_admin_acl_json, with_session_user,
+    };
+
+    async fn send_group_req(
+        state: MonoApiServiceState,
+        method: Method,
+        uri: &str,
+        body: Option<&str>,
+    ) -> StatusCode {
+        let (router, _) = routers().with_state(state).split_for_parts();
+        let mut req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(header::COOKIE, "better-auth.session_token=test");
+        if body.is_some() {
+            req = req.header(header::CONTENT_TYPE, "application/json");
+        }
+        router
+            .oneshot(
+                req.body(Body::from(body.unwrap_or("").to_owned()))
+                    .expect("build group request"),
+            )
+            .await
+            .expect("group response")
+            .status()
+    }
+
+    #[tokio::test]
+    async fn group_router_nine_sites_cedar_tri_state() {
+        let acl = custom_root_admin_acl_json();
+        let page_body = r#"{"pagination":{"page":1,"per_page":10},"additional":{}}"#;
+        let create_body = r#"{"name":"ops-team","description":"ops"}"#;
+        let update_body = r#"{"name":"ops-team-2","description":"ops2"}"#;
+        let members_body = r#"{"usernames":["bob"]}"#;
+
+        let routes: [(Method, &str, Option<&str>); 9] = [
+            (Method::POST, "/admin/groups", Some(create_body)),
+            (Method::POST, "/admin/groups/list", Some(page_body)),
+            (Method::GET, "/admin/groups/999999", None),
+            (Method::PUT, "/admin/groups/999999", Some(update_body)),
+            (Method::DELETE, "/admin/groups/999999", None),
+            (
+                Method::POST,
+                "/admin/groups/999999/members",
+                Some(members_body),
+            ),
+            (Method::DELETE, "/admin/groups/999999/members/bob", None),
+            (
+                Method::POST,
+                "/admin/groups/999999/members/list",
+                Some(page_body),
+            ),
+            (Method::GET, "/admin/users/bob/groups", None),
+        ];
+
+        // off: legacy-admin passes ensure_admin on all 9 routes; root-admin / sub-admin get 403.
+        let (_t_off, state_off) = admin_cedar_state("off", Some("legacy-admin"), Some(&acl)).await;
+        for (method, uri, body) in &routes {
+            let status = send_group_req(state_off.clone(), method.clone(), uri, *body).await;
+            assert_ne!(
+                status,
+                StatusCode::FORBIDDEN,
+                "off: legacy-admin must pass {method} {uri}"
+            );
+            for denied in ["root-admin", "sub-admin"] {
+                let s = with_session_user(&state_off, Some(denied));
+                assert_eq!(
+                    send_group_req(s, method.clone(), uri, *body).await,
+                    StatusCode::FORBIDDEN,
+                    "off: {denied} must be denied 403 on {method} {uri}"
+                );
+            }
+        }
+
+        // shadow: legacy-admin passes ensure_admin on all 9 routes; root-admin remains 403.
+        let (_t_sh, state_sh) = admin_cedar_state("shadow", Some("legacy-admin"), Some(&acl)).await;
+        for (method, uri, body) in &routes {
+            assert_ne!(
+                send_group_req(state_sh.clone(), method.clone(), uri, *body).await,
+                StatusCode::FORBIDDEN,
+                "shadow: legacy-admin must pass {method} {uri}"
+            );
+            let s = with_session_user(&state_sh, Some("root-admin"));
+            assert_eq!(
+                send_group_req(s, method.clone(), uri, *body).await,
+                StatusCode::FORBIDDEN,
+                "shadow: non-legacy root-admin must remain 403 on {method} {uri}"
+            );
+        }
+
+        // enforce: root-admin & trans-admin pass all 9 routes; legacy-admin / sub-admin / bob get 403.
+        let (_t_enf, state_enf) =
+            admin_cedar_state("enforce", Some("root-admin"), Some(&acl)).await;
+        for (method, uri, body) in &routes {
+            for allowed in ["root-admin", "trans-admin"] {
+                let s = with_session_user(&state_enf, Some(allowed));
+                assert_ne!(
+                    send_group_req(s, method.clone(), uri, *body).await,
+                    StatusCode::FORBIDDEN,
+                    "enforce: {allowed} must pass {method} {uri}"
+                );
+            }
+            for denied in ["legacy-admin", "sub-admin", "bob"] {
+                let s = with_session_user(&state_enf, Some(denied));
+                assert_eq!(
+                    send_group_req(s, method.clone(), uri, *body).await,
+                    StatusCode::FORBIDDEN,
+                    "enforce: {denied} must be denied 403 on {method} {uri}"
+                );
+            }
+        }
+    }
+}
