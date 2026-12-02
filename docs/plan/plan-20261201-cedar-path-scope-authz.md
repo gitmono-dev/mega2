@@ -664,7 +664,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 在 `src/contract/policy/resource.rs` 实现唯一权威请求路径规范化函数 `canonicalize_request_path` 与按组件边界沿最长前缀到根 `Repository::"/"` 收集规范仓库实体链的 `resolve_ancestor_resources`（`context.rs` `OnceLock` 缓存并集求值器与 Git/Traces 调用方迁移已按 G-09 分别拆出至 `CPS-16` 与 `CPS-13`）。
 
@@ -681,19 +681,19 @@
 
 **Acceptance criteria:**
 
-- [ ] `resource.rs` 公开提供 `canonicalize_request_path(input: &str) -> Result<String, PathNormalizeError>`，按 `ADR-CPS-01` 将合法路径规范化为 `"/"` 或无尾斜杠 `"/<seg>[/<seg>...]"`
-- [ ] `canonicalize_request_path` 拒绝含 `//`、`.`、`..`、NUL 或控制字符的非法路径并返回 `PathNormalizeError`
-- [ ] `resource.rs` 公开提供 `resolve_ancestor_resources(path, store)`，按从最长前缀到根 `Repository::"/"` 顺序返回 `store` 中全部匹配的规范仓库实体链
-- [ ] `resolve_ancestor_resources` 严格按路径组件边界匹配（`/app2/foo` 不命中 `Repository::"/app"`）
-- [ ] `resolve_ancestor_resources` 对 64 层深路径仅执行不超过 `depth + 1` 次哈希探查（O(depth)）
-- [ ] `resolve_ancestor_resources` 在输入非法路径时返回 `Missing`（fail-closed）
-- [ ] `resolve_ancestor_resources` 在 `store` 缺失根 `Repository::"/"` 时返回 `Missing`（fail-closed）
-- [ ] （ER-06 强制门，不计入 AC 上限）同步 `docs/refactoring/contract.md` 登记 `canonicalize_request_path` 与 `resolve_ancestor_resources` 路径规范化及祖先链查找契约
+- [x] `resource.rs` 公开提供 `canonicalize_request_path(input: &str) -> Result<String, PathNormalizeError>`，按 `ADR-CPS-01` 将合法路径规范化为 `"/"` 或无尾斜杠 `"/<seg>[/<seg>...]"`
+- [x] `canonicalize_request_path` 拒绝含 `//`、`.`、`..`、NUL 或控制字符的非法路径并返回 `PathNormalizeError`
+- [x] `resource.rs` 公开提供 `resolve_ancestor_resources(path, store)`，按从最长前缀到根 `Repository::"/"` 顺序返回 `store` 中全部匹配的规范仓库实体链
+- [x] `resolve_ancestor_resources` 严格按路径组件边界匹配（`/app2/foo` 不命中 `Repository::"/app"`）
+- [x] `resolve_ancestor_resources` 对 64 层深路径仅执行不超过 `depth + 1` 次哈希探查（O(depth)）
+- [x] `resolve_ancestor_resources` 在输入非法路径时返回 `Missing`（fail-closed）
+- [x] `resolve_ancestor_resources` 在 `store` 缺失根 `Repository::"/"` 时返回 `Missing`（fail-closed）
+- [x] （ER-06 强制门，不计入 AC 上限）同步 `docs/refactoring/contract.md` 登记 `canonicalize_request_path` 与 `resolve_ancestor_resources` 路径规范化及祖先链查找契约
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'contract::policy::resource::tests'`（新增具名用例 `(new)`：`canonicalize_valid_paths`、`canonicalize_rejects_traversal_and_control_chars`、`resolve_ancestor_chain_order`、`resolve_ancestor_respects_component_boundary_app2`、`resolve_ancestor_64_depth_bounded_probes`、`resolve_ancestor_invalid_path_missing`、`resolve_ancestor_missing_root_fail_closed`，断言非零通过）
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/contract/policy/resource.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'contract::policy::resource::tests'`（新增具名用例 `(new)`：`canonicalize_valid_paths`、`canonicalize_rejects_traversal_and_control_chars`、`resolve_ancestor_chain_order`、`resolve_ancestor_respects_component_boundary_app2`、`resolve_ancestor_64_depth_bounded_probes`、`resolve_ancestor_invalid_path_missing`、`resolve_ancestor_missing_root_fail_closed`，断言非零通过）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/contract/policy/resource.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-15`
 
@@ -2753,7 +2753,8 @@ done
 | 任务 | 时间（UTC） | review 结论 | Verification 摘要（命中 / 通过 / 跳过） | 文档门逐文件核对 | 提交 SHA | 推送门与发布证据（版本、tag、Release、D 门 run ID） |
 |---|---|---|---|---|---|---|
 | `CPS-01` | `2026-12-02 10:29:11 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::builder::tests` 14/14（0 ignored）、`contract::policy::tests` 12/12（0 ignored）；`GC-11` `builder.rs` full rc=0、`entitystore.rs` `--diff-base 15ba530` rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 已成对同步 | `2785bd13d1c603376938c037c0c32b143661d651` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
-| `CPS-15` | `2026-12-02 10:37:20 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::authz_audit::tests` 5/5（0 ignored）、`contract::policy::acl_audit_scenarios` 13/13（0 ignored）；`GC-11` `authz_audit.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 已成对同步 | 本地提交（见 `libra log`） | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-15` | `2026-12-02 10:37:20 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::authz_audit::tests` 5/5（0 ignored）、`contract::policy::acl_audit_scenarios` 13/13（0 ignored）；`GC-11` `authz_audit.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 已成对同步 | `befb8c4ca5dc20dbb92229555fad06ecf5a37bb5` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-02` | `2026-12-02 10:45:30 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::resource::tests` 12/12（0 ignored）；`GC-11` `resource.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/refactoring/contract.md` 已同步 | 本地提交（见 `libra log`） | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 
 ## Review log
 

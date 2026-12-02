@@ -126,6 +126,8 @@
 - `ROOT_REPOSITORY = Repository::"/"`：单 monorepo 根仓库实体标识，所有请求路径归一到此仓库，其 ACL 治理全部路径（ADR-UN-05）。
 - `normalize_resource(path)`：纯 O(1) 映射，任意合法请求路径（如 `/project`）→ 根仓库实体标识。
 - `root_repository_present(store)` / `resolve_resource(path, store)`：检查 store 是否含根仓库实体；缺失时返回 `ResourceResolution::Missing`（fail-closed）。
+- `canonicalize_request_path(input) -> Result<String, PathNormalizeError>`（CPS-02）：唯一权威请求路径规范化函数，将合法输入规约为 `"/"` 或无尾斜杠 `"/<seg>[/<seg>...]"`，拒绝 `//`、`.`、`..`、NUL 与控制字符。
+- `resolve_ancestor_resources(path, store) -> AncestorResolution`（CPS-02）：先经 `canonicalize_request_path` 规范化，按路径组件边界沿最长前缀到根 `Repository::"/"` 在 O(depth)（≤ `depth + 1` 次哈希探查）内收集 `store` 中匹配的规范仓库实体链；非法路径或缺失根仓 `Repository::"/"` 一律返回 `AncestorResolution::Missing`（fail-closed），且保证 `/app2/foo` 不误匹配 `Repository::"/app"`。
 - `decide_resource(enforcement, resolution)`：根实体缺失视为 would-deny——`enforce` 拒绝、`shadow` 放行但记录、`off` 放行。
 
 默认初始化产物（`src/jupiter/utils/converter.rs` 经 `generate_entity(admin, "/")`）只生成 `Repository::"/"` 一个仓库实体，且只为 `admins` 参数创建用户（不生成 maintainer/reader 成员）。
