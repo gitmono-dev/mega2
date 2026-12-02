@@ -243,12 +243,26 @@ async fn move_entry(
     state: State<MonoApiServiceState>,
     headers: HeaderMap,
     MaybeWriteActor(actor): MaybeWriteActor,
+    scope: Option<Extension<RequestScope>>,
     Json(mut json): Json<MoveEntryInfo>,
 ) -> Result<Json<CommonResult<MoveEntryResult>>, ApiError> {
     let requester = write_requester(&state, &headers, actor.as_ref(), &json.from_path)?;
     // The destination parent needs the same authorization; any failure
     // rejects the whole request before the handler runs.
     write_requester(&state, &headers, actor.as_ref(), &json.to_path)?;
+    let scope = scope.map(|Extension(inner)| inner);
+    authorize_review_push_repo(
+        &state,
+        requester.as_deref(),
+        join_entry_target(&json.from_path, &json.from_name),
+        scope.clone(),
+    )?;
+    authorize_review_push_repo(
+        &state,
+        requester.as_deref(),
+        join_entry_target(&json.to_path, &json.to_name),
+        scope,
+    )?;
     bind_review_author(&state, actor.as_ref(), &mut json.author_username);
     let handler = state.api_handler(json.from_path.as_ref()).await?;
     let result = handler.move_monorepo_entry(json.clone(), requester).await?;
@@ -824,6 +838,8 @@ mod tests {
             "users": {
                 "User::\"root-maint\"": { "euid": "User::\"root-maint\"", "parents": ["UserGroup::\"root-maintainers\""] },
                 "User::\"proj-a-maint\"": { "euid": "User::\"proj-a-maint\"", "parents": ["UserGroup::\"proj-a-maintainers\""] },
+                "User::\"proj-b-maint\"": { "euid": "User::\"proj-b-maint\"", "parents": ["UserGroup::\"proj-b-maintainers\""] },
+                "User::\"proj-ab-maint\"": { "euid": "User::\"proj-ab-maint\"", "parents": ["UserGroup::\"proj-a-maintainers\"", "UserGroup::\"proj-b-maintainers\""] },
                 "User::\"root-reader\"": { "euid": "User::\"root-reader\"", "parents": ["UserGroup::\"root-readers\""] }
             },
             "repos": {
@@ -842,6 +858,14 @@ mod tests {
                     "maintainers": "UserGroup::\"proj-a-maintainers\"",
                     "readers": "UserGroup::\"proj-a-readers\"",
                     "parents": []
+                },
+                "Repository::\"/project/b\"": {
+                    "euid": "Repository::\"/project/b\"",
+                    "is_private": true,
+                    "admins": "UserGroup::\"proj-b-admins\"",
+                    "maintainers": "UserGroup::\"proj-b-maintainers\"",
+                    "readers": "UserGroup::\"proj-b-readers\"",
+                    "parents": []
                 }
             },
             "user_groups": {
@@ -850,7 +874,10 @@ mod tests {
                 "UserGroup::\"root-readers\"": { "euid": "UserGroup::\"root-readers\"", "parents": [] },
                 "UserGroup::\"proj-a-admins\"": { "euid": "UserGroup::\"proj-a-admins\"", "parents": ["UserGroup::\"proj-a-maintainers\""] },
                 "UserGroup::\"proj-a-maintainers\"": { "euid": "UserGroup::\"proj-a-maintainers\"", "parents": ["UserGroup::\"proj-a-readers\""] },
-                "UserGroup::\"proj-a-readers\"": { "euid": "UserGroup::\"proj-a-readers\"", "parents": [] }
+                "UserGroup::\"proj-a-readers\"": { "euid": "UserGroup::\"proj-a-readers\"", "parents": [] },
+                "UserGroup::\"proj-b-admins\"": { "euid": "UserGroup::\"proj-b-admins\"", "parents": ["UserGroup::\"proj-b-maintainers\""] },
+                "UserGroup::\"proj-b-maintainers\"": { "euid": "UserGroup::\"proj-b-maintainers\"", "parents": ["UserGroup::\"proj-b-readers\""] },
+                "UserGroup::\"proj-b-readers\"": { "euid": "UserGroup::\"proj-b-readers\"", "parents": [] }
             },
             "changelists": {},
             "issues": {}
@@ -1953,6 +1980,249 @@ mod tests {
         )
         .await;
         assert!(res.is_ok(), "trunk save_edit must succeed: {res:?}");
+    }
+
+    fn sample_move_entry(
+        from_path: &str,
+        from_name: &str,
+        to_path: &str,
+        to_name: &str,
+    ) -> MoveEntryInfo {
+        MoveEntryInfo {
+            from_path: from_path.to_owned(),
+            from_name: from_name.to_owned(),
+            to_path: to_path.to_owned(),
+            to_name: to_name.to_owned(),
+            is_directory: true,
+            author_username: None,
+            skip_build: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn move_entry_denies_when_from_path_forbidden() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = review_preview_state(temp.path(), "enforce", false).await;
+        // proj-b-maint has PushRepo on /project/b only, NOT /project/a
+        let err = move_entry(
+            State(state),
+            HeaderMap::new(),
+            MaybeWriteActor(Some(preview_login_user("proj-b-maint"))),
+            None,
+            Json(sample_move_entry("/project/a", "src", "/project/b", "dst")),
+        )
+        .await
+        .expect_err("missing from_path permission must return 403");
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn move_entry_denies_when_to_path_forbidden() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = review_preview_state(temp.path(), "enforce", false).await;
+        // proj-a-maint has PushRepo on /project/a only, NOT /project/b
+        let err = move_entry(
+            State(state),
+            HeaderMap::new(),
+            MaybeWriteActor(Some(preview_login_user("proj-a-maint"))),
+            None,
+            Json(sample_move_entry("/project/a", "src", "/project/b", "dst")),
+        )
+        .await
+        .expect_err("missing to_path permission must return 403");
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn move_entry_403_zero_tree_mutation() {
+        use sea_orm::{ConnectionTrait, Statement};
+
+        use crate::jupiter::storage::base_storage::StorageConnector;
+
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = review_preview_state(temp.path(), "enforce", true).await;
+        seed_provisioned_dir(&state, "/project/a/src").await;
+        seed_provisioned_dir(&state, "/project/b").await;
+        let cl_storage = state.storage.cl_storage();
+        let conn = cl_storage.get_connection();
+        let before_refs: i64 = conn
+            .query_one_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT count(*) FROM mega_refs".to_owned(),
+            ))
+            .await
+            .expect("query refs")
+            .expect("count row")
+            .try_get_by_index(0)
+            .expect("count");
+        let before_cls: i64 = conn
+            .query_one_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT count(*) FROM mega_cl".to_owned(),
+            ))
+            .await
+            .expect("query cls")
+            .expect("count row")
+            .try_get_by_index(0)
+            .expect("count");
+
+        let err = move_entry(
+            State(state.clone()),
+            HeaderMap::new(),
+            MaybeWriteActor(Some(preview_login_user("proj-a-maint"))),
+            None,
+            Json(sample_move_entry("/project/a", "src", "/project/b", "dst")),
+        )
+        .await
+        .expect_err("forbidden destination must return 403");
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+
+        let after_refs: i64 = conn
+            .query_one_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT count(*) FROM mega_refs".to_owned(),
+            ))
+            .await
+            .expect("query refs after")
+            .expect("count row")
+            .try_get_by_index(0)
+            .expect("count");
+        let after_cls: i64 = conn
+            .query_one_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT count(*) FROM mega_cl".to_owned(),
+            ))
+            .await
+            .expect("query cls after")
+            .expect("count row")
+            .try_get_by_index(0)
+            .expect("count");
+        assert_eq!(after_refs, before_refs, "403 must not create new refs");
+        assert_eq!(after_cls, before_cls, "403 must not create new CLs");
+    }
+
+    #[tokio::test]
+    async fn move_entry_allows_both_paths_maintainer() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = review_preview_state(temp.path(), "enforce", true).await;
+        seed_provisioned_dir(&state, "/project/a/src1").await;
+        seed_provisioned_dir(&state, "/project/a/src2").await;
+        seed_provisioned_dir(&state, "/project/b").await;
+
+        // Direct maintainer on both /project/a and /project/b
+        let ab_res = move_entry(
+            State(state.clone()),
+            HeaderMap::new(),
+            MaybeWriteActor(Some(preview_login_user("proj-ab-maint"))),
+            None,
+            Json(sample_move_entry(
+                "/project/a",
+                "src1",
+                "/project/b",
+                "dst1",
+            )),
+        )
+        .await;
+        assert!(
+            ab_res.is_ok(),
+            "maintainer on both paths must be allowed: {ab_res:?}"
+        );
+
+        // Root ancestor maintainer covers both /project/a and /project/b
+        let root_res = move_entry(
+            State(state),
+            HeaderMap::new(),
+            MaybeWriteActor(Some(preview_login_user("root-maint"))),
+            None,
+            Json(sample_move_entry(
+                "/project/a",
+                "src2",
+                "/project/b",
+                "dst2",
+            )),
+        )
+        .await;
+        assert!(
+            root_res.is_ok(),
+            "root ancestor maintainer must be allowed: {root_res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn move_entry_off_allows() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = review_preview_state(temp.path(), "off", true).await;
+        seed_provisioned_dir(&state, "/project/a/off_src").await;
+        seed_provisioned_dir(&state, "/project/b").await;
+        let res = move_entry(
+            State(state),
+            HeaderMap::new(),
+            MaybeWriteActor(Some(preview_login_user("root-reader"))),
+            None,
+            Json(sample_move_entry(
+                "/project/a",
+                "off_src",
+                "/project/b",
+                "off_dst",
+            )),
+        )
+        .await;
+        assert!(res.is_ok(), "off mode must allow reader: {res:?}");
+    }
+
+    #[tokio::test]
+    async fn move_entry_shadow_reader_allows() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = review_preview_state(temp.path(), "shadow", true).await;
+        seed_provisioned_dir(&state, "/project/a/sh_src").await;
+        seed_provisioned_dir(&state, "/project/b").await;
+        let _ = authorize_review_push_repo(
+            &state,
+            Some("root-reader"),
+            "/project/a/warmup".to_owned(),
+            None,
+        );
+
+        let (res, logs) = capture_preview_warn_logs_async(|| {
+            move_entry(
+                State(state),
+                HeaderMap::new(),
+                MaybeWriteActor(Some(preview_login_user("root-reader"))),
+                None,
+                Json(sample_move_entry(
+                    "/project/a",
+                    "sh_src",
+                    "/project/b",
+                    "sh_dst",
+                )),
+            )
+        })
+        .await;
+        assert!(
+            res.is_ok(),
+            "shadow mode must allow reader through move_entry: {res:?}"
+        );
+        assert!(
+            logs.iter()
+                .any(|l| l.contains("authz_would_deny") && l.contains("root-reader")),
+            "expected authz_would_deny log from move_entry under shadow, got: {logs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn move_entry_unauth_401() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = review_preview_state(temp.path(), "enforce", false).await;
+        let err = move_entry(
+            State(state),
+            HeaderMap::new(),
+            MaybeWriteActor(None),
+            None,
+            Json(sample_move_entry("/project/a", "src", "/project/b", "dst")),
+        )
+        .await
+        .expect_err("anonymous must return 401 before Cedar");
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
     }
 }
 
