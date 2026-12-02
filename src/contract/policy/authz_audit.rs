@@ -75,6 +75,14 @@ pub struct SanitizedReport {
     pub diff_verdict: DiffVerdict,
 }
 
+/// Per-repository expanded role membership (CPS-15).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepoRoleMembers {
+    pub admins: BTreeSet<String>,
+    pub maintainers: BTreeSet<String>,
+    pub readers: BTreeSet<String>,
+}
+
 /// Who holds which role, after group hierarchies are expanded.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RoleProjection {
@@ -85,6 +93,11 @@ pub struct RoleProjection {
     /// silently repointed at another group is a privilege change even when no
     /// user moved.
     pub repo_role_refs: BTreeMap<String, RepoRoleRefs>,
+    /// Per-subrepo expanded role membership keyed by non-root repository EUID
+    /// (e.g. `Repository::"/project/a"`). Annotated with `#[serde(default)]`
+    /// so pre-CPS-15 `BaselineArtifact` JSON continues to deserialize cleanly.
+    #[serde(default)]
+    pub subrepo_roles: BTreeMap<String, RepoRoleMembers>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -277,6 +290,8 @@ fn project_roles(value: &Value) -> RoleProjection {
         }
     }
 
+    const ROOT_REPO_KEY: &str = "Repository::\"/\"";
+
     let mut projection = RoleProjection::default();
     if let Some(repos) = value.get("repos").and_then(Value::as_object) {
         for (repo_key, repo) in repos {
@@ -292,19 +307,38 @@ fn project_roles(value: &Value) -> RoleProjection {
                 readers: role_ref("readers"),
             };
 
-            for (group, bucket) in [
-                (&refs.admins, &mut projection.admins),
-                (&refs.maintainers, &mut projection.maintainers),
-                (&refs.readers, &mut projection.readers),
-            ] {
-                if group.is_empty() {
-                    continue;
-                }
-                for (user, groups) in &user_groups {
-                    if groups.contains(group) {
-                        bucket.insert(user.clone());
+            if repo_key == ROOT_REPO_KEY {
+                for (group, bucket) in [
+                    (&refs.admins, &mut projection.admins),
+                    (&refs.maintainers, &mut projection.maintainers),
+                    (&refs.readers, &mut projection.readers),
+                ] {
+                    if group.is_empty() {
+                        continue;
+                    }
+                    for (user, groups) in &user_groups {
+                        if groups.contains(group) {
+                            bucket.insert(user.clone());
+                        }
                     }
                 }
+            } else {
+                let mut members = RepoRoleMembers::default();
+                for (group, bucket) in [
+                    (&refs.admins, &mut members.admins),
+                    (&refs.maintainers, &mut members.maintainers),
+                    (&refs.readers, &mut members.readers),
+                ] {
+                    if group.is_empty() {
+                        continue;
+                    }
+                    for (user, groups) in &user_groups {
+                        if groups.contains(group) {
+                            bucket.insert(user.clone());
+                        }
+                    }
+                }
+                projection.subrepo_roles.insert(repo_key.clone(), members);
             }
 
             projection.repo_role_refs.insert(repo_key.clone(), refs);
@@ -479,5 +513,249 @@ fn role_differences(baseline: &RoleProjection, current: &RoleProjection) -> Vec<
         }
     }
 
+    let subrepo_keys: BTreeSet<&String> = baseline
+        .subrepo_roles
+        .keys()
+        .chain(current.subrepo_roles.keys())
+        .collect();
+    let empty_members = RepoRoleMembers::default();
+    for repo in subrepo_keys {
+        let before = baseline.subrepo_roles.get(repo).unwrap_or(&empty_members);
+        let after = current.subrepo_roles.get(repo).unwrap_or(&empty_members);
+        for (role, b_set, a_set) in [
+            ("admin", &before.admins, &after.admins),
+            ("maintainer", &before.maintainers, &after.maintainers),
+            ("reader", &before.readers, &after.readers),
+        ] {
+            for added in a_set.difference(b_set) {
+                differences.push(format!(
+                    "subrepo `{repo}` {role}: `{added}` gained the role"
+                ));
+            }
+            for removed in b_set.difference(a_set) {
+                differences.push(format!(
+                    "subrepo `{repo}` {role}: `{removed}` lost the role"
+                ));
+            }
+        }
+    }
+
     differences
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn multi_repo_snapshot() -> String {
+        serde_json::json!({
+            "users": {
+                r#"User::"root-admin""#: {
+                    "euid": r#"User::"root-admin""#,
+                    "parents": [r#"UserGroup::"admin""#]
+                },
+                r#"User::"sub-admin""#: {
+                    "euid": r#"User::"sub-admin""#,
+                    "parents": [r#"UserGroup::"sub_admin""#]
+                },
+                r#"User::"sub-maint""#: {
+                    "euid": r#"User::"sub-maint""#,
+                    "parents": [r#"UserGroup::"sub_maint""#]
+                }
+            },
+            "repos": {
+                r#"Repository::"/""#: {
+                    "euid": r#"Repository::"/""#,
+                    "is_private": true,
+                    "admins": r#"UserGroup::"admin""#,
+                    "maintainers": r#"UserGroup::"matainer""#,
+                    "readers": r#"UserGroup::"reader""#,
+                    "parents": []
+                },
+                r#"Repository::"/project/a""#: {
+                    "euid": r#"Repository::"/project/a""#,
+                    "is_private": true,
+                    "admins": r#"UserGroup::"sub_admin""#,
+                    "maintainers": r#"UserGroup::"sub_maint""#,
+                    "readers": r#"UserGroup::"sub_reader""#,
+                    "parents": []
+                }
+            },
+            "user_groups": {
+                r#"UserGroup::"admin""#: { "euid": r#"UserGroup::"admin""#, "parents": [r#"UserGroup::"matainer""#] },
+                r#"UserGroup::"matainer""#: { "euid": r#"UserGroup::"matainer""#, "parents": [r#"UserGroup::"reader""#] },
+                r#"UserGroup::"reader""#: { "euid": r#"UserGroup::"reader""#, "parents": [] },
+                r#"UserGroup::"sub_admin""#: { "euid": r#"UserGroup::"sub_admin""#, "parents": [r#"UserGroup::"sub_maint""#] },
+                r#"UserGroup::"sub_maint""#: { "euid": r#"UserGroup::"sub_maint""#, "parents": [r#"UserGroup::"sub_reader""#] },
+                r#"UserGroup::"sub_reader""#: { "euid": r#"UserGroup::"sub_reader""#, "parents": [] }
+            },
+            "changelists": {},
+            "issues": {}
+        })
+        .to_string()
+    }
+
+    fn root_only_snapshot() -> String {
+        serde_json::json!({
+            "users": {
+                r#"User::"root-admin""#: {
+                    "euid": r#"User::"root-admin""#,
+                    "parents": [r#"UserGroup::"admin""#]
+                }
+            },
+            "repos": {
+                r#"Repository::"/""#: {
+                    "euid": r#"Repository::"/""#,
+                    "is_private": true,
+                    "admins": r#"UserGroup::"admin""#,
+                    "maintainers": r#"UserGroup::"matainer""#,
+                    "readers": r#"UserGroup::"reader""#,
+                    "parents": []
+                }
+            },
+            "user_groups": {
+                r#"UserGroup::"admin""#: { "euid": r#"UserGroup::"admin""#, "parents": [r#"UserGroup::"matainer""#] },
+                r#"UserGroup::"matainer""#: { "euid": r#"UserGroup::"matainer""#, "parents": [r#"UserGroup::"reader""#] },
+                r#"UserGroup::"reader""#: { "euid": r#"UserGroup::"reader""#, "parents": [] }
+            },
+            "changelists": {},
+            "issues": {}
+        })
+        .to_string()
+    }
+
+    #[test]
+    fn root_projection_excludes_subrepo_admins() {
+        let outcome = bootstrap_candidate(&multi_repo_snapshot()).expect("bootstrap");
+        assert_eq!(
+            outcome.artifact.roles.admins,
+            BTreeSet::from([r#"User::"root-admin""#.to_owned()])
+        );
+        assert_eq!(outcome.report.closure_count, 1);
+
+        let sub = outcome
+            .artifact
+            .roles
+            .subrepo_roles
+            .get(r#"Repository::"/project/a""#)
+            .expect("subrepo projection must be keyed by subrepo EUID");
+        assert_eq!(
+            sub.admins,
+            BTreeSet::from([r#"User::"sub-admin""#.to_owned()])
+        );
+        assert_eq!(
+            sub.maintainers,
+            BTreeSet::from([
+                r#"User::"sub-admin""#.to_owned(),
+                r#"User::"sub-maint""#.to_owned(),
+            ])
+        );
+    }
+
+    #[test]
+    fn subrepo_admins_not_flagged_as_root_closure_only() {
+        let outcome = bootstrap_candidate(&multi_repo_snapshot()).expect("bootstrap");
+        assert!(
+            outcome.findings.closure_only_admins.is_empty(),
+            "subrepo-only admin must not be flagged as root closure_only_admins: {:?}",
+            outcome.findings.closure_only_admins
+        );
+        assert_eq!(
+            outcome.findings.admin_closure,
+            BTreeSet::from([r#"User::"root-admin""#.to_owned()])
+        );
+    }
+
+    #[test]
+    fn legacy_baseline_artifact_deserializes_with_default() {
+        // Pre-CPS-15 BaselineArtifact JSON lacks `subrepo_roles`.
+        let legacy_json = serde_json::json!({
+            "digest": "abc123",
+            "normalized_snapshot": "{}",
+            "roles": {
+                "admins": [r#"User::"root-admin""#],
+                "maintainers": [r#"User::"root-admin""#],
+                "readers": [r#"User::"root-admin""#],
+                "repo_role_refs": {
+                    r#"Repository::"/""#: {
+                        "admins": r#"UserGroup::"admin""#,
+                        "maintainers": r#"UserGroup::"matainer""#,
+                        "readers": r#"UserGroup::"reader""#
+                    }
+                }
+            }
+        })
+        .to_string();
+
+        let parsed: BaselineArtifact =
+            serde_json::from_str(&legacy_json).expect("legacy BaselineArtifact must deserialize");
+        assert!(parsed.roles.subrepo_roles.is_empty());
+        assert_eq!(
+            parsed.roles.admins,
+            BTreeSet::from([r#"User::"root-admin""#.to_owned()])
+        );
+    }
+
+    #[test]
+    fn compare_root_only_baseline_unchanged() {
+        let snap = root_only_snapshot();
+        let boot = bootstrap_candidate(&snap).expect("bootstrap");
+        // Strip subrepo_roles from serialized baseline to simulate pre-CPS-15 file on disk.
+        let mut val = serde_json::to_value(&boot.artifact).expect("to_value");
+        val.get_mut("roles")
+            .and_then(Value::as_object_mut)
+            .expect("roles obj")
+            .remove("subrepo_roles");
+        let legacy_baseline: BaselineArtifact =
+            serde_json::from_value(val).expect("deserialize legacy root-only baseline");
+
+        let compared = compare(&snap, &legacy_baseline, &legacy_baseline.digest).expect("compare");
+        assert_eq!(compared.report.diff_verdict, DiffVerdict::Match);
+        assert_eq!(compared.report.closure_count, 1);
+        assert!(
+            compared.findings.role_differences.is_empty(),
+            "root-only baseline compare must produce zero role_differences: {:?}",
+            compared.findings.role_differences
+        );
+    }
+
+    #[test]
+    fn compare_legacy_subrepo_baseline_match_with_role_differences() {
+        let snap = multi_repo_snapshot();
+        let current = bootstrap_candidate(&snap).expect("bootstrap");
+
+        // Construct a pre-CPS-15 approved baseline for the exact same snapshot:
+        // same digest/normalized_snapshot, but `admins` merged both root and subrepo admins
+        // and `subrepo_roles` did not exist.
+        let legacy_json = serde_json::json!({
+            "digest": current.artifact.digest,
+            "normalized_snapshot": current.artifact.normalized_snapshot,
+            "roles": {
+                "admins": [r#"User::"root-admin""#, r#"User::"sub-admin""#],
+                "maintainers": [r#"User::"root-admin""#, r#"User::"sub-admin""#, r#"User::"sub-maint""#],
+                "readers": [r#"User::"root-admin""#, r#"User::"sub-admin""#, r#"User::"sub-maint""#],
+                "repo_role_refs": current.artifact.roles.repo_role_refs
+            }
+        })
+        .to_string();
+        let legacy_baseline: BaselineArtifact =
+            serde_json::from_str(&legacy_json).expect("deserialize legacy multi-repo baseline");
+
+        let compared = compare(&snap, &legacy_baseline, &legacy_baseline.digest).expect("compare");
+        assert_eq!(compared.report.diff_verdict, DiffVerdict::Match);
+        assert_eq!(compared.report.closure_count, 1);
+        assert!(
+            !compared.findings.role_differences.is_empty(),
+            "legacy multi-repo baseline compare must report non-empty role_differences alongside Match"
+        );
+        assert!(
+            compared
+                .findings
+                .role_differences
+                .iter()
+                .any(|d| d.contains(r#"admin: `User::"sub-admin"` lost the role"#)),
+            "expected root admin loss entry for sub-admin, got: {:?}",
+            compared.findings.role_differences
+        );
+    }
 }

@@ -598,7 +598,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 在 `authz_audit.rs` 将 `RoleProjection` 根集合严格限定于 `Repository::"/"`，新增标注 `#[serde(default)]` 的按仓路径分键子仓角色投影字段以保持历史 `BaselineArtifact` JSON 反序列化兼容，并同步验证 `compare`（`:422-456`）在根仓与历史含子仓基线（`DiffVerdict::Match` 伴随非空 `role_differences`）两类场景下的行为及 `src/contract/policy/mod.rs:713-718` 夹具。
 
@@ -614,19 +614,19 @@
 
 **Acceptance criteria:**
 
-- [ ] `authz_audit.rs` 将 `RoleProjection` 全局根角色集合（`admins`/`maintainers`/`readers`）严格限定于 `Repository::"/"`
-- [ ] `authz_audit.rs` 不将仅具子仓管理员权限的用户误报为根仓 `closure_only_admins`
-- [ ] `authz_audit.rs` 在 `RoleProjection` 新增按仓路径分键的子仓角色投影字段并标注 `#[serde(default)]`
-- [ ] 历史已批准 `BaselineArtifact` JSON（不含新增子仓字段）经 `commands/authz_audit.rs:277-278` 反序列化成功
-- [ ] 对存量仅含根仓 `Repository::"/"` 的快照，`compare` 输出与改动前完全一致（零差异）
-- [ ] 对快照未变但历史基线含非根管理员的场景，`compare` 产出 `DiffVerdict::Match` 伴随非空 `role_differences`（升级说明交 `CPS-14` 表面 ③ 审计）
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 说明多仓角色投影及历史含子仓基线出现 `Match` 伴随 `role_differences` 的运维解读指引
+- [x] `authz_audit.rs` 将 `RoleProjection` 全局根角色集合（`admins`/`maintainers`/`readers`）严格限定于 `Repository::"/"`
+- [x] `authz_audit.rs` 不将仅具子仓管理员权限的用户误报为根仓 `closure_only_admins`
+- [x] `authz_audit.rs` 在 `RoleProjection` 新增按仓路径分键的子仓角色投影字段并标注 `#[serde(default)]`
+- [x] 历史已批准 `BaselineArtifact` JSON（不含新增子仓字段）经 `commands/authz_audit.rs:277-278` 反序列化成功
+- [x] 对存量仅含根仓 `Repository::"/"` 的快照，`compare` 输出与改动前完全一致（零差异）
+- [x] 对快照未变但历史基线含非根管理员的场景，`compare` 产出 `DiffVerdict::Match` 伴随非空 `role_differences`（升级说明交 `CPS-14` 表面 ③ 审计）
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 说明多仓角色投影及历史含子仓基线出现 `Match` 伴随 `role_differences` 的运维解读指引
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'contract::policy::authz_audit::tests'` `(new)`（新建单测模块，覆盖具名用例 `root_projection_excludes_subrepo_admins`、`subrepo_admins_not_flagged_as_root_closure_only`、`legacy_baseline_artifact_deserializes_with_default`、`compare_root_only_baseline_unchanged`、`compare_legacy_subrepo_baseline_match_with_role_differences`，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'contract::policy::acl_audit_scenarios'`（复核 `mod.rs:713-718` 审计基线场景零回归，断言非零通过）
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/contract/policy/authz_audit.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'contract::policy::authz_audit::tests'` `(new)`（新建单测模块，覆盖具名用例 `root_projection_excludes_subrepo_admins`、`subrepo_admins_not_flagged_as_root_closure_only`、`legacy_baseline_artifact_deserializes_with_default`、`compare_root_only_baseline_unchanged`、`compare_legacy_subrepo_baseline_match_with_role_differences`，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'contract::policy::acl_audit_scenarios'`（复核 `mod.rs:713-718` 审计基线场景零回归，断言非零通过）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/contract/policy/authz_audit.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-01`
 
@@ -2752,7 +2752,8 @@ done
 
 | 任务 | 时间（UTC） | review 结论 | Verification 摘要（命中 / 通过 / 跳过） | 文档门逐文件核对 | 提交 SHA | 推送门与发布证据（版本、tag、Release、D 门 run ID） |
 |---|---|---|---|---|---|---|
-| `CPS-01` | `2026-12-02 10:29:11 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::builder::tests` 14/14（0 ignored）、`contract::policy::tests` 12/12（0 ignored）；`GC-11` `builder.rs` full rc=0、`entitystore.rs` `--diff-base 15ba530` rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 已成对同步 | 本地提交（见 `libra log`） | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-01` | `2026-12-02 10:29:11 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::builder::tests` 14/14（0 ignored）、`contract::policy::tests` 12/12（0 ignored）；`GC-11` `builder.rs` full rc=0、`entitystore.rs` `--diff-base 15ba530` rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 已成对同步 | `2785bd13d1c603376938c037c0c32b143661d651` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-15` | `2026-12-02 10:37:20 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::authz_audit::tests` 5/5（0 ignored）、`contract::policy::acl_audit_scenarios` 13/13（0 ignored）；`GC-11` `authz_audit.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 已成对同步 | 本地提交（见 `libra log`） | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 
 ## Review log
 

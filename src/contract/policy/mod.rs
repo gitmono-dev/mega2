@@ -715,6 +715,7 @@ mod acl_audit_scenarios {
                 maintainers: admin_set.clone(),
                 readers: admin_set,
                 repo_role_refs,
+                subrepo_roles: BTreeMap::new(),
             }
         };
 
