@@ -10,7 +10,6 @@ use axum::{
 use chrono::Utc;
 use futures::{StreamExt, TryStreamExt};
 use http::header;
-use percent_encoding::percent_decode_str;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{
@@ -21,13 +20,16 @@ use crate::{
         oauth::{MaybeWriteActor, model::LoginUser},
     },
     common::errors::{ApiError, MegaError},
-    contract::api::artifacts::{
-        ARTIFACT_PRESIGN_URL_TTL_SECS, ArtifactBatchRequest, ArtifactBatchResponse,
-        ArtifactCommitRequest, ArtifactCommitResponse, ArtifactDiscoveryResponse, ArtifactLink,
-        ArtifactListSetsResponse, ArtifactObjectReadActions, ArtifactObjectReadResponse,
-        ArtifactObjectType, ArtifactResolveFileResponse, ArtifactSetDetailResponse,
-        DownloadArtifactObjectQuery, GetArtifactSetQuery, ListArtifactSetsQuery,
-        ResolveArtifactFileQuery,
+    contract::{
+        api::artifacts::{
+            ARTIFACT_PRESIGN_URL_TTL_SECS, ArtifactBatchRequest, ArtifactBatchResponse,
+            ArtifactCommitRequest, ArtifactCommitResponse, ArtifactDiscoveryResponse, ArtifactLink,
+            ArtifactListSetsResponse, ArtifactObjectReadActions, ArtifactObjectReadResponse,
+            ArtifactObjectType, ArtifactResolveFileResponse, ArtifactSetDetailResponse,
+            DownloadArtifactObjectQuery, GetArtifactSetQuery, ListArtifactSetsQuery,
+            ResolveArtifactFileQuery,
+        },
+        policy::resource::canonicalize_request_path,
     },
     jupiter::service::artifact_service::ArtifactService,
 };
@@ -52,13 +54,51 @@ pub fn routers() -> OpenApiRouter<MonoApiServiceState> {
     )
 }
 
-fn decode_path_segment(segment: &str) -> String {
-    percent_decode_str(segment).decode_utf8_lossy().into_owned()
+/// Validated single-decoded repository path extracted from Axum `Path<String>` (CPS-05).
+///
+/// Axum's `Path<String>` extractor already performs strict single-pass UTF-8
+/// percent-decoding. We never percent-decode a second time:
+/// - `db_key` preserves the historical `artifact_sets.repo` format without a
+///   leading `/` (e.g. `org/project`).
+/// - `cedar_path` is the canonical `/`-rooted Cedar repository path (e.g.
+///   `/org/project`), validated via [`canonicalize_request_path`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ValidatedArtifactRepo {
+    db_key: String,
+    cedar_path: String,
+}
+
+fn validate_artifact_repo(repo: &str) -> Result<ValidatedArtifactRepo, ApiError> {
+    if repo.is_empty()
+        || repo.contains('%')
+        || repo.contains('\\')
+        || repo.starts_with('/')
+        || repo.ends_with('/')
+        || repo.chars().any(char::is_control)
+    {
+        return Err(ApiError::bad_request(anyhow::anyhow!(
+            "invalid artifact repository path"
+        )));
+    }
+    for segment in repo.split('/') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return Err(ApiError::bad_request(anyhow::anyhow!(
+                "invalid artifact repository path"
+            )));
+        }
+    }
+    let candidate = format!("/{repo}");
+    let cedar_path = canonicalize_request_path(&candidate)
+        .map_err(|_| ApiError::bad_request(anyhow::anyhow!("invalid artifact repository path")))?;
+    Ok(ValidatedArtifactRepo {
+        db_key: repo.to_owned(),
+        cedar_path,
+    })
 }
 
 /// Morphology-aware artifacts write gate (plan-20260921 AR-01 / plan-20261128 BRH-13):
 /// - On storage-only (`git.push_auth` is `Some(...)`), authorize through
-///   `authorize_trunk_api_write` against the decoded repo path with a leading `/`
+///   `authorize_trunk_api_write` against the canonical `/`-rooted repo path
 ///   (ADR-AR-02; `push_auth=none` allows anonymous writes, `push_auth=token` enforces
 ///   scoped Bearer tokens).
 /// - On Review (`git.push_auth` is `None`), require an authenticated identity from
@@ -66,7 +106,7 @@ fn decode_path_segment(segment: &str) -> String {
 fn authorize_artifacts_write(
     state: &MonoApiServiceState,
     headers: &HeaderMap,
-    repo: &str,
+    validated_repo: &ValidatedArtifactRepo,
     actor: Option<&LoginUser>,
 ) -> Result<(), ApiError> {
     let config = state.storage.config();
@@ -79,12 +119,7 @@ fn authorize_artifacts_write(
         }
         return Ok(());
     }
-    let path = if repo.starts_with('/') {
-        repo.to_owned()
-    } else {
-        format!("/{repo}")
-    };
-    authorize_trunk_api_write(&config.git, headers, &path)?;
+    authorize_trunk_api_write(&config.git, headers, &validated_repo.cedar_path)?;
     Ok(())
 }
 
@@ -107,8 +142,9 @@ fn mega_to_api(err: MegaError) -> ApiError {
 )]
 pub async fn discovery(
     State(state): State<MonoApiServiceState>,
-    Path(_repo): Path<String>,
+    Path(repo): Path<String>,
 ) -> Result<Json<ArtifactDiscoveryResponse>, ApiError> {
+    let _ = validate_artifact_repo(&repo)?;
     Ok(Json(state.storage.artifact_service.discovery_response()))
 }
 
@@ -137,11 +173,11 @@ pub async fn list_artifact_sets(
     Path(repo): Path<String>,
     Query(q): Query<ListArtifactSetsQuery>,
 ) -> Result<Json<ArtifactListSetsResponse>, ApiError> {
-    let repo = decode_path_segment(&repo);
+    let repo = validate_artifact_repo(&repo)?;
     let body = state
         .storage
         .artifact_service
-        .list_artifact_sets(&repo, &q)
+        .list_artifact_sets(&repo.db_key, &q)
         .await
         .map_err(mega_to_api)?;
     Ok(Json(body))
@@ -169,12 +205,11 @@ pub async fn get_artifact_set(
     Path((repo, artifact_set_id)): Path<(String, String)>,
     Query(q): Query<GetArtifactSetQuery>,
 ) -> Result<Json<ArtifactSetDetailResponse>, ApiError> {
-    let repo = decode_path_segment(&repo);
-    let artifact_set_id = decode_path_segment(&artifact_set_id);
+    let repo = validate_artifact_repo(&repo)?;
     let body = state
         .storage
         .artifact_service
-        .get_artifact_set_detail(&repo, &artifact_set_id, &q)
+        .get_artifact_set_detail(&repo.db_key, &artifact_set_id, &q)
         .await
         .map_err(mega_to_api)?;
     Ok(Json(body))
@@ -204,11 +239,11 @@ pub async fn resolve_artifact_file(
     Path(repo): Path<String>,
     Query(q): Query<ResolveArtifactFileQuery>,
 ) -> Result<Json<ArtifactResolveFileResponse>, ApiError> {
-    let repo = decode_path_segment(&repo);
+    let repo = validate_artifact_repo(&repo)?;
     let body = state
         .storage
         .artifact_service
-        .resolve_artifact_file(&repo, &q)
+        .resolve_artifact_file(&repo.db_key, &q)
         .await
         .map_err(mega_to_api)?;
     Ok(Json(body))
@@ -242,12 +277,11 @@ pub async fn download_object(
     Query(q): Query<DownloadArtifactObjectQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
-    let repo = decode_path_segment(&repo);
-    let oid = decode_path_segment(&oid);
+    let repo = validate_artifact_repo(&repo)?;
     let svc = &state.storage.artifact_service;
 
     let model = svc
-        .artifact_object_model_for_committed_repo_download(&repo, &oid)
+        .artifact_object_model_for_committed_repo_download(&repo.db_key, &oid)
         .await
         .map_err(mega_to_api)?;
 
@@ -376,11 +410,10 @@ pub async fn head_artifact_object(
     State(state): State<MonoApiServiceState>,
     Path((repo, oid)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
-    let repo = decode_path_segment(&repo);
-    let oid = decode_path_segment(&oid);
+    let repo = validate_artifact_repo(&repo)?;
     let svc = &state.storage.artifact_service;
     let model = svc
-        .artifact_object_model_for_committed_repo_download(&repo, &oid)
+        .artifact_object_model_for_committed_repo_download(&repo.db_key, &oid)
         .await
         .map_err(mega_to_api)?;
     let etag = ArtifactService::weak_etag_for_oid_size(&model.oid, model.size_bytes);
@@ -420,7 +453,7 @@ pub async fn batch(
     MaybeWriteActor(actor): MaybeWriteActor,
     Json(req): Json<ArtifactBatchRequest>,
 ) -> Result<Json<ArtifactBatchResponse>, ApiError> {
-    let repo = decode_path_segment(&repo);
+    let repo = validate_artifact_repo(&repo)?;
     authorize_artifacts_write(&state, &headers, &repo, actor.as_ref())?;
     let body = state
         .storage
@@ -455,12 +488,12 @@ pub async fn commit(
     MaybeWriteActor(actor): MaybeWriteActor,
     Json(req): Json<ArtifactCommitRequest>,
 ) -> Result<Json<ArtifactCommitResponse>, ApiError> {
-    let repo = decode_path_segment(&repo);
+    let repo = validate_artifact_repo(&repo)?;
     authorize_artifacts_write(&state, &headers, &repo, actor.as_ref())?;
     let body = state
         .storage
         .artifact_service
-        .commit_artifacts(&repo, &req)
+        .commit_artifacts(&repo.db_key, &req)
         .await
         .map_err(mega_to_api)?;
     Ok(Json(body))
@@ -491,8 +524,7 @@ pub async fn upload_object_fallback(
     MaybeWriteActor(actor): MaybeWriteActor,
     req: Request<Body>,
 ) -> Result<StatusCode, ApiError> {
-    let repo = decode_path_segment(&repo);
-    let oid = decode_path_segment(&oid);
+    let repo = validate_artifact_repo(&repo)?;
     authorize_artifacts_write(&state, &headers, &repo, actor.as_ref())?;
     let content_length = req
         .headers()
@@ -1201,5 +1233,420 @@ mod tests {
         assert_eq!(parsed.status, "ok");
         assert!(parsed.missing_objects.is_empty());
         assert!(!parsed.artifact_set_id.is_empty());
+    }
+
+    #[test]
+    fn repo_single_decode_preserves_db_key() {
+        // After Axum single-decodes `org%2Fproject`, handler receives `"org/project"`.
+        let validated = validate_artifact_repo("org/project").expect("valid repo");
+        assert_eq!(validated.db_key, "org/project");
+        assert!(!validated.db_key.starts_with('/'));
+    }
+
+    #[test]
+    fn repo_single_decode_maps_cedar_path() {
+        let validated = validate_artifact_repo("org/project").expect("valid repo");
+        assert_eq!(validated.cedar_path, "/org/project");
+    }
+
+    #[tokio::test]
+    async fn repo_rejects_double_encoded_and_traversal_400() {
+        use tower::ServiceExt;
+
+        use crate::{
+            api::oauth::{
+                api_store::{BrowserSessionStore, FixedUserSessionStore},
+                model::LoginUser,
+            },
+            config::PushPolicy,
+        };
+
+        let (_temp, _root, state) = brh13_state(
+            PushPolicy::Review,
+            None,
+            BrowserSessionStore::Fixed(FixedUserSessionStore {
+                user: LoginUser {
+                    username: "alice".to_owned(),
+                    ..Default::default()
+                },
+            }),
+        )
+        .await;
+        let (router, _) = routers().with_state(state).split_for_parts();
+        let oid = uuid::Uuid::new_v4().to_string();
+
+        // Double-encoded slash (%252F), double-encoded dot-dot (%252e%252e), single-encoded traversal (..%2F)
+        for bad_segment in [
+            "org%252Fproject",
+            "org%2F..%2Fsecret",
+            "..%2Fsecret",
+            "org%2F.%2Fproject",
+            "org%252e%252e%252Fsecret",
+        ] {
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/repos/{bad_segment}/artifacts/batch"))
+                        .header(header::COOKIE, "better-auth.session_token=alice")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(brh13_batch_payload(&oid, 4)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for {bad_segment}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn repo_rejects_empty_segment_and_invalid_utf8_400() {
+        use tower::ServiceExt;
+
+        use crate::{
+            api::oauth::{
+                api_store::{BrowserSessionStore, FixedUserSessionStore},
+                model::LoginUser,
+            },
+            config::PushPolicy,
+        };
+
+        let (_temp, _root, state) = brh13_state(
+            PushPolicy::Review,
+            None,
+            BrowserSessionStore::Fixed(FixedUserSessionStore {
+                user: LoginUser {
+                    username: "alice".to_owned(),
+                    ..Default::default()
+                },
+            }),
+        )
+        .await;
+        let (router, _) = routers().with_state(state).split_for_parts();
+        let oid = uuid::Uuid::new_v4().to_string();
+
+        for bad_segment in [
+            "org%2F%2Fproject",
+            "%2Forg%2Fproject",
+            "org%2Fproject%2F",
+            "%FF",
+            "org%2F%FEproject",
+        ] {
+            let resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(format!("/repos/{bad_segment}/artifacts/batch"))
+                        .header(header::COOKIE, "better-auth.session_token=alice")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(brh13_batch_payload(&oid, 4)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for {bad_segment}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn upload_fallback_400_aborts_before_body_read() {
+        use std::{
+            pin::Pin,
+            sync::{
+                Arc,
+                atomic::{AtomicBool, Ordering},
+            },
+            task::{Context, Poll},
+        };
+
+        use bytes::Bytes;
+        use futures::Stream;
+        use tower::ServiceExt;
+
+        use crate::{
+            api::oauth::{
+                api_store::{BrowserSessionStore, FixedUserSessionStore},
+                model::LoginUser,
+            },
+            config::PushPolicy,
+        };
+
+        struct SpyStream {
+            polled: Arc<AtomicBool>,
+        }
+        impl Stream for SpyStream {
+            type Item = Result<Bytes, std::io::Error>;
+            fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                self.polled.store(true, Ordering::SeqCst);
+                Poll::Ready(Some(Ok(Bytes::from_static(b"should-not-be-read"))))
+            }
+        }
+
+        let (_temp, _root, state) = brh13_state(
+            PushPolicy::Review,
+            None,
+            BrowserSessionStore::Fixed(FixedUserSessionStore {
+                user: LoginUser {
+                    username: "alice".to_owned(),
+                    ..Default::default()
+                },
+            }),
+        )
+        .await;
+        let (router, _) = routers().with_state(state).split_for_parts();
+        let oid = uuid::Uuid::new_v4().to_string();
+        let polled = Arc::new(AtomicBool::new(false));
+        let body = Body::from_stream(SpyStream {
+            polled: Arc::clone(&polled),
+        });
+
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/repos/org%252Fproject/artifacts/objects/{oid}"))
+                    .header(header::COOKIE, "better-auth.session_token=alice")
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .body(body)
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert!(
+            !polled.load(Ordering::SeqCst),
+            "400 invalid repo must abort before reading request body"
+        );
+    }
+
+    #[tokio::test]
+    async fn artifacts_trunk_valid_single_decode_regression() {
+        use axum::body::to_bytes;
+        use tower::ServiceExt;
+
+        use crate::{
+            api::oauth::api_store::BrowserSessionStore,
+            config::{PushAuth, PushPolicy, PushTokenConfig},
+        };
+
+        // 1. push_auth = token with single-encoded org%2Fproject
+        let (_temp, _root, mut state) = brh13_state(
+            PushPolicy::Trunk,
+            Some(PushAuth::Token),
+            BrowserSessionStore::Anonymous,
+        )
+        .await;
+        let mut cfg = (*state.storage.config()).clone();
+        cfg.git.push_tokens = vec![PushTokenConfig {
+            name: "cps05-ci".to_owned(),
+            token: "cps05-secret".to_owned(),
+            paths: Some(vec!["/org/project".to_owned()]),
+        }];
+        let cfg = std::sync::Arc::new(cfg);
+        state.storage.config_handle = crate::config::reload::ConfigHandle::from_arc(cfg.clone());
+        state.storage.config = cfg;
+        let (router, _) = routers().with_state(state).split_for_parts();
+        let oid = uuid::Uuid::new_v4().to_string();
+        let payload = b"cps05-trunk-token-payload";
+
+        let batch_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/repos/org%2Fproject/artifacts/batch")
+                    .header(header::AUTHORIZATION, "Bearer cps05-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(brh13_batch_payload(&oid, payload.len() as i64)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch_resp.status(), StatusCode::OK);
+
+        // Double-encoded repo under trunk returns 400
+        let bad_resp = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/repos/org%252Fproject/artifacts/batch")
+                    .header(header::AUTHORIZATION, "Bearer cps05-secret")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(brh13_batch_payload(&oid, payload.len() as i64)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 2. push_auth = none with single-encoded org%2Fproject
+        let (_temp2, _root2, state2) = brh13_state(
+            PushPolicy::Trunk,
+            Some(PushAuth::None),
+            BrowserSessionStore::Anonymous,
+        )
+        .await;
+        let (router2, _) = routers().with_state(state2).split_for_parts();
+        let oid2 = uuid::Uuid::new_v4().to_string();
+        let resp = router2
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/repos/org%2Fproject/artifacts/batch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(brh13_batch_payload(&oid2, payload.len() as i64)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = to_bytes(resp.into_body(), 64 * 1024).await.unwrap();
+        assert!(!bytes.is_empty());
+    }
+
+    #[tokio::test]
+    async fn artifacts_off_roundtrip_readback_without_leading_slash() {
+        use axum::body::to_bytes;
+        use sea_orm::{ConnectionTrait, Statement};
+        use tower::ServiceExt;
+
+        use crate::{
+            api::oauth::{
+                api_store::{BrowserSessionStore, FixedUserSessionStore},
+                model::LoginUser,
+            },
+            config::PushPolicy,
+            jupiter::storage::base_storage::StorageConnector,
+        };
+
+        let (_temp, _root, state) = brh13_state(
+            PushPolicy::Review,
+            None,
+            BrowserSessionStore::Fixed(FixedUserSessionStore {
+                user: LoginUser {
+                    username: "alice".to_owned(),
+                    ..Default::default()
+                },
+            }),
+        )
+        .await;
+        let (router, _) = routers().with_state(state.clone()).split_for_parts();
+        let oid = uuid::Uuid::new_v4().to_string();
+        let payload = b"cps05-roundtrip-payload";
+
+        let batch_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/repos/org%2Fproject/artifacts/batch")
+                    .header(header::COOKIE, "better-auth.session_token=alice")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(brh13_batch_payload(&oid, payload.len() as i64)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(batch_resp.status(), StatusCode::OK);
+
+        let upload_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("PUT")
+                    .uri(format!("/repos/org%2Fproject/artifacts/objects/{oid}"))
+                    .header(header::COOKIE, "better-auth.session_token=alice")
+                    .header(header::CONTENT_TYPE, "application/octet-stream")
+                    .body(Body::from(payload.to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upload_resp.status(), StatusCode::NO_CONTENT);
+
+        let commit_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/repos/org%2Fproject/artifacts/commit")
+                    .header(header::COOKIE, "better-auth.session_token=alice")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(brh13_commit_payload(&oid, payload.len() as i64)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(commit_resp.status(), StatusCode::OK);
+        let commit_body = to_bytes(commit_resp.into_body(), 64 * 1024).await.unwrap();
+        let committed: ArtifactCommitResponse =
+            serde_json::from_slice(&commit_body).expect("commit JSON");
+        assert_eq!(committed.status, "ok");
+
+        // Verify persisted artifact_sets.repo has NO leading '/'
+        let stg = state.storage.cl_storage();
+        let row = stg
+            .get_connection()
+            .query_one_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                format!(
+                    "SELECT repo FROM artifact_sets WHERE artifact_set_id = '{}'",
+                    committed.artifact_set_id
+                ),
+            ))
+            .await
+            .expect("query artifact_sets")
+            .expect("artifact_set row");
+        let stored_repo: String = row.try_get_by_index(0).expect("repo string");
+        assert_eq!(stored_repo, "org/project");
+
+        // Read back through existing GET /sets and GET /sets/{id} using org%2Fproject
+        let list_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/repos/org%2Fproject/artifacts/sets?namespace=brh13&object_type=snapshot")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_bytes = to_bytes(list_resp.into_body(), 64 * 1024).await.unwrap();
+        let listed: ArtifactListSetsResponse =
+            serde_json::from_slice(&list_bytes).expect("list JSON");
+        assert!(
+            listed
+                .sets
+                .iter()
+                .any(|s| s.artifact_set_id == committed.artifact_set_id),
+            "committed set must be readable via GET /sets"
+        );
+
+        let detail_resp = router
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!(
+                        "/repos/org%2Fproject/artifacts/sets/{}?namespace=brh13&object_type=snapshot",
+                        committed.artifact_set_id
+                    ))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(detail_resp.status(), StatusCode::OK);
     }
 }
