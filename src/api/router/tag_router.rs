@@ -2,7 +2,7 @@ use std::path::Path as StdPath;
 
 use anyhow::anyhow;
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, Query, State},
     http::HeaderMap,
 };
@@ -18,8 +18,37 @@ use crate::{
         TagResponse, normalize_tag_selector_path,
     },
     common::errors::{ApiError, map_ceres_error},
-    contract::api::common::{CommonResult, Pagination},
+    config::PushPolicy,
+    contract::{
+        api::common::{CommonResult, Pagination},
+        policy::{
+            ActionEnum,
+            guard::cedar_guard::{ANONYMOUS_PRINCIPAL_ID, GuardResource, authorize_http_action},
+            scope::RequestScope,
+        },
+    },
 };
+
+fn authorize_review_tag_push(
+    state: &MonoApiServiceState,
+    requester: Option<&str>,
+    target_path: &str,
+    scope: Option<RequestScope>,
+) -> Result<(), ApiError> {
+    if state.storage.config().monorepo.push_policy == PushPolicy::Trunk {
+        return Ok(());
+    }
+    let principal_id = requester.unwrap_or(ANONYMOUS_PRINCIPAL_ID);
+    let effective_scope = scope.unwrap_or(RequestScope::Unconstrained);
+    authorize_http_action(
+        state,
+        "User",
+        principal_id,
+        ActionEnum::PushRepo,
+        &GuardResource::Path(target_path.to_owned()),
+        &effective_scope,
+    )
+}
 
 pub fn routers() -> OpenApiRouter<MonoApiServiceState> {
     OpenApiRouter::new()
@@ -167,13 +196,16 @@ async fn create_tag(
     State(state): State<MonoApiServiceState>,
     headers: HeaderMap,
     MaybeWriteActor(actor): MaybeWriteActor,
+    scope: Option<Extension<RequestScope>>,
     Json(req): Json<CreateTagRequest>,
 ) -> Result<Json<CommonResult<TagResponse>>, ApiError> {
-    write_requester(
+    let auth_path = normalize_tag_selector_path(req.path_context.as_deref());
+    let requester = write_requester(&state, &headers, actor.as_ref(), auth_path)?;
+    authorize_review_tag_push(
         &state,
-        &headers,
-        actor.as_ref(),
-        req.path_context.as_deref().unwrap_or("/"),
+        requester.as_deref(),
+        auth_path,
+        scope.map(|Extension(inner)| inner),
     )?;
     // We ignore query path_context for tag creation; use request target commit directly.
     validate_tag_name(&req.name)?;
@@ -467,6 +499,7 @@ async fn tag_writes_call_write_requester() {
         State(state.clone()),
         HeaderMap::new(),
         MaybeWriteActor(None),
+        None,
         body(None),
     )
     .await
@@ -494,6 +527,7 @@ async fn tag_writes_call_write_requester() {
             State(state.clone()),
             headers.clone(),
             MaybeWriteActor(None),
+            None,
             body(path_context),
         )
         .await
@@ -524,6 +558,7 @@ async fn tag_writes_call_write_requester() {
         State(state),
         headers,
         MaybeWriteActor(None),
+        None,
         body(Some("/project")),
     )
     .await
@@ -536,5 +571,427 @@ async fn tag_writes_call_write_requester() {
                 "covered path_context must pass the auth gate, got {status}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod cedar_tests {
+    use std::sync::Arc;
+
+    use axum::http::{HeaderValue, StatusCode, header::AUTHORIZATION};
+    use sea_orm::{ConnectionTrait, Statement};
+
+    use super::*;
+    use crate::{
+        api::oauth::{
+            api_store::{BrowserSessionStore, CountingSessionStore},
+            model::LoginUser,
+        },
+        ceres::api_service::cache::GitObjectCache,
+        config::{PushAuth, PushPolicy, PushTokenConfig},
+        contract::policy::entitystore::SharedEntityStore,
+        jupiter::storage::base_storage::StorageConnector,
+    };
+
+    fn tag_cedar_acl_json() -> String {
+        serde_json::json!({
+            "users": {
+                "User::\"root-maint\"": { "euid": "User::\"root-maint\"", "parents": ["UserGroup::\"root-maintainers\""] },
+                "User::\"proj-a-maint\"": { "euid": "User::\"proj-a-maint\"", "parents": ["UserGroup::\"proj-a-maintainers\""] },
+                "User::\"root-reader\"": { "euid": "User::\"root-reader\"", "parents": ["UserGroup::\"root-readers\""] }
+            },
+            "repos": {
+                "Repository::\"/\"": {
+                    "euid": "Repository::\"/\"",
+                    "is_private": true,
+                    "admins": "UserGroup::\"root-admins\"",
+                    "maintainers": "UserGroup::\"root-maintainers\"",
+                    "readers": "UserGroup::\"root-readers\"",
+                    "parents": []
+                },
+                "Repository::\"/project/a\"": {
+                    "euid": "Repository::\"/project/a\"",
+                    "is_private": true,
+                    "admins": "UserGroup::\"proj-a-admins\"",
+                    "maintainers": "UserGroup::\"proj-a-maintainers\"",
+                    "readers": "UserGroup::\"proj-a-readers\"",
+                    "parents": []
+                }
+            },
+            "user_groups": {
+                "UserGroup::\"root-admins\"": { "euid": "UserGroup::\"root-admins\"", "parents": ["UserGroup::\"root-maintainers\""] },
+                "UserGroup::\"root-maintainers\"": { "euid": "UserGroup::\"root-maintainers\"", "parents": ["UserGroup::\"root-readers\""] },
+                "UserGroup::\"root-readers\"": { "euid": "UserGroup::\"root-readers\"", "parents": [] },
+                "UserGroup::\"proj-a-admins\"": { "euid": "UserGroup::\"proj-a-admins\"", "parents": ["UserGroup::\"proj-a-maintainers\""] },
+                "UserGroup::\"proj-a-maintainers\"": { "euid": "UserGroup::\"proj-a-maintainers\"", "parents": ["UserGroup::\"proj-a-readers\""] },
+                "UserGroup::\"proj-a-readers\"": { "euid": "UserGroup::\"proj-a-readers\"", "parents": [] }
+            },
+            "changelists": {},
+            "issues": {}
+        })
+        .to_string()
+    }
+
+    fn user(username: &str) -> LoginUser {
+        LoginUser {
+            username: username.to_owned(),
+            ..Default::default()
+        }
+    }
+
+    async fn review_tag_state(
+        temp: &StdPath,
+        enforcement: &str,
+        init_repo: bool,
+    ) -> MonoApiServiceState {
+        let mut config = crate::config::testing::isolated_config(temp.join("config"));
+        config.monorepo.push_policy = PushPolicy::Review;
+        config.cedar.enforcement = enforcement.to_owned();
+        let mut storage = crate::jupiter::tests::test_storage_with_config(temp, config).await;
+        if init_repo {
+            let git_service = crate::jupiter::service::git_service::GitService {
+                obj_storage: crate::jupiter::storage::object_storage::mock_object_storage(),
+            };
+            storage.git_service = git_service.clone();
+            storage.mono_service = crate::jupiter::service::mono_service::MonoService {
+                mono_storage: storage.mono_storage(),
+                git_service,
+            };
+            storage
+                .mono_service
+                .init_monorepo(&storage.config().monorepo)
+                .await
+                .expect("init_monorepo");
+        }
+        let entity_store = Arc::new(SharedEntityStore::new());
+        entity_store
+            .ensure(&tag_cedar_acl_json())
+            .expect("ensure tag ACL snapshot");
+        let redis_url =
+            std::env::var("MEGA_REDIS__URL").unwrap_or_else(|_| "redis://127.0.0.1:16379".into());
+        MonoApiServiceState {
+            session_store: BrowserSessionStore::Counting(CountingSessionStore::new(vec![Ok(None)])),
+            git_object_cache: Arc::new(GitObjectCache {
+                connection: ::redis::aio::ConnectionManager::new(
+                    ::redis::Client::open(redis_url).expect("open redis client"),
+                )
+                .await
+                .expect("redis connection"),
+                prefix: String::new(),
+            }),
+            listen_addr: "http://127.0.0.1:0".to_owned(),
+            entity_store,
+            storage,
+        }
+    }
+
+    fn tag_req(name: &str, path_context: Option<&str>) -> CreateTagRequest {
+        CreateTagRequest {
+            name: name.to_owned(),
+            target: None,
+            path_context: path_context.map(str::to_owned),
+            tagger_name: Some("Tester".to_owned()),
+            tagger_email: Some("tester@example.com".to_owned()),
+            message: Some("tag message".to_owned()),
+        }
+    }
+
+    async fn count_mega_tags(state: &MonoApiServiceState) -> i64 {
+        let stg = state.storage.cl_storage();
+        stg.get_connection()
+            .query_one_raw(Statement::from_string(
+                sea_orm::DatabaseBackend::Postgres,
+                "SELECT count(*) FROM mega_tag".to_owned(),
+            ))
+            .await
+            .expect("query mega_tag count")
+            .expect("count row")
+            .try_get_by_index(0)
+            .expect("i64 count")
+    }
+
+    async fn capture_tag_warn_logs_async<F, Fut, T>(f: F) -> (T, Vec<String>)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        use std::sync::Mutex;
+
+        use tracing::field::{Field, Visit};
+        use tracing_subscriber::{Layer, layer::Context as LayerContext, prelude::*};
+
+        struct WarnCollector(Arc<Mutex<Vec<String>>>);
+        struct MsgVisitor(String);
+        impl Visit for MsgVisitor {
+            fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+                if !self.0.is_empty() {
+                    self.0.push(' ');
+                }
+                self.0.push_str(&format!("{}={:?}", field.name(), value));
+            }
+            fn record_str(&mut self, field: &Field, value: &str) {
+                if !self.0.is_empty() {
+                    self.0.push(' ');
+                }
+                self.0.push_str(&format!("{}={}", field.name(), value));
+            }
+        }
+        impl<S: tracing::Subscriber> Layer<S> for WarnCollector {
+            fn on_event(&self, event: &tracing::Event<'_>, _ctx: LayerContext<'_, S>) {
+                if *event.metadata().level() == tracing::Level::WARN {
+                    let mut v = MsgVisitor(String::new());
+                    event.record(&mut v);
+                    self.0.lock().expect("lock logs").push(v.0);
+                }
+            }
+        }
+
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::registry().with(WarnCollector(Arc::clone(&buf)));
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        let out = f().await;
+        drop(_guard);
+        let logs = buf.lock().expect("lock logs").clone();
+        (out, logs)
+    }
+
+    #[tokio::test]
+    async fn post_tag_enforce_denies_reader_403() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = review_tag_state(temp.path(), "enforce", false).await;
+        let err = create_tag(
+            State(state),
+            HeaderMap::new(),
+            MaybeWriteActor(Some(user("root-reader"))),
+            None,
+            Json(tag_req("v-denied", Some("/project/a"))),
+        )
+        .await
+        .expect_err("reader must get 403");
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn post_tag_enforce_403_zero_db_insert() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = review_tag_state(temp.path(), "enforce", true).await;
+        let before = count_mega_tags(&state).await;
+
+        let err = create_tag(
+            State(state.clone()),
+            HeaderMap::new(),
+            MaybeWriteActor(Some(user("root-reader"))),
+            None,
+            Json(tag_req("v-zero-insert", Some("/"))),
+        )
+        .await
+        .expect_err("reader must get 403");
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+
+        let after = count_mega_tags(&state).await;
+        assert_eq!(after, before, "403 must not insert into mega_tag");
+    }
+
+    #[tokio::test]
+    async fn post_tag_enforce_allows_maintainer() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = review_tag_state(temp.path(), "enforce", true).await;
+
+        // Direct root ancestor maintainer on /
+        let root_res = create_tag(
+            State(state.clone()),
+            HeaderMap::new(),
+            MaybeWriteActor(Some(user("root-maint"))),
+            None,
+            Json(tag_req("v-root-maint", Some("/"))),
+        )
+        .await;
+        assert!(
+            root_res.is_ok(),
+            "root maintainer must succeed: {root_res:?}"
+        );
+
+        // Subpath maintainer on /project/a
+        let sub_res = create_tag(
+            State(state.clone()),
+            HeaderMap::new(),
+            MaybeWriteActor(Some(user("proj-a-maint"))),
+            None,
+            Json(tag_req("v-proj-a-maint", Some("/project/a"))),
+        )
+        .await;
+        assert!(
+            sub_res.is_ok(),
+            "subpath maintainer on /project/a must succeed: {sub_res:?}"
+        );
+
+        // Root ancestor maintainer also allowed on /project/a (additive ancestor union)
+        let anc_res = create_tag(
+            State(state),
+            HeaderMap::new(),
+            MaybeWriteActor(Some(user("root-maint"))),
+            None,
+            Json(tag_req("v-root-on-subpath", Some("/project/a"))),
+        )
+        .await;
+        assert!(
+            anc_res.is_ok(),
+            "root ancestor maintainer on /project/a must succeed: {anc_res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_tag_off_allows() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = review_tag_state(temp.path(), "off", true).await;
+        let res = create_tag(
+            State(state),
+            HeaderMap::new(),
+            MaybeWriteActor(Some(user("root-reader"))),
+            None,
+            Json(tag_req("v-off-ok", Some("/"))),
+        )
+        .await;
+        assert!(res.is_ok(), "off mode must allow reader: {res:?}");
+    }
+
+    #[tokio::test]
+    async fn post_tag_shadow_reader_allows() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = review_tag_state(temp.path(), "shadow", true).await;
+        let _ = authorize_review_tag_push(&state, Some("root-reader"), "/", None);
+
+        let (res, logs) = capture_tag_warn_logs_async(|| {
+            create_tag(
+                State(state),
+                HeaderMap::new(),
+                MaybeWriteActor(Some(user("root-reader"))),
+                None,
+                Json(tag_req("v-shadow-ok", Some("/"))),
+            )
+        })
+        .await;
+        assert!(
+            res.is_ok(),
+            "shadow mode must allow reader through create_tag: {res:?}"
+        );
+        assert!(
+            logs.iter()
+                .any(|l| l.contains("authz_would_deny") && l.contains("root-reader")),
+            "expected authz_would_deny log from create_tag under shadow, got: {logs:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_tag_empty_path_falls_back_to_root() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = review_tag_state(temp.path(), "enforce", true).await;
+
+        // proj-a-maint is maintainer ONLY on /project/a, NOT root "/":
+        // None and Some("") both fall back to "/" -> 403!
+        for ctx in [None, Some(""), Some("   ")] {
+            let err = create_tag(
+                State(state.clone()),
+                HeaderMap::new(),
+                MaybeWriteActor(Some(user("proj-a-maint"))),
+                None,
+                Json(tag_req("v-empty-denied", ctx)),
+            )
+            .await
+            .expect_err("subpath-only maintainer must be denied when path_context falls back to /");
+            assert_eq!(err.status(), StatusCode::FORBIDDEN, "{ctx:?}");
+        }
+
+        // root-maint succeeds when path_context is Some("")
+        let ok_res = create_tag(
+            State(state),
+            HeaderMap::new(),
+            MaybeWriteActor(Some(user("root-maint"))),
+            None,
+            Json(tag_req("v-empty-root-ok", Some(""))),
+        )
+        .await;
+        assert!(
+            ok_res.is_ok(),
+            "root-maint must succeed on empty path_context fallback to /: {ok_res:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn post_tag_unauth_401() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = review_tag_state(temp.path(), "enforce", false).await;
+        let err = create_tag(
+            State(state),
+            HeaderMap::new(),
+            MaybeWriteActor(None),
+            None,
+            Json(tag_req("v-unauth", Some("/"))),
+        )
+        .await
+        .expect_err("anonymous must get 401 before Cedar");
+        assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn post_tag_trunk_regression() {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let mut config = crate::config::testing::isolated_config(temp.path().join("config"));
+        config.monorepo.push_policy = PushPolicy::Trunk;
+        config.cedar.enforcement = "enforce".to_owned();
+        config.git.push_auth = Some(PushAuth::Token);
+        config.git.push_tokens = vec![PushTokenConfig {
+            name: "cps11-trunk-ci".to_owned(),
+            token: "trunk-tag-secret".to_owned(),
+            paths: Some(vec!["/project".to_owned()]),
+        }];
+        let mut storage =
+            crate::jupiter::tests::test_storage_with_config(temp.path(), config).await;
+        let git_service = crate::jupiter::service::git_service::GitService {
+            obj_storage: crate::jupiter::storage::object_storage::mock_object_storage(),
+        };
+        storage.git_service = git_service.clone();
+        storage.mono_service = crate::jupiter::service::mono_service::MonoService {
+            mono_storage: storage.mono_storage(),
+            git_service,
+        };
+        storage
+            .mono_service
+            .init_monorepo(&storage.config().monorepo)
+            .await
+            .expect("init_monorepo");
+        let redis_url =
+            std::env::var("MEGA_REDIS__URL").unwrap_or_else(|_| "redis://127.0.0.1:16379".into());
+        let state = MonoApiServiceState {
+            session_store: BrowserSessionStore::Counting(CountingSessionStore::new(vec![Ok(None)])),
+            git_object_cache: Arc::new(GitObjectCache {
+                connection: ::redis::aio::ConnectionManager::new(
+                    ::redis::Client::open(redis_url).expect("open redis client"),
+                )
+                .await
+                .expect("redis connection"),
+                prefix: String::new(),
+            }),
+            listen_addr: "http://127.0.0.1:0".to_owned(),
+            // Empty entity store proves trunk bypasses Cedar even with enforcement="enforce"
+            entity_store: Arc::new(SharedEntityStore::new()),
+            storage,
+        };
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer trunk-tag-secret"),
+        );
+        let res = create_tag(
+            State(state),
+            headers,
+            MaybeWriteActor(None),
+            None,
+            Json(tag_req("v-trunk-ok", Some("/project"))),
+        )
+        .await;
+        assert!(res.is_ok(), "trunk POST /tags must succeed: {res:?}");
     }
 }
