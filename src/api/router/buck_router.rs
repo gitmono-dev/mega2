@@ -41,6 +41,33 @@ fn authorize_buck_path(
     )
 }
 
+async fn authorize_buck_cl(
+    state: &MonoApiServiceState,
+    username: &str,
+    cl_link: &str,
+    scope: Option<RequestScope>,
+) -> Result<(), ApiError> {
+    let resource = match state
+        .storage
+        .cl_storage()
+        .get_cl(cl_link)
+        .await
+        .map_err(|e| ApiError::from(anyhow::Error::from(e)))?
+    {
+        Some(cl) => GuardResource::Path(cl.path),
+        None => GuardResource::UnknownLink(cl_link.to_owned()),
+    };
+    let effective_scope = scope.unwrap_or(RequestScope::Unconstrained);
+    authorize_http_action(
+        state,
+        "User",
+        username,
+        ActionEnum::EditChangeList,
+        &resource,
+        &effective_scope,
+    )
+}
+
 pub fn routers() -> OpenApiRouter<MonoApiServiceState> {
     OpenApiRouter::new().nest(
         "/buck",
@@ -146,6 +173,8 @@ async fn upload_manifest(
     responses(
         (status = 200, body = CommonResult<FileUploadResponse>),
         (status = 400, description = "Invalid parameters or validation failed"),
+        (status = 401, description = "Unauthorized"),
+        (status = 403, description = "Forbidden"),
         (status = 404, description = "Session not found or file not in manifest"),
         (status = 413, description = "File too large"),
         (status = 415, description = "Invalid Content-Type"),
@@ -156,11 +185,20 @@ async fn upload_file(
     user: LoginUser,
     Path(cl_link): Path<String>,
     state: State<MonoApiServiceState>,
+    scope: Option<Extension<RequestScope>>,
     headers: HeaderMap,
     req: Request<Body>,
 ) -> Result<Json<CommonResult<FileUploadResponse>>, ApiError> {
     use axum::body::to_bytes;
     use percent_encoding::percent_decode_str;
+
+    authorize_buck_cl(
+        &state,
+        &user.username,
+        &cl_link,
+        scope.map(|Extension(s)| s),
+    )
+    .await?;
 
     // Parse file_size from header
     let file_size: u64 = headers
@@ -689,6 +727,250 @@ mod tests {
     async fn buck_start_unauth_401() {
         let (_temp, _storage, state) = buck_cedar_state("enforce", None).await;
         let resp = post_start(state, "/org/project", None).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    // --- CPS-26: POST /buck/session/{cl_link}/file Cedar EditChangeList ---
+
+    const HELLO_BYTES: &[u8] = b"hello";
+    const HELLO_SHA1: &str = "sha1:aaf4c61ddcc5e8a2dabede0f3b482cd9aea9434d";
+
+    async fn start_and_manifest(state: MonoApiServiceState, username: &str) -> String {
+        let cookie = format!("better-auth.session_token={username}");
+        let start_resp = post_start(state.clone(), "/org/project", Some(&cookie)).await;
+        assert_eq!(start_resp.status(), StatusCode::OK);
+        let start_bytes = to_bytes(start_resp.into_body(), 64 * 1024).await.unwrap();
+        let start_json: serde_json::Value =
+            serde_json::from_slice(&start_bytes).expect("parse start json");
+        let cl_link = start_json["data"]["cl_link"]
+            .as_str()
+            .expect("cl_link")
+            .to_owned();
+
+        let manifest_resp = buck_app(state)
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/buck/session/{cl_link}/manifest"))
+                    .header(header::COOKIE, &cookie)
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "files": [{
+                                "path": "hello.txt",
+                                "size": HELLO_BYTES.len(),
+                                "hash": HELLO_SHA1
+                            }],
+                            "commit_message": "buck test"
+                        })
+                        .to_string(),
+                    ))
+                    .expect("manifest request"),
+            )
+            .await
+            .expect("manifest responds");
+        assert_eq!(manifest_resp.status(), StatusCode::OK);
+        cl_link
+    }
+
+    fn buck_spy_body() -> (Arc<std::sync::atomic::AtomicBool>, Body) {
+        use std::{
+            pin::Pin,
+            sync::atomic::{AtomicBool, Ordering},
+            task::{Context, Poll},
+        };
+
+        use bytes::Bytes;
+        use futures::Stream;
+
+        struct SpyStream {
+            polled: Arc<AtomicBool>,
+        }
+        impl Stream for SpyStream {
+            type Item = Result<Bytes, std::io::Error>;
+            fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                self.polled.store(true, Ordering::SeqCst);
+                Poll::Ready(Some(Ok(Bytes::from_static(HELLO_BYTES))))
+            }
+        }
+
+        let polled = Arc::new(AtomicBool::new(false));
+        let body = Body::from_stream(SpyStream {
+            polled: Arc::clone(&polled),
+        });
+        (polled, body)
+    }
+
+    fn with_user(state: &MonoApiServiceState, username: Option<&str>) -> MonoApiServiceState {
+        let mut cloned = state.clone();
+        cloned.session_store = match username {
+            Some(name) => BrowserSessionStore::Fixed(FixedUserSessionStore {
+                user: LoginUser {
+                    username: name.to_owned(),
+                    ..Default::default()
+                },
+            }),
+            None => BrowserSessionStore::Anonymous,
+        };
+        cloned
+    }
+
+    async fn post_file(
+        state: MonoApiServiceState,
+        cl_link: &str,
+        cookie: Option<&str>,
+        body: Body,
+    ) -> axum::response::Response {
+        let mut req = Request::builder()
+            .method("POST")
+            .uri(format!("/buck/session/{cl_link}/file"))
+            .header(header::CONTENT_TYPE, "application/octet-stream")
+            .header("x-file-size", HELLO_BYTES.len().to_string())
+            .header("x-file-path", "hello.txt")
+            .header("x-file-hash", HELLO_SHA1);
+        if let Some(c) = cookie {
+            req = req.header(header::COOKIE, c);
+        }
+        buck_app(state)
+            .oneshot(req.body(body).expect("file request"))
+            .await
+            .expect("file responds")
+    }
+
+    #[tokio::test]
+    async fn buck_file_enforce_403_aborts_before_permit() {
+        let (_temp, _storage, mut state) = buck_cedar_state("enforce", Some("proj-maint")).await;
+        let cl_link = start_and_manifest(state.clone(), "proj-maint").await;
+
+        // Replace BuckService with zero upload permits: if permit acquisition ran
+        // before Cedar, the handler would return 429 instead of 403.
+        let base = state.storage.mono_storage().base.clone();
+        let buck_cfg = state.storage.config().buck.clone().unwrap_or_default();
+        let git_service = state.storage.git_service.clone();
+        state.storage.buck_service = BuckService::new(
+            base.clone(),
+            CLService::new(base),
+            Arc::new(Semaphore::new(0)),
+            Arc::new(Semaphore::new(0)),
+            buck_cfg,
+            git_service,
+        )
+        .expect("zero-permit BuckService");
+
+        let reader_state = with_user(&state, Some("root-reader"));
+        let resp = post_file(
+            reader_state,
+            &cl_link,
+            Some("better-auth.session_token=root-reader"),
+            Body::from(HELLO_BYTES.to_vec()),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "Cedar 403 must run before try_acquire_upload_permits (otherwise 429)"
+        );
+    }
+
+    #[tokio::test]
+    async fn buck_file_enforce_403_aborts_before_body_read() {
+        use std::sync::atomic::Ordering;
+
+        let (_temp, _storage, state) = buck_cedar_state("enforce", Some("proj-maint")).await;
+        let cl_link = start_and_manifest(state.clone(), "proj-maint").await;
+
+        for username in ["root-reader", "other-maint"] {
+            let unauth_state = with_user(&state, Some(username));
+            let (polled, body) = buck_spy_body();
+            let resp = post_file(
+                unauth_state,
+                &cl_link,
+                Some(&format!("better-auth.session_token={username}")),
+                body,
+            )
+            .await;
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+            assert!(
+                !polled.load(Ordering::SeqCst),
+                "403 for {username} must abort before reading request body"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn buck_file_unknown_cl_fail_closed() {
+        let (_temp, _storage, state) = buck_cedar_state("enforce", Some("root-maint")).await;
+        let resp = post_file(
+            state,
+            "UNKNOWN1",
+            Some("better-auth.session_token=root-maint"),
+            Body::from(HELLO_BYTES.to_vec()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn buck_file_enforce_allows_maintainer() {
+        for username in ["proj-maint", "org-maint", "root-maint"] {
+            let (_temp, _storage, state) = buck_cedar_state("enforce", Some(username)).await;
+            let cl_link = start_and_manifest(state.clone(), username).await;
+            let resp = post_file(
+                state,
+                &cl_link,
+                Some(&format!("better-auth.session_token={username}")),
+                Body::from(HELLO_BYTES.to_vec()),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "maintainer/ancestor {username} must be allowed on /buck/session/{{cl_link}}/file"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn buck_file_off_allows() {
+        let (_temp, _storage, state) = buck_cedar_state("off", Some("root-reader")).await;
+        let cl_link = start_and_manifest(state.clone(), "root-reader").await;
+        let resp = post_file(
+            state,
+            &cl_link,
+            Some("better-auth.session_token=root-reader"),
+            Body::from(HELLO_BYTES.to_vec()),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn buck_file_shadow_reader_allows() {
+        let (_temp, _storage, state) = buck_cedar_state("shadow", Some("root-reader")).await;
+        let cl_link = start_and_manifest(state.clone(), "root-reader").await;
+        let (resp, logs) = capture_buck_warn_logs_async(|| async {
+            post_file(
+                state,
+                &cl_link,
+                Some("better-auth.session_token=root-reader"),
+                Body::from(HELLO_BYTES.to_vec()),
+            )
+            .await
+        })
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            logs.contains("authz_would_deny"),
+            "shadow /buck/session/{{cl_link}}/file for reader must emit authz_would_deny, got: {logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn buck_file_unauth_401() {
+        let (_temp, _storage, state) = buck_cedar_state("enforce", Some("proj-maint")).await;
+        let cl_link = start_and_manifest(state.clone(), "proj-maint").await;
+        let anon_state = with_user(&state, None);
+        let resp = post_file(anon_state, &cl_link, None, Body::from(HELLO_BYTES.to_vec())).await;
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 }
