@@ -507,6 +507,7 @@ pub async fn batch(
         (status = 200, description = "Commit response (ok or missing_objects)", body = ArtifactCommitResponse, content_type = "application/json"),
         (status = 400, description = "Invalid request or size mismatch", content_type = "application/json"),
         (status = 401, description = "Authentication required", content_type = "application/json"),
+        (status = 403, description = "Forbidden by path authorization", content_type = "application/json"),
         (status = 409, description = "artifact_set_id already committed with a different manifest", content_type = "application/json"),
         (status = 500, description = "Database error", content_type = "application/json")
     ),
@@ -517,10 +518,12 @@ pub async fn commit(
     Path(repo): Path<String>,
     headers: HeaderMap,
     MaybeWriteActor(actor): MaybeWriteActor,
+    scope: Option<Extension<RequestScope>>,
     Json(req): Json<ArtifactCommitRequest>,
 ) -> Result<Json<ArtifactCommitResponse>, ApiError> {
     let repo = validate_artifact_repo(&repo)?;
     authorize_artifacts_write(&state, &headers, &repo, actor.as_ref())?;
+    authorize_review_artifact_push(&state, actor.as_ref(), &repo, scope.map(|Extension(s)| s))?;
     let body = state
         .storage
         .artifact_service
@@ -736,6 +739,7 @@ mod tests {
             Path("project".to_owned()),
             HeaderMap::new(),
             MaybeWriteActor(None),
+            None,
             commit_req("ar01"),
         )
         .await
@@ -2218,5 +2222,226 @@ mod tests {
             !polled.load(Ordering::SeqCst),
             "401 must abort before polling request body stream"
         );
+    }
+
+    // --- CPS-24: commit review write route Cedar PushRepo ---
+
+    #[tokio::test]
+    async fn commit_cedar_enforce_denies_unauthorized_403() {
+        use tower::ServiceExt;
+
+        let oid = uuid::Uuid::new_v4().to_string();
+        for username in ["root-reader", "other-maint"] {
+            let (_temp, _root, state) =
+                review_artifacts_cedar_state("enforce", Some(username)).await;
+            let (router, _) = routers().with_state(state).split_for_parts();
+            let resp = router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/repos/org%2Fproject/artifacts/commit")
+                        .header(
+                            header::COOKIE,
+                            format!("better-auth.session_token={username}"),
+                        )
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(brh13_commit_payload(&oid, 16)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "unauthorized principal {username} must get 403 on commit"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn commit_cedar_enforce_403_zero_db_effect() {
+        use sea_orm::{ConnectionTrait, Statement};
+        use tower::ServiceExt;
+
+        use crate::jupiter::storage::base_storage::StorageConnector;
+
+        let (_temp, _root, state) =
+            review_artifacts_cedar_state("enforce", Some("root-reader")).await;
+        let conn = state.storage.cl_storage().get_connection().clone();
+        let count_sets = || {
+            let conn = conn.clone();
+            async move {
+                let row = conn
+                    .query_one_raw(Statement::from_string(
+                        sea_orm::DatabaseBackend::Postgres,
+                        "SELECT COUNT(*) FROM artifact_sets".to_owned(),
+                    ))
+                    .await
+                    .expect("count query")
+                    .expect("count row");
+                row.try_get_by_index::<i64>(0).expect("i64 count")
+            }
+        };
+        let sets_before = count_sets().await;
+        let (router, _) = routers().with_state(state).split_for_parts();
+        let oid = uuid::Uuid::new_v4().to_string();
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/repos/org%2Fproject/artifacts/commit")
+                    .header(header::COOKIE, "better-auth.session_token=root-reader")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(brh13_commit_payload(&oid, 16)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(count_sets().await, sets_before);
+    }
+
+    #[tokio::test]
+    async fn artifacts_enforce_maintainer_e2e_commit_succeeds() {
+        use axum::body::to_bytes;
+        use tower::ServiceExt;
+
+        for username in ["proj-maint", "org-maint"] {
+            let (_temp, _root, state) =
+                review_artifacts_cedar_state("enforce", Some(username)).await;
+            let (router, _) = routers().with_state(state).split_for_parts();
+            let oid = uuid::Uuid::new_v4().to_string();
+            let payload = format!("cps24-e2e-{username}").into_bytes();
+            let cookie = format!("better-auth.session_token={username}");
+
+            let batch_resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/repos/org%2Fproject/artifacts/batch")
+                        .header(header::COOKIE, &cookie)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(brh13_batch_payload(&oid, payload.len() as i64)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(batch_resp.status(), StatusCode::OK, "batch for {username}");
+
+            let upload_resp = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("PUT")
+                        .uri(format!("/repos/org%2Fproject/artifacts/objects/{oid}"))
+                        .header(header::COOKIE, &cookie)
+                        .header(header::CONTENT_TYPE, "application/octet-stream")
+                        .body(Body::from(payload.clone()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                upload_resp.status(),
+                StatusCode::NO_CONTENT,
+                "upload for {username}"
+            );
+
+            let commit_resp = router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/repos/org%2Fproject/artifacts/commit")
+                        .header(header::COOKIE, &cookie)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(brh13_commit_payload(&oid, payload.len() as i64)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                commit_resp.status(),
+                StatusCode::OK,
+                "commit for {username}"
+            );
+            let commit_bytes = to_bytes(commit_resp.into_body(), 64 * 1024).await.unwrap();
+            let committed: ArtifactCommitResponse =
+                serde_json::from_slice(&commit_bytes).expect("commit JSON");
+            assert_eq!(committed.status, "ok", "commit status for {username}");
+        }
+    }
+
+    #[tokio::test]
+    async fn commit_cedar_off_allows() {
+        use tower::ServiceExt;
+
+        let (_temp, _root, state) = review_artifacts_cedar_state("off", Some("root-reader")).await;
+        let (router, _) = routers().with_state(state).split_for_parts();
+        let oid = uuid::Uuid::new_v4().to_string();
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/repos/org%2Fproject/artifacts/commit")
+                    .header(header::COOKIE, "better-auth.session_token=root-reader")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(brh13_commit_payload(&oid, 16)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn commit_cedar_shadow_reader_allows() {
+        use tower::ServiceExt;
+
+        let (_temp, _root, state) =
+            review_artifacts_cedar_state("shadow", Some("root-reader")).await;
+        let (router, _) = routers().with_state(state).split_for_parts();
+        let oid = uuid::Uuid::new_v4().to_string();
+        let (resp, logs) = capture_artifacts_warn_logs_async(|| async {
+            router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/repos/org%2Fproject/artifacts/commit")
+                        .header(header::COOKIE, "better-auth.session_token=root-reader")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(brh13_commit_payload(&oid, 16)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            logs.contains("authz_would_deny"),
+            "shadow commit for reader must emit authz_would_deny, got: {logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn commit_unauth_401() {
+        use tower::ServiceExt;
+
+        let (_temp, _root, state) = review_artifacts_cedar_state("enforce", None).await;
+        let (router, _) = routers().with_state(state).split_for_parts();
+        let oid = uuid::Uuid::new_v4().to_string();
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/repos/org%2Fproject/artifacts/commit")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(brh13_commit_payload(&oid, 16)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 }
