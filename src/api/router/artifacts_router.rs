@@ -1,7 +1,7 @@
 use std::time::Duration;
 
 use axum::{
-    Json,
+    Extension, Json,
     body::Body,
     extract::{Path, Query, State},
     http::{HeaderMap, Request, StatusCode},
@@ -29,7 +29,12 @@ use crate::{
             DownloadArtifactObjectQuery, GetArtifactSetQuery, ListArtifactSetsQuery,
             ResolveArtifactFileQuery,
         },
-        policy::resource::canonicalize_request_path,
+        policy::{
+            ActionEnum,
+            guard::cedar_guard::{ANONYMOUS_PRINCIPAL_ID, GuardResource, authorize_http_action},
+            resource::canonicalize_request_path,
+            scope::RequestScope,
+        },
     },
     jupiter::service::artifact_service::ArtifactService,
 };
@@ -121,6 +126,29 @@ fn authorize_artifacts_write(
     }
     authorize_trunk_api_write(&config.git, headers, &validated_repo.cedar_path)?;
     Ok(())
+}
+
+fn authorize_review_artifact_push(
+    state: &MonoApiServiceState,
+    actor: Option<&LoginUser>,
+    validated_repo: &ValidatedArtifactRepo,
+    scope: Option<RequestScope>,
+) -> Result<(), ApiError> {
+    if state.storage.config().git.push_auth.is_some() {
+        return Ok(());
+    }
+    let principal_id = actor
+        .map(|u| u.username.as_str())
+        .unwrap_or(ANONYMOUS_PRINCIPAL_ID);
+    let effective_scope = scope.unwrap_or(RequestScope::Unconstrained);
+    authorize_http_action(
+        state,
+        "User",
+        principal_id,
+        ActionEnum::PushRepo,
+        &GuardResource::Path(validated_repo.cedar_path.clone()),
+        &effective_scope,
+    )
 }
 
 fn mega_to_api(err: MegaError) -> ApiError {
@@ -442,6 +470,7 @@ pub async fn head_artifact_object(
         (status = 200, description = "Batch response with upload actions", body = ArtifactBatchResponse, content_type = "application/json"),
         (status = 400, description = "Invalid request (namespace, oid, path, size, limits)", content_type = "application/json"),
         (status = 401, description = "Authentication required", content_type = "application/json"),
+        (status = 403, description = "Forbidden by path authorization", content_type = "application/json"),
         (status = 500, description = "Database error", content_type = "application/json")
     ),
     tag = ARTIFACTS_TAG
@@ -451,10 +480,12 @@ pub async fn batch(
     Path(repo): Path<String>,
     headers: HeaderMap,
     MaybeWriteActor(actor): MaybeWriteActor,
+    scope: Option<Extension<RequestScope>>,
     Json(req): Json<ArtifactBatchRequest>,
 ) -> Result<Json<ArtifactBatchResponse>, ApiError> {
     let repo = validate_artifact_repo(&repo)?;
     authorize_artifacts_write(&state, &headers, &repo, actor.as_ref())?;
+    authorize_review_artifact_push(&state, actor.as_ref(), &repo, scope.map(|Extension(s)| s))?;
     let body = state
         .storage
         .artifact_service
@@ -678,6 +709,7 @@ mod tests {
             Path("project".to_owned()),
             HeaderMap::new(),
             MaybeWriteActor(None),
+            None,
             batch_body(),
         )
         .await
@@ -736,6 +768,7 @@ mod tests {
             Path("other".to_owned()),
             headers.clone(),
             MaybeWriteActor(None),
+            None,
             batch_body(),
         )
         .await
@@ -750,6 +783,7 @@ mod tests {
             Path("project".to_owned()),
             headers,
             MaybeWriteActor(None),
+            None,
             batch_body(),
         )
         .await;
@@ -1648,5 +1682,324 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(detail_resp.status(), StatusCode::OK);
+    }
+
+    // --- CPS-18: batch review write route Cedar PushRepo ---
+
+    fn artifacts_cedar_acl_json() -> String {
+        serde_json::json!({
+            "users": {
+                "User::\"org-maint\"": { "euid": "User::\"org-maint\"", "parents": ["UserGroup::\"org-maintainers\""] },
+                "User::\"proj-maint\"": { "euid": "User::\"proj-maint\"", "parents": ["UserGroup::\"proj-maintainers\""] },
+                "User::\"other-maint\"": { "euid": "User::\"other-maint\"", "parents": ["UserGroup::\"other-maintainers\""] },
+                "User::\"root-reader\"": { "euid": "User::\"root-reader\"", "parents": ["UserGroup::\"root-readers\""] }
+            },
+            "repos": {
+                "Repository::\"/\"": {
+                    "euid": "Repository::\"/\"",
+                    "is_private": true,
+                    "admins": "UserGroup::\"root-admins\"",
+                    "maintainers": "UserGroup::\"root-maintainers\"",
+                    "readers": "UserGroup::\"root-readers\"",
+                    "parents": []
+                },
+                "Repository::\"/org\"": {
+                    "euid": "Repository::\"/org\"",
+                    "is_private": true,
+                    "admins": "UserGroup::\"org-admins\"",
+                    "maintainers": "UserGroup::\"org-maintainers\"",
+                    "readers": "UserGroup::\"org-readers\"",
+                    "parents": []
+                },
+                "Repository::\"/org/project\"": {
+                    "euid": "Repository::\"/org/project\"",
+                    "is_private": true,
+                    "admins": "UserGroup::\"proj-admins\"",
+                    "maintainers": "UserGroup::\"proj-maintainers\"",
+                    "readers": "UserGroup::\"proj-readers\"",
+                    "parents": []
+                },
+                "Repository::\"/org/other\"": {
+                    "euid": "Repository::\"/org/other\"",
+                    "is_private": true,
+                    "admins": "UserGroup::\"other-admins\"",
+                    "maintainers": "UserGroup::\"other-maintainers\"",
+                    "readers": "UserGroup::\"other-readers\"",
+                    "parents": []
+                }
+            },
+            "user_groups": {
+                "UserGroup::\"root-admins\"": { "euid": "UserGroup::\"root-admins\"", "parents": ["UserGroup::\"root-maintainers\""] },
+                "UserGroup::\"root-maintainers\"": { "euid": "UserGroup::\"root-maintainers\"", "parents": ["UserGroup::\"root-readers\""] },
+                "UserGroup::\"root-readers\"": { "euid": "UserGroup::\"root-readers\"", "parents": [] },
+                "UserGroup::\"org-admins\"": { "euid": "UserGroup::\"org-admins\"", "parents": ["UserGroup::\"org-maintainers\""] },
+                "UserGroup::\"org-maintainers\"": { "euid": "UserGroup::\"org-maintainers\"", "parents": ["UserGroup::\"org-readers\""] },
+                "UserGroup::\"org-readers\"": { "euid": "UserGroup::\"org-readers\"", "parents": [] },
+                "UserGroup::\"proj-admins\"": { "euid": "UserGroup::\"proj-admins\"", "parents": ["UserGroup::\"proj-maintainers\""] },
+                "UserGroup::\"proj-maintainers\"": { "euid": "UserGroup::\"proj-maintainers\"", "parents": ["UserGroup::\"proj-readers\""] },
+                "UserGroup::\"proj-readers\"": { "euid": "UserGroup::\"proj-readers\"", "parents": [] },
+                "UserGroup::\"other-admins\"": { "euid": "UserGroup::\"other-admins\"", "parents": ["UserGroup::\"other-maintainers\""] },
+                "UserGroup::\"other-maintainers\"": { "euid": "UserGroup::\"other-maintainers\"", "parents": ["UserGroup::\"other-readers\""] },
+                "UserGroup::\"other-readers\"": { "euid": "UserGroup::\"other-readers\"", "parents": [] }
+            },
+            "changelists": {},
+            "issues": {}
+        })
+        .to_string()
+    }
+
+    async fn review_artifacts_cedar_state(
+        enforcement: &str,
+        username: Option<&str>,
+    ) -> (tempfile::TempDir, std::path::PathBuf, MonoApiServiceState) {
+        use std::sync::Arc;
+
+        use crate::{
+            api::oauth::api_store::{BrowserSessionStore, FixedUserSessionStore},
+            config::PushPolicy,
+        };
+
+        let session_store = match username {
+            Some(name) => BrowserSessionStore::Fixed(FixedUserSessionStore {
+                user: LoginUser {
+                    username: name.to_owned(),
+                    ..Default::default()
+                },
+            }),
+            None => BrowserSessionStore::Anonymous,
+        };
+        let (temp, root, mut state) = brh13_state(PushPolicy::Review, None, session_store).await;
+        let mut cfg = (*state.storage.config()).clone();
+        cfg.cedar.enforcement = enforcement.to_owned();
+        let cfg = Arc::new(cfg);
+        state.storage.config_handle = crate::config::reload::ConfigHandle::from_arc(cfg.clone());
+        state.storage.config = cfg;
+        state
+            .entity_store
+            .ensure(&artifacts_cedar_acl_json())
+            .expect("ensure artifacts ACL snapshot");
+        (temp, root, state)
+    }
+
+    async fn capture_artifacts_warn_logs_async<F, Fut, T>(f: F) -> (T, String)
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = T>,
+    {
+        use std::sync::{Arc, Mutex};
+
+        #[derive(Clone, Default)]
+        struct BufWriter(Arc<Mutex<Vec<u8>>>);
+        impl std::io::Write for BufWriter {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.lock().expect("lock").extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for BufWriter {
+            type Writer = Self;
+            fn make_writer(&'a self) -> Self::Writer {
+                self.clone()
+            }
+        }
+
+        let buf = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(BufWriter(buf.clone()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        let out = f().await;
+        let captured = String::from_utf8(buf.lock().expect("lock").clone()).expect("utf8 logs");
+        (out, captured)
+    }
+
+    #[tokio::test]
+    async fn batch_cedar_enforce_denies_unauthorized_403() {
+        use tower::ServiceExt;
+
+        let oid = uuid::Uuid::new_v4().to_string();
+        for username in ["root-reader", "other-maint"] {
+            let (_temp, _root, state) =
+                review_artifacts_cedar_state("enforce", Some(username)).await;
+            let (router, _) = routers().with_state(state).split_for_parts();
+            let resp = router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/repos/org%2Fproject/artifacts/batch")
+                        .header(
+                            header::COOKIE,
+                            format!("better-auth.session_token={username}"),
+                        )
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(brh13_batch_payload(&oid, 16)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "unauthorized principal {username} must get 403 on batch"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_cedar_enforce_403_zero_db_effect() {
+        use sea_orm::{ConnectionTrait, Statement};
+        use tower::ServiceExt;
+
+        use crate::jupiter::storage::base_storage::StorageConnector;
+
+        let (_temp, _root, state) =
+            review_artifacts_cedar_state("enforce", Some("root-reader")).await;
+        let conn = state.storage.cl_storage().get_connection().clone();
+        let count_rows = |table: &str| {
+            let conn = conn.clone();
+            let sql = format!("SELECT COUNT(*) FROM {table}");
+            async move {
+                let row = conn
+                    .query_one_raw(Statement::from_string(
+                        sea_orm::DatabaseBackend::Postgres,
+                        sql,
+                    ))
+                    .await
+                    .expect("count query")
+                    .expect("count row");
+                row.try_get_by_index::<i64>(0).expect("i64 count")
+            }
+        };
+        let objects_before = count_rows("artifact_objects").await;
+        let sets_before = count_rows("artifact_sets").await;
+
+        let (router, _) = routers().with_state(state).split_for_parts();
+        let oid = uuid::Uuid::new_v4().to_string();
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/repos/org%2Fproject/artifacts/batch")
+                    .header(header::COOKIE, "better-auth.session_token=root-reader")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(brh13_batch_payload(&oid, 16)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        assert_eq!(count_rows("artifact_objects").await, objects_before);
+        assert_eq!(count_rows("artifact_sets").await, sets_before);
+    }
+
+    #[tokio::test]
+    async fn batch_cedar_enforce_allows_maintainer() {
+        use tower::ServiceExt;
+
+        let oid = uuid::Uuid::new_v4().to_string();
+        for username in ["proj-maint", "org-maint"] {
+            let (_temp, _root, state) =
+                review_artifacts_cedar_state("enforce", Some(username)).await;
+            let (router, _) = routers().with_state(state).split_for_parts();
+            let resp = router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/repos/org%2Fproject/artifacts/batch")
+                        .header(
+                            header::COOKIE,
+                            format!("better-auth.session_token={username}"),
+                        )
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(brh13_batch_payload(&oid, 16)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "maintainer/ancestor {username} must be allowed on batch"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn batch_cedar_off_allows() {
+        use tower::ServiceExt;
+
+        let (_temp, _root, state) = review_artifacts_cedar_state("off", Some("root-reader")).await;
+        let (router, _) = routers().with_state(state).split_for_parts();
+        let oid = uuid::Uuid::new_v4().to_string();
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/repos/org%2Fproject/artifacts/batch")
+                    .header(header::COOKIE, "better-auth.session_token=root-reader")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(brh13_batch_payload(&oid, 16)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn batch_cedar_shadow_reader_allows() {
+        use tower::ServiceExt;
+
+        let (_temp, _root, state) =
+            review_artifacts_cedar_state("shadow", Some("root-reader")).await;
+        let (router, _) = routers().with_state(state).split_for_parts();
+        let oid = uuid::Uuid::new_v4().to_string();
+        let (resp, logs) = capture_artifacts_warn_logs_async(|| async {
+            router
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/repos/org%2Fproject/artifacts/batch")
+                        .header(header::COOKIE, "better-auth.session_token=root-reader")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(brh13_batch_payload(&oid, 16)))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+        })
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert!(
+            logs.contains("authz_would_deny"),
+            "shadow batch for reader must emit authz_would_deny, got: {logs}"
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_unauth_401() {
+        use tower::ServiceExt;
+
+        let (_temp, _root, state) = review_artifacts_cedar_state("enforce", None).await;
+        let (router, _) = routers().with_state(state).split_for_parts();
+        let oid = uuid::Uuid::new_v4().to_string();
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/repos/org%2Fproject/artifacts/batch")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(brh13_batch_payload(&oid, 16)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
 }

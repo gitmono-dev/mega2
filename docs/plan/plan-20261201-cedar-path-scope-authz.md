@@ -1548,7 +1548,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 复用 `CPS-05` 产出的规范 Cedar 路径 `/<repo>`，将 `artifacts_router.rs` 的 `batch` review 写路由接入同步 `authorize_http_action(..., ActionEnum::PushRepo)`（`upload_object_fallback` 与 `commit` 已分别拆出至 `CPS-23` 与 `CPS-24`）。
 
@@ -1564,20 +1564,20 @@
 
 **Acceptance criteria:**
 
-- [ ] `batch` review 写路由在调用 `batch_artifacts` 前按 `/<repo>` 结合 `Option<Extension<RequestScope>>` 执行 `authorize_http_action(..., ActionEnum::PushRepo)`
-- [ ] `enforce` 下无目标仓写权限的调用方（如 `reader` 或跨兄弟仓主体）请求 `batch` 返回 `403`
-- [ ] `enforce` 下 `batch` 被 `403` 拒绝时数据库零写副作用
-- [ ] `enforce` 下目标仓 `maintainer`（含祖先增量）请求 `batch` 放行
-- [ ] `off` 下合法单次编码请求 `batch` 维持放行
-- [ ] `shadow` 下合法单次编码请求 `batch` 维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
-- [ ] 无登录态请求 `batch` 仍先返 `401`
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 Artifacts `batch` 写路由 Cedar `PushRepo` 映射
+- [x] `batch` review 写路由在调用 `batch_artifacts` 前按 `/<repo>` 结合 `Option<Extension<RequestScope>>` 执行 `authorize_http_action(..., ActionEnum::PushRepo)`
+- [x] `enforce` 下无目标仓写权限的调用方（如 `reader` 或跨兄弟仓主体）请求 `batch` 返回 `403`
+- [x] `enforce` 下 `batch` 被 `403` 拒绝时数据库零写副作用
+- [x] `enforce` 下目标仓 `maintainer`（含祖先增量）请求 `batch` 放行
+- [x] `off` 下合法单次编码请求 `batch` 维持放行
+- [x] `shadow` 下合法单次编码请求 `batch` 维持放行（`authz_would_deny` 日志由 `CPS-10` 统一输出）
+- [x] 无登录态请求 `batch` 仍先返 `401`
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 Artifacts `batch` 写路由 Cedar `PushRepo` 映射
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::router::artifacts_router::tests'`（新增具名用例 `(new)`：`batch_cedar_enforce_denies_unauthorized_403`、`batch_cedar_enforce_403_zero_db_effect`、`batch_cedar_enforce_allows_maintainer`、`batch_cedar_off_allows`、`batch_cedar_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`batch_unauth_401`，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/router/artifacts_router.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::router::artifacts_router::tests'`（新增具名用例 `(new)`：`batch_cedar_enforce_denies_unauthorized_403`、`batch_cedar_enforce_403_zero_db_effect`、`batch_cedar_enforce_allows_maintainer`、`batch_cedar_off_allows`、`batch_cedar_shadow_reader_allows`［以 `reader` 主体调用并捕获 `authz_would_deny` 确认路由接线］、`batch_unauth_401`，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'api::'`（含 OpenAPI 回归，配合运行时 `/api/openapi.json` 核验）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/api/router/artifacts_router.rs`（断言退出码 `0`）
 
 **Dependencies:** `CPS-05`
 
@@ -2766,7 +2766,8 @@ done
 | `CPS-21` | `2026-12-02 12:27:21 UTC` | `PASS`（0 P0 / 0 P1） | `api::router::preview_router::` 38/38（0 ignored，含 7 个新 `move_entry_*` 用例）、`api::` 520 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `preview_router.rs` `--diff-base bea1b8d` rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `d6e2a68258df6caee568a3f082b7cc15eff9b135` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 | `CPS-11` | `2026-12-02 12:39:10 UTC` | `PASS`（0 P0 / 0 P1） | `tag_writes_call_write_requester` 1/1（0 ignored）、`tag_router::cedar_tests` 8/8（0 ignored）；`GC-11` `tag_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `5b7411c6d63be706da1a9d06d242eddf5d86ab21` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 | `CPS-22` | `2026-12-02 12:44:14 UTC` | `PASS`（0 P0 / 0 P1） | `tag_writes_call_write_requester` 1/1（0 ignored）、`tag_router::cedar_tests` 16/16（0 ignored）；`GC-11` `tag_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `2f9180ba2df9a383609fe2a58c1ec1ee5b72d5d6` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
-| `CPS-05` | `2026-12-02 12:57:30 UTC` | `PASS`（0 P0 / 0 P1） | `artifacts_router::tests` 15/15（0 ignored，含 7 个新单次解码/400/读体前/trunk/off-readback 用例）、`api::` 543 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `artifacts_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 与 `docs/errors{,.en}.md` 已成对同步 | 本地提交（见 `libra log`） | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-05` | `2026-12-02 12:57:30 UTC` | `PASS`（0 P0 / 0 P1） | `artifacts_router::tests` 15/15（0 ignored，含 7 个新单次解码/400/读体前/trunk/off-readback 用例）、`api::` 543 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `artifacts_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 与 `docs/errors{,.en}.md` 已成对同步 | `cde95c1e8464551dcf4575fe8ed4d0040eee3942` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-18` | `2026-12-02 13:11:13 UTC` | `PASS`（0 P0 / 0 P1） | `artifacts_router::tests` 21/21（0 ignored，含 6 个新 `batch_*` 用例）、`api::` 549 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `artifacts_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | 本地提交（见 `libra log`） | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 
 ## Review log
 
