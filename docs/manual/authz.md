@@ -47,7 +47,7 @@ Cookie / CORS 要点（与 website-auth.md §1 一致）：默认按优先级尝
 
 授权事实源是库内 `/.mega_cedar.json` 实体 + `mega_policies.cedar` 策略，经 `[cedar].enforcement` 三态消费（详见 [`../refactoring/contract.md`](../refactoring/contract.md)）。
 
-- **资源归一（ADR-UN-05）：** 单 monorepo 实例下，任意合法请求路径的 Cedar resource **统一归一**到根仓库 `Repository::"/"`；根 ACL 治理全部路径。路径级 ACL 未实现（延后）。
+- **资源归一与多路径仓库 EUID 规范（ADR-UN-05 / CPS-01）：** `/.mega_cedar.json` 的 `repos` 分区要求每一项均提供可解析为合法 `SaturnEUid` 的字符串 `euid` 字段（缺失、非字符串或无法解析均以 `BuilderError::InvalidUid` 拒收并保留上一有效快照）；以 `/` 开头的规范仓库实体 ID 仅接受 `"/"` 或无尾斜杠 `"/<seg>[/<seg>...]"`（禁止非根尾斜杠、`//`、`.`、`..`、NUL/控制字符，且外层 JSON 键必须与 `euid` 完全一致）；遗留非 `/` 键（如 `Repository::"repo"`）保留向后兼容解析但记录 `event=authz_legacy_non_canonical_repo_key_ignored` 告警并在路径解析索引中跳过。当前运行时请求路径仍先沿用既定单根归一语义，祖先链增量求值随后续任务接入。
 - **组层级：** admin → `matainer` → reader。`matainer` 为历史拼写现状（治理延后 DEFER-UN-06）；策略与 fixture 均按该字面量求值。
 - **admin 单源（UN-04）：** enforce 下 admin 能力**唯一**来自实体存储 `UserGroup::"admin"`（由 config `monorepo.admin` 播种）。策略文件中不得再硬编码个人 admin 特例。
 - **Webhook 管理（BRH-05）：** `/api/v1/webhooks`（`POST` / `GET`）与 `/api/v1/webhooks/{id}`（`DELETE`）仅在 review 形态挂载，全部要求经认证身份（`WriteActor`：cookie 会话或 Mono PAT，匿名返回 `401`）且具备管理员权限（`ensure_admin`，非管理员返回 `403`），鉴权先于任何存储访问。

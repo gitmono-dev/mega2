@@ -529,7 +529,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 在 `builder.rs::validate_semantics` 对 `repos` 各项主动校验 `euid` 字段存在且为合法 `SaturnEUid` 字符串（缺失/非字符串/非法均返 `BuilderError::InvalidUid`），对 `/` 开头实体 `id` 执行规范路径与外层键一致性校验，对遗留非 `/` 实体 `id` 记录告警并在 `entitystore.rs` 路径解析索引中跳过（多仓 `authz_audit` 投影已按 G-09 拆出至 `CPS-15`）。
 
@@ -546,21 +546,21 @@
 
 **Acceptance criteria:**
 
-- [ ] `builder.rs::validate_semantics` 对 `repos` 各项主动校验存在可解析为 `SaturnEUid` 的字符串 `euid` 字段（缺失、非字符串或无法解析均返回 `BuilderError::InvalidUid`）
-- [ ] `builder.rs::build_from_json` 接受 `id` 以 `/` 开头的规范 EUID（`Repository::"/"` 或 `Repository::"/<seg>[/<seg>...]"`，外层键等于 `euid`）
-- [ ] `builder.rs::build_from_json` 对非法 `/` 开头 `id`（非根尾斜杠、`//`、`.`、`..`、NUL/控制字符）或外层键与 `euid` 不等返回 `BuilderError::InvalidUid`
-- [ ] 构建失败时 `SharedEntityStore` 保留上一有效快照不覆盖（沿用 UN-16 原子替换语义）
-- [ ] `builder.rs` 对 `id` 不以 `/` 开头的遗留实体（如 `Repository::"repo"`、`Repository::"other"`）记录 `authz_legacy_non_canonical_repo_key_ignored` 告警
-- [ ] `entitystore.rs` 在路径解析索引中跳过遗留非 `/` 实体（既有 `generate_entity` 夹具零破坏）
-- [ ] A 表面 Cedar 守卫前提回归断言通过（空 `EntityStore` 与既有 `permit-all` 语义不变）
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `/.mega_cedar.json` 多路径 `Repository::"/..."` EUID 规范与遗留非 `/` 键告警兼容规则
+- [x] `builder.rs::validate_semantics` 对 `repos` 各项主动校验存在可解析为 `SaturnEUid` 的字符串 `euid` 字段（缺失、非字符串或无法解析均返回 `BuilderError::InvalidUid`）
+- [x] `builder.rs::build_from_json` 接受 `id` 以 `/` 开头的规范 EUID（`Repository::"/"` 或 `Repository::"/<seg>[/<seg>...]"`，外层键等于 `euid`）
+- [x] `builder.rs::build_from_json` 对非法 `/` 开头 `id`（非根尾斜杠、`//`、`.`、`..`、NUL/控制字符）或外层键与 `euid` 不等返回 `BuilderError::InvalidUid`
+- [x] 构建失败时 `SharedEntityStore` 保留上一有效快照不覆盖（沿用 UN-16 原子替换语义）
+- [x] `builder.rs` 对 `id` 不以 `/` 开头的遗留实体（如 `Repository::"repo"`、`Repository::"other"`）记录 `authz_legacy_non_canonical_repo_key_ignored` 告警
+- [x] `entitystore.rs` 在路径解析索引中跳过遗留非 `/` 实体（既有 `generate_entity` 夹具零破坏）
+- [x] A 表面 Cedar 守卫前提回归断言通过（空 `EntityStore` 与既有 `permit-all` 语义不变）
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 登记 `/.mega_cedar.json` 多路径 `Repository::"/..."` EUID 规范与遗留非 `/` 键告警兼容规则
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'contract::policy::builder::tests'`（新增具名用例 `(new)`：`repos_canonical_slash_euid_accepted`、`repos_missing_or_non_string_euid_returns_invalid_uid`、`repos_illegal_slash_euid_returns_invalid_uid`、`repos_key_euid_mismatch_returns_invalid_uid`、`repos_invalid_update_preserves_previous_snapshot`、`repos_legacy_non_slash_warns`、`repos_legacy_non_slash_skips_index`［明确置于 `contract::policy::builder::tests` 内经 `build_from_json` → `EntityStore` 端到端验证索引跳过，确保被本过滤器精准执行］，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'contract::policy::tests'`（复核既有 `generate_entity` 夹具与 A 表面前提零回归，断言非零通过）
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/contract/policy/builder.rs`（断言退出码 `0`）
-- [ ] 本地提交前按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫增量模式，传入 `--diff-base "$CARD_BASE" src/contract/policy/entitystore.rs`（断言退出码 `0`）
+- [x] `source .env.test && cargo test -p mega2 --lib 'contract::policy::builder::tests'`（新增具名用例 `(new)`：`repos_canonical_slash_euid_accepted`、`repos_missing_or_non_string_euid_returns_invalid_uid`、`repos_illegal_slash_euid_returns_invalid_uid`、`repos_key_euid_mismatch_returns_invalid_uid`、`repos_invalid_update_preserves_previous_snapshot`、`repos_legacy_non_slash_warns`、`repos_legacy_non_slash_skips_index`［明确置于 `contract::policy::builder::tests` 内经 `build_from_json` → `EntityStore` 端到端验证索引跳过，确保被本过滤器精准执行］，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'contract::policy::tests'`（复核既有 `generate_entity` 夹具与 A 表面前提零回归，断言非零通过）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/contract/policy/builder.rs`（断言退出码 `0`）
+- [x] 本地提交前按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫增量模式，传入 `--diff-base "$CARD_BASE" src/contract/policy/entitystore.rs`（断言退出码 `0`）
 
 **Dependencies:** `DEP-CPS-01`、`DEP-CPS-04`
 
@@ -2752,7 +2752,7 @@ done
 
 | 任务 | 时间（UTC） | review 结论 | Verification 摘要（命中 / 通过 / 跳过） | 文档门逐文件核对 | 提交 SHA | 推送门与发布证据（版本、tag、Release、D 门 run ID） |
 |---|---|---|---|---|---|---|
-| — | 尚未执行 | — | — | — | — | — |
+| `CPS-01` | `2026-12-02 10:29:11 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::builder::tests` 14/14（0 ignored）、`contract::policy::tests` 12/12（0 ignored）；`GC-11` `builder.rs` full rc=0、`entitystore.rs` `--diff-base 15ba530` rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 已成对同步 | 本地提交（见 `libra log`） | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 
 ## Review log
 
