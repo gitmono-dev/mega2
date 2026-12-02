@@ -128,6 +128,7 @@
 - `root_repository_present(store)` / `resolve_resource(path, store)`：检查 store 是否含根仓库实体；缺失时返回 `ResourceResolution::Missing`（fail-closed）。
 - `canonicalize_request_path(input) -> Result<String, PathNormalizeError>`（CPS-02）：唯一权威请求路径规范化函数，将合法输入规约为 `"/"` 或无尾斜杠 `"/<seg>[/<seg>...]"`，拒绝 `//`、`.`、`..`、NUL 与控制字符。
 - `resolve_ancestor_resources(path, store) -> AncestorResolution`（CPS-02）：先经 `canonicalize_request_path` 规范化，按路径组件边界沿最长前缀到根 `Repository::"/"` 在 O(depth)（≤ `depth + 1` 次哈希探查）内收集 `store` 中匹配的规范仓库实体链；非法路径或缺失根仓 `Repository::"/"` 一律返回 `AncestorResolution::Missing`（fail-closed），且保证 `/app2/foo` 不误匹配 `Repository::"/app"`。
+- `evaluate_additive_path_action(snapshot, principal, action, path) -> Result<bool, SaturnContextError>`（CPS-16）：位于 `src/contract/policy/context.rs` 的唯一权威同步缓存求值器，经进程级 `OnceLock` 缓存 `(Schema, PolicySet, Authorizer)` 并直接借用 `EntitySnapshot::entities()`（零每请求 `as_entities` 重建与零 `.unwrap()`），对 `resolve_ancestor_resources` 返回的祖先链执行逻辑或（并集）增量求值；路径非法或缺失根仓时返回 `Ok(false)`（fail-closed）；`DEFER-CPS-03`（收窄型多文件子路径隔离）与 `DEFER-CPS-04`（`preview_router` HTTP 读路由 `viewRepo`）延后。
 - `decide_resource(enforcement, resolution)`：根实体缺失视为 would-deny——`enforce` 拒绝、`shadow` 放行但记录、`off` 放行。
 
 默认初始化产物（`src/jupiter/utils/converter.rs` 经 `generate_entity(admin, "/")`）只生成 `Repository::"/"` 一个仓库实体，且只为 `admins` 参数创建用户（不生成 maintainer/reader 成员）。

@@ -731,7 +731,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 在 `src/contract/policy/context.rs` 移除 `:49` 生产 `.unwrap()`、建立 `OnceLock` 缓存的静态 `(Schema, PolicySet, Authorizer)` 引擎，并公开提供唯一权威同步求值函数 `evaluate_additive_path_action(snapshot, principal, action, path)`，直接借用 `EntitySnapshot::entities()` 对 `resolve_ancestor_resources` 祖先链执行逻辑或（并集）增量求值。
 
@@ -747,26 +747,26 @@
 
 **Acceptance criteria:**
 
-- [ ] `context.rs` 移除 `:49` 生产 `.unwrap()`，构造错误沿既定 `Result` 返回类型传播
-- [ ] `context.rs` 以 `OnceLock` 缓存静态 `(Schema, PolicySet, Authorizer)`
-- [ ] `context.rs` 公开提供同步函数 `evaluate_additive_path_action(snapshot, principal, action, path)`，直接借用 `EntitySnapshot::entities()` 求值
-- [ ] `evaluate_additive_path_action` 对根仓角色（`admins`/`maintainers`/`readers`）在后代子路径持续放行
-- [ ] `evaluate_additive_path_action` 对中间祖先仓库角色在更深后代路径持续放行
-- [ ] `evaluate_additive_path_action` 对根公开仓库（`is_private = false`）的公开动作在后代路径持续放行
-- [ ] `evaluate_additive_path_action` 对仅具 `/project/a` 角色的主体在兄弟路径 `/project/b/**` 返回拒绝
-- [ ] `evaluate_additive_path_action` 对仅具 `/project/a` 角色的主体在根路径 `/` 返回拒绝
-- [ ] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md`、`docs/manual/authz.en.md` 与 `docs/refactoring/contract.md`，写明祖先链并集增量语义、缓存同步求值器契约与 `DEFER-CPS-03`/`DEFER-CPS-04` 边界
+- [x] `context.rs` 移除 `:49` 生产 `.unwrap()`，构造错误沿既定 `Result` 返回类型传播
+- [x] `context.rs` 以 `OnceLock` 缓存静态 `(Schema, PolicySet, Authorizer)`
+- [x] `context.rs` 公开提供同步函数 `evaluate_additive_path_action(snapshot, principal, action, path)`，直接借用 `EntitySnapshot::entities()` 求值
+- [x] `evaluate_additive_path_action` 对根仓角色（`admins`/`maintainers`/`readers`）在后代子路径持续放行
+- [x] `evaluate_additive_path_action` 对中间祖先仓库角色在更深后代路径持续放行
+- [x] `evaluate_additive_path_action` 对根公开仓库（`is_private = false`）的公开动作在后代路径持续放行
+- [x] `evaluate_additive_path_action` 对仅具 `/project/a` 角色的主体在兄弟路径 `/project/b/**` 返回拒绝
+- [x] `evaluate_additive_path_action` 对仅具 `/project/a` 角色的主体在根路径 `/` 返回拒绝
+- [x] （ER-06 强制门，不计入 AC 上限）成对同步 `docs/manual/authz.md`、`docs/manual/authz.en.md` 与 `docs/refactoring/contract.md`，写明祖先链并集增量语义、缓存同步求值器契约与 `DEFER-CPS-03`/`DEFER-CPS-04` 边界
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'contract::policy::context::tests'` `(new)`（新建单测模块，覆盖具名用例 `static_engine_reuses_snapshot_entities`、`additive_allows_root_role_on_descendant`、`additive_allows_intermediate_ancestor_on_descendant`、`additive_allows_root_public_on_descendant`、`additive_denies_sibling_path`、`additive_denies_root_for_subpath_only_role`，断言非零通过）
-- [ ] 函数体限定三分支 `rg` 零命中守卫确认 `evaluate_additive_path_action` 内部零 `as_entities` 调用（不误命中 `:81` 既有 `is_authorized`）：
+- [x] `source .env.test && cargo test -p mega2 --lib 'contract::policy::context::tests'` `(new)`（新建单测模块，覆盖具名用例 `static_engine_reuses_snapshot_entities`、`additive_allows_root_role_on_descendant`、`additive_allows_intermediate_ancestor_on_descendant`、`additive_allows_root_public_on_descendant`、`additive_denies_sibling_path`、`additive_denies_root_for_subpath_only_role`，断言非零通过）
+- [x] 函数体限定三分支 `rg` 零命中守卫确认 `evaluate_additive_path_action` 内部零 `as_entities` 调用（不误命中 `:81` 既有 `is_authorized`）：
   ```bash
   body="$(awk '/^pub fn evaluate_additive_path_action\(/{f=1} f{print} f&&/^}/{exit}' src/contract/policy/context.rs)"
   [ -n "$body" ] || { echo "ERROR: evaluate_additive_path_action not found"; exit 2; }
   if rg -n 'as_entities' <<< "$body"; then echo "FAIL: as_entities called"; exit 1; else rc=$?; [ "$rc" -eq 1 ] || exit "$rc"; echo "OK: zero hits"; fi
   ```
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/contract/policy/context.rs`（断言退出码 `0`，确认 `:49` `.unwrap()` 已清零）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/contract/policy/context.rs`（断言退出码 `0`，确认 `:49` `.unwrap()` 已清零）
 
 **Dependencies:** `CPS-02`
 
@@ -2754,7 +2754,8 @@ done
 |---|---|---|---|---|---|---|
 | `CPS-01` | `2026-12-02 10:29:11 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::builder::tests` 14/14（0 ignored）、`contract::policy::tests` 12/12（0 ignored）；`GC-11` `builder.rs` full rc=0、`entitystore.rs` `--diff-base 15ba530` rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 已成对同步 | `2785bd13d1c603376938c037c0c32b143661d651` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 | `CPS-15` | `2026-12-02 10:37:20 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::authz_audit::tests` 5/5（0 ignored）、`contract::policy::acl_audit_scenarios` 13/13（0 ignored）；`GC-11` `authz_audit.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 已成对同步 | `befb8c4ca5dc20dbb92229555fad06ecf5a37bb5` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
-| `CPS-02` | `2026-12-02 10:45:30 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::resource::tests` 12/12（0 ignored）；`GC-11` `resource.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/refactoring/contract.md` 已同步 | 本地提交（见 `libra log`） | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-02` | `2026-12-02 10:45:30 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::resource::tests` 12/12（0 ignored）；`GC-11` `resource.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/refactoring/contract.md` 已同步 | `44529458ad3671c16412692edaf67ac5d7613774` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-16` | `2026-12-02 10:52:00 UTC` | `PASS`（0 P0 / 0 P1） | `contract::policy::context::tests` 6/6（0 ignored）；`evaluate_additive_path_action` 零 `as_entities` 命中 OK；`GC-11` `context.rs` full rc=0（`:49` `.unwrap()` 清零）；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 与 `docs/refactoring/contract.md` 已同步 | 本地提交（见 `libra log`） | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 
 ## Review log
 
