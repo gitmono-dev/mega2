@@ -252,11 +252,13 @@ mega2 内置 bot 体系的公开 HTTP 入口（`/api/v1/bots*`）、`BotIdentity
 
 排队的合并在**入队请求早已结束之后**才执行——ACL 可能已经变了，而 worker 本身不是一个主体。因此后台执行以 UN-20 持久化的 `requester` 作为 `authz_principal`，在**执行时刻**重新按 `approveChangeList` 判定；`execution_actor` 仍是 `system`（保留既有审计语义，ADR-UN-06 ④）。
 
-`decide_queue_execution(enforcement, snapshot, requester)` 是纯函数：
+`decide_queue_execution(enforcement, snapshot, requester, target_path)` 是纯函数（CPS-19 路径化升级，复用 `evaluate_additive_path_action` 与进程级缓存 Cedar 引擎，不再于队列执行路径内调用 `CedarContext::new`）：
 
+- 唯一生产调用方 `src/jupiter/service/push_queue_service.rs:3824` 传入目标 CL 真实 `cl.path`。
 - `off`：不构建不消费，执行与本卡之前完全一致（legacy 项仍以 `system` 跑）。
-- `shadow`：真实评估并记录 would-deny，但**不改变**执行。
-- `enforce`：requester 未授权、快照未构建、store 为空、requester 为 NULL —— 一律冻结（fail-closed）。
+- `shadow`：真实按目标路径（含祖先链增量）评估并记录 `authz_would_deny`（`resource` 字段记录规范化后的 `target_path`，不再硬编码 `"/"`），但**不改变**执行。
+- `enforce`：requester 对目标路径（含祖先链）未授权、路径不可规范化、快照未构建、store 为空、requester 为 NULL —— 一律返回 `QueueExecutionDecision::Freeze`（fail-closed）；目标子路径或其祖先（含根 `/`）的 maintainer/admin 放行。
+- `decide_acl_change`（`authz.rs:48`，UN-19）显式保留根路径 `"/"` 管理员语义零回归。
 
 冻结经 UN-25 的 helper 写入 **`push_queue`**（`Failed` + `SystemError`、保留 requester、消息含可重试条件）并产生 `event=merge_queue_authz_frozen` 告警；随后 worker 自身的失败写入发现该项已 Failed，因此**保留**这一诊断而不是覆盖它。
 

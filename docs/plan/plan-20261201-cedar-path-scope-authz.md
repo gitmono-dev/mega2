@@ -1885,7 +1885,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
 
 **Description:** 将 `mono_api_service/authz.rs::decide_queue_execution` 改为接受目标 CL 路径参数并调用 `CPS-16` 的唯一共享同步函数 `evaluate_additive_path_action`，同步更新其唯一生产调用方 `src/jupiter/service/push_queue_service.rs:3824` 传入 `cl.path`，并回归验证 `decide_acl_change`（`:48`）显式保持根路径 `"/"`（UN-19）。
 
@@ -1901,26 +1901,26 @@
 
 **Acceptance criteria:**
 
-- [ ] `mono_api_service/authz.rs::decide_queue_execution` 增加目标路径参数并调用共享 `evaluate_additive_path_action`
-- [ ] 唯一生产调用方 `src/jupiter/service/push_queue_service.rs:3824` 向 `decide_queue_execution` 传入目标 CL 真实 `cl.path`
-- [ ] `enforce` 下根维护者对子路径 CL 的队列执行判定放行
-- [ ] `enforce` 下子路径维护者对所属子路径 CL 的队列执行判定放行
-- [ ] `enforce` 下跨兄弟路径无权者或 `reader` 的队列执行判定返回 `QueueExecutionDecision::Freeze`
-- [ ] `mono_api_service/authz.rs::decide_acl_change`（`:48`）显式保持根路径 `"/"` 零回归（UN-19）
-- [ ] `shadow` 下 `decide_queue_execution` 输出的 `authz_would_deny` 日志（原 `authz.rs:185`）将 `resource` 字段记录为目标 CL 规范化路径（不再硬编码 `"/"`）
-- [ ] （ER-06 强制门，不计入 AC 上限）更新 `docs/refactoring/contract.md` 登记 `decide_queue_execution` 路径化契约与 `decide_acl_change` 根路径保留
+- [x] `mono_api_service/authz.rs::decide_queue_execution` 增加目标路径参数并调用共享 `evaluate_additive_path_action`
+- [x] 唯一生产调用方 `src/jupiter/service/push_queue_service.rs:3824` 向 `decide_queue_execution` 传入目标 CL 真实 `cl.path`
+- [x] `enforce` 下根维护者对子路径 CL 的队列执行判定放行
+- [x] `enforce` 下子路径维护者对所属子路径 CL 的队列执行判定放行
+- [x] `enforce` 下跨兄弟路径无权者或 `reader` 的队列执行判定返回 `QueueExecutionDecision::Freeze`
+- [x] `mono_api_service/authz.rs::decide_acl_change`（`:48`）显式保持根路径 `"/"` 零回归（UN-19）
+- [x] `shadow` 下 `decide_queue_execution` 输出的 `authz_would_deny` 日志（原 `authz.rs:185`）将 `resource` 字段记录为目标 CL 规范化路径（不再硬编码 `"/"`）
+- [x] （ER-06 强制门，不计入 AC 上限）更新 `docs/refactoring/contract.md` 登记 `decide_queue_execution` 路径化契约与 `decide_acl_change` 根路径保留
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib 'ceres::api_service::mono_api_service::authz::merge_queue_execution'`（新增具名用例 `(new)`：`queue_execution_allows_root_maintainer_on_subpath`、`queue_execution_allows_subpath_maintainer`、`queue_execution_freezes_sibling_or_reader`、`queue_execution_shadow_logs_cl_path_resource`，断言非零通过）
-- [ ] `source .env.test && cargo test -p mega2 --lib 'ceres::api_service::mono_api_service::authz::merge_acl_change'`（复核 `decide_acl_change` 维持根 `"/"` 零回归，断言非零通过）
-- [ ] 函数体限定三分支 `rg` 零命中守卫确认 `decide_queue_execution` 内部零 `CedarContext::new` 调用（不误命中 `authz.rs:50` 保留的 `decide_acl_change`）：
+- [x] `source .env.test && cargo test -p mega2 --lib 'ceres::api_service::mono_api_service::authz::merge_queue_execution'`（新增具名用例 `(new)`：`queue_execution_allows_root_maintainer_on_subpath`、`queue_execution_allows_subpath_maintainer`、`queue_execution_freezes_sibling_or_reader`、`queue_execution_shadow_logs_cl_path_resource`，断言非零通过）
+- [x] `source .env.test && cargo test -p mega2 --lib 'ceres::api_service::mono_api_service::authz::merge_acl_change'`（复核 `decide_acl_change` 维持根 `"/"` 零回归，断言非零通过）
+- [x] 函数体限定三分支 `rg` 零命中守卫确认 `decide_queue_execution` 内部零 `CedarContext::new` 调用（不误命中 `authz.rs:50` 保留的 `decide_acl_change`）：
   ```bash
   body="$(awk '/^pub fn decide_queue_execution\(/{f=1} f{print} f&&/^}/{exit}' src/ceres/api_service/mono_api_service/authz.rs)"
   [ -n "$body" ] || { echo "ERROR: decide_queue_execution not found"; exit 2; }
   if rg -n 'CedarContext::new' <<< "$body"; then echo "FAIL: CedarContext::new called"; exit 1; else rc=$?; [ "$rc" -eq 1 ] || exit "$rc"; echo "OK: zero hits"; fi
   ```
-- [ ] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/ceres/api_service/mono_api_service/authz.rs src/jupiter/service/push_queue_service.rs`（断言退出码 `0`；验证 `push_queue_service.rs:595` 字段属性后 `:608-625` 生产代码完整受检）
+- [x] 按「Verification 判定口径」执行全局 `GC-11` 词法 panic 守卫全文件模式，传入 `src/ceres/api_service/mono_api_service/authz.rs src/jupiter/service/push_queue_service.rs`（断言退出码 `0`；验证 `push_queue_service.rs:595` 字段属性后 `:608-625` 生产代码完整受检）
 
 **Dependencies:** `CPS-25`
 
@@ -2771,7 +2771,8 @@ done
 | `CPS-23` | `2026-12-02 13:21:05 UTC` | `PASS`（0 P0 / 0 P1） | `artifacts_router::tests` 27/27（0 ignored，含 6 个新 `upload_fallback_*` 用例）、`api::` 555 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `artifacts_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `05ac16713f784cf516be43eed7523189a1cfb552` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 | `CPS-24` | `2026-12-02 13:30:18 UTC` | `PASS`（0 P0 / 0 P1） | `artifacts_router::tests` 33/33（0 ignored，含 6 个新 `commit_*` / e2e 用例）、`api::` 561 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `artifacts_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步（含 `DEFER-CPS-05` 边界） | `03a93a8548533527dce121c1bb60b459b0540f0c` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 | `CPS-06` | `2026-12-02 13:43:04 UTC` | `PASS`（0 P0 / 0 P1） | `merge_queue_router::tests` 13/13（0 ignored，含 7 个新 `add_*` 用例）、`api::` 568 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `merge_queue_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `522a9a803b787b421d143cb6fed708b922c84382` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
-| `CPS-25` | `2026-12-02 13:52:25 UTC` | `PASS`（0 P0 / 0 P1） | `merge_queue_router::tests` 20/20（0 ignored，含 7 个新 `retry_*` 用例）、`api::` 575 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `merge_queue_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | 本地提交（见 `libra log`） | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-25` | `2026-12-02 13:52:25 UTC` | `PASS`（0 P0 / 0 P1） | `merge_queue_router::tests` 20/20（0 ignored，含 7 个新 `retry_*` 用例）、`api::` 575 passed / 0 failed / 1 既有 ignored（`CARD_BASE` 基线 = 1，含 OpenAPI 回归）；`GC-11` `merge_queue_router.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 已成对同步 | `2a8e9c95cdebd06dcd1beecf9b279cc2de4780d4` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
+| `CPS-19` | `2026-12-02 15:04:04 UTC` | `PASS`（0 P0 / 0 P1） | `merge_queue_execution` 11/11（0 ignored，含 4 个新路径化/shadow 用例）、`merge_acl_change` 7/7（0 ignored）；`decide_queue_execution` 函数体零 `CedarContext::new` 命中 OK；`GC-11` `authz.rs` + `push_queue_service.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/refactoring/contract.md` 已同步 | 本地提交（见 `libra log`） | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 
 ## Review log
 
