@@ -197,14 +197,22 @@ fn admission_set_cli() -> Command {
                 .value_parser(clap::value_parser!(i64))
                 .help("Archive delay limit in seconds; required when the gate is open"),
         )
-        .arg(required_i64("instance-limit", "COUNT", "Deployment instance limit"))
+        .arg(required_i64(
+            "instance-limit",
+            "COUNT",
+            "Deployment instance limit",
+        ))
         .arg(required_i64("wal-coefficient", "FACTOR", "WAL multiplier"))
         .arg(required_i64(
             "external-wal-bytes",
             "BYTES",
             "External WAL bytes",
         ))
-        .arg(required_i64("data-coefficient", "FACTOR", "Data multiplier"))
+        .arg(required_i64(
+            "data-coefficient",
+            "FACTOR",
+            "Data multiplier",
+        ))
         .arg(required_i64(
             "external-data-bytes",
             "BYTES",

@@ -135,7 +135,15 @@ pub(in crate::jupiter) async fn publish_prepared_scope_in_txn(
     authority: &crate::ceres::traces::auth::PublishAuthority<'_>,
     typed: Option<&TypedTxnObjects<'_>>,
 ) -> Result<PublishedRef, MegaError> {
-    publish_scope_with_facts(txn, facts, prepared.update(), authority, Some(prepared), typed).await
+    publish_scope_with_facts(
+        txn,
+        facts,
+        prepared.update(),
+        authority,
+        Some(prepared),
+        typed,
+    )
+    .await
 }
 
 async fn publish_scope_with_facts(

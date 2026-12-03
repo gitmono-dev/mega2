@@ -1052,20 +1052,14 @@ mod tests {
         assert_eq!(rejected.http_status(), StatusCode::CONFLICT);
         assert_eq!(rejected.http_status().as_u16(), 409);
         assert_eq!(rejected.public_message(), "admission_rejected");
-        assert_eq!(
-            MegaError::from(rejected.clone()).process_exit_code(),
-            1
-        );
+        assert_eq!(MegaError::from(rejected.clone()).process_exit_code(), 1);
         let protocol = ProtocolError::from(MegaError::from(rejected.clone()));
         assert!(matches!(
             protocol,
             ProtocolError::Traces(TracesError::AdmissionRejected)
         ));
         assert_eq!(protocol.to_string(), "admission_rejected");
-        assert_ne!(
-            rejected.code(),
-            TracesError::StorageStateConflict.code()
-        );
+        assert_ne!(rejected.code(), TracesError::StorageStateConflict.code());
     }
 
     #[test]

@@ -1029,7 +1029,8 @@ async fn trace_git_receive<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         expected_generation: scope.expected_generation,
         policy: Some(&request.state.entity_store),
     };
-    let publisher = TracePublishService::production(request.state.storage.git_service.obj_storage.clone());
+    let publisher =
+        TracePublishService::production(request.state.storage.git_service.obj_storage.clone());
     // Do not select/drop this future on disconnect: a started COMMIT has an
     // unknown result until its actual completion. The existing prepared
     // continuation checks cancellation before the commit boundary.

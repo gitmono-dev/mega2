@@ -248,11 +248,7 @@ where
                  WHERE stream_id COLLATE \"C\" = $1 COLLATE \"C\" \
                    AND hash_kind COLLATE \"C\" = $2 COLLATE \"C\" \
                    AND oid COLLATE \"C\" = $3 COLLATE \"C\"",
-                [
-                    self.stream_id.into(),
-                    self.hash_kind.into(),
-                    oid.into(),
-                ],
+                [self.stream_id.into(), self.hash_kind.into(), oid.into()],
             ))
             .await
             .map_err(|_| MegaError::Traces(TracesError::QueryTimeout))?;

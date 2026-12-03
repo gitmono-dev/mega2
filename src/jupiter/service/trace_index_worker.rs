@@ -18,9 +18,7 @@ use crate::{
                 TraceIndexRebuildResult, TraceIndexRebuildSnapshot, TraceProjectionStore,
             },
             trace_storage_state_storage::TypedWriteMode,
-            trace_typed_storage::{
-                ReservationReconcile, reconcile_expired_reservations,
-            },
+            trace_typed_storage::{ReservationReconcile, reconcile_expired_reservations},
         },
     },
 };
@@ -123,9 +121,7 @@ impl TraceIndexWorker {
                 "SELECT state AS v FROM trace_storage_state".to_owned(),
             ))
             .await?
-            .ok_or_else(|| {
-                MegaError::Other("traces storage state row is missing".to_owned())
-            })?
+            .ok_or_else(|| MegaError::Other("traces storage state row is missing".to_owned()))?
             .try_get::<String>("", "v")?;
         match state.as_str() {
             "importing" | "ready" => return Ok(0),

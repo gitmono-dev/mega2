@@ -258,9 +258,7 @@ mod tests {
             Some("maint-19")
         );
         const {
-            assert!(
-                crate::jupiter::storage::trace_storage_state_storage::PRODUCTION_BEGIN_ENABLED
-            );
+            assert!(crate::jupiter::storage::trace_storage_state_storage::PRODUCTION_BEGIN_ENABLED);
         };
         traces::production_begin_gate().expect("production begin is open");
     }
@@ -538,11 +536,26 @@ mod tests {
                 .expect("volume row")
             }
         };
-        let data_margin: i64 = read("data_free_bytes").await.try_get("", "v").expect("data margin");
-        let wal_margin: i64 = read("wal_free_bytes").await.try_get("", "v").expect("wal margin");
-        let data_probe: String = read("data_probe_id").await.try_get("", "v").expect("data probe");
-        let wal_probe: String = read("wal_probe_id").await.try_get("", "v").expect("wal probe");
-        let fresh: i32 = read("probe_fresh_seconds").await.try_get("", "v").expect("freshness");
+        let data_margin: i64 = read("data_free_bytes")
+            .await
+            .try_get("", "v")
+            .expect("data margin");
+        let wal_margin: i64 = read("wal_free_bytes")
+            .await
+            .try_get("", "v")
+            .expect("wal margin");
+        let data_probe: String = read("data_probe_id")
+            .await
+            .try_get("", "v")
+            .expect("data probe");
+        let wal_probe: String = read("wal_probe_id")
+            .await
+            .try_get("", "v")
+            .expect("wal probe");
+        let fresh: i32 = read("probe_fresh_seconds")
+            .await
+            .try_get("", "v")
+            .expect("freshness");
         assert_eq!(data_margin, 7);
         assert_eq!(wal_margin, 0);
         assert_eq!(data_probe, "probe-data");
@@ -550,21 +563,30 @@ mod tests {
         assert_eq!(fresh, 45);
 
         // Both margins reject a negative value and freshness rejects zero.
-        assert!(traces::admission_set_volume(&db, -1, 0, "p", "q", 45)
-            .await
-            .is_err());
-        assert!(traces::admission_set_volume(&db, 0, -1, "p", "q", 45)
-            .await
-            .is_err());
-        assert!(traces::admission_set_volume(&db, 0, 0, "p", "q", 0)
-            .await
-            .is_err());
+        assert!(
+            traces::admission_set_volume(&db, -1, 0, "p", "q", 45)
+                .await
+                .is_err()
+        );
+        assert!(
+            traces::admission_set_volume(&db, 0, -1, "p", "q", 45)
+                .await
+                .is_err()
+        );
+        assert!(
+            traces::admission_set_volume(&db, 0, 0, "p", "q", 0)
+                .await
+                .is_err()
+        );
 
         let wrote = traces::admission_set_volume(&db, 9, 1, "new-data", "new-wal", 30)
             .await
             .expect("volume update");
         assert!(wrote);
-        let data_margin: i64 = read("data_free_bytes").await.try_get("", "v").expect("data margin");
+        let data_margin: i64 = read("data_free_bytes")
+            .await
+            .try_get("", "v")
+            .expect("data margin");
         assert_eq!(data_margin, 9);
     }
 
@@ -620,9 +642,11 @@ mod tests {
         assert_eq!(set.data_per_object_bytes, 14);
         assert_eq!(set.wal_fixed_bytes, 15);
         assert_eq!(set.wal_per_object_bytes, 16);
-        assert!(traces::storage_cli()
-            .try_get_matches_from(["storage", "admission", "reconcile"])
-            .is_ok());
+        assert!(
+            traces::storage_cli()
+                .try_get_matches_from(["storage", "admission", "reconcile"])
+                .is_ok()
+        );
         let main = include_str!("../main.rs");
         assert!(!main.contains("admission set"));
         assert!(!main.contains("admission_reconcile"));
@@ -785,9 +809,7 @@ mod tests {
         )
         .await
         .expect("expired reservation");
-        let report = traces::admission_reconcile(&db)
-            .await
-            .expect("reconcile");
+        let report = traces::admission_reconcile(&db).await.expect("reconcile");
         assert_eq!(report.deleted_rows, 1);
         assert_eq!(report.released_bytes, 10);
         assert_eq!(report.reserved_total, 0);
@@ -810,12 +832,17 @@ mod tests {
             load_mode("traces", &args),
             Some(LoadMode::ParsedExistingConfig)
         );
-        assert!(args
-            .subcommand_matches("storage")
-            .expect("storage")
-            .subcommand_matches("activate")
-            .is_some());
-        assert!(builtin().iter().any(|command| command.get_name() == "traces"));
+        assert!(
+            args.subcommand_matches("storage")
+                .expect("storage")
+                .subcommand_matches("activate")
+                .is_some()
+        );
+        assert!(
+            builtin()
+                .iter()
+                .any(|command| command.get_name() == "traces")
+        );
 
         // The production constant keeps activation closed.
         let temp = tempfile::TempDir::new().expect("temp dir");
@@ -846,11 +873,13 @@ mod tests {
         )
         .await
         .expect("ready");
-        let error =
-            crate::jupiter::service::trace_typed_migration_service::commit_activation(&db)
-                .await
-                .expect_err("missing admission row");
-        assert!(error.to_string().contains("admission row is missing"), "{error}");
+        let error = crate::jupiter::service::trace_typed_migration_service::commit_activation(&db)
+            .await
+            .expect_err("missing admission row");
+        assert!(
+            error.to_string().contains("admission row is missing"),
+            "{error}"
+        );
         let state: String = db
             .query_one_raw(Statement::from_string(
                 DatabaseBackend::Postgres,
@@ -880,9 +909,11 @@ mod tests {
             .subcommand_matches("verify")
             .expect("verify");
         assert!(verify.get_flag("read-only"));
-        assert!(traces::cli()
-            .get_subcommands()
-            .any(|command| command.get_name() == "storage"));
+        assert!(
+            traces::cli()
+                .get_subcommands()
+                .any(|command| command.get_name() == "storage")
+        );
     }
 
     /// TRB-21: verify is registered, and a real compare does not change storage state.

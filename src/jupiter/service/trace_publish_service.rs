@@ -14,9 +14,9 @@ use crate::{
             object_storage::MegaObjectStorageWrapper,
             trace_object_storage,
             trace_storage_state_storage::{PRODUCTION_TYPED_WRITE_MODE, TypedWriteMode},
-            trace_typed_storage::{AdmissionObject, admit_publication},
             trace_stream_storage::{self, PublishedRef, ScopeFacts},
             trace_target_storage::{self, TARGET_KIND_NATIVE},
+            trace_typed_storage::{AdmissionObject, admit_publication},
         },
     },
 };
@@ -235,12 +235,7 @@ impl TracePublishService {
                     ));
                 }
             } else {
-                typed.push((
-                    oid.clone(),
-                    update.hash_kind.clone(),
-                    object_type,
-                    bytes,
-                ));
+                typed.push((oid.clone(), update.hash_kind.clone(), object_type, bytes));
             }
         }
         Ok(typed)
@@ -279,13 +274,8 @@ impl TracePublishService {
                 typed_bytes: i64::try_from(bytes.len()).unwrap_or(i64::MAX),
             });
         }
-        let admission = admit_publication(
-            db,
-            &update.stream_id,
-            &update.idempotency_key,
-            &objects,
-        )
-        .await?;
+        let admission =
+            admit_publication(db, &update.stream_id, &update.idempotency_key, &objects).await?;
         let mut typed = Vec::new();
         for oid in &update.object_oids {
             let Some(bytes) = prepared.incoming_bytes(oid).await? else {
@@ -299,12 +289,7 @@ impl TracePublishService {
             )
             .await?;
             let object_type = verified.object_type().as_str().to_owned();
-            typed.push((
-                oid.clone(),
-                update.hash_kind.clone(),
-                object_type,
-                bytes,
-            ));
+            typed.push((oid.clone(), update.hash_kind.clone(), object_type, bytes));
         }
         Ok(Some((admission.publish_id, typed)))
     }
@@ -351,29 +336,24 @@ impl TracePublishService {
             tracing::error!(error = ?error, "typed publish admission failed");
             error
         })?;
-        let skip: Option<std::collections::HashSet<String>> = typed
-            .as_ref()
-            .map(|(_, objects)| {
-                objects
-                    .iter()
-                    .filter(|object| object.2 != "blob")
-                    .map(|object| object.0.clone())
-                    .collect()
-            });
-        self.store_prepared(prepared, skip.as_ref()).await?;
-        let typed_ref = typed.as_ref().map(|(publish_id, objects)| {
-            trace_stream_storage::TypedTxnObjects {
-                publish_id,
-                objects,
-            }
+        let skip: Option<std::collections::HashSet<String>> = typed.as_ref().map(|(_, objects)| {
+            objects
+                .iter()
+                .filter(|object| object.2 != "blob")
+                .map(|object| object.0.clone())
+                .collect()
         });
-        let result = trace_stream_storage::publish_prepared_ref(
-            db,
-            prepared,
-            authority,
-            typed_ref.as_ref(),
-        )
-        .await;
+        self.store_prepared(prepared, skip.as_ref()).await?;
+        let typed_ref =
+            typed.as_ref().map(
+                |(publish_id, objects)| trace_stream_storage::TypedTxnObjects {
+                    publish_id,
+                    objects,
+                },
+            );
+        let result =
+            trace_stream_storage::publish_prepared_ref(db, prepared, authority, typed_ref.as_ref())
+                .await;
         match result {
             Ok(published) => Ok(published),
             Err(_error)
@@ -429,26 +409,25 @@ impl TracePublishService {
             return Err(crate::ceres::traces::auth::publish_rejection());
         }
         let typed = self.admit_prepared(db, prepared).await?;
-        let skip: Option<std::collections::HashSet<String>> = typed
-            .as_ref()
-            .map(|(_, objects)| {
-                objects
-                    .iter()
-                    .filter(|object| object.2 != "blob")
-                    .map(|object| object.0.clone())
-                    .collect()
-            });
+        let skip: Option<std::collections::HashSet<String>> = typed.as_ref().map(|(_, objects)| {
+            objects
+                .iter()
+                .filter(|object| object.2 != "blob")
+                .map(|object| object.0.clone())
+                .collect()
+        });
         self.store_prepared(prepared, skip.as_ref()).await?;
         let path = trace_target_storage::strict_canonical_project_path(scope.path)
             .map_err(|_| crate::ceres::traces::auth::publish_rejection())?;
         let control = prepared.control();
         let txn = control.run(async { Ok(db.begin().await?) }).await?;
-        let typed_ref = typed.as_ref().map(|(publish_id, objects)| {
-            trace_stream_storage::TypedTxnObjects {
-                publish_id,
-                objects,
-            }
-        });
+        let typed_ref =
+            typed.as_ref().map(
+                |(publish_id, objects)| trace_stream_storage::TypedTxnObjects {
+                    publish_id,
+                    objects,
+                },
+            );
         let result = control
             .run(Self::publish_first_scope_in_txn(
                 &txn,
@@ -726,8 +705,8 @@ mod tests {
     #[tokio::test]
     async fn trace_typed_unconfirmed_bytes() {
         use crate::jupiter::storage::trace_typed_storage::{
-            AdmissionObject, PublishOutcome, VolumeSample, acknowledge_wal_reflected,
-            admit_publication, evaluate_volume_budget, finish_publish, SAMPLE_BUDGET_UNIT_BYTES,
+            AdmissionObject, PublishOutcome, SAMPLE_BUDGET_UNIT_BYTES, VolumeSample,
+            acknowledge_wal_reflected, admit_publication, evaluate_volume_budget, finish_publish,
         };
 
         // The budget comparison adds the unconfirmed bytes to the base budget.
@@ -738,34 +717,38 @@ mod tests {
             volume_id: "same".to_owned(),
             sampled_at: chrono::Utc::now().fixed_offset(),
         };
-        assert!(evaluate_volume_budget(
-            &sample(base * 2 + 10),
-            &sample(base * 2 + 10),
-            Some(1),
-            Some(1),
-            Some(0),
-            Some(0),
-            Some(1),
-            Some(0),
-            Some(0),
-            11,
-            0,
-        )
-        .is_err());
-        assert!(evaluate_volume_budget(
-            &sample(base * 2 + 10),
-            &sample(base * 2 + 10),
-            Some(1),
-            Some(1),
-            Some(0),
-            Some(0),
-            Some(1),
-            Some(0),
-            Some(0),
-            10,
-            0,
-        )
-        .is_ok());
+        assert!(
+            evaluate_volume_budget(
+                &sample(base * 2 + 10),
+                &sample(base * 2 + 10),
+                Some(1),
+                Some(1),
+                Some(0),
+                Some(0),
+                Some(1),
+                Some(0),
+                Some(0),
+                11,
+                0,
+            )
+            .is_err()
+        );
+        assert!(
+            evaluate_volume_budget(
+                &sample(base * 2 + 10),
+                &sample(base * 2 + 10),
+                Some(1),
+                Some(1),
+                Some(0),
+                Some(0),
+                Some(1),
+                Some(0),
+                Some(0),
+                10,
+                0,
+            )
+            .is_ok()
+        );
 
         let temp = tempfile::TempDir::new().expect("temp dir");
         let db = test_db_connection(temp.path()).await;
@@ -810,10 +793,16 @@ mod tests {
                     .expect("unconfirmed")
                     .expect("unconfirmed row");
                 (
-                    row.try_get::<Option<i64>>("", "data_unconfirmed_bytes").unwrap().unwrap_or(0),
-                    row.try_get::<Option<i64>>("", "wal_unconfirmed_bytes").unwrap().unwrap_or(0),
-                    row.try_get::<Option<i64>>("", "data_seen_relation_bytes").unwrap(),
-                    row.try_get::<Option<i64>>("", "wal_seen_directory_bytes").unwrap(),
+                    row.try_get::<Option<i64>>("", "data_unconfirmed_bytes")
+                        .unwrap()
+                        .unwrap_or(0),
+                    row.try_get::<Option<i64>>("", "wal_unconfirmed_bytes")
+                        .unwrap()
+                        .unwrap_or(0),
+                    row.try_get::<Option<i64>>("", "data_seen_relation_bytes")
+                        .unwrap(),
+                    row.try_get::<Option<i64>>("", "wal_seen_directory_bytes")
+                        .unwrap(),
                 )
             }
         };
@@ -935,7 +924,10 @@ mod tests {
         )
         .await
         .expect("admission row");
-        let set_sample = |offset_seconds: i64, free: i64, data_id: &'static str, _wal_id: &'static str| {
+        let set_sample = |offset_seconds: i64,
+                          free: i64,
+                          data_id: &'static str,
+                          _wal_id: &'static str| {
             let db = db.clone();
             async move {
                 db.execute_unprepared(&format!(
@@ -964,17 +956,27 @@ mod tests {
         }
         // The fifth publish on the same sampled_at is refused even though four
         // earlier publishes ended.
-        assert!(admit_publication(&db, "stream-70", "idem-70-4", &objects)
-            .await
-            .is_err());
-        for admission in &admitted {
-            finish_publish(&db, &admission.publish_id, None, crate::jupiter::storage::trace_typed_storage::PublishOutcome::Commit)
+        assert!(
+            admit_publication(&db, "stream-70", "idem-70-4", &objects)
                 .await
-                .expect("finish");
-        }
-        assert!(admit_publication(&db, "stream-70", "idem-70-5", &objects)
+                .is_err()
+        );
+        for admission in &admitted {
+            finish_publish(
+                &db,
+                &admission.publish_id,
+                None,
+                crate::jupiter::storage::trace_typed_storage::PublishOutcome::Commit,
+            )
             .await
-            .is_err(), "ended publishes still count on the same sample");
+            .expect("finish");
+        }
+        assert!(
+            admit_publication(&db, "stream-70", "idem-70-5", &objects)
+                .await
+                .is_err(),
+            "ended publishes still count on the same sample"
+        );
 
         // A later sample after every counted publish ended resets the count
         // even when free space did not fall.
@@ -993,9 +995,14 @@ mod tests {
             .try_get("", "v")
             .expect("count");
         assert_eq!(count, 1);
-        finish_publish(&db, &after_reset.publish_id, None, crate::jupiter::storage::trace_typed_storage::PublishOutcome::Commit)
-            .await
-            .expect("finish reset wave");
+        finish_publish(
+            &db,
+            &after_reset.publish_id,
+            None,
+            crate::jupiter::storage::trace_typed_storage::PublishOutcome::Commit,
+        )
+        .await
+        .expect("finish reset wave");
 
         // A later sample does not clear the count while a counted publish is
         // unfinished, and a missing completion row does not clear it either.
@@ -1009,23 +1016,29 @@ mod tests {
             );
         }
         set_sample(4, 12_000_000_000, "same", "same").await;
-        assert!(admit_publication(&db, "stream-70", "idem-70-blocked", &objects)
-            .await
-            .is_err());
+        assert!(
+            admit_publication(&db, "stream-70", "idem-70-blocked", &objects)
+                .await
+                .is_err()
+        );
         db.execute_unprepared("DELETE FROM mega2_admission_publish")
             .await
             .expect("delete completion rows");
         set_sample(5, 12_000_000_000, "same", "same").await;
-        assert!(admit_publication(&db, "stream-70", "idem-70-missing", &objects)
-            .await
-            .is_err(), "missing completion rows do not clear the count");
+        assert!(
+            admit_publication(&db, "stream-70", "idem-70-missing", &objects)
+                .await
+                .is_err(),
+            "missing completion rows do not clear the count"
+        );
         // The singleton carries no old free-byte column.
         let old_free: i64 = db
             .query_one_raw(Statement::from_string(
                 DatabaseBackend::Postgres,
                 "SELECT count(*)::bigint AS v FROM information_schema.columns
                  WHERE table_schema = current_schema() AND table_name = 'trace_typed_admission'
-                   AND column_name IN ('old_free_bytes', 'last_free_bytes')".to_owned(),
+                   AND column_name IN ('old_free_bytes', 'last_free_bytes')"
+                    .to_owned(),
             ))
             .await
             .expect("old free")
@@ -1066,17 +1079,21 @@ mod tests {
                 .await
                 .expect("different-volume admit");
         }
-        assert!(admit_publication(&db2, "stream-70b", "idem-70b-4", &objects)
-            .await
-            .is_err(), "different volume ids still count");
+        assert!(
+            admit_publication(&db2, "stream-70b", "idem-70b-4", &objects)
+                .await
+                .is_err(),
+            "different volume ids still count"
+        );
     }
 
     #[tokio::test]
     async fn trace_typed_publish_done() {
         use sea_orm::sqlx;
+
         use crate::jupiter::storage::trace_typed_storage::{
             AdmissionObject, admit_publication, finish_publish, mark_publish_started,
-            publish_lock_held, recover_finished_publishes, reconcile_expired_reservations,
+            publish_lock_held, reconcile_expired_reservations, recover_finished_publishes,
             set_publish_journal_id,
         };
 
@@ -1144,8 +1161,16 @@ mod tests {
         );
         assert_eq!(row.try_get::<i64>("", "commit_tree_raw_bytes").unwrap(), 11);
         assert_eq!(row.try_get::<i64>("", "object_count").unwrap(), 2);
-        assert!(row.try_get::<Option<String>>("", "journal_id").unwrap().is_none());
-        assert!(row.try_get::<Option<chrono::DateTime<chrono::FixedOffset>>>("", "finished_at").unwrap().is_none());
+        assert!(
+            row.try_get::<Option<String>>("", "journal_id")
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            row.try_get::<Option<chrono::DateTime<chrono::FixedOffset>>>("", "finished_at")
+                .unwrap()
+                .is_none()
+        );
         let reservations: i64 = db
             .query_one_raw(Statement::from_string(
                 DatabaseBackend::Postgres,
@@ -1166,7 +1191,9 @@ mod tests {
         )
         .await
         .expect("expire reservations");
-        reconcile_expired_reservations(&db).await.expect("reconcile");
+        reconcile_expired_reservations(&db)
+            .await
+            .expect("reconcile");
         let status: String = db
             .query_one_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
@@ -1190,9 +1217,11 @@ mod tests {
         .execute(&mut *guard)
         .await
         .expect("advisory lock");
-        assert!(publish_lock_held(&db, &admitted.publish_id)
-            .await
-            .expect("lock held"));
+        assert!(
+            publish_lock_held(&db, &admitted.publish_id)
+                .await
+                .expect("lock held")
+        );
         assert_eq!(recover_finished_publishes(&db).await.expect("recover"), 0);
         let backend_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
             .fetch_one(&mut *guard)
@@ -1243,7 +1272,9 @@ mod tests {
         assert!(journal.is_none(), "journal id rolled back");
 
         // Vanished lock, no journal, started true: recovery records a rollback.
-        let finished = recover_finished_publishes(&db).await.expect("recover rollback");
+        let finished = recover_finished_publishes(&db)
+            .await
+            .expect("recover rollback");
         assert_eq!(finished, 1);
         let first_finished: chrono::DateTime<chrono::FixedOffset> = db
             .query_one_raw(Statement::from_sql_and_values(
@@ -1300,7 +1331,9 @@ mod tests {
         .expect("target");
         let fence_txn = db.begin().await.expect("fence txn");
         fence_txn
-            .execute_unprepared("SELECT pg_catalog.set_config('mega2.typed_write', 'typed-v2', true)")
+            .execute_unprepared(
+                "SELECT pg_catalog.set_config('mega2.typed_write', 'typed-v2', true)",
+            )
             .await
             .expect("typed mark");
         fence_txn
@@ -1326,7 +1359,12 @@ mod tests {
             .await
             .expect("journal id commit");
         txn.commit().await.expect("commit");
-        assert_eq!(recover_finished_publishes(&db).await.expect("commit recover"), 1);
+        assert_eq!(
+            recover_finished_publishes(&db)
+                .await
+                .expect("commit recover"),
+            1
+        );
         let status: String = db
             .query_one_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
@@ -1349,12 +1387,22 @@ mod tests {
             .await
             .expect("missing journal id");
         txn.commit().await.expect("commit missing journal");
-        assert_eq!(recover_finished_publishes(&db).await.expect("missing recover"), 0);
+        assert_eq!(
+            recover_finished_publishes(&db)
+                .await
+                .expect("missing recover"),
+            0
+        );
 
         // Known commit, known rollback, and cancel each finish the row at once.
-        finish_publish(&db, &third.publish_id, None, crate::jupiter::storage::trace_typed_storage::PublishOutcome::Cancel)
-            .await
-            .expect("cancel finish");
+        finish_publish(
+            &db,
+            &third.publish_id,
+            None,
+            crate::jupiter::storage::trace_typed_storage::PublishOutcome::Cancel,
+        )
+        .await
+        .expect("cancel finish");
         let status: String = db
             .query_one_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
@@ -1372,7 +1420,12 @@ mod tests {
         let fourth = admit_publication(&db, "stream-71d", "idem-71d", &objects)
             .await
             .expect("fourth admit");
-        assert_eq!(recover_finished_publishes(&db).await.expect("cancel recover"), 1);
+        assert_eq!(
+            recover_finished_publishes(&db)
+                .await
+                .expect("cancel recover"),
+            1
+        );
         let status: String = db
             .query_one_raw(Statement::from_sql_and_values(
                 DatabaseBackend::Postgres,
@@ -1404,7 +1457,17 @@ mod tests {
         // One instance, coefficient 1, no external bytes or margin.
         let check = |d: &VolumeSample, w: &VolumeSample| {
             evaluate_volume_budget(
-                d, w, Some(1), Some(1), Some(0), Some(0), Some(1), Some(0), Some(0), 0, 0,
+                d,
+                w,
+                Some(1),
+                Some(1),
+                Some(0),
+                Some(0),
+                Some(1),
+                Some(0),
+                Some(0),
+                0,
+                0,
             )
         };
 
@@ -1533,9 +1596,11 @@ mod tests {
             object_type: "commit".to_owned(),
             typed_bytes: 10,
         }];
-        assert!(admit_publication(&db, "stream", "idem-disk-1", &objects)
-            .await
-            .is_err());
+        assert!(
+            admit_publication(&db, "stream", "idem-disk-1", &objects)
+                .await
+                .is_err()
+        );
         let rows: i64 = db
             .query_one_raw(Statement::from_string(
                 DatabaseBackend::Postgres,
@@ -1552,17 +1617,18 @@ mod tests {
         )
         .await
         .expect("healthy reading");
-        assert!(admit_publication(&db, "stream", "idem-disk-2", &objects)
-            .await
-            .is_ok());
+        assert!(
+            admit_publication(&db, "stream", "idem-disk-2", &objects)
+                .await
+                .is_ok()
+        );
     }
 
     #[tokio::test]
     async fn trace_typed_volume_sample() {
         use sea_orm::sqlx;
-        use crate::jupiter::storage::trace_typed_storage::{
-            AdmissionObject, admit_publication,
-        };
+
+        use crate::jupiter::storage::trace_typed_storage::{AdmissionObject, admit_publication};
 
         let temp = tempfile::TempDir::new().expect("temp dir");
         let db = test_db_connection(temp.path()).await;
@@ -1615,9 +1681,11 @@ mod tests {
             .expect("reserved row")
             .try_get("", "v")
             .expect("reserved");
-        assert!(admit_publication(&db, "stream", "idem-sample-2", &objects)
-            .await
-            .is_err());
+        assert!(
+            admit_publication(&db, "stream", "idem-sample-2", &objects)
+                .await
+                .is_err()
+        );
         let after: i64 = db
             .query_one_raw(Statement::from_string(
                 DatabaseBackend::Postgres,
@@ -1643,9 +1711,11 @@ mod tests {
         )
         .await
         .expect("fresh wal");
-        assert!(admit_publication(&db, "stream", "idem-sample-3", &objects)
-            .await
-            .is_err());
+        assert!(
+            admit_publication(&db, "stream", "idem-sample-3", &objects)
+                .await
+                .is_err()
+        );
 
         // The fixture and the migration share the same function body.
         let migration = std::fs::read_to_string(
@@ -1655,8 +1725,10 @@ mod tests {
         .expect("admission migration source");
         assert!(migration.contains("mega2_volume_reading"));
         assert!(migration.contains("mega2_volume_sample"));
-        assert!(crate::jupiter::storage::trace_typed_storage::VOLUME_SAMPLE_SQL
-            .contains("mega2_volume_sample"));
+        assert!(
+            crate::jupiter::storage::trace_typed_storage::VOLUME_SAMPLE_SQL
+                .contains("mega2_volume_sample")
+        );
 
         // A non-owner, non-superuser role succeeds with EXECUTE and SELECT,
         // then fails when either privilege is missing.
@@ -1747,7 +1819,9 @@ mod tests {
         let missing = admit_publication(&db, "stream", "idem-sample-4", &objects).await;
         assert!(matches!(
             missing,
-            Err(MegaError::Traces(crate::common::errors::TracesError::AdmissionRejected))
+            Err(MegaError::Traces(
+                crate::common::errors::TracesError::AdmissionRejected
+            ))
         ));
     }
 
@@ -1890,9 +1964,11 @@ mod tests {
 
         // A held singleton makes the short admission transaction time out and
         // rolls back only that transaction.
-        db.execute_unprepared("UPDATE trace_typed_admission SET reserved_bytes = 0 WHERE singleton")
-            .await
-            .expect("reset reserved");
+        db.execute_unprepared(
+            "UPDATE trace_typed_admission SET reserved_bytes = 0 WHERE singleton",
+        )
+        .await
+        .expect("reset reserved");
         db.execute_unprepared("DELETE FROM trace_typed_reservation")
             .await
             .expect("reset reservations");
@@ -2032,7 +2108,10 @@ mod tests {
             "legacy"
         ));
         assert!(route_matches_transaction(TypedWriteRoute::Legacy, "legacy"));
-        assert!(!route_matches_transaction(TypedWriteRoute::Legacy, "active"));
+        assert!(!route_matches_transaction(
+            TypedWriteRoute::Legacy,
+            "active"
+        ));
 
         // LegacyOnly never sets the typed-v2 mark in any storage state.
         for state in ["legacy", "importing", "ready", "active"] {
@@ -2143,10 +2222,8 @@ mod tests {
 
         let (_database, db) = open_db().await;
         let (_backend, store) = local_store().await;
-        let service = TracePublishService::with_typed_write_mode(
-            store.clone(),
-            TypedWriteMode::TypedV2,
-        );
+        let service =
+            TracePublishService::with_typed_write_mode(store.clone(), TypedWriteMode::TypedV2);
         let mut fixture = Fixture::new(HashKind::Sha1);
         let scope = stream_with_hash(&db, fixture.hash_kind()).await;
         let token = token(&scope);
@@ -2239,10 +2316,7 @@ mod tests {
             .expect("membership row")
             .try_get("", "v")
             .expect("membership");
-        assert_eq!(
-            membership,
-            prepared.update().object_oids.len() as i64
-        );
+        assert_eq!(membership, prepared.update().object_oids.len() as i64);
 
         // Without the admission row the retry is refused before membership.
         db.execute_unprepared("DELETE FROM trace_typed_admission")
@@ -2254,13 +2328,12 @@ mod tests {
                 .await
                 .is_err()
         );
-        let tip_row =
-            crate::callisto::trace_stream::Entity::find_by_id(scope.stream_id.clone())
-                .one(&db)
-                .await
-                .expect("stream")
-                .expect("stream row")
-                .tip_oid;
+        let tip_row = crate::callisto::trace_stream::Entity::find_by_id(scope.stream_id.clone())
+            .one(&db)
+            .await
+            .expect("stream")
+            .expect("stream row")
+            .tip_oid;
         assert_eq!(tip_row.as_deref(), Some(tip.as_str()));
     }
 
@@ -2291,15 +2364,14 @@ mod tests {
         let mut blobs = 0;
         for (oid, object_type, raw) in &fixture.objects {
             let kind = fixture.hash_kind();
-            let stored =
-                crate::jupiter::storage::trace_object_storage::get_raw(
-                    &store,
-                    &scope.stream_id,
-                    kind,
-                    oid,
-                )
-                .await
-                .expect("read back");
+            let stored = crate::jupiter::storage::trace_object_storage::get_raw(
+                &store,
+                &scope.stream_id,
+                kind,
+                oid,
+            )
+            .await
+            .expect("read back");
             if object_type == "blob" {
                 assert_eq!(
                     stored.as_deref(),
@@ -2310,9 +2382,7 @@ mod tests {
             } else {
                 assert!(stored.is_none(), "commit and tree do not get a key");
                 assert!(typed.iter().any(|(typed_oid, _, typed_type, typed_raw)| {
-                    typed_oid == oid
-                        && typed_type == object_type
-                        && typed_raw == raw
+                    typed_oid == oid && typed_type == object_type && typed_raw == raw
                 }));
             }
         }

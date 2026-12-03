@@ -20,11 +20,15 @@ use crate::{
     },
     ceres::traces::parser::{CaptureSchema, CheckpointParse},
     common::errors::{MegaError, TracesError},
-    jupiter::service::{
-        trace_object_service::TraceObjectService,
-        trace_projection_service::{CommitCheckpoints, ProjectionControl, TraceProjectionService},
+    jupiter::{
+        service::{
+            trace_object_service::TraceObjectService,
+            trace_projection_service::{
+                CommitCheckpoints, ProjectionControl, TraceProjectionService,
+            },
+        },
+        storage::trace_storage_state_storage::STORAGE_STATE_ACTIVE,
     },
-    jupiter::storage::trace_storage_state_storage::STORAGE_STATE_ACTIVE,
 };
 
 struct CheckpointWrite<'a> {
@@ -149,8 +153,7 @@ impl<'a> TraceProjectionStore<'a> {
             == crate::jupiter::storage::trace_storage_state_storage::TypedWriteMode::TypedV2
         {
             let txn = self.db.begin().await?;
-            crate::jupiter::storage::trace_typed_storage::mark_typed_v2_transaction(&txn)
-                .await?;
+            crate::jupiter::storage::trace_typed_storage::mark_typed_v2_transaction(&txn).await?;
             let result = txn.execute_raw(statement).await?;
             txn.commit().await?;
             result
@@ -889,7 +892,11 @@ mod tests {
         TraceProjectionStore::new(db, objects)
     }
 
-    async fn bodies(db: &sea_orm::DatabaseConnection, stream_id: &str, version: i64) -> Vec<String> {
+    async fn bodies(
+        db: &sea_orm::DatabaseConnection,
+        stream_id: &str,
+        version: i64,
+    ) -> Vec<String> {
         trace_fragment::Entity::find()
             .filter(trace_fragment::Column::StreamId.eq(stream_id))
             .filter(trace_fragment::Column::IndexVersion.eq(version))
@@ -901,7 +908,11 @@ mod tests {
             .collect()
     }
 
-    async fn journal_state(db: &sea_orm::DatabaseConnection, stream_id: &str, sequence: i64) -> String {
+    async fn journal_state(
+        db: &sea_orm::DatabaseConnection,
+        stream_id: &str,
+        sequence: i64,
+    ) -> String {
         trace_ref_update::Entity::find()
             .filter(trace_ref_update::Column::StreamId.eq(stream_id))
             .filter(trace_ref_update::Column::RefSequence.eq(sequence))
@@ -926,11 +937,17 @@ mod tests {
         let published = publish(transcript, None).await;
         let projection = store(&published.db, &published.objects);
         assert_eq!(projection.index_available().await.unwrap(), 1);
-        assert_eq!(journal_state(&published.db, &published.stream_id, 1).await, "indexed");
+        assert_eq!(
+            journal_state(&published.db, &published.stream_id, 1).await,
+            "indexed"
+        );
         let live = bodies(&published.db, &published.stream_id, 1).await;
         assert!(live.iter().any(|body| body.contains("hello-transcript")));
 
-        let snapshot = projection.rebuild_snapshot(&published.stream_id).await.unwrap();
+        let snapshot = projection
+            .rebuild_snapshot(&published.stream_id)
+            .await
+            .unwrap();
         projection
             .rebuild_indexed(snapshot, 2, |_| {})
             .await
@@ -970,7 +987,10 @@ mod tests {
         )
         .await;
         assert_eq!(projection.index_available().await.unwrap(), 1);
-        assert_eq!(journal_state(&published.db, &published.stream_id, 1).await, "indexed");
+        assert_eq!(
+            journal_state(&published.db, &published.stream_id, 1).await,
+            "indexed"
+        );
         assert!(
             bodies(&published.db, &published.stream_id, 1)
                 .await
@@ -990,7 +1010,10 @@ mod tests {
         let planted = publish(b"TRB12-PLANTED-SECRET", Some("not-an-oid")).await;
         let planted_store = store(&planted.db, &planted.objects);
         assert_eq!(planted_store.index_available().await.unwrap(), 1);
-        assert_eq!(journal_state(&planted.db, &planted.stream_id, 1).await, "indexed");
+        assert_eq!(
+            journal_state(&planted.db, &planted.stream_id, 1).await,
+            "indexed"
+        );
         assert!(
             bodies(&planted.db, &planted.stream_id, 1)
                 .await
@@ -1006,7 +1029,11 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(direct.iter().all(|fragment| !fragment.body.contains("TRB12-PLANTED-SECRET")));
+        assert!(
+            direct
+                .iter()
+                .all(|fragment| !fragment.body.contains("TRB12-PLANTED-SECRET"))
+        );
 
         let missing = "abababababababababababababababababababab";
         insert_visible(&published.db, &published.stream_id, missing).await;
@@ -1016,7 +1043,10 @@ mod tests {
         let failed_state = journal_state(&published.db, &published.stream_id, 2).await;
         assert_ne!(failed_state, "indexed");
         assert_ne!(failed_state, "failed");
-        assert_eq!(journal_state(&published.db, &published.stream_id, 1).await, "indexed");
+        assert_eq!(
+            journal_state(&published.db, &published.stream_id, 1).await,
+            "indexed"
+        );
 
         let txn = published.db.begin().await.unwrap();
         let txn_stream = insert_stream(&published.db, &published.commit).await;
@@ -1072,12 +1102,19 @@ mod tests {
             .transcript_fragments(&txn, &txn_stream, "sha1", &published.manifest_oid)
             .await
             .unwrap();
-        assert!(seen.iter().any(|fragment| fragment.body.contains("hello-transcript")));
+        assert!(
+            seen.iter()
+                .any(|fragment| fragment.body.contains("hello-transcript"))
+        );
         let outside = projection
             .transcript_fragments(&published.db, &txn_stream, "sha1", &published.manifest_oid)
             .await
             .unwrap();
-        assert!(outside.iter().all(|fragment| !fragment.body.contains("hello-transcript")));
+        assert!(
+            outside
+                .iter()
+                .all(|fragment| !fragment.body.contains("hello-transcript"))
+        );
         txn.rollback().await.unwrap();
 
         // Reset the first journal row and add one visible member with no
@@ -1098,7 +1135,11 @@ mod tests {
             ),
         )
         .await;
-        sql(&published.db, "UPDATE trace_storage_state SET state = 'active' WHERE singleton").await;
+        sql(
+            &published.db,
+            "UPDATE trace_storage_state SET state = 'active' WHERE singleton",
+        )
+        .await;
 
         // Active read is fail-closed for a visible member whose typed row or
         // bytes are missing. The journal row is not marked indexed.
@@ -1115,11 +1156,13 @@ mod tests {
             "indexed"
         );
 
-        let storage = std::fs::read_to_string("src/jupiter/storage/trace_projection_storage.rs").unwrap();
+        let storage =
+            std::fs::read_to_string("src/jupiter/storage/trace_projection_storage.rs").unwrap();
         let storage_prod = storage.split("#[cfg(test)]").next().unwrap();
         assert!(!storage_prod.contains(".get_raw("));
         assert!(storage_prod.contains("read_fetch_member"));
-        let service = std::fs::read_to_string("src/jupiter/service/trace_projection_service.rs").unwrap();
+        let service =
+            std::fs::read_to_string("src/jupiter/service/trace_projection_service.rs").unwrap();
         let service_prod = service.split("#[cfg(test)]").next().unwrap();
         assert!(!service_prod.contains("read_verified_raw("));
         assert!(service_prod.contains("read_fetch_member"));

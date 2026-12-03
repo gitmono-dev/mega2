@@ -917,7 +917,9 @@ where
     let Some(locked) = locked else {
         return Err(admission_rejected());
     };
-    let gate: Option<String> = locked.try_get("", "archive_gate").map_err(|_| admission_rejected())?;
+    let gate: Option<String> = locked
+        .try_get("", "archive_gate")
+        .map_err(|_| admission_rejected())?;
     let delay_limit: Option<i32> = locked
         .try_get("", "archive_delay_seconds")
         .map_err(|_| admission_rejected())?;
@@ -972,12 +974,8 @@ where
         }
     }
     evaluate_admission(gate.as_deref(), delay_limit, current, limit, counted, delay)?;
-    let data_sample = sample_volume_locked(txn, data_probe.as_deref(), fresh)
-        .await
-        ?;
-    let wal_sample = sample_volume_locked(txn, wal_probe.as_deref(), fresh)
-        .await
-        ?;
+    let data_sample = sample_volume_locked(txn, data_probe.as_deref(), fresh).await?;
+    let wal_sample = sample_volume_locked(txn, wal_probe.as_deref(), fresh).await?;
     let instance_limit: Option<i32> = locked
         .try_get("", "instance_limit")
         .map_err(|_| admission_rejected())?;
@@ -1011,7 +1009,11 @@ where
     let wal_per_object: Option<i64> = locked
         .try_get("", "wal_per_object_bytes")
         .map_err(|_| admission_rejected())?;
-    if data_fixed.is_none() || data_per_object.is_none() || wal_fixed.is_none() || wal_per_object.is_none() {
+    if data_fixed.is_none()
+        || data_per_object.is_none()
+        || wal_fixed.is_none()
+        || wal_per_object.is_none()
+    {
         return Err(admission_rejected());
     }
     let mut data_unconfirmed: i64 = locked
@@ -1040,9 +1042,7 @@ where
     let last_finished: Option<chrono::DateTime<chrono::FixedOffset>> = locked
         .try_get("", "last_finished_at")
         .map_err(|_| admission_rejected())?;
-    let relation_size = relation_size_locked(txn)
-        .await
-        ?;
+    let relation_size = relation_size_locked(txn).await?;
     let later_than_end = last_finished.is_none_or(|end| data_sample.sampled_at > end);
     if later_than_end
         && let Some(seen) = seen
@@ -1081,8 +1081,7 @@ where
         wal_margin,
         data_unconfirmed,
         wal_unconfirmed,
-    )
-    ?;
+    )?;
     // Sample admission count. The same sampled_at admits at most
     // instances x 4 publishes, counting finished ones.
     let limit_count = permits_from_instance(&locked).await?;
@@ -1252,7 +1251,9 @@ where
         .ok_or_else(admission_rejected)?;
     Ok(PublishAdmission {
         reservation_ids,
-        reserved_total: updated.try_get("", "reserved_bytes").map_err(|_| admission_rejected())?,
+        reserved_total: updated
+            .try_get("", "reserved_bytes")
+            .map_err(|_| admission_rejected())?,
         publish_id,
     })
 }
@@ -1338,7 +1339,9 @@ pub fn evaluate_volume_budget(
     data_unconfirmed: i64,
     wal_unconfirmed: i64,
 ) -> Result<(), MegaError> {
-    let instance = instance_limit.filter(|value| *value >= 1).ok_or_else(admission_rejected)?;
+    let instance = instance_limit
+        .filter(|value| *value >= 1)
+        .ok_or_else(admission_rejected)?;
     let data_coefficient = data_coefficient
         .filter(|value| *value >= 1)
         .ok_or_else(admission_rejected)?;
@@ -1492,10 +1495,7 @@ pub async fn finish_publish(
     Ok(())
 }
 
-async fn release_publish_reservations_locked<C>(
-    txn: &C,
-    publish_id: &str,
-) -> Result<(), MegaError>
+async fn release_publish_reservations_locked<C>(txn: &C, publish_id: &str) -> Result<(), MegaError>
 where
     C: ConnectionTrait,
 {
@@ -1513,7 +1513,9 @@ where
     let Some(publish) = publish else {
         return Ok(());
     };
-    let stream_id: String = publish.try_get("", "stream_id").map_err(|_| admission_rejected())?;
+    let stream_id: String = publish
+        .try_get("", "stream_id")
+        .map_err(|_| admission_rejected())?;
     let idempotency_key: String = publish
         .try_get("", "idempotency_key")
         .map_err(|_| admission_rejected())?;
@@ -1594,14 +1596,39 @@ where
         .await
         .map_err(|_| admission_rejected())?
         .ok_or_else(admission_rejected)?;
-    let data_coefficient: Option<i32> = admission.try_get("", "data_coefficient").map_err(|_| admission_rejected())?;
-    let wal_coefficient: Option<i32> = admission.try_get("", "wal_coefficient").map_err(|_| admission_rejected())?;
-    let data_fixed: Option<i64> = admission.try_get("", "data_fixed_bytes").map_err(|_| admission_rejected())?;
-    let data_per_object: Option<i64> = admission.try_get("", "data_per_object_bytes").map_err(|_| admission_rejected())?;
-    let wal_fixed: Option<i64> = admission.try_get("", "wal_fixed_bytes").map_err(|_| admission_rejected())?;
-    let wal_per_object: Option<i64> = admission.try_get("", "wal_per_object_bytes").map_err(|_| admission_rejected())?;
-    let (Some(data_coefficient), Some(wal_coefficient), Some(data_fixed), Some(data_per_object), Some(wal_fixed), Some(wal_per_object)) =
-        (data_coefficient, wal_coefficient, data_fixed, data_per_object, wal_fixed, wal_per_object)
+    let data_coefficient: Option<i32> = admission
+        .try_get("", "data_coefficient")
+        .map_err(|_| admission_rejected())?;
+    let wal_coefficient: Option<i32> = admission
+        .try_get("", "wal_coefficient")
+        .map_err(|_| admission_rejected())?;
+    let data_fixed: Option<i64> = admission
+        .try_get("", "data_fixed_bytes")
+        .map_err(|_| admission_rejected())?;
+    let data_per_object: Option<i64> = admission
+        .try_get("", "data_per_object_bytes")
+        .map_err(|_| admission_rejected())?;
+    let wal_fixed: Option<i64> = admission
+        .try_get("", "wal_fixed_bytes")
+        .map_err(|_| admission_rejected())?;
+    let wal_per_object: Option<i64> = admission
+        .try_get("", "wal_per_object_bytes")
+        .map_err(|_| admission_rejected())?;
+    let (
+        Some(data_coefficient),
+        Some(wal_coefficient),
+        Some(data_fixed),
+        Some(data_per_object),
+        Some(wal_fixed),
+        Some(wal_per_object),
+    ) = (
+        data_coefficient,
+        wal_coefficient,
+        data_fixed,
+        data_per_object,
+        wal_fixed,
+        wal_per_object,
+    )
     else {
         return Err(admission_rejected());
     };
@@ -1710,9 +1737,15 @@ pub async fn recover_finished_publishes(db: &DatabaseConnection) -> Result<u64, 
         .map_err(|_| admission_rejected())?;
     let mut finished = 0_u64;
     for row in rows {
-        let publish_id: String = row.try_get("", "reservation_id").map_err(|_| admission_rejected())?;
-        let journal_id: Option<String> = row.try_get("", "journal_id").map_err(|_| admission_rejected())?;
-        let _started: bool = row.try_get("", "started").map_err(|_| admission_rejected())?;
+        let publish_id: String = row
+            .try_get("", "reservation_id")
+            .map_err(|_| admission_rejected())?;
+        let journal_id: Option<String> = row
+            .try_get("", "journal_id")
+            .map_err(|_| admission_rejected())?;
+        let _started: bool = row
+            .try_get("", "started")
+            .map_err(|_| admission_rejected())?;
         if publish_lock_held(&txn, &publish_id).await? {
             continue;
         }
@@ -2148,36 +2181,39 @@ mod tests {
         .await
         .expect("admission row");
         let oid = "a".repeat(40);
-        let commit = reserve_in_flight_typed_bytes(
-            &db, "stream", "idem", &oid, "sha1", "commit", 120,
-        )
-        .await
-        .expect("commit reservation");
+        let commit =
+            reserve_in_flight_typed_bytes(&db, "stream", "idem", &oid, "sha1", "commit", 120)
+                .await
+                .expect("commit reservation");
         assert!(commit.inserted);
         assert_eq!(commit.counted_bytes, 120);
         assert_eq!(commit.reserved_total, 120);
         let blob_oid = "b".repeat(40);
-        let blob = reserve_in_flight_typed_bytes(
-            &db, "stream", "idem", &blob_oid, "sha1", "blob", 999,
-        )
-        .await
-        .expect("blob reservation");
+        let blob =
+            reserve_in_flight_typed_bytes(&db, "stream", "idem", &blob_oid, "sha1", "blob", 999)
+                .await
+                .expect("blob reservation");
         assert!(blob.inserted);
         assert_eq!(blob.counted_bytes, 0);
         assert_eq!(blob.reserved_total, 120);
         // A repeat of the same identity does not add again.
-        let again = reserve_in_flight_typed_bytes(
-            &db, "stream", "idem", &oid, "sha1", "commit", 120,
-        )
-        .await
-        .expect("repeat reservation");
+        let again =
+            reserve_in_flight_typed_bytes(&db, "stream", "idem", &oid, "sha1", "commit", 120)
+                .await
+                .expect("repeat reservation");
         assert!(!again.inserted);
         assert_eq!(again.counted_bytes, 120);
 
         // A typed row inserted inside the publish transaction rolls back with it.
         let txn = db.begin().await.expect("txn");
         crate::jupiter::storage::trace_typed_storage::insert_git_object(
-            &txn, "stream", "sha1", &oid, "commit", 3, Some(b"raw".to_vec()),
+            &txn,
+            "stream",
+            "sha1",
+            &oid,
+            "commit",
+            3,
+            Some(b"raw".to_vec()),
         )
         .await
         .expect("typed insert");

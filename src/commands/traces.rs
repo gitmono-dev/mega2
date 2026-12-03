@@ -19,8 +19,8 @@ use sea_orm_migration::MigratorTrait;
 #[cfg(test)]
 pub(crate) use traces_typed_storage::{
     AdmissionSet, admission_reconcile, admission_set, admission_set_from_args,
-    admission_set_volume,
-    cli as storage_cli, import_limits, production_begin_gate, read_evidence_fd,
+    admission_set_volume, cli as storage_cli, import_limits, production_begin_gate,
+    read_evidence_fd,
 };
 
 use crate::{

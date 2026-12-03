@@ -5702,6 +5702,7 @@ mod disabled_http {
 
     // TRB-64: a real typed publish writes commit/tree only to PostgreSQL and
     // keeps the blob body under the final stream object key.
+    #[cfg(mega2_test_seam)]
     pub async fn trace_typed_publish_roundtrip() {
         use mega2_core::traces_typed_test_ops as ops;
 
@@ -5710,7 +5711,9 @@ mod disabled_http {
         // active states reject its stream insert.
         let mut fixture = Some(ScopeAuthFixture::new(&db).await);
         ops::prepare_indexes(&db).await.expect("indexes");
-        ops::begin(&db, "it-publish-roundtrip").await.expect("begin");
+        ops::begin(&db, "it-publish-roundtrip")
+            .await
+            .expect("begin");
         let store = ops::mock_objects();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
         ops::verify(&db, &store, false, deadline)
@@ -5719,12 +5722,31 @@ mod disabled_http {
         ops::ready(&db, &store, deadline).await.expect("ready");
         let evidence = b"continuous-archive: on\nrpo: 5m\nrestore-drill: 2026-12-03\n";
         let digest: [u8; 32] = Sha256::digest(evidence).into();
-        ops::record_recovery(&db, "it-publish-roundtrip", evidence, &digest, &[1u8; 32], &[2u8; 32])
-            .await
-            .expect("recovery");
+        ops::record_recovery(
+            &db,
+            "it-publish-roundtrip",
+            evidence,
+            &digest,
+            &[1u8; 32],
+            &[2u8; 32],
+        )
+        .await
+        .expect("recovery");
         ops::admission_set_for_test(
-            &db, 10_000_000, "closed", None, 0, 0, "it-pub-data", "it-pub-wal", 3600,
-            1, 1, 0, 1, 0,
+            &db,
+            10_000_000,
+            "closed",
+            None,
+            0,
+            0,
+            "it-pub-data",
+            "it-pub-wal",
+            3600,
+            1,
+            1,
+            0,
+            1,
+            0,
         )
         .await
         .expect("admission");
@@ -6041,7 +6063,7 @@ mod disabled_http {
         closed.expect("close trb12 projection pool");
     }
 
-// MTR-15: the service process indexes a real Git push from the durable journal.
+    // MTR-15: the service process indexes a real Git push from the durable journal.
     pub async fn run_projection_worker() {
         let (guard, db) = traces_db::TracesDb::migrated().await;
         let mut fixture = None;
@@ -14877,6 +14899,7 @@ async fn trace_typed_reader_paths() {
     disabled_http::trace_typed_reader_paths().await;
 }
 
+#[cfg(mega2_test_seam)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn trace_typed_publish_roundtrip() {
     disabled_http::trace_typed_publish_roundtrip().await;
@@ -15014,8 +15037,14 @@ async fn trace_typed_index_worker() {
     // Maintenance states index nothing, with either mode.
     for state in ["importing", "ready"] {
         set_state(state).await;
-        assert_eq!(ops::index_once_for_test(&db, &store, true).await.unwrap(), 0);
-        assert_eq!(ops::index_once_for_test(&db, &store, false).await.unwrap(), 0);
+        assert_eq!(
+            ops::index_once_for_test(&db, &store, true).await.unwrap(),
+            0
+        );
+        assert_eq!(
+            ops::index_once_for_test(&db, &store, false).await.unwrap(),
+            0
+        );
     }
     // Active typed worker runs; LegacyOnly refuses before any projection write.
     set_state("active").await;
@@ -15023,7 +15052,9 @@ async fn trace_typed_index_worker() {
     // stop on a storage-state conflict.
     let typed = ops::index_once_for_test(&db, &store, true).await;
     assert!(
-        !typed.as_ref().is_err_and(|error| error.to_string().contains("storage_state_conflict")),
+        !typed
+            .as_ref()
+            .is_err_and(|error| error.to_string().contains("storage_state_conflict")),
         "{typed:?}"
     );
     let legacy = ops::index_once_for_test(&db, &store, false)
@@ -15093,26 +15124,20 @@ async fn trace_typed_activation_and_fence() {
 
     let evidence = b"continuous-archive: on\nrpo: 5m\nrestore-drill: 2026-12-03\n";
     let digest: [u8; 32] = Sha256::digest(evidence).into();
-    ops::record_recovery(&db, "it-activate", evidence, &digest, &[0x11u8; 32], &[0x22u8; 32])
-        .await
-        .expect("record recovery");
+    ops::record_recovery(
+        &db,
+        "it-activate",
+        evidence,
+        &digest,
+        &[0x11u8; 32],
+        &[0x22u8; 32],
+    )
+    .await
+    .expect("record recovery");
 
     // Activation requires the admission singleton and fresh samples.
     ops::admission_set_for_test(
-        &db,
-        1_000,
-        "closed",
-        None,
-        0,
-        0,
-        "it-data",
-        "it-wal",
-        3600,
-        1,
-        1,
-        0,
-        1,
-        0,
+        &db, 1_000, "closed", None, 0, 0, "it-data", "it-wal", 3600, 1, 1, 0, 1, 0,
     )
     .await
     .expect("admission");

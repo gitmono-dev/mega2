@@ -541,9 +541,7 @@ pub mod traces_typed_test_ops {
         Ok(())
     }
 
-    pub fn publisher_new_mode(
-        store: &MegaObjectStorageWrapper,
-    ) -> TypedWriteMode {
+    pub fn publisher_new_mode(store: &MegaObjectStorageWrapper) -> TypedWriteMode {
         crate::jupiter::service::trace_publish_service::TracePublishService::new(store.clone())
             .write_mode()
     }
@@ -559,11 +557,11 @@ pub mod traces_typed_test_ops {
         .write_mode()
     }
 
-    pub fn publisher_production_mode(
-        store: &MegaObjectStorageWrapper,
-    ) -> TypedWriteMode {
-        crate::jupiter::service::trace_publish_service::TracePublishService::production(store.clone())
-            .write_mode()
+    pub fn publisher_production_mode(store: &MegaObjectStorageWrapper) -> TypedWriteMode {
+        crate::jupiter::service::trace_publish_service::TracePublishService::production(
+            store.clone(),
+        )
+        .write_mode()
     }
 
     pub async fn journal_visible_after_unknown(

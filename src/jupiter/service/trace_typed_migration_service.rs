@@ -24,9 +24,8 @@ use std::{collections::HashMap, time::Instant};
 
 use sea_orm::{
     ActiveModelTrait, ConnectionTrait, DatabaseConnection, DbBackend, Set, Statement,
-    TransactionTrait, sqlx,
+    TransactionTrait, sqlx, sqlx::Row,
 };
-use sea_orm::sqlx::Row;
 
 use crate::{
     common::errors::MegaError,
@@ -35,8 +34,8 @@ use crate::{
         storage::{
             object_storage::MegaObjectStorageWrapper,
             trace_storage_state_storage::{
-                self, JournalWatermarkRow, VisibleWatermarkRow, WatermarkDigest, WatermarkMatch,
-                PRODUCTION_TYPED_WRITE_MODE, TypedWriteMode, maintenance_comment,
+                self, JournalWatermarkRow, PRODUCTION_TYPED_WRITE_MODE, TypedWriteMode,
+                VisibleWatermarkRow, WatermarkDigest, WatermarkMatch, maintenance_comment,
                 maintenance_id_from_comment, validate_maintenance_id,
             },
             trace_typed_storage::{
@@ -1715,9 +1714,7 @@ pub(crate) async fn activate_typed_history(
     db: &DatabaseConnection,
 ) -> Result<ActivateReport, MegaError> {
     if PRODUCTION_TYPED_WRITE_MODE == TypedWriteMode::LegacyOnly {
-        return Err(activate_err(
-            "production typed write mode is legacy-only",
-        ));
+        return Err(activate_err("production typed write mode is legacy-only"));
     }
     commit_activation(db).await
 }
@@ -1829,7 +1826,10 @@ async fn activate_in_transaction(
             return Err(activate_err(format!("{label} is missing")));
         }
     }
-    for probe in [data_margin_probe(&admission)?, wal_margin_probe(&admission)?] {
+    for probe in [
+        data_margin_probe(&admission)?,
+        wal_margin_probe(&admission)?,
+    ] {
         let sample = sqlx::query(
             "SELECT free_bytes, used_bytes, sampled_at, volume_id FROM mega2_volume_sample($1)",
         )
@@ -1959,9 +1959,7 @@ pub(crate) fn activation_empty_lists_ok(
     Ok(())
 }
 
-fn data_margin_probe(
-    row: &sqlx::postgres::PgRow,
-) -> Result<String, MegaError> {
+fn data_margin_probe(row: &sqlx::postgres::PgRow) -> Result<String, MegaError> {
     row.try_get("data_probe_id")
         .map_err(|_| activate_err("data probe is missing"))
 }
@@ -4508,9 +4506,7 @@ mod tests {
         let store = crate::jupiter::storage::object_storage::mock_object_storage();
 
         let db = fresh_verify_db().await;
-        let legacy = commit_activation(&db)
-            .await
-            .expect_err("legacy activate");
+        let legacy = commit_activation(&db).await.expect_err("legacy activate");
         assert!(legacy.to_string().contains("only ready"), "{legacy}");
         assert_eq!(storage_state(&db).await, "legacy");
 
@@ -4528,9 +4524,7 @@ mod tests {
             .expect("empty ready");
         assert_eq!(storage_state(&db).await, "ready");
         seed_activation_admission(&db).await;
-        let missing = commit_activation(&db)
-            .await
-            .expect_err("missing recovery");
+        let missing = commit_activation(&db).await.expect_err("missing recovery");
         assert!(
             missing
                 .to_string()
@@ -4547,9 +4541,7 @@ mod tests {
              WHERE singleton",
         )
         .await;
-        let digest_err = commit_activation(&db)
-            .await
-            .expect_err("journal digest");
+        let digest_err = commit_activation(&db).await.expect_err("journal digest");
         assert!(
             digest_err
                 .to_string()
@@ -4566,9 +4558,7 @@ mod tests {
             ),
         )
         .await;
-        let count_err = commit_activation(&db)
-            .await
-            .expect_err("journal count");
+        let count_err = commit_activation(&db).await.expect_err("journal count");
         assert!(
             count_err
                 .to_string()
@@ -4647,16 +4637,13 @@ mod tests {
         assert_eq!(storage_state(&db).await, "active");
     }
 
-    async fn mark_visible(
-        db: &DatabaseConnection,
-        stream_id: &str,
-        oid: &str,
-        hash_kind: &str,
-    ) {
+    async fn mark_visible(db: &DatabaseConnection, stream_id: &str, oid: &str, hash_kind: &str) {
         let txn = db.begin().await.expect("visible txn");
-        txn.execute_unprepared("SELECT pg_catalog.set_config('mega2.typed_write', 'typed-v2', true)")
-            .await
-            .expect("typed mark");
+        txn.execute_unprepared(
+            "SELECT pg_catalog.set_config('mega2.typed_write', 'typed-v2', true)",
+        )
+        .await
+        .expect("typed mark");
         txn.execute_unprepared(&format!(
             "INSERT INTO trace_object (id, stream_id, hash_kind, oid, visible) \
              VALUES ('{}', '{stream_id}', '{hash_kind}', '{oid}', true)",
@@ -4684,7 +4671,9 @@ mod tests {
         let sql = format!(
             "INSERT INTO trace_git_object (stream_id, hash_kind, oid, object_type, size_bytes, raw_bytes) \
              VALUES ('{stream_id}', 'sha1', '{oid}', '{object_type}', {size_bytes}, decode('{}', 'hex'))",
-            raw.iter().map(|byte| format!("{byte:02x}")).collect::<String>()
+            raw.iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
         );
         let inserted = sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .execute(&mut *connection)
@@ -4701,9 +4690,11 @@ mod tests {
         let target = uid();
         let epoch = uid();
         let txn = db.begin().await.expect("stream txn");
-        txn.execute_unprepared("SELECT pg_catalog.set_config('mega2.typed_write', 'typed-v2', true)")
-            .await
-            .expect("typed mark");
+        txn.execute_unprepared(
+            "SELECT pg_catalog.set_config('mega2.typed_write', 'typed-v2', true)",
+        )
+        .await
+        .expect("typed mark");
         for sql in [
             format!("INSERT INTO trace_principal (id) VALUES ('{principal}')"),
             format!(
@@ -4869,7 +4860,11 @@ mod tests {
         .await;
 
         // A missing sample refuses.
-        exec(&db, "DELETE FROM mega2_volume_reading WHERE probe_id = 'act-wal'").await;
+        exec(
+            &db,
+            "DELETE FROM mega2_volume_reading WHERE probe_id = 'act-wal'",
+        )
+        .await;
         assert!(commit_activation(&db).await.is_err());
         assert_eq!(storage_state(&db).await, "ready");
         exec(
@@ -4950,10 +4945,9 @@ mod tests {
         .expect("commit row");
         mark_visible(&db, &stream, &commit_oid, "sha1").await;
         let tree_raw = b"";
-        let tree_oid = crate::jupiter::storage::trace_object_storage::git_object_oid(
-            "sha1", "tree", tree_raw,
-        )
-        .expect("tree oid");
+        let tree_oid =
+            crate::jupiter::storage::trace_object_storage::git_object_oid("sha1", "tree", tree_raw)
+                .expect("tree oid");
         insert_git_object(&db, &stream, "sha1", &tree_oid, "tree", 0, Some(Vec::new()))
             .await
             .expect("tree row");
@@ -5025,7 +5019,9 @@ mod tests {
             .await
             .expect_err("typed raw size");
         assert!(
-            size_err.to_string().contains("typed raw size does not match"),
+            size_err
+                .to_string()
+                .contains("typed raw size does not match"),
             "{size_err}"
         );
 
@@ -5060,10 +5056,9 @@ mod tests {
         let stream_blob = uid();
         insert_stream_active(&db, &stream_blob).await;
         let body = b"witness body";
-        let body_oid = crate::jupiter::storage::trace_object_storage::git_object_oid(
-            "sha1", "blob", body,
-        )
-        .expect("witness oid");
+        let body_oid =
+            crate::jupiter::storage::trace_object_storage::git_object_oid("sha1", "blob", body)
+                .expect("witness oid");
         crate::jupiter::storage::trace_object_storage::put_raw(
             &store,
             &stream_blob,
@@ -5073,25 +5068,15 @@ mod tests {
         )
         .await
         .expect("witness body");
-        insert_git_object(
-            &db,
-            &stream_blob,
-            "sha1",
-            &body_oid,
-            "blob",
-            999,
-            None,
-        )
-        .await
-        .expect("witness row");
+        insert_git_object(&db, &stream_blob, "sha1", &body_oid, "blob", 999, None)
+            .await
+            .expect("witness row");
         mark_visible(&db, &stream_blob, &body_oid, "sha1").await;
         let witness_err = verify_active_visible(&db, &store, None, true, deadline)
             .await
             .expect_err("witness size");
         assert!(
-            witness_err
-                .to_string()
-                .contains("blob witness size"),
+            witness_err.to_string().contains("blob witness size"),
             "{witness_err}"
         );
 
@@ -5121,9 +5106,7 @@ mod tests {
             .await
             .expect_err("blob oid");
         assert!(
-            blob_oid_err
-                .to_string()
-                .contains("blob oid does not match"),
+            blob_oid_err.to_string().contains("blob oid does not match"),
             "{blob_oid_err}"
         );
 
@@ -5131,17 +5114,9 @@ mod tests {
         let stream_missing = uid();
         insert_stream_active(&db, &stream_missing).await;
         let missing = sha1_oid(0x99);
-        insert_git_object(
-            &db,
-            &stream_missing,
-            "sha1",
-            &missing,
-            "blob",
-            3,
-            None,
-        )
-        .await
-        .expect("missing blob row");
+        insert_git_object(&db, &stream_missing, "sha1", &missing, "blob", 3, None)
+            .await
+            .expect("missing blob row");
         mark_visible(&db, &stream_missing, &missing, "sha1").await;
         let missing_err = verify_active_visible(&db, &store, None, true, deadline)
             .await
@@ -5156,17 +5131,9 @@ mod tests {
         let stream_orphan = uid();
         insert_stream_active(&db, &stream_orphan).await;
         let orphan_oid = sha1_oid(0xaa);
-        insert_git_object(
-            &db,
-            &stream_orphan,
-            "sha1",
-            &orphan_oid,
-            "blob",
-            1,
-            None,
-        )
-        .await
-        .expect("orphan row");
+        insert_git_object(&db, &stream_orphan, "sha1", &orphan_oid, "blob", 1, None)
+            .await
+            .expect("orphan row");
         let report = verify_active_visible(&db, &store, None, true, deadline)
             .await
             .expect("orphan verify");
