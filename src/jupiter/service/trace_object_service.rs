@@ -429,7 +429,7 @@ where
     if std::time::Instant::now() >= deadline {
         return Err(MegaError::Traces(TracesError::QueryTimeout));
     }
-    let state = storage_state_text(db).await?;
+    let state = control.run(storage_state_text(db)).await?;
     let active = match state.as_str() {
         STORAGE_STATE_LEGACY | STORAGE_STATE_IMPORTING | STORAGE_STATE_READY => false,
         STORAGE_STATE_ACTIVE => true,
@@ -437,7 +437,7 @@ where
     };
     let mut accepted = Vec::with_capacity(reads.len());
     for read in reads {
-        if member_accepted(db, read, audience).await? {
+        if control.run(member_accepted(db, read, audience)).await? {
             accepted.push(*read);
         } else {
             match missing {
@@ -451,7 +451,7 @@ where
     let reads = accepted;
     let mut sizes = Vec::with_capacity(reads.len());
     for read in &reads {
-        let typed = typed_size(db, read).await?;
+        let typed = control.run(typed_size(db, read)).await?;
         let raw_bytes = match typed {
             Some(size) => size,
             None if active => return Err(MegaError::Traces(TracesError::ObjectIntegrity)),
@@ -476,7 +476,10 @@ where
                     if std::time::Instant::now() >= deadline {
                         return Err(MegaError::Traces(TracesError::QueryTimeout));
                     }
-                    let bytes = match load_member(db, store, read, audience, active).await? {
+                    let bytes = match control
+                        .run(load_member(db, store, read, audience, active))
+                        .await?
+                    {
                         Loaded::Absent => match missing {
                             MissingObject::Absent => continue,
                             MissingObject::Reject => {

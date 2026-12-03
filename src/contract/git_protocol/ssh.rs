@@ -177,7 +177,7 @@ where
                 GitSshChannelState {
                     smart_protocol,
                     data_combined: BytesMut::new(),
-                    pending_shallow_request: None,
+                    pending_upload_pack: None,
                     exit_code: None,
                     receive_pack: ReceivePackProgress::default(),
                     trace_channel: None,
@@ -226,7 +226,7 @@ fn take_ready_request(state: Option<&mut GitSshChannelState>, data: &[u8]) -> Op
             state.data_combined.extend_from_slice(data);
             if upload_pack_buffer_complete(
                 &state.data_combined,
-                state.pending_shallow_request.is_some(),
+                state.pending_upload_pack.is_some(),
             ) {
                 Some(take_complete_upload_pack_request(&mut state.data_combined))
             } else {
@@ -283,10 +283,29 @@ fn receive_pack_delete_only_ready(state: &mut GitSshChannelState) -> bool {
 }
 
 fn take_eof_residual(state: &mut GitSshChannelState) -> Option<Bytes> {
-    if state.exit_code.is_some() || state.data_combined.is_empty() {
+    if state.exit_code.is_some() {
         return None;
     }
-    Some(state.data_combined.split().freeze())
+    if !state.data_combined.is_empty() {
+        let mut residual = state.data_combined.split();
+        if matches!(
+            state.pending_upload_pack,
+            Some(PendingUploadPack::DeferredWant(_))
+        ) && !String::from_utf8_lossy(&residual).contains("0009done\n")
+        {
+            residual.extend_from_slice(b"0009done\n");
+        }
+        return Some(residual.freeze());
+    }
+    if matches!(
+        state.pending_upload_pack,
+        Some(PendingUploadPack::DeferredWant(_))
+    ) {
+        // Client sent SSH v0 `want ... 0000` and closed stdin without `have`/`done`
+        // (e.g. raw precheck or no-have client); flush the deferred request now.
+        return Some(Bytes::from_static(b"0009done\n"));
+    }
+    None
 }
 
 fn eof_exit_code(state: Option<&GitSshChannelState>, had_client_entry: bool) -> Option<u32> {
@@ -439,12 +458,19 @@ struct ReceivePackProgress {
     finished: bool,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PendingUploadPack {
+    /// Wants/depth from a v0 shallow-info round; SSH sends only `done` next.
+    ShallowInfoSent(Bytes),
+    /// SSH v0 `want ... 0000` deferred until the following `have`/`done` frame or channel EOF.
+    DeferredWant(Bytes),
+}
+
 #[derive(Clone)]
 pub struct GitSshChannelState {
     pub smart_protocol: SmartSession,
     pub data_combined: BytesMut,
-    /// Wants/depth from a v0 shallow-info round; SSH sends only `done` next.
-    pub pending_shallow_request: Option<Bytes>,
+    pub pending_upload_pack: Option<PendingUploadPack>,
     pub exit_code: Option<u32>,
     receive_pack: ReceivePackProgress,
     trace_channel: Option<Arc<TraceChannelControl>>,
@@ -965,7 +991,7 @@ impl server::Handler for SshServer {
                         GitSshChannelState {
                             smart_protocol,
                             data_combined: BytesMut::new(),
-                            pending_shallow_request: None,
+                            pending_upload_pack: None,
                             exit_code: None,
                             receive_pack: ReceivePackProgress::default(),
                             trace_channel: Some(Arc::new(control)),
@@ -983,7 +1009,7 @@ impl server::Handler for SshServer {
                         GitSshChannelState {
                             smart_protocol,
                             data_combined: BytesMut::new(),
-                            pending_shallow_request: None,
+                            pending_upload_pack: None,
                             exit_code: None,
                             receive_pack: ReceivePackProgress::default(),
                             trace_channel: None,
@@ -1485,8 +1511,11 @@ async fn handle_upload_pack<O: SshChannelOut + Send>(
         return;
     }
 
-    let previous = state.pending_shallow_request.take();
-    let shallow_info_sent = previous.is_some();
+    let (previous, shallow_info_sent) = match state.pending_upload_pack.take() {
+        Some(PendingUploadPack::ShallowInfoSent(prev)) => (Some(prev), true),
+        Some(PendingUploadPack::DeferredWant(prev)) => (Some(prev), false),
+        None => (None, false),
+    };
     let mut request = BytesMut::new();
     if let Some(previous) = previous {
         request.extend_from_slice(&previous);
@@ -1510,14 +1539,14 @@ async fn handle_upload_pack<O: SshChannelOut + Send>(
     tracing::info!("buf is {:?}", buf);
     if buf.is_empty() {
         // SSH v0 `want ... 0000` arrived without `have`/`done` (split frame);
-        // keep the accumulated request so the following `have`/`done` frame
-        // runs with the full wants + haves.
-        state.pending_shallow_request = Some(request);
+        // keep the accumulated request so the following `have`/`done` frame or
+        // channel EOF runs with the full wants + haves.
+        state.pending_upload_pack = Some(PendingUploadPack::DeferredWant(request));
         return;
     }
     let _ = out.data(buf.clone().freeze());
     if buf.ends_with(smart::PKT_LINE_END_MARKER) {
-        state.pending_shallow_request = Some(request);
+        state.pending_upload_pack = Some(PendingUploadPack::ShallowInfoSent(request));
         return;
     }
 
@@ -1787,7 +1816,7 @@ mod tests {
                 TransportProtocol::Ssh,
             ),
             data_combined: BytesMut::new(),
-            pending_shallow_request: None,
+            pending_upload_pack: None,
             exit_code: None,
             receive_pack: ReceivePackProgress::default(),
             trace_channel: None,
@@ -2952,7 +2981,7 @@ mod tests {
                 TransportProtocol::Ssh,
             ),
             data_combined: BytesMut::new(),
-            pending_shallow_request: None,
+            pending_upload_pack: None,
             exit_code: None,
             receive_pack: ReceivePackProgress::default(),
             trace_channel: None,
@@ -2964,7 +2993,7 @@ mod tests {
                 TransportProtocol::Ssh,
             ),
             data_combined: BytesMut::new(),
-            pending_shallow_request: None,
+            pending_upload_pack: None,
             exit_code: None,
             receive_pack: ReceivePackProgress::default(),
             trace_channel: None,
@@ -3009,6 +3038,25 @@ mod tests {
             complete_have_done.as_bytes(),
             true
         ));
+    }
+
+    #[test]
+    fn take_eof_residual_flushes_deferred_want_but_not_shallow_info() {
+        let mut state = upload_pack_state();
+        state.pending_upload_pack = Some(PendingUploadPack::DeferredWant(Bytes::from_static(
+            b"0032want aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n0000",
+        )));
+        assert_eq!(
+            take_eof_residual(&mut state),
+            Some(Bytes::from_static(b"0009done\n"))
+        );
+
+        let mut shallow_state = upload_pack_state();
+        shallow_state.pending_upload_pack =
+            Some(PendingUploadPack::ShallowInfoSent(Bytes::from_static(
+                b"0032want aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\n000ddeepen 1\n0000",
+            )));
+        assert_eq!(take_eof_residual(&mut shallow_state), None);
     }
 
     const STREAM_ID: &str = "abcdef01-2345-4678-89ab-cdef01234567";

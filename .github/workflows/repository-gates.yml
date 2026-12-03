@@ -203,7 +203,10 @@ jobs:
           set -euo pipefail
           source .env.test
           export no_proxy="$NO_PROXY"
-          RUSTFLAGS='--cfg mega2_test_seam' cargo test -p mega2 --test integration_traces -- --test-threads=1
+          # Step 15 already ran every non-seam `integration_traces` test; run only
+          # the `#[cfg(mega2_test_seam)]`-gated suites here so we do not re-run
+          # ~110 already-passed tests single-threaded against the 6h timeout.
+          RUSTFLAGS='--cfg mega2_test_seam' cargo test -p mega2 --test integration_traces -- --test-threads=1 trace_typed_ typed_offline_import::
 
       - name: Stop isolated test dependencies
         if: always()

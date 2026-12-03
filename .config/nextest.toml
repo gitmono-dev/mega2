@@ -33,7 +33,7 @@ filter = 'binary(/^integration_(git_cli|git_lfs|git_ssh|import_hash|native_hash|
 test-group = 'git-cli'
 
 [[profile.default.overrides]]
-filter = 'kind(test) | (kind(lib) & test(/^jupiter::(storage::trace_object_storage::tests::raw_cross_process_rustfs_|service::trace_fetch_service::tests::)/))'
+filter = 'kind(test) | (kind(lib) & test(/^(jupiter::(storage::trace_object_storage::tests::raw_cross_process_rustfs_|service::trace_fetch_service::tests::)|api::router::snapshot_router::content::tests::chunk_map_retention::)/))'
 test-group = 'it-serial'
 
 [[profile.default.overrides]]

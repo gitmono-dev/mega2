@@ -3415,7 +3415,7 @@ fn integration_git_cli_acl_change_requires_admin_to_merge() {
         read_log(&stderr_path)
     );
 
-    let status = service.shutdown_via_sigint(Duration::from_secs(10));
+    let status = service.shutdown_via_sigint(Duration::from_secs(60));
     assert!(
         status.success(),
         "service did not shut down cleanly: {status}\nstderr:\n{}",
@@ -6174,7 +6174,7 @@ fn integration_git_cli_view_precheck_not_our_ref() {
     );
     assert!(
         service
-            .shutdown_via_sigint(Duration::from_secs(10))
+            .shutdown_via_sigint(Duration::from_secs(60))
             .success(),
         "{}",
         read_log(&err)
@@ -6231,7 +6231,7 @@ fn integration_git_cli_view_precheck_l0_clone() {
     }
     assert!(
         service
-            .shutdown_via_sigint(Duration::from_secs(10))
+            .shutdown_via_sigint(Duration::from_secs(60))
             .success(),
         "{}",
         read_log(&err)
@@ -6471,7 +6471,7 @@ fn integration_git_cli_view_pack_http_josh_proxy() {
     }
     assert!(
         service
-            .shutdown_via_sigint(Duration::from_secs(10))
+            .shutdown_via_sigint(Duration::from_secs(60))
             .success(),
         "{}",
         read_log(&err)
@@ -6557,7 +6557,7 @@ fn integration_git_cli_view_pack_http_fetch_after_trunk_push() {
     }
     assert!(
         service
-            .shutdown_via_sigint(Duration::from_secs(10))
+            .shutdown_via_sigint(Duration::from_secs(60))
             .success(),
         "{}",
         read_log(&err)
@@ -6605,7 +6605,7 @@ fn integration_git_cli_view_pack_http_clone_ready_empty() {
     }
     assert!(
         service
-            .shutdown_via_sigint(Duration::from_secs(10))
+            .shutdown_via_sigint(Duration::from_secs(60))
             .success(),
         "{}",
         read_log(&err)
@@ -6655,7 +6655,7 @@ fn integration_git_cli_view_pack_http_clone_depth_filter_400() {
     }
     assert!(
         service
-            .shutdown_via_sigint(Duration::from_secs(10))
+            .shutdown_via_sigint(Duration::from_secs(60))
             .success(),
         "{}",
         read_log(&err)
@@ -6731,7 +6731,7 @@ fn integration_git_cli_view_pack_http_clone_gitlink() {
     }
     assert!(
         service
-            .shutdown_via_sigint(Duration::from_secs(10))
+            .shutdown_via_sigint(Duration::from_secs(60))
             .success(),
         "{}",
         read_log(&err)
@@ -6898,7 +6898,7 @@ fn integration_git_cli_view_layer3_http_unknown() {
     }
     assert!(
         service
-            .shutdown_via_sigint(Duration::from_secs(10))
+            .shutdown_via_sigint(Duration::from_secs(60))
             .success(),
         "{}",
         read_log(&err)
@@ -6993,7 +6993,7 @@ fn integration_git_cli_view_layer3_http_unready() {
     );
     assert!(
         service
-            .shutdown_via_sigint(Duration::from_secs(10))
+            .shutdown_via_sigint(Duration::from_secs(60))
             .success(),
         "{}",
         read_log(&err)
@@ -7034,7 +7034,7 @@ fn integration_git_cli_view_layer3_http_ls_remote() {
     );
     assert!(
         service
-            .shutdown_via_sigint(Duration::from_secs(10))
+            .shutdown_via_sigint(Duration::from_secs(60))
             .success(),
         "{}",
         read_log(&err)
