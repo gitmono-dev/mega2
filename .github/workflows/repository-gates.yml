@@ -176,7 +176,10 @@ jobs:
           for test_name in "${tests[@]}"; do
             grep -Fqx "$test_name: test" <<< "$test_inventory"
           done
-          cargo test --lib -- --exact --nocapture "${tests[@]}"
+          # Cap concurrent DB-cloning tests at 4 (matching `.config/nextest.toml`
+          # `pg = { max-threads = 4 }`) so 24-way Postgres contention never
+          # pushes reader-retention tests past the 60s `hard_deadline_unix` cap.
+          cargo test --lib -- --exact --nocapture --test-threads=4 "${tests[@]}"
 
       - name: Run repository tests with test environment
         shell: bash
