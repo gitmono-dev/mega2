@@ -1508,6 +1508,13 @@ async fn handle_upload_pack<O: SshChannelOut + Send>(
     };
 
     tracing::info!("buf is {:?}", buf);
+    if buf.is_empty() {
+        // SSH v0 `want ... 0000` arrived without `have`/`done` (split frame);
+        // keep the accumulated request so the following `have`/`done` frame
+        // runs with the full wants + haves.
+        state.pending_shallow_request = Some(request);
+        return;
+    }
     let _ = out.data(buf.clone().freeze());
     if buf.ends_with(smart::PKT_LINE_END_MARKER) {
         state.pending_shallow_request = Some(request);
@@ -1540,17 +1547,21 @@ async fn handle_upload_pack<O: SshChannelOut + Send>(
 ///
 /// A flush-only (`0000`) or empty buffer is *not* complete. A done-only
 /// continuation is complete when the channel already holds the wants/depth.
+/// Protocol v2 commands always terminate with a flush pkt-line (`0000`).
 fn upload_pack_buffer_complete(buf: &[u8], shallow_negotiation_pending: bool) -> bool {
     if buf.len() < 8 {
         return false;
     }
     let text = String::from_utf8_lossy(buf);
+    let ends_with_flush = buf.ends_with(smart::PKT_LINE_END_MARKER);
+    if text.contains("command=") {
+        return ends_with_flush;
+    }
     let has_done = text.contains("0009done\n");
     let has_payload = text.contains("want ")
-        || text.contains("command=")
         || text.contains("have ")
         || (shallow_negotiation_pending && has_done);
-    let terminated = buf.ends_with(smart::PKT_LINE_END_MARKER) || has_done;
+    let terminated = ends_with_flush || has_done;
     has_payload && terminated
 }
 
@@ -2973,6 +2984,31 @@ mod tests {
         assert!(!upload_pack_buffer_complete(b"0009don", true));
         assert!(!upload_pack_buffer_complete(b"0009done", true));
         assert!(!upload_pack_buffer_complete(b"0000", true));
+    }
+
+    #[test]
+    fn upload_pack_v2_waits_for_flush_and_v0_continuation_waits_for_done() {
+        let want_oid = "a".repeat(40);
+        let have_oid = "b".repeat(40);
+        let v2_fetch_before_flush =
+            format!("0011command=fetch\n00010032want {want_oid}\n0009done\n");
+        assert!(!upload_pack_buffer_complete(
+            v2_fetch_before_flush.as_bytes(),
+            false
+        ));
+        let v2_fetch_complete = format!("{v2_fetch_before_flush}0000");
+        assert!(upload_pack_buffer_complete(
+            v2_fetch_complete.as_bytes(),
+            false
+        ));
+
+        let partial_have = format!("0032have {have_oid}\n");
+        assert!(!upload_pack_buffer_complete(partial_have.as_bytes(), true));
+        let complete_have_done = format!("0032have {have_oid}\n0009done\n");
+        assert!(upload_pack_buffer_complete(
+            complete_have_done.as_bytes(),
+            true
+        ));
     }
 
     const STREAM_ID: &str = "abcdef01-2345-4678-89ab-cdef01234567";

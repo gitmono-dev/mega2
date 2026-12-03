@@ -4179,15 +4179,23 @@ async fn operator_cursor_reset_requires_matching_tips() {
         .await
         .unwrap();
 
+        use sea_orm::TransactionTrait;
         let conn = mono.base.get_connection();
-        conn.execute_raw(Statement::from_sql_and_values(
+        let txn = conn.begin().await.unwrap();
+        txn.execute_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT pg_advisory_xact_lock(1297043024, 1229867349)".to_owned(),
+        ))
+        .await
+        .unwrap();
+        txn.execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             "UPDATE mega_refs SET ref_tree_hash = $1 WHERE path = '/' AND ref_name = $2 AND is_cl = false",
             [new_root_tree.id.to_string().into(), MEGA_BRANCH_NAME.into()],
         ))
         .await
         .unwrap();
-        conn.execute_raw(Statement::from_sql_and_values(
+        txn.execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             "INSERT INTO github_sync_cursor \
                  (binding_id, path, remote, last_pushed, generation, state, park_reason, in_flight_new_oid, in_flight_remote_old) \
@@ -4196,7 +4204,7 @@ async fn operator_cursor_reset_requires_matching_tips() {
         ))
         .await
         .unwrap();
-        conn.execute_raw(Statement::from_sql_and_values(
+        txn.execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             "INSERT INTO mega_refs (id, path, ref_name, ref_commit_hash, ref_tree_hash, created_at, updated_at, is_cl) \
              VALUES (1701, '/project/ox17', $1, $2, $3, now(), now(), false)",
@@ -4208,6 +4216,7 @@ async fn operator_cursor_reset_requires_matching_tips() {
         ))
         .await
         .unwrap();
+        txn.commit().await.unwrap();
     }
 
     let free_port = {
@@ -5366,15 +5375,23 @@ async fn operator_force_requires_scope_and_tips() {
         .await
         .unwrap();
 
+        use sea_orm::TransactionTrait;
         let conn = mono.base.get_connection();
-        conn.execute_raw(Statement::from_sql_and_values(
+        let txn = conn.begin().await.unwrap();
+        txn.execute_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT pg_advisory_xact_lock(1297043024, 1229867349)".to_owned(),
+        ))
+        .await
+        .unwrap();
+        txn.execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             "UPDATE mega_refs SET ref_tree_hash = $1 WHERE path = '/' AND ref_name = $2 AND is_cl = false",
             [new_root_tree.id.to_string().into(), MEGA_BRANCH_NAME.into()],
         ))
         .await
         .unwrap();
-        conn.execute_raw(Statement::from_sql_and_values(
+        txn.execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             "INSERT INTO github_sync_cursor \
                  (binding_id, path, remote, last_pushed, generation, state, park_reason) \
@@ -5383,7 +5400,7 @@ async fn operator_force_requires_scope_and_tips() {
         ))
         .await
         .unwrap();
-        conn.execute_raw(Statement::from_sql_and_values(
+        txn.execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             "INSERT INTO mega_refs (id, path, ref_name, ref_commit_hash, ref_tree_hash, created_at, updated_at, is_cl) \
              VALUES (1801, '/project/ox18', $1, $2, $3, now(), now(), false)",
@@ -5395,6 +5412,7 @@ async fn operator_force_requires_scope_and_tips() {
         ))
         .await
         .unwrap();
+        txn.commit().await.unwrap();
     }
 
     let free_port = {
@@ -5826,15 +5844,23 @@ async fn ai_operator_auth_and_stale_tip_contract() {
         .await
         .unwrap();
 
+        use sea_orm::TransactionTrait;
         let conn = mono.base.get_connection();
-        conn.execute_raw(Statement::from_sql_and_values(
+        let txn = conn.begin().await.unwrap();
+        txn.execute_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT pg_advisory_xact_lock(1297043024, 1229867349)".to_owned(),
+        ))
+        .await
+        .unwrap();
+        txn.execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             "UPDATE mega_refs SET ref_tree_hash = $1 WHERE path = '/' AND ref_name = $2 AND is_cl = false",
             [new_root_tree.id.to_string().into(), MEGA_BRANCH_NAME.into()],
         ))
         .await
         .unwrap();
-        conn.execute_raw(Statement::from_sql_and_values(
+        txn.execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             "INSERT INTO github_sync_cursor \
                  (binding_id, path, remote, last_pushed, generation, state, park_reason) \
@@ -5843,7 +5869,7 @@ async fn ai_operator_auth_and_stale_tip_contract() {
         ))
         .await
         .unwrap();
-        conn.execute_raw(Statement::from_sql_and_values(
+        txn.execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             "INSERT INTO mega_refs (id, path, ref_name, ref_commit_hash, ref_tree_hash, created_at, updated_at, is_cl) \
              VALUES (8201, '/project/ox82', $1, $2, $3, now(), now(), false)",
@@ -5855,6 +5881,7 @@ async fn ai_operator_auth_and_stale_tip_contract() {
         ))
         .await
         .unwrap();
+        txn.commit().await.unwrap();
     }
 
     let free_port = {
@@ -6205,7 +6232,14 @@ async fn ai_operator_park_align_reset_contract() {
         .unwrap();
 
         let conn = mono.base.get_connection();
-        conn.execute_raw(Statement::from_sql_and_values(
+        let txn = conn.begin().await.unwrap();
+        txn.execute_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT pg_advisory_xact_lock(1297043024, 1229867349)".to_owned(),
+        ))
+        .await
+        .unwrap();
+        txn.execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             "UPDATE mega_refs SET ref_tree_hash = $1 WHERE path = '/' AND ref_name = $2 AND is_cl = false",
             [new_root_tree.id.to_string().into(), MEGA_BRANCH_NAME.into()],
@@ -6213,7 +6247,7 @@ async fn ai_operator_park_align_reset_contract() {
         .await
         .unwrap();
         let identity = BindingIdentitySnapshot::capture(&sync_cfg, &binding);
-        conn.execute_raw(Statement::from_sql_and_values(
+        txn.execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             "INSERT INTO github_sync_cursor \
                  (binding_id, path, remote, last_pushed, generation, state, config_identity) \
@@ -6225,7 +6259,7 @@ async fn ai_operator_park_align_reset_contract() {
         ))
         .await
         .unwrap();
-        conn.execute_raw(Statement::from_sql_and_values(
+        txn.execute_raw(Statement::from_sql_and_values(
             DatabaseBackend::Postgres,
             "INSERT INTO mega_refs (id, path, ref_name, ref_commit_hash, ref_tree_hash, created_at, updated_at, is_cl) \
              VALUES (11701, '/project/ox117', $1, $2, $3, now(), now(), false)",
@@ -6237,6 +6271,7 @@ async fn ai_operator_park_align_reset_contract() {
         ))
         .await
         .unwrap();
+        txn.commit().await.unwrap();
 
         let cand = OutboxRowCandidate::new(
             identity,

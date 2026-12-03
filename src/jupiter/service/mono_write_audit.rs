@@ -13,7 +13,10 @@ use std::{
     time::Duration,
 };
 
-use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, TransactionTrait};
+use sea_orm::{
+    ColumnTrait, EntityTrait, IsolationLevel, QueryFilter, QueryOrder, QuerySelect,
+    TransactionTrait,
+};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -140,7 +143,12 @@ impl MonoWriteAudit {
 
     async fn scan_page(&self, after: i64, is_reconcile: bool) -> Result<Page, MegaError> {
         let conn = self.service.storage().get_connection();
-        let txn = conn.begin().await?;
+        // Use a single REPEATABLE READ snapshot so `root` and non-root `mega_refs`
+        // rows are always compared against the same MVCC view (never comparing a
+        // newly-inserted ref against a pre-update root tree under READ COMMITTED).
+        let txn = conn
+            .begin_with_config(Some(IsolationLevel::RepeatableRead), None)
+            .await?;
         if !PushQueueStorage::try_mono_write_lock(&txn).await? {
             txn.rollback().await?;
             return Ok(Page {

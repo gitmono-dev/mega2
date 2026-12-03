@@ -374,6 +374,16 @@ impl SmartSession {
         };
 
         if have.is_empty() {
+            if self.transport_protocol == TransportProtocol::Ssh && deepen_depth.is_none() && !done
+            {
+                // Stateful SSH v0 clients send `want ... 0000` followed
+                // immediately by `have ...` and/or `0009done\n` without
+                // waiting for a server reply. When the first SSH data frame
+                // ends right at `0000`, defer pack generation until
+                // `have`/`done` arrives so client `have`s are never dropped.
+                let (_tx, rx) = tokio::sync::mpsc::channel(1);
+                return Ok((ReceiverStream::new(rx), protocol_buf));
+            }
             repo_handler.prepare_pack(&want, &have).await?;
             let (stream, shallow_commits) = repo_handler
                 .pack_with_options(want, Vec::new(), pack_options)
@@ -1696,6 +1706,54 @@ pub mod test {
             ServiceType::UploadPack,
             TransportProtocol::Http,
         )
+    }
+
+    #[tokio::test]
+    async fn ssh_v0_want_flush_defers_pack_until_have_or_done() {
+        let want = "1".repeat(40);
+        let common = "2".repeat(40);
+
+        let handler = Arc::new(HookProbe::new());
+        let mut split_first = v0_request(&[format!("want {want} multi_ack_detailed\n")]);
+        let mut ssh_session = SmartSession::new(
+            PathBuf::new(),
+            ServiceType::UploadPack,
+            TransportProtocol::Ssh,
+        );
+        let (_, protocol) = ssh_session
+            .git_upload_pack_with_handler(&mut split_first, handler.clone())
+            .await
+            .expect("split v0 want+flush defers without error");
+        assert!(
+            protocol.is_empty(),
+            "split SSH v0 want+flush must wait for have/done instead of emitting NAK+full pack"
+        );
+        assert_eq!(handler.events(), ["check_wants_and_ready"]);
+
+        let handler = Arc::new(HookProbe::new().with_common(&common));
+        let mut combined =
+            BytesMut::from(&v0_request(&[format!("want {want} multi_ack_detailed\n")])[..]);
+        add_pkt_line_string(&mut combined, format!("have {common}\n"));
+        add_pkt_line_string(&mut combined, "done\n".to_owned());
+        let mut combined = combined.freeze();
+        let (_, protocol) = SmartSession::new(
+            PathBuf::new(),
+            ServiceType::UploadPack,
+            TransportProtocol::Ssh,
+        )
+        .git_upload_pack_with_handler(&mut combined, handler.clone())
+        .await
+        .expect("combined want+have+done generates incremental pack");
+        assert!(String::from_utf8_lossy(&protocol).contains(&format!("ACK {common} common\n")));
+        assert_eq!(
+            handler.events(),
+            [
+                "check_wants_and_ready",
+                "prepare_pack",
+                "check_commit_exist",
+                "incremental_pack"
+            ]
+        );
     }
 
     #[tokio::test]
