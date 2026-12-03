@@ -194,6 +194,14 @@ jobs:
           # `doctest = false`, so nextest covers every test target.
           cargo nextest run --workspace --no-fail-fast
 
+      - name: Run cfg integration traces
+        shell: bash
+        run: |
+          set -euo pipefail
+          source .env.test
+          export no_proxy="$NO_PROXY"
+          RUSTFLAGS='--cfg mega2_test_seam' cargo test -p mega2 --test integration_traces -- --test-threads=1
+
       - name: Stop isolated test dependencies
         if: always()
         shell: bash

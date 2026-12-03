@@ -346,3 +346,292 @@ pub mod orbit_bin_api {
         head_result_to_exists,
     };
 }
+
+#[cfg(mega2_test_seam)]
+#[doc(hidden)]
+pub mod traces_typed_test_ops {
+    use std::time::Instant;
+
+    use sea_orm::DatabaseConnection;
+
+    pub use crate::jupiter::{
+        service::trace_typed_migration_service::{
+            ActivateReport, ImportReport, ImportStop, KeysetPrepareReport, ReadyReport,
+            RecoveryRecord, VerifyReport,
+        },
+        storage::{
+            trace_storage_state_storage::TypedWriteMode,
+            trace_typed_storage::{ImportCapacityLimits, ImportPageStop},
+        },
+    };
+    use crate::orbit_api::factory::MegaObjectStorageWrapper;
+
+    pub struct BeginReport {
+        pub maintenance_id: String,
+        pub state: &'static str,
+        pub journal_watermark: [u8; 32],
+        pub journal_count: i64,
+        pub visible_watermark: [u8; 32],
+        pub visible_count: i64,
+    }
+
+    pub async fn prepare_indexes(
+        db: &DatabaseConnection,
+    ) -> Result<KeysetPrepareReport, crate::MegaError> {
+        crate::jupiter::service::trace_typed_migration_service::prepare_keyset_indexes(db).await
+    }
+
+    pub async fn begin(
+        db: &DatabaseConnection,
+        maintenance_id: &str,
+    ) -> Result<BeginReport, crate::MegaError> {
+        let report =
+            crate::jupiter::service::trace_typed_migration_service::begin_typed_maintenance(
+                db,
+                maintenance_id,
+            )
+            .await?;
+        Ok(BeginReport {
+            maintenance_id: report.maintenance_id,
+            state: report.state,
+            journal_watermark: report.journal_watermark,
+            journal_count: report.journal_count,
+            visible_watermark: report.visible_watermark,
+            visible_count: report.visible_count,
+        })
+    }
+
+    pub async fn import(
+        db: &DatabaseConnection,
+        store: &MegaObjectStorageWrapper,
+        limits: &ImportCapacityLimits,
+        deadline: Instant,
+    ) -> Result<ImportReport, crate::MegaError> {
+        crate::jupiter::service::trace_typed_migration_service::import_visible_history(
+            db, store, limits, deadline,
+        )
+        .await
+    }
+
+    pub async fn verify(
+        db: &DatabaseConnection,
+        store: &MegaObjectStorageWrapper,
+        read_only: bool,
+        deadline: Instant,
+    ) -> Result<VerifyReport, crate::MegaError> {
+        crate::jupiter::service::trace_typed_migration_service::verify_visible_history(
+            db, store, read_only, deadline,
+        )
+        .await
+    }
+
+    pub async fn ready(
+        db: &DatabaseConnection,
+        store: &MegaObjectStorageWrapper,
+        deadline: Instant,
+    ) -> Result<ReadyReport, crate::MegaError> {
+        crate::jupiter::service::trace_typed_migration_service::ready_typed_history(
+            db, store, deadline,
+        )
+        .await
+    }
+
+    pub async fn record_recovery(
+        db: &DatabaseConnection,
+        maintenance_id: &str,
+        evidence: &[u8],
+        source_digest: &[u8; 32],
+        db_backup_digest: &[u8; 32],
+        object_backup_digest: &[u8; 32],
+    ) -> Result<RecoveryRecord, crate::MegaError> {
+        crate::jupiter::service::trace_typed_migration_service::record_typed_recovery(
+            db,
+            crate::jupiter::service::trace_typed_migration_service::RecoveryInput {
+                maintenance_id,
+                evidence,
+                source_digest,
+                db_backup_digest,
+                object_backup_digest,
+            },
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn admission_set_for_test(
+        db: &DatabaseConnection,
+        reserved_byte_limit: i64,
+        archive_gate: &str,
+        archive_delay_seconds: Option<i64>,
+        data_free_bytes: i64,
+        wal_free_bytes: i64,
+        data_probe_id: &str,
+        wal_probe_id: &str,
+        probe_fresh_seconds: i64,
+        instance_limit: i64,
+        wal_coefficient: i64,
+        external_wal_bytes: i64,
+        data_coefficient: i64,
+        external_data_bytes: i64,
+    ) -> Result<(), crate::MegaError> {
+        if reserved_byte_limit < 0 {
+            return Err(crate::MegaError::Other(
+                "reserved byte limit must be >= 0".to_owned(),
+            ));
+        }
+        if archive_gate == "open" && archive_delay_seconds.is_none_or(|value| value <= 0) {
+            return Err(crate::MegaError::Other(
+                "open archive gate requires a positive delay".to_owned(),
+            ));
+        }
+        if data_free_bytes < 0
+            || wal_free_bytes < 0
+            || probe_fresh_seconds <= 0
+            || instance_limit < 1
+            || wal_coefficient < 1
+            || external_wal_bytes < 0
+            || data_coefficient < 1
+            || external_data_bytes < 0
+        {
+            return Err(crate::MegaError::Other(
+                "admission values are outside their bounds".to_owned(),
+            ));
+        }
+        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO trace_typed_admission (
+                singleton, reserved_byte_limit, archive_gate, archive_delay_seconds,
+                data_free_bytes, wal_free_bytes, data_probe_id, wal_probe_id,
+                probe_fresh_seconds, instance_limit, wal_coefficient, external_wal_bytes,
+                data_coefficient, external_data_bytes,
+                data_fixed_bytes, data_per_object_bytes, wal_fixed_bytes, wal_per_object_bytes
+             ) VALUES (true, $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 0, 0, 0, 0)
+             ON CONFLICT (singleton) DO UPDATE SET
+                reserved_byte_limit = EXCLUDED.reserved_byte_limit,
+                archive_gate = EXCLUDED.archive_gate,
+                archive_delay_seconds = EXCLUDED.archive_delay_seconds,
+                data_free_bytes = EXCLUDED.data_free_bytes,
+                wal_free_bytes = EXCLUDED.wal_free_bytes,
+                data_probe_id = EXCLUDED.data_probe_id,
+                wal_probe_id = EXCLUDED.wal_probe_id,
+                probe_fresh_seconds = EXCLUDED.probe_fresh_seconds,
+                instance_limit = EXCLUDED.instance_limit,
+                wal_coefficient = EXCLUDED.wal_coefficient,
+                external_wal_bytes = EXCLUDED.external_wal_bytes,
+                data_coefficient = EXCLUDED.data_coefficient,
+                external_data_bytes = EXCLUDED.external_data_bytes",
+            [
+                sea_orm::Value::from(reserved_byte_limit),
+                sea_orm::Value::from(archive_gate.to_owned()),
+                sea_orm::Value::from(archive_delay_seconds),
+                sea_orm::Value::from(data_free_bytes),
+                sea_orm::Value::from(wal_free_bytes),
+                sea_orm::Value::from(data_probe_id.to_owned()),
+                sea_orm::Value::from(wal_probe_id.to_owned()),
+                sea_orm::Value::from(i32::try_from(probe_fresh_seconds).unwrap_or(i32::MAX)),
+                sea_orm::Value::from(i32::try_from(instance_limit).unwrap_or(i32::MAX)),
+                sea_orm::Value::from(i32::try_from(wal_coefficient).unwrap_or(i32::MAX)),
+                sea_orm::Value::from(external_wal_bytes),
+                sea_orm::Value::from(i32::try_from(data_coefficient).unwrap_or(i32::MAX)),
+                sea_orm::Value::from(external_data_bytes),
+            ],
+        ))
+        .await?;
+        Ok(())
+    }
+
+    pub fn publisher_new_mode(
+        store: &MegaObjectStorageWrapper,
+    ) -> TypedWriteMode {
+        crate::jupiter::service::trace_publish_service::TracePublishService::new(store.clone())
+            .write_mode()
+    }
+
+    pub fn publisher_explicit_mode(
+        store: &MegaObjectStorageWrapper,
+        mode: TypedWriteMode,
+    ) -> TypedWriteMode {
+        crate::jupiter::service::trace_publish_service::TracePublishService::with_typed_write_mode(
+            store.clone(),
+            mode,
+        )
+        .write_mode()
+    }
+
+    pub fn publisher_production_mode(
+        store: &MegaObjectStorageWrapper,
+    ) -> TypedWriteMode {
+        crate::jupiter::service::trace_publish_service::TracePublishService::production(store.clone())
+            .write_mode()
+    }
+
+    pub async fn journal_visible_after_unknown(
+        db: &DatabaseConnection,
+        stream_id: &str,
+        idempotency_key: &str,
+        new_tip: &str,
+    ) -> Result<bool, crate::MegaError> {
+        crate::jupiter::storage::trace_stream_storage::journal_visible_after_unknown(
+            db,
+            stream_id,
+            idempotency_key,
+            new_tip,
+        )
+        .await
+    }
+
+    pub async fn index_once_for_test(
+        db: &DatabaseConnection,
+        store: &MegaObjectStorageWrapper,
+        typed: bool,
+    ) -> Result<usize, crate::MegaError> {
+        let mode = if typed {
+            TypedWriteMode::TypedV2
+        } else {
+            TypedWriteMode::LegacyOnly
+        };
+        crate::jupiter::service::trace_index_worker::TraceIndexWorker::production(
+            db.clone(),
+            store.clone(),
+            mode,
+        )
+        .index_once()
+        .await
+    }
+
+    pub async fn activate_for_test(
+        db: &DatabaseConnection,
+    ) -> Result<ActivateReport, crate::MegaError> {
+        crate::jupiter::service::trace_typed_migration_service::commit_activation(db).await
+    }
+
+    pub fn mock_objects() -> MegaObjectStorageWrapper {
+        crate::jupiter::storage::object_storage::mock_object_storage()
+    }
+
+    pub fn historical_oid(
+        hash_kind: &str,
+        object_type: &str,
+        payload: &[u8],
+    ) -> Result<String, crate::MegaError> {
+        crate::jupiter::storage::trace_object_storage::git_object_oid(
+            hash_kind,
+            object_type,
+            payload,
+        )
+    }
+
+    pub async fn put_historical(
+        store: &MegaObjectStorageWrapper,
+        stream_id: &str,
+        hash_kind: &str,
+        oid: &str,
+        bytes: &[u8],
+    ) -> Result<(), crate::MegaError> {
+        crate::jupiter::storage::trace_object_storage::put_raw(
+            store, stream_id, hash_kind, oid, bytes,
+        )
+        .await
+    }
+}

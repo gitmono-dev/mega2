@@ -132,7 +132,13 @@ pub enum TracesError {
     QueryTimeout,
     SearchUnavailable { reason: String },
     TraceHistoryInCode,
+    StorageStateConflict,
+    AdmissionRejected,
 }
+
+/// SQLSTATE raised by `trace_typed_activation_fence`. Same literal as
+/// `TYPED_ACTIVATION_FENCE_SQLSTATE`. This module does not import jupiter.
+pub const STORAGE_STATE_CONFLICT_SQLSTATE: &str = "MX501";
 
 impl TracesError {
     pub fn code(&self) -> &'static str {
@@ -148,6 +154,8 @@ impl TracesError {
             Self::QueryTimeout => "query_timeout",
             Self::SearchUnavailable { .. } => "search_unavailable",
             Self::TraceHistoryInCode => "trace_history_in_code",
+            Self::StorageStateConflict => "storage_state_conflict",
+            Self::AdmissionRejected => "admission_rejected",
         }
     }
 
@@ -159,7 +167,9 @@ impl TracesError {
             Self::UnsupportedSchema
             | Self::InvalidCapture
             | Self::ObjectIntegrity
-            | Self::TraceHistoryInCode => StatusCode::CONFLICT,
+            | Self::TraceHistoryInCode
+            | Self::AdmissionRejected
+            | Self::StorageStateConflict => StatusCode::CONFLICT,
             Self::ResponseBudget => StatusCode::PAYLOAD_TOO_LARGE,
             Self::QueryTimeout | Self::SearchUnavailable { .. } => StatusCode::SERVICE_UNAVAILABLE,
         }
@@ -230,6 +240,17 @@ impl MegaError {
         }
     }
 
+    /// Map the activation-fence SQLSTATE to [`TracesError::StorageStateConflict`].
+    /// Every other error, including timeouts, is returned unchanged.
+    pub fn map_storage_state_conflict(self) -> Self {
+        match postgres_sqlstate(&self).as_deref() {
+            Some(STORAGE_STATE_CONFLICT_SQLSTATE) => {
+                MegaError::Traces(TracesError::StorageStateConflict)
+            }
+            _ => self,
+        }
+    }
+
     /// True for Postgres deadlock (`40P01`) or serialization failure (`40001`).
     pub fn is_retryable_db_serialization(&self) -> bool {
         match self {
@@ -243,6 +264,20 @@ impl MegaError {
 /// serialization failure (`40001`) that is safe to retry.
 pub fn db_err_is_retryable_serialization(err: &sea_orm::DbErr) -> bool {
     is_retryable_pg_conflict(&err.to_string()) || is_retryable_pg_conflict(&format!("{err:?}"))
+}
+
+fn postgres_sqlstate(error: &MegaError) -> Option<String> {
+    let MegaError::Db(err) = error else {
+        return None;
+    };
+    let sqlx_error = match err {
+        sea_orm::DbErr::Exec(sea_orm::RuntimeErr::SqlxError(error))
+        | sea_orm::DbErr::Query(sea_orm::RuntimeErr::SqlxError(error)) => error,
+        _ => return None,
+    };
+    sqlx_error
+        .as_database_error()
+        .and_then(|database| database.code().map(|code| code.into_owned()))
 }
 
 fn is_retryable_pg_conflict(text: &str) -> bool {
@@ -989,6 +1024,12 @@ mod tests {
                 "trace_history_in_code",
                 409,
             ),
+            (
+                TracesError::StorageStateConflict,
+                "storage_state_conflict",
+                409,
+            ),
+            (TracesError::AdmissionRejected, "admission_rejected", 409),
         ]
     }
 
@@ -1006,6 +1047,25 @@ mod tests {
             assert_eq!(err.to_string(), err.public_message());
             assert_eq!(format!("{err:?}"), err.public_message());
         }
+        let rejected = TracesError::AdmissionRejected;
+        assert_eq!(rejected.code(), "admission_rejected");
+        assert_eq!(rejected.http_status(), StatusCode::CONFLICT);
+        assert_eq!(rejected.http_status().as_u16(), 409);
+        assert_eq!(rejected.public_message(), "admission_rejected");
+        assert_eq!(
+            MegaError::from(rejected.clone()).process_exit_code(),
+            1
+        );
+        let protocol = ProtocolError::from(MegaError::from(rejected.clone()));
+        assert!(matches!(
+            protocol,
+            ProtocolError::Traces(TracesError::AdmissionRejected)
+        ));
+        assert_eq!(protocol.to_string(), "admission_rejected");
+        assert_ne!(
+            rejected.code(),
+            TracesError::StorageStateConflict.code()
+        );
     }
 
     #[test]
@@ -1036,5 +1096,240 @@ mod tests {
             assert!(!text.contains("secret transcript"), "{text}");
             assert!(!text.contains(object_key), "{text}");
         }
+    }
+
+    #[tokio::test]
+    async fn trace_typed_storage_state_conflict() {
+        use axum::response::IntoResponse;
+        use chrono::Utc;
+        use sea_orm::{
+            ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait,
+            QueryFilter, Set, Statement, TransactionTrait,
+        };
+        use uuid::Uuid;
+
+        let err = TracesError::StorageStateConflict;
+        assert_eq!(err.code(), "storage_state_conflict");
+        assert_eq!(err.http_status(), StatusCode::CONFLICT);
+        assert_eq!(err.http_status().as_u16(), 409);
+        assert_eq!(err.public_message(), "storage_state_conflict");
+        assert_eq!(err.to_string(), err.public_message());
+        assert_eq!(format!("{err:?}"), err.public_message());
+        assert!(!err.public_message().contains("MX501"));
+        assert_eq!(
+            STORAGE_STATE_CONFLICT_SQLSTATE,
+            crate::jupiter::storage::trace_typed_storage::TYPED_ACTIVATION_FENCE_SQLSTATE
+        );
+        let protocol = ProtocolError::from(MegaError::from(err));
+        assert!(matches!(
+            protocol,
+            ProtocolError::Traces(TracesError::StorageStateConflict)
+        ));
+        assert_eq!(protocol.to_string(), "storage_state_conflict");
+
+        let response =
+            ApiError::from(MegaError::from(TracesError::StorageStateConflict)).into_response();
+        assert_eq!(response.status(), StatusCode::CONFLICT);
+        let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        let json: serde_json::Value = serde_json::from_slice(&bytes).expect("json");
+        let message = json["err_message"].as_str().expect("err_message");
+        assert_eq!(message, "storage_state_conflict");
+        assert!(!message.contains("secret transcript"));
+
+        let unrelated = raw_publisher(MegaError::Db(sea_orm::DbErr::Custom(
+            "secret transcript line".into(),
+        )));
+        assert!(matches!(
+            unrelated,
+            MegaError::Traces(TracesError::QueryTimeout)
+        ));
+        assert_eq!(unrelated.to_string(), "query_timeout");
+        assert!(!unrelated.to_string().contains("secret transcript"));
+        let kept = MegaError::Other("unrelated-storage-detail".into()).map_storage_state_conflict();
+        assert!(matches!(kept, MegaError::Other(_)));
+        assert!(!matches!(
+            kept,
+            MegaError::Traces(TracesError::QueryTimeout)
+        ));
+
+        let directory = tempfile::TempDir::new().expect("temp dir");
+        let db = crate::jupiter::tests::test_db_connection(directory.path()).await;
+        crate::jupiter::migration::apply_migrations(&db, true)
+            .await
+            .expect("migrations");
+        let now = Utc::now().fixed_offset();
+        let principal_id = Uuid::new_v4().to_string();
+        let target_id = Uuid::new_v4().to_string();
+        crate::callisto::trace_principal::ActiveModel {
+            id: Set(principal_id.clone()),
+            created_at: Set(now),
+        }
+        .insert(&db)
+        .await
+        .expect("principal");
+        crate::callisto::trace_target::ActiveModel {
+            id: Set(target_id.clone()),
+            target_kind: Set("native".to_owned()),
+            project_path: Set(format!("/team/{target_id}")),
+            backing_import_repo_id: Set(None),
+            active: Set(true),
+            created_at: Set(now),
+        }
+        .insert(&db)
+        .await
+        .expect("target");
+        let stream_id = crate::callisto::trace_stream::ActiveModel {
+            id: Set(Uuid::new_v4().to_string()),
+            principal_id: Set(principal_id),
+            target_id: Set(target_id),
+            source_repo_id: Set("source-opaque".to_owned()),
+            epoch_id: Set(Uuid::new_v4().to_string()),
+            hash_kind: Set("sha1".to_owned()),
+            tip_oid: Set(None),
+            created_at: Set(now),
+        }
+        .insert(&db)
+        .await
+        .expect("legacy stream")
+        .id;
+        let journal_id = Uuid::new_v4().to_string();
+        crate::callisto::trace_ref_update::ActiveModel {
+            id: Set(journal_id.clone()),
+            stream_id: Set(stream_id.clone()),
+            ref_sequence: Set(1),
+            idempotency_key: Set(Uuid::new_v4().to_string()),
+            old_tip: Set(None),
+            new_tip: Set("legacy-tip".to_owned()),
+            state: Set("pending".to_owned()),
+            claim_until: Set(None),
+            attempt_count: Set(0),
+            created_at: Set(now),
+        }
+        .insert(&db)
+        .await
+        .expect("legacy journal");
+        crate::callisto::trace_object::ActiveModel {
+            id: Set(Uuid::new_v4().to_string()),
+            stream_id: Set(stream_id.clone()),
+            hash_kind: Set("sha1".to_owned()),
+            oid: Set("legacy-read-committed-oid".to_owned()),
+            visible: Set(true),
+            created_at: Set(now),
+        }
+        .insert(&db)
+        .await
+        .expect("legacy read committed publish write");
+
+        set_storage_state(&db, "importing").await;
+        let hidden = "secret-transcript-publisher-oid";
+        let rejected = crate::callisto::trace_object::ActiveModel {
+            id: Set(Uuid::new_v4().to_string()),
+            stream_id: Set(stream_id.clone()),
+            hash_kind: Set("sha1".to_owned()),
+            oid: Set(hidden.to_owned()),
+            visible: Set(true),
+            created_at: Set(Utc::now().fixed_offset()),
+        }
+        .insert(&db)
+        .await
+        .expect_err("importing publish write");
+        assert_eq!(db_sqlstate(&rejected).as_deref(), Some("MX501"));
+        assert_storage_conflict(raw_publisher(MegaError::from(rejected)), hidden);
+
+        let worker = crate::jupiter::service::trace_index_worker::TraceIndexWorker::new(
+            db.clone(),
+            crate::jupiter::service::trace_object_service::TraceObjectService::mock(),
+        );
+        assert_eq!(
+            worker.index_once().await.expect("importing worker pauses"),
+            0
+        );
+        let journal = crate::callisto::trace_ref_update::Entity::find_by_id(journal_id)
+            .one(&db)
+            .await
+            .expect("journal")
+            .expect("journal row");
+        assert_eq!(journal.state, "pending");
+        let visible = crate::callisto::trace_object::Entity::find()
+            .filter(crate::callisto::trace_object::Column::Oid.eq(hidden))
+            .one(&db)
+            .await
+            .expect("visible lookup");
+        assert!(visible.is_none(), "rejected membership stays invisible");
+
+        set_storage_state(&db, "legacy").await;
+        let txn = db.begin().await.expect("begin");
+        txn.execute_unprepared("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .await
+            .expect("repeatable read");
+        let isolated = crate::callisto::trace_object::ActiveModel {
+            id: Set(Uuid::new_v4().to_string()),
+            stream_id: Set(stream_id.clone()),
+            hash_kind: Set("sha1".to_owned()),
+            oid: Set("legacy-repeatable-read-oid".to_owned()),
+            visible: Set(true),
+            created_at: Set(Utc::now().fixed_offset()),
+        }
+        .insert(&txn)
+        .await
+        .expect_err("isolation guard");
+        txn.rollback().await.expect("rollback");
+        assert_eq!(db_sqlstate(&isolated).as_deref(), Some("MX501"));
+        assert_storage_conflict(raw_publisher(MegaError::from(isolated)), "repeatable");
+        let definition = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT pg_get_functiondef('trace_typed_activation_fence()'::regprocedure) AS def",
+            ))
+            .await
+            .expect("function def")
+            .expect("function row");
+        let def: String = definition.try_get("", "def").expect("def");
+        let isolation = def.find("transaction_isolation").expect("isolation guard");
+        let state_read = def.find("trace_storage_state").expect("state read");
+        assert!(isolation < state_read, "isolation guard still runs first");
+        assert!(def.contains("MX501"));
+        assert!(def.contains("read committed"));
+    }
+
+    fn raw_publisher(error: MegaError) -> MegaError {
+        crate::jupiter::service::trace_object_service::raw_storage_error(error)
+    }
+
+    fn assert_storage_conflict(error: MegaError, leaked: &str) {
+        assert!(
+            matches!(error, MegaError::Traces(TracesError::StorageStateConflict)),
+            "mapped to {error}"
+        );
+        assert!(!matches!(
+            error,
+            MegaError::Traces(TracesError::QueryTimeout)
+        ));
+        assert_eq!(error.to_string(), "storage_state_conflict");
+        assert!(!error.to_string().contains(leaked), "{error}");
+        assert!(!error.to_string().contains("MX501"));
+    }
+
+    fn db_sqlstate(err: &sea_orm::DbErr) -> Option<String> {
+        match err {
+            sea_orm::DbErr::Exec(sea_orm::RuntimeErr::SqlxError(error))
+            | sea_orm::DbErr::Query(sea_orm::RuntimeErr::SqlxError(error)) => error
+                .as_database_error()
+                .and_then(|db| db.code().map(|code| code.into_owned())),
+            _ => None,
+        }
+    }
+
+    async fn set_storage_state(db: &sea_orm::DatabaseConnection, state: &str) {
+        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE trace_storage_state SET state = $1 WHERE singleton",
+            [state.into()],
+        ))
+        .await
+        .unwrap_or_else(|_| panic!("set state {state}"));
     }
 }

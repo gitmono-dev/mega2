@@ -125,7 +125,7 @@ pub(in crate::jupiter) async fn publish_scope_in_txn(
     update: &PublishRef,
     authority: &crate::ceres::traces::auth::PublishAuthority<'_>,
 ) -> Result<PublishedRef, MegaError> {
-    publish_scope_with_facts(txn, facts, update, authority, None).await
+    publish_scope_with_facts(txn, facts, update, authority, None, None).await
 }
 
 pub(in crate::jupiter) async fn publish_prepared_scope_in_txn(
@@ -133,8 +133,9 @@ pub(in crate::jupiter) async fn publish_prepared_scope_in_txn(
     facts: &ScopeFacts<'_>,
     prepared: &CheckpointValidatedPublication,
     authority: &crate::ceres::traces::auth::PublishAuthority<'_>,
+    typed: Option<&TypedTxnObjects<'_>>,
 ) -> Result<PublishedRef, MegaError> {
-    publish_scope_with_facts(txn, facts, prepared.update(), authority, Some(prepared)).await
+    publish_scope_with_facts(txn, facts, prepared.update(), authority, Some(prepared), typed).await
 }
 
 async fn publish_scope_with_facts(
@@ -143,7 +144,11 @@ async fn publish_scope_with_facts(
     update: &PublishRef,
     authority: &crate::ceres::traces::auth::PublishAuthority<'_>,
     prepared: Option<&CheckpointValidatedPublication>,
+    typed: Option<&TypedTxnObjects<'_>>,
 ) -> Result<PublishedRef, MegaError> {
+    if typed.is_some() {
+        crate::jupiter::storage::trace_typed_storage::mark_typed_v2_transaction(txn).await?;
+    }
     let hash_kind = canonical_hash_kind(facts.hash_kind)?;
     if hash_kind != canonical_hash_kind(&update.hash_kind)? {
         return Err(rejected());
@@ -155,7 +160,7 @@ async fn publish_scope_with_facts(
     let stream_id = ensure_stream_in_txn(txn, facts, hash_kind).await?;
     let mut scoped = update.clone();
     scoped.stream_id = stream_id;
-    publish_ref_in_txn(txn, &scoped, authority, prepared).await
+    publish_ref_in_txn(txn, &scoped, authority, prepared, typed).await
 }
 
 /// Select the stream for the natural tuple or insert it. An existing row keeps
@@ -239,7 +244,7 @@ pub(in crate::jupiter) async fn publish_ref(
     authority: &crate::ceres::traces::auth::PublishAuthority<'_>,
 ) -> Result<PublishedRef, MegaError> {
     let txn = db.begin().await?;
-    let published = match publish_ref_in_txn(&txn, update, authority, None).await {
+    let published = match publish_ref_in_txn(&txn, update, authority, None, None).await {
         Ok(published) => published,
         Err(err) => {
             txn.rollback().await?;
@@ -250,10 +255,17 @@ pub(in crate::jupiter) async fn publish_ref(
     Ok(published)
 }
 
+/// Typed objects this publication inserts inside its transaction.
+pub(in crate::jupiter) struct TypedTxnObjects<'a> {
+    pub publish_id: &'a str,
+    pub objects: &'a [(String, String, String, Vec<u8>)],
+}
+
 pub(in crate::jupiter) async fn publish_prepared_ref(
     db: &DatabaseConnection,
     prepared: &CheckpointValidatedPublication,
     authority: &crate::ceres::traces::auth::PublishAuthority<'_>,
+    typed: Option<&TypedTxnObjects<'_>>,
 ) -> Result<PublishedRef, MegaError> {
     let control = prepared.control();
     let txn = control.run(async { Ok(db.begin().await?) }).await?;
@@ -263,6 +275,7 @@ pub(in crate::jupiter) async fn publish_prepared_ref(
             prepared.update(),
             authority,
             Some(prepared),
+            typed,
         ))
         .await;
     match result {
@@ -278,11 +291,43 @@ pub(in crate::jupiter) async fn publish_prepared_ref(
     }
 }
 
+/// Read-only journal decision after a commit result is unknown. All three
+/// facts come from one statement: the journal names this stream and new tip,
+/// and the current stream tip still equals that new tip. A missing journal is
+/// not proof of rollback.
+pub(crate) async fn journal_visible_after_unknown(
+    db: &DatabaseConnection,
+    stream_id: &str,
+    idempotency_key: &str,
+    new_tip: &str,
+) -> Result<bool, MegaError> {
+    let row = db
+        .query_one_raw(sea_orm::Statement::from_sql_and_values(
+            sea_orm::DbBackend::Postgres,
+            "SELECT 1 AS v
+             FROM trace_ref_update AS journal
+             JOIN trace_stream AS stream ON stream.id = journal.stream_id
+             WHERE journal.idempotency_key = $1
+               AND journal.stream_id = $2
+               AND journal.new_tip = $3
+               AND stream.tip_oid = $3
+             LIMIT 1",
+            [
+                sea_orm::Value::from(idempotency_key.to_owned()),
+                sea_orm::Value::from(stream_id.to_owned()),
+                sea_orm::Value::from(new_tip.to_owned()),
+            ],
+        ))
+        .await?;
+    Ok(row.is_some())
+}
+
 async fn publish_ref_in_txn(
     txn: &DatabaseTransaction,
     update: &PublishRef,
     authority: &crate::ceres::traces::auth::PublishAuthority<'_>,
     prepared: Option<&CheckpointValidatedPublication>,
+    typed: Option<&TypedTxnObjects<'_>>,
 ) -> Result<PublishedRef, MegaError> {
     let PreparedRef {
         stream_id,
@@ -294,6 +339,9 @@ async fn publish_ref_in_txn(
         hash_kind,
         schema,
     } = prepare_ref(update)?;
+    if typed.is_some() {
+        crate::jupiter::storage::trace_typed_storage::mark_typed_v2_transaction(txn).await?;
+    }
 
     let (stored_hash_kind, old_tip) = lock_stream(txn, &stream_id).await?;
     if stored_hash_kind != hash_kind {
@@ -329,6 +377,42 @@ async fn publish_ref_in_txn(
     match prepared {
         Some(prepared) => publish_prepared_checkpoints(txn, &stream_id, prepared).await?,
         None => publish_checkpoints(txn, &stream_id, &checkpoints).await?,
+    }
+    if let Some(typed) = typed {
+        txn.execute_raw(sea_orm::Statement::from_string(
+            sea_orm::DbBackend::Postgres,
+            "SET LOCAL lock_timeout = '2s'".to_owned(),
+        ))
+        .await?;
+        let reservations = txn
+            .query_all_raw(sea_orm::Statement::from_sql_and_values(
+                sea_orm::DbBackend::Postgres,
+                "SELECT reservation_id FROM trace_typed_reservation \
+                 WHERE stream_id = $1 AND idempotency_key = $2 FOR UPDATE",
+                [
+                    sea_orm::Value::from(stream_id.clone()),
+                    sea_orm::Value::from(update.idempotency_key.clone()),
+                ],
+            ))
+            .await?;
+        for (oid, kind, object_type, raw) in typed.objects {
+            crate::jupiter::storage::trace_typed_storage::insert_git_object(
+                txn,
+                &stream_id,
+                kind,
+                oid,
+                object_type,
+                i64::try_from(raw.len()).unwrap_or(i64::MAX),
+                if object_type == "blob" {
+                    None
+                } else {
+                    Some(raw.clone())
+                },
+            )
+            .await?;
+        }
+        let _ = reservations;
+        let _ = typed.publish_id;
     }
     publish_membership(txn, &stream_id, &hash_kind, &object_oids).await?;
     cas_tip(txn, &stream_id, old_tip.as_deref(), &new_tip).await?;

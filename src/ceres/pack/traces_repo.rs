@@ -1008,7 +1008,10 @@ async fn trace_git_receive<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         delete: false,
         idempotency_key: format!("git:{}:{old}:{}", scope.stream_id, command.new),
     };
-    let objects = TraceObjectService::new(request.state.storage.git_service.obj_storage.clone());
+    let objects = TraceObjectService::with_db(
+        db.clone(),
+        request.state.storage.git_service.obj_storage.clone(),
+    );
     let decoded = decode_wire_pack_with_control(
         &mut admission,
         scope.hash_kind,
@@ -1026,7 +1029,7 @@ async fn trace_git_receive<R: AsyncRead + Unpin, W: AsyncWrite + Unpin>(
         expected_generation: scope.expected_generation,
         policy: Some(&request.state.entity_store),
     };
-    let publisher = TracePublishService::new(request.state.storage.git_service.obj_storage.clone());
+    let publisher = TracePublishService::production(request.state.storage.git_service.obj_storage.clone());
     // Do not select/drop this future on disconnect: a started COMMIT has an
     // unknown result until its actual completion. The existing prepared
     // continuation checks cancellation before the commit boundary.
@@ -1090,7 +1093,10 @@ async fn trace_git_fetch<W: AsyncWrite + Unpin>(
     if grant.hash_kind() != kind {
         return Err(TracesError::UnknownScope.into());
     }
-    let objects = TraceObjectService::new(request.state.storage.git_service.obj_storage.clone());
+    let objects = TraceObjectService::with_db(
+        grant.db().clone(),
+        request.state.storage.git_service.obj_storage.clone(),
+    );
     let cancellation = CancellationToken::new();
     let source = trace_git_cancellable(
         &request.cancel,

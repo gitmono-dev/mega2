@@ -7,10 +7,7 @@ use crate::{
     ceres::traces::admission::{self, IngestAdmission},
     common::errors::{MegaError, TracesError},
     config::TracesProtocolLimits,
-    jupiter::storage::{
-        object_storage::MegaObjectStorageWrapper,
-        trace_object_storage::{self, get_raw},
-    },
+    jupiter::storage::{object_storage::MegaObjectStorageWrapper, trace_object_storage},
 };
 
 /// One inflated loose object. Delta entries are not a quarantine object.
@@ -491,15 +488,70 @@ fn is_delta(object_type: &str) -> bool {
     )
 }
 
+/// One archived object through the unified reader.
+///
+/// `sealed` accepts a just-written publish input that is not visible yet.
+/// A missing member is `Ok(None)`. An active integrity failure stays
+/// `ObjectIntegrity` and is not turned into a parameter rejection.
+async fn archived_member<C>(
+    db: &C,
+    store: &MegaObjectStorageWrapper,
+    stream_id: &str,
+    hash_kind: &str,
+    oid: &str,
+    sealed: bool,
+) -> Result<Option<Vec<u8>>, MegaError>
+where
+    C: sea_orm::ConnectionTrait,
+{
+    use crate::jupiter::{
+        service::trace_object_service::{
+            IdleControl, MissingObject, ObjectRead, ReadAudience, read_objects,
+        },
+        storage::trace_typed_storage::instance_read_permits,
+    };
+    let sealed_oids = [oid];
+    let audience = if sealed {
+        ReadAudience::PublishPrivate {
+            sealed: &sealed_oids,
+        }
+    } else {
+        ReadAudience::Public
+    };
+    let loaded = read_objects(
+        db,
+        store,
+        &[ObjectRead {
+            stream_id,
+            hash_kind,
+            oid,
+        }],
+        audience,
+        MissingObject::Absent,
+        std::time::Instant::now() + std::time::Duration::from_secs(30),
+        instance_read_permits(),
+        &IdleControl,
+    )
+    .await?;
+    Ok(loaded.into_iter().next())
+}
+
 /// Every OID that will become visible must already have bytes on this stream.
-pub async fn require_durable_oids(
+pub async fn require_durable_oids<C>(
+    db: &C,
     store: &MegaObjectStorageWrapper,
     stream_id: &str,
     hash_kind: &str,
     oids: &[String],
-) -> Result<(), MegaError> {
+) -> Result<(), MegaError>
+where
+    C: sea_orm::ConnectionTrait,
+{
     for oid in oids {
-        if get_raw(store, stream_id, hash_kind, oid).await?.is_none() {
+        if archived_member(db, store, stream_id, hash_kind, oid, true)
+            .await?
+            .is_none()
+        {
             return Err(rejected());
         }
     }
@@ -508,12 +560,16 @@ pub async fn require_durable_oids(
 
 /// Every referenced OID must already be in this unpack or this stream.
 /// Another stream, and the `git` namespace, are not bases.
-pub async fn require_closure(
+pub async fn require_closure<C>(
+    db: &C,
     store: &MegaObjectStorageWrapper,
     stream_id: &str,
     hash_kind: &str,
     objects: &[LooseObject],
-) -> Result<(), MegaError> {
+) -> Result<(), MegaError>
+where
+    C: sea_orm::ConnectionTrait,
+{
     let mut have = HashSet::new();
     for object in objects {
         have.insert(trace_object_storage::verify_declared_oid(
@@ -528,14 +584,17 @@ pub async fn require_closure(
             if have.contains(&need) {
                 continue;
             }
-            if get_raw(store, stream_id, hash_kind, &need).await?.is_some() {
+            if archived_member(db, store, stream_id, hash_kind, &need, false)
+                .await?
+                .is_some()
+            {
                 have.insert(need);
                 continue;
             }
             return Err(rejected());
         }
     }
-    enforce_capture_document_sizes(store, stream_id, hash_kind, objects).await
+    enforce_capture_document_sizes(db, store, stream_id, hash_kind, objects).await
 }
 
 #[derive(Clone)]
@@ -555,12 +614,16 @@ struct RoleWalk {
 /// After closure, every new commit's `checkpoint/<prefix>/<rest>/` metadata
 /// and manifest blobs must sit inside their raw-byte limits. A same-named
 /// file anywhere else is not one of those roles.
-async fn enforce_capture_document_sizes(
+async fn enforce_capture_document_sizes<C>(
+    db: &C,
     store: &MegaObjectStorageWrapper,
     stream_id: &str,
     hash_kind: &str,
     objects: &[LooseObject],
-) -> Result<(), MegaError> {
+) -> Result<(), MegaError>
+where
+    C: sea_orm::ConnectionTrait,
+{
     let hash_len = hash_width(hash_kind)?;
     let mut by_oid = HashMap::new();
     for object in objects {
@@ -579,24 +642,33 @@ async fn enforce_capture_document_sizes(
         let Some(tree_oid) = commit_tree_oid(&object.payload, hash_len * 2)? else {
             continue;
         };
-        check_commit_tree(store, stream_id, hash_kind, &by_oid, &mut walk, &tree_oid).await?;
+        check_commit_tree(
+            db, store, stream_id, hash_kind, &by_oid, &mut walk, &tree_oid,
+        )
+        .await?;
     }
     Ok(())
 }
 
-async fn check_commit_tree(
+async fn check_commit_tree<C>(
+    db: &C,
     store: &MegaObjectStorageWrapper,
     stream_id: &str,
     hash_kind: &str,
     by_oid: &HashMap<String, &LooseObject>,
     walk: &mut RoleWalk,
     tree_oid: &str,
-) -> Result<(), MegaError> {
+) -> Result<(), MegaError>
+where
+    C: sea_orm::ConnectionTrait,
+{
     if !walk.checked_trees.insert((0, tree_oid.to_owned())) {
         return Ok(());
     }
-    let Some(root) =
-        tree_links_cached(store, stream_id, hash_kind, by_oid, walk, tree_oid, false).await?
+    let Some(root) = tree_links_cached(
+        db, store, stream_id, hash_kind, by_oid, walk, tree_oid, false,
+    )
+    .await?
     else {
         return Ok(());
     };
@@ -610,6 +682,7 @@ async fn check_commit_tree(
             continue;
         }
         let Some(checkpoint_links) = tree_links_cached(
+            db,
             store,
             stream_id,
             hash_kind,
@@ -631,9 +704,17 @@ async fn check_commit_tree(
             if !walk.checked_trees.insert((2, prefix_oid.clone())) {
                 continue;
             }
-            let Some(prefix_links) =
-                tree_links_cached(store, stream_id, hash_kind, by_oid, walk, &prefix_oid, true)
-                    .await?
+            let Some(prefix_links) = tree_links_cached(
+                db,
+                store,
+                stream_id,
+                hash_kind,
+                by_oid,
+                walk,
+                &prefix_oid,
+                true,
+            )
+            .await?
             else {
                 continue;
             };
@@ -646,9 +727,10 @@ async fn check_commit_tree(
                 if !walk.checked_trees.insert((3, rest_oid.clone())) {
                     continue;
                 }
-                let Some(leaf) =
-                    tree_links_cached(store, stream_id, hash_kind, by_oid, walk, &rest_oid, true)
-                        .await?
+                let Some(leaf) = tree_links_cached(
+                    db, store, stream_id, hash_kind, by_oid, walk, &rest_oid, true,
+                )
+                .await?
                 else {
                     continue;
                 };
@@ -669,7 +751,8 @@ async fn check_commit_tree(
                         continue;
                     }
                     let Some(raw_bytes) =
-                        blob_len_cached(store, stream_id, hash_kind, by_oid, walk, &oid).await?
+                        blob_len_cached(db, store, stream_id, hash_kind, by_oid, walk, &oid)
+                            .await?
                     else {
                         continue;
                     };
@@ -681,7 +764,9 @@ async fn check_commit_tree(
     Ok(())
 }
 
-async fn tree_links_cached(
+#[allow(clippy::too_many_arguments)]
+async fn tree_links_cached<C>(
+    db: &C,
     store: &MegaObjectStorageWrapper,
     stream_id: &str,
     hash_kind: &str,
@@ -689,13 +774,18 @@ async fn tree_links_cached(
     walk: &mut RoleWalk,
     oid: &str,
     strict: bool,
-) -> Result<Option<std::sync::Arc<Vec<TreeLink>>>, MegaError> {
+) -> Result<Option<std::sync::Arc<Vec<TreeLink>>>, MegaError>
+where
+    C: sea_orm::ConnectionTrait,
+{
     if let Some(cached) = walk.trees.get(oid) {
         return Ok(cached.clone());
     }
     let hash_len = hash_width(hash_kind)?;
-    let Some(links) =
-        load_tree_links(store, stream_id, hash_kind, hash_len, by_oid, oid, strict).await?
+    let Some(links) = load_tree_links(
+        db, store, stream_id, hash_kind, hash_len, by_oid, oid, strict,
+    )
+    .await?
     else {
         return Ok(None);
     };
@@ -704,7 +794,9 @@ async fn tree_links_cached(
     Ok(Some(links))
 }
 
-async fn load_tree_links(
+#[allow(clippy::too_many_arguments)]
+async fn load_tree_links<C>(
+    db: &C,
     store: &MegaObjectStorageWrapper,
     stream_id: &str,
     hash_kind: &str,
@@ -712,14 +804,17 @@ async fn load_tree_links(
     by_oid: &HashMap<String, &LooseObject>,
     oid: &str,
     strict: bool,
-) -> Result<Option<Vec<TreeLink>>, MegaError> {
+) -> Result<Option<Vec<TreeLink>>, MegaError>
+where
+    C: sea_orm::ConnectionTrait,
+{
     if let Some(object) = by_oid.get(oid) {
         if object.object_type != "tree" {
             return if strict { Err(rejected()) } else { Ok(None) };
         }
         return Ok(Some(tree_links(&object.payload, hash_len)?));
     }
-    let Some(bytes) = get_raw(store, stream_id, hash_kind, oid).await? else {
+    let Some(bytes) = archived_member(db, store, stream_id, hash_kind, oid, false).await? else {
         return Ok(None);
     };
     if trace_object_storage::verify_declared_oid(hash_kind, "tree", &bytes, oid).is_err() {
@@ -728,14 +823,18 @@ async fn load_tree_links(
     Ok(Some(tree_links(&bytes, hash_len)?))
 }
 
-async fn blob_len_cached(
+async fn blob_len_cached<C>(
+    db: &C,
     store: &MegaObjectStorageWrapper,
     stream_id: &str,
     hash_kind: &str,
     by_oid: &HashMap<String, &LooseObject>,
     walk: &mut RoleWalk,
     oid: &str,
-) -> Result<Option<u64>, MegaError> {
+) -> Result<Option<u64>, MegaError>
+where
+    C: sea_orm::ConnectionTrait,
+{
     if let Some(cached) = walk.blob_lens.get(oid) {
         return Ok(*cached);
     }
@@ -744,7 +843,8 @@ async fn blob_len_cached(
             return Err(rejected());
         }
         Some(object.payload.len() as u64)
-    } else if let Some(bytes) = get_raw(store, stream_id, hash_kind, oid).await? {
+    } else if let Some(bytes) = archived_member(db, store, stream_id, hash_kind, oid, false).await?
+    {
         if trace_object_storage::verify_declared_oid(hash_kind, "blob", &bytes, oid).is_err() {
             return Err(rejected());
         }
@@ -1045,6 +1145,8 @@ pub(crate) fn verified_tree_entries<'a>(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{HashMap, HashSet};
+
     use git_internal::{
         hash::{HashKind, ObjectHash},
         internal::object::types::ObjectType,
@@ -1198,6 +1300,9 @@ mod tests {
     #[tokio::test]
     async fn quarantine_recovery_rejects_a_missing_or_cross_scope_base() {
         let store = mock_object_storage();
+        let (_dir, db) = migrated_db().await;
+        insert_stream(&db, STREAM_A).await;
+        insert_stream(&db, STREAM_B).await;
         let blob = b"base-blob";
         let blob_oid = oid(HashKind::Sha1, ObjectType::Blob, blob);
         let commit = format!("tree {blob_oid}\n\nmessage\n");
@@ -1216,7 +1321,7 @@ mod tests {
         .await
         .expect("stage commit");
         assert!(
-            require_closure(&store, STREAM_A, "sha1", &objects)
+            require_closure(&db, &store, STREAM_A, "sha1", &objects)
                 .await
                 .is_err(),
             "the tree is not in this quarantine"
@@ -1226,7 +1331,7 @@ mod tests {
             .await
             .expect("other stream");
         assert!(
-            require_closure(&store, STREAM_A, "sha1", &objects)
+            require_closure(&db, &store, STREAM_A, "sha1", &objects)
                 .await
                 .is_err(),
             "another stream is not a base"
@@ -1242,13 +1347,14 @@ mod tests {
             loose("blob", &blob_oid, blob),
             loose("commit", &commit_oid, commit.as_bytes()),
         ];
-        require_closure(&store, STREAM_A, "sha1", &closed)
+        require_closure(&db, &store, STREAM_A, "sha1", &closed)
             .await
             .expect("same quarantine closes the tree");
         put_raw(&store, STREAM_A, "sha1", &blob_oid, blob)
             .await
             .expect("same stream");
-        require_closure(&store, STREAM_A, "sha1", &objects)
+        insert_visible(&db, STREAM_A, &blob_oid).await;
+        require_closure(&db, &store, STREAM_A, "sha1", &objects)
             .await
             .expect("this stream's archived blob closes the tree");
     }
@@ -1681,19 +1787,18 @@ mod tests {
             },
             ceres::traces::auth::PublishAuthority,
             jupiter::{
-                migration::apply_migrations,
                 service::trace_publish_service::TracePublishService,
                 storage::trace_stream_storage::{
                     CommitParentList, ExpectedOldTip, PublishRef, TRACES_REF,
                 },
-                tests::test_db_connection,
             },
         };
 
+        let (_dir, db) = migrated_db().await;
         let store = mock_object_storage();
         let decoy = vec![7u8; TracesProtocolLimits::MAX_METADATA_BYTES as usize + 1];
         let allowed = checkpoint_objects(b"ok", b"{}", None, Some(&decoy));
-        require_closure(&store, STREAM_A, "sha1", &allowed)
+        require_closure(&db, &store, STREAM_A, "sha1", &allowed)
             .await
             .expect("a root metadata.json is not the checkpoint role");
 
@@ -1705,15 +1810,12 @@ mod tests {
         let mut objects = middle;
         objects.extend(tip);
         assert!(
-            require_closure(&store, STREAM_A, "sha1", &objects)
+            require_closure(&db, &store, STREAM_A, "sha1", &objects)
                 .await
                 .is_err(),
             "the middle commit's metadata is over the role limit"
         );
 
-        let dir = tempfile::TempDir::new().expect("temp dir");
-        let db = test_db_connection(dir.path()).await;
-        apply_migrations(&db, true).await.expect("migrations");
         let principal_id = Uuid::new_v4().to_string();
         let target_id = Uuid::new_v4().to_string();
         let now = chrono::Utc::now().fixed_offset();
@@ -2074,5 +2176,387 @@ mod tests {
             .expect("depth within the limit");
         assert_eq!(decoded.object_count(), 3);
         assert!(admission.tree_depth >= 2);
+    }
+
+    async fn migrated_db() -> (tempfile::TempDir, sea_orm::DatabaseConnection) {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let db = crate::jupiter::tests::test_db_connection(dir.path()).await;
+        crate::jupiter::migration::apply_migrations(&db, true)
+            .await
+            .expect("migrations");
+        (dir, db)
+    }
+
+    async fn sql(db: &sea_orm::DatabaseConnection, statement: &str) {
+        use sea_orm::ConnectionTrait;
+        db.execute_unprepared(statement).await.expect("sql");
+    }
+
+    async fn insert_stream(db: &sea_orm::DatabaseConnection, stream_id: &str) {
+        let principal = uuid::Uuid::new_v4();
+        let target = uuid::Uuid::new_v4();
+        let epoch = uuid::Uuid::new_v4();
+        sql(
+            db,
+            &format!("INSERT INTO trace_principal (id) VALUES ('{principal}')"),
+        )
+        .await;
+        sql(
+            db,
+            &format!(
+                "INSERT INTO trace_target (id, target_kind, project_path, active) \
+                 VALUES ('{target}', 'native', '/p/{target}', true)"
+            ),
+        )
+        .await;
+        sql(
+            db,
+            &format!(
+                "INSERT INTO trace_stream (
+                    id, principal_id, target_id, source_repo_id, epoch_id, hash_kind
+                 ) VALUES (
+                    '{stream_id}', '{principal}', '{target}', 'ingest', '{epoch}', 'sha1'
+                 )"
+            ),
+        )
+        .await;
+    }
+
+    async fn insert_visible(db: &sea_orm::DatabaseConnection, stream_id: &str, oid: &str) {
+        let id = uuid::Uuid::new_v4();
+        sql(
+            db,
+            &format!(
+                "INSERT INTO trace_object (id, stream_id, hash_kind, oid, visible) \
+                 VALUES ('{id}', '{stream_id}', 'sha1', '{oid}', true)"
+            ),
+        )
+        .await;
+    }
+
+    async fn storage_state(db: &sea_orm::DatabaseConnection) -> String {
+        use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
+        let row = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT state AS v FROM trace_storage_state".to_owned(),
+            ))
+            .await
+            .expect("state")
+            .expect("state row");
+        row.try_get("", "v").expect("state text")
+    }
+
+    fn empty_walk() -> RoleWalk {
+        RoleWalk {
+            trees: HashMap::new(),
+            blob_lens: HashMap::new(),
+            checked_trees: HashSet::new(),
+            checked_blobs: HashSet::new(),
+        }
+    }
+
+    fn integrity(error: MegaError) -> bool {
+        let text = error.to_string();
+        matches!(error, MegaError::Traces(TracesError::ObjectIntegrity))
+            && !text.contains("postgres://")
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn trace_typed_ingest_reads() {
+        let store = mock_object_storage();
+        let (_dir, db) = migrated_db().await;
+        insert_stream(&db, STREAM_A).await;
+        insert_stream(&db, STREAM_B).await;
+        assert_eq!(storage_state(&db).await, "legacy");
+
+        let blob = b"typed-ingest-blob";
+        let blob_oid = oid(HashKind::Sha1, ObjectType::Blob, blob);
+        let tree_payload = git_entry("100644", "payload.bin", &blob_oid);
+        let tree_oid = oid(HashKind::Sha1, ObjectType::Tree, &tree_payload);
+        put_raw(&store, STREAM_A, "sha1", &blob_oid, blob)
+            .await
+            .expect("blob");
+        put_raw(&store, STREAM_A, "sha1", &tree_oid, &tree_payload)
+            .await
+            .expect("tree");
+        insert_visible(&db, STREAM_A, &blob_oid).await;
+        insert_visible(&db, STREAM_A, &tree_oid).await;
+
+        let links = load_tree_links(
+            &db,
+            &store,
+            STREAM_A,
+            "sha1",
+            20,
+            &HashMap::new(),
+            &tree_oid,
+            true,
+        )
+        .await
+        .expect("legacy tree")
+        .expect("visible tree");
+        assert_eq!(links.len(), 1);
+        assert!(!links[0].is_tree);
+        assert_eq!(links[0].name, b"payload.bin");
+        assert_eq!(links[0].oid, blob_oid);
+        let len = blob_len_cached(
+            &db,
+            &store,
+            STREAM_A,
+            "sha1",
+            &HashMap::new(),
+            &mut empty_walk(),
+            &blob_oid,
+        )
+        .await
+        .expect("legacy blob");
+        assert_eq!(len, Some(blob.len() as u64));
+        let commit = commit_loose(&tree_oid, None);
+        require_closure(&db, &store, STREAM_A, "sha1", &[commit])
+            .await
+            .expect("legacy closure");
+
+        let outsider = b"not-a-member";
+        let outsider_oid = oid(HashKind::Sha1, ObjectType::Blob, outsider);
+        put_raw(&store, STREAM_A, "sha1", &outsider_oid, outsider)
+            .await
+            .expect("unlisted key");
+        assert!(
+            load_tree_links(
+                &db,
+                &store,
+                STREAM_A,
+                "sha1",
+                20,
+                &HashMap::new(),
+                &outsider_oid,
+                false,
+            )
+            .await
+            .expect("non-member tree")
+            .is_none()
+        );
+        assert_eq!(
+            blob_len_cached(
+                &db,
+                &store,
+                STREAM_A,
+                "sha1",
+                &HashMap::new(),
+                &mut empty_walk(),
+                &outsider_oid,
+            )
+            .await
+            .expect("non-member blob"),
+            None
+        );
+        assert!(
+            require_closure(
+                &db,
+                &store,
+                STREAM_A,
+                "sha1",
+                &[commit_loose(&outsider_oid, None)]
+            )
+            .await
+            .is_err()
+        );
+
+        let sealed_body = b"just-written";
+        let sealed_oid = oid(HashKind::Sha1, ObjectType::Blob, sealed_body);
+        put_raw(&store, STREAM_A, "sha1", &sealed_oid, sealed_body)
+            .await
+            .expect("sealed key");
+        require_durable_oids(
+            &db,
+            &store,
+            STREAM_A,
+            "sha1",
+            std::slice::from_ref(&sealed_oid),
+        )
+        .await
+        .expect("sealed durable read");
+        assert!(
+            require_closure(
+                &db,
+                &store,
+                STREAM_A,
+                "sha1",
+                &[commit_loose(&sealed_oid, None)]
+            )
+            .await
+            .is_err(),
+            "a sealed key is not a public closure base"
+        );
+
+        let planted = b"other-stream-or-git-bytes";
+        put_raw(&store, STREAM_B, "sha1", &blob_oid, planted)
+            .await
+            .expect("other stream");
+        use crate::{
+            jupiter::utils::into_obj_stream::IntoObjectStream,
+            orbit_api::object_storage::{ObjectKey, ObjectMeta, ObjectNamespace},
+        };
+        store
+            .inner
+            .put_stream(
+                &ObjectKey {
+                    namespace: ObjectNamespace::Git,
+                    key: blob_oid.clone(),
+                },
+                planted.to_vec().into_stream(),
+                ObjectMeta {
+                    size: planted.len() as i64,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("git namespace");
+        sql(
+            &db,
+            "UPDATE trace_storage_state SET state = 'active' WHERE singleton",
+        )
+        .await;
+        assert_eq!(storage_state(&db).await, "active");
+
+        assert!(
+            load_tree_links(
+                &db,
+                &store,
+                STREAM_A,
+                "sha1",
+                20,
+                &HashMap::new(),
+                &tree_oid,
+                true,
+            )
+            .await
+            .err()
+            .is_some_and(integrity),
+            "active tree is closed"
+        );
+        assert!(integrity(
+            blob_len_cached(
+                &db,
+                &store,
+                STREAM_A,
+                "sha1",
+                &HashMap::new(),
+                &mut empty_walk(),
+                &blob_oid,
+            )
+            .await
+            .expect_err("active blob")
+        ));
+        assert!(integrity(
+            require_closure(
+                &db,
+                &store,
+                STREAM_A,
+                "sha1",
+                &[commit_loose(&tree_oid, None)]
+            )
+            .await
+            .expect_err("active closure")
+        ));
+        assert!(integrity(
+            require_durable_oids(
+                &db,
+                &store,
+                STREAM_A,
+                "sha1",
+                std::slice::from_ref(&blob_oid),
+            )
+            .await
+            .expect_err("active durable")
+        ));
+        let non_member = require_closure(
+            &db,
+            &store,
+            STREAM_A,
+            "sha1",
+            &[commit_loose(&outsider_oid, None)],
+        )
+        .await
+        .expect_err("active non-member");
+        assert!(matches!(
+            non_member,
+            MegaError::Traces(TracesError::InvalidParameter)
+        ));
+        assert_eq!(
+            get_raw(&store, STREAM_B, "sha1", &blob_oid)
+                .await
+                .expect("other stream remains"),
+            Some(planted.to_vec())
+        );
+        assert_eq!(
+            get_raw(&store, STREAM_A, "sha1", &blob_oid)
+                .await
+                .expect("same stream key remains"),
+            Some(blob.to_vec())
+        );
+        assert_eq!(storage_state(&db).await, "active");
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        let mut stack = vec![root];
+        while let Some(dir) = stack.pop() {
+            for entry in std::fs::read_dir(&dir).expect("src") {
+                let entry = entry.expect("entry");
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else if path.extension().is_some_and(|ext| ext == "rs") {
+                    files.push(path);
+                }
+            }
+        }
+        let mentions = |name: &str| -> Vec<String> {
+            files
+                .iter()
+                .filter_map(|path| {
+                    let text = std::fs::read_to_string(path).expect("source");
+                    text.contains(name).then(|| {
+                        path.strip_prefix(env!("CARGO_MANIFEST_DIR"))
+                            .expect("prefix")
+                            .to_string_lossy()
+                            .replace('\\', "/")
+                    })
+                })
+                .collect()
+        };
+        let mut durable = mentions("require_durable_oids");
+        let mut closure = mentions("require_closure");
+        let mut trees = mentions("load_tree_links");
+        let mut blobs = mentions("blob_len_cached");
+        durable.sort();
+        closure.sort();
+        trees.sort();
+        blobs.sort();
+        assert_eq!(
+            durable,
+            vec![
+                "src/ceres/traces/ingest.rs".to_owned(),
+                "src/jupiter/service/trace_publish_service.rs".to_owned(),
+            ]
+        );
+        assert_eq!(closure, durable);
+        assert_eq!(trees, vec!["src/ceres/traces/ingest.rs".to_owned()]);
+        assert_eq!(blobs, trees);
+        let publish = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src/jupiter/service/trace_publish_service.rs"),
+        )
+        .expect("publish service");
+        let quarantine = publish
+            .find("pub async fn publish_quarantine")
+            .expect("helper");
+        assert!(publish[..quarantine].contains("#[cfg(test)]"));
+        assert!(!publish[..quarantine].contains("require_durable_oids"));
+        assert!(!publish[..quarantine].contains("require_closure"));
+        assert!(!publish[..quarantine].contains("load_tree_links"));
+        assert!(!publish[..quarantine].contains("blob_len_cached"));
     }
 }

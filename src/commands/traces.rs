@@ -1,6 +1,7 @@
 //! `mega2 traces` maintenance commands. Later traces maintenance commands
 //! register another sibling under this parent. This command never generates a
-//! default config.
+//! default config. Process startup does not call `traces storage import` or
+//! `traces storage record-recovery`.
 
 #[path = "traces_credentials.rs"]
 mod traces_credentials;
@@ -10,9 +11,17 @@ mod traces_purge;
 mod traces_search_index;
 #[path = "traces_target.rs"]
 mod traces_target;
+#[path = "traces_typed_storage.rs"]
+mod traces_typed_storage;
 
 use clap::{ArgMatches, Command};
 use sea_orm_migration::MigratorTrait;
+#[cfg(test)]
+pub(crate) use traces_typed_storage::{
+    AdmissionSet, admission_reconcile, admission_set, admission_set_from_args,
+    admission_set_volume,
+    cli as storage_cli, import_limits, production_begin_gate, read_evidence_fd,
+};
 
 use crate::{
     commands::{CommandContext, require_config, unknown_subcommand},
@@ -20,7 +29,7 @@ use crate::{
     config::{DbConfig, loader::ConfigSource},
     jupiter::{
         migration::Migrator,
-        service::{trace_index_worker::TraceIndexWorker, trace_object_service::TraceObjectService},
+        service::trace_index_worker::TraceIndexWorker,
         storage::{
             init::{postgres_connection, read_only_database_connection},
             object_storage::build_object_storage,
@@ -39,6 +48,7 @@ pub fn cli() -> Command {
         .subcommand(traces_purge::prepare_cli())
         .subcommand(traces_purge::cli())
         .subcommand(rebuild_index_cli())
+        .subcommand(traces_typed_storage::cli())
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -50,6 +60,7 @@ pub(crate) async fn exec(ctx: CommandContext, args: &ArgMatches) -> MegaResult {
         Some(("rebuild-index", sub)) => rebuild_index(ctx, sub).await,
         Some(("prepare-legacy-capture", sub)) => traces_purge::prepare(ctx, sub).await,
         Some(("purge-legacy-capture", sub)) => traces_purge::exec(ctx, sub).await,
+        Some(("storage", sub)) => traces_typed_storage::exec(ctx, sub).await,
         Some((cmd, _)) => Err(unknown_subcommand(cmd)),
         None => Err(unknown_subcommand("traces")),
     }
@@ -75,6 +86,8 @@ fn rebuild_index_cli() -> Command {
         )
 }
 
+/// Replay one stream through the projection store. Live indexing and this
+/// command share that reader, including transcript parts.
 async fn rebuild_index(ctx: CommandContext, args: &ArgMatches) -> MegaResult {
     let source = ctx.config_summary.as_ref().map(|summary| summary.source);
     let config = require_config(ctx, "traces rebuild-index")?;
@@ -92,8 +105,11 @@ async fn rebuild_index(ctx: CommandContext, args: &ArgMatches) -> MegaResult {
     ensure_schema_current(&config.database).await?;
 
     let db = postgres_connection(&config.database).await?;
-    let objects = TraceObjectService::new(build_object_storage(&config.object_storage).await?);
-    let worker = TraceIndexWorker::new(db.clone(), objects);
+    let worker = TraceIndexWorker::production(
+        db.clone(),
+        build_object_storage(&config.object_storage).await?,
+        crate::jupiter::storage::trace_storage_state_storage::PRODUCTION_TYPED_WRITE_MODE,
+    );
     let snapshot = worker.rebuild_snapshot(&stream_id).await?;
     println!(
         "rebuild snapshot: stream={stream_id} index_version={index_version} accepted_seq={} indexed_seq={}",

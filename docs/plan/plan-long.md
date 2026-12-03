@@ -1,4 +1,4 @@
-**2026-11-29 13:45:32 UTC 新计划索引：** [`plan-20261129.md`](plan-20261129.md) 规划 Traces 类型化对象与 blob 元数据迁入 PostgreSQL，blob 正文沿用对象存储，保留独立 stream 授权与代码 clone 隔离。当前仅计划编制，Codex / Claude 双评待完成，产品实现未启动；不改 PT-17 原交付与延后项的历史状态。
+**2026-11-30 新计划索引：** [`plan-20261129.md`](plan-20261129.md) 规划 Traces 类型化对象与 blob 元数据迁入 PostgreSQL，blob 正文沿用对象存储，保留独立 stream 授权与代码 clone 隔离。当前仅计划编制，R1–R92 均 FAIL，R93 未形成双评通过，R94 双评 FAIL，R95 未形成双评通过，R96 双评 FAIL，R97 双评 FAIL，R98 双评 FAIL，R99 双评 FAIL，R100 双评 FAIL，R101 未形成双评通过，R102 未形成双评通过，R103 双评 FAIL，R104 双评 FAIL，R105 双评 FAIL，R106 双评 FAIL，R107 未形成双评通过，R108 双评 FAIL，R109 未形成双评通过，R110 双评 FAIL，R111 双评 FAIL，R112 双评 FAIL，R53 外部轮已取消且不作为准入，当前修订待 R113 双评，产品实现未启动。不改 PT-17 原交付与延后项的历史状态。 2026-12-03：本地产品实现完成，生产常量已切 TypedV2；TRB-42/TRB-08 以“无生产服务”显式 N/A 收口。
 
 **2026-11-27 `plan-20261015.md` 完全关闭：** Libra `1a221a78` 已闭合 `DEP-TR-FINAL-LTR08`（LTR-08/09 `done/complete`、live 25/25、main D `43598604901`）；Mega2 `plan-20261015.md` 138/142 非延后卡全 `done/complete`（4 张 FIX3 依 `DEFER-TR-FIX3-AC` 具名延后），`兼容与文档收口` 8/8 与 `完成判据` 10/10 已勾选，计划正式关闭；PT-17 仅留长期延后项 `DEFER-MTR-01..04`。
 

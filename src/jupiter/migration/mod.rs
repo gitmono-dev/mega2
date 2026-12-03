@@ -171,6 +171,13 @@ mod m20261129_000300_github_sync_outbox_fifo_lease;
 mod m20261129_000400_github_sync_cursor;
 mod m20261129_000500_github_sync_intent;
 mod m20261129_000700_rename_idx_mr_path_link;
+mod m20261202_000100_trace_typed_objects;
+mod m20261202_000200_trace_typed_object_immutable;
+mod m20261202_000300_trace_typed_storage_state;
+mod m20261202_000400_trace_typed_activation;
+mod m20261202_000500_trace_typed_fence_hardening;
+mod m20261202_000600_trace_typed_admission;
+mod m20261202_000700_trace_typed_reservation;
 pub(crate) mod qualified_native_runtime_upgrade;
 mod runner;
 pub mod traces_maintenance;
@@ -381,6 +388,13 @@ impl MigratorTrait for Migrator {
             Box::new(m20261129_000500_github_sync_intent::Migration),
             Box::new(m20261128_000100_drop_bot_tables::Migration),
             Box::new(m20261129_000700_rename_idx_mr_path_link::Migration),
+            Box::new(m20261202_000100_trace_typed_objects::Migration),
+            Box::new(m20261202_000200_trace_typed_object_immutable::Migration),
+            Box::new(m20261202_000300_trace_typed_storage_state::Migration),
+            Box::new(m20261202_000400_trace_typed_activation::Migration),
+            Box::new(m20261202_000500_trace_typed_fence_hardening::Migration),
+            Box::new(m20261202_000600_trace_typed_admission::Migration),
+            Box::new(m20261202_000700_trace_typed_reservation::Migration),
         ]
     }
 }
@@ -1394,6 +1408,11 @@ mod tests {
             "m20261129_000500_github_sync_intent",
             "m20261128_000100_drop_bot_tables",
             "m20261129_000700_rename_idx_mr_path_link",
+            "m20261202_000100_trace_typed_objects",
+            "m20261202_000200_trace_typed_object_immutable",
+            "m20261202_000300_trace_typed_storage_state",
+            "m20261202_000400_trace_typed_activation",
+            "m20261202_000500_trace_typed_fence_hardening",
         ]
         .map(str::to_owned);
         assert_eq!(
@@ -3108,6 +3127,1590 @@ mod tests {
                 .try_get::<Option<String>>("", "in_flight_remote_old")
                 .unwrap(),
             None
+        );
+    }
+
+    const TRACE_TYPED_OBJECTS_MIGRATION: &str = "m20261202_000100_trace_typed_objects";
+
+    async fn trace_git_object_is_base_table(db: &sea_orm::DatabaseConnection) -> bool {
+        scalar_bool(
+            db,
+            "SELECT EXISTS (
+                SELECT 1 FROM information_schema.tables
+                WHERE table_schema = current_schema()
+                  AND table_name = 'trace_git_object'
+                  AND table_type = 'BASE TABLE'
+            ) AS v",
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn trace_typed_object_schema() {
+        use crate::jupiter::storage::trace_typed_storage::{insert_git_object, read_git_object};
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_db_connection(temp.path()).await;
+        apply_migrations(&db, false)
+            .await
+            .expect("migrations apply");
+        assert!(
+            trace_git_object_is_base_table(&db).await,
+            "trace_git_object must exist"
+        );
+        assert!(
+            scalar_bool(
+                &db,
+                "SELECT EXISTS (
+                    SELECT 1
+                    FROM pg_index i
+                    JOIN pg_class c ON c.oid = i.indrelid
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    JOIN pg_constraint k ON k.conindid = i.indexrelid
+                    WHERE n.nspname = current_schema()
+                      AND c.relname = 'trace_git_object'
+                      AND i.indisprimary
+                      AND k.conname = 'trace_git_object_identity'
+                      AND k.contype = 'p'
+                ) AS v"
+            )
+            .await,
+            "identity primary key must be (stream_id, hash_kind, oid)"
+        );
+
+        let commit_payload = b"tree-body\0tail".to_vec();
+        let commit_oid = "a".repeat(64);
+        let stored = insert_git_object(
+            &db,
+            "stream-a",
+            "sha256",
+            &commit_oid,
+            "commit",
+            commit_payload.len() as i64,
+            Some(commit_payload.clone()),
+        )
+        .await
+        .expect("commit insert");
+        assert_eq!(stored.raw_bytes.as_deref(), Some(commit_payload.as_slice()));
+        let read = read_git_object(&db, "stream-a", "sha256", &commit_oid)
+            .await
+            .expect("commit read")
+            .expect("commit row");
+        assert_eq!(read.raw_bytes.as_deref(), Some(commit_payload.as_slice()));
+        assert_eq!(
+            scalar_i64(
+                &db,
+                "SELECT octet_length(raw_bytes)::bigint AS v FROM trace_git_object
+                 WHERE stream_id = 'stream-a' AND hash_kind = 'sha256'
+                   AND object_type = 'commit'"
+            )
+            .await,
+            commit_payload.len() as i64
+        );
+
+        let empty = insert_git_object(
+            &db,
+            "stream-a",
+            "sha1",
+            &"b".repeat(40),
+            "tree",
+            0,
+            Some(vec![]),
+        )
+        .await
+        .expect("empty tree");
+        assert_eq!(empty.raw_bytes.as_deref(), Some(&[][..]));
+        assert_eq!(empty.size_bytes, 0);
+        assert_eq!(
+            scalar_i64(
+                &db,
+                "SELECT octet_length(raw_bytes)::bigint AS v FROM trace_git_object
+                 WHERE object_type = 'tree'"
+            )
+            .await,
+            0
+        );
+
+        let blob = insert_git_object(&db, "stream-a", "blake3", &"c".repeat(64), "blob", 12, None)
+            .await
+            .expect("blob insert");
+        assert!(blob.raw_bytes.is_none());
+        assert!(
+            scalar_bool(
+                &db,
+                "SELECT (raw_bytes IS NULL) AS v FROM trace_git_object
+                 WHERE object_type = 'blob'"
+            )
+            .await
+        );
+
+        insert_git_object(
+            &db,
+            "stream-b",
+            "sha256",
+            &commit_oid,
+            "commit",
+            commit_payload.len() as i64,
+            Some(commit_payload.clone()),
+        )
+        .await
+        .expect("same oid in another stream");
+        assert!(
+            insert_git_object(
+                &db,
+                "stream-a",
+                "sha256",
+                &commit_oid,
+                "commit",
+                commit_payload.len() as i64,
+                Some(commit_payload),
+            )
+            .await
+            .is_err(),
+            "primary key (stream_id, hash_kind, oid) must be unique"
+        );
+
+        assert!(
+            insert_git_object(
+                &db,
+                "stream-a",
+                "sha256",
+                &"d".repeat(64),
+                "tag",
+                1,
+                Some(vec![1])
+            )
+            .await
+            .is_err(),
+            "object_type tag must be rejected"
+        );
+        assert!(
+            insert_git_object(
+                &db,
+                "stream-a",
+                "sha256",
+                &"D".repeat(64),
+                "commit",
+                1,
+                Some(vec![1]),
+            )
+            .await
+            .is_err(),
+            "uppercase oid must be rejected"
+        );
+        assert!(
+            insert_git_object(
+                &db,
+                "stream-a",
+                "sha1",
+                &"e".repeat(64),
+                "commit",
+                1,
+                Some(vec![1]),
+            )
+            .await
+            .is_err(),
+            "sha1 oid length must be 40"
+        );
+        assert!(
+            insert_git_object(
+                &db,
+                "stream-a",
+                "sha256",
+                &"e".repeat(40),
+                "commit",
+                1,
+                Some(vec![1]),
+            )
+            .await
+            .is_err(),
+            "sha256 oid length must be 64"
+        );
+        assert!(
+            insert_git_object(
+                &db,
+                "stream-a",
+                "md5",
+                &"e".repeat(32),
+                "commit",
+                1,
+                Some(vec![1]),
+            )
+            .await
+            .is_err(),
+            "hash_kind outside HashKind must be rejected"
+        );
+        assert!(
+            insert_git_object(
+                &db,
+                "stream-a",
+                "sha256",
+                &"f".repeat(64),
+                "blob",
+                4,
+                Some(vec![1, 2, 3, 4])
+            )
+            .await
+            .is_err(),
+            "blob raw must stay null"
+        );
+        assert!(
+            insert_git_object(
+                &db,
+                "stream-a",
+                "sha256",
+                &"1".repeat(64),
+                "commit",
+                2,
+                Some(vec![1])
+            )
+            .await
+            .is_err(),
+            "commit octet_length must equal size_bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn trace_typed_object_schema_failed_up_retry() {
+        use crate::jupiter::tests::test_blank_db_connection;
+
+        {
+            let temp = tempfile::TempDir::new().expect("temp dir");
+            let db = test_blank_db_connection(temp.path()).await;
+            apply_migrations(&db, false)
+                .await
+                .expect("empty database up");
+            assert!(
+                trace_git_object_is_base_table(&db).await,
+                "empty database up must create trace_git_object"
+            );
+        }
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_blank_db_connection(temp.path()).await;
+        let all = Migrator::migrations();
+        let target_idx = all
+            .iter()
+            .position(|migration| migration.name() == TRACE_TYPED_OBJECTS_MIGRATION)
+            .expect("typed object migration registered");
+        Migrator::up(&db, Some(target_idx as u32))
+            .await
+            .expect("apply migrations that already exist");
+
+        let principal_id = "11111111-1111-4111-8111-111111111111";
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO trace_principal (id) VALUES ($1)",
+            [principal_id.into()],
+        ))
+        .await
+        .expect("seed existing principal");
+        let before = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT id, created_at::text AS created_at
+                 FROM trace_principal WHERE id = $1",
+                [principal_id.into()],
+            ))
+            .await
+            .unwrap()
+            .expect("seeded principal");
+        let before_id: String = before.try_get("", "id").unwrap();
+        let before_created: String = before.try_get("", "created_at").unwrap();
+
+        db.execute_unprepared("CREATE VIEW trace_git_object AS SELECT 1 AS dummy")
+            .await
+            .expect("inject colliding view");
+        assert!(
+            apply_migrations(&db, false).await.is_err(),
+            "colliding view must fail typed object migration"
+        );
+        let during = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT id, created_at::text AS created_at
+                 FROM trace_principal WHERE id = $1",
+                [principal_id.into()],
+            ))
+            .await
+            .unwrap()
+            .expect("principal after failed up");
+        assert_eq!(during.try_get::<String>("", "id").unwrap(), before_id);
+        assert_eq!(
+            during.try_get::<String>("", "created_at").unwrap(),
+            before_created
+        );
+
+        db.execute_unprepared("DROP VIEW trace_git_object")
+            .await
+            .expect("drop colliding view");
+        apply_migrations(&db, false)
+            .await
+            .expect("existing database up");
+        assert!(
+            trace_git_object_is_base_table(&db).await,
+            "retry must create the typed object table"
+        );
+        let after = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "SELECT id, created_at::text AS created_at
+                 FROM trace_principal WHERE id = $1",
+                [principal_id.into()],
+            ))
+            .await
+            .unwrap()
+            .expect("principal after existing up");
+        assert_eq!(after.try_get::<String>("", "id").unwrap(), before_id);
+        assert_eq!(
+            after.try_get::<String>("", "created_at").unwrap(),
+            before_created,
+            "existing rows must be unchanged"
+        );
+        assert_eq!(
+            scalar_i64(&db, "SELECT count(*) AS v FROM trace_principal").await,
+            1
+        );
+    }
+
+    const TRACE_TYPED_IMMUTABLE_MIGRATION: &str = "m20261202_000200_trace_typed_object_immutable";
+
+    async fn assert_typed_object_immutable(db: &sea_orm::DatabaseConnection) {
+        use chrono::Utc;
+        use sea_orm::{ActiveModelTrait, Set};
+        use uuid::Uuid;
+
+        use crate::{
+            callisto::{trace_object, trace_principal, trace_stream, trace_target},
+            jupiter::storage::trace_typed_storage::{insert_git_object, is_immutable_rejection},
+        };
+
+        let defs = catalog_strings(
+            db,
+            "SELECT pg_get_triggerdef(t.oid) AS v
+             FROM pg_trigger t
+             JOIN pg_class c ON c.oid = t.tgrelid
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             WHERE n.nspname = current_schema()
+               AND c.relname = 'trace_git_object'
+               AND NOT t.tgisinternal
+             ORDER BY t.tgname"
+                .to_owned(),
+        )
+        .await;
+        assert!(
+            defs.iter().any(|def| {
+                (def.contains("BEFORE UPDATE OR DELETE") || def.contains("BEFORE DELETE OR UPDATE"))
+                    && def.contains("trace_git_object_immutable")
+                    && !def.contains(" OF ")
+            }),
+            "update trigger must cover every column: {defs:?}"
+        );
+        assert!(
+            defs.iter()
+                .any(|def| def.contains("BEFORE TRUNCATE") && def.contains("FOR EACH STATEMENT")),
+            "truncate trigger missing: {defs:?}"
+        );
+
+        let oid = "a".repeat(64);
+        let payload = b"commit-bytes".to_vec();
+        insert_git_object(
+            db,
+            "stream-imm",
+            "sha256",
+            &oid,
+            "commit",
+            payload.len() as i64,
+            Some(payload.clone()),
+        )
+        .await
+        .expect("typed insert");
+        let again = insert_git_object(
+            db,
+            "stream-imm",
+            "sha256",
+            &oid,
+            "commit",
+            payload.len() as i64,
+            Some(payload),
+        )
+        .await
+        .expect_err("identical insert stays a key conflict");
+        assert!(
+            !is_immutable_rejection(&again),
+            "identical insert must not raise the immutable trigger: {again}"
+        );
+
+        for sql in [
+            "UPDATE trace_git_object SET size_bytes = 0 WHERE stream_id = 'stream-imm'",
+            "UPDATE trace_git_object SET oid = 'b' WHERE stream_id = 'stream-imm'",
+            "UPDATE trace_git_object SET object_type = 'tree' WHERE stream_id = 'stream-imm'",
+            "DELETE FROM trace_git_object WHERE stream_id = 'stream-imm'",
+            "TRUNCATE trace_git_object",
+        ] {
+            let err = db.execute_unprepared(sql).await.expect_err(sql);
+            assert!(is_immutable_rejection(&err), "{sql} -> {err}");
+        }
+
+        let principal_id = Uuid::new_v4().to_string();
+        let target_id = Uuid::new_v4().to_string();
+        let now = Utc::now().fixed_offset();
+        trace_principal::ActiveModel {
+            id: Set(principal_id.clone()),
+            created_at: Set(now),
+        }
+        .insert(db)
+        .await
+        .expect("legacy principal");
+        trace_target::ActiveModel {
+            id: Set(target_id.clone()),
+            target_kind: Set("native".to_owned()),
+            project_path: Set(format!("/team/{target_id}")),
+            backing_import_repo_id: Set(None),
+            active: Set(true),
+            created_at: Set(now),
+        }
+        .insert(db)
+        .await
+        .expect("legacy target");
+        let stream_id = trace_stream::ActiveModel {
+            id: Set(Uuid::new_v4().to_string()),
+            principal_id: Set(principal_id),
+            target_id: Set(target_id),
+            source_repo_id: Set("source-opaque".to_owned()),
+            epoch_id: Set(Uuid::new_v4().to_string()),
+            hash_kind: Set("sha256".to_owned()),
+            tip_oid: Set(None),
+            created_at: Set(now),
+        }
+        .insert(db)
+        .await
+        .expect("legacy stream")
+        .id;
+        let legacy_oid = "0123456789abcdef0123456789abcdef01234567";
+        let legacy = trace_object::ActiveModel {
+            id: Set(Uuid::new_v4().to_string()),
+            stream_id: Set(stream_id.clone()),
+            hash_kind: Set("sha1".to_owned()),
+            oid: Set(legacy_oid.to_owned()),
+            visible: Set(false),
+            created_at: Set(now),
+        }
+        .insert(db)
+        .await
+        .expect("legacy object")
+        .id;
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE trace_object SET visible = true WHERE id = $1",
+            [legacy.clone().into()],
+        ))
+        .await
+        .expect("legacy update");
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "DELETE FROM trace_object WHERE id = $1",
+            [legacy.into()],
+        ))
+        .await
+        .expect("legacy delete");
+    }
+
+    #[tokio::test]
+    async fn trace_typed_object_immutable_ddl() {
+        use crate::jupiter::tests::test_blank_db_connection;
+
+        {
+            let temp = tempfile::TempDir::new().expect("temp dir");
+            let db = test_blank_db_connection(temp.path()).await;
+            apply_migrations(&db, false)
+                .await
+                .expect("empty database up");
+            assert_typed_object_immutable(&db).await;
+        }
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_blank_db_connection(temp.path()).await;
+        let all = Migrator::migrations();
+        let target_idx = all
+            .iter()
+            .position(|migration| migration.name() == TRACE_TYPED_IMMUTABLE_MIGRATION)
+            .expect("immutable migration registered");
+        Migrator::up(&db, Some(target_idx as u32))
+            .await
+            .expect("apply prior migrations");
+        db.execute_unprepared("CREATE VIEW trace_git_object_immutable AS SELECT 1 AS dummy")
+            .await
+            .expect("inject colliding view");
+        assert!(
+            apply_migrations(&db, false).await.is_err(),
+            "colliding view must fail the immutable migration"
+        );
+        db.execute_unprepared("DROP VIEW trace_git_object_immutable")
+            .await
+            .expect("drop colliding view");
+        apply_migrations(&db, false).await.expect("failed-up retry");
+        let err = db
+            .execute_unprepared(
+                "INSERT INTO trace_git_object (stream_id, hash_kind, oid, object_type, size_bytes, raw_bytes)
+                 VALUES ('stream-retry', 'sha1', '0123456789abcdef0123456789abcdef01234567', 'tree', 0, '')",
+            )
+            .await
+            .expect("insert after retry");
+        let _ = err;
+        let deleted = db
+            .execute_unprepared("DELETE FROM trace_git_object WHERE stream_id = 'stream-retry'")
+            .await
+            .expect_err("delete after retry");
+        assert!(
+            crate::jupiter::storage::trace_typed_storage::is_immutable_rejection(&deleted),
+            "{deleted}"
+        );
+    }
+
+    const TRACE_STORAGE_STATE_MIGRATION: &str = "m20261202_000300_trace_typed_storage_state";
+
+    async fn migrated_db() -> sea_orm::DatabaseConnection {
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_db_connection(temp.path()).await;
+        apply_migrations(&db, false)
+            .await
+            .expect("migrations apply");
+        db
+    }
+
+    #[tokio::test]
+    async fn trace_typed_storage_state_schema() {
+        let db = migrated_db().await;
+        assert_eq!(
+            scalar_i64(&db, "SELECT count(*) AS v FROM trace_storage_state").await,
+            1,
+            "storage state is a singleton"
+        );
+        assert!(
+            scalar_bool(
+                &db,
+                "SELECT (state = 'legacy') AS v FROM trace_storage_state"
+            )
+            .await,
+            "initial state is legacy"
+        );
+        assert!(
+            db.execute_unprepared(
+                "INSERT INTO trace_storage_state (singleton, state) VALUES (true, 'legacy')",
+            )
+            .await
+            .is_err(),
+            "a second singleton row is rejected"
+        );
+        assert!(
+            db.execute_unprepared("UPDATE trace_storage_state SET state = 'paused'")
+                .await
+                .is_err(),
+            "state outside the four values is rejected"
+        );
+        for state in ["importing", "ready", "active", "legacy"] {
+            db.execute_raw(Statement::from_sql_and_values(
+                DbBackend::Postgres,
+                "UPDATE trace_storage_state SET state = $1",
+                [state.into()],
+            ))
+            .await
+            .unwrap_or_else(|_| panic!("state {state} is one of the four"));
+        }
+        let digest = "ab".repeat(32);
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE trace_storage_state
+             SET journal_watermark = decode($1, 'hex'),
+                 journal_count = 3,
+                 visible_watermark = decode($1, 'hex'),
+                 visible_count = 4",
+            [digest.clone().into()],
+        ))
+        .await
+        .expect("watermark columns accept ADR-TRB-03 digests and counts");
+        assert_eq!(
+            scalar_i64(&db, "SELECT journal_count AS v FROM trace_storage_state").await,
+            3
+        );
+        assert_eq!(
+            scalar_i64(&db, "SELECT visible_count AS v FROM trace_storage_state").await,
+            4
+        );
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO trace_typed_recovery (
+                maintenance_id, db_backup_digest, object_backup_digest, recovery_result,
+                journal_watermark, journal_count, visible_watermark, visible_count
+             ) VALUES ($1, decode($2, 'hex'), decode($2, 'hex'), 'success',
+                       decode($2, 'hex'), 3, decode($2, 'hex'), 4)",
+            ["maint-1".into(), digest.into()],
+        ))
+        .await
+        .expect("recovery record stores maintenance id, backup digests, result, watermark");
+        assert!(
+            scalar_bool(
+                &db,
+                "SELECT (recovery_result = 'success' AND journal_count = 3 AND visible_count = 4) AS v
+                 FROM trace_typed_recovery WHERE maintenance_id = 'maint-1'"
+            )
+            .await
+        );
+    }
+
+    #[tokio::test]
+    async fn trace_typed_storage_cursor_schema() {
+        let db = migrated_db().await;
+        let columns = catalog_strings(
+            &db,
+            "SELECT a.attname AS v
+             FROM pg_index i
+             JOIN pg_class c ON c.oid = i.indrelid
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) ON true
+             JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum
+             WHERE n.nspname = current_schema()
+               AND c.relname = 'trace_typed_import_cursor'
+               AND i.indisprimary
+             ORDER BY k.ord"
+                .to_owned(),
+        )
+        .await;
+        assert_eq!(
+            columns,
+            vec![
+                "stream_id".to_owned(),
+                "hash_kind".to_owned(),
+                "oid".to_owned()
+            ]
+        );
+        let collations = catalog_strings(
+            &db,
+            "SELECT col.collname AS v
+             FROM pg_attribute a
+             JOIN pg_class c ON c.oid = a.attrelid
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             JOIN pg_collation col ON col.oid = a.attcollation
+             WHERE n.nspname = current_schema()
+               AND c.relname = 'trace_typed_import_cursor'
+               AND a.attname IN ('stream_id', 'hash_kind', 'oid')
+             ORDER BY a.attnum"
+                .to_owned(),
+        )
+        .await;
+        assert_eq!(
+            collations,
+            vec!["C".to_owned(), "C".to_owned(), "C".to_owned()]
+        );
+    }
+
+    #[tokio::test]
+    async fn trace_typed_storage_state_failed_up_retry() {
+        use crate::jupiter::tests::test_blank_db_connection;
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_blank_db_connection(temp.path()).await;
+        let all = Migrator::migrations();
+        let target_idx = all
+            .iter()
+            .position(|migration| migration.name() == TRACE_STORAGE_STATE_MIGRATION)
+            .expect("storage state migration registered");
+        Migrator::up(&db, Some(target_idx as u32))
+            .await
+            .expect("apply prior migrations");
+        db.execute_unprepared("CREATE VIEW trace_storage_state AS SELECT 1 AS dummy")
+            .await
+            .expect("inject colliding view");
+        assert!(
+            apply_migrations(&db, false).await.is_err(),
+            "colliding view must fail storage-state migration"
+        );
+        db.execute_unprepared("DROP VIEW trace_storage_state")
+            .await
+            .expect("drop colliding view");
+        apply_migrations(&db, false).await.expect("failed-up retry");
+        assert_eq!(
+            scalar_i64(&db, "SELECT count(*) AS v FROM trace_storage_state").await,
+            1
+        );
+        assert!(
+            scalar_bool(
+                &db,
+                "SELECT (state = 'legacy') AS v FROM trace_storage_state"
+            )
+            .await,
+            "failed-up retry leaves storage state at legacy"
+        );
+    }
+
+    const TRACE_ACTIVATION_MIGRATION: &str = "m20261202_000400_trace_typed_activation";
+
+    async fn activation_fence_schema(db: &sea_orm::DatabaseConnection) -> Vec<String> {
+        let mut schema = catalog_strings(
+            db,
+            "SELECT pg_get_functiondef(p.oid) AS v
+             FROM pg_proc p
+             JOIN pg_namespace n ON n.oid = p.pronamespace
+             WHERE n.nspname = current_schema()
+               AND p.proname = 'trace_typed_activation_fence'"
+                .to_owned(),
+        )
+        .await;
+        schema.extend(
+            catalog_strings(
+                db,
+                "SELECT c.relname || ' ' || pg_get_triggerdef(t.oid) AS v
+                 FROM pg_trigger t
+                 JOIN pg_class c ON c.oid = t.tgrelid
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 JOIN pg_proc p ON p.oid = t.tgfoid
+                 WHERE n.nspname = current_schema()
+                   AND p.proname = 'trace_typed_activation_fence'
+                   AND NOT t.tgisinternal
+                 ORDER BY c.relname, t.tgname"
+                    .to_owned(),
+            )
+            .await,
+        );
+        schema
+    }
+
+    #[tokio::test]
+    async fn trace_typed_activation_ddl() {
+        use crate::jupiter::tests::test_blank_db_connection;
+
+        let clean = tempfile::TempDir::new().expect("temp dir");
+        let clean_db = test_blank_db_connection(clean.path()).await;
+        apply_migrations(&clean_db, false)
+            .await
+            .expect("empty database up");
+        let clean_schema = normalize_activation_schema(&clean_db).await;
+        assert_eq!(
+            clean_schema.len(),
+            10,
+            "function plus nine statement triggers"
+        );
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_blank_db_connection(temp.path()).await;
+        let all = Migrator::migrations();
+        let target_idx = all
+            .iter()
+            .position(|migration| migration.name() == TRACE_ACTIVATION_MIGRATION)
+            .expect("activation migration registered");
+        Migrator::up(&db, Some(target_idx as u32))
+            .await
+            .expect("apply prior migrations");
+        db.execute_unprepared("CREATE VIEW trace_typed_activation_fence AS SELECT 1 AS dummy")
+            .await
+            .expect("inject colliding view");
+        assert!(
+            apply_migrations(&db, false).await.is_err(),
+            "colliding view must fail activation migration"
+        );
+        db.execute_unprepared("DROP VIEW trace_typed_activation_fence")
+            .await
+            .expect("drop colliding view");
+        apply_migrations(&db, false).await.expect("failed-up retry");
+        assert_eq!(
+            normalize_activation_schema(&db).await,
+            clean_schema,
+            "failed-up retry schema equals the first successful up"
+        );
+    }
+
+    async fn normalize_activation_schema(db: &sea_orm::DatabaseConnection) -> Vec<String> {
+        let schema_name = scalar_string(db, "SELECT current_schema() AS v").await;
+        activation_fence_schema(db)
+            .await
+            .into_iter()
+            .map(|item| item.replace(&schema_name, "schema"))
+            .collect()
+    }
+
+    async fn scalar_string(db: &sea_orm::DatabaseConnection, sql: &str) -> String {
+        db.query_one_raw(Statement::from_string(DbBackend::Postgres, sql))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get("", "v")
+            .unwrap()
+    }
+
+    const TRACE_FENCE_HARDENING_MIGRATION: &str = "m20261202_000500_trace_typed_fence_hardening";
+
+    async fn hardened_fence_schema(db: &sea_orm::DatabaseConnection) -> Vec<String> {
+        let mut schema = catalog_strings(
+            db,
+            "SELECT pg_get_functiondef(p.oid) AS v
+             FROM pg_proc p
+             JOIN pg_namespace n ON n.oid = p.pronamespace
+             WHERE n.nspname = current_schema()
+               AND p.proname = 'trace_typed_activation_fence'"
+                .to_owned(),
+        )
+        .await;
+        schema.extend(
+            catalog_strings(
+                db,
+                "SELECT coalesce(p.proconfig::text, '') AS v
+                 FROM pg_proc p
+                 JOIN pg_namespace n ON n.oid = p.pronamespace
+                 WHERE n.nspname = current_schema()
+                   AND p.proname = 'trace_typed_activation_fence'"
+                    .to_owned(),
+            )
+            .await,
+        );
+        let schema_name = scalar_string(db, "SELECT current_schema() AS v").await;
+        schema
+            .into_iter()
+            .map(|item| item.replace(&schema_name, "schema"))
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn trace_typed_fence_hardening() {
+        use crate::jupiter::{
+            storage::trace_typed_storage::TYPED_ACTIVATION_FENCE_SQLSTATE,
+            tests::test_blank_db_connection,
+        };
+
+        let clean = tempfile::TempDir::new().expect("temp dir");
+        let clean_db = test_blank_db_connection(clean.path()).await;
+        apply_migrations(&clean_db, false)
+            .await
+            .expect("empty database up");
+        let clean_schema = hardened_fence_schema(&clean_db).await;
+        let joined = clean_schema.join("\n");
+        assert!(
+            joined.contains("search_path=pg_catalog")
+                || joined.contains("search_path TO pg_catalog"),
+            "function fixes search_path=pg_catalog: {joined}"
+        );
+        assert!(
+            joined.contains("TG_TABLE_SCHEMA"),
+            "function locates state by TG_TABLE_SCHEMA"
+        );
+        assert!(
+            joined.contains(TYPED_ACTIVATION_FENCE_SQLSTATE),
+            "DDL defines SQLSTATE {TYPED_ACTIVATION_FENCE_SQLSTATE}"
+        );
+        assert!(
+            !joined.contains("default_transaction_isolation"),
+            "migration up does not read default_transaction_isolation"
+        );
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_blank_db_connection(temp.path()).await;
+        let all = Migrator::migrations();
+        let target_idx = all
+            .iter()
+            .position(|migration| migration.name() == TRACE_FENCE_HARDENING_MIGRATION)
+            .expect("fence hardening migration registered");
+        Migrator::up(&db, Some(target_idx as u32))
+            .await
+            .expect("apply prior migrations");
+        db.execute_unprepared("CREATE VIEW trace_typed_fence_hardening AS SELECT 1 AS dummy")
+            .await
+            .expect("inject colliding view");
+        assert!(
+            apply_migrations(&db, false).await.is_err(),
+            "colliding view must fail fence hardening"
+        );
+        db.execute_unprepared("DROP VIEW trace_typed_fence_hardening")
+            .await
+            .expect("drop colliding view");
+        apply_migrations(&db, false).await.expect("failed-up retry");
+        assert_eq!(
+            hardened_fence_schema(&db).await,
+            clean_schema,
+            "failed-up retry function definition equals the first successful up"
+        );
+    }
+
+    fn admission_column_sql(table: &str) -> String {
+        format!(
+            "SELECT column_name AS v
+             FROM information_schema.columns
+             WHERE table_schema = current_schema()
+               AND table_name = '{table}'
+             ORDER BY ordinal_position"
+        )
+    }
+
+    async fn other_relation_snapshot(db: &sea_orm::DatabaseConnection) -> Vec<String> {
+        let excluded = "'trace_typed_admission', 'trace_typed_reservation', \
+                        'mega2_volume_reading', 'mega2_admission_publish', \
+                        'seaql_migrations'";
+        let mut rows = catalog_strings(
+            db,
+            format!(
+                "SELECT 'column|' || table_name || '|' || column_name || '|' || ordinal_position \
+                 || '|' || data_type || '|' || is_nullable || '|' || coalesce(column_default, '') AS v \
+                 FROM information_schema.columns \
+                 WHERE table_schema = current_schema() \
+                   AND table_name NOT IN ({excluded}) \
+                 ORDER BY table_name, ordinal_position"
+            ),
+        )
+        .await;
+        rows.extend(
+            catalog_strings(
+                db,
+                format!(
+                    "SELECT 'index|' || tablename || '|' || indexname || '|' || indexdef AS v \
+                     FROM pg_indexes \
+                     WHERE schemaname = current_schema() \
+                       AND tablename NOT IN ({excluded}) \
+                     ORDER BY tablename, indexname"
+                ),
+            )
+            .await,
+        );
+        rows.extend(
+            catalog_strings(
+                db,
+                format!(
+                    "SELECT 'constraint|' || t.relname || '|' || c.conname || '|' \
+                     || pg_get_constraintdef(c.oid) AS v \
+                     FROM pg_constraint c \
+                     JOIN pg_class t ON t.oid = c.conrelid \
+                     JOIN pg_namespace n ON n.oid = t.relnamespace \
+                     WHERE n.nspname = current_schema() \
+                       AND t.relname NOT IN ({excluded}) \
+                     ORDER BY t.relname, c.conname"
+                ),
+            )
+            .await,
+        );
+        rows
+    }
+
+    async fn admission_fingerprint(db: &sea_orm::DatabaseConnection) -> Vec<String> {
+        let schema = catalog_strings(db, "SELECT current_schema() AS v".to_owned())
+            .await
+            .pop()
+            .expect("current schema");
+        let mut rows = Vec::new();
+        for table in [
+            "trace_typed_admission",
+            "mega2_volume_reading",
+            "mega2_admission_publish",
+        ] {
+            rows.extend(catalog_strings(db, admission_column_sql(table)).await);
+            rows.extend(
+                catalog_strings(
+                    db,
+                    format!(
+                        "SELECT 'constraint|' || c.conname || '|' || pg_get_constraintdef(c.oid) AS v \
+                         FROM pg_constraint c \
+                         JOIN pg_class t ON t.oid = c.conrelid \
+                         JOIN pg_namespace n ON n.oid = t.relnamespace \
+                         WHERE n.nspname = current_schema() AND t.relname = '{table}' \
+                         ORDER BY c.conname"
+                    ),
+                )
+                .await,
+            );
+        }
+        rows.extend(
+            catalog_strings(
+                db,
+                "SELECT pg_get_functiondef(p.oid) AS v
+                 FROM pg_proc p
+                 JOIN pg_namespace n ON n.oid = p.pronamespace
+                 WHERE n.nspname = current_schema()
+                   AND p.proname = 'mega2_volume_sample'"
+                    .to_owned(),
+            )
+            .await,
+        );
+        rows.extend(
+            catalog_strings(
+                db,
+                "SELECT s AS v
+                 FROM pg_proc p
+                 JOIN pg_namespace n ON n.oid = p.pronamespace
+                 CROSS JOIN LATERAL unnest(coalesce(p.proconfig, ARRAY[]::text[])) AS s
+                 WHERE n.nspname = current_schema()
+                   AND p.proname = 'mega2_volume_sample'
+                 ORDER BY s"
+                    .to_owned(),
+            )
+            .await,
+        );
+        rows.extend(
+            catalog_strings(
+                db,
+                "SELECT grantee || '|' || privilege_type AS v
+                 FROM information_schema.role_table_grants
+                 WHERE table_schema = current_schema()
+                   AND table_name = 'mega2_volume_reading'
+                 ORDER BY grantee, privilege_type"
+                    .to_owned(),
+            )
+            .await,
+        );
+        rows.extend(
+            catalog_strings(
+                db,
+                "SELECT grantee || '|' || privilege_type AS v
+                 FROM information_schema.routine_privileges
+                 WHERE routine_schema = current_schema()
+                   AND routine_name = 'mega2_volume_sample'
+                 ORDER BY grantee, privilege_type"
+                    .to_owned(),
+            )
+            .await,
+        );
+        rows.into_iter()
+            .map(|row| row.replace(&schema, "current_schema"))
+            .collect()
+    }
+
+    async fn assert_admission_objects(db: &sea_orm::DatabaseConnection) {
+        use crate::jupiter::storage::trace_typed_admission_storage::{
+            ADMISSION_COLUMNS, ADMISSION_PUBLISH_COLUMNS, ADMISSION_PUBLISH_TABLE, ADMISSION_TABLE,
+            PUBLISHER_ROLE, VOLUME_READING_COLUMNS, VOLUME_READING_TABLE, VOLUME_SAMPLE_FUNCTION,
+        };
+
+        assert_eq!(
+            scalar_i64(
+                db,
+                &format!(
+                    "SELECT count(*)::bigint AS v
+                     FROM pg_class c
+                     JOIN pg_namespace n ON n.oid = c.relnamespace
+                     WHERE n.nspname = current_schema()
+                       AND c.relkind = 'r'
+                       AND c.relname IN ('{ADMISSION_TABLE}', '{VOLUME_READING_TABLE}', '{ADMISSION_PUBLISH_TABLE}')"
+                ),
+            )
+            .await,
+            3,
+            "admission tables are ordinary tables in current_schema()"
+        );
+        let admission = catalog_strings(db, admission_column_sql(ADMISSION_TABLE)).await;
+        assert_eq!(admission.first().map(String::as_str), Some("singleton"));
+        assert_eq!(
+            admission
+                .iter()
+                .skip(1)
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ADMISSION_COLUMNS.to_vec()
+        );
+        assert!(
+            admission.iter().all(|name| !name.contains("window")),
+            "admission columns include a WAL window name: {admission:?}"
+        );
+        assert_eq!(
+            scalar_i64(
+                db,
+                &format!("SELECT count(*)::bigint AS v FROM {ADMISSION_TABLE}"),
+            )
+            .await,
+            0,
+            "up does not insert an armed threshold row"
+        );
+        assert_eq!(
+            catalog_strings(db, admission_column_sql(VOLUME_READING_TABLE)).await,
+            VOLUME_READING_COLUMNS.map(str::to_owned).to_vec()
+        );
+        assert_eq!(
+            catalog_strings(db, admission_column_sql(ADMISSION_PUBLISH_TABLE)).await,
+            ADMISSION_PUBLISH_COLUMNS.map(str::to_owned).to_vec()
+        );
+        assert_eq!(
+            scalar_i64(
+                db,
+                &format!("SELECT count(*)::bigint AS v FROM {ADMISSION_PUBLISH_TABLE}"),
+            )
+            .await,
+            0,
+            "up does not insert a publish row"
+        );
+
+        assert_eq!(
+            catalog_strings(
+                db,
+                format!(
+                    "SELECT l.lanname AS v
+                     FROM pg_proc p
+                     JOIN pg_namespace n ON n.oid = p.pronamespace
+                     JOIN pg_language l ON l.oid = p.prolang
+                     WHERE n.nspname = current_schema()
+                       AND p.proname = '{VOLUME_SAMPLE_FUNCTION}'"
+                ),
+            )
+            .await,
+            vec!["sql".to_owned()]
+        );
+        assert!(
+            scalar_bool(
+                db,
+                &format!(
+                    "SELECT (NOT p.prosecdef) AS v
+                     FROM pg_proc p
+                     JOIN pg_namespace n ON n.oid = p.pronamespace
+                     WHERE n.nspname = current_schema()
+                       AND p.proname = '{VOLUME_SAMPLE_FUNCTION}'"
+                ),
+            )
+            .await,
+            "sample function is SECURITY INVOKER"
+        );
+        let schema = catalog_strings(db, "SELECT current_schema() AS v".to_owned())
+            .await
+            .pop()
+            .expect("schema");
+        let search_path = catalog_strings(
+            db,
+            format!(
+                "SELECT replace(s, '\"', '') AS v
+                 FROM pg_proc p
+                 JOIN pg_namespace n ON n.oid = p.pronamespace
+                 CROSS JOIN LATERAL unnest(coalesce(p.proconfig, ARRAY[]::text[])) AS s
+                 WHERE n.nspname = current_schema()
+                   AND p.proname = '{VOLUME_SAMPLE_FUNCTION}'
+                 ORDER BY s"
+            ),
+        )
+        .await;
+        assert_eq!(
+            search_path,
+            vec![format!("search_path={schema}, pg_temp")],
+            "search_path is only current_schema() and pg_temp"
+        );
+        let definition = catalog_strings(
+            db,
+            format!(
+                "SELECT pg_get_functiondef(p.oid) AS v
+                 FROM pg_proc p
+                 JOIN pg_namespace n ON n.oid = p.pronamespace
+                 WHERE n.nspname = current_schema()
+                   AND p.proname = '{VOLUME_SAMPLE_FUNCTION}'"
+            ),
+        )
+        .await
+        .pop()
+        .expect("function definition");
+        let body_at = definition.find("$function$").expect("function body marker");
+        let body = &definition[body_at + "$function$".len()..];
+        let body = &body[..body.find("$function$").expect("function body end")];
+        assert!(
+            body.contains("FROM mega2_volume_reading"),
+            "function body reads mega2_volume_reading: {body}"
+        );
+        assert!(
+            !body.contains("trace_") && !body.contains("pg_catalog"),
+            "function body reads only mega2_volume_reading: {body}"
+        );
+        let unqualified = body.replace("reading.", "");
+        assert!(
+            !unqualified.contains('.'),
+            "function body is schema-qualified: {body}"
+        );
+
+        assert!(
+            scalar_bool(
+                db,
+                &format!(
+                    "SELECT has_function_privilege('{PUBLISHER_ROLE}', p.oid, 'EXECUTE') AS v
+                     FROM pg_proc p
+                     JOIN pg_namespace n ON n.oid = p.pronamespace
+                     WHERE n.nspname = current_schema()
+                       AND p.proname = '{VOLUME_SAMPLE_FUNCTION}'"
+                ),
+            )
+            .await,
+            "publisher role can execute the sample function"
+        );
+        assert!(
+            scalar_bool(
+                db,
+                &format!(
+                    "SELECT has_table_privilege(
+                         '{PUBLISHER_ROLE}',
+                         format('%I.{VOLUME_READING_TABLE}', current_schema())::regclass,
+                         'SELECT'
+                     ) AS v"
+                ),
+            )
+            .await,
+            "publisher role can select the reading table"
+        );
+        for privilege in ["INSERT", "UPDATE", "DELETE"] {
+            assert!(
+                !scalar_bool(
+                    db,
+                    &format!(
+                        "SELECT has_table_privilege(
+                             '{PUBLISHER_ROLE}',
+                             format('%I.{VOLUME_READING_TABLE}', current_schema())::regclass,
+                             '{privilege}'
+                         ) AS v"
+                    ),
+                )
+                .await,
+                "publisher role must not receive {privilege}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn trace_typed_admission_schema() {
+        use crate::jupiter::tests::test_blank_db_connection;
+
+        assert!(
+            migration_names().contains(&"m20261202_000600_trace_typed_admission".to_owned()),
+            "migrations() registers the admission migration"
+        );
+        let source = std::fs::read_to_string(
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("src/jupiter/migration/m20261202_000600_trace_typed_admission.rs"),
+        )
+        .expect("admission migration source");
+        assert!(
+            !source.contains("CREATE SCHEMA"),
+            "admission migration must not create a schema"
+        );
+
+        let empty = tempfile::TempDir::new().expect("temp dir");
+        let empty_db = test_blank_db_connection(empty.path()).await;
+        apply_migrations(&empty_db, false)
+            .await
+            .expect("empty database up");
+        assert_admission_objects(&empty_db).await;
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_blank_db_connection(temp.path()).await;
+        let all = Migrator::migrations();
+        let target_idx = all
+            .iter()
+            .position(|migration| migration.name() == "m20261202_000600_trace_typed_admission")
+            .expect("admission migration registered");
+        Migrator::up(&db, Some(target_idx as u32))
+            .await
+            .expect("apply prior migrations");
+        let before = other_relation_snapshot(&db).await;
+        let principal_id = "11111111-1111-4111-8111-111111111111";
+        db.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "INSERT INTO trace_principal (id) VALUES ($1)",
+            [principal_id.into()],
+        ))
+        .await
+        .expect("seed existing principal");
+        apply_migrations(&db, false)
+            .await
+            .expect("existing database up");
+        assert_eq!(
+            other_relation_snapshot(&db).await,
+            before,
+            "existing database up does not change other tables"
+        );
+        assert_eq!(
+            scalar_i64(&db, "SELECT count(*)::bigint AS v FROM trace_principal").await,
+            1
+        );
+        assert_eq!(
+            scalar_i64(&db, "SELECT count(*)::bigint AS v FROM trace_storage_state").await,
+            1
+        );
+        assert_admission_objects(&db).await;
+    }
+
+    #[tokio::test]
+    async fn trace_typed_admission_schema_failed_up() {
+        use crate::jupiter::tests::test_blank_db_connection;
+
+        let clean = tempfile::TempDir::new().expect("temp dir");
+        let clean_db = test_blank_db_connection(clean.path()).await;
+        apply_migrations(&clean_db, false)
+            .await
+            .expect("first successful up");
+        let clean_schema = admission_fingerprint(&clean_db).await;
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_blank_db_connection(temp.path()).await;
+        let all = Migrator::migrations();
+        let target_idx = all
+            .iter()
+            .position(|migration| migration.name() == "m20261202_000600_trace_typed_admission")
+            .expect("admission migration registered");
+        Migrator::up(&db, Some(target_idx as u32))
+            .await
+            .expect("apply prior migrations");
+        db.execute_unprepared("CREATE VIEW trace_typed_admission AS SELECT 1 AS dummy")
+            .await
+            .expect("inject colliding view");
+        assert!(
+            apply_migrations(&db, false).await.is_err(),
+            "colliding view must fail admission migration"
+        );
+        db.execute_unprepared("DROP VIEW trace_typed_admission")
+            .await
+            .expect("drop colliding view");
+        apply_migrations(&db, false).await.expect("failed-up retry");
+        assert_eq!(
+            admission_fingerprint(&db).await,
+            clean_schema,
+            "failed-up retry schema equals the first successful up"
+        );
+    }
+
+    async fn reservation_primary_key(db: &sea_orm::DatabaseConnection) -> Vec<String> {
+        catalog_strings(
+            db,
+            "SELECT a.attname AS v
+             FROM pg_index i
+             JOIN pg_class c ON c.oid = i.indrelid
+             JOIN pg_namespace n ON n.oid = c.relnamespace
+             JOIN LATERAL unnest(i.indkey) WITH ORDINALITY AS k(attnum, ord) ON true
+             JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum = k.attnum
+             WHERE n.nspname = current_schema()
+               AND c.relname = 'trace_typed_reservation'
+               AND i.indisprimary
+             ORDER BY k.ord"
+                .to_owned(),
+        )
+        .await
+    }
+
+    async fn reservation_fingerprint(db: &sea_orm::DatabaseConnection) -> Vec<String> {
+        let schema = catalog_strings(db, "SELECT current_schema() AS v".to_owned())
+            .await
+            .pop()
+            .expect("current schema");
+        let mut rows = catalog_strings(
+            db,
+            "SELECT column_name || '|' || data_type || '|' || is_nullable AS v
+             FROM information_schema.columns
+             WHERE table_schema = current_schema()
+               AND table_name = 'trace_typed_reservation'
+             ORDER BY ordinal_position"
+                .to_owned(),
+        )
+        .await;
+        rows.extend(
+            catalog_strings(
+                db,
+                "SELECT 'constraint|' || c.conname || '|' || pg_get_constraintdef(c.oid) AS v
+                 FROM pg_constraint c
+                 JOIN pg_class t ON t.oid = c.conrelid
+                 JOIN pg_namespace n ON n.oid = t.relnamespace
+                 WHERE n.nspname = current_schema()
+                   AND t.relname = 'trace_typed_reservation'
+                 ORDER BY c.conname"
+                    .to_owned(),
+            )
+            .await,
+        );
+        rows.extend(
+            catalog_strings(
+                db,
+                "SELECT 'index|' || indexname || '|' || indexdef AS v
+                 FROM pg_indexes
+                 WHERE schemaname = current_schema()
+                   AND tablename = 'trace_typed_reservation'
+                 ORDER BY indexname"
+                    .to_owned(),
+            )
+            .await,
+        );
+        rows.into_iter()
+            .map(|row| row.replace(&schema, "current_schema"))
+            .collect()
+    }
+
+    async fn assert_reservation_table(db: &sea_orm::DatabaseConnection) {
+        use crate::jupiter::storage::trace_typed_reservation_storage::{
+            COUNTED_BYTES_COLUMN, EXPIRES_AT_COLUMN, RESERVATION_ID_COLUMN,
+            RESERVATION_PRIMARY_KEY, RESERVATION_TABLE,
+        };
+
+        assert_eq!(
+            scalar_i64(
+                db,
+                &format!(
+                    "SELECT count(*)::bigint AS v
+                     FROM pg_class c
+                     JOIN pg_namespace n ON n.oid = c.relnamespace
+                     WHERE n.nspname = current_schema()
+                       AND c.relkind = 'r'
+                       AND c.relname = '{RESERVATION_TABLE}'"
+                ),
+            )
+            .await,
+            1,
+            "reservation table is an ordinary table in current_schema()"
+        );
+        assert_eq!(
+            reservation_primary_key(db).await,
+            RESERVATION_PRIMARY_KEY.map(str::to_owned).to_vec()
+        );
+        let columns = catalog_strings(
+            db,
+            "SELECT column_name AS v
+             FROM information_schema.columns
+             WHERE table_schema = current_schema()
+               AND table_name = 'trace_typed_reservation'
+             ORDER BY ordinal_position"
+                .to_owned(),
+        )
+        .await;
+        for name in [
+            EXPIRES_AT_COLUMN,
+            RESERVATION_ID_COLUMN,
+            COUNTED_BYTES_COLUMN,
+        ] {
+            assert!(columns.iter().any(|column| column == name), "{columns:?}");
+        }
+        for column in [RESERVATION_ID_COLUMN, COUNTED_BYTES_COLUMN] {
+            assert_eq!(
+                catalog_strings(
+                    db,
+                    format!(
+                        "SELECT is_nullable AS v
+                         FROM information_schema.columns
+                         WHERE table_schema = current_schema()
+                           AND table_name = 'trace_typed_reservation'
+                           AND column_name = '{column}'"
+                    ),
+                )
+                .await,
+                vec!["NO".to_owned()],
+                "{column} is required"
+            );
+            assert!(
+                !reservation_primary_key(db)
+                    .await
+                    .iter()
+                    .any(|key| key == column),
+                "{column} is outside the primary key"
+            );
+        }
+        assert_eq!(
+            scalar_i64(
+                db,
+                "SELECT count(*)::bigint AS v
+                 FROM pg_constraint c
+                 JOIN pg_class src ON src.oid = c.conrelid
+                 JOIN pg_namespace n ON n.oid = src.relnamespace
+                 WHERE n.nspname = current_schema()
+                   AND src.relname = 'trace_typed_reservation'
+                   AND c.contype = 'f'",
+            )
+            .await,
+            0,
+            "reservation table has no foreign key"
+        );
+        assert_eq!(
+            scalar_i64(
+                db,
+                "SELECT count(*)::bigint AS v FROM trace_typed_reservation",
+            )
+            .await,
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn trace_typed_reservation_schema() {
+        use crate::jupiter::tests::test_blank_db_connection;
+
+        assert!(
+            migration_names().contains(&"m20261202_000700_trace_typed_reservation".to_owned()),
+            "migrations() registers the reservation migration"
+        );
+
+        let empty = tempfile::TempDir::new().expect("temp dir");
+        let empty_db = test_blank_db_connection(empty.path()).await;
+        apply_migrations(&empty_db, false)
+            .await
+            .expect("empty database up");
+        assert_reservation_table(&empty_db).await;
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_blank_db_connection(temp.path()).await;
+        let all = Migrator::migrations();
+        let target_idx = all
+            .iter()
+            .position(|migration| migration.name() == "m20261202_000700_trace_typed_reservation")
+            .expect("reservation migration registered");
+        Migrator::up(&db, Some(target_idx as u32))
+            .await
+            .expect("apply prior migrations");
+        let before = catalog_strings(
+            &db,
+            "SELECT 'column|' || table_name || '|' || column_name || '|' || data_type || '|' || is_nullable AS v
+             FROM information_schema.columns
+             WHERE table_schema = current_schema()
+               AND table_name <> 'seaql_migrations'
+             ORDER BY table_name, ordinal_position"
+                .to_owned(),
+        )
+        .await;
+        apply_migrations(&db, false)
+            .await
+            .expect("existing database up");
+        let after = catalog_strings(
+            &db,
+            "SELECT 'column|' || table_name || '|' || column_name || '|' || data_type || '|' || is_nullable AS v
+             FROM information_schema.columns
+             WHERE table_schema = current_schema()
+               AND table_name <> 'seaql_migrations'
+               AND table_name <> 'trace_typed_reservation'
+             ORDER BY table_name, ordinal_position"
+                .to_owned(),
+        )
+        .await;
+        assert_eq!(
+            after, before,
+            "existing database up does not change other tables"
+        );
+        assert_reservation_table(&db).await;
+    }
+
+    #[tokio::test]
+    async fn trace_typed_reservation_schema_failed_up() {
+        use crate::jupiter::tests::test_blank_db_connection;
+
+        let clean = tempfile::TempDir::new().expect("temp dir");
+        let clean_db = test_blank_db_connection(clean.path()).await;
+        apply_migrations(&clean_db, false)
+            .await
+            .expect("first successful up");
+        let clean_schema = reservation_fingerprint(&clean_db).await;
+
+        let temp = tempfile::TempDir::new().expect("temp dir");
+        let db = test_blank_db_connection(temp.path()).await;
+        let all = Migrator::migrations();
+        let target_idx = all
+            .iter()
+            .position(|migration| migration.name() == "m20261202_000700_trace_typed_reservation")
+            .expect("reservation migration registered");
+        Migrator::up(&db, Some(target_idx as u32))
+            .await
+            .expect("apply prior migrations");
+        db.execute_unprepared("CREATE VIEW trace_typed_reservation AS SELECT 1 AS dummy")
+            .await
+            .expect("inject colliding view");
+        assert!(
+            apply_migrations(&db, false).await.is_err(),
+            "colliding view must fail reservation migration"
+        );
+        db.execute_unprepared("DROP VIEW trace_typed_reservation")
+            .await
+            .expect("drop colliding view");
+        apply_migrations(&db, false).await.expect("failed-up retry");
+        assert_eq!(
+            reservation_fingerprint(&db).await,
+            clean_schema,
+            "failed-up retry schema equals the first successful up"
         );
     }
 }

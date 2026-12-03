@@ -216,6 +216,15 @@ Monorepo 路径禁止 Git 客户端推送 Tag，Tag 经此入口管理（ImportR
   - **Cedar 快照。**Mono 账户的写权限在这次事务里读取进程当前的 Cedar 快照。解包前复制的快照不能放行这次发布；快照缺失或被标记为 dirty 时拒绝。`off` 不放行这次写权限。`shadow` 按当前 Cedar 决定，不会把代码推送里的 shadow 放行当成 traces 写权限。见[配置指南](./configuration.zh.md)。
   - **Checkpoint 校验。**已发布 checkpoint 的 manifest 若声明了资源，会按声明顺序核对每个 part 的路径、OID、Git 类型和 `byte_len`，以及资源总长度和 content hash；任一不符只把该 checkpoint 标为 invalid，不删除原始归档。已登记的 capture schema 是 metadata 2、manifest 1 和 lifecycle 2；其它版本仍保留归档并标为 unsupported。`created_at` 按 Unix 秒解释，不接受毫秒。`Libra-Parent-Commit` 只作为代码关联字符串保存，不会变成 Git parent。
   - **检索索引修复。**受控恢复 GIN 索引时，把 `MEGA2_TRACES_PG_ADMIN_URL` 指到目标库，先运行 `mega2 --config <现存配置> traces search-index --action inspect --descriptor-file <path>`，再运行 `--action repair --execution-timeout 1800`。预算必须在 60 到 7200 秒之间。repair 会创建缺失索引，或重建确切自有的 invalid 索引；未知或定义不符的对象不会被 DROP。
+  - **Keyset 索引。**`mega2 --config <现存配置> traces storage prepare-indexes` 建立 `trace_object_visible_keyset`（`trace_object` 的 `(stream_id, hash_kind, oid)`）和 `trace_ref_update_journal_keyset`（`trace_ref_update` 的 `(stream_id, ref_sequence)`）。文本列使用 `COLLATE "C"`。该命令使用自己的数据库连接，把 `lock_timeout` 设为 30 秒、`statement_timeout` 设为 1800 秒，并且只 DROP 这两个名字上的 INVALID 索引后再重建。其它索引保持不动。它不跑 schema migration。失败时 legacy 表仍可读。
+  - **维护 begin。**`mega2 --config <现存配置> traces storage begin --maintenance-id <ID>` 在把 legacy 存储改为 importing 的同一事务里记下 journal 与可见水位。两个 keyset 索引必须已经有效。维护 id 随该代际保存。锁等待上限为 30 秒，扫描上限为 1800 秒。生产 begin 保持关闭，直到后续版本。
+  - **维护 abort。**`mega2 --config <现存配置> traces storage abort` 把 importing 或 ready 存储返回 legacy。它按与 begin 相同的表锁顺序，清除本轮水位、导入游标和恢复记录。typed 行与旧对象保留。active 不能中止。锁等待上限为 30 秒，语句上限为 1800 秒。
+  - **历史导入。**`mega2 --config <现存配置> traces storage import` 把可见的历史对象复制为 typed 行。进程启动不会运行它。六个限值都必填，没有默认值：`--wal-increment-limit`（字节）、`--archive-delay-limit`（秒）、`--data-probe-id`、`--data-free-floor`（字节）、`--sample-max-age`（秒）、`--orphan-threshold`（没有可见 membership 的 typed blob 行数）。缺任何一个参数时，导入开始前就拒绝。只复制 `visible = true` 的 membership，并且不改 membership 或 `visible`。每一页的 typed 行和游标行在同一个事务里提交。容量停页、损坏对象、tag 或缺少旧键时，游标停在上一页已提交的位置。
+  - **历史校验。**`mega2 --config <现存配置> traces storage verify` 按页核对每一个可见成员。commit 和 tree 的 typed 字节必须与旧对象键逐字节一致。blob witness 的大小必须与正文一致，并且按该类型和大小重算对象标识。membership 保持不变。`--read-only` 只做比较，不改变存储状态。身份校验失败不会把存储状态改为 ready。空清单只有在可见源计数为零时才合法。
+  - **Ready 复核。**历史校验在不带 `--read-only` 时成功之后，ready 门使用与 begin 相同的维护表锁。它重算 journal 水位，只有该水位和计数仍等于 begin 记下的值，并且可见摘要和计数等于这次校验结果时，才在同一事务里把 importing 改为 ready，并保留水位。任一不符则保持 importing。`--read-only` 不会进入 ready。存储已是 ready 时，`--read-only` 会再做一次历史比较，状态保持不变。存储是 ready 或 active 时，不带 `--read-only` 的校验会被拒绝，状态保持不变。
+  - **恢复记录。**存储已是 ready 时，`mega2 --config <现存配置> traces storage record-recovery --maintenance-id <ID> --evidence-fd <FD> --source-digest <HEX> --db-backup-digest <HEX> --object-backup-digest <HEX>` 把这一代 journal 与可见水位，连同操作者传入的两份备份摘要，写入恢复记录。它不激活存储，也不改变存储状态。回执是已经打开的 `--evidence-fd` 读到的字节。这些字节必须是 UTF-8，其 SHA-256 必须等于 `--source-digest`，并且必须包含三行非空内容：`continuous-archive:` 或 `point-in-time-recovery:`、`rpo:`、`restore-drill:`。摘要不符、缺少其中任一行、状态不是 ready、证据描述符打不开，或该维护 id 已经登记过，都不写成功行，状态保持不变。本命令不产生备份。
+  - **在途 typed 字节。**统计在途 typed 对象时，把 commit 或 tree 的载荷长度加到准入单例的 `reserved_bytes`，并把同一个数字写入 `trace_typed_reservation.counted_bytes`。预留主键是 stream、幂等键和对象 id。该行还在时，重复调用不再增加。`expires_at` 是写入时刻加上 `TracesProtocolLimits::INGEST_TIMEOUT_SECONDS`。blob 正文不计入。已经可见的对象不增加合计。计数失败时不留下预留行，也不改导入游标。
+  - **导入停页。**开始下一导入页之前，用调用方传入的六个限值核对 WAL 增量、归档延迟、数据卷剩余字节，以及没有可见 membership 的 typed blob 行数。这里不设默认值。WAL 增量阈值不是这一页的字节数。数据卷语句是 `SELECT free_bytes, used_bytes, sampled_at, volume_id FROM mega2_volume_sample($1)`，参数只有数据卷探针标识，不读取应用主机磁盘。没有读数、`volume_id` 与探针标识不同，或 `sampled_at` 早于 `--sample-max-age` 秒，都停在已提交游标。`free_bytes` 低于 `--data-free-floor` 时停下；回到不低于该门槛后从同一游标继续。orphan 行数超过 `--orphan-threshold` 时不开始新页。对象存储没有剩余空间读数时不因此停页。在途预留字节不计入 orphan。
   - **筛选。**捕获筛选里，`agent` 按 `metadata.agent_kind` 原值匹配，`code_commit` 按代码关联字符串匹配。`since` 和 `until` 必须是带时区的 RFC3339，统一转换为 UTC，区间是 `[since, until)`，反向区间会被拒绝。session 只要任一 checkpoint 命中就纳入，并按命中 checkpoint 的最新时间排序。
   - **能力上限。**能力预算字段 `max_object_bytes`、`max_metadata_bytes`、`max_manifest_bytes`、`max_pack_bytes`、`max_decoded_bytes`、`max_objects`、`max_new_commits`、`max_delta_depth` 只从固定的 `TracesProtocolLimits` 常量投影，不接受 operator 配置覆盖。同一个 DTO 还包含 `max_tree_depth`、`ingest_timeout_seconds`、`metadata_limit_default`、`search_limit_default`、`text_bytes_default`、`metadata_limit_max`、`search_limit_max`、`text_bytes_max`，同样只从这些常量投影。查询与扫描字段 `query_bytes_min`、`query_bytes_max`、`response_bytes_max`、`candidate_fragments_max`、`scan_bytes_max`、`query_timeout_ms` 也只从这些常量投影。
   - **Capabilities 端点。**`GET /api/v1/traces/capabilities` 的认证方式与 traces Git HTTP 相同，返回 `libra-traces/v1`、配置的 `server_id`、固定的 `http`/`ssh` 与 `sha1`/`sha256`，以及这 22 个 limits。进程索引就绪时 `search_ready` 与 `bounded_scan_supported` 都是 true 且没有不可用原因；索引不可用时两者都是 false，原因为索引状态对应的稳定原因。
@@ -326,6 +335,11 @@ libra mega2 browser
 | `mega2 import-repo remove --path <P> --yes [--cleanup-id <ID>] [--max-rounds <N>]` | 在服务器上清理 ImportRepo(storage-only;`--config` 放在 `import-repo` 之前或设 `MEGA_CONFIG`);结局行与退出码见 2.6 |
 | `mega2 --config <现存配置> traces rebind-target --target <UUID> --path <canonical-path>` | 把已有 trace target 指到已经是目录的 canonical 路径（第 5 节）。不生成默认配置 |
 | `mega2 --config <现存配置> traces rebuild-index --stream <UUID> --index-version <N>` | 将指定 stream 的已索引连续前缀重建到新索引版本 |
+| `mega2 --config <现存配置> traces storage prepare-indexes` | 在独立连接上用 `COLLATE "C"` 建立 `trace_object_visible_keyset` 与 `trace_ref_update_journal_keyset`（第 5 节） |
+| `mega2 --config <现存配置> traces storage begin --maintenance-id <ID>` | 记下水位并把 legacy 存储改为 importing。生产 begin 保持关闭，直到后续版本（第 5 节） |
+| `mega2 --config <现存配置> traces storage abort` | 把 importing 或 ready 存储返回 legacy，并清除本轮水位、游标和恢复记录（第 5 节） |
+| `mega2 --config <现存配置> traces storage import --wal-increment-limit <BYTES> --archive-delay-limit <SECONDS> --data-probe-id <PROBE> --data-free-floor <BYTES> --sample-max-age <SECONDS> --orphan-threshold <COUNT>` | 从已提交游标导入可见历史对象。六个限值都必填（第 5 节） |
+| `mega2 --config <现存配置> traces storage record-recovery --maintenance-id <ID> --evidence-fd <FD> --source-digest <HEX> --db-backup-digest <HEX> --object-backup-digest <HEX>` | 登记这一代 ready 水位和操作者传入的备份摘要。存储状态保持 ready（第 5 节） |
 | `mega2 --config <现存配置> traces credentials bind --principal <UUID> --namespace <NAMESPACE> --credential <KEY>` | 显式绑定已有凭据（第 5.1 节） |
 | `mega2 --config <现存配置> traces credentials rotate --binding <UUID> --namespace <NAMESPACE> --credential <KEY>` | 轮换已有绑定的凭据（第 5.1 节） |
 | `mega2 --config <现存配置> traces credentials retire --binding <UUID>` | 退役绑定并保留历史（第 5.1 节） |
@@ -338,6 +352,14 @@ libra mega2 browser
 `authz-audit` 子命令面向 review 形态的授权审计;storage-only 下 `cedar.enforcement` 恒为 `off`,日常用不到(review 形态口径见 [`manual/authz.md`](./manual/authz.md))。
 
 `traces rebuild-index` 需要 `--config` 或 `MEGA_CONFIG` 指定现存配置。命令固定并报告 `accepted_seq` 与 `indexed_seq` 水位，只重放该 stream 已 indexed 的连续前缀；逐 sequence 提交使中断后的相同命令可安全重跑。它不改 raw 对象、accepted tip 或 journal 状态。
+
+`traces storage begin` 需要 `--config` 或 `MEGA_CONFIG` 指定现存配置，以及 `--maintenance-id`。它在把 legacy 存储改为 importing 的同一事务里记下 journal 与可见水位。两个 keyset 索引必须已经有效。锁等待限制为 30 秒，扫描限制为 1800 秒。生产 begin 保持关闭，直到后续版本。
+
+`traces storage abort` 需要 `--config` 或 `MEGA_CONFIG` 指定现存配置。它从 importing 或 ready 在一个事务里返回 legacy，锁顺序与 begin 相同，并清除本轮水位、导入游标和恢复记录。typed 行与旧对象保留。active 不能中止。
+
+`traces storage import` 需要 `--config` 或 `MEGA_CONFIG` 指定现存配置，以及命令表里的六个限值。进程启动不会运行它。它只复制 membership 为可见的历史对象，不改 membership 或 `visible`。一页的 typed 行和游标行一起提交。停页时游标留在上一页已提交的位置。
+
+`traces storage record-recovery` 需要 `--config` 或 `MEGA_CONFIG` 指定现存配置、ready 代际的维护 id、一个已打开的证据描述符，以及三个小写 SHA-256 十六进制摘要。它把已保存的水位和两份备份摘要写入恢复行。证据字节的 SHA-256 必须等于 `--source-digest`。回执必须写明持续归档或时间点恢复、RPO，以及一次恢复演练。它不激活存储，也不改变存储状态。摘要不符或维护 id 重复时不写成功行。
 
 完整 flag 列表见 `--help` 与 `src/commands/`。Compose 启动和 smoke 命令示例见 [`deploy-trunk.md`](./deploy-trunk.md) 第 8 节；本地开发与测试入口见 [`development.md`](./development.md)。
 
@@ -384,3 +406,13 @@ storage-only HTTP 服务在 `/api/v1/github-sync/bindings/{id}/status` 提供只
 在带外完成远端对齐、使 GitHub `refs/heads/main` 与本地 monorepo `main` OID 一致后，可使用具 `cursor_reset` 权限的 operator token 调用 `POST /api/v1/github-sync/bindings/{id}/cursor-reset`，携带 JSON `{ "expected_remote_tip": "<40位十六进制>", "expected_local_oid": "<40位十六进制>" }`（可选 `expected_generation`）（`OX-17`）。服务端校验 `parked` 状态与 `generation`（`OX-45`），强制重新执行实时 SSH `advertise` 与本地 `main` 读取（`OX-78`）并验证两端非零 tip 相等，先完成 fail-closed 具名审计（`OX-46`），再经 generation CAS 推进 `last_pushed`、清除 `in_flight` 并解除 park 置为 `idle`（`OX-137`），全程不发送任何 `receive-pack` 命令（tip/状态/CAS 冲突返回 `409`，审计失败返回 `500`）。
 
 当确实需要以本地 monorepo `main` 显式覆盖远端第三 OID 分歧历史时，须使用显式授予 `force` 权限的 operator token（仅有 `cursor_reset` 返回 `403`）调用 `POST /api/v1/github-sync/bindings/{id}/force`，携带 JSON `{ "expected_remote_tip": "<40位十六进制>", "expected_local_oid": "<40位十六进制>" }`（可选 `expected_generation`）（`OX-18`）。服务端要求处于 `parked` 且远端为既不等于 `local_oid` 也不等于 `last_pushed` 的第三 OID，完成实时两端复核（`OX-45`/`OX-78`）与 fail-closed 具名审计（`OX-46`）后才调用 `OX-79` 发送 `old=expected_remote_tip new=expected_local_oid refs/heads/main`，仅在 `unpack ok` + `ok refs/heads/main` + exit 0 时收敛游标解除 park（`OX-106`/`OX-102`）；远端 `ng` 返回 `409`，unpack/timeout 等失败返回 `500`，均保持 `parked` 与原 `last_pushed` 不变。
+
+
+**维护停止条件。**
+
+- 缺少写明持续归档、RPO、一次恢复演练的 DEP-03 回执时不得开始维护
+- 隔离级不是 read committed 时不得 begin
+- 存在进行中的 GIN 时不得 begin
+- 索引不是 indisvalid 时不得 begin
+- 缺少 DEP-05 卷采样回执时不得 begin
+- 每个 sampled_at 最多准入实例上限乘 4 笔，已结束的也计入，未结束时更晚样本不清零笔数，全部结束后下一笔要等严格晚于最晚结束时刻的 sampled_at，探针写出间隔不超过探针新鲜秒数，预留过期不算结束，数据关系大小未盖住数据未确认字节时只达整笔预算也不准入，free_bytes 样本不严格晚于计入发布的结束时刻时关系大小变大也不准入，WAL 未确认字节未经操作员声明清掉时只达整笔预算也不准入

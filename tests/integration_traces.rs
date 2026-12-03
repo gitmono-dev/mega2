@@ -20,7 +20,7 @@ use mega2_core::{
 };
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, DatabaseBackend, EntityTrait, QueryFilter, Set,
-    Statement,
+    Statement, TransactionTrait,
 };
 use uuid::Uuid;
 
@@ -5700,7 +5700,348 @@ mod disabled_http {
         closed.expect("close fragment projection pool");
     }
 
-    // MTR-15: the service process indexes a real Git push from the durable journal.
+    // TRB-64: a real typed publish writes commit/tree only to PostgreSQL and
+    // keeps the blob body under the final stream object key.
+    pub async fn trace_typed_publish_roundtrip() {
+        use mega2_core::traces_typed_test_ops as ops;
+
+        let (guard, db) = traces_db::TracesDb::migrated().await;
+        // Seed the fixture while storage is still legacy: maintenance and
+        // active states reject its stream insert.
+        let mut fixture = Some(ScopeAuthFixture::new(&db).await);
+        ops::prepare_indexes(&db).await.expect("indexes");
+        ops::begin(&db, "it-publish-roundtrip").await.expect("begin");
+        let store = ops::mock_objects();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        ops::verify(&db, &store, false, deadline)
+            .await
+            .expect("verify");
+        ops::ready(&db, &store, deadline).await.expect("ready");
+        let evidence = b"continuous-archive: on\nrpo: 5m\nrestore-drill: 2026-12-03\n";
+        let digest: [u8; 32] = Sha256::digest(evidence).into();
+        ops::record_recovery(&db, "it-publish-roundtrip", evidence, &digest, &[1u8; 32], &[2u8; 32])
+            .await
+            .expect("recovery");
+        ops::admission_set_for_test(
+            &db, 10_000_000, "closed", None, 0, 0, "it-pub-data", "it-pub-wal", 3600,
+            1, 1, 0, 1, 0,
+        )
+        .await
+        .expect("admission");
+        db.execute_unprepared(
+            "INSERT INTO mega2_volume_reading (probe_id, free_bytes, used_bytes, sampled_at, volume_id)
+             VALUES ('it-pub-data', 100000000000, 1, clock_timestamp(), 'it-pub-data'),
+                    ('it-pub-wal', 100000000000, 1, clock_timestamp(), 'it-pub-wal')",
+        )
+        .await
+        .expect("readings");
+        ops::activate_for_test(&db).await.expect("activate");
+
+        let result = AssertUnwindSafe(async {
+            let f = fixture.as_mut().expect("roundtrip fixture");
+            let name = format!("trb64-token:{}", Uuid::new_v4().simple());
+            let token = f.static_token(&name, "/project");
+            f.bind(&f.owner, "static_push_token", &name).await;
+            f.start(true, true, "off").await;
+            let path = wire_by_path("/project", "trb64-source", &f.fixture.epoch, "sha1");
+            let shared = f.fixture.shared.path();
+            let url = git_cli::mega2_http_url(f.http_port, &path);
+            f.fixture.git(&["init", "--object-format=sha1", "trb64-source"]);
+            let leaf = shared.join("trb64-source/checkpoint/ab/cd");
+            fs::create_dir_all(leaf.join("events")).expect("events");
+            fs::create_dir_all(leaf.join("transcript")).expect("transcript");
+            let metadata = br#"{"schema_version":2,"checkpoint_id":"abcd","agent_kind":"claude_code","created_at":1700000000}"#;
+            let events = b"{}\n";
+            let transcript = b"TRB64-TYPED-BLOB-BODY";
+            let report = b"{}";
+            fs::write(leaf.join("metadata.json"), metadata).expect("metadata");
+            fs::write(leaf.join("events/lifecycle.jsonl"), events).expect("events");
+            fs::write(leaf.join("transcript/claude_code.jsonl"), transcript).expect("transcript");
+            fs::write(leaf.join("redaction_report.json"), report).expect("report");
+            let oid = |relative: &str| {
+                f.fixture.git_text(&[
+                    "-C",
+                    "trb64-source",
+                    "hash-object",
+                    "-w",
+                    &format!("checkpoint/ab/cd/{relative}"),
+                ])
+            };
+            let metadata_oid = oid("metadata.json");
+            let events_oid = oid("events/lifecycle.jsonl");
+            let transcript_oid = oid("transcript/claude_code.jsonl");
+            let report_oid = oid("redaction_report.json");
+            let mut covered = Sha256::new();
+            covered.update(metadata);
+            covered.update(events);
+            covered.update(transcript);
+            covered.update(report);
+            let hash_file = format!("sha256:{}", hex::encode(covered.finalize()));
+            fs::write(leaf.join("content_hash.txt"), &hash_file).expect("content hash");
+            let hash_oid = oid("content_hash.txt");
+            let manifest = serde_json::json!({
+                "schema_version": 1,
+                "checkpoint_id": "abcd",
+                "content_hash": {
+                    "algorithm": "sha256",
+                    "path": "content_hash.txt",
+                    "coverage": ["metadata", "lifecycle_events", "transcript", "redaction_report"]
+                },
+                "entries": {
+                    "metadata": {"path": "metadata.json", "oid": metadata_oid, "byte_len": metadata.len()},
+                    "lifecycle_events": {"path": "events/lifecycle.jsonl", "oid": events_oid, "byte_len": events.len(), "schema_version": 2},
+                    "transcript": {"path": "transcript/claude_code.jsonl", "oid": transcript_oid, "byte_len": transcript.len()},
+                    "redaction_report": {"path": "redaction_report.json", "oid": report_oid, "byte_len": report.len()},
+                    "content_hash": {"path": "content_hash.txt", "oid": hash_oid, "byte_len": hash_file.len()}
+                }
+            });
+            fs::write(leaf.join("manifest.json"), serde_json::to_vec(&manifest).expect("manifest json"))
+                .expect("manifest");
+            f.fixture.git(&["-C", "trb64-source", "add", "."]);
+            f.fixture.git(&[
+                "-C", "trb64-source", "-c", "user.name=TRB64", "-c",
+                "user.email=trb64@example.invalid", "-c", "commit.gpgsign=false",
+                "commit", "-m", "typed roundtrip",
+            ]);
+            let tip = f.fixture.git_text(&["-C", "trb64-source", "rev-parse", "HEAD"]);
+            let tree = f.fixture.git_text(&["-C", "trb64-source", "rev-parse", "HEAD^{tree}"]);
+            let push = git_cli::git_cli(
+                shared,
+                &token,
+                &["-C", "trb64-source", "push", "--no-thin", &url, "HEAD:refs/libra/traces"],
+            );
+            assert!(
+                push.status.success(),
+                "typed push failed: {}\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&push.stderr),
+                fs::read_to_string(f.fixture.temp.path().join("process.out")).unwrap_or_default(),
+                fs::read_to_string(f.fixture.temp.path().join("process.err")).unwrap_or_default()
+            );
+            let stream = trace_stream::Entity::find()
+                .filter(trace_stream::Column::SourceRepoId.eq("trb64-source"))
+                .one(&db)
+                .await
+                .expect("stream query")
+                .expect("typed push created the stream");
+            assert_eq!(stream.tip_oid.as_deref(), Some(tip.as_str()));
+            let commit_row: (String, Option<Vec<u8>>) = db
+                .query_one_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT object_type, raw_bytes FROM trace_git_object \
+                     WHERE stream_id = $1 AND oid = $2",
+                    [stream.id.clone().into(), tip.clone().into()],
+                ))
+                .await
+                .expect("commit row")
+                .expect("commit typed row")
+                .try_get::<String>("", "object_type")
+                .map(|kind| (kind, None))
+                .expect("commit type");
+            assert_eq!(commit_row.0, "commit");
+            for sentinel in [&tip, &tree] {
+                let row = db
+                    .query_one_raw(Statement::from_sql_and_values(
+                        DatabaseBackend::Postgres,
+                        "SELECT raw_bytes FROM trace_git_object WHERE stream_id = $1 AND oid = $2",
+                        [stream.id.clone().into(), sentinel.clone().into()],
+                    ))
+                    .await
+                    .expect("sentinel row")
+                    .expect("sentinel typed row");
+                let raw: Option<Vec<u8>> = row.try_get("", "raw_bytes").expect("raw");
+                assert!(raw.is_some(), "commit/tree raw lives in PostgreSQL");
+            }
+            let blob = db
+                .query_one_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT raw_bytes FROM trace_git_object WHERE stream_id = $1 AND oid = $2",
+                    [stream.id.clone().into(), transcript_oid.clone().into()],
+                ))
+                .await
+                .expect("blob row")
+                .expect("blob typed row");
+            let blob_raw: Option<Vec<u8>> = blob.try_get("", "raw_bytes").expect("blob raw");
+            assert!(blob_raw.is_none(), "blob witness stores no raw");
+            // Object keys: commit/tree have none; blob has its final key.
+            let root = f.fixture.temp.path().join("objects");
+            let mut bodies = Vec::new();
+            fn walk(dir: &std::path::Path, bodies: &mut Vec<Vec<u8>>) {
+                if let Ok(entries) = fs::read_dir(dir) {
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        if path.is_dir() {
+                            walk(&path, bodies);
+                        } else if let Ok(bytes) = fs::read(&path) {
+                            bodies.push(bytes);
+                        }
+                    }
+                }
+            }
+            walk(&root, &mut bodies);
+            let commit_raw = f.fixture.git(&["-C", "trb64-source", "cat-file", "commit", &tip]);
+            let tree_raw = f.fixture.git(&["-C", "trb64-source", "cat-file", "tree", &tree]);
+            assert!(
+                !bodies.iter().any(|bytes| bytes == &commit_raw),
+                "commit has no final object key"
+            );
+            assert!(
+                !bodies.iter().any(|bytes| bytes == &tree_raw),
+                "tree has no final object key"
+            );
+            assert!(
+                bodies.iter().any(|bytes| bytes == transcript),
+                "blob body is at the stream key"
+            );
+        })
+        .catch_unwind()
+        .await;
+        if let Some(fixture) = fixture.as_mut() {
+            fixture.stop();
+        }
+        let closed = db.close().await;
+        drop(guard);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+        closed.expect("close roundtrip pool");
+    }
+
+    // TRB-12: projection and transcript reads go through the unified reader.
+    pub async fn trace_typed_projection_and_transcript() {
+        let (guard, db) = traces_db::TracesDb::migrated().await;
+        let mut fixture = None;
+        let result = AssertUnwindSafe(async {
+            fixture = Some(ScopeAuthFixture::new(&db).await);
+            let f = fixture.as_mut().expect("trb12 fixture");
+            let name = format!("trb12-token:{}", Uuid::new_v4().simple());
+            let token = f.static_token(&name, "/project");
+            f.bind(&f.owner, "static_push_token", &name).await;
+            f.start(true, true, "off").await;
+            let path = wire_by_path("/project", "trb12-source", &f.fixture.epoch, "sha1");
+            let shared = f.fixture.shared.path();
+            let url = git_cli::mega2_http_url(f.http_port, &path);
+            f.fixture.git(&["init", "--object-format=sha1", "trb12-source"]);
+            let leaf = shared.join("trb12-source/checkpoint/ab/cd");
+            fs::create_dir_all(leaf.join("events")).expect("trb12 events");
+            fs::create_dir_all(leaf.join("transcript")).expect("trb12 transcript");
+            let metadata = br#"{"schema_version":2,"checkpoint_id":"abcd","agent_kind":"claude_code","created_at":1700000000}"#;
+            let events = b"{}\n";
+            let transcript = b"TRB12-UNIFIED-READER-TRANSCRIPT";
+            let report = b"{}";
+            fs::write(leaf.join("metadata.json"), metadata).expect("metadata");
+            fs::write(leaf.join("events/lifecycle.jsonl"), events).expect("events");
+            fs::write(leaf.join("transcript/claude_code.jsonl"), transcript).expect("transcript");
+            fs::write(leaf.join("redaction_report.json"), report).expect("report");
+            let oid = |relative: &str| {
+                f.fixture.git_text(&[
+                    "-C",
+                    "trb12-source",
+                    "hash-object",
+                    "-w",
+                    &format!("checkpoint/ab/cd/{relative}"),
+                ])
+            };
+            let metadata_oid = oid("metadata.json");
+            let events_oid = oid("events/lifecycle.jsonl");
+            let transcript_oid = oid("transcript/claude_code.jsonl");
+            let report_oid = oid("redaction_report.json");
+            let mut covered = Sha256::new();
+            covered.update(metadata);
+            covered.update(events);
+            covered.update(transcript);
+            covered.update(report);
+            let hash_file = format!("sha256:{}", hex::encode(covered.finalize()));
+            fs::write(leaf.join("content_hash.txt"), &hash_file).expect("content hash");
+            let hash_oid = oid("content_hash.txt");
+            let manifest = serde_json::json!({
+                "schema_version": 1,
+                "checkpoint_id": "abcd",
+                "content_hash": {
+                    "algorithm": "sha256",
+                    "path": "content_hash.txt",
+                    "coverage": ["metadata", "lifecycle_events", "transcript", "redaction_report"]
+                },
+                "entries": {
+                    "metadata": {"path": "metadata.json", "oid": metadata_oid, "byte_len": metadata.len()},
+                    "lifecycle_events": {"path": "events/lifecycle.jsonl", "oid": events_oid, "byte_len": events.len(), "schema_version": 2},
+                    "transcript": {"path": "transcript/claude_code.jsonl", "oid": transcript_oid, "byte_len": transcript.len()},
+                    "redaction_report": {"path": "redaction_report.json", "oid": report_oid, "byte_len": report.len()},
+                    "content_hash": {"path": "content_hash.txt", "oid": hash_oid, "byte_len": hash_file.len()}
+                }
+            });
+            fs::write(leaf.join("manifest.json"), serde_json::to_vec(&manifest).expect("manifest json"))
+                .expect("manifest");
+            f.fixture.git(&["-C", "trb12-source", "add", "."]);
+            f.fixture.git(&[
+                "-C",
+                "trb12-source",
+                "-c",
+                "user.name=TRB12",
+                "-c",
+                "user.email=trb12@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "trb12 projection",
+            ]);
+            let push = git_cli::git_cli(
+                shared,
+                &token,
+                &[
+                    "-C",
+                    "trb12-source",
+                    "push",
+                    "--no-thin",
+                    &url,
+                    "HEAD:refs/libra/traces",
+                ],
+            );
+            assert!(
+                push.status.success(),
+                "trb12 push failed: {}\nurl: {}\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&push.stderr),
+                url,
+                fs::read_to_string(f.fixture.temp.path().join("process.out")).unwrap_or_default(),
+                String::from_utf8_lossy(&push.stderr)
+            );
+            let stream = trace_stream::Entity::find()
+                .filter(trace_stream::Column::SourceRepoId.eq("trb12-source"))
+                .one(&db)
+                .await
+                .expect("trb12 stream query")
+                .expect("trb12 push created the stream");
+            wait_for_trace_indexed(&db, &stream.id).await;
+            let bodies: Vec<String> = db
+                .query_all_raw(Statement::from_sql_and_values(
+                    DatabaseBackend::Postgres,
+                    "SELECT body FROM trace_fragment WHERE stream_id = $1 ORDER BY created_at",
+                    [stream.id.clone().into()],
+                ))
+                .await
+                .expect("trb12 fragments")
+                .into_iter()
+                .map(|row| row.try_get("", "body").expect("fragment body"))
+                .collect();
+            assert!(
+                bodies.iter().any(|body| body.contains("TRB12-UNIFIED-READER-TRANSCRIPT")),
+                "projection and transcript reads return the member body: {bodies:?}"
+            );
+        })
+        .catch_unwind()
+        .await;
+        if let Some(fixture) = fixture.as_mut() {
+            fixture.stop();
+        }
+        let closed = db.close().await;
+        drop(guard);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+        closed.expect("close trb12 projection pool");
+    }
+
+// MTR-15: the service process indexes a real Git push from the durable journal.
     pub async fn run_projection_worker() {
         let (guard, db) = traces_db::TracesDb::migrated().await;
         let mut fixture = None;
@@ -14016,6 +14357,369 @@ mod disabled_http {
         }
         closed.expect("close mount fixture pool");
     }
+
+    /// TRB-14: the real HTTP and SSH binaries read through the unified reader.
+    /// A legacy incremental push and fetch return the original bytes. After
+    /// `active`, the same bytes stay in the object store and the read fails
+    /// closed. A store-only constructor cannot serve that fetch.
+    #[allow(clippy::too_many_lines)]
+    pub async fn trace_typed_reader_paths() {
+        let (guard, db) = traces_db::TracesDb::migrated().await;
+        let mut fixture = None;
+        let result = AssertUnwindSafe(async {
+            fixture = Some(ScopeAuthFixture::new_with_kind(&db, "sha1").await);
+            let f = fixture.as_mut().expect("reader fixture");
+            let writer = f.key(SCOPE_WRITER).await;
+            let owner = f.owner.clone();
+            f.bind(&owner, "mono_account", &format!("ssh-key:{}", writer.id))
+                .await;
+            let token = wire_access_token(f, SCOPE_WRITER, &owner).await;
+            f.start(false, false, "enforce").await;
+            let locator = wire_by_path("/project", "trb14-reader", &f.fixture.epoch, "sha1");
+            let shared = f.fixture.shared.path().to_path_buf();
+            let ssh_dir = shared.join("ssh");
+            fs::create_dir_all(&ssh_dir).expect("ssh dir");
+            fs::copy(&writer.path, ssh_dir.join("client_ed25519")).expect("ssh key");
+            git_cli::write_known_hosts_via_keyscan(&ssh_dir.join("known_hosts"), f.fixture.port);
+            let ssh = git_cli::git_ssh_command(&shared, f.fixture.port);
+            let ssh_root = format!(
+                "ssh://traces@{}:{}",
+                git_cli::mega2_reachable_host(),
+                f.fixture.port
+            );
+            f.fixture
+                .git(&["init", "--object-format=sha1", "trb14-source"]);
+            let body = b"TRB14-ORIGINAL-BLOB";
+            fs::write(shared.join("trb14-source/payload.bin"), body).expect("original blob");
+            f.fixture.git(&["-C", "trb14-source", "add", "payload.bin"]);
+            f.fixture.git(&[
+                "-C",
+                "trb14-source",
+                "-c",
+                "user.name=TRB14",
+                "-c",
+                "user.email=trb14@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "original",
+            ]);
+            let blob = f
+                .fixture
+                .git_text(&["-C", "trb14-source", "rev-parse", "HEAD:payload.bin"]);
+            let first_url = format!("{ssh_root}{locator}");
+            let first = git_cli::git_cli_ssh(
+                &shared,
+                &ssh,
+                &[
+                    "-C",
+                    "trb14-source",
+                    "push",
+                    "--no-thin",
+                    &first_url,
+                    "HEAD:refs/libra/traces",
+                ],
+            );
+            git_cli::assert_git_success(&first, "TRB14 SSH first push");
+            let stream = trace_stream::Entity::find()
+                .filter(trace_stream::Column::PrincipalId.eq(owner.clone()))
+                .filter(trace_stream::Column::SourceRepoId.eq("trb14-reader"))
+                .one(&db)
+                .await
+                .expect("stream query")
+                .expect("first push created the scope");
+            wait_for_trace_indexed(&db, &stream.id).await;
+            let scope_path = format!("/.traces/by-scope/{}.git", stream.id);
+            let http_scope = git_cli::mega2_http_url(f.http_port, &scope_path);
+            let ssh_scope = format!("{ssh_root}{scope_path}");
+            fs::write(shared.join("trb14-source/second.bin"), b"TRB14-SECOND-BLOB")
+                .expect("second blob");
+            f.fixture.git(&["-C", "trb14-source", "add", "second.bin"]);
+            f.fixture.git(&[
+                "-C",
+                "trb14-source",
+                "-c",
+                "user.name=TRB14",
+                "-c",
+                "user.email=trb14@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "append",
+            ]);
+            let second_tip = f
+                .fixture
+                .git_text(&["-C", "trb14-source", "rev-parse", "HEAD"]);
+            let http_push = git_cli::git_cli_as_user(
+                &shared,
+                SCOPE_WRITER,
+                &token,
+                &[
+                    "-C",
+                    "trb14-source",
+                    "push",
+                    "--no-thin",
+                    &http_scope,
+                    "HEAD:refs/libra/traces",
+                ],
+            );
+            git_cli::assert_git_success(&http_push, "TRB14 HTTP closure push");
+            let appended = trace_stream::Entity::find_by_id(&stream.id)
+                .one(&db)
+                .await
+                .expect("appended stream")
+                .expect("scope");
+            assert_eq!(appended.tip_oid.as_deref(), Some(second_tip.as_str()));
+            wait_for_trace_indexed(&db, &stream.id).await;
+            f.fixture
+                .git(&["init", "--object-format=sha1", "trb14-http-download"]);
+            let http_fetch = git_cli::git_cli_as_user(
+                &shared,
+                SCOPE_WRITER,
+                &token,
+                &[
+                    "-C",
+                    "trb14-http-download",
+                    "fetch",
+                    &http_scope,
+                    "refs/libra/traces:refs/remotes/origin/traces",
+                ],
+            );
+            git_cli::assert_git_success(&http_fetch, "TRB14 HTTP fetch");
+            assert_eq!(
+                f.fixture
+                    .git(&["-C", "trb14-http-download", "cat-file", "blob", &blob]),
+                body
+            );
+            f.fixture
+                .git(&["init", "--object-format=sha1", "trb14-ssh-download"]);
+            let ssh_fetch = git_cli::git_cli_ssh(
+                &shared,
+                &ssh,
+                &[
+                    "-C",
+                    "trb14-ssh-download",
+                    "-c",
+                    "protocol.version=0",
+                    "fetch",
+                    &ssh_scope,
+                    "refs/libra/traces:refs/remotes/origin/traces",
+                ],
+            );
+            git_cli::assert_git_success(&ssh_fetch, "TRB14 SSH fetch");
+            assert_eq!(
+                f.fixture
+                    .git(&["-C", "trb14-ssh-download", "cat-file", "blob", &blob]),
+                body
+            );
+            fs::write(shared.join("trb14-source/third.bin"), b"TRB14-THIRD-BLOB")
+                .expect("third blob");
+            f.fixture.git(&["-C", "trb14-source", "add", "third.bin"]);
+            f.fixture.git(&[
+                "-C",
+                "trb14-source",
+                "-c",
+                "user.name=TRB14",
+                "-c",
+                "user.email=trb14@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "ssh append",
+            ]);
+            let third_tip = f
+                .fixture
+                .git_text(&["-C", "trb14-source", "rev-parse", "HEAD"]);
+            let ssh_push = git_cli::git_cli_ssh(
+                &shared,
+                &ssh,
+                &[
+                    "-C",
+                    "trb14-source",
+                    "push",
+                    "--no-thin",
+                    &ssh_scope,
+                    "HEAD:refs/libra/traces",
+                ],
+            );
+            git_cli::assert_git_success(&ssh_push, "TRB14 SSH closure push");
+            let current = trace_stream::Entity::find_by_id(&stream.id)
+                .one(&db)
+                .await
+                .expect("third tip")
+                .expect("scope");
+            assert_eq!(current.tip_oid.as_deref(), Some(third_tip.as_str()));
+            db.execute_unprepared(
+                "UPDATE trace_storage_state SET state = 'active' WHERE singleton",
+            )
+            .await
+            .expect("activate");
+            f.fixture
+                .git(&["init", "--object-format=sha1", "trb14-active-http"]);
+            let active_http = git_cli::git_cli_as_user(
+                &shared,
+                SCOPE_WRITER,
+                &token,
+                &[
+                    "-C",
+                    "trb14-active-http",
+                    "fetch",
+                    &http_scope,
+                    "refs/libra/traces:refs/remotes/origin/traces",
+                ],
+            );
+            assert!(
+                !active_http.status.success(),
+                "active HTTP fetch must fail closed: {}",
+                String::from_utf8_lossy(&active_http.stderr)
+            );
+            let http_text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&active_http.stdout),
+                String::from_utf8_lossy(&active_http.stderr)
+            );
+            assert!(!http_text.contains("postgres://"), "{http_text}");
+            assert!(!http_text.contains("TRB14-ORIGINAL-BLOB"));
+            f.fixture
+                .git(&["init", "--object-format=sha1", "trb14-active-ssh"]);
+            let active_ssh = git_cli::git_cli_ssh(
+                &shared,
+                &ssh,
+                &[
+                    "-C",
+                    "trb14-active-ssh",
+                    "-c",
+                    "protocol.version=0",
+                    "fetch",
+                    &ssh_scope,
+                    "refs/libra/traces:refs/remotes/origin/traces",
+                ],
+            );
+            assert!(
+                !active_ssh.status.success(),
+                "active SSH fetch must fail closed: {}",
+                String::from_utf8_lossy(&active_ssh.stderr)
+            );
+            let ssh_text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&active_ssh.stdout),
+                String::from_utf8_lossy(&active_ssh.stderr)
+            );
+            assert!(!ssh_text.contains("postgres://"), "{ssh_text}");
+            assert!(!ssh_text.contains("TRB14-ORIGINAL-BLOB"));
+            fs::write(shared.join("trb14-source/active.bin"), b"TRB14-ACTIVE-BLOB")
+                .expect("active blob");
+            f.fixture.git(&["-C", "trb14-source", "add", "active.bin"]);
+            f.fixture.git(&[
+                "-C",
+                "trb14-source",
+                "-c",
+                "user.name=TRB14",
+                "-c",
+                "user.email=trb14@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-m",
+                "active append",
+            ]);
+            let active_push = git_cli::git_cli_as_user(
+                &shared,
+                SCOPE_WRITER,
+                &token,
+                &[
+                    "-C",
+                    "trb14-source",
+                    "push",
+                    "--no-thin",
+                    &http_scope,
+                    "HEAD:refs/libra/traces",
+                ],
+            );
+            assert!(
+                !active_push.status.success(),
+                "active publication must fail closed: {}",
+                String::from_utf8_lossy(&active_push.stderr)
+            );
+            let push_text = format!(
+                "{}{}",
+                String::from_utf8_lossy(&active_push.stdout),
+                String::from_utf8_lossy(&active_push.stderr)
+            );
+            assert!(!push_text.contains("postgres://"), "{push_text}");
+            let held = trace_stream::Entity::find_by_id(&stream.id)
+                .one(&db)
+                .await
+                .expect("held stream")
+                .expect("scope");
+            assert_eq!(held.tip_oid.as_deref(), Some(third_tip.as_str()));
+            let state: String = db
+                .query_one_raw(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    "SELECT state AS v FROM trace_storage_state".to_owned(),
+                ))
+                .await
+                .expect("state")
+                .expect("state row")
+                .try_get("", "v")
+                .expect("state text");
+            assert_eq!(state, "active");
+            let stored = walk_contains(&f.fixture.temp.path().join("objects"), body);
+            assert!(
+                stored,
+                "the original object key remains after active refusal"
+            );
+            assert!(
+                f.fixture
+                    .service
+                    .0
+                    .as_mut()
+                    .expect("service")
+                    .try_wait()
+                    .expect("poll")
+                    .is_none(),
+                "the binary stays up after the closed reads"
+            );
+        })
+        .catch_unwind()
+        .await;
+        let cleanup = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            if let Some(fixture) = &mut fixture {
+                fixture.stop();
+            }
+        }));
+        let closed = db.close().await;
+        drop(guard);
+        if let Err(panic) = result {
+            std::panic::resume_unwind(panic);
+        }
+        if let Err(panic) = cleanup {
+            std::panic::resume_unwind(panic);
+        }
+        closed.expect("close reader fixture pool");
+    }
+
+    fn walk_contains(dir: &Path, needle: &[u8]) -> bool {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                if walk_contains(&path, needle) {
+                    return true;
+                }
+            } else if let Ok(bytes) = fs::read(&path)
+                && bytes.windows(needle.len()).any(|window| window == needle)
+            {
+                return true;
+            }
+        }
+        false
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -14166,6 +14870,313 @@ async fn no_extension_database() -> (traces_db::TracesDb, sea_orm::DatabaseConne
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn gin_optional_startup_keeps_code_and_traces_without_extension() {
     disabled_http::run_fragment_projection(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trace_typed_reader_paths() {
+    disabled_http::trace_typed_reader_paths().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trace_typed_publish_roundtrip() {
+    disabled_http::trace_typed_publish_roundtrip().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trace_typed_projection_and_transcript() {
+    disabled_http::trace_typed_projection_and_transcript().await;
+}
+
+#[cfg(mega2_test_seam)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trace_typed_publication_outcomes() {
+    use mega2_core::traces_typed_test_ops as ops;
+
+    let (guard, db) = traces_db::TracesDb::migrated().await;
+    let principal = Uuid::new_v4().to_string();
+    let target = Uuid::new_v4().to_string();
+    let stream = Uuid::new_v4().to_string();
+    let new_tip = "a".repeat(40);
+    db.execute_unprepared(&format!(
+        "INSERT INTO trace_principal (id) VALUES ('{principal}');
+         INSERT INTO trace_target (id, target_kind, project_path, active)
+             VALUES ('{target}', 'native', '/t/{target}', true);
+         INSERT INTO trace_stream (id, principal_id, target_id, source_repo_id, epoch_id, hash_kind, tip_oid)
+             VALUES ('{stream}', '{principal}', '{target}', 's', '{}', 'sha1', '{new_tip}');
+         INSERT INTO trace_ref_update (id, stream_id, ref_sequence, idempotency_key, new_tip, state, attempt_count)
+             VALUES ('{}', '{stream}', 1, 'idem-outcome', '{new_tip}', 'indexed', 0)",
+        Uuid::new_v4(),
+        Uuid::new_v4()
+    ))
+    .await
+    .expect("outcome fixture");
+
+    // The journal names this stream and tip, and the stream tip still equals it.
+    assert!(
+        ops::journal_visible_after_unknown(&db, &stream, "idem-outcome", &new_tip)
+            .await
+            .expect("journal check")
+    );
+    // A missing journal is not a rollback.
+    assert!(
+        !ops::journal_visible_after_unknown(&db, &stream, "missing", &new_tip)
+            .await
+            .expect("missing journal")
+    );
+    // A different new tip does not match.
+    assert!(
+        !ops::journal_visible_after_unknown(&db, &stream, "idem-outcome", &"b".repeat(40))
+            .await
+            .expect("different tip")
+    );
+    // A journal whose tip the stream has not reached is not a commit.
+    db.execute_unprepared(&format!(
+        "UPDATE trace_stream SET tip_oid = '{}' WHERE id = '{stream}'",
+        "c".repeat(40)
+    ))
+    .await
+    .expect("advance tip");
+    assert!(
+        !ops::journal_visible_after_unknown(&db, &stream, "idem-outcome", &new_tip)
+            .await
+            .expect("advanced tip")
+    );
+    db.close().await.expect("close outcome pool");
+    drop(guard);
+}
+
+#[cfg(mega2_test_seam)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trace_typed_begin_production() {
+    use mega2_core::traces_typed_test_ops as ops;
+
+    let (guard, db) = traces_db::TracesDb::migrated().await;
+    ops::prepare_indexes(&db).await.expect("indexes");
+    let begun = ops::begin(&db, "it-begin-production")
+        .await
+        .expect("production begin path");
+    assert_eq!(begun.state, "importing");
+    let state: String = db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT state AS v FROM trace_storage_state".to_owned(),
+        ))
+        .await
+        .expect("state")
+        .expect("state row")
+        .try_get("", "v")
+        .expect("state");
+    assert_eq!(state, "importing");
+    db.close().await.expect("close begin pool");
+    drop(guard);
+}
+
+#[cfg(mega2_test_seam)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trace_typed_index_worker() {
+    use mega2_core::traces_typed_test_ops as ops;
+
+    let (guard, db) = traces_db::TracesDb::migrated().await;
+    ops::prepare_indexes(&db).await.expect("indexes");
+    let store = ops::mock_objects();
+    // One pending journal row makes the worker attempt a write.
+    db.execute_unprepared("UPDATE trace_storage_state SET state = 'legacy' WHERE singleton")
+        .await
+        .expect("legacy");
+    let principal = Uuid::new_v4().to_string();
+    let target = Uuid::new_v4().to_string();
+    let stream = Uuid::new_v4().to_string();
+    db.execute_unprepared(&format!(
+        "INSERT INTO trace_principal (id) VALUES ('{principal}');
+         INSERT INTO trace_target (id, target_kind, project_path, active)
+             VALUES ('{target}', 'native', '/t/{target}', true);
+         INSERT INTO trace_stream (id, principal_id, target_id, source_repo_id, epoch_id, hash_kind, tip_oid)
+             VALUES ('{stream}', '{principal}', '{target}', 's', '{}', 'sha1', NULL);
+         INSERT INTO trace_ref_update (id, stream_id, ref_sequence, idempotency_key, new_tip, state, attempt_count)
+             VALUES ('{}', '{stream}', 1, '{}', '{}', 'pending', 0)",
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        Uuid::new_v4(),
+        "a".repeat(40)
+    ))
+    .await
+    .expect("pending journal");
+    let set_state = |state: &'static str| {
+        let db = db.clone();
+        async move {
+            db.execute_unprepared(&format!(
+                "UPDATE trace_storage_state SET state = '{state}' WHERE singleton"
+            ))
+            .await
+            .expect("state");
+        }
+    };
+    // Maintenance states index nothing, with either mode.
+    for state in ["importing", "ready"] {
+        set_state(state).await;
+        assert_eq!(ops::index_once_for_test(&db, &store, true).await.unwrap(), 0);
+        assert_eq!(ops::index_once_for_test(&db, &store, false).await.unwrap(), 0);
+    }
+    // Active typed worker runs; LegacyOnly refuses before any projection write.
+    set_state("active").await;
+    // The typed worker may reject the seeded row's integrity, but it must not
+    // stop on a storage-state conflict.
+    let typed = ops::index_once_for_test(&db, &store, true).await;
+    assert!(
+        !typed.as_ref().is_err_and(|error| error.to_string().contains("storage_state_conflict")),
+        "{typed:?}"
+    );
+    let legacy = ops::index_once_for_test(&db, &store, false)
+        .await
+        .expect_err("LegacyOnly active");
+    assert!(
+        legacy.to_string().contains("storage_state_conflict"),
+        "{legacy}"
+    );
+    db.close().await.expect("close worker pool");
+    drop(guard);
+}
+
+#[cfg(mega2_test_seam)]
+#[test]
+fn trace_typed_production_mode_switch() {
+    use mega2_core::traces_typed_test_ops as ops;
+
+    let store = ops::mock_objects();
+    assert_eq!(
+        ops::publisher_production_mode(&store),
+        ops::TypedWriteMode::TypedV2
+    );
+}
+
+#[cfg(mega2_test_seam)]
+#[test]
+fn trace_typed_publisher_constructor_mode() {
+    use mega2_core::traces_typed_test_ops::{self as ops, TypedWriteMode};
+
+    let store = ops::mock_objects();
+    assert_eq!(ops::publisher_new_mode(&store), TypedWriteMode::LegacyOnly);
+    assert_eq!(
+        ops::publisher_explicit_mode(&store, TypedWriteMode::TypedV2),
+        TypedWriteMode::TypedV2
+    );
+    assert_eq!(
+        ops::publisher_production_mode(&store),
+        TypedWriteMode::TypedV2
+    );
+}
+
+#[cfg(mega2_test_seam)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn trace_typed_activation_and_fence() {
+    use mega2_core::traces_typed_test_ops as ops;
+    use sha2::{Digest, Sha256};
+
+    let (guard, db) = traces_db::TracesDb::migrated().await;
+    ops::prepare_indexes(&db).await.expect("keyset indexes");
+    let begun = ops::begin(&db, "it-activate").await.expect("begin");
+    assert_eq!(begun.state, "importing");
+    assert_eq!(begun.journal_count, 0);
+    assert_eq!(begun.visible_count, 0);
+
+    let store = ops::mock_objects();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let verified = ops::verify(&db, &store, false, deadline)
+        .await
+        .expect("empty verify");
+    assert!(!verified.read_only);
+    let ready = ops::ready(&db, &store, deadline).await.expect("ready");
+    assert_eq!(ready.state, "ready");
+
+    // No current-W0 recovery record yet: activation stays refused.
+    assert!(ops::activate_for_test(&db).await.is_err());
+
+    let evidence = b"continuous-archive: on\nrpo: 5m\nrestore-drill: 2026-12-03\n";
+    let digest: [u8; 32] = Sha256::digest(evidence).into();
+    ops::record_recovery(&db, "it-activate", evidence, &digest, &[0x11u8; 32], &[0x22u8; 32])
+        .await
+        .expect("record recovery");
+
+    // Activation requires the admission singleton and fresh samples.
+    ops::admission_set_for_test(
+        &db,
+        1_000,
+        "closed",
+        None,
+        0,
+        0,
+        "it-data",
+        "it-wal",
+        3600,
+        1,
+        1,
+        0,
+        1,
+        0,
+    )
+    .await
+    .expect("admission");
+    db.execute_unprepared(
+        "INSERT INTO mega2_volume_reading (probe_id, free_bytes, used_bytes, sampled_at, volume_id)
+         VALUES ('it-data', 10000000000, 1, clock_timestamp(), 'it-data'),
+                ('it-wal', 10000000000, 1, clock_timestamp(), 'it-wal')",
+    )
+    .await
+    .expect("volume readings");
+    // The fixture enters active only through the maintenance service.
+    let active = ops::activate_for_test(&db).await.expect("activate");
+    assert_eq!(active.state, "active");
+    assert_eq!(active.journal_watermark, begun.journal_watermark);
+    assert_eq!(active.journal_count, begun.journal_count);
+    assert_eq!(active.visible_count, begun.visible_count);
+    let state: String = db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT state AS v FROM trace_storage_state".to_owned(),
+        ))
+        .await
+        .expect("state query")
+        .expect("state row")
+        .try_get("", "v")
+        .expect("state");
+    assert_eq!(state, "active");
+
+    // The committed journal watermark did not move past the locked W0.
+    let stored_count: i64 = db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT journal_count AS v FROM trace_storage_state".to_owned(),
+        ))
+        .await
+        .expect("journal count query")
+        .expect("journal count row")
+        .try_get("", "v")
+        .expect("journal count");
+    assert!(stored_count <= begun.journal_count);
+
+    // A non-read-only verify on active is refused and leaves the state alone.
+    let rejected = ops::verify(&db, &store, false, deadline)
+        .await
+        .expect_err("active non-read-only verify");
+    assert!(
+        rejected
+            .to_string()
+            .contains("non-read-only verify rejects"),
+        "{rejected}"
+    );
+
+    // Unmarked DML on a fenced table is refused after activation.
+    let fenced = db
+        .execute_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "UPDATE trace_stream SET tip_oid = tip_oid".to_owned(),
+        ))
+        .await
+        .expect_err("active fence rejects unmarked write");
+    assert!(fenced.to_string().contains("fence"), "{fenced}");
+
+    db.close().await.expect("close activation pool");
+    drop(guard);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -17276,4 +18287,1170 @@ fn legacy_retirement_stage_31() {
         hits.is_empty(),
         "non-allowlisted legacy entity symbols: {hits:?}"
     );
+}
+
+/// TRB-13: activation fence rejects unmarked writes once storage leaves legacy,
+/// and active accepts only a transaction-local typed-v2 mark.
+#[tokio::test]
+async fn trace_typed_activation_ddl() {
+    let (guard, db) = traces_db::TracesDb::migrated().await;
+    let fenced = [
+        "trace_stream",
+        "trace_object",
+        "trace_ref_update",
+        "trace_checkpoint",
+        "trace_session",
+        "trace_resource",
+        "trace_code_link",
+        "trace_fragment",
+        "trace_fragment_membership",
+    ];
+    for table in fenced {
+        let row = db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT pg_get_triggerdef(t.oid) AS def,
+                        ((t.tgtype & 1) = 0 AND (t.tgtype & 2) <> 0) AS statement_before
+                 FROM pg_trigger t
+                 JOIN pg_class c ON c.oid = t.tgrelid
+                 JOIN pg_namespace n ON n.oid = c.relnamespace
+                 WHERE n.nspname = current_schema()
+                   AND c.relname = $1
+                   AND t.tgname = $2
+                   AND NOT t.tgisinternal",
+                [
+                    table.into(),
+                    format!("trace_typed_activation_fence_{table}").into(),
+                ],
+            ))
+            .await
+            .expect("trigger lookup")
+            .expect("activation trigger");
+        let def: String = row.try_get("", "def").expect("trigger def");
+        assert!(
+            row.try_get::<bool>("", "statement_before").expect("tgtype"),
+            "{table} fence is a statement-level BEFORE trigger: {def}"
+        );
+        assert!(def.contains("BEFORE"), "{def}");
+        assert!(def.contains("FOR EACH STATEMENT"), "{def}");
+    }
+    let ingest = db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS v
+             FROM pg_trigger t
+             JOIN pg_class c ON c.oid = t.tgrelid
+             JOIN pg_proc p ON p.oid = t.tgfoid
+             WHERE c.relname = 'trace_ingest_attempt'
+               AND p.proname = 'trace_typed_activation_fence'
+               AND NOT t.tgisinternal",
+        ))
+        .await
+        .expect("ingest trigger lookup")
+        .expect("count");
+    assert_eq!(ingest.try_get::<i64>("", "v").expect("count"), 0);
+
+    let principal = Uuid::new_v4().to_string();
+    let target = Uuid::new_v4().to_string();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO trace_principal (id, created_at) VALUES ($1, now())",
+        [principal.clone().into()],
+    ))
+    .await
+    .expect("principal");
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO trace_target
+         (id, target_kind, project_path, active, created_at)
+         VALUES ($1, 'native', $2, true, now())",
+        [target.clone().into(), format!("/team/{target}").into()],
+    ))
+    .await
+    .expect("target");
+    let stream = Uuid::new_v4().to_string();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO trace_stream
+         (id, principal_id, target_id, source_repo_id, epoch_id, hash_kind, created_at)
+         VALUES ($1, $2, $3, 'source-opaque', $4, 'sha1', now())",
+        [
+            stream.clone().into(),
+            principal.into(),
+            target.into(),
+            Uuid::new_v4().to_string().into(),
+        ],
+    ))
+    .await
+    .expect("legacy unmarked publish DML");
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO trace_checkpoint
+         (id, stream_id, checkpoint_key, original_tree, created_at)
+         VALUES ($1, $2, 'legacy-worker', 'tree-legacy', now())",
+        [Uuid::new_v4().to_string().into(), stream.clone().into()],
+    ))
+    .await
+    .expect("legacy unmarked worker DML");
+
+    async fn set_state(db: &sea_orm::DatabaseConnection, state: &str) {
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE trace_storage_state SET state = $1 WHERE singleton",
+            [state.into()],
+        ))
+        .await
+        .unwrap_or_else(|_| panic!("set state {state}"));
+    }
+    async fn publish_unmarked(
+        db: &sea_orm::DatabaseConnection,
+        stream: &str,
+        oid: &str,
+    ) -> Result<(), sea_orm::DbErr> {
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO trace_object
+             (id, stream_id, hash_kind, oid, visible, created_at)
+             VALUES ($1, $2, 'sha1', $3, true, now())",
+            [Uuid::new_v4().to_string().into(), stream.into(), oid.into()],
+        ))
+        .await
+        .map(|_| ())
+    }
+    async fn worker_unmarked(
+        db: &sea_orm::DatabaseConnection,
+        stream: &str,
+        key: &str,
+    ) -> Result<(), sea_orm::DbErr> {
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO trace_checkpoint
+             (id, stream_id, checkpoint_key, original_tree, created_at)
+             VALUES ($1, $2, $3, 'tree', now())",
+            [Uuid::new_v4().to_string().into(), stream.into(), key.into()],
+        ))
+        .await
+        .map(|_| ())
+    }
+    async fn expect_rejected(result: Result<(), sea_orm::DbErr>, label: &str) {
+        let error = result.expect_err(label);
+        assert!(
+            error
+                .to_string()
+                .contains("typed activation fence rejected"),
+            "{label}: {error}"
+        );
+    }
+
+    for state in ["importing", "ready", "active"] {
+        set_state(&db, state).await;
+        expect_rejected(
+            publish_unmarked(&db, &stream, &format!("{state}-pub-unmarked-oid-pad-pad")).await,
+            &format!("{state} unmarked publish"),
+        )
+        .await;
+        expect_rejected(
+            worker_unmarked(&db, &stream, &format!("{state}-worker-unmarked")).await,
+            &format!("{state} unmarked worker"),
+        )
+        .await;
+    }
+
+    set_state(&db, "importing").await;
+    let txn = db.begin().await.expect("begin marked importing");
+    txn.execute_unprepared("SELECT pg_catalog.set_config('mega2.typed_write', 'typed-v2', true)")
+        .await
+        .expect("mark");
+    let marked_importing = txn
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO trace_object
+             (id, stream_id, hash_kind, oid, visible, created_at)
+             VALUES ($1, $2, 'sha1', 'marked-importing-oid-pad-pad-pad', true, now())",
+            [Uuid::new_v4().to_string().into(), stream.clone().into()],
+        ))
+        .await;
+    expect_rejected(marked_importing.map(|_| ()), "importing marked publish").await;
+    txn.rollback().await.expect("rollback marked importing");
+
+    set_state(&db, "active").await;
+    let txn = db.begin().await.expect("begin marked active");
+    txn.execute_unprepared("SELECT pg_catalog.set_config('mega2.typed_write', 'typed-v2', true)")
+        .await
+        .expect("mark");
+    txn.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO trace_object
+         (id, stream_id, hash_kind, oid, visible, created_at)
+         VALUES ($1, $2, 'sha1', 'marked-active-publish-oid-pad', true, now())",
+        [Uuid::new_v4().to_string().into(), stream.clone().into()],
+    ))
+    .await
+    .expect("active marked publish");
+    txn.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO trace_checkpoint
+         (id, stream_id, checkpoint_key, original_tree, created_at)
+         VALUES ($1, $2, 'active-marked-worker', 'tree-active', now())",
+        [Uuid::new_v4().to_string().into(), stream.clone().into()],
+    ))
+    .await
+    .expect("active marked worker");
+    txn.commit().await.expect("commit marked active");
+
+    let objects = tempfile::tempdir().expect("object bytes");
+    let body = b"old-process-object-bytes";
+    let object_path = objects.path().join("v1-final-key");
+    std::fs::write(&object_path, body).expect("store old object bytes");
+    let hidden_oid = "rejected-visible-oid-pad-pad-pad-pad";
+    expect_rejected(
+        publish_unmarked(&db, &stream, hidden_oid).await,
+        "active unmarked membership",
+    )
+    .await;
+    assert_eq!(
+        std::fs::read(&object_path).expect("read object bytes"),
+        body,
+        "the fence trigger does not delete object-storage bytes"
+    );
+    let visible = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS v
+             FROM trace_object
+             WHERE stream_id = $1 AND oid = $2 AND visible",
+            [stream.into(), hidden_oid.into()],
+        ))
+        .await
+        .expect("visible lookup")
+        .expect("visible row");
+    assert_eq!(
+        visible.try_get::<i64>("", "v").expect("visible count"),
+        0,
+        "rejected bytes do not become visible"
+    );
+
+    db.close().await.expect("close database");
+    drop(guard);
+}
+
+fn activation_sqlstate(err: &sea_orm::DbErr) -> Option<String> {
+    match err {
+        sea_orm::DbErr::Exec(sea_orm::RuntimeErr::SqlxError(error))
+        | sea_orm::DbErr::Query(sea_orm::RuntimeErr::SqlxError(error)) => error
+            .as_database_error()
+            .and_then(|db| db.code().map(|code| code.to_string())),
+        _ => None,
+    }
+}
+
+/// TRB-38: fenced DML accepts only READ COMMITTED, including while legacy.
+#[tokio::test]
+async fn trace_typed_fence_hardening() {
+    let (guard, db) = traces_db::TracesDb::migrated().await;
+    let principal = Uuid::new_v4().to_string();
+    let target = Uuid::new_v4().to_string();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO trace_principal (id, created_at) VALUES ($1, now())",
+        [principal.clone().into()],
+    ))
+    .await
+    .expect("principal");
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO trace_target
+         (id, target_kind, project_path, active, created_at)
+         VALUES ($1, 'native', $2, true, now())",
+        [target.clone().into(), format!("/team/{target}").into()],
+    ))
+    .await
+    .expect("target");
+    let stream = Uuid::new_v4().to_string();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO trace_stream
+         (id, principal_id, target_id, source_repo_id, epoch_id, hash_kind, created_at)
+         VALUES ($1, $2, $3, 'source-opaque', $4, 'sha1', now())",
+        [
+            stream.clone().into(),
+            principal.into(),
+            target.into(),
+            Uuid::new_v4().to_string().into(),
+        ],
+    ))
+    .await
+    .expect("legacy read committed publish write");
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO trace_object
+         (id, stream_id, hash_kind, oid, visible, created_at)
+         VALUES ($1, $2, 'sha1', 'legacy-read-committed-oid-pad', true, now())",
+        [Uuid::new_v4().to_string().into(), stream.clone().into()],
+    ))
+    .await
+    .expect("legacy read committed object write");
+
+    async fn set_state(db: &sea_orm::DatabaseConnection, state: &str) {
+        db.execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE trace_storage_state SET state = $1 WHERE singleton",
+            [state.into()],
+        ))
+        .await
+        .unwrap_or_else(|_| panic!("set state {state}"));
+    }
+
+    for state in ["legacy", "importing", "ready", "active"] {
+        set_state(&db, state).await;
+        let txn = db.begin().await.expect("begin repeatable read");
+        txn.execute_unprepared("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+            .await
+            .expect("set repeatable read");
+        let rejected = txn
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "INSERT INTO trace_object
+                 (id, stream_id, hash_kind, oid, visible, created_at)
+                 VALUES ($1, $2, 'sha1', $3, true, now())",
+                [
+                    Uuid::new_v4().to_string().into(),
+                    stream.clone().into(),
+                    format!("{state}-repeatable-read-oid-pad").into(),
+                ],
+            ))
+            .await
+            .expect_err("non-read-committed fenced DML");
+        assert_eq!(
+            activation_sqlstate(&rejected).as_deref(),
+            Some("MX501"),
+            "{state} isolation rejection: {rejected}"
+        );
+        txn.rollback().await.expect("rollback isolation rejection");
+    }
+
+    set_state(&db, "active").await;
+    let txn = db.begin().await.expect("begin read-only snapshot");
+    txn.execute_unprepared("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await
+        .expect("set read-only snapshot");
+    let visible = txn
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS v FROM trace_object WHERE stream_id = $1",
+            [stream.clone().into()],
+        ))
+        .await
+        .expect("read-only snapshot query")
+        .expect("read-only snapshot row");
+    assert_eq!(visible.try_get::<i64>("", "v").expect("count"), 1);
+    txn.commit().await.expect("commit read-only snapshot");
+
+    for state in ["importing", "ready"] {
+        set_state(&db, state).await;
+        let rejected = db
+            .execute_unprepared("TRUNCATE trace_session")
+            .await
+            .expect_err("maintenance truncate");
+        assert_eq!(
+            activation_sqlstate(&rejected).as_deref(),
+            Some("MX501"),
+            "{state} truncate: {rejected}"
+        );
+    }
+
+    db.close().await.expect("close database");
+    drop(guard);
+}
+
+/// TRB-32: publisher and worker fence SQLSTATE MX501 is storage_state_conflict 409.
+#[tokio::test]
+async fn trace_typed_storage_state_conflict() {
+    let (guard, db) = traces_db::TracesDb::migrated().await;
+    let principal = Uuid::new_v4().to_string();
+    let target = Uuid::new_v4().to_string();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO trace_principal (id, created_at) VALUES ($1, now())",
+        [principal.clone().into()],
+    ))
+    .await
+    .expect("principal");
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO trace_target
+         (id, target_kind, project_path, active, created_at)
+         VALUES ($1, 'native', $2, true, now())",
+        [target.clone().into(), format!("/team/{target}").into()],
+    ))
+    .await
+    .expect("target");
+    let stream = Uuid::new_v4().to_string();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO trace_stream
+         (id, principal_id, target_id, source_repo_id, epoch_id, hash_kind, created_at)
+         VALUES ($1, $2, $3, 'source-opaque', $4, 'sha1', now())",
+        [
+            stream.clone().into(),
+            principal.into(),
+            target.into(),
+            Uuid::new_v4().to_string().into(),
+        ],
+    ))
+    .await
+    .expect("legacy read committed publish write");
+    let journal = Uuid::new_v4().to_string();
+    db.execute_raw(Statement::from_sql_and_values(
+        DatabaseBackend::Postgres,
+        "INSERT INTO trace_ref_update
+         (id, stream_id, ref_sequence, idempotency_key, new_tip, state, attempt_count, created_at)
+         VALUES ($1, $2, 1, $3, 'legacy-tip', 'pending', 0, now())",
+        [
+            journal.clone().into(),
+            stream.clone().into(),
+            Uuid::new_v4().to_string().into(),
+        ],
+    ))
+    .await
+    .expect("legacy worker journal");
+
+    fn assert_conflict(err: sea_orm::DbErr, leaked: &str) {
+        assert_eq!(activation_sqlstate(&err).as_deref(), Some("MX501"), "{err}");
+        let mapped = mega2_core::MegaError::from(err).map_storage_state_conflict();
+        match mapped {
+            mega2_core::MegaError::Traces(traces) => {
+                assert_eq!(traces.code(), "storage_state_conflict");
+                assert_eq!(traces.http_status().as_u16(), 409);
+                assert_eq!(traces.public_message(), "storage_state_conflict");
+                assert_eq!(traces.to_string(), traces.public_message());
+                assert!(!traces.to_string().contains("query_timeout"));
+                assert!(!traces.to_string().contains("MX501"));
+                assert!(!traces.to_string().contains(leaked), "{}", traces);
+            }
+            other => panic!("storage conflict folded: {other}"),
+        }
+    }
+
+    db.execute_unprepared("UPDATE trace_storage_state SET state = 'importing' WHERE singleton")
+        .await
+        .expect("importing");
+    let hidden = "secret-transcript-publisher-oid";
+    let publish = db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO trace_object
+             (id, stream_id, hash_kind, oid, visible, created_at)
+             VALUES ($1, $2, 'sha1', $3, true, now())",
+            [
+                Uuid::new_v4().to_string().into(),
+                stream.clone().into(),
+                hidden.into(),
+            ],
+        ))
+        .await
+        .expect_err("importing publisher write");
+    assert_conflict(publish, hidden);
+    let claim = db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "UPDATE trace_ref_update
+             SET state = 'claimed', attempt_count = attempt_count + 1
+             WHERE id = $1 AND state = 'pending'",
+            [journal.clone().into()],
+        ))
+        .await
+        .expect_err("importing worker claim");
+    assert_conflict(claim, "trace_ref_update");
+    let project = db
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO trace_checkpoint
+             (id, stream_id, checkpoint_key, original_tree, created_at)
+             VALUES ($1, $2, 'secret-transcript-worker', 'tree', now())",
+            [Uuid::new_v4().to_string().into(), stream.clone().into()],
+        ))
+        .await
+        .expect_err("importing worker projection");
+    assert_conflict(project, "secret-transcript-worker");
+
+    let unchanged =
+        mega2_core::MegaError::Db(sea_orm::DbErr::Custom("secret transcript line".into()))
+            .map_storage_state_conflict();
+    assert!(
+        matches!(unchanged, mega2_core::MegaError::Db(_)),
+        "unrelated storage error folded: {unchanged}"
+    );
+    assert!(!matches!(unchanged, mega2_core::MegaError::Traces(_)));
+
+    let still_pending = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT state FROM trace_ref_update WHERE id = $1",
+            [journal.into()],
+        ))
+        .await
+        .expect("journal")
+        .expect("journal row");
+    assert_eq!(
+        still_pending.try_get::<String>("", "state").expect("state"),
+        "pending"
+    );
+    let visible = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT count(*)::bigint AS v FROM trace_object WHERE oid = $1",
+            [hidden.into()],
+        ))
+        .await
+        .expect("visible")
+        .expect("visible row");
+    assert_eq!(visible.try_get::<i64>("", "v").expect("count"), 0);
+
+    db.execute_unprepared("UPDATE trace_storage_state SET state = 'legacy' WHERE singleton")
+        .await
+        .expect("legacy");
+    let txn = db.begin().await.expect("begin repeatable read");
+    txn.execute_unprepared("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+        .await
+        .expect("set repeatable read");
+    let isolated = txn
+        .execute_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "INSERT INTO trace_object
+             (id, stream_id, hash_kind, oid, visible, created_at)
+             VALUES ($1, $2, 'sha1', 'legacy-repeatable-read-oid', true, now())",
+            [Uuid::new_v4().to_string().into(), stream.into()],
+        ))
+        .await
+        .expect_err("isolation guard");
+    txn.rollback().await.expect("rollback");
+    assert_conflict(isolated, "repeatable");
+
+    let definition = db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT pg_get_functiondef('trace_typed_activation_fence()'::regprocedure) AS def",
+        ))
+        .await
+        .expect("function def")
+        .expect("function row");
+    let def: String = definition.try_get("", "def").expect("def");
+    let isolation = def.find("transaction_isolation").expect("isolation guard");
+    let state_read = def.find("trace_storage_state").expect("state read");
+    assert!(isolation < state_read, "isolation guard still runs first");
+    assert!(def.contains("MX501"));
+    assert!(def.contains("read committed"));
+
+    db.close().await.expect("close database");
+    drop(guard);
+}
+
+#[cfg(mega2_test_seam)]
+mod typed_offline_import {
+    use std::time::{Duration, Instant};
+
+    use mega2_core::traces_typed_test_ops::{
+        self, ImportCapacityLimits, ImportPageStop, ImportStop,
+    };
+    use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
+    use uuid::Uuid;
+
+    use super::traces_db::TracesDb;
+
+    fn open_limits(wal: i64, orphan: i64) -> ImportCapacityLimits {
+        ImportCapacityLimits {
+            wal_increment_limit: wal,
+            archive_delay_limit: i64::MAX,
+            data_probe_id: "probe-offline".to_owned(),
+            data_free_floor: 0,
+            sample_max_age_seconds: i64::MAX,
+            orphan_threshold: orphan,
+        }
+    }
+
+    async fn exec(db: &DatabaseConnection, sql: &str) {
+        db.execute_unprepared(sql).await.expect("statement");
+    }
+
+    async fn count(db: &DatabaseConnection, sql: &str) -> i64 {
+        let row = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                sql.to_owned(),
+            ))
+            .await
+            .expect("count")
+            .expect("count row");
+        row.try_get("", "v").expect("v")
+    }
+
+    async fn membership(db: &DatabaseConnection) -> Vec<String> {
+        let rows = db
+            .query_all_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT stream_id || ' ' || hash_kind || ' ' || oid || ' ' || visible::text AS v \
+                 FROM trace_object \
+                 ORDER BY stream_id COLLATE \"C\", hash_kind COLLATE \"C\", oid COLLATE \"C\""
+                    .to_owned(),
+            ))
+            .await
+            .expect("membership");
+        rows.into_iter()
+            .map(|row| row.try_get("", "v").expect("membership row"))
+            .collect()
+    }
+
+    async fn ensure_stream(db: &DatabaseConnection) -> String {
+        let stream = Uuid::new_v4().to_string();
+        let principal = Uuid::new_v4().to_string();
+        let target = Uuid::new_v4().to_string();
+        let epoch = Uuid::new_v4().to_string();
+        exec(
+            db,
+            &format!("INSERT INTO trace_principal (id) VALUES ('{principal}')"),
+        )
+        .await;
+        exec(
+            db,
+            &format!(
+                "INSERT INTO trace_target (id, target_kind, project_path, active) \
+                 VALUES ('{target}', 'native', '/team/{target}', true)"
+            ),
+        )
+        .await;
+        exec(
+            db,
+            &format!(
+                "INSERT INTO trace_stream (
+                    id, principal_id, target_id, source_repo_id, epoch_id, hash_kind, tip_oid
+                 ) VALUES (
+                    '{stream}', '{principal}', '{target}', 'source', '{epoch}', 'sha1', NULL
+                 )"
+            ),
+        )
+        .await;
+        stream
+    }
+
+    async fn sample(db: &DatabaseConnection) {
+        exec(
+            db,
+            "DELETE FROM mega2_volume_reading WHERE probe_id = 'probe-offline'; \
+             INSERT INTO mega2_volume_reading \
+                 (probe_id, free_bytes, used_bytes, sampled_at, volume_id) \
+             VALUES ('probe-offline', 1000000000, 1, clock_timestamp(), 'probe-offline')",
+        )
+        .await;
+    }
+
+    async fn legacy_again(db: &DatabaseConnection) {
+        exec(
+            db,
+            "UPDATE trace_storage_state \
+             SET state = 'legacy', \
+                 journal_watermark = NULL, \
+                 journal_count = NULL, \
+                 visible_watermark = NULL, \
+                 visible_count = NULL \
+             WHERE singleton",
+        )
+        .await;
+    }
+
+    async fn remember(db: &DatabaseConnection, stream: &str, oid: &str, visible: bool) {
+        exec(
+            db,
+            &format!(
+                "INSERT INTO trace_object (id, stream_id, hash_kind, oid, visible) \
+                 VALUES ('{}', '{stream}', 'sha1', '{oid}', {visible})",
+                Uuid::new_v4()
+            ),
+        )
+        .await;
+    }
+
+    async fn put_member(
+        db: &DatabaseConnection,
+        store: &mega2_core::orbit_api::factory::MegaObjectStorageWrapper,
+        stream: &str,
+        object_type: &str,
+        payload: &[u8],
+        visible: bool,
+    ) -> String {
+        let oid = traces_typed_test_ops::historical_oid("sha1", object_type, payload).expect("oid");
+        traces_typed_test_ops::put_historical(store, stream, "sha1", &oid, payload)
+            .await
+            .expect("put");
+        remember(db, stream, &oid, visible).await;
+        oid
+    }
+
+    async fn typed_count(db: &DatabaseConnection) -> i64 {
+        count(db, "SELECT count(*)::bigint AS v FROM trace_git_object").await
+    }
+
+    async fn cursor_count(db: &DatabaseConnection) -> i64 {
+        count(
+            db,
+            "SELECT count(*)::bigint AS v FROM trace_typed_import_cursor",
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn trace_typed_offline_migration() {
+        let (guard, db) = TracesDb::migrated().await;
+        traces_typed_test_ops::prepare_indexes(&db)
+            .await
+            .expect("indexes");
+        let stream = ensure_stream(&db).await;
+        let store = traces_typed_test_ops::mock_objects();
+        let commit = put_member(&db, &store, &stream, "commit", b"commit-body\n", true).await;
+        let tree = put_member(&db, &store, &stream, "tree", b"tree-body", true).await;
+        for index in 0..127 {
+            let payload = format!("blob-{index:04}");
+            put_member(&db, &store, &stream, "blob", payload.as_bytes(), true).await;
+        }
+        let hidden = put_member(&db, &store, &stream, "blob", b"hidden-body", false).await;
+        let original = membership(&db).await;
+        sample(&db).await;
+        let begun = traces_typed_test_ops::begin(&db, "maint-offline")
+            .await
+            .expect("begin");
+        assert_eq!(begun.state, "importing");
+        assert_eq!(begun.visible_count, 129);
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let first = traces_typed_test_ops::import(&db, &store, &open_limits(0, i64::MAX), deadline)
+            .await
+            .expect("first import");
+        assert_eq!(first.committed_objects, 128, "{first:?}");
+        match first.stop {
+            Some(ImportStop::Capacity(ImportPageStop::WalIncrement { limit, increment })) => {
+                assert_eq!(limit, 0);
+                assert!(increment > 0, "increment {increment}");
+            }
+            other => panic!("expected wal stop, got {other:?}"),
+        }
+        assert_eq!(typed_count(&db).await, 128);
+        assert_eq!(cursor_count(&db).await, 128);
+        assert_eq!(membership(&db).await, original);
+
+        let resumed =
+            traces_typed_test_ops::import(&db, &store, &open_limits(0, i64::MAX), deadline)
+                .await
+                .expect("resume");
+        assert_eq!(resumed.stop, None, "{resumed:?}");
+        assert_eq!(resumed.committed_objects, 1);
+        assert_eq!(typed_count(&db).await, 129);
+        assert_eq!(cursor_count(&db).await, 129);
+
+        let repeated =
+            traces_typed_test_ops::import(&db, &store, &open_limits(0, i64::MAX), deadline)
+                .await
+                .expect("repeat");
+        assert_eq!(repeated.committed_objects, 0);
+        assert_eq!(repeated.stop, None);
+        assert_eq!(typed_count(&db).await, 129);
+        assert_eq!(
+            count(
+                &db,
+                &format!(
+                    "SELECT count(*)::bigint AS v FROM trace_git_object \
+                     WHERE oid = '{commit}' AND object_type = 'commit'"
+                ),
+            )
+            .await,
+            1
+        );
+        assert_eq!(
+            count(
+                &db,
+                &format!(
+                    "SELECT count(*)::bigint AS v FROM trace_git_object \
+                     WHERE oid = '{tree}' AND object_type = 'tree'"
+                ),
+            )
+            .await,
+            1
+        );
+        assert_eq!(
+            count(
+                &db,
+                &format!(
+                    "SELECT count(*)::bigint AS v FROM trace_git_object WHERE oid = '{hidden}'"
+                ),
+            )
+            .await,
+            0
+        );
+        assert_eq!(membership(&db).await, original);
+
+        legacy_again(&db).await;
+        let corrupt_oid =
+            traces_typed_test_ops::historical_oid("sha1", "blob", b"real-bytes").expect("oid");
+        traces_typed_test_ops::put_historical(
+            &store,
+            &stream,
+            "sha1",
+            &corrupt_oid,
+            b"other-bytes",
+        )
+        .await
+        .expect("corrupt bytes");
+        remember(&db, &stream, &corrupt_oid, true).await;
+        sample(&db).await;
+        traces_typed_test_ops::begin(&db, "maint-offline-corrupt")
+            .await
+            .expect("begin corrupt");
+        let corrupt =
+            traces_typed_test_ops::import(&db, &store, &open_limits(i64::MAX, i64::MAX), deadline)
+                .await
+                .expect("corrupt stop");
+        assert_eq!(corrupt.committed_objects, 0, "{corrupt:?}");
+        assert_eq!(corrupt.stop, Some(ImportStop::Corrupt));
+        assert_eq!(typed_count(&db).await, 129);
+        assert_eq!(cursor_count(&db).await, 129);
+
+        legacy_again(&db).await;
+        exec(
+            &db,
+            &format!("DELETE FROM trace_object WHERE oid = '{corrupt_oid}'"),
+        )
+        .await;
+        let tag_payload =
+            b"object abc\ntype commit\ntag sample\ntagger Test <t@example.test> 0 +0000\n\ntag\n";
+        let tag_oid =
+            traces_typed_test_ops::historical_oid("sha1", "tag", tag_payload).expect("tag oid");
+        traces_typed_test_ops::put_historical(&store, &stream, "sha1", &tag_oid, tag_payload)
+            .await
+            .expect("tag bytes");
+        remember(&db, &stream, &tag_oid, true).await;
+        sample(&db).await;
+        traces_typed_test_ops::begin(&db, "maint-offline-tag")
+            .await
+            .expect("begin tag");
+        let tag =
+            traces_typed_test_ops::import(&db, &store, &open_limits(i64::MAX, i64::MAX), deadline)
+                .await
+                .expect("tag stop");
+        assert_eq!(tag.committed_objects, 0, "{tag:?}");
+        assert_eq!(tag.stop, Some(ImportStop::Tag));
+        assert_eq!(typed_count(&db).await, 129);
+        assert_eq!(cursor_count(&db).await, 129);
+
+        legacy_again(&db).await;
+        exec(
+            &db,
+            &format!("DELETE FROM trace_object WHERE oid = '{tag_oid}'"),
+        )
+        .await;
+        let missing_oid =
+            traces_typed_test_ops::historical_oid("sha1", "blob", b"absent-body").expect("oid");
+        remember(&db, &stream, &missing_oid, true).await;
+        sample(&db).await;
+        traces_typed_test_ops::begin(&db, "maint-offline-missing")
+            .await
+            .expect("begin missing");
+        let missing =
+            traces_typed_test_ops::import(&db, &store, &open_limits(i64::MAX, i64::MAX), deadline)
+                .await
+                .expect("missing stop");
+        assert_eq!(missing.committed_objects, 0, "{missing:?}");
+        assert_eq!(missing.stop, Some(ImportStop::MissingObject));
+        assert_eq!(typed_count(&db).await, 129);
+        assert_eq!(cursor_count(&db).await, 129);
+        let rendered = format!("{missing:?}");
+        assert!(!rendered.contains("postgres://"), "{rendered}");
+        legacy_again(&db).await;
+        exec(
+            &db,
+            &format!("DELETE FROM trace_object WHERE oid = '{missing_oid}'"),
+        )
+        .await;
+        assert_eq!(membership(&db).await, original);
+
+        db.close().await.expect("close database");
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn trace_typed_import_capacity_pause() {
+        let (guard, db) = TracesDb::migrated().await;
+        traces_typed_test_ops::prepare_indexes(&db)
+            .await
+            .expect("indexes");
+        let stream = ensure_stream(&db).await;
+        let store = traces_typed_test_ops::mock_objects();
+        put_member(&db, &store, &stream, "blob", b"capacity-body", true).await;
+        let original = membership(&db).await;
+        let begun = traces_typed_test_ops::begin(&db, "maint-capacity")
+            .await
+            .expect("begin");
+        assert_eq!(begun.state, "importing");
+        let limits = ImportCapacityLimits {
+            wal_increment_limit: i64::MAX,
+            archive_delay_limit: i64::MAX,
+            data_probe_id: "probe-capacity-missing".to_owned(),
+            data_free_floor: 0,
+            sample_max_age_seconds: i64::MAX,
+            orphan_threshold: i64::MAX,
+        };
+        let paused = traces_typed_test_ops::import(
+            &db,
+            &store,
+            &limits,
+            Instant::now() + Duration::from_secs(60),
+        )
+        .await
+        .expect("capacity pause");
+        assert_eq!(paused.committed_objects, 0, "{paused:?}");
+        assert_eq!(
+            paused.stop,
+            Some(ImportStop::Capacity(ImportPageStop::ProbeFailed))
+        );
+        assert_eq!(typed_count(&db).await, 0);
+        assert_eq!(cursor_count(&db).await, 0);
+        assert_eq!(membership(&db).await, original);
+        let rendered = format!("{paused:?}");
+        assert!(!rendered.contains("postgres://"), "{rendered}");
+        db.close().await.expect("close database");
+        drop(guard);
+    }
+
+    async fn storage_state(db: &DatabaseConnection) -> String {
+        let row = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT state AS v FROM trace_storage_state".to_owned(),
+            ))
+            .await
+            .expect("state")
+            .expect("state row");
+        row.try_get("", "v").expect("state")
+    }
+
+    #[tokio::test]
+    async fn trace_typed_verify_history() {
+        let (guard, db) = TracesDb::migrated().await;
+        traces_typed_test_ops::prepare_indexes(&db)
+            .await
+            .expect("indexes");
+        let stream = ensure_stream(&db).await;
+        let store = traces_typed_test_ops::mock_objects();
+        let commit = put_member(&db, &store, &stream, "commit", b"commit-body\n", true).await;
+        let tree = put_member(&db, &store, &stream, "tree", b"tree-body", true).await;
+        for index in 0..127 {
+            let payload = format!("blob-{index:04}");
+            put_member(&db, &store, &stream, "blob", payload.as_bytes(), true).await;
+        }
+        put_member(&db, &store, &stream, "blob", b"hidden-body", false).await;
+        let original = membership(&db).await;
+        sample(&db).await;
+        let begun = traces_typed_test_ops::begin(&db, "maint-verify")
+            .await
+            .expect("begin");
+        assert_eq!(begun.state, "importing");
+        assert_eq!(begun.visible_count, 129);
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let imported =
+            traces_typed_test_ops::import(&db, &store, &open_limits(i64::MAX, i64::MAX), deadline)
+                .await
+                .expect("import");
+        assert_eq!(imported.stop, None, "{imported:?}");
+        assert_eq!(imported.committed_objects, 129);
+        assert_eq!(typed_count(&db).await, 129);
+        let verified = traces_typed_test_ops::verify(&db, &store, false, deadline)
+            .await
+            .expect("verify");
+        assert_eq!(verified.visible_count, 129);
+        assert_eq!(verified.visible_watermark, begun.visible_watermark);
+        assert!(!verified.read_only);
+        assert_eq!(storage_state(&db).await, "importing");
+        assert_eq!(membership(&db).await, original);
+        assert_eq!(
+            count(
+                &db,
+                &format!(
+                    "SELECT count(*)::bigint AS v FROM trace_git_object \
+                     WHERE oid = '{commit}' AND object_type = 'commit' \
+                     AND raw_bytes = convert_to('commit-body\n', 'UTF8')"
+                ),
+            )
+            .await,
+            1
+        );
+        assert_eq!(
+            count(
+                &db,
+                &format!(
+                    "SELECT count(*)::bigint AS v FROM trace_git_object \
+                     WHERE oid = '{tree}' AND object_type = 'tree' \
+                     AND raw_bytes = convert_to('tree-body', 'UTF8')"
+                ),
+            )
+            .await,
+            1
+        );
+        let readonly = traces_typed_test_ops::verify(&db, &store, true, deadline)
+            .await
+            .expect("read-only");
+        assert!(readonly.read_only);
+        assert_eq!(readonly.visible_count, 129);
+        assert_eq!(storage_state(&db).await, "importing");
+        assert_eq!(membership(&db).await, original);
+
+        legacy_again(&db).await;
+        let good = b"same-len-a";
+        let wrong = b"same-len-b";
+        assert_eq!(good.len(), wrong.len());
+        let oid = traces_typed_test_ops::historical_oid("sha1", "blob", good).expect("oid");
+        traces_typed_test_ops::put_historical(&store, &stream, "sha1", &oid, wrong)
+            .await
+            .expect("put wrong body");
+        remember(&db, &stream, &oid, true).await;
+        exec(
+            &db,
+            &format!(
+                "INSERT INTO trace_git_object \
+                     (stream_id, hash_kind, oid, object_type, size_bytes, raw_bytes) \
+                 VALUES ('{stream}', 'sha1', '{oid}', 'blob', {}, NULL)",
+                good.len()
+            ),
+        )
+        .await;
+        let begun_bad = traces_typed_test_ops::begin(&db, "maint-verify-bad")
+            .await
+            .expect("begin bad");
+        assert_eq!(begun_bad.state, "importing");
+        assert_eq!(begun_bad.visible_count, 130);
+        let failed = traces_typed_test_ops::verify(&db, &store, false, deadline)
+            .await
+            .expect_err("same-length wrong blob");
+        let failed_text = failed.to_string();
+        assert!(
+            failed_text.contains("object identity failed"),
+            "{failed_text}"
+        );
+        assert!(!failed_text.contains("postgres://"), "{failed_text}");
+        assert_eq!(storage_state(&db).await, "importing");
+        let failed_ro = traces_typed_test_ops::verify(&db, &store, true, deadline)
+            .await
+            .expect_err("read-only same-length wrong blob");
+        assert!(failed_ro.to_string().contains("object identity failed"));
+        assert_eq!(storage_state(&db).await, "importing");
+        assert_eq!(typed_count(&db).await, 130);
+
+        db.close().await.expect("close database");
+        drop(guard);
+    }
+
+    #[tokio::test]
+    async fn trace_typed_ready_gate() {
+        let (guard, db) = TracesDb::migrated().await;
+        traces_typed_test_ops::prepare_indexes(&db)
+            .await
+            .expect("indexes");
+        let store = traces_typed_test_ops::mock_objects();
+        let deadline = Instant::now() + Duration::from_secs(180);
+        let early = traces_typed_test_ops::ready(&db, &store, deadline)
+            .await
+            .expect_err("legacy ready");
+        let early_text = early.to_string();
+        assert!(
+            early_text.contains("storage state is not importing"),
+            "{early_text}"
+        );
+        assert!(!early_text.contains("postgres://"), "{early_text}");
+        assert_eq!(storage_state(&db).await, "legacy");
+
+        let stream = ensure_stream(&db).await;
+        let commit = put_member(&db, &store, &stream, "commit", b"ready-commit\n", true).await;
+        let blob = put_member(&db, &store, &stream, "blob", b"ready-blob", true).await;
+        put_member(&db, &store, &stream, "blob", b"ready-hidden", false).await;
+        let original = membership(&db).await;
+        sample(&db).await;
+        let begun = traces_typed_test_ops::begin(&db, "maint-ready")
+            .await
+            .expect("begin");
+        assert_eq!(begun.state, "importing");
+        assert_eq!(begun.visible_count, 2);
+        let imported =
+            traces_typed_test_ops::import(&db, &store, &open_limits(i64::MAX, i64::MAX), deadline)
+                .await
+                .expect("import");
+        assert_eq!(imported.stop, None, "{imported:?}");
+        assert_eq!(imported.committed_objects, 2);
+        let compared = traces_typed_test_ops::verify(&db, &store, true, deadline)
+            .await
+            .expect("compare");
+        assert_eq!(storage_state(&db).await, "importing");
+        let ready = traces_typed_test_ops::ready(&db, &store, deadline)
+            .await
+            .expect("ready");
+        assert_eq!(ready.state, "ready");
+        assert_eq!(ready.journal_watermark, begun.journal_watermark);
+        assert_eq!(ready.journal_count, begun.journal_count);
+        assert_eq!(ready.visible_watermark, compared.visible_watermark);
+        assert_eq!(ready.visible_count, compared.visible_count);
+        assert_eq!(ready.visible_count, begun.visible_count);
+        assert_eq!(storage_state(&db).await, "ready");
+        assert_eq!(membership(&db).await, original);
+        assert_eq!(typed_count(&db).await, 2);
+        assert_eq!(
+            count(
+                &db,
+                &format!(
+                    "SELECT count(*)::bigint AS v FROM trace_git_object \
+                     WHERE oid = '{commit}' AND object_type = 'commit' \
+                     AND raw_bytes = convert_to('ready-commit\n', 'UTF8')"
+                ),
+            )
+            .await,
+            1
+        );
+        assert_eq!(
+            count(
+                &db,
+                &format!(
+                    "SELECT count(*)::bigint AS v FROM trace_git_object \
+                     WHERE oid = '{blob}' AND object_type = 'blob' AND raw_bytes IS NULL \
+                     AND size_bytes = {}",
+                    b"ready-blob".len()
+                ),
+            )
+            .await,
+            1
+        );
+        let rejected = traces_typed_test_ops::verify(&db, &store, false, deadline)
+            .await
+            .expect_err("non-read-only on ready");
+        let rejected_text = rejected.to_string();
+        assert!(
+            rejected_text.contains("non-read-only verify rejects this storage state"),
+            "{rejected_text}"
+        );
+        assert!(!rejected_text.contains("postgres://"), "{rejected_text}");
+        assert_eq!(storage_state(&db).await, "ready");
+        let readonly = traces_typed_test_ops::verify(&db, &store, true, deadline)
+            .await
+            .expect("read-only on ready");
+        assert!(readonly.read_only);
+        assert_eq!(readonly.visible_count, 2);
+        assert_eq!(readonly.visible_watermark, ready.visible_watermark);
+        assert_eq!(storage_state(&db).await, "ready");
+        let second = traces_typed_test_ops::ready(&db, &store, deadline)
+            .await
+            .expect_err("second ready");
+        assert!(
+            second
+                .to_string()
+                .contains("non-read-only verify rejects this storage state"),
+            "{second}"
+        );
+        assert_eq!(storage_state(&db).await, "ready");
+
+        db.close().await.expect("close database");
+        drop(guard);
+    }
 }

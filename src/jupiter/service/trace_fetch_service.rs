@@ -460,15 +460,16 @@ async fn fetch_into_spool(
             if member.is_none() {
                 return Err(integrity());
             }
+            let db = objects.connection().ok_or_else(integrity)?;
             let raw = objects
-                .read_verified_raw(
+                .read_fetch_member(
+                    db,
                     grant.stream_id(),
                     grant.hash_kind().as_str(),
                     &frame.oid,
                     &control,
                 )
-                .await?
-                .ok_or_else(integrity)?;
+                .await?;
             stats.raw_reads = stats.raw_reads.checked_add(1).ok_or_else(integrity)?;
             stats.raw_bytes = stats
                 .raw_bytes
@@ -745,6 +746,7 @@ mod tests {
                     .await
                     .unwrap();
             });
+            let auth = DiscoveryFixture::new(kind, true).await;
             let store = crate::orbit::factory::ObjectStorageFactory::build(&ObjectStorageConfig {
                 storage_type: ObjectStorageBackend::S3Compatible,
                 s3: S3Config {
@@ -759,10 +761,11 @@ mod tests {
             })
             .await
             .expect("fixed local RustFS is required");
+            let objects = TraceObjectService::with_db(auth.db.clone(), store.clone());
             Self {
-                auth: DiscoveryFixture::new(kind, true).await,
+                auth,
                 git: Fixture::new(kind),
-                objects: TraceObjectService::new(store.clone()),
+                objects,
                 store,
                 proxy: proxy_state,
                 shutdown,

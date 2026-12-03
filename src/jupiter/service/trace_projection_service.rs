@@ -1,18 +1,20 @@
 //! Checkpoint projection read from one published traces commit (MTR-14).
 //!
-//! Every object is read through [`TraceObjectService::read_verified_raw`]
-//! after its visible `trace_object` membership in the same stream is
-//! checked, so an OID published in another stream cannot be borrowed. The
-//! parser in [`crate::ceres::traces::parser`] decides layout and role
-//! validity; this service only loads the bytes it asks for. Nothing is
-//! written: an invalid checkpoint is reported and the archive is unchanged.
+//! Every object is read through [`TraceObjectService::read_fetch_member`]
+//! on the connection the caller already holds. That is the unified reader:
+//! legacy and pre-activation states use this stream's object key, and
+//! `active` uses the typed row. The journal tip is fail-closed. A nested
+//! reference that is not a visible member of this stream degrades to empty
+//! bytes so the journal can still be indexed; a visible member that fails
+//! integrity does not. The parser in [`crate::ceres::traces::parser`] decides
+//! layout and role validity. Nothing is written.
 
 use std::time::{Duration, Instant};
 
-use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter};
+use sea_orm::{ConnectionTrait, DatabaseBackend, EntityTrait, Statement};
 
 use crate::{
-    callisto::{trace_object, trace_stream},
+    callisto::trace_stream,
     ceres::traces::{
         ingest::{RawTreeMode, verified_commit_links},
         manifest::{self, ManifestStore},
@@ -95,15 +97,20 @@ impl TraceProjectionService {
 
     /// Parse every checkpoint in the tree of `commit_oid` in `stream_id`.
     ///
-    /// Missing or foreign objects are an `object_integrity` error, not an
-    /// invalid checkpoint: the published closure guarantees them.
-    pub(crate) async fn checkpoints_at_commit(
+    /// `db` is the caller's connection, including an open transaction. The
+    /// journal tip must be a visible member. A nested non-member degrades
+    /// inside the reader; a visible member's integrity failure stays
+    /// `object_integrity`.
+    pub(crate) async fn checkpoints_at_commit<D>(
         &self,
-        db: &DatabaseConnection,
+        db: &D,
         stream_id: &str,
         commit_oid: &str,
         control: &impl RawReadControl,
-    ) -> Result<CommitCheckpoints, MegaError> {
+    ) -> Result<CommitCheckpoints, MegaError>
+    where
+        D: ConnectionTrait,
+    {
         let stream = trace_stream::Entity::find_by_id(stream_id.to_owned())
             .one(db)
             .await?
@@ -121,7 +128,9 @@ impl TraceProjectionService {
             control,
         };
         let commit_oid = commit_oid.to_ascii_lowercase();
-        let commit = reader.read(&commit_oid, RawObjectType::Commit).await?;
+        let commit = reader
+            .read_member(&commit_oid, RawObjectType::Commit)
+            .await?;
         let code_commit = parser::code_commit_trailer(&commit);
         let links = verified_commit_links(&commit, hash_bytes * 2, control)
             .map_err(|_| MegaError::from(TracesError::ObjectIntegrity))?;
@@ -190,43 +199,69 @@ impl TraceProjectionService {
     }
 }
 
-struct StreamReader<'a, C> {
+struct StreamReader<'a, D, C> {
     objects: &'a TraceObjectService,
-    db: &'a DatabaseConnection,
+    db: &'a D,
     stream_id: &'a str,
     hash_kind: &'a str,
     control: &'a C,
 }
 
-impl<C: RawReadControl> StreamReader<'_, C> {
-    /// Read one visible member of this stream with the expected Git type.
+impl<D, C> StreamReader<'_, D, C>
+where
+    D: ConnectionTrait,
+    C: RawReadControl,
+{
+    /// Journal tip. Missing membership is an integrity error, not a degraded reference.
+    async fn read_member(&self, oid: &str, expected: RawObjectType) -> Result<Vec<u8>, MegaError> {
+        self.control.check()?;
+        self.load_visible(oid, expected).await
+    }
+
+    /// Nested reference. A non-member or an unparseable id degrades to empty
+    /// bytes. A visible member still fails closed on integrity.
     async fn read(&self, oid: &str, expected: RawObjectType) -> Result<Vec<u8>, MegaError> {
-        let member = self
-            .control
-            .run(async {
-                Ok(trace_object::Entity::find()
-                    .filter(trace_object::Column::StreamId.eq(self.stream_id))
-                    .filter(trace_object::Column::HashKind.eq(self.hash_kind))
-                    .filter(trace_object::Column::Oid.eq(oid))
-                    .filter(trace_object::Column::Visible.eq(true))
-                    .one(self.db)
-                    .await?)
-            })
-            .await?;
-        if member.is_none() {
-            return Err(TracesError::ObjectIntegrity.into());
+        self.control.check()?;
+        if !oid_shape(self.hash_kind, oid) || !self.visible_member(oid).await? {
+            return Ok(Vec::new());
         }
+        self.load_visible(oid, expected).await
+    }
+
+    async fn load_visible(&self, oid: &str, expected: RawObjectType) -> Result<Vec<u8>, MegaError> {
         let object = self
             .objects
-            .read_verified_raw(self.stream_id, self.hash_kind, oid, self.control)
-            .await?
-            .ok_or(TracesError::ObjectIntegrity)?;
+            .read_fetch_member(self.db, self.stream_id, self.hash_kind, oid, self.control)
+            .await?;
         if object.object_type() != expected {
             return Err(TracesError::ObjectIntegrity.into());
         }
         Ok(object.into_bytes())
     }
 
+    async fn visible_member(&self, oid: &str) -> Result<bool, MegaError> {
+        let row = self
+            .db
+            .query_one_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "SELECT visible FROM trace_object \
+                 WHERE stream_id COLLATE \"C\" = $1 COLLATE \"C\" \
+                   AND hash_kind COLLATE \"C\" = $2 COLLATE \"C\" \
+                   AND oid COLLATE \"C\" = $3 COLLATE \"C\"",
+                [
+                    self.stream_id.into(),
+                    self.hash_kind.into(),
+                    oid.into(),
+                ],
+            ))
+            .await
+            .map_err(|_| MegaError::Traces(TracesError::QueryTimeout))?;
+        let Some(row) = row else {
+            return Ok(false);
+        };
+        row.try_get("", "visible")
+            .map_err(|_| MegaError::Traces(TracesError::QueryTimeout))
+    }
     async fn checkpoint(
         &self,
         location: CheckpointLocation,
@@ -281,7 +316,20 @@ impl<C: RawReadControl> StreamReader<'_, C> {
     }
 }
 
-impl<C: RawReadControl> ManifestStore for StreamReader<'_, C> {
+fn oid_shape(hash_kind: &str, oid: &str) -> bool {
+    let width = match hash_kind {
+        "sha1" => 40,
+        "sha256" => 64,
+        _ => return false,
+    };
+    oid.len() == width && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+impl<D, C> ManifestStore for StreamReader<'_, D, C>
+where
+    D: ConnectionTrait,
+    C: RawReadControl,
+{
     async fn load(&self, oid: &str, kind: RawObjectType) -> Result<Vec<u8>, MegaError> {
         self.read(oid, kind).await
     }
@@ -293,12 +341,14 @@ mod tests {
 
     use chrono::Utc;
     use git_internal::{hash::HashKind, internal::object::types::ObjectType};
-    use sea_orm::{ActiveModelTrait, PaginatorTrait, Set};
+    use sea_orm::{
+        ActiveModelTrait, ColumnTrait, DatabaseConnection, PaginatorTrait, QueryFilter, Set,
+    };
     use uuid::Uuid;
 
     use super::*;
     use crate::{
-        callisto::{trace_principal, trace_target},
+        callisto::{trace_object, trace_principal, trace_target},
         ceres::traces::{
             admission::IngestAdmission,
             ingest::decode_wire_pack,

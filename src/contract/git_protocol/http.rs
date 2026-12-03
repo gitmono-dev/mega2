@@ -687,7 +687,8 @@ async fn trace_receive_pack(
         delete: false,
         idempotency_key: format!("git:{}:{old}:{}", scope.stream_id, command.new),
     };
-    let objects = TraceObjectService::new(state.storage.git_service.obj_storage.clone());
+    let objects =
+        TraceObjectService::with_db(db.clone(), state.storage.git_service.obj_storage.clone());
     let decoded = decode_wire_pack(&mut admission, scope.hash_kind, reader).await?;
     let prepared =
         validate_checkpoint_history(prepare(db, &objects, decoded, proposal).await?).await?;
@@ -699,7 +700,7 @@ async fn trace_receive_pack(
         expected_generation: scope.expected_generation,
         policy: Some(&state.entity_store),
     };
-    let publisher = TracePublishService::new(state.storage.git_service.obj_storage.clone());
+    let publisher = TracePublishService::production(state.storage.git_service.obj_storage.clone());
     if scope.first_scope {
         let facts = ScopeFacts {
             stream_id: &scope.stream_id,
@@ -1027,7 +1028,10 @@ async fn trace_upload_pack(
     )
     .await?;
     let kind = grant.hash_kind();
-    let objects = TraceObjectService::new(state.storage.git_service.obj_storage.clone());
+    let objects = TraceObjectService::with_db(
+        grant.db().clone(),
+        state.storage.git_service.obj_storage.clone(),
+    );
     let source =
         fetch_raw_objects(grant, &objects, &wants, &haves, CancellationToken::new()).await?;
     if !done {

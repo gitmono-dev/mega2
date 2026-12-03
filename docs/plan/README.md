@@ -1007,7 +1007,7 @@ FIX08采纳候选待双审；Mega109/活动108、Libra26/活动25、联合135/�
 
 ## 文件列表
 
-新计划：[`plan-20261129.md`](plan-20261129.md) — Traces 类型化对象入库与 blob 对象存储重构；已排期，计划 Codex / Claude 双评待完成，实现未启动（2026-11-29 13:45:32 UTC）。
+新计划：[`plan-20261129.md`](plan-20261129.md) — Traces 类型化对象入库与 blob 对象存储重构。登记在下方文件列表。2026-12-03：本地实现完成，按用户指令以“无生产服务”收口 TRB-42/TRB-08；未推送。
 
 同日另一份计划：[`plan-20261129-mr-to-cl.md`](plan-20261129-mr-to-cl.md) — mr 遗留清理（v2.6 后缀文件名）。Claude 与 Codex 计划评审均为 PASS，实现未启动。
 
@@ -1016,6 +1016,7 @@ FIX08采纳候选待双审；Mega109/活动108、Libra26/活动25、联合135/�
 | `plan-template.md` | 模板（中文规范原文） | v2.6（2026-11-26 起；对照 Libra 计划模板 v2.16 核对并采纳可移植条款：文件名后缀、UTC 时钟时间、`plan-status.md` 同步、证据只写入计划文件、ER-06 文档门计数与每卡登记、ER-07 同一提交校验、`no-release` 推送语义、G-03 门族型验收 waiver；G-12 新增 megaui 成员推送变体；G-12 / G-13 唯一版本 tag 的 Docker D 仍不可延期；发布流程在并发与中断之后的行为沿用 v2.5 文字，登记为存量问题） |
 | `plan-template.en.md` | 模板（English contributor edition） | v2.6；与中文原文同结构，冲突以中文为准 |
 | `plan-long.md` | 长期能力 | 当前（2026-07-27 首版 Mega 移植路线图；2026-09-16 起含 mega2 原生 **PT-13** 统一推送密文） |
+| `plan-20261129.md` | 日期计划 | 完成（2026-12-03，无生产服务、未推送；TRB-42/TRB-08 以显式 N/A 收口） |
 | `plan-20260727.md` | 日期计划 | 已完成（承接 PT-01 集成测试基建） |
 | `plan-20260731.md` | 日期计划 | 已完成（Website 用户系统接入 + chat/notes 整栈退场 + next-app compose 同栈 IT + 本仓邮件退场改接 website；AU-* / RM-* / ITW-* / MN-* / DOC-01 / REL-01）。**DEP-06 已由 `plan-20260802.md` 关闭** |
 | `plan-20260802.md` | 日期计划 | 已完成（Website 内部产品邮件 API；tip `a52d703`；DEP-06 关闭；mega2 `0.2.1`） |

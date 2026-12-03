@@ -326,9 +326,8 @@ impl Builder<'_> {
         }
         let object = self
             .service
-            .read_verified_raw(self.stream, self.hash_kind, oid, self.control)
-            .await?
-            .ok_or_else(invalid)?;
+            .read_fetch_member(self.db, self.stream, self.hash_kind, oid, self.control)
+            .await?;
         if object.object_type() != expected {
             return Err(invalid());
         }

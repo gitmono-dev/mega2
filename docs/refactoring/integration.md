@@ -57,6 +57,10 @@ Git 用户场景的完整矩阵（HTTP/SSH/auth/repo-shape、字面 `git pull`�
 | `integration_storage_events_runtime` | storage-only 出站事件关停接线进程级门（plan-20260912 / WH-13）：默认 disabled 的 `service http` SIGINT 优雅退出并记录 `storage_events_shutdown_complete`、占用端口启动失败仍经清理尾段、`service multi http` SIGINT 退出、`config validate` 无清理日志的 AC7 回归；WH-11 `secret_binding`：enabled+valid secret 经 `config secret set` 种子后启动/SIGINT 退出、enabled+missing 与 wrong-namespace 快速失败且日志无 SecretRef URI（脱敏）、disabled+dangling ref 正常启动 | PostgreSQL, Redis；`--test-threads=1` |
 | `integration_storage_events_git` | storage-only 出站 `repo.push` 进程级门（plan-20260912 / WH-03）：enabled+已播种 secret 下真实 host-git trunk push 落地、真实运输记录一次有界投递尝试（类别日志）、SIGINT 经清理尾段退出；review 形态拒绝 enabled；review 分支 push 建 CL 回归。WH-15 追加：每条 emitter 投递/drop 行带播种的 `installation_id`、drop 行不命中投递过滤器、被静态过滤的 seed push 恰好产生一条 `dropped_filter` 行（API 写用例为零条） | PostgreSQL, Redis；host git；`--test-threads=1` |
 | `integration_github_sync` | outbound GitHub-sync SSH session（plan-20260916 / GS-07）与出站 worker（`plan-20260920` `OX-72`/`OX-01`/`OX-235`/`OX-44`/`OX-25`）：回环 `russh` 服务端覆盖公钥认证、advertise、有界 reported pack 桥接错误/取消、首推 full + 增量 `have=[C]` 推送及 GS-15 完整 report 要求、失败保留与旧 lease 失效、无 packfile 删除与远端 `ng` park、以及首推/增量 crash replay 与 `OX-36` 自完成；`AppContext::new` 仅被动注入 `GithubSyncWorker` 依赖；Q8 `vault_create_once` 并发自举与定向修复手册（`OX-64`..`OX-07`）见 [`github-sync.md`](./github-sync.md) | 回环 only；不连 GitHub；`--test-threads=1` |
+| `integration_traces` filter `trace_typed_reader_paths` | TRB-14：真实 HTTP/SSH 二进制上，fetch、closure 与 publication validation 走统一 reader。push 与 fetch 构造传入 DB connection 和对象 store。legacy 增量发布与 fetch 返回原对象字节。切到 active 且没有 typed 行后，对象键仍在，读取 fail-closed。store-only 构造不承载这次 active 读取。ingest 四个底层读取由 lib `ceres::traces::ingest::tests::trace_typed_ingest_reads` 验收，且不新增生产调用方 | PostgreSQL, Redis；真实 `service multi http ssh`；git-cli；`--test-threads=1` |
+| `integration_traces` filter `trace_typed_activation_and_fence` | TRB-31：cfg 接缝经 `prepare-indexes`、`begin`、`verify`、`ready`、`record-recovery`、`activate_for_test` 进入 active；断言状态转换、journal 水位不超过锁内 W0、active 上非只读 verify 拒绝、未标记 DML 被 fence 拒绝 | PostgreSQL；`--test-threads=1` |
+| `integration_traces` filter `trace_typed_projection_and_transcript` | TRB-12：真实 HTTP push 的 checkpoint 经 projection 与 transcript 统一 reader 读取，`trace_fragment` 正文等于发布的 transcript 成员字节；lib `trace_typed_transcript_membership` 覆盖 membership、非成员降级、调用方事务连接与 active fail-closed | PostgreSQL, Redis；真实 `service multi http ssh`；git-cli；`--test-threads=1` |
+| lib `trace_typed_raw_api_boundary` / `trace_typed_constructor_inventory` | TRB-17：`traces rebuild-index` 与 context worker 都走 `TraceIndexWorker::production`，传入 DB connection、对象 store 和 `PRODUCTION_TYPED_WRITE_MODE`。测试构造 `TraceObjectService::new` 与这个生产入口分开 | PostgreSQL |
 | `integration_traces` filter `schema_identity_` | traces 身份 schema（plan-20261015 / MTR-02）：`schema_identity_principal_persists`、`schema_identity_namespaces_are_independent`、`schema_identity_path_rebuild_keeps_code_and_capture_tables`。经 `traces_migration_ops::apply_migrations` 跑真实 runner，再按公开实体与 SQL 观察 | PostgreSQL；`--test-threads=1` |
 | `integration_traces` filter `schema_publication_` | traces 发布 schema（plan-20261015 / MTR-03）：`schema_publication_stream_natural_key`、`schema_publication_ref_journal_unique`、`schema_publication_keeps_code_and_capture_rows` | PostgreSQL；`--test-threads=1` |
 | `integration_traces` filter `schema_projection_` | traces 投影 schema（plan-20261015 / MTR-04）：`schema_projection_checkpoint_resource_and_fragment`。经 `traces_migration_ops::apply_migrations` 跑真实 runner，再按公开实体与 SQL 观察 checkpoint 键、`original_tree`、resource 序数与字节范围、fragment `index_version`/`ascii_fold` 和 membership 出处 | PostgreSQL；`--test-threads=1` |
@@ -76,6 +80,16 @@ in [`plan-20261001.md`](../plan/plan-20261001.md).
 | `scripts/libra_smoke_storage_only.sh` | 24 passed, 0 failed (0 skipped) | None; Libra is the client under test, with Git used only as a read-only observer |
 
 storage-only outbound events（plan-20260912）地址策略、HMAC 运输与有界 emitter 由 lib 测试（`jupiter::service::storage_event_transport` / `storage_event_emitter`）覆盖；WH-15 的 drop 记账与 `installation_id` 记录字段由 `storage_event_emitter::tests::drop_accounting_and_installation_id`（thread-local tracing 捕获，覆盖七类 disposition、per-target 行、`record_invalid_event` 与 disabled/`-` 情形）覆盖，投递行的 `installation_id` 与「drop 行不命中投递过滤器」由 `integration_storage_events_git` 的 `assert_emitter_lines_carry_installation_id` 在真实进程 stdout 上断言；WH-13 的 CLI/service 关停接线与 WH-11 的启动 secret 绑定由进程级 target `integration_storage_events_runtime` 覆盖（见上表）。生产运输没有 HTTP/私网逃逸开关。WH-03 已在 B3 真实 push 提交挂钩（`repo.push`），进程级证据见 `integration_storage_events_git`；WH-07 Agent `events.committed` 的进程级认证/OpenAPI 证据见 `integration_agent_capture` 的 `storage_events_batch`；WH-08 checkpoint 见同 target 的 `storage_events_checkpoint`。
+
+## Passed-count runner
+
+`scripts/check_test_count.py` is the single command that starts a Cargo or
+unittest process, writes its combined output to `--log`, and exits 0 only
+when that process exits 0 and the log has exactly one accepted result line
+whose passed count equals `--expected`. A missing line, a second line, a
+zero count, or a non-zero ignored/skipped count is a failure. Cargo accepts
+`test result: ok. N passed; 0 failed; 0 ignored; ...`. Unittest accepts one
+`Ran N tests in ...` line followed by a plain `OK`.
 
 Run the normal project gate with the test environment loaded:
 
@@ -98,6 +112,28 @@ WEBSITE_IT=1 cargo test -p mega2 --test integration_website_auth -- --test-threa
 
 When `WEBSITE_IT=1` is set, unavailable mega2 or website-next endpoints
 are failures, not passing skips.
+
+`integration_traces` filter `trace_typed_activation_ddl` observes the
+activation fence installed by migration `m20261202_000400_trace_typed_activation`.
+It checks the statement-level `BEFORE` triggers, legacy unmarked publish and
+worker DML, importing and ready rejection, and the active `typed-v2` mark.
+A rejected membership write leaves previously stored object bytes in place
+and does not make them visible.
+
+`integration_traces` filter `trace_typed_fence_hardening` checks that fenced
+DML in every storage state accepts only READ COMMITTED, that a read-only
+REPEATABLE READ snapshot still reads, that legacy READ COMMITTED writes still
+succeed, and that TRUNCATE is rejected while importing or ready.
+
+`integration_traces` filters `trace_typed_offline_migration` and
+`trace_typed_import_capacity_pause` compile only when the test binary is
+built with `--cfg mega2_test_seam`. They call `traces_typed_test_ops::begin`
+for the importing state and W0. They do not call the production begin CLI
+and they do not issue SQL to begin.
+
+`integration_traces` filter `trace_typed_ready_gate` compiles only with
+`--cfg mega2_test_seam`. It calls `traces_typed_test_ops::begin` and
+`traces_typed_test_ops::ready`. It does not issue SQL to enter ready.
 
 ## Notification coverage
 

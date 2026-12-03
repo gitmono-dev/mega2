@@ -293,7 +293,7 @@ impl AppContext {
                 .webhook_service
                 .spawn_outbox_worker(notification_shutdown.clone());
             if config.traces.enabled {
-                crate::jupiter::service::trace_index_worker::TraceIndexWorker::new(
+                crate::jupiter::service::trace_index_worker::TraceIndexWorker::production(
                     storage
                         .mono_service
                         .mono_storage
@@ -301,9 +301,8 @@ impl AppContext {
                         .connection
                         .as_ref()
                         .clone(),
-                    crate::jupiter::service::trace_object_service::TraceObjectService::new(
-                        storage.mono_service.git_service.obj_storage.clone(),
-                    ),
+                    storage.mono_service.git_service.obj_storage.clone(),
+                    crate::jupiter::storage::trace_storage_state_storage::PRODUCTION_TYPED_WRITE_MODE,
                 )
                 .spawn_background(notification_shutdown.clone());
                 storage

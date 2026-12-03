@@ -19,11 +19,12 @@ use crate::{
         trace_stream,
     },
     ceres::traces::parser::{CaptureSchema, CheckpointParse},
-    common::errors::MegaError,
+    common::errors::{MegaError, TracesError},
     jupiter::service::{
         trace_object_service::TraceObjectService,
-        trace_projection_service::{ProjectionControl, TraceProjectionService},
+        trace_projection_service::{CommitCheckpoints, ProjectionControl, TraceProjectionService},
     },
+    jupiter::storage::trace_storage_state_storage::STORAGE_STATE_ACTIVE,
 };
 
 struct CheckpointWrite<'a> {
@@ -53,11 +54,29 @@ pub struct TraceIndexRebuildResult {
 pub struct TraceProjectionStore<'a> {
     db: &'a DatabaseConnection,
     objects: &'a TraceObjectService,
+    write_mode: crate::jupiter::storage::trace_storage_state_storage::TypedWriteMode,
 }
 
 impl<'a> TraceProjectionStore<'a> {
     pub fn new(db: &'a DatabaseConnection, objects: &'a TraceObjectService) -> Self {
-        Self { db, objects }
+        Self {
+            db,
+            objects,
+            write_mode:
+                crate::jupiter::storage::trace_storage_state_storage::TypedWriteMode::LegacyOnly,
+        }
+    }
+
+    pub fn with_mode(
+        db: &'a DatabaseConnection,
+        objects: &'a TraceObjectService,
+        write_mode: crate::jupiter::storage::trace_storage_state_storage::TypedWriteMode,
+    ) -> Self {
+        Self {
+            db,
+            objects,
+            write_mode,
+        }
     }
 
     /// Index every currently claimable journal row.
@@ -65,6 +84,12 @@ impl<'a> TraceProjectionStore<'a> {
     /// A row is claimable only when every lower `ref_sequence` for that stream
     /// is already `indexed`. The accepted tip is not moved.
     pub async fn index_available(&self) -> Result<usize, MegaError> {
+        self.index_available_inner()
+            .await
+            .map_err(MegaError::map_storage_state_conflict)
+    }
+
+    async fn index_available_inner(&self) -> Result<usize, MegaError> {
         let now = Utc::now().fixed_offset();
         let rows = trace_ref_update::Entity::find()
             .filter(
@@ -109,20 +134,29 @@ impl<'a> TraceProjectionStore<'a> {
 
     async fn claim(&self, row: &trace_ref_update::Model) -> Result<bool, MegaError> {
         let backend = self.db.get_database_backend();
-        let result = self
-            .db
-            .execute_raw(Statement::from_sql_and_values(
-                backend,
-                "UPDATE trace_ref_update
-                 SET state = 'claimed',
-                     claim_until = now() + interval '30 seconds',
-                     attempt_count = attempt_count + 1
-                 WHERE id = $1
-                   AND (state = 'pending'
-                        OR (state = 'claimed' AND claim_until < now()))",
-                [row.id.clone().into()],
-            ))
-            .await?;
+        let statement = Statement::from_sql_and_values(
+            backend,
+            "UPDATE trace_ref_update
+             SET state = 'claimed',
+                 claim_until = now() + interval '30 seconds',
+                 attempt_count = attempt_count + 1
+             WHERE id = $1
+               AND (state = 'pending'
+                    OR (state = 'claimed' AND claim_until < now()))",
+            [row.id.clone().into()],
+        );
+        let result = if self.write_mode
+            == crate::jupiter::storage::trace_storage_state_storage::TypedWriteMode::TypedV2
+        {
+            let txn = self.db.begin().await?;
+            crate::jupiter::storage::trace_typed_storage::mark_typed_v2_transaction(&txn)
+                .await?;
+            let result = txn.execute_raw(statement).await?;
+            txn.commit().await?;
+            result
+        } else {
+            self.db.execute_raw(statement).await?
+        };
         Ok(result.rows_affected() == 1)
     }
 
@@ -132,39 +166,15 @@ impl<'a> TraceProjectionStore<'a> {
             .await?
             .ok_or_else(|| MegaError::Other("trace journal names a missing stream".into()))?;
         let accepted = stream.tip_oid.clone();
-        let projected = TraceProjectionService::new(self.objects.clone())
-            .checkpoints_at_commit(
-                self.db,
-                &stream.id,
-                &row.new_tip,
-                &ProjectionControl::new(Duration::from_secs(30)),
-            )
-            .await?;
         let txn = self.db.begin().await?;
-        for (checkpoint, schema) in projected.checkpoints.iter().zip(projected.schemas.iter()) {
-            self.write_checkpoint(
-                &txn,
-                checkpoint,
-                schema,
-                &CheckpointWrite {
-                    stream_id: &stream.id,
-                    hash_kind: &stream.hash_kind,
-                    code_commit: projected.code_commit.as_deref(),
-                    index_version: crate::ceres::traces::fragments::FRAGMENT_INDEX_VERSION,
-                },
-            )
-            .await?;
-        }
-        let updated = txn
-            .execute_raw(Statement::from_sql_and_values(
-                DatabaseBackend::Postgres,
-                "UPDATE trace_ref_update
-                 SET state = 'indexed', claim_until = NULL
-                 WHERE id = $1 AND state = 'claimed'",
-                [row.id.clone().into()],
-            ))
-            .await?;
-        if updated.rows_affected() != 1 {
+        let kept = match self.project_on(&txn, &stream, row).await {
+            Ok(kept) => kept,
+            Err(error) => {
+                txn.rollback().await?;
+                return Err(error);
+            }
+        };
+        if !kept {
             txn.rollback().await?;
             return Ok(());
         }
@@ -181,9 +191,56 @@ impl<'a> TraceProjectionStore<'a> {
         Ok(())
     }
 
+    /// Read and write this journal row on one transaction. The indexed update
+    /// is reached only after the projection reader returns.
+    async fn project_on<C>(
+        &self,
+        txn: &C,
+        stream: &trace_stream::Model,
+        row: &trace_ref_update::Model,
+    ) -> Result<bool, MegaError>
+    where
+        C: ConnectionTrait,
+    {
+        let projected = TraceProjectionService::new(self.objects.clone())
+            .checkpoints_at_commit(
+                txn,
+                &stream.id,
+                &row.new_tip,
+                &ProjectionControl::new(Duration::from_secs(30)),
+            )
+            .await?;
+        self.write_projected(
+            txn,
+            stream,
+            &projected,
+            crate::ceres::traces::fragments::FRAGMENT_INDEX_VERSION,
+        )
+        .await?;
+        let updated = txn
+            .execute_raw(Statement::from_sql_and_values(
+                DatabaseBackend::Postgres,
+                "UPDATE trace_ref_update
+                 SET state = 'indexed', claim_until = NULL
+                 WHERE id = $1 AND state = 'claimed'",
+                [row.id.clone().into()],
+            ))
+            .await?;
+        Ok(updated.rows_affected() == 1)
+    }
+
     /// Capture the accepted and contiguous indexed watermarks with one
     /// repeatable-read snapshot.
     pub async fn rebuild_snapshot(
+        &self,
+        stream_id: &str,
+    ) -> Result<TraceIndexRebuildSnapshot, MegaError> {
+        self.rebuild_snapshot_inner(stream_id)
+            .await
+            .map_err(MegaError::map_storage_state_conflict)
+    }
+
+    async fn rebuild_snapshot_inner(
         &self,
         stream_id: &str,
     ) -> Result<TraceIndexRebuildSnapshot, MegaError> {
@@ -227,6 +284,20 @@ impl<'a> TraceProjectionStore<'a> {
         &self,
         snapshot: TraceIndexRebuildSnapshot,
         index_version: i64,
+        progress: F,
+    ) -> Result<TraceIndexRebuildResult, MegaError>
+    where
+        F: FnMut(i64),
+    {
+        self.rebuild_indexed_inner(snapshot, index_version, progress)
+            .await
+            .map_err(MegaError::map_storage_state_conflict)
+    }
+
+    async fn rebuild_indexed_inner<F>(
+        &self,
+        snapshot: TraceIndexRebuildSnapshot,
+        index_version: i64,
         mut progress: F,
     ) -> Result<TraceIndexRebuildResult, MegaError>
     where
@@ -249,28 +320,28 @@ impl<'a> TraceProjectionStore<'a> {
                     "accepted trace tip changed during index rebuild".into(),
                 ));
             }
-            let projected = TraceProjectionService::new(self.objects.clone())
+            let txn = self.db.begin().await?;
+            let projected = match TraceProjectionService::new(self.objects.clone())
                 .checkpoints_at_commit(
-                    self.db,
+                    &txn,
                     &stream.id,
                     &row.new_tip,
                     &ProjectionControl::new(Duration::from_secs(30)),
                 )
-                .await?;
-            let txn = self.db.begin().await?;
-            for (checkpoint, schema) in projected.checkpoints.iter().zip(projected.schemas.iter()) {
-                self.write_checkpoint(
-                    &txn,
-                    checkpoint,
-                    schema,
-                    &CheckpointWrite {
-                        stream_id: &stream.id,
-                        hash_kind: &stream.hash_kind,
-                        code_commit: projected.code_commit.as_deref(),
-                        index_version,
-                    },
-                )
-                .await?;
+                .await
+            {
+                Ok(projected) => projected,
+                Err(error) => {
+                    txn.rollback().await?;
+                    return Err(error);
+                }
+            };
+            if let Err(error) = self
+                .write_projected(&txn, &stream, &projected, index_version)
+                .await
+            {
+                txn.rollback().await?;
+                return Err(error);
             }
             txn.commit().await?;
             let after = trace_stream::Entity::find_by_id(stream.id)
@@ -303,6 +374,33 @@ impl<'a> TraceProjectionStore<'a> {
             indexed_seq: snapshot.indexed_seq,
             rebuilt_seq,
         })
+    }
+
+    async fn write_projected<C>(
+        &self,
+        txn: &C,
+        stream: &trace_stream::Model,
+        projected: &CommitCheckpoints,
+        index_version: i64,
+    ) -> Result<(), MegaError>
+    where
+        C: ConnectionTrait,
+    {
+        for (checkpoint, schema) in projected.checkpoints.iter().zip(projected.schemas.iter()) {
+            self.write_checkpoint(
+                txn,
+                checkpoint,
+                schema,
+                &CheckpointWrite {
+                    stream_id: &stream.id,
+                    hash_kind: &stream.hash_kind,
+                    code_commit: projected.code_commit.as_deref(),
+                    index_version,
+                },
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     async fn write_checkpoint(
@@ -356,7 +454,7 @@ impl<'a> TraceProjectionStore<'a> {
                     .await?;
                 if let CheckpointParse::Parsed(parsed) = checkpoint {
                     let fragments = self
-                        .transcript_fragments(stream_id, hash_kind, &parsed.manifest_oid)
+                        .transcript_fragments(txn, stream_id, hash_kind, &parsed.manifest_oid)
                         .await?;
                     crate::jupiter::storage::trace_fragment_storage::store_fragments(
                         txn,
@@ -430,15 +528,18 @@ impl<'a> TraceProjectionStore<'a> {
         Ok(id)
     }
 
-    async fn transcript_fragments(
+    async fn transcript_fragments<C>(
         &self,
+        db: &C,
         stream_id: &str,
         hash_kind: &str,
         manifest_oid: &str,
-    ) -> Result<Vec<crate::ceres::traces::fragments::TextFragment>, MegaError> {
+    ) -> Result<Vec<crate::ceres::traces::fragments::TextFragment>, MegaError>
+    where
+        C: ConnectionTrait,
+    {
         let Some(manifest) = self
-            .objects
-            .get_raw(stream_id, hash_kind, manifest_oid)
+            .read_transcript_part(db, stream_id, hash_kind, manifest_oid)
             .await?
         else {
             return Ok(Vec::new());
@@ -459,19 +560,58 @@ impl<'a> TraceProjectionStore<'a> {
                 let Some(oid) = part.get("oid").and_then(serde_json::Value::as_str) else {
                     return Ok(Vec::new());
                 };
-                let Some(bytes) = self.objects.get_raw(stream_id, hash_kind, oid).await? else {
+                let Some(bytes) = self
+                    .read_transcript_part(db, stream_id, hash_kind, oid)
+                    .await?
+                else {
                     return Ok(Vec::new());
                 };
                 parts.push(bytes);
             }
         } else if let Some(oid) = transcript.get("oid").and_then(serde_json::Value::as_str) {
-            let Some(bytes) = self.objects.get_raw(stream_id, hash_kind, oid).await? else {
+            let Some(bytes) = self
+                .read_transcript_part(db, stream_id, hash_kind, oid)
+                .await?
+            else {
                 return Ok(Vec::new());
             };
             parts.push(bytes);
         }
         let logical = crate::ceres::traces::fragments::reassemble_parts(&parts);
         Ok(crate::ceres::traces::fragments::split_utf8(&logical).unwrap_or_default())
+    }
+
+    /// One manifest or transcript part. Non-members and unparseable ids degrade
+    /// to `None`. A visible member on `active` that fails integrity does not.
+    async fn read_transcript_part<C>(
+        &self,
+        db: &C,
+        stream_id: &str,
+        hash_kind: &str,
+        oid: &str,
+    ) -> Result<Option<Vec<u8>>, MegaError>
+    where
+        C: ConnectionTrait,
+    {
+        if !reference_oid(hash_kind, oid) || !visible_member(db, stream_id, hash_kind, oid).await? {
+            return Ok(None);
+        }
+        let control = ProjectionControl::new(Duration::from_secs(30));
+        match self
+            .objects
+            .read_fetch_member(db, stream_id, hash_kind, oid, &control)
+            .await
+        {
+            Ok(object) => Ok(Some(object.into_bytes())),
+            Err(MegaError::Traces(TracesError::ObjectIntegrity)) => {
+                if storage_is_active(db).await? {
+                    Err(MegaError::Traces(TracesError::ObjectIntegrity))
+                } else {
+                    Ok(None)
+                }
+            }
+            Err(error) => Err(error),
+        }
     }
 
     async fn ensure_code_link(
@@ -504,5 +644,489 @@ impl<'a> TraceProjectionStore<'a> {
         .insert(txn)
         .await?;
         Ok(())
+    }
+}
+
+fn reference_oid(hash_kind: &str, oid: &str) -> bool {
+    let width = match hash_kind {
+        "sha1" => 40,
+        "sha256" => 64,
+        _ => return false,
+    };
+    oid.len() == width && oid.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+async fn visible_member<C>(
+    db: &C,
+    stream_id: &str,
+    hash_kind: &str,
+    oid: &str,
+) -> Result<bool, MegaError>
+where
+    C: ConnectionTrait,
+{
+    let row = db
+        .query_one_raw(Statement::from_sql_and_values(
+            DatabaseBackend::Postgres,
+            "SELECT visible FROM trace_object \
+             WHERE stream_id COLLATE \"C\" = $1 COLLATE \"C\" \
+               AND hash_kind COLLATE \"C\" = $2 COLLATE \"C\" \
+               AND oid COLLATE \"C\" = $3 COLLATE \"C\"",
+            [stream_id.into(), hash_kind.into(), oid.into()],
+        ))
+        .await
+        .map_err(|_| MegaError::Traces(TracesError::QueryTimeout))?;
+    let Some(row) = row else {
+        return Ok(false);
+    };
+    row.try_get("", "visible")
+        .map_err(|_| MegaError::Traces(TracesError::QueryTimeout))
+}
+
+async fn storage_is_active<C>(db: &C) -> Result<bool, MegaError>
+where
+    C: ConnectionTrait,
+{
+    let row = db
+        .query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT state AS v FROM trace_storage_state".to_owned(),
+        ))
+        .await
+        .map_err(|_| MegaError::Traces(TracesError::QueryTimeout))?
+        .ok_or(MegaError::Traces(TracesError::ObjectIntegrity))?;
+    let state: String = row
+        .try_get("", "v")
+        .map_err(|_| MegaError::Traces(TracesError::QueryTimeout))?;
+    Ok(state == STORAGE_STATE_ACTIVE)
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::Utc;
+    use git_internal::hash::HashKind;
+    use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set, TransactionTrait};
+    use sha2::{Digest, Sha256};
+    use uuid::Uuid;
+
+    use super::*;
+    use crate::{
+        callisto::{
+            trace_fragment, trace_object, trace_principal, trace_ref_update, trace_stream,
+            trace_target,
+        },
+        ceres::traces::publication::tests::{Fixture, local_store},
+        jupiter::{
+            migration::apply_migrations, service::trace_object_service::TraceObjectService,
+            tests::test_db_connection,
+        },
+    };
+
+    struct Published {
+        _directory: tempfile::TempDir,
+        _store_dir: tempfile::TempDir,
+        db: sea_orm::DatabaseConnection,
+        objects: TraceObjectService,
+        stream_id: String,
+        commit: String,
+        transcript_oid: String,
+        manifest_oid: String,
+    }
+
+    async fn publish(transcript: &[u8], manifest_oid_text: Option<&str>) -> Published {
+        let directory = tempfile::tempdir().unwrap();
+        let db = test_db_connection(directory.path()).await;
+        apply_migrations(&db, true).await.unwrap();
+        let (store_dir, store) = local_store().await;
+        let objects = TraceObjectService::new(store);
+        let mut fixture = Fixture::new(HashKind::Sha1);
+        let metadata = br#"{"schema_version":2,"checkpoint_id":"abcd","agent_kind":"claude_code","created_at":1700000000}"#;
+        let events = b"{}\n";
+        let report = b"{}";
+        let mut covered = Sha256::new();
+        covered.update(metadata);
+        covered.update(events);
+        covered.update(transcript);
+        covered.update(report);
+        let hash_file = format!("sha256:{}", hex::encode(covered.finalize()));
+        let metadata_oid = fixture.object("blob", metadata);
+        let events_oid = fixture.object("blob", events);
+        let transcript_oid = fixture.object("blob", transcript);
+        let report_oid = fixture.object("blob", report);
+        let hash_oid = fixture.object("blob", hash_file.as_bytes());
+        let declared_transcript = manifest_oid_text.unwrap_or(transcript_oid.as_str());
+        let manifest = serde_json::json!({
+            "schema_version": 1,
+            "checkpoint_id": "abcd",
+            "content_hash": {
+                "algorithm": "sha256",
+                "path": "content_hash.txt",
+                "coverage": ["metadata", "lifecycle_events", "transcript", "redaction_report"]
+            },
+            "entries": {
+                "metadata": {"path": "metadata.json", "oid": metadata_oid, "byte_len": metadata.len()},
+                "lifecycle_events": {"path": "events/lifecycle.jsonl", "oid": events_oid, "byte_len": events.len(), "schema_version": 2},
+                "transcript": {"path": "transcript/t.jsonl", "oid": declared_transcript, "byte_len": transcript.len()},
+                "redaction_report": {"path": "redaction_report.json", "oid": report_oid, "byte_len": report.len()},
+                "content_hash": {"path": "content_hash.txt", "oid": hash_oid, "byte_len": hash_file.len()}
+            }
+        });
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let manifest_oid = fixture.object("blob", &manifest_bytes);
+        let events_tree = fixture.tree(&[("100644", b"lifecycle.jsonl", &events_oid)]);
+        let transcript_tree = fixture.tree(&[("100644", b"t.jsonl", &transcript_oid)]);
+        let leaf = fixture.tree(&[
+            ("100644", b"content_hash.txt", &hash_oid),
+            ("40000", b"events", &events_tree),
+            ("100644", b"manifest.json", &manifest_oid),
+            ("100644", b"metadata.json", &metadata_oid),
+            ("100644", b"redaction_report.json", &report_oid),
+            ("40000", b"transcript", &transcript_tree),
+        ]);
+        let prefix = fixture.tree(&[("40000", b"cd", &leaf)]);
+        let checkpoints = fixture.tree(&[("40000", b"ab", &prefix)]);
+        let root = fixture.tree(&[("40000", b"checkpoint", &checkpoints)]);
+        let commit = fixture.commit(&root, None);
+        let stream_id = insert_stream(&db, &commit).await;
+        for (oid, _kind, bytes) in &fixture.objects {
+            objects
+                .put_raw(&stream_id, "sha1", oid, bytes)
+                .await
+                .unwrap();
+            insert_visible(&db, &stream_id, oid).await;
+        }
+        insert_journal(&db, &stream_id, 1, &commit).await;
+        Published {
+            _directory: directory,
+            _store_dir: store_dir,
+            db,
+            objects,
+            stream_id,
+            commit,
+            transcript_oid,
+            manifest_oid,
+        }
+    }
+
+    async fn insert_stream(db: &sea_orm::DatabaseConnection, commit: &str) -> String {
+        let now = Utc::now().fixed_offset();
+        let principal = trace_principal::ActiveModel {
+            id: Set(Uuid::new_v4().to_string()),
+            created_at: Set(now),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        let target_id = Uuid::new_v4().to_string();
+        trace_target::ActiveModel {
+            id: Set(target_id.clone()),
+            target_kind: Set("native".to_owned()),
+            project_path: Set(format!("/project/{target_id}")),
+            backing_import_repo_id: Set(None),
+            active: Set(true),
+            created_at: Set(now),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+        trace_stream::ActiveModel {
+            id: Set(Uuid::new_v4().to_string()),
+            principal_id: Set(principal.id),
+            target_id: Set(target_id),
+            source_repo_id: Set("trb12-source".to_owned()),
+            epoch_id: Set(Uuid::new_v4().to_string()),
+            hash_kind: Set("sha1".to_owned()),
+            tip_oid: Set(Some(commit.to_owned())),
+            created_at: Set(now),
+        }
+        .insert(db)
+        .await
+        .unwrap()
+        .id
+    }
+
+    async fn insert_visible(db: &sea_orm::DatabaseConnection, stream_id: &str, oid: &str) {
+        trace_object::ActiveModel {
+            id: Set(Uuid::new_v4().to_string()),
+            stream_id: Set(stream_id.to_owned()),
+            hash_kind: Set("sha1".to_owned()),
+            oid: Set(oid.to_owned()),
+            visible: Set(true),
+            created_at: Set(Utc::now().fixed_offset()),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+    }
+
+    async fn insert_journal(
+        db: &sea_orm::DatabaseConnection,
+        stream_id: &str,
+        sequence: i64,
+        commit: &str,
+    ) {
+        trace_ref_update::ActiveModel {
+            id: Set(Uuid::new_v4().to_string()),
+            stream_id: Set(stream_id.to_owned()),
+            ref_sequence: Set(sequence),
+            idempotency_key: Set(Uuid::new_v4().to_string()),
+            old_tip: Set(None),
+            new_tip: Set(commit.to_owned()),
+            state: Set("pending".to_owned()),
+            claim_until: Set(None),
+            attempt_count: Set(0),
+            created_at: Set(Utc::now().fixed_offset()),
+        }
+        .insert(db)
+        .await
+        .unwrap();
+    }
+
+    fn store<'a>(
+        db: &'a sea_orm::DatabaseConnection,
+        objects: &'a TraceObjectService,
+    ) -> TraceProjectionStore<'a> {
+        TraceProjectionStore::new(db, objects)
+    }
+
+    async fn bodies(db: &sea_orm::DatabaseConnection, stream_id: &str, version: i64) -> Vec<String> {
+        trace_fragment::Entity::find()
+            .filter(trace_fragment::Column::StreamId.eq(stream_id))
+            .filter(trace_fragment::Column::IndexVersion.eq(version))
+            .all(db)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|row| row.body)
+            .collect()
+    }
+
+    async fn journal_state(db: &sea_orm::DatabaseConnection, stream_id: &str, sequence: i64) -> String {
+        trace_ref_update::Entity::find()
+            .filter(trace_ref_update::Column::StreamId.eq(stream_id))
+            .filter(trace_ref_update::Column::RefSequence.eq(sequence))
+            .one(db)
+            .await
+            .unwrap()
+            .unwrap()
+            .state
+    }
+
+    async fn sql(db: &sea_orm::DatabaseConnection, statement: &str) {
+        db.execute_unprepared(statement).await.unwrap();
+    }
+
+    fn is_integrity(error: &MegaError) -> bool {
+        matches!(error, MegaError::Traces(TracesError::ObjectIntegrity))
+    }
+
+    #[tokio::test]
+    async fn trace_typed_transcript_membership() {
+        let transcript = b"hello-transcript";
+        let published = publish(transcript, None).await;
+        let projection = store(&published.db, &published.objects);
+        assert_eq!(projection.index_available().await.unwrap(), 1);
+        assert_eq!(journal_state(&published.db, &published.stream_id, 1).await, "indexed");
+        let live = bodies(&published.db, &published.stream_id, 1).await;
+        assert!(live.iter().any(|body| body.contains("hello-transcript")));
+
+        let snapshot = projection.rebuild_snapshot(&published.stream_id).await.unwrap();
+        projection
+            .rebuild_indexed(snapshot, 2, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(bodies(&published.db, &published.stream_id, 2).await, live);
+
+        sql(
+            &published.db,
+            &format!(
+                "UPDATE trace_object SET visible = false WHERE stream_id = '{}' AND oid = '{}'",
+                published.stream_id, published.transcript_oid
+            ),
+        )
+        .await;
+        sql(
+            &published.db,
+            &format!(
+                "DELETE FROM trace_fragment_membership WHERE stream_id = '{}'",
+                published.stream_id
+            ),
+        )
+        .await;
+        sql(
+            &published.db,
+            &format!(
+                "DELETE FROM trace_fragment WHERE stream_id = '{}'",
+                published.stream_id
+            ),
+        )
+        .await;
+        sql(
+            &published.db,
+            &format!(
+                "UPDATE trace_ref_update SET state = 'pending', claim_until = NULL WHERE stream_id = '{}' AND ref_sequence = 1",
+                published.stream_id
+            ),
+        )
+        .await;
+        assert_eq!(projection.index_available().await.unwrap(), 1);
+        assert_eq!(journal_state(&published.db, &published.stream_id, 1).await, "indexed");
+        assert!(
+            bodies(&published.db, &published.stream_id, 1)
+                .await
+                .iter()
+                .all(|body| !body.contains("hello-transcript"))
+        );
+        assert_eq!(
+            published
+                .objects
+                .get_raw(&published.stream_id, "sha1", &published.transcript_oid)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(transcript.as_slice())
+        );
+
+        let planted = publish(b"TRB12-PLANTED-SECRET", Some("not-an-oid")).await;
+        let planted_store = store(&planted.db, &planted.objects);
+        assert_eq!(planted_store.index_available().await.unwrap(), 1);
+        assert_eq!(journal_state(&planted.db, &planted.stream_id, 1).await, "indexed");
+        assert!(
+            bodies(&planted.db, &planted.stream_id, 1)
+                .await
+                .iter()
+                .all(|body| !body.contains("TRB12-PLANTED-SECRET"))
+        );
+        let direct = planted_store
+            .transcript_fragments(
+                &planted.db,
+                &planted.stream_id,
+                "sha1",
+                &planted.manifest_oid,
+            )
+            .await
+            .unwrap();
+        assert!(direct.iter().all(|fragment| !fragment.body.contains("TRB12-PLANTED-SECRET")));
+
+        let missing = "abababababababababababababababababababab";
+        insert_visible(&published.db, &published.stream_id, missing).await;
+        insert_journal(&published.db, &published.stream_id, 2, missing).await;
+        let failed = projection.index_available().await.unwrap_err();
+        assert!(is_integrity(&failed));
+        let failed_state = journal_state(&published.db, &published.stream_id, 2).await;
+        assert_ne!(failed_state, "indexed");
+        assert_ne!(failed_state, "failed");
+        assert_eq!(journal_state(&published.db, &published.stream_id, 1).await, "indexed");
+
+        let txn = published.db.begin().await.unwrap();
+        let txn_stream = insert_stream(&published.db, &published.commit).await;
+        let txn_manifest = published.manifest_oid.clone();
+        trace_object::ActiveModel {
+            id: Set(Uuid::new_v4().to_string()),
+            stream_id: Set(txn_stream.clone()),
+            hash_kind: Set("sha1".to_owned()),
+            oid: Set(published.manifest_oid.clone()),
+            visible: Set(true),
+            created_at: Set(Utc::now().fixed_offset()),
+        }
+        .insert(&txn)
+        .await
+        .unwrap();
+        trace_object::ActiveModel {
+            id: Set(Uuid::new_v4().to_string()),
+            stream_id: Set(txn_stream.clone()),
+            hash_kind: Set("sha1".to_owned()),
+            oid: Set(published.transcript_oid.clone()),
+            visible: Set(true),
+            created_at: Set(Utc::now().fixed_offset()),
+        }
+        .insert(&txn)
+        .await
+        .unwrap();
+        // The manifest and part already live under the original stream key.
+        // Copy them onto this stream's key so the reader can load the bytes
+        // once this transaction's membership is visible.
+        let manifest_bytes = published
+            .objects
+            .get_raw(&published.stream_id, "sha1", &published.manifest_oid)
+            .await
+            .unwrap()
+            .unwrap();
+        let part_bytes = published
+            .objects
+            .get_raw(&published.stream_id, "sha1", &published.transcript_oid)
+            .await
+            .unwrap()
+            .unwrap();
+        published
+            .objects
+            .put_raw(&txn_stream, "sha1", &txn_manifest, &manifest_bytes)
+            .await
+            .unwrap();
+        published
+            .objects
+            .put_raw(&txn_stream, "sha1", &published.transcript_oid, &part_bytes)
+            .await
+            .unwrap();
+        let seen = projection
+            .transcript_fragments(&txn, &txn_stream, "sha1", &published.manifest_oid)
+            .await
+            .unwrap();
+        assert!(seen.iter().any(|fragment| fragment.body.contains("hello-transcript")));
+        let outside = projection
+            .transcript_fragments(&published.db, &txn_stream, "sha1", &published.manifest_oid)
+            .await
+            .unwrap();
+        assert!(outside.iter().all(|fragment| !fragment.body.contains("hello-transcript")));
+        txn.rollback().await.unwrap();
+
+        // Reset the first journal row and add one visible member with no
+        // object behind it. Both writes must precede activation: the active
+        // fence rejects unmarked DML.
+        let row = trace_ref_update::Entity::find()
+            .filter(trace_ref_update::Column::StreamId.eq(published.stream_id.clone()))
+            .filter(trace_ref_update::Column::RefSequence.eq(1_i64))
+            .one(&published.db)
+            .await
+            .unwrap()
+            .unwrap();
+        sql(
+            &published.db,
+            &format!(
+                "UPDATE trace_ref_update SET state = 'pending', claim_until = NULL WHERE id = '{}'",
+                row.id
+            ),
+        )
+        .await;
+        sql(&published.db, "UPDATE trace_storage_state SET state = 'active' WHERE singleton").await;
+
+        // Active read is fail-closed for a visible member whose typed row or
+        // bytes are missing. The journal row is not marked indexed.
+        let active_error = projection.index_available().await.unwrap_err();
+        assert!(matches!(
+            active_error,
+            MegaError::Traces(TracesError::StorageStateConflict)
+        ));
+        let active_state = journal_state(&published.db, &published.stream_id, 2).await;
+        assert_ne!(active_state, "indexed");
+        assert_ne!(active_state, "failed");
+        assert_ne!(
+            journal_state(&published.db, &published.stream_id, 1).await,
+            "indexed"
+        );
+
+        let storage = std::fs::read_to_string("src/jupiter/storage/trace_projection_storage.rs").unwrap();
+        let storage_prod = storage.split("#[cfg(test)]").next().unwrap();
+        assert!(!storage_prod.contains(".get_raw("));
+        assert!(storage_prod.contains("read_fetch_member"));
+        let service = std::fs::read_to_string("src/jupiter/service/trace_projection_service.rs").unwrap();
+        let service_prod = service.split("#[cfg(test)]").next().unwrap();
+        assert!(!service_prod.contains("read_verified_raw("));
+        assert!(service_prod.contains("read_fetch_member"));
+        let command = std::fs::read_to_string("src/commands/traces.rs").unwrap();
+        assert!(command.contains("TraceIndexWorker::production"));
+        assert!(command.contains("rebuild_index_snapshot"));
+        assert!(!command.contains(".get_raw("));
+        assert!(!command.contains("read_verified_raw("));
     }
 }

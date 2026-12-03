@@ -554,6 +554,7 @@ mod tests {
             crate::common::errors::TracesError::ResponseBudget,
             crate::common::errors::TracesError::search_unavailable(object_key),
             crate::common::errors::TracesError::TraceHistoryInCode,
+            crate::common::errors::TracesError::StorageStateConflict,
         ];
         for err in cases {
             let expected_status = err.http_status();
