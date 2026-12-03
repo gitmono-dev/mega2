@@ -227,7 +227,7 @@ impl MigrationTrait for Migration {
              BEGIN
                  CREATE ROLE mega2_publisher NOLOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE;
              EXCEPTION
-                 WHEN duplicate_object THEN
+                 WHEN duplicate_object OR unique_violation THEN
                      NULL;
              END
              $body$",

@@ -1413,6 +1413,8 @@ mod tests {
             "m20261202_000300_trace_typed_storage_state",
             "m20261202_000400_trace_typed_activation",
             "m20261202_000500_trace_typed_fence_hardening",
+            "m20261202_000600_trace_typed_admission",
+            "m20261202_000700_trace_typed_reservation",
         ]
         .map(str::to_owned);
         assert_eq!(
