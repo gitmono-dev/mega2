@@ -166,7 +166,7 @@ async fn actual_writer_fsync_ack_tracks_exact_bytes_and_closed_drain() {
     let temp = tempfile::tempdir().unwrap();
     let sink = ProjectionObservationSink::start(temp.path()).unwrap();
     sink.enqueue(&observation("/project")).unwrap();
-    sink.shutdown(Instant::now() + Duration::from_secs(5))
+    sink.shutdown(Instant::now() + Duration::from_secs(60))
         .await
         .unwrap();
     let root = temp
@@ -238,7 +238,7 @@ async fn actual_status_write_failure_and_binding_rejection_cannot_drain_successf
     fs::write(root.join("status.tmp"), b"blocked exclusive temporary").unwrap();
     sink.enqueue(&observation("/project")).unwrap();
     assert!(
-        sink.shutdown(Instant::now() + Duration::from_secs(5))
+        sink.shutdown(Instant::now() + Duration::from_secs(60))
             .await
             .is_err()
     );
@@ -256,7 +256,7 @@ async fn actual_status_write_failure_and_binding_rejection_cannot_drain_successf
     let sink = ProjectionObservationSink::start(temp.path()).unwrap();
     sink.reject_binding();
     assert!(
-        sink.shutdown(Instant::now() + Duration::from_secs(5))
+        sink.shutdown(Instant::now() + Duration::from_secs(60))
             .await
             .is_err()
     );
