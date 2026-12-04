@@ -22,6 +22,19 @@ fn resolve_request(scope: &str) -> Request<Body> {
         .unwrap()
 }
 
+/// Wait for `barrier` without deadlocking forever if `task` exits early.
+async fn wait_for_barrier_or_task<T: std::fmt::Debug>(
+    barrier: &Barrier,
+    task: &mut tokio::task::JoinHandle<T>,
+) {
+    tokio::select! {
+        _ = barrier.wait() => {}
+        result = task => {
+            panic!("spawned resolve task exited before reaching barrier: {result:?}");
+        }
+    }
+}
+
 async fn scalar<C: ConnectionTrait>(db: &C, sql: &str) -> i64 {
     db.query_one_raw(Statement::from_string(DbBackend::Postgres, sql.to_owned()))
         .await
@@ -502,7 +515,7 @@ async fn mst2_durable_http_live_to_deleting_winner_rejects_paused_resolve_withou
     let fixture = Fixture::new_generic_history_with_pg_config(true).await;
     let captured = Arc::new(Barrier::new(2));
     let release = Arc::new(Barrier::new(2));
-    let resolving = {
+    let mut resolving = {
         let app = fixture.app.clone();
         let captured = captured.clone();
         let release = release.clone();
@@ -516,7 +529,7 @@ async fn mst2_durable_http_live_to_deleting_winner_rejects_paused_resolve_withou
             .unwrap()
         })
     };
-    captured.wait().await;
+    wait_for_barrier_or_task(&captured, &mut resolving).await;
     lease_control(&fixture, &fixture.lease, "DELETE", false).await;
     let mono = fixture.state.storage.mono_storage();
     let db = mono.get_connection();
@@ -682,7 +695,7 @@ async fn mst2_durable_http_publication_advance_rejects_mixed_resolve_then_retrie
     let fixture = Fixture::new_generic_history_with_pg_config(true).await;
     let captured = Arc::new(Barrier::new(2));
     let release = Arc::new(Barrier::new(2));
-    let resolving = {
+    let mut resolving = {
         let app = fixture.app.clone();
         let captured = captured.clone();
         let release = release.clone();
@@ -696,7 +709,7 @@ async fn mst2_durable_http_publication_advance_rejects_mixed_resolve_then_retrie
             .unwrap()
         })
     };
-    captured.wait().await;
+    wait_for_barrier_or_task(&captured, &mut resolving).await;
     advance(&fixture).await;
     release.wait().await;
     error(resolving.await.unwrap(), 503, "SNAPSHOT_NOT_READY", true).await;
@@ -984,7 +997,7 @@ async fn mst2_durable_http_large_dag_batches_handoff_without_scanning_pages_or_e
     ).await.unwrap();
     let prepared = Arc::new(Barrier::new(2));
     let release = Arc::new(Barrier::new(2));
-    let resolving = {
+    let mut resolving = {
         let app = fixture.app.clone();
         let prepared = prepared.clone();
         let release = release.clone();
@@ -994,7 +1007,7 @@ async fn mst2_durable_http_large_dag_batches_handoff_without_scanning_pages_or_e
                 .unwrap()
         })
     };
-    prepared.wait().await;
+    wait_for_barrier_or_task(&prepared, &mut resolving).await;
     let members = scalar(
         db,
         "SELECT count(*) FROM mst2_metadata_prepare_page pp JOIN mst2_metadata_prepare p
@@ -1100,7 +1113,7 @@ async fn mst2_durable_http_handoff_rejects_changed_plan_or_receipt_summary() {
         let fixture = Fixture::new_generic_history_with_pg_config_and_directories(true, 80).await;
         let prepared = Arc::new(Barrier::new(2));
         let release = Arc::new(Barrier::new(2));
-        let resolving = {
+        let mut resolving = {
             let app = fixture.app.clone();
             let prepared = prepared.clone();
             let release = release.clone();
@@ -1110,7 +1123,7 @@ async fn mst2_durable_http_handoff_rejects_changed_plan_or_receipt_summary() {
                     .unwrap()
             })
         };
-        prepared.wait().await;
+        wait_for_barrier_or_task(&prepared, &mut resolving).await;
         let mono = fixture.state.storage.mono_storage();
         let db = mono.get_connection();
         corrupt_registered_handoff_plan_for_test(db, mutation).await;
