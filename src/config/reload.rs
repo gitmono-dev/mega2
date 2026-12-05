@@ -692,6 +692,45 @@ fn collect_static_restart_fields(
     collect_traces_restart_fields(current, candidate, report);
     collect_ci_checks_restart_fields(current, candidate, report);
     collect_webhook_delivery_restart_fields(current, candidate, report);
+    collect_bot_auth_restart_fields(current, candidate, report);
+    if current.cedar.enforcement != candidate.cedar.enforcement {
+        report.restart_required_fields.push("cedar.enforcement");
+    }
+}
+
+fn collect_bot_auth_restart_fields(
+    current: &Config,
+    candidate: &Config,
+    report: &mut ConfigReloadReport,
+) {
+    if current.bot_auth.enabled != candidate.bot_auth.enabled {
+        report.restart_required_fields.push("bot_auth.enabled");
+    }
+    if current.bot_auth.issuer != candidate.bot_auth.issuer {
+        report.restart_required_fields.push("bot_auth.issuer");
+    }
+    if current.bot_auth.audience != candidate.bot_auth.audience {
+        report.restart_required_fields.push("bot_auth.audience");
+    }
+    if current.bot_auth.kid != candidate.bot_auth.kid {
+        report.restart_required_fields.push("bot_auth.kid");
+    }
+    if current.bot_auth.hmac_secret != candidate.bot_auth.hmac_secret {
+        report.restart_required_fields.push("bot_auth.hmac_secret");
+    }
+    if current.bot_auth.previous_kid != candidate.bot_auth.previous_kid {
+        report.restart_required_fields.push("bot_auth.previous_kid");
+    }
+    if current.bot_auth.previous_hmac_secret != candidate.bot_auth.previous_hmac_secret {
+        report
+            .restart_required_fields
+            .push("bot_auth.previous_hmac_secret");
+    }
+    if current.bot_auth.max_skew_secs != candidate.bot_auth.max_skew_secs {
+        report
+            .restart_required_fields
+            .push("bot_auth.max_skew_secs");
+    }
 }
 
 fn collect_webhook_delivery_restart_fields(
@@ -2072,5 +2111,111 @@ mod tests {
                 .expect("watcher task should join")
                 .expect("watcher should stop");
         });
+    }
+
+    #[test]
+    fn bot_auth_and_cedar_enforcement_are_restart_required_and_isolated_on_reload() {
+        let primary_secret = "bot-reload-primary-secret-0123456789abcdef";
+        let rotated_secret = "bot-reload-rotated-secret-fedcba9876543210";
+        let prev_secret = "bot-reload-previous-secret-1122334455667788";
+
+        let mut initial = isolated_config(std::env::temp_dir().join("mega2-reload-bot-auth"));
+        initial.monorepo.push_policy = crate::config::PushPolicy::Review;
+        initial.cedar.enforcement = "enforce".to_string();
+        initial.bot_auth.enabled = true;
+        initial.bot_auth.kid = Some("k1".to_string());
+        initial.bot_auth.hmac_secret =
+            Some(crate::config::secret::SecretString::new(primary_secret));
+
+        let handle = ConfigHandle::new(initial.clone());
+
+        // 1. All 8 bot_auth fields changed -> all 8 flagged restart-required, snapshot unchanged.
+        let mut all_fields_candidate = initial.clone();
+        all_fields_candidate.bot_auth.enabled = false;
+        all_fields_candidate.bot_auth.issuer = "megaui-v2".to_string();
+        all_fields_candidate.bot_auth.audience = "mega2-v2".to_string();
+        all_fields_candidate.bot_auth.kid = Some("k2".to_string());
+        all_fields_candidate.bot_auth.hmac_secret =
+            Some(crate::config::secret::SecretString::new(rotated_secret));
+        all_fields_candidate.bot_auth.previous_kid = Some("k1".to_string());
+        all_fields_candidate.bot_auth.previous_hmac_secret =
+            Some(crate::config::secret::SecretString::new(prev_secret));
+        all_fields_candidate.bot_auth.max_skew_secs = 20;
+        all_fields_candidate.cedar.enforcement = "shadow".to_string();
+
+        let report = handle
+            .reload(all_fields_candidate)
+            .expect("valid static-only candidate should produce restart report");
+        assert!(!report.applied());
+        assert!(report.requires_restart());
+        for expected_field in [
+            "bot_auth.enabled",
+            "bot_auth.issuer",
+            "bot_auth.audience",
+            "bot_auth.kid",
+            "bot_auth.hmac_secret",
+            "bot_auth.previous_kid",
+            "bot_auth.previous_hmac_secret",
+            "bot_auth.max_skew_secs",
+            "cedar.enforcement",
+        ] {
+            assert!(
+                report.restart_required_fields.contains(&expected_field),
+                "missing restart_required field '{expected_field}': {:?}",
+                report.restart_required_fields
+            );
+        }
+        let report_dbg = format!("{report:?}");
+        for secret in [primary_secret, rotated_secret, prev_secret] {
+            assert!(
+                !report_dbg.contains(secret),
+                "reload report leaked secret: {report_dbg}"
+            );
+        }
+        let after_static = handle.snapshot().expect("snapshot after static reload");
+        assert_eq!(after_static.bot_auth, initial.bot_auth);
+        assert_eq!(after_static.cedar.enforcement, "enforce");
+
+        // 2. Invalid candidate (bot_auth.enabled = true with cedar.enforcement != "enforce") rejected.
+        for bad_enforcement in ["off", "shadow"] {
+            let mut invalid = initial.clone();
+            invalid.cedar.enforcement = bad_enforcement.to_string();
+            let err = handle
+                .reload(invalid)
+                .expect_err("bot_auth.enabled=true with non-enforce cedar must fail reload");
+            assert!(err.to_string().contains("cedar.enforcement"), "{err}");
+            let unchanged = handle.snapshot().expect("snapshot after rejected reload");
+            assert_eq!(unchanged.bot_auth, initial.bot_auth);
+            assert_eq!(unchanged.cedar.enforcement, "enforce");
+        }
+
+        // 3. Mixed hot-field (log.level) + bot_auth disable + cedar downgrade:
+        //    hot field applies, restart_required_fields flags both static fields,
+        //    and runtime snapshot preserves bot_auth and cedar.enforcement unchanged.
+        let mut mixed = initial.clone();
+        mixed.log.level = "debug".to_string();
+        mixed.bot_auth.enabled = false;
+        mixed.cedar.enforcement = "off".to_string();
+        let mixed_report = handle
+            .reload(mixed)
+            .expect("mixed valid reload should apply hot field and flag static fields");
+        assert!(mixed_report.applied());
+        assert_eq!(mixed_report.applied_fields, vec!["log.level"]);
+        assert!(mixed_report.requires_restart());
+        assert!(
+            mixed_report
+                .restart_required_fields
+                .contains(&"bot_auth.enabled")
+        );
+        assert!(
+            mixed_report
+                .restart_required_fields
+                .contains(&"cedar.enforcement")
+        );
+        let after_mixed = handle.snapshot().expect("snapshot after mixed reload");
+        assert_eq!(after_mixed.log.level, "debug");
+        assert_eq!(after_mixed.bot_auth, initial.bot_auth);
+        assert!(after_mixed.bot_auth.enabled);
+        assert_eq!(after_mixed.cedar.enforcement, "enforce");
     }
 }

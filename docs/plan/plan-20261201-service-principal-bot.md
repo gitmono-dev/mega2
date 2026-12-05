@@ -565,7 +565,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 参照 `collect_ci_checks_restart_fields`（`src/config/reload.rs:745-766`）在 `collect_static_restart_fields` 中登记 `collect_bot_auth_restart_fields`（覆盖 `bot_auth` 全部 8 字段）与 `cedar.enforcement` 静态重启标记（修复当前 `reload.rs:128-165` 静默忽略 `cedar.enforcement` 变更的缺口）：一方面 `reload.rs:125` `candidate.validate()?` 直接拒收任意 `bot_auth.enabled == true` 且 `cedar.enforcement != "enforce"` 的非法候选；另一方面当运行态已启用 `bot_auth` 时，即便候选配置同时修改其它热重载字段（此时 `report.applied()` 可能为 `true`，`reload.rs:27-29`）并同时关闭 `bot_auth` 或降级 `cedar.enforcement`，因两项均记入 `restart_required_fields`，`report.requires_restart() == true` 且重载后快照中的 `bot_auth` 与 `cedar.enforcement` 运行态值严格保持不变直至受控重启；同卡更新 `docs/configuration.{md,zh.md}` 热重载表并执行 A 组 config 校验链。
 
@@ -581,17 +581,17 @@
 
 **Acceptance criteria:**
 
-- [ ] `collect_static_restart_fields` 将 `bot_auth` 全部 8 字段任一变更均记入 `restart_required_fields`
-- [ ] `collect_static_restart_fields` 将 `cedar.enforcement` 变更记入 `restart_required_fields`（不再在热重载中被静默丢弃）
-- [ ] 候选配置若组合 `bot_auth.enabled == true` 与 `cedar.enforcement != "enforce"`，`reload()` 经 `candidate.validate()?` 返回错误且保留原运行配置
-- [ ] 运行态 `bot_auth.enabled == true` 时，候选配置即便同时改热字段并把 `bot_auth.enabled` 置 `false` / `cedar.enforcement` 置 `"off"`，`reload()` 仍报告 `requires_restart() == true` 且快照中 `bot_auth` 与 `cedar.enforcement` 运行态值保持原值不变
-- [ ] （ER-06 强制门，不计入 AC 上限）同卡成对更新 `docs/configuration.md` 与 `docs/configuration.zh.md` 的热重载/重启字段说明，补登 `bot_auth.*` 与 `cedar.enforcement` 为重启生效字段
+- [x] `collect_static_restart_fields` 将 `bot_auth` 全部 8 字段任一变更均记入 `restart_required_fields`
+- [x] `collect_static_restart_fields` 将 `cedar.enforcement` 变更记入 `restart_required_fields`（不再在热重载中被静默丢弃）
+- [x] 候选配置若组合 `bot_auth.enabled == true` 与 `cedar.enforcement != "enforce"`，`reload()` 经 `candidate.validate()?` 返回错误且保留原运行配置
+- [x] 运行态 `bot_auth.enabled == true` 时，候选配置即便同时改热字段并把 `bot_auth.enabled` 置 `false` / `cedar.enforcement` 置 `"off"`，`reload()` 仍报告 `requires_restart() == true` 且快照中 `bot_auth` 与 `cedar.enforcement` 运行态值保持原值不变
+- [x] （ER-06 强制门，不计入 AC 上限）同卡成对更新 `docs/configuration.md` 与 `docs/configuration.zh.md` 的热重载/重启字段说明，补登 `bot_auth.*` 与 `cedar.enforcement` 为重启生效字段
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib config::reload::tests`（新增 `(new)` 测试覆盖 `bot_auth.*`/`cedar.enforcement` 重启标记、非法候选 `validate` 拒收、以及混合热字段变更下 `bot_auth`/`cedar.enforcement` 运行态值保持不变）
-- [ ] 执行 A 组 config 校验链（`plan-template.md:254`，改动 `src/config/**` 必跑）：`cargo run -p mega2 -- --config config/config.toml config validate`、`cargo run -p mega2 -- --config config/config-review.toml config validate` 及坏配置非零退出与零密钥明文泄露核验
-- [ ] 执行「全局 `GC-11` 生产区 panic 守卫」：参数 `src/config/reload.rs`（实测既有基线全文件 `rc=0`）
+- [x] `source .env.test && cargo test -p mega2 --lib config::reload::tests`（新增 `(new)` 测试覆盖 `bot_auth.*`/`cedar.enforcement` 重启标记、非法候选 `validate` 拒收、以及混合热字段变更下 `bot_auth`/`cedar.enforcement` 运行态值保持不变）
+- [x] 执行 A 组 config 校验链（`plan-template.md:254`，改动 `src/config/**` 必跑）：`cargo run -p mega2 -- --config config/config.toml config validate`、`cargo run -p mega2 -- --config config/config-review.toml config validate` 及坏配置非零退出与零密钥明文泄露核验
+- [x] 执行「全局 `GC-11` 生产区 panic 守卫」：参数 `src/config/reload.rs`（实测既有基线全文件 `rc=0`）
 
 **Dependencies:** `SPB-01`
 
@@ -1532,7 +1532,7 @@
 
 ## 兼容与文档收口
 
-- [ ] `docs/configuration.md` 与 `docs/configuration.zh.md` 已同卡成对同步 `[bot_auth]` 配置项、固定 60s TTL、2 槽轮换及热重载重启字段（`SPB-01`、`SPB-09`）。
+- [x] `docs/configuration.md` 与 `docs/configuration.zh.md` 已同卡成对同步 `[bot_auth]` 配置项、固定 60s TTL、2 槽轮换及热重载重启字段（`SPB-01`、`SPB-09`）。
 - [ ] `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 已同卡成对同步 `ServicePrincipal`、`maintainers` 对称 `collaborateChangeList` 与 `cedar_guard.rs` 三方交集求值模型（`SPB-02`、`SPB-11`）。
 - [ ] `docs/errors.md` 与 `docs/errors.en.md` 已同卡成对同步 Bot 断言 `401`/`403` 错误语义与优先级（`SPB-03`）。
 - [ ] `docs/refactoring/{contract,traces,integration}.md` 已分别同步全局最外层 28 路由白名单（含 `/api/v1/lfs/*` 拦截）、Traces 同形 `404` 委托读（撤权 ≤ `60 + 2 * max_skew_secs`）与 `spb.audit.v1` 同事务原子双主体写审计 + 最外层统一 `403` 拒审契约（`SPB-10`、`SPB-05`、`SPB-06`）。
@@ -1546,8 +1546,8 @@
 
 | 任务 | Lifecycle / Acceptance | 提交 SHA | A/B 门 & `GC-11` & 静态 diff 守卫摘要 | ER-05 Review | ER-06 文档同步 | C/D 门证据 |
 |---|---|---|---|---|---|---|
-| `SPB-01` | `in-progress` / `locally-accepted` | 本卡本地提交（G-12 不推送窗口，`CARD_BASE=1901e92d808e`） | `config::validate::tests` 109/0/0、`config::redaction::tests` 12/0/0、`config::tests` 79/0/0；A 组 `config init` + `config validate --deny-warnings`（init/config/config-review）全通过 + 坏配置 `rc=1` 零密钥泄露；`GC-11` 5 文件 `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 01:32:11 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/configuration.{md,zh.md}` | `SPB-07` |
-| `SPB-09` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
+| `SPB-01` | `in-progress` / `locally-accepted` | `e4932a1738f3`（本地签名提交，`CARD_BASE=1901e92d808e`） | `config::validate::tests` 109/0/0、`config::redaction::tests` 12/0/0、`config::tests` 79/0/0；A 组 `config init` + `config validate --deny-warnings`（init/config/config-review）全通过 + 坏配置 `rc=1` 零密钥泄露；`GC-11` 5 文件 `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 01:32:11 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/configuration.{md,zh.md}` | `SPB-07` |
+| `SPB-09` | `in-progress` / `locally-accepted` | 本卡本地提交（G-12 不推送窗口，`CARD_BASE=e4932a1738f3`） | `config::reload::tests` 21/0/0；A 组 `config validate --deny-warnings`（config/config-review）全通过 + 坏配置 `rc=1` 零密钥泄露；`GC-11` `reload.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 01:38:01 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/configuration.{md,zh.md}` | `SPB-07` |
 | `SPB-02` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
 | `SPB-03` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
 | `SPB-10` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
