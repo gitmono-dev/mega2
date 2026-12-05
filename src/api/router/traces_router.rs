@@ -1,7 +1,7 @@
 //! Authenticated traces read API. Credentials and read decisions match traces Git.
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{FromRef, Path, Query, State, rejection::QueryRejection},
     http::HeaderMap,
 };
@@ -18,7 +18,10 @@ use crate::{
     },
     ceres::api_service::state::ProtocolApiState,
     common::errors::{ApiError, MegaError, TracesError},
-    contract::git_protocol::http::{authenticate_trace_api, authorize_trace_api_read},
+    contract::{
+        git_protocol::http::{authenticate_trace_api, authorize_trace_api_read},
+        policy::guard::bot_assertion::DelegatedBotContext,
+    },
     jupiter::{
         service::{trace_query_service, trace_search_service},
         storage::base_storage::StorageConnector,
@@ -64,10 +67,12 @@ pub async fn search(
     State(state): State<MonoApiServiceState>,
     Path(stream_id): Path<String>,
     headers: HeaderMap,
+    bot_ctx: Option<Extension<DelegatedBotContext>>,
     query: Result<Query<SearchQuery>, QueryRejection>,
 ) -> Result<Json<SearchPage>, ApiError> {
+    let bot_ctx = bot_ctx.map(|Extension(ctx)| ctx);
     let protocol = ProtocolApiState::from_ref(&state);
-    authenticate_trace_api(&protocol, &headers)
+    authenticate_trace_api(&protocol, &headers, bot_ctx.as_ref())
         .await
         .map_err(ApiError::from)?;
     let Query(query) =
@@ -76,11 +81,18 @@ pub async fn search(
         .map_err(|error| ApiError::from(MegaError::from(error)))?;
     let mono = state.storage.mono_storage();
     let db = mono.get_connection();
-    let may_read =
-        match authorize_trace_api_read_for_stream(&protocol, &headers, db, &stream_id).await {
-            Ok(may_read) => may_read,
-            Err(error) => return Err(ApiError::from(error)),
-        };
+    let may_read = match authorize_trace_api_read_for_stream(
+        &protocol,
+        &headers,
+        bot_ctx.as_ref(),
+        db,
+        &stream_id,
+    )
+    .await
+    {
+        Ok(may_read) => may_read,
+        Err(error) => return Err(ApiError::from(error)),
+    };
     if !may_read {
         return Err(ApiError::from(MegaError::from(TracesError::UnknownScope)));
     }
@@ -111,10 +123,16 @@ pub async fn search(
 pub async fn capabilities(
     State(state): State<MonoApiServiceState>,
     headers: HeaderMap,
+    bot_ctx: Option<Extension<DelegatedBotContext>>,
 ) -> Result<Json<TracesCapabilities>, ApiError> {
-    authenticate_trace_api(&ProtocolApiState::from_ref(&state), &headers)
-        .await
-        .map_err(ApiError::from)?;
+    let bot_ctx = bot_ctx.map(|Extension(ctx)| ctx);
+    authenticate_trace_api(
+        &ProtocolApiState::from_ref(&state),
+        &headers,
+        bot_ctx.as_ref(),
+    )
+    .await
+    .map_err(ApiError::from)?;
     let server_id = state
         .storage
         .config()
@@ -158,10 +176,12 @@ pub async fn list_target_streams(
     State(state): State<MonoApiServiceState>,
     Path(target_id): Path<String>,
     headers: HeaderMap,
+    bot_ctx: Option<Extension<DelegatedBotContext>>,
     query: Result<Query<StreamDirectoryQuery>, QueryRejection>,
 ) -> Result<Json<StreamDirectory>, ApiError> {
+    let bot_ctx = bot_ctx.map(|Extension(ctx)| ctx);
     let protocol = ProtocolApiState::from_ref(&state);
-    authenticate_trace_api(&protocol, &headers)
+    authenticate_trace_api(&protocol, &headers, bot_ctx.as_ref())
         .await
         .map_err(ApiError::from)?;
     let Query(query) =
@@ -176,11 +196,14 @@ pub async fn list_target_streams(
     let Some(target) = target.filter(|row| row.active) else {
         return Err(ApiError::from(MegaError::from(TracesError::UnknownScope)));
     };
-    let may_read = match authorize_trace_api_read(&protocol, &headers, &target.project_path).await {
-        Ok(_) => true,
-        Err(MegaError::Traces(TracesError::UnknownScope)) => false,
-        Err(error) => return Err(ApiError::from(error)),
-    };
+    let may_read =
+        match authorize_trace_api_read(&protocol, &headers, bot_ctx.as_ref(), &target.project_path)
+            .await
+        {
+            Ok(_) => true,
+            Err(MegaError::Traces(TracesError::UnknownScope)) => false,
+            Err(error) => return Err(ApiError::from(error)),
+        };
     match trace_query_service::list_target_streams(db, &target_id, &request, may_read).await {
         Ok(body) => Ok(Json(body)),
         Err(trace_query_service::StreamDirectoryError::UnknownScope) => {
@@ -218,10 +241,12 @@ pub async fn read_session_checkpoint_transcript(
     State(state): State<MonoApiServiceState>,
     Path((stream_id, session_id, checkpoint_id)): Path<(String, String, String)>,
     headers: HeaderMap,
+    bot_ctx: Option<Extension<DelegatedBotContext>>,
     query: Result<Query<TranscriptQuery>, QueryRejection>,
 ) -> Result<Json<TranscriptPage>, ApiError> {
+    let bot_ctx = bot_ctx.map(|Extension(ctx)| ctx);
     let protocol = ProtocolApiState::from_ref(&state);
-    authenticate_trace_api(&protocol, &headers)
+    authenticate_trace_api(&protocol, &headers, bot_ctx.as_ref())
         .await
         .map_err(ApiError::from)?;
     let Query(query) =
@@ -230,11 +255,18 @@ pub async fn read_session_checkpoint_transcript(
         .map_err(|error| ApiError::from(MegaError::from(error)))?;
     let mono = state.storage.mono_storage();
     let db = mono.get_connection();
-    let may_read =
-        match authorize_trace_api_read_for_stream(&protocol, &headers, db, &stream_id).await {
-            Ok(may_read) => may_read,
-            Err(error) => return Err(ApiError::from(error)),
-        };
+    let may_read = match authorize_trace_api_read_for_stream(
+        &protocol,
+        &headers,
+        bot_ctx.as_ref(),
+        db,
+        &stream_id,
+    )
+    .await
+    {
+        Ok(may_read) => may_read,
+        Err(error) => return Err(ApiError::from(error)),
+    };
     match trace_query_service::read_session_checkpoint_transcript(
         db,
         &stream_id,
@@ -288,10 +320,12 @@ pub async fn list_session_checkpoints(
     State(state): State<MonoApiServiceState>,
     Path((stream_id, session_id)): Path<(String, String)>,
     headers: HeaderMap,
+    bot_ctx: Option<Extension<DelegatedBotContext>>,
     query: Result<Query<CheckpointQuery>, QueryRejection>,
 ) -> Result<Json<CheckpointPage>, ApiError> {
+    let bot_ctx = bot_ctx.map(|Extension(ctx)| ctx);
     let protocol = ProtocolApiState::from_ref(&state);
-    authenticate_trace_api(&protocol, &headers)
+    authenticate_trace_api(&protocol, &headers, bot_ctx.as_ref())
         .await
         .map_err(ApiError::from)?;
     let Query(query) =
@@ -300,11 +334,18 @@ pub async fn list_session_checkpoints(
         .map_err(|error| ApiError::from(MegaError::from(error)))?;
     let mono = state.storage.mono_storage();
     let db = mono.get_connection();
-    let may_read =
-        match authorize_trace_api_read_for_stream(&protocol, &headers, db, &stream_id).await {
-            Ok(may_read) => may_read,
-            Err(error) => return Err(ApiError::from(error)),
-        };
+    let may_read = match authorize_trace_api_read_for_stream(
+        &protocol,
+        &headers,
+        bot_ctx.as_ref(),
+        db,
+        &stream_id,
+    )
+    .await
+    {
+        Ok(may_read) => may_read,
+        Err(error) => return Err(ApiError::from(error)),
+    };
     match trace_query_service::list_session_checkpoints(
         db,
         &stream_id,
@@ -345,18 +386,27 @@ pub async fn read_session_checkpoint(
     State(state): State<MonoApiServiceState>,
     Path((stream_id, session_id, checkpoint_id)): Path<(String, String, String)>,
     headers: HeaderMap,
+    bot_ctx: Option<Extension<DelegatedBotContext>>,
 ) -> Result<Json<CheckpointSummary>, ApiError> {
+    let bot_ctx = bot_ctx.map(|Extension(ctx)| ctx);
     let protocol = ProtocolApiState::from_ref(&state);
-    authenticate_trace_api(&protocol, &headers)
+    authenticate_trace_api(&protocol, &headers, bot_ctx.as_ref())
         .await
         .map_err(ApiError::from)?;
     let mono = state.storage.mono_storage();
     let db = mono.get_connection();
-    let may_read =
-        match authorize_trace_api_read_for_stream(&protocol, &headers, db, &stream_id).await {
-            Ok(may_read) => may_read,
-            Err(error) => return Err(ApiError::from(error)),
-        };
+    let may_read = match authorize_trace_api_read_for_stream(
+        &protocol,
+        &headers,
+        bot_ctx.as_ref(),
+        db,
+        &stream_id,
+    )
+    .await
+    {
+        Ok(may_read) => may_read,
+        Err(error) => return Err(ApiError::from(error)),
+    };
     match trace_query_service::read_session_checkpoint(
         db,
         &stream_id,
@@ -403,10 +453,12 @@ pub async fn list_stream_sessions(
     State(state): State<MonoApiServiceState>,
     Path(stream_id): Path<String>,
     headers: HeaderMap,
+    bot_ctx: Option<Extension<DelegatedBotContext>>,
     query: Result<Query<SessionQuery>, QueryRejection>,
 ) -> Result<Json<SessionPage>, ApiError> {
+    let bot_ctx = bot_ctx.map(|Extension(ctx)| ctx);
     let protocol = ProtocolApiState::from_ref(&state);
-    authenticate_trace_api(&protocol, &headers)
+    authenticate_trace_api(&protocol, &headers, bot_ctx.as_ref())
         .await
         .map_err(ApiError::from)?;
     let Query(query) =
@@ -415,11 +467,18 @@ pub async fn list_stream_sessions(
         .map_err(|error| ApiError::from(MegaError::from(error)))?;
     let mono = state.storage.mono_storage();
     let db = mono.get_connection();
-    let may_read =
-        match authorize_trace_api_read_for_stream(&protocol, &headers, db, &stream_id).await {
-            Ok(may_read) => may_read,
-            Err(error) => return Err(ApiError::from(error)),
-        };
+    let may_read = match authorize_trace_api_read_for_stream(
+        &protocol,
+        &headers,
+        bot_ctx.as_ref(),
+        db,
+        &stream_id,
+    )
+    .await
+    {
+        Ok(may_read) => may_read,
+        Err(error) => return Err(ApiError::from(error)),
+    };
     match trace_query_service::list_stream_sessions(db, &stream_id, &request, may_read).await {
         Ok(body) => Ok(Json(body)),
         Err(trace_query_service::SessionReadError::UnknownScope) => {
@@ -451,18 +510,27 @@ pub async fn read_stream_session(
     State(state): State<MonoApiServiceState>,
     Path((stream_id, session_id)): Path<(String, String)>,
     headers: HeaderMap,
+    bot_ctx: Option<Extension<DelegatedBotContext>>,
 ) -> Result<Json<SessionDetail>, ApiError> {
+    let bot_ctx = bot_ctx.map(|Extension(ctx)| ctx);
     let protocol = ProtocolApiState::from_ref(&state);
-    authenticate_trace_api(&protocol, &headers)
+    authenticate_trace_api(&protocol, &headers, bot_ctx.as_ref())
         .await
         .map_err(ApiError::from)?;
     let mono = state.storage.mono_storage();
     let db = mono.get_connection();
-    let may_read =
-        match authorize_trace_api_read_for_stream(&protocol, &headers, db, &stream_id).await {
-            Ok(may_read) => may_read,
-            Err(error) => return Err(ApiError::from(error)),
-        };
+    let may_read = match authorize_trace_api_read_for_stream(
+        &protocol,
+        &headers,
+        bot_ctx.as_ref(),
+        db,
+        &stream_id,
+    )
+    .await
+    {
+        Ok(may_read) => may_read,
+        Err(error) => return Err(ApiError::from(error)),
+    };
     match trace_query_service::read_stream_session(db, &stream_id, &session_id, may_read).await {
         Ok(body) => Ok(Json(body)),
         Err(trace_query_service::SessionReadError::UnknownScope) => {
@@ -479,6 +547,7 @@ pub async fn read_stream_session(
 async fn authorize_trace_api_read_for_stream(
     protocol: &ProtocolApiState,
     headers: &HeaderMap,
+    bot_ctx: Option<&DelegatedBotContext>,
     db: &sea_orm::DatabaseConnection,
     stream_id: &str,
 ) -> Result<bool, MegaError> {
@@ -491,7 +560,7 @@ async fn authorize_trace_api_read_for_stream(
         .await?
         .filter(|row| row.active)
         .ok_or_else(|| MegaError::from(TracesError::UnknownScope))?;
-    match authorize_trace_api_read(protocol, headers, &target.project_path).await {
+    match authorize_trace_api_read(protocol, headers, bot_ctx, &target.project_path).await {
         Ok(_) => Ok(true),
         Err(MegaError::Traces(TracesError::UnknownScope)) => Ok(false),
         Err(error) => Err(error),
@@ -516,21 +585,24 @@ async fn authorize_trace_api_read_for_stream(
 pub async fn resolve_target(
     State(state): State<MonoApiServiceState>,
     headers: HeaderMap,
+    bot_ctx: Option<Extension<DelegatedBotContext>>,
     query: Result<Query<TargetResolveQuery>, QueryRejection>,
 ) -> Result<Json<TargetResolve>, ApiError> {
+    let bot_ctx = bot_ctx.map(|Extension(ctx)| ctx);
     let protocol = ProtocolApiState::from_ref(&state);
-    authenticate_trace_api(&protocol, &headers)
+    authenticate_trace_api(&protocol, &headers, bot_ctx.as_ref())
         .await
         .map_err(ApiError::from)?;
     let Query(query) =
         query.map_err(|_| ApiError::from(MegaError::from(TracesError::InvalidParameter)))?;
     let path = crate::jupiter::storage::trace_target_storage::canonical_project_path(&query.path)
         .map_err(|_| ApiError::from(MegaError::from(TracesError::InvalidParameter)))?;
-    let may_read = match authorize_trace_api_read(&protocol, &headers, &path).await {
-        Ok(_) => true,
-        Err(MegaError::Traces(TracesError::UnknownScope)) => false,
-        Err(error) => return Err(ApiError::from(error)),
-    };
+    let may_read =
+        match authorize_trace_api_read(&protocol, &headers, bot_ctx.as_ref(), &path).await {
+            Ok(_) => true,
+            Err(MegaError::Traces(TracesError::UnknownScope)) => false,
+            Err(error) => return Err(ApiError::from(error)),
+        };
     match trace_query_service::resolve_registered_target(
         state.storage.mono_storage().get_connection(),
         &path,
@@ -955,5 +1027,365 @@ mod tests {
         retired.update(&db).await.unwrap();
         let (status, body) = get(app, uri, Some("wide-secret")).await;
         assert_eq!(status, StatusCode::NOT_FOUND, "{body}");
+    }
+
+    #[tokio::test]
+    async fn spb05_all_9_traces_read_routes_bot_allowed_uniform_404_missing_scope_403_and_pat_zero_regression()
+     {
+        use axum::middleware;
+        use base64::Engine;
+        use ring::hmac;
+
+        use crate::contract::policy::guard::bot_assertion::{
+            BOT_ASSERTION_HEADER, bot_assertion_guard,
+        };
+
+        let secret = "spb05-test-hmac-secret-at-least-32-bytes-long!!";
+        let sign_jwt = |scopes: &[&str], prefixes: &[&str], delegator: &str| -> String {
+            let now = chrono::Utc::now().timestamp();
+            let header = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(r#"{"alg":"HS256","typ":"JWT","kid":"k1"}"#);
+            let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+                serde_json::json!({
+                    "iss": "megaui",
+                    "aud": "mega2",
+                    "jti": Uuid::new_v4().to_string(),
+                    "iat": now,
+                    "exp": now + 60,
+                    "bot_id": "bot-spb05",
+                    "bot_slug": "trace-reader",
+                    "delegator_username": delegator,
+                    "grant_id": "grant-spb05",
+                    "scopes": scopes,
+                    "path_prefixes": prefixes
+                })
+                .to_string(),
+            );
+            let signing_input = format!("{header}.{payload}");
+            let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+            let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                .encode(hmac::sign(&key, signing_input.as_bytes()).as_ref());
+            format!("{signing_input}.{sig}")
+        };
+
+        let dir = tempfile::tempdir().expect("dir");
+        let mut config = isolated_config(dir.path().join("config"));
+        config.traces.enabled = true;
+        config.traces.server_id = Some(SERVER_ID.to_owned());
+        config.cedar.enforcement = "enforce".to_owned();
+        config.bot_auth.enabled = true;
+        config.bot_auth.kid = Some("k1".to_owned());
+        config.bot_auth.hmac_secret =
+            Some(crate::config::secret::SecretString::new(secret.to_owned()));
+        config.git.push_auth = Some(PushAuth::Token);
+        config.git.push_tokens = vec![token("wide", "wide-secret", None)];
+
+        let storage = test_storage_with_config(dir.path(), config).await;
+        let db = storage.mono_storage().get_connection().clone();
+        bind(&db, "wide").await;
+
+        let acl_json = serde_json::json!({
+            "users": {
+                r#"User::"app-reader""#: { "euid": r#"User::"app-reader""#, "parents": [r#"UserGroup::"app_reader""#] }
+            },
+            "user_groups": {
+                r#"UserGroup::"root_admin""#: { "euid": r#"UserGroup::"root_admin""#, "parents": [r#"UserGroup::"root_maint""#] },
+                r#"UserGroup::"root_maint""#: { "euid": r#"UserGroup::"root_maint""#, "parents": [r#"UserGroup::"root_reader""#] },
+                r#"UserGroup::"root_reader""#: { "euid": r#"UserGroup::"root_reader""#, "parents": [] },
+                r#"UserGroup::"app_admin""#: { "euid": r#"UserGroup::"app_admin""#, "parents": [r#"UserGroup::"app_maint""#] },
+                r#"UserGroup::"app_maint""#: { "euid": r#"UserGroup::"app_maint""#, "parents": [r#"UserGroup::"app_reader""#] },
+                r#"UserGroup::"app_reader""#: { "euid": r#"UserGroup::"app_reader""#, "parents": [] },
+                r#"UserGroup::"sec_admin""#: { "euid": r#"UserGroup::"sec_admin""#, "parents": [r#"UserGroup::"sec_maint""#] },
+                r#"UserGroup::"sec_maint""#: { "euid": r#"UserGroup::"sec_maint""#, "parents": [r#"UserGroup::"sec_reader""#] },
+                r#"UserGroup::"sec_reader""#: { "euid": r#"UserGroup::"sec_reader""#, "parents": [] }
+            },
+            "repos": {
+                r#"Repository::"/""#: { "euid": r#"Repository::"/""#, "parents": [], "is_private": true, "admins": r#"UserGroup::"root_admin""#, "maintainers": r#"UserGroup::"root_maint""#, "readers": r#"UserGroup::"root_reader""# },
+                r#"Repository::"/project/app""#: { "euid": r#"Repository::"/project/app""#, "parents": [], "is_private": true, "admins": r#"UserGroup::"app_admin""#, "maintainers": r#"UserGroup::"app_maint""#, "readers": r#"UserGroup::"app_reader""# },
+                r#"Repository::"/project/secret""#: { "euid": r#"Repository::"/project/secret""#, "parents": [], "is_private": true, "admins": r#"UserGroup::"sec_admin""#, "maintainers": r#"UserGroup::"sec_maint""#, "readers": r#"UserGroup::"sec_reader""# }
+            },
+            "changelists": {},
+            "issues": {}
+        })
+        .to_string();
+        storage
+            .entity_store
+            .ensure(&acl_json)
+            .expect("ensure entity store");
+
+        let target_app = crate::jupiter::storage::trace_target_storage::insert_active(
+            &db,
+            "native",
+            "/project/app",
+            None,
+        )
+        .await
+        .expect("target app");
+        let target_secret = crate::jupiter::storage::trace_target_storage::insert_active(
+            &db,
+            "native",
+            "/project/secret",
+            None,
+        )
+        .await
+        .expect("target secret");
+
+        let now = chrono::Utc::now().fixed_offset();
+        let owner_id = Uuid::new_v4().to_string();
+        crate::callisto::trace_principal::ActiveModel {
+            id: Set(owner_id.clone()),
+            created_at: Set(now),
+        }
+        .insert(&db)
+        .await
+        .expect("principal");
+
+        let seed_stream_data = |target_id: String, session_key: &str, text: &str| {
+            let db = db.clone();
+            let owner_id = owner_id.clone();
+            let session_key = session_key.to_string();
+            let text = text.to_string();
+            async move {
+                let stream_id = Uuid::new_v4().to_string();
+                crate::callisto::trace_stream::ActiveModel {
+                    id: Set(stream_id.clone()),
+                    principal_id: Set(owner_id),
+                    target_id: Set(target_id),
+                    source_repo_id: Set("src-spb05".to_string()),
+                    epoch_id: Set(Uuid::new_v4().to_string()),
+                    hash_kind: Set("sha1".to_string()),
+                    tip_oid: Set(Some("a".repeat(40))),
+                    created_at: Set(now),
+                }
+                .insert(&db)
+                .await
+                .expect("stream");
+
+                let session_id = Uuid::new_v4().to_string();
+                crate::callisto::trace_session::ActiveModel {
+                    id: Set(session_id.clone()),
+                    stream_id: Set(stream_id.clone()),
+                    session_key: Set(session_key.clone()),
+                    created_at: Set(now),
+                }
+                .insert(&db)
+                .await
+                .expect("session");
+
+                let checkpoint_id = Uuid::new_v4().to_string();
+                crate::callisto::trace_checkpoint::ActiveModel {
+                    id: Set(checkpoint_id.clone()),
+                    stream_id: Set(stream_id.clone()),
+                    checkpoint_key: Set("cp-1".to_string()),
+                    original_tree: Set("c".repeat(40)),
+                    created_at: Set(now),
+                }
+                .insert(&db)
+                .await
+                .expect("checkpoint");
+
+                let resource_id = Uuid::new_v4().to_string();
+                crate::callisto::trace_resource::ActiveModel {
+                    id: Set(resource_id.clone()),
+                    stream_id: Set(stream_id.clone()),
+                    checkpoint_id: Set(checkpoint_id.clone()),
+                    ordinal: Set(0),
+                    byte_start: Set(0),
+                    byte_end: Set(text.len() as i64),
+                    created_at: Set(now),
+                }
+                .insert(&db)
+                .await
+                .expect("resource");
+
+                let fragment_id = Uuid::new_v4().to_string();
+                crate::callisto::trace_fragment::ActiveModel {
+                    id: Set(fragment_id.clone()),
+                    stream_id: Set(stream_id.clone()),
+                    content_digest: Set("d".repeat(64)),
+                    index_version: Set(1),
+                    body: Set(text.clone()),
+                    ascii_fold: Set(text.to_ascii_lowercase()),
+                    created_at: Set(now),
+                }
+                .insert(&db)
+                .await
+                .expect("fragment");
+
+                crate::callisto::trace_fragment::membership::ActiveModel {
+                    id: Set(Uuid::new_v4().to_string()),
+                    fragment_id: Set(fragment_id),
+                    stream_id: Set(stream_id.clone()),
+                    checkpoint_id: Set(checkpoint_id.clone()),
+                    resource_id: Set(resource_id),
+                    created_at: Set(now),
+                }
+                .insert(&db)
+                .await
+                .expect("membership");
+
+                (stream_id, session_id, session_key, checkpoint_id)
+            }
+        };
+
+        let (stream_app, session_id_app, session_key_app, cp_app) =
+            seed_stream_data(target_app.id.clone(), "sess-app-1", "hello visible trace").await;
+        let (stream_secret, session_id_secret, session_key_secret, cp_secret) =
+            seed_stream_data(target_secret.id.clone(), "sess-sec-1", "top secret trace").await;
+
+        let state = MonoApiServiceState {
+            entity_store: storage.entity_store.clone(),
+            storage: storage.clone(),
+            session_store: BrowserSessionStore::Anonymous,
+            git_object_cache: Arc::new(GitObjectCache {
+                connection: test_redis_manager().await,
+                prefix: String::new(),
+            }),
+            listen_addr: "127.0.0.1:0".to_owned(),
+        };
+        let (traces_router, _) = routers().split_for_parts();
+        let app: axum::Router = axum::Router::new()
+            .nest("/api/v1", traces_router.with_state(state))
+            .layer(middleware::from_fn_with_state(storage, bot_assertion_guard));
+
+        let send_bot = |uri: String, jwt: String| {
+            let app = app.clone();
+            async move {
+                let resp = app
+                    .oneshot(
+                        Request::get(uri)
+                            .header(BOT_ASSERTION_HEADER, jwt)
+                            .body(Body::empty())
+                            .expect("req"),
+                    )
+                    .await
+                    .expect("resp");
+                let status = resp.status();
+                let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                    .await
+                    .expect("body");
+                (status, String::from_utf8(bytes.to_vec()).expect("utf8"))
+            }
+        };
+
+        let bot_jwt = sign_jwt(&["traces:read"], &["/project/app"], "app-reader");
+
+        // 1. All 9 Traces read routes work for authorized Bot on /project/app.
+        let ok_uris = [
+            "/api/v1/traces/capabilities".to_string(),
+            "/api/v1/traces/targets/resolve?path=/project/app".to_string(),
+            format!("/api/v1/traces/targets/{}/streams", target_app.id),
+            format!("/api/v1/traces/streams/{stream_app}/sessions"),
+            format!("/api/v1/traces/streams/{stream_app}/sessions/{session_key_app}"),
+            format!("/api/v1/traces/streams/{stream_app}/sessions/{session_id_app}/checkpoints"),
+            format!(
+                "/api/v1/traces/streams/{stream_app}/sessions/{session_id_app}/checkpoints/{cp_app}"
+            ),
+            format!(
+                "/api/v1/traces/streams/{stream_app}/sessions/{session_id_app}/checkpoints/{cp_app}/transcript"
+            ),
+        ];
+        for uri in ok_uris {
+            let (status, body) = send_bot(uri.clone(), bot_jwt.clone()).await;
+            assert_eq!(status, StatusCode::OK, "expected 200 on {uri}: {body}");
+            if uri.ends_with("/transcript") {
+                assert!(body.contains("hello visible trace"), "{body}");
+            }
+        }
+        // 9th route: /search (passes authz; returns 503 search_unavailable without GIN index, never 401/403/404).
+        let (search_status, search_body) = send_bot(
+            format!("/api/v1/traces/streams/{stream_app}/search?q=hello"),
+            bot_jwt.clone(),
+        )
+        .await;
+        assert!(
+            search_status != StatusCode::UNAUTHORIZED
+                && search_status != StatusCode::FORBIDDEN
+                && search_status != StatusCode::NOT_FOUND,
+            "authorized bot search must pass authz, got {search_status}: {search_body}"
+        );
+
+        // 2. Uniform 404 (status + exact body identical) between out-of-scope existing secret
+        //    resource and completely non-existent resource across all 8 scoped routes!
+        let missing_id = Uuid::new_v4().to_string();
+        let pairs = [
+            (
+                "/api/v1/traces/targets/resolve?path=/project/secret".to_string(),
+                "/api/v1/traces/targets/resolve?path=/project/does-not-exist".to_string(),
+            ),
+            (
+                format!("/api/v1/traces/targets/{}/streams", target_secret.id),
+                format!("/api/v1/traces/targets/{missing_id}/streams"),
+            ),
+            (
+                format!("/api/v1/traces/streams/{stream_secret}/sessions"),
+                format!("/api/v1/traces/streams/{missing_id}/sessions"),
+            ),
+            (
+                format!("/api/v1/traces/streams/{stream_secret}/sessions/{session_key_secret}"),
+                format!("/api/v1/traces/streams/{missing_id}/sessions/{session_key_secret}"),
+            ),
+            (
+                format!(
+                    "/api/v1/traces/streams/{stream_secret}/sessions/{session_id_secret}/checkpoints"
+                ),
+                format!(
+                    "/api/v1/traces/streams/{missing_id}/sessions/{session_id_secret}/checkpoints"
+                ),
+            ),
+            (
+                format!(
+                    "/api/v1/traces/streams/{stream_secret}/sessions/{session_id_secret}/checkpoints/{cp_secret}"
+                ),
+                format!(
+                    "/api/v1/traces/streams/{missing_id}/sessions/{session_id_secret}/checkpoints/{cp_secret}"
+                ),
+            ),
+            (
+                format!(
+                    "/api/v1/traces/streams/{stream_secret}/sessions/{session_id_secret}/checkpoints/{cp_secret}/transcript"
+                ),
+                format!(
+                    "/api/v1/traces/streams/{missing_id}/sessions/{session_id_secret}/checkpoints/{cp_secret}/transcript"
+                ),
+            ),
+            (
+                format!("/api/v1/traces/streams/{stream_secret}/search?q=secret"),
+                format!("/api/v1/traces/streams/{missing_id}/search?q=secret"),
+            ),
+        ];
+        for (denied_uri, missing_uri) in pairs {
+            let (s_denied, b_denied) = send_bot(denied_uri.clone(), bot_jwt.clone()).await;
+            let (s_missing, b_missing) = send_bot(missing_uri.clone(), bot_jwt.clone()).await;
+            assert_eq!(s_denied, StatusCode::NOT_FOUND, "denied {denied_uri}");
+            assert_eq!(s_missing, StatusCode::NOT_FOUND, "missing {missing_uri}");
+            assert_eq!(
+                b_denied, b_missing,
+                "404 body MUST be byte-for-byte identical between {denied_uri} and {missing_uri}"
+            );
+        }
+
+        // 3. Missing traces:read scope returns 403 Forbidden from outer bot_assertion_guard.
+        let wrong_scope_jwt = sign_jwt(&["code:read"], &["/project/app"], "app-reader");
+        for uri in [
+            "/api/v1/traces/capabilities".to_string(),
+            "/api/v1/traces/targets/resolve?path=/project/app".to_string(),
+        ] {
+            let (status, _) = send_bot(uri.clone(), wrong_scope_jwt.clone()).await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "missing traces:read scope must return 403 on {uri}"
+            );
+        }
+
+        // 4. Existing static push token (PAT) path keeps 100% zero regression.
+        let (pat_status, _) = get(
+            app.clone(),
+            "/api/v1/traces/targets/resolve?path=/project/app",
+            Some("wide-secret"),
+        )
+        .await;
+        assert_eq!(pat_status, StatusCode::OK);
     }
 }

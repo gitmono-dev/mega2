@@ -515,6 +515,7 @@ async fn resolve_trace_fetch_capture(
         }
         #[cfg(test)]
         TracesCaller::MonoAccount { credential_id, .. } => ("mono_account", credential_id),
+        TracesCaller::DelegatedBot { .. } => return Err(TracesError::UnknownScope.into()),
         TracesCaller::Anonymous => return Err(TracesError::Unauthenticated.into()),
     };
     let authenticated_token = match caller {

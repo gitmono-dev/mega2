@@ -1104,7 +1104,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 不推送窗口）
 
 **Description:** 在 `src/ceres/traces/auth.rs` 为 `TracesCaller` 新增 `DelegatedBot { bot_id, bot_slug, delegator_username, request_scope, enforcement, snapshot }` 变体：仅允许 `TracesAction::Read`（`Create`/`Update` 恒返 `TracesAuthDecision::NotFound`），在 `Enforcement::Enforce` 下通过 `cedar_guard::evaluate_delegated_bot_action` 核验三方交集（任一不满足统一返回同形 `TracesAuthDecision::NotFound` 映射为 `404`，严禁区分不存在与无权）；在 `src/contract/git_protocol/http.rs` 为 `authenticate_trace_api` 与 `authorize_trace_api_read` 接入可选 `&DelegatedBotContext`（与既有 PAT + `trace_credential_binding` 路径物理互斥，零退化）；在 `src/api/router/traces_router.rs` 全部 9 个只读路由透传 `Option<Extension<DelegatedBotContext>>`，全程严禁输出 transcript 原文到任何日志；撤权自然失效上界按 `ADR-SPB-03` 为 `<= 60 + 2 * max_skew_secs`（默认 ≤ 80s）。
 
@@ -1120,29 +1120,29 @@
 
 **Acceptance criteria:**
 
-- [ ] `TracesCaller::DelegatedBot` 仅在 `TracesAction::Read`、`Enforcement::Enforce` 且三方交集全部满足时返回 `Allow`
-- [ ] `TracesCaller::DelegatedBot` 对 `TracesAction::Create` 与 `TracesAction::Update` 一律返回 `TracesAuthDecision::NotFound`
-- [ ] 全部 9 个 Traces 只读路由（含 `capabilities`/`search`/`targets/resolve`/`streams`/`sessions`/`checkpoints`/`transcript`）支持已验证的 `DelegatedBotContext`
-- [ ] Bot 访问越出 `path_prefixes` 或 `delegator` 无 `viewRepo` 的目标/流/会话/checkpoint/transcript 时，HTTP 状态码与错误体与「目标不存在」完全同形（`404 Not Found`）
-- [ ] Bot 缺 `traces:read` 访问 `/traces/capabilities` 或任意 Traces 路由由外层 `bot_assertion_guard` 返回 `403 Forbidden`
-- [ ] 所有新增 Traces Bot 路径严禁将 transcript 原文或 JWT 写入任何日志
-- [ ] 既有静态 Push Token 与 Mono PAT + `trace_credential_binding` 认证路径保持 100% 零回归
-- [ ] （ER-06 强制门，不计入 AC 上限）同卡更新 `docs/refactoring/traces.md`，登记 `TracesCaller::DelegatedBot` 三方交集读授权、同形 `404` 隐私契约与撤权后最坏 ≤ `60 + 2 * max_skew_secs`（默认 ≤ 80s）自然失效窗口
+- [x] `TracesCaller::DelegatedBot` 仅在 `TracesAction::Read`、`Enforcement::Enforce` 且三方交集全部满足时返回 `Allow`
+- [x] `TracesCaller::DelegatedBot` 对 `TracesAction::Create` 与 `TracesAction::Update` 一律返回 `TracesAuthDecision::NotFound`
+- [x] 全部 9 个 Traces 只读路由（含 `capabilities`/`search`/`targets/resolve`/`streams`/`sessions`/`checkpoints`/`transcript`）支持已验证的 `DelegatedBotContext`
+- [x] Bot 访问越出 `path_prefixes` 或 `delegator` 无 `viewRepo` 的目标/流/会话/checkpoint/transcript 时，HTTP 状态码与错误体与「目标不存在」完全同形（`404 Not Found`）
+- [x] Bot 缺 `traces:read` 访问 `/traces/capabilities` 或任意 Traces 路由由外层 `bot_assertion_guard` 返回 `403 Forbidden`
+- [x] 所有新增 Traces Bot 路径严禁将 transcript 原文或 JWT 写入任何日志
+- [x] 既有静态 Push Token 与 Mono PAT + `trace_credential_binding` 认证路径保持 100% 零回归
+- [x] （ER-06 强制门，不计入 AC 上限）同卡更新 `docs/refactoring/traces.md`，登记 `TracesCaller::DelegatedBot` 三方交集读授权、同形 `404` 隐私契约与撤权后最坏 ≤ `60 + 2 * max_skew_secs`（默认 ≤ 80s）自然失效窗口
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib ceres::traces::auth::tests`（新增 `(new)` 测试覆盖 `DelegatedBot` 读允许、写 `Create`/`Update` `NotFound`、路径越界/无权同形 `NotFound`、`enforcement != enforce` fail-closed 与既有 PAT 回归）
-- [ ] `source .env.test && cargo test -p mega2 --lib contract::git_protocol::http::tests`（覆盖 `authenticate_trace_api`/`authorize_trace_api_read` 的 Bot 路径与 PAT 路径互斥）
-- [ ] `source .env.test && cargo test -p mega2 --lib api::router::traces_router::tests`（新增 `(new)` 测试覆盖 9 条 Traces GET 路由 Bot 允许、越界与未知目标同形 `404`、缺 `traces:read` `403` 与 PAT 零回归）
-- [ ] 执行 A 组 API 回归门（`plan-template.md:253`）：`source .env.test && cargo test -p mega2 --lib 'api::'`（`0 failed` 且 `ignored == 1`）
-- [ ] 执行 A 组完整 Git+LFS 协议冒烟（`plan-template.md:255`，改动 `src/contract/git_protocol/**` 必跑）：以播种一次性 PAT + `MEGA2_GIT_SMOKE_PUSH=1 MEGA2_GIT_SMOKE_LFS=1` 运行 `scripts/git_protocol_smoke.sh`（断言 `PASS: HTTP LFS push and clone` 且 `0 failed`）
-- [ ] 执行「全局 `GC-11` 生产区 panic 守卫」：参数 `src/ceres/traces/auth.rs src/contract/git_protocol/http.rs src/api/router/traces_router.rs`（实测既有基线全文件均 `rc=0`）
+- [x] `source .env.test && cargo test -p mega2 --lib ceres::traces::auth::tests`（新增 `(new)` 测试覆盖 `DelegatedBot` 读允许、写 `Create`/`Update` `NotFound`、路径越界/无权同形 `NotFound`、`enforcement != enforce` fail-closed 与既有 PAT 回归）
+- [x] `source .env.test && cargo test -p mega2 --lib contract::git_protocol::http::tests`（覆盖 `authenticate_trace_api`/`authorize_trace_api_read` 的 Bot 路径与 PAT 路径互斥）
+- [x] `source .env.test && cargo test -p mega2 --lib api::router::traces_router::tests`（新增 `(new)` 测试覆盖 9 条 Traces GET 路由 Bot 允许、越界与未知目标同形 `404`、缺 `traces:read` `403` 与 PAT 零回归）
+- [x] 执行 A 组 API 回归门（`plan-template.md:253`）：`source .env.test && cargo test -p mega2 --lib 'api::'`（`0 failed` 且 `ignored == 1`）
+- [x] 执行 A 组完整 Git+LFS 协议冒烟（`plan-template.md:255`，改动 `src/contract/git_protocol/**` 必跑）：以播种一次性 PAT + `MEGA2_GIT_SMOKE_PUSH=1 MEGA2_GIT_SMOKE_LFS=1` 运行 `scripts/git_protocol_smoke.sh`（断言 `PASS: HTTP LFS push and clone` 且 `0 failed`）
+- [x] 执行「全局 `GC-11` 生产区 panic 守卫」：参数 `src/ceres/traces/auth.rs src/contract/git_protocol/http.rs src/api/router/traces_router.rs`（实测既有基线全文件均 `rc=0`）
 
 **Dependencies:** `SPB-13`
 
 **Deliverables:** N/A
 
-**Implementation write set:** `src/ceres/traces/auth.rs`、`src/contract/git_protocol/http.rs`、`src/api/router/traces_router.rs`、`docs/refactoring/traces.md`、`docs/plan/plan-20261201-service-principal-bot.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+**Implementation write set:** `src/ceres/traces/auth.rs`、`src/ceres/pack/traces_repo.rs`（ER-03 同轴写集补充：穷尽匹配 `TracesCaller::DelegatedBot` 恒返 `UnknownScope` 纵深防御）、`src/contract/git_protocol/http.rs`、`src/api/router/traces_router.rs`、`docs/refactoring/traces.md`、`docs/plan/plan-20261201-service-principal-bot.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
 **Release write set:** N/A
 
@@ -1554,8 +1554,8 @@
 | `SPB-11` | `in-progress` / `locally-accepted` | `6ae6ec4bbf2f`（本地签名提交，`CARD_BASE=928abddfa9f8`） | `cedar_guard::tests` 35/0/0（三方交集 8 组合、`/app` vs `/app2`、撤权、空快照、`UnknownLink` 403、Bot 零触发 `OptionalSessionUser`、人类三态零回归）；`cargo build -p mega2` 0 警告；`GC-11` `cedar_guard.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 02:25:59 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/manual/authz.{md,en.md}` | `SPB-07` |
 | `SPB-04` | `in-progress` / `locally-accepted` | `6d63d103189e`（本地签名提交，`CARD_BASE=6ae6ec4bbf2f`） | `preview_router::tests` 36/0/0、`api::` 617/0/1（基线守恒）；增量 `GC-11 --diff-base 6ae6ec4bbf2f preview_router.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 02:36:41 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `N/A`（已于 `SPB-10` 同步 `contract.md`） | `SPB-07` |
 | `SPB-12` | `in-progress` / `locally-accepted` | `960e2617bae7`（本地签名提交，`CARD_BASE=6d63d103189e`） | `jupiter::storage::cl_storage::tests` 13/0/0、`api::api_common::bot_actor::tests` 1/0/0、`api::router::cl_router::` 17/0/0、`api::` 620/0/1（基线守恒）；`GC-11` 全文件 `bot_actor.rs`/`mod.rs` + 增量 `--diff-base 6d63d103189e` `cl_storage.rs`/`cl_router.rs` `rc=0`；静态 diff+新文件守卫 0 新增 ignore/soft-skip；`+nightly fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 03:03:23 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `N/A`（已于 `SPB-10` 同步 `contract.md`） | `SPB-07` |
-| `SPB-13` | `in-progress` / `locally-accepted` | 本卡本地提交（G-12 不推送窗口，`CARD_BASE=960e2617bae7`） | `api::router::cl_router::` 18/0/0、`api::` 621/0/1（基线守恒）；增量 `GC-11 --diff-base 960e2617bae7 cl_router.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`+nightly fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 03:13:21 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `N/A`（已于 `SPB-10` 同步 `contract.md`） | `SPB-07` |
-| `SPB-05` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
+| `SPB-13` | `in-progress` / `locally-accepted` | `9fc6fc8a70df`（本地签名提交，`CARD_BASE=960e2617bae7`） | `api::router::cl_router::` 18/0/0、`api::` 621/0/1（基线守恒）；增量 `GC-11 --diff-base 960e2617bae7 cl_router.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`+nightly fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 03:13:21 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `N/A`（已于 `SPB-10` 同步 `contract.md`） | `SPB-07` |
+| `SPB-05` | `in-progress` / `locally-accepted` | 本卡本地提交（G-12 不推送窗口，`CARD_BASE=9fc6fc8a70df`） | `ceres::traces::auth::tests` 31/0/0、`contract::git_protocol::http::tests` 14/0/0、`api::router::traces_router::tests` 8/0/0、`api::` 622/0/1（基线守恒）；完整 Git+LFS smoke（`PASS: HTTP LFS push and clone`，`10 passed, 0 failed`）；`GC-11` 全文件 `traces/auth.rs`/`git_protocol/http.rs`/`traces_router.rs` + 增量 `traces_repo.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`+nightly fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 03:42:03 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/refactoring/traces.md` | `SPB-07` |
 | `SPB-06` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
 | `SPB-14` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
 | `SPB-07` | `pending` / 空 | — | 待执行 | 待执行 | — | `self` |

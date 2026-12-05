@@ -6,7 +6,7 @@
 //! [`TracesAuthDecision::NotFound`], including a missing binding, a missing
 //! account snapshot, and a target the caller cannot read or write.
 
-use std::{fmt, str::FromStr};
+use std::{collections::HashSet, fmt, str::FromStr};
 
 use cedar_policy::{EntityId, EntityTypeName, EntityUid};
 use russh::keys::{HashAlg, PublicKey};
@@ -23,8 +23,17 @@ use crate::{
     contract::{
         git_protocol::token_covers_repo,
         policy::{
-            builder::EntitySnapshot, context::evaluate_additive_path_action,
-            enforcement::Enforcement, entitystore::SharedEntityStore, util::SaturnEUid,
+            ActionEnum,
+            builder::EntitySnapshot,
+            context::evaluate_additive_path_action,
+            enforcement::Enforcement,
+            entitystore::SharedEntityStore,
+            guard::{
+                bot_assertion::{BotScope, DelegatedBotContext},
+                cedar_guard::evaluate_delegated_bot_action,
+            },
+            scope::RequestScope,
+            util::SaturnEUid,
         },
     },
     jupiter::storage::user_storage::AuthenticatedAccessToken,
@@ -161,6 +170,17 @@ pub enum TracesCaller<'a> {
         key: &'a AuthenticatedSshKey,
         token: &'a PushTokenConfig,
     },
+    /// Delegated Bot caller (`SPB-05`): strictly read-only across the 9 Traces
+    /// HTTP read endpoints using the three-way Cedar intersection; write actions
+    /// (`Create`/`Update`) and any unmet intersection return uniform `NotFound`.
+    DelegatedBot {
+        bot_id: &'a str,
+        bot_slug: &'a str,
+        delegator_username: &'a str,
+        request_scope: &'a RequestScope,
+        enforcement: Enforcement,
+        snapshot: Option<&'a EntitySnapshot>,
+    },
     #[cfg(test)]
     MonoAccount {
         credential_id: &'a str,
@@ -241,6 +261,62 @@ pub async fn authorize_traces(
         commit_author_ignored = request.commit_author.is_some(),
         "traces authorization ignores commit author"
     );
+    if let TracesCaller::DelegatedBot {
+        bot_id,
+        bot_slug,
+        delegator_username,
+        request_scope,
+        enforcement,
+        snapshot,
+    } = request.caller
+    {
+        // SPB-05: Delegated bots are strictly read-only on Traces. Any write
+        // action or unmet three-way intersection returns uniform `NotFound`
+        // (404) with zero `trace_credential_binding` lookup and zero transcript
+        // or JWT logging.
+        if !matches!(request.action, TracesAction::Read) {
+            return Ok(TracesAuthDecision::NotFound);
+        }
+        if enforcement != Enforcement::Enforce || bot_id.is_empty() || delegator_username.is_empty()
+        {
+            return Ok(TracesAuthDecision::NotFound);
+        }
+        let Some(snapshot) = snapshot else {
+            return Ok(TracesAuthDecision::NotFound);
+        };
+        let eval_ctx = DelegatedBotContext {
+            jti: String::new(),
+            bot_id: bot_id.to_owned(),
+            bot_slug: bot_slug.to_owned(),
+            delegator_username: delegator_username.to_owned(),
+            grant_id: String::new(),
+            scopes: HashSet::from([BotScope::TracesRead]),
+            path_prefixes: Vec::new(),
+            request_scope: request_scope.clone(),
+            iat: 0,
+            exp: 0,
+            kid: String::new(),
+        };
+        let allowed = evaluate_delegated_bot_action(
+            Some(snapshot),
+            &eval_ctx,
+            ActionEnum::ViewRepo,
+            request.canonical_target_path,
+        )
+        .is_ok();
+        if allowed {
+            return Ok(TracesAuthDecision::Allow {
+                principal_id: format!("service-principal:{bot_id}"),
+            });
+        }
+        tracing::warn!(
+            bot_id = %bot_id,
+            bot_slug = %bot_slug,
+            delegator = %delegator_username,
+            "traces delegated bot read denied (uniform 404)"
+        );
+        return Ok(TracesAuthDecision::NotFound);
+    }
     if let TracesCaller::MonoAccessToken { token, .. } = request.caller
         && !token.is_current(db, false).await?
     {
@@ -328,6 +404,7 @@ fn presented_credential<'a>(request: &TracesAuthRequest<'a>) -> Option<Presented
                 snapshot,
             },
         }),
+        TracesCaller::DelegatedBot { .. } => None,
         #[cfg(test)]
         TracesCaller::MonoAccount {
             credential_id,
@@ -373,6 +450,9 @@ pub async fn recheck_publish_authority<C: ConnectionTrait>(
     stream_id: &str,
     authority: &PublishAuthority<'_>,
 ) -> Result<(), MegaError> {
+    if matches!(authority.caller, TracesCaller::DelegatedBot { .. }) {
+        return Err(publish_rejected());
+    }
     let Some((namespace, credential_id)) = credential_identity(authority.caller) else {
         return Err(publish_unauthenticated());
     };
@@ -434,7 +514,8 @@ fn live_account_policy(
         TracesCaller::MonoAccount { .. } => true,
         TracesCaller::Anonymous
         | TracesCaller::StaticPushToken { .. }
-        | TracesCaller::StaticScopedSshKey { .. } => false,
+        | TracesCaller::StaticScopedSshKey { .. }
+        | TracesCaller::DelegatedBot { .. } => false,
     };
     if !account {
         return Ok(None);
@@ -490,6 +571,7 @@ fn presented_for_publish<'a>(
         }),
         #[cfg(test)]
         TracesCaller::MonoAccount { .. } => Err(publish_rejected()),
+        TracesCaller::DelegatedBot { .. } => Err(publish_rejected()),
         TracesCaller::Anonymous
         | TracesCaller::StaticPushToken { .. }
         | TracesCaller::StaticScopedSshKey { .. } => presented_credential(&TracesAuthRequest {
@@ -533,6 +615,7 @@ fn credential_identity(caller: TracesCaller<'_>) -> Option<(CredentialNamespace,
         TracesCaller::MonoSshKey { key, .. } => {
             Some((CredentialNamespace::MonoAccount, key.credential_id()))
         }
+        TracesCaller::DelegatedBot { .. } => None,
         #[cfg(test)]
         TracesCaller::MonoAccount { credential_id, .. } if !credential_id.is_empty() => {
             Some((CredentialNamespace::MonoAccount, credential_id))
@@ -2972,6 +3055,199 @@ mod tests {
             "root-reader",
             "/project/a",
             "viewRepo"
+        ));
+    }
+
+    #[tokio::test]
+    async fn spb05_delegated_bot_read_intersection_write_not_found_and_enforcement_fail_closed() {
+        use std::collections::HashSet;
+
+        use crate::contract::policy::scope::CanonicalPathPrefix;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = crate::jupiter::tests::migrated_trace_test_db(dir.path()).await;
+        let snapshot = cps13_traces_snapshot(true);
+
+        let prefix_a = vec![CanonicalPathPrefix::new("/project/a").expect("prefix")];
+        let view_scope = RequestScope::restricted(HashSet::from([ActionEnum::ViewRepo]), prefix_a);
+        let write_only_scope = RequestScope::restricted(
+            HashSet::from([ActionEnum::CollaborateChangeList]),
+            vec![CanonicalPathPrefix::new("/project/a").expect("prefix")],
+        );
+
+        // 1. Read allowed when three-way intersection holds and Enforcement::Enforce (0 bindings in DB).
+        let allowed = authorize_traces(
+            &db,
+            &TracesAuthRequest {
+                caller: TracesCaller::DelegatedBot {
+                    bot_id: "bot-traces-1",
+                    bot_slug: "trace-reader",
+                    delegator_username: "sub-a-reader",
+                    request_scope: &view_scope,
+                    enforcement: Enforcement::Enforce,
+                    snapshot: Some(&snapshot),
+                },
+                action: TracesAction::Read,
+                canonical_target_path: "/project/a/sub",
+                commit_author: None,
+            },
+        )
+        .await
+        .expect("authorize read");
+        assert_eq!(
+            allowed,
+            TracesAuthDecision::Allow {
+                principal_id: "service-principal:bot-traces-1".to_string()
+            }
+        );
+
+        // 2. Create and Update ALWAYS return uniform NotFound even for root-admin delegator.
+        let root_scope = RequestScope::restricted(
+            HashSet::from([ActionEnum::ViewRepo]),
+            vec![CanonicalPathPrefix::new("/").expect("root prefix")],
+        );
+        for action in [
+            TracesAction::Create,
+            TracesAction::Update {
+                owner_principal_id: "service-principal:bot-traces-1",
+            },
+        ] {
+            let decision = authorize_traces(
+                &db,
+                &TracesAuthRequest {
+                    caller: TracesCaller::DelegatedBot {
+                        bot_id: "bot-traces-1",
+                        bot_slug: "trace-reader",
+                        delegator_username: "root-admin",
+                        request_scope: &root_scope,
+                        enforcement: Enforcement::Enforce,
+                        snapshot: Some(&snapshot),
+                    },
+                    action,
+                    canonical_target_path: "/project/a",
+                    commit_author: None,
+                },
+            )
+            .await
+            .expect("authorize write");
+            assert_eq!(
+                decision,
+                TracesAuthDecision::NotFound,
+                "delegated bot write action {action:?} must return NotFound"
+            );
+        }
+
+        // 3. Path out-of-scope (/project/a2 boundary and /project/b), delegator lacking viewRepo,
+        //    scope missing ViewRepo, Enforcement::Off/Shadow, and snapshot=None ALL return uniform NotFound.
+        let denied_cases: Vec<(
+            &str,
+            &RequestScope,
+            Enforcement,
+            Option<&EntitySnapshot>,
+            &str,
+        )> = vec![
+            (
+                "sub-a-reader",
+                &view_scope,
+                Enforcement::Enforce,
+                Some(&snapshot),
+                "/project/a2",
+            ),
+            (
+                "sub-a-reader",
+                &root_scope,
+                Enforcement::Enforce,
+                Some(&snapshot),
+                "/project/b",
+            ),
+            (
+                "outsider",
+                &view_scope,
+                Enforcement::Enforce,
+                Some(&snapshot),
+                "/project/a",
+            ),
+            (
+                "sub-a-reader",
+                &write_only_scope,
+                Enforcement::Enforce,
+                Some(&snapshot),
+                "/project/a",
+            ),
+            (
+                "sub-a-reader",
+                &view_scope,
+                Enforcement::Off,
+                Some(&snapshot),
+                "/project/a",
+            ),
+            (
+                "sub-a-reader",
+                &view_scope,
+                Enforcement::Shadow,
+                Some(&snapshot),
+                "/project/a",
+            ),
+            (
+                "sub-a-reader",
+                &view_scope,
+                Enforcement::Enforce,
+                None,
+                "/project/a",
+            ),
+        ];
+        for (delegator, scope, enforcement, snap, path) in denied_cases {
+            let decision = authorize_traces(
+                &db,
+                &TracesAuthRequest {
+                    caller: TracesCaller::DelegatedBot {
+                        bot_id: "bot-traces-1",
+                        bot_slug: "trace-reader",
+                        delegator_username: delegator,
+                        request_scope: scope,
+                        enforcement,
+                        snapshot: snap,
+                    },
+                    action: TracesAction::Read,
+                    canonical_target_path: path,
+                    commit_author: None,
+                },
+            )
+            .await
+            .expect("authorize denied case");
+            assert_eq!(
+                decision,
+                TracesAuthDecision::NotFound,
+                "expected NotFound for delegator={delegator} enf={enforcement:?} snap={} path={path}",
+                snap.is_some()
+            );
+        }
+
+        // 4. recheck_publish_authority rejects DelegatedBot.
+        let err = recheck_publish_authority(
+            &db,
+            "00000000-0000-4000-8000-000000000001",
+            &PublishAuthority {
+                caller: TracesCaller::DelegatedBot {
+                    bot_id: "bot-traces-1",
+                    bot_slug: "trace-reader",
+                    delegator_username: "root-admin",
+                    request_scope: &root_scope,
+                    enforcement: Enforcement::Enforce,
+                    snapshot: Some(&snapshot),
+                },
+                principal_id: "service-principal:bot-traces-1",
+                target_id: "target-1",
+                authorized_path: "/project/a",
+                expected_generation: 1,
+                policy: None,
+            },
+        )
+        .await
+        .expect_err("recheck_publish_authority must reject DelegatedBot");
+        assert!(matches!(
+            err,
+            MegaError::Traces(crate::common::errors::TracesError::UnknownScope)
         ));
     }
 }
