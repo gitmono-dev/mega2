@@ -42,6 +42,7 @@ pub enum ActionEnum {
     CreateChangeList,
     EditIssue,
     EditChangeList,
+    CollaborateChangeList,
     AssignIssue,
     ApproveChangeList,
     // ** Admin
@@ -61,6 +62,7 @@ impl Display for ActionEnum {
             ActionEnum::CreateChangeList => "createChangeList",
             ActionEnum::EditIssue => "editIssue",
             ActionEnum::EditChangeList => "editChangeList",
+            ActionEnum::CollaborateChangeList => "collaborateChangeList",
             ActionEnum::AssignIssue => "assignIssue",
             ActionEnum::ApproveChangeList => "approveChangeList",
             ActionEnum::AddMaintainer => "addMaintainer",
@@ -81,6 +83,7 @@ impl From<&str> for ActionEnum {
             "createChangeList" => ActionEnum::CreateChangeList,
             "editIssue" => ActionEnum::EditIssue,
             "editChangeList" => ActionEnum::EditChangeList,
+            "collaborateChangeList" => ActionEnum::CollaborateChangeList,
             "assignIssue" => ActionEnum::AssignIssue,
             "approveChangeList" => ActionEnum::ApproveChangeList,
             "addMaintainer" => ActionEnum::AddMaintainer,
@@ -1719,5 +1722,353 @@ mod snapshot_matrix {
             false,
             "维八 repos[].readers 组引用改指",
         );
+    }
+
+    #[test]
+    fn spb02_cedar_schema_validation_and_service_principal_ceiling() {
+        use cedar_policy::{Decision, Schema, ValidationMode, Validator};
+
+        let (schema, _) = Schema::from_cedarschema_str(include_str!("mega.cedarschema"))
+            .expect("mega.cedarschema must parse");
+        let policies: PolicySet = include_str!("mega_policies.cedar")
+            .parse()
+            .expect("mega_policies.cedar must parse");
+
+        let validator = Validator::new(schema.clone());
+        let validation = validator.validate(&policies, ValidationMode::default());
+        assert!(
+            validation.validation_passed(),
+            "Cedar validator errors: {:?}",
+            validation.validation_errors().collect::<Vec<_>>()
+        );
+
+        let authorizer = Authorizer::new();
+        let sp: cedar_policy::EntityUid = r#"ServicePrincipal::"bot-1""#.parse().unwrap();
+        let repo: cedar_policy::EntityUid = r#"Repository::"/""#.parse().unwrap();
+
+        let make_entities = |is_private: bool| {
+            let json = serde_json::json!([
+                {
+                    "uid": { "type": "UserGroup", "id": "admin" },
+                    "attrs": {},
+                    "parents": [{ "type": "UserGroup", "id": "matainer" }]
+                },
+                {
+                    "uid": { "type": "UserGroup", "id": "matainer" },
+                    "attrs": {},
+                    "parents": [{ "type": "UserGroup", "id": "reader" }]
+                },
+                {
+                    "uid": { "type": "UserGroup", "id": "reader" },
+                    "attrs": {},
+                    "parents": []
+                },
+                {
+                    "uid": { "type": "UserGroup", "id": "standalone_admin" },
+                    "attrs": {},
+                    "parents": []
+                },
+                {
+                    "uid": { "type": "ServicePrincipal", "id": "bot-1" },
+                    "attrs": {},
+                    "parents": []
+                },
+                {
+                    "uid": { "type": "Repository", "id": "/" },
+                    "attrs": {
+                        "is_private": is_private,
+                        "admins": { "__entity": { "type": "UserGroup", "id": "admin" } },
+                        "maintainers": { "__entity": { "type": "UserGroup", "id": "matainer" } },
+                        "readers": { "__entity": { "type": "UserGroup", "id": "reader" } }
+                    },
+                    "parents": []
+                }
+            ]);
+            Entities::from_json_value(json, Some(&schema)).expect("entities must validate")
+        };
+
+        // ServicePrincipal ceiling allows only viewRepo and collaborateChangeList.
+        for is_private in [true, false] {
+            let entities = make_entities(is_private);
+            for allowed in ["viewRepo", "collaborateChangeList"] {
+                let action: cedar_policy::EntityUid = format!(r#"Action::"{allowed}""#)
+                    .parse()
+                    .expect("action uid");
+                let req = Request::new(
+                    sp.clone(),
+                    action,
+                    repo.clone(),
+                    Context::empty(),
+                    Some(&schema),
+                )
+                .expect("ServicePrincipal request for ceiling action must type-check");
+                assert_eq!(
+                    authorizer
+                        .is_authorized(&req, &policies, &entities)
+                        .decision(),
+                    Decision::Allow,
+                    "ServicePrincipal must be allowed ceiling action {allowed} (is_private={is_private})"
+                );
+            }
+
+            // All 14 User-only actions must be denied (both by Schema validation AND Cedar engine).
+            let user_only_actions = [
+                "deleteRepo",
+                "forkRepo",
+                "pullRepo",
+                "pushRepo",
+                "createChangeList",
+                "editChangeList",
+                "deleteChangeList",
+                "approveChangeList",
+                "openIssue",
+                "assignIssue",
+                "deleteIssue",
+                "editIssue",
+                "addMaintainer",
+                "addAdmin",
+            ];
+            assert_eq!(user_only_actions.len(), 14);
+            for denied in user_only_actions {
+                let action: cedar_policy::EntityUid = format!(r#"Action::"{denied}""#)
+                    .parse()
+                    .expect("action uid");
+                // Schema-checked request rejects ServicePrincipal outright.
+                assert!(
+                    Request::new(
+                        sp.clone(),
+                        action.clone(),
+                        repo.clone(),
+                        Context::empty(),
+                        Some(&schema),
+                    )
+                    .is_err(),
+                    "Schema must reject ServicePrincipal for User-only action {denied}"
+                );
+                // Even an unchecked request must be Denied by Cedar policy (including public repo!).
+                let unchecked =
+                    Request::new(sp.clone(), action, repo.clone(), Context::empty(), None)
+                        .expect("unchecked request");
+                assert_eq!(
+                    authorizer
+                        .is_authorized(&unchecked, &policies, &entities)
+                        .decision(),
+                    Decision::Deny,
+                    "Cedar engine must deny ServicePrincipal for {denied} (is_private={is_private})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn spb02_human_collaborate_change_list_symmetry_and_empty_store_fail_closed() {
+        use cedar_policy::{Decision, Schema};
+
+        let (schema, _) = Schema::from_cedarschema_str(include_str!("mega.cedarschema"))
+            .expect("mega.cedarschema must parse");
+        let policies: PolicySet = include_str!("mega_policies.cedar")
+            .parse()
+            .expect("mega_policies.cedar must parse");
+        let authorizer = Authorizer::new();
+
+        // Build two repos: "/" with seeded admin->matainer->reader inheritance, and
+        // "/isolated" where admins points to a standalone group NOT inheriting maintainers.
+        let entities_json = serde_json::json!([
+            {
+                "uid": { "type": "UserGroup", "id": "admin" },
+                "attrs": {},
+                "parents": [{ "type": "UserGroup", "id": "matainer" }]
+            },
+            {
+                "uid": { "type": "UserGroup", "id": "matainer" },
+                "attrs": {},
+                "parents": [{ "type": "UserGroup", "id": "reader" }]
+            },
+            {
+                "uid": { "type": "UserGroup", "id": "reader" },
+                "attrs": {},
+                "parents": []
+            },
+            {
+                "uid": { "type": "UserGroup", "id": "standalone_admin" },
+                "attrs": {},
+                "parents": []
+            },
+            {
+                "uid": { "type": "User", "id": "alice_admin" },
+                "attrs": {},
+                "parents": [{ "type": "UserGroup", "id": "admin" }]
+            },
+            {
+                "uid": { "type": "User", "id": "bob_maint" },
+                "attrs": {},
+                "parents": [{ "type": "UserGroup", "id": "matainer" }]
+            },
+            {
+                "uid": { "type": "User", "id": "carol_reader" },
+                "attrs": {},
+                "parents": [{ "type": "UserGroup", "id": "reader" }]
+            },
+            {
+                "uid": { "type": "User", "id": "dave_standalone_admin" },
+                "attrs": {},
+                "parents": [{ "type": "UserGroup", "id": "standalone_admin" }]
+            },
+            {
+                "uid": { "type": "User", "id": "__anonymous__" },
+                "attrs": {},
+                "parents": []
+            },
+            {
+                "uid": { "type": "Repository", "id": "/" },
+                "attrs": {
+                    "is_private": false,
+                    "admins": { "__entity": { "type": "UserGroup", "id": "admin" } },
+                    "maintainers": { "__entity": { "type": "UserGroup", "id": "matainer" } },
+                    "readers": { "__entity": { "type": "UserGroup", "id": "reader" } }
+                },
+                "parents": []
+            },
+            {
+                "uid": { "type": "Repository", "id": "/isolated" },
+                "attrs": {
+                    "is_private": true,
+                    "admins": { "__entity": { "type": "UserGroup", "id": "standalone_admin" } },
+                    "maintainers": { "__entity": { "type": "UserGroup", "id": "matainer" } },
+                    "readers": { "__entity": { "type": "UserGroup", "id": "reader" } }
+                },
+                "parents": []
+            }
+        ]);
+        let entities = Entities::from_json_value(entities_json, Some(&schema)).unwrap();
+
+        let eval = |user: &str, action: &str, repo_id: &str| {
+            let req = Request::new(
+                format!(r#"User::"{user}""#).parse().unwrap(),
+                format!(r#"Action::"{action}""#).parse().unwrap(),
+                format!(r#"Repository::"{repo_id}""#).parse().unwrap(),
+                Context::empty(),
+                Some(&schema),
+            )
+            .unwrap();
+            authorizer
+                .is_authorized(&req, &policies, &entities)
+                .decision()
+        };
+
+        // CollaborateChangeList must be 100% symmetric with EditChangeList for every human role.
+        for (user, repo_id, expected) in [
+            ("alice_admin", "/", Decision::Allow),
+            ("bob_maint", "/", Decision::Allow),
+            ("carol_reader", "/", Decision::Deny),
+            ("__anonymous__", "/", Decision::Deny),
+            ("dave_standalone_admin", "/isolated", Decision::Deny),
+            ("bob_maint", "/isolated", Decision::Allow),
+        ] {
+            let edit = eval(user, "editChangeList", repo_id);
+            let collab = eval(user, "collaborateChangeList", repo_id);
+            assert_eq!(
+                edit, expected,
+                "editChangeList mismatch for {user} on {repo_id}"
+            );
+            assert_eq!(
+                collab, edit,
+                "collaborateChangeList must be strictly symmetric with editChangeList for {user} on {repo_id}"
+            );
+        }
+
+        // Empty EntityStore fails closed (no permit-all fallback) for human User actions.
+        let empty = Entities::empty();
+        for action in [
+            "viewRepo",
+            "collaborateChangeList",
+            "editChangeList",
+            "pushRepo",
+        ] {
+            let req = Request::new(
+                r#"User::"alice_admin""#.parse().unwrap(),
+                format!(r#"Action::"{action}""#).parse().unwrap(),
+                r#"Repository::"/""#.parse().unwrap(),
+                Context::empty(),
+                None,
+            )
+            .unwrap();
+            assert_eq!(
+                authorizer.is_authorized(&req, &policies, &empty).decision(),
+                Decision::Deny,
+                "empty EntityStore must fail closed for {action}"
+            );
+        }
+    }
+
+    #[test]
+    fn spb02_action_enum_and_guarded_endpoints_zero_unprotected_fallback() {
+        use crate::contract::policy::ActionEnum;
+
+        assert_eq!(
+            ActionEnum::CollaborateChangeList.to_string(),
+            "collaborateChangeList"
+        );
+        assert_eq!(
+            ActionEnum::from("collaborateChangeList"),
+            ActionEnum::CollaborateChangeList
+        );
+
+        let raw: serde_json::Value =
+            serde_json::from_str(include_str!("guard/guarded_endpoints.json"))
+                .expect("guarded_endpoints.json must parse");
+        let cl = raw
+            .get("/cl")
+            .and_then(|v| v.as_object())
+            .expect("/cl section must exist");
+
+        let mut checked = 0usize;
+        for (method, routes) in cl {
+            let map = routes
+                .as_object()
+                .unwrap_or_else(|| panic!("method {method} must map to object"));
+            for (route, action_val) in map {
+                let action_name = action_val
+                    .as_str()
+                    .unwrap_or_else(|| panic!("{method} {route} action must be string"));
+                let parsed = ActionEnum::from(action_name);
+                if action_name == "unprotectedRequest" {
+                    assert_eq!(parsed, ActionEnum::UnprotectedRequest);
+                } else {
+                    assert_ne!(
+                        parsed,
+                        ActionEnum::UnprotectedRequest,
+                        "{method} {route} action '{action_name}' silently fell back to UnprotectedRequest"
+                    );
+                    assert_eq!(
+                        parsed.to_string(),
+                        action_name,
+                        "{method} {route} ActionEnum Display roundtrip mismatch"
+                    );
+                }
+                checked += 1;
+            }
+        }
+        assert!(
+            checked >= 20,
+            "expected >= 20 guarded_endpoints entries, got {checked}"
+        );
+
+        // Verify exact SPB-02 remapping on /cl POST routes.
+        let post = cl["post"].as_object().expect("post routes");
+        for collab_route in ["/{link}/comment", "/{link}/title", "/{link}/status"] {
+            assert_eq!(
+                post.get(collab_route).and_then(|v| v.as_str()),
+                Some("collaborateChangeList"),
+                "POST /cl{collab_route} must map to collaborateChangeList"
+            );
+        }
+        for edit_route in ["/{link}/update-branch", "/{link}/close", "/{link}/reopen"] {
+            assert_eq!(
+                post.get(edit_route).and_then(|v| v.as_str()),
+                Some("editChangeList"),
+                "POST /cl{edit_route} must remain editChangeList"
+            );
+        }
     }
 }

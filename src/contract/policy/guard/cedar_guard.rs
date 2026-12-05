@@ -707,9 +707,21 @@ mod tests {
         ("POST", "/cl/ABC123/reopen", ActionEnum::EditChangeList),
         ("POST", "/cl/ABC123/close", ActionEnum::EditChangeList),
         ("POST", "/cl/ABC123/merge", ActionEnum::ApproveChangeList),
-        ("POST", "/cl/ABC123/comment", ActionEnum::EditChangeList),
-        ("POST", "/cl/ABC123/title", ActionEnum::EditChangeList),
-        ("POST", "/cl/ABC123/status", ActionEnum::EditChangeList),
+        (
+            "POST",
+            "/cl/ABC123/comment",
+            ActionEnum::CollaborateChangeList,
+        ),
+        (
+            "POST",
+            "/cl/ABC123/title",
+            ActionEnum::CollaborateChangeList,
+        ),
+        (
+            "POST",
+            "/cl/ABC123/status",
+            ActionEnum::CollaborateChangeList,
+        ),
         (
             "POST",
             "/cl/ABC123/update-branch",

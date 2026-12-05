@@ -629,7 +629,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 在 `mega.cedarschema` 新增 `entity ServicePrincipal;`、扩展 `viewRepo` 为 `principal: [User, ServicePrincipal]`、新增 `action "collaborateChangeList" appliesTo { principal: [User, ServicePrincipal], resource: [Repository] };`（其余全部 14 项 `principal: [User]` 独占动作——含全部写/管理/Issue 及 `pullRepo`/`forkRepo`——保持不变，在 Schema 与 Cedar 默认拒绝双层锁死 `ServicePrincipal` 上限）；在 `mega_policies.cedar` 将 `anyoneCanViewPublicRepo`、`readers`、`maintainers`、`admins` 均收窄为 `principal is User`，并**仅在 `maintainers` 规则**（与 `editChangeList` 位于 `:41` 完全对称，管理员通过 seeded 组继承 `maintainers` 获得，见 `:50-52`，不扩大无 `maintainers` 继承的 `admins` 集合）新增 `Action::"collaborateChangeList"` 实现人类权限真正 100% 等价；为 `principal is ServicePrincipal` 仅声明 `viewRepo`/`collaborateChangeList` 策略上限；在 `policy/mod.rs` 新增 `ActionEnum::CollaborateChangeList`；在 `guarded_endpoints.json` 将 3 条 CL 协作写路由（`POST /{link}/{comment,title,status}`）重映射至 `collaborateChangeList`，并新增防回归测试断言除字面 `"unprotectedRequest"` 外所有动作名永不落回 `UnprotectedRequest`。
 
@@ -646,20 +646,20 @@
 
 **Acceptance criteria:**
 
-- [ ] `mega.cedarschema` 与 `mega_policies.cedar` 通过 Cedar `Validator` 静态类型校验零错误
-- [ ] `ServicePrincipal` 对 `viewRepo` 与 `collaborateChangeList` 通过策略上限判定
-- [ ] `ServicePrincipal` 对其余全部 14 项 `principal: [User]` 独占动作（含全部写/管理/Issue 及 `pullRepo`/`forkRepo`）在 Cedar 引擎层一律拒绝（含公开仓）
-- [ ] `anyoneCanViewPublicRepo` 限定 `principal is User`，`ServicePrincipal` 不会借公开仓获得任何隐式访问权
-- [ ] 仅在 `maintainers` 规则新增 `collaborateChangeList`（与 `editChangeList` 完全对称：人类 `maintainers` 及继承 `maintainers` 的 `admins` 均具备，独立无继承 `admins`/`readers`/匿名均按既有模型不变）
-- [ ] `ActionEnum::CollaborateChangeList` 支持 `Display` 与 `From<&str>` 且 `guarded_endpoints.json` 将 `POST /{link}/{comment,title,status}` 精确映射至 `collaborateChangeList`（`update-branch`/`close`/`reopen` 维持 `editChangeList`）
-- [ ] 新增静态契约测试断言 `guarded_endpoints.json` 中除字面 `"unprotectedRequest"` 外所有动作名均不落回 `ActionEnum::UnprotectedRequest`
-- [ ] 按 `plan-template.md:256` 明确断言并记录：本卡不引入 permit-all 回退，空 `EntityStore` 前提下 `enforce` 维持 fail-closed 拒绝语义不变
-- [ ] （ER-06 强制门，不计入 AC 上限）同卡成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md`，登记 `ServicePrincipal` 实体、`collaborateChangeList` 动作切分（与 `editChangeList` 对称落于 `maintainers`）与策略上限隔离模型
+- [x] `mega.cedarschema` 与 `mega_policies.cedar` 通过 Cedar `Validator` 静态类型校验零错误
+- [x] `ServicePrincipal` 对 `viewRepo` 与 `collaborateChangeList` 通过策略上限判定
+- [x] `ServicePrincipal` 对其余全部 14 项 `principal: [User]` 独占动作（含全部写/管理/Issue 及 `pullRepo`/`forkRepo`）在 Cedar 引擎层一律拒绝（含公开仓）
+- [x] `anyoneCanViewPublicRepo` 限定 `principal is User`，`ServicePrincipal` 不会借公开仓获得任何隐式访问权
+- [x] 仅在 `maintainers` 规则新增 `collaborateChangeList`（与 `editChangeList` 完全对称：人类 `maintainers` 及继承 `maintainers` 的 `admins` 均具备，独立无继承 `admins`/`readers`/匿名均按既有模型不变）
+- [x] `ActionEnum::CollaborateChangeList` 支持 `Display` 与 `From<&str>` 且 `guarded_endpoints.json` 将 `POST /{link}/{comment,title,status}` 精确映射至 `collaborateChangeList`（`update-branch`/`close`/`reopen` 维持 `editChangeList`）
+- [x] 新增静态契约测试断言 `guarded_endpoints.json` 中除字面 `"unprotectedRequest"` 外所有动作名均不落回 `ActionEnum::UnprotectedRequest`
+- [x] 按 `plan-template.md:256` 明确断言并记录：本卡不引入 permit-all 回退，空 `EntityStore` 前提下 `enforce` 维持 fail-closed 拒绝语义不变
+- [x] （ER-06 强制门，不计入 AC 上限）同卡成对同步 `docs/manual/authz.md` 与 `docs/manual/authz.en.md`，登记 `ServicePrincipal` 实体、`collaborateChangeList` 动作切分（与 `editChangeList` 对称落于 `maintainers`）与策略上限隔离模型
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib contract::policy::`（新增 `(new)` 测试覆盖 Cedar Schema 校验、`ServicePrincipal` 14 项独占动作全拒、公开仓收窄、人类角色严格等价、`guarded_endpoints.json` 零未知动作回退与空 `EntityStore` fail-closed 前提）
-- [ ] 执行「全局 `GC-11` 生产区 panic 守卫」：参数 `src/contract/policy/mod.rs`（实测既有基线全文件 `rc=0`）
+- [x] `source .env.test && cargo test -p mega2 --lib contract::policy::`（新增 `(new)` 测试覆盖 Cedar Schema 校验、`ServicePrincipal` 14 项独占动作全拒、公开仓收窄、人类角色严格等价、`guarded_endpoints.json` 零未知动作回退与空 `EntityStore` fail-closed 前提）
+- [x] 执行「全局 `GC-11` 生产区 panic 守卫」：参数 `src/contract/policy/mod.rs`（实测既有基线全文件 `rc=0`）
 
 **Dependencies:** `SPB-09`
 
@@ -1547,8 +1547,8 @@
 | 任务 | Lifecycle / Acceptance | 提交 SHA | A/B 门 & `GC-11` & 静态 diff 守卫摘要 | ER-05 Review | ER-06 文档同步 | C/D 门证据 |
 |---|---|---|---|---|---|---|
 | `SPB-01` | `in-progress` / `locally-accepted` | `e4932a1738f3`（本地签名提交，`CARD_BASE=1901e92d808e`） | `config::validate::tests` 109/0/0、`config::redaction::tests` 12/0/0、`config::tests` 79/0/0；A 组 `config init` + `config validate --deny-warnings`（init/config/config-review）全通过 + 坏配置 `rc=1` 零密钥泄露；`GC-11` 5 文件 `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 01:32:11 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/configuration.{md,zh.md}` | `SPB-07` |
-| `SPB-09` | `in-progress` / `locally-accepted` | 本卡本地提交（G-12 不推送窗口，`CARD_BASE=e4932a1738f3`） | `config::reload::tests` 21/0/0；A 组 `config validate --deny-warnings`（config/config-review）全通过 + 坏配置 `rc=1` 零密钥泄露；`GC-11` `reload.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 01:38:01 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/configuration.{md,zh.md}` | `SPB-07` |
-| `SPB-02` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
+| `SPB-09` | `in-progress` / `locally-accepted` | `31bed43d48de`（本地签名提交，`CARD_BASE=e4932a1738f3`） | `config::reload::tests` 21/0/0；A 组 `config validate --deny-warnings`（config/config-review）全通过 + 坏配置 `rc=1` 零密钥泄露；`GC-11` `reload.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 01:38:01 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/configuration.{md,zh.md}` | `SPB-07` |
+| `SPB-02` | `in-progress` / `locally-accepted` | 本卡本地提交（G-12 不推送窗口，`CARD_BASE=31bed43d48de`） | `contract::policy::` 301/0/0（新增 Cedar Validator、ServicePrincipal 14 项独占拒绝、人类 `collaborateChangeList` 对称、空 `EntityStore` fail-closed、零 `UnprotectedRequest` 回退）；`GC-11` `mod.rs`/`cedar_guard.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 01:46:08 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/manual/authz.{md,en.md}` | `SPB-07` |
 | `SPB-03` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
 | `SPB-10` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
 | `SPB-11` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |

@@ -1,5 +1,6 @@
 entity UserGroup in [UserGroup];
 entity User in [UserGroup];
+entity ServicePrincipal;
 
 entity Repository = {
     "is_private": Bool,
@@ -16,7 +17,12 @@ entity Issue = {
     "repo": Repository,
 };
 
-action "deleteRepo", "viewRepo", "forkRepo", "pullRepo", "pushRepo" appliesTo {
+action "viewRepo", "collaborateChangeList" appliesTo {
+    principal: [User, ServicePrincipal],
+    resource: [Repository],
+};
+
+action "deleteRepo", "forkRepo", "pullRepo", "pushRepo" appliesTo {
     principal: [User],
     resource: [Repository],
 };

@@ -3,8 +3,10 @@
 // `pushRepo` is deliberately absent (UN-09): a repository being public says
 // anyone may *read* it, not that anyone may write to it. Pushing is granted by
 // role below.
+// Narrowed to `principal is User` (SPB-02 / ADR-SPB-02) so ServicePrincipal
+// never inherits implicit public-repo actions.
 permit (
-    principal,
+    principal is User,
     action in
         [Action::"viewRepo",
          Action::"pullRepo",
@@ -21,7 +23,7 @@ unless { resource.is_private };
 // maintainer set (UN-09), since a reader writing to the repository was never
 // the intent of the role name.
 permit (
-    principal,
+    principal is User,
     action in
         [Action::"viewRepo",
          Action::"pullRepo",
@@ -33,12 +35,17 @@ permit (
 when { principal in resource.readers };
 
 //Actions for maintainers
+//
+// `collaborateChangeList` is placed symmetrically alongside `editChangeList`
+// in `maintainers` only (SPB-02): human maintainers and admins inheriting the
+// seeded maintainer group keep 100% identical permissions.
 permit (
-    principal,
+    principal is User,
     action in
         [Action::"pushRepo",
          Action::"editIssue",
          Action::"editChangeList",
+         Action::"collaborateChangeList",
          Action::"assignIssue",
          Action::"approveChangeList"],
     resource
@@ -51,7 +58,7 @@ when { principal in resource.maintainers };
 // the maintainer group in the seeded hierarchy, but the grant must not depend
 // on an ACL keeping that inheritance in place.
 permit (
-    principal,
+    principal is User,
     action in
         [Action::"pushRepo",
          Action::"addMaintainer",
@@ -62,6 +69,19 @@ permit (
     resource
 )
 when { principal in resource.admins };
+
+// ServicePrincipal policy ceiling (SPB-02 / ADR-SPB-02):
+// Delegated bots are bounded at the Cedar policy layer strictly to `viewRepo`
+// and `collaborateChangeList`. Runtime access additionally requires the
+// three-way intersection with Grant RequestScope and the delegating User's
+// live additive Cedar permissions.
+permit (
+    principal is ServicePrincipal,
+    action in
+        [Action::"viewRepo",
+         Action::"collaborateChangeList"],
+    resource is Repository
+);
 
 // UN-04: there is no hardcoded root admin.
 //
