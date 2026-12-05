@@ -904,7 +904,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 为 `preview_router.rs` 中纳入 Bot `code:read` 白名单的全部 8 个只读/预览 handler（`get_blob_string` `:108`、`get_latest_commit` `:251`、`get_tree_info` `:291`、`get_tree_commit_info` `:352`、`get_tree_content_hash` `:376`、`get_tree_dir_hash` `:400`、`get_file_blame` `:466`、`preview_diff` `:495`）统一接入共享守卫 `authorize_bot_code_read(&state, bot_ctx.as_ref(), target_path)`：存在 `Option<Extension<DelegatedBotContext>>` 时调用 `cedar_guard::evaluate_delegated_bot_action(..., ActionEnum::ViewRepo, target_path)` 严格按各自参数（`query.path`/`params.path`/`payload.path`）校验路径前缀与委托人实时 `viewRepo`；无 `DelegatedBotContext` 的人类读请求保持 `DEFER-CPS-04` 零行为变化。
 
@@ -921,18 +921,18 @@
 
 **Acceptance criteria:**
 
-- [ ] 全部 8 个 `code:read` handler 在存在 `DelegatedBotContext` 时统一调用 `authorize_bot_code_read` 执行 `ActionEnum::ViewRepo` 三方交集求值
-- [ ] 7 个 GET 路由（`blob`/`latest-commit`/`tree`/`tree/commit-info`/`tree/content-hash`/`tree/dir-hash`/`blame`）按 `query.path`/`params.path` 规范化后在越界或 `delegator` 无 `viewRepo` 时返回 `403 Forbidden`
-- [ ] `POST /edit/diff-preview` 按 `payload.path` 执行三方交集求值，越界或无权返回 `403 Forbidden`
-- [ ] 8 个路由在 `path_prefixes` 命中且 `delegator` 具备目标路径 `viewRepo` 时允许 Bot 读取返回结果
-- [ ] 路径前缀校验拒绝前缀碰撞（如 `/team/a` 不匹配 `/team/ab/file`）与含 `..` 路径穿越
-- [ ] 无 `DelegatedBotContext` 的人类读请求 100% 走原路径零回归（尊重 `DEFER-CPS-04`）
+- [x] 全部 8 个 `code:read` handler 在存在 `DelegatedBotContext` 时统一调用 `authorize_bot_code_read` 执行 `ActionEnum::ViewRepo` 三方交集求值
+- [x] 7 个 GET 路由（`blob`/`latest-commit`/`tree`/`tree/commit-info`/`tree/content-hash`/`tree/dir-hash`/`blame`）按 `query.path`/`params.path` 规范化后在越界或 `delegator` 无 `viewRepo` 时返回 `403 Forbidden`
+- [x] `POST /edit/diff-preview` 按 `payload.path` 执行三方交集求值，越界或无权返回 `403 Forbidden`
+- [x] 8 个路由在 `path_prefixes` 命中且 `delegator` 具备目标路径 `viewRepo` 时允许 Bot 读取返回结果
+- [x] 路径前缀校验拒绝前缀碰撞（如 `/team/a` 不匹配 `/team/ab/file`）与含 `..` 路径穿越
+- [x] 无 `DelegatedBotContext` 的人类读请求 100% 走原路径零回归（尊重 `DEFER-CPS-04`）
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib api::router::preview_router::tests`（新增 `(new)` 测试覆盖全部 8 条 `code:read` 路由 Bot 允许、前缀越界 `403`、`/team/a` vs `/team/ab`、委托人无权 `403` 与人类零回归）
-- [ ] 执行 A 组 API 回归门（`plan-template.md:253`）：`source .env.test && cargo test -p mega2 --lib 'api::'`（`0 failed` 且 `ignored == 1`）
-- [ ] 执行「全局 `GC-11` 生产区 panic 守卫」：参数 `--diff-base "$CARD_BASE" src/api/router/preview_router.rs`（含 GC-13 遗留 unwrap `:443,445`，增量须 `rc=0`）
+- [x] `source .env.test && cargo test -p mega2 --lib api::router::preview_router::tests`（新增 `(new)` 测试覆盖全部 8 条 `code:read` 路由 Bot 允许、前缀越界 `403`、`/team/a` vs `/team/ab`、委托人无权 `403` 与人类零回归）
+- [x] 执行 A 组 API 回归门（`plan-template.md:253`）：`source .env.test && cargo test -p mega2 --lib 'api::'`（`0 failed` 且 `ignored == 1`）
+- [x] 执行「全局 `GC-11` 生产区 panic 守卫」：参数 `--diff-base "$CARD_BASE" src/api/router/preview_router.rs`（含 GC-13 遗留 unwrap `:443,445`，增量须 `rc=0`）
 
 **Dependencies:** `SPB-11`
 
@@ -1551,8 +1551,8 @@
 | `SPB-02` | `in-progress` / `locally-accepted` | `eb8876c13a0d`（本地签名提交，`CARD_BASE=31bed43d48de`） | `contract::policy::` 301/0/0（新增 Cedar Validator、ServicePrincipal 14 项独占拒绝、人类 `collaborateChangeList` 对称、空 `EntityStore` fail-closed、零 `UnprotectedRequest` 回退）；`GC-11` `mod.rs`/`cedar_guard.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 01:46:08 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/manual/authz.{md,en.md}` | `SPB-07` |
 | `SPB-03` | `in-progress` / `locally-accepted` | `a8b16b18fddb`（本地签名提交，`CARD_BASE=eb8876c13a0d`） | `bot_assertion::tests` 5/0/0、`contract::policy::` 306/0/0（覆盖主/备 `kid` 黄金向量、4096B、凭据互斥、`enabled=false`/trunk `401`、精确双倍 skew 边界、`DEP-SPB-06` 6 项严格上限、空 `scopes` `401` 与未知 `scopes` `403`）；`GC-11` `bot_assertion.rs`/`mod.rs` `rc=0`；静态 diff+新文件守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 02:00:12 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/errors.{md,en.md}` | `SPB-07` |
 | `SPB-10` | `in-progress` / `locally-accepted` | `928abddfa9f8`（本地签名提交，`CARD_BASE=a8b16b18fddb`） | `bot_assertion::tests` 6/0/0、`server::http_server::tests` 42/0/0、`api::` 616/0/1（基线守恒）；双形态运行时 `/api/openapi.json`（review 92 / storage-only 34 paths）；完整 Git+LFS smoke（`PASS: HTTP LFS push and clone`，`10 passed, 0 failed`）；`GC-11` `bot_assertion.rs`/`http_server.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 02:14:42 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/refactoring/contract.md` | `SPB-07` |
-| `SPB-11` | `in-progress` / `locally-accepted` | 本卡本地提交（G-12 不推送窗口，`CARD_BASE=928abddfa9f8`） | `cedar_guard::tests` 35/0/0（三方交集 8 组合、`/app` vs `/app2`、撤权、空快照、`UnknownLink` 403、Bot 零触发 `OptionalSessionUser`、人类三态零回归）；`cargo build -p mega2` 0 警告；`GC-11` `cedar_guard.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 02:25:59 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/manual/authz.{md,en.md}` | `SPB-07` |
-| `SPB-04` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
+| `SPB-11` | `in-progress` / `locally-accepted` | `6ae6ec4bbf2f`（本地签名提交，`CARD_BASE=928abddfa9f8`） | `cedar_guard::tests` 35/0/0（三方交集 8 组合、`/app` vs `/app2`、撤权、空快照、`UnknownLink` 403、Bot 零触发 `OptionalSessionUser`、人类三态零回归）；`cargo build -p mega2` 0 警告；`GC-11` `cedar_guard.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 02:25:59 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/manual/authz.{md,en.md}` | `SPB-07` |
+| `SPB-04` | `in-progress` / `locally-accepted` | 本卡本地提交（G-12 不推送窗口，`CARD_BASE=6ae6ec4bbf2f`） | `preview_router::tests` 36/0/0、`api::` 617/0/1（基线守恒）；增量 `GC-11 --diff-base 6ae6ec4bbf2f preview_router.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 02:36:41 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `N/A`（已于 `SPB-10` 同步 `contract.md`） | `SPB-07` |
 | `SPB-12` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
 | `SPB-13` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
 | `SPB-05` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |

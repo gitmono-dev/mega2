@@ -38,7 +38,13 @@ use crate::{
         api::{common::CommonResult, git::commit::LatestCommitInfo},
         policy::{
             ActionEnum,
-            guard::cedar_guard::{ANONYMOUS_PRINCIPAL_ID, GuardResource, authorize_http_action},
+            guard::{
+                bot_assertion::DelegatedBotContext,
+                cedar_guard::{
+                    ANONYMOUS_PRINCIPAL_ID, GuardResource, authorize_delegated_bot_in_state,
+                    authorize_http_action,
+                },
+            },
             scope::RequestScope,
         },
     },
@@ -115,7 +121,9 @@ pub fn readonly_routers() -> OpenApiRouter<MonoApiServiceState> {
 async fn get_blob_string(
     Query(query): Query<BlobContentQuery>,
     state: State<MonoApiServiceState>,
+    bot_ctx: Option<Extension<DelegatedBotContext>>,
 ) -> Result<Json<CommonResult<String>>, ApiError> {
+    authorize_bot_code_read(&state, bot_ctx.as_ref().map(|Extension(c)| c), &query.path)?;
     let data = state
         .api_handler(query.path.as_ref())
         .await?
@@ -286,7 +294,9 @@ async fn move_entry(
 async fn get_latest_commit(
     Query(query): Query<CodePreviewQuery>,
     state: State<MonoApiServiceState>,
+    bot_ctx: Option<Extension<DelegatedBotContext>>,
 ) -> Result<Json<LatestCommitInfo>, ApiError> {
+    authorize_bot_code_read(&state, bot_ctx.as_ref().map(|Extension(c)| c), &query.path)?;
     let query_path: std::path::PathBuf = query.path.into();
 
     // Pass refs as None if empty, ensuring consistent behavior for both tag and commit SHA
@@ -326,7 +336,9 @@ async fn get_latest_commit(
 async fn get_tree_info(
     Query(query): Query<CodePreviewQuery>,
     state: State<MonoApiServiceState>,
+    bot_ctx: Option<Extension<DelegatedBotContext>>,
 ) -> Result<Json<CommonResult<TreeResponse>>, ApiError> {
+    authorize_bot_code_read(&state, bot_ctx.as_ref().map(|Extension(c)| c), &query.path)?;
     let mut parts = Vec::new();
 
     let normalized_path = PathBuf::from(query.path.clone());
@@ -387,7 +399,9 @@ async fn get_tree_info(
 async fn get_tree_commit_info(
     Query(query): Query<CodePreviewQuery>,
     state: State<MonoApiServiceState>,
+    bot_ctx: Option<Extension<DelegatedBotContext>>,
 ) -> Result<Json<CommonResult<Vec<TreeCommitItem>>>, ApiError> {
+    authorize_bot_code_read(&state, bot_ctx.as_ref().map(|Extension(c)| c), &query.path)?;
     let data = state
         .api_handler(query.path.as_ref())
         .await?
@@ -411,7 +425,9 @@ async fn get_tree_commit_info(
 async fn get_tree_content_hash(
     Query(query): Query<CodePreviewQuery>,
     state: State<MonoApiServiceState>,
+    bot_ctx: Option<Extension<DelegatedBotContext>>,
 ) -> Result<Json<CommonResult<Vec<TreeHashItem>>>, ApiError> {
+    authorize_bot_code_read(&state, bot_ctx.as_ref().map(|Extension(c)| c), &query.path)?;
     let data = state
         .api_handler(query.path.as_ref())
         .await?
@@ -435,7 +451,9 @@ async fn get_tree_content_hash(
 async fn get_tree_dir_hash(
     Query(query): Query<CodePreviewQuery>,
     state: State<MonoApiServiceState>,
+    bot_ctx: Option<Extension<DelegatedBotContext>>,
 ) -> Result<Json<CommonResult<Vec<TreeHashItem>>>, ApiError> {
+    authorize_bot_code_read(&state, bot_ctx.as_ref().map(|Extension(c)| c), &query.path)?;
     let path = std::path::Path::new(&query.path);
     let parent_path = path
         .parent()
@@ -501,7 +519,9 @@ async fn path_can_be_cloned(
 async fn get_file_blame(
     Query(params): Query<BlameRequest>,
     State(state): State<MonoApiServiceState>,
+    bot_ctx: Option<Extension<DelegatedBotContext>>,
 ) -> Result<Json<CommonResult<BlameResult>>, ApiError> {
+    authorize_bot_code_read(&state, bot_ctx.as_ref().map(|Extension(c)| c), &params.path)?;
     let ref_name = if params.refs.is_empty() {
         None
     } else {
@@ -529,8 +549,14 @@ async fn get_file_blame(
 )]
 async fn preview_diff(
     state: State<MonoApiServiceState>,
+    bot_ctx: Option<Extension<DelegatedBotContext>>,
     Json(payload): Json<DiffPreviewPayload>,
 ) -> Result<Json<CommonResult<DiffItemSchema>>, ApiError> {
+    authorize_bot_code_read(
+        &state,
+        bot_ctx.as_ref().map(|Extension(c)| c),
+        &payload.path,
+    )?;
     let handler = state.api_handler(payload.path.as_ref()).await?;
     let item = handler.preview_file_diff(payload).await?.map(|x| x.into());
     Ok(Json(CommonResult::success(item)))
@@ -738,6 +764,20 @@ fn authorize_review_push_repo(
         &GuardResource::Path(target_path),
         &effective_scope,
     )
+}
+
+/// Shared delegated-bot authorization guard for all 8 `code:read` preview
+/// routes (`SPB-04`). Human requests (`bot_ctx == None`) keep `DEFER-CPS-04`
+/// behavior unchanged.
+fn authorize_bot_code_read(
+    state: &MonoApiServiceState,
+    bot_ctx: Option<&DelegatedBotContext>,
+    target_path: &str,
+) -> Result<(), ApiError> {
+    let Some(ctx) = bot_ctx else {
+        return Ok(());
+    };
+    authorize_delegated_bot_in_state(state, ctx, ActionEnum::ViewRepo, target_path)
 }
 
 #[cfg(test)]
@@ -2223,6 +2263,255 @@ mod tests {
         .await
         .expect_err("anonymous must return 401 before Cedar");
         assert_eq!(err.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    fn spb04_bot_ctx(delegator: &str, prefixes: &[&str]) -> DelegatedBotContext {
+        use std::collections::HashSet;
+
+        use crate::contract::policy::{guard::bot_assertion::BotScope, scope::CanonicalPathPrefix};
+
+        let parsed: Vec<_> = prefixes
+            .iter()
+            .map(|p| CanonicalPathPrefix::new(p).expect("canonical prefix"))
+            .collect();
+        let request_scope =
+            RequestScope::restricted(HashSet::from([ActionEnum::ViewRepo]), parsed.clone());
+        DelegatedBotContext {
+            jti: "jti-spb04".to_string(),
+            bot_id: "bot-spb04".to_string(),
+            bot_slug: "code-reader".to_string(),
+            delegator_username: delegator.to_string(),
+            grant_id: "grant-spb04".to_string(),
+            scopes: HashSet::from([BotScope::CodeRead]),
+            path_prefixes: parsed,
+            request_scope,
+            iat: 1_796_400_000,
+            exp: 1_796_400_060,
+            kid: "k1".to_string(),
+        }
+    }
+
+    async fn call_all_eight_code_read_statuses(
+        state: &MonoApiServiceState,
+        bot_ctx: Option<DelegatedBotContext>,
+        dir_path: &str,
+        file_path: &str,
+    ) -> Vec<(&'static str, StatusCode)> {
+        let ext = || bot_ctx.clone().map(Extension);
+        fn status_of<T>(res: Result<T, ApiError>) -> StatusCode {
+            match res {
+                Ok(_) => StatusCode::OK,
+                Err(err) => err.status(),
+            }
+        }
+
+        let s_blob = status_of(
+            get_blob_string(
+                Query(BlobContentQuery {
+                    refs: String::new(),
+                    path: file_path.to_string(),
+                }),
+                State(state.clone()),
+                ext(),
+            )
+            .await,
+        );
+        let s_latest = status_of(
+            get_latest_commit(
+                Query(CodePreviewQuery {
+                    refs: String::new(),
+                    path: dir_path.to_string(),
+                }),
+                State(state.clone()),
+                ext(),
+            )
+            .await,
+        );
+        let s_tree = status_of(
+            get_tree_info(
+                Query(CodePreviewQuery {
+                    refs: String::new(),
+                    path: dir_path.to_string(),
+                }),
+                State(state.clone()),
+                ext(),
+            )
+            .await,
+        );
+        let s_commit_info = status_of(
+            get_tree_commit_info(
+                Query(CodePreviewQuery {
+                    refs: String::new(),
+                    path: dir_path.to_string(),
+                }),
+                State(state.clone()),
+                ext(),
+            )
+            .await,
+        );
+        let s_content_hash = status_of(
+            get_tree_content_hash(
+                Query(CodePreviewQuery {
+                    refs: String::new(),
+                    path: dir_path.to_string(),
+                }),
+                State(state.clone()),
+                ext(),
+            )
+            .await,
+        );
+        let s_dir_hash = status_of(
+            get_tree_dir_hash(
+                Query(CodePreviewQuery {
+                    refs: String::new(),
+                    path: dir_path.to_string(),
+                }),
+                State(state.clone()),
+                ext(),
+            )
+            .await,
+        );
+        let s_blame = status_of(
+            get_file_blame(
+                Query(BlameRequest {
+                    refs: String::new(),
+                    path: file_path.to_string(),
+                    start_line: None,
+                    end_line: None,
+                    page: None,
+                    page_size: None,
+                }),
+                State(state.clone()),
+                ext(),
+            )
+            .await,
+        );
+        let s_diff = status_of(
+            preview_diff(
+                State(state.clone()),
+                ext(),
+                Json(DiffPreviewPayload {
+                    path: file_path.to_string(),
+                    content: "updated\n".to_string(),
+                    refs: String::new(),
+                }),
+            )
+            .await,
+        );
+
+        vec![
+            ("GET /blob", s_blob),
+            ("GET /latest-commit", s_latest),
+            ("GET /tree", s_tree),
+            ("GET /tree/commit-info", s_commit_info),
+            ("GET /tree/content-hash", s_content_hash),
+            ("GET /tree/dir-hash", s_dir_hash),
+            ("GET /blame", s_blame),
+            ("POST /edit/diff-preview", s_diff),
+        ]
+    }
+
+    #[tokio::test]
+    async fn spb04_all_eight_code_read_routes_enforce_bot_three_way_authz_and_preserve_human_reads()
+    {
+        let temp = tempfile::tempdir().expect("temp dir");
+        let state = review_preview_state(temp.path(), "enforce", true).await;
+
+        // 1. Authorized Bot: proj-a-maint with /project/a prefix passes guard on all 8 routes
+        //    (none return 403 Forbidden; directory routes return 200 OK).
+        let allowed_bot = spb04_bot_ctx("proj-a-maint", &["/project/a"]);
+        let ok_results = call_all_eight_code_read_statuses(
+            &state,
+            Some(allowed_bot.clone()),
+            "/project/a",
+            "/project/a/readme.txt",
+        )
+        .await;
+        for (route, status) in &ok_results {
+            assert_ne!(
+                *status,
+                StatusCode::FORBIDDEN,
+                "authorized Bot must pass SPB-04 guard on {route}, got {status}"
+            );
+        }
+
+        // 2. Out-of-prefix target (/project/b) -> 403 Forbidden on ALL 8 routes.
+        for (route, status) in call_all_eight_code_read_statuses(
+            &state,
+            Some(allowed_bot.clone()),
+            "/project/b",
+            "/project/b/readme.txt",
+        )
+        .await
+        {
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "out-of-prefix Bot request must return 403 on {route}"
+            );
+        }
+
+        // 3. Component-boundary prefix collision (/team/a vs /team/ab/file) -> 403 on ALL 8 routes.
+        let team_a_bot = spb04_bot_ctx("root-maint", &["/team/a"]);
+        for (route, status) in call_all_eight_code_read_statuses(
+            &state,
+            Some(team_a_bot),
+            "/team/ab",
+            "/team/ab/file.rs",
+        )
+        .await
+        {
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "/team/a prefix must NOT match /team/ab on {route}"
+            );
+        }
+
+        // 4. Path traversal (/project/a/../b) -> 403 on ALL 8 routes.
+        for (route, status) in call_all_eight_code_read_statuses(
+            &state,
+            Some(allowed_bot),
+            "/project/a/../b",
+            "/project/a/../b/file.rs",
+        )
+        .await
+        {
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "path traversal with '..' must return 403 on {route}"
+            );
+        }
+
+        // 5. Delegator without viewRepo on /project/a (proj-b-maint) -> 403 on ALL 8 routes.
+        let unauthorized_delegator_bot = spb04_bot_ctx("proj-b-maint", &["/project/a"]);
+        for (route, status) in call_all_eight_code_read_statuses(
+            &state,
+            Some(unauthorized_delegator_bot),
+            "/project/a",
+            "/project/a/readme.txt",
+        )
+        .await
+        {
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "delegator lacking viewRepo must return 403 on {route}"
+            );
+        }
+
+        // 6. Human read (bot_ctx = None) keeps DEFER-CPS-04 behavior unchanged (never 403).
+        for (route, status) in
+            call_all_eight_code_read_statuses(&state, None, "/project/a", "/project/a/readme.txt")
+                .await
+        {
+            assert_ne!(
+                status,
+                StatusCode::FORBIDDEN,
+                "human preview read must stay zero-regression on {route}"
+            );
+        }
     }
 }
 
