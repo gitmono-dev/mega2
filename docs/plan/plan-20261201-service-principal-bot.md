@@ -1037,7 +1037,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 不推送窗口）
 
 **Description:** 在 `src/api/router/cl_router.rs` 将 3 条真实存在的 CL 协作写路由——`save_comment`（`:1113`）、`edit_title`（`:1169`）、`update_cl_status`（`:1198`）——从 `LoginUser` 升级为 `ClCollabActor`（Bot 评论与状态切换会话归因使用 `delegator_username`）。**关键安全与原子性边界：** 现有 `api_common::comment::check_comment_ref`（`comment.rs:22-63`）会对评论内任意 `data-id="<ref_link>"` 不经授权直接向目标 CL 或 `Issue` 写入 `issue_cl_references` 与 `Mention` 会话并触发通知——若对 Bot 放开将使受限路径 Bot 跨路径写入越权 CL 或 `User` 独占的 `Issue`；因此本卡明确约定：**人类 `LoginUser` 保持原样调用 `check_comment_ref` 零回归，而 `DelegatedBotContext` 在 `save_comment` 中显式跳过 `check_comment_ref` 绝不写入跨条目引用或提及会话**（后续带路径鉴权的 Bot 提及支持登记于 `DEFER-SPB-04`）。当委托 Bot 调用 `update_cl_status` 传入非 `"draft"`/`"open"`（如 `"closed"`/`"merged"`）时显式返回 **`403 Forbidden`**（`ApiError::with_status(StatusCode::FORBIDDEN, ...)`，`src/common/errors/api.rs:169`，由外层守卫在 `SPB-06` 统一审计，与 `../megaui` `BOT-22` 一致）；当 Bot 传入合法值 `draft`/`open` 但触发非法状态转移（如 `Draft -> Draft`、`Open -> Open`、`Closed -> Open`、`Merged -> Draft`，避免落入 `cl_router.rs:1265` 的 `500 MegaError::Other`）时显式返回 **`400 Bad Request`**（`ApiError::bad_request`，`src/common/errors/api.rs:178`），人类 `LoginUser` 路径保持 100% 零回归；`merge`/`close_cl`/`reopen_cl`/`update_branch` 维持 Cookie-only `LoginUser`。
 
@@ -1054,19 +1054,19 @@
 
 **Acceptance criteria:**
 
-- [ ] 委托 Bot 在三方交集满足时可调用 `POST /cl/{link}/comment` 完成当前 CL 评论写入
-- [ ] 委托 Bot 发送含 `data-id="<任意 CL 或 Issue link>"` 的评论时，显式跳过 `check_comment_ref`（零 `issue_cl_references` 写入、零跨条目 `Mention` 会话写入、零越权提及通知）
-- [ ] 委托 Bot 在三方交集满足时可调用 `POST /cl/{link}/title` 更新 CL 标题
-- [ ] 委托 Bot 在三方交集满足时可调用 `POST /cl/{link}/status` 执行 `draft` ↔ `open` 切换
-- [ ] 委托 Bot 调用 `POST /cl/{link}/status` 设置非 `draft`/`open` 目标状态（如 `closed`/`merged`）时返回 `403 Forbidden`，对非法状态转移（如 `Draft -> Draft`、`Open -> Open`、`Closed -> Open`）返回 `400 Bad Request`（均不返回 `500` 且不修改 CL 状态）
-- [ ] 委托 Bot 调用 `POST /cl/{link}/{merge,close,reopen,update-branch}` 即使 `delegator` 为根仓 `admin` 也一律返回 `403 Forbidden`
-- [ ] 人类 Cookie 调用 3 条协作写路由（含 `save_comment` 的 `check_comment_ref` 引用写入）与 Mono PAT 被拒（`401`）行为均保持 100% 零回归
+- [x] 委托 Bot 在三方交集满足时可调用 `POST /cl/{link}/comment` 完成当前 CL 评论写入
+- [x] 委托 Bot 发送含 `data-id="<任意 CL 或 Issue link>"` 的评论时，显式跳过 `check_comment_ref`（零 `issue_cl_references` 写入、零跨条目 `Mention` 会话写入、零越权提及通知）
+- [x] 委托 Bot 在三方交集满足时可调用 `POST /cl/{link}/title` 更新 CL 标题
+- [x] 委托 Bot 在三方交集满足时可调用 `POST /cl/{link}/status` 执行 `draft` ↔ `open` 切换
+- [x] 委托 Bot 调用 `POST /cl/{link}/status` 设置非 `draft`/`open` 目标状态（如 `closed`/`merged`）时返回 `403 Forbidden`，对非法状态转移（如 `Draft -> Draft`、`Open -> Open`、`Closed -> Open`）返回 `400 Bad Request`（均不返回 `500` 且不修改 CL 状态）
+- [x] 委托 Bot 调用 `POST /cl/{link}/{merge,close,reopen,update-branch}` 即使 `delegator` 为根仓 `admin` 也一律返回 `403 Forbidden`
+- [x] 人类 Cookie 调用 3 条协作写路由（含 `save_comment` 的 `check_comment_ref` 引用写入）与 Mono PAT 被拒（`401`）行为均保持 100% 零回归
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib api::router::cl_router::`（新增 `(new)` 测试覆盖 3 条 `cl:collab_write` 路由 Bot 允许/越权 `403`、含 `data-id` 评论零跨条目引用/提及写入、`status` 传 `closed`/`merged` 返回 `403` 及非法状态转移返回 `400`、`merge`/`close`/`reopen`/`update-branch` 硬拒 `403`、人类含 `check_comment_ref` 零回归与 PAT `401`）
-- [ ] 执行 A 组 API 回归门（`plan-template.md:253`）：`source .env.test && cargo test -p mega2 --lib 'api::'`（`0 failed` 且 `ignored == 1`）
-- [ ] 执行「全局 `GC-11` 生产区 panic 守卫」：参数 `--diff-base "$CARD_BASE" src/api/router/cl_router.rs`（增量须 `rc=0`）
+- [x] `source .env.test && cargo test -p mega2 --lib api::router::cl_router::`（新增 `(new)` 测试覆盖 3 条 `cl:collab_write` 路由 Bot 允许/越权 `403`、含 `data-id` 评论零跨条目引用/提及写入、`status` 传 `closed`/`merged` 返回 `403` 及非法状态转移返回 `400`、`merge`/`close`/`reopen`/`update-branch` 硬拒 `403`、人类含 `check_comment_ref` 零回归与 PAT `401`）
+- [x] 执行 A 组 API 回归门（`plan-template.md:253`）：`source .env.test && cargo test -p mega2 --lib 'api::'`（`0 failed` 且 `ignored == 1`）
+- [x] 执行「全局 `GC-11` 生产区 panic 守卫」：参数 `--diff-base "$CARD_BASE" src/api/router/cl_router.rs`（增量须 `rc=0`）
 
 **Dependencies:** `SPB-12`
 
@@ -1553,8 +1553,8 @@
 | `SPB-10` | `in-progress` / `locally-accepted` | `928abddfa9f8`（本地签名提交，`CARD_BASE=a8b16b18fddb`） | `bot_assertion::tests` 6/0/0、`server::http_server::tests` 42/0/0、`api::` 616/0/1（基线守恒）；双形态运行时 `/api/openapi.json`（review 92 / storage-only 34 paths）；完整 Git+LFS smoke（`PASS: HTTP LFS push and clone`，`10 passed, 0 failed`）；`GC-11` `bot_assertion.rs`/`http_server.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 02:14:42 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/refactoring/contract.md` | `SPB-07` |
 | `SPB-11` | `in-progress` / `locally-accepted` | `6ae6ec4bbf2f`（本地签名提交，`CARD_BASE=928abddfa9f8`） | `cedar_guard::tests` 35/0/0（三方交集 8 组合、`/app` vs `/app2`、撤权、空快照、`UnknownLink` 403、Bot 零触发 `OptionalSessionUser`、人类三态零回归）；`cargo build -p mega2` 0 警告；`GC-11` `cedar_guard.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 02:25:59 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/manual/authz.{md,en.md}` | `SPB-07` |
 | `SPB-04` | `in-progress` / `locally-accepted` | `6d63d103189e`（本地签名提交，`CARD_BASE=6ae6ec4bbf2f`） | `preview_router::tests` 36/0/0、`api::` 617/0/1（基线守恒）；增量 `GC-11 --diff-base 6ae6ec4bbf2f preview_router.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 02:36:41 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `N/A`（已于 `SPB-10` 同步 `contract.md`） | `SPB-07` |
-| `SPB-12` | `in-progress` / `locally-accepted` | 本卡本地提交（G-12 不推送窗口，`CARD_BASE=6d63d103189e`） | `jupiter::storage::cl_storage::tests` 13/0/0、`api::api_common::bot_actor::tests` 1/0/0、`api::router::cl_router::` 17/0/0、`api::` 620/0/1（基线守恒）；`GC-11` 全文件 `bot_actor.rs`/`mod.rs` + 增量 `--diff-base 6d63d103189e` `cl_storage.rs`/`cl_router.rs` `rc=0`；静态 diff+新文件守卫 0 新增 ignore/soft-skip；`+nightly fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 03:03:23 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `N/A`（已于 `SPB-10` 同步 `contract.md`） | `SPB-07` |
-| `SPB-13` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
+| `SPB-12` | `in-progress` / `locally-accepted` | `960e2617bae7`（本地签名提交，`CARD_BASE=6d63d103189e`） | `jupiter::storage::cl_storage::tests` 13/0/0、`api::api_common::bot_actor::tests` 1/0/0、`api::router::cl_router::` 17/0/0、`api::` 620/0/1（基线守恒）；`GC-11` 全文件 `bot_actor.rs`/`mod.rs` + 增量 `--diff-base 6d63d103189e` `cl_storage.rs`/`cl_router.rs` `rc=0`；静态 diff+新文件守卫 0 新增 ignore/soft-skip；`+nightly fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 03:03:23 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `N/A`（已于 `SPB-10` 同步 `contract.md`） | `SPB-07` |
+| `SPB-13` | `in-progress` / `locally-accepted` | 本卡本地提交（G-12 不推送窗口，`CARD_BASE=960e2617bae7`） | `api::router::cl_router::` 18/0/0、`api::` 621/0/1（基线守恒）；增量 `GC-11 --diff-base 960e2617bae7 cl_router.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`+nightly fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 03:13:21 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `N/A`（已于 `SPB-10` 同步 `contract.md`） | `SPB-07` |
 | `SPB-05` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
 | `SPB-06` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
 | `SPB-14` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |

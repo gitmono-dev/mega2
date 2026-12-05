@@ -13,7 +13,10 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use crate::{
     api::{
         MonoApiServiceState,
-        api_common::{self, bot_actor::ClReadActor},
+        api_common::{
+            self,
+            bot_actor::{ClCollabActor, ClReadActor},
+        },
         api_doc::CL_TAG,
         oauth::model::LoginUser,
     },
@@ -1194,16 +1197,17 @@ async fn merge_box(
     tag = CL_TAG
 )]
 async fn save_comment(
-    user: LoginUser,
+    actor: ClCollabActor,
     Path(link): Path<String>,
     state: State<MonoApiServiceState>,
     Json(payload): Json<ContentPayload>,
 ) -> Result<Json<CommonResult<()>>, ApiError> {
+    let acting_username = actor.acting_username().to_string();
     state
         .conv_stg()
         .add_conversation(
             &link,
-            &user.username,
+            &acting_username,
             Some(payload.content.clone()),
             ConvTypeEnum::Comment,
         )
@@ -1217,7 +1221,7 @@ async fn save_comment(
     if let Err(e) = crate::notification::triggers::on_cl_comment_created(
         &notif_stg,
         &cl_stg,
-        &user.username,
+        &acting_username,
         &link,
         &payload.content,
     )
@@ -1232,7 +1236,15 @@ async fn save_comment(
             .dispatch(WebhookEvent::ClCommentCreated, &cl_model);
     }
 
-    api_common::comment::check_comment_ref(user, state, &payload.content, &link).await
+    match actor {
+        ClCollabActor::Human(user) => {
+            api_common::comment::check_comment_ref(user, state, &payload.content, &link).await
+        }
+        // SPB-13: Delegated bots explicitly skip `check_comment_ref` so untrusted
+        // `data-id="..."` references cannot write cross-path CLs or User-only Issues
+        // into `issue_cl_references` / `Mention` conversations (DEFER-SPB-04).
+        ClCollabActor::Bot(_) => Ok(Json(CommonResult::success(None))),
+    }
 }
 
 /// Edit CL title
@@ -1250,7 +1262,7 @@ async fn save_comment(
     tag = CL_TAG
 )]
 async fn edit_title(
-    _: LoginUser,
+    _: ClCollabActor,
     Path(link): Path<String>,
     state: State<MonoApiServiceState>,
     Json(payload): Json<ContentPayload>,
@@ -1279,18 +1291,27 @@ async fn edit_title(
     tag = CL_TAG
 )]
 async fn update_cl_status(
-    user: LoginUser,
+    actor: ClCollabActor,
     Path(link): Path<String>,
     state: State<MonoApiServiceState>,
     Json(payload): Json<UpdateClStatusPayload>,
 ) -> Result<Json<CommonResult<String>>, ApiError> {
     let res = state.cl_stg().get_cl(&link).await?;
     let model = res.ok_or(MegaError::Other("Not Found".to_string()))?;
+    let acting_username = actor.acting_username().to_string();
 
     let new_status = match payload.status.to_lowercase().as_str() {
         "draft" => MergeStatusEnum::Draft,
         "open" => MergeStatusEnum::Open,
         _ => {
+            if actor.as_bot().is_some() {
+                return Err(ApiError::with_status(
+                    StatusCode::FORBIDDEN,
+                    anyhow::anyhow!(
+                        "Delegated bots may only transition CL status between 'draft' and 'open'"
+                    ),
+                ));
+            }
             return Err(ApiError::from(MegaError::Other(
                 "Invalid status. Only 'draft' and 'open' are supported".to_string(),
             )));
@@ -1308,8 +1329,8 @@ async fn update_cl_status(
                 .conv_stg()
                 .add_conversation(
                     &link,
-                    &user.username,
-                    Some(format!("{} marked this as ready for review", user.username)),
+                    &acting_username,
+                    Some(format!("{acting_username} marked this as ready for review")),
                     ConvTypeEnum::Review,
                 )
                 .await?;
@@ -1331,8 +1352,8 @@ async fn update_cl_status(
                 .conv_stg()
                 .add_conversation(
                     &link,
-                    &user.username,
-                    Some(format!("{} marked this as draft", user.username)),
+                    &acting_username,
+                    Some(format!("{acting_username} marked this as draft")),
                     ConvTypeEnum::Draft,
                 )
                 .await?;
@@ -1346,6 +1367,11 @@ async fn update_cl_status(
                 .dispatch(WebhookEvent::ClUpdated, &updated_model);
         }
         _ => {
+            if actor.as_bot().is_some() {
+                return Err(ApiError::bad_request(anyhow::anyhow!(
+                    "Invalid status transition. Only Draft ↔ Open is allowed"
+                )));
+            }
             return Err(ApiError::from(MegaError::Other(
                 "Invalid status transition. Only Draft ↔ Open is allowed".to_string(),
             )));
@@ -3208,5 +3234,408 @@ mod cl_commits_tests {
             Err(err) => err,
         };
         assert_eq!(err.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn spb13_cl_collab_write_bot_allowed_out_of_scope_403_no_cross_ref_and_status_bounds() {
+        use axum::{http::header::AUTHORIZATION, middleware};
+        use sea_orm::{ColumnTrait, QueryFilter};
+
+        use crate::{
+            api::oauth::{api_store::FixedUserSessionStore, model::LoginUser},
+            callisto::{
+                issue_cl_references, mega_conversation, sea_orm_active_enums::ConvTypeEnum,
+            },
+            contract::policy::guard::cedar_guard::cedar_guard,
+        };
+
+        let temp = TempDir::new().expect("tempdir");
+        let mut state = spb12_enforced_state(temp.path()).await;
+        // Set human cookie user to proj-a-maint so human regression subtest passes cedar_guard.
+        state.session_store = BrowserSessionStore::Fixed(FixedUserSessionStore {
+            user: LoginUser {
+                username: "proj-a-maint".to_string(),
+                ..Default::default()
+            },
+        });
+
+        let cl_a = state
+            .cl_stg()
+            .new_cl_model(
+                "/project/a",
+                "SPB13A01",
+                "Initial title A",
+                "main",
+                &"1".repeat(40),
+                &"2".repeat(40),
+                "proj-a-maint",
+            )
+            .await
+            .expect("seed cl_a");
+        let cl_b = state
+            .cl_stg()
+            .new_cl_model(
+                "/project/b",
+                "SPB13B01",
+                "Out of scope CL B",
+                "main",
+                &"3".repeat(40),
+                &"4".repeat(40),
+                "root-admin",
+            )
+            .await
+            .expect("seed cl_b");
+        let cl_closed = state
+            .cl_stg()
+            .new_cl_model(
+                "/project/a",
+                "SPB13CL1",
+                "Closed CL",
+                "main",
+                &"5".repeat(40),
+                &"6".repeat(40),
+                "proj-a-maint",
+            )
+            .await
+            .expect("seed cl_closed");
+        state
+            .cl_stg()
+            .update_cl_status(cl_closed.clone(), MergeStatusEnum::Closed)
+            .await
+            .expect("mark cl_closed Closed");
+        let cl_merged = state
+            .cl_stg()
+            .new_cl_model(
+                "/project/a",
+                "SPB13MG1",
+                "Merged CL",
+                "main",
+                &"7".repeat(40),
+                &"8".repeat(40),
+                "proj-a-maint",
+            )
+            .await
+            .expect("seed cl_merged");
+        state
+            .cl_stg()
+            .update_cl_status(cl_merged.clone(), MergeStatusEnum::Merged)
+            .await
+            .expect("mark cl_merged Merged");
+
+        let (router, _) = routers().split_for_parts();
+        let app = router
+            .with_state(state.clone())
+            .route_layer(middleware::from_fn_with_state(state.clone(), cedar_guard));
+
+        let bot_a = spb12_bot_ctx("proj-a-maint", &[BotScope::ClCollabWrite], &["/project/a"]);
+        let bot_root = spb12_bot_ctx("root-admin", &[BotScope::ClCollabWrite], &["/"]);
+
+        let send_bot_json =
+            |app: axum::Router, uri: String, body: String, bot: DelegatedBotContext| async move {
+                let mut req = Request::post(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .expect("req");
+                req.extensions_mut().insert(bot);
+                app.oneshot(req).await.expect("resp")
+            };
+
+        // 1. Bot POST /cl/{link}/comment with data-id="SPB13B01" succeeds 200 and SKIPS
+        //    check_comment_ref (zero issue_cl_references, zero Mention conversations on SPB13B01).
+        let comment_body =
+            serde_json::json!({ "content": r#"Bot review referencing <span data-id="SPB13B01">B</span>"# })
+                .to_string();
+        let resp = send_bot_json(
+            app.clone(),
+            format!("/cl/{}/comment", cl_a.link),
+            comment_body,
+            bot_a.clone(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let conv_stg = state.conv_stg();
+        let conn = conv_stg.get_connection();
+        let cl_a_convs = mega_conversation::Entity::find()
+            .filter(mega_conversation::Column::Link.eq(&cl_a.link))
+            .all(conn)
+            .await
+            .expect("query cl_a conversations");
+        assert_eq!(cl_a_convs.len(), 1);
+        assert_eq!(cl_a_convs[0].username, "proj-a-maint");
+        assert_eq!(cl_a_convs[0].conv_type, ConvTypeEnum::Comment);
+
+        let refs_after_bot = issue_cl_references::Entity::find()
+            .all(conn)
+            .await
+            .expect("query references after bot comment");
+        assert!(
+            refs_after_bot.is_empty(),
+            "bot comment with data-id must NOT write issue_cl_references"
+        );
+        let cl_b_convs_after_bot = mega_conversation::Entity::find()
+            .filter(mega_conversation::Column::Link.eq(&cl_b.link))
+            .all(conn)
+            .await
+            .expect("query cl_b conversations after bot comment");
+        assert!(
+            cl_b_convs_after_bot.is_empty(),
+            "bot comment with data-id must NOT create Mention conversation on cross-path CL"
+        );
+
+        // 2. Bot POST /cl/{link}/title succeeds 200 and updates title.
+        let resp = send_bot_json(
+            app.clone(),
+            format!("/cl/{}/title", cl_a.link),
+            serde_json::json!({ "content": "Updated by bot" }).to_string(),
+            bot_a.clone(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let updated_cl_a = state
+            .cl_stg()
+            .get_cl(&cl_a.link)
+            .await
+            .expect("get cl_a")
+            .expect("cl_a exists");
+        assert_eq!(updated_cl_a.title, "Updated by bot");
+
+        // 3. Bot POST /cl/{link}/status: Open -> Draft (200), Draft -> Draft (400),
+        //    Draft -> Open (200), Open -> Open (400), closed/merged -> 403,
+        //    Closed -> Open (400), Merged -> Draft (400).
+        let resp = send_bot_json(
+            app.clone(),
+            format!("/cl/{}/status", cl_a.link),
+            serde_json::json!({ "status": "draft" }).to_string(),
+            bot_a.clone(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            state
+                .cl_stg()
+                .get_cl(&cl_a.link)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            MergeStatusEnum::Draft
+        );
+
+        // Draft -> Draft => 400
+        let resp = send_bot_json(
+            app.clone(),
+            format!("/cl/{}/status", cl_a.link),
+            serde_json::json!({ "status": "draft" }).to_string(),
+            bot_a.clone(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // Draft -> Open => 200
+        let resp = send_bot_json(
+            app.clone(),
+            format!("/cl/{}/status", cl_a.link),
+            serde_json::json!({ "status": "open" }).to_string(),
+            bot_a.clone(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            state
+                .cl_stg()
+                .get_cl(&cl_a.link)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            MergeStatusEnum::Open
+        );
+
+        // Open -> Open => 400
+        let resp = send_bot_json(
+            app.clone(),
+            format!("/cl/{}/status", cl_a.link),
+            serde_json::json!({ "status": "open" }).to_string(),
+            bot_a.clone(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // closed / merged => 403 Forbidden (and status unchanged)
+        for forbidden_status in ["closed", "merged"] {
+            let resp = send_bot_json(
+                app.clone(),
+                format!("/cl/{}/status", cl_a.link),
+                serde_json::json!({ "status": forbidden_status }).to_string(),
+                bot_a.clone(),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "bot setting status={forbidden_status} must return 403"
+            );
+            assert_eq!(
+                state
+                    .cl_stg()
+                    .get_cl(&cl_a.link)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                MergeStatusEnum::Open
+            );
+        }
+
+        // Closed -> Open => 400; Merged -> Draft => 400
+        let resp = send_bot_json(
+            app.clone(),
+            format!("/cl/{}/status", cl_closed.link),
+            serde_json::json!({ "status": "open" }).to_string(),
+            bot_a.clone(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            state
+                .cl_stg()
+                .get_cl(&cl_closed.link)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            MergeStatusEnum::Closed
+        );
+
+        let resp = send_bot_json(
+            app.clone(),
+            format!("/cl/{}/status", cl_merged.link),
+            serde_json::json!({ "status": "draft" }).to_string(),
+            bot_a.clone(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(
+            state
+                .cl_stg()
+                .get_cl(&cl_merged.link)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            MergeStatusEnum::Merged
+        );
+
+        // 4. Out-of-scope Bot on /project/b CL returns 403 on all 3 collab_write routes.
+        for (suffix, body) in [
+            (
+                "comment",
+                serde_json::json!({ "content": "nope" }).to_string(),
+            ),
+            (
+                "title",
+                serde_json::json!({ "content": "nope" }).to_string(),
+            ),
+            (
+                "status",
+                serde_json::json!({ "status": "draft" }).to_string(),
+            ),
+        ] {
+            let resp = send_bot_json(
+                app.clone(),
+                format!("/cl/{}/{suffix}", cl_b.link),
+                body,
+                bot_a.clone(),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "out-of-scope bot must get 403 on /cl/{}/{suffix}",
+                cl_b.link
+            );
+        }
+
+        // 5. Even root-admin delegator Bot is rejected 403 on merge/close/reopen/update-branch.
+        for suffix in ["merge", "close", "reopen", "update-branch"] {
+            let resp = send_bot_json(
+                app.clone(),
+                format!("/cl/{}/{suffix}", cl_a.link),
+                "{}".to_string(),
+                bot_root.clone(),
+            )
+            .await;
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "root-admin bot must be denied 403 on /cl/{}/{suffix}",
+                cl_a.link
+            );
+        }
+
+        // 6. Human Cookie calling save_comment with data-id="SPB13B01" keeps check_comment_ref
+        //    zero-regression behavior (writes issue_cl_references + Mention conversation).
+        let human_resp = app
+            .clone()
+            .oneshot(
+                Request::post(format!("/cl/{}/comment", cl_a.link))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "content": r#"Human ref <span data-id="SPB13B01">B</span>"# })
+                            .to_string(),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(human_resp.status(), StatusCode::OK);
+        let refs_after_human = issue_cl_references::Entity::find()
+            .all(conn)
+            .await
+            .expect("query references after human comment");
+        assert_eq!(refs_after_human.len(), 1);
+        let cl_b_convs_after_human = mega_conversation::Entity::find()
+            .filter(mega_conversation::Column::Link.eq(&cl_b.link))
+            .all(conn)
+            .await
+            .expect("query cl_b conversations after human comment");
+        assert_eq!(cl_b_convs_after_human.len(), 1);
+        assert_eq!(cl_b_convs_after_human[0].conv_type, ConvTypeEnum::Mention);
+
+        // 7. Mono PAT (Authorization: Bearer) rejected 401 on all 3 collab_write routes.
+        let (raw_router, _) = routers().split_for_parts();
+        let mut anon_state = state;
+        anon_state.session_store = BrowserSessionStore::Anonymous;
+        let raw_app = raw_router.with_state(anon_state);
+        for (suffix, body) in [
+            (
+                "comment",
+                serde_json::json!({ "content": "pat" }).to_string(),
+            ),
+            ("title", serde_json::json!({ "content": "pat" }).to_string()),
+            (
+                "status",
+                serde_json::json!({ "status": "draft" }).to_string(),
+            ),
+        ] {
+            let resp = raw_app
+                .clone()
+                .oneshot(
+                    Request::post(format!("/cl/{}/{suffix}", cl_a.link))
+                        .header("content-type", "application/json")
+                        .header(AUTHORIZATION, "Bearer mono_pat_rejected")
+                        .body(Body::from(body))
+                        .expect("req"),
+                )
+                .await
+                .expect("resp");
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "Mono PAT must be rejected 401 on /cl/{}/{suffix}",
+                cl_a.link
+            );
+        }
     }
 }
