@@ -1174,7 +1174,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 不推送窗口）
 
 **Description:** 复用既有 `audit_logs` 表与 `ActorTypeEnum::Bot`（零 DB 迁移）：在 `audit_storage.rs` 落地强类型 `BotAuditEvent` 与 `log_bot_audit` / `log_bot_audit_in_txn`（固定 `actor_id = 0`、`actor_type = ActorTypeEnum::Bot`、`target_type = TargetTypeEnum::Repository`［因 `TargetTypeEnum` 无 `ChangeList` 变体，CL 写操作以 `target_id = cl.id` 并在 `spb.audit.v1` JSON 显式写入 `target_kind = "change_list"` 与 `cl_link`］，构造层阻断 JWT/secret/transcript）；在 `cl_storage.rs` 补齐 `edit_title_in_txn` 与 `update_cl_status_in_txn`（复用既有 `conversation_storage.rs:43` `add_conversation_in_txn`，且 `SPB-13` 已令 Bot `save_comment` 跳过 `check_comment_ref`），使 3 条 `cl:collab_write` Bot 写入（`save_comment` → `AuditActionEnum::Create`、`edit_title`/`update_cl_status` → `AuditActionEnum::Update`，`target_id = cl.id`）的**全部业务写库与 `log_bot_audit_in_txn(&txn, ...)` 绑定于单一 SeaORM 事务**，审计失败则事务整体回滚、业务表零变更（通知与 webhook 副作用严格置于 `txn.commit()` 成功之后）；在**最外层 `bot_assertion_guard`（`bot_assertion.rs`，直接复用 `SPB-10` 挂载时注入的 `storage.audit_storage()`，零需改动 `http_server.rs`）统一拦截并审计全部已验签 `403`**——既涵盖外层路由/scope/`enforce` 拒绝，也通过检查 `next.run(req).await` 返回的 `StatusCode::FORBIDDEN` 自动覆盖全部内层 `403`（`cedar_guard`、全部 8 条 `preview_router` `code:read` 与 `cl_router` `status` `403`，无需改写纯同步的 `evaluate_delegated_bot_action` 或各业务 router！审计写库 `AuditActionEnum::Access`、`outcome = "deny"`、`target_id = 0`，DB 故障仅打 `tracing::error!` 不掩盖 `403`）；明确约定：未验签 `401` 与 Traces 同形 `404` 读拒绝仅打脱敏 `tracing::warn!`、**不写 `audit_logs`**（防伪造写放大且维持 Traces `404` 同形保密）。
 
@@ -1190,23 +1190,23 @@
 
 **Acceptance criteria:**
 
-- [ ] `BotAuditEvent` 序列化输出固定 `spb.audit.v1` JSON schema（含 `bot_id`/`bot_slug`/`delegator_username`/`grant_id`/`jti`/`action`/`method`/`path`/`outcome`/`reason` 及可选 `target_kind`/`cl_link`，CL 写必带 `target_kind = "change_list"` 与 `cl_link`）且构造层阻断 JWT、密钥或 transcript
-- [ ] `AuditStorage::log_bot_audit_in_txn` 以 `actor_id = 0`、`actor_type = ActorTypeEnum::Bot`、`target_type = TargetTypeEnum::Repository` 与精确 `AuditActionEnum::{Create,Update,Access}`/`target_id` 写入现有 `audit_logs`（零 DDL 迁移）
-- [ ] 3 条 `cl:collab_write` Bot 写入（`save_comment`/`edit_title`/`update_cl_status`）的全部业务写库与 `log_bot_audit_in_txn` 在单一 SeaORM 事务内原子提交，通知与 webhook 副作用严格后置于 `txn.commit()` 成功之后
-- [ ] 向 `log_bot_audit_in_txn` 注入失败时，3 条 `cl:collab_write` 业务写入全部回滚、数据库中评论/标题/状态零变更且不触发通知或 webhook
-- [ ] 最外层 `bot_assertion_guard` 在密码学验签成功后对全部外层 `403`（路由/scope/`enforce`）及下游返回的全部内层 `403`（`cedar_guard`、`preview_router` 8 条 `code:read`、`cl_router` `status` `403`）统一写入 `AuditActionEnum::Access`（`outcome = "deny"`），且审计 DB 故障不掩盖 `403`
-- [ ] 未验签 `401` 拒绝与 Traces 同形 `404` 读拒绝仅记录脱敏 `tracing::warn!` 且向 `audit_logs` 写入 0 行
-- [ ] 人类 Cookie 调用 3 条 CL 协作写路由时不触发 Bot 审计且保持 100% 零回归
-- [ ] 按 `plan-template.md:256` 明确断言并记录：本卡不改变既有 Cedar 无 permit-all 与空 `EntityStore` fail-closed 前提
-- [ ] （ER-06 强制门，不计入 AC 上限）同卡更新 `docs/refactoring/integration.md`，登记 `spb.audit.v1` 精确字段（含 `TargetTypeEnum::Repository` + `target_id = cl.id` + `target_kind = "change_list"` + `cl_link` 约定）、`AuditActionEnum` 映射、3 条 CL 写同事务原子回滚、最外层统一捕获内外层 `403` 审计及未验签 `401`/Traces `404` 不写库边界
+- [x] `BotAuditEvent` 序列化输出固定 `spb.audit.v1` JSON schema（含 `bot_id`/`bot_slug`/`delegator_username`/`grant_id`/`jti`/`action`/`method`/`path`/`outcome`/`reason` 及可选 `target_kind`/`cl_link`，CL 写必带 `target_kind = "change_list"` 与 `cl_link`）且构造层阻断 JWT、密钥或 transcript
+- [x] `AuditStorage::log_bot_audit_in_txn` 以 `actor_id = 0`、`actor_type = ActorTypeEnum::Bot`、`target_type = TargetTypeEnum::Repository` 与精确 `AuditActionEnum::{Create,Update,Access}`/`target_id` 写入现有 `audit_logs`（零 DDL 迁移）
+- [x] 3 条 `cl:collab_write` Bot 写入（`save_comment`/`edit_title`/`update_cl_status`）的全部业务写库与 `log_bot_audit_in_txn` 在单一 SeaORM 事务内原子提交，通知与 webhook 副作用严格后置于 `txn.commit()` 成功之后
+- [x] 向 `log_bot_audit_in_txn` 注入失败时，3 条 `cl:collab_write` 业务写入全部回滚、数据库中评论/标题/状态零变更且不触发通知或 webhook
+- [x] 最外层 `bot_assertion_guard` 在密码学验签成功后对全部外层 `403`（路由/scope/`enforce`）及下游返回的全部内层 `403`（`cedar_guard`、`preview_router` 8 条 `code:read`、`cl_router` `status` `403`）统一写入 `AuditActionEnum::Access`（`outcome = "deny"`），且审计 DB 故障不掩盖 `403`
+- [x] 未验签 `401` 拒绝与 Traces 同形 `404` 读拒绝仅记录脱敏 `tracing::warn!` 且向 `audit_logs` 写入 0 行
+- [x] 人类 Cookie 调用 3 条 CL 协作写路由时不触发 Bot 审计且保持 100% 零回归
+- [x] 按 `plan-template.md:256` 明确断言并记录：本卡不改变既有 Cedar 无 permit-all 与空 `EntityStore` fail-closed 前提
+- [x] （ER-06 强制门，不计入 AC 上限）同卡更新 `docs/refactoring/integration.md`，登记 `spb.audit.v1` 精确字段（含 `TargetTypeEnum::Repository` + `target_id = cl.id` + `target_kind = "change_list"` + `cl_link` 约定）、`AuditActionEnum` 映射、3 条 CL 写同事务原子回滚、最外层统一捕获内外层 `403` 审计及未验签 `401`/Traces `404` 不写库边界
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::storage::audit_storage::tests`（新增 `(new)` 测试覆盖 `BotAuditEvent` schema、零敏感字段与 `log_bot_audit_in_txn` 落库回读）
-- [ ] `source .env.test && cargo test -p mega2 --lib api::router::cl_router::`（新增 `(new)` 测试覆盖 3 条 `cl:collab_write` 同事务成功审计、注入审计失败时业务写入完全回滚零变更且无通知/webhook 副作用、及人类零回归）
-- [ ] `source .env.test && cargo test -p mega2 --lib contract::policy::guard::bot_assertion::tests`（新增 `(new)` 端到端中间件测试覆盖外层 `403`、内层 `preview_router`/`cedar_guard`/`update_cl_status` 返回 `403` 均被统一落库审计、审计 DB 故障不掩盖 `403`、以及未验签 `401` 与 Traces `404` 写入 0 行 `audit_logs`）
-- [ ] 执行 A 组 API 回归门（`plan-template.md:253`）：`source .env.test && cargo test -p mega2 --lib 'api::'`（`0 failed` 且 `ignored == 1`）
-- [ ] 执行「全局 `GC-11` 生产区 panic 守卫」：全文件 `src/jupiter/storage/audit_storage.rs src/contract/policy/guard/bot_assertion.rs` 与增量 `--diff-base "$CARD_BASE" src/api/router/cl_router.rs src/jupiter/storage/cl_storage.rs`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::storage::audit_storage::tests`（新增 `(new)` 测试覆盖 `BotAuditEvent` schema、零敏感字段与 `log_bot_audit_in_txn` 落库回读）
+- [x] `source .env.test && cargo test -p mega2 --lib api::router::cl_router::`（新增 `(new)` 测试覆盖 3 条 `cl:collab_write` 同事务成功审计、注入审计失败时业务写入完全回滚零变更且无通知/webhook 副作用、及人类零回归）
+- [x] `source .env.test && cargo test -p mega2 --lib contract::policy::guard::bot_assertion::tests`（新增 `(new)` 端到端中间件测试覆盖外层 `403`、内层 `preview_router`/`cedar_guard`/`update_cl_status` 返回 `403` 均被统一落库审计、审计 DB 故障不掩盖 `403`、以及未验签 `401` 与 Traces `404` 写入 0 行 `audit_logs`）
+- [x] 执行 A 组 API 回归门（`plan-template.md:253`）：`source .env.test && cargo test -p mega2 --lib 'api::'`（`0 failed` 且 `ignored == 1`）
+- [x] 执行「全局 `GC-11` 生产区 panic 守卫」：全文件 `src/jupiter/storage/audit_storage.rs src/contract/policy/guard/bot_assertion.rs` 与增量 `--diff-base "$CARD_BASE" src/api/router/cl_router.rs src/jupiter/storage/cl_storage.rs`
 
 **Dependencies:** `SPB-05`
 
@@ -1535,7 +1535,7 @@
 - [x] `docs/configuration.md` 与 `docs/configuration.zh.md` 已同卡成对同步 `[bot_auth]` 配置项、固定 60s TTL、2 槽轮换及热重载重启字段（`SPB-01`、`SPB-09`）。
 - [x] `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 已同卡成对同步 `ServicePrincipal`、`maintainers` 对称 `collaborateChangeList` 与 `cedar_guard.rs` 三方交集求值模型（`SPB-02`、`SPB-11`）。
 - [x] `docs/errors.md` 与 `docs/errors.en.md` 已同卡成对同步 Bot 断言 `401`/`403` 错误语义与优先级（`SPB-03`）。
-- [ ] `docs/refactoring/{contract,traces,integration}.md` 已分别同步全局最外层 28 路由白名单（含 `/api/v1/lfs/*` 拦截）、Traces 同形 `404` 委托读（撤权 ≤ `60 + 2 * max_skew_secs`）与 `spb.audit.v1` 同事务原子双主体写审计 + 最外层统一 `403` 拒审契约（`SPB-10`、`SPB-05`、`SPB-06`）。
+- [x] `docs/refactoring/{contract,traces,integration}.md` 已分别同步全局最外层 28 路由白名单（含 `/api/v1/lfs/*` 拦截）、Traces 同形 `404` 委托读（撤权 ≤ `60 + 2 * max_skew_secs`）与 `spb.audit.v1` 同事务原子双主体写审计 + 最外层统一 `403` 拒审契约（`SPB-10`、`SPB-05`、`SPB-06`）。
 - [ ] `docs/plan/plan-long.md`（`SB-02`）、`docs/plan/plan-status.md` 与 `docs/plan/README.md` 已同步终态（`SPB-08`）。
 
 ## 实施证据汇总
@@ -1555,8 +1555,8 @@
 | `SPB-04` | `in-progress` / `locally-accepted` | `6d63d103189e`（本地签名提交，`CARD_BASE=6ae6ec4bbf2f`） | `preview_router::tests` 36/0/0、`api::` 617/0/1（基线守恒）；增量 `GC-11 --diff-base 6ae6ec4bbf2f preview_router.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 02:36:41 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `N/A`（已于 `SPB-10` 同步 `contract.md`） | `SPB-07` |
 | `SPB-12` | `in-progress` / `locally-accepted` | `960e2617bae7`（本地签名提交，`CARD_BASE=6d63d103189e`） | `jupiter::storage::cl_storage::tests` 13/0/0、`api::api_common::bot_actor::tests` 1/0/0、`api::router::cl_router::` 17/0/0、`api::` 620/0/1（基线守恒）；`GC-11` 全文件 `bot_actor.rs`/`mod.rs` + 增量 `--diff-base 6d63d103189e` `cl_storage.rs`/`cl_router.rs` `rc=0`；静态 diff+新文件守卫 0 新增 ignore/soft-skip；`+nightly fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 03:03:23 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `N/A`（已于 `SPB-10` 同步 `contract.md`） | `SPB-07` |
 | `SPB-13` | `in-progress` / `locally-accepted` | `9fc6fc8a70df`（本地签名提交，`CARD_BASE=960e2617bae7`） | `api::router::cl_router::` 18/0/0、`api::` 621/0/1（基线守恒）；增量 `GC-11 --diff-base 960e2617bae7 cl_router.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`+nightly fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 03:13:21 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `N/A`（已于 `SPB-10` 同步 `contract.md`） | `SPB-07` |
-| `SPB-05` | `in-progress` / `locally-accepted` | 本卡本地提交（G-12 不推送窗口，`CARD_BASE=9fc6fc8a70df`） | `ceres::traces::auth::tests` 31/0/0、`contract::git_protocol::http::tests` 14/0/0、`api::router::traces_router::tests` 8/0/0、`api::` 622/0/1（基线守恒）；完整 Git+LFS smoke（`PASS: HTTP LFS push and clone`，`10 passed, 0 failed`）；`GC-11` 全文件 `traces/auth.rs`/`git_protocol/http.rs`/`traces_router.rs` + 增量 `traces_repo.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`+nightly fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 03:42:03 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/refactoring/traces.md` | `SPB-07` |
-| `SPB-06` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
+| `SPB-05` | `in-progress` / `locally-accepted` | `ef8702ff64fd`（本地签名提交，`CARD_BASE=9fc6fc8a70df`） | `ceres::traces::auth::tests` 31/0/0、`contract::git_protocol::http::tests` 14/0/0、`api::router::traces_router::tests` 8/0/0、`api::` 622/0/1（基线守恒）；完整 Git+LFS smoke（`PASS: HTTP LFS push and clone`，`10 passed, 0 failed`）；`GC-11` 全文件 `traces/auth.rs`/`git_protocol/http.rs`/`traces_router.rs` + 增量 `traces_repo.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`+nightly fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 03:42:03 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/refactoring/traces.md` | `SPB-07` |
+| `SPB-06` | `in-progress` / `locally-accepted` | 本卡本地提交（G-12 不推送窗口，`CARD_BASE=ef8702ff64fd`） | `jupiter::storage::audit_storage::tests` 3/0/0、`api::router::cl_router::` 19/0/0、`contract::policy::guard::bot_assertion::tests` 7/0/0、`api::` 623/0/1（基线守恒）；`GC-11` 全文件 `audit_storage.rs`/`bot_assertion.rs` + 增量 `--diff-base ef8702ff64fd` `cl_router.rs`/`cl_storage.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`+nightly fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings；断言不改变 Cedar 无 `permit-all` 与空 `EntityStore` fail-closed 前提（`2026-12-05 04:02:17 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/refactoring/integration.md` | `SPB-07` |
 | `SPB-14` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
 | `SPB-07` | `pending` / 空 | — | 待执行 | 待执行 | — | `self` |
 | `SPB-08` | `pending` / 空 | — | 待执行 | 待执行 | — | `self` |

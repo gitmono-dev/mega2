@@ -510,6 +510,27 @@ impl ClStorage {
     }
 
     pub async fn edit_title(&self, link: &str, title: &str) -> Result<(), MegaError> {
+        self.edit_title_on_conn(self.get_connection(), link, title)
+            .await
+    }
+
+    /// Update a CL title inside a caller-supplied transaction (`SPB-06`), so the
+    /// CL mutation and `audit_logs` write commit or roll back atomically.
+    pub async fn edit_title_in_txn(
+        &self,
+        link: &str,
+        title: &str,
+        txn: &DatabaseTransaction,
+    ) -> Result<(), MegaError> {
+        self.edit_title_on_conn(txn, link, title).await
+    }
+
+    async fn edit_title_on_conn<C: ConnectionTrait>(
+        &self,
+        conn: &C,
+        link: &str,
+        title: &str,
+    ) -> Result<(), MegaError> {
         mega_cl::Entity::update_many()
             .col_expr(mega_cl::Column::Title, Expr::value(title))
             .col_expr(
@@ -517,7 +538,7 @@ impl ClStorage {
                 Expr::value(chrono::Utc::now().naive_utc()),
             )
             .filter(mega_cl::Column::Link.eq(link))
-            .exec(self.get_connection())
+            .exec(conn)
             .await?;
         Ok(())
     }
@@ -548,6 +569,21 @@ impl ClStorage {
         a_model.updated_at = Set(chrono::Utc::now().naive_utc());
         a_model.update(self.get_connection()).await?;
         Ok(())
+    }
+
+    /// Update CL status inside a caller-supplied transaction (`SPB-06`) and
+    /// return the updated model so post-commit webhooks reflect the committed row.
+    pub async fn update_cl_status_in_txn(
+        &self,
+        model: mega_cl::Model,
+        status: MergeStatusEnum,
+        txn: &DatabaseTransaction,
+    ) -> Result<mega_cl::Model, MegaError> {
+        let mut a_model = model.into_active_model();
+        a_model.status = Set(status);
+        a_model.updated_at = Set(chrono::Utc::now().naive_utc());
+        let updated = a_model.update(txn).await?;
+        Ok(updated)
     }
 
     pub async fn merge_cl(&self, model: mega_cl::Model) -> Result<(), MegaError> {

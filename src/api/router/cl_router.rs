@@ -20,7 +20,7 @@ use crate::{
         api_doc::CL_TAG,
         oauth::model::LoginUser,
     },
-    callisto::sea_orm_active_enums::{ConvTypeEnum, MergeStatusEnum},
+    callisto::sea_orm_active_enums::{AuditActionEnum, ConvTypeEnum, MergeStatusEnum},
     ceres::model::{
         change_list::{
             CLDetailRes, ClCommitRes, ClFilesRes, Condition, FilesChangedPage, ListPayload,
@@ -44,6 +44,10 @@ use crate::{
     jupiter::{
         model::common::ListParams,
         service::{cl_service::CLService, webhook_service::WebhookEvent},
+        storage::{
+            audit_storage::{AuditStorage, BotAuditEvent},
+            base_storage::StorageConnector,
+        },
     },
 };
 
@@ -1202,48 +1206,112 @@ async fn save_comment(
     state: State<MonoApiServiceState>,
     Json(payload): Json<ContentPayload>,
 ) -> Result<Json<CommonResult<()>>, ApiError> {
-    let acting_username = actor.acting_username().to_string();
-    state
-        .conv_stg()
-        .add_conversation(
-            &link,
-            &acting_username,
-            Some(payload.content.clone()),
-            ConvTypeEnum::Comment,
-        )
-        .await?;
-
-    // Enqueue notification emails for the CL author (outbox; the
-    // background dispatcher delivers them). Best-effort: a notification failure
-    // must not fail the comment request. See docs/notification.md phase 0.
-    let notif_stg = state.storage.notification_storage();
-    let cl_stg = state.cl_stg();
-    if let Err(e) = crate::notification::triggers::on_cl_comment_created(
-        &notif_stg,
-        &cl_stg,
-        &acting_username,
-        &link,
-        &payload.content,
-    )
-    .await
-    {
-        tracing::warn!(cl = %link, error = %e, "failed to enqueue CL comment notifications");
-    }
-
-    if let Ok(Some(cl_model)) = state.cl_stg().get_cl(&link).await {
-        state
-            .webhook_svc()
-            .dispatch(WebhookEvent::ClCommentCreated, &cl_model);
-    }
-
     match actor {
         ClCollabActor::Human(user) => {
+            state
+                .conv_stg()
+                .add_conversation(
+                    &link,
+                    &user.username,
+                    Some(payload.content.clone()),
+                    ConvTypeEnum::Comment,
+                )
+                .await?;
+
+            // Enqueue notification emails for the CL author (outbox; the
+            // background dispatcher delivers them). Best-effort: a notification failure
+            // must not fail the comment request. See docs/notification.md phase 0.
+            let notif_stg = state.storage.notification_storage();
+            let cl_stg = state.cl_stg();
+            if let Err(e) = crate::notification::triggers::on_cl_comment_created(
+                &notif_stg,
+                &cl_stg,
+                &user.username,
+                &link,
+                &payload.content,
+            )
+            .await
+            {
+                tracing::warn!(cl = %link, error = %e, "failed to enqueue CL comment notifications");
+            }
+
+            if let Ok(Some(cl_model)) = state.cl_stg().get_cl(&link).await {
+                state
+                    .webhook_svc()
+                    .dispatch(WebhookEvent::ClCommentCreated, &cl_model);
+            }
+
             api_common::comment::check_comment_ref(user, state, &payload.content, &link).await
         }
-        // SPB-13: Delegated bots explicitly skip `check_comment_ref` so untrusted
-        // `data-id="..."` references cannot write cross-path CLs or User-only Issues
-        // into `issue_cl_references` / `Mention` conversations (DEFER-SPB-04).
-        ClCollabActor::Bot(_) => Ok(Json(CommonResult::success(None))),
+        ClCollabActor::Bot(bot_ctx) => {
+            use sea_orm::TransactionTrait;
+
+            let cl_model = state
+                .cl_stg()
+                .get_cl(&link)
+                .await?
+                .ok_or_else(|| MegaError::Other("Not Found".to_string()))?;
+            let audit_event = BotAuditEvent::new_cl_write(
+                &bot_ctx.bot_id,
+                &bot_ctx.bot_slug,
+                &bot_ctx.delegator_username,
+                &bot_ctx.grant_id,
+                &bot_ctx.jti,
+                "collaborateChangeList",
+                "POST",
+                format!("/api/v1/cl/{link}/comment"),
+                "allow",
+                "cl_comment_created",
+                &link,
+            )?;
+
+            // SPB-06: bind conversation write and dual-principal audit write in
+            // one SeaORM transaction; notifications and webhooks run strictly
+            // after `txn.commit()` succeeds. Bot comments skip `check_comment_ref`
+            // (SPB-13 / DEFER-SPB-04).
+            let cl_stg = state.cl_stg();
+            let txn = cl_stg
+                .get_connection()
+                .begin()
+                .await
+                .map_err(MegaError::from)?;
+            state
+                .conv_stg()
+                .add_conversation_in_txn(
+                    &link,
+                    &bot_ctx.delegator_username,
+                    Some(payload.content.clone()),
+                    ConvTypeEnum::Comment,
+                    &txn,
+                )
+                .await?;
+            AuditStorage::log_bot_audit_in_txn(
+                &txn,
+                AuditActionEnum::Create,
+                cl_model.id,
+                &audit_event,
+            )
+            .await?;
+            txn.commit().await.map_err(MegaError::from)?;
+
+            let notif_stg = state.storage.notification_storage();
+            if let Err(e) = crate::notification::triggers::on_cl_comment_created(
+                &notif_stg,
+                &cl_stg,
+                &bot_ctx.delegator_username,
+                &link,
+                &payload.content,
+            )
+            .await
+            {
+                tracing::warn!(cl = %link, error = %e, "failed to enqueue CL comment notifications");
+            }
+            state
+                .webhook_svc()
+                .dispatch(WebhookEvent::ClCommentCreated, &cl_model);
+
+            Ok(Json(CommonResult::success(None)))
+        }
     }
 }
 
@@ -1262,18 +1330,69 @@ async fn save_comment(
     tag = CL_TAG
 )]
 async fn edit_title(
-    _: ClCollabActor,
+    actor: ClCollabActor,
     Path(link): Path<String>,
     state: State<MonoApiServiceState>,
     Json(payload): Json<ContentPayload>,
 ) -> Result<Json<CommonResult<String>>, ApiError> {
-    state.cl_stg().edit_title(&link, &payload.content).await?;
-    if let Ok(Some(cl_model)) = state.cl_stg().get_cl(&link).await {
-        state
-            .webhook_svc()
-            .dispatch(WebhookEvent::ClUpdated, &cl_model);
+    match actor {
+        ClCollabActor::Human(_) => {
+            state.cl_stg().edit_title(&link, &payload.content).await?;
+            if let Ok(Some(cl_model)) = state.cl_stg().get_cl(&link).await {
+                state
+                    .webhook_svc()
+                    .dispatch(WebhookEvent::ClUpdated, &cl_model);
+            }
+            Ok(Json(CommonResult::success(None)))
+        }
+        ClCollabActor::Bot(bot_ctx) => {
+            use sea_orm::TransactionTrait;
+
+            let cl_model = state
+                .cl_stg()
+                .get_cl(&link)
+                .await?
+                .ok_or_else(|| MegaError::Other("Not Found".to_string()))?;
+            let audit_event = BotAuditEvent::new_cl_write(
+                &bot_ctx.bot_id,
+                &bot_ctx.bot_slug,
+                &bot_ctx.delegator_username,
+                &bot_ctx.grant_id,
+                &bot_ctx.jti,
+                "collaborateChangeList",
+                "POST",
+                format!("/api/v1/cl/{link}/title"),
+                "allow",
+                "cl_title_updated",
+                &link,
+            )?;
+
+            let cl_stg = state.cl_stg();
+            let txn = cl_stg
+                .get_connection()
+                .begin()
+                .await
+                .map_err(MegaError::from)?;
+            cl_stg
+                .edit_title_in_txn(&link, &payload.content, &txn)
+                .await?;
+            AuditStorage::log_bot_audit_in_txn(
+                &txn,
+                AuditActionEnum::Update,
+                cl_model.id,
+                &audit_event,
+            )
+            .await?;
+            txn.commit().await.map_err(MegaError::from)?;
+
+            if let Ok(Some(updated_model)) = cl_stg.get_cl(&link).await {
+                state
+                    .webhook_svc()
+                    .dispatch(WebhookEvent::ClUpdated, &updated_model);
+            }
+            Ok(Json(CommonResult::success(None)))
+        }
     }
-    Ok(Json(CommonResult::success(None)))
 }
 
 /// Update CL status (Draft or Open)
@@ -1298,7 +1417,6 @@ async fn update_cl_status(
 ) -> Result<Json<CommonResult<String>>, ApiError> {
     let res = state.cl_stg().get_cl(&link).await?;
     let model = res.ok_or(MegaError::Other("Not Found".to_string()))?;
-    let acting_username = actor.acting_username().to_string();
 
     let new_status = match payload.status.to_lowercase().as_str() {
         "draft" => MergeStatusEnum::Draft,
@@ -1318,67 +1436,136 @@ async fn update_cl_status(
         }
     };
 
-    // Only allow Draft ↔ Open transitions
-    match (&model.status, &new_status) {
-        (MergeStatusEnum::Draft, MergeStatusEnum::Open) => {
-            state
-                .cl_stg()
-                .update_cl_status(model.clone(), new_status.clone())
-                .await?;
-            state
-                .conv_stg()
-                .add_conversation(
-                    &link,
-                    &acting_username,
-                    Some(format!("{acting_username} marked this as ready for review")),
-                    ConvTypeEnum::Review,
-                )
-                .await?;
-            let updated_model = state
-                .cl_stg()
-                .get_cl(&link)
-                .await?
-                .ok_or(MegaError::Other("Not Found".to_string()))?;
-            state
-                .webhook_svc()
-                .dispatch(WebhookEvent::ClCreated, &updated_model);
-        }
-        (MergeStatusEnum::Open, MergeStatusEnum::Draft) => {
-            state
-                .cl_stg()
-                .update_cl_status(model.clone(), new_status.clone())
-                .await?;
-            state
-                .conv_stg()
-                .add_conversation(
-                    &link,
-                    &acting_username,
-                    Some(format!("{acting_username} marked this as draft")),
-                    ConvTypeEnum::Draft,
-                )
-                .await?;
-            let updated_model = state
-                .cl_stg()
-                .get_cl(&link)
-                .await?
-                .ok_or(MegaError::Other("Not Found".to_string()))?;
-            state
-                .webhook_svc()
-                .dispatch(WebhookEvent::ClUpdated, &updated_model);
-        }
-        _ => {
-            if actor.as_bot().is_some() {
-                return Err(ApiError::bad_request(anyhow::anyhow!(
-                    "Invalid status transition. Only Draft ↔ Open is allowed"
-                )));
+    match actor {
+        ClCollabActor::Human(user) => {
+            // Only allow Draft ↔ Open transitions
+            match (&model.status, &new_status) {
+                (MergeStatusEnum::Draft, MergeStatusEnum::Open) => {
+                    state
+                        .cl_stg()
+                        .update_cl_status(model.clone(), new_status.clone())
+                        .await?;
+                    state
+                        .conv_stg()
+                        .add_conversation(
+                            &link,
+                            &user.username,
+                            Some(format!("{} marked this as ready for review", user.username)),
+                            ConvTypeEnum::Review,
+                        )
+                        .await?;
+                    let updated_model = state
+                        .cl_stg()
+                        .get_cl(&link)
+                        .await?
+                        .ok_or(MegaError::Other("Not Found".to_string()))?;
+                    state
+                        .webhook_svc()
+                        .dispatch(WebhookEvent::ClCreated, &updated_model);
+                }
+                (MergeStatusEnum::Open, MergeStatusEnum::Draft) => {
+                    state
+                        .cl_stg()
+                        .update_cl_status(model.clone(), new_status.clone())
+                        .await?;
+                    state
+                        .conv_stg()
+                        .add_conversation(
+                            &link,
+                            &user.username,
+                            Some(format!("{} marked this as draft", user.username)),
+                            ConvTypeEnum::Draft,
+                        )
+                        .await?;
+                    let updated_model = state
+                        .cl_stg()
+                        .get_cl(&link)
+                        .await?
+                        .ok_or(MegaError::Other("Not Found".to_string()))?;
+                    state
+                        .webhook_svc()
+                        .dispatch(WebhookEvent::ClUpdated, &updated_model);
+                }
+                _ => {
+                    return Err(ApiError::from(MegaError::Other(
+                        "Invalid status transition. Only Draft ↔ Open is allowed".to_string(),
+                    )));
+                }
             }
-            return Err(ApiError::from(MegaError::Other(
-                "Invalid status transition. Only Draft ↔ Open is allowed".to_string(),
-            )));
+            Ok(Json(CommonResult::success(None)))
+        }
+        ClCollabActor::Bot(bot_ctx) => {
+            use sea_orm::TransactionTrait;
+
+            let (conv_type, conv_msg, webhook_event, reason) = match (&model.status, &new_status) {
+                (MergeStatusEnum::Draft, MergeStatusEnum::Open) => (
+                    ConvTypeEnum::Review,
+                    format!(
+                        "{} marked this as ready for review",
+                        bot_ctx.delegator_username
+                    ),
+                    WebhookEvent::ClCreated,
+                    "cl_status_draft_to_open",
+                ),
+                (MergeStatusEnum::Open, MergeStatusEnum::Draft) => (
+                    ConvTypeEnum::Draft,
+                    format!("{} marked this as draft", bot_ctx.delegator_username),
+                    WebhookEvent::ClUpdated,
+                    "cl_status_open_to_draft",
+                ),
+                _ => {
+                    return Err(ApiError::bad_request(anyhow::anyhow!(
+                        "Invalid status transition. Only Draft ↔ Open is allowed"
+                    )));
+                }
+            };
+
+            let audit_event = BotAuditEvent::new_cl_write(
+                &bot_ctx.bot_id,
+                &bot_ctx.bot_slug,
+                &bot_ctx.delegator_username,
+                &bot_ctx.grant_id,
+                &bot_ctx.jti,
+                "collaborateChangeList",
+                "POST",
+                format!("/api/v1/cl/{link}/status"),
+                "allow",
+                reason,
+                &link,
+            )?;
+
+            let cl_stg = state.cl_stg();
+            let txn = cl_stg
+                .get_connection()
+                .begin()
+                .await
+                .map_err(MegaError::from)?;
+            let updated_model = cl_stg
+                .update_cl_status_in_txn(model.clone(), new_status, &txn)
+                .await?;
+            state
+                .conv_stg()
+                .add_conversation_in_txn(
+                    &link,
+                    &bot_ctx.delegator_username,
+                    Some(conv_msg),
+                    conv_type,
+                    &txn,
+                )
+                .await?;
+            AuditStorage::log_bot_audit_in_txn(
+                &txn,
+                AuditActionEnum::Update,
+                model.id,
+                &audit_event,
+            )
+            .await?;
+            txn.commit().await.map_err(MegaError::from)?;
+
+            state.webhook_svc().dispatch(webhook_event, &updated_model);
+            Ok(Json(CommonResult::success(None)))
         }
     }
-
-    Ok(Json(CommonResult::success(None)))
 }
 
 fn build_forest(paths: Vec<String>) -> Vec<MuiTreeNode> {
@@ -3637,5 +3824,253 @@ mod cl_commits_tests {
                 cl_a.link
             );
         }
+    }
+
+    #[tokio::test]
+    async fn spb06_cl_collab_write_atomic_audit_commit_rollback_and_human_zero_regression() {
+        use axum::middleware;
+        use sea_orm::{ColumnTrait, QueryFilter, QueryOrder};
+
+        use crate::{
+            api::oauth::{api_store::FixedUserSessionStore, model::LoginUser},
+            callisto::{
+                audit_logs, mega_conversation,
+                sea_orm_active_enums::{ActorTypeEnum, AuditActionEnum, TargetTypeEnum},
+            },
+            contract::policy::guard::cedar_guard::cedar_guard,
+            jupiter::storage::audit_storage::test_fault_injection,
+        };
+
+        let temp = TempDir::new().expect("tempdir");
+        let mut state = spb12_enforced_state(temp.path()).await;
+        state.session_store = BrowserSessionStore::Fixed(FixedUserSessionStore {
+            user: LoginUser {
+                username: "proj-a-maint".to_string(),
+                ..Default::default()
+            },
+        });
+
+        let cl_ok = state
+            .cl_stg()
+            .new_cl_model(
+                "/project/a",
+                "SPB06OK1",
+                "Initial SPB06 OK",
+                "main",
+                &"1".repeat(40),
+                &"2".repeat(40),
+                "proj-a-maint",
+            )
+            .await
+            .expect("seed cl_ok");
+        let cl_fail = state
+            .cl_stg()
+            .new_cl_model(
+                "/project/a",
+                "SPB06FL1",
+                "Initial SPB06 Fail",
+                "main",
+                &"3".repeat(40),
+                &"4".repeat(40),
+                "proj-a-maint",
+            )
+            .await
+            .expect("seed cl_fail");
+
+        let (router, _) = routers().split_for_parts();
+        let app = router
+            .with_state(state.clone())
+            .route_layer(middleware::from_fn_with_state(state.clone(), cedar_guard));
+
+        let bot_a = spb12_bot_ctx("proj-a-maint", &[BotScope::ClCollabWrite], &["/project/a"]);
+        let send_bot = |uri: String, body: String| {
+            let app = app.clone();
+            let bot = bot_a.clone();
+            async move {
+                let mut req = Request::post(uri)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body))
+                    .expect("req");
+                req.extensions_mut().insert(bot);
+                app.oneshot(req).await.expect("resp")
+            }
+        };
+
+        // 1. All 3 cl:collab_write routes succeed and commit dual-principal Bot audit rows atomically.
+        assert_eq!(
+            send_bot(
+                format!("/cl/{}/comment", cl_ok.link),
+                serde_json::json!({ "content": "Bot comment audited" }).to_string(),
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            send_bot(
+                format!("/cl/{}/title", cl_ok.link),
+                serde_json::json!({ "content": "Audited bot title" }).to_string(),
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            send_bot(
+                format!("/cl/{}/status", cl_ok.link),
+                serde_json::json!({ "status": "draft" }).to_string(),
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+        assert_eq!(
+            send_bot(
+                format!("/cl/{}/status", cl_ok.link),
+                serde_json::json!({ "status": "open" }).to_string(),
+            )
+            .await
+            .status(),
+            StatusCode::OK
+        );
+
+        let audit_stg = state.storage.audit_storage();
+        let conn = audit_stg.get_connection();
+        let ok_audits = audit_logs::Entity::find()
+            .filter(audit_logs::Column::TargetId.eq(cl_ok.id))
+            .order_by_asc(audit_logs::Column::Id)
+            .all(conn)
+            .await
+            .expect("query ok audits");
+        assert_eq!(ok_audits.len(), 4);
+        assert_eq!(ok_audits[0].action, AuditActionEnum::Create);
+        assert_eq!(ok_audits[1].action, AuditActionEnum::Update);
+        assert_eq!(ok_audits[2].action, AuditActionEnum::Update);
+        assert_eq!(ok_audits[3].action, AuditActionEnum::Update);
+        for row in &ok_audits {
+            assert_eq!(row.actor_id, 0);
+            assert_eq!(row.actor_type, ActorTypeEnum::Bot);
+            assert_eq!(row.target_type, TargetTypeEnum::Repository);
+            assert_eq!(row.target_id, cl_ok.id);
+            let meta = row.metadata.as_ref().expect("metadata json");
+            assert_eq!(meta["schema"], "spb.audit.v1");
+            assert_eq!(meta["bot_id"], "bot-spb12");
+            assert_eq!(meta["delegator_username"], "proj-a-maint");
+            assert_eq!(meta["target_kind"], "change_list");
+            assert_eq!(meta["cl_link"], cl_ok.link);
+            assert_eq!(meta["outcome"], "allow");
+        }
+
+        // 2. Injecting audit failure into log_bot_audit_in_txn rolls back ALL 3 writes completely
+        //    with zero business DB mutations and zero audit rows!
+        test_fault_injection::arm_cl_link_failure(&cl_fail.link);
+        let resp = send_bot(
+            format!("/cl/{}/comment", cl_fail.link),
+            serde_json::json!({ "content": "Must roll back" }).to_string(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(
+            mega_conversation::Entity::find()
+                .filter(mega_conversation::Column::Link.eq(&cl_fail.link))
+                .all(conn)
+                .await
+                .expect("query convs")
+                .is_empty(),
+            "failed audit must roll back comment conversation"
+        );
+
+        test_fault_injection::arm_cl_link_failure(&cl_fail.link);
+        let resp = send_bot(
+            format!("/cl/{}/title", cl_fail.link),
+            serde_json::json!({ "content": "Rolled back title" }).to_string(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            state
+                .cl_stg()
+                .get_cl(&cl_fail.link)
+                .await
+                .expect("get cl_fail")
+                .expect("exists")
+                .title,
+            "Initial SPB06 Fail",
+            "failed audit must roll back title update"
+        );
+
+        test_fault_injection::arm_cl_link_failure(&cl_fail.link);
+        let resp = send_bot(
+            format!("/cl/{}/status", cl_fail.link),
+            serde_json::json!({ "status": "draft" }).to_string(),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(
+            state
+                .cl_stg()
+                .get_cl(&cl_fail.link)
+                .await
+                .expect("get cl_fail")
+                .expect("exists")
+                .status,
+            MergeStatusEnum::Open,
+            "failed audit must roll back status update"
+        );
+        assert!(
+            mega_conversation::Entity::find()
+                .filter(mega_conversation::Column::Link.eq(&cl_fail.link))
+                .all(conn)
+                .await
+                .expect("query convs after status rollback")
+                .is_empty(),
+            "failed audit must roll back status conversation"
+        );
+        assert!(
+            audit_logs::Entity::find()
+                .filter(audit_logs::Column::TargetId.eq(cl_fail.id))
+                .all(conn)
+                .await
+                .expect("query fail audits")
+                .is_empty(),
+            "failed audit transactions must leave 0 audit_logs rows"
+        );
+
+        // 3. Human Cookie calls on all 3 routes keep 100% zero regression and write 0 Bot audit rows.
+        for (suffix, body) in [
+            (
+                "comment",
+                serde_json::json!({ "content": "human ok" }).to_string(),
+            ),
+            (
+                "title",
+                serde_json::json!({ "content": "Human title" }).to_string(),
+            ),
+            (
+                "status",
+                serde_json::json!({ "status": "draft" }).to_string(),
+            ),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::post(format!("/cl/{}/{suffix}", cl_fail.link))
+                        .header("content-type", "application/json")
+                        .body(Body::from(body))
+                        .expect("req"),
+                )
+                .await
+                .expect("resp");
+            assert_eq!(resp.status(), StatusCode::OK);
+        }
+        assert!(
+            audit_logs::Entity::find()
+                .filter(audit_logs::Column::TargetId.eq(cl_fail.id))
+                .all(conn)
+                .await
+                .expect("query human audits")
+                .is_empty(),
+            "human cookie writes must NOT emit Bot audit rows"
+        );
     }
 }

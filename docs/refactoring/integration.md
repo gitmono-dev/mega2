@@ -1047,3 +1047,40 @@ PY
 | `OX-217-O2` | GraphQL `node(id:)` 返回 `null`，但凭据 `repo` 或 `delete_repo` 作用域/namespace 权限已丢失 | **`FAIL / blocked`（权限不明时 `null` 不可放行）** |
 | `OX-217-O3` | 原路径观察到 `404`，但 `GET /user` 账号已变更为另一非 `OX-203` 操作员 | **`FAIL / blocked`（账号漂移，裸 404 不可判成功）** |
 | `OX-217-O4` | 有效 `OX-211` 窗口 + `OX-216` 204 回执 + 同一 `OX-203` 账号且 `repo`/`delete_repo` 与 owner/admin 权限连续 + 路径 `404` + GraphQL `node(id:)` 返回 `null` | **产出受限人工观察记录（供 `OX-41` / `OX-210` 独立复核）** |
+
+---
+
+## 委托 Bot 双主体原子写审计与统一 `403` 拒绝审计（`SPB-06`）
+
+`mega2` 复用既有 `audit_logs` 表与 `ActorTypeEnum::Bot`（零 DB 迁移），以固定 `actor_id = 0`、`actor_type = ActorTypeEnum::Bot`、`target_type = TargetTypeEnum::Repository` 落库强类型 `spb.audit.v1` JSON 元数据（`src/jupiter/storage/audit_storage.rs`）：
+
+### 1. `spb.audit.v1` JSON 字段契约与敏感信息阻断
+| 字段 | 类型 | 必填 | 说明 |
+| --- | --- | --- | --- |
+| `schema` | string | 是 | 固定为 `"spb.audit.v1"` |
+| `bot_id` | string | 是 | 委托 Bot 唯一 ID |
+| `bot_slug` | string | 是 | 委托 Bot Cedar `ServicePrincipal` slug |
+| `delegator_username` | string | 是 | 委托人类用户名（双主体归因） |
+| `grant_id` | string | 是 | 授权 Grant ID |
+| `jti` | string | 是 | 断言唯一 ID（供事后追踪与关联） |
+| `action` | string | 是 | Cedar 动作或所需 `BotScope` / `bot_assertion` |
+| `method` | string | 是 | HTTP 方法（如 `POST` / `GET`） |
+| `path` | string | 是 | 规范请求路径 |
+| `outcome` | string | 是 | `"allow"`（写提交）或 `"deny"`（`403` 拒绝） |
+| `reason` | string | 是 | 稳定原因标识（如 `cl_comment_created`、`cl_title_updated`、`cl_status_draft_to_open`、`cl_status_open_to_draft`、`route_not_allowlisted`、`missing_required_scope`、`downstream_forbidden`） |
+| `target_kind` | string | CL 写必填 | 因 `TargetTypeEnum` 无 `ChangeList` 变体，CL 写固定写 `target_type = Repository`、`target_id = cl.id`、`target_kind = "change_list"` |
+| `cl_link` | string | CL 写必填 | 目标 Change List `link` 标识 |
+
+`BotAuditEvent` 在构造层与落库层双向校验并阻断任何 JWT（`eyJ*.*.*`）、`Bearer `、`hmac_secret`、`previous_hmac_secret`、`X-Mega-Service-Assertion`、PEM 私钥头、transcript 标记及超长字段（> 512 字节）。
+
+### 2. `AuditActionEnum` 映射与单事务原子回滚
+- **3 条 `cl:collab_write` 写入**（`src/api/router/cl_router.rs`）：
+  - `POST /api/v1/cl/{link}/comment` → `AuditActionEnum::Create`，`target_id = cl.id`，`target_kind = "change_list"`，`cl_link = link`。Bot 评论显式跳过 `check_comment_ref`，会话写入与 `AuditStorage::log_bot_audit_in_txn(&txn, ...)` 绑定于同一 SeaORM 事务。
+  - `POST /api/v1/cl/{link}/title` → `AuditActionEnum::Update`，`target_id = cl.id`，`edit_title_in_txn` 与 `log_bot_audit_in_txn` 绑定于同一 SeaORM 事务。
+  - `POST /api/v1/cl/{link}/status`（仅 `draft ↔ open`）→ `AuditActionEnum::Update`，`target_id = cl.id`，`update_cl_status_in_txn`、`add_conversation_in_txn` 与 `log_bot_audit_in_txn` 绑定于同一 SeaORM 事务。
+  - **原子回滚与后置副作用：** 任一步骤或审计写库失败时整个 SeaORM 事务回滚，业务表零变更；通知入队与 webhook 派发严格置于 `txn.commit()` 成功之后。人类 Cookie 路径保持 100% 原行为且不触发 Bot 审计。
+- **最外层单点统一 `403` 拒绝审计**（`src/contract/policy/guard/bot_assertion.rs`）：
+  - 密码学验签成功后，外层 `403`（未知 scope、`cedar.enforcement != enforce`、非 28 白名单路由、缺必需 scope）以及下游返回的全部内层 `403`（`cedar_guard`、全部 8 条 `preview_router` `code:read` 路由、`cl_router` `update_cl_status` 非 `draft|open` `403`）均在最外层单点写入 `AuditActionEnum::Access`、`target_id = 0`、`outcome = "deny"`。审计写库故障仅记录 `tracing::error!`，绝不掩盖 `403` 响应。
+- **明确不写 `audit_logs` 的边界：**
+  - 未验签 `401` 拒绝与 Traces 同形 `404` 读拒绝仅记录脱敏 `tracing::warn!`，向 `audit_logs` 写入 **0 行**（防止未验签写放大并维持 Traces `404` 存在性同形保密）。
+  - 本卡不改变既有 Cedar 无 `permit-all` 与空 `EntityStore` fail-closed 安全前提。

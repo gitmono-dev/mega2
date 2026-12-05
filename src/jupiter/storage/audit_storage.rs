@@ -85,6 +85,51 @@ impl AuditStorage {
         Ok(inserted)
     }
 
+    /// Persist a strongly-typed `spb.audit.v1` dual-principal delegated-bot audit
+    /// entry outside a caller transaction (`SPB-06`, e.g., outermost `403` deny).
+    /// Fails with `Err` (never panics) if the underlying connection is disconnected.
+    pub async fn log_bot_audit(
+        &self,
+        action: AuditActionEnum,
+        target_id: i64,
+        event: &BotAuditEvent,
+    ) -> Result<audit_logs::Model, MegaError> {
+        let conn = self.get_connection();
+        conn.ping().await?;
+        Self::log_bot_audit_in_txn(conn, action, target_id, event).await
+    }
+
+    /// Persist a strongly-typed `spb.audit.v1` dual-principal delegated-bot audit
+    /// entry inside a caller-supplied SeaORM transaction (`SPB-06`), guaranteeing
+    /// atomic commit/rollback with the accompanying CL collaboration write.
+    pub async fn log_bot_audit_in_txn<C: ConnectionTrait>(
+        conn: &C,
+        action: AuditActionEnum,
+        target_id: i64,
+        event: &BotAuditEvent,
+    ) -> Result<audit_logs::Model, MegaError> {
+        event.validate_safe()?;
+        #[cfg(test)]
+        if let Some(cl_link) = event.cl_link.as_deref()
+            && test_fault_injection::take_cl_link_failure(cl_link)
+        {
+            return Err(MegaError::Other(format!(
+                "injected bot audit failure for cl_link={cl_link}"
+            )));
+        }
+        let metadata = event.to_metadata_json()?;
+        Self::log_audit_in_txn(
+            conn,
+            0,
+            ActorTypeEnum::Bot,
+            action,
+            TargetTypeEnum::Repository,
+            target_id,
+            Some(metadata),
+        )
+        .await
+    }
+
     /// Record that ImportRepo `repo_id` is mounted at `path` (its first
     /// successful attach), in the attach transaction (ADR-FU-08 item 1).
     pub async fn log_import_repo_attach_in_txn<C: ConnectionTrait>(
@@ -148,6 +193,229 @@ pub const IMPORT_REPO_ATTACH_KIND: &str = "import_repo.attach";
 /// `audit_logs.metadata.kind` of an ImportRepo cleanup (plan-20260923
 /// ADR-FU-09 item 3); `phase` tells `detached` from `swept`.
 pub const IMPORT_REPO_REMOVE_KIND: &str = "import_repo.remove";
+/// Fixed schema identifier for delegated-bot dual-principal audit events (`SPB-06`).
+pub const BOT_AUDIT_SCHEMA_KIND: &str = "spb.audit.v1";
+/// `target_kind` discriminator for CL write audit rows stored with `TargetTypeEnum::Repository`.
+pub const BOT_AUDIT_TARGET_KIND_CL: &str = "change_list";
+/// Maximum per-field byte length permitted inside `BotAuditEvent` (prevents transcript payloads).
+const BOT_AUDIT_MAX_FIELD_BYTES: usize = 512;
+
+/// Strongly-typed `spb.audit.v1` JSON payload persisted in `audit_logs.metadata`
+/// for delegated-bot CL collaboration writes and verified `403` denials (`SPB-06`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BotAuditEvent {
+    pub schema: String,
+    pub bot_id: String,
+    pub bot_slug: String,
+    pub delegator_username: String,
+    pub grant_id: String,
+    pub jti: String,
+    pub action: String,
+    pub method: String,
+    pub path: String,
+    pub outcome: String,
+    pub reason: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub target_kind: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cl_link: Option<String>,
+}
+
+impl BotAuditEvent {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        bot_id: impl Into<String>,
+        bot_slug: impl Into<String>,
+        delegator_username: impl Into<String>,
+        grant_id: impl Into<String>,
+        jti: impl Into<String>,
+        action: impl Into<String>,
+        method: impl Into<String>,
+        path: impl Into<String>,
+        outcome: impl Into<String>,
+        reason: impl Into<String>,
+    ) -> Result<Self, MegaError> {
+        let event = Self {
+            schema: BOT_AUDIT_SCHEMA_KIND.to_string(),
+            bot_id: bot_id.into(),
+            bot_slug: bot_slug.into(),
+            delegator_username: delegator_username.into(),
+            grant_id: grant_id.into(),
+            jti: jti.into(),
+            action: action.into(),
+            method: method.into(),
+            path: path.into(),
+            outcome: outcome.into(),
+            reason: reason.into(),
+            target_kind: None,
+            cl_link: None,
+        };
+        event.validate_safe()?;
+        Ok(event)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_cl_write(
+        bot_id: impl Into<String>,
+        bot_slug: impl Into<String>,
+        delegator_username: impl Into<String>,
+        grant_id: impl Into<String>,
+        jti: impl Into<String>,
+        action: impl Into<String>,
+        method: impl Into<String>,
+        path: impl Into<String>,
+        outcome: impl Into<String>,
+        reason: impl Into<String>,
+        cl_link: impl Into<String>,
+    ) -> Result<Self, MegaError> {
+        let link = cl_link.into();
+        if link.trim().is_empty() {
+            return Err(MegaError::Other(
+                "BotAuditEvent cl_link must be non-empty for CL writes".to_string(),
+            ));
+        }
+        let event = Self {
+            schema: BOT_AUDIT_SCHEMA_KIND.to_string(),
+            bot_id: bot_id.into(),
+            bot_slug: bot_slug.into(),
+            delegator_username: delegator_username.into(),
+            grant_id: grant_id.into(),
+            jti: jti.into(),
+            action: action.into(),
+            method: method.into(),
+            path: path.into(),
+            outcome: outcome.into(),
+            reason: reason.into(),
+            target_kind: Some(BOT_AUDIT_TARGET_KIND_CL.to_string()),
+            cl_link: Some(link),
+        };
+        event.validate_safe()?;
+        Ok(event)
+    }
+
+    /// Enforce `spb.audit.v1` schema invariants and reject JWT, secret, or
+    /// transcript payloads at the construction and persistence boundary.
+    pub fn validate_safe(&self) -> Result<(), MegaError> {
+        if self.schema != BOT_AUDIT_SCHEMA_KIND {
+            return Err(MegaError::Other(format!(
+                "BotAuditEvent schema must be {BOT_AUDIT_SCHEMA_KIND}"
+            )));
+        }
+        let required = [
+            ("bot_id", self.bot_id.as_str()),
+            ("bot_slug", self.bot_slug.as_str()),
+            ("delegator_username", self.delegator_username.as_str()),
+            ("grant_id", self.grant_id.as_str()),
+            ("jti", self.jti.as_str()),
+            ("action", self.action.as_str()),
+            ("method", self.method.as_str()),
+            ("path", self.path.as_str()),
+            ("outcome", self.outcome.as_str()),
+            ("reason", self.reason.as_str()),
+        ];
+        for (name, value) in required {
+            if value.trim().is_empty() {
+                return Err(MegaError::Other(format!(
+                    "BotAuditEvent field '{name}' must be non-empty"
+                )));
+            }
+            check_no_sensitive_material(name, value)?;
+        }
+        if let Some(target_kind) = self.target_kind.as_deref() {
+            if target_kind.trim().is_empty() {
+                return Err(MegaError::Other(
+                    "BotAuditEvent target_kind must be non-empty when present".to_string(),
+                ));
+            }
+            check_no_sensitive_material("target_kind", target_kind)?;
+        }
+        if let Some(cl_link) = self.cl_link.as_deref() {
+            if cl_link.trim().is_empty() {
+                return Err(MegaError::Other(
+                    "BotAuditEvent cl_link must be non-empty when present".to_string(),
+                ));
+            }
+            check_no_sensitive_material("cl_link", cl_link)?;
+        }
+        Ok(())
+    }
+
+    pub fn to_metadata_json(&self) -> Result<serde_json::Value, MegaError> {
+        self.validate_safe()?;
+        serde_json::to_value(self)
+            .map_err(|err| MegaError::Other(format!("failed to serialize BotAuditEvent: {err}")))
+    }
+}
+
+fn check_no_sensitive_material(field: &str, value: &str) -> Result<(), MegaError> {
+    if value.len() > BOT_AUDIT_MAX_FIELD_BYTES {
+        return Err(MegaError::Other(format!(
+            "BotAuditEvent field '{field}' exceeds {BOT_AUDIT_MAX_FIELD_BYTES} bytes"
+        )));
+    }
+    if value.contains('\0') {
+        return Err(MegaError::Other(format!(
+            "BotAuditEvent field '{field}' contains NUL byte"
+        )));
+    }
+    let lower = value.to_ascii_lowercase();
+    let blocked_markers = [
+        "bearer ",
+        "hmac_secret",
+        "previous_hmac_secret",
+        "x-mega-service-assertion",
+        "-----begin ",
+        "transcript_text",
+        "raw_transcript",
+    ];
+    for marker in blocked_markers {
+        if lower.contains(marker) {
+            return Err(MegaError::Other(format!(
+                "BotAuditEvent field '{field}' contains prohibited sensitive material"
+            )));
+        }
+    }
+    // Block JWT-shaped tokens (`eyJ<header>.<payload>.<signature>`).
+    for token in value.split_whitespace() {
+        let parts: Vec<&str> = token.split('.').collect();
+        if parts.len() == 3
+            && parts[0].starts_with("eyJ")
+            && parts.iter().all(|seg| !seg.is_empty())
+        {
+            return Err(MegaError::Other(format!(
+                "BotAuditEvent field '{field}' contains prohibited JWT token"
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod test_fault_injection {
+    use std::{
+        collections::HashSet,
+        sync::{Mutex, OnceLock},
+    };
+
+    fn armed_links() -> &'static Mutex<HashSet<String>> {
+        static LINKS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+        LINKS.get_or_init(|| Mutex::new(HashSet::new()))
+    }
+
+    pub(crate) fn arm_cl_link_failure(cl_link: &str) {
+        if let Ok(mut guard) = armed_links().lock() {
+            guard.insert(cl_link.to_string());
+        }
+    }
+
+    pub(crate) fn take_cl_link_failure(cl_link: &str) -> bool {
+        if let Ok(mut guard) = armed_links().lock() {
+            guard.remove(cl_link)
+        } else {
+            false
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {
@@ -304,5 +572,103 @@ mod tests {
                 .any(|line| line.contains("idx_audit_logs_target")),
             "the lookup is driven by the target index: {plan:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn spb06_bot_audit_event_schema_blocks_secrets_and_persists_in_txn() {
+        let temp = tempfile::TempDir::new().expect("tempdir");
+        let storage = crate::jupiter::tests::test_storage(temp.path()).await;
+        let audit = storage.audit_storage();
+        let conn = audit.get_connection();
+
+        // 1. Valid CL write event produces exact spb.audit.v1 schema with target_kind + cl_link.
+        let cl_event = BotAuditEvent::new_cl_write(
+            "bot-1",
+            "bot-slug-1",
+            "alice",
+            "grant-1",
+            "jti-1",
+            "collaborateChangeList",
+            "POST",
+            "/api/v1/cl/CL001/comment",
+            "allow",
+            "cl_comment_created",
+            "CL001",
+        )
+        .expect("valid cl write event");
+        let json = cl_event.to_metadata_json().expect("serialize");
+        assert_eq!(json["schema"], "spb.audit.v1");
+        assert_eq!(json["bot_id"], "bot-1");
+        assert_eq!(json["bot_slug"], "bot-slug-1");
+        assert_eq!(json["delegator_username"], "alice");
+        assert_eq!(json["grant_id"], "grant-1");
+        assert_eq!(json["jti"], "jti-1");
+        assert_eq!(json["action"], "collaborateChangeList");
+        assert_eq!(json["method"], "POST");
+        assert_eq!(json["path"], "/api/v1/cl/CL001/comment");
+        assert_eq!(json["outcome"], "allow");
+        assert_eq!(json["reason"], "cl_comment_created");
+        assert_eq!(json["target_kind"], "change_list");
+        assert_eq!(json["cl_link"], "CL001");
+
+        // 2. Construction layer blocks JWTs, Bearer secrets, HMAC secret markers, PEM keys,
+        //    transcript markers, and oversized payloads.
+        let long_payload = "x".repeat(BOT_AUDIT_MAX_FIELD_BYTES + 1);
+        for bad_reason in [
+            "eyJhbGciOiJIUzI1NiJ9.eyJib3RfaWQiOiIxIn0.c2lnbmF0dXJl",
+            "Bearer top_secret_pat",
+            "leaked hmac_secret value",
+            "-----BEGIN PRIVATE KEY-----",
+            "raw_transcript leak",
+            long_payload.as_str(),
+        ] {
+            let err = BotAuditEvent::new(
+                "bot-1",
+                "bot-slug-1",
+                "alice",
+                "grant-1",
+                "jti-1",
+                "viewRepo",
+                "GET",
+                "/api/v1/blob",
+                "deny",
+                bad_reason,
+            )
+            .expect_err("sensitive material must be rejected at construction");
+            assert!(!err.to_string().is_empty());
+        }
+
+        // 3. Transaction rollback drops the audit row; commit persists exact actor/target/action.
+        let txn = conn.begin().await.expect("begin rollback txn");
+        let rolled_back =
+            AuditStorage::log_bot_audit_in_txn(&txn, AuditActionEnum::Create, 42, &cl_event)
+                .await
+                .expect("insert in rollback txn");
+        txn.rollback().await.expect("rollback");
+        assert!(
+            audit_logs::Entity::find_by_id(rolled_back.id)
+                .one(conn)
+                .await
+                .expect("query rolled back")
+                .is_none()
+        );
+
+        let txn = conn.begin().await.expect("begin commit txn");
+        let committed =
+            AuditStorage::log_bot_audit_in_txn(&txn, AuditActionEnum::Create, 42, &cl_event)
+                .await
+                .expect("insert in commit txn");
+        txn.commit().await.expect("commit");
+        let row = audit_logs::Entity::find_by_id(committed.id)
+            .one(conn)
+            .await
+            .expect("query committed")
+            .expect("row persisted");
+        assert_eq!(row.actor_id, 0);
+        assert_eq!(row.actor_type, ActorTypeEnum::Bot);
+        assert_eq!(row.action, AuditActionEnum::Create);
+        assert_eq!(row.target_type, TargetTypeEnum::Repository);
+        assert_eq!(row.target_id, 42);
+        assert_eq!(row.metadata, Some(json));
     }
 }

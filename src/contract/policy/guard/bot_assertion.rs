@@ -660,6 +660,68 @@ pub fn classify_bot_route(method: &Method, path: &str) -> Option<BotScope> {
 /// 3. Cryptographically verified assertions fail closed with `403` on unknown scopes, non-`enforce`
 ///    Cedar mode, non-allowlisted routes, or missing required `BotScope`.
 /// 4. Passing requests receive `DelegatedBotContext` in Axum request extensions.
+#[allow(clippy::too_many_arguments)]
+async fn audit_bot_deny(
+    storage: &Storage,
+    bot_id: &str,
+    bot_slug: &str,
+    delegator_username: &str,
+    grant_id: &str,
+    jti: &str,
+    action: &str,
+    method: &Method,
+    path: &str,
+    reason: &str,
+) {
+    use crate::{
+        callisto::sea_orm_active_enums::AuditActionEnum,
+        jupiter::storage::audit_storage::BotAuditEvent,
+    };
+
+    let event = match BotAuditEvent::new(
+        bot_id,
+        bot_slug,
+        delegator_username,
+        grant_id,
+        jti,
+        action,
+        method.as_str(),
+        path,
+        "deny",
+        reason,
+    ) {
+        Ok(event) => event,
+        Err(err) => {
+            tracing::error!(
+                event = "bot_deny_audit_event_invalid",
+                bot_id,
+                bot_slug,
+                jti,
+                reason,
+                error = %err,
+                "failed to construct bot 403 deny audit event; preserving 403 response"
+            );
+            return;
+        }
+    };
+
+    if let Err(err) = storage
+        .audit_storage()
+        .log_bot_audit(AuditActionEnum::Access, 0, &event)
+        .await
+    {
+        tracing::error!(
+            event = "bot_deny_audit_persist_failed",
+            bot_id,
+            bot_slug,
+            jti,
+            reason,
+            error = %err,
+            "failed to persist bot 403 deny audit row; preserving 403 response"
+        );
+    }
+}
+
 pub async fn bot_assertion_guard(
     State(storage): State<Storage>,
     mut req: Request<Body>,
@@ -680,6 +742,8 @@ pub async fn bot_assertion_guard(
     ) {
         Ok(ctx) => ctx,
         Err(BotAssertionError::Unauthorized { reason }) => {
+            // SPB-06: unverified 401 rejections log a sanitized warning ONLY
+            // and write 0 rows to `audit_logs` to prevent forged write amplification.
             tracing::warn!(
                 event = "bot_assertion_unauthorized",
                 reason,
@@ -701,6 +765,19 @@ pub async fn bot_assertion_guard(
                 path = %path,
                 "delegated bot assertion rejected with 403"
             );
+            audit_bot_deny(
+                &storage,
+                &identity.bot_id,
+                &identity.bot_slug,
+                &identity.delegator_username,
+                &identity.grant_id,
+                &identity.jti,
+                "bot_assertion",
+                &method,
+                &path,
+                reason,
+            )
+            .await;
             return StatusCode::FORBIDDEN.into_response();
         }
     };
@@ -717,6 +794,19 @@ pub async fn bot_assertion_guard(
             path = %path,
             "delegated bot request rejected because cedar.enforcement != enforce"
         );
+        audit_bot_deny(
+            &storage,
+            &ctx.bot_id,
+            &ctx.bot_slug,
+            &ctx.delegator_username,
+            &ctx.grant_id,
+            &ctx.jti,
+            "bot_assertion",
+            &method,
+            &path,
+            "cedar_not_enforced",
+        )
+        .await;
         return StatusCode::FORBIDDEN.into_response();
     }
 
@@ -732,6 +822,19 @@ pub async fn bot_assertion_guard(
             path = %path,
             "delegated bot request rejected on non-allowlisted route"
         );
+        audit_bot_deny(
+            &storage,
+            &ctx.bot_id,
+            &ctx.bot_slug,
+            &ctx.delegator_username,
+            &ctx.grant_id,
+            &ctx.jti,
+            "bot_assertion",
+            &method,
+            &path,
+            "route_not_allowlisted",
+        )
+        .await;
         return StatusCode::FORBIDDEN.into_response();
     };
 
@@ -748,11 +851,49 @@ pub async fn bot_assertion_guard(
             path = %path,
             "delegated bot request rejected for missing required scope"
         );
+        audit_bot_deny(
+            &storage,
+            &ctx.bot_id,
+            &ctx.bot_slug,
+            &ctx.delegator_username,
+            &ctx.grant_id,
+            &ctx.jti,
+            required_scope.as_str(),
+            &method,
+            &path,
+            "missing_required_scope",
+        )
+        .await;
         return StatusCode::FORBIDDEN.into_response();
     }
 
+    let audit_bot_id = ctx.bot_id.clone();
+    let audit_bot_slug = ctx.bot_slug.clone();
+    let audit_delegator = ctx.delegator_username.clone();
+    let audit_grant_id = ctx.grant_id.clone();
+    let audit_jti = ctx.jti.clone();
     req.extensions_mut().insert(ctx);
-    next.run(req).await
+
+    let response = next.run(req).await;
+    // SPB-06: Single-point capture of ALL downstream verified 403 denials
+    // (`cedar_guard`, all 8 `preview_router` `code:read` routes, and `cl_router`
+    // `update_cl_status` 403). Traces uniform 404 responses write 0 rows.
+    if response.status() == StatusCode::FORBIDDEN {
+        audit_bot_deny(
+            &storage,
+            &audit_bot_id,
+            &audit_bot_slug,
+            &audit_delegator,
+            &audit_grant_id,
+            &audit_jti,
+            required_scope.as_str(),
+            &method,
+            &path,
+            "downstream_forbidden",
+        )
+        .await;
+    }
+    response
 }
 
 #[cfg(test)]
@@ -1529,5 +1670,252 @@ pub(crate) mod tests {
                 "{method} {path} must NOT be allowlisted for delegated bots"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn spb06_outermost_guard_audits_outer_and_downstream_403_handles_db_fault_and_skips_401_and_traces_404()
+     {
+        use axum::{
+            Router, middleware,
+            routing::{get, post},
+        };
+        use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
+        use tower::ServiceExt;
+
+        use crate::{
+            callisto::{
+                audit_logs,
+                sea_orm_active_enums::{ActorTypeEnum, AuditActionEnum, TargetTypeEnum},
+            },
+            config::testing::isolated_config,
+            jupiter::{storage::base_storage::StorageConnector, tests::test_storage_with_config},
+        };
+
+        let secret = "spb06-outermost-audit-secret-at-least-32-bytes!!";
+        let now = chrono::Utc::now().timestamp();
+        let sign = |scopes: Value, jti: &str| {
+            let claims = json!({
+                "iss": "megaui",
+                "aud": "mega2",
+                "jti": jti,
+                "iat": now,
+                "exp": now + 60,
+                "bot_id": "bot-spb06",
+                "bot_slug": "audit-bot",
+                "delegator_username": "alice",
+                "grant_id": "grant-spb06",
+                "scopes": scopes,
+                "path_prefixes": ["/project/a"]
+            });
+            sign_hs256_jwt(
+                &json!({"alg": "HS256", "typ": "JWT", "kid": "k1"}),
+                &claims,
+                secret,
+            )
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut config = isolated_config(dir.path().join("config"));
+        config.monorepo.push_policy = PushPolicy::Review;
+        config.cedar.enforcement = "enforce".to_string();
+        config.bot_auth.enabled = true;
+        config.bot_auth.kid = Some("k1".to_string());
+        config.bot_auth.hmac_secret = Some(SecretString::new(secret.to_string()));
+
+        let storage = test_storage_with_config(dir.path(), config).await;
+
+        let app = Router::new()
+            .route("/api/v1/blob", get(|| async { StatusCode::FORBIDDEN }))
+            .route(
+                "/api/v1/cl/{link}/detail",
+                get(|| async { StatusCode::FORBIDDEN }),
+            )
+            .route(
+                "/api/v1/cl/{link}/status",
+                post(|| async { StatusCode::FORBIDDEN }),
+            )
+            .route(
+                "/api/v1/traces/targets/resolve",
+                get(|| async { StatusCode::NOT_FOUND }),
+            )
+            .layer(middleware::from_fn_with_state(
+                storage.clone(),
+                bot_assertion_guard,
+            ));
+
+        async fn send(app: Router, method: Method, uri: &str, jwt: &str) -> StatusCode {
+            app.oneshot(
+                Request::builder()
+                    .method(method)
+                    .uri(uri)
+                    .header(BOT_ASSERTION_HEADER, jwt)
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp")
+            .status()
+        }
+
+        // 1. Unverified 401s -> 401 and ZERO audit_logs rows!
+        assert_eq!(
+            send(app.clone(), Method::GET, "/api/v1/blob", "not.a.valid.jwt").await,
+            StatusCode::UNAUTHORIZED
+        );
+        let bad_sig = sign_hs256_jwt(
+            &json!({"alg": "HS256", "typ": "JWT", "kid": "k1"}),
+            &json!({"iss":"megaui","aud":"mega2","jti":"jti-401","iat":now,"exp":now+60,"bot_id":"b","bot_slug":"s","delegator_username":"a","grant_id":"g","scopes":["code:read"],"path_prefixes":["/"]}),
+            "wrong-secret-at-least-32-bytes-long-invalid!!",
+        );
+        assert_eq!(
+            send(app.clone(), Method::GET, "/api/v1/blob", &bad_sig).await,
+            StatusCode::UNAUTHORIZED
+        );
+
+        // 2. Traces uniform 404 -> 404 and ZERO audit_logs rows!
+        let traces_jwt = sign(json!(["traces:read"]), "jti-traces-404");
+        assert_eq!(
+            send(
+                app.clone(),
+                Method::GET,
+                "/api/v1/traces/targets/resolve?path=/secret",
+                &traces_jwt,
+            )
+            .await,
+            StatusCode::NOT_FOUND
+        );
+
+        let audit_stg = storage.audit_storage();
+        let conn = audit_stg.get_connection();
+        let rows_before_403 = audit_logs::Entity::find()
+            .filter(audit_logs::Column::ActorType.eq(ActorTypeEnum::Bot))
+            .all(conn)
+            .await
+            .expect("query audit rows before 403");
+        assert!(
+            rows_before_403.is_empty(),
+            "unverified 401 and Traces 404 must write 0 rows to audit_logs"
+        );
+
+        // 3. Outer 403s (unknown scope, non-allowlisted route, missing scope) AND downstream
+        //    inner 403s (preview_router / cedar_guard / update_cl_status) are ALL audited!
+        let cases = [
+            (
+                Method::GET,
+                "/api/v1/blob",
+                sign(json!(["admin:write"]), "jti-outer-unknown-scope"),
+                "unknown_bot_scope",
+            ),
+            (
+                Method::POST,
+                "/api/v1/lfs/objects/batch",
+                sign(json!(["code:read"]), "jti-outer-route"),
+                "route_not_allowlisted",
+            ),
+            (
+                Method::POST,
+                "/api/v1/cl/CL1/comment",
+                sign(json!(["code:read"]), "jti-outer-missing-scope"),
+                "missing_required_scope",
+            ),
+            (
+                Method::GET,
+                "/api/v1/blob",
+                sign(json!(["code:read"]), "jti-inner-preview"),
+                "downstream_forbidden",
+            ),
+            (
+                Method::GET,
+                "/api/v1/cl/CL1/detail",
+                sign(json!(["cl:read"]), "jti-inner-cedar"),
+                "downstream_forbidden",
+            ),
+            (
+                Method::POST,
+                "/api/v1/cl/CL1/status",
+                sign(json!(["cl:collab_write"]), "jti-inner-status"),
+                "downstream_forbidden",
+            ),
+        ];
+
+        for (method, uri, jwt, expected_reason) in &cases {
+            assert_eq!(
+                send(app.clone(), method.clone(), uri, jwt).await,
+                StatusCode::FORBIDDEN,
+                "expected 403 for {expected_reason}"
+            );
+        }
+
+        let deny_rows = audit_logs::Entity::find()
+            .filter(audit_logs::Column::ActorType.eq(ActorTypeEnum::Bot))
+            .order_by_asc(audit_logs::Column::Id)
+            .all(conn)
+            .await
+            .expect("query deny audit rows");
+        assert_eq!(deny_rows.len(), cases.len());
+        for (row, (_, _, jwt, expected_reason)) in deny_rows.iter().zip(cases.iter()) {
+            assert_eq!(row.actor_id, 0);
+            assert_eq!(row.actor_type, ActorTypeEnum::Bot);
+            assert_eq!(row.action, AuditActionEnum::Access);
+            assert_eq!(row.target_type, TargetTypeEnum::Repository);
+            assert_eq!(row.target_id, 0);
+            let meta = row.metadata.as_ref().expect("metadata");
+            assert_eq!(meta["schema"], "spb.audit.v1");
+            assert_eq!(meta["outcome"], "deny");
+            assert_eq!(meta["reason"], *expected_reason);
+            assert_eq!(meta["bot_id"], "bot-spb06");
+            assert_eq!(meta["delegator_username"], "alice");
+            assert!(
+                !meta.to_string().contains(jwt),
+                "audit metadata must never contain raw JWT"
+            );
+        }
+
+        // 4. Audit DB failure (disconnected Storage::mock()) NEVER masks 403!
+        let mut mock_storage = Storage::mock();
+        let mut mock_cfg = (*mock_storage.config).clone();
+        mock_cfg.monorepo.push_policy = PushPolicy::Review;
+        mock_cfg.cedar.enforcement = "enforce".to_string();
+        mock_cfg.bot_auth.enabled = true;
+        mock_cfg.bot_auth.kid = Some("k1".to_string());
+        mock_cfg.bot_auth.hmac_secret = Some(SecretString::new(secret.to_string()));
+        let mock_cfg = std::sync::Arc::new(mock_cfg);
+        mock_storage.config_handle =
+            crate::config::reload::ConfigHandle::from_arc(mock_cfg.clone());
+        mock_storage.config = mock_cfg;
+
+        let fault_app = Router::new()
+            .route("/api/v1/blob", get(|| async { StatusCode::FORBIDDEN }))
+            .layer(middleware::from_fn_with_state(
+                mock_storage,
+                bot_assertion_guard,
+            ));
+        assert_eq!(
+            send(
+                fault_app.clone(),
+                Method::POST,
+                "/api/v1/lfs/objects/batch",
+                &sign(json!(["code:read"]), "jti-db-fault-outer"),
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            send(
+                fault_app,
+                Method::GET,
+                "/api/v1/blob",
+                &sign(json!(["code:read"]), "jti-db-fault-inner"),
+            )
+            .await,
+            StatusCode::FORBIDDEN
+        );
+
+        // 5. Premise check (plan-template.md:256): empty EntityStore still fails closed.
+        let empty = crate::contract::policy::builder::build_from_json(
+            r#"{"users":{},"repos":{},"user_groups":{},"changelists":{},"issues":{}}"#,
+        )
+        .expect("empty snapshot");
+        assert!(empty.store().is_empty());
     }
 }
