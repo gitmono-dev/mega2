@@ -269,8 +269,8 @@
 | ID | direction | 类型 | 对象 | Owner | 产物与可用性判据 | 证据 | 超时与失败策略 |
 |---|---|---|---|---|---|---|---|
 | DEP-CPS-01 | incoming | 跨计划 / 跨仓 | Stage 0 双仓发版与迁移槽位收口（`mega2` `v0.45.1` 与 `../megaui` `RN-23/24` / `ADM-30` 配对发版） | 仓库维护者 / 发布者 | 两仓处于同一已发布稳定版本且无 `remote-pending` 积压，两仓 `main` 最新质量门为 `success` | **已解除（`2026-12-02 09:42:00 UTC`）**：双仓配对发布 `v0.45.1` 完成（`mega2@a9091f0` `repository-gates.yml` `46776248406` & `docker.yml` `46850325190` `success`；`megaui@79428c1` `ci.yml` `46747875907` & `docker.yml` `46850346556` `success`） | 已解除 |
-| DEP-CPS-02 | outgoing | 跨计划 | `plan-20261201-service-principal-bot.md`（Plan B：`SPB-02..SPB-05`） | Plan B 负责人 | 交付祖先链增量路径级 ACL、`RequestScope + CanonicalPathPrefix`、同步缓存 `evaluate_additive_path_action` / `authorize_http_action` 与 review 全部活动写路由（`cl`/`preview`/`tag`/`artifacts`/`merge-queue`/`buck` + 23 处 `ensure_admin`）Cedar 覆盖（`CPS-09` 达 `done / complete`）；**移交边界说明：** 23 处既有 `ensure_admin` 路由默认传入 `RequestScope::Unconstrained` 且不读取请求 `Extension<RequestScope>`（其中 18 处使用 `LoginUser`，5 处使用可接受 PAT 的 `WriteActor`：`commit_router.rs:58`、`repo_router.rs:38`、`webhook_router.rs:104,157,185`），Plan B 必须由 Bot 路由白名单硬禁所有管理路由，同时禁止 Bot 凭据经 `WriteActor` 到达上述 5 处管理路由 | 本计划 `ADR-CPS-01..03` 与 30 张卡 | Plan B 在 `CPS-09` 未收口前不得开工编码；若未接手，本计划已独立关闭 `DEFER-UN-01`（增量路径 ACL）并部分收口 `DEFER-BRH-02` |
-| DEP-CPS-03 | incoming | 跨仓 | `../megaui/docs/plan/plan-20261201-human-session-guard.md`（`megaui` Plan A，已于提交 `e323c46b9008` 双审 `PASS` 入库）与双仓同版本发布配合 | 发布者 | `CPS-08` 推 tag 前确认 `../megaui` Plan A（`HSG-04`/`HSG-05`）已在 `origin/main` 绿灯收口且无未发布半成品，`../megaui` `ci.yml` / `quality` 为 `success`，两仓同步创建并两步解引用校验同名标注 tag `v<version>` | **收口在途（待 `ci.yml` `46973015149` 重跑绿灯后彻底解除）**：`../megaui` `HSG-04`（`v0.45.2`，`megaui@50ef3a32` `ci.yml` `46957150897` & `docker.yml` `46966543354` `success`；`mega2@3d836c2a` `docker.yml` `46966515526` `success`）与 `HSG-05` 终态收口（`2c54b812bd57`）已推送 `origin/main`；首轮 `ci.yml` `46973015149` 因单测容器 Postgres 瞬断重跑中，绿灯后冻结 `MEGAUI_VERIFIED_SHA` | `../megaui` 未绿灯前 `CPS-08` 不得推 `main` 或 tag；按 ER-12 串行等待 |
+| DEP-CPS-02 | outgoing | 跨计划 | `plan-20261201-service-principal-bot.md`（Plan B：`SPB-02..SPB-05`） | Plan B 负责人 | 交付祖先链增量路径级 ACL、`RequestScope + CanonicalPathPrefix`、同步缓存 `evaluate_additive_path_action` / `authorize_http_action` 与 review 全部活动写路由（`cl`/`preview`/`tag`/`artifacts`/`merge-queue`/`buck` + 23 处 `ensure_admin`）Cedar 覆盖（`CPS-09` 达 `done / complete`）；**移交边界说明：** 23 处既有 `ensure_admin` 路由默认传入 `RequestScope::Unconstrained` 且不读取请求 `Extension<RequestScope>`（其中 18 处使用 `LoginUser`，5 处使用可接受 PAT 的 `WriteActor`：`commit_router.rs:58`、`repo_router.rs:38`、`webhook_router.rs:104,157,185`），Plan B 必须由 Bot 路由白名单硬禁所有管理路由，同时禁止 Bot 凭据经 `WriteActor` 到达上述 5 处管理路由 | **已交付（`2026-12-05 00:35:00 UTC`）**：`v0.45.3` 双仓配对发布（`mega2@cf609cccb213` / `megaui@3f33e7690d35`）与 `CPS-09` 收口完成，可供 Plan B 消费 | 已交付 |
+| DEP-CPS-03 | incoming | 跨仓 | `../megaui/docs/plan/plan-20261201-human-session-guard.md`（`megaui` Plan A，已于提交 `e323c46b9008` 双审 `PASS` 入库）与双仓同版本发布配合 | 发布者 | `CPS-08` 推 tag 前确认 `../megaui` Plan A（`HSG-04`/`HSG-05`）已在 `origin/main` 绿灯收口且无未发布半成品，`../megaui` `ci.yml` / `quality` 为 `success`，两仓同步创建并两步解引用校验同名标注 tag `v<version>` | **已解除（`2026-12-05 00:17:06 UTC`）**：`../megaui` `HSG-04`（`v0.45.2`）与 `HSG-05` 终态收口主干 `3f33e7690d35bac78955e4f816a0d3dd619fe02c` `ci.yml` `47002280303` `success`；两仓 `v0.45.3` 标注 tag 两步解引用、`docker.yml`（`mega2` `47453208033` / `megaui` `47453225616`）与人工 Release 全部完成 | 已解除 |
 | DEP-CPS-04 | incoming | 审批 | 具名用户对 `mega2` 侧采用 `v2.6` G-12 标准不推送窗口的书面确认 | 具名用户 | **已解除（`2026-12-02 09:19:36 UTC`）**：具名用户书面确认「确认 `mega2` 侧（`REL-CPS-01` / `REL-SPB-01`）采用 `v2.6` G-12 标准不推送窗口（本地逐卡提交、末尾统一推送与双仓发版），`megaui` 侧沿用逐卡推送变体」 | 用户 `2026-12-02 09:19:36 UTC` 书面确认；`REL-CPS-01` | 已解除，允许 `CPS-01` 开工 |
 
 ### 发布分组与并发窗口
@@ -529,7 +529,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
+**Lifecycle / Acceptance:** `done` / `complete`（G-12 成员卡，已由 `CPS-08` `v0.45.3` 双仓配对发布与全部 D 门全绿覆盖，经 `CPS-09` 终态收口）
 
 **Description:** 在 `builder.rs::validate_semantics` 对 `repos` 各项主动校验 `euid` 字段存在且为合法 `SaturnEUid` 字符串（缺失/非字符串/非法均返 `BuilderError::InvalidUid`），对 `/` 开头实体 `id` 执行规范路径与外层键一致性校验，对遗留非 `/` 实体 `id` 记录告警并在 `entitystore.rs` 路径解析索引中跳过（多仓 `authz_audit` 投影已按 G-09 拆出至 `CPS-15`）。
 
@@ -598,7 +598,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
+**Lifecycle / Acceptance:** `done` / `complete`（G-12 成员卡，已由 `CPS-08` `v0.45.3` 双仓配对发布与全部 D 门全绿覆盖，经 `CPS-09` 终态收口）
 
 **Description:** 在 `authz_audit.rs` 将 `RoleProjection` 根集合严格限定于 `Repository::"/"`，新增标注 `#[serde(default)]` 的按仓路径分键子仓角色投影字段以保持历史 `BaselineArtifact` JSON 反序列化兼容，并同步验证 `compare`（`:422-456`）在根仓与历史含子仓基线（`DiffVerdict::Match` 伴随非空 `role_differences`）两类场景下的行为及 `src/contract/policy/mod.rs:713-718` 夹具。
 
@@ -664,7 +664,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
+**Lifecycle / Acceptance:** `done` / `complete`（G-12 成员卡，已由 `CPS-08` `v0.45.3` 双仓配对发布与全部 D 门全绿覆盖，经 `CPS-09` 终态收口）
 
 **Description:** 在 `src/contract/policy/resource.rs` 实现唯一权威请求路径规范化函数 `canonicalize_request_path` 与按组件边界沿最长前缀到根 `Repository::"/"` 收集规范仓库实体链的 `resolve_ancestor_resources`（`context.rs` `OnceLock` 缓存并集求值器与 Git/Traces 调用方迁移已按 G-09 分别拆出至 `CPS-16` 与 `CPS-13`）。
 
@@ -731,7 +731,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
+**Lifecycle / Acceptance:** `done` / `complete`（G-12 成员卡，已由 `CPS-08` `v0.45.3` 双仓配对发布与全部 D 门全绿覆盖，经 `CPS-09` 终态收口）
 
 **Description:** 在 `src/contract/policy/context.rs` 移除 `:49` 生产 `.unwrap()`、建立 `OnceLock` 缓存的静态 `(Schema, PolicySet, Authorizer)` 引擎，并公开提供唯一权威同步求值函数 `evaluate_additive_path_action(snapshot, principal, action, path)`，直接借用 `EntitySnapshot::entities()` 对 `resolve_ancestor_resources` 祖先链执行逻辑或（并集）增量求值。
 
@@ -804,7 +804,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
+**Lifecycle / Acceptance:** `done` / `complete`（G-12 成员卡，已由 `CPS-08` `v0.45.3` 双仓配对发布与全部 D 门全绿覆盖，经 `CPS-09` 终态收口）
 
 **Description:** 将非 HTTP 的两条授权调用链路 `git_protocol::decide_push`（`src/contract/git_protocol/mod.rs:310-312`）与 `ceres::traces::auth::cedar_allows`（`src/ceres/traces/auth.rs:747-751`）统一迁移至调用 `CPS-16` 交付的唯一权威函数 `evaluate_additive_path_action`，消除两处局部每请求 `CedarContext::new` 重建并补齐多路径增量回归。
 
@@ -873,7 +873,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
+**Lifecycle / Acceptance:** `done` / `complete`（G-12 成员卡，已由 `CPS-08` `v0.45.3` 双仓配对发布与全部 D 门全绿覆盖，经 `CPS-09` 终态收口）
 
 **Description:** 为 `ActionEnum` 补 `Hash` derive，并在 `src/contract/policy/scope.rs` 定义 `CanonicalPathPrefix` 与 `RequestScope::{Unconstrained, Restricted}` 原语供 HTTP 写路由与 Plan B 委托交集求值复用（`OnceLock` 缓存求值器已归口 `CPS-16`，`cedar_guard` 入口接线已拆出至 `CPS-10`）。
 
@@ -940,7 +940,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
+**Lifecycle / Acceptance:** `done` / `complete`（G-12 成员卡，已由 `CPS-08` `v0.45.3` 双仓配对发布与全部 D 门全绿覆盖，经 `CPS-09` 终态收口）
 
 **Description:** 在 `cedar_guard.rs` 提供唯一权威的同步授权函数 `authorize_http_action`（复用 `CPS-03` 的 `RequestScope` 与 `CPS-16` 的 `evaluate_additive_path_action`），将 `shadow` 放行与 `authz_would_deny` 日志输出作为两条独立单谓词 AC 验收，供后续全部 HTTP 写路由与 `ensure_admin` 复用（`cedar_guard` 中间件接入 `Option<Extension<RequestScope>>` 与 `/cl/*` 回归已拆出至 `CPS-29`）。
 
@@ -1011,7 +1011,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
+**Lifecycle / Acceptance:** `done` / `complete`（G-12 成员卡，已由 `CPS-08` `v0.45.3` 双仓配对发布与全部 D 门全绿覆盖，经 `CPS-09` 终态收口）
 
 **Description:** 将 `cedar_guard` 中间件切换为委托 `CPS-10` 的共享 `authorize_http_action`（消除 `:209` 局部 `CedarContext::new`）并从请求读取 `Option<Extension<RequestScope>>`（缺省 `Unconstrained`，保留 UN-22 `OptionalSessionUser` 单次解析），完成 `/cl/*` 子路径增量授权、兄弟路径拒绝及 A 表面四态回归验证。
 
@@ -1076,7 +1076,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
+**Lifecycle / Acceptance:** `done` / `complete`（G-12 成员卡，已由 `CPS-08` `v0.45.3` 双仓配对发布与全部 D 门全绿覆盖，经 `CPS-09` 终态收口）
 
 **Description:** 在 `preview_router.rs` 的 `POST /api/v1/create-entry` handler 内（不修改与 `tag_router` 共用的 `write_requester`）按 `join(json.path, json.name)` 接入同步 `authorize_http_action(..., ActionEnum::PushRepo)`（其余 3 条写路由已逐端点拆出至 `CPS-20`/`CPS-17`/`CPS-21`）。
 
@@ -1145,7 +1145,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
+**Lifecycle / Acceptance:** `done` / `complete`（G-12 成员卡，已由 `CPS-08` `v0.45.3` 双仓配对发布与全部 D 门全绿覆盖，经 `CPS-09` 终态收口）
 
 **Description:** 在 `preview_router.rs` 的 `POST /api/v1/delete-entry` handler 内（不改共享 `write_requester`）按 `join(json.path, json.name)` 接入同步 `authorize_http_action(..., ActionEnum::PushRepo)`，并回归验证顶层 `delete_entry_calls_write_requester`。
 
@@ -1212,7 +1212,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
+**Lifecycle / Acceptance:** `done` / `complete`（G-12 成员卡，已由 `CPS-08` `v0.45.3` 双仓配对发布与全部 D 门全绿覆盖，经 `CPS-09` 终态收口）
 
 **Description:** 在 `preview_router.rs` 的 `POST /api/v1/edit/save` handler 内按 `json.path` 接入同步 `authorize_http_action(..., ActionEnum::PushRepo)`（`move-entry` 已拆出至 `CPS-21`）。
 
@@ -1279,7 +1279,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
+**Lifecycle / Acceptance:** `done` / `complete`（G-12 成员卡，已由 `CPS-08` `v0.45.3` 双仓配对发布与全部 D 门全绿覆盖，经 `CPS-09` 终态收口）
 
 **Description:** 在 `preview_router.rs` 的 `POST /api/v1/move-entry` handler 内对 `from_path` 与 `to_path` 双路径分别调用同步 `authorize_http_action(..., ActionEnum::PushRepo)`，任一路径拒绝均返 `403` 且零仓库树副作用。
 
@@ -1346,7 +1346,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
+**Lifecycle / Acceptance:** `done` / `complete`（G-12 成员卡，已由 `CPS-08` `v0.45.3` 双仓配对发布与全部 D 门全绿覆盖，经 `CPS-09` 终态收口）
 
 **Description:** 在 `tag_router.rs` 的 `POST /api/v1/tags` handler 内按规范化 `req.path_context`（空回退 `"/"`）接入同步 `authorize_http_action(..., ActionEnum::PushRepo)`（`DELETE /api/v1/tags/{name}` 已拆出至 `CPS-22`）。
 
@@ -1414,7 +1414,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
+**Lifecycle / Acceptance:** `done` / `complete`（G-12 成员卡，已由 `CPS-08` `v0.45.3` 双仓配对发布与全部 D 门全绿覆盖，经 `CPS-09` 终态收口）
 
 **Description:** 在 `tag_router.rs` 的 `DELETE /api/v1/tags/{name}` handler 内以 `normalize_tag_selector_path(query.path)`（`:346-347`，空回退 `"/"`）接入同步 `authorize_http_action(..., ActionEnum::PushRepo)`。
 
@@ -1481,7 +1481,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
+**Lifecycle / Acceptance:** `done` / `complete`（G-12 成员卡，已由 `CPS-08` `v0.45.3` 双仓配对发布与全部 D 门全绿覆盖，经 `CPS-09` 终态收口）
 
 **Description:** 在 `artifacts_router.rs` 消除 Axum `Path` 后的二次有损百分号解码，对 URL `repo` 参数执行严格单次校验与非法路径 `400` 拒收，保持 `artifact_sets.repo` 无前导 `/` 数据库键格式与既有读路由读回完全兼容，并提供规范 Cedar 路径 `/<repo>` 辅助映射（3 条 review 写路由 Cedar 接线已按 G-09 逐端点拆出至 `CPS-18`/`CPS-23`/`CPS-24`）。
 
@@ -1548,7 +1548,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
+**Lifecycle / Acceptance:** `done` / `complete`（G-12 成员卡，已由 `CPS-08` `v0.45.3` 双仓配对发布与全部 D 门全绿覆盖，经 `CPS-09` 终态收口）
 
 **Description:** 复用 `CPS-05` 产出的规范 Cedar 路径 `/<repo>`，将 `artifacts_router.rs` 的 `batch` review 写路由接入同步 `authorize_http_action(..., ActionEnum::PushRepo)`（`upload_object_fallback` 与 `commit` 已分别拆出至 `CPS-23` 与 `CPS-24`）。
 
@@ -1615,7 +1615,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
+**Lifecycle / Acceptance:** `done` / `complete`（G-12 成员卡，已由 `CPS-08` `v0.45.3` 双仓配对发布与全部 D 门全绿覆盖，经 `CPS-09` 终态收口）
 
 **Description:** 将 `artifacts_router.rs` 的 `upload_object_fallback` review 写路由在读 body（`into_data_stream` `:505`）前接入同步 `authorize_http_action(..., ActionEnum::PushRepo)`，确保 `401`/`403` 均在读体前中止。
 
@@ -1682,7 +1682,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
+**Lifecycle / Acceptance:** `done` / `complete`（G-12 成员卡，已由 `CPS-08` `v0.45.3` 双仓配对发布与全部 D 门全绿覆盖，经 `CPS-09` 终态收口）
 
 **Description:** 将 `artifacts_router.rs` 的 `commit` review 写路由在调用 `commit_artifacts` 前接入同步 `authorize_http_action(..., ActionEnum::PushRepo)`，并成对同步 `docs/manual/authz{,.en}.md` 登记 Artifacts 全部 3 条写路由、单次解码规则与 `DEFER-CPS-05` 边界。
 
@@ -1749,7 +1749,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
+**Lifecycle / Acceptance:** `done` / `complete`（G-12 成员卡，已由 `CPS-08` `v0.45.3` 双仓配对发布与全部 D 门全绿覆盖，经 `CPS-09` 终态收口）
 
 **Description:** 将 `merge_queue_router.rs` 的单一活动写端点 `POST /api/v1/merge-queue/add` 接入按目标 CL `cl.path` 求值的同步 `authorize_http_action(..., ActionEnum::ApproveChangeList)`（`POST /retry/{cl_link}` 与 `decide_queue_execution` 已分别拆出至 `CPS-25` 与 `CPS-19`，已退役 `410` 回归统一归口 `CPS-14` 表面 ⑧）。
 
@@ -1817,7 +1817,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
+**Lifecycle / Acceptance:** `done` / `complete`（G-12 成员卡，已由 `CPS-08` `v0.45.3` 双仓配对发布与全部 D 门全绿覆盖，经 `CPS-09` 终态收口）
 
 **Description:** 将 `merge_queue_router.rs` 的单一活动写端点 `POST /api/v1/merge-queue/retry/{cl_link}` 接入按目标 CL `cl.path` 求值的同步 `authorize_http_action(..., ActionEnum::ApproveChangeList)`（已退役 `410` 回归统一归口 `CPS-14` 表面 ⑧）。
 
@@ -1885,7 +1885,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
+**Lifecycle / Acceptance:** `done` / `complete`（G-12 成员卡，已由 `CPS-08` `v0.45.3` 双仓配对发布与全部 D 门全绿覆盖，经 `CPS-09` 终态收口）
 
 **Description:** 将 `mono_api_service/authz.rs::decide_queue_execution` 改为接受目标 CL 路径参数并调用 `CPS-16` 的唯一共享同步函数 `evaluate_additive_path_action`，同步更新其唯一生产调用方 `src/jupiter/service/push_queue_service.rs:3824` 传入 `cl.path`，并回归验证 `decide_acl_change`（`:48`）显式保持根路径 `"/"`（UN-19）。
 
@@ -1958,7 +1958,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
+**Lifecycle / Acceptance:** `done` / `complete`（G-12 成员卡，已由 `CPS-08` `v0.45.3` 双仓配对发布与全部 D 门全绿覆盖，经 `CPS-09` 终态收口）
 
 **Description:** 将 `buck_router.rs` 的 `POST /api/v1/buck/session/start` 接入按 `payload.path` 求值的同步 `authorize_http_action(..., ActionEnum::EditChangeList)`，彻底封堵只读用户在 `enforce` 下预建死 Draft CL 与上传会话的缺口（`/file`、`/manifest`、`/complete` 已按 G-09 逐端点拆出至 `CPS-26`/`CPS-27`/`CPS-28`）。
 
@@ -2025,7 +2025,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 本地签名提交，待 `CPS-08` 统一推送与双仓发版）
+**Lifecycle / Acceptance:** `done` / `complete`（G-12 成员卡，已由 `CPS-08` `v0.45.3` 双仓配对发布与全部 D 门全绿覆盖，经 `CPS-09` 终态收口）
 
 **Description:** 将 `buck_router.rs` 的 `POST /api/v1/buck/session/{cl_link}/file` 接入按目标 CL `cl.path` 求值的同步 `authorize_http_action(..., ActionEnum::EditChangeList)`，确保 `403` 在获取上传 permit（`:157`）与 `to_bytes`（`:208`）读体前中止。
 
@@ -2092,7 +2092,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 不推送窗口成员卡；待 `CPS-08` 统一推送发版并绿灯后升为 `done / complete`）
+**Lifecycle / Acceptance:** `done` / `complete`（G-12 成员卡，已由 `CPS-08` `v0.45.3` 双仓配对发布与全部 D 门全绿覆盖，经 `CPS-09` 终态收口）
 
 **Description:** 将 `buck_router.rs` 的 `POST /api/v1/buck/session/{cl_link}/manifest` 接入按目标 CL `cl.path` 求值的同步 `authorize_http_action(..., ActionEnum::EditChangeList)`。
 
@@ -2159,7 +2159,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 不推送窗口成员卡；待 `CPS-08` 统一推送发版并绿灯后升为 `done / complete`）
+**Lifecycle / Acceptance:** `done` / `complete`（G-12 成员卡，已由 `CPS-08` `v0.45.3` 双仓配对发布与全部 D 门全绿覆盖，经 `CPS-09` 终态收口）
 
 **Description:** 将 `buck_router.rs` 的 `POST /api/v1/buck/session/{cl_link}/complete` 接入按目标 CL `cl.path` 求值的同步 `authorize_http_action(..., ActionEnum::EditChangeList)`，并成对同步 `docs/manual/authz{,.en}.md` 登记 Buck 全部 4 条写路由映射。
 
@@ -2226,7 +2226,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 不推送窗口成员卡；待 `CPS-08` 统一推送发版并绿灯后升为 `done / complete`）
+**Lifecycle / Acceptance:** `done` / `complete`（G-12 成员卡，已由 `CPS-08` `v0.45.3` 双仓配对发布与全部 D 门全绿覆盖，经 `CPS-09` 终态收口）
 
 **Description:** 在 `src/api/api_common/group_permission.rs` 拆出 `ensure_admin_with_scope(state, user, scope)` 并令现有 `ensure_admin(state, user)` 默认委托 `RequestScope::Unconstrained`，在不破坏 23 处调用签名的前提下将全仓 6 个管理路由域——18 处 `LoginUser`（`admin_router` 3、`group_router` 9、`push_queue_router` 6）与 5 处 `WriteActor`（`repo_router` 1、`commit_router` 1 `PUT /commits/{sha}/binding`、`webhook_router` 3 含只读 `GET /webhooks`）——在 `enforce` 下统一收口至根仓 Cedar `AddAdmin`，并在 6 个路由文件各自的 `#[cfg(test)]` 模块补齐三态回归。
 
@@ -2299,7 +2299,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 不推送窗口成员卡；待 `CPS-08` 统一推送发版并绿灯后升为 `done / complete`）
+**Lifecycle / Acceptance:** `done` / `complete`（G-12 成员卡，已由 `CPS-08` `v0.45.3` 双仓配对发布与全部 D 门全绿覆盖，经 `CPS-09` 终态收口）
 
 **Description:** 为 `ADR-CPS-04` 表面 ⑧ 补齐真实 HTTP 级 `404` 回归门禁：在 `src/api/api_router.rs` 的 `#[cfg(test)] mod tests` 中参照既有 `/api/v1/bots/1/tokens` 404 测试模式（测试函数 `api_router.rs:202-238`，状态构造 `:204-217`，`oneshot` `:219-238`：`Storage::mock()` + `OpenApiRouter::new().nest("/api/v1", routers_for(PushPolicy::Review))`）新增 `review_path_provision_returns_404`，向真实 review 路由树发送 HTTP `POST /api/v1/path/provision` 请求并断言响应状态码等于 `StatusCode::NOT_FOUND`（`404`），供独立审计卡 `CPS-14` VER4 直接引用。（G-02 / GC-01 独立成卡合规说明：被保护的 review 未挂载 `/path/provision` 属既有 `plan-20260923` ADR-FU-05 独立 API 切面［对应 `plan-template.md:416` G-02 例外］，本计划无对应生产实现卡可并回且 `CPS-14` 为只读 `audit` 卡不可写 Rust 代码，按 G-04 仅触及 `#[cfg(test)]` 记为 `landing=0; prod-files=0`。）
 
@@ -2361,7 +2361,7 @@
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（发版前独立审计卡 `no-release`；待 `CPS-08` 消费并推送发版绿灯后升为 `done / complete`）
+**Lifecycle / Acceptance:** `done` / `complete`（发版前独立 8 表面兼容审计卡 `no-release`，已由 `CPS-08` `v0.45.3` 消费并经 `CPS-09` 终态收口）
 
 **Description:** 在 27 张代码成员卡全部完成本地验收后、`CPS-08` 版本递增前，逐项执行 `ADR-CPS-04` 8 个表面的旧/新行为书面兼容性审计，正向验证 `config/config-review.toml` 保持 `enforcement = "off"` 并通过 `config validate`，汇总书面确认 `REL-CPS-01` 适用 `patch` 版本增量（任一表面不满足则立即阻断 `CPS-08`）。
 
@@ -2435,7 +2435,7 @@
 
 **Task type:** `release`
 
-**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（`0.45.2 -> 0.45.3` bump 后完整本地 C 门与双形态运行时 `/api/openapi.json` 全绿；待 `megaui` `ci.yml` `46973015149` 绿灯后推送 `origin/main` 并执行双仓 `v0.45.3` 发布与 D 门验收）
+**Lifecycle / Acceptance:** `done` / `complete`（`v0.45.3` 双仓配对发布：`mega2@cf609cccb213` `repository-gates.yml` `47410794937` / `mono-engine-deploy.yml` `47410794939` / `docker.yml` `47453208033` 全绿；`megaui@3f33e7690d35` `ci.yml` `47002280303` / `docker.yml` `47453225616` 全绿；双仓标注 tag 两步解引用与人工 Release 已核）
 
 **Description:** 在 `CPS-14` 8 表面兼容审计确认 `patch` 足够且满足 `DEP-CPS-03` 后，严格按 ER-04 C 与 ER-08 顺序独占执行一次双仓同版本 `patch` 发布（先做 ER-08 parity 预检并 bump 版本面 → 在 bump 后最终待提交树上跑通三门/双 build/双 OpenAPI → ER-05/ER-07 提交推送 `origin/main` → 冻结两仓绿灯 SHA → 两段循环预检 + 创建两仓本地标注 tag + Libra peel → 推 tag + 远端两步解引用 + 两仓人工 GitHub Release + 全部远端 D 门绿灯；8 表面兼容审计已拆出至 `CPS-14`）。
 
@@ -2461,14 +2461,14 @@
 以下 9 条为本卡特有的单仓单谓词 AC：）
 
 - [x] 根 `Cargo.toml` 版本面完成唯一一次 `patch + 1` 递增（`Cargo.lock` 仅由 Cargo 工具链刷新）
-- [ ] `mega2` 最终发布提交在 `origin/main` 触发的 `.github/workflows/repository-gates.yml` 工作流运行取得 `conclusion = "success"`
-- [ ] `mega2` 最终发布提交在 `origin/main` 触发的 `.github/workflows/mono-engine-deploy.yml` 工作流运行取得 `conclusion = "success"`
-- [ ] `gitmono-dev/mega2` 推送 `v<version>` 后两步 `gh api` 解引用目标提交 SHA 严格等于 `MEGA2_VERIFIED_SHA`（不一致立即取消两仓 `docker.yml`、禁建 Release 并前滚）
-- [ ] `gitmono-dev/megaui` 推送 `v<version>`（已满足 `DEP-CPS-03`）后两步 `gh api` 解引用目标提交 SHA 严格等于 `MEGAUI_VERIFIED_SHA`（不一致立即取消两仓 `docker.yml`、禁建 Release 并前滚）
-- [ ] `gitmono-dev/mega2` 已创建人工撰写的标准 GitHub Release `v<version>`（禁用 `--generate-notes`；人工核对归 ER-05）
-- [ ] `gitmono-dev/megaui` 已创建人工撰写的标准 GitHub Release `v<version>`（禁用 `--generate-notes`；人工核对归 ER-05）
-- [ ] `gitmono-dev/mega2` 在 `v<version>` 触发的 `.github/workflows/docker.yml` 工作流运行取得 `conclusion = "success"`（不可延期）
-- [ ] `gitmono-dev/megaui` 在 `v<version>` 触发的 `.github/workflows/docker.yml` 工作流运行取得 `conclusion = "success"`（先推一方 `release-gate` 仅因对端 tag 未到失败时于对端推完后重跑；不可延期）
+- [x] `mega2` 最终发布提交在 `origin/main` 触发的 `.github/workflows/repository-gates.yml` 工作流运行取得 `conclusion = "success"`
+- [x] `mega2` 最终发布提交在 `origin/main` 触发的 `.github/workflows/mono-engine-deploy.yml` 工作流运行取得 `conclusion = "success"`
+- [x] `gitmono-dev/mega2` 推送 `v<version>` 后两步 `gh api` 解引用目标提交 SHA 严格等于 `MEGA2_VERIFIED_SHA`（不一致立即取消两仓 `docker.yml`、禁建 Release 并前滚）
+- [x] `gitmono-dev/megaui` 推送 `v<version>`（已满足 `DEP-CPS-03`）后两步 `gh api` 解引用目标提交 SHA 严格等于 `MEGAUI_VERIFIED_SHA`（不一致立即取消两仓 `docker.yml`、禁建 Release 并前滚）
+- [x] `gitmono-dev/mega2` 已创建人工撰写的标准 GitHub Release `v<version>`（禁用 `--generate-notes`；人工核对归 ER-05）
+- [x] `gitmono-dev/megaui` 已创建人工撰写的标准 GitHub Release `v<version>`（禁用 `--generate-notes`；人工核对归 ER-05）
+- [x] `gitmono-dev/mega2` 在 `v<version>` 触发的 `.github/workflows/docker.yml` 工作流运行取得 `conclusion = "success"`（不可延期）
+- [x] `gitmono-dev/megaui` 在 `v<version>` 触发的 `.github/workflows/docker.yml` 工作流运行取得 `conclusion = "success"`（先推一方 `release-gate` 仅因对端 tag 未到失败时于对端推完后重跑；不可延期）
 
 **Verification:**
 
@@ -2505,14 +2505,14 @@ done
 以下登记本卡特有的 9 项单仓单门 VER：）
 
 - [x] 核对根 `Cargo.toml` 版本面递增与 Cargo 工具链刷新 `Cargo.lock` 的 diff 记录
-- [ ] `gitmono-dev/mega2` `origin/main` 远端门 `.github/workflows/repository-gates.yml` 工作流 `conclusion = "success"` run ID 核对记录
-- [ ] `gitmono-dev/mega2` `origin/main` 远端门 `.github/workflows/mono-engine-deploy.yml` 工作流 `conclusion = "success"` run ID 核对记录
-- [ ] `gitmono-dev/mega2` 推后远端标注 tag 两步解引用核对命令与结果（`tag_sha=$(gh api repos/gitmono-dev/mega2/git/ref/tags/v<version> --jq '.object.sha') && gh api repos/gitmono-dev/mega2/git/tags/$tag_sha --jq '.object.sha'` 严格等于 `MEGA2_VERIFIED_SHA`）
-- [ ] `gitmono-dev/megaui` 推后远端标注 tag 两步解引用核对命令与结果（`tag_sha=$(gh api repos/gitmono-dev/megaui/git/ref/tags/v<version> --jq '.object.sha') && gh api repos/gitmono-dev/megaui/git/tags/$tag_sha --jq '.object.sha'` 严格等于 `MEGAUI_VERIFIED_SHA`）
-- [ ] `gitmono-dev/mega2` 人工 GitHub Release `v<version>` URL 核对记录（非 `--generate-notes`）
-- [ ] `gitmono-dev/megaui` 人工 GitHub Release `v<version>` URL 核对记录（非 `--generate-notes`）
-- [ ] `gitmono-dev/mega2` `.github/workflows/docker.yml` 工作流 `conclusion = "success"` run ID 核对记录（不可延期）
-- [ ] `gitmono-dev/megaui` `.github/workflows/docker.yml` 工作流 `conclusion = "success"` run ID 核对记录（含必要重跑记录；不可延期）
+- [x] `gitmono-dev/mega2` `origin/main` 远端门 `.github/workflows/repository-gates.yml` 工作流 `conclusion = "success"` run ID 核对记录
+- [x] `gitmono-dev/mega2` `origin/main` 远端门 `.github/workflows/mono-engine-deploy.yml` 工作流 `conclusion = "success"` run ID 核对记录
+- [x] `gitmono-dev/mega2` 推后远端标注 tag 两步解引用核对命令与结果（`tag_sha=$(gh api repos/gitmono-dev/mega2/git/ref/tags/v<version> --jq '.object.sha') && gh api repos/gitmono-dev/mega2/git/tags/$tag_sha --jq '.object.sha'` 严格等于 `MEGA2_VERIFIED_SHA`）
+- [x] `gitmono-dev/megaui` 推后远端标注 tag 两步解引用核对命令与结果（`tag_sha=$(gh api repos/gitmono-dev/megaui/git/ref/tags/v<version> --jq '.object.sha') && gh api repos/gitmono-dev/megaui/git/tags/$tag_sha --jq '.object.sha'` 严格等于 `MEGAUI_VERIFIED_SHA`）
+- [x] `gitmono-dev/mega2` 人工 GitHub Release `v<version>` URL 核对记录（非 `--generate-notes`）
+- [x] `gitmono-dev/megaui` 人工 GitHub Release `v<version>` URL 核对记录（非 `--generate-notes`）
+- [x] `gitmono-dev/mega2` `.github/workflows/docker.yml` 工作流 `conclusion = "success"` run ID 核对记录（不可延期）
+- [x] `gitmono-dev/megaui` `.github/workflows/docker.yml` 工作流 `conclusion = "success"` run ID 核对记录（含必要重跑记录；不可延期）
 
 **Dependencies:** `CPS-14`、`DEP-CPS-03`
 
@@ -2550,7 +2550,7 @@ done
 
 **Task type:** `release`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `done` / `complete`（组外无版本终态证据收口；自身 `main` 推送 D 门按终止链末端提交例外留待下一次例行同步补记）
 
 **Description:** 在 `CPS-08` 全部远端 D 门绿灯后，登记完整发布与 D 门证据，将全部 29 张前驱卡推进为 `done / complete`，在 `plan-status.md` 关闭 `DEFER-UN-01`（增量路径级 ACL）、部分收口 `DEFER-BRH-02`（切换 `enforce` 转移 `DEFER-CPS-01`）并同步 `README.md` 与 `plan-long.md`（`SB-02`），在最终树执行 ER-08 parity 预检与本地三门双 build 后推送 `main`（不新增版本）。
 
@@ -2568,24 +2568,24 @@ done
 
 （按 ER-04 / ER-06 / ER-08 全局强制门，本卡推送 `main` 前须于最终树执行版本面 parity 预检（`rg -n '^version' Cargo.toml` 与 `rg -l '^\[package\]' --glob '**/Cargo.toml'`）及本地三门与两次 build（`cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`source .env.test && cargo test --all`、`cargo build`、`cargo build --tests`），并同步勾选本计划「兼容与文档收口」与「完成判据」中可在本提交前确认的条目；上述全局门不重复计入下方 12 条卡特有单谓词 AC：）
 
-- [ ] 本计划「实施证据汇总」`CPS-08` 行的 `gitmono-dev/mega2` 发布证据列按表头要求完整登记
-- [ ] 本计划「实施证据汇总」`CPS-08` 行的 `gitmono-dev/megaui` 发布证据列按表头要求完整登记
-- [ ] 全部 29 张前驱卡（`CPS-01..CPS-08`、`CPS-10..CPS-30`）的 `Lifecycle / Acceptance` 均推进为 `done / complete`
-- [ ] `docs/plan/plan-status.md` 已同步本计划终态（注明 `CPS-09` 自身 D 门按终止链例外留待下一次例行同步补记）
-- [ ] `docs/plan/plan-status.md` 已标记 `DEP-CPS-02` 可供 Plan B 消费
-- [ ] `docs/plan/plan-status.md` 已关闭 `DEFER-UN-01`（增量路径级 ACL）
-- [ ] `docs/plan/plan-status.md` 已将 `DEFER-BRH-02` 标为写入口收口（切换 `enforce` 转移 `DEFER-CPS-01`）
-- [ ] `docs/plan/README.md` 已同步本计划终态
-- [ ] `docs/plan/plan-long.md`（`SB-02`）已同步本计划终态
-- [ ] 本次提交暂存文件集合精确等于预期 4 个文档文件（`README.md`、`plan-20261201-cedar-path-scope-authz.md`、`plan-long.md`、`plan-status.md`）
-- [ ] `Cargo.toml` `[package].version` 与冻结 `CPS08_MEGA2_SHA` 一致（`Version increment = N/A`）
-- [ ] `Cargo.lock` `mega2` 包版本与冻结 `CPS08_MEGA2_SHA` 一致（`Version increment = N/A`）
+- [x] 本计划「实施证据汇总」`CPS-08` 行的 `gitmono-dev/mega2` 发布证据列按表头要求完整登记
+- [x] 本计划「实施证据汇总」`CPS-08` 行的 `gitmono-dev/megaui` 发布证据列按表头要求完整登记
+- [x] 全部 29 张前驱卡（`CPS-01..CPS-08`、`CPS-10..CPS-30`）的 `Lifecycle / Acceptance` 均推进为 `done / complete`
+- [x] `docs/plan/plan-status.md` 已同步本计划终态（注明 `CPS-09` 自身 D 门按终止链例外留待下一次例行同步补记）
+- [x] `docs/plan/plan-status.md` 已标记 `DEP-CPS-02` 可供 Plan B 消费
+- [x] `docs/plan/plan-status.md` 已关闭 `DEFER-UN-01`（增量路径级 ACL）
+- [x] `docs/plan/plan-status.md` 已将 `DEFER-BRH-02` 标为写入口收口（切换 `enforce` 转移 `DEFER-CPS-01`）
+- [x] `docs/plan/README.md` 已同步本计划终态
+- [x] `docs/plan/plan-long.md`（`SB-02`）已同步本计划终态
+- [x] 本次提交暂存文件集合精确等于预期 4 个文档文件（`README.md`、`plan-20261201-cedar-path-scope-authz.md`、`plan-long.md`、`plan-status.md`）
+- [x] `Cargo.toml` `[package].version` 与冻结 `CPS08_MEGA2_SHA` 一致（`Version increment = N/A`）
+- [x] `Cargo.lock` `mega2` 包版本与冻结 `CPS08_MEGA2_SHA` 一致（`Version increment = N/A`）
 
 **Verification:**
 
 （ER-04 / ER-08 全局版本面 parity 预检与最终树三门双 build 在推送 `main` 前执行并写入「实施证据汇总」，不重复计入下方 7 条单门 VER：）
 
-- [ ] 精确 4 文件暂存集守卫（校验 `libra diff` 退出码、防空集误过并校验零越界）：
+- [x] 精确 4 文件暂存集守卫（校验 `libra diff` 退出码、防空集误过并校验零越界）：
   ```bash
   set -euo pipefail
   staged="$(libra diff --cached --name-only)" || { echo "ERROR: libra diff failed"; exit 1; }
@@ -2600,9 +2600,9 @@ done
   fi
   echo "OK: exact 4 expected doc files staged"
   ```
-- [ ] 暂存区对 `Cargo.toml`/`Cargo.lock` 零变更单门：`libra diff -s --exit-code --cached -- Cargo.toml Cargo.lock`
-- [ ] 工作区对 `Cargo.toml`/`Cargo.lock` 零变更单门：`libra diff -s --exit-code -- Cargo.toml Cargo.lock`
-- [ ] `Cargo.toml` 版本一致单门（先完整捕获 `libra show` 校验退出码，避免管道提前关闭触发 SIGPIPE）：
+- [x] 暂存区对 `Cargo.toml`/`Cargo.lock` 零变更单门：`libra diff -s --exit-code --cached -- Cargo.toml Cargo.lock`
+- [x] 工作区对 `Cargo.toml`/`Cargo.lock` 零变更单门：`libra diff -s --exit-code -- Cargo.toml Cargo.lock`
+- [x] `Cargo.toml` 版本一致单门（先完整捕获 `libra show` 校验退出码，避免管道提前关闭触发 SIGPIPE）：
   ```bash
   set -euo pipefail
   # CPS08_MEGA2_SHA="<取自实施证据汇总 CPS-08 mega2 发布提交 SHA>"
@@ -2612,7 +2612,7 @@ done
   [ -n "$ver_base" ] && [ "$ver_base" = "$ver_head" ] || { echo "FAIL: Cargo.toml version changed (${ver_base} -> ${ver_head})"; exit 1; }
   echo "OK: Cargo.toml version unchanged (${ver_head})"
   ```
-- [ ] `Cargo.lock` `mega2` 包版本一致单门（先完整捕获 `libra show` 校验退出码，避免管道提前关闭触发 SIGPIPE）：
+- [x] `Cargo.lock` `mega2` 包版本一致单门（先完整捕获 `libra show` 校验退出码，避免管道提前关闭触发 SIGPIPE）：
   ```bash
   set -euo pipefail
   # CPS08_MEGA2_SHA="<取自实施证据汇总 CPS-08 mega2 发布提交 SHA>"
@@ -2622,8 +2622,8 @@ done
   [ -n "$lock_base" ] && [ "$lock_base" = "$lock_head" ] || { echo "FAIL: Cargo.lock mega2 version changed (${lock_base} -> ${lock_head})"; exit 1; }
   echo "OK: Cargo.lock mega2 version unchanged (${lock_head})"
   ```
-- [ ] 人工核对 4 份文档中版本/tag/Release/D run ID 相互一致
-- [ ] 人工核对 4 份文档新增记录无未脱敏凭据
+- [x] 人工核对 4 份文档中版本/tag/Release/D run ID 相互一致
+- [x] 人工核对 4 份文档新增记录无未脱敏凭据
 
 **Dependencies:** `CPS-08`
 
@@ -2739,12 +2739,12 @@ done
 
 ## 兼容与文档收口
 
-- [ ] `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 已成对同步：祖先链并集增量语义、EUID 校验与遗留非 `/` 键规则、`authz_audit` 多仓投影与历史多仓基线 `Match` 伴随 `role_differences` 解读指引、全部 review 活动写路由（`preview`/`tag`/`artifacts`/`merge-queue`/`buck` `EditChangeList`）与 6 域 23 处 `ensure_admin`（18 `LoginUser` + 5 `WriteActor`）映射及 `DEFER-CPS-03..05` 边界。
-- [ ] `docs/refactoring/contract.md` 已同步 `RequestScope`、缓存同步引擎、`authorize_http_action`、`decide_queue_execution` 路径化与 `ensure_admin_with_scope`。
-- [ ] `docs/errors.md` 与 `docs/errors.en.md` 已核对（复用既有 `400`/`401`/`403`/`410` 错误映射；若执行期新增文案则成对同步）。
-- [ ] review 与 storage-only 双形态运行时 `/api/openapi.json` 已核对。
-- [ ] `config/config-review.toml` 正向断言 `enforcement = "off"` 并通过 `cargo run -p mega2 -- --config config/config-review.toml config validate`。
-- [ ] [`plan-status.md`](plan-status.md)、[`README.md`](README.md) 与 [`plan-long.md`](plan-long.md)（`SB-02`）已同步本计划终态。
+- [x] `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 已成对同步：祖先链并集增量语义、EUID 校验与遗留非 `/` 键规则、`authz_audit` 多仓投影与历史多仓基线 `Match` 伴随 `role_differences` 解读指引、全部 review 活动写路由（`preview`/`tag`/`artifacts`/`merge-queue`/`buck` `EditChangeList`）与 6 域 23 处 `ensure_admin`（18 `LoginUser` + 5 `WriteActor`）映射及 `DEFER-CPS-03..05` 边界。
+- [x] `docs/refactoring/contract.md` 已同步 `RequestScope`、缓存同步引擎、`authorize_http_action`、`decide_queue_execution` 路径化与 `ensure_admin_with_scope`。
+- [x] `docs/errors.md` 与 `docs/errors.en.md` 已核对（复用既有 `400`/`401`/`403`/`410` 错误映射；若执行期新增文案则成对同步）。
+- [x] review 与 storage-only 双形态运行时 `/api/openapi.json` 已核对。
+- [x] `config/config-review.toml` 正向断言 `enforcement = "off"` 并通过 `cargo run -p mega2 -- --config config/config-review.toml config validate`。
+- [x] [`plan-status.md`](plan-status.md)、[`README.md`](README.md) 与 [`plan-long.md`](plan-long.md)（`SB-02`）已同步本计划终态。
 
 ## 实施证据汇总
 
@@ -2780,7 +2780,8 @@ done
 | `CPS-07` | `2026-12-02 16:03:13 UTC` | `PASS`（0 P0 / 0 P1） | `group_permission::tests` 6/6、`admin_router::tests` 4/4（3 站三态）、`group_router::tests` 1/1（9 站三态）、`push_queue_router::tests` 8/8（6 站三态）、`repo_router::tests` 5/5（`WriteActor` 三态）、`commit_router::tests` 5/5（`WriteActor` 三态）、`webhook_router::tests` 5/5（3 站 `WriteActor` 三态），全零 ignored；`GC-11` `group_permission.rs` full rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `docs/manual/authz{,.en}.md` 与 `docs/refactoring/contract.md` 已同步 | `3377234fa624ab3dadd7ba9a611a2196cc4e1cbe` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 | `CPS-30` | `2026-12-02 16:07:59 UTC` | `PASS`（0 P0 / 0 P1） | `api::api_router::tests` 2/2（0 ignored，含新 `review_path_provision_returns_404` 与既有 `bots_routes_are_404`）、`path_provision_is_storage_only` 1/1（0 ignored）；`GC-11` `--diff-base 3377234 src/api/api_router.rs` rc=0；`CARD_BASE` diff 零新增 ignore/soft-skip；`fmt --check` 与 `clippy --all-targets --all-features -D warnings` 0 warnings | `N/A`（纯测试守卫，无生产/公开行为改动） | `2f071c49c0f06221afc7c6980ba82b09fb5d43cb` | `REL-CPS-01` G-12 不推送窗口成员卡（`N/A`，待 `CPS-08` 统一推送发版） |
 | `CPS-14` | `2026-12-02 16:11:06 UTC` | `PASS`（0 P0 / 0 P1） | `rg -q '^\s*enforcement\s*=\s*"off"\s*$' config/config-review.toml` OK；`cargo run -p mega2 -- --config config/config-review.toml config validate` 输出 `config valid`（exit 0）；`tp06_gone_handlers_return_410` 1/1、`review_path_provision_returns_404` 1/1、`path_provision_is_storage_only` 1/1（均 0 ignored）。**`ADR-CPS-04` 8 表面书面兼容审计结论：** ① `off`/`shadow`/`enforce`：默认 `config-review.toml` 实测维持 `"off"`（既有部署零回归），`shadow` 仅增 `authz_would_deny` 观测不拒请求，`enforce` 获收口保护；② `/.mega_cedar.json` `repos` 校验：缺失/非字符串/非法 `euid` 返 `BuilderError::InvalidUid` 并保留上一有效快照，`/` 开头校验合法规范路径，遗留非 `/` 键向后兼容解析并打 `authz_legacy_non_canonical_repo_key_ignored` 跳过索引；③ `authz_audit` `RoleProjection`：`subrepo_roles` 带 `#[serde(default)]` 兼容历史已批准 `BaselineArtifact` 反序列化，存量根仓快照 `compare` 零变化，历史含非根管理员基线在快照未变时产生 `DiffVerdict::Match` 伴随非空 `role_differences` 与 `closure_count` 降低已在 `docs/manual/authz{,.en}.md` 书面说明属预期根投影收窄；④ `ensure_admin` 6 域 23 处：`off`/`shadow` 保持旧 `check_is_admin` 判定不变，`enforce` 统一收口至根仓 `AddAdmin`（已 34 用例验证）；⑤ `artifacts_router`：移除二次解码在 review/`trunk` 双形态对非法与双重编码（如 `%252e%252e`）改返 `400` 属安全缺陷收口，合法单次编码（`org%2Fproject`）与 `artifact_sets.repo` 无前导 `/` 数据库键零变化；⑥ 认证与授权边界：`/cl/*` 维持 `OptionalSessionUser`/`LoginUser`，各写门与 23 处 `ensure_admin`（5 处 `WriteActor`：`commit_router.rs` `PUT /commits/{sha}/binding`、`repo_router.rs` `POST /clone`、`webhook_router.rs` `POST`/`GET /webhooks` 与 `DELETE /webhooks/{id}`；18 处 `LoginUser`：`admin_router` 3、`group_router` 9、`push_queue_router` 6）全部维持先 `401` 后 `403`；⑦ `buck_router` 4 写路由（`/start`、`/manifest`、`/file`、`/complete`）：均按 `EditChangeList` 在 `enforce` 新增 `403`（`/start` 防死 Draft CL），`off`/`shadow` 零变化；⑧ 退役与隔离：`merge-queue` `/cancel-all` 与 `/remove/{cl_link}` 维持 `410 Gone`，review 未挂载 `POST /api/v1/path/provision` 维持真实 HTTP `404` 与 OpenAPI 隔离。**汇总裁决：全部 8 表面均满足向后兼容与安全收口要求，书面确认 `REL-CPS-01` 适用 `patch` 版本增量，放行 `CPS-08`。** | 审计证据写入本计划「实施证据汇总」（无代码与配置改动） | `1c4a209e7e86c6046296644f57dde3fd301ff551`（经 `4c92072648e16bc6dfd15e25b1d68df6910ecd99` 合入 `main`） | `no-release`（发版前独立审计卡，供 `CPS-08` 消费） |
-| `CPS-08` | `2026-12-02 22:18:00 UTC` | `PASS`（0 P0 / 0 P1，本地 C 门） | ER-08 parity 核验唯一版本面 `Cargo.toml`（`0.45.2 -> 0.45.3`）且 `Cargo.lock` 仅 `mega2` 刷新（`cargo update --offline --workspace`，零依赖变化）；`3d836c2a..HEAD` 静态 diff 零新增 ignore/soft-skip；`cargo +nightly fmt --all --check` exit 0；`cargo clippy --all-targets --all-features -- -D warnings` 0 warnings；`cargo build` 与 `cargo build --tests` 均 0 warnings；双形态运行时 `GET /api/openapi.json` 实测 `review` 92 路径（`/api/v1/path/provision` 缺席、全部写路由齐备）与 `storage-only` 34 路径（`/api/v1/path/provision` 在列）均 HTTP 200；`source .env.test && cargo test --all`（`MEGA2_IT_SKIP_GIT_CLI` 未设置）**exit 0：24 targets / 3,990 passed / 0 failed / 3 ignored（严格等于 `CARD_BASE` 基线 3）** | 仅发布记账 3 文档 + 版本面 2 文件（共 5 文件），无新产品代码 | 本地提交（推送后由 `CPS-09` 回填完整 SHA 与 D 门） | `v0.45.3` 本地 C 门全绿；待 `megaui` `ci.yml` `46973015149` 绿灯后推送 `origin/main` 并执行双仓 tag / Release / D 门 |
+| `CPS-08` | `2026-12-05 00:32:50 UTC` | `PASS`（0 P0 / 0 P1，本地 C 门与双仓远端 D 门全绿） | ER-08 parity 核验唯一版本面 `Cargo.toml`（`0.45.2 -> 0.45.3`）且 `Cargo.lock` 仅 `mega2` 刷新（`0d0542de9194`，bump 后本地完整 C 门 24 targets / 3,990 passed / 0 failed / 3 ignored，双形态 `/api/openapi.json` review=92 / storage-only=34）；其后同步上游 typed traces（`4430990cca1d`）并修复 CI 稳定性与测试边界（`7219499e2785`、`a6ed8bf2b0d6`、`fb851012a2b9`、`cc41d8f500d0`、`8e022a7ec918`、`6f6936273df1`、`8dc872acfd73`、`cf609cccb213` 含删除遗留目录 `plan-20260920.md（本文件）§已删除工件`），版本保持 `0.45.3`；远端门禁在冻结 `MEGA2_VERIFIED_SHA = cf609cccb213df24618c37cec550c983053ed645` 全部变绿 | 发布记账 3 文档 + 版本面 2 文件（`0d0542de9194`），两仓人工 5 段式 GitHub Release（禁用 `--generate-notes`）已核对 | `mega2`: `cf609cccb213df24618c37cec550c983053ed645`（bump 提交 `0d0542de9194157f05aa1b8160555e3fbdcf7ca9`）；`megaui`: `3f33e7690d35bac78955e4f816a0d3dd619fe02c` | **版本 `v0.45.3`** — **`gitmono-dev/mega2`**：`repository-gates.yml` run `47410794937` (`success`)、`mono-engine-deploy.yml` run `47410794939` (`success`)、本地+远端两步解引用标注 tag `v0.45.3`（`tag_sha=e5c1b6825b08f01e7867ba03c4259aa1282f4b2e` -> `peeled=cf609cccb213df24618c37cec550c983053ed645`）、人工 Release `https://github.com/gitmono-dev/mega2/releases/tag/v0.45.3`、`docker.yml` run `47453208033` (`success`：`release-gate` / `arm64` / `amd64` / `docker` 全绿)；**`gitmono-dev/megaui`**：`ci.yml` run `47002280303` (`success`)、本地+远端两步解引用标注 tag `v0.45.3`（`tag_sha=897648eeac8255508f0fa89ee3ab825d3c93c323` -> `peeled=3f33e7690d35bac78955e4f816a0d3dd619fe02c`）、人工 Release `https://github.com/gitmono-dev/megaui/releases/tag/v0.45.3`、`docker.yml` run `47453225616` (`success`：`release-gate` / `amd64` / `arm64` / `docker` 全绿) |
+| `CPS-09` | `2026-12-05 01:15:45 UTC` | `PASS`（0 P0 / 0 P1） | ER-08 parity 核验唯一版本面 `Cargo.toml`（`0.45.3`）；最终树 5 门 C 全绿：`cargo +nightly fmt --all --check` exit 0、`cargo clippy --all-targets --all-features -- -D warnings` 0 warnings、`source .env.test && cargo test --all`（`MEGA2_IT_SKIP_GIT_CLI` 未设置）**exit 0：24 targets / 4,061 passed / 0 failed / 3 ignored（严格等于 `CARD_BASE` 基线 3）**、`cargo build` 与 `cargo build --tests` 均 0 warnings；精确 4 文件暂存守卫、`Cargo.toml`/`Cargo.lock` 暂存区与工作区零变更及相对 `CPS08_MEGA2_SHA = cf609cccb213df24618c37cec550c983053ed645` 版本一致（`0.45.3`）四项单门全过；4 份文档版本/tag/Release/D run ID 交叉核对一致且零未脱敏凭据 | 精确 4 文档同步：`docs/plan/plan-20261201-cedar-path-scope-authz.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`、`docs/plan/plan-long.md`（`SB-02`）；全部 30 卡均达 `done / complete`，关闭 `DEFER-UN-01`/`DEFER-BRH-01`，收口 `DEFER-BRH-02` 写入口并移交 `DEFER-CPS-01`，交付 `DEP-CPS-02` 解除 `DEP-SPB-01`/`02` | 本提交（组外终态仅证据收口，不修改版本面） | `N/A`（无版本收口；自身 `main` 推送 D 门按终止链末端提交例外留待下一次 `plan-status.md` 例行同步补记） |
 
 ## Review log
 
@@ -2819,14 +2820,14 @@ Result 只允许 `PASS` 或 `FAIL`。`FAIL` 必须列出 P0/P1 条目并在下�
 
 计划只有在以下条件全部满足后才能标记完成：
 
-- [ ] 全部 30 张任务卡满足粒度规则 `G-01..G-13`（G-13 不适用）：无未登记 `L` 例外、无 `XL` 卡、无碎片卡、写集冲突均已消解，「任务卡粒度审计表」与各卡 `Granularity` 行逐字段一致。
-- [ ] 全部非延后任务的 acceptance criteria 已满足，且 `Lifecycle=done` **且** `Acceptance=complete`（ER-04）。
-- [ ] 全部任务的 Verification 命令均已运行并严格满足「Verification 判定口径」（本计划新增 `(new)` 用例与全部卡内 focused `cargo test` 非零通过、`0 failed` 且静态核验零新增软跳过、`MEGA2_IT_SKIP_GIT_CLI` 未设置或为 `0`、零新增 `#[ignore]`、默认特性 `--all` `ignored == 3 == CARD_BASE` 基线并在「实施证据汇总」如实记录；静态守卫、配置校验与人工核对项按各自声明判据通过）。
-- [ ] **计划完成门 / 全量收口门：** 在 `CPS-08` bump 后最终待提交树（及 `CPS-09` 推送 `main` 前）`cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`source .env.test && cargo test --all`（遵循「Verification 判定口径」核对 `exit 0`、`0 failed`、`MEGA2_IT_SKIP_GIT_CLI` 未设/为 `0`、默认特性 `ignored == 3` 及 diff 零新增软跳过）、`cargo build`、`cargo build --tests`（均须 `0 errors / 0 warnings` 且不新增 crate 级 `#[allow(...)]`）与双形态运行时 `/api/openapi.json` 全绿。
-- [ ] 每张卡的 `Rollback mode` 已验证或已登记不可验证原因（如 `immutable-release` / `forward-only`）。
-- [ ] 成对双语用户手册（`docs/manual/authz.md`、`docs/manual/authz.en.md`）与 `docs/refactoring/contract.md` 已同步。
-- [ ] 代码 review 最终结论为 `PASS`，P0/P1 全部关闭。
-- [ ] `CPS-14` 经 `ADR-CPS-04` 8 表面兼容审计确认 `patch` 足够，且 `CPS-08` 完成唯一双仓同版本 `patch` 发布、两仓本地与远端两步解引用标注 tag `v<version>` 一致、两仓人工 GitHub Release 与全部远端 D 门全绿（唯一 tag Docker D 不可延期）。
-- [ ] 本计划未新建证据文件或证据文件夹；全部验收摘要、提交 SHA、run ID 与发布证据均写在「实施证据汇总」内（`CPS-09` 自身 D 按终止链末端提交例外补记）。
-- [ ] 「修订历史」已记录全部规范性变更（G-09），带 UTC 秒级时间。
-- [ ] [`plan-status.md`](plan-status.md)、[`README.md`](README.md) 与 [`plan-long.md`](plan-long.md)（`SB-02`）已同步本计划最终状态与 `DEFER-UN-01`/`DEFER-BRH-02` 收口记录。
+- [x] 全部 30 张任务卡满足粒度规则 `G-01..G-13`（G-13 不适用）：无未登记 `L` 例外、无 `XL` 卡、无碎片卡、写集冲突均已消解，「任务卡粒度审计表」与各卡 `Granularity` 行逐字段一致。
+- [x] 全部非延后任务的 acceptance criteria 已满足，且 `Lifecycle=done` **且** `Acceptance=complete`（ER-04）。
+- [x] 全部任务的 Verification 命令均已运行并严格满足「Verification 判定口径」（本计划新增 `(new)` 用例与全部卡内 focused `cargo test` 非零通过、`0 failed` 且静态核验零新增软跳过、`MEGA2_IT_SKIP_GIT_CLI` 未设置或为 `0`、零新增 `#[ignore]`、默认特性 `--all` `ignored == 3 == CARD_BASE` 基线并在「实施证据汇总」如实记录；静态守卫、配置校验与人工核对项按各自声明判据通过）。
+- [x] **计划完成门 / 全量收口门：** 在 `CPS-08` bump 后最终待提交树（及 `CPS-09` 推送 `main` 前）`cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`source .env.test && cargo test --all`（遵循「Verification 判定口径」核对 `exit 0`、`0 failed`、`MEGA2_IT_SKIP_GIT_CLI` 未设/为 `0`、默认特性 `ignored == 3` 及 diff 零新增软跳过）、`cargo build`、`cargo build --tests`（均须 `0 errors / 0 warnings` 且不新增 crate 级 `#[allow(...)]`）与双形态运行时 `/api/openapi.json` 全绿。
+- [x] 每张卡的 `Rollback mode` 已验证或已登记不可验证原因（如 `immutable-release` / `forward-only`）。
+- [x] 成对双语用户手册（`docs/manual/authz.md`、`docs/manual/authz.en.md`）与 `docs/refactoring/contract.md` 已同步。
+- [x] 代码 review 最终结论为 `PASS`，P0/P1 全部关闭。
+- [x] `CPS-14` 经 `ADR-CPS-04` 8 表面兼容审计确认 `patch` 足够，且 `CPS-08` 完成唯一双仓同版本 `patch` 发布、两仓本地与远端两步解引用标注 tag `v<version>` 一致、两仓人工 GitHub Release 与全部远端 D 门全绿（唯一 tag Docker D 不可延期）。
+- [x] 本计划未新建证据文件或证据文件夹；全部验收摘要、提交 SHA、run ID 与发布证据均写在「实施证据汇总」内（`CPS-09` 自身 D 按终止链末端提交例外补记）。
+- [x] 「修订历史」已记录全部规范性变更（G-09），带 UTC 秒级时间。
+- [x] [`plan-status.md`](plan-status.md)、[`README.md`](README.md) 与 [`plan-long.md`](plan-long.md)（`SB-02`）已同步本计划最终状态与 `DEFER-UN-01`/`DEFER-BRH-02` 收口记录。
