@@ -836,7 +836,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 在**生产编译模块** `src/contract/policy/guard/cedar_guard.rs`（与 `CPS-10` 的 `authorize_http_action` 同文件，绝不放入仅 `#[cfg(test)]` 编译的 `http_enforcement.rs`）落地全仓唯一纯同步三方交集求值器 `pub(crate) fn evaluate_delegated_bot_action(snapshot: Option<&EntitySnapshot>, ctx: &DelegatedBotContext, action: ActionEnum, target_path: &str) -> Result<(), ApiError>`：① 核验 `ServicePrincipal::<bot_slug>` Cedar 策略上限（复用 `CPS` `OnceLock` 静态引擎，仅 `viewRepo`/`collaborateChangeList` 可过）；② 核验 `ctx.request_scope.allows(action, target_path)`（复用 `CPS-03` `CanonicalPathPrefix` 组件边界匹配）；③ 核验 `CPS-02` 祖先链解析 + `CPS-16` `evaluate_additive_path_action(snapshot, User::<delegator_username>, action, target_path)` 实时委托人权限（缺快照或任一失败均 fail-closed 返 `403`）；在 `cedar_guard` 中间件先于 `OptionalSessionUser` 检测 `DelegatedBotContext` 并对 `/cl/{link}/*` 解析出的 CL 路径调用该函数（`UnknownLink` fail-closed 返 `403`）。
 
@@ -853,20 +853,20 @@
 
 **Acceptance criteria:**
 
-- [ ] `cedar_guard.rs` 导出生产可见的纯同步 `evaluate_delegated_bot_action`（在无 `--tests` 的 `cargo build -p mega2` 中可被下游路由干净编译调用）
-- [ ] `evaluate_delegated_bot_action` 仅在 `ServicePrincipal` 策略上限、`RequestScope`（action + 组件边界前缀）与 `delegator_username` 实时祖先链 Cedar 权限三者全部满足时返回 `Ok(())`
-- [ ] 即使 `delegator_username` 为根仓 `admin`，动作超出 `ServicePrincipal` 上限或路径越界（如 `/app` vs `/app2`）一律返回 `403 Forbidden`
-- [ ] 按 `plan-template.md:256` 明确断言并记录：本卡不引入 `permit-all` 策略，且 `delegator_username` 在当前 `EntitySnapshot` 被撤权或空 `EntityStore` / 空快照时一律 fail-closed 返回 `403 Forbidden`
-- [ ] `cedar_guard` 检测到 `DelegatedBotContext` 时直接走 `evaluate_delegated_bot_action`，绝不回落解析人类 `OptionalSessionUser` 或匿名主体
-- [ ] `cedar_guard` 在 Bot 请求指向 `UnknownLink`（不存在 CL 或查库失败）时 fail-closed 返回 `403 Forbidden`
-- [ ] 无 `DelegatedBotContext` 的人类请求在 `cedar_guard` 中的三态（`off`/`shadow`/`enforce`）行为 100% 零回归
-- [ ] （ER-06 强制门，不计入 AC 上限）同卡成对更新 `docs/manual/authz.md` 与 `docs/manual/authz.en.md`，登记 `cedar_guard.rs::evaluate_delegated_bot_action` 三方交集求值流程、空快照 fail-closed 前提与组件边界隔离示例
+- [x] `cedar_guard.rs` 导出生产可见的纯同步 `evaluate_delegated_bot_action`（在无 `--tests` 的 `cargo build -p mega2` 中可被下游路由干净编译调用）
+- [x] `evaluate_delegated_bot_action` 仅在 `ServicePrincipal` 策略上限、`RequestScope`（action + 组件边界前缀）与 `delegator_username` 实时祖先链 Cedar 权限三者全部满足时返回 `Ok(())`
+- [x] 即使 `delegator_username` 为根仓 `admin`，动作超出 `ServicePrincipal` 上限或路径越界（如 `/app` vs `/app2`）一律返回 `403 Forbidden`
+- [x] 按 `plan-template.md:256` 明确断言并记录：本卡不引入 `permit-all` 策略，且 `delegator_username` 在当前 `EntitySnapshot` 被撤权或空 `EntityStore` / 空快照时一律 fail-closed 返回 `403 Forbidden`
+- [x] `cedar_guard` 检测到 `DelegatedBotContext` 时直接走 `evaluate_delegated_bot_action`，绝不回落解析人类 `OptionalSessionUser` 或匿名主体
+- [x] `cedar_guard` 在 Bot 请求指向 `UnknownLink`（不存在 CL 或查库失败）时 fail-closed 返回 `403 Forbidden`
+- [x] 无 `DelegatedBotContext` 的人类请求在 `cedar_guard` 中的三态（`off`/`shadow`/`enforce`）行为 100% 零回归
+- [x] （ER-06 强制门，不计入 AC 上限）同卡成对更新 `docs/manual/authz.md` 与 `docs/manual/authz.en.md`，登记 `cedar_guard.rs::evaluate_delegated_bot_action` 三方交集求值流程、空快照 fail-closed 前提与组件边界隔离示例
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib contract::policy::guard::cedar_guard::tests`（新增 `(new)` 测试覆盖三方交集 8 种正反组合、`/app` vs `/app2` 边界、委托人实时撤权、无 `permit-all` 与空 `EntityStore` fail-closed、`UnknownLink` `403` 与人类三态零回归）
-- [ ] `cargo build -p mega2`（确认生产目标在非 `cfg(test)` 下干净编译 `evaluate_delegated_bot_action` 零警告）
-- [ ] 执行「全局 `GC-11` 生产区 panic 守卫」：参数 `src/contract/policy/guard/cedar_guard.rs`（实测既有基线全文件 `rc=0`）
+- [x] `source .env.test && cargo test -p mega2 --lib contract::policy::guard::cedar_guard::tests`（新增 `(new)` 测试覆盖三方交集 8 种正反组合、`/app` vs `/app2` 边界、委托人实时撤权、无 `permit-all` 与空 `EntityStore` fail-closed、`UnknownLink` `403` 与人类三态零回归）
+- [x] `cargo build -p mega2`（确认生产目标在非 `cfg(test)` 下干净编译 `evaluate_delegated_bot_action` 零警告）
+- [x] 执行「全局 `GC-11` 生产区 panic 守卫」：参数 `src/contract/policy/guard/cedar_guard.rs`（实测既有基线全文件 `rc=0`）
 
 **Dependencies:** `SPB-10`
 
@@ -1533,7 +1533,7 @@
 ## 兼容与文档收口
 
 - [x] `docs/configuration.md` 与 `docs/configuration.zh.md` 已同卡成对同步 `[bot_auth]` 配置项、固定 60s TTL、2 槽轮换及热重载重启字段（`SPB-01`、`SPB-09`）。
-- [ ] `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 已同卡成对同步 `ServicePrincipal`、`maintainers` 对称 `collaborateChangeList` 与 `cedar_guard.rs` 三方交集求值模型（`SPB-02`、`SPB-11`）。
+- [x] `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 已同卡成对同步 `ServicePrincipal`、`maintainers` 对称 `collaborateChangeList` 与 `cedar_guard.rs` 三方交集求值模型（`SPB-02`、`SPB-11`）。
 - [x] `docs/errors.md` 与 `docs/errors.en.md` 已同卡成对同步 Bot 断言 `401`/`403` 错误语义与优先级（`SPB-03`）。
 - [ ] `docs/refactoring/{contract,traces,integration}.md` 已分别同步全局最外层 28 路由白名单（含 `/api/v1/lfs/*` 拦截）、Traces 同形 `404` 委托读（撤权 ≤ `60 + 2 * max_skew_secs`）与 `spb.audit.v1` 同事务原子双主体写审计 + 最外层统一 `403` 拒审契约（`SPB-10`、`SPB-05`、`SPB-06`）。
 - [ ] `docs/plan/plan-long.md`（`SB-02`）、`docs/plan/plan-status.md` 与 `docs/plan/README.md` 已同步终态（`SPB-08`）。
@@ -1550,8 +1550,8 @@
 | `SPB-09` | `in-progress` / `locally-accepted` | `31bed43d48de`（本地签名提交，`CARD_BASE=e4932a1738f3`） | `config::reload::tests` 21/0/0；A 组 `config validate --deny-warnings`（config/config-review）全通过 + 坏配置 `rc=1` 零密钥泄露；`GC-11` `reload.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 01:38:01 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/configuration.{md,zh.md}` | `SPB-07` |
 | `SPB-02` | `in-progress` / `locally-accepted` | `eb8876c13a0d`（本地签名提交，`CARD_BASE=31bed43d48de`） | `contract::policy::` 301/0/0（新增 Cedar Validator、ServicePrincipal 14 项独占拒绝、人类 `collaborateChangeList` 对称、空 `EntityStore` fail-closed、零 `UnprotectedRequest` 回退）；`GC-11` `mod.rs`/`cedar_guard.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 01:46:08 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/manual/authz.{md,en.md}` | `SPB-07` |
 | `SPB-03` | `in-progress` / `locally-accepted` | `a8b16b18fddb`（本地签名提交，`CARD_BASE=eb8876c13a0d`） | `bot_assertion::tests` 5/0/0、`contract::policy::` 306/0/0（覆盖主/备 `kid` 黄金向量、4096B、凭据互斥、`enabled=false`/trunk `401`、精确双倍 skew 边界、`DEP-SPB-06` 6 项严格上限、空 `scopes` `401` 与未知 `scopes` `403`）；`GC-11` `bot_assertion.rs`/`mod.rs` `rc=0`；静态 diff+新文件守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 02:00:12 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/errors.{md,en.md}` | `SPB-07` |
-| `SPB-10` | `in-progress` / `locally-accepted` | 本卡本地提交（G-12 不推送窗口，`CARD_BASE=a8b16b18fddb`） | `bot_assertion::tests` 6/0/0、`server::http_server::tests` 42/0/0、`api::` 616/0/1（基线守恒）；双形态运行时 `/api/openapi.json`（review 92 / storage-only 34 paths）；完整 Git+LFS smoke（`PASS: HTTP LFS push and clone`，`10 passed, 0 failed`）；`GC-11` `bot_assertion.rs`/`http_server.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 02:14:42 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/refactoring/contract.md` | `SPB-07` |
-| `SPB-11` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
+| `SPB-10` | `in-progress` / `locally-accepted` | `928abddfa9f8`（本地签名提交，`CARD_BASE=a8b16b18fddb`） | `bot_assertion::tests` 6/0/0、`server::http_server::tests` 42/0/0、`api::` 616/0/1（基线守恒）；双形态运行时 `/api/openapi.json`（review 92 / storage-only 34 paths）；完整 Git+LFS smoke（`PASS: HTTP LFS push and clone`，`10 passed, 0 failed`）；`GC-11` `bot_assertion.rs`/`http_server.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 02:14:42 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/refactoring/contract.md` | `SPB-07` |
+| `SPB-11` | `in-progress` / `locally-accepted` | 本卡本地提交（G-12 不推送窗口，`CARD_BASE=928abddfa9f8`） | `cedar_guard::tests` 35/0/0（三方交集 8 组合、`/app` vs `/app2`、撤权、空快照、`UnknownLink` 403、Bot 零触发 `OptionalSessionUser`、人类三态零回归）；`cargo build -p mega2` 0 警告；`GC-11` `cedar_guard.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 02:25:59 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/manual/authz.{md,en.md}` | `SPB-07` |
 | `SPB-04` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
 | `SPB-12` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
 | `SPB-13` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |

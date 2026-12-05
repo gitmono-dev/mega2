@@ -18,6 +18,7 @@ use crate::{
         builder::EntitySnapshot,
         context::evaluate_additive_path_action,
         enforcement::{Enforcement, EnforcementDecision, decide},
+        guard::bot_assertion::{DelegatedBotContext, RESERVED_ANONYMOUS_USER},
         scope::RequestScope,
         util::SaturnEUid,
     },
@@ -450,6 +451,121 @@ where
     }
 }
 
+/// Single authoritative pure-synchronous three-way intersection evaluator for
+/// delegated service-principal bots (`ADR-SPB-02`, `SPB-11`).
+///
+/// Permits `action` on `target_path` **if and only if** all three independent
+/// gates hold simultaneously:
+/// 1. `ServicePrincipal::<bot_slug>` passes the static Cedar policy ceiling
+///    (reusing the `OnceLock` cached engine; only `viewRepo` and
+///    `collaborateChangeList` can pass);
+/// 2. `ctx.request_scope.allows(action, target_path)` passes (action allowlist
+///    and `CPS` `CanonicalPathPrefix` component-boundary match);
+/// 3. `User::<delegator_username>` passes live additive ancestor-chain Cedar
+///    evaluation (`evaluate_additive_path_action`) against `snapshot`.
+///
+/// Missing or empty `EntitySnapshot`, `UnprotectedRequest`, anonymous
+/// delegators, invalid paths, or any Cedar engine error fail closed with `403`.
+pub(crate) fn evaluate_delegated_bot_action(
+    snapshot: Option<&EntitySnapshot>,
+    ctx: &DelegatedBotContext,
+    action: ActionEnum,
+    target_path: &str,
+) -> Result<(), ApiError> {
+    let action_name = action.to_string();
+    let deny = |reason: &'static str| {
+        authorization_denied(
+            &ctx.bot_slug,
+            &action_name,
+            MegaError::Other(format!("delegated bot authorization denied: {reason}")),
+        )
+    };
+
+    if action == ActionEnum::UnprotectedRequest {
+        return Err(deny("unprotected_action_disallowed"));
+    }
+
+    if ctx.delegator_username.trim().is_empty() || ctx.delegator_username == RESERVED_ANONYMOUS_USER
+    {
+        return Err(deny("invalid_delegator_principal"));
+    }
+
+    let Some(snapshot) = snapshot else {
+        return Err(deny("missing_authz_snapshot"));
+    };
+    if snapshot.store().is_empty() {
+        return Err(deny("empty_authz_store"));
+    }
+
+    // Gate 1: ServicePrincipal Cedar policy ceiling (cached OnceLock engine).
+    let Some((sp_principal, action_euid)) =
+        guard_euids("ServicePrincipal", &ctx.bot_slug, &action_name)
+    else {
+        return Err(deny("invalid_service_principal_euid"));
+    };
+    match evaluate_additive_path_action(snapshot, &sp_principal, &action_euid, target_path) {
+        Ok(true) => {}
+        Ok(false) | Err(_) => return Err(deny("service_principal_ceiling_denied")),
+    }
+
+    // Gate 2: Grant RequestScope (allowed actions + component-boundary path_prefixes).
+    if !ctx.request_scope.allows(action, target_path) {
+        return Err(deny("request_scope_denied"));
+    }
+
+    // Gate 3: Live delegator User additive ancestor-chain Cedar permissions.
+    let Some((user_principal, user_action_euid)) =
+        guard_euids("User", &ctx.delegator_username, &action_name)
+    else {
+        return Err(deny("invalid_delegator_euid"));
+    };
+    match evaluate_additive_path_action(snapshot, &user_principal, &user_action_euid, target_path) {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(deny("delegator_cedar_denied")),
+        Err(error) => {
+            tracing::error!(
+                event = "authz_policy_engine_error",
+                bot_slug = %ctx.bot_slug,
+                delegator_username = %ctx.delegator_username,
+                action = %action_name,
+                error = %error,
+                "delegated bot policy evaluation error; failing closed"
+            );
+            Err(deny("policy_engine_error"))
+        }
+    }
+}
+
+/// Shared state-aware helper used by `cedar_guard` and allowlisted HTTP routers
+/// (`SPB-11` / `SPB-04` / `SPB-12` / `SPB-13`): verifies runtime
+/// `cedar.enforcement == "enforce"` and non-dirty `SharedEntityStore` before
+/// delegating to [`evaluate_delegated_bot_action`].
+pub(crate) fn authorize_delegated_bot_in_state(
+    state: &MonoApiServiceState,
+    ctx: &DelegatedBotContext,
+    action: ActionEnum,
+    target_path: &str,
+) -> Result<(), ApiError> {
+    let action_name = action.to_string();
+    let enforcement = Enforcement::parse(&state.storage.config().cedar.enforcement);
+    if enforcement != Some(Enforcement::Enforce) {
+        return Err(authorization_denied(
+            &ctx.bot_slug,
+            &action_name,
+            MegaError::Other("delegated bot requires cedar.enforcement = enforce".to_owned()),
+        ));
+    }
+    if state.entity_store.is_dirty() {
+        return Err(authorization_denied(
+            &ctx.bot_slug,
+            &action_name,
+            MegaError::Other("authorization store is dirty".to_owned()),
+        ));
+    }
+    let snapshot = state.entity_store.snapshot();
+    evaluate_delegated_bot_action(snapshot.as_deref(), ctx, action, target_path)
+}
+
 pub async fn cedar_guard(
     State(state): State<MonoApiServiceState>,
     scope: Option<Extension<RequestScope>>,
@@ -472,6 +588,25 @@ pub async fn cedar_guard(
     // Skip authorization for unprotected requests
     if action.eq(&ActionEnum::UnprotectedRequest) {
         tracing::debug!("Unprotected request for path: {}", request_path);
+        return Ok(next.run(req).await);
+    }
+
+    // Delegated Bot branch (SPB-11): intercept before human session resolution
+    // so a Bot request never falls back to OptionalSessionUser or anonymous.
+    if let Some(bot_ctx) = req.extensions().get::<DelegatedBotContext>().cloned() {
+        let resource = resolve_guard_resource(&state, &link).await;
+        match resource {
+            GuardResource::UnknownLink(_) => {
+                return Err(authorization_denied(
+                    &bot_ctx.bot_slug,
+                    &action.to_string(),
+                    MegaError::Other("delegated bot target CL link not found".to_owned()),
+                ));
+            }
+            GuardResource::Path(target_path) => {
+                authorize_delegated_bot_in_state(&state, &bot_ctx, action, &target_path)?;
+            }
+        }
         return Ok(next.run(req).await);
     }
 
@@ -1445,6 +1580,275 @@ mod tests {
                 &empty_scope,
             )
             .is_ok()
+        );
+    }
+
+    fn make_bot_ctx(
+        delegator: &str,
+        scopes: &[crate::contract::policy::guard::bot_assertion::BotScope],
+        prefixes: &[&str],
+    ) -> DelegatedBotContext {
+        use std::collections::HashSet;
+
+        use crate::contract::policy::scope::CanonicalPathPrefix;
+
+        let scope_set: HashSet<_> = scopes.iter().copied().collect();
+        let allowed_actions: HashSet<_> = scopes.iter().map(|s| s.cedar_action()).collect();
+        let path_prefixes: Vec<_> = prefixes
+            .iter()
+            .map(|p| CanonicalPathPrefix::new(p).expect("canonical test prefix"))
+            .collect();
+        let request_scope = RequestScope::restricted(allowed_actions, path_prefixes.clone());
+        DelegatedBotContext {
+            jti: "jti-spb11-test".to_string(),
+            bot_id: "bot-spb11".to_string(),
+            bot_slug: "review-bot".to_string(),
+            delegator_username: delegator.to_string(),
+            grant_id: "grant-spb11".to_string(),
+            scopes: scope_set,
+            path_prefixes,
+            request_scope,
+            iat: 1_796_400_000,
+            exp: 1_796_400_060,
+            kid: "k1".to_string(),
+        }
+    }
+
+    #[test]
+    fn spb11_evaluate_delegated_bot_action_three_way_intersection_matrix() {
+        use crate::contract::policy::{
+            entitystore::SharedEntityStore, guard::bot_assertion::BotScope,
+        };
+
+        // Snapshot where:
+        // - root-admin is root admin (inherits matainer -> reader)
+        // - app-maint is maintainer ONLY on /app (private)
+        // - root-reader is reader on / (private)
+        // - revoked-user has no roles anywhere
+        let json = serde_json::json!({
+            "users": {
+                r#"User::"root-admin""#: { "euid": r#"User::"root-admin""#, "parents": [r#"UserGroup::"admin""#] },
+                r#"User::"app-maint""#: { "euid": r#"User::"app-maint""#, "parents": [r#"UserGroup::"app_maint""#] },
+                r#"User::"root-reader""#: { "euid": r#"User::"root-reader""#, "parents": [r#"UserGroup::"reader""#] },
+                r#"User::"revoked-user""#: { "euid": r#"User::"revoked-user""#, "parents": [] }
+            },
+            "user_groups": {
+                r#"UserGroup::"admin""#: { "euid": r#"UserGroup::"admin""#, "parents": [r#"UserGroup::"matainer""#] },
+                r#"UserGroup::"matainer""#: { "euid": r#"UserGroup::"matainer""#, "parents": [r#"UserGroup::"reader""#] },
+                r#"UserGroup::"reader""#: { "euid": r#"UserGroup::"reader""#, "parents": [] },
+                r#"UserGroup::"app_maint""#: { "euid": r#"UserGroup::"app_maint""#, "parents": [r#"UserGroup::"app_reader""#] },
+                r#"UserGroup::"app_reader""#: { "euid": r#"UserGroup::"app_reader""#, "parents": [] }
+            },
+            "repos": {
+                r#"Repository::"/""#: {
+                    "euid": r#"Repository::"/""#,
+                    "is_private": true,
+                    "admins": r#"UserGroup::"admin""#,
+                    "maintainers": r#"UserGroup::"matainer""#,
+                    "readers": r#"UserGroup::"reader""#,
+                    "parents": []
+                },
+                r#"Repository::"/app""#: {
+                    "euid": r#"Repository::"/app""#,
+                    "is_private": true,
+                    "admins": r#"UserGroup::"admin""#,
+                    "maintainers": r#"UserGroup::"app_maint""#,
+                    "readers": r#"UserGroup::"app_reader""#,
+                    "parents": []
+                }
+            },
+            "changelists": {},
+            "issues": {}
+        });
+        let store = SharedEntityStore::new();
+        store.ensure(&json.to_string()).expect("build snapshot");
+        let snapshot = store.snapshot().expect("snapshot present");
+
+        // Case 1 (T/T/T): ceiling OK + scope OK + delegator OK -> Allow
+        let ctx_ok = make_bot_ctx(
+            "app-maint",
+            &[BotScope::CodeRead, BotScope::ClCollabWrite],
+            &["/app"],
+        );
+        assert!(
+            evaluate_delegated_bot_action(
+                Some(snapshot.as_ref()),
+                &ctx_ok,
+                ActionEnum::ViewRepo,
+                "/app/src/main.rs"
+            )
+            .is_ok()
+        );
+        assert!(
+            evaluate_delegated_bot_action(
+                Some(snapshot.as_ref()),
+                &ctx_ok,
+                ActionEnum::CollaborateChangeList,
+                "/app"
+            )
+            .is_ok()
+        );
+
+        // Case 2 (F/T/T): Even for root-admin with forged scope action, ServicePrincipal ceiling blocks PushRepo/EditChangeList/ApproveChangeList/AddAdmin -> 403
+        let mut forged_ctx = make_bot_ctx("root-admin", &[BotScope::ClCollabWrite], &["/"]);
+        forged_ctx.request_scope = RequestScope::restricted(
+            std::collections::HashSet::from([
+                ActionEnum::PushRepo,
+                ActionEnum::EditChangeList,
+                ActionEnum::ApproveChangeList,
+                ActionEnum::AddAdmin,
+            ]),
+            forged_ctx.path_prefixes.clone(),
+        );
+        for blocked_action in [
+            ActionEnum::PushRepo,
+            ActionEnum::EditChangeList,
+            ActionEnum::ApproveChangeList,
+            ActionEnum::AddAdmin,
+        ] {
+            let err = evaluate_delegated_bot_action(
+                Some(snapshot.as_ref()),
+                &forged_ctx,
+                blocked_action,
+                "/app",
+            )
+            .expect_err(
+                "ServicePrincipal ceiling must block non-ceiling action even for root admin",
+            );
+            assert_eq!(err.status(), StatusCode::FORBIDDEN);
+        }
+
+        // Case 3 (T/F-path/T): Component boundary /app must NOT match /app2 or / even for root-admin -> 403
+        let ctx_admin_scoped = make_bot_ctx("root-admin", &[BotScope::CodeRead], &["/app"]);
+        for out_of_scope in ["/app2", "/app2/file.rs", "/"] {
+            let err = evaluate_delegated_bot_action(
+                Some(snapshot.as_ref()),
+                &ctx_admin_scoped,
+                ActionEnum::ViewRepo,
+                out_of_scope,
+            )
+            .expect_err("out-of-prefix path must return 403");
+            assert_eq!(err.status(), StatusCode::FORBIDDEN);
+        }
+
+        // Case 4 (T/F-action/T): Scope has only CodeRead, trying CollaborateChangeList -> 403
+        let err = evaluate_delegated_bot_action(
+            Some(snapshot.as_ref()),
+            &ctx_admin_scoped,
+            ActionEnum::CollaborateChangeList,
+            "/app",
+        )
+        .expect_err("missing action in RequestScope must return 403");
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+
+        // Case 5 (T/T/F): Delegator only has reader role (not maintainer) -> CollaborateChangeList 403
+        let ctx_reader = make_bot_ctx(
+            "root-reader",
+            &[BotScope::CodeRead, BotScope::ClCollabWrite],
+            &["/"],
+        );
+        assert!(
+            evaluate_delegated_bot_action(
+                Some(snapshot.as_ref()),
+                &ctx_reader,
+                ActionEnum::ViewRepo,
+                "/app"
+            )
+            .is_ok()
+        );
+        let err = evaluate_delegated_bot_action(
+            Some(snapshot.as_ref()),
+            &ctx_reader,
+            ActionEnum::CollaborateChangeList,
+            "/app",
+        )
+        .expect_err("reader delegator cannot collaborateChangeList");
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+
+        // Case 6 (T/T/F): Live revocation — delegator has no roles in refreshed snapshot -> 403
+        let ctx_revoked = make_bot_ctx("revoked-user", &[BotScope::CodeRead], &["/"]);
+        let err = evaluate_delegated_bot_action(
+            Some(snapshot.as_ref()),
+            &ctx_revoked,
+            ActionEnum::ViewRepo,
+            "/app",
+        )
+        .expect_err("revoked delegator must return 403");
+        assert_eq!(err.status(), StatusCode::FORBIDDEN);
+
+        // Case 7 (Empty/Missing snapshot): No permit-all fallback; fail-closed 403
+        let err_none =
+            evaluate_delegated_bot_action(None, &ctx_admin_scoped, ActionEnum::ViewRepo, "/app")
+                .expect_err("missing snapshot must fail closed 403");
+        assert_eq!(err_none.status(), StatusCode::FORBIDDEN);
+
+        let empty_store = SharedEntityStore::new();
+        let err_empty = evaluate_delegated_bot_action(
+            empty_store.snapshot().as_deref(),
+            &ctx_admin_scoped,
+            ActionEnum::ViewRepo,
+            "/app",
+        )
+        .expect_err("empty EntityStore must fail closed 403");
+        assert_eq!(err_empty.status(), StatusCode::FORBIDDEN);
+
+        // Case 8 (UnprotectedRequest): Never permit-all for delegated bots -> 403
+        let err_unprot = evaluate_delegated_bot_action(
+            Some(snapshot.as_ref()),
+            &ctx_admin_scoped,
+            ActionEnum::UnprotectedRequest,
+            "/app",
+        )
+        .expect_err("UnprotectedRequest must never bypass bot evaluator");
+        assert_eq!(err_unprot.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn spb11_cedar_guard_bot_branch_never_reads_human_session_and_rejects_unknown_link_403() {
+        use std::sync::Arc;
+
+        use axum::{Router, middleware, routing::post};
+        use tower::ServiceExt;
+
+        use crate::{
+            contract::policy::guard::bot_assertion::BotScope, jupiter::tests::test_storage,
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir for spb11 cedar_guard test");
+        let mut storage = test_storage(temp.path()).await;
+        let mut cfg = (*storage.config).clone();
+        cfg.cedar.enforcement = "enforce".to_string();
+        let cfg = Arc::new(cfg);
+        storage.config_handle = crate::config::reload::ConfigHandle::from_arc(cfg.clone());
+        storage.config = cfg;
+
+        let (session_store, counter) = counting_state(vec![Ok(Some(login_user("root-admin")))]);
+        let mut state = cps10_state("enforce", true);
+        state.storage = storage;
+        state.session_store = session_store;
+
+        let app = Router::new()
+            .route("/cl/{link}/comment", post(|| async { StatusCode::OK }))
+            .layer(middleware::from_fn_with_state(state.clone(), cedar_guard));
+
+        // Bot request pointing to a non-existent CL link (UnknownLink) -> fail-closed 403,
+        // and session_store call count must stay 0 (never falls back to human session!).
+        let bot_ctx = make_bot_ctx("root-admin", &[BotScope::ClCollabWrite], &["/"]);
+        let mut req = Request::post("/cl/NONEXISTENT99/comment")
+            .body(Body::empty())
+            .expect("req");
+        req.extensions_mut().insert(bot_ctx);
+
+        let resp = app.oneshot(req).await.expect("resp");
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "Bot request for UnknownLink must fail closed with 403"
+        );
+        assert_eq!(
+            counter.call_count(),
+            0,
+            "Bot branch in cedar_guard must NEVER invoke human session resolution"
         );
     }
 }
