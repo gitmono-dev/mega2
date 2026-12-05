@@ -1,0 +1,1147 @@
+//! Delegated service-principal bot HS256 assertion verifier (`X-Mega-Service-Assertion`,
+//! `ADR-SPB-03`, `SPB-03`).
+//!
+//! Verifies short-lived (fixed `<= 60s` TTL) HMAC-SHA256 JWT assertions issued by the trusted
+//! internal `megaui` BFF on behalf of a human delegator (`delegator_username`), enforcing strict
+//! credential mutual exclusion, 2-slot `kid` rotation, exact double-skew time bounds, and
+//! `DEP-SPB-06` defensive receiver limits.
+
+use std::{
+    collections::HashSet,
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use axum::http::{HeaderMap, StatusCode, header};
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+use serde::Deserialize;
+
+use crate::{
+    config::{
+        BOT_ASSERTION_MAX_TTL_SECS, BOT_AUTH_MAX_SKEW_SECS, BOT_AUTH_MIN_HMAC_SECRET_BYTES,
+        BotAuthConfig, PushPolicy,
+    },
+    contract::policy::{
+        ActionEnum,
+        scope::{CanonicalPathPrefix, RequestScope},
+    },
+};
+
+/// Canonical lowercase HTTP header name carrying the delegated bot HS256 assertion.
+pub const BOT_ASSERTION_HEADER: &str = "x-mega-service-assertion";
+/// Maximum allowed raw byte length of the `X-Mega-Service-Assertion` header value (`DEP-SPB-06`).
+pub const BOT_ASSERTION_MAX_BYTES: usize = 4096;
+/// Maximum allowed character/byte length for `jti`, `bot_id`, and `grant_id` (`DEP-SPB-06`).
+pub const BOT_ASSERTION_MAX_ID_LEN: usize = 128;
+/// Maximum allowed number of `path_prefixes` entries (`DEP-SPB-06`).
+pub const BOT_ASSERTION_MAX_PATH_PREFIXES: usize = 64;
+/// Reserved anonymous principal identifier that can never be delegated (`DEP-SPB-06`).
+pub const RESERVED_ANONYMOUS_USER: &str = "__anonymous__";
+
+/// Closed four-scope allowlist granted to delegated service-principal bots (`ADR-SPB-03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BotScope {
+    CodeRead,
+    ClRead,
+    ClCollabWrite,
+    TracesRead,
+}
+
+impl BotScope {
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw {
+            "code:read" => Some(Self::CodeRead),
+            "cl:read" => Some(Self::ClRead),
+            "cl:collab_write" => Some(Self::ClCollabWrite),
+            "traces:read" => Some(Self::TracesRead),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::CodeRead => "code:read",
+            Self::ClRead => "cl:read",
+            Self::ClCollabWrite => "cl:collab_write",
+            Self::TracesRead => "traces:read",
+        }
+    }
+
+    pub const fn cedar_action(self) -> ActionEnum {
+        match self {
+            Self::CodeRead | Self::ClRead | Self::TracesRead => ActionEnum::ViewRepo,
+            Self::ClCollabWrite => ActionEnum::CollaborateChangeList,
+        }
+    }
+}
+
+/// Verified delegated bot identity and narrowed authorization scope attached to Axum request
+/// extensions after cryptographic and structural validation succeeds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DelegatedBotContext {
+    pub jti: String,
+    pub bot_id: String,
+    pub bot_slug: String,
+    pub delegator_username: String,
+    pub grant_id: String,
+    pub scopes: HashSet<BotScope>,
+    pub path_prefixes: Vec<CanonicalPathPrefix>,
+    pub request_scope: RequestScope,
+    pub iat: i64,
+    pub exp: i64,
+    pub kid: String,
+}
+
+impl DelegatedBotContext {
+    pub fn has_scope(&self, scope: BotScope) -> bool {
+        self.scopes.contains(&scope)
+    }
+}
+
+/// Verified identity metadata retained when an authenticated assertion fails an authorization
+/// check (e.g. an unknown scope outside the 4-scope allowlist), allowing outer audit layers to
+/// emit a dual-principal `403` record without exposing raw JWT material.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedBotIdentity {
+    pub jti: String,
+    pub bot_id: String,
+    pub bot_slug: String,
+    pub delegator_username: String,
+    pub grant_id: String,
+    pub kid: String,
+}
+
+/// Deterministic `401` (authentication/format) vs `403` (authorization) failure outcomes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BotAssertionError {
+    Unauthorized {
+        reason: &'static str,
+    },
+    Forbidden {
+        reason: &'static str,
+        identity: Box<VerifiedBotIdentity>,
+    },
+}
+
+impl BotAssertionError {
+    pub const fn status_code(&self) -> StatusCode {
+        match self {
+            Self::Unauthorized { .. } => StatusCode::UNAUTHORIZED,
+            Self::Forbidden { .. } => StatusCode::FORBIDDEN,
+        }
+    }
+
+    pub const fn reason(&self) -> &'static str {
+        match self {
+            Self::Unauthorized { reason } | Self::Forbidden { reason, .. } => reason,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct JwtHeader {
+    alg: String,
+    #[serde(default)]
+    typ: Option<String>,
+    #[serde(default)]
+    kid: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct RawAssertionClaims {
+    iss: String,
+    aud: String,
+    jti: String,
+    iat: i64,
+    exp: i64,
+    bot_id: String,
+    bot_slug: String,
+    delegator_username: String,
+    grant_id: String,
+    scopes: Vec<String>,
+    path_prefixes: Vec<String>,
+}
+
+/// Returns `true` if `headers` contains at least one `X-Mega-Service-Assertion` header.
+pub fn has_bot_assertion_header(headers: &HeaderMap) -> bool {
+    headers.contains_key(BOT_ASSERTION_HEADER)
+}
+
+/// Verify `X-Mega-Service-Assertion` against the active `[bot_auth]` configuration using the
+/// current system Unix timestamp.
+pub fn verify_service_assertion(
+    headers: &HeaderMap,
+    config: &BotAuthConfig,
+    push_policy: PushPolicy,
+) -> Result<DelegatedBotContext, BotAssertionError> {
+    let now_unix_secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| BotAssertionError::Unauthorized {
+            reason: "system_clock_before_unix_epoch",
+        })?
+        .as_secs();
+    let now_i64 = i64::try_from(now_unix_secs).map_err(|_| BotAssertionError::Unauthorized {
+        reason: "system_clock_overflow",
+    })?;
+    verify_service_assertion_at(headers, config, push_policy, now_i64)
+}
+
+/// Deterministic verifier accepting an explicit Unix timestamp (`now_unix_secs`) for boundary
+/// testing and pure verification.
+pub fn verify_service_assertion_at(
+    headers: &HeaderMap,
+    config: &BotAuthConfig,
+    push_policy: PushPolicy,
+    now_unix_secs: i64,
+) -> Result<DelegatedBotContext, BotAssertionError> {
+    // 1. Feature & mode fail-closed check (401 before any claim parsing).
+    if !config.enabled {
+        return Err(BotAssertionError::Unauthorized {
+            reason: "bot_auth_disabled",
+        });
+    }
+    if push_policy != PushPolicy::Review {
+        return Err(BotAssertionError::Unauthorized {
+            reason: "bot_auth_requires_review_mode",
+        });
+    }
+
+    // 2. Credential mutual exclusion: never combine X-Mega-Service-Assertion with Cookie or
+    //    Authorization (zero fallback to human session or Mono PAT).
+    if headers.contains_key(header::COOKIE) || headers.contains_key(header::AUTHORIZATION) {
+        return Err(BotAssertionError::Unauthorized {
+            reason: "credential_mutual_exclusion",
+        });
+    }
+
+    // 3. Extract exactly one valid UTF-8 X-Mega-Service-Assertion header within 4096 bytes.
+    let mut header_values = headers.get_all(BOT_ASSERTION_HEADER).iter();
+    let Some(first_val) = header_values.next() else {
+        return Err(BotAssertionError::Unauthorized {
+            reason: "missing_assertion_header",
+        });
+    };
+    if header_values.next().is_some() {
+        return Err(BotAssertionError::Unauthorized {
+            reason: "duplicate_assertion_header",
+        });
+    }
+    let raw_token = first_val
+        .to_str()
+        .map_err(|_| BotAssertionError::Unauthorized {
+            reason: "invalid_assertion_encoding",
+        })?;
+    if raw_token.is_empty() || raw_token.len() > BOT_ASSERTION_MAX_BYTES {
+        return Err(BotAssertionError::Unauthorized {
+            reason: "assertion_size_out_of_bounds",
+        });
+    }
+    if raw_token.bytes().any(|b| b.is_ascii_whitespace()) {
+        return Err(BotAssertionError::Unauthorized {
+            reason: "invalid_assertion_whitespace",
+        });
+    }
+
+    // 4. Split compact JWS into exactly 3 non-empty segments.
+    let mut parts = raw_token.split('.');
+    let (Some(header_b64), Some(payload_b64), Some(sig_b64), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(BotAssertionError::Unauthorized {
+            reason: "malformed_jwt_segments",
+        });
+    };
+    if header_b64.is_empty() || payload_b64.is_empty() || sig_b64.is_empty() {
+        return Err(BotAssertionError::Unauthorized {
+            reason: "empty_jwt_segment",
+        });
+    }
+
+    // 5. Decode and validate JWS header (alg == "HS256", typ omitted or "JWT", known kid).
+    let header_bytes =
+        URL_SAFE_NO_PAD
+            .decode(header_b64)
+            .map_err(|_| BotAssertionError::Unauthorized {
+                reason: "invalid_jwt_header_base64",
+            })?;
+    let jwt_header: JwtHeader =
+        serde_json::from_slice(&header_bytes).map_err(|_| BotAssertionError::Unauthorized {
+            reason: "invalid_jwt_header_json",
+        })?;
+    if jwt_header.alg != "HS256" {
+        return Err(BotAssertionError::Unauthorized {
+            reason: "unsupported_jwt_alg",
+        });
+    }
+    if let Some(typ) = jwt_header.typ.as_deref()
+        && typ != "JWT"
+    {
+        return Err(BotAssertionError::Unauthorized {
+            reason: "invalid_jwt_typ",
+        });
+    }
+    let kid = jwt_header
+        .kid
+        .as_deref()
+        .filter(|k| !k.trim().is_empty())
+        .ok_or(BotAssertionError::Unauthorized {
+            reason: "missing_jwt_kid",
+        })?;
+
+    let signing_secret =
+        resolve_signing_secret(config, kid).ok_or(BotAssertionError::Unauthorized {
+            reason: "unknown_jwt_kid",
+        })?;
+
+    // 6. Constant-time HMAC-SHA256 verification before trusting any payload claim.
+    let sig_bytes =
+        URL_SAFE_NO_PAD
+            .decode(sig_b64)
+            .map_err(|_| BotAssertionError::Unauthorized {
+                reason: "invalid_jwt_signature_base64",
+            })?;
+    let mut signing_input = String::with_capacity(header_b64.len() + 1 + payload_b64.len());
+    signing_input.push_str(header_b64);
+    signing_input.push('.');
+    signing_input.push_str(payload_b64);
+
+    let hmac_key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, signing_secret.as_bytes());
+    ring::hmac::verify(&hmac_key, signing_input.as_bytes(), &sig_bytes).map_err(|_| {
+        BotAssertionError::Unauthorized {
+            reason: "invalid_jwt_signature",
+        }
+    })?;
+
+    // 7. Decode and validate claims against shared wire protocol + DEP-SPB-06 strict bounds.
+    let payload_bytes =
+        URL_SAFE_NO_PAD
+            .decode(payload_b64)
+            .map_err(|_| BotAssertionError::Unauthorized {
+                reason: "invalid_jwt_payload_base64",
+            })?;
+    let claims: RawAssertionClaims =
+        serde_json::from_slice(&payload_bytes).map_err(|_| BotAssertionError::Unauthorized {
+            reason: "invalid_jwt_payload_json",
+        })?;
+
+    if claims.iss != config.issuer {
+        return Err(BotAssertionError::Unauthorized {
+            reason: "invalid_jwt_issuer",
+        });
+    }
+    if claims.aud != config.audience {
+        return Err(BotAssertionError::Unauthorized {
+            reason: "invalid_jwt_audience",
+        });
+    }
+
+    // Exact time inequalities:
+    //   0 < exp - iat <= 60
+    //   now >= iat - max_skew_secs
+    //   now <= exp + max_skew_secs
+    if config.max_skew_secs > BOT_AUTH_MAX_SKEW_SECS {
+        return Err(BotAssertionError::Unauthorized {
+            reason: "invalid_server_skew_config",
+        });
+    }
+    let ttl = claims
+        .exp
+        .checked_sub(claims.iat)
+        .ok_or(BotAssertionError::Unauthorized {
+            reason: "invalid_jwt_time_overflow",
+        })?;
+    let max_ttl =
+        i64::try_from(BOT_ASSERTION_MAX_TTL_SECS).map_err(|_| BotAssertionError::Unauthorized {
+            reason: "invalid_server_ttl_const",
+        })?;
+    if ttl <= 0 || ttl > max_ttl {
+        return Err(BotAssertionError::Unauthorized {
+            reason: "invalid_jwt_ttl",
+        });
+    }
+    let skew =
+        i64::try_from(config.max_skew_secs).map_err(|_| BotAssertionError::Unauthorized {
+            reason: "invalid_server_skew_config",
+        })?;
+    let earliest_valid = claims
+        .iat
+        .checked_sub(skew)
+        .ok_or(BotAssertionError::Unauthorized {
+            reason: "invalid_jwt_time_overflow",
+        })?;
+    let latest_valid = claims
+        .exp
+        .checked_add(skew)
+        .ok_or(BotAssertionError::Unauthorized {
+            reason: "invalid_jwt_time_overflow",
+        })?;
+    if now_unix_secs < earliest_valid {
+        return Err(BotAssertionError::Unauthorized {
+            reason: "assertion_not_yet_valid",
+        });
+    }
+    if now_unix_secs > latest_valid {
+        return Err(BotAssertionError::Unauthorized {
+            reason: "assertion_expired",
+        });
+    }
+
+    // DEP-SPB-06 identifier and delegator bounds (401 on malformed identity claims).
+    if !is_valid_bounded_id(&claims.jti) {
+        return Err(BotAssertionError::Unauthorized {
+            reason: "invalid_jti",
+        });
+    }
+    if !is_valid_bounded_id(&claims.bot_id) {
+        return Err(BotAssertionError::Unauthorized {
+            reason: "invalid_bot_id",
+        });
+    }
+    if !is_valid_bounded_id(&claims.grant_id) {
+        return Err(BotAssertionError::Unauthorized {
+            reason: "invalid_grant_id",
+        });
+    }
+    if !is_valid_bot_slug(&claims.bot_slug) {
+        return Err(BotAssertionError::Unauthorized {
+            reason: "invalid_bot_slug",
+        });
+    }
+    if !is_valid_delegator_username(&claims.delegator_username) {
+        return Err(BotAssertionError::Unauthorized {
+            reason: "invalid_delegator_username",
+        });
+    }
+
+    // Path prefixes: 1..=64 canonical CPS prefixes (401 on empty/overflow/non-canonical).
+    if claims.path_prefixes.is_empty()
+        || claims.path_prefixes.len() > BOT_ASSERTION_MAX_PATH_PREFIXES
+    {
+        return Err(BotAssertionError::Unauthorized {
+            reason: "invalid_path_prefixes_count",
+        });
+    }
+    let mut parsed_prefixes = Vec::with_capacity(claims.path_prefixes.len());
+    for raw_prefix in &claims.path_prefixes {
+        if !raw_prefix.starts_with('/') {
+            return Err(BotAssertionError::Unauthorized {
+                reason: "invalid_path_prefix",
+            });
+        }
+        let prefix =
+            CanonicalPathPrefix::new(raw_prefix).map_err(|_| BotAssertionError::Unauthorized {
+                reason: "invalid_path_prefix",
+            })?;
+        if prefix.as_str() != raw_prefix {
+            return Err(BotAssertionError::Unauthorized {
+                reason: "non_canonical_path_prefix",
+            });
+        }
+        parsed_prefixes.push(prefix);
+    }
+
+    // Empty scopes array is a structural error -> 401 Unauthorized.
+    if claims.scopes.is_empty() {
+        return Err(BotAssertionError::Unauthorized {
+            reason: "empty_scopes",
+        });
+    }
+
+    // 8. Authorization scope allowlist check: any scope outside the 4-scope allowlist after valid
+    //    cryptographic verification fails closed with 403 Forbidden (for outer audit capture).
+    let mut scopes = HashSet::with_capacity(claims.scopes.len());
+    let mut allowed_actions = HashSet::new();
+    for raw_scope in &claims.scopes {
+        let Some(parsed_scope) = BotScope::parse(raw_scope) else {
+            return Err(BotAssertionError::Forbidden {
+                reason: "unknown_bot_scope",
+                identity: Box::new(VerifiedBotIdentity {
+                    jti: claims.jti,
+                    bot_id: claims.bot_id,
+                    bot_slug: claims.bot_slug,
+                    delegator_username: claims.delegator_username,
+                    grant_id: claims.grant_id,
+                    kid: kid.to_string(),
+                }),
+            });
+        };
+        allowed_actions.insert(parsed_scope.cedar_action());
+        scopes.insert(parsed_scope);
+    }
+
+    let request_scope = RequestScope::restricted(allowed_actions, parsed_prefixes.clone());
+
+    Ok(DelegatedBotContext {
+        jti: claims.jti,
+        bot_id: claims.bot_id,
+        bot_slug: claims.bot_slug,
+        delegator_username: claims.delegator_username,
+        grant_id: claims.grant_id,
+        scopes,
+        path_prefixes: parsed_prefixes,
+        request_scope,
+        iat: claims.iat,
+        exp: claims.exp,
+        kid: kid.to_string(),
+    })
+}
+
+fn resolve_signing_secret<'a>(config: &'a BotAuthConfig, kid: &str) -> Option<&'a str> {
+    if config.kid.as_deref().map(str::trim) == Some(kid) {
+        let raw = config.hmac_secret.as_ref()?.expose_secret();
+        if !raw.trim().is_empty() && raw.len() >= BOT_AUTH_MIN_HMAC_SECRET_BYTES {
+            return Some(raw);
+        }
+        return None;
+    }
+    if config.previous_kid.as_deref().map(str::trim) == Some(kid) {
+        let raw = config.previous_hmac_secret.as_ref()?.expose_secret();
+        if !raw.trim().is_empty() && raw.len() >= BOT_AUTH_MIN_HMAC_SECRET_BYTES {
+            return Some(raw);
+        }
+        return None;
+    }
+    None
+}
+
+fn is_valid_bounded_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= BOT_ASSERTION_MAX_ID_LEN
+        && value.trim() == value
+        && !value.chars().any(char::is_control)
+}
+
+/// Validates `^[a-z0-9][a-z0-9._-]{1,62}$` (`DEP-SPB-06`).
+fn is_valid_bot_slug(slug: &str) -> bool {
+    let bytes = slug.as_bytes();
+    if !(2..=63).contains(&bytes.len()) {
+        return false;
+    }
+    let first = bytes[0];
+    if !(first.is_ascii_lowercase() || first.is_ascii_digit()) {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn is_valid_delegator_username(username: &str) -> bool {
+    !username.is_empty()
+        && username.trim() == username
+        && username != RESERVED_ANONYMOUS_USER
+        && !username.chars().any(char::is_control)
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use axum::http::HeaderValue;
+    use serde_json::{Value, json};
+
+    use super::*;
+    use crate::config::secret::SecretString;
+
+    pub(crate) const GOLDEN_PRIMARY_KID: &str = "bot-hmac-2026-12";
+    pub(crate) const GOLDEN_PRIMARY_SECRET: &str = "mega2-golden-primary-hmac-secret-0123456789";
+    pub(crate) const GOLDEN_PREVIOUS_KID: &str = "bot-hmac-2026-11";
+    pub(crate) const GOLDEN_PREVIOUS_SECRET: &str = "mega2-golden-previous-hmac-secret-987654321";
+    pub(crate) const GOLDEN_IAT: i64 = 1_796_400_000;
+
+    pub(crate) fn test_bot_auth_config() -> BotAuthConfig {
+        BotAuthConfig {
+            enabled: true,
+            issuer: "megaui".to_string(),
+            audience: "mega2".to_string(),
+            kid: Some(GOLDEN_PRIMARY_KID.to_string()),
+            hmac_secret: Some(SecretString::new(GOLDEN_PRIMARY_SECRET)),
+            previous_kid: Some(GOLDEN_PREVIOUS_KID.to_string()),
+            previous_hmac_secret: Some(SecretString::new(GOLDEN_PREVIOUS_SECRET)),
+            max_skew_secs: 10,
+        }
+    }
+
+    pub(crate) fn sign_hs256_jwt(header: &Value, claims: &Value, secret: &str) -> String {
+        let header_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(header).unwrap());
+        let payload_b64 = URL_SAFE_NO_PAD.encode(serde_json::to_vec(claims).unwrap());
+        let signing_input = format!("{header_b64}.{payload_b64}");
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, secret.as_bytes());
+        let sig = ring::hmac::sign(&key, signing_input.as_bytes());
+        let sig_b64 = URL_SAFE_NO_PAD.encode(sig.as_ref());
+        format!("{signing_input}.{sig_b64}")
+    }
+
+    pub(crate) fn golden_header(kid: &str) -> Value {
+        json!({
+            "alg": "HS256",
+            "typ": "JWT",
+            "kid": kid,
+        })
+    }
+
+    pub(crate) fn golden_claims() -> Value {
+        json!({
+            "iss": "megaui",
+            "aud": "mega2",
+            "jti": "jti-golden-0001",
+            "iat": GOLDEN_IAT,
+            "exp": GOLDEN_IAT + 60,
+            "bot_id": "bot-uuid-0001",
+            "bot_slug": "review.helper-1",
+            "delegator_username": "alice",
+            "grant_id": "grant-uuid-0001",
+            "scopes": ["code:read", "cl:read", "cl:collab_write", "traces:read"],
+            "path_prefixes": ["/project/core", "/third-party/sdk"],
+        })
+    }
+
+    fn headers_with_token(token: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            BOT_ASSERTION_HEADER,
+            HeaderValue::from_str(token).expect("valid header value"),
+        );
+        headers
+    }
+
+    #[test]
+    fn spb03_golden_vectors_primary_and_previous_kid_succeed() {
+        let cfg = test_bot_auth_config();
+        let claims = golden_claims();
+
+        // Primary kid with typ="JWT"
+        let primary_token = sign_hs256_jwt(
+            &golden_header(GOLDEN_PRIMARY_KID),
+            &claims,
+            GOLDEN_PRIMARY_SECRET,
+        );
+        let ctx = verify_service_assertion_at(
+            &headers_with_token(&primary_token),
+            &cfg,
+            PushPolicy::Review,
+            GOLDEN_IAT + 15,
+        )
+        .expect("primary kid golden vector must succeed");
+        assert_eq!(ctx.jti, "jti-golden-0001");
+        assert_eq!(ctx.bot_id, "bot-uuid-0001");
+        assert_eq!(ctx.bot_slug, "review.helper-1");
+        assert_eq!(ctx.delegator_username, "alice");
+        assert_eq!(ctx.grant_id, "grant-uuid-0001");
+        assert_eq!(ctx.kid, GOLDEN_PRIMARY_KID);
+        assert!(ctx.has_scope(BotScope::CodeRead));
+        assert!(ctx.has_scope(BotScope::ClRead));
+        assert!(ctx.has_scope(BotScope::ClCollabWrite));
+        assert!(ctx.has_scope(BotScope::TracesRead));
+        assert!(
+            ctx.request_scope
+                .allows(ActionEnum::ViewRepo, "/project/core/src/lib.rs")
+        );
+        assert!(
+            ctx.request_scope
+                .allows(ActionEnum::CollaborateChangeList, "/third-party/sdk")
+        );
+        assert!(
+            !ctx.request_scope
+                .allows(ActionEnum::ViewRepo, "/project/core2")
+        );
+        assert!(
+            !ctx.request_scope
+                .allows(ActionEnum::PushRepo, "/project/core")
+        );
+
+        // Previous kid (2-slot rotation) and omitted `typ`
+        let prev_header = json!({
+            "alg": "HS256",
+            "kid": GOLDEN_PREVIOUS_KID,
+        });
+        let prev_token = sign_hs256_jwt(&prev_header, &claims, GOLDEN_PREVIOUS_SECRET);
+        let prev_ctx = verify_service_assertion_at(
+            &headers_with_token(&prev_token),
+            &cfg,
+            PushPolicy::Review,
+            GOLDEN_IAT + 15,
+        )
+        .expect("previous kid with omitted typ must succeed");
+        assert_eq!(prev_ctx.kid, GOLDEN_PREVIOUS_KID);
+    }
+
+    #[test]
+    fn spb03_disabled_trunk_and_credential_mutual_exclusion_return_401() {
+        let cfg = test_bot_auth_config();
+        let token = sign_hs256_jwt(
+            &golden_header(GOLDEN_PRIMARY_KID),
+            &golden_claims(),
+            GOLDEN_PRIMARY_SECRET,
+        );
+
+        // bot_auth.enabled == false -> 401
+        let mut disabled = cfg.clone();
+        disabled.enabled = false;
+        let err = verify_service_assertion_at(
+            &headers_with_token(&token),
+            &disabled,
+            PushPolicy::Review,
+            GOLDEN_IAT,
+        )
+        .expect_err("disabled bot_auth must fail with 401");
+        assert_eq!(err.status_code(), StatusCode::UNAUTHORIZED);
+
+        // PushPolicy::Trunk -> 401
+        let err = verify_service_assertion_at(
+            &headers_with_token(&token),
+            &cfg,
+            PushPolicy::Trunk,
+            GOLDEN_IAT,
+        )
+        .expect_err("trunk mode must fail with 401");
+        assert_eq!(err.status_code(), StatusCode::UNAUTHORIZED);
+
+        // Mutual exclusion with Cookie -> 401
+        let mut with_cookie = headers_with_token(&token);
+        with_cookie.insert(
+            header::COOKIE,
+            HeaderValue::from_static("better-auth.session_token=abc"),
+        );
+        let err = verify_service_assertion_at(&with_cookie, &cfg, PushPolicy::Review, GOLDEN_IAT)
+            .expect_err("assertion + Cookie must fail with 401");
+        assert_eq!(err.status_code(), StatusCode::UNAUTHORIZED);
+
+        // Mutual exclusion with Authorization -> 401
+        let mut with_auth = headers_with_token(&token);
+        with_auth.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer mono_pat_123"),
+        );
+        let err = verify_service_assertion_at(&with_auth, &cfg, PushPolicy::Review, GOLDEN_IAT)
+            .expect_err("assertion + Authorization must fail with 401");
+        assert_eq!(err.status_code(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[test]
+    fn spb03_header_size_alg_typ_kid_and_signature_checks_return_401() {
+        let cfg = test_bot_auth_config();
+        let claims = golden_claims();
+
+        // > 4096 bytes -> 401
+        let oversized = "a".repeat(BOT_ASSERTION_MAX_BYTES + 1);
+        let err = verify_service_assertion_at(
+            &headers_with_token(&oversized),
+            &cfg,
+            PushPolicy::Review,
+            GOLDEN_IAT,
+        )
+        .expect_err(">4096B assertion must fail with 401");
+        assert_eq!(err.status_code(), StatusCode::UNAUTHORIZED);
+
+        // alg != HS256 -> 401
+        for bad_alg in ["none", "HS512", "RS256", "EdDSA"] {
+            let tok = sign_hs256_jwt(
+                &json!({"alg": bad_alg, "typ": "JWT", "kid": GOLDEN_PRIMARY_KID}),
+                &claims,
+                GOLDEN_PRIMARY_SECRET,
+            );
+            let err = verify_service_assertion_at(
+                &headers_with_token(&tok),
+                &cfg,
+                PushPolicy::Review,
+                GOLDEN_IAT,
+            )
+            .expect_err("bad alg must fail with 401");
+            assert_eq!(err.status_code(), StatusCode::UNAUTHORIZED);
+        }
+
+        // Invalid typ -> 401 (DEP-SPB-06)
+        let bad_typ = sign_hs256_jwt(
+            &json!({"alg": "HS256", "typ": "at+jwt", "kid": GOLDEN_PRIMARY_KID}),
+            &claims,
+            GOLDEN_PRIMARY_SECRET,
+        );
+        assert_eq!(
+            verify_service_assertion_at(
+                &headers_with_token(&bad_typ),
+                &cfg,
+                PushPolicy::Review,
+                GOLDEN_IAT,
+            )
+            .unwrap_err()
+            .status_code(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Unknown kid -> 401
+        let unknown_kid = sign_hs256_jwt(
+            &golden_header("kid-unknown"),
+            &claims,
+            GOLDEN_PRIMARY_SECRET,
+        );
+        assert_eq!(
+            verify_service_assertion_at(
+                &headers_with_token(&unknown_kid),
+                &cfg,
+                PushPolicy::Review,
+                GOLDEN_IAT,
+            )
+            .unwrap_err()
+            .status_code(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Wrong secret / tampered signature -> 401
+        let wrong_sig = sign_hs256_jwt(
+            &golden_header(GOLDEN_PRIMARY_KID),
+            &claims,
+            "wrong-secret-012345678901234567890123456789",
+        );
+        assert_eq!(
+            verify_service_assertion_at(
+                &headers_with_token(&wrong_sig),
+                &cfg,
+                PushPolicy::Review,
+                GOLDEN_IAT,
+            )
+            .unwrap_err()
+            .status_code(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Wrong iss / aud -> 401
+        let mut bad_iss = claims.clone();
+        bad_iss["iss"] = json!("other-issuer");
+        let tok_iss = sign_hs256_jwt(
+            &golden_header(GOLDEN_PRIMARY_KID),
+            &bad_iss,
+            GOLDEN_PRIMARY_SECRET,
+        );
+        assert_eq!(
+            verify_service_assertion_at(
+                &headers_with_token(&tok_iss),
+                &cfg,
+                PushPolicy::Review,
+                GOLDEN_IAT,
+            )
+            .unwrap_err()
+            .status_code(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let mut bad_aud = claims.clone();
+        bad_aud["aud"] = json!("other-aud");
+        let tok_aud = sign_hs256_jwt(
+            &golden_header(GOLDEN_PRIMARY_KID),
+            &bad_aud,
+            GOLDEN_PRIMARY_SECRET,
+        );
+        assert_eq!(
+            verify_service_assertion_at(
+                &headers_with_token(&tok_aud),
+                &cfg,
+                PushPolicy::Review,
+                GOLDEN_IAT,
+            )
+            .unwrap_err()
+            .status_code(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[test]
+    fn spb03_exact_time_inequalities_and_double_skew_revocation_bound() {
+        let cfg = test_bot_auth_config(); // max_skew_secs = 10
+        let skew = cfg.max_skew_secs as i64;
+
+        // exp <= iat -> 401
+        for bad_exp in [GOLDEN_IAT, GOLDEN_IAT - 1] {
+            let mut c = golden_claims();
+            c["exp"] = json!(bad_exp);
+            let tok = sign_hs256_jwt(
+                &golden_header(GOLDEN_PRIMARY_KID),
+                &c,
+                GOLDEN_PRIMARY_SECRET,
+            );
+            assert_eq!(
+                verify_service_assertion_at(
+                    &headers_with_token(&tok),
+                    &cfg,
+                    PushPolicy::Review,
+                    GOLDEN_IAT,
+                )
+                .unwrap_err()
+                .status_code(),
+                StatusCode::UNAUTHORIZED
+            );
+        }
+
+        // exp - iat > 60 -> 401
+        let mut long_ttl = golden_claims();
+        long_ttl["exp"] = json!(GOLDEN_IAT + 61);
+        let tok_long = sign_hs256_jwt(
+            &golden_header(GOLDEN_PRIMARY_KID),
+            &long_ttl,
+            GOLDEN_PRIMARY_SECRET,
+        );
+        assert_eq!(
+            verify_service_assertion_at(
+                &headers_with_token(&tok_long),
+                &cfg,
+                PushPolicy::Review,
+                GOLDEN_IAT,
+            )
+            .unwrap_err()
+            .status_code(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Worst-case double-skew boundary: issuer clock is +max_skew_secs ahead of verifier `now0`.
+        // iat = now0 + max_skew_secs, exp = iat + 60.
+        let now0 = GOLDEN_IAT;
+        let mut ahead_claims = golden_claims();
+        ahead_claims["iat"] = json!(now0 + skew);
+        ahead_claims["exp"] = json!(now0 + skew + 60);
+        let tok = sign_hs256_jwt(
+            &golden_header(GOLDEN_PRIMARY_KID),
+            &ahead_claims,
+            GOLDEN_PRIMARY_SECRET,
+        );
+
+        // now0 - 1 < iat - skew -> 401
+        assert_eq!(
+            verify_service_assertion_at(
+                &headers_with_token(&tok),
+                &cfg,
+                PushPolicy::Review,
+                now0 - 1,
+            )
+            .unwrap_err()
+            .status_code(),
+            StatusCode::UNAUTHORIZED
+        );
+        // now0 == iat - skew -> valid
+        assert!(
+            verify_service_assertion_at(&headers_with_token(&tok), &cfg, PushPolicy::Review, now0)
+                .is_ok()
+        );
+        // now0 + 60 + 2 * skew == exp + skew -> last valid second
+        assert!(
+            verify_service_assertion_at(
+                &headers_with_token(&tok),
+                &cfg,
+                PushPolicy::Review,
+                now0 + 60 + 2 * skew,
+            )
+            .is_ok()
+        );
+        // now0 + 60 + 2 * skew + 1 -> rejected 401 (exact worst-case natural expiry bound!)
+        assert_eq!(
+            verify_service_assertion_at(
+                &headers_with_token(&tok),
+                &cfg,
+                PushPolicy::Review,
+                now0 + 60 + 2 * skew + 1,
+            )
+            .unwrap_err()
+            .status_code(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    #[test]
+    fn spb03_dep_spb06_claims_bounds_empty_scopes_401_and_unknown_scopes_403() {
+        let cfg = test_bot_auth_config();
+        let over_128 = "x".repeat(BOT_ASSERTION_MAX_ID_LEN + 1);
+
+        // Empty or >128 jti/bot_id/grant_id -> 401
+        for field in ["jti", "bot_id", "grant_id"] {
+            for bad_val in ["", "   ", over_128.as_str()] {
+                let mut c = golden_claims();
+                c[field] = json!(bad_val);
+                let tok = sign_hs256_jwt(
+                    &golden_header(GOLDEN_PRIMARY_KID),
+                    &c,
+                    GOLDEN_PRIMARY_SECRET,
+                );
+                assert_eq!(
+                    verify_service_assertion_at(
+                        &headers_with_token(&tok),
+                        &cfg,
+                        PushPolicy::Review,
+                        GOLDEN_IAT,
+                    )
+                    .unwrap_err()
+                    .status_code(),
+                    StatusCode::UNAUTHORIZED,
+                    "field {field}={bad_val:?} must return 401"
+                );
+            }
+        }
+
+        // Invalid bot_slug -> 401
+        let slug_64 = "a".repeat(64);
+        for bad_slug in [
+            "",
+            "a",
+            "BadUpper",
+            "-leading-dash",
+            "bad/slash",
+            "bad space",
+            slug_64.as_str(),
+        ] {
+            let mut c = golden_claims();
+            c["bot_slug"] = json!(bad_slug);
+            let tok = sign_hs256_jwt(
+                &golden_header(GOLDEN_PRIMARY_KID),
+                &c,
+                GOLDEN_PRIMARY_SECRET,
+            );
+            assert_eq!(
+                verify_service_assertion_at(
+                    &headers_with_token(&tok),
+                    &cfg,
+                    PushPolicy::Review,
+                    GOLDEN_IAT,
+                )
+                .unwrap_err()
+                .status_code(),
+                StatusCode::UNAUTHORIZED,
+                "bot_slug={bad_slug:?} must return 401"
+            );
+        }
+
+        // Empty or __anonymous__ delegator_username -> 401
+        for bad_user in ["", "  ", "__anonymous__", " alice "] {
+            let mut c = golden_claims();
+            c["delegator_username"] = json!(bad_user);
+            let tok = sign_hs256_jwt(
+                &golden_header(GOLDEN_PRIMARY_KID),
+                &c,
+                GOLDEN_PRIMARY_SECRET,
+            );
+            assert_eq!(
+                verify_service_assertion_at(
+                    &headers_with_token(&tok),
+                    &cfg,
+                    PushPolicy::Review,
+                    GOLDEN_IAT,
+                )
+                .unwrap_err()
+                .status_code(),
+                StatusCode::UNAUTHORIZED,
+                "delegator_username={bad_user:?} must return 401"
+            );
+        }
+
+        // path_prefixes empty, > 64, or non-canonical -> 401
+        let mut empty_prefixes = golden_claims();
+        empty_prefixes["path_prefixes"] = json!([]);
+        let tok_ep = sign_hs256_jwt(
+            &golden_header(GOLDEN_PRIMARY_KID),
+            &empty_prefixes,
+            GOLDEN_PRIMARY_SECRET,
+        );
+        assert_eq!(
+            verify_service_assertion_at(
+                &headers_with_token(&tok_ep),
+                &cfg,
+                PushPolicy::Review,
+                GOLDEN_IAT,
+            )
+            .unwrap_err()
+            .status_code(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let too_many: Vec<String> = (0..=BOT_ASSERTION_MAX_PATH_PREFIXES)
+            .map(|i| format!("/p/{i}"))
+            .collect();
+        let mut over_prefixes = golden_claims();
+        over_prefixes["path_prefixes"] = json!(too_many);
+        let tok_op = sign_hs256_jwt(
+            &golden_header(GOLDEN_PRIMARY_KID),
+            &over_prefixes,
+            GOLDEN_PRIMARY_SECRET,
+        );
+        assert_eq!(
+            verify_service_assertion_at(
+                &headers_with_token(&tok_op),
+                &cfg,
+                PushPolicy::Review,
+                GOLDEN_IAT,
+            )
+            .unwrap_err()
+            .status_code(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        for bad_path in ["project/a", "/project/a/", "/project//a", "/project/../etc"] {
+            let mut c = golden_claims();
+            c["path_prefixes"] = json!([bad_path]);
+            let tok = sign_hs256_jwt(
+                &golden_header(GOLDEN_PRIMARY_KID),
+                &c,
+                GOLDEN_PRIMARY_SECRET,
+            );
+            assert_eq!(
+                verify_service_assertion_at(
+                    &headers_with_token(&tok),
+                    &cfg,
+                    PushPolicy::Review,
+                    GOLDEN_IAT,
+                )
+                .unwrap_err()
+                .status_code(),
+                StatusCode::UNAUTHORIZED,
+                "path_prefix={bad_path:?} must return 401"
+            );
+        }
+
+        // Empty scopes array -> 401
+        let mut empty_scopes = golden_claims();
+        empty_scopes["scopes"] = json!([]);
+        let tok_es = sign_hs256_jwt(
+            &golden_header(GOLDEN_PRIMARY_KID),
+            &empty_scopes,
+            GOLDEN_PRIMARY_SECRET,
+        );
+        assert_eq!(
+            verify_service_assertion_at(
+                &headers_with_token(&tok_es),
+                &cfg,
+                PushPolicy::Review,
+                GOLDEN_IAT,
+            )
+            .unwrap_err()
+            .status_code(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        // Valid signature + valid claims + unknown scope -> 403 Forbidden (carrying verified identity)
+        for bad_scope in ["docs:write", "channels:write", "repo:write", "admin"] {
+            let mut c = golden_claims();
+            c["scopes"] = json!(["code:read", bad_scope]);
+            let tok = sign_hs256_jwt(
+                &golden_header(GOLDEN_PRIMARY_KID),
+                &c,
+                GOLDEN_PRIMARY_SECRET,
+            );
+            let err = verify_service_assertion_at(
+                &headers_with_token(&tok),
+                &cfg,
+                PushPolicy::Review,
+                GOLDEN_IAT,
+            )
+            .expect_err("unknown scope must fail closed with 403");
+            assert_eq!(
+                err.status_code(),
+                StatusCode::FORBIDDEN,
+                "unknown scope {bad_scope} must return 403"
+            );
+            match err {
+                BotAssertionError::Forbidden { identity, .. } => {
+                    assert_eq!(identity.bot_id, "bot-uuid-0001");
+                    assert_eq!(identity.delegator_username, "alice");
+                    assert_eq!(identity.jti, "jti-golden-0001");
+                }
+                BotAssertionError::Unauthorized { .. } => {
+                    panic!("expected Forbidden for unknown scope {bad_scope}")
+                }
+            }
+        }
+    }
+}

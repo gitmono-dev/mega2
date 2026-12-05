@@ -697,7 +697,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 新建 `src/contract/policy/guard/bot_assertion.rs`（复用 `Cargo.toml` 既有 `ring`/`base64`/`serde_json`，零新 crate）：实现面向 `../megaui` `BOT-07`（`79428c1704cb`）共享线协议的 60s HS256 `X-Mega-Service-Assertion` 验证器，并强制执行 `mega2` 侧严格边界（通过 `DEP-SPB-06` 同步下游）：最大长度 4096B；`alg == "HS256"`、`typ` 缺省或 `"JWT"`、`kid` 匹配 `bot_auth.kid` 或可选 `bot_auth.previous_kid` 且常量时间 HMAC-SHA256 验签；精确时间不等式 `0 < exp - iat <= 60`、`now >= iat - max_skew_secs`、`now <= exp + max_skew_secs`（在双端 NTP 时钟偏差 ≤ `max_skew_secs` 前提下，签发方时钟领先 `+max_skew_secs` 且撤权紧随签发发生的最坏自然失效上界为 **`<= 60 + 2 * max_skew_secs`**——默认 `max_skew_secs = 10` 时 ≤ 80s，最大 `30` 时 ≤ 120s；若签发方时钟超前 `d > max_skew_secs` 则上界会延展至 `d + 60 + max_skew_secs`，故需维护 NTP 同步）；必填 `iss`/`aud`、非空 ≤ 128 字符 `jti`/`bot_id`/`grant_id`、规范 `bot_slug`（`^[a-z0-9][a-z0-9._-]{1,62}$`）、非空且非 `"__anonymous__"` 的 `delegator_username`、非空 `scopes`（空数组属格式不合法返 `401`，验签后含 4-scope 白名单外任意项属授权拒绝返 `403`）、`1..=64` 项经 `CPS` `CanonicalPathPrefix` 校验的 `path_prefixes`；落实凭据互斥（禁止同时携带 `Cookie`/`Authorization`）与 `bot_auth.enabled == false` 拒收 `401`（28 路由静态白名单与全局外层挂载独立落于 `SPB-10`）。
 
@@ -714,21 +714,21 @@
 
 **Acceptance criteria:**
 
-- [ ] 合法 60s HS256 断言（支持主 `kid` 与轮换 `previous_kid`）经常量时间 `ring::hmac::verify` 解析出 `DelegatedBotContext` 与对应 `RequestScope::Restricted`
-- [ ] `bot_auth.enabled == false` 或同时携带 `Cookie`/`Authorization` 头时，验证器一律返回 `401 Unauthorized`（零回落）
-- [ ] 超 4096B、签名无效、`alg != "HS256"`、`typ` 非法、`kid` 未知、`iss`/`aud` 不匹配的断言一律返回 `401 Unauthorized`
-- [ ] 违反精确时间不等式（`exp <= iat`、`exp - iat > 60`、`now < iat - max_skew_secs`、`now > exp + max_skew_secs`）的断言一律返回 `401 Unauthorized`，并测试最坏双倍 skew 边界（`iat = now + max_skew_secs`、`exp = iat + 60` 于 `now + 60 + 2 * max_skew_secs + 1` 被拒）
-- [ ] 缺失或超长（> 128）的 `jti`/`bot_id`/`grant_id`、非法 `bot_slug`、`delegator_username` 为空或 `"__anonymous__"` 一律返回 `401 Unauthorized`
-- [ ] `path_prefixes` 为空、超 64 项或含非规范路径，或 `scopes` 为空数组时，一律返回 `401 Unauthorized`
-- [ ] 验签与格式校验通过后，若 `scopes` 包含 4 类白名单（`code:read`/`cl:read`/`cl:collab_write`/`traces:read`）之外任意项（如 `docs:write`/`channels:write`），一律 fail-closed 返回 `403 Forbidden`（交由外层守卫统一审计）
-- [ ] 按 `plan-template.md:256` 明确断言并记录：本卡仅新增独立验签模块，不改变既有 Cedar 无 permit-all 与空 `EntityStore` fail-closed 前提
-- [ ] （ER-06 强制门，不计入 AC 上限）同卡成对同步 `docs/errors.md` 与 `docs/errors.en.md`，登记 Bot 断言 `401`（未启用/凭据混用/验签与声明边界）与 `403`（越权 scope/路由禁入/策略拒绝）错误语义与优先级
+- [x] 合法 60s HS256 断言（支持主 `kid` 与轮换 `previous_kid`）经常量时间 `ring::hmac::verify` 解析出 `DelegatedBotContext` 与对应 `RequestScope::Restricted`
+- [x] `bot_auth.enabled == false` 或同时携带 `Cookie`/`Authorization` 头时，验证器一律返回 `401 Unauthorized`（零回落）
+- [x] 超 4096B、签名无效、`alg != "HS256"`、`typ` 非法、`kid` 未知、`iss`/`aud` 不匹配的断言一律返回 `401 Unauthorized`
+- [x] 违反精确时间不等式（`exp <= iat`、`exp - iat > 60`、`now < iat - max_skew_secs`、`now > exp + max_skew_secs`）的断言一律返回 `401 Unauthorized`，并测试最坏双倍 skew 边界（`iat = now + max_skew_secs`、`exp = iat + 60` 于 `now + 60 + 2 * max_skew_secs + 1` 被拒）
+- [x] 缺失或超长（> 128）的 `jti`/`bot_id`/`grant_id`、非法 `bot_slug`、`delegator_username` 为空或 `"__anonymous__"` 一律返回 `401 Unauthorized`
+- [x] `path_prefixes` 为空、超 64 项或含非规范路径，或 `scopes` 为空数组时，一律返回 `401 Unauthorized`
+- [x] 验签与格式校验通过后，若 `scopes` 包含 4 类白名单（`code:read`/`cl:read`/`cl:collab_write`/`traces:read`）之外任意项（如 `docs:write`/`channels:write`），一律 fail-closed 返回 `403 Forbidden`（交由外层守卫统一审计）
+- [x] 按 `plan-template.md:256` 明确断言并记录：本卡仅新增独立验签模块，不改变既有 Cedar 无 permit-all 与空 `EntityStore` fail-closed 前提
+- [x] （ER-06 强制门，不计入 AC 上限）同卡成对同步 `docs/errors.md` 与 `docs/errors.en.md`，登记 Bot 断言 `401`（未启用/凭据混用/验签与声明边界）与 `403`（越权 scope/路由禁入/策略拒绝）错误语义与优先级
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib contract::policy::guard::bot_assertion::tests`（新增 `(new)` 测试覆盖主/备 `kid` 验签、4096B 上限、凭据互斥、`enabled=false` `401`、精确时间不等式与 `60 + 2 * max_skew_secs` 边界、匿名委托人拒收、64 前缀上限、越权 scope `403` 及与 `BOT-07` 格式一致的跨仓黄金向量）
-- [ ] `source .env.test && cargo test -p mega2 --lib contract::policy::`（复核既有 Cedar 策略与空 `EntityStore` fail-closed 前提未改变）
-- [ ] 执行「全局 `GC-11` 生产区 panic 守卫」：参数 `src/contract/policy/guard/bot_assertion.rs src/contract/policy/guard/mod.rs`（新建文件与 `mod.rs` 全文件均 `rc=0`）
+- [x] `source .env.test && cargo test -p mega2 --lib contract::policy::guard::bot_assertion::tests`（新增 `(new)` 测试覆盖主/备 `kid` 验签、4096B 上限、凭据互斥、`enabled=false` `401`、精确时间不等式与 `60 + 2 * max_skew_secs` 边界、匿名委托人拒收、64 前缀上限、越权 scope `403` 及与 `BOT-07` 格式一致的跨仓黄金向量）
+- [x] `source .env.test && cargo test -p mega2 --lib contract::policy::`（复核既有 Cedar 策略与空 `EntityStore` fail-closed 前提未改变）
+- [x] 执行「全局 `GC-11` 生产区 panic 守卫」：参数 `src/contract/policy/guard/bot_assertion.rs src/contract/policy/guard/mod.rs`（新建文件与 `mod.rs` 全文件均 `rc=0`）
 
 **Dependencies:** `SPB-02`
 
@@ -1534,7 +1534,7 @@
 
 - [x] `docs/configuration.md` 与 `docs/configuration.zh.md` 已同卡成对同步 `[bot_auth]` 配置项、固定 60s TTL、2 槽轮换及热重载重启字段（`SPB-01`、`SPB-09`）。
 - [ ] `docs/manual/authz.md` 与 `docs/manual/authz.en.md` 已同卡成对同步 `ServicePrincipal`、`maintainers` 对称 `collaborateChangeList` 与 `cedar_guard.rs` 三方交集求值模型（`SPB-02`、`SPB-11`）。
-- [ ] `docs/errors.md` 与 `docs/errors.en.md` 已同卡成对同步 Bot 断言 `401`/`403` 错误语义与优先级（`SPB-03`）。
+- [x] `docs/errors.md` 与 `docs/errors.en.md` 已同卡成对同步 Bot 断言 `401`/`403` 错误语义与优先级（`SPB-03`）。
 - [ ] `docs/refactoring/{contract,traces,integration}.md` 已分别同步全局最外层 28 路由白名单（含 `/api/v1/lfs/*` 拦截）、Traces 同形 `404` 委托读（撤权 ≤ `60 + 2 * max_skew_secs`）与 `spb.audit.v1` 同事务原子双主体写审计 + 最外层统一 `403` 拒审契约（`SPB-10`、`SPB-05`、`SPB-06`）。
 - [ ] `docs/plan/plan-long.md`（`SB-02`）、`docs/plan/plan-status.md` 与 `docs/plan/README.md` 已同步终态（`SPB-08`）。
 
@@ -1548,8 +1548,8 @@
 |---|---|---|---|---|---|---|
 | `SPB-01` | `in-progress` / `locally-accepted` | `e4932a1738f3`（本地签名提交，`CARD_BASE=1901e92d808e`） | `config::validate::tests` 109/0/0、`config::redaction::tests` 12/0/0、`config::tests` 79/0/0；A 组 `config init` + `config validate --deny-warnings`（init/config/config-review）全通过 + 坏配置 `rc=1` 零密钥泄露；`GC-11` 5 文件 `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 01:32:11 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/configuration.{md,zh.md}` | `SPB-07` |
 | `SPB-09` | `in-progress` / `locally-accepted` | `31bed43d48de`（本地签名提交，`CARD_BASE=e4932a1738f3`） | `config::reload::tests` 21/0/0；A 组 `config validate --deny-warnings`（config/config-review）全通过 + 坏配置 `rc=1` 零密钥泄露；`GC-11` `reload.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 01:38:01 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/configuration.{md,zh.md}` | `SPB-07` |
-| `SPB-02` | `in-progress` / `locally-accepted` | 本卡本地提交（G-12 不推送窗口，`CARD_BASE=31bed43d48de`） | `contract::policy::` 301/0/0（新增 Cedar Validator、ServicePrincipal 14 项独占拒绝、人类 `collaborateChangeList` 对称、空 `EntityStore` fail-closed、零 `UnprotectedRequest` 回退）；`GC-11` `mod.rs`/`cedar_guard.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 01:46:08 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/manual/authz.{md,en.md}` | `SPB-07` |
-| `SPB-03` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
+| `SPB-02` | `in-progress` / `locally-accepted` | `eb8876c13a0d`（本地签名提交，`CARD_BASE=31bed43d48de`） | `contract::policy::` 301/0/0（新增 Cedar Validator、ServicePrincipal 14 项独占拒绝、人类 `collaborateChangeList` 对称、空 `EntityStore` fail-closed、零 `UnprotectedRequest` 回退）；`GC-11` `mod.rs`/`cedar_guard.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 01:46:08 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/manual/authz.{md,en.md}` | `SPB-07` |
+| `SPB-03` | `in-progress` / `locally-accepted` | 本卡本地提交（G-12 不推送窗口，`CARD_BASE=eb8876c13a0d`） | `bot_assertion::tests` 5/0/0、`contract::policy::` 306/0/0（覆盖主/备 `kid` 黄金向量、4096B、凭据互斥、`enabled=false`/trunk `401`、精确双倍 skew 边界、`DEP-SPB-06` 6 项严格上限、空 `scopes` `401` 与未知 `scopes` `403`）；`GC-11` `bot_assertion.rs`/`mod.rs` `rc=0`；静态 diff+新文件守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 02:00:12 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/errors.{md,en.md}` | `SPB-07` |
 | `SPB-10` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
 | `SPB-11` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
 | `SPB-04` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |

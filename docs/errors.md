@@ -270,3 +270,18 @@ WH-14 补齐两条同类 `MegaError::Other` 配置错误，两者在 enabled 与
 - `500 Internal Server Error` — `code = "audit_unavailable" | "internal_error"`（审计写入失败 fail-closed）
 
 operator 写命令审计 DTO（`OX-111` `OperatorAuditRecord`）严格限定五个白名单字段（`actor_name`、`binding_id`、`action`、`idempotency_key`、`outcome_code`），构造器仅接受已鉴权的 `AuthorizedOperator`、经 `OperatorAuditIdempotencyKey::parse` 校验的键与闭合 `OperatorAuditOutcomeCode` 枚举，拒绝通用内部对象或未校验诊断文本。其自定义 `Serialize` 与 `Debug` 输出（`OX-154`）对所有字段做纵深脱敏，绝不输出原始 operator token、GitHub PAT、SSH 私钥或原始 stderr。所有写命令均须先经 `execute_audited_operator_write`（`OX-46`）通过 `OperatorAuditSink` 记录具名审计事件，审计写入失败即 fail-closed 返回 `500 audit_unavailable`，绝不推进游标。`cursor-reset` 与 `force` 共享的两端 tip 预检（`OX-45` `preflight_operator_expected_tips` / `verify_preflight_generation_unchanged`）在缺少或非法 `expected_remote_tip`/`expected_local_oid`、binding 非 `parked`、或请求中途 `generation` 变更时一律 fail-closed 返回 `409` 且不写游标、不改派为 `force`。随后的实时两端复核（`OX-78` `revalidate_operator_expected_tips`）每次都会重新执行实时 SSH `advertise` 并重读本地原生 `main` OID，绝不复用 `status` 缓存观察值；任一端与请求不符即返回 `409 precondition_mismatch` 且零游标写入。`POST /api/v1/github-sync/bindings/{id}/cursor-reset`（`OX-17`）串联 `OX-37`（`cursor_reset` 范围）→ `OX-45` 预检 → `OX-78` 实时复核并要求两端非零 tip 相等 → `OX-46` 具名审计 → `OX-137` 游标 CAS（零 receive-pack），并发 CAS 竞争映射为 `409 cursor_cas_conflict`。`POST /api/v1/github-sync/bindings/{id}/force`（`OX-18`）严格要求 `force` 范围（`cursor_reset` 不授 `force`），经 `OX-45`/`OX-78` 实时复核并验证第三 OID 构造 `ValidatedForce`，先经 `OX-46` fail-closed 具名审计再调用 `OX-79` 发送原语；远端 `ng` 映射 `409 precondition_mismatch`、并发 CAS 映射 `409 cursor_cas_conflict`、审计或远端/传输失败映射 `500` 且均保持 `parked` 游标不变。
+
+## plan-20261201-service-principal-bot（委托 Bot `X-Mega-Service-Assertion` `401` / `403` 语义与优先级，`SPB-03`）
+
+当 HTTP 请求携带 `X-Mega-Service-Assertion` 请求头时，验证器按固定优先级执行**认证先于鉴权**（无该头则 O(1) 透传，不改变既有 Cookie / PAT / `orion2` 通道语义；任意错误输出与日志严禁回显原始 JWT 或 HMAC 密钥）：
+
+- **`401 Unauthorized`（认证 / 格式 / 边界拒收，写 0 行 `audit_logs`）：**
+  - `[bot_auth].enabled = false` 或运行形态非 `monorepo.push_policy = "review"`；
+  - 凭据混用：请求同时携带 `X-Mega-Service-Assertion` 与 `Cookie` 或 `Authorization`（禁止回落至人类会话或 Mono PAT）；
+  - 请求头重复、非 UTF-8、为空或超过 4096 字节（`DEP-SPB-06`）；
+  - 非三段式紧凑 JWS、`alg != "HS256"`、`typ` 非缺省且非 `"JWT"`、`kid` 缺失或不在活跃 `kid` / 轮换 `previous_kid` 槽位、常量时间 HMAC-SHA256 验签失败；
+  - `iss` / `aud` 不匹配；违反精确时间不等式（`exp <= iat`、`exp - iat > 60`、`now < iat - max_skew_secs` 或 `now > exp + max_skew_secs`；双端 NTP 同步前提下最坏自然失效上界 `<= 60 + 2 * max_skew_secs`）；
+  - `jti` / `bot_id` / `grant_id` 为空或超 128 字符、`bot_slug` 不满足 `^[a-z0-9][a-z0-9._-]{1,62}$`、`delegator_username` 为空或等于 `"__anonymous__"`、`path_prefixes` 为空 / 超 64 项 / 含非规范路径、或 `scopes` 为空数组。
+- **`403 Forbidden`（已验签授权拒绝，进入外层拒绝审计）：**
+  - 密码学验签与基础结构全部合法，但 `scopes` 包含四类白名单（`code:read`、`cl:read`、`cl:collab_write`、`traces:read`）之外的任意未知项（如 `docs:write`、`channels:write`）；
+  - 后续由最外层路由白名单与三方交集求值器（`SPB-10` / `SPB-11`）拦截的非 28 白名单路由、缺少所需 `BotScope`、运行态 `cedar.enforcement != "enforce"`、路径前缀越界或委托人 Cedar 权限不足。

@@ -258,3 +258,18 @@ WH-14 adds two more `MegaError::Other` config errors of the same kind. Both run 
 - `[[storage_events.targets]] oci_repositories contains an invalid OCI repository name`: filter entries must be canonical distribution `remoteName`s, using the same check as inbound `/v2` (single implementation in `src/common/oci_name.rs`, case-sensitive, no folding). A name the router can never produce can never match, which would be a silently dead subscription, so it fails closed.
 
 Neither diagnostic echoes the target `url`, `secret_ref`, or any secret; they only name the field path and the rule.
+
+## plan-20261201-service-principal-bot (Delegated Bot `X-Mega-Service-Assertion` `401` / `403` Semantics and Priority, `SPB-03`)
+
+When an HTTP request carries `X-Mega-Service-Assertion`, verification enforces deterministic **authentication-before-authorization** priority (requests without the header pass through in O(1) without affecting Cookie, PAT, or `orion2` channels; error responses and logs never echo raw JWTs or HMAC secrets):
+
+- **`401 Unauthorized` (authentication / format / receiver-bound rejection; writes 0 `audit_logs` rows):**
+  - `[bot_auth].enabled = false` or `monorepo.push_policy != "review"`;
+  - Credential mixing: carrying `X-Mega-Service-Assertion` together with `Cookie` or `Authorization` (no fallback to human session or Mono PAT);
+  - Duplicate, non-UTF-8, empty, or `> 4096`-byte assertion header (`DEP-SPB-06`);
+  - Malformed JWS segment count, `alg != "HS256"`, `typ` present and not `"JWT"`, missing or unknown `kid` (not matching active `kid` or rotation `previous_kid`), or constant-time HMAC-SHA256 verification failure;
+  - `iss` / `aud` mismatch; violation of exact time inequalities (`exp <= iat`, `exp - iat > 60`, `now < iat - max_skew_secs`, or `now > exp + max_skew_secs`, bounding worst-case post-revocation natural expiry to `<= 60 + 2 * max_skew_secs` under dual-host NTP sync);
+  - Empty or `> 128`-char `jti` / `bot_id` / `grant_id`, invalid `bot_slug` (must match `^[a-z0-9][a-z0-9._-]{1,62}$`), empty or `"__anonymous__"` `delegator_username`, `path_prefixes` empty / `> 64` items / containing a non-canonical path, or empty `scopes` array.
+- **`403 Forbidden` (post-verification authorization denial; audited by the outer guard):**
+  - Cryptographic signature and structural bounds are valid, but `scopes` contains any entry outside the 4-scope allowlist (`code:read`, `cl:read`, `cl:collab_write`, `traces:read`), such as `docs:write` or `channels:write`;
+  - Downstream rejections enforced by the outer route allowlist and three-way intersection evaluator (`SPB-10` / `SPB-11`): non-allowlisted routes, missing required `BotScope`, runtime `cedar.enforcement != "enforce"`, out-of-prefix target paths, or insufficient live delegator Cedar permissions.

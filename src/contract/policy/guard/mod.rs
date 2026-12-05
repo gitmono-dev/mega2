@@ -1,3 +1,4 @@
+pub mod bot_assertion;
 pub mod cedar_guard;
 #[cfg(test)]
 mod http_enforcement;
