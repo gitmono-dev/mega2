@@ -910,13 +910,6 @@ pub(crate) fn validate_trunk_config_surface(config: &Config) -> Result<(), MegaE
             "git.push_auth requires git.ssh_receive_pack=false (SSH receive-pack must be explicitly disabled for storage-only)".to_string(),
         ));
     }
-    if config.oci.enabled && !config.git.storage_only() {
-        return Err(MegaError::Other(
-            "[oci] enabled=true requires git.push_auth (storage-only); the OCI \
-             Distribution surface is only mounted in storage-only deployments"
-                .to_string(),
-        ));
-    }
     Ok(())
 }
 

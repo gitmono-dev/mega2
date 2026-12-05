@@ -668,12 +668,16 @@ impl GithubSyncOperatorToken {
     }
 }
 
+fn default_oci_enabled() -> bool {
+    true
+}
+
 /// OCI Distribution (container registry) settings (ADR-DR-01).
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct OciConfig {
-    /// Mount `/v2` when true AND `git.storage_only()`. Default `false`
-    /// (fail-closed: the surface is not registered).
-    #[serde(default)]
+    /// Mount `/v2` when true (both storage-only and review deployments).
+    /// Default `true`; set to `false` to explicitly disable the OCI surface.
+    #[serde(default = "default_oci_enabled")]
     pub enabled: bool,
     /// Mount `/api/v1/user/token*` and switch storage-only browser session
     /// resolution to `WebsiteSessionStore` when true AND `enabled=true` AND
@@ -681,6 +685,15 @@ pub struct OciConfig {
     /// `false`. Does not change whether `/v2` accepts `access_token`.
     #[serde(default)]
     pub accept_user_tokens: bool,
+}
+
+impl Default for OciConfig {
+    fn default() -> Self {
+        Self {
+            enabled: default_oci_enabled(),
+            accept_user_tokens: false,
+        }
+    }
 }
 
 /// Storage-only committed-write outbound emitter settings (ADR-WH-01).

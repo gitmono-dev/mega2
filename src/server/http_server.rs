@@ -1002,7 +1002,7 @@ pub async fn app(ctx: AppContext, host: String, port: u16) -> Result<Router, Meg
     // OCI OpenAPI stubs document `/v2/...` but must not be merged into the live
     // OpenApiRouter: those stub routes conflict with the runtime `/{*tail}`
     // dispatcher nested at `/v2` below. Merge OpenAPI paths into `api` only.
-    let include_oci = protocol_surface && storage_only && config.oci.enabled;
+    let include_oci = config.oci.enabled;
     let (router, _) = if protocol_surface {
         OpenApiRouter::with_openapi(ApiDoc::openapi())
             .merge(lfs_router::routers().with_state(api_state.clone()))
@@ -1022,7 +1022,6 @@ pub async fn app(ctx: AppContext, host: String, port: u16) -> Result<Router, Meg
             .with_state(api_state.clone())
             .split_for_parts()
     } else {
-        // Review morphology: never register OCI `/v2` (ADR-DR-01 fail-closed).
         OpenApiRouter::with_openapi(ApiDoc::openapi())
             .merge(lfs_router::routers().with_state(api_state.clone()))
             .nest(
@@ -1235,7 +1234,7 @@ fn with_traces(
 pub(crate) fn build_openapi(config: &Config) -> utoipa::openapi::OpenApi {
     let storage_only = config.git.storage_only();
     let protocol_surface = storage_only || config.monorepo.push_policy == PushPolicy::Trunk;
-    let include_oci = protocol_surface && storage_only && config.oci.enabled;
+    let include_oci = config.oci.enabled;
     let mut api = if protocol_surface {
         OpenApiRouter::with_openapi(ApiDoc::openapi())
             .merge(lfs_router::routers())
@@ -2408,15 +2407,21 @@ mod tests {
     }
 
     #[test]
-    fn review_openapi_never_includes_oci() {
-        let (_, api) = OpenApiRouter::with_openapi(ApiDoc::openapi())
-            .merge(lfs_router::routers())
-            .nest("/api/v1", api_router::routers())
-            .split_for_parts();
-        let paths: Vec<String> = api.paths.paths.keys().cloned().collect();
+    fn review_openapi_respects_oci_enabled() {
+        let mut cfg = load_repo_config_for_openapi("config/config-review.toml");
+        assert!(cfg.oci.enabled, "review config enables OCI by default");
+
+        let with_paths: Vec<String> = build_openapi(&cfg).paths.paths.keys().cloned().collect();
         assert!(
-            paths.iter().all(|p| !p.contains("/v2")),
-            "review OpenAPI must never include OCI /v2: {paths:?}"
+            with_paths.iter().any(|p| p.starts_with("/v2")),
+            "review OpenAPI with oci.enabled=true must include OCI /v2: {with_paths:?}"
+        );
+
+        cfg.oci.enabled = false;
+        let without_paths: Vec<String> = build_openapi(&cfg).paths.paths.keys().cloned().collect();
+        assert!(
+            without_paths.iter().all(|p| !p.starts_with("/v2")),
+            "review OpenAPI with oci.enabled=false must omit OCI /v2: {without_paths:?}"
         );
     }
 

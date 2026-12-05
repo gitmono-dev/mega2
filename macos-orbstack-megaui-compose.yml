@@ -98,14 +98,14 @@ services:
         condition: service_healthy
     environment:
       MEGA_BASE_DIR: /var/lib/mega2
+      MEGA_CONFIG: /etc/mega2/config-review.toml
       MEGA_DATABASE__DB_TYPE: postgres
       MEGA_DATABASE__DB_URL: postgres://mega2:mega2_local_password@postgres:5432/mega2
       MEGA_DATABASE__MIN_CONNECTION: 1
       MEGA_REDIS__URL: redis://redis:6379
-      MEGA_MONOREPO__PUSH_POLICY: trunk
+      MEGA_MONOREPO__PUSH_POLICY: review
       MEGA_CEDAR__ENFORCEMENT: "off"
       MEGA_GIT__ANONYMOUS_ACCESS: "true"
-      MEGA_GIT__PUSH_AUTH: none
       MEGA_GIT__SSH_RECEIVE_PACK: "false"
       MEGA_OBJECT_STORAGE__STORAGE_TYPE: s3compatible
       MEGA_OBJECT_STORAGE__S3__REGION: us-east-1
@@ -114,8 +114,9 @@ services:
       MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY: rustfs_secret
       MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL: http://rustfs:9000
       MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL: http://mega2-rustfs.orb.local:9000
-      MEGA_OCI__ENABLED: "true"
+      MEGA_OCI__ENABLED: ${MEGA_OCI__ENABLED:-true}
       MEGA_OAUTH__WEBSITE_API_BASE_URL: http://website-next:7001
+      MEGA_OAUTH__ALLOWED_CORS_ORIGINS: http://localhost:7001,http://127.0.0.1:7001
       MEGA_LOG__PRINT_STD: "true"
     command: ["service", "http", "--host", "0.0.0.0", "-p", "8000"]
     volumes:

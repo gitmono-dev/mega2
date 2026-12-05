@@ -83,7 +83,7 @@ pub(crate) fn authorize_resolved_read(
         ResolvedCredentials::Missing | ResolvedCredentials::Invalid => Err(OciError::Unauthorized),
         ResolvedCredentials::Static(_) => Ok(()),
         ResolvedCredentials::User(user_token) => match git.push_auth {
-            Some(PushAuth::Token) => {
+            Some(PushAuth::Token) | None => {
                 if user_token_covers_repo(user_token.username(), repo) {
                     Ok(())
                 } else {
@@ -91,7 +91,6 @@ pub(crate) fn authorize_resolved_read(
                 }
             }
             Some(PushAuth::None) => Ok(()),
-            None => Err(OciError::Unauthorized),
         },
     }
 }
@@ -123,7 +122,19 @@ pub(crate) fn authorize_resolved_write(
                 }
             }
         },
-        None => Err(OciError::Unauthorized),
+        None => match resolved {
+            ResolvedCredentials::Missing | ResolvedCredentials::Invalid => {
+                Err(OciError::Unauthorized)
+            }
+            ResolvedCredentials::Static(_) => Err(OciError::Unauthorized),
+            ResolvedCredentials::User(user_token) => {
+                if user_token_covers_repo(user_token.username(), repo) {
+                    Ok(())
+                } else {
+                    Err(OciError::Denied)
+                }
+            }
+        },
     }
 }
 

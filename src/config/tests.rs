@@ -98,19 +98,28 @@ fn trunk_without_push_auth_is_rejected() {
 }
 
 #[test]
-fn oci_enabled_requires_storage_only() {
+fn oci_enabled_by_default_in_review_and_storage_only() {
+    assert!(crate::config::OciConfig::default().enabled);
+
     let mut review = valid_config();
-    review.oci.enabled = true;
-    let err = review
+    assert!(review.oci.enabled);
+    review
         .validate()
-        .expect_err("[oci] enabled=true must fail closed without git.push_auth");
-    assert!(err.to_string().contains("[oci]"), "{err}");
+        .expect("[oci] enabled by default in review mode");
+    review.oci.enabled = false;
+    review
+        .validate()
+        .expect("[oci] can be disabled explicitly in review mode");
 
     let mut storage_only = trunk_config(std::env::temp_dir().as_path());
-    storage_only.oci.enabled = true;
+    assert!(storage_only.oci.enabled);
     storage_only
         .validate()
-        .expect("[oci] enabled in storage-only");
+        .expect("[oci] enabled by default in storage-only");
+    storage_only.oci.enabled = false;
+    storage_only
+        .validate()
+        .expect("[oci] can be disabled explicitly in storage-only");
 }
 
 #[test]
