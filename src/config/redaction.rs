@@ -56,6 +56,15 @@ pub fn redact_ci_checks_hmac_secret(secret: Option<&super::secret::SecretString>
     }
 }
 
+/// Completely masks `bot_auth.hmac_secret` and `bot_auth.previous_hmac_secret` for logs and
+/// diagnostics without revealing any prefix.
+pub fn redact_bot_auth_hmac_secret(secret: Option<&super::secret::SecretString>) -> &'static str {
+    match secret {
+        Some(_) => REDACTED,
+        None => "<unset>",
+    }
+}
+
 pub fn redact_secret_value(input: &str) -> String {
     let trimmed = input.trim();
     if trimmed.chars().count() <= 4 {
@@ -221,5 +230,59 @@ mod tests {
             REDACTED
         );
         assert_eq!(redact_ci_checks_hmac_secret(None), "<unset>");
+    }
+
+    #[test]
+    fn bot_auth_hmac_secrets_are_fully_redacted_in_debug_serialize_and_logs() {
+        let primary_plain = "super-secret-bot-hmac-key-0123456789abcdef";
+        let previous_plain = "previous-secret-bot-hmac-key-fedcba9876543210";
+        let cfg = crate::config::BotAuthConfig {
+            enabled: true,
+            issuer: "megaui".to_string(),
+            audience: "mega2".to_string(),
+            kid: Some("k-2026-12".to_string()),
+            hmac_secret: Some(crate::config::secret::SecretString::new(primary_plain)),
+            previous_kid: Some("k-2026-11".to_string()),
+            previous_hmac_secret: Some(crate::config::secret::SecretString::new(previous_plain)),
+            max_skew_secs: 10,
+        };
+
+        let dbg_out = format!("{cfg:?}");
+        for leaked in [
+            primary_plain,
+            "super-secret",
+            previous_plain,
+            "previous-secret",
+        ] {
+            assert!(
+                !dbg_out.contains(leaked),
+                "Debug leaked secret fragment '{leaked}': {dbg_out}"
+            );
+        }
+        assert!(dbg_out.contains(REDACTED), "{dbg_out}");
+
+        let json_out = serde_json::to_string(&cfg).expect("serialize BotAuthConfig");
+        for leaked in [
+            primary_plain,
+            "super-secret",
+            previous_plain,
+            "previous-secret",
+        ] {
+            assert!(
+                !json_out.contains(leaked),
+                "JSON leaked secret fragment '{leaked}': {json_out}"
+            );
+        }
+        assert!(json_out.contains(REDACTED), "{json_out}");
+
+        assert_eq!(
+            redact_bot_auth_hmac_secret(cfg.hmac_secret.as_ref()),
+            REDACTED
+        );
+        assert_eq!(
+            redact_bot_auth_hmac_secret(cfg.previous_hmac_secret.as_ref()),
+            REDACTED
+        );
+        assert_eq!(redact_bot_auth_hmac_secret(None), "<unset>");
     }
 }

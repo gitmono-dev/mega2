@@ -8,15 +8,15 @@ use toml::Value;
 use url::Url;
 
 use super::{
-    ArtifactGcConfig, BlameConfig, BuckConfig, CI_CHECKS_MIN_HMAC_SECRET_BYTES,
-    CI_CHECKS_MIN_NONCE_RETENTION_SECS, CedarConfig, CiChecksConfig, Config, DbConfig, GitConfig,
-    GithubSyncConfig, LFSConfig, LogConfig, MonoConfig, MonoObjectFormat, Mst2Config,
-    NotificationConfig, OAuthConfig, PackConfig, ParsedCidr, PushAuth, PushPolicy, RedisConfig,
-    TracesConfig, VAULT_AUDIT_SINKS, VaultConfig, WEBHOOK_DELIVERY_LEASE_MARGIN_SECS,
-    WEBHOOK_DELIVERY_MAX_MAX_IN_FLIGHT, WEBHOOK_DELIVERY_MAX_REDRIVE_AGE_SECS,
-    WEBHOOK_DELIVERY_MAX_TOTAL_DEADLINE_SECS, WEBHOOK_DELIVERY_MIN_MAX_IN_FLIGHT,
-    WEBHOOK_DELIVERY_MIN_REDRIVE_AGE_SECS, WEBHOOK_DELIVERY_MIN_TOTAL_DEADLINE_SECS,
-    WebhookDeliveryConfig, normalize_token_path,
+    ArtifactGcConfig, BOT_AUTH_MAX_SKEW_SECS, BOT_AUTH_MIN_HMAC_SECRET_BYTES, BlameConfig,
+    BuckConfig, CI_CHECKS_MIN_HMAC_SECRET_BYTES, CI_CHECKS_MIN_NONCE_RETENTION_SECS, CedarConfig,
+    CiChecksConfig, Config, DbConfig, GitConfig, GithubSyncConfig, LFSConfig, LogConfig,
+    MonoConfig, MonoObjectFormat, Mst2Config, NotificationConfig, OAuthConfig, PackConfig,
+    ParsedCidr, PushAuth, PushPolicy, RedisConfig, TracesConfig, VAULT_AUDIT_SINKS, VaultConfig,
+    WEBHOOK_DELIVERY_LEASE_MARGIN_SECS, WEBHOOK_DELIVERY_MAX_MAX_IN_FLIGHT,
+    WEBHOOK_DELIVERY_MAX_REDRIVE_AGE_SECS, WEBHOOK_DELIVERY_MAX_TOTAL_DEADLINE_SECS,
+    WEBHOOK_DELIVERY_MIN_MAX_IN_FLIGHT, WEBHOOK_DELIVERY_MIN_REDRIVE_AGE_SECS,
+    WEBHOOK_DELIVERY_MIN_TOTAL_DEADLINE_SECS, WebhookDeliveryConfig, normalize_token_path,
     secret::{SecretRef, SecretResolver, is_secret_ref_value},
 };
 use crate::{
@@ -153,9 +153,109 @@ impl Config {
         validate_traces_config(&self.traces)?;
         validate_ci_checks_config(&self.ci_checks)?;
         validate_webhook_delivery_config(&self.webhook_delivery)?;
+        validate_bot_auth_config(self)?;
 
         Ok(())
     }
+}
+
+fn validate_bot_auth_config(config: &Config) -> Result<(), MegaError> {
+    let bot_auth = &config.bot_auth;
+
+    if bot_auth.issuer.trim().is_empty() {
+        return Err(MegaError::Other(
+            "bot_auth.issuer must not be empty".to_string(),
+        ));
+    }
+    if bot_auth.audience.trim().is_empty() {
+        return Err(MegaError::Other(
+            "bot_auth.audience must not be empty".to_string(),
+        ));
+    }
+    if bot_auth.max_skew_secs > BOT_AUTH_MAX_SKEW_SECS {
+        return Err(MegaError::Other(format!(
+            "bot_auth.max_skew_secs must be <= {} seconds, got {}",
+            BOT_AUTH_MAX_SKEW_SECS, bot_auth.max_skew_secs
+        )));
+    }
+
+    if let Some(kid) = bot_auth.kid.as_deref()
+        && kid.trim().is_empty()
+    {
+        return Err(MegaError::Other(
+            "bot_auth.kid must not be empty when configured".to_string(),
+        ));
+    }
+
+    match (&bot_auth.previous_kid, &bot_auth.previous_hmac_secret) {
+        (Some(prev_kid), Some(prev_secret)) => {
+            let trimmed_prev_kid = prev_kid.trim();
+            if trimmed_prev_kid.is_empty() {
+                return Err(MegaError::Other(
+                    "bot_auth.previous_kid must not be empty when configured".to_string(),
+                ));
+            }
+            let raw = prev_secret.expose_secret();
+            if raw.trim().is_empty() || raw.len() < BOT_AUTH_MIN_HMAC_SECRET_BYTES {
+                return Err(MegaError::Other(format!(
+                    "bot_auth.previous_hmac_secret must be at least {} bytes when configured",
+                    BOT_AUTH_MIN_HMAC_SECRET_BYTES
+                )));
+            }
+            if bot_auth.kid.as_deref().map(str::trim) == Some(trimmed_prev_kid) {
+                return Err(MegaError::Other(
+                    "bot_auth.previous_kid must differ from bot_auth.kid".to_string(),
+                ));
+            }
+        }
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(MegaError::Other(
+                "bot_auth.previous_kid and bot_auth.previous_hmac_secret must be configured together"
+                    .to_string(),
+            ));
+        }
+        (None, None) => {}
+    }
+
+    if bot_auth.enabled {
+        if config.monorepo.push_policy != PushPolicy::Review {
+            return Err(MegaError::Other(
+                "bot_auth.enabled = true requires monorepo.push_policy = \"review\"".to_string(),
+            ));
+        }
+        if config.cedar.enforcement != "enforce" {
+            return Err(MegaError::Other(format!(
+                "bot_auth.enabled = true requires cedar.enforcement = \"enforce\", got \"{}\"",
+                config.cedar.enforcement
+            )));
+        }
+        if bot_auth
+            .kid
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+            .is_none()
+        {
+            return Err(MegaError::Other(
+                "bot_auth.kid is required and must be non-empty when bot_auth.enabled is true"
+                    .to_string(),
+            ));
+        }
+        let Some(secret) = bot_auth.hmac_secret.as_ref() else {
+            return Err(MegaError::Other(
+                "bot_auth.hmac_secret is required when bot_auth.enabled is true".to_string(),
+            ));
+        };
+        let raw = secret.expose_secret();
+        if raw.trim().is_empty() || raw.len() < BOT_AUTH_MIN_HMAC_SECRET_BYTES {
+            return Err(MegaError::Other(format!(
+                "bot_auth.hmac_secret must be at least {} bytes when bot_auth.enabled is true",
+                BOT_AUTH_MIN_HMAC_SECRET_BYTES
+            )));
+        }
+    }
+
+    Ok(())
 }
 
 fn validate_webhook_delivery_config(config: &WebhookDeliveryConfig) -> Result<(), MegaError> {
@@ -2193,6 +2293,8 @@ fn is_sensitive_source_field_path(field_path: &str) -> bool {
             | "object_storage.s3.public_endpoint_url"
             | "notification.webhook.token_ref"
             | "ci_checks.hmac_secret"
+            | "bot_auth.hmac_secret"
+            | "bot_auth.previous_hmac_secret"
     )
 }
 
@@ -2369,6 +2471,7 @@ pub(crate) fn known_fields(path: &str) -> Option<&'static [&'static str]> {
             "traces",
             "ci_checks",
             "webhook_delivery",
+            "bot_auth",
         ]),
         "log" => Some(&["level", "print_std", "with_ansi"]),
         "database" => Some(&[
@@ -2533,6 +2636,16 @@ pub(crate) fn known_fields(path: &str) -> Option<&'static [&'static str]> {
             "outbox_lease_secs",
             "max_in_flight",
             "max_redrive_age_secs",
+        ]),
+        "bot_auth" => Some(&[
+            "enabled",
+            "issuer",
+            "audience",
+            "kid",
+            "hmac_secret",
+            "previous_kid",
+            "previous_hmac_secret",
+            "max_skew_secs",
         ]),
         _ => None,
     }
@@ -5893,5 +6006,183 @@ mod tests {
         let message = err.to_string();
         assert!(message.contains("bindings[1].remote"), "{err}");
         assert!(message.contains("bindings[2].remote"), "{err}");
+    }
+
+    #[test]
+    fn bot_auth_config_defaults_fail_closed_constraints_and_rotation_rules() {
+        let config = valid_config();
+        assert!(!config.bot_auth.enabled);
+        assert_eq!(config.bot_auth.issuer, "megaui");
+        assert_eq!(config.bot_auth.audience, "mega2");
+        assert_eq!(config.bot_auth.kid, None);
+        assert_eq!(config.bot_auth.hmac_secret, None);
+        assert_eq!(config.bot_auth.previous_kid, None);
+        assert_eq!(config.bot_auth.previous_hmac_secret, None);
+        assert_eq!(config.bot_auth.max_skew_secs, 10);
+        assert_eq!(crate::config::BOT_ASSERTION_MAX_TTL_SECS, 60);
+        config
+            .validate()
+            .expect("default disabled bot_auth must validate");
+
+        // Known fields whitelist and sensitive paths.
+        assert!(known_fields("").unwrap().contains(&"bot_auth"));
+        assert_eq!(
+            known_fields("bot_auth").unwrap(),
+            &[
+                "enabled",
+                "issuer",
+                "audience",
+                "kid",
+                "hmac_secret",
+                "previous_kid",
+                "previous_hmac_secret",
+                "max_skew_secs",
+            ]
+        );
+        assert!(is_sensitive_source_field_path("bot_auth.hmac_secret"));
+        assert!(is_sensitive_source_field_path(
+            "bot_auth.previous_hmac_secret"
+        ));
+
+        // Unknown key rejected.
+        let unknown: toml::Value = toml::from_str(
+            r#"
+            [bot_auth]
+            enabled = false
+            max_ttl_secs = 30
+            "#,
+        )
+        .expect("parse unknown bot_auth key");
+        let err = reject_unknown_fields(&unknown).expect_err("unknown bot_auth key must fail");
+        assert!(err.to_string().contains("bot_auth.max_ttl_secs"), "{err}");
+
+        // Valid enabled configuration (review + cedar enforce + kid + >=32B secret + skew <= 30).
+        let valid_secret = "bot-auth-primary-hmac-secret-0123456789abcdef";
+        let prev_secret = "bot-auth-previous-hmac-secret-fedcba9876543210";
+        let enabled_base = || {
+            let mut cfg = valid_config();
+            cfg.monorepo.push_policy = PushPolicy::Review;
+            cfg.cedar.enforcement = "enforce".to_string();
+            cfg.bot_auth.enabled = true;
+            cfg.bot_auth.kid = Some("k-active".to_string());
+            cfg.bot_auth.hmac_secret = Some(crate::config::secret::SecretString::new(valid_secret));
+            cfg
+        };
+        enabled_base()
+            .validate()
+            .expect("valid enabled bot_auth config must pass");
+
+        // Trunk mode rejected when enabled.
+        let mut trunk_cfg = enabled_base();
+        trunk_cfg.monorepo.push_policy = PushPolicy::Trunk;
+        trunk_cfg.git.push_auth = Some(PushAuth::None);
+        trunk_cfg.git.ssh_receive_pack = Some(false);
+        trunk_cfg.cedar.enforcement = "off".to_string();
+        let err = trunk_cfg
+            .validate()
+            .expect_err("bot_auth enabled in trunk mode must fail");
+        assert!(
+            err.to_string().contains("monorepo.push_policy")
+                || err.to_string().contains("cedar.enforcement"),
+            "{err}"
+        );
+
+        // Cedar enforcement off and shadow rejected when enabled.
+        for bad_enforcement in ["off", "shadow"] {
+            let mut cfg = enabled_base();
+            cfg.cedar.enforcement = bad_enforcement.to_string();
+            let err = cfg
+                .validate()
+                .expect_err("bot_auth enabled without cedar enforce must fail");
+            assert!(err.to_string().contains("cedar.enforcement"), "{err}");
+        }
+
+        // Missing or blank kid rejected when enabled.
+        for bad_kid in [None, Some(String::new()), Some("   ".to_string())] {
+            let mut cfg = enabled_base();
+            cfg.bot_auth.kid = bad_kid;
+            let err = cfg
+                .validate()
+                .expect_err("bot_auth enabled with missing/blank kid must fail");
+            assert!(err.to_string().contains("bot_auth.kid"), "{err}");
+        }
+
+        // Missing or short hmac_secret rejected without leaking plaintext.
+        let short_secret = "short-bot-secret-value-leakcheck";
+        assert!(short_secret.len() >= 32);
+        let too_short = "short-secret-leakcheck-1234567";
+        assert_eq!(too_short.len(), 30);
+        for bad_secret in [
+            None,
+            Some(crate::config::secret::SecretString::new("   ")),
+            Some(crate::config::secret::SecretString::new(too_short)),
+        ] {
+            let mut cfg = enabled_base();
+            cfg.bot_auth.hmac_secret = bad_secret;
+            let err = cfg
+                .validate()
+                .expect_err("missing/short bot_auth.hmac_secret must fail");
+            let msg = err.to_string();
+            assert!(msg.contains("bot_auth.hmac_secret"), "{msg}");
+            assert!(!msg.contains(too_short), "error leaked secret: {msg}");
+        }
+
+        // max_skew_secs bounds: 0 and 30 valid, 31 rejected.
+        for ok_skew in [0, 10, 30] {
+            let mut cfg = enabled_base();
+            cfg.bot_auth.max_skew_secs = ok_skew;
+            cfg.validate()
+                .unwrap_or_else(|e| panic!("max_skew_secs={ok_skew} must pass: {e}"));
+        }
+        let mut bad_skew = enabled_base();
+        bad_skew.bot_auth.max_skew_secs = 31;
+        let err = bad_skew
+            .validate()
+            .expect_err("max_skew_secs > 30 must fail");
+        assert!(err.to_string().contains("bot_auth.max_skew_secs"), "{err}");
+
+        // 2-slot key rotation: must be paired, non-empty, >=32B, and previous_kid != kid.
+        let mut only_prev_kid = enabled_base();
+        only_prev_kid.bot_auth.previous_kid = Some("k-prev".to_string());
+        let err = only_prev_kid
+            .validate()
+            .expect_err("previous_kid without previous_hmac_secret must fail");
+        assert!(err.to_string().contains("previous_kid"), "{err}");
+
+        let mut only_prev_secret = enabled_base();
+        only_prev_secret.bot_auth.previous_hmac_secret =
+            Some(crate::config::secret::SecretString::new(prev_secret));
+        let err = only_prev_secret
+            .validate()
+            .expect_err("previous_hmac_secret without previous_kid must fail");
+        assert!(err.to_string().contains("previous_hmac_secret"), "{err}");
+
+        let mut short_prev_secret = enabled_base();
+        short_prev_secret.bot_auth.previous_kid = Some("k-prev".to_string());
+        short_prev_secret.bot_auth.previous_hmac_secret =
+            Some(crate::config::secret::SecretString::new(too_short));
+        let err = short_prev_secret
+            .validate()
+            .expect_err("short previous_hmac_secret must fail");
+        let msg = err.to_string();
+        assert!(msg.contains("bot_auth.previous_hmac_secret"), "{msg}");
+        assert!(!msg.contains(too_short), "error leaked prev secret: {msg}");
+
+        let mut dup_kid = enabled_base();
+        dup_kid.bot_auth.previous_kid = Some("k-active".to_string());
+        dup_kid.bot_auth.previous_hmac_secret =
+            Some(crate::config::secret::SecretString::new(prev_secret));
+        let err = dup_kid
+            .validate()
+            .expect_err("previous_kid == kid must fail");
+        assert!(err.to_string().contains("previous_kid"), "{err}");
+
+        let mut valid_rotation = enabled_base();
+        valid_rotation.bot_auth.previous_kid = Some("k-prev".to_string());
+        valid_rotation.bot_auth.previous_hmac_secret =
+            Some(crate::config::secret::SecretString::new(prev_secret));
+        valid_rotation
+            .validate()
+            .expect("valid 2-slot rotation must pass");
     }
 }

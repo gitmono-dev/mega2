@@ -119,12 +119,17 @@ mega2 --config /etc/mega2/config.toml config secret check redis.url \
     - `METADATA_LIMIT_DEFAULT`：50；`SEARCH_LIMIT_DEFAULT`：20；`METADATA_LIMIT_MAX`：200；`SEARCH_LIMIT_MAX`：100。
     - `TEXT_BYTES_DEFAULT`：16384；`TEXT_BYTES_MAX`：131072；`QUERY_BYTES_MIN`：1；`QUERY_BYTES_MAX`：256；`QUERY_TIMEOUT_MS`：2000；`RESPONSE_BYTES_MAX`：1048576；`CANDIDATE_FRAGMENTS_MAX`：2000；`SCAN_BYTES_MAX`：8388608。
   - **授权：**`authorize_traces` 按凭据命名空间把静态 push token 和 Mono 账户解析成不同的 stable principal。凭据 id 不是 token secret，也不是提交作者。没有未退役绑定不能读写 traces。匿名 traces 请求被拒绝，普通匿名代码读取保持原语义。未绑定的普通代码凭据仍按原有代码门操作。更新 stream 必须同时是 owner 并具备当前目标写权限。
+- **`[bot_auth]`**：委托型 Service Principal Bot 的 HS256 断言验签配置（`X-Mega-Service-Assertion`），默认 `enabled = false`。
+  - **全部 8 个字段：**`enabled`（默认 `false`）、`issuer`（默认 `"megaui"`）、`audience`（默认 `"mega2"`）、`kid`（启用时必填且非空）、`hmac_secret`（启用时必填且 ≥ 32 字节；在日志、错误诊断与来源报告中完全遮罩）、`previous_kid` / `previous_hmac_secret`（可选 2 槽轮换键：必须成对配置、`previous_hmac_secret` ≥ 32 字节且 `previous_kid != kid`）、`max_skew_secs`（默认 `10`，合法范围 `0..=30`）。
+  - **固定 60s 协议 TTL 与双端 NTP 前提：**断言最大生存期在代码中固定为协议常量 `BOT_ASSERTION_MAX_TTL_SECS = 60` 秒（不开放配置），防止运维误配破坏 `megaui` 固定 60 秒签发契约。部署须保证 `megaui` 与 `mega2` 宿主机维持 NTP 时钟同步且满足 `|clock_megaui - clock_mega2| <= max_skew_secs`，此时撤权后的最坏自然失效上界为 `<= 60 + 2 * max_skew_secs`（默认 `max_skew_secs = 10` 时 ≤ 80s，上限 `30` 时 ≤ 120s）。
+  - **2 槽密钥轮换：**滚动切换密钥时，将旧密钥移入 `previous_kid` / `previous_hmac_secret`、写入新的 `kid` / `hmac_secret` 并受控重启；待签发端全部切至新 `kid` 后移除旧槽即可实现零中断轮换。
+  - **启动期 fail-closed 约束：**`bot_auth.enabled = true` 时，启动与 `config validate` 强制要求 `monorepo.push_policy = "review"`、`cedar.enforcement = "enforce"`（`"off"` 与 `"shadow"` 均拒绝）、非空 `kid`、≥ 32 字节 `hmac_secret` 及 `max_skew_secs <= 30`。
 
 ## 5. 启动期 fail-closed 校验
 
 `Config::validate` 和 `AppContext::new` 会在启动时拒绝不合规配置。trunk / storage-only 模式的 7 项不变式清单以 [`deploy-trunk.md`](./deploy-trunk.md) §1 为准，包括 `cedar.enforcement = off`、没有未关闭的 CL、`push_queue` 中没有非终态记录、显式设置且与模式匹配的 `push_auth`，以及 `ssh_receive_pack = false`。
 
-其他拒绝项包括未知或已移除字段、非法的 `cedar.enforcement` 值、`monorepo.admin` 中的保留匿名主体、在 storage-only 之外启用 `[oci]` / `[storage_events]`、越界的 `storage_events` 数值、非规范过滤器和不匹配的 SecretRef 命名空间。错误文本遵循 [`errors.md`](./errors.md) 的约定，不包含密钥值。
+其他拒绝项包括未知或已移除字段、非法的 `cedar.enforcement` 值、在非 `review` 或非 `cedar.enforcement = "enforce"` 下启用 `[bot_auth]` 或提供弱/不成对的 Bot HMAC 密钥、`monorepo.admin` 中的保留匿名主体、在 storage-only 之外启用 `[oci]` / `[storage_events]`、越界的 `storage_events` 数值、非规范过滤器和不匹配的 SecretRef 命名空间。错误文本遵循 [`errors.md`](./errors.md) 的约定，不包含密钥值。
 
 `[views].enabled = true` 时，服务在绑定监听之前还检查保留名 `.view`、`.filter`；见第 4 节「视图保留名」。
 

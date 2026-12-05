@@ -149,6 +149,7 @@ impl Config {
             traces: TracesConfig::default(),
             ci_checks: CiChecksConfig::default(),
             webhook_delivery: WebhookDeliveryConfig::default(),
+            bot_auth: BotAuthConfig::default(),
         }
     }
 

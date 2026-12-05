@@ -352,6 +352,7 @@ impl TestConfigBuilder {
             traces: crate::config::TracesConfig::default(),
             ci_checks: crate::config::CiChecksConfig::default(),
             webhook_delivery: crate::config::WebhookDeliveryConfig::default(),
+            bot_auth: crate::config::BotAuthConfig::default(),
         }
     }
 }

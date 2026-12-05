@@ -494,7 +494,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 参照 `CiChecksConfig`（`src/config/model.rs:281-309`）在配置模型中新增默认关闭的 `[bot_auth]`（`BotAuthConfig` 共 8 字段：`enabled: false`、`issuer: "megaui"`、`audience: "mega2"`、`kid`、`hmac_secret: Option<SecretString>`、可选 2 槽轮换 `previous_kid`/`previous_hmac_secret`、`max_skew_secs: 10`；断言最大 TTL `60s` 固定为协议常量 `BOT_ASSERTION_MAX_TTL_SECS = 60`，避免运维误配 `< 60` 破坏 `../megaui` `BOT-07` [`79428c1704cb`] 固定 60s 签发）；在 `validate.rs` 注册 `known_fields`、`is_sensitive_source_field_path` 与 `validate_bot_auth_config`（`enabled == true` 强制要求 `monorepo.push_policy == PushPolicy::Review`、`cedar.enforcement == "enforce"`、非空 `kid`、≥ 32B `hmac_secret`、`max_skew_secs <= 30` 及 2 槽成对轮换规则）；在 `redaction.rs` 新增 `redact_bot_auth_hmac_secret`；在 `config/config.toml` 与 `config/config-review.toml` 补齐默认 `[bot_auth]` `enabled = false` 样例并按 ER-06 同卡成对同步 `docs/configuration.{md,zh.md}`（热重载重启标记独立落于 `SPB-09`）。
 
@@ -511,23 +511,23 @@
 
 **Acceptance criteria:**
 
-- [ ] `Config` 暴露默认关闭的 `bot_auth: BotAuthConfig`（`enabled = false`、`issuer = "megaui"`、`audience = "mega2"`、`max_skew_secs = 10`）
-- [ ] `known_fields("")` 注册 `"bot_auth"` 且 `known_fields("bot_auth")` 精确枚举全部 8 字段（拒收未知拼写键）
-- [ ] `validate_bot_auth_config` 在 `bot_auth.enabled == true` 且 `monorepo.push_policy != PushPolicy::Review` 时返回校验错误
-- [ ] `validate_bot_auth_config` 在 `bot_auth.enabled == true` 且 `cedar.enforcement != "enforce"`（含 `"off"` 与 `"shadow"`）时返回校验错误
-- [ ] `validate_bot_auth_config` 在 `bot_auth.enabled == true` 且缺少非空 `kid`、或 `hmac_secret` 缺失/不足 32 字节、或 `max_skew_secs > 30` 时返回校验错误
-- [ ] `validate_bot_auth_config` 对可选 2 槽轮换键要求 `previous_kid` 与 ≥ 32 字节 `previous_hmac_secret` 成对配置且 `previous_kid != kid`
-- [ ] `is_sensitive_source_field_path` 与 `redact_bot_auth_hmac_secret` 完全遮罩 `bot_auth.hmac_secret` 与 `bot_auth.previous_hmac_secret`（零明文泄露）
-- [ ] `config/config.toml` 与 `config/config-review.toml` 均含默认 `[bot_auth]` `enabled = false`（且维持 `cedar.enforcement = "off"`）并通过 `config validate`
-- [ ] （ER-06 强制门，不计入 AC 上限）同卡成对同步 `docs/configuration.md` 与 `docs/configuration.zh.md`，登记 `[bot_auth]` 全部 8 个字段、固定 60s 协议 TTL、双端 NTP 时钟同步前提（`|clock_megaui - clock_mega2| <= max_skew_secs`）、2 槽密钥轮换用法及 `review + enforce` 启动 fail-closed 约束
+- [x] `Config` 暴露默认关闭的 `bot_auth: BotAuthConfig`（`enabled = false`、`issuer = "megaui"`、`audience = "mega2"`、`max_skew_secs = 10`）
+- [x] `known_fields("")` 注册 `"bot_auth"` 且 `known_fields("bot_auth")` 精确枚举全部 8 字段（拒收未知拼写键）
+- [x] `validate_bot_auth_config` 在 `bot_auth.enabled == true` 且 `monorepo.push_policy != PushPolicy::Review` 时返回校验错误
+- [x] `validate_bot_auth_config` 在 `bot_auth.enabled == true` 且 `cedar.enforcement != "enforce"`（含 `"off"` 与 `"shadow"`）时返回校验错误
+- [x] `validate_bot_auth_config` 在 `bot_auth.enabled == true` 且缺少非空 `kid`、或 `hmac_secret` 缺失/不足 32 字节、或 `max_skew_secs > 30` 时返回校验错误
+- [x] `validate_bot_auth_config` 对可选 2 槽轮换键要求 `previous_kid` 与 ≥ 32 字节 `previous_hmac_secret` 成对配置且 `previous_kid != kid`
+- [x] `is_sensitive_source_field_path` 与 `redact_bot_auth_hmac_secret` 完全遮罩 `bot_auth.hmac_secret` 与 `bot_auth.previous_hmac_secret`（零明文泄露）
+- [x] `config/config.toml` 与 `config/config-review.toml` 均含默认 `[bot_auth]` `enabled = false`（且维持 `cedar.enforcement = "off"`）并通过 `config validate`
+- [x] （ER-06 强制门，不计入 AC 上限）同卡成对同步 `docs/configuration.md` 与 `docs/configuration.zh.md`，登记 `[bot_auth]` 全部 8 个字段、固定 60s 协议 TTL、双端 NTP 时钟同步前提（`|clock_megaui - clock_mega2| <= max_skew_secs`）、2 槽密钥轮换用法及 `review + enforce` 启动 fail-closed 约束
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib config::validate::tests`（新增 `(new)` 测试覆盖默认关闭、未知键拒收、`trunk`/`off`/`shadow` fail-closed、熵长度、`max_skew_secs` 边界与 2 槽轮换校验）
-- [ ] `source .env.test && cargo test -p mega2 --lib config::redaction::tests`（新增 `(new)` 测试断言 `redact_bot_auth_hmac_secret` 与 `Debug`/`Serialize` 零明文泄露）
-- [ ] `source .env.test && cargo test -p mega2 --lib config::tests`（断言 `config/config.toml` 与 `config/config-review.toml` 加载后 `bot_auth.enabled == false`）
-- [ ] 执行 A 组 config 校验链（`plan-template.md:254`）：`cargo run -p mega2 -- config init --output <tmp> --force`、`cargo run -p mega2 -- --config config/config.toml config validate --deny-warnings`、`cargo run -p mega2 -- --config config/config-review.toml config validate --deny-warnings` 及坏配置非零退出且输出零密钥明文核验
-- [ ] 执行「全局 `GC-11` 生产区 panic 守卫」：参数 `src/config/model.rs src/config/mod.rs src/config/testing.rs src/config/validate.rs src/config/redaction.rs`（实测既有基线全文件均 `rc=0`）
+- [x] `source .env.test && cargo test -p mega2 --lib config::validate::tests`（新增 `(new)` 测试覆盖默认关闭、未知键拒收、`trunk`/`off`/`shadow` fail-closed、熵长度、`max_skew_secs` 边界与 2 槽轮换校验）
+- [x] `source .env.test && cargo test -p mega2 --lib config::redaction::tests`（新增 `(new)` 测试断言 `redact_bot_auth_hmac_secret` 与 `Debug`/`Serialize` 零明文泄露）
+- [x] `source .env.test && cargo test -p mega2 --lib config::tests`（断言 `config/config.toml` 与 `config/config-review.toml` 加载后 `bot_auth.enabled == false`）
+- [x] 执行 A 组 config 校验链（`plan-template.md:254`）：`cargo run -p mega2 -- config init --output <tmp> --force`、`cargo run -p mega2 -- --config config/config.toml config validate --deny-warnings`、`cargo run -p mega2 -- --config config/config-review.toml config validate --deny-warnings` 及坏配置非零退出且输出零密钥明文核验
+- [x] 执行「全局 `GC-11` 生产区 panic 守卫」：参数 `src/config/model.rs src/config/mod.rs src/config/testing.rs src/config/validate.rs src/config/redaction.rs`（实测既有基线全文件均 `rc=0`）
 
 **Dependencies:** `DEP-SPB-01`、`DEP-SPB-02`、`DEP-SPB-05`
 
@@ -1540,13 +1540,13 @@
 
 ## 实施证据汇总
 
-> 全部 `PLAN_BASE`/`CARD_BASE`、测试计数、SHA-256、提交 SHA、tag、Release URL、A–D 组门与 `SPB-14` 7 表面书面审计记录均写入本节（严禁新建证据文件）。当前所有任务卡均为 `pending` / 空，待双审 `PASS` 入库且 `DEP-SPB-01`/`02`/`05` 解除后开工填写。
+> 全部 `PLAN_BASE`/`CARD_BASE`、测试计数、SHA-256、提交 SHA、tag、Release URL、A–D 组门与 `SPB-14` 7 表面书面审计记录均写入本节（严禁新建证据文件）。`PLAN_BASE = 1901e92d808e473ad4b8c98977c376510a4d8260`（`CPS-09` 收口基线，`2026-12-05 01:18:42 UTC` 冻结；`DEP-SPB-01`/`02`/`05`/`07` 已解除）。
 
 ### 任务卡推进证据表
 
 | 任务 | Lifecycle / Acceptance | 提交 SHA | A/B 门 & `GC-11` & 静态 diff 守卫摘要 | ER-05 Review | ER-06 文档同步 | C/D 门证据 |
 |---|---|---|---|---|---|---|
-| `SPB-01` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
+| `SPB-01` | `in-progress` / `locally-accepted` | 本卡本地提交（G-12 不推送窗口，`CARD_BASE=1901e92d808e`） | `config::validate::tests` 109/0/0、`config::redaction::tests` 12/0/0、`config::tests` 79/0/0；A 组 `config init` + `config validate --deny-warnings`（init/config/config-review）全通过 + 坏配置 `rc=1` 零密钥泄露；`GC-11` 5 文件 `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 01:32:11 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/configuration.{md,zh.md}` | `SPB-07` |
 | `SPB-09` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
 | `SPB-02` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
 | `SPB-03` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |

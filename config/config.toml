@@ -417,3 +417,17 @@ ssh_receive_pack = false
 # Require a current CI result before merging when an Orion2 integration is deployed.
 [ci_checks]
 enabled = false
+
+# Delegated service-principal bot HS256 assertion verification (SPB-01).
+# Enabling requires monorepo.push_policy = "review", cedar.enforcement = "enforce",
+# a non-empty kid, and a >= 32-byte hmac_secret (assertion TTL is fixed at 60s;
+# keep megaui and mega2 hosts NTP-synced within max_skew_secs, range 0..=30).
+[bot_auth]
+enabled = false
+# issuer = "megaui"
+# audience = "mega2"
+# kid = "bot-hmac-v1"
+# hmac_secret = "${file:/run/secrets/bot_auth_hmac_secret}"
+# previous_kid = "bot-hmac-v0"
+# previous_hmac_secret = "${file:/run/secrets/bot_auth_previous_hmac_secret}"
+# max_skew_secs = 10

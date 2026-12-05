@@ -1688,3 +1688,32 @@ fn storage_events_legacy_six_values_still_valid() {
         assert!(err.to_string().contains("unknown literal"), "{err}");
     }
 }
+
+#[test]
+fn shipped_sample_configs_have_bot_auth_disabled_by_default() {
+    let _env = crate::config::testing::env_lock();
+    for (name, raw) in [
+        (
+            "config/config.toml",
+            include_str!("../../config/config.toml"),
+        ),
+        (
+            "config/config-review.toml",
+            include_str!("../../config/config-review.toml"),
+        ),
+    ] {
+        let loaded = super::Config::load_str(raw)
+            .unwrap_or_else(|err| panic!("{name} failed to load: {err}"));
+        assert!(
+            !loaded.bot_auth.enabled,
+            "{name} must keep bot_auth.enabled = false by default"
+        );
+        assert_eq!(loaded.bot_auth.issuer, "megaui", "{name}");
+        assert_eq!(loaded.bot_auth.audience, "mega2", "{name}");
+        assert_eq!(loaded.bot_auth.max_skew_secs, 10, "{name}");
+        assert_eq!(loaded.cedar.enforcement, "off", "{name}");
+        loaded
+            .validate()
+            .unwrap_or_else(|err| panic!("{name} failed Config::validate: {err}"));
+    }
+}

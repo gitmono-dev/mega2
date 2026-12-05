@@ -82,6 +82,10 @@ pub struct Config {
     /// Defaults to strict public HTTPS delivery with bounded deadlines and lease fencing.
     #[serde(default)]
     pub webhook_delivery: WebhookDeliveryConfig,
+    /// Delegated service-principal bot assertion verification (`[bot_auth]`, `SPB-01`).
+    /// Default disabled (`enabled = false`) for safe backward compatibility.
+    #[serde(default)]
+    pub bot_auth: BotAuthConfig,
 }
 
 pub const WEBHOOK_DELIVERY_MIN_TOTAL_DEADLINE_SECS: u64 = 5;
@@ -304,6 +308,64 @@ impl Default for CiChecksConfig {
             hmac_secret: None,
             max_skew_secs: CI_CHECKS_DEFAULT_MAX_SKEW_SECS,
             nonce_retention_secs: CI_CHECKS_DEFAULT_NONCE_RETENTION_SECS,
+        }
+    }
+}
+
+/// Fixed protocol upper bound on delegated bot assertion TTL (`exp - iat <= 60`).
+/// Intentionally a compile-time constant so operator misconfiguration cannot break
+/// `megaui`'s fixed 60-second issuance contract (`ADR-SPB-01`).
+pub const BOT_ASSERTION_MAX_TTL_SECS: u64 = 60;
+pub const BOT_AUTH_MIN_HMAC_SECRET_BYTES: usize = 32;
+pub const BOT_AUTH_DEFAULT_MAX_SKEW_SECS: u64 = 10;
+pub const BOT_AUTH_MAX_SKEW_SECS: u64 = 30;
+pub const BOT_AUTH_DEFAULT_ISSUER: &str = "megaui";
+pub const BOT_AUTH_DEFAULT_AUDIENCE: &str = "mega2";
+
+/// `[bot_auth]` delegated service-principal bot HS256 assertion verification settings.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+pub struct BotAuthConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_bot_auth_issuer")]
+    pub issuer: String,
+    #[serde(default = "default_bot_auth_audience")]
+    pub audience: String,
+    #[serde(default)]
+    pub kid: Option<String>,
+    #[serde(default)]
+    pub hmac_secret: Option<secret::SecretString>,
+    #[serde(default)]
+    pub previous_kid: Option<String>,
+    #[serde(default)]
+    pub previous_hmac_secret: Option<secret::SecretString>,
+    #[serde(default = "default_bot_auth_max_skew_secs")]
+    pub max_skew_secs: u64,
+}
+
+fn default_bot_auth_issuer() -> String {
+    BOT_AUTH_DEFAULT_ISSUER.to_string()
+}
+
+fn default_bot_auth_audience() -> String {
+    BOT_AUTH_DEFAULT_AUDIENCE.to_string()
+}
+
+fn default_bot_auth_max_skew_secs() -> u64 {
+    BOT_AUTH_DEFAULT_MAX_SKEW_SECS
+}
+
+impl Default for BotAuthConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            issuer: default_bot_auth_issuer(),
+            audience: default_bot_auth_audience(),
+            kid: None,
+            hmac_secret: None,
+            previous_kid: None,
+            previous_hmac_secret: None,
+            max_skew_secs: BOT_AUTH_DEFAULT_MAX_SKEW_SECS,
         }
     }
 }
