@@ -766,7 +766,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 在 `bot_assertion.rs` 实现精确段匹配的 28 路由静态白名单分类器 `classify_bot_route(method, path) -> Option<BotScope>`（仅精确匹配 8 `code:read` + 8 `cl:read` + 3 `cl:collab_write` + 9 `traces:read`，严禁前缀模糊匹配：`/api/v1/tree` 绝不匹配 `GET /api/v1/tree/path-can-clone`，单段动态参数严禁含 `/`、`.`、`..` 或 `%2f`/`%2F`/`%5c`）与默认拒绝中间件 `bot_assertion_guard`；在 `http_server.rs:1076-1079` 以 `.layer(middleware::from_fn_with_state(storage, bot_assertion_guard))` **追加挂载于 `.layer(middleware::from_fn_with_state(storage.clone(), reject_disabled_traces))` 之后**（按 Axum 外层包裹顺序使其成为真正的全服最外层，确保 Bot `401`/`403` 先于 `reject_disabled_traces` 的 `404` 生效，且注入的 `Storage` 同时暴露 `storage.config()`［`src/jupiter/storage/mod.rs:479`］与 `storage.audit_storage()`［`:749`］，使 `SPB-06` 无需再改动 `http_server.rs`），一次性覆盖全部路由面——`/api/v1/**`、直接合并在根路由的 **`/api/v1/lfs/**`**（`http_server.rs:1008,1027`、`lfs_router.rs:436-440`）、`/info/lfs/**`、`/api/v2/**`、`/v2/**`、`/{*path}`（Git Smart HTTP / Traces Git）、storage-only `/api/v1/**` 及已移除/未匹配路径。确定性优先级：① 无 `X-Mega-Service-Assertion` 头 → O(1) 零开销透传；② 带头且未启用/非 `review`/凭据混用/JWT 格式或签名或声明无效（含空 `scopes`）→ 一律 `401 Unauthorized`（认证先于鉴权）；③ 验签通过且含未知 `scopes` 项/非 `enforce`/非 28 白名单/缺 `BotScope` → 一律 `403 Forbidden`；全通过后注入 `DelegatedBotContext` 进入内层 `cedar_guard` 与 handler。按 `plan-template.md:252,255,256` 同步覆盖 `'api::'`、双形态运行时 `/api/openapi.json`、带 `MEGA2_GIT_SMOKE_PUSH=1 MEGA2_GIT_SMOKE_LFS=1` 的完整 Git/LFS 冒烟与 Cedar 前提断言。
 
@@ -782,23 +782,23 @@
 
 **Acceptance criteria:**
 
-- [ ] 无 `X-Mega-Service-Assertion` 头的请求在 review 与 storage-only 全路由零开销透传（人类、PAT 与 `orion2` CI 回调零变化）
-- [ ] `classify_bot_route` 按精确段匹配放行全部 28 条白名单路由，拒绝 `GET /api/v1/tree/path-can-clone` 及任何含 `..`/`%2f` 的路径变形
-- [ ] 携带 `X-Mega-Service-Assertion` 且 `[bot_auth].enabled == false`、非 `review`（如 storage-only）或断言无效时，在全服任意路径（含非 `/api/v1`）均先返回 `401 Unauthorized`
-- [ ] 携带合法断言访问 review `/api/v1` 上任意非 28 白名单路由（含代码写、`tag`/`artifacts`/`buck`/`merge-queue`、`merge`/`close`/`reopen`/`update-branch`、`checks/ci`/`ci-authz`、已移除 `labels`/`assignees`/`reviewers`/`code_review` 与 5 处 `WriteActor` 管理路由）一律返回 `403 Forbidden`
-- [ ] 携带合法断言访问 **`/api/v1/lfs/*`**、`/info/lfs/*`、`/api/v2/*`、`/v2/*` 或 Git Smart HTTP `/{*path}` 一律返回 `403 Forbidden`
-- [ ] 携带合法断言访问 28 白名单路由但缺少所需 `BotScope` 或运行态 `cedar.enforcement != "enforce"` 时一律返回 `403 Forbidden`
-- [ ] `bot_assertion_guard` 以 `from_fn_with_state(storage, ...)` 追加挂于 `reject_disabled_traces` 外层（`traces.enabled = false` 时 Bot 仍先得 `401`/`403` 而非 `404`），全部校验通过后向 Axum `Extensions` 注入 `DelegatedBotContext` 进入内层 `cedar_guard` 与 handler
-- [ ] 按 `plan-template.md:256` 明确断言并记录：本卡不引入 permit-all 回退，空 `EntityStore` 前提下 `enforce` 维持 fail-closed 不变
-- [ ] （ER-06 强制门，不计入 AC 上限）同卡更新 `docs/refactoring/contract.md`，登记 `X-Mega-Service-Assertion` 共享线协议与 `DEP-SPB-06` 6 项接收端严格上限规范表、精确 28 路由白名单表、`401` 先于 `403` 优先级、全局最外层（`reject_disabled_traces` 外层）对 `/api/v1/lfs/*` 及非 `/api/v1` 入口硬阻断与 `orion2` HMAC V2 独立通道
+- [x] 无 `X-Mega-Service-Assertion` 头的请求在 review 与 storage-only 全路由零开销透传（人类、PAT 与 `orion2` CI 回调零变化）
+- [x] `classify_bot_route` 按精确段匹配放行全部 28 条白名单路由，拒绝 `GET /api/v1/tree/path-can-clone` 及任何含 `..`/`%2f` 的路径变形
+- [x] 携带 `X-Mega-Service-Assertion` 且 `[bot_auth].enabled == false`、非 `review`（如 storage-only）或断言无效时，在全服任意路径（含非 `/api/v1`）均先返回 `401 Unauthorized`
+- [x] 携带合法断言访问 review `/api/v1` 上任意非 28 白名单路由（含代码写、`tag`/`artifacts`/`buck`/`merge-queue`、`merge`/`close`/`reopen`/`update-branch`、`checks/ci`/`ci-authz`、已移除 `labels`/`assignees`/`reviewers`/`code_review` 与 5 处 `WriteActor` 管理路由）一律返回 `403 Forbidden`
+- [x] 携带合法断言访问 **`/api/v1/lfs/*`**、`/info/lfs/*`、`/api/v2/*`、`/v2/*` 或 Git Smart HTTP `/{*path}` 一律返回 `403 Forbidden`
+- [x] 携带合法断言访问 28 白名单路由但缺少所需 `BotScope` 或运行态 `cedar.enforcement != "enforce"` 时一律返回 `403 Forbidden`
+- [x] `bot_assertion_guard` 以 `from_fn_with_state(storage, ...)` 追加挂于 `reject_disabled_traces` 外层（`traces.enabled = false` 时 Bot 仍先得 `401`/`403` 而非 `404`），全部校验通过后向 Axum `Extensions` 注入 `DelegatedBotContext` 进入内层 `cedar_guard` 与 handler
+- [x] 按 `plan-template.md:256` 明确断言并记录：本卡不引入 permit-all 回退，空 `EntityStore` 前提下 `enforce` 维持 fail-closed 不变
+- [x] （ER-06 强制门，不计入 AC 上限）同卡更新 `docs/refactoring/contract.md`，登记 `X-Mega-Service-Assertion` 共享线协议与 `DEP-SPB-06` 6 项接收端严格上限规范表、精确 28 路由白名单表、`401` 先于 `403` 优先级、全局最外层（`reject_disabled_traces` 外层）对 `/api/v1/lfs/*` 及非 `/api/v1` 入口硬阻断与 `orion2` HMAC V2 独立通道
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib contract::policy::guard::bot_assertion::tests`（覆盖 28 允许 + `GET /api/v1/tree/path-can-clone` 拒收 + `..`/`%2f` 拒收静态矩阵）
-- [ ] `source .env.test && cargo test -p mega2 --lib server::http_server::tests`（新增 `(new)` 全路由 `oneshot` 测试覆盖无头透传、`enabled=false`/storage-only `401`、**`/api/v1/lfs/*` `403`**、`/info/lfs`/`/api/v2`/`/v2/`/Git Smart HTTP `403`、5 处 `WriteActor` 管理路由 `403`、缺 scope `403` 与合法白名单注入上下文）
-- [ ] 执行 A 组 HTTP API 表面门（`plan-template.md:252`，改动 `src/server/http_server.rs` 必跑）：`source .env.test && cargo test -p mega2 --lib 'api::'`（`0 failed` 且 `ignored == 1`）并核验 `review` 与 `storage-only` 双形态运行时 `/api/openapi.json`
-- [ ] 执行 A 组完整 Git+LFS 协议冒烟（`plan-template.md:255`，改动 `src/server/http_server.rs` 必跑）：起测试 Postgres/Redis 与 `service http`，向 smoke 库 `access_token` 播种一次性 PAT（按 ER-11 脱敏），在预装 `git-lfs` 环境下以 `MEGA2_GIT_SMOKE_PUSH=1 MEGA2_GIT_SMOKE_LFS=1` 运行 `scripts/git_protocol_smoke.sh`，断言输出包含字面 `PASS: HTTP LFS push and clone` 且末行 `0 failed`（严禁 LFS SKIP）
-- [ ] 执行「全局 `GC-11` 生产区 panic 守卫」：参数 `src/contract/policy/guard/bot_assertion.rs src/server/http_server.rs`（实测既有基线全文件均 `rc=0`）
+- [x] `source .env.test && cargo test -p mega2 --lib contract::policy::guard::bot_assertion::tests`（覆盖 28 允许 + `GET /api/v1/tree/path-can-clone` 拒收 + `..`/`%2f` 拒收静态矩阵）
+- [x] `source .env.test && cargo test -p mega2 --lib server::http_server::tests`（新增 `(new)` 全路由 `oneshot` 测试覆盖无头透传、`enabled=false`/storage-only `401`、**`/api/v1/lfs/*` `403`**、`/info/lfs`/`/api/v2`/`/v2/`/Git Smart HTTP `403`、5 处 `WriteActor` 管理路由 `403`、缺 scope `403` 与合法白名单注入上下文）
+- [x] 执行 A 组 HTTP API 表面门（`plan-template.md:252`，改动 `src/server/http_server.rs` 必跑）：`source .env.test && cargo test -p mega2 --lib 'api::'`（`0 failed` 且 `ignored == 1`）并核验 `review` 与 `storage-only` 双形态运行时 `/api/openapi.json`
+- [x] 执行 A 组完整 Git+LFS 协议冒烟（`plan-template.md:255`，改动 `src/server/http_server.rs` 必跑）：起测试 Postgres/Redis 与 `service http`，向 smoke 库 `access_token` 播种一次性 PAT（按 ER-11 脱敏），在预装 `git-lfs` 环境下以 `MEGA2_GIT_SMOKE_PUSH=1 MEGA2_GIT_SMOKE_LFS=1` 运行 `scripts/git_protocol_smoke.sh`，断言输出包含字面 `PASS: HTTP LFS push and clone` 且末行 `0 failed`（严禁 LFS SKIP）
+- [x] 执行「全局 `GC-11` 生产区 panic 守卫」：参数 `src/contract/policy/guard/bot_assertion.rs src/server/http_server.rs`（实测既有基线全文件均 `rc=0`）
 
 **Dependencies:** `SPB-03`
 
@@ -1549,8 +1549,8 @@
 | `SPB-01` | `in-progress` / `locally-accepted` | `e4932a1738f3`（本地签名提交，`CARD_BASE=1901e92d808e`） | `config::validate::tests` 109/0/0、`config::redaction::tests` 12/0/0、`config::tests` 79/0/0；A 组 `config init` + `config validate --deny-warnings`（init/config/config-review）全通过 + 坏配置 `rc=1` 零密钥泄露；`GC-11` 5 文件 `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 01:32:11 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/configuration.{md,zh.md}` | `SPB-07` |
 | `SPB-09` | `in-progress` / `locally-accepted` | `31bed43d48de`（本地签名提交，`CARD_BASE=e4932a1738f3`） | `config::reload::tests` 21/0/0；A 组 `config validate --deny-warnings`（config/config-review）全通过 + 坏配置 `rc=1` 零密钥泄露；`GC-11` `reload.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 01:38:01 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/configuration.{md,zh.md}` | `SPB-07` |
 | `SPB-02` | `in-progress` / `locally-accepted` | `eb8876c13a0d`（本地签名提交，`CARD_BASE=31bed43d48de`） | `contract::policy::` 301/0/0（新增 Cedar Validator、ServicePrincipal 14 项独占拒绝、人类 `collaborateChangeList` 对称、空 `EntityStore` fail-closed、零 `UnprotectedRequest` 回退）；`GC-11` `mod.rs`/`cedar_guard.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 01:46:08 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/manual/authz.{md,en.md}` | `SPB-07` |
-| `SPB-03` | `in-progress` / `locally-accepted` | 本卡本地提交（G-12 不推送窗口，`CARD_BASE=eb8876c13a0d`） | `bot_assertion::tests` 5/0/0、`contract::policy::` 306/0/0（覆盖主/备 `kid` 黄金向量、4096B、凭据互斥、`enabled=false`/trunk `401`、精确双倍 skew 边界、`DEP-SPB-06` 6 项严格上限、空 `scopes` `401` 与未知 `scopes` `403`）；`GC-11` `bot_assertion.rs`/`mod.rs` `rc=0`；静态 diff+新文件守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 02:00:12 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/errors.{md,en.md}` | `SPB-07` |
-| `SPB-10` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
+| `SPB-03` | `in-progress` / `locally-accepted` | `a8b16b18fddb`（本地签名提交，`CARD_BASE=eb8876c13a0d`） | `bot_assertion::tests` 5/0/0、`contract::policy::` 306/0/0（覆盖主/备 `kid` 黄金向量、4096B、凭据互斥、`enabled=false`/trunk `401`、精确双倍 skew 边界、`DEP-SPB-06` 6 项严格上限、空 `scopes` `401` 与未知 `scopes` `403`）；`GC-11` `bot_assertion.rs`/`mod.rs` `rc=0`；静态 diff+新文件守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 02:00:12 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/errors.{md,en.md}` | `SPB-07` |
+| `SPB-10` | `in-progress` / `locally-accepted` | 本卡本地提交（G-12 不推送窗口，`CARD_BASE=a8b16b18fddb`） | `bot_assertion::tests` 6/0/0、`server::http_server::tests` 42/0/0、`api::` 616/0/1（基线守恒）；双形态运行时 `/api/openapi.json`（review 92 / storage-only 34 paths）；完整 Git+LFS smoke（`PASS: HTTP LFS push and clone`，`10 passed, 0 failed`）；`GC-11` `bot_assertion.rs`/`http_server.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 02:14:42 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/refactoring/contract.md` | `SPB-07` |
 | `SPB-11` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
 | `SPB-04` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
 | `SPB-12` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |

@@ -11,7 +11,13 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::{
+    body::Body,
+    extract::State,
+    http::{HeaderMap, Method, Request, StatusCode, header},
+    middleware::Next,
+    response::{IntoResponse, Response},
+};
 use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
 
@@ -24,6 +30,7 @@ use crate::{
         ActionEnum,
         scope::{CanonicalPathPrefix, RequestScope},
     },
+    jupiter::storage::Storage,
 };
 
 /// Canonical lowercase HTTP header name carrying the delegated bot HS256 assertion.
@@ -530,6 +537,222 @@ fn is_valid_delegator_username(username: &str) -> bool {
         && username.trim() == username
         && username != RESERVED_ANONYMOUS_USER
         && !username.chars().any(char::is_control)
+}
+
+fn is_valid_route_segment(seg: &str) -> bool {
+    if seg.is_empty() || seg == "." || seg == ".." {
+        return false;
+    }
+    if seg
+        .bytes()
+        .any(|b| b == b'\\' || b == 0 || b.is_ascii_control())
+    {
+        return false;
+    }
+    let lower = seg.to_ascii_lowercase();
+    !lower.contains("%2f") && !lower.contains("%5c") && !lower.contains("%00")
+}
+
+/// Exact-segment classifier for the closed 28-route delegated bot allowlist (`ADR-SPB-03`,
+/// `SPB-10`).
+///
+/// Never performs prefix matching: `GET /api/v1/tree` does **not** match
+/// `GET /api/v1/tree/path-can-clone`, and any traversal segment (`.` / `..`), duplicate/trailing
+/// slash, control byte, backslash, or percent-encoded slash (`%2f`/`%2F`/`%5c`) returns `None`.
+pub fn classify_bot_route(method: &Method, path: &str) -> Option<BotScope> {
+    let rest = path.strip_prefix('/')?;
+    if rest.is_empty() {
+        return None;
+    }
+    let segments: Vec<&str> = rest.split('/').collect();
+    if !segments.iter().all(|s| is_valid_route_segment(s)) {
+        return None;
+    }
+
+    match (method, segments.as_slice()) {
+        // code:read (8 routes)
+        (&Method::GET, ["api", "v1", "latest-commit"])
+        | (&Method::GET, ["api", "v1", "tree", "commit-info"])
+        | (&Method::GET, ["api", "v1", "blame"])
+        | (&Method::GET, ["api", "v1", "tree", "content-hash"])
+        | (&Method::GET, ["api", "v1", "tree", "dir-hash"])
+        | (&Method::GET, ["api", "v1", "tree"])
+        | (&Method::GET, ["api", "v1", "blob"])
+        | (&Method::POST, ["api", "v1", "edit", "diff-preview"]) => Some(BotScope::CodeRead),
+
+        // cl:read (8 routes)
+        (&Method::POST, ["api", "v1", "cl", "list"])
+        | (&Method::GET, ["api", "v1", "cl", _, "detail"])
+        | (&Method::GET, ["api", "v1", "cl", _, "merge-box"])
+        | (&Method::GET, ["api", "v1", "cl", _, "mui-tree"])
+        | (&Method::GET, ["api", "v1", "cl", _, "files-list"])
+        | (&Method::GET, ["api", "v1", "cl", _, "update-status"])
+        | (&Method::GET, ["api", "v1", "cl", _, "commits"])
+        | (&Method::POST, ["api", "v1", "cl", _, "files-changed"]) => Some(BotScope::ClRead),
+
+        // cl:collab_write (3 routes)
+        (&Method::POST, ["api", "v1", "cl", _, "comment"])
+        | (&Method::POST, ["api", "v1", "cl", _, "title"])
+        | (&Method::POST, ["api", "v1", "cl", _, "status"]) => Some(BotScope::ClCollabWrite),
+
+        // traces:read (9 routes)
+        (&Method::GET, ["api", "v1", "traces", "capabilities"])
+        | (&Method::GET, ["api", "v1", "traces", "targets", "resolve"])
+        | (&Method::GET, ["api", "v1", "traces", "targets", _, "streams"])
+        | (&Method::GET, ["api", "v1", "traces", "streams", _, "search"])
+        | (&Method::GET, ["api", "v1", "traces", "streams", _, "sessions"])
+        | (&Method::GET, ["api", "v1", "traces", "streams", _, "sessions", _])
+        | (
+            &Method::GET,
+            [
+                "api",
+                "v1",
+                "traces",
+                "streams",
+                _,
+                "sessions",
+                _,
+                "checkpoints",
+            ],
+        )
+        | (
+            &Method::GET,
+            [
+                "api",
+                "v1",
+                "traces",
+                "streams",
+                _,
+                "sessions",
+                _,
+                "checkpoints",
+                _,
+            ],
+        )
+        | (
+            &Method::GET,
+            [
+                "api",
+                "v1",
+                "traces",
+                "streams",
+                _,
+                "sessions",
+                _,
+                "checkpoints",
+                _,
+                "transcript",
+            ],
+        ) => Some(BotScope::TracesRead),
+
+        _ => None,
+    }
+}
+
+/// Global outermost default-deny middleware for delegated bot assertions (`SPB-10`).
+///
+/// Mounted outside `reject_disabled_traces` on the root `http_server` router so it covers every
+/// surface uniformly (`/api/v1/*`, `/api/v1/lfs/*`, `/info/lfs/*`, `/api/v2/*`, `/v2/*`, Git
+/// Smart HTTP `/{*path}`, and storage-only routes):
+/// 1. Requests without `X-Mega-Service-Assertion` pass through in O(1) with zero allocations.
+/// 2. Requests carrying the header fail closed with `401` on authentication/format/disabled/mode
+///    errors before any authorization or inner middleware runs.
+/// 3. Cryptographically verified assertions fail closed with `403` on unknown scopes, non-`enforce`
+///    Cedar mode, non-allowlisted routes, or missing required `BotScope`.
+/// 4. Passing requests receive `DelegatedBotContext` in Axum request extensions.
+pub async fn bot_assertion_guard(
+    State(storage): State<Storage>,
+    mut req: Request<Body>,
+    next: Next,
+) -> Response {
+    if !has_bot_assertion_header(req.headers()) {
+        return next.run(req).await;
+    }
+
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+    let config = storage.config();
+
+    let ctx = match verify_service_assertion(
+        req.headers(),
+        &config.bot_auth,
+        config.monorepo.push_policy.clone(),
+    ) {
+        Ok(ctx) => ctx,
+        Err(BotAssertionError::Unauthorized { reason }) => {
+            tracing::warn!(
+                event = "bot_assertion_unauthorized",
+                reason,
+                method = %method,
+                path = %path,
+                "delegated bot assertion rejected with 401"
+            );
+            return StatusCode::UNAUTHORIZED.into_response();
+        }
+        Err(BotAssertionError::Forbidden { reason, identity }) => {
+            tracing::warn!(
+                event = "bot_assertion_forbidden",
+                reason,
+                bot_id = %identity.bot_id,
+                bot_slug = %identity.bot_slug,
+                delegator_username = %identity.delegator_username,
+                jti = %identity.jti,
+                method = %method,
+                path = %path,
+                "delegated bot assertion rejected with 403"
+            );
+            return StatusCode::FORBIDDEN.into_response();
+        }
+    };
+
+    if config.cedar.enforcement != "enforce" {
+        tracing::warn!(
+            event = "bot_assertion_forbidden",
+            reason = "cedar_not_enforced",
+            bot_id = %ctx.bot_id,
+            bot_slug = %ctx.bot_slug,
+            delegator_username = %ctx.delegator_username,
+            jti = %ctx.jti,
+            method = %method,
+            path = %path,
+            "delegated bot request rejected because cedar.enforcement != enforce"
+        );
+        return StatusCode::FORBIDDEN.into_response();
+    }
+
+    let Some(required_scope) = classify_bot_route(&method, &path) else {
+        tracing::warn!(
+            event = "bot_assertion_forbidden",
+            reason = "route_not_allowlisted",
+            bot_id = %ctx.bot_id,
+            bot_slug = %ctx.bot_slug,
+            delegator_username = %ctx.delegator_username,
+            jti = %ctx.jti,
+            method = %method,
+            path = %path,
+            "delegated bot request rejected on non-allowlisted route"
+        );
+        return StatusCode::FORBIDDEN.into_response();
+    };
+
+    if !ctx.has_scope(required_scope) {
+        tracing::warn!(
+            event = "bot_assertion_forbidden",
+            reason = "missing_required_scope",
+            required_scope = required_scope.as_str(),
+            bot_id = %ctx.bot_id,
+            bot_slug = %ctx.bot_slug,
+            delegator_username = %ctx.delegator_username,
+            jti = %ctx.jti,
+            method = %method,
+            path = %path,
+            "delegated bot request rejected for missing required scope"
+        );
+        return StatusCode::FORBIDDEN.into_response();
+    }
+
+    req.extensions_mut().insert(ctx);
+    next.run(req).await
 }
 
 #[cfg(test)]
@@ -1142,6 +1365,169 @@ pub(crate) mod tests {
                     panic!("expected Forbidden for unknown scope {bad_scope}")
                 }
             }
+        }
+    }
+
+    #[test]
+    fn spb10_classify_bot_route_exact_28_allowlist_and_negative_matrix() {
+        let allowed: &[(Method, &str, BotScope)] = &[
+            // 8 code:read
+            (Method::GET, "/api/v1/latest-commit", BotScope::CodeRead),
+            (Method::GET, "/api/v1/tree/commit-info", BotScope::CodeRead),
+            (Method::GET, "/api/v1/blame", BotScope::CodeRead),
+            (Method::GET, "/api/v1/tree/content-hash", BotScope::CodeRead),
+            (Method::GET, "/api/v1/tree/dir-hash", BotScope::CodeRead),
+            (Method::GET, "/api/v1/tree", BotScope::CodeRead),
+            (Method::GET, "/api/v1/blob", BotScope::CodeRead),
+            (
+                Method::POST,
+                "/api/v1/edit/diff-preview",
+                BotScope::CodeRead,
+            ),
+            // 8 cl:read
+            (Method::POST, "/api/v1/cl/list", BotScope::ClRead),
+            (Method::GET, "/api/v1/cl/CL123/detail", BotScope::ClRead),
+            (Method::GET, "/api/v1/cl/CL123/merge-box", BotScope::ClRead),
+            (Method::GET, "/api/v1/cl/CL123/mui-tree", BotScope::ClRead),
+            (Method::GET, "/api/v1/cl/CL123/files-list", BotScope::ClRead),
+            (
+                Method::GET,
+                "/api/v1/cl/CL123/update-status",
+                BotScope::ClRead,
+            ),
+            (Method::GET, "/api/v1/cl/CL123/commits", BotScope::ClRead),
+            (
+                Method::POST,
+                "/api/v1/cl/CL123/files-changed",
+                BotScope::ClRead,
+            ),
+            // 3 cl:collab_write
+            (
+                Method::POST,
+                "/api/v1/cl/CL123/comment",
+                BotScope::ClCollabWrite,
+            ),
+            (
+                Method::POST,
+                "/api/v1/cl/CL123/title",
+                BotScope::ClCollabWrite,
+            ),
+            (
+                Method::POST,
+                "/api/v1/cl/CL123/status",
+                BotScope::ClCollabWrite,
+            ),
+            // 9 traces:read
+            (
+                Method::GET,
+                "/api/v1/traces/capabilities",
+                BotScope::TracesRead,
+            ),
+            (
+                Method::GET,
+                "/api/v1/traces/targets/resolve",
+                BotScope::TracesRead,
+            ),
+            (
+                Method::GET,
+                "/api/v1/traces/targets/t1/streams",
+                BotScope::TracesRead,
+            ),
+            (
+                Method::GET,
+                "/api/v1/traces/streams/s1/search",
+                BotScope::TracesRead,
+            ),
+            (
+                Method::GET,
+                "/api/v1/traces/streams/s1/sessions",
+                BotScope::TracesRead,
+            ),
+            (
+                Method::GET,
+                "/api/v1/traces/streams/s1/sessions/sess1",
+                BotScope::TracesRead,
+            ),
+            (
+                Method::GET,
+                "/api/v1/traces/streams/s1/sessions/sess1/checkpoints",
+                BotScope::TracesRead,
+            ),
+            (
+                Method::GET,
+                "/api/v1/traces/streams/s1/sessions/sess1/checkpoints/cp1",
+                BotScope::TracesRead,
+            ),
+            (
+                Method::GET,
+                "/api/v1/traces/streams/s1/sessions/sess1/checkpoints/cp1/transcript",
+                BotScope::TracesRead,
+            ),
+        ];
+        assert_eq!(
+            allowed.len(),
+            28,
+            "allowlist must contain exactly 28 routes"
+        );
+
+        for (method, path, expected) in allowed {
+            assert_eq!(
+                classify_bot_route(method, path),
+                Some(*expected),
+                "{method} {path} must classify as {expected:?}"
+            );
+        }
+
+        // Negative matrix: exact-segment boundaries, path traversal, encoded slashes,
+        // LFS, non-/api/v1, removed routes, write/admin routes, wrong methods.
+        let denied: &[(Method, &str)] = &[
+            (Method::GET, "/api/v1/tree/path-can-clone"),
+            (Method::GET, "/api/v1/tree/"),
+            (Method::POST, "/api/v1/tree"),
+            (Method::GET, "/api/v1/edit/diff-preview"),
+            (Method::POST, "/api/v1/edit/save"),
+            (Method::POST, "/api/v1/create-entry"),
+            (Method::POST, "/api/v1/delete-entry"),
+            (Method::POST, "/api/v1/move-entry"),
+            (Method::POST, "/api/v1/tags"),
+            (Method::DELETE, "/api/v1/tags/v1"),
+            (Method::POST, "/api/v1/cl/CL123/merge"),
+            (Method::POST, "/api/v1/cl/CL123/close"),
+            (Method::POST, "/api/v1/cl/CL123/reopen"),
+            (Method::POST, "/api/v1/cl/CL123/update-branch"),
+            (Method::PUT, "/api/v1/cl/CL123/checks/ci"),
+            (Method::GET, "/api/v1/cl/CL123/ci-authz"),
+            (Method::POST, "/api/v1/cl/labels"),
+            (Method::POST, "/api/v1/cl/assignees"),
+            (Method::POST, "/api/v1/cl/CL123/reviewers"),
+            (Method::POST, "/api/v1/repo/clone"),
+            (Method::PUT, "/api/v1/commits/deadbeef/binding"),
+            (Method::POST, "/api/v1/webhooks"),
+            (Method::GET, "/api/v1/webhooks"),
+            (Method::DELETE, "/api/v1/webhooks/1"),
+            (Method::POST, "/api/v1/lfs/objects/batch"),
+            (Method::PUT, "/api/v1/lfs/objects/deadbeef"),
+            (Method::POST, "/info/lfs/objects/batch"),
+            (Method::POST, "/api/v2/snapshots/resolve"),
+            (Method::GET, "/v2/"),
+            (Method::GET, "/project/info/refs"),
+            // Path traversal & encoded slash deformations
+            (Method::GET, "/api/v1/cl/../cl/CL123/detail"),
+            (Method::GET, "/api/v1/cl/..%2fCL123/detail"),
+            (Method::GET, "/api/v1/cl/a%2Fb/detail"),
+            (Method::GET, "/api/v1/cl/a%5cb/detail"),
+            (Method::GET, "/api/v1/cl//detail"),
+            (Method::GET, "/api/v1/cl/./detail"),
+            (Method::GET, "/api/v1/cl/../detail"),
+            (Method::POST, "/api/v1/cl/a%2fb/comment"),
+            (Method::GET, "/api/v1/traces/streams/s1%2fs2/sessions/sess1"),
+        ];
+        for (method, path) in denied {
+            assert_eq!(
+                classify_bot_route(method, path),
+                None,
+                "{method} {path} must NOT be allowlisted for delegated bots"
+            );
         }
     }
 }

@@ -1074,8 +1074,12 @@ pub async fn app(ctx: AppContext, host: String, port: u16) -> Result<Router, Meg
     Ok(router
         .merge(SwaggerUi::new("/swagger-ui").url("/api/openapi.json", api))
         .layer(middleware::from_fn_with_state(
-            storage,
+            storage.clone(),
             crate::contract::git_protocol::http::reject_disabled_traces,
+        ))
+        .layer(middleware::from_fn_with_state(
+            storage,
+            crate::contract::policy::guard::bot_assertion::bot_assertion_guard,
         )))
 }
 
@@ -3548,5 +3552,330 @@ mod tests {
             StatusCode::UNAUTHORIZED,
             "anonymous POST /api/v1/lfs/libra/media/v1/manifests/{{manifest_id}}/finalize must return 401"
         );
+    }
+
+    // ------------------------------------------------------------------
+    // SPB-10: global outermost bot_assertion_guard & 28-route allowlist
+    // ------------------------------------------------------------------
+
+    async fn bot_guard_app(
+        push_policy: PushPolicy,
+        bot_auth_enabled: bool,
+        cedar_enforcement: &str,
+        traces_enabled: bool,
+    ) -> (tempfile::TempDir, Router, Storage) {
+        use tokio_util::sync::CancellationToken;
+
+        use crate::{
+            config::{
+                BotAuthConfig, OAuthConfig, PushAuth, reload::ConfigHandle, secret::SecretString,
+            },
+            contract::{
+                policy::guard::bot_assertion::tests::{GOLDEN_PRIMARY_KID, GOLDEN_PRIMARY_SECRET},
+                vault::integration::vault_core::VaultCore,
+            },
+            jupiter::{
+                service::{lfs_service::LfsService, storage_event_emitter::StorageEventEmitter},
+                storage::object_storage::mock_object_storage,
+                tests::test_storage_with_config,
+            },
+        };
+
+        let temp = tempfile::tempdir().expect("tempdir for bot_guard_app");
+        let mut config = Config::mock();
+        config.monorepo.push_policy = push_policy.clone();
+        config.cedar.enforcement = cedar_enforcement.to_string();
+        config.traces.enabled = traces_enabled;
+        if push_policy == PushPolicy::Trunk {
+            config.git.push_auth = Some(PushAuth::None);
+            config.git.ssh_receive_pack = Some(false);
+        } else {
+            config.git.anonymous_access = true;
+            config.oauth = Some(OAuthConfig {
+                website_api_base_url: "http://127.0.0.1:3000".to_owned(),
+                ..OAuthConfig::default()
+            });
+        }
+        config.bot_auth = BotAuthConfig {
+            enabled: bot_auth_enabled,
+            issuer: "megaui".to_string(),
+            audience: "mega2".to_string(),
+            kid: Some(GOLDEN_PRIMARY_KID.to_string()),
+            hmac_secret: Some(SecretString::new(GOLDEN_PRIMARY_SECRET)),
+            previous_kid: None,
+            previous_hmac_secret: None,
+            max_skew_secs: 10,
+        };
+
+        let mut storage = test_storage_with_config(temp.path(), config.clone()).await;
+        storage.lfs_service = LfsService {
+            lfs_storage: storage.lfs_db_storage(),
+            obj_storage: mock_object_storage(),
+            storage_event_emitter: StorageEventEmitter::disabled(),
+        };
+
+        let redis_url = std::env::var("MEGA_REDIS__URL")
+            .unwrap_or_else(|_| "redis://127.0.0.1:16379".to_owned());
+        let connection = ::redis::aio::ConnectionManager::new_lazy_with_config(
+            ::redis::Client::open(redis_url).expect("open redis client"),
+            ::redis::aio::ConnectionManagerConfig::new(),
+        )
+        .expect("lazy connection manager");
+        let vault = VaultCore::config(storage.vault_storage(), temp.path().join("vault.key"))
+            .await
+            .expect("init test vault");
+        let entity_store = Arc::new(SharedEntityStore::new());
+        let config_arc = Arc::new(config.clone());
+        let config_handle = ConfigHandle::new(config);
+        let ctx = AppContext {
+            storage: storage.clone(),
+            vault,
+            config: config_arc,
+            config_handle,
+            connection,
+            notification_shutdown: CancellationToken::new(),
+            service_shutdown: CancellationToken::new(),
+            entity_store,
+            github_sync_worker: None,
+        };
+        let router = super::app(ctx, "127.0.0.1".to_owned(), 0)
+            .await
+            .expect("build http_server::app for bot guard test");
+        (temp, router, storage)
+    }
+
+    fn sign_live_bot_token(scopes: &[&str]) -> String {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        use crate::contract::policy::guard::bot_assertion::tests::{
+            GOLDEN_PRIMARY_KID, GOLDEN_PRIMARY_SECRET, golden_header, sign_hs256_jwt,
+        };
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_secs() as i64;
+        let claims = serde_json::json!({
+            "iss": "megaui",
+            "aud": "mega2",
+            "jti": "jti-http-server-spb10",
+            "iat": now,
+            "exp": now + 60,
+            "bot_id": "bot-spb10",
+            "bot_slug": "review-bot",
+            "delegator_username": "alice",
+            "grant_id": "grant-spb10",
+            "scopes": scopes,
+            "path_prefixes": ["/project"],
+        });
+        sign_hs256_jwt(
+            &golden_header(GOLDEN_PRIMARY_KID),
+            &claims,
+            GOLDEN_PRIMARY_SECRET,
+        )
+    }
+
+    #[tokio::test]
+    async fn spb10_outer_guard_enforces_401_403_and_blocks_lfs_non_v1_and_write_actor_admin() {
+        use crate::contract::policy::guard::bot_assertion::{
+            BOT_ASSERTION_HEADER, DelegatedBotContext, bot_assertion_guard,
+        };
+
+        let all_scopes_token =
+            sign_live_bot_token(&["code:read", "cl:read", "cl:collab_write", "traces:read"]);
+
+        // 1. Without header: O(1) pass-through (existing behavior unchanged).
+        let (_tmp_disabled, app_disabled, _) =
+            bot_guard_app(PushPolicy::Review, false, "off", false).await;
+        let passthrough = app_disabled
+            .clone()
+            .oneshot(
+                Request::get("/api/v1/traces/capabilities")
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(
+            passthrough.status(),
+            StatusCode::NOT_FOUND,
+            "without bot header, disabled traces keeps 404 pass-through"
+        );
+
+        // 2. With header when bot_auth.enabled == false -> 401 BEFORE reject_disabled_traces 404.
+        for path in [
+            "/api/v1/traces/capabilities",
+            "/api/v1/lfs/objects/batch",
+            "/project/info/refs",
+        ] {
+            let resp = app_disabled
+                .clone()
+                .oneshot(
+                    Request::get(path)
+                        .header(BOT_ASSERTION_HEADER, all_scopes_token.as_str())
+                        .body(Body::empty())
+                        .expect("req"),
+                )
+                .await
+                .expect("resp");
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "disabled bot_auth must return 401 on {path}"
+            );
+        }
+
+        // 3. Storage-only (trunk) with header -> 401 on all paths.
+        let (_tmp_trunk, app_trunk, _) = bot_guard_app(PushPolicy::Trunk, true, "off", false).await;
+        for path in ["/api/v1/tree", "/api/v1/lfs/objects/batch", "/v2/"] {
+            let resp = app_trunk
+                .clone()
+                .oneshot(
+                    Request::get(path)
+                        .header(BOT_ASSERTION_HEADER, all_scopes_token.as_str())
+                        .body(Body::empty())
+                        .expect("req"),
+                )
+                .await
+                .expect("resp");
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "storage-only must return 401 on {path}"
+            );
+        }
+
+        // 4. Review + bot_auth enabled + cedar != enforce -> 403 on allowlisted route.
+        let (_tmp_shadow, app_shadow, _) =
+            bot_guard_app(PushPolicy::Review, true, "shadow", false).await;
+        let resp = app_shadow
+            .oneshot(
+                Request::get("/api/v1/tree")
+                    .header(BOT_ASSERTION_HEADER, all_scopes_token.as_str())
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "runtime cedar.enforcement != enforce must return 403"
+        );
+
+        // 5. Review + bot_auth enabled + cedar enforce: block /api/v1/lfs/*, /info/lfs/*,
+        //    /api/v2/*, /v2/*, Git Smart HTTP, 5 WriteActor admin routes, and non-28 /api/v1 routes.
+        let (_tmp_enforce, app_enforce, storage_enforce) =
+            bot_guard_app(PushPolicy::Review, true, "enforce", false).await;
+        let blocked_routes: &[(Method, &str)] = &[
+            (Method::POST, "/api/v1/lfs/objects/batch"),
+            (Method::PUT, "/api/v1/lfs/objects/deadbeef"),
+            (Method::POST, "/info/lfs/objects/batch"),
+            (Method::POST, "/api/v2/snapshots/resolve"),
+            (Method::GET, "/v2/"),
+            (Method::GET, "/project/info/refs"),
+            // 5 WriteActor admin routes (DEP-CPS-02)
+            (Method::POST, "/api/v1/repo/clone"),
+            (Method::PUT, "/api/v1/commits/deadbeef/binding"),
+            (Method::POST, "/api/v1/webhooks"),
+            (Method::GET, "/api/v1/webhooks"),
+            (Method::DELETE, "/api/v1/webhooks/1"),
+            // Non-allowlisted /api/v1 routes
+            (Method::GET, "/api/v1/tree/path-can-clone"),
+            (Method::POST, "/api/v1/create-entry"),
+            (Method::POST, "/api/v1/tags"),
+            (Method::POST, "/api/v1/cl/CL1/merge"),
+            (Method::POST, "/api/v1/cl/CL1/close"),
+            (Method::POST, "/api/v1/cl/CL1/reopen"),
+            (Method::POST, "/api/v1/cl/CL1/update-branch"),
+            (Method::PUT, "/api/v1/cl/CL1/checks/ci"),
+            (Method::GET, "/api/v1/cl/CL1/ci-authz"),
+            (Method::POST, "/api/v1/cl/labels"),
+            (Method::POST, "/api/v1/merge-queue/add"),
+            (Method::POST, "/api/v1/buck/session/start"),
+            (Method::POST, "/api/v1/repos/app/artifacts/batch"),
+        ];
+        for (method, path) in blocked_routes {
+            let resp = app_enforce
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(method.clone())
+                        .uri(*path)
+                        .header(BOT_ASSERTION_HEADER, all_scopes_token.as_str())
+                        .body(Body::empty())
+                        .expect("req"),
+                )
+                .await
+                .expect("resp");
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "valid bot assertion must be blocked with 403 on {method} {path}"
+            );
+        }
+
+        // 6. Missing required BotScope on allowlisted traces route returns 403 BEFORE
+        //    reject_disabled_traces returns 404.
+        let code_only_token = sign_live_bot_token(&["code:read"]);
+        let resp_missing_scope = app_enforce
+            .clone()
+            .oneshot(
+                Request::get("/api/v1/traces/capabilities")
+                    .header(BOT_ASSERTION_HEADER, code_only_token.as_str())
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(
+            resp_missing_scope.status(),
+            StatusCode::FORBIDDEN,
+            "missing traces:read scope must return 403 before reject_disabled_traces 404"
+        );
+
+        // With traces:read scope, bot_assertion_guard admits the request and hands it to
+        // reject_disabled_traces, which returns 404 when traces.enabled == false.
+        let resp_passes_to_traces = app_enforce
+            .oneshot(
+                Request::get("/api/v1/traces/capabilities")
+                    .header(BOT_ASSERTION_HEADER, all_scopes_token.as_str())
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(
+            resp_passes_to_traces.status(),
+            StatusCode::NOT_FOUND,
+            "with traces:read scope, request passes bot_assertion_guard into reject_disabled_traces"
+        );
+
+        // 7. Verify DelegatedBotContext is injected into Axum request extensions.
+        let probe = Router::new()
+            .route(
+                "/api/v1/tree",
+                axum::routing::get(|ext: axum::Extension<DelegatedBotContext>| async move {
+                    format!("{}:{}", ext.bot_slug, ext.delegator_username)
+                }),
+            )
+            .layer(middleware::from_fn_with_state(
+                storage_enforce,
+                bot_assertion_guard,
+            ));
+        let probe_resp = probe
+            .oneshot(
+                Request::get("/api/v1/tree")
+                    .header(BOT_ASSERTION_HEADER, code_only_token.as_str())
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(probe_resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(probe_resp.into_body(), 1024)
+            .await
+            .expect("body");
+        assert_eq!(&body[..], b"review-bot:alice");
     }
 }

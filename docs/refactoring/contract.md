@@ -570,3 +570,39 @@ Kill Switch evidence 的唯一强类型写入入口（`src/commands/authz_audit_
 - **写时硬上限**：`hard_cap_violation`（常量归 UN-54）接入 `RunDir::write_output` 与 `write_baseline_version`；超限 → `ArtifactError::WriteTooLarge`，**不截断**。
 - **run 创建**：`ReservedRun::create` 在维护锁下调用 `admit_and_reserve_locked`（`bootstrap-candidate` / `compare`），再 `claim_exact`；成功 `commit` / 失败 `abort`，即时结算。
 - **sweep 报告**：`persist_sweep_report_admitted` 经同一原语预留后 `O_EXCL` 落盘，写成败分别 commit/abort。
+
+## 委托 Bot 全局最外层断言守卫与 28 路由白名单（`ADR-SPB-03` / `SPB-10` / `DEP-SPB-06`）
+
+### 共享线协议与 `DEP-SPB-06` 接收端严格上限规范表
+
+`mega2` 在全服最外层 `bot_assertion_guard`（`src/contract/policy/guard/bot_assertion.rs`）消费 `megaui` BFF 签发的 60s HS256 断言头 `X-Mega-Service-Assertion`（与 `../megaui` `BOT-07` 共享线协议一致，且追加以下 `DEP-SPB-06` 6 项接收端防御上限）：
+
+| 字段 / 规则 | 共享线协议要求 | `DEP-SPB-06` 接收端严格上限 | 违例状态码 |
+|---|---|---|---|
+| 整头长度 | 紧凑三段式 JWS | **≤ 4096 字节**，单头无空白/重复头 | `401 Unauthorized` |
+| JWS Header `alg` / `typ` / `kid` | `alg == "HS256"`；`kid` 命中 `bot_auth.kid` 或可选 2 槽 `previous_kid` | **`typ` 缺省或严格等于 `"JWT"`** | `401 Unauthorized` |
+| `iss` / `aud` / 签名 | `iss == bot_auth.issuer`（默认 `"megaui"`）、`aud == bot_auth.audience`（默认 `"mega2"`）；≥ 32B 密钥常量时间 `ring::hmac::verify` | 恒为常量时间验签，零明文日志 | `401 Unauthorized` |
+| 时间不等式 | 整数 `iat`/`exp`；`0 < exp - iat <= 60`（`BOT_ASSERTION_MAX_TTL_SECS = 60`）；`now >= iat - max_skew_secs` 且 `now <= exp + max_skew_secs` | 双端 NTP 偏差 ≤ `max_skew_secs`（默认 `10`、上限 `30`）前提下，最坏撤权自然失效上界 `<= 60 + 2 * max_skew_secs` | `401 Unauthorized` |
+| `jti` / `bot_id` / `grant_id` | 必填非空字符串 | **非空、无首尾空白/控制字符且 ≤ 128 字符** | `401 Unauthorized` |
+| `bot_slug` | 必填服务主体标识 | **匹配 `^[a-z0-9][a-z0-9._-]{1,62}$`** | `401 Unauthorized` |
+| `delegator_username` | 必填人类委托人用户名 | **非空、无首尾空白/控制字符且 ≠ `"__anonymous__"`** | `401 Unauthorized` |
+| `path_prefixes` | 路径前缀数组 | **`1..=64` 项，每项以 `/` 开头且与 `CPS` `CanonicalPathPrefix` 完全相等** | `401 Unauthorized` |
+| `scopes` | 权限集合 | **空数组 → `401`**；验签后含 4 类白名单外任意项 → **`403`** | `401` / `403` |
+| 凭据互斥 / 模式门 | 禁止与 `Cookie` 或 `Authorization` 同传；要求 `bot_auth.enabled == true` 且 `monorepo.push_policy == "review"` | 零回落至人类会话或 Mono PAT | `401 Unauthorized` |
+
+### 精确段匹配 28 路由白名单表
+
+`classify_bot_route(method, path)` 严格按 `/` 精确分段匹配（绝不做前缀匹配，`GET /api/v1/tree` 不匹配 `GET /api/v1/tree/path-can-clone`；任何空段、`.`、`..`、`\`、控制字符或 `%2f`/`%2F`/`%5c`/`%5C`/`%00` 一律拒收）：
+
+| `BotScope` | Cedar 动作上限 | 精确允许路由（共 28 条） |
+|---|---|---|
+| `code:read`（8） | `viewRepo` | `GET /api/v1/{latest-commit,tree/commit-info,blame,tree/content-hash,tree/dir-hash,tree,blob}`、`POST /api/v1/edit/diff-preview` |
+| `cl:read`（8） | `viewRepo` | `POST /api/v1/cl/list`、`GET /api/v1/cl/{link}/{detail,merge-box,mui-tree,files-list,update-status,commits}`、`POST /api/v1/cl/{link}/files-changed` |
+| `cl:collab_write`（3） | `collaborateChangeList` | `POST /api/v1/cl/{link}/{comment,title,status}`（`status` 仅 `draft`/`open`；已移除的 `labels`/`assignees`/`reviewers`/`code_review` 归 `DEFER-SPB-01`） |
+| `traces:read`（9） | `viewRepo` | `GET /api/v1/traces/{capabilities,targets/resolve,targets/{target_id}/streams,streams/{stream_id}/search,streams/{stream_id}/sessions,streams/{stream_id}/sessions/{session_id},streams/{stream_id}/sessions/{session_id}/checkpoints,streams/{stream_id}/sessions/{session_id}/checkpoints/{checkpoint_id},streams/{stream_id}/sessions/{session_id}/checkpoints/{checkpoint_id}/transcript}` |
+
+### 全局最外层挂载、`401`/`403` 优先级与 `orion2` 独立性
+
+- **挂载位置（`src/server/http_server.rs`）：** 在 `.layer(middleware::from_fn_with_state(storage.clone(), reject_disabled_traces))` 之后追加 `.layer(middleware::from_fn_with_state(storage, bot_assertion_guard))`，使其成为全服最外层中间件，一次性拦截 `/api/v1/**`、直接合并在根路由上的 `/api/v1/lfs/**`、`/info/lfs/**`、`/api/v2/**`、`/v2/**`、Git Smart HTTP `/{*path}`、storage-only `/api/v1/**` 及全部 5 处 `WriteActor` 管理路由（`POST /api/v1/repo/clone`、`PUT /api/v1/commits/{sha}/binding`、`POST`/`GET /api/v1/webhooks`、`DELETE /api/v1/webhooks/{id}`）。
+- **确定性优先级：** ① 无 `X-Mega-Service-Assertion` 头 → O(1) 零开销透传；② 带头且未启用 / 非 `review` / 凭据混用 / 验签或声明边界非法（含空 `scopes`）→ 全服任意路径先返 `401 Unauthorized`（先于 `reject_disabled_traces` 的 `404`）；③ 验签通过但含未知 `scopes` / `cedar.enforcement != "enforce"` / 非 28 白名单 / 缺所需 `BotScope` → 一律 `403 Forbidden`；④ 全部通过后向 Axum `Extensions` 注入 `DelegatedBotContext` 进入内层守卫与处理器。
+- **`orion2` 通道独立：** `PUT /api/v1/cl/{link}/checks/ci` 与 `GET /api/v1/cl/{link}/ci-authz` 不在 28 路由白名单内（Bot 断言访问直接 `403`），原有无断言头的 `orion2` HMAC V2 CI 回调与人类/PAT 通道 100% 透传零变化。
