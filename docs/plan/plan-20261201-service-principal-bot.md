@@ -970,7 +970,7 @@
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 不推送窗口）
 
 **Description:** 新建 `src/api/api_common/bot_actor.rs` 提供 `ClReadActor` 与 `ClCollabActor` 提取器（仅接受 Cookie `LoginUser` 或已验证注入的 `DelegatedBotContext`，**严禁接纳 Mono PAT**，无两者返 `401`）；在 `cl_router.rs` 将 `cl_detail`（`:824`）与 `cl_commits`（`:615`）升级为 `ClReadActor`；遵循严格分层（**绝不在 `jupiter/storage` 层调用策略层或返回 `ApiError`**）：`cl_storage.rs` 仅提供两个纯存储方法——`list_distinct_cl_paths_by_prefixes(&self, params, prefixes, limit: u64)`（SQL 下推组件边界路径前缀 `path = prefix OR path LIKE '<escaped>/%'` 并按字典序分页/截断返回去重路径，单次硬上限 `4096 + 1` 用于探测超限）与 `get_cl_list_for_paths(&self, params, page, authorized_paths: &[String])`（将 `mega_cl::Column::Path.is_in(authorized_paths)` 下推至 SQL `paginate()` **之前**计算精确 `total` 与目标页 `items`）；由 API 层 `cl_router.rs::fetch_cl_list` 在内存中逐路径调用 `cedar_guard::evaluate_delegated_bot_action(..., ActionEnum::ViewRepo, path)` 得出 `authorized_paths`（若候选去重路径数超过 `4096` 明确返回 `400 Bad Request` 提示缩小 `path_prefixes` 或筛选条件，杜绝大型 monorepo 静默截断或 OOM）；`PUT /{link}/checks/ci` 与 `GET /{link}/ci-authz` 保持 100% 不动。
 
@@ -986,20 +986,20 @@
 
 **Acceptance criteria:**
 
-- [ ] `ClReadActor` 与 `ClCollabActor` 仅接受 Cookie `LoginUser` 或请求扩展 `DelegatedBotContext`，拒绝无凭据与 Mono PAT 请求（`401`）
-- [ ] `GET /cl/{link}/detail` 与 `GET /cl/{link}/commits` 对已通过 `cedar_guard` 三方交集的委托 Bot 返回 200，人类 Cookie 保持 100% 既有语义
-- [ ] 其余 5 条单 CL 只读路由（`merge-box`/`mui-tree`/`files-changed`/`files-list`/`update-status`）在 `cedar_guard` 三方交集放行时可由委托 Bot 正常读取，越界/无权返 `403`
-- [ ] `cl_storage.rs` 保持纯存储分层（零 `contract::policy` 或 `ApiError` 依赖），提供 SQL 路径前缀转义下推的 `list_distinct_cl_paths_by_prefixes` 与分页前 `is_in` 过滤的 `get_cl_list_for_paths`
-- [ ] `cl_router.rs::fetch_cl_list` 在 API 层对去重候选路径执行 `evaluate_delegated_bot_action` 求值后再分页，跨页混合授权测试证明第 1 页零空页、零漏项且 `total` 严格等于可见 CL 总数（超 `4096` 去重路径返回明确 `400` 引导缩小范围）
-- [ ] 无 `DelegatedBotContext` 的人类 `POST /cl/list` 保持原查询与分页行为零回归
-- [ ] `PUT /cl/{link}/checks/ci`（`orion2` HMAC V2）与 `GET /cl/{link}/ci-authz` 零代码变更且既有 `cl_ci_check_*` 回归全绿
+- [x] `ClReadActor` 与 `ClCollabActor` 仅接受 Cookie `LoginUser` 或请求扩展 `DelegatedBotContext`，拒绝无凭据与 Mono PAT 请求（`401`）
+- [x] `GET /cl/{link}/detail` 与 `GET /cl/{link}/commits` 对已通过 `cedar_guard` 三方交集的委托 Bot 返回 200，人类 Cookie 保持 100% 既有语义
+- [x] 其余 5 条单 CL 只读路由（`merge-box`/`mui-tree`/`files-changed`/`files-list`/`update-status`）在 `cedar_guard` 三方交集放行时可由委托 Bot 正常读取，越界/无权返 `403`
+- [x] `cl_storage.rs` 保持纯存储分层（零 `contract::policy` 或 `ApiError` 依赖），提供 SQL 路径前缀转义下推的 `list_distinct_cl_paths_by_prefixes` 与分页前 `is_in` 过滤的 `get_cl_list_for_paths`
+- [x] `cl_router.rs::fetch_cl_list` 在 API 层对去重候选路径执行 `evaluate_delegated_bot_action` 求值后再分页，跨页混合授权测试证明第 1 页零空页、零漏项且 `total` 严格等于可见 CL 总数（超 `4096` 去重路径返回明确 `400` 引导缩小范围）
+- [x] 无 `DelegatedBotContext` 的人类 `POST /cl/list` 保持原查询与分页行为零回归
+- [x] `PUT /cl/{link}/checks/ci`（`orion2` HMAC V2）与 `GET /cl/{link}/ci-authz` 零代码变更且既有 `cl_ci_check_*` 回归全绿
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::storage::cl_storage::tests`（新增 `(new)` 测试覆盖 SQL 路径前缀组件边界转义、`list_distinct_cl_paths_by_prefixes` 超限探测与 `get_cl_list_for_paths` 跨页精确 `total`/分页）
-- [ ] `source .env.test && cargo test -p mega2 --lib api::router::cl_router::`（新增 `(new)` 测试覆盖 `ClReadActor` 拒 PAT、8 条 `cl:read` 路由 Bot 允许/越界 `403`、`POST /cl/list` 跨页混合授权与超 `4096` 返回 `400`、以及 `cl_ci_check_*` 全量回归）
-- [ ] 执行 A 组 API 回归门（`plan-template.md:253`）：`source .env.test && cargo test -p mega2 --lib 'api::'`（`0 failed` 且 `ignored == 1`）
-- [ ] 执行「全局 `GC-11` 生产区 panic 守卫」：全文件 `src/api/api_common/bot_actor.rs src/api/api_common/mod.rs` 与增量 `--diff-base "$CARD_BASE" src/api/router/cl_router.rs src/jupiter/storage/cl_storage.rs`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::storage::cl_storage::tests`（新增 `(new)` 测试覆盖 SQL 路径前缀组件边界转义、`list_distinct_cl_paths_by_prefixes` 超限探测与 `get_cl_list_for_paths` 跨页精确 `total`/分页）
+- [x] `source .env.test && cargo test -p mega2 --lib api::router::cl_router::`（新增 `(new)` 测试覆盖 `ClReadActor` 拒 PAT、8 条 `cl:read` 路由 Bot 允许/越界 `403`、`POST /cl/list` 跨页混合授权与超 `4096` 返回 `400`、以及 `cl_ci_check_*` 全量回归）
+- [x] 执行 A 组 API 回归门（`plan-template.md:253`）：`source .env.test && cargo test -p mega2 --lib 'api::'`（`0 failed` 且 `ignored == 1`）
+- [x] 执行「全局 `GC-11` 生产区 panic 守卫」：全文件 `src/api/api_common/bot_actor.rs src/api/api_common/mod.rs` 与增量 `--diff-base "$CARD_BASE" src/api/router/cl_router.rs src/jupiter/storage/cl_storage.rs`
 
 **Dependencies:** `SPB-04`
 
@@ -1552,8 +1552,8 @@
 | `SPB-03` | `in-progress` / `locally-accepted` | `a8b16b18fddb`（本地签名提交，`CARD_BASE=eb8876c13a0d`） | `bot_assertion::tests` 5/0/0、`contract::policy::` 306/0/0（覆盖主/备 `kid` 黄金向量、4096B、凭据互斥、`enabled=false`/trunk `401`、精确双倍 skew 边界、`DEP-SPB-06` 6 项严格上限、空 `scopes` `401` 与未知 `scopes` `403`）；`GC-11` `bot_assertion.rs`/`mod.rs` `rc=0`；静态 diff+新文件守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 02:00:12 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/errors.{md,en.md}` | `SPB-07` |
 | `SPB-10` | `in-progress` / `locally-accepted` | `928abddfa9f8`（本地签名提交，`CARD_BASE=a8b16b18fddb`） | `bot_assertion::tests` 6/0/0、`server::http_server::tests` 42/0/0、`api::` 616/0/1（基线守恒）；双形态运行时 `/api/openapi.json`（review 92 / storage-only 34 paths）；完整 Git+LFS smoke（`PASS: HTTP LFS push and clone`，`10 passed, 0 failed`）；`GC-11` `bot_assertion.rs`/`http_server.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 02:14:42 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/refactoring/contract.md` | `SPB-07` |
 | `SPB-11` | `in-progress` / `locally-accepted` | `6ae6ec4bbf2f`（本地签名提交，`CARD_BASE=928abddfa9f8`） | `cedar_guard::tests` 35/0/0（三方交集 8 组合、`/app` vs `/app2`、撤权、空快照、`UnknownLink` 403、Bot 零触发 `OptionalSessionUser`、人类三态零回归）；`cargo build -p mega2` 0 警告；`GC-11` `cedar_guard.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 02:25:59 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/manual/authz.{md,en.md}` | `SPB-07` |
-| `SPB-04` | `in-progress` / `locally-accepted` | 本卡本地提交（G-12 不推送窗口，`CARD_BASE=6ae6ec4bbf2f`） | `preview_router::tests` 36/0/0、`api::` 617/0/1（基线守恒）；增量 `GC-11 --diff-base 6ae6ec4bbf2f preview_router.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 02:36:41 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `N/A`（已于 `SPB-10` 同步 `contract.md`） | `SPB-07` |
-| `SPB-12` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
+| `SPB-04` | `in-progress` / `locally-accepted` | `6d63d103189e`（本地签名提交，`CARD_BASE=6ae6ec4bbf2f`） | `preview_router::tests` 36/0/0、`api::` 617/0/1（基线守恒）；增量 `GC-11 --diff-base 6ae6ec4bbf2f preview_router.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 02:36:41 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `N/A`（已于 `SPB-10` 同步 `contract.md`） | `SPB-07` |
+| `SPB-12` | `in-progress` / `locally-accepted` | 本卡本地提交（G-12 不推送窗口，`CARD_BASE=6d63d103189e`） | `jupiter::storage::cl_storage::tests` 13/0/0、`api::api_common::bot_actor::tests` 1/0/0、`api::router::cl_router::` 17/0/0、`api::` 620/0/1（基线守恒）；`GC-11` 全文件 `bot_actor.rs`/`mod.rs` + 增量 `--diff-base 6d63d103189e` `cl_storage.rs`/`cl_router.rs` `rc=0`；静态 diff+新文件守卫 0 新增 ignore/soft-skip；`+nightly fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 03:03:23 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `N/A`（已于 `SPB-10` 同步 `contract.md`） | `SPB-07` |
 | `SPB-13` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
 | `SPB-05` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
 | `SPB-06` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |

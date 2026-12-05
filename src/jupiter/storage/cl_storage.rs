@@ -247,6 +247,98 @@ impl ClStorage {
         Ok((res, total))
     }
 
+    /// Pure storage helper (`SPB-12`): return up to `limit` lexicographically
+    /// sorted distinct `mega_cl.path` values matching `params` (`status` /
+    /// `author`) and any component-boundary canonical path prefix in `prefixes`.
+    ///
+    /// Uses SQL `LIKE` wildcard escaping (`\`, `%`, `_`) so literal underscores
+    /// or percent signs in a prefix never broaden matching, and enforces
+    /// component boundaries (`path = prefix OR path LIKE '<escaped>/%'`).
+    /// Callers pass `limit = max_allowed + 1` to detect overflow fail-closed.
+    pub async fn list_distinct_cl_paths_by_prefixes(
+        &self,
+        params: &ListParams,
+        prefixes: &[String],
+        limit: u64,
+    ) -> Result<Vec<String>, MegaError> {
+        if prefixes.is_empty() || limit == 0 {
+            return Ok(vec![]);
+        }
+
+        let status = cl_status_filter(&params.status);
+        let prefix_cond = build_path_prefixes_condition(prefixes);
+
+        let mut query = mega_cl::Entity::find()
+            .select_only()
+            .column(mega_cl::Column::Path)
+            .distinct()
+            .filter(mega_cl::Column::Status.is_in(status))
+            .filter(prefix_cond)
+            .order_by_asc(mega_cl::Column::Path)
+            .limit(limit);
+
+        if let Some(author) = params.author.as_ref() {
+            query = query.filter(mega_cl::Column::Username.eq(author.clone()));
+        }
+
+        let paths: Vec<String> = query.into_tuple().all(self.get_connection()).await?;
+        Ok(paths)
+    }
+
+    /// Pure storage helper (`SPB-12`): paginate CLs matching `params` whose
+    /// `path` is in the caller-authorized `authorized_paths` allowlist,
+    /// pushing `path IN (...)` **before** SQL `paginate()` so `total` and page
+    /// slices are exact with zero empty pages or count leakage.
+    pub async fn get_cl_list_for_paths(
+        &self,
+        params: ListParams,
+        page: Pagination,
+        authorized_paths: &[String],
+    ) -> Result<(Vec<ItemDetails>, u64), MegaError> {
+        if authorized_paths.is_empty() {
+            return Ok((vec![], 0));
+        }
+
+        let status = cl_status_filter(&params.status);
+        let base_query = mega_cl::Entity::find()
+            .filter(mega_cl::Column::Status.is_in(status))
+            .filter(mega_cl::Column::Path.is_in(authorized_paths.iter().cloned()))
+            .apply_if(params.author, |q, author| {
+                q.filter(mega_cl::Column::Username.eq(author))
+            });
+
+        let mut sort_map = HashMap::new();
+        sort_map.insert("created_at", mega_cl::Column::CreatedAt);
+        sort_map.insert("updated_at", mega_cl::Column::UpdatedAt);
+
+        let sort_field = params.sort_by.as_deref();
+        let has_valid_sort = sort_field.and_then(|field| sort_map.get(field)).is_some();
+
+        let mut sorted_query = apply_sort(base_query, sort_field, params.asc, &sort_map);
+        if !has_valid_sort {
+            sorted_query = sorted_query.order_by_desc(mega_cl::Column::Id);
+        }
+
+        let paginator = sorted_query.paginate(self.get_connection(), page.per_page);
+        let total = paginator.num_items().await?;
+
+        let cl_list = paginator.fetch_page(page.page.saturating_sub(1)).await?;
+        if cl_list.is_empty() {
+            return Ok((vec![], total));
+        }
+
+        let ids = cl_list.iter().map(|m| m.id).collect::<Vec<_>>();
+        let conversations: Vec<(mega_cl::Model, Vec<mega_conversation::Model>)> =
+            mega_cl::Entity::find()
+                .filter(mega_cl::Column::Id.is_in(ids))
+                .find_with_related(mega_conversation::Entity)
+                .all(self.get_connection())
+                .await?;
+
+        let res = combine_item_list::<mega_cl::Entity>(cl_list, conversations);
+        Ok((res, total))
+    }
+
     pub async fn get_cl_suggestions_by_query(
         &self,
         query: &str,
@@ -1294,6 +1386,60 @@ impl ClStorage {
     }
 }
 
+fn cl_status_filter(status: &str) -> Vec<MergeStatusEnum> {
+    if status == "open" {
+        vec![MergeStatusEnum::Open, MergeStatusEnum::Draft]
+    } else if status == "closed" {
+        vec![MergeStatusEnum::Closed, MergeStatusEnum::Merged]
+    } else {
+        vec![
+            MergeStatusEnum::Open,
+            MergeStatusEnum::Closed,
+            MergeStatusEnum::Merged,
+            MergeStatusEnum::Draft,
+        ]
+    }
+}
+
+fn escape_sql_like_literal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' | '%' | '_' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+fn build_path_prefixes_condition(prefixes: &[String]) -> Condition {
+    if prefixes.is_empty() {
+        return Condition::all().add(Expr::val(false));
+    }
+    let mut any = Condition::any();
+    for raw in prefixes {
+        let trimmed = if raw == "/" {
+            "/"
+        } else {
+            raw.trim_end_matches('/')
+        };
+        if trimmed == "/" {
+            any = any
+                .add(mega_cl::Column::Path.eq("/"))
+                .add(mega_cl::Column::Path.like("/%"));
+        } else {
+            let escaped = escape_sql_like_literal(trimmed);
+            any = any
+                .add(mega_cl::Column::Path.eq(trimmed))
+                .add(mega_cl::Column::Path.like(format!("{escaped}/%")));
+        }
+    }
+    any
+}
+
 #[cfg(test)]
 mod tests {
     use sea_orm::{ConnectionTrait, TransactionTrait};
@@ -2032,5 +2178,131 @@ mod tests {
         assert_eq!(after_head_move.to_hash, mc04_sha(3));
         assert_eq!(after_head_move.revision, 2);
         assert_eq!(after_head_move.head_revision, 2);
+    }
+
+    #[tokio::test]
+    async fn spb12_list_distinct_paths_escapes_like_boundaries_detects_overflow_and_paginates_for_paths()
+     {
+        let temp_dir = TempDir::new().expect("temp dir");
+        let conn = test_db_connection(temp_dir.path()).await;
+        apply_migrations(&conn, true).await.expect("migrations");
+        let storage = ClStorage {
+            base: BaseStorage::new(std::sync::Arc::new(conn)),
+        };
+
+        // Seed CLs across tricky path boundaries:
+        // - /team_a, /team_a/sub (should match /team_a)
+        // - /teamXa/sub (must NOT match /team_a: '_' must be escaped!)
+        // - /team_ab/sub (must NOT match /team_a: component boundary!)
+        // - /other/pkg (out of prefix)
+        let fixtures = [
+            ("CLSPB01", "/team_a", "alice"),
+            ("CLSPB02", "/team_a/sub", "alice"),
+            ("CLSPB03", "/team_a/sub", "bob"),
+            ("CLSPB04", "/teamXa/sub", "alice"),
+            ("CLSPB05", "/team_ab/sub", "alice"),
+            ("CLSPB06", "/other/pkg", "alice"),
+        ];
+        for (idx, (link, path, user)) in fixtures.iter().enumerate() {
+            storage
+                .new_cl_model(
+                    path,
+                    link,
+                    &format!("title {link}"),
+                    "main",
+                    &mc04_sha(idx as u64 + 1),
+                    &mc04_sha(idx as u64 + 101),
+                    user,
+                )
+                .await
+                .expect("seed CL");
+        }
+
+        let make_params = || ListParams {
+            status: "open".to_string(),
+            author: None,
+            sort_by: None,
+            asc: false,
+        };
+
+        // 1. Escaped component-boundary prefix match on /team_a
+        let matched = storage
+            .list_distinct_cl_paths_by_prefixes(&make_params(), &["/team_a".to_string()], 10)
+            .await
+            .expect("list distinct paths");
+        assert_eq!(
+            matched,
+            vec!["/team_a".to_string(), "/team_a/sub".to_string()]
+        );
+
+        // 2. Overflow probe: passing limit = 2 when root "/" has 5 distinct paths returns 2
+        let probed = storage
+            .list_distinct_cl_paths_by_prefixes(&make_params(), &["/".to_string()], 2)
+            .await
+            .expect("overflow probe");
+        assert_eq!(probed.len(), 2);
+
+        // 3. Pre-pagination get_cl_list_for_paths: 3 CLs in [/team_a, /team_a/sub] across
+        //    per_page = 2 -> page 1 has 2 items & total = 3; page 2 has 1 item & total = 3;
+        //    page 3 has 0 items & total = 3.
+        let authorized = vec!["/team_a".to_string(), "/team_a/sub".to_string()];
+        let (p1, t1) = storage
+            .get_cl_list_for_paths(
+                make_params(),
+                Pagination {
+                    page: 1,
+                    per_page: 2,
+                },
+                &authorized,
+            )
+            .await
+            .expect("page 1");
+        assert_eq!(t1, 3);
+        assert_eq!(p1.len(), 2);
+
+        let (p2, t2) = storage
+            .get_cl_list_for_paths(
+                make_params(),
+                Pagination {
+                    page: 2,
+                    per_page: 2,
+                },
+                &authorized,
+            )
+            .await
+            .expect("page 2");
+        assert_eq!(t2, 3);
+        assert_eq!(p2.len(), 1);
+
+        let all_links: HashSet<String> = p1
+            .into_iter()
+            .chain(p2)
+            .map(|detail| match detail.item {
+                crate::jupiter::model::common::ItemKind::Cl(cl) => cl.link,
+            })
+            .collect();
+        assert_eq!(
+            all_links,
+            HashSet::from([
+                "CLSPB01".to_string(),
+                "CLSPB02".to_string(),
+                "CLSPB03".to_string()
+            ])
+        );
+
+        // Empty authorized_paths returns 0 items and total = 0.
+        let (empty_items, empty_total) = storage
+            .get_cl_list_for_paths(
+                make_params(),
+                Pagination {
+                    page: 1,
+                    per_page: 10,
+                },
+                &[],
+            )
+            .await
+            .expect("empty authorized paths");
+        assert!(empty_items.is_empty());
+        assert_eq!(empty_total, 0);
     }
 }

@@ -1,5 +1,5 @@
 use axum::{
-    Json,
+    Extension, Json,
     body::Bytes,
     extract::{Path, RawQuery, State},
     http::{HeaderMap, StatusCode},
@@ -13,7 +13,7 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 use crate::{
     api::{
         MonoApiServiceState,
-        api_common::{self},
+        api_common::{self, bot_actor::ClReadActor},
         api_doc::CL_TAG,
         oauth::model::LoginUser,
     },
@@ -27,9 +27,28 @@ use crate::{
         issue::ItemRes,
     },
     common::errors::{ApiError, MegaError},
-    contract::api::common::{CommonPage, CommonResult, PageParams},
-    jupiter::service::{cl_service::CLService, webhook_service::WebhookEvent},
+    contract::{
+        api::common::{CommonPage, CommonResult, PageParams},
+        policy::{
+            ActionEnum,
+            enforcement::Enforcement,
+            guard::{
+                bot_assertion::{BotScope, DelegatedBotContext},
+                cedar_guard::evaluate_delegated_bot_action,
+            },
+        },
+    },
+    jupiter::{
+        model::common::ListParams,
+        service::{cl_service::CLService, webhook_service::WebhookEvent},
+    },
 };
+
+/// Hard cap on distinct candidate CL paths evaluated in memory for delegated
+/// bot `POST /api/v1/cl/list` requests (`GC-10`, `SPB-12`). Exceeding this
+/// bound returns an explicit `400 Bad Request` rather than silently truncating
+/// or exhausting memory.
+pub const BOT_CL_LIST_MAX_DISTINCT_PATHS: usize = 4096;
 
 pub fn routers() -> OpenApiRouter<MonoApiServiceState> {
     OpenApiRouter::new().nest(
@@ -613,7 +632,7 @@ async fn evaluate_cl_ci_authz(
     tag = CL_TAG
 )]
 async fn cl_commits(
-    _user: LoginUser,
+    _actor: ClReadActor,
     Path(link): Path<String>,
     state: State<MonoApiServiceState>,
 ) -> Result<Json<CommonResult<Vec<ClCommitRes>>>, ApiError> {
@@ -796,12 +815,76 @@ async fn merge(
 )]
 async fn fetch_cl_list(
     state: State<MonoApiServiceState>,
+    bot_ctx: Option<Extension<DelegatedBotContext>>,
     Json(json): Json<PageParams<ListPayload>>,
 ) -> Result<Json<CommonResult<CommonPage<ItemRes>>>, ApiError> {
-    let (items, total) = state
-        .cl_stg()
-        .get_cl_list(json.additional.into(), json.pagination)
-        .await?;
+    let (items, total) = if let Some(Extension(bot_ctx)) = bot_ctx {
+        if !bot_ctx.has_scope(BotScope::ClRead) {
+            return Err(ApiError::forbidden(MegaError::Other(
+                "delegated bot missing cl:read scope".to_owned(),
+            )));
+        }
+        if Enforcement::parse(&state.storage.config().cedar.enforcement)
+            != Some(Enforcement::Enforce)
+        {
+            return Err(ApiError::forbidden(MegaError::Other(
+                "delegated bot requires cedar.enforcement = enforce".to_owned(),
+            )));
+        }
+        if state.entity_store.is_dirty() {
+            return Err(ApiError::forbidden(MegaError::Other(
+                "authorization store is dirty".to_owned(),
+            )));
+        }
+        let Some(snapshot) = state.entity_store.snapshot() else {
+            return Err(ApiError::forbidden(MegaError::Other(
+                "authorization snapshot unavailable".to_owned(),
+            )));
+        };
+
+        let list_params: ListParams = json.additional.into();
+        let prefixes: Vec<String> = bot_ctx
+            .path_prefixes
+            .iter()
+            .map(|p| p.as_str().to_string())
+            .collect();
+        let candidate_paths = state
+            .cl_stg()
+            .list_distinct_cl_paths_by_prefixes(
+                &list_params,
+                &prefixes,
+                (BOT_CL_LIST_MAX_DISTINCT_PATHS + 1) as u64,
+            )
+            .await?;
+        if candidate_paths.len() > BOT_CL_LIST_MAX_DISTINCT_PATHS {
+            return Err(ApiError::bad_request(MegaError::Other(format!(
+                "delegated bot /cl/list distinct candidate paths exceed limit ({BOT_CL_LIST_MAX_DISTINCT_PATHS}); narrow grant path_prefixes or query filters"
+            ))));
+        }
+
+        let authorized_paths: Vec<String> = candidate_paths
+            .into_iter()
+            .filter(|path| {
+                evaluate_delegated_bot_action(
+                    Some(snapshot.as_ref()),
+                    &bot_ctx,
+                    ActionEnum::ViewRepo,
+                    path,
+                )
+                .is_ok()
+            })
+            .collect();
+
+        state
+            .cl_stg()
+            .get_cl_list_for_paths(list_params, json.pagination, &authorized_paths)
+            .await?
+    } else {
+        state
+            .cl_stg()
+            .get_cl_list(json.additional.into(), json.pagination)
+            .await?
+    };
     let items: Vec<ItemRes> = items.into_iter().map(|m| m.into()).collect();
 
     let res = CommonPage { items, total };
@@ -822,13 +905,13 @@ async fn fetch_cl_list(
     tag = CL_TAG
 )]
 async fn cl_detail(
-    user: LoginUser,
+    actor: ClReadActor,
     Path(link): Path<String>,
     state: State<MonoApiServiceState>,
 ) -> Result<Json<CommonResult<CLDetailRes>>, ApiError> {
     let cl_service: CLService = state.storage.cl_service.clone();
     let cl_details: CLDetailRes = cl_service
-        .get_cl_details(&link, user.username)
+        .get_cl_details(&link, actor.acting_username().to_string())
         .await?
         .into();
     Ok(Json(CommonResult::success(Some(cl_details))))
@@ -1506,7 +1589,9 @@ mod cl_commits_tests {
     use std::sync::Arc;
 
     use axum::{
+        Extension, Json,
         body::Body,
+        extract::State,
         http::{Request, StatusCode},
     };
     use sea_orm::{ActiveModelTrait, EntityTrait, IntoActiveModel};
@@ -1515,11 +1600,18 @@ mod cl_commits_tests {
     use tower::ServiceExt;
     use utoipa_axum::router::OpenApiRouter;
 
-    use super::{compute_orion_ci_v2_signature, routers};
+    use super::{compute_orion_ci_v2_signature, fetch_cl_list, routers};
     use crate::{
         api::{MonoApiServiceState, oauth::api_store::BrowserSessionStore},
         callisto::{mega_cl, mega_cl_commits, mega_commit, sea_orm_active_enums::MergeStatusEnum},
-        contract::policy::entitystore::SharedEntityStore,
+        ceres::model::change_list::ListPayload,
+        contract::{
+            api::common::PageParams,
+            policy::{
+                entitystore::SharedEntityStore,
+                guard::bot_assertion::{BotScope, DelegatedBotContext},
+            },
+        },
         jupiter::{
             storage::{Storage, base_storage::StorageConnector},
             tests::test_storage,
@@ -2754,5 +2846,367 @@ mod cl_commits_tests {
             StatusCode::NOT_FOUND,
             "retired anonymous merge route must return 404"
         );
+    }
+
+    async fn spb12_enforced_state(temp: &std::path::Path) -> MonoApiServiceState {
+        let mut storage = test_storage(temp).await;
+        let mut cfg = (*storage.config).clone();
+        cfg.cedar.enforcement = "enforce".to_string();
+        let cfg = std::sync::Arc::new(cfg);
+        storage.config_handle = crate::config::reload::ConfigHandle::from_arc(cfg.clone());
+        storage.config = cfg;
+        storage.cl_service = crate::jupiter::service::cl_service::CLService::new(
+            storage.app_service.cl_storage.base.clone(),
+        );
+
+        let state = mc05_state(storage);
+        let acl_json = serde_json::json!({
+            "users": {
+                r#"User::"proj-a-maint""#: { "euid": r#"User::"proj-a-maint""#, "parents": [r#"UserGroup::"proj_a_maint""#] },
+                r#"User::"root-admin""#: { "euid": r#"User::"root-admin""#, "parents": [r#"UserGroup::"admin""#] }
+            },
+            "user_groups": {
+                r#"UserGroup::"admin""#: { "euid": r#"UserGroup::"admin""#, "parents": [r#"UserGroup::"matainer""#] },
+                r#"UserGroup::"matainer""#: { "euid": r#"UserGroup::"matainer""#, "parents": [r#"UserGroup::"reader""#] },
+                r#"UserGroup::"reader""#: { "euid": r#"UserGroup::"reader""#, "parents": [] },
+                r#"UserGroup::"proj_a_maint""#: { "euid": r#"UserGroup::"proj_a_maint""#, "parents": [r#"UserGroup::"proj_a_reader""#] },
+                r#"UserGroup::"proj_a_reader""#: { "euid": r#"UserGroup::"proj_a_reader""#, "parents": [] }
+            },
+            "repos": {
+                r#"Repository::"/""#: {
+                    "euid": r#"Repository::"/""#,
+                    "is_private": true,
+                    "admins": r#"UserGroup::"admin""#,
+                    "maintainers": r#"UserGroup::"matainer""#,
+                    "readers": r#"UserGroup::"reader""#,
+                    "parents": []
+                },
+                r#"Repository::"/project/a""#: {
+                    "euid": r#"Repository::"/project/a""#,
+                    "is_private": true,
+                    "admins": r#"UserGroup::"admin""#,
+                    "maintainers": r#"UserGroup::"proj_a_maint""#,
+                    "readers": r#"UserGroup::"proj_a_reader""#,
+                    "parents": []
+                }
+            },
+            "changelists": {},
+            "issues": {}
+        })
+        .to_string();
+        state
+            .entity_store
+            .ensure(&acl_json)
+            .expect("build spb12 ACL snapshot");
+        state
+    }
+
+    fn spb12_bot_ctx(
+        delegator: &str,
+        scopes: &[BotScope],
+        prefixes: &[&str],
+    ) -> DelegatedBotContext {
+        use std::collections::HashSet;
+
+        use crate::contract::policy::scope::{CanonicalPathPrefix, RequestScope};
+
+        let parsed: Vec<_> = prefixes
+            .iter()
+            .map(|p| CanonicalPathPrefix::new(p).expect("prefix"))
+            .collect();
+        let allowed_actions: HashSet<_> = scopes.iter().map(|s| s.cedar_action()).collect();
+        DelegatedBotContext {
+            jti: "jti-spb12".to_string(),
+            bot_id: "bot-spb12".to_string(),
+            bot_slug: "cl-reader".to_string(),
+            delegator_username: delegator.to_string(),
+            grant_id: "grant-spb12".to_string(),
+            scopes: scopes.iter().copied().collect(),
+            path_prefixes: parsed.clone(),
+            request_scope: RequestScope::restricted(allowed_actions, parsed),
+            iat: 1_796_400_000,
+            exp: 1_796_400_060,
+            kid: "k1".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn spb12_cl_read_routes_bot_allowed_out_of_scope_403_and_pat_rejected_401() {
+        use axum::{http::header::AUTHORIZATION, middleware};
+
+        use crate::contract::policy::guard::cedar_guard::cedar_guard;
+
+        let temp = TempDir::new().expect("tempdir");
+        let state = spb12_enforced_state(temp.path()).await;
+
+        let cl_a = state
+            .cl_stg()
+            .new_cl_model(
+                "/project/a",
+                "SPB12A01",
+                "CL in /project/a",
+                "main",
+                &"1".repeat(40),
+                &"2".repeat(40),
+                "proj-a-maint",
+            )
+            .await
+            .expect("seed cl_a");
+        let cl_b = state
+            .cl_stg()
+            .new_cl_model(
+                "/project/b",
+                "SPB12B01",
+                "CL in /project/b",
+                "main",
+                &"3".repeat(40),
+                &"4".repeat(40),
+                "root-admin",
+            )
+            .await
+            .expect("seed cl_b");
+
+        let (router, _) = routers().split_for_parts();
+        let app = router
+            .with_state(state.clone())
+            .route_layer(middleware::from_fn_with_state(state.clone(), cedar_guard));
+
+        let bot_a = spb12_bot_ctx("proj-a-maint", &[BotScope::ClRead], &["/project/a"]);
+
+        // 1. Authorized Bot on /project/a CL passes cedar_guard on all 7 single-CL read routes
+        //    (detail & commits return 200 OK; none return 401/403).
+        let single_cl_routes = [
+            ("GET", format!("/cl/{}/detail", cl_a.link), None),
+            ("GET", format!("/cl/{}/commits", cl_a.link), None),
+            ("GET", format!("/cl/{}/merge-box", cl_a.link), None),
+            ("GET", format!("/cl/{}/mui-tree", cl_a.link), None),
+            ("GET", format!("/cl/{}/files-list", cl_a.link), None),
+            ("GET", format!("/cl/{}/update-status", cl_a.link), None),
+            (
+                "POST",
+                format!("/cl/{}/files-changed", cl_a.link),
+                Some(r#"{"pagination":{"page":1,"per_page":10},"additional":{}}"#),
+            ),
+        ];
+        for (method, uri, body_opt) in &single_cl_routes {
+            let mut builder = Request::builder().method(*method).uri(uri.as_str());
+            let body = if let Some(b) = body_opt {
+                builder = builder.header("content-type", "application/json");
+                Body::from(*b)
+            } else {
+                Body::empty()
+            };
+            let mut req = builder.body(body).expect("req");
+            req.extensions_mut().insert(bot_a.clone());
+            let resp = app.clone().oneshot(req).await.expect("resp");
+            assert_ne!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "authorized bot must not get 401 on {method} {uri}"
+            );
+            assert_ne!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "authorized bot must not get 403 on {method} {uri}"
+            );
+            if uri.ends_with("/detail") || uri.ends_with("/commits") || uri.ends_with("/merge-box")
+            {
+                assert_eq!(
+                    resp.status(),
+                    StatusCode::OK,
+                    "expected 200 on {method} {uri}"
+                );
+            }
+        }
+
+        // 2. Same Bot accessing out-of-scope /project/b CL returns 403 on ALL 7 single-CL read routes.
+        let denied_routes = [
+            ("GET", format!("/cl/{}/detail", cl_b.link), None),
+            ("GET", format!("/cl/{}/commits", cl_b.link), None),
+            ("GET", format!("/cl/{}/merge-box", cl_b.link), None),
+            ("GET", format!("/cl/{}/mui-tree", cl_b.link), None),
+            ("GET", format!("/cl/{}/files-list", cl_b.link), None),
+            ("GET", format!("/cl/{}/update-status", cl_b.link), None),
+            (
+                "POST",
+                format!("/cl/{}/files-changed", cl_b.link),
+                Some(r#"{"pagination":{"page":1,"per_page":10},"additional":{}}"#),
+            ),
+        ];
+        for (method, uri, body_opt) in &denied_routes {
+            let mut builder = Request::builder().method(*method).uri(uri.as_str());
+            let body = if let Some(b) = body_opt {
+                builder = builder.header("content-type", "application/json");
+                Body::from(*b)
+            } else {
+                Body::empty()
+            };
+            let mut req = builder.body(body).expect("req");
+            req.extensions_mut().insert(bot_a.clone());
+            let resp = app.clone().oneshot(req).await.expect("resp");
+            assert_eq!(
+                resp.status(),
+                StatusCode::FORBIDDEN,
+                "out-of-scope bot must get 403 on {method} {uri}"
+            );
+        }
+
+        // 3. Mono PAT (Authorization: Bearer) on /detail and /commits rejected with 401 by ClReadActor
+        //    (tested directly on router with Anonymous session store so fixed cookie fixture doesn't mask it).
+        let (raw_router, _) = routers().split_for_parts();
+        let mut anon_state = state;
+        anon_state.session_store = BrowserSessionStore::Anonymous;
+        let raw_app = raw_router.with_state(anon_state);
+        for uri in [
+            format!("/cl/{}/detail", cl_a.link),
+            format!("/cl/{}/commits", cl_a.link),
+        ] {
+            let resp = raw_app
+                .clone()
+                .oneshot(
+                    Request::get(&uri)
+                        .header(AUTHORIZATION, "Bearer mono_pat_rejected_here")
+                        .body(Body::empty())
+                        .expect("req"),
+                )
+                .await
+                .expect("resp");
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "Mono PAT must be rejected 401 on {uri}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn spb12_cl_list_cross_page_pre_pagination_filter_and_4096_overflow_400() {
+        use sea_orm::{ConnectionTrait, DbBackend, Statement};
+
+        let temp = TempDir::new().expect("tempdir");
+        let state = spb12_enforced_state(temp.path()).await;
+
+        // Seed 3 authorized /project/a CLs first (lower IDs), then 3 unauthorized /project/b CLs
+        // (higher IDs, so naive post-pagination page 1 would be empty!).
+        for i in 1..=3u64 {
+            state
+                .cl_stg()
+                .new_cl_model(
+                    "/project/a",
+                    &format!("SPB12LA{i}"),
+                    &format!("allowed {i}"),
+                    "main",
+                    &format!("{i:040x}"),
+                    &format!("{:040x}", i + 10),
+                    "proj-a-maint",
+                )
+                .await
+                .expect("seed /project/a CL");
+        }
+        for i in 1..=3u64 {
+            state
+                .cl_stg()
+                .new_cl_model(
+                    "/project/b",
+                    &format!("SPB12LB{i}"),
+                    &format!("hidden {i}"),
+                    "main",
+                    &format!("{:040x}", i + 20),
+                    &format!("{:040x}", i + 30),
+                    "root-admin",
+                )
+                .await
+                .expect("seed /project/b CL");
+        }
+
+        // Bot with grant ["/"] but delegator proj-a-maint (who only has viewRepo on /project/a):
+        // SQL finds both /project/a and /project/b, API layer filters via Cedar down to [/project/a],
+        // and pre-pagination SQL returns page 1 with 2 items and exact total = 3!
+        let bot_ctx = spb12_bot_ctx("proj-a-maint", &[BotScope::ClRead], &["/"]);
+        let make_payload = |page: u64, per_page: u64| PageParams {
+            pagination: crate::contract::api::common::Pagination { page, per_page },
+            additional: ListPayload {
+                status: "open".to_string(),
+                author: None,
+                sort_by: None,
+                asc: false,
+            },
+        };
+
+        let Json(p1) = fetch_cl_list(
+            State(state.clone()),
+            Some(Extension(bot_ctx.clone())),
+            Json(make_payload(1, 2)),
+        )
+        .await
+        .expect("bot page 1");
+        let p1_data = p1.data.expect("page 1 data");
+        assert_eq!(p1_data.total, 3, "total must reflect only authorized CLs");
+        assert_eq!(
+            p1_data.items.len(),
+            2,
+            "page 1 must be full (zero empty page despite newer unauthorized CLs)"
+        );
+
+        let Json(p2) = fetch_cl_list(
+            State(state.clone()),
+            Some(Extension(bot_ctx.clone())),
+            Json(make_payload(2, 2)),
+        )
+        .await
+        .expect("bot page 2");
+        let p2_data = p2.data.expect("page 2 data");
+        assert_eq!(p2_data.total, 3);
+        assert_eq!(p2_data.items.len(), 1);
+
+        let visible_links: std::collections::HashSet<String> = p1_data
+            .items
+            .into_iter()
+            .chain(p2_data.items)
+            .map(|it| it.link)
+            .collect();
+        assert_eq!(
+            visible_links,
+            std::collections::HashSet::from([
+                "SPB12LA1".to_string(),
+                "SPB12LA2".to_string(),
+                "SPB12LA3".to_string(),
+            ])
+        );
+
+        // Human POST /cl/list (bot_ctx = None) keeps all 6 CLs untouched.
+        let Json(human) = fetch_cl_list(State(state.clone()), None, Json(make_payload(1, 10)))
+            .await
+            .expect("human page 1");
+        let human_data = human.data.expect("human data");
+        assert_eq!(human_data.total, 6);
+        assert_eq!(human_data.items.len(), 6);
+
+        // Exceeding BOT_CL_LIST_MAX_DISTINCT_PATHS (4096): bulk insert 4097 distinct paths
+        // and verify explicit 400 Bad Request.
+        let cl_stg = state.cl_stg();
+        let conn = cl_stg.get_connection();
+        conn.execute_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "INSERT INTO mega_cl (id, link, title, status, path, from_hash, to_hash, created_at, updated_at, username, base_branch, revision, head_revision) \
+             SELECT 700000 + g, 'OVR' || g::text, 'overflow ' || g::text, 'open', '/project/a/p' || g::text, \
+                    repeat('a', 40), repeat('b', 40), NOW(), NOW(), 'proj-a-maint', 'main', 0, 1 \
+             FROM generate_series(1, 4097) AS g"
+                .to_string(),
+        ))
+        .await
+        .expect("bulk insert 4097 distinct CL paths");
+
+        let err = match fetch_cl_list(
+            State(state),
+            Some(Extension(bot_ctx)),
+            Json(make_payload(1, 10)),
+        )
+        .await
+        {
+            Ok(_) => panic!(">4096 distinct paths must return explicit 400 Bad Request"),
+            Err(err) => err,
+        };
+        assert_eq!(err.status(), StatusCode::BAD_REQUEST);
     }
 }
