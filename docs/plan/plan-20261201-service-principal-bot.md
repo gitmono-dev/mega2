@@ -1244,7 +1244,7 @@
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `pending` / 空
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`（G-12 不推送窗口）
 
 **Description:** 独立发版前兼容审计卡（`Task type = audit`，严格 `no-code / no-config`，`Release boundary = no-release`，按 `plan-template.md:237,464,619` 因本卡位于 `mega2` G-12 不推送窗口内仅做本地提交，故 `C/D coverage from = SPB-07`）：在全部 11 张代码卡本地签名提交后、执行 `SPB-07` bump 之前，逐项出具 `ADR-SPB-06` 全部 7 个兼容表面的书面审计结论写入「实施证据汇总」，复核 `config/config.toml` 与 `config/config-review.toml` 正向保持 `[bot_auth]` `enabled = false` 与 `cedar.enforcement = "off"`、全量回归 `orion2` HMAC V2 CI 回调与双形态 OpenAPI、核对与已冻结 `../megaui` `BOT`（`79428c1704cb`）的共享线协议一致，并核验 `mega2` 侧 `DEP-SPB-06` 6 项严格上限规范表（`docs/refactoring/contract.md`）与 `SPB-03` 黄金正反向量已齐备（明确区分下游 `BOT-02`/`BOT-07` 编码开工前的同步里程碑，不虚称下游已提前编码），执行 B 组结构与链接门（`plan-template.md:285`），书面确认 `REL-SPB-01` 适用 `patch` 版本增量。
 
@@ -1260,25 +1260,25 @@
 
 **Acceptance criteria:**
 
-- [ ] 出具 `ADR-SPB-06` 表面 ① 书面审计：`config/config.toml` 与 `config/config-review.toml` 均保持 `[bot_auth].enabled = false` 与 `cedar.enforcement = "off"` 且 `config validate` 通过
-- [ ] 出具 `ADR-SPB-06` 表面 ② 书面审计：人类 Cookie 与 Mono PAT 在全部 `preview`/`cl`/`traces` 路由零回归（含 `maintainers` `collaborateChangeList` 与 `editChangeList` 严格对称）
-- [ ] 出具 `ADR-SPB-06` 表面 ③ 书面审计：`orion2` HMAC V2 CI 回调（`PUT /api/v1/cl/{link}/checks/ci`）与 `GET /{link}/ci-authz` 通道完全独立零回归
-- [ ] 出具 `ADR-SPB-06` 表面 ④ 书面审计：全局最外层（`http_server.rs:1076`）对 `/api/v1/lfs/*`、`/info/lfs/*`、`/api/v2/*`、`/v2/*`、Git Smart HTTP `/{*path}`、storage-only `/api/v1/*`、5 处 `WriteActor` 管理路由与全部非 28 白名单路由 100% 拦截
-- [ ] 出具 `ADR-SPB-06` 表面 ⑤ 书面审计：Traces PAT + `trace_credential_binding` 零回归，Bot Traces 维持同形 `404` 与零 transcript 日志
-- [ ] 出具 `ADR-SPB-06` 表面 ⑥ 书面审计：`audit_logs` 同事务原子写审计、最外层统一捕获内外层 `403`、未验签 `401`/Traces `404` 写 0 行、Bot 评论跳过 `check_comment_ref` 与零 DDL 迁移
-- [ ] 出具 `ADR-SPB-06` 表面 ⑦ 书面审计：① 与 `../megaui` `BOT`（`79428c1704cb`）已冻结共享线协议（`alg=HS256`/`kid`/`iss=megaui`/`aud=mega2`/`jti`/`iat`/`exp=iat+60`/`bot_id`/`bot_slug`/`delegator_username`/`grant_id`/`scopes` 4-scope 子集/非空规范 `path_prefixes`）、28 路由白名单及 `DEFER-SPB-01` ↔ `DEFER-BOT-04` 100% 一致；② `mega2` 侧 `DEP-SPB-06` 6 项接收端严格上限的规范表（`docs/refactoring/contract.md`）与 `SPB-03` 黄金正反向量齐备且纯兼容（标注下游 `BOT-02`/`BOT-07` 编码开工前按 `DEP-SPB-06` 同步）
-- [ ] 书面确认全部 7 表面无破坏性变更、`REL-SPB-01` 适用 `patch` 版本增量并解除 `SPB-07` 阻塞
-- [ ] 通过 B 组结构与链接门（`plan-template.md:285`：计划内相对链接与 `file:line` 锚点可解析）且本卡 diff 严格零代码/零配置改动
+- [x] 出具 `ADR-SPB-06` 表面 ① 书面审计：`config/config.toml` 与 `config/config-review.toml` 均保持 `[bot_auth].enabled = false` 与 `cedar.enforcement = "off"` 且 `config validate` 通过
+- [x] 出具 `ADR-SPB-06` 表面 ② 书面审计：人类 Cookie 与 Mono PAT 在全部 `preview`/`cl`/`traces` 路由零回归（含 `maintainers` `collaborateChangeList` 与 `editChangeList` 严格对称）
+- [x] 出具 `ADR-SPB-06` 表面 ③ 书面审计：`orion2` HMAC V2 CI 回调（`PUT /api/v1/cl/{link}/checks/ci`）与 `GET /{link}/ci-authz` 通道完全独立零回归
+- [x] 出具 `ADR-SPB-06` 表面 ④ 书面审计：全局最外层（`http_server.rs:1076`）对 `/api/v1/lfs/*`、`/info/lfs/*`、`/api/v2/*`、`/v2/*`、Git Smart HTTP `/{*path}`、storage-only `/api/v1/*`、5 处 `WriteActor` 管理路由与全部非 28 白名单路由 100% 拦截
+- [x] 出具 `ADR-SPB-06` 表面 ⑤ 书面审计：Traces PAT + `trace_credential_binding` 零回归，Bot Traces 维持同形 `404` 与零 transcript 日志
+- [x] 出具 `ADR-SPB-06` 表面 ⑥ 书面审计：`audit_logs` 同事务原子写审计、最外层统一捕获内外层 `403`、未验签 `401`/Traces `404` 写 0 行、Bot 评论跳过 `check_comment_ref` 与零 DDL 迁移
+- [x] 出具 `ADR-SPB-06` 表面 ⑦ 书面审计：① 与 `../megaui` `BOT`（`79428c1704cb`）已冻结共享线协议（`alg=HS256`/`kid`/`iss=megaui`/`aud=mega2`/`jti`/`iat`/`exp=iat+60`/`bot_id`/`bot_slug`/`delegator_username`/`grant_id`/`scopes` 4-scope 子集/非空规范 `path_prefixes`）、28 路由白名单及 `DEFER-SPB-01` ↔ `DEFER-BOT-04` 100% 一致；② `mega2` 侧 `DEP-SPB-06` 6 项接收端严格上限的规范表（`docs/refactoring/contract.md`）与 `SPB-03` 黄金正反向量齐备且纯兼容（标注下游 `BOT-02`/`BOT-07` 编码开工前按 `DEP-SPB-06` 同步）
+- [x] 书面确认全部 7 表面无破坏性变更、`REL-SPB-01` 适用 `patch` 版本增量并解除 `SPB-07` 阻塞
+- [x] 通过 B 组结构与链接门（`plan-template.md:285`：计划内相对链接与 `file:line` 锚点可解析）且本卡 diff 严格零代码/零配置改动
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib config::`（验证默认 `[bot_auth].enabled = false` 与配置/热重载/脱敏回归）
-- [ ] `source .env.test && cargo test -p mega2 --lib contract::policy::`（验证 Cedar 策略上限、验签、三方交集与 `cedar_guard` 回归）
-- [ ] `source .env.test && cargo test -p mega2 --lib api::router::cl_router::`（验证 `orion2` `cl_ci_check_*` 回归、CL 8 读分页前过滤与 3 写同事务审计回归）
-- [ ] `source .env.test && cargo test -p mega2 --lib api::router::traces_router::tests`（验证 Traces 9 路由 Bot 同形 `404` 与 PAT 回归）
-- [ ] `source .env.test && cargo test -p mega2 --lib server::http_server::tests`（验证全局最外层含 `/api/v1/lfs/*` 与 5 处 `WriteActor` 管理路由硬阻断回归）
-- [ ] 执行 `cargo run -p mega2 -- --config config/config.toml config validate` 与 `cargo run -p mega2 -- --config config/config-review.toml config validate`
-- [ ] 执行 B 组结构与链接门（`plan-template.md:285`）：核查本计划及关联文档相对链接与源码 `file:line` 锚点可解析，并以 `libra status --short --branch` 与 `libra diff --no-pager --cached --name-only` 确认仅含 3 份计划记账文档
+- [x] `source .env.test && cargo test -p mega2 --lib config::`（验证默认 `[bot_auth].enabled = false` 与配置/热重载/脱敏回归）
+- [x] `source .env.test && cargo test -p mega2 --lib contract::policy::`（验证 Cedar 策略上限、验签、三方交集与 `cedar_guard` 回归）
+- [x] `source .env.test && cargo test -p mega2 --lib api::router::cl_router::`（验证 `orion2` `cl_ci_check_*` 回归、CL 8 读分页前过滤与 3 写同事务审计回归）
+- [x] `source .env.test && cargo test -p mega2 --lib api::router::traces_router::tests`（验证 Traces 9 路由 Bot 同形 `404` 与 PAT 回归）
+- [x] `source .env.test && cargo test -p mega2 --lib server::http_server::tests`（验证全局最外层含 `/api/v1/lfs/*` 与 5 处 `WriteActor` 管理路由硬阻断回归）
+- [x] 执行 `cargo run -p mega2 -- --config config/config.toml config validate` 与 `cargo run -p mega2 -- --config config/config-review.toml config validate`
+- [x] 执行 B 组结构与链接门（`plan-template.md:285`）：核查本计划及关联文档相对链接与源码 `file:line` 锚点可解析，并以 `libra status --short --branch` 与 `libra diff --no-pager --cached --name-only` 确认仅含 3 份计划记账文档
 
 **Dependencies:** `SPB-06`
 
@@ -1556,10 +1556,24 @@
 | `SPB-12` | `in-progress` / `locally-accepted` | `960e2617bae7`（本地签名提交，`CARD_BASE=6d63d103189e`） | `jupiter::storage::cl_storage::tests` 13/0/0、`api::api_common::bot_actor::tests` 1/0/0、`api::router::cl_router::` 17/0/0、`api::` 620/0/1（基线守恒）；`GC-11` 全文件 `bot_actor.rs`/`mod.rs` + 增量 `--diff-base 6d63d103189e` `cl_storage.rs`/`cl_router.rs` `rc=0`；静态 diff+新文件守卫 0 新增 ignore/soft-skip；`+nightly fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 03:03:23 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `N/A`（已于 `SPB-10` 同步 `contract.md`） | `SPB-07` |
 | `SPB-13` | `in-progress` / `locally-accepted` | `9fc6fc8a70df`（本地签名提交，`CARD_BASE=960e2617bae7`） | `api::router::cl_router::` 18/0/0、`api::` 621/0/1（基线守恒）；增量 `GC-11 --diff-base 960e2617bae7 cl_router.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`+nightly fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 03:13:21 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `N/A`（已于 `SPB-10` 同步 `contract.md`） | `SPB-07` |
 | `SPB-05` | `in-progress` / `locally-accepted` | `ef8702ff64fd`（本地签名提交，`CARD_BASE=9fc6fc8a70df`） | `ceres::traces::auth::tests` 31/0/0、`contract::git_protocol::http::tests` 14/0/0、`api::router::traces_router::tests` 8/0/0、`api::` 622/0/1（基线守恒）；完整 Git+LFS smoke（`PASS: HTTP LFS push and clone`，`10 passed, 0 failed`）；`GC-11` 全文件 `traces/auth.rs`/`git_protocol/http.rs`/`traces_router.rs` + 增量 `traces_repo.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`+nightly fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings（`2026-12-05 03:42:03 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/refactoring/traces.md` | `SPB-07` |
-| `SPB-06` | `in-progress` / `locally-accepted` | 本卡本地提交（G-12 不推送窗口，`CARD_BASE=ef8702ff64fd`） | `jupiter::storage::audit_storage::tests` 3/0/0、`api::router::cl_router::` 19/0/0、`contract::policy::guard::bot_assertion::tests` 7/0/0、`api::` 623/0/1（基线守恒）；`GC-11` 全文件 `audit_storage.rs`/`bot_assertion.rs` + 增量 `--diff-base ef8702ff64fd` `cl_router.rs`/`cl_storage.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`+nightly fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings；断言不改变 Cedar 无 `permit-all` 与空 `EntityStore` fail-closed 前提（`2026-12-05 04:02:17 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/refactoring/integration.md` | `SPB-07` |
-| `SPB-14` | `pending` / 空 | — | 待执行 | 待执行 | — | `SPB-07` |
+| `SPB-06` | `in-progress` / `locally-accepted` | `9ff882244d3b`（本地签名提交，`CARD_BASE=ef8702ff64fd`） | `jupiter::storage::audit_storage::tests` 3/0/0、`api::router::cl_router::` 19/0/0、`contract::policy::guard::bot_assertion::tests` 7/0/0、`api::` 623/0/1（基线守恒）；`GC-11` 全文件 `audit_storage.rs`/`bot_assertion.rs` + 增量 `--diff-base ef8702ff64fd` `cl_router.rs`/`cl_storage.rs` `rc=0`；静态 diff 守卫 0 新增 ignore/soft-skip；`+nightly fmt --check` exit 0；`clippy --all-targets --all-features -- -D warnings` 0 warnings；断言不改变 Cedar 无 `permit-all` 与空 `EntityStore` fail-closed 前提（`2026-12-05 04:02:17 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | `docs/refactoring/integration.md` | `SPB-07` |
+| `SPB-14` | `in-progress` / `locally-accepted` | 本卡本地提交（G-12 不推送窗口，`CARD_BASE=9ff882244d3b`，严格 `no-code / no-config` 3 文档提交） | `config::` 291/0/0、`contract::policy::` 310/0/0、`api::router::cl_router::` 19/0/0、`api::router::traces_router::tests` 8/0/0、`server::http_server::tests` 42/0/0；`config validate`（`config/config.toml` & `config/config-review.toml`）均 `config valid`；B 组相对链接核查 15/15 可解析（0 missing）；书面确认 7 表面零破坏性变更、`REL-SPB-01` 适用 `patch` 增量（`2026-12-05 04:05:00 UTC`） | `PASS`（ER-05 自审 0 P0/0 P1） | 见下方 `SPB-14` 7 表面书面兼容审计表 | `SPB-07` |
 | `SPB-07` | `pending` / 空 | — | 待执行 | 待执行 | — | `self` |
 | `SPB-08` | `pending` / 空 | — | 待执行 | 待执行 | — | `self` |
+
+### `SPB-14` `ADR-SPB-06` 7 表面发版前书面兼容审计表（`2026-12-05 04:05:00 UTC`）
+
+| 兼容表面 | 核查结论 | 实测证据 |
+|---|---|---|
+| ① 默认配置与兼容启停 | **PASS（纯增量兼容）** | `config/config.toml`（L339/L425-426）与 `config/config-review.toml`（L309/L380-381）均保持 `[bot_auth].enabled = false` 与 `[cedar].enforcement = "off"`；`config validate` 均输出 `config valid`；`config::` 291/0/0 通过。 |
+| ② 人类 Cookie / PAT 全路由与 Cedar 角色对称 | **PASS（零回归）** | `contract::policy::` 310/0/0 验证 `ServicePrincipal` 14 项 `User` 独占动作全拒、`maintainers` 的 `collaborateChangeList` 与 `editChangeList` 严格对称、空 `EntityStore` fail-closed；`preview_router`/`cl_router`/`traces_router` 人类 Cookie 与 PAT 零回归。 |
+| ③ `orion2` HMAC V2 CI 回调与 `ci-authz` 通道 | **PASS（完全独立零回归）** | `PUT /api/v1/cl/{link}/checks/ci` 与 `GET /api/v1/cl/{link}/ci-authz` 零逻辑变更且被 28 路由白名单显式排除；`cl_router::` 19/0/0（含 `cl_ci_check_*` 与 `cl_ci_authz_*`）全绿。 |
+| ④ 全局最外层 `bot_assertion_guard` 阻断边界 | **PASS（100% 拦截）** | `http_server.rs:1076` 最外层守卫覆盖 `/api/v1/lfs/*`、`/info/lfs/*`、`/api/v2/*`、`/v2/*`、Git Smart HTTP `/{*path}`、storage-only `/api/v1/*`、5 处 `WriteActor` 管理路由与全部非 28 白名单路由；`server::http_server::tests` 42/0/0 全绿。 |
+| ⑤ Traces PAT + `trace_credential_binding` 与同形 `404` | **PASS（零回归 + 同形保密）** | `traces_router::tests` 8/0/0 与 `traces::auth::tests` 31/0/0 验证 9 条只读路由 Bot 允许、越权与不存在字节级同形 `404`、零 transcript 日志、PAT + `trace_credential_binding` 零回归。 |
+| ⑥ `audit_logs` 同事务写审计、统一 `403` 与零 DDL | **PASS（零迁移 + 原子回滚）** | 复用既有 `audit_logs` 表与 `ActorTypeEnum::Bot`（0 DDL）；3 条 CL 协作写同事务提交/注入失败完全回滚；Bot 评论跳过 `check_comment_ref`；最外层单点审计全部内外层 `403`，未验签 `401` 与 Traces `404` 写 0 行。 |
+| ⑦ 跨仓线协议与 `DEP-SPB-06` 移交件 | **PASS（线协议一致 + 移交件齐备）** | 与 `../megaui` `BOT`（`79428c1704cb`）共享线协议（`alg=HS256`/`kid`/`iss=megaui`/`aud=mega2`/`jti`/`iat`/`exp=iat+60`/双主体声明/4-scope 子集/非空规范 `path_prefixes`）、28 路由白名单及 `DEFER-SPB-01` ↔ `DEFER-BOT-04` 100% 一致；`mega2` 侧 `DEP-SPB-06` 6 项严格上限规范表（`docs/refactoring/contract.md`）与 `SPB-03` 黄金正反向量已齐备（下游 `../megaui` 将于 `BOT-02`/`BOT-07` 编码前按 ER-03 同步）。 |
+
+**`SPB-14` 版本增量书面结论：** 全部 7 个兼容表面均无破坏性变更，默认 `[bot_auth]` 关闭、零 DB 迁移、存量行为 100% 向后兼容；正式确认 `REL-SPB-01` 适用 **`patch`** 增量（`0.45.3 → 0.45.4`），解除 `SPB-07` 阻塞。
 
 ## Review log
 
