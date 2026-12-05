@@ -65,27 +65,27 @@ The evaluation stack pulls the official release image from Docker Hub (`genedna/
 
 ```bash
 # macOS with OrbStack
-curl -fsSLO https://gitmega.ai/macos-orbstack-mega2-compose.yml
-docker compose -f macos-orbstack-mega2-compose.yml up -d --wait
+curl -fsSLO https://gitmega.ai/macos-orbstack-storage-only-compose.yml
+docker compose -f macos-orbstack-storage-only-compose.yml up -d --wait
 # Linux Docker
-curl -fsSLO https://gitmega.ai/linux-mega2-compose.yml
-docker compose -f linux-mega2-compose.yml up -d --wait
+curl -fsSLO https://gitmega.ai/linux-storage-only-compose.yml
+docker compose -f linux-storage-only-compose.yml up -d --wait
 ```
 
-gitmega.ai serves this repository's root [`macos-orbstack-mega2-compose.yml`](macos-orbstack-mega2-compose.yml) and [`linux-mega2-compose.yml`](linux-mega2-compose.yml); in a checkout of this repository, skip the download and run `docker compose` directly.
+gitmega.ai serves this repository's root [`macos-orbstack-storage-only-compose.yml`](macos-orbstack-storage-only-compose.yml) and [`linux-storage-only-compose.yml`](linux-storage-only-compose.yml); in a checkout of this repository, skip the download and run `docker compose` directly.
 
 HTTP: `http://127.0.0.1:9000/`. This is a local-only anonymous setup (`push_auth=none`, bound to `127.0.0.1`); for token-based or shared deployments see the [Deployment Guide](docs/deployment.md) and [`docs/deploy-trunk.en.md`](docs/deploy-trunk.en.md). Start and push with the [Quick Start](docs/quick-start.md), then see [Usage Recipes](docs/recipes.md) for repository migration, LFS, OCI, and build-artifact examples.
 
 For local development and tests, see the [Contributing Guide](docs/contributing.md).
 
-For a full mega2 + MegaUI workspace, keep the sibling `megaui` checkout next to this repository and run `docker compose -f macos-orbstack-megaui-compose.yml up -d --wait` on macOS with OrbStack, or `docker compose -f linux-megaui-compose.yml up -d --wait` on Linux. The original storage-only files remain unchanged.
+For a full mega2 + MegaUI workspace, run `docker compose -f macos-orbstack-megaui-compose.yml up -d --wait` on macOS with OrbStack, or `docker compose -f linux-megaui-compose.yml up -d --wait` on Linux. Both stacks pull their release images from Docker Hub (`genedna/mega2`, `genedna/megaui`, `genedna/megaui-db-init`, `genedna/megaui-collab`), so no sibling `megaui` checkout is needed.
 
 ### Stop
 
 Run this from the directory that holds the compose file. The `-v` flag deletes data stored in the Docker volumes.
 
 ```bash
-docker compose -f macos-orbstack-mega2-compose.yml down -v   # or linux-mega2-compose.yml
+docker compose -f macos-orbstack-storage-only-compose.yml down -v   # or linux-storage-only-compose.yml
 ```
 
 ## Contributing

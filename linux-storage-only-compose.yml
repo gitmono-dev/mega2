@@ -1,7 +1,7 @@
 # mega2 local evaluation stack — Linux Docker variant.
 #
 # Prerequisite: Docker Engine on Linux with the Docker Compose plugin.
-# On macOS with OrbStack use `macos-orbstack-mega2-compose.yml` instead.
+# On macOS with OrbStack use `macos-orbstack-storage-only-compose.yml` instead.
 #
 # Why this differs from the macOS/OrbStack variant: artifact presigned URLs
 # carry the object-storage endpoint host in their SigV4 signature, so one
@@ -20,7 +20,7 @@
 # to the host's /etc/hosts (requires sudo).
 #
 # Quick start:
-#   docker compose -f linux-mega2-compose.yml up -d --wait
+#   docker compose -f linux-storage-only-compose.yml up -d --wait
 #
 # The first start pulls `genedna/mega2:latest`, PostgreSQL, Redis, RustFS,
 # and the RustFS CLI (`rc`). `rustfs-init` then creates the `mega2` bucket
@@ -34,12 +34,12 @@
 #   the host-networked mega2 process alike)
 #
 # Observe or stop the stack:
-#   docker compose -f linux-mega2-compose.yml logs -f mega2
-#   docker compose -f linux-mega2-compose.yml down
+#   docker compose -f linux-storage-only-compose.yml logs -f mega2
+#   docker compose -f linux-storage-only-compose.yml down
 #
 # Named volumes preserve the PostgreSQL, Redis, RustFS, and mega2 data across
 # `down` / future `up` commands. To discard this local evaluation instance:
-#   docker compose -f linux-mega2-compose.yml down -v
+#   docker compose -f linux-storage-only-compose.yml down -v
 #
 # This is deliberately a local-only, anonymous Git HTTP write setup:
 # `push_auth=none` means clone, fetch, and push require no token. mega2 binds
@@ -50,7 +50,7 @@
 # mega2 本机试用环境 — Linux Docker 版本。
 #
 # 前置需求：Linux 上的 Docker Engine 与 Docker Compose plugin。
-# macOS + OrbStack 请改用 `macos-orbstack-mega2-compose.yml`。
+# macOS + OrbStack 请改用 `macos-orbstack-storage-only-compose.yml`。
 #
 # 为什么与 macOS/OrbStack 版本不同：artifact 预签名 URL 的 host 参与 SigV4
 # 签名，同一个地址必须同时对 mega2 容器（SDK + 签名）和宿主机客户端（直连
@@ -61,7 +61,7 @@
 # 直接绑定 127.0.0.1:9000（host networking 下无端口映射）。
 #
 # 快速启动：
-#   docker compose -f linux-mega2-compose.yml up -d --wait
+#   docker compose -f linux-storage-only-compose.yml up -d --wait
 #
 # 访问地址：
 #   Mega2 API / Git Smart HTTP: http://127.0.0.1:9000

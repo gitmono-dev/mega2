@@ -21,8 +21,8 @@ mega2 是面向 Agent 的第二代 Mega 引擎，其 Monorepo 服务是核心能
 
 评估栈按平台提供两个变体；两者都从 **Docker Hub 拉取正式发布镜像** `genedna/mega2:latest`（`pull_policy: always`），不构建源码。组件：mega2 + Postgres + Redis + RustFS + `rustfs-init`（自动建 `mega2` 桶）；mega2 在服务启动时自动初始化空 Monorepo，**不需要** `service init` bootstrap。
 
-- [`macos-orbstack-mega2-compose.yml`](../macos-orbstack-mega2-compose.yml)——macOS + OrbStack。利用 OrbStack 的 `*.orb.local` DNS，让 RustFS endpoint（`http://mega2-rustfs.orb.local:9000`）在宿主机与容器内都能解析。
-- [`linux-mega2-compose.yml`](../linux-mega2-compose.yml)——Linux Docker。把 Postgres/Redis/RustFS 发布到宿主机回环，并让 mega2 以 `network_mode: host` 运行，使 `http://127.0.0.1:29000` 对两侧都可达。
+- [`macos-orbstack-storage-only-compose.yml`](../macos-orbstack-storage-only-compose.yml)——macOS + OrbStack。利用 OrbStack 的 `*.orb.local` DNS，让 RustFS endpoint（`http://mega2-rustfs.orb.local:9000`）在宿主机与容器内都能解析。
+- [`linux-storage-only-compose.yml`](../linux-storage-only-compose.yml)——Linux Docker。把 Postgres/Redis/RustFS 发布到宿主机回环，并让 mega2 以 `network_mode: host` 运行，使 `http://127.0.0.1:29000` 对两侧都可达。
 
 之所以分两个变体，是因为 artifact **预签名 URL** 的 host 参与 SigV4 签名：同一个地址必须同时服务 mega2 进程（SDK + 签名）与宿主机客户端（直连下载 blob），而两个平台提供这一共享名称的机制不同。
 
@@ -30,8 +30,8 @@ mega2 是面向 Agent 的第二代 Mega 引擎，其 Monorepo 服务是核心能
 
 ```bash
 # 按平台下载（无需检出本仓库），之后在同一目录运行 docker compose
-curl -fsSLO https://gitmega.ai/macos-orbstack-mega2-compose.yml   # macOS + OrbStack
-curl -fsSLO https://gitmega.ai/linux-mega2-compose.yml            # Linux Docker
+curl -fsSLO https://gitmega.ai/macos-orbstack-storage-only-compose.yml   # macOS + OrbStack
+curl -fsSLO https://gitmega.ai/linux-storage-only-compose.yml            # Linux Docker
 docker compose -f <文件> up -d --wait
 docker compose -f <文件> logs -f mega2
 docker compose -f <文件> down      # 具名卷保留数据；down -v 清空
@@ -39,9 +39,9 @@ docker compose -f <文件> down      # 具名卷保留数据；down -v 清空
 
 两个栈都是**仅限本机的匿名设置**：`push_auth=none`、匿名读写，HTTP 只绑定 `127.0.0.1:9000`。不要绑定 `0.0.0.0` 或经反向代理暴露；共享 / 公网部署用下面的 token 栈或自建编排。端到端操作演示见 [`quick-start.zh.md`](./quick-start.zh.md)。
 
-完整的 mega2 + MegaUI 工作区改用 [`macos-orbstack-megaui-compose.yml`](../macos-orbstack-megaui-compose.yml) 或 [`linux-megaui-compose.yml`](../linux-megaui-compose.yml)。原 storage-only 文件保持不变；新文件增加 `website-next`、`megaui-collab` 与 `website-db-init`，并在共享 PostgreSQL 实例上分别创建 `mega2` 和 `megaui` 数据库。MegaUI 从相邻的 `../megaui` 检出构建，mega2 默认使用 `genedna/mega2:latest`。在 mega2 仓库根目录运行 `docker compose -f <文件> up -d --wait`。Web 地址为 `http://127.0.0.1:7001/en/signin`，mega2 API 为 `http://127.0.0.1:9000`，协作服务为 `http://127.0.0.1:7002`。
+完整的 mega2 + MegaUI 工作区改用 [`macos-orbstack-megaui-compose.yml`](../macos-orbstack-megaui-compose.yml) 或 [`linux-megaui-compose.yml`](../linux-megaui-compose.yml)。原 storage-only 文件保持不变；新文件增加 `website-next`、`megaui-collab` 与 `website-db-init`，并在共享 PostgreSQL 实例上分别创建 `mega2` 和 `megaui` 数据库。两种栈都以 `pull_policy: always` 从 Docker Hub 拉取发布镜像：mega2 默认使用 `genedna/mega2:latest`，MegaUI 使用 `genedna/megaui:latest`、`genedna/megaui-db-init:latest` 与 `genedna/megaui-collab:latest`。在 mega2 仓库根目录运行 `docker compose -f <文件> up -d --wait`。Web 地址为 `http://127.0.0.1:7001/en/signin`，mega2 API 为 `http://127.0.0.1:9000`，协作服务为 `http://127.0.0.1:7002`。
 
-**双仓协同发布：** mega2 与 MegaUI 必须发布同一稳定版本。两个仓库都要存在同名 tag，且最新 `main` CI 均为 `success`；任一仓库缺少同名 tag、CI 运行中或失败时，`.github/workflows/docker.yml` 会阻止镜像发布。
+**双仓协同发布：** mega2 与 MegaUI 必须发布同一稳定版本。两个仓库都要存在同名 tag，且最新 `main` CI 均为 `success`；任一仓库缺少同名 tag、CI 运行中或失败时，`.github/workflows/docker.yml` 会阻止镜像发布。同一个 tag（含次版本通道与 `latest`）会发布到 `genedna/mega2`、`genedna/megaui`、`genedna/megaui-db-init` 与 `genedna/megaui-collab`。
 
 ### 2.2 源码构建的测试 / 实验栈：`docker/docker-compose-storage-only.yml`
 

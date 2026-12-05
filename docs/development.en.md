@@ -218,7 +218,7 @@ Integration notes:
   then `docker compose -p mega2-it -f docker/docker-compose.test.yml --profile app --profile scorpio logs -f scorpiofs`.
 - The ScorpioFS HTTP API has no authentication and its port binds only to `127.0.0.1`; do not change it to `0.0.0.0`.
 - The Antares CL layer (`/api/v1/cl/{link}/files-list`) is only provided by the review policy; the IT stack `mega2`
-  uses review by default, while the trunk stacks (`macos-orbstack-mega2-compose.yml` / `linux-mega2-compose.yml` / `docker/docker-compose-storage-only.yml`) do not include it.
+  uses review by default, while the trunk stacks (`macos-orbstack-storage-only-compose.yml` / `linux-storage-only-compose.yml` / `docker/docker-compose-storage-only.yml`) do not include it.
 
 ## Focused commands
 

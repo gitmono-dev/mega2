@@ -65,27 +65,27 @@ Traces 是面向 Agent 的会话历史与操作轨迹归档能力。历史会话
 
 ```bash
 # macOS + OrbStack
-curl -fsSLO https://gitmega.ai/macos-orbstack-mega2-compose.yml
-docker compose -f macos-orbstack-mega2-compose.yml up -d --wait
+curl -fsSLO https://gitmega.ai/macos-orbstack-storage-only-compose.yml
+docker compose -f macos-orbstack-storage-only-compose.yml up -d --wait
 # Linux Docker
-curl -fsSLO https://gitmega.ai/linux-mega2-compose.yml
-docker compose -f linux-mega2-compose.yml up -d --wait
+curl -fsSLO https://gitmega.ai/linux-storage-only-compose.yml
+docker compose -f linux-storage-only-compose.yml up -d --wait
 ```
 
-gitmega.ai 提供的就是本仓库根目录的 [`macos-orbstack-mega2-compose.yml`](macos-orbstack-mega2-compose.yml) 与 [`linux-mega2-compose.yml`](linux-mega2-compose.yml)；已有本仓库检出时可以跳过下载，直接运行 `docker compose`。
+gitmega.ai 提供的就是本仓库根目录的 [`macos-orbstack-storage-only-compose.yml`](macos-orbstack-storage-only-compose.yml) 与 [`linux-storage-only-compose.yml`](linux-storage-only-compose.yml)；已有本仓库检出时可以跳过下载，直接运行 `docker compose`。
 
 HTTP：`http://127.0.0.1:9000/`。这是仅限本机的匿名设置（`push_auth=none`，绑定 `127.0.0.1`）；token 鉴权或共享部署见[部署指南](docs/deployment.zh.md)与 [`docs/deploy-trunk.md`](docs/deploy-trunk.md)。先按[快速开始](docs/quick-start.zh.md)启动并推送，再查看[进阶使用场景](docs/recipes.zh.md)中的仓库迁移、LFS、OCI 和构建产物示例。
 
 本地开发与测试见[贡献指南](docs/contributing.zh.md)。
 
-完整的 mega2 + MegaUI 工作区请将 `megaui` 检出放在本仓库同级目录，在 macOS + OrbStack 上运行 `docker compose -f macos-orbstack-megaui-compose.yml up -d --wait`，或在 Linux 上运行 `docker compose -f linux-megaui-compose.yml up -d --wait`。原 storage-only 文件保持不变。
+完整的 mega2 + MegaUI 工作区在 macOS + OrbStack 上运行 `docker compose -f macos-orbstack-megaui-compose.yml up -d --wait`，或在 Linux 上运行 `docker compose -f linux-megaui-compose.yml up -d --wait`。两种栈都从 Docker Hub 拉取发布镜像（`genedna/mega2`、`genedna/megaui`、`genedna/megaui-db-init`、`genedna/megaui-collab`），不再需要同级的 `megaui` 检出。
 
 ### 停止
 
 在 compose 文件所在目录运行。使用 `down -v` 会删除 Docker 数据卷中的数据。
 
 ```bash
-docker compose -f macos-orbstack-mega2-compose.yml down -v   # 或 linux-mega2-compose.yml
+docker compose -f macos-orbstack-storage-only-compose.yml down -v   # 或 linux-storage-only-compose.yml
 ```
 
 ## 贡献

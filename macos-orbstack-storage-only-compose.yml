@@ -1,10 +1,10 @@
 # mega2 local evaluation stack — macOS (OrbStack) variant.
 #
 # Prerequisite: OrbStack (provides `*.orb.local` DNS on the host and inside
-# containers). On Linux Docker use `linux-mega2-compose.yml` instead.
+# containers). On Linux Docker use `linux-storage-only-compose.yml` instead.
 #
 # Quick start:
-#   docker compose -f macos-orbstack-mega2-compose.yml up -d --wait
+#   docker compose -f macos-orbstack-storage-only-compose.yml up -d --wait
 #
 # The first start pulls `genedna/mega2:latest`, PostgreSQL, Redis, RustFS,
 # and the RustFS CLI (`rc`). `rustfs-init` then creates the `mega2` bucket
@@ -18,12 +18,12 @@
 #   host and inside containers, so host clients can download blobs directly)
 #
 # Observe or stop the stack:
-#   docker compose -f macos-orbstack-mega2-compose.yml logs -f mega2
-#   docker compose -f macos-orbstack-mega2-compose.yml down
+#   docker compose -f macos-orbstack-storage-only-compose.yml logs -f mega2
+#   docker compose -f macos-orbstack-storage-only-compose.yml down
 #
 # Named volumes preserve the PostgreSQL, Redis, RustFS, and mega2 data across
 # `down` / future `up` commands. To discard this local evaluation instance:
-#   docker compose -f macos-orbstack-mega2-compose.yml down -v
+#   docker compose -f macos-orbstack-storage-only-compose.yml down -v
 #
 # This is deliberately a local-only, anonymous Git HTTP write setup:
 # `push_auth=none` means clone, fetch, and push require no token. Port 9000 is
@@ -34,10 +34,10 @@
 # mega2 本机试用环境 — macOS（OrbStack）版本。
 #
 # 前置需求：OrbStack（在宿主机与容器内都提供 `*.orb.local` DNS）。
-# Linux Docker 请改用 `linux-mega2-compose.yml`。
+# Linux Docker 请改用 `linux-storage-only-compose.yml`。
 #
 # 快速启动：
-#   docker compose -f macos-orbstack-mega2-compose.yml up -d --wait
+#   docker compose -f macos-orbstack-storage-only-compose.yml up -d --wait
 #
 # 首次启动会拉取 `genedna/mega2:latest`、PostgreSQL、Redis、RustFS 与
 # RustFS CLI（`rc`）。`rustfs-init` 会自动创建 `mega2` bucket，mega2 则会
@@ -51,12 +51,12 @@
 #   该名称，宿主机客户端因此能直连对象存储下载 blob）
 #
 # 查看日志或停止服务：
-#   docker compose -f macos-orbstack-mega2-compose.yml logs -f mega2
-#   docker compose -f macos-orbstack-mega2-compose.yml down
+#   docker compose -f macos-orbstack-storage-only-compose.yml logs -f mega2
+#   docker compose -f macos-orbstack-storage-only-compose.yml down
 #
 # 具名 volumes 会在 `down` 或下次 `up` 后保留 PostgreSQL、Redis、RustFS
 # 与 mega2 的数据。若要删除这个本机试用环境的所有数据：
-#   docker compose -f macos-orbstack-mega2-compose.yml down -v
+#   docker compose -f macos-orbstack-storage-only-compose.yml down -v
 #
 # 这是仅限本机使用的匿名 Git HTTP 写入设置：`push_auth=none` 代表 clone、
 # fetch 与 push 都不需要 token。因此 9000 端口只绑定 127.0.0.1。请勿改成
@@ -157,7 +157,7 @@ services:
       MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY: rustfs_secret
       # OrbStack DNS name: reachable from host clients (presigned URL download)
       # and from this container (SDK + presigning) alike. Linux has no such
-      # DNS — see linux-mega2-compose.yml for the host-networking approach.
+      # DNS — see linux-storage-only-compose.yml for the host-networking approach.
       MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL: http://mega2-rustfs.orb.local:9000
       # OCI Distribution surface (/v2): storage-only morphology + this switch.
       MEGA_OCI__ENABLED: "true"

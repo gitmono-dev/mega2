@@ -1,15 +1,17 @@
 # mega2 + MegaUI local evaluation stack — macOS with OrbStack.
 #
-# This is the full-stack counterpart of macos-orbstack-mega2-compose.yml
+# This is the full-stack counterpart of macos-orbstack-storage-only-compose.yml
 # (storage-only). OrbStack resolves `mega2-rustfs.orb.local` on the host and
 # inside containers, so artifact presigned URLs work in both places.
 #
 # Start with Docker Compose v2:
 #   docker compose -f macos-orbstack-megaui-compose.yml up -d --wait
 #
-# mega2 defaults to the Docker Hub release. MegaUI builds from the sibling
-# ../megaui checkout. To use published MegaUI images instead, set
-# MEGAUI_BUILD=0 and optionally override MEGAUI_IMAGE/MEGAUI_COLLAB_IMAGE.
+# Both mega2 and MegaUI default to the Docker Hub release images. MegaUI uses
+# genedna/megaui, genedna/megaui-db-init and genedna/megaui-collab with
+# pull_policy always. Override MEGAUI_IMAGE / MEGAUI_DB_INIT_IMAGE /
+# MEGAUI_COLLAB_IMAGE to pin another tag, and MEGAUI_PULL_POLICY to change
+# the pull behavior.
 #
 # Access:
 #   mega2 API:       http://127.0.0.1:9000/api/openapi.json
@@ -128,12 +130,8 @@ services:
       start_period: 20s
 
   website-db-init:
-    image: ${MEGAUI_DB_INIT_IMAGE:-megaui-db-init:local}
-    pull_policy: ${MEGAUI_PULL_POLICY:-never}
-    build:
-      context: ../megaui
-      dockerfile: apps/web/Dockerfile
-      target: db-init
+    image: ${MEGAUI_DB_INIT_IMAGE:-genedna/megaui-db-init:latest}
+    pull_policy: ${MEGAUI_PULL_POLICY:-always}
     depends_on:
       postgres:
         condition: service_healthy
@@ -160,11 +158,8 @@ services:
         cd /app/packages/database && pnpm exec drizzle-kit migrate
 
   megaui-collab:
-    image: ${MEGAUI_COLLAB_IMAGE:-megaui-collab:local}
-    pull_policy: ${MEGAUI_PULL_POLICY:-never}
-    build:
-      context: ../megaui
-      dockerfile: apps/collab-server/Dockerfile
+    image: ${MEGAUI_COLLAB_IMAGE:-genedna/megaui-collab:latest}
+    pull_policy: ${MEGAUI_PULL_POLICY:-always}
     depends_on:
       website-db-init:
         condition: service_completed_successfully
@@ -184,14 +179,8 @@ services:
       start_period: 10s
 
   website-next:
-    image: ${MEGAUI_IMAGE:-website-next:local}
-    pull_policy: ${MEGAUI_PULL_POLICY:-never}
-    build:
-      context: ../megaui
-      dockerfile: apps/web/Dockerfile
-      target: runner
-      args:
-        NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL: ws://127.0.0.1:7002
+    image: ${MEGAUI_IMAGE:-genedna/megaui:latest}
+    pull_policy: ${MEGAUI_PULL_POLICY:-always}
     depends_on:
       mega2:
         condition: service_healthy
