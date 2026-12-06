@@ -1,8 +1,8 @@
 use std::ops::Deref;
 
 use sea_orm::{
-    ActiveModelTrait, ColumnTrait, EntityTrait, IntoActiveModel, QueryFilter, QueryOrder,
-    QuerySelect, Set,
+    ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, QueryFilter,
+    QueryOrder, QuerySelect, Set, Statement, Value,
     sea_query::{Expr, OnConflict},
 };
 
@@ -11,6 +11,15 @@ use crate::{
     common::errors::MegaError,
     jupiter::storage::base_storage::{BaseStorage, StorageConnector},
 };
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OciRepositorySummary {
+    pub repo_name: String,
+    pub latest_tag: Option<String>,
+    pub last_pushed_at: chrono::DateTime<chrono::FixedOffset>,
+    pub tag_count: i64,
+    pub repository_size_bytes: i64,
+}
 
 #[derive(Clone)]
 pub struct OciDbStorage {
@@ -49,6 +58,286 @@ impl OciDbStorage {
             .into_tuple::<String>()
             .all(self.get_connection())
             .await?)
+    }
+
+    /// Paginated repository summaries sorted by `last_pushed_at DESC, repo_name ASC`.
+    pub async fn list_repository_summaries(
+        &self,
+        search: Option<&str>,
+        page: u64,
+        per_page: u64,
+    ) -> Result<(Vec<OciRepositorySummary>, u64), MegaError> {
+        let conn = self.get_connection();
+        let backend = conn.get_database_backend();
+        let search_filter = search.map(str::trim).filter(|s| !s.is_empty());
+        let page = page.max(1);
+        let per_page = per_page.clamp(1, 100);
+        let offset = (page - 1).saturating_mul(per_page);
+
+        let (count_sql, count_values): (&str, Vec<Value>) = if let Some(q) = search_filter {
+            (
+                "SELECT COUNT(DISTINCT repo_name)::bigint AS total \
+                 FROM oci_manifest \
+                 WHERE strpos(lower(repo_name), lower($1)) > 0",
+                vec![q.into()],
+            )
+        } else {
+            (
+                "SELECT COUNT(DISTINCT repo_name)::bigint AS total FROM oci_manifest",
+                Vec::new(),
+            )
+        };
+        let total_row = conn
+            .query_one_raw(Statement::from_sql_and_values(
+                backend,
+                count_sql,
+                count_values,
+            ))
+            .await?;
+        let total = total_row
+            .and_then(|row| row.try_get::<i64>("", "total").ok())
+            .unwrap_or(0)
+            .max(0) as u64;
+        if total == 0 || offset >= total {
+            return Ok((Vec::new(), total));
+        }
+
+        let (list_sql, list_values): (&str, Vec<Value>) = if let Some(q) = search_filter {
+            (
+                "WITH repos AS ( \
+                   SELECT repo_name, MAX(created_at) AS last_manifest_at \
+                   FROM oci_manifest \
+                   WHERE strpos(lower(repo_name), lower($1)) > 0 \
+                   GROUP BY repo_name \
+                 ), \
+                 tag_stats AS ( \
+                   SELECT repo_name, COUNT(*)::bigint AS tag_count, MAX(updated_at) AS last_tag_at \
+                   FROM oci_tag \
+                   GROUP BY repo_name \
+                 ), \
+                 latest_tags AS ( \
+                   SELECT DISTINCT ON (repo_name) repo_name, tag AS latest_tag \
+                   FROM oci_tag \
+                   ORDER BY repo_name, updated_at DESC, tag ASC \
+                 ), \
+                 blob_stats AS ( \
+                   SELECT repo_name, COALESCE(SUM(size), 0)::bigint AS repo_size_bytes \
+                   FROM oci_blob_ref \
+                   GROUP BY repo_name \
+                 ) \
+                 SELECT r.repo_name, \
+                        lt.latest_tag, \
+                        GREATEST(r.last_manifest_at, COALESCE(ts.last_tag_at, r.last_manifest_at)) AS last_pushed_at, \
+                        COALESCE(ts.tag_count, 0)::bigint AS tag_count, \
+                        COALESCE(bs.repo_size_bytes, 0)::bigint AS repo_size_bytes \
+                 FROM repos r \
+                 LEFT JOIN tag_stats ts ON ts.repo_name = r.repo_name \
+                 LEFT JOIN latest_tags lt ON lt.repo_name = r.repo_name \
+                 LEFT JOIN blob_stats bs ON bs.repo_name = r.repo_name \
+                 ORDER BY last_pushed_at DESC, r.repo_name ASC \
+                 LIMIT $2 OFFSET $3",
+                vec![q.into(), (per_page as i64).into(), (offset as i64).into()],
+            )
+        } else {
+            (
+                "WITH repos AS ( \
+                   SELECT repo_name, MAX(created_at) AS last_manifest_at \
+                   FROM oci_manifest \
+                   GROUP BY repo_name \
+                 ), \
+                 tag_stats AS ( \
+                   SELECT repo_name, COUNT(*)::bigint AS tag_count, MAX(updated_at) AS last_tag_at \
+                   FROM oci_tag \
+                   GROUP BY repo_name \
+                 ), \
+                 latest_tags AS ( \
+                   SELECT DISTINCT ON (repo_name) repo_name, tag AS latest_tag \
+                   FROM oci_tag \
+                   ORDER BY repo_name, updated_at DESC, tag ASC \
+                 ), \
+                 blob_stats AS ( \
+                   SELECT repo_name, COALESCE(SUM(size), 0)::bigint AS repo_size_bytes \
+                   FROM oci_blob_ref \
+                   GROUP BY repo_name \
+                 ) \
+                 SELECT r.repo_name, \
+                        lt.latest_tag, \
+                        GREATEST(r.last_manifest_at, COALESCE(ts.last_tag_at, r.last_manifest_at)) AS last_pushed_at, \
+                        COALESCE(ts.tag_count, 0)::bigint AS tag_count, \
+                        COALESCE(bs.repo_size_bytes, 0)::bigint AS repo_size_bytes \
+                 FROM repos r \
+                 LEFT JOIN tag_stats ts ON ts.repo_name = r.repo_name \
+                 LEFT JOIN latest_tags lt ON lt.repo_name = r.repo_name \
+                 LEFT JOIN blob_stats bs ON bs.repo_name = r.repo_name \
+                 ORDER BY last_pushed_at DESC, r.repo_name ASC \
+                 LIMIT $1 OFFSET $2",
+                vec![(per_page as i64).into(), (offset as i64).into()],
+            )
+        };
+
+        let rows = conn
+            .query_all_raw(Statement::from_sql_and_values(
+                backend,
+                list_sql,
+                list_values,
+            ))
+            .await?;
+        let mut items = Vec::with_capacity(rows.len());
+        for row in rows {
+            items.push(OciRepositorySummary {
+                repo_name: row.try_get("", "repo_name")?,
+                latest_tag: row.try_get("", "latest_tag")?,
+                last_pushed_at: row.try_get("", "last_pushed_at")?,
+                tag_count: row.try_get::<i64>("", "tag_count")?.max(0),
+                repository_size_bytes: row.try_get::<i64>("", "repo_size_bytes")?.max(0),
+            });
+        }
+        Ok((items, total))
+    }
+
+    /// Summary metadata for a single OCI repository (`None` if no manifest exists).
+    pub async fn get_repository_summary(
+        &self,
+        repo_name: &str,
+    ) -> Result<Option<OciRepositorySummary>, MegaError> {
+        let conn = self.get_connection();
+        let backend = conn.get_database_backend();
+        let sql = "WITH repo AS ( \
+                     SELECT repo_name, MAX(created_at) AS last_manifest_at \
+                     FROM oci_manifest \
+                     WHERE repo_name = $1 \
+                     GROUP BY repo_name \
+                   ), \
+                   tag_stats AS ( \
+                     SELECT COUNT(*)::bigint AS tag_count, MAX(updated_at) AS last_tag_at \
+                     FROM oci_tag \
+                     WHERE repo_name = $1 \
+                   ), \
+                   latest_tag AS ( \
+                     SELECT tag AS latest_tag \
+                     FROM oci_tag \
+                     WHERE repo_name = $1 \
+                     ORDER BY updated_at DESC, tag ASC \
+                     LIMIT 1 \
+                   ), \
+                   blob_stats AS ( \
+                     SELECT COALESCE(SUM(size), 0)::bigint AS repo_size_bytes \
+                     FROM oci_blob_ref \
+                     WHERE repo_name = $1 \
+                   ) \
+                   SELECT r.repo_name, \
+                          (SELECT latest_tag FROM latest_tag) AS latest_tag, \
+                          GREATEST(r.last_manifest_at, COALESCE((SELECT last_tag_at FROM tag_stats), r.last_manifest_at)) AS last_pushed_at, \
+                          COALESCE((SELECT tag_count FROM tag_stats), 0)::bigint AS tag_count, \
+                          COALESCE((SELECT repo_size_bytes FROM blob_stats), 0)::bigint AS repo_size_bytes \
+                   FROM repo r";
+        let Some(row) = conn
+            .query_one_raw(Statement::from_sql_and_values(
+                backend,
+                sql,
+                vec![repo_name.into()],
+            ))
+            .await?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(OciRepositorySummary {
+            repo_name: row.try_get("", "repo_name")?,
+            latest_tag: row.try_get("", "latest_tag")?,
+            last_pushed_at: row.try_get("", "last_pushed_at")?,
+            tag_count: row.try_get::<i64>("", "tag_count")?.max(0),
+            repository_size_bytes: row.try_get::<i64>("", "repo_size_bytes")?.max(0),
+        }))
+    }
+
+    /// Paginated tags for a repository ordered by `updated_at DESC, tag ASC`.
+    pub async fn list_tags_by_pushed(
+        &self,
+        repo_name: &str,
+        search: Option<&str>,
+        page: u64,
+        per_page: u64,
+    ) -> Result<(Vec<oci_tag::Model>, u64), MegaError> {
+        let conn = self.get_connection();
+        let backend = conn.get_database_backend();
+        let search_filter = search.map(str::trim).filter(|s| !s.is_empty());
+        let page = page.max(1);
+        let per_page = per_page.clamp(1, 100);
+        let offset = (page - 1).saturating_mul(per_page);
+
+        let (count_sql, count_values): (&str, Vec<Value>) = if let Some(q) = search_filter {
+            (
+                "SELECT COUNT(*)::bigint AS total \
+                 FROM oci_tag \
+                 WHERE repo_name = $1 AND strpos(lower(tag), lower($2)) > 0",
+                vec![repo_name.into(), q.into()],
+            )
+        } else {
+            (
+                "SELECT COUNT(*)::bigint AS total FROM oci_tag WHERE repo_name = $1",
+                vec![repo_name.into()],
+            )
+        };
+        let total_row = conn
+            .query_one_raw(Statement::from_sql_and_values(
+                backend,
+                count_sql,
+                count_values,
+            ))
+            .await?;
+        let total = total_row
+            .and_then(|row| row.try_get::<i64>("", "total").ok())
+            .unwrap_or(0)
+            .max(0) as u64;
+        if total == 0 || offset >= total {
+            return Ok((Vec::new(), total));
+        }
+
+        let (list_sql, list_values): (&str, Vec<Value>) = if let Some(q) = search_filter {
+            (
+                "SELECT repo_name, tag, digest, updated_at \
+                 FROM oci_tag \
+                 WHERE repo_name = $1 AND strpos(lower(tag), lower($2)) > 0 \
+                 ORDER BY updated_at DESC, tag ASC \
+                 LIMIT $3 OFFSET $4",
+                vec![
+                    repo_name.into(),
+                    q.into(),
+                    (per_page as i64).into(),
+                    (offset as i64).into(),
+                ],
+            )
+        } else {
+            (
+                "SELECT repo_name, tag, digest, updated_at \
+                 FROM oci_tag \
+                 WHERE repo_name = $1 \
+                 ORDER BY updated_at DESC, tag ASC \
+                 LIMIT $2 OFFSET $3",
+                vec![
+                    repo_name.into(),
+                    (per_page as i64).into(),
+                    (offset as i64).into(),
+                ],
+            )
+        };
+        let rows = conn
+            .query_all_raw(Statement::from_sql_and_values(
+                backend,
+                list_sql,
+                list_values,
+            ))
+            .await?;
+        let mut tags = Vec::with_capacity(rows.len());
+        for row in rows {
+            tags.push(oci_tag::Model {
+                repo_name: row.try_get("", "repo_name")?,
+                tag: row.try_get("", "tag")?,
+                digest: row.try_get("", "digest")?,
+                updated_at: row.try_get("", "updated_at")?,
+            });
+        }
+        Ok((tags, total))
     }
 
     pub async fn upsert_tag(
@@ -501,5 +790,130 @@ mod tests {
             .expect("read")
             .expect("exists");
         assert_eq!((upload.offset, upload.chunks), (4, 2));
+    }
+
+    #[tokio::test]
+    async fn repository_summaries_order_search_and_paginate() {
+        let (_temp_dir, storage) = storage().await;
+
+        storage
+            .put_manifest(
+                "local/alpha",
+                "sha256:alpha1",
+                "application/vnd.oci.image.manifest.v1+json",
+                120,
+            )
+            .await
+            .unwrap();
+        storage
+            .put_blob_ref("local/alpha", "sha256:blob_a1", 1_000)
+            .await
+            .unwrap();
+        storage
+            .put_blob_ref("local/alpha", "sha256:blob_a2", 2_500)
+            .await
+            .unwrap();
+        storage
+            .upsert_tag("local/alpha", "v1", "sha256:alpha1")
+            .await
+            .unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        storage
+            .upsert_tag("local/alpha", "latest", "sha256:alpha1")
+            .await
+            .unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        storage
+            .put_manifest(
+                "local/beta",
+                "sha256:beta1",
+                "application/vnd.oci.image.manifest.v1+json",
+                80,
+            )
+            .await
+            .unwrap();
+        storage
+            .put_blob_ref("local/beta", "sha256:blob_b1", 5_000)
+            .await
+            .unwrap();
+        storage
+            .upsert_tag("local/beta", "2.0", "sha256:beta1")
+            .await
+            .unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        storage
+            .put_manifest(
+                "local/untagged",
+                "sha256:untagged1",
+                "application/vnd.oci.image.manifest.v1+json",
+                50,
+            )
+            .await
+            .unwrap();
+
+        let (page1, total) = storage.list_repository_summaries(None, 1, 2).await.unwrap();
+        assert_eq!(total, 3);
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page1[0].repo_name, "local/untagged");
+        assert_eq!(page1[0].latest_tag, None);
+        assert_eq!(page1[0].tag_count, 0);
+        assert_eq!(page1[1].repo_name, "local/beta");
+        assert_eq!(page1[1].latest_tag.as_deref(), Some("2.0"));
+        assert_eq!(page1[1].tag_count, 1);
+        assert_eq!(page1[1].repository_size_bytes, 5_000);
+
+        let (page2, total2) = storage.list_repository_summaries(None, 2, 2).await.unwrap();
+        assert_eq!(total2, 3);
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2[0].repo_name, "local/alpha");
+        assert_eq!(page2[0].latest_tag.as_deref(), Some("latest"));
+        assert_eq!(page2[0].tag_count, 2);
+        assert_eq!(page2[0].repository_size_bytes, 3_500);
+
+        let (filtered, filtered_total) = storage
+            .list_repository_summaries(Some("ALPHA"), 1, 10)
+            .await
+            .unwrap();
+        assert_eq!(filtered_total, 1);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].repo_name, "local/alpha");
+
+        let (out_of_range, total3) = storage.list_repository_summaries(None, 5, 2).await.unwrap();
+        assert_eq!(total3, 3);
+        assert!(out_of_range.is_empty());
+
+        let summary = storage
+            .get_repository_summary("local/alpha")
+            .await
+            .unwrap()
+            .expect("summary exists");
+        assert_eq!(summary.latest_tag.as_deref(), Some("latest"));
+        assert_eq!(summary.tag_count, 2);
+        assert_eq!(summary.repository_size_bytes, 3_500);
+        assert!(
+            storage
+                .get_repository_summary("local/missing")
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let (tags_p1, tags_total) = storage
+            .list_tags_by_pushed("local/alpha", None, 1, 1)
+            .await
+            .unwrap();
+        assert_eq!(tags_total, 2);
+        assert_eq!(tags_p1.len(), 1);
+        assert_eq!(tags_p1[0].tag, "latest");
+
+        let (tags_filtered, tags_filtered_total) = storage
+            .list_tags_by_pushed("local/alpha", Some("V1"), 1, 10)
+            .await
+            .unwrap();
+        assert_eq!(tags_filtered_total, 1);
+        assert_eq!(tags_filtered.len(), 1);
+        assert_eq!(tags_filtered[0].tag, "v1");
     }
 }

@@ -434,6 +434,7 @@ services:
       EMAIL_PROVIDER: test
       EMAIL_DEFAULT_FROM: noreply@mega2-it.test
       MEGA2_PUBLIC_BASE_URL: http://mega2:8000
+      MEGA2_OCI_PUBLIC_URL: http://127.0.0.1:19180
       # MC-07: route Code read paths through the mega2 BFF inside compose.
       MEGA_CODE_DATA_BACKEND: mega2
       # FS-02: uploads via RustFS S3 (stack default bucket name retained).

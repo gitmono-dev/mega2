@@ -439,6 +439,10 @@ def cmd_build_override(config_path, dest):
 
     if mode == "megaui" and "website-next" in services:
         web = bucket("website-next")
+        site_name = spec_value("DL_SITE_NAME").strip()
+        if site_name and site_name != "Mega":
+            web.setenv("MEGA_SITE_NAME", site_name)
+            web.setenv("MEGA_WORKSPACE_NAME", site_name)
         if spec_value("DL_GOOGLE_ID"):
             web.setenv("GOOGLE_CLIENT_ID", spec_value("DL_GOOGLE_ID"))
             web.setenv("GOOGLE_CLIENT_SECRET", spec_value("DL_GOOGLE_SECRET"))
@@ -974,6 +978,24 @@ ask_email() {
   EMAIL_FROM=$PROMPT_REPLY
 }
 
+ask_site_name() {
+  local value
+  while true; do
+    prompt_default "项目名称（显示在 MegaUI 界面与浏览器标题栏）" "Mega"
+    value=$(trim "$PROMPT_REPLY")
+    if [[ -z "$value" ]]; then
+      SITE_NAME="Mega"
+      return
+    fi
+    if [[ ${#value} -gt 80 ]]; then
+      echo "项目名称不能超过 80 个字符。" >/dev/tty
+      continue
+    fi
+    SITE_NAME=$value
+    return
+  done
+}
+
 ask_admin_emails() {
   while true; do
     prompt_line "系统管理员邮箱，逗号分隔（直接回车跳过）"
@@ -1358,6 +1380,7 @@ print_summary() {
     if [[ "$MODE" == storage ]]; then
       echo "  Cedar 写入管理员：${ADMIN_LIST}"
     else
+      echo "  项目名称：${SITE_NAME:-Mega}"
       if [[ -n "$GOOGLE_ID" ]]; then
         echo "  Google：已设置"
       else
@@ -1408,6 +1431,8 @@ docker_compose() {
     -u MEGAUI_DB_INIT_IMAGE \
     -u MEGAUI_COLLAB_IMAGE \
     -u MEGAUI_PULL_POLICY \
+    -u MEGA_SITE_NAME \
+    -u MEGA_WORKSPACE_NAME \
     "${cmd[@]}" "$@"
 }
 
@@ -1437,6 +1462,7 @@ reset_builder_env() {
   DL_IMAGE_DBINIT=${IMAGE_DBINIT:-}
   DL_IMAGE_COLLAB=${IMAGE_COLLAB:-}
   DL_ADMIN=${ADMIN_LIST:-}
+  DL_SITE_NAME=${SITE_NAME:-}
   DL_GOOGLE_ID=${GOOGLE_ID:-}
   DL_GOOGLE_SECRET=${GOOGLE_SECRET:-}
   DL_GITHUB_ID=${GITHUB_ID:-}
@@ -1464,7 +1490,7 @@ run_builder() {
   (
     umask 077
     export DL_PLATFORM DL_MODE DL_IMAGE_MEGA2 DL_IMAGE_WEB DL_IMAGE_DBINIT DL_IMAGE_COLLAB \
-      DL_ADMIN DL_GOOGLE_ID DL_GOOGLE_SECRET DL_GITHUB_ID DL_GITHUB_SECRET \
+      DL_ADMIN DL_SITE_NAME DL_GOOGLE_ID DL_GOOGLE_SECRET DL_GITHUB_ID DL_GITHUB_SECRET \
       DL_EMAIL_PROVIDER DL_EMAIL_FROM DL_SMTP_HOST DL_SMTP_PORT DL_SMTP_USER DL_SMTP_PASS \
       DL_RESEND_KEY DL_ADMIN_EMAILS DL_AI_BASE DL_AI_KEY DL_AI_MODEL \
       DL_PORT_MEGA2 DL_PORT_WEB DL_PORT_COLLAB DL_PORT_POSTGRES DL_PORT_REDIS DL_PORT_RUSTFS
@@ -1875,6 +1901,7 @@ reset_test_builder() {
   DL_IMAGE_DBINIT=""
   DL_IMAGE_COLLAB=""
   DL_ADMIN=mega2
+  DL_SITE_NAME=""
   DL_GOOGLE_ID=""
   DL_GOOGLE_SECRET=""
   DL_GITHUB_ID=""
@@ -2182,10 +2209,13 @@ EOF
   DL_PORT_POSTGRES=""
   DL_PORT_REDIS=""
   DL_PORT_RUSTFS=""
+  DL_SITE_NAME="Acme Mono"
   DL_GOOGLE_ID=gid
   DL_GOOGLE_SECRET='sek"ret'
   result=$(run_builder "$TMP_DIR/macos.json" "$TMP_DIR/macos-override.yml")
   assert_eq "$result" changed "macos override"
+  grep -F -e 'MEGA_SITE_NAME: "Acme Mono"' >/dev/null "$TMP_DIR/macos-override.yml" || fail "macos site name"
+  grep -F -e 'MEGA_WORKSPACE_NAME: "Acme Mono"' >/dev/null "$TMP_DIR/macos-override.yml" || fail "macos workspace name"
   grep -F -e '127.0.0.1:9100:8000' >/dev/null "$TMP_DIR/macos-override.yml" || fail "macos mega2 publish"
   grep -F -e '127.0.0.1:7101:7001' >/dev/null "$TMP_DIR/macos-override.yml" || fail "macos web publish"
   grep -F -e '127.0.0.1:7102:7002' >/dev/null "$TMP_DIR/macos-override.yml" || fail "macos collab publish"
@@ -2598,6 +2628,7 @@ main() {
   AI_KEY=""
   AI_MODEL=""
   ADMIN_LIST=""
+  SITE_NAME=""
   IMAGE_WEB=""
   IMAGE_DBINIT=""
   IMAGE_COLLAB=""
@@ -2605,6 +2636,7 @@ main() {
   echo "mega2 镜像可以直接回车。也可以输入标签、sha256: 摘要，或完整镜像引用。"
   ask_image_into IMAGE_MEGA2 mega2 "mega2 镜像" "genedna/mega2:latest"
   if [[ "$MODE" == megaui ]]; then
+    ask_site_name
     ask_megaui_images
     ask_pair GOOGLE_ID GOOGLE_SECRET "Google"
     ask_pair GITHUB_ID GITHUB_SECRET "GitHub"

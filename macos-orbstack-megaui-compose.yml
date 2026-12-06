@@ -191,6 +191,8 @@ services:
         condition: service_healthy
     environment:
       DATABASE_URL: postgresql://mega2:mega2_local_password@postgres:5432/megaui
+      MEGA_SITE_NAME: ${MEGA_SITE_NAME:-Mega}
+      MEGA_WORKSPACE_NAME: ${MEGA_WORKSPACE_NAME:-${MEGA_SITE_NAME:-Mega}}
       APP_BASE_URL: http://127.0.0.1:7001
       BETTER_AUTH_URL: http://127.0.0.1:7001
       BETTER_AUTH_TRUSTED_ORIGINS: "http://localhost:7001,http://127.0.0.1:7001"

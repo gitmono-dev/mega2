@@ -1,4 +1,4 @@
-use std::sync::LazyLock;
+use std::{collections::HashSet, sync::LazyLock};
 
 use axum::{
     Json, Router,
@@ -15,8 +15,9 @@ use axum::{
     routing::{any, get},
 };
 use bytes::Bytes;
+use futures::StreamExt;
 use regex::Regex;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use url::form_urlencoded;
 use utoipa_axum::{router::OpenApiRouter, routes};
 
@@ -44,9 +45,12 @@ use crate::{
 };
 
 const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
+const MAX_CONFIG_INSPECT_BYTES: usize = 256 * 1024;
 const REGISTRY_API_VERSION: &str = "registry/2.0";
 /// Default / max page size for `GET .../tags/list` (`n` query).
 const DEFAULT_TAGS_PAGE_SIZE: u64 = 100;
+const DEFAULT_METADATA_PAGE_SIZE: u64 = 20;
+const MAX_METADATA_PAGE_SIZE: u64 = 100;
 
 static TAG_NAME: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[\w][\w.-]{0,127}$").expect("tag name regex"));
@@ -144,6 +148,12 @@ async fn dispatch(
     let segments: Vec<&str> = tail.split('/').collect();
     match segments.as_slice() {
         ["_catalog"] if request.method() == Method::GET => catalog(state, request).await,
+        ["_mega", "repositories"] if request.method() == Method::GET => {
+            list_repositories_metadata(state, request).await
+        }
+        ["_mega", "repository"] if request.method() == Method::GET => {
+            get_repository_metadata(state, request).await
+        }
         [name @ .., "manifests", reference]
             if !name.is_empty() && request.method() == Method::PUT =>
         {
@@ -241,6 +251,481 @@ async fn catalog(state: MonoApiServiceState, request: Request) -> Result<Respons
         );
     }
     Ok(response)
+}
+
+#[derive(Serialize)]
+struct RepositorySummaryItem {
+    name: String,
+    latest_tag: Option<String>,
+    last_pushed_at: String,
+    tag_count: u64,
+    repository_size_bytes: u64,
+}
+
+#[derive(Serialize)]
+struct RepositoriesMetadataResponse {
+    items: Vec<RepositorySummaryItem>,
+    total: u64,
+    page: u64,
+    per_page: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+struct TagPlatformMetadata {
+    os: String,
+    architecture: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    variant: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    digest: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    size_bytes: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct TagMetadataItem {
+    tag: String,
+    digest: String,
+    pushed_at: String,
+    media_type: Option<String>,
+    artifact_type: String,
+    size_bytes: u64,
+    platforms: Vec<TagPlatformMetadata>,
+}
+
+#[derive(Serialize)]
+struct RepositoryMetadataResponse {
+    name: String,
+    latest_tag: Option<String>,
+    last_pushed_at: String,
+    repository_size_bytes: u64,
+    tag_count: u64,
+    tags: Vec<TagMetadataItem>,
+    tags_total: u64,
+    page: u64,
+    per_page: u64,
+}
+
+#[derive(Deserialize)]
+struct ImageConfigInspect {
+    os: Option<String>,
+    architecture: Option<String>,
+    variant: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ManifestInspect {
+    #[serde(rename = "mediaType")]
+    media_type: Option<String>,
+    #[serde(rename = "artifactType")]
+    artifact_type: Option<String>,
+    config: Option<crate::ceres::oci::model::Descriptor>,
+    #[serde(default)]
+    layers: Vec<crate::ceres::oci::model::Descriptor>,
+}
+
+async fn list_repositories_metadata(
+    state: MonoApiServiceState,
+    request: Request,
+) -> Result<Response, OciError> {
+    let user_storage = state.storage.user_storage();
+    registry_ping_allowed(
+        &state.storage.config().git,
+        &user_storage,
+        request.headers(),
+    )
+    .await?;
+
+    let query = request.uri().query();
+    let search = query_param(query, "q");
+    let page = parse_positive_u64_param(query, "page", 1)?;
+    let per_page = parse_positive_u64_param(query, "per_page", DEFAULT_METADATA_PAGE_SIZE)?
+        .min(MAX_METADATA_PAGE_SIZE);
+
+    let (rows, total) = state
+        .storage
+        .oci_service
+        .oci_storage
+        .list_repository_summaries(search.as_deref(), page, per_page)
+        .await
+        .map_err(|_| OciError::Internal)?;
+
+    let items = rows
+        .into_iter()
+        .map(|row| RepositorySummaryItem {
+            name: row.repo_name,
+            latest_tag: row.latest_tag,
+            last_pushed_at: format_rfc3339_utc(row.last_pushed_at),
+            tag_count: row.tag_count.max(0) as u64,
+            repository_size_bytes: row.repository_size_bytes.max(0) as u64,
+        })
+        .collect();
+
+    Ok(Json(RepositoriesMetadataResponse {
+        items,
+        total,
+        page,
+        per_page,
+    })
+    .into_response())
+}
+
+async fn get_repository_metadata(
+    state: MonoApiServiceState,
+    request: Request,
+) -> Result<Response, OciError> {
+    let query = request.uri().query();
+    let repo = query_param(query, "name").ok_or(OciError::NameInvalid)?;
+    if !valid_repository_name(&repo) {
+        return Err(OciError::NameInvalid);
+    }
+
+    let user_storage = state.storage.user_storage();
+    authorize_repo_read(
+        &state.storage.config().git,
+        &user_storage,
+        request.headers(),
+        &repo,
+    )
+    .await?;
+
+    let search = query_param(query, "q");
+    let page = parse_positive_u64_param(query, "page", 1)?;
+    let per_page = parse_positive_u64_param(query, "per_page", DEFAULT_METADATA_PAGE_SIZE)?
+        .min(MAX_METADATA_PAGE_SIZE);
+
+    let oci_storage = &state.storage.oci_service.oci_storage;
+    let Some(summary) = oci_storage
+        .get_repository_summary(&repo)
+        .await
+        .map_err(|_| OciError::Internal)?
+    else {
+        return Err(OciError::NameUnknown);
+    };
+
+    let (tag_rows, tags_total) = oci_storage
+        .list_tags_by_pushed(&repo, search.as_deref(), page, per_page)
+        .await
+        .map_err(|_| OciError::Internal)?;
+
+    let mut tags = Vec::with_capacity(tag_rows.len());
+    for row in tag_rows {
+        tags.push(inspect_tag_metadata(&state, &repo, row).await);
+    }
+
+    Ok(Json(RepositoryMetadataResponse {
+        name: summary.repo_name,
+        latest_tag: summary.latest_tag,
+        last_pushed_at: format_rfc3339_utc(summary.last_pushed_at),
+        repository_size_bytes: summary.repository_size_bytes.max(0) as u64,
+        tag_count: summary.tag_count.max(0) as u64,
+        tags,
+        tags_total,
+        page,
+        per_page,
+    })
+    .into_response())
+}
+
+fn format_rfc3339_utc(ts: chrono::DateTime<chrono::FixedOffset>) -> String {
+    ts.to_utc()
+        .to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+}
+
+fn parse_positive_u64_param(
+    query: Option<&str>,
+    name: &str,
+    default: u64,
+) -> Result<u64, OciError> {
+    let Some(raw) = query_param(query, name) else {
+        return Ok(default);
+    };
+    let parsed = raw
+        .parse::<i64>()
+        .map_err(|_| OciError::PaginationNumberInvalid)?;
+    if parsed < 1 {
+        return Err(OciError::PaginationNumberInvalid);
+    }
+    Ok(parsed as u64)
+}
+
+async fn read_bounded_stream(
+    mut stream: crate::orbit_api::object_storage::ObjectByteStream,
+    max_bytes: usize,
+) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let bytes = chunk.ok()?;
+        if out.len().saturating_add(bytes.len()) > max_bytes {
+            return None;
+        }
+        out.extend_from_slice(&bytes);
+    }
+    Some(out)
+}
+
+async fn read_manifest_bytes(state: &MonoApiServiceState, digest: &str) -> Option<Vec<u8>> {
+    let parsed = parse_digest(digest).ok()?;
+    let (stream, _meta) = state
+        .storage
+        .oci_service
+        .get_manifest(parsed.hex())
+        .await
+        .ok()?;
+    read_bounded_stream(stream, MAX_MANIFEST_BYTES).await
+}
+
+async fn read_config_platform(
+    state: &MonoApiServiceState,
+    config_digest: &str,
+) -> Option<(String, String, Option<String>)> {
+    let parsed = parse_digest(config_digest).ok()?;
+    let (stream, _meta) = state
+        .storage
+        .oci_service
+        .get_blob(parsed.hex())
+        .await
+        .ok()?;
+    let bytes = read_bounded_stream(stream, MAX_CONFIG_INSPECT_BYTES).await?;
+    let config: ImageConfigInspect = serde_json::from_slice(&bytes).ok()?;
+    let os = config.os?.trim().to_owned();
+    let arch = config.architecture?.trim().to_owned();
+    if !is_real_platform_token(&os) || !is_real_platform_token(&arch) {
+        return None;
+    }
+    let variant = config
+        .variant
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    Some((os, arch, variant))
+}
+
+fn is_real_platform_token(value: &str) -> bool {
+    !value.is_empty() && !value.eq_ignore_ascii_case("unknown")
+}
+
+fn is_attestation_descriptor(descriptor: &crate::ceres::oci::model::Descriptor) -> bool {
+    if descriptor
+        .annotations
+        .get("vnd.docker.reference.type")
+        .is_some_and(|value| value == "attestation-manifest")
+    {
+        return true;
+    }
+    if let Some(platform) = &descriptor.platform
+        && (!is_real_platform_token(&platform.os)
+            || !is_real_platform_token(&platform.architecture))
+    {
+        return true;
+    }
+    false
+}
+
+fn classify_artifact_type(manifest: &ManifestInspect) -> String {
+    if let Some(artifact_type) = manifest.artifact_type.as_deref()
+        && !artifact_type.is_empty()
+        && !artifact_type.contains("image")
+    {
+        return "Artifact".to_owned();
+    }
+    if let Some(config) = &manifest.config {
+        let mt = config.media_type.as_str();
+        if !mt.is_empty()
+            && mt != "application/vnd.oci.image.config.v1+json"
+            && mt != "application/vnd.docker.container.image.v1+json"
+        {
+            return "Artifact".to_owned();
+        }
+    }
+    "Image".to_owned()
+}
+
+fn accumulate_manifest_blob_sizes(
+    manifest: &ManifestInspect,
+    seen_blobs: &mut HashSet<String>,
+) -> u64 {
+    let mut sum = 0u64;
+    if let Some(config) = &manifest.config
+        && seen_blobs.insert(config.digest.clone())
+    {
+        sum = sum.saturating_add(config.size.max(0) as u64);
+    }
+    for layer in &manifest.layers {
+        if seen_blobs.insert(layer.digest.clone()) {
+            sum = sum.saturating_add(layer.size.max(0) as u64);
+        }
+    }
+    sum
+}
+
+async fn inspect_tag_metadata(
+    state: &MonoApiServiceState,
+    repo: &str,
+    row: crate::callisto::oci_tag::Model,
+) -> TagMetadataItem {
+    let pushed_at = format_rfc3339_utc(row.updated_at);
+    let manifest_row = state
+        .storage
+        .oci_service
+        .oci_storage
+        .get_manifest(repo, &row.digest)
+        .await
+        .ok()
+        .flatten();
+
+    let mut media_type = manifest_row.as_ref().map(|m| m.media_type.clone());
+    let fallback_size = manifest_row
+        .as_ref()
+        .map(|m| m.size.max(0) as u64)
+        .unwrap_or(0);
+
+    let Some(bytes) = read_manifest_bytes(state, &row.digest).await else {
+        return TagMetadataItem {
+            tag: row.tag,
+            digest: row.digest,
+            pushed_at,
+            media_type,
+            artifact_type: "Image".to_owned(),
+            size_bytes: fallback_size,
+            platforms: Vec::new(),
+        };
+    };
+
+    let detected_mt = media_type.clone().or_else(|| {
+        serde_json::from_slice::<serde_json::Value>(&bytes)
+            .ok()
+            .and_then(|value| value.get("mediaType")?.as_str().map(str::to_owned))
+    });
+    if media_type.is_none() {
+        media_type = detected_mt.clone();
+    }
+
+    if matches!(
+        detected_mt.as_deref(),
+        Some(OCI_INDEX_MEDIA_TYPE | DOCKER_MANIFEST_LIST_MEDIA_TYPE)
+    ) && let Ok(index) = serde_json::from_slice::<ManifestIndex>(&bytes)
+    {
+        let mut seen_blobs = HashSet::new();
+        let mut seen_platforms = HashSet::new();
+        let mut platforms = Vec::new();
+        let mut total_size = 0u64;
+        let mut artifact_type = "Image".to_owned();
+
+        for descriptor in &index.manifests {
+            if is_attestation_descriptor(descriptor) {
+                continue;
+            }
+            let child_bytes = read_manifest_bytes(state, &descriptor.digest).await;
+            let child_manifest = child_bytes
+                .as_deref()
+                .and_then(|raw| serde_json::from_slice::<ManifestInspect>(raw).ok());
+
+            let child_size = if let Some(child) = &child_manifest {
+                if classify_artifact_type(child) == "Artifact" {
+                    artifact_type = "Artifact".to_owned();
+                }
+                let mut child_seen = HashSet::new();
+                let own_size = accumulate_manifest_blob_sizes(child, &mut child_seen);
+                total_size = total_size
+                    .saturating_add(accumulate_manifest_blob_sizes(child, &mut seen_blobs));
+                Some(own_size)
+            } else {
+                let sz = descriptor.size.max(0) as u64;
+                total_size = total_size.saturating_add(sz);
+                Some(sz)
+            };
+
+            let resolved_platform = if let Some(platform) = &descriptor.platform
+                && is_real_platform_token(&platform.os)
+                && is_real_platform_token(&platform.architecture)
+            {
+                Some((
+                    platform.os.clone(),
+                    platform.architecture.clone(),
+                    platform.variant.clone(),
+                ))
+            } else if let Some(config_digest) = child_manifest
+                .as_ref()
+                .and_then(|child| child.config.as_ref())
+                .map(|cfg| cfg.digest.as_str())
+            {
+                read_config_platform(state, config_digest).await
+            } else {
+                None
+            };
+
+            if let Some((os, architecture, variant)) = resolved_platform
+                && seen_platforms.insert((os.clone(), architecture.clone(), variant.clone()))
+            {
+                platforms.push(TagPlatformMetadata {
+                    os,
+                    architecture,
+                    variant,
+                    digest: Some(descriptor.digest.clone()),
+                    size_bytes: child_size,
+                });
+            }
+        }
+
+        return TagMetadataItem {
+            tag: row.tag,
+            digest: row.digest,
+            pushed_at,
+            media_type,
+            artifact_type,
+            size_bytes: if total_size > 0 {
+                total_size
+            } else {
+                fallback_size
+            },
+            platforms,
+        };
+    }
+
+    if let Ok(manifest) = serde_json::from_slice::<ManifestInspect>(&bytes) {
+        if media_type.is_none() {
+            media_type = manifest.media_type.clone();
+        }
+        let artifact_type = classify_artifact_type(&manifest);
+        let mut seen_blobs = HashSet::new();
+        let size_bytes = accumulate_manifest_blob_sizes(&manifest, &mut seen_blobs);
+        let mut platforms = Vec::new();
+        if let Some(config) = &manifest.config
+            && let Some((os, architecture, variant)) =
+                read_config_platform(state, &config.digest).await
+        {
+            platforms.push(TagPlatformMetadata {
+                os,
+                architecture,
+                variant,
+                digest: Some(row.digest.clone()),
+                size_bytes: Some(size_bytes),
+            });
+        }
+        return TagMetadataItem {
+            tag: row.tag,
+            digest: row.digest,
+            pushed_at,
+            media_type,
+            artifact_type,
+            size_bytes: if size_bytes > 0 {
+                size_bytes
+            } else {
+                fallback_size
+            },
+            platforms,
+        };
+    }
+
+    TagMetadataItem {
+        tag: row.tag,
+        digest: row.digest,
+        pushed_at,
+        media_type,
+        artifact_type: "Image".to_owned(),
+        size_bytes: fallback_size,
+        platforms: Vec::new(),
+    }
 }
 
 async fn list_tags(
@@ -3779,5 +4264,305 @@ mod tests {
             .await
             .expect("none mount other");
         assert_eq!(none_mount_other.status(), StatusCode::CREATED);
+    }
+
+    #[tokio::test]
+    async fn mega_repositories_and_repository_metadata_endpoints() {
+        // Unauthorized when anonymous_access is false.
+        let closed = oci_routes().with_state(state(false).await);
+        let unauth_list = closed
+            .clone()
+            .oneshot(
+                Request::get("/_mega/repositories")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_list.status(), StatusCode::UNAUTHORIZED);
+
+        let unauth_detail = closed
+            .oneshot(
+                Request::get("/_mega/repository?name=team/app")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_detail.status(), StatusCode::UNAUTHORIZED);
+
+        let app_state = state(true).await;
+
+        // Seed a single-arch OCI image (team/single:v1) with config blob carrying os/arch.
+        let cfg_bytes = br#"{"architecture":"arm64","os":"linux"}"#;
+        let cfg_digest = compute_digest(cfg_bytes);
+        app_state
+            .storage
+            .oci_service
+            .put_blob(
+                cfg_digest.hex(),
+                Bytes::from_static(cfg_bytes).into_stream(),
+            )
+            .await
+            .unwrap();
+        app_state
+            .storage
+            .oci_service
+            .oci_storage
+            .put_blob_ref("team/single", cfg_digest.as_str(), cfg_bytes.len() as i64)
+            .await
+            .unwrap();
+        let layer_bytes = b"compressed-layer-payload";
+        let layer_digest = compute_digest(layer_bytes);
+        app_state
+            .storage
+            .oci_service
+            .oci_storage
+            .put_blob_ref("team/single", layer_digest.as_str(), 4096)
+            .await
+            .unwrap();
+        let single_manifest_json = serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": cfg_digest.as_str(),
+                "size": cfg_bytes.len() as i64
+            },
+            "layers": [{
+                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                "digest": layer_digest.as_str(),
+                "size": 4096
+            }]
+        });
+        let single_manifest_bytes = serde_json::to_vec(&single_manifest_json).unwrap();
+        let single_manifest_digest = compute_digest(&single_manifest_bytes);
+        app_state
+            .storage
+            .oci_service
+            .put_manifest(
+                single_manifest_digest.hex(),
+                Bytes::from(single_manifest_bytes.clone()).into_stream(),
+            )
+            .await
+            .unwrap();
+        app_state
+            .storage
+            .oci_service
+            .oci_storage
+            .put_manifest(
+                "team/single",
+                single_manifest_digest.as_str(),
+                "application/vnd.oci.image.manifest.v1+json",
+                single_manifest_bytes.len() as i64,
+            )
+            .await
+            .unwrap();
+        app_state
+            .storage
+            .oci_service
+            .oci_storage
+            .upsert_tag("team/single", "v1", single_manifest_digest.as_str())
+            .await
+            .unwrap();
+
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Seed an OCI index image (team/multi:latest) with real platform + attestation entry.
+        let child_layer_bytes = b"multi-layer";
+        let child_layer_digest = compute_digest(child_layer_bytes);
+        app_state
+            .storage
+            .oci_service
+            .oci_storage
+            .put_blob_ref("team/multi", child_layer_digest.as_str(), 10_000)
+            .await
+            .unwrap();
+        let child_manifest_bytes = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.manifest.v1+json",
+            "config": {
+                "mediaType": "application/vnd.oci.image.config.v1+json",
+                "digest": cfg_digest.as_str(),
+                "size": 500
+            },
+            "layers": [{
+                "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+                "digest": child_layer_digest.as_str(),
+                "size": 10_000
+            }]
+        }))
+        .unwrap();
+        let child_manifest_digest = compute_digest(&child_manifest_bytes);
+        app_state
+            .storage
+            .oci_service
+            .put_manifest(
+                child_manifest_digest.hex(),
+                Bytes::from(child_manifest_bytes.clone()).into_stream(),
+            )
+            .await
+            .unwrap();
+        app_state
+            .storage
+            .oci_service
+            .oci_storage
+            .put_manifest(
+                "team/multi",
+                child_manifest_digest.as_str(),
+                "application/vnd.oci.image.manifest.v1+json",
+                child_manifest_bytes.len() as i64,
+            )
+            .await
+            .unwrap();
+        let index_bytes = serde_json::to_vec(&serde_json::json!({
+            "schemaVersion": 2,
+            "mediaType": "application/vnd.oci.image.index.v1+json",
+            "manifests": [
+                {
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": child_manifest_digest.as_str(),
+                    "size": child_manifest_bytes.len() as i64,
+                    "platform": { "os": "linux", "architecture": "amd64" }
+                },
+                {
+                    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                    "digest": single_manifest_digest.as_str(),
+                    "size": 999,
+                    "annotations": { "vnd.docker.reference.type": "attestation-manifest" },
+                    "platform": { "os": "unknown", "architecture": "unknown" }
+                }
+            ]
+        }))
+        .unwrap();
+        let index_digest = compute_digest(&index_bytes);
+        app_state
+            .storage
+            .oci_service
+            .put_manifest(
+                index_digest.hex(),
+                Bytes::from(index_bytes.clone()).into_stream(),
+            )
+            .await
+            .unwrap();
+        app_state
+            .storage
+            .oci_service
+            .oci_storage
+            .put_manifest(
+                "team/multi",
+                index_digest.as_str(),
+                "application/vnd.oci.image.index.v1+json",
+                index_bytes.len() as i64,
+            )
+            .await
+            .unwrap();
+        app_state
+            .storage
+            .oci_service
+            .oci_storage
+            .upsert_tag("team/multi", "latest", index_digest.as_str())
+            .await
+            .unwrap();
+
+        let router = oci_routes().with_state(app_state);
+
+        // Paginated list ordered by last_pushed_at DESC.
+        let list_resp = router
+            .clone()
+            .oneshot(
+                Request::get("/_mega/repositories?page=1&per_page=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let list_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(list_resp.into_body(), 16_384).await.unwrap())
+                .unwrap();
+        assert_eq!(list_json["total"], 2);
+        assert_eq!(list_json["page"], 1);
+        assert_eq!(list_json["per_page"], 1);
+        assert_eq!(list_json["items"][0]["name"], "team/multi");
+        assert_eq!(list_json["items"][0]["latest_tag"], "latest");
+        assert_eq!(list_json["items"][0]["tag_count"], 1);
+        assert_eq!(list_json["items"][0]["repository_size_bytes"], 10_000);
+
+        // Single-arch repository detail resolves os/arch from config blob & layer sizes.
+        let single_resp = router
+            .clone()
+            .oneshot(
+                Request::get("/_mega/repository?name=team%2Fsingle&page=1&per_page=5")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(single_resp.status(), StatusCode::OK);
+        let single_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(single_resp.into_body(), 16_384).await.unwrap())
+                .unwrap();
+        assert_eq!(single_json["name"], "team/single");
+        assert_eq!(single_json["latest_tag"], "v1");
+        assert_eq!(single_json["tags_total"], 1);
+        assert_eq!(single_json["tags"][0]["tag"], "v1");
+        assert_eq!(single_json["tags"][0]["artifact_type"], "Image");
+        assert_eq!(
+            single_json["tags"][0]["size_bytes"],
+            4096 + cfg_bytes.len() as u64
+        );
+        assert_eq!(single_json["tags"][0]["platforms"][0]["os"], "linux");
+        assert_eq!(
+            single_json["tags"][0]["platforms"][0]["architecture"],
+            "arm64"
+        );
+
+        // Multi-arch index filters out attestation manifest and computes child manifest size.
+        let multi_resp = router
+            .clone()
+            .oneshot(
+                Request::get("/_mega/repository?name=team%2Fmulti")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(multi_resp.status(), StatusCode::OK);
+        let multi_json: serde_json::Value =
+            serde_json::from_slice(&to_bytes(multi_resp.into_body(), 16_384).await.unwrap())
+                .unwrap();
+        assert_eq!(multi_json["tags"][0]["size_bytes"], 10_500);
+        assert_eq!(
+            multi_json["tags"][0]["platforms"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(multi_json["tags"][0]["platforms"][0]["os"], "linux");
+        assert_eq!(
+            multi_json["tags"][0]["platforms"][0]["architecture"],
+            "amd64"
+        );
+
+        // Unknown repo -> 404; invalid pagination -> 400.
+        let missing = router
+            .clone()
+            .oneshot(
+                Request::get("/_mega/repository?name=team%2Fmissing")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let bad_page = router
+            .oneshot(
+                Request::get("/_mega/repositories?page=0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_page.status(), StatusCode::BAD_REQUEST);
     }
 }
