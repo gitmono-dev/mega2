@@ -190,6 +190,7 @@ Record only confirmed false positives, after approval by the security owner; val
 
 ## Related documents
 
+- [`../cedar-access-control.md`](../cedar-access-control.md) — user-facing Cedar access control & `/.mega_cedar.json` configuration guide
 - [`../refactoring/website-auth.md`](../refactoring/website-auth.md) — authentication contract
 - [`../refactoring/contract.md`](../refactoring/contract.md) — development contract for authorization / policy / admin / Kill Switch
 - [`../refactoring/integration.md`](../refactoring/integration.md) — Kill Switch script and integration coverage

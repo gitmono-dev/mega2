@@ -31,7 +31,8 @@ Other capabilities—including LFS, OCI, build artifacts, Vault, notifications, 
 |---|---|
 | Find config sources, SecretRef, hot reload, and validation behavior | [Configuration Reference](configuration.md); full settings are in [`../config/config.toml`](../config/config.toml) |
 | Deploy or harden a trunk / storage-only service | [Deployment Guide](deployment.md); operating rules are in the [trunk deployment manual](deploy-trunk.en.md) |
-| Configure authorization or initialize the Monorepo directory layout | [Authentication and authorization manual](manual/authz.en.md) · [Architecture](architecture.md) · [Initialization Manual](manual/monorepo-init.md) |
+| Configure Cedar access control (users, groups, path ACLs, and enforcement) | [Cedar Access Control Guide](cedar-access-control.md) · production operations in [Authentication and authorization manual](manual/authz.en.md) |
+| Configure authorization boundaries or initialize the Monorepo directory layout | [Authentication and authorization manual](manual/authz.en.md) · [Architecture](architecture.md) · [Initialization Manual](manual/monorepo-init.md) |
 
 ## Development and contributions
 

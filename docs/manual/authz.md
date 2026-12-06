@@ -190,6 +190,7 @@ website `role=admin` 与 mega2 `UserGroup::"admin"` 是**独立系统**。两边
 
 ## 相关文档
 
+- [`../cedar-access-control.zh.md`](../cedar-access-control.zh.md) — Cedar 访问控制使用与 `/.mega_cedar.json` 配置指南
 - [`../refactoring/website-auth.md`](../refactoring/website-auth.md) — 认证契约
 - [`../refactoring/contract.md`](../refactoring/contract.md) — 授权 / policy / admin / Kill Switch 相关开发契约
 - [`../refactoring/integration.md`](../refactoring/integration.md) — Kill Switch 脚本与集成覆盖
