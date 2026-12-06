@@ -62,7 +62,7 @@ On Monorepo paths, pushes to branches other than `main` and tag pushes from Git 
 curl -fsS "http://127.0.0.1:9000/api/v1/blob?path=/project/hello.md"
 ```
 
-Explore the HTTP API—including Git Smart HTTP, LFS, product writes, tags, and optional OCI `/v2`—in Swagger UI at `http://127.0.0.1:9000/swagger-ui`. The OpenAPI document is at `/api/openapi.json`. Mega2 has no Web UI; use `libra mega2 browser` for basic terminal directory browsing and tag operations. Git clone, fetch, and push still use a Git client.
+Explore the HTTP API—including Git Smart HTTP, LFS, product writes, tags, and OCI `/v2`—in Swagger UI at `http://127.0.0.1:9000/swagger-ui`. The OpenAPI document is at `/api/openapi.json`. The standalone storage-only server has no built-in Web UI; use `libra mega2 browser` for basic terminal directory browsing and tag operations, or deploy the open-source [MegaUI](https://github.com/gitmono-dev/megaui) workspace (via `macos-orbstack-megaui-compose.yml` or `linux-megaui-compose.yml`) for a full browser workspace. Git clone, fetch, and push still use a Git client.
 
 ## Example: create a repository at a new path
 

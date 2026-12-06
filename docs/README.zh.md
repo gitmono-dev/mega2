@@ -2,9 +2,9 @@
 
 [English](README.md) · 中文
 
-Mega 是第一代 Monorepo 平台；Mega2 是面向 Agent 的第二代引擎，重点提供 Monorepo 引擎与 Agent Traces 归档。Agent 场景推荐组合使用 Mega2、[ScorpioFS](https://github.com/gitmono-dev/scorpiofs) 和 [Libra](https://libra.tools)：Mega2 托管 Monorepo 并提供 Traces 归档与检索接口，ScorpioFS 将仓库挂载为本地文件系统，Libra 为 Agent 提供版本控制工作流和终端浏览入口。
+Mega 是第一代 Monorepo 平台；Mega2 是面向 Agent 的第二代引擎，重点提供 Monorepo 引擎与 Agent Traces 归档。Agent 场景推荐组合使用 Mega2、[MegaUI](https://github.com/gitmono-dev/megaui)、[ScorpioFS](https://github.com/gitmono-dev/scorpiofs) 和 [Libra](https://libra.tools)：Mega2 托管 Monorepo 并提供 Traces 归档与检索接口，MegaUI 提供开源浏览器工作区（代码浏览、Change List、Issue、实时协作文档、聊天与 Agent 会话），ScorpioFS 将仓库挂载为本地文件系统，Libra 为 Agent 提供版本控制工作流和终端浏览入口。
 
-Mega2 开源版不提供 Web UI。运行 `libra mega2 browser --server <URL>` 可打开 Libra 终端浏览器：它逐层浏览远程目录，支持创建、删除、移动、重命名目录，并可列出、创建和删除根 Tag；创建或删除需要写入凭据。该命令不替代 Git 客户端的 clone、fetch、push。
+Mega2 服务端本身不含内置 Web UI。如需浏览器工作区，可将 Mega2（`review` 模式）与开源项目 [MegaUI](https://github.com/gitmono-dev/megaui) 组合部署；在独立的 `trunk / storage-only` 模式下，可运行 `libra mega2 browser --server <URL>` 打开 Libra 终端浏览器：它逐层浏览远程目录，支持创建、删除、移动、重命名目录，并可列出、创建和删除根 Tag；创建或删除需要写入凭据。该命令不替代 Git 客户端的 clone、fetch、push。
 
 按你的任务从这里开始。快速开始和使用指南面向使用者；配置、部署和开发文档面向运维人员与贡献者。子系统契约和计划记录保留在各自目录中。
 

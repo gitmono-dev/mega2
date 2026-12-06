@@ -2,11 +2,11 @@
 
 # Mega2 部署指南
 
-mega2 是面向 Agent 的第二代 Mega 引擎，其 Monorepo 服务是核心能力，Agent Traces 轨迹归档是可选服务面（旧 Agent Session Capture 接口已退场）。开源版以 **trunk / storage-only** 模式部署，不提供 Web UI；Libra 命令 `libra mega2 browser` 提供基础的终端目录浏览及受支持的 Tag 操作。本文说明安装、运行时行为、鉴权和模式切换。仓库与推送规则见[使用指南](./user-guide.zh.md)，配置项以带注释的 [`config/config.toml`](../config/config.toml) 为准。
+mega2 是面向 Agent 的第二代 Mega 引擎，其 Monorepo 服务是核心能力，Agent Traces 轨迹归档是可选服务面（旧 Agent Session Capture 接口已退场）。mega2 独立运行时默认采用 **trunk / storage-only** 模式，不含内置 Web UI（Libra 命令 `libra mega2 browser` 提供基础的终端目录浏览及受支持的 Tag 操作）；如需包含 Change List、Issue、实时协作文档、聊天与 Agent 会话的浏览器工作区，可将 mega2 以 `review` 模式与开源的 [MegaUI](https://github.com/gitmono-dev/megaui) 工作区组合部署（见 §2.1）。本文说明安装、运行时行为、鉴权和模式切换。仓库与推送规则见[使用指南](./user-guide.zh.md)，配置项以带注释的 [`config/config.toml`](../config/config.toml) 为准。
 
 ## 1. 部署形态
 
-唯一支持的部署形态是 trunk / storage-only：
+默认的独立部署形态是 trunk / storage-only（完整的 MegaUI + Change List 部署使用 `push_policy = "review"`，见 [`config/config-review.toml`](../config/config-review.toml) 与 `*-megaui-compose.yml`）：
 
 - 唯一公开分支 `main`；所有写（git push 与产品 API 写）经 MonoWriteQueue 全局串行化，共享 tip 权威；不注册 CL / issue / reviewer / OAuth user 路由。
 - HTTP 表面：Git smart HTTP（`info/refs`、`git-upload-pack`、`git-receive-pack`）、LFS（`/info/lfs`、`/api/v1/lfs`）、storage-only `/api/v1/*`（status、file/blob、file/tree、preview 读，create-entry / delete-entry / move-entry / edit/save、tags 写）、可选 OCI `/v2`（`[oci].enabled`）、可选窄用户 token 路由 `/api/v1/user/token`（`list` / `generate` / `{key_id}`，在 storage-only 仅当 `oci.enabled = true`、`oci.accept_user_tokens = true` 且 `[oauth].website_api_base_url` 非空同时成立时挂载并切换 website 会话；只打开 `oci.enabled` 不挂这些路由、不切换会话，`accept_user_tokens` 不改变 `/v2` 对 `access_token` 的接受；review 形态保留 `/api/v1/user/ssh`）、旧 Agent Session Capture HTTP 表面 `/api/v1/agent-capture` 已退场（路由不再挂载；会话历史经 scoped traces Git 上传、经 `/api/v1/traces` 查询）、Swagger UI `/swagger-ui`、OpenAPI `/api/openapi.json`。
@@ -39,7 +39,7 @@ docker compose -f <文件> down      # 具名卷保留数据；down -v 清空
 
 两个栈都是**仅限本机的匿名设置**：`push_auth=none`、匿名读写，HTTP 只绑定 `127.0.0.1:9000`。不要绑定 `0.0.0.0` 或经反向代理暴露；共享 / 公网部署用下面的 token 栈或自建编排。端到端操作演示见 [`quick-start.zh.md`](./quick-start.zh.md)。
 
-完整的 mega2 + MegaUI 工作区改用 [`macos-orbstack-megaui-compose.yml`](../macos-orbstack-megaui-compose.yml) 或 [`linux-megaui-compose.yml`](../linux-megaui-compose.yml)。原 storage-only 文件保持不变；新文件增加 `website-next`、`megaui-collab` 与 `website-db-init`，并在共享 PostgreSQL 实例上分别创建 `mega2` 和 `megaui` 数据库。两种栈都以 `pull_policy: always` 从 Docker Hub 拉取发布镜像：mega2 默认使用 `genedna/mega2:latest`，MegaUI 使用 `genedna/megaui:latest`、`genedna/megaui-db-init:latest` 与 `genedna/megaui-collab:latest`。在 mega2 仓库根目录运行 `docker compose -f <文件> up -d --wait`。Web 地址为 `http://127.0.0.1:7001/en/signin`，mega2 API 为 `http://127.0.0.1:9000`，协作服务为 `http://127.0.0.1:7002`。
+完整的 mega2 + [MegaUI](https://github.com/gitmono-dev/megaui) 工作区改用 [`macos-orbstack-megaui-compose.yml`](../macos-orbstack-megaui-compose.yml) 或 [`linux-megaui-compose.yml`](../linux-megaui-compose.yml)。原 storage-only 文件保持不变；新文件将 mega2 运行在 `review` 模式（`config-review.toml`，启用 Change List），增加 `website-next`、`megaui-collab` 与 `website-db-init`，并在共享 PostgreSQL 实例上分别创建 `mega2` 和 `megaui` 数据库。两种栈都以 `pull_policy: always` 从 Docker Hub 拉取发布镜像：mega2 默认使用 `genedna/mega2:latest`，MegaUI 使用 `genedna/megaui:latest`、`genedna/megaui-db-init:latest` 与 `genedna/megaui-collab:latest`。在 mega2 仓库根目录运行 `docker compose -f <文件> up -d --wait`。Web 地址为 `http://127.0.0.1:7001/en/signin`，mega2 API 为 `http://127.0.0.1:9000`，协作服务为 `http://127.0.0.1:7002`。
 
 **双仓协同发布：** mega2 与 MegaUI 必须发布同一稳定版本。两个仓库都要存在同名 tag，且最新 `main` CI 均为 `success`；任一仓库缺少同名 tag、CI 运行中或失败时，`.github/workflows/docker.yml` 会阻止镜像发布。同一个 tag（含次版本通道与 `latest`）会发布到 `genedna/mega2`、`genedna/megaui`、`genedna/megaui-db-init` 与 `genedna/megaui-collab`。
 

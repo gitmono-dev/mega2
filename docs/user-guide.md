@@ -4,7 +4,7 @@ English · [中文](user-guide.zh.md)
 
 Mega2 is the second-generation Mega engine built for Agents. Its core capabilities are the Monorepo engine and Agent Traces archive. The recommended Agent workflow combines Mega2 with ScorpioFS for local filesystem mounts and Libra for version-control workflows. This guide covers everyday Git, HTTP API, large-file, optional-service, and CLI operations. For deployment instructions, see the [Deployment Guide](./deployment.md); the commented [`config.toml`](../config/config.toml) is the authoritative list of configuration keys.
 
-> **Scope:** the open-source edition supports only **trunk / storage-only** mode. It has no Web UI or Change List (CL). Use Libra's `libra mega2 browser` for interactive browsing and directory or tag operations (see §6).
+> **Scope:** this guide focuses on Mega2's default **trunk / storage-only** standalone mode, which has no built-in Web UI or Change List (CL). Use Libra's `libra mega2 browser` for terminal browsing and directory or tag operations (see §6), or pair Mega2 in `review` mode with the open-source [MegaUI](https://github.com/gitmono-dev/megaui) web workspace (`*-megaui-compose.yml`) for browser code browsing, Change Lists, Issues, collaborative docs, chat, and agent sessions.
 
 ## 1. Product shape and boundaries
 
@@ -315,7 +315,7 @@ SSH reports rejection through authentication failure or controlled channel error
 
 ## 6. Using mega2 with Libra
 
-The open-source edition has no Web UI. Libra's `libra mega2 browser` command provides basic remote directory browsing and supported directory and tag operations. These operations do not replace Git client clone, fetch, or push:
+Mega2 itself has no built-in Web UI (use the open-source [MegaUI](https://github.com/gitmono-dev/megaui) workspace for a browser UI). For terminal usage against a standalone Mega2 server, Libra's `libra mega2 browser` command provides basic remote directory browsing and supported directory and tag operations. These operations do not replace Git client clone, fetch, or push:
 
 ```bash
 libra mega2 browser

@@ -1,25 +1,28 @@
 # Mega2
 
-> Mega2 is a monorepo engine and Git hosting server for AI agents, written in Rust. It runs as a trunk / storage-only service that hosts a monorepo over Git Smart HTTP, with Git LFS, an OCI registry, build artifacts, and an optional Agent Traces archive (sessions uploaded through scoped `refs/libra/traces` Git refs and queried through read-only `/api/v1/traces/*` APIs). Licensed MIT OR Apache-2.0. Website: https://gitmega.ai. Repository: https://github.com/gitmono-dev/mega2.
+> Mega2 is a monorepo engine and Git hosting server for AI agents, written in Rust. Its default standalone mode is trunk / storage-only (`refs/heads/main` as the single public branch, no built-in Web UI or Change Lists); a `review` mode (`push_policy = "review"`) adds Change Lists and Cedar authorization for full-stack deployments paired with the open-source MegaUI web workspace (https://github.com/gitmono-dev/megaui). Mega2 serves a monorepo over Git Smart HTTP, read-only SSH, and HTTP APIs (`/api/v1/*`, OpenAPI `/api/openapi.json`, Swagger UI `/swagger-ui`), with Git LFS, an OCI Distribution registry (`/v2`), build artifacts, and an optional Agent Traces archive (sessions uploaded via scoped `refs/libra/traces` Git refs over HTTP/SSH and queried through read-only `/api/v1/traces/*` APIs). Licensed MIT OR Apache-2.0. Website: https://gitmega.ai. Repository: https://github.com/gitmono-dev/mega2.
 
 ## Docs
 
-- [README](https://github.com/gitmono-dev/mega2/blob/main/README.md): project overview, Compose quick start, contribution process, and license
-- [Quick Start](https://github.com/gitmono-dev/mega2/blob/main/docs/quick-start.md): start the local Compose stack and make a first push
-- [User Guide](https://github.com/gitmono-dev/mega2/blob/main/docs/user-guide.md): Git, HTTP API, Libra, and CLI usage
-- [Usage Recipes](https://github.com/gitmono-dev/mega2/blob/main/docs/recipes.md): repository migration, LFS, OCI, artifacts, and persistent data
-- [Configuration Reference](https://github.com/gitmono-dev/mega2/blob/main/docs/configuration.md): config sources, SecretRef, profiles, hot reload, and validation
-- [Deployment Guide](https://github.com/gitmono-dev/mega2/blob/main/docs/deployment.md): deploying and hardening a trunk / storage-only service
-- [Architecture](https://github.com/gitmono-dev/mega2/blob/main/docs/architecture.md): module boundaries, storage, and the write path
-- [Contributing Guide](https://github.com/gitmono-dev/mega2/blob/main/docs/contributing.md): development environment, submit gates, and code conventions
-- [Trunk Deployment Manual](https://github.com/gitmono-dev/mega2/blob/main/docs/deploy-trunk.en.md): trunk / storage-only operations, push auth, LFS, SSH, and mode changes
-- [Local Development and Testing](https://github.com/gitmono-dev/mega2/blob/main/docs/development.en.md): Compose data plane, integration-test stack, and troubleshooting
-- [Error Model](https://github.com/gitmono-dev/mega2/blob/main/docs/errors.en.md): error types and their HTTP status mapping
-- [Authentication and Authorization](https://github.com/gitmono-dev/mega2/blob/main/docs/manual/authz.en.md): website authentication vs mega2 authorization, Cedar operations
-- [AGENTS.md](https://github.com/gitmono-dev/mega2/blob/main/AGENTS.md): build commands, required checks, and conventions for coding agents
+- [README](https://github.com/gitmono-dev/mega2/blob/main/README.md): project overview, recommended Agent setup (Mega2 + ScorpioFS + Libra), Compose quick start, contribution process, and license
+- [Quick Start](https://github.com/gitmono-dev/mega2/blob/main/docs/quick-start.md): start the local Compose stack, make a first push, and run starter examples
+- [User Guide](https://github.com/gitmono-dev/mega2/blob/main/docs/user-guide.md): Git, path policy, ImportRepo lifecycle, read-only views, LFS, HTTP API, OCI, Agent Traces, GitHub sync operator API, Libra, and CLI usage
+- [Usage Recipes](https://github.com/gitmono-dev/mega2/blob/main/docs/recipes.md): repository migration, LFS, OCI, build artifacts, Agent Traces, and persistent data
+- [Configuration Reference](https://github.com/gitmono-dev/mega2/blob/main/docs/configuration.md): config sources, SecretRef/Vault, profiles, hot reload, per-section guide, and fail-closed startup validation
+- [Sample Configuration](https://github.com/gitmono-dev/mega2/blob/main/config/config.toml): authoritative commented list of configuration keys and defaults
+- [Monorepo Initialization](https://github.com/gitmono-dev/mega2/blob/main/docs/manual/monorepo-init.md): initial root tree layout, `root_dirs` / `import_dir` semantics, and `service init` bootstrap
+- [Deployment Guide](https://github.com/gitmono-dev/mega2/blob/main/docs/deployment.md): storage-only, MegaUI, and lab Compose stacks, binary/container deployment, PostgreSQL/Traces setup, hardening, and mode changes
+- [Trunk Deployment Manual](https://github.com/gitmono-dev/mega2/blob/main/docs/deploy-trunk.en.md): trunk / storage-only operations, push auth, LFS, SSH, OCI, artifacts, view operations, and mode switching
+- [Architecture](https://github.com/gitmono-dev/mega2/blob/main/docs/architecture.md): module boundaries, storage layers, MonoWriteQueue write path, auth/Vault, protocol mount points (including Views, Traces, and MST/2), and config reload
+- [Error Model](https://github.com/gitmono-dev/mega2/blob/main/docs/errors.en.md): centralized error types (`src/common/errors/`) and HTTP status mapping (including Traces, PathPolicy, ImportRepo, View, and authz/bot errors)
+- [Authentication and Authorization](https://github.com/gitmono-dev/mega2/blob/main/docs/manual/authz.en.md): review-mode website authentication vs mega2 Cedar authorization, multi-path roles, delegated `ServicePrincipal` bots, and rollout/kill-switch operations
+- [Local Development and Testing](https://github.com/gitmono-dev/mega2/blob/main/docs/development.en.md): `scripts/dev-test.sh`, Compose data plane, integration-test stack, ScorpioFS smoke, and troubleshooting
+- [Contributing Guide](https://github.com/gitmono-dev/mega2/blob/main/docs/contributing.md): contribution process, development environment, submit gates, code conventions, and Libra release flow
+- [AGENTS.md](https://github.com/gitmono-dev/mega2/blob/main/AGENTS.md): build commands, required checks, project layout, pitfalls, and conventions for coding agents
 
 ## Optional
 
 - [README (Chinese)](https://github.com/gitmono-dev/mega2/blob/main/README.zh.md): Chinese project overview
 - [Documentation index](https://github.com/gitmono-dev/mega2/blob/main/docs/README.md): index of user, operator, and developer documentation
+- [Documentation index (Chinese)](https://github.com/gitmono-dev/mega2/blob/main/docs/README.zh.md): Chinese index of user, operator, and developer documentation
 - [Subsystem references](https://github.com/gitmono-dev/mega2/blob/main/docs/refactoring/README.md): subsystem contracts and implementation records (Chinese)

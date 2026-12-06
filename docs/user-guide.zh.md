@@ -4,7 +4,7 @@
 
 mega2 是面向 Agent 的第二代 Mega 引擎，主要提供 Monorepo 引擎与 Agent Traces 归档。推荐的 Agent 工作流会将 mega2 与 ScorpioFS（本地文件系统挂载）和 Libra（版本控制工作流）配合使用。本指南介绍日常 Git、HTTP API、大文件、可选服务和 CLI 操作；部署步骤见[部署指南](./deployment.zh.md)，配置键以带注释的 [`config.toml`](../config/config.toml) 为准，错误类型与状态码见[错误模型](./errors.md)。
 
-> **范围：**mega2 开源版只支持 **trunk / storage-only** 部署模式，不提供 Web UI 或 Change List（CL）。交互式浏览和目录、Tag 操作请使用 Libra 的 `libra mega2 browser`（见第 6 节）。
+> **范围：**本指南面向 mega2 默认独立运行的 **trunk / storage-only** 模式，该模式不含内置 Web UI 或 Change List（CL）。终端目录浏览与 Tag 操作可使用 Libra 的 `libra mega2 browser`（见第 6 节）；如需浏览器代码浏览、Change List、Issue、实时协作文档、聊天和 Agent 会话，可将 mega2 运行在 `review` 模式并配合开源的 [MegaUI](https://github.com/gitmono-dev/megaui) 工作区（见 `*-megaui-compose.yml`）。
 
 ## 1. 产品形态与边界
 
@@ -313,7 +313,7 @@ SSH 的拒绝通过认证失败或受控通道错误、退出和关闭反馈；�
 
 ## 6. 配合 Libra 使用
 
-mega2 开源版不提供 Web UI。Libra 的 `libra mega2 browser` 在终端提供基础远程目录浏览，以及受支持的目录和 Tag 列出、创建、删除等操作；这些操作不替代 Git 客户端的 clone、fetch、push:
+mega2 服务端本身不含内置 Web UI（浏览器工作区请使用开源项目 [MegaUI](https://github.com/gitmono-dev/megaui)）。在终端访问独立运行的 mega2 服务时，Libra 的 `libra mega2 browser` 提供基础远程目录浏览，以及受支持的目录和 Tag 列出、创建、删除等操作；这些操作不替代 Git 客户端的 clone、fetch、push:
 
 ```bash
 libra mega2 browser

@@ -10,7 +10,7 @@ English · [中文](README.zh.md)
 
 The first-generation [Mega](https://github.com/web3infra-foundation/mega) established the foundation for our monorepo and Git-hosting platform. **Mega2 is the second-generation engine built for AI agents**, with two core capabilities: a **Monorepo engine** and **Agent Traces archive**.
 
-The open-source edition of Mega2 runs in **trunk / storage-only** mode and does not include a Web UI or Change List. Mega2 provides the server-side monorepo storage and APIs; Libra provides a terminal interface for interactive browsing.
+Mega2 defaults to **trunk / storage-only** mode for standalone Git/API hosting (no built-in Web UI or Change List; Libra provides a terminal browser). For a full browser workspace with code browsing, Change Lists, Issues, collaborative documents, chat, and agent sessions, pair Mega2 (`review` mode) with the open-source **[MegaUI](https://github.com/gitmono-dev/megaui)** project.
 
 Start with the [Quick Start](docs/quick-start.md), then see the [documentation index](docs/README.md) for user, operator, and contributor guides. Repository and push behavior is covered in the [User Guide](docs/user-guide.md); contribution checks are in the [Contributing Guide](docs/contributing.md).
 
@@ -21,20 +21,21 @@ Start with the [Quick Start](docs/quick-start.md), then see the [documentation i
 | What it is | Monorepo engine and Git hosting server for AI agents |
 | Website | [gitmega.ai](https://gitmega.ai) |
 | Language | Rust (edition 2024), a single Cargo package `mega2` |
-| Mode | Trunk / storage-only: `refs/heads/main` is the public trunk |
+| Mode | Default trunk / storage-only (`refs/heads/main`); `review` mode (`push_policy = "review"`) adds Change Lists for full-stack MegaUI deployments |
 | Protocols and interfaces | Git Smart HTTP, read-only SSH, Git LFS, OCI Distribution (`/v2`), HTTP API |
 | API docs | OpenAPI: `/api/openapi.json`; Swagger UI: `/swagger-ui` |
 | Storage | Postgres for metadata; local filesystem or S3-compatible object storage for Git objects, LFS, artifacts, and images |
 | Image | Docker Hub [`genedna/mega2`](https://hub.docker.com/r/genedna/mega2), default HTTP port `9000` |
-| Not included | Web UI, Change List, multi-branch monorepo workflows |
-| Companion tools | [Libra](https://libra.tools) (agent-side version control and terminal browser), [ScorpioFS](https://github.com/gitmono-dev/scorpiofs) (monorepo filesystem mount) |
+| Web workspace | Separate open-source project: [MegaUI](https://github.com/gitmono-dev/megaui) (code browsing, Change Lists, Issues, collaborative docs, chat, and agent sessions) |
+| Companion tools | [MegaUI](https://github.com/gitmono-dev/megaui) (open-source web workspace), [Libra](https://libra.tools) (agent-side version control and terminal browser), [ScorpioFS](https://github.com/gitmono-dev/scorpiofs) (monorepo filesystem mount) |
 | License | MIT OR Apache-2.0 |
 
 ## Recommended Agent setup
 
-The best practice for agent-oriented monorepo development is to use **Mega2 + ScorpioFS + Libra** together:
+The best practice for agent-oriented monorepo development is to use **Mega2 + MegaUI + ScorpioFS + Libra** together:
 
 - **Mega2** provides centralized monorepo storage and hosting, with optional Agent Traces archive and retrieval.
+- **[MegaUI](https://github.com/gitmono-dev/megaui)** provides the open-source browser workspace (code browsing, Change Lists, Issues, collaborative documents, chat, and agent sessions) on top of Mega2.
 - **[ScorpioFS](https://github.com/gitmono-dev/scorpiofs)** mounts remote monorepo paths as a local filesystem for development tools and agents to browse.
 - **[Libra](https://libra.tools)** provides agent-side version-control workflows and a terminal browser for Mega2.
 
@@ -44,7 +45,7 @@ Use `libra mega2 browser --server https://mega2.example.com` to browse a remote 
 
 ### Monorepo engine
 
-Mega2 provides trunk-based Git storage and hosting for monorepos. Regular Monorepo paths expose `refs/heads/main` as the public trunk; Git clients cannot push other branches or tags. Use the HTTP API or Libra's terminal browser for supported Tag and directory operations. The open-source edition does not include the multi-branch Change List feature.
+Mega2 provides trunk-based Git storage and hosting for monorepos. In default **trunk / storage-only** mode, regular Monorepo paths expose `refs/heads/main` as the public trunk; Git clients cannot push other branches or tags, and Change Lists are disabled — use the HTTP API or Libra's terminal browser for supported Tag and directory operations. For Change List review workflows with a browser UI, run Mega2 in **`review` mode** (`push_policy = "review"`) alongside the open-source [MegaUI](https://github.com/gitmono-dev/megaui) workspace (as configured in `*-megaui-compose.yml`).
 
 Git metadata is stored in Postgres, while Git objects live in local or S3-compatible object storage. ImportRepos under `[monorepo].import_dir` (default `/third-party`) follow ordinary Git semantics, including multiple branches and client-managed tags, and can hold third-party repositories that need independent synchronization. ImportRepos accept later pushes (branches and tags) and can be removed through `POST /api/v1/import-repo/remove` (which needs a push token; `push_auth=none` deployments run `mega2 import-repo remove` on the server instead); see [ImportRepo lifecycle](docs/user-guide.md#26-importrepo-lifecycle). See [Monorepo path policy and first use](docs/user-guide.md#25-monorepo-path-policy-and-first-use) for path provisioning and push rules.
 
@@ -55,7 +56,7 @@ Traces provides session history and operational trajectory archiving for AI agen
 ## Other capabilities
 
 - **Git and large files**: Git Smart HTTP supports clone, fetch, pull, and push; SSH is read-only in storage-only mode; Git LFS is supported.
-- **Build artifacts and OCI**: Artifact Sets store build outputs. When `[oci].enabled=true`, the `/v2` endpoint provides an OCI container registry. Git, LFS, Artifact, and OCI data can share object storage.
+- **Build artifacts and OCI**: Artifact Sets store build outputs. The `/v2` endpoint provides an OCI container registry (enabled by default; disable with `[oci].enabled=false`). Git, LFS, Artifact, and OCI data can share object storage.
 - **HTTP API**: Read and write monorepo files, directories, and tags. See the [User Guide](docs/user-guide.md) for the API and workflows.
 - **Security and operations**: Push-token authentication, embedded Vault and SecretRef, webhook notifications, and configuration validation, profiles, and controlled hot reload. See the [Configuration Guide](docs/configuration.md) and [Deployment Guide](docs/deployment.md).
 
@@ -78,7 +79,7 @@ HTTP: `http://127.0.0.1:9000/`. This is a local-only anonymous setup (`push_auth
 
 For local development and tests, see the [Contributing Guide](docs/contributing.md).
 
-For a full mega2 + MegaUI workspace, run `docker compose -f macos-orbstack-megaui-compose.yml up -d --wait` on macOS with OrbStack, or `docker compose -f linux-megaui-compose.yml up -d --wait` on Linux. Both stacks pull their release images from Docker Hub (`genedna/mega2`, `genedna/megaui`, `genedna/megaui-db-init`, `genedna/megaui-collab`), so no sibling `megaui` checkout is needed.
+For a full mega2 + [MegaUI](https://github.com/gitmono-dev/megaui) workspace (Mega2 in `review` mode with Change Lists, plus MegaUI Web at `http://127.0.0.1:7001/en/signin`, Issues, collaborative docs, chat, and Hocuspocus collab at `http://127.0.0.1:7002`), run `docker compose -f macos-orbstack-megaui-compose.yml up -d --wait` on macOS with OrbStack, or `docker compose -f linux-megaui-compose.yml up -d --wait` on Linux. Both stacks pull their release images from Docker Hub (`genedna/mega2`, `genedna/megaui`, `genedna/megaui-db-init`, `genedna/megaui-collab`), so no sibling `megaui` checkout is needed.
 
 ### Stop
 

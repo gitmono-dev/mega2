@@ -4,7 +4,7 @@ English · [中文](architecture.zh.md)
 
 The original Mega was the first-generation monorepo platform; Mega2 is the second-generation engine built for Agents. Its core capabilities are the Monorepo engine and Agent Traces archive. The recommended Agent setup combines Mega2 with [ScorpioFS](https://github.com/gitmono-dev/scorpiofs), which mounts Monorepo paths as a local filesystem, and [Libra](https://libra.tools), which provides Agent version-control workflows and terminal browsing. This document maps Mega2's modules, storage layers, write path, protocol surfaces, and configuration reload flow. It reflects the source in this checkout; inline `src/...` paths point to the relevant implementation.
 
-> **Scope:** the open-source service is deployed in trunk / storage-only mode. It has no Web UI; use Libra's `libra mega2 browser` for interactive browsing. The [User Guide](./user-guide.md) covers repository paths, branches, tags, and push behavior; the [Deployment Guide](./deployment.md) covers installation and operations. This page provides an architecture overview and links to implementation references.
+> **Scope:** Mega2 defaults to standalone `trunk / storage-only` mode (no built-in Web UI; use Libra's `libra mega2 browser` for terminal browsing), and also supports `review` mode (`push_policy = "review"`) with Change Lists and Cedar authorization for full-stack deployments paired with the open-source [MegaUI](https://github.com/gitmono-dev/megaui) web workspace. The [User Guide](./user-guide.md) covers repository paths, branches, tags, and push behavior; the [Deployment Guide](./deployment.md) covers installation and operations. This page provides an architecture overview and links to implementation references.
 
 ## 1. Overview and dependency flow
 

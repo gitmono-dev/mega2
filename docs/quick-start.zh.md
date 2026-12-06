@@ -62,7 +62,7 @@ Monorepo 路径只能推送到 `main`，其它分支以及 Git 客户端发起�
 curl -fsS "http://127.0.0.1:9000/api/v1/blob?path=/project/hello.md"
 ```
 
-在 Swagger UI 中查看 HTTP API，包括 Git Smart HTTP、LFS、产品写入、Tag 和可选 OCI `/v2`：`http://127.0.0.1:9000/swagger-ui`。OpenAPI 文档位于 `/api/openapi.json`。mega2 不提供 Web UI；如需基础的终端目录浏览和 Tag 操作，请在 Libra 工作副本中运行 `libra mega2 browser`。Git clone、fetch、push 仍使用 Git 客户端。
+在 Swagger UI 中查看 HTTP API，包括 Git Smart HTTP、LFS、产品写入、Tag 和 OCI `/v2`：`http://127.0.0.1:9000/swagger-ui`。OpenAPI 文档位于 `/api/openapi.json`。独立运行的 storage-only 服务端不含内置 Web UI；如需基础终端目录浏览与 Tag 操作，请在 Libra 工作副本中运行 `libra mega2 browser`，如需完整浏览器工作区，请使用开源的 [MegaUI](https://github.com/gitmono-dev/megaui) 全栈 Compose（`macos-orbstack-megaui-compose.yml` 或 `linux-megaui-compose.yml`）。Git clone、fetch、push 仍使用 Git 客户端。
 
 ## 示例：在新路径建仓库
 

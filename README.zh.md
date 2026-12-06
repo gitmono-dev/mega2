@@ -10,7 +10,7 @@
 
 第一代 [Mega](https://github.com/web3infra-foundation/mega) 奠定了 monorepo 与 Git 托管平台的基础。**Mega2 是面向 Agent 的第二代引擎**，以 **Monorepo 引擎**和 **Agent Traces 归档（会话与操作轨迹）**为两项核心能力。
 
-Mega2 开源版以 **trunk / storage-only** 模式运行，不提供 Web UI 或 Change List。它负责服务端的 monorepo 存储与 API；交互式浏览可使用 Libra 提供的终端命令。
+Mega2 作为后端服务默认以 **trunk / storage-only** 模式独立运行（无内置 Web UI 或 Change List，终端交互浏览可使用 Libra）。如需包含代码浏览、变更列表（Change List）、Issue、实时协作文档、频道聊天与 Agent 会话的完整浏览器工作区，可将 Mega2（`review` 模式）与开源项目 **[MegaUI](https://github.com/gitmono-dev/megaui)** 配合部署。
 
 从[快速开始](docs/quick-start.zh.md)启动本地实例，再到[文档索引](docs/README.zh.md)查找用户、运维和开发指南。仓库与推送规则见[使用指南](docs/user-guide.zh.md)；贡献流程与检查要求见[贡献指南](docs/contributing.zh.md)。
 
@@ -21,20 +21,21 @@ Mega2 开源版以 **trunk / storage-only** 模式运行，不提供 Web UI 或 
 | 定位 | 面向 AI Agent 的 monorepo 引擎与 Git 托管服务端 |
 | 主页 | [gitmega.ai](https://gitmega.ai) |
 | 语言 | Rust（edition 2024），单个 Cargo 包 `mega2` |
-| 运行模式 | trunk / storage-only：公开主干为 `refs/heads/main` |
+| 运行模式 | 默认 trunk / storage-only（公开主干 `refs/heads/main`）；`review` 模式（`push_policy = "review"`）提供 Change List，用于配合 MegaUI 全栈部署 |
 | 协议与接口 | Git Smart HTTP、只读 SSH、Git LFS、OCI Distribution（`/v2`）、HTTP API |
 | API 文档 | OpenAPI：`/api/openapi.json`；Swagger UI：`/swagger-ui` |
 | 存储 | Postgres 保存元数据；本地文件系统或 S3-compatible 对象存储保存 Git 对象、LFS、产物和镜像 |
 | 镜像 | Docker Hub [`genedna/mega2`](https://hub.docker.com/r/genedna/mega2)，默认 HTTP 端口 `9000` |
-| 不包含 | Web UI、Change List、多分支 monorepo 工作流 |
-| 配套工具 | [Libra](https://libra.tools)（Agent 侧版本控制与终端浏览器）、[ScorpioFS](https://github.com/gitmono-dev/scorpiofs)（monorepo 文件系统挂载） |
+| Web 工作区 | 独立开源项目：[MegaUI](https://github.com/gitmono-dev/megaui)（代码浏览、Change List、Issue、实时协作文档、聊天与 Agent 会话） |
+| 配套工具 | [MegaUI](https://github.com/gitmono-dev/megaui)（开源 Web 工作区）、[Libra](https://libra.tools)（Agent 侧版本控制与终端浏览器）、[ScorpioFS](https://github.com/gitmono-dev/scorpiofs)（monorepo 文件系统挂载） |
 | 许可证 | MIT OR Apache-2.0 |
 
 ## 面向 Agent 的推荐组合
 
-面向 Agent 的 monorepo 开发，最佳实践是配合使用 **Mega2 + ScorpioFS + Libra**：
+面向 Agent 的 monorepo 开发，最佳实践是配合使用 **Mega2 + MegaUI + ScorpioFS + Libra**：
 
 - **Mega2** 提供集中式 monorepo 存储与托管，并支持 Agent Traces 轨迹归档与检索。
+- **[MegaUI](https://github.com/gitmono-dev/megaui)** 提供开源浏览器工作区（代码浏览、Change List、Issue、实时协作文档、频道聊天与 Agent 会话），运行在 Mega2 之上。
 - **[ScorpioFS](https://github.com/gitmono-dev/scorpiofs)** 将远程 monorepo 路径挂载为本地文件系统，供开发工具和 Agent 浏览工作区。
 - **[Libra](https://libra.tools)** 提供 Agent 侧的版本控制工作流，以及连接 Mega2 的终端浏览器命令。
 
@@ -44,7 +45,7 @@ Mega2 开源版以 **trunk / storage-only** 模式运行，不提供 Web UI 或 
 
 ### Monorepo 引擎
 
-Mega2 为 monorepo 提供 trunk-based Git 存储与托管。普通 monorepo 路径以 `refs/heads/main` 为公开主干；Git 客户端不能推送其它分支或 Tag，受支持的 Tag 与目录操作通过 HTTP API 或 Libra 终端浏览器完成。开源版不包含依赖多分支的 Change List。
+Mega2 为 monorepo 提供 trunk-based Git 存储与托管。在默认的 **trunk / storage-only** 模式下，普通 monorepo 路径以 `refs/heads/main` 为公开主干，Git 客户端不能推送其它分支或 Tag，也不启用 Change List；受支持的 Tag 与目录操作可通过 HTTP API 或 Libra 终端浏览器完成。如需浏览器界面与 Change List 评审工作流，可以 **`review` 模式**（`push_policy = "review"`）运行 Mega2 并搭配开源的 [MegaUI](https://github.com/gitmono-dev/megaui) 工作区（见 `*-megaui-compose.yml`）。
 
 Git 元数据存于 Postgres，Git 对象存于本地或 S3-compatible 对象存储。`[monorepo].import_dir`（默认 `/third-party`）下的 ImportRepo 遵循普通 Git 语义，可使用多个分支和客户端 Tag，适合存放需要独立同步的第三方仓库。ImportRepo 接受后续推送（分支与 tag），并可经 `POST /api/v1/import-repo/remove` 清理（需要 push token；`push_auth=none` 的部署在服务器上运行 `mega2 import-repo remove`），见[ImportRepo 生命周期](docs/user-guide.zh.md#26-importrepo-生命周期)。新路径开通与推送规则见[Monorepo 路径策略](docs/user-guide.zh.md#25-monorepo-路径策略与首次使用)。
 
@@ -55,7 +56,7 @@ Traces 是面向 Agent 的会话历史与操作轨迹归档能力。历史会话
 ## 其他能力
 
 - **Git 与大文件**：通过 Git Smart HTTP 执行 clone、fetch、pull 和 push；storage-only 下 SSH 仅支持读取；同时支持 Git LFS。
-- **构建产物与 OCI**：Artifact Sets 用于保存构建产物；启用 `[oci].enabled=true` 后，可通过 `/v2` 使用 OCI 容器镜像仓库。Git、LFS、Artifact 和 OCI 数据可共用对象存储。
+- **构建产物与 OCI**：Artifact Sets 用于保存构建产物；`/v2` 默认提供 OCI 容器镜像仓库（可通过 `[oci].enabled=false` 关闭）。Git、LFS、Artifact 和 OCI 数据可共用对象存储。
 - **HTTP API**：提供 monorepo 文件、目录、Tag 等读写接口；完整接口与行为见[使用指南](docs/user-guide.zh.md)。
 - **安全与运维**：支持 push token、内嵌 Vault 与 SecretRef、Webhook 通知，以及配置校验、Profile 和受控热加载；完整设置见[配置指南](docs/configuration.zh.md)和[部署指南](docs/deployment.zh.md)。
 
@@ -78,7 +79,7 @@ HTTP：`http://127.0.0.1:9000/`。这是仅限本机的匿名设置（`push_auth
 
 本地开发与测试见[贡献指南](docs/contributing.zh.md)。
 
-完整的 mega2 + MegaUI 工作区在 macOS + OrbStack 上运行 `docker compose -f macos-orbstack-megaui-compose.yml up -d --wait`，或在 Linux 上运行 `docker compose -f linux-megaui-compose.yml up -d --wait`。两种栈都从 Docker Hub 拉取发布镜像（`genedna/mega2`、`genedna/megaui`、`genedna/megaui-db-init`、`genedna/megaui-collab`），不再需要同级的 `megaui` 检出。
+完整的 mega2 + [MegaUI](https://github.com/gitmono-dev/megaui) 工作区（mega2 运行在含 Change List 的 `review` 模式，MegaUI Web 位于 `http://127.0.0.1:7001/en/signin`，包含 Issue、实时协作文档、聊天与 `http://127.0.0.1:7002` 协作服务）在 macOS + OrbStack 上运行 `docker compose -f macos-orbstack-megaui-compose.yml up -d --wait`，或在 Linux 上运行 `docker compose -f linux-megaui-compose.yml up -d --wait`。两种栈都从 Docker Hub 拉取发布镜像（`genedna/mega2`、`genedna/megaui`、`genedna/megaui-db-init`、`genedna/megaui-collab`），不再需要同级的 `megaui` 检出。
 
 ### 停止
 

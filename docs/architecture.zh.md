@@ -4,7 +4,7 @@
 
 Mega 是第一代 Monorepo 平台；mega2 是面向 Agent 的第二代引擎，核心能力是 Monorepo 引擎和 Agent Traces 归档。面向 Agent 的推荐实践是配合 [ScorpioFS](https://github.com/gitmono-dev/scorpiofs)（将 Monorepo 挂载为本地文件系统）与 [Libra](https://libra.tools)（Agent 版本控制工作流及终端浏览）。本文描述 mega2 的模块划分、存储分层、写入路径、认证授权与机密管理、协议面挂载、配置与热加载。事实基线是当前 checkout 的源码；代码引用以 `src/...` 内联路径标注。
 
-> **范围：**开源版 mega2 以 trunk / storage-only 模式部署，不提供 Web UI；交互式浏览请使用 Libra 命令 `libra mega2 browser`。[使用指南](./user-guide.zh.md)介绍仓库路径、分支、Tag 和推送行为；[部署指南](./deployment.zh.md)介绍安装与运维。本文概述架构并链接到实现参考。
+> **范围：**mega2 独立部署默认采用 `trunk / storage-only` 模式（不含内置 Web UI，终端浏览请使用 Libra 命令 `libra mega2 browser`），同时支持 `review` 模式（`push_policy = "review"`，含 Change List 与 Cedar 授权）以配合开源的 [MegaUI](https://github.com/gitmono-dev/megaui) Web 工作区全栈部署。[使用指南](./user-guide.zh.md)介绍仓库路径、分支、Tag 和推送行为；[部署指南](./deployment.zh.md)介绍安装与运维。本文概述架构并链接到实现参考。
 
 ## 1. 总览与依赖流向
 
