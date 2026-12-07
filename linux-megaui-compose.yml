@@ -202,6 +202,7 @@ services:
       BETTER_AUTH_URL: http://127.0.0.1:7001
       BETTER_AUTH_TRUSTED_ORIGINS: "http://localhost:7001,http://127.0.0.1:7001"
       BETTER_AUTH_SECRET: mega2-local-website-auth-secret
+      MEGAUI_SYSTEM_ADMIN_EMAILS: ${MEGAUI_SYSTEM_ADMIN_EMAILS:-}
       MEGA2_PUBLIC_BASE_URL: http://127.0.0.1:9000
       MEGA_CODE_DATA_BACKEND: mega2
       MEGA2_INTERNAL_MAIL_BEARER: mega2-local-website-mail-bearer

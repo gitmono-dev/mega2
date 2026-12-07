@@ -998,7 +998,7 @@ ask_site_name() {
 
 ask_admin_emails() {
   while true; do
-    prompt_line "系统管理员邮箱，逗号分隔（直接回车跳过）"
+    prompt_line "系统管理员邮箱，逗号分隔（使用此邮箱注册/登录将自动设为管理员，无需邮件激活；直接回车跳过）"
     if normalize_emails "$PROMPT_REPLY"; then
       ADMIN_EMAILS=$EMAIL_LIST
       return
@@ -1397,9 +1397,9 @@ print_summary() {
         echo "  邮件：${EMAIL_PROVIDER}，发件人 ${EMAIL_FROM}"
       fi
       if [[ -n "$ADMIN_EMAILS" ]]; then
-        echo "  系统管理员邮箱：${ADMIN_EMAILS}"
+        echo "  系统管理员邮箱（自动设为管理员，无需邮件激活）：${ADMIN_EMAILS}"
       else
-        echo "  系统管理员邮箱：未设置"
+        echo "  系统管理员邮箱：未设置（后续新增管理员需邮件验证激活）"
       fi
       if [[ -n "$AI_BASE" ]]; then
         echo "  AI：已设置，模型 ${AI_MODEL}，地址 ${AI_BASE}"
