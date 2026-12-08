@@ -297,7 +297,7 @@ fn spawn_artifact_gc_task(
     token: CancellationToken,
 ) -> Result<Option<JoinHandle<()>>, MegaError> {
     let cfg = ctx.storage.config().artifacts_gc.clone();
-    if !cfg.enable {
+    if !ctx.storage.config().artifacts.enabled || !cfg.enable {
         return Ok(None);
     }
 
@@ -1026,7 +1026,7 @@ pub async fn app(ctx: AppContext, host: String, port: u16) -> Result<Router, Meg
             .merge(lfs_router::routers().with_state(api_state.clone()))
             .nest(
                 "/api/v1",
-                with_traces(api_router::routers(), config.as_ref())
+                review_api_v1(config.as_ref())
                     .with_state(api_state.clone())
                     .route_layer(middleware::from_fn_with_state(
                         api_state.clone(),
@@ -1215,10 +1215,15 @@ fn resolve_session_store_and_origins(
 }
 
 pub(crate) fn storage_only_api_v1(config: &Config) -> OpenApiRouter<MonoApiServiceState> {
-    let router = api_router::storage_only_routers_with_views(false, mount_views(config));
+    let router =
+        api_router::storage_only_routers_with_views(config.artifacts.enabled, mount_views(config));
     let router = api_router::merge_oci_user_tokens(router, mount_oci_user_tokens(config));
     let router = router.merge(crate::api::router::github_sync::routers());
     with_traces(router, config)
+}
+
+fn review_api_v1(config: &Config) -> OpenApiRouter<MonoApiServiceState> {
+    with_traces(api_router::review_routers(config.artifacts.enabled), config)
 }
 
 fn with_traces(
@@ -1244,7 +1249,7 @@ pub(crate) fn build_openapi(config: &Config) -> utoipa::openapi::OpenApi {
     } else {
         OpenApiRouter::with_openapi(ApiDoc::openapi())
             .merge(lfs_router::routers())
-            .nest("/api/v1", with_traces(api_router::routers(), config))
+            .nest("/api/v1", review_api_v1(config))
             .split_for_parts()
             .1
     };
@@ -1262,7 +1267,7 @@ pub(crate) fn storage_only_openapi_doc_with_traces() -> utoipa::openapi::OpenApi
         .nest(
             "/api/v1",
             api_router::merge_traces(
-                api_router::storage_only_routers_with_views(false, false),
+                api_router::storage_only_routers_with_views(true, false),
                 true,
             ),
         )
@@ -1272,14 +1277,14 @@ pub(crate) fn storage_only_openapi_doc_with_traces() -> utoipa::openapi::OpenApi
 
 pub(crate) fn storage_only_openapi_doc(
     include_oci: bool,
-    include_agent_capture: bool,
+    _include_agent_capture: bool,
     include_views: bool,
 ) -> utoipa::openapi::OpenApi {
     let router = OpenApiRouter::with_openapi(ApiDoc::openapi())
         .merge(lfs_router::routers())
         .nest(
             "/api/v1",
-            api_router::storage_only_routers_with_views(include_agent_capture, include_views),
+            api_router::storage_only_routers_with_views(true, include_views),
         );
     let router = if include_oci {
         router.merge(oci_router::routers())
@@ -1294,14 +1299,14 @@ pub(crate) fn storage_only_openapi_doc(
 /// so the surface is keyed on morphology, not only `push_auth`.
 pub(crate) fn trunk_openapi_doc(
     include_oci: bool,
-    include_agent_capture: bool,
+    _include_agent_capture: bool,
     include_views: bool,
 ) -> utoipa::openapi::OpenApi {
     let router = OpenApiRouter::with_openapi(ApiDoc::openapi())
         .merge(lfs_router::routers())
         .nest(
             "/api/v1",
-            api_router::storage_only_routers_with_views(include_agent_capture, include_views),
+            api_router::storage_only_routers_with_views(true, include_views),
         );
     let router = if include_oci {
         router.merge(oci_router::routers())
@@ -2404,6 +2409,33 @@ mod tests {
             without_paths.iter().all(|p| !p.contains("/v2")),
             "include_oci=false must omit /v2: {without_paths:?}"
         );
+    }
+
+    #[test]
+    fn artifact_routes_are_independent_of_oci_in_both_profiles() {
+        for profile in [
+            "config/config-review.toml",
+            "config/config-storage-only.toml",
+        ] {
+            let mut config = load_repo_config_for_openapi(profile);
+            assert!(config.artifacts.enabled);
+            for oci in [false, true] {
+                config.oci.enabled = oci;
+                config.artifacts.enabled = true;
+                let enabled = build_openapi(&config).paths.paths;
+                config.artifacts.enabled = false;
+                let disabled = build_openapi(&config).paths.paths;
+                assert!(enabled.contains_key("/api/v1/repos/{repo}/artifacts/discovery"));
+                for path in enabled.keys() {
+                    assert_eq!(
+                        disabled.contains_key(path),
+                        !path.contains("/artifacts/"),
+                        "{path}"
+                    );
+                }
+                assert_eq!(disabled.keys().any(|path| path.starts_with("/v2")), oci);
+            }
+        }
     }
 
     #[test]

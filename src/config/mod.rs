@@ -136,6 +136,7 @@ impl Config {
                 },
                 ..Default::default()
             },
+            artifacts: Default::default(),
             artifacts_gc: ArtifactGcConfig::default(),
             views: ViewsConfig::default(),
             notification: None,

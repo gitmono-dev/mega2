@@ -11,8 +11,8 @@
 # the pull behavior.
 #
 # mega2 uses host networking so the RustFS endpoint in artifact presigned URLs
-# works for both the server and host clients. MegaUI and collab join the mega2
-# network namespace to keep this an entirely loopback-only evaluation stack.
+# works for both the server and host clients. The API, Web and collab processes bind
+# to host loopback. deploy-local.sh adds an optional Nginx TLS ingress.
 #
 # Access:
 #   mega2 API:       http://127.0.0.1:9000/api/openapi.json
@@ -23,6 +23,14 @@
 # these ports publicly. Use a proper authentication configuration for a shared
 # deployment.
 name: mega2-megaui-linux
+
+# Defaults for the installer when sharing this host over HTTPS.
+x-mega-gateway:
+  image: nginx:stable-alpine
+  ports:
+    web: 8443
+    git: 9443
+    objects: 10443
 
 services:
   postgres:
@@ -121,6 +129,7 @@ services:
       MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY: rustfs_secret
       MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL: http://127.0.0.1:29000
       MEGA_OCI__ENABLED: ${MEGA_OCI__ENABLED:-true}
+      MEGA_ARTIFACTS__ENABLED: ${MEGA_ARTIFACTS__ENABLED:-true}
       MEGA_OAUTH__WEBSITE_API_BASE_URL: http://127.0.0.1:7001
       MEGA_OAUTH__ALLOWED_CORS_ORIGINS: http://localhost:7001,http://127.0.0.1:7001
       MEGA_LOG__PRINT_STD: "true"
@@ -172,7 +181,7 @@ services:
     network_mode: host
     environment:
       MEGA_COLLAB_PORT: "7002"
-      MEGA_COLLAB_BIND: 0.0.0.0
+      MEGA_COLLAB_BIND: 127.0.0.1
       MEGA_COLLAB_QUIET: "1"
       MEGA_COLLAB_INTERNAL_TOKEN: mega2-local-collab-token
       MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED: "1"
@@ -219,7 +228,7 @@ services:
       MEGA_COLLAB_INTERNAL_TOKEN: mega2-local-collab-token
       NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL: ws://127.0.0.1:7002
       PORT: "7001"
-      HOSTNAME: 0.0.0.0
+      HOSTNAME: 127.0.0.1
     healthcheck:
       test: ["CMD-SHELL", "node -e \"fetch('http://127.0.0.1:7001/api/health').then(r => process.exit(r.ok ? 0 : 1)).catch(() => process.exit(1))\""]
       interval: 3s

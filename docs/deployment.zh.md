@@ -17,6 +17,24 @@ mega2 是面向 Agent 的第二代 Mega 引擎，其 Monorepo 服务是核心能
 
 仓库根的 Compose 文件分两类：**正式评估栈**与**测试 / 实验栈**。
 
+### 安装向导与局域网 HTTPS
+
+在本仓执行 `./deploy-local.sh ./macos-orbstack-megaui-compose.yml`。Linux 使用 `./linux-megaui-compose.yml`，纯存储使用同平台的 `*-storage-only-compose.yml`。无参数启动可以交互选择并下载对应配置。启动时可选择简体中文或 English。设置 `MEGA2_DEPLOY_LANG=zh` 或 `en` 可跳过语言菜单。方向键或数字可选择，回车确认，菜单中按 `q` 退出。
+
+1. **部署内容**。选择 MegaUI 工作区或 Git 存储。传入 Compose 文件或模式会预选对应部署。可调整镜像、拉取策略、应用设置和数据卷。进入下一步前，选择是否启用 Mega2 的 OCI Registry（容器镜像仓库）。默认沿用当前配置，官方配置默认启用。启用后使用 Git/API 端口的 `/v2/`。随后可独立选择 Artifact 存储，默认启用。关闭后保留已有制品，停止提供仓库制品 API。已有卷默认保留，清空必须输入 `wipe`。
+2. **访问方式**。默认仅此设备。选择其他设备后，向导读取所选 Compose 中 `x-mega-gateway` 的 Nginx 镜像和 HTTPS 端口，并提示绑定网卡与可选域名。
+3. **确认安装**。核对项目、数据卷及访问地址，可查看明细或返回前两步修改。只有明确确认才应用设置。已有容器的重建和数据清空在确认页默认选中退出。
+
+选择“其他设备”后，选定一张主机 IPv4 网卡，按需输入域名（默认 `-` 使用 IP）。域名需在客户端解析到这张网卡。默认 HTTPS 入口是网页 8443、Git/API 9443 和对象 API 10443；纯存储没有网页入口。可以修改端口。协作使用网页同源的 `/collab`。只有 Nginx 监听选定网卡。对象代理保留签名用的 Host 与路径，并沿用存储权限。
+
+向导在最后确认后才生成私有 CA 和带 IP / 可选 DNS SAN 的 397 天服务器证书。客户端需要通过可信渠道取得并信任输出的 `ca/ca.crt`。CA 私钥保存在本机；Nginx 只挂载服务器证书和对应的私钥。重新运行安装器会沿用该项目 CA 并签发新的服务器证书。证书到期前重新运行即可续签。此流程无需公共 ACME 服务或公网 DNS。配置默认位于 `~/.mega2/secrets/<Compose 项目名>/`，备份时请保护其中私钥和令牌。
+
+共享的 storage-only 栈使用持久化的 `push-token` 文件鉴权。MegaUI 使用 review、网站会话及文档 ACL；已登录工作区用户的文档默认权限仍依照 MegaUI 的现有策略，明确指定的只读角色保持只读。网页和协作镜像需要支持 `MEGA_COLLAB_BROWSER_URL` 和 `MEGA_COLLAB_AUTHZ_URL`。脚本验证内网健康和镜像能力后才启动 Nginx。切回“仅此设备”并确认重建后，安装器关闭本项目的旧入口，可选择保留卷。
+
+本地联调可以先从同一份 MegaUI 源码构建网页、协作和数据库初始化镜像，标记为同一个非 latest 标签。使用 `MEGA2_DEPLOY_PULL_POLICY=missing ./deploy-local.sh ./macos-orbstack-megaui-compose.yml`，在第一步选择「调整镜像」并填入该标签。默认策略为 `always`。
+
+在仓库根目录执行 `./deploy-local.sh --self-test-gateway` 可以离线验证两种系统和两种部署模式的 Compose、证书和端口配置。此检查需要 Docker Compose CLI、Python 3 和 OpenSSL。真实启动还需要可用的 Docker 引擎。
+
 ### 2.1 评估栈（本机试用，推荐入口）
 
 评估栈按平台提供两个变体；两者都从 **Docker Hub 拉取正式发布镜像** `genedna/mega2:latest`（`pull_policy: always`），不构建源码。组件：mega2 + Postgres + Redis + RustFS + `rustfs-init`（自动建 `mega2` 桶）；mega2 在服务启动时自动初始化空 Monorepo，**不需要** `service init` bootstrap。

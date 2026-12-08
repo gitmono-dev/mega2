@@ -2450,6 +2450,7 @@ pub(crate) fn known_fields(path: &str) -> Option<&'static [&'static str]> {
             "mst2",
             "redis",
             "buck",
+            "artifacts",
             "artifacts_gc",
             "views",
             "notification",
@@ -2535,6 +2536,7 @@ pub(crate) fn known_fields(path: &str) -> Option<&'static [&'static str]> {
             "cleanup_interval",
             "completed_retention_days",
         ]),
+        "artifacts" => Some(&["enabled"]),
         "artifacts_gc" => Some(&["enable", "interval_secs", "grace_secs", "batch_limit"]),
         "views" => Some(&[
             "enabled",

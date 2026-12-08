@@ -17,6 +17,24 @@ The default standalone deployment shape is trunk / storage-only (for full-stack 
 
 The Compose files at the repository root fall into two groups: the **official evaluation stack** and the **test / lab stacks**.
 
+### Installer and LAN HTTPS
+
+From this checkout run `./deploy-local.sh ./macos-orbstack-megaui-compose.yml`. On Linux use `./linux-megaui-compose.yml`; for Git storage choose the corresponding `*-storage-only-compose.yml`. Without an argument the installer offers a menu and downloads the selected configuration. Choose Simplified Chinese or English at startup, or set `MEGA2_DEPLOY_LANG=en` or `zh` to skip the language menu. Select with arrow keys or a number, press Enter to confirm, or press q in a menu to exit.
+
+1. **Deployment**. Choose the full MegaUI workspace or Git storage. A supplied file or mode preselects the stack. Images, pull policy, application settings and volume handling can be adjusted here. Before continuing, choose whether to enable the Mega2 OCI Registry. The prompt defaults to the current configuration. Official configurations enable the registry at `/v2/` on the Git/API port. The next prompt independently controls repository artifact storage. It defaults to enabled. Disabling it removes the artifact API and preserves existing objects. Existing volumes default to keep. Wiping requires typing `wipe`.
+2. **Access**. New installations default to this device only. To share, choose a host interface and an optional DNS name. The installer reads the Nginx image and HTTPS ports from `x-mega-gateway` in the selected Compose file.
+3. **Confirm installation**. Review the project, volume action and endpoints. Open the details or return to either earlier step to edit. Changes take effect on explicit confirmation. For container recreation and volume deletion, the default selection is exit.
+
+For access from other devices, select a host IPv4 interface and optionally enter a DNS name (leave the default `-` to use the IP). Clients must resolve that name to the selected interface. The default HTTPS ports are 8443 for Web, 9443 for Git/API and 10443 for the object API. Storage-only deployments omit Web. The installer accepts alternate ports. WebSocket collaboration uses the Web origin at `/collab`. Only Nginx binds the selected interface. The object proxy preserves the signed Host and path and retains the storage access policy.
+
+After confirmation the installer creates a private CA and a 397-day server certificate with the IP and optional DNS name in its SAN. Distribute the displayed `ca/ca.crt` through a trusted channel and trust it on each client. The CA key stays on the host. Nginx mounts only the server certificate and its key. Re-running the installer retains the project CA and issues a new leaf certificate; rerun before expiry to renew it. The procedure works without public DNS or ACME. Protect the keys and tokens when backing up `~/.mega2/secrets/<compose-project>/`.
+
+Shared storage-only deployments authenticate with the persistent `push-token` file. MegaUI uses review mode, website sessions and its existing workspace document ACL, including explicit read-only grants. Web and collab images must support `MEGA_COLLAB_BROWSER_URL` and `MEGA_COLLAB_AUTHZ_URL`. The installer checks private health and image compatibility before opening ingress. To withdraw ingress, rerun the installer, select local access and confirm recreation; select keep to retain data volumes.
+
+For a local integration build, build the Web, collab and database-init images from the same MegaUI checkout using a shared tag other than latest. Set `MEGA2_DEPLOY_PULL_POLICY=missing` before invoking the installer and enter the tag under image settings in step one. The default policy is `always`.
+
+Run `./deploy-local.sh --self-test-gateway` from the repository to validate the Compose, certificate and binding configuration for both platforms and deployment modes. This offline check requires Docker Compose CLI, Python 3 and OpenSSL. Starting the stack requires a Docker engine.
+
 ### 2.1 Evaluation stacks (local trial, recommended entry)
 
 The evaluation stack ships in two platform variants; both pull the **official release image from Docker Hub**, `genedna/mega2:latest` (`pull_policy: always`) — no source build. Components: mega2 + Postgres + Redis + RustFS + `rustfs-init` (creates the `mega2` bucket automatically); mega2 initializes the empty Monorepo during service startup, so **no** `service init` bootstrap is needed.

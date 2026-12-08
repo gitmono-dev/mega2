@@ -23,6 +23,14 @@
 # deployment.
 name: mega2-megaui-macos
 
+# Defaults for the installer when sharing this host over HTTPS.
+x-mega-gateway:
+  image: nginx:stable-alpine
+  ports:
+    web: 8443
+    git: 9443
+    objects: 10443
+
 services:
   postgres:
     image: postgres:18.7-alpine3.24
@@ -115,6 +123,7 @@ services:
       MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL: http://rustfs:9000
       MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL: http://mega2-rustfs.orb.local:9000
       MEGA_OCI__ENABLED: ${MEGA_OCI__ENABLED:-true}
+      MEGA_ARTIFACTS__ENABLED: ${MEGA_ARTIFACTS__ENABLED:-true}
       MEGA_OAUTH__WEBSITE_API_BASE_URL: http://website-next:7001
       MEGA_OAUTH__ALLOWED_CORS_ORIGINS: http://localhost:7001,http://127.0.0.1:7001
       MEGA_LOG__PRINT_STD: "true"

@@ -25,6 +25,9 @@ pub struct Config {
     #[serde(default)]
     pub buck: Option<BuckConfig>,
     pub object_storage: ObjectStorageConfig,
+    /// Repository artifact storage HTTP protocol.
+    #[serde(default)]
+    pub artifacts: ArtifactsConfig,
     /// Background GC for `artifact_objects` rows with no `artifact_set_files` references
     /// (`docs/artifacts-protocol.md` §10.6).
     #[serde(default)]
@@ -665,6 +668,19 @@ impl GithubSyncOperatorToken {
     /// Returns true iff BOTH `binding_id` and `action` are in scope (`OX-03`).
     pub fn authorizes(&self, binding_id: &str, action: GithubSyncOperatorAction) -> bool {
         self.allows_binding(binding_id) && self.allows_action(action)
+    }
+}
+
+/// Enable repository artifact storage by default for existing deployments.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
+#[serde(default)]
+pub struct ArtifactsConfig {
+    pub enabled: bool,
+}
+
+impl Default for ArtifactsConfig {
+    fn default() -> Self {
+        Self { enabled: true }
     }
 }
 

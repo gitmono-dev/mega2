@@ -39,6 +39,14 @@ use crate::{
     jupiter::service::artifact_service::ArtifactService,
 };
 
+pub(crate) fn configured(enabled: bool) -> OpenApiRouter<MonoApiServiceState> {
+    if enabled {
+        routers()
+    } else {
+        OpenApiRouter::new()
+    }
+}
+
 /// Artifact HTTP routes merged under [`crate::api::api_router`] → `/api/v1`.
 ///
 /// `#[utoipa::path(path = ...)]` values are **suffixes only**, relative to

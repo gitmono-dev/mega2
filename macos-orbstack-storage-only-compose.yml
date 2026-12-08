@@ -63,6 +63,13 @@
 # 0.0.0.0 或通过反向代理公开；共享或互联网部署必须改用 token 或 OAuth。
 name: mega2-macos
 
+# Defaults for the installer when sharing this host over HTTPS.
+x-mega-gateway:
+  image: nginx:stable-alpine
+  ports:
+    git: 9443
+    objects: 10443
+
 services:
   postgres:
     image: postgres:18.7-alpine3.24
@@ -161,6 +168,7 @@ services:
       MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL: http://mega2-rustfs.orb.local:9000
       # OCI Distribution surface (/v2): storage-only morphology + this switch.
       MEGA_OCI__ENABLED: "true"
+      MEGA_ARTIFACTS__ENABLED: ${MEGA_ARTIFACTS__ENABLED:-true}
       MEGA_LOG__PRINT_STD: "true"
     command: ["service", "http", "--host", "0.0.0.0", "-p", "8000"]
     volumes:

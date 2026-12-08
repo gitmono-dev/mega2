@@ -676,6 +676,9 @@ fn collect_static_restart_fields(
             .restart_required_fields
             .push("mst2.projection_observation_enabled");
     }
+    if current.artifacts.enabled != candidate.artifacts.enabled {
+        report.restart_required_fields.push("artifacts.enabled");
+    }
     if current.base_dir != candidate.base_dir {
         report.restart_required_fields.push("base_dir");
     }

@@ -52,6 +52,10 @@ pub(crate) fn merge_oci_user_tokens(
 }
 
 pub fn routers() -> OpenApiRouter<MonoApiServiceState> {
+    review_routers(true)
+}
+
+pub(crate) fn review_routers(include_artifacts: bool) -> OpenApiRouter<MonoApiServiceState> {
     OpenApiRouter::new()
         .routes(routes!(life_cycle_check))
         .route("/file/blob/{object_id}", get(get_blob_file))
@@ -67,7 +71,7 @@ pub fn routers() -> OpenApiRouter<MonoApiServiceState> {
         .merge(repo_router::routers())
         .merge(buck_router::routers())
         .merge(admin_router::routers())
-        .merge(artifacts_router::routers())
+        .merge(artifacts_router::configured(include_artifacts))
         .merge(group_router::routers())
         .merge(webhook_router::routers())
 }
@@ -98,6 +102,15 @@ pub fn storage_only_routers() -> OpenApiRouter<MonoApiServiceState> {
 pub fn storage_only_routers_with(
     include_agent_capture: bool,
 ) -> OpenApiRouter<MonoApiServiceState> {
+    // The legacy Agent Capture HTTP surface has been retired.
+    let _ = include_agent_capture;
+    storage_only_routers_with_views(true, false)
+}
+
+pub(crate) fn storage_only_routers_with_views(
+    include_artifacts: bool,
+    include_views: bool,
+) -> OpenApiRouter<MonoApiServiceState> {
     let router = OpenApiRouter::new()
         .routes(routes!(life_cycle_check))
         .route("/file/blob/{object_id}", get(get_blob_file))
@@ -107,18 +120,7 @@ pub fn storage_only_routers_with(
         .merge(preview_router::storage_only_write_routers())
         .merge(import_repo_router::routers())
         .merge(tag_router::routers())
-        .merge(artifacts_router::routers());
-    // The legacy Capture HTTP surface is retired (MTR-26): no routes are
-    // mounted for it in any profile.
-    let _ = include_agent_capture;
-    router
-}
-
-pub(crate) fn storage_only_routers_with_views(
-    include_agent_capture: bool,
-    include_views: bool,
-) -> OpenApiRouter<MonoApiServiceState> {
-    let router = storage_only_routers_with(include_agent_capture);
+        .merge(artifacts_router::configured(include_artifacts));
     if include_views {
         router.merge(view_router::routers())
     } else {
