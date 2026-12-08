@@ -35,20 +35,39 @@ apply_stack() {
   reset_builder_env
   run_builder "$TMP_DIR/config.json" "$TMP_DIR/test-override.yml" >/dev/null || return 1
   EXTRA_COMPOSE_FILE="$TMP_DIR/test-override.yml"
-  docker_compose config --format json | python3 -c 'import json,sys; env=json.load(sys.stdin)["services"]["mega2"]["environment"]; print("OCI=" + env["MEGA_OCI__ENABLED"], "ARTIFACTS=" + env["MEGA_ARTIFACTS__ENABLED"])'
+  docker_compose config --format json | python3 -c 'import json,sys
+cfg=json.load(sys.stdin)
+mega2=cfg["services"]["mega2"]
+env=mega2["environment"]
+print("OCI=" + env["MEGA_OCI__ENABLED"], "ARTIFACTS=" + env["MEGA_ARTIFACTS__ENABLED"])
+vols={s: [{"type": v["type"], "source": v.get("source"), "target": v["target"]} for v in (cfg["services"][s].get("volumes") or [])] for s in ("rustfs", "postgres", "redis", "mega2")}
+print("APPLY_VOLUMES=" + json.dumps(vols, sort_keys=True))
+print("APPLY_SSH=" + ":".join([
+  sys.argv[1],
+  sys.argv[2],
+  sys.argv[3],
+  ",".join(str(x) for x in (mega2.get("command") or [])),
+  str(env.get("MEGA_GIT__SSH_RECEIVE_PACK", "")),
+]))' "${SSH_ENABLED:-}" "${PORT_SSH:-}" "${GW_SSH:-}"
+  printf 'APPLY_TEST_ACCOUNT=%s:%s:%s:%s:%s:%s\\n' \
+    "${TEST_ACCOUNT_ENABLED:-}" "${FEISHU_ENABLED:-}" "${TEST_USER:-}" "${TEST_EMAIL:-}" \
+    "$([[ -n "${TEST_PASSWORD:-}" ]] && echo 1 || echo 0)" \
+    "$([[ -n "${TEST_SSH_PUBKEY:-}" ]] && echo 1 || echo 0)"
   printf 'APPLY %s %s %s %s %s %s %s %s\\n' "$MODE" "$ACCESS" "$VOLUME_ACTION" "$IMAGE_MEGA2" "$DEPLOY_PULL_POLICY" "${GW_GIT:-}" "$DOMAIN" "$GATEWAY_IMAGE"
 }
 main "$@"
 """
 
 
-def run_terminal(work, arg, keys, existing=False, term="dumb", pipe=False, language="zh", preset=False):
+def run_terminal(work, arg, keys, existing=False, term="dumb", pipe=False, language="zh", preset=False, extra_env=None):
     pid, fd = pty.fork()
     if pid == 0:
         env = dict(os.environ, TERM=term, NO_COLOR="1", WIZARD_ROOT=str(ROOT),
                    WIZARD_OS="macos" if sys.platform == "darwin" else "linux",
                    WIZARD_EXISTING=str(int(existing)), MEGA2_DEPLOY_DIR=str(work / "state"),
                    MEGA2_DEPLOY_PULL_POLICY="always")
+        if extra_env:
+            env.update(extra_env)
         env["MEGA2_DEPLOY_LANG"] = language if preset else ""
         if pipe:  # curl | bash leaves stdin occupied. The wizard must read /dev/tty.
             os.dup2(os.open(os.devnull, os.O_RDONLY), 0)
@@ -217,6 +236,175 @@ class WizardTests(unittest.TestCase):
             ("切换部署内容将放弃", "2\n"), ("部署设置", "\n"), ("是否启用 Mega2 OCI Registry", "\n"), ("是否启用 Artifact 存储", "\n"), ("哪些设备可以连接", "q\n")])
         self.assertIn("Git 存储  ·", result)
         self.assertNotIn("APPLY ", result)
+
+    def test_english_custom_volume_directories(self):
+        import json as _json
+        data_root = self.work / "data-root"
+        custom_rustfs = self.work / "fast-rustfs"
+        result = self.run_ui(self.web, [
+            ("Deployment settings", "4\n"),
+            ("Host volume directories", "2\n"),
+            ("Host data root directory", str(data_root) + "\n"),
+            ("Host volume directories", "3\n"),
+            ("RustFS host volume directory", str(custom_rustfs) + "\n"),
+            ("Host volume directories", "\n"),
+            ("Deployment settings", "\n"),
+            ("Enable Mega2 OCI Registry", "\n"),
+            ("Enable Artifact storage", "\n"),
+            ("Which devices can connect?", "\n"),
+            ("Apply these settings?", "4\n"),
+            ("Apply these settings?", "\n"),
+        ], language="en")
+        body = result[result.index("Local deployment"):]
+        self.assertNotRegex(body, r"[\u4e00-\u9fff]")
+        self.assertIn("Configuration details", body)
+        self.assertIn(str(custom_rustfs), body)
+        self.assertFalse(data_root.exists(), "wizard created host dirs before confirmation")
+        self.assertFalse(custom_rustfs.exists(), "wizard created rustfs dir before confirmation")
+        line = next(l for l in body.splitlines() if l.startswith("APPLY_VOLUMES="))
+        vols = _json.loads(line.split("=", 1)[1])
+        self.assertEqual(vols["rustfs"], [{"type": "bind", "source": str(custom_rustfs), "target": "/data"}])
+        self.assertEqual(vols["postgres"], [{"type": "bind", "source": str(data_root / "postgres"), "target": "/var/lib/postgresql"}])
+        self.assertEqual(vols["redis"], [{"type": "bind", "source": str(data_root / "redis"), "target": "/data"}])
+        self.assertEqual(vols["mega2"], [{"type": "bind", "source": str(data_root / "mega2"), "target": "/var/lib/mega2"}])
+
+    def test_volume_env_overrides_and_partial_default(self):
+        import json as _json
+        data_root = self.work / "env-root"
+        custom_pg = self.work / "env-pg"
+        result = self.run_ui(self.storage, [
+            ("部署设置", "\n"),
+            ("是否启用 Mega2 OCI Registry", "\n"),
+            ("是否启用 Artifact 存储", "\n"),
+            ("哪些设备可以连接", "\n"),
+            ("应用这些设置", "\n"),
+        ], extra_env={
+            "MEGA2_DATA_DIR": str(data_root),
+            "MEGA2_POSTGRES_DIR": str(custom_pg),
+            "MEGA2_MEGA2_DATA_DIR": "default",
+        })
+        self.assertFalse(data_root.exists())
+        line = next(l for l in result.splitlines() if l.startswith("APPLY_VOLUMES="))
+        vols = _json.loads(line.split("=", 1)[1])
+        self.assertEqual(vols["rustfs"], [{"type": "bind", "source": str(data_root / "rustfs"), "target": "/data"}])
+        self.assertEqual(vols["postgres"], [{"type": "bind", "source": str(custom_pg), "target": "/var/lib/postgresql"}])
+        self.assertEqual(vols["redis"], [{"type": "bind", "source": str(data_root / "redis"), "target": "/data"}])
+        self.assertEqual(vols["mega2"], [{"type": "volume", "source": "mega2-data", "target": "/var/lib/mega2"}])
+
+    def test_english_test_account_and_ssh_wizard(self):
+        pubkey = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA alice@example.com"
+        result = self.run_ui(self.web, [
+            ("Deployment settings", "3\n"),
+            ("MegaUI settings", "8\n"),
+            ("Test account settings", "3\n"),
+            ("Test username (Cedar & Git principal)", "alice\n"),
+            ("Test account settings", "4\n"),
+            ("Test account email", "alice@example.com\n"),
+            ("Test account settings", "5\n"),
+            ("Test account password", "secret1234\n"),
+            ("Test account settings", "6\n"),
+            ("SSH public key (path", pubkey + "\n"),
+            ("Test account settings", "1\n"),
+            ("MegaUI settings", "9\n"),
+            ("Git SSH service settings", "3\n"),
+            ("SSH port (1024-65535)", "2225\n"),
+            ("Git SSH service settings", "1\n"),
+            ("MegaUI settings", "1\n"),
+            ("Deployment settings", "\n"),
+            ("Enable Mega2 OCI Registry", "\n"),
+            ("Enable Artifact storage", "\n"),
+            ("Which devices can connect?", "2\n"),
+            ("Local IPv4 address for Nginx", "\n"),
+            ("Domain name", "\n"),
+            ("Customize external Nginx ports?", "y\n"),
+            ("Web HTTPS", "\n"),
+            ("Git/API HTTPS", "\n"),
+            ("Object HTTPS", "\n"),
+            ("Git SSH [", "2226\n"),
+            ("Apply these settings?", "\n"),
+        ], language="en", preset=True)
+        body = result.split("OCI=", 1)[0]
+        self.assertNotRegex(body, r"[\u4e00-\u9fff]")
+        ta = next(l for l in result.splitlines() if l.startswith("APPLY_TEST_ACCOUNT="))
+        ssh = next(l for l in result.splitlines() if l.startswith("APPLY_SSH="))
+        self.assertEqual(ta, "APPLY_TEST_ACCOUNT=true:0:alice:alice@example.com:1:1")
+        self.assertTrue(ssh.startswith("APPLY_SSH=true:12222:2226:"), ssh)
+        self.assertIn("service,multi,http,ssh,", ssh)
+        self.assertTrue(ssh.endswith(":true"), ssh)
+
+    def test_feishu_compose_disables_test_account(self):
+        feishu = self.work / "feishu.yml"
+        feishu.write_text(self.web.read_text().replace(
+            "      MEGA_SITE_NAME:",
+            '      FEISHU_APP_ID: "cli_test"\n      MEGA_SITE_NAME:',
+        ))
+        result = self.run_ui(feishu, [
+            ("部署设置", "\n"),
+            ("是否启用 Mega2 OCI Registry", "\n"),
+            ("是否启用 Artifact 存储", "\n"),
+            ("哪些设备可以连接", "\n"),
+            ("应用这些设置", "\n"),
+        ])
+        ta = next(l for l in result.splitlines() if l.startswith("APPLY_TEST_ACCOUNT="))
+        ssh = next(l for l in result.splitlines() if l.startswith("APPLY_SSH="))
+        self.assertTrue(ta.startswith("APPLY_TEST_ACCOUNT=false:1:"), ta)
+        self.assertTrue(ssh.startswith("APPLY_SSH=true:2222::"), ssh)
+        self.assertIn("service,multi,http,ssh,", ssh)
+
+    def test_storage_only_ssh_opt_in_keeps_receive_pack_false(self):
+        result = self.run_ui(self.storage, [
+            ("部署设置", "3\n"),
+            ("Git 存储应用设置", "3\n"),
+            ("Git SSH 服务配置", "2\n"),
+            ("Git SSH 服务配置", "3\n"),
+            ("SSH 端口（1024–65535）", "2227\n"),
+            ("Git SSH 服务配置", "1\n"),
+            ("Git 存储应用设置", "1\n"),
+            ("部署设置", "\n"),
+            ("是否启用 Mega2 OCI Registry", "\n"),
+            ("是否启用 Artifact 存储", "\n"),
+            ("哪些设备可以连接", "\n"),
+            ("应用这些设置", "\n"),
+        ])
+        ta = next(l for l in result.splitlines() if l.startswith("APPLY_TEST_ACCOUNT="))
+        ssh = next(l for l in result.splitlines() if l.startswith("APPLY_SSH="))
+        self.assertTrue(ta.startswith("APPLY_TEST_ACCOUNT=false:0:"), ta)
+        self.assertTrue(ssh.startswith("APPLY_SSH=true:2227::"), ssh)
+        self.assertIn("service,multi,http,ssh,", ssh)
+        self.assertTrue(ssh.endswith(":false"), ssh)
+
+    def test_test_account_env_overrides_and_disable(self):
+        disabled = self.run_ui(self.web, [
+            ("部署设置", "\n"),
+            ("是否启用 Mega2 OCI Registry", "\n"),
+            ("是否启用 Artifact 存储", "\n"),
+            ("哪些设备可以连接", "\n"),
+            ("应用这些设置", "\n"),
+        ], extra_env={"MEGA2_TEST_ACCOUNT": "false", "MEGA2_SSH_ENABLED": "false"})
+        ta_off = next(l for l in disabled.splitlines() if l.startswith("APPLY_TEST_ACCOUNT="))
+        ssh_off = next(l for l in disabled.splitlines() if l.startswith("APPLY_SSH="))
+        self.assertTrue(ta_off.startswith("APPLY_TEST_ACCOUNT=false:0:"), ta_off)
+        self.assertTrue(ssh_off.startswith("APPLY_SSH=false:::"), ssh_off)
+        self.assertNotIn("multi", ssh_off)
+
+        configured = self.run_ui(self.web, [
+            ("部署设置", "\n"),
+            ("是否启用 Mega2 OCI Registry", "\n"),
+            ("是否启用 Artifact 存储", "\n"),
+            ("哪些设备可以连接", "\n"),
+            ("应用这些设置", "\n"),
+        ], extra_env={
+            "MEGA2_TEST_USER": "devuser",
+            "MEGA2_TEST_EMAIL": "dev@example.com",
+            "MEGA2_TEST_PASSWORD": "password123",
+            "MEGA2_SSH_PORT": "2228",
+        })
+        ta_on = next(l for l in configured.splitlines() if l.startswith("APPLY_TEST_ACCOUNT="))
+        ssh_on = next(l for l in configured.splitlines() if l.startswith("APPLY_SSH="))
+        self.assertEqual(ta_on, "APPLY_TEST_ACCOUNT=true:0:devuser:dev@example.com:1:0")
+        self.assertTrue(ssh_on.startswith("APPLY_SSH=true:2228::"), ssh_on)
+        self.assertIn("service,multi,http,ssh,", ssh_on)
+        self.assertTrue(ssh_on.endswith(":true"), ssh_on)
 
 
 if __name__ == "__main__":
