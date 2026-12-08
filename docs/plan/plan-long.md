@@ -1145,9 +1145,9 @@ Mega workspace crate 审计表（15 个 Rust crate + 前端与非 Rust 资产）
 | PT-03 | Git 协议兼容性与 LFS 收尾 | P0 | 部分完成 | auth 上下文、delete-only push、SSH per-channel state、capability truth table、LFS 路径/认证边界已交付；**repo/path 级 push ACL / Cedar 三态 push 门**已由 [`plan-20260812.md`](plan-20260812.md)（REL-01 UN-02/UN-03/UN-13）交付；FastCDC Media 与 receive-pack report-status/CAS 已由 [`plan-20260901.md`](plan-20260901.md) 交付；仍缺 streaming pkt-line 与完整 CLI 故障/并发矩阵 | `mega/mono/src/git_protocol/`、`mega/ceres/src/transport/` | 无 | 2026-08-03 |
 | PT-04 | Git 协议集成测试夹具与真实 CLI 兼容矩阵 | P0 | 实施中 | `plan-20260803.md` 已交付 HTTP `pull`、`anonymous_access=false` 真实客户端拒绝、HTTP LFS 往返、cargo-native SSH clone/pull/push 与坏密钥拒绝矩阵并接入 CI；Mega 夹具审计结论 NO-GO（`DEFER-GM-03`，`docs/refactoring/mega-git-fixtures-audit.md`）；剩余 `DEFER-GM-01/02/04/05`（ImportRepo 矩阵、pure SSH LFS、shell SSH 广度 CI、missing-repo 探针）为 follow-up | `mega/tests/{data,diff,objects,refs,scripts}` | [plan-20260803.md](plan-20260803.md)（GM-* / GM-R1） | 2026-08-12 |
 | PT-05 | ceres/bus 事件总线与 infra 基础设施归位 | P1 | 已验证 | `TransportRuntime`/`TransportEvent`/`ApplicationEventHandler` 未移植；cache 已并入 api_service，pack_decode/pack_stream 逻辑散落 | `mega/ceres/src/bus/`、`mega/ceres/src/infra/` | 无 | 2026-07-27 |
-| PT-06 | Orion Server 构建控制面移植 | P1 | 已验证 | 整体缺失；mega2 仅保留消费侧 API 面（buck/artifacts/build_trigger router）与 bellatrix 客户端 | `mega/orion-server/`、`mega/mono/src/api` 的 orion_runner_router | 无 | 2026-07-27 |
-| PT-07 | Orion 构建执行 Agent 移植 | P1 | 已验证 | runner（ws 客户端、buck_controller、disk/repo 管理）整体缺失 | `mega/orion/` | 无 | 2026-07-27 |
-| PT-08 | Orion Scheduler、VM 弹性调度与客户端 API 面补齐 | P2 | 已验证 | scheduler 与 orion-scheduler-client 未移植；bellatrix 仅覆盖 build dispatch，完整 OrionBuildClient API 面未核对 | `mega/orion-scheduler/`、`mega/clients/` | 无 | 2026-07-27 |
+| PT-06 | Orion Server 构建控制面移植 | P1 | 已替代 | 整体已替代：`mega2` 已通过 `m20260912_000100_drop_orion_build_tables.rs` 删除构建表，移除 `src/bellatrix/` 与 `build_trigger_router`，并在 `src/config/validate.rs:4552-4564` 对 `[build]`/`[orion_server]` 实施 fail-closed 拒启；构建控制面由独立仓库 `orion2` 承接，本仓仅保留消费/回调契约（HMAC V2 CL Webhook、`PUT /api/v1/cl/{link}/checks/ci` 与 `GET /api/v1/cl/{link}/ci-authz`） | `mega/orion-server/`（历史对照，已不再移植） | 无（已替代） | 2026-12-09 |
+| PT-07 | Orion 构建执行 Agent 移植 | P1 | 已替代 | 整体已替代：runner 已由 `orion2/crates/orion-worker`（`WK-01..38`）承接，不在 `mega2` 实现 | `mega/orion/`（历史对照，已不再移植） | 无（已替代） | 2026-12-09 |
+| PT-08 | Orion Scheduler、VM 弹性调度与客户端 API 面补齐 | P2 | 已替代 | 整体已替代：scheduler、VM 池与完整构建客户端面已由 `orion2` `PT-07`/`PT-08` 及 `MegaUI` BFF 承接，不在 `mega2` 恢复 `orion_scheduler_client` | `mega/orion-scheduler/`、`mega/clients/`（历史对照，已不再移植） | 无（已替代） | 2026-12-09 |
 | PT-09 | 通知与邮件能力对齐收尾 | P2 | 实施中 | **本仓出站只剩 generic webhook**（`[notification.webhook]`；外加无关的 `[storage_events]`）。SMTP / Slack / in-app inbox / website-mail 客户端已拆除（[`plan-20260919.md`](plan-20260919.md)）。剩余：build 完成触发器、次渠道 retry（`DEFER-IT-10`）、真实多进程/多实例黑盒矩阵（对象改为 webhook，不在 60919 实现） | `mega/mono/src/notification/` | [`plan-20260731.md`](plan-20260731.md)（MN-01..MN-06）；[`plan-20260802.md`](plan-20260802.md)（WE-* / DEP-06）；[`plan-20260919.md`](plan-20260919.md)（出站拆除） | 2026-09-19 |
 | PT-10 | 配置体系与 SecretRef 收尾 | P2 | 实施中 | 对象存储与 Redis SecretRef、`[oauth]`、跨 source/profile diagnostics 和首批热加载黑盒均已落地；剩余为真实消费者订阅清单、跨 await 生命周期审计与持续扩展，而非启动顺序改造 | `mega/common/src/config`（基线对照） | [`plan-20260731.md`](plan-20260731.md)（AU-02；`[oauth]`） | 2026-08-03 |
 | PT-11 | Vault 安全工程收尾 | P2 | 实施中 | file 持久化 audit sink、可选 fail-closed、backup/restore、unseal share rekey 已交付；仍缺 KEK 轮换（无 RustyVault 原语）、异地/HTTP audit sink、外部托管 root recovery 与格式版本策略；**依赖形态**（vendored → crates.io `libvault` 0.3.0 + UN-31 只读模式集成层重建）已由 [`plan-20260820.md`](plan-20260820.md) 于 2026-08-21 交付，本 PT 安全收尾缺口不变 | `mega/vault/`（基线对照） | [`plan-20260820.md`](plan-20260820.md)（依赖形态；非 KEK/审计 sink） | 2026-08-21 |
@@ -1186,6 +1186,7 @@ Mega workspace crate 审计表（15 个 Rust crate + 前端与非 Rust 资产）
 
 - protocol.md、config.md 记录的残余清单全部关闭或有最小范围豁免与可验证 invariant。
 - 故障注入（malformed pkt-line、坏 TOML、损坏 HEAD、失效路径）均产生稳定、可操作的错误而不终止进程。
+- 共享 `git-internal` Pack/Tree 解码（`GM-X-03`）须拒绝变长整数 `shift >= 64` 溢出、拒绝未验证 `expected_size` 先行预分配内存（改用有界增量 inflate）、淘汰 `TreeItem::from_bytes` 残余 `unwrap()` 并严格拒收空/`.`/`..`/`/`/`.git` 树条目名，且与 `Libra` 统一固定至修复后版本（`grit@98c4decabb`、`dolt@d5b86ad5b3`、`lore@bd267209b2`，E5）。
 
 ### SB-02：凭据与 secret 边界持续收敛
 
@@ -1206,6 +1207,7 @@ Mega workspace crate 审计表（15 个 Rust crate + 前端与非 Rust 资产）
 
 - 本仓无 SMTP/`mail.password` / website-mail 配置面；webhook 与其它 secret 缺失时 fail-closed 且错误不回显值。
 - 活进程脱敏门禁覆盖 DB、Redis、对象存储与 `[notification.webhook]` 等现行凭据类。
+- `[notification.webhook]` 除禁止 HTTP 重定向（`Policy::none()`）外，须在投递前对解析目标默认拒绝环回/私网/link-local 地址，仅允许显式运维 `allowlist` 放行且不回显目标 URL 或 Bearer token（`treeverse/lakeFS@a6d4f1345` GHSA-223c-qwgx-wwcg，E4）。
 
 ### SB-03：测试门禁、Docker 测试栈与 CI 可信度
 
@@ -2147,7 +2149,7 @@ flowchart TD
 
 ### 已替代
 
-- 当前无 PT 被替代。若未来合并移植项，保留原 ID，并在此记录替代 PT 与理由。
+- **`PT-06 / PT-07 / PT-08`（Orion 构建控制面、执行 Agent 与 Scheduler/VM 池，2026-12-09 收口核验）**：已由独立仓库 `orion2`（及 `MegaUI` BFF）整体替代。`mega2` 已通过 `m20260912_000100_drop_orion_build_tables.rs` 删除构建表，移除 `src/bellatrix/` 与 `build_trigger_router`，并在 `src/config/validate.rs:4552-4564` 对 `[build]`/`[orion_server]` 实施 fail-closed 拒启；防回退判据为严禁在 `mega2` 重新引入 `bellatrix` 或构建任务调度状态，跨仓契约收敛于 HMAC V2 CL Webhook、`PUT /api/v1/cl/{link}/checks/ci` 与 `GET /api/v1/cl/{link}/ci-authz`。
 
 ### 不采纳
 
