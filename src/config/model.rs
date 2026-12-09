@@ -688,6 +688,13 @@ fn default_oci_enabled() -> bool {
     true
 }
 
+/// Default per-request OCI upload body limit (1 GiB).
+pub const DEFAULT_OCI_MAX_UPLOAD_CHUNK_BYTES: u64 = 1024 * 1024 * 1024;
+
+fn default_oci_max_upload_chunk_bytes() -> u64 {
+    DEFAULT_OCI_MAX_UPLOAD_CHUNK_BYTES
+}
+
 /// OCI Distribution (container registry) settings (ADR-DR-01).
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct OciConfig {
@@ -701,6 +708,19 @@ pub struct OciConfig {
     /// `false`. Does not change whether `/v2` accepts `access_token`.
     #[serde(default)]
     pub accept_user_tokens: bool,
+    /// Largest body accepted by one blob upload request (PATCH chunk,
+    /// monolithic `POST ?digest=`, or trailing body on the completing PUT).
+    /// The body is buffered in memory, so this also bounds per-request
+    /// memory. Default 1 GiB; must be greater than 0. Restart-required.
+    #[serde(default = "default_oci_max_upload_chunk_bytes")]
+    pub max_upload_chunk_bytes: u64,
+}
+
+impl OciConfig {
+    /// [`Self::max_upload_chunk_bytes`] as a `usize` body limit.
+    pub fn max_upload_chunk(&self) -> usize {
+        usize::try_from(self.max_upload_chunk_bytes).unwrap_or(usize::MAX)
+    }
 }
 
 impl Default for OciConfig {
@@ -708,6 +728,7 @@ impl Default for OciConfig {
         Self {
             enabled: default_oci_enabled(),
             accept_user_tokens: false,
+            max_upload_chunk_bytes: default_oci_max_upload_chunk_bytes(),
         }
     }
 }

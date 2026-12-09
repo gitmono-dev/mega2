@@ -123,6 +123,8 @@ curl -s http://127.0.0.1:9000/v2/project/alpine/tags/list
 
 仓库写入与 `git.push_auth` 共用同一道闸门——本评估栈为匿名。blob 与 manifest 与其它数据一样落在 RustFS 对象存储里。若要把仓库暴露给其它机器，默认的 Docker 客户端不再接受纯 HTTP：请在前面加 TLS，或把该主机加入客户端的 `insecure-registries`。
 
+单个 blob 上传请求的大小受 `oci.max_upload_chunk_bytes` 限制（默认 1 GiB，修改后需重启）。Docker 默认把一整层放进一个请求上传，超过该值的镜像层会以 `SIZE_INVALID` 被拒绝；调大该值时，前置反向代理的请求体上限也不能比它小。字段说明见[配置](./configuration.zh.md)。
+
 ## 用预签名 URL 上传和下载构建产物
 
 编译产物、发布包等二进制以 **Artifact Set** 的形式存放在 `/api/v1/repos/{repo}/artifacts` 下。流程是 discovery → batch → commit 三步，字节传输走**预签名（presigned）**：mega2 只处理元数据并签发限时（1 小时）的 S3 URL——客户端直接对对象存储（这里是 RustFS）上传/下载字节，不经过 mega2 中转。

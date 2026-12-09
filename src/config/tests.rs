@@ -123,6 +123,36 @@ fn oci_enabled_by_default_in_review_and_storage_only() {
 }
 
 #[test]
+fn oci_max_upload_chunk_defaults_to_1gib_and_is_configurable() {
+    let default = crate::config::OciConfig::default();
+    assert_eq!(default.max_upload_chunk_bytes, 1024 * 1024 * 1024);
+    assert_eq!(default.max_upload_chunk(), 1024 * 1024 * 1024);
+
+    let omitted: crate::config::OciConfig =
+        toml::from_str("enabled = true").expect("parse [oci] without max_upload_chunk_bytes");
+    assert_eq!(omitted.max_upload_chunk_bytes, 1024 * 1024 * 1024);
+
+    let configured: crate::config::OciConfig =
+        toml::from_str("max_upload_chunk_bytes = 4294967296").expect("parse custom limit");
+    assert_eq!(configured.max_upload_chunk_bytes, 4 * 1024 * 1024 * 1024);
+    assert!(
+        validate::known_fields("oci")
+            .expect("oci schema")
+            .contains(&"max_upload_chunk_bytes")
+    );
+
+    let mut config = valid_config();
+    config.oci.max_upload_chunk_bytes = 64 * 1024 * 1024;
+    config.validate().expect("positive upload limit is valid");
+    config.oci.max_upload_chunk_bytes = 0;
+    let err = config.validate().expect_err("zero upload limit rejected");
+    assert!(
+        err.to_string().contains("oci.max_upload_chunk_bytes"),
+        "{err}"
+    );
+}
+
+#[test]
 fn storage_events_known_fields() {
     assert!(
         validate::known_fields("")

@@ -11,9 +11,9 @@ use super::{
     ArtifactGcConfig, BOT_AUTH_MAX_SKEW_SECS, BOT_AUTH_MIN_HMAC_SECRET_BYTES, BlameConfig,
     BuckConfig, CI_CHECKS_MIN_HMAC_SECRET_BYTES, CI_CHECKS_MIN_NONCE_RETENTION_SECS, CedarConfig,
     CiChecksConfig, Config, DbConfig, GitConfig, GithubSyncConfig, LFSConfig, LogConfig,
-    MonoConfig, MonoObjectFormat, Mst2Config, NotificationConfig, OAuthConfig, PackConfig,
-    ParsedCidr, PushAuth, PushPolicy, RedisConfig, TracesConfig, VAULT_AUDIT_SINKS, VaultConfig,
-    WEBHOOK_DELIVERY_LEASE_MARGIN_SECS, WEBHOOK_DELIVERY_MAX_MAX_IN_FLIGHT,
+    MonoConfig, MonoObjectFormat, Mst2Config, NotificationConfig, OAuthConfig, OciConfig,
+    PackConfig, ParsedCidr, PushAuth, PushPolicy, RedisConfig, TracesConfig, VAULT_AUDIT_SINKS,
+    VaultConfig, WEBHOOK_DELIVERY_LEASE_MARGIN_SECS, WEBHOOK_DELIVERY_MAX_MAX_IN_FLIGHT,
     WEBHOOK_DELIVERY_MAX_REDRIVE_AGE_SECS, WEBHOOK_DELIVERY_MAX_TOTAL_DEADLINE_SECS,
     WEBHOOK_DELIVERY_MIN_MAX_IN_FLIGHT, WEBHOOK_DELIVERY_MIN_REDRIVE_AGE_SECS,
     WEBHOOK_DELIVERY_MIN_TOTAL_DEADLINE_SECS, WebhookDeliveryConfig, normalize_token_path,
@@ -154,9 +154,19 @@ impl Config {
         validate_ci_checks_config(&self.ci_checks)?;
         validate_webhook_delivery_config(&self.webhook_delivery)?;
         validate_bot_auth_config(self)?;
+        validate_oci_config(&self.oci)?;
 
         Ok(())
     }
+}
+
+fn validate_oci_config(config: &OciConfig) -> Result<(), MegaError> {
+    if config.max_upload_chunk_bytes == 0 {
+        return Err(MegaError::Other(
+            "oci.max_upload_chunk_bytes must be greater than 0".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 fn validate_bot_auth_config(config: &Config) -> Result<(), MegaError> {
@@ -2566,7 +2576,7 @@ pub(crate) fn known_fields(path: &str) -> Option<&'static [&'static str]> {
             "ssh_receive_pack",
         ]),
         "git.push_tokens" => Some(&["name", "token", "paths"]),
-        "oci" => Some(&["enabled", "accept_user_tokens"]),
+        "oci" => Some(&["enabled", "accept_user_tokens", "max_upload_chunk_bytes"]),
         "agent_capture" => Some(&[
             "enabled",
             "tenant_id",

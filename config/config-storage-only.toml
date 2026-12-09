@@ -387,8 +387,13 @@ token = "${file:/run/secrets/mega2-push-token}"
 # the [[git.push_tokens]] below via Basic auth (docker login -u any -p <token>).
 # 场景:本文件即 storage-only 形态(push_auth 已显式),启用 /v2 面只需这一个开关.
 # 拉取跟随 anonymous_access;推送用下方 push_tokens 走 Basic 认证.
+# max_upload_chunk_bytes caps one blob upload request body (default 1 GiB,
+# restart-required; docker push sends each layer as one PATCH).
+# max_upload_chunk_bytes 限制单个 blob 上传请求体(默认 1 GiB,需重启生效;
+# docker push 每层一次 PATCH,即单层上限).
 [oci]
 enabled = true
+# max_upload_chunk_bytes = 1073741824
 
 # Storage-only committed-write outbound events (plan-20260912). Disabled
 # placeholder: do not enable in this tracked file. Enabling requires

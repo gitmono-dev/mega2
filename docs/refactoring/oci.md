@@ -17,7 +17,7 @@
 | `GET`/`HEAD` | `/v2/{name}/blobs/{digest}` | `200` / `206` | 单区间 `Range` → 206；多区间/`If-Range` 忽略按全量 200 |
 | `DELETE` | `/v2/{name}/blobs/{digest}` | — | 恒 `UNSUPPORTED`（405 封套） |
 | `POST` | `/v2/{name}/blobs/uploads/` | `202` / `201` | 建会话；或 `?digest=` 单体；或 `?mount=&from=` 跨仓挂载 |
-| `PATCH` | `/v2/{name}/blobs/uploads/{uuid}` | `202` | 分片追加；可选 `Content-Range` |
+| `PATCH` | `/v2/{name}/blobs/uploads/{uuid}` | `202` | 分片追加；可选 `Content-Range`；单请求体上限 `oci.max_upload_chunk_bytes`（默认 1 GiB） |
 | `GET` | `/v2/{name}/blobs/uploads/{uuid}` | `204` | 会话状态（`Range` + UUID） |
 | `PUT` | `/v2/{name}/blobs/uploads/{uuid}?digest=` | `201` | complete（两遍流式） |
 | `DELETE` | `/v2/{name}/blobs/uploads/{uuid}` | `204` | 取消会话并清分片 |
@@ -95,7 +95,7 @@ With push_auth=token, a user token reads and writes only a repository whose firs
 | `BLOB_UPLOAD_UNKNOWN` | 404 | 未知上传会话 |
 | `BLOB_UPLOAD_INVALID` | 404 | 上传会话非法 |
 | `DIGEST_INVALID` | 400 | digest 非 `sha256:<hex64>` 或与内容不符 |
-| `SIZE_INVALID` | 400 | `Content-Length` 与区间不符 |
+| `SIZE_INVALID` | 400 | `Content-Length` 与区间不符，或上传请求体超过 `oci.max_upload_chunk_bytes` |
 | `RANGE_INVALID` | 416 | `Content-Range` 与会话 offset 不符 / 并发冲突 |
 | `TAG_INVALID` | 400 | tag 非法 |
 | `UNAUTHORIZED` | 401 | 缺/无效凭据（附挑战头） |

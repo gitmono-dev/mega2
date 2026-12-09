@@ -39,9 +39,7 @@ use crate::{
     common::oci_name::valid_repository_name,
     config::PushAuth,
     contract::git_protocol::token_covers_repo,
-    jupiter::{
-        service::oci_service::DEFAULT_MAX_UPLOAD_CHUNK, utils::into_obj_stream::IntoObjectStream,
-    },
+    jupiter::utils::into_obj_stream::IntoObjectStream,
 };
 
 const MAX_MANIFEST_BYTES: usize = 4 * 1024 * 1024;
@@ -1211,10 +1209,11 @@ async fn append_optional_upload_chunk(
         return Err(OciError::SizeInvalid);
     }
 
-    let body = to_bytes(request.into_body(), DEFAULT_MAX_UPLOAD_CHUNK + 1)
+    let max_chunk = state.storage.config().oci.max_upload_chunk();
+    let body = to_bytes(request.into_body(), max_chunk.saturating_add(1))
         .await
         .map_err(|_| OciError::SizeInvalid)?;
-    if body.len() > DEFAULT_MAX_UPLOAD_CHUNK {
+    if body.len() > max_chunk {
         return Err(OciError::SizeInvalid);
     }
     if let Some(cl) = content_length
@@ -1232,13 +1231,7 @@ async fn append_optional_upload_chunk(
     let updated = state
         .storage
         .oci_service
-        .append_upload_chunk(
-            uuid,
-            offset,
-            chunks,
-            chunk_len,
-            Bytes::from(body.to_vec()).into_stream(),
-        )
+        .append_upload_chunk(uuid, offset, chunks, chunk_len, body.into_stream())
         .await
         .map_err(|_| OciError::BlobUploadInvalid)?
         .ok_or(OciError::RangeInvalid)?;
@@ -1342,10 +1335,11 @@ async fn patch_blob_upload(
         return Err(OciError::SizeInvalid);
     }
 
-    let body = to_bytes(request.into_body(), DEFAULT_MAX_UPLOAD_CHUNK + 1)
+    let max_chunk = state.storage.config().oci.max_upload_chunk();
+    let body = to_bytes(request.into_body(), max_chunk.saturating_add(1))
         .await
         .map_err(|_| OciError::SizeInvalid)?;
-    if body.len() > DEFAULT_MAX_UPLOAD_CHUNK {
+    if body.len() > max_chunk {
         return Err(OciError::SizeInvalid);
     }
     if let Some(cl) = content_length
@@ -1363,7 +1357,7 @@ async fn patch_blob_upload(
             upload.offset,
             upload.chunks,
             chunk_len,
-            Bytes::from(body.to_vec()).into_stream(),
+            body.into_stream(),
         )
         .await
         .map_err(|_| OciError::BlobUploadInvalid)?
@@ -1792,10 +1786,13 @@ mod tests {
             oauth::api_store::{BrowserSessionStore, CountingSessionStore},
         },
         ceres::{api_service::cache::GitObjectCache, oci::digest::compute_digest},
-        config::{GitConfig, PushAuth, PushTokenConfig, testing::isolated_config},
+        config::{
+            DEFAULT_OCI_MAX_UPLOAD_CHUNK_BYTES, GitConfig, PushAuth, PushTokenConfig,
+            testing::isolated_config,
+        },
         contract::policy::entitystore::SharedEntityStore,
         jupiter::{
-            service::oci_service::{DEFAULT_MAX_UPLOAD_CHUNK, OciService},
+            service::oci_service::OciService,
             storage::{Storage, object_storage::mock_object_storage},
             tests::{test_db_config, test_storage_with_config},
             utils::into_obj_stream::IntoObjectStream,
@@ -1803,10 +1800,18 @@ mod tests {
     };
 
     async fn state(anonymous_access: bool) -> MonoApiServiceState {
+        state_with_max_upload_chunk(anonymous_access, DEFAULT_OCI_MAX_UPLOAD_CHUNK_BYTES).await
+    }
+
+    async fn state_with_max_upload_chunk(
+        anonymous_access: bool,
+        max_upload_chunk_bytes: u64,
+    ) -> MonoApiServiceState {
         let temp_dir = tempfile::tempdir().expect("temp dir");
         let mut config = isolated_config(temp_dir.path().join("config"));
         let (db_config, _db_schema) = test_db_config(temp_dir.path()).await;
         config.database = db_config;
+        config.oci.max_upload_chunk_bytes = max_upload_chunk_bytes;
         config.git = GitConfig {
             anonymous_access,
             push_auth: Some(PushAuth::Token),
@@ -3378,14 +3383,16 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn body_limit_128mib_accepts_large_chunk() {
+    async fn body_limit_default_accepts_large_chunk() {
         use axum::extract::DefaultBodyLimit;
 
         let (state, uuid) = init_upload(state(true).await).await;
-        // Larger than axum's default 2MiB limit; within DEFAULT_MAX_UPLOAD_CHUNK.
+        let max_chunk = state.storage.config().oci.max_upload_chunk();
+        assert_eq!(max_chunk as u64, DEFAULT_OCI_MAX_UPLOAD_CHUNK_BYTES);
+        // Larger than axum's default 2MiB limit; within the configured limit.
         let payload = vec![0u8; 2 * 1024 * 1024 + 1];
         let router = oci_routes()
-            .route_layer(DefaultBodyLimit::max(DEFAULT_MAX_UPLOAD_CHUNK))
+            .route_layer(DefaultBodyLimit::max(max_chunk))
             .with_state(state);
 
         let response = router
@@ -3406,6 +3413,89 @@ mod tests {
                 .to_str()
                 .expect("valid"),
             &format!("0-{}", 2 * 1024 * 1024)
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_upload_limit_accepts_exact_and_rejects_larger_chunk() {
+        let (state, uuid) = init_upload(state_with_max_upload_chunk(true, 8).await).await;
+        let router = oci_routes().with_state(state.clone());
+
+        let oversized = router
+            .clone()
+            .oneshot(
+                authenticated(Request::patch(format!("/team/image/blobs/uploads/{uuid}")))
+                    .header(CONTENT_LENGTH, "9")
+                    .body(Body::from(&b"123456789"[..]))
+                    .expect("request"),
+            )
+            .await
+            .expect("patch oversized chunk");
+        assert_eq!(oversized.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(oversized.into_body(), usize::MAX)
+            .await
+            .expect("error body");
+        assert!(
+            std::str::from_utf8(&body)
+                .expect("utf8")
+                .contains("SIZE_INVALID")
+        );
+        let upload = state
+            .storage
+            .oci_service
+            .oci_storage
+            .get_upload(&uuid)
+            .await
+            .expect("get upload")
+            .expect("session kept");
+        assert_eq!((upload.offset, upload.chunks), (0, 0));
+
+        let exact = router
+            .oneshot(
+                authenticated(Request::patch(format!("/team/image/blobs/uploads/{uuid}")))
+                    .header(CONTENT_LENGTH, "8")
+                    .body(Body::from(&b"12345678"[..]))
+                    .expect("request"),
+            )
+            .await
+            .expect("patch exact-limit chunk");
+        assert_eq!(exact.status(), StatusCode::ACCEPTED);
+        assert_eq!(
+            exact
+                .headers()
+                .get(RANGE)
+                .expect("range")
+                .to_str()
+                .expect("valid"),
+            "0-7"
+        );
+    }
+
+    #[tokio::test]
+    async fn configured_upload_limit_rejects_larger_monolithic_upload() {
+        let state = state_with_max_upload_chunk(true, 8).await;
+        let payload = b"123456789";
+        let digest = sha256_digest_of(payload);
+        let response = oci_routes()
+            .with_state(state)
+            .oneshot(
+                authenticated(Request::post(format!(
+                    "/team/image/blobs/uploads/?digest={digest}"
+                )))
+                .header(CONTENT_LENGTH, payload.len().to_string())
+                .body(Body::from(&payload[..]))
+                .expect("request"),
+            )
+            .await
+            .expect("monolithic upload");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let body = to_bytes(response.into_body(), usize::MAX)
+            .await
+            .expect("error body");
+        assert!(
+            std::str::from_utf8(&body)
+                .expect("utf8")
+                .contains("SIZE_INVALID")
         );
     }
 

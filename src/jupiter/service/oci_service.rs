@@ -14,10 +14,6 @@ use crate::{
     orbit_api::object_storage::{ObjectByteStream, ObjectKey, ObjectMeta, ObjectNamespace},
 };
 
-/// Maximum accepted PATCH chunk size (128 MiB). DR-11 may also apply this as a
-/// body limit at the HTTP layer.
-pub const DEFAULT_MAX_UPLOAD_CHUNK: usize = 128 * 1024 * 1024;
-
 #[derive(Clone)]
 pub struct OciService {
     pub oci_storage: OciDbStorage,

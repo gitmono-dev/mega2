@@ -682,6 +682,11 @@ fn collect_static_restart_fields(
     if current.base_dir != candidate.base_dir {
         report.restart_required_fields.push("base_dir");
     }
+    if current.oci.max_upload_chunk_bytes != candidate.oci.max_upload_chunk_bytes {
+        report
+            .restart_required_fields
+            .push("oci.max_upload_chunk_bytes");
+    }
 
     collect_monorepo_restart_fields(current, candidate, report);
     collect_git_restart_fields(current, candidate, report);
@@ -1713,6 +1718,29 @@ mod tests {
             vec!["object_storage.s3.public_endpoint_url"]
         );
         assert!(snapshot.object_storage.s3.public_endpoint_url.is_empty());
+    }
+
+    #[test]
+    fn oci_max_upload_chunk_reload_requires_restart() {
+        let temp_dir = tempfile::tempdir().expect("temp dir");
+        let current = isolated_config(temp_dir.path().join("current"));
+        let handle = ConfigHandle::new(current);
+
+        let mut candidate = handle.snapshot().expect("snapshot").as_ref().clone();
+        candidate.oci.max_upload_chunk_bytes = 64 * 1024 * 1024;
+
+        let report = handle.reload(candidate).expect("reload should succeed");
+        let snapshot = handle.snapshot().expect("snapshot after reload");
+
+        assert!(report.applied_fields.is_empty());
+        assert_eq!(
+            report.restart_required_fields,
+            vec!["oci.max_upload_chunk_bytes"]
+        );
+        assert_eq!(
+            snapshot.oci.max_upload_chunk_bytes,
+            crate::config::DEFAULT_OCI_MAX_UPLOAD_CHUNK_BYTES
+        );
     }
 
     #[test]

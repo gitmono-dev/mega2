@@ -364,9 +364,16 @@ ssh_receive_pack = false
 # non-empty [oauth].website_api_base_url). Setting enabled=true alone neither
 # mounts token routes nor switches sessions; accept_user_tokens does not change
 # whether /v2 accepts access_token.
+# max_upload_chunk_bytes (default 1073741824 = 1 GiB, must be > 0) caps the body
+# of one blob upload request (PATCH chunk, monolithic POST ?digest=, or the
+# trailing body of the completing PUT); larger bodies get 400 SIZE_INVALID.
+# docker push sends each layer as one PATCH, so this is effectively the largest
+# pushable layer. The body is buffered in memory, so size it against available
+# RAM and keep any reverse-proxy body limit at least this large. Restart-required.
 # [oci]
 # enabled = true
 # accept_user_tokens = false
+# max_upload_chunk_bytes = 1073741824
 
 # Storage-only committed-write outbound events (plan-20260912). Storage-only
 # only: enabled=true requires git.push_auth ("token" | "none") and a persistent

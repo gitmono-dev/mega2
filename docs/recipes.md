@@ -123,6 +123,8 @@ curl -s http://127.0.0.1:9000/v2/project/alpine/tags/list
 
 Registry writes share `git.push_auth` — anonymous in this evaluation setup. Blobs and manifests land in the same RustFS object storage as everything else. When you expose the registry to other machines, plain HTTP is no longer accepted by default Docker clients: put TLS in front of it, or add the host to the client's `insecure-registries`.
 
+The size of one blob upload request is capped by `oci.max_upload_chunk_bytes` (default 1 GiB; restart after changing it). Docker uploads a whole layer in a single request by default, so a larger layer is rejected with `SIZE_INVALID`; when you raise the value, keep any reverse-proxy body limit at least as large. See [Configuration](./configuration.md) for the field.
+
 ## Transfer build artifacts with presigned URLs
 
 Compiled binaries, release tarballs and other build outputs are stored as **Artifact Sets** under `/api/v1/repos/{repo}/artifacts`. The flow is discovery → batch → commit, and the byte transfer is **presigned**: mega2 only handles metadata and signs time-limited (1 h) S3 URLs — the client uploads/downloads the bytes directly to/from the object storage (RustFS here), without proxying through mega2.

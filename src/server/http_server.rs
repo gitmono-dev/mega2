@@ -65,7 +65,6 @@ use crate::{
     jupiter::{
         service::{
             artifact_service::ArtifactService,
-            oci_service::DEFAULT_MAX_UPLOAD_CHUNK,
             view_worker::{production_round, spawn_view_worker_with_round},
         },
         storage::Storage,
@@ -1063,7 +1062,7 @@ pub async fn app(ctx: AppContext, host: String, port: u16) -> Result<Router, Meg
     // `/v2/{…}` but not the OCI-canonical `GET /v2/` registry ping.
     let router = if include_oci {
         let oci = oci_router::oci_routes()
-            .route_layer(DefaultBodyLimit::max(DEFAULT_MAX_UPLOAD_CHUNK))
+            .route_layer(DefaultBodyLimit::max(config.oci.max_upload_chunk()))
             .with_state(api_state.clone());
         router.nest("/v2/", oci)
     } else {
