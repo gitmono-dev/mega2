@@ -81,11 +81,11 @@
 
 - **目标**：基于 Docker Compose 的集成测试框架，验证配置、Vault、会话、通知编排与 git-cli 等端到端路径
 - **核心内容**：
-  - Docker Compose 测试栈（PostgreSQL、Redis、mailpit、rustfs、git-cli、`website-next`；`-p mega2-it`）
+  - Docker Compose 测试栈（PostgreSQL、Redis、mailpit、rustfs、git-cli、`megaui-next`；`-p mega2-it`）
   - 黑盒 target：`integration_vault` / `integration_website_auth` / `integration_git_cli`
   - **mailpit 消费方 = website IT**；本仓**无** SmtpMailer→Mailpit 成功门
   - 覆盖矩阵与 CI（`config-validation.yml` 等）
-- **关键依赖**：Docker、Docker Compose、PostgreSQL、Redis；website 会话/邮件 IT 另需 `website-next`
+- **关键依赖**：Docker、Docker Compose、PostgreSQL、Redis；website 会话/邮件 IT 另需 `megaui-next`
 - **验收标准**：见 `integration.md` / `test-infra.md` 现行矩阵；不以本仓 SMTP 为门
 
 ### 5a. **refactoring/trunk-push.md** — Trunk 直推形态与 Monorepo 写入序列化
@@ -381,7 +381,7 @@ SecretRef 消费者（第 3 轮，现行）
 
 - **Phase 1**：Docker Compose 数据面（postgres/redis/…）
 - **Phase 2**：配置与数据库 / Vault CLI（`integration_vault`）
-- **Phase 3**：会话同栈（`website-next` + `integration_website_auth`）
+- **Phase 3**：会话同栈（`megaui-next` + `integration_website_auth`）
 - **Phase 4**：通知编排（in-app / website-mail client mock；**无**本仓 SmtpMailer→Mailpit 门）
 - **Phase 5**：git-cli / 协议矩阵与高级覆盖
 - **Phase 6**：CI（`config-validation.yml` 等）

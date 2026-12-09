@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Debounced rebuild and restart of website-next in the mega2-it compose stack.
+# Debounced rebuild and restart of megaui-next in the mega2-it compose stack.
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 COMPOSE_FILE="$REPO_ROOT/docker/docker-compose.test.yml"
 PROJECT="${MEGA2_IT_PROJECT:-mega2-it}"
-DEBOUNCE_SEC="${WEBSITE_NEXT_RELOAD_DEBOUNCE_SEC:-3}"
-STATE_DIR="${TMPDIR:-/tmp}/mega2-reload-website-next"
+DEBOUNCE_SEC="${MEGAUI_NEXT_RELOAD_DEBOUNCE_SEC:-3}"
+STATE_DIR="${TMPDIR:-/tmp}/mega2-reload-megaui-next"
 REQUEST_FILE="$STATE_DIR/request.ts"
 WORKER_PID_FILE="$STATE_DIR/worker.pid"
 LOG_FILE="$STATE_DIR/build.log"
@@ -43,10 +43,10 @@ start_worker() {
     done
 
     {
-      echo "[$(date -Iseconds)] building website-next (project=$PROJECT)..."
-      docker compose -p "$PROJECT" -f "$COMPOSE_FILE" --profile web build website-next
-      docker compose -p "$PROJECT" -f "$COMPOSE_FILE" --profile web up -d --no-build --force-recreate --wait website-next
-      echo "[$(date -Iseconds)] website-next is healthy"
+      echo "[$(date -Iseconds)] building megaui-next (project=$PROJECT)..."
+      docker compose -p "$PROJECT" -f "$COMPOSE_FILE" --profile web build megaui-next
+      docker compose -p "$PROJECT" -f "$COMPOSE_FILE" --profile web up -d --no-build --force-recreate --wait megaui-next
+      echo "[$(date -Iseconds)] megaui-next is healthy"
     } >>"$LOG_FILE" 2>&1
   ) 9>"$STATE_DIR/build.flock" &
 }

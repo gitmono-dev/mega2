@@ -1,6 +1,6 @@
 //! Stack-level Better Auth session integration (ITW-03).
 //!
-//! This target talks only to the compose-hosted `website-next` and
+//! This target talks only to the compose-hosted `megaui-next` and
 //! `mega2` services. It is opt-in outside CI: set `WEBSITE_IT=1` after
 //! starting `--profile app --profile web`. A requested run fails if either
 //! service is unavailable, so a skipped test cannot mask a missing CI gate.
@@ -45,7 +45,7 @@ fn integration_website_auth_session_matches_get_session_and_rejects_anonymous() 
             "password": password,
         }))
         .send()
-        .expect("sign up against website-next");
+        .expect("sign up against megaui-next");
     assert_success(&signup, "sign-up");
 
     // Exercise the explicit sign-in contract too, and use its fresh session
@@ -59,7 +59,7 @@ fn integration_website_auth_session_matches_get_session_and_rejects_anonymous() 
             "password": password,
         }))
         .send()
-        .expect("sign in against website-next");
+        .expect("sign in against megaui-next");
     let cookie = session_cookie_header(&signin);
     assert_success(&signin, "sign-in");
     assert!(
@@ -137,7 +137,7 @@ fn website_it_stack_is_requested_and_available() -> bool {
     }
 
     for (name, address) in [
-        ("website-next", "127.0.0.1:17001"),
+        ("megaui-next", "127.0.0.1:17001"),
         ("mega2", "127.0.0.1:19180"),
     ] {
         assert!(

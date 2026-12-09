@@ -9,6 +9,9 @@ Scope: the `web` profile in `docker/docker-compose.test.yml`; existing `website-
 
 The mega2 configuration and integration-test contracts use `MEGA_OAUTH__WEBSITE_*`, `MEGA_NOTIFICATION__WEBSITE_*`, and the `website-next` / `website-db-init` service names (see the README integration-stack naming contract and ADR-WA-07). DEP-01 changes only the build context and image contents. It leaves service names, the `website` database name, and configuration keys unchanged to avoid disrupting mega2 tests and configuration.
 
+> Later change: since 2026-12-10 the web service is named `megaui-next` instead of `website-next`; see
+> [`website-auth.md`](website-auth.md) for the current topology. The rest of this page keeps the DEP-01 record.
+
 ## Changes
 
 | Item | Previous | Current |

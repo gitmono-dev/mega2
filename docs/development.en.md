@@ -340,15 +340,15 @@ docker compose -p mega2-it -f docker/docker-compose.test.yml exec -T postgres \
 curl -fsS http://127.0.0.1:18025/api/v1/messages
 ```
 
-Check the test email provider / SMTP configuration of `website-next`; mega2 has no SMTP configuration and does not treat
+Check the test email provider / SMTP configuration of `megaui-next`; mega2 has no SMTP configuration and does not treat
 Mailpit availability as a startup or test gate. Note that the IT stack injects `EMAIL_PROVIDER=test` by default
 (an in-process, in-memory provider that **does not send SMTP**), so when WE-06 passes, Mailpit **is expected to be empty**;
-to make email actually land in Mailpit, change `website-next`'s `EMAIL_PROVIDER` to `smtp` and set
+to make email actually land in Mailpit, change `megaui-next`'s `EMAIL_PROVIDER` to `smtp` and set
 `SMTP_HOST=mailpit` / `SMTP_PORT=1025`. The website application source for this optional test stack lives in a separate sibling checkout (`apps/web`).
 
 **Workspace Code stack IT (`WEBSITE_IT=1`)**
 
-The `website-next` service in `docker/docker-compose.test.yml` injects
+The `megaui-next` service in `docker/docker-compose.test.yml` injects
 `MEGA_CODE_DATA_BACKEND=mega2` and the in-container `MEGA2_PUBLIC_BASE_URL=http://mega2:8000`,
 so the website application's `/api/mega` Code read path is forwarded to mega2 through the BFF. Run the related check in the website application repository:
 
@@ -358,9 +358,9 @@ WEBSITE_IT=1 pnpm test:api -- tests/api/mega/workspace-code-stack.test.ts
 
 It needs the `--profile app --profile web` stack to be ready; without `WEBSITE_IT=1`, the test is skipped automatically.
 
-**Workspace object storage IT (FS-02, `website-next`)**
+**Workspace object storage IT (FS-02, `megaui-next`)**
 
-`website-next` also injects the RustFS S3 environment (reserved bucket name **`monoui`**):
+`megaui-next` also injects the RustFS S3 environment (reserved bucket name **`monoui`**):
 
 | Variable | Compose value |
 |------|------------|
@@ -371,7 +371,7 @@ It needs the `--profile app --profile web` stack to be ready; without `WEBSITE_I
 | `S3_FORCE_PATH_STYLE` | `true` |
 | `S3_ACCESS_KEY_ID` / `S3_ACCESS_KEY_SECRET` | `rustfs` / `rustfs_secret` |
 
-`website-next` depends on `rustfs-init: service_healthy` (both buckets **`mega2`** + **`monoui`** created).
+`megaui-next` depends on `rustfs-init: service_healthy` (both buckets **`mega2`** + **`monoui`** created).
 If you also have the website application's sibling checkout, see its `docs/implementation/workspace-storage-backend.md` for design details.
 
 **Clean reset**

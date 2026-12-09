@@ -125,7 +125,7 @@ services:
       MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL: http://mega2-rustfs.orb.local:9000
       MEGA_OCI__ENABLED: ${MEGA_OCI__ENABLED:-true}
       MEGA_ARTIFACTS__ENABLED: ${MEGA_ARTIFACTS__ENABLED:-true}
-      MEGA_OAUTH__WEBSITE_API_BASE_URL: http://website-next:7001
+      MEGA_OAUTH__WEBSITE_API_BASE_URL: http://megaui-next:7001
       MEGA_OAUTH__ALLOWED_CORS_ORIGINS: http://localhost:7001,http://127.0.0.1:7001
       MEGA_LOG__PRINT_STD: "true"
     command: ["service", "http", "--host", "0.0.0.0", "-p", "8000"]
@@ -189,7 +189,7 @@ services:
       retries: 40
       start_period: 10s
 
-  website-next:
+  megaui-next:
     image: ${MEGAUI_IMAGE:-genedna/megaui:latest}
     pull_policy: ${MEGAUI_PULL_POLICY:-always}
     depends_on:

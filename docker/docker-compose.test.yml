@@ -223,9 +223,9 @@ services:
       MEGA_DATABASE__DB_URL: postgres://mega2:mega2_test_password@postgres:5432/mega2
       MEGA_REDIS__URL: redis://redis:6379
       # Keep the full documented IT CORS allowlist when overriding the sample
-      # config, and add the website-next host origin for stack session tests.
+      # config, and add the megaui-next host origin for stack session tests.
       MEGA_OAUTH__ALLOWED_CORS_ORIGINS: http://local.gitmega.com,https://app.gitmega.com,http://app.gitmono.test,http://127.0.0.1:17001
-      MEGA_OAUTH__WEBSITE_API_BASE_URL: http://website-next:7001
+      MEGA_OAUTH__WEBSITE_API_BASE_URL: http://megaui-next:7001
       MEGA_OBJECT_STORAGE__STORAGE_TYPE: local
       MEGA_OBJECT_STORAGE__LOCAL__ROOT_DIR: /var/lib/mega2/objects
       MEGA_LOG__PRINT_STD: "true"
@@ -383,7 +383,7 @@ services:
         cd /app/packages/database && pnpm exec drizzle-kit migrate
 
   # Hocuspocus collab server (megaui apps/collab-server). Browser WS on host
-  # 17002; internal HTTP for website-next bridge on the compose network.
+  # 17002; internal HTTP for megaui-next bridge on the compose network.
   megaui-collab:
     profiles: ["web"]
     image: megaui-collab:local
@@ -411,9 +411,9 @@ services:
   # website Better Auth + Next app (built from sibling megaui checkout).
   # Uses isolated Postgres database `megaui` on the shared postgres service
   # (not mega2's business DB). CI must check out ../megaui too.
-  website-next:
+  megaui-next:
     profiles: ["web"]
-    image: website-next:local
+    image: megaui-next:local
     pull_policy: never
     build:
       context: ../../megaui

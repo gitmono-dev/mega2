@@ -6,7 +6,7 @@ This document is for operators and platform owners. It describes the boundary **
 
 Terminology: **authentication** = website Better Auth sessions plus Mono access token / SSH public-key identities; **authorization** = mega2's three-state Cedar decision (`off` / `shadow` / `enforce`) on the HTTP guard and Git push.
 
-In this document, **website** is the role name of the authentication service; the Compose service name `website-next`, the isolated account database name `website`, and the `MEGA_OAUTH__WEBSITE_*` config keys are kept as in the current implementation.
+In this document, **website** is the role name of the authentication service; the Compose service name `megaui-next`, the isolated account database name `website`, and the `MEGA_OAUTH__WEBSITE_*` config keys are kept as in the current implementation.
 
 ---
 

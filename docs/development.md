@@ -340,15 +340,15 @@ docker compose -p mega2-it -f docker/docker-compose.test.yml exec -T postgres \
 curl -fsS http://127.0.0.1:18025/api/v1/messages
 ```
 
-检查 `website-next` 的测试邮件 provider / SMTP 配置；mega2 没有 SMTP 配置，也不以
+检查 `megaui-next` 的测试邮件 provider / SMTP 配置；mega2 没有 SMTP 配置，也不以
 Mailpit 可用性作为启动或测试门。注意 IT 栈默认注入的是 `EMAIL_PROVIDER=test`
 （进程内内存 provider，**不发 SMTP**），因此 WE-06 通过时 Mailpit 里**本就应当为空**；
-要让邮件真正落到 Mailpit，需把 `website-next` 的 `EMAIL_PROVIDER` 改为 `smtp` 并设置
+要让邮件真正落到 Mailpit，需把 `megaui-next` 的 `EMAIL_PROVIDER` 改为 `smtp` 并设置
 `SMTP_HOST=mailpit` / `SMTP_PORT=1025`。该可选测试栈中的网站应用源码位于独立 sibling checkout（`apps/web`）。
 
 **Workspace Code 栈 IT（`WEBSITE_IT=1`）**
 
-`docker/docker-compose.test.yml` 的 `website-next` 服务注入
+`docker/docker-compose.test.yml` 的 `megaui-next` 服务注入
 `MEGA_CODE_DATA_BACKEND=mega2` 与容器内 `MEGA2_PUBLIC_BASE_URL=http://mega2:8000`，
 使网站应用的 `/api/mega` Code 读取路径经 BFF 转发至 mega2。相关检查需在网站应用仓库执行：
 
@@ -358,9 +358,9 @@ WEBSITE_IT=1 pnpm test:api -- tests/api/mega/workspace-code-stack.test.ts
 
 需 `--profile app --profile web` 栈已就绪；未设置 `WEBSITE_IT=1` 时该用例自动跳过。
 
-**Workspace 对象存储 IT（FS-02，`website-next`）**
+**Workspace 对象存储 IT（FS-02，`megaui-next`）**
 
-`website-next` 还注入 RustFS S3 环境（保留桶名 **`monoui`**）：
+`megaui-next` 还注入 RustFS S3 环境（保留桶名 **`monoui`**）：
 
 | 变量 | compose 值 |
 |------|------------|
@@ -371,7 +371,7 @@ WEBSITE_IT=1 pnpm test:api -- tests/api/mega/workspace-code-stack.test.ts
 | `S3_FORCE_PATH_STYLE` | `true` |
 | `S3_ACCESS_KEY_ID` / `S3_ACCESS_KEY_SECRET` | `rustfs` / `rustfs_secret` |
 
-`website-next` 依赖 `rustfs-init: service_healthy`（双桶 **`mega2`** + **`monoui`** 已建）。
+`megaui-next` 依赖 `rustfs-init: service_healthy`（双桶 **`mega2`** + **`monoui`** 已建）。
 若同时检出了网站应用的 sibling checkout，设计细节见其中的 `docs/implementation/workspace-storage-backend.md`。
 
 **干净重置**

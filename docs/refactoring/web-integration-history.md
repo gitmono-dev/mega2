@@ -12,6 +12,9 @@ mega2 侧配置键与集成测试契约已冻结为 `MEGA_OAUTH__WEBSITE_*` /
 （见 README 联调栈命名契约与 ADR-WA-07）。DEP-01 只改**构建上下文与镜像内容**，
 不改服务名 / 库名 `website` / 配置键，避免牵动 mega2 测试与配置面。
 
+> 后续变更：2026-12-10 起 Web 服务名由 `website-next` 改为 `megaui-next`，现行拓扑见
+> [`website-auth.md`](website-auth.md)。下文保留 DEP-01 当时的记录。
+
 ## 变更摘要
 
 | 项 | 原值 | 新值 |

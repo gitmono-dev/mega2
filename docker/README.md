@@ -39,7 +39,7 @@
 
 ### 2. 启动全栈（首次或源码变更后）
 
-应用服务均设置了 `pull_policy: never`（本地镜像 `mega2:local`、`website-next:local`、`megaui-collab:local`），**首次启动或修改源码后务必带 `--build`**：
+应用服务均设置了 `pull_policy: never`（本地镜像 `mega2:local`、`megaui-next:local`、`megaui-collab:local`），**首次启动或修改源码后务必带 `--build`**：
 
 ```bash
 docker compose -p mega2-it -f docker/docker-compose.test.yml \
@@ -62,7 +62,7 @@ docker compose -p mega2-it -f docker/docker-compose.test.yml \
 
 | 服务 | Profile | 宿主地址 | 说明 |
 | --- | --- | --- | --- |
-| `website-next` | `web` | `http://127.0.0.1:17001` | MegaUI Web（登录页 `/en/signin`），连接 `http://mega2:8000` |
+| `megaui-next` | `web` | `http://127.0.0.1:17001` | MegaUI Web（登录页 `/en/signin`），连接 `http://mega2:8000` |
 | `megaui-collab` | `web` | `http://127.0.0.1:17002` | 协作服务（健康检查 `/health`，WebSocket `ws://127.0.0.1:17002`） |
 | `website-db-init` | `web` | — | 一次性初始化任务：在共享 Postgres 中创建 `megaui` 库并执行 `drizzle-kit migrate` |
 | `mega2` | `app` | `http://127.0.0.1:19180` | mega2 HTTP API（挂载 [`config/config-review.toml`](../config/config-review.toml)，OpenAPI `/api/openapi.json`） |
@@ -78,10 +78,10 @@ docker compose -p mega2-it -f docker/docker-compose.test.yml \
 curl -fsS http://127.0.0.1:19180/api/openapi.json >/dev/null && echo "mega2 OK"
 curl -fsS http://127.0.0.1:17002/health && echo ""
 
-# 2) 验证 mega2 容器到 website-next 的内网会话链路（未登录返回 null 即正常）
+# 2) 验证 mega2 容器到 megaui-next 的内网会话链路（未登录返回 null 即正常）
 docker compose -p mega2-it -f docker/docker-compose.test.yml \
   --profile app --profile web exec -T mega2 \
-  curl -fsS http://website-next:7001/api/auth/get-session
+  curl -fsS http://megaui-next:7001/api/auth/get-session
 
 # 3) 可选：运行栈级会话集成测试
 cp -n .env.test.example .env.test
@@ -112,14 +112,14 @@ docker compose -p mega2-it -f docker/docker-compose.test.yml \
 
 ```bash
 docker compose -p mega2-it -f docker/docker-compose.test.yml \
-  --profile web up -d --build --wait website-next megaui-collab
+  --profile web up -d --build --wait megaui-next megaui-collab
 ```
 
 如果同时新增或修改了数据库迁移，请将 `website-db-init` 一并纳入重建：
 
 ```bash
 docker compose -p mega2-it -f docker/docker-compose.test.yml \
-  --profile web up -d --build --wait website-db-init website-next megaui-collab
+  --profile web up -d --build --wait website-db-init megaui-next megaui-collab
 ```
 
 ### 6. 查看日志与停止清理
@@ -127,7 +127,7 @@ docker compose -p mega2-it -f docker/docker-compose.test.yml \
 ```bash
 # 查看应用日志
 docker compose -p mega2-it -f docker/docker-compose.test.yml \
-  --profile app --profile web logs -f mega2 website-next megaui-collab
+  --profile app --profile web logs -f mega2 megaui-next megaui-collab
 
 # 停止容器（保留数据卷）
 docker compose -p mega2-it -f docker/docker-compose.test.yml \

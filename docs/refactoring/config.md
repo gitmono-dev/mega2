@@ -201,7 +201,7 @@ upgrading.
 ## Test configuration
 
 `.env.test.example` documents public test endpoints for PostgreSQL, Redis, and
-RustFS. Its `MAILPIT_*` values are optional website-next SMTP-capture inputs;
+RustFS. Its `MAILPIT_*` values are optional megaui-next SMTP-capture inputs;
 mega2 neither reads them nor sends SMTP. The Compose topology and service
 profiles are documented in [`test-infra.md`](./test-infra.md).
 

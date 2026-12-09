@@ -6,10 +6,12 @@
 [`website-mail.md`](./website-mail.md)。
 
 > **术语**：本文中 *website* 指 mega2 的**前端 / 认证面实现**，当前为 sibling
-> 网站应用 sibling checkout 中的 `apps/web`。Compose 服务名 `website-next` / `website-db-init`、
+> 网站应用 sibling checkout 中的 `apps/web`。Compose 服务名 `website-db-init`、
 > 隔离账户库名 `website`、以及 `MEGA_OAUTH__WEBSITE_*` /
 > `MEGA_NOTIFICATION__WEBSITE_MAIL_*` 配置键**均保持不变**——它们是 Rust 结构体
 > 派生的配置面与 Compose 内部 DNS，改名会让会话路径 fail-closed 成 401。
+> Web 服务名已于 2026-12-10 由 `website-next` 改为 `megaui-next`，
+> `MEGA_OAUTH__WEBSITE_API_BASE_URL` 中的内部 DNS 已同步改为 `http://megaui-next:7001`。
 
 核对日：**2026-09-04**。网站应用 / 账户服务的 sibling checkout 为 `apps/web`。IT
 Postgres schema 初始化使用其 `apps/web/Dockerfile` 的 `db-init` target：先幂等创建
@@ -123,9 +125,9 @@ website（或显式 `AccessTokenUser`）。
 
 环境变量覆盖示例（compose IT）：
 
-- `MEGA_OAUTH__WEBSITE_API_BASE_URL=http://website-next:7001`
+- `MEGA_OAUTH__WEBSITE_API_BASE_URL=http://megaui-next:7001`
 - `MEGA_OAUTH__ALLOWED_CORS_ORIGINS=http://local.gitmega.com,https://app.gitmega.com,http://app.gitmono.test,http://127.0.0.1:17001`
-  （保留示例配置中既有的开发 origin，并加入 website-next 宿主映射 origin）
+  （保留示例配置中既有的开发 origin，并加入 megaui-next 宿主映射 origin）
 
 ---
 
@@ -138,15 +140,15 @@ website（或显式 `AccessTokenUser`）。
 |---|---|
 | Compose 项目 | `-p mega2-it` |
 | 文件 | `docker/docker-compose.test.yml` |
-| 服务名 | `website-next`（另有 `website-collab`） |
+| 服务名 | `megaui-next`（另有 `website-collab`） |
 | Profile | `web`（默认 `up -d --wait` **不**拉起） |
-| Build | `website-next` / `website-db-init`：从网站应用 sibling checkout 的 `apps/web/Dockerfile` 构建；`website-collab`：从 `apps/collab-server/Dockerfile` 构建 |
+| Build | `megaui-next` / `website-db-init`：从网站应用 sibling checkout 的 `apps/web/Dockerfile` 构建；`website-collab`：从 `apps/collab-server/Dockerfile` 构建 |
 | 网络 | `mega2-test-network` |
 | 容器端口 | `7001` |
 | 宿主映射 | `127.0.0.1:17001:7001` |
 | 协作 WebSocket | `ws://127.0.0.1:17002` → `website-collab:7002` |
 | 账户库 | IT 默认共享 `postgres` 服务上的独立库 **`website`**（`DB_DIALECT=pg`）；与 mega2 业务库 **`mega2` 隔离** |
-| mega2 基址（容器内） | `http://website-next:7001` |
+| mega2 基址（容器内） | `http://megaui-next:7001` |
 | 宿主浏览器 origin | `http://127.0.0.1:17001` |
 | mega2 HTTP（profile `app`） | `127.0.0.1:19180` → 容器 `8000` |
 
@@ -157,25 +159,25 @@ docker compose -p mega2-it -f docker/docker-compose.test.yml \
   --profile app --profile web up -d --wait
 ```
 
-`mega2` 不声明对 `website-next` 的 Compose `depends_on`：两个服务分别属于
+`mega2` 不声明对 `megaui-next` 的 Compose `depends_on`：两个服务分别属于
 `app` / `web` profile；若仅选择 `app`，该跨 profile 依赖会使 Compose 拒绝配置，
 并破坏既有的无 website 的 app smoke。上述联合命令会等待两者健康。需要保证第一次
 会话请求也发生在 website frontend 已就绪后时，按以下顺序启动：
 
 ```bash
 docker compose -p mega2-it -f docker/docker-compose.test.yml \
-  --profile web up -d --wait website-next
+  --profile web up -d --wait megaui-next
 docker compose -p mega2-it -f docker/docker-compose.test.yml \
   --profile app up -d --wait mega2
 ```
 
-在 `website-next` 尚未健康时发出的 get-session 请求按 §6 fail-closed；待健康后由
+在 `megaui-next` 尚未健康时发出的 get-session 请求按 §6 fail-closed；待健康后由
 客户端重新请求，不在 mega2 会话路径中作无界重试。连通性冒烟可从共享网络运行：
 
 ```bash
 docker compose -p mega2-it -f docker/docker-compose.test.yml \
   --profile app --profile web exec -T mega2 \
-  curl -fsS http://website-next:7001/api/auth/get-session
+  curl -fsS http://megaui-next:7001/api/auth/get-session
 ```
 
 栈级验收（ITW-03）：website frontend sign-up/sign-in → session cookie →

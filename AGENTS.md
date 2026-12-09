@@ -274,18 +274,18 @@ concrete backend is built through `crate::jupiter::storage::object_storage::buil
 4. Cover with a `#[cfg(test)] mod tests` that uses `test_db_connection` +
    `apply_migrations` as shown in `notification/service.rs::tests`.
 
-## Website-next IT stack reload
+## megaui-next IT stack reload
 
 When you change **`../megaui`** sources that affect `apps/web`, rebuild and
-restart the compose `website-next` service after
-the change (do not wait for the user to ask):
+restart the compose `megaui-next` service (named `website-next` before
+2026-12-10) after the change (do not wait for the user to ask):
 
 ```bash
-./scripts/reload-website-next.sh
+./scripts/reload-megaui-next.sh
 ```
 
 The script debounces rapid edits (~3s) and runs `docker compose` build + recreate
-in the background. Logs: `${TMPDIR:-/tmp}/mega2-reload-website-next/build.log`.
+in the background. Logs: `${TMPDIR:-/tmp}/mega2-reload-megaui-next/build.log`.
 
 Project hooks in `.cursor/hooks.json` trigger the same script on megaui file
 edits and again on agent `stop` when a reload was requested.

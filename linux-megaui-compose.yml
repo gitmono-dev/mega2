@@ -193,7 +193,7 @@ services:
       retries: 40
       start_period: 10s
 
-  website-next:
+  megaui-next:
     image: ${MEGAUI_IMAGE:-genedna/megaui:latest}
     pull_policy: ${MEGAUI_PULL_POLICY:-always}
     depends_on:

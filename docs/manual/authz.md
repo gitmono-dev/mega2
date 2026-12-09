@@ -6,7 +6,7 @@
 
 术语约定：**认证** = website Better Auth 会话与 Mono access token / SSH 公钥身份；**授权** = mega2 Cedar 三态（`off` / `shadow` / `enforce`）对 HTTP guard 与 Git push 的判定。
 
-本文中 **website** 是认证服务的角色名；Compose 服务名 `website-next`、隔离账户库名 `website` 与 `MEGA_OAUTH__WEBSITE_*` 配置键均按现有实现保留。
+本文中 **website** 是认证服务的角色名；Compose 服务名 `megaui-next`、隔离账户库名 `website` 与 `MEGA_OAUTH__WEBSITE_*` 配置键均按现有实现保留。
 
 ---
 

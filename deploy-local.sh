@@ -34,7 +34,7 @@ DEFAULT_IMAGES = {
 }
 IMAGE_SERVICE = {
     "mega2": "mega2",
-    "megaui": "website-next",
+    "megaui": "megaui-next",
     "megaui-db-init": "website-db-init",
     "megaui-collab": "megaui-collab",
 }
@@ -42,42 +42,42 @@ SERVICE_ORDER = (
     "mega2",
     "website-db-init",
     "megaui-collab",
-    "website-next",
+    "megaui-next",
     "postgres",
     "redis",
     "rustfs",
 )
 ROLE_SERVICE = {
     "mega2": "mega2",
-    "web": "website-next",
+    "web": "megaui-next",
     "collab": "megaui-collab",
     "postgres": "postgres",
     "redis": "redis",
     "rustfs": "rustfs",
 }
 LOOPBACK_KEYS = {
-    "mega2": (("mega2", "MEGA2_PUBLIC_BASE_URL"), ("website-next", "MEGA2_PUBLIC_BASE_URL")),
+    "mega2": (("mega2", "MEGA2_PUBLIC_BASE_URL"), ("megaui-next", "MEGA2_PUBLIC_BASE_URL")),
     "web": (
-        ("website-next", "APP_BASE_URL"),
-        ("website-next", "BETTER_AUTH_URL"),
-        ("website-next", "BETTER_AUTH_TRUSTED_ORIGINS"),
+        ("megaui-next", "APP_BASE_URL"),
+        ("megaui-next", "BETTER_AUTH_URL"),
+        ("megaui-next", "BETTER_AUTH_TRUSTED_ORIGINS"),
         ("mega2", "MEGA_OAUTH__WEBSITE_API_BASE_URL"),
     ),
     "collab": (
-        ("website-next", "NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL"),
-        ("website-next", "MEGA_COLLAB_INTERNAL_URL"),
+        ("megaui-next", "NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL"),
+        ("megaui-next", "MEGA_COLLAB_INTERNAL_URL"),
     ),
     "postgres": (
         ("mega2", "MEGA_DATABASE__DB_URL"),
-        ("website-next", "DATABASE_URL"),
+        ("megaui-next", "DATABASE_URL"),
         ("website-db-init", "DATABASE_URL"),
         ("website-db-init", "DATABASE_ADMIN_URL"),
     ),
     "redis": (("mega2", "MEGA_REDIS__URL"),),
     "rustfs": (
         ("mega2", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"),
-        ("website-next", "S3_ENDPOINT"),
-        ("website-next", "S3_PUBLIC_URL"),
+        ("megaui-next", "S3_ENDPOINT"),
+        ("megaui-next", "S3_PUBLIC_URL"),
     ),
 }
 VOLUME_SPECS = (
@@ -186,7 +186,7 @@ def role_ports(config, platform, mode):
     else:
         found["mega2"] = command_listen_port(mega2) or "9000"
     if mode == "megaui":
-        web = services.get("website-next") or {}
+        web = services.get("megaui-next") or {}
         published = first_published(web)
         if published:
             found["web"] = published
@@ -949,7 +949,7 @@ def cmd_build_override(config_path, dest):
     def bucket(name):
         if name not in services and name not in (
             "mega2",
-            "website-next",
+            "megaui-next",
             "website-db-init",
             "megaui-collab",
             "postgres",
@@ -989,8 +989,8 @@ def cmd_build_override(config_path, dest):
         if admin and admin != "mega2":
             bucket("mega2").setenv("MEGA_MONOREPO__ADMIN", admin)
 
-    if mode == "megaui" and "website-next" in services:
-        web = bucket("website-next")
+    if mode == "megaui" and "megaui-next" in services:
+        web = bucket("megaui-next")
         site_name = spec_value("DL_SITE_NAME").strip()
         if site_name and site_name != "Mega":
             web.setenv("MEGA_SITE_NAME", site_name)
@@ -1022,7 +1022,7 @@ def cmd_build_override(config_path, dest):
             web.setenv("AI_MODEL", spec_value("DL_AI_MODEL"))
 
     if platform == "linux" and mode == "megaui":
-        for name, key in (("website-next", "HOSTNAME"), ("megaui-collab", "MEGA_COLLAB_BIND")):
+        for name, key in (("megaui-next", "HOSTNAME"), ("megaui-collab", "MEGA_COLLAB_BIND")):
             if services.get(name, {}).get("network_mode") == "host" and env_of(services[name]).get(key) != "127.0.0.1":
                 bucket(name).setenv(key, "127.0.0.1")
     originals = role_ports(config, platform, mode)
@@ -1056,7 +1056,7 @@ def cmd_build_override(config_path, dest):
                 bucket(service_name).setenv(key, updated)
 
     if mode == "megaui" and chosen_ports["collab"] and chosen_ports["collab"] != "7002":
-        bucket("website-next").setenv("MEGA_COLLAB_BROWSER_URL", "ws://127.0.0.1:" + chosen_ports["collab"])
+        bucket("megaui-next").setenv("MEGA_COLLAB_BROWSER_URL", "ws://127.0.0.1:" + chosen_ports["collab"])
 
     ssh_enabled = spec_value("DL_SSH_ENABLED").strip().lower() == "true"
     ssh_port = spec_value("DL_PORT_SSH").strip()
@@ -1241,7 +1241,7 @@ def gateway_overlay(config, dest, state, bind, domain, webport, gitport, objport
     os.umask(0o077)
     base = json.loads(Path(config).read_text())
     platform = "linux" if base["services"]["mega2"].get("network_mode") == "host" else "macos"
-    web = "website-next" in base["services"]
+    web = "megaui-next" in base["services"]
     ports = role_ports(base, platform, "megaui" if web else "storage")
     host = domain or bind
     sshport = str(sshport).strip()
@@ -1291,7 +1291,7 @@ def gateway_overlay(config, dest, state, bind, domain, webport, gitport, objport
         '/usr/bin/rc alias set local http://rustfs:9000 rustfs "$$RUSTFS_SECRET_KEY" && /usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity']
     env("mega2", MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY=s3key)
     if web:
-        env("website-next", APP_BASE_URL=origin + webport, BETTER_AUTH_URL=origin + webport,
+        env("megaui-next", APP_BASE_URL=origin + webport, BETTER_AUTH_URL=origin + webport,
             BETTER_AUTH_TRUSTED_ORIGINS=origin + webport, BETTER_AUTH_SECRET=secret("auth-secret"),
             MEGA_COLLAB_BROWSER_URL="/collab", MEGA_COLLAB_INTERNAL_TOKEN=secret("collab-token"),
             MEGA2_INTERNAL_MAIL_BEARER=secret("mail-token"), S3_ACCESS_KEY_SECRET=s3key,
@@ -1314,7 +1314,7 @@ def gateway_overlay(config, dest, state, bind, domain, webport, gitport, objport
     upstream = {"git": "127.0.0.1:" + ports["mega2"] if linux else "mega2:8000",
                 "s3": "127.0.0.1:" + ports["rustfs"] if linux else "rustfs:9000"}
     if web:
-        upstream.update(web="127.0.0.1:" + ports["web"] if linux else "website-next:7001",
+        upstream.update(web="127.0.0.1:" + ports["web"] if linux else "megaui-next:7001",
                         ws="127.0.0.1:" + ports["collab"] if linux else "megaui-collab:7002")
     common = """
     ssl_certificate /etc/mega-tls/server.crt;
@@ -1423,7 +1423,7 @@ def audit_bindings(config):
                 command = service.get("command") or []
                 if "--host" in command and command[command.index("--host")+1:][:1] == ["127.0.0.1"]:
                     continue
-            elif name == "website-next" and env.get("HOSTNAME") == "127.0.0.1":
+            elif name == "megaui-next" and env.get("HOSTNAME") == "127.0.0.1":
                 continue
             elif name == "megaui-collab" and env.get("MEGA_COLLAB_BIND") == "127.0.0.1":
                 continue
@@ -1512,7 +1512,7 @@ def load_choices(config, mode):
     if ssh_pub:
         values["SAVED_SSH_PORT"] = ssh_pub
     if mode == "megaui":
-        web = env_of(services["website-next"])
+        web = env_of(services["megaui-next"])
         is_feishu = (
             (web.get("AUTH_MODE") == "enterprise" and web.get("AUTH_PROVIDER") == "feishu")
             or bool(web.get("FEISHU_APP_ID"))
@@ -1526,7 +1526,7 @@ def load_choices(config, mode):
                   "ADMIN_EMAILS": "MEGAUI_SYSTEM_ADMIN_EMAILS", "AI_BASE": "AI_BASE_URL",
                   "AI_KEY": "AI_API_KEY", "AI_MODEL": "AI_MODEL"}
         values.update({k: web[v] for k, v in fields.items() if web.get(v)})
-        for key, service in (("IMAGE_WEB", "website-next"), ("IMAGE_DBINIT", "website-db-init"),
+        for key, service in (("IMAGE_WEB", "megaui-next"), ("IMAGE_DBINIT", "website-db-init"),
                              ("IMAGE_COLLAB", "megaui-collab")):
             values[key] = services[service]["image"]
     else:
@@ -1808,7 +1808,7 @@ service_csv_of_file() {
 
 mode_of_csv() {
   case "$1" in
-    "mega2,megaui-collab,postgres,redis,rustfs,rustfs-init,website-db-init,website-next")
+    "mega2,megaui-collab,megaui-next,postgres,redis,rustfs,rustfs-init,website-db-init")
       MODE=megaui
       ;;
     "mega2,postgres,redis,rustfs,rustfs-init")
@@ -3143,6 +3143,14 @@ sys.exit(0 if str(env.get("MEGA_CEDAR__ENFORCEMENT","")).lower() == "enforce" el
     fi
   fi
   prepare_host_volume_dirs
+  # The web service was renamed from website-next; its old container still holds the web port.
+  local legacy_ids legacy_id
+  legacy_ids=$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" \
+    --filter "label=com.docker.compose.service=website-next")
+  for legacy_id in $legacy_ids; do
+    docker rm -f "$legacy_id" >/dev/null \
+      || die "$(ui_text "无法删除旧的 website-next 容器。未启动，也未删除数据卷。" "Could not remove the old website-next container. Services were not started and volumes were preserved.")"
+  done
   if [[ "$need_cedar_bootstrap" == 1 ]]; then
     (
       umask 077
@@ -3163,7 +3171,7 @@ YAML
   # Keep TLS ingress closed until the private services and capabilities pass.
   if [[ "$ACCESS" == external ]]; then
     up_args+=(postgres redis rustfs rustfs-init mega2)
-    if [[ "$MODE" == megaui ]]; then up_args+=(website-db-init megaui-collab website-next); fi
+    if [[ "$MODE" == megaui ]]; then up_args+=(website-db-init megaui-collab megaui-next); fi
   fi
   if ! docker_compose "${up_args[@]}"; then
     EXTRA_BOOTSTRAP_COMPOSE=""
@@ -3171,7 +3179,7 @@ YAML
     ui_line "查看日志：" "View logs:" >&2
     logs_cmd mega2 >&2
     if [[ "$MODE" == megaui ]]; then
-      logs_cmd website-next >&2
+      logs_cmd megaui-next >&2
       logs_cmd megaui-collab >&2
     fi
     exit 1
@@ -3190,7 +3198,7 @@ sys.exit(enabled != (sys.argv[1] == "true"))' "$ARTIFACTS_ENABLED"; then
     die "$(ui_text "无法验证 Artifact 存储已启用。请检查 Mega2 服务与镜像。" "Could not verify artifact storage is enabled. Check the Mega2 service and image.")"
   fi
   if [[ "$MODE" == megaui ]]; then
-    check_health "http://127.0.0.1:${PORT_WEB}/api/health" website-next
+    check_health "http://127.0.0.1:${PORT_WEB}/api/health" megaui-next
     check_health "http://127.0.0.1:${PORT_COLLAB}/health" megaui-collab
   fi
 
@@ -3753,8 +3761,8 @@ if sys.argv[3] == "linux":
 else:
     assert all(p["host_ip"] == sys.argv[4] for p in nginx["ports"])
 if sys.argv[2] == "megaui":
-    assert services["website-next"]["environment"]["MEGA_COLLAB_BROWSER_URL"] == "/collab"
-    assert services["website-next"]["environment"]["MEGA2_OCI_PUBLIC_URL"] == "https://mega.example.test:9443"
+    assert services["megaui-next"]["environment"]["MEGA_COLLAB_BROWSER_URL"] == "/collab"
+    assert services["megaui-next"]["environment"]["MEGA2_OCI_PUBLIC_URL"] == "https://mega.example.test:9443"
     assert services["megaui-collab"]["environment"]["MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED"] == "0"
     assert "proxy_set_header Upgrade" in config
 else:
@@ -4266,12 +4274,12 @@ EOF
       "command": ["service", "http", "--host", "0.0.0.0", "-p", "8000"],
       "environment": {
         "MEGA2_PUBLIC_BASE_URL": "http://mega2:8000",
-        "MEGA_OAUTH__WEBSITE_API_BASE_URL": "http://website-next:7001"
+        "MEGA_OAUTH__WEBSITE_API_BASE_URL": "http://megaui-next:7001"
       },
       "healthcheck": {"test": ["CMD", "curl", "-fsS", "http://127.0.0.1:8000/api/openapi.json"]},
       "ports": [{"host_ip": "127.0.0.1", "target": 8000, "published": "9000", "protocol": "tcp"}]
     },
-    "website-next": {
+    "megaui-next": {
       "image": "genedna/megaui:latest",
       "environment": {
         "APP_BASE_URL": "http://127.0.0.1:7001",
@@ -4344,7 +4352,7 @@ EOF
       "network_mode": "host",
       "environment": {"MEGA_OAUTH__WEBSITE_API_BASE_URL": "http://127.0.0.1:7001"}
     },
-    "website-next": {
+    "megaui-next": {
       "network_mode": "host",
       "environment": {
         "APP_BASE_URL": "http://127.0.0.1:7001",
@@ -4588,7 +4596,7 @@ services:
       timeout: 5s
       retries: 40
       start_period: 20s
-  website-next:
+  megaui-next:
     image: busybox:1.36
     environment:
       EMAIL_PROVIDER: test
@@ -4635,7 +4643,7 @@ services:
     image: busybox:1.36
     ports:
       - "127.0.0.1:9000:8000"
-  website-next:
+  megaui-next:
     image: busybox:1.36
     ports:
       - "127.0.0.1:7001:7001"
@@ -4650,7 +4658,7 @@ EOF
     SECRET_EXPECT='sek"ret' python3 - "$TMP_DIR/secret.json" <<'PY'
 import json, os, sys
 cfg = json.load(open(sys.argv[1], encoding="utf-8"))
-env = cfg["services"]["website-next"].get("environment") or {}
+env = cfg["services"]["megaui-next"].get("environment") or {}
 if env.get("GOOGLE_CLIENT_SECRET") != os.environ["SECRET_EXPECT"]:
     sys.exit("secret round-trip mismatch")
 mega_ports = cfg["services"]["mega2"]["ports"]
@@ -4902,6 +4910,9 @@ prepare_deployment() {
   fi
   local settings_json="$TMP_DIR/config.json"
   if [[ -f "$saved_settings" ]]; then
+    # Settings saved before the web service was renamed from website-next.
+    (umask 077; sed 's/^  website-next:[[:space:]]*$/  megaui-next:/' "$saved_settings" >"$TMP_DIR/previous-override.yml")
+    saved_settings="$TMP_DIR/previous-override.yml"
     EXTRA_COMPOSE_FILE="$saved_settings" docker_compose config --format json >"$TMP_DIR/previous.json"
     settings_json="$TMP_DIR/previous.json"
   fi

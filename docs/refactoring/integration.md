@@ -18,7 +18,7 @@ The landing cases depend on the shared root writer specified in `trunk-push.md`.
 ## Test stack
 
 `docker/docker-compose.test.yml` provides PostgreSQL, Redis, RustFS, optional
-profiled `git-cli`, profile `app` mega2, and profile `web` website-next.
+profiled `git-cli`, profile `app` mega2, and profile `web` megaui-next.
 The default data plane does not start an SMTP capture service. Use the
 fixed project name:
 
@@ -110,7 +110,7 @@ source .env.test
 WEBSITE_IT=1 cargo test -p mega2 --test integration_website_auth -- --test-threads=1
 ```
 
-When `WEBSITE_IT=1` is set, unavailable mega2 or website-next endpoints
+When `WEBSITE_IT=1` is set, unavailable mega2 or megaui-next endpoints
 are failures, not passing skips.
 
 `integration_traces` filter `trace_typed_activation_ddl` observes the
