@@ -936,6 +936,32 @@ def cmd_normalize_volume_dir(raw, cwd):
         return die(str(error))
 
 
+# [oci].max_upload_chunk_bytes caps one blob upload request; docker push sends a
+# layer per request, so this is the largest pushable layer. The server default is 1 GiB.
+OCI_MAX_UPLOAD_DEFAULT = 1024 ** 3
+SIZE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([kmgt]?)(?:i?b)?", re.I)
+
+
+def parse_size(raw):
+    match = SIZE_RE.fullmatch(raw.strip())
+    if not match:
+        raise ValueError(ui_text("请输入大小，例如 1G、512M 或字节数。", "Enter a size such as 1G, 512M or a number of bytes."))
+    number, unit = match.groups()
+    scale = 1024 ** "_KMGT".index(unit.upper() or "_")
+    size = int(float(number) * scale) if "." in number else int(number) * scale
+    if size < 1024 ** 2 or size > 64 * 1024 ** 3:
+        raise ValueError(ui_text("单层上限需要在 1M 到 64G 之间。", "The layer limit must be between 1M and 64G."))
+    return size
+
+
+def cmd_normalize_size(raw):
+    try:
+        print(parse_size(raw))
+        return 0
+    except ValueError as error:
+        return die(str(error))
+
+
 def cmd_build_override(config_path, dest):
     with open(config_path, encoding="utf-8") as handle:
         config = json.load(handle)
@@ -983,6 +1009,15 @@ def cmd_build_override(config_path, dest):
             if enabled not in ("true", "false"):
                 return die(ui_text(f"{feature} 设置必须为 true 或 false。", f"{feature} must be true or false."))
             bucket("mega2").setenv(f"MEGA_{feature}__ENABLED", enabled)
+
+    if spec_value("DL_OCI_ENABLED") == "true" and spec_value("DL_OCI_MAX_UPLOAD"):
+        try:
+            limit = parse_size(spec_value("DL_OCI_MAX_UPLOAD"))
+        except ValueError as error:
+            return die(str(error))
+        current = env_of(services.get("mega2") or {}).get("MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES", str(OCI_MAX_UPLOAD_DEFAULT))
+        if str(limit) != current.strip():
+            bucket("mega2").setenv("MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES", limit)
 
     if mode == "storage":
         admin = spec_value("DL_ADMIN").strip()
@@ -1432,55 +1467,406 @@ def audit_bindings(config):
             raise ValueError(name + ui_text(" 的 host 网络监听未限制为回环", " has a host-network listener outside loopback."))
 
 
-def menu(title, default, rows):
+# Terminal UI. The shell decides the mode once (MEGA2_TUI_MODE / MEGA2_TUI_COLOR):
+# "rich" redraws menus and prompts in place on a left rail, "plain" writes the
+# same structure line by line for dumb terminals, pipes and the wizard tests.
+GLYPH = {"bar": "│", "end": "└", "active": "◆", "done": "◇", "cancel": "■", "warn": "▲",
+         "info": "●", "on": "●", "off": "○"}
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def tui_config():
+    mode = os.environ.get("MEGA2_TUI_MODE")
+    if mode not in ("rich", "plain"):
+        rich = (os.isatty(2) and os.environ.get("TERM", "dumb") not in ("", "dumb")
+                and tui_columns(2) >= 60)
+        mode = "rich" if rich else "plain"
+    color = os.environ.get("MEGA2_TUI_COLOR")
+    if color not in ("0", "1"):
+        color = "1" if mode == "rich" and not os.environ.get("NO_COLOR") else "0"
+    return mode == "rich", color == "1"
+
+
+def tui_columns(*fds):
+    for fd in fds or (2, 1, 0):
+        try:
+            return max(20, os.get_terminal_size(fd).columns)
+        except OSError:
+            continue
+    return 80
+
+
+class Paint:
+    def __init__(self, enabled):
+        self.enabled = enabled
+
+    def __call__(self, code, text):
+        if not self.enabled or not text:
+            return text
+        return "\033[" + code + "m" + text + "\033[0m"
+
+
+def cell_width(ch):
+    import unicodedata
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def text_width(text):
+    return sum(cell_width(ch) for ch in ANSI_RE.sub("", text))
+
+
+def clip_text(text, width):
+    if text_width(text) <= width:
+        return text
+    out, used = [], 0
+    for ch in text:
+        used += cell_width(ch)
+        if used > width - 1:
+            break
+        out.append(ch)
+    return "".join(out) + "…"
+
+
+def screen_rows(lines, cols):
+    return sum(max(1, -(-text_width(line) // cols)) for line in lines)
+
+
+def split_hint(row):
+    match = re.search(r"\s+·\s+", row)
+    if not match:
+        return row, ""
+    return row[:match.start()], row[match.end():]
+
+
+def read_key(fd):
     import select
+    key = os.read(fd, 1)
+    if key != b"\x1b":
+        return key.decode("utf-8", "ignore")
+    seq = b""
+    while len(seq) < 8 and select.select([fd], [], [], 0.03)[0]:
+        seq += os.read(fd, 8)
+    if not seq:
+        return "esc"
+    return {b"[A": "up", b"OA": "up", b"[B": "down", b"OB": "down",
+            b"[C": "right", b"OC": "right", b"[D": "left", b"OD": "left"}.get(seq, "")
+
+
+def read_line(fd, echo=True):
+    import termios
+    before = termios.tcgetattr(fd)
+    if not echo:
+        quiet = termios.tcgetattr(fd)
+        quiet[3] &= ~(termios.ECHO | termios.ECHONL)
+        termios.tcsetattr(fd, termios.TCSANOW, quiet)
+    try:
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                if not data:
+                    raise SystemExit(1)
+                break
+            data += chunk
+    finally:
+        if not echo:
+            termios.tcsetattr(fd, termios.TCSANOW, before)
+    return data.decode("utf-8", "replace").rstrip("\n").rstrip("\r")
+
+
+def interrupted():
+    """Leave like an interrupted process so the shell runs its INT trap."""
+    import signal
+    sys.stderr.write("\033[?25h")
+    sys.stderr.flush()
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    os.kill(os.getpid(), signal.SIGINT)
+    raise SystemExit(130)
+
+
+class Rail:
+    """One block on the rail: draw it, erase it, settle it into a summary."""
+
+    def __init__(self):
+        self.rich, color = tui_config()
+        self.paint = Paint(color)
+        self.out = sys.stderr
+        self.rows = 0
+
+    def cols(self):
+        return tui_columns(2, 0)
+
+    def bar(self, code="90"):
+        return self.paint(code, GLYPH["bar"])
+
+    def draw(self, lines, tail=""):
+        """Write lines, then tail without a newline; the cursor stays after tail."""
+        text = "\n".join(lines + [tail])
+        self.out.write(text)
+        self.out.flush()
+        self.rows = screen_rows(lines + [tail], self.cols())
+
+    def erase(self, rows=None):
+        rows = self.rows if rows is None else rows
+        self.out.write("\r" + ("\033[%dA" % (rows - 1) if rows > 1 else "") + "\033[J")
+
+    def settle(self, title, value, state="done"):
+        code, glyph = {"done": ("32", GLYPH["done"]), "cancel": ("31", GLYPH["cancel"])}[state]
+        lines = [self.bar(), self.paint(code, glyph) + "  " + title,
+                 self.bar() + "  " + self.paint("2", value)]
+        self.out.write("\n".join(lines) + "\n")
+        self.out.flush()
+        return screen_rows(lines, self.cols())
+
+
+def menu(title, default, rows):
     import termios
     import tty
     index = int(default)
-    reader, terminal = sys.stdin, sys.stderr
-    fd = reader.fileno()
-    live = os.environ.get("TERM", "dumb") != "dumb" and os.get_terminal_size(fd).columns >= 55
-    color = live and "NO_COLOR" not in os.environ
-    while True:
-        terminal.write("\n  " + title + "\n")
-        for i, row in enumerate(rows):
-            label = ("  › " if i == index else "    ") + str(i + 1) + "  " + row
-            terminal.write(("\033[1;36m" + label + "\033[0m" if color and i == index else label) + "\n")
-        if not live:
-            hint = ui_text("  输入序号，回车使用选中项，q 退出 › ", "  Enter a number, press Enter for the selected item, or q to quit › ")
-            terminal.write(hint if os.environ.get("MEGA2_DEPLOY_LANG") else "  1 中文 / 2 English [1] › ")
-            terminal.flush()
-            key = reader.readline()
+    danger = [row.startswith("!") for row in rows]
+    rows = [row[1:] if flag else row for row, flag in zip(rows, danger)]
+    rail = Rail()
+    paint = rail.paint
+    fd = sys.stdin.fileno()
+    chosen = os.environ.get("MEGA2_DEPLOY_LANG")
+    digits = [str(i + 1) for i in range(len(rows))]
+    if not rail.rich:
+        while True:
+            rail.out.write(GLYPH["bar"] + "\n" + GLYPH["active"] + "  " + title + "\n")
+            for i, row in enumerate(rows):
+                rail.out.write(GLYPH["bar"] + "  " + ("› " if i == index else "  ") + str(i + 1) + "  " + row + "\n")
+            hint = ui_text("输入序号，回车使用选中项，q 退出 › ",
+                           "Enter a number, press Enter for the selected item, or q to quit › ")
+            rail.out.write(GLYPH["end"] + "  " + (hint if chosen else "1 中文 / 2 English [1] › "))
+            rail.out.flush()
+            key = sys.stdin.readline()
             if not key:
                 raise SystemExit(130)
             key = key.strip()
+            if key in ("q", "Q"):
+                raise SystemExit(130)
+            if key == "":
+                return print(index + 1)
+            if key in digits:
+                return print(key)
+            if key == "k":
+                index = (index - 1) % len(rows)
+            if key == "j":
+                index = (index + 1) % len(rows)
+
+    hint = (ui_text("↑↓ 移动 · Enter 确认 · 数字直选 · q 退出", "↑↓ move · Enter select · number to pick · q quit")
+            if chosen else "↑↓ · Enter · 1 中文 / 2 English · q")
+    width = len(digits[-1])
+
+    def lines():
+        cols = rail.cols()
+        out = [rail.bar(), paint("36", GLYPH["active"]) + "  " + paint("1", title)]
+        for i, row in enumerate(rows):
+            label, note = split_hint(row)
+            active = i == index
+            tone = "31" if danger[i] else "36"
+            radio = paint(tone, GLYPH["on"]) if active else paint("2", GLYPH["off"])
+            prefix = rail.bar("36") + "  " + paint("2", digits[i].rjust(width)) + " " + radio + " "
+            room = cols - 1 - text_width(prefix)
+            label = clip_text(label, room)
+            room -= text_width(label)
+            if active:
+                text = paint("1;31" if danger[i] else "1", label)
+            else:
+                text = paint("31", label) if danger[i] else label
+            if note and room >= 8:
+                text += "  " + paint("2", clip_text(note, room - 2))
+            out.append(prefix + text)
+        return out, paint("36", GLYPH["end"]) + "  " + paint("2", clip_text(hint, cols - 4))
+
+    before = termios.tcgetattr(fd)
+    choice = None
+    try:
+        rail.out.write("\033[?25l")
+        tty.setcbreak(fd, termios.TCSANOW)
+        rail.draw(*lines())
+        while choice is None:
+            key = read_key(fd)
+            if key in ("q", "Q", "esc", "\x04"):
+                rail.erase()
+                rail.settle(title, ui_text("已退出", "Exited") if chosen else "已退出 / Exited", "cancel")
+                raise SystemExit(130)
+            if key in ("\r", "\n"):
+                choice = index
+            elif key in digits:
+                choice = int(key) - 1
+            elif key in ("up", "k", "left"):
+                index = (index - 1) % len(rows)
+            elif key in ("down", "j", "right", "\t"):
+                index = (index + 1) % len(rows)
+            else:
+                continue
+            rail.erase()
+            if choice is None:
+                rail.draw(*lines())
+    except KeyboardInterrupt:
+        rail.erase()
+        rail.settle(title, ui_text("已中断", "Interrupted") if chosen else "已中断 / Interrupted", "cancel")
+        termios.tcsetattr(fd, termios.TCSANOW, before)
+        interrupted()
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, before)
+        rail.out.write("\033[?25h")
+        rail.out.flush()
+    rail.settle(title, split_hint(rows[choice])[0])
+    print(choice + 1)
+
+
+def prompt(kind, label, default, erase, error):
+    """Ask for one line (text, secret) or a yes/no answer (confirm).
+
+    Prints "<rows>:<reply>" where rows is the height of the settled block, so the
+    shell can ask again in its place with a validation message after bad input.
+    """
+    rail = Rail()
+    paint = rail.paint
+    fd = sys.stdin.fileno()
+    if not rail.rich:
+        if kind == "confirm":
+            label += " [y/N]"
+        elif default:
+            label += " [" + default + "]"
+        rail.out.write(GLYPH["bar"] + "\n" + GLYPH["active"] + "  " + label + " › ")
+        rail.out.flush()
+        reply = read_line(fd, echo=kind != "secret")
+        if kind == "secret":
+            rail.out.write("\n")
+        print("0:" + reply)
+        return
+    if int(erase or 0):
+        rail.out.write("\033[%dA\r\033[J" % int(erase))
+    tone = "33" if error else "36"
+    head = paint(tone, GLYPH["warn"] if error else GLYPH["active"]) + "  " + paint("1", label)
+    end = paint(tone, GLYPH["end"]) + ("  " + paint("33", error) if error else "")
+    if kind == "confirm":
+        reply = confirm(rail, head, end, label, tone)
+        print("%d:%s" % (rail.settle(label, ui_text("是", "Yes") if reply else ui_text("否", "No")), "y" if reply else "n"))
+        return
+    lines = [rail.bar(), head]
+    if default:
+        lines.append(rail.bar(tone) + "  " + paint("2", clip_text(ui_text("回车使用 ", "Enter keeps ") + default, rail.cols() - 4)))
+    field = rail.bar(tone) + "  " + paint(tone, "›") + " "
+    rail.out.write("\n".join(lines + [field, end]))
+    rail.out.write("\033[%dA\r\033[%dC" % (screen_rows([end], rail.cols()), text_width(field)))
+    rail.out.flush()
+    above = screen_rows(lines, rail.cols())
+    try:
+        reply = read_line(fd, echo=kind != "secret")
+    except KeyboardInterrupt:
+        rail.erase(above + 1)
+        rail.settle(label, ui_text("已中断", "Interrupted"), "cancel")
+        interrupted()
+    if kind == "secret":
+        rail.erase(above + 1)
+        shown = "•" * min(len(reply), 8) if reply else ui_text("（未填写）", "(empty)")
+    else:
+        rail.erase(above + screen_rows([field + reply], rail.cols()) + 1)
+        shown = reply.strip() or default or ui_text("（未填写）", "(empty)")
+    print("%d:%s" % (rail.settle(label, shown), reply))
+
+
+def confirm(rail, head, end, label, tone):
+    import termios
+    import tty
+    paint = rail.paint
+    fd = sys.stdin.fileno()
+    value = False
+
+    def lines():
+        def option(text, on):
+            return paint(tone, GLYPH["on"]) + " " + text if on else paint("2", GLYPH["off"] + " " + text)
+        row = rail.bar(tone) + "  " + option(ui_text("是", "Yes"), value) + paint("2", "  /  ") + option(ui_text("否", "No"), not value)
+        return [rail.bar(), head, row], end
+
+    before = termios.tcgetattr(fd)
+    try:
+        rail.out.write("\033[?25l")
+        tty.setcbreak(fd, termios.TCSANOW)
+        rail.draw(*lines())
+        while True:
+            key = read_key(fd)
+            if key in ("\r", "\n"):
+                break
+            if key in ("y", "Y"):
+                value = True
+                break
+            if key in ("n", "N"):
+                value = False
+                break
+            if key in ("q", "Q", "esc", "\x04"):
+                rail.erase()
+                rail.settle(label, ui_text("已退出", "Exited"), "cancel")
+                raise SystemExit(130)
+            if key in ("left", "right", "up", "down", "h", "l", "\t", " "):
+                value = not value
+                rail.erase()
+                rail.draw(*lines())
+    except KeyboardInterrupt:
+        rail.erase()
+        rail.settle(label, ui_text("已中断", "Interrupted"), "cancel")
+        termios.tcsetattr(fd, termios.TCSANOW, before)
+        interrupted()
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, before)
+        rail.out.write("\033[?25h")
+    rail.erase()
+    return value
+
+
+def panel(kind, title, *cells):
+    """Key/value card. Values may carry a state prefix: on:, off:, warn:, url:, dim:.
+
+    A key that starts with # is a section heading; an empty key continues the
+    previous row. Rich mode draws a box when it fits; otherwise the rail only.
+    """
+    rich, color = tui_config()
+    paint = Paint(color)
+    cols = tui_columns(1, 2, 0)
+    pairs = list(zip(cells[0::2], cells[1::2]))
+    keyw = max([text_width(k) for k, _ in pairs if k and not k.startswith("#")] or [0])
+
+    def value_of(text):
+        for prefix, code, glyph in (("on:", "32", GLYPH["on"]), ("off:", "2", GLYPH["off"]),
+                                    ("warn:", "33", GLYPH["warn"]), ("url:", "36", ""), ("dim:", "2", "")):
+            if text.startswith(prefix):
+                text = text[len(prefix):]
+                if not rich:
+                    return text
+                if prefix == "off:":
+                    return paint(code, glyph + " " + text)
+                return (paint(code, glyph) + " " + text) if glyph else paint(code, text)
+        return text
+
+    body = []
+    for key, value in pairs:
+        if key.startswith("#"):
+            if body:
+                body.append("")
+            body.append(paint("1", key[1:]))
+        elif key or value:
+            body.append(paint("2", key + " " * (keyw - text_width(key))) + "  " + value_of(value) if keyw else value_of(value))
         else:
-            hint = ui_text("  ↑↓ 选择   Enter 确认   数字直选   q 退出\n", "  ↑↓ select   Enter confirm   number select   q quit\n")
-            terminal.write(hint if os.environ.get("MEGA2_DEPLOY_LANG") else "  ↑↓  Enter  ·  1 中文 / 2 English  ·  q\n")
-            terminal.flush()
-            before = termios.tcgetattr(fd)
-            try:
-                tty.setcbreak(fd, termios.TCSANOW)
-                key = os.read(fd, 1).decode("ascii", "ignore")
-                if key == "\x1b":
-                    seq = b""
-                    while len(seq) < 2 and select.select([fd], [], [], 0.1)[0]:
-                        seq += os.read(fd, 1)
-                    key = {b"[A": "up", b"[B": "down"}.get(seq, "cancel")
-            finally:
-                termios.tcsetattr(fd, termios.TCSANOW, before)
-        if key in ("q", "Q", "\x04", "cancel"):
-            raise SystemExit(130)
-        if key in ("", "\r", "\n"):
-            return print(index + 1)
-        if key in [str(i + 1) for i in range(len(rows))]:
-            return print(key)
-        if key in ("up", "k"):
-            index = (index - 1) % len(rows)
-        if key in ("down", "j"):
-            index = (index + 1) % len(rows)
-        if live:
-            terminal.write("\033[" + str(len(rows) + 3) + "A\033[J")
+            body.append("")
+    code, glyph = {"done": ("32", GLYPH["done"]), "info": ("36", GLYPH["info"]),
+                   "ok": ("32", GLYPH["active"]), "warn": ("33", GLYPH["warn"])}[kind]
+    head = paint(code, glyph) + "  " + paint("1", title)
+    inner = max([text_width(row) for row in body] + [text_width(title) + 2])
+    bar = paint("90", GLYPH["bar"])
+    if rich and inner + 7 <= cols:
+        lines = [bar, head + " " + paint("90", "─" * (inner + 1 - text_width(title)) + "╮"),
+                 bar + " " * (inner + 4) + bar]
+        lines += [bar + "  " + row + " " * (inner - text_width(row)) + "  " + bar for row in body]
+        lines += [bar + " " * (inner + 4) + bar, paint("90", "├" + "─" * (inner + 4) + "╯")]
+    else:
+        lines = [bar, head] + [(bar + "  " + row) if row else bar for row in body]
+    print("\n".join(lines))
 
 
 
@@ -1505,6 +1891,7 @@ def load_choices(config, mode):
     mega_env = env_of(mega)
     for feature in ("OCI", "ARTIFACTS"):
         values[f"{feature}_ENABLED"] = mega_env.get(f"MEGA_{feature}__ENABLED", "true").lower()
+    values["OCI_MAX_UPLOAD"] = mega_env.get("MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES", str(OCI_MAX_UPLOAD_DEFAULT)).strip()
     ssh_cmd = command_ssh_port(mega)
     values["SAVED_SSH_ACTIVE"] = "1" if ssh_cmd is not None else "0"
     is_host = (mega.get("network_mode") or "") == "host"
@@ -1552,6 +1939,10 @@ def main(argv):
         return load_choices(*argv[1:])
     if command == "menu":
         return menu(argv[1], argv[2], argv[3:])
+    if command == "prompt" and len(argv) == 6:
+        return prompt(*argv[1:])
+    if command == "panel" and len(argv) >= 3:
+        return panel(*argv[1:])
     if command == "interface-ips":
         return interface_ips()
     if command == "validate-address":
@@ -1585,6 +1976,8 @@ def main(argv):
         return cmd_patch_cedar_project_push(argv[1], argv[2], argv[3])
     if command == "provision-test-account" and len(argv) == 1:
         return cmd_provision_test_account()
+    if command == "normalize-size" and len(argv) == 2:
+        return cmd_normalize_size(argv[1])
     if command == "normalize-volume-dir" and len(argv) == 3:
         return cmd_normalize_volume_dir(argv[1], argv[2])
     if command == "parse-config" and len(argv) == 2:
@@ -1613,6 +2006,236 @@ ui_line() {
   printf '\n'
 }
 
+# Terminal UI. tui_init picks rich mode for an interactive terminal of at least 60
+# columns (TERM other than dumb): menus, prompts and progress redraw in place on a
+# left rail. Everything else gets plain mode with the same structure, line by line.
+# NO_COLOR keeps the layout and drops colors. Until tui_init runs, output goes to stderr.
+TUI_FD=2
+TUI_RICH=0
+TUI_COLOR=0
+TUI_TICK=1
+TUI_LAST_LINES=0
+TUI_LOG=""
+TUI_LOG_KEPT=0
+TUI_SPIN_PID=""
+TUI_TASK_LABEL=""
+TUI_TASK_START=0
+TUI_TASK_OFFSET=0
+TUI_CARD_SHOWN=""
+PROMPT_ERROR=""
+T_RESET="" T_BOLD="" T_DIM="" T_GRAY="" T_CYAN="" T_GREEN="" T_YELLOW="" T_RED="" T_BADGE=""
+
+tui_cols() {
+  local size cols=""
+  if size=$(stty size 2>/dev/null <&3); then cols=${size#* }; fi
+  [[ "$cols" =~ ^[0-9]+$ && "$cols" -gt 0 ]] || cols=${COLUMNS:-80}
+  printf '%s' "$cols"
+}
+
+tui_init() {
+  TUI_FD=4
+  TUI_RICH=0
+  TUI_COLOR=0
+  if [[ -t 4 && -n "${TERM:-}" && "${TERM:-}" != dumb && "$(tui_cols)" -ge 60 ]]; then TUI_RICH=1; fi
+  if [[ "$TUI_RICH" == 1 && -z "${NO_COLOR:-}" ]]; then
+    TUI_COLOR=1
+    T_RESET=$'\033[0m' T_BOLD=$'\033[1m' T_DIM=$'\033[2m' T_GRAY=$'\033[90m' T_CYAN=$'\033[36m'
+    T_GREEN=$'\033[32m' T_YELLOW=$'\033[33m' T_RED=$'\033[31m' T_BADGE=$'\033[1;30;46m'
+  fi
+  if sleep 0.01 2>/dev/null; then TUI_TICK=0.08; fi
+  MEGA2_TUI_MODE=plain
+  [[ "$TUI_RICH" != 1 ]] || MEGA2_TUI_MODE=rich
+  MEGA2_TUI_COLOR=$TUI_COLOR
+  export MEGA2_TUI_MODE MEGA2_TUI_COLOR
+}
+
+tui_bar() {
+  printf '%s│%s' "$T_GRAY" "$T_RESET"
+}
+
+# A validation message waits for the next prompt, which redraws itself in place
+# with the message. Any other output prints it first as a warning line.
+tui_flush() {
+  local message=$PROMPT_ERROR
+  PROMPT_ERROR=""
+  TUI_LAST_LINES=0
+  if [[ -n "$message" ]]; then
+    printf '%s▲%s  %s\n' "$T_YELLOW" "$T_RESET" "$message" >&"$TUI_FD"
+  fi
+}
+
+tui_say() {
+  tui_flush
+  printf '%s\n%s%s%s  %s\n' "$(tui_bar)" "$1" "$2" "$T_RESET" "$3" >&"$TUI_FD"
+}
+
+ui_info() { tui_say "$T_CYAN" "●" "$(ui_text "$1" "$2")"; }
+ui_ok() { tui_say "$T_GREEN" "◇" "$(ui_text "$1" "$2")"; }
+ui_warn() { tui_say "$T_YELLOW" "▲" "$(ui_text "$1" "$2")"; }
+
+ui_note() {
+  tui_flush
+  printf '%s  %s%s%s\n' "$(tui_bar)" "$T_DIM" "$(ui_text "$1" "$2")" "$T_RESET" >&"$TUI_FD"
+}
+
+prompt_invalid() {
+  local message
+  message=$(ui_text "$1" "$2")
+  if [[ "$TUI_RICH" == 1 && "$TUI_LAST_LINES" -gt 0 ]]; then
+    PROMPT_ERROR=$message
+    return
+  fi
+  tui_flush
+  printf '%s▲%s  %s\n' "$T_YELLOW" "$T_RESET" "$message" >&"$TUI_FD"
+}
+
+tui_intro() {
+  printf '%s┌%s  %s Mega %s  %smega2 · MegaUI%s\n' "$T_GRAY" "$T_RESET" "$T_BADGE" "$T_RESET" "$T_DIM" "$T_RESET" >&"$TUI_FD"
+}
+
+# Step 1-3 of the wizard, or 4 once installation starts.
+tui_stepper() {
+  local current="$1" i=1 label line="" badge
+  for label in "$(ui_text "部署内容" "Deployment")" "$(ui_text "访问方式" "Access")" "$(ui_text "确认安装" "Confirm")"; do
+    [[ -z "$line" ]] || line="${line}${T_GRAY} ── ${T_RESET}"
+    if [[ "$i" -lt "$current" ]]; then line="${line}${T_GREEN}✔ ${label}${T_RESET}"
+    elif [[ "$i" == "$current" ]]; then line="${line}${T_CYAN}${T_BOLD}● ${label}${T_RESET}"
+    else line="${line}${T_DIM}○ ${label}${T_RESET}"; fi
+    i=$((i + 1))
+  done
+  TUI_CARD_SHOWN=""
+  badge="${current} / 3"
+  [[ "$current" -le 3 ]] || badge=$(ui_text "安装" "Install")
+  tui_flush
+  printf '%s\n%s├─%s %s %s %s  %s\n' "$(tui_bar)" "$T_GRAY" "$T_RESET" "$T_BADGE" "$badge" "$T_RESET" "$line" >&"$TUI_FD"
+}
+
+tui_panel() {
+  tui_flush
+  run_py panel "$@" >&"$TUI_FD"
+}
+
+# state_cell <true|false> <text>: a panel value with an on/off marker.
+state_cell() {
+  if [[ "$1" == true || "$1" == 1 ]]; then printf 'on:%s' "$2"; else printf 'off:%s' "$2"; fi
+}
+
+configured_cell() {
+  if [[ -n "$1" ]]; then state_cell true "$(ui_text "已设置" "configured")"; else state_cell false "$(ui_text "未设置" "not configured")"; fi
+}
+
+tui_elapsed() {
+  if [[ "$1" -lt 60 ]]; then printf '%ss' "$1"; else printf '%dm %02ds' $(($1 / 60)) $(($1 % 60)); fi
+}
+
+tui_log_size() {
+  local size=0
+  [[ -z "$TUI_LOG" || ! -f "$TUI_LOG" ]] || size=$(wc -c <"$TUI_LOG" | tr -d '[:space:]')
+  printf '%s' "${size:-0}"
+}
+
+# Runs a command for the current task. Its output goes to the install log; the
+# spinner shows the latest line and a failure shows the tail.
+tui_run() {
+  "$@" </dev/null >>"${TUI_LOG:-/dev/null}" 2>&1
+}
+
+tui_spinner() {
+  trap - EXIT INT TERM
+  set +e +o pipefail
+  local label="$1" offset="$2" start=$SECONDS i=0 tick=0 cols width room line latest="" elapsed
+  local -a frames
+  frames=("⠋" "⠙" "⠹" "⠸" "⠼" "⠴" "⠦" "⠧" "⠇" "⠏")
+  cols=$(tui_cols)
+  # Byte length over-counts CJK and symbols, so the line never wraps.
+  width=$(printf '%s' "$label" | LC_ALL=C wc -c | tr -d '[:space:]')
+  while :; do
+    if [[ $((tick % 4)) == 0 && -n "$TUI_LOG" ]]; then
+      latest=$(tail -c +$((offset + 1)) "$TUI_LOG" 2>/dev/null | tail -n 1 | LC_ALL=C tr -c '\040-\176' ' ')
+      latest=$(trim "$latest")
+    fi
+    elapsed=$(tui_elapsed $((SECONDS - start)))
+    line="${T_CYAN}${frames[$i]}${T_RESET}  ${label}  ${T_DIM}${elapsed}${T_RESET}"
+    room=$((cols - width - ${#elapsed} - 10))
+    if [[ "$room" -gt 12 && -n "$latest" ]]; then
+      [[ ${#latest} -le $room ]] || latest="${latest:0:$((room - 1))}…"
+      line="${line}  ${T_DIM}${latest}${T_RESET}"
+    fi
+    printf '\r\033[K%s' "$line" >&"$TUI_FD"
+    sleep "$TUI_TICK"
+    i=$(((i + 1) % 10))
+    tick=$((tick + 1))
+  done
+}
+
+tui_task_start() {
+  tui_stop_spinner
+  tui_flush
+  TUI_TASK_LABEL=$1
+  TUI_TASK_START=$SECONDS
+  TUI_TASK_OFFSET=$(tui_log_size)
+  printf '%s\n' "$(tui_bar)" >&"$TUI_FD"
+  if [[ "$TUI_RICH" == 1 ]]; then
+    printf '\033[?25l' >&"$TUI_FD"
+    tui_spinner "$1" "$TUI_TASK_OFFSET" &
+    TUI_SPIN_PID=$!
+  else
+    printf '◆  %s …\n' "$1" >&"$TUI_FD"
+  fi
+}
+
+tui_stop_spinner() {
+  [[ -n "$TUI_SPIN_PID" ]] || return 0
+  kill "$TUI_SPIN_PID" 2>/dev/null || true
+  wait "$TUI_SPIN_PID" 2>/dev/null || true
+  TUI_SPIN_PID=""
+  printf '\r\033[K\033[?25h' >&"$TUI_FD"
+}
+
+# tui_task_end ok|warn|fail [detail]
+tui_task_end() {
+  local status="$1" detail="${2:-}" elapsed color glyph line
+  [[ -n "$TUI_TASK_LABEL" ]] || return 0
+  tui_stop_spinner
+  elapsed=$((SECONDS - TUI_TASK_START))
+  case "$status" in
+    ok) color=$T_GREEN glyph="◇" ;;
+    warn) color=$T_YELLOW glyph="▲" ;;
+    *) color=$T_RED glyph="■" ;;
+  esac
+  line="${color}${glyph}${T_RESET}  ${TUI_TASK_LABEL}"
+  [[ -z "$detail" ]] || line="${line}  ${T_DIM}${detail}${T_RESET}"
+  [[ "$elapsed" -lt 1 ]] || line="${line}  ${T_DIM}$(tui_elapsed "$elapsed")${T_RESET}"
+  printf '%s\n' "$line" >&"$TUI_FD"
+  TUI_TASK_LABEL=""
+  if [[ "$status" == fail && -n "$TUI_LOG" && -f "$TUI_LOG" ]]; then
+    while IFS= read -r line; do
+      printf '%s  %s%s%s\n' "$(tui_bar)" "$T_DIM" "$line" "$T_RESET" >&"$TUI_FD"
+    done < <(tail -c +$((TUI_TASK_OFFSET + 1)) "$TUI_LOG" | tail -n 12)
+  fi
+}
+
+# Moves the session log next to the deployment so it outlives the temp directory.
+tui_keep_log() {
+  local kept
+  [[ "$TUI_LOG_KEPT" != 1 ]] || return 0
+  (umask 077; mkdir -p "$STATE_DIR/logs")
+  kept="$STATE_DIR/logs/deploy-local-$(date +%Y%m%d-%H%M%S).log"
+  (umask 077; cat "$TUI_LOG" >"$kept" 2>/dev/null || : >"$kept")
+  TUI_LOG=$kept
+  TUI_LOG_KEPT=1
+}
+
+tui_interrupted() {
+  local spinning=$TUI_SPIN_PID task=$TUI_TASK_LABEL
+  tui_stop_spinner
+  # The terminal's ^C echo can wrap the spinner line onto a second row.
+  [[ -z "$spinning" ]] || printf '\033[1A\033[K' >&"$TUI_FD"
+  if [[ -n "$task" ]]; then printf '%s\n%s■%s  %s\n' "$(tui_bar)" "$T_RED" "$T_RESET" "$task" >&"$TUI_FD"; fi
+  printf '%s\n%s└%s  %s\n' "$(tui_bar)" "$T_RED" "$T_RESET" "$(ui_text "已中断安装。" "Installation interrupted.")" >&"$TUI_FD"
+  exit 130
+}
+
 usage() {
   if [[ "${MEGA2_DEPLOY_LANG:-}" != zh ]]; then
     cat <<'EN_HELP'
@@ -1637,6 +2260,8 @@ Usage: ./deploy-local.sh [megaui | storage-only | compose.yml | URL]
   MEGA2_TEST_SSH_PUBKEY Optional SSH public key path or string for the test account
   MEGA2_SSH_ENABLED    Expose Mega2 SSH port via service multi (true/false)
   MEGA2_SSH_PORT       External/local Mega2 SSH port (1024-65535, default: 2222)
+  MEGA2_OCI_MAX_LAYER_SIZE  Largest pushable OCI image layer, e.g. 512M or 4G (default 1G)
+  NO_COLOR             Turn off colors (TERM=dumb or under 60 columns: line-by-line output)
 
 EN_HELP
   fi
@@ -1672,13 +2297,20 @@ EN_HELP
       MEGA2_TEST_SSH_PUBKEY   可选：为测试账号绑定的 SSH 公钥文件路径或公钥内容
       MEGA2_SSH_ENABLED       启用并暴露 Mega2 SSH 端口（true/false）
       MEGA2_SSH_PORT          对外/本机 Mega2 SSH 端口（1024–65535，默认 2222）
+      MEGA2_OCI_MAX_LAYER_SIZE 可推送的 OCI 单层镜像上限，如 512M、4G（默认 1G）
+      NO_COLOR                关闭颜色（TERM=dumb 或不足 60 列时逐行输出）
   - macOS 安装带 .orb.local 的 OrbStack 栈，Linux 安装带 network_mode: host 的栈。
   - 默认仅本机访问。允许外部访问时仅发布 Nginx HTTPS，使用 IP 或指定域名及自动生成的私有 CA 证书。
 EOF
 }
 
 die() {
-  ui_line "错误：$1" "Error: $1" >&2
+  tui_task_end fail
+  tui_flush
+  printf '%s\n%s■%s  %s\n' "$(tui_bar)" "$T_RED" "$T_RESET" "$(ui_text "错误：$1" "Error: $1")" >&2
+  if [[ "$TUI_LOG_KEPT" == 1 ]]; then
+    printf '%s  %s%s%s\n' "$(tui_bar)" "$T_DIM" "$(ui_text "完整日志：${TUI_LOG}" "Full log: ${TUI_LOG}")" "$T_RESET" >&2
+  fi
   exit 1
 }
 
@@ -1692,11 +2324,14 @@ ok() {
 }
 
 quit_clean() {
-  echo "$1"
+  tui_stop_spinner
+  printf '%s\n└  %s\n' "│" "$1"
   exit 0
 }
 
 cleanup_tmp() {
+  tui_stop_spinner
+  if [[ "$TUI_RICH" == 1 ]]; then printf '\033[?25h' >&"$TUI_FD"; fi
   if [[ -n "${TEST_SRV_PID:-}" ]]; then
     kill "$TEST_SRV_PID" 2>/dev/null || true
     wait "$TEST_SRV_PID" 2>/dev/null || true
@@ -1712,6 +2347,8 @@ make_tmp() {
   base=${base%/}
   TMP_DIR=$(mktemp -d "${base:-/tmp}/deploy-local.XXXXXX")
   chmod 700 "$TMP_DIR"
+  TUI_LOG="$TMP_DIR/install.log"
+  (umask 077; : >"$TUI_LOG")
 }
 
 run_py() {
@@ -1931,18 +2568,32 @@ open_wizard_terminal() {
   else exec 3</dev/tty || die "$(ui_text "无法读取交互终端。" "Cannot read the interactive terminal.")"; fi
 }
 
-prompt_line() {
-  printf '%s: ' "$1" >&4
-  IFS= read -r PROMPT_REPLY <&3 || die "$(ui_text "无法读取输入" "Cannot read input.")"
+# tui_prompt text|secret|confirm <label> [default]: sets PROMPT_REPLY. After
+# prompt_invalid, the next call redraws the same prompt in place with the message.
+tui_prompt() {
+  local kind="$1" label="$2" fallback="${3:-}" erase=0 error="" out status=0
+  if [[ -n "$PROMPT_ERROR" && "$TUI_LAST_LINES" -gt 0 ]]; then
+    erase=$TUI_LAST_LINES
+    error=$PROMPT_ERROR
+    PROMPT_ERROR=""
+  fi
+  tui_flush
+  out=$(run_py prompt "$kind" "$label" "$fallback" "$erase" "$error" <&3 2>&4) || status=$?
+  if [[ "$status" == 130 ]]; then quit_clean "$(ui_text "已退出安装。" "Installer exited.")"; fi
+  [[ "$status" == 0 ]] || die "$(ui_text "无法读取输入" "Cannot read input.")"
+  TUI_LAST_LINES=${out%%:*}
+  PROMPT_REPLY=${out#*:}
   PROMPT_REPLY=${PROMPT_REPLY%$'\r'}
+}
+
+prompt_line() {
+  tui_prompt text "$1"
 }
 
 prompt_default() {
   local reply
-  printf '%s [%s]: ' "$1" "$2" >&4
-  IFS= read -r reply <&3 || die "$(ui_text "无法读取输入" "Cannot read input.")"
-  reply=${reply%$'\r'}
-  reply=$(trim "$reply")
+  tui_prompt text "$1" "$2"
+  reply=$(trim "$PROMPT_REPLY")
   if [[ -z "$reply" ]]; then
     PROMPT_REPLY=$2
   else
@@ -1951,18 +2602,13 @@ prompt_default() {
 }
 
 prompt_secret() {
-  printf '%s: ' "$1" >&4
-  IFS= read -rs PROMPT_REPLY <&3 || die "$(ui_text "无法读取输入" "Cannot read input.")"
-  printf '\n' >&4
-  PROMPT_REPLY=${PROMPT_REPLY%$'\r'}
+  tui_prompt secret "$1"
 }
 
 ask_yes() {
   local reply
-  printf '%s [y/N]: ' "$1" >&4
-  IFS= read -r reply <&3 || die "$(ui_text "无法读取输入" "Cannot read input.")"
-  reply=${reply%$'\r'}
-  reply=$(trim "$reply")
+  tui_prompt confirm "$1"
+  reply=$(trim "$PROMPT_REPLY")
   case "$reply" in
     y|Y|yes|YES|是) return 0 ;;
     *) return 1 ;;
@@ -1977,14 +2623,14 @@ ask_image_into() {
       printf -v "$__var" '%s' "$NORMALIZED_IMAGE"
       return
     fi
-    ui_line "镜像引用无效：${IMAGE_ERROR}" "Invalid image reference: ${IMAGE_ERROR}" >&4
+    prompt_invalid "镜像引用无效：${IMAGE_ERROR}" "Invalid image reference: ${IMAGE_ERROR}"
   done
 }
 
 ask_megaui_images() {
   while true; do
-    ui_line "MegaUI 的网页、数据库初始化和协作镜像使用同一个发布标签。" "The MegaUI web, database initialization and collaboration images share a release tag." >&4
-    ui_line "回车保留当前镜像。输入标签可统一修改，也可输入「分别」逐个设置。" "Press Enter to keep the current images, enter a shared tag, or type separate to set them individually." >&4
+    ui_note "MegaUI 的网页、数据库初始化和协作镜像使用同一个发布标签。" "The MegaUI web, database initialization and collaboration images share a release tag."
+    ui_note "回车保留当前镜像。输入标签可统一修改，也可输入「分别」逐个设置。" "Press Enter to keep the current images, enter a shared tag, or type separate to set them individually."
     prompt_line "$(ui_text "MegaUI 标签" "MegaUI tag")"
     if [[ -z "$PROMPT_REPLY" ]]; then return; fi
     if classify_shared_choice "$PROMPT_REPLY"; then
@@ -2012,7 +2658,7 @@ ask_megaui_images() {
           ;;
       esac
     fi
-    ui_line "共用标签不能包含 /、@ 或空格。请输入标签，或输入 分别。" "A shared tag cannot contain /, @ or spaces. Enter a tag or type separate." >&4
+    prompt_invalid "共用标签不能包含 /、@ 或空格。请输入标签，或输入 分别。" "A shared tag cannot contain /, @ or spaces. Enter a tag or type separate."
   done
 }
 
@@ -2029,7 +2675,7 @@ ask_pair() {
     if [[ -n "$id" ]]; then
       break
     fi
-    ui_line "client id 不能为空。" "Client ID is required." >&4
+    prompt_invalid "client id 不能为空。" "Client ID is required."
   done
   while true; do
     prompt_secret "${label} client secret"
@@ -2037,7 +2683,7 @@ ask_pair() {
     if [[ -n "$secret" ]]; then
       break
     fi
-    ui_line "client secret 不能为空。" "Client secret is required." >&4
+    prompt_invalid "client secret 不能为空。" "Client secret is required."
   done
   printf -v "$id_var" '%s' "$id"
   printf -v "$secret_var" '%s' "$secret"
@@ -2057,7 +2703,7 @@ ask_email() {
         break
         ;;
       *)
-        ui_line "请输入 test、smtp 或 resend。" "Enter test, smtp or resend." >&4
+        prompt_invalid "请输入 test、smtp 或 resend。" "Enter test, smtp or resend."
         ;;
     esac
   done
@@ -2072,7 +2718,7 @@ ask_email() {
       if [[ -n "$SMTP_HOST" ]]; then
         break
       fi
-      ui_line "SMTP 主机不能为空。" "SMTP host is required." >&4
+      prompt_invalid "SMTP 主机不能为空。" "SMTP host is required."
     done
     while true; do
       prompt_default "$(ui_text "SMTP 端口" "SMTP port")" "587"
@@ -2080,7 +2726,7 @@ ask_email() {
         SMTP_PORT=$PROMPT_REPLY
         break
       fi
-      ui_line "端口需要是 1–65535 的整数。" "Enter an integer from 1 to 65535." >&4
+      prompt_invalid "端口需要是 1–65535 的整数。" "Enter an integer from 1 to 65535."
     done
     prompt_default "$(ui_text "发件人" "Sender address")" "noreply@mega2-local.test"
     EMAIL_FROM=$PROMPT_REPLY
@@ -2093,7 +2739,7 @@ ask_email() {
         if [[ -n "$SMTP_PASS" ]]; then
           break
         fi
-        ui_line "已经填写了用户，密码不能为空。" "A password is required when an SMTP user is set." >&4
+        prompt_invalid "已经填写了用户，密码不能为空。" "A password is required when an SMTP user is set."
       done
     fi
     return
@@ -2104,7 +2750,7 @@ ask_email() {
     if [[ -n "$RESEND_KEY" ]]; then
       break
     fi
-    ui_line "API key 不能为空。" "API key is required." >&4
+    prompt_invalid "API key 不能为空。" "API key is required."
   done
   prompt_default "$(ui_text "发件人" "Sender address")" "noreply@mega2-local.test"
   EMAIL_FROM=$PROMPT_REPLY
@@ -2120,7 +2766,7 @@ ask_site_name() {
       return
     fi
     if [[ ${#value} -gt 80 ]]; then
-      ui_line "项目名称不能超过 80 个字符。" "Use at most 80 characters for the project name." >&4
+      prompt_invalid "项目名称不能超过 80 个字符。" "Use at most 80 characters for the project name."
       continue
     fi
     SITE_NAME=$value
@@ -2135,7 +2781,7 @@ ask_admin_emails() {
       ADMIN_EMAILS=$EMAIL_LIST
       return
     fi
-    ui_line "邮箱名单无效：${EMAIL_ERROR}" "Invalid email list: ${EMAIL_ERROR}" >&4
+    prompt_invalid "邮箱名单无效：${EMAIL_ERROR}" "Invalid email list: ${EMAIL_ERROR}"
   done
 }
 
@@ -2152,7 +2798,7 @@ ask_ai() {
     if valid_http_url "$AI_BASE"; then
       break
     fi
-    ui_line "地址需要以 http:// 或 https:// 开头。" "The address must begin with http:// or https://." >&4
+    prompt_invalid "地址需要以 http:// 或 https:// 开头。" "The address must begin with http:// or https://."
   done
   while true; do
     prompt_secret "AI API key"
@@ -2160,7 +2806,7 @@ ask_ai() {
     if [[ -n "$AI_KEY" ]]; then
       break
     fi
-    ui_line "API key 不能为空。" "API key is required." >&4
+    prompt_invalid "API key 不能为空。" "API key is required."
   done
   while true; do
     prompt_line "$(ui_text "模型名" "Model name")"
@@ -2168,7 +2814,7 @@ ask_ai() {
     if [[ -n "$AI_MODEL" ]]; then
       break
     fi
-    ui_line "模型名不能为空。" "A model name is required." >&4
+    prompt_invalid "模型名不能为空。" "A model name is required."
   done
 }
 
@@ -2267,7 +2913,7 @@ ssh_pubkey_label() {
 
 edit_test_account() {
   if [[ "${FEISHU_ENABLED:-0}" == 1 ]]; then
-    ui_line "当前配置启用了飞书登录，不使用默认测试账号。" "Feishu sign-in is active; default test account creation is disabled." >&4
+    ui_info "当前配置启用了飞书登录，不使用默认测试账号。" "Feishu sign-in is active; default test account creation is disabled."
     return
   fi
   while true; do
@@ -2300,7 +2946,7 @@ edit_test_account() {
             TEST_USER=$NORMALIZED_TEST_USER
             break
           fi
-          ui_line "用户名无效：${TEST_ACCOUNT_ERROR}" "Invalid username: ${TEST_ACCOUNT_ERROR}" >&4
+          prompt_invalid "用户名无效：${TEST_ACCOUNT_ERROR}" "Invalid username: ${TEST_ACCOUNT_ERROR}"
         done
         ;;
       4)
@@ -2310,7 +2956,7 @@ edit_test_account() {
             TEST_EMAIL=$NORMALIZED_TEST_EMAIL
             break
           fi
-          ui_line "邮箱无效：${TEST_ACCOUNT_ERROR}" "Invalid email: ${TEST_ACCOUNT_ERROR}" >&4
+          prompt_invalid "邮箱无效：${TEST_ACCOUNT_ERROR}" "Invalid email: ${TEST_ACCOUNT_ERROR}"
         done
         ;;
       5)
@@ -2320,7 +2966,7 @@ edit_test_account() {
             TEST_PASSWORD=$NORMALIZED_TEST_PASSWORD
             break
           fi
-          ui_line "密码无效：${TEST_ACCOUNT_ERROR}" "Invalid password: ${TEST_ACCOUNT_ERROR}" >&4
+          prompt_invalid "密码无效：${TEST_ACCOUNT_ERROR}" "Invalid password: ${TEST_ACCOUNT_ERROR}"
         done
         ;;
       6)
@@ -2330,7 +2976,7 @@ edit_test_account() {
             TEST_SSH_PUBKEY=$NORMALIZED_SSH_PUBKEY
             break
           fi
-          ui_line "SSH 公钥无效：${TEST_ACCOUNT_ERROR}" "Invalid SSH public key: ${TEST_ACCOUNT_ERROR}" >&4
+          prompt_invalid "SSH 公钥无效：${TEST_ACCOUNT_ERROR}" "Invalid SSH public key: ${TEST_ACCOUNT_ERROR}"
         done
         ;;
     esac
@@ -2339,11 +2985,11 @@ edit_test_account() {
 
 edit_ssh() {
   if [[ "$MODE" == megaui ]]; then
-    ui_line "说明：MegaUI 模式下开启 SSH 将通过 service multi 暴露 Git SSH 端口，支持 clone/fetch 与 Git SSH push。" \
-      "Note: Enabling SSH in MegaUI mode runs service multi with SSH push (receive-pack) and clone/fetch." >&4
+    ui_note "说明：MegaUI 模式下开启 SSH 将通过 service multi 暴露 Git SSH 端口，支持 clone/fetch 与 Git SSH push。" \
+      "Note: Enabling SSH in MegaUI mode runs service multi with SSH push (receive-pack) and clone/fetch."
   else
-    ui_line "说明：storage-only 模式下开启 SSH 将通过 service multi 暴露 Git SSH 端口（仅支持 clone/fetch 只读，推送仍走 HTTP）。" \
-      "Note: Enabling SSH in storage-only mode exposes read-only Git SSH (upload-pack only; pushes use HTTP)." >&4
+    ui_note "说明：storage-only 模式下开启 SSH 将通过 service multi 暴露 Git SSH 端口（仅支持 clone/fetch 只读，推送仍走 HTTP）。" \
+      "Note: Enabling SSH in storage-only mode exposes read-only Git SSH (upload-pack only; pushes use HTTP)."
   fi
   while true; do
     local status_label
@@ -2373,7 +3019,7 @@ edit_ssh() {
             PREFERRED_SSH=$PROMPT_REPLY
             break
           fi
-          ui_line "端口需要是 1024–65535 的整数，不能有前导 0。" "Enter a port from 1024 to 65535 without leading zeros." >&4
+          prompt_invalid "端口需要是 1024–65535 的整数，不能有前导 0。" "Enter a port from 1024 to 65535 without leading zeros."
         done
         ;;
     esac
@@ -2414,6 +3060,53 @@ apply_test_account_and_ssh_env_overrides() {
     SSH_PORT=$MEGA2_SSH_PORT
     PREFERRED_SSH=$MEGA2_SSH_PORT
   fi
+}
+
+normalize_size_val() {
+  local err
+  err=$(mktemp "${TMPDIR:-/tmp}/deploy-local-err.XXXXXX")
+  if ! NORMALIZED_SIZE=$(run_py normalize-size "$1" 2>"$err"); then
+    SIZE_ERROR=$(cat "$err")
+    rm -f "$err"
+    return 1
+  fi
+  rm -f "$err"
+}
+
+# size_label <bytes>: 1073741824 -> 1 GiB
+size_label() {
+  local bytes="$1"
+  if [[ ! "$bytes" =~ ^[0-9]+$ ]]; then printf '%s' "$bytes"
+  elif [[ $((bytes % 1073741824)) == 0 ]]; then printf '%s GiB' $((bytes / 1073741824))
+  elif [[ $((bytes % 1048576)) == 0 ]]; then printf '%s MiB' $((bytes / 1048576))
+  else printf '%s B' "$bytes"; fi
+}
+
+ask_oci_max_upload() {
+  ui_note "docker push 用一个请求上传一层，超过上限的层会被拒绝。请求体会缓存在内存中，请按可用内存设置，默认 1G。" \
+    "docker push uploads each layer in one request; larger layers are rejected. The body is buffered in memory, so size it to the available RAM. Default: 1G."
+  while true; do
+    prompt_default "$(ui_text "单层镜像上限（如 1G、512M、4G）" "Largest image layer (for example 1G, 512M or 4G)")" "$(size_label "$OCI_MAX_UPLOAD")"
+    if normalize_size_val "$PROMPT_REPLY"; then
+      OCI_MAX_UPLOAD=$NORMALIZED_SIZE
+      return
+    fi
+    prompt_invalid "$SIZE_ERROR" "$SIZE_ERROR"
+  done
+}
+
+choose_oci() {
+  local selected=0
+  [[ "$OCI_ENABLED" != false ]] || selected=1
+  setup_menu "$(ui_text "是否启用 Mega2 OCI Registry（容器镜像仓库）？" "Enable Mega2 OCI Registry (container images)?")" "$selected" \
+    "$(ui_text "启用  ·  单层上限 $(size_label "$OCI_MAX_UPLOAD")" "Enable  ·  layer limit $(size_label "$OCI_MAX_UPLOAD")")" \
+    "$(ui_text "关闭" "Disable")" \
+    "$(ui_text "启用并修改单层上限" "Enable and change the layer limit")"
+  case "$MENU_CHOICE" in
+    1) OCI_ENABLED=true ;;
+    2) OCI_ENABLED=false ;;
+    *) OCI_ENABLED=true; ask_oci_max_upload ;;
+  esac
 }
 
 normalize_volume_dir_val() {
@@ -2458,18 +3151,18 @@ volume_dir_label() {
 ask_volume_dir() {
   local __var="$1" label="$2" current="${!1:-}" hint
   hint=$(ui_text "输入宿主机目录（直接回车保留当前设置，输入 default 恢复为 Docker 命名卷）" "Enter a host directory (press Enter to keep current, or type default for a Docker named volume)")
-  ui_line "$hint" "$hint" >&4
+  ui_note "$hint" "$hint"
   while true; do
     prompt_default "$label" "$(volume_dir_label "$current")"
     if [[ "$PROMPT_REPLY" == "$(volume_dir_label "$current")" ]]; then
       return
     fi
     if ! normalize_volume_dir_val "$PROMPT_REPLY"; then
-      ui_line "目录无效：${VOLUME_ERROR}" "Invalid directory: ${VOLUME_ERROR}" >&4
+      prompt_invalid "目录无效：${VOLUME_ERROR}" "Invalid directory: ${VOLUME_ERROR}"
       continue
     fi
     if volume_dir_conflict "$NORMALIZED_VOLUME_DIR" "$__var"; then
-      ui_line "目录已被 ${VOLUME_CONFLICT_NAME} 使用，请为不同服务指定独立目录。" "This directory is already used by ${VOLUME_CONFLICT_NAME}; choose distinct directories per service." >&4
+      prompt_invalid "目录已被 ${VOLUME_CONFLICT_NAME} 使用，请为不同服务指定独立目录。" "This directory is already used by ${VOLUME_CONFLICT_NAME}; choose distinct directories per service."
       continue
     fi
     printf -v "$__var" '%s' "$NORMALIZED_VOLUME_DIR"
@@ -2479,14 +3172,14 @@ ask_volume_dir() {
 
 ask_shared_data_root() {
   local root_dir=""
-  ui_line "将自动在该根目录下使用 rustfs、postgres、redis、mega2 子目录；输入 default 恢复全部为 Docker 命名卷。" "Subdirectories rustfs, postgres, redis and mega2 will be used under this root; type default to reset all to Docker named volumes." >&4
+  ui_note "将自动在该根目录下使用 rustfs、postgres、redis、mega2 子目录；输入 default 恢复全部为 Docker 命名卷。" "Subdirectories rustfs, postgres, redis and mega2 will be used under this root; type default to reset all to Docker named volumes."
   while true; do
     prompt_line "$(ui_text "数据卷宿主机根目录（直接回车取消）" "Host data root directory (Enter to cancel)")"
     local reply
     reply=$(trim "$PROMPT_REPLY")
     [[ -n "$reply" ]] || return
     if ! normalize_volume_dir_val "$reply"; then
-      ui_line "目录无效：${VOLUME_ERROR}" "Invalid directory: ${VOLUME_ERROR}" >&4
+      prompt_invalid "目录无效：${VOLUME_ERROR}" "Invalid directory: ${VOLUME_ERROR}"
       continue
     fi
     root_dir=$NORMALIZED_VOLUME_DIR
@@ -2497,13 +3190,13 @@ ask_shared_data_root() {
       VOL_DIR_MEGA2=""
       return
     fi
-    if ! normalize_volume_dir_val "$root_dir/rustfs"; then ui_line "目录无效：${VOLUME_ERROR}" "Invalid directory: ${VOLUME_ERROR}" >&4; continue; fi
+    if ! normalize_volume_dir_val "$root_dir/rustfs"; then prompt_invalid "目录无效：${VOLUME_ERROR}" "Invalid directory: ${VOLUME_ERROR}"; continue; fi
     local d_rustfs="$NORMALIZED_VOLUME_DIR"
-    if ! normalize_volume_dir_val "$root_dir/postgres"; then ui_line "目录无效：${VOLUME_ERROR}" "Invalid directory: ${VOLUME_ERROR}" >&4; continue; fi
+    if ! normalize_volume_dir_val "$root_dir/postgres"; then prompt_invalid "目录无效：${VOLUME_ERROR}" "Invalid directory: ${VOLUME_ERROR}"; continue; fi
     local d_pg="$NORMALIZED_VOLUME_DIR"
-    if ! normalize_volume_dir_val "$root_dir/redis"; then ui_line "目录无效：${VOLUME_ERROR}" "Invalid directory: ${VOLUME_ERROR}" >&4; continue; fi
+    if ! normalize_volume_dir_val "$root_dir/redis"; then prompt_invalid "目录无效：${VOLUME_ERROR}" "Invalid directory: ${VOLUME_ERROR}"; continue; fi
     local d_redis="$NORMALIZED_VOLUME_DIR"
-    if ! normalize_volume_dir_val "$root_dir/mega2"; then ui_line "目录无效：${VOLUME_ERROR}" "Invalid directory: ${VOLUME_ERROR}" >&4; continue; fi
+    if ! normalize_volume_dir_val "$root_dir/mega2"; then prompt_invalid "目录无效：${VOLUME_ERROR}" "Invalid directory: ${VOLUME_ERROR}"; continue; fi
     local d_mega2="$NORMALIZED_VOLUME_DIR"
     VOL_DIR_RUSTFS=$d_rustfs
     VOL_DIR_POSTGRES=$d_pg
@@ -2586,7 +3279,9 @@ apply_volume_env_overrides() {
 }
 
 prepare_host_volume_dirs() {
-  local dir owner=""
+  local dir owner="" warning=0
+  has_custom_volume_dirs || return 0
+  tui_task_start "$(ui_text "准备宿主机数据目录" "Preparing host volume directories")"
   for dir in "${VOL_DIR_RUSTFS:-}" "${VOL_DIR_POSTGRES:-}" "${VOL_DIR_REDIS:-}" "${VOL_DIR_MEGA2:-}"; do
     [[ -n "$dir" ]] || continue
     mkdir -p "$dir" || die "$(ui_text "无法创建宿主机数据卷目录：${dir}" "Could not create host volume directory: ${dir}")"
@@ -2596,21 +3291,24 @@ prepare_host_volume_dirs() {
     if [[ "$owner" != "10001:10001" ]]; then
       if [[ "$(id -u)" == 0 ]]; then
         chown 10001:10001 "$VOL_DIR_RUSTFS" || die "$(ui_text "无法设置 RustFS 目录权限（10001:10001）：${VOL_DIR_RUSTFS}" "Could not set RustFS directory ownership (10001:10001): ${VOL_DIR_RUSTFS}")"
-      else
-        ui_line "正在为 RustFS 目录授权容器用户（10001:10001）：${VOL_DIR_RUSTFS}" "Setting ownership (10001:10001) on RustFS host directory: ${VOL_DIR_RUSTFS}" >&4
-        if ! docker_compose run --rm --no-deps --pull "$DEPLOY_PULL_POLICY" -T --user 0 --entrypoint chown -v "${VOL_DIR_RUSTFS}:/target" redis 10001:10001 /target >/dev/null 2>&1; then
-          ui_line "警告：未能自动调整 ${VOL_DIR_RUSTFS} 属主；若 RustFS 启动报权限错误，请执行：sudo chown 10001:10001 ${VOL_DIR_RUSTFS}" \
-            "Warning: could not update ownership on ${VOL_DIR_RUSTFS}; if RustFS fails to write /data, run: sudo chown 10001:10001 ${VOL_DIR_RUSTFS}" >&4
-        fi
+      elif ! tui_run docker_compose run --rm --no-deps --pull "$DEPLOY_PULL_POLICY" -T --user 0 --entrypoint chown -v "${VOL_DIR_RUSTFS}:/target" redis 10001:10001 /target; then
+        warning=1
       fi
     fi
+  fi
+  if [[ "$warning" == 1 ]]; then
+    tui_task_end warn
+    ui_note "未能自动调整 ${VOL_DIR_RUSTFS} 属主（10001:10001）；若 RustFS 启动报权限错误，请执行：sudo chown 10001:10001 ${VOL_DIR_RUSTFS}" \
+      "Could not set ownership (10001:10001) on ${VOL_DIR_RUSTFS}; if RustFS fails to write /data, run: sudo chown 10001:10001 ${VOL_DIR_RUSTFS}"
+  else
+    tui_task_end ok
   fi
 }
 
 confirm_wipe() {
-  ui_line "清空会删掉这个项目的数据库、对象存储和 mega2 仓库数据。" "Wiping deletes the database, object storage and Mega2 repository data for this project." >&4
+  ui_warn "清空会删掉这个项目的数据库、对象存储和 mega2 仓库数据。" "Wiping deletes the database, object storage and Mega2 repository data for this project."
   if has_custom_volume_dirs; then
-    ui_line "注意：docker compose down -v 只删除 Docker 命名卷，不会删除自定义宿主机目录中的文件。" "Note: docker compose down -v only removes Docker named volumes and preserves files in custom host directories." >&4
+    ui_note "注意：docker compose down -v 只删除 Docker 命名卷，不会删除自定义宿主机目录中的文件。" "Note: docker compose down -v only removes Docker named volumes and preserves files in custom host directories."
   fi
   prompt_line "$(ui_text "输入 wipe 确认清空" "Type wipe to confirm deletion")"
   [[ "$(trim "$PROMPT_REPLY")" == wipe ]]
@@ -2637,7 +3335,7 @@ edit_volumes() {
   while true; do
     setup_menu "$(ui_text "已有数据卷" "Existing volumes")" 0 \
       "$(ui_text "保留现有数据" "Keep existing data")" \
-      "$(ui_text "清空并重新初始化" "Wipe and reinitialize")" \
+      "!$(ui_text "清空并重新初始化" "Wipe and reinitialize")" \
       "$(ui_text "配置宿主机数据卷目录（RustFS / PostgreSQL / Redis / Mega2）" "Configure host volume directories (RustFS / PostgreSQL / Redis / Mega2)")"
     case "$MENU_CHOICE" in
       1)
@@ -2660,13 +3358,13 @@ edit_volumes() {
 
 ask_cedar_admins() {
   if [[ "$VOLUME_ACTION" == keep ]]; then
-    ui_line "保留数据卷时沿用现有 Cedar 管理员。" "Keeping existing volumes also keeps the current Cedar administrators." >&4
+    ui_info "保留数据卷时沿用现有 Cedar 管理员。" "Keeping existing volumes also keeps the current Cedar administrators."
     return
   fi
   while true; do
     prompt_default "$(ui_text "Cedar 初始写入管理员（逗号分隔）" "Initial Cedar write administrators (comma-separated)")" "$ADMIN_LIST"
     if normalize_admins "$PROMPT_REPLY"; then return; fi
-    ui_line "名单无效：$ADMIN_ERROR" "Invalid list: $ADMIN_ERROR" >&4
+    prompt_invalid "名单无效：$ADMIN_ERROR" "Invalid list: $ADMIN_ERROR"
   done
 }
 
@@ -2782,24 +3480,22 @@ load_our_runtime() {
 ask_new_port() {
   local label="$1" reply
   while true; do
-    printf "$(ui_text '%s 请输入新的空闲端口（1024–65535）：' '%s: enter an available port (1024–65535): ')" "$label" >&4
-    IFS= read -r reply <&3 || die "$(ui_text "无法读取输入" "Cannot read input.")"
-    reply=${reply%$'\r'}
-    reply=$(trim "$reply")
+    prompt_line "$(ui_text "${label} 请输入新的空闲端口（1024–65535）" "${label}: enter an available port (1024–65535)")"
+    reply=$(trim "$PROMPT_REPLY")
     if [[ -z "$reply" ]]; then
-      ui_line "必须输入一个端口。" "A port is required." >&4
+      prompt_invalid "必须输入一个端口。" "A port is required."
       continue
     fi
     if ! valid_port "$reply"; then
-      ui_line "端口需要是 1024–65535 的整数，不能有前导 0。" "Enter a port from 1024 to 65535 without leading zeros." >&4
+      prompt_invalid "端口需要是 1024–65535 的整数，不能有前导 0。" "Enter a port from 1024 to 65535 without leading zeros."
       continue
     fi
     if port_taken "$reply"; then
-      ui_line "端口 ${reply} 已经选过。" "Port ${reply} was already selected." >&4
+      prompt_invalid "端口 ${reply} 已经选过。" "Port ${reply} was already selected."
       continue
     fi
     if ! port_is_available "$reply"; then
-      ui_line "端口 ${reply} 已被占用（${PORT_BLOCKER}）。" "Port ${reply} is in use (${PORT_BLOCKER})." >&4
+      prompt_invalid "端口 ${reply} 已被占用（${PORT_BLOCKER}）。" "Port ${reply} is in use (${PORT_BLOCKER})."
       continue
     fi
     printf '%s\n' "$reply"
@@ -2813,11 +3509,11 @@ choose_port() {
     die "$(ui_text "${label} 在 Compose 文件里的端口 ${port} 不在 1024–65535。" "The Compose port ${port} for ${label} is outside 1024–65535.")"
   fi
   if port_taken "$port"; then
-    ui_line "${label} 的端口 ${port} 已经分给本栈的另一个服务。" "Port ${port} for ${label} is assigned to another service in this stack." >&4
+    ui_warn "${label} 的端口 ${port} 已经分给本栈的另一个服务。" "Port ${port} for ${label} is assigned to another service in this stack."
     replacement=$(ask_new_port "$label")
     port=$replacement
   elif ! port_is_available "$port"; then
-    ui_line "${label} 的端口 ${port} 已被占用（${PORT_BLOCKER}）。" "Port ${port} for ${label} is in use (${PORT_BLOCKER})." >&4
+    ui_warn "${label} 的端口 ${port} 已被占用（${PORT_BLOCKER}）。" "Port ${port} for ${label} is in use (${PORT_BLOCKER})."
     replacement=$(ask_new_port "$label")
     port=$replacement
   fi
@@ -2830,7 +3526,6 @@ assign_ports() {
   [[ ! -f "$TMP_DIR/previous.json" ]] || source="$TMP_DIR/previous.json"
   TAKEN_PORTS=" "
   load_our_runtime
-  ui_line "正在检查端口。" "Checking port availability." >&4
   if ! text=$(run_py extract-ports "$source" "$PLATFORM" "$MODE" 2>"$TMP_DIR/extract.err"); then
     cat "$TMP_DIR/extract.err" >&2
     die "$(ui_text "无法从 Compose 文件读取端口。" "Cannot read ports from the Compose file.")"
@@ -2868,94 +3563,96 @@ assign_ports() {
 }
 
 print_details() {
-  {
-    ui_line "配置明细" "Configuration details"
-    ui_line "  项目：${PROJECT}" "  Project: ${PROJECT}"
-    ui_line "  文件：${DISPLAY_COMPOSE_FILE:-${COMPOSE_FILE}}" "  File: ${DISPLAY_COMPOSE_FILE:-${COMPOSE_FILE}}"
-    ui_line "  覆盖：${OVERRIDE_FILE}" "  Override: ${OVERRIDE_FILE}"
-    if [[ "$HOST_OS" == macos ]]; then
-      ui_line "  系统：macOS（OrbStack）" "  Platform: macOS (OrbStack)"
+  local -a cells
+  local host="${DOMAIN:-$BIND_IP}" platform="Linux" data
+  [[ "$HOST_OS" != macos ]] || platform="macOS（OrbStack）"
+  [[ "$HOST_OS" != macos || "${MEGA2_DEPLOY_LANG:-zh}" != en ]] || platform="macOS (OrbStack)"
+  case "$VOLUME_ACTION" in
+    keep) data=$(ui_text "保留" "keep") ;;
+    wipe) data=$(ui_text "清空后重建" "wipe and recreate") ;;
+    *) data=$(ui_text "新建" "create") ;;
+  esac
+  cells=(
+    "#$(ui_text "部署" "Deployment")" ""
+    "$(ui_text "项目" "Project")" "$PROJECT"
+    "$(ui_text "文件" "File")" "${DISPLAY_COMPOSE_FILE:-${COMPOSE_FILE}}"
+    "$(ui_text "覆盖" "Override")" "$OVERRIDE_FILE"
+    "$(ui_text "系统" "Platform")" "$platform"
+  )
+  if [[ "$MODE" == megaui ]]; then
+    cells+=("$(ui_text "模式" "Mode")" "MegaUI"
+      "$(ui_text "mega2 镜像" "Mega2 image")" "$IMAGE_MEGA2"
+      "$(ui_text "网页镜像" "Web image")" "$IMAGE_WEB"
+      "$(ui_text "数据库初始化镜像" "Database initialization image")" "$IMAGE_DBINIT"
+      "$(ui_text "协作镜像" "Collaboration image")" "$IMAGE_COLLAB")
+  else
+    cells+=("$(ui_text "模式" "Mode")" "storage-only" "$(ui_text "mega2 镜像" "Mega2 image")" "$IMAGE_MEGA2")
+  fi
+  cells+=("$(ui_text "镜像拉取策略" "Image pull policy")" "$DEPLOY_PULL_POLICY"
+    "OCI Registry" "$(state_cell "$OCI_ENABLED" "$(if [[ "$OCI_ENABLED" == true ]]; then ui_text "启用" "enabled"; else ui_text "关闭" "disabled"; fi)")")
+  if [[ "$OCI_ENABLED" == true ]]; then
+    cells+=("$(ui_text "OCI 单层上限" "OCI layer limit")" "$(ui_text "$(size_label "$OCI_MAX_UPLOAD")（${OCI_MAX_UPLOAD} 字节）" "$(size_label "$OCI_MAX_UPLOAD") (${OCI_MAX_UPLOAD} bytes)")")
+  fi
+  cells+=("#$(ui_text "数据" "Data")" ""
+    "$(ui_text "数据卷" "Volumes")" "$data"
+    "$(ui_text "RustFS 卷目录" "RustFS volume dir")" "$(volume_dir_label "${VOL_DIR_RUSTFS:-}")"
+    "$(ui_text "PostgreSQL 卷目录" "PostgreSQL volume dir")" "$(volume_dir_label "${VOL_DIR_POSTGRES:-}")"
+    "$(ui_text "Redis 卷目录" "Redis volume dir")" "$(volume_dir_label "${VOL_DIR_REDIS:-}")"
+    "$(ui_text "Mega2 数据目录" "Mega2 data dir")" "$(volume_dir_label "${VOL_DIR_MEGA2:-}")"
+    "#$(ui_text "端口" "Ports")" ""
+    "$(ui_text "mega2 端口" "Mega2 port")" "$PORT_MEGA2")
+  if [[ "$MODE" == megaui ]]; then
+    cells+=("$(ui_text "网页端口" "Web port")" "$PORT_WEB" "$(ui_text "协作端口" "Collaboration port")" "$PORT_COLLAB")
+  fi
+  if [[ "$PLATFORM" == linux ]]; then
+    cells+=("$(ui_text "Postgres 端口" "Postgres port")" "$PORT_POSTGRES" "$(ui_text "Redis 端口" "Redis port")" "$PORT_REDIS"
+      "$(ui_text "RustFS 端口" "RustFS port")" "$PORT_RUSTFS")
+  fi
+  cells+=("Git SSH" "$(state_cell "${SSH_ENABLED:-false}" "$(ssh_summary)")" "#$(ui_text "应用" "Application")" "")
+  if [[ "$MODE" == storage ]]; then
+    cells+=("$(ui_text "Cedar 写入管理员" "Cedar write administrators")" "$ADMIN_LIST")
+  else
+    cells+=("$(ui_text "项目名称" "Project name")" "${SITE_NAME:-Mega}"
+      "$(ui_text "默认测试账号" "Default test account")" "$(state_cell "${TEST_ACCOUNT_ENABLED:-false}" "$(test_account_summary)")")
+    if [[ "${TEST_ACCOUNT_ENABLED:-false}" == true ]]; then
+      cells+=("" "dim:${TEST_USER} / ${TEST_EMAIL} / /project push")
+    fi
+    cells+=("Google" "$(configured_cell "$GOOGLE_ID")"
+      "GitHub" "$(configured_cell "$GITHUB_ID")")
+    if [[ "$EMAIL_PROVIDER" == smtp ]]; then
+      cells+=("$(ui_text "邮件" "Email")" "$(ui_text "smtp ${SMTP_HOST}:${SMTP_PORT}，发件人 ${EMAIL_FROM}" "smtp ${SMTP_HOST}:${SMTP_PORT}, sender ${EMAIL_FROM}")")
     else
-      ui_line "  系统：Linux" "  Platform: Linux"
+      cells+=("$(ui_text "邮件" "Email")" "$(ui_text "${EMAIL_PROVIDER}，发件人 ${EMAIL_FROM}" "${EMAIL_PROVIDER}, sender ${EMAIL_FROM}")")
     fi
-    if [[ "$MODE" == megaui ]]; then
-      ui_line "  模式：MegaUI" "  Mode: MegaUI"
-      ui_line "  mega2 镜像：${IMAGE_MEGA2}" "  Mega2 image: ${IMAGE_MEGA2}"
-      ui_line "  网页镜像：${IMAGE_WEB}" "  Web image: ${IMAGE_WEB}"
-      ui_line "  数据库初始化镜像：${IMAGE_DBINIT}" "  Database initialization image: ${IMAGE_DBINIT}"
-      ui_line "  协作镜像：${IMAGE_COLLAB}" "  Collaboration image: ${IMAGE_COLLAB}"
+    if [[ -n "$ADMIN_EMAILS" ]]; then
+      cells+=("$(ui_text "系统管理员邮箱" "System administrator emails")" "$ADMIN_EMAILS"
+        "" "dim:$(ui_text "使用这些邮箱登录自动设为管理员，无需邮件激活" "These accounts become admins on sign-in without email activation")")
     else
-      ui_line "  模式：storage-only" "  Mode: storage-only"
-      ui_line "  mega2 镜像：${IMAGE_MEGA2}" "  Mega2 image: ${IMAGE_MEGA2}"
+      cells+=("$(ui_text "系统管理员邮箱" "System administrator emails")" "off:$(ui_text "未设置（后续新增管理员需邮件验证激活）" "none (new administrators require email verification)")")
     fi
-    case "$VOLUME_ACTION" in
-      create) ui_line "  数据卷：新建" "  Volumes: create" ;;
-      keep) ui_line "  数据卷：保留" "  Volumes: keep" ;;
-      wipe) ui_line "  数据卷：清空后重建" "  Volumes: wipe and recreate" ;;
-    esac
-    ui_line "  RustFS 卷目录：$(volume_dir_label "${VOL_DIR_RUSTFS:-}")" "  RustFS volume dir: $(volume_dir_label "${VOL_DIR_RUSTFS:-}")"
-    ui_line "  PostgreSQL 卷目录：$(volume_dir_label "${VOL_DIR_POSTGRES:-}")" "  PostgreSQL volume dir: $(volume_dir_label "${VOL_DIR_POSTGRES:-}")"
-    ui_line "  Redis 卷目录：$(volume_dir_label "${VOL_DIR_REDIS:-}")" "  Redis volume dir: $(volume_dir_label "${VOL_DIR_REDIS:-}")"
-    ui_line "  Mega2 数据目录：$(volume_dir_label "${VOL_DIR_MEGA2:-}")" "  Mega2 data dir: $(volume_dir_label "${VOL_DIR_MEGA2:-}")"
-    ui_line "  mega2 端口：${PORT_MEGA2}" "  Mega2 port: ${PORT_MEGA2}"
-    if [[ "$MODE" == megaui ]]; then
-      ui_line "  网页端口：${PORT_WEB}" "  Web port: ${PORT_WEB}"
-      ui_line "  协作端口：${PORT_COLLAB}" "  Collaboration port: ${PORT_COLLAB}"
+    if [[ -n "$AI_BASE" ]]; then
+      cells+=("AI" "on:$(ui_text "已设置，模型 ${AI_MODEL}" "configured, model ${AI_MODEL}")")
+    else
+      cells+=("AI" "off:$(ui_text "未设置" "not configured")")
     fi
-    if [[ "$PLATFORM" == linux ]]; then
-      ui_line "  Postgres 端口：${PORT_POSTGRES}" "  Postgres port: ${PORT_POSTGRES}"
-      ui_line "  Redis 端口：${PORT_REDIS}" "  Redis port: ${PORT_REDIS}"
-      ui_line "  RustFS 端口：${PORT_RUSTFS}" "  RustFS port: ${PORT_RUSTFS}"
-    fi
-    ui_line "  Git SSH：$(ssh_summary)" "  Git SSH: $(ssh_summary)"
+  fi
+  cells+=("#$(ui_text "访问" "Access")" "")
+  if [[ "$ACCESS" == external ]]; then
+    cells+=("$(ui_text "网关镜像" "Gateway image")" "$GATEWAY_IMAGE"
+      "$(ui_text "访问范围" "Access")" "$(ui_text "其他设备，仅 Nginx 监听 $BIND_IP" "other devices, only Nginx listens on $BIND_IP")")
+    [[ -z "$GW_WEB" ]] || cells+=("$(ui_text "网页" "Web")" "url:https://${host}:$GW_WEB/en/signin")
+    cells+=("Git/API" "url:https://${host}:$GW_GIT" "$(ui_text "对象 API" "Object API")" "url:https://${host}:$GW_S3")
+    [[ -z "${GW_SSH:-}" ]] || cells+=("Git SSH" "url:ssh://git@${host}:$GW_SSH")
+    cells+=("TLS" "$(ui_text "本地 CA 签发 · 客户端需导入 CA" "clients must trust the local CA")")
     if [[ "$MODE" == storage ]]; then
-      ui_line "  Cedar 写入管理员：${ADMIN_LIST}" "  Cedar write administrators: ${ADMIN_LIST}"
+      cells+=("$(ui_text "写入" "Writes")" "$(ui_text "trunk + token" "trunk with token")")
     else
-      ui_line "  项目名称：${SITE_NAME:-Mega}" "  Project name: ${SITE_NAME:-Mega}"
-      ui_line "  默认测试账号：$(test_account_summary)" "  Default test account: $(test_account_summary)"
-      if [[ "${TEST_ACCOUNT_ENABLED:-false}" == true ]]; then
-        ui_line "    用户名 / 邮箱 / 权限：${TEST_USER} / ${TEST_EMAIL} / /project push" "    User / email / permission: ${TEST_USER} / ${TEST_EMAIL} / /project push"
-      fi
-      if [[ -n "$GOOGLE_ID" ]]; then
-        ui_line "  Google：已设置" "  Google: configured"
-      else
-        ui_line "  Google：未设置" "  Google: not configured"
-      fi
-      if [[ -n "$GITHUB_ID" ]]; then
-        ui_line "  GitHub：已设置" "  GitHub: configured"
-      else
-        ui_line "  GitHub：未设置" "  GitHub: not configured"
-      fi
-      if [[ "$EMAIL_PROVIDER" == smtp ]]; then
-        ui_line "  邮件：smtp ${SMTP_HOST}:${SMTP_PORT}，发件人 ${EMAIL_FROM}" "  Email: smtp ${SMTP_HOST}:${SMTP_PORT}, sender ${EMAIL_FROM}"
-      else
-        ui_line "  邮件：${EMAIL_PROVIDER}，发件人 ${EMAIL_FROM}" "  Email: ${EMAIL_PROVIDER}, sender ${EMAIL_FROM}"
-      fi
-      if [[ -n "$ADMIN_EMAILS" ]]; then
-        ui_line "  系统管理员邮箱（自动设为管理员，无需邮件激活）：${ADMIN_EMAILS}" "  System administrator emails (no email activation required): ${ADMIN_EMAILS}"
-      else
-        ui_line "  系统管理员邮箱：未设置（后续新增管理员需邮件验证激活）" "  System administrator emails: none (new administrators require email verification)"
-      fi
-      if [[ -n "$AI_BASE" ]]; then
-        ui_line "  AI：已设置，模型 ${AI_MODEL}" "  AI: configured, model ${AI_MODEL}"
-      else
-        ui_line "  AI：未设置" "  AI: not configured"
-      fi
+      cells+=("$(ui_text "写入" "Writes")" "$(ui_text "review + 用户授权" "review with user authorization")")
     fi
-    ui_line "  镜像拉取策略：$DEPLOY_PULL_POLICY" "  Image pull policy: $DEPLOY_PULL_POLICY"
-    if [[ "$ACCESS" == external ]]; then
-      ui_line "  网关镜像：$GATEWAY_IMAGE" "  Gateway image: $GATEWAY_IMAGE"
-      ui_line "  访问范围：其他设备，仅 Nginx 监听 $BIND_IP" "  Access: other devices, only Nginx listens on $BIND_IP"
-      [[ -z "$GW_WEB" ]] || ui_line "  网页：https://${DOMAIN:-$BIND_IP}:$GW_WEB/en/signin" "  Web: https://${DOMAIN:-$BIND_IP}:$GW_WEB/en/signin"
-      echo "  Git/API: https://${DOMAIN:-$BIND_IP}:$GW_GIT"
-      ui_line "  对象 API：https://${DOMAIN:-$BIND_IP}:$GW_S3" "  Object API: https://${DOMAIN:-$BIND_IP}:$GW_S3"
-      [[ -z "${GW_SSH:-}" ]] || ui_line "  Git SSH：ssh://git@${DOMAIN:-$BIND_IP}:$GW_SSH" "  Git SSH: ssh://git@${DOMAIN:-$BIND_IP}:$GW_SSH"
-      ui_line "  TLS：本地 CA 签发 · 客户端需导入 CA" "  TLS: clients must trust the local CA"
-      if [[ "$MODE" == storage ]]; then ui_line "  写入：trunk + token" "  Writes: trunk with token"; else ui_line "  写入：review + 用户授权" "  Writes: review with user authorization"; fi
-    else
-      ui_line "  访问范围：仅此设备" "  Access: this device only"
-    fi
-  } >&4
+  else
+    cells+=("$(ui_text "访问范围" "Access")" "$(ui_text "仅此设备" "this device only")")
+  fi
+  tui_panel info "$(ui_text "配置明细" "Configuration details")" "${cells[@]}"
 }
 
 docker_compose() {
@@ -2991,14 +3688,41 @@ logs_cmd() {
   printf ' logs %s\n' "$1"
 }
 
+# Prints how to read the logs of the given services.
+tui_logs_hint() {
+  local service
+  {
+    printf '%s  %s\n' "$(tui_bar)" "$(ui_text "查看日志：" "View logs:")"
+    for service in "$@"; do
+      printf '%s    %s%s%s\n' "$(tui_bar)" "$T_CYAN" "$(logs_cmd "$service")" "$T_RESET"
+    done
+  } >&2
+}
+
+# fail_with_logs <zh> <en> <service>...: ends the current task as failed and exits.
+fail_with_logs() {
+  local message
+  message=$(ui_text "$1" "$2")
+  shift 2
+  tui_task_end fail
+  printf '%s\n%s■%s  %s\n' "$(tui_bar)" "$T_RED" "$T_RESET" "$message" >&2
+  tui_logs_hint "$@"
+  if [[ "$TUI_LOG_KEPT" == 1 ]]; then
+    printf '%s  %s%s%s\n' "$(tui_bar)" "$T_DIM" "$(ui_text "完整日志：${TUI_LOG}" "Full log: ${TUI_LOG}")" "$T_RESET" >&2
+  fi
+  exit 1
+}
+
 check_health() {
   local url="$1" service="$2"
-  if ! curl --noproxy '*' -fsS --max-time 15 "$url" >/dev/null; then
-    ui_line "健康检查失败：${url}" "Health check failed: ${url}" >&2
-    ui_line "查看日志：" "View logs:" >&2
-    logs_cmd "$service" >&2
-    exit 1
+  if ! curl --noproxy '*' -fsS --max-time 15 "$url" >/dev/null 2>>"${TUI_LOG:-/dev/null}"; then
+    fail_with_logs "健康检查失败：${url}" "Health check failed: ${url}" "$service"
   fi
+}
+
+# Shortens paths under $HOME for display.
+tui_path() {
+  if [[ -n "${HOME:-}" && "$1" == "${HOME%/}/"* ]]; then printf '~/%s' "${1#"${HOME%/}"/}"; else printf '%s' "$1"; fi
 }
 
 reset_builder_env() {
@@ -3006,6 +3730,7 @@ reset_builder_env() {
   DL_MODE=$MODE
   DL_ARTIFACTS_ENABLED=$ARTIFACTS_ENABLED
   DL_OCI_ENABLED=$OCI_ENABLED
+  DL_OCI_MAX_UPLOAD=${OCI_MAX_UPLOAD:-}
   DL_IMAGE_MEGA2=$IMAGE_MEGA2
   DL_IMAGE_WEB=${IMAGE_WEB:-}
   DL_IMAGE_DBINIT=${IMAGE_DBINIT:-}
@@ -3044,7 +3769,7 @@ reset_builder_env() {
 run_builder() {
   (
     umask 077
-    export DL_PLATFORM DL_MODE DL_ARTIFACTS_ENABLED DL_OCI_ENABLED DL_IMAGE_MEGA2 DL_IMAGE_WEB DL_IMAGE_DBINIT DL_IMAGE_COLLAB \
+    export DL_PLATFORM DL_MODE DL_ARTIFACTS_ENABLED DL_OCI_ENABLED DL_OCI_MAX_UPLOAD DL_IMAGE_MEGA2 DL_IMAGE_WEB DL_IMAGE_DBINIT DL_IMAGE_COLLAB \
       DL_ADMIN DL_SITE_NAME DL_GOOGLE_ID DL_GOOGLE_SECRET DL_GITHUB_ID DL_GITHUB_SECRET \
       DL_EMAIL_PROVIDER DL_EMAIL_FROM DL_SMTP_HOST DL_SMTP_PORT DL_SMTP_USER DL_SMTP_PASS \
       DL_RESEND_KEY DL_ADMIN_EMAILS DL_AI_BASE DL_AI_KEY DL_AI_MODEL \
@@ -3055,37 +3780,44 @@ run_builder() {
 }
 
 apply_stack() {
-  local result old_umask
+  local result old_umask install_start=$SECONDS label
   local -a up_args
   (umask 077; mkdir -p "$GATEWAY_DIR"; touch "$GATEWAY_DIR/install.lock")
   exec 8>>"$GATEWAY_DIR/install.lock"
   python3 -c 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)' 8>&8 \
     || die "$(ui_text "此项目的另一次安装仍在执行。" "Another installation is running for this project.")"
+  tui_keep_log
+  tui_stepper 4
   EXTRA_COMPOSE_FILE=""
   EXTRA_BOOTSTRAP_COMPOSE=""
   USE_OVERRIDE=0
   reset_builder_env
-  if ! result=$(run_builder "$TMP_DIR/config.json" "$TMP_DIR/override.yml" 2>"$TMP_DIR/build.err"); then
-    cat "$TMP_DIR/build.err" >&2
+  label=$(ui_text "生成部署配置" "Generating the deployment configuration")
+  [[ "$ACCESS" != external ]] || label=$(ui_text "生成部署配置与 HTTPS 证书" "Generating the deployment configuration and HTTPS certificates")
+  tui_task_start "$label"
+  if ! result=$(run_builder "$TMP_DIR/config.json" "$TMP_DIR/override.yml" 2>>"$TUI_LOG"); then
     die "$(ui_text "生成覆盖文件失败。未启动，也未删除数据卷。" "Could not generate the override. Services were not started and volumes were preserved.")"
   fi
   if [[ "$result" == changed ]]; then
     EXTRA_COMPOSE_FILE="$TMP_DIR/override.yml"
-    if ! docker_compose config --quiet; then
+    if ! tui_run docker_compose config --quiet; then
       die "$(ui_text "覆盖文件没有通过 docker compose config。未启动，也未删除数据卷。" "Compose rejected the override. Services were not started and volumes were preserved.")"
     fi
   elif [[ "$result" != unchanged ]]; then
     die "$(ui_text "生成覆盖文件时返回了无法识别的结果。未启动，也未删除数据卷。" "Unexpected override result. Services were not started and volumes were preserved.")"
   fi
   if [[ "$ACCESS" == external ]]; then
-    docker_compose config --format json >"$TMP_DIR/effective.json"
+    docker_compose config --format json >"$TMP_DIR/effective.json" 2>>"$TUI_LOG" \
+      || die "$(ui_text "无法读取 Compose 配置。未启动，也未删除数据卷。" "Could not read the Compose configuration. Services were not started and volumes were preserved.")"
     run_py gateway "$TMP_DIR/effective.json" "$TMP_DIR/gateway.json" "$GATEWAY_DIR" \
-      "$BIND_IP" "$DOMAIN" "$GW_WEB" "$GW_GIT" "$GW_S3" "${GW_SSH:-}"
+      "$BIND_IP" "$DOMAIN" "$GW_WEB" "$GW_GIT" "$GW_S3" "${GW_SSH:-}" >>"$TUI_LOG" 2>&1 \
+      || die "$(ui_text "无法生成 Nginx HTTPS 入口配置。未启动，也未删除数据卷。" "Could not generate the Nginx HTTPS gateway. Services were not started and volumes were preserved.")"
     ACTIVE_GATEWAY="$TMP_DIR/gateway.json"
   fi
-  docker_compose config --format json >"$TMP_DIR/final.json"
-  run_py audit-bindings "$TMP_DIR/final.json" || die "$(ui_text "服务有旁路监听，已停止。" "A service has an unintended listener. Installation stopped.")"
-  remove_our_gateway || die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"
+  docker_compose config --format json >"$TMP_DIR/final.json" 2>>"$TUI_LOG" \
+    || die "$(ui_text "无法读取 Compose 配置。未启动，也未删除数据卷。" "Could not read the Compose configuration. Services were not started and volumes were preserved.")"
+  run_py audit-bindings "$TMP_DIR/final.json" 2>>"$TUI_LOG" || die "$(ui_text "服务有旁路监听，已停止。" "A service has an unintended listener. Installation stopped.")"
+  remove_our_gateway 2>>"$TUI_LOG" || die "$(ui_text "无法关闭本项目的旧外部入口。" "Could not shut down the previous gateway for this project.")"
   if [[ "${DOWNLOADED_COMPOSE:-0}" == 1 ]]; then
     mkdir -p "$STATE_DIR"
     cp "$COMPOSE_FILE" "${FINAL_COMPOSE_FILE}.tmp.$$"
@@ -3136,11 +3868,13 @@ sys.exit(0 if str(env.get("MEGA_CEDAR__ENFORCEMENT","")).lower() == "enforce" el
       fi
     fi
   fi
+  tui_task_end ok
   if [[ "$VOLUME_ACTION" == wipe ]]; then
-    ui_line "正在清空数据卷。" "Wiping volumes." >&4
-    if ! docker_compose down -v; then
+    tui_task_start "$(ui_text "清空数据卷" "Wiping volumes")"
+    if ! tui_run docker_compose down -v; then
       die "$(ui_text "清空数据卷失败，没有执行启动。" "Could not wipe volumes. Startup canceled.")"
     fi
+    tui_task_end ok
   fi
   prepare_host_volume_dirs
   # The web service was renamed from website-next; its old container still holds the web port.
@@ -3148,7 +3882,7 @@ sys.exit(0 if str(env.get("MEGA_CEDAR__ENFORCEMENT","")).lower() == "enforce" el
   legacy_ids=$(docker ps -aq --filter "label=com.docker.compose.project=$PROJECT" \
     --filter "label=com.docker.compose.service=website-next")
   for legacy_id in $legacy_ids; do
-    docker rm -f "$legacy_id" >/dev/null \
+    tui_run docker rm -f "$legacy_id" \
       || die "$(ui_text "无法删除旧的 website-next 容器。未启动，也未删除数据卷。" "Could not remove the old website-next container. Services were not started and volumes were preserved.")"
   done
   if [[ "$need_cedar_bootstrap" == 1 ]]; then
@@ -3163,7 +3897,6 @@ YAML
     )
     EXTRA_BOOTSTRAP_COMPOSE="$TMP_DIR/bootstrap-cedar.yml"
   fi
-  ui_line "正在启动服务（镜像策略：${DEPLOY_PULL_POLICY}）。" "Starting services (image pull policy: ${DEPLOY_PULL_POLICY})." >&4
   up_args=(up -d --wait --pull "$DEPLOY_PULL_POLICY")
   if [[ "$RECREATE" == 1 && "$VOLUME_ACTION" != wipe ]]; then
     up_args+=(--force-recreate)
@@ -3173,26 +3906,26 @@ YAML
     up_args+=(postgres redis rustfs rustfs-init mega2)
     if [[ "$MODE" == megaui ]]; then up_args+=(website-db-init megaui-collab megaui-next); fi
   fi
-  if ! docker_compose "${up_args[@]}"; then
+  tui_task_start "$(ui_text "拉取镜像并启动服务（策略 ${DEPLOY_PULL_POLICY}）" "Pulling images and starting services (policy ${DEPLOY_PULL_POLICY})")"
+  if ! tui_run docker_compose "${up_args[@]}"; then
     EXTRA_BOOTSTRAP_COMPOSE=""
-    ui_line "启动失败。" "Startup failed." >&2
-    ui_line "查看日志：" "View logs:" >&2
-    logs_cmd mega2 >&2
     if [[ "$MODE" == megaui ]]; then
-      logs_cmd megaui-next >&2
-      logs_cmd megaui-collab >&2
+      fail_with_logs "启动失败。" "Startup failed." mega2 megaui-next megaui-collab
     fi
-    exit 1
+    fail_with_logs "启动失败。" "Startup failed." mega2
   fi
-  if ! curl --noproxy '*' -fsS --max-time 15 "http://127.0.0.1:${PORT_MEGA2}/api/openapi.json" |
+  tui_task_end ok
+  tui_task_start "$(ui_text "健康检查" "Health checks")"
+  if ! curl --noproxy '*' -fsS --max-time 15 "http://127.0.0.1:${PORT_MEGA2}/api/openapi.json" 2>>"$TUI_LOG" |
     python3 -c 'import json, sys
 paths = json.load(sys.stdin)["paths"]
 enabled = any(p.startswith("/api/v1/repos/{repo}/artifacts/") for p in paths)
-sys.exit(enabled != (sys.argv[1] == "true"))' "$ARTIFACTS_ENABLED"; then
+sys.exit(enabled != (sys.argv[1] == "true"))' "$ARTIFACTS_ENABLED" 2>>"$TUI_LOG"; then
     EXTRA_BOOTSTRAP_COMPOSE=""
-    logs_cmd mega2 >&2
+    tui_task_end fail
+    tui_logs_hint mega2
     if [[ "$ARTIFACTS_ENABLED" == false ]]; then
-      docker_compose stop mega2 || die "$(ui_text "无法验证制品 API 已关闭，且停止 Mega2 失败。" "Could not verify the artifact API was disabled or stop Mega2.")"
+      tui_run docker_compose stop mega2 || die "$(ui_text "无法验证制品 API 已关闭，且停止 Mega2 失败。" "Could not verify the artifact API was disabled or stop Mega2.")"
       die "$(ui_text "无法验证制品 API 已关闭，已停止 Mega2 并保留数据卷。请选用支持 Artifact 开关的镜像。" "Could not verify the artifact API was disabled. Mega2 was stopped and volumes were preserved. Select an image that supports the Artifact setting.")"
     fi
     die "$(ui_text "无法验证 Artifact 存储已启用。请检查 Mega2 服务与镜像。" "Could not verify artifact storage is enabled. Check the Mega2 service and image.")"
@@ -3200,6 +3933,9 @@ sys.exit(enabled != (sys.argv[1] == "true"))' "$ARTIFACTS_ENABLED"; then
   if [[ "$MODE" == megaui ]]; then
     check_health "http://127.0.0.1:${PORT_WEB}/api/health" megaui-next
     check_health "http://127.0.0.1:${PORT_COLLAB}/health" megaui-collab
+    tui_task_end ok "mega2 · website · collab"
+  else
+    tui_task_end ok "mega2"
   fi
 
   local provisioned_json="" provision_status=0
@@ -3214,8 +3950,7 @@ sys.exit(enabled != (sys.argv[1] == "true"))' "$ARTIFACTS_ENABLED"; then
     if [[ "$VOLUME_ACTION" != keep ]]; then
       fresh_flag=1
     fi
-    ui_line "正在配置测试账号（${TEST_USER}，授予 /project push 权限）。" \
-      "Provisioning test account (${TEST_USER} with /project push permission)." >&4
+    tui_task_start "$(ui_text "配置测试账号 ${TEST_USER}（/project push）" "Provisioning test account ${TEST_USER} (/project push)")"
     if provisioned_json=$(
       DL_WEB_URL="http://127.0.0.1:${PORT_WEB}" \
       DL_MEGA2_URL="http://127.0.0.1:${PORT_MEGA2}" \
@@ -3227,14 +3962,15 @@ sys.exit(enabled != (sys.argv[1] == "true"))' "$ARTIFACTS_ENABLED"; then
       DL_CRED_FILE="$GATEWAY_DIR/test-account.json" \
       DL_GRANT_CEDAR="$need_cedar_grant" \
       DL_FRESH_VOLUME="$fresh_flag" \
-      run_py provision-test-account
+      run_py provision-test-account 2>>"$TUI_LOG"
     ); then
       provision_status=0
+      tui_task_end ok
     else
       provision_status=$?
       if [[ "$provision_status" == 2 ]]; then
-        ui_line "警告：已跳过更新现有测试账号（保留卷模式下密码不匹配）。" \
-          "Warning: skipped test account update (password mismatch on kept volumes)." >&4
+        tui_task_end warn
+        ui_note "已跳过更新现有测试账号（保留卷模式下密码不匹配）。" "Skipped the test account update (password mismatch on kept volumes)."
       else
         if [[ -n "${EXTRA_BOOTSTRAP_COMPOSE:-}" ]]; then
           EXTRA_BOOTSTRAP_COMPOSE=""
@@ -3247,63 +3983,88 @@ sys.exit(enabled != (sys.argv[1] == "true"))' "$ARTIFACTS_ENABLED"; then
 
   if [[ -n "${EXTRA_BOOTSTRAP_COMPOSE:-}" ]]; then
     EXTRA_BOOTSTRAP_COMPOSE=""
-    ui_line "正在以强制 Cedar 授权策略重启 Mega2。" "Restarting Mega2 with Cedar enforcement enabled." >&4
-    if ! docker_compose up -d --no-deps --wait --force-recreate --pull never mega2; then
-      logs_cmd mega2 >&2
+    tui_task_start "$(ui_text "以强制 Cedar 授权策略重启 Mega2" "Restarting Mega2 with Cedar enforcement")"
+    if ! tui_run docker_compose up -d --no-deps --wait --force-recreate --pull never mega2; then
+      tui_task_end fail
+      tui_logs_hint mega2
       die "$(ui_text "重启 Mega2 启用 Cedar 强制策略失败。" "Failed to restart Mega2 with Cedar enforcement enabled.")"
     fi
     check_health "http://127.0.0.1:${PORT_MEGA2}/api/openapi.json" mega2
+    tui_task_end ok
   fi
 
   if [[ "${SSH_ENABLED:-false}" == true ]]; then
-    run_py check-tcp-ssh 127.0.0.1 "$PORT_SSH" || die "$(ui_text "Mega2 SSH 服务未就绪（127.0.0.1:${PORT_SSH}）。" "Mega2 SSH server is not ready (127.0.0.1:${PORT_SSH}).")"
+    tui_task_start "$(ui_text "检查 Git SSH 端口" "Checking the Git SSH port")"
+    run_py check-tcp-ssh 127.0.0.1 "$PORT_SSH" >>"$TUI_LOG" 2>&1 || die "$(ui_text "Mega2 SSH 服务未就绪（127.0.0.1:${PORT_SSH}）。" "Mega2 SSH server is not ready (127.0.0.1:${PORT_SSH}).")"
+    tui_task_end ok "127.0.0.1:${PORT_SSH}"
   fi
 
   if [[ "$ACCESS" == external ]]; then start_gateway; fi
-  ui_line "已启动。" "Services started."
-  echo "Compose  ${COMPOSE_FILE}"
-  if [[ "$USE_OVERRIDE" == 1 ]]; then
-    ui_line "覆盖文件  ${OVERRIDE_FILE}" "Override  ${OVERRIDE_FILE}"
+  print_install_summary "$need_test_account" "$provision_status" "$provisioned_json" "$((SECONDS - install_start))"
+}
+
+# Final result on stdout: addresses, files and the test account.
+print_install_summary() {
+  local need_test_account="$1" provision_status="$2" provisioned_json="$3" elapsed="$4"
+  local host="${DOMAIN:-$BIND_IP}" mode=plain color=0 fields user email password token cred git_http_base
+  local -a cells
+  if [[ "$TUI_RICH" == 1 && -t 1 ]]; then mode=rich; color=$TUI_COLOR; fi
+  cells=("#$(ui_text "本机访问" "On this device")" "")
+  [[ "$MODE" != megaui ]] || cells+=("$(ui_text "网页" "Web")" "url:http://127.0.0.1:${PORT_WEB}")
+  cells+=("mega2" "url:http://127.0.0.1:${PORT_MEGA2}")
+  [[ "$MODE" != megaui ]] || cells+=("$(ui_text "协作" "Collaboration")" "url:ws://127.0.0.1:${PORT_COLLAB}")
+  if [[ "${SSH_ENABLED:-false}" == true && "$ACCESS" != external ]]; then
+    cells+=("SSH" "url:ssh://git@127.0.0.1:${PORT_SSH}/project")
   fi
-  echo "mega2  http://127.0.0.1:${PORT_MEGA2}"
-  if [[ "$MODE" == megaui ]]; then
-    ui_line "网页    http://127.0.0.1:${PORT_WEB}" "Web    http://127.0.0.1:${PORT_WEB}"
-    ui_line "协作    ws://127.0.0.1:${PORT_COLLAB}" "Collaboration    ws://127.0.0.1:${PORT_COLLAB}"
-  fi
-  if [[ "${SSH_ENABLED:-false}" == true ]]; then
-    if [[ "$ACCESS" == external && -n "${GW_SSH:-}" ]]; then
-      ui_line "SSH     ssh://git@${DOMAIN:-$BIND_IP}:${GW_SSH}/project" "SSH     ssh://git@${DOMAIN:-$BIND_IP}:${GW_SSH}/project"
-    else
-      ui_line "SSH     ssh://git@127.0.0.1:${PORT_SSH}/project" "SSH     ssh://git@127.0.0.1:${PORT_SSH}/project"
+  if [[ "$ACCESS" == external ]]; then
+    cells+=("#$(ui_text "其他设备 · HTTPS" "Other devices · HTTPS")" "")
+    [[ -z "$GW_WEB" ]] || cells+=("$(ui_text "网页" "Web")" "url:https://${host}:${GW_WEB}/en/signin")
+    cells+=("Git/API" "url:https://${host}:${GW_GIT}" "$(ui_text "对象" "Objects")" "url:https://${host}:${GW_S3}")
+    [[ -z "${GW_SSH:-}" ]] || cells+=("Git SSH" "url:ssh://git@${host}:${GW_SSH}/project")
+    cells+=("$(ui_text "CA 证书" "CA certificate")" "$(tui_path "$GATEWAY_DIR/ca/ca.crt")")
+    if [[ -n "${GW_FINGERPRINT:-}" ]]; then
+      cells+=("SHA-256" "dim:${GW_FINGERPRINT:0:48}")
+      [[ ${#GW_FINGERPRINT} -le 48 ]] || cells+=("" "dim:${GW_FINGERPRINT:48}")
     fi
+    [[ "$MODE" != storage ]] || cells+=("$(ui_text "Git 写入令牌" "Git write token")" "$(tui_path "$GATEWAY_DIR/push-token")")
   fi
+  cells+=("#$(ui_text "文件" "Files")" "" "Compose" "$(tui_path "$COMPOSE_FILE")")
+  [[ "$USE_OVERRIDE" != 1 ]] || cells+=("$(ui_text "覆盖文件" "Override")" "$(tui_path "$OVERRIDE_FILE")")
+  cells+=("$(ui_text "安装日志" "Install log")" "$(tui_path "$TUI_LOG")")
+  MEGA2_TUI_MODE=$mode MEGA2_TUI_COLOR=$color run_py panel ok \
+    "$(ui_text "已启动 · 用时 $(tui_elapsed "$elapsed")" "Services started · $(tui_elapsed "$elapsed")")" "${cells[@]}"
   if [[ "$need_test_account" == 1 && "$provision_status" == 0 && -n "$provisioned_json" ]]; then
-    local git_http_base="http://127.0.0.1:${PORT_MEGA2}"
-    if [[ "$ACCESS" == external ]]; then
-      git_http_base="https://${DOMAIN:-$BIND_IP}:${GW_GIT}"
-    fi
-    python3 - "$provisioned_json" "$git_http_base" "${MEGA2_DEPLOY_LANG:-zh}" <<'PY_SUMMARY'
-import json, sys
+    git_http_base="http://127.0.0.1:${PORT_MEGA2}"
+    [[ "$ACCESS" != external ]] || git_http_base="https://${host}:${GW_GIT}"
+    fields=$(python3 -c 'import json, sys
 info = json.loads(sys.argv[1])
-git_base = sys.argv[2]
-lang = sys.argv[3]
-en = lang == "en"
-print(("Test account (/project push): " if en else "测试账号（含 /project push 权限）：") + info["username"])
-print(("  Email:    " if en else "  邮箱：    ") + info["email"])
-print(("  Password: " if en else "  密码：    ") + info["password"])
-print(("  Token:    " if en else "  令牌：    ") + info["http_token"])
-print(("  File:     " if en else "  凭据文件：") + info["cred_file"])
-print(("  HTTP test: git clone " if en else "  HTTP 测试：git clone ") + f"{git_base}/project.git && cd project  # push with {info['username']}:<token>")
-PY_SUMMARY
+for key in ("username", "email", "password", "http_token", "cred_file"):
+    print(info.get(key, ""))' "$provisioned_json")
+    { IFS= read -r user; IFS= read -r email; IFS= read -r password; IFS= read -r token; IFS= read -r cred || true; } <<< "$fields"
+    MEGA2_TUI_MODE=$mode MEGA2_TUI_COLOR=$color run_py panel info \
+      "$(ui_text "测试账号（含 /project push 权限）" "Test account (/project push)")" \
+      "$(ui_text "用户名" "Username")" "$user" "$(ui_text "邮箱" "Email")" "$email" \
+      "$(ui_text "密码" "Password")" "$password" "$(ui_text "令牌" "Token")" "$token" \
+      "$(ui_text "凭据文件" "File")" "$(tui_path "$cred")" \
+      "#$(ui_text "HTTP 测试" "HTTP test")" "" \
+      "" "git clone ${git_http_base}/project.git && cd project" \
+      "" "dim:$(ui_text "推送时使用 ${user}:<令牌>" "push with ${user}:<token>")"
+  fi
+  if [[ "$mode" == rich && "$color" == 1 ]]; then
+    printf '%s└%s  %s\n' "$T_GRAY" "$T_RESET" "$(ui_text "安装完成。" "Installation complete.")"
+  else
+    printf '└  %s\n' "$(ui_text "安装完成。" "Installation complete.")"
   fi
 }
 
 check_host() {
+  local docker_error compose_version detail
   case "$(uname -s)" in
     Darwin) HOST_OS=macos ;;
     Linux) HOST_OS=linux ;;
     *) die "$(ui_text "只支持在 macOS 或 Linux 上安装。" "The installer supports macOS and Linux.")" ;;
   esac
+  tui_task_start "$(ui_text "检查运行环境" "Checking the environment")"
   if [[ "$HOST_OS" == macos ]]; then
     if [[ ! -d /Applications/OrbStack.app ]] && ! command -v orb >/dev/null 2>&1; then
       die "$(ui_text "未安装 OrbStack。macOS 本机安装需要 OrbStack（/Applications/OrbStack.app，或 PATH 里的 orb）。" "Install OrbStack on macOS (/Applications/OrbStack.app or orb on PATH).")"
@@ -3315,9 +4076,8 @@ check_host() {
   if ! docker compose version >/dev/null 2>&1; then
     die "$(ui_text "未找到 Docker Compose v2。需要能运行 docker compose version；旧的 docker-compose 命令不算。" "Docker Compose v2 is required. Check that docker compose version works.")"
   fi
-  local docker_error
   if ! docker_error=$(docker version --format '{{.Server.Version}}' 2>&1); then
-    printf '%s\n' "$docker_error" >&2
+    printf '%s\n' "$docker_error" >>"$TUI_LOG"
     case "$docker_error" in
       *"permission denied"*|*"operation not permitted"*)
         die "$(ui_text "当前进程没有访问 Docker API 的权限。请检查当前 Docker context 和 socket 访问权限。" "Access to the Docker API was denied. Check your Docker context and socket permissions.")" ;;
@@ -3333,6 +4093,12 @@ check_host() {
   if ! command -v lsof >/dev/null 2>&1 && ! command -v ss >/dev/null 2>&1; then
     die "$(ui_text "无法检查端口占用：需要 lsof 或 ss。" "Checking port availability requires lsof or ss.")"
   fi
+  compose_version=$(docker compose version --short 2>/dev/null || true)
+  detail="Linux"
+  [[ "$HOST_OS" != macos ]] || detail="macOS · OrbStack"
+  detail="${detail} · Docker ${docker_error}"
+  [[ -z "$compose_version" ]] || detail="${detail} · Compose ${compose_version#v}"
+  tui_task_end ok "$detail"
 }
 
 resolve_state_dir() {
@@ -3409,14 +4175,17 @@ classify_mode_name() {
 }
 
 setup_menu() {
-  local status
-  if MENU_CHOICE=$(run_py menu "$@" <&3 2>&4); then return; else status=$?; fi
+  local status=0
+  tui_flush
+  MENU_CHOICE=$(run_py menu "$@" <&3 2>&4) || status=$?
+  if [[ "$status" == 0 ]]; then return; fi
   if [[ "$status" == 130 ]]; then quit_clean "$(ui_text "已退出安装。" "Installer exited.")"; fi
   die "$(ui_text "无法读取终端菜单。" "Cannot read the terminal menu.")"
 }
 
 ask_access() {
-  local addresses primary default_choice=0
+  local addresses primary ip error selected=0 default_choice=0
+  local -a ips
   [[ "${ACCESS:-local}" != external ]] || default_choice=1
   setup_menu "$(ui_text "哪些设备可以连接？" "Which devices can connect?")" "$default_choice" \
     "$(ui_text "仅此设备 · 回环地址" "This device only · loopback")" \
@@ -3427,21 +4196,22 @@ ask_access() {
   ACCESS=external
   command -v openssl >/dev/null || die "$(ui_text "启用 HTTPS 需要 OpenSSL。" "HTTPS requires OpenSSL.")"
   addresses=$(run_py interface-ips) || die "$(ui_text "无法读取网卡地址。Linux 需要 iproute2。" "Cannot read interface addresses. Linux requires iproute2.")"
-  if [[ -z "$addresses" ]]; then ui_line "没有可用网卡，可选择仅此设备。" "No usable interface was found. Choose this device only." >&4; return; fi
+  if [[ -z "$addresses" ]]; then ui_warn "没有可用网卡，可选择仅此设备。" "No usable interface was found. Choose this device only."; return; fi
   primary=${addresses%%$'\n'*}
   if ! grep -Fxq -- "${BIND_IP:-}" <<< "$addresses"; then BIND_IP=$primary; fi
-  printf "$(ui_text '  可用网卡 IP\n%s\n' '  Available interface addresses\n%s\n')" "$addresses" >&4
-  while true; do
-    prompt_default "$(ui_text "Nginx 监听哪一个本机 IPv4 地址" "Local IPv4 address for Nginx")" "${BIND_IP:-$primary}"
-    BIND_IP=$PROMPT_REPLY
-    if grep -Fxq -- "$BIND_IP" <<< "$addresses"; then break; fi
-    ui_line "请选择上面列出的本机地址。" "Choose a local address from the list." >&4
-  done
+  ips=()
+  while IFS= read -r ip; do
+    [[ -n "$ip" ]] || continue
+    [[ "$ip" != "$BIND_IP" ]] || selected=${#ips[@]}
+    ips+=("$ip")
+  done <<< "$addresses"
+  setup_menu "$(ui_text "Nginx 监听哪一个本机 IPv4 地址" "Local IPv4 address for Nginx")" "$selected" "${ips[@]}"
+  BIND_IP=${ips[$((MENU_CHOICE - 1))]}
   while true; do
     prompt_default "$(ui_text "访问域名（- 使用 IP；如填写，请解析到 ${BIND_IP}）" "Domain name (- to use the IP; otherwise point the name to ${BIND_IP})")" "${DOMAIN:--}"
-    DOMAIN=$PROMPT_REPLY
-    [[ "$DOMAIN" != "-" ]] || DOMAIN=""
-    if run_py validate-address "$BIND_IP" "$DOMAIN"; then break; fi
+    [[ "$PROMPT_REPLY" != "-" ]] || PROMPT_REPLY=""
+    if error=$(run_py validate-address "$BIND_IP" "$PROMPT_REPLY" 2>&1); then DOMAIN=$PROMPT_REPLY; break; fi
+    prompt_invalid "$error" "$error"
   done
   if ask_yes "$(ui_text "自定义 Nginx 对外端口？" "Customize external Nginx ports?")"; then
     if [[ "$MODE" == megaui ]]; then ask_tls_port PREFERRED_WEB "$(ui_text "网页 HTTPS" "Web HTTPS")" 8443; fi
@@ -3449,7 +4219,7 @@ ask_access() {
     ask_tls_port PREFERRED_S3 "$(ui_text "对象 HTTPS" "Object HTTPS")" 10443
     if [[ "${SSH_ENABLED:-false}" == true ]]; then ask_tls_port PREFERRED_SSH "Git SSH" "${PREFERRED_SSH:-$SSH_PORT}"; fi
   fi
-  ui_line "  安装时自动签发本地 CA 证书。其他设备首次使用时需信任该 CA。" "  The installer issues a local CA certificate. Other devices must trust it before connecting." >&4
+  ui_note "安装时自动签发本地 CA 证书。其他设备首次使用时需信任该 CA。" "The installer issues a local CA certificate. Other devices must trust it before connecting."
   WIZARD_STEP=3
 }
 
@@ -3458,7 +4228,7 @@ ask_tls_port() {
   while true; do
     prompt_default "$label" "${!name:-$fallback}"
     if valid_port "$PROMPT_REPLY"; then printf -v "$name" '%s' "$PROMPT_REPLY"; return; fi
-    ui_line "请输入 1024–65535 范围内的端口。" "Enter a port from 1024 to 65535." >&4
+    prompt_invalid "请输入 1024–65535 范围内的端口。" "Enter a port from 1024 to 65535."
   done
 }
 
@@ -3490,18 +4260,24 @@ remove_our_gateway() {
 start_gateway() {
   local host="${DOMAIN:-$BIND_IP}" port path capability
   if [[ "$MODE" == megaui ]]; then
-    capability=$(curl --noproxy '*' -fsS --max-time 10 "http://127.0.0.1:$PORT_COLLAB/health")
+    tui_task_start "$(ui_text "检查网页与协作镜像能力" "Checking web and collaboration image capabilities")"
+    capability=$(curl --noproxy '*' -fsS --max-time 10 "http://127.0.0.1:$PORT_COLLAB/health" 2>>"$TUI_LOG") \
+      || die "$(ui_text "无法读取协作服务的健康检查。" "Could not read the collaboration health check.")"
     if ! python3 -c 'import json,sys;sys.exit(json.load(sys.stdin).get("documentAccess") != "website")' <<< "$capability"; then
       die "$(ui_text "协作镜像缺少文档权限回调。请使用包含该功能的 MegaUI 镜像版本。" "The collaboration image lacks the document authorization callback. Select a MegaUI image that supports it.")"
     fi
-    capability=$(curl --noproxy '*' -fsS --max-time 15 "http://127.0.0.1:$PORT_WEB/en/signin")
+    capability=$(curl --noproxy '*' -fsS --max-time 15 "http://127.0.0.1:$PORT_WEB/en/signin" 2>>"$TUI_LOG") \
+      || die "$(ui_text "无法读取网页登录页。" "Could not read the web sign-in page.")"
     if [[ "$capability" != *'data-collab-url="/collab"'* ]]; then
       die "$(ui_text "网页镜像缺少同源 WebSocket 配置，请更新网页镜像。" "The web image lacks same-origin WebSocket configuration. Update the web image.")"
     fi
+    tui_task_end ok
   fi
-  docker_compose run --rm --no-deps --pull "$DEPLOY_PULL_POLICY" nginx nginx -t || die "$(ui_text "Nginx 配置未通过校验，入口仍然关闭。" "Nginx configuration validation failed. The gateway remains closed.")"
-  if ! docker_compose up -d --no-deps --wait --pull never nginx; then
-    remove_our_gateway
+  tui_task_start "$(ui_text "启动 Nginx HTTPS 入口" "Starting the Nginx HTTPS gateway")"
+  tui_run docker_compose run --rm --no-deps --pull "$DEPLOY_PULL_POLICY" -T nginx nginx -t \
+    || die "$(ui_text "Nginx 配置未通过校验，入口仍然关闭。" "Nginx configuration validation failed. The gateway remains closed.")"
+  if ! tui_run docker_compose up -d --no-deps --wait --pull never nginx; then
+    remove_our_gateway >>"$TUI_LOG" 2>&1 || true
     die "$(ui_text "Nginx 启动失败。" "Nginx failed to start.")"
   fi
   for port in $GW_WEB "$GW_GIT" "$GW_S3"; do
@@ -3510,24 +4286,20 @@ start_gateway() {
     else path=/_mega_gateway_health
     fi
     if ! curl --noproxy '*' -fsS --max-time 15 --cacert "$GATEWAY_DIR/ca/ca.crt" \
-        --resolve "$host:$port:$BIND_IP" "https://$host:$port$path" >/dev/null; then
-      remove_our_gateway
+        --resolve "$host:$port:$BIND_IP" "https://$host:$port$path" >/dev/null 2>>"$TUI_LOG"; then
+      remove_our_gateway >>"$TUI_LOG" 2>&1 || true
       die "$(ui_text "HTTPS 检查失败，已关闭本项目入口。" "HTTPS verification failed. The gateway for this project was closed.")"
     fi
   done
   if [[ "${SSH_ENABLED:-false}" == true && -n "${GW_SSH:-}" ]]; then
-    if ! run_py check-tcp-ssh "$BIND_IP" "$GW_SSH"; then
-      remove_our_gateway
+    if ! run_py check-tcp-ssh "$BIND_IP" "$GW_SSH" >>"$TUI_LOG" 2>&1; then
+      remove_our_gateway >>"$TUI_LOG" 2>&1 || true
       die "$(ui_text "外部 SSH 入口检查失败，已关闭本项目入口。" "External SSH gateway verification failed. The gateway for this project was closed.")"
     fi
   fi
-  [[ -z "$GW_WEB" ]] || ui_line "网页    https://$host:$GW_WEB/en/signin" "Web    https://$host:$GW_WEB/en/signin"
-  echo "Git/API https://$host:$GW_GIT"
-  ui_line "对象    https://$host:$GW_S3" "Objects    https://$host:$GW_S3"
-  [[ -z "${GW_SSH:-}" ]] || ui_line "Git SSH ssh://git@$host:$GW_SSH/project" "Git SSH ssh://git@$host:$GW_SSH/project"
-  ui_line "客户端信任此 CA 公钥证书：$GATEWAY_DIR/ca/ca.crt" "CA certificate for clients: $GATEWAY_DIR/ca/ca.crt"
-  openssl x509 -in "$GATEWAY_DIR/ca/ca.crt" -noout -sha256 -fingerprint
-  if [[ "$MODE" == storage ]]; then ui_line "Git 写入令牌文件：$GATEWAY_DIR/push-token" "Git write token file: $GATEWAY_DIR/push-token"; fi
+  GW_FINGERPRINT=$(openssl x509 -in "$GATEWAY_DIR/ca/ca.crt" -noout -sha256 -fingerprint 2>>"$TUI_LOG" || true)
+  GW_FINGERPRINT=${GW_FINGERPRINT#*=}
+  tui_task_end ok "$host · $BIND_IP"
 }
 
 ask_deploy_mode() {
@@ -3560,12 +4332,9 @@ url_compose_basename() {
 }
 
 download_compose_file() {
-  local url="$1" dest="$2" err_file="${TMP_DIR}/download.err"
-  ui_line "正在下载 Compose 文件：${url}" "Downloading Compose file: ${url}" >&2
-  if ! curl -fsSL --connect-timeout 15 --max-time 60 -o "$dest" "$url" 2>"$err_file"; then
-    if [[ -s "$err_file" ]]; then
-      cat "$err_file" >&2
-    fi
+  local url="$1" dest="$2"
+  tui_task_start "$(ui_text "下载 Compose 文件" "Downloading the Compose file")"
+  if ! tui_run curl -fsSL --connect-timeout 15 --max-time 60 -o "$dest" "$url"; then
     rm -f "$dest"
     die "$(ui_text "下载 Compose 文件失败：${url}。请检查网络，或设置 MEGA2_COMPOSE_BASE_URL 切换下载源，或直接传入本地 .yml 文件路径。" "Could not download ${url}. Check the network, change MEGA2_COMPOSE_BASE_URL or supply a local .yml file.")"
   fi
@@ -3573,6 +4342,7 @@ download_compose_file() {
     rm -f "$dest"
     die "$(ui_text "下载的 Compose 文件为空：${url}" "The downloaded Compose file is empty: ${url}")"
   fi
+  tui_task_end ok "${url#*://}"
 }
 
 resolve_compose_file() {
@@ -3649,10 +4419,10 @@ load_rendered_config() {
   local parsed
   PROJECT=""
   EXTRA_COMPOSE_FILE=""
-  if ! docker_compose config --quiet; then
+  if ! docker_compose config --quiet 2>>"${TUI_LOG:-/dev/stderr}"; then
     die "$(ui_text "docker compose config 没有通过。未写入文件，也未启动。" "docker compose config failed before startup. No files were written.")"
   fi
-  if ! docker_compose config --format json >"$TMP_DIR/config.json"; then
+  if ! docker_compose config --format json >"$TMP_DIR/config.json" 2>>"${TUI_LOG:-/dev/stderr}"; then
     die "$(ui_text "无法读取 Compose 配置。未写入文件，也未启动。" "Could not read Compose configuration before startup. No files were written.")"
   fi
   if ! parsed=$(run_py parse-config "$TMP_DIR/config.json"); then
@@ -4021,6 +4791,15 @@ EOF
   assert_eq "$(run_py normalize-test-password "")" "" "empty password allowed"
   assert_eq "$(run_py normalize-test-password "pass12345")" "pass12345" "valid password"
   if run_py normalize-test-password "short" >/dev/null 2>&1; then fail "short password rejected"; fi
+  assert_eq "$(run_py normalize-size "1G")" 1073741824 "oci size 1G"
+  assert_eq "$(run_py normalize-size "1 GiB")" 1073741824 "oci size label round-trips"
+  assert_eq "$(run_py normalize-size "512m")" 536870912 "oci size 512m"
+  assert_eq "$(run_py normalize-size "1.5G")" 1610612736 "oci size 1.5G"
+  assert_eq "$(run_py normalize-size "2147483648")" 2147483648 "oci size bytes"
+  assert_eq "$(size_label 1610612736)" "1536 MiB" "oci size label"
+  for bad in "" "0" "512K" "65G" "1X" "-1G"; do
+    if run_py normalize-size "$bad" >/dev/null 2>&1; then fail "oci size $bad rejected"; fi
+  done
   local sample_key="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl tester@host"
   assert_eq "$(run_py normalize-ssh-pubkey "$sample_key" "$TMP_DIR")" "$sample_key" "inline ssh pubkey"
   printf '# comment\n%s\n' "$sample_key" >"$TMP_DIR/test_key.pub"
@@ -4826,6 +5605,7 @@ prepare_deployment() {
   PORT_MEGA2=""; PORT_WEB=""; PORT_COLLAB=""
   PORT_POSTGRES=""; PORT_REDIS=""; PORT_RUSTFS=""
   resolve_compose_file "${1:-}"
+  tui_task_start "$(ui_text "读取 Compose 配置" "Reading the Compose configuration")"
   platform_of_file "$COMPOSE_FILE"
   if [[ "$PLATFORM" == invalid && "$PLATFORM_REASON" == both ]]; then
     die "$(ui_text "这个 Compose 文件同时包含 .orb.local 和 network_mode: host，无法判断是 macOS 还是 Linux。注释里的字样已经忽略。" "The Compose file specifies both .orb.local and host networking, so the target platform is ambiguous.")"
@@ -4889,6 +5669,7 @@ prepare_deployment() {
   GW_SSH=""
   SAVED_SSH_ACTIVE=0
   SAVED_SSH_PORT=""
+  OCI_MAX_UPLOAD=1073741824
 
   inspect_existing_project
   IMAGE_MEGA2=genedna/mega2:latest
@@ -4919,6 +5700,15 @@ prepare_deployment() {
   run_py choices "$settings_json" "$MODE" >"$TMP_DIR/choices"
   while IFS= read -r -d '' key && IFS= read -r -d '' value; do printf -v "$key" '%s' "$value"; done <"$TMP_DIR/choices"
   apply_volume_env_overrides
+  if [[ -n "${MEGA2_OCI_MAX_LAYER_SIZE:-}" ]]; then
+    normalize_size_val "$MEGA2_OCI_MAX_LAYER_SIZE" || die "MEGA2_OCI_MAX_LAYER_SIZE: ${SIZE_ERROR}"
+    OCI_MAX_UPLOAD=$NORMALIZED_SIZE
+  fi
+  if [[ "$RECREATE" == 1 ]]; then
+    tui_task_end ok "$PROJECT · $(ui_text "已有部署" "existing deployment")"
+  else
+    tui_task_end ok "$PROJECT"
+  fi
   SAVED_ADMIN_LIST=$ADMIN_LIST
   if [[ "$MODE" == megaui ]]; then
     if [[ "${FEISHU_ENABLED:-0}" == 0 ]]; then
@@ -4964,14 +5754,10 @@ print(labels.get("ai.gitmega.ssh-port", ""))' "$GATEWAY_DIR/gateway.json")
       PREFERRED_SSH=$saved_gw_ssh
       SSH_PORT=$saved_gw_ssh
     fi
-    ui_line "上次选择了外部访问。本次可在第二步关闭 Nginx 入口。" "External access was selected last time. You can turn off the gateway in step 2." >&4
+    ui_info "上次选择了外部访问。本次可在第二步关闭 Nginx 入口。" "External access was selected last time. You can turn off the gateway in step 2."
     ACCESS=external
   fi
   apply_test_account_and_ssh_env_overrides
-}
-
-step_heading() {
-  printf "$(ui_text '\n  Mega  ·  本地部署     %s / 3   %s\n' '\n  Mega  ·  Local deployment     %s / 3   %s\n')" "$1" "$2" >&4
 }
 
 edit_images() {
@@ -5048,9 +5834,33 @@ choose_feature() {
   if [[ "$MENU_CHOICE" == 1 ]]; then printf -v "$setting" true; else printf -v "$setting" false; fi
 }
 
+deployment_card() {
+  local data="$2"
+  local -a cells
+  case "$VOLUME_ACTION" in keep) data="on:${data}" ;; wipe) data="warn:${data}" ;; esac
+  cells=("Compose" "$(tui_path "$DISPLAY_COMPOSE_FILE")" "$(ui_text "镜像" "Images")" "$IMAGE_MEGA2")
+  if [[ "$MODE" == megaui ]]; then cells+=("" "$IMAGE_WEB"); fi
+  cells+=("$(ui_text "拉取策略" "Pull policy")" "$DEPLOY_PULL_POLICY" "$(ui_text "数据" "Data")" "$data")
+  if has_custom_volume_dirs; then
+    cells+=("$(ui_text "目录" "Dirs")" "RustFS    $(volume_dir_label "$VOL_DIR_RUSTFS")"
+      "" "Postgres  $(volume_dir_label "$VOL_DIR_POSTGRES")"
+      "" "Redis     $(volume_dir_label "$VOL_DIR_REDIS")"
+      "" "Mega2     $(volume_dir_label "$VOL_DIR_MEGA2")")
+  fi
+  if [[ "$MODE" == megaui ]]; then
+    cells+=("$(ui_text "测试账号" "Test account")" "$(state_cell "${TEST_ACCOUNT_ENABLED:-false}" "$(test_account_summary)")")
+  fi
+  cells+=("Git SSH" "$(state_cell "${SSH_ENABLED:-false}" "$(ssh_summary)")")
+  # Returning from a submenu without changes keeps the card already on screen.
+  local signature="$1|$PROJECT|${cells[*]}"
+  [[ "$signature" != "$TUI_CARD_SHOWN" ]] || return 0
+  TUI_CARD_SHOWN=$signature
+  tui_panel done "$1  ·  $PROJECT" "${cells[@]}"
+}
+
 deployment_step() {
   local source_arg="$1" desired="$1"
-  step_heading 1 "$(ui_text "部署内容" "Deployment")"
+  tui_stepper 1
   if [[ -z "$desired" && -z "$PREPARED_SOURCE" ]]; then ask_deploy_mode; desired=$CHOSEN_MODE; fi
   if [[ -z "$desired" ]]; then desired=$PREPARED_SOURCE; fi
   while true; do
@@ -5061,27 +5871,14 @@ deployment_step() {
     local label="$(ui_text "Git 存储" "Git storage")" data="$(ui_text "新建数据卷" "Create volumes")" app="$(ui_text "Cedar 管理员" "Cedar administrators")"
     if [[ "$MODE" == megaui ]]; then label="$(ui_text "MegaUI 工作区" "MegaUI workspace")"; app="$(ui_text "应用设置" "Application settings")"; fi
     case "$VOLUME_ACTION" in keep) data="$(ui_text "保留已有数据卷" "Keep existing volumes")" ;; wipe) data="$(ui_text "清空已有数据卷" "Wipe existing volumes")" ;; esac
-    printf '\n  %s  ·  %s\n  Compose  %s\n' "$label" "$PROJECT" "$DISPLAY_COMPOSE_FILE" >&4
-    printf "$(ui_text '  镜像  %s' '  Images  %s')" "$IMAGE_MEGA2" >&4
-    if [[ "$MODE" == megaui ]]; then printf '  ·  %s' "$IMAGE_WEB" >&4; fi
-    printf "$(ui_text '  ·  %s\n  数据  %s\n' '  ·  %s\n  Data  %s\n')" "$DEPLOY_PULL_POLICY" "$data" >&4
-    if has_custom_volume_dirs; then
-      printf "$(ui_text '  目录  RustFS=%s  Postgres=%s  Redis=%s  Mega2=%s\n' '  Dirs  RustFS=%s  Postgres=%s  Redis=%s  Mega2=%s\n')" \
-        "$(volume_dir_label "$VOL_DIR_RUSTFS")" "$(volume_dir_label "$VOL_DIR_POSTGRES")" "$(volume_dir_label "$VOL_DIR_REDIS")" "$(volume_dir_label "$VOL_DIR_MEGA2")" >&4
-    fi
-    if [[ "$MODE" == megaui ]]; then
-      printf "$(ui_text '  账号  测试账号=%s  ·  SSH=%s\n' '  Auth  TestAccount=%s  ·  SSH=%s\n')" \
-        "$(test_account_summary)" "$(ssh_summary)" >&4
-    elif [[ "${SSH_ENABLED:-false}" == true ]]; then
-      printf "$(ui_text '  SSH   %s\n' '  SSH   %s\n')" "$(ssh_summary)" >&4
-    fi
+    deployment_card "$label" "$data"
     local -a options
     options=("$(ui_text "继续设置 OCI 与 Artifact" "Continue to OCI and Artifact settings")" "$(ui_text "调整镜像" "Edit images")" "$app" "$(ui_text "数据卷  ·  $data" "Volumes  ·  $data")")
     if [[ -z "$source_arg" ]]; then options+=("$(ui_text "重选部署内容" "Choose a different deployment")"); fi
     setup_menu "$(ui_text "部署设置" "Deployment settings")" 0 "${options[@]}"
     case "$MENU_CHOICE" in
       1)
-        choose_feature OCI_ENABLED "$(ui_text "Mega2 OCI Registry（容器镜像仓库）" "Mega2 OCI Registry (container images)")"
+        choose_oci
         choose_feature ARTIFACTS_ENABLED "$(ui_text "Artifact 存储（仓库制品上传与下载）" "Artifact storage (repository uploads and downloads)")"
         WIZARD_STEP=2
         return ;;
@@ -5103,54 +5900,70 @@ deployment_step() {
 access_step() {
   PORT_SSH=""
   GW_SSH=""
-  step_heading 2 "$(ui_text "访问方式" "Access")"
+  tui_stepper 2
   ask_access
   if [[ "$WIZARD_STEP" != 3 ]]; then return; fi
   assign_ports
   if [[ "$ACCESS" == external ]]; then choose_gateway_ports; fi
+  tui_say "$T_GREEN" "◇" "$(ui_text "端口可用" "Ports available")  ${T_DIM}$(port_summary)${T_RESET}"
+}
+
+port_summary() {
+  local text="mega2 ${PORT_MEGA2}"
+  if [[ "$MODE" == megaui ]]; then text="${text} · $(ui_text "网页" "web") ${PORT_WEB} · $(ui_text "协作" "collab") ${PORT_COLLAB}"; fi
+  if [[ "$PLATFORM" == linux ]]; then text="${text} · postgres ${PORT_POSTGRES} · redis ${PORT_REDIS} · rustfs ${PORT_RUSTFS}"; fi
+  if [[ "$ACCESS" == external ]]; then
+    text="${text} · $(ui_text "对外" "public") HTTPS ${GW_WEB:+${GW_WEB}/}${GW_GIT}/${GW_S3}${GW_SSH:+ · SSH ${GW_SSH}}"
+  elif [[ -n "${PORT_SSH:-}" ]]; then
+    text="${text} · ssh ${PORT_SSH}"
+  fi
+  printf '%s' "$text"
 }
 
 review_step() {
   local action="$(ui_text "开始安装" "Start installation")" selected=0 data="$(ui_text "新建" "Create")" host="${DOMAIN:-$BIND_IP}"
   case "$VOLUME_ACTION" in keep) data="$(ui_text "保留" "Keep")" ;; wipe) data="$(ui_text "清空并重建" "Wipe and recreate")" ;; esac
   if [[ "$RECREATE" == 1 ]]; then action="$(ui_text "确认重建现有容器" "Confirm recreation of existing containers")"; selected=4; fi
-  if [[ "$VOLUME_ACTION" == wipe ]]; then action="$(ui_text "确认清空数据并安装" "Confirm wipe and install")"; selected=4; fi
-  step_heading 3 "$(ui_text "确认安装" "Confirm installation")"
-  printf "$(ui_text '\n  项目    %s\n  数据卷  %s\n' '\n  Project    %s\n  Volumes    %s\n')" "$PROJECT" "$data" >&4
-  if has_custom_volume_dirs; then
-    printf "$(ui_text '  卷目录  RustFS=%s\n          Postgres=%s\n          Redis=%s\n          Mega2=%s\n' '  Volume dirs  RustFS=%s\n               Postgres=%s\n               Redis=%s\n               Mega2=%s\n')" \
-      "$(volume_dir_label "$VOL_DIR_RUSTFS")" "$(volume_dir_label "$VOL_DIR_POSTGRES")" "$(volume_dir_label "$VOL_DIR_REDIS")" "$(volume_dir_label "$VOL_DIR_MEGA2")" >&4
-  fi
+  if [[ "$VOLUME_ACTION" == wipe ]]; then action="!$(ui_text "确认清空数据并安装" "Confirm wipe and install")"; selected=4; fi
+  tui_stepper 3
+  local oci artifacts
+  local -a cells
   if [[ "$OCI_ENABLED" == true ]]; then
-    printf "$(ui_text '  OCI Registry  启用（Git/API 端口的 /v2/）\n' '  OCI Registry  enabled (/v2/ on the Git/API port)\n')" >&4
+    oci="on:$(ui_text "启用（Git/API 端口的 /v2/）· 单层上限 $(size_label "$OCI_MAX_UPLOAD")" "enabled (/v2/ on the Git/API port) · layer limit $(size_label "$OCI_MAX_UPLOAD")")"
   else
-    printf "$(ui_text '  OCI Registry  关闭\n' '  OCI Registry  disabled\n')" >&4
+    oci="off:$(ui_text "关闭" "disabled")"
   fi
   if [[ "$ARTIFACTS_ENABLED" == true ]]; then
-    printf "$(ui_text '  Artifact 存储  启用\n' '  Artifact storage  enabled\n')" >&4
+    artifacts="on:$(ui_text "启用" "enabled")"
   else
-    printf "$(ui_text '  Artifact 存储  关闭（保留已有数据）\n' '  Artifact storage  disabled (existing data retained)\n')" >&4
+    artifacts="off:$(ui_text "关闭（保留已有数据）" "disabled (existing data retained)")"
   fi
+  case "$VOLUME_ACTION" in keep) data="on:${data}" ;; wipe) data="warn:${data}" ;; esac
+  cells=("$(ui_text "项目" "Project")" "$PROJECT" "$(ui_text "数据卷" "Volumes")" "$data")
+  if has_custom_volume_dirs; then
+    cells+=("$(ui_text "卷目录" "Volume dirs")" "RustFS=$(volume_dir_label "$VOL_DIR_RUSTFS")"
+      "" "Postgres=$(volume_dir_label "$VOL_DIR_POSTGRES")"
+      "" "Redis=$(volume_dir_label "$VOL_DIR_REDIS")"
+      "" "Mega2=$(volume_dir_label "$VOL_DIR_MEGA2")")
+  fi
+  cells+=("OCI Registry" "$oci" "$(ui_text "Artifact 存储" "Artifact storage")" "$artifacts")
   if [[ "$MODE" == megaui ]]; then
-    printf "$(ui_text '  测试账号  %s\n' '  Test account  %s\n')" "$(test_account_summary)" >&4
+    cells+=("$(ui_text "测试账号" "Test account")" "$(state_cell "${TEST_ACCOUNT_ENABLED:-false}" "$(test_account_summary)")")
   fi
-  printf "$(ui_text '  Git SSH   %s\n' '  Git SSH   %s\n')" "$(ssh_summary)" >&4
+  cells+=("Git SSH" "$(state_cell "${SSH_ENABLED:-false}" "$(ssh_summary)")" "#$(ui_text "访问地址" "Addresses")" "")
   if [[ "$ACCESS" == external ]]; then
-    printf "$(ui_text '  入口    Nginx HTTPS  ·  %s\n' '  Access    Nginx HTTPS  ·  %s\n')" "$BIND_IP" >&4
-    if [[ "$MODE" == megaui ]]; then printf "$(ui_text '  网页    https://%s:%s\n' '  Web    https://%s:%s\n')" "$host" "$GW_WEB" >&4; fi
-    printf "$(ui_text '  Git/API https://%s:%s\n  对象    https://%s:%s\n' '  Git/API https://%s:%s\n  Objects    https://%s:%s\n')" "$host" "$GW_GIT" "$host" "$GW_S3" >&4
-    if [[ "${SSH_ENABLED:-false}" == true && -n "${GW_SSH:-}" ]]; then
-      printf '  Git SSH ssh://git@%s:%s/project\n' "$host" "$GW_SSH" >&4
-    fi
-    printf "$(ui_text '  证书    本地 CA 签发，客户端需要信任 CA\n' '  Certificate    issued by the local CA, which clients must trust\n')" >&4
+    cells+=("$(ui_text "入口" "Access")" "Nginx HTTPS  ·  $BIND_IP")
+    if [[ "$MODE" == megaui ]]; then cells+=("$(ui_text "网页" "Web")" "url:https://${host}:${GW_WEB}"); fi
+    cells+=("Git/API" "url:https://${host}:${GW_GIT}" "$(ui_text "对象" "Objects")" "url:https://${host}:${GW_S3}")
+    if [[ "${SSH_ENABLED:-false}" == true && -n "${GW_SSH:-}" ]]; then cells+=("SSH" "url:ssh://git@${host}:${GW_SSH}/project"); fi
+    cells+=("$(ui_text "证书" "Certificate")" "$(ui_text "本地 CA 签发，客户端需要信任 CA" "issued by the local CA, which clients must trust")")
   else
-    printf "$(ui_text '  入口    仅此设备\n' '  Access    this device only\n')" >&4
-    if [[ "$MODE" == megaui ]]; then printf "$(ui_text '  网页    http://127.0.0.1:%s\n' '  Web    http://127.0.0.1:%s\n')" "$PORT_WEB" >&4; fi
-    printf '  Git/API http://127.0.0.1:%s\n' "$PORT_MEGA2" >&4
-    if [[ "${SSH_ENABLED:-false}" == true && -n "${PORT_SSH:-}" ]]; then
-      printf '  Git SSH ssh://git@127.0.0.1:%s/project\n' "$PORT_SSH" >&4
-    fi
+    cells+=("$(ui_text "入口" "Access")" "$(ui_text "仅此设备" "this device only")")
+    if [[ "$MODE" == megaui ]]; then cells+=("$(ui_text "网页" "Web")" "url:http://127.0.0.1:${PORT_WEB}"); fi
+    cells+=("Git/API" "url:http://127.0.0.1:${PORT_MEGA2}")
+    if [[ "${SSH_ENABLED:-false}" == true && -n "${PORT_SSH:-}" ]]; then cells+=("SSH" "url:ssh://git@127.0.0.1:${PORT_SSH}/project"); fi
   fi
+  tui_panel done "$(ui_text "安装摘要" "Installation summary")" "${cells[@]}"
   setup_menu "$(ui_text "应用这些设置？" "Apply these settings?")" "$selected" "$action" \
     "$(ui_text "返回访问方式" "Back to access settings")" \
     "$(ui_text "返回部署内容" "Back to deployment settings")" \
@@ -5179,6 +5992,9 @@ run_wizard() {
 main() {
   trap cleanup_tmp EXIT
   open_wizard_terminal
+  tui_init
+  trap tui_interrupted INT
+  tui_intro
   case "${MEGA2_DEPLOY_LANG:-}" in
     en|zh) ;;
     "")
@@ -5188,6 +6004,7 @@ main() {
     *) die "MEGA2_DEPLOY_LANG 必须为 zh 或 en / expected zh or en." ;;
   esac
   export MEGA2_DEPLOY_LANG
+  ui_note "本地部署向导 · 三步完成配置并安装" "Local deployment wizard · configure and install in three steps"
   make_tmp
   DEPLOY_PULL_POLICY=${MEGA2_DEPLOY_PULL_POLICY:-always}
   case "$DEPLOY_PULL_POLICY" in

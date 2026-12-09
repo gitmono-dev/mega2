@@ -39,7 +39,8 @@ apply_stack() {
 cfg=json.load(sys.stdin)
 mega2=cfg["services"]["mega2"]
 env=mega2["environment"]
-print("OCI=" + env["MEGA_OCI__ENABLED"], "ARTIFACTS=" + env["MEGA_ARTIFACTS__ENABLED"])
+print("OCI=" + env["MEGA_OCI__ENABLED"], "ARTIFACTS=" + env["MEGA_ARTIFACTS__ENABLED"],
+      "OCI_MAX=" + str(env.get("MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES", "")))
 vols={s: [{"type": v["type"], "source": v.get("source"), "target": v["target"]} for v in (cfg["services"][s].get("volumes") or [])] for s in ("rustfs", "postgres", "redis", "mega2")}
 print("APPLY_VOLUMES=" + json.dumps(vols, sort_keys=True))
 print("APPLY_SSH=" + ":".join([
@@ -172,7 +173,7 @@ class WizardTests(unittest.TestCase):
             ("部署设置", "\n"), ("是否启用 Mega2 OCI Registry", "2\n"), ("是否启用 Artifact 存储", "\n"), ("哪些设备可以连接", "\n"),
             ("应用这些设置", "3\n"), ("部署设置", "\n"), ("是否启用 Mega2 OCI Registry", "\n"),
             ("是否启用 Artifact 存储", "\n"), ("哪些设备可以连接", "\n"), ("应用这些设置", "\n")])
-        self.assertIn("OCI Registry  关闭", result)
+        self.assertRegex(result, r"OCI Registry +关闭")
         self.assertIn("OCI=false ARTIFACTS=true", result)
 
     def test_registry_can_enable_from_disabled_compose(self):
@@ -184,6 +185,31 @@ class WizardTests(unittest.TestCase):
                     ("是否启用 Artifact 存储", "\n"), ("哪些设备可以连接", "\n"), ("应用这些设置", "\n")])
                 self.assertIn("OCI=" + expected, result)
 
+    def test_oci_layer_limit_defaults_to_1g_and_is_configurable(self):
+        default = self.run_ui(self.storage, [("部署设置", "\n"), ("是否启用 Mega2 OCI Registry", "\n"),
+            ("是否启用 Artifact 存储", "\n"), ("哪些设备可以连接", "\n"), ("应用这些设置", "\n")])
+        self.assertIn("单层上限 1 GiB", default)
+        self.assertIn("OCI=true ARTIFACTS=true OCI_MAX=\n", default)
+        custom = self.run_ui(self.web, [
+            ("Deployment settings", "\n"), ("Enable Mega2 OCI Registry", "3\n"),
+            ("Largest image layer", "2T\n"), ("Largest image layer", "4G\n"),
+            ("Enable Artifact storage", "\n"), ("Which devices can connect?", "\n"),
+            ("Apply these settings?", "4\n"), ("Apply these settings?", "\n"),
+        ], language="en", preset=True)
+        self.assertNotRegex(custom.split("OCI=", 1)[0], r"[一-鿿]")
+        self.assertIn("The layer limit must be between 1M and 64G.", custom)
+        self.assertIn("layer limit 4 GiB", custom)
+        self.assertIn("4 GiB (4294967296 bytes)", custom)
+        self.assertIn("OCI=true ARTIFACTS=true OCI_MAX=4294967296", custom)
+        preset = self.run_ui(self.storage, [("部署设置", "\n"), ("是否启用 Mega2 OCI Registry", "\n"),
+            ("是否启用 Artifact 存储", "\n"), ("哪些设备可以连接", "\n"), ("应用这些设置", "\n")],
+            extra_env={"MEGA2_OCI_MAX_LAYER_SIZE": "512M"})
+        self.assertIn("OCI_MAX=536870912", preset)
+        disabled = self.run_ui(self.storage, [("部署设置", "\n"), ("是否启用 Mega2 OCI Registry", "2\n"),
+            ("是否启用 Artifact 存储", "\n"), ("哪些设备可以连接", "\n"), ("应用这些设置", "\n")],
+            extra_env={"MEGA2_OCI_MAX_LAYER_SIZE": "512M"})
+        self.assertIn("OCI=false ARTIFACTS=true OCI_MAX=\n", disabled)
+
     def test_artifact_setting_is_independent_and_retained(self):
         for stack in (self.web, self.storage):
             with self.subTest(stack=stack.name):
@@ -192,7 +218,7 @@ class WizardTests(unittest.TestCase):
                     ("哪些设备可以连接", "\n"), ("应用这些设置", "3\n"), ("部署设置", "\n"),
                     ("是否启用 Mega2 OCI Registry", "\n"), ("是否启用 Artifact 存储", "\n"),
                     ("哪些设备可以连接", "\n"), ("应用这些设置", "\n")])
-                self.assertIn("Artifact 存储  关闭（保留已有数据）", result)
+                self.assertRegex(result, r"Artifact 存储 +关闭（保留已有数据）")
                 self.assertIn("OCI=true ARTIFACTS=false", result)
 
     def test_artifacts_can_enable_from_disabled_compose(self):
@@ -223,7 +249,7 @@ class WizardTests(unittest.TestCase):
 
     def test_cancel_rebuild_by_default(self):
         result = self.run_ui(self.storage, [("部署设置", "\n"), ("是否启用 Mega2 OCI Registry", "\n"), ("是否启用 Artifact 存储", "\n"), ("哪些设备可以连接", "\n"), ("应用这些设置", "\n")], existing=True)
-        self.assertIn("数据卷  保留", result)
+        self.assertRegex(result, r"数据卷 +保留")
         self.assertNotIn("APPLY ", result)
 
     def test_failed_wipe_confirmation_preserves_volumes(self):

@@ -19,9 +19,9 @@ mega2 是面向 Agent 的第二代 Mega 引擎，其 Monorepo 服务是核心能
 
 ### 安装向导与局域网 HTTPS
 
-在本仓执行 `./deploy-local.sh ./macos-orbstack-megaui-compose.yml`。Linux 使用 `./linux-megaui-compose.yml`，纯存储使用同平台的 `*-storage-only-compose.yml`。无参数启动可以交互选择并下载对应配置。启动时可选择简体中文或 English。设置 `MEGA2_DEPLOY_LANG=zh` 或 `en` 可跳过语言菜单。方向键或数字可选择，回车确认，菜单中按 `q` 退出。
+在本仓执行 `./deploy-local.sh ./macos-orbstack-megaui-compose.yml`。Linux 使用 `./linux-megaui-compose.yml`，纯存储使用同平台的 `*-storage-only-compose.yml`。无参数启动可以交互选择并下载对应配置。启动时可选择简体中文或 English。设置 `MEGA2_DEPLOY_LANG=zh` 或 `en` 可跳过语言菜单。方向键或数字可选择，回车确认，菜单中按 `q` 退出。输入有误时会在原位提示并重新输入。安装阶段逐项显示进度，完整输出写入 `~/.mega2/logs/deploy-local-<时间>.log`（设置 `MEGA2_DEPLOY_DIR` 时位于该目录的 `logs/` 下），失败时显示日志末尾。终端不足 60 列、`TERM=dumb` 或非交互终端时改为逐行输出；设置 `NO_COLOR` 可关闭颜色。
 
-1. **部署内容**。选择 MegaUI 工作区或 Git 存储。传入 Compose 文件或模式会预选对应部署。可调整镜像、拉取策略、应用设置和数据卷。进入下一步前，选择是否启用 Mega2 的 OCI Registry（容器镜像仓库）。默认沿用当前配置，官方配置默认启用。启用后使用 Git/API 端口的 `/v2/`。随后可独立选择 Artifact 存储，默认启用。关闭后保留已有制品，停止提供仓库制品 API。已有卷默认保留，清空必须输入 `wipe`。
+1. **部署内容**。选择 MegaUI 工作区或 Git 存储。传入 Compose 文件或模式会预选对应部署。可调整镜像、拉取策略、应用设置和数据卷。进入下一步前，选择是否启用 Mega2 的 OCI Registry（容器镜像仓库）。默认沿用当前配置，官方配置默认启用。启用后使用 Git/API 端口的 `/v2/`。选择「启用并修改单层上限」可设置可推送的最大镜像层（默认 1G，对应 `[oci].max_upload_chunk_bytes`；也可用环境变量 `MEGA2_OCI_MAX_LAYER_SIZE` 预设，如 `4G`）。该上限内的请求体会缓存在内存中，请按可用内存设置。随后可独立选择 Artifact 存储，默认启用。关闭后保留已有制品，停止提供仓库制品 API。已有卷默认保留，清空必须输入 `wipe`。
 2. **访问方式**。默认仅此设备。选择其他设备后，向导读取所选 Compose 中 `x-mega-gateway` 的 Nginx 镜像和 HTTPS 端口，并提示绑定网卡与可选域名。
 3. **确认安装**。核对项目、数据卷及访问地址，可查看明细或返回前两步修改。只有明确确认才应用设置。已有容器的重建和数据清空在确认页默认选中退出。
 
