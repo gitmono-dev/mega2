@@ -31,6 +31,7 @@ LFS、OCI、构建产物、Vault、通知和配置等其他能力见[进阶使�
 |---|---|
 | 查找配置来源、SecretRef、热加载和校验方式 | [配置参考](configuration.zh.md)；完整配置项见 [`../config/config.toml`](../config/config.toml) |
 | 部署或加固 trunk / storage-only 服务 | [部署指南](deployment.zh.md)；运行规则见 [trunk 部署手册](deploy-trunk.md) |
+| 使用 `deploy-local.sh` 安装并验证 Mega2 与 MegaUI 全功能 | [安装与集成测试指南](test/install-integration-test.zh.md) |
 | 配置 Cedar 访问控制（用户、用户组、路径 ACL 与 enforcement） | [Cedar 访问控制使用与配置指南](cedar-access-control.zh.md) · 生产运维见 [认证与授权手册](manual/authz.md) |
 | 配置授权边界或初始化 Monorepo 目录 | [认证与授权手册](manual/authz.md) · [架构设计](architecture.zh.md) · [初始化手册](manual/monorepo-init.zh.md) |
 

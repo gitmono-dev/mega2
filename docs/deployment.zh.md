@@ -191,6 +191,7 @@ cargo build --release -p mega2   # 产物 target/release/mega2
 
 - 使用与开发指南：[`quick-start.zh.md`](./quick-start.zh.md) · [`recipes.zh.md`](./recipes.zh.md) · [`user-guide.zh.md`](./user-guide.zh.md) · [`configuration.zh.md`](./configuration.zh.md) · [`architecture.zh.md`](./architecture.zh.md) · [`contributing.zh.md`](./contributing.zh.md)
 - [`deploy-trunk.md`](./deploy-trunk.md) — trunk / storage-only 运维事实源（鉴权、SSH、LFS、形态切换、OCI、smoke）。
+- [`test/install-integration-test.zh.md`](./test/install-integration-test.zh.md) — 基于 `deploy-local.sh` 的 Mega2 与 MegaUI 安装及全功能集成测试指南。
 - [`user-guide.zh.md`](./user-guide.zh.md) — 仓库路径、分支和 Tag 规则，以及推送流程。
 - [`development.md`](./development.md) — 本地开发与测试。
 - [`config/config.toml`](../config/config.toml) + [`refactoring/config.md`](./refactoring/config.md) — 配置键与加载 / 校验语义。

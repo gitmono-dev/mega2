@@ -191,6 +191,7 @@ See the [traces protocol](./refactoring/traces.md) for fixed protocol limits and
 
 - Guides for use and development: [`quick-start.md`](./quick-start.md) · [`recipes.md`](./recipes.md) · [`user-guide.md`](./user-guide.md) · [`configuration.md`](./configuration.md) · [`architecture.md`](./architecture.md) · [`contributing.md`](./contributing.md)
 - [`deploy-trunk.en.md`](./deploy-trunk.en.md) — the trunk / storage-only operations reference (authentication, SSH, LFS, mode changes, OCI, smoke tests).
+- [`test/install-integration-test.md`](./test/install-integration-test.md) — Mega2 & MegaUI installation and full-feature integration testing guide using `deploy-local.sh`.
 - [`user-guide.md`](./user-guide.md) — repository paths, branch and tag behavior, and push workflows.
 - [`development.en.md`](./development.en.md) — local development and testing.
 - [`config/config.toml`](../config/config.toml) + [`refactoring/config.md`](./refactoring/config.md) — configuration keys and their loading / validation semantics.
