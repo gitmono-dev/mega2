@@ -87,6 +87,18 @@ async fn wait_count(db: &DatabaseConnection, table: &str, expected: i64) {
     .expect("actual durable owner release did not complete");
 }
 
+async fn receipt_states(db: &DatabaseConnection) -> Vec<String> {
+    db.query_all_raw(statement(
+        "SELECT state FROM mst2_chunk_receipt_generation ORDER BY receipt_key",
+        [],
+    ))
+    .await
+    .unwrap()
+    .iter()
+    .map(|row| row.try_get("", "state").unwrap())
+    .collect()
+}
+
 async fn age_unowned_candidates(db: &DatabaseConnection) {
     db.execute_unprepared("UPDATE mst2_chunk_receipt_generation SET last_progress=pg_catalog.clock_timestamp()-interval '2 hours' WHERE state='LIVE'; UPDATE mst2_chunk_map_lifetime SET last_used=pg_catalog.clock_timestamp()-interval '2 hours' WHERE state='LIVE'").await.unwrap();
 }
@@ -583,6 +595,79 @@ async fn actual_receipt_create_and_read_waits_cancel_without_backend_release_or_
         assert_eq!(fixture.counts.receipt_deletes.load(Ordering::SeqCst), 1);
         drop(release);
     }
+}
+
+#[tokio::test]
+async fn production_bound_cancels_a_held_receipt_delete_and_the_durable_claim_replays() {
+    use crate::jupiter::storage::native_chunk_map::MAINTENANCE_BACKEND_BOUND;
+
+    let fixture = Fixture::new().await;
+    fixture.map("/file").await;
+    let mono = fixture.state.storage.mono_storage();
+    let db = mono.get_connection();
+    wait_count(db, "mst2_chunk_reader", 0).await;
+    age_unowned_candidates(db).await;
+    let objects = &fixture.state.storage.git_service.obj_storage;
+    // The fixture repository uses FIXTURE_MAINTENANCE_BACKEND_BOUND. This
+    // one is built like production and keeps MAINTENANCE_BACKEND_BOUND.
+    let production = PostgresChunkMapRepository::new(db.clone()).await.unwrap();
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let drops = Arc::new(AtomicUsize::new(0));
+    *fixture.counts.receipt_delete_holds.lock().unwrap() =
+        Some((entered.clone(), release.clone(), drops.clone()));
+    let started = std::time::Instant::now();
+    let error = timeout(Duration::from_secs(60), production.maintain(objects, 64))
+        .await
+        .expect("a never-returning receipt delete outlived the maintenance bound")
+        .unwrap_err();
+    assert!(started.elapsed() >= MAINTENANCE_BACKEND_BOUND);
+    assert_eq!(error.code, SnapshotErrorCode::TemporaryUnavailable);
+    assert_eq!(error.message, "retired receipt deletion timed out");
+    timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .unwrap();
+    assert_eq!(drops.load(Ordering::SeqCst), 1);
+    // The expired pass leaves only its durable claim: the receipt, its source
+    // row and its map stay until a later pass completes the deletion.
+    assert_eq!(fixture.counts.receipt_deletes.load(Ordering::SeqCst), 0);
+    assert_eq!(receipt_states(db).await, ["DELETING"]);
+    assert_eq!(
+        objects
+            .inner
+            .chunk_map_receipt_inventory()
+            .await
+            .unwrap()
+            .objects
+            .len(),
+        1
+    );
+    assert_eq!(count(db, "mst2_chunk_map_source").await, 1);
+    assert_eq!(count(db, "mst2_chunk_map").await, 1);
+    *fixture.counts.receipt_delete_holds.lock().unwrap() = None;
+    drop(release);
+    fixture
+        .state
+        .storage
+        .chunk_maps()
+        .await
+        .unwrap()
+        .maintain(objects, 64)
+        .await
+        .unwrap();
+    assert_eq!(fixture.counts.receipt_deletes.load(Ordering::SeqCst), 1);
+    assert_eq!(receipt_states(db).await, ["APPLIED"]);
+    assert!(
+        objects
+            .inner
+            .chunk_map_receipt_inventory()
+            .await
+            .unwrap()
+            .objects
+            .is_empty()
+    );
+    assert_eq!(count(db, "mst2_chunk_map_source").await, 0);
+    assert_eq!(count(db, "mst2_chunk_map").await, 0);
 }
 
 #[tokio::test]

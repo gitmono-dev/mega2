@@ -762,26 +762,27 @@ impl PostgresChunkMapRepository {
             }
         }
         if let Some(expected) = expected {
-            let present = tokio::time::timeout(Duration::from_secs(5), objects.inner.exists(&key))
-                .await
-                .map_err(|_| unavailable("retired receipt existence check timed out"))?
-                .map_err(storage_error)?;
+            let present =
+                tokio::time::timeout(self.maintenance_backend_bound, objects.inner.exists(&key))
+                    .await
+                    .map_err(|_| unavailable("retired receipt existence check timed out"))?
+                    .map_err(storage_error)?;
             if present {
-                read_receipt(objects, &key, &expected).await?;
+                read_receipt(objects, &key, &expected, self.maintenance_backend_bound).await?;
                 let authority = ChunkMapReceiptDeletion::from_claim(VerifiedReceiptDeletionClaim {
                     key: key.clone(),
                     expected,
                     _generation: generation,
                 });
                 tokio::time::timeout(
-                    Duration::from_secs(5),
+                    self.maintenance_backend_bound,
                     objects.inner.delete_chunk_map_receipt(&authority),
                 )
                 .await
                 .map_err(|_| unavailable("retired receipt deletion timed out"))?
                 .map_err(storage_error)?;
             }
-        } else if tokio::time::timeout(Duration::from_secs(5), objects.inner.exists(&key))
+        } else if tokio::time::timeout(self.maintenance_backend_bound, objects.inner.exists(&key))
             .await
             .map_err(|_| unavailable("unused receipt check timed out"))?
             .map_err(storage_error)?
@@ -807,7 +808,7 @@ impl PostgresChunkMapRepository {
         objects: &MegaObjectStorageWrapper,
         key: &ObjectKey,
     ) -> Result<(), SnapshotError> {
-        let actual = read_bounded_orphan(objects, key).await?;
+        let actual = read_bounded_orphan(objects, key, self.maintenance_backend_bound).await?;
         let Some(actual) = actual else { return Ok(()) };
         let (scope, source_bytes, map, generation) = decode_orphan(key, &actual)?;
         if scope != self.primary_scope {
@@ -1141,8 +1142,9 @@ fn expired(message: &str) -> SnapshotError {
 async fn read_bounded_orphan(
     objects: &MegaObjectStorageWrapper,
     key: &ObjectKey,
+    bound: Duration,
 ) -> Result<Option<Vec<u8>>, SnapshotError> {
-    tokio::time::timeout(Duration::from_secs(5), async {
+    tokio::time::timeout(bound, async {
         let (mut stream, meta) = match objects.inner.get_stream(key).await {
             Ok(value) => value,
             Err(error) if error.is_not_found() => return Ok(None),

@@ -170,6 +170,10 @@ pub struct Storage {
     pub(crate) native_projection_cache: Arc<crate::ceres::snapshot::pages::NativeProjectionCache>,
     pub(crate) native_chunk_maps:
         Arc<tokio::sync::OnceCell<native_chunk_map::PostgresChunkMapRepository>>,
+    /// Maintenance bound for the repository `chunk_maps()` builds on first
+    /// use. A repository set into `native_chunk_maps` keeps its own bound.
+    #[cfg(test)]
+    pub(crate) test_chunk_map_maintenance_bound: Option<std::time::Duration>,
     pub(crate) native_snapshot_sessions:
         Arc<tokio::sync::OnceCell<native_snapshot_session::PostgresNativeSessionRepository>>,
     #[cfg(test)]
@@ -387,6 +391,8 @@ impl Storage {
             native_projection_cache: Arc::default(),
             native_snapshot_sessions: Arc::default(),
             native_chunk_maps: Arc::default(),
+            #[cfg(test)]
+            test_chunk_map_maintenance_bound: None,
             #[cfg(test)]
             shadow_qualified_metadata: Arc::default(),
             rooted_qualified_metadata: Arc::default(),
@@ -780,6 +786,8 @@ impl Storage {
             native_projection_cache: Arc::default(),
             native_snapshot_sessions: Arc::default(),
             native_chunk_maps: Arc::default(),
+            #[cfg(test)]
+            test_chunk_map_maintenance_bound: None,
             #[cfg(test)]
             shadow_qualified_metadata: Arc::default(),
             rooted_qualified_metadata: Arc::default(),

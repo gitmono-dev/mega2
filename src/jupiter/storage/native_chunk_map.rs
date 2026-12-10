@@ -32,6 +32,12 @@ use crate::{
 const DESCRIPTOR_CREDIT: usize = 32 * 1024;
 const PAGE_CREDIT: usize = 64 * 1024;
 const RECEIPT_DOMAIN: &[u8] = b"MST2-CHUNK-MAP-RECEIPT\0";
+/// Request paths read a trusted receipt within this fixed bound.
+const RECEIPT_READ_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+/// Each backing-store call that retention maintenance makes for one receipt
+/// claim is bounded. A call that outlives the bound ends the pass with
+/// `TemporaryUnavailable`; the durable claim is replayed by the next pass.
+pub(crate) const MAINTENANCE_BACKEND_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
 
 pub(crate) mod retention;
 
@@ -81,6 +87,7 @@ pub(crate) struct PostgresChunkMapRepository {
     receipt_observation: Arc<tokio::sync::Mutex<Option<Arc<retention::BackingObservation>>>>,
     cancelled_installs: Arc<std::sync::Mutex<Vec<retention::CancelledInstall>>>,
     admission_maintenance: Arc<tokio::sync::Mutex<Option<std::time::Instant>>>,
+    maintenance_backend_bound: std::time::Duration,
 }
 
 pub(crate) struct PersistedChunkMap {
@@ -172,6 +179,7 @@ impl PostgresChunkMapRepository {
             receipt_observation: Arc::default(),
             cancelled_installs: Arc::default(),
             admission_maintenance: Arc::default(),
+            maintenance_backend_bound: MAINTENANCE_BACKEND_BOUND,
         })
     }
 
@@ -248,7 +256,7 @@ impl PostgresChunkMapRepository {
         };
         // Admission is durable before I/O. No completion barrier or fact row
         // lock is held while the independent backend receipt is consumed.
-        map.await_backend(read_receipt(objects, &key, &bytes))
+        map.await_backend(read_receipt(objects, &key, &bytes, RECEIPT_READ_BOUND))
             .await??;
         map.reader.validate_after_receipt().await?;
         Ok((Some(map), false))
@@ -307,7 +315,7 @@ impl PostgresChunkMapRepository {
             .map_err(storage_error)?;
         admission.acknowledge_create().await?;
         admission
-            .await_backend(read_receipt(objects, key, &bytes))
+            .await_backend(read_receipt(objects, key, &bytes, RECEIPT_READ_BOUND))
             .await??;
         let observation = retention::inventory(self, objects).await?;
         let map_generation = self
@@ -433,6 +441,15 @@ impl PostgresChunkMapRepository {
     #[cfg(test)]
     pub(crate) fn with_test_budget(mut self, budget: Arc<MemoryBudget>) -> Self {
         self.budget = budget;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_test_maintenance_backend_bound(
+        mut self,
+        bound: std::time::Duration,
+    ) -> Self {
+        self.maintenance_backend_bound = bound;
         self
     }
 
@@ -598,8 +615,9 @@ async fn read_receipt(
     objects: &MegaObjectStorageWrapper,
     key: &ObjectKey,
     expected: &[u8],
+    bound: std::time::Duration,
 ) -> Result<(), SnapshotError> {
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+    tokio::time::timeout(bound, async {
         let (mut stream, meta) = objects
             .inner
             .get_stream(key)
@@ -755,7 +773,15 @@ impl super::Storage {
         use super::base_storage::StorageConnector;
         self.native_chunk_maps
             .get_or_try_init(|| async {
-                PostgresChunkMapRepository::new(self.mono_storage().get_connection().clone()).await
+                let repository =
+                    PostgresChunkMapRepository::new(self.mono_storage().get_connection().clone())
+                        .await?;
+                #[cfg(test)]
+                let repository = match self.test_chunk_map_maintenance_bound {
+                    Some(bound) => repository.with_test_maintenance_backend_bound(bound),
+                    None => repository,
+                };
+                Ok(repository)
             })
             .await
     }

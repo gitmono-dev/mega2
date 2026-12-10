@@ -172,6 +172,7 @@ struct ReadCounts {
     receipt_inventory_calls: AtomicUsize,
     receipt_retention_unsupported: AtomicBool,
     receipt_deletes: AtomicUsize,
+    receipt_delete_holds: std::sync::Mutex<Option<ReadOpenHold>>,
     whole_open_holds: std::sync::Mutex<Option<ReadOpenHold>>,
     range_open_holds: std::sync::Mutex<Option<ReadOpenHold>>,
     receipt_open_holds: std::sync::Mutex<Option<ReadOpenHold>>,
@@ -234,6 +235,8 @@ impl MegaObjectStorage for CountingStorage {
         &self,
         authority: &crate::orbit_api::object_storage::ChunkMapReceiptDeletion,
     ) -> OrbitResult<bool> {
+        let holds = self.counts.receipt_delete_holds.lock().unwrap().clone();
+        await_read_open_hold(holds).await;
         let deleted = self.inner.inner.delete_chunk_map_receipt(authority).await?;
         if deleted {
             self.counts.receipt_deletes.fetch_add(1, Ordering::SeqCst);
@@ -540,6 +543,12 @@ struct InitialFact {
     digest: [u8; 32],
 }
 
+/// The shared fixture keeps receipts on the real local backend, whose metadata
+/// calls can stall for seconds on a loaded CI host. Its retention maintenance
+/// therefore uses this bound. The production `MAINTENANCE_BACKEND_BOUND` has its
+/// own held-backend test in `chunk_map_retention`.
+const FIXTURE_MAINTENANCE_BACKEND_BOUND: Duration = Duration::from_secs(120);
+
 #[derive(Default)]
 struct FixtureOptions {
     initial_facts: Vec<InitialFact>,
@@ -774,6 +783,7 @@ impl Fixture {
                 counts: counts.clone(),
             })),
         };
+        storage.test_chunk_map_maintenance_bound = Some(FIXTURE_MAINTENANCE_BACKEND_BOUND);
         let storage = with_test_vault(storage, temp.path()).await;
         // Unique bytes prevent another test's process-wide digest cache from
         // turning a required cold read into a hit. These bytes also look like
