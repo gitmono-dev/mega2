@@ -340,7 +340,7 @@ async fn install_latest_root_at(storage: &Storage, stamp: i64) -> Result<(), Meg
 /// check and content swap *are* (`swap_if_watermark_eq`). If a versioned
 /// publish wins in between, reload instead of installing a stale tree over
 /// the newer snapshot.
-async fn refresh_from_latest_root(storage: &Storage) -> Result<(), MegaError> {
+pub(crate) async fn refresh_from_latest_root(storage: &Storage) -> Result<(), MegaError> {
     for _ in 0..32 {
         let expected = storage.entity_store().local_published_version();
         match load_latest_authz_json(storage).await? {

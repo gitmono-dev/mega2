@@ -18,7 +18,8 @@ use crate::{
             bot_actor::{ClCollabActor, ClReadActor},
         },
         api_doc::CL_TAG,
-        oauth::model::LoginUser,
+        oauth::{MaybeWriteActor, model::LoginUser},
+        router::preview_router::authorize_bot_code_read,
     },
     callisto::sea_orm_active_enums::{AuditActionEnum, ConvTypeEnum, MergeStatusEnum},
     ceres::model::{
@@ -557,6 +558,14 @@ async fn evaluate_cl_ci_authz(
         );
     }
 
+    if state.entity_store.is_dirty() {
+        return ci_error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "ci_authz_unavailable",
+            "Cedar authorization entity store is dirty",
+        );
+    }
+
     let Some(snapshot) = state.entity_store.snapshot() else {
         return ci_error_response(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -823,6 +832,7 @@ async fn merge(
 async fn fetch_cl_list(
     state: State<MonoApiServiceState>,
     bot_ctx: Option<Extension<DelegatedBotContext>>,
+    MaybeWriteActor(actor): MaybeWriteActor,
     Json(json): Json<PageParams<ListPayload>>,
 ) -> Result<Json<CommonResult<CommonPage<ItemRes>>>, ApiError> {
     let (items, total) = if let Some(Extension(bot_ctx)) = bot_ctx {
@@ -886,6 +896,42 @@ async fn fetch_cl_list(
             .cl_stg()
             .get_cl_list_for_paths(list_params, json.pagination, &authorized_paths)
             .await?
+    } else if Enforcement::parse(&state.storage.config().cedar.enforcement)
+        .is_some_and(|mode| mode.builds())
+    {
+        let list_params: ListParams = json.additional.into();
+        let candidate_paths = state
+            .cl_stg()
+            .list_distinct_cl_paths_by_prefixes(
+                &list_params,
+                &["/".to_owned()],
+                (BOT_CL_LIST_MAX_DISTINCT_PATHS + 1) as u64,
+            )
+            .await?;
+        let enforcement = Enforcement::parse(&state.storage.config().cedar.enforcement)
+            .unwrap_or(Enforcement::Enforce);
+        if candidate_paths.len() > BOT_CL_LIST_MAX_DISTINCT_PATHS
+            && enforcement == Enforcement::Enforce
+        {
+            return Err(ApiError::bad_request(MegaError::Other(
+                "too many distinct CL paths".to_owned(),
+            )));
+        }
+        let paths: Vec<_> = candidate_paths
+            .into_iter()
+            .filter(|path| authorize_bot_code_read(&state, None, actor.as_ref(), path).is_ok())
+            .collect();
+        if enforcement == Enforcement::Shadow {
+            state
+                .cl_stg()
+                .get_cl_list(list_params, json.pagination)
+                .await?
+        } else {
+            state
+                .cl_stg()
+                .get_cl_list_for_paths(list_params, json.pagination, &paths)
+                .await?
+        }
     } else {
         state
             .cl_stg()
@@ -1815,7 +1861,10 @@ mod cl_commits_tests {
 
     use super::{compute_orion_ci_v2_signature, fetch_cl_list, routers};
     use crate::{
-        api::{MonoApiServiceState, oauth::api_store::BrowserSessionStore},
+        api::{
+            MonoApiServiceState,
+            oauth::{MaybeWriteActor, api_store::BrowserSessionStore, model::LoginUser},
+        },
         callisto::{mega_cl, mega_cl_commits, mega_commit, sea_orm_active_enums::MergeStatusEnum},
         ceres::model::change_list::ListPayload,
         contract::{
@@ -3349,6 +3398,7 @@ mod cl_commits_tests {
         let Json(p1) = fetch_cl_list(
             State(state.clone()),
             Some(Extension(bot_ctx.clone())),
+            MaybeWriteActor(None),
             Json(make_payload(1, 2)),
         )
         .await
@@ -3364,6 +3414,7 @@ mod cl_commits_tests {
         let Json(p2) = fetch_cl_list(
             State(state.clone()),
             Some(Extension(bot_ctx.clone())),
+            MaybeWriteActor(None),
             Json(make_payload(2, 2)),
         )
         .await
@@ -3387,13 +3438,21 @@ mod cl_commits_tests {
             ])
         );
 
-        // Human POST /cl/list (bot_ctx = None) keeps all 6 CLs untouched.
-        let Json(human) = fetch_cl_list(State(state.clone()), None, Json(make_payload(1, 10)))
-            .await
-            .expect("human page 1");
+        // Human results are filtered before pagination too.
+        let Json(human) = fetch_cl_list(
+            State(state.clone()),
+            None,
+            MaybeWriteActor(Some(LoginUser {
+                username: "proj-a-maint".to_owned(),
+                ..Default::default()
+            })),
+            Json(make_payload(1, 10)),
+        )
+        .await
+        .expect("human page 1");
         let human_data = human.data.expect("human data");
-        assert_eq!(human_data.total, 6);
-        assert_eq!(human_data.items.len(), 6);
+        assert_eq!(human_data.total, 3);
+        assert_eq!(human_data.items.len(), 3);
 
         // Exceeding BOT_CL_LIST_MAX_DISTINCT_PATHS (4096): bulk insert 4097 distinct paths
         // and verify explicit 400 Bad Request.
@@ -3413,6 +3472,7 @@ mod cl_commits_tests {
         let err = match fetch_cl_list(
             State(state),
             Some(Extension(bot_ctx)),
+            MaybeWriteActor(None),
             Json(make_payload(1, 10)),
         )
         .await

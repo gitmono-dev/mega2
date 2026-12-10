@@ -540,6 +540,7 @@ async fn resolve_trace_fetch_capture(
             DatabaseBackend::Postgres,
             "SELECT s.tip_oid, a.id AS credential_id, a.username AS credential_username, \
              a.token AS credential_token, a.created_at AS credential_created_at, \
+             a.expires_at AS credential_expires_at, a.scopes AS credential_scopes, \
              k.id AS ssh_id, k.username AS ssh_username, k.title AS ssh_title, \
              k.ssh_key AS ssh_ssh_key, k.finger AS ssh_finger, \
              k.created_at AS ssh_created_at, \
@@ -2450,6 +2451,7 @@ pub(crate) mod tests {
             username: Set("publisher".into()),
             token: Set(secret.into()),
             created_at: Set(Utc::now().naive_utc()),
+            ..Default::default()
         }
         .insert(&f.db)
         .await

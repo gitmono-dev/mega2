@@ -153,6 +153,7 @@ mod tests {
             username: Set(username.to_owned()),
             token: Set(token.to_owned()),
             created_at: Set(chrono::Utc::now().naive_utc()),
+            ..Default::default()
         };
         model
             .insert(state.storage.user_storage().get_connection())
@@ -355,7 +356,7 @@ mod tests {
                 assert_eq!(resp.status(), StatusCode::FORBIDDEN, "off: {denied}");
             }
 
-            // shadow: legacy-admin passes; non-legacy root-admin still 403.
+            // Shadow mode uses live root-admin authorization.
             let (_t_sh, state_sh) =
                 admin_cedar_state("shadow", Some("legacy-admin"), Some(&acl)).await;
             let (r_sh, _) = routers().with_state(state_sh.clone()).split_for_parts();
@@ -367,11 +368,11 @@ mod tests {
                 .await
                 .expect("shadow legacy-admin");
             assert_ne!(resp.status(), StatusCode::UNAUTHORIZED);
-            assert_ne!(resp.status(), StatusCode::FORBIDDEN);
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
             let s_sh_denied = with_session_user(&state_sh, Some("root-admin"));
             let (r_sh_d, _) = routers().with_state(s_sh_denied).split_for_parts();
-            assert_eq!(
+            assert_ne!(
                 r_sh_d
                     .oneshot(post_clone_request(
                         Some("better-auth.session_token=root-admin"),

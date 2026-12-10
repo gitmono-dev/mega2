@@ -374,11 +374,68 @@ fn bearer_ok(headers: &HeaderMap, token: &str) -> bool {
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(crate::api::oauth::bearer_token_from_authorization_value)
-        .is_some_and(|cred| cred == token)
+        .is_some_and(|cred| {
+            let presented = Sha256::digest(cred.as_bytes());
+            let expected = Sha256::digest(token.as_bytes());
+            presented
+                .iter()
+                .zip(expected.iter())
+                .fold(0u8, |diff, (a, b)| diff | (a ^ b))
+                == 0
+        })
 }
 
 fn unauthenticated(message: &'static str) -> SnapshotError {
     SnapshotError::new(SnapshotErrorCode::Unauthenticated, message)
+}
+
+async fn authorize_snapshot_reader(
+    state: &MonoApiServiceState,
+    headers: &HeaderMap,
+) -> Result<(), SnapshotError> {
+    use crate::contract::policy::{
+        ActionEnum,
+        enforcement::Enforcement,
+        guard::cedar_guard::{GuardResource, authorize_http_action},
+        scope::RequestScope,
+    };
+    let config = state.storage.config();
+    let enforcement = Enforcement::parse(&config.cedar.enforcement);
+    if enforcement != Some(Enforcement::Enforce) {
+        if let Some(token) = config.mst2.auth_token.as_deref()
+            && !bearer_ok(headers, token)
+        {
+            return Err(unauthenticated("missing or invalid bearer credentials"));
+        }
+        return Ok(());
+    }
+    if config
+        .mst2
+        .auth_token
+        .as_deref()
+        .is_some_and(|token| bearer_ok(headers, token))
+    {
+        return Ok(());
+    }
+    let cookie = headers
+        .get(axum::http::header::COOKIE)
+        .and_then(|v| v.to_str().ok());
+    let user = state
+        .session_store
+        .load_user(cookie)
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| unauthenticated("missing or invalid credentials"))?;
+    authorize_http_action(
+        state,
+        "User",
+        &user.username,
+        ActionEnum::ViewRepo,
+        &GuardResource::Path("/".to_owned()),
+        &RequestScope::Unconstrained,
+    )
+    .map_err(|_| SnapshotError::new(SnapshotErrorCode::ScopeForbidden, "snapshot access denied"))
 }
 
 /// Auth decision for one request path (see [`snapshot_auth_middleware`]).
@@ -390,7 +447,6 @@ async fn authenticate_request(
     path: &str,
 ) -> Result<Option<crate::ceres::snapshot::runtime::SnapshotContext>, SnapshotError> {
     let config = state.storage.config();
-    let token = config.mst2.auth_token.as_deref();
     let path = path.split('?').next().unwrap_or(path);
     // The router is nested under /api/v2, which strips its prefix before
     // middleware runs — accept both the stripped and full forms.
@@ -400,14 +456,13 @@ async fn authenticate_request(
     let Some(rest) = rest else {
         return Ok(None);
     };
-    if rest == "capabilities" {
+    if rest == "capabilities"
+        && crate::contract::policy::enforcement::Enforcement::parse(&config.cedar.enforcement)
+            != Some(crate::contract::policy::enforcement::Enforcement::Enforce)
+    {
         return Ok(None);
     }
-    if let Some(token) = token
-        && !bearer_ok(headers, token)
-    {
-        return Err(unauthenticated("missing or invalid bearer credentials"));
-    }
+    authorize_snapshot_reader(state, headers).await?;
     let mut segments = rest.split('/');
     match segments.next() {
         // Lease management names the lease in the path, not a snapshot.
@@ -456,14 +511,7 @@ async fn revalidate_access(
             "snapshot surface disabled",
         ));
     }
-    if let Some(token) = config.mst2.auth_token.as_deref()
-        && !bearer_ok(headers, token)
-    {
-        return Err(SnapshotError::new(
-            SnapshotErrorCode::Unauthenticated,
-            "bearer credentials changed",
-        ));
-    }
+    authorize_snapshot_reader(state, headers).await?;
     let current = state
         .storage
         .snapshot_context(&context.built.snapshot_id, &context.lease_id)

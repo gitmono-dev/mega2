@@ -43,7 +43,7 @@ use crate::{
     config::{PushAuth, PushTokenConfig},
     contract::{
         git_protocol::{
-            InfoRefsParams, check_push_permission, check_upload_pack_access, lookup_push_token,
+            InfoRefsParams, check_push_permission, check_upload_pack_permission, lookup_push_token,
             path::{TracesLocator, ViewLocator, parse_git_protocol_path, parse_traces_locator},
             receive_pack_requires_http_auth, resolve_view_target,
         },
@@ -169,7 +169,7 @@ pub async fn git_info_refs(
     match service_type {
         ServiceType::UploadPack => {
             let _ = git_http_auth(state, &mut session, headers).await?;
-            if check_upload_pack_access(&state.storage.config().git, &session.auth)
+            if check_upload_pack_permission(state, &session.auth, &session.repo_path)
                 .await
                 .is_err()
             {
@@ -1223,7 +1223,7 @@ pub async fn git_upload_pack(
         state,
     )?;
     let _ = git_http_auth(state, &mut pack_protocol, req.headers()).await?;
-    check_upload_pack_access(&state.storage.config().git, &pack_protocol.auth).await?;
+    check_upload_pack_permission(state, &pack_protocol.auth, &pack_protocol.repo_path).await?;
     if let Some(locator) = &view {
         pack_protocol.view = Some(resolve_view_target(state, locator).await?);
     }

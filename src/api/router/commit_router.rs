@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use axum::{
-    Json,
+    Extension, Json,
     extract::{Path, State},
 };
 use serde::{Deserialize, Serialize};
@@ -9,8 +9,11 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{
     api::{
-        MonoApiServiceState, api_common::group_permission::ensure_admin, api_doc::CODE_PREVIEW,
-        oauth::WriteActor,
+        MonoApiServiceState,
+        api_common::group_permission::ensure_admin,
+        api_doc::CODE_PREVIEW,
+        oauth::{MaybeWriteActor, WriteActor},
+        router::preview_router::authorize_bot_code_read,
     },
     ceres::model::{
         change_list::MuiTreeNode,
@@ -19,7 +22,10 @@ use crate::{
         },
     },
     common::errors::ApiError,
-    contract::api::common::{CommonPage, CommonResult, PageParams, Pagination},
+    contract::{
+        api::common::{CommonPage, CommonResult, PageParams, Pagination},
+        policy::guard::bot_assertion::DelegatedBotContext,
+    },
 };
 
 #[derive(Debug, Deserialize, Serialize, utoipa::ToSchema)]
@@ -103,6 +109,8 @@ async fn update_commit_binding(
 #[axum::debug_handler]
 async fn list_commit_history(
     State(state): State<MonoApiServiceState>,
+    bot_ctx: Option<Extension<DelegatedBotContext>>,
+    MaybeWriteActor(actor): MaybeWriteActor,
     Json(req): Json<PageParams<CommitHistoryParams>>,
 ) -> Result<Json<CommonResult<CommonPage<CommitSummary>>>, ApiError> {
     // Build normalized absolute path from request input.
@@ -116,6 +124,13 @@ async fn list_commit_history(
     } else {
         PathBuf::from("/").join(raw_path)
     };
+
+    authorize_bot_code_read(
+        &state,
+        bot_ctx.as_ref().map(|Extension(c)| c),
+        actor.as_ref(),
+        abs_path.to_str().unwrap_or("/"),
+    )?;
 
     // Determine repository selector separately from the filter path to avoid
     // treating a subdirectory as the repository root in import repos.
@@ -187,10 +202,18 @@ async fn list_commit_history(
 #[axum::debug_handler]
 async fn commit_mui_tree(
     State(state): State<MonoApiServiceState>,
+    bot_ctx: Option<Extension<DelegatedBotContext>>,
+    MaybeWriteActor(actor): MaybeWriteActor,
     Path(sha): Path<String>,
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<CommonResult<Vec<MuiTreeNode>>>, ApiError> {
     let selector = resolve_selector_path(&q)?;
+    authorize_bot_code_read(
+        &state,
+        bot_ctx.as_ref().map(|Extension(c)| c),
+        actor.as_ref(),
+        selector.to_str().unwrap_or("/"),
+    )?;
     let handler = state.api_handler(&selector).await?;
     let tree = handler.get_commit_mui_tree(&sha, &selector).await?;
     Ok(Json(CommonResult::success(Some(tree))))
@@ -215,11 +238,19 @@ async fn commit_mui_tree(
 #[axum::debug_handler]
 async fn commit_files_changed(
     State(state): State<MonoApiServiceState>,
+    bot_ctx: Option<Extension<DelegatedBotContext>>,
+    MaybeWriteActor(actor): MaybeWriteActor,
     Path(sha): Path<String>,
     axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
     Json(pagination): Json<Pagination>,
 ) -> Result<Json<CommonResult<CommitFilesChangedPage>>, ApiError> {
     let selector = resolve_selector_path(&q)?;
+    authorize_bot_code_read(
+        &state,
+        bot_ctx.as_ref().map(|Extension(c)| c),
+        actor.as_ref(),
+        selector.to_str().unwrap_or("/"),
+    )?;
     let handler = state.api_handler(&selector).await?;
     let result = handler
         .get_commit_files_changed(&sha, &selector, pagination)
@@ -341,6 +372,7 @@ mod tests {
             username: Set(username.to_owned()),
             token: Set(token.to_owned()),
             created_at: Set(chrono::Utc::now().naive_utc()),
+            ..Default::default()
         };
         model
             .insert(state.storage.user_storage().get_connection())
@@ -601,7 +633,7 @@ mod tests {
             );
         }
 
-        // shadow: legacy-admin succeeds 200; non-legacy root-admin still 403.
+        // Shadow mode uses live root-admin authorization.
         let (_t_sh, state_sh) = admin_cedar_state("shadow", Some("legacy-admin"), Some(&acl)).await;
         let (r_sh, _) = routers().with_state(state_sh.clone()).split_for_parts();
         assert_eq!(
@@ -614,7 +646,7 @@ mod tests {
             .await
             .expect("shadow legacy-admin")
             .status(),
-            StatusCode::OK
+            StatusCode::FORBIDDEN
         );
         let s_sh_denied = with_session_user(&state_sh, Some("root-admin"));
         let (r_sh_d, _) = routers().with_state(s_sh_denied).split_for_parts();
@@ -629,7 +661,7 @@ mod tests {
                 .await
                 .expect("shadow root-admin")
                 .status(),
-            StatusCode::FORBIDDEN
+            StatusCode::OK
         );
 
         // enforce: root-admin (PAT) & trans-admin (cookie) succeed 200; legacy-admin / sub-admin / bob get 403.

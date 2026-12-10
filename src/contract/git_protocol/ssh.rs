@@ -39,7 +39,7 @@ use crate::{
     config::{GitConfig, PushAuth, PushTokenConfig},
     contract::{
         git_protocol::{
-            check_push_permission, check_upload_pack_access, ct_eq_bytes, lookup_push_token,
+            check_push_permission, check_upload_pack_permission, ct_eq_bytes, lookup_push_token,
             path::{LocatorDispatch, RepoLocator, TracesLocator, dispatch_repo_locator},
             resolve_view_target,
         },
@@ -936,9 +936,10 @@ impl server::Handler for SshServer {
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
                 }
                 if service_type == ServiceType::UploadPack && !is_trace {
-                    check_upload_pack_access(
-                        &self.state.storage.config().git,
+                    check_upload_pack_permission(
+                        &self.state,
                         &smart_protocol.auth,
+                        &smart_protocol.repo_path,
                     )
                     .await
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -1064,8 +1065,29 @@ impl server::Handler for SshServer {
                     operation = ?exec.lfs_operation,
                     "git-lfs-authenticate requested"
                 );
-                let mut header = HashMap::new();
                 let config = self.state.storage.config();
+                if config.monorepo.push_policy == crate::config::PushPolicy::Review
+                    && crate::contract::policy::enforcement::Enforcement::parse(
+                        &config.cedar.enforcement,
+                    )
+                    .is_some_and(|mode| mode.builds())
+                {
+                    let auth = crate::ceres::protocol::AuthContext {
+                        username: self.authenticated_user.clone(),
+                        authenticated_user: None,
+                    };
+                    let result = if exec.lfs_operation.as_deref() == Some("upload") {
+                        check_push_permission(&self.state, &auth, &exec.repo_path).await
+                    } else {
+                        check_upload_pack_permission(&self.state, &auth, &exec.repo_path).await
+                    };
+                    if let Err(error) = result {
+                        self.send_exec_err(channel, session, &SshErrReply::new(&error, 1))
+                            .await?;
+                        return Ok(());
+                    }
+                }
+                let mut header = HashMap::new();
                 header.insert("Accept".to_string(), "application/vnd.git-lfs".to_string());
                 let link = Link {
                     href: config.lfs.ssh.http_url.clone(),

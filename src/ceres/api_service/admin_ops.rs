@@ -7,17 +7,19 @@
 //! # Design
 //! - A single global admin list applies to the entire monorepo
 //! - The admin configuration file is stored at `/.mega_cedar.json`
-//! - Redis caching is used to avoid repeated file parsing
-
-use git_internal::internal::object::tree::Tree;
+//! - Live Cedar snapshots answer admin queries when enforcement is enabled
 
 use crate::{
     ceres::api_service::mono_api_service::MonoApiService,
     common::errors::MegaError,
-    jupiter::{redis::AsyncCommands, utils::converter::FromMegaModel},
+    contract::policy::{
+        builder::{EntitySnapshot, build_from_json},
+        enforcement::Enforcement,
+    },
+    jupiter::{redis::AsyncCommands, utils::converter::tree_from_mega_model_with_kind},
 };
 
-/// Cache TTL for admin list (10 minutes).
+/// Legacy cache TTL retained for compatibility with existing cache clients.
 pub const ADMIN_CACHE_TTL: u64 = 600;
 
 /// The Cedar entity file name in root directory.
@@ -38,25 +40,20 @@ impl MonoApiService {
         self.get_effective_admins().await
     }
 
-    /// Get admins from cache or storage.
-    /// This method first attempts to read from Redis cache. On cache miss,
-    /// it loads the admin list from the `.mega_cedar.json` file and caches
-    /// the result.
     async fn get_effective_admins(&self) -> Result<Vec<String>, MegaError> {
-        if let Ok(admins) = self.get_admins_from_cache().await {
-            return Ok(admins);
+        let mode = Enforcement::parse(&self.storage.config().cedar.enforcement)
+            .ok_or_else(|| MegaError::Other("invalid cedar.enforcement".to_owned()))?;
+        if mode.builds() {
+            let shared = self.storage.entity_store();
+            if shared.is_dirty() {
+                return Err(MegaError::Other("authorization store is dirty".to_owned()));
+            }
+            let snapshot = shared
+                .snapshot()
+                .ok_or_else(|| MegaError::Other("authorization snapshot unavailable".to_owned()))?;
+            return Ok(snapshot.effective_root_admins());
         }
-
-        let store = self.load_admin_entity_store().await?;
-        let resolver =
-            crate::contract::policy::admin_resolver::AdminResolver::from_entity_store(&store);
-        let admins = resolver.admin_list();
-
-        if let Err(e) = self.cache_admins(&admins).await {
-            tracing::warn!("Failed to write admin cache: {}", e);
-        }
-
-        Ok(admins)
+        Ok(self.load_admin_snapshot().await?.effective_root_admins())
     }
 
     /// Invalidate the admin list cache.
@@ -72,10 +69,8 @@ impl MonoApiService {
         }
     }
 
-    /// Load EntityStore from `/.mega_cedar.json`.
-    async fn load_admin_entity_store(
-        &self,
-    ) -> Result<crate::contract::policy::entitystore::EntityStore, MegaError> {
+    /// Load the current root ACL directly when Cedar is off.
+    async fn load_admin_snapshot(&self) -> Result<EntitySnapshot, MegaError> {
         let mono_storage = self.storage.mono_storage();
 
         let root_ref = mono_storage
@@ -83,12 +78,13 @@ impl MonoApiService {
             .await?
             .ok_or_else(|| MegaError::Other("Root ref not found".into()))?;
 
-        let root_tree = Tree::from_mega_model(
+        let root_tree = tree_from_mega_model_with_kind(
             mono_storage
                 .get_tree_by_hash(&root_ref.ref_tree_hash)
                 .await?
                 .ok_or_else(|| MegaError::Other("Root tree not found".into()))?,
-        );
+            self.storage.config().monorepo.object_hash_kind()?,
+        )?;
 
         let blob_item = root_tree
             .tree_items
@@ -119,36 +115,7 @@ impl MonoApiService {
         let content = String::from_utf8(content_bytes)
             .map_err(|e| MegaError::Other(format!("UTF-8 decode failed: {}", e)))?;
 
-        serde_json::from_str(&content)
-            .map_err(|e| MegaError::Other(format!("JSON parse failed: {}", e)))
-    }
-
-    async fn get_admins_from_cache(&self) -> Result<Vec<String>, MegaError> {
-        let mut conn = self.git_object_cache.connection.clone();
-        let key = format!(
-            "{}:{}",
-            self.git_object_cache.prefix, ADMIN_CACHE_KEY_SUFFIX
-        );
-        let data: Option<String> = conn.get(&key).await?;
-
-        match data {
-            Some(json) => serde_json::from_str(&json)
-                .map_err(|e| MegaError::Other(format!("Parse cache failed: {}", e))),
-            None => Err(MegaError::Other("Cache miss".into())),
-        }
-    }
-
-    async fn cache_admins(&self, admins: &[String]) -> Result<(), MegaError> {
-        let mut conn = self.git_object_cache.connection.clone();
-        let json = serde_json::to_string(admins)
-            .map_err(|e| MegaError::Other(format!("Serialize failed: {}", e)))?;
-
-        let key = format!(
-            "{}:{}",
-            self.git_object_cache.prefix, ADMIN_CACHE_KEY_SUFFIX
-        );
-        conn.set_ex::<_, _, ()>(&key, json, ADMIN_CACHE_TTL).await?;
-        Ok(())
+        build_from_json(&content).map_err(|e| MegaError::Other(format!("ACL build failed: {e}")))
     }
 }
 
@@ -277,5 +244,25 @@ mod tests {
                 "{name} must not be an admin unless the ACL says so"
             );
         }
+    }
+    #[tokio::test]
+    async fn live_admin_reads_use_custom_transitive_root_group_and_reject_dirty_store() {
+        use crate::api::api_common::group_permission::test_support::{
+            admin_cedar_state, custom_root_admin_acl_json,
+        };
+        let acl = custom_root_admin_acl_json();
+        let (_temp, mut state) = admin_cedar_state("enforce", None, Some(&acl)).await;
+        state
+            .storage
+            .set_entity_store_for_test(state.entity_store.clone());
+        let service = MonoApiService::from(&state);
+        assert_eq!(
+            service.get_all_admins().await.unwrap(),
+            ["root-admin", "trans-admin"]
+        );
+        assert!(service.check_is_admin("trans-admin").await.unwrap());
+        assert!(!service.check_is_admin("legacy-admin").await.unwrap());
+        state.entity_store.mark_dirty();
+        assert!(service.get_all_admins().await.is_err());
     }
 }

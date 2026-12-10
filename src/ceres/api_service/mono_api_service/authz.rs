@@ -44,21 +44,7 @@ pub fn decide_acl_change(
         };
     };
 
-    let store = snapshot.store();
-    let is_admin = match resolve_resource("/", store).resource() {
-        None => false,
-        Some(resource) => match CedarContext::new(store.clone()) {
-            Err(_) => false,
-            Ok(context) => match acl_change_euids(authz_principal) {
-                None => false,
-                Some((principal, action)) => context
-                    .is_authorized(&principal, &action, resource, CedarRequestContext::empty())
-                    .is_ok(),
-            },
-        },
-    };
-
-    if is_admin && !store.is_empty() {
+    if snapshot.is_root_admin(authz_principal).unwrap_or(false) {
         return AclChangeDecision::Proceed;
     }
 
@@ -478,7 +464,15 @@ impl super::MonoApiService {
             .await
             .map_err(|e| format!("main tree could not be read: {e}"))?
             .ok_or_else(|| "main tree not found".to_owned())?;
-        authz_blob_id(&Tree::from_mega_model(tree)).ok_or_else(|| {
+        let kind = self
+            .storage
+            .config()
+            .monorepo
+            .object_hash_kind()
+            .map_err(|e| e.to_string())?;
+        let tree = crate::jupiter::utils::converter::tree_from_mega_model_with_kind(tree, kind)
+            .map_err(|e| e.to_string())?;
+        authz_blob_id(&tree).ok_or_else(|| {
             format!("{MEGA_CEDAR_PATH} is absent from main, so there is no baseline to review")
         })
     }

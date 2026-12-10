@@ -7,7 +7,12 @@ use serde_json::{Value, json};
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{
-    api::{MonoApiServiceState, api_doc::MERGE_QUEUE_TAG, oauth::WriteActor},
+    api::{
+        MonoApiServiceState,
+        api_doc::MERGE_QUEUE_TAG,
+        oauth::{MaybeWriteActor, WriteActor},
+        router::preview_router::authorize_bot_code_read,
+    },
     callisto::sea_orm_active_enums::{PushQueueKindEnum, PushQueueStatusEnum},
     ceres::model::merge_queue::{
         AddToQueueRequest, AddToQueueResponse, QueueItem, QueueListResponse, QueueStats,
@@ -18,6 +23,7 @@ use crate::{
         api::common::CommonResult,
         policy::{
             ActionEnum,
+            enforcement::Enforcement,
             guard::cedar_guard::{GuardResource, authorize_http_action},
             scope::RequestScope,
         },
@@ -169,6 +175,7 @@ async fn remove_from_queue(
 )]
 async fn get_queue_list(
     state: State<MonoApiServiceState>,
+    MaybeWriteActor(actor): MaybeWriteActor,
 ) -> Result<Json<CommonResult<QueueListResponse>>, ApiError> {
     let rows = state
         .storage
@@ -176,7 +183,22 @@ async fn get_queue_list(
         .storage()
         .list_merge_items_for_legacy_ui()
         .await?;
-    let mut items: Vec<QueueItem> = rows.iter().map(QueueItem::from_push_queue).collect();
+    let enforcement = Enforcement::parse(&state.storage.config().cedar.enforcement)
+        .unwrap_or(Enforcement::Enforce);
+    let mut items = Vec::new();
+    for row in &rows {
+        if enforcement.builds() {
+            let cl = state.cl_stg().get_cl(&row.operation_id).await?;
+            let allowed = match cl {
+                Some(cl) => authorize_bot_code_read(&state, None, actor.as_ref(), &cl.path).is_ok(),
+                None => false,
+            };
+            if !allowed && enforcement == Enforcement::Enforce {
+                continue;
+            }
+        }
+        items.push(QueueItem::from_push_queue(row));
+    }
     for (idx, item) in items.iter_mut().enumerate() {
         item.display_position = Some(idx + 1);
     }
@@ -201,20 +223,32 @@ async fn get_queue_list(
 )]
 async fn get_cl_queue_status(
     state: State<MonoApiServiceState>,
+    MaybeWriteActor(actor): MaybeWriteActor,
     Path(cl_link): Path<String>,
 ) -> Result<Json<CommonResult<QueueStatusResponse>>, ApiError> {
+    let enforcement = Enforcement::parse(&state.storage.config().cedar.enforcement)
+        .unwrap_or(Enforcement::Enforce);
+    if enforcement.builds() {
+        let cl = state.cl_stg().get_cl(&cl_link).await?;
+        let path = cl.as_ref().map_or("/", |cl| cl.path.as_str());
+        authorize_bot_code_read(&state, None, actor.as_ref(), path)?;
+    }
     let rows = state
         .storage
         .push_queue_service
         .storage()
         .list_by_kind_and_operation(PushQueueKindEnum::Merge, &cl_link)
         .await?;
-    let listed = state
-        .storage
-        .push_queue_service
-        .storage()
-        .list_merge_items_for_legacy_ui()
-        .await?;
+    let listed = if enforcement.builds() {
+        Vec::new()
+    } else {
+        state
+            .storage
+            .push_queue_service
+            .storage()
+            .list_merge_items_for_legacy_ui()
+            .await?
+    };
     let item_opt = rows
         .first()
         .map(QueueItem::from_push_queue)
@@ -296,7 +330,9 @@ async fn retry_queue_item(
 )]
 async fn get_queue_stats(
     state: State<MonoApiServiceState>,
+    MaybeWriteActor(actor): MaybeWriteActor,
 ) -> Result<Json<CommonResult<QueueStatsResponse>>, ApiError> {
+    authorize_bot_code_read(&state, None, actor.as_ref(), "/")?;
     let pq = &state.storage.push_queue_service;
     let waiting = pq
         .storage()

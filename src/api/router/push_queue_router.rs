@@ -497,19 +497,19 @@ mod tests {
             }
         }
 
-        // shadow: legacy-admin passes all 6 routes; root-admin remains 403.
+        // Shadow mode uses live root-admin authorization.
         let (_t_sh, state_sh) = admin_cedar_state("shadow", Some("legacy-admin"), Some(&acl)).await;
         for (method, uri) in &routes {
-            assert_ne!(
+            assert_eq!(
                 send_pq_req(state_sh.clone(), method.clone(), uri).await,
                 StatusCode::FORBIDDEN,
-                "shadow: legacy-admin must pass {method} {uri}"
+                "shadow: legacy-admin must be denied on {method} {uri}"
             );
             let s = with_session_user(&state_sh, Some("root-admin"));
-            assert_eq!(
+            assert_ne!(
                 send_pq_req(s, method.clone(), uri).await,
                 StatusCode::FORBIDDEN,
-                "shadow: non-legacy root-admin must remain 403 on {method} {uri}"
+                "shadow: root-admin must pass {method} {uri}"
             );
         }
 

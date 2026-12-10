@@ -216,6 +216,7 @@ async fn credential_sources(db: &sea_orm::DatabaseConnection) {
         username: Set("same-synthetic-account".to_owned()),
         token: Set("synthetic-access-secret".to_owned()),
         created_at: Set(Utc::now().naive_utc()),
+        ..Default::default()
     }
     .insert(db)
     .await
@@ -5315,6 +5316,7 @@ mod disabled_http {
             username: Set(username.to_owned()),
             token: Set(token.clone()),
             created_at: Set(Utc::now().naive_utc()),
+            ..Default::default()
         }
         .insert(&fixture.fixture.db)
         .await
@@ -7237,6 +7239,7 @@ mod disabled_http {
                 username: Set(SCOPE_WRITER.to_owned()),
                 token: Set(token.clone()),
                 created_at: Set(Utc::now().naive_utc()),
+                ..Default::default()
             }
             .insert(&db)
             .await
@@ -9232,6 +9235,7 @@ mod disabled_http {
             username: Set("mega2".to_owned()),
             token: Set(token.clone()),
             created_at: Set(Utc::now().naive_utc()),
+            ..Default::default()
         }
         .insert(db)
         .await
@@ -9311,6 +9315,7 @@ mod disabled_http {
             username: Set("mega2".to_owned()),
             token: Set(unbound.clone()),
             created_at: Set(Utc::now().naive_utc()),
+            ..Default::default()
         }
         .insert(db)
         .await

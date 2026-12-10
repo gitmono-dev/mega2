@@ -2385,13 +2385,8 @@ impl PushQueueService {
         landed_commit_id: &str,
         root_trees: Option<(String, String)>,
     ) -> Result<ExecuteOutcome, MegaError> {
-        use git_internal::internal::object::tree::Tree;
-
-        use crate::{
-            contract::policy::notify::{
-                after_b3_commit_authz, authz_blob_id, insert_b3_authz_outbox_if_builds,
-            },
-            jupiter::utils::converter::FromMegaModel,
+        use crate::contract::policy::notify::{
+            after_b3_commit_authz, authz_blob_id, insert_b3_authz_outbox_if_builds,
         };
 
         let updated =
@@ -2416,16 +2411,21 @@ impl PushQueueService {
         insert_b3_authz_outbox_if_builds(&ctx.storage, &txn, row.id).await?;
         txn.commit().await?;
         let blob_ids = async {
+            let kind = ctx.storage.config().monorepo.object_hash_kind()?;
             let old_blob_id = self
                 .mono_storage
                 .get_tree_by_hash(&old_tree)
                 .await?
-                .and_then(|t| authz_blob_id(&Tree::from_mega_model(t)));
+                .map(|t| crate::jupiter::utils::converter::tree_from_mega_model_with_kind(t, kind))
+                .transpose()?
+                .and_then(|t| authz_blob_id(&t));
             let new_blob_id = self
                 .mono_storage
                 .get_tree_by_hash(&new_tree)
                 .await?
-                .and_then(|t| authz_blob_id(&Tree::from_mega_model(t)));
+                .map(|t| crate::jupiter::utils::converter::tree_from_mega_model_with_kind(t, kind))
+                .transpose()?
+                .and_then(|t| authz_blob_id(&t));
             Ok::<_, MegaError>((old_blob_id, new_blob_id))
         }
         .await;
@@ -3687,7 +3687,6 @@ impl PushQueueService {
     ) -> Result<ExecuteOutcome, MegaError> {
         use std::path::PathBuf;
 
-        use git_internal::internal::object::{commit::Commit, tree::Tree};
         use sea_orm::TransactionTrait;
 
         use crate::{
@@ -3701,9 +3700,11 @@ impl PushQueueService {
             },
             contract::policy::{
                 enforcement::Enforcement,
-                notify::{after_b3_commit_authz, authz_blob_id, insert_b3_authz_outbox_if_builds},
+                notify::{
+                    AUTHZ_BARRIER_TIMEOUT, after_b3_commit_authz, authz_blob_id,
+                    ensure_authz_snapshot_caught_up, insert_b3_authz_outbox_if_builds,
+                },
             },
-            jupiter::utils::converter::FromMegaModel,
         };
 
         let payload: MergePayload = serde_json::from_value(row.payload.clone())
@@ -3820,6 +3821,28 @@ impl PushQueueService {
         if payload.apply_queue_execution_decision {
             let enforcement = Enforcement::parse(&ctx.storage.config().cedar.enforcement)
                 .unwrap_or(Enforcement::Off);
+            if enforcement.builds() {
+                let barrier =
+                    ensure_authz_snapshot_caught_up(&ctx.storage, AUTHZ_BARRIER_TIMEOUT).await;
+                let dirty = ctx.storage.entity_store().is_dirty();
+                if barrier.is_err() || dirty {
+                    if enforcement == Enforcement::Enforce {
+                        return self
+                            .b3_fail_merge(
+                                txn,
+                                row.id,
+                                "SystemError",
+                                "authorization snapshot unavailable".to_owned(),
+                            )
+                            .await;
+                    }
+                    tracing::warn!(
+                        ?barrier,
+                        dirty,
+                        "queue authorization snapshot unavailable in shadow mode"
+                    );
+                }
+            }
             let snapshot = ctx.storage.entity_store().snapshot();
             match decide_queue_execution(
                 enforcement,
@@ -3904,16 +3927,20 @@ impl PushQueueService {
             .get_commit_by_hash(&cl.to_hash)
             .await?
             .ok_or_else(|| MegaError::Other(format!("Commit not found: {}", cl.to_hash)))?;
-        let commit: Commit = Commit::from_mega_model(commit_model);
-
-        let root_tree = Tree::from_mega_model(
+        let hash_kind = ctx.storage.config().monorepo.object_hash_kind()?;
+        let commit = crate::jupiter::utils::converter::commit_from_mega_model_with_kind(
+            commit_model,
+            hash_kind,
+        )?;
+        let root_tree = crate::jupiter::utils::converter::tree_from_mega_model_with_kind(
             self.mono_storage
                 .get_tree_by_hash(&root.ref_tree_hash)
                 .await?
                 .ok_or_else(|| {
                     MegaError::Other(format!("root tree {} not found", root.ref_tree_hash))
                 })?,
-        );
+            hash_kind,
+        )?;
 
         let normalized_path =
             crate::ceres::api_service::mono_api_service::MonoServiceLogic::clean_path_str(&cl.path);
@@ -3925,7 +3952,7 @@ impl PushQueueService {
                 .parent()
                 .ok_or_else(|| MegaError::Other(format!("Invalid CL path: {normalized_path}")))?;
             let update_chain =
-                tree_ops::search_tree_for_update_from_root(&mono_api, parent, root_tree)
+                tree_ops::search_tree_for_update_from_root(&mono_api, parent, root_tree.clone())
                     .await
                     .map_err(|e| MegaError::Other(e.to_string()))?;
             (path, update_chain)
@@ -3937,6 +3964,59 @@ impl PushQueueService {
                 commit.tree_id,
             )
             .map_err(|e| MegaError::Other(e.to_string()))?;
+
+        // Preserve the established off/shadow behavior; enforced merges must never
+        // remove the ACL or install one without an effective root administrator.
+        if Enforcement::parse(&ctx.storage.config().cedar.enforcement) == Some(Enforcement::Enforce)
+        {
+            let candidate = if normalized_path == "/" {
+                let model = self
+                    .mono_storage
+                    .get_tree_by_hash(&commit.tree_id.to_string())
+                    .await?
+                    .ok_or_else(|| MegaError::Other("candidate root tree not found".to_owned()))?;
+                crate::jupiter::utils::converter::tree_from_mega_model_with_kind(model, hash_kind)?
+            } else {
+                result.updated_trees.last().cloned().ok_or_else(|| {
+                    MegaError::Other("candidate root tree not produced".to_owned())
+                })?
+            };
+            let old_blob = authz_blob_id(&root_tree);
+            let new_blob = authz_blob_id(&candidate);
+            if old_blob.is_some() && new_blob.is_none() {
+                return self
+                    .b3_fail_merge(
+                        txn,
+                        row.id,
+                        "MergeFailure",
+                        "cannot delete /.mega_cedar.json".to_owned(),
+                    )
+                    .await;
+            }
+            if old_blob != new_blob
+                && let Some(blob_id) = new_blob
+            {
+                let candidate_result =
+                    match ctx.storage.git_service.get_object_as_bytes(&blob_id).await {
+                        Ok(bytes) => {
+                            crate::contract::policy::builder::validate_cedar_acl_candidate(&bytes)
+                                .map(|_| ())
+                                .map_err(|e| e.to_string())
+                        }
+                        Err(e) => Err(e.to_string()),
+                    };
+                if let Err(reason) = candidate_result {
+                    return self
+                        .b3_fail_merge(
+                            txn,
+                            row.id,
+                            "MergeFailure",
+                            format!("invalid /.mega_cedar.json candidate: {reason}"),
+                        )
+                        .await;
+                }
+            }
+        }
 
         PushQueueStorage::savepoint(&txn, "b3_kind").await?;
 
@@ -4052,11 +4132,14 @@ impl PushQueueService {
         txn.commit().await?;
 
         let blob_ids = async {
+            let kind = ctx.storage.config().monorepo.object_hash_kind()?;
             let old_blob_id = self
                 .mono_storage
                 .get_tree_by_hash(&root.ref_tree_hash)
                 .await?
-                .and_then(|t| authz_blob_id(&Tree::from_mega_model(t)));
+                .map(|t| crate::jupiter::utils::converter::tree_from_mega_model_with_kind(t, kind))
+                .transpose()?
+                .and_then(|t| authz_blob_id(&t));
             let new_commit = self
                 .mono_storage
                 .get_commit_by_hash(&landed_commit_id)
@@ -4066,7 +4149,9 @@ impl PushQueueService {
                 .mono_storage
                 .get_tree_by_hash(&new_commit.tree)
                 .await?
-                .and_then(|t| authz_blob_id(&Tree::from_mega_model(t)));
+                .map(|t| crate::jupiter::utils::converter::tree_from_mega_model_with_kind(t, kind))
+                .transpose()?
+                .and_then(|t| authz_blob_id(&t));
             Ok::<_, MegaError>((old_blob_id, new_blob_id))
         }
         .await;

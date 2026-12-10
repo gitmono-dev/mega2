@@ -10,7 +10,7 @@ use crate::{
         view::filter::recheck_definition,
     },
     common::errors::{ProtocolError, ViewUnavailableReason},
-    config::{Config, GitConfig, PushAuth, PushTokenConfig, token_path_authorizes},
+    config::{Config, GitConfig, PushAuth, PushPolicy, PushTokenConfig, token_path_authorizes},
     contract::{
         git_protocol::path::ViewLocator,
         policy::{
@@ -161,6 +161,56 @@ pub async fn check_upload_pack_access(
     Ok(())
 }
 
+pub async fn check_upload_pack_permission(
+    state: &ProtocolApiState,
+    auth: &AuthContext,
+    repo_path: &std::path::Path,
+) -> Result<(), ProtocolError> {
+    let config = state.storage.config();
+    let enforcement = Enforcement::parse(&config.cedar.enforcement)
+        .ok_or_else(|| ProtocolError::Forbidden("invalid cedar.enforcement".to_owned()))?;
+    if config.monorepo.push_policy == PushPolicy::Trunk || !enforcement.builds() {
+        return check_upload_pack_access(&config.git, auth).await;
+    }
+    let username = auth.username.as_deref().unwrap_or("__anonymous__");
+    let allowed = if state.entity_store.is_dirty() {
+        false
+    } else if let Some(snapshot) = state.entity_store.snapshot() {
+        let principal = SaturnEUid::from(EntityUid::from_type_name_and_id(
+            EntityTypeName::from_str("User")
+                .map_err(|e| ProtocolError::Forbidden(e.to_string()))?,
+            EntityId::new(username),
+        ));
+        let action = SaturnEUid::from(EntityUid::from_type_name_and_id(
+            EntityTypeName::from_str("Action")
+                .map_err(|e| ProtocolError::Forbidden(e.to_string()))?,
+            EntityId::new("pullRepo"),
+        ));
+        repo_path
+            .to_str()
+            .and_then(|path| {
+                evaluate_additive_path_action(&snapshot, &principal, &action, path).ok()
+            })
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    if !allowed {
+        if enforcement.records_would_deny() {
+            tracing::warn!(event = "authz_would_deny", principal = %username, resource = ?repo_path, action = "pullRepo", "pull would be denied under enforce");
+        }
+        if enforcement == Enforcement::Enforce {
+            return Err(ProtocolError::Forbidden(
+                "pull permission denied".to_owned(),
+            ));
+        }
+    }
+    if enforcement == Enforcement::Shadow {
+        check_upload_pack_access(&config.git, auth).await?;
+    }
+    Ok(())
+}
+
 pub async fn check_push_permission(
     state: &ProtocolApiState,
     auth: &AuthContext,
@@ -187,10 +237,25 @@ pub async fn check_push_permission(
         .as_deref()
         .ok_or_else(|| ProtocolError::Forbidden("push requires authentication".to_owned()))?;
 
-    let snapshot = state
-        .entity_store
-        .snapshot()
-        .ok_or_else(|| ProtocolError::Forbidden("authorization store not built".to_owned()))?;
+    if state.entity_store.is_dirty() {
+        if enforcement == Enforcement::Enforce {
+            return Err(ProtocolError::Forbidden(
+                "authorization store is dirty".to_owned(),
+            ));
+        }
+        tracing::warn!(event = "authz_would_deny", principal = %username, resource = %repo_name, action = "pushRepo", reason = "store_dirty");
+        return Ok(());
+    }
+
+    let Some(snapshot) = state.entity_store.snapshot() else {
+        if enforcement == Enforcement::Enforce {
+            return Err(ProtocolError::Forbidden(
+                "authorization store not built".to_owned(),
+            ));
+        }
+        tracing::warn!(event = "authz_would_deny", principal = %username, resource = %repo_name, action = "pushRepo", reason = "store_unavailable");
+        return Ok(());
+    };
 
     decide_push(enforcement, &snapshot, username, repo_name)
 }

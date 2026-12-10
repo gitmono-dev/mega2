@@ -17,9 +17,10 @@ use crate::{
         MonoApiServiceState,
         api_doc::ARTIFACTS_TAG,
         api_write_auth::authorize_trunk_api_write,
-        oauth::{MaybeWriteActor, model::LoginUser},
+        oauth::{MaybeWriteActor, OptionalSessionUser, model::LoginUser},
     },
     common::errors::{ApiError, MegaError},
+    config::PushPolicy,
     contract::{
         api::artifacts::{
             ARTIFACT_PRESIGN_URL_TTL_SECS, ArtifactBatchRequest, ArtifactBatchResponse,
@@ -159,6 +160,24 @@ fn authorize_review_artifact_push(
     )
 }
 
+fn authorize_artifacts_read(
+    state: &MonoApiServiceState,
+    user: Option<&LoginUser>,
+    repo: &ValidatedArtifactRepo,
+) -> Result<(), ApiError> {
+    if state.storage.config().monorepo.push_policy == PushPolicy::Trunk {
+        return Ok(());
+    }
+    authorize_http_action(
+        state,
+        "User",
+        user.map_or(ANONYMOUS_PRINCIPAL_ID, |user| user.username.as_str()),
+        ActionEnum::ViewRepo,
+        &GuardResource::Path(repo.cedar_path.clone()),
+        &RequestScope::Unconstrained,
+    )
+}
+
 fn mega_to_api(err: MegaError) -> ApiError {
     ApiError::from(anyhow::Error::from(err))
 }
@@ -178,9 +197,11 @@ fn mega_to_api(err: MegaError) -> ApiError {
 )]
 pub async fn discovery(
     State(state): State<MonoApiServiceState>,
+    OptionalSessionUser(user): OptionalSessionUser,
     Path(repo): Path<String>,
 ) -> Result<Json<ArtifactDiscoveryResponse>, ApiError> {
-    let _ = validate_artifact_repo(&repo)?;
+    let repo = validate_artifact_repo(&repo)?;
+    authorize_artifacts_read(&state, user.as_ref(), &repo)?;
     Ok(Json(state.storage.artifact_service.discovery_response()))
 }
 
@@ -206,10 +227,12 @@ pub async fn discovery(
 )]
 pub async fn list_artifact_sets(
     State(state): State<MonoApiServiceState>,
+    OptionalSessionUser(user): OptionalSessionUser,
     Path(repo): Path<String>,
     Query(q): Query<ListArtifactSetsQuery>,
 ) -> Result<Json<ArtifactListSetsResponse>, ApiError> {
     let repo = validate_artifact_repo(&repo)?;
+    authorize_artifacts_read(&state, user.as_ref(), &repo)?;
     let body = state
         .storage
         .artifact_service
@@ -238,10 +261,12 @@ pub async fn list_artifact_sets(
 )]
 pub async fn get_artifact_set(
     State(state): State<MonoApiServiceState>,
+    OptionalSessionUser(user): OptionalSessionUser,
     Path((repo, artifact_set_id)): Path<(String, String)>,
     Query(q): Query<GetArtifactSetQuery>,
 ) -> Result<Json<ArtifactSetDetailResponse>, ApiError> {
     let repo = validate_artifact_repo(&repo)?;
+    authorize_artifacts_read(&state, user.as_ref(), &repo)?;
     let body = state
         .storage
         .artifact_service
@@ -272,10 +297,12 @@ pub async fn get_artifact_set(
 )]
 pub async fn resolve_artifact_file(
     State(state): State<MonoApiServiceState>,
+    OptionalSessionUser(user): OptionalSessionUser,
     Path(repo): Path<String>,
     Query(q): Query<ResolveArtifactFileQuery>,
 ) -> Result<Json<ArtifactResolveFileResponse>, ApiError> {
     let repo = validate_artifact_repo(&repo)?;
+    authorize_artifacts_read(&state, user.as_ref(), &repo)?;
     let body = state
         .storage
         .artifact_service
@@ -309,11 +336,13 @@ pub async fn resolve_artifact_file(
 )]
 pub async fn download_object(
     State(state): State<MonoApiServiceState>,
+    OptionalSessionUser(user): OptionalSessionUser,
     Path((repo, oid)): Path<(String, String)>,
     Query(q): Query<DownloadArtifactObjectQuery>,
     headers: HeaderMap,
 ) -> Result<Response, ApiError> {
     let repo = validate_artifact_repo(&repo)?;
+    authorize_artifacts_read(&state, user.as_ref(), &repo)?;
     let svc = &state.storage.artifact_service;
 
     let model = svc
@@ -444,9 +473,11 @@ pub async fn download_object(
 )]
 pub async fn head_artifact_object(
     State(state): State<MonoApiServiceState>,
+    OptionalSessionUser(user): OptionalSessionUser,
     Path((repo, oid)): Path<(String, String)>,
 ) -> Result<Response, ApiError> {
     let repo = validate_artifact_repo(&repo)?;
+    authorize_artifacts_read(&state, user.as_ref(), &repo)?;
     let svc = &state.storage.artifact_service;
     let model = svc
         .artifact_object_model_for_committed_repo_download(&repo.db_key, &oid)

@@ -8,9 +8,7 @@ pub(super) use std::{
 
 pub(super) use async_trait::async_trait;
 pub(super) use bytes::Bytes;
-pub(super) use cedar_policy::{
-    Context as CedarRequestContext, EntityId, EntityTypeName, EntityUid,
-};
+pub(super) use cedar_policy::{EntityId, EntityTypeName, EntityUid};
 pub(super) use git_internal::{
     DiffItem,
     diff::Diff as GitDiff,
@@ -73,14 +71,12 @@ pub(super) use crate::{
         api::common::Pagination,
         policy::{
             builder::EntitySnapshot,
-            context::CedarContext,
             enforcement::Enforcement,
             entitystore::MEGA_CEDAR_PATH,
             notify::{
                 AUTHZ_BARRIER_TIMEOUT, authz_blob_id, ensure_authz_snapshot_caught_up,
                 notify_authz_changed_best_effort,
             },
-            resource::resolve_resource,
             util::SaturnEUid,
         },
         vault::server_signing::ServerSigningContext,

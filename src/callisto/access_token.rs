@@ -12,6 +12,9 @@ pub struct Model {
     #[sea_orm(column_type = "Text")]
     pub token: String,
     pub created_at: DateTime,
+    pub expires_at: Option<DateTime>,
+    #[sea_orm(column_type = "Text", nullable)]
+    pub scopes: Option<String>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

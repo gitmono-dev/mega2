@@ -16,7 +16,6 @@ use axum::{
     response::Response,
     routing::any,
 };
-use git_internal::internal::object::tree::Tree;
 use http::{HeaderName, HeaderValue, Method};
 use time::Duration;
 use tokio::{sync::watch, task::JoinHandle};
@@ -68,7 +67,6 @@ use crate::{
             view_worker::{production_round, spawn_view_worker_with_round},
         },
         storage::Storage,
-        utils::converter::FromMegaModel,
     },
     server::{CommonHttpOptions, trace_context},
 };
@@ -490,12 +488,13 @@ async fn load_mega_cedar_json(
         .get_main_ref("/")
         .await?
         .ok_or_else(|| MegaError::Other("Root ref not found".into()))?;
-    let root_tree = Tree::from_mega_model(
+    let root_tree = crate::jupiter::utils::converter::tree_from_mega_model_with_kind(
         mono_storage
             .get_tree_by_hash(&root_ref.ref_tree_hash)
             .await?
             .ok_or_else(|| MegaError::Other("Root tree not found".into()))?,
-    );
+        storage.config().monorepo.object_hash_kind()?,
+    )?;
     let file_name = MEGA_CEDAR_PATH.trim_start_matches('/');
     let blob_item = root_tree
         .tree_items
@@ -523,6 +522,62 @@ pub(crate) async fn ensure_authz_first_build(
         .ensure(&json)
         .map_err(|e| MegaError::Other(format!("authorization first-build failed: {e}")))?;
     Ok(())
+}
+
+fn spawn_authz_sync_task(
+    storage: Storage,
+    shutdown: CancellationToken,
+    enforcement: Enforcement,
+) -> Option<JoinHandle<()>> {
+    if !enforcement.builds() {
+        return None;
+    }
+    Some(tokio::spawn(async move {
+        use crate::{
+            contract::policy::notify::{
+                AUTHZ_BARRIER_TIMEOUT, ensure_authz_snapshot_caught_up, refresh_from_latest_root,
+            },
+            jupiter::storage::{
+                base_storage::StorageConnector, push_queue_storage::PushQueueStorage,
+            },
+        };
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(3));
+        let mut last_root_tree: Option<String> = None;
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
+                _ = interval.tick() => {
+                    let mono = storage.mono_storage();
+                    match mono.get_main_ref("/").await {
+                        Ok(Some(root)) if last_root_tree.as_deref() != Some(root.ref_tree_hash.as_str()) => {
+                            storage.entity_store().mark_dirty();
+                            match refresh_from_latest_root(&storage).await {
+                                Ok(()) if !storage.entity_store().is_dirty() => last_root_tree = Some(root.ref_tree_hash),
+                                Ok(()) => tracing::warn!("root authorization ACL unavailable"),
+                                Err(error) => tracing::warn!(%error, "authorization root refresh failed"),
+                            }
+                        }
+                        Ok(Some(_)) => {},
+                        Ok(None) => { storage.entity_store().mark_dirty(); tracing::warn!("authorization root ref missing"); },
+                        Err(error) => { storage.entity_store().mark_dirty(); tracing::warn!(%error, "authorization root poll failed"); },
+                    }
+                    match PushQueueStorage::load_published_version(mono.get_connection()).await {
+                        Ok(version) if version > storage.entity_store().local_published_version() || storage.entity_store().is_dirty() => {
+                            if let Err(error) = ensure_authz_snapshot_caught_up(&storage, AUTHZ_BARRIER_TIMEOUT).await {
+                                storage.entity_store().mark_dirty();
+                                tracing::warn!(%error, "authorization snapshot synchronization failed");
+                            }
+                        }
+                        Ok(_) => {},
+                        Err(error) => {
+                            storage.entity_store().mark_dirty();
+                            tracing::warn!(%error, "authorization version poll failed");
+                        }
+                    }
+                }
+            }
+        }
+    }))
 }
 
 /// Bound on the graceful drain of in-flight connections after a shutdown
@@ -601,6 +656,11 @@ pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResu
     let app_with_middleware = middleware.layer(app);
 
     let shutdown_token = CancellationToken::new();
+    let authz_sync_handle = spawn_authz_sync_task(
+        shutdown_context.storage.clone(),
+        shutdown_token.clone(),
+        enforcement,
+    );
     let cleanup_handle = spawn_cleanup_task(shutdown_context.clone(), shutdown_token.clone())?;
     let artifact_gc_handle =
         spawn_artifact_gc_task(shutdown_context.clone(), shutdown_token.clone())?;
@@ -652,6 +712,14 @@ pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResu
 
     tracing::info!("Broadcasting shutdown signal to all tasks...");
     broadcast_shutdown(&shutdown_token, &notification_shutdown);
+    if let Some(mut handle) = authz_sync_handle
+        && tokio::time::timeout(std::time::Duration::from_secs(10), &mut handle)
+            .await
+            .is_err()
+    {
+        handle.abort();
+        tracing::warn!("authorization sync task exceeded shutdown timeout");
+    }
 
     // Finish the server with a bounded wait: the graceful drain of in-flight
     // connections must not block the emitter drain and the receipt forever.
@@ -2941,28 +3009,36 @@ mod tests {
         #[allow(unused_mut)]
         let mut entries: Vec<(&str, &str, ReviewWriteAuthClass)> = vec![
             // Admin-only write / admin-gated list endpoints
-            ("DELETE", "/api/v1/admin/groups/{group_id}", Admin),
+            ("POST", "/api/v1/admin/cedar/bootstrap-root-admin", Admin),
+            ("PUT", "/api/v1/admin/cedar", Admin),
+            ("POST", "/api/v1/admin/cedar/root-admins", Admin),
             (
                 "DELETE",
-                "/api/v1/admin/groups/{group_id}/members/{username}",
+                "/api/v1/admin/cedar/root-admins/{username}",
+                Admin,
+            ),
+            ("PUT", "/api/v1/admin/cedar/groups/{name}", Admin),
+            ("DELETE", "/api/v1/admin/cedar/groups/{name}", Admin),
+            ("PUT", "/api/v1/admin/cedar/repos", Admin),
+            ("DELETE", "/api/v1/admin/cedar/repos", Admin),
+            (
+                "DELETE",
+                "/api/v1/admin/users/{username}/tokens/{id}",
+                Admin,
+            ),
+            ("DELETE", "/api/v1/admin/users/{username}/ssh/{id}", Admin),
+            (
+                "POST",
+                "/api/v1/admin/users/{username}/credentials/revoke-all",
                 Admin,
             ),
             ("DELETE", "/api/v1/webhooks/{id}", Admin),
-            ("POST", "/api/v1/admin/groups", Admin),
-            ("POST", "/api/v1/admin/groups/list", Admin),
-            ("POST", "/api/v1/admin/groups/{group_id}/members", Admin),
-            (
-                "POST",
-                "/api/v1/admin/groups/{group_id}/members/list",
-                Admin,
-            ),
             ("POST", "/api/v1/push-queue/cancel/{id}", Admin),
             ("POST", "/api/v1/push-queue/clear-hard-stop", Admin),
             ("POST", "/api/v1/push-queue/pause", Admin),
             ("POST", "/api/v1/push-queue/resume", Admin),
             ("POST", "/api/v1/repo/clone", Admin),
             ("POST", "/api/v1/webhooks", Admin),
-            ("PUT", "/api/v1/admin/groups/{group_id}", Admin),
             (
                 "PUT",
                 "/api/v1/admin/notification-event-types/{code}",

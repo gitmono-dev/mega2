@@ -35,16 +35,23 @@ pub struct ListToken {
     pub id: i64,
     pub token: String,
     pub created_at: i64,
+    pub expires_at: Option<String>,
 }
 
 impl From<access_token::Model> for ListToken {
     fn from(value: access_token::Model) -> Self {
         let mut mask_token = value.token;
-        mask_token.replace_range(7..32, "-******-");
+        mask_token = if mask_token.is_ascii() && mask_token.len() >= 32 {
+            mask_token.replace_range(7..32, "-******-");
+            mask_token
+        } else {
+            "******".to_owned()
+        };
         Self {
             id: value.id,
             token: mask_token,
             created_at: value.created_at.and_utc().timestamp(),
+            expires_at: value.expires_at.map(|time| time.and_utc().to_rfc3339()),
         }
     }
 }

@@ -10,8 +10,10 @@ use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{
     api::{
-        MonoApiServiceState, api_doc::TAG_MANAGE, oauth::MaybeWriteActor,
-        router::preview_router::write_requester,
+        MonoApiServiceState,
+        api_doc::TAG_MANAGE,
+        oauth::MaybeWriteActor,
+        router::preview_router::{authorize_bot_code_read, write_requester},
     },
     ceres::model::tag::{
         CreateTagRequest, DeleteTagResponse, TagListQuery, TagListResponse, TagPathQuery,
@@ -23,7 +25,10 @@ use crate::{
         api::common::{CommonResult, Pagination},
         policy::{
             ActionEnum,
-            guard::cedar_guard::{ANONYMOUS_PRINCIPAL_ID, GuardResource, authorize_http_action},
+            guard::{
+                bot_assertion::DelegatedBotContext,
+                cedar_guard::{ANONYMOUS_PRINCIPAL_ID, GuardResource, authorize_http_action},
+            },
             scope::RequestScope,
         },
     },
@@ -264,6 +269,8 @@ async fn create_tag(
 )]
 async fn list_tags(
     State(state): State<MonoApiServiceState>,
+    bot_ctx: Option<Extension<DelegatedBotContext>>,
+    MaybeWriteActor(actor): MaybeWriteActor,
     Query(query): Query<TagListQuery>,
 ) -> Result<Json<CommonResult<TagListResponse>>, ApiError> {
     if query.per_page == 0 {
@@ -275,11 +282,13 @@ async fn list_tags(
         page: query.page,
         per_page: query.per_page,
     };
-    let repo_path_ref = if query.path.trim().is_empty() {
-        "/"
-    } else {
-        query.path.trim()
-    };
+    let repo_path_ref = normalize_tag_selector_path(Some(&query.path));
+    authorize_bot_code_read(
+        &state,
+        bot_ctx.as_ref().map(|Extension(c)| c),
+        actor.as_ref(),
+        repo_path_ref,
+    )?;
     let api = state
         .api_handler(std::path::Path::new(repo_path_ref))
         .await
@@ -321,10 +330,18 @@ async fn list_tags(
 )]
 async fn get_tag(
     State(state): State<MonoApiServiceState>,
+    bot_ctx: Option<Extension<DelegatedBotContext>>,
+    MaybeWriteActor(actor): MaybeWriteActor,
     Path(name): Path<String>,
     Query(query): Query<TagPathQuery>,
 ) -> Result<Json<CommonResult<TagResponse>>, ApiError> {
     let repo_path = normalize_tag_selector_path(query.path.as_deref()).to_string();
+    authorize_bot_code_read(
+        &state,
+        bot_ctx.as_ref().map(|Extension(c)| c),
+        actor.as_ref(),
+        &repo_path,
+    )?;
     let api = state
         .api_handler(std::path::Path::new(&repo_path))
         .await

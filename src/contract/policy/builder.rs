@@ -4,9 +4,9 @@
 //! are rejected at build time. The Cedar `Entities` are cached so the evaluation
 //! path does not rebuild entities per request.
 
-use std::collections::HashSet;
+use std::{collections::HashSet, str::FromStr};
 
-use cedar_policy::{Entities, Schema};
+use cedar_policy::{Entities, EntityId, EntityTypeName, EntityUid, Schema};
 use serde_json::Value;
 use thiserror::Error;
 
@@ -28,6 +28,14 @@ pub enum BuilderError {
     InvalidParent(String),
     #[error("reserved anonymous principal {ANONYMOUS_RESERVED} must not be occupied by ACL input")]
     ReservedAnonymous,
+    #[error("ACL candidate is not valid UTF-8")]
+    InvalidUtf8,
+    #[error("ACL candidate has no root repository")]
+    MissingRootRepository,
+    #[error("ACL candidate has no effective root administrator")]
+    NoRootAdmin,
+    #[error("failed to evaluate Cedar policy: {0}")]
+    Evaluation(String),
     #[error("failed to build Cedar entities: {0}")]
     Entities(String),
 }
@@ -48,6 +56,65 @@ impl EntitySnapshot {
     pub fn entities(&self) -> &Entities {
         &self.entities
     }
+
+    pub fn is_root_admin(
+        &self,
+        username: &str,
+    ) -> Result<bool, crate::common::errors::SaturnContextError> {
+        if username == "__anonymous__" {
+            return Ok(false);
+        }
+        let user_type = EntityTypeName::from_str("User")
+            .map_err(|e| crate::common::errors::SaturnContextError::Request(e.to_string()))?;
+        let action_type = EntityTypeName::from_str("Action")
+            .map_err(|e| crate::common::errors::SaturnContextError::Request(e.to_string()))?;
+        let principal = SaturnEUid::from(EntityUid::from_type_name_and_id(
+            user_type,
+            EntityId::new(username),
+        ));
+        let action = SaturnEUid::from(EntityUid::from_type_name_and_id(
+            action_type,
+            EntityId::new("addAdmin"),
+        ));
+        crate::contract::policy::context::evaluate_additive_path_action(
+            self, &principal, &action, "/",
+        )
+    }
+
+    pub fn effective_root_admins(&self) -> Vec<String> {
+        let mut users: Vec<_> = self
+            .store
+            .usernames()
+            .into_iter()
+            .filter(|name| self.is_root_admin(name).unwrap_or(false))
+            .collect();
+        users.sort();
+        users.dedup();
+        users
+    }
+}
+
+/// Reject an ACL that would leave the root without an effective administrator.
+pub fn validate_cedar_acl_candidate(json_bytes: &[u8]) -> Result<EntitySnapshot, BuilderError> {
+    let json = std::str::from_utf8(json_bytes).map_err(|_| BuilderError::InvalidUtf8)?;
+    let snapshot = build_from_json(json)?;
+    if snapshot.store().lookup_canonical_repo("/").is_none() {
+        return Err(BuilderError::MissingRootRepository);
+    }
+    let mut has_admin = false;
+    for name in snapshot.store().usernames() {
+        if snapshot
+            .is_root_admin(&name)
+            .map_err(|e| BuilderError::Evaluation(e.to_string()))?
+        {
+            has_admin = true;
+            break;
+        }
+    }
+    if !has_admin {
+        return Err(BuilderError::NoRootAdmin);
+    }
+    Ok(snapshot)
 }
 
 /// Build a validated immutable snapshot from `/.mega_cedar.json` content.
@@ -188,6 +255,42 @@ mod tests {
 
     fn valid_json() -> String {
         generate_entity(&["admin".to_string()], "repo").expect("generate")
+    }
+
+    #[test]
+    fn candidate_requires_root_and_an_effective_root_admin() {
+        let json = generate_entity(&["alice".to_owned()], "/").unwrap();
+        let snapshot = validate_cedar_acl_candidate(json.as_bytes()).unwrap();
+        assert!(snapshot.is_root_admin("alice").unwrap());
+        assert_eq!(snapshot.effective_root_admins(), vec!["alice"]);
+        assert!(matches!(
+            validate_cedar_acl_candidate(&[0xff]),
+            Err(BuilderError::InvalidUtf8)
+        ));
+        let mut value: Value = serde_json::from_str(&json).unwrap();
+        value["repos"] = serde_json::json!({});
+        assert!(matches!(
+            validate_cedar_acl_candidate(value.to_string().as_bytes()),
+            Err(BuilderError::MissingRootRepository)
+        ));
+        let mut value: Value = serde_json::from_str(&json).unwrap();
+        value["users"] = serde_json::json!({});
+        assert!(matches!(
+            validate_cedar_acl_candidate(value.to_string().as_bytes()),
+            Err(BuilderError::NoRootAdmin)
+        ));
+    }
+
+    #[test]
+    fn candidate_honors_custom_and_transitive_root_admin_group() {
+        let json =
+            crate::api::api_common::group_permission::test_support::custom_root_admin_acl_json();
+        let snapshot = validate_cedar_acl_candidate(json.as_bytes()).unwrap();
+        assert_eq!(
+            snapshot.effective_root_admins(),
+            vec!["root-admin", "trans-admin"]
+        );
+        assert!(!snapshot.is_root_admin("legacy-admin").unwrap());
     }
 
     #[test]

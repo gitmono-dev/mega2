@@ -2,7 +2,7 @@ use std::{fmt, ops::Deref};
 
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, ModelTrait,
-    QueryFilter, QuerySelect,
+    QueryFilter, QuerySelect, TransactionTrait,
 };
 use sha2::{Digest, Sha256};
 use tracing::instrument::WithSubscriber;
@@ -53,6 +53,9 @@ impl AuthenticatedAccessToken {
         self.id == row.id
             && self.username == row.username
             && self.created_at == row.created_at
+            && row
+                .expires_at
+                .is_none_or(|exp| exp > chrono::Utc::now().naive_utc())
             && self.fingerprint == <[u8; 32]>::from(Sha256::digest(row.token.as_bytes()))
     }
 
@@ -95,7 +98,11 @@ impl UserStorage {
         let [row] = rows.as_slice() else {
             return Ok(None);
         };
-        if row.username.is_empty() {
+        if row.username.is_empty()
+            || row
+                .expires_at
+                .is_some_and(|exp| exp <= chrono::Utc::now().naive_utc())
+        {
             return Ok(None);
         }
         Ok(Some(AuthenticatedAccessToken {
@@ -128,7 +135,7 @@ impl UserStorage {
             created_at: chrono::Utc::now().naive_utc(),
         };
         let a_model = model.into_active_model();
-        a_model.insert(self.get_connection()).await.unwrap();
+        a_model.insert(self.get_connection()).await?;
         Ok(())
     }
 
@@ -152,6 +159,40 @@ impl UserStorage {
         Ok(())
     }
 
+    pub async fn delete_user_token(&self, username: &str, id: i64) -> Result<bool, MegaError> {
+        let result = access_token::Entity::delete_many()
+            .filter(access_token::Column::Username.eq(username))
+            .filter(access_token::Column::Id.eq(id))
+            .exec(self.get_connection())
+            .await?;
+        Ok(result.rows_affected != 0)
+    }
+
+    pub async fn delete_user_ssh(&self, username: &str, id: i64) -> Result<bool, MegaError> {
+        let result = ssh_keys::Entity::delete_many()
+            .filter(ssh_keys::Column::Username.eq(username))
+            .filter(ssh_keys::Column::Id.eq(id))
+            .exec(self.get_connection())
+            .await?;
+        Ok(result.rows_affected != 0)
+    }
+
+    pub async fn revoke_credentials(&self, username: &str) -> Result<(u64, u64), MegaError> {
+        let txn = self.get_connection().begin().await?;
+        let tokens = access_token::Entity::delete_many()
+            .filter(access_token::Column::Username.eq(username))
+            .exec(&txn)
+            .await?
+            .rows_affected;
+        let keys = ssh_keys::Entity::delete_many()
+            .filter(ssh_keys::Column::Username.eq(username))
+            .exec(&txn)
+            .await?
+            .rows_affected;
+        txn.commit().await?;
+        Ok((tokens, keys))
+    }
+
     pub async fn search_ssh_key_finger(
         &self,
         finger_print: &str,
@@ -164,15 +205,29 @@ impl UserStorage {
     }
 
     pub async fn generate_token(&self, username: String) -> Result<String, MegaError> {
+        self.generate_token_with_expiry(username, 90).await
+    }
+
+    pub async fn generate_token_with_expiry(
+        &self,
+        username: String,
+        days: u32,
+    ) -> Result<String, MegaError> {
+        let now = chrono::Utc::now().naive_utc();
+        let expires_at = now
+            .checked_add_signed(chrono::Duration::days(i64::from(days)))
+            .ok_or_else(|| MegaError::Other("token expiry out of range".to_owned()))?;
         let token_str = Uuid::new_v4().to_string();
         let model = access_token::Model {
             id: generate_id(),
             username,
             token: token_str.clone(),
-            created_at: chrono::Utc::now().naive_utc(),
+            created_at: now,
+            expires_at: Some(expires_at),
+            scopes: None,
         };
         let a_model = model.into_active_model();
-        a_model.insert(self.get_connection()).await.unwrap();
+        a_model.insert(self.get_connection()).await?;
         Ok(token_str.to_owned())
     }
 
@@ -206,7 +261,9 @@ impl UserStorage {
             .one(self.get_connection())
             .await?;
         match res {
-            Some(_) => Ok(true),
+            Some(row) => Ok(row
+                .expires_at
+                .is_none_or(|exp| exp > chrono::Utc::now().naive_utc())),
             None => Ok(false),
         }
     }
@@ -217,7 +274,14 @@ impl UserStorage {
             .one(self.get_connection())
             .await?;
         match res {
-            Some(token_model) => Ok(Some(token_model.username)),
+            Some(token_model)
+                if token_model
+                    .expires_at
+                    .is_none_or(|exp| exp > chrono::Utc::now().naive_utc()) =>
+            {
+                Ok(Some(token_model.username))
+            }
+            Some(_) => Ok(None),
             None => Ok(None),
         }
     }
@@ -254,10 +318,69 @@ mod test {
             username: Set(username.into()),
             token: Set(token.into()),
             created_at: Set(chrono::Utc::now().naive_utc()),
+            ..Default::default()
         }
         .insert(storage.get_connection())
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn expired_credentials_are_rejected_and_revalidation_observes_expiry() {
+        let (_temp, storage) = fixture().await;
+        insert(&storage, 100, "publisher", "expiry-test-token").await;
+        let witness = storage
+            .authenticate_traces_access_token("expiry-test-token")
+            .await
+            .unwrap()
+            .unwrap();
+        let row = access_token::Entity::find_by_id(100)
+            .one(storage.get_connection())
+            .await
+            .unwrap()
+            .unwrap();
+        let mut model = row.into_active_model();
+        model.expires_at = Set(Some(
+            chrono::Utc::now().naive_utc() - chrono::Duration::seconds(1),
+        ));
+        model.update(storage.get_connection()).await.unwrap();
+        assert!(
+            !storage
+                .check_token("publisher", "expiry-test-token")
+                .await
+                .unwrap()
+        );
+        assert!(
+            storage
+                .find_user_by_token("expiry-test-token")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            storage
+                .authenticate_traces_access_token("expiry-test-token")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            !witness
+                .is_current(storage.get_connection(), false)
+                .await
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn credential_deletion_is_scoped_to_the_user() {
+        let (_temp, storage) = fixture().await;
+        insert(&storage, 100, "alice", "alice-token").await;
+        insert(&storage, 101, "bob", "bob-token").await;
+        assert!(!storage.delete_user_token("alice", 101).await.unwrap());
+        assert!(storage.check_token("bob", "bob-token").await.unwrap());
+        assert_eq!(storage.revoke_credentials("alice").await.unwrap(), (1, 0));
+        assert!(storage.check_token("bob", "bob-token").await.unwrap());
     }
 
     #[tokio::test]

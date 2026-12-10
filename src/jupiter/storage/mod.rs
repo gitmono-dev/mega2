@@ -10,7 +10,8 @@ pub mod git_db_storage;
 pub mod github_sync_cursor;
 pub mod github_sync_outbox;
 pub mod gpg_storage;
-pub mod group_storage;
+#[cfg(test)]
+pub(crate) mod group_storage;
 pub mod init;
 pub mod issue_storage;
 pub mod lfs_db_storage;
@@ -62,6 +63,8 @@ use git_internal::{
 use sea_orm::{ColumnTrait, Condition, DatabaseConnection, EntityTrait, QueryFilter};
 use tokio::sync::Semaphore;
 
+#[cfg(test)]
+use crate::jupiter::storage::group_storage::GroupStorage;
 use crate::{
     callisto::mega_refs,
     ceres::view::VIEW_URL_RESERVED_NAMES,
@@ -93,7 +96,6 @@ use crate::{
             conversation_storage::ConversationStorage,
             git_db_storage::GitDbStorage,
             gpg_storage::GpgStorage,
-            group_storage::GroupStorage,
             init::database_connection,
             issue_storage::IssueStorage,
             lfs_db_storage::LfsDbStorage,
@@ -118,7 +120,8 @@ pub struct AppService {
     pub gpg_storage: GpgStorage,
     pub lfs_db_storage: LfsDbStorage,
     pub user_storage: UserStorage,
-    pub group_storage: GroupStorage,
+    #[cfg(test)]
+    pub(crate) group_storage: GroupStorage,
     pub vault_storage: VaultStorage,
     pub view_storage: ViewStorage,
     pub cl_storage: ClStorage,
@@ -145,6 +148,7 @@ impl AppService {
             gpg_storage: GpgStorage { base: mock.clone() },
             lfs_db_storage: LfsDbStorage { base: mock.clone() },
             user_storage: UserStorage { base: mock.clone() },
+            #[cfg(test)]
             group_storage: GroupStorage { base: mock.clone() },
             vault_storage: VaultStorage { base: mock.clone() },
             view_storage: ViewStorage::new(mock.clone()),
@@ -290,6 +294,7 @@ impl Storage {
         let gpg_storage = GpgStorage { base: base.clone() };
         let lfs_db_storage = LfsDbStorage { base: base.clone() };
         let user_storage = UserStorage { base: base.clone() };
+        #[cfg(test)]
         let group_storage = GroupStorage { base: base.clone() };
         let cl_storage = ClStorage { base: base.clone() };
         let issue_storage = IssueStorage { base: base.clone() };
@@ -349,6 +354,7 @@ impl Storage {
             gpg_storage,
             lfs_db_storage,
             user_storage,
+            #[cfg(test)]
             group_storage,
             vault_storage,
             view_storage: ViewStorage::new(base.clone()),
@@ -712,7 +718,8 @@ impl Storage {
         self.app_service.user_storage.clone()
     }
 
-    pub fn group_storage(&self) -> GroupStorage {
+    #[cfg(test)]
+    pub(crate) fn group_storage(&self) -> GroupStorage {
         self.app_service.group_storage.clone()
     }
 

@@ -538,8 +538,8 @@ pub fn generate_git_keep_with_timestamp_for_kind(kind: HashKind) -> Result<Blob,
     Blob::from_content_with_kind(kind, &git_keep_content_with_timestamp())
 }
 
-/// Root tree entries `init_trees` adds besides `root_dirs`; a `root_dirs`
-/// entry with one of these names would duplicate a root tree item.
+/// Reserved root names, including the historical `.cedar` directory, which
+/// must not collide with initialized or existing metadata.
 pub const INIT_ROOT_RESERVED_NAMES: [&str; 4] =
     [".mega_cedar.json", ".cedar", ".buckroot", ".buckconfig"];
 
@@ -580,8 +580,6 @@ pub fn init_trees(
         name: String::from(".mega_cedar.json"),
     });
     blobs.push(cedar_blob);
-
-    inject_cedar_policy_dir(&mut root_items, &mut trees, &mut blobs, &mono_config.admin);
 
     inject_root_buck_files(&mut root_items, &mut blobs);
 
@@ -678,60 +676,6 @@ system_demo_toolchains()
 fn generate_buckroot_content() -> String {
     // The .buckroot file is usually empty or contains a simple identifier.
     String::new()
-}
-
-/// Generates Cedar policy content that sets admins as default reviewers.
-///
-/// Creates a policy rule that requires all admin users to review changes
-/// across the entire repository (empty path pattern matches all paths).
-fn generate_cedar_policy_content(admin_users: &[String]) -> String {
-    if admin_users.is_empty() {
-        return String::new();
-    }
-
-    // Format reviewer list: ["user1", "user2", ...]
-    let reviewers_formatted = admin_users
-        .iter()
-        .map(|u| format!(r#""{}""#, u))
-        .collect::<Vec<_>>()
-        .join(", ");
-
-    generate_cedar_policy_template().replace("{}", &reviewers_formatted)
-}
-
-/// Returns the default Cedar policy template for the repository root.
-fn generate_cedar_policy_template() -> &'static str {
-    r#"permit(action == "code:review", principal, resource)
-    when { resource.path.startsWith("") }
-    to [{}];
-"#
-}
-
-fn inject_cedar_policy_dir(
-    root_items: &mut Vec<TreeItem>,
-    trees: &mut Vec<Tree>,
-    blobs: &mut Vec<Blob>,
-    admin_users: &[String],
-) {
-    let policy_content = generate_cedar_policy_content(admin_users);
-    let policy_blob = Blob::from_content(&policy_content);
-    blobs.push(policy_blob.clone());
-
-    // Create .cedar directory with policies.cedar file
-    let cedar_tree_item = TreeItem {
-        mode: TreeItemMode::Blob,
-        id: policy_blob.id,
-        name: String::from("policies.cedar"),
-    };
-    let cedar_tree = Tree::from_tree_items(vec![cedar_tree_item]).unwrap();
-    trees.push(cedar_tree.clone());
-
-    // Add .cedar directory to root
-    root_items.push(TreeItem {
-        mode: TreeItemMode::Tree,
-        id: cedar_tree.id,
-        name: String::from(".cedar"),
-    });
 }
 
 fn generate_buckconfig_content() -> String {
@@ -1148,10 +1092,10 @@ mod test {
         let mega_trees = converter.mega_trees.borrow().clone();
         let mega_blobs = converter.mega_blobs.borrow().clone();
         let dir_nums = mono_config.root_dirs.len();
-        // Trees: dir_nums (sub-directories) + 1 (root) + 1 (.cedar directory)
-        assert_eq!(mega_trees.len(), dir_nums + 2);
-        // Blobs: dir_nums (.gitkeep) + 1 (.mega_cedar.json) + 2 (.buckroot + .buckconfig) + 1 (toolchains/BUCK) + 1 (policies.cedar)
-        assert_eq!(mega_blobs.len(), dir_nums + 5);
+        // Trees: root directories plus the root.
+        assert_eq!(mega_trees.len(), dir_nums + 1);
+        // Blobs: .gitkeep files, root ACL, Buck markers and toolchain BUCK.
+        assert_eq!(mega_blobs.len(), dir_nums + 4);
     }
 
     #[test]
@@ -1273,7 +1217,6 @@ mod test {
             vec![
                 ".buckconfig",
                 ".buckroot",
-                ".cedar",
                 ".mega_cedar.json",
                 "alpha",
                 "toolchains",

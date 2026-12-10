@@ -34,7 +34,7 @@ pub enum ActionEnum {
     // ** Anyone
     UnprotectedRequest,
     ViewRepo,
-    // PullRepo,
+    PullRepo,
     // ForkRepo,
     PushRepo,
     // OpenIssue,
@@ -58,6 +58,7 @@ impl Display for ActionEnum {
         let s = match self {
             ActionEnum::UnprotectedRequest => "unprotectedRequest",
             ActionEnum::ViewRepo => "viewRepo",
+            ActionEnum::PullRepo => "pullRepo",
             ActionEnum::PushRepo => "pushRepo",
             ActionEnum::CreateChangeList => "createChangeList",
             ActionEnum::EditIssue => "editIssue",
@@ -79,6 +80,7 @@ impl From<&str> for ActionEnum {
     fn from(s: &str) -> Self {
         match s {
             "viewRepo" => ActionEnum::ViewRepo,
+            "pullRepo" => ActionEnum::PullRepo,
             "pushRepo" => ActionEnum::PushRepo,
             "createChangeList" => ActionEnum::CreateChangeList,
             "editIssue" => ActionEnum::EditIssue,

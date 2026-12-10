@@ -178,6 +178,7 @@ mod m20261202_000400_trace_typed_activation;
 mod m20261202_000500_trace_typed_fence_hardening;
 mod m20261202_000600_trace_typed_admission;
 mod m20261202_000700_trace_typed_reservation;
+mod m20261210_000100_access_token_expiry;
 pub(crate) mod qualified_native_runtime_upgrade;
 mod runner;
 pub mod traces_maintenance;
@@ -395,6 +396,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261202_000500_trace_typed_fence_hardening::Migration),
             Box::new(m20261202_000600_trace_typed_admission::Migration),
             Box::new(m20261202_000700_trace_typed_reservation::Migration),
+            Box::new(m20261210_000100_access_token_expiry::Migration),
         ]
     }
 }
@@ -1415,6 +1417,7 @@ mod tests {
             "m20261202_000500_trace_typed_fence_hardening",
             "m20261202_000600_trace_typed_admission",
             "m20261202_000700_trace_typed_reservation",
+            "m20261210_000100_access_token_expiry",
         ]
         .map(str::to_owned);
         assert_eq!(
@@ -4406,9 +4409,9 @@ mod tests {
         ))
         .await
         .expect("seed existing principal");
-        apply_migrations(&db, false)
+        Migrator::up(&db, Some(1))
             .await
-            .expect("existing database up");
+            .expect("apply target migration");
         assert_eq!(
             other_relation_snapshot(&db).await,
             before,
@@ -4656,9 +4659,9 @@ mod tests {
                 .to_owned(),
         )
         .await;
-        apply_migrations(&db, false)
+        Migrator::up(&db, Some(1))
             .await
-            .expect("existing database up");
+            .expect("apply target migration");
         let after = catalog_strings(
             &db,
             "SELECT 'column|' || table_name || '|' || column_name || '|' || data_type || '|' || is_nullable AS v

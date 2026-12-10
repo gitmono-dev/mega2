@@ -1326,6 +1326,9 @@ def gateway_overlay(config, dest, state, bind, domain, webport, gitport, objport
         '/usr/bin/rc alias set local http://rustfs:9000 rustfs "$$RUSTFS_SECRET_KEY" && /usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity']
     env("mega2", MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY=s3key)
     if web:
+        admin_token = secret("admin-token")
+        env("mega2", MEGA_OAUTH__INTERNAL_ADMIN_TOKEN=admin_token)
+        env("megaui-next", MEGA2_INTERNAL_ADMIN_BEARER=admin_token)
         env("megaui-next", APP_BASE_URL=origin + webport, BETTER_AUTH_URL=origin + webport,
             BETTER_AUTH_TRUSTED_ORIGINS=origin + webport, BETTER_AUTH_SECRET=secret("auth-secret"),
             MEGA_COLLAB_BROWSER_URL="/collab", MEGA_COLLAB_INTERNAL_TOKEN=secret("collab-token"),
@@ -3899,6 +3902,9 @@ YAML
   fi
   up_args=(up -d --wait --pull "$DEPLOY_PULL_POLICY")
   if [[ "$RECREATE" == 1 && "$VOLUME_ACTION" != wipe ]]; then
+    if [[ "$ADMIN_LIST" != "${SAVED_ADMIN_LIST:-}" || "$ADMIN_EMAILS" != "${SAVED_ADMIN_EMAILS:-}" ]]; then
+      ui_info "已有系统管理员邮箱或根仓库初始化完成后，修改配置不会更新权限；请在应用内或 ACL 中更新。" "If the system-admin email seal or root repository initialization is complete, changing configuration does not update permissions; update them in the app or ACL."
+    fi
     up_args+=(--force-recreate)
   fi
   # Keep TLS ingress closed until the private services and capabilities pass.
@@ -4531,6 +4537,9 @@ if sys.argv[3] == "linux":
 else:
     assert all(p["host_ip"] == sys.argv[4] for p in nginx["ports"])
 if sys.argv[2] == "megaui":
+    admin_token = services["mega2"]["environment"]["MEGA_OAUTH__INTERNAL_ADMIN_TOKEN"]
+    assert len(admin_token) >= 32
+    assert services["megaui-next"]["environment"]["MEGA2_INTERNAL_ADMIN_BEARER"] == admin_token
     assert services["megaui-next"]["environment"]["MEGA_COLLAB_BROWSER_URL"] == "/collab"
     assert services["megaui-next"]["environment"]["MEGA2_OCI_PUBLIC_URL"] == "https://mega.example.test:9443"
     assert services["megaui-collab"]["environment"]["MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED"] == "0"
@@ -5710,6 +5719,7 @@ prepare_deployment() {
     tui_task_end ok "$PROJECT"
   fi
   SAVED_ADMIN_LIST=$ADMIN_LIST
+  SAVED_ADMIN_EMAILS=$ADMIN_EMAILS
   if [[ "$MODE" == megaui ]]; then
     if [[ "${FEISHU_ENABLED:-0}" == 0 ]]; then
       TEST_ACCOUNT_ENABLED=true

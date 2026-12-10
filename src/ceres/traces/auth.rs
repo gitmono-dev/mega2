@@ -1880,6 +1880,7 @@ mod tests {
             username: Set(username.into()),
             token: Set(secret.clone()),
             created_at: Set(Utc::now().naive_utc()),
+            ..Default::default()
         }
         .insert(db)
         .await

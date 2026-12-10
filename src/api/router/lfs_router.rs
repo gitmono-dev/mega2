@@ -73,7 +73,15 @@ use crate::{
     },
     common::errors::GitLFSError,
     config::{GitConfig, PushAuth, PushPolicy},
-    contract::git_protocol::{lookup_push_token, token_covers_repo},
+    contract::{
+        git_protocol::{lookup_push_token, token_covers_repo},
+        policy::{
+            ActionEnum,
+            enforcement::Enforcement,
+            guard::cedar_guard::{ANONYMOUS_PRINCIPAL_ID, GuardResource, authorize_http_action},
+            scope::RequestScope,
+        },
+    },
 };
 
 const LFS_CONTENT_TYPE: &str = "application/vnd.git-lfs+json";
@@ -607,12 +615,41 @@ async fn enforce_lfs_access(
         return enforce_trunk_lfs_access(&config.git, headers, access, repo_path).map(|()| None);
     }
     let anonymous_access = config.git.anonymous_access;
-    // Only resolve the (DB-backed) token when it can actually affect the outcome.
-    let user = if access == LfsAccess::Read && anonymous_access {
-        None
-    } else {
-        lfs_authenticated_user(state, headers).await
-    };
+    let mut user = lfs_authenticated_user(state, headers).await;
+    if user.is_none() {
+        let cookie = headers
+            .get(axum::http::header::COOKIE)
+            .and_then(|v| v.to_str().ok());
+        user = state
+            .session_store
+            .load_user(cookie)
+            .await
+            .ok()
+            .flatten()
+            .map(|user| user.username);
+    }
+    let enforcement = Enforcement::parse(&config.cedar.enforcement).unwrap_or(Enforcement::Enforce);
+    let path = if repo_path.is_empty() { "/" } else { repo_path };
+    let decision = authorize_http_action(
+        state,
+        "User",
+        user.as_deref().unwrap_or(ANONYMOUS_PRINCIPAL_ID),
+        match access {
+            LfsAccess::Read => ActionEnum::PullRepo,
+            LfsAccess::Write => ActionEnum::PushRepo,
+        },
+        &GuardResource::Path(path.to_owned()),
+        &RequestScope::Unconstrained,
+    );
+    if decision.is_err() {
+        return Err(Box::new(lfs_error_response(
+            StatusCode::FORBIDDEN,
+            "repository access denied".to_owned(),
+        )));
+    }
+    if access == LfsAccess::Read && enforcement == Enforcement::Enforce {
+        return Ok(user);
+    }
     if lfs_access_allowed(access, anonymous_access, user.is_some()) {
         Ok(user)
     } else {
@@ -883,11 +920,18 @@ pub async fn lfs_process_batch(
 pub async fn lfs_download_object(
     state: State<MonoApiServiceState>,
     Path(oid): Path<String>,
+    headers: HeaderMap,
+    repo: Option<Extension<LfsRepoContext>>,
 ) -> Result<Response, (StatusCode, String)> {
-    // Raw object transfer is a capability URL issued by the (auth-gated) batch
-    // endpoint, which is the LFS authorization point; git-lfs does not reliably
-    // attach credentials to the transfer request, so this endpoint is not
-    // re-authenticated here. See `lfs_process_batch` for the read/write gate.
+    let config = state.storage.config();
+    if config.monorepo.push_policy == PushPolicy::Review
+        && Enforcement::parse(&config.cedar.enforcement).is_some_and(|mode| mode.builds())
+    {
+        let repo = lfs_repo_path(repo);
+        if let Err(response) = enforce_lfs_access(&state, &headers, LfsAccess::Read, &repo).await {
+            return Ok(*response);
+        }
+    }
     let result = handler::lfs_download_object(state.storage.lfs_service.clone(), oid.clone()).await;
     match result {
         Ok(byte_stream) => Ok(lfs_response(
@@ -927,6 +971,7 @@ pub async fn lfs_download_object(
 pub async fn lfs_upload_object(
     state: State<MonoApiServiceState>,
     Path(oid): Path<String>,
+    repo: Option<Extension<LfsRepoContext>>,
     req: Request<Body>,
 ) -> Result<Response<Body>, (StatusCode, String)> {
     // Under review morphology (push_policy != Trunk), both `/info/lfs/objects/{oid}`
@@ -945,6 +990,23 @@ pub async fn lfs_upload_object(
             Ok(record) => record,
             Err(resp) => return Ok(*resp),
         };
+        let repo = lfs_repo_path(repo);
+        let path = if repo.is_empty() { "/" } else { &repo };
+        if authorize_http_action(
+            &state,
+            "User",
+            &grant.username,
+            ActionEnum::PushRepo,
+            &GuardResource::Path(path.to_owned()),
+            &RequestScope::Unconstrained,
+        )
+        .is_err()
+        {
+            return Ok(lfs_error_response(
+                StatusCode::FORBIDDEN,
+                "repository access denied".to_owned(),
+            ));
+        }
         if let Err(resp) = reject_non_identity_content_encoding(req.headers()) {
             return Ok(*resp);
         }
@@ -1588,6 +1650,7 @@ mod tests {
             username: Set(username.to_owned()),
             token: Set(token.to_owned()),
             created_at: Set(chrono::Utc::now().naive_utc()),
+            ..Default::default()
         }
         .insert(user_storage.get_connection())
         .await

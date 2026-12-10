@@ -302,7 +302,15 @@ impl super::MonoApiService {
             .get_tree_by_hash(&base_commit.tree)
             .await?
             .ok_or_else(|| GitError::CustomError("Root tree not found".to_string()))?;
-        let mut root_tree = Tree::from_mega_model(base_tree_model);
+        let kind = self
+            .storage
+            .config()
+            .monorepo
+            .object_hash_kind()
+            .map_err(|e| GitError::CustomError(e.to_string()))?;
+        let mut root_tree =
+            crate::jupiter::utils::converter::tree_from_mega_model_with_kind(base_tree_model, kind)
+                .map_err(|e| GitError::CustomError(e.to_string()))?;
 
         // Cache trees by path to reuse updated versions
         let mut tree_cache: HashMap<PathBuf, Tree> = HashMap::new();
@@ -399,7 +407,10 @@ impl super::MonoApiService {
                                         child_hash
                                     ))
                                 })?;
-                            Tree::from_mega_model(model)
+                            crate::jupiter::utils::converter::tree_from_mega_model_with_kind(
+                                model, kind,
+                            )
+                            .map_err(|e| GitError::CustomError(e.to_string()))?
                         }
                     } else {
                         missing_components = Some(components[idx..].to_vec());
@@ -879,6 +890,7 @@ impl super::MonoApiService {
     ) -> Result<(), GitError> {
         let storage = self.storage.mono_storage();
         let blob_ids = async {
+            let kind = self.storage.config().monorepo.object_hash_kind()?;
             let new_commit = storage
                 .get_commit_by_hash(new_commit_id)
                 .await?
@@ -886,12 +898,18 @@ impl super::MonoApiService {
             let new_blob_id = storage
                 .get_tree_by_hash(&new_commit.tree)
                 .await?
-                .and_then(|t| authz_blob_id(&Tree::from_mega_model(t)));
+                .map(|t| crate::jupiter::utils::converter::tree_from_mega_model_with_kind(t, kind))
+                .transpose()?
+                .and_then(|t| authz_blob_id(&t));
             let old_blob_id = match old_main_tree_hash {
                 Some(hash) => storage
                     .get_tree_by_hash(hash)
                     .await?
-                    .and_then(|t| authz_blob_id(&Tree::from_mega_model(t))),
+                    .map(|t| {
+                        crate::jupiter::utils::converter::tree_from_mega_model_with_kind(t, kind)
+                    })
+                    .transpose()?
+                    .and_then(|t| authz_blob_id(&t)),
                 None => None,
             };
             Ok::<_, MegaError>((old_blob_id, new_blob_id))

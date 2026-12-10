@@ -1,3 +1,4 @@
+pub mod authz;
 pub mod authz_audit;
 mod authz_audit_evidence;
 mod authz_audit_protect;
@@ -96,6 +97,7 @@ pub fn builtin() -> Vec<Command> {
         config::cli(),
         debug::cli(),
         authz_audit::cli(),
+        authz::cli(),
         path::cli(),
         import_repo::cli(),
         traces::cli(),
@@ -108,6 +110,7 @@ pub(crate) fn builtin_exec(cmd: &str) -> Option<CommandExec> {
         "config" => config::exec,
         "debug" => debug::exec,
         "authz-audit" => authz_audit::exec,
+        "authz" => authz::exec,
         "path" => path::exec,
         "import-repo" => import_repo::exec,
         "traces" => traces::exec,
@@ -126,6 +129,7 @@ pub(crate) fn load_mode(cmd: &str, args: &ArgMatches) -> Option<LoadMode> {
         "debug" => Some(LoadMode::FullAppContext),
         "config" => Some(config::load_mode(args)),
         "authz-audit" => Some(authz_audit::load_mode(args)),
+        "authz" => Some(LoadMode::ParsedExistingConfig),
         // A thin HTTP client of a running server: no config (ADR-FU-05).
         "path" => Some(LoadMode::None),
         // Destructive operator command: an existing config only, never a

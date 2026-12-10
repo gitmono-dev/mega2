@@ -15,10 +15,8 @@ use crate::{
 /// Authorize administrator access, honoring `[cedar].enforcement` and an
 /// optional caller `RequestScope` (CPS-07).
 ///
-/// - `off`: preserves the legacy `check_is_admin` check verbatim.
-/// - `shadow`: invokes `authorize_http_action(..., ActionEnum::AddAdmin, "/", scope)`
-///   to record `authz_would_deny` on divergence, then preserves the legacy
-///   `check_is_admin` allow/deny verdict unchanged.
+/// - `off`: reads the current root ACL directly.
+/// - `shadow`: records would-deny and uses the live root-admin snapshot.
 /// - `enforce`: delegates authoritatively to Cedar root `AddAdmin` via
 ///   `authorize_http_action` (covering direct/transitive/custom root `admins`
 ///   groups, `RequestScope`, and fail-closed on missing/dirty root snapshots).
@@ -55,7 +53,19 @@ pub async fn ensure_admin_with_scope(
                 &root,
                 scope,
             );
-            legacy_ensure_admin(state, user).await
+            let shared = &state.entity_store;
+            let snapshot = if shared.is_dirty() {
+                None
+            } else {
+                shared.snapshot()
+            };
+            if scope.allows(ActionEnum::AddAdmin, "/")
+                && snapshot.is_some_and(|s| s.is_root_admin(&user.username).unwrap_or(false))
+            {
+                Ok(())
+            } else {
+                Err(ApiError::forbidden(anyhow!("Admin access required")))
+            }
         }
         Enforcement::Off => legacy_ensure_admin(state, user).await,
     }
@@ -351,30 +361,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ensure_admin_shadow_preserves_legacy_verdict_and_logs_divergence() {
+    async fn ensure_admin_shadow_uses_live_root_admins_and_logs_denial() {
         let acl = custom_root_admin_acl_json();
         let (_temp, state) = admin_cedar_state("shadow", None, Some(&acl)).await;
-
-        // Warm up callsite before capturing logs to avoid parallel test subscriber races.
         let _ = ensure_admin(&state, &login_user("legacy-admin")).await;
-
         let (res, logs) = capture_warn_logs_async(|| async {
             ensure_admin(&state, &login_user("legacy-admin")).await
         })
         .await;
+        assert_eq!(res.unwrap_err().status(), StatusCode::FORBIDDEN);
+        assert!(logs.contains("authz_would_deny"));
         assert!(
-            res.is_ok(),
-            "shadow mode must keep allowing legacy admin via check_is_admin"
+            ensure_admin(&state, &login_user("root-admin"))
+                .await
+                .is_ok()
         );
         assert!(
-            logs.contains("authz_would_deny"),
-            "shadow mode must emit authz_would_deny when Cedar root AddAdmin disagrees, got: {logs}"
+            ensure_admin(&state, &login_user("trans-admin"))
+                .await
+                .is_ok()
         );
-
-        let err = ensure_admin(&state, &login_user("root-admin"))
-            .await
-            .expect_err("shadow mode must preserve legacy deny for non-legacy-admin");
-        assert_eq!(err.status(), StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]

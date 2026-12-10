@@ -5013,14 +5013,6 @@ system_demo_toolchains()
         .to_vec(),
     );
     out.insert(
-        path_bytes(Path::new(".cedar/policies.cedar")),
-        br#"permit(action == "code:review", principal, resource)
-    when { resource.path.startsWith("") }
-    to ["benjamin_747"];
-"#
-        .to_vec(),
-    );
-    out.insert(
         path_bytes(Path::new(".mega_cedar.json")),
         expected_mega_cedar_json_bytes(),
     );

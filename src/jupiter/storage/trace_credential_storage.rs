@@ -325,6 +325,7 @@ mod tests {
             username: Set("same-synthetic-account".to_owned()),
             token: Set("synthetic-access-secret".to_owned()),
             created_at: Set(Utc::now().naive_utc()),
+            ..Default::default()
         }
         .insert(db)
         .await

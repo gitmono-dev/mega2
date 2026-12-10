@@ -322,6 +322,7 @@ mod tests {
             username: Set(username.into()),
             token: Set(token.into()),
             created_at: Set(chrono::Utc::now().naive_utc()),
+            ..Default::default()
         }
         .insert(storage.get_connection())
         .await

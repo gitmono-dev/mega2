@@ -429,6 +429,15 @@ fn validate_mst2_config(config: &Mst2Config, push_policy: &PushPolicy) -> Result
 /// configured origin can never pass validation yet be silently dropped by the
 /// CORS layer.
 pub(crate) fn validate_oauth_config(config: &OAuthConfig) -> Result<(), MegaError> {
+    if config
+        .internal_admin_token
+        .as_ref()
+        .is_some_and(|token| token.expose_secret().chars().count() < 32)
+    {
+        return Err(MegaError::Other(
+            "oauth.internal_admin_token must be at least 32 characters".to_owned(),
+        ));
+    }
     validate_oauth_website_api_base_url(config)?;
     validate_oauth_session_cookie_names(config)?;
     for origin in &config.allowed_cors_origins {

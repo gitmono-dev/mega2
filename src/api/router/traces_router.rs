@@ -776,6 +776,7 @@ mod tests {
             username: Set("synthetic-user".to_owned()),
             token: Set("synthetic-access-token".to_owned()),
             created_at: Set(chrono::Utc::now().naive_utc()),
+            ..Default::default()
         }
         .insert(db)
         .await

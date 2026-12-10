@@ -1050,6 +1050,11 @@ fn collect_oauth_restart_fields(
                     .restart_required_fields
                     .push("oauth.website_api_base_url");
             }
+            if current.internal_admin_token != candidate.internal_admin_token {
+                report
+                    .restart_required_fields
+                    .push("oauth.internal_admin_token");
+            }
             if current.session_cookie_names != candidate.session_cookie_names {
                 report
                     .restart_required_fields

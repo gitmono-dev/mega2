@@ -2,10 +2,7 @@
 //!
 //! This module provides utilities for determining admin status from Cedar entity data.
 //!
-//! # Assumptions
-//! - Only checks direct membership in `UserGroup::"admin"`
-//! - Admin is the most privileged group; no groups inherit from it
-//! - Path is fixed to `/.mega_cedar.json` (root directory)
+//! Resolves effective `addAdmin` permissions on the root repository.
 
 use std::collections::HashSet;
 
@@ -22,10 +19,13 @@ pub struct AdminResolver {
 impl AdminResolver {
     /// Create from [`EntityStore`] by extracting users in the admin group.
     ///
-    /// Uses [`EntityStore::extract_admin_usernames`] which checks direct
-    /// membership only (no BFS/DFS for group hierarchy).
+    /// Includes custom and transitive root-admin group membership.
     pub fn from_entity_store(store: &EntityStore) -> Self {
-        let admin_set = store.extract_admin_usernames();
+        let admin_set = serde_json::to_string(store)
+            .ok()
+            .and_then(|json| crate::contract::policy::builder::build_from_json(&json).ok())
+            .map(|snapshot| snapshot.effective_root_admins().into_iter().collect())
+            .unwrap_or_default();
         Self { admin_set }
     }
 
@@ -54,7 +54,7 @@ mod tests {
     #[test]
     fn test_admin_resolver_identifies_admin() {
         let admins = vec!["alice".to_string()];
-        let entity_json = generate_entity(&admins, "/project").unwrap();
+        let entity_json = generate_entity(&admins, "/").unwrap();
         let store: EntityStore = serde_json::from_str(&entity_json).unwrap();
 
         let resolver = AdminResolver::from_entity_store(&store);
@@ -66,7 +66,7 @@ mod tests {
     #[test]
     fn test_admin_list_returns_all_admins() {
         let admins = vec!["genedna".to_string()];
-        let entity_json = generate_entity(&admins, "/project").unwrap();
+        let entity_json = generate_entity(&admins, "/").unwrap();
         let store: EntityStore = serde_json::from_str(&entity_json).unwrap();
 
         let resolver = AdminResolver::from_entity_store(&store);
@@ -74,5 +74,14 @@ mod tests {
 
         assert_eq!(admin_list.len(), 1);
         assert!(admin_list.contains(&"genedna".to_string()));
+    }
+    #[test]
+    fn resolver_uses_custom_and_transitive_root_admins() {
+        let json =
+            crate::api::api_common::group_permission::test_support::custom_root_admin_acl_json();
+        let store: EntityStore = serde_json::from_str(&json).unwrap();
+        let resolver = AdminResolver::from_entity_store(&store);
+        assert_eq!(resolver.admin_list(), ["root-admin", "trans-admin"]);
+        assert!(!resolver.is_admin("legacy-admin"));
     }
 }

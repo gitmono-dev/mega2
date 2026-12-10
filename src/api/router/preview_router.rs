@@ -122,8 +122,14 @@ async fn get_blob_string(
     Query(query): Query<BlobContentQuery>,
     state: State<MonoApiServiceState>,
     bot_ctx: Option<Extension<DelegatedBotContext>>,
+    MaybeWriteActor(actor): MaybeWriteActor,
 ) -> Result<Json<CommonResult<String>>, ApiError> {
-    authorize_bot_code_read(&state, bot_ctx.as_ref().map(|Extension(c)| c), &query.path)?;
+    authorize_bot_code_read(
+        &state,
+        bot_ctx.as_ref().map(|Extension(c)| c),
+        actor.as_ref(),
+        &query.path,
+    )?;
     let data = state
         .api_handler(query.path.as_ref())
         .await?
@@ -295,8 +301,14 @@ async fn get_latest_commit(
     Query(query): Query<CodePreviewQuery>,
     state: State<MonoApiServiceState>,
     bot_ctx: Option<Extension<DelegatedBotContext>>,
+    MaybeWriteActor(actor): MaybeWriteActor,
 ) -> Result<Json<LatestCommitInfo>, ApiError> {
-    authorize_bot_code_read(&state, bot_ctx.as_ref().map(|Extension(c)| c), &query.path)?;
+    authorize_bot_code_read(
+        &state,
+        bot_ctx.as_ref().map(|Extension(c)| c),
+        actor.as_ref(),
+        &query.path,
+    )?;
     let query_path: std::path::PathBuf = query.path.into();
 
     // Pass refs as None if empty, ensuring consistent behavior for both tag and commit SHA
@@ -337,8 +349,14 @@ async fn get_tree_info(
     Query(query): Query<CodePreviewQuery>,
     state: State<MonoApiServiceState>,
     bot_ctx: Option<Extension<DelegatedBotContext>>,
+    MaybeWriteActor(actor): MaybeWriteActor,
 ) -> Result<Json<CommonResult<TreeResponse>>, ApiError> {
-    authorize_bot_code_read(&state, bot_ctx.as_ref().map(|Extension(c)| c), &query.path)?;
+    authorize_bot_code_read(
+        &state,
+        bot_ctx.as_ref().map(|Extension(c)| c),
+        actor.as_ref(),
+        &query.path,
+    )?;
     let mut parts = Vec::new();
 
     let normalized_path = PathBuf::from(query.path.clone());
@@ -400,8 +418,14 @@ async fn get_tree_commit_info(
     Query(query): Query<CodePreviewQuery>,
     state: State<MonoApiServiceState>,
     bot_ctx: Option<Extension<DelegatedBotContext>>,
+    MaybeWriteActor(actor): MaybeWriteActor,
 ) -> Result<Json<CommonResult<Vec<TreeCommitItem>>>, ApiError> {
-    authorize_bot_code_read(&state, bot_ctx.as_ref().map(|Extension(c)| c), &query.path)?;
+    authorize_bot_code_read(
+        &state,
+        bot_ctx.as_ref().map(|Extension(c)| c),
+        actor.as_ref(),
+        &query.path,
+    )?;
     let data = state
         .api_handler(query.path.as_ref())
         .await?
@@ -426,8 +450,14 @@ async fn get_tree_content_hash(
     Query(query): Query<CodePreviewQuery>,
     state: State<MonoApiServiceState>,
     bot_ctx: Option<Extension<DelegatedBotContext>>,
+    MaybeWriteActor(actor): MaybeWriteActor,
 ) -> Result<Json<CommonResult<Vec<TreeHashItem>>>, ApiError> {
-    authorize_bot_code_read(&state, bot_ctx.as_ref().map(|Extension(c)| c), &query.path)?;
+    authorize_bot_code_read(
+        &state,
+        bot_ctx.as_ref().map(|Extension(c)| c),
+        actor.as_ref(),
+        &query.path,
+    )?;
     let data = state
         .api_handler(query.path.as_ref())
         .await?
@@ -452,8 +482,14 @@ async fn get_tree_dir_hash(
     Query(query): Query<CodePreviewQuery>,
     state: State<MonoApiServiceState>,
     bot_ctx: Option<Extension<DelegatedBotContext>>,
+    MaybeWriteActor(actor): MaybeWriteActor,
 ) -> Result<Json<CommonResult<Vec<TreeHashItem>>>, ApiError> {
-    authorize_bot_code_read(&state, bot_ctx.as_ref().map(|Extension(c)| c), &query.path)?;
+    authorize_bot_code_read(
+        &state,
+        bot_ctx.as_ref().map(|Extension(c)| c),
+        actor.as_ref(),
+        &query.path,
+    )?;
     let path = std::path::Path::new(&query.path);
     let parent_path = path
         .parent()
@@ -486,7 +522,15 @@ async fn get_tree_dir_hash(
 async fn path_can_be_cloned(
     Query(query): Query<BlobContentQuery>,
     state: State<MonoApiServiceState>,
+    bot_ctx: Option<Extension<DelegatedBotContext>>,
+    MaybeWriteActor(actor): MaybeWriteActor,
 ) -> Result<Json<CommonResult<bool>>, ApiError> {
+    authorize_bot_code_read(
+        &state,
+        bot_ctx.as_ref().map(|Extension(c)| c),
+        actor.as_ref(),
+        &query.path,
+    )?;
     let path: PathBuf = query.path.clone().into();
     let import_dir = state.storage.config().monorepo.import_dir.clone();
     let res = if path.starts_with(&import_dir) {
@@ -520,8 +564,14 @@ async fn get_file_blame(
     Query(params): Query<BlameRequest>,
     State(state): State<MonoApiServiceState>,
     bot_ctx: Option<Extension<DelegatedBotContext>>,
+    MaybeWriteActor(actor): MaybeWriteActor,
 ) -> Result<Json<CommonResult<BlameResult>>, ApiError> {
-    authorize_bot_code_read(&state, bot_ctx.as_ref().map(|Extension(c)| c), &params.path)?;
+    authorize_bot_code_read(
+        &state,
+        bot_ctx.as_ref().map(|Extension(c)| c),
+        actor.as_ref(),
+        &params.path,
+    )?;
     let ref_name = if params.refs.is_empty() {
         None
     } else {
@@ -550,11 +600,13 @@ async fn get_file_blame(
 async fn preview_diff(
     state: State<MonoApiServiceState>,
     bot_ctx: Option<Extension<DelegatedBotContext>>,
+    MaybeWriteActor(actor): MaybeWriteActor,
     Json(payload): Json<DiffPreviewPayload>,
 ) -> Result<Json<CommonResult<DiffItemSchema>>, ApiError> {
     authorize_bot_code_read(
         &state,
         bot_ctx.as_ref().map(|Extension(c)| c),
+        actor.as_ref(),
         &payload.path,
     )?;
     let handler = state.api_handler(payload.path.as_ref()).await?;
@@ -766,18 +818,27 @@ fn authorize_review_push_repo(
     )
 }
 
-/// Shared delegated-bot authorization guard for all 8 `code:read` preview
-/// routes (`SPB-04`). Human requests (`bot_ctx == None`) keep `DEFER-CPS-04`
-/// behavior unchanged.
-fn authorize_bot_code_read(
+/// Authorize preview reads for delegated bots and human or anonymous callers.
+pub(crate) fn authorize_bot_code_read(
     state: &MonoApiServiceState,
     bot_ctx: Option<&DelegatedBotContext>,
+    actor: Option<&LoginUser>,
     target_path: &str,
 ) -> Result<(), ApiError> {
-    let Some(ctx) = bot_ctx else {
+    if let Some(ctx) = bot_ctx {
+        return authorize_delegated_bot_in_state(state, ctx, ActionEnum::ViewRepo, target_path);
+    }
+    if state.storage.config().monorepo.push_policy == PushPolicy::Trunk {
         return Ok(());
-    };
-    authorize_delegated_bot_in_state(state, ctx, ActionEnum::ViewRepo, target_path)
+    }
+    authorize_http_action(
+        state,
+        "User",
+        actor.map_or(ANONYMOUS_PRINCIPAL_ID, |user| user.username.as_str()),
+        ActionEnum::ViewRepo,
+        &GuardResource::Path(target_path.to_owned()),
+        &RequestScope::Unconstrained,
+    )
 }
 
 #[cfg(test)]
@@ -2313,6 +2374,7 @@ mod tests {
                 }),
                 State(state.clone()),
                 ext(),
+                MaybeWriteActor(None),
             )
             .await,
         );
@@ -2324,6 +2386,7 @@ mod tests {
                 }),
                 State(state.clone()),
                 ext(),
+                MaybeWriteActor(None),
             )
             .await,
         );
@@ -2335,6 +2398,7 @@ mod tests {
                 }),
                 State(state.clone()),
                 ext(),
+                MaybeWriteActor(None),
             )
             .await,
         );
@@ -2346,6 +2410,7 @@ mod tests {
                 }),
                 State(state.clone()),
                 ext(),
+                MaybeWriteActor(None),
             )
             .await,
         );
@@ -2357,6 +2422,7 @@ mod tests {
                 }),
                 State(state.clone()),
                 ext(),
+                MaybeWriteActor(None),
             )
             .await,
         );
@@ -2368,6 +2434,7 @@ mod tests {
                 }),
                 State(state.clone()),
                 ext(),
+                MaybeWriteActor(None),
             )
             .await,
         );
@@ -2383,6 +2450,7 @@ mod tests {
                 }),
                 State(state.clone()),
                 ext(),
+                MaybeWriteActor(None),
             )
             .await,
         );
@@ -2390,6 +2458,7 @@ mod tests {
             preview_diff(
                 State(state.clone()),
                 ext(),
+                MaybeWriteActor(None),
                 Json(DiffPreviewPayload {
                     path: file_path.to_string(),
                     content: "updated\n".to_string(),
@@ -2501,15 +2570,39 @@ mod tests {
             );
         }
 
-        // 6. Human read (bot_ctx = None) keeps DEFER-CPS-04 behavior unchanged (never 403).
+        let allowed_user = LoginUser {
+            username: "proj-a-maint".to_owned(),
+            ..Default::default()
+        };
+        let denied_user = LoginUser {
+            username: "proj-b-maint".to_owned(),
+            ..Default::default()
+        };
+        assert!(authorize_bot_code_read(&state, None, Some(&allowed_user), "/project/a").is_ok());
+        assert_eq!(
+            authorize_bot_code_read(&state, None, Some(&denied_user), "/project/a")
+                .unwrap_err()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        for mode in ["off", "shadow"] {
+            let other_temp = tempfile::tempdir().expect("temp dir");
+            let other_state = review_preview_state(other_temp.path(), mode, false).await;
+            assert!(
+                authorize_bot_code_read(&other_state, None, Some(&denied_user), "/project/a")
+                    .is_ok()
+            );
+        }
+
+        // 6. Anonymous reads must satisfy the same Cedar policy.
         for (route, status) in
             call_all_eight_code_read_statuses(&state, None, "/project/a", "/project/a/readme.txt")
                 .await
         {
-            assert_ne!(
+            assert_eq!(
                 status,
                 StatusCode::FORBIDDEN,
-                "human preview read must stay zero-regression on {route}"
+                "anonymous preview read must be denied on {route}"
             );
         }
     }

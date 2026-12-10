@@ -368,6 +368,7 @@ mod tests {
             username: Set(username.to_owned()),
             token: Set(token.to_owned()),
             created_at: Set(chrono::Utc::now().naive_utc()),
+            ..Default::default()
         }
         .insert(state.storage.user_storage().get_connection())
         .await
@@ -628,11 +629,11 @@ mod tests {
                     .await;
             }
 
-            // shadow: legacy-admin allowed on all 3; non-legacy root-admin still 403.
+            // Shadow mode uses live root-admin authorization.
             let (_t_sh, state_sh) =
                 admin_cedar_state("shadow", Some("legacy-admin"), Some(&acl)).await;
-            assert_all_allowed(state_sh.clone(), cookie.clone()).await;
-            assert_all_forbidden(
+            assert_all_forbidden(state_sh.clone(), cookie.clone()).await;
+            assert_all_allowed(
                 with_session_user(&state_sh, Some("root-admin")),
                 cookie.clone(),
             )

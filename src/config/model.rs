@@ -1153,6 +1153,15 @@ pub struct OAuthConfig {
     /// Session cookie names tried in order when introspecting browser sessions.
     #[serde(default = "default_session_cookie_names")]
     pub session_cookie_names: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_optional_admin_token")]
+    pub internal_admin_token: Option<secret::SecretString>,
+}
+
+fn deserialize_optional_admin_token<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<secret::SecretString>, D::Error> {
+    let value = Option::<secret::SecretString>::deserialize(deserializer)?;
+    Ok(value.filter(|token| !token.expose_secret().is_empty()))
 }
 
 fn default_session_cookie_names() -> Vec<String> {
@@ -1168,6 +1177,7 @@ impl Default for OAuthConfig {
             allowed_cors_origins: Vec::new(),
             website_api_base_url: String::new(),
             session_cookie_names: default_session_cookie_names(),
+            internal_admin_token: None,
         }
     }
 }

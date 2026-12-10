@@ -2,6 +2,7 @@ use std::collections::{HashMap, HashSet};
 
 use axum::{
     Json,
+    body::Bytes,
     extract::{Path, State},
     routing::get,
 };
@@ -182,10 +183,16 @@ async fn list_key(
     ))))
 }
 
+#[derive(Debug, Deserialize, ToSchema)]
+struct GenerateTokenRequest {
+    expires_in_days: Option<u32>,
+}
+
 /// Generate Token For http push
 #[utoipa::path(
     post,
     path = "/token/generate",
+    request_body = Option<GenerateTokenRequest>,
     responses(
         (status = 200, body = CommonResult<String>, content_type = "application/json")
     ),
@@ -194,8 +201,20 @@ async fn list_key(
 async fn generate_token(
     user: LoginUser,
     state: State<MonoApiServiceState>,
+    body: Bytes,
 ) -> Result<Json<CommonResult<String>>, ApiError> {
-    let res = state.user_stg().generate_token(user.username).await?;
+    let days = if body.is_empty() {
+        90
+    } else {
+        serde_json::from_slice::<GenerateTokenRequest>(&body)
+            .map_err(ApiError::bad_request)?
+            .expires_in_days
+            .unwrap_or(90)
+    };
+    let res = state
+        .user_stg()
+        .generate_token_with_expiry(user.username, days)
+        .await?;
     Ok(Json(CommonResult::success(Some(res))))
 }
 

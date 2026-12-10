@@ -311,6 +311,20 @@ impl EntityStore {
             && inner.user_groups.is_empty()
     }
 
+    pub fn usernames(&self) -> Vec<String> {
+        let Ok(inner) = self.inner.read() else {
+            return Vec::new();
+        };
+        inner
+            .users
+            .values()
+            .map(|user| {
+                let id: &str = user.euid().id().as_ref();
+                id.to_owned()
+            })
+            .collect()
+    }
+
     pub fn extract_admin_usernames(&self) -> HashSet<String> {
         const ADMIN_GROUP: &str = "UserGroup::\"admin\"";
 

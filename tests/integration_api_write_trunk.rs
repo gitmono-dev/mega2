@@ -3299,11 +3299,7 @@ fn api_write_outside_roots_path_policy() {
         ("/", "fu06-top", "new top-level directory under /"),
         ("/fu06-vendor", "lib", "path outside the roots"),
         ("/", "fu06\\top", "top-level name with a backslash"),
-        (
-            "/.cedar",
-            "fu06.txt",
-            "existing top-level entry outside root_dirs",
-        ),
+        ("/.cedar", "fu06.txt", "top-level entry outside root_dirs"),
     ] {
         let (status, json) = fu06_create(&case, path, name, path == "/");
         fu06_assert_not_allowed(status, &json, what);

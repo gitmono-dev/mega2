@@ -1,6 +1,6 @@
 use anyhow::{Result, anyhow};
 use axum::{
-    Json,
+    Extension, Json,
     body::Body,
     extract::{Path, Query, State},
     response::{IntoResponse, Response},
@@ -12,9 +12,10 @@ use crate::{
     api::{
         MonoApiServiceState,
         api_doc::SYSTEM_COMMON,
+        oauth::MaybeWriteActor,
         router::{
-            admin_router, artifacts_router, buck_router, cl_router, commit_router, gpg_router,
-            group_router, import_repo_router, merge_queue_router, preview_router,
+            admin_router, artifacts_router, buck_router, cedar_admin_router, cl_router,
+            commit_router, gpg_router, import_repo_router, merge_queue_router, preview_router,
             push_queue_router, repo_router, tag_router, traces_router, user_router, view_router,
             webhook_router,
         },
@@ -22,6 +23,7 @@ use crate::{
     ceres::{api_service::ApiHandler, model::git::TreeQuery},
     common::errors::{ApiError, MegaError},
     config::PushPolicy,
+    contract::policy::guard::bot_assertion::DelegatedBotContext,
 };
 
 /// Register the read-only traces API. Both trunk and review call this; the
@@ -71,8 +73,8 @@ pub(crate) fn review_routers(include_artifacts: bool) -> OpenApiRouter<MonoApiSe
         .merge(repo_router::routers())
         .merge(buck_router::routers())
         .merge(admin_router::routers())
+        .merge(cedar_admin_router::routers())
         .merge(artifacts_router::configured(include_artifacts))
-        .merge(group_router::routers())
         .merge(webhook_router::routers())
 }
 
@@ -145,7 +147,15 @@ async fn life_cycle_check() -> Result<impl IntoResponse, ApiError> {
 pub async fn get_blob_file(
     state: State<MonoApiServiceState>,
     Path(oid): Path<String>,
+    bot_ctx: Option<Extension<DelegatedBotContext>>,
+    MaybeWriteActor(actor): MaybeWriteActor,
 ) -> Result<Response, ApiError> {
+    preview_router::authorize_bot_code_read(
+        &state,
+        bot_ctx.as_ref().map(|Extension(c)| c),
+        actor.as_ref(),
+        "/",
+    )?;
     let api_handler = state.monorepo();
 
     let result = api_handler.get_raw_blob_by_hash(&oid).await;
@@ -167,7 +177,15 @@ pub async fn get_blob_file(
 pub async fn get_tree_file(
     state: State<MonoApiServiceState>,
     Query(query): Query<TreeQuery>,
+    bot_ctx: Option<Extension<DelegatedBotContext>>,
+    MaybeWriteActor(actor): MaybeWriteActor,
 ) -> Result<Response, ApiError> {
+    preview_router::authorize_bot_code_read(
+        &state,
+        bot_ctx.as_ref().map(|Extension(c)| c),
+        actor.as_ref(),
+        &query.path,
+    )?;
     let data = state
         .api_handler(query.path.as_ref())
         .await?
