@@ -1273,11 +1273,20 @@ pub fn ensure_git_cli_passwd_for_runtime_uid() {
     let container_id =
         running_git_cli_container_id().unwrap_or_else(|err| panic!("{GIT_CLI_UNAVAILABLE}: {err}"));
 
+    static CONFIGURED_CONTAINERS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let mut configured = CONFIGURED_CONTAINERS
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if configured.contains(&container_id) {
+        return;
+    }
+
     let mut id_cmd = docker_exec_base();
     id_cmd
         .arg(&container_id)
         .args(["sh", "-c", "printf '%s:%s' \"$(id -u)\" \"$(id -g)\""]);
-    let id_out = output_with_timeout(id_cmd, Duration::from_secs(15), "docker exec id");
+    let id_out = output_with_timeout(id_cmd, Duration::from_secs(30), "docker exec id");
     assert!(
         id_out.status.success(),
         "failed to read git-cli runtime uid/gid: {}",
@@ -1305,6 +1314,7 @@ pub fn ensure_git_cli_passwd_for_runtime_uid() {
         "failed to ensure passwd for git-cli uid {uid}: {}",
         String::from_utf8_lossy(&output.stderr)
     );
+    configured.insert(container_id);
 }
 
 fn git_cli_runtime_passwd_script(uid: &str, gid: &str) -> String {

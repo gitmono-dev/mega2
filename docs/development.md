@@ -394,18 +394,18 @@ cp .env.test.example .env.test
 
 ```text
 host git-lfs used by trunk LFS IT must be the pinned version
-  left: "git-lfs/3.8.0"
- right: "git-lfs/3.7.1"
+  left: "git-lfs/<宿主版本>"
+ right: "git-lfs/<钉住版本>"
 ```
 
 **原因**：测试要求两处 git-lfs 与钉住版本完全相等——宿主机的 `git lfs version`（`tests/integration_git_lfs.rs` 的 `assert_host_git_lfs_pinned`，PATH 优先 `~/.local/bin`），以及 compose `git-cli` runner 容器内的版本（`assert_pinned_git_lfs`）。宿主 git-lfs 由 Homebrew 自动升级后，与仓库钉住的版本不再一致。
 
-**解决**：钉住版本自 v0.40.13（2026-09-26）起为 `3.8.0`。以后宿主 git-lfs 再升级时，把钉住版本整体上调，而不是降级宿主：
+**解决**：当前钉住版本为 `3.8.1`。以后宿主 git-lfs 再升级时，把钉住版本整体上调，而不是降级宿主：
 
-1. 同步修改所有钉住位置：`tests/integration_git_lfs.rs` 的两处断言；`Dockerfile.git-cli` 与 `Dockerfile.git-smoke` 的 `GIT_LFS_VERSION` 和 amd64 / arm64 两个 `sha256`；两个 compose 文件的镜像标签与 healthcheck；[`test-infra.md`](./refactoring/test-infra.md) 的登记条目。注意 healthcheck 写成正则 `3[.]8[.]0`，按 `3.8.0` 字面搜索会漏掉。`sha256` 取自 GitHub release 的 asset digest（输出里已去掉 `sha256:` 前缀）：
+1. 同步修改所有钉住位置：`tests/integration_git_lfs.rs` 的两处断言；`Dockerfile.git-cli`、`Dockerfile.git-smoke` 与 `Dockerfile.interop-smoke` 的 `GIT_LFS_VERSION` 和 amd64 / arm64 两个 `sha256`；两个 compose 文件的镜像标签与 healthcheck；[`test-infra.md`](./refactoring/test-infra.md) 的登记条目。注意 healthcheck 写成正则 `3[.]8[.]1`，按 `3.8.1` 字面搜索会漏掉。`sha256` 取自 GitHub release 的 asset digest（输出里已去掉 `sha256:` 前缀）：
 
 ```bash
-version=3.8.0
+version=3.8.1
 gh api "repos/git-lfs/git-lfs/releases/tags/v${version}" \
   --jq '.assets[] | select(.name | test("^git-lfs-linux-(amd64|arm64)-")) | "\(.name) \(.digest | ltrimstr("sha256:"))"'
 ```

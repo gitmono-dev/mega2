@@ -2880,13 +2880,26 @@ fn integration_git_cli_authz_revoke_grant_immediate_effect() {
 
     // --- baseline: non-admin push denied under enforce ---
     let clone_name = "un16-clone";
+    let unauth_clone = git_cli::git_cli(
+        &env.case_dir,
+        &user_token,
+        &["clone", &remote_url, "un16-denied-clone"],
+    );
+    assert!(
+        !unauth_clone.status.success(),
+        "non-admin clone must be denied under enforce; status={:?}\nstdout:\n{}\nstderr:\n{}",
+        unauth_clone.status,
+        String::from_utf8_lossy(&unauth_clone.stdout),
+        String::from_utf8_lossy(&unauth_clone.stderr)
+    );
     git_cli::assert_git_success(
-        &git_cli::git_cli(
+        &git_cli::git_cli_as_user(
             &env.case_dir,
-            &user_token,
+            "benjamin_747",
+            &admin_token,
             &["clone", &remote_url, clone_name],
         ),
-        "clone as non-admin",
+        "clone baseline as admin",
     );
     let clone = env.case_dir.join(clone_name);
     let baseline_branch = format!("un16-baseline-{}", std::process::id());
@@ -3216,15 +3229,28 @@ fn integration_git_cli_authz_revoke_grant_immediate_effect() {
     let merge_status = merge_cl_via_api(port, &revoke_cl_link);
     assert_eq!(merge_status, 200, "revoke merge must succeed");
 
-    // --- revoke takes effect immediately: non-admin push denied again ---
-    // Fetch the merged main first (same stale-clone rationale as the grant push).
+    // --- revoke takes effect immediately: non-admin fetch and push denied ---
+    let revoked_fetch = git_cli::git_cli(
+        &env.case_dir,
+        &user_token,
+        &["-C", clone_name, "fetch", "origin"],
+    );
+    assert!(
+        !revoked_fetch.status.success(),
+        "revoked fetch must be denied after merge; status={:?}\nstdout:\n{}\nstderr:\n{}",
+        revoked_fetch.status,
+        String::from_utf8_lossy(&revoked_fetch.stdout),
+        String::from_utf8_lossy(&revoked_fetch.stderr)
+    );
+    // Fetch the merged main as admin before testing the revoked push.
     git_cli::assert_git_success(
-        &git_cli::git_cli(
+        &git_cli::git_cli_as_user(
             &env.case_dir,
-            &user_token,
+            "benjamin_747",
+            &admin_token,
             &["-C", clone_name, "fetch", "origin"],
         ),
-        "fetch new main after revoke merge",
+        "fetch new main as admin after revoke merge",
     );
     let revoked_branch = format!("un16-revoked-{}", std::process::id());
     git_cli::assert_git_success(

@@ -175,6 +175,7 @@ mod tests {
                 "config",
                 "debug",
                 "authz-audit",
+                "authz",
                 "path",
                 "import-repo",
                 "traces"

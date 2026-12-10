@@ -394,18 +394,18 @@ The two kinds of failure below have nothing to do with the code; they come from 
 
 ```text
 host git-lfs used by trunk LFS IT must be the pinned version
-  left: "git-lfs/3.8.0"
- right: "git-lfs/3.7.1"
+  left: "git-lfs/<host-version>"
+ right: "git-lfs/<pinned-version>"
 ```
 
 **Cause**: the tests require git-lfs in two places to exactly equal the pinned version: the host's `git lfs version` (`assert_host_git_lfs_pinned` in `tests/integration_git_lfs.rs`, with `~/.local/bin` first in PATH), and the version inside the compose `git-cli` runner container (`assert_pinned_git_lfs`). After Homebrew auto-upgrades the host git-lfs, it no longer matches the version pinned in the repo.
 
-**Fix**: since v0.40.13 (2026-09-26) the pinned version is `3.8.0`. When the host git-lfs is upgraded again, raise the pinned version everywhere instead of downgrading the host:
+**Fix**: the current pinned version is `3.8.1`. When the host git-lfs is upgraded again, raise the pinned version everywhere instead of downgrading the host:
 
-1. Update every pinned location together: the two assertions in `tests/integration_git_lfs.rs`; `GIT_LFS_VERSION` and the amd64 / arm64 `sha256` values in `Dockerfile.git-cli` and `Dockerfile.git-smoke`; the image tags and healthchecks in both compose files; the registration entry in [`test-infra.md`](./refactoring/test-infra.md). Note that the healthcheck is written as the regex `3[.]8[.]0`, so a literal search for `3.8.0` misses it. Take the `sha256` from the GitHub release asset digest (the output already strips the `sha256:` prefix):
+1. Update every pinned location together: the two assertions in `tests/integration_git_lfs.rs`; `GIT_LFS_VERSION` and the amd64 / arm64 `sha256` values in `Dockerfile.git-cli`, `Dockerfile.git-smoke`, and `Dockerfile.interop-smoke`; the image tags and healthchecks in both compose files; the registration entry in [`test-infra.md`](./refactoring/test-infra.md). Note that the healthcheck is written as the regex `3[.]8[.]1`, so a literal search for `3.8.1` misses it. Take the `sha256` from the GitHub release asset digest (the output already strips the `sha256:` prefix):
 
 ```bash
-version=3.8.0
+version=3.8.1
 gh api "repos/git-lfs/git-lfs/releases/tags/v${version}" \
   --jq '.assets[] | select(.name | test("^git-lfs-linux-(amd64|arm64)-")) | "\(.name) \(.digest | ltrimstr("sha256:"))"'
 ```

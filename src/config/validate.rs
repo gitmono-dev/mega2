@@ -3855,7 +3855,7 @@ mod tests {
         validate_monorepo_config(&config.monorepo)
             .expect("single-component names with dots or inner spaces are valid");
 
-        // The reserved list must match what init_trees actually adds.
+        // The historical .cedar name stays reserved even though it is no longer seeded.
         let (_, _, root) = crate::jupiter::utils::converter::init_trees(&config.monorepo);
         for item in &root.tree_items {
             assert!(
@@ -3866,9 +3866,11 @@ mod tests {
             );
         }
         for reserved in INIT_ROOT_RESERVED_NAMES {
-            assert!(
-                root.tree_items.iter().any(|item| item.name == reserved),
-                "reserved name {reserved:?} is not added by init_trees"
+            let seeded = root.tree_items.iter().any(|item| item.name == reserved);
+            assert_eq!(
+                seeded,
+                reserved != ".cedar",
+                "unexpected initialization for reserved name {reserved:?}"
             );
         }
     }

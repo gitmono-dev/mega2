@@ -165,7 +165,7 @@ RustFS 使用本页固定镜像、公开测试凭据及 `mega2` 桶，端点来�
   - CI git-lfs 固定版本：`3.7.1`（runner 机器未预装；由 `Install and pin git / git-lfs` 步骤按此 pin 下载固定 GitHub release 制品自动安装）
   实际 `git --version` / `git lfs version` 解析出的版本号必须与上述 pin 完全相等，否则 job 失败；
   两个版本输出写入 `$GITHUB_STEP_SUMMARY`。
-- 本机宿主 git-lfs（现状，2026-09-26）：`tests/integration_git_lfs.rs` 的 `assert_host_git_lfs_pinned`（PATH 优先 `~/.local/bin`）断言宿主 git-lfs 为 `git-lfs/3.8.0`（只断言 git-lfs，不断言宿主 git 的版本）。这是上文「宿主 git 只作本地实验、不作固定版本门」的例外：`integration_git_lfs` 的 trunk LFS 与 storage-events 用例直接调用宿主 git / git-lfs。
+- 本机宿主 git-lfs（当前 pin）：`tests/integration_git_lfs.rs` 的 `assert_host_git_lfs_pinned`（PATH 优先 `~/.local/bin`）断言宿主 git-lfs 为 `git-lfs/3.8.1`（只断言 git-lfs，不断言宿主 git 的版本）。这是上文「宿主 git 只作本地实验、不作固定版本门」的例外：`integration_git_lfs` 的 trunk LFS 与 storage-events 用例直接调用宿主 git / git-lfs。
 - 升级镜像 tag / digest 或 pin 值必须是显式 PR 动作，并同步更新登记条目。
 
 ## 已登记服务
@@ -196,15 +196,15 @@ RustFS 使用本页固定镜像、公开测试凭据及 `mega2` 桶，端点来�
 
 git-cli 固定版本: `git version 2.49.1`
 
-git-cli runner git-lfs 固定版本: `git-lfs/3.8.0`（GM-05 起随镜像内置；healthcheck 断言前缀；2026-09-26 由 `3.7.1` 升级，与 `assert_host_git_lfs_pinned` 断言的宿主 pin 同步）
+git-cli runner git-lfs 固定版本: `git-lfs/3.8.1`（GM-05 起随镜像内置；healthcheck 断言前缀；此前从 `3.7.1` 升级，现与 `assert_host_git_lfs_pinned` 断言的宿主 pin 同步）
 
 | 项 | 值 |
 |---|---|
 | 服务名 | `git-cli` |
-| 镜像 | `mega2-git-cli:3.8.0`（本地构建，`build: Dockerfile.git-cli`，GM-05 起）。基底为原登记的固定 digest `alpine/git:v2.49.1@sha256:c0280cf9572316299b08544065d3bf35db65043d5e3963982ec50647d2746e26`，叠加 sha256 校验安装的 git-lfs `3.8.0` 与 `gitcli`（uid 1000）用户；无 `latest`，git pin 不变 |
+| 镜像 | `mega2-git-cli:3.8.1`（本地构建，`build: Dockerfile.git-cli`，GM-05 起）。基底为原登记的固定 digest `alpine/git:v2.49.1@sha256:c0280cf9572316299b08544065d3bf35db65043d5e3963982ec50647d2746e26`，叠加 sha256 校验安装的 git-lfs `3.8.1` 与 `gitcli`（uid 1000）用户；无 `latest`，git pin 不变 |
 | 固定版本字符串 | 见上文 `git-cli 固定版本`（容器内 `git --version` 必须与该字符串完全相等）；`git lfs version` 输出必须以上文 git-lfs pin 前缀开头 |
 | 端口 | 无独立端口映射；经 `host.docker.internal` 访问宿主 `127.0.0.1` 高位端口 |
-| healthcheck | `CMD-SHELL git --version >/dev/null && git lfs version \| grep -q '^git-lfs/3[.]8[.]0 '`（见 `docker/docker-compose.test.yml`） |
+| healthcheck | `CMD-SHELL git --version >/dev/null && git lfs version \| grep -q '^git-lfs/3[.]8[.]1 '`（见 `docker/docker-compose.test.yml`） |
 | entrypoint / init | `entrypoint: ["sleep","infinity"]`（常驻供 `exec`）；`init: true`（回收 exec 超时包装器遗留的 git/ssh 子进程，GM-08 起） |
 | 网络 | **加入 `networks.default`**；`extra_hosts: host.docker.internal:host-gateway`。Harness 将 git remote URL 映射为 `http://host.docker.internal:<port>/`（容器 runner）或 `127.0.0.1`（宿主机 opt-in runner）；宿主侧 curl/TcpStream 仍用 loopback（ADR-IT-01 修订） |
 | 卷 / 工作目录 | 挂载共享宿主路径 `${MEGA2_IT_GIT_WORKDIR:-/tmp/mega2-git}` → 容器 `/work`（`working_dir: /work`）。**启栈前应由宿主机预创建且对测试 UID 可写**（推荐 `mkdir -p "$dir" && chmod 1777 "$dir"`）。若缺失，Docker 可能以 `root:root` 自动建目录，导致后续未提权进程 `EACCES`；`./scripts/dev-test.sh up-full` 会在 `--profile git up` 前 mkdir（历史上的 CI `validate-config` 也如此，见「CI 入口」）。该路径跨用例可见；用例只在其下自建**子目录**并清理。相对路径按 compose 文件所在目录（仓库根）解析，与 harness `git_cli_workdir()` 对齐（不以 `bin/` CWD 为准）。**`MEGA2_IT_GIT_WORKDIR` 仅在容器创建时解析**：改根路径必须用同一环境变量值执行 `docker compose -p mega2-it -f docker/docker-compose.test.yml up -d --force-recreate git-cli`（或整栈 recreate）；已在跑的栈上事后 `export` 新值不会改挂载 |
@@ -222,15 +222,15 @@ git-cli runner git-lfs 固定版本: `git-lfs/3.8.0`（GM-05 起随镜像内置�
 
 git-smoke 固定版本: `git version 2.49.1`（与 git-cli 同基底）
 
-git-smoke runner git-lfs 固定版本: `git-lfs/3.8.0`
+git-smoke runner git-lfs 固定版本: `git-lfs/3.8.1`
 
 | 项 | 值 |
 |---|---|
 | 服务名 | `git-smoke` |
-| 镜像 | `mega2-git-smoke:3.8.0`（本地构建，`build: Dockerfile.git-smoke`）。基底为固定 digest `alpine/git:v2.49.1@sha256:c0280cf9572316299b08544065d3bf35db65043d5e3963982ec50647d2746e26`，叠加 sha256 校验安装的 git-lfs `3.8.0`、`bash`（smoke 脚本需要）、`postgresql-client`（psql 用于 seed access_token）与 `ripgrep`（脚本 ref 断言）；无 `latest`，git pin 不变 |
+| 镜像 | `mega2-git-smoke:3.8.1`（本地构建，`build: Dockerfile.git-smoke`）。基底为固定 digest `alpine/git:v2.49.1@sha256:c0280cf9572316299b08544065d3bf35db65043d5e3963982ec50647d2746e26`，叠加 sha256 校验安装的 git-lfs `3.8.1`、`bash`（smoke 脚本需要）、`postgresql-client`（psql 用于 seed access_token）与 `ripgrep`（脚本 ref 断言）；无 `latest`，git pin 不变 |
 | 固定版本字符串 | 见上文 `git-smoke 固定版本`（容器内 `git --version` 必须与该字符串完全相等）；`git lfs version` 输出必须以上文 git-lfs pin 前缀开头 |
 | 端口 | 无独立端口映射；通过 `networks.default` 访问 `mega2:8000` |
-| healthcheck | `CMD-SHELL git --version >/dev/null && git lfs version \| grep -q '^git-lfs/3[.]8[.]0 '`（见 `docker/docker-compose.test.yml`） |
+| healthcheck | `CMD-SHELL git --version >/dev/null && git lfs version \| grep -q '^git-lfs/3[.]8[.]1 '`（见 `docker/docker-compose.test.yml`） |
 | entrypoint / init | `entrypoint: ["/bin/bash","-c","exec sleep infinity"]`（常驻供 `exec`）；`init: true` |
 | 网络 | **加入 `networks.default`**（与 `git-cli` 相同 bridge；`git-smoke` 访问 compose 内 `mega2` DNS 名） |
 | 卷 / 工作目录 | 挂载共享宿主路径 `${MEGA2_IT_GIT_WORKDIR:-/tmp/mega2-git}` → 容器 `/work`（`working_dir: /work`）；另以只读挂载 mega2 仓库根 → `/repo`（供 `scripts/git_protocol_smoke.sh` 在容器内执行） |
@@ -252,7 +252,7 @@ interop-smoke libra 版本: 构建时 libra.tools 最新 stable（镜像内 `/et
 | 项 | 值 |
 |---|---|
 | 服务名 | `interop-smoke` |
-| 镜像 | `mega2-interop-smoke:local`（本地构建，`build: Dockerfile.interop-smoke`）。`base` 阶段为固定 digest 的 `debian:trixie-slim`（glibc 2.41，libra 官方二进制要求 ≥ 2.39）+ bash / curl / git / jq / openssh-client / openssl / ripgrep / shellcheck / socat，git-lfs `3.8.0` 与 oras `1.3.4` 按固定 sha256 校验；最终阶段用 libra.tools 官方安装器（`LIBRA_REQUIRE_CHECKSUM=1`）安装 libra |
+| 镜像 | `mega2-interop-smoke:local`（本地构建，`build: Dockerfile.interop-smoke`）。`base` 阶段为固定 digest 的 `debian:trixie-slim`（glibc 2.41，libra 官方二进制要求 ≥ 2.39）+ bash / curl / git / jq / openssh-client / openssl / ripgrep / shellcheck / socat，git-lfs `3.8.1` 与 oras `1.3.4` 按固定 sha256 校验；最终阶段用 libra.tools 官方安装器（`LIBRA_REQUIRE_CHECKSUM=1`）安装 libra |
 | 端口 | 无宿主端口映射。容器内以 socat 建三条只绑定 `127.0.0.1` 的环回中继：`9000 → mega2:8000`、`2222 → mega2:2222`、`29000 → rustfs:9000`，使 runner 看到与宿主机相同的地址（libra 只对 https 或环回地址附带凭据；presigned URL 签名主机为 `127.0.0.1:29000`） |
 | healthcheck | 三条中继均可达：`curl` 拉 `http://127.0.0.1:9000/api/openapi.json`、`curl` 访问 `http://127.0.0.1:29000/`、`ssh-keyscan -p 2222 127.0.0.1` |
 | entrypoint / init | `command` 启动三个 socat 后 `exec sleep infinity`（常驻供 `exec`）；`init: true` |

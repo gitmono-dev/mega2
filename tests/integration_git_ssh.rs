@@ -2353,14 +2353,43 @@ fn integration_git_ssh_enforce_rejects_unauthorized_push() {
     const _: &str = "ssh_push_uses_check_push_permission_three_state_gate";
 
     let env = GitSshEnv::new();
-    let (mut service, ssh_port, _stdout_path, stderr_path, git_ssh, remote) =
-        prepare_authenticated_ssh_multi(&env, "enforce");
+    let (mut service, http_port, ssh_port, _stdout_path, stderr_path, git_ssh, remote) =
+        prepare_authenticated_ssh_multi_with_http(&env, "enforce");
     let service_pid = service.pid();
+    git_cli::write_git_askpass(&env.case_dir.join("git-askpass.sh"));
+    let admin_token = git_cli::resolve_seed_token();
+    git_cli::seed_access_token(&env.database.db_url, "benjamin_747", &admin_token);
+    let http_remote = git_cli::mega2_http_repo_url(http_port);
 
     let clone_name = "un03-enforce-clone";
+    let unauth_clone = git_cli::git_cli_ssh(
+        &env.case_dir,
+        &git_ssh,
+        &["clone", &remote, "un03-enforce-denied-clone"],
+    );
+    assert!(
+        !unauth_clone.status.success(),
+        "non-admin SSH clone must be denied under enforce; status={:?}\nstdout:\n{}\nstderr:\n{}",
+        unauth_clone.status,
+        String::from_utf8_lossy(&unauth_clone.stdout),
+        String::from_utf8_lossy(&unauth_clone.stderr)
+    );
     git_cli::assert_git_success(
-        &git_cli::git_cli_ssh(&env.case_dir, &git_ssh, &["clone", &remote, clone_name]),
-        "clone before enforce push",
+        &git_cli::git_cli_as_user(
+            &env.case_dir,
+            "benjamin_747",
+            &admin_token,
+            &["clone", &http_remote, clone_name],
+        ),
+        "clone baseline over HTTP as admin",
+    );
+    git_cli::assert_git_success(
+        &git_cli::git_cli_ssh(
+            &env.case_dir,
+            &git_ssh,
+            &["-C", clone_name, "remote", "set-url", "origin", &remote],
+        ),
+        "switch baseline remote to SSH",
     );
     let clone = env.case_dir.join(clone_name);
     let branch = format!("un03-enforce-{}", std::process::id());
@@ -2596,9 +2625,34 @@ fn integration_git_ssh_authz_grant_immediate_effect() {
 
     // --- baseline: the SSH user is not an admin, so `enforce` denies its push ---
     let clone_name = "un16-ssh-clone";
+    let unauth_clone = git_cli::git_cli_ssh(
+        &env.case_dir,
+        &git_ssh,
+        &["clone", &remote, "un16-ssh-denied-clone"],
+    );
+    assert!(
+        !unauth_clone.status.success(),
+        "non-admin SSH clone must be denied before grant; status={:?}\nstdout:\n{}\nstderr:\n{}",
+        unauth_clone.status,
+        String::from_utf8_lossy(&unauth_clone.stdout),
+        String::from_utf8_lossy(&unauth_clone.stderr)
+    );
     git_cli::assert_git_success(
-        &git_cli::git_cli_ssh(&env.case_dir, &git_ssh, &["clone", &remote, clone_name]),
-        "SSH clone before grant",
+        &git_cli::git_cli_as_user(
+            &env.case_dir,
+            "benjamin_747",
+            &admin_token,
+            &["clone", &http_remote, clone_name],
+        ),
+        "clone baseline over HTTP as admin",
+    );
+    git_cli::assert_git_success(
+        &git_cli::git_cli_ssh(
+            &env.case_dir,
+            &git_ssh,
+            &["-C", clone_name, "remote", "set-url", "origin", &remote],
+        ),
+        "switch baseline remote to SSH",
     );
     let clone = env.case_dir.join(clone_name);
     for (key, value) in [
