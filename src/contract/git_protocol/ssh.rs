@@ -2762,14 +2762,15 @@ mod tests {
 
     #[tokio::test]
     async fn ssh_new_client_does_not_clone_prepopulated_authentication() {
-        use russh::keys::ssh_encoding::Decode;
+        use russh::keys::ssh_encoding::{Decode, Decoder};
 
         let dir = tempfile::TempDir::new().expect("temp dir");
         let mut prototype = ssh_server_with_git(dir.path(), token_git_config(true)).await;
         prototype.authenticated_user = Some("old-display-user".to_owned());
         prototype.authenticated_credential = Some(prepopulated_static_credential());
         let encoded = 17_u32.to_be_bytes();
-        let channel = ChannelId::decode(&mut encoded.as_slice()).expect("test channel ID");
+        let mut decoder = Decoder::new(encoded.as_slice()).expect("test channel decoder");
+        let channel = ChannelId::decode(&mut decoder).expect("test channel ID");
         prototype.v2_channels.insert(channel, true);
         prototype
             .channels
