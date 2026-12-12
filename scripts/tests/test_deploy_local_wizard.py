@@ -6,6 +6,7 @@ import pty
 import select
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -26,7 +27,7 @@ run_py() {
 docker() {
   case "$1 $2" in
     'ps -aq') if [[ "$WIZARD_EXISTING" == 1 ]]; then echo container; fi ;;
-    'volume ls') if [[ "$WIZARD_EXISTING" == 1 ]]; then echo test-volume; fi ;;
+    'volume ls') if [[ "$WIZARD_EXISTING" == 1 && "${WIZARD_NAMED_VOLUMES:-1}" == 1 ]]; then echo test-volume; fi ;;
     'volume inspect') return 1 ;;
     *) echo "Unexpected Docker operation: $*" >&2; return 1 ;;
   esac
@@ -123,14 +124,80 @@ class WizardTests(unittest.TestCase):
         self.storage = ROOT / f"{PLATFORM}-storage-only-compose.yml"
 
     def run_ui(self, arg, keys, **opts):
+        auto_confirm = opts.pop("auto_confirm", True)
+        if auto_confirm:
+            expanded = []
+            english = opts.get("language") == "en"
+            prompts = (["Confirm image settings?", "Confirm application settings?", "Confirm volume settings?"]
+                       if english else ["确认镜像设置？", "确认应用设置？", "确认数据卷设置？"])
+            for prompt, key in keys:
+                expanded.append((prompt, key))
+                if prompt in ("部署设置", "Deployment settings") and key.strip() in ("", "1"):
+                    expanded.extend((item, "\n") for item in prompts)
+            keys = expanded
         result = run_terminal(self.work, arg, keys, **opts)
         self.assertFalse((self.work / "state").exists(), "pending choices wrote deployment state")
         return result
+
+    def test_postgres_healthcheck_uses_tcp_and_requires_query_success(self):
+        import json as _json
+        fake_bin = self.work / "bin"
+        fake_bin.mkdir()
+        fake_psql = fake_bin / "psql"
+        fake_psql.write_text("#!/bin/sh\n"
+            "[ \"$*\" = '-h 127.0.0.1 -U test-user -d test-db -c SELECT 1' ] || exit 12\n"
+            "[ \"$PGPASSWORD\" = test-password ] || exit 13\n"
+            "exit \"$FAKE_PSQL_EXIT\"\n")
+        fake_psql.chmod(0o755)
+        env = dict(os.environ, PATH=str(fake_bin), POSTGRES_USER="test-user", POSTGRES_DB="test-db",
+                   POSTGRES_PASSWORD="test-password")
+        for platform in ("macos-orbstack", "linux"):
+            for mode in ("megaui", "storage-only"):
+                with self.subTest(platform=platform, mode=mode):
+                    config = subprocess.check_output(
+                        ["docker", "compose", "-f", str(ROOT / f"{platform}-{mode}-compose.yml"),
+                         "config", "--format", "json"], text=True)
+                    kind, command = _json.loads(config)["services"]["postgres"]["healthcheck"]["test"]
+                    self.assertEqual(kind, "CMD-SHELL")
+                    command = command.replace("$$", "$")
+                    self.assertEqual(subprocess.run(["/bin/sh", "-c", command], env=dict(env, FAKE_PSQL_EXIT="0")).returncode, 0)
+                    self.assertNotEqual(subprocess.run(["/bin/sh", "-c", command], env=dict(env, FAKE_PSQL_EXIT="42")).returncode, 0)
 
     def test_defaults_from_explicit_file(self):
         result = self.run_ui(self.web, [("部署设置", "\n"), ("是否启用 Mega2 OCI Registry", "\n"), ("是否启用 Artifact 存储", "\n"), ("哪些设备可以连接", "\n"), ("应用这些设置", "\n")])
         self.assertIn("APPLY megaui local create genedna/mega2:latest always", result)
         self.assertEqual([result.index(f"{i} / 3") for i in (1, 2, 3)], sorted(result.index(f"{i} / 3") for i in (1, 2, 3)))
+
+    def test_required_confirmations_and_volume_edit(self):
+        import json as _json
+        root = self.work / "data"
+        result = self.run_ui(self.web, [
+            ("部署设置", "\n"), ("确认镜像设置？", "\n"),
+            ("确认应用设置？", "\n"), ("确认数据卷设置？", "2\n"),
+            ("数据卷宿主机目录", "2\n"), ("数据卷宿主机根目录", str(root) + "\n"),
+            ("数据卷宿主机目录", "\n"), ("确认数据卷设置？", "\n"),
+            ("是否启用 Mega2 OCI Registry", "\n"), ("是否启用 Artifact 存储", "\n"),
+            ("哪些设备可以连接", "\n"), ("应用这些设置", "\n"),
+        ], auto_confirm=False)
+        prompts = ["确认镜像设置？", "确认应用设置？", "确认数据卷设置？",
+                   "是否启用 Mega2 OCI Registry", "是否启用 Artifact 存储", "哪些设备可以连接", "应用这些设置"]
+        self.assertEqual([result.index(p) for p in prompts], sorted(result.index(p) for p in prompts))
+        self.assertIn(str(root / "rustfs"), result)
+        line = next(l for l in result.splitlines() if l.startswith("APPLY_VOLUMES="))
+        volumes = _json.loads(line.split("=", 1)[1])
+        for service in ("rustfs", "postgres", "redis", "mega2"):
+            self.assertEqual(volumes[service][0]["source"], str(root / service))
+            self.assertEqual(volumes[service][0]["type"], "bind")
+
+    def test_volume_confirmation_can_return_and_cancel(self):
+        result = self.run_ui(self.storage, [
+            ("部署设置", "\n"), ("确认镜像设置？", "\n"), ("确认应用设置？", "\n"),
+            ("确认数据卷设置？", "3\n"), ("部署设置", "\n"),
+            ("确认镜像设置？", "\n"), ("确认应用设置？", "\n"),
+            ("确认数据卷设置？", "q\n"),
+        ], auto_confirm=False)
+        self.assertNotIn("是否启用 Mega2 OCI Registry", result)
+        self.assertNotIn("APPLY ", result)
 
     def test_english_wizard_and_details(self):
         result = self.run_ui(self.web, [
@@ -247,9 +314,67 @@ class WizardTests(unittest.TestCase):
         self.assertIn("https://mega.example:9444", result)
         self.assertIn("APPLY megaui external create genedna/mega2:latest always 9444 mega.example nginx:custom", result)
 
+    def test_external_defaults_to_private_domain(self):
+        result = self.run_ui(self.web, [
+            ("部署设置", "\n"), ("是否启用 Mega2 OCI Registry", "\n"),
+            ("是否启用 Artifact 存储", "\n"), ("哪些设备可以连接", "2\n"),
+            ("本机 IPv4 地址", "\n"), ("访问域名", "\n"),
+            ("自定义 Nginx 对外端口", "\n"), ("应用这些设置", "\n"),
+        ])
+        self.assertIn("https://workspace.mega2.internal:8443", result)
+        self.assertIn("workspace.mega2.internal 解析到 192.0.2.9", result)
+        self.assertIn("安装程序不会自动配置解析", result)
+        self.assertIn("9443 workspace.mega2.internal nginx:stable-alpine", result)
+
+    def test_external_can_explicitly_keep_ip_when_returning(self):
+        result = self.run_ui(self.web, [
+            ("部署设置", "\n"), ("是否启用 Mega2 OCI Registry", "\n"),
+            ("是否启用 Artifact 存储", "\n"), ("哪些设备可以连接", "2\n"),
+            ("本机 IPv4 地址", "\n"), ("访问域名", "-\n"),
+            ("自定义 Nginx 对外端口", "\n"), ("应用这些设置", "2\n"),
+            ("哪些设备可以连接", "\n"), ("本机 IPv4 地址", "\n"),
+            ("访问域名", "\n"), ("自定义 Nginx 对外端口", "\n"),
+            ("应用这些设置", "\n"),
+        ])
+        self.assertIn("https://192.0.2.9:8443", result)
+        self.assertIn("9443  nginx:stable-alpine", result)
+
     def test_cancel_rebuild_by_default(self):
         result = self.run_ui(self.storage, [("部署设置", "\n"), ("是否启用 Mega2 OCI Registry", "\n"), ("是否启用 Artifact 存储", "\n"), ("哪些设备可以连接", "\n"), ("应用这些设置", "\n")], existing=True)
         self.assertRegex(result, r"数据卷 +保留")
+        self.assertNotIn("APPLY ", result)
+
+    def test_existing_bind_mounts_are_treated_as_kept_data(self):
+        data_root = self.work / "existing-data"
+        data_root.mkdir()
+        result = self.run_ui(self.web, [
+            ("部署设置", "\n"), ("是否启用 Mega2 OCI Registry", "\n"),
+            ("是否启用 Artifact 存储", "\n"), ("哪些设备可以连接", "\n"),
+            ("应用这些设置", "\n"),
+        ], existing=True, extra_env={"WIZARD_NAMED_VOLUMES": "0", "MEGA2_DATA_DIR": str(data_root)})
+        self.assertRegex(result, r"数据卷 +保留")
+        self.assertIn(str(data_root / "postgres"), result)
+        self.assertNotIn("APPLY ", result)
+
+    def test_saved_bind_mounts_are_kept_without_existing_containers(self):
+        import json as _json
+        project = next(line.split(":", 1)[1].strip() for line in self.web.read_text().splitlines()
+                       if line.startswith("name:"))
+        saved = self.work / "state" / "secrets" / project / "deploy-local.compose.yml"
+        saved.parent.mkdir(parents=True)
+        data_root = self.work / "existing-data"
+        services = {name: {"volumes": [{"type": "bind", "source": str(data_root / name), "target": target}]}
+                    for name, target in (("rustfs", "/data"), ("postgres", "/var/lib/postgresql"),
+                                         ("redis", "/data"), ("mega2", "/var/lib/mega2"))}
+        saved.write_text(_json.dumps({"services": services}))
+        result = run_terminal(self.work, self.web, [
+            ("部署设置", "\n"), ("确认镜像设置？", "\n"), ("确认应用设置？", "\n"),
+            ("确认数据卷设置？", "\n"), ("是否启用 Mega2 OCI Registry", "\n"),
+            ("是否启用 Artifact 存储", "\n"), ("哪些设备可以连接", "\n"),
+            ("应用这些设置", "q\n"),
+        ])
+        self.assertRegex(result, r"数据卷 +保留")
+        self.assertIn(str(data_root / "postgres"), result)
         self.assertNotIn("APPLY ", result)
 
     def test_failed_wipe_confirmation_preserves_volumes(self):
@@ -260,7 +385,7 @@ class WizardTests(unittest.TestCase):
     def test_change_stack_then_quit_from_access(self):
         result = self.run_ui(None, [("选择部署内容", "\n"), ("部署设置", "5\n"), ("选择部署内容", "2\n"),
             ("切换部署内容将放弃", "2\n"), ("部署设置", "\n"), ("是否启用 Mega2 OCI Registry", "\n"), ("是否启用 Artifact 存储", "\n"), ("哪些设备可以连接", "q\n")])
-        self.assertIn("Git 存储  ·", result)
+        self.assertIn("Mega2 存储服务  ·", result)
         self.assertNotIn("APPLY ", result)
 
     def test_english_custom_volume_directories(self):
@@ -380,12 +505,12 @@ class WizardTests(unittest.TestCase):
     def test_storage_only_ssh_opt_in_keeps_receive_pack_false(self):
         result = self.run_ui(self.storage, [
             ("部署设置", "3\n"),
-            ("Git 存储应用设置", "3\n"),
+            ("Mega2 存储服务设置", "3\n"),
             ("Git SSH 服务配置", "2\n"),
             ("Git SSH 服务配置", "3\n"),
             ("SSH 端口（1024–65535）", "2227\n"),
             ("Git SSH 服务配置", "1\n"),
-            ("Git 存储应用设置", "1\n"),
+            ("Mega2 存储服务设置", "1\n"),
             ("部署设置", "\n"),
             ("是否启用 Mega2 OCI Registry", "\n"),
             ("是否启用 Artifact 存储", "\n"),

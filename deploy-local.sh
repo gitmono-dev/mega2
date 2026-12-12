@@ -3916,7 +3916,7 @@ YAML
   if ! tui_run docker_compose "${up_args[@]}"; then
     EXTRA_BOOTSTRAP_COMPOSE=""
     if [[ "$MODE" == megaui ]]; then
-      fail_with_logs "启动失败。" "Startup failed." mega2 megaui-next megaui-collab
+      fail_with_logs "启动失败。" "Startup failed." website-db-init postgres mega2 megaui-next megaui-collab
     fi
     fail_with_logs "启动失败。" "Startup failed." mega2
   fi
@@ -4027,6 +4027,9 @@ print_install_summary() {
     [[ -z "$GW_WEB" ]] || cells+=("$(ui_text "网页" "Web")" "url:https://${host}:${GW_WEB}/en/signin")
     cells+=("Git/API" "url:https://${host}:${GW_GIT}" "$(ui_text "对象" "Objects")" "url:https://${host}:${GW_S3}")
     [[ -z "${GW_SSH:-}" ]] || cells+=("Git SSH" "url:ssh://git@${host}:${GW_SSH}/project")
+    if [[ -n "$DOMAIN" ]]; then
+      cells+=("DNS / hosts" "$(ui_text "${DOMAIN} → ${BIND_IP}（需自行配置）" "${DOMAIN} → ${BIND_IP} (configure on clients)")")
+    fi
     cells+=("$(ui_text "CA 证书" "CA certificate")" "$(tui_path "$GATEWAY_DIR/ca/ca.crt")")
     if [[ -n "${GW_FINGERPRINT:-}" ]]; then
       cells+=("SHA-256" "dim:${GW_FINGERPRINT:0:48}")
@@ -4219,6 +4222,10 @@ ask_access() {
     if error=$(run_py validate-address "$BIND_IP" "$PROMPT_REPLY" 2>&1); then DOMAIN=$PROMPT_REPLY; break; fi
     prompt_invalid "$error" "$error"
   done
+  if [[ -n "$DOMAIN" ]]; then
+    ui_note "请在每台访问设备的 DNS 或 hosts 中将 ${DOMAIN} 解析到 ${BIND_IP}；安装程序不会自动配置解析。" \
+      "Configure DNS or hosts on each client to resolve ${DOMAIN} to ${BIND_IP}; the installer does not configure name resolution."
+  fi
   if ask_yes "$(ui_text "自定义 Nginx 对外端口？" "Customize external Nginx ports?")"; then
     if [[ "$MODE" == megaui ]]; then ask_tls_port PREFERRED_WEB "$(ui_text "网页 HTTPS" "Web HTTPS")" 8443; fi
     ask_tls_port PREFERRED_GIT "Git/API HTTPS" 9443
@@ -4312,8 +4319,8 @@ ask_deploy_mode() {
   local selected=0
   [[ "${MODE:-}" != storage ]] || selected=1
   setup_menu "$(ui_text "选择部署内容" "Choose what to deploy")" "$selected" \
-    "$(ui_text "MegaUI 工作区 · 代码、评审与文档" "MegaUI workspace · code, reviews and documents")" \
-    "$(ui_text "Git 存储 · Git、LFS 与制品" "Git storage · Git, LFS and artifacts")"
+    "$(ui_text "包含 MegaUI Web 工作区 · Mega2 存储服务 + Web 工作区" "Include MegaUI Web workspace · Mega2 storage + Web UI")" \
+    "$(ui_text "仅部署 Mega2 存储服务 · 代码、镜像、LFS 与制品" "Mega2 storage services only · Git, OCI images, LFS and artifacts")"
   if [[ "$MENU_CHOICE" == 1 ]]; then CHOSEN_MODE=megaui; else CHOSEN_MODE=storage; fi
 }
 
@@ -4518,7 +4525,7 @@ gateway_self_test() {
       settings="$TMP_DIR/base.json"; json="$TMP_DIR/nginx.json"; out="$TMP_DIR/merged.json"
       docker compose -f "$file" config --format json >"$settings"
       run_py audit-bindings "$settings"
-      run_py gateway "$settings" "$json" "$state" "$sample_ip" mega.example.test 8443 9443 10443 2>"$TMP_DIR/ssl.err" || {
+      run_py gateway "$settings" "$json" "$state" "$sample_ip" workspace.mega2.internal 8443 9443 10443 2>"$TMP_DIR/ssl.err" || {
         cat "$TMP_DIR/ssl.err" >&2; fail "TLS gateway: $platform $mode";
       }
       docker compose -f "$file" -f "$json" config --format json >"$out"
@@ -4531,7 +4538,7 @@ nginx = services["nginx"]
 config = Path(nginx["volumes"][0]["source"]).read_text()
 assert "ssl_certificate_key" in config and "location = /_mega_gateway_health" in config
 assert all("/ca/" not in mount["source"] for mount in nginx["volumes"])
-assert services["mega2"]["environment"]["MEGA_HTTP__PUBLIC_BASE_URL"] == "https://mega.example.test:9443"
+assert services["mega2"]["environment"]["MEGA_HTTP__PUBLIC_BASE_URL"] == "https://workspace.mega2.internal:9443"
 if sys.argv[3] == "linux":
     assert "listen " + sys.argv[4] + ":9443 ssl" in config
 else:
@@ -4541,7 +4548,7 @@ if sys.argv[2] == "megaui":
     assert len(admin_token) >= 32
     assert services["megaui-next"]["environment"]["MEGA2_INTERNAL_ADMIN_BEARER"] == admin_token
     assert services["megaui-next"]["environment"]["MEGA_COLLAB_BROWSER_URL"] == "/collab"
-    assert services["megaui-next"]["environment"]["MEGA2_OCI_PUBLIC_URL"] == "https://mega.example.test:9443"
+    assert services["megaui-next"]["environment"]["MEGA2_OCI_PUBLIC_URL"] == "https://workspace.mega2.internal:9443"
     assert services["megaui-collab"]["environment"]["MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED"] == "0"
     assert "proxy_set_header Upgrade" in config
 else:
@@ -4550,7 +4557,7 @@ PY_GATE
       cert=$(find "$state" -name server.crt)
       openssl verify -CAfile "$state/ca/ca.crt" "$cert" >/dev/null
       openssl x509 -in "$cert" -noout -text >"$TMP_DIR/cert.txt"
-      grep -F "DNS:mega.example.test" "$TMP_DIR/cert.txt" >/dev/null
+      grep -F "DNS:workspace.mega2.internal" "$TMP_DIR/cert.txt" >/dev/null
       grep -F "IP Address:$sample_ip" "$TMP_DIR/cert.txt" >/dev/null
       ok "loopback + nginx TLS: $platform $mode"
 
@@ -5638,7 +5645,7 @@ prepare_deployment() {
   ACTIVE_GATEWAY=""
   ACCESS=local
   BIND_IP=""
-  DOMAIN=""
+  DOMAIN=workspace.mega2.internal
   GW_WEB=""
 
   GOOGLE_ID=""
@@ -5709,6 +5716,12 @@ prepare_deployment() {
   run_py choices "$settings_json" "$MODE" >"$TMP_DIR/choices"
   while IFS= read -r -d '' key && IFS= read -r -d '' value; do printf -v "$key" '%s' "$value"; done <"$TMP_DIR/choices"
   apply_volume_env_overrides
+  # A saved bind-mount deployment remains existing data even after its
+  # containers are removed or the Docker daemon is replaced.
+  if [[ "$VOLUME_ACTION" == create ]] && has_custom_volume_dirs &&
+    [[ "$RECREATE" == 1 || -f "$saved_settings" ]]; then
+    VOLUME_ACTION=keep
+  fi
   if [[ -n "${MEGA2_OCI_MAX_LAYER_SIZE:-}" ]]; then
     normalize_size_val "$MEGA2_OCI_MAX_LAYER_SIZE" || die "MEGA2_OCI_MAX_LAYER_SIZE: ${SIZE_ERROR}"
     OCI_MAX_UPLOAD=$NORMALIZED_SIZE
@@ -5799,7 +5812,7 @@ edit_images() {
 edit_application() {
   if [[ "$MODE" == storage ]]; then
     while true; do
-      setup_menu "$(ui_text "Git 存储应用设置" "Git storage application settings")" 0 \
+      setup_menu "$(ui_text "Mega2 存储服务设置" "Mega2 storage settings")" 0 \
         "$(ui_text "完成应用设置" "Done editing application settings")" \
         "$(ui_text "Cedar 写入管理员  ·  $ADMIN_LIST" "Cedar write administrators  ·  $ADMIN_LIST")" \
         "$(ui_text "Git SSH 服务  ·  $(ssh_summary)" "Git SSH service  ·  $(ssh_summary)")"
@@ -5832,6 +5845,72 @@ edit_application() {
       8) edit_test_account ;;
       9) edit_ssh ;;
     esac
+  done
+}
+
+confirm_deployment_settings() {
+  local data
+  local -a cells
+  while true; do
+    cells=("mega2" "$IMAGE_MEGA2")
+    if [[ "$MODE" == megaui ]]; then
+      cells+=("MegaUI" "$IMAGE_WEB" "$(ui_text "数据库初始化" "Database initialization")" "$IMAGE_DBINIT"
+        "$(ui_text "协作" "Collaboration")" "$IMAGE_COLLAB")
+    fi
+    cells+=("$(ui_text "拉取策略" "Pull policy")" "$DEPLOY_PULL_POLICY")
+    tui_panel info "$(ui_text "镜像设置" "Image settings")" "${cells[@]}"
+    setup_menu "$(ui_text "确认镜像设置？" "Confirm image settings?")" 0 \
+      "$(ui_text "确认并继续" "Confirm and continue")" \
+      "$(ui_text "修改镜像设置" "Edit image settings")" \
+      "$(ui_text "返回部署菜单" "Back to deployment menu")"
+    case "$MENU_CHOICE" in 1) break ;; 2) edit_images ;; 3) return 1 ;; esac
+  done
+
+  while true; do
+    cells=("Git SSH" "$(state_cell "${SSH_ENABLED:-false}" "$(ssh_summary)")")
+    if [[ "$MODE" == megaui ]]; then
+      cells+=("$(ui_text "站点名称" "Site name")" "$SITE_NAME"
+        "$(ui_text "测试账号" "Test account")" "$(state_cell "${TEST_ACCOUNT_ENABLED:-false}" "$(test_account_summary)")"
+        "Google" "$(configured_cell "$GOOGLE_ID")" "GitHub" "$(configured_cell "$GITHUB_ID")")
+      if [[ "$EMAIL_PROVIDER" == smtp ]]; then
+        cells+=("$(ui_text "邮件" "Email")" "smtp ${SMTP_HOST}:${SMTP_PORT} · ${EMAIL_FROM}")
+      else
+        cells+=("$(ui_text "邮件" "Email")" "${EMAIL_PROVIDER} · ${EMAIL_FROM}")
+      fi
+      cells+=("$(ui_text "管理员邮箱" "Administrator emails")" "${ADMIN_EMAILS:-$(ui_text "未设置" "not configured")}")
+      if [[ -n "$AI_BASE" ]]; then
+        cells+=("AI" "$(ui_text "已设置，模型 ${AI_MODEL}" "configured, model ${AI_MODEL}")")
+      else
+        cells+=("AI" "$(ui_text "未设置" "not configured")")
+      fi
+    else
+      cells+=("$(ui_text "Cedar 写入管理员" "Cedar write administrators")" "$ADMIN_LIST")
+    fi
+    tui_panel info "$(ui_text "应用设置" "Application settings")" "${cells[@]}"
+    setup_menu "$(ui_text "确认应用设置？" "Confirm application settings?")" 0 \
+      "$(ui_text "确认并继续" "Confirm and continue")" \
+      "$(ui_text "修改应用设置" "Edit application settings")" \
+      "$(ui_text "返回部署菜单" "Back to deployment menu")"
+    case "$MENU_CHOICE" in 1) break ;; 2) edit_application ;; 3) return 1 ;; esac
+  done
+
+  while true; do
+    case "$VOLUME_ACTION" in
+      keep) data=$(ui_text "保留已有数据卷" "Keep existing volumes") ;;
+      wipe) data="warn:$(ui_text "清空已有数据卷" "Wipe existing volumes")" ;;
+      *) data=$(ui_text "新建数据卷" "Create volumes") ;;
+    esac
+    tui_panel info "$(ui_text "数据卷设置" "Volume settings")" \
+      "$(ui_text "数据" "Data")" "$data" \
+      "RustFS" "$(volume_dir_label "$VOL_DIR_RUSTFS")" \
+      "PostgreSQL" "$(volume_dir_label "$VOL_DIR_POSTGRES")" \
+      "Redis" "$(volume_dir_label "$VOL_DIR_REDIS")" \
+      "Mega2" "$(volume_dir_label "$VOL_DIR_MEGA2")"
+    setup_menu "$(ui_text "确认数据卷设置？" "Confirm volume settings?")" 0 \
+      "$(ui_text "确认并继续" "Confirm and continue")" \
+      "$(ui_text "修改数据卷设置" "Edit volume settings")" \
+      "$(ui_text "返回部署菜单" "Back to deployment menu")"
+    case "$MENU_CHOICE" in 1) break ;; 2) edit_volumes ;; 3) return 1 ;; esac
   done
 }
 
@@ -5878,16 +5957,17 @@ deployment_step() {
       prepare_deployment "$desired"
       PREPARED_SOURCE=$desired
     fi
-    local label="$(ui_text "Git 存储" "Git storage")" data="$(ui_text "新建数据卷" "Create volumes")" app="$(ui_text "Cedar 管理员" "Cedar administrators")"
-    if [[ "$MODE" == megaui ]]; then label="$(ui_text "MegaUI 工作区" "MegaUI workspace")"; app="$(ui_text "应用设置" "Application settings")"; fi
+    local label="$(ui_text "Mega2 存储服务" "Mega2 storage")" data="$(ui_text "新建数据卷" "Create volumes")" app="$(ui_text "Cedar 管理员" "Cedar administrators")"
+    if [[ "$MODE" == megaui ]]; then label="$(ui_text "Mega2 + MegaUI Web 工作区" "Mega2 + MegaUI Web workspace")"; app="$(ui_text "应用设置" "Application settings")"; fi
     case "$VOLUME_ACTION" in keep) data="$(ui_text "保留已有数据卷" "Keep existing volumes")" ;; wipe) data="$(ui_text "清空已有数据卷" "Wipe existing volumes")" ;; esac
     deployment_card "$label" "$data"
     local -a options
-    options=("$(ui_text "继续设置 OCI 与 Artifact" "Continue to OCI and Artifact settings")" "$(ui_text "调整镜像" "Edit images")" "$app" "$(ui_text "数据卷  ·  $data" "Volumes  ·  $data")")
+    options=("$(ui_text "逐项确认并继续" "Review each setting and continue")" "$(ui_text "调整镜像" "Edit images")" "$app" "$(ui_text "数据卷  ·  $data" "Volumes  ·  $data")")
     if [[ -z "$source_arg" ]]; then options+=("$(ui_text "重选部署内容" "Choose a different deployment")"); fi
     setup_menu "$(ui_text "部署设置" "Deployment settings")" 0 "${options[@]}"
     case "$MENU_CHOICE" in
       1)
+        if ! confirm_deployment_settings; then continue; fi
         choose_oci
         choose_feature ARTIFACTS_ENABLED "$(ui_text "Artifact 存储（仓库制品上传与下载）" "Artifact storage (repository uploads and downloads)")"
         WIZARD_STEP=2
@@ -5966,6 +6046,9 @@ review_step() {
     if [[ "$MODE" == megaui ]]; then cells+=("$(ui_text "网页" "Web")" "url:https://${host}:${GW_WEB}"); fi
     cells+=("Git/API" "url:https://${host}:${GW_GIT}" "$(ui_text "对象" "Objects")" "url:https://${host}:${GW_S3}")
     if [[ "${SSH_ENABLED:-false}" == true && -n "${GW_SSH:-}" ]]; then cells+=("SSH" "url:ssh://git@${host}:${GW_SSH}/project"); fi
+    if [[ -n "$DOMAIN" ]]; then
+      cells+=("DNS / hosts" "$(ui_text "${DOMAIN} → ${BIND_IP}（需自行配置）" "${DOMAIN} → ${BIND_IP} (configure on clients)")")
+    fi
     cells+=("$(ui_text "证书" "Certificate")" "$(ui_text "本地 CA 签发，客户端需要信任 CA" "issued by the local CA, which clients must trust")")
   else
     cells+=("$(ui_text "入口" "Access")" "$(ui_text "仅此设备" "this device only")")
