@@ -13,7 +13,16 @@ pub enum GpgStatus {
 }
 
 #[derive(Debug, Serialize, Deserialize, ToSchema, Clone)]
+pub struct LandedChangeList {
+    pub link: String,
+    pub title: String,
+    pub author: String,
+}
+
+#[derive(Debug, Serialize, Deserialize, ToSchema, Clone)]
 pub struct CommitSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_list: Option<LandedChangeList>,
     pub sha: String,
     pub short_message: String,
     pub author: String,

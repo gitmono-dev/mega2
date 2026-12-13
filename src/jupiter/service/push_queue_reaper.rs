@@ -150,7 +150,8 @@ impl PushQueueReaper {
                 .unwrap_or(chrono::Duration::seconds(2));
 
         for row in running {
-            if let Some(started) = row.started_at
+            if !self.started_at_grace.is_zero()
+                && let Some(started) = row.started_at
                 && started > grace_cutoff
             {
                 report.skipped_started_at_grace += 1;
@@ -482,6 +483,26 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(outcome, ExecuteOutcome::Done { .. }));
+    }
+
+    #[tokio::test]
+    async fn tp05_zero_grace_reaps_even_when_database_clock_is_ahead() {
+        let (_t, svc, _lock) = service().await;
+        seed_root(&svc, &"a".repeat(40), &"b".repeat(40)).await;
+        let id = enqueue_and_claim(&svc, "CL-RP-SKEW").await;
+        let conn = svc.storage().get_connection();
+        conn.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Postgres,
+            "UPDATE push_queue SET started_at = now() + interval '1 minute' WHERE id = $1",
+            [sea_orm::Value::from(id)],
+        ))
+        .await
+        .unwrap();
+        let guarded = svc.reaper().reap_once().await.unwrap();
+        assert_eq!(guarded.skipped_started_at_grace, 1);
+        let immediate = reaper(&svc).reap_once().await.unwrap();
+        assert_eq!(immediate.skipped_started_at_grace, 0);
+        assert_eq!(immediate.running_failed, 1);
     }
 
     #[tokio::test]

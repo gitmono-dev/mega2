@@ -12,16 +12,18 @@ use crate::{
         MonoApiServiceState,
         api_common::group_permission::ensure_admin,
         api_doc::CODE_PREVIEW,
-        oauth::{MaybeWriteActor, WriteActor},
+        oauth::{MaybeWriteActor, WriteActor, model::LoginUser},
         router::preview_router::authorize_bot_code_read,
     },
     ceres::model::{
         change_list::MuiTreeNode,
         commit::{
             CommitBindingResponse, CommitFilesChangedPage, CommitHistoryParams, CommitSummary,
+            LandedChangeList,
         },
     },
     common::errors::ApiError,
+    config::PushPolicy,
     contract::{
         api::common::{CommonPage, CommonResult, PageParams, Pagination},
         policy::guard::bot_assertion::DelegatedBotContext,
@@ -175,13 +177,40 @@ async fn list_commit_history(
         .as_deref()
         .map(|s| s.trim())
         .filter(|t| !t.is_empty());
-    let (items, total) = handler
+    let (mut items, total) = handler
         .list_commit_history(refs_opt, path_filter, author_opt, req.pagination)
         .await?;
+    if repo_selector == std::path::Path::new("/") && bot_ctx.is_none() {
+        attach_change_lists(&state, actor.as_ref(), &mut items).await?;
+    }
     Ok(Json(CommonResult::success(Some(CommonPage {
         items,
         total,
     }))))
+}
+
+async fn attach_change_lists(
+    state: &MonoApiServiceState,
+    actor: Option<&LoginUser>,
+    items: &mut [CommitSummary],
+) -> Result<(), ApiError> {
+    if state.storage.config().monorepo.push_policy == PushPolicy::Trunk {
+        return Ok(());
+    }
+    let shas: Vec<_> = items.iter().map(|item| item.sha.as_str()).collect();
+    let mut cls = state.cl_stg().merged_by_landed_commits(&shas).await?;
+    for item in items {
+        if let Some(cl) = cls.remove(&item.sha)
+            && authorize_bot_code_read(state, None, actor, &cl.path).is_ok()
+        {
+            item.change_list = Some(LandedChangeList {
+                link: cl.link,
+                title: cl.title,
+                author: cl.username,
+            });
+        }
+    }
+    Ok(())
 }
 
 /// Get commit changed files tree (MUI format)
@@ -252,9 +281,17 @@ async fn commit_files_changed(
         selector.to_str().unwrap_or("/"),
     )?;
     let handler = state.api_handler(&selector).await?;
-    let result = handler
+    let mut result = handler
         .get_commit_files_changed(&sha, &selector, pagination)
         .await?;
+    if selector == std::path::Path::new("/") && bot_ctx.is_none() {
+        attach_change_lists(
+            &state,
+            actor.as_ref(),
+            std::slice::from_mut(&mut result.commit),
+        )
+        .await?;
+    }
     Ok(Json(CommonResult::success(Some(result))))
 }
 

@@ -16,8 +16,11 @@ use crate::{
     callisto::{
         check_result, ci_callback_nonces, cl_webhook_outbox,
         entity_ext::generate_id,
-        mega_cl, mega_cl_commits, mega_commit, mega_conversation, path_check_configs,
-        sea_orm_active_enums::{CheckTypeEnum, MergeStatusEnum, WebhookEventTypeEnum},
+        mega_cl, mega_cl_commits, mega_commit, mega_conversation, path_check_configs, push_queue,
+        sea_orm_active_enums::{
+            CheckTypeEnum, MergeStatusEnum, PushQueueKindEnum, PushQueueStatusEnum,
+            WebhookEventTypeEnum,
+        },
     },
     common::errors::MegaError,
     contract::api::common::Pagination,
@@ -152,6 +155,42 @@ impl Deref for ClStorage {
 }
 
 impl ClStorage {
+    /// Merge operation IDs are CL links. The queue's new_id is the source tip,
+    /// whereas landed_commit_id is the commit visible in root history.
+    pub async fn merged_by_landed_commits(
+        &self,
+        shas: &[&str],
+    ) -> Result<HashMap<String, mega_cl::Model>, MegaError> {
+        if shas.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let links: Vec<(String, String)> = push_queue::Entity::find()
+            .select_only()
+            .columns([
+                push_queue::Column::OperationId,
+                push_queue::Column::LandedCommitId,
+            ])
+            .filter(push_queue::Column::Kind.eq(PushQueueKindEnum::Merge))
+            .filter(push_queue::Column::Status.eq(PushQueueStatusEnum::Done))
+            .filter(push_queue::Column::LandedCommitId.is_in(shas.iter().copied()))
+            .into_tuple()
+            .all(self.get_connection())
+            .await?;
+        let mut tips: HashMap<_, _> = links.into_iter().collect();
+        if tips.is_empty() {
+            return Ok(HashMap::new());
+        }
+        let cls = mega_cl::Entity::find()
+            .filter(mega_cl::Column::Status.eq(MergeStatusEnum::Merged))
+            .filter(mega_cl::Column::Link.is_in(tips.keys().cloned()))
+            .all(self.get_connection())
+            .await?;
+        Ok(cls
+            .into_iter()
+            .filter_map(|cl| tips.remove(&cl.link).map(|sha| (sha, cl)))
+            .collect())
+    }
+
     pub async fn get_open_cl_by_path(
         &self,
         path: &str,

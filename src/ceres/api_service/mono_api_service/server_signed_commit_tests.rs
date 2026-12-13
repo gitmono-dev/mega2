@@ -1001,6 +1001,14 @@ async fn queue_merge_new_id_differs_from_landed_commit() {
         Some(root.ref_commit_hash.as_str())
     );
     assert_ne!(row.new_id, row.landed_commit_id.clone().unwrap());
+    let matches = storage
+        .cl_storage()
+        .merged_by_landed_commits(&[&root.ref_commit_hash, &to_hash, &cl.from_hash])
+        .await
+        .unwrap();
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[&root.ref_commit_hash].link, cl.link);
+    assert_eq!(matches[&root.ref_commit_hash].username, cl.username);
 }
 
 #[tokio::test]

@@ -360,7 +360,16 @@ pub async fn traverse_history_commits<T: ApiHandler + ?Sized>(
 ) -> Result<Vec<Commit>, GitError> {
     // Resolve start commit from refs
     let start = resolve_start_commit(handler, start_refs).await?;
+    traverse_from_commit(handler, start, path_filter, author, max_scan).await
+}
 
+async fn traverse_from_commit<T: ApiHandler + ?Sized>(
+    handler: &T,
+    start: Arc<Commit>,
+    path_filter: Option<&PathBuf>,
+    author: Option<&str>,
+    max_scan: usize,
+) -> Result<Vec<Commit>, GitError> {
     // BFS to collect all reachable commits (avoid missing merge histories)
     let mut visited: HashSet<ObjectHash> = HashSet::new();
     let mut queue: VecDeque<Commit> = VecDeque::new();
@@ -506,13 +515,14 @@ pub async fn list_commit_history<T: ApiHandler + ?Sized>(
     // Two-tier cache strategy:
     // 1) Cache the FULL filtered commit index (list of SHAs) keyed by path/refs/author
     // 2) Apply pagination in-memory for any page requests
+    let tip = resolve_start_commit(handler, start_refs).await?;
     let cache_key_index = format!(
-        "{}:history_index:v1:path={}:refs={}:author={}",
+        "{}:history_index:v2:path={}:tip={}:author={}",
         handler.object_cache().prefix,
         path_filter
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| "/".to_string()),
-        start_refs.unwrap_or_default(),
+        tip.id,
         author_norm.unwrap_or("__none__"),
     );
 
@@ -525,8 +535,12 @@ pub async fn list_commit_history<T: ApiHandler + ?Sized>(
             tracing::warn!("failed to renew ttl for {}: {}", &cache_key_index, e);
         }
         let total = index.len() as u64;
-        let start = page.page.saturating_sub(1) * page.per_page;
-        let end = (start + page.per_page).min(total);
+        let start = page
+            .page
+            .saturating_sub(1)
+            .saturating_mul(page.per_page)
+            .min(total);
+        let end = start.saturating_add(page.per_page).min(total);
 
         // Build summaries for the requested page from cached SHAs
         let mut res = Vec::with_capacity((end - start) as usize);
@@ -537,6 +551,7 @@ pub async fn list_commit_history<T: ApiHandler + ?Sized>(
             let info = wrapper.0;
             let gpg_status = compute_gpg_status_for_commit(handler, &c).await;
             res.push(CommitSummary {
+                change_list: None,
                 sha: c.id.to_string(),
                 short_message: info.short_message,
                 author: info.author,
@@ -551,8 +566,7 @@ pub async fn list_commit_history<T: ApiHandler + ?Sized>(
 
     // Use history traversal with time-priority order to collect commits
     const MAX_SCAN: usize = 10_000;
-    let traversed =
-        traverse_history_commits(handler, start_refs, path_filter, author_norm, MAX_SCAN).await?;
+    let traversed = traverse_from_commit(handler, tip, path_filter, author_norm, MAX_SCAN).await?;
 
     // Build and cache the index of SHAs for this filtered history
     let index: Vec<String> = traversed.iter().map(|c| c.id.to_string()).collect();
@@ -571,8 +585,14 @@ pub async fn list_commit_history<T: ApiHandler + ?Sized>(
 
     // Paginate locally from traversed commits
     let total = traversed.len() as u64;
-    let start = page.page.saturating_sub(1) * page.per_page;
-    let end = (start + page.per_page).min(traversed.len() as u64);
+    let start = page
+        .page
+        .saturating_sub(1)
+        .saturating_mul(page.per_page)
+        .min(total);
+    let end = start
+        .saturating_add(page.per_page)
+        .min(traversed.len() as u64);
     let slice = &traversed[start as usize..end as usize];
 
     let mut res = Vec::with_capacity(slice.len());
@@ -582,6 +602,7 @@ pub async fn list_commit_history<T: ApiHandler + ?Sized>(
         let info = wrapper.0;
         let gpg_status = compute_gpg_status_for_commit(handler, c).await;
         res.push(CommitSummary {
+            change_list: None,
             sha: c.id.to_string(),
             short_message: info.short_message,
             author: info.author,
@@ -682,6 +703,7 @@ async fn assemble_commit_summary<T: ApiHandler + ?Sized>(
     let info = wrapper.0;
     let gpg_status = compute_gpg_status_for_commit(handler, commit).await;
     CommitSummary {
+        change_list: None,
         sha: commit.id.to_string(),
         short_message: info.short_message,
         author: info.author,
