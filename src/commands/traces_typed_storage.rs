@@ -789,20 +789,40 @@ fn verify_error(message: impl std::fmt::Display) -> MegaError {
 
 /// Read the operator receipt from an already-open file descriptor.
 ///
-/// The descriptor is addressed through `/proc/self/fd` so this function does
-/// not close the caller's fd. A missing or unreadable descriptor is rejected
-/// before any recovery row is written.
+/// Read regular files from the start without closing or repositioning the
+/// caller's descriptor. Reject unreadable evidence before writing recovery.
 pub(crate) fn read_evidence_fd(fd: i32) -> Result<Vec<u8>, MegaError> {
     if fd < 0 {
         return Err(recovery_error("evidence fd cannot be opened"));
     }
-    let mut file = std::fs::File::open(format!("/proc/self/fd/{fd}"))
-        .map_err(|_| recovery_error("evidence fd cannot be opened"))?;
+    #[cfg(target_os = "macos")]
+    let path = format!("/dev/fd/{fd}");
+    #[cfg(not(target_os = "macos"))]
+    let path = format!("/proc/self/fd/{fd}");
+    let unavailable = |_| recovery_error("evidence fd cannot be opened");
+    let file = std::fs::File::open(path).map_err(unavailable)?;
+    // Darwin's /dev/fd duplicates the open file description, including its offset.
+    #[cfg(target_os = "macos")]
+    if file.metadata().map_err(unavailable)?.is_file() {
+        use std::os::unix::fs::FileExt;
+
+        let mut buf = Vec::new();
+        let mut chunk = [0; 8192];
+        while buf.len() <= RECOVERY_EVIDENCE_MAX_BYTES {
+            let size = chunk.len().min(RECOVERY_EVIDENCE_MAX_BYTES + 1 - buf.len());
+            match file.read_at(&mut chunk[..size], buf.len() as u64) {
+                Ok(0) => return Ok(buf),
+                Ok(n) => buf.extend_from_slice(&chunk[..n]),
+                Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(unavailable(err)),
+            }
+        }
+        return Err(recovery_error("evidence is larger than the receipt bound"));
+    }
     let mut buf = Vec::new();
-    (&mut file)
-        .take(u64::try_from(RECOVERY_EVIDENCE_MAX_BYTES).unwrap_or(u64::MAX) + 1)
+    file.take(u64::try_from(RECOVERY_EVIDENCE_MAX_BYTES).unwrap_or(u64::MAX) + 1)
         .read_to_end(&mut buf)
-        .map_err(|_| recovery_error("evidence fd cannot be opened"))?;
+        .map_err(unavailable)?;
     if buf.len() > RECOVERY_EVIDENCE_MAX_BYTES {
         return Err(recovery_error("evidence is larger than the receipt bound"));
     }

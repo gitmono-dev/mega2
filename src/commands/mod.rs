@@ -1074,6 +1074,25 @@ mod tests {
         assert!(!rendered.contains("postgres://"), "{rendered}");
     }
 
+    #[test]
+    fn trace_recovery_evidence_preserves_offset_and_enforces_limit() {
+        use std::{io::Seek, os::fd::AsRawFd};
+
+        use crate::jupiter::storage::trace_storage_state_storage::RECOVERY_EVIDENCE_MAX_BYTES;
+
+        let mut file = tempfile::tempfile().expect("evidence");
+        let limit = RECOVERY_EVIDENCE_MAX_BYTES as u64;
+        file.set_len(limit).expect("set exact bound");
+        file.seek(std::io::SeekFrom::Start(17)).expect("seek");
+        let receipt = traces::read_evidence_fd(file.as_raw_fd()).expect("read at bound");
+        assert_eq!(receipt.len(), RECOVERY_EVIDENCE_MAX_BYTES);
+        assert_eq!(file.stream_position().expect("position after read"), 17);
+        file.set_len(limit + 1).expect("exceed bound");
+        let err = traces::read_evidence_fd(file.as_raw_fd()).expect_err("oversized");
+        assert!(err.to_string().contains("larger than the receipt bound"));
+        assert_eq!(file.stream_position().expect("position after error"), 17);
+    }
+
     /// Record-recovery is registered, an unreadable evidence fd is rejected,
     /// and a ready generation can store the operator receipt.
     #[tokio::test]
