@@ -133,7 +133,7 @@ curl -fsSL https://raw.githubusercontent.com/gitmono-dev/mega2/main/deploy-local
      MEGA2_DEPLOY_LANG=en ./deploy-local.sh ./macos-orbstack-megaui-compose.yml
      ```
   2. **Step 1 (Deployment content)**:
-     - Verify the MegaUI workspace deployment is preselected.
+     - Verify the **Mega2 + MegaUI Web workspace** deployment is preselected.
      - Open **Application settings** and confirm the exact submenu options: **Done editing application settings**, **Site name** (default `Mega`), **Google sign-in**, **GitHub sign-in**, **Email** (`test` defaulting to `noreply@mega2-local.test`, `smtp` defaulting to port `587`, `resend`), **Administrator emails** (maps to `MEGAUI_SYSTEM_ADMIN_EMAILS`; press Enter to skip or enter emails), **AI API**, **Test account** (enabled by default; allows password/SSH key config), and **Git SSH service** (enabled by default on port `2222`). Add an admin email you plan to sign up with later (e.g., `admin@mega2.local`), and keep Test account and Git SSH enabled.
      - Choose **Continue to OCI and Artifact settings**: keep **OCI Registry** enabled (default `1G` chunk cap) and **Artifact storage** enabled; leave volumes on their default named-volume setting.
   3. **Step 2 (Access)**: Select **This device only · loopback**.

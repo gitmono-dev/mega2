@@ -133,7 +133,7 @@ curl -fsSL https://raw.githubusercontent.com/gitmono-dev/mega2/main/deploy-local
      MEGA2_DEPLOY_LANG=zh ./deploy-local.sh ./macos-orbstack-megaui-compose.yml
      ```
   2. **第 1 步（部署内容）**：
-     - 进入主菜单，确认当前已预选 MegaUI 工作区。
+     - 进入主菜单，确认当前已预选 **Mega2 + MegaUI Web 工作区**。
      - 选择 **应用设置**，逐项检查子菜单项是否存在且符合预期：**完成应用设置编辑**、**站点名称**（默认 `Mega`）、**Google 登录**、**GitHub 登录**、**邮件**（支持 `test` 默认 `noreply@mega2-local.test`、`smtp` 默认端口 587、`resend`）、**系统管理员邮箱**（对应 `MEGAUI_SYSTEM_ADMIN_EMAILS`，可回车跳过或输入邮箱）、**AI API**、**测试账号**（确认默认启用并可设置密码/SSH 公钥）、**Git SSH 服务**（确认默认启用，端口 `2222`）。建议在此步输入一个将用于测试 Admin 后台的管理员邮箱（如 `admin@mega2.local`），并保留测试账号与 SSH 开启。
      - 选择 **继续前往 OCI 与制品设置**：保持 **OCI 仓库启用**（单层上限默认 `1G`）与 **构建制品（Artifact）启用**，返回或确认卷设置（默认保留/新建具名卷）。
   3. **第 2 步（访问方式）**：选择 **仅此设备 · 本机回环**。
