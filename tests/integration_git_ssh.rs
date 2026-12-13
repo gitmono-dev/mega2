@@ -1971,6 +1971,109 @@ fn authenticated_ssh_push_and_optional_delete(delete: bool) {
     drop(env);
 }
 
+/// A pack spanning more SSH data packets than russh's per-channel queue (100)
+/// once stalled `git push` over OpenSSH at about 5 MiB written.
+#[test]
+fn integration_git_ssh_authenticated_push_large_pack() {
+    assert!(
+        !git_cli::git_cli_skip_requested(),
+        "MEGA2_IT_SKIP_GIT_CLI must be unset/0 for integration_git_ssh; skipping is not a green path"
+    );
+    git_cli::require_git_cli_runner();
+
+    let env = GitSshEnv::new();
+    let (mut service, port, _stdout_path, stderr_path, git_ssh, remote) =
+        prepare_authenticated_ssh(&env);
+    let service_pid = service.pid();
+    let clone_name = "ssh-large-push";
+    git_cli::assert_git_success(
+        &git_cli::git_cli_ssh(&env.case_dir, &git_ssh, &["clone", &remote, clone_name]),
+        "clone SSH worktree before large push",
+    );
+    let clone = env.case_dir.join(clone_name);
+    for (args, what) in [
+        (
+            vec!["-C", clone_name, "checkout", "-b", "large-pack"],
+            "create large push branch",
+        ),
+        (
+            vec!["-C", clone_name, "config", "user.name", "SSH Large Push"],
+            "git user.name",
+        ),
+        (
+            vec![
+                "-C",
+                clone_name,
+                "config",
+                "user.email",
+                "ssh-large-push@example.invalid",
+            ],
+            "git user.email",
+        ),
+    ] {
+        git_cli::assert_git_success(&git_cli::git_cli_ssh(&env.case_dir, &git_ssh, &args), what);
+    }
+    // Incompressible content keeps the pack at about 12 MiB.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64 ^ u64::from(std::process::id());
+    let payload: Vec<u8> = (0..12 * 1024 * 1024 / 8)
+        .flat_map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state.to_le_bytes()
+        })
+        .collect();
+    fs::write(clone.join("large-pack.bin"), &payload).expect("write large fixture");
+    git_cli::assert_git_success(
+        &git_cli::git_cli_ssh(
+            &env.case_dir,
+            &git_ssh,
+            &["-C", clone_name, "add", "large-pack.bin"],
+        ),
+        "git add large fixture",
+    );
+    git_cli::assert_git_success(
+        &git_cli::git_cli_ssh(
+            &env.case_dir,
+            &git_ssh,
+            &["-C", clone_name, "commit", "-m", "large SSH push fixture"],
+        ),
+        "git commit large fixture",
+    );
+
+    let before_cl = ls_remote_cl_refs_ssh(&env.case_dir, &git_ssh, &remote);
+    git_cli::assert_git_success(
+        &git_cli::git_cli_ssh(
+            &env.case_dir,
+            &git_ssh,
+            &[
+                "-C",
+                clone_name,
+                "push",
+                "origin",
+                "HEAD:refs/heads/large-pack",
+            ],
+        ),
+        "large-pack SSH push must finish within the Git command deadline",
+    );
+    let after_cl = ls_remote_cl_refs_ssh(&env.case_dir, &git_ssh, &remote);
+    assert!(
+        after_cl.iter().any(|r| !before_cl.contains(r)),
+        "expected a new refs/cl/* after large SSH push; before={before_cl:?} after={after_cl:?}"
+    );
+
+    let status = service.shutdown_via_sigint(Duration::from_secs(10));
+    assert!(
+        status.success(),
+        "service did not shut down cleanly: {status}\nstderr:\n{}",
+        read_log(&stderr_path),
+    );
+    git_cli::assert_process_reaped(service_pid);
+    git_cli::wait_until_port_closed(port, Duration::from_secs(5));
+    drop(service);
+    drop(env);
+}
+
 #[test]
 fn integration_git_ssh_delete_only_rejects_main() {
     assert!(

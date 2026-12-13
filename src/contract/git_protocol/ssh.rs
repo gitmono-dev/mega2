@@ -48,7 +48,11 @@ use crate::{
     jupiter::storage::{Storage, base_storage::StorageConnector},
 };
 
-type ClientMap = HashMap<(usize, ChannelId), Channel<Msg>>;
+/// Open session channels. russh queues every inbound packet in the channel's
+/// bounded receiver before calling `Handler::data`, so the receiver is kept
+/// only until exec: a traces worker consumes it, and any other exec releases
+/// it (`None`) because an unread receiver blocks the session once full.
+type ClientMap = HashMap<(usize, ChannelId), Option<Channel<Msg>>>;
 
 const LFS_TRANSFER_UNSUPPORTED_ERROR: &str =
     "git-lfs-transfer is not supported; use git-lfs-authenticate HTTP fallback\n";
@@ -759,6 +763,13 @@ impl SshServer {
         resolve_trace_discovery(db, &config.traces, locator, caller, service_type).await
     }
 
+    /// Non-traces execs read input only through `Handler::data`.
+    async fn release_channel_input(&self, channel: ChannelId) {
+        if let Some(input) = self.clients.lock().await.get_mut(&(self.id, channel)) {
+            input.take();
+        }
+    }
+
     async fn send_exec_err(
         &mut self,
         channel: ChannelId,
@@ -789,7 +800,7 @@ impl server::Handler for SshServer {
         tracing::info!("SshServer::channel_open_session:{}", channel.id());
         {
             let mut clients = self.clients.lock().await;
-            clients.insert((self.id, channel.id()), channel);
+            clients.insert((self.id, channel.id()), Some(channel));
         }
         reply.accept().await;
         Ok(())
@@ -840,6 +851,9 @@ impl server::Handler for SshServer {
                 return Ok(());
             }
         };
+        if exec.traces.is_none() {
+            self.release_channel_input(channel).await;
+        }
 
         if !self.state.storage.config().traces.enabled && reserved_traces_ssh_path(&exec.repo_path)
         {
@@ -975,6 +989,7 @@ impl server::Handler for SshServer {
                         .lock()
                         .await
                         .remove(&(self.id, channel))
+                        .flatten()
                         .ok_or_else(|| anyhow::anyhow!("SSH trace channel is unavailable"))?;
                     // The actual Channel receiver is consumed by this worker.
                     // russh queues Data there before invoking Handler::data.
@@ -1487,7 +1502,7 @@ where
         out.eof()?;
         return out.close();
     }
-    out.channel_success()
+    Ok(())
 }
 
 async fn finish_channel_eof<K, O>(
@@ -2425,7 +2440,7 @@ mod tests {
         on_channel_data(&mut channels, 7, &server.state, &complete_request, &mut out)
             .await
             .expect("errored channel data");
-        assert_eq!(out.events, [RecordedEvent::ChannelSuccess]);
+        assert!(out.events.is_empty(), "{:?}", out.events);
         assert!(channels.get(&7).expect("channel").data_combined.is_empty());
 
         let mut out = RecordedOut::default();
@@ -2446,13 +2461,7 @@ mod tests {
         on_channel_data(&mut channels, 7, &server.state, &v2_error_request, &mut out)
             .await
             .expect("plain error channel data");
-        assert_eq!(
-            out.events,
-            [
-                RecordedEvent::Data(expected.clone()),
-                RecordedEvent::ChannelSuccess
-            ]
-        );
+        assert_eq!(out.events, [RecordedEvent::Data(expected.clone())]);
 
         let mut state = upload_pack_state();
         state.exit_code = Some(75);
@@ -3242,5 +3251,178 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn channel_data_packets_get_no_channel_success() {
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let server = ssh_server_with_git(dir.path(), GitConfig::default()).await;
+        let mut request = BytesMut::from(receive_pack_test_request(&[(
+            &"0".repeat(40),
+            &"1".repeat(40),
+            "refs/heads/many-packets",
+        )]));
+        request.extend_from_slice(b"PACK");
+        let mut channels = HashMap::from([
+            (7_u32, receive_pack_test_state()),
+            (8_u32, upload_pack_state()),
+        ]);
+        let mut out = RecordedOut::default();
+        // CHANNEL_SUCCESS only answers a want-reply CHANNEL_REQUEST (RFC 4254
+        // section 5.4); stdin packets of a running exec get no reply.
+        on_channel_data(&mut channels, 7, &server.state, &request, &mut out)
+            .await
+            .expect("commands packet");
+        for _ in 0..300 {
+            on_channel_data(
+                &mut channels,
+                7,
+                &server.state,
+                &[0x5a; 32 * 1024],
+                &mut out,
+            )
+            .await
+            .expect("pack packet");
+        }
+        on_channel_data(&mut channels, 8, &server.state, b"0032want ", &mut out)
+            .await
+            .expect("partial upload-pack packet");
+        assert!(out.events.is_empty(), "{:?}", out.events);
+        assert_eq!(
+            channels.get(&7).expect("receive-pack").data_combined.len(),
+            request.len() + 300 * 32 * 1024
+        );
+    }
+
+    struct AcceptAnyHostKey;
+
+    impl russh::client::Handler for AcceptAnyHostKey {
+        type Error = russh::Error;
+
+        async fn check_server_key(
+            &mut self,
+            _: &russh::keys::PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+    }
+
+    /// A receive-pack larger than `channel_buffer_size` data packets (about
+    /// 3 MiB) once stalled the russh session loop of a real SSH connection.
+    /// Like `git send-pack`, the client writes the whole pack before reading.
+    #[tokio::test]
+    async fn ssh_receive_pack_streams_pack_beyond_channel_queue() {
+        use russh::{
+            ChannelMsg, client,
+            keys::{Algorithm, PrivateKey, PrivateKeyWithHashAlg},
+        };
+
+        const PACK_BYTES: usize = 10 * 1024 * 1024;
+        let dir = tempfile::TempDir::new().expect("temp dir");
+        let handler = ssh_server_with_git(dir.path(), GitConfig::default()).await;
+        let client_key =
+            PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("client key");
+        let public_key = client_key.public_key();
+        handler
+            .state
+            .storage
+            .user_storage()
+            .save_ssh_key(
+                "large-pack".to_owned(),
+                "large-pack",
+                &public_key.to_openssh().expect("encode client key"),
+                &public_key.fingerprint(HashAlg::Sha256).to_string(),
+            )
+            .await
+            .expect("seed client key");
+        // Production flow-control defaults: 2 MiB window, 32 KiB packets and a
+        // 100-message channel queue.
+        let config = Arc::new(server::Config {
+            keys: vec![PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519).expect("host key")],
+            ..Default::default()
+        });
+        let (client_io, server_io) = tokio::io::duplex(256 * 1024);
+        let server_task =
+            tokio::spawn(
+                async move { server::run_stream(config, server_io, handler).await?.await },
+            );
+
+        let mut request = BytesMut::new();
+        smart::add_pkt_line_string(
+            &mut request,
+            format!(
+                "{} {} refs/heads/large-pack\0report-status\n",
+                "0".repeat(40),
+                "1".repeat(40)
+            ),
+        );
+        request.extend_from_slice(smart::PKT_LINE_END_MARKER);
+        request.extend_from_slice(b"PACK");
+        request.resize(request.len() + PACK_BYTES, 0x5a);
+
+        let (response, exit_status) =
+            tokio::time::timeout(std::time::Duration::from_secs(60), async {
+                let mut session = client::connect_stream(
+                    Arc::new(client::Config::default()),
+                    client_io,
+                    AcceptAnyHostKey,
+                )
+                .await
+                .expect("connect");
+                let auth = session
+                    .authenticate_publickey(
+                        "git",
+                        PrivateKeyWithHashAlg::new(Arc::new(client_key), None),
+                    )
+                    .await
+                    .expect("authenticate");
+                assert!(auth.success(), "seeded client key must authenticate");
+                let mut channel = session.channel_open_session().await.expect("open session");
+                channel
+                    .exec(true, "git-receive-pack '/'")
+                    .await
+                    .expect("exec receive-pack");
+                loop {
+                    match channel.wait().await.expect("exec reply") {
+                        ChannelMsg::Success => break,
+                        message @ (ChannelMsg::Failure | ChannelMsg::Eof | ChannelMsg::Close) => {
+                            panic!("receive-pack exec rejected: {message:?}")
+                        }
+                        _ => {}
+                    }
+                }
+                channel.data(&request[..]).await.expect("stream pack");
+                channel.eof().await.expect("send EOF");
+                let mut response = Vec::new();
+                let mut exit_status = None;
+                while let Some(message) = channel.wait().await {
+                    match message {
+                        ChannelMsg::Data { data } => response.extend_from_slice(&data),
+                        ChannelMsg::ExitStatus { exit_status: code } => exit_status = Some(code),
+                        ChannelMsg::Success => panic!("CHANNEL_DATA must not be acknowledged"),
+                        ChannelMsg::Close => break,
+                        _ => {}
+                    }
+                }
+                session
+                    .disconnect(russh::Disconnect::ByApplication, "done", "en")
+                    .await
+                    .expect("disconnect");
+                (response, exit_status)
+            })
+            .await
+            .expect("10 MiB receive-pack must not stall the SSH session");
+        assert!(
+            !response.is_empty(),
+            "receive-pack must answer after the pack"
+        );
+        assert!(
+            exit_status.is_some(),
+            "receive-pack must report exit status"
+        );
+        server_task
+            .await
+            .expect("server task joined")
+            .expect("server session exited");
     }
 }
