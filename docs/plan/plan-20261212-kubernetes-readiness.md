@@ -13,7 +13,7 @@
 - `mega2` 信号处理与优雅排空：使用 Unix 原生 `SIGINT` / `SIGTERM` 监听（禁用 `ctrlc/termination` 以免误捕 `SIGHUP` 或令一次性命令 `SIGTERM` 退出 `0`）、预初始化阶段共享 `CancellationToken`、`service http`/`multi` 的 `--shutdown-readiness-delay-secs` 预排空就绪窗口、顶层 `/healthz` 与 `/readyz`，以及动态推导完整停机总预算（替代原先固定排空时限）。
 - PostgreSQL 启动并发串行化与只读/权限分离：SeaORM 启动迁移外层固定连接 PG Advisory Lock（`KRD-02`）、`service migrate` 与 `database.auto_migrate` 只读核验（`Migrator::get_pending_migrations_read_only`，`KRD-03`）、Vault 单所有者冷启动与消费者 fail-closed 边界（`KRD-04`）、K8s 只读 Secret 挂载及 `fsGroup` `0440` 兼容（`KRD-20`）、以及 `vault.core_key_path` 全路径统一（包括 `VaultBootstrapConfig`，`KRD-05`）。
 - SSH Host Key 首次生成并发收敛（`KRD-08`）、Linux 嵌套 cgroup 层级最小祖先内存上限探测（`KRD-09`）、Snowflake 动态 Redis 租约单调截止期限防脑裂与全调用点围栏收敛（`KRD-10` / `KRD-21` / `KRD-22`）。
-- `Dockerfile` 非 root UID `10001` 与 `MEGA_CACHE_DIR` / `MEGA_CONFIG` 未修改 `CMD` 实测（`KRD-11`）、`mst2.auth_token` `SecretString` 加固（`KRD-12`）、移除 `tower-sessions`（`KRD-13`）、boxed 可重载 `log.format` `"text"`/`"json"` 与需重启防半切换（`KRD-14`、`KRD-49`）、CI attempt 作用域多架构 Manifest Digest 导出与 `mono-engine-deploy.yml` 拆分（`KRD-15`、`KRD-41`）、读写与 kubelet 双层符号链接 Secret 预检拆分（`KRD-29`、`KRD-32`），以及更新仓内既有 Compose 栈与 `mega2-data` 卷升级兼容、`M8-01` 引擎生成打标卷与清理归属负控、`x-mega2-env: &mega2-env` 四文件静态奇偶门、独立共存实启检验与协作房间交接（`KRD-25`、`KRD-43`、`KRD-47`、`KRD-33`、`KRD-27`、`KRD-34`、`KRD-46`、`KRD-50`、`KRD-51`、`KRD-19`、`KRD-44`、`KRD-28`、`KRD-45`、`KRD-48`、`KRD-35`、`KRD-30`、`KRD-36`）。
+- `Dockerfile` 非 root UID `10001` 与 `MEGA_CACHE_DIR` / `MEGA_CONFIG` 未修改 `CMD` 实测（`KRD-11`）、`mst2.auth_token` `SecretString` 加固（`KRD-12`）、移除 `tower-sessions`（`KRD-13`）、boxed 可重载 `log.format` `"text"`/`"json"` 与需重启防半切换（`KRD-14`、`KRD-49`）、CI attempt 作用域多架构 Manifest Digest 导出与 `mono-engine-deploy.yml` 拆分（`KRD-15`、`KRD-41`）、读写与 kubelet 双层符号链接 Secret 预检拆分（`KRD-29`、`KRD-32`），以及更新仓内既有 Compose 栈与 `mega2-data` 卷升级兼容、`M8-01` 引擎生成打标卷与清理归属负控、`x-mega2-env: &mega2-env` 四文件静态奇偶门、独立共存实启检验与协作房间交接（`KRD-25`、`KRD-43`、`KRD-47`、`KRD-33`、`KRD-53`、`KRD-54`、`KRD-60`、`KRD-27`、`KRD-34`、`KRD-46`、`KRD-50`、`KRD-51`、`KRD-19`、`KRD-44`、`KRD-28`、`KRD-45`、`KRD-48`、`KRD-35`、`KRD-30`、`KRD-36`）。
 - 配对发版前 7 表面 `no-code` 兼容审计（`KRD-16`）、经用户授权的 `REL-KRD-01` 计划级单次双仓 `patch` 发布（`KRD-17`，发布目标为开卡冻结后的下一补丁版本 `v${NEXT_PATCH}`）及终止链终态收口（`KRD-18`）。
 
 ### 非目标
@@ -24,26 +24,26 @@
   1. 原生 Prometheus `/metrics` 指标端点与 OpenTelemetry Tracing 导出接入（`DEFER-KRD-01`）。
   2. `russh` 侧 SSH PROXY Protocol v2 解析（`DEFER-KRD-02`）。
   3. 多副本 `github_sync` 轮询器与基于 `flock` 的维护任务分布式选主（`DEFER-KRD-03`）。
-  4. 未显式传入互异静态 Worker ID 的并发 one-shot Job 仍可能经 `hash_worker_id` 撞入同一个 `48..=63` 槽（`DEFER-KRD-04`）。
+  4. `DEFER-KRD-04` 只延后跨分配域的自动编排。单一 ID 空间必须共用分配域，不支持无租约签发。
 - **不做**任何无关 API/Cedar/OAuth 语义变更，所有新增配置键均保持严格向后兼容默认值。
 
 ### 成功定义
 
-- 全部 47 张代码/构建/安全/移除/验证实现卡（`KRD-01..KRD-15`、`KRD-19..KRD-35`、`KRD-37..KRD-51`）、1 张双语部署文档同期卡（`KRD-52`、`type=docs`、`no-release`）、1 张跨仓房间联调与 `DEP-KRD-05` 移交卡（`KRD-36`、`type=handoff`、`no-release`）、1 张发版前兼容审计卡（`KRD-16`）、1 张双仓 `patch` 发布卡（`KRD-17`）与 1 张终态收口卡（`KRD-18`），共 52 张卡通过对应 A/B/C/D 门与 ER-05 审查。收口提交把 51 张前序卡推进为 `done / complete`。`KRD-18` 自身保持 `in-progress / remote-pending`。1 个工作日的规则只负责观察并记录实际状态（`queued` / `in_progress` / `completed`）。只有观察到 `success` 之后，才把 `KRD-18` 推进为 `done / complete`。首次观察到 `queued` 时，它保持 `remote-pending`。
-- `mega2` 镜像支持非 root（UID `10001`）、只读根文件系统（含 `MEGA_CACHE_DIR=/var/lib/mega2/cache`）、默认 `CMD` 下 `MEGA_CONFIG` 环境变量生效、`mega2 service migrate` 前置迁移配合 `database.auto_migrate = false` 运行；`SIGTERM` 在 `service migrate` 等一次性命令返回非零退出码（`143`），在长驻服务先置 `/readyz` `503 draining` 保持连接可响应 `delay` 秒再按完整预算优雅排空；Vault 支持「单初始化者导出 Secret + 消费者 fail-closed」与 kubelet `..data` `0440` 只读挂载；Snowflake 动态模式受单调截止期限与预 TTL 硬熔断保护，`KRD-26` 将 `<db_id>` 绑定至 `PUBLIC` PG 目录摘要 + 脱敏规范化数据库端点 + `MEGA_SNOWFLAKE_DOMAIN`，收口 `import_repo` 上下文并令无上下文单参 `init_connection` 永不认领工作槽，未见目标 `mega2:snowflake:allocator_version:<db_id> == v2` 前签发 0 个 ID；`KRD-31` 提供 `--confirm-snowflake-cutover`、新库四门自动盖章、`MEGA_SNOWFLAKE_*` 配置校验白名单与备份恢复/克隆隔离文档；`KRD-29`/`KRD-32` 分别完成数据目录写访问预检与 kubelet 双层符号链接只读 Secret 预检（兼容 K8s `0:10001 2775`/`0440`）；`KRD-25`/`KRD-33`（三份 Linux Compose）与 `KRD-27`/`KRD-34`（两份 OrbStack Compose）完成旧 Root 卷迁移与 `mega2-snowflake-cutover`（显式 `-e` 透传环境与每轮独立临时 Redis，零 `FLUSHDB`）；`KRD-19` 对齐两份根模板，`KRD-28`、`KRD-45`、`KRD-35`、`KRD-30` 与 `KRD-36` 以隔离项目/动态端口/`networks.default.name` 共存校验测试 Compose 候选镜像与 `megaui-collab` 房间拒绝契约。自动写入 `allocator_version` 只发生在全新命名空间且仅绑定对应 PG 数据库 ID。
+- 全部 50 张代码/构建/安全/移除/验证实现卡（`KRD-01..KRD-15`、`KRD-19..KRD-35`、`KRD-37..KRD-45`、`KRD-48`、`KRD-49`、`KRD-53..KRD-58`、`KRD-60`）、4 张零代码 Compose 审计卡（`KRD-47`、`KRD-46`、`KRD-50`、`KRD-51`）、2 张双语文档同期卡（`KRD-52`、`KRD-59`、`type=docs`、`no-release`）、1 张跨仓房间联调与 `DEP-KRD-05` 移交卡（`KRD-36`、`type=handoff`、`no-release`）、1 张发版前兼容审计卡（`KRD-16`）、1 张双仓 `patch` 发布卡（`KRD-17`）与 1 张终态收口卡（`KRD-18`），共 60 张卡通过对应 A/B/C/D 门与 ER-05 审查。收口提交把 59 张前序卡推进为 `done / complete`。`KRD-18` 自身保持 `in-progress / remote-pending`。1 个工作日的规则只负责观察并记录实际状态（`queued` / `in_progress` / `completed`）。只有观察到 `success` 之后，才把 `KRD-18` 推进为 `done / complete`。首次观察到 `queued` 时，它保持 `remote-pending`。
+- `mega2` 镜像支持非 root（UID `10001`）、只读根文件系统（含 `MEGA_CACHE_DIR=/var/lib/mega2/cache`）、默认 `CMD` 下 `MEGA_CONFIG` 环境变量生效、`mega2 service migrate` 前置迁移配合 `database.auto_migrate = false` 运行；`SIGTERM` 在 `service migrate` 等一次性命令返回非零退出码（`143`），在长驻服务先置 `/readyz` `503 draining` 保持连接可响应 `delay` 秒再按完整预算优雅排空；Vault 支持「单初始化者导出 Secret + 消费者 fail-closed」与 kubelet `..data` `0440` 只读挂载；Snowflake 动态模式受单调截止期限与预 TTL 硬熔断保护，`KRD-26` 将 `<db_id>` 绑定至 `PUBLIC` PG 目录摘要 + 脱敏规范化数据库端点 + `MEGA_SNOWFLAKE_DOMAIN`，收口 `import_repo` 上下文并令无上下文单参 `init_connection` 永不认领工作槽，未见目标 `mega2:snowflake:allocator_version:<db_id> == v2` 前签发 0 个 ID；`KRD-31` 提供 `--confirm-snowflake-cutover`、新库四门自动盖章、`MEGA_SNOWFLAKE_*` 配置校验白名单与备份恢复/克隆隔离文档；`KRD-29`/`KRD-32` 分别完成数据目录写访问预检与 kubelet 双层符号链接只读 Secret 预检（兼容 K8s `0:10001 2775`/`0440`）；`KRD-25`/`KRD-33`/`KRD-54`（三份 Linux Compose）与 `KRD-27`/`KRD-34`（两份 OrbStack Compose）完成旧 Root 卷迁移与 `mega2-snowflake-cutover`（显式 `-e` 透传环境与每轮独立临时 Redis，零 `FLUSHDB`）；`KRD-19` 对齐两份根模板，`KRD-28`、`KRD-45`、`KRD-35`、`KRD-30` 与 `KRD-36` 以隔离项目/动态端口/`networks.default.name` 共存校验测试 Compose 候选镜像与 `megaui-collab` 房间拒绝契约。自动写入 `allocator_version` 只发生在全新命名空间且仅绑定对应 PG 数据库 ID。
 - 与 `../megaui/docs/plan/plan-20261212-kubernetes-readiness.md` 在 `KRD-17` 完成唯一协调 `patch` 发布 `v${NEXT_PATCH}`，双仓 `docker.yml`（`release-gate` / `build` / `docker`）全绿并产出经 `imagetools inspect` 验证的双架构 manifest digests。
 
 ---
 
 ## 事实基线
 
-- **仓库与基线**：`mega2` 分支 `main...origin/main`，基线提交 `b6794ac68a39b4c30e2a7e71f1e15e8be8ea1054`；当前 [`Cargo.toml`](../../Cargo.toml#L3) `version = "0.45.10"`；[`Cargo.toml`](../../Cargo.toml#L97) `tokio = { version = "1.53.1", features = ["full"] }`；`default = []`、`fastcdc = ["dep:tempfile", "dep:fastcdc"]`。最新已发布配对稳定 Release 为 `v0.45.10`（`2026-12-10`）。
-- **对端仓库基线**：`../megaui` 分支 `main...origin/main`，基线提交 `fca821e170bfc6d6decc92d230ec79e745fc5a42`，唯一产品版本面仍为 `mega2/Cargo.toml`（ER-08）。
+- **仓库与基线**：`mega2` 分支 `main...origin/main`，基线提交 `08a318516585bcca3d99fdccc74b9ce88b0f22d6`；当前 [`Cargo.toml`](../../Cargo.toml#L3) `version = "0.45.12"`；[`Cargo.toml`](../../Cargo.toml#L97) `tokio = { version = "1.53.1", features = ["full"] }`；`default = []`、`fastcdc = ["dep:tempfile", "dep:fastcdc"]`。最新已发布配对稳定 Release 为 `v0.45.12`（`2026-12-14`）。
+- **对端仓库基线**：`../megaui` 分支 `main...origin/main`，基线提交 `db76577bf90e7bc13c420adc63e6d2ab8e80e214`，唯一产品版本面仍为 `mega2/Cargo.toml`（ER-08）。
 - **测试基线**：`tests/*.rs` 共有 **21** 个既有集成测试目标（本计划新增独立目标 `tests/integration_k8s_readiness.rs` `(new)` 后为 **22** 个并同步 [`docs/refactoring/integration.md`](../refactoring/integration.md)）；默认特性下全仓 `#[ignore]` 共有 **3** 处（`snapshot_reader_retention_tests.rs:450`、`smart.rs:2772`、`native_projection_tests.rs:440`；另有 2 处仅在 `--features fastcdc` 下生效于 `tests/integration_fastcdc_libra.rs:340,442`）。所有 `cargo test` 执行均须前置 `source .env.test && `。
 - **CI / 发布规则基线**：[`AGENTS.md`](../../AGENTS.md#L295) 与 [`.github/scripts/release-gate.mjs`](../../.github/scripts/release-gate.mjs#L13-L16) 规定两仓须保持同版本号同步建 tag 与发布，120 秒轮询上限内两仓 `release-gate` 交叉校验对端 tag 解引用指向绿灯 `main` HEAD；`2026-12-02 09:19:36 UTC` 用户书面决议已解决 `.github/workflows/mono-engine-deploy.yml` push-main Harbor 构建与 `release-gate` 的历史冲突，建 tag 前仅以 `repository-gates.yml`（`mega2`）与 `ci.yml`（`megaui`）全绿为前置。
 - **并发计划基线**：`plan-status.md` 的 deploy-local 现行行登记草稿 `docs/plan/plan-20261212-deploy-local.md`（当前草稿版本与卡清单以 `plan-status.md` 现行行为准）。本计划与其共享 `Cargo.toml` 版本面及部分 Compose / 部署文档。先后顺序由 `DEP-KRD-04` 的发布仲裁决定，版本号用动态 `v${NEXT_PATCH}`。
-- **工作区既有未追踪项**：`docs/plan/plan-20261212-deploy-local.md` 与 `scripts/tests/__pycache__/test_deploy_local_wizard.cpython-315.pyc` 为既有本地未追踪项，本计划全程不得修改、删除或纳入提交。
-- **计划落地提交约定（ER-07 / `GC-12`）**：本计划取得 R33 独立双审（0 P0 / 0 P1）后、实施 `KRD-01` 之前，以只含 `docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md` 的精确签名提交落地。要么等 `docs/plan/plan-20261212-deploy-local.md` 的计划提交先进入 `main`，要么用 `libra add -p` 只暂存 KRD hunk。`plan-status.md` 与 `README.md` 里 deploy-local 尚未提交的账本行不得被这次提交扫入。不触发代码版本递增。
+- **工作区隔离**：两仓初始工作区干净。并行计划 `plan-20261212-deploy-local.md` 尚未入库，保持其账本状态与原有编号，不纳入其草稿或缓存文件。
+- **计划落地提交约定（ER-07 / `GC-12`）**：本计划取得 R58 独立双审（0 P0 / 0 P1）后、实施 `KRD-01` 之前，以只含 `docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md` 的精确签名提交落地。若有并行计划未暂存变更，则要么等 `docs/plan/plan-20261212-deploy-local.md` 的计划提交先进入 `main`，要么用 `libra add -p` 只暂存 KRD hunk。`plan-status.md` 与 `README.md` 里 deploy-local 尚未提交的账本行不得被这次提交扫入。不触发代码版本递增。 落地前后均须以落地提交父版本逐行核对两份账本，除将 HEAD 中未入库的 deploy-local 与 pi-agent-service 断链改为原样文件名（共 5 个链接，仅去掉链接标记）外，新增与删除仅限本计划条目，其他计划原文不变，尤其 MTR38 至 MTR41 的引用逐项同数。
 
 ### 当前缺口
 
@@ -59,13 +59,13 @@
 | `GAP-KRD-07` | **P1** | [`src/server/http_server.rs`](../../src/server/http_server.rs#L715-L913) 停机链路最坏耗时按顺序可达 `10s (authz) + 30s (drain) + 30s (worker joins) + 5s+ (storage_events) >= 75s`（`multi.rs` 再叠 SSH `5s` + watcher `5s` + sink `5s`），而 [`multi.rs`](../../src/commands/service/multi.rs#L20-L26) 当前仅等 `10s` | `KRD-07` |
 | `GAP-KRD-08` | **P1** | [`src/server/ssh_server.rs`](../../src/server/ssh_server.rs#L117-L156) 在空 Vault 读 `ssh_server_key` 返回 `None` 时各自无锁生成不同 Ed25519 私钥，多副本并发冷启动产生不同主机指纹 | `KRD-08` |
 | `GAP-KRD-09` | **P1** | [`src/ceres/pack/mod.rs`](../../src/ceres/pack/mod.rs#L615-L624) 直接用 `sysinfo` 宿主机内存计算百分比上限，未按 `/proc/self/cgroup` + `/proc/self/mountinfo` 向上遍历嵌套 cgroup 祖先节点取最小有效上限 | `KRD-09` |
-| `GAP-KRD-10` | **P0** | [`src/jupiter/redis/snowflake_worker.rs`](../../src/jupiter/redis/snowflake_worker.rs#L63-L106) 遇错即退出且无单调到期硬围栏，[`id_generator.rs`](../../src/jupiter/utils/id_generator.rs#L63-L83) 在 64 槽耗尽静默退回 hash，[`src/context/mod.rs`](../../src/context/mod.rs#L219) 处尚未生成 `service_shutdown`（延迟到 `L377`），仅置 `/readyz` 503 无法阻止已运行任务/SSH/在途请求在失租后继续签发重复 ID，且 [`import_repo.rs`](../../src/commands/import_repo.rs#L243-L244) 先调无上下文 `init_connection` | `KRD-10`, `KRD-21`, `KRD-22`, `KRD-24`, `KRD-42`, `KRD-26`, `KRD-31` |
+| `GAP-KRD-10` | **P0** | [`src/jupiter/redis/snowflake_worker.rs`](../../src/jupiter/redis/snowflake_worker.rs#L63-L106) 遇错即退出且无单调到期硬围栏，[`id_generator.rs`](../../src/jupiter/utils/id_generator.rs#L63-L83) 在 64 槽耗尽静默退回 hash，[`src/context/mod.rs`](../../src/context/mod.rs#L219) 处尚未生成 `service_shutdown`（延迟到 `L377`），仅置 `/readyz` 503 无法阻止已运行任务/SSH/在途请求在失租后继续签发重复 ID，且 [`import_repo.rs`](../../src/commands/import_repo.rs#L243-L244) 先调无上下文 `init_connection` | `KRD-10`, `KRD-55`, `KRD-21`, `KRD-22`, `KRD-24`, `KRD-42`, `KRD-26`, `KRD-56`, `KRD-31` |
 | `GAP-KRD-11` | **P0** | [`Dockerfile`](../../Dockerfile#L12-L55) 以 `root` 运行且 `CMD` 硬编码 `--config /etc/mega2/config.toml` 压制 `MEGA_CONFIG`，缺 `ENV MEGA_CACHE_DIR=/var/lib/mega2/cache`，须保留 `curl` 兼容 [`docker-compose.test.yml`](../../docker/docker-compose.test.yml#L240-L241) | `KRD-11` |
 | `GAP-KRD-12` | **P2** | [`Mst2Config`](../../src/config/model.rs#L1470) 中 `pub auth_token: Option<String>` 未采用 [`SecretString`](../../src/config/secret.rs#L28) 脱敏，修改需同步 3 个生产文件与 6 个单测调用点 | `KRD-12` |
 | `GAP-KRD-13` | **P2** | [`Cargo.toml`](../../Cargo.toml#L103)、[`src/api/mod.rs`](../../src/api/mod.rs#L7) 与 [`src/server/http_server.rs`](../../src/server/http_server.rs#L1033-L1036) 挂载未使用 `tower_sessions::MemoryStore`，每次响应发出 `.with_secure(false)` 无用 Cookie | `KRD-13` |
-| `GAP-KRD-14` | **P2** | [`LogConfig`](../../src/config/model.rs#L812-L828) 与 [`src/cli.rs`](../../src/cli.rs#L250-L338) 仅支持文本层且 `reload::Layer` 泛参写死默认 formatter，未 boxed / 枚举化以支持 `tracing-subscriber` `"json"` | `KRD-14` |
+| `GAP-KRD-14` | **P2** | [`LogConfig`](../../src/config/model.rs#L812-L828) 与 [`src/cli.rs`](../../src/cli.rs#L250-L338) 仅支持文本层且 `reload::Layer` 泛参写死默认 formatter，未 boxed / 枚举化以支持 `tracing-subscriber` `"json"` | `KRD-14`, `KRD-49` |
 | `GAP-KRD-15` | **P2** | [`.github/workflows/docker.yml`](../../.github/workflows/docker.yml#L236-L245) 未导出标准化 `mega2-manifest-digest.txt` 制品，[`.github/workflows/mono-engine-deploy.yml`](../../.github/workflows/mono-engine-deploy.yml#L52-L73) 缺乏完整 `${GITHUB_SHA}` tag 与 digest 摘要 | `KRD-15` |
-| `GAP-KRD-19` | **P0** | [`linux-megaui-compose.yml`](../../linux-megaui-compose.yml#L175-L232)、[`macos-orbstack-megaui-compose.yml`](../../macos-orbstack-megaui-compose.yml#L170-L227)、[`docker/docker-compose.test.yml`](../../docker/docker-compose.test.yml#L383-L401) 与 [`linux-storage-only-compose.yml`](../../linux-storage-only-compose.yml#L193) 在 `megaui` 新镜像下存在 `MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED=1` 被拒、缺 `MEGA_COLLAB_BROWSER_URL`、`drizzle-kit migrate` 绕过迁移锁及旧 Root 属主 `mega2-data` 卷升级权限冲突 | `KRD-29`, `KRD-32`, `KRD-25`, `KRD-43`, `KRD-33`, `KRD-27`, `KRD-34`, `KRD-19`, `KRD-44`, `KRD-28`, `KRD-45`, `KRD-35`, `KRD-30`, `KRD-36` |
+| `GAP-KRD-19` | **P0** | [`linux-megaui-compose.yml`](../../linux-megaui-compose.yml#L175-L232)、[`macos-orbstack-megaui-compose.yml`](../../macos-orbstack-megaui-compose.yml#L170-L227)、[`docker/docker-compose.test.yml`](../../docker/docker-compose.test.yml#L383-L401) 与 [`linux-storage-only-compose.yml`](../../linux-storage-only-compose.yml#L193) 在 `megaui` 新镜像下存在 `MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED=1` 被拒、缺 `MEGA_COLLAB_BROWSER_URL`、`drizzle-kit migrate` 绕过迁移锁及旧 Root 属主 `mega2-data` 卷升级权限冲突 | `KRD-29`, `KRD-32`, `KRD-25`, `KRD-43`, `KRD-33`, `KRD-53`, `KRD-54`, `KRD-60`, `KRD-27`, `KRD-34`, `KRD-19`, `KRD-44`, `KRD-28`, `KRD-45`, `KRD-35`, `KRD-30`, `KRD-36`, `KRD-57`, `KRD-58`, `KRD-47`, `KRD-46`, `KRD-50`, `KRD-51`, `KRD-52`, `KRD-48` |
 
 ---
 
@@ -74,8 +74,9 @@
 | 关联计划/文档 | 关系与边界说明 |
 |---|---|
 | [`plan-long.md`](plan-long.md) | 承接 `SB-01`（生产零新增 `unwrap`/`expect`/`panic`）、`SB-02`（`SecretString` 凭证统一收敛，对应 `KRD-12`）与 `SB-03`（测试与 CI 质量门禁）长期要求 |
-| `../megaui/docs/plan/plan-20261212-kubernetes-readiness.md` | 配对计划（覆盖 `megaui` `KUI-01..KUI-34`）；双方通过 `DEP-KRD-01`（← `DEP-KUI-02`）、`DEP-KRD-02`（→ `DEP-KUI-03`）、`DEP-KRD-05`（`KRD-36` → `DEP-KUI-04`）与 `DEP-KRD-06`（← `DEP-KUI-05`）建立严格无环单向依赖；对端 `KUI-28` 先向 `KRD-28`、`KRD-45`、`KRD-48`、`KRD-35`、`KRD-30` 与 `KRD-36` 交付本地候选镜像（`pull_policy: never`；本地接受集为 `KUI-01..11`、`KUI-15..34` 共 31 张），`KRD-19`/`KRD-44` 分别对齐两份根模板，`KRD-28`/`KRD-45`/`KRD-48`/`KRD-35`/`KRD-30` 对齐测试 Compose，终由 `KRD-36`（`handoff`）完成全栈协作鉴权与 WS 拒绝联调并向 `../megaui` `KUI-13` 交付 `DEP-KRD-05`，共同在 `KRD-17` 完成 `v${NEXT_PATCH}` 双仓同版本 `patch` 发布 |
+| `../megaui/docs/plan/plan-20261212-kubernetes-readiness.md` | 配对计划（覆盖 `megaui` `KUI-01..KUI-36`）；双方通过 `DEP-KRD-01`（← `DEP-KUI-02`）、`DEP-KRD-02`（→ `DEP-KUI-03`）、`DEP-KRD-05`（`KRD-36` → `DEP-KUI-04`）与 `DEP-KRD-06`（← `DEP-KUI-05`）建立严格无环单向依赖；对端 `KUI-28` 先向 `KRD-28`、`KRD-45`、`KRD-48`、`KRD-35`、`KRD-30` 与 `KRD-36` 交付本地候选镜像（`pull_policy: never`；本地接受集为 `KUI-01..11`、`KUI-15..36` 共 33 张），`KRD-19`/`KRD-44` 分别对齐两份根模板，`KRD-28`/`KRD-45`/`KRD-48`/`KRD-35`/`KRD-30` 对齐测试 Compose，终由 `KRD-36`（`handoff`）完成全栈协作鉴权与 WS 拒绝联调并向 `../megaui` `KUI-13` 交付 `DEP-KRD-05`，共同在 `KRD-17` 完成 `v${NEXT_PATCH}` 双仓同版本 `patch` 发布 |
 | `docs/plan/plan-20261212-deploy-local.md` | 同仓并发草稿。草稿版本、卡数与仲裁说明以 `plan-status.md` 现行行为准。双方共享 `Cargo.toml`、`Dockerfile`、`docs/deployment.{md,zh.md}` 与 Compose。`DEP-KRD-04` 规定谁先通过双审谁先占用 `v${NEXT_PATCH}` |
+| `docs/plan/plan-20261213-pi-agent-service.md` | 并行计划共享 Compose 和版本，按 `DEP-KRD-04` 串行，禁止交错提交与发布。 |
 | [`plan-20261201-service-principal-bot.md`](plan-20261201-service-principal-bot.md) | 沿用其已验证的 `v2.6` 模板结构与 `AGENTS.md:295` 远端 `mono-engine-deploy.yml` 门禁口径 |
 | [`plan-status.md`](plan-status.md) 与 [`README.md`](README.md) | 状态与文档索引唯一权威登记处；每卡完成后同步推进并记录 `DEP-KRD-*` / `DEFER-KRD-*` |
 | `../deployment2` | 历史 GKE 参考输入（不修改其任何文件；其 `preStop` 等临时绕过手段在本计划完成后可由新版本原生能力取代） |
@@ -84,12 +85,39 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**未启动（v0.33 待 R33 独立双审）** —— `2026-12-15 05:09:39 UTC` 基于 R32 独立双审（Codex `FAIL` 报告 `676a17641e75715870ff0a3d2cd3f544b510d4355a3ebf21024454c5c79a664c`：`mega2 0/1/0`、`megaui 0/1/0`；Claude Code `PASS` 报告 `fddaaec9ed5b712f062e8487197abb407ba8544e54e6a4db305b5d1e3a60b5a7`：`mega2 0/0/3`、`megaui 0/0/2`；评审对象冻结 v0.32 SHA `cd2990dd1562e4d725614cfe7c2494e0bfac30989731bd37931bc67d6d216a6a` / `1f515ac04399b64c21af093c0e401d3955b86d9bc15a4daea9ea3b311ee13d3d`）完成 v0.33 闭环修订（`ACTIVE_REVIEW_ROUND="R33"` / `v0.33`）：**`X29-04`** 补齐 cell-wide 与相邻判定共用的执行/结果词集合，`green`/`synced`/`found` 在逗号前后均拒绝零 tests/specs/cases，`all` 不遮蔽结果词；从相邻结果集合移除 `ok`，使 `0 specs ok` 与 `0 specs, ok` 均保持中性放行；kind 仍限任意单个词，peel 仍限 `signed`/`committed`/`pushed`；52 卡保持 `pending / 空`，下一门为 R33。
+- **当前阶段**：**v0.58 已通过 R58 独立双审，待完成 M0 签名落地**。2026-12-16 15:07:34 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
 | 时间 | 触发 | 变更内容 | 原卡 → 新卡 | 受影响的引用 |
 |---|---|---|---|---|
+| `2026-12-16 15:19:21 UTC` | R58 独立双审（`v0.58`） | 两份报告均通过，绑定双仓冻结字节、报告摘要与处置记录，准备签名落地。 | 60 + 36 卡不变 | 双仓 M0 和五份账本 |
+| `2026-12-16 15:07:34 UTC` | R57 双审修订（`v0.58`） | 终态提交自身 SHA 与 C/D 只接受固定占位和未决记录，拒绝提前宣称成功。限定实施证据父章节，绑定 KUI-13 远端结果，统一 KUI-14 编号、交接表顺序与文档归属。 | 60 + 36 卡 | KRD-03、10、23、24、27、16、17、18，KUI-12、13、14，五份账本 |
+| `2026-12-16 14:53:18 UTC` | R56 双审修订（`v0.57`） | 两仓签名审计覆盖交接表全部七行，KUI-13 推送前补核自身证据。同步修正章节识别、ER-06 预填、终态归属、工具与计数说明、回滚例外和 KUI-14 版本核验，保留全部已批准数量。 | 60 + 36 卡 | KRD-17、18、27、33、34、KUI-12、13、14、共用检查与账本 |
+| `2026-12-16 14:37:02 UTC` | R56 冻结前审批（`v0.56`） | 用户明确回复「批准两项增量，继续双审与实施」。KRD-25 的验证项从 82 增至 84，KRD-27 从 76 增至 78，分别独立核验镜像和拉取策略，保留全部检查。 | 60 + 36 卡 | mega2 EX-04、EX-06 和配套计划 |
+| `2026-12-15 23:56:33 UTC` | R55 评审修订（`v0.56`） | M55-01 排除 HTML 注释中隐藏的平台标题和升级命令。U55-01 修正带成功前缀的终态文档核对。明确两项计数增量尚待批准。 | 60 + 36 卡 | KRD-33/34、KUI-12/13/14、EX-04/06、共用夹具及账本 |
+| `2026-12-15 23:44:13 UTC` | R54 评审修订（`v0.55`） | 按卡校验文档交付清单与 C/D 继承归属，拒绝否定记录、错误模板和自继承。平台命令按完整行核验，KRD-25、27 将镜像与拉取策略各自列为独立验证项，更正 KUI-12 在跨仓交接后的顺序。 | 60 + 36 卡 | KRD-25/33/27/34/36/18、KUI-12/13/14、EX-04/06、共用夹具及账本 |
+| `2026-12-15 23:36:00 UTC` | R53 评审修订（`v0.54`） | 修正升级检查的函数作用域和双语平台章节识别，加载时核对全部函数，正反测按字段核验失败原因。对齐跨仓文档交付用语检查。 | 60 + 36 卡 | KRD-25/33/27/34/36、KUI-12/13、共用夹具及账本 |
+| `2026-12-15 23:22:47 UTC` | R52 评审修订（`v0.53`） | 绑定主服务和迁移卷、成功依赖及平台双语章节，核对默认值与显式覆盖，明确逐次镜像核验和编号归属，指定交接后证据承载提交。 | 60 + 36 卡 | KRD-11/16/25/27/33/34/36、KUI-01/16/18/20 |
+| `2026-12-15 23:09:36 UTC` | R51 评审修订（`v0.52`） | 修正两种 OrbStack 模板的 AC 与读回留证，首位消费者从 KRD-11 起核对夹具准入，固定双仓记录位置。 拒绝期并行采样、密钥错误绑定阶段，碰撞实测正式入口与指定状态，观测在目录释放后发布。 | 60 + 36 卡 | KRD-11/27/34、双仓证据规范、KRD-29/32/36/47、KUI-30/34 |
+| `2026-12-15 22:54:31 UTC` | R50 评审修订（`v0.51`） | 错配诊断固定脱敏，数据库和保留卷碰撞复用正式入口，旧租约查询失败关闭升级，例外卡分项留证并同步夹具准入与收尾位置。 | 60 + 36 卡 | KRD-11/29/32/25/33/27/34/46/47/51、KUI-16/18/20/28 |
+| `2026-12-15 22:36:02 UTC` | R49 评审修订（`v0.50`） | 在 macOS Bash 3.2 上实测短任务与归档探针，修正 EXIT 清理的变量生存期。 KRD-59 保持纯文档，改为卡内逐份验证四篇指南。明确夹具负控和释放证据的归属，校准对端账本。 隔离业务拒绝与清理失败，收紧探针总时限，OrbStack 静态门按只读审计登记并分别测试数据库与 Redis 错配。 拆开两仓共 10 张卡的独立判据，按用户本次会话批准的 G-03 数量例外逐卡登记。独立双审、每项检查、双仓发布门禁与原定 v0.45.13 目标不变。 | 60 + 36 卡 | 共用短任务、KUI-28、KRD-59、夹具验收归属与台账、升级短任务、KRD-50/51、KUI-18、G-03 门族清单 |
+| `2026-12-15 19:47:59 UTC` | R48 评审修订（`v0.49`） | 统一专属项目与子进程加载，改正默认分支读回、短任务与哨兵的归属和故障注入、超时及释放，按独立验收条件划分审核范围。 | 60 + 36 卡 | 共用约定、KRD-11/25/27/29/32/33/34/36/43/46/47、共存测试与 KUI-03/12/28/34/35 |
+| `2026-12-15 19:29:11 UTC` | R47 评审修订（`v0.48`） | 补足锁内最终取消检测、HTTP 传输判定、卷迁移不跟随链接、临时资源失败恢复、候选标签释放、升级基线和跨仓验收约束。 | 60 + 36 卡 | KRD-11/25/27/29/32/33/34/35/36、KUI-16/18/20/28/30/34、共用约定与账本 |
+| `2026-12-15 19:08:42 UTC` | R46 评审修订（`v0.47`） | 补全 Web 启动归属标签与登记，收紧 UID 文件模式和离线 Corepack 验收，固定非默认镜像渲染负控，同步独占范围及粒度。 阶段观察、收尾与同 PID 原子生效分离，补上归档权限、构建记录留存及不完整响应负控。 | 60 + 36 卡 | KRD-28/32/35/36/40/53/57、KUI-18 及账本、KRD-11、KUI-20/28 |
+| `2026-12-15 18:53:00 UTC` | R45 评审修订（`v0.46`） | 更正持久存储初始化等待、冷构建时限、配置投影、原始镜像绑定与独占清理，补强管理库负控并同步计数。 | 60 + 36 卡 | KRD-11/29/32/33/53/54/48/35/30/36/52/59、KUI-03/16/18/12/14、共享镜像约定及账本 |
+| `2026-12-15 18:30:40 UTC` | R44 评审修订（`v0.45`） | 拆出双语持久化指南与旧栈切换，逐卡绑定文档证据。补齐服务启动及迁移负控、候选镜像不可变身份、卷归属、运行脚本适配、Rust 接口兼容与粒度计数。 | 60 + 36 卡 | KRD-05/06/12/13/16/25/27/28/30/32/33/34/35/36/39/43/45/48/52/54/59/60，KUI-01/07/09/12/13/14/15/16/18/20/23/27/30/34/36 等及账本 |
+| `2026-12-15 18:00:03 UTC` | R43 评审修订（`v0.44`） | 在两次隔离实启中核验本项目迁移身份与成功退出后再启动 Web。按行为重新核算 MST2、依赖移除、限流升级，补入双语持久化、重启恢复与实测，收紧文档证据、测试镜像和镜像清单检查。 | 58 + 36 卡 | KRD-12/13/15/35/39/43/52/36/18，KUI-07/10/12/13/16/23/35/36 和账本 |
+| `2026-12-15 17:40:25 UTC` | R42 评审修订（`v0.43`） | 拆分准入与拒绝日志，按模板划清割接 profile、网络、锚点和默认命令验收。校正迁移与邮件卡全量门和零发送验收，补齐交接负控、清理、依赖、双语约定和本地 CI 复现。 | 58 + 36 卡 | KRD-01/10/11/26/25/47/33/27/34/52/45/48/16/17，KUI-01/02/03/23/12/13 及账本 |
+| `2026-12-15 17:19:42 UTC` | R41 评审修订（`v0.42`） | 按 HEAD 隔离本计划账本改动，修复合法错误文档路径判定。按部署入口分配五份 Redis 验收，校准签发日志、升级清理、审计说明及 UI 用例与交接范围。 | 58 + 36 卡 | KRD-26/29/32/25/33/54/27/34/35/44/58/36/16/17/18，KUI-06/08/12/13/14/25/35/36 与交接账本 |
+| `2026-12-15 17:01:41 UTC` | R40 评审修订（`v0.41`） | 同步旧库恢复命令、历史上界负控、双基线镜像、锁取消及首启归属，补齐交接守卫和索引。 | 58 + 36 卡 | KRD-31/29/32/25/33/27/34/37/04/38，KUI-28/08/36 及双仓索引 |
+| `2026-12-15 16:42:03 UTC` | R39 评审修订（`v0.40`） | 闭合安装器新旧模板识别、Redis 数据耐久性及割接恢复、签发时钟回拨、邮件拒连与后台启动。补齐预推送校验、交接写集和账本。 | 58 + 36 卡，新增 KRD-57、KRD-58 | KRD-55/31/57/58/53/54/36、KUI-35/36/28/13 与配对账本 |
+| `2026-12-15 16:22:07 UTC` | R38 评审修订（`v0.39`） | 分离进程级预留时间窗、一次性命令回收与邮件对账扫描。明确 Redis 持久性及恢复、锁争用下取页上限、SMTP 歧义边界、镜像来源、签名链与逐项验收状态核对。 | 56 + 36 卡，新增 KRD-55、KRD-56 和 KUI-36 | KRD-55/56/31/48/36/17、KUI-08/35/36/28/12/13、关联 Compose 与配对账本 |
+| `2026-12-15 15:56:30 UTC` | R37 评审修订（`v0.38`） | 拆分安装器、独立存储模板和候选镜像交接，补齐 Vault 预迁移与 Redis 割接的既有集成入口，明确租约收尾、清理命令中断和安装权限，校准限流、PG 双连接与同卡文档验收。 | 54 + 35 卡，新增 KRD-53、KRD-54、KUI-35 | KRD-01/07/10/24/31/33/53/54，KUI-07/11/17/35/28，部署与审计账本 |
+| `2026-12-15 15:33:41 UTC` | R36 评审修订（`v0.37`） | 收敛独占测试库的迁移、准入与停机割接，验证非 root 存储部署、租约和退出预算，区分发送回写与人工核对，校准清扫、限流和文档审计。 | 52 + 34 卡与依赖顺序不变 | KRD-08/10/24/26/31/33、KUI 限流和投递、双仓文档覆盖核对 |
+| `2026-12-15 15:17:17 UTC` | R35 评审修订（`v0.36`） | 为割接前置集成测试补专库准备，按真实类型区分 Vault 解析与入口接线，拆清探针与排空，补全 Worker 迁移文档及变量校验、两笔交接历史、在线主键和投递歧义重试约束，校准文档与账本。 | 52 + 34 卡与依赖顺序不变 | 运行期接线、过渡夹具、配对发布、0040 与 OP-01 |
+| `2026-12-15 14:59:28 UTC` | R34 评审修订（`v0.35`） | 限定 0.45.13 并校验不可变版本、隔离平行账本、校正追溯和终态文档数、补齐迁移槽冲突处理和邮件失败、接管及发送端幂等键测试。补齐 exact 测试落点、双语指南、预排空变量、rateLimit 导出、23h 边界、前滚编号、最新质量门、标注 tag 与实际发布链的联调证据绑定。 | 52 + 34 卡与依赖顺序不变 | 配对发布、迁移、OP-01 与五账本 |
+| `2026-12-15 14:42:17 UTC` | ER-02 现行基线校正（`v0.34`） | 保留已发布的 `0036_remove_document_status`、`0037_release_attribution` 和 `0038_doc_workspace`，六项迁移从 `0039` 递增到 `0044`，兼容已启用的邮件服务器配置。 | 52 + 34 卡与依赖顺序不变 | 配对发布、迁移验收、双审及五份账本 |
 | `2026-12-12 06:42:07 UTC` | 初稿（`v0.1`） | 按 `plan-template.md` v2.6 起草 `KRD-01..KRD-18`（15 代码/移除卡 + `KRD-16` 7 表面审计 + `KRD-17` 发布点 + `KRD-18` 终态收口） | `N/A` | 全计划初版、`plan-status.md`、`README.md` |
 | `2026-12-12 07:21:00 UTC` | review R1（`FAIL`：`M01..M11`、`M-P0-1`、`M-P1-1..9`、`M-P2-1..10`） | ① 恢复模板原文 `GC-01..12`、完整 6 列 `REL` 表与 15 列粒度审计表，拆解所有复合 AC/VER 并移除继承全局门计数；② 弃用 `ctrlc/termination`，改用 Unix `SIGINT`/`SIGTERM` 与启动前 `CancellationToken`（`KRD-01`）；③ `KRD-03` 改用 `get_pending_migrations_read_only` 并补齐 `traces_search_index.rs` 等 `DbConfig` 字面量及 DDL-denied 角色验证；④ 拆出 `KRD-20` 重构 K8s 只读 Secret `0440`+`..data` 兼容；⑤ 补齐 `KRD-05` `VaultBootstrapConfig` 与 `--key-path` 优先级；⑥ `KRD-06` 通过 CLI/env 延迟保持 `CommonHttpOptions` 不变；⑦ `KRD-07` 按全部实际常量之和动态计算预算；⑧ `KRD-09` 补嵌套 cgroup 祖先最小值；⑨ `KRD-10` 改单调 deadline+硬熔断并拆出 `KRD-21`/`KRD-22` 收敛全仓 `IdInstance::next_id()`；⑩ `KRD-11` 加 `MEGA_CACHE_DIR` 与默认 `CMD` 实测；⑪ `KRD-12` 补齐 6 测试点；⑫ 新增 `KRD-19` 对齐 Compose 栈与 `mega2-data` Root 卷升级并建立对称 `DEP-KRD-05`；⑬ 增加 `DEP-KRD-04` 与动态 `v${NEXT_PATCH}`（移除硬编码下一 patch 版本号）；⑭ 内嵌可运行 `GC-11` Python 守卫与独立 `tests/integration_k8s_readiness.rs` | `KRD-04` → `KRD-04, KRD-20`；`KRD-10` → `KRD-10, KRD-21, KRD-22`；新增 `KRD-19` | `实施顺序`、`依赖登记表`、`发布分组与并发窗口`、`任务卡粒度审计表`、`测试矩阵`、`追溯表`、`里程碑`、`风险登记`、`plan-status.md`、`README.md` |
 | `2026-12-12 13:54:00 UTC` | R2 `FAIL` 关闭修订（`v0.3`，25 卡 `KRD-01..KRD-25`） | 关闭 `M-R2-01..09`、`M2-P2-1..10`、`X-P1-1`：不相交 Snowflake 池与迟到拒绝，拆出 `KRD-24`；Vault 两阶段冷启动；`KRD-11` 改用 `/api/openapi.json` 并配隔离 Docker OpenAPI 实测；`KRD-17` 改为自洽路径白名单与 `gh api` 两步解引用；继承门移出计数；原样嵌入列 0 `GC-11` 词法守卫；OrbStack 卷迁入 `KRD-25`；新增 `DEP-KRD-06`；`KRD-23` 承接 `service migrate`；去掉复合谓词与模块级 `--lib` 过滤；按 `plan-status.md` 现行 `deploy-local` 行动态协调并去除硬编码补丁号；`KRD-16` 复用已有精确单测名；`KRD-18` 对齐 24 张前序卡 | `KRD-03`→`KRD-03,KRD-23`；`KRD-10`→`KRD-10,KRD-24`；`KRD-19`→`KRD-25,KRD-19` | 实施顺序、依赖登记表、粒度审计表、`DEFER-KRD-04`、`plan-status.md`、`README.md` |
@@ -136,7 +164,7 @@
   1. 利用 [`Cargo.toml`](../../Cargo.toml#L97) 已有的 `tokio = { features = ["full"] }`，在 Unix 使用 `tokio::signal::unix::SignalKind::{interrupt, terminate}()`：一次性命令（含 `service migrate`）收到 `SIGINT`/`SIGTERM` 以 `130` / `143` 非零退出，绝不捕获 `SIGHUP`。
   2. 在 `cli.rs` / `commands/service/mod.rs` 构建 `AppContext` **之前** 创建共享 `CancellationToken` 并挂载信号转发器，传入 `AppContext`（使 `KRD-02`/`KRD-04`/`KRD-08`/`KRD-10` 的初始化与后台协程均在起点绑定同一令牌）。
   3. 保持 `CommonHttpOptions` 不变（全仓 10 处 `CommonHttpOptions {` 字面量，其中 `tests/integration_github_sync.rs` 有 7 处），在 `service http` 与 `service multi` 新增 `--shutdown-readiness-delay-secs`（env `MEGA_SHUTDOWN_READINESS_DELAY_SECS`，默认 `0`，K8s 推荐 `5`）与 `start_http_with_readiness_delay`；收到取消后立即置 `/readyz` `503 draining`，维持 HTTP listener 接收请求 `delay` 秒后再取消 `axum::serve` `with_graceful_shutdown`。
-  4. 在 `http_server.rs` 以组合函数 `http_shutdown_grace_budget(config, readiness_delay)` 动态加总全部真实常量（`readiness_delay + 10s authz + 30s drain + 30s worker_join + config.storage_events.shutdown_grace_seconds + 5s slack >= 80s + delay`），K8s 文档统一推荐 `terminationGracePeriodSeconds: 120`（`>= 100s + delay`）。
+  4. 在 `http_server.rs` 以组合函数 `http_shutdown_grace_budget(config, readiness_delay)` 动态加总全部真实常量（`readiness_delay + 10s authz + 30s drain + 30s worker_join + config.storage_events.shutdown_grace_seconds + 5s slack`），按秒配置 `terminationGracePeriodSeconds >= max(120, 100 + delay, 75 + storage_events.shutdown_grace_seconds + delay + T_multi)`，`T_multi=21`（SSH、watcher、projection sink、abort 收尾各 5 秒，进程租约释放 1 秒），`120` 仅为 delay=5、storage=5 时的推荐示例。
 - **Alternatives considered:** 修改 `CommonHttpOptions` —— 会破坏全仓 10 处 `CommonHttpOptions {` 字面量（`tests/integration_github_sync.rs` 占 7 处），属于不必要的公开结构扩张；强行依赖外部 `preStop: sleep` —— 跨编排不自洽且与 `/readyz` 状态机脱节。
 - **Consequences:** 需严格保持 `http_server.rs` 新增阶段时限均并入同一预算公式。
 - **Revisit when:** 后台清理任务改为全并发等待或引入外部优雅停机编排 Hook 时。
@@ -158,7 +186,7 @@
 - **Status:** Accepted（R2 修订）
 - **Context:** PostgreSQL Advisory Lock 可以串行化 DB 初始化，但 **无法把一个 Pod 本地私有盘生成的 `core_key.json` 传给另一个空盘 Pod**；同时 Kubernetes `Secret` 挂载卷的挂载目录是 kubelet 管理的 `drwxrwxrwt`（`1777`），目标密钥通常是指向 `..data/<key>` 的符号链接，且配置 `fsGroup: 10001` 后文件权限为 `0440`，任何检查父目录或 `mode & 0o077 == 0` 的设计都会使集群部署必然崩溃；此外 `VaultBootstrapConfig` 未解析 `[vault]` 配置节。
 - **Decision:**
-  1. 冷启动所有者在 advisory lock `(1297043025, 1229867351)` 下走两阶段协议：Step A 向已有 `vault_create_once` 写入 `"__vault_bootstrap_in_progress__"`；Step B 完成 `rvault.init` / `unseal` / `ensure_runtime_credentials` / `revoke_root_token` 并清空 `root_token`；Step C 以 `0600` 临时文件 `sync_all` + `rename` + 父目录 `fsync` 落盘；Step D 在单个事务写入 `"__vault_bootstrap_committed__"` 并删除 in-progress 标记。rename 前的 pristine 崩溃调用 `reset_all_with_claims()` 后重跑。rename 后、提交前的崩溃只补 Step D。已提交库或旧库缺少 `core_key.json` 时返回 `CoreKeyMissing`，不改数据库行。不新增 migration。双模式生命周期仍是：**首次冷启动所有者模式**（推荐 K8s 首次初始化以 `replicas: 1` + 可写密钥目录执行，或由运维预先执行 `mega2 config vault backup` 导出并导入 K8s Secret）；**常规消费者多副本模式**（挂载只读 Secret；若 DB 已初始化但本 Pod 挂载路径缺失 `core_key.json`，必须按 `VaultError::CoreKeyMissing` fail-closed 报错，严禁尝试重新初始化）。
+  1. 冷启动所有者在 advisory lock `(1297043025, 1229867351)` 下走两阶段协议：Step A 向已有 `vault_create_once` 原子写入 `"__vault_bootstrap_in_progress__"` 与本地持久化的所有者 UUID 标记；Step B 完成 `rvault.init` / `unseal` / `ensure_runtime_credentials` / `revoke_root_token` 并清空 `root_token`；Step C 以 `0600` 临时文件 `sync_all` + `rename` + 父目录 `fsync` 落盘；Step D 在单个事务写入 `"__vault_bootstrap_committed__"` 并删除 in-progress 与所有者标记。仅原所有者持有相符 UUID 且确认 rename 前的 pristine 崩溃才调用 `reset_all_with_claims()` 后重跑。rename 后、提交前的崩溃只补 Step D。已提交库或旧库缺少 `core_key.json` 时返回 `CoreKeyMissing`，不改数据库行。不新增 migration。双模式生命周期仍是：**首次冷启动所有者模式**（推荐 K8s 首次初始化以 `replicas: 1` + 可写密钥目录执行，或由运维预先执行 `mega2 config vault backup` 导出并导入 K8s Secret）；**常规消费者多副本模式**（挂载只读 Secret；若 DB 已初始化但本 Pod 挂载路径缺失 `core_key.json`，必须按 `VaultError::CoreKeyMissing` fail-closed 报错，严禁尝试重新初始化）。
   2. 在 `vault_core.rs` 解析目标路径真实文件元数据（遵循 kubelet `..data` 符号链接解析到实际目标文件，**严禁校验父挂载目录权限**）：检测所在文件系统是否只读（`statvfs` `ST_RDONLY` 或预检只读标志 / `EROFS`）：在只读挂载且解封后无需写入新状态（`root_token.is_none()` 且无新派生/轮换令牌）时，**绝不调用 `chmod` 或 `O_TRUNC` 重写**，仅要求目标文件对当前 UID 可读、不可同组写、且全局无任何位（`mode & 0o027 == 0`，精确放行 `0400` 与 `fsGroup` 产生的 `0440`，严格拒绝 `0444`/`0644`/`0660`/`0777`）；在可写磁盘保持 `0600` 加固；若只读挂载遇到必须落盘修改的场景仍 fail-closed。
   3. 统一在 `KRD-04` / `KRD-20` / `KRD-05` / `KRD-11` 文档使用同一 Pod 安全模版：`runAsUser: 10001`、`runAsGroup: 10001`、`fsGroup: 10001`、Secret `defaultMode: 0400`（kubelet 生效 `0440`）。
   4. 为 `VaultBootstrapConfig` 增补 `#[serde(default)] pub vault: VaultConfig`，令 [`Config::load_vault_bootstrap_with_profile`](../../src/commands/config.rs#L330-L340) 与运行期共享同一 `VaultCore::resolve_key_path`，严格按 **`--key-path` CLI > `vault.core_key_path` (`MEGA_VAULT__CORE_KEY_PATH`) > `VaultCore::default_key_path()`** 覆盖全仓全部 9 处调用。
@@ -166,16 +194,16 @@
 - **Consequences:** 多副本集群必须先完成单次 Vault Secret 锚定再扩容副本。
 - **Revisit when:** 引入外部 KMS（AWS/GCP/Vault Auto-Unseal）时。
 
-### ADR-KRD-04: Snowflake 不相交 Worker 池、迟到拒绝、暂停安全签发与停机排空割接（`KRD-10`、`KRD-24`、`KRD-42`、`KRD-26`、`KRD-31`、`KRD-21`、`KRD-22`）
+### ADR-KRD-04: Snowflake 不相交 Worker 池、迟到拒绝、暂停安全签发与停机排空割接（`KRD-10`、`KRD-24`、`KRD-42`、`KRD-26`、`KRD-56`、`KRD-31`、`KRD-21`、`KRD-22`）
 
 - **Status:** Accepted（R7→v0.8 修订）
 - **Context:** 在网络分区超过 Redis `SLOT_TTL_MS`（30s）时，另一 Pod 可认领同 Worker-ID。仅靠 `/readyz` 返回 `503` 不触发 kubelet 重启容器（只摘除 Service 流量），SSH 长连接及后台队列协程会继续调 `IdInstance::next_id()` 签发重复主键；盲目 `SET ... NX` 重认领也无法消除中间被第三方短暂占用并释放导致的时钟/序号交叉；`id_generator.rs` 在 64 槽耗尽时静默回落 hash 同样制造碰撞；且 `src/context/mod.rs:219` 尚未构造 `service_shutdown`，`src/commands/import_repo.rs:243` 在连接 PG 前调用无上下文 `init_connection`。此外，仅对 PG 目录（`pg_database.oid`、`current_database()`、`current_schema()`、最早 `seaql_migrations`）做哈希无法区分共用同一 Redis 的物理克隆集群（`pg_basebackup`/快照恢复与原集群同 OID/同 migration 时间）。
 - **Decision:**
   1. 在 `AppContext::new_with_monorepo_initialization` **起始处** 构建 `service_shutdown`，先传入 `redis::init_connection_with_shutdown` 再构造其余后台状态。
-  2. 6-bit 空间拆成互斥的动态池 `0..=47` 与静态池 `48..=63`。未设置环境变量时只认领动态池，失败则拒绝启动，禁止 hash 回落。显式 ID 必须落在 `48..=63`，否则拒绝启动。配置了 Redis 时，静态 ID 还要独占 `mega2:snowflake:worker:<id>`，租约值是 `v2:<uuid>`。该键不能发现旧 env 固定进程：`mod.rs:71-81` 对 `WorkerIdSource::Env` 跳过 Redis，`snowflake_worker.rs:63-80` 失租后只跳出刷新循环。停机排空割接由 `KRD-26` 与 `KRD-31` 承担。`hash_worker_id` 改为 `48 + (fnv1a_32(identity) % 16)`。
+  2. 6-bit 空间拆成互斥的动态池 `0..=47` 与静态池 `48..=63`。未设置环境变量时只认领动态池，失败则拒绝启动，禁止 hash 回落。显式 ID 必须落在 `48..=63`，否则拒绝启动。配置了 Redis 时，静态 ID 还要独占 `mega2:snowflake:worker:<id>`，租约值是 `v2:<uuid>`。该键不能发现旧 env 固定进程：`mod.rs:71-81` 对 `WorkerIdSource::Env` 跳过 Redis，`snowflake_worker.rs:63-80` 失租后只跳出刷新循环。停机排空割接由 `KRD-26` 与 `KRD-31` 承担。`hash_worker_id` 改为 `48 + (fnv1a_32(identity) % 16)`。 hash 仅作隔离测试。产品签发必须持有租约。KRD-55 确认同一分配域的进程级上界与回收，KRD-56 负责所有 CLI 退出路径。
   3. 发送 `SET NX PX` 或 Lua `PEXPIRE` 之前采样 `attempt_mono` 与 `attempt_wall`。30s TTL 与 5s 余量得到 25s 截止。迟到的 `Ok(true)` 若围栏已是 `Poisoned`，或回复时刻不早于截止，就拒绝并进入 `Poisoned`。失租后的 `/readyz` 与 `/healthz` `503`、`service_shutdown.cancel()` 与预 TTL `exit(1)` 归 `KRD-24`。
   4. `KRD-10` 提供会拒绝 `Poisoned` 的 `try_next_id` / `next_id_fenced` 初版；`KRD-24` 负责失租 `503`、看门狗 `exit(1)` 与签发前检查，`KRD-42` 负责 `IdInstance::next_id()` 返回后截止复检、越窗丢弃与租约毒化。`KRD-21` 与 `KRD-22` 把 14 处调用迁到该入口。`KRD-22` 的守卫匹配 `IdInstance::next_id\s*\(`，避免 `src/jupiter/migration/mod.rs:237` 的文档注释误报。
-  5. `KRD-26` 在配置了 Redis 时拒绝非 `v2:` 旧租约，并在 `GET mega2:snowflake:allocator_version:<db_id>` 不等于 `v2` 时拒绝签发并打印期望键名；其中 `<db_id>` 由 `PUBLIC` 可读目录 `(pg_database.oid, current_database(), current_schema(), earliest seaql_migrations (version, applied_at))`、脱敏规范化 DB 端点（`lower(host):port/dbname`）以及可选 `MEGA_SNOWFLAKE_DOMAIN`（默认空，两独立/克隆集群共享同一 Redis 逻辑库且使用相同簇内主机别名时必填）共同 SHA-256 计算，确保物理克隆在不同端点或不同隔离域下绝不碰撞。无上下文单参 `init_connection(&config.redis)` 永不认领 Snowflake worker 或初始化 `id_generator`（后续 ID 签发调用默认 fail-closed），`src/commands/import_repo.rs:241-246` 改为先连接 PG 再调用 `init_connection_with_context`。
+  5. `KRD-26` 在配置了 Redis 时拒绝非 `v2:` 旧租约，并在 `GET mega2:snowflake:allocator_version:<db_id>` 不等于 `v2` 时拒绝签发并打印期望键名；其中 `<db_id>` 由 `PUBLIC` 可读目录 `(pg_database.oid, current_database(), current_schema(), earliest seaql_migrations (version, applied_at))`、脱敏规范化 DB 端点（`lower(host):port/dbname`）以及可选 `MEGA_SNOWFLAKE_DOMAIN`（默认空，两独立/克隆集群共享同一 Redis 逻辑库且使用相同簇内主机别名时必填）共同 SHA-256 计算，确保物理克隆在不同端点或不同隔离域下绝不碰撞。无上下文单参 `init_connection(&config.redis)` 永不认领 Snowflake worker 或初始化 `id_generator`（后续 ID 签发调用默认 fail-closed），`src/commands/import_repo.rs:241-246` 改为先连接 PG 再调用 `init_connection_with_context`。 v2 是必要条件。还须检查 KRD-55 的持久状态和本库代号完全一致。
   6. `KRD-31`（自 `KRD-26` 拆出）承载停机排空后的 `mega2 service migrate --confirm-snowflake-cutover`（仍有非 `v2:` 租约则 fail-closed；通过后写入 `v2` 并打印脱敏 `snowflake_db_id`）、仅面向全新数据库的 4 门自动盖章（`auto_migrate == true`、`MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER != true`、`was_fresh_before_migrate == true`、`0..=63` 无非 `v2:` 租约）、`src/config/validate.rs` `RESERVED_MEGA_ENV_VARS` 对 `MEGA_SNOWFLAKE_DOMAIN` / `MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER` 的白名单登记，以及成对 `docs/{configuration,deployment}.{md,zh.md}` 的 K8s `cutover Job` / Compose `mega2-snowflake-cutover` 强制同端点与同 `MEGA_SNOWFLAKE_DOMAIN` 对齐原则（严禁混用直连主库 DSN 与连接池/别名 DSN）、回滚 `DEL` 与 `pg_dump`/`pg_restore`、预 PG15 `pg_upgrade`、改库名、迁端点或物理克隆后排空重割接恢复手册。
 - **Alternatives considered:** 失租后继续尝试重建新槽位 —— `idgenerator` crate `IdInstance` 为进程级全局单例，`worker_id` 无法在进程寿命内动态热替换而不导致时钟序列乱序。
 - **Consequences:** 超过 25s 无法连接 Redis 的动态 ID 节点将主动有序失败并由 kubelet 重启获取新槽位，从根源消灭分布式 Snowflake 主键冲突。
@@ -190,11 +218,11 @@
 - **Consequences:** 默认行为完全向后兼容。
 - **Revisit when:** 需要动态运行时无重启切换 JSON/Text 日志 format 或支持 OTel exporter（`DEFER-KRD-01`）时。
 
-### ADR-KRD-06: 内置 Compose 栈、Root 卷升级与候选镜像（`KRD-29`、`KRD-32`、`KRD-25`、`KRD-43`、`KRD-47`、`KRD-33`、`KRD-27`、`KRD-34`、`KRD-46`、`KRD-50`、`KRD-51`、`KRD-52`、`KRD-19`、`KRD-44`、`KRD-28`、`KRD-45`、`KRD-48`、`KRD-35`、`KRD-30`、`KRD-36`）
+### ADR-KRD-06: 内置 Compose 栈、Root 卷升级与候选镜像（`KRD-29`、`KRD-32`、`KRD-25`、`KRD-43`、`KRD-47`、`KRD-33`、`KRD-53`、`KRD-54`、`KRD-60`、`KRD-27`、`KRD-34`、`KRD-46`、`KRD-50`、`KRD-51`、`KRD-52`、`KRD-59`、`KRD-19`、`KRD-44`、`KRD-28`、`KRD-45`、`KRD-48`、`KRD-35`、`KRD-30`、`KRD-36`）
 
 - **Status:** Accepted（R8→v0.9 修订）
 - **Context:** 对端 `../megaui` `KUI-04`/`KUI-15`/`KUI-16` 将 `collab-server` 在 `NODE_ENV=production` 开启 `MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED=1` 转为启动硬报错、在发布镜像取消构建期注入 `NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL=ws://127.0.0.1:7002`、并将 `db-init` 切为默认运行加锁迁移且移除全局安装 `drizzle-kit`；而 `mega2` 根与 `docker/` 下的 3 套 megaui compose 栈仍保留上述冲突配置且 `mega2-data` 卷在旧版本为 `root` 属主，切 UID `10001` 后重启直接 `EACCES`。
-- **Decision:** `KRD-29` 在 `src/commands/service/mod.rs` 基于当前运行 UID/GID 的实际写访问能力对数据目录执行预检（`access(W_OK)`/写删探针，仅在 `EACCES`/`EPERM` 失败关闭并提示 `chown -R 10001:10001`）；`KRD-32`（自 `KRD-29` 拆出）对已存在 `vault.core_key_path` 解析符号链接后执行 `open(O_RDONLY)` 预检并验证 K8s `0:10001 2775` 数据目录与 kubelet 双层符号链接 `..2026_* -> ..data -> core_key.json`（`0:10001 0440`）只读挂载及 `../deployment.{md,zh.md}` 运维文档。`KRD-25` 与 `KRD-33` 分别覆盖 `linux-megaui-compose.yml` 与 `linux-storage-only-compose.yml` 卷迁移，统一采用 `x-mega2-env: &mega2-env` 与 `network_mode: host` 令 `mega2-snowflake-cutover` 同端点运行（不再使用与 `network_mode: host` 互斥的 `$WORKDIR/net.yml`，行为验证改为从 `--profile upgrade config --format json` 提取 cutover 命令并以 `$PG_NET_URL`/`$RD_NET_URL` 实测同 `snowflake_db_id`）；`KRD-43`（自 `KRD-25` 拆出）覆盖 `docker/docker-compose.test.yml` `mega2-data-migrate`，`KRD-47`（自 `KRD-43` 拆出）专门承担 `M8-01` 引擎生成打标卷 `KEEP_VOL=$(docker volume create --label "krd47.owner=${RUN_ID}")`、外标签防误删、`M8-P2-3` 预存容器碰撞与五项 precheck 清理归属套件；`KRD-27`/`KRD-34` 为两份 OrbStack Compose 共享 `&mega2-env` 并显式 `-e` cutover；`KRD-46`（Linux 双根模板奇偶门 + 错配脱敏）、`KRD-50`（OrbStack megaui 渲染 `networks` 连通性 + env 奇偶门）与 `KRD-51`（OrbStack storage-only 网络与 env 奇偶门 + 双语文档同步）；其中全部容器/Compose 脚本采用唯一 `RUN_ID`、获取后 ID 跟踪，以及先于 `COMPOSE_OWNED=1` / `KEEP_GUARD=1` 的五项 precheck（零 `FLUSHDB`）。`KRD-19`/`KRD-44` 对齐双根模板；`KRD-28` 负责测试 Compose `mega2`/`website-db-init` 静态参数化，`KRD-45` 拆出为 `override.yml` 六项静态契约，`KRD-48`（自 `KRD-45` 拆出）独立检验隔离共存实启、镜像 ID、`migrate-locked.ts` 退出 0 与 `/readyz 200`；`KRD-35` 对齐 `megaui-next` 参数化；`KRD-30` 对齐 `megaui-collab` 与文档；`KRD-36`（`type=handoff`，自 `KRD-30` 拆出）执行隔离共存四服务栈的 `401`/`200 allow===false` 与 async IIFE WS 拒绝联调并向 `../megaui` `KUI-13` 交付 `DEP-KRD-05`。全部测试 Compose 共存运行采用 `$WORKDIR/override.yml`（存储服务 `ports: !override []`、暴露服务 `!override` 动态空闲端口、`networks.default.name: ${PROJ}-net`）。集成镜像来自 `DEP-KRD-06`，使用 `pull_policy: never`。`deploy-local.sh` 只做自测。
+- **Decision:** `KRD-29` 在 `src/commands/service/mod.rs` 基于当前运行 UID/GID 的实际写访问能力对数据目录执行预检（`access(W_OK)`/写删探针，仅在 `EACCES`/`EPERM` 失败关闭并提示 `chown -R 10001:10001`）；`KRD-32`（自 `KRD-29` 拆出）对已存在 `vault.core_key_path` 解析符号链接后执行 `open(O_RDONLY)` 预检并验证 K8s `0:10001 2775` 数据目录与 kubelet 双层符号链接 `..2026_* -> ..data -> core_key.json`（`0:10001 0440`）只读挂载及 `../deployment.{md,zh.md}` 运维文档。`KRD-25` 与 `KRD-33` 分别覆盖 `linux-megaui-compose.yml` 与 `linux-storage-only-compose.yml` 卷迁移，统一采用 `x-mega2-env: &mega2-env` 与 `network_mode: host` 令 `mega2-snowflake-cutover` 同端点运行（不再使用与 `network_mode: host` 互斥的 `$WORKDIR/net.yml`，行为验证改为从 `--profile upgrade config --format json` 提取 cutover 命令并以 `$PG_NET_URL`/`$RD_NET_URL` 实测同 `snowflake_db_id`）；`KRD-43`（自 `KRD-25` 拆出）覆盖 `docker/docker-compose.test.yml` `mega2-data-migrate`，`KRD-47`（自 `KRD-43` 拆出）专门承担 `M8-01` 引擎生成打标卷 `KEEP_VOL=$(docker volume create --label "krd47.owner=${RUN_ID}")`、外标签防误删、`M8-P2-3` 预存容器碰撞与五项 precheck 清理归属套件；`KRD-27`/`KRD-34` 为两份 OrbStack Compose 共享 `&mega2-env` 并显式 `-e` cutover；`KRD-46`（Linux 双根模板奇偶门 + 错配脱敏）、`KRD-50`（OrbStack megaui 渲染 `networks` 连通性 + env 奇偶门）与 `KRD-51`（OrbStack storage-only 网络与 env 奇偶门 + 双语文档同步）；其中全部容器/Compose 脚本采用唯一 `RUN_ID`、获取后 ID 跟踪，以及先于 `COMPOSE_OWNED=1` / `KEEP_GUARD=1` 的五项 precheck（零 `FLUSHDB`）。`KRD-19`/`KRD-44` 对齐双根模板；`KRD-28` 负责测试 Compose `mega2`/`website-db-init` 静态参数化，`KRD-45` 拆出为 `override.yml` 六项静态契约，`KRD-48`（自 `KRD-45` 拆出）独立检验隔离共存实启、镜像 ID、`migrate-locked.ts` 退出 0 与 `/readyz 200`；`KRD-35` 对齐 `megaui-next` 参数化；`KRD-30` 对齐 `megaui-collab` 与文档；`KRD-36`（`type=handoff`，自 `KRD-30` 拆出）执行隔离共存四服务栈的 `401`/`200 allow===false` 与 async IIFE WS 拒绝联调并向 `../megaui` `KUI-13` 交付 `DEP-KRD-05`。全部测试 Compose 共存运行采用 `$WORKDIR/override.yml`（存储服务 `ports: !override []`、暴露服务 `!override` 动态空闲端口、`networks.default.name: ${PROJ}-net`）。集成镜像来自 `DEP-KRD-06`，使用 `pull_policy: never`。`deploy-local.sh` 在 KRD-57 的独占窗口适配带升级任务的官方模板，在 KRD-53 的独占窗口调整 gateway 只读文件交付并实测。其余卡只做自测。
 - **Alternatives considered:** 仅在 Compose 设 `NODE_ENV=development` 绕过拦截 —— 违背安全默认值约束，且不能修复 `NEXT_PUBLIC_` 与 `db-init` 离线镜像断链。
 - **Consequences:** 需要在 `plan-20261212-deploy-local.md` 间通过 `DEP-KRD-04` 协调 Compose 文件写权顺序。
 - **Revisit when:** Compose 测试栈全面转向托管测试集群或镜像重构 `website-db-init` 入口时。
@@ -221,8 +249,8 @@
 ### 本计划补充约束（`GC-KRD-*`）
 
 - **GC-KRD-01 测试栈引导统一:** 本计划全部 `cargo test` 执行命令强制以 `source .env.test && ` 引导，并按 ER-13 清理临时测试库、schema、目录、子进程与容器资源。
-- **GC-KRD-02 单卡序列化与 UTC 时钟:** 因每张卡均须按 G-10 ① 在自己提交内更新本计划、`plan-status.md` 与 `README.md`，全部 52 卡严格按线性拓扑链串行执行；所有状态表、修订历史与 `Review log` 时间必须采自 `date -u '+%Y-%m-%d %H:%M:%S UTC'` 实测值。
-- **GC-KRD-03 动态下一补丁版本号:** 本计划全域禁止硬编码具体补丁版本号（如假设的未来 tag）；统一使用 `v${NEXT_PATCH}` 表示「于 `KRD-17` 冻结、在当下 `mega2/Cargo.toml` 上执行一次 `patch + 1` 后产生的配对发布版本号」。
+- **GC-KRD-02 单卡序列化与 UTC 时钟:** 因每张卡均须按 G-10 ① 在自己提交内更新本计划、`plan-status.md` 与 `README.md`，全部 60 卡严格按线性拓扑链串行执行；所有状态表、修订历史与 `Review log` 时间必须采自 `date -u '+%Y-%m-%d %H:%M:%S UTC'` 实测值。
+- **GC-KRD-03 下一补丁版本号:** 在 `KRD-17` 从当前 `mega2/Cargo.toml` 冻结一次 `patch + 1`，两仓统一使用 `v${NEXT_PATCH}`。本次用户授权版本严格限定为 `0.45.13`，仅版本约束和校验处可写死该值。若重算不相等或目标被占用，停止发布，取得新书面授权后修订计划并重新双审，禁止自动改发其他版本。
 - **GC-KRD-04 严禁凭空捏造或跨仓直接改源码:** 本计划严格零修改 `../megaui` 与 `../deployment2`，`../megaui` 改动统一通过 `DEP-KRD-01` / `DEP-KRD-02` 跨仓依赖协同交接。
 
 ---
@@ -231,14 +259,14 @@
 
 | 需求 | 强制内容与落地映射 |
 |---|---|
-| `ER-01`（开工前安全检查） | 运行 `libra status --short --branch`（保留既有无关未追踪文件 `plan-20261212-deploy-local.md` 与 `__pycache__/*.pyc`）；确认 `.env.test` 存在；启动并等待 `docker compose -f docker/docker-compose.test.yml up -d --wait postgres redis` |
+| `ER-01`（开工前安全检查） | 运行 `libra status --short --branch`（按实时状态保护并隔离无关文件，不以历史未跟踪记录代替本次干净树检查）；确认 `.env.test` 存在；启动并等待 `docker compose -p "${MEGA2_IT_PROJECT:?}" -f docker/docker-compose.test.yml up -d --wait postgres redis`。使用单独分配的 `MEGA2_IT_PROJECT` 和测试端口、网络，禁止使用默认调试项目；所有脚本导出 `COMPOSE_PROJECT_NAME="$MEGA2_IT_PROJECT"`，显式 `-p` 的独立测试按其独立项目执行。 |
 | `ER-02`（先核对后实现） | 开工前逐卡刷新目标文件、`line` 锚点、与 `plan-20261212-deploy-local.md` 边界（`DEP-KRD-04`）及对端 `../megaui` 进展 |
 | `ER-03`（粒度门禁） | 逐字段核对卡片 `Granularity` 与「任务卡粒度审计表」，若范围扩张先按 `G-09` 拆卡再开工 |
 | `ER-04`（A/B/C/D 组门禁） | A 组：本卡 `Verification` 指定门（不重复计入继承全局门）；B 组：计划结构、相对链接与无占位符静态门；C 组（`KRD-17` 最终待提交树与 `KRD-18`）：`+nightly fmt --check`、`clippy --all-targets --all-features -- -D warnings`、`source .env.test && cargo test --all`（`0 failed`、`ignored == 3`）、`cargo build`、`cargo build --tests`、双形态 `/api/openapi.json`、`PLAN_BASE` 静态 diff 零新增 ignore 守卫；D 组见下表 |
 | `ER-05`（双审闭环） | 开工前需 Claude Code + Codex 对本计划及 `../megaui` 配对计划均裁决 `PASS`（0 P0 / 0 P1，`DEP-KRD-03`）；执行期逐卡代码 review `PASS` |
 | `ER-06`（文档与兼容同步） | 每卡 `Docs and compatibility impact` 列举的全部双语成对文档（`configuration.{md,zh.md}`、`deployment.{md,zh.md}`、`errors.md`、`config/config.toml`、`config/config-review.toml`、`README.md`、`docs/refactoring/integration.md`）作为继承全局门随本卡精确提交交付，并在「实施证据汇总」逐文件登记（不占用 `AC`/`VER` 上限计数） |
 | `ER-07`（签名合规） | 每笔提交执行 `libra commit -s -m ...` 并核验 `libra log -1 --pretty=raw "$SHA" \| rg -q '^gpgsig '` 与 `Signed-off-by` trailer |
-| `ER-08`（单版本面与 Parity） | `Cargo.toml` 为唯一产品版本面；`KRD-01..KRD-16` 与 `KRD-19..KRD-52` 不改版本；只有 `KRD-17` 递增 1 次 `patch` 并刷新 `Cargo.lock`；`KRD-18` 用 `libra diff --no-pager --exit-code "$MEGA2_RELEASE_SHA" -- Cargo.toml Cargo.lock` 确认退出码 `0` |
+| `ER-08`（单版本面与 Parity） | `Cargo.toml` 为唯一产品版本面；`KRD-01..KRD-16` 与 `KRD-19..KRD-60` 不改版本；只有 `KRD-17` 递增 1 次 `patch` 并刷新 `Cargo.lock`；`KRD-18` 用 `libra diff --no-pager --exit-code "$MEGA2_RELEASE_SHA" -- Cargo.toml Cargo.lock` 确认退出码 `0` |
 | `ER-09` / `ER-10`（回滚与前滚） | 成员实现/审计卡本地阶段均为 `revert`；`KRD-17` 推送与 tag 后禁止 `--force` 与移动/删 tag，异常统一前滚新 `patch` |
 | `ER-11`（证据卫生） | 计划、证据表、日志严禁出现真实/测试凭证与密钥原文或绝对私有路径 |
 | `ER-12`（串行发布） | 双仓 `main` 推送与 `v${NEXT_PATCH}` tag 发布均由单一发布者串行执行，禁止并发推送及与 `plan-20261212-deploy-local.md` 争抢发布窗 |
@@ -248,7 +276,7 @@
 
 | Workflow / Job | 触发事件 / Ref | 适用卡与门禁口径 | 判定要求 |
 |---|---|---|---|
-| `gitmono-dev/mega2` `.github/workflows/repository-gates.yml`（job `linux`） | `push` → `main` | **`KRD-17`（建 tag 前硬前置）**；`KRD-01..16`, `KRD-19..52` 随 `REL-KRD-01` 汇入 `KRD-17`；`KRD-18` 按终止链末端例外记 `remote-pending` | `conclusion == "success"`（绑定精确 repo / event / ref / SHA / job / attempt） |
+| `gitmono-dev/mega2` `.github/workflows/repository-gates.yml`（job `linux`） | `push` → `main` | **`KRD-17`（建 tag 前硬前置）**；`KRD-01..16`, `KRD-19..60` 随 `REL-KRD-01` 汇入 `KRD-17`；`KRD-18` 按终止链末端例外记 `remote-pending` | `conclusion == "success"`（绑定精确 repo / event / ref / SHA / job / attempt） |
 | `gitmono-dev/megaui` `.github/workflows/ci.yml`（job `quality`） | `push` → `main` | **`KRD-17`（经 `DEP-KRD-01` 确认 `MEGAUI_VERIFIED_SHA` 绿灯）** | `conclusion == "success"`（绑定精确 repo / event / ref / SHA / job / attempt） |
 | `gitmono-dev/mega2` `.github/workflows/mono-engine-deploy.yml` | `push` → `main`（命中 paths） | 依 [`AGENTS.md`](../../AGENTS.md#L295) 不阻断建 tag；`KRD-17` 如实记录其运行状态；`KRD-18` 不触发 | 诚实记录 |
 | `gitmono-dev/mega2` `.github/workflows/docker.yml`（`release-gate` / `build` / `docker`） | `push` → `refs/tags/v${NEXT_PATCH}` | **`KRD-17` 必过 D 门（不可延期）** | 全 job `success`（pinned attempt + `imagetools inspect` 验证 amd64+arm64） |
@@ -262,20 +290,22 @@
 3. **`ER-06` 成对文档与索引门**：逐文件同步 `Docs and compatibility impact` 列举文件及 `docs/plan/{plan-20261212-kubernetes-readiness,plan-status,README}.md` 并跑相对链接检查；
 4. **`ER-05` / `ER-07` / `PLAN_BASE` diff 守卫**：提交前 review `PASS`、双签名 trailer 核验、相对于 `PLAN_BASE` 零新增未授权 `#[ignore]` / `#[allow]` / 软跳过。
 
+**共用夹具准入与留证。** 共用候选镜像契约中的故障注入、碰撞、清理及复扫属于每张消费卡继承的执行环境准入门，不另计业务 AC/VER。卡内已逐项列出的判据保留原计数。KRD-11 起由各类首位消费者执行，KRD-47 汇总并核查此前准入记录。KRD-36 在末次交接后核对余下记录及回收结果。 缺项或复扫失败即阻断接受、交接或收口。固定在「实施证据汇总」二级标题与其第一个三级标题之间写普通段落，不新增标题、不插入任何表格或分隔线。按卡号记录注入位置、退出状态、前后资源比对和释放复扫结果，不写入评审表。 非 KRD-29、KRD-32 卡的 `pin_controls` 仅属夹具准入，七项输出单独存放，不并入业务卡 V 清单。 KRD-36 封签后、KRD32 末次交接释放与复扫证据由紧接的 KRD-16 提交承载，并在 KRD-16 的 ER-05 中核对。
+
 ---
 
 ## 实施顺序
 
-本计划遵循 `G-10` ① 唯一线性串行写集序（全部 52 张卡无环，只引用具体任务 ID / `DEP-*`）：
+本计划遵循 `G-10` ① 唯一线性串行写集序（全部 60 张卡无环，只引用具体任务 ID / `DEP-*`）：
 
 ```text
 KRD-01 -> KRD-02 -> KRD-37 -> KRD-03 -> KRD-04 -> KRD-38 -> KRD-20 -> KRD-05 -> KRD-39 -> KRD-23
-  -> KRD-06 -> KRD-40 -> KRD-07 -> KRD-08 -> KRD-09 -> KRD-10 -> KRD-21 -> KRD-22 -> KRD-24 -> KRD-42 -> KRD-26 -> KRD-31
-  -> KRD-11 -> KRD-12 -> KRD-13 -> KRD-14 -> KRD-49 -> KRD-15 -> KRD-41 -> KRD-29 -> KRD-32 -> KRD-25 -> KRD-43 -> KRD-47 -> KRD-33 -> KRD-27 -> KRD-34 -> KRD-46 -> KRD-50 -> KRD-51 -> KRD-52 -> KRD-19 -> KRD-44 -> KRD-28 -> KRD-45 -> KRD-48 -> KRD-35 -> KRD-30 -> KRD-36 -> (-> DEP-KRD-05)
+  -> KRD-06 -> KRD-40 -> KRD-07 -> KRD-08 -> KRD-09 -> KRD-10 -> KRD-55 -> KRD-21 -> KRD-22 -> KRD-24 -> KRD-42 -> KRD-26 -> KRD-56 -> KRD-31
+  -> KRD-11 -> KRD-12 -> KRD-13 -> KRD-14 -> KRD-49 -> KRD-15 -> KRD-41 -> KRD-57 -> KRD-58 -> KRD-29 -> KRD-32 -> KRD-25 -> KRD-43 -> KRD-47 -> KRD-33 -> KRD-53 -> KRD-54 -> KRD-60 -> KRD-27 -> KRD-34 -> KRD-46 -> KRD-50 -> KRD-51 -> KRD-52 -> KRD-59 -> KRD-19 -> KRD-44 -> KRD-28 -> KRD-45 -> KRD-48 -> KRD-35 -> KRD-30 -> KRD-36 -> (-> DEP-KRD-05)
   -> KRD-16 -> (+ DEP-KRD-01, DEP-KRD-04) -> KRD-17 -> (-> DEP-KRD-02) -> KRD-18
 ```
 
-`KRD-28`、`KRD-45`、`KRD-48`、`KRD-35`、`KRD-30` 与 `KRD-36` 均等待入向 `DEP-KRD-04` 与 `DEP-KRD-06`（`../megaui` `KUI-01..KUI-11`、`KUI-15..KUI-34` 共 31 张实现/迁移卡在 `MEGAUI_COMPOSE_BASE_SHA` 上 `locally-accepted`）。`KRD-11` 等待 `KRD-31`。
+`KRD-28`、`KRD-45`、`KRD-48`、`KRD-35`、`KRD-30` 与 `KRD-36` 均等待入向 `DEP-KRD-04` 与 `DEP-KRD-06`（`../megaui` `KUI-01..KUI-11`、`KUI-15..KUI-36` 共 32 张实现/迁移卡与 1 张交接卡在 `MEGAUI_COMPOSE_BASE_SHA` 上 `locally-accepted`）。`KRD-11` 等待 `KRD-31`。
 
 ### 依赖登记表
 
@@ -283,20 +313,22 @@ KRD-01 -> KRD-02 -> KRD-37 -> KRD-03 -> KRD-04 -> KRD-38 -> KRD-20 -> KRD-05 -> 
 |---|---|---|---|---|---|---|---|
 | `DEP-KRD-01` | `incoming` | 跨仓交接 | `../megaui/docs/plan/plan-20261212-kubernetes-readiness.md` 的 `KUI-12` 与 `KUI-13`（对应 `DEP-KUI-02`） | `megaui` 发布者 | `KUI-12` 确认适用 `patch`，`KUI-13` 推送 `megaui` `origin/main` 并取得 `ci.yml` / `quality` `success`（冻结 `MEGAUI_VERIFIED_SHA`）；只阻塞 `KRD-17` | `../megaui` 计划正文与 `plan-status.md` §6.1 | 对端红灯则按 ER-10 在对端前滚，直到 `ci.yml` `success` |
 | `DEP-KRD-02` | `outgoing` | 跨仓移交 | `KRD-17` → `../megaui/docs/plan/plan-20261212-kubernetes-readiness.md` 的 `KUI-14`（对应 `DEP-KUI-03`） | `mega2` 发布者 | `KRD-17` 完成双仓 `v${NEXT_PATCH}` 标注 tag、人工 Release、两仓 `docker.yml` 与 4 镜像 `imagetools` 后交付 `KUI-14` | 本计划 `KRD-17` 与 `plan-status.md` §6.1 | 失败时按 ER-10 前滚新 patch，不移动已有 tag |
-| `DEP-KRD-03` | `incoming` | 内部双审门 | Claude Code + Codex 对 v0.33 的 R33 独立双审 | 评审双模型 | 本计划与 `../megaui` 配对计划都达到 0 P0 / 0 P1，然后纯计划提交落地，才可开 `KRD-01` | `Review log` 与 `plan-status.md` §6.1 | R33 仍有 P0/P1 则保持未启动 |
-| `DEP-KRD-04` | `incoming` | 同仓跨计划协调 | `docs/plan/plan-20261212-deploy-local.md`（以 `plan-status.md` 现行行为准） | 双计划协作者 / 人类维护者 | 发布仲裁：先通过双审并获用户开工授权的计划先落地，占用 `v${NEXT_PATCH}`；后一方 rebase 到更新后的 `main` 再重算 `v${NEXT_PATCH}`（纯保持计划 blob 哈希不变的 rebase 后——含 `O-2`：若 KRD 本地开发窗期间 `deploy-local` 先将自身账本行合入本地/远端 `main` 导致 `KRD-17` 白名单拒绝跨分支账本改动，同样先保持计划内容不变执行 rebase，按 `PLAN_BASE` 重锚规则把 `PLAN_BASE` 更新为 rebase 后的计划落地提交并填 `rebased_from_plan_base` 与 `APPROVED_REVIEW_RECEIPT` + 仓外 `ORIGINAL_REVIEW_RECEIPT`；若修改计划内容须重走双审）。`deploy-local` 维护者须在开工前对齐对端 `DEP-DL-05`，去掉硬编码的具体补丁版本号、统一使用动态 `v${NEXT_PATCH}`。落地边界（`GC-12`）：要么等对方计划提交进入 `main`，要么 `libra add -p` 只暂存 KRD hunk，使 `plan-status.md` / `README.md` 里对方未提交的账本行不会被扫入。交接要求：`deploy-local` 维护者须把 `KRD-29`、`KRD-32` 与 `KRD-25`、`KRD-43`、`KRD-47`、`KRD-33`、`KRD-27`、`KRD-34`、`KRD-46`、`KRD-50`、`KRD-51`、`KRD-52`、`KRD-19`、`KRD-44` 一并写入 `DEP-DL-05`、`ADR-DL-02`、`DL-31 VER3`，并记录宿主目录绑定 `MEGA2_DATA_DIR` / `MEGA2_MEGA2_DATA_DIR` 的 `chown -R 10001:10001` 与自 `v0.45.x` 升级时的一次性 `mega2-snowflake-cutover`（`--confirm-snowflake-cutover`）步骤；`KRD-28`、`KRD-45`、`KRD-48`、`KRD-35`、`KRD-30`、`KRD-36` 仅涉及测试专用 `docker/docker-compose.test.yml`（属 `outside root-template drift`，不触及根生产模板） | `plan-status.md` 的 deploy-local 现行行与 §6.1 | 对方占用发布窗或先提交账本行时，本计划先完成 rebase 重锚（`ORIGINAL_REVIEW_RECEIPT`）并在 `KRD-19` / `KRD-44` / `KRD-28` / `KRD-45` / `KRD-48` / `KRD-35` / `KRD-30` / `KRD-36` / `KRD-17` 等待，用当时的 `Cargo.toml` 重算 `NEXT_PATCH` |
-| `DEP-KRD-05` | `outgoing` | 跨仓交接 | `KRD-36` → `../megaui/docs/plan/plan-20261212-kubernetes-readiness.md` 的 `KUI-12`/`KUI-13`（对应 `DEP-KUI-04`） | `mega2` 协作者 / 发布者 | `KRD-29`、`KRD-32`、`KRD-25`、`KRD-43`、`KRD-47`、`KRD-33`、`KRD-27`、`KRD-34`、`KRD-46`、`KRD-50`、`KRD-51`、`KRD-52`、`KRD-19`、`KRD-44`、`KRD-28`、`KRD-45`、`KRD-48`、`KRD-35` 与 `KRD-30` 全部本地提交完成（19 张前序 + `KRD-36` 共 20 卡）并由 `KRD-36`（`handoff`）运行全栈 `megaui-collab` 鉴权房间与 `inv_nonempty_or_err` / WS 拒绝联调（`VER2..VER5` 同 `KRD36_RUN_ID` 写暂存阶段文件且重试先清旧回执）并在 `VER2..VER5` 入口先核查路径非符号链接与非输入别名、先行吊销旧 `DEP_KRD_05_HANDOFF_FILE` 与受影响暂存文件后再校验 `KRD36_RUN_ID`，待全 49 笔（29 前置 `KRD-01..15,20..24,26,31,37..42,49` + 20 产方 `KRD-19,25,27..30,32..36,43..48,50..52`）且 `KRD-36` `locally-accepted` 本地签名提交后经 `VER6`（入口先核安路径并吊销旧封签再校 `KRD36_RUN_ID`、`type+==` 核验、唯一 `### 任务卡推进证据表` 与唯一 `KRD-36`/前序肯定式证据核验），并由 `VER3`/`VER6` 共用 `.krd36-transition.lock` 排他锁及单调 `generation` 在锁内复核吊销、代际与发布归属，以原子 no-replace create 生成并封签双仓外 `DEP_KRD_05_HANDOFF_FILE`（`dep_krd_05_sha256` 绑定 `run_id`、`dep_kui_05_bundle_sha256`、20 笔 `mega2` 产方签名提交、`checks`、`mega2_image_id` 与 3 枚候选镜像），自 `v0.13` 交付日期 `2026-12-13` 起移交 `../megaui` `KUI-12`/`KUI-13`（若 `KUI-12`/`KUI-13` 未接手，本计划维持 `KRD-36` `locally-accepted` 且 `KRD-17` 阻塞于 `DEP-KRD-01`） | 本计划 `KRD-36`、双仓外 `DEP_KRD_05_HANDOFF_FILE` 与 `plan-status.md` §6.1 | `KRD-19`、`KRD-25`、`KRD-27..30`、`KRD-32..36`、`KRD-43..48`、`KRD-50..52`、`DEP-KRD-06` 或 `DEP_KRD_05_HANDOFF_FILE` 未就绪时，不放行 `KUI-12`/`KUI-13` |
-| `DEP-KRD-06` | `incoming` | 跨仓候选镜像 | `../megaui` `DEP-KUI-05`（源 `KUI-28`）→ 本计划 `KRD-28`、`KRD-45`、`KRD-48`、`KRD-35`、`KRD-30`、`KRD-36` | `megaui` 实现者 | `KUI-01..KUI-11` 与 `KUI-15..KUI-34`（共 31 张）均已按 `EXPECTED_KUI_PREREQ_ORDER` 线性单父顺序签名提交于 `MEGAUI_PLAN_BASE..KUI-28`（含可选单独绑定的 `governance_commit` 仅改 `plan-long.md`，零额外未签/无号提交），在双仓外交付完整封签 `DEP_KUI_05_HANDOFF_FILE` JSON（绑定 `megaui_plan_base`、`MEGAUI_COMPOSE_BASE_SHA`、`governance_commit`、`handoff_bundle_sha256`、`DEP_KUI_05_BUNDLE_SHA256`、31 笔前置提交与三枚互异且带 OCI role/revision 标签的候选镜像）。`KRD-28`/`45`/`48`/`35`/`30`/`36` 均设 `MEGAUI_PULL_POLICY=never`，`KRD-48`/`35`/`30`/`36` 全部 VER 启动前强绑该交接文件、`DEP_KUI_05_BUNDLE_SHA256` 与同胞 31 笔严格有序签名提交链，并在每轮实启后核对运行容器 `.Image`/OCI 标签 | `plan-status.md` §6.1 与双仓外 `DEP_KUI_05_HANDOFF_FILE` / `DEP_KUI_05_BUNDLE_SHA256` | 候选镜像未冻结、缺交接文件/摘要错配、提交缺签名或乱序、标签错配或运行容器漂移则 `KRD-28`/`45`/`48`/`35`/`30`/`36` 不得放行，禁止回退拉取 `:latest` |
+| `DEP-KRD-03` | `incoming` | 内部双审门 | Claude Code + Codex 对 v0.58 的 R58 独立双审 | 评审双模型 | 本计划与 `../megaui` 配对计划都达到 0 P0 / 0 P1，然后纯计划提交落地，才可开 `KRD-01` | `Review log` 与 `plan-status.md` §6.1 | R58 仍有 P0/P1 则保持未启动 |
+| `DEP-KRD-04` | `incoming` | 同仓跨计划协调 | `docs/plan/plan-20261212-deploy-local.md`（以 `plan-status.md` 现行行为准） | 双计划协作者 / 人类维护者 | 与 `plan-20261213-pi-agent-service.md` 共用同一串行窗口（含 `KRD-57`、`KRD-53` 的 `deploy-local.sh` gateway 配置与凭据挂载，开工前复核脚本基线，冲突即停），任一并行计划先占用时本组等待。重算必须仍等于用户授权的 `0.45.13`，否则停止并重新取得书面授权与双审。发布仲裁：先通过双审并获用户开工授权的计划先落地，占用 `v${NEXT_PATCH}`；后一方 rebase 到更新后的 `main` 再重算 `v${NEXT_PATCH}`（纯保持计划 blob 哈希不变的 rebase 后——含 `O-2`：若 KRD 本地开发窗期间 `deploy-local` 先将自身账本行合入本地/远端 `main` 导致 `KRD-17` 白名单拒绝跨分支账本改动，同样先保持计划内容不变执行 rebase，按 `PLAN_BASE` 重锚规则把 `PLAN_BASE` 更新为 rebase 后的计划落地提交并填 `rebased_from_plan_base` 与 `APPROVED_REVIEW_RECEIPT` + 仓外 `ORIGINAL_REVIEW_RECEIPT`；若修改计划内容须重走双审）。`deploy-local` 维护者须在开工前对齐对端 `DEP-DL-05`，去掉硬编码的具体补丁版本号、统一使用动态 `v${NEXT_PATCH}`。落地边界（`GC-12`）：要么等对方计划提交进入 `main`，要么 `libra add -p` 只暂存 KRD hunk，使 `plan-status.md` / `README.md` 里对方未提交的账本行不会被扫入。交接要求：`deploy-local` 维护者须把 `KRD-57`、`KRD-58`、`KRD-29`、`KRD-32` 与 `KRD-25`、`KRD-43`、`KRD-47`、`KRD-33`、`KRD-53`、`KRD-54`、`KRD-60`、`KRD-27`、`KRD-34`、`KRD-46`、`KRD-50`、`KRD-51`、`KRD-52`、`KRD-59`、`KRD-19`、`KRD-44` 一并写入 `DEP-DL-05`、`ADR-DL-02`、`DL-31 VER3`，并记录宿主目录绑定 `MEGA2_DATA_DIR` / `MEGA2_MEGA2_DATA_DIR` 的 `chown -R 10001:10001` 与自 `v0.45.x` 升级时的一次性 `mega2-snowflake-cutover`（旧库按 KRD-31 审计上界，显式覆盖默认参数为 `service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS"`）步骤；`KRD-28`、`KRD-45`、`KRD-48`、`KRD-35`、`KRD-30`、`KRD-36` 仅涉及测试专用 `docker/docker-compose.test.yml`（属 `outside root-template drift`，不触及根生产模板） | `plan-status.md` 的 deploy-local 现行行与 §6.1 | 对方占用发布窗或先提交账本行时，本计划先完成 rebase 重锚（`ORIGINAL_REVIEW_RECEIPT`）并在 `KRD-19` / `KRD-44` / `KRD-28` / `KRD-45` / `KRD-48` / `KRD-35` / `KRD-30` / `KRD-36` / `KRD-17` 等待，用当时的 `Cargo.toml` 重算 `NEXT_PATCH`。若 KRD-36 后需 rebase，先停止发布。KUI-13 已推则按组内发布中断规则停止本组。未推时更新全部前序 SHA 和签名、重锚收据、重新执行 KRD-36 VER2 至 VER6，并基于新封签重新执行 KUI-12、KUI-13，丢弃所有旧摘要。 |
+| `DEP-KRD-05` | `outgoing` | 跨仓交接 | `KRD-36` → `../megaui/docs/plan/plan-20261212-kubernetes-readiness.md` 的 `KUI-12`/`KUI-13`（对应 `DEP-KUI-04`） | `mega2` 协作者 / 发布者 | `KRD-29`、`KRD-32`、`KRD-25`、`KRD-43`、`KRD-47`、`KRD-33`、`KRD-53`、`KRD-54`、`KRD-60`、`KRD-27`、`KRD-34`、`KRD-46`、`KRD-50`、`KRD-51`、`KRD-52`、`KRD-59`、`KRD-19`、`KRD-44`、`KRD-28`、`KRD-45`、`KRD-48`、`KRD-35` 与 `KRD-30` 全部本地提交完成（23 张前序 + `KRD-36` 共 24 卡）并由 `KRD-36`（`handoff`）运行全栈 `megaui-collab` 鉴权房间与 `inv_nonempty_or_err` / WS 拒绝联调（`VER2..VER5` 同 `KRD36_RUN_ID` 写暂存阶段文件且重试先清旧回执）并在 `VER2..VER5` 入口先核查路径非符号链接与非输入别名、先行吊销旧 `DEP_KRD_05_HANDOFF_FILE` 与受影响暂存文件后再校验 `KRD36_RUN_ID`，待全 57 笔（33 前置 `KRD-01..15,20..24,26,31,37..42,49,55..58` + 24 产方 `KRD-19,25,27..30,32..36,43..48,50..54,59..60`）且 `KRD-36` `locally-accepted` 本地签名提交后经 `VER6`（入口先核安路径并吊销旧封签再校 `KRD36_RUN_ID`、`type+==` 核验、唯一 `### 任务卡推进证据表` 与唯一 `KRD-36`/前序肯定式证据核验），并由 `VER3`/`VER6` 共用 `.krd36-transition.lock` 排他锁及单调 `generation` 在锁内复核吊销、代际与发布归属，以原子 no-replace create 生成并封签双仓外 `DEP_KRD_05_HANDOFF_FILE`（`dep_krd_05_sha256` 绑定 `run_id`、`dep_kui_05_bundle_sha256`、24 笔 `mega2` 产方签名提交、`checks`、`mega2_image_id` 与 3 枚候选镜像），自 `v0.13` 交付日期 `2026-12-13` 起移交 `../megaui` `KUI-12`/`KUI-13`（若 `KUI-12`/`KUI-13` 未接手，本计划维持 `KRD-36` `locally-accepted` 且 `KRD-17` 阻塞于 `DEP-KRD-01`） | 本计划 `KRD-36`、双仓外 `DEP_KRD_05_HANDOFF_FILE` 与 `plan-status.md` §6.1 | 本行全部 24 张产方卡中任一卡、`DEP-KRD-06` 或 `DEP_KRD_05_HANDOFF_FILE` 未就绪时，不放行 `KUI-12`/`KUI-13` |
+| `DEP-KRD-06` | `incoming` | 跨仓候选镜像 | `../megaui` `DEP-KUI-05`（源 `KUI-28`）→ 本计划 `KRD-28`、`KRD-45`、`KRD-48`、`KRD-35`、`KRD-30`、`KRD-36` | `megaui` 实现者 | `KUI-01..KUI-11` 与 `KUI-15..KUI-36`（共 33 张）均已按 `EXPECTED_KUI_PREREQ_ORDER` 线性单父顺序签名提交于 `MEGAUI_PLAN_BASE..KUI-28`（含可选单独绑定的 `governance_commit` 仅改 `plan-long.md`，零额外未签/无号提交），在双仓外交付完整封签 `DEP_KUI_05_HANDOFF_FILE` JSON（绑定 `megaui_plan_base`、`MEGAUI_COMPOSE_BASE_SHA`、`governance_commit`、`handoff_bundle_sha256`、`DEP_KUI_05_BUNDLE_SHA256`、33 笔前置提交与三枚互异且带 OCI role/revision 标签的候选镜像）。`KRD-28`/`45`/`48`/`35`/`30`/`36` 均设 `MEGAUI_PULL_POLICY=never`，`KRD-48`/`35`/`30`/`36` 全部 VER 启动前强绑该交接文件、`DEP_KUI_05_BUNDLE_SHA256` 与同胞 33 笔严格有序签名提交链，并在每轮实启后核对运行容器 `.Image`/OCI 标签 | `plan-status.md` §6.1 与双仓外 `DEP_KUI_05_HANDOFF_FILE` / `DEP_KUI_05_BUNDLE_SHA256` | 候选镜像未冻结、缺交接文件/摘要错配、提交缺签名或乱序、标签错配或运行容器漂移则 `KRD-28`/`45`/`48`/`35`/`30`/`36` 不得放行，禁止回退拉取 `:latest` |
 
 ### 发布分组与并发窗口
 
 | ID | 成员 | 唯一发布点 | 窗口规则 | 失败回滚顺序 | 理由 |
 |---|---|---|---|---|---|
-| `REL-KRD-01` | 代码/移除/实现/验证卡：`KRD-01..KRD-15`、`KRD-19..KRD-35`、`KRD-37..KRD-51`（`plan release child of REL-KRD-01`）；预发布文档/移交/审计卡：`KRD-52`（`docs`, `no-release`）、`KRD-36`（`handoff`, `no-release`）、`KRD-16`（`audit`, `no-release`）；唯一发布点：`KRD-17`（`plan release point`）。`KRD-18` 为组外终态收口 | `KRD-17` | ① R33 独立双审达到 0 P0 / 0 P1 后做一次纯 `docs/plan/` 落地提交，按 `DEP-KRD-04` 的 `GC-12` 边界隔离 deploy-local 账本行；② `KRD-01..KRD-16`、`KRD-19..KRD-52` 只做本地提交，不改版本、不推 `main`、不建 tag；③ 只有 `KRD-17` 在 `KRD-16`、`DEP-KRD-01`、`DEP-KRD-04` 齐备后递增一次 `patch` 并发布 `v${NEXT_PATCH}` | 推送前按依赖逆序 `revert`；进入已推送阶段后按 ER-10 前滚 | 用户 `2026-12-12 06:31:47 UTC` 的单次双仓发布授权仍然有效。`v0.33` 不新授权发布动作 |
+| `REL-KRD-01` | 代码/移除/实现/验证卡：`KRD-01..KRD-15`、`KRD-19..KRD-35`、`KRD-37..KRD-45`、`KRD-48`、`KRD-49`、`KRD-53..KRD-58`、`KRD-60`（`plan release child of REL-KRD-01`）；预发布文档/移交/审计卡：`KRD-47`、`KRD-46`、`KRD-50`、`KRD-51`（`audit`, `no-release`）、`KRD-52`、`KRD-59`（`docs`, `no-release`）、`KRD-36`（`handoff`, `no-release`）、`KRD-16`（`audit`, `no-release`）；唯一发布点：`KRD-17`（`plan release point`）。`KRD-18` 为组外终态收口 | `KRD-17` | ① R58 独立双审达到 0 P0 / 0 P1 后做一次纯 `docs/plan/` 落地提交，按 `DEP-KRD-04` 的 `GC-12` 边界隔离 deploy-local 账本行；② `KRD-01..KRD-16`、`KRD-19..KRD-60` 只做本地提交，不改版本、不推 `main`、不建 tag；③ 只有 `KRD-17` 在 `KRD-16`、`DEP-KRD-01`、`DEP-KRD-04` 齐备后递增一次 `patch` 并发布 `v${NEXT_PATCH}` | 推送前按依赖逆序 `revert`；进入已推送阶段后按 ER-10 前滚 | 用户 `2026-12-12 06:31:47 UTC` 的单次双仓发布授权仍然有效。`v0.58` 不新授权发布动作 用户于 2026-12-15 指定「请完成 mega2 下的 plan-20261212-kubernetes-readiness.md 和 plan-20261212-kubernetes-readiness.md 两个计划，直到计划完成，进行双门发布，版本为 0.45.13」。配对范围为 mega2 与 megaui 的同名计划。冻结时须满足 `NEXT_PATCH=0.45.13`，如有冲突先停止发布。 |
+
+本组恢复规则优先于一般前滚说明。仅允许从 `0.45.12` 到 `0.45.13`，任何需要新版本的情形立即停止本轮并另取书面授权。仅非代码故障允许原 SHA 重跑。发布链若需要增加修复提交，停止使用原收据与候选，按 ER-03/10 登记修复提交与原发布卡关系、修订精确链并重做双审、重建候选与交接、重验全部适用门，禁强推和移动 tag。
 
 - **并发声明:** 全串行。与 `docs/plan/plan-20261212-deploy-local.md` 的先后由 `DEP-KRD-04` 的发布仲裁决定，不由卡号决定。
 - **发布者:** 单一发布者按 `ER-12` 执行 `KRD-17`。
-- **发布窗口顺序:** `plan-landing commit（GC-12 隔离 deploy-local 账本行） -> 本地窗 KRD-01..KRD-15/49 与 KRD-37..43/47/29/32/25/33/27/34/46/50/51/52 -> DEP-KRD-04 -> KRD-19 -> KRD-44 -> DEP-KRD-06 候选镜像 -> KRD-28 -> KRD-45 -> KRD-48 -> KRD-35 -> KRD-30 -> KRD-36（交付 DEP-KRD-05） -> KRD-16 -> KRD-17 -> DEP-KRD-02 -> KRD-18`。
+- **发布窗口顺序:** 落地前按 `DEP-KRD-04` 确认独占并隔离并行账本。按上文完整拓扑顺序逐卡本地验收。`KRD-57` 和 `KRD-53` 前复核脚本基线，`KRD-19` 与 `KRD-17` 前复核独占状态。`KRD-28` 前验证 `DEP-KRD-06`。`KRD-36` 交付 `DEP-KRD-05`，`KRD-16` 审计。本组等待 `DEP-KRD-01` 后由 `KRD-17` 统一发布，交付 `DEP-KRD-02`，`KRD-18` 终态收口。
 
 ### Phase 0: P0 信号、迁移锁、只读启动、Vault 与 `service migrate`（`KRD-01..KRD-05`、`KRD-37..KRD-39`、`KRD-20`、`KRD-23`）
 
@@ -311,22 +343,24 @@ KRD-01 -> KRD-02 -> KRD-37 -> KRD-03 -> KRD-04 -> KRD-38 -> KRD-20 -> KRD-05 -> 
 - `KRD-39`（自 `KRD-05` 拆出）：`context/mod.rs`（3 处）、`commands/config.rs`（6 处）与 `backup`/`restore`/`rekey` CLI 优先级全接线。
 - `KRD-23`（自 `KRD-03` 拆出，Phase 0 末）：`mega2 service migrate` 在 `auto_migrate=false` 时仍迁移，`SIGTERM` 退出 `143`。
 
-### Phase 1: 探针、停机预算、SSH 锁、cgroup 与 Snowflake（`KRD-06..KRD-10`、`KRD-40`、`KRD-42`、`KRD-21`、`KRD-22`、`KRD-24`、`KRD-26`、`KRD-31`）
+### Phase 1: 探针、停机预算、SSH 锁、cgroup 与 Snowflake（`KRD-06..KRD-10`、`KRD-40`、`KRD-42`、`KRD-55`、`KRD-21`、`KRD-22`、`KRD-24`、`KRD-26`、`KRD-56`、`KRD-31`）
 
-- `KRD-06`：`/healthz`（trunk/review）+ `/readyz` 探针、脱敏与 `bot_assertion_guard`。不改 `CommonHttpOptions`（全仓 10 处字面量，其中 `tests/integration_github_sync.rs` 有 7 处）。
+- `KRD-06`：`/healthz`（trunk/review）+ `/readyz` 探针、脱敏与 `bot_assertion_guard`。不改 `CommonHttpOptions`（全仓 10 处匹配（1 处定义、2 处解构、7 处字面量），其中 `tests/integration_github_sync.rs` 有 7 处）。
 - `KRD-40`（自 `KRD-06` 拆出）：`service http`/`multi` `--shutdown-readiness-delay-secs` / `MEGA_SHUTDOWN_READINESS_DELAY_SECS`、listener 保持开放与 `/readyz` `503 draining`。
 - `KRD-07`：动态停机总预算。
 - `KRD-08`：SSH Host Key 的 PG Advisory Lock。
 - `KRD-09`：嵌套 cgroup 祖先最小内存上限。
 - `KRD-10`：不相交 Worker 池、Redis 租约、发送前采样、迟到回复拒绝。
+- `KRD-55`：同一分配域跨运行时续租、持久预留与回收。
 - `KRD-21`：收敛 `common` / `callisto` / `api` 的 ID 调用。
 - `KRD-22`：收敛 `jupiter` 剩余调用，守卫使用调用语法 `IdInstance::next_id\s*\(`。
 - `KRD-24`（自 `KRD-10` 拆出）：失租 `503`、看门狗 `exit(1)` 与签发前围栏/截止检查。
 - `KRD-42`（自 `KRD-24` 拆出）：`IdInstance::next_id()` 返回后截止复检、越窗丢弃与租约毒化、0 泄漏集成测试。
-- `KRD-26`（自 `KRD-10` 拆出）：`<db_id>` 扩展为 PG `PUBLIC` 目录 + 脱敏规范化端点 + `MEGA_SNOWFLAKE_DOMAIN`，运行期 `v2` 门禁（拒绝日志含 `snowflake_db_id` + 规范端点 + 期望键）、`import_repo` PG-before-Redis 上下文与无上下文 1-arg `init_connection` 禁认领 fail-closed，外加端点错配拒签、物理克隆隔离与 `integration_git_cli`（`O-4`）。
+- `KRD-26`（自 `KRD-10` 拆出）：`<db_id>` 扩展为 PG `PUBLIC` 目录 + 脱敏规范化端点 + `MEGA_SNOWFLAKE_DOMAIN`，运行期 `v2` 门禁（拒绝日志含 `snowflake_db_id` + 拒绝类别 + 期望键）、`import_repo` PG-before-Redis 上下文与无上下文 1-arg `init_connection` 禁认领 fail-closed，外加端点错配拒签、物理克隆隔离与 `integration_git_cli`（`O-4`）。
+- `KRD-56`：在一次性命令出口统一收尾，保留命令原退出码。
 - `KRD-31`（自 `KRD-26` 拆出，Phase 1 末）：`service migrate --confirm-snowflake-cutover`、新库四门自动盖章、`RESERVED_MEGA_ENV_VARS` 白名单注册与双语割接/回滚/备份恢复/升级/改名/克隆重割接文档。
 
-### Phase 2: 容器、脱敏、日志、CI、预检、卷迁移与 Compose（`KRD-11..KRD-15`、`KRD-49`、`KRD-41`、`KRD-29`、`KRD-32`、`KRD-25`、`KRD-43`、`KRD-47`、`KRD-33`、`KRD-27`、`KRD-34`、`KRD-46`、`KRD-50`、`KRD-51`、`KRD-52`、`KRD-19`、`KRD-44`、`KRD-28`、`KRD-45`、`KRD-48`、`KRD-35`、`KRD-30`、`KRD-36`）
+### Phase 2: 容器、脱敏、日志、CI、预检、卷迁移与 Compose（`KRD-11..KRD-15`、`KRD-49`、`KRD-41`、`KRD-57`、`KRD-58`、`KRD-29`、`KRD-32`、`KRD-25`、`KRD-43`、`KRD-47`、`KRD-33`、`KRD-53`、`KRD-54`、`KRD-60`、`KRD-27`、`KRD-34`、`KRD-46`、`KRD-50`、`KRD-51`、`KRD-52`、`KRD-59`、`KRD-19`、`KRD-44`、`KRD-28`、`KRD-45`、`KRD-48`、`KRD-35`、`KRD-30`、`KRD-36`）
 
 - `KRD-11`：非 root `10001`，并用 `/api/openapi.json` 区分 `config/config.toml` 与 `config/config-review.toml`（每轮唯一 `RUN_ID` 临时 Redis，零 `FLUSHDB`，`M8-P2-4` fail-closed precheck）。
 - `KRD-12`：`mst2.auth_token` 改为 `SecretString`。
@@ -335,44 +369,54 @@ KRD-01 -> KRD-02 -> KRD-37 -> KRD-03 -> KRD-04 -> KRD-38 -> KRD-20 -> KRD-05 -> 
 - `KRD-49`（自 `KRD-14` 拆出，`M8-P2-5`）：`reload.rs` 将 `log.format` 标为需重启、`log.level`/`print_std`/`with_ansi` 热重载严格维持初始 `log.format` 不半切换。
 - `KRD-15`：`docker.yml` Digest/Metadata 契约与 `imagetools` 校验（零 `assert`）。
 - `KRD-41`（自 `KRD-15` 拆出）：`docker.yml` attempt-scoped `upload-artifact` 策略、`mono-engine-deploy.yml` 完整 `${GITHUB_SHA}`、`AGENTS.md` 边界与无条件 `actionlint`。
-- `KRD-29`（自 `KRD-25` 拆出）：`src/commands/service/mod.rs` 基于实际写访问（`access(W_OK)`/写删探针）的数据目录启动预检、重编 `mega2-krd25-check` 与宿主 `0700` 负控/`chown` 正控。
+- `KRD-57`、`KRD-58`：安装器前向兼容与持久 Redis 真实重启恢复。
+- `KRD-29`（自 `KRD-25` 拆出）：`src/commands/service/mod.rs` 基于实际写访问（`access(W_OK)`/写删探针）的数据目录启动预检、重编 `KRD29_IMAGE_ID` 与宿主 `0700` 负控/`chown` 正控。
 - `KRD-32`（自 `KRD-29` 拆出）：`src/commands/service/mod.rs` 对已存在 `vault.core_key_path` 解析符号链接后的 `open(O_RDONLY)` 预检、双语运维文档、K8s `0:10001 2775` 数据目录与 kubelet 双层 `..2026_* -> ..data -> core_key.json`（`0:10001 0440` `:ro`）正负控。
 - `KRD-25`（自 `KRD-19` 拆出）：`linux-megaui-compose.yml` 的 `mega2-data-migrate`（`find -uid 0`）、共享 `x-mega2-env: &mega2-env` 与 `network_mode: host` `mega2-snowflake-cutover`、抽出 cutover 命令对 `$PG_NET_URL`/`$RD_NET_URL` 实测 `CAND_DB_ID == $DB_ID`。
-- `KRD-43`（自 `KRD-25` 拆出）：`docker/docker-compose.test.yml` 的 `mega2-data-migrate`（`4/8` AC, `4/8` VER）。
+- `KRD-43`（自 `KRD-25` 拆出）：`docker/docker-compose.test.yml` 的 `mega2-data-migrate`（`8/8` AC, `6/8` VER）。
 - `KRD-47`（自 `KRD-43` 拆出，闭环 `M8-01` P0 / `M8-P2-3` / `O-3`）：引擎生成打标卷 `KEEP_VOL=$(docker volume create --label "krd47.owner=${RUN_ID}")`、外部卷幸存负控、`"$KEEP_DB"` 外层碰撞、预存容器阻止、先验五项 precheck 后 0 容器+0 网络仅保留卷负控与部分启动隔离。
 - `KRD-33`（自 `KRD-25` 拆出）：`linux-storage-only-compose.yml` 参数化、`mega2-data-migrate`、共享 `x-mega2-env: &mega2-env` 与 `network_mode: host` `mega2-snowflake-cutover`、提取 cutover 命令行为验证与 Linux 成对文档。
+- `KRD-53` / `KRD-54` 从 KRD-33 依次拆出安装器非 root 交付与独立存储模板升级。
+- `KRD-60` 单独承接旧栈临时认证模式切换与恢复，保持显式配置投放。
 - `KRD-27`（自 `KRD-25` 拆出）：`macos-orbstack-megaui-compose.yml`（`131-135`）`mega2-data-migrate`、共享 `x-mega2-env: &mega2-env` 与 `mega2-snowflake-cutover`（显式 `-e` 透传环境、每轮临时 Redis 与 `CAND_DB_ID == $DB_ID` 核验）。
 - `KRD-34`（自 `KRD-27` 拆出）：`macos-orbstack-storage-only-compose.yml`（`:176`）`mega2-data-migrate`、共享 `x-mega2-env: &mega2-env`、`mega2-snowflake-cutover`（显式 `-e` 透传环境与 `CAND_DB_ID == $DB_ID` 核验）与 OrbStack 成对运维文档。
 - `KRD-46`（自 `KRD-25`/`33` 拆出，`v0.10` 闭环 `M9-03`/`M9-05`）：两份 Linux 部署根 Compose `network_mode: host` 与 `&mega2-env`（DSN/Redis/domain）静态奇偶门及凭证脱敏负控。
 - `KRD-50`（自 `KRD-46` 拆出，`v0.10` 闭环 `M9-04`/`M9-05`）：`macos-orbstack-megaui-compose.yml` 渲染 `networks` 连通性（与 `mega2`/`postgres`/`redis` 同网）及 env 脱敏静态奇偶门与孤立 bridge 负控。
-- `KRD-51`（自 `KRD-46` 拆出，`v0.11` 闭环 `M10-01`）：`macos-orbstack-storage-only-compose.yml` 渲染网络连通性（拆清 `postgres` 与 `redis` 网络连通）与孤立 bridge/错配 env 脱敏静态奇偶门（7 AC / 2 VER）。
-- `KRD-52`（自 `KRD-51` 拆出，`v0.15` 进一步闭环 `M14-01` 与 `M14-P2-1`）：成对同步 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)，按 CommonMark `0..3` 空格围栏/标题栈作用域、逗号/连接词分句与双否定检测校验纯 Linux `host` 模式、`x-mega2-env: &mega2-env`/`*mega2-env` 锚点复用及 OrbStack 同句三服务肯定式共享存储网络（禁止 OrbStack 段出现 `network_mode: host`、双否定旁路、中英文排除句式、`不共享/不与/无法与/isn't on/won't share` 等全子句否定、逗号拼接孤立 cutover 或孤立 `separate network`；`type=docs` 10 AC / 6 VER，含 12 项新增中英文负控与正控）。
+- `KRD-51`（自 `KRD-46` 拆出，`v0.11` 闭环 `M10-01`）：`macos-orbstack-storage-only-compose.yml` 渲染网络连通性（拆清 `postgres` 与 `redis` 网络连通）与孤立 bridge/错配 env 脱敏静态奇偶门（18 AC / 18 VER）。
+- `KRD-52`（自 `KRD-51` 拆出，`v0.15` 进一步闭环 `M14-01` 与 `M14-P2-1`）：成对同步 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)，按 CommonMark `0..3` 空格围栏/标题栈作用域、逗号/连接词分句与双否定检测校验纯 Linux `host` 模式、`x-mega2-env: &mega2-env`/`*mega2-env` 锚点复用及 OrbStack 同句三服务肯定式共享存储网络（禁止 OrbStack 段出现 `network_mode: host`、双否定旁路、中英文排除句式、`不共享/不与/无法与/isn't on/won't share` 等全子句否定、逗号拼接孤立 cutover 或孤立 `separate network`；`type=docs` 18 AC / 10 VER，含 12 项新增中英文负控与正控）。
+- `KRD-59` 将 quick-start 与 recipes 中英四篇的持久化与重启流程作为独立文档卡验收。
 - `KRD-19`：`linux-megaui-compose.yml` 的 megaui 协作环境对齐与 `migrate-locked.ts`。`self-contained: yes`。不交付 `DEP-KRD-05`。
 - `KRD-44`（自 `KRD-19` 拆出）：`macos-orbstack-megaui-compose.yml` 的 megaui 协作环境对齐、`migrate-locked.ts` 与 `deploy-local.sh` 非回归门。`self-contained: yes`。
-- `KRD-28`（自 `KRD-19` 拆出）：只改 `docker/docker-compose.test.yml` 中 `mega2` 与 `website-db-init` 的静态镜像/`pull_policy`/`migrate-locked.ts`/DSN 参数化。`self-contained: no`。
-- `KRD-45`（自 `KRD-28` 拆出）：`docker/docker-compose.test.yml` 共存 `override.yml` 六项静态合并契约（`postgres`/`redis`/`rustfs` 清零端口各一门、`mega2` 动态端口、`MEGA_REDIS__URL` 与 `${PROJ}-net`）。`self-contained: no`。
-- `KRD-48`（自 `KRD-45` 拆出，`M8-04`）：隔离共存栈（五项 `test -z` 预检先于 `COMPOSE_OWNED=1`）实际启动 `mega2`/`website-db-init`、镜像 ID 核验、`migrate-locked.ts` 退出 `0` 与 `/readyz == 200`（`READY=1`）。`self-contained: no`。
-- `KRD-35`（自 `KRD-28` 拆出）：只改 `docker/docker-compose.test.yml`，对齐 `megaui-next` 候选镜像、`pull_policy: never` 与 `MEGA_COLLAB_BROWSER_URL`，共存 `--no-deps` `/api/livez` 实测（含 `READY=1 && test "$code" = "200"`）。`self-contained: no`。
-- `KRD-30`（自 `KRD-28` 拆出）：修改 `docker/docker-compose.test.yml` 的 `megaui-collab` 与成对 `docs/deployment.{md,zh.md}`（去掉 dev 跳过开关，接入 `MEGA_COLLAB_AUTHZ_URL` 与内部 token），共存 `/readyz == 200` 实测。`self-contained: no`。
-- `KRD-36`（自 `KRD-30` 拆出，Phase 2 末，`type=handoff` / `no-release`）：隔离共存 4 镜像栈（`RETVOL_ARGS` 一致清理、`PROJ_RETVOL` 五项 precheck、Collision B 删容器+网络、外层碰撞子测试、全路 `VER2..VER5` 容器身份绑定与 `/readyz == 200`/401/`200 allow===false`/WS `synced===false` 写暂存阶段文件且重试先清旧回执），提交并记 `KRD-36` `locally-accepted` 后经 `VER6` 原子封签 `DEP_KRD_05_HANDOFF_FILE`（绑定 20 笔产方签名链与 `checks`）交付 `DEP-KRD-05` 解除 `../megaui` `KUI-12`/`KUI-13`。
+- `KRD-28`（自 `KRD-19` 拆出）：只改 `docker/docker-compose.test.yml` 中 `mega2` 与 `website-db-init` 的静态镜像/`pull_policy`/`migrate-locked.ts`/DSN 参数化。`self-contained: yes`。
+- `KRD-45`（自 `KRD-28` 拆出）：`docker/docker-compose.test.yml` 共存 `override.yml` 六项静态合并契约（`postgres`/`redis`/`rustfs` 清零端口各一门、`mega2` 动态端口、`MEGA_REDIS__URL` 与 `${PROJ}-net`）。`self-contained: yes`。
+- `KRD-48`（自 `KRD-45` 拆出，`M8-04`）：隔离共存栈（五项 `test -z` 预检先于 `COMPOSE_OWNED=1`）实际启动 `mega2`/`website-db-init`、镜像 ID 核验、`migrate-locked.ts` 退出 `0` 与 `/readyz == 200`（`READY=1`）。`self-contained: yes`。
+- `KRD-35`（自 `KRD-28` 拆出）：只改 `docker/docker-compose.test.yml`，对齐 `megaui-next` 候选镜像、`pull_policy: never` 与 `MEGA_COLLAB_BROWSER_URL`，共存 `--no-deps` `/api/livez` 实测（含 `READY=1 && test "$code" = "200"`）。`self-contained: yes`。
+- `KRD-30`（自 `KRD-28` 拆出）：修改 `docker/docker-compose.test.yml` 的 `megaui-collab` 与成对 `docs/deployment.{md,zh.md}`（去掉 dev 跳过开关，接入 `MEGA_COLLAB_AUTHZ_URL` 与内部 token），共存 `/readyz == 200` 实测。`self-contained: yes`。
+- `KRD-36`（自 `KRD-30` 拆出，Phase 2 末，`type=handoff` / `no-release`）：隔离共存 4 镜像栈（`RETVOL_ARGS` 一致清理、`PROJ_RETVOL` 五项 precheck、Collision B 删容器+网络、外层碰撞子测试、全路 `VER2..VER5` 容器身份绑定与 `/readyz == 200`/401/`200 allow===false`/WS `synced===false` 写暂存阶段文件且重试先清旧回执），提交并记 `KRD-36` `locally-accepted` 后经 `VER6` 原子封签 `DEP_KRD_05_HANDOFF_FILE`（绑定 24 笔产方签名链与 `checks`）交付 `DEP-KRD-05` 解除 `../megaui` `KUI-12`/`KUI-13`。
 
 ### Phase 3: 审计、发布与收口（`KRD-16..KRD-18`）
 
 - `KRD-16`：7 表面 `no-code` 审计（依赖 `KRD-36`）。
-- `KRD-17`：唯一 `v${NEXT_PATCH}` 发布点。`PLAN_BASE` 路径白名单绑定外部 `APPROVED_REVIEW_RECEIPT`（`outside_file` 在 `.resolve()` 前强制 `is_absolute()` 并经 `bind_receipt_and_override` 禁止旁路覆盖，`X10-03`/`X11-02`）+ 不同路径/内容规范双报告（`X8-01`..`X18-02`/`X17-P2-1`/`N-1`..`N-2`：容器感知 `collect_ref_defs` 区分列表/引用/4 空格缩进与围栏、HTML5 `<!-->` / `<!--->` / `--!?>`、CommonMark §6.6 标签与实体不二次剥除、单遍 `render_md_visible` 保护 code span/`\<!--` 及 GFM 跨 `|` 表格注释、`normalize_report_lines`/`normalize_report_doc` 按 `_norm_literal_code` 保留 `~~~`/缩进代码块注释可见、`CONFUSABLES` 于 `NFKC` 前后双重映射与扩充 `_JOIN`/冒号同形、表行 `<!--` 禁令 `strip_unfenced_html_comments` 后 `verify_review_log` 仅允许 `## Review log` 一张非围栏六列表格、锁定 `Scope == frozen v0.33`、合计 `P2` 与 `<owner>` ASCII 约束、扩 `REV_CONFLICT_RE`，绑定 `ACTIVE_REVIEW_ROUND="R33"` 与 `ACTIVE_PLAN_VERSION="v0.33"`）+ 六段单射 `canonicalize_protected_plan`（CommonMark `0..3` 空格围栏与复选框边界、`CHECKBOX:<len>:<prefix>\x00<suffix>` 长度定界，卡片/完成判据内放行大写 `X` 并锁定 `## 兼容与文档收口` 直到 `KRD-18`，`X11-01`/`X12-03`/`X13-03`/`X12-P2-1`）+ rebase `ORIGINAL_REVIEW_RECEIPT` 与单父 `parents[0]..amend` 差异，本地 tag 走 `rev-parse ^{commit}` + `$TMP_TAG` 首部空白前精确流式解析（`M9-06`/`M10-02`），以及单次 `runs` 查询 + immediate attempt jobs 3x2 矩阵 artifact 核验（零 `assert`）。继承门不计入 AC/VER。
-- `KRD-18`：终态收口（闭合 51 张前序卡并由 `VER3` 核对暂存计划 52 张任务卡头 `Lifecycle / Acceptance` 与证据表一致、51 前序卡封闭结构化 `PASS (exit=0): <item; ...>`/`PASS (P0=0, P1=0)` 与后两列非空无冲突［`X14-03`］、`PLAN_BASE..MEGA2_RELEASE_SHA` 祖先链与末尾 trailer `Signed-off-by:`；在收口提交内由 `VER6` 绑定 `MEGA2_RELEASE_SHA` 勾选 `## 兼容与文档收口` 前 3 项并保持原文与第 4 项 `[ ]`，`KRD-18` 自身保持 `remote-pending`）。版本面用 `libra diff --no-pager --exit-code "$MEGA2_RELEASE_SHA" -- Cargo.toml Cargo.lock`。
+- `KRD-17`：唯一 `v${NEXT_PATCH}` 发布点。`PLAN_BASE` 路径白名单绑定外部 `APPROVED_REVIEW_RECEIPT`（`outside_file` 在 `.resolve()` 前强制 `is_absolute()` 并经 `bind_receipt_and_override` 禁止旁路覆盖，`X10-03`/`X11-02`）+ 不同路径/内容规范双报告（`X8-01`..`X18-02`/`X17-P2-1`/`N-1`..`N-2`：容器感知 `collect_ref_defs` 区分列表/引用/4 空格缩进与围栏、HTML5 `<!-->` / `<!--->` / `--!?>`、CommonMark §6.6 标签与实体不二次剥除、单遍 `render_md_visible` 保护 code span/`\<!--` 及 GFM 跨 `|` 表格注释、`normalize_report_lines`/`normalize_report_doc` 按 `_norm_literal_code` 保留 `~~~`/缩进代码块注释可见、`CONFUSABLES` 于 `NFKC` 前后双重映射与扩充 `_JOIN`/冒号同形、表行 `<!--` 禁令 `strip_unfenced_html_comments` 后 `verify_review_log` 仅允许 `## Review log` 一张非围栏六列表格、锁定 `Scope == frozen v0.58`、合计 `P2` 与 `<owner>` ASCII 约束、扩 `REV_CONFLICT_RE`，绑定 `ACTIVE_REVIEW_ROUND="R58"` 与 `ACTIVE_PLAN_VERSION="v0.58"`）+ 六段单射 `canonicalize_protected_plan`（CommonMark `0..3` 空格围栏与复选框边界、`CHECKBOX:<len>:<prefix>\x00<suffix>` 长度定界，卡片/完成判据内放行大写 `X` 并锁定 `## 兼容与文档收口` 直到 `KRD-18`，`X11-01`/`X12-03`/`X13-03`/`X12-P2-1`）+ rebase `ORIGINAL_REVIEW_RECEIPT` 与单父 `parents[0]..amend` 差异，本地 tag 走 `rev-parse ^{commit}` + `$TMP_TAG` 首部空白前精确流式解析（`M9-06`/`M10-02`），以及单次 `runs` 查询 + immediate attempt jobs 3x2 矩阵 artifact 核验（零 `assert`）。继承门不计入 AC/VER。
+- `KRD-18`：终态收口（闭合 59 张前序卡并由 `VER3` 核对暂存计划 60 张任务卡头 `Lifecycle / Acceptance` 与证据表一致、59 前序卡封闭结构化 `PASS (exit=0): <item; ...>`/`PASS (P0=0, P1=0)` 与后两列非空无冲突［`X14-03`］、`PLAN_BASE..MEGA2_RELEASE_SHA` 祖先链与末尾 trailer `Signed-off-by:`；在收口提交内由 `VER6` 绑定 `MEGA2_RELEASE_SHA` 勾选 `## 兼容与文档收口` 前 3 项并保持原文与第 4 项 `[ ]`，`KRD-18` 自身保持 `remote-pending`）。版本面用 `libra diff --no-pager --exit-code "$MEGA2_RELEASE_SHA" -- Cargo.toml Cargo.lock`。
 
 ## 任务卡
 
 ### 任务卡粒度规则（强制）
 
-1. 每卡严格收敛 **单一行为轴**（G-01），全部 52 张卡片 `Estimated scope` 均为 `S` 或 `M`（0 张 `L`/`XL`，0 项 `EX-*` 例外）。
+1. 每卡严格收敛 **单一行为轴**（G-01），全部 60 张卡片 `Estimated scope` 均为 `S` 或 `M`（0 张 `L`/`XL`，7 项 `EX-*` 均已获具名批准，含 EX-04、EX-06 各增加的 2 项验证）。
 2. `landing` 仅计承载行为的生产代码/配置/构建功能子目录，`prod-files` 仅计生产修改文件（不含测试文件、`Cargo.lock`、`docs/`、`config/*.toml` 注释及共享记账文件）。
-3. Checkbox 上限（不含「全局继承门禁口径」中的全局 `fmt`/`clippy`/`GC-11`/`ER-06` 同卡必需文档同步门）：`implementation` / `removal` `AC <= 8`, `VER <= 8`；`handoff` / `audit` / `docs` `AC <= 20`, `VER <= 20`；`release` `AC <= 12`, `VER <= 12`。
+3. Checkbox 上限（不含「全局继承门禁口径」中的全局 `fmt`/`clippy`/`GC-11`/`ER-06` 同卡必需文档同步门）：`implementation` / `removal` `AC <= 8`, `VER <= 8`；`handoff` / `audit` / `docs` `AC <= 20`, `VER <= 20`；`release` `AC <= 12`, `VER <= 12`。 `G-03` 超限逐项见本仓门族型验收例外登记，原上限不变。
 4. **原子单谓词铁律**：每条 `- [ ]` 仅检验 1 个独立可判定的真假谓词或执行 1 条独立命令；`Acceptance criteria` 内绝不用「并/且/并且/以及/同时」连接可分别失败的子条件，`Verification` 内绝不用 `&&` 串联两项独立验收命令（环境变量引导 `source .env.test && cargo test ...` 合为一门）。
-5. 全部 52 张卡片初始状态统一为 `pending / 空`。
+5. 全部 60 张卡片初始状态统一为 `pending / 空`。
 
 ### 字段全局默认与例外
+
+**ER-06 逐卡路径契约。** 本计划非 N/A 卡按实施写集逐项填写文档和配置示例的准确仓内路径。仓外交接与本仓验收使用同一必需表，禁止以共享账本替代实际文档。纯计划交接、审计和开推卡列出本卡所交付的计划文件。终态卡沿用原终态专用证据。每个已核对的条目都须通过正面状态、路径全集及逐项缺失、无关文件、仅 README 的负控。路径声明不代替 ER-05 对提交内容的逐件核实。ER-06 普通行使用 `PASS (exit=0): ` 加完整路径清单，各路径用 `; ` 分隔且不重复，可在单项末尾加 ` 已交付` 或 ` 已更新`。说明、命令和证据细节写在表外。无文档卡仅填 `N/A`，终态卡按本表专用短语填写。KRD-36 快照中 57 行 C/D 均须精确填写本仓继承模板。其余 C/D 如使用继承或交付模板，只接受本卡对应的原文，KRD-17 和两仓终态卡不得使用继承或交付模板。
+
+
+**兼容决策补充（公开 Rust 接口）** 本次计划目标部署物是服务二进制与容器。`src/lib.rs` 公开的 `mega2_core::config` 也必须审计，不能从部署形式推断库不受支持。按基线完整字面量分别比较 `DbConfig.auto_migrate`、`VaultConfig.core_key_path`、`LogConfig.format` 新增必填字段的影响，另测 `Mst2Config.auth_token` 上 `Some(String)` 构造和 `.as_deref()` 读取。预期旧源码有不兼容，迁移示例显式填写默认值并通过现有秘密类型构造与受控读取，不增加公开隐式转换。对应实现卡在各自同语种成对指南中列举适用变化。CLI、Serde 默认值、线协议、工具链消费分别判定。只有经证实不属于承诺兼容的源码界面且所有受支持消费方仍兼容，才能将其作为非发布契约的源码迁移列入表面⑥。否则 ER-08 阻断当前 `0.45.13`，须另取版本决策，禁止自行改号。
+
 
 除各卡显式覆写字段外，默认取值如下（卡内写 `Inherited`）：
 - `Out of scope`：除本卡 `Description` 规定改动外的其它 P0–P2 任务及 `DEFER-KRD-*`。
@@ -381,61 +425,631 @@ KRD-01 -> KRD-02 -> KRD-37 -> KRD-03 -> KRD-04 -> KRD-38 -> KRD-20 -> KRD-05 -> 
 - `Migration and rollback`：`N/A`（本计划无新增 SeaORM schema 迁移）。
 - `Rollback mode`：除 `KRD-17`（`immutable-release`）与 `KRD-18`（`forward-only`）外均为 `revert`。
 
+#### 本计划共用的候选镜像契约
+
+验收脚本使用 Python 3.11 及以上版本。先执行 `python3 -c 'import sys,tomllib; sys.exit(sys.version_info < (3, 11))'`。宿主在计时检查前执行 `command -v timeout` 和 `timeout 2 true`，另以 `timeout 1 sleep 2` 核对超时退出码 124。不符则先补齐工具。
+
+各卡可直接使用本节，不需打开其他卡。两仓共用同一专属 Docker 守护进程和上下文（分仓私有记录目录，交接前复核守护进程 ID）并在同一独占窗口和同一个受控 Bash 环境中执行，`umask 077`，`export PIN_ROOT="$(mktemp -d)"`，保持此目录直到交接完成。将下面的函数块原样存为 `$PIN_ROOT/pins.sh`，每个独立脚本开头执行 `source "$PIN_ROOT/pins.sh"`。在父 shell 执行 `build_pin`，成功后仅传出不可变 ID 和唯一标签。每个消费者从该只读记录核对两项，任一丢失或偏移即中止，不通过另一个标签重取。未登记所有权的半成品只报告，不删除。最后一次消费后按键执行 `drop_pin`，禁止按 ID 或强制删镜像。若无法保证窗口独占则停止，避免校验与删除之间出现并发替换。所有使用分项证据的入口（含 `pin_controls`）由调用方以 `3>checks` 打开独立私有结果文件，每个入口单独存放，最后按卡汇总。`pin_controls` 在隔离子 shell 中检验预占、构建失败与标签漂移，必须返回零。 `PIN_ROOT` 仅当前操作者可访问，初始化后不允许换根或改写记录。逐次以明确的构建键调用 `check_pin KEY TAG ID` 后方可消费，包括独立命令与清理。禁止从待核变量推导键。记录消失、权限改变、标签和 ID 同时替换也须由 `pin_controls` 拒绝。完成全部消费且成功释放标签后才可恢复本次目录的属主写权限并清理。 独立命令亦逐次复核，特别是 KRD-11 的 V09 至 V11 须分别执行 `check_pin KRD11 "$KRD11_TAG" "$KRD11_IMAGE_ID"`。容器内部断言逐项输出具名成功行到标准输出，宿主核验容器退出状态及各行后逐条转录至留证文件，不向容器传入 fd 3 或 fd 4。
+
+```bash
+set -euo pipefail
+check_resolved() {
+  local tag=$1 want=$2 seen
+  [[ "$want" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+  seen=$(docker image inspect --format '{{.Id}}' "$tag") || return 1
+  test "$seen" = "$want"
+}
+check_pin() {
+  local key=$1 tag=$2 iid=$3
+  [[ "$key" =~ ^[A-Z0-9_]+$ ]] || return 1
+  python3 - "$PIN_ROOT/$key" "$tag" "$iid" <<'PY' || return 1
+import os, stat, sys
+from pathlib import Path
+d = Path(sys.argv[1])
+for path, mode, want in ((d, stat.S_IFDIR | 0o500, None),
+                         (d/"tag", stat.S_IFREG | 0o400, sys.argv[2]),
+                         (d/"iid", stat.S_IFREG | 0o400, sys.argv[3])):
+    info = path.lstat()
+    if info.st_mode != mode or info.st_uid != os.geteuid():
+        sys.exit("pin mode or owner changed")
+    if want is not None and (info.st_nlink != 1 or path.read_bytes() != (want+"\n").encode()):
+        sys.exit("pin mismatch")
+PY
+  check_resolved "$tag" "$iid"
+}
+build_pin() {
+  local prefix=$1 tag iid refs key=$2
+  shift 2
+  [[ "$key" =~ ^[A-Z0-9_]+$ ]] || return 1
+  mkdir "$PIN_ROOT/$key" || return 1
+  tag="$prefix:$(openssl rand -hex 16)" || return 1
+  refs=$(docker image ls --format '{{.Repository}}:{{.Tag}}' --filter "reference=$tag") || return 1
+  test -z "$refs" || return 1
+  docker build --iidfile "$PIN_ROOT/$key/iid" -t "$tag" "$@" || return 1
+  iid=$(cat "$PIN_ROOT/$key/iid") || return 1
+  check_resolved "$tag" "$iid" || return 1
+  printf '%s\n' "$iid" > "$PIN_ROOT/$key/iid" || return 1
+  printf '%s\n' "$tag" > "$PIN_ROOT/$key/tag" || return 1
+  chmod 0400 "$PIN_ROOT/$key/tag" "$PIN_ROOT/$key/iid" || return 1
+  chmod 0500 "$PIN_ROOT/$key" || return 1
+  check_pin "$key" "$tag" "$iid" || return 1
+  export "${key}_TAG=$tag" "${key}_IMAGE_ID=$iid"
+}
+drop_pin() {
+  local tag iid
+  tag=$(cat "$PIN_ROOT/$1/tag") || return 1
+  iid=$(cat "$PIN_ROOT/$1/iid") || return 1
+  check_pin "$1" "$tag" "$iid" || return 1
+  docker image rm "$tag"
+}
+fixture_nonce() {
+  local key fresh list kind
+  fresh=$(openssl rand -hex 16) || return 1
+  [[ "$fresh" =~ ^[a-f0-9]{32}$ ]] || return 1
+  key="krd.fixture=$fresh"
+  for kind in network; do
+    list=$(docker "$kind" ls -q --no-trunc --filter "label=$key") || return 1
+    test -z "$list" || return 1
+  done
+  list=$(docker container ls -aq --no-trunc --filter "label=$key") || return 1
+  test -z "$list" || return 1
+  echo "$fresh"
+}
+fixture_cleanup() {
+  local nonce=$1 ids id kind actual failed=0
+  [[ "$nonce" =~ ^[a-f0-9]{32}$ ]] || return 1
+  for kind in container network; do
+    if test "$kind" = container; then
+      ids=$(docker container ls -aq --no-trunc --filter "label=krd.fixture=$nonce") || return 1
+    else
+      ids=$(docker network ls -q --no-trunc --filter "label=krd.fixture=$nonce") || return 1
+    fi
+    for id in $ids; do
+      [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
+      if test "$kind" = container; then
+        actual=$(docker container inspect -f '{{.Id}} {{index .Config.Labels "krd.fixture"}}' "$id") || return 1
+        test "$actual" = "$id $nonce" || return 1
+        docker rm -fv "$id" >/dev/null || failed=1
+      else
+        actual=$(docker network inspect -f '{{.Id}} {{index .Labels "krd.fixture"}}' "$id") || return 1
+        test "$actual" = "$id $nonce" || return 1
+        docker network rm "$id" >/dev/null || failed=1
+      fi
+    done
+  done
+  ids=$(docker container ls -aq --no-trunc --filter "label=krd.fixture=$nonce") || return 1
+  test -z "$ids" || failed=1
+  ids=$(docker network ls -q --no-trunc --filter "label=krd.fixture=$nonce") || return 1
+  test -z "$ids" || failed=1
+  return "$failed"
+}
+check_upgrade_spec() {
+  python3 - "$@" <<'UPGRADE_SPEC'
+import json, os, re, subprocess, sys
+from pathlib import Path
+
+src = Path(sys.argv[1])
+mode = sys.argv[2]
+main, migration, cutover = "mega2", "mega2-data-migrate", "mega2-snowflake-cutover"
+move = "find /var/lib/mega2 -uid 0 -exec chown -h 10001:10001 {} +"
+def require(ok, field):
+    if not ok:
+        sys.exit("upgrade spec mismatch: " + field)
+
+def render(override):
+    env = os.environ.copy()
+    for key in ("MEGA2_IMAGE", "MEGA2_PULL_POLICY", "COMPOSE_ENV_FILES", "COMPOSE_PROFILES"):
+        env.pop(key, None)
+    if override:
+        env.update(MEGA2_IMAGE="example.invalid/mega2:probe", MEGA2_PULL_POLICY="never")
+    cmd = ["docker", "compose", "--env-file", os.devnull, "-p", "krdconfig",
+           "-f", str(src), "--profile", "upgrade", "config", "--format", "json"]
+    proc = subprocess.run(cmd, env=env, capture_output=True, timeout=30)
+    require(proc.returncode == 0, "render")
+    return json.loads(proc.stdout)["services"]
+
+if mode == "guide":
+    guide = Path(sys.argv[3])
+    platform, prefix = ("Linux", "linux") if src.name.startswith("linux-") else ("OrbStack", "macos-orbstack")
+    title = platform + (" 卷迁移与割接" if guide.name.endswith(".zh.md") else " volume migration and cutover")
+    text = guide.read_text(encoding="utf-8")
+    headings = []
+    fence = None
+    in_comment = False
+    lines = text.splitlines(keepends=True)
+    for i, line in enumerate(lines):
+        if fence is not None:
+            if fence.fullmatch(line.rstrip("\r\n")):
+                fence = None
+            continue
+        opening = re.match(r"^ {0,3}(`{3,}|~{3,})(.*)$", line)
+        if not in_comment and opening and (opening[1][0] == "~" or "`" not in opening[2]):
+            marker = opening[1]
+            fence = re.compile(r" {0,3}" + marker[0] + "{" + str(len(marker)) + r",}[ \t]*")
+            continue
+        if not in_comment and "<!--" in line and not re.match(r"^ {0,3}<!--", line):
+            require(False, "ambiguous inline comment")
+        if in_comment or "<!--" in line:
+            pos = 0
+            while pos < len(line):
+                if in_comment:
+                    end = re.search(r"--!?>", line[pos:])
+                    if not end:
+                        break
+                    in_comment = False
+                    pos += end.end()
+                else:
+                    start = line.find("<!--", pos)
+                    if start < 0:
+                        break
+                    short = re.match(r"<!---?>", line[start:])
+                    in_comment = short is None
+                    pos = start + (4 if in_comment else short.end())
+            lines[i] = ""
+            continue
+        heading = re.match(r"^ {0,3}(#{1,6})(?:[ \t]+(.*))?$", line)
+        if heading:
+            name = re.sub(r"(?:^|[ \t]+)#+[ \t]*$", "", heading[2] or "").strip()
+            headings.append((i, len(heading[1]), name))
+    selected = [(i, level) for i, level, name in headings if name == title]
+    require(len(selected)==1, "platform section")
+    start, depth = selected[0]
+    stop = next((i for i, level, _ in headings if i > start and level <= depth), len(lines))
+    commands = {line.strip() for line in lines[start+1:stop]}
+    for role in ("megaui", "storage-only"):
+        file = f"{prefix}-{role}-compose.yml"
+        for service in (migration, cutover):
+            require(f"docker compose -f {file} --profile upgrade run --rm --no-deps {service}" in commands,
+                    file + " " + service)
+    require(move in commands, "documented ownership migration")
+    sys.exit(0)
+defaults = render(False)
+if mode in ("image", "pull_policy"):
+    variable, default, probe = {
+        "image": ("MEGA2_IMAGE", "genedna/mega2:latest", "example.invalid/mega2:probe"),
+        "pull_policy": ("MEGA2_PULL_POLICY", "always", "never")
+    }[mode]
+    raw = src.read_text(encoding="utf-8")
+    block = re.search(r"(?m)^  mega2:[ \t]*\n((?:    .*\n|[ \t]*\n|[ \t]*#.*\n)*)",raw+"\n")
+    expr = "${" + variable + ":-" + default + "}"
+    require(block and re.search(r"(?m)^    "+mode+r":[ \t]+"+re.escape(expr)+r"[ \t]*$",block[1]),"mega2."+mode)
+    supplied = render(True)
+    for name in (main,migration,cutover):
+        require(defaults[name].get(mode)==default and supplied[name].get(mode)==probe,name+"."+mode)
+elif mode == "migration":
+    job = defaults[migration]
+    require(job.get("entrypoint")==["/bin/sh"] and job.get("command")==["-ec",move] and job.get("user")=="0:0",
+            "migration command")
+    for name in (main,migration):
+        mounts = [v for v in defaults[name].get("volumes",[]) if v["target"]=="/var/lib/mega2"]
+        require(len(mounts)==1 and mounts[0]["type"]=="volume" and mounts[0]["source"]=="mega2-data"
+                and not mounts[0].get("read_only",False),name+" volume")
+    dep = defaults[main].get("depends_on",{}).get(migration,{})
+    require(dep.get("condition")=="service_completed_successfully" and dep.get("required",True) is True,"migration dependency")
+elif mode == "cutover":
+    job = defaults[cutover]
+    require(job.get("profiles")==["upgrade"] and job.get("command")==["service","migrate","--confirm-snowflake-cutover"],
+            "cutover definition")
+else:
+    sys.exit("unknown upgrade spec check")
+UPGRADE_SPEC
+}
+assert_docker_absent() {
+  local kind="$1" name="$2" out rc
+  set +e
+  out=$(docker "$kind" inspect "$name" 2>&1)
+  rc=$?
+  set -e
+  if [ "$rc" -eq 0 ]; then
+    echo "FAIL: pre-existing ${kind} ${name}" >&2
+    exit 33
+  fi
+  if grep -Eiq 'Cannot connect to the Docker daemon|Is the docker daemon running|dial unix|connection refused|permission denied|error during connect' <<<"$out"; then
+    echo "FAIL: docker transport/daemon error inspecting ${kind} ${name} (rc=${rc}): ${out}" >&2
+    exit 34
+  fi
+  if ! grep -Eiq "(No such ${kind}|${kind} .* not found|Error: No such object:)" <<<"$out"; then
+    echo "FAIL: unexpected docker ${kind} inspect error for ${name} (rc=${rc}): ${out}" >&2
+    exit 34
+  fi
+}
+claim_compose() {
+  local EXISTING_CTRS EXISTING_VOLS EXISTING_VOL_NAMES EXISTING_NETS EXISTING_NAMED_NETS
+  test "$COMPOSE_OWNED" = 0 || return 1
+  EXISTING_CTRS=$(docker compose -p "$PROJ" -f "$FILE" ps -aq) || return 1
+  EXISTING_VOLS=$(docker volume ls -q --filter "label=com.docker.compose.project=${PROJ}") || return 1
+  EXISTING_VOL_NAMES=$(docker volume ls -q --filter "name=^${PROJ}_") || return 1
+  EXISTING_NETS=$(docker network ls -q --filter "label=com.docker.compose.project=${PROJ}") || return 1
+  EXISTING_NAMED_NETS=$(docker network ls -q --filter "name=^${PROJ}_default$") || return 1
+  test -z "$EXISTING_CTRS" || return 33
+  test -z "$EXISTING_NETS$EXISTING_NAMED_NETS" || return 1
+  test -z "$EXISTING_VOLS$EXISTING_VOL_NAMES" || return 35
+  COMPOSE_OWNED=1
+}
+await_legacy_leases() {
+  python3 - "$1" <<'LEASE_SCAN'
+import subprocess, sys, time
+limit = time.monotonic() + 45
+keys = [f"mega2:snowflake:worker:{i}" for i in range(64)]
+while (left := limit - time.monotonic()) > 0:
+    try:
+        result = subprocess.run(["docker","exec",sys.argv[1],"redis-cli","-e","--raw","EXISTS",*keys],
+                                capture_output=True, timeout=min(left, 5))
+    except subprocess.TimeoutExpired:
+        sys.exit("lease scan timed out")
+    if result.returncode or result.stderr or result.stdout not in {f"{n}\n".encode() for n in range(65)}:
+        sys.exit("lease scan failed")
+    if result.stdout == b"0\n" and time.monotonic() < limit:
+        sys.exit(0)
+    time.sleep(max(0,min(1,limit-time.monotonic())))
+sys.exit("legacy leases still present or deadline exceeded")
+LEASE_SCAN
+}
+fixture_database() {
+  local exists
+  test "${MEGA2_IT_PROJECT:?dedicated}" != mega2-it || return 1
+  [[ "$DB" =~ ^krd[a-z0-9_]+$ ]] && [ "${#DB}" -le 63 ] || return 1
+  PG_CID=$(docker container inspect -f '{{.Id}}' "$PG_CID") || return 1
+  [[ "$PG_CID" =~ ^[a-f0-9]{64}$ ]] || return 1
+  test "$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$PG_CID")" = "$MEGA2_IT_PROJECT" || return 1
+  exists=$(docker exec "$PG_CID" psql -XAt -v ON_ERROR_STOP=1 -U mega2 -d postgres -c "SELECT count(*) FROM pg_database WHERE datname='$DB'") || return 1
+  case "$exists" in 0) ;; 1) return 32 ;; *) return 1 ;; esac
+  DB_RESERVED=1
+  docker exec "$PG_CID" psql -X -v ON_ERROR_STOP=1 -U mega2 -d postgres -c "CREATE DATABASE \"$DB\";" >/dev/null
+}
+sentinel_nonce() {
+  local nonce label existing
+  nonce=$(fixture_nonce) || return 1
+  for label in krd47.owner krd47.foreign; do
+    existing=$(docker volume ls -q --filter "label=$label=$nonce") || return 1
+    test -z "$existing" || return 1
+  done
+  echo "$nonce"
+}
+release_sentinel() {
+  local rc=$1 label=$2 volumes vol actual left
+  trap - EXIT
+  trap '' INT HUP TERM
+  [[ "$RUN_ID" =~ ^[0-9a-f]{32}$ ]] || exit 1
+  fixture_cleanup "$RUN_ID" || rc=1
+  volumes=$(docker volume ls -q --filter "label=$label=$RUN_ID") || rc=1
+  for vol in $volumes; do
+    actual=$(docker volume inspect -f "{{.Name}} {{index .Labels \"$label\"}}" "$vol") || { rc=1; continue; }
+    if test "$actual" = "$vol $RUN_ID"; then
+      docker volume rm "$vol" >/dev/null || rc=1
+    else
+      rc=1
+    fi
+  done
+  left=$(docker volume ls -q --filter "label=$label=$RUN_ID") || rc=1
+  test -z "$left" || rc=1
+  if [ "$DB_RESERVED" -eq 1 ]; then
+    docker exec "$PG_CID" psql -X -v ON_ERROR_STOP=1 -U mega2 -d postgres -c "DROP DATABASE IF EXISTS \"$DB\" WITH (FORCE);" >/dev/null || rc=1
+    left=$(docker exec "$PG_CID" psql -XAt -v ON_ERROR_STOP=1 -U mega2 -d postgres -c "SELECT count(*) FROM pg_database WHERE datname='$DB'") || rc=1
+    test "$left" = 0 || rc=1
+  fi
+  if [ -n "$MOCK_BIN" ]; then rm -rf "$MOCK_BIN" || rc=1; fi
+  exit "$rc"
+}
+pin_controls() (
+  set -eu
+  PIN_ROOT=$(mktemp -d)
+  trap 'chmod -R u+w "$PIN_ROOT" && rm -rf "$PIN_ROOT"' EXIT
+  docker() {
+    case "$1 $2" in
+      "image ls") if [ "$mode" = occupied ]; then echo existing; fi ;;
+      "build --iidfile") touch "$PIN_ROOT/built"; return 1 ;;
+      "image inspect") printf 'sha256:%064d\n' 2 ;;
+      *) touch "$PIN_ROOT/unexpected"; return 1 ;;
+    esac
+  }
+  mode=occupied
+  if build_pin probe EXISTING .; then exit 1; fi
+  test ! -e "$PIN_ROOT/built"
+  echo "PASS V02" >&3
+  mode=failed
+  if build_pin probe FAILED .; then exit 1; fi
+  test -e "$PIN_ROOT/built" && test ! -e "$PIN_ROOT/FAILED/tag" || exit 1
+  echo "PASS V03" >&3
+  printf 'sha256:%064d\n' 1 > "$PIN_ROOT/EXISTING/iid"
+  echo probe:existing > "$PIN_ROOT/EXISTING/tag"
+  chmod 0400 "$PIN_ROOT/EXISTING/"*
+  chmod 0500 "$PIN_ROOT/EXISTING"
+  replacement=$(printf 'sha256:%064d' 2)
+  if check_pin EXISTING probe:replacement "$replacement"; then exit 1; fi
+  echo "PASS V04" >&3
+  if check_pin ABSENT probe:replacement "$replacement" 2>/dev/null; then exit 1; fi
+  echo "PASS V05" >&3
+  mkdir "$PIN_ROOT/MATCHED"
+  echo probe:replacement > "$PIN_ROOT/MATCHED/tag"
+  echo "$replacement" > "$PIN_ROOT/MATCHED/iid"
+  chmod 0400 "$PIN_ROOT/MATCHED/"*
+  if check_pin MATCHED probe:replacement "$replacement"; then exit 1; fi
+  echo "PASS V06" >&3
+  chmod 0500 "$PIN_ROOT/MATCHED"
+  check_pin MATCHED probe:replacement "$replacement"
+  if check_pin EXISTING probe:existing "$(cat "$PIN_ROOT/EXISTING/iid")"; then exit 1; fi
+  echo "PASS V07" >&3
+  if drop_pin EXISTING; then exit 1; fi
+  echo "PASS V08" >&3
+  test ! -e "$PIN_ROOT/unexpected"
+)
+```
+
+- `KRD29` 只供宿主目录预检，`KRD32` 从密钥路径变更后的最终运行源码构建，是所有后续本地迁移、割接、冷启动与共存验证的唯一候选。交接前核对 Dockerfile、构建输入、依赖与产物来源，后续若运行输入变化必须重新冻结并重跑全部受影响门。临时工具命令使用不可变 ID。所有候选应用、升级服务启动前执行 `check_pin KRD32 "$KRD32_TAG" "$KRD32_IMAGE_ID"`（初次预检用 KRD29），设置 `export MEGA2_IMAGE="$KRD32_IMAGE_ID" MEGA2_PULL_POLICY=never`。启动后逐个核对 `docker inspect -f '{{.Image}}' "$cid"` 与记录相等。短任务用下方 `run_verified`，把此块也追加到 `pins.sh`。它以本次随机标签收尾，先核对实际镜像，再采集退出状态和日志。旧库负控另需命中专属拒绝诊断。KRD29 用毕释放，KRD32 保留至跨仓交接核销。 `KRD11` 仅用于 KRD-11 的独立验证，成功和失败均在卡级 EXIT 复核原记录并 `drop_pin KRD11`，不得复用。`KRD32` 必须保留至 KRD-36 VER6 完成。 无上界拒绝场景显式传 `--expect-history-rejection` 给 `run_verified`，仅当应用退出 1、已获取日志、清理成功且复扫为空时返回 0；调用方再匹配拒绝原因。共用夹具首次验收须分别在取得拒绝日志后注入删除失败、末次复扫失败，要求外层非零、无后续正控或回执。受控注入结束后按已登记标签和完整 ID 恢复清理并复扫。
+- 共存输入来自对端签名链核实的 `DEP_KUI_05_HANDOFF_FILE`，从同次交接取得 `MEGAUI_IMAGE`、`MEGAUI_DB_INIT_IMAGE`、`MEGAUI_COLLAB_IMAGE` 与各自原始 ID。按本卡内嵌的只读验签门校验，对应拉取策略均为 `never`，只渲染的对照除外。`DEP-KRD-04` 为独占验证窗口，`DEP-KRD-06` 为对端候选交付，缺任一不执行共存实启。
+- 仅用本次新建的私有目录、随机 Compose 项目和内部网络，启动前逐一枚举同项目容器（含停止）、网络、卷和显式资源名，查询失败或任一占用即退出。登记本次创建的 ID、归属标签和卷名后才设所有权位，EXIT 与信号中复核，按本次 ID 清理，匿名卷一起删除，保留未知及用户资源。碰撞/中断负控要求预存资源原样保留，收尾复扫无自有残留。 所有正控 HTTP 轮询都在有限次数与单次超时内要求 curl 成功且状态精确为 200，传输失败置 `000`。升级及共存组各复测 200 响应头后挂起、声明长度大于实际响应体两种负控，均须耗尽有限轮询且不应生成有效回执。负向诊断保留原预期。 独立容器在独占窗口内先预查随机 128 位归属标签与既有对象不冲突，以该标签随创建写入 Docker 作为持久归属记录，即使创建响应丢失也可按标签发现并逐个核对完整 ID。仅在本轮独占 PostgreSQL 实例，先核对项目与容器、确认含本轮随机值的库名不存在，再登记独占预留，然后发出建库命令。收尾覆盖预留未获响应的窗口。逐类注入目录创建后依赖查询失败、创建成功但响应丢失和建库后立即 TERM，均须非零、无本轮残留、预存哨兵原样保留。 短任务以同样的预留协议执行。碰撞负控用已存在的停止容器预占 `krd.oneoff` 标签并固定随机源，断言启动前非零退出，无创建或删除、预存容器完整 ID 不变。 共用夹具准入按每类实现的首个消费者验收，夹具变化时重验。以独立子进程中同名命令包装器在实际创建后丢弃结果并返回非零、向受测 shell 发 TERM，或仅在目标查询返回非零，固定随机源仅替换短任务 nonce，HTTP 负控以本地受控响应端点触发。每次记录注入位置、退出码、前后清单比对及清理结果。KRD-47 汇总截至该卡的记录及短任务碰撞，后续新夹具的首次消费者在各自 Verification 结果中补录，同一卡未完成准入不得接受该夹具的结果。KRD-29 最后一次用完后 `drop_pin KRD29`；KRD-36 VER6 和全部依赖该候选的交接完成后 `drop_pin KRD32`，在实施证据汇总对应卡说明中记录释放及复扫结果。
+- 既有域必须停止全部旧写入者并禁止重调度，逐库排空并核查无写入、记录 Redis `run_id`、持久化及备份状态。`THROUGH_MS` 为审计确认覆盖全部历史签发的毫秒上界，涵盖未提交、已删除、回拨前、恢复前及所有共享此域的写入。普通库不可由存量最大 ID 或当前时间猜测。仅可完全追溯的独占新夹具可以按脚本以受控时钟上界覆盖全部旧活动。四方时钟均越界后才允许割接。Redis 重启、时间或世代证据不符即关停，核验持久化、原备份与全域历史上界后重新执行显式恢复，禁止自动采信旧回执。空库与普通同代加入不得冒用灾难恢复命令。
+
+```bash
+run_verified() (
+  local status args=()
+  cid=""
+  local reject=0
+  if [ "${1:-}" = --expect-history-rejection ]; then reject=1; shift; fi
+  nonce=$(openssl rand -hex 16) || exit 1
+  check_pin "${POST_KEY:?}" "$POST_TAG" "$POST_IMG_ID" || exit 1
+  [[ "$nonce" =~ ^[0-9a-f]{32}$ ]] || exit 1
+  local existing
+  existing=$(docker ps -aq --no-trunc --filter "label=krd.oneoff=$nonce") || exit 1
+  test -z "$existing" || exit 1
+  clean_job() {
+    local ids
+    trap - EXIT
+    trap '' INT HUP TERM
+    ids=$(docker ps -aq --no-trunc --filter "label=krd.oneoff=$nonce") || exit 1
+    if [ -n "$ids" ]; then
+      [[ "$ids" =~ ^[0-9a-f]{64}$ ]] || exit 1
+      test -z "$cid" || test "$cid" = "$ids" || exit 1
+      test "$(docker inspect -f '{{.Id}} {{index .Config.Labels "krd.oneoff"}}' "$ids")" = "$ids $nonce" || exit 1
+      docker rm -fv "$ids" >/dev/null || exit 1
+    fi
+    ids=$(docker ps -aq --no-trunc --filter "label=krd.oneoff=$nonce") || exit 1
+    test -z "$ids" || exit 1
+  }
+  trap clean_job EXIT
+  trap 'exit 130' INT TERM HUP
+  while [ "$#" -gt 0 ] && [ "$1" != run ]; do args+=("$1"); shift; done
+  test "$#" -gt 0 || exit 1
+  shift
+  cid=$(docker ${args[@]+"${args[@]}"} run -d --label "krd.oneoff=$nonce" "$@") || exit 1
+  [[ "$cid" =~ ^[0-9a-f]{64}$ ]] || exit 1
+  test "$(docker inspect -f '{{.Image}}' "$cid")" = "$POST_IMG_ID" || exit 1
+  test "$(docker inspect -f '{{index .Config.Labels "krd.oneoff"}}' "$cid")" = "$nonce" || exit 1
+  status=$(timeout 180 docker wait "$cid") || exit 1
+  test "$(docker inspect -f '{{.State.OOMKilled}}' "$cid")" = false || exit 1
+  docker logs "$cid" || exit 1
+  [[ "$status" =~ ^[0-9]+$ ]] || exit 1
+  if [ "$reject" = 1 ]; then
+    test "$status" = 1 || exit 1
+    clean_job
+    exit 0
+  fi
+  exit "$status"
+)
+for krd_helper in check_resolved check_pin build_pin drop_pin fixture_nonce fixture_cleanup \
+  check_upgrade_spec assert_docker_absent claim_compose await_legacy_leases fixture_database \
+  sentinel_nonce release_sentinel pin_controls run_verified; do
+  declare -F "$krd_helper" >/dev/null || { echo "missing helper: $krd_helper" >&2; return 1; }
+done
+unset krd_helper
+```
+
+#### 共存测试的资源归属与退出核验
+
+`KRD-48/35/30/36` 共用。将下面完整代码原样放在专属目录 `$PIN_ROOT/krd-compose.py`。在独占 Docker 上下文执行。默认测试依赖使用本次专有的 `MEGA2_IT_PROJECT`，先确认在线，禁止启动或移除用户调试栈。五项预检后只准备随机归属标签，每次启动成功即逐项登记 ID、签发时间和标签，未完整启动时以同样的归属验证发现本轮残留。禁止对整个项目执行无差别删除。收到退出信号或运行失败必须执行同一核验清理。清理被拒或复扫失败时命令失败，保留现场登记以便确认后恢复。`finish-live` 必须先于写阶段回执及更新有效状态，保留所有原有代际与封签核验。 `KRD-35` 两处 Python 调用也必须加载 `lease.json` 后再启动 Web 并登记。隔离负控中使用覆盖文件副本仅去掉 Web 服务的归属标签，保留网络和卷标签，避免重建网络，`record` 必须拒绝。先凭本轮已记录的额外容器完整 ID 及项目与服务标签单独核对删除负控容器，再恢复正常清理。仅 `KRD-36 VER1` 的专用碰撞夹具在独占上下文、五项空集前检、确认所有资源均由夹具自己创建和事后复扫的条件下允许外层按该临时项目收尾，内层对既有资源没有清理权。
+
+```python
+import json, os, re, secrets, subprocess, sys
+from pathlib import Path
+action, project, work = sys.argv[1:]
+if not re.fullmatch(r"krd[0-9]+-[a-z0-9-]+", project):
+    sys.exit("invalid test project")
+root = Path(work)
+lease, ledger, closed = (root / s for s in ("lease.json", "owned.json", "closed"))
+project_key = "com.docker.compose.project"
+key = "krd.run"
+def output(*cmd):
+    return subprocess.check_output(["docker", *cmd], text=True).strip()
+def require(ok, error):
+    if not ok:
+        sys.exit(error)
+def inventory(kind, field, value):
+    args = ["ls", "-aq"] if kind == "container" else ["ls", "-q"]
+    if kind != "volume":
+        args.append("--no-trunc")
+    return set(output(kind, *args, "--filter", f"{field}={value}").split())
+def inspect(kind, obj):
+    return json.loads(output(kind, "inspect", obj))[0]
+def scan():
+    data = {}
+    for kind in ("container", "network", "volume"):
+        ids = inventory(kind, "label", f"{project_key}={project}")
+        require(ids == inventory(kind, "label", f"{key}={nonce}"), "resource labels disagree")
+        if kind == "network":
+            require(ids == inventory(kind, "name", f"^{project}-net$"), "foreign network")
+        if kind == "volume":
+            require(ids == inventory(kind, "name", f"^{project}_"), "foreign volume")
+        members = data[kind] = {}
+        for obj in sorted(ids):
+            meta = inspect(kind, obj)
+            labels = (meta["Config"] if kind == "container" else meta)["Labels"]
+            require(labels[project_key] == project and labels[key] == nonce, "unexpected owner")
+            if kind == "volume":
+                require(meta["Name"] == obj == project+"_"+labels["com.docker.compose.volume"], "volume mismatch")
+                members[obj] = meta["CreatedAt"]
+            else:
+                require(meta["Id"] == obj, "ID drift")
+                members[obj] = [meta["Name"]]
+                if kind == "container":
+                    require(labels["com.docker.compose.service"] in overlay["services"], "unknown service")
+                    members[obj].extend(sorted(m["Name"] for m in meta["Mounts"] if m["Type"] == "volume"))
+    for mounts in data["container"].values():
+        for name in mounts[1:]:
+            require(name in data["volume"] or re.fullmatch("[0-9a-f]{64}", name), "unexpected named mount")
+    return data
+def save(data):
+    tmp = root / ("inventory-"+secrets.token_hex(12))
+    with tmp.open("x") as fh:
+        json.dump(data, fh)
+    os.replace(tmp, ledger)
+if action == "prepare":
+    config = json.loads(output("compose", "-p", project, "-f", "docker/docker-compose.test.yml",
+        "-f", str(root/"override.yml"), "--profile", "app", "--profile", "web", "config", "--format", "json"))
+    nonce = secrets.token_hex(24)
+    overlay = {group: {name: {"labels": {key: nonce}} for name in config.get(group, {})}
+               for group in ("services", "networks", "volumes")}
+    require(config["networks"]["default"]["name"] == project+"-net", "wrong network")
+    require(all(v["name"] == project+"_"+k for k,v in config.get("volumes", {}).items()), "wrong volume")
+    require(not any(scan().values()), "preexisting resources")
+    with lease.open("x") as fh:
+        json.dump(overlay, fh)
+    sys.exit(0)
+require(action in ("record", "finish-live", "finish"), "bad action")
+overlay = json.loads(lease.read_text())
+nonce = overlay["networks"]["default"]["labels"][key]
+live = scan()
+prev = json.loads(ledger.read_text()) if ledger.exists() else {}
+for kind, members in prev.items():
+    for obj, item in members.items():
+        require(live[kind].get(obj) == item, "missing or changed resource")
+if action == "record":
+    require(live["container"], "no containers to record")
+    save(live)
+    sys.exit(0)
+if action == "finish-live":
+    require(prev == live and live["container"], "unregistered resources")
+save(live)
+require(scan() == live, "resource changed before removal")
+mounts = {name for row in live["container"].values() for name in row[1:]}
+audit = root / "mounts.json"
+if audit.exists():
+    mounts.update(json.loads(audit.read_text()))
+else:
+    audit.write_text(json.dumps(sorted(mounts)))
+for kind, members in live.items():
+    for obj, item in list(members.items()):
+        meta = inspect(kind, obj)
+        labels = (meta["Config"] if kind == "container" else meta)["Labels"]
+        require(labels[key] == nonce and labels[project_key] == project, "owner changed")
+        if kind == "volume":
+            require(meta["Name"] == obj and meta["CreatedAt"] == item, "replaced volume")
+        else:
+            require(meta["Id"] == obj, "replaced object")
+        output(kind, "rm", *(["-fv"] if kind == "container" else []), obj)
+        del live[kind][obj]
+        save(live)
+require(not any(scan().values()), "test resources remain")
+require(not mounts.intersection(output("volume","ls","-q").split()), "mounted volumes remain")
+closed.touch(exist_ok=False)
+```
+
+四份根模板的验证脚本均先载入上方 `pins.sh`。`check_upgrade_spec` 将镜像、拉取策略核对限定于实际服务，主服务按现有未加引号的参数写法，三服务均接受同一默认与覆盖值。卷迁移服务使用 `entrypoint: ["/bin/sh"]` 和 `command: ["-ec", "find /var/lib/mega2 -uid 0 -exec chown -h 10001:10001 {} +"]`。对应模板组的双语章节名为 `Linux 卷迁移与割接`、`OrbStack 卷迁移与割接` 和 `Linux volume migration and cutover`、`OrbStack volume migration and cutover`。每节给出两份本平台模板各自的卷迁移与割接命令，分别说明前置停机、备份、排空、恢复参数和实际运行次序，严禁将新库命令用于存量库。ER-05 对照 CARD_BASE 检查命令上下文、顺序与说明。在干净 Bash 中加载完整的 `pins.sh` 并通过全部函数自检。用同一入口逐次验证合成副本，先确认原样通过，再单独变更一项。仅主服务写死镜像、迁移服务挂载目标错位、缺失成功依赖、仅另一平台有章节时，须分别以状态 1 退出，标准错误逐行精确匹配 `upgrade spec mismatch: ` 后接 `mega2.image`、`mega2-data-migrate volume`、`migration dependency`、`platform section`。双语章节按围栏外的 ATX 标题定位，包含子标题，至同级或更高级标题截止。标题和命令不采纳围栏外的 HTML 注释内容。带 HTML 注释的行不作为独立命令，围栏内保留原文。命令块内的注释不截断章节，仅在围栏内出现的平台标题不计。四条 Compose 命令和卷内权限迁移命令须各占完整一行，注释、错误服务名后缀与额外参数均不计。仅识别原始 ATX 标题。围栏外 HTML 注释独立成行，不使用行内注释或包含注释起始符的行内代码。注释与标题同一行、行内代码与围栏错配隐藏命令时，两种平台和两种语言均须拒绝。以上正反测均通过后方可记入原编号。
+
+#### Compose 模板来源共用检查
+
+各模板卡在仓根设 `COMPOSE_FILE` 为本卡写集中对应的单个模板路径，执行以下检查，文档对照另行验收。
+
+```bash
+set -euo pipefail
+python3 - "${COMPOSE_FILE:?}" <<'PY'
+from pathlib import Path
+import json, re, subprocess, sys
+src = Path(sys.argv[1])
+text = src.read_text(encoding="utf-8")
+if not re.search(r"(?m)^x-mega2-env: &mega2-env[ \t]*$", text):
+    sys.exit("missing shared anchor")
+for svc in ("mega2", "mega2-snowflake-cutover"):
+    block = re.search(r"(?m)^  "+re.escape(svc)+r":[ \t]*\n((?:    .*\n|[ \t]*\n|[ \t]*#.*\n)*)",text+"\n")
+    if not block or not re.search(r"(?m)^    environment:(?: +\*mega2-env[ \t]*$|[ \t]*\n(?:      .*\n)*?      <<: +\*mega2-env[ \t]*$)",block[1]):
+        sys.exit(svc+" missing shared environment reference")
+data=json.loads(subprocess.check_output(["docker","compose","-f",str(src),"--profile","upgrade","config","--format","json"]))
+cmd=data["services"]["mega2-snowflake-cutover"]["command"]
+if cmd != ["service","migrate","--confirm-snowflake-cutover"]:
+    sys.exit("unexpected fresh database command")
+print("SOURCE_OK",src)
+PY
+```
+
+#### G-03 门族型验收例外登记
+
+KRD-27 和 KRD-34 已在 AC 独立编号留证的静态判据不重复计入 VER。两卡割接默认命令检查归共用模板准入，分别记录结果，失败即阻断。KRD-33 按已批准的 V77 至 V82 逐项留证。
+
+以下 `EX-*` 编号仅在本仓本计划内使用。表中及任务卡中的 `@EX-xx` 对应同号例外。用户在本次会话明确指示「批准 G-03 检查数量例外，请继续完成两个计划，直到双门发布 0.45.13」。原批准范围为 Mega2 表中 7 张卡及 MegaUI 对应表 3 张卡，限原登记数量。本次计划请求者于 `2026-12-16 14:37:02 UTC` 明确批准 Mega2 的 KRD-25（EX-04，82 → 84）和 KRD-27（EX-06，76 → 78）两项增量。其余卡沿用原批准范围，所有检查均须通过，保留同卡实现、验证及单次回滚。任何增减必须同步修订本表、卡内清单及粒度审计表，重新核实审批范围。
+
+| 例外 ID | 任务 | 豁免项 | 理由与补偿措施 | Approver | Review round | 证据 | 有效期 |
+|---|---|---|---|---|---|---|---|
+| EX-01 | `KRD-11` | G-03 条目上限（门族型验收） | 同一镜像的原始文件系统及两种配置启动结果需按同一镜像 ID 核对。按门拆分使验收脱离同一恢复轴，违反 G-01/G-02。逐项保留结果，任一失败即整卡失败。 | 本次计划请求者（用户，2026-12-15 22:35:29 UTC 登记，会话明确批准 G-03 检查数量例外） | R58 | KRD-11 判据规范，AC `10/8@EX-01`、VER `13/8@EX-01` | 仅本计划内 |
+| EX-02 | `KRD-29` | G-03 条目上限（门族型验收） | 同一批挂载密钥的拒绝、修复与割接需核对升级前后身份。按门拆分使验收脱离同一恢复轴，违反 G-01/G-02。逐项保留结果，任一失败即整卡失败。 | 本次计划请求者（用户，2026-12-15 22:35:29 UTC 登记，会话明确批准 G-03 检查数量例外） | R58 | KRD-29 判据规范，AC `14/8@EX-02`、VER `57/8@EX-02` | 仅本计划内 |
+| EX-03 | `KRD-32` | G-03 条目上限（门族型验收） | 同一批 Vault 挂载密钥的权限与代际复检需共享升级基准。按门拆分使验收脱离同一恢复轴，违反 G-01/G-02。逐项保留结果，任一失败即整卡失败。 | 本次计划请求者（用户，2026-12-15 22:35:29 UTC 登记，会话明确批准 G-03 检查数量例外） | R58 | KRD-32 判据规范，AC `13/8@EX-03`、VER `48/8@EX-03` | 仅本计划内 |
+| EX-04 | `KRD-25` | G-03 条目上限（门族型验收） | Linux 全栈模板的两次迁移、割接、应用启动与读回依赖同一次快照。按门拆分使验收脱离同一恢复轴，违反 G-01/G-02。逐项保留结果，任一失败即整卡失败。 | 原 82 项已获用户批准（2026-12-15 22:35:29 UTC 登记），本次计划请求者于 2026-12-16 14:37:02 UTC 批准增至 84 项 | R58 | KRD-25 判据规范，AC `14/8@EX-04`、VER `84/8@EX-04` | 仅本计划内 |
+| EX-05 | `KRD-33` | G-03 条目上限（门族型验收） | Linux 存储模板的两次迁移、割接、应用启动与读回依赖同一次快照。按门拆分使验收脱离同一恢复轴，违反 G-01/G-02。逐项保留结果，任一失败即整卡失败。 | 本次计划请求者（用户，2026-12-15 22:35:29 UTC 登记，会话明确批准 G-03 检查数量例外） | R58 | KRD-33 判据规范，AC `8/8`、VER `82/8@EX-05` | 仅本计划内 |
+| EX-06 | `KRD-27` | G-03 条目上限（门族型验收） | OrbStack 全栈模板的两次迁移、割接、应用启动与读回依赖同一次快照。按门拆分使验收脱离同一恢复轴，违反 G-01/G-02。逐项保留结果，任一失败即整卡失败。 | 原 76 项已获用户批准（2026-12-15 22:35:29 UTC 登记），本次计划请求者于 2026-12-16 14:37:02 UTC 批准增至 78 项 | R58 | KRD-27 判据规范，AC `14/8@EX-06`、VER `78/8@EX-06` | 仅本计划内 |
+| EX-07 | `KRD-34` | G-03 条目上限（门族型验收） | OrbStack 存储模板的两次迁移、割接、应用启动与读回依赖同一次快照。按门拆分使验收脱离同一恢复轴，违反 G-01/G-02。逐项保留结果，任一失败即整卡失败。 | 本次计划请求者（用户，2026-12-15 22:35:29 UTC 登记，会话明确批准 G-03 检查数量例外） | R58 | KRD-34 判据规范，AC `10/8@EX-07`、VER `76/8@EX-07` | 仅本计划内 |
+
 #### 任务卡粒度审计表
 
 | 任务 | type | axis | recovery | complete | self-contained | AC | VER | landing / prod-files | scope | deps | writeset | release | split-from | exception |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `KRD-01` | `implementation` | Unix 原生 SIGINT/SIGTERM 处理与启动前取消令牌统一 | 单提交 revert | yes | yes | `8/8` | `4/8` | `4/4` | `M` | `DEP-KRD-03` | 序列化首卡 | `REL-KRD-01 plan child` | `N/A` | `N/A` |
 | `KRD-02` | `implementation` | 启动 DB 迁移外层固定连接 PG Advisory Lock 获取与持锁 | 单提交 revert | yes | yes | `6/8` | `2/8` | `2/2` | `M` | `KRD-01` | 序列化于 KRD-01 | `REL-KRD-01 plan child` | `N/A` | `N/A` |
-| `KRD-37` | `implementation` | 启动 DB 迁移锁取消唤醒、断连拒止、解锁与关闭连接 | 单提交 revert | yes | yes | `5/8` | `2/8` | `2/2` | `S` | `KRD-02` | 序列化于 KRD-02 | `REL-KRD-01 plan child` | `KRD-02` | `N/A` |
-| `KRD-03` | `implementation` | database.auto_migrate 配置与只读启动核验 | 单提交 revert | yes | yes | `8/8` | `4/8` | `3/6` | `M` | `KRD-37` | 序列化于 KRD-37 | `REL-KRD-01 plan child` | `N/A` | `N/A` |
-| `KRD-04` | `implementation` | Vault 冷启动锁与 Step A-C 密钥原子落盘 | 单提交 revert | yes | yes | `8/8` | `2/8` | `1/1` | `M` | `KRD-03` | 序列化于 KRD-03 | `REL-KRD-01 plan child` | `N/A` | `N/A` |
-| `KRD-38` | `implementation` | Vault Step D 事务提交、崩溃恢复与 CoreKeyMissing fail-closed | 单提交 revert | yes | yes | `7/8` | `3/8` | `1/1` | `M` | `KRD-04` | 序列化于 KRD-04 | `REL-KRD-01 plan child` | `KRD-04` | `N/A` |
+| `KRD-37` | `implementation` | 启动 DB 迁移锁取消唤醒、断连拒止、解锁与关闭连接 | 单提交 revert | yes | yes | `5/8` | `2/8` | `3/3` | `M` | `KRD-02` | 序列化于 KRD-02 | `REL-KRD-01 plan child` | `KRD-02` | `N/A` |
+| `KRD-03` | `implementation` | database.auto_migrate 配置与只读启动核验 | 单提交 revert | yes | yes | `8/8` | `5/8` | `3/6` | `M` | `KRD-37` | 序列化于 KRD-37 | `REL-KRD-01 plan child` | `N/A` | `N/A` |
+| `KRD-04` | `implementation` | Vault 冷启动锁与 Step A-C 密钥原子落盘 | 单提交 revert | yes | yes | `8/8` | `2/8` | `3/3` | `M` | `KRD-03` | 序列化于 KRD-03 | `REL-KRD-01 plan child` | `N/A` | `N/A` |
+| `KRD-38` | `implementation` | Vault Step D 事务提交、崩溃恢复与 CoreKeyMissing fail-closed | 单提交 revert | yes | yes | `8/8` | `3/8` | `1/1` | `M` | `KRD-04` | 序列化于 KRD-04 | `REL-KRD-01 plan child` | `KRD-04` | `N/A` |
 | `KRD-20` | `implementation` | Vault K8s 只读 Secret ..data 与 fsGroup 0440 权限兼容 | 单提交 revert | yes | yes | `8/8` | `3/8` | `1/1` | `M` | `KRD-38` | 序列化于 KRD-38 | `REL-KRD-01 plan child` | `KRD-04` | `N/A` |
-| `KRD-05` | `implementation` | VaultConfig.core_key_path、VaultBootstrapConfig 与配置验证 | 单提交 revert | yes | yes | `6/8` | `2/8` | `2/4` | `M` | `KRD-20` | 序列化于 KRD-20 | `REL-KRD-01 plan child` | `N/A` | `N/A` |
-| `KRD-39` | `implementation` | context/mod.rs 与 commands/config.rs 密钥路径优先级全接线 | 单提交 revert | yes | yes | `5/8` | `2/8` | `2/2` | `S` | `KRD-05` | 序列化于 KRD-05 | `REL-KRD-01 plan child` | `KRD-05` | `N/A` |
+| `KRD-05` | `implementation` | VaultConfig.core_key_path、VaultBootstrapConfig 与配置验证 | 单提交 revert | yes | yes | `6/8` | `3/8` | `2/4` | `M` | `KRD-20` | 序列化于 KRD-20 | `REL-KRD-01 plan child` | `N/A` | `N/A` |
+| `KRD-39` | `implementation` | context/mod.rs 与 commands/config.rs 密钥路径优先级全接线 | 单提交 revert | yes | yes | `8/8` | `2/8` | `2/2` | `S` | `KRD-05` | 序列化于 KRD-05 | `REL-KRD-01 plan child` | `KRD-05` | `N/A` |
 | `KRD-23` | `implementation` | service migrate 绕过 auto_migrate=false 与 SIGTERM 143 | 单提交 revert | yes | yes | `8/8` | `3/8` | `2/3` | `M` | `KRD-39` | 序列化于 KRD-39 | `REL-KRD-01 plan child` | `KRD-03` | `N/A` |
 | `KRD-06` | `implementation` | 顶层 /healthz 与 /readyz 探针及脱敏鉴权隔离 | 单提交 revert | yes | yes | `7/8` | `3/8` | `1/3` | `M` | `KRD-23` | 序列化于 KRD-23 | `REL-KRD-01 plan child` | `N/A` | `N/A` |
-| `KRD-40` | `implementation` | service http/multi 预排空延迟参数与开放监听 503 draining | 单提交 revert | yes | yes | `6/8` | `2/8` | `2/3` | `M` | `KRD-06` | 序列化于 KRD-06 | `REL-KRD-01 plan child` | `KRD-06` | `N/A` |
+| `KRD-40` | `implementation` | service http/multi 预排空延迟参数与开放监听 503 draining | 单提交 revert | yes | yes | `7/8` | `3/8` | `3/5` | `M` | `KRD-06` | 序列化于 KRD-06 | `REL-KRD-01 plan child` | `KRD-06` | `N/A` |
 | `KRD-07` | `implementation` | 动态全链路停机总预算推导与 service multi 对齐 | 单提交 revert | yes | yes | `5/8` | `3/8` | `2/2` | `S` | `KRD-40` | 序列化于 KRD-40 | `REL-KRD-01 plan child` | `N/A` | `N/A` |
 | `KRD-08` | `implementation` | SSH Host Key 首次生成 PG Advisory Lock 并发收敛 | 单提交 revert | yes | yes | `6/8` | `3/8` | `1/1` | `S` | `KRD-07` | 序列化于 KRD-07 | `REL-KRD-01 plan child` | `N/A` | `N/A` |
 | `KRD-09` | `implementation` | 嵌套 Cgroup 祖先层级内存上限探测 | 单提交 revert | yes | yes | `7/8` | `2/8` | `1/2` | `S` | `KRD-08` | 序列化于 KRD-08 | `REL-KRD-01 plan child` | `N/A` | `N/A` |
-| `KRD-10` | `implementation` | Snowflake 不相交 Worker 池与迟到回复拒绝 | 单提交 revert | yes | yes | `8/8` | `7/8` | `3/4` | `M` | `KRD-09` | 序列化于 KRD-09 | `REL-KRD-01 plan child` | `N/A` | `N/A` |
-| `KRD-21` | `implementation` | 收敛 common/callisto/api Snowflake ID 调用至围栏入口 | 单提交 revert | yes | yes | `4/8` | `3/8` | `3/3` | `M` | `KRD-10` | 序列化于 KRD-10 | `REL-KRD-01 plan child` | `KRD-10` | `N/A` |
+| `KRD-10` | `implementation` | Snowflake 不相交 Worker 池与迟到回复拒绝 | 单提交 revert | yes | yes | `8/8` | `8/8` | `4/5` | `M` | `KRD-09` | 序列化于 KRD-09 | `REL-KRD-01 plan child` | `N/A` | `N/A` |
+| `KRD-55` | `implementation` | 进程共享租约的逻辑时间窗与代际回收 | 单提交 revert | yes | yes | `8/8` | `8/8` | `3/4` | `M` | `KRD-10` | 序列化于 KRD-10 | `REL-KRD-01 plan child` | `KRD-10` | `N/A` |
+| `KRD-21` | `implementation` | 收敛 common/callisto/api Snowflake ID 调用至围栏入口 | 单提交 revert | yes | yes | `4/8` | `3/8` | `3/3` | `M` | `KRD-55` | 序列化于 KRD-55 | `REL-KRD-01 plan child` | `KRD-10` | `N/A` |
 | `KRD-22` | `implementation` | 收敛 jupiter 剩余 ID 调用点与全仓三分支 rg 守卫 | 单提交 revert | yes | yes | `5/8` | `3/8` | `2/4` | `M` | `KRD-21` | 序列化于 KRD-21 | `REL-KRD-01 plan child` | `KRD-10` | `N/A` |
-| `KRD-24` | `implementation` | Snowflake 失租 503、预 TTL 看门狗与签发前截止检验 | 单提交 revert | yes | yes | `7/8` | `2/8` | `3/3` | `M` | `KRD-22` | 序列化于 KRD-22 | `REL-KRD-01 plan child` | `KRD-10` | `N/A` |
-| `KRD-42` | `implementation` | Snowflake next_id 返回后截止复检、丢弃越窗 ID 与租约毒化 | 单提交 revert | yes | yes | `4/8` | `2/8` | `2/2` | `S` | `KRD-24` | 序列化于 KRD-24 | `REL-KRD-01 plan child` | `KRD-24` | `N/A` |
-| `KRD-26` | `implementation` | Snowflake <db_id> 端点/隔离域扩展、运行期门禁与 import_repo 上下文收口 | 单提交 revert | yes | yes | `8/8` | `6/8` | `4/5` | `M` | `KRD-42` | 序列化于 KRD-42 | `REL-KRD-01 plan child` | `KRD-10` | `N/A` |
-| `KRD-31` | `implementation` | Snowflake 停机排空 cutover 命令、新库四门自动盖章与迁移/克隆恢复文档 | 单提交 revert | yes | yes | `8/8` | `4/8` | `3/3` | `M` | `KRD-26` | 序列化于 KRD-26 | `REL-KRD-01 plan child` | `KRD-26` | `N/A` |
-| `KRD-11` | `implementation` | Dockerfile 非 root 与 OpenAPI 配置鉴别 | 单提交 revert | yes | yes | `8/8` | `8/8` | `1/1` | `M` | `KRD-31` | 序列化于 KRD-31 | `REL-KRD-01 plan child` | `N/A` | `N/A` |
-| `KRD-12` | `implementation` | mst2.auth_token 升级为 SecretString 与 6 测试点同步 | 单提交 revert | yes | yes | `7/8` | `4/8` | `2/3` | `S` | `KRD-11` | 序列化于 KRD-11 | `REL-KRD-01 plan child` | `N/A` | `N/A` |
-| `KRD-13` | `removal` | 移除未使用的 tower_sessions::MemoryStore 中间件 | 单提交 revert | yes | yes | `5/8` | `3/8` | `3/3` | `S` | `KRD-12` | 序列化于 KRD-12 | `REL-KRD-01 plan child` | `N/A` | `N/A` |
+| `KRD-24` | `implementation` | Snowflake 失租 503、预 TTL 看门狗与签发前截止检验 | 单提交 revert | yes | yes | `7/8` | `4/8` | `4/4` | `M` | `KRD-22` | 序列化于 KRD-22 | `REL-KRD-01 plan child` | `KRD-10` | `N/A` |
+| `KRD-42` | `implementation` | Snowflake next_id 返回后截止复检、丢弃越窗 ID 与租约毒化 | 单提交 revert | yes | yes | `4/8` | `3/8` | `2/2` | `S` | `KRD-24` | 序列化于 KRD-24 | `REL-KRD-01 plan child` | `KRD-24` | `N/A` |
+| `KRD-26` | `implementation` | Snowflake <db_id> 端点/隔离域扩展、运行期门禁与 import_repo 上下文收口 | 单提交 revert | yes | yes | `8/8` | `7/8` | `4/6` | `M` | `KRD-42` | 序列化于 KRD-42 | `REL-KRD-01 plan child` | `KRD-10` | `N/A` |
+| `KRD-56` | `implementation` | 一次性命令统一释放 Worker 租约 | 单提交 revert | yes | yes | `7/8` | `7/8` | `4/4` | `M` | `KRD-26` | 序列化于 KRD-26 | `REL-KRD-01 plan child` | `KRD-26` | `N/A` |
+| `KRD-31` | `implementation` | Snowflake 停机排空 cutover 命令、新库四门自动盖章与迁移/克隆恢复文档 | 单提交 revert | yes | yes | `8/8` | `7/8` | `3/3` | `M` | `KRD-56` | 序列化于 KRD-56 | `REL-KRD-01 plan child` | `KRD-26` | `N/A` |
+| `KRD-11` | `implementation` | Dockerfile 非 root 与 OpenAPI 配置鉴别 | 单提交 revert | yes | yes | `10/8@EX-01` | `13/8@EX-01` | `1/1` | `M` | `KRD-31` | 序列化于 KRD-31 | `REL-KRD-01 plan child` | `N/A` | `EX-01` |
+| `KRD-12` | `implementation` | mst2.auth_token 升级为 SecretString 与 6 测试点同步 | 单提交 revert | yes | yes | `8/8` | `7/8` | `2/3` | `M` | `KRD-11` | 序列化于 KRD-11 | `REL-KRD-01 plan child` | `N/A` | `N/A` |
+| `KRD-13` | `removal` | 移除未使用的 tower_sessions::MemoryStore 中间件 | 单提交 revert | yes | yes | `8/8` | `6/8` | `3/3` | `M` | `KRD-12` | 序列化于 KRD-12 | `REL-KRD-01 plan child` | `N/A` | `N/A` |
 | `KRD-14` | `implementation` | 可选 log.format (text/json) 与 boxed 初始化日志层 | 单提交 revert | yes | yes | `6/8` | `4/8` | `3/4` | `M` | `KRD-13` | 序列化于 KRD-13 | `REL-KRD-01 plan child` | `N/A` | `N/A` |
 | `KRD-49` | `implementation` | log.format 需重启登记与热重载格式维持不半切换 | 单提交 revert | yes | yes | `4/8` | `3/8` | `2/2` | `S` | `KRD-14` | 序列化于 KRD-14 | `REL-KRD-01 plan child` | `KRD-14` | `N/A` |
 | `KRD-15` | `implementation` | CI docker.yml 多架构 Digest/Metadata 生成与 imagetools 双架构检查 | 单提交 revert | yes | yes | `6/8` | `5/8` | `1/1` | `S` | `KRD-49` | 序列化于 KRD-49 | `REL-KRD-01 plan child` | `N/A` | `N/A` |
 | `KRD-41` | `implementation` | CI attempt artifact 上传策略与 mono-engine-deploy.yml SHA 对齐 | 单提交 revert | yes | yes | `6/8` | `7/8` | `1/2` | `S` | `KRD-15` | 序列化于 KRD-15 | `REL-KRD-01 plan child` | `KRD-15` | `N/A` |
-| `KRD-29` | `implementation` | 运行期数据目录写访问预检、候选重编与宿主绑定验证 | 单提交 revert | yes | yes | `8/8` | `4/8` | `1/1` | `S` | `KRD-41` | 序列化于 KRD-41 | `REL-KRD-01 plan child` | `KRD-25` | `N/A` |
-| `KRD-32` | `implementation` | Vault 符号链接只读预检、双语文档与 kubelet 双层符号链接正负控 | 单提交 revert | yes | yes | `8/8` | `4/8` | `1/1` | `S` | `KRD-29` | 序列化于 KRD-29 | `REL-KRD-01 plan child` | `KRD-29` | `N/A` |
-| `KRD-25` | `implementation` | linux-megaui Compose 卷迁移、host 同端点 cutover 与升级读回 | 单提交 revert | yes | yes | `8/8` | `3/8` | `1/1` | `S` | `KRD-32` | 序列化于 KRD-32 | `REL-KRD-01 plan child` | `KRD-19` | `N/A` |
-| `KRD-43` | `implementation` | 测试 Compose mega2-data-migrate 卷属主迁移契约 | 单提交 revert | yes | yes | `4/8` | `4/8` | `1/1` | `S` | `KRD-25` | 序列化于 KRD-25 | `REL-KRD-01 plan child` | `KRD-25` | `N/A` |
-| `KRD-47` | `implementation` | Compose 清理归属、引擎生成打标卷与预存外部资源碰撞安全套件 | 单提交 revert | yes | yes | `6/8` | `6/8` | `0/0` | `S` | `KRD-43` | 序列化于 KRD-43 | `REL-KRD-01 plan child` | `KRD-43` | `N/A` |
-| `KRD-33` | `implementation` | linux-storage-only Compose 卷迁移、host 同端点 cutover 与 Linux 升级文档 | 单提交 revert | yes | yes | `8/8` | `3/8` | `1/1` | `S` | `KRD-47` | 序列化于 KRD-47 | `REL-KRD-01 plan child` | `KRD-25` | `N/A` |
-| `KRD-27` | `implementation` | OrbStack megaui Compose 旧 Root 卷迁移与 Snowflake cutover | 单提交 revert | yes | yes | `8/8` | `2/8` | `1/1` | `S` | `KRD-33` | 序列化于 KRD-33 | `REL-KRD-01 plan child` | `KRD-25` | `N/A` |
-| `KRD-34` | `implementation` | OrbStack storage-only Compose 卷迁移、cutover 与双语升级文档 | 单提交 revert | yes | yes | `8/8` | `2/8` | `1/1` | `S` | `KRD-27` | 序列化于 KRD-27 | `REL-KRD-01 plan child` | `KRD-27` | `N/A` |
-| `KRD-46` | `implementation` | Linux 两份根 Compose cutover host 模式与 env 脱敏静态奇偶门 | 单提交 revert | yes | yes | `8/8` | `3/8` | `0/0` | `S` | `KRD-34` | 序列化于 KRD-34 | `REL-KRD-01 plan child` | `KRD-25` | `N/A` |
-| `KRD-50` | `implementation` | OrbStack megaui Compose 渲染网络连通性与 env 脱敏静态奇偶门 | 单提交 revert | yes | yes | `7/8` | `2/8` | `0/0` | `S` | `KRD-46` | 序列化于 KRD-46 | `REL-KRD-01 plan child` | `KRD-46` | `N/A` |
-| `KRD-51` | `implementation` | OrbStack storage-only Compose 渲染网络连通性与 env 脱敏静态奇偶门 | 单提交 revert | yes | yes | `7/8` | `2/8` | `0/0` | `S` | `KRD-50` | 序列化于 KRD-50 | `REL-KRD-01 plan child` | `KRD-46` | `N/A` |
-| `KRD-52` | `docs` | OrbStack/Linux 四模板割接与共享锚点双语部署文档同步 | 单提交 revert | yes | yes | `10/20` | `6/20` | `0/0` | `S` | `KRD-51` | 序列化于 KRD-51 | `no-release` | `KRD-51` | `N/A` |
-| `KRD-19` | `implementation` | Linux 根 Compose 模板 megaui 协作环境与 migrate-locked.ts 对齐 | 单提交 revert | yes | yes | `7/8` | `7/8` | `1/1` | `S` | `KRD-52,DEP-KRD-04` | 序列化于 KRD-52 | `REL-KRD-01 plan child` | `N/A` | `N/A` |
+| `KRD-57` | `implementation` | 安装器适配有升级任务的官方模板 | 单提交 revert | yes | yes | `8/8` | `3/8` | `1/1` | `M` | `KRD-41,DEP-KRD-04` | 序列化于 KRD-41 | `REL-KRD-01 plan child` | `KRD-53` | `N/A` |
+| `KRD-58` | `implementation` | 分配域 Redis 持久化配置与重启恢复 | 单提交 revert | yes | yes | `7/8` | `4/8` | `4/4` | `M` | `KRD-57` | 序列化于 KRD-57 | `REL-KRD-01 plan child` | `KRD-25` | `N/A` |
+| `KRD-29` | `implementation` | 运行期数据目录写访问预检、候选重编与宿主绑定验证 | 单提交 revert | yes | yes | `14/8@EX-02` | `57/8@EX-02` | `1/1` | `S` | `KRD-58` | 序列化于 KRD-58 | `REL-KRD-01 plan child` | `KRD-25` | `EX-02` |
+| `KRD-32` | `implementation` | Vault 符号链接只读预检、双语文档与 kubelet 双层符号链接正负控 | 单提交 revert | yes | yes | `13/8@EX-03` | `48/8@EX-03` | `1/1` | `S` | `KRD-29` | 序列化于 KRD-29 | `REL-KRD-01 plan child` | `KRD-29` | `EX-03` |
+| `KRD-25` | `implementation` | linux-megaui Compose 卷迁移、host 同端点 cutover 与升级读回 | 单提交 revert | yes | yes | `14/8@EX-04` | `84/8@EX-04` | `1/1` | `S` | `KRD-32` | 序列化于 KRD-32 | `REL-KRD-01 plan child` | `KRD-19` | `EX-04` |
+| `KRD-43` | `implementation` | 测试 Compose mega2-data-migrate 卷属主迁移契约 | 单提交 revert | yes | yes | `8/8` | `6/8` | `1/1` | `S` | `KRD-25` | 序列化于 KRD-25 | `REL-KRD-01 plan child` | `KRD-25` | `N/A` |
+| `KRD-47` | `audit` | Compose 清理归属、引擎生成打标卷与预存外部资源碰撞安全套件 | 单提交 revert | yes | yes | `19/20` | `19/20` | `0/0` | `S` | `KRD-43` | 序列化于 KRD-43 | `no-release` | `KRD-43` | `N/A` |
+| `KRD-33` | `implementation` | linux-storage-only Compose 卷迁移、host 同端点 cutover 与 Linux 升级文档 | 单提交 revert | yes | yes | `8/8` | `82/8@EX-05` | `1/1` | `M` | `KRD-47` | 序列化于 KRD-47 | `REL-KRD-01 plan child` | `KRD-25` | `EX-05` |
+| `KRD-53` | `implementation` | 安装器 gateway 非 root 私有文件交付 | 单提交 revert | yes | yes | `8/8` | `3/8` | `1/1` | `M` | `KRD-33,DEP-KRD-04` | 序列化于 KRD-33 | `REL-KRD-01 plan child` | `KRD-33` | `N/A` |
+| `KRD-54` | `implementation` | 旧 storage-only 桥接模板的非 root 升级 | 单提交 revert | yes | yes | `8/8` | `3/8` | `3/3` | `M` | `KRD-53` | 序列化于 KRD-53 | `REL-KRD-01 plan child` | `KRD-33` | `N/A` |
+| `KRD-60` | `implementation` | 旧栈 opt-in 配置切换与恢复 | 单提交 revert | yes | yes | `8/8` | `8/8` | `1/1` | `M` | `KRD-54` | 序列化于 KRD-54 | `REL-KRD-01 plan child` | `KRD-54` | `N/A` |
+| `KRD-27` | `implementation` | OrbStack megaui Compose 旧 Root 卷迁移与 Snowflake cutover | 单提交 revert | yes | yes | `14/8@EX-06` | `78/8@EX-06` | `1/1` | `S` | `KRD-60` | 序列化于 KRD-60 | `REL-KRD-01 plan child` | `KRD-25` | `EX-06` |
+| `KRD-34` | `implementation` | OrbStack storage-only Compose 卷迁移、cutover 与双语升级文档 | 单提交 revert | yes | yes | `10/8@EX-07` | `76/8@EX-07` | `1/1` | `S` | `KRD-27` | 序列化于 KRD-27 | `REL-KRD-01 plan child` | `KRD-27` | `EX-07` |
+| `KRD-46` | `audit` | Linux 两份根 Compose cutover host 模式与 env 脱敏静态奇偶门 | 单提交 revert | yes | yes | `20/20` | `20/20` | `0/0` | `S` | `KRD-34` | 序列化于 KRD-34 | `no-release` | `KRD-25` | `N/A` |
+| `KRD-50` | `audit` | OrbStack megaui Compose 渲染网络连通性与 env 脱敏静态奇偶门 | 单提交 revert | yes | yes | `18/20` | `18/20` | `0/0` | `S` | `KRD-46` | 序列化于 KRD-46 | `no-release` | `KRD-46` | `N/A` |
+| `KRD-51` | `audit` | OrbStack storage-only Compose 渲染网络连通性与 env 脱敏静态奇偶门 | 单提交 revert | yes | yes | `18/20` | `18/20` | `0/0` | `S` | `KRD-50` | 序列化于 KRD-50 | `no-release` | `KRD-46` | `N/A` |
+| `KRD-52` | `docs` | OrbStack/Linux 四模板割接与共享锚点双语部署文档同步 | 单提交 revert | yes | yes | `18/20` | `10/20` | `0/0` | `S` | `KRD-51` | 序列化于 KRD-51 | `no-release` | `KRD-51` | `N/A` |
+| `KRD-59` | `docs` | 持久化指南冷启动及停机恢复 | 单提交 revert | yes | yes | `16/20` | `16/20` | `0/0` | `M` | `KRD-52` | 序列化于 KRD-52 | `no-release` | `KRD-52` | `N/A` |
+| `KRD-19` | `implementation` | Linux 根 Compose 模板 megaui 协作环境与 migrate-locked.ts 对齐 | 单提交 revert | yes | yes | `7/8` | `7/8` | `1/1` | `S` | `KRD-59,DEP-KRD-04` | 序列化于 KRD-59 | `REL-KRD-01 plan child` | `N/A` | `N/A` |
 | `KRD-44` | `implementation` | OrbStack 根 Compose 模板 megaui 协作环境与 migrate-locked.ts 对齐 | 单提交 revert | yes | yes | `7/8` | `7/8` | `1/1` | `S` | `KRD-19,DEP-KRD-04` | 序列化于 KRD-19 | `REL-KRD-01 plan child` | `KRD-19` | `N/A` |
-| `KRD-28` | `implementation` | 测试 Compose mega2 与 website-db-init 镜像/命令/DSN 静态参数化 | 单提交 revert | yes | no | `7/8` | `7/8` | `1/1` | `S` | `KRD-44,DEP-KRD-04,DEP-KRD-06` | 序列化于 KRD-44 | `REL-KRD-01 plan child` | `KRD-19` | `N/A` |
-| `KRD-45` | `implementation` | 测试 Compose 共存 override.yml 静态合并契约 | 单提交 revert | yes | no | `6/8` | `6/8` | `1/1` | `S` | `KRD-28,DEP-KRD-06` | 序列化于 KRD-28 | `REL-KRD-01 plan child` | `KRD-28` | `N/A` |
-| `KRD-48` | `implementation` | 测试 Compose 共存隔离栈 mega2/website-db-init 实启与 /readyz 检验 | 单提交 revert | yes | no | `5/8` | `4/8` | `0/0` | `S` | `KRD-45,DEP-KRD-06` | 序列化于 KRD-45 | `REL-KRD-01 plan child` | `KRD-45` | `N/A` |
-| `KRD-35` | `implementation` | 测试 Compose megaui-next 参数化、浏览器 URL 与共存 livez 实测 | 单提交 revert | yes | no | `5/8` | `6/8` | `1/1` | `S` | `KRD-48,DEP-KRD-04,DEP-KRD-06` | 序列化于 KRD-48 | `REL-KRD-01 plan child` | `KRD-28` | `N/A` |
-| `KRD-30` | `implementation` | 测试 Compose megaui-collab 鉴权对齐、共存 readyz 与双语运维文档 | 单提交 revert | yes | no | `7/8` | `5/8` | `1/1` | `S` | `KRD-35,DEP-KRD-04,DEP-KRD-06` | 序列化于 KRD-35 | `REL-KRD-01 plan child` | `KRD-28` | `N/A` |
-| `KRD-36` | `handoff` | 测试 Compose 四镜像共存协作鉴权、WS 拒绝联调与 DEP-KRD-05 移交 | 单提交 revert | yes | no | `13/20` | `6/20` | `0/0` | `S` | `KRD-30,DEP-KRD-04,DEP-KRD-06` | 序列化于 KRD-30 | `no-release` | `KRD-30` | `N/A` |
-| `KRD-16` | `audit` | 发版前 7 表面兼容审计与结构链接确认 | 单提交 revert | yes | yes | `9/20` | `6/20` | `0/0` | `S` | `KRD-36` | 序列化于 KRD-36 | `no-release` | `N/A` | `N/A` |
-| `KRD-17` | `release` | REL-KRD-01 双仓协调 patch 发布与路径白名单 | 前滚修复（immutable-release） | yes | yes | `12/12` | `9/12` | `0/0` | `M` | `KRD-16,DEP-KRD-01,DEP-KRD-04` | 序列化于 KRD-16 | `REL-KRD-01 plan release point` | `N/A` | `N/A` |
+| `KRD-28` | `implementation` | 测试 Compose mega2 与 website-db-init 镜像/命令/DSN 静态参数化 | 单提交 revert | yes | yes | `7/8` | `8/8` | `1/1` | `S` | `KRD-44,DEP-KRD-04,DEP-KRD-06` | 序列化于 KRD-44 | `REL-KRD-01 plan child` | `KRD-19` | `N/A` |
+| `KRD-45` | `implementation` | 测试 Compose 共存 override.yml 静态合并契约 | 单提交 revert | yes | yes | `6/8` | `6/8` | `1/1` | `S` | `KRD-28,DEP-KRD-04,DEP-KRD-06` | 序列化于 KRD-28 | `REL-KRD-01 plan child` | `KRD-28` | `N/A` |
+| `KRD-48` | `implementation` | 测试 Compose 共存隔离栈 mega2/website-db-init 实启与 /readyz 检验 | 单提交 revert | yes | yes | `5/8` | `4/8` | `0/0` | `S` | `KRD-45,DEP-KRD-04,DEP-KRD-06` | 序列化于 KRD-45 | `REL-KRD-01 plan child` | `KRD-45` | `N/A` |
+| `KRD-35` | `implementation` | 测试 Compose megaui-next 参数化、浏览器 URL 与共存 livez 实测 | 单提交 revert | yes | yes | `8/8` | `7/8` | `1/1` | `S` | `KRD-48,DEP-KRD-04,DEP-KRD-06` | 序列化于 KRD-48 | `REL-KRD-01 plan child` | `KRD-28` | `N/A` |
+| `KRD-30` | `implementation` | 测试 Compose megaui-collab 鉴权对齐、共存 readyz 与双语运维文档 | 单提交 revert | yes | yes | `7/8` | `6/8` | `1/1` | `S` | `KRD-35,DEP-KRD-04,DEP-KRD-06` | 序列化于 KRD-35 | `REL-KRD-01 plan child` | `KRD-28` | `N/A` |
+| `KRD-36` | `handoff` | 测试 Compose 四镜像共存协作鉴权、WS 拒绝联调与 DEP-KRD-05 移交 | 单提交 revert | yes | yes | `20/20` | `6/20` | `0/0` | `S` | `KRD-30,DEP-KRD-04,DEP-KRD-06` | 序列化于 KRD-30 | `no-release` | `KRD-30` | `N/A` |
+| `KRD-16` | `audit` | 发版前 7 表面兼容审计与结构链接确认 | 单提交 revert | yes | yes | `11/20` | `12/20` | `0/0` | `S` | `KRD-36` | 序列化于 KRD-36 | `no-release` | `N/A` | `N/A` |
+| `KRD-17` | `release` | REL-KRD-01 双仓协调 patch 发布与路径白名单 | 前滚修复（immutable-release） | yes | yes | `12/12` | `10/12` | `0/0` | `M` | `KRD-16,DEP-KRD-01,DEP-KRD-04` | 序列化于 KRD-16 | `REL-KRD-01 plan release point` | `N/A` | `N/A` |
 | `KRD-18` | `release` | 组外终态仅证据与索引收口提交 | 文档前滚（forward-only） | yes | yes | `9/12` | `6/12` | `0/0` | `S` | `KRD-17` | 序列化于 KRD-17 | `independent` | `N/A` | `N/A` |
 
 ### GC-11 生产零 panic/unwrap 词法守卫脚本
@@ -1682,7 +2296,7 @@ if __name__ == "__main__":
 EOF
 ```
 
-> **提示：** 各卡在默认分支执行本地增量门禁时，可将仓库内新增/修改生产 `.rs` 路径传给上述 `GC-11` 守卫脚本的 `--base <CARD_BASE>` 进行自动化验证。
+> **提示：** 各卡在默认分支执行本地增量门禁时，可将仓库内新增/修改生产 `.rs` 路径传给上述 `GC-11` 守卫脚本的 `--diff-base <CARD_BASE>` 进行自动化验证。 每条 `--exact` 新测试必须实际运行 1 项、通过 1 项，零匹配视为失败。KRD-06 的 router 与 bot_assertion、KRD-09 的 validate 仅补测试，依 G-04 不计入生产行为落点。 涉及 Redis 的新增 KRD-10/55/24/42/26/56/31 用例必须通过既有 CI 隔离栈的 Redis 健康检查，或按用例启动私有 Redis Docker 实例并断言 PING=PONG。无 Docker、无 Redis 服务端、连接失败或未执行实际断言立即失败，禁止调用缺少宿主 redis-server 时返回 None 的旧辅助或将失败记录为跳过。时钟、丢键、重启和旧快照用例使用专属容器和卷，严禁触及共享 Redis。
 
 ---
 
@@ -1692,7 +2306,7 @@ EOF
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** 利用 [`Cargo.toml`](../../Cargo.toml#L97) 已启用的 `tokio` `full` 特性（`tokio::signal::unix`），替换现有不处理 `SIGTERM` 的信号通路，并明确 **不启用 `ctrlc/termination` 特性**（以免误捕 `SIGHUP` 或把一次性命令的 `SIGTERM` 退出码掩盖为 `0`）：① 在 [`src/cli.rs`](../../src/cli.rs#L230-L248) 让一次性命令收到 `SIGINT` 退出 `130`、收到 `SIGTERM` 退出 `143`（永不返回 `0`，同时保持 `SIGHUP` 默认 OS 语义不被误用）；② 在 [`src/commands/service/mod.rs`](../../src/commands/service/mod.rs#L62-L96) 与 [`src/context/mod.rs`](../../src/context/mod.rs#L377) 于构建 `AppContext` **之前** 创建共享启动 `CancellationToken` 并优先安装 Unix `SIGINT`/`SIGTERM` 转发器，使服务在等待数据库/Vault 启动锁期间收到 `SIGTERM` 亦可立即取消收敛；③ 在 [`src/server/http_server.rs`](../../src/server/http_server.rs#L697-L714) 停机 `select!` 接入 `SignalKind::terminate()` 与启动共享令牌；④ 新建 `tests/integration_k8s_readiness.rs` `(new)` 并更新 [`docs/refactoring/integration.md`](../refactoring/integration.md)，增加 `service http`、受阻初始化阶段与一次性命令的黑盒 `SIGTERM` 测试。
+**Description:** 利用 [`Cargo.toml`](../../Cargo.toml#L97) 已启用的 `tokio` `full` 特性（`tokio::signal::unix`），替换现有不处理 `SIGTERM` 的信号通路，并明确 **不启用 `ctrlc/termination` 特性**（以免误捕 `SIGHUP` 或把一次性命令的 `SIGTERM` 退出码掩盖为 `0`）：① 在 [`src/cli.rs`](../../src/cli.rs#L230-L248) 让一次性命令收到 `SIGINT` 退出 `130`、收到 `SIGTERM` 退出 `143`（永不返回 `0`，同时保持 `SIGHUP` 默认 OS 语义不被误用）；② 在 [`src/commands/service/mod.rs`](../../src/commands/service/mod.rs#L62-L96) 与 [`src/context/mod.rs`](../../src/context/mod.rs#L377) 于构建 `AppContext` **之前** 创建共享启动 `CancellationToken` 并优先安装 Unix `SIGINT`/`SIGTERM` 转发器，使服务在等待数据库/Vault 启动锁期间收到 `SIGTERM` 亦可立即取消收敛；③ 在 [`src/server/http_server.rs`](../../src/server/http_server.rs#L697-L714) 停机 `select!` 接入 `SignalKind::terminate()` 与启动共享令牌；④ 新建 `tests/integration_k8s_readiness.rs` `(new)` 并更新 [`docs/refactoring/integration.md`](../refactoring/integration.md)，增加 `service http`、受阻初始化阶段与一次性命令的黑盒 `SIGTERM` 测试。 `import-repo` 保留异步记录式 SIGINT，沿用既有中断清理、续跑句柄输出及 130 退出契约，禁止绕过该逻辑直接退出。其 SIGTERM 与其余一次性命令相同，立即退出 143，可能需要按既有恢复流程续跑。
 
 **Out of scope:** Inherited；不修改 `HTTP_GRACE_TIMEOUT` 或 `/readyz` 延迟窗口（分别归口 `KRD-07` 与 `KRD-06`）。
 
@@ -1715,8 +2329,8 @@ EOF
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib cli::tests::k8s_readiness_oneshot_sigterm_exit_143 -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib commands::service::tests::k8s_readiness_signal_forwarder_before_context -- --exact` `(new)`
+- [ ] `source .env.test && cargo test -p mega2 --lib cli::tests::k8s_readiness_oneshot_sigterm_exit_143 -- --exact` `(new)` 覆盖 import-repo 的 SIGINT 记录分支与 SIGTERM 状态。
+- [ ] `source .env.test && cargo test -p mega2 --lib commands::service::tests::k8s_readiness_signal_forwarder_before_context -- --exact` `(new)` 以 Redis 启动前的观测点验证共享 `service_shutdown` 已可见，沿用同一转发器。
 - [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_sigterm_exit_143 -- --exact` `(new)`
 - [ ] `source .env.test && cargo test -p mega2 --lib server::http_server::tests::k8s_readiness_terminate_select -- --exact` `(new)`
 
@@ -1724,13 +2338,13 @@ EOF
 
 **Deliverables:** Inherited
 
-**Implementation write set:** `src/cli.rs`、`src/commands/service/mod.rs`、`src/context/mod.rs`、`src/server/http_server.rs`、`tests/integration_k8s_readiness.rs`、`docs/refactoring/integration.md`、`docs/deployment.md`、`docs/deployment.zh.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+**Implementation write set:** `src/cli.rs`、`src/commands/service/mod.rs`、`src/context/mod.rs`、`src/server/http_server.rs`、`tests/integration_k8s_readiness.rs`、`docs/refactoring/integration.md`、`docs/deployment.md`、`docs/deployment.zh.md`、`docs/user-guide.md`、`docs/user-guide.zh.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
 **Release write set:** Inherited
 
-**Files likely touched:** src/cli.rs, src/commands/service/mod.rs, src/context/mod.rs, src/server/http_server.rs, tests/integration_k8s_readiness.rs, docs/refactoring/integration.md, docs/deployment.md, docs/deployment.zh.md
+**Files likely touched:** src/cli.rs, src/commands/service/mod.rs, src/context/mod.rs, src/server/http_server.rs, tests/integration_k8s_readiness.rs, docs/refactoring/integration.md, docs/deployment.md, docs/deployment.zh.md, docs/user-guide.md, docs/user-guide.zh.md
 
-**Docs and compatibility impact:** 同步 [`docs/deployment.md`](../deployment.md)、[`docs/deployment.zh.md`](../deployment.zh.md)（原生 `SIGTERM` 支持与一次性命令 `143` 退出契约）及 [`docs/refactoring/integration.md`](../refactoring/integration.md)（登记新集成靶 `integration_k8s_readiness`）。
+**Docs and compatibility impact:** 同步 [`docs/deployment.md`](../deployment.md)、[`docs/deployment.zh.md`](../deployment.zh.md)（原生 `SIGTERM` 支持与一次性命令 `143` 退出契约）及 [`docs/refactoring/integration.md`](../refactoring/integration.md)（登记新集成靶 `integration_k8s_readiness`）。 同步 `docs/user-guide.md` 与 `docs/user-guide.zh.md` 的 import-repo 中断及恢复语义。
 
 **Rollback mode:** `revert`
 
@@ -1821,7 +2435,7 @@ EOF
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** **自 `KRD-02` 拆出（G-03 单谓词拆分）。** 承接 `KRD-02` 迁移 Advisory Lock 专用连接在取消、故障断连与退出清理阶段的完整生命周期：等待锁期间响应共享启动 `CancellationToken` 立即唤醒退出；专用持锁后端连接在持锁中途意外断开时 fail-closed 返回错误，绝不切回连接池或重建新连接继续运行；无论迁移成功或报错返回，退出临界区前必显式执行 `pg_advisory_unlock` 释放会话锁，并随后关闭该专用非池化后端连接。
+**Description:** **自 `KRD-02` 拆出（G-03 单谓词拆分）。** 承接 `KRD-02` 迁移 Advisory Lock 专用连接在取消、故障断连与退出清理阶段的完整生命周期：等待锁期间响应共享启动 `CancellationToken` 立即唤醒退出；专用持锁后端连接在持锁中途意外断开时 fail-closed 返回错误，绝不切回连接池或重建新连接继续运行；无论迁移成功或报错返回，退出临界区前必显式执行 `pg_advisory_unlock` 释放会话锁，并随后关闭该专用非池化后端连接。 本卡在 `src/context/mod.rs` 接入两个生产入口。服务创建路径（基线第 159 行）将 KRD-01 的启动令牌传给带取消参数的数据库连接/迁移方法。一次性 bootstrap 路径（第 95 行）显式传本次命令的独立令牌，沿用 KRD-01 的 130/143 退出语义。原有无令牌签名保留兼容入口。等待时取消必须丢弃专有连接，不能把待锁会话放回池。
 
 **Out of scope:** Inherited；外层锁键设计、持锁边界与 `lock_timeout` 归 `KRD-02`；`auto_migrate=false` 只读核验与 `service migrate` 分归 `KRD-03`、`KRD-23`。
 
@@ -1842,17 +2456,17 @@ EOF
 **Verification:**
 
 - [ ] `source .env.test && cargo test -p mega2 --lib jupiter::migration::runner::tests::k8s_readiness_advisory_unlock_on_error -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::storage::init::tests::k8s_readiness_migration_lock_cancels_on_shutdown -- --exact` `(new)`
+- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::storage::init::tests::k8s_readiness_migration_lock_cancels_on_shutdown -- --exact` `(new)` 持锁真实 PG 会话下覆盖服务构造入口取消后没有残留等待者、一次性入口超时和兼容调用。
 
 **Dependencies:** `KRD-02`
 
 **Deliverables:** Inherited
 
-**Implementation write set:** `src/jupiter/storage/init.rs`、`src/jupiter/migration/runner.rs`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+**Implementation write set:** `src/jupiter/storage/init.rs`、`src/jupiter/migration/runner.rs`、`src/context/mod.rs`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
 **Release write set:** Inherited
 
-**Files likely touched:** src/jupiter/storage/init.rs, src/jupiter/migration/runner.rs
+**Files likely touched:** src/jupiter/storage/init.rs, src/jupiter/migration/runner.rs, src/context/mod.rs
 
 **Docs and compatibility impact:** `KRD-02` 已成对覆盖 `docs/deployment.{md,zh.md}` 迁移锁文档；本卡专司锁退出/断连恢复边界，`N/A`。
 
@@ -1864,7 +2478,7 @@ EOF
 
 **Performance budget:** 零额外热路径开销，仅退锁/断连收敛一次往返。
 
-**Estimated scope:** `S`（2 个落点：`src/jupiter/storage`、`src/jupiter/migration`；2 个生产文件）
+**Estimated scope:** `M`（3 个落点：`src/jupiter/storage`、`src/jupiter/migration`、`src/context`；3 个生产文件）
 
 **Version increment:** `N/A`
 
@@ -1872,7 +2486,7 @@ EOF
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=启动 DB 迁移锁取消唤醒、断连拒止、解锁与关闭连接; recovery=单提交 revert; complete=yes; self-contained=yes; AC=5/8; VER=2/8; landing=2; prod-files=2; scope=S; deps=KRD-02; writeset=序列化于 KRD-02; release=REL-KRD-01 plan child; split-from=KRD-02; exception=N/A`
+**Granularity:** `type=implementation; axis=启动 DB 迁移锁取消唤醒、断连拒止、解锁与关闭连接; recovery=单提交 revert; complete=yes; self-contained=yes; AC=5/8; VER=2/8; landing=3; prod-files=3; scope=M; deps=KRD-02; writeset=序列化于 KRD-02; release=REL-KRD-01 plan child; split-from=KRD-02; exception=N/A`
 
 ---
 
@@ -1895,7 +2509,7 @@ EOF
 **Acceptance criteria:**
 
 - [ ] `DbConfig.auto_migrate` 的 serde 默认值是 `true`
-- [ ] 全仓既有 `DbConfig` 结构体字面量全部显式初始化 `auto_migrate` 字段
+- [ ] 全仓未使用默认展开的既有 `DbConfig` 字面量显式初始化 `auto_migrate`，使用 `..Default::default()` 的调用由 `Default` 统一保证 `true`
 - [ ] `validate.rs` 的 `known_fields("database")` 包含 `"auto_migrate"`
 - [ ] `reload.rs` 把 `auto_migrate` 标为需重启字段
 - [ ] `database.auto_migrate = false` 时 `database_connection` 调用 `Migrator::get_pending_migrations_read_only`
@@ -1908,6 +2522,7 @@ EOF
 - [ ] `source .env.test && cargo test -p mega2 --lib config::model::tests::k8s_readiness_auto_migrate_defaults_true -- --exact` `(new)`
 - [ ] `source .env.test && cargo test -p mega2 --lib config::validate::tests::k8s_readiness_auto_migrate_known_field -- --exact` `(new)`
 - [ ] `source .env.test && cargo test -p mega2 --lib config::reload::tests::k8s_readiness_auto_migrate_restart_required -- --exact` `(new)`
+- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_runtime_ddl_denied -- --exact`（真实受限 PG 角色对冷库、无历史表、待迁移、缺种子、缺家族均拒启，就绪库启动并以 SQL 观测证明零 DDL）
 - [ ] `source .env.test && cargo test -p mega2 --lib jupiter::storage::init::tests::k8s_readiness_auto_migrate_false_read_only -- --exact` `(new)`
 **Inherited ER-04 Surface Gates (excluded from G-03 counts):**
 
@@ -1920,13 +2535,13 @@ EOF
 
 **Deliverables:** Inherited
 
-**Implementation write set:** `src/commands/traces_search_index.rs`、`src/config/model.rs`、`src/config/validate.rs`、`src/config/reload.rs`、`src/jupiter/storage/init.rs`、`src/jupiter/storage/qualified_metadata_family.rs`、`src/config/testing.rs`、`src/jupiter/tests.rs`、`config/config.toml`、`config/config-review.toml`、`tests/integration_k8s_readiness.rs`、`docs/refactoring/integration.md`、`docs/configuration.md`、`docs/configuration.zh.md`、`docs/deployment.md`、`docs/deployment.zh.md`、`README.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+**Implementation write set:** `src/commands/traces_search_index.rs`、`src/config/model.rs`、`src/config/validate.rs`、`src/config/reload.rs`、`src/jupiter/storage/init.rs`、`src/jupiter/storage/qualified_metadata_family.rs`、`src/config/testing.rs`、`src/jupiter/tests.rs`、`config/config.toml`、`config/config-review.toml`、`tests/integration_k8s_readiness.rs`、`docs/refactoring/integration.md`、`docs/configuration.md`、`docs/configuration.zh.md`、`docs/deployment.md`、`docs/deployment.zh.md`、`README.md`、`README.zh.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
 **Release write set:** Inherited
 
 **Files likely touched:** src/commands/traces_search_index.rs, src/config/{model,validate,reload,testing}.rs, src/jupiter/{tests.rs,storage/{init,qualified_metadata_family}.rs}, config/*.toml, tests/integration_k8s_readiness.rs, docs/{configuration,deployment}.{md,zh.md}, docs/refactoring/integration.md, README.md
 
-**Docs and compatibility impact:** 成对更新 [`docs/configuration.md`](../configuration.md) / [`docs/configuration.zh.md`](../configuration.zh.md)（`database.auto_migrate` / `MEGA_DATABASE__AUTO_MIGRATE`）与 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md)（DDL-denied 运行角色）。`service migrate` Job 文档由 `KRD-23` 写。未改 `MegaError` 映射，[`docs/errors.md`](../errors.md) 为 `N/A`。
+**Docs and compatibility impact:** 成对更新 [`docs/configuration.md`](../configuration.md) / [`docs/configuration.zh.md`](../configuration.zh.md)（`database.auto_migrate` / `MEGA_DATABASE__AUTO_MIGRATE`）与 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md)（DDL-denied 运行角色）。`service migrate` Job 文档由 `KRD-23` 写。未改 `MegaError` 映射，[`docs/errors.md`](../errors.md) 为 `N/A`。 同步 `README.zh.md` 与 `README.md` 的启动配置说明。 同步 `docs/refactoring/integration.md`。 同步 `config/config.toml` 和 `config/config-review.toml`。
 
 **Rollback mode:** `revert`
 
@@ -1944,7 +2559,7 @@ EOF
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=database.auto_migrate 配置与只读启动核验; recovery=单提交 revert; complete=yes; self-contained=yes; AC=8/8; VER=4/8; landing=3; prod-files=6; scope=M; deps=KRD-37; writeset=序列化于 KRD-37; release=REL-KRD-01 plan child; split-from=N/A; exception=N/A`
+**Granularity:** `type=implementation; axis=database.auto_migrate 配置与只读启动核验; recovery=单提交 revert; complete=yes; self-contained=yes; AC=8/8; VER=5/8; landing=3; prod-files=6; scope=M; deps=KRD-37; writeset=序列化于 KRD-37; release=REL-KRD-01 plan child; split-from=N/A; exception=N/A`
 
 ---
 
@@ -1954,7 +2569,7 @@ EOF
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** 在独占、非连接池的 PG Advisory Lock `(1297043025, 1229867351)` 下实现两阶段冷启动。不新增数据库迁移，只使用已有 `vault_create_once` 表。**Step A（pristine start）**：确认 `vault` 表为空，向 `vault_create_once` 插入 `"__vault_bootstrap_in_progress__"`。**Step B**：`rvault.init`，然后 `rvault.unseal`，然后 `ensure_runtime_credentials`，然后 `revoke_root_token`，然后把 `core_key.root_token` 设为 `None`。**Step C（原子落盘）**：写兄弟文件 `<key_path>.tmp.<pid>.<nonce>`，模式 `0600`，`file.sync_all()`，`fs::rename(tmp, key_path)`，再 `fsync` 父目录。**Step D**：一个 PostgreSQL 事务插入 `"__vault_bootstrap_committed__"` 并删除 `"__vault_bootstrap_in_progress__"`。**Step E**：释放 advisory lock，返回 `Ok(VaultCore)`。崩溃矩阵：Step A 到 Step C rename 之前（`!key_path.exists()`，存在 in-progress 标记，不存在 committed 标记，`vault_create_once` 没有其它行，因而可证明是未使用的 pristine bootstrap）时，重试的可写所有者打 `WARN`，删掉残留 `.tmp.*`，调用现有原子 `vault_storage.reset_all_with_claims()`，再干净地重跑 Step A 到 E。Step C rename 之后、Step D 提交之前（`key_path.exists()` 且 storage 已初始化）时，重试读取 `core_key.json`、解封、确保运行时令牌，并提交 Step D，不擦除存储。数据库已有 `"__vault_bootstrap_committed__"`，或旧的 pre-KRD-04 库没有 in-progress 标记，但缺少 `core_key.json`：严格 fail-closed 返回 `VaultError::CoreKeyMissing`，不改任何数据库行。只读 Secret 的 `0440` / `..data` 仍由 `KRD-20` 负责。
+**Description:** 在独占、非连接池的 PG Advisory Lock `(1297043025, 1229867351)` 下实现两阶段冷启动。不新增数据库迁移，只使用已有 `vault_create_once` 表。按 ADR 用与迁移锁相同的有界 `lock_timeout`，在 `src/context/mod.rs` 的服务路径透传 KRD-01 共享启动令牌，等锁时取消或超时均中止并关闭专用连接，不能进入 Step A。兼容构造入口使用独立令牌。**Step A（pristine start）**：确认 `vault` 与 `vault_create_once` 均为空，在可写键目录无跟链排他创建 `0600` 的本地所有者文件（随机 UUID），同步文件及父目录。通过 `vault_storage` 同事务向 `vault_create_once` 插入 `"__vault_bootstrap_in_progress__"` 与 `"__vault_bootstrap_owner__:<uuid>"`，无业务数据且尚未写入数据库的孤立本地标记仅在核实普通文件、权限及 UUID 后可重用。**Step B**：`rvault.init`，然后 `rvault.unseal`，然后 `ensure_runtime_credentials`，然后 `revoke_root_token`，然后把 `core_key.root_token` 设为 `None`。**Step C（原子落盘）**：写兄弟文件 `<key_path>.tmp.<pid>.<nonce>`，模式 `0600`，`file.sync_all()`，`fs::rename(tmp, key_path)`，再 `fsync` 父目录。**Step D**：一个 PostgreSQL 事务插入 `"__vault_bootstrap_committed__"` 并删除 `"__vault_bootstrap_in_progress__"` 及本次所有者行。提交后才可清理本地所有者文件。**Step E**：释放 advisory lock，返回 `Ok(VaultCore)`。崩溃矩阵：Step A 到 Step C rename 之前（`symlink_metadata(key_path)` 明确返回 NotFound，非悬空链接或权限错误，存在 in-progress 标记，不存在 committed 标记，本地所有者文件与数据库唯一所有者标记匹配且 `vault_create_once` 没有其它行，因而可证明是未使用的 pristine bootstrap）时，重试的可写所有者打 `WARN`，删掉残留 `.tmp.*`，调用现有原子 `vault_storage.reset_all_with_claims()`，再干净地重跑 Step A 到 E。Step C rename 之后、Step D 提交之前（`key_path.exists()` 且 storage 已初始化）时，重试读取 `core_key.json`、解封、确保运行时令牌，并提交 Step D，不擦除存储。数据库已有 `"__vault_bootstrap_committed__"`，或旧的 pre-KRD-04 库没有 in-progress 标记，但缺少 `core_key.json`：严格 fail-closed 返回 `VaultError::CoreKeyMissing`，不改任何数据库行。只读 Secret 的 `0440` / `..data` 仍由 `KRD-20` 负责。 所有进行中重试均须核对上述所有权。不同数据盘、缺标记、标记不符或状态不明返回错误，禁止第二副本据空盘重置。持有锁的原所有者才能继续，完成前不向其他进程交付。所有者标记只归本次可写初始化，已提交库的只读挂载无此文件亦可解封。KRD-04 负责原子标记存储接口和首次落盘，崩溃重试及 Step D 由紧接的 KRD-38 接入，之前有残留状态一律拒绝。
 
 **Out of scope:** Inherited；只读文件系统与 `0440`/`..data` 归 `KRD-20`；`vault.core_key_path` 归 `KRD-05`。
 
@@ -1977,18 +2592,18 @@ EOF
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib contract::vault::integration::vault_core::tests::k8s_readiness_bootstrap_two_phase_commit -- --exact` `(new)`
+- [ ] `source .env.test && cargo test -p mega2 --lib contract::vault::integration::vault_core::tests::k8s_readiness_bootstrap_two_phase_commit -- --exact` `(new)` 含独占锁受阻时分别触发 lock_timeout 及启动取消，核对未写入且无等待会话。
 - [ ] `source .env.test && cargo test -p mega2 --lib contract::vault::integration::vault_core::tests::k8s_readiness_step_c_atomic_key_file -- --exact` `(new)`
 
 **Dependencies:** `KRD-03`
 
 **Deliverables:** Inherited
 
-**Implementation write set:** `src/contract/vault/integration/vault_core.rs`、`tests/integration_vault.rs`、`docs/deployment.md`、`docs/deployment.zh.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+**Implementation write set:** `src/contract/vault/integration/vault_core.rs`、`tests/integration_vault.rs`、`docs/deployment.md`、`docs/deployment.zh.md`、`src/context/mod.rs`、`src/jupiter/storage/vault_storage.rs`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
 **Release write set:** Inherited
 
-**Files likely touched:** src/contract/vault/integration/vault_core.rs, tests/integration_vault.rs, docs/deployment.md, docs/deployment.zh.md
+**Files likely touched:** src/contract/vault/integration/vault_core.rs, tests/integration_vault.rs, docs/deployment.md, docs/deployment.zh.md, src/context/mod.rs, src/jupiter/storage/vault_storage.rs
 
 **Docs and compatibility impact:** 成对更新 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)：单所有者两阶段冷启动、pristine 重试，以及已提交库缺密钥时 fail-closed。不新增 SeaORM migration。
 
@@ -2000,7 +2615,7 @@ EOF
 
 **Performance budget:** 只影响冷启动窗口。
 
-**Estimated scope:** `M`（1 个落点：`src/contract/vault`；1 个生产文件）
+**Estimated scope:** `M`（3 个落点：`src/contract/vault`、`src/context`、`src/jupiter/storage`；3 个生产文件）
 
 **Version increment:** `N/A`
 
@@ -2008,7 +2623,7 @@ EOF
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=Vault 冷启动锁与 Step A-C 密钥原子落盘; recovery=单提交 revert; complete=yes; self-contained=yes; AC=8/8; VER=2/8; landing=1; prod-files=1; scope=M; deps=KRD-03; writeset=序列化于 KRD-03; release=REL-KRD-01 plan child; split-from=N/A; exception=N/A`
+**Granularity:** `type=implementation; axis=Vault 冷启动锁与 Step A-C 密钥原子落盘; recovery=单提交 revert; complete=yes; self-contained=yes; AC=8/8; VER=2/8; landing=3; prod-files=3; scope=M; deps=KRD-03; writeset=序列化于 KRD-03; release=REL-KRD-01 plan child; split-from=N/A; exception=N/A`
 
 ---
 
@@ -2019,7 +2634,7 @@ EOF
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** **自 `KRD-04` 拆出（G-03 单谓词拆分）。** 承接 Vault 两阶段冷启动协议中的 Step D 单事务提交、Step A-C 崩溃矩阵恢复，以及已提交库或旧库缺失 `core_key.json` 时的严格 fail-closed 保护：Step D 在单个 PostgreSQL 事务中向 `vault_create_once` 写入 `"__vault_bootstrap_committed__"` 并删除 `"__vault_bootstrap_in_progress__"`；若在 Step C `rename` 前崩溃且 `vault_create_once` 仅含 pristine in-progress 标记，则调用 `vault_storage.reset_all_with_claims()` 后干净重跑冷启动；若在 Step C `rename` 后、Step D 前崩溃，则读取既有 `core_key.json` 补交 Step D，严禁擦除存储；对于已提交或历史旧库却缺少 `core_key.json` 的场景，一律返回 `VaultError::CoreKeyMissing` 且不修改任何数据库行。
+**Description:** **自 `KRD-04` 拆出（G-03 单谓词拆分）。** 承接 Vault 两阶段冷启动协议中的 Step D 单事务提交、Step A-C 崩溃矩阵恢复，以及已提交库或旧库缺失 `core_key.json` 时的严格 fail-closed 保护：Step D 在单个 PostgreSQL 事务中向 `vault_create_once` 写入 `"__vault_bootstrap_committed__"` 并删除 `"__vault_bootstrap_in_progress__"` 及匹配所有者行；若在 Step C `rename` 前崩溃且 `vault_create_once` 仅含 pristine in-progress 和匹配本地 UUID 的唯一所有者标记，且键路径明确不存在，则调用 `vault_storage.reset_all_with_claims()` 后干净重跑冷启动；若在 Step C `rename` 后、Step D 前崩溃，则读取既有 `core_key.json` 补交 Step D，严禁擦除存储；对于已提交或历史旧库却缺少 `core_key.json` 的场景，一律返回 `VaultError::CoreKeyMissing` 且不修改任何数据库行。
 
 **Out of scope:** Inherited；PG Advisory Lock 与 Step A-C 原子落盘归 `KRD-04`；K8s 只读 `0440`/`..data` 挂载兼容归 `KRD-20`。
 
@@ -2032,16 +2647,17 @@ EOF
 **Acceptance criteria:**
 
 - [ ] Step D 在单个 PostgreSQL 事务里插入 `"__vault_bootstrap_committed__"`
-- [ ] Step D 在同一 PostgreSQL 事务里删除 `"__vault_bootstrap_in_progress__"`
-- [ ] `rename` 之前的 pristine 崩溃调用 `reset_all_with_claims()` 后重跑 Step A 到 E
+- [ ] Step D 在同一 PostgreSQL 事务里删除 本次初始化标记集（in-progress 和 owner）
+- [ ] `rename` 之前的 同一所有者 pristine 崩溃调用 `reset_all_with_claims()` 后重跑 Step A 到 E
 - [ ] `rename` 之后、Step D 提交之前的崩溃读取已有 `core_key.json` 补交 Step D（不擦除存储）
 - [ ] 已提交库缺少 `core_key.json` 时返回 `VaultError::CoreKeyMissing`
 - [ ] 旧库缺少 `core_key.json` 时返回 `VaultError::CoreKeyMissing`
 - [ ] 缺失 `core_key.json` 触发 `CoreKeyMissing` 时不修改任何数据库行
+- [ ] 不同所有者在进行中标记存在时拒绝重置存储
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --test integration_vault k8s_readiness_crash_before_core_key_rename_two_consumers -- --exact` `(new)`
+- [ ] `source .env.test && cargo test -p mega2 --test integration_vault k8s_readiness_crash_before_core_key_rename_two_consumers -- --exact` `(new)` 加入 A 已改名未提交、B 空盘先抢锁的独立目录交错用例，核对 B 无写入，A 随后能提交并复用原密钥。
 - [ ] `source .env.test && cargo test -p mega2 --test integration_vault k8s_readiness_committed_db_missing_core_key -- --exact` `(new)`
 - [ ] `source .env.test && cargo test -p mega2 --test integration_vault k8s_readiness_legacy_db_missing_core_key -- --exact` `(new)`
 
@@ -2073,7 +2689,7 @@ EOF
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=Vault Step D 事务提交、崩溃恢复与 CoreKeyMissing fail-closed; recovery=单提交 revert; complete=yes; self-contained=yes; AC=7/8; VER=3/8; landing=1; prod-files=1; scope=M; deps=KRD-04; writeset=序列化于 KRD-04; release=REL-KRD-01 plan child; split-from=KRD-04; exception=N/A`
+**Granularity:** `type=implementation; axis=Vault Step D 事务提交、崩溃恢复与 CoreKeyMissing fail-closed; recovery=单提交 revert; complete=yes; self-contained=yes; AC=8/8; VER=3/8; landing=1; prod-files=1; scope=M; deps=KRD-04; writeset=序列化于 KRD-04; release=REL-KRD-01 plan child; split-from=KRD-04; exception=N/A`
 
 ---
 
@@ -2114,13 +2730,13 @@ EOF
 
 **Deliverables:** Inherited
 
-**Implementation write set:** `src/contract/vault/integration/vault_core.rs`、`tests/integration_vault.rs`、`docs/deployment.md`、`docs/deployment.zh.md`、`docs/errors.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+**Implementation write set:** `src/contract/vault/integration/vault_core.rs`、`tests/integration_vault.rs`、`docs/deployment.md`、`docs/deployment.zh.md`、`docs/errors.md`、`docs/errors.en.md`、`docs/refactoring/vault.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
 **Release write set:** Inherited
 
 **Files likely touched:** src/contract/vault/integration/vault_core.rs, tests/integration_vault.rs, docs/deployment.md, docs/deployment.zh.md, docs/errors.md
 
-**Docs and compatibility impact:** 成对更新 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)（统一 Pod spec：`runAsUser: 10001`、`fsGroup: 10001`、Secret `defaultMode: 0400` 生效 `0440`）并同步 [`docs/errors.md`](../errors.md)（补充只读挂载过宽/需写拒绝错误语义）。
+**Docs and compatibility impact:** 成对更新 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)（统一 Pod spec：`runAsUser: 10001`、`fsGroup: 10001`、Secret `defaultMode: 0400` 生效 `0440`）并同步 [`docs/errors.md`](../errors.md)（补充只读挂载过宽/需写拒绝错误语义）。 同步 `docs/errors.en.md`，中英两版结构与公开行为说明保持一致。 同步 `docs/refactoring/vault.md` 既有 0600 规则与受控只读挂载例外。
 
 **Rollback mode:** `revert`
 
@@ -2148,7 +2764,7 @@ EOF
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** 在 [`src/config/model.rs`](../../src/config/model.rs#L806-L810) 与 [`#L1130-L1135`](../../src/config/model.rs#L1130-L1135) 为 `VaultConfig` 新增 `#[serde(default)] pub core_key_path: Option<PathBuf>`，**同步扩展 `VaultBootstrapConfig` 增加 `#[serde(default)] pub vault: VaultConfig`**（使 `LoadMode::VaultBootstrap` 使用的 [`Config::load_vault_bootstrap_with_profile`](../../src/commands/config.rs#L330-L340) 同样加载 `[vault]` 与 `MEGA_VAULT__CORE_KEY_PATH`）；更新 [`validate.rs`](../../src/config/validate.rs#L2573) `known_fields("vault")` 拒绝空白路径，更新 [`reload.rs`](../../src/config/reload.rs) 标为需重启字段，并在 [`config/config.toml`](../../config/config.toml) 与 [`config/config-review.toml`](../../config/config-review.toml) 增加注释（`GC-05`）。在 [`vault_core.rs`](../../src/contract/vault/integration/vault_core.rs#L567-L573) 新增 `VaultCore::resolve_key_path(vault: &VaultConfig) -> PathBuf` 并显式实现优先级 **`--key-path` CLI > `vault.core_key_path` (`MEGA_VAULT__CORE_KEY_PATH`) > `VaultCore::default_key_path()`**，统一切换 [`src/context/mod.rs`](../../src/context/mod.rs#L107)（`L107`, `L171`, `L610` 共 3 处）与 [`src/commands/config.rs`](../../src/commands/config.rs#L454)（`L454`, `L490`, `L527`, `L564`, `L874`, `L888` 共 6 处，覆盖 `backup`/`restore`/`rekey` 等全部 Vault/Secret 子命令）。
+**Description:** 在 [`src/config/model.rs`](../../src/config/model.rs#L806-L810) 与 [`#L1130-L1135`](../../src/config/model.rs#L1130-L1135) 为 `VaultConfig` 新增 `#[serde(default)] pub core_key_path: Option<PathBuf>`，**同步扩展 `VaultBootstrapConfig` 增加 `#[serde(default)] pub vault: VaultConfig`**（使 `LoadMode::VaultBootstrap` 使用的 [`Config::load_vault_bootstrap_with_profile`](../../src/commands/config.rs#L330-L340) 同样加载 `[vault]` 与 `MEGA_VAULT__CORE_KEY_PATH`）；更新 [`validate.rs`](../../src/config/validate.rs#L2573) `known_fields("vault")` 拒绝空白路径，更新 [`reload.rs`](../../src/config/reload.rs) 标为需重启字段，并在 [`config/config.toml`](../../config/config.toml) 与 [`config/config-review.toml`](../../config/config-review.toml) 增加注释（`GC-05`）。在 [`vault_core.rs`](../../src/contract/vault/integration/vault_core.rs#L567-L573) 新增 `VaultCore::resolve_key_path(vault: Option<&VaultConfig>) -> PathBuf`，仅处理配置优先于默认路径，验证缺省与自定义两种情况。CLI 参数覆盖及全部九处入口切换由 `KRD-39` 完成。
 
 **Out of scope:** Inherited；不改变 `base_dir` 其它子目录默认结构。
 
@@ -2169,8 +2785,9 @@ EOF
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib config::model::tests::k8s_readiness_core_key_path_env_override -- --exact` `(new)`
+- [ ] `source .env.test && cargo test -p mega2 --lib config::model::tests::k8s_readiness_core_key_path_env_override -- --exact` `(new)` 同一模块覆盖 `resolve_key_path(None)` 与显式/缺省配置。
 - [ ] `source .env.test && cargo test -p mega2 --lib config::validate::tests::k8s_readiness_core_key_path_rejects_blank -- --exact` `(new)`
+- [ ] `source .env.test && cargo test -p mega2 --lib config::reload::tests::k8s_readiness_core_key_path_restart_required -- --exact` `(new)`
 **Inherited ER-04 Surface Gates (excluded from G-03 counts):**
 
 `cargo run -p mega2 -- --config config/config.toml config validate --deny-warnings`
@@ -2182,11 +2799,11 @@ EOF
 
 **Deliverables:** Inherited
 
-**Implementation write set:** `src/config/model.rs`、`src/config/validate.rs`、`src/config/reload.rs`、`src/contract/vault/integration/vault_core.rs`、`src/context/mod.rs`、`src/commands/config.rs`、`config/config.toml`、`config/config-review.toml`、`tests/integration_vault.rs`、`docs/configuration.md`、`docs/configuration.zh.md`、`docs/deployment.md`、`docs/deployment.zh.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+**Implementation write set:** `src/config/model.rs`、`src/config/validate.rs`、`src/config/reload.rs`、`src/contract/vault/integration/vault_core.rs`、`config/config.toml`、`config/config-review.toml`、`tests/integration_vault.rs`、`docs/configuration.md`、`docs/configuration.zh.md`、`docs/deployment.md`、`docs/deployment.zh.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
 **Release write set:** Inherited
 
-**Files likely touched:** src/config/{model,validate,reload}.rs, src/contract/vault/integration/vault_core.rs, src/context/mod.rs, src/commands/config.rs, config/*.toml, tests/integration_vault.rs, docs/{configuration,deployment}.{md,zh.md}
+**Files likely touched:** src/config/{model,validate,reload}.rs, src/contract/vault/integration/vault_core.rs, config/*.toml, tests/integration_vault.rs, docs/{configuration,deployment}.{md,zh.md}
 
 **Docs and compatibility impact:** 成对更新 [`docs/configuration.md`](../configuration.md) / [`docs/configuration.zh.md`](../configuration.zh.md)、[`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md) 说明 `vault.core_key_path`、`--key-path` 优先级及统一 Secret 路径挂载示例，并补充 [`config/config.toml`](../../config/config.toml) / [`config/config-review.toml`](../../config/config-review.toml) 注释。
 
@@ -2206,7 +2823,7 @@ EOF
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=VaultConfig.core_key_path、VaultBootstrapConfig 与配置验证; recovery=单提交 revert; complete=yes; self-contained=yes; AC=6/8; VER=2/8; landing=2; prod-files=4; scope=M; deps=KRD-20; writeset=序列化于 KRD-20; release=REL-KRD-01 plan child; split-from=N/A; exception=N/A`
+**Granularity:** `type=implementation; axis=VaultConfig.core_key_path、VaultBootstrapConfig 与配置验证; recovery=单提交 revert; complete=yes; self-contained=yes; AC=6/8; VER=3/8; landing=2; prod-files=4; scope=M; deps=KRD-20; writeset=序列化于 KRD-20; release=REL-KRD-01 plan child; split-from=N/A; exception=N/A`
 
 ---
 
@@ -2217,7 +2834,7 @@ EOF
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** **自 `KRD-05` 拆出（G-03 单谓词拆分）。** 承接全仓其余 9 处 `VaultCore::default_key_path()` 硬编码切换：将 `src/context/mod.rs`（`L107`, `L171`, `L610` 共 3 处）与 `src/commands/config.rs`（`L454`, `L490`, `L527`, `L564`, `L874`, `L888` 共 6 处）统一切换至 `VaultCore::resolve_key_path(&config.vault)`，严格实现 `--key-path` CLI > `vault.core_key_path` (`MEGA_VAULT__CORE_KEY_PATH`) > 默认路径优先级，并分别覆盖 `config vault backup`、`restore` 与 `rekey` CLI 及集成测试。
+**Description:** **自 `KRD-05` 拆出（G-03 单谓词拆分）。** 承接以下两个模块中的 9 处（不含无调用者的 `vault_core.rs:572` 旧构造器） `VaultCore::default_key_path()` 硬编码切换：将 `src/context/mod.rs`（`L107`, `L171`, `L610` 共 3 处）与 `src/commands/config.rs`（`L454`, `L490`, `L527`, `L564`, `L874`, `L888` 共 6 处）在无显式 CLI 路径时切换至 `VaultCore::resolve_key_path`，完整 `Config` 用 `config.vault.as_ref()`，`VaultBootstrapConfig` 用 `Some(&config.vault)`，`ReadOnlyContext::open` 在移动 config 前求值，严格实现 `--key-path` CLI > `vault.core_key_path` (`MEGA_VAULT__CORE_KEY_PATH`) > 默认路径优先级，并分别覆盖 `config vault backup`、`restore` 与 `rekey` CLI 及集成测试。
 
 **Out of scope:** Inherited；`VaultConfig` / `VaultBootstrapConfig` / `validate.rs` / `reload.rs` 字段定义归 `KRD-05`；`service migrate` 归 `KRD-23`。
 
@@ -2234,23 +2851,26 @@ EOF
 - [ ] `config vault backup` 遵守 `vault.core_key_path` 配置与 `--key-path` CLI 覆盖
 - [ ] `config vault restore` 遵守 `vault.core_key_path` 配置与 `--key-path` CLI 覆盖
 - [ ] `config vault rekey` 遵守 `vault.core_key_path` 配置与 `--key-path` CLI 覆盖
+- [ ] 已初始化库在指定密钥缺失且默认路径存在诱饵时报告 `CoreKeyMissing`
+- [ ] 默认路径存在诱饵时使用指定的有效密钥成功打开库
+- [ ] `config vault reset` 遵守同一密钥路径优先级
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --test integration_vault k8s_readiness_custom_core_key_path -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib commands::config::tests::k8s_readiness_vault_cli_key_path_precedence -- --exact` `(new)`
+- [ ] `source .env.test && cargo test -p mega2 --test integration_vault k8s_readiness_custom_core_key_path -- --exact` `(new)` 在临时隔离目录中分别验证可用和缺失的自定义密钥，默认路径都放置不同的无效诱饵。 `reset --force` 的实际效果仅在集成测试独占的数据库和密钥目录验证。Redis 模块的纯单元测试同样不接入 PG，任何需要 PG 的行为用已有集成测试靶验证。
+- [ ] `source .env.test && cargo test -p mega2 --lib commands::config::tests::k8s_readiness_vault_cli_key_path_precedence -- --exact` `(new)` `reset` 单元测试仅验证纯路径优先级解析，不打开数据库。
 
 **Dependencies:** `KRD-05`
 
 **Deliverables:** Inherited
 
-**Implementation write set:** `src/context/mod.rs`、`src/commands/config.rs`、`tests/integration_vault.rs`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+**Implementation write set:** `src/context/mod.rs`、`src/commands/config.rs`、`tests/integration_vault.rs`、`docs/refactoring/vault.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
 **Release write set:** Inherited
 
 **Files likely touched:** src/context/mod.rs, src/commands/config.rs, tests/integration_vault.rs
 
-**Docs and compatibility impact:** `KRD-05` 已成对同步 `configuration.{md,zh.md}` 与 `deployment.{md,zh.md}` 说明；本卡仅接通运行期与 CLI 优先级解析，`N/A`。
+**Docs and compatibility impact:** `KRD-05` 已成对同步 `configuration.{md,zh.md}` 与 `deployment.{md,zh.md}` 说明；本卡仅接通运行期与 CLI 优先级解析，同步 `docs/refactoring/vault.md` 的默认路径与 CLI 覆盖说明。
 
 **Rollback mode:** `revert`
 
@@ -2268,7 +2888,7 @@ EOF
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=context/mod.rs 与 commands/config.rs 密钥路径优先级全接线; recovery=单提交 revert; complete=yes; self-contained=yes; AC=5/8; VER=2/8; landing=2; prod-files=2; scope=S; deps=KRD-05; writeset=序列化于 KRD-05; release=REL-KRD-01 plan child; split-from=KRD-05; exception=N/A`
+**Granularity:** `type=implementation; axis=context/mod.rs 与 commands/config.rs 密钥路径优先级全接线; recovery=单提交 revert; complete=yes; self-contained=yes; AC=8/8; VER=2/8; landing=2; prod-files=2; scope=S; deps=KRD-05; writeset=序列化于 KRD-05; release=REL-KRD-01 plan child; split-from=KRD-05; exception=N/A`
 
 ---
 
@@ -2280,7 +2900,7 @@ EOF
 
 **Description:** **自 `KRD-03` 拆出，放在 Phase 0 末尾。** 新建 `src/commands/service/migrate.rs`，并在 [`src/commands/service/mod.rs`](../../src/commands/service/mod.rs#L25-L60) 与 [`src/commands/mod.rs`](../../src/commands/mod.rs#L94-L128) 的 `builtin()`、`builtin_exec()`、`load_mode()`（`LoadMode::ParsedExistingConfig`）注册 `mega2 service migrate`。该命令在 `database.auto_migrate = false` 时仍然执行 `KRD-02` 的加锁 `apply_migrations`、`ensure_queue_control_seed` 与 `provision_or_verify_rooted_qualified_family`，成功时退出码 `0`。它不初始化 Vault、Redis、HTTP 或 SSH。按 `KRD-01`，收到 `SIGTERM` 时退出码为 `143`。
 
-**Out of scope:** Inherited；`auto_migrate` 字段、`database_connection` 只读核验与 DDL-denied 角色归 `KRD-03`。`--confirm-snowflake-cutover` 归 `KRD-26`。不带该标志的 `service migrate` 保持不连接 Redis。
+**Out of scope:** Inherited；`auto_migrate` 字段、`database_connection` 只读核验与 DDL-denied 角色归 `KRD-03`。`--confirm-snowflake-cutover` 归 `KRD-31`。不带该标志的 `service migrate` 保持不连接 Redis。
 
 **Current evidence:**
 
@@ -2309,13 +2929,13 @@ EOF
 
 **Deliverables:** Inherited
 
-**Implementation write set:** `src/commands/mod.rs`、`src/commands/service/mod.rs`、`src/commands/service/migrate.rs`、`tests/integration_k8s_readiness.rs`、`docs/refactoring/integration.md`、`docs/deployment.md`、`docs/deployment.zh.md`、`README.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+**Implementation write set:** `src/commands/mod.rs`、`src/commands/service/mod.rs`、`src/commands/service/migrate.rs`、`tests/integration_k8s_readiness.rs`、`docs/refactoring/integration.md`、`docs/deployment.md`、`docs/deployment.zh.md`、`README.md`、`README.zh.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
 **Release write set:** Inherited
 
 **Files likely touched:** src/commands/mod.rs, src/commands/service/{mod,migrate}.rs, tests/integration_k8s_readiness.rs, docs/deployment.{md,zh.md}, docs/refactoring/integration.md, README.md
 
-**Docs and compatibility impact:** 成对更新 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md) 的 Pre-Upgrade `service migrate` Job，并更新 [`README.md`](../../README.md) 的命令说明。
+**Docs and compatibility impact:** 成对更新 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md) 的 Pre-Upgrade `service migrate` Job，并更新 [`README.md`](../../README.md) 的命令说明。 同步 `README.zh.md`，中英两版结构与公开行为说明保持一致。 同步 `docs/refactoring/integration.md`。
 
 **Rollback mode:** `revert`
 
@@ -2343,7 +2963,7 @@ EOF
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** 新建 `src/server/health.rs` 并在 [`src/server/mod.rs`](../../src/server/mod.rs) 导出，随后挂载至 [`src/server/http_server.rs`](../../src/server/http_server.rs#L1072-L1150) `trunk` 与 `review` 两条顶层 Router（位于 catch-all 之前、`/api/v1` `cedar_guard` 之外）。**严格保持 [`CommonHttpOptions`](../../src/server/mod.rs#L7-L14) 零改动**（避免破坏 [`tests/integration_github_sync.rs`](../../tests/integration_github_sync.rs) 10 处穷举构造字面量），改为在 [`src/commands/service/http.rs`](../../src/commands/service/http.rs) 与 [`src/commands/service/multi.rs`](../../src/commands/service/multi.rs) 新增 `--shutdown-readiness-delay-secs` 参数（环境变量 `MEGA_SHUTDOWN_READINESS_DELAY_SECS`，默认值 `0`，K8s 文档推荐 `5`），并新增 `start_http_with_readiness_delay(ctx, options, delay)`（保留 `start_http(ctx, options)` 完全兼容）：① `GET /healthz` 平时廉价返回 `200 { "status": "alive" }`（零 PG/Redis IO；`KRD-24` 在 Snowflake 失租后让 `/healthz` 与 `/readyz` 返回 `503`）；② `GET /readyz` 在健康就绪时返回 `200`，一旦 `service_shutdown` 取消立即在监听仍持续接收请求的情况下先将原子 `readiness_draining` 置 `true` 返回 `503 { "status": "draining" }` 持续 `delay` 秒，随后再将取消传给 `axum::serve` `with_graceful_shutdown`（若 `delay == 0` 则即时排空）；③ 依赖异常/PG 查询超 2s 返回 `503` 且零 DSN/密码泄露；④ 保持外层 `bot_assertion_guard` 对伪造头拦截 `401` 与 `/api/v1/status` 零回归。
+**Description:** 新建 `src/server/health.rs` 并在 [`src/server/mod.rs`](../../src/server/mod.rs) 导出，随后挂载至 [`src/server/http_server.rs`](../../src/server/http_server.rs#L1072-L1150) `trunk` 与 `review` 两条顶层 Router（位于 catch-all 之前、`/api/v1` `cedar_guard` 之外）。**严格保持 [`CommonHttpOptions`](../../src/server/mod.rs#L7-L14) 零改动**（避免破坏 [`tests/integration_github_sync.rs`](../../tests/integration_github_sync.rs) 7 处穷举构造字面量）。提供廉价无外部 IO 的 `GET /healthz`（健康时 `200 {"status":"alive"}`）与 `GET /readyz`（健康时 `200`，PG 失败或超 2s 返回脱敏 `503`）。保留 `bot_assertion_guard` 和 `/api/v1/status`。延迟参数、排空状态与 listener 窗口统一归 `KRD-40`，失租联动归 `KRD-24`。
 
 **Out of scope:** Inherited；Snowflake 失租探针归 `KRD-24`；`Prometheus /metrics` 已登记 `DEFER-KRD-01`。
 
@@ -2351,11 +2971,11 @@ EOF
 
 | 事实 | 证据 |
 |---|---|
-| `CommonHttpOptions`（`src/server/mod.rs:7-14`）在全仓有 10 处字面量，其中 `tests/integration_github_sync.rs` 有 7 处；`http_server.rs:687-703` 收到令牌立刻取消 `Serve` 导致 `503 draining` 无真实监听观察窗口；`api_router.rs:133-144` 仅有静态 `/api/v1/status` | `src/server/mod.rs:7-14`、`src/server/http_server.rs:687-703,1072-1150`、`src/api/api_router.rs:133-144`、`src/commands/service/{http,multi}.rs` |
+| `CommonHttpOptions`（`src/server/mod.rs:7-14`）在全仓有 10 处匹配（1 处定义、2 处解构、7 处字面量），其中 `tests/integration_github_sync.rs` 有 7 处；`http_server.rs:687-703` 收到令牌立刻取消 `Serve` 导致 `503 draining` 无真实监听观察窗口；`api_router.rs:133-144` 仅有静态 `/api/v1/status` | `src/server/mod.rs:7-14`、`src/server/http_server.rs:687-703,1072-1150`、`src/api/api_router.rs:133-144`、`src/commands/service/{http,multi}.rs` |
 
 **Acceptance criteria:**
 
-- [ ] 保持 `CommonHttpOptions` 结构体定义完全不变（10 处既有构造字面量免改）
+- [ ] 保持 `CommonHttpOptions` 结构体定义完全不变（7 处既有构造字面量免改）
 - [ ] `trunk` 路由开启强制鉴权下匿名访问 `GET /healthz` 返回 `200`（零 PG/Redis IO）
 - [ ] `review` 路由开启强制鉴权下匿名访问 `GET /healthz` 返回 `200`（零 PG/Redis IO）
 - [ ] 未停机健康服务路由的 `GET /readyz` 返回 `200`
@@ -2373,13 +2993,13 @@ EOF
 
 **Deliverables:** Inherited
 
-**Implementation write set:** `src/server/health.rs`、`src/server/mod.rs`、`src/server/http_server.rs`、`src/commands/service/http.rs`、`src/commands/service/multi.rs`、`docs/deployment.md`、`docs/deployment.zh.md`、`README.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+**Implementation write set:** `src/api/router/mod.rs`、`src/contract/policy/guard/bot_assertion.rs`、`src/server/health.rs`、`src/server/mod.rs`、`src/server/http_server.rs`、`docs/deployment.md`、`docs/deployment.zh.md`、`README.md`、`README.zh.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
 **Release write set:** Inherited
 
-**Files likely touched:** src/server/{health,mod,http_server}.rs, src/commands/service/{http,multi}.rs, docs/deployment.{md,zh.md}, README.md
+**Files likely touched:** src/server/{health,mod,http_server}.rs, docs/deployment.{md,zh.md}, README.md, src/api/router/mod.rs, src/contract/policy/guard/bot_assertion.rs
 
-**Docs and compatibility impact:** 成对更新 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md)（`/healthz`、`/readyz` 与推荐 `--shutdown-readiness-delay-secs 5`）及 [`README.md`](../../README.md) 运维命令与健康探针入口描述。
+**Docs and compatibility impact:** 成对更新 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md)（`/healthz`、`/readyz` 探针）及 [`README.md`](../../README.md) 运维命令与健康探针入口描述。 同步 `README.zh.md`，中英两版结构与公开行为说明保持一致。
 
 **Rollback mode:** `revert`
 
@@ -2408,7 +3028,7 @@ EOF
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** **自 `KRD-06` 拆出（G-03 单谓词拆分）。** 承接预排空就绪摘流延迟窗口控制：保留已有 `start_http` 公开函数签名向后兼容（默认延迟 `0` 委托新增的 `start_http_with_readiness_delay(ctx, options, delay)`），分别在 `src/commands/service/http.rs` 与 `src/commands/service/multi.rs` 添加 `--shutdown-readiness-delay-secs`（对应 env `MEGA_SHUTDOWN_READINESS_DELAY_SECS`，默认 `0`，K8s 文档推荐 `5`）。触发停机信号后，HTTP 监听器在 `delay` 秒期间继续保持开放接受连接以便探针实时读回 `GET /readyz` `503 { "status": "draining" }`，窗口期满后再通知 `axum::serve` 开始优雅排空。
+**Description:** **自 `KRD-06` 拆出（G-03 单谓词拆分）。** 承接预排空就绪摘流延迟窗口控制：保留已有 `start_http` 公开函数签名向后兼容（默认延迟 `0` 委托新增的 `start_http_with_readiness_delay(ctx, options, delay)`），分别在 `src/commands/service/http.rs` 与 `src/commands/service/multi.rs` 添加 `--shutdown-readiness-delay-secs`（对应 env `MEGA_SHUTDOWN_READINESS_DELAY_SECS`，默认 `0`，K8s 文档推荐 `5`）。触发停机信号后，HTTP 监听器在 `delay` 秒期间继续保持开放接受连接以便探针实时读回 `GET /readyz` `503 { "status": "draining" }`，窗口期满后再通知 `axum::serve` 开始优雅排空。 在 `src/config/validate.rs` 将 `MEGA_SHUTDOWN_READINESS_DELAY_SECS` 登记为运行时变量。
 
 **Out of scope:** Inherited；`/healthz` / `/readyz` 基础探针定义与 `CommonHttpOptions` 保持不变归 `KRD-06`；总停机预算公式归 `KRD-07`。
 
@@ -2424,6 +3044,7 @@ EOF
 - [ ] `service http` 支持 `--shutdown-readiness-delay-secs` 命令行参数（默认 `0`）
 - [ ] `service multi` 支持 `--shutdown-readiness-delay-secs` 命令行参数（默认 `0`）
 - [ ] `MEGA_SHUTDOWN_READINESS_DELAY_SECS` 环境变量可为服务配置预排空延迟秒数
+- [ ] 严格配置诊断对合法的 `MEGA_SHUTDOWN_READINESS_DELAY_SECS` 不报未知字段
 - [ ] 预排空延迟窗口期间 HTTP 监听器持续保持开放接收探测请求
 - [ ] 预排空延迟窗口期间 `GET /readyz` 稳定返回 HTTP `503`（`draining`）
 
@@ -2431,22 +3052,23 @@ EOF
 
 - [ ] `source .env.test && cargo test -p mega2 --lib server::health::tests::k8s_readiness_readyz_draining_503 -- --exact` `(new)`
 - [ ] `source .env.test && cargo test -p mega2 --lib commands::service::http::tests::k8s_readiness_shutdown_readiness_delay_flag -- --exact` `(new)`
+- [ ] `source .env.test && cargo test -p mega2 --lib config::validate::tests::k8s_readiness_draining_env_recognized -- --exact` `(new)`
 
 Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 - `docs/deployment.md` & `docs/deployment.zh.md`: document `--shutdown-readiness-delay-secs` (recommended `5`) and `/healthz` / `/readyz` draining behavior.
-- `README.md`: sync operational CLI/probe overview.
+- `README.md` & `README.zh.md`: sync operational CLI/probe overview.
 
 **Dependencies:** `KRD-06`
 
 **Deliverables:** Inherited
 
-**Implementation write set:** `src/server/http_server.rs`、`src/commands/service/http.rs`、`src/commands/service/multi.rs`、`docs/deployment.md`、`docs/deployment.zh.md`、`README.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+**Implementation write set:** `src/server/health.rs`、`src/config/validate.rs`、`src/server/http_server.rs`、`src/commands/service/http.rs`、`src/commands/service/multi.rs`、`docs/deployment.md`、`docs/deployment.zh.md`、`README.md`、`README.zh.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
 **Release write set:** Inherited
 
-**Files likely touched:** src/server/http_server.rs, src/commands/service/{http,multi}.rs, docs/deployment.{md,zh.md}, README.md
+**Files likely touched:** src/server/http_server.rs, src/commands/service/{http,multi}.rs, docs/deployment.{md,zh.md}, README.md, src/server/health.rs, src/config/validate.rs
 
-**Docs and compatibility impact:** 参见上方 `Inherited ER-06 Paired Doc Checklist` 成对更新 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md) 与 [`README.md`](../../README.md)。
+**Docs and compatibility impact:** 参见上方 `Inherited ER-06 Paired Doc Checklist` 成对更新 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md) 与 [`README.md`](../../README.md)。 同步 `README.zh.md`，中英两版结构与公开行为说明保持一致。 明示 `--shutdown-readiness-delay-secs` 默认 0，Kubernetes 推荐 5。
 
 **Rollback mode:** `revert`
 
@@ -2456,7 +3078,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Performance budget:** 默认 `delay=0` 零额外停机时延。
 
-**Estimated scope:** `M`（2 个落点：`src/server`、`src/commands/service`；3 个生产文件）
+**Estimated scope:** `M`（3 个行为落点：`src/server`、`src/commands/service`、`src/config`；5 个生产文件，含 health.rs 的排空状态响应）
 
 **Version increment:** `N/A`
 
@@ -2464,7 +3086,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=service http/multi 预排空延迟参数与开放监听 503 draining; recovery=单提交 revert; complete=yes; self-contained=yes; AC=6/8; VER=2/8; landing=2; prod-files=3; scope=M; deps=KRD-06; writeset=序列化于 KRD-06; release=REL-KRD-01 plan child; split-from=KRD-06; exception=N/A`
+**Granularity:** `type=implementation; axis=service http/multi 预排空延迟参数与开放监听 503 draining; recovery=单提交 revert; complete=yes; self-contained=yes; AC=7/8; VER=3/8; landing=3; prod-files=5; scope=M; deps=KRD-06; writeset=序列化于 KRD-06; release=REL-KRD-01 plan child; split-from=KRD-06; exception=N/A`
 
 ---
 
@@ -2474,7 +3096,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** 彻底修复停机预算低估缺陷：在 [`src/server/http_server.rs`](../../src/server/http_server.rs#L583-L586)（及 [`#L715-L913`](../../src/server/http_server.rs#L715-L913)）新增并导出 `pub(crate) fn http_shutdown_grace_budget(config: &Config, readiness_delay: Duration) -> Duration`，直接由全路径串行最坏常量加总推导：`readiness_delay + AUTHZ_SYNC_SHUTDOWN_TIMEOUT (10s) + SERVER_DRAIN_TIMEOUT (30s) + WORKER_JOIN_TIMEOUT (30s) + Duration::from_secs(config.storage_events.shutdown_grace_seconds) [默认 5s] + 5s slack`（`delay=0` 下即为 **`>= 80s`**，`delay=5s` 为 `>= 85s`），并同步调整 [`src/commands/service/multi.rs`](../../src/commands/service/multi.rs#L20-L26)（及 [`#L132-L137`](../../src/commands/service/multi.rs#L132-L137)）将 `HTTP_GRACE_TIMEOUT` 直接取自 `http_shutdown_grace_budget(&context.config, readiness_delay)`（再于文档计入 `multi` 尾部 SSH `5s` + watcher `5s` + projection sink `5s` = 约 `95s + readiness_delay`，推荐 Pod `terminationGracePeriodSeconds: 120` 始终满足 `>= 100s + delay`）。新增慢排空接慢收尾集成验证，证实 HTTP 长请求排空与 `storage_events` emitter 收尾回执在预算内完整结束而不被 `multi` 强行 `abort()`。
+**Description:** 彻底修复停机预算低估缺陷：在 [`src/server/http_server.rs`](../../src/server/http_server.rs#L583-L586)（及 [`#L715-L913`](../../src/server/http_server.rs#L715-L913)）新增并导出 `pub(crate) fn http_shutdown_grace_budget(config: &Config, readiness_delay: Duration) -> Duration`，直接由全路径串行最坏常量加总推导：`readiness_delay + AUTHZ_SYNC_SHUTDOWN_TIMEOUT (10s) + SERVER_DRAIN_TIMEOUT (30s) + WORKER_JOIN_TIMEOUT (30s) + Duration::from_secs(config.storage_events.shutdown_grace_seconds) [默认 5s] + 5s slack`（默认存储宽限下 `delay=0` 即为 **`>= 80s`**，`delay=5s` 为 `>= 85s`），并同步调整 [`src/commands/service/multi.rs`](../../src/commands/service/multi.rs#L20-L26)（及 [`#L132-L137`](../../src/commands/service/multi.rs#L132-L137)）将 `HTTP_GRACE_TIMEOUT` 直接取自 `http_shutdown_grace_budget(&context.config, readiness_delay)`。文档按秒配置 `terminationGracePeriodSeconds >= max(120, 100 + delay, 75 + storage_events.shutdown_grace_seconds + delay + T_multi)`，`T_multi=21`（SSH、watcher、projection sink、abort 收尾各 5 秒，进程租约释放 1 秒），`120` 仅为 delay=5、storage=5 时的推荐示例。新增慢排空接慢收尾集成验证，证实 HTTP 长请求排空与 `storage_events` emitter 收尾回执在预算内完整结束而不被 `multi` 强行 `abort()`。
 
 **Out of scope:** Inherited；不修改 `russh` 连接内部协议。
 
@@ -2490,11 +3112,11 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 - [ ] `http_shutdown_grace_budget` 结果严格满足 `>= readiness_delay + 10s + 30s + 30s + storage_events_grace + 5s`
 - [ ] `src/commands/service/multi.rs` 直接消费 `http_shutdown_grace_budget` 而非硬编码常量
 - [ ] 慢 HTTP 请求排空紧接慢清理尾部时 `multi` 等待回执与存储事件清理完整结束后正常返回
-- [ ] 文档给出含 SSH / watcher / projection sink 尾部裕量的推荐值 `terminationGracePeriodSeconds: 120`（`>= 100s + delay`）
+- [ ] 文档说明应按秒配置 `terminationGracePeriodSeconds >= max(120, 100 + delay, 75 + storage_events.shutdown_grace_seconds + delay + T_multi)`，`T_multi=21`（SSH、watcher、projection sink、abort 收尾各 5 秒，进程租约释放 1 秒），`120` 仅为 delay=5、storage=5 时的推荐示例。
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib commands::service::multi::tests::k8s_readiness_shutdown_budget_formula -- --exact` `(new)`
+- [ ] `source .env.test && cargo test -p mega2 --lib commands::service::multi::tests::k8s_readiness_shutdown_budget_formula -- --exact` `(new)` 覆盖默认值和 delay=35、storage=10 的 141 秒下界。
 - [ ] `source .env.test && cargo test -p mega2 --lib server::http_server::tests::k8s_readiness_grace_budget_sum -- --exact` `(new)`
 - [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_shutdown_budget_slow_drain -- --exact` `(new)`
 
@@ -2508,7 +3130,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Files likely touched:** src/server/http_server.rs, src/commands/service/multi.rs, tests/integration_k8s_readiness.rs, docs/deployment.{md,zh.md}
 
-**Docs and compatibility impact:** 成对更新 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md) 说明完整停机耗时计算公式与 Pod `terminationGracePeriodSeconds: 120` 建议。
+**Docs and compatibility impact:** 成对更新 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md) 说明完整停机耗时计算公式与 Pod 完整下界公式，默认示例 120 秒，非默认参数须重算。
 
 **Rollback mode:** `revert`
 
@@ -2632,11 +3254,11 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Deliverables:** Inherited
 
-**Implementation write set:** `src/ceres/pack/cgroup_mem.rs`、`src/ceres/pack/mod.rs`、`docs/configuration.md`、`docs/configuration.zh.md`、`docs/deployment.md`、`docs/deployment.zh.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+**Implementation write set:** `src/config/validate.rs`、`src/ceres/pack/cgroup_mem.rs`、`src/ceres/pack/mod.rs`、`docs/configuration.md`、`docs/configuration.zh.md`、`docs/deployment.md`、`docs/deployment.zh.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
 **Release write set:** Inherited
 
-**Files likely touched:** src/ceres/pack/{cgroup_mem,mod}.rs, docs/{configuration,deployment}.{md,zh.md}
+**Files likely touched:** src/ceres/pack/{cgroup_mem,mod}.rs, docs/{configuration,deployment}.{md,zh.md}, src/config/validate.rs
 
 **Docs and compatibility impact:** 成对更新 [`docs/configuration.md`](../configuration.md) / [`docs/configuration.zh.md`](../configuration.zh.md) 与 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md) 说明嵌套 cgroup 祖先上限解析，以及小内存容器调低默认 `"4G"` 配置指引。
 
@@ -2666,7 +3288,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** 把 6-bit Worker 空间 `0..=63` 拆成互斥区间。动态 Redis 池：`DYNAMIC_WORKER_ID_MIN = 0`，`DYNAMIC_WORKER_ID_MAX = 47`（48 个槽）。静态 / 一次性 CLI 池：`STATIC_WORKER_ID_MIN = 48`，`STATIC_WORKER_ID_MAX = 63`（16 个槽）。`hash_worker_id(identity)` 改为 `48 + (fnv1a_32(identity) % 16)`，结果只落在 `48..=63`。测试固定值：`"mono-engine-5f6d8d7cc9-45tx8"` 为 `61`，`"mono-engine-5f6d8d7cc9-rknxw"` 为 `50`。未设置 `MEGA_ID_GENERATOR_WORKER_ID` 时只从 `0..=47` 认领；48 个槽耗尽或 Redis 错误则启动失败，禁止再回落 hash。显式 ID 非数字、大于 `63`，或落在 `0..=47`，启动失败，固定池与动态池零重叠。显式 ID 落在 `48..=63` 且配置了 Redis 时，还要用 `SET NX PX` 与 Lua 续租独占 `mega2:snowflake:worker:<id>`，用来拒绝另一枚新二进制重复占用同一静态 ID。租约值写成 `v2:<uuid>`。现网 `src/jupiter/redis/mod.rs:71-81` 在 `WorkerIdSource::Env` 时跳过 Redis，`snowflake_worker.rs:63-80` 在续租失败时只退出刷新循环，不停止签发，所以这个键发现不了未写 Redis 的旧 env 固定进程。跨版本停机排空归 `KRD-26`。只有不配置 Redis 的独立 CLI 可以在打明确日志后使用 `48..=63` 而不持有 Redis 租约。`AppContext` 在调用 Redis 初始化之前创建 `service_shutdown`。发送 Redis `SET NX PX` 或 Lua `GET == token -> PEXPIRE` **之前** 记下 `attempt_mono = Instant::now()` 与 `attempt_wall = SystemTime::now()`。`mono_deadline = attempt_mono + (ttl_ms - safety_margin_ms)`，`wall_deadline = attempt_wall + (ttl_ms - safety_margin_ms)`（30s TTL、5s 余量，即 25s）。`PEXPIRE` 返回 `Ok(true)` 时再取 `reply_mono = Instant::now()`。围栏已经是 `Poisoned`，或 `reply_mono >= current_mono_deadline`，或 `new_mono_deadline <= reply_mono`，就拒绝这次迟到成功并永久进入 `Poisoned`。本卡导出 `try_next_id` / `next_id_fenced` 的初版，只在围栏已是 `Poisoned` 时拒绝签发。签发前后的暂停双检、`/healthz` 与 `/readyz` 的 `503`、`cancel()` 与预 TTL `exit(1)` 归 `KRD-24`。文档要求与活动 Pod 并行的一次性 Job 传入互不相同的 `MEGA_ID_GENERATOR_WORKER_ID`（`48..=63`）。未配置互异 ID 时的 hash 撞槽登记为 `DEFER-KRD-04`。
+**Description:** 把 6-bit Worker 空间 `0..=63` 拆成互斥区间。动态 Redis 池：`DYNAMIC_WORKER_ID_MIN = 0`，`DYNAMIC_WORKER_ID_MAX = 47`（48 个槽）。静态 / 一次性 CLI 池：`STATIC_WORKER_ID_MIN = 48`，`STATIC_WORKER_ID_MAX = 63`（16 个槽）。`hash_worker_id(identity)` 改为 `48 + (fnv1a_32(identity) % 16)`，结果只落在 `48..=63`。测试固定值：`"mono-engine-5f6d8d7cc9-45tx8"` 为 `61`，`"mono-engine-5f6d8d7cc9-rknxw"` 为 `50`。未设置 `MEGA_ID_GENERATOR_WORKER_ID` 时只从 `0..=47` 认领；48 个槽耗尽或 Redis 错误则启动失败，禁止再回落 hash。显式 ID 非数字、大于 `63`，或落在 `0..=47`，启动失败，固定池与动态池零重叠。显式 ID 落在 `48..=63` 且配置了 Redis 时，还要用 `SET NX PX` 与 Lua 续租独占 `mega2:snowflake:worker:<id>`，用来拒绝另一枚新二进制重复占用同一静态 ID。租约值写成 `v2:<uuid>`。现网 `src/jupiter/redis/mod.rs:71-81` 在 `WorkerIdSource::Env` 时跳过 Redis，`snowflake_worker.rs:63-80` 在续租失败时只退出刷新循环，不停止签发，所以这个键发现不了未写 Redis 的旧 env 固定进程。跨版本停机排空归 `KRD-26`。有签发需求的产品进程均须配置 Redis 并持租约，包括 init 和 import。hash 只供非生产隔离测试。`AppContext` 在调用 Redis 初始化之前创建 `service_shutdown`。发送 Redis `SET NX PX` 或 Lua `GET == token -> PEXPIRE` **之前** 记下 `attempt_mono = Instant::now()` 与 `attempt_wall = SystemTime::now()`。`mono_deadline = attempt_mono + (ttl_ms - safety_margin_ms)`，`wall_deadline = attempt_wall + (ttl_ms - safety_margin_ms)`（30s TTL、5s 余量，即 25s）。`PEXPIRE` 返回 `Ok(true)` 时再取 `reply_mono = Instant::now()`。围栏已经是 `Poisoned`，或 `reply_mono >= current_mono_deadline`，或 `new_mono_deadline <= reply_mono`，就拒绝这次迟到成功并永久进入 `Poisoned`。本卡导出 `try_next_id` / `next_id_fenced` 的初版，实施逻辑窗口检查并拒绝已毒化的围栏。签发后暂停复检归 `KRD-42`。签发前时钟检查、`/healthz` 与 `/readyz` 的 `503`、`cancel()` 与预 TTL `exit(1)` 归 `KRD-24`。文档要求与活动 Pod 并行的一次性 Job 传入互不相同的 `MEGA_ID_GENERATOR_WORKER_ID`（`48..=63`）。进程租约生命周期和预留窗归 KRD-55。 将 `MEGA_ID_GENERATOR_WORKER_ID` 加入 `src/config/validate.rs` 的 `RESERVED_MEGA_ENV_VARS`，不绕过实际启动取值校验。 同步收紧 `src/jupiter/utils/id_generator.rs` 的 `ensure_initialized` 和未初始化生成器，生产路径禁止隐式 hash 与无租约签发，未准入即拒签。显式拒绝的旧式 i64 接口按失败码 1 退出。保留 cfg(test) 隔离单测初始化，生产负控用独立二进制。
 
 **Out of scope:** Inherited；调用点迁移归 `KRD-21` 与 `KRD-22`；失租 503、看门狗与暂停安全签发归 `KRD-24`。跨版本停机排空、`allocator_version` 与混合版本验收归 `KRD-26`。
 
@@ -2680,7 +3302,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 - [ ] 动态池 `0..=47` 与静态池 `48..=63` 划为严格互斥区间
 - [ ] `hash_worker_id(identity)` 等于 `48 + (fnv1a_32(identity) % 16)`
-- [ ] `AppContext` 在 Redis 初始化之前创建 `service_shutdown`
+- [ ] 无上下文单参 `init_connection` 永不认领 Snowflake 槽位
 - [ ] 未设置 `MEGA_ID_GENERATOR_WORKER_ID` 的进程只从 `0..=47` 认领 Redis 槽
 - [ ] 动态槽耗尽或 Redis 错配时进程拒绝启动
 - [ ] 显式 Worker ID 不属于 `48..=63` 时进程拒绝启动
@@ -2689,25 +3311,26 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Verification:**
 
+- [ ] `source .env.test && cargo test -p mega2 --lib config::validate::tests::k8s_readiness_worker_id_reserved -- --exact` `(new)`（严格模式识别运行时变量）
 - [ ] `source .env.test && cargo test -p mega2 --lib jupiter::utils::id_generator::tests::k8s_readiness_hash_worker_45tx8_is_61 -- --exact` `(new)`
 - [ ] `source .env.test && cargo test -p mega2 --lib jupiter::utils::id_generator::tests::k8s_readiness_hash_worker_rknxw_is_50 -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_dynamic_pool_exhausted_fail_closed -- --exact` `(new)`
+- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_dynamic_pool_exhausted_fail_closed -- --exact` `(new)` 单独验证槽满拒启。
 - [ ] `source .env.test && cargo test -p mega2 --lib jupiter::utils::id_generator::tests::k8s_readiness_static_id_in_dynamic_range_rejected -- --exact` `(new)`
 - [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_duplicate_static_lease_rejected -- --exact` `(new)`
 - [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_late_pexpire_poisons_fence -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::utils::id_generator::tests::k8s_readiness_standalone_cli_logs_unleased_static_id -- --exact` `(new)`
+- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::utils::id_generator::tests::k8s_readiness_standalone_cli_refuses_unleased_static_id -- --exact` `(new)` 含无上下文单参 `init_connection` 路径，检查未认领任何槽位。`KRD-01` 的 Redis 初始化前共享取消令牌检查一并回归。
 
 **Dependencies:** `KRD-09`
 
 **Deliverables:** Inherited
 
-**Implementation write set:** `src/jupiter/redis/snowflake_worker.rs`、`src/jupiter/redis/mod.rs`、`src/jupiter/utils/id_generator.rs`、`src/context/mod.rs`、`docs/deployment.md`、`docs/deployment.zh.md`、`docs/refactoring/integration.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+**Implementation write set:** `src/jupiter/redis/snowflake_worker.rs`、`src/jupiter/redis/mod.rs`、`src/jupiter/utils/id_generator.rs`、`src/context/mod.rs`、`docs/deployment.md`、`docs/deployment.zh.md`、`docs/refactoring/integration.md`、`src/config/validate.rs`、`docs/refactoring/config.md`、`docs/user-guide.zh.md`、`docs/user-guide.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
 **Release write set:** Inherited
 
-**Files likely touched:** src/jupiter/redis/{snowflake_worker,mod}.rs, src/jupiter/utils/id_generator.rs, src/context/mod.rs, docs/deployment.{md,zh.md}
+**Files likely touched:** src/jupiter/redis/{snowflake_worker,mod}.rs, src/jupiter/utils/id_generator.rs, src/context/mod.rs, docs/deployment.{md,zh.md}, src/config/validate.rs, docs/refactoring/config.md, docs/user-guide.{md,zh.md}
 
-**Docs and compatibility impact:** 成对更新 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md)：动态池 `0..=47`、静态池 `48..=63`，并要求与活动 Pod 并行的一次性 Job 传入互异的 `MEGA_ID_GENERATOR_WORKER_ID`。未配置撞槽见 `DEFER-KRD-04`。
+**Docs and compatibility impact:** 成对更新 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md)：动态池 `0..=47`、静态池 `48..=63`，并要求与活动 Pod 并行的一次性 Job 传入互异的 `MEGA_ID_GENERATOR_WORKER_ID`。未配置时只能认领动态槽，禁止通过 hash 签发。 同步 `docs/refactoring/config.md` 与 `docs/user-guide.zh.md`、`docs/user-guide.md` 的静态 ID 范围、非法值/槽满拒启及并行 `import-repo remove` 的互异保留 ID 分配步骤，删除旧回落说明。 记录共享 Redis 动态并发总上限 48、滚动升级峰值与异常退出 TTL 余量。 同步 `docs/refactoring/integration.md`。
 
 **Rollback mode:** `revert`
 
@@ -2717,7 +3340,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Performance budget:** 续租仍按 TTL 余量周期执行；签发热路径不在本卡加暂停双检。
 
-**Estimated scope:** `M`（3 个落点：`src/jupiter/redis`、`src/jupiter/utils`、`src/context`；4 个生产文件）
+**Estimated scope:** `M`（4 个落点：`src/jupiter/redis`、`src/jupiter/utils`、`src/context`、`src/config`；5 个生产文件）
 
 **Version increment:** `N/A`
 
@@ -2725,7 +3348,79 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=Snowflake 不相交 Worker 池与迟到回复拒绝; recovery=单提交 revert; complete=yes; self-contained=yes; AC=8/8; VER=7/8; landing=3; prod-files=4; scope=M; deps=KRD-09; writeset=序列化于 KRD-09; release=REL-KRD-01 plan child; split-from=N/A; exception=N/A`
+**Granularity:** `type=implementation; axis=Snowflake 不相交 Worker 池与迟到回复拒绝; recovery=单提交 revert; complete=yes; self-contained=yes; AC=8/8; VER=8/8; landing=4; prod-files=5; scope=M; deps=KRD-09; writeset=序列化于 KRD-09; release=REL-KRD-01 plan child; split-from=N/A; exception=N/A`
+
+---
+
+### Task KRD-55: 进程共享租约的逻辑时间窗与代际回收
+
+**Task type:** `implementation`
+
+**Lifecycle / Acceptance:** `pending` / `空`
+
+**Description:** 进程内唯一生成器只绑定同一 Redis 分配域（规范主机、端口、逻辑库与固定前缀，禁止混用其他域或显式槽）。每个 PG 库的准入按 KRD-26 单独验证，准入后同一分配域跨库共享同一 worker，不绑定第一个 db_id。并发初始化串行化且失败可重试。续租和失租看门狗由持有独立运行时的进程线程负责，独立于各 AppContext 及调用方运行时，关闭单个上下文不停止续租。
+每个分配域持久存储单个 Redis 哈希 `mega2:snowflake:hwm:v2`，包含 server run_id、分配域代号以及 `0..63` 上界（生成器 epoch 后逻辑毫秒）。空值、类型错误、超出有效范围一律拒绝，禁止运行时按槽补零。启动、领取及每次续租核实实例 run_id 与分配代号。使用单写主、专用 Redis、AOF always、noeviction，禁止运行中导入快照与主从自动切换。重启、恢复或换主必须重新停机割接。每次关键操作前读取 INFO server 后在同一条不自动重连的连接运行 Lua，拒绝断连，重连先重验。旧快照即使残留 v2 也因 run_id 不同而拒签。持久化及受控恢复前提在 KRD-31 和各 Compose 同步。
+领取 Lua 原子校验完整元数据并以 NX PX 认领，读取上代上界 L，预留 U=当前逻辑毫秒+30s TTL+1s 最大预支。当前时间未越过 L 就跳过此槽，固定槽最多等 1s，否则拒绝。续租校验 token 和代号，只能扩展上界。只使用已确认窗口 (L,U]，从本次返回值按真实 epoch 和位布局反解逻辑时间，超过当前时钟 1s 或越界必丢弃并永久毒化。持锁记录成功签发的最高毫秒。正常释放先在同一临界区封闭新签发与续租，Lua 仅允许同一代同一 token 将预留值收紧至 max(L,实际最高毫秒) 并释放；未签发时保留 L。异常、时钟回退、结果不明均保留预留上界并等 TTL，禁止删除继任租约。 同代签发持锁检查返回 ID 的 worker 及逻辑毫秒与序列元组，元组必须严格大于上一个成功值，拒绝重复或倒退，即使仍落在 (L,U]。保存上一次采样的墙钟，签发前后发现回拨立刻永久拒签并保留原有预留上界，禁止借底层循环回拨序号继续签发。正常序列耗尽用背压，在底层调用前按已反解的逻辑时间限定预支 900ms，达到阈值先释放锁等候，重新获取时完整检查双时钟、代号和截止时间。超出预留窗或绝对预支上限 1s 的异常结果不可返回。避免在持锁区阻塞续租。配置 IdGeneratorOptions.top_over_cost_count(900)，预支控制还须在进入底层前留出至少一次逻辑跳步余量，防止底层等待持锁。 独立维护底层 over_cost_count_in_one_term 的保守上界 C。独占新实例初值 0，所有底层调用均通过同一临界区。每次逻辑时间恰增 1ms 则 C 加一，同毫秒保持不变。只有观察到底层正常结果的逻辑时间比上次前进至少 2ms，证明已退出连续超额期后，才允许归零。不能仅凭墙钟推进或追平减少 C。C 达 897 或预支不足一次跳步余量就退出锁等待，墙钟至少超过最后逻辑时间 2ms 且预支有余量时才重试。重入后重新读取最新状态，重验代际、令牌、回拨、双截止、关闭及两个预算。理论上恢复调用必触发底层清零；若意外返回未证明重置的结果则保留高水位拒签并永久关闭此代，禁止下一次调用。C 永不触达 900，锁外背压有界且可中断。
+
+**Out of scope:** Inherited
+
+**Current evidence:**
+
+| 事实 | 证据 |
+|---|---|
+| 生成器为进程级单例，既有多库测试会销毁运行时 | `src/jupiter/redis/mod.rs`、`src/jupiter/redis/snowflake_worker.rs`、`src/jupiter/utils/id_generator.rs`、`src/context/mod.rs` |
+
+**Acceptance criteria:**
+
+- [ ] 跨库同一分配域的上下文共享单一槽
+- [ ] 不同 Redis 分配域拒绝混用
+- [ ] 先后销毁两个运行时后租约仍续期
+- [ ] 元数据缺失或世代不匹配拒签
+- [ ] 所有成功签发的 (逻辑毫秒, 序列) 在本槽已确认的预留窗内严格递增
+- [ ] 正常释放持久化本代实际最高毫秒
+- [ ] 旧 token 无法收紧或删除新租约
+- [ ] 异常接管在预留窗之后签发
+
+**Verification:**
+
+- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_cross_db_single_worker -- --exact` `(new)`
+- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_allocator_namespace_conflict -- --exact` `(new)`
+- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_lease_survives_runtime_drop -- --exact` `(new)`
+- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_invalid_hwm_refused -- --exact` `(new)`
+- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_reserved_window_sequence_overflow -- --exact` `(new)` 同代确定性测试覆盖连续五次回拨、追平、伪造重复结果和序列耗尽。首个回拨后永久拒绝，已成功值去重计数一致。独立健康进程突发 300000 个成功 ID、不毒化、无重复，允许背压。 另用可控时钟构造持续超额 897 次、墙钟推进 200ms 仍未越过逻辑时间和追平两种状态，证明不进入底层阻塞分支，期间续租、关闭、释放可获锁并按既定时限完成。重试用健康路径验证保守预算重置，失租或关闭后零签发。
+- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_graceful_release_highwater -- --exact` `(new)`
+- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_stale_owner_no_release -- --exact` `(new)`
+- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_process_crash_clock_skew_takeover -- --exact` `(new)`
+
+**Dependencies:** `KRD-10`
+
+**Deliverables:** 进程共享租约的逻辑时间窗与代际回收与回归验证。
+
+**Implementation write set:** `src/jupiter/redis/mod.rs`、`src/jupiter/redis/snowflake_worker.rs`、`src/jupiter/utils/id_generator.rs`、`src/context/mod.rs`、`docs/deployment.zh.md`、`docs/deployment.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+
+**Release write set:** Inherited
+
+**Files likely touched:** src/jupiter/redis/mod.rs, src/jupiter/redis/snowflake_worker.rs, src/jupiter/utils/id_generator.rs, src/context/mod.rs, docs/deployment.zh.md, docs/deployment.md
+
+**Docs and compatibility impact:** `docs/deployment.zh.md`、`docs/deployment.md` 同卡说明分配域、持久化、代际恢复与时钟上限，采用两个子进程、受控时间与专用 Redis 覆盖回拨及溢出。
+
+**Rollback mode:** `revert`
+
+**Migration and rollback:** 本地窗口内回退本卡时同步停用下游消费者，已发布后只做前滚修复。保留高水位。退回旧分配器前执行完整停机割接。
+
+**Security and privacy:** 日志不记录凭据、原始标识符或消息正文。
+
+**Performance budget:** 领取检查 64 槽，签发不访问网络。续租与回收限于单一进程线程。
+
+**Estimated scope:** `M`（3 个生产落点，4 个生产文件）
+
+**Version increment:** `N/A`
+
+**Release boundary:** `plan release child of REL-KRD-01`
+
+**C/D coverage from:** `KRD-17`
+
+**Granularity:** `type=implementation; axis=进程共享租约的逻辑时间窗与代际回收; recovery=单提交 revert; complete=yes; self-contained=yes; AC=8/8; VER=8/8; landing=3; prod-files=4; scope=M; deps=KRD-10; writeset=序列化于 KRD-10; release=REL-KRD-01 plan child; split-from=KRD-10; exception=N/A`
 
 ---
 
@@ -2758,7 +3453,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 - [ ] `source .env.test && cargo test -p mega2 --lib callisto::entity_ext::tests::k8s_readiness_next_id_fenced -- --exact` `(new)`
 - [ ] `source .env.test && cargo test -p mega2 --lib api::router::webhook_router::tests::k8s_readiness_next_id_fenced -- --exact` `(new)`
 
-**Dependencies:** `KRD-10`
+**Dependencies:** `KRD-55`
 
 **Deliverables:** Inherited
 
@@ -2786,7 +3481,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=收敛 common/callisto/api Snowflake ID 调用至围栏入口; recovery=单提交 revert; complete=yes; self-contained=yes; AC=4/8; VER=3/8; landing=3; prod-files=3; scope=M; deps=KRD-10; writeset=序列化于 KRD-10; release=REL-KRD-01 plan child; split-from=KRD-10; exception=N/A`
+**Granularity:** `type=implementation; axis=收敛 common/callisto/api Snowflake ID 调用至围栏入口; recovery=单提交 revert; complete=yes; self-contained=yes; AC=4/8; VER=3/8; landing=3; prod-files=3; scope=M; deps=KRD-55; writeset=序列化于 KRD-55; release=REL-KRD-01 plan child; split-from=KRD-10; exception=N/A`
 
 ---
 
@@ -2858,9 +3553,9 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** **自 `KRD-10` 拆出，放在 Phase 1 末尾。** 租约丢失后：`/readyz` 与 `/healthz` 都返回 `503`，调用 `service_shutdown.cancel()`，并在真实 TTL 到期前由看门狗执行 `std::process::exit(1)`。把 `try_next_id()` 与 `next_id_fenced()` 改成暂停/恢复安全。在短临界区内，调用 `IdInstance::next_id()` **之前和之后** 都检查 `!poisoned && Instant::now() < mono_deadline && SystemTime::now() < wall_deadline`。如果 OS、`SIGSTOP` 或虚拟机暂停让签发过程跨过截止时间，就丢弃刚生成的 ID，永久毒化租约，触发 `/healthz` 与 `/readyz` 的 `503`、停机与看门狗，并且绝不把越窗 ID 返回给调用方。测试覆盖失租，以及注入的暂停/恢复缝跨过签发，泄漏 ID 数为 `0`。`KRD-21` / `KRD-22` 已经改调用这些函数；本卡收紧函数体。
+**Description:** **自 `KRD-10` 拆出，放在 Phase 1 末尾。** 租约丢失后：`/readyz` 与 `/healthz` 都返回 `503`，调用 `service_shutdown.cancel()`，并在真实 TTL 到期前由看门狗执行 `std::process::exit(1)`。`try_next_id()` 和 `next_id_fenced()` 在短临界区中、调用 `IdInstance::next_id()` 之前逐项验证 `!poisoned && Instant::now() < mono_deadline && SystemTime::now() < wall_deadline`。任一失败永久毒化并拒绝签发。 在 `src/commands/service/mod.rs` 的长驻进程最外层清理尾部等待 KRD-55 的正常释放，使用独立的 1 秒总截止时限。先关闭全进程签发，再停止续租，跨过最后签发毫秒后按原 token 比对删除。无需假定游离生产者已退出，后续请求拒签，不能把正常退出改为失租、唤起致命看门狗或覆盖原退出码。真实失租按原失败路径处理。 真实失租时先撤就绪、取消服务，try 接口返回错误。旧 i64 接口无法传错时走非 panic 的进程终止路径，禁止返回伪 ID。正常收尾在锁内先写入 Closing(原返回码)，使后续旧接口按已保存的返回码有界退出，不得阻塞 Tokio 工作线程。毒化或从未准入则非零退出。
 
-**Out of scope:** Inherited；池划分、Redis 认领与迟到 `PEXPIRE` 归 `KRD-10`；调用点文件归 `KRD-21` / `KRD-22`。
+**Out of scope:** Inherited；池划分、Redis 认领与迟到 `PEXPIRE` 归 `KRD-10`；调用点文件归 `KRD-21` / `KRD-22`。 签发后重检、跨截止暂停/恢复时丢弃结果和零泄漏实测仅归 `KRD-42`。
 
 **Current evidence:**
 
@@ -2882,18 +3577,20 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 - [ ] `source .env.test && cargo test -p mega2 --lib server::health::tests::k8s_readiness_lease_loss_readyz_503 -- --exact` `(new)`
 - [ ] `source .env.test && cargo test -p mega2 --lib server::health::tests::k8s_readiness_lease_loss_healthz_503 -- --exact` `(new)`
+- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_lease_watchdog_exit -- --exact` （子进程先报告取消，实测在 TTL 前以 1 退出） 另验正常清理的有界结束、无失租看门狗、遗留生产者零签发与退出码不变。
+- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::utils::id_generator::tests::k8s_readiness_pre_issue_fence -- --exact` （独立触发三项拒绝并断言未进入底层生成器）
 
 **Dependencies:** `KRD-22`
 
 **Deliverables:** Inherited
 
-**Implementation write set:** `src/jupiter/utils/id_generator.rs`、`src/jupiter/redis/snowflake_worker.rs`、`src/server/health.rs`、`tests/integration_k8s_readiness.rs`、`docs/refactoring/integration.md`、`docs/deployment.md`、`docs/deployment.zh.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+**Implementation write set:** `src/jupiter/utils/id_generator.rs`、`src/jupiter/redis/snowflake_worker.rs`、`src/server/health.rs`、`tests/integration_k8s_readiness.rs`、`docs/refactoring/integration.md`、`docs/deployment.md`、`docs/deployment.zh.md`、`src/commands/service/mod.rs`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
 **Release write set:** Inherited
 
-**Files likely touched:** src/jupiter/utils/id_generator.rs, src/jupiter/redis/snowflake_worker.rs, src/server/health.rs, tests/integration_k8s_readiness.rs, docs/deployment.{md,zh.md}
+**Files likely touched:** src/jupiter/utils/id_generator.rs, src/jupiter/redis/snowflake_worker.rs, src/server/health.rs, tests/integration_k8s_readiness.rs, docs/deployment.{md,zh.md}, src/commands/service/mod.rs
 
-**Docs and compatibility impact:** 成对更新 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md) 的失租 `503` 与进程退出语义。
+**Docs and compatibility impact:** 成对更新 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md) 的失租 `503` 与进程退出语义。 写明进程租约正常收尾上界 1 秒。 同步 `docs/refactoring/integration.md`。
 
 **Rollback mode:** `revert`
 
@@ -2903,7 +3600,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Performance budget:** 每次签发两次内存截止比较。
 
-**Estimated scope:** `M`（3 个落点：`src/jupiter/utils`、`src/jupiter/redis`、`src/server`；3 个生产文件）
+**Estimated scope:** `M`（4 个落点：`src/jupiter/utils`、`src/jupiter/redis`、`src/server`、`src/commands/service`；4 个生产文件）
 
 **Version increment:** `N/A`
 
@@ -2911,7 +3608,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=Snowflake 失租 503、预 TTL 看门狗与签发前截止检验; recovery=单提交 revert; complete=yes; self-contained=yes; AC=7/8; VER=2/8; landing=3; prod-files=3; scope=M; deps=KRD-22; writeset=序列化于 KRD-22; release=REL-KRD-01 plan child; split-from=KRD-10; exception=N/A`
+**Granularity:** `type=implementation; axis=Snowflake 失租 503、预 TTL 看门狗与签发前截止检验; recovery=单提交 revert; complete=yes; self-contained=yes; AC=7/8; VER=4/8; landing=4; prod-files=4; scope=M; deps=KRD-22; writeset=序列化于 KRD-22; release=REL-KRD-01 plan child; split-from=KRD-10; exception=N/A`
 
 ---
 
@@ -2943,6 +3640,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 - [ ] `source .env.test && cargo test -p mega2 --lib jupiter::utils::id_generator::tests::k8s_readiness_pause_across_next_id_discards_id -- --exact` `(new)`
 - [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_pause_leaks_zero -- --exact` `(new)`
+- [ ] `source .env.test && cargo test --release -p mega2 --lib jupiter::utils::id_generator::tests::k8s_readiness_fence_cost -- --exact --nocapture`（实测生产围栏开销，记录硬件和并发数） debug 全量只核对计数与唯一性，release 分组按下述预算执行。
 
 **Dependencies:** `KRD-24`
 
@@ -2962,7 +3660,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Security and privacy:** 越窗 ID 不返回亦不写入日志正文。
 
-**Performance budget:** 热路径仅增一次单调/墙钟比较。
+**Performance budget:** 相同 release 构建和工作机按 1 与 4 线程分别预热后对比原始 IdInstance 与完整围栏，原始组与围栏组使用独立子进程，交替 7 轮，每轮每组总计 10 万次成功签发，按线程数均分。预热后与轮间等待墙钟追平，排除进程启动与追平耗时，仅 release 基准执行硬断言，以总时长除以成功数取中位增量，目标不超过 1 µs/ID。包含前后双时钟、毒化、逻辑窗口与临界区，热路径零远端 IO。
 
 **Estimated scope:** `S`（2 个落点：`src/jupiter/utils`、`src/jupiter/redis`；2 个生产文件）
 
@@ -2972,7 +3670,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=Snowflake next_id 返回后截止复检、丢弃越窗 ID 与租约毒化; recovery=单提交 revert; complete=yes; self-contained=yes; AC=4/8; VER=2/8; landing=2; prod-files=2; scope=S; deps=KRD-24; writeset=序列化于 KRD-24; release=REL-KRD-01 plan child; split-from=KRD-24; exception=N/A`
+**Granularity:** `type=implementation; axis=Snowflake next_id 返回后截止复检、丢弃越窗 ID 与租约毒化; recovery=单提交 revert; complete=yes; self-contained=yes; AC=4/8; VER=3/8; landing=2; prod-files=2; scope=S; deps=KRD-24; writeset=序列化于 KRD-24; release=REL-KRD-01 plan child; split-from=KRD-24; exception=N/A`
 
 ---
 
@@ -2982,7 +3680,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** **自 `KRD-10` 拆出，位于 Phase 1、`KRD-24` 之后、`KRD-31` 之前。** 本卡聚焦运行期数据库作用域身份、门禁与全上下文入口收敛，将停机 `cutover` 命令、新库自动盖章与运维恢复文档拆至下一卡 `KRD-31`（G-03）。在已有 `(pg_database.oid, current_database(), current_schema(), earliest seaql_migrations (version, applied_at::text))` `PUBLIC`-only 目录摘要之上，`<db_id>` SHA-256 输入同步纳入凭据剥离后的规范化 DB 端点（从 `config.database.db_url` 解析 `lower(host):port/dbname`，不纳入用户名/密码/query）与可选环境隔离域 `MEGA_SNOWFLAKE_DOMAIN`（默认值 `""`，用于两个独立/物理克隆集群共享同一个 Redis 逻辑库且恰好使用相同簇内主机别名如 `postgres:5432/mega2` 的部署场景）。由此确保任意物理 `pg_basebackup`/存储快照克隆库在不同数据库端点或不同 `MEGA_SNOWFLAKE_DOMAIN` 下自动算出互异 `<db_id>`：在 staging 克隆库执行 `v2` 割接绝不授权生产原库。配置了 Redis 的启动严格执行两项门禁：① 扫描 `mega2:snowflake:worker:0..=63`，发现非 `v2:` 旧租约即 fail-closed 退出；② 查询 `GET mega2:snowflake:allocator_version:<db_id>`，不等于 `"v2"` 时 fail-closed 报错并显式记录缺失键名 `mega2:snowflake:allocator_version:<db_id>`（日志仅输出 `snowflake_db_id` 与键名，不打印 URL 密码），签发 0 个 ID。此外修复旁路漏洞：无上下文单参 `init_connection(&config.redis)` 仅返回普通 Redis 缓存连接，**严禁**认领 Snowflake worker 或调用 `id_generator::ensure_initialized()`，令所有未经过 `init_connection_with_context(..., Some(&db_ctx))` 的调用方在尝试签发 ID 时默认 fail-closed（注：`src/ceres/pack/import_repo.rs:2177` 的 `detach_for_integration_test` 虽保留单参 `init_connection`，但其推送入队由数据库生成主键、零 Snowflake ID 签发，由 `VER6` `integration_git_cli` 回归护航）；将 [`src/commands/import_repo.rs:241-246`](../../src/commands/import_repo.rs#L241-L246) 改为先建立 `postgres_connection(&config.database)` 并构造 `DbSnowflakeContext`（`was_fresh_before_migrate = false`），再调用 `init_connection_with_context(&config.redis, Some(&db_ctx))`。`tests/integration_k8s_readiness.rs` 增加 `k8s_readiness_snowflake_cloned_catalog_isolation`（以复制相同 `oid`/migrations 目录行数但不同端点或不同 `MEGA_SNOWFLAKE_DOMAIN` 模拟物理克隆集群共享同一 Redis，验证克隆库写 `v2` 后原库严格模式仍签发 0 ID）。
+**Description:** **自 `KRD-10` 拆出，位于 Phase 1、`KRD-24` 之后、`KRD-31` 之前。** 本卡聚焦运行期数据库作用域身份、门禁与全上下文入口收敛，将停机 `cutover` 命令、新库自动盖章与运维恢复文档拆至下一卡 `KRD-31`（G-03）。在已有 `(pg_database.oid, current_database(), current_schema(), earliest seaql_migrations (version, applied_at::text))` `PUBLIC`-only 目录摘要之上，`<db_id>` SHA-256 输入同步纳入凭据剥离后的规范化 DB 端点（从 `config.database.db_url` 解析 `lower(host):port/dbname`，不纳入用户名/密码/query）与可选环境隔离域 `MEGA_SNOWFLAKE_DOMAIN`（默认值 `""`，用于两个独立/物理克隆集群共享同一个 Redis 逻辑库且恰好使用相同簇内主机别名如 `postgres:5432/mega2` 的部署场景）。由此确保任意物理 `pg_basebackup`/存储快照克隆库在不同数据库端点或不同 `MEGA_SNOWFLAKE_DOMAIN` 下自动算出互异 `<db_id>`：在 staging 克隆库执行 `v2` 割接绝不授权生产原库。配置了 Redis 的启动严格执行两项门禁：① 扫描 `mega2:snowflake:worker:0..=63`，发现非 `v2:` 旧租约即 fail-closed 退出；② 查询 `GET mega2:snowflake:allocator_version:<db_id>`，不等于 `"v2"` 时 fail-closed 报错并显式记录缺失键名 `mega2:snowflake:allocator_version:<db_id>`（日志仅输出 `snowflake_db_id` 、期望键与拒绝类别，不打印端点明文），签发 0 个 ID。此外修复旁路漏洞：无上下文单参 `init_connection(&config.redis)` 仅返回普通 Redis 缓存连接，**严禁**认领 Snowflake worker 或调用 `id_generator::ensure_initialized()`，令所有未经过 `init_connection_with_context(..., Some(&db_ctx))` 的调用方在尝试签发 ID 时默认 fail-closed（注：`src/ceres/pack/import_repo.rs:2177` 的 `detach_for_integration_test` 虽保留单参 `init_connection`，但其推送入队由数据库生成主键、零 Snowflake ID 签发，由 `VER6` `integration_git_cli` 回归护航）；将 [`src/commands/import_repo.rs:241-246`](../../src/commands/import_repo.rs#L241-L246) 改为先建立 `postgres_connection(&config.database)` 并构造 `DbSnowflakeContext`（`was_fresh_before_migrate = false`），再调用 `init_connection_with_context(&config.redis, Some(&db_ctx))`。`tests/integration_k8s_readiness.rs` 增加 `k8s_readiness_snowflake_cloned_catalog_isolation`（以复制相同 `oid`/migrations 目录行数但不同端点或不同 `MEGA_SNOWFLAKE_DOMAIN` 模拟物理克隆集群共享同一 Redis，验证克隆库写 `v2` 后原库严格模式仍签发 0 ID）。 `tests/common/snowflake.rs` 仅供 `integration_git_cli`、`integration_github_sync` 与 `integration_k8s_readiness` 的已迁移正向夹具使用。先校验由当前测试独占创建的随机 PG 库及其连接目标，空库在启动任何 Redis 消费进程前用 `mega2_core::traces_migration_ops::apply_migrations` 完成真实迁移，已迁移夹具复用既有步骤。确认最早的 `seaql_migrations` 行已提交且 version 和 applied_at 非空，才通过 `src/lib.rs` 中 `#[doc(hidden)]` 的纯重导出调用同一生产摘要函数（相同规范端点、schema、domain）。在相同 Redis 隔离库检查 64 槽，无旧租约才以 SET NX 写该库 v2 并读回验证。首次服务或 AppContext 启动核对脱敏摘要和实际准入。覆盖所有预迁移后构造 AppContext 的同步用例与先前卡的正向启动，守卫活到所有消费者退出，仅清理自身创建的键。禁止全局标记、重复实现摘要或放松生产门禁。缺标、旧租约、自动盖章、首启竞争、初始化后割接和异常恢复用例均使用未预置的独立库。 `service init` 也会签发 ID。`src/context/mod.rs` 内的 `bootstrap_monorepo_with_commit_time` 在任何转换器或初始化 ID 之前，经同一已迁移 DB 上下文执行 Redis 准入和 worker 认领。该入口不尝试推断新库或自行盖章。配置了 Redis 的单独 init（含指定提交时间、重复调用）要求先执行显式割接，未割接立即拒绝并指明命令；涉及 Vault 的 Redis 引用按仅初始化所需的只读解析路径处理。不启动通知或监听器。无 Redis 的产品进程不得签发。无上下文默认拒签。生产调用路径与受控 init 正向夹具须同步变更。 准入复用 KRD-55 原语，校验本库 `mega2:snowflake:generation:<db_id>` 与 hwm 的代号完全一致。无标记、元数据残缺、run_id 改变或代号不匹配均不可签发。测试夹具对全新隔离 Redis 先原子初始化 hwm，再在同一 Lua 事务按库登记代号与 v2，绝不覆盖已有代号或重置上界。 服务运行期准入成功时按 info 级别单独记录一次 `snowflake_db_id` 结构化字段（纯小写十六进制，与割接摘要一致，不含端点、凭据或原始标识）。
 
 **Out of scope:** Inherited；池划分、迟到拒绝与 `v2:<uuid>` 租约写入归 `KRD-10`。失租 `503` 与暂停双检归 `KRD-24`。`mega2 service migrate --confirm-snowflake-cutover`、新库四门自动盖章、`RESERVED_MEGA_ENV_VARS` 登记与双语运维文档归下一卡 `KRD-31`。不修改 `RedisConfig` 结构体字面量字段。
 
@@ -2997,9 +3695,9 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 - [ ] 配置了 Redis 时在 `0..=63` 槽发现非 `v2:` 租约值立即 fail-closed 拒签（0 ID）
 - [ ] 配置了 Redis 时在 `GET mega2:snowflake:allocator_version:<db_id> != v2` 时立即 fail-closed 拒签（0 ID）
-- [ ] `allocator_version != v2` 拒绝日志脱敏输出 `snowflake_db_id`、规范化端点与期望键 `mega2:snowflake:allocator_version:<db_id>`
+- [ ] `allocator_version != v2` 时的脱敏拒绝日志精确匹配包含 `snowflake_db_id`、本次拒绝类别（如 `marker_missing`）和期望键 `mega2:snowflake:allocator_version:<db_id>` 的既定结构
 - [ ] `<db_id>` 摘要由 `PUBLIC` PG 目录、脱敏规范化 DB 端点与可选 `MEGA_SNOWFLAKE_DOMAIN` 派生
-- [ ] 无上下文单参 `init_connection` 永不认领 Snowflake 槽位（`id_generator` 调用默认 fail-closed）
+- [ ] 准入成功时仅输出一条匹配本库摘要的脱敏 `snowflake_db_id` 日志
 - [ ] `src/commands/import_repo.rs` 先建立 `postgres_connection` 构建 `DbSnowflakeContext` 再初始化 Redis 连接
 - [ ] 物理克隆 PG 集群在不同端点或不同 `MEGA_SNOWFLAKE_DOMAIN` 下生成互异的 `<db_id>`
 - [ ] 对克隆库写入 `v2` 标记后，仍活跃的原始集群在严格模式下签发 0 个 ID
@@ -3010,30 +3708,31 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 - [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::tests::k8s_readiness_init_connection_without_context_refuses_id_gen -- --exact` `(new)`
 - [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_legacy_cutover_blocks_overlap -- --exact` `(new)`
 - [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_cloned_catalog_isolation -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_endpoint_mismatch_refusal -- --exact` `(new)`（同一 PG 的两种 DSN 写法生成不同 `<db_id>`，后者启动拒绝并点名两者信息）
-- [ ] `source .env.test && cargo test -p mega2 --test integration_git_cli`（覆盖 `detach_for_integration_test` 单参 `init_connection` 路径无 ID 签发回归，`O-4`）
+- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_endpoint_mismatch_refusal -- --exact` `(new)`（同一 PG 的两种 DSN 写法生成不同 `<db_id>`，后者启动拒绝，测试按两个摘要比对，核实日志仅含本库摘要、期望键和拒绝类别，不含明文端点） 同一用例同时核实成功准入仅一次输出匹配摘要。
+- [ ] `source .env.test && cargo test -p mega2 --test integration_git_cli`（覆盖 `detach_for_integration_test` 单参 `init_connection` 路径无 ID 签发回归，`O-4`） 核实仅专库预置，完整运行所有未忽略测试。
+- [ ] `source .env.test && cargo test -p mega2 --test integration_github_sync -- --test-threads=1`（全部已迁移正向夹具）
 
 **Dependencies:** `KRD-42`
 
 **Deliverables:** Inherited
 
-**Implementation write set:** `src/jupiter/redis/snowflake_worker.rs`、`src/jupiter/redis/mod.rs`、`src/jupiter/storage/init.rs`、`src/context/mod.rs`、`src/commands/import_repo.rs`、`tests/integration_k8s_readiness.rs`、`docs/refactoring/integration.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+**Implementation write set:** `src/jupiter/redis/snowflake_worker.rs`、`src/jupiter/redis/mod.rs`、`src/jupiter/storage/init.rs`、`src/context/mod.rs`、`src/commands/import_repo.rs`、`tests/integration_k8s_readiness.rs`、`docs/refactoring/integration.md`、`tests/integration_git_cli.rs`、`src/lib.rs`、`tests/common/snowflake.rs`、`tests/integration_github_sync.rs`、`docs/deployment.md`、`docs/deployment.zh.md`、`docs/configuration.md`、`docs/configuration.zh.md`、`docs/user-guide.md`、`docs/user-guide.zh.md`、`docs/manual/monorepo-init.md`、`docs/manual/monorepo-init.zh.md`、`config/config.toml`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
 **Release write set:** Inherited
 
-**Files likely touched:** src/jupiter/redis/{snowflake_worker,mod}.rs, src/jupiter/storage/init.rs, src/context/mod.rs, src/commands/import_repo.rs, tests/integration_k8s_readiness.rs, docs/refactoring/integration.md
+**Files likely touched:** src/jupiter/redis/{snowflake_worker,mod}.rs, src/jupiter/storage/init.rs, src/context/mod.rs, src/commands/import_repo.rs, tests/integration_k8s_readiness.rs, docs/refactoring/integration.md, tests/integration_git_cli.rs, src/lib.rs, tests/common/snowflake.rs, tests/integration_github_sync.rs, docs/deployment.md, docs/deployment.zh.md, docs/configuration.md, docs/configuration.zh.md, docs/user-guide.md, docs/user-guide.zh.md, docs/manual/monorepo-init.md, docs/manual/monorepo-init.zh.md, config/config.toml
 
-**Docs and compatibility impact:** 同步 [`docs/refactoring/integration.md`](../refactoring/integration.md) 测试矩阵；用户指南（`configuration.{md,zh.md}` 与 `deployment.{md,zh.md}`）由下一卡 `KRD-31` 同轴收口交付。
+**Docs and compatibility impact:** 同卡同步 `docs/refactoring/integration.md`、`docs/{configuration,deployment,user-guide,manual/monorepo-init}.{md,zh.md}` 的运行门禁、init 前置与拒签语义。KRD-31 增补割接命令。 同步 `config/config.toml` 初始化注释。
 
 **Rollback mode:** `revert`
 
 **Migration and rollback:** 本卡不新增 SeaORM migration；运行期 fail-closed，与 `KRD-31` 回滚手册协同。
 
-**Security and privacy:** `<db_id>` 端点规范化剥离用户名/密码/query，日志只打印槽位号、期望键名与 `snowflake_db_id`，不泄露 Redis/PG 凭证；不调用需高权限的 PG 系统函数。
+**Security and privacy:** `<db_id>` 端点规范化剥离用户名/密码/query，日志只打印必要槽位号、拒绝类别、期望键名与 `snowflake_db_id`，不泄露 Redis/PG 凭证；不调用需高权限的 PG 系统函数。
 
 **Performance budget:** 启动多一次 `0..=63` 有界扫描与 1 次轻量目录元数据查询，热路径无额外 IO。
 
-**Estimated scope:** `M`（4 个落点：`src/jupiter/redis`、`src/jupiter/storage`、`src/context`、`src/commands`；5 个生产文件）
+**Estimated scope:** `M`（4 个落点：`src/jupiter/redis`、`src/jupiter/storage`、`src/context`、`src/commands`；6 个生产文件，含 1 个仅重导出数据库摘要函数的 crate 根文件，逻辑归属 Redis 门禁）
 
 **Version increment:** `N/A`
 
@@ -3041,7 +3740,75 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=Snowflake <db_id> 端点/隔离域扩展、运行期门禁与 import_repo 上下文收口; recovery=单提交 revert; complete=yes; self-contained=yes; AC=8/8; VER=6/8; landing=4; prod-files=5; scope=M; deps=KRD-42; writeset=序列化于 KRD-42; release=REL-KRD-01 plan child; split-from=KRD-10; exception=N/A`
+**Granularity:** `type=implementation; axis=Snowflake <db_id> 端点/隔离域扩展、运行期门禁与 import_repo 上下文收口; recovery=单提交 revert; complete=yes; self-contained=yes; AC=8/8; VER=7/8; landing=4; prod-files=6; scope=M; deps=KRD-42; writeset=序列化于 KRD-42; release=REL-KRD-01 plan child; split-from=KRD-10; exception=N/A`
+
+---
+
+### Task KRD-56: 一次性命令统一释放 Worker 租约
+
+**Task type:** `implementation`
+
+**Lifecycle / Acceptance:** `pending` / `空`
+
+**Description:** 在 CLI 最外层调用命令之后，对所有实际持有进程租约的路径（包括 service init 与 import-repo remove）使用 KRD-55 的幂等释放机制，成功、失败和捕获取消均保存原状态码。init 和 import 的独立运行时先停止所有生产者。import-repo 的 SIGINT 保留恢复输出，SIGTERM 由信号线程调用有界收尾后 143 退出。在正常、错误和捕获信号路径使用共享一次性结束状态，总预算不超过 1s，已在服务尾部完成的不再重复等待。强杀依靠预留窗及 TTL。测试用私有 Redis 与专库夹具，按 KRD-26 预置，真实子进程结束后直接读取槽状态，禁止清空共享 Redis。正常集成服务优先优雅退出并有界等待，超时强杀的夹具必须隔离槽，不能靠扩大容量通过。
+
+**Out of scope:** Inherited
+
+**Current evidence:**
+
+| 事实 | 证据 |
+|---|---|
+| 初始化与导入命令不经过服务清理尾部 | `src/cli.rs`、`src/commands/import_repo.rs`、`src/commands/service/mod.rs`、`src/jupiter/redis/snowflake_worker.rs` |
+
+**Acceptance criteria:**
+
+- [ ] 连续成功运行至少 49 次实际子进程不耗尽动态槽
+- [ ] 固定槽在正常退出后立即可重领
+- [ ] init 后直接启动服务成功
+- [ ] 失败返回后完整释放本代租约
+- [ ] 捕获取消后原始退出码不变
+- [ ] 中断后原有 import 恢复提示保留
+- [ ] 清理超时后仅由 TTL 回收
+
+**Verification:**
+
+- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_cli_49_exits -- --exact` `(new)`
+- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_static_immediate_reuse -- --exact` `(new)`
+- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_init_then_start -- --exact` `(new)`
+- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_error_exit_release -- --exact` `(new)`
+- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_cancel_exit_status -- --exact` `(new)`
+- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_import_resume_after_cancel -- --exact` `(new)`
+- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_cleanup_timeout_ttl -- --exact` `(new)`
+
+**Dependencies:** `KRD-26`
+
+**Deliverables:** 一次性命令统一释放 Worker 租约与回归验证。
+
+**Implementation write set:** `src/cli.rs`、`src/commands/import_repo.rs`、`src/commands/service/mod.rs`、`src/jupiter/redis/snowflake_worker.rs`、`tests/integration_k8s_readiness.rs`、`tests/common/snowflake.rs`、`tests/integration_git_cli.rs`、`docs/refactoring/integration.md`、`docs/user-guide.zh.md`、`docs/user-guide.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+
+**Release write set:** Inherited
+
+**Files likely touched:** src/cli.rs, src/commands/import_repo.rs, src/commands/service/mod.rs, src/jupiter/redis/snowflake_worker.rs, tests/integration_k8s_readiness.rs, tests/common/snowflake.rs, tests/integration_git_cli.rs, docs/refactoring/integration.md, docs/user-guide.zh.md, docs/user-guide.md
+
+**Docs and compatibility impact:** `docs/user-guide.zh.md`、`docs/user-guide.md` 同卡说明命令重试、退出码与释放超时，集成矩阵同步 `docs/refactoring/integration.md`。
+
+**Rollback mode:** `revert`
+
+**Migration and rollback:** 本地窗口内回退本卡时同步停用下游消费者，已发布后只做前滚修复。保留高水位。退回旧分配器前执行完整停机割接。
+
+**Security and privacy:** 日志不记录凭据、原始标识符或消息正文。
+
+**Performance budget:** 共用 1s 清理截止时间，不累计重复等待。
+
+**Estimated scope:** `M`（4 个生产落点，4 个生产文件）
+
+**Version increment:** `N/A`
+
+**Release boundary:** `plan release child of REL-KRD-01`
+
+**C/D coverage from:** `KRD-17`
+
+**Granularity:** `type=implementation; axis=一次性命令统一释放 Worker 租约; recovery=单提交 revert; complete=yes; self-contained=yes; AC=7/8; VER=7/8; landing=4; prod-files=4; scope=M; deps=KRD-26; writeset=序列化于 KRD-26; release=REL-KRD-01 plan child; split-from=KRD-26; exception=N/A`
 
 ---
 
@@ -3051,9 +3818,10 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** **自 `KRD-26` 拆出，位于 Phase 1 末尾、`KRD-26` 之后、`KRD-11` 之前。** 承接 `SET mega2:snowflake:allocator_version:<db_id> v2` 的两条写入通路、配置白名单注册及完整双语运维恢复手册：① `mega2 service migrate --confirm-snowflake-cutover`（在 `src/commands/service/migrate.rs` 解析该标志：扫描 `0..=63`，若仍有任何非 `v2:` 旧租约则 fail-closed 返回非零；全部清空或仅有合法 `v2:` 租约时，按 `KRD-26` 对偶公式计算当前数据库 `<db_id>` 并 `SET mega2:snowflake:allocator_version:<db_id> v2`，打印脱敏 `snowflake_db_id=<db_id>`；不带该标志的 `service migrate` 仍不连接 Redis）；② 全新数据库自动写入通路（位于 `src/jupiter/redis/mod.rs`，仅当四门同时满足时自动 `SET v2`：`database.auto_migrate == true`、`MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER != "true"`、`was_fresh_before_migrate == true`、`0..=63` 无非 `v2:` 租约；已有 `seaql_migrations` 行的数据库即便 `0..=63` 全空或同 Redis 另有新库 B 刚自动盖章也绝不自动写入）；③ 在 [`src/config/validate.rs:33-38`](../../src/config/validate.rs#L33-L38) `RESERVED_MEGA_ENV_VARS` 注册 `"MEGA_SNOWFLAKE_DOMAIN"` 与 `"MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER"`，保证 `mega2 config validate --deny-warnings` 在设置这两项运行时环境变量时零误报；④ 成对更新 [`docs/configuration.md`](../configuration.md) / [`docs/configuration.zh.md`](../configuration.zh.md) 说明 `MEGA_SNOWFLAKE_DOMAIN` 与 `MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER`，并成对更新 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md) 写明：K8s `cutover Job`（`service migrate --confirm-snowflake-cutover`）与单机 Compose `mega2-snowflake-cutover` **必须使用与应用 Pod 完全一致的规范化 `host:port/dbname` 与 `MEGA_SNOWFLAKE_DOMAIN`**（明确警示不得在 Job 直连主库 DSN 而 Pod 走 PgBouncer/不同别名 DSN，否则会写出不同的 `<db_id>` 导致 Pod 仍 fail-closed），按日志 `snowflake_db_id` 执行回滚 `DEL`，以及 **`pg_dump`/`pg_restore`、预 PG15 `pg_upgrade`、改库名、迁端点或集群克隆**导致 `<db_id>` 变化后的标准化恢复流程（停服排空 `0..=63` → 对新库跑 `--confirm-snowflake-cutover` → 可选清理旧 `DEL` → 启新）。
+**Description:** **自 `KRD-26` 拆出，位于 Phase 1 末尾、`KRD-26` 之后、`KRD-11` 之前。** 承接 `SET mega2:snowflake:allocator_version:<db_id> v2` 的两条写入通路、配置白名单注册及完整双语运维恢复手册：① `mega2 service migrate --confirm-snowflake-cutover`（在 `src/commands/service/migrate.rs` 解析该标志：扫描 `0..=63`，若仍有任何非 `v2:` 旧租约则 fail-closed 返回非零；全部清空或仅有合法 `v2:` 租约时，按 `KRD-26` 对偶公式计算当前数据库 `<db_id>` 并 `SET mega2:snowflake:allocator_version:<db_id> v2`，打印脱敏 `snowflake_db_id=<db_id>`；不带该标志的 `service migrate` 仍不连接 Redis）；② 全新数据库自动写入通路（位于 `src/jupiter/redis/mod.rs`，仅当四门同时满足时自动 `SET v2`：`database.auto_migrate == true`、`MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER != "true"`、`was_fresh_before_migrate == true`、`0..=63` 无非 `v2:` 租约；已有 `seaql_migrations` 行的数据库即便 `0..=63` 全空或同 Redis 另有新库 B 刚自动盖章也绝不自动写入）；③ 在 [`src/config/validate.rs:33-38`](../../src/config/validate.rs#L33-L38) `RESERVED_MEGA_ENV_VARS` 注册 `"MEGA_SNOWFLAKE_DOMAIN"` 与 `"MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER"`，保证 `mega2 config validate --deny-warnings` 在设置这两项运行时环境变量时零误报；④ 成对更新 [`docs/configuration.md`](../configuration.md) / [`docs/configuration.zh.md`](../configuration.zh.md) 说明 `MEGA_SNOWFLAKE_DOMAIN` 与 `MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER`，并成对更新 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md) 写明：K8s `cutover Job`（新库普通确认，旧库及恢复使用下述带上界命令）与单机 Compose `mega2-snowflake-cutover` **必须使用与应用 Pod 完全一致的规范化 `host:port/dbname` 与 `MEGA_SNOWFLAKE_DOMAIN`**（明确警示不得在 Job 直连主库 DSN 而 Pod 走 PgBouncer/不同别名 DSN，否则会写出不同的 `<db_id>` 导致 Pod 仍 fail-closed），按日志 `snowflake_db_id` 执行回滚 `DEL`，以及 **`pg_dump`/`pg_restore`、预 PG15 `pg_upgrade`、改库名、迁端点或集群克隆**导致 `<db_id>` 变化后的标准化恢复流程（停服排空 `0..=63` → 对目标库用经审计的历史上界运行下述恢复命令 → 同代其他用库逐一加入 → 可选删除已退役库的版本标记（保留高水位） → 启新）。 配置 Redis 的 `service init` 会签发 ID，首次初始化前与显式先迁移的部署启动前均须停机排空并执行同配置的 `mega2 service migrate --confirm-snowflake-cutover`。迁移锁内仅唯一首次迁移者可获得本次四门自动写入资格，其余实例在 v2 出现前拒启、读回一致后再试。若迁移提交后进程中止或 Redis 写入失败，重启不得补推断新库，保持零签发并提示上述显式割接命令。下列集成目标中所有 Redis 正向 init → 服务路径均在首次 init 之前真实执行该命令并断言成功（含共享 traces 夹具），预迁移的 Github Sync 和 Git CLI 专库沿用 KRD-26 的生产摘要夹具。未迁移的直接首启继续经过四门，负向测试不得预置标记。 所有可能预迁移的入口一视同仁，包括 `service init`、普通 `service migrate`、`config secret set/rotate/check`、`config validate --resolve-secrets` 和 `config vault reset/rekey/restore`。任何入口只要先触发了真实迁移，首次启动或端点变动后若无本库 v2，均须在服务外执行显式割接。对全部 18 个 Redis 相关集成目标核查初始化顺序。特别是 storage_events_runtime/git/media、oci 和 git_lfs，正向夹具在写密钥后、启动前执行真实割接并验成功。直接从空库启动时仍验证自动通路，不对不需要更改的目标制造空改动。不向故意缺标的负控、错误配置或错密钥用例补标记。割接不启动 Vault。若 `redis.url` 为未解析的 Vault 引用，拒绝执行且不写标记，提示从安全注入通道临时以 `MEGA_REDIS__URL` 覆盖为同一 Redis 实际连接值，割接后移除。只记录类别，禁止打印引用、端点或值。 对照本卡列出的 18 个集成文件逐一核验全量日志。首次 init 若还未完成迁移，显式割接命令先执行实际迁移，确认目录后再写标记。普通不带标志的迁移仍然不接触 Redis。 两条路径统一调用 KRD-55 初始化原语。Lua 在同一连接核验 run_id，先校验完整域再写。四门自动仅允许首次真实迁移者为可证明从未签发的全新业务库登记新代，使用独立全新 Redis 域或已核验健康域。自动通路仅供运维在部署前保证从未使用过的全新命名空间，现有部署必须预置 MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true。普通确认同代重入不改上界，允许合法活动租约。仅在首次真实迁移或运维确认从未发生签发的预迁移空业务库才可初始化零历史，完整创建 64 槽、run_id、随机代号并绑定该库代号与 v2。运维确认由显式 --confirm-snowflake-cutover 表达，核实部署外的创建和变更工单（含命名空间、脱敏 db_id、创建时间、签发历史与责任人），文档列为调用前提；不依赖 Redis 自证新旧，不新增隐式记录或 schema。没有可核实记录按已有历史处理。命令对已有业务数据执行拒绝零历史的额外机器保护（KRD-31 按 mono 提交、用户、仓库及业务 ID 表清单查询 EXISTS，将空库初始化的固定种子行逐表列明，查询失败拒绝），避免旧库误传普通确认。旧版、新 Redis 接入旧库、还原、克隆、任何已有签发、旧版回退后再升级必须提供下述上界。旧版回退前先停服并撤销本库版本及代号，保留持久上界。Redis 缺元数据却残存 v2、部分槽缺失、旧快照、换主与任何 run_id 变化均拒绝自动通路和普通入场。域恢复后的其他用库仅当各自已纳入审计上界且运维确认恢复代号后才允许重新登记，携带同一受审上界，停机期间一次性逐库确认，不得逐库轮换代号。
+恢复路径只允许 `service migrate --confirm-snowflake-cutover --recover-snowflake-through <epoch_ms>`，拒绝仅传恢复选项。先隔离全部旧实例、禁用调度、停机排空该 Redis 域所有用库的租约与未登记进程，确认无旧实例可写。经审计提供不低于所有历史已发 ID 逻辑时间的 UTC 毫秒上界，覆盖备份丢失期间及停机时钟偏差，旧版需核对持久化 ID 与外发记录。无证明禁止恢复。按生成器实际 epoch 转换，Redis 时间和应用时钟均越过该时间后才可执行，拒绝溢出、未来时间、低于可读取的任何原预留上界及尚存任一租约。原子重建 64 槽至该保守上界并换代，只有本次确认的库登记新代，其余用库须逐一重新确认后再启动。恢复后实测首个 ID 在该上界之后。重启或恢复快照不得自动信任旧 v2，禁止绕过检查直接 DEL 高水位。 恢复代际记录随哈希原子保存本次上界与恢复代号。后续库确认必须在同一次停机窗口，显式带 `--join-snowflake-generation <uuid>` 和相同 `--recover-snowflake-through`，验证本代恢复记录及零租约、上界未再次扩展，原子只登记本库。首笔新租约领取时永久关闭本代加入窗口，禁止以旧记录恢复。 缺必需上界时非零返回稳定错误码 `snowflake_history_bound_required`，不得写入 v2 或恢复记录。根模板的默认 command 仅供经证明零历史的初始化。曾签发的库和升级必须用 `docker compose --profile upgrade run --rm --no-deps mega2-snowflake-cutover service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS"` 覆盖命令，同一恢复代后续用库附 `--join-snowflake-generation "$GENERATION"`。KRD-31、KRD-25/33/27/34、KRD-53/54、KRD-52 在本卡涉及的双语部署说明中统一此要求。下列验收取时方法仅限单机临时独占库、无外部写入、旧进程共享同一内核时钟、无时钟回拨且旧版小样本未耗尽序列的可证明测试场景，严禁用当前时间替代生产历史审计。 已有完整同代 v2 的健康库重复普通确认只读复核并输出原代号，绝不得重置高水位。成功输出 `snowflake_generation=<uuid>`，与 `mega2:snowflake:generation:<db_id>` 一致。六处升级夹具检查候选首次写入的提交 ID，KRD-31 的进程测试另断言实际首个签发值晚于上界。
 
-**Out of scope:** Inherited；`<db_id>` 哈希算法扩展、`import_repo` 修复与无上下文 fail-closed 归前一卡 `KRD-26`；Compose 文件改动归 `KRD-25`、`KRD-33`、`KRD-27`、`KRD-34`。
+**Out of scope:** Inherited；`<db_id>` 哈希算法扩展、`import_repo` 修复与无上下文 fail-closed 归前一卡 `KRD-26`；Compose 文件改动归 `KRD-25`、`KRD-33`、`KRD-53`、`KRD-54`、`KRD-60`、`KRD-27`、`KRD-34`。
 
 **Current evidence:**
 
@@ -3065,7 +3833,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 **Acceptance criteria:**
 
 - [ ] `mega2 service migrate --confirm-snowflake-cutover` 在 `0..=63` 仍有非 `v2:` 租约时 fail-closed 返回非零
-- [ ] `mega2 service migrate --confirm-snowflake-cutover` 扫描通过后为当前 `<db_id>` 写入 `mega2:snowflake:allocator_version:<db_id> = v2`
+- [ ] `mega2 service migrate --confirm-snowflake-cutover` 经完整分配域检查或停机恢复验证后为当前 `<db_id>` 写入 `mega2:snowflake:allocator_version:<db_id> = v2`
 - [ ] `mega2 service migrate --confirm-snowflake-cutover` 成功写入后日志脱敏输出 `snowflake_db_id=<db_id>`
 - [ ] 自动 `SET mega2:snowflake:allocator_version:<db_id> v2` 仅在四项全新库门控全部满足时执行
 - [ ] 已有 `seaql_migrations` 行的数据库在 Redis 键空间为空时仍拒绝自动写入 `<db_id> v2`
@@ -3079,30 +3847,35 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 - [ ] `source .env.test && cargo test -p mega2 --lib config::validate::tests::k8s_readiness_snowflake_env_vars_recognized -- --exact` `(new)`
 - [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_auto_write_fresh_vs_existing -- --exact` `(new)`
 - [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_db_scope_isolation -- --exact` `(new)`
+- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_init_cutover_recovery -- --exact`（新进程验证未割接 init 零签发、空库显式迁移割接后 init 成功、指定提交时间及幂等重入、初始化后正常启动与迁移后 Redis 故障恢复） 加测单独存密钥后未割接的零签发和可操作提示，Vault Redis 引用拒绝写入、同端点临时覆盖割接成功、恢复原配置启动。 覆盖 Redis 重启、旧快照、保留 v2 但单槽缺失、代号错配、恢复参数无效或租约未排空、受控恢复后跨进程首个 ID 及健康重入上界不变。 补测旧版 env 固定 worker 无租约、历史逻辑时间超前、升级回退再升级、重启、旧快照及缺失单槽。证明普通割接拒绝，显式受审上界恢复后首个签发严格越界，共享域各库同代确认。
+- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_concurrent_bootstrap -- --exact`（新进程验证并发首启唯一写入、后来者重试及迁移后写入前进程中止）
+- [ ] `source .env.test && cargo test --all`（使用本卡完整工作树执行真实全量门，包含全部 Redis 正向及异常路径，不得筛掉任何目标）
 
 Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 - `docs/configuration.md` & `docs/configuration.zh.md`: document `MEGA_SNOWFLAKE_DOMAIN` and `MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER`.
 - `docs/deployment.md` & `docs/deployment.zh.md`: document K8s cutover Job (`host:port/dbname` + `MEGA_SNOWFLAKE_DOMAIN` parity with app Pods vs pooler/direct-primary pitfall), standalone Compose `mega2-snowflake-cutover`, `DEL mega2:snowflake:allocator_version:<db_id>` rollback, and drain-recutover recovery after `pg_dump`/`pg_restore`, pre-PG15 `pg_upgrade`, rename, endpoint change, or clone.
+- `docs/user-guide.md` & `docs/user-guide.zh.md`, `docs/manual/monorepo-init.md` & `docs/manual/monorepo-init.zh.md`: migrate, confirm cutover, then run service init. Document the required offline history bound, allocator persistence and explicit generation recovery for every Redis restart.
 
-**Dependencies:** `KRD-26`
+
+**Dependencies:** `KRD-56`
 
 **Deliverables:** Inherited
 
-**Implementation write set:** `src/commands/service/migrate.rs`、`src/jupiter/redis/mod.rs`、`src/config/validate.rs`、`tests/integration_k8s_readiness.rs`、`docs/configuration.md`、`docs/configuration.zh.md`、`docs/deployment.md`、`docs/deployment.zh.md`、`docs/refactoring/integration.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+**Implementation write set:** `src/commands/service/migrate.rs`、`src/jupiter/redis/mod.rs`、`src/config/validate.rs`、`tests/integration_k8s_readiness.rs`、`docs/configuration.md`、`docs/configuration.zh.md`、`docs/deployment.md`、`docs/deployment.zh.md`、`docs/refactoring/integration.md`、`tests/integration_views.rs`、`tests/integration_native_hash.rs`、`tests/integration_native_push_hash.rs`、`tests/integration_import_hash.rs`、`tests/integration_traces.rs`、`tests/integration_git_ssh.rs`、`tests/integration_github_sync.rs`、`tests/integration_git_cli.rs`、`tests/integration_git_lfs.rs`、`tests/integration_vault.rs`、`tests/common/traces_runtime.rs`、`tests/common/snowflake.rs`、`config/config.toml`、`docs/user-guide.md`、`docs/user-guide.zh.md`、`docs/manual/monorepo-init.md`、`docs/manual/monorepo-init.zh.md`、`tests/integration_storage_events_runtime.rs`、`tests/integration_storage_events_git.rs`、`tests/integration_storage_events_media.rs`、`tests/integration_oci.rs`、`tests/integration_agent_capture.rs`、`tests/integration_api_write_trunk.rs`、`tests/integration_fastcdc_libra.rs`、`tests/integration_authz_audit.rs`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
 **Release write set:** Inherited
 
-**Files likely touched:** src/commands/service/migrate.rs, src/jupiter/redis/mod.rs, src/config/validate.rs, tests/integration_k8s_readiness.rs, docs/{configuration,deployment}.{md,zh.md}, docs/refactoring/integration.md
+**Files likely touched:** src/commands/service/migrate.rs, src/jupiter/redis/mod.rs, src/config/validate.rs, tests/integration_k8s_readiness.rs, docs/{configuration,deployment}.{md,zh.md}, docs/refactoring/integration.md, tests/integration_views.rs, tests/integration_native_hash.rs, tests/integration_native_push_hash.rs, tests/integration_import_hash.rs, tests/integration_traces.rs, tests/integration_git_ssh.rs, tests/integration_github_sync.rs, tests/integration_git_cli.rs, tests/integration_git_lfs.rs, tests/integration_vault.rs, tests/common/traces_runtime.rs, tests/common/snowflake.rs, config/config.toml, docs/user-guide.md, docs/user-guide.zh.md, docs/manual/monorepo-init.md, docs/manual/monorepo-init.zh.md, tests/integration_storage_events_runtime.rs, tests/integration_storage_events_git.rs, tests/integration_storage_events_media.rs, tests/integration_oci.rs, tests/integration_agent_capture.rs, tests/integration_api_write_trunk.rs, tests/integration_fastcdc_libra.rs, tests/integration_authz_audit.rs
 
-**Docs and compatibility impact:** 成对更新 [`docs/configuration.md`](../configuration.md) / [`docs/configuration.zh.md`](../configuration.zh.md) 与 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md) 写明双环境变量、cutover/rollback 与备份恢复/升级/克隆重割接步骤，同步 [`docs/refactoring/integration.md`](../refactoring/integration.md)。
+**Docs and compatibility impact:** 成对更新 [`docs/configuration.md`](../configuration.md) / [`docs/configuration.zh.md`](../configuration.zh.md) 与 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md) 写明双环境变量、cutover/rollback 与备份恢复/升级/克隆重割接步骤，同步 [`docs/refactoring/integration.md`](../refactoring/integration.md)。 同步 `config/config.toml` 初始化注释及 `docs/{user-guide,manual/monorepo-init}.{md,zh.md}`，说明先迁移割接后初始化、异常恢复与多实例重试。 配置和部署双语指南均记录先存密钥、同端点迁移割接、再 init 和启动的顺序与割接时 Vault 引用限制。
 
 **Rollback mode:** `revert`
 
-**Migration and rollback:** 回滚旧二进制之前须先排空新进程并按日志 `snowflake_db_id` 执行 `DEL mega2:snowflake:allocator_version:<db_id>`。
+**Migration and rollback:** 回滚旧二进制之前须先排空新进程并按日志 `snowflake_db_id` 执行 `DEL mega2:snowflake:allocator_version:<db_id>`。 回退后再次升级必须重新审计上界。Redis 重启即使卷完整也必须显式恢复，正常应用重建不得更换 Redis 实例。
 
 **Security and privacy:** 日志仅记录 `snowflake_db_id` 与结果状态，绝不打印 PG/Redis 凭证。
 
-**Performance budget:** 仅在启动或一次性 `cutover` 子命令执行 `0..=63` 扫描与单次 `SET`。
+**Performance budget:** 启动与割接检查固定 64 槽，已有业务判别仅限割接，每表一次 EXISTS，热路径无数据库访问。
 
 **Estimated scope:** `M`（3 个落点：`src/commands/service`、`src/jupiter/redis`、`src/config`；3 个生产文件）
 
@@ -3112,7 +3885,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=Snowflake 停机排空 cutover 命令、新库四门自动盖章与迁移/克隆恢复文档; recovery=单提交 revert; complete=yes; self-contained=yes; AC=8/8; VER=4/8; landing=3; prod-files=3; scope=M; deps=KRD-26; writeset=序列化于 KRD-26; release=REL-KRD-01 plan child; split-from=KRD-26; exception=N/A`
+**Granularity:** `type=implementation; axis=Snowflake 停机排空 cutover 命令、新库四门自动盖章与迁移/克隆恢复文档; recovery=单提交 revert; complete=yes; self-contained=yes; AC=8/8; VER=7/8; landing=3; prod-files=3; scope=M; deps=KRD-56; writeset=序列化于 KRD-56; release=REL-KRD-01 plan child; split-from=KRD-26; exception=N/A`
 
 ---
 ### Task KRD-11: Dockerfile 非 root UID `10001`、`MEGA_CACHE_DIR` 与 OpenAPI 配置鉴别
@@ -3133,21 +3906,23 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Acceptance criteria:**
 
-- [ ] 镜像运行阶段使用 `USER 10001:10001`
-- [ ] 镜像把 `ENV MEGA_CACHE_DIR` 设为已由 `10001:10001` 预建的 `/var/lib/mega2/cache`
-- [ ] 默认 `CMD` 不包含 `--config`
-- [ ] 镜像保留可执行的 `curl`
-- [ ] 容器内 `id -u` 的输出是 `10001`
-- [ ] 容器内 `curl --version` 的退出码是 `0`
-- [ ] 默认 `CMD` 加载 `config/config.toml` 时 `/api/openapi.json` 里 `/api/v1/cl/list` 为 JSON `null`
-- [ ] 默认 `CMD` 加载 `config/config-review.toml` 时 `/api/openapi.json` 里 `/api/v1/cl/list` 不是 JSON `null`
+- [ ] A01 镜像运行阶段使用 `USER 10001:10001`
+- [ ] A02 镜像声明 `MEGA_CACHE_DIR=/var/lib/mega2/cache`。
+- [ ] A03 原始镜像预建 `/var/lib/mega2/cache` 目录。
+- [ ] A04 原始缓存目录属主为 `10001:10001`。
+- [ ] A05 默认 `CMD` 不包含 `--config`
+- [ ] A06 镜像保留可执行的 `curl`
+- [ ] A07 容器内 `id -u` 的输出是 `10001`
+- [ ] A08 容器内 `curl --version` 的退出码是 `0`
+- [ ] A09 默认 `CMD` 加载 `config/config.toml` 时 `/api/openapi.json` 里 `/api/v1/cl/list` 为 JSON `null`
+- [ ] A10 默认 `CMD` 加载 `config/config-review.toml` 时 `/api/openapi.json` 里 `/api/v1/cl/list` 不是 JSON `null`
 
 **Verification:**
 
-- [ ] `docker build --build-arg MEGA2_CARGO_FEATURES="" -t mega2-krd11-check .`
-- [ ] `test "$(docker run --rm --entrypoint id mega2-krd11-check -u)" = "10001"`
-- [ ] `docker run --rm --entrypoint curl mega2-krd11-check --version`
-- [ ] 默认 `CMD` 加载 `config/config.toml` 时 `--read-only` 根容器启动并通过 `/api/openapi.json` 断言 `/api/v1/cl/list` 为 `null`：
+- [ ] V01 `build_pin mega2-krd11 KRD11 --build-arg MEGA2_CARGO_FEATURES="" .`
+- [ ] V02 `check_pin KRD11 "$KRD11_TAG" "$KRD11_IMAGE_ID" && test "$(docker run --rm --entrypoint id "$KRD11_IMAGE_ID" -u)" = "10001"`
+- [ ] V03 `check_pin KRD11 "$KRD11_TAG" "$KRD11_IMAGE_ID" && docker run --rm --entrypoint curl "$KRD11_IMAGE_ID" --version`
+- [ ] V04 默认 `CMD` 加载 `config/config.toml` 时 `--read-only` 根容器中通过 `/api/openapi.json` 断言 `/api/v1/cl/list` 为 `null`：
   ```bash
   set -euo pipefail
   assert_docker_absent() {
@@ -3170,36 +3945,61 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
     fi
   }
   source .env.test
-  docker compose -f docker/docker-compose.test.yml up -d --wait postgres
-  PG_CID=$(docker compose -f docker/docker-compose.test.yml ps -q postgres)
+  docker compose -p "${MEGA2_IT_PROJECT:?}" -f docker/docker-compose.test.yml up -d --wait postgres
+  PG_CID=$(docker compose -p "${MEGA2_IT_PROJECT:?}" -f docker/docker-compose.test.yml ps -q postgres)
   NET=$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' "$PG_CID")
   PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
-  RUN_ID="$$-$(date +%s)-$RANDOM"
+  RUN_ID=$(fixture_nonce)
+  DB_RESERVED=0
   DB="krd11_trunk_${RUN_ID//-/_}"
   CONTAINER="mega2-krd11-trunk-${RUN_ID}"
   RD_CTR="krd11-trunk-redis-${RUN_ID}"
   CREATED_DB=0
   RD_ID=""
   CTR_ID=""
-  ENV_FILE=$(mktemp)
-  chmod 600 "$ENV_FILE"
+  ENV_FILE=""
+
   cleanup() {
-    if [ -n "${CTR_ID:-}" ]; then
-      docker rm -f "$CTR_ID" >/dev/null 2>&1 || true
+    local rc=$? failed=0 id left present
+    trap - EXIT
+    trap "" INT TERM HUP
+    fixture_cleanup "$RUN_ID" || failed=1
+    if [ -n "$ENV_FILE" ]; then rm -f "$ENV_FILE" || failed=1; fi
+
+
+
+
+
+
+
+    if [ "$DB_RESERVED" -eq 1 ]; then
+      docker exec "$PG_CID" psql -v ON_ERROR_STOP=1 -U mega2 -d postgres -c "DROP DATABASE IF EXISTS \"$DB\" WITH (FORCE);" >/dev/null || failed=1
+      present=$(docker exec "$PG_CID" psql -v ON_ERROR_STOP=1 -U mega2 -d postgres -XAtc "SELECT count(*) FROM pg_database WHERE datname='$DB'") || failed=1
+      test "$present" = 0 || failed=1
     fi
-    if [ -n "${RD_ID:-}" ]; then
-      docker rm -f "$RD_ID" >/dev/null 2>&1 || true
-    fi
-    rm -f "$ENV_FILE"
-    if [ "${CREATED_DB:-0}" -eq 1 ]; then
-      docker exec "$PG_CID" psql -U mega2 -d postgres -c "DROP DATABASE IF EXISTS \"$DB\" WITH (FORCE);" >/dev/null 2>&1 || true
-    fi
+    if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+    exit "$failed"
   }
   trap cleanup EXIT
-  docker exec "$PG_CID" psql -U mega2 -d postgres -c "CREATE DATABASE \"$DB\";" >/dev/null
+  trap 'exit 130' INT TERM HUP
+
+
+
+
+
+
+
+
+
+
+
+
+  ENV_FILE=$(mktemp)
+  chmod 600 "$ENV_FILE"
+  fixture_database
   CREATED_DB=1
   assert_docker_absent container "$RD_CTR"
-  RD_ID=$(docker run -d --name "$RD_CTR" --network "$NET" redis:8.10.1-alpine3.23)
+  RD_ID=$(docker run --label "krd.fixture=$RUN_ID" -d --name "$RD_CTR" --network "$NET" --tmpfs /data:rw,size=128m redis:8.10.1-alpine3.23 redis-server --appendonly yes --appendfsync always --maxmemory-policy noeviction)
   test -n "$RD_ID"
   rd_ok=0
   for _ in $(seq 1 30); do
@@ -3209,17 +4009,19 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
   test "$rd_ok" -eq 1
   python3 -c 'import os, re, pathlib, sys; pg = re.sub(r"@[^/]+/[^?]+", f"@postgres:5432/{sys.argv[1]}", os.environ["MEGA_DATABASE__DB_URL"]); rd = f"redis://{sys.argv[3]}:6379/0"; pathlib.Path(sys.argv[2]).write_text(f"MEGA_DATABASE__DB_URL={pg}\nMEGA_REDIS__URL={rd}\n")' "$DB" "$ENV_FILE" "$RD_CTR"
   assert_docker_absent container "$CONTAINER"
-  CTR_ID=$(docker run -d --name "$CONTAINER" --network "$NET" --read-only \
+  check_pin KRD11 "$KRD11_TAG" "$KRD11_IMAGE_ID"
+  CTR_ID=$(docker run --label "krd.fixture=$RUN_ID" -d --name "$CONTAINER" --network "$NET" --read-only \
     --tmpfs /tmp --tmpfs /var/lib/mega2:rw,uid=10001,gid=10001,mode=0755 \
     --env-file "$ENV_FILE" \
     -e MEGA_CONFIG=/etc/mega2/config.toml \
     -v "$PWD/config/config.toml:/etc/mega2/config.toml:ro" \
-    -p "127.0.0.1:${PORT}:8000" mega2-krd11-check)
+    -p "127.0.0.1:${PORT}:8000" "$KRD11_IMAGE_ID")
   test -n "$CTR_ID"
+  test "$(docker inspect -f '{{.Image}}' "$CTR_ID")" = "$KRD11_IMAGE_ID"
   CURL_OK=0
   code=000
   for _ in $(seq 1 30); do
-    code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/healthz" || true)
+    code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/healthz") || code=000
     if [ "$code" = "200" ]; then
       CURL_OK=1
       break
@@ -3230,7 +4032,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
   test "$code" = "200"
   curl --connect-timeout 2 --max-time 5 -fsS "http://127.0.0.1:${PORT}/api/openapi.json" | jq -e '.paths["/api/v1/cl/list"] == null'
   ```
-- [ ] 默认 `CMD` 加载 `config/config-review.toml` 时 `--read-only` 根容器启动并通过 `/api/openapi.json` 断言 `/api/v1/cl/list` 非 `null`：
+- [ ] V05 默认 `CMD` 加载 `config/config-review.toml` 时 `--read-only` 根容器中通过 `/api/openapi.json` 断言 `/api/v1/cl/list` 非 `null`：
   ```bash
   set -euo pipefail
   assert_docker_absent() {
@@ -3253,36 +4055,61 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
     fi
   }
   source .env.test
-  docker compose -f docker/docker-compose.test.yml up -d --wait postgres
-  PG_CID=$(docker compose -f docker/docker-compose.test.yml ps -q postgres)
+  docker compose -p "${MEGA2_IT_PROJECT:?}" -f docker/docker-compose.test.yml up -d --wait postgres
+  PG_CID=$(docker compose -p "${MEGA2_IT_PROJECT:?}" -f docker/docker-compose.test.yml ps -q postgres)
   NET=$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' "$PG_CID")
   PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
-  RUN_ID="$$-$(date +%s)-$RANDOM"
+  RUN_ID=$(fixture_nonce)
+  DB_RESERVED=0
   DB="krd11_review_${RUN_ID//-/_}"
   CONTAINER="mega2-krd11-review-${RUN_ID}"
   RD_CTR="krd11-review-redis-${RUN_ID}"
   CREATED_DB=0
   RD_ID=""
   CTR_ID=""
-  ENV_FILE=$(mktemp)
-  chmod 600 "$ENV_FILE"
+  ENV_FILE=""
+
   cleanup() {
-    if [ -n "${CTR_ID:-}" ]; then
-      docker rm -f "$CTR_ID" >/dev/null 2>&1 || true
+    local rc=$? failed=0 id left present
+    trap - EXIT
+    trap "" INT TERM HUP
+    fixture_cleanup "$RUN_ID" || failed=1
+    if [ -n "$ENV_FILE" ]; then rm -f "$ENV_FILE" || failed=1; fi
+
+
+
+
+
+
+
+    if [ "$DB_RESERVED" -eq 1 ]; then
+      docker exec "$PG_CID" psql -v ON_ERROR_STOP=1 -U mega2 -d postgres -c "DROP DATABASE IF EXISTS \"$DB\" WITH (FORCE);" >/dev/null || failed=1
+      present=$(docker exec "$PG_CID" psql -v ON_ERROR_STOP=1 -U mega2 -d postgres -XAtc "SELECT count(*) FROM pg_database WHERE datname='$DB'") || failed=1
+      test "$present" = 0 || failed=1
     fi
-    if [ -n "${RD_ID:-}" ]; then
-      docker rm -f "$RD_ID" >/dev/null 2>&1 || true
-    fi
-    rm -f "$ENV_FILE"
-    if [ "${CREATED_DB:-0}" -eq 1 ]; then
-      docker exec "$PG_CID" psql -U mega2 -d postgres -c "DROP DATABASE IF EXISTS \"$DB\" WITH (FORCE);" >/dev/null 2>&1 || true
-    fi
+    if [ "$rc" -ne 0 ]; then exit "$rc"; fi
+    exit "$failed"
   }
   trap cleanup EXIT
-  docker exec "$PG_CID" psql -U mega2 -d postgres -c "CREATE DATABASE \"$DB\";" >/dev/null
+  trap 'exit 130' INT TERM HUP
+
+
+
+
+
+
+
+
+
+
+
+
+  ENV_FILE=$(mktemp)
+  chmod 600 "$ENV_FILE"
+  fixture_database
   CREATED_DB=1
   assert_docker_absent container "$RD_CTR"
-  RD_ID=$(docker run -d --name "$RD_CTR" --network "$NET" redis:8.10.1-alpine3.23)
+  RD_ID=$(docker run --label "krd.fixture=$RUN_ID" -d --name "$RD_CTR" --network "$NET" --tmpfs /data:rw,size=128m redis:8.10.1-alpine3.23 redis-server --appendonly yes --appendfsync always --maxmemory-policy noeviction)
   test -n "$RD_ID"
   rd_ok=0
   for _ in $(seq 1 30); do
@@ -3292,17 +4119,19 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
   test "$rd_ok" -eq 1
   python3 -c 'import os, re, pathlib, sys; pg = re.sub(r"@[^/]+/[^?]+", f"@postgres:5432/{sys.argv[1]}", os.environ["MEGA_DATABASE__DB_URL"]); rd = f"redis://{sys.argv[3]}:6379/0"; pathlib.Path(sys.argv[2]).write_text(f"MEGA_DATABASE__DB_URL={pg}\nMEGA_REDIS__URL={rd}\n")' "$DB" "$ENV_FILE" "$RD_CTR"
   assert_docker_absent container "$CONTAINER"
-  CTR_ID=$(docker run -d --name "$CONTAINER" --network "$NET" --read-only \
+  check_pin KRD11 "$KRD11_TAG" "$KRD11_IMAGE_ID"
+  CTR_ID=$(docker run --label "krd.fixture=$RUN_ID" -d --name "$CONTAINER" --network "$NET" --read-only \
     --tmpfs /tmp --tmpfs /var/lib/mega2:rw,uid=10001,gid=10001,mode=0755 \
     --env-file "$ENV_FILE" \
     -e MEGA_CONFIG=/etc/mega2/config-review.toml \
     -v "$PWD/config/config-review.toml:/etc/mega2/config-review.toml:ro" \
-    -p "127.0.0.1:${PORT}:8000" mega2-krd11-check)
+    -p "127.0.0.1:${PORT}:8000" "$KRD11_IMAGE_ID")
   test -n "$CTR_ID"
+  test "$(docker inspect -f '{{.Image}}' "$CTR_ID")" = "$KRD11_IMAGE_ID"
   CURL_OK=0
   code=000
   for _ in $(seq 1 30); do
-    code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/healthz" || true)
+    code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/healthz") || code=000
     if [ "$code" = "200" ]; then
       CURL_OK=1
       break
@@ -3313,9 +4142,22 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
   test "$code" = "200"
   curl --connect-timeout 2 --max-time 5 -fsS "http://127.0.0.1:${PORT}/api/openapi.json" | jq -e '.paths["/api/v1/cl/list"] != null'
   ```
-- [ ] `source .env.test && cargo test -p mega2 --lib config::test::test_mega_cache -- --exact`
-- [ ] `docker image inspect mega2-krd11-check --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -qx 'MEGA_CACHE_DIR=/var/lib/mega2/cache'`
-- [ ] `docker image inspect mega2-krd11-check --format '{{json .Config.Cmd}}' | grep -F -v -q '"--config"'`
+- [ ] V06 `source .env.test && cargo test -p mega2 --lib config::test::test_mega_cache -- --exact`
+- [ ] V07 `check_pin KRD11 "$KRD11_TAG" "$KRD11_IMAGE_ID" && docker image inspect "$KRD11_IMAGE_ID" --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -qx 'MEGA_CACHE_DIR=/var/lib/mega2/cache'`
+- [ ] V08 `check_pin KRD11 "$KRD11_TAG" "$KRD11_IMAGE_ID" && docker image inspect "$KRD11_IMAGE_ID" --format '{{json .Config.Cmd}}' | grep -F -v -q '"--config"'`
+- [ ] V09 `test "$(docker image inspect -f '{{.Config.User}}' "$KRD11_IMAGE_ID")" = "10001:10001"`
+- [ ] V10 `docker run --rm --network none --read-only --entrypoint /bin/sh "$KRD11_IMAGE_ID" -ec 'test -d /var/lib/mega2/cache'`，禁止覆盖数据目录。
+- [ ] V11 `test "$(docker run --rm --network none --read-only --entrypoint stat "$KRD11_IMAGE_ID" -c %u:%g /var/lib/mega2/cache)" = "10001:10001"`，禁止覆盖数据目录。
+- [ ] V12 第一轮默认启动的 `test "$code" = "200"` 对应 `/healthz`。
+- [ ] V13 第二轮 review 启动的 `test "$code" = "200"` 对应 `/healthz`。
+
+**判据规范（非计数正文）:**
+
+`EX-01` 对应 镜像内置缓存、非 root 默认启动与两种 OpenAPI 配置。下列编号分别引用本卡上方同号验收条件和验证命令。标有共用入口的项目按对应脚本内的版本、情景和断言分别判定，保留同一次运行的逐项结果。其余项目使用同号命令。禁止用脚本总体退出码代替单项结果。 执行前按下表建立仓外逐项副本，在共用脚本内每个成功断言之后插入 `printf "PASS Vnn\n" >&3`（循环按版本与场景换为本表对应编号，已有同号输出不重复）。复用断言须分别记录各判据，保留原命令及失败传播，不开启 xtrace。用 `bash -euo pipefail runner.sh 3>checks`，收集器只接收同卡固定编号行，按编号排序与本表全部 V 编号逐行 cmp，缺失、重复、意外编号或任一入口失败均拒绝。
+
+- AC　`A01`、`A02`、`A03`、`A04`、`A05`、`A06`、`A07`、`A08`、`A09`、`A10`
+- VER　`V01`、`V02`、`V03`、`V04`、`V05`、`V06`、`V07`、`V08`、`V09`、`V10`
+- VER　`V11`、`V12`、`V13`
 
 **Dependencies:** `KRD-31`
 
@@ -3345,7 +4187,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=Dockerfile 非 root 与 OpenAPI 配置鉴别; recovery=单提交 revert; complete=yes; self-contained=yes; AC=8/8; VER=8/8; landing=1; prod-files=1; scope=M; deps=KRD-31; writeset=序列化于 KRD-31; release=REL-KRD-01 plan child; split-from=N/A; exception=N/A`
+**Granularity:** `type=implementation; axis=Dockerfile 非 root 与 OpenAPI 配置鉴别; recovery=单提交 revert; complete=yes; self-contained=yes; AC=10/8@EX-01; VER=13/8@EX-01; landing=1; prod-files=1; scope=M; deps=KRD-31; writeset=序列化于 KRD-31; release=REL-KRD-01 plan child; split-from=N/A; exception=EX-01`
 
 ---
 
@@ -3369,30 +4211,43 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 - [ ] `Mst2Config.auth_token` 的类型是 `Option<secret::SecretString>`
 - [ ] `SecretString` 不新增公开 `From` 转换
-- [ ] 全仓 3 个生产文件中的 `Mst2Config.auth_token` 构造/读取点均已切换为 `SecretString`
-- [ ] 全仓 6 个跨模块测试文件中的 `Mst2Config.auth_token` 构造/读取点均已切换为 `SecretString`
-- [ ] `Debug` / 配置诊断输出自动脱敏为 `SecretString("***")` 绝不回显 token 原文
-- [ ] 使用真实配置的 `mst2.auth_token` 发起 MST2 快照接口鉴权测试与拒绝测试完全保持兼容
-- [ ] TOML 反序列化、`MEGA_MST2__AUTH_TOKEN` 覆盖与 `validate.rs` 校验保持零回归
+- [ ] `Mst2Config` 的 `Debug` 脱敏结果不含样本 token 原文
+- [ ] 真实配置的正确凭据可获准访问 MST2 快照接口
+- [ ] 配置后的 MST2 快照接口拒绝错误凭据
+- [ ] TOML `mst2.auth_token` 的反序列化值与输入一致
+- [ ] `MEGA_MST2__AUTH_TOKEN` 覆盖 TOML 原值
+- [ ] 原 `validate.rs` 对无效 token 的拒绝契约不变
+
+
+
+
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib config::model::tests::k8s_readiness_mst2_auth_token_redacted -- --exact` `(new)`
+- [ ] `source .env.test && cargo test -p mega2 --lib config::model::tests::k8s_readiness_mst2_auth_token_redacted -- --exact` `(new)` 覆盖结构体与配置诊断脱敏、TOML、env 和校验回归。
 - [ ] `source .env.test && cargo test -p mega2 --lib api::router::snapshot_router::tests::k8s_readiness_auth_token_secret -- --exact` `(new)`
 - [ ] `source .env.test && cargo test -p mega2 --lib commands::config::tests::k8s_readiness_mst2_token_literal -- --exact` `(new)`
 - [ ] `source .env.test && cargo test -p mega2 --lib ceres::snapshot::pages::tests::k8s_readiness_mst2_token_literal -- --exact` `(new)`
+- [ ] `cargo build` 无告警通过
+- [ ] `cargo build --tests` 无告警通过
+- [ ] `SecretString` 不获得新的公开 `From` 转换，以下基线差异守卫要求该类型定义文件不变。
+
+```bash
+set -euo pipefail
+libra diff --no-pager --exit-code "${PLAN_BASE:?}" -- src/config/secret.rs
+```
 
 **Dependencies:** `KRD-11`
 
 **Deliverables:** Inherited
 
-**Implementation write set:** `src/config/model.rs`、`src/config/validate.rs`、`src/api/router/snapshot_router.rs`、`src/commands/config.rs`、`src/config/reload.rs`、`src/server/http_server.rs`、`src/ceres/snapshot/pages.rs`、`src/api/router/snapshot_request_tests.rs`、`src/api/router/snapshot_content_tests.rs`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+**Implementation write set:** `src/config/model.rs`、`src/config/validate.rs`、`src/api/router/snapshot_router.rs`、`src/commands/config.rs`、`src/config/reload.rs`、`src/server/http_server.rs`、`src/ceres/snapshot/pages.rs`、`src/api/router/snapshot_request_tests.rs`、`src/api/router/snapshot_content_tests.rs`、`docs/configuration.md`、`docs/configuration.zh.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
 **Release write set:** Inherited
 
-**Files likely touched:** src/config/{model,validate,reload}.rs, src/api/router/snapshot_{router,request_tests,content_tests}.rs, src/commands/config.rs, src/server/http_server.rs, src/ceres/snapshot/pages.rs
+**Files likely touched:** src/config/{model,validate,reload}.rs, src/api/router/snapshot_{router,request_tests,content_tests}.rs, src/commands/config.rs, src/server/http_server.rs, src/ceres/snapshot/pages.rs, docs/configuration.md, docs/configuration.zh.md
 
-**Docs and compatibility impact:** `N/A`（内部类型安全脱敏升级，TOML 与环境变量外在契约不变）。
+**Docs and compatibility impact:** 同步 `docs/configuration.md` 和 `docs/configuration.zh.md`。TOML 和环境变量输入兼容。公开 Rust 字段类型从 `Option<String>` 变为 `Option<SecretString>`，调用者须显式使用 `SecretString::new` 构造，仅在鉴权边界用 `.expose_secret()` 读取，禁止记录明文。
 
 **Rollback mode:** `revert`
 
@@ -3402,7 +4257,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Performance budget:** 零运行时拷贝开销（透明新类型包装）。
 
-**Estimated scope:** `S`（2 个生产落点：`src/config`、`src/api/router`；3 个生产文件 [其余 6 个文件中的改动均位于 `#[cfg(test)]` 块，依 G-04 不计入 `prod-files`]）
+**Estimated scope:** `M`（2 个生产落点：`src/config`、`src/api/router`；3 个生产文件 [其余 6 个文件中的改动均位于 `#[cfg(test)]` 块，依 G-04 不计入 `prod-files`]）
 
 **Version increment:** `N/A`
 
@@ -3410,7 +4265,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=mst2.auth_token 升级为 SecretString 与 6 测试点同步; recovery=单提交 revert; complete=yes; self-contained=yes; AC=7/8; VER=4/8; landing=2; prod-files=3; scope=S; deps=KRD-11; writeset=序列化于 KRD-11; release=REL-KRD-01 plan child; split-from=N/A; exception=N/A`
+**Granularity:** `type=implementation; axis=mst2.auth_token 升级为 SecretString 与 6 测试点同步; recovery=单提交 revert; complete=yes; self-contained=yes; AC=8/8; VER=7/8; landing=2; prod-files=3; scope=M; deps=KRD-11; writeset=序列化于 KRD-11; release=REL-KRD-01 plan child; split-from=N/A; exception=N/A`
 
 ---
 
@@ -3433,16 +4288,39 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 **Acceptance criteria:**
 
 - [ ] `Cargo.toml` 不再依赖 `tower-sessions`
-- [ ] `src/api/mod.rs` 移除 `MemoryStore` 导入与 `FromRef` 实现
-- [ ] `src/server/http_server.rs` 移除 `SessionManagerLayer` 中间件与 `.with_secure(false)` Cookie 注入
-- [ ] `src/`、`tests/` 与 `Cargo.toml` 对 `tower_sessions|tower-sessions|SessionManagerLayer` 零命中
-- [ ] HTTP Router 在已鉴权与匿名访问场景下的路由与 OAuth 认证回归全通过
+- [ ] `src/api/mod.rs` 不再引用 `MemoryStore`
+- [ ] `src/server/http_server.rs` 不再挂载 `SessionManagerLayer`
+- [ ] 该层原有的 `.with_secure(false)` 注入消失
+- [ ] 生产代码和测试对已移除会话依赖的引用总数为零
+- [ ] 已登录用户在 handler 中可见
+- [ ] 强制登录的 extractor 拒绝匿名请求
+- [ ] OAuth OpenAPI 保留用户与预览写入路径
+
+
+
+
 
 **Verification:**
 
-- [ ] 执行三分支 `rg` 守卫验证 `tower_sessions|tower-sessions|SessionManagerLayer` 在 `src/`、`tests/`、`Cargo.toml` 严格返回退出码 `1`（0 命中）
+- [ ] 以下零命中守卫必须返回 `0`（每条 `rg` 都须为 `1`）。
+
+```bash
+set -euo pipefail
+absent() {
+  local rc=0
+  rg "$@" || rc=$?
+  test "$rc" -eq 1
+}
+absent 'tower_sessions|tower-sessions|SessionManagerLayer' src tests Cargo.toml
+absent 'MemoryStore' src/api/mod.rs
+absent '\.with_secure\(false\)' src/server/http_server.rs
+```
+
 - [ ] `source .env.test && cargo test -p mega2 --lib server::http_server::tests::k8s_readiness_no_session_layer -- --exact` `(new)`
 - [ ] `source .env.test && cargo test -p mega2 --lib api::tests::k8s_readiness_no_memory_store -- --exact` `(new)`
+- [ ] `source .env.test && cargo test -p mega2 --lib api::oauth::tests::fixed_user_session_is_visible_to_handler -- --exact`
+- [ ] `source .env.test && cargo test -p mega2 --lib api::oauth::tests::session_user_still_rejects_an_anonymous_request -- --exact`
+- [ ] `source .env.test && cargo test -p mega2 --lib server::http_server::tests::oauth_openapi_still_includes_cl_user_and_preview_writes -- --exact`
 
 **Dependencies:** `KRD-12`
 
@@ -3464,7 +4342,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Performance budget:** 减少每次请求的内存会话 Map 检查开销。
 
-**Estimated scope:** `S`（3 个落点：`Cargo.toml` 根、`src/api`、`src/server`；3 个生产文件）
+**Estimated scope:** `M`（3 个落点：`Cargo.toml` 根、`src/api`、`src/server`；3 个生产文件）
 
 **Version increment:** `N/A`
 
@@ -3472,7 +4350,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=removal; axis=移除未使用的 tower_sessions::MemoryStore 中间件; recovery=单提交 revert; complete=yes; self-contained=yes; AC=5/8; VER=3/8; landing=3; prod-files=3; scope=S; deps=KRD-12; writeset=序列化于 KRD-12; release=REL-KRD-01 plan child; split-from=N/A; exception=N/A`
+**Granularity:** `type=removal; axis=移除未使用的 tower_sessions::MemoryStore 中间件; recovery=单提交 revert; complete=yes; self-contained=yes; AC=8/8; VER=6/8; landing=3; prod-files=3; scope=M; deps=KRD-12; writeset=序列化于 KRD-12; release=REL-KRD-01 plan child; split-from=N/A; exception=N/A`
 
 ---
 
@@ -3613,7 +4491,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** **聚焦 `.github/workflows/docker.yml` 的制品生成与平台核验（`actions/upload-artifact` 策略、`mono-engine-deploy.yml` 完整 SHA 与 `actionlint` 拆至 `KRD-41`）。** 修改 [`.github/workflows/docker.yml`](../../.github/workflows/docker.yml#L236-L245) 在构建并推送多架构 manifest list 后，将 `${REGISTRY_IMAGE}@sha256:<64hex>`（单一物理行、匹配 `^[^[:space:]]+/mega2@sha256:[0-9a-f]{64}$`）写入 `mega2-manifest-digest.txt`，生成 `mega2-manifest-metadata.json`（含准确 6 个字段：`repo: "gitmono-dev/mega2"`、`workflow: ".github/workflows/docker.yml"`、`ref: "${{ github.ref_name }}"`、`head_sha: "${{ github.sha }}"`、`run_id: "${{ github.run_id }}"`、`run_attempt: "${{ github.run_attempt }}"`），并将不可变 digest 输出至 `GITHUB_STEP_SUMMARY`。调用 `docker buildx imagetools inspect` 分别断言 `linux/amd64` 与 `linux/arm64` 两份平台清单存在。
+**Description:** **聚焦 `.github/workflows/docker.yml` 的制品生成与平台核验（`actions/upload-artifact` 策略、`mono-engine-deploy.yml` 完整 SHA 与 `actionlint` 拆至 `KRD-41`）。** 修改 [`.github/workflows/docker.yml`](../../.github/workflows/docker.yml#L236-L245) 在构建并推送多架构 manifest list 后，将 `${REGISTRY_IMAGE}@sha256:<64hex>`（单一物理行、匹配 `^[^[:space:]]+/mega2@sha256:[0-9a-f]{64}$`）写入 `mega2-manifest-digest.txt`，生成 `mega2-manifest-metadata.json`（含准确 6 个字段：`repo: "gitmono-dev/mega2"`、`workflow: ".github/workflows/docker.yml"`、`ref: "${{ github.ref_name }}"`、`head_sha: "${{ github.sha }}"`、`run_id: "${{ github.run_id }}"`、`run_attempt: "${{ github.run_attempt }}"`），并将不可变 digest 输出至 `GITHUB_STEP_SUMMARY`。调用 `docker buildx imagetools inspect` 分别断言 `linux/amd64` 与 `linux/arm64` 两份平台清单存在。 保留发布步骤原有架构核验。另在 `jobs.docker.steps` 增加独立的 `id: verify_manifest` 步骤，紧接发布步骤、先于制品上传，以已解析的不可变 digest 为 `$immutable`，使用下述精确检查行，`set -euo pipefail`，任一平台缺失立即失败。
 
 **Out of scope:** Inherited；attempt artifact 上传名/`retention-days`/`if-no-files-found`/`path`、`mono-engine-deploy.yml` 完整 `${GITHUB_SHA}`、`AGENTS.md` 边界与 `actionlint` 归 `KRD-41`。
 
@@ -3621,7 +4499,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 | 事实 | 证据 |
 |---|---|
-| `.github/workflows/docker.yml:236-245` 仅印出检查而不导出标准 digest、metadata JSON 与架构校验 | `.github/workflows/docker.yml:236-245` |
+| `.github/workflows/docker.yml:236-245` 已按版本标签核对两个架构，但未导出标准 digest、metadata JSON 或按该不可变 digest 再验 | `.github/workflows/docker.yml:236-245` |
 
 **Acceptance criteria:**
 
@@ -3667,24 +4545,68 @@ if ".github/workflows/docker.yml" not in raw or "gitmono-dev/mega2" not in raw:
 print("METADATA_FIELDS_OK")
 ```
 
-- [ ] `docker.yml` 使用 `docker buildx imagetools inspect` 检查 `linux/amd64` 清单：
+- [ ] 解析真实 `jobs.docker.steps`，核对不可变 digest 对 `linux/amd64` 的校验。删除新步骤必须拒绝，缺平台样本必须失败。
 
 ```python
-import pathlib
-d = pathlib.Path(".github/workflows/docker.yml").read_text()
-if "docker buildx imagetools inspect" not in d or "linux/amd64" not in d:
-    raise SystemExit("missing imagetools linux/amd64 check")
-print("ARCH_AMD64_OK")
+import json, pathlib, subprocess, yaml
+steps = yaml.safe_load(pathlib.Path(".github/workflows/docker.yml").read_text())["jobs"]["docker"]["steps"]
+def valid(seq):
+    ids = [i for i,s in enumerate(seq) if s.get("id") == "verify_manifest"]
+    if len(ids) != 1 or ids[0] == 0:
+        return False
+    k = ids[0]
+    check = seq[k]
+    if "docker buildx imagetools create" not in seq[k-1].get("run","") or any(a in check for a in ("if","continue-on-error")):
+        return False
+    if any("actions/upload-artifact" in s.get("uses","") for s in seq[:k]):
+        return False
+    lines = [s.strip() for s in check["run"].splitlines()]
+    exact = 'docker buildx imagetools inspect --raw "$immutable" | jq -e \'[.manifests[] | select(.platform.os == "linux") | .platform.architecture] | sort == ["amd64", "arm64"]\''
+    return "set -euo pipefail" in lines and exact in lines and lines.index("set -euo pipefail") < lines.index(exact)
+if not valid(steps) or valid([s for s in steps if s.get("id") != "verify_manifest"]):
+    raise SystemExit("manifest step structure or deletion control failed")
+for arches, status in [(["amd64","arm64"],0),([a for a in ["amd64","arm64"] if a != "amd64"],1)]:
+    sample = {"manifests":[{"platform":{"os":"linux","architecture":a}} for a in arches]}
+    rc = subprocess.run(["jq","-e",'[.manifests[] | select(.platform.os == "linux") | .platform.architecture] | sort == ["amd64", "arm64"]'],input=json.dumps(sample),text=True).returncode
+    if rc != status:
+        raise SystemExit("unexpected platform verdict")
+print("amd64 verified")
+
+
+
+
 ```
 
-- [ ] `docker.yml` 使用 `docker buildx imagetools inspect` 检查 `linux/arm64` 清单：
+- [ ] 解析真实 `jobs.docker.steps`，核对不可变 digest 对 `linux/arm64` 的校验。删除新步骤必须拒绝，缺平台样本必须失败。
 
 ```python
-import pathlib
-d = pathlib.Path(".github/workflows/docker.yml").read_text()
-if "docker buildx imagetools inspect" not in d or "linux/arm64" not in d:
-    raise SystemExit("missing imagetools linux/arm64 check")
-print("ARCH_ARM64_OK")
+import json, pathlib, subprocess, yaml
+steps = yaml.safe_load(pathlib.Path(".github/workflows/docker.yml").read_text())["jobs"]["docker"]["steps"]
+def valid(seq):
+    ids = [i for i,s in enumerate(seq) if s.get("id") == "verify_manifest"]
+    if len(ids) != 1 or ids[0] == 0:
+        return False
+    k = ids[0]
+    check = seq[k]
+    if "docker buildx imagetools create" not in seq[k-1].get("run","") or any(a in check for a in ("if","continue-on-error")):
+        return False
+    if any("actions/upload-artifact" in s.get("uses","") for s in seq[:k]):
+        return False
+    lines = [s.strip() for s in check["run"].splitlines()]
+    exact = 'docker buildx imagetools inspect --raw "$immutable" | jq -e \'[.manifests[] | select(.platform.os == "linux") | .platform.architecture] | sort == ["amd64", "arm64"]\''
+    return "set -euo pipefail" in lines and exact in lines and lines.index("set -euo pipefail") < lines.index(exact)
+if not valid(steps) or valid([s for s in steps if s.get("id") != "verify_manifest"]):
+    raise SystemExit("manifest step structure or deletion control failed")
+for arches, status in [(["amd64","arm64"],0),([a for a in ["amd64","arm64"] if a != "arm64"],1)]:
+    sample = {"manifests":[{"platform":{"os":"linux","architecture":a}} for a in arches]}
+    rc = subprocess.run(["jq","-e",'[.manifests[] | select(.platform.os == "linux") | .platform.architecture] | sort == ["amd64", "arm64"]'],input=json.dumps(sample),text=True).returncode
+    if rc != status:
+        raise SystemExit("unexpected platform verdict")
+print("arm64 verified")
+
+
+
+
 ```
 
 **Dependencies:** `KRD-49`
@@ -3814,19 +4736,19 @@ if "release-gate" not in pathlib.Path("AGENTS.md").read_text():
 print("AGENTS_BOUNDARY_OK")
 ```
 
-- [ ] `actionlint .github/workflows/docker.yml .github/workflows/mono-engine-deploy.yml`
+- [ ] `actionlint .github/workflows/docker.yml .github/workflows/mono-engine-deploy.yml`（保留生产 `queue: max`。若 v1.7.12 仅报该字段未知，记录原始失败及工具版本，改用已核实增加 queue 语法检查的构建在两份未修改的源文件执行同一命令。可使用 v1.7.12 加上游 PR 654 的变更，记录源码、变更与工具摘要，验证非法枚举及 cancel-in-progress 冲突均失败。不得忽略诊断或删改字段以通过验收。）
 
 **Dependencies:** `KRD-15`
 
 **Deliverables:** Inherited
 
-**Implementation write set:** `.github/workflows/docker.yml`、`.github/workflows/mono-engine-deploy.yml`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+**Implementation write set:** `.github/workflows/docker.yml`、`.github/workflows/mono-engine-deploy.yml`、`docs/deployment.zh.md`、`docs/deployment.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
 **Release write set:** Inherited
 
-**Files likely touched:** .github/workflows/docker.yml, .github/workflows/mono-engine-deploy.yml
+**Files likely touched:** .github/workflows/docker.yml, .github/workflows/mono-engine-deploy.yml, docs/deployment.zh.md, docs/deployment.md
 
-**Docs and compatibility impact:** 无需新增文档，`KRD-15` 已同步运维 digest 部署指南。
+**Docs and compatibility impact:** 在 `docs/deployment.zh.md`、`docs/deployment.md` 注明按 run attempt 找到本次摘要工件、留存期和主分支完整 SHA 镜像的用途。
 
 **Rollback mode:** `revert`
 
@@ -3848,15 +4770,145 @@ print("AGENTS_BOUNDARY_OK")
 
 ---
 
+### Task KRD-57: 安装器适配有升级任务的官方模板
+
+**Task type:** `implementation`
+
+**Lifecycle / Acceptance:** `pending` / `空`
+
+**Description:** 仅在 DEP-KRD-04 独占窗口变更安装器。mode_of_csv 接受现有 storage 与 megaui 两组必需服务，允许新增 mega2-data-migrate 与 mega2-snowflake-cutover，拒绝缺必需项、未知项与重复项。自测比较默认渲染与扣除 profile 服务的文本清单，另用 upgrade profile 核对完整清单。旧版本模板与内置新模板夹具都测试。覆盖渲染仅指向实际存在的服务，不在旧模板凭空引入空服务。自定义参数须同时替换挂载和全部消费者连接，包括初始化与割接、host 与 bridge 网络。配置 web 端口同步处理 MEGA_COLLAB_AUTHZ_URL 的服务地址和网络语义。旧稿模板、下载模板、带 upgrade profile 的新模板分别验证。KRD-25、33、27、34、19、44 逐卡继承本卡两个自测，在自己的真实模板上继续检查。
+
+**Out of scope:** Inherited
+
+**Current evidence:**
+
+| 事实 | 证据 |
+|---|---|
+| mode_of_csv 使用固定字符串识别服务，升级 profile 与自定义覆盖未纳入 | `deploy-local.sh` |
+
+**Acceptance criteria:**
+
+- [ ] 四份现有根模板的模式识别不变
+- [ ] 增加迁移和割接服务后仍能识别模式
+- [ ] 服务集合错误时拒绝
+- [ ] 默认和升级 profile 的有效清单与各自渲染一致
+- [ ] 应用与割接使用同一规范 PG 身份
+- [ ] 应用与割接使用同一 Redis 端点
+- [ ] 自定义目录供迁移和应用共同使用
+- [ ] 改变 Web 端口后协作鉴权连接正确的 Web 服务
+
+**Verification:**
+
+- [ ] `./deploy-local.sh --self-test`
+- [ ] `./deploy-local.sh --self-test-gateway`
+- [ ] `bash tests/k8s_installer_templates.sh`（用旧版及构造的新模板分别渲染，含非默认端口、URL 路径及数据目录）
+
+**Dependencies:** `KRD-41`、`DEP-KRD-04`
+
+**Deliverables:** 安装器适配有升级任务的官方模板与回归验证。
+
+**Implementation write set:** `deploy-local.sh`、`tests/k8s_installer_templates.sh`、`docs/deployment.zh.md`、`docs/deployment.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+
+**Release write set:** Inherited
+
+**Files likely touched:** deploy-local.sh, tests/k8s_installer_templates.sh, docs/deployment.zh.md, docs/deployment.md
+
+**Docs and compatibility impact:** `docs/deployment.zh.md`、`docs/deployment.md` 同卡说明安装器模板识别、端口与数据路径映射。
+
+**Rollback mode:** `revert`
+
+**Migration and rollback:** 本地窗口内回退本卡时同步停用下游消费者，已发布后只做前滚修复。保留高水位。退回旧分配器前执行完整停机割接。
+
+**Security and privacy:** 日志不记录凭据、原始标识符或消息正文。
+
+**Performance budget:** 仅在渲染时检查。
+
+**Estimated scope:** `M`（1 个生产落点，1 个生产文件）
+
+**Version increment:** `N/A`
+
+**Release boundary:** `plan release child of REL-KRD-01`
+
+**C/D coverage from:** `KRD-17`
+
+**Granularity:** `type=implementation; axis=安装器适配有升级任务的官方模板; recovery=单提交 revert; complete=yes; self-contained=yes; AC=8/8; VER=3/8; landing=1; prod-files=1; scope=M; deps=KRD-41,DEP-KRD-04; writeset=序列化于 KRD-41; release=REL-KRD-01 plan child; split-from=KRD-53; exception=N/A`
+
+---
+
+### Task KRD-58: 分配域 Redis 持久化配置与重启恢复
+
+**Task type:** `implementation`
+
+**Lifecycle / Acceptance:** `pending` / `空`
+
+**Description:** 将 KRD-31 持久化前提落到四份官方根模板。旧桥接模板由 KRD-54 承接同一恢复协议。保持原有数据卷与网络，Redis 启动参数包含 `--appendonly yes --appendfsync always --maxmemory-policy noeviction`。旧 RDB 必须先在原实例在线启 AOF，核对 INFO persistence 重写完成且无错误、备份和校验后才能更换持久命令，禁止自动拿空 AOF 覆盖 RDB。升级期间停止旧签发者。测试脚本逐份读取 compose config --format json 的有效 redis image、command、volume，核实命名卷数据目标。按各模板渲染出的原命令在单独命名空间启动相同版本私有实例并挂本次创建的专用卷，禁止复用宿主端口或生产卷。执行 CONFIG GET appendonly appendfsync maxmemory-policy 并强断言三项。在旧 RDB 哨兵行上完成在线转 AOF，运行真实 KRD-31 迁移割接与签发，记录代号、run_id 与上界，停止应用并重启同一卷，复核哨兵和 HWM 均保留且 run_id 更换。旧 v2 普通启动和普通确认拒绝，再用受控上界和显式恢复命令，在原有隔离 PG 重新签发，验证首个逻辑毫秒严格大于恢复上界及哨兵未变。实例和卷先查重和标记唯一归属，退出时仅清理由本次创建者持有的资源。
+
+**Out of scope:** Inherited
+
+**Current evidence:**
+
+| 事实 | 证据 |
+|---|---|
+| 卷持久化不保证每次租约预留都已落盘 | `linux-megaui-compose.yml`、`linux-storage-only-compose.yml`、`macos-orbstack-megaui-compose.yml`、`macos-orbstack-storage-only-compose.yml` |
+
+**Acceptance criteria:**
+
+- [ ] 四份根模板 Redis 数据目录仍由持久卷承载
+- [ ] 运行实例 AOF 已开启
+- [ ] 运行实例逐次刷盘
+- [ ] 运行实例禁止驱逐
+- [ ] RDB 转 AOF 后重启保留历史哨兵
+- [ ] 旧代重启不能签发
+- [ ] 显式恢复后签发跨过历史上界
+
+**Verification:**
+
+- [ ] `cargo build`
+- [ ] `source .env.test && bash tests/k8s_redis_persistence.sh`（逐份执行上述真实迁移与恢复及 CONFIG GET）
+- [ ] `./deploy-local.sh --self-test`
+- [ ] `./deploy-local.sh --self-test-gateway`
+
+**Dependencies:** `KRD-57`
+
+**Deliverables:** 分配域 Redis 持久化配置与重启恢复与回归验证。
+
+**Implementation write set:** `linux-megaui-compose.yml`、`linux-storage-only-compose.yml`、`macos-orbstack-megaui-compose.yml`、`macos-orbstack-storage-only-compose.yml`、`tests/k8s_redis_persistence.sh`、`docs/deployment.zh.md`、`docs/deployment.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+
+**Release write set:** Inherited
+
+**Files likely touched:** linux-megaui-compose.yml, linux-storage-only-compose.yml, macos-orbstack-megaui-compose.yml, macos-orbstack-storage-only-compose.yml, tests/k8s_redis_persistence.sh, docs/deployment.zh.md, docs/deployment.md
+
+**Docs and compatibility impact:** `docs/deployment.zh.md`、`docs/deployment.md` 同卡说明既有 RDB 卷安全迁移、单写主、重启拒签和显式手工恢复。
+
+**Rollback mode:** `revert`
+
+**Migration and rollback:** 本地窗口内回退本卡时同步停用下游消费者，已发布后只做前滚修复。保留高水位。退回旧分配器前执行完整停机割接。
+
+**Security and privacy:** 日志不记录凭据、原始标识符或消息正文。
+
+**Performance budget:** 仅分配和续租路径受刷盘影响，记录续租及刷盘耗时。
+
+**Estimated scope:** `M`（4 个生产落点，4 个生产文件）
+
+**Version increment:** `N/A`
+
+**Release boundary:** `plan release child of REL-KRD-01`
+
+**C/D coverage from:** `KRD-17`
+
+**Granularity:** `type=implementation; axis=分配域 Redis 持久化配置与重启恢复; recovery=单提交 revert; complete=yes; self-contained=yes; AC=7/8; VER=4/8; landing=4; prod-files=4; scope=M; deps=KRD-57; writeset=序列化于 KRD-57; release=REL-KRD-01 plan child; split-from=KRD-25; exception=N/A`
+
+---
+
 ### Task KRD-29: 运行期数据目录写访问预检、候选重编与宿主绑定验证
 
 **Task type:** `implementation`
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** **自 `KRD-25` 拆出，位于 Phase 2、`KRD-15` 之后、`KRD-32` 之前。** 本卡聚焦运行期数据目录写入预检，将 `vault.core_key_path` 符号链接预检、双语运维文档与 K8s `..data` Secret 挂载验证拆至下一卡 `KRD-32`（G-01/G-03）。在 [`src/commands/service/mod.rs`](../../src/commands/service/mod.rs#L39-L115) 实现基于当前进程运行 UID/GID **实际文件系统写访问能力** 的启动预检——**严禁**把文件或目录所有权 UID 作为拦截条件。对已配置的写数据目录（`/var/lib/mega2` 或 `base_dir` / `MEGA_BASE_DIR`）执行可写访问探针（`access(W_OK)` 或临时文件写删探针），**仅**在内核返回 `EACCES` 或 `EPERM` 时 fail-closed 报错并输出宿主目录修复提示 `chown -R 10001:10001 <host-data-dir>`（覆盖 `deploy-local.sh` 的 `MEGA2_DATA_DIR` / `MEGA2_MEGA2_DATA_DIR` 绑定场景），绝不拒绝群组 `0:10001 2775` 等合法非 root 属主目录，且不修改 `deploy-local.sh`。代码改动落盘后重编候选镜像 `mega2-krd25-check` 并验证其镜像 ID 严格不同于 `v0.45.10` 前代 `docker.io/genedna/mega2@sha256:dab45465c5c1f975811b9243f6480af5ef8cc6f5fef75086988037b0ab3ab183`。容器验收遵循 `M6-01` 契约：先 `CREATE DATABASE` 置 `CREATED_DB=1` 后再拉起每轮专属临时 Redis 容器 `$RD_CTR`（`CREATED_RD=1`，零 `FLUSHDB`）。
+**Description:** **自 `KRD-25` 拆出，位于 Phase 2、`KRD-58` 之后、`KRD-32` 之前。** 本卡聚焦运行期数据目录写入预检，将 `vault.core_key_path` 符号链接预检、双语运维文档与 K8s `..data` Secret 挂载验证拆至下一卡 `KRD-32`（G-01/G-03）。在 [`src/commands/service/mod.rs`](../../src/commands/service/mod.rs#L39-L115) 实现基于当前进程运行 UID/GID **实际文件系统写访问能力** 的启动预检——**严禁**把文件或目录所有权 UID 作为拦截条件。对已配置的写数据目录（`/var/lib/mega2` 或 `base_dir` / `MEGA_BASE_DIR`）执行可写访问探针（`access(W_OK)` 或临时文件写删探针），**仅**在内核返回 `EACCES` 或 `EPERM` 时 fail-closed 报错并输出宿主目录修复提示 `chown -R 10001:10001 <host-data-dir>`（覆盖 `deploy-local.sh` 的 `MEGA2_DATA_DIR` / `MEGA2_MEGA2_DATA_DIR` 绑定场景），绝不拒绝群组 `0:10001 2775` 等合法非 root 属主目录，且不修改 `deploy-local.sh`。代码改动落盘后重编候选镜像 `KRD29_IMAGE_ID` 并验证其镜像 ID 严格不同于 `v0.45.10`、`v0.45.12` 两份前代镜像（脚本固定两个摘要）。`v0.45.10` 前代 `docker.io/genedna/mega2@sha256:dab45465c5c1f975811b9243f6480af5ef8cc6f5fef75086988037b0ab3ab183`。容器验收遵循 `M6-01` 契约：先 `CREATE DATABASE` 置 `CREATED_DB=1` 后再拉起每轮专属临时 Redis 容器 `$RD_CTR`（`CREATED_RD=1`，零 `FLUSHDB`）。 权限断言使用 Linux 原生 bind 语义。仅在探针已实测 UID 10001 不能写入 root:root 0700 且改属主后可写时允许本地虚拟化后端，映射导致行为不符须转 Linux 原生宿主重跑。清理在本轮专属目录内用一次性容器还原属主。
 
-**Out of scope:** Inherited；`vault.core_key_path` 解析符号链接只读预检、K8s `0:10001` Secret `..data` 挂载与双语运维文档归下一卡 `KRD-32`；五份 Compose 卷迁移归 `KRD-25`、`KRD-33`、`KRD-27`、`KRD-34`；不修改 `deploy-local.sh` 与 `docs/plan/plan-20261212-deploy-local.md`。
+**Out of scope:** Inherited；`vault.core_key_path` 解析符号链接只读预检、K8s `0:10001` Secret `..data` 挂载与双语运维文档归下一卡 `KRD-32`；六份 Compose 卷迁移归 `KRD-25`、`KRD-33`、`KRD-53`、`KRD-54`、`KRD-60`、`KRD-27`、`KRD-34`；不修改 `deploy-local.sh` 与 `docs/plan/plan-20261212-deploy-local.md`。
 
 **Current evidence:**
 
@@ -3866,51 +4918,63 @@ print("AGENTS_BOUNDARY_OK")
 
 **Acceptance criteria:**
 
-- [ ] `src/commands/service/mod.rs` 启动服务前对配置数据目录执行实际可写访问探测
-- [ ] `src/commands/service/mod.rs` 仅在内核返回 `EACCES` 或 `EPERM` 时 fail-closed 报错退出
-- [ ] `src/commands/service/mod.rs` 在写预检拒绝时输出 `chown -R 10001:10001` 修复提示
-- [ ] `src/commands/service/mod.rs` 不因所有权 UID 拒绝 `0:10001` 等合法群组可写目录
-- [ ] 宿主绑定目录设为 `0700`（UID `0:0`）时，重编候选 `mega2-krd25-check` 在 `timeout 60` 内非零非超时退出
-- [ ] 宿主绑定 `EACCES` 失败日志明确打印 `chown -R 10001:10001`
-- [ ] 对绑定目录执行 `chown -R 10001:10001` 割接后候选 `mega2-krd25-check` `/readyz` 返回 `200`
-- [ ] 宿主绑定目录属主修复割接完成后 `core_key.json` SHA-256 哈希与割接前完全一致
+- [ ] A01 `src/commands/service/mod.rs` 启动服务前对配置数据目录执行实际可写访问探测
+- [ ] A02 `src/commands/service/mod.rs` 仅在内核返回 `EACCES` 或 `EPERM` 时 fail-closed 报错退出
+- [ ] A03 `src/commands/service/mod.rs` 在写预检拒绝时输出 `chown -R 10001:10001` 修复提示
+- [ ] A04 `src/commands/service/mod.rs` 不因所有权 UID 拒绝 `0:10001` 等合法群组可写目录
+- [ ] A05 `v0.45.10` 前代夹具：宿主绑定目录设为 `0700`（UID `0:0`）时，重编候选 `KRD29_IMAGE_ID` 退出码非零。
+- [ ] A06 `v0.45.10` 前代夹具：宿主绑定目录设为 `0700`（UID `0:0`）时，重编候选 `KRD29_IMAGE_ID` 未命中 `timeout 60` 的 124 超时退出码。
+- [ ] A07 `v0.45.12` 前代夹具：宿主绑定目录设为 `0700`（UID `0:0`）时，重编候选 `KRD29_IMAGE_ID` 退出码非零。
+- [ ] A08 `v0.45.12` 前代夹具：宿主绑定目录设为 `0700`（UID `0:0`）时，重编候选 `KRD29_IMAGE_ID` 未命中 `timeout 60` 的 124 超时退出码。
+- [ ] A09 `v0.45.10` 前代夹具：宿主绑定 `EACCES` 失败日志明确打印 `chown -R 10001:10001`
+- [ ] A10 `v0.45.12` 前代夹具：宿主绑定 `EACCES` 失败日志明确打印 `chown -R 10001:10001`
+- [ ] A11 `v0.45.10` 前代夹具：对绑定目录执行 `chown -R 10001:10001` 割接后候选 `KRD29_IMAGE_ID` `/readyz` 返回 `200`
+- [ ] A12 `v0.45.12` 前代夹具：对绑定目录执行 `chown -R 10001:10001` 割接后候选 `KRD29_IMAGE_ID` `/readyz` 返回 `200`
+- [ ] A13 `v0.45.10` 前代夹具：宿主绑定目录属主修复割接完成后 `core_key.json` SHA-256 哈希与割接前完全一致
+- [ ] A14 `v0.45.12` 前代夹具：宿主绑定目录属主修复割接完成后 `core_key.json` SHA-256 哈希与割接前完全一致
 
 **Verification:**
 
-- [ ] `docker build --build-arg MEGA2_CARGO_FEATURES="" -t mega2-krd25-check .`
-- [ ] `source .env.test && cargo test -p mega2 --lib commands::service::tests::k8s_readiness_preflight_access_not_uid -- --exact` `(new)`
-- [ ] 宿主绑定 `EACCES` 失败诊断控制（先 `CREATE DATABASE` 置 `CREATED_DB=1` 后拉起临时 Redis，`0700` 属它用户后候选在 `timeout 60` 内非零非 `124` 退出并打印 `chown -R 10001:10001`）：
+- [ ] V01 `build_pin mega2-krd29 KRD29 --build-arg MEGA2_CARGO_FEATURES="" .`，立即将 `KRD29_IMAGE_ID` 写入本卡验证证据。
+- [ ] V02 `pin_controls`：预占标签阻断构建。
+- [ ] V03 `pin_controls`：构建失败不签发 tag 文件。
+- [ ] V04 `pin_controls`：替换 tag/ID 被拒绝。
+- [ ] V05 `pin_controls`：缺失记录被拒绝。
+- [ ] V06 `pin_controls`：记录权限漂移被拒绝。
+- [ ] V07 `pin_controls`：实际镜像漂移被拒绝。
+- [ ] V08 `pin_controls`：拒绝删除已漂移的镜像。
+- [ ] V09 `source .env.test && cargo test -p mega2 --lib commands::service::tests::k8s_readiness_preflight_access_not_uid -- --exact` `(new)`
+- [ ] V10 HOST-REJECT v0.45.10 拒绝进程非零退出。
+- [ ] V11 HOST-REJECT v0.45.10 拒绝进程无超时。
+- [ ] V12 HOST-REJECT v0.45.10 诊断含属主修复命令。
+- [ ] V13 HOST-REJECT v0.45.10 并行轮询受阻候选直至退出，未观察到 200。
+- [ ] V14 HOST-REJECT v0.45.12 拒绝进程非零退出。
+- [ ] V15 HOST-REJECT v0.45.12 拒绝进程无超时。
+- [ ] V16 HOST-REJECT v0.45.12 诊断含属主修复命令。
+- [ ] V17 HOST-REJECT v0.45.12 并行轮询受阻候选直至退出，未观察到 200。
+
+`HOST-REJECT` 共用入口。宿主绑定 `EACCES` 失败诊断控制（先 `CREATE DATABASE` 置 `CREATED_DB=1` 后拉起临时 Redis，`0700` 属它用户后候选在 `timeout 60` 内非零非 `124` 退出并打印 `chown -R 10001:10001`）：
 
 ```bash
 set -euo pipefail
-assert_docker_absent() {
-  local kind="$1" name="$2" out rc
-  set +e
-  out=$(docker "$kind" inspect "$name" 2>&1)
-  rc=$?
-  set -e
-  if [ "$rc" -eq 0 ]; then
-    echo "FAIL: pre-existing ${kind} ${name}" >&2
-    exit 1
-  fi
-  if grep -Eiq 'Cannot connect to the Docker daemon|Is the docker daemon running|dial unix|connection refused|permission denied|error during connect' <<<"$out"; then
-    echo "FAIL: docker transport/daemon error inspecting ${kind} ${name} (rc=${rc}): ${out}" >&2
-    exit 1
-  fi
-  if ! grep -Eiq "(No such ${kind}|${kind} .* not found|Error: No such object:)" <<<"$out"; then
-    echo "FAIL: unexpected docker ${kind} inspect error for ${name} (rc=${rc}): ${out}" >&2
-    exit 1
-  fi
-}
+for PRE_IMG in docker.io/genedna/mega2@sha256:dab45465c5c1f975811b9243f6480af5ef8cc6f5fef75086988037b0ab3ab183 docker.io/genedna/mega2@sha256:a4fd7f812d1c6d388df7b82271ff4b0dad61814df24254beab24e6439b82525f; do
+(
+set -euo pipefail
+printf "upgrade base %s\n" "$PRE_IMG"
+
 source .env.test
-docker compose -f docker/docker-compose.test.yml up -d --wait postgres
-PRE_IMG="docker.io/genedna/mega2@sha256:dab45465c5c1f975811b9243f6480af5ef8cc6f5fef75086988037b0ab3ab183"
+docker compose -p "${MEGA2_IT_PROJECT:?}" -f docker/docker-compose.test.yml up -d --wait postgres
+
 docker image inspect "$PRE_IMG" >/dev/null 2>&1 || docker pull "$PRE_IMG" >/dev/null
 PRE_IMG_ID=$(docker image inspect -f '{{.Id}}' "$PRE_IMG")
-POST_IMG_ID=$(docker image inspect -f '{{.Id}}' mega2-krd25-check)
+POST_KEY=KRD29
+POST_TAG="$KRD29_TAG"
+POST_IMG_ID="$KRD29_IMAGE_ID"
+check_pin KRD29 "$POST_TAG" "$POST_IMG_ID"
 test "$PRE_IMG_ID" != "$POST_IMG_ID"
 PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
-RUN_ID="$$-$(date +%s)-$RANDOM"
+RUN_ID=$(fixture_nonce)
+DB_RESERVED=0
 DB="krd29_bf_${RUN_ID//-/_}"
 PRE="mega2-krd29-bf-pre-${RUN_ID}"
 POST="mega2-krd29-bf-post-${RUN_ID}"
@@ -3918,26 +4982,78 @@ RD_CTR="krd29-bf-redis-${RUN_ID}"
 CREATED_DB=0
 RD_ID=""
 PRE_ID=""
+HOST="" WORKDIR=""
+
+
+
+
+
+remove_fixture() {
+  local id="$1" left
+  [ -n "$id" ] || return 0
+  [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
+  docker rm -fv "$id" >/dev/null || return 1
+  left=$(docker container ls -aq --no-trunc --filter "id=$id") || return 1
+  [ -z "$left" ]
+}
+cleanup() {
+  local rc=$? failed=0 remaining kind cid
+  trap - EXIT
+  set +e
+  trap "" INT TERM HUP
+  fixture_cleanup "$RUN_ID" || failed=1
+
+
+
+
+
+
+  if [ "$DB_RESERVED" -eq 1 ]; then
+    docker exec "$PG_CID" psql -X -v ON_ERROR_STOP=1 -U mega2 -d postgres -c "DROP DATABASE IF EXISTS \"$DB\" WITH (FORCE);" >/dev/null || failed=1
+    remaining=$(docker exec "$PG_CID" psql -XAt -v ON_ERROR_STOP=1 -U mega2 -d postgres -c "SELECT count(*) FROM pg_database WHERE datname='$DB'") || failed=1
+    [ "$remaining" = 0 ] || failed=1
+  fi
+  for owned_dir in "$HOST"; do
+    if [ -d "$owned_dir" ] && [ ! -L "$owned_dir" ]; then
+      docker run --rm --network none --user 0:0 --entrypoint /bin/chown \
+        --mount "type=bind,source=$owned_dir,target=/owned" "$KRD29_IMAGE_ID" \
+        -Rh "$(id -u):$(id -g)" /owned || failed=1
+    fi
+  done
+  rm -rf "$WORKDIR" "$HOST" || failed=1
+  if [ "$failed" -ne 0 ]; then
+    echo "fixture cleanup failed for $RUN_ID" >&2
+    if [ "$rc" -eq 0 ]; then rc=1; fi
+  fi
+  exit "$rc"
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
 HOST="$(mktemp -d)"
 WORKDIR="$(mktemp -d)"
 CFG="$WORKDIR/config.toml"
 ENV_FILE="$WORKDIR/env"
-PG_CID=$(docker compose -f docker/docker-compose.test.yml ps -q postgres)
+PG_CID=$(docker compose -p "${MEGA2_IT_PROJECT:?}" -f docker/docker-compose.test.yml ps -q postgres)
 NET=$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' "$PG_CID")
-cleanup() {
-  if [ -n "${PRE_ID:-}" ]; then docker rm -f "$PRE_ID" >/dev/null 2>&1 || true; fi
-  if [ -s "$WORKDIR/post.cid" ]; then docker rm -f "$(cat "$WORKDIR/post.cid")" >/dev/null 2>&1 || true; fi
-  if [ -n "${RD_ID:-}" ]; then docker rm -f "$RD_ID" >/dev/null 2>&1 || true; fi
-  if [ "${CREATED_DB:-0}" -eq 1 ]; then
-    docker exec "$PG_CID" psql -U mega2 -d postgres -c "DROP DATABASE IF EXISTS \"$DB\" WITH (FORCE);" >/dev/null 2>&1 || true
-  fi
-  rm -rf "$WORKDIR" "$HOST"
-}
-trap cleanup EXIT
-docker exec "$PG_CID" psql -U mega2 -d postgres -c "CREATE DATABASE \"$DB\";" >/dev/null
+fixture_database
 CREATED_DB=1
 assert_docker_absent container "$RD_CTR"
-RD_ID=$(docker run -d --name "$RD_CTR" --network "$NET" redis:8.10.1-alpine3.23)
+RD_ID=$(docker run --label "krd.fixture=$RUN_ID" -d --name "$RD_CTR" --network "$NET" --tmpfs /data:rw,size=128m redis:8.10.1-alpine3.23 redis-server --appendonly yes --appendfsync always --maxmemory-policy noeviction)
 test -n "$RD_ID"
 rd_ok=0
 for _ in $(seq 1 30); do
@@ -3947,73 +5063,118 @@ done
 test "$rd_ok" -eq 1
 python3 -c 'import os, re, pathlib, sys; pg = re.sub(r"@[^/]+/[^?]+", "@postgres:5432/" + sys.argv[1], os.environ["MEGA_DATABASE__DB_URL"]); rd = "redis://" + sys.argv[3] + ":6379/0"; pathlib.Path(sys.argv[2]).write_text("MEGA_DATABASE__DB_URL="+pg+"\nMEGA_REDIS__URL="+rd+"\nMEGA_BASE_DIR=/var/lib/mega2\nMEGA_GIT__PUSH_AUTH=none\nMEGA_GIT__SSH_RECEIVE_PACK=false\nMEGA_MONOREPO__PUSH_POLICY=trunk\n")' "$DB" "$ENV_FILE" "$RD_CTR"
 sed 's#base_dir = "/tmp/.mono"#base_dir = "/var/lib/mega2"#' config/config.toml > "$CFG"
+CFG_SOURCE="$CFG"
+CFG="$WORKDIR/candidate.toml"
+cp "$CFG_SOURCE" "$CFG"
+docker run --rm --network none --user 0:0 --entrypoint /bin/sh -v "$CFG":/fixture "$POST_IMG_ID" -ec 'chown 10001:10001 /fixture; chmod 0400 /fixture'
+docker run --rm --network none --user 10001:10001 --entrypoint /bin/sh -v "$CFG":/tmp/krd-config.toml:ro "$POST_IMG_ID" -ec 'test -s /tmp/krd-config.toml; cat /tmp/krd-config.toml >/dev/null'
 assert_docker_absent container "$PRE"
-PRE_ID=$(docker run -d --name "$PRE" --user 0:0 --network "$NET" --env-file "$ENV_FILE" \
-  -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG":/tmp/krd-config.toml:ro -v "$HOST":/var/lib/mega2 \
+PRE_ID=$(docker run --label "krd.fixture=$RUN_ID" -d --name "$PRE" --user 0:0 --network "$NET" --env-file "$ENV_FILE" \
+  -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG_SOURCE":/tmp/krd-config.toml:ro -v "$HOST":/var/lib/mega2 \
   -p "127.0.0.1:${PORT}:8000" "$PRE_IMG")
 test -n "$PRE_ID"
 test "$(docker inspect -f '{{.Image}}' "$PRE_ID")" = "$PRE_IMG_ID"
 ok=0
 code=000
 for _ in $(seq 1 60); do
-  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/api/openapi.json" || true)
+  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/api/openapi.json") || code=000
   if [ "$code" = "200" ]; then ok=1; break; fi
   sleep 1
 done
 test "$ok" -eq 1
 test "$code" = "200"
-docker rm -f "$PRE_ID" >/dev/null
+remove_fixture "$PRE_ID"
 PRE_ID=""
-docker run --rm --user 0:0 --entrypoint /bin/sh -v "$HOST":/var/lib/mega2 mega2-krd25-check -c 'chmod 0600 /var/lib/mega2/vault/core_key.json; chown -R 0:0 /var/lib/mega2; chmod 0700 /var/lib/mega2'
+docker run --rm --user 0:0 --entrypoint /bin/sh -v "$HOST":/var/lib/mega2 "$KRD29_IMAGE_ID" -c 'chmod 0600 /var/lib/mega2/vault/core_key.json; chown -R 0:0 /var/lib/mega2; chmod 0700 /var/lib/mega2'
 assert_docker_absent container "$POST"
-set +e
-timeout 60 docker run --cidfile "$WORKDIR/post.cid" --name "$POST" --user 10001:10001 --network "$NET" --env-file "$ENV_FILE" \
+
+timeout 60 docker run --label "krd.fixture=$RUN_ID" --cidfile "$WORKDIR/post.cid" --name "$POST" --user 10001:10001 --network "$NET" --env-file "$ENV_FILE" \
   -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG":/tmp/krd-config.toml:ro -v "$HOST":/var/lib/mega2 \
-  -p "127.0.0.1:${PORT}:8000" mega2-krd25-check >"$WORKDIR/log" 2>&1
-rc=$?
-set -e
+  -p "127.0.0.1:${PORT}:8000" "$KRD29_IMAGE_ID" >"$WORKDIR/log" 2>&1 &
+reject_pid=$!
+observed_ready=0
+while :; do
+  code=$(curl --connect-timeout 1 --max-time 1 -s -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/readyz" || true)
+  if [ "$code" = 200 ]; then observed_ready=1; fi
+  kill -0 "$reject_pid" 2>/dev/null || break
+  sleep 0.05
+done
+rc=0
+wait "$reject_pid" || rc=$?
 test "$rc" -ne 0
 test "$rc" -ne 124
 POST_ID=$(cat "$WORKDIR/post.cid" 2>/dev/null || true)
 test -n "$POST_ID"
 test "$(docker inspect -f '{{.Image}}' "$POST_ID")" = "$POST_IMG_ID"
 grep -q 'chown -R 10001:10001' "$WORKDIR/log"
-code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/readyz" || true)
-test "$code" != "200"
+test "$observed_ready" = 0
+)
+done
 ```
 
-- [ ] 宿主绑定修复 `chown -R 10001:10001` 与割接后 UID `10001` 启动 `/readyz == 200`（先 `CREATE DATABASE` 置 `CREATED_DB=1` 后拉起临时 Redis，零 `FLUSHDB`）：
+- [ ] V18 HOST-UPGRADE v0.45.10 旧服务退出后 64 个旧版 Redis 槽均无租约。
+- [ ] V19 HOST-UPGRADE v0.45.10 无历史上界时割接进程返回 1。
+- [ ] V20 HOST-UPGRADE v0.45.10 诊断含 `snowflake_history_bound_required`。
+- [ ] V21 HOST-UPGRADE v0.45.10 拒绝后 Redis 无分配器版本键。
+- [ ] V22 HOST-UPGRADE v0.45.10 有界恢复正常退出。
+- [ ] V23 HOST-UPGRADE v0.45.10 割接返回数据库 ID。
+- [ ] V24 HOST-UPGRADE v0.45.10 该 ID 对应 allocator_version 为 v2。
+- [ ] V25 HOST-UPGRADE v0.45.10 代号是非零规范 UUID。
+- [ ] V26 HOST-UPGRADE v0.45.10 代号与割接回执匹配。
+- [ ] V27 HOST-UPGRADE v0.45.10 同代健康复检正常退出。
+- [ ] V28 HOST-UPGRADE v0.45.10 复检未更换代号。
+- [ ] V29 HOST-UPGRADE v0.45.10 高水位快照至少 66 个字段。
+- [ ] V30 HOST-UPGRADE v0.45.10 复检未更改高水位快照。
+- [ ] V31 HOST-UPGRADE v0.45.10 候选 `/readyz` 为 200。
+- [ ] V32 HOST-UPGRADE v0.45.10 密钥摘要与迁移前相同。
+- [ ] V33 HOST-UPGRADE v0.45.10 新建条目请求成功。
+- [ ] V34 HOST-UPGRADE v0.45.10 新提交集合非空。
+- [ ] V35 HOST-UPGRADE v0.45.10 最早新提交逻辑时间大于审计上界。
+- [ ] V36 HOST-UPGRADE v0.45.10 修复后密钥 UID=10001。
+- [ ] V37 HOST-UPGRADE v0.45.10 修复后密钥权限 600。
+- [ ] V38 HOST-UPGRADE v0.45.12 旧服务退出后 64 个旧版 Redis 槽均无租约。
+- [ ] V39 HOST-UPGRADE v0.45.12 无历史上界时割接进程返回 1。
+- [ ] V40 HOST-UPGRADE v0.45.12 诊断含 `snowflake_history_bound_required`。
+- [ ] V41 HOST-UPGRADE v0.45.12 拒绝后 Redis 无分配器版本键。
+- [ ] V42 HOST-UPGRADE v0.45.12 有界恢复正常退出。
+- [ ] V43 HOST-UPGRADE v0.45.12 割接返回数据库 ID。
+- [ ] V44 HOST-UPGRADE v0.45.12 该 ID 对应 allocator_version 为 v2。
+- [ ] V45 HOST-UPGRADE v0.45.12 代号是非零规范 UUID。
+- [ ] V46 HOST-UPGRADE v0.45.12 代号与割接回执匹配。
+- [ ] V47 HOST-UPGRADE v0.45.12 同代健康复检正常退出。
+- [ ] V48 HOST-UPGRADE v0.45.12 复检未更换代号。
+- [ ] V49 HOST-UPGRADE v0.45.12 高水位快照至少 66 个字段。
+- [ ] V50 HOST-UPGRADE v0.45.12 复检未更改高水位快照。
+- [ ] V51 HOST-UPGRADE v0.45.12 候选 `/readyz` 为 200。
+- [ ] V52 HOST-UPGRADE v0.45.12 密钥摘要与迁移前相同。
+- [ ] V53 HOST-UPGRADE v0.45.12 新建条目请求成功。
+- [ ] V54 HOST-UPGRADE v0.45.12 新提交集合非空。
+- [ ] V55 HOST-UPGRADE v0.45.12 最早新提交逻辑时间大于审计上界。
+- [ ] V56 HOST-UPGRADE v0.45.12 修复后密钥 UID=10001。
+- [ ] V57 HOST-UPGRADE v0.45.12 修复后密钥权限 600。
+
+`HOST-UPGRADE` 共用入口。宿主绑定修复 `chown -R 10001:10001` 与割接后 UID `10001` 启动 `/readyz == 200`（先 `CREATE DATABASE` 置 `CREATED_DB=1` 后拉起临时 Redis，零 `FLUSHDB`）：
 
 ```bash
 set -euo pipefail
-assert_docker_absent() {
-  local kind="$1" name="$2" out rc
-  set +e
-  out=$(docker "$kind" inspect "$name" 2>&1)
-  rc=$?
-  set -e
-  if [ "$rc" -eq 0 ]; then
-    echo "FAIL: pre-existing ${kind} ${name}" >&2
-    exit 1
-  fi
-  if grep -Eiq 'Cannot connect to the Docker daemon|Is the docker daemon running|dial unix|connection refused|permission denied|error during connect' <<<"$out"; then
-    echo "FAIL: docker transport/daemon error inspecting ${kind} ${name} (rc=${rc}): ${out}" >&2
-    exit 1
-  fi
-  if ! grep -Eiq "(No such ${kind}|${kind} .* not found|Error: No such object:)" <<<"$out"; then
-    echo "FAIL: unexpected docker ${kind} inspect error for ${name} (rc=${rc}): ${out}" >&2
-    exit 1
-  fi
-}
+for PRE_IMG in docker.io/genedna/mega2@sha256:dab45465c5c1f975811b9243f6480af5ef8cc6f5fef75086988037b0ab3ab183 docker.io/genedna/mega2@sha256:a4fd7f812d1c6d388df7b82271ff4b0dad61814df24254beab24e6439b82525f; do
+(
+set -euo pipefail
+printf "upgrade base %s\n" "$PRE_IMG"
+
 source .env.test
-docker compose -f docker/docker-compose.test.yml up -d --wait postgres
-PRE_IMG="docker.io/genedna/mega2@sha256:dab45465c5c1f975811b9243f6480af5ef8cc6f5fef75086988037b0ab3ab183"
+docker compose -p "${MEGA2_IT_PROJECT:?}" -f docker/docker-compose.test.yml up -d --wait postgres
+
 docker image inspect "$PRE_IMG" >/dev/null 2>&1 || docker pull "$PRE_IMG" >/dev/null
 PRE_IMG_ID=$(docker image inspect -f '{{.Id}}' "$PRE_IMG")
-POST_IMG_ID=$(docker image inspect -f '{{.Id}}' mega2-krd25-check)
+POST_KEY=KRD29
+POST_TAG="$KRD29_TAG"
+POST_IMG_ID="$KRD29_IMAGE_ID"
+check_pin KRD29 "$POST_TAG" "$POST_IMG_ID"
 test "$PRE_IMG_ID" != "$POST_IMG_ID"
 PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
-RUN_ID="$$-$(date +%s)-$RANDOM"
+RUN_ID=$(fixture_nonce)
+DB_RESERVED=0
 DB="krd29_bo_${RUN_ID//-/_}"
 PRE="mega2-krd29-bo-pre-${RUN_ID}"
 POST="mega2-krd29-bo-post-${RUN_ID}"
@@ -4022,26 +5183,75 @@ CREATED_DB=0
 RD_ID=""
 PRE_ID=""
 POST_ID=""
+HOST="" WORKDIR=""
+
+
+
+
+
+remove_fixture() {
+  local id="$1" left
+  [ -n "$id" ] || return 0
+  [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
+  docker rm -fv "$id" >/dev/null || return 1
+  left=$(docker container ls -aq --no-trunc --filter "id=$id") || return 1
+  [ -z "$left" ]
+}
+cleanup() {
+  local rc=$? failed=0 remaining kind cid
+  trap - EXIT
+  set +e
+  trap "" INT TERM HUP
+  fixture_cleanup "$RUN_ID" || failed=1
+
+
+
+  if [ "$DB_RESERVED" -eq 1 ]; then
+    docker exec "$PG_CID" psql -X -v ON_ERROR_STOP=1 -U mega2 -d postgres -c "DROP DATABASE IF EXISTS \"$DB\" WITH (FORCE);" >/dev/null || failed=1
+    remaining=$(docker exec "$PG_CID" psql -XAt -v ON_ERROR_STOP=1 -U mega2 -d postgres -c "SELECT count(*) FROM pg_database WHERE datname='$DB'") || failed=1
+    [ "$remaining" = 0 ] || failed=1
+  fi
+  for owned_dir in "$HOST"; do
+    if [ -d "$owned_dir" ] && [ ! -L "$owned_dir" ]; then
+      docker run --rm --network none --user 0:0 --entrypoint /bin/chown \
+        --mount "type=bind,source=$owned_dir,target=/owned" "$KRD29_IMAGE_ID" \
+        -Rh "$(id -u):$(id -g)" /owned || failed=1
+    fi
+  done
+  rm -rf "$WORKDIR" "$HOST" || failed=1
+  if [ "$failed" -ne 0 ]; then
+    echo "fixture cleanup failed for $RUN_ID" >&2
+    if [ "$rc" -eq 0 ]; then rc=1; fi
+  fi
+  exit "$rc"
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
 HOST="$(mktemp -d)"
 WORKDIR="$(mktemp -d)"
 CFG="$WORKDIR/config.toml"
 ENV_FILE="$WORKDIR/env"
-PG_CID=$(docker compose -f docker/docker-compose.test.yml ps -q postgres)
+PG_CID=$(docker compose -p "${MEGA2_IT_PROJECT:?}" -f docker/docker-compose.test.yml ps -q postgres)
 NET=$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' "$PG_CID")
-cleanup() {
-  if [ -n "${PRE_ID:-}" ]; then docker rm -f "$PRE_ID" >/dev/null 2>&1 || true; fi
-  if [ -n "${POST_ID:-}" ]; then docker rm -f "$POST_ID" >/dev/null 2>&1 || true; fi
-  if [ -n "${RD_ID:-}" ]; then docker rm -f "$RD_ID" >/dev/null 2>&1 || true; fi
-  if [ "${CREATED_DB:-0}" -eq 1 ]; then
-    docker exec "$PG_CID" psql -U mega2 -d postgres -c "DROP DATABASE IF EXISTS \"$DB\" WITH (FORCE);" >/dev/null 2>&1 || true
-  fi
-  rm -rf "$WORKDIR" "$HOST"
-}
-trap cleanup EXIT
-docker exec "$PG_CID" psql -U mega2 -d postgres -c "CREATE DATABASE \"$DB\";" >/dev/null
+fixture_database
 CREATED_DB=1
 assert_docker_absent container "$RD_CTR"
-RD_ID=$(docker run -d --name "$RD_CTR" --network "$NET" redis:8.10.1-alpine3.23)
+RD_ID=$(docker run --label "krd.fixture=$RUN_ID" -d --name "$RD_CTR" --network "$NET" --tmpfs /data:rw,size=128m redis:8.10.1-alpine3.23 redis-server --appendonly yes --appendfsync always --maxmemory-policy noeviction)
 test -n "$RD_ID"
 rd_ok=0
 for _ in $(seq 1 30); do
@@ -4051,67 +5261,148 @@ done
 test "$rd_ok" -eq 1
 python3 -c 'import os, re, pathlib, sys; pg = re.sub(r"@[^/]+/[^?]+", "@postgres:5432/" + sys.argv[1], os.environ["MEGA_DATABASE__DB_URL"]); rd = "redis://" + sys.argv[3] + ":6379/0"; pathlib.Path(sys.argv[2]).write_text("MEGA_DATABASE__DB_URL="+pg+"\nMEGA_REDIS__URL="+rd+"\nMEGA_BASE_DIR=/var/lib/mega2\nMEGA_GIT__PUSH_AUTH=none\nMEGA_GIT__SSH_RECEIVE_PACK=false\nMEGA_MONOREPO__PUSH_POLICY=trunk\n")' "$DB" "$ENV_FILE" "$RD_CTR"
 sed 's#base_dir = "/tmp/.mono"#base_dir = "/var/lib/mega2"#' config/config.toml > "$CFG"
+CFG_SOURCE="$CFG"
+CFG="$WORKDIR/candidate.toml"
+cp "$CFG_SOURCE" "$CFG"
+docker run --rm --network none --user 0:0 --entrypoint /bin/sh -v "$CFG":/fixture "$POST_IMG_ID" -ec 'chown 10001:10001 /fixture; chmod 0400 /fixture'
+docker run --rm --network none --user 10001:10001 --entrypoint /bin/sh -v "$CFG":/tmp/krd-config.toml:ro "$POST_IMG_ID" -ec 'test -s /tmp/krd-config.toml; cat /tmp/krd-config.toml >/dev/null'
 assert_docker_absent container "$PRE"
-PRE_ID=$(docker run -d --name "$PRE" --user 0:0 --network "$NET" --env-file "$ENV_FILE" \
-  -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG":/tmp/krd-config.toml:ro -v "$HOST":/var/lib/mega2 \
+PRE_ID=$(docker run --label "krd.fixture=$RUN_ID" -d --name "$PRE" --user 0:0 --network "$NET" --env-file "$ENV_FILE" \
+  -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG_SOURCE":/tmp/krd-config.toml:ro -v "$HOST":/var/lib/mega2 \
   -p "127.0.0.1:${PORT}:8000" "$PRE_IMG")
 test -n "$PRE_ID"
 test "$(docker inspect -f '{{.Image}}' "$PRE_ID")" = "$PRE_IMG_ID"
 ok=0
 code=000
 for _ in $(seq 1 60); do
-  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/api/openapi.json" || true)
+  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/api/openapi.json") || code=000
   if [ "$code" = "200" ]; then ok=1; break; fi
   sleep 1
 done
 test "$ok" -eq 1
 test "$code" = "200"
-BEFORE=$(docker run --rm --user 0:0 --entrypoint sha256sum -v "$HOST":/var/lib/mega2 mega2-krd25-check /var/lib/mega2/vault/core_key.json)
-docker rm -f "$PRE_ID" >/dev/null
+cat > "$WORKDIR/entry.json" <<'EOF'
+{"is_directory":false,"name":"krd-object.txt","path":"","content":"krd-object-bytes","skip_build":true}
+EOF
+curl --connect-timeout 2 --max-time 5 -fsS -X POST "http://127.0.0.1:${PORT}/api/v1/create-entry" -H 'content-type: application/json' --data-binary @"$WORKDIR/entry.json" >/dev/null
+BEFORE=$(docker run --rm --user 0:0 --entrypoint sha256sum -v "$HOST":/var/lib/mega2 "$KRD29_IMAGE_ID" /var/lib/mega2/vault/core_key.json)
+remove_fixture "$PRE_ID"
 PRE_ID=""
-drained=0
-for _ in $(seq 1 45); do
-  cnt=$(docker exec "$RD_ID" sh -lc 'c=0; for i in $(seq 0 63); do v=$(redis-cli GET "mega2:snowflake:worker:$i"); [ -n "$v" ] && c=$((c+1)); done; echo "$c"')
-  if [ "$cnt" -eq 0 ]; then drained=1; break; fi
+await_legacy_leases "$RD_ID"
+docker run --rm --user 0:0 --entrypoint /bin/chown -v "$HOST":/var/lib/mega2 "$KRD29_IMAGE_ID" -R 10001:10001 /var/lib/mega2
+cutover() {
+  local verify_args=()
+  if [ "${1:-}" = --expect-history-rejection ]; then
+    verify_args=("$1")
+    shift
+  fi
+  run_verified ${verify_args[@]+"${verify_args[@]}"} run --user 10001:10001 --network "$NET" --env-file "$ENV_FILE" \
+  -e MEGA_LOG__WITH_ANSI=false -e MEGA_LOG__FORMAT=text -e MEGA_LOG__PRINT_STD=true -e MEGA_LOG__LEVEL=info -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG":/tmp/krd-config.toml:ro -v "$HOST":/var/lib/mega2 \
+  "$KRD29_IMAGE_ID" service migrate --confirm-snowflake-cutover "$@"
+}
+cutover --expect-history-rejection >"$WORKDIR/no-bound.log" 2>&1
+
+
+
+grep -Fq 'snowflake_history_bound_required' "$WORKDIR/no-bound.log"
+versions=$(docker exec "$RD_ID" redis-cli --scan --pattern 'mega2:snowflake:allocator_version:*')
+test -z "$versions"
+sample_clocks() {
+  pg_ms=$(docker exec "$PG_CID" psql -XAt -v ON_ERROR_STOP=1 -U mega2 -d "$DB" -c 'select floor(extract(epoch from clock_timestamp()) * 1000)::bigint')
+  rd_pair=$(docker exec "$RD_ID" redis-cli --raw TIME)
+  rd_ms=$(printf '%s\n' "$rd_pair" | python3 -c 'import sys; sec,us=map(int,sys.stdin.read().split()); print(sec*1000+us//1000)')
+  host_ms=$(python3 -c 'import time; print(time.time_ns()//1000000)')
+  # Same Linux kernel as both the old and candidate app images, also on OrbStack.
+  app_sec=$(docker run --rm --network none --entrypoint /bin/date "$KRD29_IMAGE_ID" +%s)
+  for n in "$pg_ms" "$rd_ms" "$host_ms" "$app_sec"; do [[ "$n" =~ ^[1-9][0-9]+$ ]]; done
+  app_ms=$((app_sec*1000))
+}
+sample_clocks
+commit_times() {
+  docker exec "$PG_CID" psql -XAt -v ON_ERROR_STOP=1 -U mega2 -d "$DB" -c 'SELECT id FROM mega_commit ORDER BY id'
+}
+commit_times >"$WORKDIR/old-ids"
+latest_old=$(python3 -c 'import sys; print((max(map(int,sys.stdin))>>14)+1582136402000)' <"$WORKDIR/old-ids")
+through_ms=$(python3 -c 'import sys; print(max(map(int,sys.argv[1:]))+3000)' "$pg_ms" "$rd_ms" "$host_ms" "$app_ms" "$latest_old")
+for _ in $(seq 1 30); do
+  sample_clocks
+  if (( pg_ms > through_ms && rd_ms > through_ms && host_ms > through_ms && app_ms > through_ms )); then break; fi
   sleep 1
 done
-test "$drained" -eq 1
-docker run --rm --user 0:0 --entrypoint /bin/chown -v "$HOST":/var/lib/mega2 mega2-krd25-check -R 10001:10001 /var/lib/mega2
-docker run --rm --user 10001:10001 --network "$NET" --env-file "$ENV_FILE" \
-  -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG":/tmp/krd-config.toml:ro -v "$HOST":/var/lib/mega2 \
-  mega2-krd25-check service migrate --confirm-snowflake-cutover
+(( pg_ms > through_ms && rd_ms > through_ms && host_ms > through_ms && app_ms > through_ms ))
+CUTOVER_OUT=$(cutover --recover-snowflake-through "$through_ms" 2>&1)
+DB_ID=$(printf '%s\n' "$CUTOVER_OUT" | sed -n 's/.*snowflake_db_id=\([0-9a-fA-F]\{16,64\}\).*/\1/p' | head -n1)
+test -n "$DB_ID"
+test "$(docker exec "$RD_ID" redis-cli GET "mega2:snowflake:allocator_version:${DB_ID}")" = "v2"
+generation=$(docker exec "$RD_ID" redis-cli --raw GET "mega2:snowflake:generation:$DB_ID")
+python3 -c 'import sys,uuid; u=uuid.UUID(sys.argv[1]); sys.exit(0 if u.int and str(u)==sys.argv[1] else 1)' "$generation"
+grep -Fq "snowflake_generation=$generation" <<<"$CUTOVER_OUT"
+hwm_snapshot() {
+  docker exec "$RD_ID" redis-cli --json HGETALL mega2:snowflake:hwm:v2 | python3 -c 'import json,sys; h=json.load(sys.stdin); print(json.dumps(h,sort_keys=True) if len(h)>=66 else sys.exit(1))'
+}
+hwm_before=$(hwm_snapshot)
+cutover >"$WORKDIR/healthy-recheck.log" 2>&1
+grep -Fq "snowflake_generation=$generation" "$WORKDIR/healthy-recheck.log"
+test "$(hwm_snapshot)" = "$hwm_before"
+
+
 assert_docker_absent container "$POST"
-POST_ID=$(docker run -d --name "$POST" --user 10001:10001 --network "$NET" --env-file "$ENV_FILE" \
-  -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG":/tmp/krd-config.toml:ro -v "$HOST":/var/lib/mega2 \
-  -p "127.0.0.1:${PORT}:8000" mega2-krd25-check)
+POST_ID=$(docker run --label "krd.fixture=$RUN_ID" -d --name "$POST" --user 10001:10001 --network "$NET" --env-file "$ENV_FILE" \
+  -e MEGA_LOG__WITH_ANSI=false -e MEGA_LOG__FORMAT=text -e MEGA_LOG__PRINT_STD=true -e MEGA_LOG__LEVEL=info -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG":/tmp/krd-config.toml:ro -v "$HOST":/var/lib/mega2 \
+  -p "127.0.0.1:${PORT}:8000" "$KRD29_IMAGE_ID")
 test -n "$POST_ID"
 test "$(docker inspect -f '{{.Image}}' "$POST_ID")" = "$POST_IMG_ID"
 ok=0
 code=000
 for _ in $(seq 1 60); do
-  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/readyz" || true)
+  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/readyz") || code=000
   if [ "$code" = "200" ]; then ok=1; break; fi
   sleep 1
 done
 test "$ok" -eq 1
 test "$code" = "200"
-AFTER=$(docker run --rm --user 0:0 --entrypoint sha256sum -v "$HOST":/var/lib/mega2 mega2-krd25-check /var/lib/mega2/vault/core_key.json)
+AFTER=$(docker run --rm --user 0:0 --entrypoint sha256sum -v "$HOST":/var/lib/mega2 "$KRD29_IMAGE_ID" /var/lib/mega2/vault/core_key.json)
 test "$BEFORE" = "$AFTER"
-STAT=$(docker run --rm --user 0:0 --entrypoint stat -v "$HOST":/var/lib/mega2 mega2-krd25-check -c '%u %a' /var/lib/mega2/vault/core_key.json)
+STAT=$(docker run --rm --user 0:0 --entrypoint stat -v "$HOST":/var/lib/mega2 "$KRD29_IMAGE_ID" -c '%u %a' /var/lib/mega2/vault/core_key.json)
 test "$STAT" = "10001 600"
+curl --connect-timeout 2 --max-time 10 -fsS -X POST "http://127.0.0.1:$PORT/api/v1/create-entry" -H 'content-type: application/json' --data-binary '{"is_directory":false,"name":"krd-post-cutover.txt","path":"","content":"new","skip_build":true}' >/dev/null
+commit_times >"$WORKDIR/new-ids"
+python3 - "$WORKDIR" "$through_ms" <<'CHECK_ID'
+import sys,pathlib
+def ids(name):
+    return set(map(int,(pathlib.Path(sys.argv[1])/name).read_text().splitlines()))
+new=ids("new-ids")-ids("old-ids")
+if not new or (min(new)>>14)+1582136402000 <= int(sys.argv[2]):
+    sys.exit("first candidate commit is not past the audited cutoff")
+CHECK_ID
+)
+done
 ```
 
-**Dependencies:** `KRD-41`
+**判据规范（非计数正文）:**
+
+`EX-02` 对应 `pin_controls`、`HOST-REJECT`、`HOST-UPGRADE`。下列编号分别引用本卡上方同号验收条件和验证命令。标有共用入口的项目按对应脚本内的版本、情景和断言分别判定，保留同一次运行的逐项结果。其余项目使用同号命令。禁止用脚本总体退出码代替单项结果。 执行前按下表建立仓外逐项副本，在共用脚本内每个成功断言之后插入 `printf "PASS Vnn\n" >&3`（循环按版本与场景换为本表对应编号，已有同号输出不重复）。复用断言须分别记录各判据，保留原命令及失败传播，不开启 xtrace。用 `bash -euo pipefail runner.sh 3>checks`，收集器只接收同卡固定编号行，按编号排序与本表全部 V 编号逐行 cmp，缺失、重复、意外编号或任一入口失败均拒绝。
+
+- AC　`A01`、`A02`、`A03`、`A04`、`A05`、`A06`、`A07`、`A08`、`A09`、`A10`
+- AC　`A11`、`A12`、`A13`、`A14`
+- VER　`V01`、`V02`、`V03`、`V04`、`V05`、`V06`、`V07`、`V08`、`V09`、`V10`
+- VER　`V11`、`V12`、`V13`、`V14`、`V15`、`V16`、`V17`、`V18`、`V19`、`V20`
+- VER　`V21`、`V22`、`V23`、`V24`、`V25`、`V26`、`V27`、`V28`、`V29`、`V30`
+- VER　`V31`、`V32`、`V33`、`V34`、`V35`、`V36`、`V37`、`V38`、`V39`、`V40`
+- VER　`V41`、`V42`、`V43`、`V44`、`V45`、`V46`、`V47`、`V48`、`V49`、`V50`
+- VER　`V51`、`V52`、`V53`、`V54`、`V55`、`V56`、`V57`
+
+**Dependencies:** `KRD-58`
 
 **Deliverables:** Inherited
 
-**Implementation write set:** `src/commands/service/mod.rs`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+**Implementation write set:** `src/commands/service/mod.rs`、`docs/deployment.md`、`docs/deployment.zh.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
 **Release write set:** Inherited
 
-**Files likely touched:** src/commands/service/mod.rs
+**Files likely touched:** src/commands/service/mod.rs, docs/deployment.md, docs/deployment.zh.md
 
-**Docs and compatibility impact:** 宿主绑定与 Kubernetes `0:10001` 双语运维文档同步交付于紧接的下一卡 `KRD-32`。
+**Docs and compatibility impact:** 实际写权限预检与不可写目录恢复 同卡同步 `docs/deployment.md`、`docs/deployment.zh.md`。
 
 **Rollback mode:** `revert`
 
@@ -4129,7 +5420,7 @@ test "$STAT" = "10001 600"
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=运行期数据目录写访问预检、候选重编与宿主绑定验证; recovery=单提交 revert; complete=yes; self-contained=yes; AC=8/8; VER=4/8; landing=1; prod-files=1; scope=S; deps=KRD-41; writeset=序列化于 KRD-41; release=REL-KRD-01 plan child; split-from=KRD-25; exception=N/A`
+**Granularity:** `type=implementation; axis=运行期数据目录写访问预检、候选重编与宿主绑定验证; recovery=单提交 revert; complete=yes; self-contained=yes; AC=14/8@EX-02; VER=57/8@EX-02; landing=1; prod-files=1; scope=S; deps=KRD-58; writeset=序列化于 KRD-58; release=REL-KRD-01 plan child; split-from=KRD-25; exception=EX-02`
 
 ---
 
@@ -4139,9 +5430,9 @@ test "$STAT" = "10001 600"
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** **自 `KRD-29` 拆出，位于 Phase 2、`KRD-29` 之后、`KRD-25` 之前。** 在 [`src/commands/service/mod.rs`](../../src/commands/service/mod.rs#L39-L115) 为已存在且配置的 `vault.core_key_path` 补充基于实际访问能力的只读启动预检：先完整解析 kubelet `core_key.json -> ..data/core_key.json -> ..2026_12_12_00_00_00.0001/core_key.json` 双层符号链接，再执行 `open(O_RDONLY)` 探针；对尚未初始化的不存在 `core_key.json` 保持放行以便单冷启所有者创建，**仅**在内核返回 `EACCES` 或 `EPERM` 时 fail-closed 报错，严禁按文件 UID 拒绝 Kubernetes `fsGroup: 10001`（`0:10001 0440`）只读挂载。成对更新 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md) 说明宿主绑定 `MEGA2_DATA_DIR` / `MEGA2_MEGA2_DATA_DIR` 的 `chown -R 10001:10001` 修复命令与 K8s `0:10001` 兼容语义。代码落盘后重编候选镜像 `mega2-krd25-check`（严格异于 `v0.45.10` 前代 ID），并按真实 kubelet 双层符号链接布局（`/vault` `0:0 1777`、`/vault/..data -> ..2026_12_12_00_00_00.0001`、`/vault/core_key.json -> ..data/core_key.json`、目标文件在 `0:10001 0755` 时间戳子目录下）执行 `--user 10001:10001` `0:10001 0440` 正控（`/readyz == 200`）与 `0:0 0400` 负控（非零非 `124` 退出）；全程先 `CREATE DATABASE` 置 `CREATED_DB=1` 后拉起每轮专属临时 Redis `$RD_CTR`，零 `FLUSHDB`。
+**Description:** **自 `KRD-29` 拆出，位于 Phase 2、`KRD-29` 之后、`KRD-25` 之前。** 在 [`src/commands/service/mod.rs`](../../src/commands/service/mod.rs#L39-L115) 为已存在且配置的 `vault.core_key_path` 补充基于实际访问能力的只读启动预检：先完整解析 kubelet `core_key.json -> ..data/core_key.json -> ..2026_12_12_00_00_00.0001/core_key.json` 双层符号链接，再执行 `open(O_RDONLY)` 探针；对尚未初始化的不存在 `core_key.json` 保持放行以便单冷启所有者创建，**仅**在内核返回 `EACCES` 或 `EPERM` 时 fail-closed 报错，严禁按文件 UID 拒绝 Kubernetes `fsGroup: 10001`（`0:10001 0440`）只读挂载。成对更新 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md) 说明宿主绑定 `MEGA2_DATA_DIR` / `MEGA2_MEGA2_DATA_DIR` 的 `chown -R 10001:10001` 修复命令与 K8s `0:10001` 兼容语义。代码落盘后重编候选镜像 `KRD32_IMAGE_ID`（严格异于 `v0.45.10`、`v0.45.12` 两个版本分别 前代 ID），并按真实 kubelet 双层符号链接布局（`/vault` `0:0 1777`、`/vault/..data -> ..2026_12_12_00_00_00.0001`、`/vault/core_key.json -> ..data/core_key.json`、目标文件在 `0:10001 0755` 时间戳子目录下）执行 `--user 10001:10001` `0:10001 0440` 正控（`/readyz == 200`）与 `0:0 0400` 负控（非零非 `124` 退出）；全程先 `CREATE DATABASE` 置 `CREATED_DB=1` 后拉起每轮专属临时 Redis `$RD_CTR`，零 `FLUSHDB`。 权限断言使用 Linux 原生 bind 语义。仅在探针已实测 UID 10001 不能写入 root:root 0700 且改属主后可写时允许本地虚拟化后端，映射导致行为不符须转 Linux 原生宿主重跑。清理在本轮专属目录内用一次性容器还原属主。
 
-**Out of scope:** Inherited；数据目录可写预检归前一卡 `KRD-29`；五份 Compose 卷迁移分归 `KRD-25`、`KRD-33`、`KRD-27`、`KRD-34`；不修改 `deploy-local.sh` 与 `docs/plan/plan-20261212-deploy-local.md`。
+**Out of scope:** Inherited；数据目录可写预检归前一卡 `KRD-29`；六份 Compose 卷迁移分归 `KRD-25`、`KRD-33`、`KRD-53`、`KRD-54`、`KRD-60`、`KRD-27`、`KRD-34`；不修改 `deploy-local.sh` 与 `docs/plan/plan-20261212-deploy-local.md`。
 
 **Current evidence:**
 
@@ -4151,51 +5442,90 @@ test "$STAT" = "10001 600"
 
 **Acceptance criteria:**
 
-- [ ] `src/commands/service/mod.rs` 对已存在 `vault.core_key_path` 解析符号链接后执行 `open(O_RDONLY)` 探针
-- [ ] `src/commands/service/mod.rs` 不因 `vault.core_key_path` 文件尚不存在而阻断首次冷启动
-- [ ] `src/commands/service/mod.rs` 对符号链接解析后返回 `EACCES`/`EPERM` 的密钥路径立即 fail-closed 报错
-- [ ] `docs/deployment.md` 补充宿主属主修复说明及 K8s `0:10001` 卷/Secret 只读挂载指引
-- [ ] `docs/deployment.zh.md` 补充宿主属主修复说明及 K8s `0:10001` 卷/Secret 只读挂载指引
-- [ ] K8s `0:10001 2775` 数据目录挂载 kubelet `..data` `0:10001 0440` `:ro` Secret 后候选 `/readyz` 返回 `200`
-- [ ] 同 K8s kubelet 双层符号链接只读 Secret 正控完成后 `core_key.json` 哈希保持不变（`M6-09`）
-- [ ] kubelet 双层符号链接只读 Secret 为 `0:0 0400` 时候选在 `timeout 60` 内非零非超时退出
+- [ ] A01 `src/commands/service/mod.rs` 对已存在 `vault.core_key_path` 解析符号链接后执行 `open(O_RDONLY)` 探针
+- [ ] A02 `src/commands/service/mod.rs` 不因 `vault.core_key_path` 文件尚不存在而阻断首次冷启动
+- [ ] A03 `src/commands/service/mod.rs` 对符号链接解析后返回 `EACCES`/`EPERM` 的密钥路径立即 fail-closed 报错，使用固定脱敏诊断 `vault core key: permission denied`
+- [ ] A04 `docs/deployment.md` 补充宿主属主修复说明。
+- [ ] A05 `docs/deployment.md` 补充K8s `0:10001` 卷/Secret 只读挂载指引。
+- [ ] A06 `docs/deployment.zh.md` 补充宿主属主修复说明。
+- [ ] A07 `docs/deployment.zh.md` 补充K8s `0:10001` 卷/Secret 只读挂载指引。
+- [ ] A08 `v0.45.10` 前代夹具：K8s `0:10001 2775` 数据目录挂载 kubelet `..data` `0:10001 0440` `:ro` Secret 后候选 `/readyz` 返回 `200`
+- [ ] A09 `v0.45.12` 前代夹具：K8s `0:10001 2775` 数据目录挂载 kubelet `..data` `0:10001 0440` `:ro` Secret 后候选 `/readyz` 返回 `200`
+- [ ] A10 `v0.45.10` 前代夹具：同 K8s kubelet 双层符号链接只读 Secret 正控完成后 `core_key.json` 哈希保持不变（`M6-09`）
+- [ ] A11 `v0.45.12` 前代夹具：同 K8s kubelet 双层符号链接只读 Secret 正控完成后 `core_key.json` 哈希保持不变（`M6-09`）
+- [ ] A12 kubelet 双层符号链接只读 Secret 为 `0:0 0400` 时候选退出码非零。
+- [ ] A13 kubelet 双层符号链接只读 Secret 为 `0:0 0400` 时候选未命中 `timeout 60` 的 124 超时退出码。
 
 **Verification:**
 
-- [ ] `docker build --build-arg MEGA2_CARGO_FEATURES="" -t mega2-krd25-check .`
-- [ ] `source .env.test && cargo test -p mega2 --lib commands::service::tests::k8s_readiness_preflight_vault_symlink_access -- --exact` `(new)`
-- [ ] Kubernetes `0:10001 2775` 数据目录与真实 kubelet 双层符号链接（`..2026_12_12_00_00_00.0001/core_key.json` ← `..data` ← `core_key.json`，`0:10001 0440` `:ro`）正控：
+- [ ] V01 `build_pin mega2-krd32 KRD32 --build-arg MEGA2_CARGO_FEATURES="" .`，立即将 `KRD32_IMAGE_ID` 写入本卡验证证据。
+- [ ] V02 `pin_controls`：预占标签阻断构建。
+- [ ] V03 `pin_controls`：构建失败不签发 tag 文件。
+- [ ] V04 `pin_controls`：替换 tag/ID 被拒绝。
+- [ ] V05 `pin_controls`：缺失记录被拒绝。
+- [ ] V06 `pin_controls`：记录权限漂移被拒绝。
+- [ ] V07 `pin_controls`：实际镜像漂移被拒绝。
+- [ ] V08 `pin_controls`：拒绝删除已漂移的镜像。
+- [ ] V09 `source .env.test && cargo test -p mega2 --lib commands::service::tests::k8s_readiness_preflight_vault_symlink_access -- --exact` `(new)`
+- [ ] V10 VAULT-UPGRADE v0.45.10 旧服务退出后 64 个旧版 Redis 槽均无租约。
+- [ ] V11 VAULT-UPGRADE v0.45.10 无历史上界时割接进程返回 1。
+- [ ] V12 VAULT-UPGRADE v0.45.10 诊断含 `snowflake_history_bound_required`。
+- [ ] V13 VAULT-UPGRADE v0.45.10 拒绝后 Redis 无分配器版本键。
+- [ ] V14 VAULT-UPGRADE v0.45.10 有界恢复正常退出。
+- [ ] V15 VAULT-UPGRADE v0.45.10 割接返回数据库 ID。
+- [ ] V16 VAULT-UPGRADE v0.45.10 该 ID 对应 allocator_version 为 v2。
+- [ ] V17 VAULT-UPGRADE v0.45.10 代号是非零规范 UUID。
+- [ ] V18 VAULT-UPGRADE v0.45.10 代号与割接回执匹配。
+- [ ] V19 VAULT-UPGRADE v0.45.10 同代健康复检正常退出。
+- [ ] V20 VAULT-UPGRADE v0.45.10 复检未更换代号。
+- [ ] V21 VAULT-UPGRADE v0.45.10 高水位快照至少 66 个字段。
+- [ ] V22 VAULT-UPGRADE v0.45.10 复检未更改高水位快照。
+- [ ] V23 VAULT-UPGRADE v0.45.10 候选 `/readyz` 为 200。
+- [ ] V24 VAULT-UPGRADE v0.45.10 密钥摘要与迁移前相同。
+- [ ] V25 VAULT-UPGRADE v0.45.10 新建条目请求成功。
+- [ ] V26 VAULT-UPGRADE v0.45.10 新提交集合非空。
+- [ ] V27 VAULT-UPGRADE v0.45.10 最早新提交逻辑时间大于审计上界。
+- [ ] V28 VAULT-UPGRADE v0.45.12 旧服务退出后 64 个旧版 Redis 槽均无租约。
+- [ ] V29 VAULT-UPGRADE v0.45.12 无历史上界时割接进程返回 1。
+- [ ] V30 VAULT-UPGRADE v0.45.12 诊断含 `snowflake_history_bound_required`。
+- [ ] V31 VAULT-UPGRADE v0.45.12 拒绝后 Redis 无分配器版本键。
+- [ ] V32 VAULT-UPGRADE v0.45.12 有界恢复正常退出。
+- [ ] V33 VAULT-UPGRADE v0.45.12 割接返回数据库 ID。
+- [ ] V34 VAULT-UPGRADE v0.45.12 该 ID 对应 allocator_version 为 v2。
+- [ ] V35 VAULT-UPGRADE v0.45.12 代号是非零规范 UUID。
+- [ ] V36 VAULT-UPGRADE v0.45.12 代号与割接回执匹配。
+- [ ] V37 VAULT-UPGRADE v0.45.12 同代健康复检正常退出。
+- [ ] V38 VAULT-UPGRADE v0.45.12 复检未更换代号。
+- [ ] V39 VAULT-UPGRADE v0.45.12 高水位快照至少 66 个字段。
+- [ ] V40 VAULT-UPGRADE v0.45.12 复检未更改高水位快照。
+- [ ] V41 VAULT-UPGRADE v0.45.12 候选 `/readyz` 为 200。
+- [ ] V42 VAULT-UPGRADE v0.45.12 密钥摘要与迁移前相同。
+- [ ] V43 VAULT-UPGRADE v0.45.12 新建条目请求成功。
+- [ ] V44 VAULT-UPGRADE v0.45.12 新提交集合非空。
+- [ ] V45 VAULT-UPGRADE v0.45.12 最早新提交逻辑时间大于审计上界。
+
+`VAULT-UPGRADE` 共用入口。Kubernetes `0:10001 2775` 数据目录与真实 kubelet 双层符号链接（`..2026_12_12_00_00_00.0001/core_key.json` ← `..data` ← `core_key.json`，`0:10001 0440` `:ro`）正控：
 
 ```bash
 set -euo pipefail
-assert_docker_absent() {
-  local kind="$1" name="$2" out rc
-  set +e
-  out=$(docker "$kind" inspect "$name" 2>&1)
-  rc=$?
-  set -e
-  if [ "$rc" -eq 0 ]; then
-    echo "FAIL: pre-existing ${kind} ${name}" >&2
-    exit 1
-  fi
-  if grep -Eiq 'Cannot connect to the Docker daemon|Is the docker daemon running|dial unix|connection refused|permission denied|error during connect' <<<"$out"; then
-    echo "FAIL: docker transport/daemon error inspecting ${kind} ${name} (rc=${rc}): ${out}" >&2
-    exit 1
-  fi
-  if ! grep -Eiq "(No such ${kind}|${kind} .* not found|Error: No such object:)" <<<"$out"; then
-    echo "FAIL: unexpected docker ${kind} inspect error for ${name} (rc=${rc}): ${out}" >&2
-    exit 1
-  fi
-}
+for PRE_IMG in docker.io/genedna/mega2@sha256:dab45465c5c1f975811b9243f6480af5ef8cc6f5fef75086988037b0ab3ab183 docker.io/genedna/mega2@sha256:a4fd7f812d1c6d388df7b82271ff4b0dad61814df24254beab24e6439b82525f; do
+(
+set -euo pipefail
+printf "upgrade base %s\n" "$PRE_IMG"
+
 source .env.test
-docker compose -f docker/docker-compose.test.yml up -d --wait postgres
-PRE_IMG="docker.io/genedna/mega2@sha256:dab45465c5c1f975811b9243f6480af5ef8cc6f5fef75086988037b0ab3ab183"
+docker compose -p "${MEGA2_IT_PROJECT:?}" -f docker/docker-compose.test.yml up -d --wait postgres
+
 docker image inspect "$PRE_IMG" >/dev/null 2>&1 || docker pull "$PRE_IMG" >/dev/null
 PRE_IMG_ID=$(docker image inspect -f '{{.Id}}' "$PRE_IMG")
-POST_IMG_ID=$(docker image inspect -f '{{.Id}}' mega2-krd25-check)
+POST_KEY=KRD32
+POST_TAG="$KRD32_TAG"
+POST_IMG_ID="$KRD32_IMAGE_ID"
+check_pin KRD32 "$POST_TAG" "$POST_IMG_ID"
 test "$PRE_IMG_ID" != "$POST_IMG_ID"
 PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
-RUN_ID="$$-$(date +%s)-$RANDOM"
+RUN_ID=$(fixture_nonce)
+DB_RESERVED=0
 DB="krd32_k8s_${RUN_ID//-/_}"
 PRE="mega2-krd32-k8s-pre-${RUN_ID}"
 POST="mega2-krd32-k8s-post-${RUN_ID}"
@@ -4204,27 +5534,77 @@ CREATED_DB=0
 RD_ID=""
 PRE_ID=""
 POST_ID=""
+HOST="" SECRET="" WORKDIR=""
+
+
+
+
+
+
+remove_fixture() {
+  local id="$1" left
+  [ -n "$id" ] || return 0
+  [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
+  docker rm -fv "$id" >/dev/null || return 1
+  left=$(docker container ls -aq --no-trunc --filter "id=$id") || return 1
+  [ -z "$left" ]
+}
+cleanup() {
+  local rc=$? failed=0 remaining kind cid
+  trap - EXIT
+  set +e
+  trap "" INT TERM HUP
+  fixture_cleanup "$RUN_ID" || failed=1
+
+
+
+  if [ "$DB_RESERVED" -eq 1 ]; then
+    docker exec "$PG_CID" psql -X -v ON_ERROR_STOP=1 -U mega2 -d postgres -c "DROP DATABASE IF EXISTS \"$DB\" WITH (FORCE);" >/dev/null || failed=1
+    remaining=$(docker exec "$PG_CID" psql -XAt -v ON_ERROR_STOP=1 -U mega2 -d postgres -c "SELECT count(*) FROM pg_database WHERE datname='$DB'") || failed=1
+    [ "$remaining" = 0 ] || failed=1
+  fi
+  for owned_dir in "$HOST" "$SECRET"; do
+    if [ -d "$owned_dir" ] && [ ! -L "$owned_dir" ]; then
+      docker run --rm --network none --user 0:0 --entrypoint /bin/chown \
+        --mount "type=bind,source=$owned_dir,target=/owned" "$KRD32_IMAGE_ID" \
+        -Rh "$(id -u):$(id -g)" /owned || failed=1
+    fi
+  done
+  rm -rf "$WORKDIR" "$HOST" "$SECRET" || failed=1
+  if [ "$failed" -ne 0 ]; then
+    echo "fixture cleanup failed for $RUN_ID" >&2
+    if [ "$rc" -eq 0 ]; then rc=1; fi
+  fi
+  exit "$rc"
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
 HOST="$(mktemp -d)"
 SECRET="$(mktemp -d)"
 WORKDIR="$(mktemp -d)"
 CFG="$WORKDIR/config.toml"
 ENV_FILE="$WORKDIR/env"
-PG_CID=$(docker compose -f docker/docker-compose.test.yml ps -q postgres)
+PG_CID=$(docker compose -p "${MEGA2_IT_PROJECT:?}" -f docker/docker-compose.test.yml ps -q postgres)
 NET=$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' "$PG_CID")
-cleanup() {
-  if [ -n "${PRE_ID:-}" ]; then docker rm -f "$PRE_ID" >/dev/null 2>&1 || true; fi
-  if [ -n "${POST_ID:-}" ]; then docker rm -f "$POST_ID" >/dev/null 2>&1 || true; fi
-  if [ -n "${RD_ID:-}" ]; then docker rm -f "$RD_ID" >/dev/null 2>&1 || true; fi
-  if [ "${CREATED_DB:-0}" -eq 1 ]; then
-    docker exec "$PG_CID" psql -U mega2 -d postgres -c "DROP DATABASE IF EXISTS \"$DB\" WITH (FORCE);" >/dev/null 2>&1 || true
-  fi
-  rm -rf "$WORKDIR" "$HOST" "$SECRET"
-}
-trap cleanup EXIT
-docker exec "$PG_CID" psql -U mega2 -d postgres -c "CREATE DATABASE \"$DB\";" >/dev/null
+fixture_database
 CREATED_DB=1
 assert_docker_absent container "$RD_CTR"
-RD_ID=$(docker run -d --name "$RD_CTR" --network "$NET" redis:8.10.1-alpine3.23)
+RD_ID=$(docker run --label "krd.fixture=$RUN_ID" -d --name "$RD_CTR" --network "$NET" --tmpfs /data:rw,size=128m redis:8.10.1-alpine3.23 redis-server --appendonly yes --appendfsync always --maxmemory-policy noeviction)
 test -n "$RD_ID"
 rd_ok=0
 for _ in $(seq 1 30); do
@@ -4234,26 +5614,35 @@ done
 test "$rd_ok" -eq 1
 python3 -c 'import os, re, pathlib, sys; pg = re.sub(r"@[^/]+/[^?]+", "@postgres:5432/" + sys.argv[1], os.environ["MEGA_DATABASE__DB_URL"]); rd = "redis://" + sys.argv[3] + ":6379/0"; pathlib.Path(sys.argv[2]).write_text("MEGA_DATABASE__DB_URL="+pg+"\nMEGA_REDIS__URL="+rd+"\nMEGA_BASE_DIR=/var/lib/mega2\nMEGA_GIT__PUSH_AUTH=none\nMEGA_GIT__SSH_RECEIVE_PACK=false\nMEGA_MONOREPO__PUSH_POLICY=trunk\n")' "$DB" "$ENV_FILE" "$RD_CTR"
 sed 's#base_dir = "/tmp/.mono"#base_dir = "/var/lib/mega2"#' config/config.toml > "$CFG"
+CFG_SOURCE="$CFG"
+CFG="$WORKDIR/candidate.toml"
+cp "$CFG_SOURCE" "$CFG"
+docker run --rm --network none --user 0:0 --entrypoint /bin/sh -v "$CFG":/fixture "$POST_IMG_ID" -ec 'chown 10001:10001 /fixture; chmod 0400 /fixture'
+docker run --rm --network none --user 10001:10001 --entrypoint /bin/sh -v "$CFG":/tmp/krd-config.toml:ro "$POST_IMG_ID" -ec 'test -s /tmp/krd-config.toml; cat /tmp/krd-config.toml >/dev/null'
 assert_docker_absent container "$PRE"
-PRE_ID=$(docker run -d --name "$PRE" --user 0:0 --network "$NET" --env-file "$ENV_FILE" \
-  -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG":/tmp/krd-config.toml:ro -v "$HOST":/var/lib/mega2 \
+PRE_ID=$(docker run --label "krd.fixture=$RUN_ID" -d --name "$PRE" --user 0:0 --network "$NET" --env-file "$ENV_FILE" \
+  -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG_SOURCE":/tmp/krd-config.toml:ro -v "$HOST":/var/lib/mega2 \
   -p "127.0.0.1:${PORT}:8000" "$PRE_IMG")
 test -n "$PRE_ID"
 test "$(docker inspect -f '{{.Image}}' "$PRE_ID")" = "$PRE_IMG_ID"
 ok=0
 code=000
 for _ in $(seq 1 60); do
-  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/api/openapi.json" || true)
+  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/api/openapi.json") || code=000
   if [ "$code" = "200" ]; then ok=1; break; fi
   sleep 1
 done
 test "$ok" -eq 1
 test "$code" = "200"
-BEFORE=$(docker run --rm --user 0:0 --entrypoint sha256sum -v "$HOST":/var/lib/mega2 mega2-krd25-check /var/lib/mega2/vault/core_key.json | awk '{print $1}')
+cat > "$WORKDIR/entry.json" <<'EOF'
+{"is_directory":false,"name":"krd-object.txt","path":"","content":"krd-object-bytes","skip_build":true}
+EOF
+curl --connect-timeout 2 --max-time 5 -fsS -X POST "http://127.0.0.1:${PORT}/api/v1/create-entry" -H 'content-type: application/json' --data-binary @"$WORKDIR/entry.json" >/dev/null
+BEFORE=$(docker run --rm --user 0:0 --entrypoint sha256sum -v "$HOST":/var/lib/mega2 "$KRD32_IMAGE_ID" /var/lib/mega2/vault/core_key.json | awk '{print $1}')
 test -n "$BEFORE"
-docker rm -f "$PRE_ID" >/dev/null
+remove_fixture "$PRE_ID"
 PRE_ID=""
-docker run --rm --user 0:0 --entrypoint /bin/sh -v "$HOST":/var/lib/mega2 -v "$SECRET":/vault mega2-krd25-check -c '
+docker run --rm --user 0:0 --entrypoint /bin/sh -v "$HOST":/var/lib/mega2 -v "$SECRET":/vault "$KRD32_IMAGE_ID" -c '
   SLICE="..2026_12_12_00_00_00.0001" &&
   mkdir -p "/vault/${SLICE}" &&
   cp /var/lib/mega2/vault/core_key.json "/vault/${SLICE}/core_key.json" &&
@@ -4270,94 +5659,193 @@ docker run --rm --user 0:0 --entrypoint /bin/sh -v "$HOST":/var/lib/mega2 -v "$S
   chown -R 0:10001 /var/lib/mega2 &&
   find /var/lib/mega2 -type d -exec chmod 2775 {} +
 '
-drained=0
-for _ in $(seq 1 45); do
-  cnt=$(docker exec "$RD_CTR" sh -lc 'c=0; for i in $(seq 0 63); do v=$(redis-cli GET "mega2:snowflake:worker:$i"); [ -n "$v" ] && c=$((c+1)); done; echo "$c"')
-  if [ "$cnt" -eq 0 ]; then drained=1; break; fi
+await_legacy_leases "$RD_CTR"
+cutover() {
+  local verify_args=()
+  if [ "${1:-}" = --expect-history-rejection ]; then
+    verify_args=("$1")
+    shift
+  fi
+  run_verified ${verify_args[@]+"${verify_args[@]}"} run --user 10001:10001 --network "$NET" --env-file "$ENV_FILE" \
+  -e MEGA_LOG__WITH_ANSI=false -e MEGA_LOG__FORMAT=text -e MEGA_LOG__PRINT_STD=true -e MEGA_LOG__LEVEL=info -e MEGA_CONFIG=/tmp/krd-config.toml -e MEGA_VAULT__CORE_KEY_PATH=/vault/core_key.json \
+  -v "$CFG":/tmp/krd-config.toml:ro -v "$HOST":/var/lib/mega2 -v "$SECRET":/vault:ro \
+  "$KRD32_IMAGE_ID" service migrate --confirm-snowflake-cutover "$@"
+}
+cutover --expect-history-rejection >"$WORKDIR/no-bound.log" 2>&1
+
+
+
+grep -Fq 'snowflake_history_bound_required' "$WORKDIR/no-bound.log"
+versions=$(docker exec "$RD_ID" redis-cli --scan --pattern 'mega2:snowflake:allocator_version:*')
+test -z "$versions"
+sample_clocks() {
+  pg_ms=$(docker exec "$PG_CID" psql -XAt -v ON_ERROR_STOP=1 -U mega2 -d "$DB" -c 'select floor(extract(epoch from clock_timestamp()) * 1000)::bigint')
+  rd_pair=$(docker exec "$RD_ID" redis-cli --raw TIME)
+  rd_ms=$(printf '%s\n' "$rd_pair" | python3 -c 'import sys; sec,us=map(int,sys.stdin.read().split()); print(sec*1000+us//1000)')
+  host_ms=$(python3 -c 'import time; print(time.time_ns()//1000000)')
+  # Same Linux kernel as both the old and candidate app images, also on OrbStack.
+  app_sec=$(docker run --rm --network none --entrypoint /bin/date "$KRD32_IMAGE_ID" +%s)
+  for n in "$pg_ms" "$rd_ms" "$host_ms" "$app_sec"; do [[ "$n" =~ ^[1-9][0-9]+$ ]]; done
+  app_ms=$((app_sec*1000))
+}
+sample_clocks
+commit_times() {
+  docker exec "$PG_CID" psql -XAt -v ON_ERROR_STOP=1 -U mega2 -d "$DB" -c 'SELECT id FROM mega_commit ORDER BY id'
+}
+commit_times >"$WORKDIR/old-ids"
+latest_old=$(python3 -c 'import sys; print((max(map(int,sys.stdin))>>14)+1582136402000)' <"$WORKDIR/old-ids")
+through_ms=$(python3 -c 'import sys; print(max(map(int,sys.argv[1:]))+3000)' "$pg_ms" "$rd_ms" "$host_ms" "$app_ms" "$latest_old")
+for _ in $(seq 1 30); do
+  sample_clocks
+  if (( pg_ms > through_ms && rd_ms > through_ms && host_ms > through_ms && app_ms > through_ms )); then break; fi
   sleep 1
 done
-test "$drained" -eq 1
-CUTOVER_OUT=$(docker run --rm --user 10001:10001 --network "$NET" --env-file "$ENV_FILE" \
-  -e MEGA_CONFIG=/tmp/krd-config.toml -e MEGA_VAULT__CORE_KEY_PATH=/vault/core_key.json \
-  -v "$CFG":/tmp/krd-config.toml:ro -v "$HOST":/var/lib/mega2 -v "$SECRET":/vault:ro \
-  mega2-krd25-check service migrate --confirm-snowflake-cutover 2>&1)
+(( pg_ms > through_ms && rd_ms > through_ms && host_ms > through_ms && app_ms > through_ms ))
+CUTOVER_OUT=$(cutover --recover-snowflake-through "$through_ms" 2>&1)
+
+
+
 printf '%s\n' "$CUTOVER_OUT"
 DB_ID=$(printf '%s\n' "$CUTOVER_OUT" | sed -n 's/.*snowflake_db_id=\([0-9a-fA-F]\{16,64\}\).*/\1/p' | head -n1)
 test -n "$DB_ID"
 test "$(docker exec "$RD_CTR" redis-cli GET "mega2:snowflake:allocator_version:${DB_ID}")" = "v2"
+generation=$(docker exec "$RD_ID" redis-cli --raw GET "mega2:snowflake:generation:$DB_ID")
+python3 -c 'import sys,uuid; u=uuid.UUID(sys.argv[1]); sys.exit(0 if u.int and str(u)==sys.argv[1] else 1)' "$generation"
+grep -Fq "snowflake_generation=$generation" <<<"$CUTOVER_OUT"
+hwm_snapshot() {
+  docker exec "$RD_ID" redis-cli --json HGETALL mega2:snowflake:hwm:v2 | python3 -c 'import json,sys; h=json.load(sys.stdin); print(json.dumps(h,sort_keys=True) if len(h)>=66 else sys.exit(1))'
+}
+hwm_before=$(hwm_snapshot)
+cutover >"$WORKDIR/healthy-recheck.log" 2>&1
+grep -Fq "snowflake_generation=$generation" "$WORKDIR/healthy-recheck.log"
+test "$(hwm_snapshot)" = "$hwm_before"
 assert_docker_absent container "$POST"
-POST_ID=$(docker run -d --name "$POST" --user 10001:10001 --network "$NET" --env-file "$ENV_FILE" \
-  -e MEGA_CONFIG=/tmp/krd-config.toml -e MEGA_VAULT__CORE_KEY_PATH=/vault/core_key.json \
+POST_ID=$(docker run --label "krd.fixture=$RUN_ID" -d --name "$POST" --user 10001:10001 --network "$NET" --env-file "$ENV_FILE" \
+  -e MEGA_LOG__WITH_ANSI=false -e MEGA_LOG__FORMAT=text -e MEGA_LOG__PRINT_STD=true -e MEGA_LOG__LEVEL=info -e MEGA_CONFIG=/tmp/krd-config.toml -e MEGA_VAULT__CORE_KEY_PATH=/vault/core_key.json \
   -v "$CFG":/tmp/krd-config.toml:ro -v "$HOST":/var/lib/mega2 -v "$SECRET":/vault:ro \
-  -p "127.0.0.1:${PORT}:8000" mega2-krd25-check)
+  -p "127.0.0.1:${PORT}:8000" "$KRD32_IMAGE_ID")
 test -n "$POST_ID"
 test "$(docker inspect -f '{{.Image}}' "$POST_ID")" = "$POST_IMG_ID"
 ok=0
 code=000
 for _ in $(seq 1 60); do
-  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/readyz" || true)
+  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/readyz") || code=000
   if [ "$code" = "200" ]; then ok=1; break; fi
   sleep 1
 done
 test "$ok" -eq 1
 test "$code" = "200"
-AFTER=$(docker run --rm --user 0:0 --entrypoint sha256sum -v "$SECRET":/vault:ro mega2-krd25-check /vault/core_key.json | awk '{print $1}')
+AFTER=$(docker run --rm --user 0:0 --entrypoint sha256sum -v "$SECRET":/vault:ro "$KRD32_IMAGE_ID" /vault/core_key.json | awk '{print $1}')
 test "$BEFORE" = "$AFTER"
+curl --connect-timeout 2 --max-time 10 -fsS -X POST "http://127.0.0.1:$PORT/api/v1/create-entry" -H 'content-type: application/json' --data-binary '{"is_directory":false,"name":"krd-post-cutover.txt","path":"","content":"new","skip_build":true}' >/dev/null
+commit_times >"$WORKDIR/new-ids"
+python3 - "$WORKDIR" "$through_ms" <<'CHECK_ID'
+import sys,pathlib
+def ids(name):
+    return set(map(int,(pathlib.Path(sys.argv[1])/name).read_text().splitlines()))
+new=ids("new-ids")-ids("old-ids")
+if not new or (min(new)>>14)+1582136402000 <= int(sys.argv[2]):
+    sys.exit("first candidate commit is not past the audited cutoff")
+CHECK_ID
+)
+done
 ```
 
-- [ ] kubelet 双层符号链接只读 Secret 权限不足（`0:0 0400`）负控（候选在 `timeout 60` 内非零非 `124` 退出并拒绝启动）：
+- [ ] V46 VAULT-REJECT  拒绝进程非零退出。
+- [ ] V47 VAULT-REJECT  拒绝进程无超时。
+- [ ] V48 VAULT-REJECT  拒绝原因为密钥不可读。
+
+`VAULT-REJECT` 共用入口。kubelet 双层符号链接只读 Secret 权限不足（`0:0 0400`）负控（候选在 `timeout 60` 内非零非 `124` 退出并拒绝启动）：
 
 ```bash
 set -euo pipefail
-assert_docker_absent() {
-  local kind="$1" name="$2" out rc
-  set +e
-  out=$(docker "$kind" inspect "$name" 2>&1)
-  rc=$?
-  set -e
-  if [ "$rc" -eq 0 ]; then
-    echo "FAIL: pre-existing ${kind} ${name}" >&2
-    exit 1
-  fi
-  if grep -Eiq 'Cannot connect to the Docker daemon|Is the docker daemon running|dial unix|connection refused|permission denied|error during connect' <<<"$out"; then
-    echo "FAIL: docker transport/daemon error inspecting ${kind} ${name} (rc=${rc}): ${out}" >&2
-    exit 1
-  fi
-  if ! grep -Eiq "(No such ${kind}|${kind} .* not found|Error: No such object:)" <<<"$out"; then
-    echo "FAIL: unexpected docker ${kind} inspect error for ${name} (rc=${rc}): ${out}" >&2
-    exit 1
-  fi
-}
+
 source .env.test
-docker compose -f docker/docker-compose.test.yml up -d --wait postgres
-POST_IMG_ID=$(docker image inspect -f '{{.Id}}' mega2-krd25-check)
+docker compose -p "${MEGA2_IT_PROJECT:?}" -f docker/docker-compose.test.yml up -d --wait postgres
+POST_KEY=KRD32
+POST_TAG="$KRD32_TAG"
+POST_IMG_ID="$KRD32_IMAGE_ID"
+check_pin KRD32 "$POST_TAG" "$POST_IMG_ID"
 PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
-RUN_ID="$$-$(date +%s)-$RANDOM"
+RUN_ID=$(fixture_nonce)
+DB_RESERVED=0
 DB="krd32_neg_${RUN_ID//-/_}"
 POST="mega2-krd32-neg-post-${RUN_ID}"
 RD_CTR="krd32-neg-redis-${RUN_ID}"
 CREATED_DB=0
 RD_ID=""
+HOST="" SECRET="" WORKDIR=""
+
+
+
+
+
+
+remove_fixture() {
+  local id="$1" left
+  [ -n "$id" ] || return 0
+  [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
+  docker rm -fv "$id" >/dev/null || return 1
+  left=$(docker container ls -aq --no-trunc --filter "id=$id") || return 1
+  [ -z "$left" ]
+}
+cleanup() {
+  local rc=$? failed=0 remaining kind cid
+  trap - EXIT
+  set +e
+  trap "" INT TERM HUP
+  fixture_cleanup "$RUN_ID" || failed=1
+
+
+
+
+
+  if [ "$DB_RESERVED" -eq 1 ]; then
+    docker exec "$PG_CID" psql -X -v ON_ERROR_STOP=1 -U mega2 -d postgres -c "DROP DATABASE IF EXISTS \"$DB\" WITH (FORCE);" >/dev/null || failed=1
+    remaining=$(docker exec "$PG_CID" psql -XAt -v ON_ERROR_STOP=1 -U mega2 -d postgres -c "SELECT count(*) FROM pg_database WHERE datname='$DB'") || failed=1
+    [ "$remaining" = 0 ] || failed=1
+  fi
+  for owned_dir in "$HOST" "$SECRET"; do
+    if [ -d "$owned_dir" ] && [ ! -L "$owned_dir" ]; then
+      docker run --rm --network none --user 0:0 --entrypoint /bin/chown \
+        --mount "type=bind,source=$owned_dir,target=/owned" "$KRD32_IMAGE_ID" \
+        -Rh "$(id -u):$(id -g)" /owned || failed=1
+    fi
+  done
+  rm -rf "$WORKDIR" "$HOST" "$SECRET" || failed=1
+  if [ "$failed" -ne 0 ]; then
+    echo "fixture cleanup failed for $RUN_ID" >&2
+    if [ "$rc" -eq 0 ]; then rc=1; fi
+  fi
+  exit "$rc"
+}
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
 HOST="$(mktemp -d)"
 SECRET="$(mktemp -d)"
 WORKDIR="$(mktemp -d)"
 CFG="$WORKDIR/config.toml"
 ENV_FILE="$WORKDIR/env"
-PG_CID=$(docker compose -f docker/docker-compose.test.yml ps -q postgres)
+PG_CID=$(docker compose -p "${MEGA2_IT_PROJECT:?}" -f docker/docker-compose.test.yml ps -q postgres)
 NET=$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' "$PG_CID")
-cleanup() {
-  if [ -s "$WORKDIR/post.cid" ]; then docker rm -f "$(cat "$WORKDIR/post.cid")" >/dev/null 2>&1 || true; fi
-  if [ -n "${RD_ID:-}" ]; then docker rm -f "$RD_ID" >/dev/null 2>&1 || true; fi
-  if [ "${CREATED_DB:-0}" -eq 1 ]; then
-    docker exec "$PG_CID" psql -U mega2 -d postgres -c "DROP DATABASE IF EXISTS \"$DB\" WITH (FORCE);" >/dev/null 2>&1 || true
-  fi
-  rm -rf "$WORKDIR" "$HOST" "$SECRET"
-}
-trap cleanup EXIT
-docker exec "$PG_CID" psql -U mega2 -d postgres -c "CREATE DATABASE \"$DB\";" >/dev/null
+fixture_database
 CREATED_DB=1
 assert_docker_absent container "$RD_CTR"
-RD_ID=$(docker run -d --name "$RD_CTR" --network "$NET" redis:8.10.1-alpine3.23)
+RD_ID=$(docker run --label "krd.fixture=$RUN_ID" -d --name "$RD_CTR" --network "$NET" --tmpfs /data:rw,size=128m redis:8.10.1-alpine3.23 redis-server --appendonly yes --appendfsync always --maxmemory-policy noeviction)
 test -n "$RD_ID"
 rd_ok=0
 for _ in $(seq 1 30); do
@@ -4367,7 +5855,12 @@ done
 test "$rd_ok" -eq 1
 python3 -c 'import os, re, pathlib, sys; pg = re.sub(r"@[^/]+/[^?]+", "@postgres:5432/" + sys.argv[1], os.environ["MEGA_DATABASE__DB_URL"]); rd = "redis://" + sys.argv[3] + ":6379/0"; pathlib.Path(sys.argv[2]).write_text("MEGA_DATABASE__DB_URL="+pg+"\nMEGA_REDIS__URL="+rd+"\nMEGA_BASE_DIR=/var/lib/mega2\n")' "$DB" "$ENV_FILE" "$RD_CTR"
 sed 's#base_dir = "/tmp/.mono"#base_dir = "/var/lib/mega2"#' config/config.toml > "$CFG"
-docker run --rm --user 0:0 --entrypoint /bin/sh -v "$HOST":/var/lib/mega2 -v "$SECRET":/vault mega2-krd25-check -c '
+CFG_SOURCE="$CFG"
+CFG="$WORKDIR/candidate.toml"
+cp "$CFG_SOURCE" "$CFG"
+docker run --rm --network none --user 0:0 --entrypoint /bin/sh -v "$CFG":/fixture "$POST_IMG_ID" -ec 'chown 10001:10001 /fixture; chmod 0400 /fixture'
+docker run --rm --network none --user 10001:10001 --entrypoint /bin/sh -v "$CFG":/tmp/krd-config.toml:ro "$POST_IMG_ID" -ec 'test -s /tmp/krd-config.toml; cat /tmp/krd-config.toml >/dev/null'
+docker run --rm --user 0:0 --entrypoint /bin/sh -v "$HOST":/var/lib/mega2 -v "$SECRET":/vault "$KRD32_IMAGE_ID" -c '
   SLICE="..2026_12_12_00_00_00.0001" &&
   mkdir -p "/vault/${SLICE}" &&
   printf "{}\n" > "/vault/${SLICE}/core_key.json" &&
@@ -4375,15 +5868,24 @@ docker run --rm --user 0:0 --entrypoint /bin/sh -v "$HOST":/var/lib/mega2 -v "$S
   chmod 0400 "/vault/${SLICE}/core_key.json" &&
   ln -s "${SLICE}" /vault/..data &&
   ln -s ..data/core_key.json /vault/core_key.json &&
+  chown -h 0:10001 /vault/core_key.json &&
+  chown 0:0 /vault &&
+  chmod 1777 /vault &&
+  chmod 0755 "/vault/${SLICE}" &&
   chown -R 0:10001 /var/lib/mega2 &&
   find /var/lib/mega2 -type d -exec chmod 2775 {} +
 '
+docker run --rm --network none --user 10001:10001 --entrypoint /bin/sh -v "$SECRET":/vault:ro "$KRD32_IMAGE_ID" -ec '
+  ls /vault >/dev/null
+  test -f /vault/core_key.json
+  test ! -r /vault/core_key.json
+'
 assert_docker_absent container "$POST"
 set +e
-timeout 60 docker run --cidfile "$WORKDIR/post.cid" --name "$POST" --user 10001:10001 --network "$NET" --env-file "$ENV_FILE" \
+timeout 60 docker run --label "krd.fixture=$RUN_ID" --cidfile "$WORKDIR/post.cid" --name "$POST" --user 10001:10001 --network "$NET" --env-file "$ENV_FILE" \
   -e MEGA_CONFIG=/tmp/krd-config.toml -e MEGA_VAULT__CORE_KEY_PATH=/vault/core_key.json \
   -v "$CFG":/tmp/krd-config.toml:ro -v "$HOST":/var/lib/mega2 -v "$SECRET":/vault:ro \
-  -p "127.0.0.1:${PORT}:8000" mega2-krd25-check >"$WORKDIR/log" 2>&1
+  -p "127.0.0.1:${PORT}:8000" "$KRD32_IMAGE_ID" >"$WORKDIR/log" 2>&1
 rc=$?
 set -e
 test "$rc" -ne 0
@@ -4391,8 +5893,20 @@ test "$rc" -ne 124
 POST_ID=$(cat "$WORKDIR/post.cid" 2>/dev/null || true)
 test -n "$POST_ID"
 test "$(docker inspect -f '{{.Image}}' "$POST_ID")" = "$POST_IMG_ID"
-grep -qiE 'EACCES|EPERM|permission denied|unreadable' "$WORKDIR/log"
+grep -Fq 'vault core key: permission denied' "$WORKDIR/log"
 ```
+
+**判据规范（非计数正文）:**
+
+`EX-03` 对应 `pin_controls`、`VAULT-UPGRADE`、`VAULT-REJECT`。下列编号分别引用本卡上方同号验收条件和验证命令。标有共用入口的项目按对应脚本内的版本、情景和断言分别判定，保留同一次运行的逐项结果。其余项目使用同号命令。禁止用脚本总体退出码代替单项结果。 执行前按下表建立仓外逐项副本，在共用脚本内每个成功断言之后插入 `printf "PASS Vnn\n" >&3`（循环按版本与场景换为本表对应编号，已有同号输出不重复）。复用断言须分别记录各判据，保留原命令及失败传播，不开启 xtrace。用 `bash -euo pipefail runner.sh 3>checks`，收集器只接收同卡固定编号行，按编号排序与本表全部 V 编号逐行 cmp，缺失、重复、意外编号或任一入口失败均拒绝。
+
+- AC　`A01`、`A02`、`A03`、`A04`、`A05`、`A06`、`A07`、`A08`、`A09`、`A10`
+- AC　`A11`、`A12`、`A13`
+- VER　`V01`、`V02`、`V03`、`V04`、`V05`、`V06`、`V07`、`V08`、`V09`、`V10`
+- VER　`V11`、`V12`、`V13`、`V14`、`V15`、`V16`、`V17`、`V18`、`V19`、`V20`
+- VER　`V21`、`V22`、`V23`、`V24`、`V25`、`V26`、`V27`、`V28`、`V29`、`V30`
+- VER　`V31`、`V32`、`V33`、`V34`、`V35`、`V36`、`V37`、`V38`、`V39`、`V40`
+- VER　`V41`、`V42`、`V43`、`V44`、`V45`、`V46`、`V47`、`V48`
 
 **Dependencies:** `KRD-29`
 
@@ -4422,7 +5936,7 @@ grep -qiE 'EACCES|EPERM|permission denied|unreadable' "$WORKDIR/log"
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=Vault 符号链接只读预检、双语文档与 kubelet 双层符号链接正负控; recovery=单提交 revert; complete=yes; self-contained=yes; AC=8/8; VER=4/8; landing=1; prod-files=1; scope=S; deps=KRD-29; writeset=序列化于 KRD-29; release=REL-KRD-01 plan child; split-from=KRD-29; exception=N/A`
+**Granularity:** `type=implementation; axis=Vault 符号链接只读预检、双语文档与 kubelet 双层符号链接正负控; recovery=单提交 revert; complete=yes; self-contained=yes; AC=13/8@EX-03; VER=48/8@EX-03; landing=1; prod-files=1; scope=S; deps=KRD-29; writeset=序列化于 KRD-29; release=REL-KRD-01 plan child; split-from=KRD-29; exception=EX-03`
 
 ---
 
@@ -4432,9 +5946,9 @@ grep -qiE 'EACCES|EPERM|permission denied|unreadable' "$WORKDIR/log"
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** **自 `KRD-19` 拆出（`v0.9` 闭环 `M8-P1-1`；`docker/docker-compose.test.yml` `mega2-data-migrate` 与清理安全分别拆入 `KRD-43` / `KRD-47`）。** 修改 [`linux-megaui-compose.yml`](../../linux-megaui-compose.yml#L140)：将 `mega2` 环境变量抽取为 YAML 锚点 `x-mega2-env: &mega2-env` 并同时复用至 `mega2` 与 `profiles: ["upgrade"]` 一次性服务 `mega2-snowflake-cutover`（`user: "10001:10001"`、`network_mode: host`、`command: ["service", "migrate", "--confirm-snowflake-cutover"]`，确保 `mega2-snowflake-cutover` 与使用 `network_mode: host` 的 `mega2` 访问同一 `127.0.0.1:15433/mega2` 与 `127.0.0.1:16380` 并共享 `MEGA_SNOWFLAKE_DOMAIN`）；保留 `mega2-data:/var/lib/mega2`，新增 `mega2-data-migrate`（`user: "0:0"`、entrypoint `/bin/sh`、`find /var/lib/mega2 -uid 0 -exec chown 10001:10001 {} +`）并在 `mega2` 增设 `depends_on: mega2-data-migrate: condition: service_completed_successfully`。因 `network_mode: host` 与 Compose `networks` 互斥，`VER3` 移除 `$WORKDIR/net.yml`，改为先通过 `docker compose -f linux-megaui-compose.yml --profile upgrade config --format json` 核验 `network_mode == "host"` 与 `&mega2-env` 一致性后提取 `mega2-snowflake-cutover` 命令，再于 `--network "$NET"` 以同一 `$PG_NET_URL`/`$RD_NET_URL` 实测一致的 `snowflake_db_id=$DB_ID`、`$RD_ID` `allocator_version:$DB_ID == "v2"`、`core_key.json` SHA-256/`10001`/`600` 与 `/readyz == 200` 读回（零 `FLUSHDB`）。
+**Description:** **自 `KRD-19` 拆出（`v0.9` 闭环 `M8-P1-1`；`docker/docker-compose.test.yml` `mega2-data-migrate` 与清理安全分别拆入 `KRD-43` / `KRD-47`）。** 修改 [`linux-megaui-compose.yml`](../../linux-megaui-compose.yml#L140)：将 `mega2` 环境变量抽取为 YAML 锚点 `x-mega2-env: &mega2-env` 并同时复用至 `mega2` 与 `profiles: ["upgrade"]` 一次性服务 `mega2-snowflake-cutover`（`user: "10001:10001"`、`network_mode: host`、`command: ["service", "migrate", "--confirm-snowflake-cutover"]`，确保 `mega2-snowflake-cutover` 与使用 `network_mode: host` 的 `mega2` 访问同一 `127.0.0.1:15433/mega2` 与 `127.0.0.1:16380` 并共享 `MEGA_SNOWFLAKE_DOMAIN`）；保留 `mega2-data:/var/lib/mega2`，新增 `mega2-data-migrate`（`user: "0:0"`、entrypoint `/bin/sh`、`find /var/lib/mega2 -uid 0 -exec chown -h 10001:10001 {} +`）并在 `mega2` 增设 `depends_on: mega2-data-migrate: condition: service_completed_successfully`。因 `network_mode: host` 与 Compose `networks` 互斥，`LINUX-UI` 移除 `$WORKDIR/net.yml`，改为先通过 `docker compose -f linux-megaui-compose.yml --profile upgrade config --format json` 核验 `network_mode == "host"` 与 `&mega2-env` 一致性后提取 `mega2-snowflake-cutover` 命令，再于 `--network "$NET"` 以同一 `$PG_NET_URL`/`$RD_NET_URL` 实测一致的 `snowflake_db_id=$DB_ID`、`$RD_ID` `allocator_version:$DB_ID == "v2"`、`core_key.json` SHA-256/`10001`/`600` 与 `/readyz == 200` 读回（零 `FLUSHDB`）。 Redis 卷与启动参数继承 KRD-58。普通卷迁移使用临时 Redis，不替代持久化验证。升级前完成历史审计与显式停机恢复。 旧库升级须按 KRD-31 覆盖默认命令，传入受审历史上界 `--recover-snowflake-through "$THROUGH_MS"`，同代再入须附 `--join-snowflake-generation "$GENERATION"`。未带上界的默认命令仅适用于零历史库。 必须在本卡实现共享 `x-mega2-env: &mega2-env` 与默认命令，执行全局「Compose 模板来源共用检查」（双语文档对照在该文档卡完成），网络与环境回归按 `KRD-46`/`50`/`51` 执行。
 
-**Out of scope:** Inherited；`docker/docker-compose.test.yml` `mega2-data-migrate` 归 `KRD-43`，清理归属负控归 `KRD-47`；`linux-storage-only-compose.yml` 与 Linux 成对文档归 `KRD-33`；两份 OrbStack Compose 归 `KRD-27`/`KRD-34`；四文件静态奇偶门归 `KRD-46`。
+**Out of scope:** Inherited；`docker/docker-compose.test.yml` `mega2-data-migrate` 归 `KRD-43`，清理归属负控归 `KRD-47`；`linux-storage-only-compose.yml` 归 `KRD-33`，旧模板归 `KRD-54`；各模板使用说明由首次改动卡交付，汇总校对见 `KRD-52`；两份 OrbStack Compose 归 `KRD-27`/`KRD-34`；四文件静态奇偶门归 `KRD-46`。
 
 **Current evidence:**
 
@@ -4444,22 +5958,44 @@ grep -qiE 'EACCES|EPERM|permission denied|unreadable' "$WORKDIR/log"
 
 **Acceptance criteria:**
 
-- [ ] `linux-megaui-compose.yml` 的 `mega2-data-migrate` 使用 `find /var/lib/mega2 -uid 0 -exec chown 10001:10001 {} +`
-- [ ] `linux-megaui-compose.yml` 定义共享 `x-mega2-env: &mega2-env` 与 `network_mode: host` 的 `profiles: ["upgrade"]` 服务 `mega2-snowflake-cutover`
-- [ ] 自 `v0.45.10` 经混合属主 2x `mega2-data-migrate` 与同端点 `cutover` 割接后候选 `/readyz` 返回 `200`
-- [ ] 同升级流程完成后 `core_key.json` SHA-256 哈希与升级前完全一致
-- [ ] 同升级流程完成后 `core_key.json` `stat` 属主 UID 为 `10001`
-- [ ] 同升级流程完成后 `core_key.json` `stat` 文件权限模式为 `600`
-- [ ] 同升级流程完成后 `GET /api/v1/blob` 返回 `CommonResult.req_result == true`
-- [ ] 同升级流程完成后 `GET /api/v1/blob` 返回 `CommonResult.data == "krd-object-bytes"`
+- [ ] A01 `linux-megaui-compose.yml` 的 `mega2-data-migrate` 使用 `find /var/lib/mega2 -uid 0 -exec chown -h 10001:10001 {} +`
+- [ ] A02 `linux-megaui-compose.yml` 渲染结果中 `mega2-snowflake-cutover.profiles` 精确等于 `["upgrade"]`
+- [ ] A03 自 `v0.45.10` 经混合属主 2x `mega2-data-migrate` 与同端点 `cutover` 割接后候选 `/readyz` 返回 `200`
+- [ ] A04 自 `v0.45.12` 经混合属主 2x `mega2-data-migrate` 与同端点 `cutover` 割接后候选 `/readyz` 返回 `200`
+- [ ] A05 `v0.45.10` 升级流程完成后 `core_key.json` SHA-256 哈希与升级前完全一致
+- [ ] A06 `v0.45.12` 升级流程完成后 `core_key.json` SHA-256 哈希与升级前完全一致
+- [ ] A07 `v0.45.10` 升级流程完成后 `core_key.json` `stat` 属主 UID 为 `10001`
+- [ ] A08 `v0.45.12` 升级流程完成后 `core_key.json` `stat` 属主 UID 为 `10001`
+- [ ] A09 `v0.45.10` 升级流程完成后 `core_key.json` `stat` 文件权限模式为 `600`
+- [ ] A10 `v0.45.12` 升级流程完成后 `core_key.json` `stat` 文件权限模式为 `600`
+- [ ] A11 `v0.45.10` 升级流程完成后 `GET /api/v1/blob` 返回 `CommonResult.req_result == true`
+- [ ] A12 `v0.45.12` 升级流程完成后 `GET /api/v1/blob` 返回 `CommonResult.req_result == true`
+- [ ] A13 `v0.45.10` 升级流程完成后 `GET /api/v1/blob` 返回 `CommonResult.data == "krd-object-bytes"`
+- [ ] A14 `v0.45.12` 升级流程完成后 `GET /api/v1/blob` 返回 `CommonResult.data == "krd-object-bytes"`
+
+继承非回归门（不重复计入 VER）：`./deploy-local.sh --self-test`、`./deploy-local.sh --self-test-gateway` 及 `source .env.test && bash tests/k8s_redis_persistence.sh` 对本模板重验。
 
 **Verification:**
 
-- [ ] `docker compose -f linux-megaui-compose.yml --profile upgrade config -q`
-- [ ] 核对 `linux-megaui-compose.yml` 渲染配置中 `mega2-data-migrate`、`depends_on` 与 `mega2-snowflake-cutover`：
+- [ ] V01 `docker compose -f linux-megaui-compose.yml --profile upgrade config -q`
+- [ ] V02 LINUX-SPEC  迁移命令使用 find -uid 0 与 chown -h。
+- [ ] V03 LINUX-SPEC  主服务依赖迁移成功。
+- [ ] V04 LINUX-SPEC  割接 profile 精确为 upgrade。
+- [ ] V05 LINUX-SPEC  主服务 host 网络。
+- [ ] V06 LINUX-SPEC  割接服务 host 网络。
+- [ ] V07 LINUX-SPEC  数据库连接串一致。
+- [ ] V08 LINUX-SPEC  Redis 连接串一致。
+
+`LINUX-SPEC` 共用入口。核对 `linux-megaui-compose.yml` 渲染配置中 `mega2-data-migrate`、`depends_on` 与 `mega2-snowflake-cutover`：
 
 ```bash
 set -euo pipefail
+check_upgrade_spec linux-megaui-compose.yml image
+echo "PASS V83" >&3
+check_upgrade_spec linux-megaui-compose.yml pull_policy
+echo "PASS V84" >&3
+check_upgrade_spec linux-megaui-compose.yml migration
+check_upgrade_spec linux-megaui-compose.yml cutover
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
 docker compose -f linux-megaui-compose.yml --profile upgrade config --format json > "$WORKDIR/cfg.json"
@@ -4468,14 +6004,14 @@ import json, sys
 svcs = json.load(open(sys.argv[1], encoding="utf-8"))["services"]
 mig = svcs["mega2-data-migrate"]
 cmd = " ".join(str(x) for x in mig.get("command", [])) if isinstance(mig.get("command"), list) else str(mig.get("command", ""))
-if "find /var/lib/mega2 -uid 0 -exec chown 10001:10001 {} +" not in cmd:
+if "find /var/lib/mega2 -uid 0 -exec chown -h 10001:10001 {} +" not in cmd:
     sys.exit("missing chown command on mega2-data-migrate")
 dep = (svcs["mega2"].get("depends_on") or {}).get("mega2-data-migrate") or {}
 if dep.get("condition") != "service_completed_successfully":
     sys.exit("mega2 missing service_completed_successfully dependency on mega2-data-migrate")
 m2 = svcs["mega2"]
 cut = svcs["mega2-snowflake-cutover"]
-if "upgrade" not in (cut.get("profiles") or []):
+if cut.get("profiles") != ["upgrade"]:
     sys.exit("mega2-snowflake-cutover missing upgrade profile")
 if m2.get("network_mode") != "host" or cut.get("network_mode") != "host":
     sys.exit("mega2 and cutover must both set network_mode: host")
@@ -4488,39 +6024,107 @@ print("KRD25_COMPOSE_SPEC_OK")
 PY
 ```
 
-- [ ] `linux-megaui-compose.yml` 自 `v0.45.10` 前代写入 Vault 与对象，经混合属主 2x 迁移与基于 `--profile upgrade config --format json` 提取 `mega2-snowflake-cutover` 命令对齐 `$PG_NET_URL`/`$RD_NET_URL` 割接后由 UID `10001` 候选读回且核对双日志相同 `snowflake_db_id`（`M8-P1-1`）：
+- [ ] V09 LINUX-UI v0.45.10 首轮迁移后迁移命令成功。
+- [ ] V10 LINUX-UI v0.45.10 首轮迁移后非 root 目标属主未变。
+- [ ] V11 LINUX-UI v0.45.10 首轮迁移后目标内容为 keep。
+- [ ] V12 LINUX-UI v0.45.10 首轮迁移后有效链接仍指向 target。
+- [ ] V13 LINUX-UI v0.45.10 首轮迁移后悬空链接仍指向 absent。
+- [ ] V14 LINUX-UI v0.45.10 首轮迁移后有效链接属主 10001:10001。
+- [ ] V15 LINUX-UI v0.45.10 首轮迁移后悬空链接属主 10001:10001。
+- [ ] V16 LINUX-UI v0.45.10 二次迁移后迁移命令成功。
+- [ ] V17 LINUX-UI v0.45.10 二次迁移后非 root 目标属主未变。
+- [ ] V18 LINUX-UI v0.45.10 二次迁移后目标内容为 keep。
+- [ ] V19 LINUX-UI v0.45.10 二次迁移后有效链接仍指向 target。
+- [ ] V20 LINUX-UI v0.45.10 二次迁移后悬空链接仍指向 absent。
+- [ ] V21 LINUX-UI v0.45.10 二次迁移后有效链接属主 10001:10001。
+- [ ] V22 LINUX-UI v0.45.10 二次迁移后悬空链接属主 10001:10001。
+- [ ] V23 LINUX-UI v0.45.10 旧服务退出后 64 个旧版 Redis 槽均无租约。
+- [ ] V24 LINUX-UI v0.45.10 无历史上界时割接进程返回 1。
+- [ ] V25 LINUX-UI v0.45.10 诊断含 `snowflake_history_bound_required`。
+- [ ] V26 LINUX-UI v0.45.10 拒绝后 Redis 无分配器版本键。
+- [ ] V27 LINUX-UI v0.45.10 有界恢复正常退出。
+- [ ] V28 LINUX-UI v0.45.10 割接返回数据库 ID。
+- [ ] V29 LINUX-UI v0.45.10 该 ID 对应 allocator_version 为 v2。
+- [ ] V30 LINUX-UI v0.45.10 代号是非零规范 UUID。
+- [ ] V31 LINUX-UI v0.45.10 代号与割接回执匹配。
+- [ ] V32 LINUX-UI v0.45.10 同代健康复检正常退出。
+- [ ] V33 LINUX-UI v0.45.10 复检未更换代号。
+- [ ] V34 LINUX-UI v0.45.10 高水位快照至少 66 个字段。
+- [ ] V35 LINUX-UI v0.45.10 复检未更改高水位快照。
+- [ ] V36 LINUX-UI v0.45.10 候选 `/readyz` 为 200。
+- [ ] V37 LINUX-UI v0.45.10 密钥摘要与迁移前相同。
+- [ ] V38 LINUX-UI v0.45.10 新建条目请求成功。
+- [ ] V39 LINUX-UI v0.45.10 新提交集合非空。
+- [ ] V40 LINUX-UI v0.45.10 最早新提交逻辑时间大于审计上界。
+- [ ] V41 LINUX-UI v0.45.10 候选与割接数据库 ID 一致。
+- [ ] V42 LINUX-UI v0.45.10 密钥 UID=10001。
+- [ ] V43 LINUX-UI v0.45.10 密钥权限 600。
+- [ ] V44 LINUX-UI v0.45.10 对象读取结果标志为 true。
+- [ ] V45 LINUX-UI v0.45.10 对象内容为 krd-object-bytes。
+- [ ] V46 LINUX-UI v0.45.12 首轮迁移后迁移命令成功。
+- [ ] V47 LINUX-UI v0.45.12 首轮迁移后非 root 目标属主未变。
+- [ ] V48 LINUX-UI v0.45.12 首轮迁移后目标内容为 keep。
+- [ ] V49 LINUX-UI v0.45.12 首轮迁移后有效链接仍指向 target。
+- [ ] V50 LINUX-UI v0.45.12 首轮迁移后悬空链接仍指向 absent。
+- [ ] V51 LINUX-UI v0.45.12 首轮迁移后有效链接属主 10001:10001。
+- [ ] V52 LINUX-UI v0.45.12 首轮迁移后悬空链接属主 10001:10001。
+- [ ] V53 LINUX-UI v0.45.12 二次迁移后迁移命令成功。
+- [ ] V54 LINUX-UI v0.45.12 二次迁移后非 root 目标属主未变。
+- [ ] V55 LINUX-UI v0.45.12 二次迁移后目标内容为 keep。
+- [ ] V56 LINUX-UI v0.45.12 二次迁移后有效链接仍指向 target。
+- [ ] V57 LINUX-UI v0.45.12 二次迁移后悬空链接仍指向 absent。
+- [ ] V58 LINUX-UI v0.45.12 二次迁移后有效链接属主 10001:10001。
+- [ ] V59 LINUX-UI v0.45.12 二次迁移后悬空链接属主 10001:10001。
+- [ ] V60 LINUX-UI v0.45.12 旧服务退出后 64 个旧版 Redis 槽均无租约。
+- [ ] V61 LINUX-UI v0.45.12 无历史上界时割接进程返回 1。
+- [ ] V62 LINUX-UI v0.45.12 诊断含 `snowflake_history_bound_required`。
+- [ ] V63 LINUX-UI v0.45.12 拒绝后 Redis 无分配器版本键。
+- [ ] V64 LINUX-UI v0.45.12 有界恢复正常退出。
+- [ ] V65 LINUX-UI v0.45.12 割接返回数据库 ID。
+- [ ] V66 LINUX-UI v0.45.12 该 ID 对应 allocator_version 为 v2。
+- [ ] V67 LINUX-UI v0.45.12 代号是非零规范 UUID。
+- [ ] V68 LINUX-UI v0.45.12 代号与割接回执匹配。
+- [ ] V69 LINUX-UI v0.45.12 同代健康复检正常退出。
+- [ ] V70 LINUX-UI v0.45.12 复检未更换代号。
+- [ ] V71 LINUX-UI v0.45.12 高水位快照至少 66 个字段。
+- [ ] V72 LINUX-UI v0.45.12 复检未更改高水位快照。
+- [ ] V73 LINUX-UI v0.45.12 候选 `/readyz` 为 200。
+- [ ] V74 LINUX-UI v0.45.12 密钥摘要与迁移前相同。
+- [ ] V75 LINUX-UI v0.45.12 新建条目请求成功。
+- [ ] V76 LINUX-UI v0.45.12 新提交集合非空。
+- [ ] V77 LINUX-UI v0.45.12 最早新提交逻辑时间大于审计上界。
+- [ ] V78 LINUX-UI v0.45.12 候选与割接数据库 ID 一致。
+- [ ] V79 LINUX-UI v0.45.12 密钥 UID=10001。
+- [ ] V80 LINUX-UI v0.45.12 密钥权限 600。
+- [ ] V81 LINUX-UI v0.45.12 对象读取结果标志为 true。
+- [ ] V82 LINUX-UI v0.45.12 对象内容为 krd-object-bytes。
+- [ ] V83 LINUX-SPEC  主服务、迁移和割接服务的镜像默认值及显式覆盖均正确。
+- [ ] V84 LINUX-SPEC  三服务的拉取策略默认值及显式覆盖均正确。
+
+`LINUX-UI` 共用入口。`linux-megaui-compose.yml` 自 `v0.45.10`、`v0.45.12` 两个版本分别 前代写入 Vault 与对象，经混合属主 2x 迁移与基于 `--profile upgrade config --format json` 提取 `mega2-snowflake-cutover` 命令对齐 `$PG_NET_URL`/`$RD_NET_URL` 割接后由 UID `10001` 候选读回且核对双日志相同 `snowflake_db_id`（`M8-P1-1`）：
 
 ```bash
 set -euo pipefail
-assert_docker_absent() {
-  local kind="$1" name="$2" out rc
-  set +e
-  out=$(docker "$kind" inspect "$name" 2>&1)
-  rc=$?
-  set -e
-  if [ "$rc" -eq 0 ]; then
-    echo "FAIL: pre-existing ${kind} ${name}" >&2
-    exit 1
-  fi
-  if grep -Eiq 'Cannot connect to the Docker daemon|Is the docker daemon running|dial unix|connection refused|permission denied|error during connect' <<<"$out"; then
-    echo "FAIL: docker transport/daemon error inspecting ${kind} ${name} (rc=${rc}): ${out}" >&2
-    exit 1
-  fi
-  if ! grep -Eiq "(No such ${kind}|${kind} .* not found|Error: No such object:)" <<<"$out"; then
-    echo "FAIL: unexpected docker ${kind} inspect error for ${name} (rc=${rc}): ${out}" >&2
-    exit 1
-  fi
-}
+for PRE_IMG in docker.io/genedna/mega2@sha256:dab45465c5c1f975811b9243f6480af5ef8cc6f5fef75086988037b0ab3ab183 docker.io/genedna/mega2@sha256:a4fd7f812d1c6d388df7b82271ff4b0dad61814df24254beab24e6439b82525f; do
+(
+set -euo pipefail
+printf "upgrade base %s\n" "$PRE_IMG"
+
 source .env.test
-docker compose -f docker/docker-compose.test.yml up -d --wait postgres rustfs rustfs-init
-PRE_IMG="docker.io/genedna/mega2@sha256:dab45465c5c1f975811b9243f6480af5ef8cc6f5fef75086988037b0ab3ab183"
+docker compose -p "${MEGA2_IT_PROJECT:?}" -f docker/docker-compose.test.yml up -d --wait postgres rustfs rustfs-init
+
 docker image inspect "$PRE_IMG" >/dev/null 2>&1 || docker pull "$PRE_IMG" >/dev/null
 PRE_IMG_ID=$(docker image inspect -f '{{.Id}}' "$PRE_IMG")
-POST_IMG_ID=$(docker image inspect -f '{{.Id}}' mega2-krd25-check)
+POST_KEY=KRD32
+POST_TAG="$KRD32_TAG"
+POST_IMG_ID="$KRD32_IMAGE_ID"
+check_pin KRD32 "$POST_TAG" "$POST_IMG_ID"
 test "$PRE_IMG_ID" != "$POST_IMG_ID"
-export MEGA2_IMAGE=mega2-krd25-check
+export MEGA2_IMAGE="${KRD32_IMAGE_ID:?}" MEGA2_PULL_POLICY=never
+check_pin KRD32 "$KRD32_TAG" "$KRD32_IMAGE_ID"
 export MEGA2_PULL_POLICY=never
-RUN_ID="$$-$(date +%s)-$RANDOM"
+RUN_ID=$(fixture_nonce)
+DB_RESERVED=0
 PROJ="krd25-megaui-vol-${RUN_ID}"
 FILE="linux-megaui-compose.yml"
 PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
@@ -4533,26 +6137,81 @@ RD_ID=""
 PRE_ID=""
 POST_ID=""
 COMPOSE_OWNED=0
+WORKDIR=""
+
+
+
+
+remove_fixture() {
+  local id="$1" left
+  [ -n "$id" ] || return 0
+  [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
+  docker rm -fv "$id" >/dev/null || return 1
+  left=$(docker container ls -aq --no-trunc --filter "id=$id") || return 1
+  [ -z "$left" ]
+}
+cleanup() {
+  local rc=$? failed=0 remaining kind cid
+  trap - EXIT
+  set +e
+  trap "" INT TERM HUP
+  fixture_cleanup "$RUN_ID" || failed=1
+  if [ "$COMPOSE_OWNED" -eq 1 ]; then
+    docker compose -p "$PROJ" -f "$FILE" down -v --remove-orphans >/dev/null || failed=1
+    for kind in container volume network; do
+      if [ "$kind" = container ]; then
+        remaining=$(docker container ls -aq --filter "label=com.docker.compose.project=$PROJ") || failed=1
+      else
+        remaining=$(docker "$kind" ls -q --filter "label=com.docker.compose.project=$PROJ") || failed=1
+      fi
+      [ -z "$remaining" ] || failed=1
+    done
+  fi
+
+
+
+
+
+
+
+
+
+
+
+
+
+  if [ "$DB_RESERVED" -eq 1 ]; then
+    docker exec "$PG_CID" psql -X -v ON_ERROR_STOP=1 -U mega2 -d postgres -c "DROP DATABASE IF EXISTS \"$DB\" WITH (FORCE);" >/dev/null || failed=1
+    remaining=$(docker exec "$PG_CID" psql -XAt -v ON_ERROR_STOP=1 -U mega2 -d postgres -c "SELECT count(*) FROM pg_database WHERE datname='$DB'") || failed=1
+    [ "$remaining" = 0 ] || failed=1
+  fi
+  rm -rf "$WORKDIR" || failed=1
+  if [ "$failed" -ne 0 ]; then
+    echo "fixture cleanup failed for $RUN_ID" >&2
+    if [ "$rc" -eq 0 ]; then rc=1; fi
+  fi
+  exit "$rc"
+}
+
+
+
+
+
+
+
+
+
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
 WORKDIR="$(mktemp -d)"
 CFG="$WORKDIR/config.toml"
 ENV_FILE="$WORKDIR/env"
-PG_CID=$(docker compose -f docker/docker-compose.test.yml ps -q postgres)
+PG_CID=$(docker compose -p "${MEGA2_IT_PROJECT:?}" -f docker/docker-compose.test.yml ps -q postgres)
 NET=$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' "$PG_CID")
-cleanup() {
-  if [ -n "${PRE_ID:-}" ]; then docker rm -f "$PRE_ID" >/dev/null 2>&1 || true; fi
-  if [ -n "${POST_ID:-}" ]; then docker rm -f "$POST_ID" >/dev/null 2>&1 || true; fi
-  if [ "${COMPOSE_OWNED:-0}" -eq 1 ]; then docker compose -p "$PROJ" -f "$FILE" down -v --remove-orphans >/dev/null 2>&1 || true; fi
-  if [ -n "${RD_ID:-}" ]; then docker rm -f "$RD_ID" >/dev/null 2>&1 || true; fi
-  if [ "${CREATED_DB:-0}" -eq 1 ]; then
-    docker exec "$PG_CID" psql -U mega2 -d postgres -c "DROP DATABASE IF EXISTS \"$DB\" WITH (FORCE);" >/dev/null 2>&1 || true
-  fi
-  rm -rf "$WORKDIR"
-}
-trap cleanup EXIT
-docker exec "$PG_CID" psql -U mega2 -d postgres -c "CREATE DATABASE \"$DB\";" >/dev/null
+fixture_database
 CREATED_DB=1
 assert_docker_absent container "$RD_CTR"
-RD_ID=$(docker run -d --name "$RD_CTR" --network "$NET" redis:8.10.1-alpine3.23)
+RD_ID=$(docker run --label "krd.fixture=$RUN_ID" -d --name "$RD_CTR" --network "$NET" --tmpfs /data:rw,size=128m redis:8.10.1-alpine3.23 redis-server --appendonly yes --appendfsync always --maxmemory-policy noeviction)
 test -n "$RD_ID"
 rd_ok=0
 for _ in $(seq 1 30); do
@@ -4583,31 +6242,26 @@ print(shlex.join(cmd) if isinstance(cmd, list) else str(cmd))
 PY
 )
 sed 's#base_dir = "/tmp/.mono"#base_dir = "/var/lib/mega2"#' config/config.toml > "$CFG"
-grep -q 'find /var/lib/mega2 -uid 0 -exec chown 10001:10001 {} +' linux-megaui-compose.yml
-EXISTING_CTRS=$(docker compose -p "$PROJ" -f "$FILE" ps -aq)
-EXISTING_VOLS=$(docker volume ls -q --filter "label=com.docker.compose.project=${PROJ}")
-EXISTING_VOL_NAMES=$(docker volume ls -q --filter "name=^${PROJ}_")
-EXISTING_NETS=$(docker network ls -q --filter "label=com.docker.compose.project=${PROJ}")
-EXISTING_NAMED_NETS=$(docker network ls -q --filter "name=^${PROJ}_default$")
-test -z "$EXISTING_CTRS"
-test -z "$EXISTING_VOLS"
-test -z "$EXISTING_VOL_NAMES"
-test -z "$EXISTING_NETS"
-test -z "$EXISTING_NAMED_NETS"
-COMPOSE_OWNED=1
+CFG_SOURCE="$CFG"
+CFG="$WORKDIR/candidate.toml"
+cp "$CFG_SOURCE" "$CFG"
+docker run --rm --network none --user 0:0 --entrypoint /bin/sh -v "$CFG":/fixture "$POST_IMG_ID" -ec 'chown 10001:10001 /fixture; chmod 0400 /fixture'
+docker run --rm --network none --user 10001:10001 --entrypoint /bin/sh -v "$CFG":/tmp/krd-config.toml:ro "$POST_IMG_ID" -ec 'test -s /tmp/krd-config.toml; cat /tmp/krd-config.toml >/dev/null'
+grep -q 'find /var/lib/mega2 -uid 0 -exec chown -h 10001:10001 {} +' linux-megaui-compose.yml
+claim_compose
 docker compose -p "$PROJ" -f "$FILE" up --no-start --no-deps mega2-data-migrate
 VOL="$(docker volume ls -q --filter "label=com.docker.compose.project=${PROJ}" --filter "label=com.docker.compose.volume=mega2-data")"
 test -n "$VOL"
 assert_docker_absent container "$PRE"
-PRE_ID=$(docker run -d --name "$PRE" --user 0:0 --network "$NET" --env-file "$ENV_FILE" \
-  -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG":/tmp/krd-config.toml:ro -v "$VOL":/var/lib/mega2 \
+PRE_ID=$(docker run --label "krd.fixture=$RUN_ID" -d --name "$PRE" --user 0:0 --network "$NET" --env-file "$ENV_FILE" \
+  -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG_SOURCE":/tmp/krd-config.toml:ro -v "$VOL":/var/lib/mega2 \
   -p "127.0.0.1:${PORT}:8000" "$PRE_IMG")
 test -n "$PRE_ID"
 test "$(docker inspect -f '{{.Image}}' "$PRE_ID")" = "$PRE_IMG_ID"
 ok=0
 code=000
 for _ in $(seq 1 60); do
-  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/api/openapi.json" || true)
+  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/api/openapi.json") || code=000
   if [ "$code" = "200" ]; then ok=1; break; fi
   sleep 1
 done
@@ -4617,38 +6271,118 @@ cat > "$WORKDIR/entry.json" <<'EOF'
 {"is_directory":false,"name":"krd-object.txt","path":"","content":"krd-object-bytes","skip_build":true}
 EOF
 curl --connect-timeout 2 --max-time 5 -fsS -X POST "http://127.0.0.1:${PORT}/api/v1/create-entry" -H 'content-type: application/json' --data-binary @"$WORKDIR/entry.json" >/dev/null
-BEFORE=$(docker run --rm --user 0:0 --entrypoint sha256sum -v "$VOL":/var/lib/mega2 mega2-krd25-check /var/lib/mega2/vault/core_key.json)
-docker rm -f "$PRE_ID" >/dev/null
+BEFORE=$(docker run --rm --user 0:0 --entrypoint sha256sum -v "$VOL":/var/lib/mega2 "$KRD32_IMAGE_ID" /var/lib/mega2/vault/core_key.json)
+remove_fixture "$PRE_ID"
 PRE_ID=""
-drained=0
-for _ in $(seq 1 45); do
-  cnt=$(docker exec "$RD_ID" sh -lc 'c=0; for i in $(seq 0 63); do v=$(redis-cli GET "mega2:snowflake:worker:$i"); [ -n "$v" ] && c=$((c+1)); done; echo "$c"')
-  if [ "$cnt" -eq 0 ]; then drained=1; break; fi
+await_legacy_leases "$RD_ID"
+docker run --rm --user 0:0 --entrypoint /bin/sh -v "$VOL":/var/lib/mega2 "$KRD32_IMAGE_ID" -c 'chmod 0600 /var/lib/mega2/vault/core_key.json; chown -R 0:0 /var/lib/mega2; chown 10001:10001 /var/lib/mega2'
+docker run --rm --network none --user 0:0 --entrypoint /bin/sh -v "$VOL":/var/lib/mega2 "$KRD32_IMAGE_ID" -ec '
+  cd /var/lib/mega2
+  mkdir .ownership-test
+  cd .ownership-test
+  printf keep > target
+  chown 21001:21002 target
+  ln -s target live
+  ln -s absent broken
+  test "$(stat -c %u live)" = 0
+  test "$(stat -c %u broken)" = 0
+'
+run_verified compose -p "$PROJ" -f "$FILE" run --no-deps mega2-data-migrate
+docker run --rm --network none --user 0:0 --entrypoint /bin/sh -v "$VOL":/var/lib/mega2:ro "$KRD32_IMAGE_ID" -ec '
+  cd /var/lib/mega2/.ownership-test
+  test "$(stat -c %u:%g target)" = 21001:21002
+  test "$(cat target)" = keep
+  test "$(readlink live)" = target
+  test "$(readlink broken)" = absent
+  test "$(stat -c %u:%g live)" = 10001:10001
+  test "$(stat -c %u:%g broken)" = 10001:10001
+'
+run_verified compose -p "$PROJ" -f "$FILE" run --no-deps mega2-data-migrate
+docker run --rm --network none --user 0:0 --entrypoint /bin/sh -v "$VOL":/var/lib/mega2:ro "$KRD32_IMAGE_ID" -ec '
+  cd /var/lib/mega2/.ownership-test
+  test "$(stat -c %u:%g target)" = 21001:21002
+  test "$(cat target)" = keep
+  test "$(readlink live)" = target
+  test "$(readlink broken)" = absent
+  test "$(stat -c %u:%g live)" = 10001:10001
+  test "$(stat -c %u:%g broken)" = 10001:10001
+'
+docker run --rm --network none --user 0:0 --entrypoint /bin/sh -v "$VOL":/var/lib/mega2 "$KRD32_IMAGE_ID" -ec '
+  cd /var/lib/mega2/.ownership-test
+  rm live broken target
+  cd ..
+  rmdir .ownership-test
+'
+read -r -a CUTOVER_ARGS <<<"$CUTOVER_CMD"
+cutover() {
+  local verify_args=()
+  if [ "${1:-}" = --expect-history-rejection ]; then
+    verify_args=("$1")
+    shift
+  fi
+  run_verified ${verify_args[@]+"${verify_args[@]}"} run --user 10001:10001 --network "$NET" \
+  -e MEGA_LOG__WITH_ANSI=false -e MEGA_LOG__FORMAT=text -e MEGA_LOG__PRINT_STD=true -e MEGA_LOG__LEVEL=info -e MEGA_DATABASE__DB_URL="$PG_NET_URL" -e MEGA_REDIS__URL="$RD_NET_URL" -e MEGA_BASE_DIR=/var/lib/mega2 \
+  -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG":/tmp/krd-config.toml:ro -v "$VOL":/var/lib/mega2 \
+  "$KRD32_IMAGE_ID" "${CUTOVER_ARGS[@]}" "$@"
+}
+cutover --expect-history-rejection >"$WORKDIR/no-bound.log" 2>&1
+
+
+
+grep -Fq 'snowflake_history_bound_required' "$WORKDIR/no-bound.log"
+versions=$(docker exec "$RD_ID" redis-cli --scan --pattern 'mega2:snowflake:allocator_version:*')
+test -z "$versions"
+sample_clocks() {
+  pg_ms=$(docker exec "$PG_CID" psql -XAt -v ON_ERROR_STOP=1 -U mega2 -d "$DB" -c 'select floor(extract(epoch from clock_timestamp()) * 1000)::bigint')
+  rd_pair=$(docker exec "$RD_ID" redis-cli --raw TIME)
+  rd_ms=$(printf '%s\n' "$rd_pair" | python3 -c 'import sys; sec,us=map(int,sys.stdin.read().split()); print(sec*1000+us//1000)')
+  host_ms=$(python3 -c 'import time; print(time.time_ns()//1000000)')
+  # Same Linux kernel as both the old and candidate app images, also on OrbStack.
+  app_sec=$(docker run --rm --network none --entrypoint /bin/date "$KRD32_IMAGE_ID" +%s)
+  for n in "$pg_ms" "$rd_ms" "$host_ms" "$app_sec"; do [[ "$n" =~ ^[1-9][0-9]+$ ]]; done
+  app_ms=$((app_sec*1000))
+}
+sample_clocks
+commit_times() {
+  docker exec "$PG_CID" psql -XAt -v ON_ERROR_STOP=1 -U mega2 -d "$DB" -c 'SELECT id FROM mega_commit ORDER BY id'
+}
+commit_times >"$WORKDIR/old-ids"
+latest_old=$(python3 -c 'import sys; print((max(map(int,sys.stdin))>>14)+1582136402000)' <"$WORKDIR/old-ids")
+through_ms=$(python3 -c 'import sys; print(max(map(int,sys.argv[1:]))+3000)' "$pg_ms" "$rd_ms" "$host_ms" "$app_ms" "$latest_old")
+for _ in $(seq 1 30); do
+  sample_clocks
+  if (( pg_ms > through_ms && rd_ms > through_ms && host_ms > through_ms && app_ms > through_ms )); then break; fi
   sleep 1
 done
-test "$drained" -eq 1
-docker run --rm --user 0:0 --entrypoint /bin/sh -v "$VOL":/var/lib/mega2 mega2-krd25-check -c 'chmod 0600 /var/lib/mega2/vault/core_key.json; chown -R 0:0 /var/lib/mega2; chown 10001:10001 /var/lib/mega2'
-docker compose -p "$PROJ" -f "$FILE" run --rm --no-deps mega2-data-migrate
-docker compose -p "$PROJ" -f "$FILE" run --rm --no-deps mega2-data-migrate
-read -r -a CUTOVER_ARGS <<<"$CUTOVER_CMD"
-CUTOVER_OUT=$(docker run --rm --user 10001:10001 --network "$NET" \
-  -e MEGA_DATABASE__DB_URL="$PG_NET_URL" -e MEGA_REDIS__URL="$RD_NET_URL" -e MEGA_BASE_DIR=/var/lib/mega2 \
-  -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG":/tmp/krd-config.toml:ro -v "$VOL":/var/lib/mega2 \
-  mega2-krd25-check "${CUTOVER_ARGS[@]}" 2>&1)
+(( pg_ms > through_ms && rd_ms > through_ms && host_ms > through_ms && app_ms > through_ms ))
+CUTOVER_OUT=$(cutover --recover-snowflake-through "$through_ms" 2>&1)
+
+
+
 printf '%s\n' "$CUTOVER_OUT"
 DB_ID=$(printf '%s\n' "$CUTOVER_OUT" | sed -n 's/.*snowflake_db_id=\([0-9a-fA-F]\{16,64\}\).*/\1/p' | head -n1)
 test -n "$DB_ID"
 test "$(docker exec "$RD_ID" redis-cli GET "mega2:snowflake:allocator_version:${DB_ID}")" = "v2"
+generation=$(docker exec "$RD_ID" redis-cli --raw GET "mega2:snowflake:generation:$DB_ID")
+python3 -c 'import sys,uuid; u=uuid.UUID(sys.argv[1]); sys.exit(0 if u.int and str(u)==sys.argv[1] else 1)' "$generation"
+grep -Fq "snowflake_generation=$generation" <<<"$CUTOVER_OUT"
+hwm_snapshot() {
+  docker exec "$RD_ID" redis-cli --json HGETALL mega2:snowflake:hwm:v2 | python3 -c 'import json,sys; h=json.load(sys.stdin); print(json.dumps(h,sort_keys=True) if len(h)>=66 else sys.exit(1))'
+}
+hwm_before=$(hwm_snapshot)
+cutover >"$WORKDIR/healthy-recheck.log" 2>&1
+grep -Fq "snowflake_generation=$generation" "$WORKDIR/healthy-recheck.log"
+test "$(hwm_snapshot)" = "$hwm_before"
 assert_docker_absent container "$POST"
-POST_ID=$(docker run -d --name "$POST" --user 10001:10001 --network "$NET" --env-file "$ENV_FILE" \
-  -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG":/tmp/krd-config.toml:ro -v "$VOL":/var/lib/mega2 \
-  -p "127.0.0.1:${PORT}:8000" mega2-krd25-check)
+POST_ID=$(docker run --label "krd.fixture=$RUN_ID" -d --name "$POST" --user 10001:10001 --network "$NET" --env-file "$ENV_FILE" \
+  -e MEGA_LOG__WITH_ANSI=false -e MEGA_LOG__FORMAT=text -e MEGA_LOG__PRINT_STD=true -e MEGA_LOG__LEVEL=info -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG":/tmp/krd-config.toml:ro -v "$VOL":/var/lib/mega2 \
+  -p "127.0.0.1:${PORT}:8000" "$KRD32_IMAGE_ID")
 test -n "$POST_ID"
 test "$(docker inspect -f '{{.Image}}' "$POST_ID")" = "$POST_IMG_ID"
 ok=0
 code=000
 for _ in $(seq 1 60); do
-  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/readyz" || true)
+  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/readyz") || code=000
   if [ "$code" = "200" ]; then ok=1; break; fi
   sleep 1
 done
@@ -4656,26 +6390,64 @@ test "$ok" -eq 1
 test "$code" = "200"
 CAND_DB_ID=$(docker logs "$POST_ID" 2>&1 | sed -n 's/.*snowflake_db_id=\([0-9a-fA-F]\{16,64\}\).*/\1/p' | head -n1)
 test "$CAND_DB_ID" = "$DB_ID"
-AFTER=$(docker run --rm --user 0:0 --entrypoint sha256sum -v "$VOL":/var/lib/mega2 mega2-krd25-check /var/lib/mega2/vault/core_key.json)
+AFTER=$(docker run --rm --user 0:0 --entrypoint sha256sum -v "$VOL":/var/lib/mega2 "$KRD32_IMAGE_ID" /var/lib/mega2/vault/core_key.json)
 test "$BEFORE" = "$AFTER"
-STAT_UID=$(docker run --rm --user 0:0 --entrypoint stat -v "$VOL":/var/lib/mega2 mega2-krd25-check -c '%u' /var/lib/mega2/vault/core_key.json)
+STAT_UID=$(docker run --rm --user 0:0 --entrypoint stat -v "$VOL":/var/lib/mega2 "$KRD32_IMAGE_ID" -c '%u' /var/lib/mega2/vault/core_key.json)
 test "$STAT_UID" = "10001"
-STAT_MODE=$(docker run --rm --user 0:0 --entrypoint stat -v "$VOL":/var/lib/mega2 mega2-krd25-check -c '%a' /var/lib/mega2/vault/core_key.json)
+STAT_MODE=$(docker run --rm --user 0:0 --entrypoint stat -v "$VOL":/var/lib/mega2 "$KRD32_IMAGE_ID" -c '%a' /var/lib/mega2/vault/core_key.json)
 test "$STAT_MODE" = "600"
-curl --connect-timeout 2 --max-time 5 -fsS "http://127.0.0.1:${PORT}/api/v1/blob?path=/krd-object.txt&refs=main" | jq -e '.req_result == true and .data == "krd-object-bytes"'
+# Read the default root without a ref override.
+case "$PRE_IMG" in
+  docker.io/genedna/mega2@sha256:dab45465c5c1f975811b9243f6480af5ef8cc6f5fef75086988037b0ab3ab183) result_id=V44 bytes_id=V45 ;;
+  docker.io/genedna/mega2@sha256:a4fd7f812d1c6d388df7b82271ff4b0dad61814df24254beab24e6439b82525f) result_id=V81 bytes_id=V82 ;;
+  *) exit 1 ;;
+esac
+blob=$(curl --connect-timeout 2 --max-time 5 -fsS "http://127.0.0.1:${PORT}/api/v1/blob?path=/krd-object.txt")
+jq -es 'length == 1 and .[0].req_result == true' <<<"$blob" >/dev/null
+echo "PASS $result_id" >&3
+jq -es 'length == 1 and .[0].data == "krd-object-bytes"' <<<"$blob" >/dev/null
+echo "PASS $bytes_id" >&3
+curl --connect-timeout 2 --max-time 10 -fsS -X POST "http://127.0.0.1:$PORT/api/v1/create-entry" -H 'content-type: application/json' --data-binary '{"is_directory":false,"name":"krd-post-cutover.txt","path":"","content":"new","skip_build":true}' >/dev/null
+commit_times >"$WORKDIR/new-ids"
+python3 - "$WORKDIR" "$through_ms" <<'CHECK_ID'
+import sys,pathlib
+def ids(name):
+    return set(map(int,(pathlib.Path(sys.argv[1])/name).read_text().splitlines()))
+new=ids("new-ids")-ids("old-ids")
+if not new or (min(new)>>14)+1582136402000 <= int(sys.argv[2]):
+    sys.exit("first candidate commit is not past the audited cutoff")
+CHECK_ID
+)
+done
 ```
+
+**判据规范（非计数正文）:**
+
+`EX-04` 对应 `LINUX-SPEC`、`LINUX-UI`。下列编号分别引用本卡上方同号验收条件和验证命令。标有共用入口的项目按对应脚本内的版本、情景和断言分别判定，保留同一次运行的逐项结果。其余项目使用同号命令。禁止用脚本总体退出码代替单项结果。 执行前按下表建立仓外逐项副本，在共用脚本内每个成功断言之后插入 `printf "PASS Vnn\n" >&3`（循环按版本与场景换为本表对应编号，已有同号输出不重复）。复用断言须分别记录各判据，保留原命令及失败传播，不开启 xtrace。用 `bash -euo pipefail runner.sh 3>checks`，收集器只接收同卡固定编号行，按编号排序与本表全部 V 编号逐行 cmp，缺失、重复、意外编号或任一入口失败均拒绝。
+
+- AC　`A01`、`A02`、`A03`、`A04`、`A05`、`A06`、`A07`、`A08`、`A09`、`A10`
+- AC　`A11`、`A12`、`A13`、`A14`
+- VER　`V01`、`V02`、`V03`、`V04`、`V05`、`V06`、`V07`、`V08`、`V09`、`V10`
+- VER　`V11`、`V12`、`V13`、`V14`、`V15`、`V16`、`V17`、`V18`、`V19`、`V20`
+- VER　`V21`、`V22`、`V23`、`V24`、`V25`、`V26`、`V27`、`V28`、`V29`、`V30`
+- VER　`V31`、`V32`、`V33`、`V34`、`V35`、`V36`、`V37`、`V38`、`V39`、`V40`
+- VER　`V41`、`V42`、`V43`、`V44`、`V45`、`V46`、`V47`、`V48`、`V49`、`V50`
+- VER　`V51`、`V52`、`V53`、`V54`、`V55`、`V56`、`V57`、`V58`、`V59`、`V60`
+- VER　`V61`、`V62`、`V63`、`V64`、`V65`、`V66`、`V67`、`V68`、`V69`、`V70`
+- VER　`V71`、`V72`、`V73`、`V74`、`V75`、`V76`、`V77`、`V78`、`V79`、`V80`
+- VER　`V81`、`V82`、`V83`、`V84`
 
 **Dependencies:** `KRD-32`
 
 **Deliverables:** Inherited
 
-**Implementation write set:** `linux-megaui-compose.yml`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+**Implementation write set:** `linux-megaui-compose.yml`、`docs/deployment.md`、`docs/deployment.zh.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
 **Release write set:** Inherited
 
-**Files likely touched:** linux-megaui-compose.yml
+**Files likely touched:** linux-megaui-compose.yml, docs/deployment.md, docs/deployment.zh.md
 
-**Docs and compatibility impact:** `linux-megaui-compose.yml` 卷迁移、共享 `&mega2-env` 与 `network_mode: host` 割接服务到位；`docker/docker-compose.test.yml` 迁入 `KRD-43`/`47`，三份 Linux Compose 运维与升级手册由 `KRD-33` 与 `KRD-46` 成对更新 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md)。
+**Docs and compatibility impact:** Linux megaui 根模板旧卷迁移与同端点割接 同卡同步 `docs/deployment.md`、`docs/deployment.zh.md`。
 
 **Rollback mode:** `revert`
 
@@ -4693,7 +6465,7 @@ curl --connect-timeout 2 --max-time 5 -fsS "http://127.0.0.1:${PORT}/api/v1/blob
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=linux-megaui Compose 卷迁移、host 同端点 cutover 与升级读回; recovery=单提交 revert; complete=yes; self-contained=yes; AC=8/8; VER=3/8; landing=1; prod-files=1; scope=S; deps=KRD-32; writeset=序列化于 KRD-32; release=REL-KRD-01 plan child; split-from=KRD-19; exception=N/A`
+**Granularity:** `type=implementation; axis=linux-megaui Compose 卷迁移、host 同端点 cutover 与升级读回; recovery=单提交 revert; complete=yes; self-contained=yes; AC=14/8@EX-04; VER=84/8@EX-04; landing=1; prod-files=1; scope=S; deps=KRD-32; writeset=序列化于 KRD-32; release=REL-KRD-01 plan child; split-from=KRD-19; exception=EX-04`
 
 ---
 
@@ -4704,9 +6476,9 @@ curl --connect-timeout 2 --max-time 5 -fsS "http://127.0.0.1:${PORT}/api/v1/blob
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** **自 `KRD-25` 拆出（`v0.9` 将 `M7-01`/`M8-01`/`M8-P2-3`/`O-3` 清理归属与碰撞安全负控制拆入下一卡 `KRD-47`）。** 修改 [`docker/docker-compose.test.yml`](../../docker/docker-compose.test.yml#L234) 保留 `mega2-data:/var/lib/mega2`，新增一次性服务 `mega2-data-migrate`（`image: ${MEGA2_IMAGE:-mega2:local}`、`pull_policy: ${MEGA2_PULL_POLICY:-never}`、`user: "0:0"`、entrypoint `/bin/sh`、`find /var/lib/mega2 -uid 0 -exec chown 10001:10001 {} +`），并在 `mega2` 服务增设 `depends_on: mega2-data-migrate: condition: service_completed_successfully`。
+**Description:** **自 `KRD-25` 拆出（`v0.9` 将 `M7-01`/`M8-01`/`M8-P2-3`/`O-3` 清理归属与碰撞安全负控制拆入下一卡 `KRD-47`）。** 修改 [`docker/docker-compose.test.yml`](../../docker/docker-compose.test.yml#L234) 保留 `mega2-data:/var/lib/mega2`，新增一次性服务 `mega2-data-migrate`（`image: redis:8.10.1-alpine3.23`、`pull_policy: missing`、`user: "0:0"`、entrypoint `/bin/sh`、`find /var/lib/mega2 -user 0 -exec chown -h 10001:10001 {} +`），并在 `mega2` 服务增设 `depends_on: mega2-data-migrate: condition: service_completed_successfully`。 迁移服务与应用同属 `profiles: ["app"]`，不得被基础依赖启动命令选中。独立工具容器复用栈内 Redis 镜像的 BusyBox，不运行 Redis，不挂 Redis 卷，不增加构建项。使用 `-user 0`（实测不支持 `-uid`），对链接不解引用，非 root 属主不变。新增 `tests/k8s_test_volume.sh`，对本次空项目显式建独占数据卷写入混合属主夹具，运行原服务两次，依次核对目标与非目标 UID/GID 和模式、内容，随后全路径清理，不使用宿主应用标签。`../megaui/scripts/e2e-live-stack.sh` 四项构建集合和镜像覆盖不变，实启另由 KUI-12 覆盖。 测试使用 `-exec chown -h 10001:10001 {} +` 并要求测试脚本只清理本次创建的目录与 Docker 资源。
 
-**Out of scope:** Inherited；`M8-01` 引擎生成打标卷与 `M7-01`/`M8-P2-3`/`O-3` 清理归属碰撞安全测试套归下一卡 `KRD-47`；`linux-megaui-compose.yml` 归 `KRD-25`；`linux-storage-only-compose.yml` 与 Linux 文档归 `KRD-33`；测试 Compose `mega2` 候选参数化与共存实测归 `KRD-28` / `KRD-45` / `KRD-48`。
+**Out of scope:** Inherited；`M8-01` 引擎生成打标卷与 `M7-01`/`M8-P2-3`/`O-3` 清理归属碰撞安全测试套归下一卡 `KRD-47`；`linux-megaui-compose.yml` 归 `KRD-25`；`linux-storage-only-compose.yml` 归 `KRD-33`，旧模板归 `KRD-54`；各模板使用说明由首次改动卡交付，汇总校对见 `KRD-52`；测试 Compose `mega2` 候选参数化与共存实测归 `KRD-28` / `KRD-45` / `KRD-48`。
 
 **Current evidence:**
 
@@ -4716,10 +6488,14 @@ curl --connect-timeout 2 --max-time 5 -fsS "http://127.0.0.1:${PORT}/api/v1/blob
 
 **Acceptance criteria:**
 
-- [ ] `docker/docker-compose.test.yml` 定义 `mega2-data-migrate`（`image: ${MEGA2_IMAGE:-mega2:local}`、`pull_policy: ${MEGA2_PULL_POLICY:-never}`）
+- [ ] `docker/docker-compose.test.yml` 的 `mega2-data-migrate` 使用 `image: redis:8.10.1-alpine3.23`
+- [ ] `mega2-data-migrate` 使用 `pull_policy: missing`
+- [ ] `mega2-data-migrate` 的 profiles 精确等于 `["app"]`
 - [ ] `docker/docker-compose.test.yml` 的 `mega2-data-migrate` 设置 `user: "0:0"`
-- [ ] `docker/docker-compose.test.yml` 的 `mega2-data-migrate` 执行 `find /var/lib/mega2 -uid 0 -exec chown 10001:10001 {} +`
+- [ ] `docker/docker-compose.test.yml` 的 `mega2-data-migrate` 执行 `find /var/lib/mega2 -user 0 -exec chown -h 10001:10001 {} +`
 - [ ] `docker/docker-compose.test.yml` 的 `mega2` 声明 `depends_on: mega2-data-migrate: condition: service_completed_successfully`
+- [ ] 两服务的 `/var/lib/mega2` 挂载均唯一指向同一 `mega2-data` 命名卷
+- [ ] 对混合属主夹具连续执行两轮后，各条目元数据与预设结果表完全相符
 
 **Verification:**
 
@@ -4730,6 +6506,9 @@ curl --connect-timeout 2 --max-time 5 -fsS "http://127.0.0.1:${PORT}/api/v1/blob
 set -euo pipefail
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
+export MEGA2_IMAGE="mega2-check-$$:local" MEGA2_PULL_POLICY=never
+docker compose -f docker/docker-compose.test.yml config --services > "$WORKDIR/default.txt"
+if grep -Fxq mega2-data-migrate "$WORKDIR/default.txt"; then exit 1; fi
 docker compose -f docker/docker-compose.test.yml --profile app config --format json > "$WORKDIR/cfg.json"
 python3 - "$WORKDIR/cfg.json" <<'PY'
 import json, sys
@@ -4739,11 +6518,14 @@ if mig.get("user") != "0:0":
     sys.exit("mega2-data-migrate user must be 0:0")
 if not mig.get("image"):
     sys.exit("mega2-data-migrate image missing")
+import os
+if mig.get("profiles") != ["app"] or mig["image"] != svcs["redis"]["image"] or mig.get("pull_policy") != "missing":
+    sys.exit("incorrect migration profile or image override")
 print("KRD43_USER_IMAGE_OK")
 PY
 ```
 
-- [ ] 核对 `docker/docker-compose.test.yml` 渲染配置中 `mega2-data-migrate` 执行 `find /var/lib/mega2 -uid 0 -exec chown 10001:10001 {} +`：
+- [ ] 核对 `docker/docker-compose.test.yml` 渲染配置中 `mega2-data-migrate` 执行 `find /var/lib/mega2 -user 0 -exec chown -h 10001:10001 {} +`：
 
 ```bash
 set -euo pipefail
@@ -4755,7 +6537,7 @@ import json, sys
 svcs = json.load(open(sys.argv[1], encoding="utf-8"))["services"]
 mig = svcs["mega2-data-migrate"]
 cmd = " ".join(str(x) for x in mig.get("command", [])) if isinstance(mig.get("command"), list) else str(mig.get("command", ""))
-if "find /var/lib/mega2 -uid 0 -exec chown 10001:10001 {} +" not in cmd:
+if "find /var/lib/mega2 -user 0 -exec chown -h 10001:10001 {} +" not in cmd:
     sys.exit("missing chown command")
 print("KRD43_CHOWN_CMD_OK")
 PY
@@ -4778,17 +6560,40 @@ print("KRD43_DEPENDS_ON_OK")
 PY
 ```
 
+- [ ] 验证实际命名卷映射，并用替换为空卷的反例证明拒绝。
+
+```bash
+set -euo pipefail
+docker compose -f docker/docker-compose.test.yml --profile app config --format json | python3 -c '
+import copy, json, sys
+def shared(s):
+    for name in ("mega2","mega2-data-migrate"):
+        vols = [v for v in s[name]["volumes"] if v["target"] == "/var/lib/mega2"]
+        if len(vols)!=1 or vols[0].get("type")!="volume" or vols[0].get("source")!="mega2-data" or vols[0].get("read_only"):
+            return False
+    return True
+s=json.load(sys.stdin)["services"]
+if not shared(s):sys.exit("wrong data volume")
+bad=copy.deepcopy(s)
+for v in bad["mega2-data-migrate"]["volumes"]:
+    if v["target"]=="/var/lib/mega2":v["source"]="other"
+if shared(bad):sys.exit("wrong volume accepted")'
+```
+
+- [ ] `bash tests/k8s_test_volume.sh` 比较第一轮、第二轮与参考清单，含非目标属主、挂载外的符号链接目标与旧文件内容负控，任何不一致退出非零。
+
+
 **Dependencies:** `KRD-25`
 
 **Deliverables:** Inherited
 
-**Implementation write set:** `docker/docker-compose.test.yml`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+**Implementation write set:** `docker/docker-compose.test.yml`、`docs/deployment.md`、`docs/deployment.zh.md`、`tests/k8s_test_volume.sh`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
 **Release write set:** Inherited
 
-**Files likely touched:** docker/docker-compose.test.yml
+**Files likely touched:** docker/docker-compose.test.yml, docs/deployment.md, docs/deployment.zh.md, tests/k8s_test_volume.sh
 
-**Docs and compatibility impact:** `docker/docker-compose.test.yml` 迁移服务就位；三份 Linux Compose 运维与升级手册由 `KRD-33` 与 `KRD-46` 成对更新 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md)。
+**Docs and compatibility impact:** 同步 `docs/deployment.md`、`docs/deployment.zh.md` 的测试 Compose 旧卷迁移、复用 Redis 工具镜像和 app profile，说明既有 e2e-live-stack 四构建入口无需本地应用标签。测试 Redis 未设持久卷，重启须按受控流程恢复，只有可丢弃且经确认归属的隔离项目才可 `down -v` 后重建。
 
 **Rollback mode:** `revert`
 
@@ -4796,7 +6601,7 @@ PY
 
 **Security and privacy:** 仅对 uid 0 迁移至 10001，不放宽文件权限模式。
 
-**Performance budget:** 无 Root 条目时 `find -uid 0` 快速通过。
+**Performance budget:** 无 Root 条目时 `find -user 0` 快速通过。
 
 **Estimated scope:** `S`（1 个落点：`docker/`；1 个生产/运维文件）
 
@@ -4806,17 +6611,17 @@ PY
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=测试 Compose mega2-data-migrate 卷属主迁移契约; recovery=单提交 revert; complete=yes; self-contained=yes; AC=4/8; VER=4/8; landing=1; prod-files=1; scope=S; deps=KRD-25; writeset=序列化于 KRD-25; release=REL-KRD-01 plan child; split-from=KRD-25; exception=N/A`
+**Granularity:** `type=implementation; axis=测试 Compose mega2-data-migrate 卷属主迁移契约; recovery=单提交 revert; complete=yes; self-contained=yes; AC=8/8; VER=6/8; landing=1; prod-files=1; scope=S; deps=KRD-25; writeset=序列化于 KRD-25; release=REL-KRD-01 plan child; split-from=KRD-25; exception=N/A`
 
 ---
 
 ### Task KRD-47: Compose 清理归属、引擎生成打标卷与预存外部资源碰撞安全套件
 
-**Task type:** `implementation`
+**Task type:** `audit`
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** **自 `KRD-43` 拆出（闭环 `M8-01` P0、`M8-P2-3`、`M8-04` 与 `O-3` 清理归属与碰撞安全负控制）。** 针对全部 Docker / Compose 验证脚本固化所有权安全与碰撞隔离契约：① 哨兵卷一律使用 **`KEEP_VOL=$(docker volume create --label "krd47.owner=${RUN_ID}")`** 由引擎生成匿名唯一卷（严禁固定命名卷 + 布尔标记），并在清理时严格核对 `krd47.owner=${RUN_ID}` 标签后方可执行 `docker volume rm`，确保预存未打标外部卷在容器创建失败（exit `31` / 非零）时 **100% 完好幸存（`M8-01`）**；② 外层对 `RETAINED_PROJ` 的五项 `test -z` 预检全部先于 `RETAINED_VOL_OWNED=1` 与 `up --no-start` 执行，且清零 PG SQL 双引号转义为 `\"$KEEP_DB\"`；③ 仅有保留卷（Collision B）在移除 `$RETAINED_CTR_ID` 后同步移除 `$RETAINED_PROJ` 网络并同时断言 `0` 容器与 `0` 网络，使保留卷成为唯一碰撞触发源；④ 新增显式预存容器阻止 `COMPOSE_OWNED=1`（`M8-P2-3`）、Redis 哨兵保留及部分启动仅清自有资源验证（零生产源码改动）。
+**Description:** **自 `KRD-43` 拆出（闭环 `M8-01` P0、`M8-P2-3`、`M8-04` 与 `O-3` 清理归属与碰撞安全负控制）。** 针对全部 Docker / Compose 验证脚本固化所有权安全与碰撞隔离契约：① 哨兵卷一律使用 **`KEEP_VOL=$(docker volume create --label "krd47.owner=${RUN_ID}")`** 由引擎生成匿名唯一卷（严禁固定命名卷 + 布尔标记），并在清理时严格核对 `krd47.owner=${RUN_ID}` 标签后方可执行 `docker volume rm`，确保预存未打标外部卷在容器创建失败（exit `31` / 非零）时 **100% 完好幸存（`M8-01`）**；② 外层对 `RETAINED_PROJ` 的五项 `test -z` 预检全部先于 `RETAINED_VOL_OWNED=1` 与 `up --no-start` 执行，且清零 PG SQL 双引号转义为 `\"$KEEP_DB\"`；③ 仅有保留卷（Collision B）在移除 `$RETAINED_CTR_ID` 后同步移除 `$RETAINED_PROJ` 网络并同时断言 `0` 容器与 `0` 网络，使保留卷成为唯一碰撞触发源；④ 新增显式预存容器阻止 `COMPOSE_OWNED=1`（`M8-P2-3`）、Redis 哨兵保留及部分启动仅清自有资源验证（零生产源码改动）。 数据库预留冲突和仅卷冲突必须分别执行与升级脚本共用的 `fixture_database`、`claim_compose`，只有正式拒绝分支可返回 32、35。
 
 **Out of scope:** Inherited；`docker/docker-compose.test.yml` 迁移定义归 `KRD-43`；`linux-storage-only-compose.yml` 归 `KRD-33`。
 
@@ -4828,27 +6633,50 @@ PY
 
 **Acceptance criteria:**
 
-- [ ] 哨兵卷通过 `docker volume create --label "krd47.owner=${RUN_ID}"` 引擎生成并在清理时核对 `krd47.owner=${RUN_ID}` 标签归属
-- [ ] 当无 `krd47.owner=${RUN_ID}` 标签的预存外部卷遇到容器创建失败时，清理路径绝不调用 `docker volume rm` 删除该外部卷
-- [ ] 外层夹具在初始 `CREATE DATABASE "$KEEP_DB"` 碰撞早退后完好保留既有 PG DB、容器、卷与 Redis 哨兵键
-- [ ] 内层碰撞测试在存在预存容器场景下阻止 `COMPOSE_OWNED=1` 退场保留哨兵容器与 Redis 键
-- [ ] 在先验五项 `test -z` 预检之后创建的 `RETAINED_PROJ` 于清零容器与网络后仅剩保留卷时阻止 `COMPOSE_OWNED=1` 保留该卷
-- [ ] 部分启动失败时仅清理本轮成功持有的资源，同宿主机既有兄弟哨兵资源完好保留
+- [ ] 归属卷名由 Docker 引擎生成。
+- [ ] 释放前核对 `krd47.owner` 与本轮随机值匹配。
+- [ ] 容器创建失败后预存外部卷完好。
+- [ ] 建库碰撞后保留原库。
+- [ ] 建库碰撞后保留原容器。
+- [ ] 建库碰撞后保留原卷。
+- [ ] 建库碰撞后原 Redis 哨兵键值不变。
+- [ ] 预存容器碰撞时保留原容器。
+- [ ] 预存容器碰撞时保留原卷。
+- [ ] 预存容器碰撞时原 Redis 哨兵键值不变。
+- [ ] inspect 传输错误时无 create 调用。
+- [ ] inspect 传输错误时无 rm 调用。
+- [ ] 只有保留卷时不会取得清理权。
+- [ ] 部分启动负控必须在实际取得本轮容器与其挂载卷后命中指定故障。
+- [ ] 部分启动失败后本轮容器数为零。
+- [ ] 部分启动失败后本轮网络数为零。
+- [ ] 部分启动失败后本轮卷数为零。
+- [ ] 部分启动失败后保留兄弟哨兵卷。
+- [ ] 部分启动失败后兄弟 Redis 哨兵键值不变。
+
+
+
+
+
 
 **Verification:**
 
-- [ ] 校验引擎生成匿名打标卷 `KEEP_VOL=$(docker volume create --label "krd47.owner=${RUN_ID}")` 仅在标签匹配时被自有清理移除：
+- [ ] V01 归属卷名由 Docker 引擎生成。
+- [ ] V02 释放前核对 `krd47.owner` 与本轮随机值匹配。
+
+校验引擎生成匿名打标卷 `KEEP_VOL=$(docker volume create --label "krd47.owner=${RUN_ID}")` 仅在标签匹配时被自有清理移除：
 
 ```bash
 set -euo pipefail
-RUN_ID="$$-$(date +%s)-$RANDOM"
+RUN_ID=$(sentinel_nonce)
+DB_RESERVED=0 MOCK_BIN=""
 KEEP_VOL=""
-cleanup() {
-  if [ -n "${KEEP_VOL:-}" ] && [ "$(docker volume inspect -f '{{index .Labels "krd47.owner"}}' "$KEEP_VOL" 2>/dev/null || true)" = "$RUN_ID" ]; then
-    docker volume rm "$KEEP_VOL" >/dev/null
-  fi
-}
-trap cleanup EXIT
+trap 'release_sentinel "$?" krd47.owner' EXIT
+trap 'exit 130' INT HUP TERM
+
+
+
+
+
 KEEP_VOL=$(docker volume create --label "krd47.owner=${RUN_ID}")
 test -n "$KEEP_VOL"
 OWNER=$(docker volume inspect -f '{{index .Labels "krd47.owner"}}' "$KEEP_VOL")
@@ -4856,18 +6684,22 @@ test "$OWNER" = "$RUN_ID"
 echo "KRD47_ENGINE_VOL_OWNED_OK"
 ```
 
-- [ ] `M8-01` 负控：预存无 `krd47.owner=${RUN_ID}` 标签的外部卷遭遇 `docker volume create "$FOREIGN_VOL"` 静默退出 0 且容器创建失败（exit `31`/非零）后 100% 完好幸存：
+- [ ] V03 容器创建失败后预存外部卷完好。
+
+`M8-01` 负控：预存无 `krd47.owner=${RUN_ID}` 标签的外部卷遭遇 `docker volume create "$FOREIGN_VOL"` 静默退出 0 且容器创建失败（命中预定不存在镜像）后 100% 完好幸存：
 
 ```bash
 set -euo pipefail
-RUN_ID="$$-$(date +%s)-$RANDOM"
+RUN_ID=$(sentinel_nonce)
+DB_RESERVED=0 MOCK_BIN=""
 FOREIGN_VOL=""
-cleanup_outer() {
-  if [ -n "${FOREIGN_VOL:-}" ] && [ "$(docker volume inspect -f '{{index .Labels "krd47.foreign"}}' "$FOREIGN_VOL" 2>/dev/null || true)" = "$RUN_ID" ]; then
-    docker volume rm "$FOREIGN_VOL" >/dev/null 2>&1 || true
-  fi
-}
-trap cleanup_outer EXIT
+trap 'release_sentinel "$?" krd47.foreign' EXIT
+trap 'exit 130' INT HUP TERM
+
+
+
+
+
 FOREIGN_VOL=$(docker volume create --label "krd47.foreign=${RUN_ID}")
 test -n "$FOREIGN_VOL"
 set +e
@@ -4884,11 +6716,18 @@ RUN_ID="$RUN_ID" FOREIGN_VOL="$FOREIGN_VOL" bash -c '
   trap cleanup EXIT
   docker volume create "$FOREIGN_VOL" >/dev/null
   KEEP_VOL="$FOREIGN_VOL"
-  CTR_ID=$(docker run -d --pull=never --name "krd47-fctr-${RUN_ID}" -v "$KEEP_VOL":/data "krd47-nonexistent-${RUN_ID}:never")
+  set +e
+  result=$(docker run -d --label "krd.fixture=$RUN_ID" --pull=never --name "krd47-fctr-${RUN_ID}" -v "$KEEP_VOL":/data "krd47-nonexistent-${RUN_ID}:never" 2>&1)
+  status=$?
+  set -e
+  if [ "$status" -eq 0 ]; then CTR_ID=$result; exit 1; fi
+  grep -Fiq "No such image" <<<"$result"
+  grep -Fq "krd47-nonexistent-${RUN_ID}:never" <<<"$result"
+  exit 31
 '
 RC=$?
 set -e
-if [ "$RC" -eq 0 ]; then
+if [ "$RC" -ne 31 ]; then
   echo "FAIL: expected container creation failure" >&2
   exit 1
 fi
@@ -4896,38 +6735,46 @@ docker volume inspect "$FOREIGN_VOL" >/dev/null
 echo "KRD47_FOREIGN_VOL_SURVIVED_OK"
 ```
 
-- [ ] 外层 `CREATE DATABASE \"$KEEP_DB\"` 碰撞早退负控（零误删既有 PG DB、容器、`krd47.owner` 哨兵卷与 Redis 哨兵键）：
+- [ ] V04 建库碰撞后保留原库。
+- [ ] V05 建库碰撞后保留原容器。
+- [ ] V06 建库碰撞后保留原卷。
+- [ ] V07 建库碰撞后原 Redis 哨兵键值不变。
+
+数据库碰撞调用真实预留与收尾，核对未取得预留、未尝试建库或删库、OID 与哨兵不变。另以显式重复建库确认 SQLSTATE。
 
 ```bash
 set -euo pipefail
 source .env.test
-docker compose -f docker/docker-compose.test.yml up -d --wait postgres
-PG_CID=$(docker compose -f docker/docker-compose.test.yml ps -q postgres)
+docker compose -p "${MEGA2_IT_PROJECT:?}" -f docker/docker-compose.test.yml up -d --wait postgres
+PG_CID=$(docker compose -p "${MEGA2_IT_PROJECT:?}" -f docker/docker-compose.test.yml ps -q postgres)
 NET=$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' "$PG_CID")
-RUN_ID="$$-$(date +%s)-$RANDOM"
+RUN_ID=$(sentinel_nonce)
+DB_RESERVED=0 MOCK_BIN=""
 KEEP_DB="krd47_keep_db_${RUN_ID//-/_}"
 KEEP_CTR="krd47-keep-ctr-${RUN_ID}"
 KEEP_RD="krd47-keep-rd-${RUN_ID}"
-KEEP_DB_OWNED=0
+
 KEEP_VOL=""
 KEEP_CTR_ID=""
 KEEP_RD_ID=""
-cleanup_outer() {
-  if [ -n "${KEEP_CTR_ID:-}" ]; then docker rm -f "$KEEP_CTR_ID" >/dev/null 2>&1 || true; fi
-  if [ -n "${KEEP_RD_ID:-}" ]; then docker rm -f "$KEEP_RD_ID" >/dev/null 2>&1 || true; fi
-  if [ -n "${KEEP_VOL:-}" ] && [ "$(docker volume inspect -f '{{index .Labels "krd47.owner"}}' "$KEEP_VOL" 2>/dev/null || true)" = "$RUN_ID" ]; then
-    docker volume rm "$KEEP_VOL" >/dev/null 2>&1 || true
-  fi
-  if [ "${KEEP_DB_OWNED:-0}" -eq 1 ]; then
-    docker exec "$PG_CID" psql -U mega2 -d postgres -c "DROP DATABASE IF EXISTS \"$KEEP_DB\" WITH (FORCE);" >/dev/null 2>&1 || true
-  fi
-}
-trap cleanup_outer EXIT
-docker exec "$PG_CID" psql -U mega2 -d postgres -c "CREATE DATABASE \"$KEEP_DB\";" >/dev/null
-KEEP_DB_OWNED=1
+trap 'release_sentinel "$?" krd47.owner' EXIT
+trap 'exit 130' INT HUP TERM
+
+
+
+
+
+
+
+
+
+
+DB="$KEEP_DB"
+fixture_database
+
 KEEP_VOL=$(docker volume create --label "krd47.owner=${RUN_ID}")
-KEEP_CTR_ID=$(docker run -d --name "$KEEP_CTR" -v "$KEEP_VOL":/data busybox sleep 60)
-KEEP_RD_ID=$(docker run -d --name "$KEEP_RD" --network "$NET" redis:8.10.1-alpine3.23)
+KEEP_CTR_ID=$(docker run -d --label "krd.fixture=$RUN_ID" --name "$KEEP_CTR" -v "$KEEP_VOL":/data busybox:1.37 sleep 60)
+KEEP_RD_ID=$(docker run -d --label "krd.fixture=$RUN_ID" --name "$KEEP_RD" --network "$NET" --tmpfs /data:rw,size=128m redis:8.10.1-alpine3.23 redis-server --appendonly yes --appendfsync always --maxmemory-policy noeviction)
 rd_ok=0
 for _ in $(seq 1 30); do
   if [ "$(docker exec "$KEEP_RD_ID" redis-cli PING 2>/dev/null || true)" = "PONG" ]; then rd_ok=1; break; fi
@@ -4935,20 +6782,46 @@ for _ in $(seq 1 30); do
 done
 test "$rd_ok" -eq 1
 docker exec "$KEEP_RD_ID" redis-cli SET "krd47:sentinel:keep" "alive" >/dev/null
+keep_oid() {
+  docker exec "$PG_CID" psql -XAt -v ON_ERROR_STOP=1 -U mega2 -d postgres -c "SELECT oid FROM pg_database WHERE datname='$KEEP_DB'"
+}
+before_oid=$(keep_oid)
+[[ "$before_oid" =~ ^[0-9]+$ ]]
+MOCK_BIN=$(mktemp -d)
 set +e
-PG_CID="$PG_CID" KEEP_DB="$KEEP_DB" KEEP_VOL="$KEEP_VOL" RUN_ID="$RUN_ID" bash -c '
+(
   set -euo pipefail
-  OWN_DB=0
-  cleanup() {
-    if [ "${OWN_DB:-0}" -eq 1 ]; then docker exec "$PG_CID" psql -U mega2 -d postgres -c "DROP DATABASE IF EXISTS \"$KEEP_DB\" WITH (FORCE);" >/dev/null 2>&1 || true; fi
+  GUARD_DIR=$MOCK_BIN
+  MOCK_BIN=""
+  DB_RESERVED=0
+  OUTER_ID=$RUN_ID
+  RUN_ID=$(sentinel_nonce)
+  test "$RUN_ID" != "$OUTER_ID"
+  docker() {
+    case " $* " in
+      *" CREATE DATABASE "*|*" DROP DATABASE "*) : >"$GUARD_DIR/write_attempt"; return 71 ;;
+    esac
+    command docker "$@"
   }
-  trap cleanup EXIT
-  docker exec "$PG_CID" psql -U mega2 -d postgres -c "CREATE DATABASE \"$KEEP_DB\";" >/dev/null
-  OWN_DB=1
-'
+  on_collision() {
+    local rc=$1
+    test "$DB_RESERVED" = 0 || rc=1
+    release_sentinel "$rc" krd47.owner
+  }
+  trap 'on_collision "$?"' EXIT
+  fixture_database
+  exit 1
+)
 rc_outer=$?
 set -e
-test "$rc_outer" -ne 0
+test "$rc_outer" = 32
+test ! -e "$MOCK_BIN/write_attempt"
+test "$(keep_oid)" = "$before_oid"
+status=0
+msg=$(docker exec "$PG_CID" psql -X -U mega2 -d postgres -v VERBOSITY=verbose -c "CREATE DATABASE \"$KEEP_DB\";" 2>&1) || status=$?
+test "$status" -ne 0
+grep -Fq "42P04" <<<"$msg"
+grep -Fq "$KEEP_DB" <<<"$msg"
 test "$(docker exec "$PG_CID" psql -U mega2 -d postgres -tAc "SELECT 1 FROM pg_database WHERE datname='${KEEP_DB}'")" = "1"
 docker inspect "$KEEP_CTR_ID" >/dev/null
 docker volume inspect "$KEEP_VOL" >/dev/null
@@ -4956,30 +6829,44 @@ test "$(docker exec "$KEEP_RD_ID" redis-cli GET "krd47:sentinel:keep")" = "alive
 echo "KRD47_OUTER_DB_COLLISION_OK"
 ```
 
-- [ ] `M8-P2-3` 预存容器碰撞负控（存在预存容器时阻止 `COMPOSE_OWNED=1` 与任何 `docker rm` 退场）：
+- [ ] V08 预存容器碰撞时保留原容器。
+- [ ] V09 预存容器碰撞时保留原卷。
+- [ ] V10 预存容器碰撞时原 Redis 哨兵键值不变。
+- [ ] V11 inspect 传输错误时无 create 调用。
+- [ ] V12 inspect 传输错误时无 rm 调用。
+
+`M8-P2-3` 预存容器碰撞负控（存在预存容器时阻止 `COMPOSE_OWNED=1` 与任何 `docker rm` 退场）：
 
 ```bash
 set -euo pipefail
-docker compose -f docker/docker-compose.test.yml up -d --wait postgres
-PG_CID=$(docker compose -f docker/docker-compose.test.yml ps -q postgres)
+docker compose -p "${MEGA2_IT_PROJECT:?}" -f docker/docker-compose.test.yml up -d --wait postgres
+PG_CID=$(docker compose -p "${MEGA2_IT_PROJECT:?}" -f docker/docker-compose.test.yml ps -q postgres)
 NET=$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' "$PG_CID")
-RUN_ID="$$-$(date +%s)-$RANDOM"
+RUN_ID=$(sentinel_nonce)
+DB_RESERVED=0 MOCK_BIN=""
 KEEP_CTR="krd47-prectr-${RUN_ID}"
 KEEP_RD="krd47-prerd-${RUN_ID}"
 KEEP_VOL=""
 KEEP_CTR_ID=""
 KEEP_RD_ID=""
-cleanup_ctr() {
-  if [ -n "${KEEP_CTR_ID:-}" ]; then docker rm -f "$KEEP_CTR_ID" >/dev/null 2>&1 || true; fi
-  if [ -n "${KEEP_RD_ID:-}" ]; then docker rm -f "$KEEP_RD_ID" >/dev/null 2>&1 || true; fi
-  if [ -n "${KEEP_VOL:-}" ] && [ "$(docker volume inspect -f '{{index .Labels "krd47.owner"}}' "$KEEP_VOL" 2>/dev/null || true)" = "$RUN_ID" ]; then
-    docker volume rm "$KEEP_VOL" >/dev/null 2>&1 || true
-  fi
-}
-trap cleanup_ctr EXIT
+trap 'release_sentinel "$?" krd47.owner' EXIT
+trap 'exit 130' INT HUP TERM
+
+
+
+
+
+
+
 KEEP_VOL=$(docker volume create --label "krd47.owner=${RUN_ID}")
-KEEP_CTR_ID=$(docker run -d --name "$KEEP_CTR" -v "$KEEP_VOL":/data busybox sleep 60)
-KEEP_RD_ID=$(docker run -d --name "$KEEP_RD" --network "$NET" redis:8.10.1-alpine3.23)
+MOCK_BIN=$(mktemp -d)
+PROJ="krd47pre$RUN_ID"
+FILE="$MOCK_BIN/compose.yaml"
+printf 'services:\n  sentinel:\n    image: busybox:1.37\n' > "$FILE"
+COMPOSE_OWNED=0
+(claim_compose)
+KEEP_CTR_ID=$(docker run -d --label "krd.fixture=$RUN_ID" --name "$KEEP_CTR" --label "com.docker.compose.project=$PROJ" --label com.docker.compose.service=sentinel --label com.docker.compose.oneoff=False --label com.docker.compose.config-hash=sentinel -v "$KEEP_VOL":/data busybox:1.37 sleep 60)
+KEEP_RD_ID=$(docker run -d --label "krd.fixture=$RUN_ID" --name "$KEEP_RD" --network "$NET" --tmpfs /data:rw,size=128m redis:8.10.1-alpine3.23 redis-server --appendonly yes --appendfsync always --maxmemory-policy noeviction)
 rd_ok=0
 for _ in $(seq 1 30); do
   if [ "$(docker exec "$KEEP_RD_ID" redis-cli PING 2>/dev/null || true)" = "PONG" ]; then rd_ok=1; break; fi
@@ -4987,37 +6874,19 @@ for _ in $(seq 1 30); do
 done
 test "$rd_ok" -eq 1
 docker exec "$KEEP_RD_ID" redis-cli SET "krd47:sentinel:ctr" "alive" >/dev/null
-set +e
-KEEP_CTR="$KEEP_CTR" bash -c '
-  set -euo pipefail
-  CREATED_CTR_ID=""
-  cleanup() {
-    if [ -n "${CREATED_CTR_ID:-}" ]; then docker rm -f "$CREATED_CTR_ID" >/dev/null 2>&1 || true; fi
-  }
-  trap cleanup EXIT
-  set +e
-  OUT=$(docker container inspect "$KEEP_CTR" 2>&1)
-  RC=$?
-  set -e
-  if [ "$RC" -eq 0 ]; then
-    echo "FAIL: pre-existing container $KEEP_CTR" >&2
-    exit 1
-  fi
-  if grep -Eiq "Cannot connect to the Docker daemon|Is the docker daemon running|dial unix|connection refused|permission denied|error during connect" <<<"$OUT" \
-     || ! grep -Eiq "(No such container|container .* not found|Error: No such object:)" <<<"$OUT"; then
-    echo "FAIL: unexpected container inspect error ($RC): $OUT" >&2
-    exit 1
-  fi
-  CREATED_CTR_ID=$(docker create --name "$KEEP_CTR" busybox true)
-'
-rc_ctr=$?
-set -e
-test "$rc_ctr" -ne 0
+test "$(docker compose -p "$PROJ" -f "$FILE" ps -aq)" = "$KEEP_CTR_ID"
+rc_ctr=0
+claim_compose || rc_ctr=$?
+test "$rc_ctr" = 33
+test "$COMPOSE_OWNED" = 0
+rc_ctr=0
+(assert_docker_absent container "$KEEP_CTR") || rc_ctr=$?
+test "$rc_ctr" = 33
 docker inspect "$KEEP_CTR_ID" >/dev/null
 docker volume inspect "$KEEP_VOL" >/dev/null
 test "$(docker exec "$KEEP_RD_ID" redis-cli GET "krd47:sentinel:ctr")" = "alive"
 # M9-01 negative control: transient container inspect error (rc 42) aborts BEFORE create and performs ZERO rm calls
-MOCK_BIN=$(mktemp -d)
+
 MOCK_LOG="$MOCK_BIN/docker.calls"
 cat > "$MOCK_BIN/docker" <<'SH'
 #!/usr/bin/env bash
@@ -5030,29 +6899,13 @@ echo "unexpected call: $*" >&2
 exit 99
 SH
 chmod +x "$MOCK_BIN/docker"
-set +e
-PATH="$MOCK_BIN:$PATH" MOCK_LOG="$MOCK_LOG" KEEP_CTR="$KEEP_CTR" bash -c '
-  set -euo pipefail
-  CREATED_CTR_ID=""
-  cleanup() {
-    if [ -n "${CREATED_CTR_ID:-}" ]; then docker rm -f "$CREATED_CTR_ID" >/dev/null 2>&1 || true; fi
-  }
-  trap cleanup EXIT
-  set +e
-  OUT=$(docker container inspect "$KEEP_CTR" 2>&1)
-  RC=$?
-  set -e
-  if [ "$RC" -eq 0 ] \
-     || grep -Eiq "Cannot connect to the Docker daemon|Is the docker daemon running|dial unix|connection refused|permission denied|error during connect" <<<"$OUT" \
-     || ! grep -Eiq "(No such container|container .* not found|Error: No such object:)" <<<"$OUT"; then
-    echo "FAIL: inspect did not confirm absence ($RC): $OUT" >&2
-    exit 1
-  fi
-  CREATED_CTR_ID=$(docker create --name "$KEEP_CTR" busybox true)
-'
-rc_err=$?
-set -e
-test "$rc_err" -ne 0
+rc_err=0
+(
+  export PATH="$MOCK_BIN:$PATH" MOCK_LOG
+  assert_docker_absent container "$KEEP_CTR"
+) || rc_err=$?
+test "$rc_err" -eq 34
+test "$(cat "$MOCK_LOG")" = "container inspect $KEEP_CTR"
 if grep -qE '(^| )rm( |$)' "$MOCK_LOG" || grep -qE '(^| )create( |$)' "$MOCK_LOG"; then
   echo "FAIL: transient inspect error still issued rm or create" >&2
   cat "$MOCK_LOG" >&2
@@ -5066,25 +6919,42 @@ test "$(docker exec "$KEEP_RD_ID" redis-cli GET "krd47:sentinel:ctr")" = "alive"
 echo "KRD47_PREEXISTING_CTR_GUARD_OK"
 ```
 
-- [ ] 仅有保留命名卷（先跑五项 `test -z` precheck、清除容器且清除网络、断言 0 容器 + 0 网络后仅剩保留卷阻止 `COMPOSE_OWNED=1`）：
+- [ ] V13 只有保留卷时不会取得清理权。
+
+仅有保留命名卷（先跑五项 `test -z` precheck、清除容器且清除网络、断言 0 容器 + 0 网络后仅剩保留卷阻止 `COMPOSE_OWNED=1`）：
 
 ```bash
 set -euo pipefail
 source .env.test
-docker compose -f docker/docker-compose.test.yml up -d --wait postgres
-RUN_ID="$$-$(date +%s)-$RANDOM"
-export MEGA2_IMAGE="${MEGA2_IMAGE:-mega2-krd25-check}"
+docker compose -p "${MEGA2_IT_PROJECT:?}" -f docker/docker-compose.test.yml up -d --wait postgres
+RUN_ID=$(sentinel_nonce)
+DB_RESERVED=0 MOCK_BIN=""
+export MEGA2_IMAGE="${KRD32_IMAGE_ID:?}" MEGA2_PULL_POLICY=never
+check_pin KRD32 "$KRD32_TAG" "$KRD32_IMAGE_ID"
 export MEGA2_PULL_POLICY=never
 RETAINED_PROJ="krd47-retvol-${RUN_ID}"
 RETAINED_VOL_OWNED=0
 RETAINED_CTR_ID=""
 cleanup_ret() {
-  if [ -n "${RETAINED_CTR_ID:-}" ]; then docker rm -f "$RETAINED_CTR_ID" >/dev/null 2>&1 || true; fi
-  if [ "${RETAINED_VOL_OWNED:-0}" -eq 1 ]; then
-    docker compose -p "$RETAINED_PROJ" -f linux-megaui-compose.yml down -v --remove-orphans >/dev/null 2>&1 || true
+  local rc=$? kind args left
+  trap - EXIT
+  trap '' INT TERM HUP
+  if [ "$RETAINED_VOL_OWNED" -eq 1 ]; then
+    docker compose -p "$RETAINED_PROJ" -f linux-megaui-compose.yml down -v --remove-orphans >/dev/null || rc=1
+    for kind in container volume network; do
+      args=-q
+      if [ "$kind" = container ]; then args=-aq; fi
+      left=$(docker "$kind" ls "$args" --filter "label=com.docker.compose.project=$RETAINED_PROJ") || rc=1
+      test -z "$left" || rc=1
+    done
   fi
+  exit "$rc"
+
+
+
 }
 trap cleanup_ret EXIT
+trap 'exit 130' INT HUP TERM
 PRE_RC=$(docker compose -p "$RETAINED_PROJ" -f linux-megaui-compose.yml ps -aq)
 PRE_RV=$(docker volume ls -q --filter "label=com.docker.compose.project=${RETAINED_PROJ}")
 PRE_RVN=$(docker volume ls -q --filter "name=^${RETAINED_PROJ}_")
@@ -5095,8 +6965,9 @@ test -z "$PRE_RV"
 test -z "$PRE_RVN"
 test -z "$PRE_RN"
 test -z "$PRE_RNN"
-docker compose -p "$RETAINED_PROJ" -f linux-megaui-compose.yml up --no-start --no-deps mega2-data-migrate
 RETAINED_VOL_OWNED=1
+docker compose -p "$RETAINED_PROJ" -f linux-megaui-compose.yml up --no-start --no-deps mega2-data-migrate
+
 RETAINED_CTR_ID=$(docker compose -p "$RETAINED_PROJ" -f linux-megaui-compose.yml ps -aq mega2-data-migrate)
 docker rm -f "$RETAINED_CTR_ID" >/dev/null
 RETAINED_CTR_ID=""
@@ -5112,56 +6983,60 @@ POST_RN=$(docker network ls -q --filter "label=com.docker.compose.project=${RETA
 test -z "$POST_RN"
 POST_RNN=$(docker network ls -q --filter "name=^${RETAINED_PROJ}_default$")
 test -z "$POST_RNN"
+[[ "$VOL" =~ ^[A-Za-z0-9_.-]+$ ]]
+test "$(docker volume ls -q --filter "label=com.docker.compose.project=$RETAINED_PROJ")" = "$VOL"
+test "$(docker volume ls -q --filter "name=^${RETAINED_PROJ}_")" = "$VOL"
 set +e
-PROJ="$RETAINED_PROJ" FILE="linux-megaui-compose.yml" bash -c '
+(
   set -euo pipefail
   COMPOSE_OWNED=0
-  cleanup() {
-    if [ "${COMPOSE_OWNED:-0}" -eq 1 ]; then docker compose -p "$PROJ" -f "$FILE" down -v --remove-orphans >/dev/null 2>&1 || true; fi
-  }
-  trap cleanup EXIT
-  EXISTING_CTRS=$(docker compose -p "$PROJ" -f "$FILE" ps -aq)
-  EXISTING_VOLS=$(docker volume ls -q --filter "label=com.docker.compose.project=${PROJ}")
-  EXISTING_VOL_NAMES=$(docker volume ls -q --filter "name=^${PROJ}_")
-  EXISTING_NETS=$(docker network ls -q --filter "label=com.docker.compose.project=${PROJ}")
-  EXISTING_NAMED_NETS=$(docker network ls -q --filter "name=^${PROJ}_default$")
-  test -z "$EXISTING_CTRS"
-  test -z "$EXISTING_VOLS"
-  test -z "$EXISTING_VOL_NAMES"
-  test -z "$EXISTING_NETS"
-  test -z "$EXISTING_NAMED_NETS"
-  COMPOSE_OWNED=1
-'
+  PROJ="$RETAINED_PROJ"
+  FILE=linux-megaui-compose.yml
+  rc=0
+  claim_compose || rc=$?
+  test "$COMPOSE_OWNED" = 0
+  exit "$rc"
+)
 rc_ret=$?
 set -e
-test "$rc_ret" -ne 0
+test "$rc_ret" -eq 35
 docker volume inspect "$VOL" >/dev/null
 echo "KRD47_RETAINED_VOL_ONLY_OK"
 ```
 
-- [ ] 部分启动失败时仅清理本轮自有项目并 100% 保留同宿主机既有兄弟哨兵资源：
+- [ ] V14 部分启动负控必须在实际取得本轮容器与其挂载卷后命中指定故障。
+- [ ] V15 部分启动失败后本轮容器数为零。
+- [ ] V16 部分启动失败后本轮网络数为零。
+- [ ] V17 部分启动失败后本轮卷数为零。
+- [ ] V18 部分启动失败后保留兄弟哨兵卷。
+- [ ] V19 部分启动失败后兄弟 Redis 哨兵键值不变。
+
+部分启动失败时仅清理本轮自有项目并 100% 保留同宿主机既有兄弟哨兵资源：
 
 ```bash
 set -euo pipefail
-docker compose -f docker/docker-compose.test.yml up -d --wait postgres
-PG_CID=$(docker compose -f docker/docker-compose.test.yml ps -q postgres)
+docker compose -p "${MEGA2_IT_PROJECT:?}" -f docker/docker-compose.test.yml up -d --wait postgres
+PG_CID=$(docker compose -p "${MEGA2_IT_PROJECT:?}" -f docker/docker-compose.test.yml ps -q postgres)
 NET=$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' "$PG_CID")
-RUN_ID="$$-$(date +%s)-$RANDOM"
-export MEGA2_IMAGE="${MEGA2_IMAGE:-mega2-krd25-check}"
+RUN_ID=$(sentinel_nonce)
+DB_RESERVED=0 MOCK_BIN=""
+export MEGA2_IMAGE="${KRD32_IMAGE_ID:?}" MEGA2_PULL_POLICY=never
+check_pin KRD32 "$KRD32_TAG" "$KRD32_IMAGE_ID"
 export MEGA2_PULL_POLICY=never
 PARTIAL_PROJ="krd47-part-${RUN_ID}"
 KEEP_RD="krd47-part-rd-${RUN_ID}"
 KEEP_VOL=""
 KEEP_RD_ID=""
-cleanup_part() {
-  if [ -n "${KEEP_RD_ID:-}" ]; then docker rm -f "$KEEP_RD_ID" >/dev/null 2>&1 || true; fi
-  if [ -n "${KEEP_VOL:-}" ] && [ "$(docker volume inspect -f '{{index .Labels "krd47.owner"}}' "$KEEP_VOL" 2>/dev/null || true)" = "$RUN_ID" ]; then
-    docker volume rm "$KEEP_VOL" >/dev/null 2>&1 || true
-  fi
-}
-trap cleanup_part EXIT
+trap 'release_sentinel "$?" krd47.owner' EXIT
+trap 'exit 130' INT HUP TERM
+
+
+
+
+
+
 KEEP_VOL=$(docker volume create --label "krd47.owner=${RUN_ID}")
-KEEP_RD_ID=$(docker run -d --name "$KEEP_RD" --network "$NET" redis:8.10.1-alpine3.23)
+KEEP_RD_ID=$(docker run -d --label "krd.fixture=$RUN_ID" --name "$KEEP_RD" --network "$NET" --tmpfs /data:rw,size=128m redis:8.10.1-alpine3.23 redis-server --appendonly yes --appendfsync always --maxmemory-policy noeviction)
 rd_ok=0
 for _ in $(seq 1 30); do
   if [ "$(docker exec "$KEEP_RD_ID" redis-cli PING 2>/dev/null || true)" = "PONG" ]; then rd_ok=1; break; fi
@@ -5169,35 +7044,48 @@ for _ in $(seq 1 30); do
 done
 test "$rd_ok" -eq 1
 docker exec "$KEEP_RD_ID" redis-cli SET "krd47:sentinel:part" "alive" >/dev/null
+MOCK_BIN=$(mktemp -d)
 set +e
-PROJ="$PARTIAL_PROJ" FILE="linux-megaui-compose.yml" bash -c '
+PHASE_FILE="$MOCK_BIN/phase" PROJ="$PARTIAL_PROJ" FILE="linux-megaui-compose.yml" bash -c '
   set -euo pipefail
   COMPOSE_OWNED=0
   cleanup() {
-    if [ "${COMPOSE_OWNED:-0}" -eq 1 ]; then docker compose -p "$PROJ" -f "$FILE" down -v --remove-orphans >/dev/null 2>&1 || true; fi
+    local status=$?
+    trap - EXIT
+    trap "" INT TERM HUP
+    if [ "$COMPOSE_OWNED" -eq 1 ]; then
+      docker compose -p "$PROJ" -f "$FILE" down -v --remove-orphans >/dev/null || exit 1
+    fi
+    exit "$status"
   }
   trap cleanup EXIT
-  EXISTING_CTRS=$(docker compose -p "$PROJ" -f "$FILE" ps -aq)
-  EXISTING_VOLS=$(docker volume ls -q --filter "label=com.docker.compose.project=${PROJ}")
-  EXISTING_VOL_NAMES=$(docker volume ls -q --filter "name=^${PROJ}_")
-  EXISTING_NETS=$(docker network ls -q --filter "label=com.docker.compose.project=${PROJ}")
-  EXISTING_NAMED_NETS=$(docker network ls -q --filter "name=^${PROJ}_default$")
-  test -z "$EXISTING_CTRS"
-  test -z "$EXISTING_VOLS"
-  test -z "$EXISTING_VOL_NAMES"
-  test -z "$EXISTING_NETS"
-  test -z "$EXISTING_NAMED_NETS"
-  COMPOSE_OWNED=1
+  trap "exit 130" INT TERM HUP
+  source "$PIN_ROOT/pins.sh"
+  claim_compose
   docker compose -p "$PROJ" -f "$FILE" up --no-start --no-deps mega2-data-migrate
-  docker compose -p "$PROJ" -f "$FILE" run --rm --no-deps nonexistent-service-trigger
+  cid=$(docker compose -p "$PROJ" -f "$FILE" ps -aq mega2-data-migrate)
+  [[ "$cid" =~ ^[a-f0-9]{64}$ ]]
+  test "$(docker container inspect -f "{{index .Config.Labels \"com.docker.compose.project\"}}" "$cid")" = "$PROJ"
+  vol=$(docker volume ls -q --filter "label=com.docker.compose.project=$PROJ" --filter "label=com.docker.compose.volume=mega2-data")
+  test -n "$vol"
+  test "$(docker container inspect -f "{{range .Mounts}}{{if eq .Destination \"/var/lib/mega2\"}}{{.Name}}{{end}}{{end}}" "$cid")" = "$vol"
+  printf "%s\n" "$PROJ" >"$PHASE_FILE"
+  if docker compose -p "$PROJ" -f "$FILE" run --rm --no-deps nonexistent-service-trigger 2>"$PHASE_FILE.err"; then exit 1; fi
+  grep -Fxq "no such service: nonexistent-service-trigger" "$PHASE_FILE.err"
+  exit 47
 '
 rc_part=$?
 set -e
-test "$rc_part" -ne 0
+test "$rc_part" -eq 47
+test "$(cat "$MOCK_BIN/phase")" = "$PARTIAL_PROJ"
 POST_PART_CTRS=$(docker compose -p "$PARTIAL_PROJ" -f linux-megaui-compose.yml ps -aq)
 test -z "$POST_PART_CTRS"
 POST_PART_VOLS=$(docker volume ls -q --filter "label=com.docker.compose.project=${PARTIAL_PROJ}")
 test -z "$POST_PART_VOLS"
+POST_PART_NETS=$(docker network ls -q --filter "label=com.docker.compose.project=$PARTIAL_PROJ")
+test -z "$POST_PART_NETS"
+POST_PART_ALL=$(docker container ls -aq --filter "label=com.docker.compose.project=$PARTIAL_PROJ")
+test -z "$POST_PART_ALL"
 docker volume inspect "$KEEP_VOL" >/dev/null
 test "$(docker exec "$KEEP_RD_ID" redis-cli GET "krd47:sentinel:part")" = "alive"
 echo "KRD47_PARTIAL_ISOLATED_OK"
@@ -5205,7 +7093,7 @@ echo "KRD47_PARTIAL_ISOLATED_OK"
 
 **Dependencies:** `KRD-43`
 
-**Deliverables:** Inherited
+**Deliverables:** `docs/plan/plan-20261212-kubernetes-readiness.md`（本卡逐项核对结果）、`docs/plan/plan-status.md`、`docs/plan/README.md`。本卡不修改任何程序、配置或模板，保留全部实测、格式与 lint 门。
 
 **Implementation write set:** `docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
@@ -5227,11 +7115,11 @@ echo "KRD47_PARTIAL_ISOLATED_OK"
 
 **Version increment:** `N/A`
 
-**Release boundary:** `plan release child of REL-KRD-01`
+**Release boundary:** `no-release`
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=Compose 清理归属、引擎生成打标卷与预存外部资源碰撞安全套件; recovery=单提交 revert; complete=yes; self-contained=yes; AC=6/8; VER=6/8; landing=0; prod-files=0; scope=S; deps=KRD-43; writeset=序列化于 KRD-43; release=REL-KRD-01 plan child; split-from=KRD-43; exception=N/A`
+**Granularity:** `type=audit; axis=Compose 清理归属、引擎生成打标卷与预存外部资源碰撞安全套件; recovery=单提交 revert; complete=yes; self-contained=yes; AC=19/20; VER=19/20; landing=0; prod-files=0; scope=S; deps=KRD-43; writeset=序列化于 KRD-43; release=no-release; split-from=KRD-43; exception=N/A`
 
 ---
 
@@ -5241,9 +7129,9 @@ echo "KRD47_PARTIAL_ISOLATED_OK"
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** **自 `KRD-25` 拆出，位于 Phase 2、`KRD-47` 之后、`KRD-27` 之前。** 承接 [`linux-storage-only-compose.yml`](../../linux-storage-only-compose.yml#L193) 的旧 Root 卷迁移、`mega2` 参数化（`image: ${MEGA2_IMAGE:-genedna/mega2:latest}`、`pull_policy: ${MEGA2_PULL_POLICY:-always}`）、共享 YAML 锚点 `x-mega2-env: &mega2-env`、`mega2-data-migrate`（`find /var/lib/mega2 -uid 0 -exec chown 10001:10001 {} +`）、以及共享 `&mega2-env` 且显式声明 `network_mode: host` 的 `profiles: ["upgrade"]` 一次性服务 `mega2-snowflake-cutover`（`user: "10001:10001"`、`command: ["service", "migrate", "--confirm-snowflake-cutover"]`），并成对更新 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md) 说明三份 Linux Compose 的 `network_mode: host` 卷迁移与割接升级流程。验收移除与 `network_mode: host` 互斥的 `$WORKDIR/net.yml`，先通过 `docker compose --profile upgrade config --format json` 核对 `network_mode: "host"` 与 `&mega2-env` 同端点配置后提取 cutover 命令，传入 `$PG_NET_URL` / `$RD_NET_URL` 完成 `mega2-snowflake-cutover` 实测并核验双日志一致 `snowflake_db_id=$DB_ID`、`allocator_version:$DB_ID == "v2"` 及候选读回（五项预检先于 `COMPOSE_OWNED=1`，零 `FLUSHDB`）。
+**Description:** **自 `KRD-25` 拆出，位于 Phase 2、`KRD-47` 之后、`KRD-27` 之前。** 承接 [`linux-storage-only-compose.yml`](../../linux-storage-only-compose.yml#L193) 的旧 Root 卷迁移、`mega2` 参数化（`image: ${MEGA2_IMAGE:-genedna/mega2:latest}`、`pull_policy: ${MEGA2_PULL_POLICY:-always}`）、共享 YAML 锚点 `x-mega2-env: &mega2-env`、`mega2-data-migrate`（`find /var/lib/mega2 -uid 0 -exec chown -h 10001:10001 {} +`）、以及共享 `&mega2-env` 且显式声明 `network_mode: host` 的 `profiles: ["upgrade"]` 一次性服务 `mega2-snowflake-cutover`（`user: "10001:10001"`、`command: ["service", "migrate", "--confirm-snowflake-cutover"]`），并成对更新 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md) 说明两份 Linux 根模板的 `network_mode: host` 卷迁移与割接升级流程。验收移除与 `network_mode: host` 互斥的 `$WORKDIR/net.yml`，先通过 `docker compose --profile upgrade config --format json` 核对 `network_mode: "host"` 与 `&mega2-env` 同端点配置后提取 cutover 命令，传入 `$PG_NET_URL` / `$RD_NET_URL` 完成 `mega2-snowflake-cutover` 实测并核验双日志一致 `snowflake_db_id=$DB_ID`、`allocator_version:$DB_ID == "v2"` 及候选读回（五项预检先于 `COMPOSE_OWNED=1`，零 `FLUSHDB`）。 Redis 卷与启动参数继承 KRD-58。普通卷迁移使用临时 Redis，不替代持久化验证。升级前完成历史审计与显式停机恢复。 旧库升级须按 KRD-31 覆盖默认命令，传入受审历史上界 `--recover-snowflake-through "$THROUGH_MS"`，同代再入须附 `--join-snowflake-generation "$GENERATION"`。未带上界的默认命令仅适用于零历史库。 必须在本卡实现共享 `x-mega2-env: &mega2-env` 与默认命令，执行全局「Compose 模板来源共用检查」（双语文档对照在该文档卡完成），网络与环境回归按 `KRD-46`/`50`/`51` 执行。
 
-**Out of scope:** Inherited；`linux-megaui-compose.yml` 与 `docker/docker-compose.test.yml` 归 `KRD-25`；两份 OrbStack Compose 归 `KRD-27`/`KRD-34`；不修改 `deploy-local.sh`。
+**Out of scope:** Inherited；`linux-megaui-compose.yml` 归 `KRD-25`，`docker/docker-compose.test.yml` 归 `KRD-43`；两份 OrbStack Compose 归 `KRD-27`/`KRD-34`；安装器和旧存储模板分别归 KRD-53、KRD-54。
 
 **Current evidence:**
 
@@ -5253,51 +7141,130 @@ echo "KRD47_PARTIAL_ISOLATED_OK"
 
 **Acceptance criteria:**
 
-- [ ] `linux-storage-only-compose.yml` 将 `mega2` 的 `image` 设为 `${MEGA2_IMAGE:-genedna/mega2:latest}`
-- [ ] `linux-storage-only-compose.yml` 将 `mega2` 的 `pull_policy` 设为 `${MEGA2_PULL_POLICY:-always}`
-- [ ] `linux-storage-only-compose.yml` 的 `mega2-data-migrate` 使用 `find /var/lib/mega2 -uid 0 -exec chown 10001:10001 {} +`
-- [ ] `linux-storage-only-compose.yml` 定义共享 `x-mega2-env: &mega2-env` 与 `network_mode: host` 的 `profiles: ["upgrade"]` 服务 `mega2-snowflake-cutover`
-- [ ] `docs/deployment.md` 新增三份 Linux Compose 卷迁移升级说明
-- [ ] `docs/deployment.zh.md` 新增三份 Linux Compose 卷迁移升级说明
-- [ ] `linux-storage-only-compose.yml` 自 `v0.45.10` 经混合属主 2x 迁移与割接后候选 `/readyz` 返回 `200`
-- [ ] 同升级流程完成后 `GET /api/v1/blob` 返回 `CommonResult.data == "krd-object-bytes"`
+- [ ] A01 `linux-storage-only-compose.yml` 将 `mega2` 的 `image` 设为 `${MEGA2_IMAGE:-genedna/mega2:latest}`
+- [ ] A02 `linux-storage-only-compose.yml` 将 `mega2` 的 `pull_policy` 设为 `${MEGA2_PULL_POLICY:-always}`
+- [ ] A03 `linux-storage-only-compose.yml` 的 `mega2-data-migrate` 使用 `find /var/lib/mega2 -uid 0 -exec chown -h 10001:10001 {} +`
+- [ ] A04 `linux-storage-only-compose.yml` 渲染结果中 `mega2-snowflake-cutover.profiles` 精确等于 `["upgrade"]`
+
+
+- [ ] A05 `linux-storage-only-compose.yml` 自 `v0.45.10` 经混合属主 2x 迁移与割接后候选 `/readyz` 返回 `200`
+- [ ] A06 `linux-storage-only-compose.yml` 自 `v0.45.12` 经混合属主 2x 迁移与割接后候选 `/readyz` 返回 `200`
+- [ ] A07 `v0.45.10` 升级流程完成后 `GET /api/v1/blob` 返回 `CommonResult.data == "krd-object-bytes"`
+- [ ] A08 `v0.45.12` 升级流程完成后 `GET /api/v1/blob` 返回 `CommonResult.data == "krd-object-bytes"`
+
+继承非回归门（不重复计入 VER）：`./deploy-local.sh --self-test`、`./deploy-local.sh --self-test-gateway` 及 `source .env.test && bash tests/k8s_redis_persistence.sh` 对本模板重验。
 
 **Verification:**
 
-- [ ] `docker compose -f linux-storage-only-compose.yml --profile upgrade config -q`
-- [ ] `linux-storage-only-compose.yml` 自 `v0.45.10` 前代写入 Vault 与对象，经混合属主 2x 迁移与每轮独立临时 Redis + `<db_id>` 核验 `mega2-snowflake-cutover` 后由 UID `10001` 候选读回：
+- [ ] V01 `docker compose -f linux-storage-only-compose.yml --profile upgrade config -q`
+- [ ] V02 独立核对渲染的 profile。
 
 ```bash
 set -euo pipefail
-assert_docker_absent() {
-  local kind="$1" name="$2" out rc
-  set +e
-  out=$(docker "$kind" inspect "$name" 2>&1)
-  rc=$?
-  set -e
-  if [ "$rc" -eq 0 ]; then
-    echo "FAIL: pre-existing ${kind} ${name}" >&2
-    exit 1
-  fi
-  if grep -Eiq 'Cannot connect to the Docker daemon|Is the docker daemon running|dial unix|connection refused|permission denied|error during connect' <<<"$out"; then
-    echo "FAIL: docker transport/daemon error inspecting ${kind} ${name} (rc=${rc}): ${out}" >&2
-    exit 1
-  fi
-  if ! grep -Eiq "(No such ${kind}|${kind} .* not found|Error: No such object:)" <<<"$out"; then
-    echo "FAIL: unexpected docker ${kind} inspect error for ${name} (rc=${rc}): ${out}" >&2
-    exit 1
-  fi
-}
+docker compose -f linux-storage-only-compose.yml --profile upgrade config --format json | python3 -c 'import json,sys
+if json.load(sys.stdin)["services"]["mega2-snowflake-cutover"]["profiles"] != ["upgrade"]:
+    sys.exit("unexpected cutover profile")'
+```
+
+- [ ] V03 LINUX-STORAGE v0.45.10 首轮迁移后迁移命令成功。
+- [ ] V04 LINUX-STORAGE v0.45.10 首轮迁移后非 root 目标属主未变。
+- [ ] V05 LINUX-STORAGE v0.45.10 首轮迁移后目标内容为 keep。
+- [ ] V06 LINUX-STORAGE v0.45.10 首轮迁移后有效链接仍指向 target。
+- [ ] V07 LINUX-STORAGE v0.45.10 首轮迁移后悬空链接仍指向 absent。
+- [ ] V08 LINUX-STORAGE v0.45.10 首轮迁移后有效链接属主 10001:10001。
+- [ ] V09 LINUX-STORAGE v0.45.10 首轮迁移后悬空链接属主 10001:10001。
+- [ ] V10 LINUX-STORAGE v0.45.10 二次迁移后迁移命令成功。
+- [ ] V11 LINUX-STORAGE v0.45.10 二次迁移后非 root 目标属主未变。
+- [ ] V12 LINUX-STORAGE v0.45.10 二次迁移后目标内容为 keep。
+- [ ] V13 LINUX-STORAGE v0.45.10 二次迁移后有效链接仍指向 target。
+- [ ] V14 LINUX-STORAGE v0.45.10 二次迁移后悬空链接仍指向 absent。
+- [ ] V15 LINUX-STORAGE v0.45.10 二次迁移后有效链接属主 10001:10001。
+- [ ] V16 LINUX-STORAGE v0.45.10 二次迁移后悬空链接属主 10001:10001。
+- [ ] V17 LINUX-STORAGE v0.45.10 旧服务退出后 64 个旧版 Redis 槽均无租约。
+- [ ] V18 LINUX-STORAGE v0.45.10 无历史上界时割接进程返回 1。
+- [ ] V19 LINUX-STORAGE v0.45.10 诊断含 `snowflake_history_bound_required`。
+- [ ] V20 LINUX-STORAGE v0.45.10 拒绝后 Redis 无分配器版本键。
+- [ ] V21 LINUX-STORAGE v0.45.10 有界恢复正常退出。
+- [ ] V22 LINUX-STORAGE v0.45.10 割接返回数据库 ID。
+- [ ] V23 LINUX-STORAGE v0.45.10 该 ID 对应 allocator_version 为 v2。
+- [ ] V24 LINUX-STORAGE v0.45.10 代号是非零规范 UUID。
+- [ ] V25 LINUX-STORAGE v0.45.10 代号与割接回执匹配。
+- [ ] V26 LINUX-STORAGE v0.45.10 同代健康复检正常退出。
+- [ ] V27 LINUX-STORAGE v0.45.10 复检未更换代号。
+- [ ] V28 LINUX-STORAGE v0.45.10 高水位快照至少 66 个字段。
+- [ ] V29 LINUX-STORAGE v0.45.10 复检未更改高水位快照。
+- [ ] V30 LINUX-STORAGE v0.45.10 候选 `/readyz` 为 200。
+- [ ] V31 LINUX-STORAGE v0.45.10 密钥摘要与迁移前相同。
+- [ ] V32 LINUX-STORAGE v0.45.10 新建条目请求成功。
+- [ ] V33 LINUX-STORAGE v0.45.10 新提交集合非空。
+- [ ] V34 LINUX-STORAGE v0.45.10 最早新提交逻辑时间大于审计上界。
+- [ ] V35 LINUX-STORAGE v0.45.10 候选与割接数据库 ID 一致。
+- [ ] V36 LINUX-STORAGE v0.45.10 密钥 UID=10001。
+- [ ] V37 LINUX-STORAGE v0.45.10 密钥权限 600。
+- [ ] V38 LINUX-STORAGE v0.45.10 对象读取结果标志为 true。
+- [ ] V39 LINUX-STORAGE v0.45.10 对象内容为 krd-object-bytes。
+- [ ] V40 LINUX-STORAGE v0.45.12 首轮迁移后迁移命令成功。
+- [ ] V41 LINUX-STORAGE v0.45.12 首轮迁移后非 root 目标属主未变。
+- [ ] V42 LINUX-STORAGE v0.45.12 首轮迁移后目标内容为 keep。
+- [ ] V43 LINUX-STORAGE v0.45.12 首轮迁移后有效链接仍指向 target。
+- [ ] V44 LINUX-STORAGE v0.45.12 首轮迁移后悬空链接仍指向 absent。
+- [ ] V45 LINUX-STORAGE v0.45.12 首轮迁移后有效链接属主 10001:10001。
+- [ ] V46 LINUX-STORAGE v0.45.12 首轮迁移后悬空链接属主 10001:10001。
+- [ ] V47 LINUX-STORAGE v0.45.12 二次迁移后迁移命令成功。
+- [ ] V48 LINUX-STORAGE v0.45.12 二次迁移后非 root 目标属主未变。
+- [ ] V49 LINUX-STORAGE v0.45.12 二次迁移后目标内容为 keep。
+- [ ] V50 LINUX-STORAGE v0.45.12 二次迁移后有效链接仍指向 target。
+- [ ] V51 LINUX-STORAGE v0.45.12 二次迁移后悬空链接仍指向 absent。
+- [ ] V52 LINUX-STORAGE v0.45.12 二次迁移后有效链接属主 10001:10001。
+- [ ] V53 LINUX-STORAGE v0.45.12 二次迁移后悬空链接属主 10001:10001。
+- [ ] V54 LINUX-STORAGE v0.45.12 旧服务退出后 64 个旧版 Redis 槽均无租约。
+- [ ] V55 LINUX-STORAGE v0.45.12 无历史上界时割接进程返回 1。
+- [ ] V56 LINUX-STORAGE v0.45.12 诊断含 `snowflake_history_bound_required`。
+- [ ] V57 LINUX-STORAGE v0.45.12 拒绝后 Redis 无分配器版本键。
+- [ ] V58 LINUX-STORAGE v0.45.12 有界恢复正常退出。
+- [ ] V59 LINUX-STORAGE v0.45.12 割接返回数据库 ID。
+- [ ] V60 LINUX-STORAGE v0.45.12 该 ID 对应 allocator_version 为 v2。
+- [ ] V61 LINUX-STORAGE v0.45.12 代号是非零规范 UUID。
+- [ ] V62 LINUX-STORAGE v0.45.12 代号与割接回执匹配。
+- [ ] V63 LINUX-STORAGE v0.45.12 同代健康复检正常退出。
+- [ ] V64 LINUX-STORAGE v0.45.12 复检未更换代号。
+- [ ] V65 LINUX-STORAGE v0.45.12 高水位快照至少 66 个字段。
+- [ ] V66 LINUX-STORAGE v0.45.12 复检未更改高水位快照。
+- [ ] V67 LINUX-STORAGE v0.45.12 候选 `/readyz` 为 200。
+- [ ] V68 LINUX-STORAGE v0.45.12 密钥摘要与迁移前相同。
+- [ ] V69 LINUX-STORAGE v0.45.12 新建条目请求成功。
+- [ ] V70 LINUX-STORAGE v0.45.12 新提交集合非空。
+- [ ] V71 LINUX-STORAGE v0.45.12 最早新提交逻辑时间大于审计上界。
+- [ ] V72 LINUX-STORAGE v0.45.12 候选与割接数据库 ID 一致。
+- [ ] V73 LINUX-STORAGE v0.45.12 密钥 UID=10001。
+- [ ] V74 LINUX-STORAGE v0.45.12 密钥权限 600。
+- [ ] V75 LINUX-STORAGE v0.45.12 对象读取结果标志为 true。
+- [ ] V76 LINUX-STORAGE v0.45.12 对象内容为 krd-object-bytes。
+
+`LINUX-STORAGE` 共用入口。`linux-storage-only-compose.yml` 自 `v0.45.10`、`v0.45.12` 两个版本分别 前代写入 Vault 与对象，经混合属主 2x 迁移与每轮独立临时 Redis + `<db_id>` 核验 `mega2-snowflake-cutover` 后由 UID `10001` 候选读回：
+
+```bash
+set -euo pipefail
+for PRE_IMG in docker.io/genedna/mega2@sha256:dab45465c5c1f975811b9243f6480af5ef8cc6f5fef75086988037b0ab3ab183 docker.io/genedna/mega2@sha256:a4fd7f812d1c6d388df7b82271ff4b0dad61814df24254beab24e6439b82525f; do
+(
+set -euo pipefail
+printf "upgrade base %s\n" "$PRE_IMG"
+
 source .env.test
-docker compose -f docker/docker-compose.test.yml up -d --wait postgres rustfs rustfs-init
-PRE_IMG="docker.io/genedna/mega2@sha256:dab45465c5c1f975811b9243f6480af5ef8cc6f5fef75086988037b0ab3ab183"
+docker compose -p "${MEGA2_IT_PROJECT:?}" -f docker/docker-compose.test.yml up -d --wait postgres rustfs rustfs-init
+
 docker image inspect "$PRE_IMG" >/dev/null 2>&1 || docker pull "$PRE_IMG" >/dev/null
 PRE_IMG_ID=$(docker image inspect -f '{{.Id}}' "$PRE_IMG")
-POST_IMG_ID=$(docker image inspect -f '{{.Id}}' mega2-krd25-check)
+POST_KEY=KRD32
+POST_TAG="$KRD32_TAG"
+POST_IMG_ID="$KRD32_IMAGE_ID"
+check_pin KRD32 "$POST_TAG" "$POST_IMG_ID"
 test "$PRE_IMG_ID" != "$POST_IMG_ID"
-export MEGA2_IMAGE=mega2-krd25-check
+export MEGA2_IMAGE="${KRD32_IMAGE_ID:?}" MEGA2_PULL_POLICY=never
+check_pin KRD32 "$KRD32_TAG" "$KRD32_IMAGE_ID"
 export MEGA2_PULL_POLICY=never
-RUN_ID="$$-$(date +%s)-$RANDOM"
+RUN_ID=$(fixture_nonce)
+DB_RESERVED=0
 PROJ="krd33-storage-vol-${RUN_ID}"
 FILE="linux-storage-only-compose.yml"
 PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
@@ -5310,26 +7277,81 @@ RD_ID=""
 PRE_ID=""
 POST_ID=""
 COMPOSE_OWNED=0
+WORKDIR=""
+
+
+
+
+remove_fixture() {
+  local id="$1" left
+  [ -n "$id" ] || return 0
+  [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
+  docker rm -fv "$id" >/dev/null || return 1
+  left=$(docker container ls -aq --no-trunc --filter "id=$id") || return 1
+  [ -z "$left" ]
+}
+cleanup() {
+  local rc=$? failed=0 remaining kind cid
+  trap - EXIT
+  set +e
+  trap "" INT TERM HUP
+  fixture_cleanup "$RUN_ID" || failed=1
+  if [ "$COMPOSE_OWNED" -eq 1 ]; then
+    docker compose -p "$PROJ" -f "$FILE" down -v --remove-orphans >/dev/null || failed=1
+    for kind in container volume network; do
+      if [ "$kind" = container ]; then
+        remaining=$(docker container ls -aq --filter "label=com.docker.compose.project=$PROJ") || failed=1
+      else
+        remaining=$(docker "$kind" ls -q --filter "label=com.docker.compose.project=$PROJ") || failed=1
+      fi
+      [ -z "$remaining" ] || failed=1
+    done
+  fi
+
+
+
+
+
+
+
+
+
+
+
+
+
+  if [ "$DB_RESERVED" -eq 1 ]; then
+    docker exec "$PG_CID" psql -X -v ON_ERROR_STOP=1 -U mega2 -d postgres -c "DROP DATABASE IF EXISTS \"$DB\" WITH (FORCE);" >/dev/null || failed=1
+    remaining=$(docker exec "$PG_CID" psql -XAt -v ON_ERROR_STOP=1 -U mega2 -d postgres -c "SELECT count(*) FROM pg_database WHERE datname='$DB'") || failed=1
+    [ "$remaining" = 0 ] || failed=1
+  fi
+  rm -rf "$WORKDIR" || failed=1
+  if [ "$failed" -ne 0 ]; then
+    echo "fixture cleanup failed for $RUN_ID" >&2
+    if [ "$rc" -eq 0 ]; then rc=1; fi
+  fi
+  exit "$rc"
+}
+
+
+
+
+
+
+
+
+
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
 WORKDIR="$(mktemp -d)"
 CFG="$WORKDIR/config.toml"
 ENV_FILE="$WORKDIR/env"
-PG_CID=$(docker compose -f docker/docker-compose.test.yml ps -q postgres)
+PG_CID=$(docker compose -p "${MEGA2_IT_PROJECT:?}" -f docker/docker-compose.test.yml ps -q postgres)
 NET=$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' "$PG_CID")
-cleanup() {
-  if [ -n "${PRE_ID:-}" ]; then docker rm -f "$PRE_ID" >/dev/null 2>&1 || true; fi
-  if [ -n "${POST_ID:-}" ]; then docker rm -f "$POST_ID" >/dev/null 2>&1 || true; fi
-  if [ "${COMPOSE_OWNED:-0}" -eq 1 ]; then docker compose -p "$PROJ" -f "$FILE" down -v --remove-orphans >/dev/null 2>&1 || true; fi
-  if [ -n "${RD_ID:-}" ]; then docker rm -f "$RD_ID" >/dev/null 2>&1 || true; fi
-  if [ "${CREATED_DB:-0}" -eq 1 ]; then
-    docker exec "$PG_CID" psql -U mega2 -d postgres -c "DROP DATABASE IF EXISTS \"$DB\" WITH (FORCE);" >/dev/null 2>&1 || true
-  fi
-  rm -rf "$WORKDIR"
-}
-trap cleanup EXIT
-docker exec "$PG_CID" psql -U mega2 -d postgres -c "CREATE DATABASE \"$DB\";" >/dev/null
+fixture_database
 CREATED_DB=1
 assert_docker_absent container "$RD_CTR"
-RD_ID=$(docker run -d --name "$RD_CTR" --network "$NET" redis:8.10.1-alpine3.23)
+RD_ID=$(docker run --label "krd.fixture=$RUN_ID" -d --name "$RD_CTR" --network "$NET" --tmpfs /data:rw,size=128m redis:8.10.1-alpine3.23 redis-server --appendonly yes --appendfsync always --maxmemory-policy noeviction)
 test -n "$RD_ID"
 rd_ok=0
 for _ in $(seq 1 30); do
@@ -5360,30 +7382,25 @@ print(shlex.join(cmd) if isinstance(cmd, list) else str(cmd))
 PY
 )
 sed 's#base_dir = "/tmp/.mono"#base_dir = "/var/lib/mega2"#' config/config.toml > "$CFG"
-EXISTING_CTRS=$(docker compose -p "$PROJ" -f "$FILE" ps -aq)
-EXISTING_VOLS=$(docker volume ls -q --filter "label=com.docker.compose.project=${PROJ}")
-EXISTING_VOL_NAMES=$(docker volume ls -q --filter "name=^${PROJ}_")
-EXISTING_NETS=$(docker network ls -q --filter "label=com.docker.compose.project=${PROJ}")
-EXISTING_NAMED_NETS=$(docker network ls -q --filter "name=^${PROJ}_default$")
-test -z "$EXISTING_CTRS"
-test -z "$EXISTING_VOLS"
-test -z "$EXISTING_VOL_NAMES"
-test -z "$EXISTING_NETS"
-test -z "$EXISTING_NAMED_NETS"
-COMPOSE_OWNED=1
+CFG_SOURCE="$CFG"
+CFG="$WORKDIR/candidate.toml"
+cp "$CFG_SOURCE" "$CFG"
+docker run --rm --network none --user 0:0 --entrypoint /bin/sh -v "$CFG":/fixture "$POST_IMG_ID" -ec 'chown 10001:10001 /fixture; chmod 0400 /fixture'
+docker run --rm --network none --user 10001:10001 --entrypoint /bin/sh -v "$CFG":/tmp/krd-config.toml:ro "$POST_IMG_ID" -ec 'test -s /tmp/krd-config.toml; cat /tmp/krd-config.toml >/dev/null'
+claim_compose
 docker compose -p "$PROJ" -f "$FILE" up --no-start --no-deps mega2-data-migrate
 VOL="$(docker volume ls -q --filter "label=com.docker.compose.project=${PROJ}" --filter "label=com.docker.compose.volume=mega2-data")"
 test -n "$VOL"
 assert_docker_absent container "$PRE"
-PRE_ID=$(docker run -d --name "$PRE" --user 0:0 --network "$NET" --env-file "$ENV_FILE" \
-  -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG":/tmp/krd-config.toml:ro -v "$VOL":/var/lib/mega2 \
+PRE_ID=$(docker run --label "krd.fixture=$RUN_ID" -d --name "$PRE" --user 0:0 --network "$NET" --env-file "$ENV_FILE" \
+  -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG_SOURCE":/tmp/krd-config.toml:ro -v "$VOL":/var/lib/mega2 \
   -p "127.0.0.1:${PORT}:8000" "$PRE_IMG")
 test -n "$PRE_ID"
 test "$(docker inspect -f '{{.Image}}' "$PRE_ID")" = "$PRE_IMG_ID"
 ok=0
 code=000
 for _ in $(seq 1 60); do
-  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/api/openapi.json" || true)
+  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/api/openapi.json") || code=000
   if [ "$code" = "200" ]; then ok=1; break; fi
   sleep 1
 done
@@ -5393,38 +7410,118 @@ cat > "$WORKDIR/entry.json" <<'EOF'
 {"is_directory":false,"name":"krd-object.txt","path":"","content":"krd-object-bytes","skip_build":true}
 EOF
 curl --connect-timeout 2 --max-time 5 -fsS -X POST "http://127.0.0.1:${PORT}/api/v1/create-entry" -H 'content-type: application/json' --data-binary @"$WORKDIR/entry.json" >/dev/null
-BEFORE=$(docker run --rm --user 0:0 --entrypoint sha256sum -v "$VOL":/var/lib/mega2 mega2-krd25-check /var/lib/mega2/vault/core_key.json)
-docker rm -f "$PRE_ID" >/dev/null
+BEFORE=$(docker run --rm --user 0:0 --entrypoint sha256sum -v "$VOL":/var/lib/mega2 "$KRD32_IMAGE_ID" /var/lib/mega2/vault/core_key.json)
+remove_fixture "$PRE_ID"
 PRE_ID=""
-drained=0
-for _ in $(seq 1 45); do
-  cnt=$(docker exec "$RD_ID" sh -lc 'c=0; for i in $(seq 0 63); do v=$(redis-cli GET "mega2:snowflake:worker:$i"); [ -n "$v" ] && c=$((c+1)); done; echo "$c"')
-  if [ "$cnt" -eq 0 ]; then drained=1; break; fi
+await_legacy_leases "$RD_ID"
+docker run --rm --user 0:0 --entrypoint /bin/sh -v "$VOL":/var/lib/mega2 "$KRD32_IMAGE_ID" -c 'chmod 0600 /var/lib/mega2/vault/core_key.json; chown -R 0:0 /var/lib/mega2; chown 10001:10001 /var/lib/mega2'
+docker run --rm --network none --user 0:0 --entrypoint /bin/sh -v "$VOL":/var/lib/mega2 "$KRD32_IMAGE_ID" -ec '
+  cd /var/lib/mega2
+  mkdir .ownership-test
+  cd .ownership-test
+  printf keep > target
+  chown 21001:21002 target
+  ln -s target live
+  ln -s absent broken
+  test "$(stat -c %u live)" = 0
+  test "$(stat -c %u broken)" = 0
+'
+run_verified compose -p "$PROJ" -f "$FILE" run --no-deps mega2-data-migrate
+docker run --rm --network none --user 0:0 --entrypoint /bin/sh -v "$VOL":/var/lib/mega2:ro "$KRD32_IMAGE_ID" -ec '
+  cd /var/lib/mega2/.ownership-test
+  test "$(stat -c %u:%g target)" = 21001:21002
+  test "$(cat target)" = keep
+  test "$(readlink live)" = target
+  test "$(readlink broken)" = absent
+  test "$(stat -c %u:%g live)" = 10001:10001
+  test "$(stat -c %u:%g broken)" = 10001:10001
+'
+run_verified compose -p "$PROJ" -f "$FILE" run --no-deps mega2-data-migrate
+docker run --rm --network none --user 0:0 --entrypoint /bin/sh -v "$VOL":/var/lib/mega2:ro "$KRD32_IMAGE_ID" -ec '
+  cd /var/lib/mega2/.ownership-test
+  test "$(stat -c %u:%g target)" = 21001:21002
+  test "$(cat target)" = keep
+  test "$(readlink live)" = target
+  test "$(readlink broken)" = absent
+  test "$(stat -c %u:%g live)" = 10001:10001
+  test "$(stat -c %u:%g broken)" = 10001:10001
+'
+docker run --rm --network none --user 0:0 --entrypoint /bin/sh -v "$VOL":/var/lib/mega2 "$KRD32_IMAGE_ID" -ec '
+  cd /var/lib/mega2/.ownership-test
+  rm live broken target
+  cd ..
+  rmdir .ownership-test
+'
+read -r -a CUTOVER_ARGS <<<"$CUTOVER_CMD"
+cutover() {
+  local verify_args=()
+  if [ "${1:-}" = --expect-history-rejection ]; then
+    verify_args=("$1")
+    shift
+  fi
+  run_verified ${verify_args[@]+"${verify_args[@]}"} run --user 10001:10001 --network "$NET" \
+  -e MEGA_LOG__WITH_ANSI=false -e MEGA_LOG__FORMAT=text -e MEGA_LOG__PRINT_STD=true -e MEGA_LOG__LEVEL=info -e MEGA_DATABASE__DB_URL="$PG_NET_URL" -e MEGA_REDIS__URL="$RD_NET_URL" -e MEGA_BASE_DIR=/var/lib/mega2 \
+  -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG":/tmp/krd-config.toml:ro -v "$VOL":/var/lib/mega2 \
+  "$KRD32_IMAGE_ID" "${CUTOVER_ARGS[@]}" "$@"
+}
+cutover --expect-history-rejection >"$WORKDIR/no-bound.log" 2>&1
+
+
+
+grep -Fq 'snowflake_history_bound_required' "$WORKDIR/no-bound.log"
+versions=$(docker exec "$RD_ID" redis-cli --scan --pattern 'mega2:snowflake:allocator_version:*')
+test -z "$versions"
+sample_clocks() {
+  pg_ms=$(docker exec "$PG_CID" psql -XAt -v ON_ERROR_STOP=1 -U mega2 -d "$DB" -c 'select floor(extract(epoch from clock_timestamp()) * 1000)::bigint')
+  rd_pair=$(docker exec "$RD_ID" redis-cli --raw TIME)
+  rd_ms=$(printf '%s\n' "$rd_pair" | python3 -c 'import sys; sec,us=map(int,sys.stdin.read().split()); print(sec*1000+us//1000)')
+  host_ms=$(python3 -c 'import time; print(time.time_ns()//1000000)')
+  # Same Linux kernel as both the old and candidate app images, also on OrbStack.
+  app_sec=$(docker run --rm --network none --entrypoint /bin/date "$KRD32_IMAGE_ID" +%s)
+  for n in "$pg_ms" "$rd_ms" "$host_ms" "$app_sec"; do [[ "$n" =~ ^[1-9][0-9]+$ ]]; done
+  app_ms=$((app_sec*1000))
+}
+sample_clocks
+commit_times() {
+  docker exec "$PG_CID" psql -XAt -v ON_ERROR_STOP=1 -U mega2 -d "$DB" -c 'SELECT id FROM mega_commit ORDER BY id'
+}
+commit_times >"$WORKDIR/old-ids"
+latest_old=$(python3 -c 'import sys; print((max(map(int,sys.stdin))>>14)+1582136402000)' <"$WORKDIR/old-ids")
+through_ms=$(python3 -c 'import sys; print(max(map(int,sys.argv[1:]))+3000)' "$pg_ms" "$rd_ms" "$host_ms" "$app_ms" "$latest_old")
+for _ in $(seq 1 30); do
+  sample_clocks
+  if (( pg_ms > through_ms && rd_ms > through_ms && host_ms > through_ms && app_ms > through_ms )); then break; fi
   sleep 1
 done
-test "$drained" -eq 1
-docker run --rm --user 0:0 --entrypoint /bin/sh -v "$VOL":/var/lib/mega2 mega2-krd25-check -c 'chmod 0600 /var/lib/mega2/vault/core_key.json; chown -R 0:0 /var/lib/mega2; chown 10001:10001 /var/lib/mega2'
-docker compose -p "$PROJ" -f "$FILE" run --rm --no-deps mega2-data-migrate
-docker compose -p "$PROJ" -f "$FILE" run --rm --no-deps mega2-data-migrate
-read -r -a CUTOVER_ARGS <<<"$CUTOVER_CMD"
-CUTOVER_OUT=$(docker run --rm --user 10001:10001 --network "$NET" \
-  -e MEGA_DATABASE__DB_URL="$PG_NET_URL" -e MEGA_REDIS__URL="$RD_NET_URL" -e MEGA_BASE_DIR=/var/lib/mega2 \
-  -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG":/tmp/krd-config.toml:ro -v "$VOL":/var/lib/mega2 \
-  mega2-krd25-check "${CUTOVER_ARGS[@]}" 2>&1)
+(( pg_ms > through_ms && rd_ms > through_ms && host_ms > through_ms && app_ms > through_ms ))
+CUTOVER_OUT=$(cutover --recover-snowflake-through "$through_ms" 2>&1)
+
+
+
 printf '%s\n' "$CUTOVER_OUT"
 DB_ID=$(printf '%s\n' "$CUTOVER_OUT" | sed -n 's/.*snowflake_db_id=\([0-9a-fA-F]\{16,64\}\).*/\1/p' | head -n1)
 test -n "$DB_ID"
 test "$(docker exec "$RD_ID" redis-cli GET "mega2:snowflake:allocator_version:${DB_ID}")" = "v2"
+generation=$(docker exec "$RD_ID" redis-cli --raw GET "mega2:snowflake:generation:$DB_ID")
+python3 -c 'import sys,uuid; u=uuid.UUID(sys.argv[1]); sys.exit(0 if u.int and str(u)==sys.argv[1] else 1)' "$generation"
+grep -Fq "snowflake_generation=$generation" <<<"$CUTOVER_OUT"
+hwm_snapshot() {
+  docker exec "$RD_ID" redis-cli --json HGETALL mega2:snowflake:hwm:v2 | python3 -c 'import json,sys; h=json.load(sys.stdin); print(json.dumps(h,sort_keys=True) if len(h)>=66 else sys.exit(1))'
+}
+hwm_before=$(hwm_snapshot)
+cutover >"$WORKDIR/healthy-recheck.log" 2>&1
+grep -Fq "snowflake_generation=$generation" "$WORKDIR/healthy-recheck.log"
+test "$(hwm_snapshot)" = "$hwm_before"
 assert_docker_absent container "$POST"
-POST_ID=$(docker run -d --name "$POST" --user 10001:10001 --network "$NET" --env-file "$ENV_FILE" \
-  -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG":/tmp/krd-config.toml:ro -v "$VOL":/var/lib/mega2 \
-  -p "127.0.0.1:${PORT}:8000" mega2-krd25-check)
+POST_ID=$(docker run --label "krd.fixture=$RUN_ID" -d --name "$POST" --user 10001:10001 --network "$NET" --env-file "$ENV_FILE" \
+  -e MEGA_LOG__WITH_ANSI=false -e MEGA_LOG__FORMAT=text -e MEGA_LOG__PRINT_STD=true -e MEGA_LOG__LEVEL=info -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG":/tmp/krd-config.toml:ro -v "$VOL":/var/lib/mega2 \
+  -p "127.0.0.1:${PORT}:8000" "$KRD32_IMAGE_ID")
 test -n "$POST_ID"
 test "$(docker inspect -f '{{.Image}}' "$POST_ID")" = "$POST_IMG_ID"
 ok=0
 code=000
 for _ in $(seq 1 60); do
-  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/readyz" || true)
+  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/readyz") || code=000
   if [ "$code" = "200" ]; then ok=1; break; fi
   sleep 1
 done
@@ -5432,26 +7529,82 @@ test "$ok" -eq 1
 test "$code" = "200"
 CAND_DB_ID=$(docker logs "$POST_ID" 2>&1 | sed -n 's/.*snowflake_db_id=\([0-9a-fA-F]\{16,64\}\).*/\1/p' | head -n1)
 test "$CAND_DB_ID" = "$DB_ID"
-AFTER=$(docker run --rm --user 0:0 --entrypoint sha256sum -v "$VOL":/var/lib/mega2 mega2-krd25-check /var/lib/mega2/vault/core_key.json)
+AFTER=$(docker run --rm --user 0:0 --entrypoint sha256sum -v "$VOL":/var/lib/mega2 "$KRD32_IMAGE_ID" /var/lib/mega2/vault/core_key.json)
 test "$BEFORE" = "$AFTER"
-STAT_UID=$(docker run --rm --user 0:0 --entrypoint stat -v "$VOL":/var/lib/mega2 mega2-krd25-check -c '%u' /var/lib/mega2/vault/core_key.json)
+STAT_UID=$(docker run --rm --user 0:0 --entrypoint stat -v "$VOL":/var/lib/mega2 "$KRD32_IMAGE_ID" -c '%u' /var/lib/mega2/vault/core_key.json)
 test "$STAT_UID" = "10001"
-STAT_MODE=$(docker run --rm --user 0:0 --entrypoint stat -v "$VOL":/var/lib/mega2 mega2-krd25-check -c '%a' /var/lib/mega2/vault/core_key.json)
+STAT_MODE=$(docker run --rm --user 0:0 --entrypoint stat -v "$VOL":/var/lib/mega2 "$KRD32_IMAGE_ID" -c '%a' /var/lib/mega2/vault/core_key.json)
 test "$STAT_MODE" = "600"
-curl --connect-timeout 2 --max-time 5 -fsS "http://127.0.0.1:${PORT}/api/v1/blob?path=/krd-object.txt&refs=main" | jq -e '.req_result == true and .data == "krd-object-bytes"'
+# Read the default root without a ref override.
+case "$PRE_IMG" in
+  docker.io/genedna/mega2@sha256:dab45465c5c1f975811b9243f6480af5ef8cc6f5fef75086988037b0ab3ab183) result_id=V38 bytes_id=V39 ;;
+  docker.io/genedna/mega2@sha256:a4fd7f812d1c6d388df7b82271ff4b0dad61814df24254beab24e6439b82525f) result_id=V75 bytes_id=V76 ;;
+  *) exit 1 ;;
+esac
+blob=$(curl --connect-timeout 2 --max-time 5 -fsS "http://127.0.0.1:${PORT}/api/v1/blob?path=/krd-object.txt")
+jq -es 'length == 1 and .[0].req_result == true' <<<"$blob" >/dev/null
+echo "PASS $result_id" >&3
+jq -es 'length == 1 and .[0].data == "krd-object-bytes"' <<<"$blob" >/dev/null
+echo "PASS $bytes_id" >&3
+curl --connect-timeout 2 --max-time 10 -fsS -X POST "http://127.0.0.1:$PORT/api/v1/create-entry" -H 'content-type: application/json' --data-binary '{"is_directory":false,"name":"krd-post-cutover.txt","path":"","content":"new","skip_build":true}' >/dev/null
+commit_times >"$WORKDIR/new-ids"
+python3 - "$WORKDIR" "$through_ms" <<'CHECK_ID'
+import sys,pathlib
+def ids(name):
+    return set(map(int,(pathlib.Path(sys.argv[1])/name).read_text().splitlines()))
+new=ids("new-ids")-ids("old-ids")
+if not new or (min(new)>>14)+1582136402000 <= int(sys.argv[2]):
+    sys.exit("first candidate commit is not past the audited cutoff")
+CHECK_ID
+)
+done
 ```
 
-- [ ] 校验 `linux-storage-only-compose.yml` 镜像/`pull_policy`/迁移/割接定义及 `docs/deployment.{md,zh.md}` 成对 Linux 升级文档节：
+- [ ] V77 STORAGE-SPEC  镜像可覆盖。
+- [ ] V78 STORAGE-SPEC  拉取策略可覆盖。
+- [ ] V79 STORAGE-SPEC  迁移命令使用 find -uid 0 与 chown -h。
+- [ ] V80 STORAGE-SPEC  含割接服务定义。
+- [ ] V81 STORAGE-SPEC  英文部署说明包含割接服务。
+- [ ] V82 STORAGE-SPEC  中文部署说明包含割接服务。
+
+`STORAGE-SPEC` 共用入口。校验 `linux-storage-only-compose.yml` 镜像/`pull_policy`/迁移/割接定义及 `docs/deployment.{md,zh.md}` 成对 Linux 升级文档节：
 
 ```bash
 set -euo pipefail
-grep -q '\${MEGA2_IMAGE:-genedna/mega2:latest}' linux-storage-only-compose.yml
-grep -q '\${MEGA2_PULL_POLICY:-always}' linux-storage-only-compose.yml
-grep -q 'find /var/lib/mega2 -uid 0 -exec chown 10001:10001 {} +' linux-storage-only-compose.yml
-grep -q 'mega2-snowflake-cutover' linux-storage-only-compose.yml
-grep -q 'mega2-snowflake-cutover' docs/deployment.md
-grep -q 'mega2-snowflake-cutover' docs/deployment.zh.md
+check_upgrade_spec linux-storage-only-compose.yml image
+echo "PASS V77" >&3
+check_upgrade_spec linux-storage-only-compose.yml pull_policy
+echo "PASS V78" >&3
+check_upgrade_spec linux-storage-only-compose.yml migration
+echo "PASS V79" >&3
+check_upgrade_spec linux-storage-only-compose.yml cutover
+echo "PASS V80" >&3
+check_upgrade_spec linux-storage-only-compose.yml guide docs/deployment.md
+echo "PASS V81" >&3
+check_upgrade_spec linux-storage-only-compose.yml guide docs/deployment.zh.md
+echo "PASS V82" >&3
 ```
+
+
+
+
+Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
+- `docs/deployment.md` & `docs/deployment.zh.md` include the root storage-only upgrade path.
+
+**判据规范（非计数正文）:**
+
+`EX-05` 对应 `LINUX-STORAGE`、`STORAGE-SPEC`。下列编号分别引用本卡上方同号验收条件和验证命令。标有共用入口的项目按对应脚本内的版本、情景和断言分别判定，保留同一次运行的逐项结果。其余项目使用同号命令。禁止用脚本总体退出码代替单项结果。 执行前按下表建立仓外逐项副本，在共用脚本内每个成功断言之后插入 `printf "PASS Vnn\n" >&3`（循环按版本与场景换为本表对应编号，已有同号输出不重复）。复用断言须分别记录各判据，保留原命令及失败传播，不开启 xtrace。用 `bash -euo pipefail runner.sh 3>checks`，收集器只接收同卡固定编号行，按编号排序与本表全部 V 编号逐行 cmp，缺失、重复、意外编号或任一入口失败均拒绝。
+
+- AC　`A01`、`A02`、`A03`、`A04`、`A05`、`A06`、`A07`、`A08`
+- VER　`V01`、`V02`、`V03`、`V04`、`V05`、`V06`、`V07`、`V08`、`V09`、`V10`
+- VER　`V11`、`V12`、`V13`、`V14`、`V15`、`V16`、`V17`、`V18`、`V19`、`V20`
+- VER　`V21`、`V22`、`V23`、`V24`、`V25`、`V26`、`V27`、`V28`、`V29`、`V30`
+- VER　`V31`、`V32`、`V33`、`V34`、`V35`、`V36`、`V37`、`V38`、`V39`、`V40`
+- VER　`V41`、`V42`、`V43`、`V44`、`V45`、`V46`、`V47`、`V48`、`V49`、`V50`
+- VER　`V51`、`V52`、`V53`、`V54`、`V55`、`V56`、`V57`、`V58`、`V59`、`V60`
+- VER　`V61`、`V62`、`V63`、`V64`、`V65`、`V66`、`V67`、`V68`、`V69`、`V70`
+- VER　`V71`、`V72`、`V73`、`V74`、`V75`、`V76`、`V77`、`V78`、`V79`、`V80`
+- VER　`V81`、`V82`
 
 **Dependencies:** `KRD-47`
 
@@ -5463,7 +7616,7 @@ grep -q 'mega2-snowflake-cutover' docs/deployment.zh.md
 
 **Files likely touched:** linux-storage-only-compose.yml, docs/deployment.{md,zh.md}
 
-**Docs and compatibility impact:** 成对更新 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md)，写明三份 Linux Compose 的 `find -uid 0` 迁移与 `mega2-snowflake-cutover` 升级用法。OrbStack 见 `KRD-27`/`KRD-34`。
+**Docs and compatibility impact:** 双语部署指南同卡交付 Linux 根目录 storage-only 模板的升级步骤，KRD-53 与 KRD-54 各自补充安装器及旧模板。
 
 **Rollback mode:** `revert`
 
@@ -5473,7 +7626,7 @@ grep -q 'mega2-snowflake-cutover' docs/deployment.zh.md
 
 **Performance budget:** `find -uid 0` 仅遍历 root 属主条目；`10001` 条目幂等跳过。
 
-**Estimated scope:** `S`（1 个落点：仓库根 Compose；1 个生产文件）
+**Estimated scope:** `M`（1 个落点，1 个生产文件，改变公开升级方式）
 
 **Version increment:** `N/A`
 
@@ -5481,7 +7634,207 @@ grep -q 'mega2-snowflake-cutover' docs/deployment.zh.md
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=linux-storage-only Compose 卷迁移、host 同端点 cutover 与 Linux 升级文档; recovery=单提交 revert; complete=yes; self-contained=yes; AC=8/8; VER=3/8; landing=1; prod-files=1; scope=S; deps=KRD-47; writeset=序列化于 KRD-47; release=REL-KRD-01 plan child; split-from=KRD-25; exception=N/A`
+**Granularity:** `type=implementation; axis=linux-storage-only Compose 卷迁移、host 同端点 cutover 与 Linux 升级文档; recovery=单提交 revert; complete=yes; self-contained=yes; AC=8/8; VER=82/8@EX-05; landing=1; prod-files=1; scope=M; deps=KRD-47; writeset=序列化于 KRD-47; release=REL-KRD-01 plan child; split-from=KRD-25; exception=EX-05`
+
+---
+
+### Task KRD-53: 安装器 gateway 非 root 私有文件交付
+
+**Task type:** `implementation`
+
+**Lifecycle / Acceptance:** `pending` / `空`
+
+**Description:** 仅在 DEP-KRD-04 独占窗口修改 gateway 的私有配置、凭据挂载和首装数据目录。Linux 自定义宿主数据目录首装沿用 RustFS 的属主设置机制，仅在已核实是本次创建的专用空目录时、以不跟随符号链接的方式将根目录设置为 10001:10001，普通用户通过隔离的一次性容器操作。对已存在目录保留非 root 属主和可写 ACL，不能写则拒绝并说明手工修复方式，不递归改写他人文件。 本卡要保留宿主机私有文件权限，禁止把密钥改为全局可读、明文环境变量或写入镜像。由独占项目的一次性、断网 root 初始化容器只读挂载指定文件，将 token 与所需配置（包括候选基础配置与生成的 profile 或 storage-only 配置）分别原子投放至专属配置卷和秘密卷，目录 0500、文件 0400、属主 10001:10001。应用和割接进程仅以非 root 只读挂至 `/etc/mega2` 和 `/run/secrets`。显式等待复制成功并进行非 root 读检后才启动，不可读则失败且不输出内容。处理旋转与回滚时隔离版本，停用后清除本次专属临时卷，不改写源或其他项目。 `tests/k8s_gateway_upgrade.sh` 在独立 Linux 容器项目验证 安装器 gateway 非 root 私有文件交付，使用 KRD-32 已验过的 `KRD32_IMAGE_ID` 候选（开跑前核实 .Id）与 v0.45.12，运行前核验容器、镜像、端口、数据库、网络及卷归属。用临时 0600 假凭据和混合属主旧卷，真实迁移、停服割接、启动、负控、读回、轮换与回滚。仅按本次归属清理，禁止共享数据清理。 安装器保留卷重建属于本卡 gateway 生命周期。普通重跑、私有配置与凭据轮换仅重建应用及必要的依赖任务，以 --no-deps 和显式服务清单避免重建 Redis，不执行会替换 Redis 的全栈 force-recreate 或 down。先比较容器 ID、run_id、卷与持久参数。旧 0.45.12 升级、缺少持久化参数、数据丢失、实例变化或确需重建时，先停止全部生产者，校验备份，按 KRD-58 完成持久化迁移并按 KRD-31 手工显式恢复，普通安装流程不得猜测上界或静默重建。未完成恢复则中止并给出可操作提示，不拉起应用。首次部署仅在证明确为全新库时运行普通确认。 旧库升级须按 KRD-31 覆盖默认命令，传入受审历史上界 `--recover-snowflake-through "$THROUGH_MS"`，同代再入须附 `--join-snowflake-generation "$GENERATION"`。未带上界的默认命令仅适用于零历史库。 Linux 实启和升级使用全局候选契约的 KRD32_IMAGE_ID 与 never 策略，逐一留存应用、迁移和割接容器实际镜像核验，错位立即失败。
+
+**Out of scope:** 其他模板与其他计划文件。
+
+**Current evidence:**
+
+| 事实 | 证据 |
+|---|---|
+| 现有文件可读性依赖运行 UID | `deploy-local.sh:1274-1349,3288-3297` 会生成私有配置和宿主目录。 |
+
+**Acceptance criteria:**
+
+- [ ] 宿主机私有源文件权限保持。
+- [ ] 非 root 应用可读专属只读配置。
+- [ ] gateway 候选的 UID 是 10001。
+- [ ] 候选 `/readyz` 返回 200。
+- [ ] 错误归属的私有文件导致启动被拒。
+- [ ] Linux 普通用户首装指定的新目录可写。
+- [ ] 既有可写非 root 目录保留属主。
+- [ ] 符号链接数据目录被拒绝。
+
+**Verification:**
+
+- [ ] `./deploy-local.sh --self-test-gateway`
+- [ ] `./deploy-local.sh --self-test`
+- [ ] `bash tests/k8s_gateway_upgrade.sh` 在本卡临时项目真实执行安装器首装、连续第二次安装、保留卷重建、凭据轮换，核实无需更换 Redis 时容器 ID 与 run_id 不变，各阶段 readyz=200。另覆盖 0.45.12 旧数据升级，在确认前拒绝继续，手工迁移恢复及重入后原记录存在、readyz=200。
+
+**Dependencies:** `KRD-33`、`DEP-KRD-04`
+
+**Deliverables:** 安装器 gateway 非 root 私有文件交付与 `tests/k8s_gateway_upgrade.sh`。
+
+**Implementation write set:** `deploy-local.sh`、`tests/k8s_gateway_upgrade.sh`、`docs/deployment.md`、`docs/deployment.zh.md`、`docs/deploy-trunk.md`、`docs/deploy-trunk.en.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+
+**Release write set:** Inherited
+
+**Files likely touched:** deploy-local.sh, tests/k8s_gateway_upgrade.sh, docs/deployment.md, docs/deployment.zh.md, docs/deploy-trunk.md, docs/deploy-trunk.en.md
+
+**Docs and compatibility impact:** `docs/deployment.md`、`docs/deployment.zh.md`、`docs/deploy-trunk.md`、`docs/deploy-trunk.en.md` 成对说明本卡的部署、私有文件轮换与失败恢复。
+
+**Rollback mode:** `revert`
+
+**Migration and rollback:** 停止应用后切回已验证的旧配置与快照，保留原始私有文件与既有非 root 属主。
+
+**Security and privacy:** 只读来源，秘密禁止输出，禁止挂载无关宿主目录。
+
+**Performance budget:** 仅初始化或显式升级时执行，应用请求不增加文件复制。
+
+**Estimated scope:** `M`（1 个生产落点，1 个生产文件，改变部署方式）
+
+**Version increment:** `N/A`
+
+**Release boundary:** `plan release child of REL-KRD-01`
+
+**C/D coverage from:** `KRD-17`
+
+**Granularity:** `type=implementation; axis=安装器 gateway 非 root 私有文件交付; recovery=单提交 revert; complete=yes; self-contained=yes; AC=8/8; VER=3/8; landing=1; prod-files=1; scope=M; deps=KRD-33,DEP-KRD-04; writeset=序列化于 KRD-33; release=REL-KRD-01 plan child; split-from=KRD-33; exception=N/A`
+
+---
+
+### Task KRD-54: 旧 storage-only 桥接模板的非 root 升级
+
+**Task type:** `implementation`
+
+**Lifecycle / Acceptance:** `pending` / `空`
+
+**Description:** 保留桥接网络，参数化候选镜像与拉取策略，在 upgrade profile 提供单次数据卷迁移和同端点割接服务。迁移仅处理 UID 0，旧 `mega2-trunk-data` 其余属主不变。应用与显式割接共享确切 PG、Redis、domain、配置文件和网络。 本卡要保留宿主机私有文件权限，禁止把密钥改为全局可读、明文环境变量或写入镜像。由独占项目的一次性、断网 root 初始化容器只读挂载指定文件，将 token 与所需配置（包括候选基础配置与生成的 profile 或 storage-only 配置）分别原子投放至专属配置卷和秘密卷，目录 0500、文件 0400、属主 10001:10001。应用和割接进程仅以非 root 只读挂至 `/etc/mega2` 和 `/run/secrets`。显式等待复制成功并进行非 root 读检后才启动，不可读则失败且不输出内容。处理旋转与回滚时隔离版本，停用后清除本次专属临时卷，不改写源或其他项目。 `tests/k8s_storage_upgrade.sh` 在独立 Linux 容器项目验证 旧 storage-only 桥接模板的非 root 升级，使用 KRD-32 已验过的 `KRD32_IMAGE_ID` 候选（开跑前核实 .Id）与 v0.45.12，运行前核验容器、镜像、端口、数据库、网络及卷归属。用临时 0600 假凭据和混合属主旧卷，真实迁移、停服割接、启动、负控、读回、轮换与回滚。仅按本次归属清理，禁止共享数据清理。 `tests/k8s_storage_upgrade.sh` 加入 `docker/docker-compose-storage-only.auth-none.yml` 与 `docker/docker-compose-storage-only.views.yml` 分别叠加时的配置卷路径和只读权限比对，验证无旧宿主覆盖。 旧桥接模板的同端点割接必须可恢复。此卡在基础模板保留既有 Redis 卷，落实 `--appendonly yes --appendfsync always --maxmemory-policy noeviction`，覆盖文件不得削弱。为 KRD-58 的测试脚本新增独立 `--legacy-bridge` 入口，默认四份根模板模式不变。桥接模式从此模板单独渲染，检查命名持久卷和三个有效值，复用 KRD-58 完整实测流程，包括旧 RDB 哨兵在线转 AOF、真实割接与签发、同卷重启、旧代拒签和显式恢复的首个逻辑毫秒越界。普通卷迁移的临时 Redis 也使用本次独占的持久测试卷，断言全部结束后清理。升级前完成历史审计与显式停机恢复。 auth-none 仅选择初始化容器的配置来源，应用仍挂只读专属卷；views 同时覆盖应用和割接服务的 PG、Redis 及 domain。 旧库升级须按 KRD-31 覆盖默认命令，传入受审历史上界 `--recover-snowflake-through "$THROUGH_MS"`，同代再入须附 `--join-snowflake-generation "$GENERATION"`。未带上界的默认命令仅适用于零历史库。 Linux 实启和升级使用全局候选契约的 KRD32_IMAGE_ID 与 never 策略，逐一留存应用、迁移和割接容器实际镜像核验，错位立即失败。
+
+**Out of scope:** 其他模板与其他计划文件。
+
+**Current evidence:**
+
+| 事实 | 证据 |
+|---|---|
+| 现有文件可读性依赖运行 UID | `docker/docker-compose-storage-only.yml:161-170,294-296` 直接挂载凭据及持久卷。 |
+
+**Acceptance criteria:**
+
+- [ ] `mega2-data-migrate` 仅迁移 UID 0 条目。
+- [ ] 二次迁移幂等。
+- [ ] 割接服务与应用使用同一规范数据库身份。
+- [ ] 候选以 UID 10001 运行。
+- [ ] 候选可读私有 token。
+- [ ] `/readyz` 返回 200。
+- [ ] 旧对象在桥接 Redis 重启并显式恢复后读回一致。
+- [ ] 错误归属的私有文件导致拒启。
+
+**Verification:**
+
+- [ ] `docker compose -f docker/docker-compose-storage-only.yml --profile upgrade config -q`
+- [ ] `bash tests/k8s_storage_upgrade.sh` 分别验证基础、auth-none、views 三组合渲染和非 root 实启、升级、同端点割接及数据读回。 升级后按 KRD-58 在同一隔离项目内重启持久 Redis 并显式恢复后再次读回。
+- [ ] `source .env.test && bash tests/k8s_redis_persistence.sh --legacy-bridge`（桥接模板独立真实恢复验收）。
+
+**Dependencies:** `KRD-53`
+
+**Deliverables:** 旧 storage-only 桥接模板的非 root 升级与 `tests/k8s_storage_upgrade.sh`。 同步扩展 `tests/k8s_redis_persistence.sh`。
+
+**Implementation write set:** `docker/docker-compose-storage-only.yml`、`docker/docker-compose-storage-only.auth-none.yml`、`docker/docker-compose-storage-only.views.yml`、`tests/k8s_storage_upgrade.sh`、`tests/k8s_redis_persistence.sh`、`docs/deployment.md`、`docs/deployment.zh.md`、`docs/deploy-trunk.md`、`docs/deploy-trunk.en.md`、`docker/README.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+
+**Release write set:** Inherited
+
+**Files likely touched:** docker/docker-compose-storage-only.yml, docker/docker-compose-storage-only.auth-none.yml, docker/docker-compose-storage-only.views.yml, tests/k8s_storage_upgrade.sh, tests/k8s_redis_persistence.sh, docs/deployment.md, docs/deployment.zh.md, docs/deploy-trunk.md, docs/deploy-trunk.en.md, docker/README.md, docker/docker-compose-storage-only.auth-none.yml, docker/docker-compose-storage-only.views.yml
+
+**Docs and compatibility impact:** `docs/deployment.md`、`docs/deployment.zh.md`、`docs/deploy-trunk.md`、`docs/deploy-trunk.en.md` 成对说明本卡的部署、私有文件轮换与失败恢复。 `docker/README.md` 同步独立存储启动与 auth-none、views 两个覆盖文件的组合方式。基本模板和两个覆盖文件各自以 `docker compose config` 验证配置挂载路径及容器用户一致。 说明桥接 RDB 无损转 AOF 及重启后手工恢复。
+
+**Rollback mode:** `revert`
+
+**Migration and rollback:** 停止应用后切回已验证的旧配置与快照，保留原始私有文件与既有非 root 属主。
+
+**Security and privacy:** 只读来源，秘密禁止输出，禁止挂载无关宿主目录。
+
+**Performance budget:** 仅初始化或显式升级时执行，应用请求不增加文件复制。
+
+**Estimated scope:** `M`（3 个生产落点，3 个生产文件，改变部署方式）
+
+**Version increment:** `N/A`
+
+**Release boundary:** `plan release child of REL-KRD-01`
+
+**C/D coverage from:** `KRD-17`
+
+**Granularity:** `type=implementation; axis=旧 storage-only 桥接模板的非 root 升级; recovery=单提交 revert; complete=yes; self-contained=yes; AC=8/8; VER=3/8; landing=3; prod-files=3; scope=M; deps=KRD-53; writeset=序列化于 KRD-53; release=REL-KRD-01 plan child; split-from=KRD-33; exception=N/A`
+
+---
+
+### Task KRD-60: 旧栈 opt-in 配置切换与恢复
+
+**Task type:** `implementation`
+
+**Lifecycle / Acceptance:** `pending` / `空`
+
+**Description:** 使用 `docker/docker-compose-storage-only.yml` 及其各模式覆盖，沿用原锁和恢复退出码。`auth-none` 只切换初始化器来源，须先停应用，按生效的文件集重新运行初始化器，确认成功和实际配置摘要后才强制重建应用。默认恢复同样执行且验证默认摘要。比较目标与运行中的应用配置哈希及专属卷内实际配置摘要和目标来源，禁止只比应用 Compose 哈希。日志不输出文件内容或敏感摘要。以无现存资源的独占 Linux Docker 上下文运行真实 `mega2-trunk` 项目，验证前核实项目名、固定卷和端口均未被占用。沿用全局身份、清理和停机规则，`MEGA2_IMAGE=$KRD32_IMAGE_ID` 且禁拉取。
+
+**Out of scope:** Inherited
+
+**Current evidence:**
+
+| 事实 | 证据 |
+|---|---|
+| 原脚本切换和恢复仅以 --no-deps 重建应用，覆盖文件改变初始化来源后不再可靠 | `scripts/bb_optin_run.sh` |
+
+**Acceptance criteria:**
+
+- [ ] none 模式投放后才允许启动应用。
+- [ ] 运行中配置与目标源不一致时禁止执行用例。
+- [ ] 用例成功后恢复默认运行配置。
+- [ ] 用例失败后仍恢复默认运行配置。
+- [ ] 切换时初始化器失败不运行测试。
+- [ ] 恢复未通过时以 3 退出。
+- [ ] 原有 gc、local、views、traces 的模式分派契约表不变。
+- [ ] 测试输出不包含夹具机密。
+
+**Verification:**
+
+- [ ] `bash -n scripts/bb_optin_run.sh`。
+- [ ] `bash tests/k8s_bb_optin.sh live-none` 在专属新栈执行 `scripts/bb_optin_run.sh --selftest none "$log"`，要求记录用例运行标识、预期用例退出 1 和默认配置恢复。
+- [ ] `bash tests/k8s_bb_optin.sh success` 实启并确认成功用例后默认鉴权恢复。
+- [ ] `bash tests/k8s_bb_optin.sh stale` 用不同来源、相同应用哈希验证错配拒绝。
+- [ ] `bash tests/k8s_bb_optin.sh init-failed` 检查故障注入时的调用序列。
+- [ ] `bash tests/k8s_bb_optin.sh restore-failed` 核对恢复故障退出码。
+- [ ] `bash tests/k8s_bb_optin.sh modes` 比较四种既有模式分派表。
+- [ ] `bash tests/k8s_bb_optin.sh redaction` 对所有夹具日志扫描测试哨兵，泄漏即失败。
+
+**Dependencies:** `KRD-54`
+
+**Deliverables:** 旧栈 opt-in 配置切换与恢复与回归验证。
+
+**Implementation write set:** `scripts/bb_optin_run.sh`、`tests/k8s_bb_optin.sh`、`docs/deploy-trunk.md`、`docs/deploy-trunk.en.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+
+**Release write set:** Inherited
+
+**Files likely touched:** scripts/bb_optin_run.sh, tests/k8s_bb_optin.sh, docs/deploy-trunk.md, docs/deploy-trunk.en.md
+
+**Docs and compatibility impact:** `docs/deploy-trunk.md`、`docs/deploy-trunk.en.md` 同卡说明切换及恢复失败后的手工安全恢复步骤。
+
+**Rollback mode:** `revert`
+
+**Migration and rollback:** 本地窗口内回退本卡时同步停用下游消费者，已发布后只做前滚修复。保留高水位。退回旧分配器前执行完整停机割接。
+
+**Security and privacy:** 日志不记录凭据、原始标识符或消息正文。
+
+**Performance budget:** 每次投放和启动分别设 180 秒硬上限。
+
+**Estimated scope:** `M`（1 个生产落点，1 个生产文件）
+
+**Version increment:** `N/A`
+
+**Release boundary:** `plan release child of REL-KRD-01`
+
+**C/D coverage from:** `KRD-17`
+
+**Granularity:** `type=implementation; axis=旧栈 opt-in 配置切换与恢复; recovery=单提交 revert; complete=yes; self-contained=yes; AC=8/8; VER=8/8; landing=1; prod-files=1; scope=M; deps=KRD-54; writeset=序列化于 KRD-54; release=REL-KRD-01 plan child; split-from=KRD-54; exception=N/A`
 
 ---
 
@@ -5491,9 +7844,9 @@ grep -q 'mega2-snowflake-cutover' docs/deployment.zh.md
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** **自 `KRD-25` 拆出，位于 Phase 2、`KRD-33` 之后、`KRD-34` 之前。** 本卡聚焦 [`macos-orbstack-megaui-compose.yml`](../../macos-orbstack-megaui-compose.yml#L131-L135)（G-03 拆卡，将 `macos-orbstack-storage-only-compose.yml` 与 OrbStack 成对文档拆至下一卡 `KRD-34`）。新增 `mega2-data-migrate`（`image: ${MEGA2_IMAGE:-genedna/mega2:latest}`、`pull_policy: ${MEGA2_PULL_POLICY:-always}`、`user: "0:0"`、entrypoint `/bin/sh`、`find /var/lib/mega2 -uid 0 -exec chown 10001:10001 {} +`）与 `profiles: ["upgrade"]` 一次性 `mega2-snowflake-cutover`（`user: "10001:10001"`、`command: ["service", "migrate", "--confirm-snowflake-cutover"]`），`mega2` 增加 `depends_on: mega2-data-migrate: condition: service_completed_successfully`。不修改 `deploy-local.sh`。验收（`M6-04`）自实发前代 `v0.45.10` 起，于 `CREATED_DB=1` 后启动每轮独立临时 Redis `RD_CTR`，先确认 `mega2:snowflake:allocator_version:*` 为空，通过 `$WORKDIR/net.yml` 接入测试网络，并以显式 **`-e MEGA_DATABASE__DB_URL="$PG_NET_URL"` `-e MEGA_REDIS__URL="$RD_NET_URL"` `-e MEGA_BASE_DIR=/var/lib/mega2` `-e MEGA_CONFIG=/tmp/krd-config.toml`**（禁止仅依赖 Compose `--env-file` 工程级变量插值）执行 `mega2-snowflake-cutover`，验证日志 `snowflake_db_id=<db_id>` 且 `$RD_CTR` 上 `mega2:snowflake:allocator_version:<db_id> == "v2"`，再起候选 `mega2-krd25-check` 以严格模式校验 `/readyz == 200` 并读回 `"krd-object-bytes"`。
+**Description:** **自 `KRD-25` 拆出，位于 Phase 2、`KRD-60` 之后、`KRD-34` 之前。** 本卡聚焦 [`macos-orbstack-megaui-compose.yml`](../../macos-orbstack-megaui-compose.yml#L131-L135)（G-03 拆卡，将 `macos-orbstack-storage-only-compose.yml` 与两模板汇总文档拆至下一卡 `KRD-34`）。新增 `mega2-data-migrate`（`image: ${MEGA2_IMAGE:-genedna/mega2:latest}`、`pull_policy: ${MEGA2_PULL_POLICY:-always}`、`user: "0:0"`、entrypoint `/bin/sh`、`find /var/lib/mega2 -uid 0 -exec chown -h 10001:10001 {} +`）与 `profiles: ["upgrade"]` 一次性 `mega2-snowflake-cutover`（`user: "10001:10001"`、`command: ["service", "migrate", "--confirm-snowflake-cutover"]`），`mega2` 增加 `depends_on: mega2-data-migrate: condition: service_completed_successfully`。不修改 `deploy-local.sh`。验收（`M6-04`）自实发前代 `v0.45.10`、`v0.45.12` 两个版本分别 起，于 `CREATED_DB=1` 后启动每轮独立临时 Redis `RD_CTR`，先确认 `mega2:snowflake:allocator_version:*` 为空，通过 `$WORKDIR/net.yml` 接入测试网络，并以显式 **`-e MEGA_DATABASE__DB_URL="$PG_NET_URL"` `-e MEGA_REDIS__URL="$RD_NET_URL"` `-e MEGA_BASE_DIR=/var/lib/mega2` `-e MEGA_CONFIG=/tmp/krd-config.toml`**（禁止仅依赖 Compose `--env-file` 工程级变量插值）执行 `mega2-snowflake-cutover`，验证日志 `snowflake_db_id=<db_id>` 且 `$RD_CTR` 上 `mega2:snowflake:allocator_version:<db_id> == "v2"`，再起候选 `KRD32_IMAGE_ID` 以严格模式校验 `/readyz == 200` 并读回 `"krd-object-bytes"`。 Redis 卷与启动参数继承 KRD-58。普通卷迁移使用临时 Redis，不替代持久化验证。升级前完成历史审计与显式停机恢复。 旧库升级须按 KRD-31 覆盖默认命令，传入受审历史上界 `--recover-snowflake-through "$THROUGH_MS"`，同代再入须附 `--join-snowflake-generation "$GENERATION"`。未带上界的默认命令仅适用于零历史库。 必须在本卡实现共享 `x-mega2-env: &mega2-env` 与默认命令，执行全局「Compose 模板来源共用检查」（双语文档对照在该文档卡完成），网络与环境回归按 `KRD-46`/`50`/`51` 执行。 本卡交付本模板的中英双语部署说明。
 
-**Out of scope:** Inherited；`macos-orbstack-storage-only-compose.yml` 与 OrbStack 成对运维文档归下一卡 `KRD-34`；两份根模板协作环境归 `KRD-19`。不修改 `deploy-local.sh`。
+**Out of scope:** Inherited；`macos-orbstack-storage-only-compose.yml` 与 OrbStack 两模板汇总归下一卡 `KRD-34`；两份根模板协作环境归 `KRD-19`。不修改 `deploy-local.sh`。
 
 **Current evidence:**
 
@@ -5503,51 +7856,146 @@ grep -q 'mega2-snowflake-cutover' docs/deployment.zh.md
 
 **Acceptance criteria:**
 
-- [ ] `macos-orbstack-megaui-compose.yml` 的 `131-135` 行挂载所在服务前运行 `find /var/lib/mega2 -uid 0 -exec chown 10001:10001 {} +`
-- [ ] `macos-orbstack-megaui-compose.yml` 定义共享 `x-mega2-env: &mega2-env` 的 `profiles: ["upgrade"]` 服务 `mega2-snowflake-cutover`（`service migrate --confirm-snowflake-cutover`）
-- [ ] 自 `v0.45.10` 经混合属主 2x 迁移与显式 `-e` 透传环境 `mega2-snowflake-cutover` 后候选 `/readyz` 返回 `200`
-- [ ] 同升级流程完成后 `core_key.json` SHA-256 哈希保持不变
-- [ ] 同升级流程完成后 `core_key.json` `stat` 属主 UID 为 `10001`
-- [ ] 同升级流程完成后 `core_key.json` `stat` 文件权限模式为 `600`
-- [ ] 同升级流程完成后 `GET /api/v1/blob` 返回 `CommonResult.req_result == true`
-- [ ] 同升级流程完成后 `GET /api/v1/blob` 返回 `CommonResult.data == "krd-object-bytes"`
+- [ ] A01 `macos-orbstack-megaui-compose.yml` 的 `131-135` 行挂载所在服务前运行 `find /var/lib/mega2 -uid 0 -exec chown -h 10001:10001 {} +`
+- [ ] A02 `macos-orbstack-megaui-compose.yml` 渲染结果中 `mega2-snowflake-cutover.profiles` 精确等于 `["upgrade"]`
+- [ ] A03 自 `v0.45.10` 经混合属主 2x 迁移与显式 `-e` 透传环境 `mega2-snowflake-cutover` 后候选 `/readyz` 返回 `200`
+- [ ] A04 自 `v0.45.12` 经混合属主 2x 迁移与显式 `-e` 透传环境 `mega2-snowflake-cutover` 后候选 `/readyz` 返回 `200`
+- [ ] A05 `v0.45.10` 升级流程完成后 `core_key.json` SHA-256 哈希保持不变
+- [ ] A06 `v0.45.12` 升级流程完成后 `core_key.json` SHA-256 哈希保持不变
+- [ ] A07 `v0.45.10` 升级流程完成后 `core_key.json` `stat` 属主 UID 为 `10001`
+- [ ] A08 `v0.45.12` 升级流程完成后 `core_key.json` `stat` 属主 UID 为 `10001`
+- [ ] A09 `v0.45.10` 升级流程完成后 `core_key.json` `stat` 文件权限模式为 `600`
+- [ ] A10 `v0.45.12` 升级流程完成后 `core_key.json` `stat` 文件权限模式为 `600`
+- [ ] A11 `v0.45.10` 升级流程完成后 `GET /api/v1/blob` 返回 `CommonResult.req_result == true`
+- [ ] A12 `v0.45.12` 升级流程完成后 `GET /api/v1/blob` 返回 `CommonResult.req_result == true`
+- [ ] A13 `v0.45.10` 升级流程完成后 `GET /api/v1/blob` 返回 `CommonResult.data == "krd-object-bytes"`
+- [ ] A14 `v0.45.12` 升级流程完成后 `GET /api/v1/blob` 返回 `CommonResult.data == "krd-object-bytes"`
+
+继承非回归门（不重复计入 VER）：`./deploy-local.sh --self-test`、`./deploy-local.sh --self-test-gateway` 及 `source .env.test && bash tests/k8s_redis_persistence.sh` 对本模板重验。
 
 **Verification:**
 
-- [ ] `docker compose -f macos-orbstack-megaui-compose.yml --profile upgrade config -q`
-- [ ] `macos-orbstack-megaui-compose.yml` 自 `v0.45.10` 前代写入 Vault 与对象，混合属主 2x 迁移、显式 `-e MEGA_*` 透传 `mega2-snowflake-cutover` 与 `$RD_CTR` `<db_id>` 核验（`M6-04`）后由 UID `10001` 候选读回：
+- [ ] V01 `docker compose -f macos-orbstack-megaui-compose.yml --profile upgrade config -q`
+- [ ] V02 独立核对渲染的 profile。
 
 ```bash
 set -euo pipefail
-assert_docker_absent() {
-  local kind="$1" name="$2" out rc
-  set +e
-  out=$(docker "$kind" inspect "$name" 2>&1)
-  rc=$?
-  set -e
-  if [ "$rc" -eq 0 ]; then
-    echo "FAIL: pre-existing ${kind} ${name}" >&2
-    exit 1
-  fi
-  if grep -Eiq 'Cannot connect to the Docker daemon|Is the docker daemon running|dial unix|connection refused|permission denied|error during connect' <<<"$out"; then
-    echo "FAIL: docker transport/daemon error inspecting ${kind} ${name} (rc=${rc}): ${out}" >&2
-    exit 1
-  fi
-  if ! grep -Eiq "(No such ${kind}|${kind} .* not found|Error: No such object:)" <<<"$out"; then
-    echo "FAIL: unexpected docker ${kind} inspect error for ${name} (rc=${rc}): ${out}" >&2
-    exit 1
-  fi
-}
+docker compose -f macos-orbstack-megaui-compose.yml --profile upgrade config --format json | python3 -c 'import json,sys
+if json.load(sys.stdin)["services"]["mega2-snowflake-cutover"]["profiles"] != ["upgrade"]:
+    sys.exit("unexpected cutover profile")'
+```
+
+- [ ] V03 ORB-UI v0.45.10 首轮迁移后迁移命令成功。
+- [ ] V04 ORB-UI v0.45.10 首轮迁移后非 root 目标属主未变。
+- [ ] V05 ORB-UI v0.45.10 首轮迁移后目标内容为 keep。
+- [ ] V06 ORB-UI v0.45.10 首轮迁移后有效链接仍指向 target。
+- [ ] V07 ORB-UI v0.45.10 首轮迁移后悬空链接仍指向 absent。
+- [ ] V08 ORB-UI v0.45.10 首轮迁移后有效链接属主 10001:10001。
+- [ ] V09 ORB-UI v0.45.10 首轮迁移后悬空链接属主 10001:10001。
+- [ ] V10 ORB-UI v0.45.10 二次迁移后迁移命令成功。
+- [ ] V11 ORB-UI v0.45.10 二次迁移后非 root 目标属主未变。
+- [ ] V12 ORB-UI v0.45.10 二次迁移后目标内容为 keep。
+- [ ] V13 ORB-UI v0.45.10 二次迁移后有效链接仍指向 target。
+- [ ] V14 ORB-UI v0.45.10 二次迁移后悬空链接仍指向 absent。
+- [ ] V15 ORB-UI v0.45.10 二次迁移后有效链接属主 10001:10001。
+- [ ] V16 ORB-UI v0.45.10 二次迁移后悬空链接属主 10001:10001。
+- [ ] V17 ORB-UI v0.45.10 旧服务退出后 64 个旧版 Redis 槽均无租约。
+- [ ] V18 ORB-UI v0.45.10 无历史上界时割接进程返回 1。
+- [ ] V19 ORB-UI v0.45.10 诊断含 `snowflake_history_bound_required`。
+- [ ] V20 ORB-UI v0.45.10 拒绝后 Redis 无分配器版本键。
+- [ ] V21 ORB-UI v0.45.10 有界恢复正常退出。
+- [ ] V22 ORB-UI v0.45.10 割接返回数据库 ID。
+- [ ] V23 ORB-UI v0.45.10 该 ID 对应 allocator_version 为 v2。
+- [ ] V24 ORB-UI v0.45.10 代号是非零规范 UUID。
+- [ ] V25 ORB-UI v0.45.10 代号与割接回执匹配。
+- [ ] V26 ORB-UI v0.45.10 同代健康复检正常退出。
+- [ ] V27 ORB-UI v0.45.10 复检未更换代号。
+- [ ] V28 ORB-UI v0.45.10 高水位快照至少 66 个字段。
+- [ ] V29 ORB-UI v0.45.10 复检未更改高水位快照。
+- [ ] V30 ORB-UI v0.45.10 候选 `/readyz` 为 200。
+- [ ] V31 ORB-UI v0.45.10 密钥摘要与迁移前相同。
+- [ ] V32 ORB-UI v0.45.10 新建条目请求成功。
+- [ ] V33 ORB-UI v0.45.10 新提交集合非空。
+- [ ] V34 ORB-UI v0.45.10 最早新提交逻辑时间大于审计上界。
+- [ ] V35 ORB-UI v0.45.10 候选与割接数据库 ID 一致。
+- [ ] V36 ORB-UI v0.45.10 密钥 UID=10001。
+- [ ] V37 ORB-UI v0.45.10 密钥权限 600。
+- [ ] V38 ORB-UI v0.45.10 对象读取结果标志为 true。
+- [ ] V39 ORB-UI v0.45.10 对象内容为 krd-object-bytes。
+- [ ] V40 ORB-UI v0.45.12 首轮迁移后迁移命令成功。
+- [ ] V41 ORB-UI v0.45.12 首轮迁移后非 root 目标属主未变。
+- [ ] V42 ORB-UI v0.45.12 首轮迁移后目标内容为 keep。
+- [ ] V43 ORB-UI v0.45.12 首轮迁移后有效链接仍指向 target。
+- [ ] V44 ORB-UI v0.45.12 首轮迁移后悬空链接仍指向 absent。
+- [ ] V45 ORB-UI v0.45.12 首轮迁移后有效链接属主 10001:10001。
+- [ ] V46 ORB-UI v0.45.12 首轮迁移后悬空链接属主 10001:10001。
+- [ ] V47 ORB-UI v0.45.12 二次迁移后迁移命令成功。
+- [ ] V48 ORB-UI v0.45.12 二次迁移后非 root 目标属主未变。
+- [ ] V49 ORB-UI v0.45.12 二次迁移后目标内容为 keep。
+- [ ] V50 ORB-UI v0.45.12 二次迁移后有效链接仍指向 target。
+- [ ] V51 ORB-UI v0.45.12 二次迁移后悬空链接仍指向 absent。
+- [ ] V52 ORB-UI v0.45.12 二次迁移后有效链接属主 10001:10001。
+- [ ] V53 ORB-UI v0.45.12 二次迁移后悬空链接属主 10001:10001。
+- [ ] V54 ORB-UI v0.45.12 旧服务退出后 64 个旧版 Redis 槽均无租约。
+- [ ] V55 ORB-UI v0.45.12 无历史上界时割接进程返回 1。
+- [ ] V56 ORB-UI v0.45.12 诊断含 `snowflake_history_bound_required`。
+- [ ] V57 ORB-UI v0.45.12 拒绝后 Redis 无分配器版本键。
+- [ ] V58 ORB-UI v0.45.12 有界恢复正常退出。
+- [ ] V59 ORB-UI v0.45.12 割接返回数据库 ID。
+- [ ] V60 ORB-UI v0.45.12 该 ID 对应 allocator_version 为 v2。
+- [ ] V61 ORB-UI v0.45.12 代号是非零规范 UUID。
+- [ ] V62 ORB-UI v0.45.12 代号与割接回执匹配。
+- [ ] V63 ORB-UI v0.45.12 同代健康复检正常退出。
+- [ ] V64 ORB-UI v0.45.12 复检未更换代号。
+- [ ] V65 ORB-UI v0.45.12 高水位快照至少 66 个字段。
+- [ ] V66 ORB-UI v0.45.12 复检未更改高水位快照。
+- [ ] V67 ORB-UI v0.45.12 候选 `/readyz` 为 200。
+- [ ] V68 ORB-UI v0.45.12 密钥摘要与迁移前相同。
+- [ ] V69 ORB-UI v0.45.12 新建条目请求成功。
+- [ ] V70 ORB-UI v0.45.12 新提交集合非空。
+- [ ] V71 ORB-UI v0.45.12 最早新提交逻辑时间大于审计上界。
+- [ ] V72 ORB-UI v0.45.12 候选与割接数据库 ID 一致。
+- [ ] V73 ORB-UI v0.45.12 密钥 UID=10001。
+- [ ] V74 ORB-UI v0.45.12 密钥权限 600。
+- [ ] V75 ORB-UI v0.45.12 对象读取结果标志为 true。
+- [ ] V76 ORB-UI v0.45.12 对象内容为 krd-object-bytes。
+- [ ] V77 ORB-SPEC  主服务、迁移和割接服务的镜像默认值及显式覆盖均正确。
+- [ ] V78 ORB-SPEC  三服务的拉取策略默认值及显式覆盖均正确。
+
+以下 `ORB-SPEC` 在两个前代版本循环外执行一次，结果写入本卡独立编号文件。
+
+```bash
+set -euo pipefail
+check_upgrade_spec macos-orbstack-megaui-compose.yml image
+echo "PASS V77" >&3
+check_upgrade_spec macos-orbstack-megaui-compose.yml pull_policy
+echo "PASS V78" >&3
+```
+
+`ORB-UI` 共用入口。`macos-orbstack-megaui-compose.yml` 自 `v0.45.10`、`v0.45.12` 两个版本分别 前代写入 Vault 与对象，混合属主 2x 迁移、显式 `-e MEGA_*` 透传 `mega2-snowflake-cutover` 与 `$RD_CTR` `<db_id>` 核验（`M6-04`）后由 UID `10001` 候选读回：
+
+```bash
+set -euo pipefail
+for PRE_IMG in docker.io/genedna/mega2@sha256:dab45465c5c1f975811b9243f6480af5ef8cc6f5fef75086988037b0ab3ab183 docker.io/genedna/mega2@sha256:a4fd7f812d1c6d388df7b82271ff4b0dad61814df24254beab24e6439b82525f; do
+(
+set -euo pipefail
+printf "upgrade base %s\n" "$PRE_IMG"
+
 source .env.test
-docker compose -f docker/docker-compose.test.yml up -d --wait postgres rustfs rustfs-init
-PRE_IMG="docker.io/genedna/mega2@sha256:dab45465c5c1f975811b9243f6480af5ef8cc6f5fef75086988037b0ab3ab183"
+docker compose -p "${MEGA2_IT_PROJECT:?}" -f docker/docker-compose.test.yml up -d --wait postgres rustfs rustfs-init
+
 docker image inspect "$PRE_IMG" >/dev/null 2>&1 || docker pull "$PRE_IMG" >/dev/null
 PRE_IMG_ID=$(docker image inspect -f '{{.Id}}' "$PRE_IMG")
-POST_IMG_ID=$(docker image inspect -f '{{.Id}}' mega2-krd25-check)
+POST_KEY=KRD32
+POST_TAG="$KRD32_TAG"
+POST_IMG_ID="$KRD32_IMAGE_ID"
+check_pin KRD32 "$POST_TAG" "$POST_IMG_ID"
 test "$PRE_IMG_ID" != "$POST_IMG_ID"
-export MEGA2_IMAGE=mega2-krd25-check
+export MEGA2_IMAGE="${KRD32_IMAGE_ID:?}" MEGA2_PULL_POLICY=never
+check_pin KRD32 "$KRD32_TAG" "$KRD32_IMAGE_ID"
 export MEGA2_PULL_POLICY=never
-RUN_ID="$$-$(date +%s)-$RANDOM"
+RUN_ID=$(fixture_nonce)
+DB_RESERVED=0
 PROJ="krd27-megaui-vol-${RUN_ID}"
 FILE="macos-orbstack-megaui-compose.yml"
 PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
@@ -5560,26 +8008,81 @@ RD_ID=""
 PRE_ID=""
 POST_ID=""
 COMPOSE_OWNED=0
+WORKDIR=""
+
+
+
+
+remove_fixture() {
+  local id="$1" left
+  [ -n "$id" ] || return 0
+  [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
+  docker rm -fv "$id" >/dev/null || return 1
+  left=$(docker container ls -aq --no-trunc --filter "id=$id") || return 1
+  [ -z "$left" ]
+}
+cleanup() {
+  local rc=$? failed=0 remaining kind cid
+  trap - EXIT
+  set +e
+  trap "" INT TERM HUP
+  fixture_cleanup "$RUN_ID" || failed=1
+  if [ "$COMPOSE_OWNED" -eq 1 ]; then
+    docker compose -p "$PROJ" -f "$FILE" down -v --remove-orphans >/dev/null || failed=1
+    for kind in container volume network; do
+      if [ "$kind" = container ]; then
+        remaining=$(docker container ls -aq --filter "label=com.docker.compose.project=$PROJ") || failed=1
+      else
+        remaining=$(docker "$kind" ls -q --filter "label=com.docker.compose.project=$PROJ") || failed=1
+      fi
+      [ -z "$remaining" ] || failed=1
+    done
+  fi
+
+
+
+
+
+
+
+
+
+
+
+
+
+  if [ "$DB_RESERVED" -eq 1 ]; then
+    docker exec "$PG_CID" psql -X -v ON_ERROR_STOP=1 -U mega2 -d postgres -c "DROP DATABASE IF EXISTS \"$DB\" WITH (FORCE);" >/dev/null || failed=1
+    remaining=$(docker exec "$PG_CID" psql -XAt -v ON_ERROR_STOP=1 -U mega2 -d postgres -c "SELECT count(*) FROM pg_database WHERE datname='$DB'") || failed=1
+    [ "$remaining" = 0 ] || failed=1
+  fi
+  rm -rf "$WORKDIR" || failed=1
+  if [ "$failed" -ne 0 ]; then
+    echo "fixture cleanup failed for $RUN_ID" >&2
+    if [ "$rc" -eq 0 ]; then rc=1; fi
+  fi
+  exit "$rc"
+}
+
+
+
+
+
+
+
+
+
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
 WORKDIR="$(mktemp -d)"
 CFG="$WORKDIR/config.toml"
 ENV_FILE="$WORKDIR/env"
-PG_CID=$(docker compose -f docker/docker-compose.test.yml ps -q postgres)
+PG_CID=$(docker compose -p "${MEGA2_IT_PROJECT:?}" -f docker/docker-compose.test.yml ps -q postgres)
 NET=$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' "$PG_CID")
-cleanup() {
-  if [ -n "${PRE_ID:-}" ]; then docker rm -f "$PRE_ID" >/dev/null 2>&1 || true; fi
-  if [ -n "${POST_ID:-}" ]; then docker rm -f "$POST_ID" >/dev/null 2>&1 || true; fi
-  if [ "${COMPOSE_OWNED:-0}" -eq 1 ]; then docker compose -p "$PROJ" -f "$FILE" down -v --remove-orphans >/dev/null 2>&1 || true; fi
-  if [ -n "${RD_ID:-}" ]; then docker rm -f "$RD_ID" >/dev/null 2>&1 || true; fi
-  if [ "${CREATED_DB:-0}" -eq 1 ]; then
-    docker exec "$PG_CID" psql -U mega2 -d postgres -c "DROP DATABASE IF EXISTS \"$DB\" WITH (FORCE);" >/dev/null 2>&1 || true
-  fi
-  rm -rf "$WORKDIR"
-}
-trap cleanup EXIT
-docker exec "$PG_CID" psql -U mega2 -d postgres -c "CREATE DATABASE \"$DB\";" >/dev/null
+fixture_database
 CREATED_DB=1
 assert_docker_absent container "$RD_CTR"
-RD_ID=$(docker run -d --name "$RD_CTR" --network "$NET" redis:8.10.1-alpine3.23)
+RD_ID=$(docker run --label "krd.fixture=$RUN_ID" -d --name "$RD_CTR" --network "$NET" --tmpfs /data:rw,size=128m redis:8.10.1-alpine3.23 redis-server --appendonly yes --appendfsync always --maxmemory-policy noeviction)
 test -n "$RD_ID"
 rd_ok=0
 for _ in $(seq 1 30); do
@@ -5608,31 +8111,28 @@ networks:
     name: ${NET}
 EOF
 sed 's#base_dir = "/tmp/.mono"#base_dir = "/var/lib/mega2"#' config/config.toml > "$CFG"
-grep -q 'find /var/lib/mega2 -uid 0 -exec chown 10001:10001 {} +' macos-orbstack-megaui-compose.yml
-EXISTING_CTRS=$(docker compose -p "$PROJ" -f "$FILE" ps -aq)
-EXISTING_VOLS=$(docker volume ls -q --filter "label=com.docker.compose.project=${PROJ}")
-EXISTING_VOL_NAMES=$(docker volume ls -q --filter "name=^${PROJ}_")
-EXISTING_NETS=$(docker network ls -q --filter "label=com.docker.compose.project=${PROJ}")
-EXISTING_NAMED_NETS=$(docker network ls -q --filter "name=^${PROJ}_default$")
-test -z "$EXISTING_CTRS"
-test -z "$EXISTING_VOLS"
-test -z "$EXISTING_VOL_NAMES"
-test -z "$EXISTING_NETS"
-test -z "$EXISTING_NAMED_NETS"
-COMPOSE_OWNED=1
+CFG_SOURCE="$CFG"
+CFG="$WORKDIR/candidate.toml"
+cp "$CFG_SOURCE" "$CFG"
+docker run --rm --network none --user 0:0 --entrypoint /bin/sh -v "$CFG":/fixture "$POST_IMG_ID" -ec 'chown 10001:10001 /fixture; chmod 0400 /fixture'
+docker run --rm --network none --user 10001:10001 --entrypoint /bin/sh -v "$CFG":/tmp/krd-config.toml:ro "$POST_IMG_ID" -ec 'test -s /tmp/krd-config.toml; cat /tmp/krd-config.toml >/dev/null'
+check_upgrade_spec macos-orbstack-megaui-compose.yml cutover
+check_upgrade_spec macos-orbstack-megaui-compose.yml migration
+printf 'PASS %s %s\n' "A01" "$PRE_IMG" >&4
+claim_compose
 docker compose -p "$PROJ" -f "$FILE" up --no-start --no-deps mega2-data-migrate
 VOL="$(docker volume ls -q --filter "label=com.docker.compose.project=${PROJ}" --filter "label=com.docker.compose.volume=mega2-data")"
 test -n "$VOL"
 assert_docker_absent container "$PRE"
-PRE_ID=$(docker run -d --name "$PRE" --user 0:0 --network "$NET" --env-file "$ENV_FILE" \
-  -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG":/tmp/krd-config.toml:ro -v "$VOL":/var/lib/mega2 \
+PRE_ID=$(docker run --label "krd.fixture=$RUN_ID" -d --name "$PRE" --user 0:0 --network "$NET" --env-file "$ENV_FILE" \
+  -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG_SOURCE":/tmp/krd-config.toml:ro -v "$VOL":/var/lib/mega2 \
   -p "127.0.0.1:${PORT}:8000" "$PRE_IMG")
 test -n "$PRE_ID"
 test "$(docker inspect -f '{{.Image}}' "$PRE_ID")" = "$PRE_IMG_ID"
 ok=0
 code=000
 for _ in $(seq 1 60); do
-  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/api/openapi.json" || true)
+  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/api/openapi.json") || code=000
   if [ "$code" = "200" ]; then ok=1; break; fi
   sleep 1
 done
@@ -5642,37 +8142,116 @@ cat > "$WORKDIR/entry.json" <<'EOF'
 {"is_directory":false,"name":"krd-object.txt","path":"","content":"krd-object-bytes","skip_build":true}
 EOF
 curl --connect-timeout 2 --max-time 5 -fsS -X POST "http://127.0.0.1:${PORT}/api/v1/create-entry" -H 'content-type: application/json' --data-binary @"$WORKDIR/entry.json" >/dev/null
-BEFORE=$(docker run --rm --user 0:0 --entrypoint sha256sum -v "$VOL":/var/lib/mega2 mega2-krd25-check /var/lib/mega2/vault/core_key.json)
-docker rm -f "$PRE_ID" >/dev/null
+BEFORE=$(docker run --rm --user 0:0 --entrypoint sha256sum -v "$VOL":/var/lib/mega2 "$KRD32_IMAGE_ID" /var/lib/mega2/vault/core_key.json)
+remove_fixture "$PRE_ID"
 PRE_ID=""
-drained=0
-for _ in $(seq 1 45); do
-  cnt=$(docker exec "$RD_ID" sh -lc 'c=0; for i in $(seq 0 63); do v=$(redis-cli GET "mega2:snowflake:worker:$i"); [ -n "$v" ] && c=$((c+1)); done; echo "$c"')
-  if [ "$cnt" -eq 0 ]; then drained=1; break; fi
+await_legacy_leases "$RD_ID"
+test -z "$(docker exec "$RD_ID" redis-cli KEYS 'mega2:snowflake:allocator_version:*')"
+docker run --rm --user 0:0 --entrypoint /bin/sh -v "$VOL":/var/lib/mega2 "$KRD32_IMAGE_ID" -c 'chmod 0600 /var/lib/mega2/vault/core_key.json; chown -R 0:0 /var/lib/mega2; chown 10001:10001 /var/lib/mega2'
+docker run --rm --network none --user 0:0 --entrypoint /bin/sh -v "$VOL":/var/lib/mega2 "$KRD32_IMAGE_ID" -ec '
+  cd /var/lib/mega2
+  mkdir .ownership-test
+  cd .ownership-test
+  printf keep > target
+  chown 21001:21002 target
+  ln -s target live
+  ln -s absent broken
+  test "$(stat -c %u live)" = 0
+  test "$(stat -c %u broken)" = 0
+'
+run_verified compose -p "$PROJ" -f "$FILE" run --no-deps mega2-data-migrate
+docker run --rm --network none --user 0:0 --entrypoint /bin/sh -v "$VOL":/var/lib/mega2:ro "$KRD32_IMAGE_ID" -ec '
+  cd /var/lib/mega2/.ownership-test
+  test "$(stat -c %u:%g target)" = 21001:21002
+  test "$(cat target)" = keep
+  test "$(readlink live)" = target
+  test "$(readlink broken)" = absent
+  test "$(stat -c %u:%g live)" = 10001:10001
+  test "$(stat -c %u:%g broken)" = 10001:10001
+'
+run_verified compose -p "$PROJ" -f "$FILE" run --no-deps mega2-data-migrate
+docker run --rm --network none --user 0:0 --entrypoint /bin/sh -v "$VOL":/var/lib/mega2:ro "$KRD32_IMAGE_ID" -ec '
+  cd /var/lib/mega2/.ownership-test
+  test "$(stat -c %u:%g target)" = 21001:21002
+  test "$(cat target)" = keep
+  test "$(readlink live)" = target
+  test "$(readlink broken)" = absent
+  test "$(stat -c %u:%g live)" = 10001:10001
+  test "$(stat -c %u:%g broken)" = 10001:10001
+'
+docker run --rm --network none --user 0:0 --entrypoint /bin/sh -v "$VOL":/var/lib/mega2 "$KRD32_IMAGE_ID" -ec '
+  cd /var/lib/mega2/.ownership-test
+  rm live broken target
+  cd ..
+  rmdir .ownership-test
+'
+cutover() {
+  local verify_args=()
+  if [ "${1:-}" = --expect-history-rejection ]; then
+    verify_args=("$1")
+    shift
+  fi
+  run_verified ${verify_args[@]+"${verify_args[@]}"} compose -p "$PROJ" -f "$FILE" -f "$WORKDIR/net.yml" --profile upgrade run --no-deps -T \
+  -e MEGA_LOG__WITH_ANSI=false -e MEGA_LOG__FORMAT=text -e MEGA_LOG__PRINT_STD=true -e MEGA_LOG__LEVEL=info -e MEGA_DATABASE__DB_URL="$PG_NET_URL" -e MEGA_REDIS__URL="$RD_NET_URL" -e MEGA_BASE_DIR=/var/lib/mega2 \
+  -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG":/tmp/krd-config.toml:ro mega2-snowflake-cutover service migrate --confirm-snowflake-cutover "$@"
+}
+cutover --expect-history-rejection >"$WORKDIR/no-bound.log" 2>&1
+
+
+
+grep -Fq 'snowflake_history_bound_required' "$WORKDIR/no-bound.log"
+versions=$(docker exec "$RD_ID" redis-cli --scan --pattern 'mega2:snowflake:allocator_version:*')
+test -z "$versions"
+sample_clocks() {
+  pg_ms=$(docker exec "$PG_CID" psql -XAt -v ON_ERROR_STOP=1 -U mega2 -d "$DB" -c 'select floor(extract(epoch from clock_timestamp()) * 1000)::bigint')
+  rd_pair=$(docker exec "$RD_ID" redis-cli --raw TIME)
+  rd_ms=$(printf '%s\n' "$rd_pair" | python3 -c 'import sys; sec,us=map(int,sys.stdin.read().split()); print(sec*1000+us//1000)')
+  host_ms=$(python3 -c 'import time; print(time.time_ns()//1000000)')
+  # Same Linux kernel as both the old and candidate app images, also on OrbStack.
+  app_sec=$(docker run --rm --network none --entrypoint /bin/date "$KRD32_IMAGE_ID" +%s)
+  for n in "$pg_ms" "$rd_ms" "$host_ms" "$app_sec"; do [[ "$n" =~ ^[1-9][0-9]+$ ]]; done
+  app_ms=$((app_sec*1000))
+}
+sample_clocks
+commit_times() {
+  docker exec "$PG_CID" psql -XAt -v ON_ERROR_STOP=1 -U mega2 -d "$DB" -c 'SELECT id FROM mega_commit ORDER BY id'
+}
+commit_times >"$WORKDIR/old-ids"
+latest_old=$(python3 -c 'import sys; print((max(map(int,sys.stdin))>>14)+1582136402000)' <"$WORKDIR/old-ids")
+through_ms=$(python3 -c 'import sys; print(max(map(int,sys.argv[1:]))+3000)' "$pg_ms" "$rd_ms" "$host_ms" "$app_ms" "$latest_old")
+for _ in $(seq 1 30); do
+  sample_clocks
+  if (( pg_ms > through_ms && rd_ms > through_ms && host_ms > through_ms && app_ms > through_ms )); then break; fi
   sleep 1
 done
-test "$drained" -eq 1
-test -z "$(docker exec "$RD_ID" redis-cli KEYS 'mega2:snowflake:allocator_version:*')"
-docker run --rm --user 0:0 --entrypoint /bin/sh -v "$VOL":/var/lib/mega2 mega2-krd25-check -c 'chmod 0600 /var/lib/mega2/vault/core_key.json; chown -R 0:0 /var/lib/mega2; chown 10001:10001 /var/lib/mega2'
-docker compose -p "$PROJ" -f "$FILE" run --rm --no-deps mega2-data-migrate
-docker compose -p "$PROJ" -f "$FILE" run --rm --no-deps mega2-data-migrate
-CUTOVER_OUT=$(docker compose -p "$PROJ" -f "$FILE" -f "$WORKDIR/net.yml" --profile upgrade run --rm --no-deps -T \
-  -e MEGA_DATABASE__DB_URL="$PG_NET_URL" -e MEGA_REDIS__URL="$RD_NET_URL" -e MEGA_BASE_DIR=/var/lib/mega2 \
-  -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG":/tmp/krd-config.toml:ro mega2-snowflake-cutover 2>&1)
+(( pg_ms > through_ms && rd_ms > through_ms && host_ms > through_ms && app_ms > through_ms ))
+CUTOVER_OUT=$(cutover --recover-snowflake-through "$through_ms" 2>&1)
+
+
 printf '%s\n' "$CUTOVER_OUT"
 DB_ID=$(printf '%s\n' "$CUTOVER_OUT" | sed -n 's/.*snowflake_db_id=\([0-9a-fA-F]\{16,64\}\).*/\1/p' | head -n1)
 test -n "$DB_ID"
 test "$(docker exec "$RD_ID" redis-cli GET "mega2:snowflake:allocator_version:${DB_ID}")" = "v2"
+generation=$(docker exec "$RD_ID" redis-cli --raw GET "mega2:snowflake:generation:$DB_ID")
+python3 -c 'import sys,uuid; u=uuid.UUID(sys.argv[1]); sys.exit(0 if u.int and str(u)==sys.argv[1] else 1)' "$generation"
+grep -Fq "snowflake_generation=$generation" <<<"$CUTOVER_OUT"
+hwm_snapshot() {
+  docker exec "$RD_ID" redis-cli --json HGETALL mega2:snowflake:hwm:v2 | python3 -c 'import json,sys; h=json.load(sys.stdin); print(json.dumps(h,sort_keys=True) if len(h)>=66 else sys.exit(1))'
+}
+hwm_before=$(hwm_snapshot)
+cutover >"$WORKDIR/healthy-recheck.log" 2>&1
+grep -Fq "snowflake_generation=$generation" "$WORKDIR/healthy-recheck.log"
+test "$(hwm_snapshot)" = "$hwm_before"
 assert_docker_absent container "$POST"
-POST_ID=$(docker run -d --name "$POST" --user 10001:10001 --network "$NET" --env-file "$ENV_FILE" \
-  -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG":/tmp/krd-config.toml:ro -v "$VOL":/var/lib/mega2 \
-  -p "127.0.0.1:${PORT}:8000" mega2-krd25-check)
+POST_ID=$(docker run --label "krd.fixture=$RUN_ID" -d --name "$POST" --user 10001:10001 --network "$NET" --env-file "$ENV_FILE" \
+  -e MEGA_LOG__WITH_ANSI=false -e MEGA_LOG__FORMAT=text -e MEGA_LOG__PRINT_STD=true -e MEGA_LOG__LEVEL=info -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG":/tmp/krd-config.toml:ro -v "$VOL":/var/lib/mega2 \
+  -p "127.0.0.1:${PORT}:8000" "$KRD32_IMAGE_ID")
 test -n "$POST_ID"
 test "$(docker inspect -f '{{.Image}}' "$POST_ID")" = "$POST_IMG_ID"
 ok=0
 code=000
 for _ in $(seq 1 60); do
-  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/readyz" || true)
+  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/readyz") || code=000
   if [ "$code" = "200" ]; then ok=1; break; fi
   sleep 1
 done
@@ -5680,26 +8259,63 @@ test "$ok" -eq 1
 test "$code" = "200"
 CAND_DB_ID=$(docker logs "$POST_ID" 2>&1 | sed -n 's/.*snowflake_db_id=\([0-9a-fA-F]\{16,64\}\).*/\1/p' | head -n1)
 test "$CAND_DB_ID" = "$DB_ID"
-AFTER=$(docker run --rm --user 0:0 --entrypoint sha256sum -v "$VOL":/var/lib/mega2 mega2-krd25-check /var/lib/mega2/vault/core_key.json)
+AFTER=$(docker run --rm --user 0:0 --entrypoint sha256sum -v "$VOL":/var/lib/mega2 "$KRD32_IMAGE_ID" /var/lib/mega2/vault/core_key.json)
 test "$BEFORE" = "$AFTER"
-STAT_UID=$(docker run --rm --user 0:0 --entrypoint stat -v "$VOL":/var/lib/mega2 mega2-krd25-check -c '%u' /var/lib/mega2/vault/core_key.json)
+STAT_UID=$(docker run --rm --user 0:0 --entrypoint stat -v "$VOL":/var/lib/mega2 "$KRD32_IMAGE_ID" -c '%u' /var/lib/mega2/vault/core_key.json)
 test "$STAT_UID" = "10001"
-STAT_MODE=$(docker run --rm --user 0:0 --entrypoint stat -v "$VOL":/var/lib/mega2 mega2-krd25-check -c '%a' /var/lib/mega2/vault/core_key.json)
+STAT_MODE=$(docker run --rm --user 0:0 --entrypoint stat -v "$VOL":/var/lib/mega2 "$KRD32_IMAGE_ID" -c '%a' /var/lib/mega2/vault/core_key.json)
 test "$STAT_MODE" = "600"
-curl --connect-timeout 2 --max-time 5 -fsS "http://127.0.0.1:${PORT}/api/v1/blob?path=/krd-object.txt&refs=main" | jq -e '.req_result == true and .data == "krd-object-bytes"'
+# Read the default root without a ref override.
+case "$PRE_IMG" in
+  docker.io/genedna/mega2@sha256:dab45465c5c1f975811b9243f6480af5ef8cc6f5fef75086988037b0ab3ab183) result_id=V38 bytes_id=V39 ;;
+  docker.io/genedna/mega2@sha256:a4fd7f812d1c6d388df7b82271ff4b0dad61814df24254beab24e6439b82525f) result_id=V75 bytes_id=V76 ;;
+  *) exit 1 ;;
+esac
+blob=$(curl --connect-timeout 2 --max-time 5 -fsS "http://127.0.0.1:${PORT}/api/v1/blob?path=/krd-object.txt")
+jq -es 'length == 1 and .[0].req_result == true' <<<"$blob" >/dev/null
+echo "PASS $result_id" >&3
+jq -es 'length == 1 and .[0].data == "krd-object-bytes"' <<<"$blob" >/dev/null
+echo "PASS $bytes_id" >&3
+curl --connect-timeout 2 --max-time 10 -fsS -X POST "http://127.0.0.1:$PORT/api/v1/create-entry" -H 'content-type: application/json' --data-binary '{"is_directory":false,"name":"krd-post-cutover.txt","path":"","content":"new","skip_build":true}' >/dev/null
+commit_times >"$WORKDIR/new-ids"
+python3 - "$WORKDIR" "$through_ms" <<'CHECK_ID'
+import sys,pathlib
+def ids(name):
+    return set(map(int,(pathlib.Path(sys.argv[1])/name).read_text().splitlines()))
+new=ids("new-ids")-ids("old-ids")
+if not new or (min(new)>>14)+1582136402000 <= int(sys.argv[2]):
+    sys.exit("first candidate commit is not past the audited cutoff")
+CHECK_ID
+)
+done
 ```
 
-**Dependencies:** `KRD-33`
+**判据规范（非计数正文）:**
+
+`EX-06` 对应 `ORB-SPEC`、`ORB-UI`。下列编号分别引用本卡上方同号验收条件和验证命令。标有共用入口的项目按对应脚本内的版本、情景和断言分别判定，保留同一次运行的逐项结果。其余项目使用同号命令。禁止用脚本总体退出码代替单项结果。 执行前按下表建立仓外逐项副本，在共用脚本内每个成功断言之后插入 `printf "PASS Vnn\n" >&3`（循环按版本与场景换为本表对应编号，已有同号输出不重复）。复用断言须分别记录各判据，保留原命令及失败传播，不开启 xtrace。用 `bash -euo pipefail runner.sh 3>checks`，收集器只接收同卡固定编号行，按编号排序与本表全部 V 编号逐行 cmp，缺失、重复、意外编号或任一入口失败均拒绝。 本卡 A01 的静态核验直接按上方同号 AC 逐项留证，ORB 脚本另开 `4>acceptance`，与 V 清单分开比对。每个编号在两种起始镜像各须有一条独立成功记录，命令失败、记录多余、缺失或重复同样拒绝。
+
+- AC　`A01`、`A02`、`A03`、`A04`、`A05`、`A06`、`A07`、`A08`、`A09`、`A10`
+- AC　`A11`、`A12`、`A13`、`A14`
+- VER　`V01`、`V02`、`V03`、`V04`、`V05`、`V06`、`V07`、`V08`、`V09`、`V10`
+- VER　`V11`、`V12`、`V13`、`V14`、`V15`、`V16`、`V17`、`V18`、`V19`、`V20`
+- VER　`V21`、`V22`、`V23`、`V24`、`V25`、`V26`、`V27`、`V28`、`V29`、`V30`
+- VER　`V31`、`V32`、`V33`、`V34`、`V35`、`V36`、`V37`、`V38`、`V39`、`V40`
+- VER　`V41`、`V42`、`V43`、`V44`、`V45`、`V46`、`V47`、`V48`、`V49`、`V50`
+- VER　`V51`、`V52`、`V53`、`V54`、`V55`、`V56`、`V57`、`V58`、`V59`、`V60`
+- VER　`V61`、`V62`、`V63`、`V64`、`V65`、`V66`、`V67`、`V68`、`V69`、`V70`
+- VER　`V71`、`V72`、`V73`、`V74`、`V75`、`V76`、`V77`、`V78`
+
+**Dependencies:** `KRD-60`
 
 **Deliverables:** Inherited
 
-**Implementation write set:** `macos-orbstack-megaui-compose.yml`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+**Implementation write set:** `macos-orbstack-megaui-compose.yml`、`docs/deployment.md`、`docs/deployment.zh.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
 **Release write set:** Inherited
 
-**Files likely touched:** macos-orbstack-megaui-compose.yml
+**Files likely touched:** macos-orbstack-megaui-compose.yml, docs/deployment.md, docs/deployment.zh.md
 
-**Docs and compatibility impact:** `macos-orbstack-megaui-compose.yml` 卷迁移与割接服务到位；两份 OrbStack Compose 成对文档由下一卡 `KRD-34` 更新 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md)。
+**Docs and compatibility impact:** OrbStack megaui 根模板卷迁移、显式环境与割接 同卡同步 `docs/deployment.md`、`docs/deployment.zh.md`。
 
 **Rollback mode:** `revert`
 
@@ -5717,7 +8333,7 @@ curl --connect-timeout 2 --max-time 5 -fsS "http://127.0.0.1:${PORT}/api/v1/blob
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=OrbStack megaui Compose 旧 Root 卷迁移与 Snowflake cutover; recovery=单提交 revert; complete=yes; self-contained=yes; AC=8/8; VER=2/8; landing=1; prod-files=1; scope=S; deps=KRD-33; writeset=序列化于 KRD-33; release=REL-KRD-01 plan child; split-from=KRD-25; exception=N/A`
+**Granularity:** `type=implementation; axis=OrbStack megaui Compose 旧 Root 卷迁移与 Snowflake cutover; recovery=单提交 revert; complete=yes; self-contained=yes; AC=14/8@EX-06; VER=78/8@EX-06; landing=1; prod-files=1; scope=S; deps=KRD-60; writeset=序列化于 KRD-60; release=REL-KRD-01 plan child; split-from=KRD-25; exception=EX-06`
 
 ---
 
@@ -5727,7 +8343,7 @@ curl --connect-timeout 2 --max-time 5 -fsS "http://127.0.0.1:${PORT}/api/v1/blob
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** **自 `KRD-27` 拆出，位于 Phase 2、`KRD-27` 之后、`KRD-19` 之前。** 修改 [`macos-orbstack-storage-only-compose.yml`](../../macos-orbstack-storage-only-compose.yml#L176)（`deploy-local.sh:4142-4148,5191` 选择该文件名，本卡不改 `deploy-local.sh`）：将 `mega2` 镜像参数化为 `${MEGA2_IMAGE:-genedna/mega2:latest}` 与 `${MEGA2_PULL_POLICY:-always}`，新增 `mega2-data-migrate`（`user: "0:0"`、entrypoint `/bin/sh`、`find /var/lib/mega2 -uid 0 -exec chown 10001:10001 {} +`）与 `profiles: ["upgrade"]` 一次性服务 `mega2-snowflake-cutover`（`user: "10001:10001"`、`command: ["service", "migrate", "--confirm-snowflake-cutover"]`），`mega2` 增加 `depends_on: mega2-data-migrate: condition: service_completed_successfully`。同步成对更新 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md) 说明两份 OrbStack Compose（含 storage-only `:176`）的卷迁移与割接升级用法。验收（`M6-04`）同样以显式 **`-e MEGA_DATABASE__DB_URL="$PG_NET_URL"` `-e MEGA_REDIS__URL="$RD_NET_URL"` `-e MEGA_BASE_DIR=/var/lib/mega2` `-e MEGA_CONFIG=/tmp/krd-config.toml`** 执行 `mega2-snowflake-cutover`，并校验 `$RD_CTR` 上 `<db_id>` `v2` 标记及候选 `mega2-krd25-check` 读回结果。
+**Description:** **自 `KRD-27` 拆出，位于 Phase 2、`KRD-27` 之后、`KRD-19` 之前。** 修改 [`macos-orbstack-storage-only-compose.yml`](../../macos-orbstack-storage-only-compose.yml#L176)（`deploy-local.sh:4142-4148,5191` 选择该文件名，本卡不改 `deploy-local.sh`）：将 `mega2` 镜像参数化为 `${MEGA2_IMAGE:-genedna/mega2:latest}` 与 `${MEGA2_PULL_POLICY:-always}`，新增 `mega2-data-migrate`（`user: "0:0"`、entrypoint `/bin/sh`、`find /var/lib/mega2 -uid 0 -exec chown -h 10001:10001 {} +`）与 `profiles: ["upgrade"]` 一次性服务 `mega2-snowflake-cutover`（`user: "10001:10001"`、`command: ["service", "migrate", "--confirm-snowflake-cutover"]`），`mega2` 增加 `depends_on: mega2-data-migrate: condition: service_completed_successfully`。同步成对更新 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md) 说明两份 OrbStack Compose（含 storage-only `:176`）的卷迁移与割接升级用法。验收（`M6-04`）同样以显式 **`-e MEGA_DATABASE__DB_URL="$PG_NET_URL"` `-e MEGA_REDIS__URL="$RD_NET_URL"` `-e MEGA_BASE_DIR=/var/lib/mega2` `-e MEGA_CONFIG=/tmp/krd-config.toml`** 执行 `mega2-snowflake-cutover`，并校验 `$RD_CTR` 上 `<db_id>` `v2` 标记及候选 `KRD32_IMAGE_ID` 读回结果。 Redis 卷与启动参数继承 KRD-58。普通卷迁移使用临时 Redis，不替代持久化验证。升级前完成历史审计与显式停机恢复。 旧库升级须按 KRD-31 覆盖默认命令，传入受审历史上界 `--recover-snowflake-through "$THROUGH_MS"`，同代再入须附 `--join-snowflake-generation "$GENERATION"`。未带上界的默认命令仅适用于零历史库。 必须在本卡实现共享 `x-mega2-env: &mega2-env` 与默认命令，执行全局「Compose 模板来源共用检查」（双语文档对照在该文档卡完成），网络与环境回归按 `KRD-46`/`50`/`51` 执行。
 
 **Out of scope:** Inherited；`macos-orbstack-megaui-compose.yml` 归 `KRD-27`；两份根模板协作环境归 `KRD-19`。不修改 `deploy-local.sh`。
 
@@ -5739,51 +8355,130 @@ curl --connect-timeout 2 --max-time 5 -fsS "http://127.0.0.1:${PORT}/api/v1/blob
 
 **Acceptance criteria:**
 
-- [ ] `macos-orbstack-storage-only-compose.yml` 的 `mega2` 镜像使用 `${MEGA2_IMAGE:-genedna/mega2:latest}`
-- [ ] `macos-orbstack-storage-only-compose.yml` 的 `mega2` 拉取策略使用 `${MEGA2_PULL_POLICY:-always}`
-- [ ] `macos-orbstack-storage-only-compose.yml` 的 `176` 行挂载所在服务前运行 `find /var/lib/mega2 -uid 0 -exec chown 10001:10001 {} +`
-- [ ] `macos-orbstack-storage-only-compose.yml` 定义共享 `x-mega2-env: &mega2-env` 的 `profiles: ["upgrade"]` 服务 `mega2-snowflake-cutover`
-- [ ] `docs/deployment.md` 写明两份 OrbStack Compose（含 storage-only `:176`）卷迁移步骤
-- [ ] `docs/deployment.zh.md` 写明两份 OrbStack Compose（含 storage-only `:176`）卷迁移步骤
-- [ ] 自 `v0.45.10` 经混合属主 2x 迁移与显式 `-e` 透传环境 `mega2-snowflake-cutover` 后候选 `/readyz` 返回 `200`
-- [ ] 同升级流程完成后 `GET /api/v1/blob` 返回 `CommonResult.data == "krd-object-bytes"`
+- [ ] A01 `macos-orbstack-storage-only-compose.yml` 的 `mega2` 镜像使用 `${MEGA2_IMAGE:-genedna/mega2:latest}`
+- [ ] A02 `macos-orbstack-storage-only-compose.yml` 的 `mega2` 拉取策略使用 `${MEGA2_PULL_POLICY:-always}`
+- [ ] A03 `macos-orbstack-storage-only-compose.yml` 的 `176` 行挂载所在服务前运行 `find /var/lib/mega2 -uid 0 -exec chown -h 10001:10001 {} +`
+- [ ] A04 `macos-orbstack-storage-only-compose.yml` 渲染结果中 `mega2-snowflake-cutover.profiles` 精确等于 `["upgrade"]`
+- [ ] A05 `docs/deployment.md` 写明两份 OrbStack Compose（含 storage-only `:176`）卷迁移步骤
+- [ ] A06 `docs/deployment.zh.md` 写明两份 OrbStack Compose（含 storage-only `:176`）卷迁移步骤
+- [ ] A07 自 `v0.45.10` 经混合属主 2x 迁移与显式 `-e` 透传环境 `mega2-snowflake-cutover` 后候选 `/readyz` 返回 `200`
+- [ ] A08 自 `v0.45.12` 经混合属主 2x 迁移与显式 `-e` 透传环境 `mega2-snowflake-cutover` 后候选 `/readyz` 返回 `200`
+- [ ] A09 `v0.45.10` 升级流程完成后 `GET /api/v1/blob` 返回 `CommonResult.data == "krd-object-bytes"`
+- [ ] A10 `v0.45.12` 升级流程完成后 `GET /api/v1/blob` 返回 `CommonResult.data == "krd-object-bytes"`
+
+继承非回归门（不重复计入 VER）：`./deploy-local.sh --self-test`、`./deploy-local.sh --self-test-gateway` 及 `source .env.test && bash tests/k8s_redis_persistence.sh` 对本模板重验。
 
 **Verification:**
 
-- [ ] `docker compose -f macos-orbstack-storage-only-compose.yml --profile upgrade config -q`
-- [ ] `macos-orbstack-storage-only-compose.yml` 自 `v0.45.10` 前代写入 Vault 与对象，混合属主 2x 迁移、显式 `-e MEGA_*` 透传 `mega2-snowflake-cutover` 与 `$RD_CTR` `<db_id>` 核验（`M6-04`）后由 UID `10001` 候选读回：
+- [ ] V01 `docker compose -f macos-orbstack-storage-only-compose.yml --profile upgrade config -q`
+- [ ] V02 独立核对渲染的 profile。
 
 ```bash
 set -euo pipefail
-assert_docker_absent() {
-  local kind="$1" name="$2" out rc
-  set +e
-  out=$(docker "$kind" inspect "$name" 2>&1)
-  rc=$?
-  set -e
-  if [ "$rc" -eq 0 ]; then
-    echo "FAIL: pre-existing ${kind} ${name}" >&2
-    exit 1
-  fi
-  if grep -Eiq 'Cannot connect to the Docker daemon|Is the docker daemon running|dial unix|connection refused|permission denied|error during connect' <<<"$out"; then
-    echo "FAIL: docker transport/daemon error inspecting ${kind} ${name} (rc=${rc}): ${out}" >&2
-    exit 1
-  fi
-  if ! grep -Eiq "(No such ${kind}|${kind} .* not found|Error: No such object:)" <<<"$out"; then
-    echo "FAIL: unexpected docker ${kind} inspect error for ${name} (rc=${rc}): ${out}" >&2
-    exit 1
-  fi
-}
+docker compose -f macos-orbstack-storage-only-compose.yml --profile upgrade config --format json | python3 -c 'import json,sys
+if json.load(sys.stdin)["services"]["mega2-snowflake-cutover"]["profiles"] != ["upgrade"]:
+    sys.exit("unexpected cutover profile")'
+```
+
+- [ ] V03 ORB-STORAGE v0.45.10 首轮迁移后迁移命令成功。
+- [ ] V04 ORB-STORAGE v0.45.10 首轮迁移后非 root 目标属主未变。
+- [ ] V05 ORB-STORAGE v0.45.10 首轮迁移后目标内容为 keep。
+- [ ] V06 ORB-STORAGE v0.45.10 首轮迁移后有效链接仍指向 target。
+- [ ] V07 ORB-STORAGE v0.45.10 首轮迁移后悬空链接仍指向 absent。
+- [ ] V08 ORB-STORAGE v0.45.10 首轮迁移后有效链接属主 10001:10001。
+- [ ] V09 ORB-STORAGE v0.45.10 首轮迁移后悬空链接属主 10001:10001。
+- [ ] V10 ORB-STORAGE v0.45.10 二次迁移后迁移命令成功。
+- [ ] V11 ORB-STORAGE v0.45.10 二次迁移后非 root 目标属主未变。
+- [ ] V12 ORB-STORAGE v0.45.10 二次迁移后目标内容为 keep。
+- [ ] V13 ORB-STORAGE v0.45.10 二次迁移后有效链接仍指向 target。
+- [ ] V14 ORB-STORAGE v0.45.10 二次迁移后悬空链接仍指向 absent。
+- [ ] V15 ORB-STORAGE v0.45.10 二次迁移后有效链接属主 10001:10001。
+- [ ] V16 ORB-STORAGE v0.45.10 二次迁移后悬空链接属主 10001:10001。
+- [ ] V17 ORB-STORAGE v0.45.10 旧服务退出后 64 个旧版 Redis 槽均无租约。
+- [ ] V18 ORB-STORAGE v0.45.10 无历史上界时割接进程返回 1。
+- [ ] V19 ORB-STORAGE v0.45.10 诊断含 `snowflake_history_bound_required`。
+- [ ] V20 ORB-STORAGE v0.45.10 拒绝后 Redis 无分配器版本键。
+- [ ] V21 ORB-STORAGE v0.45.10 有界恢复正常退出。
+- [ ] V22 ORB-STORAGE v0.45.10 割接返回数据库 ID。
+- [ ] V23 ORB-STORAGE v0.45.10 该 ID 对应 allocator_version 为 v2。
+- [ ] V24 ORB-STORAGE v0.45.10 代号是非零规范 UUID。
+- [ ] V25 ORB-STORAGE v0.45.10 代号与割接回执匹配。
+- [ ] V26 ORB-STORAGE v0.45.10 同代健康复检正常退出。
+- [ ] V27 ORB-STORAGE v0.45.10 复检未更换代号。
+- [ ] V28 ORB-STORAGE v0.45.10 高水位快照至少 66 个字段。
+- [ ] V29 ORB-STORAGE v0.45.10 复检未更改高水位快照。
+- [ ] V30 ORB-STORAGE v0.45.10 候选 `/readyz` 为 200。
+- [ ] V31 ORB-STORAGE v0.45.10 密钥摘要与迁移前相同。
+- [ ] V32 ORB-STORAGE v0.45.10 新建条目请求成功。
+- [ ] V33 ORB-STORAGE v0.45.10 新提交集合非空。
+- [ ] V34 ORB-STORAGE v0.45.10 最早新提交逻辑时间大于审计上界。
+- [ ] V35 ORB-STORAGE v0.45.10 候选与割接数据库 ID 一致。
+- [ ] V36 ORB-STORAGE v0.45.10 密钥 UID=10001。
+- [ ] V37 ORB-STORAGE v0.45.10 密钥权限 600。
+- [ ] V38 ORB-STORAGE v0.45.10 对象读取结果标志为 true。
+- [ ] V39 ORB-STORAGE v0.45.10 对象内容为 krd-object-bytes。
+- [ ] V40 ORB-STORAGE v0.45.12 首轮迁移后迁移命令成功。
+- [ ] V41 ORB-STORAGE v0.45.12 首轮迁移后非 root 目标属主未变。
+- [ ] V42 ORB-STORAGE v0.45.12 首轮迁移后目标内容为 keep。
+- [ ] V43 ORB-STORAGE v0.45.12 首轮迁移后有效链接仍指向 target。
+- [ ] V44 ORB-STORAGE v0.45.12 首轮迁移后悬空链接仍指向 absent。
+- [ ] V45 ORB-STORAGE v0.45.12 首轮迁移后有效链接属主 10001:10001。
+- [ ] V46 ORB-STORAGE v0.45.12 首轮迁移后悬空链接属主 10001:10001。
+- [ ] V47 ORB-STORAGE v0.45.12 二次迁移后迁移命令成功。
+- [ ] V48 ORB-STORAGE v0.45.12 二次迁移后非 root 目标属主未变。
+- [ ] V49 ORB-STORAGE v0.45.12 二次迁移后目标内容为 keep。
+- [ ] V50 ORB-STORAGE v0.45.12 二次迁移后有效链接仍指向 target。
+- [ ] V51 ORB-STORAGE v0.45.12 二次迁移后悬空链接仍指向 absent。
+- [ ] V52 ORB-STORAGE v0.45.12 二次迁移后有效链接属主 10001:10001。
+- [ ] V53 ORB-STORAGE v0.45.12 二次迁移后悬空链接属主 10001:10001。
+- [ ] V54 ORB-STORAGE v0.45.12 旧服务退出后 64 个旧版 Redis 槽均无租约。
+- [ ] V55 ORB-STORAGE v0.45.12 无历史上界时割接进程返回 1。
+- [ ] V56 ORB-STORAGE v0.45.12 诊断含 `snowflake_history_bound_required`。
+- [ ] V57 ORB-STORAGE v0.45.12 拒绝后 Redis 无分配器版本键。
+- [ ] V58 ORB-STORAGE v0.45.12 有界恢复正常退出。
+- [ ] V59 ORB-STORAGE v0.45.12 割接返回数据库 ID。
+- [ ] V60 ORB-STORAGE v0.45.12 该 ID 对应 allocator_version 为 v2。
+- [ ] V61 ORB-STORAGE v0.45.12 代号是非零规范 UUID。
+- [ ] V62 ORB-STORAGE v0.45.12 代号与割接回执匹配。
+- [ ] V63 ORB-STORAGE v0.45.12 同代健康复检正常退出。
+- [ ] V64 ORB-STORAGE v0.45.12 复检未更换代号。
+- [ ] V65 ORB-STORAGE v0.45.12 高水位快照至少 66 个字段。
+- [ ] V66 ORB-STORAGE v0.45.12 复检未更改高水位快照。
+- [ ] V67 ORB-STORAGE v0.45.12 候选 `/readyz` 为 200。
+- [ ] V68 ORB-STORAGE v0.45.12 密钥摘要与迁移前相同。
+- [ ] V69 ORB-STORAGE v0.45.12 新建条目请求成功。
+- [ ] V70 ORB-STORAGE v0.45.12 新提交集合非空。
+- [ ] V71 ORB-STORAGE v0.45.12 最早新提交逻辑时间大于审计上界。
+- [ ] V72 ORB-STORAGE v0.45.12 候选与割接数据库 ID 一致。
+- [ ] V73 ORB-STORAGE v0.45.12 密钥 UID=10001。
+- [ ] V74 ORB-STORAGE v0.45.12 密钥权限 600。
+- [ ] V75 ORB-STORAGE v0.45.12 对象读取结果标志为 true。
+- [ ] V76 ORB-STORAGE v0.45.12 对象内容为 krd-object-bytes。
+
+`ORB-STORAGE` 共用入口。`macos-orbstack-storage-only-compose.yml` 自 `v0.45.10`、`v0.45.12` 两个版本分别 前代写入 Vault 与对象，混合属主 2x 迁移、显式 `-e MEGA_*` 透传 `mega2-snowflake-cutover` 与 `$RD_CTR` `<db_id>` 核验（`M6-04`）后由 UID `10001` 候选读回：
+
+```bash
+set -euo pipefail
+for PRE_IMG in docker.io/genedna/mega2@sha256:dab45465c5c1f975811b9243f6480af5ef8cc6f5fef75086988037b0ab3ab183 docker.io/genedna/mega2@sha256:a4fd7f812d1c6d388df7b82271ff4b0dad61814df24254beab24e6439b82525f; do
+(
+set -euo pipefail
+printf "upgrade base %s\n" "$PRE_IMG"
+
 source .env.test
-docker compose -f docker/docker-compose.test.yml up -d --wait postgres rustfs rustfs-init
-PRE_IMG="docker.io/genedna/mega2@sha256:dab45465c5c1f975811b9243f6480af5ef8cc6f5fef75086988037b0ab3ab183"
+docker compose -p "${MEGA2_IT_PROJECT:?}" -f docker/docker-compose.test.yml up -d --wait postgres rustfs rustfs-init
+
 docker image inspect "$PRE_IMG" >/dev/null 2>&1 || docker pull "$PRE_IMG" >/dev/null
 PRE_IMG_ID=$(docker image inspect -f '{{.Id}}' "$PRE_IMG")
-POST_IMG_ID=$(docker image inspect -f '{{.Id}}' mega2-krd25-check)
+POST_KEY=KRD32
+POST_TAG="$KRD32_TAG"
+POST_IMG_ID="$KRD32_IMAGE_ID"
+check_pin KRD32 "$POST_TAG" "$POST_IMG_ID"
 test "$PRE_IMG_ID" != "$POST_IMG_ID"
-export MEGA2_IMAGE=mega2-krd25-check
+export MEGA2_IMAGE="${KRD32_IMAGE_ID:?}" MEGA2_PULL_POLICY=never
+check_pin KRD32 "$KRD32_TAG" "$KRD32_IMAGE_ID"
 export MEGA2_PULL_POLICY=never
-RUN_ID="$$-$(date +%s)-$RANDOM"
+RUN_ID=$(fixture_nonce)
+DB_RESERVED=0
 PROJ="krd34-storage-vol-${RUN_ID}"
 FILE="macos-orbstack-storage-only-compose.yml"
 PORT=$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1]); s.close()')
@@ -5796,26 +8491,81 @@ RD_ID=""
 PRE_ID=""
 POST_ID=""
 COMPOSE_OWNED=0
+WORKDIR=""
+
+
+
+
+remove_fixture() {
+  local id="$1" left
+  [ -n "$id" ] || return 0
+  [[ "$id" =~ ^[0-9a-f]{64}$ ]] || return 1
+  docker rm -fv "$id" >/dev/null || return 1
+  left=$(docker container ls -aq --no-trunc --filter "id=$id") || return 1
+  [ -z "$left" ]
+}
+cleanup() {
+  local rc=$? failed=0 remaining kind cid
+  trap - EXIT
+  set +e
+  trap "" INT TERM HUP
+  fixture_cleanup "$RUN_ID" || failed=1
+  if [ "$COMPOSE_OWNED" -eq 1 ]; then
+    docker compose -p "$PROJ" -f "$FILE" down -v --remove-orphans >/dev/null || failed=1
+    for kind in container volume network; do
+      if [ "$kind" = container ]; then
+        remaining=$(docker container ls -aq --filter "label=com.docker.compose.project=$PROJ") || failed=1
+      else
+        remaining=$(docker "$kind" ls -q --filter "label=com.docker.compose.project=$PROJ") || failed=1
+      fi
+      [ -z "$remaining" ] || failed=1
+    done
+  fi
+
+
+
+
+
+
+
+
+
+
+
+
+
+  if [ "$DB_RESERVED" -eq 1 ]; then
+    docker exec "$PG_CID" psql -X -v ON_ERROR_STOP=1 -U mega2 -d postgres -c "DROP DATABASE IF EXISTS \"$DB\" WITH (FORCE);" >/dev/null || failed=1
+    remaining=$(docker exec "$PG_CID" psql -XAt -v ON_ERROR_STOP=1 -U mega2 -d postgres -c "SELECT count(*) FROM pg_database WHERE datname='$DB'") || failed=1
+    [ "$remaining" = 0 ] || failed=1
+  fi
+  rm -rf "$WORKDIR" || failed=1
+  if [ "$failed" -ne 0 ]; then
+    echo "fixture cleanup failed for $RUN_ID" >&2
+    if [ "$rc" -eq 0 ]; then rc=1; fi
+  fi
+  exit "$rc"
+}
+
+
+
+
+
+
+
+
+
+trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
 WORKDIR="$(mktemp -d)"
 CFG="$WORKDIR/config.toml"
 ENV_FILE="$WORKDIR/env"
-PG_CID=$(docker compose -f docker/docker-compose.test.yml ps -q postgres)
+PG_CID=$(docker compose -p "${MEGA2_IT_PROJECT:?}" -f docker/docker-compose.test.yml ps -q postgres)
 NET=$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{$k}}{{end}}' "$PG_CID")
-cleanup() {
-  if [ -n "${PRE_ID:-}" ]; then docker rm -f "$PRE_ID" >/dev/null 2>&1 || true; fi
-  if [ -n "${POST_ID:-}" ]; then docker rm -f "$POST_ID" >/dev/null 2>&1 || true; fi
-  if [ "${COMPOSE_OWNED:-0}" -eq 1 ]; then docker compose -p "$PROJ" -f "$FILE" down -v --remove-orphans >/dev/null 2>&1 || true; fi
-  if [ -n "${RD_ID:-}" ]; then docker rm -f "$RD_ID" >/dev/null 2>&1 || true; fi
-  if [ "${CREATED_DB:-0}" -eq 1 ]; then
-    docker exec "$PG_CID" psql -U mega2 -d postgres -c "DROP DATABASE IF EXISTS \"$DB\" WITH (FORCE);" >/dev/null 2>&1 || true
-  fi
-  rm -rf "$WORKDIR"
-}
-trap cleanup EXIT
-docker exec "$PG_CID" psql -U mega2 -d postgres -c "CREATE DATABASE \"$DB\";" >/dev/null
+fixture_database
 CREATED_DB=1
 assert_docker_absent container "$RD_CTR"
-RD_ID=$(docker run -d --name "$RD_CTR" --network "$NET" redis:8.10.1-alpine3.23)
+RD_ID=$(docker run --label "krd.fixture=$RUN_ID" -d --name "$RD_CTR" --network "$NET" --tmpfs /data:rw,size=128m redis:8.10.1-alpine3.23 redis-server --appendonly yes --appendfsync always --maxmemory-policy noeviction)
 test -n "$RD_ID"
 rd_ok=0
 for _ in $(seq 1 30); do
@@ -5844,35 +8594,36 @@ networks:
     name: ${NET}
 EOF
 sed 's#base_dir = "/tmp/.mono"#base_dir = "/var/lib/mega2"#' config/config.toml > "$CFG"
-grep -q '\${MEGA2_IMAGE:-genedna/mega2:latest}' macos-orbstack-storage-only-compose.yml
-grep -q '\${MEGA2_PULL_POLICY:-always}' macos-orbstack-storage-only-compose.yml
-grep -q 'find /var/lib/mega2 -uid 0 -exec chown 10001:10001 {} +' macos-orbstack-storage-only-compose.yml
-grep -q 'mega2-snowflake-cutover' docs/deployment.md
-grep -q 'mega2-snowflake-cutover' docs/deployment.zh.md
-EXISTING_CTRS=$(docker compose -p "$PROJ" -f "$FILE" ps -aq)
-EXISTING_VOLS=$(docker volume ls -q --filter "label=com.docker.compose.project=${PROJ}")
-EXISTING_VOL_NAMES=$(docker volume ls -q --filter "name=^${PROJ}_")
-EXISTING_NETS=$(docker network ls -q --filter "label=com.docker.compose.project=${PROJ}")
-EXISTING_NAMED_NETS=$(docker network ls -q --filter "name=^${PROJ}_default$")
-test -z "$EXISTING_CTRS"
-test -z "$EXISTING_VOLS"
-test -z "$EXISTING_VOL_NAMES"
-test -z "$EXISTING_NETS"
-test -z "$EXISTING_NAMED_NETS"
-COMPOSE_OWNED=1
+CFG_SOURCE="$CFG"
+CFG="$WORKDIR/candidate.toml"
+cp "$CFG_SOURCE" "$CFG"
+docker run --rm --network none --user 0:0 --entrypoint /bin/sh -v "$CFG":/fixture "$POST_IMG_ID" -ec 'chown 10001:10001 /fixture; chmod 0400 /fixture'
+docker run --rm --network none --user 10001:10001 --entrypoint /bin/sh -v "$CFG":/tmp/krd-config.toml:ro "$POST_IMG_ID" -ec 'test -s /tmp/krd-config.toml; cat /tmp/krd-config.toml >/dev/null'
+check_upgrade_spec macos-orbstack-storage-only-compose.yml cutover
+check_upgrade_spec macos-orbstack-storage-only-compose.yml image
+printf 'PASS %s %s\n' "A01" "$PRE_IMG" >&4
+check_upgrade_spec macos-orbstack-storage-only-compose.yml pull_policy
+printf 'PASS %s %s\n' "A02" "$PRE_IMG" >&4
+check_upgrade_spec macos-orbstack-storage-only-compose.yml migration
+printf 'PASS %s %s\n' "A03" "$PRE_IMG" >&4
+check_upgrade_spec macos-orbstack-storage-only-compose.yml guide docs/deployment.md
+printf 'PASS %s %s\n' "A05" "$PRE_IMG" >&4
+check_upgrade_spec macos-orbstack-storage-only-compose.yml guide docs/deployment.zh.md
+printf 'PASS %s %s\n' "A06" "$PRE_IMG" >&4
+claim_compose
 docker compose -p "$PROJ" -f "$FILE" up --no-start --no-deps mega2-data-migrate
 VOL="$(docker volume ls -q --filter "label=com.docker.compose.project=${PROJ}" --filter "label=com.docker.compose.volume=mega2-data")"
 test -n "$VOL"
 assert_docker_absent container "$PRE"
-PRE_ID=$(docker run -d --name "$PRE" --user 0:0 --network "$NET" --env-file "$ENV_FILE" \
-  -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG":/tmp/krd-config.toml:ro -v "$VOL":/var/lib/mega2 \
+PRE_ID=$(docker run --label "krd.fixture=$RUN_ID" -d --name "$PRE" --user 0:0 --network "$NET" --env-file "$ENV_FILE" \
+  -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG_SOURCE":/tmp/krd-config.toml:ro -v "$VOL":/var/lib/mega2 \
   -p "127.0.0.1:${PORT}:8000" "$PRE_IMG")
 test -n "$PRE_ID"
 test "$(docker inspect -f '{{.Image}}' "$PRE_ID")" = "$PRE_IMG_ID"
 ok=0
 code=000
 for _ in $(seq 1 60); do
-  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/api/openapi.json" || true)
+  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/api/openapi.json") || code=000
   if [ "$code" = "200" ]; then ok=1; break; fi
   sleep 1
 done
@@ -5882,37 +8633,116 @@ cat > "$WORKDIR/entry.json" <<'EOF'
 {"is_directory":false,"name":"krd-object.txt","path":"","content":"krd-object-bytes","skip_build":true}
 EOF
 curl --connect-timeout 2 --max-time 5 -fsS -X POST "http://127.0.0.1:${PORT}/api/v1/create-entry" -H 'content-type: application/json' --data-binary @"$WORKDIR/entry.json" >/dev/null
-BEFORE=$(docker run --rm --user 0:0 --entrypoint sha256sum -v "$VOL":/var/lib/mega2 mega2-krd25-check /var/lib/mega2/vault/core_key.json)
-docker rm -f "$PRE_ID" >/dev/null
+BEFORE=$(docker run --rm --user 0:0 --entrypoint sha256sum -v "$VOL":/var/lib/mega2 "$KRD32_IMAGE_ID" /var/lib/mega2/vault/core_key.json)
+remove_fixture "$PRE_ID"
 PRE_ID=""
-drained=0
-for _ in $(seq 1 45); do
-  cnt=$(docker exec "$RD_ID" sh -lc 'c=0; for i in $(seq 0 63); do v=$(redis-cli GET "mega2:snowflake:worker:$i"); [ -n "$v" ] && c=$((c+1)); done; echo "$c"')
-  if [ "$cnt" -eq 0 ]; then drained=1; break; fi
+await_legacy_leases "$RD_ID"
+test -z "$(docker exec "$RD_ID" redis-cli KEYS 'mega2:snowflake:allocator_version:*')"
+docker run --rm --user 0:0 --entrypoint /bin/sh -v "$VOL":/var/lib/mega2 "$KRD32_IMAGE_ID" -c 'chmod 0600 /var/lib/mega2/vault/core_key.json; chown -R 0:0 /var/lib/mega2; chown 10001:10001 /var/lib/mega2'
+docker run --rm --network none --user 0:0 --entrypoint /bin/sh -v "$VOL":/var/lib/mega2 "$KRD32_IMAGE_ID" -ec '
+  cd /var/lib/mega2
+  mkdir .ownership-test
+  cd .ownership-test
+  printf keep > target
+  chown 21001:21002 target
+  ln -s target live
+  ln -s absent broken
+  test "$(stat -c %u live)" = 0
+  test "$(stat -c %u broken)" = 0
+'
+run_verified compose -p "$PROJ" -f "$FILE" run --no-deps mega2-data-migrate
+docker run --rm --network none --user 0:0 --entrypoint /bin/sh -v "$VOL":/var/lib/mega2:ro "$KRD32_IMAGE_ID" -ec '
+  cd /var/lib/mega2/.ownership-test
+  test "$(stat -c %u:%g target)" = 21001:21002
+  test "$(cat target)" = keep
+  test "$(readlink live)" = target
+  test "$(readlink broken)" = absent
+  test "$(stat -c %u:%g live)" = 10001:10001
+  test "$(stat -c %u:%g broken)" = 10001:10001
+'
+run_verified compose -p "$PROJ" -f "$FILE" run --no-deps mega2-data-migrate
+docker run --rm --network none --user 0:0 --entrypoint /bin/sh -v "$VOL":/var/lib/mega2:ro "$KRD32_IMAGE_ID" -ec '
+  cd /var/lib/mega2/.ownership-test
+  test "$(stat -c %u:%g target)" = 21001:21002
+  test "$(cat target)" = keep
+  test "$(readlink live)" = target
+  test "$(readlink broken)" = absent
+  test "$(stat -c %u:%g live)" = 10001:10001
+  test "$(stat -c %u:%g broken)" = 10001:10001
+'
+docker run --rm --network none --user 0:0 --entrypoint /bin/sh -v "$VOL":/var/lib/mega2 "$KRD32_IMAGE_ID" -ec '
+  cd /var/lib/mega2/.ownership-test
+  rm live broken target
+  cd ..
+  rmdir .ownership-test
+'
+cutover() {
+  local verify_args=()
+  if [ "${1:-}" = --expect-history-rejection ]; then
+    verify_args=("$1")
+    shift
+  fi
+  run_verified ${verify_args[@]+"${verify_args[@]}"} compose -p "$PROJ" -f "$FILE" -f "$WORKDIR/net.yml" --profile upgrade run --no-deps -T \
+  -e MEGA_LOG__WITH_ANSI=false -e MEGA_LOG__FORMAT=text -e MEGA_LOG__PRINT_STD=true -e MEGA_LOG__LEVEL=info -e MEGA_DATABASE__DB_URL="$PG_NET_URL" -e MEGA_REDIS__URL="$RD_NET_URL" -e MEGA_BASE_DIR=/var/lib/mega2 \
+  -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG":/tmp/krd-config.toml:ro mega2-snowflake-cutover service migrate --confirm-snowflake-cutover "$@"
+}
+cutover --expect-history-rejection >"$WORKDIR/no-bound.log" 2>&1
+
+
+
+grep -Fq 'snowflake_history_bound_required' "$WORKDIR/no-bound.log"
+versions=$(docker exec "$RD_ID" redis-cli --scan --pattern 'mega2:snowflake:allocator_version:*')
+test -z "$versions"
+sample_clocks() {
+  pg_ms=$(docker exec "$PG_CID" psql -XAt -v ON_ERROR_STOP=1 -U mega2 -d "$DB" -c 'select floor(extract(epoch from clock_timestamp()) * 1000)::bigint')
+  rd_pair=$(docker exec "$RD_ID" redis-cli --raw TIME)
+  rd_ms=$(printf '%s\n' "$rd_pair" | python3 -c 'import sys; sec,us=map(int,sys.stdin.read().split()); print(sec*1000+us//1000)')
+  host_ms=$(python3 -c 'import time; print(time.time_ns()//1000000)')
+  # Same Linux kernel as both the old and candidate app images, also on OrbStack.
+  app_sec=$(docker run --rm --network none --entrypoint /bin/date "$KRD32_IMAGE_ID" +%s)
+  for n in "$pg_ms" "$rd_ms" "$host_ms" "$app_sec"; do [[ "$n" =~ ^[1-9][0-9]+$ ]]; done
+  app_ms=$((app_sec*1000))
+}
+sample_clocks
+commit_times() {
+  docker exec "$PG_CID" psql -XAt -v ON_ERROR_STOP=1 -U mega2 -d "$DB" -c 'SELECT id FROM mega_commit ORDER BY id'
+}
+commit_times >"$WORKDIR/old-ids"
+latest_old=$(python3 -c 'import sys; print((max(map(int,sys.stdin))>>14)+1582136402000)' <"$WORKDIR/old-ids")
+through_ms=$(python3 -c 'import sys; print(max(map(int,sys.argv[1:]))+3000)' "$pg_ms" "$rd_ms" "$host_ms" "$app_ms" "$latest_old")
+for _ in $(seq 1 30); do
+  sample_clocks
+  if (( pg_ms > through_ms && rd_ms > through_ms && host_ms > through_ms && app_ms > through_ms )); then break; fi
   sleep 1
 done
-test "$drained" -eq 1
-test -z "$(docker exec "$RD_ID" redis-cli KEYS 'mega2:snowflake:allocator_version:*')"
-docker run --rm --user 0:0 --entrypoint /bin/sh -v "$VOL":/var/lib/mega2 mega2-krd25-check -c 'chmod 0600 /var/lib/mega2/vault/core_key.json; chown -R 0:0 /var/lib/mega2; chown 10001:10001 /var/lib/mega2'
-docker compose -p "$PROJ" -f "$FILE" run --rm --no-deps mega2-data-migrate
-docker compose -p "$PROJ" -f "$FILE" run --rm --no-deps mega2-data-migrate
-CUTOVER_OUT=$(docker compose -p "$PROJ" -f "$FILE" -f "$WORKDIR/net.yml" --profile upgrade run --rm --no-deps -T \
-  -e MEGA_DATABASE__DB_URL="$PG_NET_URL" -e MEGA_REDIS__URL="$RD_NET_URL" -e MEGA_BASE_DIR=/var/lib/mega2 \
-  -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG":/tmp/krd-config.toml:ro mega2-snowflake-cutover 2>&1)
+(( pg_ms > through_ms && rd_ms > through_ms && host_ms > through_ms && app_ms > through_ms ))
+CUTOVER_OUT=$(cutover --recover-snowflake-through "$through_ms" 2>&1)
+
+
 printf '%s\n' "$CUTOVER_OUT"
 DB_ID=$(printf '%s\n' "$CUTOVER_OUT" | sed -n 's/.*snowflake_db_id=\([0-9a-fA-F]\{16,64\}\).*/\1/p' | head -n1)
 test -n "$DB_ID"
 test "$(docker exec "$RD_ID" redis-cli GET "mega2:snowflake:allocator_version:${DB_ID}")" = "v2"
+generation=$(docker exec "$RD_ID" redis-cli --raw GET "mega2:snowflake:generation:$DB_ID")
+python3 -c 'import sys,uuid; u=uuid.UUID(sys.argv[1]); sys.exit(0 if u.int and str(u)==sys.argv[1] else 1)' "$generation"
+grep -Fq "snowflake_generation=$generation" <<<"$CUTOVER_OUT"
+hwm_snapshot() {
+  docker exec "$RD_ID" redis-cli --json HGETALL mega2:snowflake:hwm:v2 | python3 -c 'import json,sys; h=json.load(sys.stdin); print(json.dumps(h,sort_keys=True) if len(h)>=66 else sys.exit(1))'
+}
+hwm_before=$(hwm_snapshot)
+cutover >"$WORKDIR/healthy-recheck.log" 2>&1
+grep -Fq "snowflake_generation=$generation" "$WORKDIR/healthy-recheck.log"
+test "$(hwm_snapshot)" = "$hwm_before"
 assert_docker_absent container "$POST"
-POST_ID=$(docker run -d --name "$POST" --user 10001:10001 --network "$NET" --env-file "$ENV_FILE" \
-  -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG":/tmp/krd-config.toml:ro -v "$VOL":/var/lib/mega2 \
-  -p "127.0.0.1:${PORT}:8000" mega2-krd25-check)
+POST_ID=$(docker run --label "krd.fixture=$RUN_ID" -d --name "$POST" --user 10001:10001 --network "$NET" --env-file "$ENV_FILE" \
+  -e MEGA_LOG__WITH_ANSI=false -e MEGA_LOG__FORMAT=text -e MEGA_LOG__PRINT_STD=true -e MEGA_LOG__LEVEL=info -e MEGA_CONFIG=/tmp/krd-config.toml -v "$CFG":/tmp/krd-config.toml:ro -v "$VOL":/var/lib/mega2 \
+  -p "127.0.0.1:${PORT}:8000" "$KRD32_IMAGE_ID")
 test -n "$POST_ID"
 test "$(docker inspect -f '{{.Image}}' "$POST_ID")" = "$POST_IMG_ID"
 ok=0
 code=000
 for _ in $(seq 1 60); do
-  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/readyz" || true)
+  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:${PORT}/readyz") || code=000
   if [ "$code" = "200" ]; then ok=1; break; fi
   sleep 1
 done
@@ -5920,14 +8750,50 @@ test "$ok" -eq 1
 test "$code" = "200"
 CAND_DB_ID=$(docker logs "$POST_ID" 2>&1 | sed -n 's/.*snowflake_db_id=\([0-9a-fA-F]\{16,64\}\).*/\1/p' | head -n1)
 test "$CAND_DB_ID" = "$DB_ID"
-AFTER=$(docker run --rm --user 0:0 --entrypoint sha256sum -v "$VOL":/var/lib/mega2 mega2-krd25-check /var/lib/mega2/vault/core_key.json)
+AFTER=$(docker run --rm --user 0:0 --entrypoint sha256sum -v "$VOL":/var/lib/mega2 "$KRD32_IMAGE_ID" /var/lib/mega2/vault/core_key.json)
 test "$BEFORE" = "$AFTER"
-STAT_UID=$(docker run --rm --user 0:0 --entrypoint stat -v "$VOL":/var/lib/mega2 mega2-krd25-check -c '%u' /var/lib/mega2/vault/core_key.json)
+STAT_UID=$(docker run --rm --user 0:0 --entrypoint stat -v "$VOL":/var/lib/mega2 "$KRD32_IMAGE_ID" -c '%u' /var/lib/mega2/vault/core_key.json)
 test "$STAT_UID" = "10001"
-STAT_MODE=$(docker run --rm --user 0:0 --entrypoint stat -v "$VOL":/var/lib/mega2 mega2-krd25-check -c '%a' /var/lib/mega2/vault/core_key.json)
+STAT_MODE=$(docker run --rm --user 0:0 --entrypoint stat -v "$VOL":/var/lib/mega2 "$KRD32_IMAGE_ID" -c '%a' /var/lib/mega2/vault/core_key.json)
 test "$STAT_MODE" = "600"
-curl --connect-timeout 2 --max-time 5 -fsS "http://127.0.0.1:${PORT}/api/v1/blob?path=/krd-object.txt&refs=main" | jq -e '.req_result == true and .data == "krd-object-bytes"'
+# Read the default root without a ref override.
+case "$PRE_IMG" in
+  docker.io/genedna/mega2@sha256:dab45465c5c1f975811b9243f6480af5ef8cc6f5fef75086988037b0ab3ab183) result_id=V38 bytes_id=V39 ;;
+  docker.io/genedna/mega2@sha256:a4fd7f812d1c6d388df7b82271ff4b0dad61814df24254beab24e6439b82525f) result_id=V75 bytes_id=V76 ;;
+  *) exit 1 ;;
+esac
+blob=$(curl --connect-timeout 2 --max-time 5 -fsS "http://127.0.0.1:${PORT}/api/v1/blob?path=/krd-object.txt")
+jq -es 'length == 1 and .[0].req_result == true' <<<"$blob" >/dev/null
+echo "PASS $result_id" >&3
+jq -es 'length == 1 and .[0].data == "krd-object-bytes"' <<<"$blob" >/dev/null
+echo "PASS $bytes_id" >&3
+curl --connect-timeout 2 --max-time 10 -fsS -X POST "http://127.0.0.1:$PORT/api/v1/create-entry" -H 'content-type: application/json' --data-binary '{"is_directory":false,"name":"krd-post-cutover.txt","path":"","content":"new","skip_build":true}' >/dev/null
+commit_times >"$WORKDIR/new-ids"
+python3 - "$WORKDIR" "$through_ms" <<'CHECK_ID'
+import sys,pathlib
+def ids(name):
+    return set(map(int,(pathlib.Path(sys.argv[1])/name).read_text().splitlines()))
+new=ids("new-ids")-ids("old-ids")
+if not new or (min(new)>>14)+1582136402000 <= int(sys.argv[2]):
+    sys.exit("first candidate commit is not past the audited cutoff")
+CHECK_ID
+)
+done
 ```
+
+**判据规范（非计数正文）:**
+
+`EX-07` 对应 `ORB-STORAGE`。下列编号分别引用本卡上方同号验收条件和验证命令。标有共用入口的项目按对应脚本内的版本、情景和断言分别判定，保留同一次运行的逐项结果。其余项目使用同号命令。禁止用脚本总体退出码代替单项结果。 执行前按下表建立仓外逐项副本，在共用脚本内每个成功断言之后插入 `printf "PASS Vnn\n" >&3`（循环按版本与场景换为本表对应编号，已有同号输出不重复）。复用断言须分别记录各判据，保留原命令及失败传播，不开启 xtrace。用 `bash -euo pipefail runner.sh 3>checks`，收集器只接收同卡固定编号行，按编号排序与本表全部 V 编号逐行 cmp，缺失、重复、意外编号或任一入口失败均拒绝。 本卡 A01、A02、A03、A05、A06 的静态核验直接按上方同号 AC 逐项留证，ORB 脚本另开 `4>acceptance`，与 V 清单分开比对。每个编号在两种起始镜像各须有一条独立成功记录，命令失败、记录多余、缺失或重复同样拒绝。
+
+- AC　`A01`、`A02`、`A03`、`A04`、`A05`、`A06`、`A07`、`A08`、`A09`、`A10`
+- VER　`V01`、`V02`、`V03`、`V04`、`V05`、`V06`、`V07`、`V08`、`V09`、`V10`
+- VER　`V11`、`V12`、`V13`、`V14`、`V15`、`V16`、`V17`、`V18`、`V19`、`V20`
+- VER　`V21`、`V22`、`V23`、`V24`、`V25`、`V26`、`V27`、`V28`、`V29`、`V30`
+- VER　`V31`、`V32`、`V33`、`V34`、`V35`、`V36`、`V37`、`V38`、`V39`、`V40`
+- VER　`V41`、`V42`、`V43`、`V44`、`V45`、`V46`、`V47`、`V48`、`V49`、`V50`
+- VER　`V51`、`V52`、`V53`、`V54`、`V55`、`V56`、`V57`、`V58`、`V59`、`V60`
+- VER　`V61`、`V62`、`V63`、`V64`、`V65`、`V66`、`V67`、`V68`、`V69`、`V70`
+- VER　`V71`、`V72`、`V73`、`V74`、`V75`、`V76`
 
 **Dependencies:** `KRD-27`
 
@@ -5957,18 +8823,18 @@ curl --connect-timeout 2 --max-time 5 -fsS "http://127.0.0.1:${PORT}/api/v1/blob
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=OrbStack storage-only Compose 卷迁移、cutover 与双语升级文档; recovery=单提交 revert; complete=yes; self-contained=yes; AC=8/8; VER=2/8; landing=1; prod-files=1; scope=S; deps=KRD-27; writeset=序列化于 KRD-27; release=REL-KRD-01 plan child; split-from=KRD-27; exception=N/A`
+**Granularity:** `type=implementation; axis=OrbStack storage-only Compose 卷迁移、cutover 与双语升级文档; recovery=单提交 revert; complete=yes; self-contained=yes; AC=10/8@EX-07; VER=76/8@EX-07; landing=1; prod-files=1; scope=S; deps=KRD-27; writeset=序列化于 KRD-27; release=REL-KRD-01 plan child; split-from=KRD-27; exception=EX-07`
 
 ---
 ### Task KRD-46: Linux 两份根 Compose `mega2-snowflake-cutover` 静态奇偶门与凭证脱敏
 
-**Task type:** `implementation`
+**Task type:** `audit`
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** **自 `KRD-25` / `KRD-33` 拆出（已于 `v0.10` 将 OrbStack 双模板及部署文档拆出为 `KRD-50`、`KRD-51` 以满足 `G-03` 单谓词上限，并按 `M9-03` 落实错配报错全凭证脱敏）。** 针对两份 Linux 部署根 Compose（`linux-megaui-compose.yml`、`linux-storage-only-compose.yml`）执行渲染 JSON 跨服务静态奇偶门，逐项核验 `services["mega2-snowflake-cutover"]` 与 `services["mega2"]` 共享 `network_mode: "host"` 及完全相同的非空 `MEGA_DATABASE__DB_URL`、`MEGA_REDIS__URL` 与 `MEGA_SNOWFLAKE_DOMAIN`，且在 DSN/Redis URL 错配时只输出脱敏 URL（`scheme://<redacted>@host:port/path`）绝不泄漏明文口令。
+**Description:** **自 `KRD-25` / `KRD-33` 拆出（已于 `v0.10` 将 OrbStack 双模板及部署文档拆出为 `KRD-50`、`KRD-51` 以满足 `G-03` 单谓词上限，并按 `M9-03` 落实错配报错全凭证脱敏）。** 针对两份 Linux 部署根 Compose（`linux-megaui-compose.yml`、`linux-storage-only-compose.yml`）执行渲染 JSON 跨服务静态奇偶门，逐项核验 `services["mega2-snowflake-cutover"]` 与 `services["mega2"]` 共享 `network_mode: "host"` 及完全相同的非空 `MEGA_DATABASE__DB_URL`、`MEGA_REDIS__URL`，另核对可选 `MEGA_SNOWFLAKE_DOMAIN` 相等，且在 DSN/Redis URL 错配时仅输出字段名和固定 `mismatch: <redacted>`，不解析或回显连接值，绝不泄漏明文口令。
 
-**Out of scope:** Inherited；两份 OrbStack 根 Compose 归下一卡 `KRD-50`、`KRD-51`；成对部署文档归 `KRD-51`；各模板卷迁移实启归 `KRD-25`/`KRD-33`/`KRD-27`/`KRD-34`；不修改 `deploy-local.sh`。
+**Out of scope:** Inherited；两份 OrbStack 根 Compose 归下一卡 `KRD-50`、`KRD-51`；各模板使用说明由首次改动卡交付，汇总校对见 `KRD-52`；各模板卷迁移实启归 `KRD-25`/`KRD-33`/`KRD-54`/`KRD-60`/`KRD-27`/`KRD-34`；不修改 `deploy-local.sh`。
 
 **Current evidence:**
 
@@ -5978,339 +8844,119 @@ curl --connect-timeout 2 --max-time 5 -fsS "http://127.0.0.1:${PORT}/api/v1/blob
 
 **Acceptance criteria:**
 
-- [ ] `linux-megaui-compose.yml` 渲染结果中 `mega2-snowflake-cutover` 与 `mega2` 均为 `network_mode: "host"`
-- [ ] `linux-megaui-compose.yml` 渲染结果中 `mega2-snowflake-cutover` 与 `mega2` 的非空 `MEGA_DATABASE__DB_URL` 完全相同（错配报错脱敏口令）
-- [ ] `linux-megaui-compose.yml` 渲染结果中 `mega2-snowflake-cutover` 与 `mega2` 的非空 `MEGA_REDIS__URL` 完全相同（错配报错脱敏口令）
-- [ ] `linux-megaui-compose.yml` 渲染结果中 `mega2-snowflake-cutover` 与 `mega2` 的 `MEGA_SNOWFLAKE_DOMAIN` 完全相同
-- [ ] `linux-storage-only-compose.yml` 渲染结果中 `mega2-snowflake-cutover` 与 `mega2` 均为 `network_mode: "host"`
-- [ ] `linux-storage-only-compose.yml` 渲染结果中 `mega2-snowflake-cutover` 与 `mega2` 的非空 `MEGA_DATABASE__DB_URL` 完全相同（错配报错脱敏口令）
-- [ ] `linux-storage-only-compose.yml` 渲染结果中 `mega2-snowflake-cutover` 与 `mega2` 的非空 `MEGA_REDIS__URL` 完全相同（错配报错脱敏口令）
-- [ ] `linux-storage-only-compose.yml` 渲染结果中 `mega2-snowflake-cutover` 与 `mega2` 的 `MEGA_SNOWFLAKE_DOMAIN` 完全相同
+- [ ] `linux-megaui-compose.yml` 主应用 host 网络。
+- [ ] `linux-megaui-compose.yml` 割接服务 host 网络。
+- [ ] `linux-megaui-compose.yml` 主服务数据库 URL 非空。
+- [ ] `linux-megaui-compose.yml` 两服务数据库 URL 相同。
+- [ ] `linux-megaui-compose.yml` 主服务 Redis URL 非空。
+- [ ] `linux-megaui-compose.yml` 两服务 Redis URL 相同。
+- [ ] `linux-megaui-compose.yml` 两服务 `MEGA_SNOWFLAKE_DOMAIN` 相同（含双方均未设置）。
+- [ ] `linux-storage-only-compose.yml` 主应用 host 网络。
+- [ ] `linux-storage-only-compose.yml` 割接服务 host 网络。
+- [ ] `linux-storage-only-compose.yml` 主服务数据库 URL 非空。
+- [ ] `linux-storage-only-compose.yml` 两服务数据库 URL 相同。
+- [ ] `linux-storage-only-compose.yml` 主服务 Redis URL 非空。
+- [ ] `linux-storage-only-compose.yml` 两服务 Redis URL 相同。
+- [ ] `linux-storage-only-compose.yml` 两服务 `MEGA_SNOWFLAKE_DOMAIN` 相同（含双方均未设置）。
+- [ ] 仅数据库 URL 错配时按该字段拒绝。
+- [ ] 数据库错配诊断包含替代口令的脱敏标志。
+- [ ] 数据库错配诊断没有哨兵明文。
+- [ ] 仅 Redis URL 错配时按该字段拒绝。
+- [ ] Redis 错配诊断包含替代口令的脱敏标志。
+- [ ] Redis 错配诊断没有哨兵明文。
 
 **Verification:**
 
-- [ ] 校验 `linux-megaui-compose.yml` 渲染配置中 `mega2-snowflake-cutover` 与 `mega2` 的 `network_mode: "host"`、DSN、Redis 与 `MEGA_SNOWFLAKE_DOMAIN`：
+两份模板共用同一校验器。用第一份的内存副本执行两次单字段负控；以下 20 项须在同一组命令中分别出现同名 `PASS` 输出。
+
+- [ ] `ui_app_host` `linux-megaui-compose.yml` 主应用 host 网络。
+- [ ] `ui_job_host` `linux-megaui-compose.yml` 割接服务 host 网络。
+- [ ] `ui_db_present` `linux-megaui-compose.yml` 主服务数据库 URL 非空。
+- [ ] `ui_db_equal` `linux-megaui-compose.yml` 两服务数据库 URL 相同。
+- [ ] `ui_redis_present` `linux-megaui-compose.yml` 主服务 Redis URL 非空。
+- [ ] `ui_redis_equal` `linux-megaui-compose.yml` 两服务 Redis URL 相同。
+- [ ] `ui_domain` `linux-megaui-compose.yml` 两服务 `MEGA_SNOWFLAKE_DOMAIN` 相同（含双方均未设置）。
+- [ ] `storage_app_host` `linux-storage-only-compose.yml` 主应用 host 网络。
+- [ ] `storage_job_host` `linux-storage-only-compose.yml` 割接服务 host 网络。
+- [ ] `storage_db_present` `linux-storage-only-compose.yml` 主服务数据库 URL 非空。
+- [ ] `storage_db_equal` `linux-storage-only-compose.yml` 两服务数据库 URL 相同。
+- [ ] `storage_redis_present` `linux-storage-only-compose.yml` 主服务 Redis URL 非空。
+- [ ] `storage_redis_equal` `linux-storage-only-compose.yml` 两服务 Redis URL 相同。
+- [ ] `storage_domain` `linux-storage-only-compose.yml` 两服务 `MEGA_SNOWFLAKE_DOMAIN` 相同（含双方均未设置）。
+- [ ] `bad_db` 仅数据库 URL 错配时按该字段拒绝。
+- [ ] `mask_db` 数据库错配诊断包含替代口令的脱敏标志。
+- [ ] `clean_db` 数据库错配诊断没有哨兵明文。
+- [ ] `bad_redis` 仅 Redis URL 错配时按该字段拒绝。
+- [ ] `mask_redis` Redis 错配诊断包含替代口令的脱敏标志。
+- [ ] `clean_redis` Redis 错配诊断没有哨兵明文。
 
 ```bash
 set -euo pipefail
-WORKDIR="$(mktemp -d)"
+umask 077
+WORKDIR=$(mktemp -d)
 trap 'rm -rf "$WORKDIR"' EXIT
-docker compose -f linux-megaui-compose.yml --profile upgrade config --format json > "$WORKDIR/cfg.json"
-CASE_MODE=ok
-python3 - "$WORKDIR/cfg.json" linux "$CASE_MODE" <<'PY'
+docker compose -f linux-megaui-compose.yml --profile upgrade config --format json >"$WORKDIR/ui"
+docker compose -f linux-storage-only-compose.yml --profile upgrade config --format json >"$WORKDIR/storage"
+cat >"$WORKDIR/verify.py" <<'PY'
 import json, sys
-from urllib.parse import urlsplit
+from pathlib import Path
 
-mode = sys.argv[2]
-case_mode = sys.argv[3] if len(sys.argv) > 3 else "ok"
+def check(key, condition):
+    if not condition:
+        sys.exit(key)
+    print("PASS", prefix+"_"+key)
 
-def redact_url(raw):
-    if not raw:
-        return "<unset>"
-    if "://" not in raw:
-        return f"<redacted len={len(raw)}>"
-    s = urlsplit(raw)
-    host = s.hostname or "<unknown-host>"
-    port = f":{s.port}" if s.port else ""
-    user_tag = "<redacted>@" if (s.username or s.password) else ""
-    return f"{s.scheme or 'url'}://{user_tag}{host}{port}{s.path or ''}"
-
-def env_map(svc):
-    raw = svc.get("environment") or {}
-    if isinstance(raw, dict):
-        return {str(k): "" if v is None else str(v) for k, v in raw.items()}
-    out = {}
-    for item in raw:
-        k, _, v = str(item).partition("=")
-        out[k] = v
-    return out
-
-def net_set(svc):
-    nets = svc.get("networks")
-    if isinstance(nets, dict):
-        return set(nets.keys())
-    if isinstance(nets, list):
-        return {str(x) for x in nets}
-    return set()
-
-svcs = json.load(open(sys.argv[1], encoding="utf-8"))["services"]
-m2 = svcs["mega2"]
-cu = svcs["mega2-snowflake-cutover"]
-if case_mode == "bad-secret":
-    m2 = json.loads(json.dumps(m2))
-    cu = json.loads(json.dumps(cu))
-    e1 = env_map(m2)
-    e2 = env_map(cu)
-    e1["MEGA_DATABASE__DB_URL"] = "postgresql://mega2:SECRET_M2_PW@postgres:5432/mega2?sslmode=disable"
-    e2["MEGA_DATABASE__DB_URL"] = "postgresql://mega2:SECRET_CU_PW@postgres:5432/mega2?sslmode=disable"
-    e1["MEGA_REDIS__URL"] = "redis://:SECRET_RD_M2@redis:6379/0"
-    e2["MEGA_REDIS__URL"] = "redis://:SECRET_RD_CU@redis:6379/0"
-    m2["environment"] = e1
-    cu["environment"] = e2
-
-m2_nm = m2.get("network_mode")
-cu_nm = cu.get("network_mode")
-if mode == "linux":
-    if m2_nm != "host" or cu_nm != "host":
-        sys.exit(f"linux network_mode mismatch: mega2={m2_nm!r} mega2-snowflake-cutover={cu_nm!r}")
-elif mode == "orbstack":
-    if m2_nm not in (None, "") or cu_nm not in (None, ""):
-        sys.exit(f"orbstack network_mode must be unset: mega2={m2_nm!r} mega2-snowflake-cutover={cu_nm!r}")
-    m2_nets = net_set(m2)
-    cu_nets = net_set(cu)
-    pg_nets = net_set(svcs["postgres"])
-    rd_nets = net_set(svcs["redis"])
-    if (not cu_nets) or cu_nets != m2_nets:
-        sys.exit(f"orbstack networks parity failed: mega2={sorted(m2_nets)} cutover={sorted(cu_nets)}")
-    if (not (cu_nets & pg_nets)) or (not (cu_nets & rd_nets)):
-        sys.exit(
-            f"orbstack cutover lacks storage network path: "
-            f"cutover={sorted(cu_nets)} postgres={sorted(pg_nets)} redis={sorted(rd_nets)}"
-        )
-else:
-    sys.exit("unknown mode: " + mode)
-
-m2_env = env_map(m2)
-cu_env = env_map(cu)
-for key in ("MEGA_DATABASE__DB_URL", "MEGA_REDIS__URL"):
-    if not m2_env.get(key) or m2_env.get(key) != cu_env.get(key):
-        sys.exit(
-            f"{key} mismatch: mega2={redact_url(m2_env.get(key))} "
-            f"mega2-snowflake-cutover={redact_url(cu_env.get(key))}"
-        )
-if m2_env.get("MEGA_SNOWFLAKE_DOMAIN") != cu_env.get("MEGA_SNOWFLAKE_DOMAIN"):
-    sys.exit(
-        f"MEGA_SNOWFLAKE_DOMAIN mismatch: mega2={m2_env.get('MEGA_SNOWFLAKE_DOMAIN')!r} "
-        f"mega2-snowflake-cutover={cu_env.get('MEGA_SNOWFLAKE_DOMAIN')!r}"
-    )
-print(f"KRD_PARITY_OK:linux")
+prefix, path, mode = sys.argv[1:]
+s = json.loads(Path(path).read_text())["services"]
+app, job = s["mega2"], s["mega2-snowflake-cutover"]
+check("app_host",app.get("network_mode")=="host")
+check("job_host",job.get("network_mode")=="host")
+a,b = app["environment"],job["environment"]
+for name,key,scheme in (("db","MEGA_DATABASE__DB_URL","postgresql"),("redis","MEGA_REDIS__URL","redis")):
+    if mode == name:
+        a[key]=scheme+"://test:123/SECRET_APP@example.invalid/0"
+        b[key]=scheme+"://test:SECRET_JOB?#@example.invalid/0"
+    check(name+"_present",bool((a.get(key) or "").strip()))
+    if a[key]!=b.get(key):
+        sys.exit(f"{key} mismatch: <redacted>")
+    check(name+"_equal",True)
+check("domain",a.get("MEGA_SNOWFLAKE_DOMAIN")==b.get("MEGA_SNOWFLAKE_DOMAIN"))
 PY
-```
-
-- [ ] 校验 `linux-storage-only-compose.yml` 渲染配置中 `mega2-snowflake-cutover` 与 `mega2` 的 `network_mode: "host"`、DSN、Redis 与 `MEGA_SNOWFLAKE_DOMAIN`：
-
-```bash
-set -euo pipefail
-WORKDIR="$(mktemp -d)"
-trap 'rm -rf "$WORKDIR"' EXIT
-docker compose -f linux-storage-only-compose.yml --profile upgrade config --format json > "$WORKDIR/cfg.json"
-CASE_MODE=ok
-python3 - "$WORKDIR/cfg.json" linux "$CASE_MODE" <<'PY'
-import json, sys
-from urllib.parse import urlsplit
-
-mode = sys.argv[2]
-case_mode = sys.argv[3] if len(sys.argv) > 3 else "ok"
-
-def redact_url(raw):
-    if not raw:
-        return "<unset>"
-    if "://" not in raw:
-        return f"<redacted len={len(raw)}>"
-    s = urlsplit(raw)
-    host = s.hostname or "<unknown-host>"
-    port = f":{s.port}" if s.port else ""
-    user_tag = "<redacted>@" if (s.username or s.password) else ""
-    return f"{s.scheme or 'url'}://{user_tag}{host}{port}{s.path or ''}"
-
-def env_map(svc):
-    raw = svc.get("environment") or {}
-    if isinstance(raw, dict):
-        return {str(k): "" if v is None else str(v) for k, v in raw.items()}
-    out = {}
-    for item in raw:
-        k, _, v = str(item).partition("=")
-        out[k] = v
-    return out
-
-def net_set(svc):
-    nets = svc.get("networks")
-    if isinstance(nets, dict):
-        return set(nets.keys())
-    if isinstance(nets, list):
-        return {str(x) for x in nets}
-    return set()
-
-svcs = json.load(open(sys.argv[1], encoding="utf-8"))["services"]
-m2 = svcs["mega2"]
-cu = svcs["mega2-snowflake-cutover"]
-if case_mode == "bad-secret":
-    m2 = json.loads(json.dumps(m2))
-    cu = json.loads(json.dumps(cu))
-    e1 = env_map(m2)
-    e2 = env_map(cu)
-    e1["MEGA_DATABASE__DB_URL"] = "postgresql://mega2:SECRET_M2_PW@postgres:5432/mega2?sslmode=disable"
-    e2["MEGA_DATABASE__DB_URL"] = "postgresql://mega2:SECRET_CU_PW@postgres:5432/mega2?sslmode=disable"
-    e1["MEGA_REDIS__URL"] = "redis://:SECRET_RD_M2@redis:6379/0"
-    e2["MEGA_REDIS__URL"] = "redis://:SECRET_RD_CU@redis:6379/0"
-    m2["environment"] = e1
-    cu["environment"] = e2
-
-m2_nm = m2.get("network_mode")
-cu_nm = cu.get("network_mode")
-if mode == "linux":
-    if m2_nm != "host" or cu_nm != "host":
-        sys.exit(f"linux network_mode mismatch: mega2={m2_nm!r} mega2-snowflake-cutover={cu_nm!r}")
-elif mode == "orbstack":
-    if m2_nm not in (None, "") or cu_nm not in (None, ""):
-        sys.exit(f"orbstack network_mode must be unset: mega2={m2_nm!r} mega2-snowflake-cutover={cu_nm!r}")
-    m2_nets = net_set(m2)
-    cu_nets = net_set(cu)
-    pg_nets = net_set(svcs["postgres"])
-    rd_nets = net_set(svcs["redis"])
-    if (not cu_nets) or cu_nets != m2_nets:
-        sys.exit(f"orbstack networks parity failed: mega2={sorted(m2_nets)} cutover={sorted(cu_nets)}")
-    if (not (cu_nets & pg_nets)) or (not (cu_nets & rd_nets)):
-        sys.exit(
-            f"orbstack cutover lacks storage network path: "
-            f"cutover={sorted(cu_nets)} postgres={sorted(pg_nets)} redis={sorted(rd_nets)}"
-        )
-else:
-    sys.exit("unknown mode: " + mode)
-
-m2_env = env_map(m2)
-cu_env = env_map(cu)
-for key in ("MEGA_DATABASE__DB_URL", "MEGA_REDIS__URL"):
-    if not m2_env.get(key) or m2_env.get(key) != cu_env.get(key):
-        sys.exit(
-            f"{key} mismatch: mega2={redact_url(m2_env.get(key))} "
-            f"mega2-snowflake-cutover={redact_url(cu_env.get(key))}"
-        )
-if m2_env.get("MEGA_SNOWFLAKE_DOMAIN") != cu_env.get("MEGA_SNOWFLAKE_DOMAIN"):
-    sys.exit(
-        f"MEGA_SNOWFLAKE_DOMAIN mismatch: mega2={m2_env.get('MEGA_SNOWFLAKE_DOMAIN')!r} "
-        f"mega2-snowflake-cutover={cu_env.get('MEGA_SNOWFLAKE_DOMAIN')!r}"
-    )
-print(f"KRD_PARITY_OK:linux")
-PY
-```
-
-- [ ] `M9-03` 凭证脱敏负控：构造不同数据库/Redis 密码验证奇偶报错退出非 0 且 stderr 不含任何凭证密钥：
-
-```bash
-set -euo pipefail
-WORKDIR="$(mktemp -d)"
-trap 'rm -rf "$WORKDIR"' EXIT
-docker compose -f linux-megaui-compose.yml --profile upgrade config --format json > "$WORKDIR/cfg.json"
-set +e
-CASE_MODE=bad-secret
-OUT=$(python3 - "$WORKDIR/cfg.json" linux "$CASE_MODE" 2>&1 <<'PY'
-import json, sys
-from urllib.parse import urlsplit
-
-mode = sys.argv[2]
-case_mode = sys.argv[3] if len(sys.argv) > 3 else "ok"
-
-def redact_url(raw):
-    if not raw:
-        return "<unset>"
-    if "://" not in raw:
-        return f"<redacted len={len(raw)}>"
-    s = urlsplit(raw)
-    host = s.hostname or "<unknown-host>"
-    port = f":{s.port}" if s.port else ""
-    user_tag = "<redacted>@" if (s.username or s.password) else ""
-    return f"{s.scheme or 'url'}://{user_tag}{host}{port}{s.path or ''}"
-
-def env_map(svc):
-    raw = svc.get("environment") or {}
-    if isinstance(raw, dict):
-        return {str(k): "" if v is None else str(v) for k, v in raw.items()}
-    out = {}
-    for item in raw:
-        k, _, v = str(item).partition("=")
-        out[k] = v
-    return out
-
-def net_set(svc):
-    nets = svc.get("networks")
-    if isinstance(nets, dict):
-        return set(nets.keys())
-    if isinstance(nets, list):
-        return {str(x) for x in nets}
-    return set()
-
-svcs = json.load(open(sys.argv[1], encoding="utf-8"))["services"]
-m2 = svcs["mega2"]
-cu = svcs["mega2-snowflake-cutover"]
-if case_mode == "bad-secret":
-    m2 = json.loads(json.dumps(m2))
-    cu = json.loads(json.dumps(cu))
-    e1 = env_map(m2)
-    e2 = env_map(cu)
-    e1["MEGA_DATABASE__DB_URL"] = "postgresql://mega2:SECRET_M2_PW@postgres:5432/mega2?sslmode=disable"
-    e2["MEGA_DATABASE__DB_URL"] = "postgresql://mega2:SECRET_CU_PW@postgres:5432/mega2?sslmode=disable"
-    e1["MEGA_REDIS__URL"] = "redis://:SECRET_RD_M2@redis:6379/0"
-    e2["MEGA_REDIS__URL"] = "redis://:SECRET_RD_CU@redis:6379/0"
-    m2["environment"] = e1
-    cu["environment"] = e2
-
-m2_nm = m2.get("network_mode")
-cu_nm = cu.get("network_mode")
-if mode == "linux":
-    if m2_nm != "host" or cu_nm != "host":
-        sys.exit(f"linux network_mode mismatch: mega2={m2_nm!r} mega2-snowflake-cutover={cu_nm!r}")
-elif mode == "orbstack":
-    if m2_nm not in (None, "") or cu_nm not in (None, ""):
-        sys.exit(f"orbstack network_mode must be unset: mega2={m2_nm!r} mega2-snowflake-cutover={cu_nm!r}")
-    m2_nets = net_set(m2)
-    cu_nets = net_set(cu)
-    pg_nets = net_set(svcs["postgres"])
-    rd_nets = net_set(svcs["redis"])
-    if (not cu_nets) or cu_nets != m2_nets:
-        sys.exit(f"orbstack networks parity failed: mega2={sorted(m2_nets)} cutover={sorted(cu_nets)}")
-    if (not (cu_nets & pg_nets)) or (not (cu_nets & rd_nets)):
-        sys.exit(
-            f"orbstack cutover lacks storage network path: "
-            f"cutover={sorted(cu_nets)} postgres={sorted(pg_nets)} redis={sorted(rd_nets)}"
-        )
-else:
-    sys.exit("unknown mode: " + mode)
-
-m2_env = env_map(m2)
-cu_env = env_map(cu)
-for key in ("MEGA_DATABASE__DB_URL", "MEGA_REDIS__URL"):
-    if not m2_env.get(key) or m2_env.get(key) != cu_env.get(key):
-        sys.exit(
-            f"{key} mismatch: mega2={redact_url(m2_env.get(key))} "
-            f"mega2-snowflake-cutover={redact_url(cu_env.get(key))}"
-        )
-if m2_env.get("MEGA_SNOWFLAKE_DOMAIN") != cu_env.get("MEGA_SNOWFLAKE_DOMAIN"):
-    sys.exit(
-        f"MEGA_SNOWFLAKE_DOMAIN mismatch: mega2={m2_env.get('MEGA_SNOWFLAKE_DOMAIN')!r} "
-        f"mega2-snowflake-cutover={cu_env.get('MEGA_SNOWFLAKE_DOMAIN')!r}"
-    )
-print(f"KRD_PARITY_OK:linux")
-PY
-)
-RC=$?
-set -e
-test "$RC" -ne 0
-if grep -qE 'SECRET_M2_PW|SECRET_CU_PW|SECRET_RD_M2|SECRET_RD_CU' <<<"$OUT"; then
-  echo "FAIL: credential leaked on parity stderr" >&2
-  exit 1
-fi
-grep -q '<redacted>@' <<<"$OUT"
-echo "KRD46_CREDENTIAL_REDACTION_OK"
+for role in ui storage; do
+  python3 "$WORKDIR/verify.py" "$role" "$WORKDIR/$role" ok
+done
+for variant in db redis; do
+  case "$variant" in db) key=MEGA_DATABASE__DB_URL ;; redis) key=MEGA_REDIS__URL ;; esac
+  rc=0
+  python3 "$WORKDIR/verify.py" ui "$WORKDIR/ui" "$variant" >"$WORKDIR/out" 2>"$WORKDIR/err" || rc=$?
+  test "$rc" = 1
+  grep -q "^$key mismatch:" "$WORKDIR/err"
+  echo "PASS bad_$variant"
+  grep -Fxq "$key mismatch: <redacted>" "$WORKDIR/err"
+  echo "PASS mask_$variant"
+  if grep -F 'SECRET_' "$WORKDIR/err" "$WORKDIR/out" >/dev/null; then exit 1; else test "$?" = 1; fi
+  echo "PASS clean_$variant"
+done
+echo KRD46_CREDENTIAL_REDACTION_OK
 ```
 
 **Dependencies:** `KRD-34`
 
-**Deliverables:** Inherited
+**Deliverables:** `docs/plan/plan-20261212-kubernetes-readiness.md`（本卡逐项核对结果）、`docs/plan/plan-status.md`、`docs/plan/README.md`。本卡不修改任何程序、配置或模板，保留全部实测、格式与 lint 门。
 
 **Implementation write set:** `docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
 **Release write set:** Inherited
 
-**Files likely touched:** docs/plan/{plan-20261212-kubernetes-readiness,plan-status,README}.md（Linux 双模板静态奇偶门；OrbStack 与双语文档同步归 `KRD-50`/`KRD-51`）
+**Files likely touched:** docs/plan/{plan-20261212-kubernetes-readiness,plan-status,README}.md（Linux 双模板静态奇偶门；OrbStack 归 `KRD-50`/`KRD-51`，双语部署文档核对归 `KRD-52`）
 
-**Docs and compatibility impact:** `N/A`（Linux 与 OrbStack 成对文档核对由 `KRD-51` 统一完成）。
+**Docs and compatibility impact:** `N/A`（只读验证，无新增部署行为。原模板的操作说明随模板交付，KRD-52 单独复核跨平台文档一致性）。
 
 **Rollback mode:** `revert`
 
 **Migration and rollback:** Inherited
 
-**Security and privacy:** 报错仅输出服务名、环境变量名与 `<redacted>@host:port/path` 端点摘要，严禁打印完整 DSN 或 Redis 密码（`M9-03`）。
+**Security and privacy:** 错配仅报字段名及固定 `mismatch: <redacted>`。数据库和 Redis 负控均覆盖非法端口与路径分隔符，拒绝向任一输出流写入凭证片段（`M9-03`）。
 
 **Performance budget:** 单次 `docker compose --profile upgrade config --format json` 解析在 1 秒内完成。
 
@@ -6318,23 +8964,23 @@ echo "KRD46_CREDENTIAL_REDACTION_OK"
 
 **Version increment:** `N/A`
 
-**Release boundary:** `plan release child of REL-KRD-01`
+**Release boundary:** `no-release`
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=Linux 两份根 Compose cutover host 模式与 env 脱敏静态奇偶门; recovery=单提交 revert; complete=yes; self-contained=yes; AC=8/8; VER=3/8; landing=0; prod-files=0; scope=S; deps=KRD-34; writeset=序列化于 KRD-34; release=REL-KRD-01 plan child; split-from=KRD-25; exception=N/A`
+**Granularity:** `type=audit; axis=Linux 两份根 Compose cutover host 模式与 env 脱敏静态奇偶门; recovery=单提交 revert; complete=yes; self-contained=yes; AC=20/20; VER=20/20; landing=0; prod-files=0; scope=S; deps=KRD-34; writeset=序列化于 KRD-34; release=no-release; split-from=KRD-25; exception=N/A`
 
 ---
 
 ### Task KRD-50: `macos-orbstack-megaui-compose.yml` 共享渲染网络与 env 静态奇偶门
 
-**Task type:** `implementation`
+**Task type:** `audit`
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** **自 `KRD-46` 拆出（`v0.10` 闭环 `M9-04` 与 `M9-05`）。** 对 `macos-orbstack-megaui-compose.yml` 执行 `docker compose --profile upgrade config --format json` 静态奇偶门：严格校验 `mega2-snowflake-cutover` 与 `mega2` 均未设置 `network_mode`、两者渲染 `networks` 集合非空且完全相同、该集合同时交汇 `postgres` 与 `redis` 的渲染 `networks`（确保 `mega2-snowflake-cutover` 在默认调度下真能解析 `postgres` / `redis` 服务名，`M9-04`），并核对非空 `MEGA_DATABASE__DB_URL`、`MEGA_REDIS__URL` 与 `MEGA_SNOWFLAKE_DOMAIN` 一致（错配报错全凭证脱敏，`M9-03`）。
+**Description:** **自 `KRD-46` 拆出（`v0.10` 闭环 `M9-04` 与 `M9-05`）。** 对 `macos-orbstack-megaui-compose.yml` 执行 `docker compose --profile upgrade config --format json` 静态奇偶门：严格校验 `mega2-snowflake-cutover` 与 `mega2` 均未设置 `network_mode`、两者渲染 `networks` 集合非空且完全相同、该集合同时交汇 `postgres` 与 `redis` 的渲染 `networks`（确保 `mega2-snowflake-cutover` 在默认调度下真能解析 `postgres` / `redis` 服务名，`M9-04`），并核对非空 `MEGA_DATABASE__DB_URL`、非空 `MEGA_REDIS__URL` 与可选 `MEGA_SNOWFLAKE_DOMAIN` 一致（错配报错全凭证脱敏，`M9-03`）。
 
-**Out of scope:** Inherited；Linux 双模板 parity 归 `KRD-46`；`macos-orbstack-storage-only-compose.yml` 与部署文档同步归下一卡 `KRD-51`；不修改 `deploy-local.sh`。
+**Out of scope:** Inherited；Linux 双模板 parity 归 `KRD-46`；`macos-orbstack-storage-only-compose.yml` 归下一卡 `KRD-51`，部署文档归 `KRD-52`；不修改 `deploy-local.sh`。
 
 **Current evidence:**
 
@@ -6344,229 +8990,120 @@ echo "KRD46_CREDENTIAL_REDACTION_OK"
 
 **Acceptance criteria:**
 
-- [ ] `macos-orbstack-megaui-compose.yml` 渲染结果中 `mega2-snowflake-cutover` 与 `mega2` 均未设置 `network_mode`
-- [ ] `macos-orbstack-megaui-compose.yml` 渲染结果中 `mega2-snowflake-cutover` 与 `mega2` 共享同一非空渲染 `networks` 集合
-- [ ] `macos-orbstack-megaui-compose.yml` 渲染结果中 `mega2-snowflake-cutover` 与 `postgres` 共用至少一个渲染网络
-- [ ] `macos-orbstack-megaui-compose.yml` 渲染结果中 `mega2-snowflake-cutover` 与 `redis` 共用至少一个渲染网络
-- [ ] `macos-orbstack-megaui-compose.yml` 渲染结果中 `mega2-snowflake-cutover` 与 `mega2` 的非空 `MEGA_DATABASE__DB_URL` 完全相同（错配报错脱敏口令）
-- [ ] `macos-orbstack-megaui-compose.yml` 渲染结果中 `mega2-snowflake-cutover` 与 `mega2` 的非空 `MEGA_REDIS__URL` 完全相同（错配报错脱敏口令）
-- [ ] `macos-orbstack-megaui-compose.yml` 渲染结果中 `mega2-snowflake-cutover` 与 `mega2` 的 `MEGA_SNOWFLAKE_DOMAIN` 完全相同
+- [ ] `mega2` 未设置 `network_mode`。
+- [ ] `mega2-snowflake-cutover` 未设置 `network_mode`。
+- [ ] 割接服务至少连接一个网络。
+- [ ] 割接服务的网络集合等于主服务集合。
+- [ ] 割接服务与 postgres 有共同网络。
+- [ ] 割接服务与 redis 有共同网络。
+- [ ] 主服务数据库 URL 非空。
+- [ ] 两服务数据库 URL 相同。
+- [ ] 主服务 Redis URL 非空。
+- [ ] 两服务 Redis URL 相同。
+- [ ] 两服务 `MEGA_SNOWFLAKE_DOMAIN` 相同（含双方均未设置）。
+- [ ] 孤立割接网络被网络检查拒绝。
+- [ ] 仅数据库 URL 错配时按该字段拒绝。
+- [ ] 数据库错配诊断包含替代口令的脱敏标志。
+- [ ] 数据库错配诊断没有哨兵明文。
+- [ ] 仅 Redis URL 错配时按该字段拒绝。
+- [ ] Redis 错配诊断包含替代口令的脱敏标志。
+- [ ] Redis 错配诊断没有哨兵明文。
 
 **Verification:**
 
-- [ ] 校验 `macos-orbstack-megaui-compose.yml` 渲染配置中 `network_mode`、`networks` 连通性与环境奇偶（含凭证脱敏）：
+同次渲染逐项验收，须取得下列 18 条同名 `PASS` 输出，任何缺失均失败。负控与正控共用代码，仅对内存副本变更指定字段。
+
+- [ ] `main_mode`：`mega2` 未设置 `network_mode`。
+- [ ] `cutover_mode`：`mega2-snowflake-cutover` 未设置 `network_mode`。
+- [ ] `nonempty`：割接服务至少连接一个网络。
+- [ ] `equal`：割接服务的网络集合等于主服务集合。
+- [ ] `postgres`：割接服务与 postgres 有共同网络。
+- [ ] `redis`：割接服务与 redis 有共同网络。
+- [ ] `db_present`：主服务数据库 URL 非空。
+- [ ] `db_equal`：两服务数据库 URL 相同。
+- [ ] `redis_present`：主服务 Redis URL 非空。
+- [ ] `redis_equal`：两服务 Redis URL 相同。
+- [ ] `domain`：两服务 `MEGA_SNOWFLAKE_DOMAIN` 相同（含双方均未设置）。
+- [ ] `isolation`：孤立割接网络被网络检查拒绝。
+- [ ] `bad_db`：仅数据库 URL 错配时按该字段拒绝。
+- [ ] `mask_db`：数据库错配诊断包含替代口令的脱敏标志。
+- [ ] `clean_db`：数据库错配诊断没有哨兵明文。
+- [ ] `bad_redis`：仅 Redis URL 错配时按该字段拒绝。
+- [ ] `mask_redis`：Redis 错配诊断包含替代口令的脱敏标志。
+- [ ] `clean_redis`：Redis 错配诊断没有哨兵明文。
 
 ```bash
 set -euo pipefail
-WORKDIR="$(mktemp -d)"
-trap 'rm -rf "$WORKDIR"' EXIT
-docker compose -f macos-orbstack-megaui-compose.yml --profile upgrade config --format json > "$WORKDIR/cfg.json"
-CASE_MODE=ok
-python3 - "$WORKDIR/cfg.json" orbstack "$CASE_MODE" <<'PY'
-import json, sys
-from urllib.parse import urlsplit
-
-mode = sys.argv[2]
-case_mode = sys.argv[3] if len(sys.argv) > 3 else "ok"
-
-def redact_url(raw):
-    if not raw:
-        return "<unset>"
-    if "://" not in raw:
-        return f"<redacted len={len(raw)}>"
-    s = urlsplit(raw)
-    host = s.hostname or "<unknown-host>"
-    port = f":{s.port}" if s.port else ""
-    user_tag = "<redacted>@" if (s.username or s.password) else ""
-    return f"{s.scheme or 'url'}://{user_tag}{host}{port}{s.path or ''}"
-
-def env_map(svc):
-    raw = svc.get("environment") or {}
-    if isinstance(raw, dict):
-        return {str(k): "" if v is None else str(v) for k, v in raw.items()}
-    out = {}
-    for item in raw:
-        k, _, v = str(item).partition("=")
-        out[k] = v
-    return out
-
-def net_set(svc):
-    nets = svc.get("networks")
-    if isinstance(nets, dict):
-        return set(nets.keys())
-    if isinstance(nets, list):
-        return {str(x) for x in nets}
-    return set()
-
-svcs = json.load(open(sys.argv[1], encoding="utf-8"))["services"]
-m2 = svcs["mega2"]
-cu = svcs["mega2-snowflake-cutover"]
-if case_mode == "bad-secret":
-    m2 = json.loads(json.dumps(m2))
-    cu = json.loads(json.dumps(cu))
-    e1 = env_map(m2)
-    e2 = env_map(cu)
-    e1["MEGA_DATABASE__DB_URL"] = "postgresql://mega2:SECRET_M2_PW@postgres:5432/mega2?sslmode=disable"
-    e2["MEGA_DATABASE__DB_URL"] = "postgresql://mega2:SECRET_CU_PW@postgres:5432/mega2?sslmode=disable"
-    e1["MEGA_REDIS__URL"] = "redis://:SECRET_RD_M2@redis:6379/0"
-    e2["MEGA_REDIS__URL"] = "redis://:SECRET_RD_CU@redis:6379/0"
-    m2["environment"] = e1
-    cu["environment"] = e2
-
-m2_nm = m2.get("network_mode")
-cu_nm = cu.get("network_mode")
-if mode == "linux":
-    if m2_nm != "host" or cu_nm != "host":
-        sys.exit(f"linux network_mode mismatch: mega2={m2_nm!r} mega2-snowflake-cutover={cu_nm!r}")
-elif mode == "orbstack":
-    if m2_nm not in (None, "") or cu_nm not in (None, ""):
-        sys.exit(f"orbstack network_mode must be unset: mega2={m2_nm!r} mega2-snowflake-cutover={cu_nm!r}")
-    m2_nets = net_set(m2)
-    cu_nets = net_set(cu)
-    pg_nets = net_set(svcs["postgres"])
-    rd_nets = net_set(svcs["redis"])
-    if (not cu_nets) or cu_nets != m2_nets:
-        sys.exit(f"orbstack networks parity failed: mega2={sorted(m2_nets)} cutover={sorted(cu_nets)}")
-    if (not (cu_nets & pg_nets)) or (not (cu_nets & rd_nets)):
-        sys.exit(
-            f"orbstack cutover lacks storage network path: "
-            f"cutover={sorted(cu_nets)} postgres={sorted(pg_nets)} redis={sorted(rd_nets)}"
-        )
-else:
-    sys.exit("unknown mode: " + mode)
-
-m2_env = env_map(m2)
-cu_env = env_map(cu)
-for key in ("MEGA_DATABASE__DB_URL", "MEGA_REDIS__URL"):
-    if not m2_env.get(key) or m2_env.get(key) != cu_env.get(key):
-        sys.exit(
-            f"{key} mismatch: mega2={redact_url(m2_env.get(key))} "
-            f"mega2-snowflake-cutover={redact_url(cu_env.get(key))}"
-        )
-if m2_env.get("MEGA_SNOWFLAKE_DOMAIN") != cu_env.get("MEGA_SNOWFLAKE_DOMAIN"):
-    sys.exit(
-        f"MEGA_SNOWFLAKE_DOMAIN mismatch: mega2={m2_env.get('MEGA_SNOWFLAKE_DOMAIN')!r} "
-        f"mega2-snowflake-cutover={cu_env.get('MEGA_SNOWFLAKE_DOMAIN')!r}"
-    )
-print(f"KRD_PARITY_OK:orbstack")
-PY
-```
-
-- [ ] `M9-04` 负控：当 `mega2-snowflake-cutover` 被放入孤立 bridge 网络时校验脚本必须拒绝并报错：
-
-```bash
-set -euo pipefail
-WORKDIR="$(mktemp -d)"
+umask 077
+WORKDIR=$(mktemp -d)
 trap 'rm -rf "$WORKDIR"' EXIT
 docker compose -f macos-orbstack-megaui-compose.yml --profile upgrade config --format json > "$WORKDIR/cfg.json"
 python3 - "$WORKDIR/cfg.json" <<'PY'
-import json, sys
-p = sys.argv[1]
-d = json.load(open(p, encoding="utf-8"))
-d["services"]["mega2-snowflake-cutover"]["networks"] = {"isolated_cutover_only": None}
-open(p, "w", encoding="utf-8").write(json.dumps(d))
+import contextlib, copy, io, json, sys
+from pathlib import Path
+
+services = json.loads(Path(sys.argv[1]).read_text())["services"]
+main, cut = "mega2", "mega2-snowflake-cutover"
+db, redis = "MEGA_DATABASE__DB_URL", "MEGA_REDIS__URL"
+
+def verify(key, ok):
+    if not ok:
+        sys.exit("failed: "+key)
+    print("PASS", key)
+
+def check(data, emit):
+    app, job = data[main], data[cut]
+    def require(name, ok, message=None):
+        if not ok:
+            raise ValueError(message or name)
+        if emit:
+            print("PASS", name)
+    require("main_mode", app.get("network_mode") in (None, ""))
+    require("cutover_mode", job.get("network_mode") in (None, ""))
+    nets = set(job.get("networks") or ())
+    require("nonempty", bool(nets))
+    require("equal", nets == set(app.get("networks") or ()))
+    for name in ("postgres", "redis"):
+        require(name, bool(nets.intersection(data[name].get("networks") or ())))
+    a, b = app["environment"], job["environment"]
+    for key, kind in ((db, "db"), (redis, "redis")):
+        require(kind+"_present", bool((a.get(key) or "").strip()))
+        require(kind+"_equal", a[key] == b.get(key), key+" mismatch: <redacted>")
+    domain = "MEGA_SNOWFLAKE_DOMAIN"
+    require("domain", a.get(domain) == b.get(domain))
+
+def rejected(data):
+    try:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            check(data, False)
+    except ValueError as exc:
+        return str(exc) + output.getvalue()
+    sys.exit("expected rejection")
+
+check(services, True)
+fixture = copy.deepcopy(services)
+isolated = "isolated_cutover_only"
+while isolated in services[main]["networks"]:
+    isolated += "_"
+fixture[cut]["networks"] = {isolated: None}
+verify("isolation", rejected(fixture) == "equal")
+print("KRD_ORB_DISJOINT_NET_REJECTED_OK")
+for key, kind, scheme in ((db,"db","postgresql"), (redis,"redis","redis")):
+    fixture = copy.deepcopy(services)
+    for service, sentinel in ((main,"SECRET_APP"), (cut,"SECRET_JOB")):
+        fixture[service]["environment"][key] = f"{scheme}://test:{sentinel}@example.invalid/0"
+    error = rejected(fixture)
+    verify("bad_"+kind, error.startswith(key+" mismatch:"))
+    verify("mask_"+kind, "<redacted>" in error)
+    verify("clean_"+kind, "SECRET_" not in error)
+print("KRD_PARITY_OK:orbstack")
 PY
-set +e
-CASE_MODE=ok
-OUT=$(python3 - "$WORKDIR/cfg.json" orbstack "$CASE_MODE" 2>&1 <<'PY'
-import json, sys
-from urllib.parse import urlsplit
-
-mode = sys.argv[2]
-case_mode = sys.argv[3] if len(sys.argv) > 3 else "ok"
-
-def redact_url(raw):
-    if not raw:
-        return "<unset>"
-    if "://" not in raw:
-        return f"<redacted len={len(raw)}>"
-    s = urlsplit(raw)
-    host = s.hostname or "<unknown-host>"
-    port = f":{s.port}" if s.port else ""
-    user_tag = "<redacted>@" if (s.username or s.password) else ""
-    return f"{s.scheme or 'url'}://{user_tag}{host}{port}{s.path or ''}"
-
-def env_map(svc):
-    raw = svc.get("environment") or {}
-    if isinstance(raw, dict):
-        return {str(k): "" if v is None else str(v) for k, v in raw.items()}
-    out = {}
-    for item in raw:
-        k, _, v = str(item).partition("=")
-        out[k] = v
-    return out
-
-def net_set(svc):
-    nets = svc.get("networks")
-    if isinstance(nets, dict):
-        return set(nets.keys())
-    if isinstance(nets, list):
-        return {str(x) for x in nets}
-    return set()
-
-svcs = json.load(open(sys.argv[1], encoding="utf-8"))["services"]
-m2 = svcs["mega2"]
-cu = svcs["mega2-snowflake-cutover"]
-if case_mode == "bad-secret":
-    m2 = json.loads(json.dumps(m2))
-    cu = json.loads(json.dumps(cu))
-    e1 = env_map(m2)
-    e2 = env_map(cu)
-    e1["MEGA_DATABASE__DB_URL"] = "postgresql://mega2:SECRET_M2_PW@postgres:5432/mega2?sslmode=disable"
-    e2["MEGA_DATABASE__DB_URL"] = "postgresql://mega2:SECRET_CU_PW@postgres:5432/mega2?sslmode=disable"
-    e1["MEGA_REDIS__URL"] = "redis://:SECRET_RD_M2@redis:6379/0"
-    e2["MEGA_REDIS__URL"] = "redis://:SECRET_RD_CU@redis:6379/0"
-    m2["environment"] = e1
-    cu["environment"] = e2
-
-m2_nm = m2.get("network_mode")
-cu_nm = cu.get("network_mode")
-if mode == "linux":
-    if m2_nm != "host" or cu_nm != "host":
-        sys.exit(f"linux network_mode mismatch: mega2={m2_nm!r} mega2-snowflake-cutover={cu_nm!r}")
-elif mode == "orbstack":
-    if m2_nm not in (None, "") or cu_nm not in (None, ""):
-        sys.exit(f"orbstack network_mode must be unset: mega2={m2_nm!r} mega2-snowflake-cutover={cu_nm!r}")
-    m2_nets = net_set(m2)
-    cu_nets = net_set(cu)
-    pg_nets = net_set(svcs["postgres"])
-    rd_nets = net_set(svcs["redis"])
-    if (not cu_nets) or cu_nets != m2_nets:
-        sys.exit(f"orbstack networks parity failed: mega2={sorted(m2_nets)} cutover={sorted(cu_nets)}")
-    if (not (cu_nets & pg_nets)) or (not (cu_nets & rd_nets)):
-        sys.exit(
-            f"orbstack cutover lacks storage network path: "
-            f"cutover={sorted(cu_nets)} postgres={sorted(pg_nets)} redis={sorted(rd_nets)}"
-        )
-else:
-    sys.exit("unknown mode: " + mode)
-
-m2_env = env_map(m2)
-cu_env = env_map(cu)
-for key in ("MEGA_DATABASE__DB_URL", "MEGA_REDIS__URL"):
-    if not m2_env.get(key) or m2_env.get(key) != cu_env.get(key):
-        sys.exit(
-            f"{key} mismatch: mega2={redact_url(m2_env.get(key))} "
-            f"mega2-snowflake-cutover={redact_url(cu_env.get(key))}"
-        )
-if m2_env.get("MEGA_SNOWFLAKE_DOMAIN") != cu_env.get("MEGA_SNOWFLAKE_DOMAIN"):
-    sys.exit(
-        f"MEGA_SNOWFLAKE_DOMAIN mismatch: mega2={m2_env.get('MEGA_SNOWFLAKE_DOMAIN')!r} "
-        f"mega2-snowflake-cutover={cu_env.get('MEGA_SNOWFLAKE_DOMAIN')!r}"
-    )
-print(f"KRD_PARITY_OK:orbstack")
-PY
-)
-RC=$?
-set -e
-test "$RC" -ne 0
-grep -qE 'lacks storage network path|networks parity failed' <<<"$OUT"
-echo "KRD_ORB_DISJOINT_NET_REJECTED_OK"
 ```
 
 **Dependencies:** `KRD-46`
 
-**Deliverables:** Inherited
+**Deliverables:** `docs/plan/plan-20261212-kubernetes-readiness.md`（本卡逐项核对结果）、`docs/plan/plan-status.md`、`docs/plan/README.md`。本卡不修改任何程序、配置或模板，保留全部实测、格式与 lint 门。
 
 **Implementation write set:** `docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
@@ -6574,7 +9111,7 @@ echo "KRD_ORB_DISJOINT_NET_REJECTED_OK"
 
 **Files likely touched:** docs/plan/{plan-20261212-kubernetes-readiness,plan-status,README}.md
 
-**Docs and compatibility impact:** `N/A`（OrbStack 与 Linux 双语部署文档同步归下一卡 `KRD-51`）。
+**Docs and compatibility impact:** `N/A`（只读验证，无新增部署行为。原模板的操作说明随模板交付，KRD-52 单独复核跨平台文档一致性）。
 
 **Rollback mode:** `revert`
 
@@ -6588,21 +9125,21 @@ echo "KRD_ORB_DISJOINT_NET_REJECTED_OK"
 
 **Version increment:** `N/A`
 
-**Release boundary:** `plan release child of REL-KRD-01`
+**Release boundary:** `no-release`
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=OrbStack megaui Compose 渲染网络连通性与 env 脱敏静态奇偶门; recovery=单提交 revert; complete=yes; self-contained=yes; AC=7/8; VER=2/8; landing=0; prod-files=0; scope=S; deps=KRD-46; writeset=序列化于 KRD-46; release=REL-KRD-01 plan child; split-from=KRD-46; exception=N/A`
+**Granularity:** `type=audit; axis=OrbStack megaui Compose 渲染网络连通性与 env 脱敏静态奇偶门; recovery=单提交 revert; complete=yes; self-contained=yes; AC=18/20; VER=18/20; landing=0; prod-files=0; scope=S; deps=KRD-46; writeset=序列化于 KRD-46; release=no-release; split-from=KRD-46; exception=N/A`
 
 ---
 
 ### Task KRD-51: `macos-orbstack-storage-only-compose.yml` 渲染网络与 env 静态奇偶门
 
-**Task type:** `implementation`
+**Task type:** `audit`
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** **自 `KRD-46` 拆出（`v0.11` 按 `M10-01` 将双语部署文档拆入 `KRD-52` 并把 `postgres`/`redis` 连通性拆为两条独立原子 AC）。** 对 `macos-orbstack-storage-only-compose.yml` 执行 `docker compose --profile upgrade config --format json` 静态奇偶门，校验 `mega2-snowflake-cutover` 与 `mega2` 均未设置 `network_mode`、共享非空渲染 `networks` 并分别连通 `postgres` 与 `redis` 网络、非空 `MEGA_DATABASE__DB_URL`、`MEGA_REDIS__URL` 与 `MEGA_SNOWFLAKE_DOMAIN` 完全一致，并在孤立网络与环境变量错配负控下仅输出脱敏 URI。
+**Description:** **自 `KRD-46` 拆出（`v0.11` 按 `M10-01` 将双语部署文档拆入 `KRD-52` 并把 `postgres`/`redis` 连通性拆为两条独立原子 AC）。** 对 `macos-orbstack-storage-only-compose.yml` 执行 `docker compose --profile upgrade config --format json` 静态奇偶门，校验 `mega2-snowflake-cutover` 与 `mega2` 均未设置 `network_mode`、共享非空渲染 `networks` 并分别连通 `postgres` 与 `redis` 网络、非空 `MEGA_DATABASE__DB_URL`、非空 `MEGA_REDIS__URL` 与可选 `MEGA_SNOWFLAKE_DOMAIN` 完全一致，并在孤立网络与环境变量错配负控下仅输出字段名和脱敏标志。
 
 **Out of scope:** Inherited；Linux 双模板奇偶门归 `KRD-46`；OrbStack UI 模板奇偶门归 `KRD-50`；成对中英文部署文档同步与锚点门归下一卡 `KRD-52`；服务端预检、卷迁移与 Compose 协作配置分别归 `KRD-29..36`、`KRD-19`、`KRD-44`。
 
@@ -6614,229 +9151,120 @@ echo "KRD_ORB_DISJOINT_NET_REJECTED_OK"
 
 **Acceptance criteria:**
 
-- [ ] `macos-orbstack-storage-only-compose.yml` 渲染结果中 `mega2-snowflake-cutover` 与 `mega2` 均未设置 `network_mode`
-- [ ] `macos-orbstack-storage-only-compose.yml` 渲染结果中 `mega2-snowflake-cutover` 与 `mega2` 共享同一非空渲染 `networks` 集合
-- [ ] `macos-orbstack-storage-only-compose.yml` 渲染结果中 `mega2-snowflake-cutover` 与 `postgres` 共用至少一个渲染网络
-- [ ] `macos-orbstack-storage-only-compose.yml` 渲染结果中 `mega2-snowflake-cutover` 与 `redis` 共用至少一个渲染网络
-- [ ] `macos-orbstack-storage-only-compose.yml` 渲染结果中 `mega2-snowflake-cutover` 与 `mega2` 的非空 `MEGA_DATABASE__DB_URL` 完全相同（错配报错脱敏口令）
-- [ ] `macos-orbstack-storage-only-compose.yml` 渲染结果中 `mega2-snowflake-cutover` 与 `mega2` 的非空 `MEGA_REDIS__URL` 完全相同（错配报错脱敏口令）
-- [ ] `macos-orbstack-storage-only-compose.yml` 渲染结果中 `mega2-snowflake-cutover` 与 `mega2` 的 `MEGA_SNOWFLAKE_DOMAIN` 完全相同
+- [ ] `mega2` 未设置 `network_mode`。
+- [ ] `mega2-snowflake-cutover` 未设置 `network_mode`。
+- [ ] 割接服务至少连接一个网络。
+- [ ] 割接服务的网络集合等于主服务集合。
+- [ ] 割接服务与 postgres 有共同网络。
+- [ ] 割接服务与 redis 有共同网络。
+- [ ] 主服务数据库 URL 非空。
+- [ ] 两服务数据库 URL 相同。
+- [ ] 主服务 Redis URL 非空。
+- [ ] 两服务 Redis URL 相同。
+- [ ] 两服务 `MEGA_SNOWFLAKE_DOMAIN` 相同（含双方均未设置）。
+- [ ] 孤立割接网络被网络检查拒绝。
+- [ ] 仅数据库 URL 错配时按该字段拒绝。
+- [ ] 数据库错配诊断包含替代口令的脱敏标志。
+- [ ] 数据库错配诊断没有哨兵明文。
+- [ ] 仅 Redis URL 错配时按该字段拒绝。
+- [ ] Redis 错配诊断包含替代口令的脱敏标志。
+- [ ] Redis 错配诊断没有哨兵明文。
 
 **Verification:**
 
-- [ ] 校验 `macos-orbstack-storage-only-compose.yml` 渲染配置中 `network_mode`、`networks` 连通性与环境奇偶（含凭证脱敏）：
+同次渲染逐项验收，须取得下列 18 条同名 `PASS` 输出，任何缺失均失败。负控与正控共用代码，仅对内存副本变更指定字段。
+
+- [ ] `main_mode`：`mega2` 未设置 `network_mode`。
+- [ ] `cutover_mode`：`mega2-snowflake-cutover` 未设置 `network_mode`。
+- [ ] `nonempty`：割接服务至少连接一个网络。
+- [ ] `equal`：割接服务的网络集合等于主服务集合。
+- [ ] `postgres`：割接服务与 postgres 有共同网络。
+- [ ] `redis`：割接服务与 redis 有共同网络。
+- [ ] `db_present`：主服务数据库 URL 非空。
+- [ ] `db_equal`：两服务数据库 URL 相同。
+- [ ] `redis_present`：主服务 Redis URL 非空。
+- [ ] `redis_equal`：两服务 Redis URL 相同。
+- [ ] `domain`：两服务 `MEGA_SNOWFLAKE_DOMAIN` 相同（含双方均未设置）。
+- [ ] `isolation`：孤立割接网络被网络检查拒绝。
+- [ ] `bad_db`：仅数据库 URL 错配时按该字段拒绝。
+- [ ] `mask_db`：数据库错配诊断包含替代口令的脱敏标志。
+- [ ] `clean_db`：数据库错配诊断没有哨兵明文。
+- [ ] `bad_redis`：仅 Redis URL 错配时按该字段拒绝。
+- [ ] `mask_redis`：Redis 错配诊断包含替代口令的脱敏标志。
+- [ ] `clean_redis`：Redis 错配诊断没有哨兵明文。
 
 ```bash
 set -euo pipefail
-WORKDIR="$(mktemp -d)"
-trap 'rm -rf "$WORKDIR"' EXIT
-docker compose -f macos-orbstack-storage-only-compose.yml --profile upgrade config --format json > "$WORKDIR/cfg.json"
-CASE_MODE=ok
-python3 - "$WORKDIR/cfg.json" orbstack "$CASE_MODE" <<'PY'
-import json, sys
-from urllib.parse import urlsplit
-
-mode = sys.argv[2]
-case_mode = sys.argv[3] if len(sys.argv) > 3 else "ok"
-
-def redact_url(raw):
-    if not raw:
-        return "<unset>"
-    if "://" not in raw:
-        return f"<redacted len={len(raw)}>"
-    s = urlsplit(raw)
-    host = s.hostname or "<unknown-host>"
-    port = f":{s.port}" if s.port else ""
-    user_tag = "<redacted>@" if (s.username or s.password) else ""
-    return f"{s.scheme or 'url'}://{user_tag}{host}{port}{s.path or ''}"
-
-def env_map(svc):
-    raw = svc.get("environment") or {}
-    if isinstance(raw, dict):
-        return {str(k): "" if v is None else str(v) for k, v in raw.items()}
-    out = {}
-    for item in raw:
-        k, _, v = str(item).partition("=")
-        out[k] = v
-    return out
-
-def net_set(svc):
-    nets = svc.get("networks")
-    if isinstance(nets, dict):
-        return set(nets.keys())
-    if isinstance(nets, list):
-        return {str(x) for x in nets}
-    return set()
-
-svcs = json.load(open(sys.argv[1], encoding="utf-8"))["services"]
-m2 = svcs["mega2"]
-cu = svcs["mega2-snowflake-cutover"]
-if case_mode == "bad-secret":
-    m2 = json.loads(json.dumps(m2))
-    cu = json.loads(json.dumps(cu))
-    e1 = env_map(m2)
-    e2 = env_map(cu)
-    e1["MEGA_DATABASE__DB_URL"] = "postgresql://mega2:SECRET_M2_PW@postgres:5432/mega2?sslmode=disable"
-    e2["MEGA_DATABASE__DB_URL"] = "postgresql://mega2:SECRET_CU_PW@postgres:5432/mega2?sslmode=disable"
-    e1["MEGA_REDIS__URL"] = "redis://:SECRET_RD_M2@redis:6379/0"
-    e2["MEGA_REDIS__URL"] = "redis://:SECRET_RD_CU@redis:6379/0"
-    m2["environment"] = e1
-    cu["environment"] = e2
-
-m2_nm = m2.get("network_mode")
-cu_nm = cu.get("network_mode")
-if mode == "linux":
-    if m2_nm != "host" or cu_nm != "host":
-        sys.exit(f"linux network_mode mismatch: mega2={m2_nm!r} mega2-snowflake-cutover={cu_nm!r}")
-elif mode == "orbstack":
-    if m2_nm not in (None, "") or cu_nm not in (None, ""):
-        sys.exit(f"orbstack network_mode must be unset: mega2={m2_nm!r} mega2-snowflake-cutover={cu_nm!r}")
-    m2_nets = net_set(m2)
-    cu_nets = net_set(cu)
-    pg_nets = net_set(svcs["postgres"])
-    rd_nets = net_set(svcs["redis"])
-    if (not cu_nets) or cu_nets != m2_nets:
-        sys.exit(f"orbstack networks parity failed: mega2={sorted(m2_nets)} cutover={sorted(cu_nets)}")
-    if (not (cu_nets & pg_nets)) or (not (cu_nets & rd_nets)):
-        sys.exit(
-            f"orbstack cutover lacks storage network path: "
-            f"cutover={sorted(cu_nets)} postgres={sorted(pg_nets)} redis={sorted(rd_nets)}"
-        )
-else:
-    sys.exit("unknown mode: " + mode)
-
-m2_env = env_map(m2)
-cu_env = env_map(cu)
-for key in ("MEGA_DATABASE__DB_URL", "MEGA_REDIS__URL"):
-    if not m2_env.get(key) or m2_env.get(key) != cu_env.get(key):
-        sys.exit(
-            f"{key} mismatch: mega2={redact_url(m2_env.get(key))} "
-            f"mega2-snowflake-cutover={redact_url(cu_env.get(key))}"
-        )
-if m2_env.get("MEGA_SNOWFLAKE_DOMAIN") != cu_env.get("MEGA_SNOWFLAKE_DOMAIN"):
-    sys.exit(
-        f"MEGA_SNOWFLAKE_DOMAIN mismatch: mega2={m2_env.get('MEGA_SNOWFLAKE_DOMAIN')!r} "
-        f"mega2-snowflake-cutover={cu_env.get('MEGA_SNOWFLAKE_DOMAIN')!r}"
-    )
-print(f"KRD_PARITY_OK:orbstack")
-PY
-```
-
-- [ ] 负控：若 `macos-orbstack-storage-only-compose.yml` 的 `mega2-snowflake-cutover` 被放入孤立 bridge 网络（与 `mega2`/`postgres`/`redis` 断连），奇偶门必须非零失败并显式报 `lacks storage network path|networks parity failed`：
-
-```bash
-set -euo pipefail
-WORKDIR="$(mktemp -d)"
+umask 077
+WORKDIR=$(mktemp -d)
 trap 'rm -rf "$WORKDIR"' EXIT
 docker compose -f macos-orbstack-storage-only-compose.yml --profile upgrade config --format json > "$WORKDIR/cfg.json"
 python3 - "$WORKDIR/cfg.json" <<'PY'
-import json, sys
-p = sys.argv[1]
-d = json.load(open(p, encoding="utf-8"))
-d["services"]["mega2-snowflake-cutover"]["networks"] = {"isolated_cutover_only": None}
-open(p, "w", encoding="utf-8").write(json.dumps(d))
+import contextlib, copy, io, json, sys
+from pathlib import Path
+
+services = json.loads(Path(sys.argv[1]).read_text())["services"]
+main, cut = "mega2", "mega2-snowflake-cutover"
+db, redis = "MEGA_DATABASE__DB_URL", "MEGA_REDIS__URL"
+
+def verify(key, ok):
+    if not ok:
+        sys.exit("failed: "+key)
+    print("PASS", key)
+
+def check(data, emit):
+    app, job = data[main], data[cut]
+    def require(name, ok, message=None):
+        if not ok:
+            raise ValueError(message or name)
+        if emit:
+            print("PASS", name)
+    require("main_mode", app.get("network_mode") in (None, ""))
+    require("cutover_mode", job.get("network_mode") in (None, ""))
+    nets = set(job.get("networks") or ())
+    require("nonempty", bool(nets))
+    require("equal", nets == set(app.get("networks") or ()))
+    for name in ("postgres", "redis"):
+        require(name, bool(nets.intersection(data[name].get("networks") or ())))
+    a, b = app["environment"], job["environment"]
+    for key, kind in ((db, "db"), (redis, "redis")):
+        require(kind+"_present", bool((a.get(key) or "").strip()))
+        require(kind+"_equal", a[key] == b.get(key), key+" mismatch: <redacted>")
+    domain = "MEGA_SNOWFLAKE_DOMAIN"
+    require("domain", a.get(domain) == b.get(domain))
+
+def rejected(data):
+    try:
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            check(data, False)
+    except ValueError as exc:
+        return str(exc) + output.getvalue()
+    sys.exit("expected rejection")
+
+check(services, True)
+fixture = copy.deepcopy(services)
+isolated = "isolated_cutover_only"
+while isolated in services[main]["networks"]:
+    isolated += "_"
+fixture[cut]["networks"] = {isolated: None}
+verify("isolation", rejected(fixture) == "equal")
+print("KRD_ORB_DISJOINT_NET_REJECTED_OK")
+for key, kind, scheme in ((db,"db","postgresql"), (redis,"redis","redis")):
+    fixture = copy.deepcopy(services)
+    for service, sentinel in ((main,"SECRET_APP"), (cut,"SECRET_JOB")):
+        fixture[service]["environment"][key] = f"{scheme}://test:{sentinel}@example.invalid/0"
+    error = rejected(fixture)
+    verify("bad_"+kind, error.startswith(key+" mismatch:"))
+    verify("mask_"+kind, "<redacted>" in error)
+    verify("clean_"+kind, "SECRET_" not in error)
+print("KRD_PARITY_OK:orbstack")
 PY
-set +e
-CASE_MODE=ok
-OUT=$(python3 - "$WORKDIR/cfg.json" orbstack "$CASE_MODE" 2>&1 <<'PY'
-import json, sys
-from urllib.parse import urlsplit
-
-mode = sys.argv[2]
-case_mode = sys.argv[3] if len(sys.argv) > 3 else "ok"
-
-def redact_url(raw):
-    if not raw:
-        return "<unset>"
-    if "://" not in raw:
-        return f"<redacted len={len(raw)}>"
-    s = urlsplit(raw)
-    host = s.hostname or "<unknown-host>"
-    port = f":{s.port}" if s.port else ""
-    user_tag = "<redacted>@" if (s.username or s.password) else ""
-    return f"{s.scheme or 'url'}://{user_tag}{host}{port}{s.path or ''}"
-
-def env_map(svc):
-    raw = svc.get("environment") or {}
-    if isinstance(raw, dict):
-        return {str(k): "" if v is None else str(v) for k, v in raw.items()}
-    out = {}
-    for item in raw:
-        k, _, v = str(item).partition("=")
-        out[k] = v
-    return out
-
-def net_set(svc):
-    nets = svc.get("networks")
-    if isinstance(nets, dict):
-        return set(nets.keys())
-    if isinstance(nets, list):
-        return {str(x) for x in nets}
-    return set()
-
-svcs = json.load(open(sys.argv[1], encoding="utf-8"))["services"]
-m2 = svcs["mega2"]
-cu = svcs["mega2-snowflake-cutover"]
-if case_mode == "bad-secret":
-    m2 = json.loads(json.dumps(m2))
-    cu = json.loads(json.dumps(cu))
-    e1 = env_map(m2)
-    e2 = env_map(cu)
-    e1["MEGA_DATABASE__DB_URL"] = "postgresql://mega2:SECRET_M2_PW@postgres:5432/mega2?sslmode=disable"
-    e2["MEGA_DATABASE__DB_URL"] = "postgresql://mega2:SECRET_CU_PW@postgres:5432/mega2?sslmode=disable"
-    e1["MEGA_REDIS__URL"] = "redis://:SECRET_RD_M2@redis:6379/0"
-    e2["MEGA_REDIS__URL"] = "redis://:SECRET_RD_CU@redis:6379/0"
-    m2["environment"] = e1
-    cu["environment"] = e2
-
-m2_nm = m2.get("network_mode")
-cu_nm = cu.get("network_mode")
-if mode == "linux":
-    if m2_nm != "host" or cu_nm != "host":
-        sys.exit(f"linux network_mode mismatch: mega2={m2_nm!r} mega2-snowflake-cutover={cu_nm!r}")
-elif mode == "orbstack":
-    if m2_nm not in (None, "") or cu_nm not in (None, ""):
-        sys.exit(f"orbstack network_mode must be unset: mega2={m2_nm!r} mega2-snowflake-cutover={cu_nm!r}")
-    m2_nets = net_set(m2)
-    cu_nets = net_set(cu)
-    pg_nets = net_set(svcs["postgres"])
-    rd_nets = net_set(svcs["redis"])
-    if (not cu_nets) or cu_nets != m2_nets:
-        sys.exit(f"orbstack networks parity failed: mega2={sorted(m2_nets)} cutover={sorted(cu_nets)}")
-    if (not (cu_nets & pg_nets)) or (not (cu_nets & rd_nets)):
-        sys.exit(
-            f"orbstack cutover lacks storage network path: "
-            f"cutover={sorted(cu_nets)} postgres={sorted(pg_nets)} redis={sorted(rd_nets)}"
-        )
-else:
-    sys.exit("unknown mode: " + mode)
-
-m2_env = env_map(m2)
-cu_env = env_map(cu)
-for key in ("MEGA_DATABASE__DB_URL", "MEGA_REDIS__URL"):
-    if not m2_env.get(key) or m2_env.get(key) != cu_env.get(key):
-        sys.exit(
-            f"{key} mismatch: mega2={redact_url(m2_env.get(key))} "
-            f"mega2-snowflake-cutover={redact_url(cu_env.get(key))}"
-        )
-if m2_env.get("MEGA_SNOWFLAKE_DOMAIN") != cu_env.get("MEGA_SNOWFLAKE_DOMAIN"):
-    sys.exit(
-        f"MEGA_SNOWFLAKE_DOMAIN mismatch: mega2={m2_env.get('MEGA_SNOWFLAKE_DOMAIN')!r} "
-        f"mega2-snowflake-cutover={cu_env.get('MEGA_SNOWFLAKE_DOMAIN')!r}"
-    )
-print(f"KRD_PARITY_OK:orbstack")
-PY
-)
-RC=$?
-set -e
-test "$RC" -ne 0
-grep -qE 'lacks storage network path|networks parity failed' <<<"$OUT"
-echo "KRD_ORB_DISJOINT_NET_REJECTED_OK"
 ```
 
 **Dependencies:** `KRD-50`
 
-**Deliverables:** Inherited
+**Deliverables:** `docs/plan/plan-20261212-kubernetes-readiness.md`（本卡逐项核对结果）、`docs/plan/plan-status.md`、`docs/plan/README.md`。本卡不修改任何程序、配置或模板，保留全部实测、格式与 lint 门。
 
 **Implementation write set:** `docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
@@ -6844,7 +9272,7 @@ echo "KRD_ORB_DISJOINT_NET_REJECTED_OK"
 
 **Files likely touched:** docs/plan/plan-20261212-kubernetes-readiness.md, docs/plan/plan-status.md, docs/plan/README.md
 
-**Docs and compatibility impact:** `N/A`（OrbStack storage-only 只读静态门；双语部署文档同期交接至紧接下一卡 `KRD-52`）。
+**Docs and compatibility impact:** `N/A`（只读验证，无新增部署行为。原模板的操作说明随模板交付，KRD-52 单独复核跨平台文档一致性）。
 
 **Rollback mode:** `revert`
 
@@ -6858,11 +9286,11 @@ echo "KRD_ORB_DISJOINT_NET_REJECTED_OK"
 
 **Version increment:** `N/A`
 
-**Release boundary:** `plan release child of REL-KRD-01`
+**Release boundary:** `no-release`
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=OrbStack storage-only Compose 渲染网络连通性与 env 脱敏静态奇偶门; recovery=单提交 revert; complete=yes; self-contained=yes; AC=7/8; VER=2/8; landing=0; prod-files=0; scope=S; deps=KRD-50; writeset=序列化于 KRD-50; release=REL-KRD-01 plan child; split-from=KRD-46; exception=N/A`
+**Granularity:** `type=audit; axis=OrbStack storage-only Compose 渲染网络连通性与 env 脱敏静态奇偶门; recovery=单提交 revert; complete=yes; self-contained=yes; AC=18/20; VER=18/20; landing=0; prod-files=0; scope=S; deps=KRD-50; writeset=序列化于 KRD-50; release=no-release; split-from=KRD-46; exception=N/A`
 
 ---
 
@@ -6872,7 +9300,7 @@ echo "KRD_ORB_DISJOINT_NET_REJECTED_OK"
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** **自 `KRD-51` 拆出（`v0.21` 进一步闭环 `M20-03`、`M20-P2-1` 与 `N-3`，全面覆盖 `M10-01`..`M20-03`、`M20-P2-1` 与 `N-2`..`N-5`）。** 成对更新 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)，严格记录 `KRD-46`/`KRD-50`/`KRD-51` 的四模板割接约定：① 明确 `mega2-snowflake-cutover` 一次性割接服务与 Linux 模板下必须与 `mega2` 同设 `network_mode: host`，解析器先行剥除围栏外 HTML 注释（`_cdt_strip_unfenced_comments`）并按 CommonMark `0..3` 空格动态围栏长度跟踪与 Markdown 标题层级栈，严格绑定 `mega2-snowflake-cutover`/`postgres`/`redis` 服务标识边界（拒 `-helper`/`-exporter` 派生服务名），仅在纯 Linux 章节放行肯定 `host` 设置而拒收历史弱化与 OrbStack `host` 规定；② 明确展示并用文字解释 `x-mega2-env: &mega2-env` 锚点定义及 `<<: *mega2-env` / `*mega2-env` 锚点复用；③ 明确说明在 macOS OrbStack 下不设 `network_mode` 而令 `mega2-snowflake-cutover` 与 `mega2`、`postgres` 及 `redis` 同处共享渲染网络：拼接软换行段落并在子句检查前剥内联强调/链接（`M18-P2-1`），扩展 `host_neg_phrase_re` 对 `plus`/`同时` 及 `[`/`（`/`「` 并列否定的前瞻，兼容中文模态助动词（`必须`/`须`/`需`/`需要`/`要`/`应`/`一律`）与名词前空格（`M18-P2-2`），并拒 `In Linux only`/`仅在 Linux 上` 与 HTML 注释隐藏正句（`M18-04`/`N-5`）；④ VER1/VER2 分别严格核验英/中部署文档（零 Python `assert`），VER3/VER4/VER5/VER6 执行双语正负控（`VER6` 新增 `M18-04`/`M18-P2-1..2`/`N-5` 全套正负控）。
+**Description:** **自 `KRD-51` 拆出（`v0.21` 进一步闭环 `M20-03`、`M20-P2-1` 与 `N-3`，全面覆盖 `M10-01`..`M20-03`、`M20-P2-1` 与 `N-2`..`N-5`）。** 成对更新 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)，严格记录 `KRD-46`/`KRD-50`/`KRD-51` 的四模板割接约定：① 明确 `mega2-snowflake-cutover` 一次性割接服务与 Linux 模板下必须与 `mega2` 同设 `network_mode: host`，解析器先行剥除围栏外 HTML 注释（`_cdt_strip_unfenced_comments`）并按 CommonMark `0..3` 空格动态围栏长度跟踪与 Markdown 标题层级栈，严格绑定 `mega2-snowflake-cutover`/`postgres`/`redis` 服务标识边界（拒 `-helper`/`-exporter` 派生服务名），仅在纯 Linux 章节放行肯定 `host` 设置而拒收历史弱化与 OrbStack `host` 规定；② 明确展示并用文字解释 `x-mega2-env: &mega2-env` 锚点定义及 `<<: *mega2-env` / `*mega2-env` 锚点复用；③ 明确说明在 macOS OrbStack 下不设 `network_mode` 而令 `mega2-snowflake-cutover` 与 `mega2`、`postgres` 及 `redis` 同处共享渲染网络：拼接软换行段落并在子句检查前剥内联强调/链接（`M18-P2-1`），扩展 `host_neg_phrase_re` 对 `plus`/`同时` 及 `[`/`（`/`「` 并列否定的前瞻，兼容中文模态助动词（`必须`/`须`/`需`/`需要`/`要`/`应`/`一律`）与名词前空格（`M18-P2-2`），并拒 `In Linux only`/`仅在 Linux 上` 与 HTML 注释隐藏正句（`M18-04`/`N-5`）；④ VER1/VER2 分别严格核验英/中部署文档（零 Python `assert`），VER3/VER4/VER5/VER6 执行双语正负控（`VER6` 新增 `M18-04`/`M18-P2-1..2`/`N-5` 全套正负控）。 四个模板各自实施割接服务并先行核对 upgrade profile，网络与端点一致性分别归 `KRD-46`、`KRD-50`、`KRD-51`。本卡只读核对每份模板的共享锚点和默认命令与双语说明分别一致。两篇文档都以独立行 `service migrate --confirm-snowflake-cutover` 展示仅限新库的默认命令，旧库仍须使用已绑定上界的显式参数。 入门与配方四篇指南及 Linux 持久化验证归 KRD-59。
 
 **Out of scope:** Inherited；不改动 Compose YAML 或 Rust 源码，不修改 `plan-20261212-deploy-local.md`。
 
@@ -6894,6 +9322,16 @@ echo "KRD_ORB_DISJOINT_NET_REJECTED_OK"
 - [ ] [`docs/deployment.zh.md`](../deployment.zh.md) 在割接说明中明确记录 `*mega2-env` 共享锚点引用
 - [ ] [`docs/deployment.zh.md`](../deployment.zh.md) 在 OrbStack 割接说明中要求 `mega2-snowflake-cutover` 与 `postgres` 共享渲染网络
 - [ ] [`docs/deployment.zh.md`](../deployment.zh.md) 在 OrbStack 割接说明中要求 `mega2-snowflake-cutover` 与 `redis` 共享渲染网络
+- [ ] `linux-megaui-compose.yml` 的割接共享锚点复用关系与双语部署说明一致
+- [ ] `linux-megaui-compose.yml` 的割接默认命令与双语部署说明给出的新库命令一致
+- [ ] `linux-storage-only-compose.yml` 的割接共享锚点复用关系与双语部署说明一致
+- [ ] `linux-storage-only-compose.yml` 的割接默认命令与双语部署说明给出的新库命令一致
+- [ ] `macos-orbstack-megaui-compose.yml` 的割接共享锚点复用关系与双语部署说明一致
+- [ ] `macos-orbstack-megaui-compose.yml` 的割接默认命令与双语部署说明给出的新库命令一致
+- [ ] `macos-orbstack-storage-only-compose.yml` 的割接共享锚点复用关系与双语部署说明一致
+- [ ] `macos-orbstack-storage-only-compose.yml` 的割接默认命令与双语部署说明给出的新库命令一致
+
+
 
 **Verification:**
 
@@ -11444,6 +13882,130 @@ print("KRD52_NEG_NEGATED_ORBSTACK_NET_OK")
 PY
 ```
 
+- [ ] 逐项核对 `macos-orbstack-storage-only-compose.yml` 的锚点共享和默认命令，来源与双语说明须一致（实现卡仅跑至 `SOURCE_OK`，文档卡执行完整命令）。
+
+```bash
+set -euo pipefail
+python3 - macos-orbstack-storage-only-compose.yml <<'PY'
+from pathlib import Path
+import json, re, subprocess, sys
+src = Path(sys.argv[1])
+text = src.read_text(encoding="utf-8")
+if not re.search(r"(?m)^x-mega2-env: &mega2-env[ \t]*$", text):
+    sys.exit("missing shared anchor")
+for svc in ("mega2", "mega2-snowflake-cutover"):
+    block = re.search(r"(?m)^  "+re.escape(svc)+r":[ \t]*\n((?:    .*\n|[ \t]*\n|[ \t]*#.*\n)*)",text+"\n")
+    if not block or not re.search(r"(?m)^    environment:(?: +\*mega2-env[ \t]*$|[ \t]*\n(?:      .*\n)*?      <<: +\*mega2-env[ \t]*$)",block[1]):
+        sys.exit(svc+" missing shared environment reference")
+data=json.loads(subprocess.check_output(["docker","compose","-f",str(src),"--profile","upgrade","config","--format","json"]))
+cmd=data["services"]["mega2-snowflake-cutover"]["command"]
+if cmd != ["service","migrate","--confirm-snowflake-cutover"]:
+    sys.exit("unexpected fresh database command")
+print("SOURCE_OK",src)
+for guide in ("docs/deployment.md","docs/deployment.zh.md"):
+    docs=Path(guide).read_text(encoding="utf-8")
+    if not all(x in docs for x in ("x-mega2-env: &mega2-env","*mega2-env")):
+        sys.exit(guide+" missing shared anchor")
+    if " ".join(cmd) not in docs.splitlines():
+        sys.exit(guide+" missing fresh database command")
+print("GUIDES_OK",src)
+PY
+```
+
+- [ ] 逐项核对 `macos-orbstack-megaui-compose.yml` 的锚点共享和默认命令，来源与双语说明须一致（实现卡仅跑至 `SOURCE_OK`，文档卡执行完整命令）。
+
+```bash
+set -euo pipefail
+python3 - macos-orbstack-megaui-compose.yml <<'PY'
+from pathlib import Path
+import json, re, subprocess, sys
+src = Path(sys.argv[1])
+text = src.read_text(encoding="utf-8")
+if not re.search(r"(?m)^x-mega2-env: &mega2-env[ \t]*$", text):
+    sys.exit("missing shared anchor")
+for svc in ("mega2", "mega2-snowflake-cutover"):
+    block = re.search(r"(?m)^  "+re.escape(svc)+r":[ \t]*\n((?:    .*\n|[ \t]*\n|[ \t]*#.*\n)*)",text+"\n")
+    if not block or not re.search(r"(?m)^    environment:(?: +\*mega2-env[ \t]*$|[ \t]*\n(?:      .*\n)*?      <<: +\*mega2-env[ \t]*$)",block[1]):
+        sys.exit(svc+" missing shared environment reference")
+data=json.loads(subprocess.check_output(["docker","compose","-f",str(src),"--profile","upgrade","config","--format","json"]))
+cmd=data["services"]["mega2-snowflake-cutover"]["command"]
+if cmd != ["service","migrate","--confirm-snowflake-cutover"]:
+    sys.exit("unexpected fresh database command")
+print("SOURCE_OK",src)
+for guide in ("docs/deployment.md","docs/deployment.zh.md"):
+    docs=Path(guide).read_text(encoding="utf-8")
+    if not all(x in docs for x in ("x-mega2-env: &mega2-env","*mega2-env")):
+        sys.exit(guide+" missing shared anchor")
+    if " ".join(cmd) not in docs.splitlines():
+        sys.exit(guide+" missing fresh database command")
+print("GUIDES_OK",src)
+PY
+```
+
+- [ ] 逐项核对 `linux-storage-only-compose.yml` 的锚点共享和默认命令，来源与双语说明须一致（实现卡仅跑至 `SOURCE_OK`，文档卡执行完整命令）。
+
+```bash
+set -euo pipefail
+python3 - linux-storage-only-compose.yml <<'PY'
+from pathlib import Path
+import json, re, subprocess, sys
+src = Path(sys.argv[1])
+text = src.read_text(encoding="utf-8")
+if not re.search(r"(?m)^x-mega2-env: &mega2-env[ \t]*$", text):
+    sys.exit("missing shared anchor")
+for svc in ("mega2", "mega2-snowflake-cutover"):
+    block = re.search(r"(?m)^  "+re.escape(svc)+r":[ \t]*\n((?:    .*\n|[ \t]*\n|[ \t]*#.*\n)*)",text+"\n")
+    if not block or not re.search(r"(?m)^    environment:(?: +\*mega2-env[ \t]*$|[ \t]*\n(?:      .*\n)*?      <<: +\*mega2-env[ \t]*$)",block[1]):
+        sys.exit(svc+" missing shared environment reference")
+data=json.loads(subprocess.check_output(["docker","compose","-f",str(src),"--profile","upgrade","config","--format","json"]))
+cmd=data["services"]["mega2-snowflake-cutover"]["command"]
+if cmd != ["service","migrate","--confirm-snowflake-cutover"]:
+    sys.exit("unexpected fresh database command")
+print("SOURCE_OK",src)
+for guide in ("docs/deployment.md","docs/deployment.zh.md"):
+    docs=Path(guide).read_text(encoding="utf-8")
+    if not all(x in docs for x in ("x-mega2-env: &mega2-env","*mega2-env")):
+        sys.exit(guide+" missing shared anchor")
+    if " ".join(cmd) not in docs.splitlines():
+        sys.exit(guide+" missing fresh database command")
+print("GUIDES_OK",src)
+PY
+```
+
+- [ ] 逐项核对 `linux-megaui-compose.yml` 的锚点共享和默认命令，来源与双语说明须一致（实现卡仅跑至 `SOURCE_OK`，文档卡执行完整命令）。
+
+```bash
+set -euo pipefail
+python3 - linux-megaui-compose.yml <<'PY'
+from pathlib import Path
+import json, re, subprocess, sys
+src = Path(sys.argv[1])
+text = src.read_text(encoding="utf-8")
+if not re.search(r"(?m)^x-mega2-env: &mega2-env[ \t]*$", text):
+    sys.exit("missing shared anchor")
+for svc in ("mega2", "mega2-snowflake-cutover"):
+    block = re.search(r"(?m)^  "+re.escape(svc)+r":[ \t]*\n((?:    .*\n|[ \t]*\n|[ \t]*#.*\n)*)",text+"\n")
+    if not block or not re.search(r"(?m)^    environment:(?: +\*mega2-env[ \t]*$|[ \t]*\n(?:      .*\n)*?      <<: +\*mega2-env[ \t]*$)",block[1]):
+        sys.exit(svc+" missing shared environment reference")
+data=json.loads(subprocess.check_output(["docker","compose","-f",str(src),"--profile","upgrade","config","--format","json"]))
+cmd=data["services"]["mega2-snowflake-cutover"]["command"]
+if cmd != ["service","migrate","--confirm-snowflake-cutover"]:
+    sys.exit("unexpected fresh database command")
+print("SOURCE_OK",src)
+for guide in ("docs/deployment.md","docs/deployment.zh.md"):
+    docs=Path(guide).read_text(encoding="utf-8")
+    if not all(x in docs for x in ("x-mega2-env: &mega2-env","*mega2-env")):
+        sys.exit(guide+" missing shared anchor")
+    if " ".join(cmd) not in docs.splitlines():
+        sys.exit(guide+" missing fresh database command")
+print("GUIDES_OK",src)
+PY
+```
+
+
+
+
+
 **Dependencies:** `KRD-51`
 
 **Deliverables:** `docs/deployment.md`、`docs/deployment.zh.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
@@ -11472,7 +14034,146 @@ PY
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=docs; axis=OrbStack/Linux 四模板割接与共享锚点双语部署文档同步; recovery=单提交 revert; complete=yes; self-contained=yes; AC=10/20; VER=6/20; landing=0; prod-files=0; scope=S; deps=KRD-51; writeset=序列化于 KRD-51; release=no-release; split-from=KRD-51; exception=N/A`
+**Granularity:** `type=docs; axis=OrbStack/Linux 四模板割接与共享锚点双语部署文档同步; recovery=单提交 revert; complete=yes; self-contained=yes; AC=18/20; VER=10/20; landing=0; prod-files=0; scope=S; deps=KRD-51; writeset=序列化于 KRD-51; release=no-release; split-from=KRD-51; exception=N/A`
+
+---
+
+### Task KRD-59: 持久化指南冷启动及停机恢复
+
+**Task type:** `docs`
+
+**Lifecycle / Acceptance:** `pending` / `空`
+
+**Description:** 按 GC-05 先中文后英文。首次启动、`down` 后重新 `up`、Redis 重启/换代和旧库升级必须分开写，移除重拉镜像或重启即可恢复的错误承诺。指向同语种 deployment 的受控流程，列出全停签发者、旧 RDB 在线启 AOF 与校验、审计历史上界、显式 `service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS"`、同代再入条件及核对步骤。无可靠上界禁止恢复；切勿对待保留数据运行 `down -v`。四篇持久化覆盖示例使用相同的 `./mega2-data/mega2:/var/lib/mega2` 挂载，覆盖 `mega2`、`mega2-data-migrate` 和 `mega2-snowflake-cutover`；保留 PG、Redis 和对象存储挂载，写明宿主权限、空目录初始化与既有数据迁移差别。 本卡只改指南和账本，按下列卡内命令与人工核对步骤验证，在与真实数据隔离的独占 Linux Docker 主机上使用全局授权和清理契约。四篇指南各提取一次唯一的 `mega2-compose.persist.yml` 示例，禁止修改提取结果。四份内容字节相同后在全新临时目录逐份验证，`src="$PWD/linux-storage-only-compose.yml"`，`work=$(mktemp -d)`，`project="krd59-$(openssl rand -hex 12)"`，`overlay="$work/mega2-compose.persist.yml"`，`dc=(compose --project-directory "$work" -p "$project" -f "$src" -f "$overlay" --profile upgrade)`。核验所有渲染的宿主端口未占用，先检查同名容器、网络和卷，设置清理陷阱。使用 `POST_IMG_ID=$KRD32_IMAGE_ID`、`POST_KEY=KRD32`、`POST_TAG=$KRD32_TAG`、`export MEGA2_IMAGE="$POST_IMG_ID" MEGA2_PULL_POLICY=never`，每次启动前 `check_pin KRD32 "$POST_TAG" "$POST_IMG_ID"`。每次就绪探测使用 `curl -fsS --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:9000/readyz`，限时 180 秒。按全文档流程执行，任何缺失步骤均失败。
+
+**Out of scope:** Inherited
+
+**Current evidence:**
+
+| 事实 | 证据 |
+|---|---|
+| 现行覆盖只给应用指定宿主目录，卷迁移和割接未同步。 | `docs/quick-start.md`、`docs/quick-start.zh.md`、`docs/recipes.md`、`docs/recipes.zh.md` |
+
+**Acceptance criteria:**
+
+- [ ] 四份指南覆盖文件字节相同。
+- [ ] 两种语言的恢复链接都指向同语种 deployment。
+- [ ] 四篇均移除简单重启即可恢复的承诺。
+- [ ] 旧 RDB 切换到 AOF 的指引包含持久化验证。
+- [ ] 首次安装与旧数据宿主权限处理不同。
+- [ ] 三服务渲染后的数据挂载映射符合指定同源约束。
+- [ ] 原三类存储数据挂载完整。
+- [ ] 全新域的默认割接成功。
+- [ ] 首次应用就绪码为 200。
+- [ ] 重建后的 Redis run_id 已变化。
+- [ ] 缺失可信上界时禁止旧域割接。
+- [ ] 有界显式恢复成功。
+- [ ] 同代加入条件与运行手册一致。
+- [ ] 恢复后应用就绪码为 200。
+- [ ] 重建前写入的对象读回相同。
+- [ ] 不销毁需保留的卷。
+
+**Verification:**
+
+- [ ] 在各篇唯一的 `yaml` 围栏内以 `# mega2-compose.persist.yml` 为第一行。在同一独占 Bash 会话执行下列命令，拒绝缺失、重复及字节差异，再逐个运行 VER2–16。证据目录位于仓外，不保存含密渲染内容。
+
+```bash
+set -euo pipefail
+umask 077
+source "$PIN_ROOT/pins.sh"
+guides=(docs/quick-start.zh.md docs/quick-start.md docs/recipes.zh.md docs/recipes.md)
+examples=$(mktemp -d)
+python3 - "$examples" "${guides[@]}" <<'PY'
+import re, sys
+from pathlib import Path
+sample = None
+for i, path in enumerate(sys.argv[2:]):
+    content = Path(path).read_bytes()
+    pattern = rb"^\x60{3}yaml\n(# mega2-compose\.persist\.yml\n.*?)(?=^\x60{3}[ \t]*$)"
+    found = re.findall(pattern, content, re.M | re.S)
+    if len(found) != 1 or content.splitlines().count(b"# mega2-compose.persist.yml") != 1:
+        sys.exit("expected one persistence example in " + path)
+    if sample is not None and sample != found[0]:
+        sys.exit("overlay mismatch in " + path)
+    sample = found[0]
+    (Path(sys.argv[1]) / str(i)).write_bytes(sample)
+PY
+```
+- [ ] 用 `rg -n 'deployment(\.zh)?\.md#' "${guides[@]}"` 列出链接，逐篇解析恢复标题锚点，核验中英文目标与正文语言一致，禁止空结果。
+- [ ] `rg -n -i 'restart|reboot|recreate|pull|重启|重建|重拉' "${guides[@]}"`，结合全文核对无“仅重启即可恢复”承诺。以旧句“Redis 重启后只需重新拉取镜像并启动即可恢复”及英文对应句作对照，人工判为不通过，记录新旧判定依据。
+- [ ] 用 `rg -n -i 'RDB|AOF|appendonly|INFO persistence' "${guides[@]}"` 核对每篇旧 RDB 在线启用 AOF、验证、再切换的顺序，逐篇记行号。
+- [ ] 用 `rg -n '10001|mega2-data-migrate' "${guides[@]}"` 逐篇确认空目录初始化和已有数据授权迁移的区别。
+- [ ] 下方命令每次在独立子 shell 中执行一份，`i` 依次为 0、1、2、3，启动前用渲染结果逐服务检查 `mega2`、`mega2-data-migrate`、`mega2-snowflake-cutover` 同源绑定。保持首次渲染环境至同次 VER16，核实独占和清理条件后方可启动。
+
+```bash
+set -euo pipefail
+umask 077
+src="$PWD/linux-storage-only-compose.yml"
+work=$(mktemp -d)
+project="krd59-$(openssl rand -hex 12)"
+overlay="$work/mega2-compose.persist.yml"
+cp "$examples/${i:?}" "$overlay"
+cmp "$examples/$i" "$overlay"
+dc=(compose --project-directory "$work" -p "$project" -f "$src" -f "$overlay" --profile upgrade)
+POST_KEY=KRD32 POST_TAG="$KRD32_TAG" POST_IMG_ID="$KRD32_IMAGE_ID"
+check_pin "$POST_KEY" "$POST_TAG" "$POST_IMG_ID"
+export MEGA2_IMAGE="$POST_IMG_ID" MEGA2_PULL_POLICY=never
+check_storage() {
+  docker "${dc[@]}" config --format json | python3 -c '
+import json, sys
+from pathlib import Path
+services = json.load(sys.stdin)["services"]
+root = Path(sys.argv[1]).resolve() / "mega2-data"
+for spec in sys.argv[2:]:
+    name, subdir, dest = spec.split(":")
+    mounts = [v for v in services[name]["volumes"] if v["target"] == dest]
+    if len(mounts) != 1 or mounts[0]["type"] != "bind" or Path(mounts[0]["source"]).resolve() != root / subdir:
+        sys.exit("bad data mount for " + name)
+    print(name, "verified")
+' "$work" "$@"
+}
+check_storage mega2:mega2:/var/lib/mega2 mega2-data-migrate:mega2:/var/lib/mega2 mega2-snowflake-cutover:mega2:/var/lib/mega2
+```
+- [ ] 在同一环境执行 `check_storage postgres:postgres:/var/lib/postgresql redis:redis:/data rustfs:rustfs:/data` 比对三类原存储挂载。
+- [ ] 实启前按共用夹具契约预检并在本次独占、可丢弃的 Linux Docker 环境登记清理陷阱。全程记录资源归属，按指南初始化空目录， 连续执行以下各项并对每份示例各保留同次运行记录。`timeout 240 docker "${dc[@]}" up -d --wait --wait-timeout 180 postgres redis rustfs rustfs-init`，`docker "${dc[@]}" exec -T rustfs-init /usr/bin/rc ls local/mega2` 确认桶可访问（初始化完成后服务常驻），`run_verified "${dc[@]}" run --no-deps -T mega2-data-migrate`，`run_verified "${dc[@]}" run --no-deps -T mega2-snowflake-cutover` 须零退出。
+- [ ] 在实启同次记录中检查 `docker "${dc[@]}" up -d --no-deps mega2` 的候选身份并验证首次就绪码。 以 `cid=$(docker "${dc[@]}" ps -q mega2)` 和 `test "$(docker inspect -f '{{.Image}}' "$cid")" = "$POST_IMG_ID"` 核验镜像，按本卡 Description 和共用 HTTP 规则探测。
+- [ ] 写入并记录测试对象，`docker "${dc[@]}" stop mega2`，按全局规则停机审计并保留可信上界和 run_id，`docker "${dc[@]}" down`，重复 `timeout 240 docker "${dc[@]}" up -d --wait --wait-timeout 180 postgres redis rustfs rustfs-init`，`docker "${dc[@]}" exec -T rustfs-init /usr/bin/rc ls local/mega2` 后按首次步骤迁移属主，核对新 run_id 与原值不同。 对象写入用 `openssl rand 64 >"$work/expected"`、`docker "${dc[@]}" exec -T rustfs-init /usr/bin/rc pipe "local/mega2/$project" <"$work/expected"`，前后以 `docker "${dc[@]}" exec -T redis redis-cli INFO server` 取唯一非空 `run_id`。
+- [ ] 同次无上界默认割接必须报 `snowflake_history_bound_required`。 执行 `run_verified --expect-history-rejection "${dc[@]}" run --no-deps -T mega2-snowflake-cutover >"$work/no-bound.log" 2>&1` 须返回 0，再以 `grep -Fq snowflake_history_bound_required "$work/no-bound.log"` 核验原因。
+- [ ] 同次 `run_verified "${dc[@]}" run --no-deps -T mega2-snowflake-cutover service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS"` 在时钟越界后成功。
+- [ ] 核对四篇 `--join-snowflake-generation "$GENERATION"` 限制与同代恢复说明。
+- [ ] 同次依首次应用步骤重建并核验恢复就绪码。
+- [ ] 同次逐字节读回测试对象。 执行 `docker "${dc[@]}" exec -T rustfs-init /usr/bin/rc cat "local/mega2/$project" | cmp - "$work/expected"`。
+- [ ] 复查同次命令日志，清理前未销毁原卷，测试结束仅回收归属核实的夹具。
+
+**Dependencies:** `KRD-52`
+
+**Deliverables:** `docs/quick-start.md`、`docs/quick-start.zh.md`、`docs/recipes.md`、`docs/recipes.zh.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+
+**Implementation write set:** `docs/quick-start.md`、`docs/quick-start.zh.md`、`docs/recipes.md`、`docs/recipes.zh.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+
+**Release write set:** Inherited
+
+**Files likely touched:** docs/quick-start.md, docs/quick-start.zh.md, docs/recipes.md, docs/recipes.zh.md
+
+**Docs and compatibility impact:** `docs/quick-start.md`、`docs/quick-start.zh.md`、`docs/recipes.md`、`docs/recipes.zh.md` 同卡说明冷启动、停机恢复与入门示例限制。
+
+**Rollback mode:** `revert`
+
+**Migration and rollback:** 本地窗口内回退本卡时同步停用下游消费者，已发布后只做前滚修复。保留高水位。退回旧分配器前执行完整停机割接。
+
+**Security and privacy:** 日志不记录凭据、原始标识符或消息正文。
+
+**Performance budget:** 单轮就绪等待不超过 180 秒。
+
+**Estimated scope:** `M`（0 个生产落点，0 个生产文件）
+
+**Version increment:** `N/A`
+
+**Release boundary:** `no-release`
+
+**C/D coverage from:** `KRD-17`
+
+**Granularity:** `type=docs; axis=持久化指南冷启动及停机恢复; recovery=单提交 revert; complete=yes; self-contained=yes; AC=16/20; VER=16/20; landing=0; prod-files=0; scope=M; deps=KRD-52; writeset=序列化于 KRD-52; release=no-release; split-from=KRD-52; exception=N/A`
 
 ---
 
@@ -11654,7 +14355,7 @@ print("KRD19_APP_DSN_OK")
 PY
 ```
 
-**Dependencies:** `KRD-52`, `DEP-KRD-04`
+**Dependencies:** `KRD-59`, `DEP-KRD-04`
 
 **Deliverables:** Inherited
 
@@ -11672,7 +14373,7 @@ PY
 
 **Security and privacy:** 生产样板不再打开 dev 认证跳过开关；内部 token 仅在 Compose 内网传递。
 
-**Performance budget:** 不增加卷迁移成本（该成本归 `KRD-25`/`33`/`27`/`34`）。
+**Performance budget:** 不增加卷迁移成本（该成本归 `KRD-25`/`33`/`53`/`54`/`60`/`27`/`34`）。
 
 **Estimated scope:** `S`（1 个落点：仓库根 Compose；1 个生产/运维文件）
 
@@ -11682,7 +14383,7 @@ PY
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=Linux 根 Compose 模板 megaui 协作环境与 migrate-locked.ts 对齐; recovery=单提交 revert; complete=yes; self-contained=yes; AC=7/8; VER=7/8; landing=1; prod-files=1; scope=S; deps=KRD-52,DEP-KRD-04; writeset=序列化于 KRD-52; release=REL-KRD-01 plan child; split-from=N/A; exception=N/A`
+**Granularity:** `type=implementation; axis=Linux 根 Compose 模板 megaui 协作环境与 migrate-locked.ts 对齐; recovery=单提交 revert; complete=yes; self-contained=yes; AC=7/8; VER=7/8; landing=1; prod-files=1; scope=S; deps=KRD-59,DEP-KRD-04; writeset=序列化于 KRD-59; release=REL-KRD-01 plan child; split-from=N/A; exception=N/A`
 
 ---
 
@@ -11865,10 +14566,10 @@ print("KRD44_APP_DSN_OK")
 PY
 ```
 
-Inherited ER-04 Surface Non-Regression Gates (excluded from G-03 counts; `deploy-local.sh` unmodified):
+Inherited ER-04 Surface Non-Regression Gates (excluded from G-03 counts; `deploy-local.sh` unchanged in this card):
 - `./deploy-local.sh --self-test-gateway`
 - `./deploy-local.sh --self-test`
-- `python3 -I -B -m unittest scripts/tests/test_deploy_local_wizard.py`
+- `python3 -B -m unittest discover -s scripts/tests -p test_deploy_local_wizard.py`
 
 **Dependencies:** `KRD-19`, `DEP-KRD-04`
 
@@ -11888,7 +14589,7 @@ Inherited ER-04 Surface Non-Regression Gates (excluded from G-03 counts; `deploy
 
 **Security and privacy:** 生产样板不再打开 dev 认证跳过开关；内部 token 仅在 Compose 内网传递。
 
-**Performance budget:** 不增加卷迁移成本（该成本归 `KRD-25`/`33`/`27`/`34`）。
+**Performance budget:** 不增加卷迁移成本（该成本归 `KRD-25`/`33`/`53`/`54`/`60`/`27`/`34`）。
 
 **Estimated scope:** `S`（1 个落点：仓库根 Compose；1 个生产/运维文件）
 
@@ -11908,7 +14609,7 @@ Inherited ER-04 Surface Non-Regression Gates (excluded from G-03 counts; `deploy
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** **自 `KRD-19` 拆出，Phase 2 的测试 Compose 基础服务静态参数化卡（共存 override 与实启验证分别拆至 `KRD-45` / `KRD-48`，`M7-06` / `M8-04`）。** `self-contained: no`。依赖 `KRD-44`、`DEP-KRD-04` 与入向 `DEP-KRD-06`（`../megaui` `KUI-01..KUI-11`、`KUI-15..KUI-34` 共 31 张在冻结的 `MEGAUI_COMPOSE_BASE_SHA` 上为 `locally-accepted`）。只修改 [`docker/docker-compose.test.yml`](../../docker/docker-compose.test.yml) 的 `mega2` 与 `website-db-init`：`mega2` 使用 `${MEGA2_IMAGE:-mega2:local}` 与 `${MEGA2_PULL_POLICY:-never}`；`website-db-init` 使用 `${MEGAUI_DB_INIT_IMAGE:-megaui-db-init:local}` 与 `${MEGAUI_PULL_POLICY:-never}`，命令改为 `node --import tsx /app/packages/database/src/migrate-locked.ts`，并分别传入 `DATABASE_ADMIN_URL` 与 `DATABASE_URL`。7 项 `VER` 严格一一对应 7 项独立静态渲染配置谓词。
+**Description:** **自 `KRD-19` 拆出，Phase 2 的测试 Compose 基础服务静态参数化卡（共存 override 与实启验证分别拆至 `KRD-45` / `KRD-48`，`M7-06` / `M8-04`）。** `self-contained: yes`。依赖 `KRD-44`、`DEP-KRD-04` 与入向 `DEP-KRD-06`（`../megaui` `KUI-01..KUI-11`、`KUI-15..KUI-36` 共 33 张在冻结的 `MEGAUI_COMPOSE_BASE_SHA` 上为 `locally-accepted`）。只修改 [`docker/docker-compose.test.yml`](../../docker/docker-compose.test.yml) 的 `mega2` 与 `website-db-init`：`mega2` 使用 `${MEGA2_IMAGE:-mega2:local}` 与 `${MEGA2_PULL_POLICY:-never}`；`website-db-init` 使用 `${MEGAUI_DB_INIT_IMAGE:-megaui-db-init:local}` 与 `${MEGAUI_PULL_POLICY:-never}`，命令改为 `node --import tsx /app/packages/database/src/migrate-locked.ts`，并分别传入 `DATABASE_ADMIN_URL` 与 `DATABASE_URL`。7 项 `VER` 严格一一对应 7 项独立静态渲染配置谓词。
 
 **Out of scope:** Inherited；共存 `override.yml` 静态适配归 `KRD-45`，隔离共存栈实启与 `/readyz` 验证归 `KRD-48`；`megaui-next` 归 `KRD-35`；`megaui-collab` 归 `KRD-30`；全栈拒绝联调与 `DEP-KRD-05` 归 `KRD-36`。不修改 `../megaui` 源码与 `deploy-local.sh`。
 
@@ -11934,7 +14635,7 @@ Inherited ER-04 Surface Non-Regression Gates (excluded from G-03 counts; `deploy
 
 ```bash
 set -euo pipefail
-export MEGA2_IMAGE="${MEGA2_IMAGE:-mega2:local}"
+export MEGA2_IMAGE="local.invalid/krd28:render-probe"
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
 docker compose -f docker/docker-compose.test.yml --profile app config --format json > "$WORKDIR/cfg.json"
@@ -12047,17 +14748,30 @@ print("KRD28_APP_DSN_OK")
 PY
 ```
 
+- [ ] 非默认拉取策略渲染对照，核对完整服务映射，仅本次 config 生效。
+
+```bash
+set -euo pipefail
+MEGA2_PULL_POLICY=missing MEGAUI_PULL_POLICY=missing docker compose -f docker/docker-compose.test.yml --profile app --profile web config --format json | python3 -c '
+import json,sys
+s=json.load(sys.stdin)["services"]
+keys=["mega2", "website-db-init"]
+if {k:s[k].get("pull_policy") for k in keys} != dict.fromkeys(keys, "missing"):
+    sys.exit("pull policy mismatch")'
+```
+
+
 **Dependencies:** `KRD-44`, `DEP-KRD-04`, `DEP-KRD-06`
 
 **Deliverables:** Inherited
 
-**Implementation write set:** `docker/docker-compose.test.yml`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+**Implementation write set:** `docker/docker-compose.test.yml`、`docs/deployment.md`、`docs/deployment.zh.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
 **Release write set:** Inherited
 
-**Files likely touched:** docker/docker-compose.test.yml
+**Files likely touched:** docker/docker-compose.test.yml, docs/deployment.md, docs/deployment.zh.md
 
-**Docs and compatibility impact:** 与 `KRD-45`/`KRD-35` 一并由 `KRD-30` 成对更新 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md)。
+**Docs and compatibility impact:** 测试 Compose 的镜像参数与受锁迁移 同卡同步 `docs/deployment.md`、`docs/deployment.zh.md`。
 
 **Rollback mode:** `revert`
 
@@ -12075,7 +14789,7 @@ PY
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=测试 Compose mega2 与 website-db-init 镜像/命令/DSN 静态参数化; recovery=单提交 revert; complete=yes; self-contained=no; AC=7/8; VER=7/8; landing=1; prod-files=1; scope=S; deps=KRD-44,DEP-KRD-04,DEP-KRD-06; writeset=序列化于 KRD-44; release=REL-KRD-01 plan child; split-from=KRD-19; exception=N/A`
+**Granularity:** `type=implementation; axis=测试 Compose mega2 与 website-db-init 镜像/命令/DSN 静态参数化; recovery=单提交 revert; complete=yes; self-contained=yes; AC=7/8; VER=8/8; landing=1; prod-files=1; scope=S; deps=KRD-44,DEP-KRD-04,DEP-KRD-06; writeset=序列化于 KRD-44; release=REL-KRD-01 plan child; split-from=KRD-19; exception=N/A`
 
 ---
 
@@ -12244,17 +14958,17 @@ print("KRD45_NET_OVERRIDE_OK")
 PY
 ```
 
-**Dependencies:** `KRD-28`, `DEP-KRD-06`
+**Dependencies:** `KRD-28`, `DEP-KRD-04`, `DEP-KRD-06`
 
 **Deliverables:** Inherited
 
-**Implementation write set:** `docker/docker-compose.test.yml`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+**Implementation write set:** `docker/docker-compose.test.yml`、`docs/deployment.zh.md`、`docs/deployment.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
 **Release write set:** Inherited
 
-**Files likely touched:** docker/docker-compose.test.yml
+**Files likely touched:** docker/docker-compose.test.yml, docs/deployment.zh.md, docs/deployment.md
 
-**Docs and compatibility impact:** 测试 Compose 共存 override 静态配置到位，成对 `docs/deployment.{md,zh.md}` 说明归 `KRD-30`。
+**Docs and compatibility impact:** 在 `docs/deployment.zh.md`、`docs/deployment.md` 同步测试 Compose 共存所需端口、网络名和 Redis 库的静态覆盖方式。
 
 **Rollback mode:** `revert`
 
@@ -12272,7 +14986,7 @@ PY
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=测试 Compose 共存 override.yml 静态合并契约; recovery=单提交 revert; complete=yes; self-contained=no; AC=6/8; VER=6/8; landing=1; prod-files=1; scope=S; deps=KRD-28,DEP-KRD-06; writeset=序列化于 KRD-28; release=REL-KRD-01 plan child; split-from=KRD-28; exception=N/A`
+**Granularity:** `type=implementation; axis=测试 Compose 共存 override.yml 静态合并契约; recovery=单提交 revert; complete=yes; self-contained=yes; AC=6/8; VER=6/8; landing=1; prod-files=1; scope=S; deps=KRD-28,DEP-KRD-04,DEP-KRD-06; writeset=序列化于 KRD-28; release=REL-KRD-01 plan child; split-from=KRD-28; exception=N/A`
 
 ---
 
@@ -12282,7 +14996,7 @@ PY
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** **自 `KRD-45` 拆出（闭环 `M8-04` 静态/实启解耦与 `X14-04`/`X15-04`/`N-4` 跨仓封签与同胞历史核验）。** `self-contained: no`。依赖 `KRD-45` 与 `DEP-KRD-06`。在默认测试栈保持在线状态下，使用唯一 `RUN_ID`、`WORKDIR="$(mktemp -d)"` + `$WORKDIR/override.yml` 及容器+卷+网络五项 `test -z` 预检先于 `COMPOSE_OWNED=1` 启动共存隔离栈，启动前即校验双仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256`、`website-db-init` 镜像标签及同胞 `../megaui` `megaui_plan_base..KUI-28` 全部 31 笔带 `gpgsig` + `Signed-off-by` + `<KUI-xx>` 主题签名提交链，启动后核验 `mega2` 与 `website-db-init` 运行容器 `.Image`/OCI 标签、`website-db-init` 执行 `migrate-locked.ts` 退出码为 `0`，以及 `mega2` 动态宿主机端口 `/readyz` 返回精确 `200`（明确检验 `READY=1` 与 `test "$code" = "200"`，零 `FLUSHDB`）。
+**Description:** **自 `KRD-45` 拆出（闭环 `M8-04` 静态/实启解耦与 `X14-04`/`X15-04`/`N-4` 跨仓封签与同胞历史核验）。** `self-contained: yes`。依赖 `KRD-45` 与 `DEP-KRD-06`。在默认测试栈保持在线状态下，使用唯一 `RUN_ID`、`WORKDIR="$(mktemp -d)"` + `$WORKDIR/override.yml` 及容器+卷+网络五项 `test -z` 预检先于 `LEASE_STARTED=1` 启动共存隔离栈，启动前即校验双仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256`、`website-db-init` 镜像标签及同胞 `../megaui` `megaui_plan_base..KUI-28` 全部 33 笔带 `gpgsig` + `Signed-off-by` + `<KUI-xx>` 主题签名提交链，启动后核验 `mega2` 与 `website-db-init` 运行容器 `.Image`/OCI 标签、`website-db-init` 执行 `migrate-locked.ts` 退出码为 `0`，以及 `mega2` 动态宿主机端口 `/readyz` 返回精确 `200`（明确检验 `READY=1` 与 `test "$code" = "200"`，零 `FLUSHDB`）。
 
 **Out of scope:** Inherited；`$WORKDIR/override.yml` 静态合并契约归 `KRD-45`；`megaui-next` 归 `KRD-35`；`megaui-collab` 归 `KRD-30`；全栈拒绝联调与 `DEP-KRD-05` 归 `KRD-36`。
 
@@ -12294,7 +15008,7 @@ PY
 
 **Acceptance criteria:**
 
-- [ ] 共存隔离栈在置 `COMPOSE_OWNED=1` 前执行容器、卷与网络五项 `test -z` 预检并仅在持有所有权时清理
+- [ ] 共存隔离栈在置 `LEASE_STARTED=1` 前执行容器、卷与网络五项 `test -z` 预检并仅在持有所有权时清理
 - [ ] 隔离共存栈运行时 `mega2` 容器 `.Image` ID 等于 `$MEGA2_IMAGE` 镜像 `.Id`
 - [ ] 隔离共存栈运行时 `website-db-init` 容器 `.Image` ID 等于 `$MEGAUI_DB_INIT_IMAGE` 镜像 `.Id`
 - [ ] 共存隔离栈中 `website-db-init` 一次性容器执行 `migrate-locked.ts` 退出码为 `0`
@@ -12302,25 +15016,262 @@ PY
 
 **Verification:**
 
-- [ ] 共存隔离栈启动并校验 `mega2` 容器 `.Image` 等于 `$MEGA2_IMAGE` `.Id`（五项预检先于 `COMPOSE_OWNED=1`）：
+- [ ] 共存隔离栈启动并校验 `mega2` 容器 `.Image` 等于 `$MEGA2_IMAGE` `.Id`（五项预检先于 `LEASE_STARTED=1`）：
 
 ```bash
 set -euo pipefail
-export MEGA2_IMAGE="${MEGA2_IMAGE:-mega2-krd25-check}"
+export MEGA2_IMAGE="${KRD32_IMAGE_ID:?}" MEGA2_PULL_POLICY=never
+check_pin KRD32 "$KRD32_TAG" "$KRD32_IMAGE_ID"
+test "${KRD32_IMAGE_ID:?KRD-32 frozen image ID required}" = "$(docker image inspect -f '{{.Id}}' "$KRD32_TAG")"
+test "$(docker image inspect -f '{{.Id}}' "$MEGA2_IMAGE")" = "$KRD32_IMAGE_ID"
+export MEGA2_IMAGE="$KRD32_IMAGE_ID"
+export MEGAUI_PULL_POLICY=never
+test -n "${MEGAUI_DB_INIT_IMAGE:-}"
+test -n "${DEP_KUI_05_HANDOFF_FILE:-}"
+test -f "${DEP_KUI_05_HANDOFF_FILE}"
+test -n "${DEP_KUI_05_BUNDLE_SHA256:-}"
+python3 - <<'PY'
+import hashlib, json, os, re, subprocess, sys
+from pathlib import Path
+
+EXPECTED_KUI_PREREQ_ORDER = (
+    "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
+    "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-32",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
+)
+EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
+
+def outside_file_raw(raw_path, label, root, *, must_exist=True):
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        sys.exit(label + " path is required")
+    p_in = Path(raw_path.strip())
+    if not p_in.is_absolute():
+        sys.exit(label + " must be absolute path: " + raw_path)
+    p = p_in.resolve()
+    if p.is_relative_to(root):
+        sys.exit(label + " must reside outside repo cwd")
+    peer_repo = root.parent / ("megaui" if root.name == "mega2" else "mega2")
+    if peer_repo.is_dir() and p.is_relative_to(peer_repo.resolve()):
+        sys.exit(label + " must reside outside peer repo")
+    if must_exist and not p.is_file():
+        sys.exit(label + " file not found: " + str(p))
+    return p
+
+def has_valid_final_sob(msg_body):
+    raw_lines = msg_body.splitlines()
+    if raw_lines and all(ln == "" or ln.startswith("    ") for ln in raw_lines):
+        lines = [ln[4:] if ln.startswith("    ") else "" for ln in raw_lines]
+    else:
+        lines = raw_lines
+    paras = []
+    cur = []
+    for ln in lines:
+        if not ln.strip():
+            if cur:
+                paras.append(cur)
+                cur = []
+        else:
+            cur.append(ln.rstrip())
+    if cur:
+        paras.append(cur)
+    if len(paras) < 2:
+        return False
+    last_para = paras[-1]
+    trailer_re = re.compile(r"^[A-Za-z0-9-]+:[ \t]+\S")
+    cont_re = re.compile(r"^[ \t]+\S")
+    if not trailer_re.match(last_para[0]):
+        return False
+    trailers = []
+    for ln in last_para:
+        if trailer_re.match(ln):
+            trailers.append(ln)
+        elif cont_re.match(ln) and trailers:
+            trailers[-1] = trailers[-1] + " " + ln.strip()
+        else:
+            return False
+    sob_re = re.compile(r"^Signed-off-by:[ \t]+\S(?:.*\S)?[ \t]+<[^<>\s@]+@[^<>\s@]+>$")
+    return any(sob_re.fullmatch(t) for t in trailers)
+
+def compute_dep_kui_05_bundle_sha(plan_base, bsha, imgs, pcommits, gov_sha=""):
+    core = {
+        "handoff_id": "DEP-KUI-05",
+        "megaui_plan_base": plan_base,
+        "megaui_compose_base_sha": bsha,
+        "megaui_pull_policy": "never",
+        "governance_commit": gov_sha,
+        "images": {
+            "megaui": imgs["megaui"],
+            "megaui-collab": imgs["megaui-collab"],
+            "megaui-db-init": imgs["megaui-db-init"],
+        },
+        "prereq_commits": {pid: pcommits[pid] for pid in sorted(pcommits)},
+    }
+    return hashlib.sha256(json.dumps(core, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+def load_and_verify_dep_kui_05_handoff(root):
+    if os.environ.get("MEGAUI_PULL_POLICY", "").strip() != "never":
+        sys.exit("MEGAUI_PULL_POLICY must equal never")
+    env_bsha = os.environ.get("DEP_KUI_05_BUNDLE_SHA256", "").strip()
+    if re.fullmatch(r"[0-9a-f]{64}", env_bsha) is None:
+        sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 missing or invalid 64-hex: {env_bsha!r}")
+    hp = outside_file_raw(os.environ.get("DEP_KUI_05_HANDOFF_FILE", ""), "DEP_KUI_05_HANDOFF_FILE", root)
+    data = json.loads(hp.read_text(encoding="utf-8"))
+    if data.get("handoff_id") != "DEP-KUI-05":
+        sys.exit("handoff_id must equal DEP-KUI-05")
+    if data.get("megaui_pull_policy") != "never":
+        sys.exit("handoff megaui_pull_policy must equal never")
+    pbase = str(data.get("megaui_plan_base", "")).strip()
+    if re.fullmatch(r"[0-9a-f]{40}", pbase) is None or pbase == "0" * 40:
+        sys.exit(f"invalid handoff megaui_plan_base: {pbase!r}")
+    bsha = str(data.get("megaui_compose_base_sha", "")).strip()
+    if re.fullmatch(r"[0-9a-f]{40}", bsha) is None or bsha == "0" * 40 or bsha == pbase:
+        sys.exit(f"invalid handoff megaui_compose_base_sha: {bsha!r}")
+    gov_sha = str(data.get("governance_commit", "")).strip()
+    if gov_sha and (re.fullmatch(r"[0-9a-f]{40}", gov_sha) is None or gov_sha == "0" * 40 or gov_sha in (pbase, bsha)):
+        sys.exit(f"invalid handoff governance_commit: {gov_sha!r}")
+    imgs = data.get("images")
+    if not isinstance(imgs, dict) or set(imgs) != {"megaui", "megaui-collab", "megaui-db-init"}:
+        sys.exit("handoff images must contain exact 3 megaui roles")
+    if len(set(imgs.values())) != 3:
+        sys.exit("handoff images must be pairwise distinct")
+    for role, img_id in imgs.items():
+        if not isinstance(img_id, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", img_id) is None:
+            sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
+    pcommits = data.get("prereq_commits")
+    if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
+        sys.exit("handoff prereq_commits must cover exact 33 KUI prereqs")
+    seen_p = set()
+    for pid, csha in pcommits.items():
+        if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
+            sys.exit(f"invalid/duplicate handoff prereq commit for {pid}: {csha!r}")
+        seen_p.add(csha)
+    if pcommits["KUI-28"] != bsha:
+        sys.exit("handoff prereq_commits['KUI-28'] must equal megaui_compose_base_sha")
+    want_bundle = compute_dep_kui_05_bundle_sha(pbase, bsha, imgs, pcommits, gov_sha)
+    if str(data.get("handoff_bundle_sha256", "")).strip() != want_bundle:
+        sys.exit("DEP_KUI_05_HANDOFF_FILE handoff_bundle_sha256 digest mismatch")
+    if want_bundle != env_bsha:
+        sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 mismatch: env={env_bsha} file={want_bundle}")
+    return data, pbase, bsha, imgs, pcommits, want_bundle
+
+def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha=""):
+    def check_landing(commit, files):
+        def vcs(*args):
+            return subprocess.check_output(["libra", "--no-pager", *args], cwd=str(megaui_repo), text=True)
+        hdr, sep, body = vcs("log", "-n", "1", "--pretty=raw", commit).partition("\n\n")
+        pp = re.findall(r"(?m)^parent ([0-9a-f]{40})$", hdr)
+        if len(pp) != 1 or not sep or not re.search(r"(?m)^gpgsig \S", hdr) or not has_valid_final_sob(body):
+            sys.exit("megaui landing signature, parent or DCO mismatch")
+        if set(vcs("diff", "--name-only", pp[0], commit).splitlines()) != files:
+            sys.exit("megaui landing write set mismatch")
+        return pp[0]
+    docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
+    if gov_sha:
+        if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
+            sys.exit("plan-long commit does not follow landing")
+    check_landing(landing, docs)
+    if not megaui_repo.is_dir():
+        sys.exit(f"missing sibling megaui repo: {megaui_repo}")
+    if subprocess.check_output(["libra", "rev-parse", "--no-pager", "--verify", pbase + "^{commit}"], cwd=str(megaui_repo), text=True).strip() != pbase:
+        sys.exit(f"megaui plan_base {pbase} unresolvable in sibling repo")
+    if subprocess.check_output(["libra", "rev-parse", "--no-pager", "--verify", bsha + "^{commit}"], cwd=str(megaui_repo), text=True).strip() != bsha:
+        sys.exit(f"megaui base {bsha} unresolvable in sibling repo")
+    if subprocess.check_output(["libra", "merge-base", "--no-pager", pbase, bsha], cwd=str(megaui_repo), text=True).strip() != pbase:
+        sys.exit(f"megaui plan_base {pbase} is not an ancestor of {bsha}")
+    revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{pbase}..{bsha}"], cwd=str(megaui_repo), text=True).splitlines() if ln.strip()]
+    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + (1 if gov_sha else 0)
+    if len(revs) != exp_cnt or revs[-1] != bsha:
+        sys.exit(f"megaui {pbase}..{bsha} commit count/tail mismatch: count={len(revs)} expected={exp_cnt}")
+    found = {}
+    for idx, csha in enumerate(revs):
+        raw_log = subprocess.check_output(["libra", "log", "-n", "1", "--no-pager", "--pretty=raw", csha], cwd=str(megaui_repo), text=True)
+        if "\n\n" not in raw_log:
+            sys.exit(f"megaui commit {csha} missing message body")
+        header, msg_body = raw_log.split("\n\n", 1)
+        parents = [ln.split()[1] for ln in header.splitlines() if ln.startswith("parent ") and len(ln.split()) == 2]
+        want_parent = pbase if idx == 0 else revs[idx - 1]
+        if parents != [want_parent]:
+            sys.exit(f"megaui commit {csha} parent mismatch: got={parents} want={[want_parent]}")
+        if not re.search(r"(?m)^gpgsig \S", header):
+            sys.exit(f"megaui commit {csha} missing gpgsig")
+        if not has_valid_final_sob(msg_body):
+            sys.exit(f"megaui commit {csha} missing valid final Signed-off-by trailer")
+        body_lines = [ln[4:] if ln.startswith("    ") else "" for ln in msg_body.splitlines()] if msg_body.splitlines() and all(ln == "" or ln.startswith("    ") for ln in msg_body.splitlines()) else msg_body.splitlines()
+        subj = next((ln.strip() for ln in body_lines if ln.strip()), "")
+        hits = re.findall(r"(?<![A-Z0-9-])KUI-\d{2}(?![A-Z0-9-])", subj)
+        if gov_sha and idx == 0:
+            if csha != gov_sha:
+                sys.exit(f"megaui governance commit mismatch: got={csha} want={gov_sha}")
+            if hits:
+                sys.exit(f"megaui governance commit {csha} must not carry KUI task ID: {hits}")
+            touched = [n.strip() for n in subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines() if n.strip()]
+            if touched != ["docs/plan/plan-long.md"]:
+                sys.exit(f"megaui governance commit {csha} must touch exact docs/plan/plan-long.md: {touched}")
+            continue
+        want_pid = EXPECTED_KUI_PREREQ_ORDER[idx - (1 if gov_sha else 0)]
+        if hits != [want_pid]:
+            sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
+        if want_pid == "KUI-28":
+            handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+            handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
+            if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
+                sys.exit("KUI-28 must only change the exact three plan documents")
+        if pcommits is not None and pcommits.get(want_pid) != csha:
+            sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
+        found[want_pid] = csha
+    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-28") != bsha:
+        sys.exit("megaui prereq history incomplete")
+    return found
+
+def inspect_megaui_image_identity(env_key, role, imgs, bsha):
+    env_val = os.environ.get(env_key, "").strip()
+    if env_val != imgs[role]:
+        sys.exit(f"{env_key} ({env_val!r}) != frozen handoff image for {role} ({imgs[role]!r})")
+    want_str = f"{imgs[role]}|{role}|{bsha}"
+    img_info = subprocess.check_output(
+        ["docker", "image", "inspect", "-f", '{{.Id}}|{{index .Config.Labels "ai.gitmega.image.role"}}|{{index .Config.Labels "org.opencontainers.image.revision"}}', env_val],
+        text=True,
+    ).strip()
+    if img_info != want_str:
+        sys.exit(f"{env_key} image identity mismatch: {img_info!r} != {want_str!r}")
+    return want_str
+
+repo_root = Path.cwd().resolve()
+data, pbase, bsha, imgs, pcommits, _ = load_and_verify_dep_kui_05_handoff(repo_root)
+megaui_repo = Path(os.environ.get("MEGAUI_REPO_DIR", str(repo_root.parent / "megaui"))).resolve()
+verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, str(data.get("governance_commit", "")).strip())
+inspect_megaui_image_identity("MEGAUI_DB_INIT_IMAGE", "megaui-db-init", imgs, bsha)
+PY
 export MEGA2_PULL_POLICY=never
 export MEGAUI_PULL_POLICY=never
-docker compose -f docker/docker-compose.test.yml up -d --wait postgres redis
+test "${MEGA2_IT_PROJECT:?dedicated baseline}" != mega2-it
+for dep in postgres redis; do
+  test "$(docker compose -p "$MEGA2_IT_PROJECT" -f docker/docker-compose.test.yml ps --status running --services "$dep")" = "$dep"
+done
 RUN_ID="$$-$(date +%s)-$RANDOM"
 PROJ="krd48-m2img-${RUN_ID}"
 WORKDIR="$(mktemp -d)"
-COMPOSE_OWNED=0
+LEASE_STARTED=0
 cleanup() {
-  if [ "${COMPOSE_OWNED:-0}" -eq 1 ]; then
-    docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" --profile app down -v --remove-orphans >/dev/null 2>&1 || true
+  local rc=$?
+  trap - EXIT
+  trap '' INT HUP TERM
+  if [ "$LEASE_STARTED" = 1 ] && [ ! -f "$WORKDIR/closed" ]; then
+    python3 "$PIN_ROOT/krd-compose.py" finish "$PROJ" "$WORKDIR" || exit 1
   fi
-  rm -rf "$WORKDIR"
+  rm -rf "$WORKDIR" || exit 1
+  exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+
+
+
+
+
+
 cat > "$WORKDIR/override.yml" <<YAML
 services:
   postgres:
@@ -12348,9 +15299,12 @@ test -z "$EXISTING_VOLS"
 test -z "$EXISTING_VOL_NAMES"
 test -z "$EXISTING_NETS"
 test -z "$EXISTING_NAMED_NETS"
-COMPOSE_OWNED=1
-docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" up -d --wait postgres redis rustfs rustfs-init
-docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" --profile app up -d mega2-data-migrate mega2
+python3 "$PIN_ROOT/krd-compose.py" prepare "$PROJ" "$WORKDIR"
+LEASE_STARTED=1
+docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" -f "$WORKDIR/lease.json" up -d --wait postgres redis rustfs rustfs-init
+python3 "$PIN_ROOT/krd-compose.py" record "$PROJ" "$WORKDIR"
+docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" -f "$WORKDIR/lease.json" --profile app up -d mega2-data-migrate mega2
+python3 "$PIN_ROOT/krd-compose.py" record "$PROJ" "$WORKDIR"
 python3 - "$PROJ" "$WORKDIR/override.yml" <<'PY'
 import os, subprocess, sys
 base = ["docker", "compose", "-p", sys.argv[1], "-f", "docker/docker-compose.test.yml", "-f", sys.argv[2]]
@@ -12363,7 +15317,7 @@ print("KRD48_MEGA2_LIVE_IMG_OK")
 PY
 ```
 
-- [ ] 共存隔离栈启动并校验 `website-db-init` 容器 `.Image`、OCI role/revision 与仓外 `DEP_KUI_05_HANDOFF_FILE` 一致（五项预检先于 `COMPOSE_OWNED=1`）：
+- [ ] 共存隔离栈启动并校验 `website-db-init` 容器 `.Image`、OCI role/revision 与仓外 `DEP_KUI_05_HANDOFF_FILE` 一致（五项预检先于 `LEASE_STARTED=1`）：
 
 ```bash
 set -euo pipefail
@@ -12379,7 +15333,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -12481,7 +15435,7 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 31 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 33 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
@@ -12497,6 +15451,22 @@ def load_and_verify_dep_kui_05_handoff(root):
     return data, pbase, bsha, imgs, pcommits, want_bundle
 
 def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha=""):
+    def check_landing(commit, files):
+        def vcs(*args):
+            return subprocess.check_output(["libra", "--no-pager", *args], cwd=str(megaui_repo), text=True)
+        hdr, sep, body = vcs("log", "-n", "1", "--pretty=raw", commit).partition("\n\n")
+        pp = re.findall(r"(?m)^parent ([0-9a-f]{40})$", hdr)
+        if len(pp) != 1 or not sep or not re.search(r"(?m)^gpgsig \S", hdr) or not has_valid_final_sob(body):
+            sys.exit("megaui landing signature, parent or DCO mismatch")
+        if set(vcs("diff", "--name-only", pp[0], commit).splitlines()) != files:
+            sys.exit("megaui landing write set mismatch")
+        return pp[0]
+    docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
+    if gov_sha:
+        if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
+            sys.exit("plan-long commit does not follow landing")
+    check_landing(landing, docs)
     if not megaui_repo.is_dir():
         sys.exit(f"missing sibling megaui repo: {megaui_repo}")
     if subprocess.check_output(["libra", "rev-parse", "--no-pager", "--verify", pbase + "^{commit}"], cwd=str(megaui_repo), text=True).strip() != pbase:
@@ -12519,7 +15489,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
         want_parent = pbase if idx == 0 else revs[idx - 1]
         if parents != [want_parent]:
             sys.exit(f"megaui commit {csha} parent mismatch: got={parents} want={[want_parent]}")
-        if not re.search(r"(?m)^gpgsig ", header):
+        if not re.search(r"(?m)^gpgsig \S", header):
             sys.exit(f"megaui commit {csha} missing gpgsig")
         if not has_valid_final_sob(msg_body):
             sys.exit(f"megaui commit {csha} missing valid final Signed-off-by trailer")
@@ -12536,8 +15506,13 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                 sys.exit(f"megaui governance commit {csha} must touch exact docs/plan/plan-long.md: {touched}")
             continue
         want_pid = EXPECTED_KUI_PREREQ_ORDER[idx - (1 if gov_sha else 0)]
-        if len(set(hits)) != 1 or hits[0] != want_pid:
+        if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
+        if want_pid == "KUI-28":
+            handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+            handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
+            if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
+                sys.exit("KUI-28 must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
@@ -12564,18 +15539,33 @@ megaui_repo = Path(os.environ.get("MEGAUI_REPO_DIR", str(repo_root.parent / "meg
 verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, str(data.get("governance_commit", "")).strip())
 inspect_megaui_image_identity("MEGAUI_DB_INIT_IMAGE", "megaui-db-init", imgs, bsha)
 PY
-docker compose -f docker/docker-compose.test.yml up -d --wait postgres redis
+test "${MEGA2_IT_PROJECT:?dedicated baseline}" != mega2-it
+for dep in postgres redis; do
+  test "$(docker compose -p "$MEGA2_IT_PROJECT" -f docker/docker-compose.test.yml ps --status running --services "$dep")" = "$dep"
+done
 RUN_ID="$$-$(date +%s)-$RANDOM"
 PROJ="krd48-dbiimg-${RUN_ID}"
 WORKDIR="$(mktemp -d)"
-COMPOSE_OWNED=0
+LEASE_STARTED=0
 cleanup() {
-  if [ "${COMPOSE_OWNED:-0}" -eq 1 ]; then
-    docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" --profile web down -v --remove-orphans >/dev/null 2>&1 || true
+  local rc=$?
+  trap - EXIT
+  trap '' INT HUP TERM
+  if [ "$LEASE_STARTED" = 1 ] && [ ! -f "$WORKDIR/closed" ]; then
+    python3 "$PIN_ROOT/krd-compose.py" finish "$PROJ" "$WORKDIR" || exit 1
   fi
-  rm -rf "$WORKDIR"
+  rm -rf "$WORKDIR" || exit 1
+  exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+
+
+
+
+
+
 cat > "$WORKDIR/override.yml" <<YAML
 services:
   postgres:
@@ -12598,9 +15588,12 @@ test -z "$EXISTING_VOLS"
 test -z "$EXISTING_VOL_NAMES"
 test -z "$EXISTING_NETS"
 test -z "$EXISTING_NAMED_NETS"
-COMPOSE_OWNED=1
-docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" up -d --wait postgres
-docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" --profile web up -d website-db-init
+python3 "$PIN_ROOT/krd-compose.py" prepare "$PROJ" "$WORKDIR"
+LEASE_STARTED=1
+docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" -f "$WORKDIR/lease.json" up -d --wait postgres
+python3 "$PIN_ROOT/krd-compose.py" record "$PROJ" "$WORKDIR"
+docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" -f "$WORKDIR/lease.json" --profile web up -d website-db-init
+python3 "$PIN_ROOT/krd-compose.py" record "$PROJ" "$WORKDIR"
 python3 - "$PROJ" "$WORKDIR/override.yml" <<'PY'
 import hashlib, json, os, re, subprocess, sys
 from pathlib import Path
@@ -12608,7 +15601,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -12710,7 +15703,7 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 31 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 33 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
@@ -12726,6 +15719,22 @@ def load_and_verify_dep_kui_05_handoff(root):
     return data, pbase, bsha, imgs, pcommits, want_bundle
 
 def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha=""):
+    def check_landing(commit, files):
+        def vcs(*args):
+            return subprocess.check_output(["libra", "--no-pager", *args], cwd=str(megaui_repo), text=True)
+        hdr, sep, body = vcs("log", "-n", "1", "--pretty=raw", commit).partition("\n\n")
+        pp = re.findall(r"(?m)^parent ([0-9a-f]{40})$", hdr)
+        if len(pp) != 1 or not sep or not re.search(r"(?m)^gpgsig \S", hdr) or not has_valid_final_sob(body):
+            sys.exit("megaui landing signature, parent or DCO mismatch")
+        if set(vcs("diff", "--name-only", pp[0], commit).splitlines()) != files:
+            sys.exit("megaui landing write set mismatch")
+        return pp[0]
+    docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
+    if gov_sha:
+        if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
+            sys.exit("plan-long commit does not follow landing")
+    check_landing(landing, docs)
     if not megaui_repo.is_dir():
         sys.exit(f"missing sibling megaui repo: {megaui_repo}")
     if subprocess.check_output(["libra", "rev-parse", "--no-pager", "--verify", pbase + "^{commit}"], cwd=str(megaui_repo), text=True).strip() != pbase:
@@ -12748,7 +15757,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
         want_parent = pbase if idx == 0 else revs[idx - 1]
         if parents != [want_parent]:
             sys.exit(f"megaui commit {csha} parent mismatch: got={parents} want={[want_parent]}")
-        if not re.search(r"(?m)^gpgsig ", header):
+        if not re.search(r"(?m)^gpgsig \S", header):
             sys.exit(f"megaui commit {csha} missing gpgsig")
         if not has_valid_final_sob(msg_body):
             sys.exit(f"megaui commit {csha} missing valid final Signed-off-by trailer")
@@ -12765,8 +15774,13 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                 sys.exit(f"megaui governance commit {csha} must touch exact docs/plan/plan-long.md: {touched}")
             continue
         want_pid = EXPECTED_KUI_PREREQ_ORDER[idx - (1 if gov_sha else 0)]
-        if len(set(hits)) != 1 or hits[0] != want_pid:
+        if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
+        if want_pid == "KUI-28":
+            handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+            handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
+            if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
+                sys.exit("KUI-28 must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
@@ -12825,7 +15839,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -12927,7 +15941,7 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 31 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 33 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
@@ -12943,6 +15957,22 @@ def load_and_verify_dep_kui_05_handoff(root):
     return data, pbase, bsha, imgs, pcommits, want_bundle
 
 def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha=""):
+    def check_landing(commit, files):
+        def vcs(*args):
+            return subprocess.check_output(["libra", "--no-pager", *args], cwd=str(megaui_repo), text=True)
+        hdr, sep, body = vcs("log", "-n", "1", "--pretty=raw", commit).partition("\n\n")
+        pp = re.findall(r"(?m)^parent ([0-9a-f]{40})$", hdr)
+        if len(pp) != 1 or not sep or not re.search(r"(?m)^gpgsig \S", hdr) or not has_valid_final_sob(body):
+            sys.exit("megaui landing signature, parent or DCO mismatch")
+        if set(vcs("diff", "--name-only", pp[0], commit).splitlines()) != files:
+            sys.exit("megaui landing write set mismatch")
+        return pp[0]
+    docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
+    if gov_sha:
+        if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
+            sys.exit("plan-long commit does not follow landing")
+    check_landing(landing, docs)
     if not megaui_repo.is_dir():
         sys.exit(f"missing sibling megaui repo: {megaui_repo}")
     if subprocess.check_output(["libra", "rev-parse", "--no-pager", "--verify", pbase + "^{commit}"], cwd=str(megaui_repo), text=True).strip() != pbase:
@@ -12965,7 +15995,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
         want_parent = pbase if idx == 0 else revs[idx - 1]
         if parents != [want_parent]:
             sys.exit(f"megaui commit {csha} parent mismatch: got={parents} want={[want_parent]}")
-        if not re.search(r"(?m)^gpgsig ", header):
+        if not re.search(r"(?m)^gpgsig \S", header):
             sys.exit(f"megaui commit {csha} missing gpgsig")
         if not has_valid_final_sob(msg_body):
             sys.exit(f"megaui commit {csha} missing valid final Signed-off-by trailer")
@@ -12982,8 +16012,13 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                 sys.exit(f"megaui governance commit {csha} must touch exact docs/plan/plan-long.md: {touched}")
             continue
         want_pid = EXPECTED_KUI_PREREQ_ORDER[idx - (1 if gov_sha else 0)]
-        if len(set(hits)) != 1 or hits[0] != want_pid:
+        if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
+        if want_pid == "KUI-28":
+            handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+            handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
+            if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
+                sys.exit("KUI-28 must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
@@ -13010,18 +16045,33 @@ megaui_repo = Path(os.environ.get("MEGAUI_REPO_DIR", str(repo_root.parent / "meg
 verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, str(data.get("governance_commit", "")).strip())
 inspect_megaui_image_identity("MEGAUI_DB_INIT_IMAGE", "megaui-db-init", imgs, bsha)
 PY
-docker compose -f docker/docker-compose.test.yml up -d --wait postgres redis
+test "${MEGA2_IT_PROJECT:?dedicated baseline}" != mega2-it
+for dep in postgres redis; do
+  test "$(docker compose -p "$MEGA2_IT_PROJECT" -f docker/docker-compose.test.yml ps --status running --services "$dep")" = "$dep"
+done
 RUN_ID="$$-$(date +%s)-$RANDOM"
 PROJ="krd48-dbinit-${RUN_ID}"
 WORKDIR="$(mktemp -d)"
-COMPOSE_OWNED=0
+LEASE_STARTED=0
 cleanup() {
-  if [ "${COMPOSE_OWNED:-0}" -eq 1 ]; then
-    docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" --profile web down -v --remove-orphans >/dev/null 2>&1 || true
+  local rc=$?
+  trap - EXIT
+  trap '' INT HUP TERM
+  if [ "$LEASE_STARTED" = 1 ] && [ ! -f "$WORKDIR/closed" ]; then
+    python3 "$PIN_ROOT/krd-compose.py" finish "$PROJ" "$WORKDIR" || exit 1
   fi
-  rm -rf "$WORKDIR"
+  rm -rf "$WORKDIR" || exit 1
+  exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+
+
+
+
+
+
 cat > "$WORKDIR/override.yml" <<YAML
 services:
   postgres:
@@ -13044,9 +16094,12 @@ test -z "$EXISTING_VOLS"
 test -z "$EXISTING_VOL_NAMES"
 test -z "$EXISTING_NETS"
 test -z "$EXISTING_NAMED_NETS"
-COMPOSE_OWNED=1
-docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" up -d --wait postgres
-docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" --profile web up -d website-db-init
+python3 "$PIN_ROOT/krd-compose.py" prepare "$PROJ" "$WORKDIR"
+LEASE_STARTED=1
+docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" -f "$WORKDIR/lease.json" up -d --wait postgres
+python3 "$PIN_ROOT/krd-compose.py" record "$PROJ" "$WORKDIR"
+docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" -f "$WORKDIR/lease.json" --profile web up -d website-db-init
+python3 "$PIN_ROOT/krd-compose.py" record "$PROJ" "$WORKDIR"
 python3 - "$PROJ" "$WORKDIR/override.yml" <<'PY'
 import hashlib, json, os, re, subprocess, sys
 from pathlib import Path
@@ -13054,7 +16107,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -13156,7 +16209,7 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 31 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 33 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
@@ -13172,6 +16225,22 @@ def load_and_verify_dep_kui_05_handoff(root):
     return data, pbase, bsha, imgs, pcommits, want_bundle
 
 def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha=""):
+    def check_landing(commit, files):
+        def vcs(*args):
+            return subprocess.check_output(["libra", "--no-pager", *args], cwd=str(megaui_repo), text=True)
+        hdr, sep, body = vcs("log", "-n", "1", "--pretty=raw", commit).partition("\n\n")
+        pp = re.findall(r"(?m)^parent ([0-9a-f]{40})$", hdr)
+        if len(pp) != 1 or not sep or not re.search(r"(?m)^gpgsig \S", hdr) or not has_valid_final_sob(body):
+            sys.exit("megaui landing signature, parent or DCO mismatch")
+        if set(vcs("diff", "--name-only", pp[0], commit).splitlines()) != files:
+            sys.exit("megaui landing write set mismatch")
+        return pp[0]
+    docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
+    if gov_sha:
+        if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
+            sys.exit("plan-long commit does not follow landing")
+    check_landing(landing, docs)
     if not megaui_repo.is_dir():
         sys.exit(f"missing sibling megaui repo: {megaui_repo}")
     if subprocess.check_output(["libra", "rev-parse", "--no-pager", "--verify", pbase + "^{commit}"], cwd=str(megaui_repo), text=True).strip() != pbase:
@@ -13194,7 +16263,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
         want_parent = pbase if idx == 0 else revs[idx - 1]
         if parents != [want_parent]:
             sys.exit(f"megaui commit {csha} parent mismatch: got={parents} want={[want_parent]}")
-        if not re.search(r"(?m)^gpgsig ", header):
+        if not re.search(r"(?m)^gpgsig \S", header):
             sys.exit(f"megaui commit {csha} missing gpgsig")
         if not has_valid_final_sob(msg_body):
             sys.exit(f"megaui commit {csha} missing valid final Signed-off-by trailer")
@@ -13211,8 +16280,13 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                 sys.exit(f"megaui governance commit {csha} must touch exact docs/plan/plan-long.md: {touched}")
             continue
         want_pid = EXPECTED_KUI_PREREQ_ORDER[idx - (1 if gov_sha else 0)]
-        if len(set(hits)) != 1 or hits[0] != want_pid:
+        if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
+        if want_pid == "KUI-28":
+            handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+            handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
+            if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
+                sys.exit("KUI-28 must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
@@ -13265,20 +16339,257 @@ test "$(docker inspect -f '{{.State.ExitCode}}' "$CID")" = "0"
 
 ```bash
 set -euo pipefail
-export MEGA2_IMAGE="${MEGA2_IMAGE:-mega2-krd25-check}"
+export MEGA2_IMAGE="${KRD32_IMAGE_ID:?}" MEGA2_PULL_POLICY=never
+check_pin KRD32 "$KRD32_TAG" "$KRD32_IMAGE_ID"
+test "${KRD32_IMAGE_ID:?KRD-32 frozen image ID required}" = "$(docker image inspect -f '{{.Id}}' "$KRD32_TAG")"
+test "$(docker image inspect -f '{{.Id}}' "$MEGA2_IMAGE")" = "$KRD32_IMAGE_ID"
+export MEGA2_IMAGE="$KRD32_IMAGE_ID"
+export MEGAUI_PULL_POLICY=never
+test -n "${MEGAUI_DB_INIT_IMAGE:-}"
+test -n "${DEP_KUI_05_HANDOFF_FILE:-}"
+test -f "${DEP_KUI_05_HANDOFF_FILE}"
+test -n "${DEP_KUI_05_BUNDLE_SHA256:-}"
+python3 - <<'PY'
+import hashlib, json, os, re, subprocess, sys
+from pathlib import Path
+
+EXPECTED_KUI_PREREQ_ORDER = (
+    "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
+    "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-32",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
+)
+EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
+
+def outside_file_raw(raw_path, label, root, *, must_exist=True):
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        sys.exit(label + " path is required")
+    p_in = Path(raw_path.strip())
+    if not p_in.is_absolute():
+        sys.exit(label + " must be absolute path: " + raw_path)
+    p = p_in.resolve()
+    if p.is_relative_to(root):
+        sys.exit(label + " must reside outside repo cwd")
+    peer_repo = root.parent / ("megaui" if root.name == "mega2" else "mega2")
+    if peer_repo.is_dir() and p.is_relative_to(peer_repo.resolve()):
+        sys.exit(label + " must reside outside peer repo")
+    if must_exist and not p.is_file():
+        sys.exit(label + " file not found: " + str(p))
+    return p
+
+def has_valid_final_sob(msg_body):
+    raw_lines = msg_body.splitlines()
+    if raw_lines and all(ln == "" or ln.startswith("    ") for ln in raw_lines):
+        lines = [ln[4:] if ln.startswith("    ") else "" for ln in raw_lines]
+    else:
+        lines = raw_lines
+    paras = []
+    cur = []
+    for ln in lines:
+        if not ln.strip():
+            if cur:
+                paras.append(cur)
+                cur = []
+        else:
+            cur.append(ln.rstrip())
+    if cur:
+        paras.append(cur)
+    if len(paras) < 2:
+        return False
+    last_para = paras[-1]
+    trailer_re = re.compile(r"^[A-Za-z0-9-]+:[ \t]+\S")
+    cont_re = re.compile(r"^[ \t]+\S")
+    if not trailer_re.match(last_para[0]):
+        return False
+    trailers = []
+    for ln in last_para:
+        if trailer_re.match(ln):
+            trailers.append(ln)
+        elif cont_re.match(ln) and trailers:
+            trailers[-1] = trailers[-1] + " " + ln.strip()
+        else:
+            return False
+    sob_re = re.compile(r"^Signed-off-by:[ \t]+\S(?:.*\S)?[ \t]+<[^<>\s@]+@[^<>\s@]+>$")
+    return any(sob_re.fullmatch(t) for t in trailers)
+
+def compute_dep_kui_05_bundle_sha(plan_base, bsha, imgs, pcommits, gov_sha=""):
+    core = {
+        "handoff_id": "DEP-KUI-05",
+        "megaui_plan_base": plan_base,
+        "megaui_compose_base_sha": bsha,
+        "megaui_pull_policy": "never",
+        "governance_commit": gov_sha,
+        "images": {
+            "megaui": imgs["megaui"],
+            "megaui-collab": imgs["megaui-collab"],
+            "megaui-db-init": imgs["megaui-db-init"],
+        },
+        "prereq_commits": {pid: pcommits[pid] for pid in sorted(pcommits)},
+    }
+    return hashlib.sha256(json.dumps(core, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+def load_and_verify_dep_kui_05_handoff(root):
+    if os.environ.get("MEGAUI_PULL_POLICY", "").strip() != "never":
+        sys.exit("MEGAUI_PULL_POLICY must equal never")
+    env_bsha = os.environ.get("DEP_KUI_05_BUNDLE_SHA256", "").strip()
+    if re.fullmatch(r"[0-9a-f]{64}", env_bsha) is None:
+        sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 missing or invalid 64-hex: {env_bsha!r}")
+    hp = outside_file_raw(os.environ.get("DEP_KUI_05_HANDOFF_FILE", ""), "DEP_KUI_05_HANDOFF_FILE", root)
+    data = json.loads(hp.read_text(encoding="utf-8"))
+    if data.get("handoff_id") != "DEP-KUI-05":
+        sys.exit("handoff_id must equal DEP-KUI-05")
+    if data.get("megaui_pull_policy") != "never":
+        sys.exit("handoff megaui_pull_policy must equal never")
+    pbase = str(data.get("megaui_plan_base", "")).strip()
+    if re.fullmatch(r"[0-9a-f]{40}", pbase) is None or pbase == "0" * 40:
+        sys.exit(f"invalid handoff megaui_plan_base: {pbase!r}")
+    bsha = str(data.get("megaui_compose_base_sha", "")).strip()
+    if re.fullmatch(r"[0-9a-f]{40}", bsha) is None or bsha == "0" * 40 or bsha == pbase:
+        sys.exit(f"invalid handoff megaui_compose_base_sha: {bsha!r}")
+    gov_sha = str(data.get("governance_commit", "")).strip()
+    if gov_sha and (re.fullmatch(r"[0-9a-f]{40}", gov_sha) is None or gov_sha == "0" * 40 or gov_sha in (pbase, bsha)):
+        sys.exit(f"invalid handoff governance_commit: {gov_sha!r}")
+    imgs = data.get("images")
+    if not isinstance(imgs, dict) or set(imgs) != {"megaui", "megaui-collab", "megaui-db-init"}:
+        sys.exit("handoff images must contain exact 3 megaui roles")
+    if len(set(imgs.values())) != 3:
+        sys.exit("handoff images must be pairwise distinct")
+    for role, img_id in imgs.items():
+        if not isinstance(img_id, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", img_id) is None:
+            sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
+    pcommits = data.get("prereq_commits")
+    if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
+        sys.exit("handoff prereq_commits must cover exact 33 KUI prereqs")
+    seen_p = set()
+    for pid, csha in pcommits.items():
+        if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
+            sys.exit(f"invalid/duplicate handoff prereq commit for {pid}: {csha!r}")
+        seen_p.add(csha)
+    if pcommits["KUI-28"] != bsha:
+        sys.exit("handoff prereq_commits['KUI-28'] must equal megaui_compose_base_sha")
+    want_bundle = compute_dep_kui_05_bundle_sha(pbase, bsha, imgs, pcommits, gov_sha)
+    if str(data.get("handoff_bundle_sha256", "")).strip() != want_bundle:
+        sys.exit("DEP_KUI_05_HANDOFF_FILE handoff_bundle_sha256 digest mismatch")
+    if want_bundle != env_bsha:
+        sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 mismatch: env={env_bsha} file={want_bundle}")
+    return data, pbase, bsha, imgs, pcommits, want_bundle
+
+def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha=""):
+    def check_landing(commit, files):
+        def vcs(*args):
+            return subprocess.check_output(["libra", "--no-pager", *args], cwd=str(megaui_repo), text=True)
+        hdr, sep, body = vcs("log", "-n", "1", "--pretty=raw", commit).partition("\n\n")
+        pp = re.findall(r"(?m)^parent ([0-9a-f]{40})$", hdr)
+        if len(pp) != 1 or not sep or not re.search(r"(?m)^gpgsig \S", hdr) or not has_valid_final_sob(body):
+            sys.exit("megaui landing signature, parent or DCO mismatch")
+        if set(vcs("diff", "--name-only", pp[0], commit).splitlines()) != files:
+            sys.exit("megaui landing write set mismatch")
+        return pp[0]
+    docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
+    if gov_sha:
+        if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
+            sys.exit("plan-long commit does not follow landing")
+    check_landing(landing, docs)
+    if not megaui_repo.is_dir():
+        sys.exit(f"missing sibling megaui repo: {megaui_repo}")
+    if subprocess.check_output(["libra", "rev-parse", "--no-pager", "--verify", pbase + "^{commit}"], cwd=str(megaui_repo), text=True).strip() != pbase:
+        sys.exit(f"megaui plan_base {pbase} unresolvable in sibling repo")
+    if subprocess.check_output(["libra", "rev-parse", "--no-pager", "--verify", bsha + "^{commit}"], cwd=str(megaui_repo), text=True).strip() != bsha:
+        sys.exit(f"megaui base {bsha} unresolvable in sibling repo")
+    if subprocess.check_output(["libra", "merge-base", "--no-pager", pbase, bsha], cwd=str(megaui_repo), text=True).strip() != pbase:
+        sys.exit(f"megaui plan_base {pbase} is not an ancestor of {bsha}")
+    revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{pbase}..{bsha}"], cwd=str(megaui_repo), text=True).splitlines() if ln.strip()]
+    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + (1 if gov_sha else 0)
+    if len(revs) != exp_cnt or revs[-1] != bsha:
+        sys.exit(f"megaui {pbase}..{bsha} commit count/tail mismatch: count={len(revs)} expected={exp_cnt}")
+    found = {}
+    for idx, csha in enumerate(revs):
+        raw_log = subprocess.check_output(["libra", "log", "-n", "1", "--no-pager", "--pretty=raw", csha], cwd=str(megaui_repo), text=True)
+        if "\n\n" not in raw_log:
+            sys.exit(f"megaui commit {csha} missing message body")
+        header, msg_body = raw_log.split("\n\n", 1)
+        parents = [ln.split()[1] for ln in header.splitlines() if ln.startswith("parent ") and len(ln.split()) == 2]
+        want_parent = pbase if idx == 0 else revs[idx - 1]
+        if parents != [want_parent]:
+            sys.exit(f"megaui commit {csha} parent mismatch: got={parents} want={[want_parent]}")
+        if not re.search(r"(?m)^gpgsig \S", header):
+            sys.exit(f"megaui commit {csha} missing gpgsig")
+        if not has_valid_final_sob(msg_body):
+            sys.exit(f"megaui commit {csha} missing valid final Signed-off-by trailer")
+        body_lines = [ln[4:] if ln.startswith("    ") else "" for ln in msg_body.splitlines()] if msg_body.splitlines() and all(ln == "" or ln.startswith("    ") for ln in msg_body.splitlines()) else msg_body.splitlines()
+        subj = next((ln.strip() for ln in body_lines if ln.strip()), "")
+        hits = re.findall(r"(?<![A-Z0-9-])KUI-\d{2}(?![A-Z0-9-])", subj)
+        if gov_sha and idx == 0:
+            if csha != gov_sha:
+                sys.exit(f"megaui governance commit mismatch: got={csha} want={gov_sha}")
+            if hits:
+                sys.exit(f"megaui governance commit {csha} must not carry KUI task ID: {hits}")
+            touched = [n.strip() for n in subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines() if n.strip()]
+            if touched != ["docs/plan/plan-long.md"]:
+                sys.exit(f"megaui governance commit {csha} must touch exact docs/plan/plan-long.md: {touched}")
+            continue
+        want_pid = EXPECTED_KUI_PREREQ_ORDER[idx - (1 if gov_sha else 0)]
+        if hits != [want_pid]:
+            sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
+        if want_pid == "KUI-28":
+            handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+            handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
+            if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
+                sys.exit("KUI-28 must only change the exact three plan documents")
+        if pcommits is not None and pcommits.get(want_pid) != csha:
+            sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
+        found[want_pid] = csha
+    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-28") != bsha:
+        sys.exit("megaui prereq history incomplete")
+    return found
+
+def inspect_megaui_image_identity(env_key, role, imgs, bsha):
+    env_val = os.environ.get(env_key, "").strip()
+    if env_val != imgs[role]:
+        sys.exit(f"{env_key} ({env_val!r}) != frozen handoff image for {role} ({imgs[role]!r})")
+    want_str = f"{imgs[role]}|{role}|{bsha}"
+    img_info = subprocess.check_output(
+        ["docker", "image", "inspect", "-f", '{{.Id}}|{{index .Config.Labels "ai.gitmega.image.role"}}|{{index .Config.Labels "org.opencontainers.image.revision"}}', env_val],
+        text=True,
+    ).strip()
+    if img_info != want_str:
+        sys.exit(f"{env_key} image identity mismatch: {img_info!r} != {want_str!r}")
+    return want_str
+
+repo_root = Path.cwd().resolve()
+data, pbase, bsha, imgs, pcommits, _ = load_and_verify_dep_kui_05_handoff(repo_root)
+megaui_repo = Path(os.environ.get("MEGAUI_REPO_DIR", str(repo_root.parent / "megaui"))).resolve()
+verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, str(data.get("governance_commit", "")).strip())
+inspect_megaui_image_identity("MEGAUI_DB_INIT_IMAGE", "megaui-db-init", imgs, bsha)
+PY
 export MEGA2_PULL_POLICY=never
-docker compose -f docker/docker-compose.test.yml up -d --wait postgres redis
+test "${MEGA2_IT_PROJECT:?dedicated baseline}" != mega2-it
+for dep in postgres redis; do
+  test "$(docker compose -p "$MEGA2_IT_PROJECT" -f docker/docker-compose.test.yml ps --status running --services "$dep")" = "$dep"
+done
 RUN_ID="$$-$(date +%s)-$RANDOM"
 PROJ="krd48-mega2-${RUN_ID}"
 WORKDIR="$(mktemp -d)"
-COMPOSE_OWNED=0
+LEASE_STARTED=0
 cleanup() {
-  if [ "${COMPOSE_OWNED:-0}" -eq 1 ]; then
-    docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" --profile app down -v --remove-orphans >/dev/null 2>&1 || true
+  local rc=$?
+  trap - EXIT
+  trap '' INT HUP TERM
+  if [ "$LEASE_STARTED" = 1 ] && [ ! -f "$WORKDIR/closed" ]; then
+    python3 "$PIN_ROOT/krd-compose.py" finish "$PROJ" "$WORKDIR" || exit 1
   fi
-  rm -rf "$WORKDIR"
+  rm -rf "$WORKDIR" || exit 1
+  exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+
+
+
+
+
+
 cat > "$WORKDIR/override.yml" <<YAML
 services:
   postgres:
@@ -13306,15 +16617,18 @@ test -z "$EXISTING_VOLS"
 test -z "$EXISTING_VOL_NAMES"
 test -z "$EXISTING_NETS"
 test -z "$EXISTING_NAMED_NETS"
-COMPOSE_OWNED=1
-docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" up -d --wait postgres redis rustfs rustfs-init
-docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" --profile app up -d mega2-data-migrate mega2
+python3 "$PIN_ROOT/krd-compose.py" prepare "$PROJ" "$WORKDIR"
+LEASE_STARTED=1
+docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" -f "$WORKDIR/lease.json" up -d --wait postgres redis rustfs rustfs-init
+python3 "$PIN_ROOT/krd-compose.py" record "$PROJ" "$WORKDIR"
+docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" -f "$WORKDIR/lease.json" --profile app up -d mega2-data-migrate mega2
+python3 "$PIN_ROOT/krd-compose.py" record "$PROJ" "$WORKDIR"
 ADDR=$(docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" port mega2 8000 | head -n1)
 echo "$ADDR" | grep -qE '^127\.0\.0\.1:[0-9]+$'
 READY=0
 code=000
 for _ in $(seq 1 60); do
-  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://${ADDR}/readyz" || true)
+  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://${ADDR}/readyz") || code=000
   if [ "$code" = "200" ]; then READY=1; break; fi
   sleep 2
 done
@@ -13322,7 +16636,7 @@ test "$READY" -eq 1
 test "$code" = "200"
 ```
 
-**Dependencies:** `KRD-45`, `DEP-KRD-06`
+**Dependencies:** `KRD-45`, `DEP-KRD-04`, `DEP-KRD-06`
 
 **Deliverables:** Inherited
 
@@ -13350,7 +16664,7 @@ test "$code" = "200"
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=测试 Compose 共存隔离栈 mega2/website-db-init 实启与 /readyz 检验; recovery=单提交 revert; complete=yes; self-contained=no; AC=5/8; VER=4/8; landing=0; prod-files=0; scope=S; deps=KRD-45,DEP-KRD-06; writeset=序列化于 KRD-45; release=REL-KRD-01 plan child; split-from=KRD-45; exception=N/A`
+**Granularity:** `type=implementation; axis=测试 Compose 共存隔离栈 mega2/website-db-init 实启与 /readyz 检验; recovery=单提交 revert; complete=yes; self-contained=yes; AC=5/8; VER=4/8; landing=0; prod-files=0; scope=S; deps=KRD-45,DEP-KRD-04,DEP-KRD-06; writeset=序列化于 KRD-45; release=REL-KRD-01 plan child; split-from=KRD-45; exception=N/A`
 
 ---
 
@@ -13360,7 +16674,7 @@ test "$code" = "200"
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** **自 `KRD-28` 拆出，Phase 2 的测试 Compose `megaui-next` 对齐卡（含 `X14-04`/`X15-04`/`N-4` 跨仓封签与同胞历史核验）。** `self-contained: no`。依赖 `KRD-45`、`DEP-KRD-04` 与入向 `DEP-KRD-06`。只修改 [`docker/docker-compose.test.yml`](../../docker/docker-compose.test.yml) 的 `megaui-next` 服务：将 `image` 设为 `${MEGAUI_IMAGE:-megaui-next:local}`、`pull_policy` 设为 `${MEGAUI_PULL_POLICY:-never}`；删除构建期参数 `build.args.NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL` 及运行时 `environment.NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL`（对齐 `../megaui` `KUI-15`）；设置运行时 `MEGA_COLLAB_BROWSER_URL`。全部运行时验收在启动 Compose 前即校验双仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256`、`MEGAUI_IMAGE`/`MEGAUI_DB_INIT_IMAGE` 与同胞 `../megaui` `megaui_plan_base..KUI-28` 31 笔带 `gpgsig` + `Signed-off-by` + `<KUI-xx>` 主题签名提交链，启动后验证运行容器 `.Image` 与 OCI role/revision 标签，并通过 `$WORKDIR/override.yml` 共存模式与 `--no-deps` 启动 `megaui-next`，零 `FLUSHDB`。
+**Description:** **自 `KRD-28` 拆出，Phase 2 的测试 Compose `megaui-next` 对齐卡（含 `X14-04`/`X15-04`/`N-4` 跨仓封签与同胞历史核验）。** `self-contained: yes`。依赖 `KRD-48`、`DEP-KRD-04` 与入向 `DEP-KRD-06`。只修改 [`docker/docker-compose.test.yml`](../../docker/docker-compose.test.yml) 的 `megaui-next` 服务：将 `image` 设为 `${MEGAUI_IMAGE:-megaui-next:local}`、`pull_policy` 设为 `${MEGAUI_PULL_POLICY:-never}`；删除构建期参数 `build.args.NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL` 及运行时 `environment.NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL`（对齐 `../megaui` `KUI-15`）；设置运行时 `MEGA_COLLAB_BROWSER_URL`。全部运行时验收在启动 Compose 前即校验双仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256`、`MEGAUI_IMAGE`/`MEGAUI_DB_INIT_IMAGE` 与同胞 `../megaui` `megaui_plan_base..KUI-28` 33 笔带 `gpgsig` + `Signed-off-by` + `<KUI-xx>` 主题签名提交链，启动后验证运行容器 `.Image` 与 OCI role/revision 标签，并通过 `$WORKDIR/override.yml` 共存模式与 `--no-deps` 启动 `megaui-next`，零 `FLUSHDB`。 两个独立项目各自在启动 Web 前确认本项目迁移唯一容器与交接镜像匹配，限时等待该容器退出码为 0，慢迁移、失败与超时用同一顺序守卫作负控；启动后还须验证 Web 正在运行。
 
 **Out of scope:** Inherited；`mega2`/`website-db-init`、共存 `override.yml` 静态适配与实启分别归 `KRD-28` / `KRD-45` / `KRD-48`；`megaui-collab` 鉴权与文档归 `KRD-30`；全栈房间拒绝与 `DEP-KRD-05` 归 `KRD-36`；根模板归 `KRD-19`。不修改 `../megaui` 源码。
 
@@ -13377,6 +16691,9 @@ test "$code" = "200"
 - [ ] `docker/docker-compose.test.yml` 的 `megaui-next.build.args` 不再设置 `NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL`
 - [ ] `docker/docker-compose.test.yml` 的 `megaui-next.environment` 不再设置 `NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL`
 - [ ] `docker/docker-compose.test.yml` 的 `megaui-next.environment` 设置运行时 `MEGA_COLLAB_BROWSER_URL`
+- [ ] 每个项目的 Web 启动仅发生在其已核身的 `website-db-init` 成功退出之后
+- [ ] 首次共存镜像核验时 `megaui-next` 容器状态为 running
+- [ ] 共存隔离栈的 `/api/livez` 返回精确 `200`
 
 **Verification:**
 
@@ -13384,7 +16701,7 @@ test "$code" = "200"
 
 ```bash
 set -euo pipefail
-export MEGAUI_IMAGE="${MEGAUI_IMAGE:-megaui-next:local}"
+export MEGAUI_IMAGE="local.invalid/krd35:probe"
 export MEGAUI_PULL_POLICY=never
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
@@ -13482,7 +16799,7 @@ print("KRD35_COEXIST_CFG_OK")
 PY
 ```
 
-- [ ] 默认测试栈保持在线时启动隔离共存栈 `krd35-web-$$`（预检 `ps -aq` 为空才置 `COMPOSE_OWNED=1`），核对 `megaui-next`/`website-db-init` `.Image`、OCI role/revision 与仓外 `DEP_KUI_05_HANDOFF_FILE` 一致：
+- [ ] 默认测试栈保持在线时启动隔离共存栈 `krd35-web-$$`（预检 `ps -aq` 为空才置 `LEASE_STARTED=1`），核对 `megaui-next`/`website-db-init` `.Image`、OCI role/revision 与仓外 `DEP_KUI_05_HANDOFF_FILE` 一致：
 
 ```bash
 set -euo pipefail
@@ -13499,7 +16816,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -13601,7 +16918,7 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 31 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 33 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
@@ -13617,6 +16934,22 @@ def load_and_verify_dep_kui_05_handoff(root):
     return data, pbase, bsha, imgs, pcommits, want_bundle
 
 def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha=""):
+    def check_landing(commit, files):
+        def vcs(*args):
+            return subprocess.check_output(["libra", "--no-pager", *args], cwd=str(megaui_repo), text=True)
+        hdr, sep, body = vcs("log", "-n", "1", "--pretty=raw", commit).partition("\n\n")
+        pp = re.findall(r"(?m)^parent ([0-9a-f]{40})$", hdr)
+        if len(pp) != 1 or not sep or not re.search(r"(?m)^gpgsig \S", hdr) or not has_valid_final_sob(body):
+            sys.exit("megaui landing signature, parent or DCO mismatch")
+        if set(vcs("diff", "--name-only", pp[0], commit).splitlines()) != files:
+            sys.exit("megaui landing write set mismatch")
+        return pp[0]
+    docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
+    if gov_sha:
+        if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
+            sys.exit("plan-long commit does not follow landing")
+    check_landing(landing, docs)
     if not megaui_repo.is_dir():
         sys.exit(f"missing sibling megaui repo: {megaui_repo}")
     if subprocess.check_output(["libra", "rev-parse", "--no-pager", "--verify", pbase + "^{commit}"], cwd=str(megaui_repo), text=True).strip() != pbase:
@@ -13639,7 +16972,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
         want_parent = pbase if idx == 0 else revs[idx - 1]
         if parents != [want_parent]:
             sys.exit(f"megaui commit {csha} parent mismatch: got={parents} want={[want_parent]}")
-        if not re.search(r"(?m)^gpgsig ", header):
+        if not re.search(r"(?m)^gpgsig \S", header):
             sys.exit(f"megaui commit {csha} missing gpgsig")
         if not has_valid_final_sob(msg_body):
             sys.exit(f"megaui commit {csha} missing valid final Signed-off-by trailer")
@@ -13656,8 +16989,13 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                 sys.exit(f"megaui governance commit {csha} must touch exact docs/plan/plan-long.md: {touched}")
             continue
         want_pid = EXPECTED_KUI_PREREQ_ORDER[idx - (1 if gov_sha else 0)]
-        if len(set(hits)) != 1 or hits[0] != want_pid:
+        if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
+        if want_pid == "KUI-28":
+            handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+            handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
+            if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
+                sys.exit("KUI-28 must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
@@ -13685,18 +17023,33 @@ verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, str(data.get("g
 inspect_megaui_image_identity("MEGAUI_DB_INIT_IMAGE", "megaui-db-init", imgs, bsha)
 inspect_megaui_image_identity("MEGAUI_IMAGE", "megaui", imgs, bsha)
 PY
-docker compose -f docker/docker-compose.test.yml up -d --wait postgres redis
+test "${MEGA2_IT_PROJECT:?dedicated baseline}" != mega2-it
+for dep in postgres redis; do
+  test "$(docker compose -p "$MEGA2_IT_PROJECT" -f docker/docker-compose.test.yml ps --status running --services "$dep")" = "$dep"
+done
 RUN_ID="$$-$(date +%s)-$RANDOM"
 PROJ="krd35-web-${RUN_ID}"
 WORKDIR="$(mktemp -d)"
-COMPOSE_OWNED=0
+LEASE_STARTED=0
 cleanup() {
-  if [ "${COMPOSE_OWNED:-0}" -eq 1 ]; then
-    docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" --profile web down -v --remove-orphans >/dev/null 2>&1 || true
+  local rc=$?
+  trap - EXIT
+  trap '' INT HUP TERM
+  if [ "$LEASE_STARTED" = 1 ] && [ ! -f "$WORKDIR/closed" ]; then
+    python3 "$PIN_ROOT/krd-compose.py" finish "$PROJ" "$WORKDIR" || exit 1
   fi
-  rm -rf "$WORKDIR"
+  rm -rf "$WORKDIR" || exit 1
+  exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+
+
+
+
+
+
 cat > "$WORKDIR/override.yml" <<YAML
 services:
   postgres:
@@ -13722,18 +17075,21 @@ test -z "$EXISTING_VOLS"
 test -z "$EXISTING_VOL_NAMES"
 test -z "$EXISTING_NETS"
 test -z "$EXISTING_NAMED_NETS"
-COMPOSE_OWNED=1
-docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" up -d --wait postgres rustfs rustfs-init
-docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" --profile web up -d website-db-init
-docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" --profile web up -d --no-deps megaui-next
-python3 - "$PROJ" "$WORKDIR/override.yml" <<'PY'
+python3 "$PIN_ROOT/krd-compose.py" prepare "$PROJ" "$WORKDIR"
+LEASE_STARTED=1
+docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" -f "$WORKDIR/lease.json" up -d --wait postgres rustfs rustfs-init
+python3 "$PIN_ROOT/krd-compose.py" record "$PROJ" "$WORKDIR"
+docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" -f "$WORKDIR/lease.json" --profile web up -d website-db-init
+python3 "$PIN_ROOT/krd-compose.py" record "$PROJ" "$WORKDIR"
+
+python3 - "$PROJ" "$WORKDIR/override.yml" "$WORKDIR/lease.json" <<'PY'
 import hashlib, json, os, re, subprocess, sys
 from pathlib import Path
 
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -13835,7 +17191,7 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 31 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 33 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
@@ -13851,6 +17207,22 @@ def load_and_verify_dep_kui_05_handoff(root):
     return data, pbase, bsha, imgs, pcommits, want_bundle
 
 def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha=""):
+    def check_landing(commit, files):
+        def vcs(*args):
+            return subprocess.check_output(["libra", "--no-pager", *args], cwd=str(megaui_repo), text=True)
+        hdr, sep, body = vcs("log", "-n", "1", "--pretty=raw", commit).partition("\n\n")
+        pp = re.findall(r"(?m)^parent ([0-9a-f]{40})$", hdr)
+        if len(pp) != 1 or not sep or not re.search(r"(?m)^gpgsig \S", hdr) or not has_valid_final_sob(body):
+            sys.exit("megaui landing signature, parent or DCO mismatch")
+        if set(vcs("diff", "--name-only", pp[0], commit).splitlines()) != files:
+            sys.exit("megaui landing write set mismatch")
+        return pp[0]
+    docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
+    if gov_sha:
+        if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
+            sys.exit("plan-long commit does not follow landing")
+    check_landing(landing, docs)
     if not megaui_repo.is_dir():
         sys.exit(f"missing sibling megaui repo: {megaui_repo}")
     if subprocess.check_output(["libra", "rev-parse", "--no-pager", "--verify", pbase + "^{commit}"], cwd=str(megaui_repo), text=True).strip() != pbase:
@@ -13873,7 +17245,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
         want_parent = pbase if idx == 0 else revs[idx - 1]
         if parents != [want_parent]:
             sys.exit(f"megaui commit {csha} parent mismatch: got={parents} want={[want_parent]}")
-        if not re.search(r"(?m)^gpgsig ", header):
+        if not re.search(r"(?m)^gpgsig \S", header):
             sys.exit(f"megaui commit {csha} missing gpgsig")
         if not has_valid_final_sob(msg_body):
             sys.exit(f"megaui commit {csha} missing valid final Signed-off-by trailer")
@@ -13890,8 +17262,13 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                 sys.exit(f"megaui governance commit {csha} must touch exact docs/plan/plan-long.md: {touched}")
             continue
         want_pid = EXPECTED_KUI_PREREQ_ORDER[idx - (1 if gov_sha else 0)]
-        if len(set(hits)) != 1 or hits[0] != want_pid:
+        if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
+        if want_pid == "KUI-28":
+            handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+            handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
+            if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
+                sys.exit("KUI-28 must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
@@ -13915,7 +17292,7 @@ def inspect_megaui_image_identity(env_key, role, imgs, bsha):
 def verify_bound_megaui_service(base_cmd, svc, env_key, role, imgs, bsha):
     want_str = inspect_megaui_image_identity(env_key, role, imgs, bsha)
     cid = subprocess.check_output(base_cmd + ["ps", "-aq", svc], text=True).strip()
-    if not cid:
+    if len(cid.splitlines()) != 1 or not re.fullmatch(r"[0-9a-f]{12,64}", cid):
         sys.exit(f"missing {svc} container")
     ctr_info = subprocess.check_output(
         ["docker", "inspect", "-f", '{{.Image}}|{{index .Config.Labels "ai.gitmega.image.role"}}|{{index .Config.Labels "org.opencontainers.image.revision"}}', cid],
@@ -13923,16 +17300,58 @@ def verify_bound_megaui_service(base_cmd, svc, env_key, role, imgs, bsha):
     ).strip()
     if ctr_info != want_str:
         sys.exit(f"{svc} running container mismatch: {ctr_info!r} != {want_str!r}")
+    return cid
+
+def web_after_init(wait, launch):
+    try:
+        rc = wait()
+    except subprocess.TimeoutExpired:
+        sys.exit("website-db-init timeout")
+    if rc != "0":
+        sys.exit("website-db-init failed")
+    launch()
+
+def guard_order():
+    events = []
+    def slow():
+        events.extend(["running","exited"])
+        return "0"
+    def timeout():
+        raise subprocess.TimeoutExpired("wait", 1)
+    def start():
+        events.append("web")
+    for fail in (lambda: "1", timeout):
+        try:
+            web_after_init(fail, start)
+        except SystemExit:
+            if events:
+                sys.exit("web launched on failed migration")
+        else:
+            sys.exit("failed migration accepted")
+    web_after_init(slow, start)
+    if events != ["running","exited","web"]:
+        sys.exit("web launched before migration completed")
+
+guard_order()
 
 repo_root = Path.cwd().resolve()
 data, pbase, bsha, imgs, pcommits, _ = load_and_verify_dep_kui_05_handoff(repo_root)
 megaui_repo = Path(os.environ.get("MEGAUI_REPO_DIR", str(repo_root.parent / "megaui"))).resolve()
 verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, str(data.get("governance_commit", "")).strip())
-base = ["docker", "compose", "-p", sys.argv[1], "-f", "docker/docker-compose.test.yml", "-f", sys.argv[2]]
-verify_bound_megaui_service(base, "website-db-init", "MEGAUI_DB_INIT_IMAGE", "megaui-db-init", imgs, bsha)
-verify_bound_megaui_service(base, "megaui-next", "MEGAUI_IMAGE", "megaui", imgs, bsha)
+base = ["docker", "compose", "-p", sys.argv[1], "-f", "docker/docker-compose.test.yml", "-f", sys.argv[2], "-f", sys.argv[3]]
+
+base += ["--profile", "web"]
+db_id = verify_bound_megaui_service(base, "website-db-init", "MEGAUI_DB_INIT_IMAGE", "megaui-db-init", imgs, bsha)
+web_after_init(
+    lambda: subprocess.check_output(["docker", "wait", db_id], text=True, timeout=120).strip(),
+    lambda: subprocess.run(base + ["up","-d","--no-deps","megaui-next"], check=True, timeout=120),
+)
+web_id = verify_bound_megaui_service(base, "megaui-next", "MEGAUI_IMAGE", "megaui", imgs, bsha)
+if subprocess.check_output(["docker","inspect","-f","{{.State.Status}}",web_id], text=True, timeout=15).strip() != "running":
+    sys.exit("megaui-next not running")
 print("KRD35_WEB_IMG_OK")
 PY
+python3 "$PIN_ROOT/krd-compose.py" record "$PROJ" "$WORKDIR"
 ```
 
 - [ ] 共存隔离栈中 `megaui-next`（`--no-deps`）动态宿主机端口 `/api/livez` 在默认测试栈在线时返回精确 `200`：
@@ -13952,7 +17371,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -14054,7 +17473,7 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 31 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 33 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
@@ -14070,6 +17489,22 @@ def load_and_verify_dep_kui_05_handoff(root):
     return data, pbase, bsha, imgs, pcommits, want_bundle
 
 def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha=""):
+    def check_landing(commit, files):
+        def vcs(*args):
+            return subprocess.check_output(["libra", "--no-pager", *args], cwd=str(megaui_repo), text=True)
+        hdr, sep, body = vcs("log", "-n", "1", "--pretty=raw", commit).partition("\n\n")
+        pp = re.findall(r"(?m)^parent ([0-9a-f]{40})$", hdr)
+        if len(pp) != 1 or not sep or not re.search(r"(?m)^gpgsig \S", hdr) or not has_valid_final_sob(body):
+            sys.exit("megaui landing signature, parent or DCO mismatch")
+        if set(vcs("diff", "--name-only", pp[0], commit).splitlines()) != files:
+            sys.exit("megaui landing write set mismatch")
+        return pp[0]
+    docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
+    if gov_sha:
+        if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
+            sys.exit("plan-long commit does not follow landing")
+    check_landing(landing, docs)
     if not megaui_repo.is_dir():
         sys.exit(f"missing sibling megaui repo: {megaui_repo}")
     if subprocess.check_output(["libra", "rev-parse", "--no-pager", "--verify", pbase + "^{commit}"], cwd=str(megaui_repo), text=True).strip() != pbase:
@@ -14092,7 +17527,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
         want_parent = pbase if idx == 0 else revs[idx - 1]
         if parents != [want_parent]:
             sys.exit(f"megaui commit {csha} parent mismatch: got={parents} want={[want_parent]}")
-        if not re.search(r"(?m)^gpgsig ", header):
+        if not re.search(r"(?m)^gpgsig \S", header):
             sys.exit(f"megaui commit {csha} missing gpgsig")
         if not has_valid_final_sob(msg_body):
             sys.exit(f"megaui commit {csha} missing valid final Signed-off-by trailer")
@@ -14109,8 +17544,13 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                 sys.exit(f"megaui governance commit {csha} must touch exact docs/plan/plan-long.md: {touched}")
             continue
         want_pid = EXPECTED_KUI_PREREQ_ORDER[idx - (1 if gov_sha else 0)]
-        if len(set(hits)) != 1 or hits[0] != want_pid:
+        if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
+        if want_pid == "KUI-28":
+            handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+            handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
+            if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
+                sys.exit("KUI-28 must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
@@ -14138,18 +17578,33 @@ verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, str(data.get("g
 inspect_megaui_image_identity("MEGAUI_DB_INIT_IMAGE", "megaui-db-init", imgs, bsha)
 inspect_megaui_image_identity("MEGAUI_IMAGE", "megaui", imgs, bsha)
 PY
-docker compose -f docker/docker-compose.test.yml up -d --wait postgres redis
+test "${MEGA2_IT_PROJECT:?dedicated baseline}" != mega2-it
+for dep in postgres redis; do
+  test "$(docker compose -p "$MEGA2_IT_PROJECT" -f docker/docker-compose.test.yml ps --status running --services "$dep")" = "$dep"
+done
 RUN_ID="$$-$(date +%s)-$RANDOM"
 PROJ="krd35-livez-${RUN_ID}"
 WORKDIR="$(mktemp -d)"
-COMPOSE_OWNED=0
+LEASE_STARTED=0
 cleanup() {
-  if [ "${COMPOSE_OWNED:-0}" -eq 1 ]; then
-    docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" --profile web down -v --remove-orphans >/dev/null 2>&1 || true
+  local rc=$?
+  trap - EXIT
+  trap '' INT HUP TERM
+  if [ "$LEASE_STARTED" = 1 ] && [ ! -f "$WORKDIR/closed" ]; then
+    python3 "$PIN_ROOT/krd-compose.py" finish "$PROJ" "$WORKDIR" || exit 1
   fi
-  rm -rf "$WORKDIR"
+  rm -rf "$WORKDIR" || exit 1
+  exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+
+
+
+
+
+
 cat > "$WORKDIR/override.yml" <<YAML
 services:
   postgres:
@@ -14175,18 +17630,21 @@ test -z "$EXISTING_VOLS"
 test -z "$EXISTING_VOL_NAMES"
 test -z "$EXISTING_NETS"
 test -z "$EXISTING_NAMED_NETS"
-COMPOSE_OWNED=1
-docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" up -d --wait postgres rustfs rustfs-init
-docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" --profile web up -d website-db-init
-docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" --profile web up -d --no-deps megaui-next
-python3 - "$PROJ" "$WORKDIR/override.yml" <<'PY'
+python3 "$PIN_ROOT/krd-compose.py" prepare "$PROJ" "$WORKDIR"
+LEASE_STARTED=1
+docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" -f "$WORKDIR/lease.json" up -d --wait postgres rustfs rustfs-init
+python3 "$PIN_ROOT/krd-compose.py" record "$PROJ" "$WORKDIR"
+docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" -f "$WORKDIR/lease.json" --profile web up -d website-db-init
+python3 "$PIN_ROOT/krd-compose.py" record "$PROJ" "$WORKDIR"
+
+python3 - "$PROJ" "$WORKDIR/override.yml" "$WORKDIR/lease.json" <<'PY'
 import hashlib, json, os, re, subprocess, sys
 from pathlib import Path
 
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -14288,7 +17746,7 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 31 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 33 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
@@ -14304,6 +17762,22 @@ def load_and_verify_dep_kui_05_handoff(root):
     return data, pbase, bsha, imgs, pcommits, want_bundle
 
 def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha=""):
+    def check_landing(commit, files):
+        def vcs(*args):
+            return subprocess.check_output(["libra", "--no-pager", *args], cwd=str(megaui_repo), text=True)
+        hdr, sep, body = vcs("log", "-n", "1", "--pretty=raw", commit).partition("\n\n")
+        pp = re.findall(r"(?m)^parent ([0-9a-f]{40})$", hdr)
+        if len(pp) != 1 or not sep or not re.search(r"(?m)^gpgsig \S", hdr) or not has_valid_final_sob(body):
+            sys.exit("megaui landing signature, parent or DCO mismatch")
+        if set(vcs("diff", "--name-only", pp[0], commit).splitlines()) != files:
+            sys.exit("megaui landing write set mismatch")
+        return pp[0]
+    docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
+    if gov_sha:
+        if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
+            sys.exit("plan-long commit does not follow landing")
+    check_landing(landing, docs)
     if not megaui_repo.is_dir():
         sys.exit(f"missing sibling megaui repo: {megaui_repo}")
     if subprocess.check_output(["libra", "rev-parse", "--no-pager", "--verify", pbase + "^{commit}"], cwd=str(megaui_repo), text=True).strip() != pbase:
@@ -14326,7 +17800,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
         want_parent = pbase if idx == 0 else revs[idx - 1]
         if parents != [want_parent]:
             sys.exit(f"megaui commit {csha} parent mismatch: got={parents} want={[want_parent]}")
-        if not re.search(r"(?m)^gpgsig ", header):
+        if not re.search(r"(?m)^gpgsig \S", header):
             sys.exit(f"megaui commit {csha} missing gpgsig")
         if not has_valid_final_sob(msg_body):
             sys.exit(f"megaui commit {csha} missing valid final Signed-off-by trailer")
@@ -14343,8 +17817,13 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                 sys.exit(f"megaui governance commit {csha} must touch exact docs/plan/plan-long.md: {touched}")
             continue
         want_pid = EXPECTED_KUI_PREREQ_ORDER[idx - (1 if gov_sha else 0)]
-        if len(set(hits)) != 1 or hits[0] != want_pid:
+        if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
+        if want_pid == "KUI-28":
+            handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+            handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
+            if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
+                sys.exit("KUI-28 must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
@@ -14368,7 +17847,7 @@ def inspect_megaui_image_identity(env_key, role, imgs, bsha):
 def verify_bound_megaui_service(base_cmd, svc, env_key, role, imgs, bsha):
     want_str = inspect_megaui_image_identity(env_key, role, imgs, bsha)
     cid = subprocess.check_output(base_cmd + ["ps", "-aq", svc], text=True).strip()
-    if not cid:
+    if len(cid.splitlines()) != 1 or not re.fullmatch(r"[0-9a-f]{12,64}", cid):
         sys.exit(f"missing {svc} container")
     ctr_info = subprocess.check_output(
         ["docker", "inspect", "-f", '{{.Image}}|{{index .Config.Labels "ai.gitmega.image.role"}}|{{index .Config.Labels "org.opencontainers.image.revision"}}', cid],
@@ -14376,18 +17855,60 @@ def verify_bound_megaui_service(base_cmd, svc, env_key, role, imgs, bsha):
     ).strip()
     if ctr_info != want_str:
         sys.exit(f"{svc} running container mismatch: {ctr_info!r} != {want_str!r}")
+    return cid
+
+def web_after_init(wait, launch):
+    try:
+        rc = wait()
+    except subprocess.TimeoutExpired:
+        sys.exit("website-db-init timeout")
+    if rc != "0":
+        sys.exit("website-db-init failed")
+    launch()
+
+def guard_order():
+    events = []
+    def slow():
+        events.extend(["running","exited"])
+        return "0"
+    def timeout():
+        raise subprocess.TimeoutExpired("wait", 1)
+    def start():
+        events.append("web")
+    for fail in (lambda: "1", timeout):
+        try:
+            web_after_init(fail, start)
+        except SystemExit:
+            if events:
+                sys.exit("web launched on failed migration")
+        else:
+            sys.exit("failed migration accepted")
+    web_after_init(slow, start)
+    if events != ["running","exited","web"]:
+        sys.exit("web launched before migration completed")
+
+guard_order()
 
 repo_root = Path.cwd().resolve()
 _, _, bsha, imgs, _, _ = load_and_verify_dep_kui_05_handoff(repo_root)
-base = ["docker", "compose", "-p", sys.argv[1], "-f", "docker/docker-compose.test.yml", "-f", sys.argv[2]]
-verify_bound_megaui_service(base, "megaui-next", "MEGAUI_IMAGE", "megaui", imgs, bsha)
+base = ["docker", "compose", "-p", sys.argv[1], "-f", "docker/docker-compose.test.yml", "-f", sys.argv[2], "-f", sys.argv[3]]
+base += ["--profile", "web"]
+db_id = verify_bound_megaui_service(base, "website-db-init", "MEGAUI_DB_INIT_IMAGE", "megaui-db-init", imgs, bsha)
+web_after_init(
+    lambda: subprocess.check_output(["docker", "wait", db_id], text=True, timeout=120).strip(),
+    lambda: subprocess.run(base + ["up","-d","--no-deps","megaui-next"], check=True, timeout=120),
+)
+web_id = verify_bound_megaui_service(base, "megaui-next", "MEGAUI_IMAGE", "megaui", imgs, bsha)
+if subprocess.check_output(["docker","inspect","-f","{{.State.Status}}",web_id], text=True, timeout=15).strip() != "running":
+    sys.exit("megaui-next not running")
 PY
+python3 "$PIN_ROOT/krd-compose.py" record "$PROJ" "$WORKDIR"
 ADDR=$(docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" port megaui-next 7001 | head -n1)
 echo "$ADDR" | grep -qE '^127\.0\.0\.1:[0-9]+$'
 READY=0
 code=000
 for _ in $(seq 1 40); do
-  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://${ADDR}/api/livez" || true)
+  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://${ADDR}/api/livez") || code=000
   if [ "$code" = "200" ]; then READY=1; break; fi
   sleep 2
 done
@@ -14395,17 +17916,30 @@ test "$READY" -eq 1
 test "$code" = "200"
 ```
 
+- [ ] 非默认拉取策略渲染对照，核对完整服务映射，仅本次 config 生效。
+
+```bash
+set -euo pipefail
+MEGA2_PULL_POLICY=missing MEGAUI_PULL_POLICY=missing docker compose -f docker/docker-compose.test.yml --profile app --profile web config --format json | python3 -c '
+import json,sys
+s=json.load(sys.stdin)["services"]
+keys=["megaui-next"]
+if {k:s[k].get("pull_policy") for k in keys} != dict.fromkeys(keys, "missing"):
+    sys.exit("pull policy mismatch")'
+```
+
+
 **Dependencies:** `KRD-48`, `DEP-KRD-04`, `DEP-KRD-06`
 
 **Deliverables:** Inherited
 
-**Implementation write set:** `docker/docker-compose.test.yml`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
+**Implementation write set:** `docker/docker-compose.test.yml`、`docs/deployment.md`、`docs/deployment.zh.md`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
 **Release write set:** Inherited
 
-**Files likely touched:** docker/docker-compose.test.yml
+**Files likely touched:** docker/docker-compose.test.yml, docs/deployment.md, docs/deployment.zh.md
 
-**Docs and compatibility impact:** 测试 Compose `megaui-next` 参数化与 `MEGA_COLLAB_BROWSER_URL` 先行到位；成对 `docs/deployment.{md,zh.md}` 协同说明归 `KRD-30`；全栈房间契约与 `DEP-KRD-05` 归 `KRD-36`。
+**Docs and compatibility impact:** 测试 Web 容器的候选镜像策略和浏览器地址 同卡同步 `docs/deployment.md`、`docs/deployment.zh.md`。
 
 **Rollback mode:** `revert`
 
@@ -14423,7 +17957,7 @@ test "$code" = "200"
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=测试 Compose megaui-next 参数化、浏览器 URL 与共存 livez 实测; recovery=单提交 revert; complete=yes; self-contained=no; AC=5/8; VER=6/8; landing=1; prod-files=1; scope=S; deps=KRD-48,DEP-KRD-04,DEP-KRD-06; writeset=序列化于 KRD-48; release=REL-KRD-01 plan child; split-from=KRD-28; exception=N/A`
+**Granularity:** `type=implementation; axis=测试 Compose megaui-next 参数化、浏览器 URL 与共存 livez 实测; recovery=单提交 revert; complete=yes; self-contained=yes; AC=8/8; VER=7/8; landing=1; prod-files=1; scope=S; deps=KRD-48,DEP-KRD-04,DEP-KRD-06; writeset=序列化于 KRD-48; release=REL-KRD-01 plan child; split-from=KRD-28; exception=N/A`
 
 ---
 
@@ -14433,7 +17967,7 @@ test "$code" = "200"
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** **自 `KRD-28` 拆出，Phase 2 的测试 Compose `megaui-collab` 配置与文档对齐卡（含 `X14-04`/`X15-04`/`N-4` 跨仓封签与同胞历史核验；全链路房间拒绝联调与 `DEP-KRD-05` 交付已拆入下游 `KRD-36`）。** `self-contained: no`。依赖 `KRD-35`、`DEP-KRD-04` 与入向 `DEP-KRD-06`。只修改 [`docker/docker-compose.test.yml`](../../docker/docker-compose.test.yml) 的 `megaui-collab` 与成对文档 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md)：将 `megaui-collab` 的 `image` 设为 `${MEGAUI_COLLAB_IMAGE:-megaui-collab:local}`、`pull_policy` 设为 `${MEGAUI_PULL_POLICY:-never}`，彻底删除 `MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED`，设置 `MEGA_COLLAB_AUTHZ_URL=http://megaui-next:7001/api/internal/collab/access` 与 `MEGA_COLLAB_INTERNAL_TOKEN`。启动 Compose 前即校验双仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256`、`MEGAUI_COLLAB_IMAGE` 与同胞 `../megaui` `megaui_plan_base..KUI-28` 31 笔签名提交链，启动后验证容器 `.Image`/OCI role/revision/`Env` 与动态 port `/readyz == 200`，零固定 `krd30-room`、零 `/tmp/krd30-*`、零 `FLUSHDB`。
+**Description:** **自 `KRD-28` 拆出，Phase 2 的测试 Compose `megaui-collab` 配置与文档对齐卡（含 `X14-04`/`X15-04`/`N-4` 跨仓封签与同胞历史核验；全链路房间拒绝联调与 `DEP-KRD-05` 交付已拆入下游 `KRD-36`）。** `self-contained: yes`。依赖 `KRD-35`、`DEP-KRD-04` 与入向 `DEP-KRD-06`。只修改 [`docker/docker-compose.test.yml`](../../docker/docker-compose.test.yml) 的 `megaui-collab` 与成对文档 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md)：将 `megaui-collab` 的 `image` 设为 `${MEGAUI_COLLAB_IMAGE:-megaui-collab:local}`、`pull_policy` 设为 `${MEGAUI_PULL_POLICY:-never}`，彻底删除 `MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED`，设置 `MEGA_COLLAB_AUTHZ_URL=http://megaui-next:7001/api/internal/collab/access` 与 `MEGA_COLLAB_INTERNAL_TOKEN`。启动 Compose 前即校验双仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256`、`MEGAUI_COLLAB_IMAGE` 与同胞 `../megaui` `megaui_plan_base..KUI-28` 33 笔签名提交链，启动后验证容器 `.Image`/OCI role/revision/`Env` 与动态 port `/readyz == 200`，零固定 `krd30-room`、零 `/tmp/krd30-*`、零 `FLUSHDB`。
 
 **Out of scope:** Inherited；全栈 401/200/async IIFE WS 拒绝联调与 `DEP-KRD-05` 交付全部归 `KRD-36`；`mega2`/`website-db-init` 归 `KRD-28`；`megaui-next` 归 `KRD-35`；两份根模板归 `KRD-19`。不修改 `../megaui` 源码。
 
@@ -14459,7 +17993,7 @@ test "$code" = "200"
 
 ```bash
 set -euo pipefail
-export MEGAUI_COLLAB_IMAGE="${MEGAUI_COLLAB_IMAGE:-megaui-collab:local}"
+export MEGAUI_COLLAB_IMAGE="local.invalid/krd30:probe"
 export MEGAUI_PULL_POLICY=never
 WORKDIR="$(mktemp -d)"
 trap 'rm -rf "$WORKDIR"' EXIT
@@ -14513,7 +18047,7 @@ print("KRD30_AUTHZ_ENV_OK")
 PY
 ```
 
-- [ ] 默认测试栈保持在线时启动隔离共存栈 `krd30-env-$$`（预检 `ps -aq` 为空才置 `COMPOSE_OWNED=1`），核对 `megaui-collab` 容器 `.Image`、OCI role/revision、仓外 `DEP_KUI_05_HANDOFF_FILE` 与运行时环境：
+- [ ] 默认测试栈保持在线时启动隔离共存栈 `krd30-env-$$`（预检 `ps -aq` 为空才置 `LEASE_STARTED=1`），核对 `megaui-collab` 容器 `.Image`、OCI role/revision、仓外 `DEP_KUI_05_HANDOFF_FILE` 与运行时环境：
 
 ```bash
 set -euo pipefail
@@ -14529,7 +18063,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -14631,7 +18165,7 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 31 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 33 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
@@ -14647,6 +18181,22 @@ def load_and_verify_dep_kui_05_handoff(root):
     return data, pbase, bsha, imgs, pcommits, want_bundle
 
 def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha=""):
+    def check_landing(commit, files):
+        def vcs(*args):
+            return subprocess.check_output(["libra", "--no-pager", *args], cwd=str(megaui_repo), text=True)
+        hdr, sep, body = vcs("log", "-n", "1", "--pretty=raw", commit).partition("\n\n")
+        pp = re.findall(r"(?m)^parent ([0-9a-f]{40})$", hdr)
+        if len(pp) != 1 or not sep or not re.search(r"(?m)^gpgsig \S", hdr) or not has_valid_final_sob(body):
+            sys.exit("megaui landing signature, parent or DCO mismatch")
+        if set(vcs("diff", "--name-only", pp[0], commit).splitlines()) != files:
+            sys.exit("megaui landing write set mismatch")
+        return pp[0]
+    docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
+    if gov_sha:
+        if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
+            sys.exit("plan-long commit does not follow landing")
+    check_landing(landing, docs)
     if not megaui_repo.is_dir():
         sys.exit(f"missing sibling megaui repo: {megaui_repo}")
     if subprocess.check_output(["libra", "rev-parse", "--no-pager", "--verify", pbase + "^{commit}"], cwd=str(megaui_repo), text=True).strip() != pbase:
@@ -14669,7 +18219,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
         want_parent = pbase if idx == 0 else revs[idx - 1]
         if parents != [want_parent]:
             sys.exit(f"megaui commit {csha} parent mismatch: got={parents} want={[want_parent]}")
-        if not re.search(r"(?m)^gpgsig ", header):
+        if not re.search(r"(?m)^gpgsig \S", header):
             sys.exit(f"megaui commit {csha} missing gpgsig")
         if not has_valid_final_sob(msg_body):
             sys.exit(f"megaui commit {csha} missing valid final Signed-off-by trailer")
@@ -14686,8 +18236,13 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                 sys.exit(f"megaui governance commit {csha} must touch exact docs/plan/plan-long.md: {touched}")
             continue
         want_pid = EXPECTED_KUI_PREREQ_ORDER[idx - (1 if gov_sha else 0)]
-        if len(set(hits)) != 1 or hits[0] != want_pid:
+        if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
+        if want_pid == "KUI-28":
+            handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+            handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
+            if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
+                sys.exit("KUI-28 must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
@@ -14714,18 +18269,33 @@ megaui_repo = Path(os.environ.get("MEGAUI_REPO_DIR", str(repo_root.parent / "meg
 verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, str(data.get("governance_commit", "")).strip())
 inspect_megaui_image_identity("MEGAUI_COLLAB_IMAGE", "megaui-collab", imgs, bsha)
 PY
-docker compose -f docker/docker-compose.test.yml up -d --wait postgres redis
+test "${MEGA2_IT_PROJECT:?dedicated baseline}" != mega2-it
+for dep in postgres redis; do
+  test "$(docker compose -p "$MEGA2_IT_PROJECT" -f docker/docker-compose.test.yml ps --status running --services "$dep")" = "$dep"
+done
 RUN_ID="$$-$(date +%s)-$RANDOM"
 PROJ="krd30-env-${RUN_ID}"
 WORKDIR="$(mktemp -d)"
-COMPOSE_OWNED=0
+LEASE_STARTED=0
 cleanup() {
-  if [ "${COMPOSE_OWNED:-0}" -eq 1 ]; then
-    docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" --profile web down -v --remove-orphans >/dev/null 2>&1 || true
+  local rc=$?
+  trap - EXIT
+  trap '' INT HUP TERM
+  if [ "$LEASE_STARTED" = 1 ] && [ ! -f "$WORKDIR/closed" ]; then
+    python3 "$PIN_ROOT/krd-compose.py" finish "$PROJ" "$WORKDIR" || exit 1
   fi
-  rm -rf "$WORKDIR"
+  rm -rf "$WORKDIR" || exit 1
+  exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+
+
+
+
+
+
 cat > "$WORKDIR/override.yml" <<YAML
 services:
   postgres:
@@ -14751,8 +18321,10 @@ test -z "$EXISTING_VOLS"
 test -z "$EXISTING_VOL_NAMES"
 test -z "$EXISTING_NETS"
 test -z "$EXISTING_NAMED_NETS"
-COMPOSE_OWNED=1
-docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" --profile web up -d megaui-collab
+python3 "$PIN_ROOT/krd-compose.py" prepare "$PROJ" "$WORKDIR"
+LEASE_STARTED=1
+docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" -f "$WORKDIR/lease.json" --profile web up -d megaui-collab
+python3 "$PIN_ROOT/krd-compose.py" record "$PROJ" "$WORKDIR"
 CID=$(docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" ps -aq megaui-collab)
 test -n "$CID"
 python3 - "$PROJ" "$WORKDIR/override.yml" "$CID" <<'PY'
@@ -14762,7 +18334,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -14864,7 +18436,7 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 31 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 33 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
@@ -14880,6 +18452,22 @@ def load_and_verify_dep_kui_05_handoff(root):
     return data, pbase, bsha, imgs, pcommits, want_bundle
 
 def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha=""):
+    def check_landing(commit, files):
+        def vcs(*args):
+            return subprocess.check_output(["libra", "--no-pager", *args], cwd=str(megaui_repo), text=True)
+        hdr, sep, body = vcs("log", "-n", "1", "--pretty=raw", commit).partition("\n\n")
+        pp = re.findall(r"(?m)^parent ([0-9a-f]{40})$", hdr)
+        if len(pp) != 1 or not sep or not re.search(r"(?m)^gpgsig \S", hdr) or not has_valid_final_sob(body):
+            sys.exit("megaui landing signature, parent or DCO mismatch")
+        if set(vcs("diff", "--name-only", pp[0], commit).splitlines()) != files:
+            sys.exit("megaui landing write set mismatch")
+        return pp[0]
+    docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
+    if gov_sha:
+        if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
+            sys.exit("plan-long commit does not follow landing")
+    check_landing(landing, docs)
     if not megaui_repo.is_dir():
         sys.exit(f"missing sibling megaui repo: {megaui_repo}")
     if subprocess.check_output(["libra", "rev-parse", "--no-pager", "--verify", pbase + "^{commit}"], cwd=str(megaui_repo), text=True).strip() != pbase:
@@ -14902,7 +18490,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
         want_parent = pbase if idx == 0 else revs[idx - 1]
         if parents != [want_parent]:
             sys.exit(f"megaui commit {csha} parent mismatch: got={parents} want={[want_parent]}")
-        if not re.search(r"(?m)^gpgsig ", header):
+        if not re.search(r"(?m)^gpgsig \S", header):
             sys.exit(f"megaui commit {csha} missing gpgsig")
         if not has_valid_final_sob(msg_body):
             sys.exit(f"megaui commit {csha} missing valid final Signed-off-by trailer")
@@ -14919,8 +18507,13 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                 sys.exit(f"megaui governance commit {csha} must touch exact docs/plan/plan-long.md: {touched}")
             continue
         want_pid = EXPECTED_KUI_PREREQ_ORDER[idx - (1 if gov_sha else 0)]
-        if len(set(hits)) != 1 or hits[0] != want_pid:
+        if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
+        if want_pid == "KUI-28":
+            handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+            handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
+            if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
+                sys.exit("KUI-28 must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
@@ -14985,7 +18578,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -15087,7 +18680,7 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 31 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 33 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
@@ -15103,6 +18696,22 @@ def load_and_verify_dep_kui_05_handoff(root):
     return data, pbase, bsha, imgs, pcommits, want_bundle
 
 def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha=""):
+    def check_landing(commit, files):
+        def vcs(*args):
+            return subprocess.check_output(["libra", "--no-pager", *args], cwd=str(megaui_repo), text=True)
+        hdr, sep, body = vcs("log", "-n", "1", "--pretty=raw", commit).partition("\n\n")
+        pp = re.findall(r"(?m)^parent ([0-9a-f]{40})$", hdr)
+        if len(pp) != 1 or not sep or not re.search(r"(?m)^gpgsig \S", hdr) or not has_valid_final_sob(body):
+            sys.exit("megaui landing signature, parent or DCO mismatch")
+        if set(vcs("diff", "--name-only", pp[0], commit).splitlines()) != files:
+            sys.exit("megaui landing write set mismatch")
+        return pp[0]
+    docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
+    if gov_sha:
+        if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
+            sys.exit("plan-long commit does not follow landing")
+    check_landing(landing, docs)
     if not megaui_repo.is_dir():
         sys.exit(f"missing sibling megaui repo: {megaui_repo}")
     if subprocess.check_output(["libra", "rev-parse", "--no-pager", "--verify", pbase + "^{commit}"], cwd=str(megaui_repo), text=True).strip() != pbase:
@@ -15125,7 +18734,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
         want_parent = pbase if idx == 0 else revs[idx - 1]
         if parents != [want_parent]:
             sys.exit(f"megaui commit {csha} parent mismatch: got={parents} want={[want_parent]}")
-        if not re.search(r"(?m)^gpgsig ", header):
+        if not re.search(r"(?m)^gpgsig \S", header):
             sys.exit(f"megaui commit {csha} missing gpgsig")
         if not has_valid_final_sob(msg_body):
             sys.exit(f"megaui commit {csha} missing valid final Signed-off-by trailer")
@@ -15142,8 +18751,13 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                 sys.exit(f"megaui governance commit {csha} must touch exact docs/plan/plan-long.md: {touched}")
             continue
         want_pid = EXPECTED_KUI_PREREQ_ORDER[idx - (1 if gov_sha else 0)]
-        if len(set(hits)) != 1 or hits[0] != want_pid:
+        if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
+        if want_pid == "KUI-28":
+            handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+            handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
+            if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
+                sys.exit("KUI-28 must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
@@ -15170,18 +18784,33 @@ megaui_repo = Path(os.environ.get("MEGAUI_REPO_DIR", str(repo_root.parent / "meg
 verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, str(data.get("governance_commit", "")).strip())
 inspect_megaui_image_identity("MEGAUI_COLLAB_IMAGE", "megaui-collab", imgs, bsha)
 PY
-docker compose -f docker/docker-compose.test.yml up -d --wait postgres redis
+test "${MEGA2_IT_PROJECT:?dedicated baseline}" != mega2-it
+for dep in postgres redis; do
+  test "$(docker compose -p "$MEGA2_IT_PROJECT" -f docker/docker-compose.test.yml ps --status running --services "$dep")" = "$dep"
+done
 RUN_ID="$$-$(date +%s)-$RANDOM"
 PROJ="krd30-readyz-${RUN_ID}"
 WORKDIR="$(mktemp -d)"
-COMPOSE_OWNED=0
+LEASE_STARTED=0
 cleanup() {
-  if [ "${COMPOSE_OWNED:-0}" -eq 1 ]; then
-    docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" --profile web down -v --remove-orphans >/dev/null 2>&1 || true
+  local rc=$?
+  trap - EXIT
+  trap '' INT HUP TERM
+  if [ "$LEASE_STARTED" = 1 ] && [ ! -f "$WORKDIR/closed" ]; then
+    python3 "$PIN_ROOT/krd-compose.py" finish "$PROJ" "$WORKDIR" || exit 1
   fi
-  rm -rf "$WORKDIR"
+  rm -rf "$WORKDIR" || exit 1
+  exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+
+
+
+
+
+
 cat > "$WORKDIR/override.yml" <<YAML
 services:
   postgres:
@@ -15207,8 +18836,10 @@ test -z "$EXISTING_VOLS"
 test -z "$EXISTING_VOL_NAMES"
 test -z "$EXISTING_NETS"
 test -z "$EXISTING_NAMED_NETS"
-COMPOSE_OWNED=1
-docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" --profile web up -d megaui-collab
+python3 "$PIN_ROOT/krd-compose.py" prepare "$PROJ" "$WORKDIR"
+LEASE_STARTED=1
+docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" -f "$WORKDIR/lease.json" --profile web up -d megaui-collab
+python3 "$PIN_ROOT/krd-compose.py" record "$PROJ" "$WORKDIR"
 python3 - "$PROJ" "$WORKDIR/override.yml" <<'PY'
 import hashlib, json, os, re, subprocess, sys
 from pathlib import Path
@@ -15216,7 +18847,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -15318,7 +18949,7 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 31 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 33 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
@@ -15334,6 +18965,22 @@ def load_and_verify_dep_kui_05_handoff(root):
     return data, pbase, bsha, imgs, pcommits, want_bundle
 
 def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha=""):
+    def check_landing(commit, files):
+        def vcs(*args):
+            return subprocess.check_output(["libra", "--no-pager", *args], cwd=str(megaui_repo), text=True)
+        hdr, sep, body = vcs("log", "-n", "1", "--pretty=raw", commit).partition("\n\n")
+        pp = re.findall(r"(?m)^parent ([0-9a-f]{40})$", hdr)
+        if len(pp) != 1 or not sep or not re.search(r"(?m)^gpgsig \S", hdr) or not has_valid_final_sob(body):
+            sys.exit("megaui landing signature, parent or DCO mismatch")
+        if set(vcs("diff", "--name-only", pp[0], commit).splitlines()) != files:
+            sys.exit("megaui landing write set mismatch")
+        return pp[0]
+    docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
+    if gov_sha:
+        if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
+            sys.exit("plan-long commit does not follow landing")
+    check_landing(landing, docs)
     if not megaui_repo.is_dir():
         sys.exit(f"missing sibling megaui repo: {megaui_repo}")
     if subprocess.check_output(["libra", "rev-parse", "--no-pager", "--verify", pbase + "^{commit}"], cwd=str(megaui_repo), text=True).strip() != pbase:
@@ -15356,7 +19003,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
         want_parent = pbase if idx == 0 else revs[idx - 1]
         if parents != [want_parent]:
             sys.exit(f"megaui commit {csha} parent mismatch: got={parents} want={[want_parent]}")
-        if not re.search(r"(?m)^gpgsig ", header):
+        if not re.search(r"(?m)^gpgsig \S", header):
             sys.exit(f"megaui commit {csha} missing gpgsig")
         if not has_valid_final_sob(msg_body):
             sys.exit(f"megaui commit {csha} missing valid final Signed-off-by trailer")
@@ -15373,8 +19020,13 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                 sys.exit(f"megaui governance commit {csha} must touch exact docs/plan/plan-long.md: {touched}")
             continue
         want_pid = EXPECTED_KUI_PREREQ_ORDER[idx - (1 if gov_sha else 0)]
-        if len(set(hits)) != 1 or hits[0] != want_pid:
+        if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
+        if want_pid == "KUI-28":
+            handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+            handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
+            if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
+                sys.exit("KUI-28 must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
@@ -15417,13 +19069,26 @@ echo "$ADDR" | grep -qE '^127\.0\.0\.1:[0-9]+$'
 READY=0
 code=000
 for _ in $(seq 1 40); do
-  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://${ADDR}/readyz" || true)
+  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://${ADDR}/readyz") || code=000
   if [ "$code" = "200" ]; then READY=1; break; fi
   sleep 2
 done
 test "$READY" -eq 1
 test "$code" = "200"
 ```
+
+- [ ] 非默认拉取策略渲染对照，核对完整服务映射，仅本次 config 生效。
+
+```bash
+set -euo pipefail
+MEGA2_PULL_POLICY=missing MEGAUI_PULL_POLICY=missing docker compose -f docker/docker-compose.test.yml --profile app --profile web config --format json | python3 -c '
+import json,sys
+s=json.load(sys.stdin)["services"]
+keys=["megaui-collab"]
+if {k:s[k].get("pull_policy") for k in keys} != dict.fromkeys(keys, "missing"):
+    sys.exit("pull policy mismatch")'
+```
+
 
 **Dependencies:** `KRD-35`, `DEP-KRD-04`, `DEP-KRD-06`
 
@@ -15453,7 +19118,7 @@ test "$code" = "200"
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=implementation; axis=测试 Compose megaui-collab 鉴权对齐、共存 readyz 与双语运维文档; recovery=单提交 revert; complete=yes; self-contained=no; AC=7/8; VER=5/8; landing=1; prod-files=1; scope=S; deps=KRD-35,DEP-KRD-04,DEP-KRD-06; writeset=序列化于 KRD-35; release=REL-KRD-01 plan child; split-from=KRD-28; exception=N/A`
+**Granularity:** `type=implementation; axis=测试 Compose megaui-collab 鉴权对齐、共存 readyz 与双语运维文档; recovery=单提交 revert; complete=yes; self-contained=yes; AC=7/8; VER=6/8; landing=1; prod-files=1; scope=S; deps=KRD-35,DEP-KRD-04,DEP-KRD-06; writeset=序列化于 KRD-35; release=REL-KRD-01 plan child; split-from=KRD-28; exception=N/A`
 
 ---
 
@@ -15463,7 +19128,7 @@ test "$code" = "200"
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** **自 `KRD-30` 拆出，Phase 2 末端的跨仓集成与交接卡（`type=handoff`，零生产改动；含 `X14-04`/`X15-04`/`X16-04`/`X16-05`/`M16-02` 双向封签与全栈实时容器绑定）。** `self-contained: no`。依赖 `KRD-30`、`DEP-KRD-04` 与入向 `DEP-KRD-06`（启动 Compose 前即校验双仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256`、`megaui_plan_base`、`MEGAUI_COMPOSE_BASE_SHA`［== `KUI-28`］、`governance_commit`、三枚冻结候选镜像身份及同胞 `../megaui` `megaui_plan_base..KUI-28` 按 `EXPECTED_KUI_PREREQ_ORDER` 线性单父逐笔签名提交链）。`VER2..VER5` 均须在所有入向依赖与环境校验前先行核对双仓外安全路径（`KRD36_RUN_DIR` 与 `DEP_KRD_05_HANDOFF_FILE`，拒符号链接/路径重叠及与 `DEP_KUI_05_HANDOFF_FILE` 同指/重叠），以 `lstat`+`O_NONBLOCK|O_NOFOLLOW`+`S_ISREG` `_read_regular_nofollow` 快速拒 FIFO 并验明自属后先原子写入单调 `.krd36-run-dir.json`（禁止跳过已失效阶段或重读残余旧文件） 持久化失效标记并吊销自属既有 `DEP_KRD_05_HANDOFF_FILE`、`ver{_STG..5}.json` 与严格格式 `.ver[2-5].{rid}.tmp.{pid}.{16hex}`（绝不误删外部 `.versioned.*` 等文件；异属直接报错保留），然后再校验 `KRD36_RUN_ID`、在每次 Compose 启动后核对全栈四容器 `.Image`/OCI 标签，仅在各自实测（`/readyz == 200`+env 洁净、401、`200 allow===false`、async IIFE WS 拒绝）通过后原子写入 `${KRD36_RUN_DIR}/ver2..ver5.json`。在 `KRD-36` 本地记为 `in-progress / locally-accepted` 并签名提交后，由 `VER6` 在入口以 `_read_regular_nofollow`（`lstat`+`O_NONBLOCK|O_NOFOLLOW`）先行验属并吊销既有 `DEP_KRD_05_HANDOFF_FILE`、校验 `.krd36-run-dir.json` 无失效标记且 `handoff_revoked is False` 且 `_read_regular_nofollow` 校验同一 `KRD36_RUN_ID` 四阶段暂存结果（`type+==` 严格判等，兼容 Python 3.9+）、`mega2` 工作区洁净且 `MEGA2_PLAN_BASE..HEAD` 全量 49 笔线性序签名链（`EXPECTED_MEGA2_PREFIX_ORDER` 29 卡 `KRD-01..15,20..24,26,31,37..42,49` + `EXPECTED_MEGA2_PRODUCER_ORDER` 20 张产方卡 `KRD-19,25,27..30,32..36,43..48,50..52`，不含下游 `KRD-16/17/18`；`verify_mega2_producer_history` 先经表行 `<!--` 禁令与块 `--!?>`/行内 `-->` 去注释再全文严核 52 卡唯一可见头与证据行、`KRD-16/17/18` 保持 `pending / 空`、48 前序精确匹配 `all_commits[cid]`、禁全类 HTML 标签/PI/声明并对 `KRD-36`（唯一规范自指 `self-commit`）及全部 48 前序执行封闭 `_k36_validate_ver`/`_k36_validate_er05`/`_k36_check_er06_cd`（`require_cd_evidence=True`）校验），并在 `VER3`/`VER6` 共用 `.krd36-transition.lock` 排他锁、逐次递增 `generation` 后，于锁内重读吊销状态与代际、复核发布归属，通过原子 no-replace create 封签写出双仓外 `DEP_KRD_05_HANDOFF_FILE` 并输出 `DEP_KRD_05_SHA256=...` 向 `../megaui` `KUI-12`/`KUI-13` 交付 `DEP-KRD-05`（本卡 `no-release`）。全部联调通过每轮 `WORKDIR="$(mktemp -d)"` + `override.yml`（存储清零宿主机端口、`mega2`/`megaui-next`/`megaui-collab` 使用动态 `127.0.0.1` 端口、`MEGA_REDIS__URL: redis://redis:6379/0`、独立网络 `${PROJ}-net`）在与默认测试栈完全共存状态下执行，使用唯一项目名 `krd36-*-$$`，彻底消除固定项目名 `krd30-room`、固定临时文件 `/tmp/krd30-*` 与 `FLUSHDB`；包含 `ps -aq` 非空碰撞清理负控、401 无 Bearer 拒签、Bearer 未授权 `container:doc:*` 返回 `200` + `allow === false`、以及在 `../megaui` `@megaui/collab-server` 包内通过单引号 `tsx -e '...'` async IIFE 经 `COLLAB_WS_URL` 连接动态宿主机 WS 端口并核验 `authFailed === true && synced === false`。
+**Description:** **自 `KRD-30` 拆出，Phase 2 末端的跨仓集成与交接卡（`type=handoff`，零生产改动；含 `X14-04`/`X15-04`/`X16-04`/`X16-05`/`M16-02` 双向封签与全栈实时容器绑定）。** `self-contained: yes`。依赖 `KRD-30`、`DEP-KRD-04` 与入向 `DEP-KRD-06`（启动 Compose 前即校验双仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256`、`megaui_plan_base`、`MEGAUI_COMPOSE_BASE_SHA`［== `KUI-28`］、`governance_commit`、三枚冻结候选镜像身份及同胞 `../megaui` `megaui_plan_base..KUI-28` 按 `EXPECTED_KUI_PREREQ_ORDER` 线性单父逐笔签名提交链）。`VER2..VER5` 均须在所有入向依赖与环境校验前先行核对双仓外安全路径（`KRD36_RUN_DIR` 与 `DEP_KRD_05_HANDOFF_FILE`，拒符号链接/路径重叠及与 `DEP_KUI_05_HANDOFF_FILE` 同指/重叠），以 `lstat`+`O_NONBLOCK|O_NOFOLLOW`+`S_ISREG` `_read_regular_nofollow` 快速拒 FIFO 并验明自属后先原子写入单调 `.krd36-run-dir.json`（禁止跳过已失效阶段或重读残余旧文件） 持久化失效标记并吊销自属既有 `DEP_KRD_05_HANDOFF_FILE`、`ver{_STG..5}.json` 与严格格式 `.ver[2-5].{rid}.tmp.{pid}.{16hex}`（绝不误删外部 `.versioned.*` 等文件；异属直接报错保留），然后再校验 `KRD36_RUN_ID`、在每次 Compose 启动后核对全栈四容器 `.Image`/OCI 标签，仅在各自实测（`/readyz == 200`+env 洁净、401、`200 allow===false`、async IIFE WS 拒绝）通过后原子写入 `${KRD36_RUN_DIR}/ver2..ver5.json`。在 `KRD-36` 本地记为 `in-progress / locally-accepted` 并签名提交后，由 `VER6` 在入口以 `_read_regular_nofollow`（`lstat`+`O_NONBLOCK|O_NOFOLLOW`）先行验属并吊销既有 `DEP_KRD_05_HANDOFF_FILE`、校验 `.krd36-run-dir.json` 无失效标记且 `handoff_revoked is False` 且 `_read_regular_nofollow` 校验同一 `KRD36_RUN_ID` 四阶段暂存结果（`type+==` 严格判等，兼容 Python 3.9+）、`mega2` 工作区洁净且 `MEGA2_PLAN_BASE..HEAD` 全量 57 笔线性序签名链（`EXPECTED_MEGA2_PREFIX_ORDER` 33 卡 `KRD-01..15,20..24,26,31,37..42,49,55..58` + `EXPECTED_MEGA2_PRODUCER_ORDER` 24 张产方卡 `KRD-19,25,27..30,32..36,43..48,50..54,59..60`，不含下游 `KRD-16/17/18`；`verify_mega2_producer_history` 先经表行 `<!--` 禁令与块 `--!?>`/行内 `-->` 去注释再全文严核 60 卡唯一可见头与证据行、`KRD-16/17/18` 保持 `pending / 空`、56 前序精确匹配 `all_commits[cid]`、禁全类 HTML 标签/PI/声明并对 `KRD-36`（唯一规范自指 `self-commit`）及全部 56 前序执行封闭 `_k36_validate_ver`/`_k36_validate_er05`/`_k36_check_er06_cd`（`require_cd_evidence=True`）校验），并在 `VER3`/`VER6` 共用 `.krd36-transition.lock` 排他锁、逐次递增 `generation` 后，于锁内重读吊销状态与代际、复核发布归属，通过原子 no-replace create 封签写出双仓外 `DEP_KRD_05_HANDOFF_FILE` 并输出 `DEP_KRD_05_SHA256=...` 向 `../megaui` `KUI-12`/`KUI-13` 交付 `DEP-KRD-05`（本卡 `no-release`）。全部联调通过每轮 `WORKDIR="$(mktemp -d)"` + `override.yml`（存储清零宿主机端口、`mega2`/`megaui-next`/`megaui-collab` 使用动态 `127.0.0.1` 端口、`MEGA_REDIS__URL: redis://redis:6379/0`、独立网络 `${PROJ}-net`）在与默认测试栈完全共存状态下执行，使用唯一项目名 `krd36-*-$$`，彻底消除固定项目名 `krd30-room`、固定临时文件 `/tmp/krd30-*` 与 `FLUSHDB`；包含 `ps -aq` 非空碰撞清理负控、401 无 Bearer 拒签、Bearer 未授权 `container:doc:*` 返回 `200` + `allow === false`、以及在 `../megaui` `@megaui/collab-server` 包内通过单引号 `tsx -e '...'` async IIFE 经 `COLLAB_WS_URL` 连接动态宿主机 WS 端口并核验 `authFailed === true && synced === false`。 实启前固定读取 KRD-32 验收记录内的 `KRD32_IMAGE_ID`，验证交接缺失、摘要漂移和 mega2 同名标签被替换均在资源创建之前失败。VER1 的碰撞夹具同样执行前置核对。 VER6 与消费者逐笔验证 KRD-36 对 KRD-30 仅三份计划文档，联调前冻结 KRD-30 完整 SHA 并核对与 KRD-36 唯一父相同，插入白名单产品文件的负控须拒绝。 VER4 增加本地响应头 200 后 JSON 正文挂起的负控，必须在 5 秒请求预算到期后取消并拒绝回执。 两张频次表由原有逐项拒重及完整 ID 校验共同实现，每张只计一次全表频次相等，状态另计。
 
 **Out of scope:** Inherited；严格零修改任何源代码、Dockerfile 或 Compose 文件；发布与打 tag 归 `KRD-17`。
 
@@ -15473,21 +19138,45 @@ test "$code" = "200"
 |---|---|
 | `KRD-29`..`KRD-30` 的服务端预检、卷迁移与 Compose 对齐已在本地提交；待在共存隔离四镜像栈完成 401/200/WS 拒绝联调后向 `../megaui` `KUI-13` 交付 `DEP-KRD-05` | `docker/docker-compose.test.yml`、本计划 `DEP-KRD-05`、`KRD-28`/`KRD-35`/`KRD-30` |
 
+**入场前置与持续回归** 共享候选身份、存储端口清零、动态端口、归属碰撞保护在进场前验收，VER1 的相同断言仍须全部重跑。签名链范围为 `EXPECTED_MEGA2_PREFIX_ORDER` 与 `EXPECTED_MEGA2_PRODUCER_ORDER` 的有序串接。VER2..5 须共用单调 `.krd36-run-dir.json`、`handoff_revoked is False` 与 `O_NONBLOCK|O_NOFOLLOW`。路径回归正例须含 `docs/errors.md` 与 `docs/errors.en.md`，拒绝单边及末尾 error 或未改。
+
 **Acceptance criteria:**
 
-- [ ] `KRD-29`、`KRD-32`、`KRD-25`、`KRD-43`、`KRD-47`、`KRD-33`、`KRD-27`、`KRD-34`、`KRD-46`、`KRD-50`、`KRD-51`、`KRD-52`、`KRD-19`、`KRD-44`、`KRD-28`、`KRD-45`、`KRD-48`、`KRD-35`、`KRD-30` 已在本地完成精确签名提交
-- [ ] 四枚候选镜像（`MEGA2_IMAGE`、`MEGAUI_IMAGE`、`MEGAUI_COLLAB_IMAGE`、`MEGAUI_DB_INIT_IMAGE`）已按 `pull_policy: never` 冻结就绪
-- [ ] `$WORKDIR/override.yml` 在默认测试栈运行期间清零内部存储宿主机端口
-- [ ] `$WORKDIR/override.yml` 为暴露服务分配动态 `127.0.0.1` 端口与 `${PROJ}-net`
-- [ ] 隔离栈在 `ps -aq`、项目卷或项目网络任一非空时拒绝进入 Compose 创建
-- [ ] 隔离栈碰撞拒绝退场时 `COMPOSE_OWNED` 始终保持 `0`
-- [ ] 外层碰撞夹具在五项 `test -z` 预检先于 `KEEP_GUARD=1`/`RETVOL_GUARD=1` 失败退出后完好保留预存容器与保留卷（清理脚本传播 `RETVOL_ARGS` 错误）
-- [ ] 共存隔离栈中四服务容器 `.Image` 等于对应候选镜像 `.Id`（零 Python `assert`）
-- [ ] 运行中 `megaui-collab` 容器不含 `MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED`
-- [ ] 容器内 `megaui-collab` 不带 Bearer 调用 `MEGA_COLLAB_AUTHZ_URL` 返回精确 `401`
-- [ ] 容器内 `megaui-collab` 携带 Bearer 对 `container:doc:krd36` 调用 `MEGA_COLLAB_AUTHZ_URL` 收到 `body.allow === false`（`200`）
-- [ ] `@megaui/collab-server` 通过动态 `COLLAB_WS_URL` 携带未授权 v1 票据连接时触发认证失败（`synced === false`），写入同次 `KRD36_RUN_ID` 暂存结果
-- [ ] 49 张前置/产方卡（`EXPECTED_MEGA2_PREFIX_ORDER` 29 卡 `KRD-01..15,20..24,26,31,37..42,49` + `EXPECTED_MEGA2_PRODUCER_ORDER` 20 张产方卡 `KRD-19,25,27..30,32..36,43..48,50..52`，不含下游 `KRD-16/17/18`；`MEGA2_PLAN_BASE..HEAD` 线性 49 笔提交）均已本地签名提交、`KRD-36` 唯一可见卡头与唯一 `### 任务卡推进证据表` 行均 `locally-accepted`、全 52 卡头/行完整且 48 前序+`KRD-36`（`self-commit`）含封闭肯定式路径与 C/D 证据，且 `VER2..VER5`（含单调 `.krd36-run-dir.json`、`handoff_revoked is False` 与 `O_NONBLOCK|O_NOFOLLOW`）全部通过后由 `VER6` 原子封签产出双仓外 `DEP_KRD_05_HANDOFF_FILE`
+
+
+
+
+
+
+- [ ] 四个容器的实际 .Image 映射等于冻结映射。
+- [ ] 运行中 `megaui-collab` 环境不存在 `MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED`。
+- [ ] 容器内无 Bearer 的授权请求返回精确 401。
+- [ ] 合法内部 Bearer 对 `container:doc:krd36` 的授权请求返回精确 200。
+- [ ] 该响应 `body.allow === false`。
+- [ ] 动态 `COLLAB_WS_URL` 的未授权 v1 票据触发 WS 认证失败。
+- [ ] 该连接 `synced === false`。
+- [ ] 前缀与产方任务全链签名提交按指定顺序逐项匹配。
+- [ ] `KRD-36` 可见卡头的验收状态为 `locally-accepted`。
+- [ ] `KRD-36` 推进证据行的验收状态为 `locally-accepted`。
+- [ ] 可见卡头的 ID 频次表精确等于 `{KRD-01:1, …, KRD-60:1}`，覆盖 `KRD-36` 重复卡头负控。
+- [ ] 推进证据的 ID 频次表精确等于 `{KRD-01:1, …, KRD-60:1}`，覆盖 `KRD-36` 重复行负控。
+
+
+
+- [ ] 全链 ER-06 路径证据逐卡达标。
+- [ ] 全链 C/D 证据通过封闭肯定式校验。
+- [ ] VER2..5 回执绑定同一 `KRD36_RUN_ID`。
+- [ ] 重试前撤销旧回执。
+- [ ] 同时篡改 KRD-01 卡头与证据行为 done / complete 时拒绝封签。
+- [ ] 同时篡改 KRD-36 卡头与证据行为 done / complete 时拒绝封签。
+- [ ] 路径证据负控集全部被拒。
+- [ ] VER6 只向双仓外原子发布已校验的 `DEP_KRD_05_HANDOFF_FILE`。
+
+
+
+
+
+
 
 **Verification:**
 
@@ -15495,7 +19184,229 @@ test "$code" = "200"
 
 ```bash
 set -euo pipefail
-export MEGA2_IMAGE="${MEGA2_IMAGE:-mega2-krd25-check}"
+export MEGA2_IMAGE="${KRD32_IMAGE_ID:?}" MEGA2_PULL_POLICY=never
+check_pin KRD32 "$KRD32_TAG" "$KRD32_IMAGE_ID"
+test "${KRD32_IMAGE_ID:?KRD-32 frozen image ID required}" = "$(docker image inspect -f '{{.Id}}' "$KRD32_TAG")"
+test "$(docker image inspect -f '{{.Id}}' "$MEGA2_IMAGE")" = "$KRD32_IMAGE_ID"
+export MEGA2_IMAGE="$KRD32_IMAGE_ID"
+export MEGAUI_PULL_POLICY=never
+test -n "${MEGAUI_DB_INIT_IMAGE:-}"
+test -n "${DEP_KUI_05_HANDOFF_FILE:-}"
+test -f "${DEP_KUI_05_HANDOFF_FILE}"
+test -n "${DEP_KUI_05_BUNDLE_SHA256:-}"
+python3 - <<'PY'
+import hashlib, json, os, re, subprocess, sys
+from pathlib import Path
+
+EXPECTED_KUI_PREREQ_ORDER = (
+    "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
+    "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-32",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
+)
+EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
+
+def outside_file_raw(raw_path, label, root, *, must_exist=True):
+    if not isinstance(raw_path, str) or not raw_path.strip():
+        sys.exit(label + " path is required")
+    p_in = Path(raw_path.strip())
+    if not p_in.is_absolute():
+        sys.exit(label + " must be absolute path: " + raw_path)
+    p = p_in.resolve()
+    if p.is_relative_to(root):
+        sys.exit(label + " must reside outside repo cwd")
+    peer_repo = root.parent / ("megaui" if root.name == "mega2" else "mega2")
+    if peer_repo.is_dir() and p.is_relative_to(peer_repo.resolve()):
+        sys.exit(label + " must reside outside peer repo")
+    if must_exist and not p.is_file():
+        sys.exit(label + " file not found: " + str(p))
+    return p
+
+def has_valid_final_sob(msg_body):
+    raw_lines = msg_body.splitlines()
+    if raw_lines and all(ln == "" or ln.startswith("    ") for ln in raw_lines):
+        lines = [ln[4:] if ln.startswith("    ") else "" for ln in raw_lines]
+    else:
+        lines = raw_lines
+    paras = []
+    cur = []
+    for ln in lines:
+        if not ln.strip():
+            if cur:
+                paras.append(cur)
+                cur = []
+        else:
+            cur.append(ln.rstrip())
+    if cur:
+        paras.append(cur)
+    if len(paras) < 2:
+        return False
+    last_para = paras[-1]
+    trailer_re = re.compile(r"^[A-Za-z0-9-]+:[ \t]+\S")
+    cont_re = re.compile(r"^[ \t]+\S")
+    if not trailer_re.match(last_para[0]):
+        return False
+    trailers = []
+    for ln in last_para:
+        if trailer_re.match(ln):
+            trailers.append(ln)
+        elif cont_re.match(ln) and trailers:
+            trailers[-1] = trailers[-1] + " " + ln.strip()
+        else:
+            return False
+    sob_re = re.compile(r"^Signed-off-by:[ \t]+\S(?:.*\S)?[ \t]+<[^<>\s@]+@[^<>\s@]+>$")
+    return any(sob_re.fullmatch(t) for t in trailers)
+
+def compute_dep_kui_05_bundle_sha(plan_base, bsha, imgs, pcommits, gov_sha=""):
+    core = {
+        "handoff_id": "DEP-KUI-05",
+        "megaui_plan_base": plan_base,
+        "megaui_compose_base_sha": bsha,
+        "megaui_pull_policy": "never",
+        "governance_commit": gov_sha,
+        "images": {
+            "megaui": imgs["megaui"],
+            "megaui-collab": imgs["megaui-collab"],
+            "megaui-db-init": imgs["megaui-db-init"],
+        },
+        "prereq_commits": {pid: pcommits[pid] for pid in sorted(pcommits)},
+    }
+    return hashlib.sha256(json.dumps(core, sort_keys=True, separators=(",", ":")).encode("utf-8")).hexdigest()
+
+def load_and_verify_dep_kui_05_handoff(root):
+    if os.environ.get("MEGAUI_PULL_POLICY", "").strip() != "never":
+        sys.exit("MEGAUI_PULL_POLICY must equal never")
+    env_bsha = os.environ.get("DEP_KUI_05_BUNDLE_SHA256", "").strip()
+    if re.fullmatch(r"[0-9a-f]{64}", env_bsha) is None:
+        sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 missing or invalid 64-hex: {env_bsha!r}")
+    hp = outside_file_raw(os.environ.get("DEP_KUI_05_HANDOFF_FILE", ""), "DEP_KUI_05_HANDOFF_FILE", root)
+    data = json.loads(hp.read_text(encoding="utf-8"))
+    if data.get("handoff_id") != "DEP-KUI-05":
+        sys.exit("handoff_id must equal DEP-KUI-05")
+    if data.get("megaui_pull_policy") != "never":
+        sys.exit("handoff megaui_pull_policy must equal never")
+    pbase = str(data.get("megaui_plan_base", "")).strip()
+    if re.fullmatch(r"[0-9a-f]{40}", pbase) is None or pbase == "0" * 40:
+        sys.exit(f"invalid handoff megaui_plan_base: {pbase!r}")
+    bsha = str(data.get("megaui_compose_base_sha", "")).strip()
+    if re.fullmatch(r"[0-9a-f]{40}", bsha) is None or bsha == "0" * 40 or bsha == pbase:
+        sys.exit(f"invalid handoff megaui_compose_base_sha: {bsha!r}")
+    gov_sha = str(data.get("governance_commit", "")).strip()
+    if gov_sha and (re.fullmatch(r"[0-9a-f]{40}", gov_sha) is None or gov_sha == "0" * 40 or gov_sha in (pbase, bsha)):
+        sys.exit(f"invalid handoff governance_commit: {gov_sha!r}")
+    imgs = data.get("images")
+    if not isinstance(imgs, dict) or set(imgs) != {"megaui", "megaui-collab", "megaui-db-init"}:
+        sys.exit("handoff images must contain exact 3 megaui roles")
+    if len(set(imgs.values())) != 3:
+        sys.exit("handoff images must be pairwise distinct")
+    for role, img_id in imgs.items():
+        if not isinstance(img_id, str) or re.fullmatch(r"sha256:[0-9a-f]{64}", img_id) is None:
+            sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
+    pcommits = data.get("prereq_commits")
+    if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
+        sys.exit("handoff prereq_commits must cover exact 33 KUI prereqs")
+    seen_p = set()
+    for pid, csha in pcommits.items():
+        if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
+            sys.exit(f"invalid/duplicate handoff prereq commit for {pid}: {csha!r}")
+        seen_p.add(csha)
+    if pcommits["KUI-28"] != bsha:
+        sys.exit("handoff prereq_commits['KUI-28'] must equal megaui_compose_base_sha")
+    want_bundle = compute_dep_kui_05_bundle_sha(pbase, bsha, imgs, pcommits, gov_sha)
+    if str(data.get("handoff_bundle_sha256", "")).strip() != want_bundle:
+        sys.exit("DEP_KUI_05_HANDOFF_FILE handoff_bundle_sha256 digest mismatch")
+    if want_bundle != env_bsha:
+        sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 mismatch: env={env_bsha} file={want_bundle}")
+    return data, pbase, bsha, imgs, pcommits, want_bundle
+
+def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha=""):
+    def check_landing(commit, files):
+        def vcs(*args):
+            return subprocess.check_output(["libra", "--no-pager", *args], cwd=str(megaui_repo), text=True)
+        hdr, sep, body = vcs("log", "-n", "1", "--pretty=raw", commit).partition("\n\n")
+        pp = re.findall(r"(?m)^parent ([0-9a-f]{40})$", hdr)
+        if len(pp) != 1 or not sep or not re.search(r"(?m)^gpgsig \S", hdr) or not has_valid_final_sob(body):
+            sys.exit("megaui landing signature, parent or DCO mismatch")
+        if set(vcs("diff", "--name-only", pp[0], commit).splitlines()) != files:
+            sys.exit("megaui landing write set mismatch")
+        return pp[0]
+    docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
+    if gov_sha:
+        if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
+            sys.exit("plan-long commit does not follow landing")
+    check_landing(landing, docs)
+    if not megaui_repo.is_dir():
+        sys.exit(f"missing sibling megaui repo: {megaui_repo}")
+    if subprocess.check_output(["libra", "rev-parse", "--no-pager", "--verify", pbase + "^{commit}"], cwd=str(megaui_repo), text=True).strip() != pbase:
+        sys.exit(f"megaui plan_base {pbase} unresolvable in sibling repo")
+    if subprocess.check_output(["libra", "rev-parse", "--no-pager", "--verify", bsha + "^{commit}"], cwd=str(megaui_repo), text=True).strip() != bsha:
+        sys.exit(f"megaui base {bsha} unresolvable in sibling repo")
+    if subprocess.check_output(["libra", "merge-base", "--no-pager", pbase, bsha], cwd=str(megaui_repo), text=True).strip() != pbase:
+        sys.exit(f"megaui plan_base {pbase} is not an ancestor of {bsha}")
+    revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{pbase}..{bsha}"], cwd=str(megaui_repo), text=True).splitlines() if ln.strip()]
+    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + (1 if gov_sha else 0)
+    if len(revs) != exp_cnt or revs[-1] != bsha:
+        sys.exit(f"megaui {pbase}..{bsha} commit count/tail mismatch: count={len(revs)} expected={exp_cnt}")
+    found = {}
+    for idx, csha in enumerate(revs):
+        raw_log = subprocess.check_output(["libra", "log", "-n", "1", "--no-pager", "--pretty=raw", csha], cwd=str(megaui_repo), text=True)
+        if "\n\n" not in raw_log:
+            sys.exit(f"megaui commit {csha} missing message body")
+        header, msg_body = raw_log.split("\n\n", 1)
+        parents = [ln.split()[1] for ln in header.splitlines() if ln.startswith("parent ") and len(ln.split()) == 2]
+        want_parent = pbase if idx == 0 else revs[idx - 1]
+        if parents != [want_parent]:
+            sys.exit(f"megaui commit {csha} parent mismatch: got={parents} want={[want_parent]}")
+        if not re.search(r"(?m)^gpgsig \S", header):
+            sys.exit(f"megaui commit {csha} missing gpgsig")
+        if not has_valid_final_sob(msg_body):
+            sys.exit(f"megaui commit {csha} missing valid final Signed-off-by trailer")
+        body_lines = [ln[4:] if ln.startswith("    ") else "" for ln in msg_body.splitlines()] if msg_body.splitlines() and all(ln == "" or ln.startswith("    ") for ln in msg_body.splitlines()) else msg_body.splitlines()
+        subj = next((ln.strip() for ln in body_lines if ln.strip()), "")
+        hits = re.findall(r"(?<![A-Z0-9-])KUI-\d{2}(?![A-Z0-9-])", subj)
+        if gov_sha and idx == 0:
+            if csha != gov_sha:
+                sys.exit(f"megaui governance commit mismatch: got={csha} want={gov_sha}")
+            if hits:
+                sys.exit(f"megaui governance commit {csha} must not carry KUI task ID: {hits}")
+            touched = [n.strip() for n in subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines() if n.strip()]
+            if touched != ["docs/plan/plan-long.md"]:
+                sys.exit(f"megaui governance commit {csha} must touch exact docs/plan/plan-long.md: {touched}")
+            continue
+        want_pid = EXPECTED_KUI_PREREQ_ORDER[idx - (1 if gov_sha else 0)]
+        if hits != [want_pid]:
+            sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
+        if want_pid == "KUI-28":
+            handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+            handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
+            if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
+                sys.exit("KUI-28 must only change the exact three plan documents")
+        if pcommits is not None and pcommits.get(want_pid) != csha:
+            sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
+        found[want_pid] = csha
+    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-28") != bsha:
+        sys.exit("megaui prereq history incomplete")
+    return found
+
+def inspect_megaui_image_identity(env_key, role, imgs, bsha):
+    env_val = os.environ.get(env_key, "").strip()
+    if env_val != imgs[role]:
+        sys.exit(f"{env_key} ({env_val!r}) != frozen handoff image for {role} ({imgs[role]!r})")
+    want_str = f"{imgs[role]}|{role}|{bsha}"
+    img_info = subprocess.check_output(
+        ["docker", "image", "inspect", "-f", '{{.Id}}|{{index .Config.Labels "ai.gitmega.image.role"}}|{{index .Config.Labels "org.opencontainers.image.revision"}}', env_val],
+        text=True,
+    ).strip()
+    if img_info != want_str:
+        sys.exit(f"{env_key} image identity mismatch: {img_info!r} != {want_str!r}")
+    return want_str
+
+repo_root = Path.cwd().resolve()
+data, pbase, bsha, imgs, pcommits, _ = load_and_verify_dep_kui_05_handoff(repo_root)
+megaui_repo = Path(os.environ.get("MEGAUI_REPO_DIR", str(repo_root.parent / "megaui"))).resolve()
+verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, str(data.get("governance_commit", "")).strip())
+inspect_megaui_image_identity("MEGAUI_DB_INIT_IMAGE", "megaui-db-init", imgs, bsha)
+PY
 export MEGA2_PULL_POLICY=never
 export MEGAUI_PULL_POLICY=never
 RUN_ID="$$-$(date +%s)-$RANDOM"
@@ -15593,13 +19504,13 @@ cleanup() {
   fi
 }
 trap cleanup EXIT
-EXISTING_CTRS=$(docker compose -p "$PROJ" "${ARGS[@]}" ps -aq)
-EXISTING_VOLS=$(docker volume ls -q --filter "label=com.docker.compose.project=${PROJ}")
-EXISTING_VOL_NAMES=$(docker volume ls -q --filter "name=^${PROJ}_")
-EXISTING_NETS=$(docker network ls -q --filter "label=com.docker.compose.project=${PROJ}")
-EXISTING_NAMED_NETS=$(docker network ls -q --filter "name=^${PROJ}-net$")
-test -z "$EXISTING_CTRS"
-test -z "$EXISTING_VOLS"
+EXISTING_CTRS=$(docker compose -p "$PROJ" "${ARGS[@]}" ps -aq) || exit 1
+EXISTING_VOLS=$(docker volume ls -q --filter "label=com.docker.compose.project=${PROJ}") || exit 1
+EXISTING_VOL_NAMES=$(docker volume ls -q --filter "name=^${PROJ}_") || exit 1
+EXISTING_NETS=$(docker network ls -q --filter "label=com.docker.compose.project=${PROJ}") || exit 1
+EXISTING_NAMED_NETS=$(docker network ls -q --filter "name=^${PROJ}-net$") || exit 1
+test -z "$EXISTING_CTRS" || exit 33
+test -z "$EXISTING_VOLS" || exit 35
 test -z "$EXISTING_VOL_NAMES"
 test -z "$EXISTING_NETS"
 test -z "$EXISTING_NAMED_NETS"
@@ -15611,7 +19522,7 @@ set +e
 PROJ="$PROJ" OVERRIDE="$WORKDIR/override.yml" bash "$WORKDIR/inner.sh"
 RC=$?
 set -e
-test "$RC" -ne 0
+test "$RC" -eq 33
 test "$(docker exec "$RD_SENTINEL" redis-cli GET krd36:preexisting)" = "keep"
 # Outer precheck collision subtest (M8-P2-3: outer fixture targeting already-existing $PROJ exits non-zero before KEEP_GUARD=1)
 set +e
@@ -15625,12 +19536,12 @@ PROJ="$PROJ" OVERRIDE="$WORKDIR/override.yml" bash -c '
     fi
   }
   trap cleanup EXIT
-  EXISTING_CTRS=$(docker compose -p "$PROJ" "${ARGS[@]}" ps -aq)
-  EXISTING_VOLS=$(docker volume ls -q --filter "label=com.docker.compose.project=${PROJ}")
-  EXISTING_VOL_NAMES=$(docker volume ls -q --filter "name=^${PROJ}_")
-  EXISTING_NETS=$(docker network ls -q --filter "label=com.docker.compose.project=${PROJ}")
-  EXISTING_NAMED_NETS=$(docker network ls -q --filter "name=^${PROJ}-net$")
-  test -z "$EXISTING_CTRS"
+  EXISTING_CTRS=$(docker compose -p "$PROJ" "${ARGS[@]}" ps -aq) || exit 1
+  EXISTING_VOLS=$(docker volume ls -q --filter "label=com.docker.compose.project=${PROJ}") || exit 1
+  EXISTING_VOL_NAMES=$(docker volume ls -q --filter "name=^${PROJ}_") || exit 1
+  EXISTING_NETS=$(docker network ls -q --filter "label=com.docker.compose.project=${PROJ}") || exit 1
+  EXISTING_NAMED_NETS=$(docker network ls -q --filter "name=^${PROJ}-net$") || exit 1
+  test -z "$EXISTING_CTRS" || exit 33
   test -z "$EXISTING_VOLS"
   test -z "$EXISTING_VOL_NAMES"
   test -z "$EXISTING_NETS"
@@ -15639,7 +19550,7 @@ PROJ="$PROJ" OVERRIDE="$WORKDIR/override.yml" bash -c '
 '
 RC_OUTER=$?
 set -e
-test "$RC_OUTER" -ne 0
+test "$RC_OUTER" -eq 33
 test "$(docker exec "$RD_SENTINEL" redis-cli GET krd36:preexisting)" = "keep"
 # Collision B: 5-check RETVOL precheck before RETVOL_GUARD=1, remove container AND networks -> 0 containers & 0 networks -> volume-only guard blocks COMPOSE_OWNED=1
 EXISTING_RC=$(docker compose -p "$PROJ_RETVOL" "${RETVOL_ARGS[@]}" ps -aq)
@@ -15673,11 +19584,11 @@ set +e
 PROJ="$PROJ_RETVOL" OVERRIDE="$WORKDIR/override-retvol.yml" bash "$WORKDIR/inner.sh"
 RC_RET=$?
 set -e
-test "$RC_RET" -ne 0
+test "$RC_RET" -eq 35
 docker volume inspect "$VOL_RET" >/dev/null
 ```
 
-- [ ] 默认测试栈保持在线时启动四镜像共存栈 `krd36-env-$$`（`$WORKDIR/override.yml` + 零 `FLUSHDB`），校验仓外 `DEP_KUI_05_HANDOFF_FILE`、四服务 `.Image`、三项 `megaui` 容器 OCI role/revision 与同胞 `megaui` 31 笔可达链、无 dev 跳过开关与动态 `megaui-collab` `/readyz == 200`：
+- [ ] 默认测试栈保持在线时启动四镜像共存栈 `krd36-env-$$`（`$WORKDIR/override.yml` + 零 `FLUSHDB`），校验仓外 `DEP_KUI_05_HANDOFF_FILE`、四服务 `.Image`、三项 `megaui` 容器 OCI role/revision 与同胞 `megaui` 33 笔可达链、无 dev 跳过开关与动态 `megaui-collab` `/readyz == 200`：
 
 ```bash
 set -euo pipefail
@@ -15955,7 +19866,11 @@ print(f"KRD36_ENTRY_GENERATION={prior_generation + 1}")
 PY
 )"
 export KRD36_ENTRY_GENERATION="${KRD36_ENTRY_GENERATION#KRD36_ENTRY_GENERATION=}"
-export MEGA2_IMAGE="${MEGA2_IMAGE:-mega2-krd25-check}"
+export MEGA2_IMAGE="${KRD32_IMAGE_ID:?}" MEGA2_PULL_POLICY=never
+check_pin KRD32 "$KRD32_TAG" "$KRD32_IMAGE_ID"
+test "${KRD32_IMAGE_ID:?KRD-32 frozen image ID required}" = "$(docker image inspect -f '{{.Id}}' "$KRD32_TAG")"
+test "$(docker image inspect -f '{{.Id}}' "$MEGA2_IMAGE")" = "$KRD32_IMAGE_ID"
+export MEGA2_IMAGE="$KRD32_IMAGE_ID"
 export MEGA2_PULL_POLICY=never
 export MEGAUI_PULL_POLICY=never
 test -n "${MEGAUI_IMAGE:-}"
@@ -15971,7 +19886,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -16073,7 +19988,7 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 31 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 33 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
@@ -16089,6 +20004,22 @@ def load_and_verify_dep_kui_05_handoff(root):
     return data, pbase, bsha, imgs, pcommits, want_bundle
 
 def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha=""):
+    def check_landing(commit, files):
+        def vcs(*args):
+            return subprocess.check_output(["libra", "--no-pager", *args], cwd=str(megaui_repo), text=True)
+        hdr, sep, body = vcs("log", "-n", "1", "--pretty=raw", commit).partition("\n\n")
+        pp = re.findall(r"(?m)^parent ([0-9a-f]{40})$", hdr)
+        if len(pp) != 1 or not sep or not re.search(r"(?m)^gpgsig \S", hdr) or not has_valid_final_sob(body):
+            sys.exit("megaui landing signature, parent or DCO mismatch")
+        if set(vcs("diff", "--name-only", pp[0], commit).splitlines()) != files:
+            sys.exit("megaui landing write set mismatch")
+        return pp[0]
+    docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
+    if gov_sha:
+        if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
+            sys.exit("plan-long commit does not follow landing")
+    check_landing(landing, docs)
     if not megaui_repo.is_dir():
         sys.exit(f"missing sibling megaui repo: {megaui_repo}")
     if subprocess.check_output(["libra", "rev-parse", "--no-pager", "--verify", pbase + "^{commit}"], cwd=str(megaui_repo), text=True).strip() != pbase:
@@ -16111,7 +20042,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
         want_parent = pbase if idx == 0 else revs[idx - 1]
         if parents != [want_parent]:
             sys.exit(f"megaui commit {csha} parent mismatch: got={parents} want={[want_parent]}")
-        if not re.search(r"(?m)^gpgsig ", header):
+        if not re.search(r"(?m)^gpgsig \S", header):
             sys.exit(f"megaui commit {csha} missing gpgsig")
         if not has_valid_final_sob(msg_body):
             sys.exit(f"megaui commit {csha} missing valid final Signed-off-by trailer")
@@ -16128,8 +20059,13 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                 sys.exit(f"megaui governance commit {csha} must touch exact docs/plan/plan-long.md: {touched}")
             continue
         want_pid = EXPECTED_KUI_PREREQ_ORDER[idx - (1 if gov_sha else 0)]
-        if len(set(hits)) != 1 or hits[0] != want_pid:
+        if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
+        if want_pid == "KUI-28":
+            handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+            handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
+            if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
+                sys.exit("KUI-28 must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
@@ -16170,18 +20106,33 @@ def outside_out(raw, label, root):
     if peer.is_dir() and p.is_relative_to(peer.resolve()): sys.exit(label + " must reside outside peer repo")
 outside_out(os.environ.get("DEP_KRD_05_HANDOFF_FILE", ""), "DEP_KRD_05_HANDOFF_FILE", Path.cwd().resolve())
 PY
-docker compose -f docker/docker-compose.test.yml up -d --wait postgres redis
+test "${MEGA2_IT_PROJECT:?dedicated baseline}" != mega2-it
+for dep in postgres redis; do
+  test "$(docker compose -p "$MEGA2_IT_PROJECT" -f docker/docker-compose.test.yml ps --status running --services "$dep")" = "$dep"
+done
 RUN_ID="$$-$(date +%s)-$RANDOM"
 PROJ="krd36-env-${RUN_ID}"
 WORKDIR="$(mktemp -d)"
-COMPOSE_OWNED=0
+LEASE_STARTED=0
 cleanup() {
-  if [ "${COMPOSE_OWNED:-0}" -eq 1 ]; then
-    docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" --profile app --profile web down -v --remove-orphans >/dev/null 2>&1 || true
+  local rc=$?
+  trap - EXIT
+  trap '' INT HUP TERM
+  if [ "$LEASE_STARTED" = 1 ] && [ ! -f "$WORKDIR/closed" ]; then
+    python3 "$PIN_ROOT/krd-compose.py" finish "$PROJ" "$WORKDIR" || exit 1
   fi
-  rm -rf "$WORKDIR"
+  rm -rf "$WORKDIR" || exit 1
+  exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+
+
+
+
+
+
 cat > "$WORKDIR/override.yml" <<YAML
 services:
   postgres:
@@ -16215,9 +20166,12 @@ test -z "$EXISTING_VOLS"
 test -z "$EXISTING_VOL_NAMES"
 test -z "$EXISTING_NETS"
 test -z "$EXISTING_NAMED_NETS"
-COMPOSE_OWNED=1
-docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" up -d --wait postgres redis rustfs rustfs-init
-docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" --profile app --profile web up -d
+python3 "$PIN_ROOT/krd-compose.py" prepare "$PROJ" "$WORKDIR"
+LEASE_STARTED=1
+docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" -f "$WORKDIR/lease.json" up -d --wait postgres redis rustfs rustfs-init
+python3 "$PIN_ROOT/krd-compose.py" record "$PROJ" "$WORKDIR"
+docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" -f "$WORKDIR/lease.json" --profile app --profile web up -d
+python3 "$PIN_ROOT/krd-compose.py" record "$PROJ" "$WORKDIR"
 python3 - "$PROJ" "$WORKDIR/override.yml" <<'PY'
 import hashlib, json, os, re, subprocess, sys
 from pathlib import Path
@@ -16225,7 +20179,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -16327,7 +20281,7 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 31 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 33 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
@@ -16343,6 +20297,22 @@ def load_and_verify_dep_kui_05_handoff(root):
     return data, pbase, bsha, imgs, pcommits, want_bundle
 
 def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha=""):
+    def check_landing(commit, files):
+        def vcs(*args):
+            return subprocess.check_output(["libra", "--no-pager", *args], cwd=str(megaui_repo), text=True)
+        hdr, sep, body = vcs("log", "-n", "1", "--pretty=raw", commit).partition("\n\n")
+        pp = re.findall(r"(?m)^parent ([0-9a-f]{40})$", hdr)
+        if len(pp) != 1 or not sep or not re.search(r"(?m)^gpgsig \S", hdr) or not has_valid_final_sob(body):
+            sys.exit("megaui landing signature, parent or DCO mismatch")
+        if set(vcs("diff", "--name-only", pp[0], commit).splitlines()) != files:
+            sys.exit("megaui landing write set mismatch")
+        return pp[0]
+    docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
+    if gov_sha:
+        if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
+            sys.exit("plan-long commit does not follow landing")
+    check_landing(landing, docs)
     if not megaui_repo.is_dir():
         sys.exit(f"missing sibling megaui repo: {megaui_repo}")
     if subprocess.check_output(["libra", "rev-parse", "--no-pager", "--verify", pbase + "^{commit}"], cwd=str(megaui_repo), text=True).strip() != pbase:
@@ -16365,7 +20335,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
         want_parent = pbase if idx == 0 else revs[idx - 1]
         if parents != [want_parent]:
             sys.exit(f"megaui commit {csha} parent mismatch: got={parents} want={[want_parent]}")
-        if not re.search(r"(?m)^gpgsig ", header):
+        if not re.search(r"(?m)^gpgsig \S", header):
             sys.exit(f"megaui commit {csha} missing gpgsig")
         if not has_valid_final_sob(msg_body):
             sys.exit(f"megaui commit {csha} missing valid final Signed-off-by trailer")
@@ -16382,8 +20352,13 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                 sys.exit(f"megaui governance commit {csha} must touch exact docs/plan/plan-long.md: {touched}")
             continue
         want_pid = EXPECTED_KUI_PREREQ_ORDER[idx - (1 if gov_sha else 0)]
-        if len(set(hits)) != 1 or hits[0] != want_pid:
+        if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
+        if want_pid == "KUI-28":
+            handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+            handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
+            if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
+                sys.exit("KUI-28 must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
@@ -16444,7 +20419,7 @@ echo "$ADDR" | grep -qE '^127\.0\.0\.1:[0-9]+$'
 READY=0
 code=000
 for _ in $(seq 1 40); do
-  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://${ADDR}/readyz" || true)
+  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://${ADDR}/readyz") || code=000
   if [ "$code" = "200" ]; then READY=1; break; fi
   sleep 2
 done
@@ -16457,7 +20432,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -16559,7 +20534,7 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 31 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 33 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
@@ -16575,6 +20550,22 @@ def load_and_verify_dep_kui_05_handoff(root):
     return data, pbase, bsha, imgs, pcommits, want_bundle
 
 def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha=""):
+    def check_landing(commit, files):
+        def vcs(*args):
+            return subprocess.check_output(["libra", "--no-pager", *args], cwd=str(megaui_repo), text=True)
+        hdr, sep, body = vcs("log", "-n", "1", "--pretty=raw", commit).partition("\n\n")
+        pp = re.findall(r"(?m)^parent ([0-9a-f]{40})$", hdr)
+        if len(pp) != 1 or not sep or not re.search(r"(?m)^gpgsig \S", hdr) or not has_valid_final_sob(body):
+            sys.exit("megaui landing signature, parent or DCO mismatch")
+        if set(vcs("diff", "--name-only", pp[0], commit).splitlines()) != files:
+            sys.exit("megaui landing write set mismatch")
+        return pp[0]
+    docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
+    if gov_sha:
+        if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
+            sys.exit("plan-long commit does not follow landing")
+    check_landing(landing, docs)
     if not megaui_repo.is_dir():
         sys.exit(f"missing sibling megaui repo: {megaui_repo}")
     if subprocess.check_output(["libra", "rev-parse", "--no-pager", "--verify", pbase + "^{commit}"], cwd=str(megaui_repo), text=True).strip() != pbase:
@@ -16597,7 +20588,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
         want_parent = pbase if idx == 0 else revs[idx - 1]
         if parents != [want_parent]:
             sys.exit(f"megaui commit {csha} parent mismatch: got={parents} want={[want_parent]}")
-        if not re.search(r"(?m)^gpgsig ", header):
+        if not re.search(r"(?m)^gpgsig \S", header):
             sys.exit(f"megaui commit {csha} missing gpgsig")
         if not has_valid_final_sob(msg_body):
             sys.exit(f"megaui commit {csha} missing valid final Signed-off-by trailer")
@@ -16614,8 +20605,13 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                 sys.exit(f"megaui governance commit {csha} must touch exact docs/plan/plan-long.md: {touched}")
             continue
         want_pid = EXPECTED_KUI_PREREQ_ORDER[idx - (1 if gov_sha else 0)]
-        if len(set(hits)) != 1 or hits[0] != want_pid:
+        if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
+        if want_pid == "KUI-28":
+            handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+            handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
+            if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
+                sys.exit("KUI-28 must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
@@ -16671,8 +20667,14 @@ m2_want = subprocess.check_output(["docker", "image", "inspect", os.environ["MEG
 m2_got = subprocess.check_output(["docker", "inspect", "-f", "{{.Image}}", m2_cid], text=True).strip()
 if (not m2_cid) or m2_got != m2_want or re.fullmatch(r"sha256:[0-9a-f]{64}", m2_want) is None:
     sys.exit(f"mega2 image identity invalid before provisional stage 2: {m2_got!r} != {m2_want!r}")
+subprocess.run(["bash", "-euc", 'source "$PIN_ROOT/pins.sh"; check_pin KRD32 "$KRD32_TAG" "$KRD32_IMAGE_ID"'], check=True)
+if m2_want != os.environ["KRD32_IMAGE_ID"]:
+    sys.exit("stage image differs from frozen KRD32")
+subprocess.run([sys.executable, str(Path(os.environ["PIN_ROOT"])/"krd-compose.py"),
+                "finish-live", sys.argv[1], str(Path(sys.argv[2]).parent)], check=True)
 out_p = run_dir / "ver2.json"
 payload = {
+    "cleanup_ok": True,
     "stage": "ver2",
     "run_id": run_id,
     "dep_kui_05_bundle_sha256": bundle_sha,
@@ -16775,13 +20777,89 @@ new_state = {
     "known_run_ids": sorted(r for r in known_set if isinstance(r, str)),
     "valid_stages": v_stages,
 }
-_tmp_st = state_p.parent / f".krd36-run-dir.{os.getpid()}.{os.urandom(8).hex()}"
+receipt_digest = hashlib.sha256(out_p.read_bytes()).hexdigest()
+proposal = Path(sys.argv[2]).parent / "proposal.json"
+with proposal.open("x", encoding="utf-8") as fh:
+    json.dump([str(run_dir), entry_generation, attempt_stage, receipt_digest, new_state], fh)
+PY
+test -f "$WORKDIR/closed"
+PROPOSAL=$(cat "$WORKDIR/proposal.json")
+rm -rf "$WORKDIR"
+trap - EXIT
+exec python3 - "$PROPOSAL" <<'PY'
+import fcntl, hashlib, json, os, signal, stat, sys, tempfile
+from pathlib import Path
+def interrupted(signum, frame):
+    raise SystemExit(128 + signum)
+stops = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+for sig in stops:
+    signal.signal(sig, interrupted)
+root, generation, stage, digest, proposed = json.loads(sys.argv[1])
+run_dir = Path(root)
+run_id = os.environ["KRD36_RUN_ID"].strip()
+if (Path(os.environ["KRD36_RUN_DIR"].strip()).resolve() != run_dir
+        or run_dir.resolve() != run_dir or not run_dir.is_dir()
+        or type(stage) is not int or stage not in (2,3,4,5)
+        or type(generation) is not int or generation != int(os.environ["KRD36_ENTRY_GENERATION"])):
+    sys.exit("stage identity changed")
+def regular(name, flags):
+    fd = os.open(str(run_dir/name), flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        sys.exit("non-regular stage metadata")
+    return fd
+lock = regular(".krd36-transition.lock", os.O_RDWR)
+fcntl.flock(lock, fcntl.LOCK_EX)
+with os.fdopen(regular(".krd36-run-dir.json", os.O_RDONLY), "rb") as f:
+    prior = json.load(f)
+with os.fdopen(regular(f"ver{stage}.json", os.O_RDONLY), "rb") as f:
+    content = f.read()
+row = json.loads(content)
+if (type(prior.get("generation")) is not int or prior["generation"] != generation
+        or prior.get("handoff_revoked") is not True or prior.get("invalidated_from_stage") != stage
+        or hashlib.sha256(content).hexdigest() != digest or row["run_id"] != run_id
+        or row["stage"] != f"ver{stage}" or row["cleanup_ok"] is not True
+        or proposed["generation"] != generation+1 or proposed["valid_stages"].get(f"ver{stage}") != run_id):
+    sys.exit("stale or incomplete stage acknowledgement")
+restore = None
+tmp = None
 try:
-    _tmp_st.write_text(json.dumps(new_state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(_tmp_st, state_p)
+    with tempfile.NamedTemporaryFile("w", dir=run_dir, delete=False) as fh:
+        tmp = Path(fh.name)
+        json.dump(proposed, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    signal.pthread_sigmask(signal.SIG_BLOCK, stops)
+    if set(stops).intersection(signal.sigpending()):
+        sys.exit("cancelled before stage publication")
+    with tempfile.NamedTemporaryFile("w", dir=run_dir, delete=False) as rollback:
+        restore = Path(rollback.name)
+        json.dump(prior, rollback, indent=2, sort_keys=True)
+        rollback.write("\n")
+        rollback.flush()
+        os.fsync(rollback.fileno())
+    os.replace(tmp, run_dir/".krd36-run-dir.json")
+    if set(stops).intersection(signal.sigpending()):
+        os.replace(restore, run_dir/".krd36-run-dir.json")
+        sys.exit("cancelled during stage publication")
+    try:
+        restore.unlink()
+    except OSError:
+        os.replace(restore, run_dir/".krd36-run-dir.json")
+        raise
+    os._exit(0)
 finally:
-    _tmp_st.unlink(missing_ok=True)
-print("KRD36_VER2_PROVISIONAL_OK")
+    if tmp is not None:
+        tmp.unlink(missing_ok=True)
+    if restore is not None:
+        restore.unlink(missing_ok=True)
+
+
+
+
+
+
 PY
 ```
 
@@ -17063,7 +21141,11 @@ print(f"KRD36_ENTRY_GENERATION={prior_generation + 1}")
 PY
 )"
 export KRD36_ENTRY_GENERATION="${KRD36_ENTRY_GENERATION#KRD36_ENTRY_GENERATION=}"
-export MEGA2_IMAGE="${MEGA2_IMAGE:-mega2-krd25-check}"
+export MEGA2_IMAGE="${KRD32_IMAGE_ID:?}" MEGA2_PULL_POLICY=never
+check_pin KRD32 "$KRD32_TAG" "$KRD32_IMAGE_ID"
+test "${KRD32_IMAGE_ID:?KRD-32 frozen image ID required}" = "$(docker image inspect -f '{{.Id}}' "$KRD32_TAG")"
+test "$(docker image inspect -f '{{.Id}}' "$MEGA2_IMAGE")" = "$KRD32_IMAGE_ID"
+export MEGA2_IMAGE="$KRD32_IMAGE_ID"
 export MEGA2_PULL_POLICY=never
 export MEGAUI_PULL_POLICY=never
 test -n "${MEGAUI_IMAGE:-}"
@@ -17079,7 +21161,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -17181,7 +21263,7 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 31 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 33 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
@@ -17197,6 +21279,22 @@ def load_and_verify_dep_kui_05_handoff(root):
     return data, pbase, bsha, imgs, pcommits, want_bundle
 
 def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha=""):
+    def check_landing(commit, files):
+        def vcs(*args):
+            return subprocess.check_output(["libra", "--no-pager", *args], cwd=str(megaui_repo), text=True)
+        hdr, sep, body = vcs("log", "-n", "1", "--pretty=raw", commit).partition("\n\n")
+        pp = re.findall(r"(?m)^parent ([0-9a-f]{40})$", hdr)
+        if len(pp) != 1 or not sep or not re.search(r"(?m)^gpgsig \S", hdr) or not has_valid_final_sob(body):
+            sys.exit("megaui landing signature, parent or DCO mismatch")
+        if set(vcs("diff", "--name-only", pp[0], commit).splitlines()) != files:
+            sys.exit("megaui landing write set mismatch")
+        return pp[0]
+    docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
+    if gov_sha:
+        if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
+            sys.exit("plan-long commit does not follow landing")
+    check_landing(landing, docs)
     if not megaui_repo.is_dir():
         sys.exit(f"missing sibling megaui repo: {megaui_repo}")
     if subprocess.check_output(["libra", "rev-parse", "--no-pager", "--verify", pbase + "^{commit}"], cwd=str(megaui_repo), text=True).strip() != pbase:
@@ -17219,7 +21317,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
         want_parent = pbase if idx == 0 else revs[idx - 1]
         if parents != [want_parent]:
             sys.exit(f"megaui commit {csha} parent mismatch: got={parents} want={[want_parent]}")
-        if not re.search(r"(?m)^gpgsig ", header):
+        if not re.search(r"(?m)^gpgsig \S", header):
             sys.exit(f"megaui commit {csha} missing gpgsig")
         if not has_valid_final_sob(msg_body):
             sys.exit(f"megaui commit {csha} missing valid final Signed-off-by trailer")
@@ -17236,8 +21334,13 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                 sys.exit(f"megaui governance commit {csha} must touch exact docs/plan/plan-long.md: {touched}")
             continue
         want_pid = EXPECTED_KUI_PREREQ_ORDER[idx - (1 if gov_sha else 0)]
-        if len(set(hits)) != 1 or hits[0] != want_pid:
+        if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
+        if want_pid == "KUI-28":
+            handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+            handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
+            if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
+                sys.exit("KUI-28 must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
@@ -17266,18 +21369,33 @@ inspect_megaui_image_identity("MEGAUI_IMAGE", "megaui", imgs, bsha)
 inspect_megaui_image_identity("MEGAUI_COLLAB_IMAGE", "megaui-collab", imgs, bsha)
 inspect_megaui_image_identity("MEGAUI_DB_INIT_IMAGE", "megaui-db-init", imgs, bsha)
 PY
-docker compose -f docker/docker-compose.test.yml up -d --wait postgres redis
+test "${MEGA2_IT_PROJECT:?dedicated baseline}" != mega2-it
+for dep in postgres redis; do
+  test "$(docker compose -p "$MEGA2_IT_PROJECT" -f docker/docker-compose.test.yml ps --status running --services "$dep")" = "$dep"
+done
 RUN_ID="$$-$(date +%s)-$RANDOM"
 PROJ="krd36-401-${RUN_ID}"
 WORKDIR="$(mktemp -d)"
-COMPOSE_OWNED=0
+LEASE_STARTED=0
 cleanup() {
-  if [ "${COMPOSE_OWNED:-0}" -eq 1 ]; then
-    docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" --profile app --profile web down -v --remove-orphans >/dev/null 2>&1 || true
+  local rc=$?
+  trap - EXIT
+  trap '' INT HUP TERM
+  if [ "$LEASE_STARTED" = 1 ] && [ ! -f "$WORKDIR/closed" ]; then
+    python3 "$PIN_ROOT/krd-compose.py" finish "$PROJ" "$WORKDIR" || exit 1
   fi
-  rm -rf "$WORKDIR"
+  rm -rf "$WORKDIR" || exit 1
+  exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+
+
+
+
+
+
 cat > "$WORKDIR/override.yml" <<YAML
 services:
   postgres:
@@ -17311,9 +21429,12 @@ test -z "$EXISTING_VOLS"
 test -z "$EXISTING_VOL_NAMES"
 test -z "$EXISTING_NETS"
 test -z "$EXISTING_NAMED_NETS"
-COMPOSE_OWNED=1
-docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" up -d --wait postgres redis rustfs rustfs-init
-docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" --profile app --profile web up -d
+python3 "$PIN_ROOT/krd-compose.py" prepare "$PROJ" "$WORKDIR"
+LEASE_STARTED=1
+docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" -f "$WORKDIR/lease.json" up -d --wait postgres redis rustfs rustfs-init
+python3 "$PIN_ROOT/krd-compose.py" record "$PROJ" "$WORKDIR"
+docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" -f "$WORKDIR/lease.json" --profile app --profile web up -d
+python3 "$PIN_ROOT/krd-compose.py" record "$PROJ" "$WORKDIR"
 python3 - "$PROJ" "$WORKDIR/override.yml" <<'PY'
 import hashlib, json, os, re, subprocess, sys
 from pathlib import Path
@@ -17321,7 +21442,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -17423,7 +21544,7 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 31 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 33 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
@@ -17439,6 +21560,22 @@ def load_and_verify_dep_kui_05_handoff(root):
     return data, pbase, bsha, imgs, pcommits, want_bundle
 
 def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha=""):
+    def check_landing(commit, files):
+        def vcs(*args):
+            return subprocess.check_output(["libra", "--no-pager", *args], cwd=str(megaui_repo), text=True)
+        hdr, sep, body = vcs("log", "-n", "1", "--pretty=raw", commit).partition("\n\n")
+        pp = re.findall(r"(?m)^parent ([0-9a-f]{40})$", hdr)
+        if len(pp) != 1 or not sep or not re.search(r"(?m)^gpgsig \S", hdr) or not has_valid_final_sob(body):
+            sys.exit("megaui landing signature, parent or DCO mismatch")
+        if set(vcs("diff", "--name-only", pp[0], commit).splitlines()) != files:
+            sys.exit("megaui landing write set mismatch")
+        return pp[0]
+    docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
+    if gov_sha:
+        if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
+            sys.exit("plan-long commit does not follow landing")
+    check_landing(landing, docs)
     if not megaui_repo.is_dir():
         sys.exit(f"missing sibling megaui repo: {megaui_repo}")
     if subprocess.check_output(["libra", "rev-parse", "--no-pager", "--verify", pbase + "^{commit}"], cwd=str(megaui_repo), text=True).strip() != pbase:
@@ -17461,7 +21598,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
         want_parent = pbase if idx == 0 else revs[idx - 1]
         if parents != [want_parent]:
             sys.exit(f"megaui commit {csha} parent mismatch: got={parents} want={[want_parent]}")
-        if not re.search(r"(?m)^gpgsig ", header):
+        if not re.search(r"(?m)^gpgsig \S", header):
             sys.exit(f"megaui commit {csha} missing gpgsig")
         if not has_valid_final_sob(msg_body):
             sys.exit(f"megaui commit {csha} missing valid final Signed-off-by trailer")
@@ -17478,8 +21615,13 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                 sys.exit(f"megaui governance commit {csha} must touch exact docs/plan/plan-long.md: {touched}")
             continue
         want_pid = EXPECTED_KUI_PREREQ_ORDER[idx - (1 if gov_sha else 0)]
-        if len(set(hits)) != 1 or hits[0] != want_pid:
+        if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
+        if want_pid == "KUI-28":
+            handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+            handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
+            if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
+                sys.exit("KUI-28 must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
@@ -17531,12 +21673,20 @@ ADDR=$(docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/
 READY=0
 code=000
 for _ in $(seq 1 40); do
-  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://${ADDR}/readyz" || true)
+  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://${ADDR}/readyz") || code=000
   if [ "$code" = "200" ]; then READY=1; break; fi
   sleep 2
 done
 test "$READY" -eq 1
 test "$code" = "200"
+WEB_ADDR=$(docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" port megaui-next 7001)
+test -n "$WEB_ADDR"
+live=0
+for _ in $(seq 1 40); do
+  if code=$(curl -sS --connect-timeout 2 --max-time 5 -o /dev/null -w '%{http_code}' "http://$WEB_ADDR/api/livez") && [ "$code" = 200 ]; then live=1; break; fi
+  sleep 2
+done
+test "$live" = 1
 URL=$(docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" exec -T megaui-collab printenv MEGA_COLLAB_AUTHZ_URL)
 test -n "$URL"
 docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" exec -T megaui-collab node -e '
@@ -17560,7 +21710,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -17662,7 +21812,7 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 31 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 33 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
@@ -17678,6 +21828,22 @@ def load_and_verify_dep_kui_05_handoff(root):
     return data, pbase, bsha, imgs, pcommits, want_bundle
 
 def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha=""):
+    def check_landing(commit, files):
+        def vcs(*args):
+            return subprocess.check_output(["libra", "--no-pager", *args], cwd=str(megaui_repo), text=True)
+        hdr, sep, body = vcs("log", "-n", "1", "--pretty=raw", commit).partition("\n\n")
+        pp = re.findall(r"(?m)^parent ([0-9a-f]{40})$", hdr)
+        if len(pp) != 1 or not sep or not re.search(r"(?m)^gpgsig \S", hdr) or not has_valid_final_sob(body):
+            sys.exit("megaui landing signature, parent or DCO mismatch")
+        if set(vcs("diff", "--name-only", pp[0], commit).splitlines()) != files:
+            sys.exit("megaui landing write set mismatch")
+        return pp[0]
+    docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
+    if gov_sha:
+        if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
+            sys.exit("plan-long commit does not follow landing")
+    check_landing(landing, docs)
     if not megaui_repo.is_dir():
         sys.exit(f"missing sibling megaui repo: {megaui_repo}")
     if subprocess.check_output(["libra", "rev-parse", "--no-pager", "--verify", pbase + "^{commit}"], cwd=str(megaui_repo), text=True).strip() != pbase:
@@ -17700,7 +21866,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
         want_parent = pbase if idx == 0 else revs[idx - 1]
         if parents != [want_parent]:
             sys.exit(f"megaui commit {csha} parent mismatch: got={parents} want={[want_parent]}")
-        if not re.search(r"(?m)^gpgsig ", header):
+        if not re.search(r"(?m)^gpgsig \S", header):
             sys.exit(f"megaui commit {csha} missing gpgsig")
         if not has_valid_final_sob(msg_body):
             sys.exit(f"megaui commit {csha} missing valid final Signed-off-by trailer")
@@ -17717,8 +21883,13 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                 sys.exit(f"megaui governance commit {csha} must touch exact docs/plan/plan-long.md: {touched}")
             continue
         want_pid = EXPECTED_KUI_PREREQ_ORDER[idx - (1 if gov_sha else 0)]
-        if len(set(hits)) != 1 or hits[0] != want_pid:
+        if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
+        if want_pid == "KUI-28":
+            handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+            handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
+            if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
+                sys.exit("KUI-28 must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
@@ -17774,8 +21945,14 @@ m2_want = subprocess.check_output(["docker", "image", "inspect", os.environ["MEG
 m2_got = subprocess.check_output(["docker", "inspect", "-f", "{{.Image}}", m2_cid], text=True).strip()
 if (not m2_cid) or m2_got != m2_want or re.fullmatch(r"sha256:[0-9a-f]{64}", m2_want) is None:
     sys.exit(f"mega2 image identity invalid before provisional stage 3: {m2_got!r} != {m2_want!r}")
+subprocess.run(["bash", "-euc", 'source "$PIN_ROOT/pins.sh"; check_pin KRD32 "$KRD32_TAG" "$KRD32_IMAGE_ID"'], check=True)
+if m2_want != os.environ["KRD32_IMAGE_ID"]:
+    sys.exit("stage image differs from frozen KRD32")
+subprocess.run([sys.executable, str(Path(os.environ["PIN_ROOT"])/"krd-compose.py"),
+                "finish-live", sys.argv[1], str(Path(sys.argv[2]).parent)], check=True)
 out_p = run_dir / "ver3.json"
 payload = {
+    "cleanup_ok": True,
     "stage": "ver3",
     "run_id": run_id,
     "dep_kui_05_bundle_sha256": bundle_sha,
@@ -17877,13 +22054,89 @@ new_state = {
     "known_run_ids": sorted(r for r in known_set if isinstance(r, str)),
     "valid_stages": v_stages,
 }
-_tmp_st = state_p.parent / f".krd36-run-dir.{os.getpid()}.{os.urandom(8).hex()}"
+receipt_digest = hashlib.sha256(out_p.read_bytes()).hexdigest()
+proposal = Path(sys.argv[2]).parent / "proposal.json"
+with proposal.open("x", encoding="utf-8") as fh:
+    json.dump([str(run_dir), entry_generation, attempt_stage, receipt_digest, new_state], fh)
+PY
+test -f "$WORKDIR/closed"
+PROPOSAL=$(cat "$WORKDIR/proposal.json")
+rm -rf "$WORKDIR"
+trap - EXIT
+exec python3 - "$PROPOSAL" <<'PY'
+import fcntl, hashlib, json, os, signal, stat, sys, tempfile
+from pathlib import Path
+def interrupted(signum, frame):
+    raise SystemExit(128 + signum)
+stops = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+for sig in stops:
+    signal.signal(sig, interrupted)
+root, generation, stage, digest, proposed = json.loads(sys.argv[1])
+run_dir = Path(root)
+run_id = os.environ["KRD36_RUN_ID"].strip()
+if (Path(os.environ["KRD36_RUN_DIR"].strip()).resolve() != run_dir
+        or run_dir.resolve() != run_dir or not run_dir.is_dir()
+        or type(stage) is not int or stage not in (2,3,4,5)
+        or type(generation) is not int or generation != int(os.environ["KRD36_ENTRY_GENERATION"])):
+    sys.exit("stage identity changed")
+def regular(name, flags):
+    fd = os.open(str(run_dir/name), flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        sys.exit("non-regular stage metadata")
+    return fd
+lock = regular(".krd36-transition.lock", os.O_RDWR)
+fcntl.flock(lock, fcntl.LOCK_EX)
+with os.fdopen(regular(".krd36-run-dir.json", os.O_RDONLY), "rb") as f:
+    prior = json.load(f)
+with os.fdopen(regular(f"ver{stage}.json", os.O_RDONLY), "rb") as f:
+    content = f.read()
+row = json.loads(content)
+if (type(prior.get("generation")) is not int or prior["generation"] != generation
+        or prior.get("handoff_revoked") is not True or prior.get("invalidated_from_stage") != stage
+        or hashlib.sha256(content).hexdigest() != digest or row["run_id"] != run_id
+        or row["stage"] != f"ver{stage}" or row["cleanup_ok"] is not True
+        or proposed["generation"] != generation+1 or proposed["valid_stages"].get(f"ver{stage}") != run_id):
+    sys.exit("stale or incomplete stage acknowledgement")
+restore = None
+tmp = None
 try:
-    _tmp_st.write_text(json.dumps(new_state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(_tmp_st, state_p)
+    with tempfile.NamedTemporaryFile("w", dir=run_dir, delete=False) as fh:
+        tmp = Path(fh.name)
+        json.dump(proposed, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    signal.pthread_sigmask(signal.SIG_BLOCK, stops)
+    if set(stops).intersection(signal.sigpending()):
+        sys.exit("cancelled before stage publication")
+    with tempfile.NamedTemporaryFile("w", dir=run_dir, delete=False) as rollback:
+        restore = Path(rollback.name)
+        json.dump(prior, rollback, indent=2, sort_keys=True)
+        rollback.write("\n")
+        rollback.flush()
+        os.fsync(rollback.fileno())
+    os.replace(tmp, run_dir/".krd36-run-dir.json")
+    if set(stops).intersection(signal.sigpending()):
+        os.replace(restore, run_dir/".krd36-run-dir.json")
+        sys.exit("cancelled during stage publication")
+    try:
+        restore.unlink()
+    except OSError:
+        os.replace(restore, run_dir/".krd36-run-dir.json")
+        raise
+    os._exit(0)
 finally:
-    _tmp_st.unlink(missing_ok=True)
-print("KRD36_VER3_PROVISIONAL_OK")
+    if tmp is not None:
+        tmp.unlink(missing_ok=True)
+    if restore is not None:
+        restore.unlink(missing_ok=True)
+
+
+
+
+
+
 PY
 ```
 
@@ -18165,7 +22418,11 @@ print(f"KRD36_ENTRY_GENERATION={prior_generation + 1}")
 PY
 )"
 export KRD36_ENTRY_GENERATION="${KRD36_ENTRY_GENERATION#KRD36_ENTRY_GENERATION=}"
-export MEGA2_IMAGE="${MEGA2_IMAGE:-mega2-krd25-check}"
+export MEGA2_IMAGE="${KRD32_IMAGE_ID:?}" MEGA2_PULL_POLICY=never
+check_pin KRD32 "$KRD32_TAG" "$KRD32_IMAGE_ID"
+test "${KRD32_IMAGE_ID:?KRD-32 frozen image ID required}" = "$(docker image inspect -f '{{.Id}}' "$KRD32_TAG")"
+test "$(docker image inspect -f '{{.Id}}' "$MEGA2_IMAGE")" = "$KRD32_IMAGE_ID"
+export MEGA2_IMAGE="$KRD32_IMAGE_ID"
 export MEGA2_PULL_POLICY=never
 export MEGAUI_PULL_POLICY=never
 test -n "${MEGAUI_IMAGE:-}"
@@ -18181,7 +22438,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -18283,7 +22540,7 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 31 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 33 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
@@ -18299,6 +22556,22 @@ def load_and_verify_dep_kui_05_handoff(root):
     return data, pbase, bsha, imgs, pcommits, want_bundle
 
 def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha=""):
+    def check_landing(commit, files):
+        def vcs(*args):
+            return subprocess.check_output(["libra", "--no-pager", *args], cwd=str(megaui_repo), text=True)
+        hdr, sep, body = vcs("log", "-n", "1", "--pretty=raw", commit).partition("\n\n")
+        pp = re.findall(r"(?m)^parent ([0-9a-f]{40})$", hdr)
+        if len(pp) != 1 or not sep or not re.search(r"(?m)^gpgsig \S", hdr) or not has_valid_final_sob(body):
+            sys.exit("megaui landing signature, parent or DCO mismatch")
+        if set(vcs("diff", "--name-only", pp[0], commit).splitlines()) != files:
+            sys.exit("megaui landing write set mismatch")
+        return pp[0]
+    docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
+    if gov_sha:
+        if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
+            sys.exit("plan-long commit does not follow landing")
+    check_landing(landing, docs)
     if not megaui_repo.is_dir():
         sys.exit(f"missing sibling megaui repo: {megaui_repo}")
     if subprocess.check_output(["libra", "rev-parse", "--no-pager", "--verify", pbase + "^{commit}"], cwd=str(megaui_repo), text=True).strip() != pbase:
@@ -18321,7 +22594,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
         want_parent = pbase if idx == 0 else revs[idx - 1]
         if parents != [want_parent]:
             sys.exit(f"megaui commit {csha} parent mismatch: got={parents} want={[want_parent]}")
-        if not re.search(r"(?m)^gpgsig ", header):
+        if not re.search(r"(?m)^gpgsig \S", header):
             sys.exit(f"megaui commit {csha} missing gpgsig")
         if not has_valid_final_sob(msg_body):
             sys.exit(f"megaui commit {csha} missing valid final Signed-off-by trailer")
@@ -18338,8 +22611,13 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                 sys.exit(f"megaui governance commit {csha} must touch exact docs/plan/plan-long.md: {touched}")
             continue
         want_pid = EXPECTED_KUI_PREREQ_ORDER[idx - (1 if gov_sha else 0)]
-        if len(set(hits)) != 1 or hits[0] != want_pid:
+        if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
+        if want_pid == "KUI-28":
+            handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+            handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
+            if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
+                sys.exit("KUI-28 must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
@@ -18368,18 +22646,33 @@ inspect_megaui_image_identity("MEGAUI_IMAGE", "megaui", imgs, bsha)
 inspect_megaui_image_identity("MEGAUI_COLLAB_IMAGE", "megaui-collab", imgs, bsha)
 inspect_megaui_image_identity("MEGAUI_DB_INIT_IMAGE", "megaui-db-init", imgs, bsha)
 PY
-docker compose -f docker/docker-compose.test.yml up -d --wait postgres redis
+test "${MEGA2_IT_PROJECT:?dedicated baseline}" != mega2-it
+for dep in postgres redis; do
+  test "$(docker compose -p "$MEGA2_IT_PROJECT" -f docker/docker-compose.test.yml ps --status running --services "$dep")" = "$dep"
+done
 RUN_ID="$$-$(date +%s)-$RANDOM"
 PROJ="krd36-deny-${RUN_ID}"
 WORKDIR="$(mktemp -d)"
-COMPOSE_OWNED=0
+LEASE_STARTED=0
 cleanup() {
-  if [ "${COMPOSE_OWNED:-0}" -eq 1 ]; then
-    docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" --profile app --profile web down -v --remove-orphans >/dev/null 2>&1 || true
+  local rc=$?
+  trap - EXIT
+  trap '' INT HUP TERM
+  if [ "$LEASE_STARTED" = 1 ] && [ ! -f "$WORKDIR/closed" ]; then
+    python3 "$PIN_ROOT/krd-compose.py" finish "$PROJ" "$WORKDIR" || exit 1
   fi
-  rm -rf "$WORKDIR"
+  rm -rf "$WORKDIR" || exit 1
+  exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+
+
+
+
+
+
 cat > "$WORKDIR/override.yml" <<YAML
 services:
   postgres:
@@ -18413,9 +22706,12 @@ test -z "$EXISTING_VOLS"
 test -z "$EXISTING_VOL_NAMES"
 test -z "$EXISTING_NETS"
 test -z "$EXISTING_NAMED_NETS"
-COMPOSE_OWNED=1
-docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" up -d --wait postgres redis rustfs rustfs-init
-docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" --profile app --profile web up -d
+python3 "$PIN_ROOT/krd-compose.py" prepare "$PROJ" "$WORKDIR"
+LEASE_STARTED=1
+docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" -f "$WORKDIR/lease.json" up -d --wait postgres redis rustfs rustfs-init
+python3 "$PIN_ROOT/krd-compose.py" record "$PROJ" "$WORKDIR"
+docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" -f "$WORKDIR/lease.json" --profile app --profile web up -d
+python3 "$PIN_ROOT/krd-compose.py" record "$PROJ" "$WORKDIR"
 python3 - "$PROJ" "$WORKDIR/override.yml" <<'PY'
 import hashlib, json, os, re, subprocess, sys
 from pathlib import Path
@@ -18423,7 +22719,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -18525,7 +22821,7 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 31 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 33 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
@@ -18541,6 +22837,22 @@ def load_and_verify_dep_kui_05_handoff(root):
     return data, pbase, bsha, imgs, pcommits, want_bundle
 
 def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha=""):
+    def check_landing(commit, files):
+        def vcs(*args):
+            return subprocess.check_output(["libra", "--no-pager", *args], cwd=str(megaui_repo), text=True)
+        hdr, sep, body = vcs("log", "-n", "1", "--pretty=raw", commit).partition("\n\n")
+        pp = re.findall(r"(?m)^parent ([0-9a-f]{40})$", hdr)
+        if len(pp) != 1 or not sep or not re.search(r"(?m)^gpgsig \S", hdr) or not has_valid_final_sob(body):
+            sys.exit("megaui landing signature, parent or DCO mismatch")
+        if set(vcs("diff", "--name-only", pp[0], commit).splitlines()) != files:
+            sys.exit("megaui landing write set mismatch")
+        return pp[0]
+    docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
+    if gov_sha:
+        if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
+            sys.exit("plan-long commit does not follow landing")
+    check_landing(landing, docs)
     if not megaui_repo.is_dir():
         sys.exit(f"missing sibling megaui repo: {megaui_repo}")
     if subprocess.check_output(["libra", "rev-parse", "--no-pager", "--verify", pbase + "^{commit}"], cwd=str(megaui_repo), text=True).strip() != pbase:
@@ -18563,7 +22875,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
         want_parent = pbase if idx == 0 else revs[idx - 1]
         if parents != [want_parent]:
             sys.exit(f"megaui commit {csha} parent mismatch: got={parents} want={[want_parent]}")
-        if not re.search(r"(?m)^gpgsig ", header):
+        if not re.search(r"(?m)^gpgsig \S", header):
             sys.exit(f"megaui commit {csha} missing gpgsig")
         if not has_valid_final_sob(msg_body):
             sys.exit(f"megaui commit {csha} missing valid final Signed-off-by trailer")
@@ -18580,8 +22892,13 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                 sys.exit(f"megaui governance commit {csha} must touch exact docs/plan/plan-long.md: {touched}")
             continue
         want_pid = EXPECTED_KUI_PREREQ_ORDER[idx - (1 if gov_sha else 0)]
-        if len(set(hits)) != 1 or hits[0] != want_pid:
+        if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
+        if want_pid == "KUI-28":
+            handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+            handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
+            if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
+                sys.exit("KUI-28 must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
@@ -18633,12 +22950,20 @@ ADDR=$(docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/
 READY=0
 code=000
 for _ in $(seq 1 40); do
-  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://${ADDR}/readyz" || true)
+  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://${ADDR}/readyz") || code=000
   if [ "$code" = "200" ]; then READY=1; break; fi
   sleep 2
 done
 test "$READY" -eq 1
 test "$code" = "200"
+WEB_ADDR=$(docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" port megaui-next 7001)
+test -n "$WEB_ADDR"
+live=0
+for _ in $(seq 1 40); do
+  if code=$(curl -sS --connect-timeout 2 --max-time 5 -o /dev/null -w '%{http_code}' "http://$WEB_ADDR/api/livez") && [ "$code" = 200 ]; then live=1; break; fi
+  sleep 2
+done
+test "$live" = 1
 URL=$(docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" exec -T megaui-collab printenv MEGA_COLLAB_AUTHZ_URL)
 TOKEN=$(docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" exec -T megaui-collab printenv MEGA_COLLAB_INTERNAL_TOKEN)
 test -n "$URL"
@@ -18647,16 +22972,18 @@ docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/overrid
 (async () => {
   const ac = new AbortController();
   const timer = setTimeout(() => ac.abort(), 5000);
+    try {
   const res = await fetch(process.argv[1], {
-    method: "POST",
-    headers: { "content-type": "application/json", "authorization": "Bearer " + process.argv[2] },
-    body: JSON.stringify({ docId: "container:doc:krd36", userId: "krd36-user" }),
-    signal: ac.signal,
-  });
-  clearTimeout(timer);
-  if (res.status !== 200) throw new Error("expected 200, got " + res.status);
-  const body = await res.json();
-  if (body.allow !== false) throw new Error("expected allow false");
+      method: "POST",
+      headers: { "content-type": "application/json", "authorization": "Bearer " + process.argv[2] },
+      body: JSON.stringify({ docId: "container:doc:krd36", userId: "krd36-user" }),
+      signal: ac.signal,
+    });
+
+    if (res.status !== 200) throw new Error("expected 200, got " + res.status);
+    const body = await res.json();
+    if (body.allow !== false) throw new Error("expected allow false");
+  } finally { clearTimeout(timer); }
 })().catch((err) => { console.error(err); process.exit(1); });
 ' "$URL" "$TOKEN"
 python3 - "$PROJ" "$WORKDIR/override.yml" <<'PY'
@@ -18666,7 +22993,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -18768,7 +23095,7 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 31 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 33 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
@@ -18784,6 +23111,22 @@ def load_and_verify_dep_kui_05_handoff(root):
     return data, pbase, bsha, imgs, pcommits, want_bundle
 
 def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha=""):
+    def check_landing(commit, files):
+        def vcs(*args):
+            return subprocess.check_output(["libra", "--no-pager", *args], cwd=str(megaui_repo), text=True)
+        hdr, sep, body = vcs("log", "-n", "1", "--pretty=raw", commit).partition("\n\n")
+        pp = re.findall(r"(?m)^parent ([0-9a-f]{40})$", hdr)
+        if len(pp) != 1 or not sep or not re.search(r"(?m)^gpgsig \S", hdr) or not has_valid_final_sob(body):
+            sys.exit("megaui landing signature, parent or DCO mismatch")
+        if set(vcs("diff", "--name-only", pp[0], commit).splitlines()) != files:
+            sys.exit("megaui landing write set mismatch")
+        return pp[0]
+    docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
+    if gov_sha:
+        if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
+            sys.exit("plan-long commit does not follow landing")
+    check_landing(landing, docs)
     if not megaui_repo.is_dir():
         sys.exit(f"missing sibling megaui repo: {megaui_repo}")
     if subprocess.check_output(["libra", "rev-parse", "--no-pager", "--verify", pbase + "^{commit}"], cwd=str(megaui_repo), text=True).strip() != pbase:
@@ -18806,7 +23149,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
         want_parent = pbase if idx == 0 else revs[idx - 1]
         if parents != [want_parent]:
             sys.exit(f"megaui commit {csha} parent mismatch: got={parents} want={[want_parent]}")
-        if not re.search(r"(?m)^gpgsig ", header):
+        if not re.search(r"(?m)^gpgsig \S", header):
             sys.exit(f"megaui commit {csha} missing gpgsig")
         if not has_valid_final_sob(msg_body):
             sys.exit(f"megaui commit {csha} missing valid final Signed-off-by trailer")
@@ -18823,8 +23166,13 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                 sys.exit(f"megaui governance commit {csha} must touch exact docs/plan/plan-long.md: {touched}")
             continue
         want_pid = EXPECTED_KUI_PREREQ_ORDER[idx - (1 if gov_sha else 0)]
-        if len(set(hits)) != 1 or hits[0] != want_pid:
+        if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
+        if want_pid == "KUI-28":
+            handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+            handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
+            if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
+                sys.exit("KUI-28 must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
@@ -18880,8 +23228,14 @@ m2_want = subprocess.check_output(["docker", "image", "inspect", os.environ["MEG
 m2_got = subprocess.check_output(["docker", "inspect", "-f", "{{.Image}}", m2_cid], text=True).strip()
 if (not m2_cid) or m2_got != m2_want or re.fullmatch(r"sha256:[0-9a-f]{64}", m2_want) is None:
     sys.exit(f"mega2 image identity invalid before provisional stage 4: {m2_got!r} != {m2_want!r}")
+subprocess.run(["bash", "-euc", 'source "$PIN_ROOT/pins.sh"; check_pin KRD32 "$KRD32_TAG" "$KRD32_IMAGE_ID"'], check=True)
+if m2_want != os.environ["KRD32_IMAGE_ID"]:
+    sys.exit("stage image differs from frozen KRD32")
+subprocess.run([sys.executable, str(Path(os.environ["PIN_ROOT"])/"krd-compose.py"),
+                "finish-live", sys.argv[1], str(Path(sys.argv[2]).parent)], check=True)
 out_p = run_dir / "ver4.json"
 payload = {
+    "cleanup_ok": True,
     "stage": "ver4",
     "run_id": run_id,
     "dep_kui_05_bundle_sha256": bundle_sha,
@@ -18984,13 +23338,89 @@ new_state = {
     "known_run_ids": sorted(r for r in known_set if isinstance(r, str)),
     "valid_stages": v_stages,
 }
-_tmp_st = state_p.parent / f".krd36-run-dir.{os.getpid()}.{os.urandom(8).hex()}"
+receipt_digest = hashlib.sha256(out_p.read_bytes()).hexdigest()
+proposal = Path(sys.argv[2]).parent / "proposal.json"
+with proposal.open("x", encoding="utf-8") as fh:
+    json.dump([str(run_dir), entry_generation, attempt_stage, receipt_digest, new_state], fh)
+PY
+test -f "$WORKDIR/closed"
+PROPOSAL=$(cat "$WORKDIR/proposal.json")
+rm -rf "$WORKDIR"
+trap - EXIT
+exec python3 - "$PROPOSAL" <<'PY'
+import fcntl, hashlib, json, os, signal, stat, sys, tempfile
+from pathlib import Path
+def interrupted(signum, frame):
+    raise SystemExit(128 + signum)
+stops = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+for sig in stops:
+    signal.signal(sig, interrupted)
+root, generation, stage, digest, proposed = json.loads(sys.argv[1])
+run_dir = Path(root)
+run_id = os.environ["KRD36_RUN_ID"].strip()
+if (Path(os.environ["KRD36_RUN_DIR"].strip()).resolve() != run_dir
+        or run_dir.resolve() != run_dir or not run_dir.is_dir()
+        or type(stage) is not int or stage not in (2,3,4,5)
+        or type(generation) is not int or generation != int(os.environ["KRD36_ENTRY_GENERATION"])):
+    sys.exit("stage identity changed")
+def regular(name, flags):
+    fd = os.open(str(run_dir/name), flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        sys.exit("non-regular stage metadata")
+    return fd
+lock = regular(".krd36-transition.lock", os.O_RDWR)
+fcntl.flock(lock, fcntl.LOCK_EX)
+with os.fdopen(regular(".krd36-run-dir.json", os.O_RDONLY), "rb") as f:
+    prior = json.load(f)
+with os.fdopen(regular(f"ver{stage}.json", os.O_RDONLY), "rb") as f:
+    content = f.read()
+row = json.loads(content)
+if (type(prior.get("generation")) is not int or prior["generation"] != generation
+        or prior.get("handoff_revoked") is not True or prior.get("invalidated_from_stage") != stage
+        or hashlib.sha256(content).hexdigest() != digest or row["run_id"] != run_id
+        or row["stage"] != f"ver{stage}" or row["cleanup_ok"] is not True
+        or proposed["generation"] != generation+1 or proposed["valid_stages"].get(f"ver{stage}") != run_id):
+    sys.exit("stale or incomplete stage acknowledgement")
+restore = None
+tmp = None
 try:
-    _tmp_st.write_text(json.dumps(new_state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(_tmp_st, state_p)
+    with tempfile.NamedTemporaryFile("w", dir=run_dir, delete=False) as fh:
+        tmp = Path(fh.name)
+        json.dump(proposed, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    signal.pthread_sigmask(signal.SIG_BLOCK, stops)
+    if set(stops).intersection(signal.sigpending()):
+        sys.exit("cancelled before stage publication")
+    with tempfile.NamedTemporaryFile("w", dir=run_dir, delete=False) as rollback:
+        restore = Path(rollback.name)
+        json.dump(prior, rollback, indent=2, sort_keys=True)
+        rollback.write("\n")
+        rollback.flush()
+        os.fsync(rollback.fileno())
+    os.replace(tmp, run_dir/".krd36-run-dir.json")
+    if set(stops).intersection(signal.sigpending()):
+        os.replace(restore, run_dir/".krd36-run-dir.json")
+        sys.exit("cancelled during stage publication")
+    try:
+        restore.unlink()
+    except OSError:
+        os.replace(restore, run_dir/".krd36-run-dir.json")
+        raise
+    os._exit(0)
 finally:
-    _tmp_st.unlink(missing_ok=True)
-print("KRD36_VER4_PROVISIONAL_OK")
+    if tmp is not None:
+        tmp.unlink(missing_ok=True)
+    if restore is not None:
+        restore.unlink(missing_ok=True)
+
+
+
+
+
+
 PY
 ```
 
@@ -19272,7 +23702,11 @@ print(f"KRD36_ENTRY_GENERATION={prior_generation + 1}")
 PY
 )"
 export KRD36_ENTRY_GENERATION="${KRD36_ENTRY_GENERATION#KRD36_ENTRY_GENERATION=}"
-export MEGA2_IMAGE="${MEGA2_IMAGE:-mega2-krd25-check}"
+export MEGA2_IMAGE="${KRD32_IMAGE_ID:?}" MEGA2_PULL_POLICY=never
+check_pin KRD32 "$KRD32_TAG" "$KRD32_IMAGE_ID"
+test "${KRD32_IMAGE_ID:?KRD-32 frozen image ID required}" = "$(docker image inspect -f '{{.Id}}' "$KRD32_TAG")"
+test "$(docker image inspect -f '{{.Id}}' "$MEGA2_IMAGE")" = "$KRD32_IMAGE_ID"
+export MEGA2_IMAGE="$KRD32_IMAGE_ID"
 export MEGA2_PULL_POLICY=never
 export MEGAUI_PULL_POLICY=never
 test -n "${MEGAUI_IMAGE:-}"
@@ -19288,7 +23722,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -19390,7 +23824,7 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 31 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 33 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
@@ -19406,6 +23840,22 @@ def load_and_verify_dep_kui_05_handoff(root):
     return data, pbase, bsha, imgs, pcommits, want_bundle
 
 def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha=""):
+    def check_landing(commit, files):
+        def vcs(*args):
+            return subprocess.check_output(["libra", "--no-pager", *args], cwd=str(megaui_repo), text=True)
+        hdr, sep, body = vcs("log", "-n", "1", "--pretty=raw", commit).partition("\n\n")
+        pp = re.findall(r"(?m)^parent ([0-9a-f]{40})$", hdr)
+        if len(pp) != 1 or not sep or not re.search(r"(?m)^gpgsig \S", hdr) or not has_valid_final_sob(body):
+            sys.exit("megaui landing signature, parent or DCO mismatch")
+        if set(vcs("diff", "--name-only", pp[0], commit).splitlines()) != files:
+            sys.exit("megaui landing write set mismatch")
+        return pp[0]
+    docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
+    if gov_sha:
+        if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
+            sys.exit("plan-long commit does not follow landing")
+    check_landing(landing, docs)
     if not megaui_repo.is_dir():
         sys.exit(f"missing sibling megaui repo: {megaui_repo}")
     if subprocess.check_output(["libra", "rev-parse", "--no-pager", "--verify", pbase + "^{commit}"], cwd=str(megaui_repo), text=True).strip() != pbase:
@@ -19428,7 +23878,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
         want_parent = pbase if idx == 0 else revs[idx - 1]
         if parents != [want_parent]:
             sys.exit(f"megaui commit {csha} parent mismatch: got={parents} want={[want_parent]}")
-        if not re.search(r"(?m)^gpgsig ", header):
+        if not re.search(r"(?m)^gpgsig \S", header):
             sys.exit(f"megaui commit {csha} missing gpgsig")
         if not has_valid_final_sob(msg_body):
             sys.exit(f"megaui commit {csha} missing valid final Signed-off-by trailer")
@@ -19445,8 +23895,13 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                 sys.exit(f"megaui governance commit {csha} must touch exact docs/plan/plan-long.md: {touched}")
             continue
         want_pid = EXPECTED_KUI_PREREQ_ORDER[idx - (1 if gov_sha else 0)]
-        if len(set(hits)) != 1 or hits[0] != want_pid:
+        if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
+        if want_pid == "KUI-28":
+            handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+            handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
+            if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
+                sys.exit("KUI-28 must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
@@ -19475,18 +23930,33 @@ inspect_megaui_image_identity("MEGAUI_IMAGE", "megaui", imgs, bsha)
 inspect_megaui_image_identity("MEGAUI_COLLAB_IMAGE", "megaui-collab", imgs, bsha)
 inspect_megaui_image_identity("MEGAUI_DB_INIT_IMAGE", "megaui-db-init", imgs, bsha)
 PY
-docker compose -f docker/docker-compose.test.yml up -d --wait postgres redis
+test "${MEGA2_IT_PROJECT:?dedicated baseline}" != mega2-it
+for dep in postgres redis; do
+  test "$(docker compose -p "$MEGA2_IT_PROJECT" -f docker/docker-compose.test.yml ps --status running --services "$dep")" = "$dep"
+done
 RUN_ID="$$-$(date +%s)-$RANDOM"
 PROJ="krd36-ws-${RUN_ID}"
 WORKDIR="$(mktemp -d)"
-COMPOSE_OWNED=0
+LEASE_STARTED=0
 cleanup() {
-  if [ "${COMPOSE_OWNED:-0}" -eq 1 ]; then
-    docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" --profile app --profile web down -v --remove-orphans >/dev/null 2>&1 || true
+  local rc=$?
+  trap - EXIT
+  trap '' INT HUP TERM
+  if [ "$LEASE_STARTED" = 1 ] && [ ! -f "$WORKDIR/closed" ]; then
+    python3 "$PIN_ROOT/krd-compose.py" finish "$PROJ" "$WORKDIR" || exit 1
   fi
-  rm -rf "$WORKDIR"
+  rm -rf "$WORKDIR" || exit 1
+  exit "$rc"
 }
 trap cleanup EXIT
+trap 'exit 130' INT TERM HUP
+
+
+
+
+
+
+
 cat > "$WORKDIR/override.yml" <<YAML
 services:
   postgres:
@@ -19520,9 +23990,12 @@ test -z "$EXISTING_VOLS"
 test -z "$EXISTING_VOL_NAMES"
 test -z "$EXISTING_NETS"
 test -z "$EXISTING_NAMED_NETS"
-COMPOSE_OWNED=1
-docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" up -d --wait postgres redis rustfs rustfs-init
-docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" --profile app --profile web up -d
+python3 "$PIN_ROOT/krd-compose.py" prepare "$PROJ" "$WORKDIR"
+LEASE_STARTED=1
+docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" -f "$WORKDIR/lease.json" up -d --wait postgres redis rustfs rustfs-init
+python3 "$PIN_ROOT/krd-compose.py" record "$PROJ" "$WORKDIR"
+docker compose -p "$PROJ" -f docker/docker-compose.test.yml -f "$WORKDIR/override.yml" -f "$WORKDIR/lease.json" --profile app --profile web up -d
+python3 "$PIN_ROOT/krd-compose.py" record "$PROJ" "$WORKDIR"
 python3 - "$PROJ" "$WORKDIR/override.yml" <<'PY'
 import hashlib, json, os, re, subprocess, sys
 from pathlib import Path
@@ -19530,7 +24003,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -19632,7 +24105,7 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 31 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 33 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
@@ -19648,6 +24121,22 @@ def load_and_verify_dep_kui_05_handoff(root):
     return data, pbase, bsha, imgs, pcommits, want_bundle
 
 def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha=""):
+    def check_landing(commit, files):
+        def vcs(*args):
+            return subprocess.check_output(["libra", "--no-pager", *args], cwd=str(megaui_repo), text=True)
+        hdr, sep, body = vcs("log", "-n", "1", "--pretty=raw", commit).partition("\n\n")
+        pp = re.findall(r"(?m)^parent ([0-9a-f]{40})$", hdr)
+        if len(pp) != 1 or not sep or not re.search(r"(?m)^gpgsig \S", hdr) or not has_valid_final_sob(body):
+            sys.exit("megaui landing signature, parent or DCO mismatch")
+        if set(vcs("diff", "--name-only", pp[0], commit).splitlines()) != files:
+            sys.exit("megaui landing write set mismatch")
+        return pp[0]
+    docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
+    if gov_sha:
+        if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
+            sys.exit("plan-long commit does not follow landing")
+    check_landing(landing, docs)
     if not megaui_repo.is_dir():
         sys.exit(f"missing sibling megaui repo: {megaui_repo}")
     if subprocess.check_output(["libra", "rev-parse", "--no-pager", "--verify", pbase + "^{commit}"], cwd=str(megaui_repo), text=True).strip() != pbase:
@@ -19670,7 +24159,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
         want_parent = pbase if idx == 0 else revs[idx - 1]
         if parents != [want_parent]:
             sys.exit(f"megaui commit {csha} parent mismatch: got={parents} want={[want_parent]}")
-        if not re.search(r"(?m)^gpgsig ", header):
+        if not re.search(r"(?m)^gpgsig \S", header):
             sys.exit(f"megaui commit {csha} missing gpgsig")
         if not has_valid_final_sob(msg_body):
             sys.exit(f"megaui commit {csha} missing valid final Signed-off-by trailer")
@@ -19687,8 +24176,13 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                 sys.exit(f"megaui governance commit {csha} must touch exact docs/plan/plan-long.md: {touched}")
             continue
         want_pid = EXPECTED_KUI_PREREQ_ORDER[idx - (1 if gov_sha else 0)]
-        if len(set(hits)) != 1 or hits[0] != want_pid:
+        if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
+        if want_pid == "KUI-28":
+            handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+            handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
+            if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
+                sys.exit("KUI-28 must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
@@ -19741,7 +24235,7 @@ echo "$ADDR" | grep -qE '^127\.0\.0\.1:[0-9]+$'
 READY=0
 code=000
 for _ in $(seq 1 40); do
-  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://${ADDR}/readyz" || true)
+  code=$(curl --connect-timeout 2 --max-time 5 -sS -o /dev/null -w '%{http_code}' "http://${ADDR}/readyz") || code=000
   if [ "$code" = "200" ]; then READY=1; break; fi
   sleep 2
 done
@@ -19763,7 +24257,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -19865,7 +24359,7 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 31 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 33 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
@@ -19881,6 +24375,22 @@ def load_and_verify_dep_kui_05_handoff(root):
     return data, pbase, bsha, imgs, pcommits, want_bundle
 
 def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha=""):
+    def check_landing(commit, files):
+        def vcs(*args):
+            return subprocess.check_output(["libra", "--no-pager", *args], cwd=str(megaui_repo), text=True)
+        hdr, sep, body = vcs("log", "-n", "1", "--pretty=raw", commit).partition("\n\n")
+        pp = re.findall(r"(?m)^parent ([0-9a-f]{40})$", hdr)
+        if len(pp) != 1 or not sep or not re.search(r"(?m)^gpgsig \S", hdr) or not has_valid_final_sob(body):
+            sys.exit("megaui landing signature, parent or DCO mismatch")
+        if set(vcs("diff", "--name-only", pp[0], commit).splitlines()) != files:
+            sys.exit("megaui landing write set mismatch")
+        return pp[0]
+    docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
+    if gov_sha:
+        if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
+            sys.exit("plan-long commit does not follow landing")
+    check_landing(landing, docs)
     if not megaui_repo.is_dir():
         sys.exit(f"missing sibling megaui repo: {megaui_repo}")
     if subprocess.check_output(["libra", "rev-parse", "--no-pager", "--verify", pbase + "^{commit}"], cwd=str(megaui_repo), text=True).strip() != pbase:
@@ -19903,7 +24413,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
         want_parent = pbase if idx == 0 else revs[idx - 1]
         if parents != [want_parent]:
             sys.exit(f"megaui commit {csha} parent mismatch: got={parents} want={[want_parent]}")
-        if not re.search(r"(?m)^gpgsig ", header):
+        if not re.search(r"(?m)^gpgsig \S", header):
             sys.exit(f"megaui commit {csha} missing gpgsig")
         if not has_valid_final_sob(msg_body):
             sys.exit(f"megaui commit {csha} missing valid final Signed-off-by trailer")
@@ -19920,8 +24430,13 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                 sys.exit(f"megaui governance commit {csha} must touch exact docs/plan/plan-long.md: {touched}")
             continue
         want_pid = EXPECTED_KUI_PREREQ_ORDER[idx - (1 if gov_sha else 0)]
-        if len(set(hits)) != 1 or hits[0] != want_pid:
+        if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
+        if want_pid == "KUI-28":
+            handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+            handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
+            if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
+                sys.exit("KUI-28 must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
@@ -19977,8 +24492,14 @@ m2_want = subprocess.check_output(["docker", "image", "inspect", os.environ["MEG
 m2_got = subprocess.check_output(["docker", "inspect", "-f", "{{.Image}}", m2_cid], text=True).strip()
 if (not m2_cid) or m2_got != m2_want or re.fullmatch(r"sha256:[0-9a-f]{64}", m2_want) is None:
     sys.exit(f"mega2 image identity invalid before provisional stage 5: {m2_got!r} != {m2_want!r}")
+subprocess.run(["bash", "-euc", 'source "$PIN_ROOT/pins.sh"; check_pin KRD32 "$KRD32_TAG" "$KRD32_IMAGE_ID"'], check=True)
+if m2_want != os.environ["KRD32_IMAGE_ID"]:
+    sys.exit("stage image differs from frozen KRD32")
+subprocess.run([sys.executable, str(Path(os.environ["PIN_ROOT"])/"krd-compose.py"),
+                "finish-live", sys.argv[1], str(Path(sys.argv[2]).parent)], check=True)
 out_p = run_dir / "ver5.json"
 payload = {
+    "cleanup_ok": True,
     "stage": "ver5",
     "run_id": run_id,
     "dep_kui_05_bundle_sha256": bundle_sha,
@@ -20081,17 +24602,95 @@ new_state = {
     "known_run_ids": sorted(r for r in known_set if isinstance(r, str)),
     "valid_stages": v_stages,
 }
-_tmp_st = state_p.parent / f".krd36-run-dir.{os.getpid()}.{os.urandom(8).hex()}"
+receipt_digest = hashlib.sha256(out_p.read_bytes()).hexdigest()
+proposal = Path(sys.argv[2]).parent / "proposal.json"
+with proposal.open("x", encoding="utf-8") as fh:
+    json.dump([str(run_dir), entry_generation, attempt_stage, receipt_digest, new_state], fh)
+PY
+test -f "$WORKDIR/closed"
+PROPOSAL=$(cat "$WORKDIR/proposal.json")
+rm -rf "$WORKDIR"
+trap - EXIT
+exec python3 - "$PROPOSAL" <<'PY'
+import fcntl, hashlib, json, os, signal, stat, sys, tempfile
+from pathlib import Path
+def interrupted(signum, frame):
+    raise SystemExit(128 + signum)
+stops = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+for sig in stops:
+    signal.signal(sig, interrupted)
+root, generation, stage, digest, proposed = json.loads(sys.argv[1])
+run_dir = Path(root)
+run_id = os.environ["KRD36_RUN_ID"].strip()
+if (Path(os.environ["KRD36_RUN_DIR"].strip()).resolve() != run_dir
+        or run_dir.resolve() != run_dir or not run_dir.is_dir()
+        or type(stage) is not int or stage not in (2,3,4,5)
+        or type(generation) is not int or generation != int(os.environ["KRD36_ENTRY_GENERATION"])):
+    sys.exit("stage identity changed")
+def regular(name, flags):
+    fd = os.open(str(run_dir/name), flags | os.O_NOFOLLOW | os.O_NONBLOCK)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        sys.exit("non-regular stage metadata")
+    return fd
+lock = regular(".krd36-transition.lock", os.O_RDWR)
+fcntl.flock(lock, fcntl.LOCK_EX)
+with os.fdopen(regular(".krd36-run-dir.json", os.O_RDONLY), "rb") as f:
+    prior = json.load(f)
+with os.fdopen(regular(f"ver{stage}.json", os.O_RDONLY), "rb") as f:
+    content = f.read()
+row = json.loads(content)
+if (type(prior.get("generation")) is not int or prior["generation"] != generation
+        or prior.get("handoff_revoked") is not True or prior.get("invalidated_from_stage") != stage
+        or hashlib.sha256(content).hexdigest() != digest or row["run_id"] != run_id
+        or row["stage"] != f"ver{stage}" or row["cleanup_ok"] is not True
+        or proposed["generation"] != generation+1 or proposed["valid_stages"].get(f"ver{stage}") != run_id):
+    sys.exit("stale or incomplete stage acknowledgement")
+restore = None
+tmp = None
 try:
-    _tmp_st.write_text(json.dumps(new_state, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(_tmp_st, state_p)
+    with tempfile.NamedTemporaryFile("w", dir=run_dir, delete=False) as fh:
+        tmp = Path(fh.name)
+        json.dump(proposed, fh, indent=2, sort_keys=True)
+        fh.write("\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    signal.pthread_sigmask(signal.SIG_BLOCK, stops)
+    if set(stops).intersection(signal.sigpending()):
+        sys.exit("cancelled before stage publication")
+    with tempfile.NamedTemporaryFile("w", dir=run_dir, delete=False) as rollback:
+        restore = Path(rollback.name)
+        json.dump(prior, rollback, indent=2, sort_keys=True)
+        rollback.write("\n")
+        rollback.flush()
+        os.fsync(rollback.fileno())
+    os.replace(tmp, run_dir/".krd36-run-dir.json")
+    if set(stops).intersection(signal.sigpending()):
+        os.replace(restore, run_dir/".krd36-run-dir.json")
+        sys.exit("cancelled during stage publication")
+    try:
+        restore.unlink()
+    except OSError:
+        os.replace(restore, run_dir/".krd36-run-dir.json")
+        raise
+    os._exit(0)
 finally:
-    _tmp_st.unlink(missing_ok=True)
-print("KRD36_VER5_PROVISIONAL_OK")
+    if tmp is not None:
+        tmp.unlink(missing_ok=True)
+    if restore is not None:
+        restore.unlink(missing_ok=True)
+
+
+
+
+
+
 PY
 ```
 
-- [ ] 在 `KRD-36` 本地记为 `locally-accepted` 并签名提交后，由 `VER6` 入口先行吊销既有 `DEP_KRD_05_HANDOFF_FILE`、再校验 `KRD36_RUN_DIR/ver2..ver5.json` 全部通过（同 `KRD36_RUN_ID`、`type+==` 严格判等）与 `MEGA2_PLAN_BASE..HEAD` 全量 49 笔线性序签名链（`KRD-01..15`+`KRD-19..52`）并封签 20 笔产方卡提交。`VER3` 与 `VER6` 共用 `${KRD36_RUN_DIR}/.krd36-transition.lock` 排他锁；每次状态转换递增单调 `generation`，`VER2`–`VER5` 各入口 prelude 均在锁内写入并打印自己分配的 `generation`，由 Bash 导出为 `KRD36_ENTRY_GENERATION`；最终写者不得以 heredoc 启动时的读数代替该值，并须在同一锁内替换阶段回执或清除吊销前比对代际、`handoff_revoked` 与本尝试的 `invalidated_from_stage`，任一不符即退出 `1`；`VER6` 在验证开始记录该值，并在历史读取结束后于同一排他锁内重读状态、拒绝 `handoff_revoked=true` 或 `invalidated_from_stage` 非空及任何代际变化。发布先完整写入临时文件并以 `O_EXCL` 创建，再以原子 no-replace link 发布；路径在验证后出现时退出 `1` 并保留陌生文件字节：
+- [ ] 在 `KRD-36` 本地记为 `locally-accepted` 并签名提交后，由 `VER6` 入口先行吊销既有 `DEP_KRD_05_HANDOFF_FILE`、再校验 `KRD36_RUN_DIR/ver2..ver5.json` 全部通过（同 `KRD36_RUN_ID`、`type+==` 严格判等）与 `MEGA2_PLAN_BASE..HEAD` 全量 57 笔线性序签名链（`KRD-01..15`+`KRD-19..60`）并封签 24 笔产方卡提交。`VER3` 与 `VER6` 共用 `${KRD36_RUN_DIR}/.krd36-transition.lock` 排他锁；每次状态转换递增单调 `generation`，`VER2`–`VER5` 各入口 prelude 均在锁内写入并打印自己分配的 `generation`，由 Bash 导出为 `KRD36_ENTRY_GENERATION`；最终写者不得以 heredoc 启动时的读数代替该值，并须在同一锁内替换阶段回执或清除吊销前比对代际、`handoff_revoked` 与本尝试的 `invalidated_from_stage`，任一不符即退出 `1`；`VER6` 在验证开始记录该值，并在历史读取结束后于同一排他锁内重读状态、拒绝 `handoff_revoked=true` 或 `invalidated_from_stage` 非空及任何代际变化。发布先完整写入临时文件并以 `O_EXCL` 创建，再以原子 no-replace link 发布；路径在验证后出现时退出 `1` 并保留陌生文件字节：
+
+  必跑清理回归。用专属测试上下文逐阶段复现：在真实容器通过观察后对本次 `docker container rm` 返回非零，另一次在 `record` 完成后发送 TERM。前者清理失败须传播，后者退出非零。两次均保持旧封签已吊销、当前阶段无有效收据，`VER6` 拒签。恢复命令后仅对核验过的本轮资源重试清理并复扫，再运行完整正控。另对隔离副本删除 `cleanup_ok` 或写入数字 `1`，验证拒签。所有操作保留原有用户资源。 四个阶段都以独立 Bash 进程运行。分别在 `record` 后、`finish-live` 中、收据写入后及最终状态提交前向同一个原 Bash PID 定向发送 TERM，均须退出非零且对应阶段不能交接。前台子进程即便完成也只能写入待确认材料，Bash 在处理挂起信号并清理后才能通过 `exec` 把同一 PID 交给最终确认程序。该程序重新取锁核验代际及回执，锁内状态替换后、允许读者取锁前再查一次挂起信号，此次检查才是阶段生效点，命中取消则仍在锁内原子恢复本代入口失效状态并非零退出。此前中断沿用入口的持久失效状态，不能清除新一代的结果。 另在第一次 `sigpending` 返回空集后、`os.replace` 前精确暂停，发送 TERM 后继续，逐阶段核对入口状态和代际原样保留且拒签。
 
   必跑延迟读者回归：先在私有有效 run 依次成功执行 `VER2`–`VER6` 并保存封签字节；第二次启动 `VER6`，在历史读取已读完四张阶段回执、尚未返回时暂停；随后以 64 个零作为 bundle digest 执行 `VER3`，要求其退出 `1`、记录 `invalidated_from_stage=3` 与 `handoff_revoked=true` 且仅保留 `ver2.json`；恢复暂停的 `VER6` 后必须退出 `1` 且不得发布。另在此暂停点写入陌生 `DEP_KRD_05_HANDOFF_FILE`，恢复后必须退出 `1` 且陌生字节逐字不变。
 
@@ -20227,7 +24826,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -20329,7 +24928,7 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 31 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 33 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
@@ -20345,6 +24944,22 @@ def load_and_verify_dep_kui_05_handoff(root):
     return data, pbase, bsha, imgs, pcommits, want_bundle
 
 def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha=""):
+    def check_landing(commit, files):
+        def vcs(*args):
+            return subprocess.check_output(["libra", "--no-pager", *args], cwd=str(megaui_repo), text=True)
+        hdr, sep, body = vcs("log", "-n", "1", "--pretty=raw", commit).partition("\n\n")
+        pp = re.findall(r"(?m)^parent ([0-9a-f]{40})$", hdr)
+        if len(pp) != 1 or not sep or not re.search(r"(?m)^gpgsig \S", hdr) or not has_valid_final_sob(body):
+            sys.exit("megaui landing signature, parent or DCO mismatch")
+        if set(vcs("diff", "--name-only", pp[0], commit).splitlines()) != files:
+            sys.exit("megaui landing write set mismatch")
+        return pp[0]
+    docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
+    if gov_sha:
+        if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
+            sys.exit("plan-long commit does not follow landing")
+    check_landing(landing, docs)
     if not megaui_repo.is_dir():
         sys.exit(f"missing sibling megaui repo: {megaui_repo}")
     if subprocess.check_output(["libra", "rev-parse", "--no-pager", "--verify", pbase + "^{commit}"], cwd=str(megaui_repo), text=True).strip() != pbase:
@@ -20367,7 +24982,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
         want_parent = pbase if idx == 0 else revs[idx - 1]
         if parents != [want_parent]:
             sys.exit(f"megaui commit {csha} parent mismatch: got={parents} want={[want_parent]}")
-        if not re.search(r"(?m)^gpgsig ", header):
+        if not re.search(r"(?m)^gpgsig \S", header):
             sys.exit(f"megaui commit {csha} missing gpgsig")
         if not has_valid_final_sob(msg_body):
             sys.exit(f"megaui commit {csha} missing valid final Signed-off-by trailer")
@@ -20384,8 +24999,13 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                 sys.exit(f"megaui governance commit {csha} must touch exact docs/plan/plan-long.md: {touched}")
             continue
         want_pid = EXPECTED_KUI_PREREQ_ORDER[idx - (1 if gov_sha else 0)]
-        if len(set(hits)) != 1 or hits[0] != want_pid:
+        if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
+        if want_pid == "KUI-28":
+            handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+            handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
+            if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
+                sys.exit("KUI-28 must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
@@ -20409,12 +25029,12 @@ def inspect_megaui_image_identity(env_key, role, imgs, bsha):
 EXPECTED_MEGA2_PREFIX_ORDER = (
     "KRD-01", "KRD-02", "KRD-37", "KRD-03", "KRD-04", "KRD-38", "KRD-20", "KRD-05",
     "KRD-39", "KRD-23", "KRD-06", "KRD-40", "KRD-07", "KRD-08", "KRD-09", "KRD-10",
-    "KRD-21", "KRD-22", "KRD-24", "KRD-42", "KRD-26", "KRD-31", "KRD-11", "KRD-12",
-    "KRD-13", "KRD-14", "KRD-49", "KRD-15", "KRD-41",
+    "KRD-55", "KRD-21", "KRD-22", "KRD-24", "KRD-42", "KRD-26", "KRD-56", "KRD-31", "KRD-11", "KRD-12",
+    "KRD-13", "KRD-14", "KRD-49", "KRD-15", "KRD-41", "KRD-57", "KRD-58",
 )
 EXPECTED_MEGA2_PRODUCER_ORDER = (
-    "KRD-29", "KRD-32", "KRD-25", "KRD-43", "KRD-47", "KRD-33", "KRD-27", "KRD-34",
-    "KRD-46", "KRD-50", "KRD-51", "KRD-52", "KRD-19", "KRD-44",
+    "KRD-29", "KRD-32", "KRD-25", "KRD-43", "KRD-47", "KRD-33", "KRD-53", "KRD-54", "KRD-60", "KRD-27", "KRD-34",
+    "KRD-46", "KRD-50", "KRD-51", "KRD-52", "KRD-59", "KRD-19", "KRD-44",
     "KRD-28", "KRD-45", "KRD-48", "KRD-35", "KRD-30", "KRD-36",
 )
 EXPECTED_MEGA2_FULL_ORDER = EXPECTED_MEGA2_PREFIX_ORDER + EXPECTED_MEGA2_PRODUCER_ORDER
@@ -20677,13 +25297,13 @@ _K36_OUTCOME_NEG_RE = re.compile(
 _K36_WORD_NUMS = {"zero": 0, "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven": 7, "eight": 8, "nine": 9, "ten": 10}
 _K36_OF_RE = re.compile(r"(?<![A-Za-z0-9])(\d+|zero|one|two|three|four|five|six|seven|eight|nine|ten)(?:[\s-]+(?:passed|succeeded|verified|checked|synced|completed|passing|green|ok|jobs?|tests?|checks?|docs?|files?|runs?|suites?|cases?|specs?|migrations?|links?)){0,2}[\s-]+(?:out[\s-]+of|of)[\s-]+(?:the[\s-]+)?(\d+|zero|one|two|three|four|five|six|seven|eight|nine|ten)(?![A-Za-z0-9])", re.I)
 _K36_NA_ALLOWED_ER06_IDS = {
-    "KRD-37", "KRD-39", "KRD-08", "KRD-21", "KRD-22",
-    "KRD-12", "KRD-13", "KRD-49", "KRD-41", "KRD-29", "KRD-25", "KRD-43",
-    "KRD-47", "KRD-27", "KRD-46", "KRD-50", "KRD-51", "KRD-28", "KRD-45",
-    "KRD-48", "KRD-35",
+    "KRD-37", "KRD-08", "KRD-21", "KRD-22",
+    "KRD-13", "KRD-49",
+    "KRD-47", "KRD-46", "KRD-50", "KRD-51",
+    "KRD-48",
 }
 _K36_DOWNSTREAM_IDS = {"KRD-16", "KRD-17", "KRD-18"}
-_K36_ALL_52_IDS = {f"KRD-{i:02d}" for i in range(1, 53)}
+_K36_ALL_60_IDS = {f"KRD-{i:02d}" for i in range(1, 61)}
 
 def _k36_norm_cell(raw_s, *, strip_md=True):
     s = "".join(ch for ch in raw_s if unicodedata.category(ch) not in ("Cf", "Mn") and ch not in _K36_EXTRA_INVIS)
@@ -20696,7 +25316,8 @@ def _k36_norm_cell(raw_s, *, strip_md=True):
 def _k36_check_kv_neg(raw_str, label):
     if _K36_FORBIDDEN_CHARS_RE.search(raw_str):
         sys.exit(f"forbidden structured/quoted syntax in {label}: {raw_str!r}")
-    masked = re.sub(r"(?<![A-Za-z0-9_])(?:0|zero)\s+(?:failed|failures?)\b", " ", _K36_SAFE_RE.sub(" ", raw_str), flags=re.I)
+    doc_safe = re.sub(r"(?<![A-Za-z0-9_./-])docs/errors(?:\.en)?\.md(?![A-Za-z0-9_./-])", "docs/guide.md", raw_str)
+    masked = re.sub(r"(?<![A-Za-z0-9_])(?:0|zero)\s+(?:failed|failures?)\b", " ", _K36_SAFE_RE.sub(" ", doc_safe), flags=re.I)
     if _K36_NEG_TOK_RE.search(masked):
         sys.exit(f"non-passing/negative token in {label}: {raw_str!r}")
     for m_kv in _K36_KV_RE.finditer(raw_str):
@@ -20749,6 +25370,12 @@ def _k36_validate_er05(er05_raw, label):
             sys.exit(f"{label} unrecognized ER-05 note token {tok!r}: {er05_raw!r}")
 
 def _k36_check_er06_cd(cv_raw, label, *, card_id, allow_na=True, require_doc_evidence=False, require_cd_evidence=False):
+    raw_cell = cv_raw.strip()
+    if require_cd_evidence:
+        if raw_cell != "继承 `KRD-17`" or card_id in {"KRD-17", "KRD-18"}:
+            sys.exit(f"{label} invalid predecessor inheritance")
+    elif allow_na and not require_doc_evidence and raw_cell not in {"N/A", "`N/A`"}:
+        sys.exit(f"{label} requires explicit N/A")
     cv = _k36_norm_cell(cv_raw, strip_md=True)
     if not cv:
         sys.exit(f"{label} empty cell: {cv_raw!r}")
@@ -20831,11 +25458,92 @@ def _k36_check_er06_cd(cv_raw, label, *, card_id, allow_na=True, require_doc_evi
     execution_claim = re.search(r"(?<![A-Za-z0-9_])(?:ran|runs?|running|executed|executing|passed|passing|succeeded|verified|completed|applied|checked|green|synced|found)(?![A-Za-z0-9_])", cv, re.I)
     if zero_test_total and execution_claim:
         sys.exit(f"zero test total with execution/result claim in {label}: {cv_raw!r}")
-    terminal_doc = card_id == "KRD-18" and bool(re.search(r"终态\s*4\s*文档(?:闭合|同步|已核对|收口)?", cv))
+    terminal_doc = card_id == "KRD-18" and bool(re.search(r"终态\s*3\s*文档闭合", cv))
+    if require_doc_evidence:
+        required_paths = {
+            "KRD-01": ('docs/refactoring/integration.md', 'docs/deployment.md', 'docs/deployment.zh.md', 'docs/user-guide.md', 'docs/user-guide.zh.md'),
+            "KRD-02": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-03": ('config/config.toml', 'config/config-review.toml', 'docs/refactoring/integration.md', 'docs/configuration.md', 'docs/configuration.zh.md', 'docs/deployment.md', 'docs/deployment.zh.md', 'README.md', 'README.zh.md'),
+            "KRD-04": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-38": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-20": ('docs/deployment.md', 'docs/deployment.zh.md', 'docs/errors.md', 'docs/errors.en.md', 'docs/refactoring/vault.md'),
+            "KRD-05": ('config/config.toml', 'config/config-review.toml', 'docs/configuration.md', 'docs/configuration.zh.md', 'docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-39": ('docs/refactoring/vault.md',),
+            "KRD-23": ('docs/refactoring/integration.md', 'docs/deployment.md', 'docs/deployment.zh.md', 'README.md', 'README.zh.md'),
+            "KRD-06": ('docs/deployment.md', 'docs/deployment.zh.md', 'README.md', 'README.zh.md'),
+            "KRD-40": ('docs/deployment.md', 'docs/deployment.zh.md', 'README.md', 'README.zh.md'),
+            "KRD-07": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-09": ('docs/configuration.md', 'docs/configuration.zh.md', 'docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-10": ('docs/deployment.md', 'docs/deployment.zh.md', 'docs/refactoring/integration.md', 'docs/refactoring/config.md', 'docs/user-guide.zh.md', 'docs/user-guide.md'),
+            "KRD-55": ('docs/deployment.zh.md', 'docs/deployment.md'),
+            "KRD-24": ('docs/refactoring/integration.md', 'docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-42": ('docs/refactoring/integration.md',),
+            "KRD-26": ('docs/refactoring/integration.md', 'docs/deployment.md', 'docs/deployment.zh.md', 'docs/configuration.md', 'docs/configuration.zh.md', 'docs/user-guide.md', 'docs/user-guide.zh.md', 'docs/manual/monorepo-init.md', 'docs/manual/monorepo-init.zh.md', 'config/config.toml'),
+            "KRD-56": ('docs/refactoring/integration.md', 'docs/user-guide.zh.md', 'docs/user-guide.md'),
+            "KRD-31": ('docs/configuration.md', 'docs/configuration.zh.md', 'docs/deployment.md', 'docs/deployment.zh.md', 'docs/refactoring/integration.md', 'config/config.toml', 'docs/user-guide.md', 'docs/user-guide.zh.md', 'docs/manual/monorepo-init.md', 'docs/manual/monorepo-init.zh.md'),
+            "KRD-11": ('docs/deployment.md', 'docs/deployment.zh.md', 'docs/configuration.md', 'docs/configuration.zh.md'),
+            "KRD-12": ('docs/configuration.md', 'docs/configuration.zh.md'),
+            "KRD-14": ('config/config.toml', 'config/config-review.toml', 'docs/refactoring/integration.md', 'docs/configuration.md', 'docs/configuration.zh.md'),
+            "KRD-15": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-41": ('docs/deployment.zh.md', 'docs/deployment.md'),
+            "KRD-57": ('docs/deployment.zh.md', 'docs/deployment.md'),
+            "KRD-58": ('docs/deployment.zh.md', 'docs/deployment.md'),
+            "KRD-29": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-32": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-25": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-43": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-33": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-53": ('docs/deployment.md', 'docs/deployment.zh.md', 'docs/deploy-trunk.md', 'docs/deploy-trunk.en.md'),
+            "KRD-54": ('docs/deployment.md', 'docs/deployment.zh.md', 'docs/deploy-trunk.md', 'docs/deploy-trunk.en.md', 'docker/README.md'),
+            "KRD-60": ('docs/deploy-trunk.md', 'docs/deploy-trunk.en.md'),
+            "KRD-27": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-34": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-52": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-59": ('docs/quick-start.md', 'docs/quick-start.zh.md', 'docs/recipes.md', 'docs/recipes.zh.md'),
+            "KRD-19": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-44": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-28": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-45": ('docs/deployment.zh.md', 'docs/deployment.md'),
+            "KRD-35": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-30": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-36": ('docs/plan/plan-20261212-kubernetes-readiness.md', 'docs/plan/plan-status.md', 'docs/plan/README.md'),
+            "KRD-16": ('docs/plan/plan-20261212-kubernetes-readiness.md', 'docs/plan/plan-status.md', 'docs/plan/README.md'),
+            "KRD-17": ('docs/plan/plan-20261212-kubernetes-readiness.md', 'docs/plan/plan-status.md', 'docs/plan/README.md'),
+        }
+        evidence_id = card_id
+        if evidence_id == "KRD-18":
+            if raw_cell not in {"终态 3 文档闭合", "PASS (exit=0): 终态 3 文档闭合"}:
+                sys.exit(f"{label} invalid terminal documentation")
+        elif evidence_id not in required_paths:
+            sys.exit(f"{label} missing documentation contract")
+        else:
+            prefix = "PASS (exit=0): "
+            if not raw_cell.startswith(prefix):
+                sys.exit(f"{label} requires positive documentation evidence")
+            entries = raw_cell[len(prefix):].split("; ")
+            submitted = [re.sub(r" (?:已交付|已更新)$", "", item) for item in entries]
+        if evidence_id in required_paths:
+            paths = required_paths[evidence_id]
+            def missing_path(value):
+                return next((path for path in paths if not re.search(r"(?<![A-Za-z0-9_./-])"+re.escape(path)+r"(?![A-Za-z0-9_./-])",value)), None)
+            missing = missing_path(cv_raw)
+            if missing:
+                sys.exit(f"{label} requires {missing}")
+            if sorted(submitted) != sorted(required_paths[evidence_id]):
+                sys.exit(f"{label} expected each required document exactly once")
+            unrelated = "docs/deployment.md" if "docs/deployment.md" not in paths else "docs/errors.md"
+            if unrelated in paths:
+                unrelated = "docs/quick-start.md"
+            mutations = ["docs/plan/README.md", unrelated]
+            mutations.extend("; ".join(p for p in paths if p != drop) for drop in paths)
+            for negative in mutations:
+                if missing_path("PASS (exit=0): " + negative) is None:
+                    sys.exit(f"{label} accepted incomplete document evidence")
+
     if require_doc_evidence and not (_K36_DOC_EV_RE.search(cv) or terminal_doc):
         sys.exit(f"{label} missing concrete doc/evidence marker: {cv_raw!r}")
     inherited_template = cv_raw.strip() in _EXACT_CD_TEMPLATES
-    template_probe = re.sub(r"\s+", "", unicodedata.normalize("NFKC", "".join(ch for ch in cv_raw if not _is_default_ignorable(ch))))
+    template_probe = re.sub(r"[\s`*_~\\]+", "", "".join(ch for ch in cv if not _is_default_ignorable(ch)))
     if require_cd_evidence and not inherited_template and (re.search(r"继承|繼承", template_probe) or "交付" in template_probe):
         sys.exit(f"{label} non-template inheritance/disposition: {cv_raw!r}")
     if require_cd_evidence and not (inherited_template or _K36_CD_AFFIRM_RE.search(cv)):
@@ -20892,7 +25600,7 @@ def verify_mega2_producer_history(mega2_repo, m2_plan_base, krd36_sha, exp_pcomm
         want_parent = m2_plan_base if idx == 0 else revs[idx - 1]
         if parents != [want_parent]:
             sys.exit(f"mega2 commit {csha} parent mismatch: got={parents} want={[want_parent]}")
-        if not re.search(r"(?m)^gpgsig ", header):
+        if not re.search(r"(?m)^gpgsig \S", header):
             sys.exit(f"mega2 commit {csha} missing gpgsig")
         if not has_valid_final_sob(msg_body):
             sys.exit(f"mega2 commit {csha} missing valid final Signed-off-by trailer")
@@ -20900,8 +25608,13 @@ def verify_mega2_producer_history(mega2_repo, m2_plan_base, krd36_sha, exp_pcomm
         subj = next((ln.strip() for ln in body_lines if ln.strip()), "")
         hits = re.findall(r"(?<![A-Z0-9-])KRD-\d{2}(?![A-Z0-9-])", subj)
         want_pid = EXPECTED_MEGA2_FULL_ORDER[idx]
-        if len(set(hits)) != 1 or hits[0] != want_pid:
+        if hits != [want_pid]:
             sys.exit(f"mega2 commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
+        if want_pid == "KRD-36":
+            handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+            handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(mega2_repo), text=True).splitlines()
+            if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
+                sys.exit("KRD-36 must only change the exact three plan documents")
         all_commits[want_pid] = csha
         if want_pid in EXPECTED_MEGA2_PRODUCERS:
             if exp_pcommits is not None and exp_pcommits.get(want_pid) != csha:
@@ -20980,9 +25693,9 @@ def verify_mega2_producer_history(mega2_repo, m2_plan_base, krd36_sha, exp_pcomm
             ev_sub_lines.append((False, ln))
     if h2_task_cnt != 1 or h2_ev_cnt != 1 or ev_sub_cnt != 1:
         sys.exit(f"KRD-36 section/heading uniqueness failed: task_h2={h2_task_cnt} ev_h2={h2_ev_cnt} ev_sub={ev_sub_cnt}")
-    if set(card_lcs.keys()) != _K36_ALL_52_IDS:
-        sys.exit(f"mega2 card heading set mismatch at {krd36_sha}: missing={sorted(_K36_ALL_52_IDS - set(card_lcs))} extra={sorted(set(card_lcs) - _K36_ALL_52_IDS)}")
-    for cid_chk in sorted(_K36_ALL_52_IDS):
+    if set(card_lcs.keys()) != _K36_ALL_60_IDS:
+        sys.exit(f"mega2 card heading set mismatch at {krd36_sha}: missing={sorted(_K36_ALL_60_IDS - set(card_lcs))} extra={sorted(set(card_lcs) - _K36_ALL_60_IDS)}")
+    for cid_chk in sorted(_K36_ALL_60_IDS):
         if len(card_lcs[cid_chk]) != 1:
             sys.exit(f"card {cid_chk} must declare exact 1 visible Lifecycle / Acceptance line at {krd36_sha}, found {len(card_lcs[cid_chk])}")
     ev_tbls = []
@@ -21025,8 +25738,8 @@ def verify_mega2_producer_history(mega2_repo, m2_plan_base, krd36_sha, exp_pcomm
         if cid_norm in seen_rows:
             sys.exit(f"duplicate task row {cid_norm} in evidence table at {krd36_sha}")
         seen_rows[cid_norm] = cells
-    if set(seen_rows.keys()) != _K36_ALL_52_IDS:
-        sys.exit(f"evidence table row set mismatch at {krd36_sha}: missing={sorted(_K36_ALL_52_IDS - set(seen_rows))} extra={sorted(set(seen_rows) - _K36_ALL_52_IDS)}")
+    if set(seen_rows.keys()) != _K36_ALL_60_IDS:
+        sys.exit(f"evidence table row set mismatch at {krd36_sha}: missing={sorted(_K36_ALL_60_IDS - set(seen_rows))} extra={sorted(set(seen_rows) - _K36_ALL_60_IDS)}")
     for dcid in sorted(_K36_DOWNSTREAM_IDS):
         want_dl = card_lcs[dcid][0]
         got_dl = " ".join(seen_rows[dcid][1].replace("`", "").split())
@@ -21040,12 +25753,12 @@ def verify_mega2_producer_history(mega2_repo, m2_plan_base, krd36_sha, exp_pcomm
         if got_lc != want_lc:
             sys.exit(f"{pcid} evidence lifecycle mismatch vs card header at {krd36_sha}: {got_lc!r} != {want_lc!r}")
         if pcid == "KRD-36":
-            if want_lc not in ("in-progress / locally-accepted", "done / complete"):
+            if want_lc != "in-progress / locally-accepted":
                 sys.exit(f"KRD-36 at {krd36_sha} not locally-accepted: {want_lc!r}")
             if prow[2].strip() != "`self-commit`":
                 sys.exit(f"KRD-36 SHA cell at {krd36_sha} must be exact canonical '`self-commit`' (resolved via DEP-KRD-05 krd36_commit_sha): {prow[2]!r}")
         else:
-            if want_lc not in ("in-progress / locally-accepted", "done / complete"):
+            if want_lc != "in-progress / locally-accepted":
                 sys.exit(f"predecessor {pcid} at {krd36_sha} not accepted: {want_lc!r}")
             sha_p = " ".join(prow[2].replace("`", "").split())
             want_sha = all_commits[pcid]
@@ -21061,6 +25774,14 @@ def verify_mega2_producer_history(mega2_repo, m2_plan_base, krd36_sha, exp_pcomm
             allow_na=(pcid in _K36_NA_ALLOWED_ER06_IDS),
             require_doc_evidence=(pcid not in _K36_NA_ALLOWED_ER06_IDS),
         )
+        if pcid == "KRD-39":
+            try:
+                _k36_check_er06_cd("PASS (exit=0): docs/plan/README.md", "KRD-39 ER-06 mutation", card_id="KRD-39", allow_na=False, require_doc_evidence=True)
+            except SystemExit as exc:
+                if "requires docs/refactoring/vault.md" not in str(exc):
+                    raise
+            else:
+                sys.exit("KRD-39 unrelated document accepted")
         _k36_check_er06_cd(
             prow[6],
             f"{pcid} C/D@{krd36_sha[:8]}",
@@ -21211,10 +25932,10 @@ st_obj = json.loads(_v6_read_regular_nofollow(state_p))
 validation_generation = _v6_state_generation(st_obj)
 
 stage_reqs = {
-    "ver2": {"ok": True, "readyz_200": True, "env_clean": True},
-    "ver3": {"ok": True, "http_status": 401},
-    "ver4": {"ok": True, "http_status": 200, "allow": False},
-    "ver5": {"ok": True, "ws_auth_failed": True, "ws_synced": False},
+    "ver2": {"cleanup_ok": True, "ok": True, "readyz_200": True, "env_clean": True},
+    "ver3": {"cleanup_ok": True, "ok": True, "http_status": 401},
+    "ver4": {"cleanup_ok": True, "ok": True, "http_status": 200, "allow": False},
+    "ver5": {"cleanup_ok": True, "ok": True, "ws_auth_failed": True, "ws_synced": False},
 }
 m2_img_id = None
 for stg, exp_kv in stage_reqs.items():
@@ -21238,6 +25959,9 @@ for stg, exp_kv in stage_reqs.items():
         got = sd.get(k)
         if type(got) is not type(v) or got != v:
             sys.exit(f"provisional {stg}.json failed check {k}: {got!r} ({type(got).__name__}) != {v!r} ({type(v).__name__})")
+subprocess.run(["bash", "-euc", 'source "$PIN_ROOT/pins.sh"; check_pin KRD32 "$KRD32_TAG" "$KRD32_IMAGE_ID"'], check=True)
+if m2_img_id != os.environ["KRD32_IMAGE_ID"]:
+    sys.exit("stage ID does not match KRD32")
 if subprocess.check_output(["libra", "status", "--no-pager", "--porcelain"], cwd=str(repo_root), text=True).strip():
     sys.exit("mega2 worktree must be clean before sealing DEP-KRD-05")
 m2_plan_base = os.environ.get("MEGA2_PLAN_BASE", "").strip()
@@ -21299,6 +26023,7 @@ try:
         tmp_fh.flush()
         os.fsync(tmp_fh.fileno())
     try:
+        subprocess.run(["bash", "-euc", 'source "$PIN_ROOT/pins.sh"; check_pin KRD32 "$KRD32_TAG" "$KRD32_IMAGE_ID"'], check=True)
         os.link(tmp_out, out_p)
     except FileExistsError:
         sys.exit("DEP_KRD_05_HANDOFF_FILE appeared before create-exclusive publication; leaving existing bytes unchanged")
@@ -21321,7 +26046,7 @@ PY
 
 **Files likely touched:** docs/plan/plan-20261212-kubernetes-readiness.md, docs/plan/plan-status.md, docs/plan/README.md
 
-**Docs and compatibility impact:** 零代码改动，仅在计划与共享状态账本记录共存四镜像联调结果（绑定仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256` 与同胞 `megaui` 31 笔有序签名提交链，`VER2..VER5` 入口先验证非符号链接与非输入别名并吊销旧封签与历史阶段再校验 `KRD36_RUN_ID`，且 49 笔提交 `KRD-01..15,19..52` 与唯一可见 `KRD-36`/唯一证据表提交后经 `VER6` 入口先核安路径并吊销旧封签再校 `KRD36_RUN_ID`、`type+==` 判等与肯定式证据链，且 `VER3`/`VER6` 以 `.krd36-transition.lock` 排他锁和单调 `generation` 在锁内复核吊销、代际与归属，经原子 no-replace create 写出封签 `DEP_KRD_05_HANDOFF_FILE`）并正式向 `../megaui` `KUI-12`/`KUI-13` 交付 `DEP-KRD-05`；如实保持 `v0.33` 交付边界与测试 Redis / Compose 五项 `test -z` 预检及无残留约定。
+**Docs and compatibility impact:** 零代码改动，仅在计划与共享状态账本记录共存四镜像联调结果（绑定仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256` 与同胞 `megaui` 33 笔有序签名提交链，`VER2..VER5` 入口先验证非符号链接与非输入别名并吊销旧封签与历史阶段再校验 `KRD36_RUN_ID`，且 57 笔提交 `KRD-01..15,19..60` 与唯一可见 `KRD-36`/唯一证据表提交后经 `VER6` 入口先核安路径并吊销旧封签再校 `KRD36_RUN_ID`、`type+==` 判等与肯定式证据链，且 `VER3`/`VER6` 以 `.krd36-transition.lock` 排他锁和单调 `generation` 在锁内复核吊销、代际与归属，经原子 no-replace create 写出封签 `DEP_KRD_05_HANDOFF_FILE`）并正式向 `../megaui` `KUI-12`/`KUI-13` 交付 `DEP-KRD-05`；如实保持 `v0.58` 交付边界与测试 Redis / Compose 五项 `test -z` 预检及无残留约定。
 
 **Rollback mode:** `revert`
 
@@ -21339,7 +26064,7 @@ PY
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=handoff; axis=测试 Compose 四镜像共存协作鉴权、WS 拒绝联调与 DEP-KRD-05 移交; recovery=单提交 revert; complete=yes; self-contained=no; AC=13/20; VER=6/20; landing=0; prod-files=0; scope=S; deps=KRD-30,DEP-KRD-04,DEP-KRD-06; writeset=序列化于 KRD-30; release=no-release; split-from=KRD-30; exception=N/A`
+**Granularity:** `type=handoff; axis=测试 Compose 四镜像共存协作鉴权、WS 拒绝联调与 DEP-KRD-05 移交; recovery=单提交 revert; complete=yes; self-contained=yes; AC=20/20; VER=6/20; landing=0; prod-files=0; scope=S; deps=KRD-30,DEP-KRD-04,DEP-KRD-06; writeset=序列化于 KRD-30; release=no-release; split-from=KRD-30; exception=N/A`
 
 ---
 
@@ -21349,7 +26074,7 @@ PY
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** 在 `KRD-01..KRD-15` 与 `KRD-19..KRD-52` 全部完成精确本地签名提交后，执行一次严格 **零代码/零配置修改（`no-code / no-config`）** 的发版前 7 表面兼容审计并将书面实证结论填入本计划「实施证据汇总」：① 现有配置兼容（`auto_migrate=true`、`log.format="text"`、`core_key_path=None` 默认行为与双形态 `config validate --deny-warnings`）；② 信号与排空兼容（Unix `SIGINT`/`SIGTERM`、一次性命令 `143` 与动态预算对 `SIGINT` 零回归）；③ 探针与路由/鉴权隔离（`/healthz`、`/readyz` 不破坏 `/api/v1/status`、双形态 OpenAPI 与 `cedar_guard`/`bot_assertion_guard`）；④ Vault（单冷启所有者 + 只读 `0440`/`..data` + 消费者 fail-closed）与 SSH Lock 兼容单机部署；⑤ 容器镜像（非 root `10001`、`MEGA_CACHE_DIR`、默认 `CMD`）、`KRD-29` 的宿主访问预检、`KRD-32` 的 kubelet 双层 `..2026_* -> ..data -> core_key.json` `0440` `:ro` 正控、`KRD-25`/`43`/`47`/`33`/`27`/`34`/`46`/`50`/`51`/`52` Compose 卷迁移与文档同步、`network_mode: host` + `&mega2-env` 四文件静态奇偶门与清理归属负控、`KRD-19`/`44` 根模板对齐、`KRD-28`/`45`/`48`/`35`/`30` 测试 Compose 对齐与 `KRD-36` 房间拒绝联调；⑥ `tower-sessions` 移除、`mst2.auth_token: SecretString` 与全仓 Snowflake 围栏（含 `KRD-26`/`31` 端点+<db_id>+<MEGA_SNOWFLAKE_DOMAIN> 隔离、禁用 1-arg 认领与还原/克隆恢复边界）对既有接口与唯一性无回归；⑦ 成对文档、相对链接、跨仓 `../megaui` `KUI-12`（34 卡，migrations `0036..0041`）兼容口径及 `docs/plan/plan-20261212-deploy-local.md` 边界核对完成，正式书面确认 **`REL-KRD-01` 适用 `patch` 版本增量**（`v${NEXT_PATCH}`）。
+**Description:** 在 `KRD-01..KRD-15` 与 `KRD-19..KRD-60` 全部完成精确本地签名提交后，执行一次严格 **零代码/零配置修改（`no-code / no-config`）** 的发版前 7 表面兼容审计并将书面实证结论填入本计划「实施证据汇总」：① 现有配置兼容（`auto_migrate=true`、`log.format="text"`、`core_key_path=None` 默认行为与双形态 `config validate --deny-warnings`）；② 信号与排空兼容（Unix `SIGINT`/`SIGTERM`、一次性命令 `143` 与动态预算对 `SIGINT` 零回归）；③ 探针与路由/鉴权隔离（`/healthz`、`/readyz` 不破坏 `/api/v1/status`、双形态 OpenAPI 与 `cedar_guard`/`bot_assertion_guard`）；④ Vault（单冷启所有者 + 只读 `0440`/`..data` + 消费者 fail-closed）与 SSH Lock 兼容单机部署；⑤ 容器镜像（非 root `10001`、`MEGA_CACHE_DIR`、默认 `CMD`）、`KRD-29` 的宿主访问预检、`KRD-32` 的 kubelet 双层 `..2026_* -> ..data -> core_key.json` `0440` `:ro` 正控、`KRD-25`/`43`/`47`/`33`/`53`/`54`/`60`/`27`/`34`/`46`/`50`/`51`/`52`/`59` Compose 卷迁移与文档同步、`network_mode: host` + `&mega2-env` 四文件静态奇偶门与清理归属负控、`KRD-19`/`44` 根模板对齐、`KRD-28`/`45`/`48`/`35`/`30` 测试 Compose 对齐与 `KRD-36` 房间拒绝联调；⑥ `tower-sessions` 移除、`mst2.auth_token: SecretString` 与全仓 Snowflake 围栏（含 `KRD-26`/`31` 端点+<db_id>+<MEGA_SNOWFLAKE_DOMAIN> 隔离、禁用 1-arg 认领与还原/克隆恢复边界）对既有接口与唯一性无回归；⑦ 成对文档、相对链接、跨仓 `../megaui` `KUI-12`（36 卡，migrations `0039..0044`）兼容口径及 `docs/plan/plan-20261212-deploy-local.md` 边界核对完成，正式书面确认 **`REL-KRD-01` 适用 `patch` 版本增量**（`v${NEXT_PATCH}`）。 签名表逐行保留原项目顺序，结论仅在通过时填写 `PASS`，证据以 `PASS (exit=0): ` 开头并给出实测依据。签名前及 KRD-17 暂存后使用同一表格校验，ER-05 人工核对例外论证与 patch 判定。
 
 **Out of scope:** Inherited；严格禁止修改任何源代码、配置、Dockerfile、Compose 或 `Cargo.toml` 版本，不执行推送与发版。
 
@@ -21357,18 +26082,20 @@ PY
 
 | 事实 | 证据 |
 |---|---|
-| `KRD-01..KRD-15` 与 `KRD-19..KRD-52` 的局部提交已就位，等待联合验证 | 本计划「实施证据汇总」 |
+| `KRD-01..KRD-15` 与 `KRD-19..KRD-60` 的局部提交已就位，等待联合验证 | 本计划「实施证据汇总」 |
 
 **Acceptance criteria:**
 
-- [ ] 出具表面 ① 书面审计：默认配置 `auto_migrate=true`、`log.format="text"`、`core_key_path=None` 与 `pack_decode_mem_size` 绝对值零行为变化
+- [ ] 出具表面 ① 书面审计：默认配置 `auto_migrate=true`、`log.format="text"`、`core_key_path=None` 与 `pack_decode_mem_size` 绝对值零行为变化。单独记录显式旧值 `0..=47` 将拒启的兼容性例外，给出盘点、排空、互异静态槽重分配或动态租约升级步骤与安全修复适用 patch 的论证。若审计不支持该判定则停发。 同表逐项说明既有库全部旧签发者停机后按经审计的历史上界割接、UID 10001 数据卷属主迁移、Redis 的 run_id 改变后拒签并手工恢复，列明先决条件、验证和恢复操作，论证这些运维变化的补丁适用性。
 - [ ] 出具表面 ② 书面审计：Unix `SIGTERM`、`143` 退出契约、预排空延迟 `0` 默认值及完整停机预算对既有 `SIGINT` 停机零回归
 - [ ] 出具表面 ③ 书面审计：`/healthz` 与 `/readyz` 未影响 `/api/v1/status`、双形态 OpenAPI 路由及鉴权守卫
 - [ ] 出具表面 ④ 书面审计：Vault 锁与 kubelet `0440` 只读挂载及 SSH Host Key 锁完全兼容单机初始化与既有可读 `core_key.json`
-- [ ] 出具表面 ⑤ 书面审计：`Dockerfile`、`KRD-29`、`KRD-32`、`KRD-25`/`43`/`33`（三份 Linux Compose）、`KRD-27`/`34`（两份 OrbStack Compose，含显式 `-e` 透传）、`KRD-19`、`KRD-28`/`35`/`30`/`36`、`deploy-local.sh` 及 Root 属主卷升级均已验证兼容
-- [ ] 出具表面 ⑥ 书面审计：`tower-sessions` 移除、`mst2.auth_token: SecretString` 与全仓 `next_id_fenced()`（含 `KRD-26`/`31` 按 `<db_id>` 隔离标记与还原后 re-cutover 指引）保持线协议与数据完整性零回归
-- [ ] 出具表面 ⑦ 书面审计：成对中文/英文文档、相对链接与对端 `../megaui` `KUI-12`（34 卡）及 `DEP-KRD-04` 边界全部对齐
-- [ ] 书面确认全部 7 表面无破坏性变更、`REL-KRD-01` 适用 `patch` 版本增量（`v${NEXT_PATCH}`）
+- [ ] 出具表面 ⑤ 书面审计：`Dockerfile`、`KRD-29`、`KRD-32`、`KRD-25`/`33`（两份 Linux 根模板 host）、`KRD-43`/`47`（隔离测试模板）、`KRD-54`（桥接模板）、`KRD-57`/`53`（安装器）、`KRD-58`（Redis 重启）、`KRD-27`/`34`（两份 OrbStack Compose，含显式 `-e` 透传）、`KRD-19`、`KRD-28`/`35`/`30`/`36`、`deploy-local.sh` 及 Root 属主卷升级均已验证兼容
+- [ ] 出具表面 ⑥ 书面审计：`tower-sessions` 移除、`mst2.auth_token: SecretString` 与全仓 `next_id_fenced()`（含 `KRD-26`/`31` 按 `<db_id>` 隔离标记与还原后 re-cutover 指引）保持线协议与数据完整性零回归 Rust 构建契约另按以下两项独立验收。
+- [ ] `mega2_core` 公开结构体构造及读取的源码兼容差异逐项有实测清单。
+- [ ] 交付与下游证据足以支持本次 patch 的 Rust API 边界，否则必须停发。
+- [ ] 出具表面 ⑦ 书面审计：成对中文/英文文档、相对链接与对端 `../megaui` `KUI-12`（36 卡）及 `DEP-KRD-04` 边界全部对齐
+- [ ] 书面确认全部 7 表面除表面①及⑥逐项论证且满足 ER-08 的兼容例外外无其他破坏性变更，`REL-KRD-01` 适用 `patch` 版本增量（`v${NEXT_PATCH}`）
 - [ ] 提交纯度门证实仅包含 3 份计划文档（零生产/配置改动）
 
 **Verification:**
@@ -21377,7 +26104,13 @@ PY
 - [ ] `source .env.test && cargo test -p mega2 --lib server::health::tests::k8s_readiness_readyz_draining_503 -- --exact`
 - [ ] `source .env.test && cargo test -p mega2 --test integration_vault`
 - [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness`
-- [ ] `./deploy-local.sh --self-test-gateway`（确认与 Compose / deploy-local 回归表面兼容）
+- [ ] `./deploy-local.sh --self-test-gateway` 退出零。
+- [ ] 核验 `KRD-53` Linux 实启记录。
+- [ ] 核验 `KRD-54` Linux 实启记录。
+- [ ] 核验 `KRD-53` 私有文件负控记录。
+- [ ] 核验 `KRD-54` 私有文件负控记录。
+- [ ] 在仓外一次性小型 crate 中用 path 依赖各自干净的计划基线和冻结候选（`libra archive` 解包），分别运行 `cargo check --manifest-path "$fixture/Cargo.toml" --examples`。单独编译每种旧用法，记录前后矩阵与具体诊断，拒绝以无关构建错误当证据。转换后的迁移样例必须在候选编译成功。
+- [ ] 复核 manifest、已有发布产物、README、支持承诺及已知下游依赖清单，留存每个外部调用面的支持判定、依据和迁移说明。缺证、未决或需破坏受支持接口一律停发。
 - [ ] `test "$(libra diff --no-pager --cached --name-only | sort | tr '\n' ' ' | sed 's/ $//')" = "docs/plan/README.md docs/plan/plan-20261212-kubernetes-readiness.md docs/plan/plan-status.md"`
 
 **Inherited ER-04 Surface Gates (excluded from G-03 counts):**
@@ -21413,7 +26146,7 @@ PY
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=audit; axis=发版前 7 表面兼容审计与结构链接确认; recovery=单提交 revert; complete=yes; self-contained=yes; AC=9/20; VER=6/20; landing=0; prod-files=0; scope=S; deps=KRD-36; writeset=序列化于 KRD-36; release=no-release; split-from=N/A; exception=N/A`
+**Granularity:** `type=audit; axis=发版前 7 表面兼容审计与结构链接确认; recovery=单提交 revert; complete=yes; self-contained=yes; AC=11/20; VER=12/20; landing=0; prod-files=0; scope=S; deps=KRD-36; writeset=序列化于 KRD-36; release=no-release; split-from=N/A; exception=N/A`
 
 ---
 
@@ -21423,7 +26156,7 @@ PY
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** 在 `KRD-16` 确认适用 `patch`、`DEP-KRD-04` 按发布仲裁冻结 `NEXT_PATCH`、`DEP-KRD-01` 冻结 `MEGAUI_VERIFIED_SHA` 之后，执行唯一一次双仓 `patch` 发布。`fmt`、`clippy`、`build`、`build --tests`、`cargo test --all`、最终树双形态 `/api/openapi.json`，以及 `repository-gates.yml`、`ci.yml`、`docker.yml` 的 run/job/attempt（mega2 的 `docker.yml` 为 4 个 job，megaui 的 `docker.yml` 为 8 个 job）都记在下方不计数的 Inherited ER-04 Gate Checklist，不进入 G-03 的 AC/VER。相对 `PLAN_BASE` 的门禁是路径白名单，不是 `libra diff --exit-code`。白名单与非循环审核 provenance 校验（`X9-01` + `X9-02` + `X11-01..03` + `X11-P2-1` + `X12-02` + `X12-03` + `N-1` + `X14-01`/`02`）要求：40-hex `PLAN_BASE`、64-hex `EXPECTED_PLAN_BLOB_SHA256`、64-hex `REVIEWED_PLAN_BLOB_SHA256`（`mega2`）与 64-hex `MEGAUI_REVIEWED_PLAN_BLOB_SHA256`（`megaui`），以及位于双仓之外的独立文件 `APPROVED_REVIEW_RECEIPT`（含 `review_round == ACTIVE_REVIEW_ROUND`［`"R33"`］与 `mega2`/`megaui` 两个嵌套子记录）、`REVIEWED_PLAN_BLOB_FILE`、`MEGAUI_REVIEWED_PLAN_BLOB_FILE`、`CLAUDE_REVIEW_REPORT` 与 `CODEX_REVIEW_REPORT`（`outside_file` 在 `.resolve()` 前先强制校验 `is_absolute()` 且经 `bind_receipt_and_override` 严格校验并禁止环境变量覆盖指向与收据不同的文件或绕过不存在快照，`X11-02`；强制两报告解析路径不同、`not os.path.samefile`、报告 SHA-256 与字节均互异、文件名含对应规范角色标识、前 5 个非空行精确按序正则匹配 `^mega2 Verdict: PASS \(P0=0, P1=0, P2=\d+\)$` / `^megaui Verdict: PASS \(P0=0, P1=0, P2=\d+\)$` / `^Overall Verdict: PASS$` / `^mega2 reviewed_plan_blob_sha256: ([0-9a-f]{64})$` / `^megaui reviewed_plan_blob_sha256: ([0-9a-f]{64})$`，其中第 4 行哈希须严格等于 `mega2` 冻结摘要且第 5 行哈希须严格等于 `MEGAUI_REVIEWED_PLAN_BLOB_SHA256` 与 `receipt["megaui"]["reviewed_plan_blob_sha256"]` 并在双报告逐行 `normalize_report_line` 与全文软换行/引用折叠 `normalize_report_doc` 后对 5 项声明精确计数 `== 1`［以单遍 `render_md_visible` 先行保护行内 code span 与反斜杠转义、支持 HTML5 `--!?>` 与短注释 `<!-->` / `<!--->`、GFM 跨 `|` 表格注释不吞文本、按容器感知 `collect_ref_defs`（列表/引用/多段续行并排除 `~~~`/4 空格缩进代码块）解析定义后仅剥已定义完整/折叠引用而保留未定义引用可见、`normalize_report_lines`/`normalize_report_doc` 按 `_norm_literal_code` 保持 `~~~`/缩进代码块可见、`CONFUSABLES` 于 `NFKC` 前后双映（含 `τ`/`є`/`℮`/`Ꭰ`/`ɗ`/`ƫ`/`ᴦ`）与 `_JOIN`，`X10-01`..`X18-02`/`N-1`］）。六段单射保护投影 `canonicalize_protected_plan`（`X9-02`/`X10-02`/`X11-01`/`X12-03`/`X13-03`）：严格按 CommonMark `0..3` 空格边界追踪动态围栏并在非代码块内以 `CHECKBOX:<len>:<prefix>\x00<suffix>` 长度定界序列化（`CHECKBOX_RE` 限定 `^[ ]{0,3}` 且 `-` 与状态框间至少一个空白），`extract_protected_slices` 同受围栏感知，锁定第 0 字节起到 `## 评审结论与修订记录` 前一行、`## 已决议设计决策 .. ## 任务卡`、`## 测试矩阵 .. ## 实施证据汇总`（含 `## 兼容与文档收口`，直至 `KRD-18` 收口前保持 `[ ]`）及 `## 非目标与延后项 .. ## 完成判据` 逐字节不变，仅在卡片区与 `## 完成判据 .. EOF` 非代码块内按 `^([ ]{0,3}-[ \t]+)\[( |x|X)\x5d([ \t]+.*)$` 放行真实复选框（含合法 `0..3` 空格缩进与大写 `X`），且仅卡片区另放行 8 组文档化合法 `Lifecycle / Acceptance`，全文六段单射投影在 `REVIEWED_PLAN_BLOB_FILE`、`auth_sha` 权威 blob 与暂存释放树之间必须完全一致；allowed 写集仅从 `reviewed_slice` 解析，且由 `verify_review_log` 按 `ACTIVE_REVIEW_ROUND="R33"` 与 `ACTIVE_PLAN_VERSION="v0.33"` 先经反引号隔离并支持 `--!?>` 与短注释、禁表行 `<!--` 语法的 `strip_unfenced_html_comments` 执行全文围栏感知并仅允许 `## Review log` 下唯一一张非围栏六列表格（强制表行首尾 `|`、对活动轮全 6 列严格锁定 `Scope == frozen v0.33`、合计 `P2` 与 `<owner>` ASCII 约束并扩 `REV_CONFLICT_RE`，核对三条 64-hex Typed SHA，`X12-02`..`X18-02`/`N-2`）；局部 tag 通过 `libra rev-parse --verify refs/tags/v${NEXT_PATCH}^{commit}` 结合 `$TMP_TAG` 首部空白行前精确 `^(object|commit)` 解析（`M9-06`/`M10-02`）。若因 `DEP-KRD-04`（含 `O-2`：`deploy-local` 先将账本改动提交到 `main`）在保持计划内容不变下执行 rebase，重锚 `PLAN_BASE` 时同步提供仓外 `ORIGINAL_REVIEW_RECEIPT` 绑定 `rebased_from_plan_base`、原始双仓 `reviewed_plan_blob_sha256`、`normative_slice_sha256`、`mega2.plan_blob_sha256` 与两份评审报告 SHA-256。可选 `PLAN_AMENDMENT_SHA` 必须是 40-hex、严格不等于 `HEAD` 且与 `receipt["mega2"]["amendment_sha"]` 一致，满足 `PLAN_BASE -> amend -> HEAD` 祖先链，用 `libra log -n 1 --no-pager --pretty=raw "$AMEND"` 验证单父提交，并将「仅修改 3 份计划文档与 `deploy-local` 账本行零漂移」精确限缩在 `parents[0]..amend` 单父差异；计划字节只读 `libra show --no-pager`，暂存只读索引。镜像与 job 核验对两仓分别只执行**一次** `runs` API 查询，并在同一 `RUN_ID` / `RUN_ATTEMPT` 下即时查验 `attempts/${RUN_ATTEMPT}/jobs` 全数成功（mega2 4 jobs，megaui 8 jobs），再下载 `mega2-manifest-digest-attempt-${RUN_ATTEMPT}` / `megaui-manifest-digests-attempt-${RUN_ATTEMPT}`，以 Python 条件判断（全程零 `assert`，防止 `PYTHONOPTIMIZE=1` 旁路）与 `docker buildx imagetools inspect` 核验全部 4 枚双架构镜像。
+**Description:** 在 `KRD-16` 确认适用 `patch`、`DEP-KRD-04` 按发布仲裁冻结 `NEXT_PATCH`、`DEP-KRD-01` 冻结 `MEGAUI_VERIFIED_SHA` 之后，执行唯一一次双仓 `patch` 发布。`fmt`、`clippy`、`build`、`build --tests`、`cargo test --all`、最终树双形态 `/api/openapi.json`，以及 `repository-gates.yml`、`ci.yml`、`docker.yml` 的 run/job/attempt（mega2 的 `docker.yml` 为 4 个 job，megaui 的 `docker.yml` 为 8 个 job）都记在下方不计数的 Inherited ER-04 Gate Checklist，不进入 G-03 的 AC/VER。相对 `PLAN_BASE` 的门禁是路径白名单，不是 `libra diff --exit-code`。白名单与非循环审核 provenance 校验（`X9-01` + `X9-02` + `X11-01..03` + `X11-P2-1` + `X12-02` + `X12-03` + `N-1` + `X14-01`/`02`）要求：40-hex `PLAN_BASE`、64-hex `EXPECTED_PLAN_BLOB_SHA256`、64-hex `REVIEWED_PLAN_BLOB_SHA256`（`mega2`）与 64-hex `MEGAUI_REVIEWED_PLAN_BLOB_SHA256`（`megaui`），以及位于双仓之外的独立文件 `APPROVED_REVIEW_RECEIPT`（含 `review_round == ACTIVE_REVIEW_ROUND`［`"R58"`］与 `mega2`/`megaui` 两个嵌套子记录）、`REVIEWED_PLAN_BLOB_FILE`、`MEGAUI_REVIEWED_PLAN_BLOB_FILE`、`CLAUDE_REVIEW_REPORT` 与 `CODEX_REVIEW_REPORT`（`outside_file` 在 `.resolve()` 前先强制校验 `is_absolute()` 且经 `bind_receipt_and_override` 严格校验并禁止环境变量覆盖指向与收据不同的文件或绕过不存在快照，`X11-02`；强制两报告解析路径不同、`not os.path.samefile`、报告 SHA-256 与字节均互异、文件名含对应规范角色标识、前 5 个非空行精确按序正则匹配 `^mega2 Verdict: PASS \(P0=0, P1=0, P2=\d+\)$` / `^megaui Verdict: PASS \(P0=0, P1=0, P2=\d+\)$` / `^Overall Verdict: PASS$` / `^mega2 reviewed_plan_blob_sha256: ([0-9a-f]{64})$` / `^megaui reviewed_plan_blob_sha256: ([0-9a-f]{64})$`，其中第 4 行哈希须严格等于 `mega2` 冻结摘要且第 5 行哈希须严格等于 `MEGAUI_REVIEWED_PLAN_BLOB_SHA256` 与 `receipt["megaui"]["reviewed_plan_blob_sha256"]` 并在双报告逐行 `normalize_report_line` 与全文软换行/引用折叠 `normalize_report_doc` 后对 5 项声明精确计数 `== 1`［以单遍 `render_md_visible` 先行保护行内 code span 与反斜杠转义、支持 HTML5 `--!?>` 与短注释 `<!-->` / `<!--->`、GFM 跨 `|` 表格注释不吞文本、按容器感知 `collect_ref_defs`（列表/引用/多段续行并排除 `~~~`/4 空格缩进代码块）解析定义后仅剥已定义完整/折叠引用而保留未定义引用可见、`normalize_report_lines`/`normalize_report_doc` 按 `_norm_literal_code` 保持 `~~~`/缩进代码块可见、`CONFUSABLES` 于 `NFKC` 前后双映（含 `τ`/`є`/`℮`/`Ꭰ`/`ɗ`/`ƫ`/`ᴦ`）与 `_JOIN`，`X10-01`..`X18-02`/`N-1`］）。六段单射保护投影 `canonicalize_protected_plan`（`X9-02`/`X10-02`/`X11-01`/`X12-03`/`X13-03`）：严格按 CommonMark `0..3` 空格边界追踪动态围栏并在非代码块内以 `CHECKBOX:<len>:<prefix>\x00<suffix>` 长度定界序列化（`CHECKBOX_RE` 限定 `^[ ]{0,3}` 且 `-` 与状态框间至少一个空白），`extract_protected_slices` 同受围栏感知，锁定第 0 字节起到 `## 评审结论与修订记录` 前一行、`## 已决议设计决策 .. ## 任务卡`、`## 测试矩阵 .. ## 实施证据汇总`（含 `## 兼容与文档收口`，直至 `KRD-18` 收口前保持 `[ ]`）及 `## 非目标与延后项 .. ## 完成判据` 逐字节不变，仅在卡片区与 `## 完成判据 .. EOF` 非代码块内按 `^([ ]{0,3}-[ \t]+)\[( |x|X)\x5d([ \t]+.*)$` 放行真实复选框（含合法 `0..3` 空格缩进与大写 `X`），且仅卡片区另放行 8 组文档化合法 `Lifecycle / Acceptance`，全文六段单射投影在 `REVIEWED_PLAN_BLOB_FILE`、`auth_sha` 权威 blob 与暂存释放树之间必须完全一致；allowed 写集仅从 `reviewed_slice` 解析，且由 `verify_review_log` 按 `ACTIVE_REVIEW_ROUND="R58"` 与 `ACTIVE_PLAN_VERSION="v0.58"` 先经反引号隔离并支持 `--!?>` 与短注释、禁表行 `<!--` 语法的 `strip_unfenced_html_comments` 执行全文围栏感知并仅允许 `## Review log` 下唯一一张非围栏六列表格（强制表行首尾 `|`、对活动轮全 6 列严格锁定 `Scope == frozen v0.58`、合计 `P2` 与 `<owner>` ASCII 约束并扩 `REV_CONFLICT_RE`，核对三条 64-hex Typed SHA，`X12-02`..`X18-02`/`N-2`）；局部 tag 通过 `libra rev-parse --verify refs/tags/v${NEXT_PATCH}^{commit}` 结合 `$TMP_TAG` 首部空白行前精确 `^object` 解析（`M9-06`/`M10-02`）。若因 `DEP-KRD-04`（含 `O-2`：`deploy-local` 先将账本改动提交到 `main`）在保持计划内容不变下执行 rebase，重锚 `PLAN_BASE` 时同步提供仓外 `ORIGINAL_REVIEW_RECEIPT` 绑定 `rebased_from_plan_base`、原始双仓 `reviewed_plan_blob_sha256`、`normative_slice_sha256`、`mega2.plan_blob_sha256` 与两份评审报告 SHA-256。本次不允许插入计划修订提交。保护正文如需改动必须重新双审、重新落地并重做全部验收与交接。镜像与 job 核验对两仓分别只执行**一次** `runs` API 查询，并在同一 `RUN_ID` / `RUN_ATTEMPT` 下即时查验 `attempts/${RUN_ATTEMPT}/jobs` 全数成功（mega2 4 jobs，megaui 8 jobs），再下载 `mega2-manifest-digest-attempt-${RUN_ATTEMPT}` / `megaui-manifest-digests-attempt-${RUN_ATTEMPT}`，以 Python 条件判断（全程零 `assert`，防止 `PYTHONOPTIMIZE=1` 旁路）与 `docker buildx imagetools inspect` 核验全部 4 枚双架构镜像。 手写 Release notes 必须逐项包含表面①的 Worker ID 兼容性例外、既有库全部旧签发者停机后按经审计的历史上界割接、UID 10001 数据卷属主迁移、Redis 的 run_id 改变后拒签并手工恢复的操作步骤与回退边界。 校验联调后恰为 KUI-12、KUI-13 两笔单父签名精确三文档提交，保留原交接表但夹入产品提交必须拒绝。 VER 覆盖 KRD-16 非单父、错主题、空签名、缺 DCO 或缺一文件负控。提交 KRD-17 前固定暂存树 `libra write-tree`，提交后推送前核实单父 KRD-16、唯一任务号、非空 gpgsig、末尾 DCO、提交树完全一致。
 
 **Out of scope:** Inherited；不在本卡新增产品行为。推送之后才产生的 run ID 回填归 `KRD-18`。
 
@@ -21431,15 +26164,15 @@ PY
 
 | 事实 | 证据 |
 |---|---|
-| `Cargo.toml:3` 当前是 `0.45.10`；`release-gate.mjs:13-16` 的伙伴 tag 等待上限是 120 秒；mega2 `docker.yml` 为 4 个 job，megaui `docker.yml` 为 8 个 job | `Cargo.toml:3`、`.github/scripts/release-gate.mjs:13-16`、`.github/workflows/docker.yml` |
+| `Cargo.toml:3` 当前是 `0.45.12`；`release-gate.mjs:13-16` 的伙伴 tag 等待上限是 120 秒；mega2 `docker.yml` 为 4 个 job，megaui `docker.yml` 为 8 个 job | `Cargo.toml:3`、`.github/scripts/release-gate.mjs:13-16`、`.github/workflows/docker.yml` |
 
 **Acceptance criteria:**
 
 - [ ] `DEP-KRD-01` 已冻结 `MEGAUI_VERIFIED_SHA`
-- [ ] `DEP-KRD-04` 确认发布窗空闲后冻结 `NEXT_PATCH`
+- [ ] `DEP-KRD-04` 确认发布窗空闲后冻结 `NEXT_PATCH`，其值必须为用户授权的 `0.45.13`（从 `0.45.12` 升一次 patch）
 - [ ] `mega2` 对 `v${NEXT_PATCH}` 的预检 HTTP 状态是 `404`
 - [ ] `megaui` 对 `v${NEXT_PATCH}` 的预检 HTTP 状态是 `404`
-- [ ] `Cargo.toml` 的 `version` 等于 `${NEXT_PATCH}`
+- [ ] `Cargo.toml` 的 `version` 等于 `${NEXT_PATCH}` 且为 `0.45.13`
 - [ ] `Cargo.lock` 中 `mega2` 包版本等于 `${NEXT_PATCH}`
 - [ ] `PLAN_BASE` 路径白名单、仓外双审报告/收据与 `normative_slice` 非循环互证退出码是 `0`
 - [ ] 已推送的 `mega2` `origin/main` 被冻结为 `MEGA2_RELEASE_SHA`
@@ -21453,16 +26186,102 @@ PY
 - [ ] `mega2` 对 `v${NEXT_PATCH}` 的预检只接受首行 HTTP `404`：
   ```bash
   set -euo pipefail
+  test "${NEXT_PATCH:?}" = 0.45.13
   OUT=$(gh api -i "repos/gitmono-dev/mega2/git/ref/tags/v${NEXT_PATCH}" 2>&1 || true)
   printf '%s\n' "$OUT" | head -n 1 | grep -qE '^HTTP/[0-9.]+ 404 '
   ```
 - [ ] `megaui` 对 `v${NEXT_PATCH}` 的预检只接受首行 HTTP `404`：
   ```bash
   set -euo pipefail
+  test "${NEXT_PATCH:?}" = 0.45.13
   OUT=$(gh api -i "repos/gitmono-dev/megaui/git/ref/tags/v${NEXT_PATCH}" 2>&1 || true)
   printf '%s\n' "$OUT" | head -n 1 | grep -qE '^HTTP/[0-9.]+ 404 '
   ```
-- [ ] 运行下方路径白名单、仓外 `APPROVED_REVIEW_RECEIPT` / 双审报告与 `normative_slice` 非循环审计（零 Python `assert`），退出码为 `0`
+- [ ] 运行下方路径白名单、仓外 `APPROVED_REVIEW_RECEIPT` / 双审报告与 `normative_slice` 非循环审计（零 Python `assert`），退出码为 `0`。在同一发布 shell 先保存 `export KRD16_PARENT="$(libra rev-parse --no-pager --verify HEAD)" KRD17_TREE="$(libra write-tree --no-pager)"`，本次审计绑定二者，禁止提交后重新赋值。
+- [ ] KRD-17 签名提交后、推送前执行下列独立检查。失败禁止推送。使用相同函数拒绝父提交、树、任务号、签名及 DCO 负控。
+
+```python
+import os, re, subprocess, sys, tomllib
+def command(*args):
+    return subprocess.check_output(["libra", "--no-pager", *args], text=True)
+def has_valid_final_sob(msg_body):
+    raw_lines = msg_body.splitlines()
+    if raw_lines and all(ln == "" or ln.startswith("    ") for ln in raw_lines):
+        lines = [ln[4:] if ln.startswith("    ") else "" for ln in raw_lines]
+    else:
+        lines = raw_lines
+    paras = []
+    cur = []
+    for ln in lines:
+        if not ln.strip():
+            if cur:
+                paras.append(cur)
+                cur = []
+        else:
+            cur.append(ln.rstrip())
+    if cur:
+        paras.append(cur)
+    if len(paras) < 2:
+        return False
+    last_para = paras[-1]
+    trailer_re = re.compile(r"^[A-Za-z0-9-]+:[ \t]+\S")
+    cont_re = re.compile(r"^[ \t]+\S")
+    if not trailer_re.match(last_para[0]):
+        return False
+    trailers = []
+    for ln in last_para:
+        if trailer_re.match(ln):
+            trailers.append(ln)
+        elif cont_re.match(ln) and trailers:
+            trailers[-1] = trailers[-1] + " " + ln.strip()
+        else:
+            return False
+    sob_re = re.compile(r"^Signed-off-by:[ \t]+\S(?:.*\S)?[ \t]+<[^<>\s@]+@[^<>\s@]+>$")
+    return any(sob_re.fullmatch(t) for t in trailers)
+
+def verify_commit(raw, parent, tree):
+    hdr, sep, body = raw.partition("\n\n")
+    subject = next((l.strip() for l in body.splitlines() if l.strip()), "")
+    if not sep or not re.search(r"(?m)^gpgsig \S", hdr) or not has_valid_final_sob(body):
+        sys.exit("invalid signature or DCO")
+    if re.findall(r"(?m)^parent (\S+)$", hdr) != [parent] or re.findall(r"(?m)^tree (\S+)$", hdr) != [tree]:
+        sys.exit("parent or tree mismatch")
+    if re.findall(r"(?<![A-Z0-9-])KRD-\d{2}(?![A-Z0-9-])", subject) != ["KRD-17"]:
+        sys.exit("wrong release subject")
+parent = os.environ["KRD16_PARENT"]
+tree = os.environ["KRD17_TREE"]
+ref = command("rev-parse", "--verify", "HEAD^{commit}").strip()
+if not all(re.fullmatch("[0-9a-f]{40}", v) and v != "0"*40 for v in (parent, tree, ref)):
+    sys.exit("invalid frozen release identifiers")
+if command("status", "--short").strip() or command("branch", "--show-current").strip() != "main":
+    sys.exit("dirty or wrong branch")
+if command("write-tree").strip() != tree or command("rev-parse", "--verify", "HEAD^{tree}").strip() != tree:
+    sys.exit("working tree drift")
+raw = command("log", "-n", "1", "--pretty=raw", ref)
+verify_commit(raw, parent, tree)
+h, body = raw.split("\n\n", 1)
+mutations = [
+    h.replace("parent "+parent, "parent "+"0"*40)+"\n\n"+body,
+    h.replace("tree "+tree, "tree "+"0"*40)+"\n\n"+body,
+    h+"\n\n    docs: wrong task\n\n"+body,
+    re.sub(r"(?m)^gpgsig .*", "gpgsig ", h)+"\n\n"+body,
+    h+"\n\n    chore: KRD-17\n",
+]
+for mutation in mutations:
+    try:
+        verify_commit(mutation, parent, tree)
+    except SystemExit:
+        continue
+    sys.exit("KRD-17 negative control accepted")
+for commit, expected in ((parent, "0.45.12"), (ref, "0.45.13")):
+    package = tomllib.loads(command("show",commit+":Cargo.toml"))["package"]
+    lock = tomllib.loads(command("show",commit+":Cargo.lock"))["package"]
+    if package["name"] != "mega2" or package["version"] != expected or [p["version"] for p in lock if p["name"]=="mega2"] != [expected]:
+        sys.exit("version mismatch")
+if os.environ["NEXT_PATCH"] != "0.45.13" or command("rev-parse", "--verify", "HEAD").strip() != ref:
+    sys.exit("release moved")
+print("KRD17_PRE_PUSH_OK", ref)
+```
 - [ ] 校验远端 `mega2` 标注 tag `v${NEXT_PATCH}` 两步解引用等于 `MEGA2_RELEASE_SHA`（含本地 `libra tag` 校验）：
   ```bash
   set -euo pipefail
@@ -21474,7 +26293,8 @@ PY
   test "$LOCAL_COMMIT" = "$MEGA2_RELEASE_SHA"
   TMP_TAG=$(mktemp)
   trap 'rm -f "$TMP_TAG"' EXIT
-  libra show --no-pager "refs/tags/v${NEXT_PATCH}" > "$TMP_TAG"
+  test "$(libra cat-file -t "refs/tags/v${NEXT_PATCH}")" = tag
+  libra cat-file -p "refs/tags/v${NEXT_PATCH}" > "$TMP_TAG"
   python3 - "$MEGA2_RELEASE_SHA" "$TMP_TAG" <<'PY'
 import pathlib, re, sys
 sha, p = sys.argv[1], pathlib.Path(sys.argv[2])
@@ -21487,7 +26307,7 @@ with p.open("r", encoding="utf-8", errors="replace") as fh:
         hdr.append(s)
 targets = []
 for hl in hdr:
-    m = re.fullmatch(r"(?:object|commit)\s+([0-9a-f]{40})", hl.strip())
+    m = re.fullmatch(r"object\s+([0-9a-f]{40})", hl.strip())
     if m:
         targets.append(m.group(1))
 if len(targets) != 1 or targets[0] != sha:
@@ -21642,6 +26462,42 @@ PY
 ```
 
 
+**Inherited ER-08 建 tag 前与推送前复核（不计入 VER）：** 两仓 main 推送后，创建任何本地标注 tag 之前执行以下脚本（`PHASE=before-create`）。创建两仓本地标注 tag 后、推送任意一个之前再次执行（`PHASE=before-push`）。任一失败立即停止，禁止部分放行。保存两仓 main、run、attempt 和本地 tag 对象 ID，仅串行推送已核验对象；若任一 HEAD 或质量状态有变化须停止重新确认。双 tag 推送后执行上述两仓远端解引用核验，并核对远端对象 ID 与本地一致。
+
+```bash
+set -euo pipefail
+test "${NEXT_PATCH:?}" = 0.45.13
+case "${PHASE:?}" in before-create|before-push) ;; *) exit 1 ;; esac
+check_release_tip() (
+  set -euo pipefail
+  repo=$1 workflow=$2 sha=$3 expected_job=$4
+  cd "../$repo"
+  api="repos/gitmono-dev/$repo"
+  test "$(libra rev-parse --verify refs/heads/main)" = "$sha"
+  test "$(gh api "$api/commits/main" --jq .sha)" = "$sha"
+  run=$(gh api "$api/actions/workflows/$workflow/runs?event=push&branch=main&per_page=1" |
+    jq -ce --arg sha "$sha" --arg wf ".github/workflows/$workflow" '.workflow_runs[0] | select(.event=="push" and .head_branch=="main" and .head_sha==$sha and .path==$wf and .status=="completed" and .conclusion=="success")')
+  id=$(jq -er .id <<<"$run")
+  attempt=$(jq -er .run_attempt <<<"$run")
+  gh api "$api/actions/runs/$id/attempts/$attempt/jobs?per_page=100" |
+    jq -e --arg job "$expected_job" '[.jobs[] | select(.name==$job)] | length==1 and .[0].status=="completed" and .[0].conclusion=="success"'
+  printf '%s %s %s %s\n' "$repo" "$sha" "$id" "$attempt"
+  ref="refs/tags/v$NEXT_PATCH"
+  response=$(gh api -i "$api/git/ref/tags/v$NEXT_PATCH" 2>&1 || true)
+  grep -Eq '^HTTP/[0-9.]+ 404 ' <<<"${response%%$'\n'*}"
+  if test "$PHASE" = before-push; then
+    test "$(libra cat-file -t "$ref")" = tag
+    libra cat-file -p "$ref" | awk -v sha="$sha" -v tag="v$NEXT_PATCH" '
+      NR==1 { obj=($0=="object " sha) } NR==2 { kind=($0=="type commit") }
+      NR==3 { name=($0=="tag " tag) } END { exit !(obj && kind && name) }'
+    test "$(libra rev-parse --verify "$ref^{commit}")" = "$sha"
+    libra rev-parse --verify "$ref"
+  fi
+)
+check_release_tip mega2 repository-gates.yml "${MEGA2_RELEASE_SHA:?}" "Linux repository gates"
+check_release_tip megaui ci.yml "${MEGAUI_VERIFIED_SHA:?}" quality
+```
+
 
 ```text
 Inherited ER-04 Gate Checklist (logged in 实施证据汇总, excluded from G-03 counts):
@@ -21657,9 +26513,21 @@ Inherited ER-04 Gate Checklist (logged in 实施证据汇总, excluded from G-03
 10. mega2 docker.yml pinned attempt, all 4 jobs success: `build (linux/amd64, ubuntu-24.04, X64, amd64)`, `build (linux/arm64, ubuntu-24.04-arm, ARM64, arm64)`, `release-gate`, `docker`
 11. megaui docker.yml pinned attempt, all 8 jobs success
 12. relative-link check, placeholder check, ER-11 scan of the evidence files
+13. 推送 main 前在最终树复现 repository-gates.yml 的进程隔离与 seam，使用 cargo-nextest 0.9.143，独立记录两项测试的完整退出状态，任一失败停止推送。以下在仓库根目录执行，不替代上面的 cargo test --all。
+(
+  set -eo pipefail
+  source .env.test
+  cargo build -p mega2 --features fastcdc
+  mkdir -p target/wh06-fastcdc-on/debug
+  cp target/debug/mega2 target/wh06-fastcdc-on/debug/mega2
+  cargo build --bins --tests
+  export MEGA2_IT_WH06_FASTCDC_ON_BIN="${PWD}/target/wh06-fastcdc-on/debug/mega2"
+  cargo nextest run --workspace --no-fail-fast
+  RUSTFLAGS='--cfg mega2_test_seam' cargo test -p mega2 --test integration_traces -- --test-threads=1 trace_typed_ typed_offline_import::
+)
 ```
 
-路径白名单审计（这一条 VER 的唯一命令）：
+路径白名单审计（这一条 VER 的唯一命令）： 还须用旧联调链配新发布链、替换候选摘要和基线各做负控，均应拒绝。KRD-36 与 KRD-01 的快照状态负控归 KRD-36 快照解析器，本门验证冻结绑定。
 
 ```python
 import hashlib
@@ -21674,8 +26542,8 @@ from pathlib import Path
 
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
-ACTIVE_REVIEW_ROUND = "R33"
-ACTIVE_PLAN_VERSION = "v0.33"
+ACTIVE_REVIEW_ROUND = "R58"
+ACTIVE_PLAN_VERSION = "v0.58"
 DOCS = {
     "docs/plan/plan-20261212-kubernetes-readiness.md",
     "docs/plan/plan-status.md",
@@ -23461,14 +28329,26 @@ def verify_review_log(plan_src, label, active_round, self_sha, peer_sha, c_sha, 
         sys.exit(f"{label} requires exact 1 Claude Code PASS row and 1 Codex PASS row for {active_round}: {counts}")
 
 def hits(blob):
-    return [
+    result = [
         ln
         for ln in blob.splitlines()
-        if ln.lstrip().startswith("| [`plan-20261212-deploy-local.md`]")
-        or ln.lstrip().startswith("| `DEP-DL-")
+        if re.match(r"^\s*\|\s*\[?`plan-(?:20261212-deploy-local|20261213-pi-agent-service)\.md`", ln)
+        or ln.lstrip().startswith(("| `DEP-DL-", "| `DEP-MPA-"))
     ]
+    if not any("plan-20261212-deploy-local.md" in ln for ln in result):
+        sys.exit("missing deploy-local ledger row")
+    return result
+
+def check_authorized_patch():
+    import tomllib
+    if os.environ.get("NEXT_PATCH") != "0.45.13":
+        sys.exit("NEXT_PATCH differs from authorized version")
+    for rev, expected in (("HEAD", "0.45.12"), ("", "0.45.13")):
+        if tomllib.loads(libra_text("show", "--no-pager", rev + ":Cargo.toml"))["package"]["version"] != expected:
+            sys.exit("Cargo.toml must advance from 0.45.12 to 0.45.13")
 
 plan_base = need_hex("PLAN_BASE", 40)
+check_authorized_patch()
 expected = need_hex("EXPECTED_PLAN_BLOB_SHA256", 64)
 reviewed_expected = need_hex("REVIEWED_PLAN_BLOB_SHA256", 64)
 megaui_reviewed_expected = need_hex("MEGAUI_REVIEWED_PLAN_BLOB_SHA256", 64)
@@ -23651,30 +28531,32 @@ if HEX40.fullmatch(head) is None:
     sys.exit("HEAD is not 40 hex")
 if libra_text("merge-base", "--no-pager", plan_base, "HEAD").strip() != plan_base:
     sys.exit("PLAN_BASE is not an ancestor of HEAD")
-amend = os.environ.get("PLAN_AMENDMENT_SHA", "").strip()
 auth_sha = plan_base
-if amend:
-    if m2_rec.get("amendment_sha") != amend:
-        sys.exit("receipt amendment_sha mismatch")
-    if HEX40.fullmatch(amend) is None:
-        sys.exit("PLAN_AMENDMENT_SHA must be 40 hex")
-    if amend == head or amend == plan_base:
-        sys.exit("PLAN_AMENDMENT_SHA must sit strictly between PLAN_BASE and HEAD")
-    if libra_text("merge-base", "--no-pager", plan_base, amend).strip() != plan_base:
-        sys.exit("PLAN_BASE is not an ancestor of PLAN_AMENDMENT_SHA")
-    if libra_text("merge-base", "--no-pager", amend, "HEAD").strip() != amend:
-        sys.exit("PLAN_AMENDMENT_SHA is not an ancestor of HEAD")
-    raw_log = libra_text("log", "-n", "1", "--no-pager", "--pretty=raw", amend)
-    parents = [ln.split()[1] for ln in raw_log.splitlines() if ln.startswith("parent ") and len(ln.split()) == 2 and HEX40.fullmatch(ln.split()[1])]
-    if len(parents) != 1:
-        sys.exit("PLAN_AMENDMENT_SHA must have single parent")
-    parent_touched = [n.strip() for n in libra_text("diff", "--no-pager", "--name-only", parents[0], amend).splitlines() if n.strip()]
-    if (not parent_touched) or any(n not in DOCS for n in parent_touched):
-        sys.exit("PLAN_AMENDMENT_SHA single-parent diff touches a non-plan path")
-    for path in ledgers:
-        if hits(libra_text("show", "--no-pager", amend + ":" + path)) != hits(libra_text("show", "--no-pager", parents[0] + ":" + path)):
-            sys.exit("deploy-local ledger changed in PLAN_AMENDMENT_SHA " + path)
-    auth_sha = amend
+if os.environ.get("PLAN_AMENDMENT_SHA") or m2_rec.get("amendment_sha"):
+    sys.exit("plan amendments require a new reviewed baseline and complete replay")
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
 
 plan_bytes = libra_bytes(
     "show", "--no-pager",
@@ -23694,6 +28576,204 @@ staged_plan_text = libra_bytes(
 if canonicalize_protected_plan(staged_plan_text) != reviewed_canon_plan:
     sys.exit("staged release plan canonical protected projection mutated relative to reviewed snapshot")
 verify_review_log(staged_plan_text, "staged mega2 plan", review_round, reviewed_expected, megaui_reviewed_expected, c_sha, x_sha, ACTIVE_PLAN_VERSION, c_p2_total, x_p2_total)
+# Bind the actual candidate and tested history to the exact partner release commit.
+def verify_release_handoff():
+    peer_sha = need_hex("MEGAUI_VERIFIED_SHA", 40)
+    peer = repo_root.parent / "megaui"
+    def ui(*args):
+        return subprocess.check_output(["libra", args[0], "--no-pager", *args[1:]], cwd=peer, text=True).strip()
+    if ui("rev-parse", "--verify", "HEAD^{commit}") != peer_sha:
+        sys.exit("partner HEAD changed")
+    source = ui("show", peer_sha + ":docs/plan/plan-20261212-kubernetes-readiness.md")
+    section = source.split("\n### DEP-KUI-05 候选镜像交接记录\n")
+    if len(section) != 2:
+        sys.exit("frozen megaui plan lacks unique handoff")
+    table = section[1].split("\n### ", 1)[0]
+    def field(key):
+        vals = re.findall(r"^\| `" + key + r"` \| `([^`]+)` \|$", table, re.M)
+        if len(vals) != 1:
+            sys.exit("missing or duplicate frozen handoff key: " + key)
+        return vals[0]
+    def handoff(key, digest_key, frozen_key):
+        hp = outside_file(os.environ.get(key), key, repo_root)
+        obj = json.loads(hp.read_bytes())
+        digest = obj.pop(digest_key)
+        actual = hashlib.sha256(json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        if not (actual == digest == field(frozen_key)):
+            sys.exit("handoff digest does not match frozen KUI-13: " + key)
+        return obj
+    integration = handoff("DEP_KRD_05_HANDOFF_FILE", "dep_krd_05_sha256", "DEP_KRD_05_HANDOFF_SHA256")
+    candidate = handoff("DEP_KUI_05_HANDOFF_FILE", "handoff_bundle_sha256", "DEP_KUI_05_BUNDLE_SHA256")
+    if integration["dep_kui_05_bundle_sha256"] != field("DEP_KUI_05_BUNDLE_SHA256"):
+        sys.exit("candidate changed after integration")
+    tested = integration["krd36_commit_sha"]
+    partner_base = mu_rec["plan_base"]
+    compose = field("MEGAUI_COMPOSE_BASE_SHA")
+    images = {"megaui": field("MEGAUI_IMAGE"), "megaui-collab": field("MEGAUI_COLLAB_IMAGE"), "megaui-db-init": field("MEGAUI_DB_INIT_IMAGE")}
+    if integration["mega2_plan_base"] != plan_base or integration["mega2_producer_commits"]["KRD-36"] != tested:
+        sys.exit("tested producer chain differs from approved base")
+    for record in (integration, candidate):
+        if record["megaui_plan_base"] != partner_base or record["megaui_compose_base_sha"] != compose or record["images"] != images:
+            sys.exit("paired candidate history or images changed")
+    if not HEX40.fullmatch(tested) or not HEX40.fullmatch(compose) or not HEX40.fullmatch(partner_base):
+        sys.exit("invalid handoff reference")
+    if ui("merge-base", partner_base, compose) != partner_base or ui("merge-base", compose, peer_sha) != compose:
+        sys.exit("candidate detached from partner release")
+    def has_valid_final_sob(msg_body):
+        raw_lines = msg_body.splitlines()
+        if raw_lines and all(ln == "" or ln.startswith("    ") for ln in raw_lines):
+            lines = [ln[4:] if ln.startswith("    ") else "" for ln in raw_lines]
+        else:
+            lines = raw_lines
+        paras = []
+        cur = []
+        for ln in lines:
+            if not ln.strip():
+                if cur:
+                    paras.append(cur)
+                    cur = []
+            else:
+                cur.append(ln.rstrip())
+        if cur:
+            paras.append(cur)
+        if len(paras) < 2:
+            return False
+        last_para = paras[-1]
+        trailer_re = re.compile(r"^[A-Za-z0-9-]+:[ \t]+\S")
+        cont_re = re.compile(r"^[ \t]+\S")
+        if not trailer_re.match(last_para[0]):
+            return False
+        trailers = []
+        for ln in last_para:
+            if trailer_re.match(ln):
+                trailers.append(ln)
+            elif cont_re.match(ln) and trailers:
+                trailers[-1] = trailers[-1] + " " + ln.strip()
+            else:
+                return False
+        sob_re = re.compile(r"^Signed-off-by:[ \t]+\S(?:.*\S)?[ \t]+<[^<>\s@]+@[^<>\s@]+>$")
+        return any(sob_re.fullmatch(t) for t in trailers)
+    chain = ui("rev-list", "--reverse", compose + ".." + peer_sha).splitlines()
+    if len(chain) != 2 or chain[-1] != peer_sha:
+        sys.exit("expected only KUI-12 and KUI-13 after partner compose")
+    parent = compose
+    for sha, expected in zip(chain, ("KUI-12", "KUI-13"), strict=True):
+        header, sep, body = ui("log", "-n", "1", "--pretty=raw", sha).partition("\n\n")
+        if not sep or not HEX40.fullmatch(sha) or re.findall(r"(?m)^parent (.+)$", header) != [parent]:
+            sys.exit("invalid partner post-compose parent")
+        if not re.search(r"(?m)^gpgsig \S", header) or not has_valid_final_sob(body):
+            sys.exit("missing partner post-compose signature or DCO")
+        subject = next((ln.strip() for ln in body.splitlines() if ln.strip()), "")
+        if re.findall(r"(?<![A-Z0-9-])KUI-\d{2}(?![A-Z0-9-])", subject) != [expected]:
+            sys.exit("partner post-compose task mismatch")
+        if set(ui("diff", "--name-only", parent, sha).splitlines()) != DOCS:
+            sys.exit("partner post-compose change outside exact three plan documents")
+        parent = sha
+    def release_audit_projection(text):
+        h = ("## 实施证据汇总", "### 任务卡推进与继承门证据表", "### DEP-KUI-05 候选镜像交接记录",
+             "### 发布版本增量判定", "### 七表面兼容审计表", "## Review log")
+        lines = text.splitlines()
+        positions = []
+        for name in h:
+            hits = [i for i,line in enumerate(lines) if line.strip().rstrip("#").rstrip() == name]
+            if len(hits) != 1 or lines[hits[0]] != name:
+                sys.exit("missing or duplicate release heading: " + name)
+            positions.append(hits[0])
+        if sorted(positions) != positions:
+            sys.exit("release heading order mismatch")
+        evidence = lines[positions[0]+1:positions[5]]
+        if any(line.lstrip().startswith(("```", "~~~")) or "<!--" in line for line in lines[positions[1]+1:positions[5]]):
+            sys.exit("hidden or fenced release evidence")
+        if [l for l in evidence if re.match(r"^\s*#{1,6}\s", l)] != list(h[1:5]):
+            sys.exit("unexpected release evidence block")
+        def exact_rows(which, labels, total):
+            section = lines[positions[which]+1:positions[which+1]]
+            block = "\n".join(section).strip().removesuffix("\n\n---").splitlines()
+            if len(block) != total + 2 or block[:2] != labels:
+                sys.exit("release audit table structure changed")
+            return block[2:]
+        handoff = exact_rows(2, ["| 字段 | 值 |", "|---|---|"], 7)
+        fields = (
+            ("MEGAUI_COMPOSE_BASE_SHA", r"[0-9a-f]{40}"),
+            ("MEGAUI_PULL_POLICY", "never"),
+            ("MEGAUI_IMAGE", r"sha256:[0-9a-f]{64}"),
+            ("MEGAUI_COLLAB_IMAGE", r"sha256:[0-9a-f]{64}"),
+            ("MEGAUI_DB_INIT_IMAGE", r"sha256:[0-9a-f]{64}"),
+            ("DEP_KUI_05_BUNDLE_SHA256", r"[0-9a-f]{64}"),
+            ("DEP_KRD_05_HANDOFF_SHA256", r"[0-9a-f]{64}"),
+        )
+        for row, (key, pattern) in zip(handoff, fields, strict=True):
+            if not re.fullmatch(r"\| `" + key + r"` \| `" + pattern + r"` \|", row):
+                sys.exit("invalid signed handoff field or order: " + key)
+        if len({row.split("`")[3] for row in handoff[2:5]}) != 3:
+            sys.exit("duplicate signed candidate image")
+        inc = exact_rows(3, ["| 字段 | 值 |", "|---|---|"], 1)
+        if inc != ["| `RELEASE_INCREMENT` | `patch` |"]:
+            sys.exit("signed release increment must be patch")
+        rows = exact_rows(4, ["| 兼容表面 | 核查结论 | 实测证据 |", "|---|---|---|"], 7)
+        for prefix, line in zip("①②③④⑤⑥⑦", rows, strict=True):
+            parts = line.split("|")
+            if len(parts) != 5 or parts[0] or parts[-1] or not parts[1].strip().startswith(prefix):
+                sys.exit("invalid signed surface or order")
+            conclusion, proof = (" ".join(re.sub(r"[`*]", "", c).split()) for c in parts[2:4])
+            if conclusion not in ("PASS", "兼容") or not re.fullmatch(r"PASS\s*\(\s*exit=0\s*\)\s*[:：]\s*\S.*", proof):
+                sys.exit("signed release surface not verified")
+        return tuple(handoff + inc + rows)
+
+    def bind_release_audit(previous, proposed):
+        baseline = release_audit_projection(previous)
+        if baseline != release_audit_projection(proposed):
+            sys.exit("signed KUI-12 audit changed")
+        for row in baseline[:7]:
+            key, value = row.split("`")[1::2]
+            other = "always" if value == "never" else value[:-1] + ("1" if value[-1] == "0" else "0")
+            altered = proposed.replace("\n" + row + "\n", "\n" + row.replace("`" + value + "`", "`" + other + "`") + "\n")
+            if altered == proposed:
+                sys.exit("missing handoff control: " + key)
+            try:
+                if release_audit_projection(altered) != baseline:
+                    continue
+            except SystemExit:
+                continue
+            sys.exit("handoff field change accepted: " + key)
+    bind_release_audit(ui("show", chain[0]+":docs/plan/plan-20261212-kubernetes-readiness.md"), source)
+    if libra_text("merge-base", "--no-pager", plan_base, tested).strip() != plan_base or libra_text("merge-base", "--no-pager", tested, head).strip() != tested:
+        sys.exit("release history does not contain tested KRD-36")
+    if libra_text("rev-list", "--no-pager", "--reverse", tested + ".." + head).splitlines() != [head]:
+        sys.exit("only KRD-16 may follow tested KRD-36 before bump")
+    if set(libra_text("diff", "--no-pager", "--name-only", tested, head).splitlines()) - DOCS:
+        sys.exit("untested product changes after KRD-36")
+    def verify_doc_commit(sha, expected_parent=None):
+        header, sep, body = libra_text("log", "-n", "1", "--no-pager", "--pretty=raw", sha).partition("\n\n")
+        parents = re.findall(r"(?m)^parent ([0-9a-f]{40})$", header)
+        if len(parents) != 1 or not sep or not re.search(r"(?m)^gpgsig \S", header) or not has_valid_final_sob(body):
+            sys.exit("mega2 missing parent, signature or DCO")
+        if expected_parent:
+            subject = next((ln.strip() for ln in body.splitlines() if ln.strip()), "")
+            if parents != [expected_parent] or re.findall(r"(?<![A-Z0-9-])KRD-\d{2}(?![A-Z0-9-])", subject) != ["KRD-16"]:
+                sys.exit("KRD-16 parent or subject mismatch")
+        if set(libra_text("diff", "--no-pager", "--name-only", parents[0], sha).splitlines()) != DOCS:
+            sys.exit("mega2 exact plan documents required")
+    verify_doc_commit(plan_base)
+    verify_doc_commit(head, tested)
+    def krd16_table(text):
+        marker = "\n### `KRD-16` 7 表面发版前书面兼容审计表\n"
+        if text.count(marker) != 1:
+            sys.exit("missing or duplicate KRD-16 audit")
+        table = text.split(marker)[1].split("\n## Review log\n")[0].strip().removesuffix("\n\n---").splitlines()
+        if len(table) != 9 or table[:2] != ["| 兼容表面 | 核查结论 | 实测证据 |", "|---|---|---|"]:
+            sys.exit("invalid KRD-16 table")
+        for prefix, line in zip("①②③④⑤⑥⑦", table[2:], strict=True):
+            if not re.fullmatch(r"\| " + prefix + r" [^|]+ \| PASS \| PASS \(exit=0\): [^|\s][^|]* \|", line):
+                sys.exit("missing signed KRD-16 approval or evidence: " + prefix)
+        return table
+    plan_file = "docs/plan/plan-20261212-kubernetes-readiness.md"
+    signed16 = krd16_table(libra_text("show", "--no-pager", head + ":" + plan_file))
+    if krd16_table(libra_text("show", "--no-pager", ":" + plan_file)) != signed16:
+        sys.exit("KRD-16 signed audit changed")
+    if set(libra_text("diff", "--no-pager", "--cached", "--name-only", head).splitlines()) - DOCS - {"Cargo.toml", "Cargo.lock"}:
+        sys.exit("untested product changes staged for KRD-17")
+verify_release_handoff()
 
 names = libra_text("diff", "--no-pager", "--cached", "--name-only", plan_base)
 hunks = libra_text("diff", "--no-pager", "--cached", "-U0", plan_base)
@@ -23744,13 +28824,15 @@ for row in hunks.splitlines():
         sys.exit("non-KRD ledger hunk in " + cur)
     if row.startswith("+") and cur.endswith(".rs") and ("#[ignore" in row or "#[allow" in row):
         sys.exit("unauthorized attribute in " + cur)
+if head != need_hex("KRD16_PARENT", 40) or libra_text("write-tree", "--no-pager").strip() != need_hex("KRD17_TREE", 40):
+    sys.exit("KRD-17 precommit parent or staged tree changed")
 print("PLAN_BASE_ALLOWLIST_OK")
 ```
 
 
 **Dependencies:** `KRD-16`, `DEP-KRD-01`, `DEP-KRD-04`
 
-**Deliverables:** `Cargo.toml` / `Cargo.lock`（`${NEXT_PATCH}`）、双仓标注 tag、双仓人工 GitHub Release、4 份镜像 digest（交付 `DEP-KRD-02`）、`EXPECTED_PLAN_BLOB_SHA256`、`REVIEWED_PLAN_BLOB_SHA256`、`MEGAUI_REVIEWED_PLAN_BLOB_SHA256`、`PLAN_AMENDMENT_SHA`
+**Deliverables:** `Cargo.toml` / `Cargo.lock`（`${NEXT_PATCH}`）、双仓标注 tag、双仓人工 GitHub Release、4 份镜像 digest（交付 `DEP-KRD-02`）、`EXPECTED_PLAN_BLOB_SHA256`、`REVIEWED_PLAN_BLOB_SHA256`、`MEGAUI_REVIEWED_PLAN_BLOB_SHA256`
 
 **Implementation write set:** `Cargo.toml`、`Cargo.lock`、`docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
@@ -23762,7 +28844,7 @@ print("PLAN_BASE_ALLOWLIST_OK")
 
 **Rollback mode:** `immutable-release`
 
-**Migration and rollback:** 严禁移动或删除已推送的 `v${NEXT_PATCH}` tag。缺陷按 `ER-10` 前滚下一补丁。
+**Migration and rollback:** 严禁移动或删除已推送的 `v${NEXT_PATCH}` tag。真实缺陷按 ER-10 停止本轮，下一补丁须另获用户书面授权与双审。
 
 **Security and privacy:** Release note 不包含凭证。
 
@@ -23770,13 +28852,13 @@ print("PLAN_BASE_ALLOWLIST_OK")
 
 **Estimated scope:** `M`（0 个新增代码目录；唯一版本面）
 
-**Version increment:** `patch`（在当下 `Cargo.toml` 上做 1 次 `patch + 1`）
+**Version increment:** `patch`（在当下 `Cargo.toml` 上做 1 次 `patch + 1`），限定 `0.45.12 → 0.45.13`
 
 **Release boundary:** `plan release point of REL-KRD-01`
 
 **C/D coverage from:** `self`
 
-**Granularity:** `type=release; axis=REL-KRD-01 双仓协调 patch 发布与路径白名单; recovery=前滚修复（immutable-release）; complete=yes; self-contained=yes; AC=12/12; VER=9/12; landing=0; prod-files=0; scope=M; deps=KRD-16,DEP-KRD-01,DEP-KRD-04; writeset=序列化于 KRD-16; release=REL-KRD-01 plan release point; split-from=N/A; exception=N/A`
+**Granularity:** `type=release; axis=REL-KRD-01 双仓协调 patch 发布与路径白名单; recovery=前滚修复（immutable-release）; complete=yes; self-contained=yes; AC=12/12; VER=10/12; landing=0; prod-files=0; scope=M; deps=KRD-16,DEP-KRD-01,DEP-KRD-04; writeset=序列化于 KRD-16; release=REL-KRD-01 plan release point; split-from=N/A; exception=N/A`
 
 ---
 
@@ -23786,7 +28868,7 @@ print("PLAN_BASE_ALLOWLIST_OK")
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** `KRD-17` 完成双仓 `v${NEXT_PATCH}` 并交付 `DEP-KRD-02` 之后，做无版本终态收口。收口提交把 51 张前序卡（`KRD-01..KRD-17` 与 `KRD-19..KRD-52`）转为 `done / complete`，把 `## 兼容与文档收口` 前 3 项由 `[ ]` 勾选为 `[x]`（第 4 项及 `## 完成判据` 保持 `[ ]`，此前 `KRD-17` 发布门必须全部保持 `[ ]` 未勾选），并把这 51 笔互异非零提交 SHA、tag 解引用、Release URL、D 门 run/attempt 与 4 份 digest 写入「实施证据汇总」（`VER3` 先经 `strip_unfenced_html_comments` 直读暂存索引 `:docs/plan/plan-20261212-kubernetes-readiness.md`，仅接受精确一张 7 列表且严格强制首尾 `|` 拒收无前导 `|` 行与 4 空格假表及重复键，校验全部 52 张 `### Task KRD-xx:` 卡片头的 `Lifecycle / Acceptance` 与证据表完全一致、51 个前序 SHA 互异非零、前序与终态自身行全过封闭 `;` 结构化 VER/ER-05 与 `check_er06_cd_cell`［拒 `0/4`/`0/12` 零成功/部分比率及非豁免卡 `N/A`，终态 `KRD-18` 第 4 列记 `PASS (exit=0): ...`、第 5 列记 `PASS (P0=0, P1=0[, P2=...])`、第 6 列记 `终态 4 文档闭合` 或 `PASS (exit=0): ...`、第 7 列保留 `自身按例外记 remote-pending`］、51 笔前序严格落在 `PLAN_BASE..MEGA2_RELEASE_SHA` 祖先链［`KRD-17 == MEGA2_RELEASE_SHA <= HEAD`，非发布前序严格祖先于 `MEGA2_RELEASE_SHA`］且均携带 `ER-07` `gpgsig` + 最终 trailer 段 `Signed-off-by:` + 对应卡号；`VER6` 将暂存 `## 兼容与文档收口` 4 条条款文本与顺序强绑定至 `MEGA2_RELEASE_SHA`，核验前 3 项已勾选且第 4 项仍 `[ ]`）。`KRD-18` 自身在该提交内保持 `in-progress / remote-pending`。1 个工作日的规则只负责观察并记录实际状态（`queued` / `in_progress` / `completed`）。只有观察到 `success` 之后，才把 `KRD-18` 转为 `done / complete` 并勾选 `## 兼容与文档收口` 第 4 项与 `## 完成判据`。首次观察到 `queued` 时保持 `remote-pending`。继承的 fmt/clippy/build/全量测试、双形态 OpenAPI、相对链接、placeholder check、ER-11 与 `libra log -1 --pretty=raw HEAD`（ER-07）放在不计数清单里。本卡计数的版本面检查仍是 `libra diff --no-pager --exit-code "$MEGA2_RELEASE_SHA" -- Cargo.toml Cargo.lock`。暂存名单只能是 3 份计划文件。提交用 `libra add -p` 或精确路径，不能把 deploy-local 的未提交账本行带上。
+**Description:** `KRD-17` 完成双仓 `v${NEXT_PATCH}` 并交付 `DEP-KRD-02` 之后，做无版本终态收口。收口提交把 59 张前序卡（`KRD-01..KRD-17` 与 `KRD-19..KRD-60`）转为 `done / complete`，把 `## 兼容与文档收口` 前 3 项由 `[ ]` 勾选为 `[x]`（第 4 项及 `## 完成判据` 保持 `[ ]`，此前 `KRD-17` 发布门必须全部保持 `[ ]` 未勾选），并把这 59 笔互异非零提交 SHA、tag 解引用、Release URL、D 门 run/attempt 与 4 份 digest 写入「实施证据汇总」（`VER3` 先经 `strip_unfenced_html_comments` 直读暂存索引 `:docs/plan/plan-20261212-kubernetes-readiness.md`，仅接受精确一张 7 列表且严格强制首尾 `|` 拒收无前导 `|` 行与 4 空格假表及重复键，校验全部 60 张 `### Task KRD-xx:` 卡片头的 `Lifecycle / Acceptance` 与证据表完全一致、59 个前序 SHA 互异非零、前序与终态自身行全过封闭 `;` 结构化 VER/ER-05 与 `check_er06_cd_cell`［拒 `0/4`/`0/12` 零成功/部分比率及非豁免卡 `N/A`，终态 `KRD-18` 第 4 列记 `PASS (exit=0): ...`、第 5 列记 `PASS (P0=0, P1=0[, P2=...])`、第 6 列记 `终态 3 文档闭合` 或 `PASS (exit=0): ...`、第 7 列保留 `自身按例外记 remote-pending`］、59 笔前序严格落在 `PLAN_BASE..MEGA2_RELEASE_SHA` 祖先链［`KRD-17 == MEGA2_RELEASE_SHA <= HEAD`，非发布前序严格祖先于 `MEGA2_RELEASE_SHA`］且均携带 `ER-07` `gpgsig` + 最终 trailer 段 `Signed-off-by:` + 对应卡号；`VER6` 将暂存 `## 兼容与文档收口` 4 条条款文本与顺序强绑定至 `MEGA2_RELEASE_SHA`，核验前 3 项已勾选且第 4 项仍 `[ ]`）。`KRD-18` 自身在该提交内保持 `in-progress / remote-pending`。1 个工作日的规则只负责观察并记录实际状态（`queued` / `in_progress` / `completed`）。只有观察到 `success` 之后，才把 `KRD-18` 转为 `done / complete` 并勾选 `## 兼容与文档收口` 第 4 项与 `## 完成判据`。首次观察到 `queued` 时保持 `remote-pending`。继承的 fmt/clippy/build/全量测试、双形态 OpenAPI、相对链接、placeholder check、ER-11 与 `libra log -1 --pretty=raw HEAD`（ER-07）放在不计数清单里。本卡计数的版本面检查仍是 `libra diff --no-pager --exit-code "$MEGA2_RELEASE_SHA" -- Cargo.toml Cargo.lock`。暂存名单只能是 3 份计划文件。提交用 `libra add -p` 或精确路径，不能把 deploy-local 的未提交账本行带上。
 
 **Out of scope:** Inherited；禁止改 `docs/plan/` 以外的文件，禁止再次改 `Cargo.toml` 版本。
 
@@ -23798,21 +28880,23 @@ print("PLAN_BASE_ALLOWLIST_OK")
 
 **Acceptance criteria:**
 
-- [ ] 「实施证据汇总」记录 `KRD-01..KRD-17` 与 `KRD-19..KRD-52` 共 51 笔提交 SHA
-- [ ] 这 51 张前序卡的 `Lifecycle / Acceptance` 都是 `done / complete`
+- [ ] 「实施证据汇总」记录 `KRD-01..KRD-17` 与 `KRD-19..KRD-60` 共 59 笔提交 SHA
+- [ ] 这 59 张前序卡的 `Lifecycle / Acceptance` 都是 `done / complete`
 - [ ] 收口提交内 `KRD-18` 自身保持 `in-progress / remote-pending`
-- [ ] `plan-status.md` 将本计划 51 张前序卡记为完成、`KRD-18` 记为 `remote-pending`
+- [ ] `plan-status.md` 将本计划 59 张前序卡记为完成、`KRD-18` 记为 `remote-pending`
 - [ ] `README.md` 将本计划记为收口提交已推送（`KRD-18` 仍为 `remote-pending`）
 - [ ] `libra diff --no-pager --cached --name-only` 只列出 3 份计划文档
 - [ ] `libra diff --no-pager --exit-code "$MEGA2_RELEASE_SHA" -- Cargo.toml Cargo.lock` 的退出码是 `0`
 - [ ] 1 个工作日后仅在观察到 `success` 时将 `KRD-18` 转为 `done / complete` 并闭合 `## 兼容与文档收口` 第 4 项（首次观察为 `queued`/`in_progress` 则保留 `remote-pending`）
 - [ ] `## 兼容与文档收口` 前 3 项已在 `KRD-18` 收口提交中勾选为 `[x]`（`KRD-17` 之前全部 4 项保持 `[ ]`）
 
+收口提交的本卡 SHA 栏固定填 `self`（含反引号），C/D 栏逐字沿用表中“自身按例外记 `remote-pending`”。两栏仅在推送后按终止链例外补录真实 SHA 与核验结果。不得预填远端成功。
+
 **Verification:**
 
 - [ ] `libra diff --no-pager --exit-code "$MEGA2_RELEASE_SHA" -- Cargo.toml Cargo.lock`
 - [ ] `test "$(libra diff --no-pager --cached --name-only | sort | tr '\n' ' ' | sed 's/ $//')" = "docs/plan/README.md docs/plan/plan-20261212-kubernetes-readiness.md docs/plan/plan-status.md"`
-- [ ] 直读暂存索引 `:docs/plan/plan-20261212-kubernetes-readiness.md` 同步核验全部 52 张任务卡头 `Lifecycle / Acceptance` 与 `### 任务卡推进证据表` 一致，并解析全部 52 张卡（51 张前序卡为 `done / complete` + 互异非零 40-hex 提交 SHA，严格位于 `PLAN_BASE..MEGA2_RELEASE_SHA` 祖先链［`KRD-17 == MEGA2_RELEASE_SHA <= HEAD`］且逐笔具名 `ER-07` `gpgsig` + 末尾 trailer `Signed-off-by` + 对应卡号；`KRD-18` 为 `in-progress / remote-pending`）：
+- [ ] 直读暂存索引 `:docs/plan/plan-20261212-kubernetes-readiness.md` 同步核验全部 60 张任务卡头 `Lifecycle / Acceptance` 与 `### 任务卡推进证据表` 一致，并解析全部 60 张卡（59 张前序卡为 `done / complete` + 互异非零 40-hex 提交 SHA，严格位于 `PLAN_BASE..MEGA2_RELEASE_SHA` 祖先链［`KRD-17 == MEGA2_RELEASE_SHA <= HEAD`］且逐笔具名 `ER-07` `gpgsig` + 末尾 trailer `Signed-off-by` + 对应卡号；`KRD-18` 为 `in-progress / remote-pending`）：
 
 ```bash
 set -euo pipefail
@@ -24050,7 +29134,8 @@ ER05_TOK_KV_RE = re.compile(r"^(?:reviewer=(?:claude|codex|claude-code|dual)|rou
 def check_kv_and_neg(raw_str, *, label="cell"):
     if FORBIDDEN_TAIL_CHARS_RE.search(raw_str):
         sys.exit(f"forbidden structured/quoted syntax in {label}: {raw_str}")
-    masked = re.sub(r"(?<![A-Za-z0-9_])(?:0|zero)\s+(?:failed|failures?)\b", " ", SAFE_PHRASE_RE.sub(" ", raw_str), flags=re.I)
+    doc_safe = re.sub(r"(?<![A-Za-z0-9_./-])docs/errors(?:\.en)?\.md(?![A-Za-z0-9_./-])", "docs/guide.md", raw_str)
+    masked = re.sub(r"(?<![A-Za-z0-9_])(?:0|zero)\s+(?:failed|failures?)\b", " ", SAFE_PHRASE_RE.sub(" ", doc_safe), flags=re.I)
     if NEG_TOK_RE.search(masked):
         sys.exit(f"non-passing/negative token in {label}: {raw_str}")
     for m_kv in KV_RE.finditer(raw_str):
@@ -24124,6 +29209,12 @@ _OF_QUAL_RE = r"(?:[\s-]+(?:passed|succeeded|verified|checked|synced|completed|p
 _WORD_PAT_RE = r"(?:zero|one|two|three|four|five|six|seven|eight|nine|ten)"
 
 def check_er06_cd_cell(cv_raw, label, *, card_id, allow_remote_pending=False, allow_na=True, require_doc_evidence=False, require_cd_evidence=False):
+    raw_cell = cv_raw.strip()
+    if require_cd_evidence and raw_cell in _EXACT_CD_TEMPLATES:
+        if raw_cell != "继承 `KRD-17`" or card_id in {"KRD-17", "KRD-18"}:
+            sys.exit(f"{label} invalid predecessor inheritance")
+    elif allow_na and not require_doc_evidence and raw_cell not in {"N/A", "`N/A`"}:
+        sys.exit(f"{label} requires explicit N/A")
     cv = _term_norm_cell(cv_raw, strip_md=True)
     if not cv:
         sys.exit(f"empty {label}: {cv_raw!r}")
@@ -24214,13 +29305,94 @@ def check_er06_cd_cell(cv_raw, label, *, card_id, allow_remote_pending=False, al
     execution_claim = re.search(r"(?<![A-Za-z0-9_])(?:ran|runs?|running|executed|executing|passed|passing|succeeded|verified|completed|applied|checked|green|synced|found)(?![A-Za-z0-9_])", cv, re.I)
     if zero_test_total and execution_claim:
         sys.exit(f"zero test total with execution/result claim in {label}: {cv_raw!r}")
-    terminal_doc = card_id == "KRD-18" and bool(re.search(r"终态\s*4\s*文档(?:闭合|同步|已核对|收口)?", cv))
+    terminal_doc = card_id == "KRD-18" and bool(re.search(r"终态\s*3\s*文档闭合", cv))
+    if require_doc_evidence:
+        required_paths = {
+            "KRD-01": ('docs/refactoring/integration.md', 'docs/deployment.md', 'docs/deployment.zh.md', 'docs/user-guide.md', 'docs/user-guide.zh.md'),
+            "KRD-02": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-03": ('config/config.toml', 'config/config-review.toml', 'docs/refactoring/integration.md', 'docs/configuration.md', 'docs/configuration.zh.md', 'docs/deployment.md', 'docs/deployment.zh.md', 'README.md', 'README.zh.md'),
+            "KRD-04": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-38": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-20": ('docs/deployment.md', 'docs/deployment.zh.md', 'docs/errors.md', 'docs/errors.en.md', 'docs/refactoring/vault.md'),
+            "KRD-05": ('config/config.toml', 'config/config-review.toml', 'docs/configuration.md', 'docs/configuration.zh.md', 'docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-39": ('docs/refactoring/vault.md',),
+            "KRD-23": ('docs/refactoring/integration.md', 'docs/deployment.md', 'docs/deployment.zh.md', 'README.md', 'README.zh.md'),
+            "KRD-06": ('docs/deployment.md', 'docs/deployment.zh.md', 'README.md', 'README.zh.md'),
+            "KRD-40": ('docs/deployment.md', 'docs/deployment.zh.md', 'README.md', 'README.zh.md'),
+            "KRD-07": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-09": ('docs/configuration.md', 'docs/configuration.zh.md', 'docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-10": ('docs/deployment.md', 'docs/deployment.zh.md', 'docs/refactoring/integration.md', 'docs/refactoring/config.md', 'docs/user-guide.zh.md', 'docs/user-guide.md'),
+            "KRD-55": ('docs/deployment.zh.md', 'docs/deployment.md'),
+            "KRD-24": ('docs/refactoring/integration.md', 'docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-42": ('docs/refactoring/integration.md',),
+            "KRD-26": ('docs/refactoring/integration.md', 'docs/deployment.md', 'docs/deployment.zh.md', 'docs/configuration.md', 'docs/configuration.zh.md', 'docs/user-guide.md', 'docs/user-guide.zh.md', 'docs/manual/monorepo-init.md', 'docs/manual/monorepo-init.zh.md', 'config/config.toml'),
+            "KRD-56": ('docs/refactoring/integration.md', 'docs/user-guide.zh.md', 'docs/user-guide.md'),
+            "KRD-31": ('docs/configuration.md', 'docs/configuration.zh.md', 'docs/deployment.md', 'docs/deployment.zh.md', 'docs/refactoring/integration.md', 'config/config.toml', 'docs/user-guide.md', 'docs/user-guide.zh.md', 'docs/manual/monorepo-init.md', 'docs/manual/monorepo-init.zh.md'),
+            "KRD-11": ('docs/deployment.md', 'docs/deployment.zh.md', 'docs/configuration.md', 'docs/configuration.zh.md'),
+            "KRD-12": ('docs/configuration.md', 'docs/configuration.zh.md'),
+            "KRD-14": ('config/config.toml', 'config/config-review.toml', 'docs/refactoring/integration.md', 'docs/configuration.md', 'docs/configuration.zh.md'),
+            "KRD-15": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-41": ('docs/deployment.zh.md', 'docs/deployment.md'),
+            "KRD-57": ('docs/deployment.zh.md', 'docs/deployment.md'),
+            "KRD-58": ('docs/deployment.zh.md', 'docs/deployment.md'),
+            "KRD-29": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-32": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-25": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-43": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-33": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-53": ('docs/deployment.md', 'docs/deployment.zh.md', 'docs/deploy-trunk.md', 'docs/deploy-trunk.en.md'),
+            "KRD-54": ('docs/deployment.md', 'docs/deployment.zh.md', 'docs/deploy-trunk.md', 'docs/deploy-trunk.en.md', 'docker/README.md'),
+            "KRD-60": ('docs/deploy-trunk.md', 'docs/deploy-trunk.en.md'),
+            "KRD-27": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-34": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-52": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-59": ('docs/quick-start.md', 'docs/quick-start.zh.md', 'docs/recipes.md', 'docs/recipes.zh.md'),
+            "KRD-19": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-44": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-28": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-45": ('docs/deployment.zh.md', 'docs/deployment.md'),
+            "KRD-35": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-30": ('docs/deployment.md', 'docs/deployment.zh.md'),
+            "KRD-36": ('docs/plan/plan-20261212-kubernetes-readiness.md', 'docs/plan/plan-status.md', 'docs/plan/README.md'),
+            "KRD-16": ('docs/plan/plan-20261212-kubernetes-readiness.md', 'docs/plan/plan-status.md', 'docs/plan/README.md'),
+            "KRD-17": ('docs/plan/plan-20261212-kubernetes-readiness.md', 'docs/plan/plan-status.md', 'docs/plan/README.md'),
+        }
+        evidence_id = card_id
+        if evidence_id == "KRD-18":
+            if raw_cell not in {"终态 3 文档闭合", "PASS (exit=0): 终态 3 文档闭合"}:
+                sys.exit(f"{label} invalid terminal documentation")
+        elif evidence_id not in required_paths:
+            sys.exit(f"{label} missing documentation contract")
+        else:
+            prefix = "PASS (exit=0): "
+            if not raw_cell.startswith(prefix):
+                sys.exit(f"{label} requires positive documentation evidence")
+            entries = raw_cell[len(prefix):].split("; ")
+            submitted = [re.sub(r" (?:已交付|已更新)$", "", item) for item in entries]
+        if evidence_id in required_paths:
+            paths = required_paths[evidence_id]
+            def missing_path(value):
+                return next((path for path in paths if not re.search(r"(?<![A-Za-z0-9_./-])"+re.escape(path)+r"(?![A-Za-z0-9_./-])",value)), None)
+            missing = missing_path(cv_raw)
+            if missing:
+                sys.exit(f"{label} requires {missing}")
+            if sorted(submitted) != sorted(required_paths[evidence_id]):
+                sys.exit(f"{label} expected each required document exactly once")
+            unrelated = "docs/deployment.md" if "docs/deployment.md" not in paths else "docs/errors.md"
+            if unrelated in paths:
+                unrelated = "docs/quick-start.md"
+            mutations = ["docs/plan/README.md", unrelated]
+            mutations.extend("; ".join(p for p in paths if p != drop) for drop in paths)
+            for negative in mutations:
+                if missing_path("PASS (exit=0): " + negative) is None:
+                    sys.exit(f"{label} accepted incomplete document evidence")
+
     if require_doc_evidence and not (_DOC_EVIDENCE_RE.search(cv) or terminal_doc):
         sys.exit(f"missing concrete doc/evidence marker in {label}: {cv_raw!r}")
     if require_cd_evidence:
         has_rp = allow_remote_pending and card_id == "KRD-18" and bool(re.search(r"(?<![A-Za-z0-9_-])remote-pending(?![A-Za-z0-9_-])", cv, re.I))
         inherited_template = cv_raw.strip() in _EXACT_CD_TEMPLATES
-        template_probe = re.sub(r"\s+", "", unicodedata.normalize("NFKC", "".join(ch for ch in cv_raw if not _is_default_ignorable(ch))))
+        template_probe = re.sub(r"[\s`*_~\\]+", "", "".join(ch for ch in cv if not _is_default_ignorable(ch)))
         if not inherited_template and (re.search(r"继承|繼承", template_probe) or "交付" in template_probe):
             sys.exit(f"non-template inheritance/disposition in {label}: {cv_raw!r}")
         if not (has_rp or inherited_template or _CD_AFFIRM_RE.search(cv)):
@@ -24331,6 +29503,8 @@ lines = strip_unfenced_html_comments(libra_text("show", "--no-pager", ":docs/pla
 card_lc_hits = {}
 cur_card = None
 tbl_starts = []
+parent = None
+evidence_headings = 0
 tbl_lines_raw = []
 collecting_tbl = False
 in_fence = False
@@ -24352,6 +29526,10 @@ for i, ln in enumerate(lines):
         continue
     if _TERM_BAD_HTML_TAG_RE.search(_term_strip_inline_code(ln)):
         sys.exit(f"forbidden raw HTML container tag in staged plan: {ln}")
+    if re.match(r"^ {0,3}#{1,2}(?:[ \t]+|$)", ln):
+        parent = re.sub(r"[ \t]+#+[ \t]*$", "", ln.strip())
+        if re.fullmatch(r"##[ \t]+实施证据汇总", parent):
+            evidence_headings += 1
     if collecting_tbl:
         if re.match(r"^[ ]{0,3}#{2,3}[ \t]+", ln) or re.match(r"^[ ]{0,3}(?:---+|===+|\*\*\*+)[ \t]*$", ln):
             collecting_tbl = False
@@ -24359,6 +29537,8 @@ for i, ln in enumerate(lines):
             tbl_lines_raw.append(ln)
             continue
     if re.fullmatch(r"[ ]{0,3}###[ \t]+任务卡推进证据表[ \t]*", ln):
+        if parent != "## 实施证据汇总":
+            sys.exit("evidence table outside its parent section")
         tbl_starts.append(i)
         collecting_tbl = True
         cur_card = None
@@ -24379,7 +29559,7 @@ for i, ln in enumerate(lines):
         if not mlc:
             sys.exit(f"malformed Lifecycle / Acceptance in staged card {cur_card}: {ln}")
         card_lc_hits[cur_card].append(f"{mlc.group(1)} / {mlc.group(2)}")
-if len(tbl_starts) != 1:
+if evidence_headings != 1 or len(tbl_starts) != 1:
     sys.exit(f"expected exact 1 evidence table heading in staged plan, got {len(tbl_starts)}")
 
 tbl_blocks = []
@@ -24418,7 +29598,7 @@ for ln in tbl_blocks[0][2:]:
         sys.exit(f"duplicate evidence row: {cid}")
     seen[cid] = cells
 
-expected_preds = {f"KRD-{i:02d}" for i in list(range(1, 18)) + list(range(19, 53))}
+expected_preds = {f"KRD-{i:02d}" for i in list(range(1, 18)) + list(range(19, 61))}
 expected_all = expected_preds | {"KRD-18"}
 if set(seen.keys()) != expected_all:
     sys.exit(f"evidence row set mismatch: missing={sorted(expected_all - set(seen))} extra={sorted(set(seen) - expected_all)}")
@@ -24452,26 +29632,48 @@ for cid in sorted(expected_preds):
     if "\n\n" not in raw_log:
         sys.exit(f"predecessor {cid} commit {sha} missing commit message body")
     header, msg_body = raw_log.split("\n\n", 1)
-    if not re.search(r"(?m)^gpgsig ", header):
+    if not re.search(r"(?m)^gpgsig \S", header):
         sys.exit(f"predecessor {cid} commit {sha} missing gpgsig")
     if not has_valid_final_sob(msg_body):
         sys.exit(f"predecessor {cid} commit {sha} missing valid final Signed-off-by trailer")
-    if not re.search(rf"(?<![A-Z0-9-]){re.escape(cid)}(?![A-Z0-9-])", msg_body):
+    subject = next((ln.strip() for ln in msg_body.splitlines() if ln.strip()), "")
+    if re.findall(r"(?<![A-Z0-9-])KRD-\d{2}(?![A-Z0-9-])", subject) != [cid]:
         sys.exit(f"predecessor {cid} commit {sha} message missing card ID {cid}")
     validate_ver(seen[cid][3])
     validate_er05(seen[cid][4])
     NA_ALLOWED_ER06_IDS = {
-        "KRD-37", "KRD-39", "KRD-08", "KRD-21", "KRD-22",
-        "KRD-12", "KRD-13", "KRD-49", "KRD-41", "KRD-29", "KRD-25", "KRD-43",
-        "KRD-47", "KRD-27", "KRD-46", "KRD-50", "KRD-51", "KRD-28", "KRD-45",
-        "KRD-48", "KRD-35",
+        "KRD-37", "KRD-08", "KRD-21", "KRD-22",
+        "KRD-13", "KRD-49",
+        "KRD-47", "KRD-46", "KRD-50", "KRD-51",
+        "KRD-48",
     }
     check_er06_cd_cell(seen[cid][5], f"predecessor {cid} ER-06", card_id=cid, allow_remote_pending=False, allow_na=(cid in NA_ALLOWED_ER06_IDS), require_doc_evidence=(cid not in NA_ALLOWED_ER06_IDS))
+    if cid == "KRD-39":
+        try:
+            check_er06_cd_cell("PASS (exit=0): docs/plan/README.md", "KRD-39 ER-06 mutation", card_id="KRD-39", allow_na=False, require_doc_evidence=True)
+        except SystemExit as exc:
+            if "requires docs/refactoring/vault.md" not in str(exc):
+                raise
+        else:
+            sys.exit("KRD-39 unrelated document accepted")
     check_er06_cd_cell(seen[cid][6], f"predecessor {cid} C/D", card_id=cid, allow_remote_pending=False, allow_na=False, require_cd_evidence=True)
 
 k18_status = " ".join(seen["KRD-18"][1].replace("`", "").split())
 if k18_status != "in-progress / remote-pending":
     sys.exit(f"KRD-18 status mismatch: {k18_status}")
+def verify_pending_closeout(commit, disposition):
+    if commit != "`self`" or disposition != "自身按例外记 `remote-pending`":
+        sys.exit("invalid pre-push closeout SHA or C/D status")
+
+pending_cd = seen["KRD-18"][6]
+verify_pending_closeout(seen["KRD-18"][2], pending_cd)
+for bad_sha, bad_cd in (("f" * 40, pending_cd), ("`self`", "quality=success; done / complete"),
+                        ("`self`", pending_cd + "; quality=success"), ("`self`", "remote-pending; done")):
+    try:
+        verify_pending_closeout(bad_sha, bad_cd)
+    except SystemExit:
+        continue
+    sys.exit("premature closeout accepted")
 validate_ver(seen["KRD-18"][3])
 validate_er05(seen["KRD-18"][4])
 check_er06_cd_cell(seen["KRD-18"][5], "KRD-18 ER-06", card_id="KRD-18", allow_remote_pending=False, allow_na=False, require_doc_evidence=True)
@@ -24626,8 +29828,8 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 | 单元 | 各卡 `--lib` Verification 中的精确函数，`passed >= 1` | `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_rejects_legacy_unprefixed_lease -- --exact` `(new)`；`source .env.test && cargo test -p mega2 --lib commands::service::tests::k8s_readiness_preflight_access_not_uid -- --exact` `(new)`；`source .env.test && cargo test -p mega2 --lib config::test::test_mega_cache -- --exact` |
 | 集成（DB / Vault） | Advisory Lock、两阶段 Vault 冷启动、DDL-denied、`0440` 只读挂载 | `source .env.test && cargo test -p mega2 --test integration_vault k8s_readiness_custom_core_key_path -- --exact` `(new)` |
 | 集成（进程） | `SIGTERM` `143`、`service migrate`、停机预算、Snowflake 暂停零泄漏、割接重叠、跨 DB 命名空间隔离（`<db_id>`）、全新命名空间自动写入对照、JSON 日志 | `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_legacy_cutover_blocks_overlap -- --exact` `(new)`；`source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_db_scope_isolation -- --exact` `(new)`；`source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_endpoint_mismatch_refusal -- --exact` `(new)`；`source .env.test && cargo test -p mega2 --test integration_git_cli` |
-| 容器 / Compose | `id -u`、`curl --version`、trunk/review `/api/openapi.json`、`KRD-29` 宿主目录访问预检、`KRD-32` Vault 符号链接预检与 K8s `0:10001 2775` / `0440` `..data` 正控、`KRD-25`/`43`/`47`/`33` Linux 三份与 `KRD-27`/`34` OrbStack 两份卷迁移、`KRD-46`/`50`/`51` 拆分四模板 `network_mode`/渲染网络连通性/&mega2-env 脱敏静态奇偶门、`KRD-52` 双语共享锚点、标题栈与 `0..3` 空格围栏作用域、分句/双否定及同句三服务/拒孤立网络文档门（`M10-03`/`M11-02`/`M12-01`/`M13-01`/`N-D`）、引擎生成打标卷与清理归属套件、`KRD-19`/`44` 根模板对齐、`KRD-28`/`45`/`48`/`35`/`30`/`36` 共存测试 Compose 栈与房间拒绝联调 | 见 `KRD-11`、`KRD-29`、`KRD-32`、`KRD-25`、`KRD-43`、`KRD-47`、`KRD-33`、`KRD-27`、`KRD-34`、`KRD-46`、`KRD-50`、`KRD-51`、`KRD-52`、`KRD-19`、`KRD-44`、`KRD-28`、`KRD-45`、`KRD-48`、`KRD-35`、`KRD-30`、`KRD-36` 的 Verification |
-| 发布 | `PLAN_BASE` 路径白名单与仓外 `APPROVED_REVIEW_RECEIPT`（前置两子记录全字段必填 `X10-03`） / 互异双审报告（`normalize_report_line` 全归一化无值门控 5 项唯一声明 + `Review log` 唯一非围栏六列表格与反证拒收 `X8-01`/`X9-01`/`X10-01`/`X12-02`/`X13-01..02`/`N-A`/`N-B`）/ 暂存索引与 CommonMark `0..3` 空格单射 `canonicalize_protected_plan`（`M8-03`/`X9-02`/`X10-02`/`X12-03`/`X13-03`）、`rev-parse ^{commit}`+`$TMP_TAG` 首部精确流式本地 tag（`M9-06`/`M10-02`）与远端解引用、单次 `runs` + attempt jobs 3x2 矩阵与 4 枚 `imagetools inspect`、`KRD-18` 暂存 52 卡头状态一致/证据表 `PLAN_BASE..MEGA2_RELEASE_SHA` 非零互异签名与末尾 trailer `Signed-off-by` 闭合及绑定 `MEGA2_RELEASE_SHA` 兼容条款收口（`M11-01`/`X12-01`/`X12-04`/`X13-04..05`） | 见 `KRD-17` / `KRD-18`。继承的 fmt/clippy/全量测试不计入卡内 VER |
+| 容器 / Compose | `id -u`、`curl --version`、trunk/review `/api/openapi.json`、`KRD-57` 安装器识别、`KRD-58` Redis 重启恢复、`KRD-29` 宿主目录访问预检、`KRD-32` Vault 符号链接预检与 K8s `0:10001 2775` / `0440` `..data` 正控、`KRD-25`/`33` Linux 两份 host、`KRD-43`/`47` 隔离测试模板、`KRD-53` 安装器、`KRD-54` 桥接模板与 `KRD-27`/`34` OrbStack 两份卷迁移、`KRD-46`/`50`/`51` 拆分四模板 `network_mode`/渲染网络连通性/&mega2-env 脱敏静态奇偶门、`KRD-52` 双语共享锚点、标题栈与 `0..3` 空格围栏作用域、分句/双否定及同句三服务/拒孤立网络文档门（`M10-03`/`M11-02`/`M12-01`/`M13-01`/`N-D`）、引擎生成打标卷与清理归属套件、`KRD-19`/`44` 根模板对齐、`KRD-28`/`45`/`48`/`35`/`30`/`36` 共存测试 Compose 栈与房间拒绝联调 | 见 `KRD-11`、`KRD-57`、`KRD-58`、`KRD-29`、`KRD-32`、`KRD-25`、`KRD-43`、`KRD-47`、`KRD-33`、`KRD-53`、`KRD-54`、`KRD-60`、`KRD-27`、`KRD-34`、`KRD-46`、`KRD-50`、`KRD-51`、`KRD-52`、`KRD-59`、`KRD-19`、`KRD-44`、`KRD-28`、`KRD-45`、`KRD-48`、`KRD-35`、`KRD-30`、`KRD-36` 的 Verification |
+| 发布 | `PLAN_BASE` 路径白名单与仓外 `APPROVED_REVIEW_RECEIPT`（前置两子记录全字段必填 `X10-03`） / 互异双审报告（`normalize_report_line` 全归一化无值门控 5 项唯一声明 + `Review log` 唯一非围栏六列表格与反证拒收 `X8-01`/`X9-01`/`X10-01`/`X12-02`/`X13-01..02`/`N-A`/`N-B`）/ 暂存索引与 CommonMark `0..3` 空格单射 `canonicalize_protected_plan`（`M8-03`/`X9-02`/`X10-02`/`X12-03`/`X13-03`）、`rev-parse ^{commit}`+`$TMP_TAG` 首部精确流式本地 tag（`M9-06`/`M10-02`）与远端解引用、单次 `runs` + attempt jobs 3x2 矩阵与 4 枚 `imagetools inspect`、`KRD-18` 暂存 60 卡头状态一致/证据表 `PLAN_BASE..MEGA2_RELEASE_SHA` 非零互异签名与末尾 trailer `Signed-off-by` 闭合及绑定 `MEGA2_RELEASE_SHA` 兼容条款收口（`M11-01`/`X12-01`/`X12-04`/`X13-04..05`） | 见 `KRD-17` / `KRD-18`。继承的 fmt/clippy/全量测试不计入卡内 VER |
 
 
 ---
@@ -24636,78 +29838,86 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 | 任务 | 来源 / GAP | 源码/文件落点 | 成对文档/矩阵同步 | 指定测试 |
 |---|---|---|---|---|
-| `KRD-01` | `GAP-KRD-01` | `src/cli.rs`, `src/commands/service/mod.rs`, `src/context/mod.rs`, `src/server/http_server.rs` | `docs/deployment.{md,zh.md}` | `cli::tests::k8s_readiness_oneshot_sigterm_exit_143` `(new)` |
+| `KRD-01` | `GAP-KRD-01` | `src/cli.rs`, `src/commands/service/mod.rs`, `src/context/mod.rs`, `src/server/http_server.rs`, `docs/user-guide.md`, `docs/user-guide.zh.md` | `docs/deployment.{md,zh.md}` | `cli::tests::k8s_readiness_oneshot_sigterm_exit_143` `(new)` |
 | `KRD-02` | `GAP-KRD-02` | `src/jupiter/storage/init.rs`, `src/jupiter/migration/runner.rs` | `docs/deployment.{md,zh.md}` | `jupiter::storage::init::tests::k8s_readiness_migration_lock_schema_isolation` `(new)` |
-| `KRD-37` | `GAP-KRD-02` | `src/jupiter/storage/init.rs`, `src/jupiter/migration/runner.rs` | `N/A`（见 `KRD-02`） | `jupiter::migration::runner::tests::k8s_readiness_advisory_unlock_on_error` `(new)` |
-| `KRD-03` | `GAP-KRD-03` | `src/config/*`, `src/jupiter/storage/{init,qualified_metadata_family}.rs`, `src/commands/traces_search_index.rs` | `docs/{configuration,deployment}.{md,zh.md}` | `config::validate::tests::k8s_readiness_auto_migrate_known_field` `(new)` |
-| `KRD-04` | `GAP-KRD-04` | `src/contract/vault/integration/vault_core.rs` | `docs/deployment.{md,zh.md}` | `vault_core::tests::k8s_readiness_bootstrap_two_phase_commit` `(new)` |
+| `KRD-37` | `GAP-KRD-02` | `src/jupiter/storage/init.rs`, `src/jupiter/migration/runner.rs`, `src/context/mod.rs` | `N/A`（见 `KRD-02`） | `jupiter::migration::runner::tests::k8s_readiness_advisory_unlock_on_error` `(new)` |
+| `KRD-03` | `GAP-KRD-03` | `src/config/*`, `src/jupiter/storage/{init,qualified_metadata_family}.rs`, `src/commands/traces_search_index.rs` | `docs/{configuration,deployment}.{md,zh.md}` | `k8s_readiness_runtime_ddl_denied`、`k8s_readiness_auto_migrate_false_read_only` |
+| `KRD-04` | `GAP-KRD-04` | `src/contract/vault/integration/vault_core.rs`, `src/context/mod.rs`, `src/jupiter/storage/vault_storage.rs` | `docs/deployment.{md,zh.md}` | `vault_core::tests::k8s_readiness_bootstrap_two_phase_commit` `(new)` |
 | `KRD-38` | `GAP-KRD-04` | `src/contract/vault/integration/vault_core.rs` | `docs/deployment.{md,zh.md}` | `integration_vault` `k8s_readiness_crash_before_core_key_rename_two_consumers` `(new)` |
-| `KRD-20` | `GAP-KRD-20` | `src/contract/vault/integration/vault_core.rs` | `docs/deployment.{md,zh.md}`, `docs/errors.md` | `contract::vault::integration::vault_core::tests::k8s_readiness_readonly_0440_skip_chmod` `(new)` |
+| `KRD-20` | `GAP-KRD-20` | `src/contract/vault/integration/vault_core.rs` | `docs/deployment.{md,zh.md}`, `docs/errors.md`, `docs/errors.en.md`, `docs/refactoring/vault.md` | `contract::vault::integration::vault_core::tests::k8s_readiness_readonly_0440_skip_chmod` `(new)` |
 | `KRD-05` | `GAP-KRD-05` | `src/config/{model,validate,reload}.rs`, `vault_core.rs` | `docs/{configuration,deployment}.{md,zh.md}` | `config::model::tests::k8s_readiness_core_key_path_env_override` `(new)` |
-| `KRD-39` | `GAP-KRD-05` | `src/context/mod.rs`, `src/commands/config.rs` | `N/A`（见 `KRD-05`） | `integration_vault` `k8s_readiness_custom_core_key_path` `(new)` |
-| `KRD-23` | `GAP-KRD-03` | `src/commands/mod.rs`, `src/commands/service/{mod,migrate}.rs` | `docs/deployment.{md,zh.md}`, `README.md` | `commands::service::migrate::tests::k8s_readiness_migrate_ignores_auto_migrate_false` `(new)` |
-| `KRD-06` | `GAP-KRD-06` | `src/server/{health,mod,http_server}.rs` | `N/A`（文档见 `KRD-40`） | `server::health::tests::k8s_readiness_health_probes_ok` `(new)` |
-| `KRD-40` | `GAP-KRD-06` | `src/server/http_server.rs`, `src/commands/service/{http,multi}.rs` | `docs/deployment.{md,zh.md}`, `README.md` | `server::health::tests::k8s_readiness_readyz_draining_503` `(new)` |
+| `KRD-39` | `GAP-KRD-05` | `src/context/mod.rs`, `src/commands/config.rs` | `docs/refactoring/vault.md` | `integration_vault` `k8s_readiness_custom_core_key_path` `(new)` |
+| `KRD-23` | `GAP-KRD-03` | `src/commands/mod.rs`, `src/commands/service/{mod,migrate}.rs` | `docs/deployment.{md,zh.md}`, `README.md`, `README.zh.md` | `commands::service::migrate::tests::k8s_readiness_migrate_ignores_auto_migrate_false` `(new)` |
+| `KRD-06` | `GAP-KRD-06` | `src/api/router/mod.rs`, `src/contract/policy/guard/bot_assertion.rs`, `src/server/{health,mod,http_server}.rs` | `docs/deployment.{md,zh.md}`, `README.md`, `README.zh.md` | `server::health::tests::k8s_readiness_health_probes_ok` `(new)` |
+| `KRD-40` | `GAP-KRD-06` | `src/server/health.rs`, `src/config/validate.rs`, `src/server/http_server.rs`, `src/commands/service/{http,multi}.rs` | `docs/deployment.{md,zh.md}`, `README.md`, `README.zh.md` | `server::health::tests::k8s_readiness_readyz_draining_503` `(new)` |
 | `KRD-07` | `GAP-KRD-07` | `src/server/http_server.rs`, `src/commands/service/multi.rs` | `docs/deployment.{md,zh.md}` | `commands::service::multi::tests::k8s_readiness_shutdown_budget_formula` `(new)` |
 | `KRD-08` | `GAP-KRD-08` | `src/server/ssh_server.rs` | `N/A` | `server::ssh_server::tests::k8s_readiness_host_key_advisory_lock` `(new)` |
-| `KRD-09` | `GAP-KRD-09` | `src/ceres/pack/{cgroup_mem,mod}.rs` | `docs/{configuration,deployment}.{md,zh.md}` | `ceres::pack::cgroup_mem::tests::k8s_readiness_nested_ancestor_min` `(new)` |
-| `KRD-10` | `GAP-KRD-10` | `src/jupiter/redis/{snowflake_worker,mod}.rs`, `src/jupiter/utils/id_generator.rs`, `src/context/mod.rs` | `docs/deployment.{md,zh.md}` | `id_generator::tests::k8s_readiness_hash_worker_45tx8_is_61` `(new)` |
+| `KRD-09` | `GAP-KRD-09` | `src/config/validate.rs`, `src/ceres/pack/{cgroup_mem,mod}.rs` | `docs/{configuration,deployment}.{md,zh.md}` | `ceres::pack::cgroup_mem::tests::k8s_readiness_nested_ancestor_min` `(new)` |
+| `KRD-10` | `GAP-KRD-10` | `src/jupiter/redis/{snowflake_worker,mod}.rs`, `src/jupiter/utils/id_generator.rs`, `src/context/mod.rs`, `src/config/validate.rs` | `docs/deployment.{md,zh.md}`, `docs/refactoring/{config,integration}.md`, `docs/user-guide.{md,zh.md}` | `id_generator::tests::k8s_readiness_hash_worker_45tx8_is_61` `(new)` |
+| `KRD-55` | `GAP-KRD-10` | `src/jupiter/redis/mod.rs`、`src/jupiter/redis/snowflake_worker.rs`、`src/jupiter/utils/id_generator.rs`、`src/context/mod.rs` | `docs/deployment.zh.md`、`docs/deployment.md` | 进程共享租约的逻辑时间窗与代际回收 |
 | `KRD-21` | `GAP-KRD-10` | `src/common/utils.rs`, `src/callisto/entity_ext/mod.rs`, `src/api/router/webhook_router.rs` | `N/A` | `common::utils::tests::k8s_readiness_generate_id_fenced` `(new)` |
 | `KRD-22` | `GAP-KRD-10` | `src/jupiter/service/{webhook,artifact}_service.rs`, `src/jupiter/storage/{webhook,audit}_storage.rs` | `N/A` | `IdInstance::next_id\s*\(` 三分支 `rg` 与 `GC-11` |
-| `KRD-24` | `GAP-KRD-10` | `src/jupiter/utils/id_generator.rs`, `src/server/health.rs`, `src/jupiter/redis/snowflake_worker.rs` | `docs/deployment.{md,zh.md}` | `server::health::tests::k8s_readiness_lease_loss_readyz_503` `(new)` |
+| `KRD-24` | `GAP-KRD-10` | `src/jupiter/utils/id_generator.rs`, `src/server/health.rs`, `src/jupiter/redis/snowflake_worker.rs`, `src/commands/service/mod.rs` | `docs/deployment.{md,zh.md}` | `server::health::tests::k8s_readiness_lease_loss_readyz_503` `(new)` |
 | `KRD-42` | `GAP-KRD-10` | `src/jupiter/utils/id_generator.rs`, `src/jupiter/redis/snowflake_worker.rs` | `docs/refactoring/integration.md` | `id_generator::tests::k8s_readiness_pause_across_next_id_discards_id` `(new)`、`k8s_readiness_snowflake_pause_leaks_zero` `(new)` |
-| `KRD-26` | `GAP-KRD-10` | `src/jupiter/redis/{snowflake_worker,mod}.rs`, `src/jupiter/storage/init.rs`, `src/context/mod.rs`, `src/commands/import_repo.rs` | `N/A`（CLI 与文档见 `KRD-31`） | `k8s_readiness_snowflake_db_scope_isolation` `(new)`、`k8s_readiness_snowflake_endpoint_mismatch_refusal` `(new)`、`integration_git_cli` |
-| `KRD-31` | `GAP-KRD-10` | `src/jupiter/migration/mod.rs`, `src/commands/service/migrate.rs`, `src/config/reload.rs` | `docs/{configuration,deployment}.{md,zh.md}`, `docs/errors.md` | `k8s_readiness_snowflake_legacy_cutover_blocks_overlap` `(new)`、新库四门与同端点/克隆文档 |
+| `KRD-26` | `GAP-KRD-10` | `src/jupiter/redis/{snowflake_worker,mod}.rs`, `src/jupiter/storage/init.rs`, `src/context/mod.rs`, `src/commands/import_repo.rs`, `tests/integration_git_cli.rs`, `src/lib.rs`, `tests/common/snowflake.rs`, `tests/integration_github_sync.rs`, `docs/deployment.md`, `docs/deployment.zh.md`, `docs/configuration.md`, `docs/configuration.zh.md`, `docs/user-guide.md`, `docs/user-guide.zh.md`, `docs/manual/monorepo-init.md`, `docs/manual/monorepo-init.zh.md` | `docs/refactoring/integration.md`（CLI 与指南见 `KRD-31`） | `k8s_readiness_snowflake_legacy_cutover_blocks_overlap` `(new)`、`k8s_readiness_snowflake_endpoint_mismatch_refusal`、`integration_git_cli` |
+| `KRD-56` | `GAP-KRD-10` | `src/cli.rs`、`src/commands/import_repo.rs`、`src/commands/service/mod.rs`、`src/jupiter/redis/snowflake_worker.rs`、`tests/integration_k8s_readiness.rs`、`tests/common/snowflake.rs`、`tests/integration_git_cli.rs`、`docs/refactoring/integration.md` | `docs/user-guide.zh.md`、`docs/user-guide.md` | 一次性命令统一释放 Worker 租约 |
+| `KRD-31` | `GAP-KRD-10` | `src/commands/service/migrate.rs`, `src/jupiter/redis/mod.rs`, `src/config/validate.rs`, `tests/integration_k8s_readiness.rs`, `tests/integration_views.rs`, `tests/integration_native_hash.rs`, `tests/integration_native_push_hash.rs`, `tests/integration_import_hash.rs`, `tests/integration_traces.rs`, `tests/integration_git_ssh.rs`, `tests/integration_github_sync.rs`, `tests/integration_git_cli.rs`, `tests/integration_git_lfs.rs`, `tests/integration_vault.rs`, `tests/common/traces_runtime.rs`, `tests/common/snowflake.rs`, `config/config.toml`, `docs/user-guide.md`, `docs/user-guide.zh.md`, `docs/manual/monorepo-init.md`, `docs/manual/monorepo-init.zh.md`, `tests/integration_storage_events_runtime.rs`, `tests/integration_storage_events_git.rs`, `tests/integration_storage_events_media.rs`, `tests/integration_oci.rs`, `tests/integration_agent_capture.rs`, `tests/integration_api_write_trunk.rs`, `tests/integration_fastcdc_libra.rs`, `tests/integration_authz_audit.rs` | `docs/{configuration,deployment}.{md,zh.md}`, `docs/refactoring/integration.md` | `k8s_readiness_snowflake_db_scope_isolation` `(new)`、同端点与克隆核验 |
 | `KRD-11` | `GAP-KRD-11` | `Dockerfile` | `docs/{configuration,deployment}.{md,zh.md}` | trunk/review `/api/openapi.json` 的 `jq` 谓词（零 `FLUSHDB`） |
-| `KRD-12` | `GAP-KRD-12` | `src/config/{model,validate,reload}.rs`, snapshot 与 `pages.rs` 测试点 | `N/A` | `config::model::tests::k8s_readiness_mst2_auth_token_redacted` `(new)` |
+| `KRD-12` | `GAP-KRD-12` | `src/config/{model,validate,reload}.rs`, snapshot 与 `pages.rs` 测试点 | `docs/configuration.{md,zh.md}` | `config::model::tests::k8s_readiness_mst2_auth_token_redacted` `(new)` |
 | `KRD-13` | `GAP-KRD-13` | `Cargo.toml`, `src/api/mod.rs`, `src/server/http_server.rs` | `N/A` | `server::http_server::tests::k8s_readiness_no_session_layer` `(new)` |
 | `KRD-14` | `GAP-KRD-14` | `Cargo.toml`, `src/config/{model,validate}.rs`, `src/cli.rs` | `docs/configuration.{md,zh.md}` | `k8s_readiness_log_format_default_text` / `unknown_rejected` / `json_log_stdout` / `json_log_file` |
 | `KRD-49` | `GAP-KRD-14` | `src/config/reload.rs`, `src/cli.rs` | `N/A`（见 `KRD-14`） | `k8s_readiness_log_format_restart_required` / `reload_preserves_format` / `reload_keeps_format` |
 | `KRD-15` | `GAP-KRD-15` | `.github/workflows/docker.yml` | `docs/deployment.{md,zh.md}` | Digest/Metadata 契约与双架构 `imagetools` 检查（零 `assert`） |
-| `KRD-41` | `GAP-KRD-15` | `.github/workflows/{docker,mono-engine-deploy}.yml` | `N/A`（见 `KRD-15`） | attempt upload 策略、`${GITHUB_SHA}`/`AGENTS.md` 与 `actionlint` |
-| `KRD-29` | `GAP-KRD-19` | `src/commands/service/mod.rs` | `N/A`（Vault/K8s 文档见 `KRD-32`） | `k8s_readiness_preflight_access_not_uid` `(new)`、候选重编与宿主 `EACCES`/`chown` 对照 |
+| `KRD-41` | `GAP-KRD-15` | `.github/workflows/{docker,mono-engine-deploy}.yml` | `docs/deployment.zh.md`、`docs/deployment.md` | attempt upload 策略、`${GITHUB_SHA}`/`AGENTS.md` 与 `actionlint` |
+| `KRD-57` | `GAP-KRD-19` | `deploy-local.sh`、`tests/k8s_installer_templates.sh` | `docs/deployment.zh.md`、`docs/deployment.md` | 安装器适配有升级任务的官方模板 |
+| `KRD-58` | `GAP-KRD-19` | `linux-megaui-compose.yml`、`linux-storage-only-compose.yml`、`macos-orbstack-megaui-compose.yml`、`macos-orbstack-storage-only-compose.yml`、`tests/k8s_redis_persistence.sh` | `docs/deployment.zh.md`、`docs/deployment.md` | 分配域 Redis 持久化配置与重启恢复 |
+| `KRD-29` | `GAP-KRD-19` | `src/commands/service/mod.rs` | `docs/deployment.md`、`docs/deployment.zh.md` | `k8s_readiness_preflight_access_not_uid` `(new)`、候选重编与宿主 `EACCES`/`chown` 对照 |
 | `KRD-32` | `GAP-KRD-19` | `src/commands/service/mod.rs` | `docs/deployment.{md,zh.md}` | Vault 符号链接 `open(O_RDONLY)` 与 K8s `0:10001 2775`/`..2026_* -> ..data -> core_key.json` `0440` `:ro` |
-| `KRD-25` | `GAP-KRD-19` | `linux-megaui-compose.yml` | `N/A`（Linux 文档见 `KRD-33`/`46`） | `linux-megaui` `v0.45.10` 卷迁移、`x-mega2-env` + `network_mode: host` cutover 与 `CAND_DB_ID` 一致 |
-| `KRD-43` | `GAP-KRD-19` | `docker/docker-compose.test.yml` | `N/A`（见 `KRD-33`） | `test` Compose `mega2-data-migrate` 卷属主迁移契约（`4/8` AC, `4/8` VER） |
+| `KRD-25` | `GAP-KRD-19` | `linux-megaui-compose.yml` | `docs/deployment.md`、`docs/deployment.zh.md` | `linux-megaui` `v0.45.10` 与 `v0.45.12` 卷迁移、`x-mega2-env` + `network_mode: host` cutover 与 `CAND_DB_ID` 一致 |
+| `KRD-43` | `GAP-KRD-19` | `docker/docker-compose.test.yml`、`tests/k8s_test_volume.sh` | `docs/deployment.md`、`docs/deployment.zh.md` | `test` Compose `mega2-data-migrate` 卷属主迁移契约（`8/8` AC, `6/8` VER） |
 | `KRD-47` | `GAP-KRD-19` | `docs/plan/*`（清理归属负控套件） | `N/A` | `M8-01` 引擎打标卷、外标签卷幸存、`\"$KEEP_DB\"`、`M8-P2-3` 预存容器、0 容器+0 网络保留卷与部分启动 |
-| `KRD-33` | `GAP-KRD-19` | `linux-storage-only-compose.yml` | `docs/deployment.{md,zh.md}` | `linux-storage-only` 卷迁移、`x-mega2-env` + `network_mode: host` cutover 与 Linux 成对文档 |
-| `KRD-27` | `GAP-KRD-19` | `macos-orbstack-megaui-compose.yml:131-135` | `N/A`（OrbStack 文档见 `KRD-34`/`46`） | `macos-orbstack-megaui` 卷迁移、`&mega2-env` 与显式 `-e` `mega2-snowflake-cutover` |
+| `KRD-33` | `GAP-KRD-19` | `linux-storage-only-compose.yml` | `docs/deployment.{md,zh.md}` | Linux 根模板旧卷迁移、割接和读回 |
+| `KRD-53` | `GAP-KRD-19` | `deploy-local.sh`、`tests/k8s_gateway_upgrade.sh` | `docs/deployment.md`、`docs/deployment.zh.md`、`docs/deploy-trunk.md`、`docs/deploy-trunk.en.md` | Linux 非 root 读写与升级 |
+| `KRD-54` | `GAP-KRD-19` | `docker/docker-compose-storage-only.yml`、`docker/docker-compose-storage-only.auth-none.yml`、`docker/docker-compose-storage-only.views.yml`、`tests/k8s_storage_upgrade.sh`、`tests/k8s_redis_persistence.sh` | `docker/README.md`、`docs/deployment.md`、`docs/deployment.zh.md`、`docs/deploy-trunk.md`、`docs/deploy-trunk.en.md` | Linux 非 root 读写与升级 |
+| `KRD-60` | `GAP-KRD-19` | `scripts/bb_optin_run.sh`、`tests/k8s_bb_optin.sh` | `docs/deploy-trunk.md`、`docs/deploy-trunk.en.md` | 旧栈 opt-in 配置切换与恢复 |
+| `KRD-27` | `GAP-KRD-19` | `macos-orbstack-megaui-compose.yml:131-135` | `docs/deployment.md`、`docs/deployment.zh.md` | `macos-orbstack-megaui` 卷迁移、`&mega2-env` 与显式 `-e` `mega2-snowflake-cutover` |
 | `KRD-34` | `GAP-KRD-19` | `macos-orbstack-storage-only-compose.yml:176` | `docs/deployment.{md,zh.md}` | `macos-orbstack-storage-only` 卷迁移、`&mega2-env`、显式 `-e` `cutover` 与 OrbStack 成对文档 |
-| `KRD-46` | `GAP-KRD-19` | `docs/plan/*`（Linux 只读静态门） | `N/A`（文档见 `KRD-51`） | Linux 双模板 `network_mode: host`、`&mega2-env` 与凭证脱敏负控（`M9-03`/`M9-05`） |
-| `KRD-50` | `GAP-KRD-19` | `docs/plan/*`（OrbStack megaui 只读门） | `N/A`（文档见 `KRD-51`） | `macos-orbstack-megaui-compose.yml` 渲染 `networks` 连通性与孤立 bridge 负控（`M9-04`/`M9-05`） |
+| `KRD-46` | `GAP-KRD-19` | `docs/plan/*`（Linux 只读静态门） | `N/A`（文档见 `KRD-52`） | Linux 双模板 `network_mode: host`、`&mega2-env` 与凭证脱敏负控（`M9-03`/`M9-05`） |
+| `KRD-50` | `GAP-KRD-19` | `docs/plan/*`（OrbStack megaui 只读门） | `N/A`（文档见 `KRD-52`） | `macos-orbstack-megaui-compose.yml` 渲染 `networks` 连通性与孤立 bridge 负控（`M9-04`/`M9-05`） |
 | `KRD-51` | `GAP-KRD-19` | `docs/plan/*`（OrbStack storage-only 只读门） | `N/A`（文档见 `KRD-52`） | `macos-orbstack-storage-only-compose.yml` 网络连通性与孤立 bridge 负控（`M9-04`/`M10-01`） |
 | `KRD-52` | `GAP-KRD-19` | `docs/deployment.{md,zh.md}` | `docs/deployment.{md,zh.md}` | 四模板 `&mega2-env`/`*mega2-env`、Linux 标题栈+分句双否定 `host`、OrbStack 先去注释+严锁服务边界+段落拼接+剥强调链接+`plus`/`同时`+中文模态与 `M10-03`..`M18-04`/`M18-P2-1..2`/`N-2`..`N-5` 正负控 |
+| `KRD-59` | `GAP-KRD-19` | `docs/quick-start.{md,zh.md}`、`docs/recipes.{md,zh.md}` | `docs/quick-start.md`、`docs/quick-start.zh.md`、`docs/recipes.md`、`docs/recipes.zh.md` | 持久化指南冷启动及停机恢复 |
 | `KRD-19` | `GAP-KRD-19` | `linux-megaui-compose.yml` | `docs/deployment.{md,zh.md}` | Linux 根模板渲染 YAML 与协作环境/命令 7 条 AC 逐一核验 |
 | `KRD-44` | `GAP-KRD-19` | `macos-orbstack-megaui-compose.yml` | `docs/deployment.{md,zh.md}` | OrbStack 根模板渲染 YAML 7 项核验与 `deploy-local.sh` 非回归门 |
-| `KRD-28` | `GAP-KRD-19` | `docker/docker-compose.test.yml` | `N/A`（见 `KRD-30`） | 测试 Compose `mega2` / `website-db-init` 参数化与 `migrate-locked.ts` 7 项静态 VER |
-| `KRD-45` | `GAP-KRD-19` | `docker/docker-compose.test.yml` | `N/A`（见 `KRD-30`） | 测试 Compose 共存 `override.yml` 六项静态合并契约 |
-| `KRD-48` | `GAP-KRD-19` | `docs/plan/*`（共存实启验证） | `N/A`（见 `KRD-30`） | 隔离共存栈五项 `test -z` 预检、启动前仓外 `DEP_KUI_05_HANDOFF_FILE`/`DEP_KUI_05_BUNDLE_SHA256`/同胞 31 笔有序签名链核验，VER2/VER3 均实启校验 `.Image`/OCI 标签、`db-init 0`、`/readyz 200` |
-| `KRD-35` | `GAP-KRD-19` | `docker/docker-compose.test.yml` | `N/A`（见 `KRD-30`） | 测试 Compose `megaui-next` 参数化、清除 `NEXT_PUBLIC_`、`MEGA_COLLAB_BROWSER_URL`、启动前 `DEP_KUI_05_HANDOFF_FILE`+同胞 31 笔有序签名链与 VER5/6 容器绑定及共存 `/api/livez` |
-| `KRD-30` | `GAP-KRD-19` | `docker/docker-compose.test.yml` | `docs/deployment.{md,zh.md}` | 测试 Compose `megaui-collab` 去 dev 开关、接通鉴权 URL/token、启动前 `DEP_KUI_05_HANDOFF_FILE`+同胞 31 笔有序签名链与 VER4/5 容器绑定及共存 `/readyz` |
-| `KRD-36` | `GAP-KRD-19` | `docs/plan/*`（`handoff`，零代码） | `plan-status.md`, `README.md` | 四镜像共存栈三重预检+保留卷负控、`VER2..5` 先判安全路径/拒符号链接/输入别名、`O_NOFOLLOW`+`.krd36-run-dir.json` 先持久化失效再吊销自属旧封签与历史阶段与严格 tmp 后再校 `KRD36_RUN_ID`、`VER6` 核 `.krd36-run-dir.json` 与 `O_NOFOLLOW` 阶段文件+`type+==`+校验 `handoff_revoked is False`+`O_NONBLOCK` 拒 FIFO+严格单调阶段恢复+`VER3`/`VER6` 排他锁与 `generation` 代际复核+原子 no-replace create+唯一 `### 任务卡推进证据表`（52 卡完整/48 SHAs+`KRD-36` `self-commit`/`KRD-16/17/18` pending/49 张前置/产方卡封闭 VER+ER-05+精确路径 ER-06+肯定式 C-D）原子封签 `DEP_KRD_05_HANDOFF_FILE` |
+| `KRD-28` | `GAP-KRD-19` | `docker/docker-compose.test.yml` | `docs/deployment.md`、`docs/deployment.zh.md` | 测试 Compose `mega2` / `website-db-init` 参数化与 `migrate-locked.ts` 7 项静态 VER |
+| `KRD-45` | `GAP-KRD-19` | `docker/docker-compose.test.yml` | `docs/deployment.zh.md`、`docs/deployment.md` | 测试 Compose 共存 `override.yml` 六项静态合并契约 |
+| `KRD-48` | `GAP-KRD-19` | `docs/plan/*`（共存实启验证） | `N/A`（见 `KRD-30`） | 隔离共存栈五项 `test -z` 预检、启动前仓外 `DEP_KUI_05_HANDOFF_FILE`/`DEP_KUI_05_BUNDLE_SHA256`/同胞 33 笔有序签名链核验，VER2/VER3 均实启校验 `.Image`/OCI 标签、`db-init 0`、`/readyz 200` |
+| `KRD-35` | `GAP-KRD-19` | `docker/docker-compose.test.yml` | `docs/deployment.md`、`docs/deployment.zh.md` | 测试 Compose `megaui-next` 参数化、清除 `NEXT_PUBLIC_`、`MEGA_COLLAB_BROWSER_URL`、启动前 `DEP_KUI_05_HANDOFF_FILE`+同胞 33 笔有序签名链与 VER5/6 容器绑定及共存 `/api/livez` |
+| `KRD-30` | `GAP-KRD-19` | `docker/docker-compose.test.yml` | `docs/deployment.{md,zh.md}` | 测试 Compose `megaui-collab` 去 dev 开关、接通鉴权 URL/token、启动前 `DEP_KUI_05_HANDOFF_FILE`+同胞 33 笔有序签名链与 VER4/5 容器绑定及共存 `/readyz` |
+| `KRD-36` | `GAP-KRD-19` | `docs/plan/*`（`handoff`，零代码） | `plan-status.md`, `README.md` | 四镜像共存栈三重预检+保留卷负控、`VER2..5` 先判安全路径/拒符号链接/输入别名、`O_NOFOLLOW`+`.krd36-run-dir.json` 先持久化失效再吊销自属旧封签与历史阶段与严格 tmp 后再校 `KRD36_RUN_ID`、`VER6` 核 `.krd36-run-dir.json` 与 `O_NOFOLLOW` 阶段文件+`type+==`+校验 `handoff_revoked is False`+`O_NONBLOCK` 拒 FIFO+严格单调阶段恢复+`VER3`/`VER6` 排他锁与 `generation` 代际复核+原子 no-replace create+唯一 `### 任务卡推进证据表`（60 卡完整/56 SHAs+`KRD-36` `self-commit`/`KRD-16/17/18` pending/57 张前置/产方卡封闭 VER+ER-05+精确路径 ER-06+肯定式 C-D）原子封签 `DEP_KRD_05_HANDOFF_FILE` |
 | `KRD-16` | 全平面审计 | `docs/plan/*` | 计划证据表 | 7 表面书面审计与精确 3 文件暂存差集 |
-| `KRD-17` | `REL-KRD-01` | `Cargo.toml`, `Cargo.lock` | 双仓 Release note | 路径白名单+前置全字段双仓嵌套收据+Setext/HTML T1-T6/GFM 细胞分割 `_iter_block_lines`+容器感知 `collect_ref_defs`+块 `--!?>`/行内 `-->`+`~~~`/缩进/表后代码保留+`CONFUSABLES`/`_JOIN`+HTML Type 7 与独立 `render_html_visible`+行内首 `--!?>`/PI 首 `>`+全计划非围栏 HTML 标签禁令+强类型 `ACTIVE_REVIEW_ROUND="R33"`+`v0.33`+`<owner>` ASCII+raw `_`→空格双检+扩 `REV_CONFLICT_RE`/`canonicalize_protected_plan`/`rev-parse ^{commit}`+`$TMP_TAG`/单次 `runs`+3x2 矩阵（零 `assert`） |
-| `KRD-18` | 终态闭合 | `docs/plan/{plan-20261212-kubernetes-readiness,plan-status,README}.md` | `plan-status.md`, `README.md` | 暂存 52 卡头一致、`--!?>` 与表行 `<!--` 禁令去注释+严格首尾 `|` 单 7 列表闭合 51 前序与终态行 VER/ER-05/`check_er06_cd_cell`（先 `NFKC`/全角斜杠归一化、阻全角 N/A、`<100%` 百分比、`0 tests run` 与词数/链式比率）、绑定 `MEGA2_RELEASE_SHA` 勾选 `## 兼容与文档收口` 前 3 项，观察到 `success` 后闭合 |
+| `KRD-17` | `REL-KRD-01` | `Cargo.toml`, `Cargo.lock` | 双仓 Release note | 路径白名单+前置全字段双仓嵌套收据+Setext/HTML T1-T6/GFM 细胞分割 `_iter_block_lines`+容器感知 `collect_ref_defs`+块 `--!?>`/行内 `-->`+`~~~`/缩进/表后代码保留+`CONFUSABLES`/`_JOIN`+HTML Type 7 与独立 `render_html_visible`+行内首 `--!?>`/PI 首 `>`+全计划非围栏 HTML 标签禁令+强类型 `ACTIVE_REVIEW_ROUND="R58"`+`v0.58`+`<owner>` ASCII+raw `_`→空格双检+扩 `REV_CONFLICT_RE`/`canonicalize_protected_plan`/`rev-parse ^{commit}`+`$TMP_TAG`/单次 `runs`+3x2 矩阵（零 `assert`） |
+| `KRD-18` | 终态闭合 | `docs/plan/{plan-20261212-kubernetes-readiness,plan-status,README}.md` | `plan-status.md`, `README.md` | 暂存 60 卡头一致、`--!?>` 与表行 `<!--` 禁令去注释+严格首尾 `|` 单 7 列表闭合 59 前序与终态行 VER/ER-05/`check_er06_cd_cell`（先 `NFKC`/全角斜杠归一化、阻全角 N/A、`<100%` 百分比、`0 tests run` 与词数/链式比率）、绑定 `MEGA2_RELEASE_SHA` 勾选 `## 兼容与文档收口` 前 3 项，观察到 `success` 后闭合 |
 ---
 
 ## 里程碑验收与回滚
 
 | 里程碑 | 完成条件 | 发布/证据 | 回滚或前滚 |
 |---|---|---|---|
-| `M0`（双审与计划落地） | `DEP-KRD-03` 解除（v0.33 的 R33 独立双审达到 0 P0 / 0 P1，按 `## Review log` 引言活动轮模板精确记录 `frozen v0.33 (mega2 + megaui + 5 ledgers)`、report 合计 `P2` 与三条 64-hex SHA，并绑定冻结双仓 `reviewed_plan_blob_sha256`、六段单射 `canonicalize_protected_plan` 摘要与仓外嵌套完整双仓收据/全声明互异双报告）且完成仅含 3 份计划文件的精确签名落地提交 | `Review log`、仓外收据/报告与落地提交 SHA | 修订计划正文 |
-| `M1`（运行/数据/安全/联调完成） | `KRD-01..KRD-15` 与 `KRD-19..KRD-52` 全部通过局部 A 门、全局继承门并精确签名提交（未推送） | 49 笔局部签名提交 SHA 与 `DEP-KRD-05` 移交 | 未推送前逆序 `revert` |
+| `M0`（双审与计划落地） | `DEP-KRD-03` 解除（v0.58 的 R58 独立双审达到 0 P0 / 0 P1，按 `## Review log` 引言活动轮模板精确记录 `frozen v0.58 (mega2 + megaui + 5 ledgers)`、report 合计 `P2` 与三条 64-hex SHA，并绑定冻结双仓 `reviewed_plan_blob_sha256`、六段单射 `canonicalize_protected_plan` 摘要与仓外嵌套完整双仓收据/全声明互异双报告），冻结前按 KRD-36 与 KUI-12 原行内代码剥离与非围栏标签规则扫描两份计划，零命中且完成仅含 3 份计划文件的精确签名落地提交 | `Review log`、仓外收据/报告与落地提交 SHA | 修订计划正文 |
+| `M1`（运行/数据/安全/联调完成） | `KRD-01..KRD-15` 与 `KRD-19..KRD-60` 全部通过局部 A 门、全局继承门并精确签名提交（未推送） | 57 笔局部签名提交 SHA 与 `DEP-KRD-05` 移交 | 未推送前逆序 `revert` |
 | `M2`（审计与协调双仓发布） | `KRD-16`、`DEP-KRD-01` 与 `DEP-KRD-04` 全就绪；`KRD-17` 冻结并发布唯一 `v${NEXT_PATCH}`，双方 `docker.yml` 与 4 digests 全绿 | `Cargo.toml` `${NEXT_PATCH}`、双仓 tag/Release、4 digests、`DEP-KRD-02` | `immutable-release`：禁删改 tag，故障按 ER-10 前滚下一补丁版本 |
-| `M3`（计划终态闭合） | 收口提交把 `KRD-01..KRD-17` 与 `KRD-19..KRD-52` 转为 `done / complete`，`KRD-18` 保持 `in-progress / remote-pending`。1 个工作日规则只观察并记录 `queued` / `in_progress` / `completed`。只有观察到 `success` 才把 `KRD-18` 转为 `done / complete` | `KRD-18` 3 文件无版本提交 SHA，外加后续状态同步 | 笔误仅 `forward-only` 文档勘误 |
+| `M3`（计划终态闭合） | 收口提交把 `KRD-01..KRD-17` 与 `KRD-19..KRD-60` 转为 `done / complete`，`KRD-18` 保持 `in-progress / remote-pending`。1 个工作日规则只观察并记录 `queued` / `in_progress` / `completed`。只有观察到 `success` 才把 `KRD-18` 转为 `done / complete` | `KRD-18` 3 文件无版本提交 SHA，外加后续状态同步 | 笔误仅 `forward-only` 文档勘误 |
 
 ### 故障恢复矩阵
 
 | 故障点 | 可接受残留 | 恢复动作 | 禁止结果 |
 |---|---|---|---|
-| `KRD-01..15`, `KRD-19..52` 门禁或审查失败 | 未进入 `origin/main` 的局部改动 | 直接修改或单提交 `revert` 后重跑门禁 | 带警告或跳测往下推进 |
-| 逻辑备份还原（`pg_dump`/`pg_restore`）、PG14 及更早版本 `pg_upgrade`、`ALTER DATABASE RENAME` 或集群克隆导致 `<db_id>` 变化 | 业务库已有 `seaql_migrations` 行，新库 fail-closed（签发 ID 数为 `0`） | 按 `KRD-31` 执行维护停机排空，随后按目标实例当前环境（含显式隔离的 `MEGA_SNOWFLAKE_DOMAIN`）运行 `mega2-snowflake-cutover --confirm-snowflake-cutover`，再 `DEL` 废弃旧 `<db_id>` Redis 标记 | 跳过割接直接清空全部 Redis 或让原始/克隆实例共享同一隔离域签发 |
-| `KRD-17` 推送 `mega2` `main` 后 `repository-gates.yml` 失败 | 已推送提交留在 `main` | 追加前滚修复提交直至新 HEAD `success` 再评估建 tag | 忽略红灯建 tag 或 `--force` |
+| `KRD-01..15`, `KRD-19..60` 门禁或审查失败 | 未进入 `origin/main` 的局部改动 | 直接修改或单提交 `revert` 后重跑门禁 | 带警告或跳测往下推进 |
+| 逻辑备份还原（`pg_dump`/`pg_restore`）、PG14 及更早版本 `pg_upgrade`、`ALTER DATABASE RENAME` 或集群克隆导致 `<db_id>` 变化 | 业务库已有 `seaql_migrations` 行，新库 fail-closed（签发 ID 数为 `0`） | 按 `KRD-31` 执行维护停机排空，随后按目标实例当前环境（含显式隔离的 `MEGA_SNOWFLAKE_DOMAIN`）运行 `mega2 service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS"` 或 `docker compose --profile upgrade run --rm --no-deps mega2-snowflake-cutover service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS"`（按 KRD-31 核实历史上界，同一恢复代所有后续库附 `--join-snowflake-generation "$GENERATION"`）（同端点、库、Redis、配置及隔离域），再 `DEL` 废弃旧 `<db_id>` Redis 标记 | 跳过割接直接清空全部 Redis 或让原始/克隆实例共享同一隔离域签发 |
+| `KRD-17` 推送 `mega2` `main` 后 `repository-gates.yml` 失败 | 已推送提交留在 `main` | 仅同 SHA 的环境故障可重跑；需追加代码时中止本组，按 ER-03/10 重新登记修复与原卡关系，重审新链、重建候选镜像、重做联调和验收 | 忽略红灯建 tag 或 `--force` |
 | `KRD-17` 双仓 120s `release-gate` 窗口对端标签滞后 | 先到一方 tag 仍指向绿灯 HEAD | 补推对端同名 tag 并核验解引用后 rerun `docker.yml` 至 `success` | 删除/移动已推 tag |
-| `KRD-17` 建 tag 后因真实缺陷导致 `docker.yml` 失败 | 已发 `v${NEXT_PATCH}` 保持不可变 | 在双仓前滚修复并递增下一补丁版本重走发布 | 删改历史 tag 或将 D 标为延期 |
+| `KRD-17` 建 tag 后因真实缺陷导致 `docker.yml` 失败 | 已发 `v${NEXT_PATCH}` 保持不可变 | 本次授权终止。须另获书面授权、重审新修复链、重建候选和联调证据后按 ER-10 前滚新版本 | 删改历史 tag 或将 D 标为延期 |
 
 ---
 
@@ -24716,8 +29926,11 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 | 风险 | 影响 | 缓解 | 任务 |
 |---|---|---|---|
 | kubelet `Secret` 挂载目录为 `1777` 且 `fsGroup` 赋予 `0440` 导致启动拒起 | 极高：生产 Pod 全数崩溃 | `KRD-20` 仅校验 `..data` 解析后文件权限且明确放行 `mode & 0o027 == 0`；`KRD-32` 基于真实 `open(O_RDONLY)` 解析 `..data` 符号链接，在 K8s `0:10001 2775`/`..2026_* -> ..data -> core_key.json`（`0:10001 0440` `:ro`）正负控实证 | `KRD-20`, `KRD-32` |
-| 固定/动态 Worker 重叠，或跨 DB/克隆副本/无上下文 `init_connection` 共享前缀、还原 `<db_id>` 漂移 | 极高：Snowflake 主键碰撞或还原后意外 fail-closed 中断 | `KRD-10` 拆开 `0..=47` 与 `48..=63` 并设 `v2:<uuid>`；`KRD-24` 签发前后双检；`KRD-26` 将 `<db_id>` 扩展为端点+目录+`MEGA_SNOWFLAKE_DOMAIN`、收口 `import_repo` 并禁 1-arg 认领；`KRD-31` 交付显式 cutover 与还原/克隆恢复操作文档；`KRD-21`/`22` + `GC-11` 守卫零吞吐缺口 | `KRD-10`, `KRD-24`, `KRD-26`, `KRD-31`, `KRD-21`, `KRD-22`, `GC-11` |
-| 候选镜像未冻结、旧 Root 卷不可读、共享 Redis `FLUSHDB` 或 Compose 固定端口/项目碰撞 | 高：集成栈误连 `:latest`、升级后 Vault 打不开、并发 VER 相互清库或端口冲突 | `DEP-KRD-06` 强制 `pull_policy: never`；`KRD-29` 写访问预检与重编；`KRD-25`/`33`/`27`/`34`/`46`/`50`/`51` 统一 `x-mega2-env: &mega2-env`、Linux `network_mode: host`、OrbStack 渲染网络连通性与凭证脱敏静态奇偶门；`KRD-43`/`47` 与全案 28 处 `assert_docker_absent` 消除容器误删与传输误判；`KRD-19`/`44` 根模板；`KRD-28`/`45`/`48`/`35`/`30`/`36` 通过 `$WORKDIR/override.yml`、五项 precheck 与动态端口完全共存，彻底消除 `krd30-room`/`/tmp/krd30-*` | `DEP-KRD-06`, `KRD-29`, `KRD-25`, `KRD-43`, `KRD-47`, `KRD-33`, `KRD-27`, `KRD-34`, `KRD-46`, `KRD-50`, `KRD-51`, `KRD-19`, `KRD-44`, `KRD-28`, `KRD-45`, `KRD-48`, `KRD-35`, `KRD-30`, `KRD-36` |
+| Redis 改变 run_id，包括系统重启或 Pod 迁移 | 高：签发拒绝，服务不可用 | 禁止自动强制重建，运维按保守上界停机恢复并重验所有域成员 | `KRD-31`、`KRD-53`、`KRD-58` |
+| 固定/动态 Worker 重叠，或跨 DB/克隆副本/无上下文 `init_connection` 共享前缀、还原 `<db_id>` 漂移 | 极高：Snowflake 主键碰撞或还原后意外 fail-closed 中断 | `KRD-10` 拆开 `0..=47` 与 `48..=63` 并设 `v2:<uuid>`；`KRD-24` 签发前检查与 `KRD-42` 签发后复检；`KRD-26` 将 `<db_id>` 扩展为端点+目录+`MEGA_SNOWFLAKE_DOMAIN`、收口 `import_repo` 并禁 1-arg 认领；`KRD-31` 交付显式 cutover 与还原/克隆恢复操作文档；`KRD-21`/`22` + `GC-11` 守卫零吞吐缺口 | `KRD-10`, `KRD-24`, `KRD-26`, `KRD-56`, `KRD-31`, `KRD-21`, `KRD-22`, `GC-11` |
+| 旧栈临时切换仍读取上次配置 | 高 | 投放并核验有效配置后才执行用例，失败恢复默认 | `KRD-60` |
+| 入门示例重建与旧库恢复混用 | 高 | 双文件挂载与独立宿主冷启动、停机恢复实测 | `KRD-59` |
+| 候选镜像未冻结、旧 Root 卷不可读、共享 Redis `FLUSHDB` 或 Compose 固定端口/项目碰撞 | 高：集成栈误连 `:latest`、升级后 Vault 打不开、并发 VER 相互清库或端口冲突 | `DEP-KRD-06` 强制 `pull_policy: never`；`KRD-29` 写访问预检与重编；`KRD-25`/`33`/`53`/`54`/`60`/`27`/`34`/`46`/`50`/`51` 统一 `x-mega2-env: &mega2-env`、Linux `network_mode: host`、OrbStack 渲染网络连通性与凭证脱敏静态奇偶门；`KRD-43`/`47` 与全案 28 处 `assert_docker_absent` 消除容器误删与传输误判；`KRD-19`/`44` 根模板；`KRD-28`/`45`/`48`/`35`/`30`/`36` 通过 `$WORKDIR/override.yml`、五项 precheck 与动态端口完全共存，彻底消除 `krd30-room`/`/tmp/krd30-*` | `DEP-KRD-06`, `KRD-29`, `KRD-25`, `KRD-43`, `KRD-47`, `KRD-33`, `KRD-53`, `KRD-54`, `KRD-60`, `KRD-27`, `KRD-34`, `KRD-46`, `KRD-50`, `KRD-51`, `KRD-19`, `KRD-44`, `KRD-28`, `KRD-45`, `KRD-48`, `KRD-35`, `KRD-30`, `KRD-36` |
 | 与并发草稿 `docs/plan/plan-20261212-deploy-local.md` 争抢版本号或自指评审凭据 | 中/高：发布冲突或批准字节不可信 | `DEP-KRD-04` 发布仲裁与 `ORIGINAL_REVIEW_RECEIPT` 重锚；`KRD-17` 用外部双审报告+预批注 `REVIEWED_PLAN_BLOB_FILE`+`normative_slice` 非循环互证，并将计划文档制限缩于 `parents[0]..amend`（`M6-05`/`06`） | `DEP-KRD-04`, `KRD-17` |
 
 ---
@@ -24728,7 +29941,7 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 |---|---|---|---|
 | `/healthz` | O(1) 内存态与原子 bool 读 | `< 1ms`，零外部网络请求 | `server::` |
 | `/readyz` | `SELECT 1` + 可选 Redis `PING` | 强制 ≤ 2s 上限超时 | `server::health::` |
-| `id_generator::next_id_fenced()` | 单调 `Instant` 与原子 deadline 比较 | `< 10ns` 热路径开销，无锁判断 | `jupiter::utils::id_generator::` |
+| `id_generator::next_id_fenced()` | 完整围栏 | 相同 release 构建和工作机按 1 与 4 线程分别预热后对比原始 IdInstance 与完整围栏，原始组与围栏组使用独立子进程，交替 7 轮，每轮每组总计 10 万次成功签发，按线程数均分。预热后与轮间等待墙钟追平，排除进程启动与追平耗时，仅 release 基准执行硬断言，以总时长除以成功数取中位增量，目标不超过 1 µs/ID。包含前后双时钟、毒化、逻辑窗口与临界区，热路径零远端 IO。 | `k8s_readiness_fence_cost` |
 | 嵌套 `cgroup_mem` 探测 | 启动读 procfs 与 cgroup 祖先链文件 | 仅初始化一次 `< 2ms` | `ceres::pack::` |
 
 ---
@@ -24738,22 +29951,30 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 > **勾选时机（`X12-P2-1`）：** 本节位于 `KRD-17` 保护投影 `NORMATIVE_POST_CARDS` 内，`KRD-17` 发布门放行前以下 4 项必须全部保持 `[ ]` 未勾选；各文档更新随对应前序卡落地，本节前 3 项在 `KRD-18` 终态收口提交（`KRD-17` 之后）中勾选，第 4 项在 `KRD-18` 最终状态闭合时随 `## 完成判据` 一并勾选。
 
 - [ ] [`configuration.md`](../configuration.md) 与 [`configuration.zh.md`](../configuration.zh.md) 已同卡成对更新 `database.auto_migrate`、`vault.core_key_path`、`pack_decode_mem_size` 嵌套 cgroup 与小 Pod 下调说明、`MEGA_CACHE_DIR` 及 `log.format`。
-- [ ] [`deployment.md`](../deployment.md) 与 [`deployment.zh.md`](../deployment.zh.md) 已同卡成对更新 Unix `SIGTERM`/`143`、`service migrate` + DDL-denied 角色、Vault 单初始化者 + kubelet `..data` `0440` 配方、`/healthz`/`/readyz` + `--shutdown-readiness-delay-secs`、`terminationGracePeriodSeconds: 120`、Snowflake 预 TTL 熔断 + `KRD-26`/`31` 端点+`<db_id>`+`MEGA_SNOWFLAKE_DOMAIN` 隔离割接与还原/升级/克隆后 re-cutover 流程、`KRD-29` 宿主 `chown -R 10001:10001` 与 `KRD-32` kubelet 双层符号链接正负控、`KRD-25`/`43`/`47`/`33`/`27`/`34`/`46`/`50`/`51`/`52` 五份 Compose `find -uid 0` 卷迁移与平台作用域文档、`&mega2-env` + Linux `network_mode: host`/OrbStack 共享渲染网络静态奇偶门、`KRD-19`/`44` 根模板、`KRD-28`/`45`/`48`/`35`/`30`/`36` 共存测试 Compose 房间契约、`@sha256:` 多架构 digest 部署。
-- [ ] [`config/config.toml`](../../config/config.toml)、[`config/config-review.toml`](../../config/config-review.toml)、[`docs/errors.md`](../errors.md)、[`docs/refactoring/integration.md`](../refactoring/integration.md) 与 [`README.md`](../../README.md) 已同步。
+- [ ] [`deployment.md`](../deployment.md) 与 [`deployment.zh.md`](../deployment.zh.md) 已同卡成对更新 Unix `SIGTERM`/`143`、`service migrate` + DDL-denied 角色、Vault 单初始化者 + kubelet `..data` `0440` 配方、`/healthz`/`/readyz` + `--shutdown-readiness-delay-secs`、`terminationGracePeriodSeconds` 动态下界（默认示例 120 秒）、Snowflake 预 TTL 熔断 + `KRD-26`/`31` 端点+`<db_id>`+`MEGA_SNOWFLAKE_DOMAIN` 隔离割接与还原/升级/克隆后 re-cutover 流程、`KRD-29` 宿主 `chown -R 10001:10001` 与 `KRD-32` kubelet 双层符号链接正负控、`KRD-25`/`43`/`47`/`33`/`53`/`54`/`60`/`27`/`34`/`46`/`50`/`51`/`52`/`59` 六份 Compose 按 UID 0 匹配（测试工具用 `-user 0`） 卷迁移与平台作用域文档、`&mega2-env` + Linux `network_mode: host`/OrbStack 共享渲染网络静态奇偶门、`KRD-19`/`44` 根模板、`KRD-28`/`45`/`48`/`35`/`30`/`36` 共存测试 Compose 房间契约、`@sha256:` 多架构 digest 部署。 `quick-start.md`、`quick-start.zh.md`、`recipes.md`、`recipes.zh.md` 持久化和清理承诺同卡对齐并留存冷启动及恢复证据。
+- [ ] [`config/config.toml`](../../config/config.toml)、[`config/config-review.toml`](../../config/config-review.toml)、[`docs/errors.md`](../errors.md)、[`docs/refactoring/integration.md`](../refactoring/integration.md) 与 [`README.md`](../../README.md) 已同步。 同步核对 `docs/errors.en.md`、`README.zh.md`、`docs/{user-guide,manual/monorepo-init}.{md,zh.md}`、`docs/deploy-trunk.md`、`docs/deploy-trunk.en.md`、`docs/refactoring/{vault,config}.md`。
 - [ ] [`plan-status.md`](plan-status.md) 与 [`README.md`](README.md) 已同步本计划最终状态，依赖写到 `DEP-KRD-06`，延后项写到 `DEFER-KRD-04`。
 
 ---
 
 ## 实施证据汇总
 
+R58 双审（2026-12-16 15:19:21 UTC）。Codex 作为执行责任人接受 Claude Code 提出的五项 P2，并按下列要求核验。M58-01、U58-01 在 KRD-16、KUI-12 签名前分别对暂存正文执行下游的 `krd16_table` 和 `release_audit_projection`，记录退出码及错序、表头和结论负控。M58-02 在 KRD-18 签名前复核 KRD-17 的 C/D 记录与两仓最新质量门和镜像工作流的 run ID、attempt、覆盖 SHA 和四份镜像摘要。M58-03、U58-02 按各卡必需路径表逐文件核验，KRD-16、17 和 KUI-12、13 均登记 `docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/plan-status.md`、`docs/plan/README.md`，KRD-17 另交付两仓人工发布说明，KRD-33 同步 `docs/deployment.zh.md` 与 `docs/deployment.md`。
+
+Codex 作为执行责任人接受 Codex 独立复审的六项仓级 P2。两仓 M58-01/02、U58-01/02 在每次写证据时禁用 Setext 标题，核对表头、分隔行与数据行的首尾各一个分隔符和列数，另测重复边界与错误标题。M58-03 逐项核对 KRD-16 的实测输入、命令、工作量与成功结果，拒绝待定、失败和零工作量，人工核验①及⑥的兼容性论证。U58-03 封存 DEP-KUI-02 原始提交、run ID 和 attempt，KUI-14 查询前逐字段与封存交接比对。
+
+R57 复核（2026-12-16 15:07:34 UTC）。两仓收口前须核验单一父章节和本卡未决模板。KRD-17 与 KUI-13 的签名链负控各从已通过的临时副本或只读返回值副本出发，每次只改变一个父提交、主题、签名、末尾 DCO、联调链、摘要、卡头、行集合、生命周期或冻结树，另模拟未提交与额外暂存，逐项记录构造、预期拒绝点、实际退出码，绝不改写真实引用。KUI-12 签名前以 KUI-13 的 `release_audit_projection` 核对暂存计划。
+
+R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属说明移出文档栏，KRD-49 见 KRD-14，KRD-46、50、51 见 KRD-52，KRD-48 见 KRD-30，KUI-15 见 KUI-29。KRD-36、16、17 和 KUI-12 随卡逐文件登记。M56-02 明确静态门留证方式，M56-03、U56-04 实测 `timeout` 正常退出 0、超时 124。M56-04 与 Codex M56-01 按原始标题识别，拒绝注释干扰。Claude Code U56-02、03 更正审批和回滚说明。Codex X56-02 归一化后复核终态归属，U56-02 拆分 KUI-14 两项版本验证。
+
 > 全部 `PLAN_BASE` / `CARD_BASE`、测试计数、SHA-256、提交 SHA、tag、Release URL、A–D 门、全局继承门、`KRD-16` 7 表面书面审计记录与仓外 `APPROVED_REVIEW_RECEIPT` / `CLAUDE_REVIEW_REPORT` / `CODEX_REVIEW_REPORT` / `REVIEWED_PLAN_BLOB_FILE` / 可选 `ORIGINAL_REVIEW_RECEIPT` 重锚凭据摘要均写入本节（严禁仓内新建外部证据文件）。
-> - `PLAN_BASE`：待开工（`v0.33`，`2026-12-15 05:09:39 UTC`，待 R33 独立双审；通过并执行纯计划落地提交后冻结）。若因 `DEP-KRD-04` 在保持保护投影不变前提下 rebase，须将 `PLAN_BASE` 重锚为 rebase 后计划落地提交并在仓外 `APPROVED_REVIEW_RECEIPT["mega2"]` 记录 `rebased_from_plan_base` 及 `ORIGINAL_REVIEW_RECEIPT`。
-> - `REVIEWED_PLAN_BLOB_SHA256` / `MEGAUI_REVIEWED_PLAN_BLOB_SHA256`：待开工（双 64-hex，预批注冻结的 `v0.33` 双计划字节 SHA-256，由互异的 R33 `CLAUDE_REVIEW_REPORT` 与 `CODEX_REVIEW_REPORT` 在逐行与全文折叠后均精确唯一声明一次）。
-> - `NORMATIVE_SLICE_SHA256`：待开工（64-hex，经六段单射标签化保护投影 `canonicalize_protected_plan` 规范化后的计划保护投影 SHA-256：带 `TEXT:`/`CHECKBOX:`/`LIFECYCLE:` 行标记与字节长度定界，锁定第 0 字节起到 `## 评审结论与修订记录`、`## 已决议设计决策..## 任务卡`、`## 测试矩阵..## 实施证据汇总`［含 `## 兼容与文档收口`］及 `## 非目标与延后项..## 完成判据` 逐字节不变；仅卡片区与 `## 完成判据..EOF` 非代码块内按 CommonMark `0..3` 空格规则放行 `[ ]`/`[x]`/`[X]` 勾选框（`-` 后至少一个空白并以 `CHECKBOX:<len>:<prefix>\x00<suffix>` 长度定界），`## 兼容与文档收口` 锁定至 `KRD-17` 后于 `KRD-18` 绑定 `MEGA2_RELEASE_SHA` 勾选，卡片区另放行 8 组文档化合法 `Lifecycle / Acceptance`）。
+> - `PLAN_BASE`：双审通过，签名落地并核验后在首卡回填。若因 `DEP-KRD-04` 在保持保护投影不变前提下 rebase，须将 `PLAN_BASE` 重锚为 rebase 后计划落地提交并在仓外 `APPROVED_REVIEW_RECEIPT["mega2"]` 记录 `rebased_from_plan_base` 及 `ORIGINAL_REVIEW_RECEIPT`。 KRD-36 后重锚依 `DEP-KRD-04` 重做联调与交接，禁止沿用旧封签。
+> - `REVIEWED_PLAN_BLOB_SHA256` / `MEGAUI_REVIEWED_PLAN_BLOB_SHA256`：`83dd97acebc7c81c237603d7b18e2921e43e2864b489bcc6e793f4810e574eef` / `9908fbc4a1b221c92a09afbf4f76435e1c242e6959f066f1235cc8fac87304ff`（双 64-hex，预批注冻结的 `v0.58` 双计划字节 SHA-256，由互异的 R58 `CLAUDE_REVIEW_REPORT` 与 `CODEX_REVIEW_REPORT` 在逐行与全文折叠后均精确唯一声明一次）。
+> - `NORMATIVE_SLICE_SHA256`：`419782ce472d1a6bb8b33cd6957247432cd8be976419ba85e5c2051ea0c3af0d`（64-hex，经六段单射标签化保护投影 `canonicalize_protected_plan` 规范化后的计划保护投影 SHA-256：带 `TEXT:`/`CHECKBOX:`/`LIFECYCLE:` 行标记与字节长度定界，锁定第 0 字节起到 `## 评审结论与修订记录`、`## 已决议设计决策..## 任务卡`、`## 测试矩阵..## 实施证据汇总`［含 `## 兼容与文档收口`］及 `## 非目标与延后项..## 完成判据` 逐字节不变；仅卡片区与 `## 完成判据..EOF` 非代码块内按 CommonMark `0..3` 空格规则放行 `[ ]`/`[x]`/`[X]` 勾选框（`-` 后至少一个空白并以 `CHECKBOX:<len>:<prefix>\x00<suffix>` 长度定界），`## 兼容与文档收口` 锁定至 `KRD-17` 后于 `KRD-18` 绑定 `MEGA2_RELEASE_SHA` 勾选，卡片区另放行 8 组文档化合法 `Lifecycle / Acceptance`）。
 > - `EXPECTED_PLAN_BLOB_SHA256`：待开工（64-hex，绑定落地权威计划 blob）。
-> - `APPROVED_REVIEW_RECEIPT`：待开工（须位于双仓工作树目录之外，包含 `claude_verdict` / `codex_verdict` / `p0: 0` / `p1: 0` / `review_round` / 绝对路径 `claude_report_path` / `claude_report_sha256` / 绝对路径 `codex_report_path` / `codex_report_sha256` 与嵌套 `mega2` / `megaui` 子记录［前置各含 `plan_blob_sha256` / `reviewed_plan_blob_sha256` / `normative_slice_sha256` / 绝对双仓外 `reviewed_plan_blob_path` / `plan_base` / 可选 `rebased_from_plan_base` + `original_receipt_path` + `original_receipt_sha256` / `amendment_sha`］）。
-> - `PLAN_AMENDMENT_SHA`：空（可选；若设置则必须是 `PLAN_BASE` 与 `HEAD` 之间单父、`parents[0]..amend` 仅改三份计划文档且不触动 `deploy-local` 账本行及 `normative_slice` 的 40-hex 祖先，并与收据 `amendment_sha` 匹配）。
-> - **前序卡、终态行证据格式与双向跨仓交接约定（`X14-03`..`X18-04`/`M17-01`..`M18-02`）：** `### 任务卡推进证据表` 仅接受经反引号隔离/HTML5 `<!-->` / `<!--->` / `--!?>` 及表行 `<!--` 禁令 `strip_unfenced_html_comments` 后精确 1 张 7 列表且每行首尾严格带 `|`；前序 51 卡与终态 `KRD-18` 的 `卡内 VER` 须为封闭非空 `;` 分隔结构化格式 `PASS (exit=0): <结构化项; ...>`，`ER-05 Review` 须为 `PASS (P0=0, P1=0[, P2=<n>])[: <结构化项; ...>]`，`ER-06`（仅指定 21 项无文档卡放行 `N/A`，`KRD-06`/`26` 须登记实际文档）与 `C/D` 列须由 `check_er06_cd_cell` 通过（入口 `NFKC`/全角斜杠先归约、拒全角/不适用/无别名、`<100%` 百分比、`0 tests run`、英文词数/前缀后缀/链式比率及 `PASS (exit=0):` 剥离；仅 `KRD-18` 终态行第 7 列放行 `自身按例外记 remote-pending`，第 6 列须为 `终态 4 文档闭合` 或 `PASS (exit=0): ...`）；`DEP-KRD-06` 与 `KRD-36` 联调须在 Compose 启动前核验仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256`、`governance_commit` 与同胞 `megaui` 31 笔线性单父有序签名链，每轮 Compose 均实时校验运行容器 `.Image`/OCI 标签，`KRD-36 VER2..5` 入口先判安全路径/拒符号链接/输入别名并吊销既有 `DEP_KRD_05_HANDOFF_FILE` 与当前/后续阶段及历史 owned 暂存后再校 `KRD36_RUN_ID`，`VER6` 入口先核安路径并吊销旧封签再校 `KRD36_RUN_ID`、`type+==` 判等各阶段回执并校验全 49 笔（`KRD-01..15,19..52`）线性签名链与唯一 `### 任务卡推进证据表`（禁全类 HTML 标签/PI/声明、唯一反引号 ID、48 前序 SHA+`KRD-36` `self-commit` 与封闭 `_DOC_EVIDENCE_RE` 路径+`_CD_AFFIRM_RE` 肯定式证据校验）后原子封签 `DEP_KRD_05_HANDOFF_FILE` 供 `../megaui` `KUI-12`/`KUI-13` 核验。
+> - `APPROVED_REVIEW_RECEIPT`：待开工（须位于双仓工作树目录之外，包含 `claude_verdict` / `codex_verdict` / `p0: 0` / `p1: 0` / `review_round` / 绝对路径 `claude_report_path` / `claude_report_sha256` / 绝对路径 `codex_report_path` / `codex_report_sha256` 与嵌套 `mega2` / `megaui` 子记录［前置各含 `plan_blob_sha256` / `reviewed_plan_blob_sha256` / `normative_slice_sha256` / 绝对双仓外 `reviewed_plan_blob_path` / `plan_base` / 可选 `rebased_from_plan_base` + `original_receipt_path` + `original_receipt_sha256`］）。
+> - `PLAN_AMENDMENT_SHA`：本次必须为空。
+> - **前序卡、终态行证据格式与双向跨仓交接约定（`X14-03`..`X18-04`/`M17-01`..`M18-02`）：** `### 任务卡推进证据表` 仅接受经反引号隔离/HTML5 `<!-->` / `<!--->` / `--!?>` 及表行 `<!--` 禁令 `strip_unfenced_html_comments` 后精确 1 张 7 列表且每行首尾严格带 `|`；前序 59 卡与终态 `KRD-18` 的 `卡内 VER` 须为封闭非空 `;` 分隔结构化格式 `PASS (exit=0): <结构化项; ...>`，`ER-05 Review` 须为 `PASS (P0=0, P1=0[, P2=<n>])[: <结构化项; ...>]`，`ER-06`（仅指定 11 项无文档卡放行 `N/A`，`KRD-06`/`26` 须登记实际文档）与 `C/D` 列须由 `check_er06_cd_cell` 通过（入口 `NFKC`/全角斜杠先归约、拒全角/不适用/无别名、`<100%` 百分比、`0 tests run`、英文词数/前缀后缀/链式比率及 `PASS (exit=0):` 剥离；仅 `KRD-18` 终态行第 7 列放行 `自身按例外记 remote-pending`，第 6 列须为 `终态 3 文档闭合` 或 `PASS (exit=0): ...`）；`DEP-KRD-06` 与 `KRD-36` 联调须在 Compose 启动前核验仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256`、`governance_commit` 与同胞 `megaui` 33 笔线性单父有序签名链，每轮 Compose 均实时校验运行容器 `.Image`/OCI 标签，`KRD-36 VER2..5` 入口先判安全路径/拒符号链接/输入别名并吊销既有 `DEP_KRD_05_HANDOFF_FILE` 与当前/后续阶段及历史 owned 暂存后再校 `KRD36_RUN_ID`，`VER6` 入口先核安路径并吊销旧封签再校 `KRD36_RUN_ID`、`type+==` 判等各阶段回执并校验全 57 笔（`KRD-01..15,19..60`）线性签名链与唯一 `### 任务卡推进证据表`（禁全类 HTML 标签/PI/声明、唯一反引号 ID、56 前序 SHA+`KRD-36` `self-commit` 与封闭 `_DOC_EVIDENCE_RE` 路径+`_CD_AFFIRM_RE` 肯定式证据校验）后原子封签 `DEP_KRD_05_HANDOFF_FILE` 供 `../megaui` `KUI-12`/`KUI-13` 核验。
 
 ### 任务卡推进证据表
 
@@ -24767,7 +29988,7 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 | `KRD-38` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-20` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-05` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
-| `KRD-39` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
+| `KRD-39` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-23` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-06` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-40` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
@@ -24775,42 +29996,50 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 | `KRD-08` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
 | `KRD-09` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-10` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-55` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-21` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
 | `KRD-22` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
 | `KRD-24` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-42` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-26` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-56` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-31` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-11` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
-| `KRD-12` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
+| `KRD-12` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-13` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
 | `KRD-14` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
-| `KRD-49` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A`（文档见 `KRD-14`） | 继承 `KRD-17` |
+| `KRD-49` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
 | `KRD-15` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
-| `KRD-41` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A`（文档见 `KRD-15`） | 继承 `KRD-17` |
-| `KRD-29` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A`（文档见 `KRD-32`） | 继承 `KRD-17` |
+| `KRD-41` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-57` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-58` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-29` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-32` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
-| `KRD-25` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A`（文档见 `KRD-33`） | 继承 `KRD-17` |
-| `KRD-43` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A`（文档见 `KRD-33`） | 继承 `KRD-17` |
+| `KRD-25` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-43` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-47` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
 | `KRD-33` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
-| `KRD-27` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A`（文档见 `KRD-34`） | 继承 `KRD-17` |
+| `KRD-53` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-54` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-60` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-27` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-34` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
-| `KRD-46` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A`（文档见 `KRD-51`） | 继承 `KRD-17` |
-| `KRD-50` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A`（文档见 `KRD-51`） | 继承 `KRD-17` |
-| `KRD-51` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A`（文档见 `KRD-52`） | 继承 `KRD-17` |
+| `KRD-46` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
+| `KRD-50` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
+| `KRD-51` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
 | `KRD-52` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-59` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-19` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-44` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
-| `KRD-28` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A`（见 `KRD-30`） | 继承 `KRD-17` |
-| `KRD-45` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A`（见 `KRD-30`） | 继承 `KRD-17` |
-| `KRD-48` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A`（见 `KRD-30`） | 继承 `KRD-17` |
-| `KRD-35` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A`（见 `KRD-30`） | 继承 `KRD-17` |
+| `KRD-28` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-45` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-48` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
+| `KRD-35` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-30` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
-| `KRD-36` | `pending` / `空` | 待定 | 待执行 | 待定 | 移交账本（`DEP-KRD-05`） | 继承 `KRD-17` |
-| `KRD-16` | `pending` / `空` | 待定 | 待执行 | 待定 | 见下方 7 表面表 | 继承 `KRD-17` |
-| `KRD-17` | `pending` / `空` | 待定 | 待执行 | 待定 | 双仓人工 Release | 待定（非延后必过） |
-| `KRD-18` | `pending` / `空` | 待定 | 待执行 | 待定 | 终态 4 文档闭合 | 自身按例外记 `remote-pending` |
+| `KRD-36` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-16` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-17` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 待定（非延后必过） |
+| `KRD-18` | `pending` / `空` | 待定 | 待执行 | 待定 | 终态 3 文档闭合 | 自身按例外记 `remote-pending` |
 
 ### `KRD-16` 7 表面发版前书面兼容审计表
 
@@ -24820,9 +30049,9 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 | ② 优雅停机信号与完整排空预算兼容 | 待 `KRD-16` 实测填写 | 待定 |
 | ③ 健康探针与路由/鉴权隔离 | 待 `KRD-16` 实测填写 | 待定 |
 | ④ Vault 只读 `0440` `..data` 符号链接 / SSH Key 单机启动兼容 | 待 `KRD-16` 实测填写 | 待定 |
-| ⑤ 容器构建、5 份 Root 卷迁移 Compose 栈、显式 `-e` cutover、共存测试栈与 WS 拒绝联调兼容 | 待 `KRD-16` 实测填写 | 待定 |
+| ⑤ 容器构建、6 份 Root 卷迁移 Compose 栈、显式 `-e` cutover、共存测试栈与 WS 拒绝联调兼容 | 待 `KRD-16` 实测填写 | 待定 |
 | ⑥ `tower-sessions` 移除、`SecretString` 与全仓端点+`<db_id>`+`domain` Snowflake 围栏兼容 | 待 `KRD-16` 实测填写 | 待定 |
-| ⑦ 成对文档、链接门、`../megaui`（34 卡）与 `DEP-KRD-04` 边界对齐 | 待 `KRD-16` 实测填写 | 待定 |
+| ⑦ 成对文档、链接门、`../megaui`（36 卡）与 `DEP-KRD-04` 边界对齐 | 待 `KRD-16` 实测填写 | 待定 |
 
 ---
 
@@ -24830,7 +30059,7 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 Result 只允许 `PASS` 或 `FAIL`。`FAIL` 必须列出 P0/P1 条目并在下一轮复审关闭；P2 可由具名责任人书面接受为 residual risk，但不改变本轮 `FAIL` 记录（ER-05）。
 
-活动轮强类型行格式（固定 6 列，无额外自由文本；`P2` 计数取该评审报告 L1+L2 之和，为 0 写 `P2=0`，非零写 `P2=<n> (accepted by <owner>)`，动词限 `accepted`/`closed`/`fixed` 且 `<owner>` 限 `[A-Za-z0-9_.-]+`）：Round 为 `R33（Claude Code）` 或 `R33（Codex）`，Scope 为 `frozen v0.33 (mega2 + megaui + 5 ledgers)`，Result 为 `PASS`，P0/P1 为 `P0=0, P1=0`，P2 处置按前述格式，Evidence 为 `mega2_sha=<64-hex>; megaui_sha=<64-hex>; report_sha=<64-hex>`。
+活动轮强类型行格式（固定 6 列，无额外自由文本；`P2` 计数取该评审报告 L1+L2 之和，为 0 写 `P2=0`，非零写 `P2=<n> (accepted by <owner>)`，动词限 `accepted`/`closed`/`fixed` 且 `<owner>` 限 `[A-Za-z0-9_.-]+`）：Round 为 `R58（Claude Code）` 或 `R58（Codex）`，Scope 为 `frozen v0.58 (mega2 + megaui + 5 ledgers)`，Result 为 `PASS`，P0/P1 为 `P0=0, P1=0`，P2 处置按前述格式，Evidence 为 `mega2_sha=<64-hex>; megaui_sha=<64-hex>; report_sha=<64-hex>`。
 
 | Round | Scope | Result | P0/P1 | P2 处置 | Evidence |
 |---|---|---|---|---|---|
@@ -24890,8 +30119,65 @@ Result 只允许 `PASS` 或 `FAIL`。`FAIL` 必须列出 P0/P1 条目并在下�
 | R21（Claude Code） | 双计划 v0.21 + 账本（`KRD-01..52`、`KUI-01..34`） | `PASS` | mega2 P0=0, P1=0（`PASS`，单侧不解除 `DEP-KRD-03`）；megaui P0=0, P1=0（`PASS`）；两侧 P2 均在 `v0.22` 闭环 | 含 `X21-P2-1..3`、`M21-P2-1` 与 `N-1..N-7`（mega2 P2=4 / megaui P2=3），全部已于 `v0.22`（`2026-12-14 15:46:49 UTC`）一并响应闭环 | 本地双计划 v0.21 独立 R21 复审（mega2 SHA-256 `6a15e7686c7273729ed1f4a0bd502422705aa92500271ee9b827fdf24c194eb9`，megaui SHA-256 `9231f727a97f67ea77e482e4b2320385d146a4ade43ebc8de49edccefc729241`）；报告 `r21-claude-review.md`（SHA-256 `07b2641bf70f9ffe8742b02c8f23b1db2b51a64c0b40ed9eae8a34b7fc6676b3`） |
 | R20（Codex） | 双计划 v0.20 + 账本（`KRD-01..52`、`KUI-01..34`） | `FAIL` | mega2 P0=0, P1=4（`X20-01..03`、`M20-01`）；megaui P0=0, P1=3（`X20-01..03`）；已于 `v0.21` 全量闭环 | 含 `X20-04..06`、`M20-02..03`、`U20-01`（mega2 P2=5 / megaui P2=4），全部已于 `v0.21`（`2026-12-13 18:47:15 UTC`）同步闭环 | 本地双计划 v0.20 独立 R20 复审（mega2 SHA-256 `23b888ebdbe569c18a9039d0683e990025659739850b6cc88304cb0daff24546`，megaui SHA-256 `2e09b246a3a1a30a64ab3302fffa77e5a516d02479d5d82b608331ecffce3e4c`）；报告 `r20-codex-review.md`（SHA-256 `ef92b906e61194a65aeffc52d0c3862f985bd660f2fff22f8e5645d089edc700`） |
 | R20（Claude Code） | 双计划 v0.20 + 账本（`KRD-01..52`、`KUI-01..34`） | `PASS` | mega2 P0=0, P1=0（`PASS`，单侧不解除 `DEP-KRD-03`）；megaui P0=0, P1=0（`PASS`）；real-libra / GC-11 / 脚本全绿 | 含 `X20-P2-1..3`、`M20-P2-1` 与 `N-1..N-7`（mega2 P2=4 / megaui P2=3），全部已于 `v0.21`（`2026-12-13 18:47:15 UTC`）一并响应闭环 | 本地双计划 v0.20 独立 R20 复审（mega2 SHA-256 `23b888ebdbe569c18a9039d0683e990025659739850b6cc88304cb0daff24546`，megaui SHA-256 `2e09b246a3a1a30a64ab3302fffa77e5a516d02479d5d82b608331ecffce3e4c`）；报告 `r20-claude-review.md`（SHA-256 `60dabe7f9ca46a54fc9dbf8ae3c92ef3eb9ff8189bb81d8732b97e69cb8a5c88`） |
+| R29（Claude Code） | 双计划 v0.29 | 原始报告未核验 | 不追记数值 | 见 v0.30 修订记录 | 历史索引，不用作开工凭据 |
+| R29（Codex） | 双计划 v0.29 | 原始报告未核验 | 不追记数值 | 见 v0.30 修订记录 | 历史索引，不用作开工凭据 |
+| R30（Claude Code） | 双计划 v0.30 | 原始报告未核验 | 不追记数值 | 见 v0.31 修订记录 | 历史索引，不用作开工凭据 |
+| R30（Codex） | 双计划 v0.30 | 原始报告未核验 | 不追记数值 | 见 v0.31 修订记录 | 历史索引，不用作开工凭据 |
+| R31（Claude Code） | 双计划 v0.31 | 原始报告未核验 | 不追记数值 | 见 v0.32 修订记录 | 历史索引，不用作开工凭据 |
+| R31（Codex） | 双计划 v0.31 | 原始报告未核验 | 不追记数值 | 见 v0.32 修订记录 | 历史索引，不用作开工凭据 |
+| R32（Claude Code） | 双计划 v0.32 | 原始报告未核验 | 不追记数值 | 见 v0.33 修订记录 | 历史索引，不用作开工凭据 |
+| R32（Codex） | 双计划 v0.32 | 原始报告未核验 | 不追记数值 | 见 v0.33 修订记录 | 历史索引，不用作开工凭据 |
+| R33（Claude Code） | 双计划 v0.33 | 原始报告未核验 | 不追记数值 | v0.33 落地提交摘要记载通过，原报告未随仓库提供 | 历史索引，不用作开工凭据 |
+| R33（Codex） | 双计划 v0.33 | 原始报告未核验 | 不追记数值 | v0.33 落地提交摘要记载通过，原报告未随仓库提供 | 历史索引，不用作开工凭据 |
+| R34（Claude Code） | 双仓 v0.34 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=1, P2=7)；megaui Verdict: FAIL (P0=0, P1=1, P2=7) | 见 v0.35 修订 | mega2_sha=203a932964a2412a1da8e1ba799d2f302b3bda0496aac4231d4c8b1932773102; megaui_sha=70837c5bc7668e3e207f4fb479b3975456baa9f1e20d129b0cbd91cb55087e94; report_sha=8effddb792ea08d6931c4f3aa556285a66d083db3e890f6599f9aa8b799dc19c |
+| R34（Codex） | 双仓 v0.34 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=5, P2=2)；megaui Verdict: FAIL (P0=0, P1=7, P2=3) | 见 v0.35 修订 | mega2_sha=203a932964a2412a1da8e1ba799d2f302b3bda0496aac4231d4c8b1932773102; megaui_sha=70837c5bc7668e3e207f4fb479b3975456baa9f1e20d129b0cbd91cb55087e94; report_sha=4d71303b0b3a4dcfe0fbad49cf19bc6ad90b4ee05de851450b2ef3c3fc981d3e |
+| R35（Claude Code） | 双仓 v0.35 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=1, P2=5)；megaui Verdict: PASS (P0=0, P1=0, P2=3) | 见 v0.36 修订 | mega2_sha=4eb72f15002f46fbfc292830f31e8b77367f46661924871b5557f3db80764640; megaui_sha=7ed5880144d4c21ce0dda52c670d51f3c140fd9ad7409fc43223569db1e1ad8e; report_sha=f9f6901fd5139ae2b2ff0ea0a59eb68f45f73d2f8c0bed738fb5b6b0f6d625c5 |
+| R35（Codex） | 双仓 v0.35 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=3, P2=2)；megaui Verdict: FAIL (P0=0, P1=2, P2=2) | 见 v0.36 修订 | mega2_sha=4eb72f15002f46fbfc292830f31e8b77367f46661924871b5557f3db80764640; megaui_sha=7ed5880144d4c21ce0dda52c670d51f3c140fd9ad7409fc43223569db1e1ad8e; report_sha=0eaaded7d1e9474563da359e6269f37814838ff163787d69d9ba5a6cc8124bb3 |
+| R36（Claude Code） | 双仓 v0.36 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=3, P2=3)；megaui Verdict: PASS (P0=0, P1=0, P2=1) | 见 v0.37 修订 | mega2_sha=fb73b78e54156afad3e20d28ca98504ca9591407a1c35240b309408ef46735d2; megaui_sha=4be7c430f10f2fb43ea80687ff909a208848f55e8198c5a8290c9285e783c695; report_sha=4f93c8246679627eed6b70b5bc36b4fbac583bafde4adcb895164e8db3319d66 |
+| R36（Codex） | 双仓 v0.36 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=1, P2=3)；megaui Verdict: FAIL (P0=0, P1=1, P2=3) | 见 v0.37 修订 | mega2_sha=fb73b78e54156afad3e20d28ca98504ca9591407a1c35240b309408ef46735d2; megaui_sha=4be7c430f10f2fb43ea80687ff909a208848f55e8198c5a8290c9285e783c695; report_sha=54d3075500f11da55f06cc0c746d46b3789f1d92ff8b5fb50dff9dc96567b9c8 |
+| R37（Claude Code） | 双仓 v0.37 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=1, P2=5)；megaui Verdict: PASS (P0=0, P1=0, P2=3) | 见 v0.38 修订 | mega2_sha=3a63c1cf58fb0f9d7dfdf37129b5ee1f0b6f7fc2c3f3909e7343f82e3dd02180; megaui_sha=e21c098646403ff63897d06f5cb43aa3d43978fb298ded1950015eec67fba094; report_sha=d08b8e2789ad97d55f92f4838c3e95964b7374dd62ec45292b190f0d3be79da8 |
+| R37（Codex） | 双仓 v0.37 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=4, P2=3)；megaui Verdict: FAIL (P0=0, P1=3, P2=1) | 见 v0.38 修订 | mega2_sha=3a63c1cf58fb0f9d7dfdf37129b5ee1f0b6f7fc2c3f3909e7343f82e3dd02180; megaui_sha=e21c098646403ff63897d06f5cb43aa3d43978fb298ded1950015eec67fba094; report_sha=39b9d5dcd75c28b889774b0a761991a0d1f67e0c87786e4eebc1b627394253fe |
+| R38（Claude Code） | 双仓 v0.38 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=2, P2=9)；megaui Verdict: PASS (P0=0, P1=0, P2=5) | 见 v0.39 修订 | mega2_sha=cb095fe6da8ab04cf1c1e07b9f05fce543a89c0222873e8b89e29c2f376fe380; megaui_sha=d86768f4161f8cda67bf2c8151bf5fedfaa07ff777deaf54052c80ad007cc9fb; report_sha=0a2a95242c6c5a760683167766b72b7f7f8741e0dc8f99c957d1075ec30b093a |
+| R38（Codex） | 双仓 v0.38 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=5, P2=2)；megaui Verdict: FAIL (P0=0, P1=4, P2=2) | 见 v0.39 修订 | mega2_sha=cb095fe6da8ab04cf1c1e07b9f05fce543a89c0222873e8b89e29c2f376fe380; megaui_sha=d86768f4161f8cda67bf2c8151bf5fedfaa07ff777deaf54052c80ad007cc9fb; report_sha=fff5d63e2095eef56695549c4bb6ef4f9d7889519fc449fbf865f04c76e05d9e |
+| R39（Claude Code） | 双仓 v0.39 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=3, P2=5)；megaui Verdict: FAIL (P0=0, P1=1, P2=3) | 见 v0.40 修订 | mega2_sha=2a430e28bc339bd0163967b1685de0fedd05ce560e2bb55cf3a5e0122a96ebc6; megaui_sha=6085f0e9602776dde8251dac17938bd4b3d3a22fc3abb2c564e0177ba6f60214; report_sha=7098bc6757f4ea2de3b304c5649a4c4409d45abc7aed2b46beea4def244b7380 |
+| R39（Codex） | 双仓 v0.39 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=4, P2=3)；megaui Verdict: FAIL (P0=0, P1=2, P2=3) | 见 v0.40 修订 | mega2_sha=2a430e28bc339bd0163967b1685de0fedd05ce560e2bb55cf3a5e0122a96ebc6; megaui_sha=6085f0e9602776dde8251dac17938bd4b3d3a22fc3abb2c564e0177ba6f60214; report_sha=9872c31d3406a1e89693782a6c8927924777facbf9622ea9b0a9cb2dcdf15e15 |
+| R40（Claude Code） | 双仓 v0.40 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=2, P2=6)；megaui Verdict: PASS (P0=0, P1=0, P2=4) | 见 v0.41 修订 | mega2_sha=18ae68205317bc6595eaf077c51b326f6ed2fcf3db428c57cb6b3566c89b42e9; megaui_sha=e744b2c9294bf65dd7e712f14d9043cc07d88e1069eb908bd9b38a1d4aaf620e; report_sha=d80b806a73b47dbca0cfbaa60478472b45d570071c4407f556650c7888e61637 |
+| R40（Codex） | 双仓 v0.40 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=2, P2=2)；megaui Verdict: FAIL (P0=0, P1=1, P2=2) | 见 v0.41 修订 | mega2_sha=18ae68205317bc6595eaf077c51b326f6ed2fcf3db428c57cb6b3566c89b42e9; megaui_sha=e744b2c9294bf65dd7e712f14d9043cc07d88e1069eb908bd9b38a1d4aaf620e; report_sha=414daf6dd63a6477d47132871a333921318dd6efe799f3465d02ae6296462dd0 |
+| R41（Claude Code） | 双仓 v0.41 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=2, P2=5)；megaui Verdict: FAIL (P0=0, P1=1, P2=2) | 见 v0.42 修订 | mega2_sha=7fd0defa5dac8f7702bc83f66d670740e2fcb52eb50105c0d2ff13bf0e380bbd; megaui_sha=bb92fb5035cf6edb73520915ded5e0debca8fa851cd5709cb161455365a464ff; report_sha=cf996563c99c92d042ea342c21d33c0bdb261ce6e8bc1d388a6234bd70fa604c |
+| R41（Codex） | 双仓 v0.41 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=1, P2=2)；megaui Verdict: FAIL (P0=0, P1=1, P2=2) | 见 v0.42 修订 | mega2_sha=7fd0defa5dac8f7702bc83f66d670740e2fcb52eb50105c0d2ff13bf0e380bbd; megaui_sha=bb92fb5035cf6edb73520915ded5e0debca8fa851cd5709cb161455365a464ff; report_sha=bea4773e722bc29531301909d3e19007bafb505426f06e061f4e6828499f8951 |
+| R42（Claude Code） | 双仓 v0.42 和 5 账本 | PASS | mega2 Verdict: PASS (P0=0, P1=0, P2=4)；megaui Verdict: PASS (P0=0, P1=0, P2=4) | 见 v0.43 修订 | mega2_sha=53b2e84087193188021e9f3d01620dee650b35faf58be6a6951526b53c581960; megaui_sha=12244df765f47878de7cb6c8bd1baab2412570b7f216bf0c35bb0f8973100f97; report_sha=0808a6a0861cf58d6da0ee612ad981af334b26ce631c5ba3145e66fceb1fe6ac |
+| R42（Codex） | 双仓 v0.42 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=1, P2=1)；megaui Verdict: FAIL (P0=0, P1=2, P2=1) | 见 v0.43 修订 | mega2_sha=53b2e84087193188021e9f3d01620dee650b35faf58be6a6951526b53c581960; megaui_sha=12244df765f47878de7cb6c8bd1baab2412570b7f216bf0c35bb0f8973100f97; report_sha=788cd10bb6badb1893453a129d4e6789afe13180055851a91f455b70fd9f5cea |
+| R43（Claude Code） | 双仓 v0.43 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=1, P2=4)；megaui Verdict: PASS (P0=0, P1=0, P2=3) | 见 v0.44 修订 | mega2_sha=582b89691593123f6dfcc2512867937e252f741ff18b8044adf934c97f877ebb; megaui_sha=3bc58395d2dc0e9cf1b5bd507c9bc92e7dd326601b7636b6546f30db5a1c67cd; report_sha=57dee8f090128d047dd923e285ca82b40a101317d03d4324eebb0c83647e104f |
+| R43（Codex） | 双仓 v0.43 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=3, P2=1)；megaui Verdict: FAIL (P0=0, P1=1, P2=2) | 见 v0.44 修订 | mega2_sha=582b89691593123f6dfcc2512867937e252f741ff18b8044adf934c97f877ebb; megaui_sha=3bc58395d2dc0e9cf1b5bd507c9bc92e7dd326601b7636b6546f30db5a1c67cd; report_sha=962a037a9d2b217452e363d55bb121ca87cef3e2c39caefa58f95efc2a92d7cf |
+| R44（Claude Code） | 双仓 v0.44 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=3, P2=7)；megaui Verdict: FAIL (P0=0, P1=2, P2=5) | 见 v0.45 修订 | mega2_sha=cb0e2762636a35d30e692bc4b98b9bd3a581e9258eb9ad4c6e10e06a98dc6541; megaui_sha=6e07cc6e6d20c2f69fa3cf0df20c53b3daf208cc44fcd075b6aeb40e96130b9b; report_sha=2fb0ab8dd3d9828f45a9bcfa709fc7028ec558ac87785ad32284dd7de23c9451 |
+| R44（Codex） | 双仓 v0.44 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=5, P2=1)；megaui Verdict: FAIL (P0=0, P1=2, P2=3) | 见 v0.45 修订 | mega2_sha=cb0e2762636a35d30e692bc4b98b9bd3a581e9258eb9ad4c6e10e06a98dc6541; megaui_sha=6e07cc6e6d20c2f69fa3cf0df20c53b3daf208cc44fcd075b6aeb40e96130b9b; report_sha=e7caecbb55e99c14a948298227d05313d3fd947e64245a36b9a659d66a3ab870 |
+| R45（Claude Code） | 双仓 v0.45 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=1, P2=4)；megaui Verdict: FAIL (P0=0, P1=1, P2=4) | 见 v0.46 修订 | mega2_sha=325e61424b4c5a47c2b031f9fc39bcc8b07f208ca30de1cd792f84062df3c8f4; megaui_sha=349f48f7d632f383d5a0d757b1be00d4c4246738fc0164ee250128ae4e15cdfe; report_sha=58891bddda13f2b86c6245fd2bc246ed70bd0871df849bf9763b42d8fc498353 |
+| R45（Codex） | 双仓 v0.45 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=4, P2=1)；megaui Verdict: FAIL (P0=0, P1=1, P2=2) | 见 v0.46 修订 | mega2_sha=325e61424b4c5a47c2b031f9fc39bcc8b07f208ca30de1cd792f84062df3c8f4; megaui_sha=349f48f7d632f383d5a0d757b1be00d4c4246738fc0164ee250128ae4e15cdfe; report_sha=130145f67930f637e75cc75ed02230871e5a799abd1a250c4b0809a234314cd7 |
+| R46（Claude Code） | 双仓 v0.46 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=1, P2=5)；megaui Verdict: PASS (P0=0, P1=0, P2=1) | 见 v0.47 修订 | mega2_sha=e6716fbddcece72e82c07a8085499609621ca0b6190ab4856a30fcfe67c4a21d; megaui_sha=dec8a77dec5f9a875ed472b91acb8c6479ed18a9fff39d5525f9e3efc0e68398; report_sha=88472856b4c73d0cc3f77f0d253daaada131fa5cf0b7f53754d4d1866e36a01c |
+| R46（Codex） | 双仓 v0.46 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=2, P2=2)；megaui Verdict: FAIL (P0=0, P1=1, P2=4) | 见 v0.47 修订 | mega2_sha=e6716fbddcece72e82c07a8085499609621ca0b6190ab4856a30fcfe67c4a21d; megaui_sha=dec8a77dec5f9a875ed472b91acb8c6479ed18a9fff39d5525f9e3efc0e68398; report_sha=a5adfbbe424f426dad9183dfe7ca1c8a003a62bab05c3b23aefc0c649b9eb063 |
+| R47（Claude Code） | 双仓 v0.47 和 5 账本 | PASS | mega2 Verdict: PASS (P0=0, P1=0, P2=7)；megaui Verdict: PASS (P0=0, P1=0, P2=2) | 见 v0.48 修订 | mega2_sha=30ac9627ee487f2f39687bb37bdf681936b0d503042e6116dd5b8c5f4abe070b; megaui_sha=b5052b7e5a095ef4a4b544fa179453c238517ca6e0af7bbdc4cd4b32bdbb16fa; report_sha=6e07703a910bea8c3db071edfe3fefebbaef5449013b8d4ff5e4228d0aeafddc |
+| R47（Codex） | 双仓 v0.47 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=4, P2=0)；megaui Verdict: FAIL (P0=0, P1=2, P2=0) | 见 v0.48 修订 | mega2_sha=30ac9627ee487f2f39687bb37bdf681936b0d503042e6116dd5b8c5f4abe070b; megaui_sha=b5052b7e5a095ef4a4b544fa179453c238517ca6e0af7bbdc4cd4b32bdbb16fa; report_sha=53a6925930b8f088e07d54666a77d1253efe9cd4089bf64ac0b9a1f5c8772577 |
+| R48（Claude Code） | 双仓 v0.48 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=1, P2=2)；megaui Verdict: FAIL (P0=0, P1=1, P2=0) | 见 v0.49 修订 | mega2_sha=13fb84446d093790d5ce9e47f80b27ef6957929935df86e4b6a50b75b0965900; megaui_sha=5571fba9a2ef8dd7a5b41f5960b28dcf166400d89c0bf3930d24620b2c908516; report_sha=8e59b6f7e8ff97498c7ae18b1ed39945dd51bfd7bb8509c87acc12e98367950f |
+| R48（Codex） | 双仓 v0.48 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=5, P2=2)；megaui Verdict: FAIL (P0=0, P1=2, P2=1) | 见 v0.49 修订 | mega2_sha=13fb84446d093790d5ce9e47f80b27ef6957929935df86e4b6a50b75b0965900; megaui_sha=5571fba9a2ef8dd7a5b41f5960b28dcf166400d89c0bf3930d24620b2c908516; report_sha=f899ee7f7d7e032ca3ca8ad659cd4187d46aaf112e8294e4a3d4f9202bfc4c88 |
+| R49（Claude Code） | 双仓 v0.49 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=1, P2=1)；megaui Verdict: PASS (P0=0, P1=0, P2=2) | 见 v0.50 修订 | mega2_sha=f1a8335bbf2c80cab1019e8e3b960cdd82265c596032a67641c7559b16436d6b; megaui_sha=1aaa9a32caf4801db731507dbd5fcccb661762fb8efe108208a56764e405184f; report_sha=2043230ef432e43530dbe0f586fb12de4bff6f5fbe0f89749def478711850f3d |
+| R49（Codex） | 双仓 v0.49 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=4, P2=1)；megaui Verdict: FAIL (P0=0, P1=2, P2=1) | 见 v0.50 修订 | mega2_sha=f1a8335bbf2c80cab1019e8e3b960cdd82265c596032a67641c7559b16436d6b; megaui_sha=1aaa9a32caf4801db731507dbd5fcccb661762fb8efe108208a56764e405184f; report_sha=972053d13c6f7152b4521200af3f28c01a74231f8c6ad138eef977626cafff49 |
+| R50（Claude Code） | 双仓 v0.50 和 5 账本 | PASS | mega2 Verdict: PASS (P0=0, P1=0, P2=4)；megaui Verdict: PASS (P0=0, P1=0, P2=4) | 见 v0.51 修订 | mega2_sha=6264e31c29552c321419cf9e24faef2ab891ca621e9ae4d850ed5ee699939dc8; megaui_sha=2345f1bd152160b2628daef376bea5c05769b4ffc37211541b13300f6b12addf; report_sha=3a8d77c20e441d953b0541d097dd257421bf80c3182283bf650f8b1b91b25bc9 |
+| R50（Codex） | 双仓 v0.50 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=2, P2=1)；megaui Verdict: PASS (P0=0, P1=0, P2=0) | 见 v0.51 修订 | mega2_sha=6264e31c29552c321419cf9e24faef2ab891ca621e9ae4d850ed5ee699939dc8; megaui_sha=2345f1bd152160b2628daef376bea5c05769b4ffc37211541b13300f6b12addf; report_sha=1b309c191d3385d7695a2edaa71a504e8f9b59525a8ce9c6f2bef9232a9c1e79 |
+| R51（Claude Code） | 双仓 v0.51 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=1, P2=3)；megaui Verdict: PASS (P0=0, P1=0, P2=1) | 见 v0.52 修订 | mega2_sha=fe12c1ad3ae67b179fc18f59e70dcc6398caf0c8db0a7f311cae0c6366b9dfcf; megaui_sha=b4c1730c1ded19891d825be8fcb0c08127f1f58cb134c21ff3e6b228deeb6b84; report_sha=642a7693d8c72f739c750a2ce7210f8053ec1da3c5b15d31d974a8e631ee7380 |
+| R51（Codex） | 双仓 v0.51 和 5 账本 | PASS | mega2 Verdict: PASS (P0=0, P1=0, P2=4)；megaui Verdict: PASS (P0=0, P1=0, P2=1) | 见 v0.52 修订 | mega2_sha=fe12c1ad3ae67b179fc18f59e70dcc6398caf0c8db0a7f311cae0c6366b9dfcf; megaui_sha=b4c1730c1ded19891d825be8fcb0c08127f1f58cb134c21ff3e6b228deeb6b84; report_sha=4bb042c7ad3dfe228a2a3e9a3208790de27cde5a6d43183d8b2ea1f4f54c2ad2 |
+| R52（Claude Code） | 双仓 v0.52 和 5 账本 | PASS | mega2 Verdict: PASS (P0=0, P1=0, P2=4)；megaui Verdict: PASS (P0=0, P1=0, P2=1) | 见 v0.53 修订 | mega2_sha=4b3c7b73202e06c2d679b196d94f19dcf6348c78fd82539c001be05d9f4cd6f4; megaui_sha=bd2ed0418ab0e424cb976023cf2cdda23531b6b3b4a4791810b36f571320010e; report_sha=6a564ab4cd39bb8cb145d7f45dde2e86af8c931830847e34bdbd63ec07205a00 |
+| R52（Codex） | 双仓 v0.52 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=1, P2=0)；megaui Verdict: PASS (P0=0, P1=0, P2=1) | 见 v0.53 修订 | mega2_sha=4b3c7b73202e06c2d679b196d94f19dcf6348c78fd82539c001be05d9f4cd6f4; megaui_sha=bd2ed0418ab0e424cb976023cf2cdda23531b6b3b4a4791810b36f571320010e; report_sha=0aa0434653a7ec959d2d1f6080089f4fd997b8cb2d6dded390210d32a37a26fe |
+| R53（Claude Code） | 双仓 v0.53 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=1, P2=1)；megaui Verdict: PASS (P0=0, P1=0, P2=0) | 见 v0.54 修订 | mega2_sha=f3011d14acb1f45208c20bb4214b870db69e44a1ea48a2a5abb154a1d5f38ee1; megaui_sha=d44f3ddb1899cf4c1e2b789df94f7b819247185873ae407ab2f2ee3b9bbc580e; report_sha=c0e6098fbd5bd1c032cffe3c5c34b058ab158d75c8a92a382bd7b8e886a60629 |
+| R54（Codex） | 双仓 v0.54 和 5 账本 | FAIL | mega2 Verdict: FAIL (P0=0, P1=3, P2=0)；megaui Verdict: FAIL (P0=0, P1=2, P2=1) | 见 v0.55 修订 | mega2_sha=f39d29e9a88805cd025d584ccd7edead7a56dba9b9b365602f3aeedad3db27c2; megaui_sha=0a99f746ea273ba7e24788b940a004c3d259860c81ed2e6afad76cd20de348b3; report_sha=abe4950d917f98035908a7fbed48c2bfbc6179c8844e1b633431dcc0871c60d9 |
+| R55（Codex） | 双仓 v0.55 和 5 账本 | PASS | mega2 Verdict: PASS (P0=0, P1=0, P2=1)；megaui Verdict: PASS (P0=0, P1=0, P2=1) | 见 v0.56 修订 | mega2_sha=5babe5af40e62b2f5c82483bc839c87f99f5dc611dc1dead4b464b110cee643b; megaui_sha=84b987ac7be2823e8c98ad23b7b029b56e8a663ae9f1565ad0ca7556077d23aa; report_sha=d94771f999e47561d2f983beb74c4a833d37a26c62adf06713cdb4f7c8e203ca |
+| R56（Claude Code） | 双仓 v0.56 和 5 账本 | PASS | P0/P1/P2 mega2 0/0/4，megaui 0/0/4 | 见 v0.57 修订 | mega2_sha=0cd09adfd36d722f025fb3610ca02e40390104cb54a4a6040d7f15d7e2ec513c; megaui_sha=18ebc1066557a1116424dac5c1391bf1f18d582f63dc252ee797cb98b193baff; report_sha=f010b27a5b8bfa6d6c91c2df1847a3c681dfcac87f5b4097bf73bb55a16de583 |
+| R56（Codex） | 双仓 v0.56 和 5 账本 | FAIL | P0/P1/P2 mega2 0/1/2，megaui 0/2/2（X56-01 交接表未绑定签名快照，U56-01 漏查推送卡证据） | 见 v0.57 修订 | mega2_sha=0cd09adfd36d722f025fb3610ca02e40390104cb54a4a6040d7f15d7e2ec513c; megaui_sha=18ebc1066557a1116424dac5c1391bf1f18d582f63dc252ee797cb98b193baff; report_sha=7b444b2b6377a35b741ee7ee31fa02ec5e34d9dece93d6f3ce8453560ba62781 |
+| R57（Claude Code） | 双仓 v0.57 和 5 账本 | PASS | P0/P1/P2 mega2 0/0/4，megaui 0/0/5 | 见 v0.58 修订 | mega2_sha=3ba901a276d04ee603f1b4babee112475b2585d3f9f540d6dfef0059b4f85731; megaui_sha=786e685d74fa2567baf4b83ee03ff96ddd877e24ffba6d9597f890bee6cbbc26; report_sha=03677d00c4708588972e34acb96e06bc6095f5873c66cefa009cae0e37752e30 |
+| R57（Codex） | 双仓 v0.57 和 5 账本 | FAIL | P0/P1/P2 mega2 0/1/2，megaui 0/1/3（M57-01、U57-01 终态行提前登记 SHA 或成功） | 见 v0.58 修订 | mega2_sha=3ba901a276d04ee603f1b4babee112475b2585d3f9f540d6dfef0059b4f85731; megaui_sha=786e685d74fa2567baf4b83ee03ff96ddd877e24ffba6d9597f890bee6cbbc26; report_sha=0ede9ecea08cce8f0bc5908b1605917fcfc40f1c50b989418e103bbf697474d5 |
+| R58（Claude Code） | frozen v0.58 (mega2 + megaui + 5 ledgers) | PASS | P0=0, P1=0 | P2=5 (accepted by Codex) | mega2_sha=83dd97acebc7c81c237603d7b18e2921e43e2864b489bcc6e793f4810e574eef; megaui_sha=9908fbc4a1b221c92a09afbf4f76435e1c242e6959f066f1235cc8fac87304ff; report_sha=feb29b89bb8c698594fefff2e2fe9655e9f372f0506be3e4a69019a72c256e7f |
+| R58（Codex） | frozen v0.58 (mega2 + megaui + 5 ledgers) | PASS | P0=0, P1=0 | P2=6 (accepted by Codex) | mega2_sha=83dd97acebc7c81c237603d7b18e2921e43e2864b489bcc6e793f4810e574eef; megaui_sha=9908fbc4a1b221c92a09afbf4f76435e1c242e6959f066f1235cc8fac87304ff; report_sha=495182416c3fe5c70d5c7ccea55c78a715c98328534936d24507df3af292c8f9 |
 
-v0.3 修订记录于 `2026-12-12 11:50:08 UTC`，v0.4 修订记录于 `2026-12-12 14:17:20 UTC`，v0.5 修订记录于 `2026-12-12 15:28:19 UTC`，v0.6 修订记录于 `2026-12-12 16:56:57 UTC`，v0.7 修订记录于 `2026-12-12 18:42:59 UTC`，v0.8 修订记录于 `2026-12-12 20:29:33 UTC`，v0.9 修订记录于 `2026-12-12 21:38:48 UTC`，v0.10 修订记录于 `2026-12-12 22:18:00 UTC`，v0.11 修订记录于 `2026-12-12 23:05:54 UTC`，v0.12 修订记录于 `2026-12-12 23:45:07 UTC`，v0.13 修订记录于 `2026-12-13 01:02:11 UTC`，v0.14 修订记录于 `2026-12-13 02:23:56 UTC`，v0.15 修订记录于 `2026-12-13 03:28:35 UTC`，v0.16 修订记录于 `2026-12-13 04:56:17 UTC`，v0.17 修订记录于 `2026-12-13 07:04:01 UTC`，v0.18 修订记录于 `2026-12-13 09:23:53 UTC`，v0.19 修订记录于 `2026-12-13 12:59:32 UTC`，v0.20 修订记录于 `2026-12-13 16:19:03 UTC`，v0.21 修订记录于 `2026-12-13 18:47:15 UTC`，v0.22 修订记录于 `2026-12-14 15:46:49 UTC`，v0.23 修订记录于 `2026-12-14 16:47:46 UTC`，v0.24 修订记录于 `2026-12-14 17:16:09 UTC`，v0.25 修订记录于 `2026-12-14 18:28:43 UTC`，v0.26 修订记录于 `2026-12-14 19:00:36 UTC`，v0.27 修订记录于 `2026-12-14 19:30:33 UTC`，v0.28 修订记录于 `2026-12-14 22:59:25 UTC`，v0.29 修订记录于 `2026-12-14 23:37:01 UTC`，v0.30 修订记录于 `2026-12-15 03:55:03 UTC`，v0.31 修订记录于 `2026-12-15 04:28:07 UTC`，v0.32 修订记录于 `2026-12-15 04:52:35 UTC`，v0.33 修订记录于 `2026-12-15 05:09:39 UTC`。上表 R2–R32 的历史 `FAIL` 条目与 P2 建议已在修订历史关闭。本段不把 v0.33 写成新的审查结论，也不把单侧评审结论当成开工许可。当前阶段是未启动，等待 R33 独立双审。
+v0.3 修订记录于 `2026-12-12 11:50:08 UTC`，v0.4 修订记录于 `2026-12-12 14:17:20 UTC`，v0.5 修订记录于 `2026-12-12 15:28:19 UTC`，v0.6 修订记录于 `2026-12-12 16:56:57 UTC`，v0.7 修订记录于 `2026-12-12 18:42:59 UTC`，v0.8 修订记录于 `2026-12-12 20:29:33 UTC`，v0.9 修订记录于 `2026-12-12 21:38:48 UTC`，v0.10 修订记录于 `2026-12-12 22:18:00 UTC`，v0.11 修订记录于 `2026-12-12 23:05:54 UTC`，v0.12 修订记录于 `2026-12-12 23:45:07 UTC`，v0.13 修订记录于 `2026-12-13 01:02:11 UTC`，v0.14 修订记录于 `2026-12-13 02:23:56 UTC`，v0.15 修订记录于 `2026-12-13 03:28:35 UTC`，v0.16 修订记录于 `2026-12-13 04:56:17 UTC`，v0.17 修订记录于 `2026-12-13 07:04:01 UTC`，v0.18 修订记录于 `2026-12-13 09:23:53 UTC`，v0.19 修订记录于 `2026-12-13 12:59:32 UTC`，v0.20 修订记录于 `2026-12-13 16:19:03 UTC`，v0.21 修订记录于 `2026-12-13 18:47:15 UTC`，v0.22 修订记录于 `2026-12-14 15:46:49 UTC`，v0.23 修订记录于 `2026-12-14 16:47:46 UTC`，v0.24 修订记录于 `2026-12-14 17:16:09 UTC`，v0.25 修订记录于 `2026-12-14 18:28:43 UTC`，v0.26 修订记录于 `2026-12-14 19:00:36 UTC`，v0.27 修订记录于 `2026-12-14 19:30:33 UTC`，v0.28 修订记录于 `2026-12-14 22:59:25 UTC`，v0.29 修订记录于 `2026-12-14 23:37:01 UTC`，v0.30 修订记录于 `2026-12-15 03:55:03 UTC`，v0.31 修订记录于 `2026-12-15 04:28:07 UTC`，v0.32 修订记录于 `2026-12-15 04:52:35 UTC`，v0.33 修订记录于 `2026-12-15 05:09:39 UTC`。各轮修订时间见前文，v0.34 于 `2026-12-15 14:42:17 UTC` 校正基线，v0.35 于 `2026-12-15 14:59:28 UTC` 修订，v0.36 于 `2026-12-15 15:17:17 UTC` 修订，v0.37 于 `2026-12-15 15:33:41 UTC` 修订，v0.38 于 `2026-12-15 15:56:30 UTC` 修订，v0.39 于 `2026-12-15 16:22:07 UTC` 修订，v0.40 于 `2026-12-15 16:42:03 UTC` 修订，v0.41 于 `2026-12-15 17:01:41 UTC` 修订，v0.42 于 `2026-12-15 17:19:42 UTC` 修订，v0.43 于 `2026-12-15 17:40:25 UTC` 修订，v0.44 于 `2026-12-15 18:00:03 UTC` 修订，v0.45 于 `2026-12-15 18:30:40 UTC` 修订，v0.46 于 `2026-12-15 18:53:00 UTC` 修订，v0.47 于 `2026-12-15 19:08:42 UTC` 修订，v0.48 于 `2026-12-15 19:29:11 UTC` 修订，v0.49 于 `2026-12-15 19:47:59 UTC` 修订，v0.50 于 `2026-12-15 22:36:02 UTC` 修订，v0.51 于 `2026-12-15 22:54:31 UTC` 修订，v0.52 于 `2026-12-15 23:09:36 UTC` 修订，v0.53 于 `2026-12-15 23:22:47 UTC` 修订，v0.54 于 `2026-12-15 23:36:00 UTC` 修订，v0.55 于 `2026-12-15 23:44:13 UTC` 修订，v0.56 于 `2026-12-15 23:56:33 UTC` 修订。v0.57 于 `2026-12-16 14:53:18 UTC` 修订，v0.58 于 `2026-12-16 15:07:34 UTC` 修订。R58 于 `2026-12-16 15:19:21 UTC` 登记独立双审。
 
 ---
 
@@ -24902,17 +30188,17 @@ v0.3 修订记录于 `2026-12-12 11:50:08 UTC`，v0.4 修订记录于 `2026-12-1
 | `DEFER-KRD-01` | 原生 Prometheus `/metrics` 指标端点与 OpenTelemetry Tracing 导出接入 | 需要高基数指标标签治理、端点鉴权契约与性能基准 | 通过后续观测专项 ADR 与新日期计划承接；当前先通过 `KRD-14` 结构化 JSON 日志覆盖采集 | 后续观测专项计划 / ADR |
 | `DEFER-KRD-02` | `russh` 侧 SSH PROXY Protocol v2 解析（在 L4 代理后保留客户端源 IP） | 需要可信代理 CIDR 白名单配置、防源 IP 伪造边界与解析测试矩阵 | 当前 K8s 部署采用 `LoadBalancer` + `externalTrafficPolicy: Local`；确需 L4 代理转发真实源 IP 时重启 | 后续安全与协议专项计划 |
 | `DEFER-KRD-03` | 多副本 `github_sync` 轮询器与基于 `flock` 的维护任务分布式选主 | 涉及多实例协同租约调度架构或独立 CronJob 拆分 | 当前多副本部署仅在单一指定副本来启 `github_sync` 轮询或独立 CronJob 执行维护，需 HA 选主时重启 | 后续调度器架构专项计划 |
-| `DEFER-KRD-04` | 未配置互异静态 Worker ID 的并发 one-shot Job 可能经 `hash_worker_id` 撞入同一个 `48..=63` 槽 | 自动检测身份碰撞并拒绝启动需要单独的调度契约 | 本计划要求与活动 Pod 并行的 Job 显式传入互异的 `MEGA_ID_GENERATOR_WORKER_ID`。需要运行时拒绝非唯一身份时重启 | 后续 ID 分配专项 |
+| `DEFER-KRD-04` | 跨独立 Redis 分配域的自动编排 | 单主租约无法协调隔离的存储 | 同一 ID 空间必须使用同一分配域，隔离域合并前执行离线对账 | 后续 ID 分配专项 |
 
 ---
 
 ## 完成判据
 
-- [ ] 全部 52 张任务卡满足粒度规则，15 列审计表与每卡 `Granularity` 字面一致，勾选框数量一致。
-- [ ] v0.33 的 R33 独立双审达到 0 P0 / 0 P1（仓外嵌套完整收据/互异全声明双审报告与预批注双仓 `reviewed_plan_blob_sha256`、暂存索引及六段单射 `canonicalize_protected_plan` 非循环互证），纯计划落地提交已经完成。收口提交把 `KRD-01..KRD-17` 与 `KRD-19..KRD-52` 推进为 `done / complete` 并勾选 `## 兼容与文档收口` 前 3 项。`KRD-18` 保持 `in-progress / remote-pending`。1 个工作日规则只观察并记录 `queued` / `in_progress` / `completed`。只有观察到 `success` 才把 `KRD-18` 转为 `done / complete`。
+- [ ] 全部 60 张任务卡满足粒度规则，15 列审计表与每卡 `Granularity` 字面一致，勾选框数量一致。
+- [ ] v0.58 的 R58 独立双审达到 0 P0 / 0 P1（仓外嵌套完整收据/互异全声明双审报告与预批注双仓 `reviewed_plan_blob_sha256`、暂存索引及六段单射 `canonicalize_protected_plan` 非循环互证），纯计划落地提交已经完成。收口提交把 `KRD-01..KRD-17` 与 `KRD-19..KRD-60` 推进为 `done / complete` 并勾选 `## 兼容与文档收口` 前 3 项。`KRD-18` 保持 `in-progress / remote-pending`。1 个工作日规则只观察并记录 `queued` / `in_progress` / `completed`。只有观察到 `success` 才把 `KRD-18` 转为 `done / complete`。
 - [ ] `mega2` 用 Unix `SIGINT`/`SIGTERM` 处理信号，一次性命令返回 `130` 或 `143`，`http_shutdown_grace_budget` 覆盖全路径停机耗时。
 - [ ] `service migrate` 在 `auto_migrate=false` 时仍能迁移，运行期服务对 DDL-denied 角色做只读核验。
 - [ ] Vault 冷启动按两阶段协议提交；已提交库缺少 `core_key.json` 时返回 `CoreKeyMissing`。
 - [ ] Snowflake 动态池只使用 `0..=47`，静态池只使用 `48..=63`，暂停跨过截止时泄漏 ID 数为 0。
 - [ ] 新二进制在 `0..=63` 仍有非 `v2:` 租约，或当前库 `mega2:snowflake:allocator_version:<db_id>`（端点+目录+`MEGA_SNOWFLAKE_DOMAIN`）不是 `v2` 时，签发 ID 数为 0。已有 `seaql_migrations` 行的库即使键空间为空也不自动写入该键；`init_connection` 1-arg 入口缺环境域拒绝认领。
-- [ ] `KRD-17` 的路径白名单、仓外互异双审报告（`normalize_report_line` + `normalize_report_doc` 全归一化无值门控 5 项唯一声明与 `Review log` 唯一非围栏六列表格全 6 列无冲突/轮次正则校验 `X9-01`/`X10-01`/`X12-02`/`X13-01..02`/`N-A..B`/`X14-01..02`/`N-1`/`X15-01..02`/`X15-05..06`/`X16-01..02`/`X16-06..07`/`X17-01..02`/`X17-04`/`X17-P2-1`/`X18-01..02`/`N-1`..`N-3`）/暂存索引/CommonMark `0..3` 空格单射 `canonicalize_protected_plan`（`X9-02`/`X10-02`/`X12-03`/`X13-03`）/前置全字段收据（`X10-03`/`X11-02`）非循环互证、`rev-parse ^{commit}`+`$TMP_TAG` 首部精确流式本地 tag（`M9-06`/`M10-02`）与远端两次 tag 解引用、两仓单次 `runs` + attempt jobs 3x2 矩阵（mega2 4 jobs / megaui 8 jobs）与四次 `imagetools inspect` 通过（零 Python `assert`），`KRD-18` 完成暂存 52 卡头状态一致、51 前序封闭结构化 VER/ER-05 与 `PLAN_BASE..MEGA2_RELEASE_SHA` 非零互异签名及末尾 trailer `Signed-off-by` 闭合并绑定 `MEGA2_RELEASE_SHA` 勾选 `## 兼容与文档收口` 前 3 项（`X13-04..05`/`X14-03`/`X15-03..04`/`X15-P2-2`/`X16-03..06`/`X16-08`/`M16-02`/`X17-02..03`/`X17-05`/`M17-01..02`/`X18-02..04`/`M18-01..02`/`X18-P2-1`/`N-4`/`N-6`）。
+- [ ] `KRD-17` 的路径白名单、仓外互异双审报告（`normalize_report_line` + `normalize_report_doc` 全归一化无值门控 5 项唯一声明与 `Review log` 唯一非围栏六列表格全 6 列无冲突/轮次正则校验 `X9-01`/`X10-01`/`X12-02`/`X13-01..02`/`N-A..B`/`X14-01..02`/`N-1`/`X15-01..02`/`X15-05..06`/`X16-01..02`/`X16-06..07`/`X17-01..02`/`X17-04`/`X17-P2-1`/`X18-01..02`/`N-1`..`N-3`）/暂存索引/CommonMark `0..3` 空格单射 `canonicalize_protected_plan`（`X9-02`/`X10-02`/`X12-03`/`X13-03`）/前置全字段收据（`X10-03`/`X11-02`）非循环互证、`rev-parse ^{commit}`+`$TMP_TAG` 首部精确流式本地 tag（`M9-06`/`M10-02`）与远端两次 tag 解引用、两仓单次 `runs` + attempt jobs 3x2 矩阵（mega2 4 jobs / megaui 8 jobs）与四次 `imagetools inspect` 通过（零 Python `assert`），`KRD-18` 完成暂存 60 卡头状态一致、59 前序封闭结构化 VER/ER-05 与 `PLAN_BASE..MEGA2_RELEASE_SHA` 非零互异签名及末尾 trailer `Signed-off-by` 闭合并绑定 `MEGA2_RELEASE_SHA` 勾选 `## 兼容与文档收口` 前 3 项（`X13-04..05`/`X14-03`/`X15-03..04`/`X15-P2-2`/`X16-03..06`/`X16-08`/`M16-02`/`X17-02..03`/`X17-05`/`M17-01..02`/`X18-02..04`/`M18-01..02`/`X18-P2-1`/`N-4`/`N-6`）。
