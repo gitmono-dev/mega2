@@ -546,6 +546,32 @@ fn config_secret_set_check_and_validate_resolve_object_storage_s3_secret_refs() 
             && !stderr.contains(S3_SECRET_KEY_VALUE),
         "validate leaked S3 credentials"
     );
+
+    // Read-only monorepo bootstrap must not fall back to the valid default key.
+    let missing = env.temp_dir.path().join("absent.key");
+    assert!(env.core_key_path().is_file());
+    let mut init = env.full_config_command();
+    init.env("MEGA_VAULT__CORE_KEY_PATH", &missing)
+        .env("MEGA_OBJECT_STORAGE__STORAGE_TYPE", "s3compatible")
+        .env("MEGA_OBJECT_STORAGE__S3__REGION", "us-east-1")
+        .env("MEGA_OBJECT_STORAGE__S3__BUCKET", "mega2-test")
+        .env(
+            "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL",
+            "http://127.0.0.1:1",
+        )
+        .env(
+            "MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID",
+            OBJECT_STORAGE_ACCESS_KEY_REF,
+        )
+        .env(
+            "MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY",
+            OBJECT_STORAGE_SECRET_KEY_REF,
+        )
+        .args(["service", "init", "--yes"]);
+    let output = run(init);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("vault core key file is missing"));
+    assert!(!missing.exists());
 }
 
 fn isolated_command(current_dir: &Path, base_dir: &Path, cache_dir: &Path) -> Command {
@@ -700,7 +726,9 @@ fn integration_service_http_smoke() {
     let stdout_path = env.temp_dir.path().join("service.out");
     let stderr_path = env.temp_dir.path().join("service.err");
 
+    let key = env.temp_dir.path().join("service-vault/key.json");
     let mut command = env.full_config_command();
+    command.env("MEGA_VAULT__CORE_KEY_PATH", &key);
     // 把日志输出到 stdout，便于 smoke 断言检查启动日志且不泄露 secret。
     command.env("MEGA_LOG__PRINT_STD", "true");
     command.args([
@@ -728,6 +756,9 @@ fn integration_service_http_smoke() {
         "smoke endpoint did not return 200; status line: {status_line:?}\nlogs:\n{}",
         read_log(&stdout_path),
     );
+
+    assert!(key.is_file());
+    assert!(!env.core_key_path().exists());
 
     // migrations 已在本测试专属 PostgreSQL 库执行（也证明确实连接到 PostgreSQL）。
     assert_postgres_count_at_least(
@@ -1743,5 +1774,124 @@ fn k8s_readiness_core_key_path_validation() {
             assert!(!String::from_utf8_lossy(&output.stdout).contains(value));
             assert!(!String::from_utf8_lossy(&output.stderr).contains(value));
         }
+    }
+}
+
+#[test]
+fn k8s_readiness_custom_core_key_path() {
+    for cli_override in [false, true] {
+        let env = VaultCliEnv::new();
+        let fallback = env.core_key_path();
+        let decoy = b"invalid default key";
+        fs::create_dir_all(fallback.parent().unwrap()).unwrap();
+        fs::write(&fallback, decoy).unwrap();
+        let root = env.temp_dir.path();
+        let key = root.join("custom path").join("test.key");
+        let backup = root.join("offline.bak");
+        let other = root.join("unused.key");
+        let config = fs::read_to_string(&env.bootstrap_config_path).unwrap();
+        fs::write(
+            &env.bootstrap_config_path,
+            format!(
+                "{config}\n[vault]\ncore_key_path = {}\n",
+                serde_json::to_string(&key).unwrap()
+            ),
+        )
+        .unwrap();
+
+        let alternate = root.join("maintenance.toml");
+        fs::write(
+            &alternate,
+            format!(
+                "{config}\n[vault]\ncore_key_path = {}\n",
+                serde_json::to_string(&fallback).unwrap()
+            ),
+        )
+        .unwrap();
+        let store = || {
+            let mut cmd = env.bootstrap_command();
+            cmd.args([
+                "config",
+                "secret",
+                "set",
+                "redis.url",
+                "--vault-path",
+                REDIS_URL_PATH,
+                "--field",
+                "value",
+                "--value-stdin",
+            ]);
+            assert_success(&run_with_stdin(cmd, &integration_redis_url()));
+        };
+        store();
+        let check = || {
+            let mut cmd = env.bootstrap_command();
+            cmd.args([
+                "config",
+                "secret",
+                "check",
+                "redis.url",
+                "--ref",
+                REDIS_URL_REF,
+            ]);
+            run(cmd)
+        };
+        let validate = || {
+            let mut cmd = env.full_config_command();
+            cmd.env("MEGA_VAULT__CORE_KEY_PATH", &key)
+                .env("MEGA_REDIS__URL", REDIS_URL_REF)
+                .args(["config", "validate", "--resolve-secrets"]);
+            run(cmd)
+        };
+        let maintain = |action: &str| {
+            let mut cmd = if cli_override {
+                env.command_with_config(&alternate)
+            } else {
+                env.bootstrap_command()
+            };
+            cmd.args(["config", "vault", action]);
+            if matches!(action, "backup" | "restore") {
+                cmd.arg(&backup);
+            }
+            if action != "backup" {
+                cmd.arg("--force");
+            }
+            if cli_override {
+                cmd.env("MEGA_VAULT__CORE_KEY_PATH", &other)
+                    .arg("--key-path")
+                    .arg(&key);
+            }
+            assert_success(&run(cmd));
+            assert!(fs::read(&fallback).unwrap() == decoy);
+            assert!(!other.exists());
+        };
+
+        assert_success(&check());
+        assert_success(&validate());
+        let original = fs::read(&key).unwrap();
+        maintain("backup");
+        assert!(fs::read(&backup).unwrap() == original);
+        fs::remove_file(&key).unwrap();
+        for output in [check(), validate()] {
+            assert!(!output.status.success());
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("vault core key file is missing")
+            );
+            assert!(!key.exists());
+            assert!(fs::read(&fallback).unwrap() == decoy);
+        }
+        maintain("restore");
+        assert!(fs::read(&key).unwrap() == original);
+        assert_success(&check());
+        maintain("rekey");
+        let refreshed = fs::read(&key).unwrap();
+        assert!(refreshed != original);
+        assert_success(&check());
+        maintain("reset");
+        assert!(fs::read(&key).unwrap() != refreshed);
+        assert!(!check().status.success());
+        store();
+        assert_success(&check());
+        assert!(fs::read(&fallback).unwrap() == decoy);
     }
 }

@@ -13,7 +13,7 @@ use crate::{
     commands::{CommandContext, LoadMode, require_config_path},
     common::errors::{MegaError, MegaResult},
     config::{
-        Config,
+        Config, VaultConfig,
         secret::{SecretRef, SecretResolver, VaultSecretResolver, is_secret_ref_value},
         template::config_init_template,
         validate::{
@@ -222,7 +222,7 @@ fn secret_check_cli() -> Command {
 
 fn vault_reset_cli() -> Command {
     Command::new("reset")
-        .about("Reset the vault: delete all vault storage rows, back up core_key.json, and re-initialize")
+        .about("Reset the vault: delete all vault storage rows, back up the selected vault core key file, and re-initialize")
         .arg(
             Arg::new("force")
                 .long("force")
@@ -235,7 +235,7 @@ fn vault_reset_cli() -> Command {
                 .long("key-path")
                 .value_name("PATH")
                 .value_parser(clap::value_parser!(PathBuf))
-                .help("Path to core_key.json; defaults to the standard vault data directory"),
+                .help("Override MEGA_VAULT__CORE_KEY_PATH and vault.core_key_path. If neither is set, use vault/core_key.json under MEGA_BASE_DIR"),
         )
 }
 
@@ -254,7 +254,9 @@ fn vault_rekey_cli() -> Command {
                 .long("key-path")
                 .value_name("PATH")
                 .value_parser(clap::value_parser!(PathBuf))
-                .help("Path to core_key.json; defaults to the standard vault data directory"),
+                .help(
+                    "Override MEGA_VAULT__CORE_KEY_PATH and vault.core_key_path. If neither is set, use vault/core_key.json under MEGA_BASE_DIR",
+                ),
         )
 }
 
@@ -273,7 +275,9 @@ fn vault_backup_cli() -> Command {
                 .long("key-path")
                 .value_name("PATH")
                 .value_parser(clap::value_parser!(PathBuf))
-                .help("Path to core_key.json; defaults to the standard vault data directory"),
+                .help(
+                    "Override MEGA_VAULT__CORE_KEY_PATH and vault.core_key_path. If neither is set, use vault/core_key.json under MEGA_BASE_DIR",
+                ),
         )
 }
 
@@ -292,14 +296,16 @@ fn vault_restore_cli() -> Command {
                 .long("force")
                 .action(ArgAction::SetTrue)
                 .required(true)
-                .help("Confirm overwriting an existing core_key.json (required)"),
+                .help("Confirm overwriting the selected vault core key file (required)"),
         )
         .arg(
             Arg::new("key-path")
                 .long("key-path")
                 .value_name("PATH")
                 .value_parser(clap::value_parser!(PathBuf))
-                .help("Path to core_key.json; defaults to the standard vault data directory"),
+                .help(
+                    "Override MEGA_VAULT__CORE_KEY_PATH and vault.core_key_path. If neither is set, use vault/core_key.json under MEGA_BASE_DIR",
+                ),
         )
 }
 
@@ -439,6 +445,12 @@ async fn exec_vault(ctx: CommandContext, args: &ArgMatches) -> MegaResult {
     }
 }
 
+fn vault_key_path(args: &ArgMatches, vault: &VaultConfig) -> PathBuf {
+    args.get_one::<PathBuf>("key-path")
+        .cloned()
+        .unwrap_or_else(|| VaultCore::resolve_key_path(Some(vault)))
+}
+
 async fn exec_vault_reset(ctx: CommandContext, args: &ArgMatches) -> MegaResult {
     if !args.get_flag("force") {
         return Err(MegaError::Other(
@@ -448,10 +460,6 @@ async fn exec_vault_reset(ctx: CommandContext, args: &ArgMatches) -> MegaResult 
 
     let config_path = require_config_path(&ctx, "config vault reset")?;
     let config_profile_path = ctx.config_profile_path.as_deref();
-    let key_path = args
-        .get_one::<PathBuf>("key-path")
-        .cloned()
-        .unwrap_or_else(VaultCore::default_key_path);
     let config_path_str = config_path.to_str().ok_or_else(|| {
         MegaError::Other(format!(
             "Config path contains invalid UTF-8: {:?}",
@@ -459,6 +467,7 @@ async fn exec_vault_reset(ctx: CommandContext, args: &ArgMatches) -> MegaResult 
         ))
     })?;
     let config = Config::load_vault_bootstrap_with_profile(config_path_str, config_profile_path)?;
+    let key_path = vault_key_path(args, &config.vault);
 
     let (_vault, backup_path) = VaultCore::reset(&config.database, key_path)
         .await
@@ -484,10 +493,6 @@ async fn exec_vault_rekey(ctx: CommandContext, args: &ArgMatches) -> MegaResult 
 
     let config_path = require_config_path(&ctx, "config vault rekey")?;
     let config_profile_path = ctx.config_profile_path.as_deref();
-    let key_path = args
-        .get_one::<PathBuf>("key-path")
-        .cloned()
-        .unwrap_or_else(VaultCore::default_key_path);
     let config_path_str = config_path.to_str().ok_or_else(|| {
         MegaError::Other(format!(
             "Config path contains invalid UTF-8: {:?}",
@@ -495,6 +500,7 @@ async fn exec_vault_rekey(ctx: CommandContext, args: &ArgMatches) -> MegaResult 
         ))
     })?;
     let config = Config::load_vault_bootstrap_with_profile(config_path_str, config_profile_path)?;
+    let key_path = vault_key_path(args, &config.vault);
 
     let vault = VaultCore::from_database_config(&config.database, key_path.clone())
         .await
@@ -521,10 +527,6 @@ async fn exec_vault_rekey(ctx: CommandContext, args: &ArgMatches) -> MegaResult 
 async fn exec_vault_backup(ctx: CommandContext, args: &ArgMatches) -> MegaResult {
     let config_path = require_config_path(&ctx, "config vault backup")?;
     let config_profile_path = ctx.config_profile_path.as_deref();
-    let key_path = args
-        .get_one::<PathBuf>("key-path")
-        .cloned()
-        .unwrap_or_else(VaultCore::default_key_path);
     let destination = args
         .get_one::<PathBuf>("destination")
         .cloned()
@@ -536,9 +538,9 @@ async fn exec_vault_backup(ctx: CommandContext, args: &ArgMatches) -> MegaResult
             config_path
         ))
     })?;
-    // Loading config lets us validate the path/profile even though backup only
-    // needs the key file on disk.
-    let _config = Config::load_vault_bootstrap_with_profile(config_path_str, config_profile_path)?;
+    // Resolve the backup source from the same profile as the other maintenance commands.
+    let config = Config::load_vault_bootstrap_with_profile(config_path_str, config_profile_path)?;
+    let key_path = vault_key_path(args, &config.vault);
 
     let backup_path = VaultCore::backup_key(&key_path, &destination).map_err(MegaError::from)?;
     println!(
@@ -552,16 +554,12 @@ async fn exec_vault_backup(ctx: CommandContext, args: &ArgMatches) -> MegaResult
 async fn exec_vault_restore(ctx: CommandContext, args: &ArgMatches) -> MegaResult {
     if !args.get_flag("force") {
         return Err(MegaError::Other(
-            "config vault restore overwrites core_key.json; pass --force to confirm".to_string(),
+            "config vault restore overwrites the selected vault core key file; pass --force to confirm".to_string(),
         ));
     }
 
     let config_path = require_config_path(&ctx, "config vault restore")?;
     let config_profile_path = ctx.config_profile_path.as_deref();
-    let key_path = args
-        .get_one::<PathBuf>("key-path")
-        .cloned()
-        .unwrap_or_else(VaultCore::default_key_path);
     let source = args
         .get_one::<PathBuf>("source")
         .cloned()
@@ -574,6 +572,7 @@ async fn exec_vault_restore(ctx: CommandContext, args: &ArgMatches) -> MegaResul
         ))
     })?;
     let config = Config::load_vault_bootstrap_with_profile(config_path_str, config_profile_path)?;
+    let key_path = vault_key_path(args, &config.vault);
 
     let restored_path = VaultCore::restore_key(&source, &key_path, &config.database)
         .await
@@ -871,9 +870,12 @@ fn load_config_for_validate(path: &Path, profile_path: Option<&Path>) -> Result<
 }
 
 async fn bootstrap_vault(config: &Config) -> Result<VaultCore, MegaError> {
-    VaultCore::from_database_config(&config.database, VaultCore::default_key_path())
-        .await
-        .map_err(MegaError::from)
+    VaultCore::from_database_config(
+        &config.database,
+        VaultCore::resolve_key_path(config.vault.as_ref()),
+    )
+    .await
+    .map_err(MegaError::from)
 }
 
 async fn bootstrap_vault_from_path(
@@ -885,9 +887,12 @@ async fn bootstrap_vault_from_path(
     })?;
     let config = Config::load_vault_bootstrap_with_profile(path, profile_path)?;
 
-    VaultCore::from_database_config(&config.database, VaultCore::default_key_path())
-        .await
-        .map_err(MegaError::from)
+    VaultCore::from_database_config(
+        &config.database,
+        VaultCore::resolve_key_path(Some(&config.vault)),
+    )
+    .await
+    .map_err(MegaError::from)
 }
 
 fn secret_ref_from_args(args: &ArgMatches) -> Result<SecretRef, MegaError> {
@@ -949,6 +954,44 @@ mod tests {
         let matches = cli().try_get_matches_from(["config", "init"]).unwrap();
 
         assert_eq!(load_mode(&matches), LoadMode::None);
+    }
+
+    #[test]
+    fn k8s_readiness_vault_cli_key_path_precedence() {
+        let _lock = env_lock();
+        let configured = VaultConfig {
+            core_key_path: Some(PathBuf::from("configured.key")),
+            ..Default::default()
+        };
+        for (command, operand) in [
+            ("reset", "--force"),
+            ("rekey", "--force"),
+            ("backup", "backup.key"),
+            ("restore", "backup.key"),
+        ] {
+            let mut argv = vec!["config", "vault", command, operand];
+            if command == "restore" {
+                argv.push("--force");
+            }
+            let select = |args: &[&str], vault: &VaultConfig| {
+                let matches = cli().try_get_matches_from(args).unwrap();
+                let sub = matches
+                    .subcommand_matches("vault")
+                    .unwrap()
+                    .subcommand_matches(command)
+                    .unwrap();
+                vault_key_path(sub, vault)
+            };
+            assert_eq!(
+                select(&argv, &VaultConfig::default()),
+                crate::config::mega_base()
+                    .join("vault")
+                    .join("core_key.json")
+            );
+            assert_eq!(select(&argv, &configured), PathBuf::from("configured.key"));
+            argv.extend(["--key-path", "cli.key"]);
+            assert_eq!(select(&argv, &configured), PathBuf::from("cli.key"));
+        }
     }
 
     #[test]
@@ -1744,10 +1787,17 @@ mod tests {
             "original core key file remains in place when rename fails"
         );
 
-        // AC-6: core key rebuild failure (parent path is a regular file, so prepare_key_dir / write fails)
-        // keeps a failed terminal state.
+        // AC-6: a regular file cannot be the key directory. Reject it before clearing the vault.
         std::fs::set_permissions(&vault_dir, std::fs::Permissions::from_mode(0o755))
             .expect("restore vault_dir perms");
+        // The preceding rename failed after the database transaction. Use a fresh fence.
+        assert_eq!(
+            vault
+                .claim_create_once("ox13/path-fence")
+                .await
+                .expect("claim before invalid path"),
+            CreateOnceFence::Applied
+        );
         let not_a_dir = temp.path().join("not-a-dir");
         std::fs::write(&not_a_dir, b"blocker").expect("write file blocker");
         let unbuildable_key_path = not_a_dir.join("core_key.json");
@@ -1779,6 +1829,14 @@ mod tests {
         assert!(
             !rebuild_err.to_string().is_empty(),
             "rebuild error must carry diagnostics"
+        );
+
+        assert_eq!(
+            vault
+                .claim_create_once("ox13/path-fence")
+                .await
+                .expect("fence still present"),
+            CreateOnceFence::Conflict
         );
 
         // Recovery: rerun `config vault reset --force` with writable key_path.

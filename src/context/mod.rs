@@ -110,7 +110,7 @@ pub(crate) async fn bootstrap_monorepo_with_commit_time(
             VaultStorage {
                 base: BaseStorage::new(db_connection.clone()),
             },
-            VaultCore::default_key_path(),
+            VaultCore::resolve_key_path(config.vault.as_ref()),
         )
         .await?
         .with_audit_config(vault_audit);
@@ -184,7 +184,7 @@ impl AppContext {
             VaultStorage {
                 base: BaseStorage::new(db_connection.clone()),
             },
-            VaultCore::default_key_path(),
+            VaultCore::resolve_key_path(config.vault.as_ref()),
             shutdown,
         )
         .await?
@@ -644,19 +644,11 @@ impl ReadOnlyContext {
         config: crate::config::Config,
         config_summary: Option<crate::commands::LoadedConfigSummary>,
     ) -> Result<Self, MegaError> {
-        Self::open_with_vault_key_path(
-            config,
-            config_summary,
-            crate::contract::vault::integration::vault_core::VaultCore::default_key_path(),
-        )
-        .await
+        let key_path = VaultCore::resolve_key_path(config.vault.as_ref());
+        Self::open_with_vault_key_path(config, config_summary, key_path).await
     }
 
     /// [`Self::open`] with the vault key file named explicitly.
-    ///
-    /// Production always uses the default path; naming it is what lets the
-    /// zero-side-effect proof point at a vault it created itself instead of the
-    /// developer's real one.
     pub(crate) async fn open_with_vault_key_path(
         config: crate::config::Config,
         config_summary: Option<crate::commands::LoadedConfigSummary>,
@@ -1709,7 +1701,11 @@ mod readonly_assembly {
         let rows_before = vault_digest(&observer).await;
         let key_before = std::fs::read(&key_path).expect("read the key file");
 
-        let context = ReadOnlyContext::open_with_vault_key_path(config, None, key_path.clone())
+        config
+            .vault
+            .get_or_insert_with(Default::default)
+            .core_key_path = Some(key_path.clone());
+        let context = ReadOnlyContext::open(config, None)
             .await
             .expect("a deployment whose credentials live in the vault must still open");
         let vault = context

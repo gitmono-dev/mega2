@@ -85,12 +85,13 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-05 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-39 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
 | 时间 | 触发 | 变更内容 | 原卡 → 新卡 | 受影响的引用 |
 |---|---|---|---|---|
+| `2026-12-17 08:37:58 UTC` | KRD-39 本地验收 | `context/mod.rs`、`commands/config.rs` 与 Vault CLI 密钥路径优先级全接线。 | KRD-39 | 实施证据、状态与索引 |
 | `2026-12-17 07:28:20 UTC` | KRD-05 本地验收 | `VaultConfig.core_key_path`、`VaultBootstrapConfig` 与配置验证。 | KRD-05 | 实施证据、状态与索引 |
 | `2026-12-17 06:53:39 UTC` | KRD-20 本地验收 | Vault Kubernetes 只读 Secret 卷、`..data` 符号链接与 `fsGroup` `0440` 权限兼容。 | KRD-20 | 实施证据、状态与索引 |
 | `2026-12-17 05:40:53 UTC` | KRD-38 本地验收 | Vault Step D 事务提交、崩溃恢复与 `CoreKeyMissing` fail-closed。 | KRD-38 | 实施证据、状态与索引 |
@@ -2861,7 +2862,7 @@ EOF
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** **自 `KRD-05` 拆出（G-03 单谓词拆分）。** 承接以下两个模块中的 9 处（不含无调用者的 `vault_core.rs:572` 旧构造器） `VaultCore::default_key_path()` 硬编码切换：将 `src/context/mod.rs`（`L107`, `L171`, `L610` 共 3 处）与 `src/commands/config.rs`（`L454`, `L490`, `L527`, `L564`, `L874`, `L888` 共 6 处）在无显式 CLI 路径时切换至 `VaultCore::resolve_key_path`，完整 `Config` 用 `config.vault.as_ref()`，`VaultBootstrapConfig` 用 `Some(&config.vault)`，`ReadOnlyContext::open` 在移动 config 前求值，严格实现 `--key-path` CLI > `vault.core_key_path` (`MEGA_VAULT__CORE_KEY_PATH`) > 默认路径优先级，并分别覆盖 `config vault backup`、`restore` 与 `rekey` CLI 及集成测试。
 
@@ -2875,19 +2876,19 @@ EOF
 
 **Acceptance criteria:**
 
-- [ ] `src/context/mod.rs` 全部 3 处位置统一通过 `VaultCore::resolve_key_path` 读取自定义路径
-- [ ] `src/commands/config.rs` 全部 6 处调用遵守 `--key-path` CLI > `vault.core_key_path` > 默认路径优先级
-- [ ] `config vault backup` 遵守 `vault.core_key_path` 配置与 `--key-path` CLI 覆盖
-- [ ] `config vault restore` 遵守 `vault.core_key_path` 配置与 `--key-path` CLI 覆盖
-- [ ] `config vault rekey` 遵守 `vault.core_key_path` 配置与 `--key-path` CLI 覆盖
-- [ ] 已初始化库在指定密钥缺失且默认路径存在诱饵时报告 `CoreKeyMissing`
-- [ ] 默认路径存在诱饵时使用指定的有效密钥成功打开库
-- [ ] `config vault reset` 遵守同一密钥路径优先级
+- [x] `src/context/mod.rs` 全部 3 处位置统一通过 `VaultCore::resolve_key_path` 读取自定义路径
+- [x] `src/commands/config.rs` 全部 6 处调用遵守 `--key-path` CLI > `vault.core_key_path` > 默认路径优先级
+- [x] `config vault backup` 遵守 `vault.core_key_path` 配置与 `--key-path` CLI 覆盖
+- [x] `config vault restore` 遵守 `vault.core_key_path` 配置与 `--key-path` CLI 覆盖
+- [x] `config vault rekey` 遵守 `vault.core_key_path` 配置与 `--key-path` CLI 覆盖
+- [x] 已初始化库在指定密钥缺失且默认路径存在诱饵时报告 `CoreKeyMissing`
+- [x] 默认路径存在诱饵时使用指定的有效密钥成功打开库
+- [x] `config vault reset` 遵守同一密钥路径优先级
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --test integration_vault k8s_readiness_custom_core_key_path -- --exact` `(new)` 在临时隔离目录中分别验证可用和缺失的自定义密钥，默认路径都放置不同的无效诱饵。 `reset --force` 的实际效果仅在集成测试独占的数据库和密钥目录验证。Redis 模块的纯单元测试同样不接入 PG，任何需要 PG 的行为用已有集成测试靶验证。
-- [ ] `source .env.test && cargo test -p mega2 --lib commands::config::tests::k8s_readiness_vault_cli_key_path_precedence -- --exact` `(new)` `reset` 单元测试仅验证纯路径优先级解析，不打开数据库。
+- [x] `source .env.test && cargo test -p mega2 --test integration_vault k8s_readiness_custom_core_key_path -- --exact` `(new)` 在临时隔离目录中分别验证可用和缺失的自定义密钥，默认路径都放置不同的无效诱饵。 `reset --force` 的实际效果仅在集成测试独占的数据库和密钥目录验证。Redis 模块的纯单元测试同样不接入 PG，任何需要 PG 的行为用已有集成测试靶验证。
+- [x] `source .env.test && cargo test -p mega2 --lib commands::config::tests::k8s_readiness_vault_cli_key_path_precedence -- --exact` `(new)` `reset` 单元测试仅验证纯路径优先级解析，不打开数据库。
 
 **Dependencies:** `KRD-05`
 
@@ -30335,6 +30336,14 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-39（2026-12-17 08:37:58 UTC，`CARD_BASE=e4d09e4ecf75a70bc44bfd9cd3ea83b22b42c3e8`）。已核对 KRD-05 父链、签名头与末尾 DCO，回填其 SHA。承接 KRD-05。三个 context 入口均读取完整配置，ReadOnlyContext 在移动配置前求值。完整和最小引导加载分别解析可选与缺省 Vault 配置，四条维护命令共用 CLI 优先的选择函数。静态复核两个模块不再调用默认路径，九处均已接线。更新四处 --key-path 帮助，核对配置与部署双语指南，子系统手册说明路径顺序、指定路径不回退、服务重启及备份来源与恢复目标。落实 KRD-20 关于清库前拒绝不可读密钥和未知挂载的交接。三个相对链接均通过。
+两条指定单例精确命中。单测按四条命令分别解析未配、配置和 CLI 覆盖，不访问数据库。进程测试在独占 PG 和目录中运行两轮，以无效默认文件作对照，验证最小引导、完整配置环境覆盖与默认文件不变，指定密钥在已初始化库中丢失时两条路径均报 CoreKeyMissing 文案且未重建。核对配置路径及显式参数覆盖不同配置与环境路径时的备份字节、恢复后解封、分片变化但数据可读、重置后清除再写入。只读审计测试从配置打开，原来的只读及零写入断言保持生效。
+扩展重置回归首轮 34/35。新增非法父路径断言复用前一备份失败场景的标记，后者已在重命名前随清库事务提交被删除。改为非法父路径调用前新建独立标记，验证拒绝后该标记仍在。手册说明数据库提交和重命名不可原子回滚。保留原有恢复断言。复跑配置命令 35、上下文 25、Vault 核心 25、Vault 集成 20、Kubernetes 集成 2 项均通过。两份示例严格验证、GC-11、格式、Clippy、两项构建均通过。
+首轮三项 P2 已处理。补齐四个帮助的默认回落说明及手册 rekey 路径说明，修正 backup 配置源注释。service http 真进程测试检查非默认密钥已创建且默认文件不存在，service init --yes 用完整 S3 SecretRef 配置与有效默认密钥，指定缺失路径时返回缺钥错误且未建文件，后者另行精确单测通过。全部上述命令和文档核验复跑通过。
+复审两项 P2 已修正。涉及破坏性操作的 reset 与 restore 旧提示统一指明所选密钥文件，默认分支的路径预期由 mega_base() 与固定后缀独立构造。再次复跑两项单例、五组回归、示例验证、格式、Clippy、GC-11 及双构建均通过。
+第三轮单项 P2 修正历史手册对下文适用范围的指代。源码及测试哈希与上轮完全一致，复核手册链接、九处调用、四份指南、格式及 GC-11。
+终审无发现。撤销接线应同步撤下 KRD-05 的运行时指引或依次回滚 KRD-39 与 KRD-05，保留或另行恢复 KRD-20 已生效的清库前拒绝条件。 本卡 SHA 由后续提交回填。
+
 KRD-05（2026-12-17 07:28:20 UTC，`CARD_BASE=eca51a341ec60c93d547fa2507916fe8faeb8427`）。已核对 KRD-20 父链、签名头与末尾 DCO，回填其 SHA。复核 KRD-20、DEP-KRD-04 与对端 KUI-07。完整配置及 VaultBootstrapConfig 均能加载 vault.core_key_path，配置反序列化和独立验证共用非空检查，最小引导无需依赖完整服务配置校验。三个指定单测精确命中。核对未配、显式 profile、MEGA_VAULT__CORE_KEY_PATH 覆盖两个加载入口，字段清单、空/空白拒绝和含空格合法路径，新增、删除、修改均报告 restart_required 且不发布新路径。KRD-39 负责 context 与 config 命令的九处接线，本卡仅实现路径选择及配置加载，未把中间提交视为可单独发布版本。Rust 侧新增公开字段，使用完整结构体字面量的调用方需补字段或默认值，配置文件保持缺省兼容。
 两份 TOML 样例补充注释，配置和部署双语指南列明运维参数、环境变量、配置和默认路径顺序，说明只读 Secret 改挂和重启。落实 KRD-20 部署说明交接，不可读密钥或挂载状态无法确认时重置拒绝。两组标题层级一致，165 条相对链接通过。
 CLI 额外单例命中，合法但不存在的路径通过，空白路径被拒绝，未回显路径内容。两份示例均以 config validate --deny-warnings 返回 config valid。配置 299 项、integration_vault 19 项（含服务、热重载、对象存储及崩溃恢复）、两项构建、格式、Clippy 和 GC-11 通过。
@@ -30474,8 +30483,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-04` | `in-progress` / `locally-accepted` | `860ed11ffe8582675432bf7231a5c2fd034bd02d` | PASS (exit=0): tests 2/2; tests 22/22; tests 5/5; tests 25/25; tests 13/13; tests 2/2; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK; links 98/98 | PASS (P0=0, P1=0, P2=3): sha256:95d0672a6a9a3f7910933c73fabc6be2057230e5a8c7d15db153bfd186418848 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-38` | `in-progress` / `locally-accepted` | `f3feb7f17a30be857114a595d96d290722b458a5` | PASS (exit=0): tests 4/4; tests 24/24; tests 5/5; tests 25/25; tests 17/17; tests 2/2; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK; links 98/98 | PASS (P0=0, P1=0, P2=3): sha256:3d13eddabb78992d7fdb3866d85a11b263191ce7e449ac9278cc312297defef4 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-20` | `in-progress` / `locally-accepted` | `eca51a341ec60c93d547fa2507916fe8faeb8427` | PASS (exit=0): tests 1/1; tests 1/1; tests 18/18; tests 25/25; tests 5/5; tests 25/25; tests 2/2; checks 4/4; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 132/132 | PASS (P0=0, P1=0, P2=1): sha256:55a63e73d59c1546e248cbc0960e8059f2aada1699a54d0dcc12a6141cf02998 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; docs/errors.md; docs/errors.en.md; docs/refactoring/vault.md | 继承 `KRD-17` |
-| `KRD-05` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 1/1; tests 1/1; tests 1/1; tests 1/1; tests 299/299; tests 19/19; checks 2/2; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 165/165 | PASS (P0=0, P1=0, P2=2): sha256:ba863a2fc933cd70e7a13b1446e4e194ccec5d3974b6deaed7c0bc16b833b74e | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; config/config.toml; config/config-review.toml | 继承 `KRD-17` |
-| `KRD-39` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-05` | `in-progress` / `locally-accepted` | `e4d09e4ecf75a70bc44bfd9cd3ea83b22b42c3e8` | PASS (exit=0): tests 1/1; tests 1/1; tests 1/1; tests 1/1; tests 299/299; tests 19/19; checks 2/2; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 165/165 | PASS (P0=0, P1=0, P2=2): sha256:ba863a2fc933cd70e7a13b1446e4e194ccec5d3974b6deaed7c0bc16b833b74e | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; config/config.toml; config/config-review.toml | 继承 `KRD-17` |
+| `KRD-39` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 1/1; tests 1/1; tests 35/35; tests 25/25; tests 25/25; tests 20/20; tests 2/2; checks 9/9; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 3/3 | PASS (P0=0, P1=0, P2=0): sha256:64751bc5d6759112a07020a18da2f3a14e10691c9b626f0ff38ef2e47c7318dd | PASS (exit=0): docs/refactoring/vault.md | 继承 `KRD-17` |
 | `KRD-23` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-06` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-40` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |

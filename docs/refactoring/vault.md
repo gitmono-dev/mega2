@@ -310,7 +310,7 @@ vendored 已删除。`src/vault/` 的 82 个 `.rs`（连同 `README.md` 与三�
 
 因此，后续把可迁移凭据写入 vault 时，不需要重新发明 secret 存储能力。真正需要补齐的是安全加固、初始化语义、错误模型、最小 bootstrap、运维命令和配置侧的 `SecretRef` resolver。
 
-`config vault reset --force` 是破坏性操作。它获取引导锁后检查密钥路径、所有者文件和数据库标记。初始化进行中、仍有所有者文件、现有路径不是普通文件或密钥位于只读文件系统时拒绝执行。密钥不存在时，Unix 上先检查最近的现有父目录所在的挂载是否只读。维护前须备份数据库及密钥目录。允许重置时，在同一事务内清空 `vault` 与 `vault_create_once`，随后将旧密钥移至带时间戳的备份路径，再重新初始化并签发限权令牌。文件操作和数据库事务无法一同回滚。
+`config vault reset --force` 是破坏性操作。它获取引导锁后检查密钥路径、所有者文件和数据库标记。初始化进行中、仍有所有者文件、现有密钥不是普通文件或无法读取、密钥位于只读文件系统或无法确认挂载状态时，均在清空数据前拒绝执行。密钥不存在时，Unix 上先检查最近的现有父目录所在的挂载是否只读。维护前须备份数据库及密钥目录。允许重置时，在同一事务内清空 `vault` 与 `vault_create_once`，随后将旧密钥移至带时间戳的备份路径，再重新初始化并签发限权令牌。文件操作和数据库事务无法一同回滚。
 
 `config vault backup <DESTINATION> [--key-path <PATH>]` 与 `config vault restore <SOURCE> --force [--key-path <PATH>]` 已补齐 key material 备份/恢复路径：backup 复制 `core_key.json` 到目标位置并写入 `.meta.json` 元数据；restore 在临时文件上验证备份 key 能解封当前数据库后原子替换 `core_key.json`，避免 key 丢失场景下无法恢复。
 
@@ -1077,7 +1077,7 @@ Config::new
 
 > **已完成（2026-06-27）**：第 1 项已落地——新增 `mega2 config secret rotate` 之外的 vault 运维命令 `mega2 --config <path> config vault rekey --force [--key-path <PATH>]`（`src/commands/config.rs` 的 `exec_vault_rekey` + `vault_rekey_cli`）。该命令经最小 DB/Vault bootstrap（`LoadMode::VaultBootstrap`）打开当前 vault 并调用既有原语 `VaultCore::rekey_unseal_shares()` 重写 `core_key.json` 的 Shamir 分片，保留数据；`--force` 必填、`--key-path` 可覆盖 key 位置；成功后显式打印“旧分片仍可解封本 vault、彻底失效需 KEK 轮换”的限制。新增 CLI 解析/load-mode 单测（`config_vault_rekey_uses_vault_bootstrap_load_mode`、`config_vault_rekey_requires_force`、`config_vault_rekey_accepts_key_path`）。这把此前“仅库内方法 + 单测、无运维命令”补齐为“有运维命令”，满足第 1 项的运维命令验收口径。
 >
-> **已完成（2026-06-28）**：第 2–3 项已落地——新增 `config vault backup <DESTINATION> [--key-path <PATH>]` 与 `config vault restore <SOURCE> --force [--key-path <PATH>]` 运维命令（`src/commands/config.rs` 的 `exec_vault_backup` / `exec_vault_restore` + `vault_backup_cli` / `vault_restore_cli`；核心实现为 `VaultCore::backup_key` / `VaultCore::restore_key`）。两个命令均走 `LoadMode::VaultBootstrap`，`--key-path` 可覆盖默认 `core_key.json` 位置；`restore` 必须 `--force` 确认。backup 将 key 文件复制到目标位置并写入 `.meta.json`（记录来源路径与备份时间），Unix 权限 `0600`；restore 先把备份复制到 `core_key.json.restore-tmp`，用 `VaultCore::from_database_config` 验证能解封当前数据库，再原子替换原 key 文件，验证失败时保留原 key 文件并返回错误。新增 CLI 解析/load-mode 单测（`config_vault_backup_uses_vault_bootstrap_load_mode`、`config_vault_backup_accepts_key_path`、`config_vault_restore_uses_vault_bootstrap_load_mode`、`config_vault_restore_requires_force`）与核心功能单测（`test_backup_key_creates_key_and_meta_file`、`test_restore_key_verifies_and_replaces_key_file`、`test_restore_key_rejects_backup_that_does_not_unlock_vault`）。
+> **已完成（2026-06-28）**：第 2–3 项已落地——新增 `config vault backup <DESTINATION> [--key-path <PATH>]` 与 `config vault restore <SOURCE> --force [--key-path <PATH>]` 运维命令（`src/commands/config.rs` 的 `exec_vault_backup` / `exec_vault_restore` + `vault_backup_cli` / `vault_restore_cli`；核心实现为 `VaultCore::backup_key` / `VaultCore::restore_key`）。两个命令均走 `LoadMode::VaultBootstrap`，`--key-path` 可覆盖按下文“适用范围”所述顺序选定的密钥路径；`restore` 必须 `--force` 确认。backup 将 key 文件复制到目标位置并写入 `.meta.json`（记录来源路径与备份时间），Unix 权限 `0600`；restore 先把备份复制到 `core_key.json.restore-tmp`，用 `VaultCore::from_database_config` 验证能解封当前数据库，再原子替换原 key 文件，验证失败时保留原 key 文件并返回错误。新增 CLI 解析/load-mode 单测（`config_vault_backup_uses_vault_bootstrap_load_mode`、`config_vault_backup_accepts_key_path`、`config_vault_restore_uses_vault_bootstrap_load_mode`、`config_vault_restore_requires_force`）与核心功能单测（`test_backup_key_creates_key_and_meta_file`、`test_restore_key_verifies_and_replaces_key_file`、`test_restore_key_rejects_backup_that_does_not_unlock_vault`）。
 
 验收标准：
 
@@ -1092,6 +1092,8 @@ Config::new
 #### 适用范围
 
 - `core_key.json` 保存嵌入式 RustyVault 实例的本地自动解封密钥材料。
+- 服务启动、只读审计和配置命令优先采用 `MEGA_VAULT__CORE_KEY_PATH`，其次采用 `vault.core_key_path`。两者均未设置才使用 `mega_base()/vault/core_key.json`。指定文件缺失时不会回退到默认文件。建议使用绝对路径，修改后重启全部副本。见[配置指南](../configuration.zh.md)。
+- `config vault backup`、`restore`、`rekey` 和 `reset` 的 `--key-path <PATH>` 参数优先级最高，只影响本次操作。恢复时该参数指定写入位置，备份时指定读取位置。
 - 数据库 `vault` 表保存加密后的 Vault 数据。
 - 当数据库已经初始化但 `core_key.json` 缺失时，服务启动必须故障关闭（fail-closed）；普通启动不得删除 `vault` 表数据。
 
@@ -1103,7 +1105,7 @@ Config::new
    mega2 --config <path> config vault backup /secure/backup/path/vault-key.bak
    ```
 
-   该命令会复制 `mega_base()/vault/core_key.json` 到目标位置，并在同目录生成 `.meta.json` 元数据文件，记录来源路径和备份时间。若目标路径是目录，命令会自动生成带时间戳的文件名。备份文件在 Unix 下会被强制设为 `0600` 权限。
+   该命令会复制按上述顺序选定的密钥文件到目标位置，并在同目录生成 `.meta.json` 元数据文件，记录来源路径和备份时间。若目标路径是目录，命令会自动生成带时间戳的文件名。备份文件在 Unix 下会被强制设为 `0600` 权限。
 
 2. 将备份副本加密保存到应用主机之外的外部密钥管理系统、离线加密介质，或等效的受限凭据系统中。
 3. 除非快照本身已加密并有访问控制，否则 `core_key.json` 及其备份必须排除在容器镜像、日志采集、源码控制、支持包和普通文件系统快照之外。
@@ -1134,7 +1136,7 @@ Config::new
 
 #### 不需要恢复旧数据时的显式重置
 
-仅当丢失所有 Vault secret 可以接受时，才允许使用本流程。
+仅当丢失所有 Vault secret 可以接受时，才允许使用本流程。清空数据库的事务先于密钥备份提交。即使命令因重命名失败而返回错误，旧密钥文件仍在，也不能据此判断库中数据仍在。
 
 1. 停止 mega2。
 2. 备份数据库和任何现存的 `core_key.json`。
@@ -1145,7 +1147,7 @@ Config::new
 
 #### 重新生成 unseal 分片
 
-运维命令：`mega2 --config <path> config vault rekey --force [--key-path <PATH>]`（`src/commands/config.rs` 的 `exec_vault_rekey`）。该命令经最小 DB/Vault bootstrap 打开当前 vault，调用 `VaultCore::rekey_unseal_shares()`（底层 RustyVault 的 `generate_unseal_keys()`），用当前 KEK 的新 Shamir 分片集合重写 `core_key.json`，保留 Vault 数据。它是 `config vault reset` 之外第二个显式 vault 运维命令，沿用 `LoadMode::VaultBootstrap`，必须通过 `--force` 显式确认，`--key-path` 可覆盖默认 `core_key.json` 位置。
+运维命令：`mega2 --config <path> config vault rekey --force [--key-path <PATH>]`（`src/commands/config.rs` 的 `exec_vault_rekey`）。该命令经最小 DB/Vault bootstrap 打开当前 vault，调用 `VaultCore::rekey_unseal_shares()`（底层 RustyVault 的 `generate_unseal_keys()`），用当前 KEK 的新 Shamir 分片集合重写 `core_key.json`，保留 Vault 数据。它是 `config vault reset` 之外第二个显式 vault 运维命令，沿用 `LoadMode::VaultBootstrap`，必须通过 `--force` 显式确认，`--key-path` 可覆盖按上述顺序选定的密钥路径。
 
 当前限制：RustyVault 只是重新切分同一个 KEK。之前导出的 Shamir 分片集合仍可能恢复该 KEK，因此如果旧分片已经泄露，这不是完整的泄露恢复手段。命令在成功后会**显式打印**这一限制，提示旧分片集合仍可解封本 vault。要彻底使旧密钥材料失效，需要 KEK 轮换，或引入外部 KMS / transit auto-unseal 设计；这超出当前 vendored RustyVault 原语能力。
 
