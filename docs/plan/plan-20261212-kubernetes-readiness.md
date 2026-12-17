@@ -85,12 +85,13 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-38 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-20 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
 | 时间 | 触发 | 变更内容 | 原卡 → 新卡 | 受影响的引用 |
 |---|---|---|---|---|
+| `2026-12-17 06:53:39 UTC` | KRD-20 本地验收 | Vault Kubernetes 只读 Secret 卷、`..data` 符号链接与 `fsGroup` `0440` 权限兼容。 | KRD-20 | 实施证据、状态与索引 |
 | `2026-12-17 05:40:53 UTC` | KRD-38 本地验收 | Vault Step D 事务提交、崩溃恢复与 `CoreKeyMissing` fail-closed。 | KRD-38 | 实施证据、状态与索引 |
 | `2026-12-17 03:57:40 UTC` | KRD-04 本地验收 | Vault 冷启动锁与 Step A-C 密钥原子落盘。 | KRD-04 | 实施证据、状态与索引 |
 | `2026-12-17 02:56:09 UTC` | KRD-03 本地验收 | `database.auto_migrate` 配置、只读启动核验与 DDL-denied 角色。 | KRD-03 | 实施证据、状态与索引 |
@@ -2724,7 +2725,7 @@ EOF
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** **自 `KRD-04` 拆出**。改造 [`src/contract/vault/integration/vault_core.rs`](../../src/contract/vault/integration/vault_core.rs#L636-L725)（及 [`#L1642-L1735`](../../src/contract/vault/integration/vault_core.rs#L1642-L1735)）的 `prepare_key_dir`、`read_core_key` 与 `config` 回写路径，彻底兼容真实 Kubernetes `Secret` 只读挂载布局：① **严禁检查父挂载目录权限**（kubelet Secret/projected tmpfs 挂载目录固定为 `drwxrwxrwt` / `1777`），仅解析遵循符号链接（kubelet `..data/<key>`）后的最终目标文件权限与文件系统只读属性；② 检测只读文件系统（在 Linux/Unix 通过 `statvfs` `ST_RDONLY` 判定，并提供只读挂载测试 seam 同时拦截 `EROFS`）：在只读文件系统且目标 `core_key.json` 已存在、同时本次解封后无需变更持久化状态（`root_token.is_none()` 且无新派生/轮换令牌）时，**完全跳过 `chmod` 与 `O_TRUNC` 重写**；③ 在只读挂载校验最终目标文件权限：必须对当前 UID 可读、不可同组写、且无其它用户任何权限位（**`mode & 0o027 == 0`**，从而精准放行 kubelet 默认 `0400` 与 `fsGroup: 10001` 下生效的 `0440`，同时严格拒绝 `0444`/`0644`/`0660`/`0777`）；④ 在可写文件系统继续保持严格 `0700`/`0600` 加固并在只读卷遇到需写回新状态场景时 fail-closed 返回 [`MegaError` / `VaultError`](../errors.md)。在 [`tests/integration_vault.rs`](../../tests/integration_vault.rs) 新增模拟完整 kubelet Secret 布局（`1777` 父目录 + `..data` 符号链接 + `0440` 目标文件 + 真实只读挂载/RO seam）集成测试 `(new)`。
 
@@ -2738,20 +2739,20 @@ EOF
 
 **Acceptance criteria:**
 
-- [ ] `prepare_key_dir` 在目标键文件已位于只读挂载点时不检查也不尝试 `chmod` 父目录
-- [ ] 只读挂载判断沿符号链接解析至 `..data/<key>` 真实目标文件，不误判 kubelet `1777` 符号链接挂载目录
-- [ ] 只读文件系统上已存在有效密钥时，`read_core_key` 不调用 `chmod`
-- [ ] 只读目标密钥的权限掩码满足 `mode & 0o027 == 0`（接受 `0400` 与 `fsGroup` `0440`）
-- [ ] 只读文件系统上的过宽权限（`0444`、`0644`、`0660`、`0777`）均被 fail-closed 拒绝启动
-- [ ] 只读文件系统上解封状态没有持久化变更时，不调用 `replace_core_key`
-- [ ] 在只读文件系统遇到需要写入新令牌或状态时明确返回 fail-closed 错误
-- [ ] 新增集成测试还原 `1777` 目录、`..data` 符号链接、`0440` 权限与真实只读挂载/RO seam（含拒绝 `0444`/`0660`）
+- [x] `prepare_key_dir` 在目标键文件已位于只读挂载点时不检查也不尝试 `chmod` 父目录
+- [x] 只读挂载判断沿符号链接解析至 `..data/<key>` 真实目标文件，不误判 kubelet `1777` 符号链接挂载目录
+- [x] 只读文件系统上已存在有效密钥时，`read_core_key` 不调用 `chmod`
+- [x] 只读目标密钥的权限掩码满足 `mode & 0o027 == 0`（接受 `0400` 与 `fsGroup` `0440`）
+- [x] 只读文件系统上的过宽权限（`0444`、`0644`、`0660`、`0777`）均被 fail-closed 拒绝启动
+- [x] 只读文件系统上解封状态没有持久化变更时，不调用 `replace_core_key`
+- [x] 在只读文件系统遇到需要写入新令牌或状态时明确返回 fail-closed 错误
+- [x] 新增集成测试还原 `1777` 目录、`..data` 符号链接、`0440` 权限与真实只读挂载/RO seam（含拒绝 `0444`/`0660`）
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib contract::vault::integration::vault_core::tests::k8s_readiness_readonly_0440_skip_chmod -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --test integration_vault k8s_readiness_kubelet_0440_mount -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --test integration_vault`
+- [x] `source .env.test && cargo test -p mega2 --lib contract::vault::integration::vault_core::tests::k8s_readiness_readonly_0440_skip_chmod -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --test integration_vault k8s_readiness_kubelet_0440_mount -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --test integration_vault`
 
 **Dependencies:** `KRD-38`
 
@@ -30333,6 +30334,18 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-20（2026-12-17 06:53:39 UTC，`CARD_BASE=f3feb7f17a30be857114a595d96d290722b458a5`）。已核对 KRD-38 父链、签名头与末尾 DCO，回填其 SHA。开工重新核对 KRD-38、DEP-KRD-04 与对端 KUI-37，未占用平行计划写集。KRD-38 已移除无状态变化的热启动截断写，本卡单独验证只读卷不触发改写。Unix 打开最终目标后用同一个文件描述符执行 fstatvfs、权限判定和读取，避免 ..data 链接切换导致查验与读取对象不一致。只读挂载不检查父目录权限，不调整目录或文件权限，禁止状态更新。可写盘沿用 0700/0600 加固。单测注入只读、EROFS 及探测失败，对照 0400/0440 放行、0444/0644/0660/0777 拒绝、缺少运行令牌或残留根令牌时拒绝、密钥内容不变及可写盘加固。集成测试使用 CLI 生成的有效材料、专属 PG、1777 目录和双层 ..data 链接，在完整引导锁下只替换文件系统只读探测结果。测试入口沿用现有隐藏导出，不返回可用的 Vault 或密钥，无环境变量开关。
+
+另用 macOS 真实只读 HFS+ 磁盘映像执行四次 config secret check，分别核对 ST_RDONLY 和实际权限。0440、0400 退出 0，0444、0660 退出 1 并报告权限过宽，四次均保留密钥字节。映像已卸载并删除，独立 PG 测试库已删除并复扫。未将本机验证当作集群部署。临时文件上测量一万次 fstatvfs，均值 1.90 微秒、P95 2.42 微秒、最大 914.42 微秒，限本机单次系统调用及测量开销，不代表整段启动耗时。
+
+五份产品文档同步。部署指南补充 Pod 片段及可写原盘权限保护，错误指南解释只读权限和状态更新失败，英文补译原缺的 GitHub 同步错误章节以对齐结构。两对双语指南标题层级一致，五份文档共 132 条相对链接通过。子系统契约同步 KRD-38 的改名前清理特例和显式重置限制，纠正手工清表步骤。
+三个指定命令分别为 1、1、18 项通过。补测 VaultCore 25、存储 5、上下文 25、串行 Vault 18、Kubernetes 2 项全过。nightly 格式、严格 Clippy、GC-11、双构建通过，全量测试由 KRD-17 和 KRD-18 覆盖。
+
+初审 P2 由 Codex 逐项处理。补测在只读文件系统上对现有密钥、缺失密钥且目标子目录尚不存在两种情形执行 reset。前者检查密钥本身，后者先检查最近现有父目录。两次均在清库之前拒绝，断言两表完整快照及密钥字节不变。真实只读映像的额外 CLI 演练先纠正仓外命令拼接错误，再核验这两类 reset 的只读错误和后续成功读取，并再跑四种文件权限及资源回收。子系统契约和部署指南补齐只读重置拒绝条件。只读探测补测目标描述符为普通文件且 dev、ino 均等于符号链接最终目标。未实测 Linux kubelet 挂载，KRD-32 继续做 Linux 容器对照。新错误沿用 InitializationState 与 CoreKeyRead，不修改写集外的错误枚举。接受属主不可读时拒绝启动的兼容性变化，双语错误指南已注明可写盘需人工核实归属并恢复 0600。最终 GC-11、完整卡内命令和回归、严格格式与 lint、双构建已在最终代码上重新通过。
+
+第二轮 P2 已复核。需写回时拒绝的规则限于常规服务启动，注入同一只读挂载后，审计 open_readonly 对残留根令牌仍只读打开，对运行令牌不全仍返回原 ReadonlyRuntimeTokensIncomplete，新增两条断言并核对原文件。修正部署英文和手册，明确四个独立重置拒绝条件。只读更新及权限诊断沿用 InitializationState 的取舍由 Codex 接受，保留具体原因且不回显数据。三个指定命令、额外回归、格式、Clippy、GC-11、两项构建、真实只读 CLI 与五份文档复跑均通过。
+终审剩余一项 P2 由 Codex 接受。重置也要求能读取现有密钥并获取文件系统标志。仓外真实 CLI 在自有密钥为 0000 时 reset --force 返回 1 及 CoreKeyRead 文案，恢复 0600 后核对密钥字节及配置读取成功，专属库已删除。将重置前的可读性要求交给紧邻 KRD-05 部署说明及 KRD-39 子系统手册同步。 本卡 SHA 由后续提交回填。
+
 KRD-38（2026-12-17 05:40:53 UTC，`CARD_BASE=c8adbd7423bf60ba8130f32f8a87ad087e615054`）。已核对 KRD-04 父链、签名头与末尾 DCO，回填其 SHA。KRD-04 已在存储层实现锁表重验，本卡在持有会话锁时接入恢复和提交。先核对本地所有者及路径，改名前只在清理事务复验仅余匹配标记对时重置重试，改名后核对密钥完整性并解封，在同一事务中写入提交标记并移除初始化及所有者记录。热启动保留现有密钥，提交后遗留的有效所有者文件会在成功打开时清理。已提交库及旧库缺少密钥时在 Vault 数据写入前返回 CoreKeyMissing。无新增迁移。两份部署指南同步原盘恢复顺序、文件权限及不可自动接管的情形，标题层级一致，98 条相对链接通过。
 
 四项指定命令均按 --exact 各执行一项。VER1 用 PostgreSQL 触发器在初始化写入时中断，保留改名前临时文件，对空盘、错误 UUID 和额外占用逐项验证拒绝且两表快照不变。原盘恢复时移除匹配临时文件，保留无关文件。第二次在插入提交行后、删除标记时抛错，回滚后仍仅有初始化和所有者标记对。另一块空盘先取得锁仍无法改写存储。原盘重试在禁止删除 Vault 数据的触发器下成功，保留密钥字节和修改时间，提交标记唯一，两条临时标记及本地所有者文件均移除，写入的配置可读。VER2、VER3 删除密钥后分别核对提交库及模拟旧库的缺钥错误与两表全部记录相等。VER4 在重置事务内复核新增占用和错误所有者，拒绝清理且两表快照不变。
@@ -30452,8 +30465,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-37` | `in-progress` / `locally-accepted` | `32b607dc08e578deb52a8fafe903f9864244a87b` | PASS (exit=0): tests 2/2; checks 21/21; cases 25/25; tests 1/1; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:638cdcf2c057f6997bb97de5e394cb62c6a14044156e507a003a719ba3a26f3b | `N/A` | 继承 `KRD-17` |
 | `KRD-03` | `in-progress` / `locally-accepted` | `29bf98653ae2b47ec023e1c075e6590d7fa8cbf4` | PASS (exit=0): tests 5/5; cases 296/296; tests 125/125; checks 12/12; tests 8/8; tests 13/13; tests 1/1; tests 2/2; links 244/244; CONFIG_OK; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:04bbac62892c93fc75f5fab02c48c376a2b982be16e76ea3ada94ec75d36bf24 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; README.md; README.zh.md; config/config.toml; config/config-review.toml | 继承 `KRD-17` |
 | `KRD-04` | `in-progress` / `locally-accepted` | `860ed11ffe8582675432bf7231a5c2fd034bd02d` | PASS (exit=0): tests 2/2; tests 22/22; tests 5/5; tests 25/25; tests 13/13; tests 2/2; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK; links 98/98 | PASS (P0=0, P1=0, P2=3): sha256:95d0672a6a9a3f7910933c73fabc6be2057230e5a8c7d15db153bfd186418848 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-38` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 4/4; tests 24/24; tests 5/5; tests 25/25; tests 17/17; tests 2/2; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK; links 98/98 | PASS (P0=0, P1=0, P2=3): sha256:3d13eddabb78992d7fdb3866d85a11b263191ce7e449ac9278cc312297defef4 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-20` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-38` | `in-progress` / `locally-accepted` | `f3feb7f17a30be857114a595d96d290722b458a5` | PASS (exit=0): tests 4/4; tests 24/24; tests 5/5; tests 25/25; tests 17/17; tests 2/2; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK; links 98/98 | PASS (P0=0, P1=0, P2=3): sha256:3d13eddabb78992d7fdb3866d85a11b263191ce7e449ac9278cc312297defef4 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
+| `KRD-20` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 1/1; tests 1/1; tests 18/18; tests 25/25; tests 5/5; tests 25/25; tests 2/2; checks 4/4; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 132/132 | PASS (P0=0, P1=0, P2=1): sha256:55a63e73d59c1546e248cbc0960e8059f2aada1699a54d0dcc12a6141cf02998 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; docs/errors.md; docs/errors.en.md; docs/refactoring/vault.md | 继承 `KRD-17` |
 | `KRD-05` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-39` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-23` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |

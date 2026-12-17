@@ -80,6 +80,12 @@ use crate::common::errors::{ApiError, MegaError, RvError};
 5. 不要在 API/router、Vault 工具、contract 或 storage 模块中新增局部 `thiserror::Error` 枚举；局部解析错误也应放入 `common::errors`。
 6. 字符串型 fallback（如 `MegaError::Other` 和 `[code:xxx]`）只能用于兼容或过渡，新逻辑优先使用结构化变体。
 
+## Vault 只读密钥挂载
+
+- `VaultError::CoreKeyRead` 表示打不开真实目标或无法检查挂载状态。核对 `..data` 链接、进程 UID 和组权限。可写盘上属主无法读取文件时也会拒绝启动。核实文件归属后手动恢复 `0600`。
+- `VaultError::InitializationState` 中的 `read-only vault key permissions are too broad` 表示组可写或其他用户有权限。使用仅本用户可读的 `0400` 或受控组可读的 `0440`。
+- `read-only vault key requires a writable mount for updates` 表示首次初始化尚未完成、仍有根令牌、缺少运行令牌或操作需要更新密钥。按[部署指南](deployment.zh.md)在受控可写目录中处理，切勿输出密钥内容。
+
 ## 授权拒绝的状态码（UN-23）
 
 受 guard 保护的 `/api/v1/cl` 操作在授权被拒绝时返回 **403**，并在 OpenAPI 中显式声明该响应。

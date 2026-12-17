@@ -690,6 +690,14 @@ impl VaultCore {
         db_config: &DbConfig,
         key_path: PathBuf,
     ) -> VaultResult<(Self, Option<PathBuf>)> {
+        Self::reset_with_probe(db_config, key_path, mount_readonly).await
+    }
+
+    async fn reset_with_probe(
+        db_config: &DbConfig,
+        key_path: PathBuf,
+        probe: MountProbe,
+    ) -> VaultResult<(Self, Option<PathBuf>)> {
         let connection = database_connection(db_config)
             .await
             .map_err(|e| VaultError::DatabaseStorage(e.to_string()))?;
@@ -725,6 +733,31 @@ impl VaultCore {
                     "resolve the outstanding vault bootstrap owner before reset".into(),
                 ));
             }
+            if has_key && KeyFile::open(&key_path, probe)?.readonly {
+                return Err(readonly_update());
+            }
+            #[cfg(unix)]
+            if !has_key {
+                // With no key to inspect, check the nearest existing directory before deleting data.
+                let base = key_path.parent().unwrap_or(Path::new("."));
+                for parent in base.ancestors() {
+                    let dir = if parent.as_os_str().is_empty() {
+                        Path::new(".")
+                    } else {
+                        parent
+                    };
+                    match fs::File::open(dir) {
+                        Ok(file) => {
+                            if probe(&file).map_err(|e| key_io(dir, e))? {
+                                return Err(readonly_update());
+                            }
+                            break;
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(key_io(dir, e)),
+                    }
+                }
+            }
             vault_storage
                 .reset_all_with_claims()
                 .await
@@ -744,7 +777,8 @@ impl VaultCore {
                 None
             };
 
-            let vault = Self::config_locked(vault_storage.clone(), key_path).await?;
+            let vault =
+                Self::config_locked(vault_storage.clone(), key_path, mount_readonly).await?;
             Ok((vault, backup_path))
         })
         .await
@@ -762,12 +796,37 @@ impl VaultCore {
         with_bootstrap_lock(
             &vault_storage,
             shutdown,
-            Self::config_locked(vault_storage.clone(), key_path),
+            Self::config_locked(vault_storage.clone(), key_path, mount_readonly),
         )
         .await
     }
 
-    async fn config_locked(vault_storage: VaultStorage, key_path: PathBuf) -> VaultResult<Self> {
+    /// Exercise the projected Secret path without requiring mount privileges.
+    #[cfg(unix)]
+    #[doc(hidden)]
+    pub async fn verify_secret_mount_for_it(
+        connection: DatabaseConnection,
+        key_path: PathBuf,
+    ) -> VaultResult<()> {
+        let storage = VaultStorage {
+            base: BaseStorage::new(Arc::new(connection)),
+        };
+        with_bootstrap_lock(&storage, &CancellationToken::new(), async {
+            if !key_present(&key_path)? {
+                return Err(VaultError::CoreKeyMissing { path: key_path });
+            }
+            Self::config_locked(storage.clone(), key_path, |_| Ok(true))
+                .await
+                .map(drop)
+        })
+        .await
+    }
+
+    async fn config_locked(
+        vault_storage: VaultStorage,
+        key_path: PathBuf,
+        probe: MountProbe,
+    ) -> VaultResult<Self> {
         let state = vault_storage
             .bootstrap_state()
             .await
@@ -784,7 +843,16 @@ impl VaultCore {
             }
             _ => None,
         };
-        if let Some(dir) = key_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let key_file = if key_file_exists {
+            Some(KeyFile::open(&key_path, probe)?)
+        } else {
+            None
+        };
+        let mut readonly = key_file.as_ref().is_some_and(|key| key.readonly);
+        if readonly && bootstrap_owner.is_some() {
+            return Err(readonly_update());
+        }
+        if !readonly && let Some(dir) = key_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             prepare_key_dir(dir)?;
         }
         if let Some(owner) = bootstrap_owner {
@@ -828,14 +896,17 @@ impl VaultCore {
             .await
             .map_err(|e| VaultError::InitializationState(e.to_string()))?;
 
-        let mut core_key = if key_file_exists {
+        let mut core_key = if let Some(mut file) = key_file {
             if !storage_initialized {
                 return Err(VaultError::CoreKeyExistsWithoutInitializedStorage { path: key_path });
             }
-            let key = read_core_key(&key_path)?;
-            if bootstrap_owner.is_some()
-                && (key.root_token.is_some() || !key.runtime_tokens.is_complete())
-            {
+            let key = file.read_core_key(&key_path)?;
+            readonly = file.readonly;
+            let needs_update = key.root_token.is_some() || !key.runtime_tokens.is_complete();
+            if readonly && (bootstrap_owner.is_some() || needs_update) {
+                return Err(readonly_update());
+            }
+            if bootstrap_owner.is_some() && needs_update {
                 return Err(VaultError::InitializationState(
                     "incomplete pending vault key".into(),
                 ));
@@ -917,7 +988,7 @@ impl VaultCore {
                 revoke_root_token(&rvault, &root_token).await?;
             }
             // The database may have committed just before the owner exited.
-            if key_present(&owner_path)? {
+            if !readonly && key_present(&owner_path)? {
                 let owner = owner_id(&owner_path)?;
                 let committed = sqlx::query_scalar::<_, bool>(
                     "SELECT EXISTS (SELECT FROM vault_create_once WHERE logical_name = $1)",
@@ -972,6 +1043,14 @@ impl VaultCore {
         vault_storage: VaultStorage,
         key_path: PathBuf,
     ) -> VaultResult<Self> {
+        Self::open_readonly_with_probe(vault_storage, key_path, mount_readonly).await
+    }
+
+    async fn open_readonly_with_probe(
+        vault_storage: VaultStorage,
+        key_path: PathBuf,
+        probe: MountProbe,
+    ) -> VaultResult<Self> {
         let backend = Arc::new(ReadonlyBackend::new(Arc::new(JupiterBackend::new(
             vault_storage.clone(),
         ))));
@@ -993,7 +1072,7 @@ impl VaultCore {
             return Err(VaultError::CoreKeyMissing { path: key_path });
         }
 
-        let core_key = read_core_key(&key_path)?;
+        let core_key = KeyFile::open(&key_path, probe)?.read_core_key(&key_path)?;
         let expected_shares = seal_config.secret_threshold as usize;
         if core_key.secret_shares.len() < expected_shares {
             return Err(VaultError::CoreKeyTooFewShares {
@@ -1894,27 +1973,106 @@ fn prepare_key_dir(dir: &Path) -> VaultResult<()> {
     Ok(())
 }
 
-fn read_core_key(path: &Path) -> VaultResult<CoreKey> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
+type MountProbe = fn(&fs::File) -> std::io::Result<bool>;
 
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600)).map_err(|source| {
-            VaultError::CoreKeyWrite {
+#[cfg(unix)]
+fn mount_readonly(file: &fs::File) -> std::io::Result<bool> {
+    use std::{mem::MaybeUninit, os::fd::AsRawFd};
+    let mut stat = MaybeUninit::<libc::statvfs>::uninit();
+    // SAFETY: the file owns a live descriptor and the output is used only on success.
+    let result = unsafe { libc::fstatvfs(file.as_raw_fd(), stat.as_mut_ptr()) };
+    if result != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: fstatvfs initialized the structure on success.
+    Ok(unsafe { stat.assume_init() }.f_flag & libc::ST_RDONLY != 0)
+}
+
+#[cfg(not(unix))]
+fn mount_readonly(_: &fs::File) -> std::io::Result<bool> {
+    Ok(false)
+}
+
+fn readonly_update() -> VaultError {
+    VaultError::InitializationState(
+        "read-only vault key requires a writable mount for updates".into(),
+    )
+}
+
+struct KeyFile {
+    file: fs::File,
+    readonly: bool,
+}
+
+impl KeyFile {
+    fn open(path: &Path, probe: MountProbe) -> VaultResult<Self> {
+        let read_error = |source| VaultError::CoreKeyRead {
+            path: path.to_path_buf(),
+            source,
+        };
+        let mut options = fs::OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.custom_flags(libc::O_NONBLOCK);
+        }
+        // Follow ..data once. Inspect permissions and read bytes on that same descriptor.
+        let file = options.open(path).map_err(read_error)?;
+        if !file.metadata().map_err(read_error)?.is_file() {
+            return Err(read_error(std::io::ErrorKind::InvalidInput.into()));
+        }
+        let readonly = match probe(&file) {
+            Ok(value) => value,
+            #[cfg(unix)]
+            Err(e) if e.raw_os_error() == Some(libc::EROFS) => true,
+            Err(e) => return Err(read_error(e)),
+        };
+        Ok(Self { file, readonly })
+    }
+
+    fn read_core_key(&mut self, path: &Path) -> VaultResult<CoreKey> {
+        use std::io::Read;
+
+        let read_error = |source| VaultError::CoreKeyRead {
+            path: path.to_path_buf(),
+            source,
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if !self.readonly {
+                match self.file.set_permissions(fs::Permissions::from_mode(0o600)) {
+                    Ok(()) => {}
+                    Err(e) if e.raw_os_error() == Some(libc::EROFS) => self.readonly = true,
+                    Err(e) => return Err(key_io(path, e)),
+                }
+            }
+            if self.readonly
+                && self
+                    .file
+                    .metadata()
+                    .map_err(read_error)?
+                    .permissions()
+                    .mode()
+                    & 0o027
+                    != 0
+            {
+                return Err(VaultError::InitializationState(
+                    "read-only vault key permissions are too broad".into(),
+                ));
+            }
+        }
+        let mut key_data = Vec::new();
+        self.file.read_to_end(&mut key_data).map_err(read_error)?;
+        let key = serde_json::from_slice::<CoreKey>(&key_data).map_err(|source| {
+            VaultError::CoreKeyDeserialize {
                 path: path.to_path_buf(),
                 source,
             }
         })?;
+        Ok(key)
     }
-
-    let key_data = fs::read(path).map_err(|source| VaultError::CoreKeyRead {
-        path: path.to_path_buf(),
-        source,
-    })?;
-    serde_json::from_slice::<CoreKey>(&key_data).map_err(|source| VaultError::CoreKeyDeserialize {
-        path: path.to_path_buf(),
-        source,
-    })
 }
 
 fn key_io(path: &Path, source: std::io::Error) -> VaultError {
@@ -2196,6 +2354,25 @@ mod tests {
         #[cfg(unix)]
         {
             use std::os::unix::fs::symlink;
+            let bytes = fs::read(&path).unwrap();
+            let snapshot = || {
+                sqlx::query_scalar::<_, String>(
+                    "SELECT jsonb_build_array(
+                    (SELECT jsonb_agg(to_jsonb(v) ORDER BY to_jsonb(v)) FROM vault v),
+                    (SELECT jsonb_agg(to_jsonb(c) ORDER BY logical_name) FROM vault_create_once c)
+                 )::text",
+                )
+                .fetch_one(pool)
+            };
+            let before = snapshot().await.unwrap();
+            for candidate in [path.clone(), tmp.path().join("absent").join(CORE_KEY_FILE)] {
+                let refused = VaultCore::reset_with_probe(&config, candidate, |_| Ok(true)).await;
+                assert!(
+                    matches!(refused, Err(VaultError::InitializationState(msg)) if msg.contains("requires a writable mount"))
+                );
+                assert!(before == snapshot().await.unwrap());
+                assert!(bytes == fs::read(&path).unwrap());
+            }
             let broken = tmp.path().join("broken");
             symlink(tmp.path().join("missing"), &broken).unwrap();
             assert!(matches!(
@@ -2424,6 +2601,103 @@ mod tests {
             .execute(&mut *holder)
             .await
             .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn k8s_readiness_readonly_0440_skip_chmod() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        let storage = test_vault_storage(tmp.path()).await;
+        let dir = tmp.path().join("vault");
+        let path = dir.join(CORE_KEY_FILE);
+        VaultCore::config(storage.clone(), path.clone())
+            .await
+            .unwrap();
+        let bytes = fs::read(&path).unwrap();
+        let target = dir.join("key");
+        fs::rename(&path, &target).unwrap();
+        symlink("key", &path).unwrap();
+        {
+            use std::os::unix::fs::MetadataExt;
+            let target_meta = fs::metadata(&target).unwrap();
+            let opened = KeyFile::open(&path, |file| {
+                assert!(file.metadata()?.is_file());
+                Ok(true)
+            })
+            .unwrap()
+            .file
+            .metadata()
+            .unwrap();
+            assert_eq!(
+                (opened.dev(), opened.ino()),
+                (target_meta.dev(), target_meta.ino())
+            );
+        }
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        let open =
+            |probe: MountProbe| VaultCore::config_locked(storage.clone(), path.clone(), probe);
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o1777)).unwrap();
+        let modified = fs::metadata(&target).unwrap().modified().unwrap();
+        for bits in [0o400, 0o440, 0o444, 0o644, 0o660, 0o777] {
+            fs::set_permissions(&target, fs::Permissions::from_mode(bits)).unwrap();
+            let result = open(|_| Ok(true)).await;
+            if matches!(bits, 0o400 | 0o440) {
+                result.unwrap();
+            } else {
+                assert!(
+                    matches!(result,Err(VaultError::InitializationState(msg)) if msg.contains("permissions are too broad"))
+                );
+            }
+            assert_eq!(mode(&target), bits);
+            assert_eq!(mode(&dir), 0o1777);
+            assert_eq!(modified, fs::metadata(&target).unwrap().modified().unwrap());
+            assert!(fs::read(&target).unwrap() == bytes);
+        }
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o440)).unwrap();
+        open(|_| Err(std::io::Error::from_raw_os_error(libc::EROFS)))
+            .await
+            .unwrap();
+        assert_eq!(mode(&target), 0o440);
+        assert!(matches!(
+            open(|_| Err(std::io::ErrorKind::PermissionDenied.into())).await,
+            Err(VaultError::CoreKeyRead { .. })
+        ));
+        for root in [true, false] {
+            let mut key: CoreKey = serde_json::from_slice(&bytes).unwrap();
+            if root {
+                key.root_token = Some("test".into());
+            } else {
+                key.runtime_tokens.config.clear();
+            }
+            let changed = serde_json::to_vec(&key).unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+            fs::write(&target, &changed).unwrap();
+            fs::set_permissions(&target, fs::Permissions::from_mode(0o440)).unwrap();
+            assert!(
+                matches!(open(|_| Ok(true)).await, Err(VaultError::InitializationState(msg)) if msg.contains("requires a writable mount"))
+            );
+            let audit =
+                VaultCore::open_readonly_with_probe(storage.clone(), path.clone(), |_| Ok(true))
+                    .await;
+            if root {
+                assert!(audit.unwrap().is_readonly());
+            } else {
+                assert!(matches!(
+                    audit,
+                    Err(VaultError::ReadonlyRuntimeTokensIncomplete)
+                ));
+            }
+            assert!(fs::read(&target).unwrap() == changed);
+            assert_eq!(mode(&target), 0o440);
+            assert_eq!(mode(&dir), 0o1777);
+        }
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&target, &bytes).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        VaultCore::config(storage, path).await.unwrap();
+        assert_eq!(mode(&target), 0o600);
+        assert_eq!(mode(&dir), 0o700);
     }
 
     #[cfg(unix)]

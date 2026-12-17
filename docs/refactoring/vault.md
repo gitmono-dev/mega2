@@ -310,7 +310,9 @@ vendored 已删除。`src/vault/` 的 82 个 `.rs`（连同 `README.md` 与三�
 
 因此，后续把可迁移凭据写入 vault 时，不需要重新发明 secret 存储能力。真正需要补齐的是安全加固、初始化语义、错误模型、最小 bootstrap、运维命令和配置侧的 `SecretRef` resolver。
 
-新增运维命令：`config vault reset --force` 调用 `VaultCore::reset()`，先删除 `vault` 表全部数据，再将已有的 `core_key.json` 备份为带时间戳的 `.json.bak.<timestamp>`，最后重新初始化 RustyVault 并签发新的限权 token。该命令是破坏性操作，必须通过 `--force` 显式确认，普通启动和服务启动不再隐式触发清库。`config vault backup <DESTINATION> [--key-path <PATH>]` 与 `config vault restore <SOURCE> --force [--key-path <PATH>]` 已补齐 key material 备份/恢复路径：backup 复制 `core_key.json` 到目标位置并写入 `.meta.json` 元数据；restore 在临时文件上验证备份 key 能解封当前数据库后原子替换 `core_key.json`，避免 key 丢失场景下无法恢复。
+`config vault reset --force` 是破坏性操作。它获取引导锁后检查密钥路径、所有者文件和数据库标记。初始化进行中、仍有所有者文件、现有路径不是普通文件或密钥位于只读文件系统时拒绝执行。密钥不存在时，Unix 上先检查最近的现有父目录所在的挂载是否只读。维护前须备份数据库及密钥目录。允许重置时，在同一事务内清空 `vault` 与 `vault_create_once`，随后将旧密钥移至带时间戳的备份路径，再重新初始化并签发限权令牌。文件操作和数据库事务无法一同回滚。
+
+`config vault backup <DESTINATION> [--key-path <PATH>]` 与 `config vault restore <SOURCE> --force [--key-path <PATH>]` 已补齐 key material 备份/恢复路径：backup 复制 `core_key.json` 到目标位置并写入 `.meta.json` 元数据；restore 在临时文件上验证备份 key 能解封当前数据库后原子替换 `core_key.json`，避免 key 丢失场景下无法恢复。
 
 ## 当前实现状态速览表（2026-06-17）
 
@@ -320,7 +322,7 @@ vendored 已删除。`src/vault/` 的 82 个 `.rs`（连同 `README.md` 与三�
 | KV secret 读写删 | 已实现并收窄 | `read_secret` / `write_secret` / `delete_secret` 使用相对 `SecretName`，拒绝 `/`、`secret/`、空段和 `..`。 |
 | vault 物理后端 | 已拆边界 | `JupiterBackend` 依赖 `VaultBackendStorage`，生产由 `VaultStorage` 适配；可 DB-only 构造 `VaultCore`。 |
 | `core_key.json` 自动解封 | 已加固 | 只保存 unseal 分片和限权 runtime tokens，不再长期保存 `root_token`；缺 key fail-closed，不清库。 |
-| 显式 vault reset 命令 | 已实现 | `config vault reset --force` 删除 `vault` 表、备份 `core_key.json`、重新初始化；普通启动不再隐式清库。 |
+| 显式 vault reset 命令 | 已实现 | `config vault reset --force` 通过上述检查后清空存储和占用记录、备份旧密钥并重新初始化。 |
 | unseal 分片 rekey 命令 | 已实现 | `config vault rekey --force [--key-path]` 经最小 bootstrap 调用 `VaultCore::rekey_unseal_shares()` 重写 `core_key.json` 分片、保留数据；显式提示旧分片仍可解封、彻底失效需 KEK 轮换（阶段 J 第 1 项）。 |
 | root token 生命周期 | 已接入最小权限 | 初始化后安装 mega2 ACL policy、签发限权 token、撤销 root token；常规 secret 路径不持有 root token；generic token 显式拒绝 `secret/config/*`，并有 config/generic token 隔离单测。 |
 | secret 访问审计 | 已接 hook，可配置且默认开启，失败策略已记录，含 caller 身份 | `VaultCoreInterface` read/write/delete 记录 `vault_audit` 事件（含 `operation`、`secret_name`、`outcome`、`caller`），不包含 secret 值、root token 或分片；`audit_secret_access` 已 doc-comment 显式记录 fail-open 策略（审计经 infallible 的 `tracing`，绝不阻断 secret 操作）；caller 身份经 `tokio::task_local!`（`with_audit_caller`）由入口点注入（`config secret set/check/rotate`、`config validate --resolve-secrets`、startup/reload 的 `mail.password_ref` 解析），未注入时为 `"unknown"`；`config.vault.audit.enabled`（默认 `true`，经 `VaultCore::with_audit_config` 注入）可显式 opt-out。**（2026-06-27）可配置审计 sink 已落地**：`config.vault.audit.sink` 支持 `tracing`（默认，infallible）与 `file`（`file_path` 指定的持久化 append-only JSONL，每条 `sync_all` fsync，独立于进程日志管道），并新增 `config.vault.audit.fail_closed`：当可失败 sink（`file`）写入失败时，`true` 让 secret 操作随之失败（non-repudiation over availability），默认 `false`（fail-open，仅告警不阻断）。`audit_secret_access` 已返回 `Result`，read/write/delete 在操作本身成功时才把 fail-closed 审计错误上抛。文件记录只含 `ts`/`operation`/`secret_name`/`outcome`/`caller`，绝不含 secret 值。 |
@@ -331,11 +333,11 @@ vendored 已删除。`src/vault/` 的 82 个 `.rs`（连同 `README.md` 与三�
 
 本文档中以下约束是硬边界，任何实现偏离都必须重新评审：
 
-1. **fail-closed 以 `inited()` 为准，绝不在 key 缺失时清库。** DB 已初始化但 `core_key.json` 缺失时必须返回错误（`VaultError::CoreKeyMissing`，见 `vault_core.rs`），绝不调用 `delete_all()`——否则会静默销毁全部已存 secret；空 DB 无 key 仍允许首次初始化。
+1. **已提交库和历史库缺钥时拒绝启动。** 返回 `VaultError::CoreKeyMissing`，保留两表原状。空库且占用为空时允许首次初始化。ADR-KRD-03 的唯一自动清理情形是未提交的首次初始化在密钥改名前中断。必须明确密钥不存在、本地所有者 UUID 匹配，且在清理事务锁表后再次确认仅有进行中和匹配的所有者两行。改名后中断时验证并复用原密钥、补交事务，禁止清库。不同所有者、额外占用或无法确认路径时拒绝恢复。见[部署指南](../deployment.zh.md)。
 2. **root token、unseal 分片、secret 明文绝不被主动写入日志/输出。** 这些材料一旦泄露即等于 vault 失守；`core_key.json` 只持久化 unseal 分片与限权 runtime token，不再长期保存 root token（初始化后即撤销）。`vault_lifecycle_never_logs_root_token_shares_or_secret_values` 回归测试在初始化任务线程的 `tracing` 路径上守卫这一点；stdout/`log::` facade/vault 后台线程的捕获留白见「风险与约束」。
 3. **常规 secret 访问必须使用限权 token，不得使用 root token。** 初始化时安装 ACL policy 并签发 ssh/pgp/nostr/pki/config/generic 限权 token；config token 与 generic token 必须 ACL 隔离（config token 不能读 generic secret，反之亦然），有矩阵测试。
 4. **vault 运维命令必须使用最小 DB/Vault bootstrap。** `config secret set/check`、`config vault reset/rekey/backup/restore` 只依赖数据库与 vault key 操作 secret；`config validate --resolve-secrets` 会解析并校验完整配置（含 Redis、对象存储等字段的校验规则）并经 vault 解析 secret。它们都**不得初始化** Redis 连接、对象存储后端、完整 `Storage` 或 HTTP 服务（不构造完整 `AppContext`）；缺数据库/vault 时给出明确前置提示而非 panic。
-5. **自动解封材料是静态保护边界，不能用“放进 vault”替代部署侧托管。** 自动解封所需的 unseal 分片仍落在本地 `core_key.json`，能读取该文件的攻击者即可解封。生产高敏感部署必须配套 KMS/secret manager、受控挂载（Unix `0700`/`0600`）、备份恢复与恢复演练；备份恢复运行手册必须与 fail-closed 配套（否则 key 丢失从“自动重建”变成“无法恢复”）。
+5. **自动解封材料是静态保护边界，不能用“放进 vault”替代部署侧托管。** 自动解封所需的 unseal 分片仍落在本地 `core_key.json`，能读取该文件的攻击者即可解封。生产高敏感部署必须配套 KMS/secret manager、受控挂载（Unix 可写盘 `0700`/`0600`，只读卷规则见下文）、备份恢复与恢复演练；备份恢复运行手册必须与 fail-closed 配套（否则 key 丢失从“自动重建”变成“无法恢复”）。
 6. **KEK 轮换无 libvault 内建原语，不在本计划承诺。** `init()` 后 KEK 不可变；unseal 分片 rekey（`rekey_unseal_shares`）可用，但彻底使旧分片失效需 KEK 轮换，须另立专项。
 7. **任何源码阶段都必须通过三项 gate。** `cargo +nightly fmt --all --check`、`cargo clippy --all-targets --all-features -- -D warnings`、`source .env.test && cargo test --all` 全绿方可交付；禁止 blanket `#[allow]` 掩盖。
 
@@ -547,12 +549,12 @@ sequenceDiagram
 
 否则，`SecretRef` 只能避免凭据进入 TOML，不能避免凭据进入日志。
 
-### `core_key.json` 权限未显式收紧
+### `core_key.json` 的权限与挂载
 
-当前 `core_key.json` 使用 `std::fs::File::create` 创建，依赖系统默认 umask。生产前需要显式加固：
+首次写入使用同目录私有临时文件并原子改名。后续打开时区分可写原盘和只读挂载。
 
-- Unix 下 vault 目录权限应为 `0700` 或等价限制。
-- Unix 下 `core_key.json` 权限应为 `0600`。
+- Unix 可写盘上的 Vault 目录为 `0700`，`core_key.json` 为 `0600`。
+- 已完成初始化的副本可挂载只读 Secret。沿 `..data` 打开目标，使用同一个文件描述符检查 `fstatvfs` 的 `ST_RDONLY`、权限与内容。只读挂载要求文件可读且 `mode & 0o027 == 0`，支持 `0400` 和 `0440`。不检查或修改挂载目录的权限，不修改文件权限，也不重写密钥。常规服务启动若需更新运行令牌或移除根令牌，拒绝启动。审计读取 `open_readonly` 遵守相同的文件权限规则，既不补发令牌也不撤销根令牌，缺少运行令牌时仍返回 `ReadonlyRuntimeTokensIncomplete`。
 - 容器镜像、备份、日志采集必须排除该文件。
 - 生产部署应优先考虑 systemd credential、Kubernetes Secret volume 或外部 secret manager 注入 key material，而不是长期保存普通明文文件。
 
@@ -1105,7 +1107,7 @@ Config::new
 
 2. 将备份副本加密保存到应用主机之外的外部密钥管理系统、离线加密介质，或等效的受限凭据系统中。
 3. 除非快照本身已加密并有访问控制，否则 `core_key.json` 及其备份必须排除在容器镜像、日志采集、源码控制、支持包和普通文件系统快照之外。
-4. Unix 环境下，保持 vault 目录权限为 `0700`，`core_key.json` 与备份文件权限为 `0600`。
+4. Unix 可写盘上，保持 vault 目录权限为 `0700`，`core_key.json` 与备份文件权限为 `0600`。
 
 #### DB 数据存在但 key 文件缺失时的恢复
 
@@ -1136,10 +1138,8 @@ Config::new
 
 1. 停止 mega2。
 2. 备份数据库和任何现存的 `core_key.json`。
-3. 在受控维护流程中删除 `vault` 表数据，或重建数据库。
-4. 删除旧的 `core_key.json`。
-5. 启动 mega2，使其针对未初始化的 vault store 执行首次初始化。
-6. 重新创建必要的 secret。
+3. 核对上述拒绝条件并在可写原盘上执行 `mega2 --config <path> config vault reset --force`。不要自行清空表或删除密钥和所有者文件。若初始化尚未完成，先按[部署指南](../deployment.zh.md)核查原盘及恢复条件。
+4. 重新创建必要的 secret，更新受控备份和对应 Secret，再启动副本。
 
 普通服务启动绝不能隐式执行这个重置。
 
@@ -1290,7 +1290,7 @@ Rust 应用接口不再向普通调用方暴露 root token，secret 操作通过
 
 1. `VaultCore::new` / `VaultCore::config` 改为返回 `Result`，引入不泄敏的 `VaultError`。
 2. 删除 root token、分片、key 文件内容的所有输出（stdout / stderr / tracing）。
-3. fail-closed 以 `rvault…inited()` 为准：DB 已初始化但 key 缺失即失败、不清库；空 DB 无 key 仍可合法首次初始化。
+3. 已提交库和历史库缺钥时拒绝启动。空库初始化和改名前中断的受控恢复遵守硬约束 1。
 4. key 文件和目录创建时设置权限（目录 `0700`、`core_key.json` `0600`）。
 5. 把 `test_vault_reinitialize_after_file_loss` 改为：DB 已初始化时缺 key 不清空数据，并新增空 DB 首次初始化用例。
 6. 更新调用方（至少 `AppContext::new` 返回错误传播、`ssh_server.rs` 读取/生成失败处理），让启动失败返回可诊断错误。注意：此项会引入少量 context/commands 侧适配，属于 A2 允许的最小波及范围。

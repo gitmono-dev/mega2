@@ -80,6 +80,12 @@ When adding an error:
 5. Do not add local `thiserror::Error` enums in API/router, Vault tooling, contract, or storage modules; local parse errors also belong in `common::errors`.
 6. String fallbacks (such as `MegaError::Other` and `[code:xxx]`) are only for compatibility or transition; new logic should prefer structured variants.
 
+## Read-only Vault key mounts
+
+- `VaultError::CoreKeyRead` indicates a failure to open the target or inspect its mount. Check the `..data` link, process UID and group access. Startup also fails if the owner cannot read the file on a writable disk. Verify ownership and restore mode `0600` manually.
+- `VaultError::InitializationState` with `read-only vault key permissions are too broad` indicates group write access or permissions for others. Use `0400` for owner-only access or `0440` for a trusted group.
+- `read-only vault key requires a writable mount for updates` indicates incomplete initialization, a remaining root token, missing runtime tokens or an operation requiring a key update. Follow the [deployment guide](deployment.md) to perform maintenance in a controlled writable directory. Never log key contents.
+
 ## Status Codes for Authorization Denials (UN-23)
 
 Guarded `/api/v1/cl` operations return **403** when authorization is denied, and declare that response explicitly in OpenAPI.
@@ -258,6 +264,24 @@ WH-14 adds two more `MegaError::Other` config errors of the same kind. Both run 
 - `[[storage_events.targets]] oci_repositories contains an invalid OCI repository name`: filter entries must be canonical distribution `remoteName`s, using the same check as inbound `/v2` (single implementation in `src/common/oci_name.rs`, case-sensitive, no folding). A name the router can never produce can never match, which would be a silently dead subscription, so it fails closed.
 
 Neither diagnostic echoes the target `url`, `secret_ref`, or any secret; they only name the field path and the rule.
+
+## plan-20260920 (GitHub outbound sync operator HTTP errors, `OX-76`)
+
+The `[github_sync]` operator API returns `GithubSyncOperatorErrorDto { code, message }`, registered in the `ApiDoc` OpenAPI components. The response excludes internal error strings and raw context types.
+
+- `401 Unauthorized` — `code = "unauthenticated"` for a missing or unknown operator token
+- `403 Forbidden` — `code = "forbidden"` for a recognized token outside its binding or action scope
+- `404 Not Found` — `code = "unknown_binding"` when an authorized request names a binding that does not exist
+- `409 Conflict` — `code = "precondition_mismatch" | "cursor_cas_conflict" | "state_not_allowed"`
+- `500 Internal Server Error` — `code = "audit_unavailable" | "internal_error"`, including failed audit writes
+
+The write audit record (`OX-111`, `OperatorAuditRecord`) allows only `actor_name`, `binding_id`, `action`, `idempotency_key` and `outcome_code`. Its constructor requires an authenticated `AuthorizedOperator`, a key validated by `OperatorAuditIdempotencyKey::parse` and an `OperatorAuditOutcomeCode` enum value. It rejects generic internal objects and unchecked diagnostic text. Custom `Serialize` and `Debug` implementations (`OX-154`) redact every field to keep operator tokens, GitHub PATs, SSH private keys and raw stderr out of the output.
+
+Before any write, `execute_audited_operator_write` (`OX-46`) must record a named event through `OperatorAuditSink`. If the audit write fails, the command returns `500 audit_unavailable` and leaves the cursor unchanged. The shared `cursor-reset` and `force` preflight (`OX-45`, `preflight_operator_expected_tips` and `verify_preflight_generation_unchanged`) returns `409` for missing or invalid `expected_remote_tip` or `expected_local_oid`, a binding outside `parked` or a change of `generation` during the request. It leaves the cursor untouched and never falls back to `force`. The live recheck (`OX-78`, `revalidate_operator_expected_tips`) performs SSH `advertise` and reads the native local `main` OID on every request, independently of cached `status` observations. A mismatch on either side returns `409 precondition_mismatch` without writing the cursor.
+
+`POST /api/v1/github-sync/bindings/{id}/cursor-reset` (`OX-17`) requires the `cursor_reset` scope (`OX-37`), runs the preflight and live recheck, and requires equal nonzero tips. After audit, it performs cursor CAS (`OX-137`) without receive-pack. A CAS race returns `409 cursor_cas_conflict`.
+
+`POST /api/v1/github-sync/bindings/{id}/force` (`OX-18`) requires the separate `force` scope. Following the same tip checks, it validates a third OID to construct `ValidatedForce`, completes the audit and then invokes the send primitive (`OX-79`). Remote `ng` maps to `409 precondition_mismatch`, a CAS race to `409 cursor_cas_conflict`, and audit, remote or transport failure to `500`. Each leaves the parked cursor unchanged.
 
 ## plan-20261201-service-principal-bot (Delegated Bot `X-Mega-Service-Assertion` `401` / `403` Semantics and Priority, `SPB-03`)
 

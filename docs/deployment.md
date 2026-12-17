@@ -154,11 +154,34 @@ Only when storage and claims are both empty does the owner persist a random iden
 
 After the rename, Vault records the commit and removes the initialization and owner markers in one transaction, then removes the local owner file. If startup stops midway, retry with one replica on the original disk. Preserve the contents of the regular file `core_key.json.owner` and its Unix mode `0600`, including across volume mounts. Vault clears unfinished initialization data and retries only if the local identifier matches the sole registered owner, the key is absent and the cleanup transaction confirms there are no other claims. After a rename, Vault unseals with the existing key and finishes the transaction. The next successful open removes a valid owner file left behind after commit.
 
-Every writable Vault open takes the lock, including warm starts, configuration commands and replicas with automatic migrations disabled. Use direct connections or session pooling, reserve extra connections and size `database.acquire_timeout` for concurrent replica startup. If initialization is incomplete or the owner file is invalid, stop other replicas, preserve the key directory and database, and verify the original disk, permissions and backups. Clearing only the `vault` table leaves claims in `vault_create_once`. Use `config vault reset --force` for a planned reset only after backing up and explicitly accepting data loss. Reset refuses to proceed during initialization, with an outstanding owner file or when the key path exists but is not a regular file.
+Every writable Vault open takes the lock, including warm starts, configuration commands and replicas with automatic migrations disabled. Use direct connections or session pooling, reserve extra connections and size `database.acquire_timeout` for concurrent replica startup. If initialization is incomplete or the owner file is invalid, stop other replicas, preserve the key directory and database, and verify the original disk, permissions and backups. Clearing only the `vault` table leaves claims in `vault_create_once`. Use `config vault reset --force` for a planned reset only after backing up and explicitly accepting data loss. Reset refuses to proceed during initialization, with an outstanding owner file, when the key path exists but is not a regular file, or when the target mount is read-only.
 
 If a volume mount changes the mode of a leftover owner file, for example through `fsGroup`, startup can fail even after the database commit. Stop all replicas, back up the database and original disk, and verify the original regular file has one hard link and unchanged contents. Prevent the mount policy from changing the mode again, restore the file mode to `0600` and retry with one replica. If the original disk is lost during initialization, even `--force` on an empty disk is refused. Restore the database and key directory from the same recovery point. Without matching backups, preserve the installation and avoid manual table cleanup. If you have decided to abandon all existing data, deploy afresh with a separate new database and disk.
 
-Use `runAsUser: 10001`, `runAsGroup: 10001` and `fsGroup: 10001` on Kubernetes. Securely back up the initialized key before planning read-only mounts for multiple replicas. A Secret with `defaultMode: 0400` can appear as `0440` after kubelet applies group permissions. The first key creation requires a writable directory.
+**Mounting a read-only key for initialized replicas**
+
+Use an exclusive writable directory for the first start. To keep `fsGroup` from changing the mode of `core_key.json.owner`, provision a dedicated directory owned by UID/GID 10001 and avoid recursive group permission changes on the original disk during initialization. After commit and a secure backup, store the `core_key.json` matching the database under that same key in a Secret. Keep it out of images and source control. Merge this Pod fragment into the actual container definition. It assumes `MEGA_BASE_DIR=/var/lib/mega2`.
+
+```yaml
+spec:
+  securityContext:
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+  containers:
+    - name: mega2
+      volumeMounts:
+        - name: vault-key
+          mountPath: /var/lib/mega2/vault
+          readOnly: true
+  volumes:
+    - name: vault-key
+      secret:
+        secretName: mega2-vault
+        defaultMode: 0400
+```
+
+After kubelet applies `fsGroup`, `defaultMode: 0400` may become `0440`. Ensure UID 10001 can read the file. The service opens the target through `..data`, checks the read-only filesystem flag and reads the key on that same descriptor. The mount directory may remain `1777`. A read-only key must deny group writes and all permissions for others. It must already contain all runtime tokens and no root token. To issue new tokens or update the key, stop the replicas, perform maintenance on the controlled writable disk, update the Secret and restart the replicas. Writable directories and files still use `0700` and `0600` respectively. See the [error guide](errors.en.md).
 
 **PostgreSQL notes:**
 

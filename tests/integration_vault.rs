@@ -1506,6 +1506,53 @@ mod bootstrap_recovery {
         });
     }
 
+    #[cfg(unix)]
+    pub(super) fn kubelet_mount() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        use mega2_core::github_sync::b3_it::VaultCore;
+
+        let env = VaultCliEnv::new();
+        assert_success(&store(&env, &env.base_dir));
+        let path = env.core_key_path();
+        let dir = path.parent().unwrap();
+        let version = dir.join("..2026_12_12_00_00_00.0001");
+        let target = version.join("core_key.json");
+        fs::create_dir(&version).unwrap();
+        fs::rename(&path, &target).unwrap();
+        symlink(version.file_name().unwrap(), dir.join("..data")).unwrap();
+        symlink("..data/core_key.json", &path).unwrap();
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o1777)).unwrap();
+        let bytes = fs::read(&target).unwrap();
+        let modified = fs::metadata(&target).unwrap().modified().unwrap();
+        let mode = |p: &Path| fs::metadata(p).unwrap().permissions().mode() & 0o7777;
+        with_runtime(async {
+            let db = Database::connect(&env.database.db_url).await.unwrap();
+            for bits in [0o440, 0o444, 0o660, 0o400] {
+                fs::set_permissions(&target, fs::Permissions::from_mode(bits)).unwrap();
+                let result = VaultCore::verify_secret_mount_for_it(db.clone(), path.clone()).await;
+                if matches!(bits, 0o440 | 0o400) {
+                    result.unwrap();
+                } else {
+                    assert!(
+                        result
+                            .unwrap_err()
+                            .to_string()
+                            .contains("permissions are too broad")
+                    );
+                }
+                assert_eq!(mode(dir), 0o1777);
+                assert_eq!(mode(&target), bits);
+                assert_eq!(
+                    fs::canonicalize(&path).unwrap(),
+                    fs::canonicalize(&target).unwrap()
+                );
+                assert!(fs::read(&target).unwrap() == bytes);
+                assert_eq!(fs::metadata(&target).unwrap().modified().unwrap(), modified);
+            }
+        });
+    }
+
     pub(super) fn interrupted() {
         let env = VaultCliEnv::new();
         with_runtime(async {
@@ -1668,4 +1715,10 @@ fn k8s_readiness_committed_db_missing_core_key() {
 #[test]
 fn k8s_readiness_legacy_db_missing_core_key() {
     bootstrap_recovery::missing(true);
+}
+
+#[cfg(unix)]
+#[test]
+fn k8s_readiness_kubelet_0440_mount() {
+    bootstrap_recovery::kubelet_mount();
 }
