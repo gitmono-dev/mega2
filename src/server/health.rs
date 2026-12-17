@@ -7,15 +7,31 @@ use serde::Serialize;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
-use crate::api::MonoApiServiceState;
+use crate::{api::MonoApiServiceState, jupiter::utils::id_generator};
 
 #[derive(Serialize)]
 pub(super) struct Probe {
     status: &'static str,
 }
 
-pub(super) async fn live() -> Json<Probe> {
-    Json(Probe { status: "alive" })
+fn healthy() -> bool {
+    id_generator::active().map_or(cfg!(test), |lease| lease.healthy())
+}
+
+fn unavailable() -> (StatusCode, Json<Probe>) {
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        Json(Probe {
+            status: "unavailable",
+        }),
+    )
+}
+
+pub(super) async fn live() -> (StatusCode, Json<Probe>) {
+    if !healthy() {
+        return unavailable();
+    }
+    (StatusCode::OK, Json(Probe { status: "alive" }))
 }
 
 pub(super) fn readiness(
@@ -28,6 +44,9 @@ async fn ready(
     State(state): State<MonoApiServiceState>,
     shutdown: CancellationToken,
 ) -> (StatusCode, Json<Probe>) {
+    if !healthy() {
+        return unavailable();
+    }
     let db = &state.storage.mono_storage().base.connection;
     let result = tokio::select! {
         biased;
@@ -38,13 +57,8 @@ async fn ready(
         result = timeout(Duration::from_secs(2), db.ping()) => result,
     };
     match result {
-        Ok(Ok(())) => (StatusCode::OK, Json(Probe { status: "ready" })),
-        _ => (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(Probe {
-                status: "unavailable",
-            }),
-        ),
+        Ok(Ok(())) if healthy() => (StatusCode::OK, Json(Probe { status: "ready" })),
+        _ => unavailable(),
     }
 }
 
@@ -72,6 +86,51 @@ mod tests {
         assert_eq!(response.headers()["content-type"], "application/json");
         let body = to_bytes(response.into_body(), 128).await.unwrap();
         assert_eq!(body, format!(r#"{{"status":"{status}"}}"#));
+    }
+
+    async fn assert_lease_loss(path: &str) {
+        const CHILD: &str = "MEGA2_TEST_PROBE_LEASE";
+        if std::env::var(CHILD).as_deref() != Ok(path) {
+            let output = tokio::process::Command::new(std::env::current_exe().unwrap())
+                .args([std::thread::current().name().unwrap(), "--exact"])
+                .env(CHILD, path)
+                .output()
+                .await
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed;"),
+                "{stdout}"
+            );
+            return;
+        }
+        let (_server, lease) = crate::jupiter::redis::snowflake_worker::tests::probe_worker().await;
+        let (_dir, router, _storage, _redis) = probe_app(PushPolicy::Trunk).await;
+        probe(
+            &router,
+            path,
+            StatusCode::OK,
+            if path == "/readyz" { "ready" } else { "alive" },
+        )
+        .await;
+        lease.poison();
+        probe(
+            &router,
+            path,
+            StatusCode::SERVICE_UNAVAILABLE,
+            "unavailable",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_lease_loss_readyz_503() {
+        assert_lease_loss("/readyz").await;
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_lease_loss_healthz_503() {
+        assert_lease_loss("/healthz").await;
     }
 
     #[tokio::test]

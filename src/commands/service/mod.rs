@@ -12,7 +12,10 @@ use crate::{
     common::errors::{MegaError, MegaResult},
     config::reload::{ConfigHandle, ConfigReloadWatcher},
     context::AppContext,
-    jupiter::service::storage_event_emitter::StorageEventEmitter,
+    jupiter::{
+        redis::snowflake_worker::close_process_worker,
+        service::storage_event_emitter::StorageEventEmitter,
+    },
 };
 
 pub mod http;
@@ -82,62 +85,74 @@ pub(crate) async fn exec(ctx: CommandContext, args: &ArgMatches) -> MegaResult {
         )));
     }
 
-    let (shutdown, signal_forwarder) = forward_shutdown(crate::cli::service_sigint_receiver());
-    let context = match AppContext::new_with_shutdown(config, shutdown).await {
-        Ok(context) => context,
-        Err(error) => {
-            signal_forwarder.abort();
-            let _ = signal_forwarder.await;
-            return Err(error);
-        }
-    };
+    let result: MegaResult = async {
+        let (shutdown, signal_forwarder) = forward_shutdown(crate::cli::service_sigint_receiver());
+        let context = match AppContext::new_with_shutdown(config, shutdown).await {
+            Ok(context) => context,
+            Err(error) => {
+                signal_forwarder.abort();
+                let _ = signal_forwarder.await;
+                return Err(error);
+            }
+        };
 
-    // Every exit after a successful AppContext creation — subscriber or
-    // watcher setup failure, subcommand parse/startup/runtime error, Ctrl+C
-    // or normal return — goes through the cleanup tail (WH-13). A failed
-    // AppContext::new has no emitter to drain; that path belongs to WH-11.
-    let emitter = context.storage.storage_event_emitter.clone();
-    let setup = async {
-        context
-            .config_handle
-            .subscribe(config_reload_log_subscriber())?;
-        spawn_config_reload_watcher(
-            context.config_handle.clone(),
-            config_path,
-            config_profile_path,
-        )
-        .await
-    };
-
-    let result = match setup.await {
-        Err(error) => cleanup_tail(Err(error), emitter, None, signal_forwarder).await,
-        Ok(reload_watcher) => {
-            let service = context.clone();
-            run_service_with_cleanup(
-                emitter,
-                reload_watcher,
-                signal_forwarder,
-                move || async move {
-                    match cmd {
-                        "http" => http::exec(service.clone(), subcommand_args).await,
-                        "ssh" => ssh::exec(service.clone(), subcommand_args).await,
-                        "multi" => multi::exec(service.clone(), subcommand_args).await,
-                        _ => Err(MegaError::Other(format!(
-                            "Unknown service subcommand: {cmd}"
-                        ))),
-                    }
-                },
+        // Every exit after a successful AppContext creation — subscriber or
+        // watcher setup failure, subcommand parse/startup/runtime error, Ctrl+C
+        // or normal return — goes through the cleanup tail (WH-13). A failed
+        // AppContext::new has no emitter to drain; that path belongs to WH-11.
+        let emitter = context.storage.storage_event_emitter.clone();
+        let setup = async {
+            context
+                .config_handle
+                .subscribe(config_reload_log_subscriber())?;
+            spawn_config_reload_watcher(
+                context.config_handle.clone(),
+                config_path,
+                config_profile_path,
             )
             .await
+        };
+
+        let result = match setup.await {
+            Err(error) => cleanup_tail(Err(error), emitter, None, signal_forwarder).await,
+            Ok(reload_watcher) => {
+                let service = context.clone();
+                run_service_with_cleanup(
+                    emitter,
+                    reload_watcher,
+                    signal_forwarder,
+                    move || async move {
+                        match cmd {
+                            "http" => http::exec(service.clone(), subcommand_args).await,
+                            "ssh" => ssh::exec(service.clone(), subcommand_args).await,
+                            "multi" => multi::exec(service.clone(), subcommand_args).await,
+                            _ => Err(MegaError::Other(format!(
+                                "Unknown service subcommand: {cmd}"
+                            ))),
+                        }
+                    },
+                )
+                .await
+            }
+        };
+        if let Some(sink) = &context.storage.projection_observation_sink {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            if sink.shutdown(deadline).await.is_err() && result.is_ok() {
+                return Err(MegaError::Other(
+                    "typed projection writer did not drain successfully".into(),
+                ));
+            }
         }
-    };
-    if let Some(sink) = &context.storage.projection_observation_sink {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        if sink.shutdown(deadline).await.is_err() && result.is_ok() {
-            return Err(MegaError::Other(
-                "typed projection writer did not drain successfully".into(),
-            ));
-        }
+        result
+    }
+    .await;
+    let code = result
+        .as_ref()
+        .err()
+        .map_or(0, MegaError::process_exit_code);
+    let actual = close_process_worker(code).await;
+    if actual != code {
+        return Err(MegaError::cli_exit(actual, "Snowflake worker lease lost"));
     }
     result
 }

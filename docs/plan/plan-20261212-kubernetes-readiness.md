@@ -85,12 +85,13 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-22 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-24 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
 | 时间 | 触发 | 变更内容 | 原卡 → 新卡 | 受影响的引用 |
 |---|---|---|---|---|
+| `2026-12-17 16:36:23 UTC` | KRD-24 本地验收 | Snowflake 失租 503、预 TTL 看门狗与签发前截止检验。 | KRD-24 | 实施证据、状态与索引 |
 | `2026-12-17 16:01:43 UTC` | KRD-22 本地验收 | 收敛 `jupiter` 剩余 Snowflake ID 调用点并建立全仓零绕过守卫。 | KRD-22 | 实施证据、状态与索引 |
 | `2026-12-17 15:12:52 UTC` | KRD-21 本地验收 | 收敛 `common`/`callisto`/`api` 的 Snowflake ID 签发调用至围栏入口。 | KRD-21 | 实施证据、状态与索引 |
 | `2026-12-17 14:27:39 UTC` | KRD-55 本地验收 | 进程共享租约的逻辑时间窗与代际回收。 | KRD-55 | 实施证据、状态与索引 |
@@ -3594,7 +3595,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** **自 `KRD-10` 拆出，放在 Phase 1 末尾。** 租约丢失后：`/readyz` 与 `/healthz` 都返回 `503`，调用 `service_shutdown.cancel()`，并在真实 TTL 到期前由看门狗执行 `std::process::exit(1)`。`try_next_id()` 和 `next_id_fenced()` 在短临界区中、调用 `IdInstance::next_id()` 之前逐项验证 `!poisoned && Instant::now() < mono_deadline && SystemTime::now() < wall_deadline`。任一失败永久毒化并拒绝签发。 在 `src/commands/service/mod.rs` 的长驻进程最外层清理尾部等待 KRD-55 的正常释放，使用独立的 1 秒总截止时限。先关闭全进程签发，再停止续租，跨过最后签发毫秒后按原 token 比对删除。无需假定游离生产者已退出，后续请求拒签，不能把正常退出改为失租、唤起致命看门狗或覆盖原退出码。真实失租按原失败路径处理。 真实失租时先撤就绪、取消服务，try 接口返回错误。旧 i64 接口无法传错时走非 panic 的进程终止路径，禁止返回伪 ID。正常收尾在锁内先写入 Closing(原返回码)，使后续旧接口按已保存的返回码有界退出，不得阻塞 Tokio 工作线程。毒化或从未准入则非零退出。
 
@@ -3608,20 +3609,20 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Acceptance criteria:**
 
-- [ ] 租约丢失后 `GET /readyz` 返回 `503`
-- [ ] 租约丢失后 `GET /healthz` 返回 `503`
-- [ ] 租约丢失时调用 `service_shutdown.cancel()`
-- [ ] 预 TTL 看门狗在真实 TTL 到期前调用 `std::process::exit(1)`
-- [ ] `try_next_id` 在调用 `IdInstance::next_id()` 之前校验当前租约未处于 `Poisoned` 状态
-- [ ] `try_next_id` 在调用 `IdInstance::next_id()` 之前校验单调时钟仍早于 `mono_deadline`
-- [ ] `try_next_id` 在调用 `IdInstance::next_id()` 之前校验墙钟仍早于 `wall_deadline`
+- [x] 租约丢失后 `GET /readyz` 返回 `503`
+- [x] 租约丢失后 `GET /healthz` 返回 `503`
+- [x] 租约丢失时调用 `service_shutdown.cancel()`
+- [x] 预 TTL 看门狗在真实 TTL 到期前调用 `std::process::exit(1)`
+- [x] `try_next_id` 在调用 `IdInstance::next_id()` 之前校验当前租约未处于 `Poisoned` 状态
+- [x] `try_next_id` 在调用 `IdInstance::next_id()` 之前校验单调时钟仍早于 `mono_deadline`
+- [x] `try_next_id` 在调用 `IdInstance::next_id()` 之前校验墙钟仍早于 `wall_deadline`
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib server::health::tests::k8s_readiness_lease_loss_readyz_503 -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib server::health::tests::k8s_readiness_lease_loss_healthz_503 -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_lease_watchdog_exit -- --exact` （子进程先报告取消，实测在 TTL 前以 1 退出） 另验正常清理的有界结束、无失租看门狗、遗留生产者零签发与退出码不变。
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::utils::id_generator::tests::k8s_readiness_pre_issue_fence -- --exact` （独立触发三项拒绝并断言未进入底层生成器）
+- [x] `source .env.test && cargo test -p mega2 --lib server::health::tests::k8s_readiness_lease_loss_readyz_503 -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib server::health::tests::k8s_readiness_lease_loss_healthz_503 -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_lease_watchdog_exit -- --exact` （子进程先报告取消，实测在 TTL 前以 1 退出） 另验正常清理的有界结束、无失租看门狗、遗留生产者零签发与退出码不变。
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::utils::id_generator::tests::k8s_readiness_pre_issue_fence -- --exact` （独立触发三项拒绝并断言未进入底层生成器）
 
 **Dependencies:** `KRD-22`
 
@@ -30694,6 +30695,10 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-24（2026-12-17 16:36:23 UTC，`CARD_BASE=66cd8566597c1c32cf6d12e4bf77aa56cb37064d`）。已核对 KRD-22 父链、签名头与末尾 DCO，回填其 SHA。原进程已有 Redis 预留、双时钟与封闭释放，缺少失租对服务、探针和进程退出的统一处理。进程级状态仅记录一次 Lost 或 Closing(原退出码)，失租先拒签和置探针不可用，再取消全部已注册服务，独立线程看门狗有界退出。正常收尾先在签发锁内封闭，停续租、等待结束、按令牌释放共用 1 秒总时限，迟来的旧接口按保存的退出码非 panic 终止。正常退出不依赖游离生产者自行退出。部署文档中英成对及集成说明已同步，英文明确同一可写 Redis 主节点可有多个写进程。
+四条精确命令各命中 1 项。分离单调时钟、墙钟、毒化条件，重复拒签且进入底层生成器次数为零。两个探针分别实测，私有 Redis 子进程真实替换持有者，验证两个取消令牌、停滞执行器、到期前退出 1 和替代令牌仍有效。另验正常退出 0 与暂停写入时退出 143，重复收尾、游离生产者拒签、退出码不变。生成器、Redis、健康、HTTP、CLI、commands 各 12、34、4、45、12、130 项通过，GC-11、nightly fmt、严格 clippy 与两种构建通过。另用独占 PG 与 Redis 对真实服务采集脱敏 OpenAPI，trunk 37、review 98 条路径均含状态端点，初始探针皆为 200。trunk SIGTERM 退出 0 后槽已删除，review 以 KEEPTTL 替换令牌后两个探针皆为 503 unavailable，退出 1，剩余 TTL 14120 ms。集成测试文件留给 KRD-42。
+ER-05 PASS，Codex 具名接受 3 项 P2。为避免同步日志阻塞退出，部分失租路径可能只有退出码 1 和探针状态，日志不一定记录原因。20 ms 监督及探针采样也会检查回拨，空闲副本也可能退出，多副本应使用平滑校时。独立看门狗单独因截止或锁停滞触发的分支本卡未直接覆盖，KRD-42 暂停试验补测。 本卡 SHA 由后续提交回填。
+
 KRD-22（2026-12-17 16:01:43 UTC，`CARD_BASE=48b8ff316a83aa349bf11a9e2d467ad618163ca4`）。已核对 KRD-21 父链、签名头与末尾 DCO，回填其 SHA。卡前确认版本仍为 0.45.12。KRD-21 后四文件直接调用分布 5、1、4、1。其中 6 处为测试建模，现用 next_id_fenced。Webhook 将三分支收敛为每次尝试先用 try_next_id 取得单个 ID，再计算剩余时限并尝试外部投递，成功、失败和超时共享该编号，重试逐次复检。制品集合在开启事务前取号。清理审计在调用方事务内签发，拒绝签发返回原错误。未改变布局、签名协议、重试次数与清理账本定义。制品对象注册仍在集合创建之前，失租不生成集合。
 
 首次编译缺少新增测试所需的 EntityTrait，补充后重跑。私有 Redis 在父进程持有，子进程真实认领、签发一个有效 ID 后注入到期，在独立迁移后的 PG 库执行。指定两项 exact 与附加制品 exact 均通过。Webhook 断言本地接收端没有连接且投递表空，审计断言事务内无行并回滚，制品断言无集合，均核对实际租约错误。四组模块回归依次通过 26、4、3、6 项。三分支守卫实际返回 1，额外夹具含空白的直接调用触发命中分支，缺失路径触发错误分支，都拒绝放行。仓库根目录复验命令如下。
@@ -30955,8 +30960,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-10` | `in-progress` / `locally-accepted` | `6e9e9cc8036c499ab982a538947101c5fcdc8f5f` | PASS (exit=0): tests 9/9; tests 11/11; tests 24/24; tests 25/25; checks 8/8; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 247/247 | PASS (P0=0, P1=0, P2=3): sha256:c3df2b6f5a0eb96810b11a437e14df84bbd8b48d98d74dd717830b05000663a3 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; docs/refactoring/config.md; docs/user-guide.zh.md; docs/user-guide.md | 继承 `KRD-17` |
 | `KRD-55` | `in-progress` / `locally-accepted` | `205b536827f797c819765507e49a02325346aad2` | PASS (exit=0): tests 8/8; tests 11/11; tests 33/33; tests 25/25; checks 8/8; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 104/104 | PASS (P0=0, P1=0, P2=5): sha256:948f5092b9b6f3d95d1cf5927dbf0ea7c633ecfc8e554a50dda4c2bf7eaf8ebc | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md | 继承 `KRD-17` |
 | `KRD-21` | `in-progress` / `locally-accepted` | `48b8ff316a83aa349bf11a9e2d467ad618163ca4` | PASS (exit=0): tests 3/3; tests 1/1; tests 6/6; tests 7/7; tests 632/632; checks 8/8; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 418/418 | PASS (P0=0, P1=0, P2=2): sha256:3fae087c1f87df3adb5c66354b34a8af28747b1264090b58a91c45a788aef9a9 | `N/A` | 继承 `KRD-17` |
-| `KRD-22` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 3/3; tests 26/26; tests 4/4; tests 3/3; tests 6/6; checks 3/3; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 418/418 | PASS (P0=0, P1=0, P2=2): sha256:52db6e6e04fdf8f350afd63468fb96e6d59e6d2655e69e50f7825db2c85e5cd8 | `N/A` | 继承 `KRD-17` |
-| `KRD-24` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-22` | `in-progress` / `locally-accepted` | `66cd8566597c1c32cf6d12e4bf77aa56cb37064d` | PASS (exit=0): tests 3/3; tests 26/26; tests 4/4; tests 3/3; tests 6/6; checks 3/3; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 418/418 | PASS (P0=0, P1=0, P2=2): sha256:52db6e6e04fdf8f350afd63468fb96e6d59e6d2655e69e50f7825db2c85e5cd8 | `N/A` | 继承 `KRD-17` |
+| `KRD-24` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 4/4; tests 12/12; tests 34/34; tests 4/4; tests 45/45; tests 12/12; tests 130/130; checks 7/7; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=3): sha256:1c7537bc4e7442f3a53daed1bed71502294adcc016ce0518f2add67120550ca1 | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md; docs/refactoring/integration.md | 继承 `KRD-17` |
 | `KRD-42` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-26` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-56` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |

@@ -75,8 +75,8 @@ pub(crate) fn active() -> Result<&'static WorkerLease, MegaError> {
 }
 
 fn refuse() -> ! {
-    tracing::error!("Snowflake worker lease unavailable, refusing to issue an ID");
-    std::process::exit(1)
+    let code = active().map_or(1, WorkerLease::refusal_code);
+    std::process::exit(code)
 }
 
 pub fn ensure_initialized() {
@@ -102,7 +102,10 @@ pub fn try_next_id() -> Result<i64, MegaError> {
         ensure_initialized();
         return Ok(IdInstance::next_id());
     }
-    active()?.issue(IdInstance::next_id)
+    let lease = active()?;
+    lease.issue(IdInstance::next_id).inspect_err(|_| {
+        lease.refusal_code();
+    })
 }
 
 pub fn next_id_fenced() -> i64 {
@@ -122,6 +125,11 @@ fn hash_worker_id(identity: &str) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn k8s_readiness_pre_issue_fence() {
+        crate::jupiter::redis::snowflake_worker::tests::assert_pre_issue_fence().await;
+    }
 
     #[test]
     fn env_in_range_wins() {

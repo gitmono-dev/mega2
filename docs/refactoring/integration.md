@@ -39,6 +39,13 @@ and operate only on their own loopback ports. They cover pool exhaustion,
 duplicate fixed IDs, ownership loss and successful replies arriving too late.
 A local `redis-server` binary is unnecessary for those tests.
 
+The watchdog test replaces the worker token in a disposable Redis instance,
+keeps its original expiry and requires cancellation before exit code 1 with
+positive TTL remaining. Normal shutdown saves the exit status before release.
+A second close shares the first deadline. Tests exercise a delayed release
+and a late producer that uses the legacy integer API. The HTTP tests use
+isolated processes to check both probes before and after worker loss.
+
 ## Active integration targets
 
 Git 用户场景的完整矩阵（HTTP/SSH/auth/repo-shape、字面 `git pull`、LFS、DEFER）以

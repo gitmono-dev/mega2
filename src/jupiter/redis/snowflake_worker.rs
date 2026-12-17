@@ -1,5 +1,5 @@
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, OnceLock, TryLockError},
     time::{Duration, Instant, SystemTime},
 };
 
@@ -295,7 +295,15 @@ impl State {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Stop {
+    Lost,
+    Closing { code: i32, until: Instant },
+}
+
 pub(crate) struct WorkerLease {
+    stop: OnceLock<Stop>,
+    shutdowns: Mutex<Vec<CancellationToken>>,
     worker_id: u32,
     token: String,
     domain: Domain,
@@ -315,8 +323,77 @@ impl WorkerLease {
         self.state.lock().map_err(|_| unavailable())
     }
 
+    fn register(&self, shutdown: &CancellationToken) -> Result<(), MegaError> {
+        let mut tokens = self.shutdowns.lock().map_err(|_| unavailable())?;
+        if self.stop.get().is_some() || shutdown.is_cancelled() {
+            return Err(unavailable());
+        }
+        tokens.retain(|token| !token.is_cancelled());
+        tokens.push(shutdown.clone());
+        Ok(())
+    }
+
+    pub(crate) fn refusal_code(&self) -> i32 {
+        match self.stop.get_or_init(|| Stop::Lost) {
+            Stop::Closing { code, .. } => *code,
+            Stop::Lost => {
+                if let Ok(mut tokens) = self.shutdowns.lock() {
+                    let pending = std::mem::take(&mut *tokens);
+                    drop(tokens);
+                    for token in pending {
+                        token.cancel();
+                    }
+                }
+                1
+            }
+        }
+    }
+
+    // Never wait for Redis, the Tokio executor or the generator mutex here.
+    fn supervise(&self, mut deadline: Clock) {
+        loop {
+            if self.stop.get().is_some() {
+                break;
+            }
+            match self.state.try_lock() {
+                Ok(mut state) => {
+                    if state.sample(Clock::now()).is_err() {
+                        break;
+                    }
+                    if let Fence::Active(current) = state.fence {
+                        deadline = current;
+                    }
+                }
+                Err(TryLockError::WouldBlock) if Clock::now().before(deadline) => {}
+                Err(_) => break,
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        self.refusal_code();
+        if matches!(self.stop.get(), Some(Stop::Closing { .. })) {
+            return;
+        }
+        // Leave a short interval for cancellation and probe responses, inside the 5s margin.
+        std::thread::sleep(Duration::from_millis(750));
+        std::process::exit(1)
+    }
+
+    pub(crate) fn healthy(&self) -> bool {
+        if self.stop.get().is_some() {
+            return false;
+        }
+        match self.state.try_lock() {
+            Ok(mut state) => state.sample(Clock::now()).is_ok(),
+            Err(TryLockError::WouldBlock) => self.stop.get().is_none(),
+            Err(_) => false,
+        }
+    }
+
     pub(crate) fn with_active<T>(&self, issue: impl FnOnce() -> T) -> Result<T, MegaError> {
         let mut state = self.lock()?;
+        if self.stop.get().is_some() {
+            return Err(unavailable());
+        }
         state.sample(Clock::now())?;
         Ok(issue())
     }
@@ -324,11 +401,17 @@ impl WorkerLease {
     pub(crate) fn issue(&self, mut next: impl FnMut() -> i64) -> Result<i64, MegaError> {
         let start = Instant::now();
         loop {
-            if let Some(id) = self
-                .lock()?
-                .issue(self.worker_id, &mut Clock::now, &mut next)?
             {
-                return Ok(id);
+                let mut state = self.lock()?;
+                if self.stop.get().is_some() {
+                    return Err(unavailable());
+                }
+                if let Some(id) = state.issue(self.worker_id, &mut Clock::now, &mut next)? {
+                    if self.stop.get().is_some() {
+                        return Err(unavailable());
+                    }
+                    return Ok(id);
+                }
             }
             if start.elapsed() >= Duration::from_secs(2) {
                 self.poison();
@@ -338,7 +421,7 @@ impl WorkerLease {
         }
     }
 
-    fn poison(&self) {
+    pub(crate) fn poison(&self) {
         if let Ok(mut state) = self.lock()
             && matches!(state.fence, Fence::Active(_))
         {
@@ -417,10 +500,21 @@ impl WorkerLease {
         Err(unavailable())
     }
 
+    #[cfg(test)]
     fn close(&self, code: i32) -> Result<(), MegaError> {
-        let mut state = self.lock()?;
+        self.close_locked(
+            &mut *self.lock()?,
+            code,
+            Instant::now() + Duration::from_secs(1),
+        )
+    }
+
+    fn close_locked(&self, state: &mut State, code: i32, until: Instant) -> Result<(), MegaError> {
         if let Fence::Active(deadline) = state.fence {
             state.sample(Clock::now())?;
+            self.stop
+                .set(Stop::Closing { code, until })
+                .map_err(|_| unavailable())?;
             state.fence = Fence::Closing { code, deadline };
             self.closing.cancel();
         }
@@ -524,6 +618,8 @@ async fn claim_in_domain(
                 return Err(unavailable());
             }
             return Ok(Arc::new(WorkerLease {
+                stop: OnceLock::new(),
+                shutdowns: Mutex::new(Vec::new()),
                 worker_id,
                 token,
                 domain,
@@ -592,8 +688,11 @@ impl Refresher {
                 return;
             }
         }
+        let Some(Stop::Closing { until, .. }) = lease.stop.get() else {
+            return;
+        };
         if !matches!(
-            timeout(Duration::from_secs(1), lease.release(&client)).await,
+            tokio::time::timeout_at((*until).into(), lease.release(&client)).await,
             Ok(Ok(()))
         ) {
             tracing::warn!(worker_id = lease.id(), "Snowflake reservation retained");
@@ -630,7 +729,7 @@ async fn start_worker(
             lease.poison();
             return Err(unavailable());
         }
-        return Ok(());
+        return lease.register(shutdown);
     }
     let (send, ready) = tokio::sync::oneshot::channel();
     let shutdown = shutdown.clone();
@@ -646,7 +745,19 @@ async fn start_worker(
                 if shutdown.is_cancelled() || send.is_closed() {
                     return Err(unavailable());
                 }
+                lease.register(&shutdown)?;
                 id_generator::activate(lease.clone())?;
+                let monitor = lease.clone();
+                let Fence::Active(deadline) = lease.lock()?.fence else {
+                    return Err(unavailable());
+                };
+                std::thread::Builder::new()
+                    .name("snowflake-watchdog".into())
+                    .spawn(move || monitor.supervise(deadline))
+                    .map_err(|_| {
+                        lease.poison();
+                        unavailable()
+                    })?;
                 tracing::info!(worker_id = lease.id(), "Snowflake worker lease acquired");
                 Ok((runtime, Refresher(lease)))
             };
@@ -666,11 +777,33 @@ async fn start_worker(
     ready.await.map_err(|_| unavailable())?
 }
 
-pub(crate) async fn close_process_worker(code: i32) {
-    if let Ok(lease) = id_generator::active()
-        && lease.close(code).is_ok()
-    {
-        let _ = timeout(Duration::from_secs(1), lease.finished.cancelled()).await;
+pub(crate) async fn close_process_worker(code: i32) -> i32 {
+    let Ok(lease) = id_generator::active() else {
+        return code;
+    };
+    let limit = Instant::now() + Duration::from_secs(1);
+    while lease.stop.get().is_none() {
+        match lease.state.try_lock() {
+            Ok(mut state) => {
+                if lease.close_locked(&mut state, code, limit).is_err() {
+                    drop(state);
+                    return lease.refusal_code();
+                }
+                break;
+            }
+            Err(TryLockError::WouldBlock) if Instant::now() < limit => {}
+            Err(_) => return lease.refusal_code(),
+        }
+        sleep(Duration::from_millis(1)).await;
+    }
+    match lease.stop.get() {
+        Some(Stop::Closing { code, until }) => {
+            if Instant::now() < *until {
+                let _ = tokio::time::timeout_at((*until).into(), lease.finished.cancelled()).await;
+            }
+            *code
+        }
+        _ => lease.refusal_code(),
     }
 }
 
@@ -991,6 +1124,147 @@ pub(crate) mod tests {
             i64::from(lease.id())
         );
         lease.lock().unwrap().fence = Fence::Active(Clock::now());
+    }
+
+    pub(crate) async fn assert_pre_issue_fence() {
+        let server = PrivateRedis::initialized().await;
+        for failure in ["poisoned", "mono", "wall"] {
+            let lease = claim(&server.client(), None).await.unwrap();
+            let mut deadline = Clock::now().deadline().unwrap();
+            let now = Clock::now();
+            match failure {
+                "poisoned" => lease.poison(),
+                "mono" => {
+                    deadline.mono = now.mono;
+                    lease.lock().unwrap().fence = Fence::Active(deadline);
+                }
+                _ => {
+                    deadline.wall = now.wall;
+                    lease.lock().unwrap().fence = Fence::Active(deadline);
+                }
+            }
+            for _ in 0..2 {
+                assert!(
+                    lease
+                        .issue(|| panic!("entered generator after {failure}"))
+                        .is_err()
+                );
+                assert!(matches!(lease.lock().unwrap().fence, Fence::Poisoned));
+            }
+        }
+    }
+
+    pub(crate) async fn probe_worker() -> (PrivateRedis, Arc<WorkerLease>) {
+        let server = PrivateRedis::initialized().await;
+        let lease = claim(&server.client(), None).await.unwrap();
+        id_generator::activate(lease.clone()).unwrap();
+        (server, lease)
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_lease_watchdog_exit() {
+        const MODE: &str = "MEGA2_TEST_WATCHDOG";
+        const ADDR: &str = "MEGA2_TEST_WATCHDOG_ADDR";
+        const REPORT: &str = "MEGA2_TEST_WATCHDOG_REPORT";
+        if let Ok(mode) = std::env::var(MODE) {
+            let addr = std::env::var(ADDR)
+                .unwrap()
+                .parse::<std::net::SocketAddr>()
+                .unwrap();
+            assert!(addr.ip().is_loopback());
+            let client = Client::open(format!("redis://{addr}")).unwrap();
+            let shutdown = CancellationToken::new();
+            let second = CancellationToken::new();
+            start_worker(client.clone(), None, &shutdown).await.unwrap();
+            start_worker(client.clone(), None, &second).await.unwrap();
+            let id = id_generator::try_next_id().unwrap();
+            let mut conn = client.get_multiplexed_async_connection().await.unwrap();
+            let report = std::env::var_os(REPORT).unwrap();
+            assert_eq!((id >> 8) & 63, 0);
+            if mode == "lost" {
+                redis::cmd("SET")
+                    .arg(format!("{SLOT_KEY_PREFIX}0"))
+                    .arg("replacement")
+                    .arg("XX")
+                    .arg("KEEPTTL")
+                    .query_async::<String>(&mut conn)
+                    .await
+                    .unwrap();
+                timeout(Duration::from_secs(23), async {
+                    shutdown.cancelled().await;
+                    second.cancelled().await;
+                })
+                .await
+                .unwrap();
+                assert!(id_generator::try_next_id().is_err());
+                assert_eq!(close_process_worker(0).await, 1);
+                std::fs::write(report, "cancelled").unwrap();
+                // Even a stopped application executor cannot suppress the process watchdog.
+                std::thread::sleep(Duration::from_secs(4));
+                panic!("watchdog did not exit");
+            }
+            let pause = mode == "slow";
+            if pause {
+                redis::cmd("CLIENT")
+                    .arg("PAUSE")
+                    .arg(2500)
+                    .arg("WRITE")
+                    .query_async::<String>(&mut conn)
+                    .await
+                    .unwrap();
+            }
+            let expected = if pause { 143 } else { 0 };
+            let started = Instant::now();
+            assert_eq!(close_process_worker(expected).await, expected);
+            assert_eq!(close_process_worker(1).await, expected);
+            assert!(started.elapsed() < Duration::from_millis(1300));
+            if pause {
+                assert!(started.elapsed() >= Duration::from_millis(900));
+            }
+            assert!(id_generator::try_next_id().is_err());
+            sleep(Duration::from_millis(900)).await;
+            assert!(!shutdown.is_cancelled() && !second.is_cancelled());
+            std::fs::write(report, "closed").unwrap();
+            let _id = id_generator::next_id_fenced();
+            panic!("late legacy producer obtained an ID");
+        }
+
+        for (mode, code) in [("lost", 1), ("normal", 0), ("slow", 143)] {
+            let server = PrivateRedis::initialized().await;
+            let home = tempfile::tempdir().unwrap();
+            let report = home.path().join("status");
+            let started = Instant::now();
+            let output = timeout(
+                Duration::from_secs(29),
+                tokio::process::Command::new(std::env::current_exe().unwrap())
+                    .args([std::thread::current().name().unwrap(), "--exact"])
+                    .env(MODE, mode)
+                    .env(ADDR, server.url.strip_prefix("redis://").unwrap())
+                    .env(REPORT, &report)
+                    .kill_on_drop(true)
+                    .output(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(code),
+                "{mode} {}",
+                String::from_utf8_lossy(&output.stdout)
+            );
+            let mut conn = server.connection().await;
+            let key = format!("{SLOT_KEY_PREFIX}0");
+            if mode == "lost" {
+                assert!(started.elapsed() < Duration::from_millis(SLOT_TTL_MS));
+                assert!(conn.pttl::<_, i64>(&key).await.unwrap() > 0);
+                assert_eq!(conn.get::<_, String>(&key).await.unwrap(), "replacement");
+                assert_eq!(std::fs::read_to_string(report).unwrap(), "cancelled");
+            } else {
+                assert_eq!(std::fs::read_to_string(report).unwrap(), "closed");
+                assert_eq!(conn.exists::<_, bool>(&key).await.unwrap(), mode == "slow");
+            }
+        }
     }
 
     #[tokio::test]

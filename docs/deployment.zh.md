@@ -149,6 +149,10 @@ cargo build --release -p mega2   # 产物 target/release/mega2
 
 每次认领或续租预留从本机当前时间起 31 秒的逻辑时间，含最多 1 秒预支。进程正常释放时只保留已签发的最高毫秒，未发号则保留上代上界。异常退出或结果不明时保留整个预留窗。即使租约已过期，新进程的时钟也必须越过上界。动态申请会尝试下一个槽，固定编号最多等待 1 秒。预留滚动容量时考虑时钟偏差和剩余预留时间。保持节点时钟同步，检测到回拨后本代停止签发。
 
+进程从每次认领或续租发出前开始计时。单调时钟和系统时钟都必须早于 25 秒截止点，系统时钟不得回拨。续租失败、超时或签发检查失败会永久停止本进程发号，取消服务，并以状态码 1 退出。独立看门狗在 30 秒租约到期前终止未能及时退出的进程。若整个进程或虚拟机暂停，恢复后必须重新检查截止时间。请让编排器重启进程。不要在原进程内重新认领。
+
+正常停服在服务清理结束后关闭整个进程的发号入口，保存原退出码，再停止续租。进程租约收尾总共最多等待 1 秒。时钟越过最后签发的毫秒后，只有令牌和预留上界仍匹配才能释放。释放无法确认时，请按租约和预留窗仍被占用安排重启。
+
 ## 4. 外部依赖与最低要求
 
 小内存 Pod 请显式调低 `[pack]` 下的 `pack_decode_mem_size`。默认 `"4G"` 不会自动缩小。也可按[配置指南](configuration.zh.md)使用百分比，在 Linux 上按宿主机与可见 cgroup 各级上限的最小值计算。若上限为 1 GiB，`"25%"` 对应每次解码 256 MiB。为并发推送和其他进程开销预留空间。
@@ -262,8 +266,9 @@ mega2 --config /etc/mega2/config.toml service migrate
 
 ## 7. 可观测性
 
-- 在 `trunk` 和 `review` 部署中，将存活探针指向 `GET /healthz`。它返回 `200 {"status":"alive"}`，不访问 PostgreSQL 或 Redis。
+- 在 `trunk` 和 `review` 部署中，将存活探针指向 `GET /healthz`。租约正常时返回 `200 {"status":"alive"}`，不访问 PostgreSQL 或 Redis。
 - 将就绪探针指向 `GET /readyz`，建议将 Kubernetes 的 `timeoutSeconds` 设为 `3` 或更长。服务最多用两秒获取连接并检查 PostgreSQL，成功返回 `200 {"status":"ready"}`，失败或超时返回 `503 {"status":"unavailable"}`。数据库故障时可摘除流量，避免仅因数据库不可达而重启容器。
+- Snowflake 失租时，仍能响应请求的 `GET /healthz` 和 `GET /readyz` 都返回 `503`。进程可能先于下次探测退出。正常信号停服和仅 PostgreSQL 不可用时，存活探针仍返回 `200`。
 - 两条探针都允许匿名访问，不要发送机器人断言头。伪造的断言会返回 `401`。原有 `GET /api/v1/status` 仍返回静态结果，Compose 的 `GET /api/openapi.json` 检查文档端点。
 - 就绪检查与业务请求共用数据库连接池。请勿通过公网 Ingress 转发探针。连接池持续饱和可能导致多个副本同时被摘除。可从 `periodSeconds: 2`、`failureThreshold: 2` 开始，按集群实际摘流耗时调整，排障时结合 kubelet 事件、连接池与数据库状态。
 - `service http` 和 `service multi` 支持 `--shutdown-readiness-delay-secs`，优先于 `MEGA_SHUTDOWN_READINESS_DELAY_SECS`，默认 `0`，单位为秒。Kubernetes 建议从 `5` 开始。收到停机信号后，服务在这段时间保持监听，`GET /readyz` 立即返回 `503 {"status":"draining"}`，`GET /healthz` 仍返回 `200`。延迟结束后停止接收新连接并排空现有请求。请为连续探测失败和端点变更传播留出时间，并将延迟计入 Pod 的停机宽限期。
