@@ -85,12 +85,13 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**R60 已落地，R65 双审通过，待签名，KRD-07 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-08 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
 | 时间 | 触发 | 变更内容 | 原卡 → 新卡 | 受影响的引用 |
 |---|---|---|---|---|
+| `2026-12-17 11:54:08 UTC` | KRD-08 本地验收 | SSH Host Key 首次生成 PG Advisory Lock 并发收敛。 | KRD-08 | 实施证据、状态与索引 |
 | `2026-12-17 11:03:30 UTC` | KRD-07 本地验收 | 动态全链路停机总预算推导与 `service multi` 对齐。 | KRD-07 | 实施证据、状态与索引 |
 | `2026-12-17 10:27:00 UTC` | KRD-40 本地验收 | `service http`/`multi` 预排空延迟参数与开放监听 `503 draining`。 | KRD-40 | 实施证据、状态与索引 |
 | `2026-12-17 09:48:25 UTC` | KRD-06 本地验收 | 顶层 `/healthz` 与 `/readyz` 探针及脱敏鉴权隔离。 | KRD-06 | 实施证据、状态与索引 |
@@ -3193,7 +3194,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 在 [`src/server/ssh_server.rs`](../../src/server/ssh_server.rs#L117-L156) `load_key` 函数中，当 Vault `read_secret("ssh_server_key")` 初次返回 `None` 时，通过 **独立专用非池化 PostgreSQL 连接** 获取无冲突二维锁 `(1297043025, 1229867352)`（`#[cfg(test)]` 叠加 `hashtext(current_schema())` 隔离，含 `lock_timeout` 与启动取消令牌响应）；持锁后在锁内 **重新读取** `read_secret("ssh_server_key")`，仅当仍为 `None` 时生成 Ed25519 私钥并写回 Vault，完成后无论成功或报错均显式解锁并关闭专用连接。确保多副本冷启动严格收敛至完全一致的 SSH 主机密钥指纹。
 
@@ -3207,18 +3208,18 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Acceptance criteria:**
 
-- [ ] 当 Vault 已存 `ssh_server_key` 时 `load_key` 零 PG Advisory Lock 开销直接返回
-- [ ] `load_key` 首次未命中时通过专用非池化 PG 连接获取无冲突二维锁 `(1297043025, 1229867352)`（测试态带 schema 隔离）
-- [ ] 持锁后先重读 Vault，已被其它副本生成则复用已有公钥而不覆写
-- [ ] 退出临界区（含错误路径）显式执行 `pg_advisory_unlock`
-- [ ] 退出临界区（含错误路径）在释放锁后关闭专用后端连接
-- [ ] 并发多协程冷启动空 Vault 测试证实竞争者收敛到唯一 Ed25519 指纹 `(new)`
+- [x] 当 Vault 已存 `ssh_server_key` 时 `load_key` 零 PG Advisory Lock 开销直接返回
+- [x] `load_key` 首次未命中时通过专用非池化 PG 连接获取无冲突二维锁 `(1297043025, 1229867352)`（测试态带 schema 隔离）
+- [x] 持锁后先重读 Vault，已被其它副本生成则复用已有公钥而不覆写
+- [x] 退出临界区（含错误路径）显式执行 `pg_advisory_unlock`
+- [x] 退出临界区（含错误路径）在释放锁后关闭专用后端连接
+- [x] 并发多协程冷启动空 Vault 测试证实竞争者收敛到唯一 Ed25519 指纹 `(new)`
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib server::ssh_server::tests::k8s_readiness_host_key_advisory_lock -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --test integration_git_ssh`
-- [ ] `source .env.test && cargo test -p mega2 --test integration_vault`
+- [x] `source .env.test && cargo test -p mega2 --lib server::ssh_server::tests::k8s_readiness_host_key_advisory_lock -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --test integration_git_ssh`
+- [x] `source .env.test && cargo test -p mega2 --test integration_vault`
 
 **Dependencies:** `KRD-07`
 
@@ -30688,6 +30689,13 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-08（2026-12-17 11:54:08 UTC，`CARD_BASE=e371ac1e155235424fb042bff65691ff29268b63`）。已核对 KRD-07 父链、签名头与末尾 DCO，回填其 SHA。复核 load_key 原先在缺失时直接生成并写入。现先读 Vault，已存在直接返回。首次缺失用同一 PG 配置另建非池化连接，设置 lock_timeout 后获取二维会话锁，持锁重读，仅仍缺失才生成。临界区正常、报错和取消均显式解锁并确认，再关闭专用连接。等待取消直接关闭连接。内部保护，不改变配置、键名或轮换契约。
+
+隔离迁移 schema 上精确单测观察到外置锁加四名等待者，解阻后全部 Ed25519 公钥与 Vault 保存值相同。覆盖等待取消、已有键在锁被占用时仍直接读取、持锁工作错误与取消，均核对无遗留锁。另在一次性 PG 库以非测试二进制持有生产锁元组 (1297043025, 1229867352) 的外部阻塞条件下，观察 service ssh 等待，SIGTERM 后 0.129 秒退出并清除等待，2 秒超时实测 2.038 秒，两者均退出 1。再使两个独立进程同时等待，释放后用独立临时 known_hosts 比较真实 SSH 握手得到的完整 Ed25519 公钥，二者一致，两个进程均响应 SIGTERM 退出 0。首轮取证误将客户端退出 255 作为握手前提，已改为直接核验写入的主机公钥。
+Codex 具名接受本轮 ER-05 两项 P2。专用会话异常丢失或父任务强制中止恰逢已发出的 Vault 写入时，锁的释放不能撤回另一连接上的在途写，极端情况下存储与在服指纹可能暂不一致。完全消除此窗口要改变 Vault 无条件写语义，现有独立 claim 也不与写入原子提交，未在本卡扩大契约。另在确认解锁后若关闭失败，保留保守启动失败和独立的关闭警告，向上返回的锁丢失错误范围偏宽。 本卡 SHA 由后续提交回填。
+
+R65 续接落地（2026-12-17 11:54:08 UTC 核验）。三文件签名提交 mega2 `e371ac1e155235424fb042bff65691ff29268b63`，megaui `984800d63d41d4dbe6c6411f07df79df70f7012e`，单文件 plan-long 签名提交 `cd4abda3bbefc4d0047a3ec4c70f2802d596acae`。已对照 36 笔成员原始签名链与审批证据。两棵独立树各 247 条链接通过。两仓发布入口的签名和原始链校验均已实测。仓外收据 SHA-256 为 `7cd40b22fd9ea629a97943145d0876fe5e9f686639ea161d28556742c239ac7f`。
+
 R65 双审（2026-12-17 11:28:06 UTC）。Codex 具名接受 Claude Code 的五项及 Codex 的三项 P2。Claude Code M65-P2-01、U65-P2-01 以卡片验收与修订两个序列分别阅读，R64 双审登记合并入 v0.65 修订行，报告摘要见 Review log。M65-P2-02、U65-P2-02 以本节 R63 续接记录为准，R63 的三个 SHA 依次是 mega2 `c8adbd7423bf60ba8130f32f8a87ad087e615054`、megaui `284cd6312d65ece6cb5300a7d69ce0d22fe8b873`、`2dea6f6820c098046a56155ead32b5adb474cda8`，当前阶段行的 12 月 16 日时刻指原始基线核对。U65-P2-03 在 KUI-08 验收证据中单列已有 CMD-05 的 apps/web/tests/contract/feishu-login-request.spec.ts AC7 与 VER2 的 create-auth.test.ts。Codex M65-P2-01、U65-P2-01 因部分中间校验仍允许旧基线表示，执行人将在生成与消费时先对比 R60 原始 PLAN_BASE，megaui 固定为 `c554ad5f0580013973133568e9c1f1170f444a34`，governance_commit 为空，至 KUI-28 共 38 笔。U65-P2-02 在终态另逐项核对首个非空主题中任务编号唯一且与卡相符。
 
 R64 处置（2026-12-17 11:15:02 UTC）。Codex 接受 Claude Code 的 M64-P2-01、U64-P2-01 和 Codex 的 M2-64-01、UI-64-01、UI-64-02。R60 和 R63 已签名落地，R64 两份报告通过，尚未用于签名。修正时间线与受保护的续接段，KUI-08 两份飞书回归分别执行、分别计数，补齐追溯与矩阵。原写集、行为边界和用户批准不变，重放仍为 36 笔成员与 3 笔既有治理提交。
@@ -30848,8 +30856,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 > - `PLAN_BASE`：`6b3311a2d4fa228f77c051e2dcbefe2f788cbb57`。R60 原始签名链起点，续接见实施顺序。
 > - `REVIEWED_PLAN_BLOB_SHA256` / `MEGAUI_REVIEWED_PLAN_BLOB_SHA256`：`8385fc0fd42c8e392e8cacc5283ff6020d4ec94a8be59c1b36a6942b4624cd53` / `b78b4e9dcf72407aee5f2b8022cf27895cc0d0f5d413b1dcf30ab640078eb5bb`（双 64-hex，预批注冻结的 `v0.65` 双计划字节 SHA-256，由互异的 R65 `CLAUDE_REVIEW_REPORT` 与 `CODEX_REVIEW_REPORT` 在逐行与全文折叠后均精确唯一声明一次）。
 > - `NORMATIVE_SLICE_SHA256`：`cc34a0c683e7d26bf0da048637c0a49e4eff1b458d93328a4964312221bf478c`（64-hex，经六段单射标签化保护投影 `canonicalize_protected_plan` 规范化后的计划保护投影 SHA-256：带 `TEXT:`/`CHECKBOX:`/`LIFECYCLE:` 行标记与字节长度定界，锁定第 0 字节起到 `## 评审结论与修订记录`、`## 已决议设计决策..## 任务卡`、`## 测试矩阵..## 实施证据汇总`［含 `## 兼容与文档收口`］及 `## 非目标与延后项..## 完成判据` 逐字节不变；仅卡片区与 `## 完成判据..EOF` 非代码块内按 CommonMark `0..3` 空格规则放行 `[ ]`/`[x]`/`[X]` 勾选框（`-` 后至少一个空白并以 `CHECKBOX:<len>:<prefix>\x00<suffix>` 长度定界），`## 兼容与文档收口` 锁定至 `KRD-17` 后于 `KRD-18` 绑定 `MEGA2_RELEASE_SHA` 勾选，卡片区另放行 8 组文档化合法 `Lifecycle / Acceptance`）。
-> - `EXPECTED_PLAN_BLOB_SHA256`：待开工（64-hex，绑定落地权威计划 blob）。
-> - `APPROVED_REVIEW_RECEIPT`：待开工（须位于双仓工作树目录之外，包含 `claude_verdict` / `codex_verdict` / `p0: 0` / `p1: 0` / `review_round` / 绝对路径 `claude_report_path` / `claude_report_sha256` / 绝对路径 `codex_report_path` / `codex_report_sha256` 与嵌套 `mega2` / `megaui` 子记录［前置各含 `review_base` / `plan_blob_sha256` / `reviewed_plan_blob_sha256` / `normative_slice_sha256` / 绝对双仓外 `reviewed_plan_blob_path` / `plan_base` / 可选 `rebased_from_plan_base` + `original_receipt_path` + `original_receipt_sha256`］）。
+> - `EXPECTED_PLAN_BLOB_SHA256`：`942c72730ab588aa723185d80dd6d5bcd8a1b6f94da66ca497399a075e91c573`（64-hex，绑定落地权威计划 blob）。
+> - `APPROVED_REVIEW_RECEIPT`：`7cd40b22fd9ea629a97943145d0876fe5e9f686639ea161d28556742c239ac7f`（须位于双仓工作树目录之外，包含 `claude_verdict` / `codex_verdict` / `p0: 0` / `p1: 0` / `review_round` / 绝对路径 `claude_report_path` / `claude_report_sha256` / 绝对路径 `codex_report_path` / `codex_report_sha256` 与嵌套 `mega2` / `megaui` 子记录［前置各含 `review_base` / `plan_blob_sha256` / `reviewed_plan_blob_sha256` / `normative_slice_sha256` / 绝对双仓外 `reviewed_plan_blob_path` / `plan_base` / 可选 `rebased_from_plan_base` + `original_receipt_path` + `original_receipt_sha256`］）。
 > - `PLAN_AMENDMENT_SHA`：本次必须为空。
 > - **前序卡、终态行证据格式与双向跨仓交接约定（`X14-03`..`X18-04`/`M17-01`..`M18-02`）：** `### 任务卡推进证据表` 仅接受经反引号隔离/HTML5 `<!-->` / `<!--->` / `--!?>` 及表行 `<!--` 禁令 `strip_unfenced_html_comments` 后精确 1 张 7 列表且每行首尾严格带 `|`；前序 59 卡与终态 `KRD-18` 的 `卡内 VER` 须为封闭非空 `;` 分隔结构化格式 `PASS (exit=0): <结构化项; ...>`，`ER-05 Review` 须为 `PASS (P0=0, P1=0[, P2=<n>])[: <结构化项; ...>]`，`ER-06`（仅指定 11 项无文档卡放行 `N/A`，`KRD-06`/`26` 须登记实际文档）与 `C/D` 列须由 `check_er06_cd_cell` 通过（入口 `NFKC`/全角斜杠先归约、拒全角/不适用/无别名、`<100%` 百分比、`0 tests run`、英文词数/前缀后缀/链式比率及 `PASS (exit=0):` 剥离；仅 `KRD-18` 终态行第 7 列放行 `自身按例外记 remote-pending`，第 6 列须为 `终态 3 文档闭合` 或 `PASS (exit=0): ...`）；`DEP-KRD-06` 与 `KRD-36` 联调须在 Compose 启动前核验仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256`、`governance_commit` 与同胞 `megaui` 34 笔线性单父有序签名链，每轮 Compose 均实时校验运行容器 `.Image`/OCI 标签，`KRD-36 VER2..5` 入口先判安全路径/拒符号链接/输入别名并吊销既有 `DEP_KRD_05_HANDOFF_FILE` 与当前/后续阶段及历史 owned 暂存后再校 `KRD36_RUN_ID`，`VER6` 入口先核安路径并吊销旧封签再校 `KRD36_RUN_ID`、`type+==` 判等各阶段回执并校验全 57 笔（`KRD-01..15,19..60`）线性签名链与唯一 `### 任务卡推进证据表`（禁全类 HTML 标签/PI/声明、唯一反引号 ID、56 前序 SHA+`KRD-36` `self-commit` 与封闭 `_DOC_EVIDENCE_RE` 路径+`_CD_AFFIRM_RE` 肯定式证据校验）后原子封签 `DEP_KRD_05_HANDOFF_FILE` 供 `../megaui` `KUI-12`/`KUI-13` 核验。
 
@@ -30870,7 +30878,7 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-06` | `in-progress` / `locally-accepted` | `944b3a5300c123ef382146aa8e998029bbca77b6` | PASS (exit=0): tests 1/1; tests 1/1; tests 1/1; tests 44/44; tests 8/8; tests 631/631; checks 10/10; checks 2/2; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 182/182 | PASS (P0=0, P1=0, P2=2): sha256:0ee22fb5006c3fe0fdf2bc483e300ed1d0045671628a98ca165ce6175829e6c2 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; README.md; README.zh.md | 继承 `KRD-17` |
 | `KRD-40` | `in-progress` / `locally-accepted` | `1f9d09aa2e85a82867944d2e6a860ec4da728492` | PASS (exit=0): tests 1/1; tests 1/1; tests 1/1; tests 12/12; tests 129/129; tests 2/2; tests 44/44; tests 112/112; tests 631/631; checks 10/10; checks 2/2; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 182/182 | PASS (P0=0, P1=0, P2=3): sha256:f85d59af44f39ad1a7f76a98cc7a12fd1476d4b3b3a4b04c989fb33732741a31 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; README.md; README.zh.md | 继承 `KRD-17` |
 | `KRD-07` | `in-progress` / `locally-accepted` | `5037dfe9ac7d026abd8f6ea3a69fa79dff47f3a4` | PASS (exit=0): tests 1/1; tests 1/1; tests 1/1; tests 4/4; tests 5/5; tests 12/12; tests 130/130; tests 45/45; tests 631/631; checks 10/10; checks 2/2; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 102/102 | PASS (P0=0, P1=0, P2=2): sha256:304a6fe11386209c516fc616b3642135adb496bbf15174984bbcf149f9e6d141 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-08` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
+| `KRD-08` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 1/1; tests 41/41; tests 20/20; tests 4/4; checks 3/3; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 418/418 | PASS (P0=0, P1=0, P2=2): sha256:197d7896367cf7f22909b53d073cb4390bfb98871c905e7014302ee510a300dc | `N/A` | 继承 `KRD-17` |
 | `KRD-09` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-10` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-55` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
