@@ -19,6 +19,8 @@ is idempotent and only creates the layout for a new database. The initial
 commit, `main` ref, and tree/blob metadata are written in one Postgres
 transaction; raw blob contents go to the configured object store.
 
+Complete migration and [explicit cutover](../deployment.md#snowflake-id-allocation) for this database first. Standalone initialization checks the database marker, generation and Redis lease. It never grants admission to a new database. It resolves Redis Vault references read-only. The first run, repeat runs and `--commit-time` all check admission before generating any ID. Failure leaves the initial commit unwritten.
+
 For a one-time bootstrap without starting listeners, run:
 
 ```bash

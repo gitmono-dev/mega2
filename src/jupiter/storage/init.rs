@@ -7,7 +7,7 @@ use url::Url;
 
 use crate::{
     common::errors::MegaError,
-    config::{DbConfig, redaction::redact_db_url, validate::validate_database_config},
+    config::{DbConfig, validate::validate_database_config},
     jupiter::migration::{Migrator, apply_migrations, ensure_queue_control_seed},
 };
 
@@ -41,17 +41,37 @@ pub(crate) async fn database_connection_with_shutdown(
     db_config: &DbConfig,
     shutdown: &CancellationToken,
 ) -> Result<DatabaseConnection, MegaError> {
-    // Snowflake worker selection happens in Redis `init_connection` (env →
-    // lease → hash) before `ensure_initialized`. Connecting here must not pin
-    // worker_id(1) first. Callers that generate ids without Redis still go
-    // through `id_generator::ensure_initialized` (hash/env fallback).
+    database_connection_with_history(db_config, shutdown)
+        .await
+        .map(|(db, _)| db)
+}
+
+pub(crate) async fn database_connection_with_history(
+    db_config: &DbConfig,
+    shutdown: &CancellationToken,
+) -> Result<(DatabaseConnection, bool), MegaError> {
+    // Schema setup precedes database-specific Redis admission. Opening a
+    // database never selects a worker or authorizes ID generation.
 
     let conn = crate::context::startup_stage(shutdown, postgres_connection(db_config)).await?;
     if !db_config.auto_migrate {
         crate::context::startup_stage(shutdown, verify_runtime_schema(&conn)).await?;
-        return Ok(conn);
+        return Ok((conn, false));
     }
+    let mut fresh = false;
     Migrator::with_startup_lock(db_config, shutdown, async {
+        // Only the lock winner can observe an empty schema. Even a partially
+        // initialized migration table is evidence of a prior startup.
+        fresh = sea_orm::sqlx::query_scalar(
+            "SELECT current_schema() IS NOT NULL AND NOT EXISTS (
+                SELECT 1 FROM pg_catalog.pg_class
+                WHERE relnamespace = (SELECT oid FROM pg_catalog.pg_namespace WHERE nspname = current_schema())
+                  AND relkind IN ('r', 'p', 'f', 'm', 'v', 'S')
+            )",
+        )
+        .fetch_one(conn.get_postgres_connection_pool())
+        .await
+        .map_err(|_| MegaError::Other("cannot verify pre-migration catalog".into()))?;
         apply_migrations(&conn, false).await?;
         ensure_queue_control_seed(&conn).await?;
         #[cfg(test)]
@@ -64,7 +84,7 @@ pub(crate) async fn database_connection_with_shutdown(
         Ok(())
     })
     .await?;
-    Ok(conn)
+    Ok((conn, fresh))
 }
 
 async fn verify_runtime_schema(conn: &DatabaseConnection) -> Result<(), MegaError> {
@@ -121,10 +141,7 @@ pub async fn read_only_database_connection(
     validate_database_config(db_config)?;
 
     let db_url = read_only_db_url(&db_config.db_url)?;
-    log::info!(
-        "Connecting to database read-only: {}",
-        redact_db_url(&db_url)
-    );
+    log::info!("Connecting to PostgreSQL read-only");
 
     let mut read_only_config = db_config.clone();
     read_only_config.db_url = db_url;
@@ -182,8 +199,7 @@ pub(crate) async fn postgres_connection(
 ) -> Result<DatabaseConnection, MegaError> {
     validate_database_config(db_config)?;
 
-    let db_url = redact_db_url(&db_config.db_url);
-    log::info!("Connecting to database: {db_url}");
+    log::info!("Connecting to PostgreSQL");
 
     let opt = setup_option(db_config);
     Database::connect(opt).await.map_err(|e| e.into())
@@ -211,6 +227,30 @@ fn setup_option(db_config: &DbConfig) -> ConnectOptions {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn only_one_migrating_service_observes_a_fresh_catalog() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut config, _schema) = crate::jupiter::tests::test_blank_db_config(dir.path()).await;
+        let shutdown = CancellationToken::new();
+        let (a, b) = tokio::join!(
+            database_connection_with_history(&config, &shutdown),
+            database_connection_with_history(&config, &shutdown)
+        );
+        let (a, first) = a.unwrap();
+        let (b, second) = b.unwrap();
+        assert_ne!(first, second);
+        a.close().await.unwrap();
+        b.close().await.unwrap();
+        for auto in [true, false] {
+            config.auto_migrate = auto;
+            let (conn, fresh) = database_connection_with_history(&config, &shutdown)
+                .await
+                .unwrap();
+            assert!(!fresh);
+            conn.close().await.unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn k8s_readiness_auto_migrate_false_read_only() {

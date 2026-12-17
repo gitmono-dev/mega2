@@ -39,6 +39,27 @@ and operate only on their own loopback ports. They cover pool exhaustion,
 duplicate fixed IDs, ownership loss and successful replies arriving too late.
 A local `redis-server` binary is unnecessary for those tests.
 
+The Git CLI, GitHub sync and readiness targets use
+`tests/common/snowflake.rs` to check a newly created UUID-named PostgreSQL
+database, commit migrations and derive its digest with the production helper.
+A private Redis lives for the test process because in-process consumers share
+one worker. At exit, close the lease before stopping Redis so a slow
+container cleanup cannot trip the worker watchdog. A Lua script initializes an empty instance and registers only
+the selected database without replacing a generation or resetting bounds.
+The detach helper's cache connection cannot allocate a worker. Its downstream
+B3 writes require prior admission for the same database. Negative tests use
+separate, unapproved fixtures and check the logged digest without exposing
+connection details.
+
+The SHA-256 input is a sequence of UTF-8 fields, each prefixed by its
+eight-byte big-endian byte length. The fields are database OID, database name,
+current schema, earliest migration version and applied time in decimal,
+the normalized host, port and database path as one endpoint, and the isolation
+domain. Ties at the first migration timestamp use C collation on version.
+User names, passwords and URL query options are excluded. SQLx connection
+target overrides in the query are rejected. An omitted port inherits a valid
+`PGPORT` or defaults to 5432.
+
 The watchdog test replaces the worker token in a disposable Redis instance,
 keeps its original expiry and requires cancellation before exit code 1 with
 positive TTL remaining. Normal shutdown saves the exit status before release.

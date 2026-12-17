@@ -19,7 +19,7 @@ use crate::{
         vault::integration::vault_core::{VaultCore, with_audit_caller},
     },
     jupiter::{
-        redis::{ConnectionManager, init_connection_with_context},
+        redis::{ConnectionManager, DbSnowflakeContext, init_connection_with_context},
         service::{
             git_service::GitService,
             mono_service::MonoService,
@@ -77,9 +77,8 @@ pub struct AppContext {
 
 /// Initializes a Monorepo without bringing up normal service dependencies.
 ///
-/// Vault is opened read-only only when object-storage credentials are SecretRefs;
-/// Redis, notification workers, and Git listeners are deliberately
-/// outside this one-shot path.
+/// Resolve object storage and Redis SecretRefs through a read-only Vault when
+/// needed, then require Redis admission. No notification workers or listeners.
 pub(crate) async fn bootstrap_monorepo(config: crate::config::Config) -> Result<(), MegaError> {
     bootstrap_monorepo_with_commit_time(config, None).await
 }
@@ -100,24 +99,41 @@ pub(crate) async fn bootstrap_monorepo_with_commit_time(
         .await?,
     );
 
-    let object_storage_config = if object_storage_needs_vault(&config.object_storage) {
-        let vault_audit = config
-            .vault
-            .as_ref()
-            .map(|vault| vault.audit.clone())
-            .unwrap_or_default();
-        let vault = VaultCore::open_readonly(
-            VaultStorage {
-                base: BaseStorage::new(db_connection.clone()),
-            },
-            VaultCore::resolve_key_path(config.vault.as_ref()),
-        )
-        .await?
-        .with_audit_config(vault_audit);
-        resolve_object_storage_secrets(&config.object_storage, &vault).await?
-    } else {
-        config.object_storage.clone()
+    let (object_storage_config, redis_config) =
+        if object_storage_needs_vault(&config.object_storage)
+            || is_secret_ref_value(config.redis.url.trim_start())
+        {
+            let vault_audit = config
+                .vault
+                .as_ref()
+                .map(|vault| vault.audit.clone())
+                .unwrap_or_default();
+            let vault = VaultCore::open_readonly(
+                VaultStorage {
+                    base: BaseStorage::new(db_connection.clone()),
+                },
+                VaultCore::resolve_key_path(config.vault.as_ref()),
+            )
+            .await?
+            .with_audit_config(vault_audit);
+            (
+                resolve_object_storage_secrets(&config.object_storage, &vault).await?,
+                resolve_redis_url_secret(&config.redis, &vault).await?,
+            )
+        } else {
+            (config.object_storage.clone(), config.redis.clone())
+        };
+    // Unit bootstrap fixtures use per-test schemas and no shared Redis.
+    // Keep a private lease through graph creation. CLI process tests use the\n    // configured endpoint, including the read-only Vault resolution path.
+    #[cfg(test)]
+    let (_fixture, redis_config) = {
+        let id = crate::jupiter::redis::snowflake_db_id(&db_connection, &config.database).await?;
+        let fixture = crate::jupiter::redis::snowflake_worker::tests::bootstrap_lease(&id).await?;
+        let mut redis_config = redis_config;
+        redis_config.url.clone_from(&fixture.0.url);
+        (fixture, redis_config)
     };
+    admit_existing_database(&db_connection, &config.database, &redis_config, &shutdown).await?;
     let object_store =
         crate::jupiter::storage::object_storage::build_object_storage(&object_storage_config)
             .await?;
@@ -133,6 +149,18 @@ pub(crate) async fn bootstrap_monorepo_with_commit_time(
     mono_service
         .bootstrap_monorepo_with_commit_time(&config.monorepo, commit_time)
         .await
+}
+
+/// Bind an existing catalog to the process worker before bootstrap or other writes.
+pub async fn admit_existing_database(
+    db: &sea_orm::DatabaseConnection,
+    config: &crate::config::DbConfig,
+    redis: &crate::config::RedisConfig,
+    shutdown: &CancellationToken,
+) -> Result<(), MegaError> {
+    let context = DbSnowflakeContext::existing(db, config).await?;
+    init_connection_with_context(redis, Some(&context), shutdown).await?;
+    Ok(())
 }
 
 pub(crate) async fn startup_stage<T>(
@@ -233,13 +261,15 @@ impl AppContext {
         config.monorepo.ensure_normal_service_object_format()?;
         let config = Arc::new(config);
         // The migration stage handles cancellation itself so it can finish unlocking.
-        let db_connection = crate::jupiter::storage::init::database_connection_with_shutdown(
-            &config.database,
-            &service_shutdown,
-        )
-        .await?;
+        let (db_connection, was_fresh_before_migrate) =
+            crate::jupiter::storage::init::database_connection_with_history(
+                &config.database,
+                &service_shutdown,
+            )
+            .await?;
+        let db_connection = Arc::new(db_connection);
         let (storage, vault, entity_store) =
-            Self::bootstrap_storage(&service_shutdown, &config, Arc::new(db_connection)).await?;
+            Self::bootstrap_storage(&service_shutdown, &config, db_connection.clone()).await?;
         let config_handle = storage.config_handle();
         // MC-09: the server-signing vault handle reaches the synthetic-commit
         // sites through storage; vault is built before storage above.
@@ -257,7 +287,15 @@ impl AppContext {
             let redis_config = resolve_redis_url_secret(&config.redis, &vault).await?;
             // Cache connections follow this context, but all writers in the same Redis
             // allocation domain share the process worker across database runtimes.
-            let connection = init_connection_with_context(&redis_config, &service_shutdown).await?;
+            let db_ctx = DbSnowflakeContext {
+                id: crate::jupiter::redis::snowflake_db_id(&db_connection, &config.database)
+                    .await?,
+                was_fresh_before_migrate,
+                auto_migrate: config.database.auto_migrate,
+            };
+            let connection =
+                init_connection_with_context(&redis_config, Some(&db_ctx), &service_shutdown)
+                    .await?;
             crate::ceres::github_sync::key::ensure(&config.github_sync, &vault, connection.clone())
                 .await?;
 

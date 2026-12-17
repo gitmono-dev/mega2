@@ -24,7 +24,7 @@ use crate::{
     context::object_storage_needs_vault,
     jupiter::{
         migration::Migrator,
-        redis::init_connection,
+        redis::{DbSnowflakeContext, init_connection_with_context},
         storage::{
             Storage,
             base_storage::StorageConnector,
@@ -234,14 +234,20 @@ struct Operator {
     cache: Arc<GitObjectCache>,
 }
 
-/// Storage for the cleanup entry: schema check, Redis (snowflake worker
-/// lease, kept by its refresh task), database, object store. No vault, no
+/// Check the schema and admit this database before cleanup or audit writes.
+/// The process owns the worker across runtime drops. No vault, no
 /// migration, no seed row; the only background tasks are the lease refresh
 /// and the connection pools' own maintenance.
 async fn assemble(config: Config) -> Result<Operator, MegaError> {
     ensure_schema_current(&config.database).await?;
-    let connection = init_connection(&config.redis).await?;
     let db = Arc::new(postgres_connection(&config.database).await?);
+    let db_ctx = DbSnowflakeContext::existing(&db, &config.database).await?;
+    let connection = init_connection_with_context(
+        &config.redis,
+        Some(&db_ctx),
+        &tokio_util::sync::CancellationToken::new(),
+    )
+    .await?;
     let object_store = build_object_storage(&config.object_storage).await?;
     let storage = Storage::new_with_connection(Arc::new(config), db.clone(), object_store).await?;
     let prefix = std::env::var("MEGA_GIT_OBJECT_CACHE_PREFIX")

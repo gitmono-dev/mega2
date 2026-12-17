@@ -95,6 +95,9 @@ root_dirs = ["third-party", "project", "doc", "artifact", "release", "model", "d
 # "sha1" (default) is the stock Git format. "sha256" and "blake3" are
 # git-internal / Libra extensions — do not claim interoperability with
 # stock Git clients for those values.
+# 独立初始化前先迁移并完成本库的 Snowflake 割接。重复调用也须通过 Redis 准入。
+# Migrate and complete Snowflake cutover for this database before standalone
+# initialization. Repeat calls also require Redis admission.
 # Bootstrap with: mega2 --config config/config.toml service init --yes
 object_format = "sha1"
 

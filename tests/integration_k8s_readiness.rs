@@ -1,6 +1,9 @@
 //! Unix lifecycle checks against the real CLI and HTTP service.
 #![cfg(unix)]
 
+#[path = "common/snowflake.rs"]
+pub mod snowflake;
+
 mod common;
 
 use std::{
@@ -36,7 +39,7 @@ impl Process {
             .env("MEGA_DATABASE__ACQUIRE_TIMEOUT", "60")
             .env("MEGA_DATABASE__MAX_CONNECTION", "4")
             .env("MEGA_DATABASE__MIN_CONNECTION", "1")
-            .env("MEGA_REDIS__URL", std::env::var("MEGA_REDIS__URL").unwrap())
+            .env("MEGA_REDIS__URL", snowflake::redis_url())
             .env("MEGA_OBJECT_STORAGE__STORAGE_TYPE", "local")
             .env("MEGA_OBJECT_STORAGE__LOCAL__ROOT_DIR", root.join("objects"))
             .env("MEGA_CEDAR__ENFORCEMENT", "off")
@@ -230,6 +233,9 @@ fn k8s_readiness_sigterm_exit_143() {
 
     let database = DatabaseGuard::create(url.as_str());
     url.set_path(&database.name);
+    database
+        .runtime
+        .block_on(snowflake::prepare(&database.name, url.as_str()));
     let addr = TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
@@ -436,6 +442,13 @@ fn k8s_readiness_runtime_ddl_denied() {
     ))
     .unwrap();
     reject("qualified family missing with auto_migrate disabled");
+    let digest = rt.block_on(snowflake::identify(
+        &owner,
+        &fixture.name,
+        url.as_str(),
+        false,
+    ));
+    snowflake::authorize(&digest);
     let mut setup = Process::start(root.path(), url.as_str(), &["service", "init", "--yes"]);
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -593,6 +606,9 @@ fn k8s_readiness_shutdown_budget_slow_drain() {
     let mut url = Url::parse(&std::env::var("MEGA_DATABASE__DB_URL").unwrap()).unwrap();
     let database = DatabaseGuard::create(url.as_str());
     url.set_path(&database.name);
+    database
+        .runtime
+        .block_on(snowflake::prepare(&database.name, url.as_str()));
     let mut init = Process::start(root.path(), url.as_str(), &["service", "init", "--yes"]);
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -716,102 +732,6 @@ fn k8s_readiness_shutdown_budget_slow_drain() {
     assert!(start.elapsed() < Duration::from_secs(88));
 }
 
-struct IssuerRedis(String);
-
-impl IssuerRedis {
-    fn start() -> Self {
-        let result = Command::new("docker")
-            .args([
-                "run",
-                "-d",
-                "--rm",
-                "--label",
-                "mega2.test=snowflake",
-                "-p",
-                "127.0.0.1::6379",
-                "redis:8.10.1-alpine3.23",
-                "redis-server",
-                "--appendonly",
-                "yes",
-                "--appendfsync",
-                "always",
-                "--maxmemory-policy",
-                "noeviction",
-            ])
-            .output()
-            .unwrap();
-        assert!(result.status.success());
-        let id = String::from_utf8(result.stdout).unwrap().trim().to_owned();
-        assert!(id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()));
-        Self(id)
-    }
-
-    fn seed(&self) -> (std::net::SocketAddr, redis::Connection) {
-        let port = Command::new("docker")
-            .args(["port", &self.0, "6379/tcp"])
-            .output()
-            .unwrap();
-        assert!(port.status.success());
-        let address: std::net::SocketAddr = std::str::from_utf8(&port.stdout)
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        assert!(address.ip().is_loopback());
-        let client = redis::Client::open(format!("redis://{address}")).unwrap();
-        let start = Instant::now();
-        let mut connection = loop {
-            if let Ok(mut conn) = client.get_connection_with_timeout(Duration::from_secs(1)) {
-                conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
-                if matches!(
-                    redis::cmd("PING").query::<String>(&mut conn).as_deref(),
-                    Ok("PONG")
-                ) {
-                    break conn;
-                }
-            }
-            assert!(start.elapsed() < Duration::from_secs(20));
-            sleep(Duration::from_millis(50));
-        };
-        assert_eq!(
-            redis::cmd("DBSIZE")
-                .query::<usize>(&mut connection)
-                .unwrap(),
-            0
-        );
-        let info = redis::cmd("INFO")
-            .arg("server")
-            .query::<String>(&mut connection)
-            .unwrap();
-        let run = info
-            .lines()
-            .find_map(|line| line.strip_prefix("run_id:"))
-            .unwrap();
-        let mut seed = redis::cmd("HSET");
-        seed.arg("mega2:snowflake:hwm:v2")
-            .arg("run_id")
-            .arg(run)
-            .arg("generation")
-            .arg(uuid::Uuid::new_v4().to_string());
-        for slot in 0..64 {
-            seed.arg(slot).arg(0);
-        }
-        assert_eq!(seed.query::<usize>(&mut connection).unwrap(), 66);
-        (address, connection)
-    }
-}
-
-impl Drop for IssuerRedis {
-    fn drop(&mut self) {
-        let result = Command::new("docker")
-            .args(["stop", "-t", "1", &self.0])
-            .output();
-        if !std::thread::panicking() {
-            assert!(result.unwrap().status.success());
-        }
-    }
-}
-
 // Obtain Cargo's actual test executable. The pause inside the generation
 // critical section is deliberately unavailable in production builds.
 fn issuer_harness(root: &Path) -> std::path::PathBuf {
@@ -876,7 +796,7 @@ fn issuer_harness(root: &Path) -> std::path::PathBuf {
 fn k8s_readiness_snowflake_pause_leaks_zero() {
     let root = tempfile::tempdir().unwrap();
     let exe = issuer_harness(root.path());
-    let server = IssuerRedis::start();
+    let server = snowflake::IssuerRedis::start();
     let (address, mut conn) = server.seed();
     const TEST: &str =
         "jupiter::utils::id_generator::tests::k8s_readiness_pause_across_next_id_discards_id";
@@ -923,4 +843,311 @@ fn k8s_readiness_snowflake_pause_leaks_zero() {
         "generated=1 returned=0 poisoned cancelled"
     );
     assert!(ttl() > 0);
+}
+
+struct AdmissionCase {
+    database: DatabaseGuard,
+    root: tempfile::TempDir,
+    _server: snowflake::IssuerRedis,
+    conn: redis::Connection,
+    redis: String,
+    url: Url,
+    digest: String,
+    generation: String,
+}
+
+impl AdmissionCase {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        common::write_full_config(&root.path().join("config.toml"));
+        let mut url = Url::parse(&std::env::var("MEGA_DATABASE__DB_URL").unwrap()).unwrap();
+        let database = DatabaseGuard::create(url.as_str());
+        url.set_path(&database.name);
+        let digest = database.runtime.block_on(async {
+            let db = Database::connect(url.as_str()).await.unwrap();
+            let digest = snowflake::identify(&db, &database.name, url.as_str(), true).await;
+            db.close().await.unwrap();
+            digest
+        });
+        let server = snowflake::IssuerRedis::ephemeral();
+        let (addr, conn) = server.empty();
+        Self {
+            database,
+            root,
+            _server: server,
+            conn,
+            redis: format!("redis://{addr}"),
+            url,
+            digest,
+            generation: uuid::Uuid::new_v4().to_string(),
+        }
+    }
+
+    fn digest_for(&self, url: &Url) -> String {
+        self.database.runtime.block_on(async {
+            let db = Database::connect(self.url.as_str()).await.unwrap();
+            let digest = snowflake::identify(&db, &self.database.name, url.as_str(), false).await;
+            db.close().await.unwrap();
+            digest
+        })
+    }
+
+    fn windows(&mut self) -> std::collections::BTreeMap<String, String> {
+        redis::cmd("HGETALL")
+            .arg("mega2:snowflake:hwm:v2")
+            .query(&mut self.conn)
+            .unwrap()
+    }
+
+    fn commits(&self) -> i64 {
+        self.database.runtime.block_on(async {
+            let db = Database::connect(self.url.as_str()).await.unwrap();
+            let row = db
+                .query_one_raw(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    "SELECT count(*) FROM mega_commit",
+                ))
+                .await
+                .unwrap()
+                .unwrap();
+            db.close().await.unwrap();
+            row.try_get_by_index(0).unwrap()
+        })
+    }
+
+    fn run(&mut self, url: &Url, domain: Option<&str>, reason: Option<&str>) -> String {
+        let args = ["service", "init", "--yes", "--commit-time", "1710000000"];
+        let mut command = Process::command(self.root.path(), url.as_str(), &args);
+        if let Some(value) = domain {
+            command.env("MEGA_SNOWFLAKE_DOMAIN", value);
+        }
+        let windows = self.windows();
+        let commits = self.commits();
+        let result = command
+            .env("MEGA_REDIS__URL", &self.redis)
+            .env("MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER", "true")
+            .env("MEGA_LOG__PRINT_STD", "true")
+            .env("MEGA_LOG__WITH_ANSI", "false")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let mut log = result.stdout;
+        log.extend_from_slice(&result.stderr);
+        let output = String::from_utf8_lossy(&log);
+        assert!(!output.contains(self.redis.as_str()) && !output.contains(url.as_str()));
+        assert!(!output.contains("redis://127.0.0.1:"));
+        if let Some(password) = url.password().filter(|s| s.len() >= 6) {
+            assert!(!output.contains(password));
+        }
+        let lines: Vec<_> = output
+            .lines()
+            .filter(|line| line.contains("snowflake_db_id="))
+            .collect();
+        assert_eq!(
+            lines.len(),
+            1,
+            "expected exactly one structured database admission event (prior commits={commits}, expected={reason:?}, exit={:?}, redis={}, timeout={}, lease={})",
+            result.status.code(),
+            output.contains("Redis"),
+            output.contains("timed out") || output.contains("timeout"),
+            output.contains("Snowflake worker lease acquired")
+        );
+        let line = lines[0];
+        let digest = line
+            .split_once("snowflake_db_id=")
+            .unwrap()
+            .1
+            .split_whitespace()
+            .next()
+            .unwrap();
+        assert!(
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+        );
+        for private in [
+            self.database.name.as_str(),
+            url.host_str().unwrap(),
+            "postgres://",
+            "postgresql://",
+            "redis://",
+            domain.unwrap_or(""),
+        ] {
+            if !private.is_empty() {
+                assert!(!line.contains(private));
+            }
+        }
+        // The fixture username can equal the fixed Redis key prefix. Check
+        // the full event payload to reject any extra field or credential.
+        let payload = line.split_once("Snowflake admission ").unwrap().1;
+        if let Some(reason) = reason {
+            assert!(result.status.code().is_some_and(|code| code != 0));
+            assert!(
+                payload
+                    == format!(
+                        "denied snowflake_db_id={digest} reason={reason} expected_key=mega2:snowflake:allocator_version:{digest}"
+                    )
+            );
+            assert!(output.contains("service migrate --confirm-snowflake-cutover"));
+            assert!(!output.contains("Snowflake worker lease acquired"));
+            assert!(self.windows() == windows);
+            assert_eq!(self.commits(), commits);
+        } else {
+            assert!(result.status.success());
+            assert!(payload == format!("granted snowflake_db_id={digest}"));
+            assert!(self.commits() > 0);
+        }
+        digest.to_owned()
+    }
+}
+
+#[test]
+fn k8s_readiness_snowflake_legacy_cutover_blocks_overlap() {
+    use redis::Commands;
+    let mut case = AdmissionCase::new();
+    let url = case.url.clone();
+    let id = case.run(&url, None, Some("marker_missing"));
+    assert_eq!(id, case.digest);
+    assert!(case.windows().is_empty());
+    snowflake::grant(&mut case.conn, &case.generation, &id);
+    let marker = format!("mega2:snowflake:allocator_version:{id}");
+    case.conn.set::<_, _, ()>(&marker, "v1").unwrap();
+    assert_eq!(case.run(&url, None, Some("marker_missing")), id);
+    case.conn.set::<_, _, ()>(&marker, "v2").unwrap();
+    let slot = "mega2:snowflake:worker:63";
+    case.conn.set::<_, _, ()>(slot, "legacy").unwrap();
+    assert_eq!(case.run(&url, None, Some("legacy_lease")), id);
+    assert_eq!(case.conn.get::<_, String>(slot).unwrap(), "legacy");
+    case.conn.del::<_, ()>(slot).unwrap();
+    case.conn
+        .set::<_, _, ()>(
+            format!("mega2:snowflake:generation:{id}"),
+            uuid::Uuid::new_v4().to_string(),
+        )
+        .unwrap();
+    assert_eq!(case.run(&url, None, Some("generation_mismatch")), id);
+    assert_eq!(case.commits(), 0);
+}
+
+#[test]
+fn k8s_readiness_snowflake_cloned_catalog_isolation() {
+    let mut case = AdmissionCase::new();
+    let url = case.url.clone();
+    // Share even the OID and migration rows. Only the isolation domain differs.
+    assert_eq!(
+        case.run(&url, Some(""), Some("marker_missing")),
+        case.digest
+    );
+    let clone = case.run(&url, Some("staging-copy"), Some("marker_missing"));
+    let original = case.run(&url, Some("production-original"), Some("marker_missing"));
+    assert_ne!(clone, original);
+    snowflake::grant(&mut case.conn, &case.generation, &clone);
+    assert_eq!(case.run(&url, Some("staging-copy"), None), clone);
+    assert_eq!(
+        case.run(&url, Some("production-original"), Some("marker_missing")),
+        original
+    );
+}
+
+#[test]
+fn k8s_readiness_snowflake_endpoint_mismatch_refusal() {
+    let mut case = AdmissionCase::new();
+    let url = case.url.clone();
+    let mut alias = url.clone();
+    alias
+        .set_host(Some(if url.host_str() == Some("localhost") {
+            "127.0.0.1"
+        } else {
+            "localhost"
+        }))
+        .unwrap();
+    let other = case.digest_for(&alias);
+    assert_ne!(case.digest, other);
+    let mut options = url.clone();
+    options.set_username("other-account").unwrap();
+    options.set_password(None).unwrap();
+    options.set_query(Some("application_name=another-client"));
+    assert_eq!(case.digest_for(&options), case.digest);
+    snowflake::grant(&mut case.conn, &case.generation, &case.digest);
+    assert_eq!(case.run(&url, None, None), case.digest);
+    let before = case.commits();
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let result = Process::command(
+        case.root.path(),
+        url.as_str(),
+        &["service", "init", "--yes", "--commit-time", "1710000000"],
+    )
+    .env("MEGA_REDIS__URL", format!("redis://{closed}"))
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped())
+    .output()
+    .unwrap();
+    assert!(result.status.code().is_some_and(|code| code != 0));
+    let mut log = result.stdout;
+    log.extend_from_slice(&result.stderr);
+    assert!(String::from_utf8_lossy(&log).contains("failed to connect to Redis"));
+    assert_eq!(case.commits(), before);
+    assert_eq!(case.run(&url, None, None), case.digest);
+    assert_eq!(case.commits(), before);
+    assert_eq!(case.run(&alias, None, Some("marker_missing")), other);
+}
+
+#[test]
+fn k8s_readiness_init_uses_read_only_vault_redis() {
+    use std::io::Write;
+
+    let mut case = AdmissionCase::new();
+    let url = case.url.clone();
+    let mut child = Process::command(
+        case.root.path(),
+        url.as_str(),
+        &[
+            "config",
+            "secret",
+            "set",
+            "redis.url",
+            "--vault-path",
+            "config/it/redis/url",
+            "--field",
+            "value",
+            "--value-stdin",
+        ],
+    )
+    .stdin(Stdio::piped())
+    .spawn()
+    .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(case.redis.as_bytes())
+        .unwrap();
+    assert!(child.wait().unwrap().success());
+    let key = case.root.path().join("base/vault/core_key.json");
+    let before = std::fs::read(&key).unwrap();
+    let versions =
+        |case: &AdmissionCase| {
+            case.database.runtime.block_on(async {
+                let db = Database::connect(url.as_str()).await.unwrap();
+                let row = db.query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT string_agg(id::text || ':' || xmin::text, ',' ORDER BY id) FROM vault",
+        )).await.unwrap().unwrap();
+                db.close().await.unwrap();
+                row.try_get_by_index::<String>(0).unwrap()
+            })
+        };
+    let snapshot = versions(&case);
+    case.redis = "vault://secret/config/it/redis/url#value".into();
+    assert_eq!(case.run(&url, None, Some("marker_missing")), case.digest);
+    assert_eq!(case.commits(), 0);
+    snowflake::grant(&mut case.conn, &case.generation, &case.digest);
+    assert_eq!(case.run(&url, None, None), case.digest);
+    assert!(std::fs::read(&key).unwrap() == before);
+    assert!(versions(&case) == snapshot);
 }

@@ -5,6 +5,9 @@
 // GS-24 writes the command frame and a synthetic pack. Does not talk to
 // GitHub (DEFER-GS-08).
 
+#[path = "common/snowflake.rs"]
+pub mod snowflake;
+
 use std::{
     sync::{
         Arc, Mutex,
@@ -497,15 +500,13 @@ async fn worker_bridge_stalled_transport_bounds_memory_and_cancels() {
 }
 
 const DEFAULT_POSTGRES_URL: &str = "postgres://mega2:mega2_test_password@127.0.0.1:15432/mega2";
-const DEFAULT_REDIS_URL: &str = "redis://127.0.0.1:16379";
-static GS_DB_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 fn gs_postgres_url() -> String {
     std::env::var("MEGA_DATABASE__DB_URL").unwrap_or_else(|_| DEFAULT_POSTGRES_URL.to_string())
 }
 
 fn gs_redis_url() -> String {
-    std::env::var("MEGA_REDIS__URL").unwrap_or_else(|_| DEFAULT_REDIS_URL.to_string())
+    snowflake::redis_url()
 }
 
 type ScriptedResponseQueue = Arc<Mutex<std::collections::VecDeque<(Vec<u8>, u32, bool)>>>;
@@ -693,7 +694,7 @@ async fn setup_worker_storage(
     let db_name = format!(
         "mega2_gs_{}_{}",
         std::process::id(),
-        GS_DB_COUNTER.fetch_add(1, Ordering::Relaxed)
+        uuid::Uuid::new_v4().simple()
     );
     let mut parsed = url::Url::parse(&admin_url).expect("valid postgres url");
     parsed.set_path(&db_name);
@@ -702,13 +703,6 @@ async fn setup_worker_storage(
     let admin = Database::connect(&admin_url)
         .await
         .expect("connect admin postgres");
-    admin
-        .execute_raw(Statement::from_string(
-            DatabaseBackend::Postgres,
-            format!("DROP DATABASE IF EXISTS {db_name}"),
-        ))
-        .await
-        .expect("drop old db");
     admin
         .execute_raw(Statement::from_string(
             DatabaseBackend::Postgres,
@@ -721,6 +715,7 @@ async fn setup_worker_storage(
     apply_migrations(&conn, false)
         .await
         .expect("apply migrations");
+    snowflake::admit(&conn, &db_name, &db_url).await;
 
     let mut cfg = isolated_config(temp_dir.join("cfg"));
     cfg.database.db_url = db_url;
@@ -2429,19 +2424,12 @@ async fn worker_shutdown_joins_and_cancels() {
     let db_name = format!(
         "mega2_gs_ox47_{}_{}",
         std::process::id(),
-        GS_DB_COUNTER.fetch_add(1, Ordering::Relaxed)
+        uuid::Uuid::new_v4().simple()
     );
     let mut parsed = url::Url::parse(&admin_url).expect("valid postgres url");
     parsed.set_path(&db_name);
     let db_url = parsed.to_string();
     let admin = Database::connect(&admin_url).await.expect("connect admin");
-    admin
-        .execute_raw(Statement::from_string(
-            DatabaseBackend::Postgres,
-            format!("DROP DATABASE IF EXISTS {db_name}"),
-        ))
-        .await
-        .unwrap();
     admin
         .execute_raw(Statement::from_string(
             DatabaseBackend::Postgres,
@@ -2453,6 +2441,7 @@ async fn worker_shutdown_joins_and_cancels() {
     apply_migrations(&seed_conn, false)
         .await
         .expect("apply migrations");
+    snowflake::admit(&seed_conn, &db_name, &db_url).await;
 
     let temp = tempfile::TempDir::new().expect("tempdir");
     // Isolate `MEGA_BASE_DIR` so `VaultCore::default_key_path()` stays strictly
@@ -3444,19 +3433,12 @@ async fn operator_abort_blocked_send_preserves_inflight() {
     let db_name = format!(
         "mega2_gs_ox16_{}_{}",
         std::process::id(),
-        GS_DB_COUNTER.fetch_add(1, Ordering::Relaxed)
+        uuid::Uuid::new_v4().simple()
     );
     let mut parsed = url::Url::parse(&admin_url).expect("valid postgres url");
     parsed.set_path(&db_name);
     let db_url = parsed.to_string();
     let admin = Database::connect(&admin_url).await.expect("connect admin");
-    admin
-        .execute_raw(Statement::from_string(
-            DatabaseBackend::Postgres,
-            format!("DROP DATABASE IF EXISTS {db_name}"),
-        ))
-        .await
-        .unwrap();
     admin
         .execute_raw(Statement::from_string(
             DatabaseBackend::Postgres,
@@ -3468,6 +3450,7 @@ async fn operator_abort_blocked_send_preserves_inflight() {
     apply_migrations(&seed_conn, false)
         .await
         .expect("apply migrations");
+    snowflake::admit(&seed_conn, &db_name, &db_url).await;
 
     let temp = tempfile::TempDir::new().expect("tempdir");
     struct BaseDirGuard(Option<std::ffi::OsString>);
@@ -4033,19 +4016,12 @@ async fn operator_cursor_reset_requires_matching_tips() {
     let db_name = format!(
         "mega2_gs_ox17_{}_{}",
         std::process::id(),
-        GS_DB_COUNTER.fetch_add(1, Ordering::Relaxed)
+        uuid::Uuid::new_v4().simple()
     );
     let mut parsed = url::Url::parse(&admin_url).expect("valid postgres url");
     parsed.set_path(&db_name);
     let db_url = parsed.to_string();
     let admin = Database::connect(&admin_url).await.expect("connect admin");
-    admin
-        .execute_raw(Statement::from_string(
-            DatabaseBackend::Postgres,
-            format!("DROP DATABASE IF EXISTS {db_name}"),
-        ))
-        .await
-        .unwrap();
     admin
         .execute_raw(Statement::from_string(
             DatabaseBackend::Postgres,
@@ -4057,6 +4033,7 @@ async fn operator_cursor_reset_requires_matching_tips() {
     apply_migrations(&seed_conn, false)
         .await
         .expect("apply migrations");
+    snowflake::admit(&seed_conn, &db_name, &db_url).await;
 
     let temp = tempfile::TempDir::new().expect("tempdir");
     struct BaseDirGuard(Option<std::ffi::OsString>);
@@ -5242,19 +5219,12 @@ async fn operator_force_requires_scope_and_tips() {
     let db_name = format!(
         "mega2_gs_ox18_{}_{}",
         std::process::id(),
-        GS_DB_COUNTER.fetch_add(1, Ordering::Relaxed)
+        uuid::Uuid::new_v4().simple()
     );
     let mut parsed = url::Url::parse(&admin_url).expect("valid postgres url");
     parsed.set_path(&db_name);
     let db_url = parsed.to_string();
     let admin = Database::connect(&admin_url).await.expect("connect admin");
-    admin
-        .execute_raw(Statement::from_string(
-            DatabaseBackend::Postgres,
-            format!("DROP DATABASE IF EXISTS {db_name}"),
-        ))
-        .await
-        .unwrap();
     admin
         .execute_raw(Statement::from_string(
             DatabaseBackend::Postgres,
@@ -5266,6 +5236,7 @@ async fn operator_force_requires_scope_and_tips() {
     apply_migrations(&seed_conn, false)
         .await
         .expect("apply migrations");
+    snowflake::admit(&seed_conn, &db_name, &db_url).await;
 
     let temp = tempfile::TempDir::new().expect("tempdir");
     struct BaseDirGuard(Option<std::ffi::OsString>);
@@ -5723,19 +5694,12 @@ async fn ai_operator_auth_and_stale_tip_contract() {
     let db_name = format!(
         "mega2_gs_ox82_{}_{}",
         std::process::id(),
-        GS_DB_COUNTER.fetch_add(1, Ordering::Relaxed)
+        uuid::Uuid::new_v4().simple()
     );
     let mut parsed = url::Url::parse(&admin_url).expect("valid postgres url");
     parsed.set_path(&db_name);
     let db_url = parsed.to_string();
     let admin = Database::connect(&admin_url).await.expect("connect admin");
-    admin
-        .execute_raw(Statement::from_string(
-            DatabaseBackend::Postgres,
-            format!("DROP DATABASE IF EXISTS {db_name}"),
-        ))
-        .await
-        .unwrap();
     admin
         .execute_raw(Statement::from_string(
             DatabaseBackend::Postgres,
@@ -5747,6 +5711,7 @@ async fn ai_operator_auth_and_stale_tip_contract() {
     apply_migrations(&seed_conn, false)
         .await
         .expect("apply migrations");
+    snowflake::admit(&seed_conn, &db_name, &db_url).await;
 
     let temp = tempfile::TempDir::new().expect("tempdir");
     struct BaseDirGuard(Option<std::ffi::OsString>);
@@ -6107,19 +6072,12 @@ async fn ai_operator_park_align_reset_contract() {
     let db_name = format!(
         "mega2_gs_ox117_{}_{}",
         std::process::id(),
-        GS_DB_COUNTER.fetch_add(1, Ordering::Relaxed)
+        uuid::Uuid::new_v4().simple()
     );
     let mut parsed = url::Url::parse(&admin_url).expect("valid postgres url");
     parsed.set_path(&db_name);
     let db_url = parsed.to_string();
     let admin = Database::connect(&admin_url).await.expect("connect admin");
-    admin
-        .execute_raw(Statement::from_string(
-            DatabaseBackend::Postgres,
-            format!("DROP DATABASE IF EXISTS {db_name}"),
-        ))
-        .await
-        .unwrap();
     admin
         .execute_raw(Statement::from_string(
             DatabaseBackend::Postgres,
@@ -6131,6 +6089,7 @@ async fn ai_operator_park_align_reset_contract() {
     apply_migrations(&seed_conn, false)
         .await
         .expect("apply migrations");
+    snowflake::admit(&seed_conn, &db_name, &db_url).await;
 
     let temp = tempfile::TempDir::new().expect("tempdir");
     struct BaseDirGuard(Option<std::ffi::OsString>);

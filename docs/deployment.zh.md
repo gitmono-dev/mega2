@@ -86,6 +86,7 @@ docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml build me
 # 启动（默认 RustFS，不要加 --env-file）
 docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml up -d --wait
 
+# 前提为已完成本库迁移和 Snowflake 显式割接。
 # 空卷 bootstrap（一次性；创建初始图，不起监听）
 docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml exec -T mega2 \
   mega2 --config /etc/mega2/config.toml service init --yes
@@ -138,6 +139,14 @@ cargo build --release -p mega2   # 产物 target/release/mega2
 在 Unix 上，将 `SIGTERM` 或 `SIGINT` 直接发给 mega2 服务进程。若服务正在初始化数据库或 Vault，或在监听前等待 HTTP 队列锁或 SSH 主机密钥，信号会取消启动，命令以非零状态退出。这个规则也适用于 `service multi`。开始监听后，HTTP 服务会优雅停机，SSH 服务会停止监听并限时等待任务结束。一次性命令收到 `SIGTERM` 时退出码为 143，收到 `SIGINT` 时为 130。`import-repo` 对 `SIGINT` 先执行中断清理，恢复步骤见[用户指南](user-guide.zh.md)。`SIGHUP` 保留系统默认行为。
 
 ### Snowflake 发号进程
+
+每个写库单独准入。停机排空旧写入者，完成迁移和该库的显式割接后，再执行 `service init --yes`。重复初始化和指定 `--commit-time` 也需要准入。单独初始化不会自行写入割接标记。服务和 `import-repo remove` 也必须通过相同检查。
+
+同一份已迁移目录通过不同端点访问会得到不同的 `snowflake_db_id`。割接和服务须使用相同的 PostgreSQL 主机、端口、数据库名、当前 schema、`MEGA_SNOWFLAKE_DOMAIN` 及 Redis 分配域。两个独立集群共用相同端点别名和 Redis 时，务必配置不同的隔离域。克隆或恢复后先核对实际摘要，按新库身份重新审计割接。
+
+请将主机、端口与库名直接写在 PostgreSQL URL 的主机部分和路径中。查询参数中的 `host`、`hostaddr`、`port` 或 `dbname` 会改变实际连接目标，Snowflake 准入会拒绝这些写法。省略端口时按 SQLx 使用有效的 `PGPORT`，未设置或无法解析则使用 5432。割接与服务应显式写出相同端口。
+
+成功准入记录一次摘要。拒绝日志中的 `reason=marker_missing` 表示预期键 `mega2:snowflake:allocator_version:<db_id>` 缺失或值不是 `v2`。检查该库的 `mega2:snowflake:generation:<db_id>` 是否与高水位表代号一致，并确认 64 个槽中没有旧版租约。检查失败时不能发号。不要手工补键或删除冲突槽。
 
 共享一个 Redis 逻辑库的进程须独占 worker 租约。未设置 `MEGA_ID_GENERATOR_WORKER_ID` 的副本只认领 `0..=47`，动态进程总数最多 48。计算滚动峰值时，计入旧副本、新副本、临时任务和异常退出后尚未过期的租约。每份租约有效 30 秒，正常每 15 秒续租。异常退出后还要等待预留时间窗结束。
 

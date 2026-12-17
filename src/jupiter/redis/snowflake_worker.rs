@@ -117,6 +117,10 @@ struct Session {
 
 impl Session {
     async fn open(client: &Client) -> Result<Self, MegaError> {
+        Self::open_for(client, None).await
+    }
+
+    async fn open_for(client: &Client, db_id: Option<&str>) -> Result<Self, MegaError> {
         // AOF always can exceed the driver's default 500 ms response timeout.
         // The caller caps the entire operation, including this handshake.
         let options = redis::AsyncConnectionConfig::new()
@@ -126,12 +130,26 @@ impl Session {
             .get_multiplexed_async_connection_with_config(&options)
             .await
             .map_err(|_| unavailable())?;
-        let generation = redis::cmd("HGET")
-            .arg(HWM)
-            .arg("generation")
-            .query_async::<String>(&mut conn)
+        // Report a missing per-database marker even on an empty Redis.
+        // The allocation script repeats both checks atomically with the claim.
+        let mut metadata = redis::pipe();
+        metadata.cmd("HGET").arg(HWM).arg("generation");
+        if let Some(id) = db_id {
+            metadata.cmd("GET").arg(marker(id));
+        }
+        let mut fields = metadata
+            .query_async::<Vec<Option<String>>>(&mut conn)
             .await
-            .map_err(|_| unavailable())?;
+            .map_err(|e| admission_error(db_id, e))?;
+        if let Some(id) = db_id
+            && fields.pop().flatten().as_deref() != Some("v2")
+        {
+            return Err(denied(id, "marker_missing"));
+        }
+        let generation = fields
+            .pop()
+            .flatten()
+            .ok_or_else(|| db_id.map_or_else(unavailable, |id| denied(id, "metadata_missing")))?;
         if !Uuid::parse_str(&generation)
             .is_ok_and(|id| !id.is_nil() && id.to_string() == generation)
         {
@@ -156,11 +174,21 @@ impl Session {
     }
 
     fn command(&self, op: &str, token: &str) -> redis::Cmd {
+        self.command_for(op, token, None)
+    }
+
+    fn command_for(&self, op: &str, token: &str, db_id: Option<&str>) -> redis::Cmd {
         let mut cmd = redis::cmd("EVAL");
-        cmd.arg(ALLOCATE)
-            .arg(1)
-            .arg(HWM)
-            .arg(&self.run_id)
+        cmd.arg(ALLOCATE);
+        if let Some(id) = db_id {
+            cmd.arg(3)
+                .arg(HWM)
+                .arg(marker(id))
+                .arg(format!("mega2:snowflake:generation:{id}"));
+        } else {
+            cmd.arg(1).arg(HWM);
+        }
+        cmd.arg(&self.run_id)
             .arg(&self.generation)
             .arg(MAX_TICK)
             .arg(SLOT_KEY_PREFIX)
@@ -171,15 +199,53 @@ impl Session {
     }
 }
 
+fn marker(id: &str) -> String {
+    format!("mega2:snowflake:allocator_version:{id}")
+}
+
+fn denied(id: &str, reason: &str) -> MegaError {
+    let expected = marker(id);
+    tracing::error!(snowflake_db_id = %id, reason = %reason, expected_key = %expected, "Snowflake admission denied");
+    let action = match reason {
+        "marker_missing" | "generation_mismatch" | "legacy_lease" => {
+            "Verify service migrate --confirm-snowflake-cutover before starting writers"
+        }
+        _ => "Check Redis availability and allocator metadata before restarting writers",
+    };
+    MegaError::Other(format!(
+        "Snowflake admission denied ({reason}), expected {expected}. {action}"
+    ))
+}
+
+fn admission_error(id: Option<&str>, error: redis::RedisError) -> MegaError {
+    match (id, error.code()) {
+        (Some(id), Some("SNOWFLAKE_MARKER")) => denied(id, "marker_missing"),
+        (Some(id), Some("SNOWFLAKE_LEGACY")) => denied(id, "legacy_lease"),
+        (Some(id), Some("SNOWFLAKE_GENERATION")) => denied(id, "generation_mismatch"),
+        (Some(id), _) => denied(id, "allocator_unavailable"),
+        _ => unavailable(),
+    }
+}
+
 // Pass all millisecond values as decimal strings. Lua numbers represent the
 // full 49-bit range exactly, but implicit formatting may use scientific notation.
 const ALLOCATE: &str = r#"
 local h, limit, prefix, op, token = KEYS[1], tonumber(ARGV[3]), ARGV[4], ARGV[5], ARGV[6]
+if KEYS[2] then
+    if redis.call('GET',KEYS[2]) ~= 'v2' then return redis.error_reply('SNOWFLAKE_MARKER rejected') end
+    if redis.call('GET',KEYS[3]) ~= ARGV[2] then return redis.error_reply('SNOWFLAKE_GENERATION rejected') end
+end
 if redis.call('HGET', h, 'run_id') ~= ARGV[1] or redis.call('HGET', h, 'generation') ~= ARGV[2] then
-    return redis.error_reply('snowflake_generation')
+    return redis.error_reply('SNOWFLAKE_GENERATION rejected')
 end
 local slots = {}
 for i=0,63 do
+    if KEYS[2] then
+        local owner = redis.call('GET',prefix..i)
+        if owner and string.sub(owner,1,3) ~= 'v2:' then
+            return redis.error_reply('SNOWFLAKE_LEGACY rejected')
+        end
+    end
     local v = redis.call('HGET', h, tostring(i))
     if not v or #v > 15 or not string.match(v, '^%d+$') or tonumber(v) > limit then
         return redis.error_reply('snowflake_metadata')
@@ -442,15 +508,15 @@ impl WorkerLease {
         Ok(session)
     }
 
-    async fn verify(&self, client: &Client) -> Result<(), MegaError> {
+    async fn verify(&self, client: &Client, db_id: Option<&str>) -> Result<(), MegaError> {
         let prior = self.lock()?.upper;
         let mut session = self.session(client).await?;
         let high = session
-            .command("verify", &self.token)
+            .command_for("verify", &self.token, db_id)
             .arg(self.id())
             .query_async::<u64>(&mut session.conn)
             .await
-            .map_err(|_| unavailable())?;
+            .map_err(|err| admission_error(db_id, err))?;
         let mut state = self.lock()?;
         state.sample(Clock::now())?;
         if high < prior || (!state.renewing && high != prior && high != state.upper) {
@@ -571,13 +637,22 @@ fn reserve_until(now: u64) -> Result<u64, MegaError> {
     }
 }
 
+#[cfg(test)]
 async fn claim(client: &Client, requested: Option<u32>) -> Result<Arc<WorkerLease>, MegaError> {
+    claim_for(client, requested, None).await
+}
+
+async fn claim_for(
+    client: &Client,
+    requested: Option<u32>,
+    db_id: Option<&str>,
+) -> Result<Arc<WorkerLease>, MegaError> {
     let budget = if requested.is_some() {
         Duration::from_secs(1)
     } else {
         IO_TIMEOUT
     };
-    timeout(budget, claim_in_domain(client, requested))
+    timeout(budget, claim_in_domain(client, requested, db_id))
         .await
         .map_err(|_| {
             MegaError::Other("No available Snowflake worker slot within admission deadline".into())
@@ -587,6 +662,7 @@ async fn claim(client: &Client, requested: Option<u32>) -> Result<Arc<WorkerLeas
 async fn claim_in_domain(
     client: &Client,
     requested: Option<u32>,
+    db_id: Option<&str>,
 ) -> Result<Arc<WorkerLease>, MegaError> {
     let domain = domain(client)?;
     let (first, last) = match requested {
@@ -595,20 +671,20 @@ async fn claim_in_domain(
         _ => return Err(unavailable()),
     };
     let token = format!("v2:{}", Uuid::new_v4());
-    let mut session = Session::open(client).await?;
+    let mut session = Session::open_for(client, db_id).await?;
     loop {
         let attempt = Clock::now();
         let now = tick(attempt.wall)?;
         let upper = reserve_until(now)?;
         let (id, lower, confirmed) = session
-            .command("claim", &token)
+            .command_for("claim", &token, db_id)
             .arg(first)
             .arg(last)
             .arg(now)
             .arg(upper)
             .query_async::<(i32, u64, u64)>(&mut session.conn)
             .await
-            .map_err(|_| unavailable())?;
+            .map_err(|err| admission_error(db_id, err))?;
         let deadline = attempt.deadline()?;
         let reply = Clock::now();
         if !reply.before(deadline) || reply.wall < attempt.wall {
@@ -652,7 +728,7 @@ async fn claim_in_domain(
             ));
         }
         sleep(Duration::from_millis(10)).await;
-        let next = Session::open(client).await?;
+        let next = Session::open_for(client, db_id).await?;
         if session.run_id != next.run_id || session.generation != next.generation {
             return Err(unavailable());
         }
@@ -702,16 +778,32 @@ impl Refresher {
     }
 }
 
-pub(super) async fn start(url: &str, shutdown: &CancellationToken) -> Result<(), MegaError> {
+pub(super) async fn start(
+    url: &str,
+    id: &str,
+    shutdown: &CancellationToken,
+) -> Result<(), MegaError> {
     let client = Client::open(url).map_err(|_| unavailable())?;
     let requested = id_generator::requested_worker_id()?;
-    start_worker(client, requested, shutdown).await
+    start_worker_for(client, requested, shutdown, Some(id.to_owned())).await?;
+    tracing::info!(snowflake_db_id = %id, "Snowflake admission granted");
+    Ok(())
 }
 
+#[cfg(test)]
 async fn start_worker(
     client: Client,
     requested: Option<u32>,
     shutdown: &CancellationToken,
+) -> Result<(), MegaError> {
+    start_worker_for(client, requested, shutdown, None).await
+}
+
+async fn start_worker_for(
+    client: Client,
+    requested: Option<u32>,
+    shutdown: &CancellationToken,
+    db_id: Option<String>,
 ) -> Result<(), MegaError> {
     static INIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let guard = INIT.lock().await;
@@ -727,9 +819,12 @@ async fn start_worker(
         if domain(&client)? != lease.domain {
             return Err(unavailable());
         }
-        if !matches!(timeout(IO_TIMEOUT, lease.verify(&client)).await, Ok(Ok(()))) {
+        if let Err(error) = timeout(IO_TIMEOUT, lease.verify(&client, db_id.as_deref()))
+            .await
+            .unwrap_or_else(|_| Err(unavailable()))
+        {
             lease.poison();
-            return Err(unavailable());
+            return Err(error);
         }
         return lease.register(shutdown);
     }
@@ -743,7 +838,7 @@ async fn start_worker(
                     .enable_all()
                     .build()
                     .map_err(|_| unavailable())?;
-                let lease = runtime.block_on(claim(&client, requested))?;
+                let lease = runtime.block_on(claim_for(&client, requested, db_id.as_deref()))?;
                 if shutdown.is_cancelled() || send.is_closed() {
                     return Err(unavailable());
                 }
@@ -779,7 +874,7 @@ async fn start_worker(
     ready.await.map_err(|_| unavailable())?
 }
 
-pub(crate) async fn close_process_worker(code: i32) -> i32 {
+pub async fn close_process_worker(code: i32) -> i32 {
     let Ok(lease) = id_generator::active() else {
         return code;
     };
@@ -936,6 +1031,42 @@ pub(crate) mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_rejects_legacy_unprefixed_lease() {
+        let server = PrivateRedis::initialized().await;
+        let mut conn = server.connection().await;
+        let id = "a".repeat(64);
+        let generation: String = conn.hget(HWM, "generation").await.unwrap();
+        conn.set::<_, _, ()>(marker(&id), "v2").await.unwrap();
+        conn.set::<_, _, ()>(format!("mega2:snowflake:generation:{id}"), generation)
+            .await
+            .unwrap();
+        for slot in 0..64 {
+            let key = format!("{SLOT_KEY_PREFIX}{slot}");
+            conn.set::<_, _, ()>(&key, "legacy").await.unwrap();
+            let error = claim_for(&server.client(), None, Some(&id))
+                .await
+                .err()
+                .unwrap();
+            assert!(error.to_string().contains("legacy_lease"), "{error}");
+            assert_eq!(
+                redis::cmd("DBSIZE")
+                    .query_async::<usize>(&mut conn)
+                    .await
+                    .unwrap(),
+                4
+            );
+            conn.del::<_, ()>(&key).await.unwrap();
+        }
+        assert_eq!(
+            claim_for(&server.client(), None, Some(&id))
+                .await
+                .unwrap()
+                .id(),
+            0
+        );
     }
 
     #[tokio::test]
@@ -1361,6 +1492,27 @@ pub(crate) mod tests {
         );
     }
 
+    pub(crate) async fn bootstrap_lease(
+        id: &str,
+    ) -> Result<(PrivateRedis, Arc<WorkerLease>), MegaError> {
+        let server = PrivateRedis::initialized().await;
+        grant(&server, id).await;
+        let lease = claim_for(&server.client(), None, Some(id)).await?;
+        Ok((server, lease))
+    }
+
+    async fn grant(server: &PrivateRedis, id: &str) {
+        let mut conn = server.connection().await;
+        let generation: String = conn.hget(HWM, "generation").await.unwrap();
+        redis::pipe()
+            .atomic()
+            .set(marker(id), "v2")
+            .set(format!("mega2:snowflake:generation:{id}"), generation)
+            .query_async::<()>(&mut conn)
+            .await
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn k8s_readiness_cross_db_single_worker() {
         if !isolated("k8s_readiness_cross_db_single_worker") {
@@ -1368,19 +1520,27 @@ pub(crate) mod tests {
         }
         let server = PrivateRedis::start();
         let shutdown = CancellationToken::new();
-        assert!(start(&server.url, &shutdown).await.is_err());
+        assert!(
+            start(&server.url, &"0".repeat(64), &shutdown)
+                .await
+                .is_err()
+        );
         server.initialize().await;
         let dir = tempfile::tempdir().unwrap();
         let (a, _a) = crate::jupiter::tests::test_db_config(dir.path()).await;
         let (b, _b) = crate::jupiter::tests::test_db_config(dir.path()).await;
         assert!(a.db_url != b.db_url);
-        let url = &server.url;
+        let server = &server;
         let shutdown = &shutdown;
         let acquire = |db: crate::config::DbConfig| async move {
-            let _db = crate::jupiter::storage::init::database_connection(&db)
+            let database = crate::jupiter::storage::init::database_connection(&db)
                 .await
                 .unwrap();
-            start(url, shutdown).await.unwrap();
+            let digest = crate::jupiter::redis::snowflake_db_id(&database, &db)
+                .await
+                .unwrap();
+            grant(server, &digest).await;
+            start(&server.url, &digest, shutdown).await.unwrap();
             let id = id_generator::try_next_id().unwrap();
             ((id >> 8) & 63, id)
         };
@@ -1393,7 +1553,7 @@ pub(crate) mod tests {
                 .query_async::<usize>(&mut conn)
                 .await
                 .unwrap(),
-            2
+            2 + 2 * 2 // HWM, one worker, two markers and two generations
         );
         close_process_worker(0).await;
         assert!(id_generator::try_next_id().is_err());
@@ -1437,9 +1597,11 @@ pub(crate) mod tests {
             return;
         }
         let server = runtime().block_on(PrivateRedis::initialized());
+        let db = "a".repeat(64);
+        runtime().block_on(grant(&server, &db));
         for _ in 0..2 {
             let token = CancellationToken::new();
-            runtime().block_on(start(&server.url, &token)).unwrap();
+            runtime().block_on(start(&server.url, &db, &token)).unwrap();
             token.cancel();
         }
         let lease = id_generator::active().unwrap();

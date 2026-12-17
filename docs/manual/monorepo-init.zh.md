@@ -14,6 +14,7 @@
 - 每次服务启动时，`Context::new` 调用 `MonoService::init_monorepo`（`src/context/mod.rs` → `src/jupiter/service/mono_service.rs::init_monorepo`）。
 - **幂等**：若根路径 `/` 已存在 `main` ref，直接跳过（日志输出 `Monorepo Directory Already Inited`）。因此目录结构只在**全新数据库首次启动**时生成一次。
 - **事务性**：初始 commit、`main` ref、tree/blob 元数据在同一 Postgres 事务内批量写入；blob 原始内容经 `GitService::put_objects` 写入对象存储。
+- **前提** 先完成迁移和本库的[显式割接](../deployment.zh.md#snowflake-发号进程)。独立初始化只检查数据库标记、分配代号和 Redis 租约，不自动批准新库。Redis 使用 Vault 引用时按只读方式解析。首次、重复和指定 `--commit-time` 的调用均在生成任何 ID 之前检查，失败时不会创建初始提交。
 - **一次性引导**：不启动监听、只完成初始化时运行：
 
   ```bash

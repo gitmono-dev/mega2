@@ -106,6 +106,8 @@ mega2 --config /etc/mega2/config.toml config secret check redis.url \
 - **`[oauth]`**：website Better Auth 会话校验。`website_api_base_url`、`session_cookie_names`（省略走 Better Auth 默认 cookie 名）、`allowed_cors_origins`（空则用内置开发默认值；env 覆盖为逗号分隔列表）。信任边界见 [`refactoring/website-auth.md`](./refactoring/website-auth.md)。
 - **`[blame]`**：大文件阈值与遍历资源：`max_lines_threshold`、`max_size_threshold`、`default_chunk_size`、`max_commits_in_memory`、`enable_caching`。
 - **`[redis]`**：`url`。缓存 / 分布式锁 / snowflake worker 租约等；可作 Vault SecretRef 托管。
+- `MEGA_SNOWFLAKE_DOMAIN` 默认为空。独立或克隆集群共享 Redis 和同名 PostgreSQL 端点时，分别设置稳定的唯一值。割接与运行时必须一致。修改它会改变数据库摘要。见[数据库准入与发号](deployment.zh.md#snowflake-发号进程)。
+- 请将主机、端口与库名直接写在 PostgreSQL URL 的主机部分和路径中。查询参数中的 `host`、`hostaddr`、`port` 或 `dbname` 会改变实际连接目标，Snowflake 准入会拒绝这些写法。省略端口时按 SQLx 使用有效的 `PGPORT`，未设置或无法解析则使用 5432。割接与服务应显式写出相同端口。
 - **`[buck]`**：Buck 上传 API：会话与文件限额（`session_timeout` / `max_file_size` / `max_files` / `max_concurrent_uploads`）、服务端并发限流（`upload_concurrency_limit` / `large_file_concurrency_limit` / `large_file_threshold`）、会话清理任务（`enable_session_cleanup` / `cleanup_interval` / `completed_retention_days`，部分热加载，见第 3 节）。
 - **`[artifacts_gc]`**：无引用 artifact blob 的 GC（`enable` / `interval_secs` / `grace_secs` / `batch_limit`），默认关；运行中调参热加载，从关闭到开启需重启。
 - **`[views]`**：实验功能，用于确定性历史投影，默认关闭。`enabled = true` 要求 `monorepo.push_policy = "trunk"` 与 `monorepo.object_format = "sha1"`；字段与缺省值见 [`config/config.toml`](../config/config.toml)。

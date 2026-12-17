@@ -85,12 +85,13 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-42 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-26 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
 | 时间 | 触发 | 变更内容 | 原卡 → 新卡 | 受影响的引用 |
 |---|---|---|---|---|
+| `2026-12-17 20:11:44 UTC` | KRD-26 本地验收 | Snowflake `<db_id>` 端点/隔离域扩展、运行期门禁与 `import_repo` 上下文收口。 | KRD-26 | 实施证据、状态与索引 |
 | `2026-12-17 17:09:43 UTC` | KRD-42 本地验收 | Snowflake `next_id` 返回后截止复检、丢弃越窗 ID 与租约毒化。 | KRD-42 | 实施证据、状态与索引 |
 | `2026-12-17 16:36:23 UTC` | KRD-24 本地验收 | Snowflake 失租 503、预 TTL 看门狗与签发前截止检验。 | KRD-24 | 实施证据、状态与索引 |
 | `2026-12-17 16:01:43 UTC` | KRD-22 本地验收 | 收敛 `jupiter` 剩余 Snowflake ID 调用点并建立全仓零绕过守卫。 | KRD-22 | 实施证据、状态与索引 |
@@ -3723,7 +3724,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** **自 `KRD-10` 拆出，位于 Phase 1、`KRD-24` 之后、`KRD-31` 之前。** 本卡聚焦运行期数据库作用域身份、门禁与全上下文入口收敛，将停机 `cutover` 命令、新库自动盖章与运维恢复文档拆至下一卡 `KRD-31`（G-03）。在已有 `(pg_database.oid, current_database(), current_schema(), earliest seaql_migrations (version, applied_at::text))` `PUBLIC`-only 目录摘要之上，`<db_id>` SHA-256 输入同步纳入凭据剥离后的规范化 DB 端点（从 `config.database.db_url` 解析 `lower(host):port/dbname`，不纳入用户名/密码/query）与可选环境隔离域 `MEGA_SNOWFLAKE_DOMAIN`（默认值 `""`，用于两个独立/物理克隆集群共享同一个 Redis 逻辑库且恰好使用相同簇内主机别名如 `postgres:5432/mega2` 的部署场景）。由此确保任意物理 `pg_basebackup`/存储快照克隆库在不同数据库端点或不同 `MEGA_SNOWFLAKE_DOMAIN` 下自动算出互异 `<db_id>`：在 staging 克隆库执行 `v2` 割接绝不授权生产原库。配置了 Redis 的启动严格执行两项门禁：① 扫描 `mega2:snowflake:worker:0..=63`，发现非 `v2:` 旧租约即 fail-closed 退出；② 查询 `GET mega2:snowflake:allocator_version:<db_id>`，不等于 `"v2"` 时 fail-closed 报错并显式记录缺失键名 `mega2:snowflake:allocator_version:<db_id>`（日志仅输出 `snowflake_db_id` 、期望键与拒绝类别，不打印端点明文），签发 0 个 ID。此外修复旁路漏洞：无上下文单参 `init_connection(&config.redis)` 仅返回普通 Redis 缓存连接，**严禁**认领 Snowflake worker 或调用 `id_generator::ensure_initialized()`，令所有未经过 `init_connection_with_context(..., Some(&db_ctx))` 的调用方在尝试签发 ID 时默认 fail-closed（注：`src/ceres/pack/import_repo.rs:2177` 的 `detach_for_integration_test` 虽保留单参 `init_connection`，但其推送入队由数据库生成主键、零 Snowflake ID 签发，由 `VER6` `integration_git_cli` 回归护航）；将 [`src/commands/import_repo.rs:241-246`](../../src/commands/import_repo.rs#L241-L246) 改为先建立 `postgres_connection(&config.database)` 并构造 `DbSnowflakeContext`（`was_fresh_before_migrate = false`），再调用 `init_connection_with_context(&config.redis, Some(&db_ctx))`。`tests/integration_k8s_readiness.rs` 增加 `k8s_readiness_snowflake_cloned_catalog_isolation`（以复制相同 `oid`/migrations 目录行数但不同端点或不同 `MEGA_SNOWFLAKE_DOMAIN` 模拟物理克隆集群共享同一 Redis，验证克隆库写 `v2` 后原库严格模式仍签发 0 ID）。 `tests/common/snowflake.rs` 仅供 `integration_git_cli`、`integration_github_sync` 与 `integration_k8s_readiness` 的已迁移正向夹具使用。先校验由当前测试独占创建的随机 PG 库及其连接目标，空库在启动任何 Redis 消费进程前用 `mega2_core::traces_migration_ops::apply_migrations` 完成真实迁移，已迁移夹具复用既有步骤。确认最早的 `seaql_migrations` 行已提交且 version 和 applied_at 非空，才通过 `src/lib.rs` 中 `#[doc(hidden)]` 的纯重导出调用同一生产摘要函数（相同规范端点、schema、domain）。在相同 Redis 隔离库检查 64 槽，无旧租约才以 SET NX 写该库 v2 并读回验证。首次服务或 AppContext 启动核对脱敏摘要和实际准入。覆盖所有预迁移后构造 AppContext 的同步用例与先前卡的正向启动，守卫活到所有消费者退出，仅清理自身创建的键。禁止全局标记、重复实现摘要或放松生产门禁。缺标、旧租约、自动盖章、首启竞争、初始化后割接和异常恢复用例均使用未预置的独立库。 `service init` 也会签发 ID。`src/context/mod.rs` 内的 `bootstrap_monorepo_with_commit_time` 在任何转换器或初始化 ID 之前，经同一已迁移 DB 上下文执行 Redis 准入和 worker 认领。该入口不尝试推断新库或自行盖章。配置了 Redis 的单独 init（含指定提交时间、重复调用）要求先执行显式割接，未割接立即拒绝并指明命令；涉及 Vault 的 Redis 引用按仅初始化所需的只读解析路径处理。不启动通知或监听器。无 Redis 的产品进程不得签发。无上下文默认拒签。生产调用路径与受控 init 正向夹具须同步变更。 准入复用 KRD-55 原语，校验本库 `mega2:snowflake:generation:<db_id>` 与 hwm 的代号完全一致。无标记、元数据残缺、run_id 改变或代号不匹配均不可签发。测试夹具对全新隔离 Redis 先原子初始化 hwm，再在同一 Lua 事务按库登记代号与 v2，绝不覆盖已有代号或重置上界。 服务运行期准入成功时按 info 级别单独记录一次 `snowflake_db_id` 结构化字段（纯小写十六进制，与割接摘要一致，不含端点、凭据或原始标识）。
 
@@ -3738,24 +3739,24 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Acceptance criteria:**
 
-- [ ] 配置了 Redis 时在 `0..=63` 槽发现非 `v2:` 租约值立即 fail-closed 拒签（0 ID）
-- [ ] 配置了 Redis 时在 `GET mega2:snowflake:allocator_version:<db_id> != v2` 时立即 fail-closed 拒签（0 ID）
-- [ ] `allocator_version != v2` 时的脱敏拒绝日志精确匹配包含 `snowflake_db_id`、本次拒绝类别（如 `marker_missing`）和期望键 `mega2:snowflake:allocator_version:<db_id>` 的既定结构
-- [ ] `<db_id>` 摘要由 `PUBLIC` PG 目录、脱敏规范化 DB 端点与可选 `MEGA_SNOWFLAKE_DOMAIN` 派生
-- [ ] 准入成功时仅输出一条匹配本库摘要的脱敏 `snowflake_db_id` 日志
-- [ ] `src/commands/import_repo.rs` 先建立 `postgres_connection` 构建 `DbSnowflakeContext` 再初始化 Redis 连接
-- [ ] 物理克隆 PG 集群在不同端点或不同 `MEGA_SNOWFLAKE_DOMAIN` 下生成互异的 `<db_id>`
-- [ ] 对克隆库写入 `v2` 标记后，仍活跃的原始集群在严格模式下签发 0 个 ID
+- [x] 配置了 Redis 时在 `0..=63` 槽发现非 `v2:` 租约值立即 fail-closed 拒签（0 ID）
+- [x] 配置了 Redis 时在 `GET mega2:snowflake:allocator_version:<db_id> != v2` 时立即 fail-closed 拒签（0 ID）
+- [x] `allocator_version != v2` 时的脱敏拒绝日志精确匹配包含 `snowflake_db_id`、本次拒绝类别（如 `marker_missing`）和期望键 `mega2:snowflake:allocator_version:<db_id>` 的既定结构
+- [x] `<db_id>` 摘要由 `PUBLIC` PG 目录、脱敏规范化 DB 端点与可选 `MEGA_SNOWFLAKE_DOMAIN` 派生
+- [x] 准入成功时仅输出一条匹配本库摘要的脱敏 `snowflake_db_id` 日志
+- [x] `src/commands/import_repo.rs` 先建立 `postgres_connection` 构建 `DbSnowflakeContext` 再初始化 Redis 连接
+- [x] 物理克隆 PG 集群在不同端点或不同 `MEGA_SNOWFLAKE_DOMAIN` 下生成互异的 `<db_id>`
+- [x] 对克隆库写入 `v2` 标记后，仍活跃的原始集群在严格模式下签发 0 个 ID
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_rejects_legacy_unprefixed_lease -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::tests::k8s_readiness_init_connection_without_context_refuses_id_gen -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_legacy_cutover_blocks_overlap -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_cloned_catalog_isolation -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_endpoint_mismatch_refusal -- --exact` `(new)`（同一 PG 的两种 DSN 写法生成不同 `<db_id>`，后者启动拒绝，测试按两个摘要比对，核实日志仅含本库摘要、期望键和拒绝类别，不含明文端点） 同一用例同时核实成功准入仅一次输出匹配摘要。
-- [ ] `source .env.test && cargo test -p mega2 --test integration_git_cli`（覆盖 `detach_for_integration_test` 单参 `init_connection` 路径无 ID 签发回归，`O-4`） 核实仅专库预置，完整运行所有未忽略测试。
-- [ ] `source .env.test && cargo test -p mega2 --test integration_github_sync -- --test-threads=1`（全部已迁移正向夹具）
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_rejects_legacy_unprefixed_lease -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::tests::k8s_readiness_init_connection_without_context_refuses_id_gen -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_legacy_cutover_blocks_overlap -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_cloned_catalog_isolation -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_endpoint_mismatch_refusal -- --exact` `(new)`（同一 PG 的两种 DSN 写法生成不同 `<db_id>`，后者启动拒绝，测试按两个摘要比对，核实日志仅含本库摘要、期望键和拒绝类别，不含明文端点） 同一用例同时核实成功准入仅一次输出匹配摘要。
+- [x] `source .env.test && cargo test -p mega2 --test integration_git_cli`（覆盖 `detach_for_integration_test` 单参 `init_connection` 路径无 ID 签发回归，`O-4`） 核实仅专库预置，完整运行所有未忽略测试。
+- [x] `source .env.test && cargo test -p mega2 --test integration_github_sync -- --test-threads=1`（全部已迁移正向夹具）
 
 **Dependencies:** `KRD-42`
 
@@ -30696,6 +30697,20 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-26（2026-12-17 20:11:44 UTC，`CARD_BASE=af2b8a214c271a0641d589d490bb64ee1e481bb3`）。已核对 KRD-42 父链、签名头与末尾 DCO，回填其 SHA。通过 PG 普通目录查询取 oid、当前库与 schema，按 applied_at 再按 C 排序的 version 取最早迁移，加入小写主机、默认端口 5432、解码库名组成的端点及 MEGA_SNOWFLAKE_DOMAIN。七段 UTF-8 分别加大端 64 位字节长度后做 SHA-256，排除凭据和查询参数。在迁移锁内记录迁移前是否无关系，禁用迁移和单独 init、清理一律视为已有库。这里只传递事实，未开放自动割接。服务先装配库，独立 init 仅按需只读解析 Vault 引用，清理先连 PG 再准入。单参连接保持缓存语义。首次领取与复用进程租约都核验本库 v2、代号及 64 槽，Lua 与认领原子执行。未准入不签发，不在热路径增加 IO。
+真实独占 Redis 与专库检查缺标、v1、旧租约、错误代号、同一 PG 目录的两种域名空间、主机别名和变凭据或参数。按完整结构核对摘要、期望键与拒绝类别，成功只出现一条本库摘要。负控验证预留上界和提交数不变、无租约领取。首轮发现 PG 测试用户名和固定 Redis 键前缀相同，改用整条事件等值断言并保留明文 URL 与密码检查。受控集成夹具使用生产摘要函数和独占 Redis，原子登记全新域与逐库代号，首启前校验随机库名和已有迁移，不重置高水位。同步与 CLI 的直接写入夹具也显式申请准入。
+独立初始化的三条提交时间单测先因原有不可达缓存端口失败。在单元测试构建中为独立 bootstrap 配置私有 Redis 和真实逐库领取，守卫持有至初始化完成，保留所有原断言。产品二进制另测指定提交时间、重复初始化和 Redis 断连。迁移前状态并发测试要求两调用中恰好一次观察到空库，后续普通与禁迁移模式均为已有库。初次编译缺少 sqlx 路径，改用现有 SeaORM 重导出。
+同步目标早期一次连接超时，同用例不改代码连续三次通过。并发构建期间另测两组各 450 次 Redis AOF always 写，磁盘组 6 次超过客户端默认 500 ms，最长 2589 ms，tmpfs 组 0 次超过，最长 140 ms。该观测不单独证明超时原因。仅正向共用的一次性 Redis 改用 tmpfs，保留 AOF 和专用真实磁盘重启场景，未改生产超时或断言。暂态重试限定 5 次和 30 分钟。
+配置样例、集成约定及配置、部署、用户、初始化中英文手册同步准入要求。具体割接命令与恢复流程由 KRD-31 交付。
+最终树两项精确单测各 1/1，包括逐一验证全部 64 槽。与镜像重建等并行时一次 Redis 组出现领取截止、写入超时和一秒断言超时，保留真实磁盘、原断言与原时限，单线程整组 36/36，初始化 9/9、上下文 25/25、cli 12/12、commands 130/130，三条原提交时间测试恢复通过。端点用例扩展后曾遇一次入场事件缺失，原因未定，补充仅输出退出码、事件类型及布尔值的诊断。另修正子进程默认丢弃输出导致断连断言无日志的问题，显式捕获 stdout/stderr 后独立验证通过。默认配置及两份模板严格校验通过。
+最后三项进程用例精确命中各 1/1，完整 readiness 8/8、Git CLI 两轮各 69/69、GitHub 同步 119/119，均零忽略。另实测 import-repo remove 清理专库 detached 的 32 条 git_blob，未准入时动态与固定 48 都返回 1，行保留、无 audit 或新租约，准入后返回 0、行清空且只有一条 audit。GC-11、直接签发调用扫描、nightly fmt、全目标全特性 Clippy 与两种 build 均通过，零警告。
+初审 ER-05 PASS（P0=0、P1=0、P2=7，SHA-256 affde1bada52402c0a820cfea8c6db4ba3430c4c3d7494fba977c508b3bbdc6b）。1、2：核对本机 sqlx-postgres 0.8.6 与 0.9.0 的 options/parse.rs，host、hostaddr、port、dbname 查询项确会改变实际目标，现拒绝这些参数，普通查询仍不入摘要，配置与部署文档同步。增加多字节库名、编码、大小写、默认端口、固定摘要、目标参数脱敏拒绝及空域等价验证。3：记录对卡片事实假设的勘误。detach_for_integration_test 的单参缓存和 PG 自增入队自身不认领、不发号，但其后同进程执行 execute_b3 的写入需要准入，不能声称整个调用链零签发。src/lib.rs 在原写集内仅做隐藏重导出，除摘要外也重导出现有库准入函数供此类夹具在缓存连接之前显式认领，绝不把认领移回缓存 helper。4、5：同步 bootstrap 注释，两种 PG 连接日志去掉脱敏 DSN 避免输出目标明文。6：分开处理割接与可用性或元数据检查提示，恢复前仍需停机审计。7：仅无重启的 AdmissionCase 也改为独立 tmpfs Redis，保留结构化诊断和真实磁盘重启覆盖。
+修订后全部重跑。逐项精确 5/5，Redis 37/37（含固定摘要）、数据库初始化 9/9、上下文 25/25、CLI 12/12、命令 130/130、就绪进程 8/8、Git CLI 69/69、GitHub 同步 119/119，全无失败与忽略。配置三项、GC-11、直接签发扫描、nightly fmt、Clippy、两种 build 都通过。额外清理命令夹具初次 docker run 创建阶段超过 60 秒，按标签、创建时间及只属本次的 ID 核对 Created 后定点清理，退避 4 秒，第二次原脚本通过，两次拒签和一次准入及审计结果相同。
+第二轮 ER-05 PASS（P0=0、P1=0、P2=5，SHA-256 5e147e1adf2c106b539f9139dc38f947fbba2ff985b8388345a8c5ee9deb4ccf）。1：核实 SQLx 无显式端口时使用有效 PGPORT 或 5432，按同一规则补充规范化和测试，双语指南要求显式写出一致端口。2、5：KRD-31 交付两项保留变量登记、割接命令及其余 Redis 夹具，在该卡按规定执行完整 cargo test --all。本卡运行 A/B 与指定套件，未执行全量门，不得提前推送，KRD-17 合并树仍须完整 C/D。3：补充真实独立 service init 以 Vault 引用连接隔离 Redis 的进程验证。临时专库执行 config secret set 从标准输入写入，缺标拒绝且无提交，登记后成功，前后密钥文件字节和 Vault 所有行版本不变。4：复用时出现其他库拒签仍主动停止整个进程发号。单进程多库失去部分可用性，但无法证明全局发号器后续调用的目标库，维持保守拒签，生产单库部署，负控专库专进程。
+本轮 119 项同步断言均绿但测试进程退出 1，按失败处理。隔离单项 worker_shutdown_joins_and_cancels 延迟回放，用原 Docker 命令成功停止私有 Redis 后等待 21 秒，原树断言通过，停止后约 2 秒在清理返回前退出 1。进程退出回调曾直接关闭 Redis，跨测试 worker 仍在续租，慢清理可能触发失租退出。原行为轴和写集内修正夹具生命周期，经隐藏模块仅重导出现有 close_process_worker，atexit 先用独立线程和运行时执行原有 1 秒有界释放，再停自身 Redis。未改变产品退出语义、TTL 或断言。相同命令和延迟重放，确认 stop 成功、完整等待 21 秒、清理返回、进程退出 0。另有一次额外清理脚本在并行验证时两个负控正确、静态 48 正控非零，已清理，其原因未证实，追加仅输出固定类别的诊断复核。
+最终修正后，5 项精确验证均 1/1，真实独立 init Vault 验证 1/1，Redis 37/37、初始化 9/9、上下文 25/25、CLI 12/12、命令 130/130、完整就绪进程 9/9、Git CLI 69/69、GitHub 同步 119/119，全部进程返回 0，无忽略。命令首次并行运行有一例专库领取超过时限，5 秒退避后单线程原条件完整重跑 130 条通过，未放宽时限。额外清理原脚本复跑通过，两次缺标拒签及静态槽准入后清理与一条审计保持成立。再次通过 GC-11、直接签发扫描、配置三项、nightly fmt、Clippy 和两种 build。
+最终独立复审 PASS，六项 P2 处置如下。保留已复审树，记录测试注释中的转义换行、长 SQL 和文档行宽仅影响可读性。单元夹具只覆盖图初始化，配置端点、Vault、真实准入由独立二进制测试覆盖。KRD-31 的恢复指南须说明 generation_mismatch 同样可能来自 Redis run_id 变化，删标前必须停机排空。KRD-56 将在专库保留脱离记录，纳入拒签与取消回归，并复测静态槽及端点，继续区分早前两次未确诊的间歇异常。KRD-56 同步集成矩阵的 Docker 依赖、准入用例与 PG 本机双别名条件。两项大文件差异另已用基线字节核验。现阶段仍不可部署。 本卡 SHA 由后续提交回填。
+
 KRD-42（2026-12-17 17:09:43 UTC，`CARD_BASE=ee792b443084ac03a0664d7997ae605f59400946`）。已核对 KRD-24 父链、签名头与末尾 DCO，回填其 SHA。KRD-55 已在底层生成后采样并核验元组，本卡在元组校验结束、返回前再采样一次，覆盖校验过程暂停。两个发号接口共用同一临界区。单调与墙钟分别模拟恰好触及各自截止，生成一次、返回错误、没有更新成功元组、恢复原时钟依然毒化。集成说明记录了运行条件、方法和时间预算。
 Unix 集成用例从离线 Cargo JSON 选取当前库的测试可执行文件，仅测试进程注入暂停。私有 Redis 建立预留，先成功签发一次，底层再生成 1 个候选后、仍在锁内时 SIGSTOP，由外部父进程 waitpid 确认暂停。实际等待 26 秒，恢复时 Redis TTL 为正且不足 5 秒，未返回该候选，后续拒签，明确检测到永久毒化与服务取消，退出码 1 且仍有正 TTL。结果文件仅含计数与状态。首轮通过后发现嵌套 Cargo 继承外层包元数据引发 ring 依赖重建，子命令已去除六个包级变量并完善早退时子进程回收。复测精确命令和单线程过滤均命中 1 项，最终精确运行内部选取可执行文件耗时 0.37 秒。
 首轮 release 编译遇到测试 &str 上多余的 as_str 触发 E0658，移除后通过。实测 Apple M1 Max、10 逻辑核、64 GiB，release 相同二进制，不同子进程分别运行原始和完整围栏，1、4 线程各交替 7 轮。每线程预热 1000 次，等待追平，计时每组共 10 万次，另验含预热计数和唯一性。每轮总耗时差除以成功数，中位增量分别为 176.26、621.19 ns/ID，均低于 1 微秒。debug 仅核对正确性。
@@ -30969,8 +30984,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-21` | `in-progress` / `locally-accepted` | `48b8ff316a83aa349bf11a9e2d467ad618163ca4` | PASS (exit=0): tests 3/3; tests 1/1; tests 6/6; tests 7/7; tests 632/632; checks 8/8; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 418/418 | PASS (P0=0, P1=0, P2=2): sha256:3fae087c1f87df3adb5c66354b34a8af28747b1264090b58a91c45a788aef9a9 | `N/A` | 继承 `KRD-17` |
 | `KRD-22` | `in-progress` / `locally-accepted` | `66cd8566597c1c32cf6d12e4bf77aa56cb37064d` | PASS (exit=0): tests 3/3; tests 26/26; tests 4/4; tests 3/3; tests 6/6; checks 3/3; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 418/418 | PASS (P0=0, P1=0, P2=2): sha256:52db6e6e04fdf8f350afd63468fb96e6d59e6d2655e69e50f7825db2c85e5cd8 | `N/A` | 继承 `KRD-17` |
 | `KRD-24` | `in-progress` / `locally-accepted` | `ee792b443084ac03a0664d7997ae605f59400946` | PASS (exit=0): tests 4/4; tests 12/12; tests 34/34; tests 4/4; tests 45/45; tests 12/12; tests 130/130; checks 7/7; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=3): sha256:1c7537bc4e7442f3a53daed1bed71502294adcc016ce0518f2add67120550ca1 | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md; docs/refactoring/integration.md | 继承 `KRD-17` |
-| `KRD-42` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 3/3; tests 14/14; tests 16/16; checks 4/4; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=3): sha256:7d399cb2ea517f8b56da9f195ad2d5606497dca2674ec7806b52b7c9c76650b0 | PASS (exit=0): docs/refactoring/integration.md | 继承 `KRD-17` |
-| `KRD-26` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-42` | `in-progress` / `locally-accepted` | `af2b8a214c271a0641d589d490bb64ee1e481bb3` | PASS (exit=0): tests 3/3; tests 14/14; tests 16/16; checks 4/4; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=3): sha256:7d399cb2ea517f8b56da9f195ad2d5606497dca2674ec7806b52b7c9c76650b0 | PASS (exit=0): docs/refactoring/integration.md | 继承 `KRD-17` |
+| `KRD-26` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 5/5; tests 37/37; tests 9/9; tests 25/25; tests 12/12; tests 130/130; tests 9/9; tests 69/69; tests 119/119; checks 8/8; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=6): sha256:6db77983c7608ca670835cd5b22c33951f2323bd9b9a28c5956984cf24bbb16a | PASS (exit=0): docs/refactoring/integration.md; docs/deployment.zh.md; docs/deployment.md; docs/configuration.zh.md; docs/configuration.md; docs/user-guide.zh.md; docs/user-guide.md; docs/manual/monorepo-init.zh.md; docs/manual/monorepo-init.md; config/config.toml | 继承 `KRD-17` |
 | `KRD-56` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-31` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-11` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |

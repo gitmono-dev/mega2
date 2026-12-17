@@ -16,6 +16,9 @@ mod common;
 #[path = "common/git_cli.rs"]
 mod git_cli;
 
+#[path = "common/snowflake.rs"]
+pub mod snowflake;
+
 use std::{
     collections::BTreeMap,
     fs,
@@ -32,9 +35,7 @@ use sha2::Digest;
 use tempfile::TempDir;
 
 const DEFAULT_POSTGRES_URL: &str = "postgres://mega2:mega2_test_password@127.0.0.1:15432/mega2";
-const DEFAULT_REDIS_URL: &str = "redis://127.0.0.1:16379";
 
-static DB_COUNTER: AtomicUsize = AtomicUsize::new(0);
 static CASE_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
 const ZERO_SHA1: &str = "0000000000000000000000000000000000000000";
@@ -51,7 +52,7 @@ impl TestDatabase {
         let db_name = format!(
             "mega2_git_{}_{}",
             std::process::id(),
-            DB_COUNTER.fetch_add(1, Ordering::Relaxed)
+            uuid::Uuid::new_v4().simple()
         );
         let db_url = database_url_for_name(&admin_url, &db_name);
 
@@ -61,7 +62,6 @@ impl TestDatabase {
                     "integration PostgreSQL is not available; run `docker compose -p mega2-it -f docker/docker-compose.test.yml up -d --wait` first"
                 )
             });
-            execute_postgres(&db, format!("DROP DATABASE IF EXISTS {db_name}")).await;
             execute_postgres(&db, format!("CREATE DATABASE {db_name}")).await;
         });
 
@@ -103,6 +103,7 @@ impl Drop for TestDatabase {
 struct GitCliEnv {
     temp_dir: TempDir,
     database: TestDatabase,
+    admitted: std::sync::OnceLock<String>,
     full_config_path: PathBuf,
     base_dir: PathBuf,
     cache_dir: PathBuf,
@@ -153,6 +154,7 @@ impl GitCliEnv {
         Self {
             temp_dir,
             database,
+            admitted: std::sync::OnceLock::new(),
             full_config_path,
             base_dir,
             cache_dir,
@@ -328,6 +330,12 @@ fn boot_service_http_with_env(
     session_stub_port: Option<u16>,
     extra_env: &[(&str, &str)],
 ) -> (ServiceProcess, u16, PathBuf, PathBuf) {
+    env.admitted.get_or_init(|| {
+        with_runtime(snowflake::prepare(
+            &env.database.db_name,
+            &env.database.db_url,
+        ))
+    });
     let port = reserve_free_port();
     git_cli::record_allocated_port(port);
     let stdout_path = env.temp_dir.path().join("service.out");
@@ -5572,7 +5580,7 @@ fn integration_postgres_url() -> String {
 }
 
 fn integration_redis_url() -> String {
-    std::env::var("MEGA_REDIS__URL").unwrap_or_else(|_| DEFAULT_REDIS_URL.to_string())
+    snowflake::redis_url()
 }
 
 fn database_url_for_name(admin_url: &str, db_name: &str) -> String {
@@ -7689,9 +7697,11 @@ fn import_repo_detach_then_clone_404() {
         mega2_core::orbit_api::factory::ObjectStorageBackend::Local;
     config.object_storage.local.root_dir = env.object_root.to_string_lossy().into_owned();
     config.monorepo.push_policy = mega2_core::config::PushPolicy::Trunk;
-    let cleanup_id = with_runtime(mega2_core::import_repo_ops::detach_for_integration_test(
-        config, path,
-    ))
+    let cleanup_id = with_runtime(async {
+        let db = Database::connect(&env.database.db_url).await.unwrap();
+        snowflake::admit(&db, &env.database.db_name, &env.database.db_url).await;
+        mega2_core::import_repo_ops::detach_for_integration_test(config, path).await
+    })
     .expect("detach")
     .expect("a cleanup id");
     assert!(cleanup_id > 0);
@@ -8331,9 +8341,11 @@ fn fu21_hook_detach(env: &GitCliEnv, path: &str) -> i64 {
         mega2_core::orbit_api::factory::ObjectStorageBackend::Local;
     config.object_storage.local.root_dir = env.object_root.to_string_lossy().into_owned();
     config.monorepo.push_policy = mega2_core::config::PushPolicy::Trunk;
-    with_runtime(mega2_core::import_repo_ops::detach_for_integration_test(
-        config, path,
-    ))
+    with_runtime(async {
+        let db = Database::connect(&env.database.db_url).await.unwrap();
+        snowflake::admit(&db, &env.database.db_name, &env.database.db_url).await;
+        mega2_core::import_repo_ops::detach_for_integration_test(config, path).await
+    })
     .expect("detach")
     .expect("a cleanup id")
 }
@@ -9157,6 +9169,7 @@ fn github_sync_b3_pre_snapshot() {
         apply_migrations(&conn, false)
             .await
             .expect("apply migrations");
+        snowflake::admit(&conn, &db.db_name, &db.db_url).await;
 
         let config_arc = Arc::new(config);
         let storage = Storage::new(Arc::clone(&config_arc), mock_object_storage())
@@ -9449,6 +9462,7 @@ fn github_sync_b3_snapshot() {
         apply_migrations(&conn, false)
             .await
             .expect("apply migrations");
+        snowflake::admit(&conn, &db.db_name, &db.db_url).await;
 
         let config_arc = Arc::new(config);
         let storage = Storage::new(Arc::clone(&config_arc), mock_object_storage())
@@ -9763,6 +9777,7 @@ fn github_sync_b3_outbox_atomicity() {
         apply_migrations(&conn, false)
             .await
             .expect("apply migrations");
+        snowflake::admit(&conn, &db.db_name, &db.db_url).await;
 
         let config_arc = Arc::new(config);
         let storage = Storage::new(Arc::clone(&config_arc), mock_object_storage())

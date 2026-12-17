@@ -86,6 +86,7 @@ docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml build me
 # Start (default RustFS; do NOT add --env-file)
 docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml up -d --wait
 
+# Complete migrations and explicit Snowflake cutover for this database first.
 # Empty-volume bootstrap (one-shot; creates the initial graph, starts no listeners)
 docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml exec -T mega2 \
   mega2 --config /etc/mega2/config.toml service init --yes
@@ -138,6 +139,14 @@ Process management: mega2 is a single long-running process; manage it with syste
 On Unix, send `SIGTERM` or `SIGINT` directly to the mega2 service process. During startup, the signal cancels database or Vault initialization and any wait for the HTTP queue lock or SSH host key before binding. The command exits with a nonzero status. This also applies to `service multi`. Once listening, HTTP shuts down gracefully and SSH stops listening with a bounded wait for its task to finish. One-shot commands exit with 143 on `SIGTERM` and 130 on `SIGINT`. On `SIGINT`, `import-repo` performs interrupt cleanup first. See the [user guide](user-guide.md) for recovery steps. `SIGHUP` retains its default OS behavior.
 
 ### Snowflake ID allocation
+
+Admission is per database. Stop and drain old writers, migrate and complete explicit cutover for that database before running `service init --yes`. Repeated initialization and `--commit-time` require admission too. Standalone initialization never writes the cutover marker. The service and `import-repo remove` must pass the same check.
+
+Accessing the same migrated catalog through different endpoints produces distinct `snowflake_db_id` values. Use the same PostgreSQL host, port, database name, current schema, `MEGA_SNOWFLAKE_DOMAIN` and Redis allocation domain for cutover and runtime. Give independent clusters different isolation domains if they share both an endpoint alias and Redis. After cloning or restoring, check the actual digest and audit cutover for the new identity.
+
+Specify the host, port and database in the PostgreSQL URL authority and path. Snowflake admission rejects `host`, `hostaddr`, `port` and `dbname` query parameters because they can override the connection target. With no explicit port, SQLx uses a valid `PGPORT` or falls back to 5432. Set the same explicit port for cutover and runtime.
+
+Successful admission logs the digest once. In rejection logs, `reason=marker_missing` means that the expected key `mega2:snowflake:allocator_version:<db_id>` is absent or does not contain `v2`. Verify that `mega2:snowflake:generation:<db_id>` matches the high-water mark generation and that none of the 64 slots has a legacy lease. Failure prevents ID issuance. Never fill in keys or delete conflicting slots by hand.
 
 Each writer sharing a Redis logical database needs an exclusive worker lease. Replicas without `MEGA_ID_GENERATOR_WORKER_ID` claim only slots `0..=47`. Count old and new replicas, temporary jobs, and unexpired leases from crashed processes against the limit of 48 dynamic workers at peak rollout. Leases last 30 seconds and normally renew every 15 seconds. After a crash, also allow time for the reservation to expire.
 
