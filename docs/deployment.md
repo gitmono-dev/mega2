@@ -139,6 +139,8 @@ On Unix, send `SIGTERM` or `SIGINT` directly to the mega2 service process. Durin
 
 ## 4. External dependencies & minimum requirements
 
+For small pods, lower `pack_decode_mem_size` under `[pack]` explicitly. The default `"4G"` does not shrink automatically. You can also set a percentage as described in the [configuration guide](configuration.md). On Linux, the decoder uses the smallest of host RAM and all visible limits in the cgroup hierarchy. With an effective limit of 1 GiB, `"25%"` gives each decode 256 MiB. Leave room for concurrent pushes and other process overhead.
+
 | Dependency | Notes |
 | --- | --- |
 | PostgreSQL | Required. The compose stack uses 18.x. Extension setup, the bootstrap script, and index recovery for traces search are in the PostgreSQL notes after this table. |

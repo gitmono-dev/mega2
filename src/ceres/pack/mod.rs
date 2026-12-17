@@ -24,7 +24,6 @@ use git_internal::{
         pack::{Pack, entry::Entry},
     },
 };
-use sysinfo::System;
 use tokio::sync::{Semaphore, mpsc::UnboundedReceiver};
 use tokio_stream::wrappers::ReceiverStream;
 use tokio_util::sync::CancellationToken;
@@ -39,6 +38,8 @@ use crate::orbit_api::{error::IoOrbitError, object_storage::MultiObjectByteStrea
 
 pub mod api_tip_lander;
 pub mod bounded_encoder;
+#[cfg(any(target_os = "linux", test))]
+mod cgroup_mem;
 pub mod import_repo;
 pub mod materialize;
 pub mod monorepo;
@@ -613,8 +614,14 @@ pub trait RepoHandler: Send + Sync + 'static {
             ));
         }
         let total_mem = || {
-            let sys = System::new_all();
-            Ok(sys.total_memory() as usize)
+            #[cfg(target_os = "linux")]
+            let memory = {
+                static MEMORY: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+                cgroup_mem::decode_memory(&MEMORY, std::path::Path::new("/"))
+            };
+            #[cfg(not(target_os = "linux"))]
+            let memory = sysinfo::System::new_all().total_memory();
+            Ok(memory as usize)
         };
 
         let cache_mem =

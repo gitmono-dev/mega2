@@ -139,6 +139,8 @@ cargo build --release -p mega2   # 产物 target/release/mega2
 
 ## 4. 外部依赖与最低要求
 
+小内存 Pod 请显式调低 `[pack]` 下的 `pack_decode_mem_size`。默认 `"4G"` 不会自动缩小。也可按[配置指南](configuration.zh.md)使用百分比，在 Linux 上按宿主机与可见 cgroup 各级上限的最小值计算。若上限为 1 GiB，`"25%"` 对应每次解码 256 MiB。为并发推送和其他进程开销预留空间。
+
 | 依赖 | 说明 |
 | --- | --- |
 | PostgreSQL | 必需。compose 栈用 18.x。traces 搜索所需的扩展初始化、bootstrap 脚本与索引恢复见表后的「PostgreSQL 说明」。 |

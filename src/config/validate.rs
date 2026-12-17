@@ -4114,6 +4114,23 @@ mod tests {
     }
 
     #[test]
+    fn k8s_readiness_pack_decode_absolute_unchanged() {
+        let mut config = valid_config();
+        config.pack.pack_decode_mem_size = "1G".into();
+        validate_pack_config(&config.pack).unwrap();
+        let absolute = PackConfig::get_size_from_str(&config.pack.pack_decode_mem_size, || {
+            Err("absolute sizes must not probe capacity".into())
+        });
+        assert_eq!(absolute, Ok(1 << 30));
+        for relative in ["25%", "0.25"] {
+            assert_eq!(
+                PackConfig::get_size_from_str(relative, || Ok(2048)),
+                Ok(512)
+            );
+        }
+    }
+
+    #[test]
     fn config_validate_rejects_invalid_pack_settings() {
         let mut config = valid_config();
         config.pack.pack_decode_mem_size = "definitely-not-a-size".to_string();

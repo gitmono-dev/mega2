@@ -85,12 +85,13 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-08 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-09 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
 | 时间 | 触发 | 变更内容 | 原卡 → 新卡 | 受影响的引用 |
 |---|---|---|---|---|
+| `2026-12-17 12:38:25 UTC` | KRD-09 本地验收 | 嵌套 Cgroup 祖先层级内存上限探测（`pack_decode_mem_size`）。 | KRD-09 | 实施证据、状态与索引 |
 | `2026-12-17 11:54:08 UTC` | KRD-08 本地验收 | SSH Host Key 首次生成 PG Advisory Lock 并发收敛。 | KRD-08 | 实施证据、状态与索引 |
 | `2026-12-17 11:03:30 UTC` | KRD-07 本地验收 | 动态全链路停机总预算推导与 `service multi` 对齐。 | KRD-07 | 实施证据、状态与索引 |
 | `2026-12-17 10:27:00 UTC` | KRD-40 本地验收 | `service http`/`multi` 预排空延迟参数与开放监听 `503 draining`。 | KRD-40 | 实施证据、状态与索引 |
@@ -3257,7 +3258,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 新建 `src/ceres/pack/cgroup_mem.rs` 实现面向容器嵌套环境的纯 Rust（零 panic）cgroup 内存上限解析函数并接入 [`src/ceres/pack/mod.rs`](../../src/ceres/pack/mod.rs#L615-L624)：① 解析 `/proc/self/cgroup`（识别统一 v2 `0::/<rel>` 与 legacy `memory` 控制器相对路径）及 `/proc/self/mountinfo` 定位真实 cgroup 挂载根目录；② 自进程叶节点路径 **逐级向上遍历至挂载根目录的所有祖先节点**（v2 读 `memory.max`，v1 读 `memory.limit_in_bytes`，自动过滤 `"max"` 及 `>= 1 << 60` 无限制哨兵），取全部有效有限数值中的 **最小值**（解决叶子节点无限制但祖先受限造成的虚高问题）；③ 与 `host_ram` 取最小值供百分比型 `pack_decode_mem_size` 预算，畸形文件、非 Linux 或全无限制安全回落 `host_ram`，绝对字节值型配置保持零改变；④ 在 [`docs/configuration.{md,zh.md}`](../configuration.zh.md) 与 [`docs/deployment.{md,zh.md}`](../deployment.zh.md) 提醒小内存 Pod 显式调低默认绝对配置 `pack_decode_mem_size = "4G"`。
 
@@ -3271,18 +3272,18 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Acceptance criteria:**
 
-- [ ] 通过测试可替换的 procfs/sysfs 根目录 seam 解析 `/proc/self/cgroup` 与 `/proc/self/mountinfo` 定位活动 cgroup 层级
-- [ ] 在统一 cgroup v2 下沿叶节点向上遍历全部祖先节点取最小有限 `memory.max`（忽略 `"max"`）
-- [ ] 在 cgroup v1 环境下回落解析 `memory` 控制器祖先层级最小有限 `memory.limit_in_bytes`（过滤 `>= 1 << 60`）
-- [ ] 畸形文本、缺失文件或全层均无限制时安全无崩溃回落 `host_ram`（符合 `GC-11`）
-- [ ] 百分比型 `pack_decode_mem_size` 取 `min(effective_cgroup_limit, host_ram)`
-- [ ] 绝对字节配置（例如 `"1G"`）不因 cgroup 探测被改写
-- [ ] 单元测试覆盖嵌套祖先受限而叶节点 `"max"`、无限制层级、畸形文件及字节覆盖 4 类场景 `(new)`
+- [x] 通过测试可替换的 procfs/sysfs 根目录 seam 解析 `/proc/self/cgroup` 与 `/proc/self/mountinfo` 定位活动 cgroup 层级
+- [x] 在统一 cgroup v2 下沿叶节点向上遍历全部祖先节点取最小有限 `memory.max`（忽略 `"max"`）
+- [x] 在 cgroup v1 环境下回落解析 `memory` 控制器祖先层级最小有限 `memory.limit_in_bytes`（过滤 `>= 1 << 60`）
+- [x] 畸形文本、缺失文件或全层均无限制时安全无崩溃回落 `host_ram`（符合 `GC-11`）
+- [x] 百分比型 `pack_decode_mem_size` 取 `min(effective_cgroup_limit, host_ram)`
+- [x] 绝对字节配置（例如 `"1G"`）不因 cgroup 探测被改写
+- [x] 单元测试覆盖嵌套祖先受限而叶节点 `"max"`、无限制层级、畸形文件及字节覆盖 4 类场景 `(new)`
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib ceres::pack::cgroup_mem::tests::k8s_readiness_nested_ancestor_min -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib config::validate::tests::k8s_readiness_pack_decode_absolute_unchanged -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib ceres::pack::cgroup_mem::tests::k8s_readiness_nested_ancestor_min -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib config::validate::tests::k8s_readiness_pack_decode_absolute_unchanged -- --exact` `(new)`
 **Inherited ER-04 Surface Gates (excluded from G-03 counts):**
 
 `cargo run -p mega2 -- --config config/config.toml config validate --deny-warnings`
@@ -30689,6 +30690,13 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-09（2026-12-17 12:38:25 UTC，`CARD_BASE=bc4cc2aea3fbb89b2afa3dbeb9531fd45c509cef`）。已核对 KRD-08 父链、签名头与末尾 DCO，回填其 SHA。卡前核对主干版本仍为 0.45.12，同仓 deploy-local 与 pi-agent-service 在状态账本均为未启动。原 unpack_stream 仅在比例配置的容量回调中获取 sysinfo 主机内存。现在 Linux 按进程控制器和挂载根匹配，逐级读到挂载点本身为止，跨全部可见有效上限及主机取最小值。不可用、有误或无限制的读数不参与，探测不到有限值或非 Linux 保留主机值。绝对值不调用容量回调，不改配置默认值。
+
+指定两项精确测试各命中 1 项，覆盖混合 v1/v2、非根挂载、转义空格、带冒号路径解析、祖先与根限额、挂载外更小值隔离、宿主机封顶、无限制哨兵、缺失及畸形路径与读数。绝对 1G 即使容量回调报错仍返回 1073741824，25% 与 0.25 对 2048 均为 512。config validate 普通及两份配置 --deny-warnings 均通过。另验 TOML 的 25%、0.25、1G 均通过，0 和畸形值退出 1 且不泄露测试数据库口令。环境变量裸小数经加载器成为浮点而被拒绝，25% 有效，已在中英文配置与部署说明中区分写法并提示小内存 Pod 显式调低默认 4G。
+
+首轮 ER-05 通过，P2=2，SHA-256 6c34b976cece388a274d53329b6b652b3ca606cf203941eb01729f610a720370。初版每次按比例解码都重读限额。为符合一次性性能预算，现由解码器首次使用比例容量时初始化进程 OnceLock，后续无探测 I/O。测试对同一文件变更核对旧缓存与新实例分别返回 2048 和 512。卡内没有服务启动入口，采集时机按解码器初始化处理，默认 4G 不读，Pod 原地修改上限后须重启，指南已说明。另以工作树原始 total_mem 回调和原始模块、同版 sysinfo 0.39.6、Linux arm64 Docker 离线 release 构建，拒绝警告。真实 procfs 及 160 MiB 限额，5 个独立进程均返回 167772160，首次读取 0.145 至 0.317 ms，每进程再调用 10 万次总计 0.138 至 0.155 ms。整个包的本机构建在 macOS，完整 Linux 编译仍须发布门验证。
+Codex 具名接受复审两项 P2。按一次性读取与无有效限制时回落主机值的约束，首次探测即使遇到瞬时读取错误，也会缓存回落值（包括系统报告 0），在异常资源压力下可能高估可用内存或得到零预算。恢复后重启或显式配置绝对值。部署指南的可见层级按其链接的配置指南解释，仅从当前节点到挂载根，不读取子节点或兄弟节点。 本卡 SHA 由后续提交回填。
+
 KRD-08（2026-12-17 11:54:08 UTC，`CARD_BASE=e371ac1e155235424fb042bff65691ff29268b63`）。已核对 KRD-07 父链、签名头与末尾 DCO，回填其 SHA。复核 load_key 原先在缺失时直接生成并写入。现先读 Vault，已存在直接返回。首次缺失用同一 PG 配置另建非池化连接，设置 lock_timeout 后获取二维会话锁，持锁重读，仅仍缺失才生成。临界区正常、报错和取消均显式解锁并确认，再关闭专用连接。等待取消直接关闭连接。内部保护，不改变配置、键名或轮换契约。
 
 隔离迁移 schema 上精确单测观察到外置锁加四名等待者，解阻后全部 Ed25519 公钥与 Vault 保存值相同。覆盖等待取消、已有键在锁被占用时仍直接读取、持锁工作错误与取消，均核对无遗留锁。另在一次性 PG 库以非测试二进制持有生产锁元组 (1297043025, 1229867352) 的外部阻塞条件下，观察 service ssh 等待，SIGTERM 后 0.129 秒退出并清除等待，2 秒超时实测 2.038 秒，两者均退出 1。再使两个独立进程同时等待，释放后用独立临时 known_hosts 比较真实 SSH 握手得到的完整 Ed25519 公钥，二者一致，两个进程均响应 SIGTERM 退出 0。首轮取证误将客户端退出 255 作为握手前提，已改为直接核验写入的主机公钥。
@@ -30878,8 +30886,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-06` | `in-progress` / `locally-accepted` | `944b3a5300c123ef382146aa8e998029bbca77b6` | PASS (exit=0): tests 1/1; tests 1/1; tests 1/1; tests 44/44; tests 8/8; tests 631/631; checks 10/10; checks 2/2; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 182/182 | PASS (P0=0, P1=0, P2=2): sha256:0ee22fb5006c3fe0fdf2bc483e300ed1d0045671628a98ca165ce6175829e6c2 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; README.md; README.zh.md | 继承 `KRD-17` |
 | `KRD-40` | `in-progress` / `locally-accepted` | `1f9d09aa2e85a82867944d2e6a860ec4da728492` | PASS (exit=0): tests 1/1; tests 1/1; tests 1/1; tests 12/12; tests 129/129; tests 2/2; tests 44/44; tests 112/112; tests 631/631; checks 10/10; checks 2/2; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 182/182 | PASS (P0=0, P1=0, P2=3): sha256:f85d59af44f39ad1a7f76a98cc7a12fd1476d4b3b3a4b04c989fb33732741a31 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; README.md; README.zh.md | 继承 `KRD-17` |
 | `KRD-07` | `in-progress` / `locally-accepted` | `5037dfe9ac7d026abd8f6ea3a69fa79dff47f3a4` | PASS (exit=0): tests 1/1; tests 1/1; tests 1/1; tests 4/4; tests 5/5; tests 12/12; tests 130/130; tests 45/45; tests 631/631; checks 10/10; checks 2/2; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 102/102 | PASS (P0=0, P1=0, P2=2): sha256:304a6fe11386209c516fc616b3642135adb496bbf15174984bbcf149f9e6d141 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-08` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 1/1; tests 41/41; tests 20/20; tests 4/4; checks 3/3; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 418/418 | PASS (P0=0, P1=0, P2=2): sha256:197d7896367cf7f22909b53d073cb4390bfb98871c905e7014302ee510a300dc | `N/A` | 继承 `KRD-17` |
-| `KRD-09` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-08` | `in-progress` / `locally-accepted` | `bc4cc2aea3fbb89b2afa3dbeb9531fd45c509cef` | PASS (exit=0): tests 1/1; tests 41/41; tests 20/20; tests 4/4; checks 3/3; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 418/418 | PASS (P0=0, P1=0, P2=2): sha256:197d7896367cf7f22909b53d073cb4390bfb98871c905e7014302ee510a300dc | `N/A` | 继承 `KRD-17` |
+| `KRD-09` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 1/1; tests 1/1; tests 302/302; tests 233/233; checks 9/9; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 169/169 | PASS (P0=0, P1=0, P2=2): sha256:5d6a576631505f74f10fc356a4a25e0377d92830c687114918882c41b5895bae | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-10` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-55` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-21` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
