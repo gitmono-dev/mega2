@@ -324,6 +324,23 @@ fn config_secret_set_check_and_validate_resolve_redis_url_secret_ref() {
         "vault core key should be created under MEGA_BASE_DIR"
     );
 
+    let key = env.core_key_path();
+    let saved: serde_json::Value = serde_json::from_slice(&fs::read(&key).unwrap()).unwrap();
+    assert!(saved.get("root_token").is_none() && saved["runtime_tokens"].is_object());
+    assert!(fs::read_dir(key.parent().unwrap()).unwrap().all(|entry| {
+        let name = entry.unwrap().file_name();
+        let name = name.to_string_lossy();
+        name != "core_key.json.owner" && !name.starts_with("core_key.json.tmp.")
+    }));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&key).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+
     // check 命令仍使用最小 bootstrap 配置，证明读取 secret 不需要完整服务上下文。
     let mut check = env.bootstrap_command();
     check.args([

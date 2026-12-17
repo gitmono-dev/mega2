@@ -162,6 +162,7 @@ impl AppContext {
     }
 
     async fn bootstrap_storage(
+        shutdown: &CancellationToken,
         config: &Arc<crate::config::Config>,
         db_connection: Arc<sea_orm::DatabaseConnection>,
     ) -> Result<
@@ -179,43 +180,49 @@ impl AppContext {
             .as_ref()
             .map(|vault| vault.audit.clone())
             .unwrap_or_default();
-        let vault =
-            crate::contract::vault::integration::vault_core::VaultCore::from_database_connection(
-                db_connection.clone(),
-                crate::contract::vault::integration::vault_core::VaultCore::default_key_path(),
-            )
-            .await?
-            .with_audit_config(vault_audit);
-
-        // Resolve any `vault://` SecretRef object-storage credentials post-vault,
-        // then build the concrete object store from the resolved config.
-        let object_storage_config =
-            resolve_object_storage_secrets(&config.object_storage, &vault).await?;
-        let object_store =
-            crate::jupiter::storage::object_storage::build_object_storage(&object_storage_config)
-                .await?;
-
-        let storage = crate::jupiter::storage::Storage::new_with_connection(
-            config.clone(),
-            db_connection,
-            object_store,
+        let vault = VaultCore::config_with_shutdown(
+            VaultStorage {
+                base: BaseStorage::new(db_connection.clone()),
+            },
+            VaultCore::default_key_path(),
+            shutdown,
         )
-        .await?;
+        .await?
+        .with_audit_config(vault_audit);
 
-        // Create the shared authorization snapshot holder (ADR-UN-02) and inject
-        // the same `Arc` into `Storage` (write-path notify) and the HTTP state
-        // (read-path guard/push). First-build `ensure` happens before the HTTP
-        // listener binds (UN-02).
-        let entity_store = Arc::new(SharedEntityStore::new());
-        let mut storage = storage;
-        storage.set_entity_store(entity_store.clone());
-        // WH-11: with the vault ready and storage constructed, resolve the
-        // static targets' HMAC secrets and bind the real HTTPS transport as
-        // the single application emitter owner. Disabled configs return
-        // without resolving anything (AC1); any failure is a startup error
-        // (AC3) before an owner exists, so nothing needs draining here.
-        bind_storage_event_emitter(config, &mut storage, &vault).await?;
-        Ok((storage, vault, entity_store))
+        startup_stage(shutdown, async {
+            // Resolve any `vault://` SecretRef object-storage credentials post-vault,
+            // then build the concrete object store from the resolved config.
+            let object_storage_config =
+                resolve_object_storage_secrets(&config.object_storage, &vault).await?;
+            let object_store = crate::jupiter::storage::object_storage::build_object_storage(
+                &object_storage_config,
+            )
+            .await?;
+
+            let storage = crate::jupiter::storage::Storage::new_with_connection(
+                config.clone(),
+                db_connection,
+                object_store,
+            )
+            .await?;
+
+            // Create the shared authorization snapshot holder (ADR-UN-02) and inject
+            // the same `Arc` into `Storage` (write-path notify) and the HTTP state
+            // (read-path guard/push). First-build `ensure` happens before the HTTP
+            // listener binds (UN-02).
+            let entity_store = Arc::new(SharedEntityStore::new());
+            let mut storage = storage;
+            storage.set_entity_store(entity_store.clone());
+            // WH-11: with the vault ready and storage constructed, resolve the
+            // static targets' HMAC secrets and bind the real HTTPS transport as
+            // the single application emitter owner. Disabled configs return
+            // without resolving anything (AC1); any failure is a startup error
+            // (AC3) before an owner exists, so nothing needs draining here.
+            bind_storage_event_emitter(config, &mut storage, &vault).await?;
+            Ok((storage, vault, entity_store))
+        })
+        .await
     }
 
     pub(crate) async fn new_with_shutdown(
@@ -231,11 +238,8 @@ impl AppContext {
             &service_shutdown,
         )
         .await?;
-        let (storage, vault, entity_store) = startup_stage(
-            &service_shutdown,
-            Self::bootstrap_storage(&config, Arc::new(db_connection)),
-        )
-        .await?;
+        let (storage, vault, entity_store) =
+            Self::bootstrap_storage(&service_shutdown, &config, Arc::new(db_connection)).await?;
         let config_handle = storage.config_handle();
         // MC-09: the server-signing vault handle reaches the synthetic-commit
         // sites through storage; vault is built before storage above.

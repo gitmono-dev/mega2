@@ -146,6 +146,16 @@ On Unix, send `SIGTERM` or `SIGINT` directly to the mega2 service process. Durin
 | Object storage | Required, one of: local filesystem (`storage_type="local"`, single node only), S3-compatible (default; RustFS / MinIO / cloud S3), GCS. Built via `build_object_storage` per [`architecture.md`](./architecture.md). |
 | Vault | No external service: the embedded Vault comes from crates.io `libvault` + [`src/contract/vault/`](../src/contract/vault/), see [`architecture.md`](./architecture.md). |
 
+**First Vault initialization**
+
+Start one replica with an exclusive, writable key directory. Vault opens a separate PostgreSQL connection outside the pool and takes session lock `(1297043025, 1229867351)` before inspecting storage. The pool acquisition timeout bounds connecting and waiting for the lock separately. A timeout or shutdown signal while waiting prevents initialization. A reset takes the same lock and deletes data. Never use a reset to retry startup.
+
+Only when storage and claims are both empty does the owner persist a random identifier in `core_key.json.owner` and register it in the database. After initialization, unsealing, runtime token creation and root token revocation, the service writes a `0600` temporary file in the same directory, syncs it, renames it atomically to `core_key.json` and syncs the parent directory. Preserve the original disk and owner file. Never remove markers by hand or take over from an empty disk. If an existing store lacks its key, startup fails. Restore a backup matching the database.
+
+Every writable Vault open takes the lock, including warm starts, configuration commands and replicas with automatic migrations disabled. Use direct connections or session pooling, reserve extra connections and size `database.acquire_timeout` for concurrent replica startup. If initialization is incomplete or the owner file is invalid, stop other replicas, preserve the key directory and database, and verify the original disk, permissions and backups. Clearing only the `vault` table leaves claims in `vault_create_once`. Use `config vault reset --force` for a planned reset only after backing up and explicitly accepting data loss. Reset refuses to proceed with an outstanding owner file.
+
+Use `runAsUser: 10001`, `runAsGroup: 10001` and `fsGroup: 10001` on Kubernetes. Securely back up the initialized key before planning read-only mounts for multiple replicas. A Secret with `defaultMode: 0400` can appear as `0440` after kubelet applies group permissions. The first key creation requires a writable directory.
+
 **PostgreSQL notes:**
 
 - **Concurrent startup migrations**. Each migrating replica opens one extra PostgreSQL connection outside the pool. It holds the session advisory lock `(1297043025, 1229867350)` while applying migrations, seeding queue control and verifying or creating the metadata table family. Reserve one additional connection per starting replica and use a direct connection or session pooling. Startup fails if the lock wait exceeds `database.acquire_timeout` seconds. Retry after other replicas finish. This limit applies only to the lock session and does not time out migration SQL. Production replicas share the lock within a database. Unit tests isolate it by current schema and must retain their own `search_path`.

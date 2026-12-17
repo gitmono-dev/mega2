@@ -85,12 +85,13 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-03 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-04 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
 | 时间 | 触发 | 变更内容 | 原卡 → 新卡 | 受影响的引用 |
 |---|---|---|---|---|
+| `2026-12-17 03:57:40 UTC` | KRD-04 本地验收 | Vault 冷启动锁与 Step A-C 密钥原子落盘。 | KRD-04 | 实施证据、状态与索引 |
 | `2026-12-17 02:56:09 UTC` | KRD-03 本地验收 | `database.auto_migrate` 配置、只读启动核验与 DDL-denied 角色。 | KRD-03 | 实施证据、状态与索引 |
 | `2026-12-17 02:13:55 UTC` | KRD-37 本地验收 | 启动 DB 迁移锁取消唤醒、断连拒止、解锁与关闭连接。 | KRD-37 | 实施证据、状态与索引 |
 | `2026-12-17 01:55:24 UTC` | KRD-02 本地验收 | 启动数据库迁移外层固定连接 PG Advisory Lock 串行化。 | KRD-02 | 实施证据、状态与索引 |
@@ -2578,7 +2579,7 @@ EOF
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 在独占、非连接池的 PG Advisory Lock `(1297043025, 1229867351)` 下实现两阶段冷启动。不新增数据库迁移，只使用已有 `vault_create_once` 表。按 ADR 用与迁移锁相同的有界 `lock_timeout`，在 `src/context/mod.rs` 的服务路径透传 KRD-01 共享启动令牌，等锁时取消或超时均中止并关闭专用连接，不能进入 Step A。兼容构造入口使用独立令牌。**Step A（pristine start）**：确认 `vault` 与 `vault_create_once` 均为空，在可写键目录无跟链排他创建 `0600` 的本地所有者文件（随机 UUID），同步文件及父目录。通过 `vault_storage` 同事务向 `vault_create_once` 插入 `"__vault_bootstrap_in_progress__"` 与 `"__vault_bootstrap_owner__:<uuid>"`，无业务数据且尚未写入数据库的孤立本地标记仅在核实普通文件、权限及 UUID 后可重用。**Step B**：`rvault.init`，然后 `rvault.unseal`，然后 `ensure_runtime_credentials`，然后 `revoke_root_token`，然后把 `core_key.root_token` 设为 `None`。**Step C（原子落盘）**：写兄弟文件 `<key_path>.tmp.<pid>.<nonce>`，模式 `0600`，`file.sync_all()`，`fs::rename(tmp, key_path)`，再 `fsync` 父目录。**Step D**：一个 PostgreSQL 事务插入 `"__vault_bootstrap_committed__"` 并删除 `"__vault_bootstrap_in_progress__"` 及本次所有者行。提交后才可清理本地所有者文件。**Step E**：释放 advisory lock，返回 `Ok(VaultCore)`。崩溃矩阵：Step A 到 Step C rename 之前（`symlink_metadata(key_path)` 明确返回 NotFound，非悬空链接或权限错误，存在 in-progress 标记，不存在 committed 标记，本地所有者文件与数据库唯一所有者标记匹配且 `vault_create_once` 没有其它行，因而可证明是未使用的 pristine bootstrap）时，重试的可写所有者打 `WARN`，删掉残留 `.tmp.*`，调用现有原子 `vault_storage.reset_all_with_claims()`，再干净地重跑 Step A 到 E。Step C rename 之后、Step D 提交之前（`key_path.exists()` 且 storage 已初始化）时，重试读取 `core_key.json`、解封、确保运行时令牌，并提交 Step D，不擦除存储。数据库已有 `"__vault_bootstrap_committed__"`，或旧的 pre-KRD-04 库没有 in-progress 标记，但缺少 `core_key.json`：严格 fail-closed 返回 `VaultError::CoreKeyMissing`，不改任何数据库行。只读 Secret 的 `0440` / `..data` 仍由 `KRD-20` 负责。 所有进行中重试均须核对上述所有权。不同数据盘、缺标记、标记不符或状态不明返回错误，禁止第二副本据空盘重置。持有锁的原所有者才能继续，完成前不向其他进程交付。所有者标记只归本次可写初始化，已提交库的只读挂载无此文件亦可解封。KRD-04 负责原子标记存储接口和首次落盘，崩溃重试及 Step D 由紧接的 KRD-38 接入，之前有残留状态一律拒绝。
 
@@ -2592,19 +2593,19 @@ EOF
 
 **Acceptance criteria:**
 
-- [ ] 冷启动在非池化连接上持有 advisory lock `(1297043025, 1229867351)`
-- [ ] Step A 在空 `vault` 表上插入 `"__vault_bootstrap_in_progress__"`
-- [ ] Step B 依序完成 `rvault.init`、`rvault.unseal`、`ensure_runtime_credentials` 与 `revoke_root_token`
-- [ ] Step B 完成后将 `core_key.root_token` 置为 `None`
-- [ ] Step C 以 `0600` 权限模式写入临时兄弟密钥文件
-- [ ] Step C 在临时兄弟文件落盘后对其执行 `sync_all` 持久化
-- [ ] Step C 通过 `fs::rename` 将临时文件原子替换至目标 `key_path`
-- [ ] Step C 完成 `rename` 后对父目录执行 `fsync`
+- [x] 冷启动在非池化连接上持有 advisory lock `(1297043025, 1229867351)`
+- [x] Step A 在空 `vault` 表上插入 `"__vault_bootstrap_in_progress__"`
+- [x] Step B 依序完成 `rvault.init`、`rvault.unseal`、`ensure_runtime_credentials` 与 `revoke_root_token`
+- [x] Step B 完成后将 `core_key.root_token` 置为 `None`
+- [x] Step C 以 `0600` 权限模式写入临时兄弟密钥文件
+- [x] Step C 在临时兄弟文件落盘后对其执行 `sync_all` 持久化
+- [x] Step C 通过 `fs::rename` 将临时文件原子替换至目标 `key_path`
+- [x] Step C 完成 `rename` 后对父目录执行 `fsync`
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib contract::vault::integration::vault_core::tests::k8s_readiness_bootstrap_two_phase_commit -- --exact` `(new)` 含独占锁受阻时分别触发 lock_timeout 及启动取消，核对未写入且无等待会话。
-- [ ] `source .env.test && cargo test -p mega2 --lib contract::vault::integration::vault_core::tests::k8s_readiness_step_c_atomic_key_file -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib contract::vault::integration::vault_core::tests::k8s_readiness_bootstrap_two_phase_commit -- --exact` `(new)` 含独占锁受阻时分别触发 lock_timeout 及启动取消，核对未写入且无等待会话。
+- [x] `source .env.test && cargo test -p mega2 --lib contract::vault::integration::vault_core::tests::k8s_readiness_step_c_atomic_key_file -- --exact` `(new)`
 
 **Dependencies:** `KRD-03`
 
@@ -29970,6 +29971,18 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-04（2026-12-17 03:57:40 UTC，`CARD_BASE=29bf98653ae2b47ec023e1c075e6590d7fa8cbf4`）。已核对 KRD-03 父链、签名头与末尾 DCO，回填其 SHA。配对版本均为 0.45.12，核对部署计划独占边界及对端 KUI-04 本地进度。Vault 创建入口和显式 reset 使用池的连接选项另建专用 PostgreSQL 连接，按连接池获取时限设置 lock_timeout，使用 (1297043025, 1229867351) 独占锁。服务透传启动令牌，兼容构造使用独立令牌。工作期间检查锁连接存活，正常返回前须确认释放。锁保护空库检查、无跟链排他创建和同步本地 UUID、同事务写入两项声明、初始化和解封、生成运行凭据、撤销根令牌及清空该字段。同目录临时文件写完同步后改名，再同步父目录。首次成功落盘后在原子存储接口中核对并清除本次声明，之后清理本地文件。按拆分边界，本卡未接入持久 committed 标记。遇残留状态拒绝交付，由紧接的 KRD-38 接入 Step D 及崩溃恢复。本卡不单独发布。
+
+VER1 单项通过。外部会话占用实际双键锁，观测本进程被该 PID 阻塞，再取消令牌并确认等待者清零。另一连接配置 1 秒等待上限，超时报错且仍无等待会话。两者均未进入 Step A。释放后重用合规的孤立所有者文件，数据库触发器逐次检查每次写 vault 时都有不同 PID 持锁且进度与匹配的所有者记录同时存在。正常返回运行令牌完整、无根令牌、目标文件存在、无遗留所有者文件，原外部会话可立即再次取锁。初次编译中 sqlx 拒绝动态测试 SQL，已改用绑定参数和固定 SQL。
+
+VER2 单项通过。检查本地标记及密钥权限、重复读取、非法权限与悬空符号链接、拒绝覆盖已存在目标、成品可反序列化及无临时文件残留。Unix 路径使用 fsync，同步顺序由代码审阅确认，未模拟硬件掉电。集成测试另查 CLI 实际落盘的权限、运行令牌与残留文件。更新两份部署指南，合计 98 条相对链接通过，标题层级一致。
+回归通过 vault_core::tests 22 项、vault_storage 4 项、context 25 项、单线程 integration_vault 13 项及 integration_k8s_readiness 2 项。nightly 格式、全目标全特性 Clippy 及双构建通过，零警告。GC-11 自测、三个生产文件差异通过，四个 Rust 文件相对 PLAN_BASE 无新增 allow、ignore 或软跳过。
+
+初审 P2 五项复核。写入或同步本地所有者文件失败会尝试清理。重置前如发现未处理的所有者标记则在清库前拒绝，补测原密钥与旧业务占用行不变。异常权限仍按计划拒绝重用，强制断电后残缺文件须保留现场核查。部署说明补充保全原盘、受控重置、热启动及配置命令也取锁、连接和并发超时要求。旧 refactoring/vault 手册不在写集，本次在部署指南明确禁止仅清空 vault 表。服务外层取消改为由 Vault 阶段自行处理并确认解锁，之后的存储构造继续由启动令牌保护。Unix 新建目录逐层同步上级。指定检查和以上回归、格式、严格 Clippy、双构建、GC-11及链接复核均再通过。
+
+复审后补强标记存储接口。将 reset_all_with_claims 的原事务实现收敛到 reset_all_with_claims_if，显式重置传 None，供 KRD-38 恢复使用的 Some(owner) 在同一事务锁表后重验唯一所有权，避免状态检查与删除之间出现新增业务占用。独立测试传错所有者、正确所有者但已多出其他占用时均拒绝且两表快照一致，仅剩合法标记对时才可清除。最终存储测试为 5 项，其他测试数量不变，上述全部指定门、回归和双构建复跑通过。存储接口在本卡交付，恢复调用在 KRD-38 接入。KRD-38 开工核对中保留挂载权限变化、提交后本地残留、非成对标记及中断实证。历史手册在 KRD-20 写集内同步，配置重置的非目录故障发生在清库前，KRD-39 复核相关用例。
+终审三项 P2 由 Codex 接受并纳入 KRD-38。补测 commands::config::tests::vault_reset_claim_failure_recovery 精确一项通过。仍需验证提交后的残留清理、重置清库后再次中断、Step B 期间取消或锁会话被终止、服务入口实际等锁取消及重置前悬空路径的处理。未将本卡视为可以独立部署的最终协议。 本卡 SHA 由后续提交回填。
+
 KRD-03（2026-12-17 02:56:09 UTC，`CARD_BASE=32b607dc08e578deb52a8fafe903f9864244a87b`）。已核对 KRD-37 父链、签名头与末尾 DCO，回填其 SHA。双仓仍为 0.45.12，隔离 PostgreSQL、Redis、RustFS 和 git-cli 测试栈。VER1、2、3 各一项精确命中。Default 与旧 TOML 缺省均开启迁移，显式 false 生效，已登记合法字段并只报告重启，运行中仍沿用旧配置。全仓核对 DbConfig 构造，测试样本和库夹具显式开启，索引管理连接显式关闭，其余使用默认展开。VER5 精确命中一项。关闭时直接进入只读事务，用只读迁移接口、队列行和现有元数据家族校验，不触发建表或补种子。SeaORM SQL 观测命中迁移表、队列、命名空间和家族身份，无 CREATE 或 INSERT。删除种子后拒启，重新开启自动迁移后可修复。
 
 VER4 一项通过。隔离数据库中用临时登录角色真实拒绝 CREATE TABLE，DDL 事件触发器和不随事务回滚的序列确认能观测到该失败尝试。重置计数后分别启动 HTTP 子进程，冷库、缺历史表、缺最后一项迁移、缺队列种子及缺失表族均以 1 退出，匹配相应原因且标准错误不含测试密码。还原后 OpenAPI 请求成功，SIGTERM 正常退出。各场景均无 DDL 尝试。建表前设置 schema、表与序列默认权限，避免事后更改授权使元数据指纹失效。
@@ -30048,8 +30061,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-01` | `in-progress` / `locally-accepted` | `cd4c907ba1da22dbf87c3274544015e99eee49b7` | PASS (exit=0): tests 4/4; cases 5/5; HTTP_LOCK_OK; MULTI_LOCK_OK; MULTI_SSH_LOCK_OK; SSH_LOCK_OK; HTTP_STOP_OK; MULTI_STOP_OK; SSH_STOP_OK; IMPORT_OK; HUP_OK; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK; FULL_OK; links 237/237 | PASS (P0=0, P1=0, P2=4): sha256:dd2662c2644c623263317a571c43443187dc2b0ae8eca3015e60ffb4faf63896 | PASS (exit=0): docs/refactoring/integration.md; docs/refactoring/storage-events.md; docs/deployment.md; docs/deployment.zh.md; docs/user-guide.md; docs/user-guide.zh.md | 继承 `KRD-17` |
 | `KRD-02` | `in-progress` / `locally-accepted` | `ec1758b6105d1ce7c41f0998041e8a22d1d75d8b` | PASS (exit=0): tests 1/1; cases 13/13; checks 19/19; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 98/98 | PASS (P0=0, P1=0, P2=3): sha256:888c1c3112e0cb2824d7e23300a8b47d8afee126ad2da46b036e5a085ee3230c | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-37` | `in-progress` / `locally-accepted` | `32b607dc08e578deb52a8fafe903f9864244a87b` | PASS (exit=0): tests 2/2; checks 21/21; cases 25/25; tests 1/1; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:638cdcf2c057f6997bb97de5e394cb62c6a14044156e507a003a719ba3a26f3b | `N/A` | 继承 `KRD-17` |
-| `KRD-03` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 5/5; cases 296/296; tests 125/125; checks 12/12; tests 8/8; tests 13/13; tests 1/1; tests 2/2; links 244/244; CONFIG_OK; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:04bbac62892c93fc75f5fab02c48c376a2b982be16e76ea3ada94ec75d36bf24 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; README.md; README.zh.md; config/config.toml; config/config-review.toml | 继承 `KRD-17` |
-| `KRD-04` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-03` | `in-progress` / `locally-accepted` | `29bf98653ae2b47ec023e1c075e6590d7fa8cbf4` | PASS (exit=0): tests 5/5; cases 296/296; tests 125/125; checks 12/12; tests 8/8; tests 13/13; tests 1/1; tests 2/2; links 244/244; CONFIG_OK; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:04bbac62892c93fc75f5fab02c48c376a2b982be16e76ea3ada94ec75d36bf24 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; README.md; README.zh.md; config/config.toml; config/config-review.toml | 继承 `KRD-17` |
+| `KRD-04` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 2/2; tests 22/22; tests 5/5; tests 25/25; tests 13/13; tests 2/2; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK; links 98/98 | PASS (P0=0, P1=0, P2=3): sha256:95d0672a6a9a3f7910933c73fabc6be2057230e5a8c7d15db153bfd186418848 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-38` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-20` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-05` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |

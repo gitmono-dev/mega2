@@ -146,6 +146,16 @@ cargo build --release -p mega2   # 产物 target/release/mega2
 | 对象存储 | 必需，三选一：本地文件系统（`storage_type="local"`，仅单节点）、S3 兼容（默认，RustFS / MinIO / 云 S3）、GCS。经 [`refactoring/orbit.md`](./refactoring/orbit.md) 的 `build_object_storage` 构建。 |
 | Vault | 无外部服务：内嵌 Vault 来自 crates.io `libvault` + [`src/contract/vault/`](../src/contract/vault/)，见 [`refactoring/vault.md`](./refactoring/vault.md)。 |
 
+**Vault 首次初始化**
+
+先用一个副本和独占的可写密钥目录完成首次初始化。Vault 在连接池外单独连接 PostgreSQL，取得会话锁 `(1297043025, 1229867351)` 后检查存储状态。连接和等锁分别受连接池获取时限约束。等锁超时或收到停机信号时不会开始初始化。重置也使用同一把锁，重置会删除数据，不能用作启动重试。
+
+仅当存储和占用记录均为空时，所有者才会持久化随机标识 `core_key.json.owner`，并在数据库中登记。初始化、解封、创建运行令牌并撤销根令牌后，服务以 `0600` 写入同目录临时文件，同步文件，再原子改名为 `core_key.json` 并同步父目录。保留原数据盘和所有者文件，切勿手动删除标记或从空盘接管。已有存储缺少密钥时启动失败，请恢复与数据库匹配的备份。
+
+每次以可写模式打开 Vault 都会取锁，包括热启动、配置命令和关闭自动迁移的副本。请使用直连或会话级连接池，预留额外连接，并按副本并发启动耗时调整 `database.acquire_timeout`。遇到未完成的初始化或不合规的所有者文件时，先停止其他副本并保全密钥目录和数据库，检查原盘、权限和备份。不要只清空 `vault` 表，相关记录还保存在 `vault_create_once`。仅在明确接受数据丢失并完成备份后，才可通过 `config vault reset --force` 执行计划内重置。存在未处理的所有者文件时，重置会拒绝执行。
+
+Kubernetes 部署统一使用 `runAsUser: 10001`、`runAsGroup: 10001` 和 `fsGroup: 10001`。先将完成初始化的密钥安全备份，再规划多副本只读挂载。Secret 的 `defaultMode: 0400` 在 kubelet 应用组权限后可为 `0440`，首次创建密钥必须使用可写目录。
+
 **PostgreSQL 说明：**
 
 - **并发启动迁移**。每个启动迁移的副本在连接池外另开一条 PostgreSQL 连接，持有会话级 advisory lock `(1297043025, 1229867350)`，依次完成迁移、写入队列控制行和元数据表族核验或创建。请为每个同时启动的副本预留一条连接，直连数据库或使用会话级连接池。等锁上限为 `database.acquire_timeout` 秒，超时则启动失败，可待其他副本完成后重试。此限制只作用于等锁连接，不限制迁移 SQL 的执行时间。生产环境同库共享锁，单元测试按当前 schema 隔离，测试连接须保留独立的 `search_path`。
