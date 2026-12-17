@@ -580,3 +580,138 @@ fn k8s_readiness_service_migrate_sigterm_143() {
     }
     rt.block_on(db.close()).unwrap();
 }
+
+#[test]
+fn k8s_readiness_shutdown_budget_slow_drain() {
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    let root = tempfile::tempdir().unwrap();
+    common::write_full_config_with_append(
+        &root.path().join("config.toml"),
+        "[storage_events]\nenabled = true\ninstallation_id = \"k8s-drain\"\nshutdown_grace_seconds = 10\n",
+    );
+    let mut url = Url::parse(&std::env::var("MEGA_DATABASE__DB_URL").unwrap()).unwrap();
+    let database = DatabaseGuard::create(url.as_str());
+    url.set_path(&database.name);
+    let mut init = Process::start(root.path(), url.as_str(), &["service", "init", "--yes"]);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(status) = init.0.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        assert!(Instant::now() < deadline, "owner setup timed out");
+        sleep(Duration::from_millis(30));
+    }
+
+    // Hold the first cleanup DELETE through connection draining and worker join.
+    let rt = &database.runtime;
+    let db = rt.block_on(Database::connect(url.as_str())).unwrap();
+    let lock = rt.block_on(db.begin()).unwrap();
+    rt.block_on(lock.execute_unprepared("LOCK TABLE buck_session IN SHARE MODE"))
+        .unwrap();
+    let addr = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let path = root.path().join("service.log");
+    let log = std::fs::File::create(&path).unwrap();
+    let mut child = Process(
+        Process::command(
+            root.path(),
+            url.as_str(),
+            &[
+                "service",
+                "multi",
+                "http",
+                "--host",
+                "127.0.0.1",
+                "-p",
+                &addr.port().to_string(),
+                "--shutdown-readiness-delay-secs",
+                "3",
+            ],
+        )
+        .env("MEGA_DATABASE__AUTO_MIGRATE", "false")
+        .env("MEGA_LOG__PRINT_STD", "true")
+        .env("MEGA_LOG__WITH_ANSI", "false")
+        .stdout(log.try_clone().unwrap())
+        .stderr(log)
+        .spawn()
+        .unwrap(),
+    );
+
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .pool_max_idle_per_host(0)
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let probe = || client.get(format!("http://{addr}/readyz")).send().ok();
+    child.wait_for(|| probe().filter(|r| r.status().is_success()));
+    child.wait_for(|| {
+        rt.block_on(db.query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT 1 FROM pg_locks WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database())
+             AND relation = 'buck_session'::regclass AND mode = 'RowExclusiveLock' AND NOT granted",
+        ))).unwrap()
+    });
+
+    // 100 Continue proves that the real handler started consuming the still incomplete body.
+    let mut socket = TcpStream::connect(addr).unwrap();
+    socket
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    socket.write_all(b"POST /api/v1/create-entry HTTP/1.1\r\nHost: localhost\r\nExpect: 100-continue\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n").unwrap();
+    let mut reader = BufReader::new(socket);
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert!(line.starts_with("HTTP/1.1 100 "), "body was not admitted");
+    reader.get_mut().write_all(b"{").unwrap();
+
+    let start = Instant::now();
+    let pid = libc::pid_t::try_from(child.0.id()).unwrap();
+    // SAFETY: only signal our own, unreaped child.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    let response = child.wait_for(|| probe().filter(|r| r.status().as_u16() == 503));
+    assert_eq!(response.text().unwrap(), r#"{"status":"draining"}"#);
+    sleep(Duration::from_secs(1));
+    assert_eq!(probe().unwrap().status().as_u16(), 503);
+    sleep(Duration::from_secs(6));
+    assert!(TcpStream::connect(addr).is_err());
+
+    // Finishing the JSON must still yield the normal missing-fields response.
+    reader.get_mut().write_all(b"}").unwrap();
+    let mut rest = String::new();
+    reader.read_to_string(&mut rest).unwrap();
+    assert!(rest.contains("HTTP/1.1 422 "), "in-flight response lost");
+    let captured = || std::fs::read_to_string(&path).unwrap();
+    child.wait_for(|| {
+        captured()
+            .contains("HTTP server stopped gracefully")
+            .then_some(())
+    });
+    sleep(Duration::from_secs(5));
+    assert!(start.elapsed() > Duration::from_secs(10));
+    assert_eq!(child.0.try_wait().unwrap(), None);
+    assert!(!captured().contains("storage_events_shutdown_complete"));
+    rt.block_on(lock.rollback()).unwrap();
+    rt.block_on(db.close()).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        if let Some(status) = child.0.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        assert!(Instant::now() < deadline, "cleanup timed out");
+        sleep(Duration::from_millis(50));
+    }
+    let log = captured();
+    let drained = log.find("HTTP server stopped gracefully").unwrap();
+    let joined = log.find("Cleanup task stopped successfully").unwrap();
+    let receipt = log.find("storage_events_shutdown_complete").unwrap();
+    assert!(drained < joined && joined < receipt);
+    assert_eq!(log.matches("storage_events_shutdown_complete").count(), 1);
+    assert!(!log.contains("child did not stop within the grace"));
+    assert!(start.elapsed() < Duration::from_secs(88));
+}

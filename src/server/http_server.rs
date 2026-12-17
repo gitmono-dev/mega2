@@ -604,6 +604,25 @@ fn spawn_authz_sync_task(
 /// server. Matches the cleanup-task timeout idiom.
 const SERVER_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
+const AUTHZ_SYNC_SHUTDOWN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+const WORKER_JOIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+const SHUTDOWN_SLACK: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Worker joins run concurrently, but follow authz sync and connection draining.
+pub(crate) fn http_shutdown_grace_budget(
+    config: &Config,
+    readiness_delay: std::time::Duration,
+) -> std::time::Duration {
+    readiness_delay
+        .saturating_add(AUTHZ_SYNC_SHUTDOWN_TIMEOUT)
+        .saturating_add(SERVER_DRAIN_TIMEOUT)
+        .saturating_add(WORKER_JOIN_TIMEOUT)
+        .saturating_add(std::time::Duration::from_secs(
+            config.storage_events.shutdown_grace_seconds,
+        ))
+        .saturating_add(SHUTDOWN_SLACK)
+}
+
 async fn prepare_http(
     ctx: AppContext,
     options: CommonHttpOptions,
@@ -775,7 +794,7 @@ pub async fn start_http_with_readiness_delay(
     tracing::info!("Broadcasting shutdown signal to all tasks...");
     broadcast_shutdown(&shutdown_token, &notification_shutdown);
     if let Some(mut handle) = authz_sync_handle
-        && tokio::time::timeout(std::time::Duration::from_secs(10), &mut handle)
+        && tokio::time::timeout(AUTHZ_SYNC_SHUTDOWN_TIMEOUT, &mut handle)
             .await
             .is_err()
     {
@@ -817,7 +836,7 @@ pub async fn start_http_with_readiness_delay(
     ) = tokio::join!(
         async {
             if let Some(handle) = cleanup_handle {
-                match tokio::time::timeout(std::time::Duration::from_secs(30), handle).await {
+                match tokio::time::timeout(WORKER_JOIN_TIMEOUT, handle).await {
                     Ok(Ok(_)) => {
                         tracing::info!("Cleanup task stopped successfully");
                         Ok(())
@@ -844,7 +863,7 @@ pub async fn start_http_with_readiness_delay(
         },
         async {
             if let Some(handle) = artifact_gc_handle {
-                match tokio::time::timeout(std::time::Duration::from_secs(30), handle).await {
+                match tokio::time::timeout(WORKER_JOIN_TIMEOUT, handle).await {
                     Ok(Ok(_)) => {
                         tracing::info!("artifact_objects GC task stopped successfully");
                         Ok(())
@@ -866,7 +885,7 @@ pub async fn start_http_with_readiness_delay(
         },
         async {
             if let Some(handle) = view_worker_handle {
-                match tokio::time::timeout(std::time::Duration::from_secs(30), handle).await {
+                match tokio::time::timeout(WORKER_JOIN_TIMEOUT, handle).await {
                     Ok(Ok(_)) => {
                         tracing::info!("view projection worker stopped successfully");
                         Ok(())
@@ -888,7 +907,7 @@ pub async fn start_http_with_readiness_delay(
         },
         async {
             if let Some(mut handle) = chunk_map_retention_handle {
-                match tokio::time::timeout(std::time::Duration::from_secs(30), &mut handle).await {
+                match tokio::time::timeout(WORKER_JOIN_TIMEOUT, &mut handle).await {
                     Ok(Ok(())) => Ok(()),
                     Ok(Err(error)) => {
                         tracing::error!(%error,"chunk-map retention task panicked");
@@ -1629,6 +1648,33 @@ pub(crate) mod tests {
             tests::test_storage_with_config,
         },
     };
+
+    #[test]
+    fn k8s_readiness_grace_budget_sum() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = isolated_config(root.path());
+        assert_eq!(config.storage_events.shutdown_grace_seconds, 5);
+        assert_eq!(
+            http_shutdown_grace_budget(&config, Duration::ZERO),
+            Duration::from_secs(80)
+        );
+        assert_eq!(
+            http_shutdown_grace_budget(&config, Duration::from_secs(5)),
+            Duration::from_secs(85)
+        );
+        for grace in [0, 1, 5, 10] {
+            config.storage_events.shutdown_grace_seconds = grace;
+            let delay = Duration::from_millis(1500);
+            assert_eq!(
+                http_shutdown_grace_budget(&config, delay),
+                delay + Duration::from_secs(75 + grace)
+            );
+        }
+        assert_eq!(
+            http_shutdown_grace_budget(&config, Duration::MAX),
+            Duration::MAX
+        );
+    }
 
     struct RoundDropFlag(Arc<AtomicBool>);
 
