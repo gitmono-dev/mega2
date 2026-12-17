@@ -251,6 +251,8 @@ mega2 --config /etc/mega2/config.toml service migrate
 - 在 `trunk` 和 `review` 部署中，将存活探针指向 `GET /healthz`。它返回 `200 {"status":"alive"}`，不访问 PostgreSQL 或 Redis。
 - 将就绪探针指向 `GET /readyz`，建议将 Kubernetes 的 `timeoutSeconds` 设为 `3` 或更长。服务最多用两秒获取连接并检查 PostgreSQL，成功返回 `200 {"status":"ready"}`，失败或超时返回 `503 {"status":"unavailable"}`。数据库故障时可摘除流量，避免仅因数据库不可达而重启容器。
 - 两条探针都允许匿名访问，不要发送机器人断言头。伪造的断言会返回 `401`。原有 `GET /api/v1/status` 仍返回静态结果，Compose 的 `GET /api/openapi.json` 检查文档端点。
+- 就绪检查与业务请求共用数据库连接池。请勿通过公网 Ingress 转发探针。连接池持续饱和可能导致多个副本同时被摘除。可从 `periodSeconds: 2`、`failureThreshold: 2` 开始，按集群实际摘流耗时调整，排障时结合 kubelet 事件、连接池与数据库状态。
+- `service http` 和 `service multi` 支持 `--shutdown-readiness-delay-secs`，优先于 `MEGA_SHUTDOWN_READINESS_DELAY_SECS`，默认 `0`，单位为秒。Kubernetes 建议从 `5` 开始。收到停机信号后，服务在这段时间保持监听，`GET /readyz` 立即返回 `503 {"status":"draining"}`，`GET /healthz` 仍返回 `200`。延迟结束后停止接收新连接并排空现有请求。请为连续探测失败和端点变更传播留出时间，并将延迟计入 Pod 的停机宽限期。
 - 日志：`mega_cache()/logs` 下的小时滚动文件（`log.print_std=true` 时走 stdout，compose 栈即如此）。
 - API 目录：Swagger UI `/swagger-ui`、OpenAPI JSON `/api/openapi.json`。
 - 栈级冒烟：`scripts/git_protocol_smoke_storage_only.sh`（Git 协议）与 `scripts/api_write_smoke_storage_only.sh`（API 写 → Git 可见性），用法见 [`deploy-trunk.md`](./deploy-trunk.md) §8.1；OCI 冒烟 `scripts/oci_smoke_storage_only.sh`（[`deploy-trunk.md`](./deploy-trunk.md) §10.2）。

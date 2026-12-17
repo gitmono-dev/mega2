@@ -99,6 +99,8 @@ docker compose -f macos-orbstack-storage-only-compose.yml down -v   # 或 linux-
 
 `GET /healthz` 检查进程存活，`GET /readyz` 检查 PostgreSQL 是否可用。两者均可匿名访问。超时与状态码见[部署指南](docs/deployment.zh.md)。
 
+`service http` 和 `service multi` 可用 `--shutdown-readiness-delay-secs` 或 `MEGA_SHUTDOWN_READINESS_DELAY_SECS` 设置停机前的摘流窗口。默认 `0` 秒，Kubernetes 推荐 `5` 秒。窗口内 `/readyz` 返回 `503`，`/healthz` 仍返回 `200`。
+
 ## 贡献
 
 大改动按以下流程推进：

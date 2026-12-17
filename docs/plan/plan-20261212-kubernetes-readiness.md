@@ -85,12 +85,13 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-06 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-40 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
 | 时间 | 触发 | 变更内容 | 原卡 → 新卡 | 受影响的引用 |
 |---|---|---|---|---|
+| `2026-12-17 10:27:00 UTC` | KRD-40 本地验收 | `service http`/`multi` 预排空延迟参数与开放监听 `503 draining`。 | KRD-40 | 实施证据、状态与索引 |
 | `2026-12-17 09:48:25 UTC` | KRD-06 本地验收 | 顶层 `/healthz` 与 `/readyz` 探针及脱敏鉴权隔离。 | KRD-06 | 实施证据、状态与索引 |
 | `2026-12-17 09:08:23 UTC` | KRD-23 本地验收 | `mega2 service migrate` 绕过 `auto_migrate=false` 与 `SIGTERM` `143`。 | KRD-23 | 实施证据、状态与索引 |
 | `2026-12-17 08:37:58 UTC` | KRD-39 本地验收 | `context/mod.rs`、`commands/config.rs` 与 Vault CLI 密钥路径优先级全接线。 | KRD-39 | 实施证据、状态与索引 |
@@ -3058,7 +3059,7 @@ EOF
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** **自 `KRD-06` 拆出（G-03 单谓词拆分）。** 承接预排空就绪摘流延迟窗口控制：保留已有 `start_http` 公开函数签名向后兼容（默认延迟 `0` 委托新增的 `start_http_with_readiness_delay(ctx, options, delay)`），分别在 `src/commands/service/http.rs` 与 `src/commands/service/multi.rs` 添加 `--shutdown-readiness-delay-secs`（对应 env `MEGA_SHUTDOWN_READINESS_DELAY_SECS`，默认 `0`，K8s 文档推荐 `5`）。触发停机信号后，HTTP 监听器在 `delay` 秒期间继续保持开放接受连接以便探针实时读回 `GET /readyz` `503 { "status": "draining" }`，窗口期满后再通知 `axum::serve` 开始优雅排空。 在 `src/config/validate.rs` 将 `MEGA_SHUTDOWN_READINESS_DELAY_SECS` 登记为运行时变量。
 
@@ -3072,19 +3073,19 @@ EOF
 
 **Acceptance criteria:**
 
-- [ ] `start_http` 签名保持向后兼容（以默认 `0` 延迟委托 `start_http_with_readiness_delay`）
-- [ ] `service http` 支持 `--shutdown-readiness-delay-secs` 命令行参数（默认 `0`）
-- [ ] `service multi` 支持 `--shutdown-readiness-delay-secs` 命令行参数（默认 `0`）
-- [ ] `MEGA_SHUTDOWN_READINESS_DELAY_SECS` 环境变量可为服务配置预排空延迟秒数
-- [ ] 严格配置诊断对合法的 `MEGA_SHUTDOWN_READINESS_DELAY_SECS` 不报未知字段
-- [ ] 预排空延迟窗口期间 HTTP 监听器持续保持开放接收探测请求
-- [ ] 预排空延迟窗口期间 `GET /readyz` 稳定返回 HTTP `503`（`draining`）
+- [x] `start_http` 签名保持向后兼容（以默认 `0` 延迟委托 `start_http_with_readiness_delay`）
+- [x] `service http` 支持 `--shutdown-readiness-delay-secs` 命令行参数（默认 `0`）
+- [x] `service multi` 支持 `--shutdown-readiness-delay-secs` 命令行参数（默认 `0`）
+- [x] `MEGA_SHUTDOWN_READINESS_DELAY_SECS` 环境变量可为服务配置预排空延迟秒数
+- [x] 严格配置诊断对合法的 `MEGA_SHUTDOWN_READINESS_DELAY_SECS` 不报未知字段
+- [x] 预排空延迟窗口期间 HTTP 监听器持续保持开放接收探测请求
+- [x] 预排空延迟窗口期间 `GET /readyz` 稳定返回 HTTP `503`（`draining`）
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib server::health::tests::k8s_readiness_readyz_draining_503 -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib commands::service::http::tests::k8s_readiness_shutdown_readiness_delay_flag -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib config::validate::tests::k8s_readiness_draining_env_recognized -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib server::health::tests::k8s_readiness_readyz_draining_503 -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib commands::service::http::tests::k8s_readiness_shutdown_readiness_delay_flag -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib config::validate::tests::k8s_readiness_draining_env_recognized -- --exact` `(new)`
 
 Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 - `docs/deployment.md` & `docs/deployment.zh.md`: document `--shutdown-readiness-delay-secs` (recommended `5`) and `/healthz` / `/readyz` draining behavior.
@@ -30338,6 +30339,12 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-40（2026-12-17 10:27:00 UTC，`CARD_BASE=944b3a5300c123ef382146aa8e998029bbca77b6`）。已核对 KRD-06 父链、签名头与末尾 DCO，回填其 SHA。start_http 保持原签名和零延迟默认值，service http 与 multi 共用无符号整秒解析，优先级为 CLI、MEGA_SHUTDOWN_READINESS_DELAY_SECS、0。严格校验识别该变量，拼写错误仍会告警。排空时先取消共享令牌，在原任务持续轮询服务器至延迟届满或提前返回，再执行原有停机流程。就绪检查优先处理取消，含已在等待连接的请求。KRD-06 的运维建议已同步至部署指南和 README，建议不经公网代理探针并设置连续失败阈值。中英配对检查与 182 条链接通过。此未发布中间态的 multi 仍有外层 10 秒限制，KRD-07 紧接着按完整串行预算替换。
+三项精确单测均通过，真实 TCP 监听器在借满数据库连接后仍接受三次新连接返回 503 draining，存活 200，窗口结束后拒绝连接。两份样例配置设置环境变量为 5 并执行 config validate --deny-warnings 均通过，默认样例基础校验也通过。cli::tests 12、commands:: 129、server::health 2、server::http_server 44、config::validate 112 项通过。
+cargo build --release -p mega2 通过。在两个隔离临时库分别启动 trunk 的 service http（环境 5、CLI 2）和 review 的 service multi（环境 2），检查 /healthz、/readyz、/api/v1/status 正常。OpenAPI 路径数与摘要同 KRD-06，trunk 37、888d01866f109dd1de9ee593e832432e0eac15b7e116cf67e06b1e704cffbd02，review 98、37dab9cf4575d2e3732ea94490633a845e972e15ef44c4bc82b55722eb030f97。review 使用一次性夹具，MEGA2_GIT_SMOKE_PUSH=1、MEGA2_GIT_SMOKE_LFS=1 下 scripts/git_protocol_smoke.sh 全部 10 项通过，含 PASS: HTTP LFS push and clone。SIGTERM 后两种模式各取得 15 对新连接的 503 draining 与 200 alive，覆盖 0.001 至 1.500 和 1.565 秒，分别 2.039 和 2.054 秒退出 0，端口关闭且两库清理。
+api:: 共 632 项，631 passed、0 failed，1 项原有容量浸泡测试忽略，未改条件。GC-11、nightly 格式、严格 Clippy 与两项构建均通过。
+Codex 接受三项 P2。KRD-07 落地前不得发布，届时须以真实 multi 入口验证非零延迟和停机预算。保留一项预检限制，config validate 识别该保留变量但不校验值，无 CLI 覆盖时非法值在服务解析阶段报错退出，部署须确保其为合法无符号整秒。组合树全量测试仍归 KRD-17。 本卡 SHA 由后续提交回填。
+
 KRD-06（2026-12-17 09:48:25 UTC，`CARD_BASE=fb02c7ec255d52635f3f3953a952c06580912560`）。已核对 KRD-23 父链、签名头与末尾 DCO，回填其 SHA。两种路由都在 Git catch-all 之前、Cedar 子路由之外绑定匿名探针，保留最外层 bot_assertion_guard。CommonHttpOptions 对照父提交原样不动。存活处理器无需 state，就绪处理器用当前存储的数据库连接池，在两秒总预算内执行 PostgreSQL ping，失败或超时固定返回 503 与 unavailable，探针不记录底层错误。首轮编译发现 Storage 没有直接 base() 入口，改用既有 mono_storage().base.connection。两份双语指南说明状态、探针超时与原静态接口边界，标题结构相同，182 条相对链接通过。
 三项指定单测均精确命中。真实应用路由在 trunk 与 review 均禁用 Git 匿名访问，启用机器人校验与 Cedar enforce。借满连接后存活仍在一秒内成功，就绪在两秒超时后三秒内返回 503，释放后恢复 200，连接池关闭后仍存活但不就绪，Redis 对照监听器未收到连接。逐次精确比对响应 JSON、类型及状态，两个路径伪造断言均 401。另在原路由验证两种形态的静态 /api/v1/status 仍为 200、application/json 和原正文。
 cargo build --release -p mega2 通过。以 release 二进制分别在临时库、目录及环回端口启动 trunk 与 review，存活与就绪均 200，静态状态正文未变。内存读取 /api/openapi.json，只记录路径数与摘要。trunk 37 条、SHA-256 888d01866f109dd1de9ee593e832432e0eac15b7e116cf67e06b1e704cffbd02，review 98 条、SHA-256 37dab9cf4575d2e3732ea94490633a845e972e15ef44c4bc82b55722eb030f97。review 临时库用一次性夹具启用 MEGA2_GIT_SMOKE_PUSH=1 和 MEGA2_GIT_SMOKE_LFS=1 跑 scripts/git_protocol_smoke.sh，10 passed、0 failed，含 PASS: HTTP LFS push and clone。两进程 SIGTERM 退出 0，核验两库均删除。
@@ -30499,8 +30506,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-05` | `in-progress` / `locally-accepted` | `e4d09e4ecf75a70bc44bfd9cd3ea83b22b42c3e8` | PASS (exit=0): tests 1/1; tests 1/1; tests 1/1; tests 1/1; tests 299/299; tests 19/19; checks 2/2; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 165/165 | PASS (P0=0, P1=0, P2=2): sha256:ba863a2fc933cd70e7a13b1446e4e194ccec5d3974b6deaed7c0bc16b833b74e | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; config/config.toml; config/config-review.toml | 继承 `KRD-17` |
 | `KRD-39` | `in-progress` / `locally-accepted` | `94197cd51659460dc4a304822a34ad4ecec3832b` | PASS (exit=0): tests 1/1; tests 1/1; tests 35/35; tests 25/25; tests 25/25; tests 20/20; tests 2/2; checks 9/9; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 3/3 | PASS (P0=0, P1=0, P2=0): sha256:64751bc5d6759112a07020a18da2f3a14e10691c9b626f0ff38ef2e47c7318dd | PASS (exit=0): docs/refactoring/vault.md | 继承 `KRD-17` |
 | `KRD-23` | `in-progress` / `locally-accepted` | `fb02c7ec255d52635f3f3953a952c06580912560` | PASS (exit=0): tests 1/1; tests 1/1; tests 1/1; tests 12/12; tests 128/128; tests 17/17; tests 21/21; tests 8/8; tests 3/3; checks 3/3; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 189/189 | PASS (P0=0, P1=0, P2=0): sha256:17d9f887daaa5e92934311d2743a0b996682950db3a3a8ce1a5e957520c491c9 | PASS (exit=0): docs/refactoring/integration.md; docs/deployment.md; docs/deployment.zh.md; README.md; README.zh.md | 继承 `KRD-17` |
-| `KRD-06` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 1/1; tests 1/1; tests 1/1; tests 44/44; tests 8/8; tests 631/631; checks 10/10; checks 2/2; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 182/182 | PASS (P0=0, P1=0, P2=2): sha256:0ee22fb5006c3fe0fdf2bc483e300ed1d0045671628a98ca165ce6175829e6c2 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; README.md; README.zh.md | 继承 `KRD-17` |
-| `KRD-40` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-06` | `in-progress` / `locally-accepted` | `944b3a5300c123ef382146aa8e998029bbca77b6` | PASS (exit=0): tests 1/1; tests 1/1; tests 1/1; tests 44/44; tests 8/8; tests 631/631; checks 10/10; checks 2/2; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 182/182 | PASS (P0=0, P1=0, P2=2): sha256:0ee22fb5006c3fe0fdf2bc483e300ed1d0045671628a98ca165ce6175829e6c2 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; README.md; README.zh.md | 继承 `KRD-17` |
+| `KRD-40` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 1/1; tests 1/1; tests 1/1; tests 12/12; tests 129/129; tests 2/2; tests 44/44; tests 112/112; tests 631/631; checks 10/10; checks 2/2; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 182/182 | PASS (P0=0, P1=0, P2=3): sha256:f85d59af44f39ad1a7f76a98cc7a12fd1476d4b3b3a4b04c989fb33732741a31 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; README.md; README.zh.md | 继承 `KRD-17` |
 | `KRD-07` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-08` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
 | `KRD-09` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |

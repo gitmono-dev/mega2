@@ -35,6 +35,7 @@ const RESERVED_MEGA_ENV_VARS: &[&str] = &[
     "MEGA_PROFILE",
     "MEGA_BASE_DIR",
     "MEGA_CACHE_DIR",
+    "MEGA_SHUTDOWN_READINESS_DELAY_SECS",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2677,6 +2678,17 @@ pub(crate) fn known_fields(path: &str) -> Option<&'static [&'static str]> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn k8s_readiness_draining_env_recognized() {
+        let recognized = "MEGA_SHUTDOWN_READINESS_DELAY_SECS";
+        let typo = "MEGA_SHUTDOWN_READINESS_DELAY_SEC";
+        assert!(unconsumed_environment_fields_from_keys([recognized]).is_empty());
+        assert_eq!(
+            unconsumed_environment_fields_from_keys([recognized, typo]).len(),
+            1
+        );
+    }
+
     #[test]
     fn k8s_readiness_auto_migrate_known_field() {
         let fields = super::known_fields("database").unwrap();

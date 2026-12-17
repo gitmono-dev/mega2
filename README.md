@@ -99,6 +99,8 @@ Run `mega2 --config /etc/mega2/config.toml service migrate` with the migration r
 
 Use `GET /healthz` for liveness and `GET /readyz` to check PostgreSQL availability. Both allow anonymous requests. See the [deployment guide](docs/deployment.md) for timeouts and status codes.
 
+For `service http` and `service multi`, set `--shutdown-readiness-delay-secs` or `MEGA_SHUTDOWN_READINESS_DELAY_SECS` to give the cluster time to stop routing traffic. The default is `0` seconds. We recommend `5` seconds on Kubernetes. During this interval `/readyz` returns `503` and `/healthz` still returns `200`.
+
 ## Contributing
 
 For a large change, follow this process:

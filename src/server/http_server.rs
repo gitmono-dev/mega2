@@ -677,6 +677,31 @@ async fn prepare_http(
 }
 
 pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResult {
+    start_http_with_readiness_delay(ctx, options, std::time::Duration::ZERO).await
+}
+
+// Keep polling Serve until the readiness delay expires. Sleeping without
+// polling it would leave the port bound but unable to answer new probes.
+pub(super) async fn begin_drain(
+    server: Pin<&mut impl Future<Output = std::io::Result<()>>>,
+    shutdown: &CancellationToken,
+    delay: std::time::Duration,
+) -> Option<std::io::Result<()>> {
+    shutdown.cancel();
+    if delay.is_zero() {
+        return None;
+    }
+    tokio::select! {
+        result = server => Some(result),
+        _ = tokio::time::sleep(delay) => None,
+    }
+}
+
+pub async fn start_http_with_readiness_delay(
+    ctx: AppContext,
+    options: CommonHttpOptions,
+    readiness_delay: std::time::Duration,
+) -> MegaResult {
     #[cfg(unix)]
     let terminate = termination_signal(tokio::signal::unix::SignalKind::terminate())?;
     #[cfg(not(unix))]
@@ -731,11 +756,12 @@ pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResu
     // The select arm below can complete the Serve future when the server
     // stops on its own; polling a completed future again would panic, so the
     // bounded finish reuses the stored result.
-    let mut server_stopped: Option<std::io::Result<()>> = None;
+    let server_stopped;
 
     tokio::select! {
         _ = service_shutdown(&shutdown_context.service_shutdown, terminate) => {
-            tracing::info!("Received shutdown signal, starting graceful shutdown...");
+            tracing::info!(?readiness_delay, "Received shutdown signal, starting graceful shutdown...");
+            server_stopped = begin_drain(server.as_mut(), &shutdown_context.service_shutdown, readiness_delay).await;
         }
         result = server.as_mut() => {
             if let Err(e) = &result {
@@ -1114,7 +1140,7 @@ pub async fn app(ctx: AppContext, host: String, port: u16) -> Result<Router, Meg
                 storage_only_api_v1(config.as_ref()).with_state(api_state.clone()),
             )
             .route("/healthz", axum::routing::get(health::live))
-            .route("/readyz", axum::routing::get(health::ready))
+            .route("/readyz", health::readiness(ctx.service_shutdown))
             .route("/{*path}", protocol_route())
             .layer(
                 ServiceBuilder::new()
@@ -1139,7 +1165,7 @@ pub async fn app(ctx: AppContext, host: String, port: u16) -> Result<Router, Meg
                     )),
             )
             .route("/healthz", axum::routing::get(health::live))
-            .route("/readyz", axum::routing::get(health::ready))
+            .route("/readyz", health::readiness(ctx.service_shutdown))
             .route("/{*path}", protocol_route())
             .layer(ServiceBuilder::new().layer(session_layer).layer(cors))
             .layer(TraceLayer::new_for_http().make_span_with(trace_context::http_request_span))
@@ -3738,10 +3764,18 @@ pub(crate) mod tests {
     pub(crate) async fn probe_app(
         policy: PushPolicy,
     ) -> (tempfile::TempDir, Router, Storage, std::net::TcpListener) {
+        probe_app_with_shutdown(policy, CancellationToken::new()).await
+    }
+
+    pub(crate) async fn probe_app_with_shutdown(
+        policy: PushPolicy,
+        shutdown: CancellationToken,
+    ) -> (tempfile::TempDir, Router, Storage, std::net::TcpListener) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("redis://{}", listener.local_addr().unwrap());
-        let (dir, app, storage) = guard_app(policy, true, "enforce", false, Some(url)).await;
+        let (dir, app, storage) =
+            guard_app(policy, true, "enforce", false, Some((url, shutdown))).await;
         (dir, app, storage, listener)
     }
 
@@ -3766,7 +3800,7 @@ pub(crate) mod tests {
         bot_auth_enabled: bool,
         cedar_enforcement: &str,
         traces_enabled: bool,
-        probe_redis: Option<String>,
+        probe: Option<(String, CancellationToken)>,
     ) -> (tempfile::TempDir, Router, Storage) {
         use tokio_util::sync::CancellationToken;
 
@@ -3800,7 +3834,7 @@ pub(crate) mod tests {
                 ..OAuthConfig::default()
             });
         }
-        if probe_redis.is_some() {
+        if probe.is_some() {
             config.git.anonymous_access = false;
             if push_policy == PushPolicy::Trunk {
                 config.git.push_auth = Some(PushAuth::Token);
@@ -3824,6 +3858,10 @@ pub(crate) mod tests {
             storage_event_emitter: StorageEventEmitter::disabled(),
         };
 
+        let (probe_redis, service_shutdown) = match probe {
+            Some((url, token)) => (Some(url), token),
+            None => (None, CancellationToken::new()),
+        };
         let redis_url = probe_redis.unwrap_or_else(|| {
             std::env::var("MEGA_REDIS__URL")
                 .unwrap_or_else(|_| "redis://127.0.0.1:16379".to_owned())
@@ -3846,7 +3884,7 @@ pub(crate) mod tests {
             config_handle,
             connection,
             notification_shutdown: CancellationToken::new(),
-            service_shutdown: CancellationToken::new(),
+            service_shutdown,
             entity_store,
             github_sync_worker: None,
         };

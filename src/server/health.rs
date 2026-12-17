@@ -5,6 +5,7 @@ use std::time::Duration;
 use axum::{Json, extract::State, http::StatusCode};
 use serde::Serialize;
 use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 
 use crate::api::MonoApiServiceState;
 
@@ -17,9 +18,26 @@ pub(super) async fn live() -> Json<Probe> {
     Json(Probe { status: "alive" })
 }
 
-pub(super) async fn ready(State(state): State<MonoApiServiceState>) -> (StatusCode, Json<Probe>) {
+pub(super) fn readiness(
+    shutdown: CancellationToken,
+) -> axum::routing::MethodRouter<MonoApiServiceState> {
+    axum::routing::get(move |state| ready(state, shutdown))
+}
+
+async fn ready(
+    State(state): State<MonoApiServiceState>,
+    shutdown: CancellationToken,
+) -> (StatusCode, Json<Probe>) {
     let db = &state.storage.mono_storage().base.connection;
-    match timeout(Duration::from_secs(2), db.ping()).await {
+    let result = tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(Probe { status: "draining" }),
+        ),
+        result = timeout(Duration::from_secs(2), db.ping()) => result,
+    };
+    match result {
         Ok(Ok(())) => (StatusCode::OK, Json(Probe { status: "ready" })),
         _ => (
             StatusCode::SERVICE_UNAVAILABLE,
@@ -104,5 +122,72 @@ mod tests {
                 std::io::ErrorKind::WouldBlock
             );
         }
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_readyz_draining_503() {
+        use crate::server::http_server::{begin_drain, tests::probe_app_with_shutdown};
+
+        let token = CancellationToken::new();
+        let (_dir, router, storage, _redis) =
+            probe_app_with_shutdown(PushPolicy::Trunk, token.clone()).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let stop = CancellationToken::new();
+        let start = stop.clone();
+        let server = tokio::spawn(async move {
+            let serve = axum::serve(listener, router).into_future();
+            tokio::pin!(serve);
+            tokio::select! {
+                result = serve.as_mut() => panic!("server stopped early: {result:?}"),
+                _ = start.cancelled() => {}
+            }
+            assert!(
+                begin_drain(serve.as_mut(), &token, Duration::from_secs(2))
+                    .await
+                    .is_none()
+            );
+        });
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .pool_max_idle_per_host(0)
+            .timeout(Duration::from_secs(1))
+            .build()
+            .unwrap();
+        let ready = format!("http://{addr}/readyz");
+        assert_eq!(
+            client.get(&ready).send().await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        let db = &storage.mono_storage().base.connection;
+        let pool = db.get_postgres_connection_pool();
+        let mut held = Vec::new();
+        for _ in 0..pool.options().get_max_connections() {
+            held.push(pool.acquire().await.unwrap());
+        }
+        let started = Instant::now();
+        stop.cancel();
+        for _ in 0..3 {
+            let response = client.get(&ready).send().await.unwrap();
+            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+            assert_eq!(response.text().await.unwrap(), r#"{"status":"draining"}"#);
+            tokio::time::sleep(Duration::from_millis(150)).await;
+        }
+        assert_eq!(
+            client
+                .get(format!("http://{addr}/healthz"))
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+        timeout(Duration::from_secs(3), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(started.elapsed() >= Duration::from_secs(2));
+        assert!(tokio::net::TcpStream::connect(addr).await.is_err());
     }
 }

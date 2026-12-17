@@ -47,6 +47,7 @@ pub fn cli() -> Command {
     StartOptions::augment_args_for_update(
         Command::new("multi").about("Start multiple server by given params"),
     )
+    .arg(super::http::readiness_delay_arg())
 }
 
 pub(crate) async fn exec(ctx: AppContext, args: &ArgMatches) -> MegaResult {
@@ -66,8 +67,10 @@ pub(crate) async fn exec(ctx: AppContext, args: &ArgMatches) -> MegaResult {
     let service_shutdown = ctx.service_shutdown.clone();
     let context_clone = ctx.clone();
     let http = server_matchers.http.clone();
-    let http_server =
-        tokio::spawn(async move { http_server::start_http(context_clone, http).await });
+    let delay = super::http::readiness_delay(args)?;
+    let http_server = tokio::spawn(async move {
+        http_server::start_http_with_readiness_delay(context_clone, http, delay).await
+    });
 
     let mut ssh_bound = None;
     let ssh_server = if service_type.contains(&StartCommand::Ssh) {
