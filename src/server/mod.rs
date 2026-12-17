@@ -1,5 +1,6 @@
 use clap::Args;
 
+pub mod health;
 pub mod http_server;
 pub mod ssh_server;
 pub mod trace_context;

@@ -248,7 +248,9 @@ See the [traces protocol](./refactoring/traces.md) for fixed protocol limits and
 
 ## 7. Observability
 
-- Health: `GET /api/v1/status`; the compose healthcheck uses `GET /api/openapi.json`.
+- For both `trunk` and `review` deployments, point the liveness probe at `GET /healthz`. It returns `200 {"status":"alive"}` without contacting PostgreSQL or Redis.
+- Point the readiness probe at `GET /readyz` and set Kubernetes `timeoutSeconds` to at least `3`. The service allows two seconds in total to acquire a connection and check PostgreSQL. It returns `200 {"status":"ready"}` on success or `503 {"status":"unavailable"}` on failure or timeout. A database outage can then take a replica out of service without triggering a container restart.
+- Both probes accept anonymous requests. Omit the bot assertion header. A forged assertion returns `401`. The existing `GET /api/v1/status` still returns a static response. The Compose `GET /api/openapi.json` check targets the documentation endpoint.
 - Logs: hourly rolling files under `mega_cache()/logs` (stdout when `log.print_std=true`, as in the compose stack).
 - API catalog: Swagger UI `/swagger-ui`, OpenAPI JSON `/api/openapi.json`.
 - Stack-level smoke: `scripts/git_protocol_smoke_storage_only.sh` (Git protocol) and `scripts/api_write_smoke_storage_only.sh` (API write → Git visibility), Run the smoke scripts from the repository root after bringing up the stack; OCI coverage is included in the deployment stack when enabled.

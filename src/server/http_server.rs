@@ -68,7 +68,7 @@ use crate::{
         },
         storage::Storage,
     },
-    server::{CommonHttpOptions, trace_context},
+    server::{CommonHttpOptions, health, trace_context},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1113,6 +1113,8 @@ pub async fn app(ctx: AppContext, host: String, port: u16) -> Result<Router, Meg
                 "/api/v1",
                 storage_only_api_v1(config.as_ref()).with_state(api_state.clone()),
             )
+            .route("/healthz", axum::routing::get(health::live))
+            .route("/readyz", axum::routing::get(health::ready))
             .route("/{*path}", protocol_route())
             .layer(
                 ServiceBuilder::new()
@@ -1136,6 +1138,8 @@ pub async fn app(ctx: AppContext, host: String, port: u16) -> Result<Router, Meg
                         cedar_guard,
                     )),
             )
+            .route("/healthz", axum::routing::get(health::live))
+            .route("/readyz", axum::routing::get(health::ready))
             .route("/{*path}", protocol_route())
             .layer(ServiceBuilder::new().layer(session_layer).layer(cors))
             .layer(TraceLayer::new_for_http().make_span_with(trace_context::http_request_span))
@@ -1575,7 +1579,7 @@ fn reject_view_route(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::{
         sync::{
             Arc,
@@ -3731,11 +3735,38 @@ mod tests {
     // SPB-10: global outermost bot_assertion_guard & 28-route allowlist
     // ------------------------------------------------------------------
 
-    async fn bot_guard_app(
+    pub(crate) async fn probe_app(
+        policy: PushPolicy,
+    ) -> (tempfile::TempDir, Router, Storage, std::net::TcpListener) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("redis://{}", listener.local_addr().unwrap());
+        let (dir, app, storage) = guard_app(policy, true, "enforce", false, Some(url)).await;
+        (dir, app, storage, listener)
+    }
+
+    pub(crate) async fn bot_guard_app(
         push_policy: PushPolicy,
         bot_auth_enabled: bool,
         cedar_enforcement: &str,
         traces_enabled: bool,
+    ) -> (tempfile::TempDir, Router, Storage) {
+        guard_app(
+            push_policy,
+            bot_auth_enabled,
+            cedar_enforcement,
+            traces_enabled,
+            None,
+        )
+        .await
+    }
+
+    async fn guard_app(
+        push_policy: PushPolicy,
+        bot_auth_enabled: bool,
+        cedar_enforcement: &str,
+        traces_enabled: bool,
+        probe_redis: Option<String>,
     ) -> (tempfile::TempDir, Router, Storage) {
         use tokio_util::sync::CancellationToken;
 
@@ -3769,6 +3800,12 @@ mod tests {
                 ..OAuthConfig::default()
             });
         }
+        if probe_redis.is_some() {
+            config.git.anonymous_access = false;
+            if push_policy == PushPolicy::Trunk {
+                config.git.push_auth = Some(PushAuth::Token);
+            }
+        }
         config.bot_auth = BotAuthConfig {
             enabled: bot_auth_enabled,
             issuer: "megaui".to_string(),
@@ -3787,8 +3824,10 @@ mod tests {
             storage_event_emitter: StorageEventEmitter::disabled(),
         };
 
-        let redis_url = std::env::var("MEGA_REDIS__URL")
-            .unwrap_or_else(|_| "redis://127.0.0.1:16379".to_owned());
+        let redis_url = probe_redis.unwrap_or_else(|| {
+            std::env::var("MEGA_REDIS__URL")
+                .unwrap_or_else(|_| "redis://127.0.0.1:16379".to_owned())
+        });
         let connection = ::redis::aio::ConnectionManager::new_lazy_with_config(
             ::redis::Client::open(redis_url).expect("open redis client"),
             ::redis::aio::ConnectionManagerConfig::new(),

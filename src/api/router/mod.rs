@@ -32,6 +32,30 @@ mod tests {
         config::PushPolicy,
     };
 
+    #[tokio::test]
+    async fn k8s_readiness_status_route_unchanged() {
+        use axum::{
+            body::{Body, to_bytes},
+            http::{Request, StatusCode},
+        };
+        use tower::ServiceExt;
+
+        for policy in [PushPolicy::Trunk, PushPolicy::Review] {
+            let (_dir, app, _storage) =
+                crate::server::http_server::tests::bot_guard_app(policy, false, "off", false).await;
+            let response = app
+                .oneshot(Request::get("/api/v1/status").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            assert_eq!(response.headers()["content-type"], "application/json");
+            assert_eq!(
+                to_bytes(response.into_body(), 64).await.unwrap(),
+                r#""http ready""#
+            );
+        }
+    }
+
     fn api_v1_paths(policy: PushPolicy) -> Vec<String> {
         OpenApiRouter::with_openapi(ApiDoc::openapi())
             .nest("/api/v1", api_router::routers_for(policy))

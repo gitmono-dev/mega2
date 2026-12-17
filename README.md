@@ -95,6 +95,10 @@ docker compose -f macos-orbstack-storage-only-compose.yml down -v   # or linux-s
 
 Run `mega2 --config /etc/mega2/config.toml service migrate` with the migration role. The command applies migrations and exits even when automatic migration is disabled. Wait for success before upgrading replicas. See the [deployment guide](docs/deployment.md) for permissions and Job setup.
 
+## HTTP health probes
+
+Use `GET /healthz` for liveness and `GET /readyz` to check PostgreSQL availability. Both allow anonymous requests. See the [deployment guide](docs/deployment.md) for timeouts and status codes.
+
 ## Contributing
 
 For a large change, follow this process:

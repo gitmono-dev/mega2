@@ -95,6 +95,10 @@ docker compose -f macos-orbstack-storage-only-compose.yml down -v   # 或 linux-
 
 使用迁移角色运行 `mega2 --config /etc/mega2/config.toml service migrate`。即使关闭自动迁移，该命令仍会执行迁移并退出。等命令成功后再升级应用副本。权限和 Job 配置见[部署指南](docs/deployment.zh.md)。
 
+## HTTP 健康探针
+
+`GET /healthz` 检查进程存活，`GET /readyz` 检查 PostgreSQL 是否可用。两者均可匿名访问。超时与状态码见[部署指南](docs/deployment.zh.md)。
+
 ## 贡献
 
 大改动按以下流程推进：

@@ -904,6 +904,28 @@ pub(crate) mod tests {
     use super::*;
     use crate::config::secret::SecretString;
 
+    #[tokio::test]
+    async fn k8s_readiness_forged_assertion_401() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        for policy in [
+            crate::config::PushPolicy::Trunk,
+            crate::config::PushPolicy::Review,
+        ] {
+            let (_dir, app, _storage, _redis) =
+                crate::server::http_server::tests::probe_app(policy).await;
+            for path in ["/healthz", "/readyz"] {
+                let request = Request::get(path)
+                    .header(BOT_ASSERTION_HEADER, "invalid")
+                    .body(Body::empty())
+                    .unwrap();
+                let response = app.clone().oneshot(request).await.unwrap();
+                assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+            }
+        }
+    }
+
     pub(crate) const GOLDEN_PRIMARY_KID: &str = "bot-hmac-2026-12";
     pub(crate) const GOLDEN_PRIMARY_SECRET: &str = "mega2-golden-primary-hmac-secret-0123456789";
     pub(crate) const GOLDEN_PREVIOUS_KID: &str = "bot-hmac-2026-11";
