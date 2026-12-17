@@ -85,12 +85,13 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**R60 已落地，R63 双审通过，待签名，KRD-04 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-38 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
 | 时间 | 触发 | 变更内容 | 原卡 → 新卡 | 受影响的引用 |
 |---|---|---|---|---|
+| `2026-12-17 05:40:53 UTC` | KRD-38 本地验收 | Vault Step D 事务提交、崩溃恢复与 `CoreKeyMissing` fail-closed。 | KRD-38 | 实施证据、状态与索引 |
 | `2026-12-17 03:57:40 UTC` | KRD-04 本地验收 | Vault 冷启动锁与 Step A-C 密钥原子落盘。 | KRD-04 | 实施证据、状态与索引 |
 | `2026-12-17 02:56:09 UTC` | KRD-03 本地验收 | `database.auto_migrate` 配置、只读启动核验与 DDL-denied 角色。 | KRD-03 | 实施证据、状态与索引 |
 | `2026-12-17 02:13:55 UTC` | KRD-37 本地验收 | 启动 DB 迁移锁取消唤醒、断连拒止、解锁与关闭连接。 | KRD-37 | 实施证据、状态与索引 |
@@ -2657,7 +2658,7 @@ EOF
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** **自 `KRD-04` 拆出（G-03 单谓词拆分）。** 承接 Vault 两阶段冷启动协议中的 Step D 单事务提交、Step A-C 崩溃矩阵恢复，以及已提交库或旧库缺失 `core_key.json` 时的严格 fail-closed 保护：Step D 在单个 PostgreSQL 事务中向 `vault_create_once` 写入 `"__vault_bootstrap_committed__"` 并删除 `"__vault_bootstrap_in_progress__"` 及匹配所有者行；若在 Step C `rename` 前崩溃且 `vault_create_once` 仅含 pristine in-progress 和匹配本地 UUID 的唯一所有者标记，且键路径明确不存在，则调用 `vault_storage.reset_all_with_claims_if(Some(owner))` 后干净重跑冷启动。必须在删除事务中锁表复验所有权，若已增加占用则拒绝清理。无参数接口仅供显式重置。若在 Step C `rename` 后、Step D 前崩溃，则读取既有 `core_key.json` 补交 Step D，严禁擦除存储；对于已提交或历史旧库却缺少 `core_key.json` 的场景，一律返回 `VaultError::CoreKeyMissing` 且不修改任何数据库行。
 
@@ -2671,21 +2672,21 @@ EOF
 
 **Acceptance criteria:**
 
-- [ ] Step D 在单个 PostgreSQL 事务里插入 `"__vault_bootstrap_committed__"`
-- [ ] Step D 在同一 PostgreSQL 事务里删除 本次初始化标记集（in-progress 和 owner）
-- [ ] `rename` 之前的 同一所有者 pristine 崩溃调用 `reset_all_with_claims_if(Some(owner))` 后重跑 Step A 到 E
-- [ ] `rename` 之后、Step D 提交之前的崩溃读取已有 `core_key.json` 补交 Step D（不擦除存储）
-- [ ] 已提交库缺少 `core_key.json` 时返回 `VaultError::CoreKeyMissing`
-- [ ] 旧库缺少 `core_key.json` 时返回 `VaultError::CoreKeyMissing`
-- [ ] 缺失 `core_key.json` 触发 `CoreKeyMissing` 时不修改任何数据库行
-- [ ] 不同所有者在进行中标记存在时拒绝重置存储
+- [x] Step D 在单个 PostgreSQL 事务里插入 `"__vault_bootstrap_committed__"`
+- [x] Step D 在同一 PostgreSQL 事务里删除 本次初始化标记集（in-progress 和 owner）
+- [x] `rename` 之前的 同一所有者 pristine 崩溃调用 `reset_all_with_claims_if(Some(owner))` 后重跑 Step A 到 E
+- [x] `rename` 之后、Step D 提交之前的崩溃读取已有 `core_key.json` 补交 Step D（不擦除存储）
+- [x] 已提交库缺少 `core_key.json` 时返回 `VaultError::CoreKeyMissing`
+- [x] 旧库缺少 `core_key.json` 时返回 `VaultError::CoreKeyMissing`
+- [x] 缺失 `core_key.json` 触发 `CoreKeyMissing` 时不修改任何数据库行
+- [x] 不同所有者在进行中标记存在时拒绝重置存储
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --test integration_vault k8s_readiness_crash_before_core_key_rename_two_consumers -- --exact` `(new)` 加入 A 已改名未提交、B 空盘先抢锁的独立目录交错用例，核对 B 无写入，A 随后能提交并复用原密钥。
-- [ ] `source .env.test && cargo test -p mega2 --test integration_vault k8s_readiness_committed_db_missing_core_key -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --test integration_vault k8s_readiness_legacy_db_missing_core_key -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::storage::vault_storage::tests::interrupted_bootstrap_rechecks_claims_before_reset -- --exact` 复用事务内追加占用的回归，保留两表完整快照比对。
+- [x] `source .env.test && cargo test -p mega2 --test integration_vault k8s_readiness_crash_before_core_key_rename_two_consumers -- --exact` `(new)` 加入 A 已改名未提交、B 空盘先抢锁的独立目录交错用例，核对 B 无写入，A 随后能提交并复用原密钥。
+- [x] `source .env.test && cargo test -p mega2 --test integration_vault k8s_readiness_committed_db_missing_core_key -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --test integration_vault k8s_readiness_legacy_db_missing_core_key -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::storage::vault_storage::tests::interrupted_bootstrap_rechecks_claims_before_reset -- --exact` 复用事务内追加占用的回归，保留两表完整快照比对。
 
 **Dependencies:** `KRD-04`
 
@@ -30332,6 +30333,25 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-38（2026-12-17 05:40:53 UTC，`CARD_BASE=c8adbd7423bf60ba8130f32f8a87ad087e615054`）。已核对 KRD-04 父链、签名头与末尾 DCO，回填其 SHA。KRD-04 已在存储层实现锁表重验，本卡在持有会话锁时接入恢复和提交。先核对本地所有者及路径，改名前只在清理事务复验仅余匹配标记对时重置重试，改名后核对密钥完整性并解封，在同一事务中写入提交标记并移除初始化及所有者记录。热启动保留现有密钥，提交后遗留的有效所有者文件会在成功打开时清理。已提交库及旧库缺少密钥时在 Vault 数据写入前返回 CoreKeyMissing。无新增迁移。两份部署指南同步原盘恢复顺序、文件权限及不可自动接管的情形，标题层级一致，98 条相对链接通过。
+
+四项指定命令均按 --exact 各执行一项。VER1 用 PostgreSQL 触发器在初始化写入时中断，保留改名前临时文件，对空盘、错误 UUID 和额外占用逐项验证拒绝且两表快照不变。原盘恢复时移除匹配临时文件，保留无关文件。第二次在插入提交行后、删除标记时抛错，回滚后仍仅有初始化和所有者标记对。另一块空盘先取得锁仍无法改写存储。原盘重试在禁止删除 Vault 数据的触发器下成功，保留密钥字节和修改时间，提交标记唯一，两条临时标记及本地所有者文件均移除，写入的配置可读。VER2、VER3 删除密钥后分别核对提交库及模拟旧库的缺钥错误与两表全部记录相等。VER4 在重置事务内复核新增占用和错误所有者，拒绝清理且两表快照不变。
+
+KRD-04 终审遗留项已复核。单测覆盖提交后遗留所有者、重置后重建中断及重试、悬空路径重置前拒绝、Step B 阻塞时发出取消或终止隔离库的锁会话，均验证后续行为。Unix 真实 service http 子进程在 PostgreSQL 阻塞队列可见后收到 SIGINT，8 秒内退出码 1，未落密钥，两表不变。补测 vault_reset_claim_failure_recovery 精确一项通过。模拟数据库故障与进程信号，不模拟硬件掉电。单测 VaultCore 24 项、存储 5 项、上下文 25 项，集成 Vault 17 项、Kubernetes 2 项，全部通过。
+
+首轮精确 VER2 与其他建库回归并行时，准备样本的 CLI 一次返回 migration lock lost，尚未触及缺钥断言。未改代码、断言或超时。错开执行后四项精确命令和上述回归均通过，VER2 再独立连跑三次均通过。未能确认首次锁错误的根因。双构建无告警，nightly 格式、严格 Clippy、GC-11 与计划基线静态检查通过。
+
+R63 的 M63-01、M63-02 复核。无参数 reset_all_with_claims 在仓内的唯一生产调用为 VaultCore::reset 显式重置。VER4 在调用前追加占用，未模拟两会话同时写入。事务内锁表和重验依据 checked_bootstrap 与 reset_all_with_claims_if 的代码及调用路径核验。
+
+Codex 对初审五项 P2 的处置。VER1 新增原盘缺失且只有库中进行中标记时，空盘 reset --force 明确拒绝且两表不变。已提交库出现权限被改为 0660 的残留所有者时拒绝使用，保留文件。恢复到 0600 可启动并清理，常规热打开后密钥字节和修改时间均不变。保留所有者保护，双语文档补充权限修复、非普通文件拒绝重置、原盘丢失时的备份恢复与全新环境边界。取消热启动无变更时的截断重写，避免恢复完成后首次复用破坏唯一密钥，KRD-20 继续验证只读路径。KRD-20 写集内同步 docs/refactoring/vault.md 的 ADR-KRD-03 改名前特例与重置拒绝条件。首次迁移锁错误留作 KRD-02 / KRD-37 回归观察，未确认根因。全量 source .env.test && cargo test --all 由 KRD-17 及 KRD-18 最终 C 阶段覆盖，本轮未声称完成该项。
+上述测试与文档补充后，全部指定命令、回归、静态门与双构建重新通过。
+
+Codex 复核第二轮两项 P2。保留无效残留文件拒绝策略，避免把不可识别的所有者文件作为可移除的引导记录。权限修复有双语说明和真实 CLI 验证。将空盘两次、错误所有者和额外业务占用分别核对为 invalid vault bootstrap owner、vault owner changed、inconsistent vault bootstrap claims，防止无关错误导致假通过。相关 VER、单元和集成回归、格式、严格 Clippy、GC-11 及双构建全部复跑通过。
+
+终审三项 P2 由 Codex 具名接受。KRD-20 开工时核实 fsGroup 对可写原盘的限制，承接子系统契约与重置说明，并单独验证只读挂载下无改写。当前提交标记查询仅在遗留本地所有者时执行，使用常量绑定值，在现有写集内保留；另两种标记及锁表复验归存储模块。本卡未改迁移锁行为。 本卡 SHA 由后续提交回填。
+
+R63 续接落地（2026-12-17 05:40:53 UTC 核验）。三文件签名提交 mega2 `c8adbd7423bf60ba8130f32f8a87ad087e615054`，megaui `284cd6312d65ece6cb5300a7d69ce0d22fe8b873`，单文件 plan-long 签名提交 `2dea6f6820c098046a56155ead32b5adb474cda8`。已对照 19 笔成员原始签名链与审批证据。两棵独立树各 247 条链接通过。两仓发布入口的签名和原始链校验均已实测。仓外收据 SHA-256 为 `fa1557faa563e8f3265705fd2f86840229760645ade25a39c4c601a6ac305d2e`。
+
 R63 双审（2026-12-17 04:42:36 UTC）。Codex 具名接受 Claude Code 的八项 P2。M63-01、02 在 KRD-38 的测试与 ER-05 中逐项核验 KRD-04 移交场景、额外占用拒绝与两表快照，核查无参数清理仅供显式重置。M63-03 按续接规则，重锚必须重新双审与完整回放。M63-04 和 U63-04 校正账本摘要的版本、并行计划原始时间。U63-01、03 在 KUI-32 隔离旧产物、通过 TURBO_FORCE 禁用缓存读取、移除测试专属 PG 后确认拒连。U63-02 在 KUI-12 表面③记录 health 断库改回 503 对 Compose 健康检查的影响。Codex 的两项 P2 同样由 Codex 具名接受。M63-01 的 VER4 在调用重置前已追加占用，锁表与重验另以源码和调用路径证明，不把该回归当作两会话同时写入。U63-01 按 KUI-28 生产脚本执行，JSON 内部只有小写摘要字段 handoff_bundle_sha256，DEP_KUI_05_BUNDLE_SHA256 为文件外传递的值。
 
 R62 评审处置（2026-12-17 04:33:47 UTC）。两份报告各有一项 P1，未放行。Codex M62-P1-01 修正 KRD-38 自动恢复接口，增加已有占用变更回归。Claude Code U62-P1-01 以本仓锁定的 Next 16.5.1 源码与现有 standalone 实测为准。独立子进程的 livez 200 后发送 SIGTERM，11 毫秒后主动退出 143，进程组为空。仅作计划前提核验，不计为 KUI-32 正式断库验收。M62-01、M62-02、M62-P2-01、U62-02 至 U62-04、U62-P2-01 修正 108 节点、37 卡、里程碑与依赖。U62-01 逐项核对健康与失败状态码。U62-P2-02 更正探针事实、代码目录及测试矩阵。
@@ -30418,8 +30438,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 > - `PLAN_BASE`：`6b3311a2d4fa228f77c051e2dcbefe2f788cbb57`。R60 原始签名链起点，续接见实施顺序。
 > - `REVIEWED_PLAN_BLOB_SHA256` / `MEGAUI_REVIEWED_PLAN_BLOB_SHA256`：`f7f26988be1921ca6af3cf13aedb2363edaf5cba8dea59704b47cf463b1ebd7f` / `555dc37eef7a53c7edcbaf04b64b995d4b5008bb3ac8c975a46602fad6844b35`（双 64-hex，预批注冻结的 `v0.63` 双计划字节 SHA-256，由互异的 R63 `CLAUDE_REVIEW_REPORT` 与 `CODEX_REVIEW_REPORT` 在逐行与全文折叠后均精确唯一声明一次）。
 > - `NORMATIVE_SLICE_SHA256`：`0d3bcd7e74c59c6aa20d5c20f0a77f5ab3ec3e5eb93f641a3ce086884a1b2c7f`（64-hex，经六段单射标签化保护投影 `canonicalize_protected_plan` 规范化后的计划保护投影 SHA-256：带 `TEXT:`/`CHECKBOX:`/`LIFECYCLE:` 行标记与字节长度定界，锁定第 0 字节起到 `## 评审结论与修订记录`、`## 已决议设计决策..## 任务卡`、`## 测试矩阵..## 实施证据汇总`［含 `## 兼容与文档收口`］及 `## 非目标与延后项..## 完成判据` 逐字节不变；仅卡片区与 `## 完成判据..EOF` 非代码块内按 CommonMark `0..3` 空格规则放行 `[ ]`/`[x]`/`[X]` 勾选框（`-` 后至少一个空白并以 `CHECKBOX:<len>:<prefix>\x00<suffix>` 长度定界），`## 兼容与文档收口` 锁定至 `KRD-17` 后于 `KRD-18` 绑定 `MEGA2_RELEASE_SHA` 勾选，卡片区另放行 8 组文档化合法 `Lifecycle / Acceptance`）。
-> - `EXPECTED_PLAN_BLOB_SHA256`：待开工（64-hex，绑定落地权威计划 blob）。
-> - `APPROVED_REVIEW_RECEIPT`：待开工（须位于双仓工作树目录之外，包含 `claude_verdict` / `codex_verdict` / `p0: 0` / `p1: 0` / `review_round` / 绝对路径 `claude_report_path` / `claude_report_sha256` / 绝对路径 `codex_report_path` / `codex_report_sha256` 与嵌套 `mega2` / `megaui` 子记录［前置各含 `review_base` / `plan_blob_sha256` / `reviewed_plan_blob_sha256` / `normative_slice_sha256` / 绝对双仓外 `reviewed_plan_blob_path` / `plan_base` / 可选 `rebased_from_plan_base` + `original_receipt_path` + `original_receipt_sha256`］）。
+> - `EXPECTED_PLAN_BLOB_SHA256`：`c88640141a593d4ea0f700e0efd8d9abe65842f6a2acd9feb0f8b384c1db4149`（64-hex，绑定落地权威计划 blob）。
+> - `APPROVED_REVIEW_RECEIPT`：`fa1557faa563e8f3265705fd2f86840229760645ade25a39c4c601a6ac305d2e`（须位于双仓工作树目录之外，包含 `claude_verdict` / `codex_verdict` / `p0: 0` / `p1: 0` / `review_round` / 绝对路径 `claude_report_path` / `claude_report_sha256` / 绝对路径 `codex_report_path` / `codex_report_sha256` 与嵌套 `mega2` / `megaui` 子记录［前置各含 `review_base` / `plan_blob_sha256` / `reviewed_plan_blob_sha256` / `normative_slice_sha256` / 绝对双仓外 `reviewed_plan_blob_path` / `plan_base` / 可选 `rebased_from_plan_base` + `original_receipt_path` + `original_receipt_sha256`］）。
 > - `PLAN_AMENDMENT_SHA`：本次必须为空。
 > - **前序卡、终态行证据格式与双向跨仓交接约定（`X14-03`..`X18-04`/`M17-01`..`M18-02`）：** `### 任务卡推进证据表` 仅接受经反引号隔离/HTML5 `<!-->` / `<!--->` / `--!?>` 及表行 `<!--` 禁令 `strip_unfenced_html_comments` 后精确 1 张 7 列表且每行首尾严格带 `|`；前序 59 卡与终态 `KRD-18` 的 `卡内 VER` 须为封闭非空 `;` 分隔结构化格式 `PASS (exit=0): <结构化项; ...>`，`ER-05 Review` 须为 `PASS (P0=0, P1=0[, P2=<n>])[: <结构化项; ...>]`，`ER-06`（仅指定 11 项无文档卡放行 `N/A`，`KRD-06`/`26` 须登记实际文档）与 `C/D` 列须由 `check_er06_cd_cell` 通过（入口 `NFKC`/全角斜杠先归约、拒全角/不适用/无别名、`<100%` 百分比、`0 tests run`、英文词数/前缀后缀/链式比率及 `PASS (exit=0):` 剥离；仅 `KRD-18` 终态行第 7 列放行 `自身按例外记 remote-pending`，第 6 列须为 `终态 3 文档闭合` 或 `PASS (exit=0): ...`）；`DEP-KRD-06` 与 `KRD-36` 联调须在 Compose 启动前核验仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256`、`governance_commit` 与同胞 `megaui` 34 笔线性单父有序签名链，每轮 Compose 均实时校验运行容器 `.Image`/OCI 标签，`KRD-36 VER2..5` 入口先判安全路径/拒符号链接/输入别名并吊销既有 `DEP_KRD_05_HANDOFF_FILE` 与当前/后续阶段及历史 owned 暂存后再校 `KRD36_RUN_ID`，`VER6` 入口先核安路径并吊销旧封签再校 `KRD36_RUN_ID`、`type+==` 判等各阶段回执并校验全 57 笔（`KRD-01..15,19..60`）线性签名链与唯一 `### 任务卡推进证据表`（禁全类 HTML 标签/PI/声明、唯一反引号 ID、56 前序 SHA+`KRD-36` `self-commit` 与封闭 `_DOC_EVIDENCE_RE` 路径+`_CD_AFFIRM_RE` 肯定式证据校验）后原子封签 `DEP_KRD_05_HANDOFF_FILE` 供 `../megaui` `KUI-12`/`KUI-13` 核验。
 
@@ -30432,7 +30452,7 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-37` | `in-progress` / `locally-accepted` | `32b607dc08e578deb52a8fafe903f9864244a87b` | PASS (exit=0): tests 2/2; checks 21/21; cases 25/25; tests 1/1; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:638cdcf2c057f6997bb97de5e394cb62c6a14044156e507a003a719ba3a26f3b | `N/A` | 继承 `KRD-17` |
 | `KRD-03` | `in-progress` / `locally-accepted` | `29bf98653ae2b47ec023e1c075e6590d7fa8cbf4` | PASS (exit=0): tests 5/5; cases 296/296; tests 125/125; checks 12/12; tests 8/8; tests 13/13; tests 1/1; tests 2/2; links 244/244; CONFIG_OK; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:04bbac62892c93fc75f5fab02c48c376a2b982be16e76ea3ada94ec75d36bf24 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; README.md; README.zh.md; config/config.toml; config/config-review.toml | 继承 `KRD-17` |
 | `KRD-04` | `in-progress` / `locally-accepted` | `860ed11ffe8582675432bf7231a5c2fd034bd02d` | PASS (exit=0): tests 2/2; tests 22/22; tests 5/5; tests 25/25; tests 13/13; tests 2/2; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK; links 98/98 | PASS (P0=0, P1=0, P2=3): sha256:95d0672a6a9a3f7910933c73fabc6be2057230e5a8c7d15db153bfd186418848 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-38` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-38` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 4/4; tests 24/24; tests 5/5; tests 25/25; tests 17/17; tests 2/2; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK; links 98/98 | PASS (P0=0, P1=0, P2=3): sha256:3d13eddabb78992d7fdb3866d85a11b263191ce7e449ac9278cc312297defef4 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-20` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-05` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-39` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |

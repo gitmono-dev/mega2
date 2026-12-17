@@ -1401,3 +1401,271 @@ impl Drop for ServiceProcess {
         }
     }
 }
+
+mod bootstrap_recovery {
+    use mega2_core::traces_migration_ops::apply_migrations;
+    use sea_orm::{
+        DatabaseConnection,
+        sqlx::{self, PgPool},
+    };
+
+    use super::*;
+
+    async fn migrated(env: &VaultCliEnv) -> DatabaseConnection {
+        let db = Database::connect(&env.database.db_url).await.unwrap();
+        apply_migrations(&db, true).await.unwrap();
+        db
+    }
+
+    async fn snapshot(pool: &PgPool) -> String {
+        sqlx::query_scalar(
+            "SELECT jsonb_build_array(
+                (SELECT jsonb_agg(to_jsonb(v) ORDER BY to_jsonb(v)) FROM vault v),
+                (SELECT jsonb_agg(to_jsonb(c) ORDER BY logical_name) FROM vault_create_once c)
+             )::text",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    fn store(env: &VaultCliEnv, base: &Path) -> Output {
+        let mut cmd = env.bootstrap_command();
+        cmd.env("MEGA_BASE_DIR", base).args([
+            "config",
+            "secret",
+            "set",
+            "redis.url",
+            "--vault-path",
+            REDIS_URL_PATH,
+            "--field",
+            "value",
+            "--value-stdin",
+        ]);
+        run_with_stdin(cmd, &integration_redis_url())
+    }
+
+    async fn rejected(env: &VaultCliEnv, base: &Path, pool: &PgPool, reason: &str) {
+        let before = snapshot(pool).await;
+        let output = store(env, base);
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(reason));
+        assert!(
+            before == snapshot(pool).await,
+            "rejected recovery changed vault tables"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn k8s_readiness_service_cancels_while_waiting_for_vault() {
+        let env = VaultCliEnv::new();
+        with_runtime(async {
+            let db = migrated(&env).await;
+            let pool = db.get_postgres_connection_pool();
+            let before = snapshot(pool).await;
+            let mut holder = pool.acquire().await.unwrap();
+            sqlx::query("SELECT pg_advisory_lock(1297043025,1229867351)")
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+            let mut cmd = env.full_config_command();
+            cmd.args([
+                "service",
+                "http",
+                "--host",
+                "127.0.0.1",
+                "-p",
+                &reserve_free_port().to_string(),
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+            let mut service = ServiceProcess::spawn(cmd);
+            const WAITERS: &str = "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND NOT granted AND classid=1297043025 AND objid=1229867351 AND pg_backend_pid()=ANY(pg_blocking_pids(pid))";
+            tokio::time::timeout(Duration::from_secs(60), async {
+                while sqlx::query_scalar::<_, i64>(WAITERS)
+                    .fetch_one(&mut *holder)
+                    .await
+                    .unwrap()
+                    != 1
+                {
+                    assert!(service.child.try_wait().unwrap().is_none());
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .unwrap();
+            let status = service.shutdown_via_sigint(Duration::from_secs(8));
+            assert_eq!(status.code(), Some(1));
+            assert!(!env.core_key_path().exists());
+            assert!(before == snapshot(pool).await);
+            sqlx::query("SELECT pg_advisory_unlock(1297043025,1229867351)")
+                .execute(&mut *holder)
+                .await
+                .unwrap();
+        });
+    }
+
+    pub(super) fn interrupted() {
+        let env = VaultCliEnv::new();
+        with_runtime(async {
+            let db = migrated(&env).await;
+            let pool = db.get_postgres_connection_pool();
+            let key = env.core_key_path();
+            let owner = key.with_extension("json.owner");
+            let other = env.temp_dir.path().join("other");
+            sqlx::raw_sql("CREATE FUNCTION interrupt_bootstrap() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RAISE EXCEPTION 'simulated interruption'; END $$;
+                CREATE TRIGGER interrupt BEFORE INSERT ON vault FOR EACH ROW EXECUTE FUNCTION interrupt_bootstrap()")
+                .execute(pool).await.unwrap();
+            assert!(!store(&env, &env.base_dir).status.success());
+            assert!(!key.exists() && owner.is_file());
+            let original_id = fs::read(&owner).unwrap();
+            assert_eq!(claims(pool).await, (1, 1, 0));
+            let partial =
+                key.with_extension(format!("json.tmp.1.{}", uuid::Uuid::new_v4().simple()));
+            let unrelated = key.with_extension("json.tmp.notes");
+            fs::write(&partial, b"incomplete").unwrap();
+            fs::write(&unrelated, b"unrelated").unwrap();
+            rejected(&env, &other, pool, "invalid vault bootstrap owner").await;
+            let before = snapshot(pool).await;
+            let mut reset = env.bootstrap_command();
+            reset
+                .env("MEGA_BASE_DIR", &other)
+                .args(["config", "vault", "reset", "--force"]);
+            let refused = run(reset);
+            assert!(!refused.status.success());
+            assert!(
+                String::from_utf8_lossy(&refused.stderr)
+                    .contains("outstanding vault bootstrap owner")
+            );
+            assert!(before == snapshot(pool).await);
+            fs::write(&owner, uuid::Uuid::new_v4().to_string()).unwrap();
+            rejected(&env, &env.base_dir, pool, "vault owner changed").await;
+            fs::write(&owner, &original_id).unwrap();
+            sqlx::query(
+                "INSERT INTO vault_create_once(logical_name,created_at) VALUES ('business',NOW())",
+            )
+            .execute(pool)
+            .await
+            .unwrap();
+            rejected(
+                &env,
+                &env.base_dir,
+                pool,
+                "inconsistent vault bootstrap claims",
+            )
+            .await;
+            assert!(partial.exists());
+            sqlx::raw_sql("DELETE FROM vault_create_once WHERE logical_name='business';
+                DROP TRIGGER interrupt ON vault;
+                CREATE FUNCTION interrupt_commit() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN
+                    IF EXISTS (SELECT FROM vault_create_once WHERE logical_name='__vault_bootstrap_committed__') THEN
+                        RAISE EXCEPTION 'interrupt transaction after insert';
+                    END IF;
+                    RETURN OLD;
+                END $$;
+                CREATE TRIGGER interrupt BEFORE DELETE ON vault_create_once FOR EACH ROW EXECUTE FUNCTION interrupt_commit()")
+                .execute(pool).await.unwrap();
+            assert!(!store(&env, &env.base_dir).status.success());
+            assert!(key.is_file() && owner.is_file());
+            assert!(!partial.exists() && unrelated.is_file());
+            assert_eq!(claims(pool).await, (1, 1, 0));
+            let bytes = fs::read(&key).unwrap();
+            let modified = fs::metadata(&key).unwrap().modified().unwrap();
+            sqlx::raw_sql("DROP TRIGGER interrupt ON vault_create_once;
+                CREATE TRIGGER forbid_wipe BEFORE DELETE ON vault FOR EACH ROW EXECUTE FUNCTION interrupt_bootstrap()")
+                .execute(pool).await.unwrap();
+            rejected(&env, &other, pool, "invalid vault bootstrap owner").await;
+            assert!(!other.join("vault/core_key.json").exists());
+            assert_success(&store(&env, &env.base_dir));
+            assert!(!owner.exists());
+            assert!(fs::read(&key).unwrap() == bytes);
+            assert_eq!(modified, fs::metadata(&key).unwrap().modified().unwrap());
+            assert_eq!(claims(pool).await, (0, 0, 1));
+            let mut check = env.bootstrap_command();
+            check.args([
+                "config",
+                "secret",
+                "check",
+                "redis.url",
+                "--ref",
+                REDIS_URL_REF,
+            ]);
+            assert_success(&run(check));
+            assert_eq!(modified, fs::metadata(&key).unwrap().modified().unwrap());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+
+                fs::write(&owner, &original_id).unwrap();
+                fs::set_permissions(&owner, fs::Permissions::from_mode(0o660)).unwrap();
+                let refused = store(&env, &env.base_dir);
+                assert!(!refused.status.success());
+                assert!(
+                    String::from_utf8_lossy(&refused.stderr)
+                        .contains("invalid vault bootstrap owner")
+                );
+                assert!(owner.is_file());
+                fs::set_permissions(&owner, fs::Permissions::from_mode(0o600)).unwrap();
+                assert_success(&store(&env, &env.base_dir));
+                assert!(!owner.exists());
+                assert!(fs::read(&key).unwrap() == bytes);
+                assert_eq!(modified, fs::metadata(&key).unwrap().modified().unwrap());
+            }
+        });
+    }
+
+    async fn claims(pool: &PgPool) -> (i64, i64, i64) {
+        sqlx::query_as(
+            "SELECT
+          count(*) FILTER (WHERE logical_name='__vault_bootstrap_in_progress__'),
+          count(*) FILTER (WHERE starts_with(logical_name,'__vault_bootstrap_owner__:')),
+          count(*) FILTER (WHERE logical_name='__vault_bootstrap_committed__')
+          FROM vault_create_once",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    pub(super) fn missing(legacy: bool) {
+        let env = VaultCliEnv::new();
+        assert_success(&store(&env, &env.base_dir));
+        with_runtime(async {
+            let db = Database::connect(&env.database.db_url).await.unwrap();
+            let pool = db.get_postgres_connection_pool();
+            assert_eq!(claims(pool).await, (0, 0, 1));
+            if legacy {
+                assert_eq!(sqlx::query("DELETE FROM vault_create_once WHERE logical_name='__vault_bootstrap_committed__'")
+                    .execute(pool).await.unwrap().rows_affected(),1);
+            }
+            let path = env.core_key_path();
+            fs::remove_file(&path).unwrap();
+            let before = snapshot(pool).await;
+            let output = store(&env, &env.base_dir);
+            assert!(!output.status.success());
+            assert!(
+                String::from_utf8_lossy(&output.stderr).contains("vault core key file is missing")
+            );
+            assert!(before == snapshot(pool).await);
+            assert!(!path.exists());
+        });
+    }
+}
+
+#[test]
+fn k8s_readiness_crash_before_core_key_rename_two_consumers() {
+    bootstrap_recovery::interrupted();
+}
+
+#[test]
+fn k8s_readiness_committed_db_missing_core_key() {
+    bootstrap_recovery::missing(false);
+}
+
+#[test]
+fn k8s_readiness_legacy_db_missing_core_key() {
+    bootstrap_recovery::missing(true);
+}
