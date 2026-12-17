@@ -5,15 +5,13 @@ pub mod mega_cl;
 pub mod mega_conversation;
 pub mod mega_refs;
 
-use idgenerator::IdInstance;
 use rand::RngExt;
 use sha2::{Digest, Sha256};
 
 use crate::jupiter::utils::id_generator;
 
 pub fn generate_id() -> i64 {
-    id_generator::ensure_initialized();
-    IdInstance::next_id()
+    id_generator::next_id_fenced()
 }
 
 pub fn generate_link() -> String {
@@ -109,5 +107,13 @@ mod test {
             !is_same_content(content, &wrong_hash),
             "Different content should not match hash"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn k8s_readiness_next_id_fenced() {
+        crate::common::utils::tests::assert_expired_id_refused(super::generate_id);
     }
 }

@@ -1,4 +1,3 @@
-use idgenerator::IdInstance;
 use regex::Regex;
 use serde_json::{Value, json};
 
@@ -29,8 +28,7 @@ pub fn is_full_hex_object_id(oid: &str) -> bool {
 }
 
 pub fn generate_id() -> i64 {
-    id_generator::ensure_initialized();
-    IdInstance::next_id()
+    id_generator::next_id_fenced()
 }
 
 pub const MEGA_BRANCH_NAME: &str = "refs/heads/main";
@@ -444,5 +442,54 @@ mod test {
             assert!(header.lines().last().unwrap().starts_with("committer "));
             assert_eq!(body, msg);
         }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use crate::jupiter::redis::snowflake_worker::tests::{PrivateRedis, install_expired_worker};
+
+    pub(crate) fn assert_expired_id_refused(exercise: impl FnOnce() -> i64) {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        const CHILD: &str = "MEGA2_TEST_EXPIRED_WORKER";
+        if let Ok(address) = std::env::var(CHILD) {
+            let addr = address.parse::<std::net::SocketAddr>().unwrap();
+            assert!(addr.ip().is_loopback());
+            let client = redis::Client::open(format!("redis://{addr}")).unwrap();
+            rt.block_on(install_expired_worker(&client));
+            let _id = exercise();
+            panic!("issued an ID after worker expiry");
+        }
+        // The parent owns Redis so even process::exit in the child cannot leak it.
+        let server = rt.block_on(PrivateRedis::initialized());
+        let thread = std::thread::current();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([thread.name().unwrap(), "--exact"])
+            .env(CHILD, server.url.strip_prefix("redis://").unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(1),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        let mut conn = redis::Client::open(server.url.as_str())
+            .unwrap()
+            .get_connection()
+            .unwrap();
+        let slot = redis::cmd("GET")
+            .arg("mega2:snowflake:worker:0")
+            .query::<String>(&mut conn)
+            .unwrap();
+        assert!(slot.starts_with("v2:"));
+    }
+
+    #[test]
+    fn k8s_readiness_generate_id_fenced() {
+        assert_expired_id_refused(super::generate_id);
     }
 }

@@ -85,12 +85,13 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-55 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-21 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
 | 时间 | 触发 | 变更内容 | 原卡 → 新卡 | 受影响的引用 |
 |---|---|---|---|---|
+| `2026-12-17 15:12:52 UTC` | KRD-21 本地验收 | 收敛 `common`/`callisto`/`api` 的 Snowflake ID 签发调用至围栏入口。 | KRD-21 | 实施证据、状态与索引 |
 | `2026-12-17 14:27:39 UTC` | KRD-55 本地验收 | 进程共享租约的逻辑时间窗与代际回收。 | KRD-55 | 实施证据、状态与索引 |
 | `2026-12-17 13:29:24 UTC` | KRD-10 本地验收 | Snowflake 不相交 Worker 池、Redis 租约与迟到回复拒绝。 | KRD-10 | 实施证据、状态与索引 |
 | `2026-12-17 12:38:25 UTC` | KRD-09 本地验收 | 嵌套 Cgroup 祖先层级内存上限探测（`pack_decode_mem_size`）。 | KRD-09 | 实施证据、状态与索引 |
@@ -3469,7 +3470,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** **自 `KRD-10` 拆出**。将位于公共工具、实体扩展与 HTTP 路由中的 3 处直接 [`IdInstance::next_id()`](../../src/common/utils.rs#L33) 裸调用全部收敛切换为 `KRD-10` 提供的受单调截止期限围栏保护入口 `crate::jupiter::utils::id_generator::next_id_fenced()`：[`src/common/utils.rs`](../../src/common/utils.rs#L33)、[`src/callisto/entity_ext/mod.rs`](../../src/callisto/entity_ext/mod.rs#L16) 与 [`src/api/router/webhook_router.rs`](../../src/api/router/webhook_router.rs#L123)，确保失租过期后请求与通用 ID 工具绝不绕过围栏继续签发主键。
 
@@ -3483,16 +3484,16 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Acceptance criteria:**
 
-- [ ] `src/common/utils.rs:33` `generate_id()` 改调 `id_generator::next_id_fenced()`
-- [ ] `src/callisto/entity_ext/mod.rs:16` 改调 `id_generator::next_id_fenced()`
-- [ ] `src/api/router/webhook_router.rs:123` 改调 `id_generator::next_id_fenced()`
-- [ ] 上述三处调用路径在注入租约过期测试 Hook 下证实绝不签发过期后 ID
+- [x] `src/common/utils.rs:33` `generate_id()` 改调 `id_generator::next_id_fenced()`
+- [x] `src/callisto/entity_ext/mod.rs:16` 改调 `id_generator::next_id_fenced()`
+- [x] `src/api/router/webhook_router.rs:123` 改调 `id_generator::next_id_fenced()`
+- [x] 上述三处调用路径在注入租约过期测试 Hook 下证实绝不签发过期后 ID
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib common::utils::tests::k8s_readiness_generate_id_fenced -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib callisto::entity_ext::tests::k8s_readiness_next_id_fenced -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib api::router::webhook_router::tests::k8s_readiness_next_id_fenced -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib common::utils::tests::k8s_readiness_generate_id_fenced -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib callisto::entity_ext::tests::k8s_readiness_next_id_fenced -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib api::router::webhook_router::tests::k8s_readiness_next_id_fenced -- --exact` `(new)`
 
 **Dependencies:** `KRD-55`
 
@@ -30692,6 +30693,12 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-21（2026-12-17 15:12:52 UTC，`CARD_BASE=205b536827f797c819765507e49a02325346aad2`）。已核对 KRD-55 父链、签名头与末尾 DCO，回填其 SHA。卡前双仓 0.45.12。公共工具、实体扩展与创建 webhook 的模型构造均改用同一个 next_id_fenced 入口，保留原参数校验、加密顺序、类型与 6+8 布局。复用 KRD-10/55 的进程租约，签发前后都经同一把锁校验双时钟，不另行访问 Redis。每个指定测试都在父进程新建私有 Redis，子进程真实领取动态槽、签出并解码一个有效 ID 后将截止时刻设为当前时间，再执行对应生产路径。三项均按预期退出 1，父进程仍能验证槽 0 的 v2 令牌。若返回 ID 或发生普通测试崩溃则不能通过。其余 11 个直接调用保留给 KRD-22。
+
+三项 exact 各命中并通过 1 项，另跑 Postgres 实际迁移 1 项、common::utils 6 项、callisto::entity_ext 7 项及 API 632 项，原有超过 65536 请求的容量浸泡测试保持忽略。格式化后 nightly 检查与 GC-11 自测及三份 Rust 差异通过。
+全目标全特性 Clippy、两种构建均无警告和错误。首次临时库 Trunk 服务在监听前退出 1，只留有分类信息，原因尚不能确定。增加脱敏诊断后不改构建和配置，连续四轮每轮两模式分别使用新 PostgreSQL 库与独占 Redis，全部动态认领槽 0、状态接口 200、两探针 200、SIGTERM 退出 0，临时资源已清。各轮运行时 OpenAPI 一致，Trunk 37 路径 SHA-256 888d01866f109dd1de9ee593e832432e0eac15b7e116cf67e06b1e704cffbd02，Review 98 路径 37dab9cf4575d2e3732ea94490633a845e972e15ef44c4bc82b55722eb030f97。首次退出未复现，后续进程验证保留诊断。
+Codex 具名接受两项 P2。三条过期用例只证明 AC4，AC1 至 AC3 以生产差异审阅核定，KRD-22 补全仓直接调用零命中守卫，跨截止复检另由 KRD-42 实测。首次启动仅记录通用分类，无法排除误毒化时序风险。KRD-22 和 KRD-24 继续区分签发拒绝、启动失败排空与其他错误，不将重跑通过当作原因已消除。此中间树不对外发布。 本卡 SHA 由后续提交回填。
+
 KRD-55（2026-12-17 14:27:39 UTC，`CARD_BASE=6e9e9cc8036c499ab982a538947101c5fcdc8f5f`）。已核对 KRD-10 父链、签名头与末尾 DCO，回填其 SHA。进程只绑定一个分配域，按 Redis 客户端解析的规范主机、端口、逻辑库和固定前缀区分，不把 PG 库名或凭据纳入域。首次准入串行，失败可重试，后续逐次核验本域、本代及持有令牌。独立线程持有运行时，按请求起点排程。直接复用既有 Redis 客户端，每次关键操作在同一不自动重连连接上读取 INFO server 再运行 Lua，校验 run_id、规范非空 UUID 与全部 64 个无符号十进制上界。仅在大于旧上界时领取，原子预留 31 秒。首笔领取同时关闭本代加入窗口（join_generation），KRD-31 接入割接元数据。正常关闭先封签，按原令牌与预留值比较收紧或保留原值，失败不另发删除。部署双语已说明分配域、单主持久化、时间与恢复边界。当前树不自行建标，分库准入、退出收尾、停机割接及产品消费者迁移仍按后继卡执行，不得单独发布。
 
 核对 idgenerator 2.0.0 源码，显式固定 epoch 1582136402000、6+8 位和 top_over_cost_count 900，生成前后在同一锁内比较前次墙钟、双截止、上界、实际 worker 及严格递增元组，拒绝序号 0 至 4。C 只在逻辑增量 1 时加一，增量至少 2 才归零。达到 897 或没有预支余量便释放锁，等待墙钟越过逻辑时间至少 2ms，重入时复验，恢复未证明重置时永久拒签。网络调用与背压均在锁外，关闭或失效后不允许再次签发。限时 2 秒的背压超过预算则安全拒签。
@@ -30927,8 +30934,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-08` | `in-progress` / `locally-accepted` | `bc4cc2aea3fbb89b2afa3dbeb9531fd45c509cef` | PASS (exit=0): tests 1/1; tests 41/41; tests 20/20; tests 4/4; checks 3/3; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 418/418 | PASS (P0=0, P1=0, P2=2): sha256:197d7896367cf7f22909b53d073cb4390bfb98871c905e7014302ee510a300dc | `N/A` | 继承 `KRD-17` |
 | `KRD-09` | `in-progress` / `locally-accepted` | `461b29a7f4097c81c19222e0970f9365105b502b` | PASS (exit=0): tests 1/1; tests 1/1; tests 302/302; tests 233/233; checks 9/9; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 169/169 | PASS (P0=0, P1=0, P2=2): sha256:5d6a576631505f74f10fc356a4a25e0377d92830c687114918882c41b5895bae | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-10` | `in-progress` / `locally-accepted` | `6e9e9cc8036c499ab982a538947101c5fcdc8f5f` | PASS (exit=0): tests 9/9; tests 11/11; tests 24/24; tests 25/25; checks 8/8; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 247/247 | PASS (P0=0, P1=0, P2=3): sha256:c3df2b6f5a0eb96810b11a437e14df84bbd8b48d98d74dd717830b05000663a3 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; docs/refactoring/config.md; docs/user-guide.zh.md; docs/user-guide.md | 继承 `KRD-17` |
-| `KRD-55` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 8/8; tests 11/11; tests 33/33; tests 25/25; checks 8/8; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 104/104 | PASS (P0=0, P1=0, P2=5): sha256:948f5092b9b6f3d95d1cf5927dbf0ea7c633ecfc8e554a50dda4c2bf7eaf8ebc | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md | 继承 `KRD-17` |
-| `KRD-21` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
+| `KRD-55` | `in-progress` / `locally-accepted` | `205b536827f797c819765507e49a02325346aad2` | PASS (exit=0): tests 8/8; tests 11/11; tests 33/33; tests 25/25; checks 8/8; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 104/104 | PASS (P0=0, P1=0, P2=5): sha256:948f5092b9b6f3d95d1cf5927dbf0ea7c633ecfc8e554a50dda4c2bf7eaf8ebc | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md | 继承 `KRD-17` |
+| `KRD-21` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 3/3; tests 1/1; tests 6/6; tests 7/7; tests 632/632; checks 8/8; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 418/418 | PASS (P0=0, P1=0, P2=2): sha256:3fae087c1f87df3adb5c66354b34a8af28747b1264090b58a91c45a788aef9a9 | `N/A` | 继承 `KRD-17` |
 | `KRD-22` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
 | `KRD-24` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-42` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
