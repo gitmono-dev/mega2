@@ -91,6 +91,10 @@ Run this from the directory that holds the compose file. The `-v` flag deletes d
 docker compose -f macos-orbstack-storage-only-compose.yml down -v   # or linux-storage-only-compose.yml
 ```
 
+## Migrate the database before an upgrade
+
+Run `mega2 --config /etc/mega2/config.toml service migrate` with the migration role. The command applies migrations and exits even when automatic migration is disabled. Wait for success before upgrading replicas. See the [deployment guide](docs/deployment.md) for permissions and Job setup.
+
 ## Contributing
 
 For a large change, follow this process:

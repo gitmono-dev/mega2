@@ -85,12 +85,13 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-39 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-23 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
 | 时间 | 触发 | 变更内容 | 原卡 → 新卡 | 受影响的引用 |
 |---|---|---|---|---|
+| `2026-12-17 09:08:23 UTC` | KRD-23 本地验收 | `mega2 service migrate` 绕过 `auto_migrate=false` 与 `SIGTERM` `143`。 | KRD-23 | 实施证据、状态与索引 |
 | `2026-12-17 08:37:58 UTC` | KRD-39 本地验收 | `context/mod.rs`、`commands/config.rs` 与 Vault CLI 密钥路径优先级全接线。 | KRD-39 | 实施证据、状态与索引 |
 | `2026-12-17 07:28:20 UTC` | KRD-05 本地验收 | `VaultConfig.core_key_path`、`VaultBootstrapConfig` 与配置验证。 | KRD-05 | 实施证据、状态与索引 |
 | `2026-12-17 06:53:39 UTC` | KRD-20 本地验收 | Vault Kubernetes 只读 Secret 卷、`..data` 符号链接与 `fsGroup` `0440` 权限兼容。 | KRD-20 | 实施证据、状态与索引 |
@@ -2926,7 +2927,7 @@ EOF
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** **自 `KRD-03` 拆出，放在 Phase 0 末尾。** 新建 `src/commands/service/migrate.rs`，并在 [`src/commands/service/mod.rs`](../../src/commands/service/mod.rs#L25-L60) 与 [`src/commands/mod.rs`](../../src/commands/mod.rs#L94-L128) 的 `builtin()`、`builtin_exec()`、`load_mode()`（`LoadMode::ParsedExistingConfig`）注册 `mega2 service migrate`。该命令在 `database.auto_migrate = false` 时仍然执行 `KRD-02` 的加锁 `apply_migrations`、`ensure_queue_control_seed` 与 `provision_or_verify_rooted_qualified_family`，成功时退出码 `0`。它不初始化 Vault、Redis、HTTP 或 SSH。按 `KRD-01`，收到 `SIGTERM` 时退出码为 `143`。
 
@@ -2940,20 +2941,20 @@ EOF
 
 **Acceptance criteria:**
 
-- [ ] `builtin()` 注册 `service migrate`
-- [ ] `builtin_exec()` 注册 `service migrate`
-- [ ] `load_mode()` 对 `service migrate` 返回 `LoadMode::ParsedExistingConfig`
-- [ ] `database.auto_migrate = false` 时 `mega2 service migrate` 仍执行加锁 `apply_migrations`
-- [ ] `database.auto_migrate = false` 时 `mega2 service migrate` 仍执行 `ensure_queue_control_seed`
-- [ ] `database.auto_migrate = false` 时 `mega2 service migrate` 仍执行 `provision_or_verify_rooted_qualified_family`
-- [ ] `mega2 service migrate` 收到 `SIGTERM` 时退出码为 `143`
-- [ ] `mega2 service migrate` 不启动 Vault、Redis、HTTP 或 SSH
+- [x] `builtin()` 注册 `service migrate`
+- [x] `builtin_exec()` 注册 `service migrate`
+- [x] `load_mode()` 对 `service migrate` 返回 `LoadMode::ParsedExistingConfig`
+- [x] `database.auto_migrate = false` 时 `mega2 service migrate` 仍执行加锁 `apply_migrations`
+- [x] `database.auto_migrate = false` 时 `mega2 service migrate` 仍执行 `ensure_queue_control_seed`
+- [x] `database.auto_migrate = false` 时 `mega2 service migrate` 仍执行 `provision_or_verify_rooted_qualified_family`
+- [x] `mega2 service migrate` 收到 `SIGTERM` 时退出码为 `143`
+- [x] `mega2 service migrate` 不启动 Vault、Redis、HTTP 或 SSH
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib commands::tests::k8s_readiness_service_migrate_builtin -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib commands::service::migrate::tests::k8s_readiness_migrate_ignores_auto_migrate_false -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_service_migrate_sigterm_143 -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib commands::tests::k8s_readiness_service_migrate_builtin -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib commands::service::migrate::tests::k8s_readiness_migrate_ignores_auto_migrate_false -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_service_migrate_sigterm_143 -- --exact` `(new)`
 
 **Dependencies:** `KRD-39`
 
@@ -30336,6 +30337,11 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-23（2026-12-17 09:08:23 UTC，`CARD_BASE=94197cd51659460dc4a304822a34ad4ecec3832b`）。已核对 KRD-39 父链、签名头与末尾 DCO，回填其 SHA。KRD-39 之后接入现有 service 子命令树，在创建 AppContext 和信号转发器之前分派。新命令只接收本次加载的 DbConfig，将 auto_migrate 改为 true 后复用 database_connection 的完整启动锁与三段处理并关闭连接，不变更文件。既有 ParsedExistingConfig 要求已有配置，OneShot 分派 SIGTERM 为 143。单测核验 builtin、builtin_exec 及 load_mode，独占测试库删除单例行，先证实禁用自动迁移时只读启动失败，再执行命令并以原配置只读复查账本、单例与根表族。
+进程验证使用专属临时 PG 库及目录，禁用自动迁移，持有真实迁移锁，用 pg_locks 观察到等待后发 SIGTERM，退出 143 且账本尚未创建。解除阻塞后连续两次退出 0，各次均核验迁移账本、队列种子、qualified-v1 命名空间、Vault 两表零数据、配置及默认密钥均未创建，临时 Redis 监听器无连接。未初始化 HTTP/SSH。首次额外回归中固定列表仍为原五项，加入 migrate 后严格核对全部六项及顺序。双语 README 及部署指南说明 Pre-Upgrade Job、已有配置、角色分离、重跑与停止发布条件，更新 integration.md。两组标题层级一致且五份文档共 189 条相对链接通过。
+三个指定单例各命中 1 项。cli::tests 12 项与 commands:: 全部 128 项（含 KRD-39 CLI）通过。另串行验证顶级命令 17 项、service 21 项、CLI 12 项、存储初始化 8 项、integration_k8s_readiness 3 项。CLI help、GC-11（新模块全文件）、格式、Clippy 和两项构建通过。另以临时目录和随机哨兵密码实测缺配置及拒绝连接两种情形均退出 1，未自动创建或覆盖配置，确认第二种进入数据库连接阶段且两次 stdout/stderr 均不含密码。
+首轮 P2 已同步在部署双语指南增加 Trace 搜索扩展分隔标题，避免读者将后续扩展配置误认为迁移 Job 的必要步骤。重核双语结构和链接，源码、测试及其余文档哈希未变。 本卡 SHA 由后续提交回填。
+
 KRD-39（2026-12-17 08:37:58 UTC，`CARD_BASE=e4d09e4ecf75a70bc44bfd9cd3ea83b22b42c3e8`）。已核对 KRD-05 父链、签名头与末尾 DCO，回填其 SHA。承接 KRD-05。三个 context 入口均读取完整配置，ReadOnlyContext 在移动配置前求值。完整和最小引导加载分别解析可选与缺省 Vault 配置，四条维护命令共用 CLI 优先的选择函数。静态复核两个模块不再调用默认路径，九处均已接线。更新四处 --key-path 帮助，核对配置与部署双语指南，子系统手册说明路径顺序、指定路径不回退、服务重启及备份来源与恢复目标。落实 KRD-20 关于清库前拒绝不可读密钥和未知挂载的交接。三个相对链接均通过。
 两条指定单例精确命中。单测按四条命令分别解析未配、配置和 CLI 覆盖，不访问数据库。进程测试在独占 PG 和目录中运行两轮，以无效默认文件作对照，验证最小引导、完整配置环境覆盖与默认文件不变，指定密钥在已初始化库中丢失时两条路径均报 CoreKeyMissing 文案且未重建。核对配置路径及显式参数覆盖不同配置与环境路径时的备份字节、恢复后解封、分片变化但数据可读、重置后清除再写入。只读审计测试从配置打开，原来的只读及零写入断言保持生效。
 扩展重置回归首轮 34/35。新增非法父路径断言复用前一备份失败场景的标记，后者已在重命名前随清库事务提交被删除。改为非法父路径调用前新建独立标记，验证拒绝后该标记仍在。手册说明数据库提交和重命名不可原子回滚。保留原有恢复断言。复跑配置命令 35、上下文 25、Vault 核心 25、Vault 集成 20、Kubernetes 集成 2 项均通过。两份示例严格验证、GC-11、格式、Clippy、两项构建均通过。
@@ -30484,8 +30490,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-38` | `in-progress` / `locally-accepted` | `f3feb7f17a30be857114a595d96d290722b458a5` | PASS (exit=0): tests 4/4; tests 24/24; tests 5/5; tests 25/25; tests 17/17; tests 2/2; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK; links 98/98 | PASS (P0=0, P1=0, P2=3): sha256:3d13eddabb78992d7fdb3866d85a11b263191ce7e449ac9278cc312297defef4 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-20` | `in-progress` / `locally-accepted` | `eca51a341ec60c93d547fa2507916fe8faeb8427` | PASS (exit=0): tests 1/1; tests 1/1; tests 18/18; tests 25/25; tests 5/5; tests 25/25; tests 2/2; checks 4/4; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 132/132 | PASS (P0=0, P1=0, P2=1): sha256:55a63e73d59c1546e248cbc0960e8059f2aada1699a54d0dcc12a6141cf02998 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; docs/errors.md; docs/errors.en.md; docs/refactoring/vault.md | 继承 `KRD-17` |
 | `KRD-05` | `in-progress` / `locally-accepted` | `e4d09e4ecf75a70bc44bfd9cd3ea83b22b42c3e8` | PASS (exit=0): tests 1/1; tests 1/1; tests 1/1; tests 1/1; tests 299/299; tests 19/19; checks 2/2; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 165/165 | PASS (P0=0, P1=0, P2=2): sha256:ba863a2fc933cd70e7a13b1446e4e194ccec5d3974b6deaed7c0bc16b833b74e | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; config/config.toml; config/config-review.toml | 继承 `KRD-17` |
-| `KRD-39` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 1/1; tests 1/1; tests 35/35; tests 25/25; tests 25/25; tests 20/20; tests 2/2; checks 9/9; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 3/3 | PASS (P0=0, P1=0, P2=0): sha256:64751bc5d6759112a07020a18da2f3a14e10691c9b626f0ff38ef2e47c7318dd | PASS (exit=0): docs/refactoring/vault.md | 继承 `KRD-17` |
-| `KRD-23` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-39` | `in-progress` / `locally-accepted` | `94197cd51659460dc4a304822a34ad4ecec3832b` | PASS (exit=0): tests 1/1; tests 1/1; tests 35/35; tests 25/25; tests 25/25; tests 20/20; tests 2/2; checks 9/9; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 3/3 | PASS (P0=0, P1=0, P2=0): sha256:64751bc5d6759112a07020a18da2f3a14e10691c9b626f0ff38ef2e47c7318dd | PASS (exit=0): docs/refactoring/vault.md | 继承 `KRD-17` |
+| `KRD-23` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 1/1; tests 1/1; tests 1/1; tests 12/12; tests 128/128; tests 17/17; tests 21/21; tests 8/8; tests 3/3; checks 3/3; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 189/189 | PASS (P0=0, P1=0, P2=0): sha256:17d9f887daaa5e92934311d2743a0b996682950db3a3a8ce1a5e957520c491c9 | PASS (exit=0): docs/refactoring/integration.md; docs/deployment.md; docs/deployment.zh.md; README.md; README.zh.md | 继承 `KRD-17` |
 | `KRD-06` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-40` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-07` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |

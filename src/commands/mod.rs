@@ -123,7 +123,9 @@ pub(crate) fn builtin_exec(cmd: &str) -> Option<CommandExec> {
 pub(crate) fn load_mode(cmd: &str, args: &ArgMatches) -> Option<LoadMode> {
     match cmd {
         "service" => match args.subcommand_name() {
-            Some("init" | "native-publication-init") => Some(LoadMode::ParsedExistingConfig),
+            Some("init" | "migrate" | "native-publication-init") => {
+                Some(LoadMode::ParsedExistingConfig)
+            }
             _ => Some(LoadMode::FullAppContext),
         },
         "debug" => Some(LoadMode::FullAppContext),
@@ -160,6 +162,23 @@ pub(crate) fn unknown_subcommand(cmd: &str) -> MegaError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn k8s_readiness_service_migrate_builtin() {
+        let args = builtin()
+            .into_iter()
+            .find(|cmd| cmd.get_name() == "service")
+            .unwrap()
+            .try_get_matches_from(["service", "migrate"])
+            .unwrap();
+        assert_eq!(args.subcommand_name(), Some("migrate"));
+        assert_eq!(
+            load_mode("service", &args),
+            Some(LoadMode::ParsedExistingConfig)
+        );
+        let dispatch = builtin_exec("service").expect("service executor");
+        assert!(std::ptr::fn_addr_eq(dispatch, service::exec as CommandExec));
+    }
 
     #[test]
     fn builtin_contains_service_command() {

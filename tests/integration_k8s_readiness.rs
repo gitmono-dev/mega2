@@ -498,3 +498,85 @@ fn k8s_readiness_runtime_ddl_denied() {
 
     rt.block_on(owner.close()).unwrap();
 }
+
+#[test]
+fn k8s_readiness_service_migrate_sigterm_143() {
+    let root = tempfile::tempdir().unwrap();
+    common::write_full_config(&root.path().join("config.toml"));
+    let mut url = Url::parse(&std::env::var("MEGA_DATABASE__DB_URL").unwrap()).unwrap();
+    let fixture = DatabaseGuard::create(url.as_str());
+    url.set_path(&fixture.name);
+    let rt = &fixture.runtime;
+    let db = rt.block_on(Database::connect(url.as_str())).unwrap();
+    let redis = TcpListener::bind("127.0.0.1:0").unwrap();
+    redis.set_nonblocking(true).unwrap();
+    let migrate = || {
+        let mut cmd = Process::command(root.path(), url.as_str(), &["service", "migrate"]);
+        cmd.env("MEGA_DATABASE__AUTO_MIGRATE", "false")
+            .env(
+                "MEGA_REDIS__URL",
+                format!("redis://{}", redis.local_addr().unwrap()),
+            )
+            .env(
+                "MEGA_VAULT__CORE_KEY_PATH",
+                root.path().join("unexpected.key"),
+            );
+        cmd
+    };
+
+    let holder = rt.block_on(db.begin()).unwrap();
+    rt.block_on(holder.execute_unprepared("SELECT pg_advisory_xact_lock(1297043025, 1229867350)"))
+        .unwrap();
+    let mut child = Process(migrate().spawn().unwrap());
+    child.wait_for(|| {
+        rt.block_on(db.query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT 1 FROM pg_locks WHERE locktype='advisory' AND NOT granted
+             AND database=(SELECT oid FROM pg_database WHERE datname=current_database())
+             AND classid=1297043025 AND objid=1229867350 AND objsubid=2",
+        )))
+        .unwrap()
+    });
+    assert_eq!(child.signal(libc::SIGTERM).code(), Some(143));
+    rt.block_on(holder.rollback()).unwrap();
+    let verified = |sql: &str| {
+        rt.block_on(db.query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            sql.to_owned(),
+        )))
+        .unwrap()
+        .unwrap()
+        .try_get::<bool>("", "ok")
+        .unwrap()
+    };
+    assert!(verified(
+        "SELECT to_regclass('public.seaql_migrations') IS NULL AS ok"
+    ));
+
+    for _ in 0..2 {
+        let mut child = Process(migrate().spawn().unwrap());
+        let start = Instant::now();
+        loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                assert_eq!(status.code(), Some(0));
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(120),
+                "migration timed out"
+            );
+            sleep(Duration::from_millis(50));
+        }
+        assert!(verified(
+            "SELECT EXISTS (SELECT 1 FROM seaql_migrations)
+            AND EXISTS (SELECT 1 FROM queue_control WHERE id=1)
+            AND EXISTS (SELECT 1 FROM mst2_metadata_namespace WHERE graph_domain='qualified-v1')
+            AND NOT EXISTS (SELECT 1 FROM vault)
+            AND NOT EXISTS (SELECT 1 FROM vault_create_once) AS ok"
+        ));
+        assert!(!root.path().join("unexpected.key").exists());
+        assert!(!root.path().join("base/vault/core_key.json").exists());
+        assert_eq!(redis.accept().unwrap_err().kind(), ErrorKind::WouldBlock);
+    }
+    rt.block_on(db.close()).unwrap();
+}

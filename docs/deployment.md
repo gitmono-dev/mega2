@@ -200,6 +200,18 @@ ALTER DEFAULT PRIVILEGES GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO mega_
 ALTER DEFAULT PRIVILEGES GRANT USAGE, SELECT ON SEQUENCES TO mega_runtime;
 ```
 
+**Pre-upgrade migration Job**
+
+Back up the database. Run a one-shot Job with the target image and an existing configuration file. Supply the migration role's connection details only to the Job. Keep these credentials out of the application replicas. Run the following command.
+
+```bash
+mega2 --config /etc/mega2/config.toml service migrate
+```
+
+Even with `database.auto_migrate = false`, this command holds the lock described above while applying pending migrations, restoring the `queue_control` singleton and provisioning or verifying the rooted metadata family. It leaves the configuration file unchanged and starts no Vault, Redis, HTTP or SSH services. Continue the rollout only after exit code `0`. On Unix, SIGTERM produces exit code `143`. If the Job fails or is interrupted, pause the rollout, check the database state, resolve the issue and rerun the same command.
+
+**Trace search extension**
+
 - **Extension setup:** A fresh storage-only database runs [`docker/traces_pg_trgm_init.sql`](../docker/traces_pg_trgm_init.sql), which installs `pg_trgm` 1.6 in schema `mega2_extensions`, owned by the NOLOGIN role `mega2_traces_ext_owner`. An existing volume does not rerun that init. [`docker-compose-storage-only.auth-none.yml`](../docker/docker-compose-storage-only.auth-none.yml) does not replace the Postgres service, so it keeps the init mount.
 - **Bootstrap script:** Set `MEGA2_TRACES_PG_ADMIN_URL` to the target database and `MEGA2_TRACES_PG_APP_ROLE` to the application role, then run `scripts/traces_pg_trgm_bootstrap.sh --check` or `--apply`. `--apply` grants that role `USAGE` on the schema and `EXECUTE` on its functions. It does not grant `CREATE` or ownership. If `pg_trgm` is already in another schema, the script stops with `wrong_namespace` and does not move or drop it. The views database `mega2_hp25_views` is separate: point the admin URL at that database and run the same script.
 - **Search index:** The trace fragment GIN index is built by a background task after startup, not by the ordinary migration: a missing or wrong-namespace extension, or a role that cannot create the index, leaves search unavailable but does not stop ordinary startup or traces Git publication. After the operator completes the extension setup, the same running service picks up a valid catalog on its next 60-second check.

@@ -91,6 +91,10 @@ HTTP：`http://127.0.0.1:9000/`。这是仅限本机的匿名设置（`push_auth
 docker compose -f macos-orbstack-storage-only-compose.yml down -v   # 或 linux-storage-only-compose.yml
 ```
 
+## 升级前迁移数据库
+
+使用迁移角色运行 `mega2 --config /etc/mega2/config.toml service migrate`。即使关闭自动迁移，该命令仍会执行迁移并退出。等命令成功后再升级应用副本。权限和 Job 配置见[部署指南](docs/deployment.zh.md)。
+
 ## 贡献
 
 大改动按以下流程推进：

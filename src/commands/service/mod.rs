@@ -17,6 +17,7 @@ use crate::{
 
 pub mod http;
 pub mod init;
+pub mod migrate;
 pub mod multi;
 pub mod native_publication_init;
 pub mod ssh;
@@ -26,6 +27,7 @@ const CONFIG_RELOAD_POLL_INTERVAL: Duration = Duration::from_secs(5);
 pub fn cli() -> Command {
     let subcommands = vec![
         init::cli(),
+        migrate::cli(),
         native_publication_init::cli(),
         http::cli(),
         ssh::cli(),
@@ -67,6 +69,9 @@ pub(crate) async fn exec(ctx: CommandContext, args: &ArgMatches) -> MegaResult {
         _ => return Ok(()),
     };
 
+    if cmd == "migrate" {
+        return migrate::exec(config.database).await;
+    }
     if cmd == "init" {
         return init::exec(config, subcommand_args).await;
     }
@@ -322,7 +327,14 @@ mod tests {
 
         assert_eq!(
             names,
-            vec!["init", "native-publication-init", "http", "ssh", "multi"]
+            vec![
+                "init",
+                "migrate",
+                "native-publication-init",
+                "http",
+                "ssh",
+                "multi"
+            ]
         );
     }
 
