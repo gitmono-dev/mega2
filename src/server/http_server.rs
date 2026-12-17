@@ -470,6 +470,25 @@ async fn shutdown_signal(token: CancellationToken) {
     token.cancelled().await;
 }
 
+#[cfg(unix)]
+fn termination_signal(
+    kind: tokio::signal::unix::SignalKind,
+) -> Result<impl Future<Output = ()>, MegaError> {
+    let mut stream = tokio::signal::unix::signal(kind)
+        .map_err(|e| MegaError::Other(format!("HTTP signal registration failed: {e}")))?;
+    Ok(async move {
+        stream.recv().await;
+    })
+}
+
+async fn service_shutdown(token: &CancellationToken, terminate: impl Future<Output = ()>) {
+    tokio::select! {
+        _ = token.cancelled() => {}
+        _ = tokio::signal::ctrl_c() => {}
+        _ = terminate => {}
+    }
+}
+
 fn broadcast_shutdown(
     shutdown_token: &CancellationToken,
     notification_shutdown: &CancellationToken,
@@ -585,7 +604,10 @@ fn spawn_authz_sync_task(
 /// server. Matches the cleanup-task timeout idiom.
 const SERVER_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 
-pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResult {
+async fn prepare_http(
+    ctx: AppContext,
+    options: CommonHttpOptions,
+) -> Result<(tokio::net::TcpListener, Router, Enforcement, bool), MegaError> {
     crate::config::validate::require_oauth_for_http_service(ctx.storage.config().as_ref())?;
     warn_if_unauthenticated_push(ctx.storage.config().as_ref());
 
@@ -639,7 +661,7 @@ pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResu
         .ok_or_else(|| MegaError::Other("invalid cedar.enforcement".to_string()))?;
     ensure_authz_first_build(&ctx.entity_store, &ctx.storage, enforcement).await?;
 
-    let CommonHttpOptions { host, port } = options.clone();
+    let CommonHttpOptions { host, port } = options;
     let server_url = format!("{host}:{port}");
     let addr = SocketAddr::from_str(&server_url).map_err(|e| {
         MegaError::Other(format!("invalid HTTP listen address `{server_url}`: {e}"))
@@ -650,9 +672,26 @@ pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResu
         ))
     })?;
 
-    let middleware = tower::util::MapRequestLayer::new(rewrite_lfs_request_uri::<Body>);
+    let router = app(ctx, host, port).await?;
+    Ok((listener, router, enforcement, chunk_map_retention_available))
+}
+
+pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResult {
+    #[cfg(unix)]
+    let terminate = termination_signal(tokio::signal::unix::SignalKind::terminate())?;
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
     let shutdown_context = ctx.clone();
-    let app = app(ctx, host.clone(), port).await?;
+    let (listener, app, enforcement, chunk_map_retention_available) =
+        crate::context::startup_stage(
+            &shutdown_context.service_shutdown,
+            prepare_http(ctx, options),
+        )
+        .await?;
+    let addr = listener
+        .local_addr()
+        .map_err(|e| MegaError::Other(format!("HTTP listen address: {e}")))?;
+    let middleware = tower::util::MapRequestLayer::new(rewrite_lfs_request_uri::<Body>);
     let app_with_middleware = middleware.layer(app);
 
     let shutdown_token = CancellationToken::new();
@@ -695,11 +734,8 @@ pub async fn start_http(ctx: AppContext, options: CommonHttpOptions) -> MegaResu
     let mut server_stopped: Option<std::io::Result<()>> = None;
 
     tokio::select! {
-        _ = tokio::signal::ctrl_c() => {
-            tracing::info!("Received shutdown signal (Ctrl+C), starting graceful shutdown...");
-        }
-        _ = shutdown_context.service_shutdown.cancelled() => {
-            tracing::info!("Received shutdown signal (service shutdown token), starting graceful shutdown...");
+        _ = service_shutdown(&shutdown_context.service_shutdown, terminate) => {
+            tracing::info!("Received shutdown signal, starting graceful shutdown...");
         }
         result = server.as_mut() => {
             if let Err(e) = &result {
@@ -2058,6 +2094,31 @@ mod tests {
                 batch_limit: 10,
             }
         );
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_terminate_select() {
+        let token = CancellationToken::new();
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::SignalKind;
+            assert!(termination_signal(SignalKind::from_raw(-1)).is_err());
+        }
+        let fresh = CancellationToken::new();
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            service_shutdown(&fresh, std::future::ready(())),
+        )
+        .await
+        .unwrap();
+        assert!(!fresh.is_cancelled());
+        let signal = service_shutdown(&token, std::future::pending());
+        tokio::pin!(signal);
+        assert!(futures::poll!(&mut signal).is_pending());
+        token.cancel();
+        tokio::time::timeout(Duration::from_secs(1), signal)
+            .await
+            .unwrap();
     }
 
     #[test]

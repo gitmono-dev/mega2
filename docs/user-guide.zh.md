@@ -134,7 +134,7 @@ mega2 --config /etc/mega2/config.toml import-repo remove --path /third-party/<re
 
 - 续做：`--cleanup-id <C>`（配合同一个 `--path`）只继续清扫台账中的这一行，从不摘除存活的仓库，即使该路径已被重新推送也是安全的；不带 `--cleanup-id` 重跑，则会摘除当时存活的仓库（包括期间重新导入的仓库）。主清理完成之后，运行还会按台账清扫该路径其余未完成的清理（`--cleanup-id` 时可能包括更新的行），期间同样不摘除任何仓库；以 `pending` 结束时，其余的行可能尚未处理。
 - 台账无法读取：失败或中断之后，CLI 读取清理台账来给出续做句柄；stderr 说明台账无法读取时（退出码 1，或 130 且结局行不带 id），摘除可能已经提交，先按下一条查台账，再决定续做或重跑。
-- 查询台账：进程被杀死（SIGTERM、SIGHUP 与 SIGKILL 均不处理）、崩溃，或在 `exec -T` 下按了 Ctrl-C 时，先确认命令已结束（Compose 栈可用 `docker compose -f <compose 文件> [-p <项目名>] top mega2` 查看容器内是否还有 `mega2 import-repo remove`），再查询该路径的清理台账（评估栈的库用户与库名都是 `mega2`，其它部署使用服务配置中的数据库）：
+- 查询台账：进程收到 `SIGTERM`（立即以 143 退出，不保证打印续跑句柄）、被 `SIGHUP` 或 `SIGKILL` 终止、崩溃，或在 `exec -T` 下按了 Ctrl-C 时，先确认命令已结束（Compose 栈可用 `docker compose -f <compose 文件> [-p <项目名>] top mega2` 查看容器内是否还有 `mega2 import-repo remove`），再查询该路径的清理台账（评估栈的库用户与库名都是 `mega2`，其它部署使用服务配置中的数据库）：
 
   ```bash
   docker compose -f <compose 文件> [-p <项目名>] exec -T postgres psql -U mega2 -d mega2 -c "SELECT id, repo_id, state FROM import_repo_cleanups WHERE path = '/third-party/<repo>' ORDER BY id"

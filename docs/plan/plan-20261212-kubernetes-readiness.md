@@ -85,12 +85,13 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**v0.60 已通过 R60 独立双审，首卡候选已隔离，待完成 M0 签名落地**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-01 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
 | 时间 | 触发 | 变更内容 | 原卡 → 新卡 | 受影响的引用 |
 |---|---|---|---|---|
+| `2026-12-17 01:36:00 UTC` | KRD-01 本地验收 | 接入 Unix 信号转发和启动取消，验证一次性命令退出码及服务停机，更新双语说明。 | KRD-01 | 实施证据、状态与索引 |
 | `2026-12-16 19:29:22 UTC` | R60 独立双审（`v0.60`） | 两份报告均通过，绑定双仓冻结字节、报告摘要与处置记录，准备签名落地。 | 60 + 36 卡不变 | 双仓 M0 和五份账本 |
 | `2026-12-16 19:19:23 UTC` | R59 双审修订（`v0.60`） | KUI-02 评审发现发布镜像说明还在根目录双语 README 中。补齐写集和三处 ER-06 契约。保留 R59 已签名 KUI-01 的递归排除，新增两个发布 Dockerfile 专用忽略规则的覆盖检查，AC 7 / VER 4。两仓重新冻结并签名落地。 | 60 + 36 卡不变 | KUI-01、02、12、13、14 与五份账本 |
 | `2026-12-16 16:05:44 UTC` | R59 独立双审（`v0.59`） | 两份报告均通过，绑定双仓冻结字节、报告摘要与处置记录，准备签名落地。 | 60 + 36 卡不变 | 双仓 M0 和五份账本 |
@@ -2308,7 +2309,7 @@ EOF
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 利用 [`Cargo.toml`](../../Cargo.toml#L97) 已启用的 `tokio` `full` 特性（`tokio::signal::unix`），替换现有不处理 `SIGTERM` 的信号通路，并明确 **不启用 `ctrlc/termination` 特性**（以免误捕 `SIGHUP` 或把一次性命令的 `SIGTERM` 退出码掩盖为 `0`）：① 在 [`src/cli.rs`](../../src/cli.rs#L230-L248) 让一次性命令收到 `SIGINT` 退出 `130`、收到 `SIGTERM` 退出 `143`（永不返回 `0`，同时保持 `SIGHUP` 默认 OS 语义不被误用）；② 在 [`src/commands/service/mod.rs`](../../src/commands/service/mod.rs#L62-L96) 与 [`src/context/mod.rs`](../../src/context/mod.rs#L377) 于构建 `AppContext` **之前** 创建共享启动 `CancellationToken` 并优先安装 Unix `SIGINT`/`SIGTERM` 转发器，使服务在等待数据库/Vault 启动锁期间收到 `SIGTERM` 亦可立即取消收敛；③ 在 [`src/server/http_server.rs`](../../src/server/http_server.rs#L697-L714) 停机 `select!` 接入 `SignalKind::terminate()` 与启动共享令牌；④ 新建 `tests/integration_k8s_readiness.rs` `(new)` 并更新 [`docs/refactoring/integration.md`](../refactoring/integration.md)，增加 `service http`、受阻初始化阶段与一次性命令的黑盒 `SIGTERM` 测试。 `import-repo` 保留异步记录式 SIGINT，沿用既有中断清理、续跑句柄输出及 130 退出契约，禁止绕过该逻辑直接退出。其 SIGTERM 与其余一次性命令相同，立即退出 143，可能需要按既有恢复流程续跑。
 
@@ -2325,21 +2326,21 @@ EOF
 
 **Acceptance criteria:**
 
-- [ ] `Cargo.toml` 保持不引入 `ctrlc/termination` 特性
-- [ ] 一次性命令进程在收到 Unix `SIGTERM` 时返回退出码 `143`（非 `0`）
-- [ ] 一次性命令进程在收到 `SIGINT` 时返回退出码 `130`（非 `0`）
-- [ ] 长驻服务在 `AppContext` 初始化之前即已注册 `SIGINT` 与 `SIGTERM` 至共享 `CancellationToken` 的转发器
-- [ ] 运行中 `mega2 service http` 收到 `SIGTERM` 后按取消路径优雅结束
-- [ ] 运行中 `mega2 service http` 收到 `SIGTERM` 结束时释放已绑定监听端口
-- [ ] 处于受阻启动初始化阶段的长驻服务收到 `SIGTERM` 后按取消路径非零退出而非挂死等待 `SIGKILL`
-- [ ] 进程不注册 `SIGHUP` 终止处理器（保留默认 OS 语义）
+- [x] `Cargo.toml` 保持不引入 `ctrlc/termination` 特性
+- [x] 一次性命令进程在收到 Unix `SIGTERM` 时返回退出码 `143`（非 `0`）
+- [x] 一次性命令进程在收到 `SIGINT` 时返回退出码 `130`（非 `0`）
+- [x] 长驻服务在 `AppContext` 初始化之前即已注册 `SIGINT` 与 `SIGTERM` 至共享 `CancellationToken` 的转发器
+- [x] 运行中 `mega2 service http` 收到 `SIGTERM` 后按取消路径优雅结束
+- [x] 运行中 `mega2 service http` 收到 `SIGTERM` 结束时释放已绑定监听端口
+- [x] 处于受阻启动初始化阶段的长驻服务收到 `SIGTERM` 后按取消路径非零退出而非挂死等待 `SIGKILL`
+- [x] 进程不注册 `SIGHUP` 终止处理器（保留默认 OS 语义）
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib cli::tests::k8s_readiness_oneshot_sigterm_exit_143 -- --exact` `(new)` 覆盖 import-repo 的 SIGINT 记录分支与 SIGTERM 状态。
-- [ ] `source .env.test && cargo test -p mega2 --lib commands::service::tests::k8s_readiness_signal_forwarder_before_context -- --exact` `(new)` 以 Redis 启动前的观测点验证共享 `service_shutdown` 已可见，沿用同一转发器。
-- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_sigterm_exit_143 -- --exact` `(new)`，在同一组进程生命周期测试中包含启动前数据库阻塞、监听前实锁等待、SSH / multi 启动中断、正常服务停机、SIGHUP 与 import-repo 中断。
-- [ ] `source .env.test && cargo test -p mega2 --lib server::http_server::tests::k8s_readiness_terminate_select -- --exact` `(new)`，区分信号、共享令牌与注册错误。
+- [x] `source .env.test && cargo test -p mega2 --lib cli::tests::k8s_readiness_oneshot_sigterm_exit_143 -- --exact` `(new)` 覆盖 import-repo 的 SIGINT 记录分支与 SIGTERM 状态。
+- [x] `source .env.test && cargo test -p mega2 --lib commands::service::tests::k8s_readiness_signal_forwarder_before_context -- --exact` `(new)` 以 Redis 启动前的观测点验证共享 `service_shutdown` 已可见，沿用同一转发器。
+- [x] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_sigterm_exit_143 -- --exact` `(new)`，在同一组进程生命周期测试中包含启动前数据库阻塞、监听前实锁等待、SSH / multi 启动中断、正常服务停机、SIGHUP 与 import-repo 中断。
+- [x] `source .env.test && cargo test -p mega2 --lib server::http_server::tests::k8s_readiness_terminate_select -- --exact` `(new)`，区分信号、共享令牌与注册错误。
 
 **Dependencies:** `DEP-KRD-03`
 
@@ -29966,6 +29967,22 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+M0（2026-12-17 01:36:00 UTC 核验）。mega2 计划 `6b3311a2d4fa228f77c051e2dcbefe2f788cbb57`，megaui 计划 `be897d9656388f98524548525ec59c4a196365da`、治理 `c554ad5f0580013973133568e9c1f1170f444a34`。三笔本地提交分别核对 3、3、1 个文件、父提交、树、签名头与末尾 DCO。megaui 两棵独立树各通过 247 条链接检查。两份计划冻结版与批注版按 KRD-36、KUI-12 扫描均无裸 HTML 容器标签。落地正文 SHA-256 为 `2bbdbf7b02a9f3e316a6d2edb02078d49f859f6de2df3012c51ee3fdf3c9d4a1`，仓外审批收据 SHA-256 为 `f11a209a36a7380dd4d86251a9887b26b1f9a945cd64ebf379ae39c186b4a8be`。
+
+KRD-01（2026-12-17 01:36:00 UTC，`CARD_BASE=6b3311a2d4fa228f77c051e2dcbefe2f788cbb57`）。按 ER-01 核对独立项目中 PostgreSQL、Redis、RustFS 与测试客户端的健康状态。确认 R59 配对基线、单轴 4 个落点 7 个生产文件、AC 8 和 VER 4。首次评审的 P1 在修订前实测复现，HTTP 和 multi 等待队列锁超过四秒，SSH 受阻时返回 0。现将监听前等待纳入取消路径，SSH 与 multi 核对实际绑定回执，注册错误返回失败。首次评审的四项 P2 分别由注册失败测试、真实上下文与进程补测、WH-13 说明同步和 KRD-04、38 的 Vault 持久化中断恢复分工承接。首次初始化落库与写入密钥文件之间的窗口仍需后续两卡处理，未改 Vault 协议。
+
+四条 VER 原命令各执行 1 项，均通过。VER1 核对一次性命令退出码及 import-repo 分支，未增加 ctrlc 特性。VER2 在真实 AppContext 等待 Redis 握手时取消，另测提前到达的信号。VER3 在 PostgreSQL 握手受阻时对 service init 和 import-repo remove 发送 SIGINT、SIGTERM，分别为 130、143，HTTP 启动收到 SIGTERM 为 1，init 与 HTTP 收到 SIGHUP 均由原信号终止。以阻塞方 PID、等待状态与查询对象共同证明锁等待后，HTTP、multi http 的 queue_control 行锁和 SSH 的 Vault 表锁三例均在持锁期间因 SIGTERM 返回 1。实际监听后的 HTTP、SSH、multi http ssh 均因 SIGTERM 返回 0，单独 HTTP 及两处 SSH 监听端口拒绝新连接。VER4 核对独立信号分支、共享令牌和注册失败。另跑 5 个进程用例，补核 HTTP 启动期 SIGINT 为 1、import-repo 的中断提示与信号退出码。
+
+GC-11 自测及七个生产文件差异通过，八份 Rust 文件未新增 allow、ignore 或软跳过。六份文档 237 条相对链接、docrefs 与双语章节层级核对通过，ER-06 四个校验器各拒绝十种负控，计划结构与保护投影通过。nightly 格式检查、全目标全特性严格 Clippy、cargo build、cargo build --tests 均通过，构建零警告。
+
+R60 计划落地后复核 14 个业务文件与前次候选字节一致。四项指定命令、格式、Clippy、双构建、GC-11 与链接检查重新执行。补充实测在专用测试库预热 Vault 后持 SHARE 锁阻断 SSH 主机密钥首次写入，multi http ssh 已有 HTTP 200，确认 SSH 的 INSERT 等待锁时收到 SIGTERM，退出 1，资源已回收。之前三线程全量库测试通过，后续集成写入测试一项在准备数据时 Redis 超时，二进制不变的单线程定向复跑通过。
+
+Claude Code 于 R60 复审给出 PASS。Codex 作为实施责任人接受以下四项 P2。multi 已启动 HTTP 而 SSH 仍受阻的组合由本次进程探针覆盖，常驻回归分别覆盖 SSH 受阻与 multi 正常停机。启用 github_sync 并首次生成密钥时，创建标记落库至密钥持久化之间被中断会使重启按原有约束拒绝继续，可能需要定向人工修复，不能自动覆盖该标记。单副本首次初始化应等待完成，KRD-16 兼容审计复核。域名解析阻塞时退出可能延至系统解析超时，本次验证使用 IP 地址，KRD-07 预算需考虑该限制。SIGHUP 测试要求由默认信号处置的进程启动，不能在忽略该信号的 nohup 环境下推断产品行为。Vault 初始写入窗口仍由 KRD-04、38 承接，禁止单卡发布。
+
+追加 ER-04 专项验证，cli::tests 12 项、commands:: 125 项、api:: 630 项通过，api:: 中另有既有忽略 1 项，与全量库测试的既有忽略集合重合。multi 实测请求 /api/openapi.json 返回 200，未落盘规范。单线程首次全量通过库、99 项写入及 69 项客户端测试后，四项 LFS 用例均在探测宿主机客户端时失败。容器端已有固定版本，宿主机也有 3.8.1，仅缺 PATH。将该版本放入测试进程专用路径，七项 LFS 定向测试全部通过，未改系统配置和测试条件。
+
+补齐 LFS 后首次全量 traces 测试 114 项通过、1 项因缺少 psql 失败。测试进程专用目录补充 psql 19.0，purge_perimeter 三项定向复跑通过。最终双线程重新从头执行 source .env.test && cargo test --all，25 组共 4015 项通过、0 失败、3 项既有忽略、0 过滤，含 traces 115 项、Vault 13 项、真实客户端 69 项、LFS 7 项及 SSH 协议集成。协议回归使用全量套件中的独立本地 HTTP、SSH 服务及客户端测试。17 个写集文件复核与评审候选哈希一致。未修改原有跳过条件，版本和发布保持冻结。 本卡提交 SHA 在下一张卡核验签名与父链后回填，发布门由 KRD-17 覆盖。
+
 R60 双审（2026-12-16 19:29:22 UTC）。Codex 具名接受 Claude Code 的七项 P2。M60-01、U60-01 恢复 R57 和首次 KRD-01 评审的原始时间。M60-02、U60-02 统一为首卡候选已隔离、待新基线验收。U60-03 将旧忽略规则行号视作历史背景，执行时按当前文件末尾有效规则取证。U60-04 在 KUI-02 原 AC4 内核对双语 README 的实际镜像说明。U60-05 在 KUI-01 同一套件分别覆盖 Web 与协作服务专用忽略文件缺省、等效及不安全三种情形。
 
 Codex 具名接受 Codex 独立报告三项 P2。M60-01 在 KRD-25 V07、V08 执行时先确认双方非空再比对，诊断保持脱敏。U60-01 在 KUI-01 隔离探针明确区分 grep 命中、零命中和工具异常，仅返回 1 为零命中。U60-02 在 KUI-02 VER2 同时检索单文件与全工作流目录的相关参数。以上均在既有验收项内执行，保留全部既定命令与数量。
@@ -29991,11 +30008,11 @@ R57 复核（2026-12-16 15:07:34 UTC）。两仓收口前须核验单一父章�
 R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属说明移出文档栏，KRD-49 见 KRD-14，KRD-46、50、51 见 KRD-52，KRD-48 见 KRD-30，KUI-15 见 KUI-29。KRD-36、16、17 和 KUI-12 随卡逐文件登记。M56-02 明确静态门留证方式，M56-03、U56-04 实测 `timeout` 正常退出 0、超时 124。M56-04 与 Codex M56-01 按原始标题识别，拒绝注释干扰。Claude Code U56-02、03 更正审批和回滚说明。Codex X56-02 归一化后复核终态归属，U56-02 拆分 KUI-14 两项版本验证。
 
 > 全部 `PLAN_BASE` / `CARD_BASE`、测试计数、SHA-256、提交 SHA、tag、Release URL、A–D 门、全局继承门、`KRD-16` 7 表面书面审计记录与仓外 `APPROVED_REVIEW_RECEIPT` / `CLAUDE_REVIEW_REPORT` / `CODEX_REVIEW_REPORT` / `REVIEWED_PLAN_BLOB_FILE` / 可选 `ORIGINAL_REVIEW_RECEIPT` 重锚凭据摘要均写入本节（严禁仓内新建外部证据文件）。
-> - `PLAN_BASE`：双审通过，签名落地并核验后在首卡回填。若因 `DEP-KRD-04` 在保持保护投影不变前提下 rebase，须将 `PLAN_BASE` 重锚为 rebase 后计划落地提交并在仓外 `APPROVED_REVIEW_RECEIPT["mega2"]` 记录 `rebased_from_plan_base` 及 `ORIGINAL_REVIEW_RECEIPT`。 KRD-36 后重锚依 `DEP-KRD-04` 重做联调与交接，禁止沿用旧封签。
+> - `PLAN_BASE`：`6b3311a2d4fa228f77c051e2dcbefe2f788cbb57`。若因 `DEP-KRD-04` 在保持保护投影不变前提下 rebase，须将 `PLAN_BASE` 重锚为 rebase 后计划落地提交并在仓外 `APPROVED_REVIEW_RECEIPT["mega2"]` 记录 `rebased_from_plan_base` 及 `ORIGINAL_REVIEW_RECEIPT`。 KRD-36 后重锚依 `DEP-KRD-04` 重做联调与交接，禁止沿用旧封签。
 > - `REVIEWED_PLAN_BLOB_SHA256` / `MEGAUI_REVIEWED_PLAN_BLOB_SHA256`：`4e5420a3fa933ce5a575f396e30ee0a1dd9d6faa8e0a4ba7ca091def24275c9a` / `33cb22c825acfea74a278ca08c7c943c0f8f4d9c830a1399b4861773e015aa33`（双 64-hex，预批注冻结的 `v0.60` 双计划字节 SHA-256，由互异的 R60 `CLAUDE_REVIEW_REPORT` 与 `CODEX_REVIEW_REPORT` 在逐行与全文折叠后均精确唯一声明一次）。
 > - `NORMATIVE_SLICE_SHA256`：`8ff9309fb954834301e3fbc1997621b0cfc7b4418bf572c88087a380e97092c8`（64-hex，经六段单射标签化保护投影 `canonicalize_protected_plan` 规范化后的计划保护投影 SHA-256：带 `TEXT:`/`CHECKBOX:`/`LIFECYCLE:` 行标记与字节长度定界，锁定第 0 字节起到 `## 评审结论与修订记录`、`## 已决议设计决策..## 任务卡`、`## 测试矩阵..## 实施证据汇总`［含 `## 兼容与文档收口`］及 `## 非目标与延后项..## 完成判据` 逐字节不变；仅卡片区与 `## 完成判据..EOF` 非代码块内按 CommonMark `0..3` 空格规则放行 `[ ]`/`[x]`/`[X]` 勾选框（`-` 后至少一个空白并以 `CHECKBOX:<len>:<prefix>\x00<suffix>` 长度定界），`## 兼容与文档收口` 锁定至 `KRD-17` 后于 `KRD-18` 绑定 `MEGA2_RELEASE_SHA` 勾选，卡片区另放行 8 组文档化合法 `Lifecycle / Acceptance`）。
-> - `EXPECTED_PLAN_BLOB_SHA256`：待开工（64-hex，绑定落地权威计划 blob）。
-> - `APPROVED_REVIEW_RECEIPT`：待开工（须位于双仓工作树目录之外，包含 `claude_verdict` / `codex_verdict` / `p0: 0` / `p1: 0` / `review_round` / 绝对路径 `claude_report_path` / `claude_report_sha256` / 绝对路径 `codex_report_path` / `codex_report_sha256` 与嵌套 `mega2` / `megaui` 子记录［前置各含 `plan_blob_sha256` / `reviewed_plan_blob_sha256` / `normative_slice_sha256` / 绝对双仓外 `reviewed_plan_blob_path` / `plan_base` / 可选 `rebased_from_plan_base` + `original_receipt_path` + `original_receipt_sha256`］）。
+> - `EXPECTED_PLAN_BLOB_SHA256`：`2bbdbf7b02a9f3e316a6d2edb02078d49f859f6de2df3012c51ee3fdf3c9d4a1`（64-hex，绑定落地权威计划 blob）。
+> - `APPROVED_REVIEW_RECEIPT`：`f11a209a36a7380dd4d86251a9887b26b1f9a945cd64ebf379ae39c186b4a8be`（须位于双仓工作树目录之外，包含 `claude_verdict` / `codex_verdict` / `p0: 0` / `p1: 0` / `review_round` / 绝对路径 `claude_report_path` / `claude_report_sha256` / 绝对路径 `codex_report_path` / `codex_report_sha256` 与嵌套 `mega2` / `megaui` 子记录［前置各含 `plan_blob_sha256` / `reviewed_plan_blob_sha256` / `normative_slice_sha256` / 绝对双仓外 `reviewed_plan_blob_path` / `plan_base` / 可选 `rebased_from_plan_base` + `original_receipt_path` + `original_receipt_sha256`］）。
 > - `PLAN_AMENDMENT_SHA`：本次必须为空。
 > - **前序卡、终态行证据格式与双向跨仓交接约定（`X14-03`..`X18-04`/`M17-01`..`M18-02`）：** `### 任务卡推进证据表` 仅接受经反引号隔离/HTML5 `<!-->` / `<!--->` / `--!?>` 及表行 `<!--` 禁令 `strip_unfenced_html_comments` 后精确 1 张 7 列表且每行首尾严格带 `|`；前序 59 卡与终态 `KRD-18` 的 `卡内 VER` 须为封闭非空 `;` 分隔结构化格式 `PASS (exit=0): <结构化项; ...>`，`ER-05 Review` 须为 `PASS (P0=0, P1=0[, P2=<n>])[: <结构化项; ...>]`，`ER-06`（仅指定 11 项无文档卡放行 `N/A`，`KRD-06`/`26` 须登记实际文档）与 `C/D` 列须由 `check_er06_cd_cell` 通过（入口 `NFKC`/全角斜杠先归约、拒全角/不适用/无别名、`<100%` 百分比、`0 tests run`、英文词数/前缀后缀/链式比率及 `PASS (exit=0):` 剥离；仅 `KRD-18` 终态行第 7 列放行 `自身按例外记 remote-pending`，第 6 列须为 `终态 3 文档闭合` 或 `PASS (exit=0): ...`）；`DEP-KRD-06` 与 `KRD-36` 联调须在 Compose 启动前核验仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256`、`governance_commit` 与同胞 `megaui` 33 笔线性单父有序签名链，每轮 Compose 均实时校验运行容器 `.Image`/OCI 标签，`KRD-36 VER2..5` 入口先判安全路径/拒符号链接/输入别名并吊销既有 `DEP_KRD_05_HANDOFF_FILE` 与当前/后续阶段及历史 owned 暂存后再校 `KRD36_RUN_ID`，`VER6` 入口先核安路径并吊销旧封签再校 `KRD36_RUN_ID`、`type+==` 判等各阶段回执并校验全 57 笔（`KRD-01..15,19..60`）线性签名链与唯一 `### 任务卡推进证据表`（禁全类 HTML 标签/PI/声明、唯一反引号 ID、56 前序 SHA+`KRD-36` `self-commit` 与封闭 `_DOC_EVIDENCE_RE` 路径+`_CD_AFFIRM_RE` 肯定式证据校验）后原子封签 `DEP_KRD_05_HANDOFF_FILE` 供 `../megaui` `KUI-12`/`KUI-13` 核验。
 
@@ -30003,7 +30020,7 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 
 | 任务 | Lifecycle / Acceptance | 提交 SHA | 卡内 VER + 全局继承门（`fmt`/`clippy`/`GC-11`/`PLAN_BASE` diff） | ER-05 Review | ER-06 文档逐文件核对 | C/D 门证据 |
 |---|---|---|---|---|---|---|
-| `KRD-01` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-01` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 4/4; cases 5/5; HTTP_LOCK_OK; MULTI_LOCK_OK; MULTI_SSH_LOCK_OK; SSH_LOCK_OK; HTTP_STOP_OK; MULTI_STOP_OK; SSH_STOP_OK; IMPORT_OK; HUP_OK; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK; FULL_OK; links 237/237 | PASS (P0=0, P1=0, P2=4): sha256:dd2662c2644c623263317a571c43443187dc2b0ae8eca3015e60ffb4faf63896 | PASS (exit=0): docs/refactoring/integration.md; docs/refactoring/storage-events.md; docs/deployment.md; docs/deployment.zh.md; docs/user-guide.md; docs/user-guide.zh.md | 继承 `KRD-17` |
 | `KRD-02` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-37` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
 | `KRD-03` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |

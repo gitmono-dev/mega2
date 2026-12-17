@@ -59,7 +59,7 @@ pub struct AppContext {
     pub notification_shutdown: CancellationToken,
 
     /// Service-level shutdown token (WH-13). The `service` command forwards the
-    /// first Ctrl+C here, so a signal arriving before a server registers its own
+    /// first SIGINT or SIGTERM here, so a signal arriving before a server registers its own
     /// signal handler is still observed (the token is sticky) and every exit
     /// passes through the cleanup tail.
     pub service_shutdown: CancellationToken,
@@ -129,6 +129,17 @@ pub(crate) async fn bootstrap_monorepo_with_commit_time(
         .await
 }
 
+pub(crate) async fn startup_stage<T>(
+    shutdown: &CancellationToken,
+    stage: impl Future<Output = Result<T, MegaError>>,
+) -> Result<T, MegaError> {
+    tokio::select! {
+        biased;
+        _ = shutdown.cancelled() => Err(MegaError::Other("service startup cancelled".into())),
+        result = stage => result,
+    }
+}
+
 impl AppContext {
     /// Creates a new application context with the given configuration.
     ///
@@ -141,19 +152,19 @@ impl AppContext {
     /// is built here via the inlined orbit factory, so callers no longer
     /// pre-build and inject it.
     pub async fn new(config: crate::config::Config) -> Result<Self, MegaError> {
-        // TP-15 ①④⑤ (and the rest of Config::validate) must fail-close here:
-        // `config validate` is a CLI path; service http/ssh/debug go through
-        // AppContext without that command.
-        config.validate()?;
-        config.monorepo.ensure_normal_service_object_format()?;
-        Self::new_with_monorepo_initialization(config).await
+        Self::new_with_shutdown(config, CancellationToken::new()).await
     }
 
-    async fn new_with_monorepo_initialization(
-        config: crate::config::Config,
-    ) -> Result<Self, MegaError> {
-        let config = Arc::new(config);
-
+    async fn bootstrap_storage(
+        config: &Arc<crate::config::Config>,
+    ) -> Result<
+        (
+            crate::jupiter::storage::Storage,
+            VaultCore,
+            Arc<SharedEntityStore>,
+        ),
+        MegaError,
+    > {
         // One DB connection, shared by the bootstrap vault and the full storage.
         let db_connection =
             Arc::new(crate::jupiter::storage::init::database_connection(&config.database).await?);
@@ -187,7 +198,6 @@ impl AppContext {
             object_store,
         )
         .await?;
-        let config_handle = storage.config_handle();
 
         // Create the shared authorization snapshot holder (ADR-UN-02) and inject
         // the same `Arc` into `Storage` (write-path notify) and the HTTP state
@@ -201,7 +211,20 @@ impl AppContext {
         // the single application emitter owner. Disabled configs return
         // without resolving anything (AC1); any failure is a startup error
         // (AC3) before an owner exists, so nothing needs draining here.
-        bind_storage_event_emitter(&config, &mut storage, &vault).await?;
+        bind_storage_event_emitter(config, &mut storage, &vault).await?;
+        Ok((storage, vault, entity_store))
+    }
+
+    pub(crate) async fn new_with_shutdown(
+        config: crate::config::Config,
+        service_shutdown: CancellationToken,
+    ) -> Result<Self, MegaError> {
+        config.validate()?;
+        config.monorepo.ensure_normal_service_object_format()?;
+        let config = Arc::new(config);
+        let (storage, vault, entity_store) =
+            startup_stage(&service_shutdown, Self::bootstrap_storage(&config)).await?;
+        let config_handle = storage.config_handle();
         // MC-09: the server-signing vault handle reaches the synthetic-commit
         // sites through storage; vault is built before storage above.
         let storage = storage.with_vault(vault.clone());
@@ -316,20 +339,21 @@ impl AppContext {
                 notification_shutdown,
             ))
         };
-        let (connection, notification_shutdown) = match post_owner_tail.await {
-            Ok(parts) => parts,
-            Err(error) => {
-                storage.storage_event_emitter.shutdown().await;
-                // The completion is recorded only after the drain, matching
-                // the WH-13 service-tail receipt ordering; the line carries
-                // category fields only — no URIs, secrets or bodies.
-                tracing::info!(
-                    category = "lifecycle",
-                    "storage_events_startup_failure_drained"
-                );
-                return Err(error);
-            }
-        };
+        let (connection, notification_shutdown) =
+            match startup_stage(&service_shutdown, post_owner_tail).await {
+                Ok(parts) => parts,
+                Err(error) => {
+                    storage.storage_event_emitter.shutdown().await;
+                    // The completion is recorded only after the drain, matching
+                    // the WH-13 service-tail receipt ordering; the line carries
+                    // category fields only — no URIs, secrets or bodies.
+                    tracing::info!(
+                        category = "lifecycle",
+                        "storage_events_startup_failure_drained"
+                    );
+                    return Err(error);
+                }
+            };
 
         let mut storage = storage;
         if config.mst2.projection_observation_enabled {
@@ -374,7 +398,7 @@ impl AppContext {
             config_handle,
             connection,
             notification_shutdown,
-            service_shutdown: CancellationToken::new(),
+            service_shutdown,
             entity_store,
             github_sync_worker,
         })

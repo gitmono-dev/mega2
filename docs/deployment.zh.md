@@ -135,6 +135,8 @@ cargo build --release -p mega2   # 产物 target/release/mega2
 
 进程管理：mega2 是单一长驻进程，用 systemd 或容器 restart policy 管理即可；状态全部在外部依赖（Postgres / Redis / 对象存储）与 `MEGA_BASE_DIR` 数据目录。配置热重载为 5s 轮询 watcher，只有白名单字段即时生效，其余字段报 `restart_required`（见 [`src/config/reload.rs`](../src/config/reload.rs)）——改配置后留意日志，需要时重启进程。
 
+在 Unix 上，将 `SIGTERM` 或 `SIGINT` 直接发给 mega2 服务进程。若服务正在初始化数据库或 Vault，或在监听前等待 HTTP 队列锁或 SSH 主机密钥，信号会取消启动，命令以非零状态退出。这个规则也适用于 `service multi`。开始监听后，HTTP 服务会优雅停机，SSH 服务会停止监听并限时等待任务结束。一次性命令收到 `SIGTERM` 时退出码为 143，收到 `SIGINT` 时为 130。`import-repo` 对 `SIGINT` 先执行中断清理，恢复步骤见[用户指南](user-guide.zh.md)。`SIGHUP` 保留系统默认行为。
+
 ## 4. 外部依赖与最低要求
 
 | 依赖 | 说明 |

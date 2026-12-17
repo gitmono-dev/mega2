@@ -36,7 +36,11 @@ pub struct SshCustom {
 }
 
 /// start an ssh server
-pub async fn start_server(ctx: AppContext, command: &SshOptions) -> MegaResult {
+pub async fn start_server(
+    ctx: AppContext,
+    command: &SshOptions,
+    bound: tokio::sync::oneshot::Sender<()>,
+) -> MegaResult {
     // we need to persist the key to prevent key expired after server restart.
     let p_key = load_key(ctx.clone()).await?;
     let ru_config = russh::server::Config {
@@ -106,6 +110,10 @@ pub async fn start_server(ctx: AppContext, command: &SshOptions) -> MegaResult {
     let bound_addr = listener
         .local_addr()
         .map_err(|e| MegaError::Other(format!("SSH server failed: {e}")))?;
+    if ctx.service_shutdown.is_cancelled() {
+        return Err(MegaError::Other("SSH startup cancelled".into()));
+    }
+    let _ = bound.send(());
     tracing::info!(address = %bound_addr, "SSH server started up");
     ssh_server
         .run_on_socket(ru_config, &listener)

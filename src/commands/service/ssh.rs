@@ -39,13 +39,22 @@ pub(crate) async fn exec(ctx: AppContext, args: &ArgMatches) -> MegaResult {
     run_until_ctrl_c(ctx, server_matchers).await
 }
 
+// An aborted task is a clean shutdown only after the listener was bound.
+// Always propagate genuine child errors before consulting the receipt.
+pub(super) fn require_bound(mut bound: tokio::sync::oneshot::Receiver<()>) -> MegaResult {
+    bound
+        .try_recv()
+        .map_err(|_| MegaError::Other("SSH startup cancelled".into()))
+}
+
 /// `start_server` runs forever with no shutdown token and is out of scope for
 /// WH-13, so shutdown is handled here: the server runs in a task, and the
 /// shared service shutdown token (fed by Ctrl+C via the `service` forwarder)
 /// aborts it, joined with a bounded wait before the cleanup tail runs.
 async fn run_until_ctrl_c(ctx: AppContext, options: SshOptions) -> MegaResult {
     let service_shutdown = ctx.service_shutdown.clone();
-    let mut server = tokio::spawn(async move { start_server(ctx, &options).await });
+    let (notify, bound) = tokio::sync::oneshot::channel();
+    let mut server = tokio::spawn(async move { start_server(ctx, &options, notify).await });
     tokio::select! {
         result = &mut server => {
             result.map_err(|error| MegaError::Other(format!("SSH server task failed to join: {error}")))?
@@ -75,7 +84,8 @@ async fn run_until_ctrl_c(ctx: AppContext, options: SshOptions) -> MegaResult {
                 }
             }
         }
-    }
+    }?;
+    require_bound(bound)
 }
 
 #[cfg(test)]

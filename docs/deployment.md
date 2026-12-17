@@ -135,6 +135,8 @@ Choose the service shape as needed (full CLI surface in `src/commands/mod.rs` an
 
 Process management: mega2 is a single long-running process; manage it with systemd or a container restart policy. All state lives in the external dependencies (Postgres / Redis / object storage) and the `MEGA_BASE_DIR` data directory. Config hot reload is a 5-second polling watcher; only whitelisted fields apply live, everything else reports `restart_required` (see [`src/config/reload.rs`](../src/config/reload.rs)) — watch the logs after config edits and restart when required.
 
+On Unix, send `SIGTERM` or `SIGINT` directly to the mega2 service process. During startup, the signal cancels database or Vault initialization and any wait for the HTTP queue lock or SSH host key before binding. The command exits with a nonzero status. This also applies to `service multi`. Once listening, HTTP shuts down gracefully and SSH stops listening with a bounded wait for its task to finish. One-shot commands exit with 143 on `SIGTERM` and 130 on `SIGINT`. On `SIGINT`, `import-repo` performs interrupt cleanup first. See the [user guide](user-guide.md) for recovery steps. `SIGHUP` retains its default OS behavior.
+
 ## 4. External dependencies & minimum requirements
 
 | Dependency | Notes |

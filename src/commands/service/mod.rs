@@ -4,6 +4,7 @@ use std::{future::Future, path::PathBuf, time::Duration};
 
 use clap::{ArgMatches, Command};
 use tokio::{sync::watch, task::JoinHandle};
+use tokio_util::sync::CancellationToken;
 
 use crate::{
     cli::config_reload_log_subscriber,
@@ -35,6 +36,23 @@ pub fn cli() -> Command {
         .subcommands(subcommands)
 }
 
+fn forward_shutdown(rx: Option<watch::Receiver<bool>>) -> (CancellationToken, JoinHandle<()>) {
+    let shutdown = CancellationToken::new();
+    if rx.as_ref().is_some_and(|receiver| *receiver.borrow()) {
+        shutdown.cancel();
+    }
+    let token = shutdown.clone();
+    let task = tokio::spawn(async move {
+        if let Some(mut receiver) = rx {
+            let _ = receiver.wait_for(|recorded| *recorded).await;
+        } else {
+            let _ = tokio::signal::ctrl_c().await;
+        }
+        token.cancel();
+    });
+    (shutdown, task)
+}
+
 #[tokio::main]
 pub(crate) async fn exec(ctx: CommandContext, args: &ArgMatches) -> MegaResult {
     if let Some(("native-publication-init", subcommand_args)) = args.subcommand() {
@@ -59,41 +77,21 @@ pub(crate) async fn exec(ctx: CommandContext, args: &ArgMatches) -> MegaResult {
         )));
     }
 
-    // The CLI installed a recording Ctrl+C handler before config load, so a
-    // signal arriving this early is already captured in the watch channel
-    // instead of default-terminating the process.
-    let sigint = crate::cli::service_sigint_receiver();
-    let context = AppContext::new(config).await?;
+    let (shutdown, signal_forwarder) = forward_shutdown(crate::cli::service_sigint_receiver());
+    let context = match AppContext::new_with_shutdown(config, shutdown).await {
+        Ok(context) => context,
+        Err(error) => {
+            signal_forwarder.abort();
+            let _ = signal_forwarder.await;
+            return Err(error);
+        }
+    };
 
     // Every exit after a successful AppContext creation — subscriber or
     // watcher setup failure, subcommand parse/startup/runtime error, Ctrl+C
     // or normal return — goes through the cleanup tail (WH-13). A failed
     // AppContext::new has no emitter to drain; that path belongs to WH-11.
     let emitter = context.storage.storage_event_emitter.clone();
-    // Forward the first Ctrl+C to the shared shutdown token: the token is
-    // sticky, so a signal landing before a server registers its own handler
-    // is still observed by the first select that polls it.
-    let signal_forwarder = tokio::spawn({
-        let service_shutdown = context.service_shutdown.clone();
-        async move {
-            match sigint {
-                // A signal recorded before this point is already visible in
-                // the channel state, so nothing is lost.
-                Some(mut rx) => {
-                    if !*rx.borrow() {
-                        let _ = rx.changed().await;
-                    }
-                }
-                // The recording handler is always installed for service
-                // subcommands; absent in-process (tests), fall back to a
-                // direct lazy listener.
-                None => {
-                    let _ = tokio::signal::ctrl_c().await;
-                }
-            }
-            service_shutdown.cancel();
-        }
-    });
     let setup = async {
         context
             .config_handle
@@ -272,6 +270,50 @@ mod tests {
     };
 
     #[test]
+    fn k8s_readiness_signal_forwarder_before_context() {
+        let root = tempfile::tempdir().unwrap();
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (database, _schema) =
+            runtime.block_on(crate::jupiter::tests::test_db_config(root.path()));
+        let lock = env_lock();
+        let _base = crate::config::testing::EnvVarGuard::set(
+            &lock,
+            "MEGA_BASE_DIR",
+            root.path().to_str().unwrap(),
+        );
+        let mut config = isolated_config(root.path().join("config"));
+        config.database = database;
+        runtime.block_on(async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            config.redis.url = format!("redis://{}", listener.local_addr().unwrap());
+            let (tx, rx) = watch::channel(false);
+            let (shutdown, task) = forward_shutdown(Some(rx));
+            let startup = AppContext::new_with_shutdown(config, shutdown.clone());
+            tokio::pin!(startup);
+            // Observe Redis initialization on the real context, before the
+            // peer has answered any handshake or the service can start.
+            let _peer = tokio::select! {
+                peer = listener.accept() => peer.unwrap(),
+                result = &mut startup => panic!("unexpected bootstrap result: {:?}", result.err()),
+                _ = tokio::time::sleep(Duration::from_secs(60)) => panic!("Redis connection not attempted"),
+            };
+            tx.send_replace(true);
+            let result = tokio::time::timeout(Duration::from_secs(5), startup).await.unwrap();
+            assert!(matches!(result, Err(MegaError::Other(message)) if message == "service startup cancelled"));
+            assert!(shutdown.is_cancelled());
+            task.await.unwrap();
+
+            let (early, task) = forward_shutdown(Some(tx.subscribe()));
+            assert!(early.is_cancelled());
+            assert!(crate::context::startup_stage(&early, async { Ok(()) }).await.is_err());
+            task.await.unwrap();
+        });
+    }
+
+    #[test]
     fn service_cli_contains_mega_service_subcommands() {
         let names = cli()
             .get_subcommands()
@@ -365,7 +407,6 @@ mod tests {
     };
 
     use bytes::Bytes;
-    use tokio_util::sync::CancellationToken;
     use uuid::Uuid;
 
     use crate::{

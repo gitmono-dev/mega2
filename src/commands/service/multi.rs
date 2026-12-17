@@ -69,19 +69,26 @@ pub(crate) async fn exec(ctx: AppContext, args: &ArgMatches) -> MegaResult {
     let http_server =
         tokio::spawn(async move { http_server::start_http(context_clone, http).await });
 
+    let mut ssh_bound = None;
     let ssh_server = if service_type.contains(&StartCommand::Ssh) {
         let ssh = SshOptions {
             common: server_matchers.http.clone(),
             custom: server_matchers.ssh,
         };
-        tokio::spawn(async move { ssh_server::start_server(ctx, &ssh).await })
+        let (notify, bound) = tokio::sync::oneshot::channel();
+        ssh_bound = Some(bound);
+        tokio::spawn(async move { ssh_server::start_server(ctx, &ssh, notify).await })
     } else {
         // Placeholder sibling: `service multi http` must keep running until
         // the HTTP child stops, so this task never completes on its own.
         tokio::spawn(async { std::future::pending::<MegaResult>().await })
     };
 
-    run_until_first_child(http_server, ssh_server, service_shutdown).await
+    run_until_first_child(http_server, ssh_server, service_shutdown).await?;
+    if let Some(bound) = ssh_bound {
+        super::ssh::require_bound(bound)?;
+    }
+    Ok(())
 }
 
 /// The first child to finish decides the overall result; the sibling is
