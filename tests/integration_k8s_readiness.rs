@@ -715,3 +715,212 @@ fn k8s_readiness_shutdown_budget_slow_drain() {
     assert!(!log.contains("child did not stop within the grace"));
     assert!(start.elapsed() < Duration::from_secs(88));
 }
+
+struct IssuerRedis(String);
+
+impl IssuerRedis {
+    fn start() -> Self {
+        let result = Command::new("docker")
+            .args([
+                "run",
+                "-d",
+                "--rm",
+                "--label",
+                "mega2.test=snowflake",
+                "-p",
+                "127.0.0.1::6379",
+                "redis:8.10.1-alpine3.23",
+                "redis-server",
+                "--appendonly",
+                "yes",
+                "--appendfsync",
+                "always",
+                "--maxmemory-policy",
+                "noeviction",
+            ])
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        let id = String::from_utf8(result.stdout).unwrap().trim().to_owned();
+        assert!(id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+        Self(id)
+    }
+
+    fn seed(&self) -> (std::net::SocketAddr, redis::Connection) {
+        let port = Command::new("docker")
+            .args(["port", &self.0, "6379/tcp"])
+            .output()
+            .unwrap();
+        assert!(port.status.success());
+        let address: std::net::SocketAddr = std::str::from_utf8(&port.stdout)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(address.ip().is_loopback());
+        let client = redis::Client::open(format!("redis://{address}")).unwrap();
+        let start = Instant::now();
+        let mut connection = loop {
+            if let Ok(mut conn) = client.get_connection_with_timeout(Duration::from_secs(1)) {
+                conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+                if matches!(
+                    redis::cmd("PING").query::<String>(&mut conn).as_deref(),
+                    Ok("PONG")
+                ) {
+                    break conn;
+                }
+            }
+            assert!(start.elapsed() < Duration::from_secs(20));
+            sleep(Duration::from_millis(50));
+        };
+        assert_eq!(
+            redis::cmd("DBSIZE")
+                .query::<usize>(&mut connection)
+                .unwrap(),
+            0
+        );
+        let info = redis::cmd("INFO")
+            .arg("server")
+            .query::<String>(&mut connection)
+            .unwrap();
+        let run = info
+            .lines()
+            .find_map(|line| line.strip_prefix("run_id:"))
+            .unwrap();
+        let mut seed = redis::cmd("HSET");
+        seed.arg("mega2:snowflake:hwm:v2")
+            .arg("run_id")
+            .arg(run)
+            .arg("generation")
+            .arg(uuid::Uuid::new_v4().to_string());
+        for slot in 0..64 {
+            seed.arg(slot).arg(0);
+        }
+        assert_eq!(seed.query::<usize>(&mut connection).unwrap(), 66);
+        (address, connection)
+    }
+}
+
+impl Drop for IssuerRedis {
+    fn drop(&mut self) {
+        let result = Command::new("docker")
+            .args(["stop", "-t", "1", &self.0])
+            .output();
+        if !std::thread::panicking() {
+            assert!(result.unwrap().status.success());
+        }
+    }
+}
+
+// Obtain Cargo's actual test executable. The pause inside the generation
+// critical section is deliberately unavailable in production builds.
+fn issuer_harness(root: &Path) -> std::path::PathBuf {
+    let output = root.join("artifacts");
+    let mut build = Process(
+        Command::new(env!("CARGO"))
+            // The outer test package's metadata invalidates ring's build script.
+            .env_remove("CARGO_MANIFEST_DIR")
+            .env_remove("CARGO_PKG_NAME")
+            .env_remove("CARGO_PKG_VERSION_MAJOR")
+            .env_remove("CARGO_PKG_VERSION_MINOR")
+            .env_remove("CARGO_PKG_VERSION_PATCH")
+            .env_remove("CARGO_PKG_VERSION_PRE")
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .args([
+                "test",
+                "-p",
+                "mega2",
+                "--lib",
+                "--no-run",
+                "--locked",
+                "--offline",
+                "--message-format=json",
+            ])
+            .args(if cfg!(debug_assertions) {
+                vec![]
+            } else {
+                vec!["--release"]
+            })
+            .stdout(std::fs::File::create(&output).unwrap())
+            .spawn()
+            .unwrap(),
+    );
+    let start = Instant::now();
+    loop {
+        if let Some(status) = build.0.try_wait().unwrap() {
+            assert!(
+                status.success(),
+                "could not build the private issuer harness"
+            );
+            break;
+        }
+        assert!(start.elapsed() < Duration::from_secs(1200));
+        sleep(Duration::from_millis(100));
+    }
+    let artifacts = std::fs::read_to_string(output).unwrap();
+    let paths: Vec<_> = artifacts
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|v| {
+            v["reason"] == "compiler-artifact"
+                && v["target"]["name"] == "mega2_core"
+                && v["profile"]["test"] == true
+        })
+        .map(|v| std::path::PathBuf::from(v["executable"].as_str().unwrap()))
+        .collect();
+    assert_eq!(paths.len(), 1);
+    paths.into_iter().next().unwrap()
+}
+
+#[test]
+fn k8s_readiness_snowflake_pause_leaks_zero() {
+    let root = tempfile::tempdir().unwrap();
+    let exe = issuer_harness(root.path());
+    let server = IssuerRedis::start();
+    let (address, mut conn) = server.seed();
+    const TEST: &str =
+        "jupiter::utils::id_generator::tests::k8s_readiness_pause_across_next_id_discards_id";
+    let mut child = Process(
+        Command::new(exe)
+            .current_dir(root.path())
+            .env_clear()
+            .env("MEGA2_TEST_PAUSE_ISSUER", address.to_string())
+            .args([TEST, "--exact"])
+            .spawn()
+            .unwrap(),
+    );
+    let pid = libc::pid_t::try_from(child.0.id()).unwrap();
+    let start = Instant::now();
+    loop {
+        let mut state = 0;
+        // SAFETY: only inspect our child, with a valid status output pointer.
+        let result = unsafe { libc::waitpid(pid, &mut state, libc::WUNTRACED | libc::WNOHANG) };
+        if result == pid {
+            if !libc::WIFSTOPPED(state) {
+                // waitpid already reaped the child. Its PID could be reused.
+                std::mem::forget(child);
+                panic!("issuer exited before SIGSTOP");
+            }
+            assert_eq!(libc::WSTOPSIG(state), libc::SIGSTOP);
+            break;
+        }
+        assert_eq!(result, 0);
+        assert!(start.elapsed() < Duration::from_secs(20));
+        sleep(Duration::from_millis(10));
+    }
+    let mut ttl = || {
+        redis::cmd("PTTL")
+            .arg("mega2:snowflake:worker:0")
+            .query::<i64>(&mut conn)
+            .unwrap()
+    };
+    assert!(ttl() > 25_000);
+    sleep(Duration::from_secs(26));
+    assert!((1..5000).contains(&ttl()));
+    assert_eq!(child.signal(libc::SIGCONT).code(), Some(1));
+    assert_eq!(
+        std::fs::read_to_string(root.path().join("outcome")).unwrap(),
+        "generated=1 returned=0 poisoned cancelled"
+    );
+    assert!(ttl() > 0);
+}

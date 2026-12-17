@@ -102,8 +102,12 @@ pub fn try_next_id() -> Result<i64, MegaError> {
         ensure_initialized();
         return Ok(IdInstance::next_id());
     }
+    try_next_with(IdInstance::next_id)
+}
+
+fn try_next_with(next: impl FnMut() -> i64) -> Result<i64, MegaError> {
     let lease = active()?;
-    lease.issue(IdInstance::next_id).inspect_err(|_| {
+    lease.issue(next).inspect_err(|_| {
         lease.refusal_code();
     })
 }
@@ -124,7 +128,161 @@ fn hash_worker_id(identity: &str) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        process::Command,
+        time::{Duration, Instant, SystemTime},
+    };
+
     use super::*;
+    use crate::jupiter::redis::snowflake_worker::{EPOCH_MS, tests as workers};
+
+    #[tokio::test]
+    async fn k8s_readiness_pause_across_next_id_discards_id() {
+        #[cfg(unix)]
+        if let Ok(address) = std::env::var("MEGA2_TEST_PAUSE_ISSUER") {
+            let shutdown = workers::start_test_issuer(&address).await;
+            assert!(try_next_id().is_ok());
+            let result = try_next_with(|| {
+                let candidate = IdInstance::next_id();
+                // SAFETY: pause only this disposable child, while the issue lock is held.
+                assert_eq!(unsafe { libc::raise(libc::SIGSTOP) }, 0);
+                candidate
+            });
+            assert!(result.is_err());
+            workers::assert_discarded();
+            assert!(try_next_id().is_err());
+            tokio::time::timeout(Duration::from_millis(500), shutdown.cancelled())
+                .await
+                .unwrap();
+            std::fs::write("outcome", "generated=1 returned=0 poisoned cancelled").unwrap();
+            std::thread::sleep(Duration::from_secs(3));
+            panic!("watchdog did not exit");
+        }
+        workers::assert_post_issue_fence().await;
+    }
+
+    fn catch_up(last: i64) {
+        let target = SystemTime::UNIX_EPOCH
+            + Duration::from_millis(
+                EPOCH_MS + (last as u64 >> (WORKER_ID_BIT_LEN + SEQ_BIT_LEN)) + 2,
+            );
+        if let Ok(delay) = target.duration_since(SystemTime::now()) {
+            assert!(delay < Duration::from_secs(2));
+            std::thread::sleep(delay);
+        }
+    }
+
+    fn time_issuance(threads: usize, issue: fn() -> i64) -> u128 {
+        const COUNT: usize = 100_000;
+        let ready = std::sync::Barrier::new(threads + 1);
+        let start = std::sync::Barrier::new(threads + 1);
+        let done = std::sync::Barrier::new(threads + 1);
+        let (duration, mut values) = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..threads)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let mut ids = Vec::with_capacity(COUNT / threads + 1000);
+                        for _ in 0..1000 {
+                            ids.push(issue());
+                        }
+                        catch_up(*ids.last().unwrap());
+                        ready.wait();
+                        start.wait();
+                        for _ in 0..COUNT / threads {
+                            ids.push(issue());
+                        }
+                        done.wait();
+                        ids
+                    })
+                })
+                .collect();
+            ready.wait();
+            let timer = Instant::now();
+            start.wait();
+            done.wait();
+            let elapsed = timer.elapsed();
+            let values: Vec<_> = workers
+                .into_iter()
+                .flat_map(|w| w.join().unwrap())
+                .collect();
+            (elapsed, values)
+        });
+        values.sort_unstable();
+        values.dedup();
+        assert_eq!(values.len(), COUNT + threads * 1000);
+        catch_up(*values.last().unwrap());
+        duration.as_nanos()
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_fence_cost() {
+        const MODE: &str = "MEGA2_TEST_FENCE_MODE";
+        const THREADS: &str = "MEGA2_TEST_FENCE_THREADS";
+        if let Ok(mode) = std::env::var(MODE) {
+            let threads = std::env::var(THREADS).unwrap().parse().unwrap();
+            assert!(matches!(threads, 1 | 4));
+            let elapsed = if mode == "raw" {
+                initialize(0).unwrap();
+                time_issuance(threads, IdInstance::next_id)
+            } else {
+                let _shutdown = workers::start_test_issuer(&mode).await;
+                assert!(active().is_ok());
+                time_issuance(threads, next_id_fenced)
+            };
+            std::fs::write("elapsed", elapsed.to_string()).unwrap();
+            return;
+        }
+
+        let redis = workers::PrivateRedis::initialized().await;
+        let home = tempfile::tempdir().unwrap();
+        let sample = |threads: usize, fenced| {
+            let result = Command::new(std::env::current_exe().unwrap())
+                .args([std::thread::current().name().unwrap(), "--exact"])
+                .current_dir(home.path())
+                .env(
+                    MODE,
+                    if fenced {
+                        redis.url.strip_prefix("redis://").unwrap()
+                    } else {
+                        "raw"
+                    },
+                )
+                .env(THREADS, threads.to_string())
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success()
+                    && String::from_utf8_lossy(&result.stdout).contains("1 passed;")
+            );
+            let path = home.path().join("elapsed");
+            let ns: i64 = std::fs::read_to_string(&path).unwrap().parse().unwrap();
+            std::fs::remove_file(path).unwrap();
+            ns
+        };
+        for threads in [1, 4] {
+            let mut deltas = vec![];
+            for round in 0..if cfg!(debug_assertions) { 1 } else { 7 } {
+                let (raw, fenced) = if round % 2 == 0 {
+                    (sample(threads, false), sample(threads, true))
+                } else {
+                    let fenced = sample(threads, true);
+                    (sample(threads, false), fenced)
+                };
+                eprintln!(
+                    "threads={threads} round={round} count=100000 raw_ns={raw} fenced_ns={fenced}"
+                );
+                deltas.push(fenced - raw);
+            }
+            if !cfg!(debug_assertions) {
+                deltas.sort_unstable();
+                eprintln!(
+                    "threads={threads} median delta {:.2} ns/ID",
+                    deltas[3] as f64 / 100_000.0
+                );
+                assert!(deltas[3] <= 100_000 * 1000);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn k8s_readiness_pre_issue_fence() {

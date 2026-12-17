@@ -410,6 +410,8 @@ impl WorkerLease {
                     if self.stop.get().is_some() {
                         return Err(unavailable());
                     }
+                    // The process can also be suspended during tuple validation.
+                    state.sample(Clock::now())?;
                     return Ok(id);
                 }
             }
@@ -1126,6 +1128,52 @@ pub(crate) mod tests {
         lease.lock().unwrap().fence = Fence::Active(Clock::now());
     }
 
+    pub(crate) async fn assert_post_issue_fence() {
+        let server = PrivateRedis::initialized().await;
+        for mono in [true, false] {
+            let lease = claim(&server.client(), None).await.unwrap();
+            let mut state = lease.lock().unwrap();
+            let now = Clock::now();
+            let deadline = now.deadline().unwrap();
+            state.fence = Fence::Active(deadline);
+            let mut after = now;
+            if mono {
+                after.mono = deadline.mono;
+            } else {
+                after.wall = deadline.wall;
+            }
+            let mut samples = [now, after].into_iter();
+            let mut generated = 0;
+            let result = state.issue(lease.id(), &mut || samples.next().unwrap(), &mut || {
+                generated += 1;
+                encoded(tick(now.wall).unwrap(), lease.id(), 5)
+            });
+            assert!(result.is_err() && samples.next().is_none());
+            assert_eq!(generated, 1);
+            assert!(state.last.is_none() && matches!(state.fence, Fence::Poisoned));
+            assert!(state.sample(now).is_err());
+        }
+    }
+
+    pub(crate) async fn start_test_issuer(address: &str) -> CancellationToken {
+        let addr: std::net::SocketAddr = address.parse().unwrap();
+        assert!(addr.ip().is_loopback());
+        let shutdown = CancellationToken::new();
+        start_worker(
+            Client::open(format!("redis://{addr}")).unwrap(),
+            None,
+            &shutdown,
+        )
+        .await
+        .unwrap();
+        shutdown
+    }
+
+    pub(crate) fn assert_discarded() {
+        let state = id_generator::active().unwrap().lock().unwrap();
+        assert!(matches!(state.fence, Fence::Poisoned));
+    }
+
     pub(crate) async fn assert_pre_issue_fence() {
         let server = PrivateRedis::initialized().await;
         for failure in ["poisoned", "mono", "wall"] {
@@ -1174,6 +1222,24 @@ pub(crate) mod tests {
             assert!(addr.ip().is_loopback());
             let client = Client::open(format!("redis://{addr}")).unwrap();
             let shutdown = CancellationToken::new();
+            if matches!(mode.as_str(), "idle" | "locked") {
+                let lease = claim(&client, None).await.unwrap();
+                lease.register(&shutdown).unwrap();
+                let deadline = Clock::now();
+                let mut state = lease.lock().unwrap();
+                state.fence = Fence::Active(deadline);
+                let monitor = lease.clone();
+                if mode == "idle" {
+                    drop(state);
+                }
+                std::thread::spawn(move || monitor.supervise(deadline));
+                while !shutdown.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                std::fs::write(std::env::var_os(REPORT).unwrap(), "cancelled").unwrap();
+                std::thread::sleep(Duration::from_secs(3));
+                panic!("deadline watchdog did not exit");
+            }
             let second = CancellationToken::new();
             start_worker(client.clone(), None, &shutdown).await.unwrap();
             start_worker(client.clone(), None, &second).await.unwrap();
@@ -1229,7 +1295,13 @@ pub(crate) mod tests {
             panic!("late legacy producer obtained an ID");
         }
 
-        for (mode, code) in [("lost", 1), ("normal", 0), ("slow", 143)] {
+        for (mode, code) in [
+            ("lost", 1),
+            ("normal", 0),
+            ("slow", 143),
+            ("idle", 1),
+            ("locked", 1),
+        ] {
             let server = PrivateRedis::initialized().await;
             let home = tempfile::tempdir().unwrap();
             let report = home.path().join("status");
@@ -1255,7 +1327,10 @@ pub(crate) mod tests {
             );
             let mut conn = server.connection().await;
             let key = format!("{SLOT_KEY_PREFIX}0");
-            if mode == "lost" {
+            if matches!(mode, "idle" | "locked") {
+                assert!(conn.pttl::<_, i64>(&key).await.unwrap() > 0);
+                assert_eq!(std::fs::read_to_string(report).unwrap(), "cancelled");
+            } else if mode == "lost" {
                 assert!(started.elapsed() < Duration::from_millis(SLOT_TTL_MS));
                 assert!(conn.pttl::<_, i64>(&key).await.unwrap() > 0);
                 assert_eq!(conn.get::<_, String>(&key).await.unwrap(), "replacement");

@@ -46,6 +46,25 @@ A second close shares the first deadline. Tests exercise a delayed release
 and a late producer that uses the legacy integer API. The HTTP tests use
 isolated processes to check both probes before and after worker loss.
 
+The issuer checks both clocks again after generating a candidate and before
+returning it. The Unix pause test asks Cargo for the library test executable
+offline, starts it with a disposable Redis and waits for SIGSTOP inside the
+issue lock, after generation. It holds the process for 26 seconds, resumes
+it before the 30-second Redis expiry and checks the discard, permanent
+refusal, cancellation and watchdog exit. The child reports counts only.
+Production binaries contain no pause hook.
+
+Run the release cost check on an otherwise idle host.
+
+```sh
+source .env.test && cargo test --release -p mega2 --lib jupiter::utils::id_generator::tests::k8s_readiness_fence_cost -- --exact --nocapture
+```
+
+The raw and fenced runs use separate processes. For each of one and four
+threads, seven alternating pairs time 100,000 IDs per group, after warmup
+and clock catch-up. The median paired increment must stay at or below one
+microsecond per ID. Debug runs check counts and uniqueness only.
+
 ## Active integration targets
 
 Git 用户场景的完整矩阵（HTTP/SSH/auth/repo-shape、字面 `git pull`、LFS、DEFER）以
