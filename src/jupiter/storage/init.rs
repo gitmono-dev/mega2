@@ -7,7 +7,7 @@ use url::Url;
 use crate::{
     common::errors::MegaError,
     config::{DbConfig, redaction::redact_db_url, validate::validate_database_config},
-    jupiter::migration::{apply_migrations, ensure_queue_control_seed},
+    jupiter::migration::{Migrator, apply_migrations, ensure_queue_control_seed},
 };
 
 #[cfg(test)]
@@ -38,17 +38,19 @@ pub async fn database_connection(db_config: &DbConfig) -> Result<DatabaseConnect
     // through `id_generator::ensure_initialized` (hash/env fallback).
 
     let conn = postgres_connection(db_config).await?;
-    #[cfg(test)]
-    if generic_history_bootstrap_active() {
-        // The database was cloned from the migration-only template.
+    Migrator::with_startup_lock(db_config, async {
         apply_migrations(&conn, false).await?;
         ensure_queue_control_seed(&conn).await?;
-        return Ok(conn);
-    }
-    apply_migrations(&conn, false).await?;
-    ensure_queue_control_seed(&conn).await?;
-    super::qualified_metadata_family::provision_or_verify_rooted_qualified_family(&conn).await?;
-
+        #[cfg(test)]
+        if generic_history_bootstrap_active() {
+            // The database was cloned from the migration-only template.
+            return Ok(());
+        }
+        super::qualified_metadata_family::provision_or_verify_rooted_qualified_family(&conn)
+            .await?;
+        Ok(())
+    })
+    .await?;
     Ok(conn)
 }
 
@@ -159,6 +161,90 @@ fn setup_option(db_config: &DbConfig) -> ConnectOptions {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn k8s_readiness_migration_lock_schema_isolation() {
+        use sea_orm::{
+            ConnectionTrait,
+            sqlx::{self, Connection, PgConnection},
+        };
+        use sea_orm_migration::MigratorTrait;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (config, _schema) = crate::jupiter::tests::test_blank_db_config(dir.path()).await;
+        let observer = postgres_connection(&config).await.unwrap();
+        // Record the caller of each applied migration without changing its SQL.
+        Migrator::install(&observer).await.unwrap();
+        observer.execute_unprepared(
+            "ALTER TABLE seaql_migrations ADD COLUMN caller text NOT NULL DEFAULT current_setting('application_name')"
+        ).await.unwrap();
+
+        let mut holder = PgConnection::connect(&config.db_url).await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock(1297043025, 1229867350 # hashtext(current_schema()))")
+            .execute(&mut holder)
+            .await
+            .unwrap();
+        let mut impatient = config.clone();
+        impatient.acquire_timeout = 1;
+        let err = tokio::time::timeout(Duration::from_secs(10), database_connection(&impatient))
+            .await
+            .expect("server-side lock timeout")
+            .unwrap_err();
+        assert!(err.to_string().contains("migration lock wait timed out"));
+
+        let mut other = config.clone();
+        let mut url = Url::parse(&other.db_url).unwrap();
+        url.query_pairs_mut()
+            .clear()
+            .append_pair("options", "-csearch_path=public");
+        other.db_url = url.to_string();
+        other.acquire_timeout = 1;
+        Migrator::with_startup_lock(&other, async { Ok(()) })
+            .await
+            .expect("distinct schema key");
+
+        let starts = ["cold_a", "cold_b"].map(|name| {
+            let mut caller = config.clone();
+            let mut url = Url::parse(&caller.db_url).unwrap();
+            url.query_pairs_mut().append_pair("application_name", name);
+            caller.db_url = url.to_string();
+            tokio::spawn(async move { database_connection(&caller).await })
+        });
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let waiting: i64 = sqlx::query_scalar(
+                    "SELECT count(DISTINCT application_name) FROM pg_stat_activity
+                     WHERE datname = current_database() AND application_name IN ('cold_a','cold_b')
+                       AND pg_backend_pid() = ANY(pg_blocking_pids(pid))",
+                )
+                .fetch_one(&mut holder)
+                .await
+                .unwrap();
+                if waiting == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("both starters waiting on this backend");
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM seaql_migrations")
+            .fetch_one(&mut holder)
+            .await
+            .unwrap();
+        assert_eq!(count, 0);
+        holder.close().await.unwrap();
+        for start in starts {
+            start.await.unwrap().unwrap().close().await.unwrap();
+        }
+        let (rows, callers, known): (i64, i64, bool) = sqlx::query_as(
+            "SELECT count(*), count(DISTINCT caller), bool_and(caller IN ('cold_a','cold_b')) FROM seaql_migrations"
+        ).fetch_one(observer.get_postgres_connection_pool()).await.unwrap();
+        assert_eq!(rows as usize, Migrator::migrations().len());
+        assert_eq!(callers, 1);
+        assert!(known);
+        observer.close().await.unwrap();
+    }
 
     #[test]
     pub fn accepts_only_postgres_database_config() {

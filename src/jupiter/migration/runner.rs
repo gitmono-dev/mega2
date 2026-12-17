@@ -1,9 +1,77 @@
-use sea_orm::{ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement};
+use std::time::Duration;
+
+use sea_orm::{
+    ConnectionTrait, DatabaseBackend, DatabaseConnection, Statement,
+    sqlx::{self, Connection, PgConnection},
+};
 use sea_orm_migration::prelude::MigratorTrait;
 use tracing::log;
 
 use super::Migrator;
-use crate::common::errors::MegaError;
+use crate::{common::errors::MegaError, config::DbConfig};
+
+const MEGA2_MIGRATION_LOCK_KEY: (i32, i32) = (1297043025, 1229867350);
+
+impl Migrator {
+    pub(crate) async fn with_startup_lock(
+        config: &DbConfig,
+        migrate: impl Future<Output = Result<(), MegaError>>,
+    ) -> Result<(), MegaError> {
+        // A pool may recycle a session between queries. Only this connection
+        // owns the lock, even when migrations use several pool connections.
+        let mut session = tokio::time::timeout(
+            Duration::from_secs(config.connect_timeout),
+            PgConnection::connect(&config.db_url),
+        )
+        .await
+        .map_err(|_| MegaError::Other("migration lock connection timed out".into()))?
+        .map_err(|_| MegaError::Other("migration lock connection failed".into()))?;
+        let (namespace, key) = MEGA2_MIGRATION_LOCK_KEY;
+        #[cfg(test)]
+        let key: i32 = sqlx::query_scalar("SELECT $1::int # hashtext(current_schema())")
+            .bind(key)
+            .fetch_one(&mut session)
+            .await
+            .map_err(|_| MegaError::Other("migration lock schema unavailable".into()))?;
+
+        sqlx::query("SELECT pg_catalog.set_config('lock_timeout', $1, false)")
+            .bind(format!("{}s", config.acquire_timeout))
+            .execute(&mut session)
+            .await
+            .map_err(|_| MegaError::Other("invalid migration lock timeout".into()))?;
+        sqlx::query("SELECT pg_catalog.pg_advisory_lock($1, $2)")
+            .bind(namespace)
+            .bind(key)
+            .execute(&mut session)
+            .await
+            .map_err(|err| {
+                let timed_out =
+                    err.as_database_error().and_then(|db| db.code()).as_deref() == Some("55P03");
+                MegaError::Other(
+                    if timed_out {
+                        "migration lock wait timed out"
+                    } else {
+                        "migration lock acquisition failed"
+                    }
+                    .into(),
+                )
+            })?;
+
+        let result = migrate.await;
+        let unlocked =
+            sqlx::query_scalar::<_, bool>("SELECT pg_catalog.pg_advisory_unlock($1, $2)")
+                .bind(namespace)
+                .bind(key)
+                .fetch_one(&mut session)
+                .await;
+        let closed = session.close().await;
+        if !matches!(unlocked, Ok(true)) {
+            return Err(MegaError::Other("migration lock lost".into()));
+        }
+        closed.map_err(|_| MegaError::Other("migration lock connection close failed".into()))?;
+        result
+    }
+}
 
 /// True when a SeaORM migration error is a Postgres deadlock (`40P01`) or a
 /// lock-not-available (`55P03`) that is safe to retry after a short backoff.

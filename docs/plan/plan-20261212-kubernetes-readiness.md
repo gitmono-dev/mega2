@@ -85,12 +85,13 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-01 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-02 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
 | 时间 | 触发 | 变更内容 | 原卡 → 新卡 | 受影响的引用 |
 |---|---|---|---|---|
+| `2026-12-17 01:55:24 UTC` | KRD-02 本地验收 | 启动数据库迁移外层固定连接 PG Advisory Lock 串行化。 | KRD-02 | 实施证据、状态与索引 |
 | `2026-12-17 01:36:00 UTC` | KRD-01 本地验收 | 接入 Unix 信号转发和启动取消，验证一次性命令退出码及服务停机，更新双语说明。 | KRD-01 | 实施证据、状态与索引 |
 | `2026-12-16 19:29:22 UTC` | R60 独立双审（`v0.60`） | 两份报告均通过，绑定双仓冻结字节、报告摘要与处置记录，准备签名落地。 | 60 + 36 卡不变 | 双仓 M0 和五份账本 |
 | `2026-12-16 19:19:23 UTC` | R59 双审修订（`v0.60`） | KUI-02 评审发现发布镜像说明还在根目录双语 README 中。补齐写集和三处 ER-06 契约。保留 R59 已签名 KUI-01 的递归排除，新增两个发布 Dockerfile 专用忽略规则的覆盖检查，AC 7 / VER 4。两仓重新冻结并签名落地。 | 60 + 36 卡不变 | KUI-01、02、12、13、14 与五份账本 |
@@ -2378,7 +2379,7 @@ EOF
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 在 [`src/jupiter/storage/init.rs`](../../src/jupiter/storage/init.rs#L34-L53) 与 [`src/jupiter/migration/runner.rs`](../../src/jupiter/migration/runner.rs#L17-L68) 引入无冲突二维 PostgreSQL Advisory Lock 键常量 `MEGA2_MIGRATION_LOCK_KEY: (i32, i32) = (1297043025, 1229867350)`（已避开仓库现有 `1297043023/1229867348`、`1297043024/1229867349`、`1296718001`、`1296717362`），在 `#[cfg(test)]` 下叠加 `hashtext(current_schema())` 避免并行测试彼此阻塞；通过 **独立专用非池化 `sqlx`/SeaORM 后端连接** 获取带可控超时 `lock_timeout` 与 `CancellationToken` 感知的 `pg_advisory_lock(k1, k2)` 串行包裹 `apply_migrations`、`ensure_queue_control_seed` 与 `provision_or_verify_rooted_qualified_family`；明确规定一旦专用持锁后端连接意外断开即 fail-closed 退出（由会话断开自动释放锁，绝不切换到新连接继续假设持锁），正常或报错返回均显式 `pg_advisory_unlock` 并关闭专用连接；保留现有 `40P01`/`55P03` SQLSTATE 重试并在 `jupiter::storage::init::tests` 新增多任务并发冷启与中断测试 `(new)`。
 
@@ -2392,17 +2393,17 @@ EOF
 
 **Acceptance criteria:**
 
-- [ ] 启动迁移外层使用二维非冲突常量 `(1297043025, 1229867350)` 获取 PG 会话锁
-- [ ] `#[cfg(test)]` 下叠加 `hashtext(current_schema())` 隔离并发测试锁键
-- [ ] 会话锁全程运行在独立新建、非连接池的单一专用后端连接上
-- [ ] `apply_migrations`、`ensure_queue_control_seed` 与 `provision_or_verify_rooted_qualified_family` 全部位于持锁窗口内部
-- [ ] 专用后端连接的 `lock_timeout` 提供可控等锁超时
-- [ ] 同一隔离 schema 的并发冷启动里，执行 DDL 的调用者数量是 1
+- [x] 启动迁移外层使用二维非冲突常量 `(1297043025, 1229867350)` 获取 PG 会话锁
+- [x] `#[cfg(test)]` 下叠加 `hashtext(current_schema())` 隔离并发测试锁键
+- [x] 会话锁全程运行在独立新建、非连接池的单一专用后端连接上
+- [x] `apply_migrations`、`ensure_queue_control_seed` 与 `provision_or_verify_rooted_qualified_family` 全部位于持锁窗口内部
+- [x] 专用后端连接的 `lock_timeout` 提供可控等锁超时
+- [x] 同一隔离 schema 的并发冷启动里，执行 DDL 的调用者数量是 1
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::storage::init::tests::k8s_readiness_migration_lock_schema_isolation -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --test integration_vault`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::storage::init::tests::k8s_readiness_migration_lock_schema_isolation -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --test integration_vault`
 
 **Dependencies:** `KRD-01`
 
@@ -29967,6 +29968,11 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-02（2026-12-17 01:55:24 UTC，`CARD_BASE=cd4c907ba1da22dbf87c3274544015e99eee49b7`）。已核对 KRD-01 父链、签名头与末尾 DCO，回填其 SHA。ER-01 在隔离测试项目核对 PostgreSQL、Redis、RustFS、初始化及客户端容器健康。启动时单独新建不进池的 PgConnection，连接超时取 database.connect_timeout，专用连接 lock_timeout 取已校验非零的 database.acquire_timeout 秒。生产二维会话锁键为 (1297043025, 1229867350)，仅单元测试在第二键异或当前 schema 哈希。取得锁后才轮询迁移、队列控制种子及元数据表族初始化，同一专用连接解锁并关闭。保留测试专用仅迁移模板分支和 40P01、55P03 重试，连接错误不输出 DSN。本卡只覆盖取锁与持锁窗口，令牌接入、持锁中途断连中止与异常清理实证按计划由紧随其后的 KRD-37 承接，不单独发布。
+
+VER1 在一次性空库仅建立空迁移账本，增加测试列记录实际迁移调用者。外部会话占锁时等待超时按期报错，另一 schema 同时可取锁。以同一阻断 PID 确认两个互异启动调用者均在等待且此时账本为空，释放后二者均成功。全部注册迁移均已应用，仅一个调用者写入记录。VER2 integration_vault 13 项通过。补充 storage::init 六项、migration::runner 十二项及 vault_create_once 注册与重放一项通过。本卡未增加迁移、实体或注册项。nightly 格式、全目标全特性 Clippy、双构建零警告，GC-11 自测及双文件差异通过。对照 PLAN_BASE 无新增 allow、ignore 或软跳过。双语部署说明同步，标题层级一致，新增涉及文件合计 98 条相对链接均可解析。
+复审三项 P2 由 Codex 记录并接受当前子卡边界。仓内主样例 acquire_timeout 为 3 秒，默认构造为 5 秒，长迁移时其他实例可能需要重启重试。普通无待办启动、service init 和使用同一连接入口的配置命令也会等锁。这两点随 KRD-03 配置与双语指南说明，建议按部署实测调整并考虑连接池共用此超时。迁移报错与释放异常同时发生时应保留原错误，由 KRD-37 收口异常清理、会话丢失及启动进程回归。 本卡 SHA 由后续提交回填。
+
 M0（2026-12-17 01:36:00 UTC 核验）。mega2 计划 `6b3311a2d4fa228f77c051e2dcbefe2f788cbb57`，megaui 计划 `be897d9656388f98524548525ec59c4a196365da`、治理 `c554ad5f0580013973133568e9c1f1170f444a34`。三笔本地提交分别核对 3、3、1 个文件、父提交、树、签名头与末尾 DCO。megaui 两棵独立树各通过 247 条链接检查。两份计划冻结版与批注版按 KRD-36、KUI-12 扫描均无裸 HTML 容器标签。落地正文 SHA-256 为 `2bbdbf7b02a9f3e316a6d2edb02078d49f859f6de2df3012c51ee3fdf3c9d4a1`，仓外审批收据 SHA-256 为 `f11a209a36a7380dd4d86251a9887b26b1f9a945cd64ebf379ae39c186b4a8be`。
 
 KRD-01（2026-12-17 01:36:00 UTC，`CARD_BASE=6b3311a2d4fa228f77c051e2dcbefe2f788cbb57`）。按 ER-01 核对独立项目中 PostgreSQL、Redis、RustFS 与测试客户端的健康状态。确认 R59 配对基线、单轴 4 个落点 7 个生产文件、AC 8 和 VER 4。首次评审的 P1 在修订前实测复现，HTTP 和 multi 等待队列锁超过四秒，SSH 受阻时返回 0。现将监听前等待纳入取消路径，SSH 与 multi 核对实际绑定回执，注册错误返回失败。首次评审的四项 P2 分别由注册失败测试、真实上下文与进程补测、WH-13 说明同步和 KRD-04、38 的 Vault 持久化中断恢复分工承接。首次初始化落库与写入密钥文件之间的窗口仍需后续两卡处理，未改 Vault 协议。
@@ -30020,8 +30026,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 
 | 任务 | Lifecycle / Acceptance | 提交 SHA | 卡内 VER + 全局继承门（`fmt`/`clippy`/`GC-11`/`PLAN_BASE` diff） | ER-05 Review | ER-06 文档逐文件核对 | C/D 门证据 |
 |---|---|---|---|---|---|---|
-| `KRD-01` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 4/4; cases 5/5; HTTP_LOCK_OK; MULTI_LOCK_OK; MULTI_SSH_LOCK_OK; SSH_LOCK_OK; HTTP_STOP_OK; MULTI_STOP_OK; SSH_STOP_OK; IMPORT_OK; HUP_OK; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK; FULL_OK; links 237/237 | PASS (P0=0, P1=0, P2=4): sha256:dd2662c2644c623263317a571c43443187dc2b0ae8eca3015e60ffb4faf63896 | PASS (exit=0): docs/refactoring/integration.md; docs/refactoring/storage-events.md; docs/deployment.md; docs/deployment.zh.md; docs/user-guide.md; docs/user-guide.zh.md | 继承 `KRD-17` |
-| `KRD-02` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-01` | `in-progress` / `locally-accepted` | `cd4c907ba1da22dbf87c3274544015e99eee49b7` | PASS (exit=0): tests 4/4; cases 5/5; HTTP_LOCK_OK; MULTI_LOCK_OK; MULTI_SSH_LOCK_OK; SSH_LOCK_OK; HTTP_STOP_OK; MULTI_STOP_OK; SSH_STOP_OK; IMPORT_OK; HUP_OK; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK; FULL_OK; links 237/237 | PASS (P0=0, P1=0, P2=4): sha256:dd2662c2644c623263317a571c43443187dc2b0ae8eca3015e60ffb4faf63896 | PASS (exit=0): docs/refactoring/integration.md; docs/refactoring/storage-events.md; docs/deployment.md; docs/deployment.zh.md; docs/user-guide.md; docs/user-guide.zh.md | 继承 `KRD-17` |
+| `KRD-02` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 1/1; cases 13/13; checks 19/19; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 98/98 | PASS (P0=0, P1=0, P2=3): sha256:888c1c3112e0cb2824d7e23300a8b47d8afee126ad2da46b036e5a085ee3230c | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-37` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
 | `KRD-03` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-04` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
