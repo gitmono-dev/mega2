@@ -76,7 +76,7 @@ pub(crate) async fn init_connection_with_context(
 ) -> Result<ConnectionManager, MegaError> {
     let conn = init_connection(config).await?;
     #[cfg(not(test))]
-    snowflake_worker::start(conn.clone(), shutdown.clone()).await?;
+    snowflake_worker::start(&config.url, shutdown).await?;
     #[cfg(test)]
     {
         if shutdown.is_cancelled() {

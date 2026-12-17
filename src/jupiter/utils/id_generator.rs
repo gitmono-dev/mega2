@@ -45,6 +45,8 @@ fn parse_worker_id(value: &str) -> Result<u32, MegaError> {
 
 fn initialize(worker_id: u32) -> Result<(), MegaError> {
     let options = IdGeneratorOptions::new()
+        .base_time(crate::jupiter::redis::snowflake_worker::EPOCH_MS as i64)
+        .top_over_cost_count(900)
         .worker_id(worker_id)
         .worker_id_bit_len(WORKER_ID_BIT_LEN)
         .seq_bit_len(SEQ_BIT_LEN);
@@ -68,7 +70,7 @@ pub(crate) fn unavailable() -> MegaError {
     MegaError::Other("Snowflake worker lease unavailable".into())
 }
 
-fn active() -> Result<&'static WorkerLease, MegaError> {
+pub(crate) fn active() -> Result<&'static WorkerLease, MegaError> {
     ACTIVE.get().map(Arc::as_ref).ok_or_else(unavailable)
 }
 
@@ -79,7 +81,7 @@ fn refuse() -> ! {
 
 pub fn ensure_initialized() {
     #[cfg(test)]
-    {
+    if ACTIVE.get().is_none() {
         static TEST_INIT: std::sync::Once = std::sync::Once::new();
         TEST_INIT.call_once(|| {
             if initialize(hash_worker_id("isolated-unit-test")).is_err() {
@@ -87,8 +89,9 @@ pub fn ensure_initialized() {
             }
         });
     }
-    #[cfg(not(test))]
-    if active().and_then(|lease| lease.with_active(|| ())).is_err() {
+    if (ACTIVE.get().is_some() || !cfg!(test))
+        && active().and_then(|lease| lease.with_active(|| ())).is_err()
+    {
         refuse();
     }
 }
@@ -99,7 +102,7 @@ pub fn try_next_id() -> Result<i64, MegaError> {
         ensure_initialized();
         return Ok(IdInstance::next_id());
     }
-    active()?.with_active(IdInstance::next_id)
+    active()?.issue(IdInstance::next_id)
 }
 
 pub fn next_id_fenced() -> i64 {

@@ -255,6 +255,8 @@ impl AppContext {
             // the shared Redis connection from the resolved config
             // (docs/refactoring/integration.md: redis.url SecretRef support).
             let redis_config = resolve_redis_url_secret(&config.redis, &vault).await?;
+            // Cache connections follow this context, but all writers in the same Redis
+            // allocation domain share the process worker across database runtimes.
             let connection = init_connection_with_context(&redis_config, &service_shutdown).await?;
             crate::ceres::github_sync::key::ensure(&config.github_sync, &vault, connection.clone())
                 .await?;

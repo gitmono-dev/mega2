@@ -85,12 +85,13 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-10 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-55 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
 | 时间 | 触发 | 变更内容 | 原卡 → 新卡 | 受影响的引用 |
 |---|---|---|---|---|
+| `2026-12-17 14:27:39 UTC` | KRD-55 本地验收 | 进程共享租约的逻辑时间窗与代际回收。 | KRD-55 | 实施证据、状态与索引 |
 | `2026-12-17 13:29:24 UTC` | KRD-10 本地验收 | Snowflake 不相交 Worker 池、Redis 租约与迟到回复拒绝。 | KRD-10 | 实施证据、状态与索引 |
 | `2026-12-17 12:38:25 UTC` | KRD-09 本地验收 | 嵌套 Cgroup 祖先层级内存上限探测（`pack_decode_mem_size`）。 | KRD-09 | 实施证据、状态与索引 |
 | `2026-12-17 11:54:08 UTC` | KRD-08 本地验收 | SSH Host Key 首次生成 PG Advisory Lock 并发收敛。 | KRD-08 | 实施证据、状态与索引 |
@@ -3396,7 +3397,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 进程内唯一生成器只绑定同一 Redis 分配域（规范主机、端口、逻辑库与固定前缀，禁止混用其他域或显式槽）。每个 PG 库的准入按 KRD-26 单独验证，准入后同一分配域跨库共享同一 worker，不绑定第一个 db_id。并发初始化串行化且失败可重试。续租和失租看门狗由持有独立运行时的进程线程负责，独立于各 AppContext 及调用方运行时，关闭单个上下文不停止续租。
 每个分配域持久存储单个 Redis 哈希 `mega2:snowflake:hwm:v2`，包含 server run_id、分配域代号以及 `0..63` 上界（生成器 epoch 后逻辑毫秒）。空值、类型错误、超出有效范围一律拒绝，禁止运行时按槽补零。启动、领取及每次续租核实实例 run_id 与分配代号。使用单写主、专用 Redis、AOF always、noeviction，禁止运行中导入快照与主从自动切换。重启、恢复或换主必须重新停机割接。每次关键操作前读取 INFO server 后在同一条不自动重连的连接运行 Lua，拒绝断连，重连先重验。旧快照即使残留 v2 也因 run_id 不同而拒签。持久化及受控恢复前提在 KRD-31 和各 Compose 同步。
@@ -3412,25 +3413,25 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Acceptance criteria:**
 
-- [ ] 跨库同一分配域的上下文共享单一槽
-- [ ] 不同 Redis 分配域拒绝混用
-- [ ] 先后销毁两个运行时后租约仍续期
-- [ ] 元数据缺失或世代不匹配拒签
-- [ ] 所有成功签发的 (逻辑毫秒, 序列) 在本槽已确认的预留窗内严格递增
-- [ ] 正常释放持久化本代实际最高毫秒
-- [ ] 旧 token 无法收紧或删除新租约
-- [ ] 异常接管在预留窗之后签发
+- [x] 跨库同一分配域的上下文共享单一槽
+- [x] 不同 Redis 分配域拒绝混用
+- [x] 先后销毁两个运行时后租约仍续期
+- [x] 元数据缺失或世代不匹配拒签
+- [x] 所有成功签发的 (逻辑毫秒, 序列) 在本槽已确认的预留窗内严格递增
+- [x] 正常释放持久化本代实际最高毫秒
+- [x] 旧 token 无法收紧或删除新租约
+- [x] 异常接管在预留窗之后签发
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_cross_db_single_worker -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_allocator_namespace_conflict -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_lease_survives_runtime_drop -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_invalid_hwm_refused -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_reserved_window_sequence_overflow -- --exact` `(new)` 同代确定性测试覆盖连续五次回拨、追平、伪造重复结果和序列耗尽。首个回拨后永久拒绝，已成功值去重计数一致。独立健康进程突发 300000 个成功 ID、不毒化、无重复，允许背压。 另用可控时钟构造持续超额 897 次、墙钟推进 200ms 仍未越过逻辑时间和追平两种状态，证明不进入底层阻塞分支，期间续租、关闭、释放可获锁并按既定时限完成。重试用健康路径验证保守预算重置，失租或关闭后零签发。
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_graceful_release_highwater -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_stale_owner_no_release -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_process_crash_clock_skew_takeover -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_cross_db_single_worker -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_allocator_namespace_conflict -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_lease_survives_runtime_drop -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_invalid_hwm_refused -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_reserved_window_sequence_overflow -- --exact` `(new)` 同代确定性测试覆盖连续五次回拨、追平、伪造重复结果和序列耗尽。首个回拨后永久拒绝，已成功值去重计数一致。独立健康进程突发 300000 个成功 ID、不毒化、无重复，允许背压。 另用可控时钟构造持续超额 897 次、墙钟推进 200ms 仍未越过逻辑时间和追平两种状态，证明不进入底层阻塞分支，期间续租、关闭、释放可获锁并按既定时限完成。重试用健康路径验证保守预算重置，失租或关闭后零签发。
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_graceful_release_highwater -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_stale_owner_no_release -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_process_crash_clock_skew_takeover -- --exact` `(new)`
 
 **Dependencies:** `KRD-10`
 
@@ -30691,6 +30692,14 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-55（2026-12-17 14:27:39 UTC，`CARD_BASE=6e9e9cc8036c499ab982a538947101c5fcdc8f5f`）。已核对 KRD-10 父链、签名头与末尾 DCO，回填其 SHA。进程只绑定一个分配域，按 Redis 客户端解析的规范主机、端口、逻辑库和固定前缀区分，不把 PG 库名或凭据纳入域。首次准入串行，失败可重试，后续逐次核验本域、本代及持有令牌。独立线程持有运行时，按请求起点排程。直接复用既有 Redis 客户端，每次关键操作在同一不自动重连连接上读取 INFO server 再运行 Lua，校验 run_id、规范非空 UUID 与全部 64 个无符号十进制上界。仅在大于旧上界时领取，原子预留 31 秒。首笔领取同时关闭本代加入窗口（join_generation），KRD-31 接入割接元数据。正常关闭先封签，按原令牌与预留值比较收紧或保留原值，失败不另发删除。部署双语已说明分配域、单主持久化、时间与恢复边界。当前树不自行建标，分库准入、退出收尾、停机割接及产品消费者迁移仍按后继卡执行，不得单独发布。
+
+核对 idgenerator 2.0.0 源码，显式固定 epoch 1582136402000、6+8 位和 top_over_cost_count 900，生成前后在同一锁内比较前次墙钟、双截止、上界、实际 worker 及严格递增元组，拒绝序号 0 至 4。C 只在逻辑增量 1 时加一，增量至少 2 才归零。达到 897 或没有预支余量便释放锁，等待墙钟越过逻辑时间至少 2ms，重入时复验，恢复未证明重置时永久拒签。网络调用与背压均在锁外，关闭或失效后不允许再次签发。限时 2 秒的背压超过预算则安全拒签。
+
+首轮定向组 11/14，三项失败未忽略。重启实验观察同一私有容器端口从 35849 变 35851，改为重读端口、核实回环地址与 PONG，再确认旧哈希、令牌仍在、实例 run_id 已变且入场失败。动态池与跨库组分开通过，旧二进制配对重跑 3 轮中 2 轮失败。额外采样显示私有 AOF always 实例有写入用时约 672 ms，Redis 1.7.0 默认响应超时 500 ms。独立 rustc 复用生产分配代码及同版依赖在私有 Redis 设 CLIENT PAUSE 780 WRITE，旧连接约 510 ms 超时，服务端事后确认已持有预留，改用操作总预算后约 899 ms 确认成功。原失败不包含明文错误，未推断所有失败均同因。现连接沿用 4 秒总预算，固定槽仍限 1 秒，未延长任何租约期限。延迟注入保留为自动回归。修后两项并发三轮各 2/2 通过，跨库命令在最终树额外精确重跑命中 1 项。
+最终树 8 条精确命令各实际命中 1 项。含两个独占测试库并发启动、销毁两个运行时后真实续租、私有 AOF 重启及 64 槽畸形值、独立进程 30 万个严格递增 ID、可控时钟连续回退及追平、错误结果丢弃、897 次连续超额与 200 ms 推进、追平后仍锁外等待，续租及正常封闭回收可完成。另一进程签发后以状态 77 直接退出，等待真实 TTL 后用慢时钟及等界请求确认不能接管，越界后才成功。生成器、Redis、上下文回归组分别通过 11、33、25 项，含首个有效 ID 后注入过期的独立进程拒签用例。fmt、GC-11、严格 clippy 和两项 build 通过。额外非测试 SSH 进程操作私有 Redis 及独占 PG 库，未建元数据、非法编号、重复静态租约、动态槽满和认证错误拒启，0、47、48 三个槽实际握手成功，核对续租令牌不变与上界扩展，三个进程正常退出。重启后原代号仍在，真实启动拒绝过时数据且无新槽。
+复审 PASS，Codex 具名接受 5 项 P2。未建标时一切需要 Redis 的生产 AppContext 都会拒绝启动，除 KRD-10 所列还包括 integration_github_sync 等构造生产上下文的正向目标。KRD-42 在专用实例自备元数据，KRD-26/31 收敛生产准入、割接与测试夹具。哈希字段 join_generation 由 KRD-31 的显式恢复 Lua 写为本代规范 UUID，同代加入时须精确比对，KRD-55 的首笔领取 Lua 原子移除，保留恢复审计上界。进程共用同一状态，背压超过 2 秒或同域重新核验失败（含瞬时故障）有意永久关闭整代，KRD-24 接入退出监督。真实背压用例保留 850 ms 预支与严格 1 秒时限，末次 AOF 写入很慢时可能触发失败，不放宽预算。英文部署文档 single writer 指单 Redis 可写主节点，允许多个应用写进程共享，KRD-26 更新该节时统一措辞。 本卡 SHA 由后续提交回填。
+
 KRD-10（2026-12-17 13:29:24 UTC，`CARD_BASE=461b29a7f4097c81c19222e0970f9365105b502b`）。已核对 KRD-09 父链、签名头与末尾 DCO，回填其 SHA。卡前查验版本仍为 0.45.12。旧的固定 ID 可跳过认领，无租约进程仍能产出 ID。用独立 rustc 链接真实非测试库，通过 view_bench_ops::generate_id 触发首次签发，未设置、48、0、99、非数字五组在旧库都能得号，新库五组全部退出 1。测试专用 hash 仅编入 cfg(test)。保留 6 位布局，固定 ID 必须为十进制 48 至 63，未设只认领 0 至 47。生产启动由 AppContext 在共享取消令牌建立后认领，单参 Redis 初始化只建连接。租约 30 秒，余量 5 秒，按 15 秒刷新，发请求前双时钟取样，拒绝当前或候选逻辑窗口过期的成功回复，刷新出错、任务释放或已毒化均不重新开放签发。进程共用租约与持久预留窗归 KRD-55，签发调用迁移、失租监督与暂停复检及旧进程切换按后续卡执行，当前树不得独立上线。
 
 8 条精确命令及 KRD-01 令牌顺序回归各命中 1 项。另验 id_generator、redis、context 测试组，普通配置与显式静态 ID 的两份严格配置均通过。独占 Docker Redis 与临时 PG 上运行非测试 service ssh 进程，5 组非法 ID 拒启，合法静态槽重复进程拒启，动态两端 0 和 47 均可用，填满动态池后拒启，Redis 认证失败拒启。核验真实握手、v2 令牌、TTL、原持有者续租及 3 个正常退出。中英文部署与用户指南和两份子系统说明同步，涵盖容量与 TTL 规划、并行 Job 分配和失败行为。
@@ -30917,8 +30926,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-07` | `in-progress` / `locally-accepted` | `5037dfe9ac7d026abd8f6ea3a69fa79dff47f3a4` | PASS (exit=0): tests 1/1; tests 1/1; tests 1/1; tests 4/4; tests 5/5; tests 12/12; tests 130/130; tests 45/45; tests 631/631; checks 10/10; checks 2/2; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 102/102 | PASS (P0=0, P1=0, P2=2): sha256:304a6fe11386209c516fc616b3642135adb496bbf15174984bbcf149f9e6d141 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-08` | `in-progress` / `locally-accepted` | `bc4cc2aea3fbb89b2afa3dbeb9531fd45c509cef` | PASS (exit=0): tests 1/1; tests 41/41; tests 20/20; tests 4/4; checks 3/3; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 418/418 | PASS (P0=0, P1=0, P2=2): sha256:197d7896367cf7f22909b53d073cb4390bfb98871c905e7014302ee510a300dc | `N/A` | 继承 `KRD-17` |
 | `KRD-09` | `in-progress` / `locally-accepted` | `461b29a7f4097c81c19222e0970f9365105b502b` | PASS (exit=0): tests 1/1; tests 1/1; tests 302/302; tests 233/233; checks 9/9; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 169/169 | PASS (P0=0, P1=0, P2=2): sha256:5d6a576631505f74f10fc356a4a25e0377d92830c687114918882c41b5895bae | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-10` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 9/9; tests 11/11; tests 24/24; tests 25/25; checks 8/8; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 247/247 | PASS (P0=0, P1=0, P2=3): sha256:c3df2b6f5a0eb96810b11a437e14df84bbd8b48d98d74dd717830b05000663a3 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; docs/refactoring/config.md; docs/user-guide.zh.md; docs/user-guide.md | 继承 `KRD-17` |
-| `KRD-55` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-10` | `in-progress` / `locally-accepted` | `6e9e9cc8036c499ab982a538947101c5fcdc8f5f` | PASS (exit=0): tests 9/9; tests 11/11; tests 24/24; tests 25/25; checks 8/8; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 247/247 | PASS (P0=0, P1=0, P2=3): sha256:c3df2b6f5a0eb96810b11a437e14df84bbd8b48d98d74dd717830b05000663a3 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; docs/refactoring/config.md; docs/user-guide.zh.md; docs/user-guide.md | 继承 `KRD-17` |
+| `KRD-55` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 8/8; tests 11/11; tests 33/33; tests 25/25; checks 8/8; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 104/104 | PASS (P0=0, P1=0, P2=5): sha256:948f5092b9b6f3d95d1cf5927dbf0ea7c633ecfc8e554a50dda4c2bf7eaf8ebc | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md | 继承 `KRD-17` |
 | `KRD-21` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
 | `KRD-22` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
 | `KRD-24` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |

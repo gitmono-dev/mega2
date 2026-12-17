@@ -139,9 +139,15 @@ On Unix, send `SIGTERM` or `SIGINT` directly to the mega2 service process. Durin
 
 ### Snowflake ID allocation
 
-Each writer sharing a Redis logical database needs an exclusive worker lease. Replicas without `MEGA_ID_GENERATOR_WORKER_ID` claim only slots `0..=47`. Count old and new replicas, temporary jobs, and unexpired leases from crashed processes against the limit of 48 dynamic workers at peak rollout. Leases last 30 seconds and normally renew every 15 seconds. Allow up to 30 seconds for expiry after a crash.
+Each writer sharing a Redis logical database needs an exclusive worker lease. Replicas without `MEGA_ID_GENERATOR_WORKER_ID` claim only slots `0..=47`. Count old and new replicas, temporary jobs, and unexpired leases from crashed processes against the limit of 48 dynamic workers at peak rollout. Leases last 30 seconds and normally renew every 15 seconds. After a crash, also allow time for the reservation to expire.
 
 Fixed IDs must be in `48..=63` and require exclusive Redis leases too. Assign a distinct unused reserved ID to each one-shot Job running alongside active pods. Set `MEGA_ID_GENERATOR_WORKER_ID` on that Job alone. Sharing a fixed ID across replicas, using non-digits or an out-of-range value, exhausting the dynamic pool, or losing access to Redis prevents startup. Production has no hash fallback. Stop writes and drain old processes before upgrading, especially older fixed-ID processes that never registered a lease.
+
+The Redis host, port, logical database and fixed `mega2:snowflake:` prefix define the allocation domain. All writers to a given application database must use the same domain. One process may connect to multiple independently admitted PostgreSQL databases but shares a single worker across them. It cannot change domains or fixed IDs. A dedicated thread renews the lease independently of individual application contexts.
+
+Use a dedicated Redis primary with a single writer, `appendonly yes`, `appendfsync always` and `maxmemory-policy noeviction`. Persist its data directory and verify backups. Disable automatic failover and never restore snapshots while writers are active. The allocator reads `INFO server` and executes Lua on the same connection. It requires the instance `run_id`, generation and all 64 upper bounds in `mega2:snowflake:hwm:v2`. Missing metadata or mismatched generations prevent admission. After a restart, restore or primary change, stop all writes, prevent rescheduling, drain every writer in the domain and verify backups and the historical issuance bound before repeating cutover. Never delete the high-water marks or fill gaps with zeros.
+
+Each claim or renewal reserves 31 seconds of logical time from the local clock, including up to one second of advance. Graceful release keeps the highest millisecond issued or the previous bound if no IDs were issued. A crash or uncertain outcome retains the full reservation. The next process must advance past this bound even if the lease has expired. Dynamic allocation tries another slot, while a fixed worker waits at most one second. Include clock skew and outstanding reservations in rollout capacity planning. Synchronize clocks across nodes. A detected rollback stops issuance for the current lease.
 
 ## 4. External dependencies & minimum requirements
 

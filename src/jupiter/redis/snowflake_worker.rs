@@ -3,7 +3,7 @@ use std::{
     time::{Duration, Instant, SystemTime},
 };
 
-use redis::{Script, aio::ConnectionManager};
+use redis::{Client, ConnectionAddr, aio::MultiplexedConnection};
 use tokio::time::{sleep, timeout};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
@@ -49,6 +49,7 @@ impl Clock {
 enum Fence {
     Active(Clock),
     Poisoned,
+    Closing { code: i32, deadline: Clock },
 }
 
 impl Fence {
@@ -66,10 +67,243 @@ impl Fence {
     }
 }
 
+const HWM: &str = "mega2:snowflake:hwm:v2";
+pub(crate) const EPOCH_MS: u64 = 1_582_136_402_000;
+const SHIFT: u8 = id_generator::WORKER_ID_BIT_LEN + id_generator::SEQ_BIT_LEN;
+const MAX_TICK: u64 = (i64::MAX >> SHIFT) as u64;
+const MAX_ADVANCE: u64 = 1000;
+const COST_LIMIT: u32 = 897;
+const IO_TIMEOUT: Duration = Duration::from_secs(4);
+const REFRESH: Duration = Duration::from_millis(SLOT_TTL_MS / 2);
+
+fn tick(wall: SystemTime) -> Result<u64, MegaError> {
+    wall.duration_since(SystemTime::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| u64::try_from(elapsed.as_millis()).ok())
+        .and_then(|ms| ms.checked_sub(EPOCH_MS))
+        .filter(|ms| *ms <= MAX_TICK)
+        .ok_or_else(unavailable)
+}
+
+#[derive(PartialEq, Eq)]
+struct Domain {
+    host: String,
+    port: u16,
+    db: i64,
+}
+
+fn domain(client: &Client) -> Result<Domain, MegaError> {
+    let info = client.get_connection_info();
+    let (host, port) = match info.addr() {
+        ConnectionAddr::Tcp(host, port) | ConnectionAddr::TcpTls { host, port, .. } => {
+            (host, *port)
+        }
+        _ => return Err(unavailable()),
+    };
+    Ok(Domain {
+        host: host.to_ascii_lowercase(),
+        port,
+        db: info.redis_settings().db(),
+    })
+}
+
+// One non-reconnecting socket per operation. Never run the script on a
+// replacement socket using INFO from a previous server.
+struct Session {
+    conn: MultiplexedConnection,
+    run_id: String,
+    generation: String,
+}
+
+impl Session {
+    async fn open(client: &Client) -> Result<Self, MegaError> {
+        // AOF always can exceed the driver's default 500 ms response timeout.
+        // The caller caps the entire operation, including this handshake.
+        let options = redis::AsyncConnectionConfig::new()
+            .set_connection_timeout(Some(IO_TIMEOUT))
+            .set_response_timeout(Some(IO_TIMEOUT));
+        let mut conn = client
+            .get_multiplexed_async_connection_with_config(&options)
+            .await
+            .map_err(|_| unavailable())?;
+        let generation = redis::cmd("HGET")
+            .arg(HWM)
+            .arg("generation")
+            .query_async::<String>(&mut conn)
+            .await
+            .map_err(|_| unavailable())?;
+        if !Uuid::parse_str(&generation)
+            .is_ok_and(|id| !id.is_nil() && id.to_string() == generation)
+        {
+            return Err(unavailable());
+        }
+        let info = redis::cmd("INFO")
+            .arg("server")
+            .query_async::<String>(&mut conn)
+            .await
+            .map_err(|_| unavailable())?;
+        let run_id = info
+            .lines()
+            .find_map(|line| line.strip_prefix("run_id:"))
+            .filter(|id| id.len() == 40 && id.bytes().all(|b| b.is_ascii_hexdigit()))
+            .ok_or_else(unavailable)?
+            .to_owned();
+        Ok(Self {
+            conn,
+            run_id,
+            generation,
+        })
+    }
+
+    fn command(&self, op: &str, token: &str) -> redis::Cmd {
+        let mut cmd = redis::cmd("EVAL");
+        cmd.arg(ALLOCATE)
+            .arg(1)
+            .arg(HWM)
+            .arg(&self.run_id)
+            .arg(&self.generation)
+            .arg(MAX_TICK)
+            .arg(SLOT_KEY_PREFIX)
+            .arg(op)
+            .arg(token)
+            .arg(SLOT_TTL_MS);
+        cmd
+    }
+}
+
+// Pass all millisecond values as decimal strings. Lua numbers represent the
+// full 49-bit range exactly, but implicit formatting may use scientific notation.
+const ALLOCATE: &str = r#"
+local h, limit, prefix, op, token = KEYS[1], tonumber(ARGV[3]), ARGV[4], ARGV[5], ARGV[6]
+if redis.call('HGET', h, 'run_id') ~= ARGV[1] or redis.call('HGET', h, 'generation') ~= ARGV[2] then
+    return redis.error_reply('snowflake_generation')
+end
+local slots = {}
+for i=0,63 do
+    local v = redis.call('HGET', h, tostring(i))
+    if not v or #v > 15 or not string.match(v, '^%d+$') or tonumber(v) > limit then
+        return redis.error_reply('snowflake_metadata')
+    end
+    slots[i] = tonumber(v)
+end
+local id = tonumber(ARGV[8])
+if op == 'claim' then
+    local now, upper = tonumber(ARGV[10]), ARGV[11]
+    if id == tonumber(ARGV[9]) and redis.call('EXISTS', prefix..id) == 1 then
+        return {-2,0,0}
+    end
+    for i=id,tonumber(ARGV[9]) do
+        if now > slots[i] and redis.call('SET', prefix..i, token, 'NX', 'PX', ARGV[7]) then
+            redis.call('HSET', h, tostring(i), upper)
+            redis.call('HDEL', h, 'join_generation')
+            return {i,slots[i],tonumber(upper)}
+        end
+    end
+    return {-1,0,0}
+end
+local key = prefix..id
+if redis.call('GET', key) ~= token or redis.call('PTTL', key) <= 0 then
+    return redis.error_reply('snowflake_owner')
+end
+if op == 'verify' then return slots[id] end
+if slots[id] ~= tonumber(ARGV[9]) then return redis.error_reply('snowflake_window') end
+local high = tonumber(ARGV[10])
+if op == 'renew' and high >= slots[id] then
+    redis.call('HSET', h, tostring(id), ARGV[10])
+    return redis.call('PEXPIRE', key, ARGV[7])
+end
+if op == 'release' and high <= slots[id] then
+    redis.call('HSET', h, tostring(id), ARGV[10])
+    return redis.call('DEL', key)
+end
+return redis.error_reply('snowflake_invalid_operation')
+"#;
+
+struct State {
+    fence: Fence,
+    last_wall: SystemTime,
+    lower: u64,
+    upper: u64,
+    last: Option<(u64, u8)>,
+    cost: u32,
+    wait_for_reset: bool,
+    renewing: bool,
+}
+
+impl State {
+    fn sample(&mut self, now: Clock) -> Result<u64, MegaError> {
+        if !matches!(self.fence, Fence::Active(deadline) if now.before(deadline)) {
+            if matches!(self.fence, Fence::Active(_)) {
+                self.fence = Fence::Poisoned;
+            }
+            return Err(unavailable());
+        }
+        if now.wall >= self.last_wall
+            && let Ok(ms) = tick(now.wall)
+        {
+            self.last_wall = now.wall;
+            return Ok(ms);
+        }
+        self.fence = Fence::Poisoned;
+        Err(unavailable())
+    }
+
+    fn high(&self) -> u64 {
+        self.last.map_or(self.lower, |v| v.0)
+    }
+
+    fn issue(
+        &mut self,
+        worker: u32,
+        clock: &mut impl FnMut() -> Clock,
+        next: &mut impl FnMut() -> i64,
+    ) -> Result<Option<i64>, MegaError> {
+        let now = self.sample(clock())?;
+        let previous = self.high();
+        // A one-tick increment could be another borrowed millisecond even if
+        // wall time caught up. Only a two-tick jump proves an internal reset.
+        self.wait_for_reset |= self.cost >= COST_LIMIT || previous + 1 > now + 900;
+        if self.wait_for_reset && now < previous + 2 {
+            return Ok(None);
+        }
+        let id = next();
+        let wall = self.sample(clock())?;
+        let logical = (id >> SHIFT) as u64;
+        let slot = (id >> id_generator::SEQ_BIT_LEN) as u32 & id_generator::MAX_WORKER_ID;
+        let seq = id as u8;
+        if slot != worker
+            || seq < 5
+            || logical <= self.lower
+            || logical > self.upper
+            || logical > wall + MAX_ADVANCE
+            || self.last.is_some_and(|last| (logical, seq) <= last)
+            || (self.wait_for_reset && logical < previous + 2)
+        {
+            self.fence = Fence::Poisoned;
+            return Err(unavailable());
+        }
+        if self.last.is_some() {
+            match logical - previous {
+                0 => {}
+                1 => self.cost += 1,
+                _ => self.cost = 0,
+            }
+        }
+        self.wait_for_reset = false;
+        self.last = Some((logical, seq));
+        Ok(Some(id))
+    }
+}
+
 pub(crate) struct WorkerLease {
     worker_id: u32,
     token: String,
-    fence: Mutex<Fence>,
+    domain: Domain,
+    generation: String,
+    run_id: String,
+    state: Mutex<State>,
+    closing: CancellationToken,
+    finished: CancellationToken,
 }
 
 impl WorkerLease {
@@ -77,77 +311,255 @@ impl WorkerLease {
         self.worker_id
     }
 
+    fn lock(&self) -> Result<std::sync::MutexGuard<'_, State>, MegaError> {
+        self.state.lock().map_err(|_| unavailable())
+    }
+
     pub(crate) fn with_active<T>(&self, issue: impl FnOnce() -> T) -> Result<T, MegaError> {
-        let state = self.fence.lock().map_err(|_| unavailable())?;
-        match &*state {
-            Fence::Active(_) => Ok(issue()),
-            Fence::Poisoned => Err(unavailable()),
+        let mut state = self.lock()?;
+        state.sample(Clock::now())?;
+        Ok(issue())
+    }
+
+    pub(crate) fn issue(&self, mut next: impl FnMut() -> i64) -> Result<i64, MegaError> {
+        let start = Instant::now();
+        loop {
+            if let Some(id) = self
+                .lock()?
+                .issue(self.worker_id, &mut Clock::now, &mut next)?
+            {
+                return Ok(id);
+            }
+            if start.elapsed() >= Duration::from_secs(2) {
+                self.poison();
+                return Err(unavailable());
+            }
+            std::thread::sleep(Duration::from_millis(1));
         }
     }
 
     fn poison(&self) {
-        if let Ok(mut fence) = self.fence.lock() {
-            *fence = Fence::Poisoned;
+        if let Ok(mut state) = self.lock()
+            && matches!(state.fence, Fence::Active(_))
+        {
+            state.fence = Fence::Poisoned;
         }
     }
 
-    async fn renew(&self, conn: &mut ConnectionManager) -> Result<(), MegaError> {
-        let key = format!("{SLOT_KEY_PREFIX}{}", self.worker_id);
-        let attempt = Clock::now();
-        let refreshed = timeout(
-            VALID_FOR,
-            refresh_owned_slot(conn, &key, &self.token, SLOT_TTL_MS),
-        )
-        .await;
-        let mut fence = self.fence.lock().map_err(|_| unavailable())?;
-        if matches!(refreshed, Ok(Ok(true))) {
-            fence.confirm(attempt, Clock::now())
+    async fn session(&self, client: &Client) -> Result<Session, MegaError> {
+        if self.domain != domain(client)? {
+            return Err(unavailable());
+        }
+        let session = Session::open(client).await?;
+        if self.generation != session.generation || self.run_id != session.run_id {
+            return Err(unavailable());
+        }
+        Ok(session)
+    }
+
+    async fn verify(&self, client: &Client) -> Result<(), MegaError> {
+        let prior = self.lock()?.upper;
+        let mut session = self.session(client).await?;
+        let high = session
+            .command("verify", &self.token)
+            .arg(self.id())
+            .query_async::<u64>(&mut session.conn)
+            .await
+            .map_err(|_| unavailable())?;
+        let mut state = self.lock()?;
+        state.sample(Clock::now())?;
+        if high < prior || (!state.renewing && high != prior && high != state.upper) {
+            return Err(unavailable());
+        }
+        Ok(())
+    }
+
+    async fn renew_once(&self, client: &Client) -> Result<(), MegaError> {
+        let mut session = self.session(client).await?;
+        let (attempt, upper, prior) = {
+            let mut state = self.lock()?;
+            let attempt = Clock::now();
+            let now = state.sample(attempt)?;
+            if state.renewing {
+                return Err(unavailable());
+            }
+            state.renewing = true;
+            (attempt, reserve_until(now)?, state.upper)
+        };
+        let ok = session
+            .command("renew", &self.token)
+            .arg(self.id())
+            .arg(prior)
+            .arg(upper)
+            .query_async::<i32>(&mut session.conn)
+            .await
+            .map_err(|_| unavailable())?;
+        if ok != 1 {
+            return Err(unavailable());
+        }
+        let mut state = self.lock()?;
+        let reply = Clock::now();
+        state.sample(reply)?;
+        state.fence.confirm(attempt, reply)?;
+        state.upper = upper;
+        state.renewing = false;
+        Ok(())
+    }
+
+    async fn renew(&self, client: &Client) -> Result<(), MegaError> {
+        if matches!(
+            timeout(IO_TIMEOUT, self.renew_once(client)).await,
+            Ok(Ok(()))
+        ) {
+            return Ok(());
+        }
+        self.poison();
+        Err(unavailable())
+    }
+
+    fn close(&self, code: i32) -> Result<(), MegaError> {
+        let mut state = self.lock()?;
+        if let Fence::Active(deadline) = state.fence {
+            state.sample(Clock::now())?;
+            state.fence = Fence::Closing { code, deadline };
+            self.closing.cancel();
+        }
+        if matches!(state.fence, Fence::Closing { .. }) {
+            Ok(())
         } else {
-            *fence = Fence::Poisoned;
             Err(unavailable())
         }
     }
-}
 
-async fn claim(
-    connection: &ConnectionManager,
-    requested: Option<u32>,
-) -> Result<Arc<WorkerLease>, MegaError> {
-    let slots = match requested {
-        None => DYNAMIC_WORKER_ID_MIN..=DYNAMIC_WORKER_ID_MAX,
-        Some(id @ STATIC_WORKER_ID_MIN..=STATIC_WORKER_ID_MAX) => id..=id,
-        Some(_) => return Err(unavailable()),
-    };
-    let mut conn = connection.clone();
-    let token = format!("v2:{}", Uuid::new_v4());
-    for worker_id in slots {
-        let mut cmd = redis::cmd("SET");
-        cmd.arg(format!("{SLOT_KEY_PREFIX}{worker_id}"))
-            .arg(&token)
-            .arg("NX")
-            .arg("PX")
-            .arg(SLOT_TTL_MS);
-        let attempt = Clock::now();
-        let result = timeout(VALID_FOR, cmd.query_async::<Option<String>>(&mut conn)).await;
-        match result {
-            Ok(Ok(None)) => continue,
-            Ok(Ok(Some(status))) if status == "OK" => {
-                let deadline = attempt.deadline()?;
-                if !Clock::now().before(deadline) {
+    async fn release(&self, client: &Client) -> Result<(), MegaError> {
+        let mut session = self.session(client).await?;
+        let (prior, high) = loop {
+            {
+                let mut state = self.lock()?;
+                let Fence::Closing { deadline, .. } = state.fence else {
+                    return Err(unavailable());
+                };
+                let now = Clock::now();
+                // An outstanding renewal may have extended the window remotely.
+                if state.renewing || !now.before(deadline) || now.wall < state.last_wall {
                     return Err(unavailable());
                 }
-                return Ok(Arc::new(WorkerLease {
-                    worker_id,
-                    token,
-                    fence: Mutex::new(Fence::Active(deadline)),
-                }));
+                state.last_wall = now.wall;
+                if tick(now.wall)? > state.high() {
+                    break (state.upper, state.high());
+                }
             }
-            _ => return Err(unavailable()),
+            sleep(Duration::from_millis(1)).await;
+        };
+        let deleted = session
+            .command("release", &self.token)
+            .arg(self.id())
+            .arg(prior)
+            .arg(high)
+            .query_async::<i32>(&mut session.conn)
+            .await
+            .map_err(|_| unavailable())?;
+        if deleted != 1 {
+            return Err(unavailable());
         }
+        Ok(())
     }
-    Err(MegaError::Other(
-        "No available Snowflake worker slot".into(),
-    ))
+}
+
+fn reserve_until(now: u64) -> Result<u64, MegaError> {
+    let high = now + SLOT_TTL_MS + MAX_ADVANCE;
+    if high > MAX_TICK {
+        Err(unavailable())
+    } else {
+        Ok(high)
+    }
+}
+
+async fn claim(client: &Client, requested: Option<u32>) -> Result<Arc<WorkerLease>, MegaError> {
+    let budget = if requested.is_some() {
+        Duration::from_secs(1)
+    } else {
+        IO_TIMEOUT
+    };
+    timeout(budget, claim_in_domain(client, requested))
+        .await
+        .map_err(|_| {
+            MegaError::Other("No available Snowflake worker slot within admission deadline".into())
+        })?
+}
+
+async fn claim_in_domain(
+    client: &Client,
+    requested: Option<u32>,
+) -> Result<Arc<WorkerLease>, MegaError> {
+    let domain = domain(client)?;
+    let (first, last) = match requested {
+        None => (DYNAMIC_WORKER_ID_MIN, DYNAMIC_WORKER_ID_MAX),
+        Some(id @ STATIC_WORKER_ID_MIN..=STATIC_WORKER_ID_MAX) => (id, id),
+        _ => return Err(unavailable()),
+    };
+    let token = format!("v2:{}", Uuid::new_v4());
+    let mut session = Session::open(client).await?;
+    loop {
+        let attempt = Clock::now();
+        let now = tick(attempt.wall)?;
+        let upper = reserve_until(now)?;
+        let (id, lower, confirmed) = session
+            .command("claim", &token)
+            .arg(first)
+            .arg(last)
+            .arg(now)
+            .arg(upper)
+            .query_async::<(i32, u64, u64)>(&mut session.conn)
+            .await
+            .map_err(|_| unavailable())?;
+        let deadline = attempt.deadline()?;
+        let reply = Clock::now();
+        if !reply.before(deadline) || reply.wall < attempt.wall {
+            return Err(unavailable());
+        }
+        if id >= 0 {
+            let worker_id = id as u32;
+            if !(first..=last).contains(&worker_id) || lower >= now || confirmed != upper {
+                return Err(unavailable());
+            }
+            return Ok(Arc::new(WorkerLease {
+                worker_id,
+                token,
+                domain,
+                generation: session.generation,
+                run_id: session.run_id,
+                state: Mutex::new(State {
+                    fence: Fence::Active(deadline),
+                    last_wall: reply.wall,
+                    lower,
+                    upper,
+                    last: None,
+                    cost: 0,
+                    wait_for_reset: false,
+                    renewing: false,
+                }),
+                closing: CancellationToken::new(),
+                finished: CancellationToken::new(),
+            }));
+        }
+        if id == -2 {
+            return Err(MegaError::Other(
+                "No available Snowflake worker slot: fixed ID occupied".into(),
+            ));
+        }
+        if requested.is_none() {
+            return Err(MegaError::Other(
+                "No available Snowflake worker slot".into(),
+            ));
+        }
+        sleep(Duration::from_millis(10)).await;
+        let next = Session::open(client).await?;
+        if session.run_id != next.run_id || session.generation != next.generation {
+            return Err(unavailable());
+        }
+        session = next;
+    }
 }
 
 struct Refresher(Arc<WorkerLease>);
@@ -155,65 +567,118 @@ struct Refresher(Arc<WorkerLease>);
 impl Drop for Refresher {
     fn drop(&mut self) {
         self.0.poison();
+        self.0.finished.cancel();
     }
 }
 
-pub(super) async fn start(
-    mut conn: ConnectionManager,
-    shutdown: CancellationToken,
-) -> Result<(), MegaError> {
-    let requested = id_generator::requested_worker_id()?;
-    let lease = tokio::select! {
-        biased;
-        _=shutdown.cancelled()=>return Err(unavailable()),
-        result=claim(&conn,requested)=>result?,
-    };
-    id_generator::activate(lease.clone())?;
-    let worker_id = lease.worker_id;
-    tracing::info!(worker_id, "Snowflake worker lease acquired");
-    let refresher = Refresher(lease);
-    tokio::spawn(async move {
-        let lease = &refresher.0;
+impl Refresher {
+    async fn run(self, client: Client) {
+        let lease = &self.0;
         loop {
-            sleep(Duration::from_millis(SLOT_TTL_MS / 2)).await;
-            if lease.renew(&mut conn).await.is_err() {
-                tracing::error!(worker_id, "Snowflake worker lease lost");
-                break;
+            let refresh_at = match lease.lock().as_deref().map(|s| &s.fence) {
+                Ok(Fence::Active(deadline)) => deadline.mono - (VALID_FOR - REFRESH),
+                Ok(Fence::Closing { .. }) => break,
+                _ => return,
+            };
+            tokio::select! {
+                biased;
+                _ = lease.closing.cancelled() => break,
+                _ = tokio::time::sleep_until(refresh_at.into()) => {}
+            }
+            if lease.renew(&client).await.is_err() {
+                if !lease.closing.is_cancelled() {
+                    tracing::error!(worker_id = lease.id(), "Snowflake worker lease lost");
+                }
+                return;
             }
         }
-    });
-    Ok(())
+        if !matches!(
+            timeout(Duration::from_secs(1), lease.release(&client)).await,
+            Ok(Ok(()))
+        ) {
+            tracing::warn!(worker_id = lease.id(), "Snowflake reservation retained");
+        }
+    }
 }
 
-async fn refresh_owned_slot(
-    conn: &mut ConnectionManager,
-    key: &str,
-    token: &str,
-    ttl_ms: u64,
-) -> Result<bool, redis::RedisError> {
-    let script = Script::new(
-        r#"
-        if redis.call("GET", KEYS[1]) == ARGV[1] then
-            return redis.call("PEXPIRE", KEYS[1], ARGV[2])
-        else
-            return 0
-        end
-        "#,
-    );
-    let ok: i32 = script
-        .key(key)
-        .arg(token)
-        .arg(ttl_ms)
-        .invoke_async(conn)
-        .await?;
-    Ok(ok == 1)
+pub(super) async fn start(url: &str, shutdown: &CancellationToken) -> Result<(), MegaError> {
+    let client = Client::open(url).map_err(|_| unavailable())?;
+    let requested = id_generator::requested_worker_id()?;
+    start_worker(client, requested, shutdown).await
+}
+
+async fn start_worker(
+    client: Client,
+    requested: Option<u32>,
+    shutdown: &CancellationToken,
+) -> Result<(), MegaError> {
+    static INIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let guard = INIT.lock().await;
+    if shutdown.is_cancelled() {
+        return Err(unavailable());
+    }
+    if let Ok(lease) = id_generator::active() {
+        if requested.is_some_and(|id| id != lease.id())
+            || requested.is_none() && lease.id() > DYNAMIC_WORKER_ID_MAX
+        {
+            return Err(unavailable());
+        }
+        if domain(&client)? != lease.domain {
+            return Err(unavailable());
+        }
+        if !matches!(timeout(IO_TIMEOUT, lease.verify(&client)).await, Ok(Ok(()))) {
+            lease.poison();
+            return Err(unavailable());
+        }
+        return Ok(());
+    }
+    let (send, ready) = tokio::sync::oneshot::channel();
+    let shutdown = shutdown.clone();
+    std::thread::Builder::new()
+        .name("snowflake-lease".into())
+        .spawn(move || {
+            let init = || {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .map_err(|_| unavailable())?;
+                let lease = runtime.block_on(claim(&client, requested))?;
+                if shutdown.is_cancelled() || send.is_closed() {
+                    return Err(unavailable());
+                }
+                id_generator::activate(lease.clone())?;
+                tracing::info!(worker_id = lease.id(), "Snowflake worker lease acquired");
+                Ok((runtime, Refresher(lease)))
+            };
+            let result = init();
+            drop(guard);
+            match result {
+                Ok((rt, worker)) => {
+                    let _ = send.send(Ok(()));
+                    rt.block_on(worker.run(client));
+                }
+                Err(err) => {
+                    let _ = send.send(Err(err));
+                }
+            }
+        })
+        .map_err(|_| unavailable())?;
+    ready.await.map_err(|_| unavailable())?
+}
+
+pub(crate) async fn close_process_worker(code: i32) {
+    if let Ok(lease) = id_generator::active()
+        && lease.close(code).is_ok()
+    {
+        let _ = timeout(Duration::from_secs(1), lease.finished.cancelled()).await;
+    }
 }
 
 #[cfg(test)]
 pub(crate) mod tests {
     use std::process::Command;
 
-    use redis::AsyncCommands;
+    use redis::{AsyncCommands, aio::ConnectionManager};
 
     use super::*;
 
@@ -251,16 +716,21 @@ pub(crate) mod tests {
                 id,
                 url: String::new(),
             };
+            server.refresh_address();
+            server
+        }
+
+        fn refresh_address(&mut self) {
             let port = Command::new("docker")
-                .args(["port", &server.id, "6379/tcp"])
+                .args(["port", &self.id, "6379/tcp"])
                 .output()
                 .unwrap();
             assert!(port.status.success());
             let addr = String::from_utf8(port.stdout).unwrap();
             let addr = addr.trim().parse::<std::net::SocketAddr>().unwrap();
             assert!(addr.ip().is_loopback());
-            server.url = format!("redis://{addr}");
-            let client = redis::Client::open(server.url.as_str()).unwrap();
+            self.url = format!("redis://{addr}");
+            let client = redis::Client::open(self.url.as_str()).unwrap();
             for _ in 0..200 {
                 if let Ok(mut conn) = client.get_connection_with_timeout(Duration::from_millis(250))
                     && matches!(
@@ -268,16 +738,54 @@ pub(crate) mod tests {
                         Ok("PONG")
                     )
                 {
-                    return server;
+                    return;
                 }
                 std::thread::sleep(Duration::from_millis(50));
             }
             panic!("private Redis never answered PONG")
         }
 
+        fn client(&self) -> Client {
+            Client::open(self.url.as_str()).unwrap()
+        }
+
+        pub(crate) async fn initialized() -> Self {
+            let server = Self::start();
+            server.initialize().await;
+            server
+        }
+
+        async fn initialize(&self) {
+            let mut conn = self.connection().await;
+            let info: String = redis::cmd("INFO")
+                .arg("server")
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+            let run_id = info
+                .lines()
+                .find_map(|s| s.strip_prefix("run_id:"))
+                .unwrap();
+            let mut cmd = redis::cmd("HSET");
+            cmd.arg(HWM)
+                .arg("run_id")
+                .arg(run_id)
+                .arg("generation")
+                .arg(Uuid::new_v4().to_string());
+            for id in 0..64 {
+                cmd.arg(id).arg(0);
+            }
+            assert_eq!(cmd.query_async::<usize>(&mut conn).await.unwrap(), 66);
+        }
+
         async fn connection(&self) -> ConnectionManager {
             let client = redis::Client::open(self.url.as_str()).unwrap();
-            ConnectionManager::new(client).await.unwrap()
+            let options = redis::aio::ConnectionManagerConfig::new()
+                .set_connection_timeout(Some(IO_TIMEOUT))
+                .set_response_timeout(Some(IO_TIMEOUT));
+            ConnectionManager::new_with_config(client, options)
+                .await
+                .unwrap()
         }
     }
 
@@ -297,22 +805,31 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn k8s_readiness_dynamic_pool_exhausted_fail_closed() {
-        let server = PrivateRedis::start();
+        let server = PrivateRedis::initialized().await;
         let mut conn = server.connection().await;
         let mut fill = redis::cmd("MSET");
         for id in 0..47 {
             fill.arg(format!("{SLOT_KEY_PREFIX}{id}")).arg("occupied");
         }
         fill.query_async::<()>(&mut conn).await.unwrap();
-        let lease = claim(&conn, None).await.unwrap();
+        // Delay this private server's write beyond the default driver timeout.
+        let paused = redis::cmd("CLIENT")
+            .arg("PAUSE")
+            .arg(780)
+            .arg("WRITE")
+            .query_async::<String>(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(paused, "OK");
+        let lease = claim(&server.client(), None).await.unwrap();
         assert_eq!(lease.id(), 47);
-        assert!(claim(&conn, None).await.is_err());
+        assert!(claim(&server.client(), None).await.is_err());
         assert_eq!(
             redis::cmd("DBSIZE")
                 .query_async::<usize>(&mut conn)
                 .await
                 .unwrap(),
-            48
+            48 + 1
         );
         assert!(
             !conn
@@ -324,28 +841,28 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn k8s_readiness_duplicate_static_lease_rejected() {
-        let server = PrivateRedis::start();
+        let server = PrivateRedis::initialized().await;
         let mut conn = server.connection().await;
-        let lease = claim(&conn, Some(48)).await.unwrap();
+        let lease = claim(&server.client(), Some(48)).await.unwrap();
         let key = format!("{SLOT_KEY_PREFIX}48");
         let value: String = conn.get(&key).await.unwrap();
         assert_eq!(value, lease.token);
         assert!(Uuid::parse_str(value.strip_prefix("v2:").unwrap()).is_ok());
         assert!((1..=30_000).contains(&conn.pttl::<_, i64>(&key).await.unwrap()));
-        let other = server.connection().await;
+        let other = server.client();
         assert!(claim(&other, Some(48)).await.is_err());
         assert_eq!(conn.get::<_, String>(&key).await.unwrap(), value);
-        assert!(lease.renew(&mut conn).await.is_ok());
+        assert!(lease.renew(&server.client()).await.is_ok());
         let _: () = conn.set(&key, "different").await.unwrap();
-        assert!(lease.renew(&mut conn).await.is_err());
+        assert!(lease.renew(&server.client()).await.is_err());
         assert!(lease.with_active(|| ()).is_err());
     }
 
     #[tokio::test]
     async fn k8s_readiness_late_pexpire_poisons_fence() {
-        let server = PrivateRedis::start();
+        let server = PrivateRedis::initialized().await;
         let mut conn = server.connection().await;
-        let lease = claim(&conn, None).await.unwrap();
+        let lease = claim(&server.client(), None).await.unwrap();
         let key = format!("{SLOT_KEY_PREFIX}{}", lease.id());
         let now = Clock::now();
         let old = now.deadline().unwrap();
@@ -360,9 +877,8 @@ pub(crate) mod tests {
         };
         // Redis replies successfully but the result reaches the fence at expiry.
         assert!(
-            refresh_owned_slot(&mut conn, &key, &lease.token, SLOT_TTL_MS)
-                .await
-                .unwrap()
+            lease.renew(&server.client()).await.is_ok()
+                && conn.pttl::<_, i64>(&key).await.unwrap() > 0
         );
         let mut fence = Fence::Active(old);
         assert!(fence.confirm(retry, old).is_err());
@@ -374,22 +890,27 @@ pub(crate) mod tests {
         let mut valid = Fence::Active(old);
         valid.confirm(retry, retry).unwrap();
         assert!(matches!(valid,Fence::Active(end) if end.mono==retry.deadline().unwrap().mono));
-        *lease.fence.lock().unwrap() = Fence::Active(Clock::now());
-        assert!(lease.renew(&mut conn).await.is_err());
+        lease.state.lock().unwrap().fence = Fence::Active(Clock::now());
+        assert!(lease.renew(&server.client()).await.is_err());
         assert!(
             lease
                 .with_active(|| -> () { panic!("issued after expiry") })
                 .is_err()
         );
-        assert!(lease.renew(&mut conn).await.is_err());
+        assert!(lease.renew(&server.client()).await.is_err());
     }
 
     #[tokio::test]
     async fn first_claim_wins_exclusive_slot() {
-        let server = PrivateRedis::start();
-        let conn = server.connection().await;
-        let a = claim(&conn, None).await.expect("first claim").id();
-        let b = claim(&conn, None).await.expect("second claim").id();
+        let server = PrivateRedis::initialized().await;
+        let a = claim(&server.client(), None)
+            .await
+            .expect("first claim")
+            .id();
+        let b = claim(&server.client(), None)
+            .await
+            .expect("second claim")
+            .id();
         assert_ne!(a, b);
         assert!(a <= DYNAMIC_WORKER_ID_MAX);
         assert!(b <= DYNAMIC_WORKER_ID_MAX);
@@ -397,35 +918,23 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn refresh_fails_for_stolen_token() {
-        let server = PrivateRedis::start();
+        let server = PrivateRedis::initialized().await;
         let mut conn = server.connection().await;
-        let key = format!("{SLOT_KEY_PREFIX}steal");
-        let owner = "owner-token";
-        let _: () = redis::cmd("SET")
-            .arg(&key)
-            .arg(owner)
-            .arg("PX")
-            .arg(5_000)
-            .query_async(&mut conn)
-            .await
-            .unwrap();
-        assert!(
-            refresh_owned_slot(&mut conn, &key, owner, 5_000)
-                .await
-                .unwrap()
-        );
+        let lease = claim(&server.client(), Some(55)).await.unwrap();
+        let key = format!("{SLOT_KEY_PREFIX}55");
+        lease.renew(&server.client()).await.unwrap();
         let _: () = conn.set(&key, "other-token").await.unwrap();
         assert!(
-            !refresh_owned_slot(&mut conn, &key, owner, 5_000)
-                .await
-                .unwrap(),
+            lease.renew(&server.client()).await.is_err(),
             "stale owner must not renew a stolen slot"
         );
+        assert_eq!(conn.pttl::<_, i64>(&key).await.unwrap(), -1);
+        assert_eq!(conn.get::<_, String>(&key).await.unwrap(), "other-token");
     }
 
     #[tokio::test]
     async fn expired_slot_can_be_reclaimed() {
-        let server = PrivateRedis::start();
+        let server = PrivateRedis::initialized().await;
         let mut conn = server.connection().await;
         let key = format!("{SLOT_KEY_PREFIX}0");
         let _: () = redis::cmd("SET")
@@ -437,10 +946,523 @@ pub(crate) mod tests {
             .await
             .unwrap();
         sleep(Duration::from_millis(80)).await;
-        let claimed = claim(&conn, None)
+        let claimed = claim(&server.client(), None)
             .await
             .expect("expired slot is reclaimable")
             .id();
         assert_eq!(claimed, 0);
+    }
+
+    fn isolated(test: &str) -> bool {
+        if std::env::var("MEGA2_TEST_LEASE").as_deref() == Ok(test) {
+            return true;
+        }
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                &format!("{}::{test}", module_path!().split_once("::").unwrap().1),
+                "--exact",
+            ])
+            .env("MEGA2_TEST_LEASE", test)
+            .env_remove(id_generator::ENV_WORKER_ID)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&child.stdout);
+        assert!(
+            child.status.success() && stdout.contains("1 passed;"),
+            "{stdout}"
+        );
+        false
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    // Only for a single-test subprocess. Never replace a live process generator.
+    pub(crate) async fn install_expired_worker(client: &Client) {
+        assert!(id_generator::active().is_err());
+        let lease = claim(client, None).await.unwrap();
+        id_generator::activate(lease.clone()).unwrap();
+        assert_eq!(
+            (id_generator::try_next_id().unwrap() >> 8) & 63,
+            i64::from(lease.id())
+        );
+        lease.lock().unwrap().fence = Fence::Active(Clock::now());
+    }
+
+    #[tokio::test]
+    async fn expired_process_worker_cannot_issue() {
+        if !isolated("expired_process_worker_cannot_issue") {
+            return;
+        }
+        let server = PrivateRedis::initialized().await;
+        install_expired_worker(&server.client()).await;
+        assert!(id_generator::try_next_id().is_err());
+        let lease = id_generator::active().unwrap();
+        assert!(matches!(lease.lock().unwrap().fence, Fence::Poisoned));
+        assert!(lease.close(0).is_err());
+        assert!(lease.release(&server.client()).await.is_err());
+        let mut conn = server.connection().await;
+        assert_eq!(
+            conn.hget::<_, _, u64>(HWM, lease.id()).await.unwrap(),
+            lease.lock().unwrap().upper
+        );
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_cross_db_single_worker() {
+        if !isolated("k8s_readiness_cross_db_single_worker") {
+            return;
+        }
+        let server = PrivateRedis::start();
+        let shutdown = CancellationToken::new();
+        assert!(start(&server.url, &shutdown).await.is_err());
+        server.initialize().await;
+        let dir = tempfile::tempdir().unwrap();
+        let (a, _a) = crate::jupiter::tests::test_db_config(dir.path()).await;
+        let (b, _b) = crate::jupiter::tests::test_db_config(dir.path()).await;
+        assert!(a.db_url != b.db_url);
+        let url = &server.url;
+        let shutdown = &shutdown;
+        let acquire = |db: crate::config::DbConfig| async move {
+            let _db = crate::jupiter::storage::init::database_connection(&db)
+                .await
+                .unwrap();
+            start(url, shutdown).await.unwrap();
+            let id = id_generator::try_next_id().unwrap();
+            ((id >> 8) & 63, id)
+        };
+        let (first, second) = tokio::join!(acquire(a), acquire(b));
+        assert_eq!(first.0, second.0);
+        assert_ne!(first.1, second.1);
+        let mut conn = server.connection().await;
+        assert_eq!(
+            redis::cmd("DBSIZE")
+                .query_async::<usize>(&mut conn)
+                .await
+                .unwrap(),
+            2
+        );
+        close_process_worker(0).await;
+        assert!(id_generator::try_next_id().is_err());
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_allocator_namespace_conflict() {
+        if !isolated("k8s_readiness_allocator_namespace_conflict") {
+            return;
+        }
+        let a = PrivateRedis::initialized().await;
+        let b = PrivateRedis::initialized().await;
+        let stop = CancellationToken::new();
+        start_worker(a.client(), Some(55), &stop).await.unwrap();
+        start_worker(
+            Client::open(format!("{}/0", a.url)).unwrap(),
+            Some(55),
+            &stop,
+        )
+        .await
+        .unwrap();
+        assert!(start_worker(b.client(), Some(55), &stop).await.is_err());
+        assert!(
+            start_worker(
+                Client::open(format!("{}/1", a.url)).unwrap(),
+                Some(55),
+                &stop
+            )
+            .await
+            .is_err()
+        );
+        assert!(start_worker(a.client(), Some(56), &stop).await.is_err());
+        assert!(start_worker(a.client(), None, &stop).await.is_err());
+        assert_eq!((id_generator::try_next_id().unwrap() >> 8) & 63, 55);
+        close_process_worker(0).await;
+    }
+
+    #[test]
+    fn k8s_readiness_lease_survives_runtime_drop() {
+        if !isolated("k8s_readiness_lease_survives_runtime_drop") {
+            return;
+        }
+        let server = runtime().block_on(PrivateRedis::initialized());
+        for _ in 0..2 {
+            let token = CancellationToken::new();
+            runtime().block_on(start(&server.url, &token)).unwrap();
+            token.cancel();
+        }
+        let lease = id_generator::active().unwrap();
+        let mut conn = server.client().get_connection().unwrap();
+        let key = format!("{SLOT_KEY_PREFIX}{}", lease.id());
+        let prior = lease.lock().unwrap().upper;
+        let end = Instant::now() + Duration::from_secs(21);
+        while lease.lock().unwrap().upper == prior {
+            assert!(Instant::now() < end);
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert_eq!(
+            redis::cmd("GET")
+                .arg(&key)
+                .query::<String>(&mut conn)
+                .unwrap(),
+            lease.token
+        );
+        assert!(
+            redis::cmd("PTTL")
+                .arg(&key)
+                .query::<u64>(&mut conn)
+                .unwrap()
+                > 20_000
+        );
+        let _id = id_generator::try_next_id().unwrap();
+        runtime().block_on(close_process_worker(0));
+        assert!(
+            !redis::cmd("EXISTS")
+                .arg(&key)
+                .query::<bool>(&mut conn)
+                .unwrap()
+        );
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_invalid_hwm_refused() {
+        let mut server = PrivateRedis::start();
+        let client = server.client();
+        let mut conn = server.connection().await;
+        assert!(claim(&client, None).await.is_err());
+        let _: () = conn.set(HWM, "wrong-type").await.unwrap();
+        assert!(claim(&client, None).await.is_err());
+        let _: () = conn.del(HWM).await.unwrap();
+        server.initialize().await;
+        let _: () = conn.hdel(HWM, 63).await.unwrap();
+        assert!(claim(&client, None).await.is_err());
+        for bad in ["", "-1", "0.1", "1a", "1e2", "562949953421312"] {
+            let _: () = conn.hset(HWM, 63, bad).await.unwrap();
+            assert!(claim(&client, None).await.is_err());
+        }
+        let _: () = conn.hset(HWM, 63, "0").await.unwrap();
+        let _: () = conn.hset(HWM, "generation", "invalid").await.unwrap();
+        assert!(claim(&client, None).await.is_err());
+        let _: () = conn
+            .hset(HWM, "generation", Uuid::new_v4().to_string())
+            .await
+            .unwrap();
+        let lease = claim(&client, None).await.unwrap();
+        let _: () = conn
+            .hset(HWM, "generation", Uuid::new_v4().to_string())
+            .await
+            .unwrap();
+        assert!(lease.renew(&client).await.is_err());
+        assert!(lease.issue(|| panic!()).is_err());
+
+        let prior = claim(&client, None).await.unwrap();
+        let output = Command::new("docker")
+            .args(["restart", &server.id])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        // Docker can assign a new loopback port on restart.
+        drop(conn);
+        server.refresh_address();
+        let client = server.client();
+        let session = Session::open(&client).await.unwrap();
+        assert_eq!(session.generation, prior.generation);
+        assert_ne!(session.run_id, prior.run_id);
+        let mut restored = server.connection().await;
+        assert_eq!(
+            restored.hget::<_, _, String>(HWM, "run_id").await.unwrap(),
+            prior.run_id
+        );
+        assert!(
+            restored
+                .exists::<_, bool>(format!("{SLOT_KEY_PREFIX}{}", prior.id()))
+                .await
+                .unwrap()
+        );
+        assert!(claim(&client, None).await.is_err());
+        assert!(prior.renew(&client).await.is_err());
+    }
+
+    fn encoded(ms: u64, worker: u32, seq: u8) -> i64 {
+        ((ms as i64) << SHIFT) | (i64::from(worker) << 8) | i64::from(seq)
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_reserved_window_sequence_overflow() {
+        if !isolated("k8s_readiness_reserved_window_sequence_overflow") {
+            return;
+        }
+        let server = PrivateRedis::initialized().await;
+        let client = server.client();
+        let lease = claim(&client, None).await.unwrap();
+        let worker = lease.id();
+        let base = Clock::now();
+        let t = tick(base.wall).unwrap();
+        let at = |elapsed: u64| Clock {
+            mono: base.mono + Duration::from_millis(elapsed),
+            wall: base.wall + Duration::from_millis(elapsed),
+        };
+        let fresh = || State {
+            fence: Fence::Active(base.deadline().unwrap()),
+            last_wall: base.wall,
+            lower: t - 1,
+            upper: t + 31_000,
+            last: None,
+            cost: 0,
+            wait_for_reset: false,
+            renewing: false,
+        };
+        let mut state = fresh();
+        let mut successful = std::collections::HashSet::new();
+        for seq in 5..=255 {
+            let id = state
+                .issue(worker, &mut || base, &mut || encoded(t, worker, seq))
+                .unwrap()
+                .unwrap();
+            assert!(successful.insert(id));
+        }
+        for delta in 1..=897 {
+            let id = state
+                .issue(worker, &mut || base, &mut || encoded(t + delta, worker, 5))
+                .unwrap()
+                .unwrap();
+            assert!(successful.insert(id));
+        }
+        assert_eq!(successful.len(), 251 + 897);
+        assert_eq!(state.cost, 897);
+        for elapsed in [200, 897, 898] {
+            assert_eq!(
+                state
+                    .issue(worker, &mut || at(elapsed), &mut || panic!("blocked call"))
+                    .unwrap(),
+                None
+            );
+            assert_eq!(state.cost, 897);
+        }
+        assert!(
+            state
+                .issue(worker, &mut || at(899), &mut || encoded(t + 899, worker, 5))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(state.cost, 0);
+        for delta in [898, 897, 896, 895, 894, 899, 900] {
+            assert!(
+                state
+                    .issue(worker, &mut || at(delta), &mut || panic!("clock reversal"))
+                    .is_err()
+            );
+        }
+        assert_eq!(state.high(), t + 899);
+        let mut rollback = fresh();
+        let mut samples = [at(1), base].into_iter();
+        assert!(
+            rollback
+                .issue(worker, &mut || samples.next().unwrap(), &mut || encoded(
+                    t + 1,
+                    worker,
+                    5
+                ))
+                .is_err()
+        );
+        assert!(matches!(rollback.fence, Fence::Poisoned));
+        for bad in [
+            encoded(t, worker, 5),
+            encoded(t, worker + 1, 6),
+            encoded(t + 1001, worker, 6),
+            encoded(t - 1, worker, 6),
+        ] {
+            let mut state = fresh();
+            state.last = Some((t, 5));
+            assert!(state.issue(worker, &mut || base, &mut || bad).is_err());
+            assert!(matches!(state.fence, Fence::Poisoned));
+        }
+        let mut state = fresh();
+        state.upper = t;
+        assert!(
+            state
+                .issue(worker, &mut || base, &mut || encoded(t + 1, worker, 5))
+                .is_err()
+        );
+        let mut state = fresh();
+        state.last = Some((t, 5));
+        state.cost = COST_LIMIT;
+        assert!(
+            state
+                .issue(worker, &mut || at(2), &mut || encoded(t + 1, worker, 5))
+                .is_err()
+        );
+        assert!(matches!(state.fence, Fence::Poisoned));
+        assert_eq!(state.high(), t);
+
+        let mut advance = fresh();
+        advance.last = Some((t + 900, 5));
+        for delta in [0, 1, 899, 900, 901] {
+            assert_eq!(
+                advance
+                    .issue(worker, &mut || at(delta), &mut || panic!(
+                        "insufficient advance"
+                    ))
+                    .unwrap(),
+                None
+            );
+        }
+        assert!(
+            advance
+                .issue(worker, &mut || at(902), &mut || encoded(t + 902, worker, 5))
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(advance.cost, 0);
+
+        // Leave the generator waiting outside the mutex while renewing and closing.
+        {
+            let mut state = lease.lock().unwrap();
+            state.cost = COST_LIMIT;
+            state.last = Some((tick(SystemTime::now()).unwrap() + 850, 5));
+        }
+        let waiter = lease.clone();
+        let blocked =
+            std::thread::spawn(move || waiter.issue(|| panic!("underlying generator entered")));
+        sleep(Duration::from_millis(20)).await;
+        assert!(!blocked.is_finished());
+        let started = Instant::now();
+        lease.renew(&client).await.unwrap();
+        lease.close(0).unwrap();
+        assert!(blocked.join().unwrap().is_err());
+        lease.release(&client).await.unwrap();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(lease.issue(|| panic!()).is_err());
+
+        start_worker(client, None, &CancellationToken::new())
+            .await
+            .unwrap();
+        let actual = id_generator::active().unwrap();
+        let mut unique = std::collections::HashSet::with_capacity(300_000);
+        let mut previous = 0;
+        for _ in 0..300_000 {
+            let id = id_generator::try_next_id().unwrap();
+            assert!(id > previous);
+            assert_eq!((id >> 8) as u32 & 63, actual.id());
+            assert!(unique.insert(id));
+            previous = id;
+        }
+        assert_eq!(unique.len(), 300_000);
+        assert!(actual.lock().unwrap().cost < 900);
+        close_process_worker(0).await;
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_graceful_release_highwater() {
+        let server = PrivateRedis::initialized().await;
+        let mut conn = server.connection().await;
+        let client = server.client();
+        let lease = claim(&client, Some(61)).await.unwrap();
+        let ms = tick(SystemTime::now()).unwrap();
+        lease.issue(|| encoded(ms, 61, 5)).unwrap();
+        lease.issue(|| encoded(ms, 61, 6)).unwrap();
+        lease.renew(&client).await.unwrap();
+        lease.close(0).unwrap();
+        lease.close(1).unwrap();
+        assert!(matches!(
+            lease.lock().unwrap().fence,
+            Fence::Closing { code: 0, .. }
+        ));
+        assert!(lease.issue(|| panic!()).is_err());
+        lease.release(&client).await.unwrap();
+        assert_eq!(conn.hget::<_, _, u64>(HWM, 61).await.unwrap(), ms);
+        assert!(
+            !conn
+                .exists::<_, bool>(format!("{SLOT_KEY_PREFIX}61"))
+                .await
+                .unwrap()
+        );
+        let next = claim(&client, Some(61)).await.unwrap();
+        assert_eq!(next.lock().unwrap().lower, ms);
+        next.close(1).unwrap();
+        next.release(&client).await.unwrap();
+        assert_eq!(conn.hget::<_, _, u64>(HWM, 61).await.unwrap(), ms);
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_stale_owner_no_release() {
+        let server = PrivateRedis::initialized().await;
+        let client = server.client();
+        let mut conn = server.connection().await;
+        let lease = claim(&client, Some(63)).await.unwrap();
+        let key = format!("{SLOT_KEY_PREFIX}63");
+        let prior = lease.lock().unwrap().upper;
+        lease.close(0).unwrap();
+        let newcomer = format!("v2:{}", Uuid::new_v4());
+        let _: () = conn.pset_ex(&key, &newcomer, SLOT_TTL_MS).await.unwrap();
+        assert!(lease.release(&client).await.is_err());
+        assert_eq!(conn.get::<_, String>(&key).await.unwrap(), newcomer);
+        assert_eq!(conn.hget::<_, _, u64>(HWM, 63).await.unwrap(), prior);
+    }
+
+    #[test]
+    fn k8s_readiness_process_crash_clock_skew_takeover() {
+        let test = "k8s_readiness_process_crash_clock_skew_takeover";
+        if let Ok(port) = std::env::var("MEGA2_TEST_CRASH_PORT") {
+            let addr = port.parse::<std::net::SocketAddr>().unwrap();
+            assert!(addr.ip().is_loopback());
+            let client = Client::open(format!("redis://{addr}")).unwrap();
+            runtime()
+                .block_on(start_worker(client, Some(53), &CancellationToken::new()))
+                .unwrap();
+            assert_eq!((id_generator::try_next_id().unwrap() >> 8) & 63, 53);
+            std::process::exit(77);
+        }
+        let rt = runtime();
+        let server = rt.block_on(PrivateRedis::initialized());
+        let child = Command::new(std::env::current_exe().unwrap())
+            .args([
+                &format!("{}::{test}", module_path!().split_once("::").unwrap().1),
+                "--exact",
+            ])
+            .env(
+                "MEGA2_TEST_CRASH_PORT",
+                server.url.strip_prefix("redis://").unwrap(),
+            )
+            .output()
+            .unwrap();
+        assert_eq!(child.status.code(), Some(77));
+        rt.block_on(async {
+            let client = server.client();
+            let mut conn = server.connection().await;
+            let key = format!("{SLOT_KEY_PREFIX}53");
+            let high = conn.hget::<_, _, u64>(HWM, 53).await.unwrap();
+            assert!(conn.pttl::<_, i64>(&key).await.unwrap() > 0);
+            assert!(claim(&client, Some(53)).await.is_err());
+            let deadline = Instant::now() + Duration::from_secs(35);
+            while conn.exists::<_, bool>(&key).await.unwrap() {
+                assert!(Instant::now() < deadline);
+                sleep(Duration::from_millis(30)).await;
+            }
+            let mut session = Session::open(&client).await.unwrap();
+            for skew in [high - 2_000, high] {
+                let result = session
+                    .command("claim", "v2:test")
+                    .arg(53)
+                    .arg(53)
+                    .arg(skew)
+                    .arg(reserve_until(skew).unwrap())
+                    .query_async::<(i32, u64, u64)>(&mut session.conn)
+                    .await
+                    .unwrap();
+                assert_eq!(result, (-1, 0, 0));
+            }
+            while tick(SystemTime::now()).unwrap() <= high {
+                assert!(Instant::now() < deadline);
+                sleep(Duration::from_millis(10)).await;
+            }
+            let owner = claim(&client, Some(53)).await.unwrap();
+            assert_eq!(owner.lock().unwrap().lower, high);
+            let now = tick(SystemTime::now()).unwrap();
+            let id = owner.issue(|| encoded(now, 53, 5)).unwrap();
+            assert!((id >> SHIFT) as u64 > high);
+        });
     }
 }
