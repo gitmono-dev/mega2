@@ -85,12 +85,13 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-26 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-56 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
 | 时间 | 触发 | 变更内容 | 原卡 → 新卡 | 受影响的引用 |
 |---|---|---|---|---|
+| `2026-12-17 22:15:36 UTC` | KRD-56 本地验收 | 一次性命令统一释放 Worker 租约。 | KRD-56 | 实施证据、状态与索引 |
 | `2026-12-17 20:11:44 UTC` | KRD-26 本地验收 | Snowflake `<db_id>` 端点/隔离域扩展、运行期门禁与 `import_repo` 上下文收口。 | KRD-26 | 实施证据、状态与索引 |
 | `2026-12-17 17:09:43 UTC` | KRD-42 本地验收 | Snowflake `next_id` 返回后截止复检、丢弃越窗 ID 与租约毒化。 | KRD-42 | 实施证据、状态与索引 |
 | `2026-12-17 16:36:23 UTC` | KRD-24 本地验收 | Snowflake 失租 503、预 TTL 看门狗与签发前截止检验。 | KRD-24 | 实施证据、状态与索引 |
@@ -3794,7 +3795,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 在 CLI 最外层调用命令之后，对所有实际持有进程租约的路径（包括 service init 与 import-repo remove）使用 KRD-55 的幂等释放机制，成功、失败和捕获取消均保存原状态码。init 和 import 的独立运行时先停止所有生产者。import-repo 的 SIGINT 保留恢复输出，SIGTERM 由信号线程调用有界收尾后 143 退出。在正常、错误和捕获信号路径使用共享一次性结束状态，总预算不超过 1s，已在服务尾部完成的不再重复等待。强杀依靠预留窗及 TTL。测试用私有 Redis 与专库夹具，按 KRD-26 预置，真实子进程结束后直接读取槽状态，禁止清空共享 Redis。正常集成服务优先优雅退出并有界等待，超时强杀的夹具必须隔离槽，不能靠扩大容量通过。
 
@@ -3808,23 +3809,23 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Acceptance criteria:**
 
-- [ ] 连续成功运行至少 49 次实际子进程不耗尽动态槽
-- [ ] 固定槽在正常退出后立即可重领
-- [ ] init 后直接启动服务成功
-- [ ] 失败返回后完整释放本代租约
-- [ ] 捕获取消后原始退出码不变
-- [ ] 中断后原有 import 恢复提示保留
-- [ ] 清理超时后仅由 TTL 回收
+- [x] 连续成功运行至少 49 次实际子进程不耗尽动态槽
+- [x] 固定槽在正常退出后立即可重领
+- [x] init 后直接启动服务成功
+- [x] 失败返回后完整释放本代租约
+- [x] 捕获取消后原始退出码不变
+- [x] 中断后原有 import 恢复提示保留
+- [x] 清理超时后仅由 TTL 回收
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_cli_49_exits -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_static_immediate_reuse -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_init_then_start -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_error_exit_release -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_cancel_exit_status -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_import_resume_after_cancel -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_cleanup_timeout_ttl -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_cli_49_exits -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_static_immediate_reuse -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_init_then_start -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_error_exit_release -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_cancel_exit_status -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_import_resume_after_cancel -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_cleanup_timeout_ttl -- --exact` `(new)`
 
 **Dependencies:** `KRD-26`
 
@@ -30697,6 +30698,13 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-56（2026-12-17 22:15:36 UTC，`CARD_BASE=ce7715da872dc9d3cd7b4c7443336a76fb4a47f6`）。已核对 KRD-26 父链、签名头与末尾 DCO，回填其 SHA。所有命令在最外层返回后检查租约，此时独立运行时及生产者已退出。服务尾部和同步退出均复用同一 Closing 状态、首个状态码与绝对截止时间。SIGTERM 和普通一次性命令的 SIGINT 在信号线程退出运行时后执行同步有界释放，导入 SIGINT 仍先读账本、输出恢复提示。独立领取线程遇到接收端提前关闭时主动收回未发布的租约。测试进程守卫优先 TERM 并有限等待，异常退出后仍由各测试专用实例中的原槽 TTL 兜底，不清共享 Redis。双语用户指南说明返回码、恢复与超时，集成文档更新了三个目标的私有 Docker 实例和本机双别名条件。
+初轮固定槽正常重领、49 次成功、初始化后启动、信号与 TTL 均通过。尝试添加强制违规约束时进程在取得租约前即失败，未计入通过，也不据此推断清理行为。最终用独立库锁超时触发，在观测已持有 48 槽、写事务被阻塞之后才验退出 1、槽清空与零提交。导入夹具初版只跑表迁移，未建完整元数据表族，启动日志明确指向 qualified。改在种入 32 条待清理数据之前执行真实 service migrate，断言库摘要一致。拒绝未登记动态及静态请求后核验数据、审计和租约，再验证中断提示、130 及同一编号成功重入。首次断言失败时 SQLx 事务在运行时外析构导致二次中止，已在检查期间持有运行时上下文，另按专库目录摘要、业务行、私有实例标记核对并清理遗留资源，复扫通过。
+最终工作树七项指定验证各 1/1，另按原条件复跑端点 1/1。CLI 12/12、命令 130/130、Redis 37/37、就绪 16/16、Git CLI 69/69、GitHub 同步 119/119，进程返回 0，零失败零忽略。CLI 组初轮在补充两处分发注释前运行，命令、Redis 与进程套件使用含注释的最终生产代码。夜间格式检查、全目标全特性 Clippy、两个构建零警告，GC-11 与签发绕过检查通过。
+两处注释补齐后再次独立运行 CLI 组，12/12 通过。
+初轮独立审查通过（原报告 SHA-256 db4210b7ecfaff21856aa0a030f4ad6a8857394851ecadc6dde344929d4b584b）。按四项 P2 补强源码与实证。Closing 后请求 ID 的旧调用路径等到独立线程归还完成或同一截止再退出，失租仍返回 1 并附原错误，双语指南明确区分失租且链接到恢复章节。新增未发布时主动取消的精确子进程验证，私有 Redis 延迟写入，在领取线程持锁期间丢弃接收端后检查真实 claim、release 两次脚本调用、固定 48 不存在、原预留值 0 与进程未激活。看门狗套件新增生产者与信号收尾重叠，对 Redis 暂停 200ms，在关闭未完成时调用拒签即退出的旧接口，父进程实测 143 且槽已归还。两个精确用例分别通过 1/1。最终重跑本卡全部 A/B，Redis 增至 38/38，其余同初轮，7 个指定用例、端点、CLI 12/12、命令 130/130、就绪 16/16、Git CLI 69/69、GitHub 同步 119/119 均通过，格式、全目标全特性 Clippy、构建、构建测试、GC-11 和签发检查均通过。KRD-31 接续迁移其余测试库后须跑全量，KRD-17 承载合并树完整 C/D。
+复审 PASS，三项 P2 经核对接受。仅 Closing 窗口内的迟到请求（含可失败的 try_next_id）可能同步等待同一截止，最长 1 秒，独立租约线程可推进。TTL 进程例核对上界及最终过期，尝试释放另由正常信号用例、并发 producer 和 slow 下界互证。指南的 130 与 143 适用于信号先触发退出；若命令已进入持租约收尾，后来信号保留首个请求的退出码。未完成领取或正在续租时仍可能退回 TTL。两处命令文件只补充退出顺序注释，无额外生产落点。 本卡 SHA 由后续提交回填。
+
 KRD-26（2026-12-17 20:11:44 UTC，`CARD_BASE=af2b8a214c271a0641d589d490bb64ee1e481bb3`）。已核对 KRD-42 父链、签名头与末尾 DCO，回填其 SHA。通过 PG 普通目录查询取 oid、当前库与 schema，按 applied_at 再按 C 排序的 version 取最早迁移，加入小写主机、默认端口 5432、解码库名组成的端点及 MEGA_SNOWFLAKE_DOMAIN。七段 UTF-8 分别加大端 64 位字节长度后做 SHA-256，排除凭据和查询参数。在迁移锁内记录迁移前是否无关系，禁用迁移和单独 init、清理一律视为已有库。这里只传递事实，未开放自动割接。服务先装配库，独立 init 仅按需只读解析 Vault 引用，清理先连 PG 再准入。单参连接保持缓存语义。首次领取与复用进程租约都核验本库 v2、代号及 64 槽，Lua 与认领原子执行。未准入不签发，不在热路径增加 IO。
 真实独占 Redis 与专库检查缺标、v1、旧租约、错误代号、同一 PG 目录的两种域名空间、主机别名和变凭据或参数。按完整结构核对摘要、期望键与拒绝类别，成功只出现一条本库摘要。负控验证预留上界和提交数不变、无租约领取。首轮发现 PG 测试用户名和固定 Redis 键前缀相同，改用整条事件等值断言并保留明文 URL 与密码检查。受控集成夹具使用生产摘要函数和独占 Redis，原子登记全新域与逐库代号，首启前校验随机库名和已有迁移，不重置高水位。同步与 CLI 的直接写入夹具也显式申请准入。
 独立初始化的三条提交时间单测先因原有不可达缓存端口失败。在单元测试构建中为独立 bootstrap 配置私有 Redis 和真实逐库领取，守卫持有至初始化完成，保留所有原断言。产品二进制另测指定提交时间、重复初始化和 Redis 断连。迁移前状态并发测试要求两调用中恰好一次观察到空库，后续普通与禁迁移模式均为已有库。初次编译缺少 sqlx 路径，改用现有 SeaORM 重导出。
@@ -30985,8 +30993,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-22` | `in-progress` / `locally-accepted` | `66cd8566597c1c32cf6d12e4bf77aa56cb37064d` | PASS (exit=0): tests 3/3; tests 26/26; tests 4/4; tests 3/3; tests 6/6; checks 3/3; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 418/418 | PASS (P0=0, P1=0, P2=2): sha256:52db6e6e04fdf8f350afd63468fb96e6d59e6d2655e69e50f7825db2c85e5cd8 | `N/A` | 继承 `KRD-17` |
 | `KRD-24` | `in-progress` / `locally-accepted` | `ee792b443084ac03a0664d7997ae605f59400946` | PASS (exit=0): tests 4/4; tests 12/12; tests 34/34; tests 4/4; tests 45/45; tests 12/12; tests 130/130; checks 7/7; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=3): sha256:1c7537bc4e7442f3a53daed1bed71502294adcc016ce0518f2add67120550ca1 | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md; docs/refactoring/integration.md | 继承 `KRD-17` |
 | `KRD-42` | `in-progress` / `locally-accepted` | `af2b8a214c271a0641d589d490bb64ee1e481bb3` | PASS (exit=0): tests 3/3; tests 14/14; tests 16/16; checks 4/4; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=3): sha256:7d399cb2ea517f8b56da9f195ad2d5606497dca2674ec7806b52b7c9c76650b0 | PASS (exit=0): docs/refactoring/integration.md | 继承 `KRD-17` |
-| `KRD-26` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 5/5; tests 37/37; tests 9/9; tests 25/25; tests 12/12; tests 130/130; tests 9/9; tests 69/69; tests 119/119; checks 8/8; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=6): sha256:6db77983c7608ca670835cd5b22c33951f2323bd9b9a28c5956984cf24bbb16a | PASS (exit=0): docs/refactoring/integration.md; docs/deployment.zh.md; docs/deployment.md; docs/configuration.zh.md; docs/configuration.md; docs/user-guide.zh.md; docs/user-guide.md; docs/manual/monorepo-init.zh.md; docs/manual/monorepo-init.md; config/config.toml | 继承 `KRD-17` |
-| `KRD-56` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-26` | `in-progress` / `locally-accepted` | `ce7715da872dc9d3cd7b4c7443336a76fb4a47f6` | PASS (exit=0): tests 5/5; tests 37/37; tests 9/9; tests 25/25; tests 12/12; tests 130/130; tests 9/9; tests 69/69; tests 119/119; checks 8/8; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=6): sha256:6db77983c7608ca670835cd5b22c33951f2323bd9b9a28c5956984cf24bbb16a | PASS (exit=0): docs/refactoring/integration.md; docs/deployment.zh.md; docs/deployment.md; docs/configuration.zh.md; docs/configuration.md; docs/user-guide.zh.md; docs/user-guide.md; docs/manual/monorepo-init.zh.md; docs/manual/monorepo-init.md; config/config.toml | 继承 `KRD-17` |
+| `KRD-56` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 7/7; tests 2/2; tests 1/1; tests 12/12; tests 130/130; tests 38/38; tests 16/16; tests 69/69; tests 119/119; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=3): sha256:54b465fbc196130966ad9a308d8c3c6385c25f92ac180b17abed6cc533f6a7b0 | PASS (exit=0): docs/user-guide.zh.md; docs/user-guide.md; docs/refactoring/integration.md | 继承 `KRD-17` |
 | `KRD-31` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-11` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-12` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |

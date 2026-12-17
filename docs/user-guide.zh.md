@@ -323,6 +323,8 @@ libra mega2 browser
 
 ## 7. CLI 速查
 
+`service init` 和 `import-repo remove` 成功、失败或收到退出信号时，最多用 1 秒归还 Snowflake 槽位。正常清理保留原退出码。若租约已丢失，进程返回 1。SIGINT 返回 130，SIGTERM 返回 143。中断删除时，若输出含 `--cleanup-id`，请用同一路径和该编号继续。收到 SIGTERM 或强杀后可能没有提示，重试前先按 [2.6 节](#26-importrepo-生命周期)核对清理记录。若归还超时或进程被强杀，保留预留窗口，等租约自然到期后再重试固定槽。不要手工删除租约或降低高水位。
+
 全局参数为 `--config <PATH>`（环境变量 `MEGA_CONFIG`）和 `--profile <NAME>`（环境变量 `MEGA_PROFILE`，加载同目录的 `config.<profile>.toml`）。配置加载顺序、环境变量覆盖、未知字段拒绝与热加载白名单见 [`refactoring/config.md`](./refactoring/config.md)。对于新建数据库，运行 `mega2 service init --yes` 会根据 `root_dirs` 创建初始 Monorepo，然后退出，不会启动监听；目录默认值见带注释的 [`config/config.toml`](../config/config.toml)。
 
 | 命令 | 用途 |

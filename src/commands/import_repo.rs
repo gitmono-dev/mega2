@@ -127,6 +127,8 @@ async fn remove(ctx: CommandContext, args: &ArgMatches) -> MegaResult {
         driven = drive(&op, &path, max_rounds, &mut progress) => Some(driven),
         () = sigint_recorded(&mut sigint) => None,
     };
+    // On SIGINT the ledger lookup and resume hint must finish before the CLI
+    // drops this runtime and closes the process lease. SIGTERM exits directly.
     let finish = match driven {
         None => Finish::Interrupted(resume_handle(&op, &db_config, &path, &progress).await),
         Some(Ok(finish)) => finish,

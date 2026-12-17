@@ -325,6 +325,8 @@ The TUI browses remote directories one level at a time and supports creating, de
 
 ## 7. CLI quick reference
 
+On success, error or a handled signal, `service init` and `import-repo remove` spend at most one second returning the Snowflake slot. Normal cleanup preserves the command's exit code. A lost lease causes the process to exit with code 1. SIGINT returns 130 and SIGTERM returns 143. If an interrupted removal prints `--cleanup-id`, resume with the same path and that ID. SIGTERM or a forced kill can leave no hint, so check the cleanup record as described in [section 2.6](#26-importrepo-lifecycle) before retrying. After a release timeout or a forced kill, leave the reservation intact and wait for the lease to expire before retrying a fixed slot. Never delete the lease manually or lower the high-water mark.
+
 Global flags: `--config <PATH>` (env `MEGA_CONFIG`) and `--profile <NAME>` (env `MEGA_PROFILE`, loading the sibling `config.<profile>.toml`). See the [Configuration Guide](./configuration.md) for load order, environment overrides (`MEGA_<SECTION>__<KEY>`), unknown-field rejection, and hot reload. For a new database, `mega2 service init --yes` creates the initial Monorepo from the configured `root_dirs` and exits without starting listeners; the commented [`config.toml`](../config/config.toml) shows the directory defaults.
 
 | Command | Purpose |

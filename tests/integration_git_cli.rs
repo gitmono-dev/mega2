@@ -295,8 +295,7 @@ impl ServiceProcess {
 impl Drop for ServiceProcess {
     fn drop(&mut self) {
         if !self.reaped {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+            snowflake::stop_child(&mut self.child);
         }
     }
 }
@@ -7995,8 +7994,7 @@ impl Drop for Fu21Child {
     /// A panicking case must not leave the CLI running; a reaped child keeps
     /// its status, so this is a no-op after `wait`.
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        snowflake::stop_child(&mut self.child);
     }
 }
 

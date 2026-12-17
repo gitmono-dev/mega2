@@ -76,6 +76,7 @@ pub(crate) async fn exec(ctx: CommandContext, args: &ArgMatches) -> MegaResult {
         return migrate::exec(config.database).await;
     }
     if cmd == "init" {
+        // The outer CLI retires the worker after this standalone runtime drops.
         return init::exec(config, subcommand_args).await;
     }
 

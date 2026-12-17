@@ -12,6 +12,22 @@ use sea_orm::{ConnectionTrait, Database, DatabaseConnection, DbBackend, Statemen
 
 pub struct IssuerRedis(String);
 
+/// Best-effort teardown for child guards, including unwinding. A forced
+/// termination leaves the slot in this test binary's private Redis until TTL.
+#[cfg(unix)]
+pub fn stop_child(child: &mut std::process::Child) {
+    if matches!(child.try_wait(), Ok(None)) {
+        // SAFETY: the child is still owned and has not been reaped.
+        unsafe { libc::kill(child.id() as libc::pid_t, libc::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline && matches!(child.try_wait(), Ok(None)) {
+            sleep(Duration::from_millis(50));
+        }
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 impl IssuerRedis {
     pub fn start() -> Self {
         Self::launch(false)

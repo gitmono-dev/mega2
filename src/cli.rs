@@ -31,6 +31,7 @@ use crate::{
         mega_cache,
         reload::{ConfigReloadReport, ConfigReloadSubscriber},
     },
+    jupiter::redis::snowflake_worker::close_command_worker,
 };
 
 static SIGNAL_HANDLER: OnceLock<Result<(), String>> = OnceLock::new();
@@ -132,7 +133,26 @@ pub fn parse(args: Option<Vec<&str>>) -> MegaResult {
         }
     };
 
-    exec_subcommand(ctx, cmd, subcommand_args)
+    // The command's runtime and producers are gone before we return its slot.
+    let result = exec_subcommand(ctx, cmd, subcommand_args);
+    let code = result
+        .as_ref()
+        .err()
+        .map_or(0, MegaError::process_exit_code);
+    let actual = close_command_worker(code);
+    if actual != code {
+        let reason = if actual == 1 {
+            "Snowflake worker lease lost"
+        } else {
+            "command interrupted during worker shutdown"
+        };
+        let message = match result {
+            Ok(()) => reason.to_owned(),
+            Err(error) => format!("{error}\n{reason}"),
+        };
+        return Err(MegaError::cli_exit(actual, message));
+    }
+    result
 }
 
 /// Carry the loader's own answer forward instead of re-deriving it.
@@ -227,7 +247,7 @@ impl SignalMode {
 
     fn handle(self, terminate: bool) {
         if let Some(code) = self.exit_code(terminate) {
-            std::process::exit(code);
+            std::process::exit(close_command_worker(code));
         }
         record_service_sigint();
     }
@@ -264,15 +284,15 @@ fn start_signal_listener(mode: SignalMode) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("mega2-signals".into())
         .spawn(move || {
-            runtime.block_on(async move {
-                loop {
-                    tokio::select! {
-                        Some(()) = interrupt.recv() => mode.handle(false),
-                        Some(()) = terminate.recv() => mode.handle(true),
-                        else => break,
-                    }
+            while let Some(terminate) = runtime.block_on(async {
+                tokio::select! {
+                    Some(()) = interrupt.recv() => Some(false),
+                    Some(()) = terminate.recv() => Some(true),
+                    else => None,
                 }
-            });
+            }) {
+                mode.handle(terminate);
+            }
         })?;
     Ok(())
 }

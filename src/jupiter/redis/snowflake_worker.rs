@@ -401,7 +401,14 @@ impl WorkerLease {
 
     pub(crate) fn refusal_code(&self) -> i32 {
         match self.stop.get_or_init(|| Stop::Lost) {
-            Stop::Closing { code, .. } => *code,
+            Stop::Closing { code, until } => {
+                // Legacy producers exit the process on refusal. Let the independent
+                // lease thread finish the release within the original budget.
+                while !self.finished.is_cancelled() && Instant::now() < *until {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                *code
+            }
             Stop::Lost => {
                 if let Ok(mut tokens) = self.shutdowns.lock() {
                     let pending = std::mem::take(&mut *tokens);
@@ -435,10 +442,10 @@ impl WorkerLease {
             }
             std::thread::sleep(Duration::from_millis(20));
         }
-        self.refusal_code();
-        if matches!(self.stop.get(), Some(Stop::Closing { .. })) {
+        if matches!(self.stop.get_or_init(|| Stop::Lost), Stop::Closing { .. }) {
             return;
         }
+        self.refusal_code();
         // Leave a short interval for cancellation and probe responses, inside the 5s margin.
         std::thread::sleep(Duration::from_millis(750));
         std::process::exit(1)
@@ -568,7 +575,6 @@ impl WorkerLease {
         Err(unavailable())
     }
 
-    #[cfg(test)]
     fn close(&self, code: i32) -> Result<(), MegaError> {
         self.close_locked(
             &mut *self.lock()?,
@@ -799,15 +805,17 @@ async fn start_worker(
     start_worker_for(client, requested, shutdown, None).await
 }
 
+static INIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static COMMAND_EXIT: OnceLock<(i32, Instant)> = OnceLock::new();
+
 async fn start_worker_for(
     client: Client,
     requested: Option<u32>,
     shutdown: &CancellationToken,
     db_id: Option<String>,
 ) -> Result<(), MegaError> {
-    static INIT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     let guard = INIT.lock().await;
-    if shutdown.is_cancelled() {
+    if shutdown.is_cancelled() || COMMAND_EXIT.get().is_some() {
         return Err(unavailable());
     }
     if let Ok(lease) = id_generator::active() {
@@ -839,10 +847,13 @@ async fn start_worker_for(
                     .build()
                     .map_err(|_| unavailable())?;
                 let lease = runtime.block_on(claim_for(&client, requested, db_id.as_deref()))?;
-                if shutdown.is_cancelled() || send.is_closed() {
+                // Cancellation can win after Redis has granted the slot, before
+                // publication. Keep INIT until this private lease is retired.
+                if send.is_closed() || lease.register(&shutdown).is_err() {
+                    lease.close(1)?;
+                    runtime.block_on(Refresher(lease).run(client.clone()));
                     return Err(unavailable());
                 }
-                lease.register(&shutdown)?;
                 id_generator::activate(lease.clone())?;
                 let monitor = lease.clone();
                 let Fence::Active(deadline) = lease.lock()?.fence else {
@@ -874,33 +885,61 @@ async fn start_worker_for(
     ready.await.map_err(|_| unavailable())?
 }
 
+/// Called outside the command and signal runtimes. The first exit request
+/// owns the budget even if a signal races the end of the command.
+pub(crate) fn close_command_worker(code: i32) -> i32 {
+    if INIT.try_lock().is_ok() && id_generator::active().is_err() {
+        return code;
+    }
+    let &(code, limit) =
+        COMMAND_EXIT.get_or_init(|| (code, Instant::now() + Duration::from_secs(1)));
+    while id_generator::active().is_err() && INIT.try_lock().is_err() && Instant::now() < limit {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let Ok(lease) = id_generator::active() else {
+        return code;
+    };
+    loop {
+        if let Some(result) = lease.poll_close(code, limit) {
+            return result;
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 pub async fn close_process_worker(code: i32) -> i32 {
     let Ok(lease) = id_generator::active() else {
         return code;
     };
     let limit = Instant::now() + Duration::from_secs(1);
-    while lease.stop.get().is_none() {
-        match lease.state.try_lock() {
-            Ok(mut state) => {
-                if lease.close_locked(&mut state, code, limit).is_err() {
-                    drop(state);
-                    return lease.refusal_code();
-                }
-                break;
-            }
-            Err(TryLockError::WouldBlock) if Instant::now() < limit => {}
-            Err(_) => return lease.refusal_code(),
+    loop {
+        if let Some(result) = lease.poll_close(code, limit) {
+            return result;
         }
         sleep(Duration::from_millis(1)).await;
     }
-    match lease.stop.get() {
-        Some(Stop::Closing { code, until }) => {
-            if Instant::now() < *until {
-                let _ = tokio::time::timeout_at((*until).into(), lease.finished.cancelled()).await;
+}
+
+impl WorkerLease {
+    fn poll_close(&self, code: i32, limit: Instant) -> Option<i32> {
+        if self.stop.get().is_none() {
+            match self.state.try_lock() {
+                Ok(mut state) => {
+                    if self.close_locked(&mut state, code, limit).is_err() {
+                        drop(state);
+                        return Some(self.refusal_code());
+                    }
+                }
+                Err(TryLockError::WouldBlock) if Instant::now() < limit => return None,
+                Err(_) => return Some(self.refusal_code()),
             }
-            *code
         }
-        _ => lease.refusal_code(),
+        match self.stop.get() {
+            Some(Stop::Closing { code, until }) => {
+                (self.finished.is_cancelled() || Instant::now() >= *until).then_some(*code)
+            }
+            _ => Some(self.refusal_code()),
+        }
     }
 }
 
@@ -1378,6 +1417,22 @@ pub(crate) mod tests {
             let mut conn = client.get_multiplexed_async_connection().await.unwrap();
             let report = std::env::var_os(REPORT).unwrap();
             assert_eq!((id >> 8) & 63, 0);
+            if mode == "producer" {
+                redis::cmd("CLIENT")
+                    .arg("PAUSE")
+                    .arg(200)
+                    .arg("ALL")
+                    .query_async::<()>(&mut conn)
+                    .await
+                    .unwrap();
+                let lease = id_generator::active().unwrap();
+                std::thread::spawn(|| close_command_worker(143));
+                lease.closing.cancelled().await;
+                assert!(!lease.finished.is_cancelled());
+                std::fs::write(report, "closing").unwrap();
+                let _id = id_generator::next_id_fenced();
+                panic!("legacy producer issued while closing");
+            }
             if mode == "lost" {
                 redis::cmd("SET")
                     .arg(format!("{SLOT_KEY_PREFIX}0"))
@@ -1430,6 +1485,7 @@ pub(crate) mod tests {
             ("lost", 1),
             ("normal", 0),
             ("slow", 143),
+            ("producer", 143),
             ("idle", 1),
             ("locked", 1),
         ] {
@@ -1461,6 +1517,9 @@ pub(crate) mod tests {
             if matches!(mode, "idle" | "locked") {
                 assert!(conn.pttl::<_, i64>(&key).await.unwrap() > 0);
                 assert_eq!(std::fs::read_to_string(report).unwrap(), "cancelled");
+            } else if mode == "producer" {
+                assert_eq!(std::fs::read_to_string(report).unwrap(), "closing");
+                assert!(!conn.exists::<_, bool>(&key).await.unwrap());
             } else if mode == "lost" {
                 assert!(started.elapsed() < Duration::from_millis(SLOT_TTL_MS));
                 assert!(conn.pttl::<_, i64>(&key).await.unwrap() > 0);
@@ -1471,6 +1530,52 @@ pub(crate) mod tests {
                 assert_eq!(conn.exists::<_, bool>(&key).await.unwrap(), mode == "slow");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn cancelled_admission_releases_unpublished_slot() {
+        if !isolated("cancelled_admission_releases_unpublished_slot") {
+            return;
+        }
+        let server = PrivateRedis::initialized().await;
+        let mut conn = server.connection().await;
+        redis::cmd("CLIENT")
+            .arg("PAUSE")
+            .arg(200)
+            .arg("WRITE")
+            .query_async::<()>(&mut conn)
+            .await
+            .unwrap();
+        let token = CancellationToken::new();
+        let mut start = Box::pin(start_worker(server.client(), Some(48), &token));
+        assert!(futures::poll!(&mut start).is_pending());
+        assert!(INIT.try_lock().is_err());
+        drop(start);
+        assert_eq!(
+            tokio::task::spawn_blocking(|| close_command_worker(130))
+                .await
+                .unwrap(),
+            130
+        );
+        assert!(INIT.try_lock().is_ok());
+        assert!(id_generator::active().is_err());
+        let stats = redis::cmd("INFO")
+            .arg("commandstats")
+            .query_async::<String>(&mut conn)
+            .await
+            .unwrap();
+        assert!(
+            stats
+                .lines()
+                .any(|s| s.starts_with("cmdstat_eval:calls=2,"))
+        );
+        assert!(
+            !conn
+                .exists::<_, bool>(format!("{SLOT_KEY_PREFIX}48"))
+                .await
+                .unwrap()
+        );
+        assert_eq!(conn.hget::<_, _, u64>(HWM, 48).await.unwrap(), 0);
     }
 
     #[tokio::test]

@@ -61,7 +61,19 @@ impl Process {
     fn wait_for<T>(&mut self, mut ready: impl FnMut() -> Option<T>) -> T {
         let start = Instant::now();
         loop {
-            assert_eq!(self.0.try_wait().unwrap(), None, "early process exit");
+            if let Some(status) = self.0.try_wait().unwrap() {
+                use std::io::Read;
+                let mut err = String::new();
+                if let Some(mut stderr) = self.0.stderr.take() {
+                    stderr.read_to_string(&mut err).unwrap();
+                }
+                panic!(
+                    "early process exit: {status}, schema={}, lease={}, timeout={}",
+                    err.contains("schema") || err.contains("qualified"),
+                    err.contains("Snowflake"),
+                    err.contains("timeout") || err.contains("timed out")
+                );
+            }
             if let Some(result) = ready() {
                 return result;
             }
@@ -93,8 +105,7 @@ impl Process {
 
 impl Drop for Process {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        snowflake::stop_child(&mut self.0);
     }
 }
 
@@ -1150,4 +1161,321 @@ fn k8s_readiness_init_uses_read_only_vault_redis() {
     assert_eq!(case.run(&url, None, None), case.digest);
     assert!(std::fs::read(&key).unwrap() == before);
     assert!(versions(&case) == snapshot);
+}
+
+const INIT_ARGS: &[&str] = &["service", "init", "--yes", "--commit-time", "1710000000"];
+const REMOVE_ARGS: &[&str] = &[
+    "import-repo",
+    "remove",
+    "--path",
+    "/third-party/fenced",
+    "--cleanup-id",
+    "8001",
+    "--yes",
+];
+const FIXED_SLOT: &str = "mega2:snowflake:worker:48";
+
+impl AdmissionCase {
+    fn granted() -> Self {
+        let mut case = Self::new();
+        case.grant();
+        case
+    }
+
+    fn grant(&mut self) {
+        snowflake::grant(&mut self.conn, &self.generation, &self.digest);
+    }
+
+    fn command(&self, args: &[&str], fixed: bool) -> Command {
+        let mut cmd = Process::command(self.root.path(), self.url.as_str(), args);
+        cmd.env("MEGA_REDIS__URL", &self.redis)
+            .env("MEGA_LOG__PRINT_STD", "true")
+            .env("MEGA_LOG__WITH_ANSI", "false");
+        if fixed {
+            cmd.env("MEGA_ID_GENERATOR_WORKER_ID", "48");
+        }
+        cmd
+    }
+
+    fn slots(&mut self) -> Vec<String> {
+        redis::cmd("KEYS")
+            .arg("mega2:snowflake:worker:*")
+            .query(&mut self.conn)
+            .unwrap()
+    }
+
+    fn run_and_check_release(&mut self, args: &[&str], fixed: bool) {
+        let output = self
+            .command(args, fixed)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let mut log = output.stdout;
+        log.extend(output.stderr);
+        let log = String::from_utf8_lossy(&log);
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "granted={}, acquired={}, deadline={}, retained={}",
+            log.contains("Snowflake admission granted"),
+            log.contains("Snowflake worker lease acquired"),
+            log.contains("admission deadline"),
+            log.contains("reservation retained")
+        );
+        assert!(
+            log.contains("Snowflake worker lease acquired"),
+            "missing lease: granted={}, denied={}, deadline={}, timeout={}, Redis={}",
+            log.contains("Snowflake admission granted"),
+            log.contains("Snowflake admission denied"),
+            log.contains("admission deadline"),
+            log.contains("timeout") || log.contains("timed out"),
+            log.contains("Redis")
+        );
+        assert!(self.slots().is_empty());
+        if fixed {
+            assert_ne!(self.windows()["48"], "0");
+        }
+    }
+
+    fn db(&self) -> sea_orm::DatabaseConnection {
+        self.database
+            .runtime
+            .block_on(Database::connect(self.url.as_str()))
+            .unwrap()
+    }
+
+    fn detached(&self) {
+        // The operator reads the rooted metadata family but never provisions it.
+        assert!(
+            self.command(&["service", "migrate"], false)
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert_eq!(self.digest, self.digest_for(&self.url));
+        let db = self.db();
+        self.database.runtime.block_on(async {
+            db.execute_unprepared(
+                "INSERT INTO import_repo_cleanups(id,path,repo_id,state,requester)
+                 VALUES(8001,'/third-party/fenced',9001,'detached','test');
+                 INSERT INTO git_blob (id, repo_id, blob_id, name, size, created_at, pack_id,
+                                       file_path, pack_offset, is_delta_in_pack)
+                 SELECT 4000+g,9001,'f' || lpad(g::text,39,'0'),NULL,0,now(),'','',0,false
+                 FROM generate_series(1,32) AS g",
+            )
+            .await
+            .unwrap();
+            db.close().await.unwrap();
+        });
+    }
+
+    fn assert_detached(&self) {
+        let db = self.db();
+        self.database.runtime.block_on(async {
+            assert!(
+                db.query_one_raw(Statement::from_string(
+                    DatabaseBackend::Postgres,
+                    "SELECT 1 FROM import_repo_cleanups WHERE id=8001 AND state='detached'
+                 AND swept_at IS NULL AND NOT EXISTS (SELECT 1 FROM audit_logs)
+                 AND (SELECT count(*) FROM git_blob WHERE repo_id=9001)=32",
+                ))
+                .await
+                .unwrap()
+                .is_some()
+            );
+            db.close().await.unwrap();
+        });
+    }
+
+    fn blocked_write(&mut self, args: &[&str], signal: Option<i32>, pause: bool) {
+        use std::io::Read;
+
+        // Keep a runtime available for SQLx rollback even on assertion failure.
+        let handle = self.database.runtime.handle().clone();
+        let _entered = handle.enter();
+        let db = self.db();
+        let rt = &self.database.runtime;
+        if signal.is_none() {
+            rt.block_on(db.execute_unprepared(&format!(
+                "ALTER DATABASE {} SET lock_timeout = '4s'",
+                self.database.name
+            )))
+            .unwrap();
+        }
+        let tx = rt.block_on(db.begin()).unwrap();
+        let table = if args == INIT_ARGS {
+            "mega_commit"
+        } else {
+            "git_blob"
+        };
+        rt.block_on(tx.execute_unprepared(&format!("LOCK TABLE {table} IN SHARE MODE")))
+            .unwrap();
+        let mut child = Process(
+            self.command(args, true)
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        child.wait_for(|| {
+            rt.block_on(db.query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                format!(
+                    "SELECT 1 FROM pg_locks WHERE database =
+                    (SELECT oid FROM pg_database WHERE datname=current_database())
+                    AND relation='{table}'::regclass AND NOT granted"
+                ),
+            )))
+            .unwrap()
+        });
+        assert_eq!(self.slots(), [FIXED_SLOT]);
+        if pause {
+            redis::cmd("CLIENT")
+                .arg("PAUSE")
+                .arg(2500)
+                .arg("ALL")
+                .query::<()>(&mut self.conn)
+                .unwrap();
+        }
+        let start = Instant::now();
+        if let Some(signal) = signal {
+            assert_eq!(child.signal(signal).code(), Some(128 + signal));
+        } else {
+            while child.0.try_wait().unwrap().is_none() {
+                assert!(start.elapsed() < Duration::from_secs(20));
+                sleep(Duration::from_millis(50));
+            }
+            assert_eq!(child.0.wait().unwrap().code(), Some(1));
+        }
+        if pause {
+            // Allow for the parent's polling interval and process teardown.
+            assert!(start.elapsed() < Duration::from_millis(1500));
+        } else {
+            assert!(self.slots().is_empty());
+        }
+        self.database.runtime.block_on(tx.rollback()).unwrap();
+        self.database.runtime.block_on(db.close()).unwrap();
+        if args == REMOVE_ARGS && signal == Some(libc::SIGINT) {
+            let mut err = String::new();
+            child
+                .0
+                .stderr
+                .take()
+                .unwrap()
+                .read_to_string(&mut err)
+                .unwrap();
+            assert!(err.contains("interrupted; resume with --cleanup-id 8001"));
+        }
+    }
+}
+
+#[test]
+fn k8s_readiness_cli_49_exits() {
+    let mut case = AdmissionCase::granted();
+    for _ in 0..49 {
+        case.run_and_check_release(INIT_ARGS, false);
+    }
+    assert!(case.commits() > 0);
+}
+
+#[test]
+fn k8s_readiness_static_immediate_reuse() {
+    let mut case = AdmissionCase::granted();
+    for _ in 0..2 {
+        case.run_and_check_release(INIT_ARGS, true);
+    }
+}
+
+#[test]
+fn k8s_readiness_init_then_start() {
+    let mut case = AdmissionCase::granted();
+    case.run_and_check_release(INIT_ARGS, true);
+    let addr = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let args = [
+        "service",
+        "http",
+        "--host",
+        "127.0.0.1",
+        "-p",
+        &addr.port().to_string(),
+    ];
+    let mut service = Process(case.command(&args, true).spawn().unwrap());
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    service.wait_for(|| {
+        client
+            .get(format!("http://{addr}/readyz"))
+            .send()
+            .ok()
+            .filter(|res| res.status().is_success())
+    });
+    assert_eq!(case.slots(), [FIXED_SLOT]);
+    assert!(service.signal(libc::SIGTERM).success());
+    assert!(case.slots().is_empty());
+}
+
+#[test]
+fn k8s_readiness_error_exit_release() {
+    let mut case = AdmissionCase::granted();
+    // Fail the write only after observing the acquired lease and blocked INSERT.
+    case.blocked_write(INIT_ARGS, None, false);
+    assert_eq!(case.commits(), 0);
+}
+
+#[test]
+fn k8s_readiness_cancel_exit_status() {
+    let mut case = AdmissionCase::granted();
+    for signal in [libc::SIGINT, libc::SIGTERM] {
+        case.blocked_write(INIT_ARGS, Some(signal), false);
+        assert_eq!(case.commits(), 0);
+    }
+    case.detached();
+    case.blocked_write(REMOVE_ARGS, Some(libc::SIGTERM), false);
+    case.assert_detached();
+}
+
+#[test]
+fn k8s_readiness_import_resume_after_cancel() {
+    let mut case = AdmissionCase::new();
+    case.detached();
+    for fixed in [false, true] {
+        let output = case
+            .command(REMOVE_ARGS, fixed)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let mut log = output.stdout;
+        log.extend(output.stderr);
+        assert!(String::from_utf8_lossy(&log).contains("marker_missing"));
+        assert!(case.slots().is_empty());
+        case.assert_detached();
+    }
+    case.grant();
+    case.blocked_write(REMOVE_ARGS, Some(libc::SIGINT), false);
+    case.assert_detached();
+    case.run_and_check_release(REMOVE_ARGS, true);
+}
+
+#[test]
+fn k8s_readiness_cleanup_timeout_ttl() {
+    let mut case = AdmissionCase::granted();
+    case.blocked_write(INIT_ARGS, Some(libc::SIGTERM), true);
+    sleep(Duration::from_millis(2600));
+    let ttl: i64 = redis::cmd("PTTL")
+        .arg(FIXED_SLOT)
+        .query(&mut case.conn)
+        .unwrap();
+    assert!((1..=30_000).contains(&ttl));
+    let window = case.windows();
+    sleep(Duration::from_millis(ttl as u64 + 100));
+    assert!(case.slots().is_empty());
+    assert_eq!(case.windows(), window);
 }
