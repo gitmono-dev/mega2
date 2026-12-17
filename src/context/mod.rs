@@ -19,7 +19,7 @@ use crate::{
         vault::integration::vault_core::{VaultCore, with_audit_caller},
     },
     jupiter::{
-        redis::{ConnectionManager, init_connection},
+        redis::{ConnectionManager, init_connection_with_context},
         service::{
             git_service::GitService,
             mono_service::MonoService,
@@ -255,7 +255,7 @@ impl AppContext {
             // the shared Redis connection from the resolved config
             // (docs/refactoring/integration.md: redis.url SecretRef support).
             let redis_config = resolve_redis_url_secret(&config.redis, &vault).await?;
-            let connection = init_connection(&redis_config).await?;
+            let connection = init_connection_with_context(&redis_config, &service_shutdown).await?;
             crate::ceres::github_sync::key::ensure(&config.github_sync, &vault, connection.clone())
                 .await?;
 

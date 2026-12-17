@@ -85,12 +85,13 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-09 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-10 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
 | 时间 | 触发 | 变更内容 | 原卡 → 新卡 | 受影响的引用 |
 |---|---|---|---|---|
+| `2026-12-17 13:29:24 UTC` | KRD-10 本地验收 | Snowflake 不相交 Worker 池、Redis 租约与迟到回复拒绝。 | KRD-10 | 实施证据、状态与索引 |
 | `2026-12-17 12:38:25 UTC` | KRD-09 本地验收 | 嵌套 Cgroup 祖先层级内存上限探测（`pack_decode_mem_size`）。 | KRD-09 | 实施证据、状态与索引 |
 | `2026-12-17 11:54:08 UTC` | KRD-08 本地验收 | SSH Host Key 首次生成 PG Advisory Lock 并发收敛。 | KRD-08 | 实施证据、状态与索引 |
 | `2026-12-17 11:03:30 UTC` | KRD-07 本地验收 | 动态全链路停机总预算推导与 `service multi` 对齐。 | KRD-07 | 实施证据、状态与索引 |
@@ -3325,7 +3326,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 把 6-bit Worker 空间 `0..=63` 拆成互斥区间。动态 Redis 池：`DYNAMIC_WORKER_ID_MIN = 0`，`DYNAMIC_WORKER_ID_MAX = 47`（48 个槽）。静态 / 一次性 CLI 池：`STATIC_WORKER_ID_MIN = 48`，`STATIC_WORKER_ID_MAX = 63`（16 个槽）。`hash_worker_id(identity)` 改为 `48 + (fnv1a_32(identity) % 16)`，结果只落在 `48..=63`。测试固定值：`"mono-engine-5f6d8d7cc9-45tx8"` 为 `61`，`"mono-engine-5f6d8d7cc9-rknxw"` 为 `50`。未设置 `MEGA_ID_GENERATOR_WORKER_ID` 时只从 `0..=47` 认领；48 个槽耗尽或 Redis 错误则启动失败，禁止再回落 hash。显式 ID 非数字、大于 `63`，或落在 `0..=47`，启动失败，固定池与动态池零重叠。显式 ID 落在 `48..=63` 且配置了 Redis 时，还要用 `SET NX PX` 与 Lua 续租独占 `mega2:snowflake:worker:<id>`，用来拒绝另一枚新二进制重复占用同一静态 ID。租约值写成 `v2:<uuid>`。现网 `src/jupiter/redis/mod.rs:71-81` 在 `WorkerIdSource::Env` 时跳过 Redis，`snowflake_worker.rs:63-80` 在续租失败时只退出刷新循环，不停止签发，所以这个键发现不了未写 Redis 的旧 env 固定进程。跨版本停机排空归 `KRD-26`。有签发需求的产品进程均须配置 Redis 并持租约，包括 init 和 import。hash 只供非生产隔离测试。`AppContext` 在调用 Redis 初始化之前创建 `service_shutdown`。发送 Redis `SET NX PX` 或 Lua `GET == token -> PEXPIRE` **之前** 记下 `attempt_mono = Instant::now()` 与 `attempt_wall = SystemTime::now()`。`mono_deadline = attempt_mono + (ttl_ms - safety_margin_ms)`，`wall_deadline = attempt_wall + (ttl_ms - safety_margin_ms)`（30s TTL、5s 余量，即 25s）。`PEXPIRE` 返回 `Ok(true)` 时再取 `reply_mono = Instant::now()`。围栏已经是 `Poisoned`，或 `reply_mono >= current_mono_deadline`，或 `new_mono_deadline <= reply_mono`，就拒绝这次迟到成功并永久进入 `Poisoned`。本卡导出 `try_next_id` / `next_id_fenced` 的初版，实施逻辑窗口检查并拒绝已毒化的围栏。签发后暂停复检归 `KRD-42`。签发前时钟检查、`/healthz` 与 `/readyz` 的 `503`、`cancel()` 与预 TTL `exit(1)` 归 `KRD-24`。文档要求与活动 Pod 并行的一次性 Job 传入互不相同的 `MEGA_ID_GENERATOR_WORKER_ID`（`48..=63`）。进程租约生命周期和预留窗归 KRD-55。 将 `MEGA_ID_GENERATOR_WORKER_ID` 加入 `src/config/validate.rs` 的 `RESERVED_MEGA_ENV_VARS`，不绕过实际启动取值校验。 同步收紧 `src/jupiter/utils/id_generator.rs` 的 `ensure_initialized` 和未初始化生成器，生产路径禁止隐式 hash 与无租约签发，未准入即拒签。显式拒绝的旧式 i64 接口按失败码 1 退出。保留 cfg(test) 隔离单测初始化，生产负控用独立二进制。
 
@@ -3339,25 +3340,25 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Acceptance criteria:**
 
-- [ ] 动态池 `0..=47` 与静态池 `48..=63` 划为严格互斥区间
-- [ ] `hash_worker_id(identity)` 等于 `48 + (fnv1a_32(identity) % 16)`
-- [ ] 无上下文单参 `init_connection` 永不认领 Snowflake 槽位
-- [ ] 未设置 `MEGA_ID_GENERATOR_WORKER_ID` 的进程只从 `0..=47` 认领 Redis 槽
-- [ ] 动态槽耗尽或 Redis 错配时进程拒绝启动
-- [ ] 显式 Worker ID 不属于 `48..=63` 时进程拒绝启动
-- [ ] 在发出 `SET NX PX` / Lua `PEXPIRE` 之前先采样记录单调与墙钟基准时刻
-- [ ] 迟到的 `PEXPIRE` 成功回复若晚于截止时刻使租约围栏立即转为 `Poisoned`
+- [x] 动态池 `0..=47` 与静态池 `48..=63` 划为严格互斥区间
+- [x] `hash_worker_id(identity)` 等于 `48 + (fnv1a_32(identity) % 16)`
+- [x] 无上下文单参 `init_connection` 永不认领 Snowflake 槽位
+- [x] 未设置 `MEGA_ID_GENERATOR_WORKER_ID` 的进程只从 `0..=47` 认领 Redis 槽
+- [x] 动态槽耗尽或 Redis 错配时进程拒绝启动
+- [x] 显式 Worker ID 不属于 `48..=63` 时进程拒绝启动
+- [x] 在发出 `SET NX PX` / Lua `PEXPIRE` 之前先采样记录单调与墙钟基准时刻
+- [x] 迟到的 `PEXPIRE` 成功回复若晚于截止时刻使租约围栏立即转为 `Poisoned`
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib config::validate::tests::k8s_readiness_worker_id_reserved -- --exact` `(new)`（严格模式识别运行时变量）
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::utils::id_generator::tests::k8s_readiness_hash_worker_45tx8_is_61 -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::utils::id_generator::tests::k8s_readiness_hash_worker_rknxw_is_50 -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_dynamic_pool_exhausted_fail_closed -- --exact` `(new)` 单独验证槽满拒启。
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::utils::id_generator::tests::k8s_readiness_static_id_in_dynamic_range_rejected -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_duplicate_static_lease_rejected -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_late_pexpire_poisons_fence -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::utils::id_generator::tests::k8s_readiness_standalone_cli_refuses_unleased_static_id -- --exact` `(new)` 含无上下文单参 `init_connection` 路径，检查未认领任何槽位。`KRD-01` 的 Redis 初始化前共享取消令牌检查一并回归。
+- [x] `source .env.test && cargo test -p mega2 --lib config::validate::tests::k8s_readiness_worker_id_reserved -- --exact` `(new)`（严格模式识别运行时变量）
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::utils::id_generator::tests::k8s_readiness_hash_worker_45tx8_is_61 -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::utils::id_generator::tests::k8s_readiness_hash_worker_rknxw_is_50 -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_dynamic_pool_exhausted_fail_closed -- --exact` `(new)` 单独验证槽满拒启。
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::utils::id_generator::tests::k8s_readiness_static_id_in_dynamic_range_rejected -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_duplicate_static_lease_rejected -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_late_pexpire_poisons_fence -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::utils::id_generator::tests::k8s_readiness_standalone_cli_refuses_unleased_static_id -- --exact` `(new)` 含无上下文单参 `init_connection` 路径，检查未认领任何槽位。`KRD-01` 的 Redis 初始化前共享取消令牌检查一并回归。
 
 **Dependencies:** `KRD-09`
 
@@ -30690,6 +30691,34 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-10（2026-12-17 13:29:24 UTC，`CARD_BASE=461b29a7f4097c81c19222e0970f9365105b502b`）。已核对 KRD-09 父链、签名头与末尾 DCO，回填其 SHA。卡前查验版本仍为 0.45.12。旧的固定 ID 可跳过认领，无租约进程仍能产出 ID。用独立 rustc 链接真实非测试库，通过 view_bench_ops::generate_id 触发首次签发，未设置、48、0、99、非数字五组在旧库都能得号，新库五组全部退出 1。测试专用 hash 仅编入 cfg(test)。保留 6 位布局，固定 ID 必须为十进制 48 至 63，未设只认领 0 至 47。生产启动由 AppContext 在共享取消令牌建立后认领，单参 Redis 初始化只建连接。租约 30 秒，余量 5 秒，按 15 秒刷新，发请求前双时钟取样，拒绝当前或候选逻辑窗口过期的成功回复，刷新出错、任务释放或已毒化均不重新开放签发。进程共用租约与持久预留窗归 KRD-55，签发调用迁移、失租监督与暂停复检及旧进程切换按后续卡执行，当前树不得独立上线。
+
+8 条精确命令及 KRD-01 令牌顺序回归各命中 1 项。另验 id_generator、redis、context 测试组，普通配置与显式静态 ID 的两份严格配置均通过。独占 Docker Redis 与临时 PG 上运行非测试 service ssh 进程，5 组非法 ID 拒启，合法静态槽重复进程拒启，动态两端 0 和 47 均可用，填满动态池后拒启，Redis 认证失败拒启。核验真实握手、v2 令牌、TTL、原持有者续租及 3 个正常退出。中英文部署与用户指南和两份子系统说明同步，涵盖容量与 TTL 规划、并行 Job 分配和失败行为。
+ER-05 首轮 FAIL（P0=0，P1=1，P2=5，SHA-256 55c2ac1757354dde895cea8483982728478754b0ae3dab2345f70701152da6ca）。ER-03 复核 KRD-26 承接范围。用 cargo test --test integration_git_cli --no-run 确认本树测试二进制，独立 PG17、Redis PONG、Compose git-cli 下运行 import_repo_detach_then_clone_404 --exact --nocapture，退出 1，数据库记录首次 attach 已 Done，detach 的 attach 已 Running，随后清理专用进程及两实例。前两次误选旧缓存二进制未连上正确 runner，均不作证。KRD-26 的“零签发”仅成立于单参连接与推送入队（队列主键由 DB 生成），不能推广到 B3 执行。src/ceres/pack/import_repo.rs:1860 经 push_queue_service.rs:2289、mono_storage.rs:1446 写树与提交时确实需要签发。
+
+P1-1 的承接明确为 KRD-26 VER6 的已迁移正向夹具。保留单参连接和钩子原文件不变，在 tests/integration_git_cli.rs 的 import_repo_detach_then_clone_404 和 fu21_hook_detach 两处调用前，使用 tests/common/snowflake.rs 已验证独占的同一 PG 库和同一 Redis 分配域，分别对每库通过 src/lib.rs 隐藏纯重导出的生产上下文准入函数（与 service init 共用）完成准入、取得或复用进程租约，守卫覆盖 B3 收尾。核验单参连接本身零认领、零发号，B3 的实际 ID 必须来自该准入，未准入负控保持拒签。完整运行 integration_git_cli，包含上述用例及 FU-21 匿名审计，不可跳过。该处理属于已声明的上下文收口、正向夹具与 VER6，无新增行为轴、生产文件、落点、验收谓词或豁免。此复现是该后继门的红基线，本卡 A/B 通过不等于该目标通过，修复前不得发布。
+
+Codex 接受以下中间态 P2 限制。到 KRD-26 前 service init（含指定提交时间）和 import-repo remove 尚无上下文，可能在首次签发时退出 1，后者可能留下 Running 行。用户文档描述的是整组交付结果。相关 integration_k8s_readiness、traces、views、native_hash、native_push_hash、import_hash、vault、git_ssh、git_cli 不能以未准入路径作为成功证据，按 KRD-26/56/31 补齐后全验。正常退出也须等 TTL，KRD-55/24/56 补回收。当前刷新完成后再等 15 秒，连续慢响应可导致安全拒签，KRD-55 按请求起点排期。storage/init.rs 的旧回退注释归已含此文件的 KRD-26。HP-24 历史基准的文档证据绑定旧 SHA，当前未支持的 view_bench 入口缺少租约，不能在当前树复现该历史基准，禁止通过放宽生产门恢复。独立负控在 cargo build 后以 rustc --edition=2024 -L dependency=target/debug/deps --extern mega2_core=target/debug/libmega2_core.rlib 加构建输出中的 native 搜索路径链接，main 先调用上述 generate_id，若返回则 exit(67)，五组均实际退出 1。精确单测只断言单参连接后 DBSIZE=0 和无活跃租约，非测试拒签与真实续租由独立程序及 SSH 进程覆盖。
+独立复审通过，Codex 具名接受复审 3 项 P2 并补正中间态：import-repo remove --cleanup-id 以及无需写树的 B3 分支还可能经 audit_storage.rs 直接调用底层，以默认 8+8 布局无租约写入审计行。任何中间构建均不得对持久库运行。KRD-22 迁移审计直调并核验拒签，KRD-26 收口准入和过时注释。当前租约错误分类尚粗，故障排查结合 Redis 侧状态，KRD-55/24 处理刷新排程、剩余期限及失租监督。补录可复跑负控，项目根目录 Bash 执行，预期依次为 1、1、1、1、1，非测试拒签另由后续进程用例覆盖。
+
+```bash
+set -eo pipefail
+cargo build
+probe=$(mktemp -d)
+printf '%s\n' 'fn main() { let _ = mega2_core::view_bench_ops::generate_id(); std::process::exit(67); }' >"$probe/unleased.rs"
+native=()
+while IFS= read -r dir; do native+=(-L "native=$dir"); done < <(grep -hE '^cargo::?rustc-link-search=native=' target/debug/build/*/output | cut -d= -f3- | sort -u)
+rustc --edition=2024 -L dependency=target/debug/deps --extern mega2_core=target/debug/libmega2_core.rlib "${native[@]}" "$probe/unleased.rs" -o "$probe/unleased"
+for id in unset 48 0 99 invalid; do
+  (if [ "$id" = unset ]; then unset MEGA_ID_GENERATOR_WORKER_ID; else export MEGA_ID_GENERATOR_WORKER_ID="$id"; fi
+   rc=0
+   "$probe/unleased" || rc=$?
+   echo "$id exit=$rc"
+   test "$rc" -eq 1)
+done
+```
+以上仅对本卡构建取证。 本卡 SHA 由后续提交回填。
+
 KRD-09（2026-12-17 12:38:25 UTC，`CARD_BASE=bc4cc2aea3fbb89b2afa3dbeb9531fd45c509cef`）。已核对 KRD-08 父链、签名头与末尾 DCO，回填其 SHA。卡前核对主干版本仍为 0.45.12，同仓 deploy-local 与 pi-agent-service 在状态账本均为未启动。原 unpack_stream 仅在比例配置的容量回调中获取 sysinfo 主机内存。现在 Linux 按进程控制器和挂载根匹配，逐级读到挂载点本身为止，跨全部可见有效上限及主机取最小值。不可用、有误或无限制的读数不参与，探测不到有限值或非 Linux 保留主机值。绝对值不调用容量回调，不改配置默认值。
 
 指定两项精确测试各命中 1 项，覆盖混合 v1/v2、非根挂载、转义空格、带冒号路径解析、祖先与根限额、挂载外更小值隔离、宿主机封顶、无限制哨兵、缺失及畸形路径与读数。绝对 1G 即使容量回调报错仍返回 1073741824，25% 与 0.25 对 2048 均为 512。config validate 普通及两份配置 --deny-warnings 均通过。另验 TOML 的 25%、0.25、1G 均通过，0 和畸形值退出 1 且不泄露测试数据库口令。环境变量裸小数经加载器成为浮点而被拒绝，25% 有效，已在中英文配置与部署说明中区分写法并提示小内存 Pod 显式调低默认 4G。
@@ -30887,8 +30916,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-40` | `in-progress` / `locally-accepted` | `1f9d09aa2e85a82867944d2e6a860ec4da728492` | PASS (exit=0): tests 1/1; tests 1/1; tests 1/1; tests 12/12; tests 129/129; tests 2/2; tests 44/44; tests 112/112; tests 631/631; checks 10/10; checks 2/2; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 182/182 | PASS (P0=0, P1=0, P2=3): sha256:f85d59af44f39ad1a7f76a98cc7a12fd1476d4b3b3a4b04c989fb33732741a31 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; README.md; README.zh.md | 继承 `KRD-17` |
 | `KRD-07` | `in-progress` / `locally-accepted` | `5037dfe9ac7d026abd8f6ea3a69fa79dff47f3a4` | PASS (exit=0): tests 1/1; tests 1/1; tests 1/1; tests 4/4; tests 5/5; tests 12/12; tests 130/130; tests 45/45; tests 631/631; checks 10/10; checks 2/2; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 102/102 | PASS (P0=0, P1=0, P2=2): sha256:304a6fe11386209c516fc616b3642135adb496bbf15174984bbcf149f9e6d141 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-08` | `in-progress` / `locally-accepted` | `bc4cc2aea3fbb89b2afa3dbeb9531fd45c509cef` | PASS (exit=0): tests 1/1; tests 41/41; tests 20/20; tests 4/4; checks 3/3; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 418/418 | PASS (P0=0, P1=0, P2=2): sha256:197d7896367cf7f22909b53d073cb4390bfb98871c905e7014302ee510a300dc | `N/A` | 继承 `KRD-17` |
-| `KRD-09` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 1/1; tests 1/1; tests 302/302; tests 233/233; checks 9/9; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 169/169 | PASS (P0=0, P1=0, P2=2): sha256:5d6a576631505f74f10fc356a4a25e0377d92830c687114918882c41b5895bae | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-10` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-09` | `in-progress` / `locally-accepted` | `461b29a7f4097c81c19222e0970f9365105b502b` | PASS (exit=0): tests 1/1; tests 1/1; tests 302/302; tests 233/233; checks 9/9; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 169/169 | PASS (P0=0, P1=0, P2=2): sha256:5d6a576631505f74f10fc356a4a25e0377d92830c687114918882c41b5895bae | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
+| `KRD-10` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 9/9; tests 11/11; tests 24/24; tests 25/25; checks 8/8; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 247/247 | PASS (P0=0, P1=0, P2=3): sha256:c3df2b6f5a0eb96810b11a437e14df84bbd8b48d98d74dd717830b05000663a3 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; docs/refactoring/config.md; docs/user-guide.zh.md; docs/user-guide.md | 继承 `KRD-17` |
 | `KRD-55` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-21` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
 | `KRD-22` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |

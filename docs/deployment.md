@@ -137,6 +137,12 @@ Process management: mega2 is a single long-running process; manage it with syste
 
 On Unix, send `SIGTERM` or `SIGINT` directly to the mega2 service process. During startup, the signal cancels database or Vault initialization and any wait for the HTTP queue lock or SSH host key before binding. The command exits with a nonzero status. This also applies to `service multi`. Once listening, HTTP shuts down gracefully and SSH stops listening with a bounded wait for its task to finish. One-shot commands exit with 143 on `SIGTERM` and 130 on `SIGINT`. On `SIGINT`, `import-repo` performs interrupt cleanup first. See the [user guide](user-guide.md) for recovery steps. `SIGHUP` retains its default OS behavior.
 
+### Snowflake ID allocation
+
+Each writer sharing a Redis logical database needs an exclusive worker lease. Replicas without `MEGA_ID_GENERATOR_WORKER_ID` claim only slots `0..=47`. Count old and new replicas, temporary jobs, and unexpired leases from crashed processes against the limit of 48 dynamic workers at peak rollout. Leases last 30 seconds and normally renew every 15 seconds. Allow up to 30 seconds for expiry after a crash.
+
+Fixed IDs must be in `48..=63` and require exclusive Redis leases too. Assign a distinct unused reserved ID to each one-shot Job running alongside active pods. Set `MEGA_ID_GENERATOR_WORKER_ID` on that Job alone. Sharing a fixed ID across replicas, using non-digits or an out-of-range value, exhausting the dynamic pool, or losing access to Redis prevents startup. Production has no hash fallback. Stop writes and drain old processes before upgrading, especially older fixed-ID processes that never registered a lease.
+
 ## 4. External dependencies & minimum requirements
 
 For small pods, lower `pack_decode_mem_size` under `[pack]` explicitly. The default `"4G"` does not shrink automatically. You can also set a percentage as described in the [configuration guide](configuration.md). On Linux, the decoder uses the smallest of host RAM and all visible limits in the cgroup hierarchy. With an effective limit of 1 GiB, `"25%"` gives each decode 256 MiB. Leave room for concurrent pushes and other process overhead.

@@ -118,7 +118,7 @@ docker compose -f <compose 文件> [-p <项目名>] exec -T -e MEGA_LOG__PRINT_S
 mega2 --config /etc/mega2/config.toml import-repo remove --path /third-party/<repo> --yes
 ```
 
-- 前提：需要 0.40.11 及以上；服务正在运行（中断遗留的写入队列行由服务回收）；使用与服务相同的镜像或二进制——二进制与数据库 schema 不一致时拒绝执行，命令从不迁移数据库。只接受 storage-only 部署（`git.push_auth` 为 `token` 或 `none`）。配置必须经 `--config` 或 `MEGA_CONFIG` 点名，不会生成默认配置。本次运行的 `redis.url` 与 S3 凭据必须是字面值（`vault://` 引用会被拒绝，可用 `MEGA_REDIS__URL`、`MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID` 与 `MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY` 覆盖）；命令不打开 vault。不要为本次运行设置 `MEGA_ID_GENERATOR_WORKER_ID`：设置后 CLI 不再从 Redis 领取 worker 租约，可能与服务使用同一个 worker id。缺少 `--yes` 时不执行任何操作。
+- 前提：需要 0.40.11 及以上；服务正在运行（中断遗留的写入队列行由服务回收）；使用与服务相同的镜像或二进制——二进制与数据库 schema 不一致时拒绝执行，命令从不迁移数据库。只接受 storage-only 部署（`git.push_auth` 为 `token` 或 `none`）。配置必须经 `--config` 或 `MEGA_CONFIG` 点名，不会生成默认配置。本次运行的 `redis.url` 与 S3 凭据必须是字面值（`vault://` 引用会被拒绝，可用 `MEGA_REDIS__URL`、`MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID` 与 `MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY` 覆盖）；命令不打开 vault。与服务并行执行前，列出在用的固定编号，为每个 `import-repo remove` 任务选择一个不同且未占用的 `48..=63` 编号，只在本次命令环境中设置 `MEGA_ID_GENERATOR_WORKER_ID`。固定编号仍须通过 Redis 独占，留空字符串、非法值、冲突或 Redis 不可用时拒绝启动。完全未设置时使用动态池 `0..=47`，池满即失败，不回退到哈希。缺少 `--yes` 时不执行任何操作。
 - 输出：stdout 的最后一行是结局行，路径中的控制字符会被转义；日志打到 stdout 时（`MEGA_LOG__PRINT_STD=true`），此前各行是日志。退出码 1 与 2 时不输出结局行，原因写在 stderr；退出码 3 与 130 时 stdout 有结局行，stderr 给出说明。
 - Ctrl-C：下表的 130 适用于在前台直接运行 CLI 的情形。在 `docker compose exec -T` 下按 Ctrl-C 只会结束 compose 客户端（它以 130 退出、没有结局行），容器内的命令会继续运行到结束：不要立即重跑，按下文确认它已结束后再查询台账。
 

@@ -137,6 +137,12 @@ cargo build --release -p mega2   # 产物 target/release/mega2
 
 在 Unix 上，将 `SIGTERM` 或 `SIGINT` 直接发给 mega2 服务进程。若服务正在初始化数据库或 Vault，或在监听前等待 HTTP 队列锁或 SSH 主机密钥，信号会取消启动，命令以非零状态退出。这个规则也适用于 `service multi`。开始监听后，HTTP 服务会优雅停机，SSH 服务会停止监听并限时等待任务结束。一次性命令收到 `SIGTERM` 时退出码为 143，收到 `SIGINT` 时为 130。`import-repo` 对 `SIGINT` 先执行中断清理，恢复步骤见[用户指南](user-guide.zh.md)。`SIGHUP` 保留系统默认行为。
 
+### Snowflake 发号进程
+
+共享一个 Redis 逻辑库的进程须独占 worker 租约。未设置 `MEGA_ID_GENERATOR_WORKER_ID` 的副本只认领 `0..=47`，动态进程总数最多 48。计算滚动峰值时，计入旧副本、新副本、临时任务和异常退出后尚未过期的租约。每份租约有效 30 秒，正常每 15 秒续租。异常退出后最多再留 30 秒等待过期。
+
+固定编号只能用 `48..=63`，同样必须通过 Redis 独占。与活动 Pod 并行的一次性 Job 请各自分配互不重复且未占用的保留编号，写入该 Job 的 `MEGA_ID_GENERATOR_WORKER_ID`。不要把同一编号写进所有副本共用的环境。非纯数字、越界、编号冲突、动态池已满或 Redis 不可用都会阻止启动。生产环境不使用哈希回退。升级前停写并排空旧进程，特别是旧版本未登记租约的固定编号进程。
+
 ## 4. 外部依赖与最低要求
 
 小内存 Pod 请显式调低 `[pack]` 下的 `pack_decode_mem_size`。默认 `"4G"` 不会自动缩小。也可按[配置指南](configuration.zh.md)使用百分比，在 Linux 上按宿主机与可见 cgroup 各级上限的最小值计算。若上限为 1 GiB，`"25%"` 对应每次解码 256 MiB。为并发推送和其他进程开销预留空间。

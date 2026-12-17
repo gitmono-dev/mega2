@@ -36,6 +36,7 @@ const RESERVED_MEGA_ENV_VARS: &[&str] = &[
     "MEGA_BASE_DIR",
     "MEGA_CACHE_DIR",
     "MEGA_SHUTDOWN_READINESS_DELAY_SECS",
+    crate::jupiter::utils::id_generator::ENV_WORKER_ID,
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2678,6 +2679,17 @@ pub(crate) fn known_fields(path: &str) -> Option<&'static [&'static str]> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn k8s_readiness_worker_id_reserved() {
+        assert!(
+            unconsumed_environment_fields_from_keys(["MEGA_ID_GENERATOR_WORKER_ID"]).is_empty()
+        );
+        assert_eq!(
+            unconsumed_environment_fields_from_keys(["MEGA_ID_GENERATOR_WORKER__ID"]).len(),
+            1
+        );
+    }
+
     #[test]
     fn k8s_readiness_draining_env_recognized() {
         let recognized = "MEGA_SHUTDOWN_READINESS_DELAY_SECS";

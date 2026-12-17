@@ -1,118 +1,119 @@
-use std::sync::{Once, OnceLock};
+use std::sync::{Arc, OnceLock};
 
-use idgenerator::*;
+use idgenerator::{IdGeneratorOptions, IdInstance};
 
-/// Current production layout (`idgenerator` 2.0.0 requires
-/// `worker_id_bit_len + seq_bit_len <= 22`). Mega's 8+8 target is crate-legal
-/// (shift 16, 256 workers) but cannot mix with these 6+8 writers
-/// (ADR-FC-04). This process keeps 6+8 (64 workers, shift 14) and adds
-/// dynamic worker selection instead of changing the ID bit layout.
+use crate::{common::errors::MegaError, jupiter::redis::snowflake_worker::WorkerLease};
+
+/// Preserve the 6+8 layout (timestamp shift 14) for existing databases.
 pub const WORKER_ID_BIT_LEN: u8 = 6;
 pub const SEQ_BIT_LEN: u8 = 8;
 pub const MAX_WORKER_ID: u32 = (1 << WORKER_ID_BIT_LEN) - 1;
+pub const DYNAMIC_WORKER_ID_MIN: u32 = 0;
+pub const DYNAMIC_WORKER_ID_MAX: u32 = 47;
+pub const STATIC_WORKER_ID_MIN: u32 = DYNAMIC_WORKER_ID_MAX + 1;
+pub const STATIC_WORKER_ID_MAX: u32 = MAX_WORKER_ID;
 pub const ENV_WORKER_ID: &str = "MEGA_ID_GENERATOR_WORKER_ID";
 
 /// Crate-legal Mega target layout. Not used while old 6+8 writers may still run.
 pub const MEGA_TARGET_WORKER_ID_BIT_LEN: u8 = 8;
 pub const MEGA_TARGET_SEQ_BIT_LEN: u8 = 8;
 
-static ID_GENERATOR_INIT: Once = Once::new();
-static CLAIMED_WORKER_ID: OnceLock<u32> = OnceLock::new();
+static ACTIVE: OnceLock<Arc<WorkerLease>> = OnceLock::new();
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WorkerIdSource {
-    Env,
-    Redis,
-    Hash,
+fn invalid_worker_id() -> MegaError {
+    MegaError::Other("MEGA_ID_GENERATOR_WORKER_ID must be an integer in 48..=63".into())
 }
 
-/// Record a Redis-claimed worker id. Must run before [`set_up_options`].
-/// Returns false if a claim was already stored.
-pub fn claim_worker_id(id: u32) -> bool {
-    CLAIMED_WORKER_ID.set(id.min(MAX_WORKER_ID)).is_ok()
-}
-
-pub fn process_identity() -> String {
-    std::env::var("POD_UID")
-        .or_else(|_| std::env::var("HOSTNAME"))
-        .unwrap_or_else(|_| "mega2-local".to_string())
-}
-
-/// FNV-1a 32-bit. Stable across rustc versions (unlike `DefaultHasher`).
-pub fn fnv1a_32(bytes: &[u8]) -> u32 {
-    let mut hash = 0x811c9dc5u32;
-    for b in bytes {
-        hash ^= u32::from(*b);
-        hash = hash.wrapping_mul(0x0100_0193);
+pub(crate) fn requested_worker_id() -> Result<Option<u32>, MegaError> {
+    match std::env::var(ENV_WORKER_ID) {
+        Ok(value) => parse_worker_id(&value).map(Some),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(_) => Err(invalid_worker_id()),
     }
-    hash
 }
 
-pub fn hash_worker_id(identity: &str) -> u32 {
-    fnv1a_32(identity.as_bytes()) % (MAX_WORKER_ID + 1)
-}
-
-pub fn resolve_worker_id() -> (u32, WorkerIdSource) {
-    resolve_worker_id_from(
-        std::env::var(ENV_WORKER_ID).ok().as_deref(),
-        CLAIMED_WORKER_ID.get().copied(),
-        &process_identity(),
-    )
-}
-
-pub fn resolve_worker_id_from(
-    env_val: Option<&str>,
-    claimed: Option<u32>,
-    identity: &str,
-) -> (u32, WorkerIdSource) {
-    if let Some(raw) = env_val {
-        match raw.parse::<u32>() {
-            Ok(id) if id <= MAX_WORKER_ID => return (id, WorkerIdSource::Env),
-            _ => {
-                tracing::warn!(
-                    max = MAX_WORKER_ID,
-                    "ignoring out-of-range or invalid MEGA_ID_GENERATOR_WORKER_ID"
-                );
-            }
-        }
+fn parse_worker_id(value: &str) -> Result<u32, MegaError> {
+    if !value.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(invalid_worker_id());
     }
-    if let Some(id) = claimed {
-        return (id.min(MAX_WORKER_ID), WorkerIdSource::Redis);
-    }
-    (hash_worker_id(identity), WorkerIdSource::Hash)
+    value
+        .parse::<u32>()
+        .ok()
+        .filter(|id| (STATIC_WORKER_ID_MIN..=STATIC_WORKER_ID_MAX).contains(id))
+        .ok_or_else(invalid_worker_id)
 }
 
-/// Ensures [`IdInstance`] is configured (idempotent; safe if [`set_up_options`] already ran).
-pub fn ensure_initialized() {
-    ID_GENERATOR_INIT.call_once(|| {
-        if let Err(e) = set_up_options() {
-            tracing::debug!(
-                ?e,
-                "id_generator::set_up_options (ignored if already initialized)"
-            );
-        }
-    });
-}
-
-pub fn set_up_options() -> Result<(), OptionError> {
-    let (worker_id, source) = resolve_worker_id();
+fn initialize(worker_id: u32) -> Result<(), MegaError> {
     let options = IdGeneratorOptions::new()
         .worker_id(worker_id)
         .worker_id_bit_len(WORKER_ID_BIT_LEN)
         .seq_bit_len(SEQ_BIT_LEN);
+    IdInstance::init(options)
+        .map_err(|_| MegaError::Other("Snowflake initialization failed".into()))
+}
 
-    IdInstance::init(options)?;
+pub(crate) fn activate(lease: Arc<WorkerLease>) -> Result<(), MegaError> {
+    static INIT: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = INIT.lock().map_err(|_| unavailable())?;
+    if ACTIVE.get().is_some() {
+        return Err(MegaError::Other(
+            "Snowflake worker already initialized".into(),
+        ));
+    }
+    lease.with_active(|| initialize(lease.id()))??;
+    ACTIVE.set(lease).map_err(|_| unavailable())
+}
 
-    tracing::info!(
-        worker_id,
-        worker_id_bit_len = WORKER_ID_BIT_LEN,
-        seq_bit_len = SEQ_BIT_LEN,
-        timestamp_shift = WORKER_ID_BIT_LEN + SEQ_BIT_LEN,
-        ?source,
-        identity = %process_identity(),
-        "snowflake id generator initialized"
-    );
-    Ok(())
+pub(crate) fn unavailable() -> MegaError {
+    MegaError::Other("Snowflake worker lease unavailable".into())
+}
+
+fn active() -> Result<&'static WorkerLease, MegaError> {
+    ACTIVE.get().map(Arc::as_ref).ok_or_else(unavailable)
+}
+
+fn refuse() -> ! {
+    tracing::error!("Snowflake worker lease unavailable, refusing to issue an ID");
+    std::process::exit(1)
+}
+
+pub fn ensure_initialized() {
+    #[cfg(test)]
+    {
+        static TEST_INIT: std::sync::Once = std::sync::Once::new();
+        TEST_INIT.call_once(|| {
+            if initialize(hash_worker_id("isolated-unit-test")).is_err() {
+                refuse();
+            }
+        });
+    }
+    #[cfg(not(test))]
+    if active().and_then(|lease| lease.with_active(|| ())).is_err() {
+        refuse();
+    }
+}
+
+pub fn try_next_id() -> Result<i64, MegaError> {
+    #[cfg(test)]
+    if ACTIVE.get().is_none() {
+        ensure_initialized();
+        return Ok(IdInstance::next_id());
+    }
+    active()?.with_active(IdInstance::next_id)
+}
+
+pub fn next_id_fenced() -> i64 {
+    try_next_id().unwrap_or_else(|_| refuse())
+}
+
+#[cfg(test)]
+fn hash_worker_id(identity: &str) -> u32 {
+    let mut hash = 0x811c9dc5u32;
+    for b in identity.bytes() {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    STATIC_WORKER_ID_MIN + hash % (STATIC_WORKER_ID_MAX - STATIC_WORKER_ID_MIN + 1)
 }
 
 #[cfg(test)]
@@ -121,33 +122,76 @@ mod tests {
 
     #[test]
     fn env_in_range_wins() {
-        let (id, source) = resolve_worker_id_from(Some("7"), Some(3), "pod-a");
-        assert_eq!(id, 7);
-        assert_eq!(source, WorkerIdSource::Env);
+        for id in 48..=63 {
+            assert_eq!(parse_worker_id(&id.to_string()).unwrap(), id);
+        }
     }
 
     #[test]
-    fn env_out_of_range_falls_through_to_claimed() {
+    fn env_out_of_range_cannot_fall_through_to_claimed() {
         let too_big = (MAX_WORKER_ID + 1).to_string();
-        let (id, source) = resolve_worker_id_from(Some(&too_big), Some(3), "pod-a");
-        assert_eq!(id, 3);
-        assert_eq!(source, WorkerIdSource::Redis);
+        assert!(parse_worker_id(&too_big).is_err());
     }
 
     #[test]
-    fn env_invalid_falls_through_to_hash() {
-        let expected = hash_worker_id("fixture-pod");
-        let (id, source) = resolve_worker_id_from(Some("abc"), None, "fixture-pod");
-        assert_eq!(id, expected);
-        assert_eq!(source, WorkerIdSource::Hash);
+    fn env_invalid_cannot_fall_through_to_hash() {
+        for input in ["abc", "", "+48", "-1", "49.0", " 60", "4294967296"] {
+            assert!(parse_worker_id(input).is_err());
+        }
     }
 
     #[test]
-    fn missing_env_without_claim_hashes_identity() {
-        let (id, source) = resolve_worker_id_from(None, None, "fixture-pod");
-        assert_eq!(id, hash_worker_id("fixture-pod"));
-        assert_eq!(source, WorkerIdSource::Hash);
-        assert!(id <= MAX_WORKER_ID);
+    fn missing_env_without_claim_only_hashes_in_isolated_tests() {
+        assert!(active().is_err());
+        let id = hash_worker_id("fixture-pod");
+        assert!((STATIC_WORKER_ID_MIN..=MAX_WORKER_ID).contains(&id));
+    }
+
+    #[test]
+    fn k8s_readiness_hash_worker_45tx8_is_61() {
+        assert_eq!(hash_worker_id("mono-engine-5f6d8d7cc9-45tx8"), 61);
+    }
+
+    #[test]
+    fn k8s_readiness_hash_worker_rknxw_is_50() {
+        assert_eq!(hash_worker_id("mono-engine-5f6d8d7cc9-rknxw"), 50);
+    }
+
+    #[test]
+    fn k8s_readiness_static_id_in_dynamic_range_rejected() {
+        for id in DYNAMIC_WORKER_ID_MIN..=DYNAMIC_WORKER_ID_MAX {
+            assert!(parse_worker_id(&id.to_string()).is_err());
+        }
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_standalone_cli_refuses_unleased_static_id() {
+        use crate::{
+            config::RedisConfig,
+            jupiter::redis::{init_connection, snowflake_worker::tests::PrivateRedis},
+        };
+        let redis = PrivateRedis::start();
+        let mut conn = init_connection(&RedisConfig {
+            url: redis.url.clone(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            redis::cmd("PING")
+                .query_async::<String>(&mut conn)
+                .await
+                .unwrap(),
+            "PONG"
+        );
+        assert_eq!(parse_worker_id("48").unwrap(), 48);
+        assert!(active().is_err());
+        assert_eq!(
+            redis::cmd("DBSIZE")
+                .query_async::<usize>(&mut conn)
+                .await
+                .unwrap(),
+            0
+        );
     }
 
     #[test]

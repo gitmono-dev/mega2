@@ -29,6 +29,16 @@ docker compose -p mega2-it -f docker/docker-compose.test.yml up -d --wait
 The embedded `VaultCore` is part of mega2; no external Vault container is
 used. Database schemas must be created through the project's migrations.
 
+### Snowflake worker isolation
+
+The context-free `init_connection` helper opens Redis without allocating a
+worker. A production writer must acquire a lease before issuing IDs. See
+[worker allocation](config.md#snowflake-worker-id) for pool boundaries.
+The Redis worker tests start dedicated Docker containers, require a PONG,
+and operate only on their own loopback ports. They cover pool exhaustion,
+duplicate fixed IDs, ownership loss and successful replies arriving too late.
+A local `redis-server` binary is unnecessary for those tests.
+
 ## Active integration targets
 
 Git 用户场景的完整矩阵（HTTP/SSH/auth/repo-shape、字面 `git pull`、LFS、DEFER）以
