@@ -2495,6 +2495,7 @@ pub(crate) fn known_fields(path: &str) -> Option<&'static [&'static str]> {
             "acquire_timeout",
             "connect_timeout",
             "sqlx_logging",
+            "auto_migrate",
         ]),
         "monorepo" => Some(&[
             "import_dir",
@@ -2667,6 +2668,13 @@ pub(crate) fn known_fields(path: &str) -> Option<&'static [&'static str]> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn k8s_readiness_auto_migrate_known_field() {
+        let fields = super::known_fields("database").unwrap();
+        assert!(fields.contains(&"auto_migrate"));
+        assert!(!fields.contains(&"auto_migrat"));
+    }
+
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use async_trait::async_trait;

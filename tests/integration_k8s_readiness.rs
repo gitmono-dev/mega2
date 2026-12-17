@@ -20,7 +20,12 @@ struct Process(Child);
 
 impl Process {
     fn start(root: &Path, db_url: &str, args: &[&str]) -> Self {
-        let child = Command::new(env!("CARGO_BIN_EXE_mega2"))
+        Self(Self::command(root, db_url, args).spawn().unwrap())
+    }
+
+    fn command(root: &Path, db_url: &str, args: &[&str]) -> Command {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_mega2"));
+        child
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("MEGA_BASE_DIR", root.join("base"))
@@ -46,10 +51,8 @@ impl Process {
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        Self(child)
+            .stderr(Stdio::null());
+        child
     }
 
     fn wait_for<T>(&mut self, mut ready: impl FnMut() -> Option<T>) -> T {
@@ -93,6 +96,7 @@ impl Drop for Process {
 }
 
 struct DatabaseGuard {
+    runtime_role: Option<String>,
     name: String,
     admin: sea_orm::DatabaseConnection,
     runtime: tokio::runtime::Runtime,
@@ -110,6 +114,7 @@ impl DatabaseGuard {
             Statement::from_string(DatabaseBackend::Postgres, format!("CREATE DATABASE {name}"));
         runtime.block_on(admin.execute_raw(sql)).unwrap();
         Self {
+            runtime_role: None,
             name,
             admin,
             runtime,
@@ -124,8 +129,13 @@ impl Drop for DatabaseGuard {
             format!("DROP DATABASE {} WITH (FORCE)", self.name),
         );
         let dropped = self.runtime.block_on(self.admin.execute_raw(sql));
+        let role = self.runtime_role.as_ref().map(|role| {
+            self.runtime
+                .block_on(self.admin.execute_unprepared(&format!("DROP ROLE {role}")))
+        });
         if !std::thread::panicking() {
             dropped.unwrap();
+            role.transpose().unwrap();
         }
     }
 }
@@ -308,4 +318,183 @@ fn k8s_readiness_sigterm_exit_143() {
             ErrorKind::ConnectionRefused
         );
     }
+}
+
+#[test]
+fn k8s_readiness_runtime_ddl_denied() {
+    let root = tempfile::tempdir().unwrap();
+    common::write_full_config(&root.path().join("config.toml"));
+    let mut url = Url::parse(&std::env::var("MEGA_DATABASE__DB_URL").unwrap()).unwrap();
+    let mut fixture = DatabaseGuard::create(url.as_str());
+    url.set_path(&fixture.name);
+    let rt = &fixture.runtime;
+    let owner = rt.block_on(Database::connect(url.as_str())).unwrap();
+    let execute = |sql: &str| {
+        rt.block_on(owner.execute_unprepared(sql)).unwrap();
+    };
+
+    let role = format!("runtime_{}", uuid::Uuid::new_v4().simple());
+    let password = uuid::Uuid::new_v4().simple().to_string();
+    execute(&format!("CREATE ROLE {role} LOGIN PASSWORD '{password}'"));
+    fixture.runtime_role = Some(role.clone());
+    // Set grants before provisioning: the qualified catalog binds object ACLs.
+    execute(&format!(
+        "REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+         ALTER DEFAULT PRIVILEGES GRANT USAGE ON SCHEMAS TO {role};
+         ALTER DEFAULT PRIVILEGES GRANT SELECT,INSERT,UPDATE,DELETE ON TABLES TO {role};
+         ALTER DEFAULT PRIVILEGES GRANT USAGE,SELECT ON SEQUENCES TO {role};
+         CREATE SCHEMA startup_probe;
+         CREATE SEQUENCE startup_probe.attempt;
+         CREATE FUNCTION startup_probe.observe() RETURNS event_trigger LANGUAGE plpgsql AS $$
+         BEGIN
+            IF session_user = '{role}' THEN
+                PERFORM nextval('startup_probe.attempt');
+            END IF;
+         END $$;
+         CREATE EVENT TRIGGER observe_startup ON ddl_command_start
+            EXECUTE FUNCTION startup_probe.observe()"
+    ));
+    let mut runtime_url = url.clone();
+    runtime_url.set_username(&role).unwrap();
+    runtime_url.set_password(Some(&password)).unwrap();
+    let restricted = rt
+        .block_on(Database::connect(runtime_url.as_str()))
+        .unwrap();
+    let denied = rt
+        .block_on(restricted.execute_unprepared("CREATE TABLE public.forbidden(id int)"))
+        .unwrap_err();
+    assert!(denied.to_string().contains("permission denied"));
+    rt.block_on(restricted.close()).unwrap();
+    let attempted = || {
+        rt.block_on(owner.query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT is_called FROM startup_probe.attempt",
+        )))
+        .unwrap()
+        .unwrap()
+        .try_get::<bool>("", "is_called")
+        .unwrap()
+    };
+    // Sequence increments survive rollback. Prove the observer sees rejected DDL too.
+    assert!(attempted());
+    execute("SELECT setval('startup_probe.attempt', 1, false)");
+
+    let start = |port: u16| {
+        Process(
+            Process::command(
+                root.path(),
+                runtime_url.as_str(),
+                &[
+                    "service",
+                    "http",
+                    "--host",
+                    "127.0.0.1",
+                    "-p",
+                    &port.to_string(),
+                ],
+            )
+            .env("MEGA_DATABASE__AUTO_MIGRATE", "false")
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+        )
+    };
+    let reject = |expected: &str| {
+        use std::io::Read;
+        let mut process = start(0);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            if let Some(status) = process.0.try_wait().unwrap() {
+                assert_eq!(status.code(), Some(1));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "expected startup rejection: {expected}"
+            );
+            sleep(Duration::from_millis(30));
+        }
+        let mut stderr = String::new();
+        process
+            .0
+            .stderr
+            .take()
+            .unwrap()
+            .read_to_string(&mut stderr)
+            .unwrap();
+        assert!(!stderr.contains(&password));
+        assert!(
+            stderr.contains(expected),
+            "expected error containing {expected}"
+        );
+        assert!(!attempted(), "DDL during startup: {expected}");
+    };
+    reject("migrations pending");
+    // Run the real migrations, stopping before the service registers its family.
+    rt.block_on(mega2_core::traces_migration_ops::apply_migrations(
+        &owner, false,
+    ))
+    .unwrap();
+    reject("qualified family missing with auto_migrate disabled");
+    let mut setup = Process::start(root.path(), url.as_str(), &["service", "init", "--yes"]);
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(status) = setup.0.try_wait().unwrap() {
+            assert!(status.success());
+            break;
+        }
+        assert!(Instant::now() < deadline, "owner setup timed out");
+        sleep(Duration::from_millis(30));
+    }
+    execute(&format!("REVOKE ALL ON seaql_migrations FROM {role}"));
+    reject("migration history inaccessible");
+    execute(&format!("GRANT SELECT ON seaql_migrations TO {role}"));
+    execute("ALTER TABLE seaql_migrations RENAME TO hidden_history");
+    reject("migrations pending");
+    execute("ALTER TABLE hidden_history RENAME TO seaql_migrations;
+             CREATE TABLE startup_probe.last AS SELECT * FROM seaql_migrations ORDER BY version DESC LIMIT 1;
+             DELETE FROM seaql_migrations WHERE version IN (SELECT version FROM startup_probe.last)");
+    reject("migrations pending");
+    execute(
+        "INSERT INTO seaql_migrations SELECT * FROM startup_probe.last;
+             CREATE TABLE startup_probe.seed AS SELECT * FROM queue_control WHERE id = 1;
+             DELETE FROM queue_control WHERE id = 1",
+    );
+    reject("queue_control seed missing");
+    execute("INSERT INTO queue_control SELECT * FROM startup_probe.seed");
+    let family: String = rt
+        .block_on(owner.query_one_raw(Statement::from_string(
+            DatabaseBackend::Postgres,
+            "SELECT metadata_schema FROM mst2_metadata_namespace WHERE graph_domain='qualified-v1'",
+        )))
+        .unwrap()
+        .unwrap()
+        .try_get("", "metadata_schema")
+        .unwrap();
+    assert!(family.starts_with("mst2q_") && family[6..].bytes().all(|c| c.is_ascii_hexdigit()));
+    execute(&format!("ALTER SCHEMA {family} RENAME TO hidden_family"));
+    reject("qualified family registry and physical identity disagree");
+    execute(&format!("ALTER SCHEMA hidden_family RENAME TO {family}"));
+
+    let addr = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let mut ready = start(addr.port());
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    ready.wait_for(|| {
+        client
+            .get(format!("http://{addr}/api/openapi.json"))
+            .send()
+            .ok()
+            .filter(|res| res.status().is_success())
+    });
+    assert!(ready.signal(libc::SIGTERM).success());
+    assert!(!attempted());
+
+    rt.block_on(owner.close()).unwrap();
 }

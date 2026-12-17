@@ -62,6 +62,8 @@ Traces 是面向 Agent 的会话历史与操作轨迹归档能力。历史会话
 
 ## 用 Compose 快速启动
 
+默认启动时会自动迁移 PostgreSQL。使用无建表权限的运行角色前，请先完成数据库初始化，再将 `MEGA_DATABASE__AUTO_MIGRATE` 设为 `false`。启动检查和授权顺序见[部署指南](docs/deployment.zh.md)。
+
 评估栈直接从 Docker Hub 拉取正式发布镜像（`genedna/mega2:latest`），不构建源码、不需要 bootstrap，也不需要克隆 mega2 源码仓库。按平台从 gitmega.ai 下载 compose 文件，在同一目录启动（两者让 artifact 预签名 URL 对宿主机可达的方式不同，见[部署指南](docs/deployment.zh.md)）：
 
 ```bash

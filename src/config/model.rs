@@ -840,6 +840,12 @@ pub struct DbConfig {
     pub acquire_timeout: u64,
     pub connect_timeout: u64,
     pub sqlx_logging: bool,
+    #[serde(default = "default_true")]
+    pub auto_migrate: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for DbConfig {
@@ -852,6 +858,7 @@ impl Default for DbConfig {
             acquire_timeout: 5,
             connect_timeout: 5,
             sqlx_logging: false,
+            auto_migrate: true,
         }
     }
 }
@@ -1807,6 +1814,19 @@ mod tests {
     use git_internal::hash::HashKind;
 
     use super::{MonoConfig, MonoObjectFormat};
+
+    #[test]
+    fn k8s_readiness_auto_migrate_defaults_true() {
+        let config = super::DbConfig::default();
+        assert!(config.auto_migrate);
+        let mut values = toml::Table::try_from(config).unwrap();
+        values.remove("auto_migrate");
+        let legacy: super::DbConfig = values.clone().try_into().unwrap();
+        assert!(legacy.auto_migrate);
+        values.insert("auto_migrate".into(), false.into());
+        let disabled: super::DbConfig = values.try_into().unwrap();
+        assert!(!disabled.auto_migrate);
+    }
 
     #[test]
     fn monorepo_object_format_defaults_and_accepts_sha_aliases() {

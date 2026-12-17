@@ -507,6 +507,16 @@ async fn registered<C: ConnectionTrait>(
     }))
 }
 
+pub(crate) async fn verify_rooted_qualified_family(
+    connection: &DatabaseTransaction,
+) -> Result<(), MegaError> {
+    let core = captured_core(connection).await?;
+    registered(connection, &core)
+        .await?
+        .ok_or_else(|| rejected("qualified family missing with auto_migrate disabled"))?;
+    Ok(())
+}
+
 /// Production bootstrap calls this after core migrations, before returning a
 /// writable app connection. Existing registrations are verified, never reset.
 pub(crate) async fn provision_or_verify_rooted_qualified_family(

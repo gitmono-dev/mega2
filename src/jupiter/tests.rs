@@ -165,6 +165,7 @@ async fn test_db_config_kind(kind: TestDatabaseKind) -> (DbConfig, TestSchemaGua
         acquire_timeout: 180,
         connect_timeout: 60,
         sqlx_logging: false,
+        auto_migrate: true,
     };
     (config, schema)
 }

@@ -28,7 +28,8 @@ pub(crate) fn generic_history_bootstrap_active() -> bool {
 
 /// Create a PostgreSQL database connection.
 ///
-/// After a successful connection, applies any pending database migrations and
+/// With auto_migrate disabled, verifies the schema without changing it.
+/// Otherwise, applies any pending database migrations and
 /// re-asserts the singleton rows that migrations seed but nothing else
 /// recreates — `queue_control`, whose absence would silently disable the
 /// admission serialization of the write queue (trunk-push.md 1.4).
@@ -46,6 +47,10 @@ pub(crate) async fn database_connection_with_shutdown(
     // through `id_generator::ensure_initialized` (hash/env fallback).
 
     let conn = crate::context::startup_stage(shutdown, postgres_connection(db_config)).await?;
+    if !db_config.auto_migrate {
+        crate::context::startup_stage(shutdown, verify_runtime_schema(&conn)).await?;
+        return Ok(conn);
+    }
     Migrator::with_startup_lock(db_config, shutdown, async {
         apply_migrations(&conn, false).await?;
         ensure_queue_control_seed(&conn).await?;
@@ -60,6 +65,43 @@ pub(crate) async fn database_connection_with_shutdown(
     })
     .await?;
     Ok(conn)
+}
+
+async fn verify_runtime_schema(conn: &DatabaseConnection) -> Result<(), MegaError> {
+    use sea_orm::{
+        AccessMode, ConnectionTrait, DbBackend, IsolationLevel, Statement, TransactionTrait,
+    };
+    use sea_orm_migration::MigratorTrait;
+
+    let txn = conn
+        .begin_with_config(
+            Some(IsolationLevel::ReadCommitted),
+            Some(AccessMode::ReadOnly),
+        )
+        .await?;
+    if !Migrator::get_pending_migrations_read_only(&txn)
+        .await?
+        .is_empty()
+    {
+        return Err(MegaError::Other(
+            "database migrations pending or migration history inaccessible with auto_migrate disabled".into(),
+        ));
+    }
+    if txn
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT 1 FROM queue_control WHERE id = 1",
+        ))
+        .await?
+        .is_none()
+    {
+        return Err(MegaError::Other(
+            "queue_control seed missing with auto_migrate disabled".into(),
+        ));
+    }
+    super::qualified_metadata_family::verify_rooted_qualified_family(&txn).await?;
+    txn.commit().await?;
+    Ok(())
 }
 
 /// Connect for reading only: no migrations, and the server refuses writes.
@@ -169,6 +211,59 @@ fn setup_option(db_config: &DbConfig) -> ConnectOptions {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn k8s_readiness_auto_migrate_false_read_only() {
+        use std::sync::{Arc, Mutex};
+
+        use sea_orm::ConnectionTrait;
+        let dir = tempfile::tempdir().unwrap();
+        let (mut config, _schema) = crate::jupiter::tests::test_db_config(dir.path()).await;
+        config.auto_migrate = false;
+        let mut db = database_connection(&config).await.unwrap();
+        let statements = Arc::new(Mutex::new(Vec::new()));
+        let capture = statements.clone();
+        db.set_metric_callback(move |info| {
+            capture
+                .lock()
+                .unwrap()
+                .push(info.statement.sql.to_ascii_uppercase());
+        });
+        verify_runtime_schema(&db).await.unwrap();
+        {
+            let sql = statements.lock().unwrap();
+            for name in [
+                "SEAQL_MIGRATIONS",
+                "QUEUE_CONTROL",
+                "MST2_METADATA_NAMESPACE",
+                "MST2_METADATA_FAMILY_IDENTITY",
+            ] {
+                assert!(
+                    sql.iter().any(|query| query.contains(name)),
+                    "missing {name} query"
+                );
+            }
+            for query in sql.iter() {
+                assert!(!query.contains("CREATE"), "{query}");
+                assert!(!query.starts_with("INSERT"), "{query}");
+            }
+        }
+        db.execute_unprepared("DELETE FROM queue_control WHERE id = 1")
+            .await
+            .unwrap();
+        assert!(
+            database_connection(&config)
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("queue_control seed missing")
+        );
+        config.auto_migrate = true;
+        let repaired = database_connection(&config).await.unwrap();
+        verify_runtime_schema(&repaired).await.unwrap();
+        repaired.close().await.unwrap();
+        db.close().await.unwrap();
+    }
 
     #[tokio::test]
     async fn k8s_readiness_migration_lock_cancels_on_shutdown() {

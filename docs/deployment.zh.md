@@ -149,6 +149,18 @@ cargo build --release -p mega2   # 产物 target/release/mega2
 **PostgreSQL 说明：**
 
 - **并发启动迁移**。每个启动迁移的副本在连接池外另开一条 PostgreSQL 连接，持有会话级 advisory lock `(1297043025, 1229867350)`，依次完成迁移、写入队列控制行和元数据表族核验或创建。请为每个同时启动的副本预留一条连接，直连数据库或使用会话级连接池。等锁上限为 `database.acquire_timeout` 秒，超时则启动失败，可待其他副本完成后重试。此限制只作用于等锁连接，不限制迁移 SQL 的执行时间。生产环境同库共享锁，单元测试按当前 schema 隔离，测试连接须保留独立的 `search_path`。
+- **等锁范围**。默认开启自动迁移。没有待办迁移的常规启动、`service init` 以及复用同一数据库初始化入口的 Vault 配置命令也会取锁。多副本部署可按实际升级耗时调大 `database.acquire_timeout`，同时评估对连接池的影响。持锁后端须支持 `client_connection_check_interval`。
+- **分离数据库角色**。在建表前为迁移角色创建的对象设置好运行角色的默认权限，包括 schema 使用、表读写和序列使用。元数据表族会核验权限指纹，建表后直接修改受保护对象的授权可能导致校验失败。先由迁移角色完成初始化或升级，再以无建表权限的运行角色启动，设置 `database.auto_migrate = false` 或 `MEGA_DATABASE__AUTO_MIGRATE=false`。这一路径在只读事务中核对账本、种子和表族，不会自动修复。缺项时先让迁移角色补齐再重启。请勿将整个运行连接设成只读。迁移待办提示也可能表示运行角色看不到迁移账本，请先检查该角色对 `seaql_migrations` 的读取权限。
+
+以下示例仅适用于尚未建表的新库。先创建无建表权限的运行角色 `mega_runtime`。首次迁移前由 schema 所有者执行第一条语句并确认该运行角色没有继承其他建表权限，再由实际建表的迁移角色在目标库执行其余语句。不要将默认权限限制在 `public`，否则会漏掉动态命名的 `mst2q_*` schema。已有库的默认权限不会追溯生效，请先在副本上验证升级方案，避免直接改动受保护表的权限。
+
+```sql
+REVOKE CREATE ON SCHEMA public FROM PUBLIC;
+ALTER DEFAULT PRIVILEGES GRANT USAGE ON SCHEMAS TO mega_runtime;
+ALTER DEFAULT PRIVILEGES GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO mega_runtime;
+ALTER DEFAULT PRIVILEGES GRANT USAGE, SELECT ON SEQUENCES TO mega_runtime;
+```
+
 - **扩展初始化：**全新 storage-only 库会执行 [`docker/traces_pg_trgm_init.sql`](../docker/traces_pg_trgm_init.sql)，在 NOLOGIN 角色 `mega2_traces_ext_owner` 拥有的 schema `mega2_extensions` 中安装 `pg_trgm` 1.6。已有 volume 不会重跑这段 init。[`docker-compose-storage-only.auth-none.yml`](../docker/docker-compose-storage-only.auth-none.yml) 不替换 Postgres 服务，因此保留这份 init 挂载。
 - **bootstrap 脚本：**把 `MEGA2_TRACES_PG_ADMIN_URL` 指到目标库，把 `MEGA2_TRACES_PG_APP_ROLE` 设为应用角色，再运行 `scripts/traces_pg_trgm_bootstrap.sh --check` 或 `--apply`。`--apply` 授予该角色 schema 的 `USAGE` 和其中函数的 `EXECUTE`，不授予 `CREATE` 或所有权。若 `pg_trgm` 已装在其它 schema，脚本以 `wrong_namespace` 停止，不移动也不删除它。views 库 `mega2_hp25_views` 是独立数据库：把管理员 URL 指到该库后运行同一脚本。
 - **搜索索引：**trace fragment 的 GIN 索引由启动后的后台任务创建，不在普通迁移里建：扩展缺失、namespace 不符或角色无建索引权限时，搜索保持不可用，但不影响普通启动和 traces Git 发布。operator 补齐扩展配置后，同一运行中的服务会在下一次 60 秒检查时采纳合格的 catalog，无需重启。

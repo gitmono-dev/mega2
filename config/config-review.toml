@@ -56,6 +56,9 @@ connect_timeout = 3
 
 # Whether to enable SQLx logging
 sqlx_logging = false
+# Set to false for a runtime role after a separate migration has finished.
+# Startup then verifies history, the queue seed and the metadata family.
+auto_migrate = true
 
 [monorepo]
 ## Monorepo product rules (authoritative: docs/monorepo.md):

@@ -83,6 +83,9 @@ mega2 --config /etc/mega2/config.toml config secret check redis.url \
 - **`base_dir`**（顶层）：数据根目录（日志、本地对象、LFS、缓存），可用 `MEGA_BASE_DIR` 覆盖；样例中 `${base_dir}` 占位符在各路径字段展开。
 - **`[log]`**：tracing 日志。`level`（trace..error）、`print_std`（生产关）、`with_ansi`（仅 stdout）。全部热加载。
 - **`[database]`**：仅支持 PostgreSQL（`db_type = "postgres"`）。`db_url`、连接池 `max_connection` / `min_connection`、`acquire_timeout` / `connect_timeout`、`sqlx_logging`。凭据用 `MEGA_DATABASE__DB_URL` 注入，不走 Vault SecretRef。
+  - `auto_migrate` 默认为 `true`，可用 `MEGA_DATABASE__AUTO_MIGRATE=false` 关闭，变更需重启。关闭后启动只读核验迁移历史、队列控制行和元数据表族。应用运行期间仍需要正常的读写权限。详见[部署指南](./deployment.zh.md)。
+  - Rust 源码迁移时，使用完整字段构造 `mega2_core::config::DbConfig` 的调用方须补上 `auto_migrate: true` 才能保持原行为。使用 `..Default::default()` 的构造和省略该字段的 TOML 文件会自动采用此值。
+  - 启用自动迁移时，`acquire_timeout` 同时限制连接池获取和启动迁移锁等待。主配置和评审样例为 3 秒，内置默认值为 5 秒。
 - **`[monorepo]`**：`import_dir`（默认 `/third-party`，ImportRepo 多分支例外）、`admin`、`root_dirs`（初始化目录）、`object_format`（默认 `sha1`；`sha256` / `blake3` 为 Libra 扩展）、`push_policy`（默认 `trunk`，需显式设置 `git.push_auth`；review 形态示例见 [`config-review.toml`](../config/config-review.toml)）和 `max_push_commits`（trunk 推送链上限）。目录生成细节见 [`manual/monorepo-init.zh.md`](./manual/monorepo-init.zh.md)；完整配置项见 [`config/config.toml`](../config/config.toml)。
   - **路径校验：**`config validate`、服务启动和热重载候选使用同一套校验，并在失败时指出字段。
     - **`root_dirs` 条目：**每项必须是唯一的单组件目录名：不得含 `/`、`\` 或 NUL；不得为空、`.` 或 `..`；不得有首尾空格；也不得与保留根条目重名（`.cedar`、`.mega_cedar.json`、`.buckroot`、`.buckconfig`、`.git`，大小写不敏感）。`.view`、`.filter` 同样不能作为 `root_dirs` 条目或 `import_dir` 首段，且按大小写精确匹配。

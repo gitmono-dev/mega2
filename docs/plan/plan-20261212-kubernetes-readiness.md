@@ -85,12 +85,13 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-37 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-03 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
 | 时间 | 触发 | 变更内容 | 原卡 → 新卡 | 受影响的引用 |
 |---|---|---|---|---|
+| `2026-12-17 02:56:09 UTC` | KRD-03 本地验收 | `database.auto_migrate` 配置、只读启动核验与 DDL-denied 角色。 | KRD-03 | 实施证据、状态与索引 |
 | `2026-12-17 02:13:55 UTC` | KRD-37 本地验收 | 启动 DB 迁移锁取消唤醒、断连拒止、解锁与关闭连接。 | KRD-37 | 实施证据、状态与索引 |
 | `2026-12-17 01:55:24 UTC` | KRD-02 本地验收 | 启动数据库迁移外层固定连接 PG Advisory Lock 串行化。 | KRD-02 | 实施证据、状态与索引 |
 | `2026-12-17 01:36:00 UTC` | KRD-01 本地验收 | 接入 Unix 信号转发和启动取消，验证一次性命令退出码及服务停机，更新双语说明。 | KRD-01 | 实施证据、状态与索引 |
@@ -2504,7 +2505,7 @@ EOF
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 只承接配置与运行期只读核验（`mega2 service migrate` 子命令拆到 `KRD-23`）。在 [`src/config/model.rs`](../../src/config/model.rs#L834-L844) 的 `DbConfig` 增加 `#[serde(default = "default_true")] pub auto_migrate: bool`，并补齐生产字面量 [`src/commands/traces_search_index.rs`](../../src/commands/traces_search_index.rs#L105-L113) 与测试字面量 [`src/config/testing.rs`](../../src/config/testing.rs#L297-L308)、[`src/jupiter/tests.rs`](../../src/jupiter/tests.rs#L145)。更新 [`validate.rs`](../../src/config/validate.rs#L2490) 的 `known_fields("database")` 与 [`reload.rs`](../../src/config/reload.rs) 的需重启字段，并给 [`config/config.toml`](../../config/config.toml) / [`config/config-review.toml`](../../config/config-review.toml) 加注释。当 `database.auto_migrate = false` 时，[`database_connection`](../../src/jupiter/storage/init.rs#L34-L53) （覆盖 `VaultCore::from_database_config` 与 `VaultCore::reset` 的服务入口）禁止调用会执行 `Self::install` DDL 的 `get_pending_migrations`，改为 [`Migrator::get_pending_migrations_read_only`](../../src/commands/service/native_publication_init.rs#L125)。种子与 `mst2q_*` 家族注册表只用只读 SQL 核验，捕获到的 SQL 文本不得包含 `CREATE`。在 `tests/integration_k8s_readiness.rs` `(new)` 用真实 DDL-denied 角色覆盖冷库、缺历史表、pending 迁移、缺种子/家族、已就绪库。
 
@@ -2518,22 +2519,22 @@ EOF
 
 **Acceptance criteria:**
 
-- [ ] `DbConfig.auto_migrate` 的 serde 默认值是 `true`
-- [ ] 全仓未使用默认展开的既有 `DbConfig` 字面量显式初始化 `auto_migrate`，使用 `..Default::default()` 的调用由 `Default` 统一保证 `true`
-- [ ] `validate.rs` 的 `known_fields("database")` 包含 `"auto_migrate"`
-- [ ] `reload.rs` 把 `auto_migrate` 标为需重启字段
-- [ ] `database.auto_migrate = false` 时 `database_connection` 调用 `Migrator::get_pending_migrations_read_only`
-- [ ] `database.auto_migrate = false` 时种子与家族核验发出的 SQL 文本不含 `CREATE`
-- [ ] DDL-denied 角色面对冷库时服务启动失败
-- [ ] DDL-denied 角色面对缺少 `seaql_migrations` 历史表时服务启动失败
+- [x] `DbConfig.auto_migrate` 的 serde 默认值是 `true`
+- [x] 全仓未使用默认展开的既有 `DbConfig` 字面量显式初始化 `auto_migrate`，使用 `..Default::default()` 的调用由 `Default` 统一保证 `true`
+- [x] `validate.rs` 的 `known_fields("database")` 包含 `"auto_migrate"`
+- [x] `reload.rs` 把 `auto_migrate` 标为需重启字段
+- [x] `database.auto_migrate = false` 时 `database_connection` 调用 `Migrator::get_pending_migrations_read_only`
+- [x] `database.auto_migrate = false` 时种子与家族核验发出的 SQL 文本不含 `CREATE`
+- [x] DDL-denied 角色面对冷库时服务启动失败
+- [x] DDL-denied 角色面对缺少 `seaql_migrations` 历史表时服务启动失败
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib config::model::tests::k8s_readiness_auto_migrate_defaults_true -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib config::validate::tests::k8s_readiness_auto_migrate_known_field -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib config::reload::tests::k8s_readiness_auto_migrate_restart_required -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_runtime_ddl_denied -- --exact`（真实受限 PG 角色对冷库、无历史表、待迁移、缺种子、缺家族均拒启，就绪库启动并以 SQL 观测证明零 DDL）
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::storage::init::tests::k8s_readiness_auto_migrate_false_read_only -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib config::model::tests::k8s_readiness_auto_migrate_defaults_true -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib config::validate::tests::k8s_readiness_auto_migrate_known_field -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib config::reload::tests::k8s_readiness_auto_migrate_restart_required -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_runtime_ddl_denied -- --exact`（真实受限 PG 角色对冷库、无历史表、待迁移、缺种子、缺家族均拒启，就绪库启动并以 SQL 观测证明零 DDL）
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::storage::init::tests::k8s_readiness_auto_migrate_false_read_only -- --exact` `(new)`
 **Inherited ER-04 Surface Gates (excluded from G-03 counts):**
 
 `cargo run -p mega2 -- --config config/config.toml config validate --deny-warnings`
@@ -29969,6 +29970,18 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-03（2026-12-17 02:56:09 UTC，`CARD_BASE=32b607dc08e578deb52a8fafe903f9864244a87b`）。已核对 KRD-37 父链、签名头与末尾 DCO，回填其 SHA。双仓仍为 0.45.12，隔离 PostgreSQL、Redis、RustFS 和 git-cli 测试栈。VER1、2、3 各一项精确命中。Default 与旧 TOML 缺省均开启迁移，显式 false 生效，已登记合法字段并只报告重启，运行中仍沿用旧配置。全仓核对 DbConfig 构造，测试样本和库夹具显式开启，索引管理连接显式关闭，其余使用默认展开。VER5 精确命中一项。关闭时直接进入只读事务，用只读迁移接口、队列行和现有元数据家族校验，不触发建表或补种子。SeaORM SQL 观测命中迁移表、队列、命名空间和家族身份，无 CREATE 或 INSERT。删除种子后拒启，重新开启自动迁移后可修复。
+
+VER4 一项通过。隔离数据库中用临时登录角色真实拒绝 CREATE TABLE，DDL 事件触发器和不随事务回滚的序列确认能观测到该失败尝试。重置计数后分别启动 HTTP 子进程，冷库、缺历史表、缺最后一项迁移、缺队列种子及缺失表族均以 1 退出，匹配相应原因且标准错误不含测试密码。还原后 OpenAPI 请求成功，SIGTERM 正常退出。各场景均无 DDL 尝试。建表前设置 schema、表与序列默认权限，避免事后更改授权使元数据指纹失效。
+
+配置样本和双语配置、部署、README 及集成测试说明已同步，其中部署指南补充 KRD-02 等锁范围与 KRD-37 所需服务端参数。七份产品文档 244 条相对链接均有效，语言对各级标题数量相同。用基线通过的外部 Rust 消费样本对照当前库，原完整 DbConfig 字面量报 E0063，显式补 auto_migrate: true 和使用默认展开均编译通过。已在双语配置指南注明，未据此推断源码是否属于受支持契约，保留 KRD-16 的发布判断。
+
+回归通过 config 296、CLI 12、commands 125、storage::init 8、migration::runner 13、迁移注册重放 1、单线程真实进程 2。默认样本普通校验及两份样本 deny-warnings 均成功。初次附加检查期待生成模板显式含新字段，实际模板使用旧版省略写法。重新运行 config init --force 后生成模板严格校验通过，readonly profile 的新字段来源可见，错误类型返回非零且未打印随机哨兵。nightly 格式、严格 Clippy、双构建通过，零警告。GC-11 自测及生产差异零命中，validate.rs 超过 Libra 差异行数阈值，另以 CARD_BASE 原始 blob 重建零上下文差异并经原检测器检查，整文件也通过。对照 PLAN_BASE 九个 Rust 文件无新增 allow、ignore 或软跳过。
+
+初审三项 P2 均已处理。部署指南补充新库默认授权 SQL，涵盖动态 schema，说明旧库不能靠默认授权追溯修复。错误提示同时指出迁移历史可能不可见，新增回收历史表权限的负控。验证未注册家族的初版夹具试图删除已注册行，被不可变账本约束拒绝。改用原有迁移集成测试入口，执行真实迁移并停在服务创建家族之前，命中完整缺失诊断，再由服务完成初始化。已注册但物理身份不符的断言改为匹配完整原因。新增场景也验证凭据不回显、无 DDL 尝试。所有指定检查及回归门复跑通过。后台 traces 索引的独立建索引要求仍按部署指南处理。
+复审 P2 已补充。两种语言都在 SQL 示例首行加入与集成用例相同的 public 权限回收，明确首次迁移前的执行者、顺序和继承权限检查。链接及标题复核通过，其他文件哈希未变。
+终审 P2 由 Codex 接受。分离角色段没有重复部署指南相邻的搜索索引说明。开启 traces 且未预建索引时，受限角色的后台建索引可能每 60 秒被拒，搜索不可用，须按该节由运维预备索引。auto_migrate 只控制启动迁移和种子、表族的初始化。 本卡 SHA 由后续提交回填。
+
 KRD-37（2026-12-17 02:13:55 UTC，`CARD_BASE=ec1758b6105d1ce7c41f0998041e8a22d1d75d8b`）。已核对 KRD-02 父链、签名头与末尾 DCO，回填其 SHA。ER-01 核对隔离测试项目五个服务健康。AppContext 直接透传服务启动令牌，迁移完成后再对 Vault 及后续初始化套用启动取消。一次性 bootstrap 使用独立令牌，保留原兼容入口。等待时取消直接丢弃非池化会话，专用后端启用 100 毫秒客户端断连检测。在持锁期间每 100 毫秒检查原连接存活，单次 I/O 限时两秒，迁移完成、失败或取消后尝试显式解锁并关闭。解锁失败不放行，双重错误保留原错误，解锁已确认而关闭报错则告警。无运行期心跳，诊断不输出地址或凭据。
 
 VER1 实测失败时保留注入的错误且该 PID 从数据库消失，下一次获得不同 PID 后由隔离测试库终止当前持锁后端，挂起工作被中断，返回丢锁错误且只进入一次，无持锁会话，再次显式调用可成功取锁并释放。VER2 服务构造实际等到外部会话阻塞时取消，在外部会话仍持锁的条件下确认没有等待者。一次性入口独立超时失败且账本未创建，外部释放后兼容入口成功。首次测试编译因构造 Future 非 Send，改为同一任务内并发轮询。复跑 storage::init 七项、migration::runner 十三项、注册重放一项、context 二十五项、真实进程 integration_k8s_readiness 一项均通过。nightly 格式、全目标全特性 Clippy、双构建无警告，GC-11 自测与三个生产文件差异通过，PLAN_BASE 对照无新增 allow、ignore 或软跳过。迁移锁说明由 KRD-02 成对覆盖，本卡无产品文档改动。
@@ -30034,8 +30047,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 |---|---|---|---|---|---|---|
 | `KRD-01` | `in-progress` / `locally-accepted` | `cd4c907ba1da22dbf87c3274544015e99eee49b7` | PASS (exit=0): tests 4/4; cases 5/5; HTTP_LOCK_OK; MULTI_LOCK_OK; MULTI_SSH_LOCK_OK; SSH_LOCK_OK; HTTP_STOP_OK; MULTI_STOP_OK; SSH_STOP_OK; IMPORT_OK; HUP_OK; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK; FULL_OK; links 237/237 | PASS (P0=0, P1=0, P2=4): sha256:dd2662c2644c623263317a571c43443187dc2b0ae8eca3015e60ffb4faf63896 | PASS (exit=0): docs/refactoring/integration.md; docs/refactoring/storage-events.md; docs/deployment.md; docs/deployment.zh.md; docs/user-guide.md; docs/user-guide.zh.md | 继承 `KRD-17` |
 | `KRD-02` | `in-progress` / `locally-accepted` | `ec1758b6105d1ce7c41f0998041e8a22d1d75d8b` | PASS (exit=0): tests 1/1; cases 13/13; checks 19/19; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK; links 98/98 | PASS (P0=0, P1=0, P2=3): sha256:888c1c3112e0cb2824d7e23300a8b47d8afee126ad2da46b036e5a085ee3230c | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-37` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 2/2; checks 21/21; cases 25/25; tests 1/1; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:638cdcf2c057f6997bb97de5e394cb62c6a14044156e507a003a719ba3a26f3b | `N/A` | 继承 `KRD-17` |
-| `KRD-03` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-37` | `in-progress` / `locally-accepted` | `32b607dc08e578deb52a8fafe903f9864244a87b` | PASS (exit=0): tests 2/2; checks 21/21; cases 25/25; tests 1/1; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:638cdcf2c057f6997bb97de5e394cb62c6a14044156e507a003a719ba3a26f3b | `N/A` | 继承 `KRD-17` |
+| `KRD-03` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 5/5; cases 296/296; tests 125/125; checks 12/12; tests 8/8; tests 13/13; tests 1/1; tests 2/2; links 244/244; CONFIG_OK; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:04bbac62892c93fc75f5fab02c48c376a2b982be16e76ea3ada94ec75d36bf24 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; README.md; README.zh.md; config/config.toml; config/config-review.toml | 继承 `KRD-17` |
 | `KRD-04` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-38` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-20` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |

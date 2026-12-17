@@ -650,6 +650,9 @@ fn collect_database_restart_fields(
             .restart_required_fields
             .push("database.connect_timeout");
     }
+    if current.database.auto_migrate != candidate.database.auto_migrate {
+        report.restart_required_fields.push("database.auto_migrate");
+    }
     if current.database.sqlx_logging != candidate.database.sqlx_logging {
         report.restart_required_fields.push("database.sqlx_logging");
     }
@@ -1427,6 +1430,21 @@ mod tests {
             snapshot.database.db_url,
             "postgres://localhost:5432/current"
         );
+    }
+
+    #[test]
+    fn k8s_readiness_auto_migrate_restart_required() {
+        let root = tempfile::tempdir().unwrap();
+        let handle = ConfigHandle::new(isolated_config(root.path()));
+        let mut next = handle.snapshot().unwrap().as_ref().clone();
+        next.database.auto_migrate = false;
+        let report = handle.reload(next).unwrap();
+        assert_eq!(
+            report.restart_required_fields,
+            vec!["database.auto_migrate"]
+        );
+        assert!(!report.applied());
+        assert!(handle.snapshot().unwrap().database.auto_migrate);
     }
 
     #[test]

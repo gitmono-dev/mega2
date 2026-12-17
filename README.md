@@ -62,6 +62,8 @@ Traces provides session history and operational trajectory archiving for AI agen
 
 ## Quick start with Compose
 
+Startup migrates PostgreSQL by default. Before using a runtime role without table creation privileges, initialize the database and set `MEGA_DATABASE__AUTO_MIGRATE` to `false`. See the [deployment guide](docs/deployment.md) for startup checks and grant order.
+
 The evaluation stack pulls the official release image from Docker Hub (`genedna/mega2:latest`) — no source build, no bootstrap, and no clone of the mega2 source repository. Download the compose file for your platform from gitmega.ai and start it from the same directory (the two files differ in how artifact presigned URLs are made reachable from the host — see the [Deployment Guide](docs/deployment.md)):
 
 ```bash
