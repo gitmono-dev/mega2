@@ -204,7 +204,6 @@ fn normalize_event_types(event_types: Vec<WebhookEventTypeEnum>) -> Vec<WebhookE
 #[cfg(test)]
 mod tests {
     use chrono::Utc;
-    use idgenerator::IdInstance;
     use tempfile::TempDir;
 
     use super::*;
@@ -213,6 +212,7 @@ mod tests {
         jupiter::{
             migration::apply_migrations,
             tests::{test_db_connection, test_storage},
+            utils::id_generator,
         },
     };
 
@@ -243,7 +243,7 @@ mod tests {
         let created = storage
             .create_webhook(
                 mega_webhook::Model {
-                    id: IdInstance::next_id(),
+                    id: id_generator::next_id_fenced(),
                     target_url: "https://example.com/a".to_string(),
                     secret: "s1".to_string(),
                     event_types: "[]".to_string(),
@@ -264,7 +264,7 @@ mod tests {
         storage
             .create_webhook(
                 mega_webhook::Model {
-                    id: IdInstance::next_id(),
+                    id: id_generator::next_id_fenced(),
                     target_url: "https://example.com/b".to_string(),
                     secret: "s2".to_string(),
                     event_types: "[]".to_string(),
@@ -327,7 +327,7 @@ mod tests {
         let webhook_a = webhook_storage
             .create_webhook(
                 mega_webhook::Model {
-                    id: IdInstance::next_id(),
+                    id: id_generator::next_id_fenced(),
                     target_url: "https://example.com/a".to_string(),
                     secret: "s1".to_string(),
                     event_types: "[]".to_string(),
@@ -343,7 +343,7 @@ mod tests {
         let webhook_b = webhook_storage
             .create_webhook(
                 mega_webhook::Model {
-                    id: IdInstance::next_id(),
+                    id: id_generator::next_id_fenced(),
                     target_url: "https://example.com/b".to_string(),
                     secret: "s2".to_string(),
                     event_types: "[]".to_string(),
