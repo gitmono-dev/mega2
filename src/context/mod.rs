@@ -91,8 +91,14 @@ pub(crate) async fn bootstrap_monorepo_with_commit_time(
     config.validate()?;
     config.monorepo.object_hash_kind()?;
     let config = Arc::new(config);
-    let db_connection =
-        Arc::new(crate::jupiter::storage::init::database_connection(&config.database).await?);
+    let shutdown = CancellationToken::new();
+    let db_connection = Arc::new(
+        crate::jupiter::storage::init::database_connection_with_shutdown(
+            &config.database,
+            &shutdown,
+        )
+        .await?,
+    );
 
     let object_storage_config = if object_storage_needs_vault(&config.object_storage) {
         let vault_audit = config
@@ -157,6 +163,7 @@ impl AppContext {
 
     async fn bootstrap_storage(
         config: &Arc<crate::config::Config>,
+        db_connection: Arc<sea_orm::DatabaseConnection>,
     ) -> Result<
         (
             crate::jupiter::storage::Storage,
@@ -165,10 +172,6 @@ impl AppContext {
         ),
         MegaError,
     > {
-        // One DB connection, shared by the bootstrap vault and the full storage.
-        let db_connection =
-            Arc::new(crate::jupiter::storage::init::database_connection(&config.database).await?);
-
         // Vault first (DB-only bootstrap), so SecretRef object-storage credentials
         // can be resolved before the object store is built.
         let vault_audit = config
@@ -222,8 +225,17 @@ impl AppContext {
         config.validate()?;
         config.monorepo.ensure_normal_service_object_format()?;
         let config = Arc::new(config);
-        let (storage, vault, entity_store) =
-            startup_stage(&service_shutdown, Self::bootstrap_storage(&config)).await?;
+        // The migration stage handles cancellation itself so it can finish unlocking.
+        let db_connection = crate::jupiter::storage::init::database_connection_with_shutdown(
+            &config.database,
+            &service_shutdown,
+        )
+        .await?;
+        let (storage, vault, entity_store) = startup_stage(
+            &service_shutdown,
+            Self::bootstrap_storage(&config, Arc::new(db_connection)),
+        )
+        .await?;
         let config_handle = storage.config_handle();
         // MC-09: the server-signing vault handle reaches the synthetic-commit
         // sites through storage; vault is built before storage above.

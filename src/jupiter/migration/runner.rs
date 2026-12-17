@@ -5,6 +5,8 @@ use sea_orm::{
     sqlx::{self, Connection, PgConnection},
 };
 use sea_orm_migration::prelude::MigratorTrait;
+use tokio::time::timeout;
+use tokio_util::sync::CancellationToken;
 use tracing::log;
 
 use super::Migrator;
@@ -12,64 +14,102 @@ use crate::{common::errors::MegaError, config::DbConfig};
 
 const MEGA2_MIGRATION_LOCK_KEY: (i32, i32) = (1297043025, 1229867350);
 
-impl Migrator {
-    pub(crate) async fn with_startup_lock(
-        config: &DbConfig,
-        migrate: impl Future<Output = Result<(), MegaError>>,
-    ) -> Result<(), MegaError> {
-        // A pool may recycle a session between queries. Only this connection
-        // owns the lock, even when migrations use several pool connections.
-        let mut session = tokio::time::timeout(
-            Duration::from_secs(config.connect_timeout),
-            PgConnection::connect(&config.db_url),
-        )
-        .await
-        .map_err(|_| MegaError::Other("migration lock connection timed out".into()))?
-        .map_err(|_| MegaError::Other("migration lock connection failed".into()))?;
-        let (namespace, key) = MEGA2_MIGRATION_LOCK_KEY;
-        #[cfg(test)]
-        let key: i32 = sqlx::query_scalar("SELECT $1::int # hashtext(current_schema())")
-            .bind(key)
-            .fetch_one(&mut session)
-            .await
-            .map_err(|_| MegaError::Other("migration lock schema unavailable".into()))?;
+const SESSION_IO_TIMEOUT: Duration = Duration::from_secs(2);
 
-        sqlx::query("SELECT pg_catalog.set_config('lock_timeout', $1, false)")
+async fn acquire_startup_lock(config: &DbConfig) -> Result<(PgConnection, i32), MegaError> {
+    // A pool may recycle a session between queries. Only this connection
+    // owns the lock, even when migrations use several pool connections.
+    let mut session = timeout(
+        Duration::from_secs(config.connect_timeout),
+        PgConnection::connect(&config.db_url),
+    )
+    .await
+    .map_err(|_| MegaError::Other("migration lock connection timed out".into()))?
+    .map_err(|_| MegaError::Other("migration lock connection failed".into()))?;
+    let (namespace, key) = MEGA2_MIGRATION_LOCK_KEY;
+    #[cfg(test)]
+    let key: i32 = sqlx::query_scalar("SELECT $1::int # hashtext(current_schema())")
+        .bind(key)
+        .fetch_one(&mut session)
+        .await
+        .map_err(|_| MegaError::Other("migration lock schema unavailable".into()))?;
+
+    // A client that goes away while blocked in pg_advisory_lock cannot
+    // send an unlock. Have Postgres notice the closed socket during the wait.
+    sqlx::query("SELECT pg_catalog.set_config('lock_timeout', $1, false),
+                            pg_catalog.set_config('client_connection_check_interval', '100ms', false)")
             .bind(format!("{}s", config.acquire_timeout))
             .execute(&mut session)
             .await
             .map_err(|_| MegaError::Other("invalid migration lock timeout".into()))?;
-        sqlx::query("SELECT pg_catalog.pg_advisory_lock($1, $2)")
-            .bind(namespace)
-            .bind(key)
-            .execute(&mut session)
-            .await
-            .map_err(|err| {
-                let timed_out =
-                    err.as_database_error().and_then(|db| db.code()).as_deref() == Some("55P03");
-                MegaError::Other(
-                    if timed_out {
-                        "migration lock wait timed out"
-                    } else {
-                        "migration lock acquisition failed"
-                    }
-                    .into(),
-                )
-            })?;
+    sqlx::query("SELECT pg_catalog.pg_advisory_lock($1, $2)")
+        .bind(namespace)
+        .bind(key)
+        .execute(&mut session)
+        .await
+        .map_err(|err| {
+            let timed_out =
+                err.as_database_error().and_then(|db| db.code()).as_deref() == Some("55P03");
+            MegaError::Other(
+                if timed_out {
+                    "migration lock wait timed out"
+                } else {
+                    "migration lock acquisition failed"
+                }
+                .into(),
+            )
+        })?;
 
-        let result = migrate.await;
-        let unlocked =
-            sqlx::query_scalar::<_, bool>("SELECT pg_catalog.pg_advisory_unlock($1, $2)")
-                .bind(namespace)
-                .bind(key)
-                .fetch_one(&mut session)
-                .await;
-        let closed = session.close().await;
-        if !matches!(unlocked, Ok(true)) {
-            return Err(MegaError::Other("migration lock lost".into()));
+    Ok((session, key))
+}
+
+async fn release_startup_lock(mut session: PgConnection, key: i32) -> Result<(), MegaError> {
+    let unlocked = timeout(
+        SESSION_IO_TIMEOUT,
+        sqlx::query_scalar::<_, bool>("SELECT pg_catalog.pg_advisory_unlock($1, $2)")
+            .bind(MEGA2_MIGRATION_LOCK_KEY.0)
+            .bind(key)
+            .fetch_one(&mut session),
+    )
+    .await;
+    let closed = timeout(SESSION_IO_TIMEOUT, session.close()).await;
+    if !matches!(unlocked, Ok(Ok(true))) {
+        return Err(MegaError::Other("migration lock lost".into()));
+    }
+    if !matches!(closed, Ok(Ok(()))) {
+        tracing::warn!("migration lock connection close failed after unlock");
+    }
+    Ok(())
+}
+
+impl Migrator {
+    pub(crate) async fn with_startup_lock(
+        config: &DbConfig,
+        shutdown: &CancellationToken,
+        migrate: impl Future<Output = Result<(), MegaError>>,
+    ) -> Result<(), MegaError> {
+        let (mut session, key) =
+            crate::context::startup_stage(shutdown, acquire_startup_lock(config)).await?;
+        let result = {
+            tokio::pin!(migrate);
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => break Err(MegaError::Other("service startup cancelled".into())),
+                    _ = tokio::time::sleep(Duration::from_millis(100)) => {
+                        if !matches!(timeout(SESSION_IO_TIMEOUT, session.ping()).await, Ok(Ok(()))) {
+                            break Err(MegaError::Other("migration lock lost".into()));
+                        }
+                    }
+                    result = &mut migrate => break result,
+                }
+            }
+        };
+        let release = release_startup_lock(session, key).await;
+        if result.is_err() && release.is_err() {
+            tracing::warn!("migration lock cleanup failed after startup error");
         }
-        closed.map_err(|_| MegaError::Other("migration lock connection close failed".into()))?;
-        result
+        result.and(release)
     }
 }
 
@@ -176,6 +216,92 @@ mod tests {
             EVENT_CL_COMMENT_CREATED, EVENT_CL_MERGED, EVENT_ITEM_REFERENCED,
         },
     };
+
+    #[tokio::test]
+    async fn k8s_readiness_advisory_unlock_on_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let (config, _schema) = crate::jupiter::tests::test_blank_db_config(dir.path()).await;
+        let mut observer = PgConnection::connect(&config.db_url).await.unwrap();
+        let shutdown = CancellationToken::new();
+        const HOLDER_SQL: &str = "SELECT pid FROM pg_locks WHERE locktype = 'advisory'
+            AND database = (SELECT oid FROM pg_database WHERE datname = current_database())
+            AND classid = 1297043025 AND objid = (1229867350 # hashtext(current_schema()))::oid
+            AND objsubid = 2 AND granted";
+        let mut holder = 0;
+        let error = Migrator::with_startup_lock(&config, &shutdown, async {
+            holder = sqlx::query_scalar(HOLDER_SQL)
+                .fetch_one(&mut observer)
+                .await
+                .unwrap();
+            Err(MegaError::Other("injected migration failure".into()))
+        })
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("injected migration failure"));
+        assert!(holder > 0);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while sqlx::query_scalar::<_, bool>(
+                "SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid=$1)",
+            )
+            .bind(holder)
+            .fetch_one(&mut observer)
+            .await
+            .unwrap()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("failed startup closed the dedicated backend");
+
+        let mut calls = 0;
+        let result = timeout(
+            Duration::from_secs(5),
+            Migrator::with_startup_lock(&config, &shutdown, async {
+                calls += 1;
+                let pid: i32 = sqlx::query_scalar(HOLDER_SQL)
+                    .fetch_one(&mut observer)
+                    .await
+                    .unwrap();
+                assert_ne!(holder, pid);
+                let terminated: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
+                    .bind(pid)
+                    .fetch_one(&mut observer)
+                    .await
+                    .unwrap();
+                assert!(terminated);
+                std::future::pending::<()>().await;
+                Ok(())
+            }),
+        )
+        .await
+        .expect("session loss must interrupt pending work");
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("migration lock lost")
+        );
+        assert_eq!(calls, 1);
+        assert_eq!(
+            sqlx::query_scalar::<_, i32>(HOLDER_SQL)
+                .fetch_optional(&mut observer)
+                .await
+                .unwrap(),
+            None
+        );
+        Migrator::with_startup_lock(&config, &shutdown, async { Ok(()) })
+            .await
+            .unwrap();
+        assert_eq!(
+            sqlx::query_scalar::<_, i32>(HOLDER_SQL)
+                .fetch_optional(&mut observer)
+                .await
+                .unwrap(),
+            None
+        );
+        observer.close().await.unwrap();
+    }
 
     #[tokio::test]
     async fn test_apply_migrations() {

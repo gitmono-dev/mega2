@@ -1,6 +1,7 @@
 use std::time::Duration;
 
 use sea_orm::{ConnectOptions, Database, DatabaseConnection};
+use tokio_util::sync::CancellationToken;
 use tracing::log;
 use url::Url;
 
@@ -32,13 +33,20 @@ pub(crate) fn generic_history_bootstrap_active() -> bool {
 /// recreates — `queue_control`, whose absence would silently disable the
 /// admission serialization of the write queue (trunk-push.md 1.4).
 pub async fn database_connection(db_config: &DbConfig) -> Result<DatabaseConnection, MegaError> {
+    database_connection_with_shutdown(db_config, &CancellationToken::new()).await
+}
+
+pub(crate) async fn database_connection_with_shutdown(
+    db_config: &DbConfig,
+    shutdown: &CancellationToken,
+) -> Result<DatabaseConnection, MegaError> {
     // Snowflake worker selection happens in Redis `init_connection` (env →
     // lease → hash) before `ensure_initialized`. Connecting here must not pin
     // worker_id(1) first. Callers that generate ids without Redis still go
     // through `id_generator::ensure_initialized` (hash/env fallback).
 
-    let conn = postgres_connection(db_config).await?;
-    Migrator::with_startup_lock(db_config, async {
+    let conn = crate::context::startup_stage(shutdown, postgres_connection(db_config)).await?;
+    Migrator::with_startup_lock(db_config, shutdown, async {
         apply_migrations(&conn, false).await?;
         ensure_queue_control_seed(&conn).await?;
         #[cfg(test)]
@@ -163,6 +171,74 @@ pub mod tests {
     use super::*;
 
     #[tokio::test]
+    async fn k8s_readiness_migration_lock_cancels_on_shutdown() {
+        use sea_orm::sqlx::{self, Connection, PgConnection};
+
+        use crate::context::{AppContext, bootstrap_monorepo};
+
+        let dir = tempfile::tempdir().unwrap();
+        let (db, _schema) = crate::jupiter::tests::test_blank_db_config(dir.path()).await;
+        let mut holder = PgConnection::connect(&db.db_url).await.unwrap();
+        sqlx::query("SELECT pg_advisory_lock(1297043025, 1229867350 # hashtext(current_schema()))")
+            .execute(&mut holder)
+            .await
+            .unwrap();
+        let mut config = crate::config::testing::isolated_config(dir.path());
+        config.database = db.clone();
+        let token = CancellationToken::new();
+        let startup = AppContext::new_with_shutdown(config.clone(), token.clone());
+        tokio::pin!(startup);
+        const WAITERS: &str =
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()
+            AND pg_backend_pid() = ANY(pg_blocking_pids(pid))";
+        tokio::select! {
+            _ = &mut startup => panic!("startup finished before reaching migration lock"),
+            _ = tokio::time::sleep(Duration::from_secs(10)) => panic!("service failed to reach migration lock"),
+            _ = async {
+                while sqlx::query_scalar::<_, i64>(WAITERS).fetch_one(&mut holder).await.unwrap() != 1 {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+            } => {}
+        }
+        token.cancel();
+        let result = tokio::time::timeout(Duration::from_secs(2), startup)
+            .await
+            .expect("cancellation wakes the waiter");
+        assert!(matches!(result, Err(e) if e.to_string().contains("startup cancelled")));
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while sqlx::query_scalar::<_, i64>(WAITERS)
+                .fetch_one(&mut holder)
+                .await
+                .unwrap()
+                != 0
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("no abandoned lock waiter");
+
+        config.database.acquire_timeout = 1;
+        let error = tokio::time::timeout(Duration::from_secs(10), bootstrap_monorepo(config))
+            .await
+            .expect("one-shot bounded wait")
+            .unwrap_err();
+        assert!(error.to_string().contains("migration lock wait timed out"));
+        let unchanged: bool = sqlx::query_scalar("SELECT to_regclass('seaql_migrations') IS NULL")
+            .fetch_one(&mut holder)
+            .await
+            .unwrap();
+        assert!(unchanged);
+        holder.close().await.unwrap();
+        database_connection(&db)
+            .await
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
     async fn k8s_readiness_migration_lock_schema_isolation() {
         use sea_orm::{
             ConnectionTrait,
@@ -199,7 +275,7 @@ pub mod tests {
             .append_pair("options", "-csearch_path=public");
         other.db_url = url.to_string();
         other.acquire_timeout = 1;
-        Migrator::with_startup_lock(&other, async { Ok(()) })
+        Migrator::with_startup_lock(&other, &CancellationToken::new(), async { Ok(()) })
             .await
             .expect("distinct schema key");
 
