@@ -58,7 +58,9 @@ mega2 --config /etc/mega2/config.toml config secret check redis.url \
 
 `rotate` 之后需重启消费该密钥的服务；新发生的解析与 `config validate --resolve-secrets` 立即用新值。
 
-**Vault 运维**（`config vault *`，均走 VaultBootstrap 加载，不启动服务）：`reset`（重建，破坏性，需 `--force`，旧 core key 自动备份）、`rekey`（重切 unseal shares，需 `--force`；注意只重切当前 KEK 的份额，旧份额集仍可解封，要使旧份额失效需完整 KEK rotation）、`backup <destination>`（导出 core key + `.meta.json`）、`restore <source>`（覆盖 core_key.json，需 `--force`，恢复后立即验证可解锁）。`--key-path` 缺省为标准 vault 数据目录下的 `core_key.json`。
+**Vault 运维**（`config vault *`，均走 VaultBootstrap 加载，不启动服务）：`reset`（重建，破坏性，需 `--force`，旧 core key 自动备份）、`rekey`（重切 unseal shares，需 `--force`；注意只重切当前 KEK 的份额，旧份额集仍可解封，要使旧份额失效需完整 KEK rotation）、`backup <destination>`（导出 core key + `.meta.json`）、`restore <source>`（覆盖 core_key.json，需 `--force`，恢复后立即验证可解锁）。
+
+**Vault 密钥路径**。完整配置与 Vault 最小引导配置都读取 `[vault]` 中的 `core_key_path`。建议使用绝对路径，避免服务和运维命令因工作目录不同而访问不同的密钥文件。空字符串或纯空白会被拒绝。支持 `--key-path` 的运维命令优先使用该参数，其次为 `MEGA_VAULT__CORE_KEY_PATH`、配置文件中的 `vault.core_key_path`，最后才是 `MEGA_BASE_DIR` 下的 `vault/core_key.json`。更改路径需要重启，不会自动迁移密钥。切换前核实密钥对应当前数据库，并同步更新所有副本。见[只读挂载示例](deployment.zh.md)。
 
 **[vault.audit]**：密钥读写审计，默认开启。`sink = "tracing"`（默认，`vault_audit` target，不可失败）或 `"file"`（追加式 JSONL、逐条 fsync，需配 `file_path`）；`fail_closed = true` 时审计落盘失败会使密钥操作本身失败（默认 false，fail-open）。审计记录只含操作、逻辑名、结果与调用方，**永不含密值**。
 
@@ -74,7 +76,7 @@ mega2 --config /etc/mega2/config.toml config secret check redis.url \
 - `notification.enabled`（notification 段快照整体热替换；enabled 翻转计入 applied）
 - `views.worker_interval_secs` / `batch_size` / `max_append_walk` / `sync_catch_up_commits` / `max_filters` / `max_concurrent_cold_starts` / `register_rate_per_token`
 
-**其余全部字段**（`database.*`、`redis.url`、`base_dir`、`monorepo.*`、`git.*`、`pack.*`、`lfs.*`、`blame.*`、`object_storage.*`、`oauth.*`、`storage_events.*`、`github_sync.*`、`views.enabled`、`views.allow_anonymous_register`、`buck` 上传限额、`vault.audit`、`cedar.enforcement`、`bot_auth.*` 等）变更只记入 `restart_required_fields`，日志可见，快照不更新——需重启进程生效。热加载不会把新密值写回快照，也不会在混合热字段重载中降级或改写运行态的 `cedar.enforcement` 与 `bot_auth` 快照，报告里也不出现密值。
+**其余全部字段**（`database.*`、`vault.core_key_path`、`redis.url`、`base_dir`、`monorepo.*`、`git.*`、`pack.*`、`lfs.*`、`blame.*`、`object_storage.*`、`oauth.*`、`storage_events.*`、`github_sync.*`、`views.enabled`、`views.allow_anonymous_register`、`buck` 上传限额、`vault.audit`、`cedar.enforcement`、`bot_auth.*` 等）变更只记入 `restart_required_fields`，日志可见，快照不更新——需重启进程生效。热加载不会把新密值写回快照，也不会在混合热字段重载中降级或改写运行态的 `cedar.enforcement` 与 `bot_auth` 快照，报告里也不出现密值。
 
 ## 4. 分区指南
 
@@ -107,7 +109,7 @@ mega2 --config /etc/mega2/config.toml config secret check redis.url \
 - **`[artifacts_gc]`**：无引用 artifact blob 的 GC（`enable` / `interval_secs` / `grace_secs` / `batch_limit`），默认关；运行中调参热加载，从关闭到开启需重启。
 - **`[views]`**：实验功能，用于确定性历史投影，默认关闭。`enabled = true` 要求 `monorepo.push_policy = "trunk"` 与 `monorepo.object_format = "sha1"`；字段与缺省值见 [`config/config.toml`](../config/config.toml)。
 - **`[notification]`**：`enabled` 全局开关（热加载）；可选 `[notification.webhook]` 出站通道（`url` 非密，`token_ref` 为 SecretRef）。行为与边界见 [`refactoring/notification.md`](./refactoring/notification.md)。
-- **`[vault.audit]`**：见第 2 节。
+- **`[vault]` / `[vault.audit]`**：见第 2 节。
 - **`[cedar]`**：`enforcement = "off" | "shadow" | "enforce"`（默认 off）。trunk 形态必须为 `off`。使用与 ACL 配置见 [Cedar 访问控制指南](./cedar-access-control.zh.md)，生产运维口径见 [`manual/authz.md`](./manual/authz.md)。
 - **`[git]`**：Git 协议与产品 API 写的认证。`push_auth`（省略 = OAuth/UserStorage 链，仅 review；`"token"` / `"none"` 要求 trunk）、`[[git.push_tokens]]`（name / token / paths，组件边界前缀授权，token 用 `${file:...}` 或 SecretRef）、`ssh_receive_pack`（storage-only 必须显式 `false`）、`anonymous_access`。完整语义见 [`deploy-trunk.md`](./deploy-trunk.md) §§2–4。
 - `[artifacts].enabled` 默认是 `true`。设置 `MEGA_ARTIFACTS__ENABLED=false` 并重启 Mega2，可关闭仓库制品 API 及其后台垃圾回收。已有对象和清单保留，已签发的对象存储 URL 按原有效期到期。

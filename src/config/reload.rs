@@ -682,6 +682,17 @@ fn collect_static_restart_fields(
     if current.artifacts.enabled != candidate.artifacts.enabled {
         report.restart_required_fields.push("artifacts.enabled");
     }
+    if current
+        .vault
+        .as_ref()
+        .and_then(|v| v.core_key_path.as_deref())
+        != candidate
+            .vault
+            .as_ref()
+            .and_then(|v| v.core_key_path.as_deref())
+    {
+        report.restart_required_fields.push("vault.core_key_path");
+    }
     if current.base_dir != candidate.base_dir {
         report.restart_required_fields.push("base_dir");
     }
@@ -1430,6 +1441,28 @@ mod tests {
             snapshot.database.db_url,
             "postgres://localhost:5432/current"
         );
+    }
+
+    #[test]
+    fn k8s_readiness_core_key_path_restart_required() {
+        let root = tempfile::tempdir().unwrap();
+        for (old, new) in [(None, Some("a")), (Some("a"), Some("b")), (Some("a"), None)] {
+            let mut current = isolated_config(root.path());
+            current.vault = old.map(|path| crate::config::VaultConfig {
+                core_key_path: Some(path.into()),
+                ..Default::default()
+            });
+            let mut next = current.clone();
+            next.vault = new.map(|path| crate::config::VaultConfig {
+                core_key_path: Some(path.into()),
+                ..Default::default()
+            });
+            let handle = ConfigHandle::new(current.clone());
+            let report = handle.reload(next).unwrap();
+            assert_eq!(report.restart_required_fields, vec!["vault.core_key_path"]);
+            assert!(!report.applied());
+            assert_eq!(handle.snapshot().unwrap().vault, current.vault);
+        }
     }
 
     #[test]

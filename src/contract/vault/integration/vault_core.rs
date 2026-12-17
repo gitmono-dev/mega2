@@ -33,7 +33,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     common::errors::{MegaError, VaultError, VaultResult},
-    config::{DbConfig, VaultAuditConfig, mega_base},
+    config::{DbConfig, VaultAuditConfig, VaultConfig, mega_base},
     contract::vault::integration::{
         jupiter_backend::JupiterBackend, readonly_backend::ReadonlyBackend,
     },
@@ -657,6 +657,12 @@ async fn with_bootstrap_lock<T>(
 impl VaultCore {
     pub fn default_key_path() -> PathBuf {
         mega_base().join("vault").join(CORE_KEY_FILE)
+    }
+
+    pub fn resolve_key_path(vault: Option<&VaultConfig>) -> PathBuf {
+        vault
+            .and_then(|v| v.core_key_path.clone())
+            .unwrap_or_else(Self::default_key_path)
     }
 
     pub async fn new(ctx: Storage) -> VaultResult<Self> {

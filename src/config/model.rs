@@ -806,6 +806,8 @@ pub struct StorageEventsTargetConfig {
 #[derive(Deserialize, Debug, Clone)]
 pub struct VaultBootstrapConfig {
     pub database: DbConfig,
+    #[serde(default)]
+    pub vault: VaultConfig,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -1132,12 +1134,21 @@ impl Default for NotificationConfig {
     }
 }
 
-/// Vault runtime settings (docs/vault.md stage H). Currently scopes the
-/// secret-access audit; bootstrap material is not configured here.
+/// Vault key location and secret-access auditing.
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct VaultConfig {
+    #[serde(default, deserialize_with = "deserialize_core_key_path")]
+    pub core_key_path: Option<PathBuf>,
     #[serde(default)]
     pub audit: VaultAuditConfig,
+}
+
+fn deserialize_core_key_path<'de, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<PathBuf>, D::Error> {
+    let path = Option::<PathBuf>::deserialize(deserializer)?;
+    super::validate::validate_core_key_path(path.as_deref()).map_err(serde::de::Error::custom)?;
+    Ok(path)
 }
 
 /// OAuth / browser-facing HTTP settings.
@@ -1814,6 +1825,55 @@ mod tests {
     use git_internal::hash::HashKind;
 
     use super::{MonoConfig, MonoObjectFormat};
+
+    #[test]
+    fn k8s_readiness_core_key_path_env_override() {
+        use std::path::Path;
+
+        use crate::{
+            config::{
+                Config,
+                testing::{EnvVarGuard, env_lock},
+            },
+            contract::vault::integration::vault_core::VaultCore,
+        };
+
+        let lock = env_lock();
+        let _clear = EnvVarGuard::remove(&lock, "MEGA_VAULT__CORE_KEY_PATH");
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("base.toml");
+        let profile = tmp.path().join("profile.toml");
+        let template = include_str!("../../config/config-review.toml");
+        std::fs::write(&base, template).unwrap();
+        let path = base.to_str().unwrap();
+        let defaults = Config::load_vault_bootstrap(path).unwrap();
+        assert_eq!(
+            VaultCore::resolve_key_path(None),
+            VaultCore::default_key_path()
+        );
+        assert_eq!(
+            VaultCore::resolve_key_path(Some(&defaults.vault)),
+            VaultCore::default_key_path()
+        );
+        std::fs::write(&profile, "[vault]\ncore_key_path = '/profile/key.json'\n").unwrap();
+        let loaded = Config::load_vault_bootstrap_with_profile(path, Some(&profile)).unwrap();
+        assert_eq!(
+            VaultCore::resolve_key_path(Some(&loaded.vault)),
+            Path::new("/profile/key.json")
+        );
+        let value = "/mounted/secret/core_key.json";
+        let _env = EnvVarGuard::set(&lock, "MEGA_VAULT__CORE_KEY_PATH", value);
+        let bootstrap = Config::load_vault_bootstrap_with_profile(path, Some(&profile)).unwrap();
+        let full = Config::new_with_profile(path, Some(&profile)).unwrap();
+        assert_eq!(
+            bootstrap.vault.core_key_path.as_deref(),
+            Some(Path::new(value))
+        );
+        assert_eq!(
+            VaultCore::resolve_key_path(full.vault.as_ref()),
+            Path::new(value)
+        );
+    }
 
     #[test]
     fn k8s_readiness_auto_migrate_defaults_true() {

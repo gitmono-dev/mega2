@@ -311,6 +311,10 @@ enabled = true
 # url = "https://hooks.example.com/notify"
 # token_ref = "vault://secret/config/<profile>/notification/webhook/token#value"
 
+# [vault]
+# Override with MEGA_VAULT__CORE_KEY_PATH. Changes require a restart.
+# core_key_path = "/var/lib/mega2/vault/core_key.json"
+
 [vault.audit]
 # Secret-access auditing (docs/vault.md stage H). When enabled (the default),
 # VaultCore emits one record per secret read/write/delete with the operation,

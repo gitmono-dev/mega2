@@ -607,9 +607,18 @@ fn validate_cors_origin(origin: &str) -> Result<(), MegaError> {
     Ok(())
 }
 
+pub(super) fn validate_core_key_path(path: Option<&std::path::Path>) -> Result<(), &'static str> {
+    if path.is_some_and(|p| p.as_os_str().to_string_lossy().trim().is_empty()) {
+        return Err("vault.core_key_path must not be blank");
+    }
+    Ok(())
+}
+
 /// Validate `[vault]` settings (docs/vault.md stage H): the audit sink must be a
 /// supported value, and a `file` sink requires a non-empty `file_path`.
 pub(crate) fn validate_vault_config(config: &VaultConfig) -> Result<(), MegaError> {
+    validate_core_key_path(config.core_key_path.as_deref())
+        .map_err(|message| MegaError::Other(message.to_owned()))?;
     let audit = &config.audit;
     if !VAULT_AUDIT_SINKS.contains(&audit.sink.as_str()) {
         return Err(MegaError::Other(format!(
@@ -2571,7 +2580,7 @@ pub(crate) fn known_fields(path: &str) -> Option<&'static [&'static str]> {
         ]),
         "notification" => Some(&["enabled", "webhook"]),
         "notification.webhook" => Some(&["enabled", "url", "token_ref"]),
-        "vault" => Some(&["audit"]),
+        "vault" => Some(&["audit", "core_key_path"]),
         "vault.audit" => Some(&["enabled", "sink", "file_path", "fail_closed"]),
         // Strongly-typed OAuth / website session settings (OAuthConfig).
         "oauth" => Some(&[
@@ -3395,9 +3404,29 @@ mod tests {
     }
 
     #[test]
+    fn k8s_readiness_core_key_path_rejects_blank() {
+        assert!(known_fields("vault").unwrap().contains(&"core_key_path"));
+        for value in ["", " ", "\t\n", "\u{3000}"] {
+            let mut config = valid_config();
+            config.vault = Some(VaultConfig {
+                core_key_path: Some(value.into()),
+                ..Default::default()
+            });
+            let error = config.validate().unwrap_err();
+            assert!(error.to_string().contains("vault.core_key_path"));
+        }
+        let valid = VaultConfig {
+            core_key_path: Some("dir with spaces/key".into()),
+            ..Default::default()
+        };
+        validate_vault_config(&valid).unwrap();
+    }
+
+    #[test]
     fn config_validate_rejects_unsupported_vault_audit_sink() {
         let mut config = valid_config();
         config.vault = Some(crate::config::VaultConfig {
+            core_key_path: None,
             audit: crate::config::VaultAuditConfig {
                 sink: "syslog".to_string(),
                 ..Default::default()
@@ -3414,6 +3443,7 @@ mod tests {
     fn config_validate_rejects_file_audit_sink_without_path() {
         let mut config = valid_config();
         config.vault = Some(crate::config::VaultConfig {
+            core_key_path: None,
             audit: crate::config::VaultAuditConfig {
                 sink: "file".to_string(),
                 file_path: None,
@@ -3431,6 +3461,7 @@ mod tests {
     fn config_validate_accepts_file_audit_sink_with_path() {
         let mut config = valid_config();
         config.vault = Some(crate::config::VaultConfig {
+            core_key_path: None,
             audit: crate::config::VaultAuditConfig {
                 sink: "file".to_string(),
                 file_path: Some(std::path::PathBuf::from("/var/log/mega2/vault-audit.jsonl")),

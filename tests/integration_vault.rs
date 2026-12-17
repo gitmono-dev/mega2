@@ -1722,3 +1722,26 @@ fn k8s_readiness_legacy_db_missing_core_key() {
 fn k8s_readiness_kubelet_0440_mount() {
     bootstrap_recovery::kubelet_mount();
 }
+
+#[test]
+fn k8s_readiness_core_key_path_validation() {
+    let dir = tempfile::tempdir().unwrap();
+    let config = dir.path().join("config.toml");
+    common::write_full_config(&config);
+    for value in ["", "  ", "/test/nonexistent/core_key.json"] {
+        let mut cmd = isolated_command(dir.path(), dir.path(), dir.path());
+        cmd.arg("--config")
+            .arg(&config)
+            .args(["config", "validate", "--deny-warnings"])
+            .env("MEGA_VAULT__CORE_KEY_PATH", value);
+        let output = run(cmd);
+        if value.trim().is_empty() {
+            assert!(!output.status.success());
+            assert!(String::from_utf8_lossy(&output.stderr).contains("vault.core_key_path"));
+        } else {
+            assert_success(&output);
+            assert!(!String::from_utf8_lossy(&output.stdout).contains(value));
+            assert!(!String::from_utf8_lossy(&output.stderr).contains(value));
+        }
+    }
+}
