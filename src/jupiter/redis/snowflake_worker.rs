@@ -209,7 +209,47 @@ fn binding(id: &str) -> String {
     format!("mega2:snowflake:generation:{id}")
 }
 
-pub(super) async fn register_empty(url: &str, id: &str) -> Result<Uuid, MegaError> {
+pub(super) fn history_bound_required() -> MegaError {
+    MegaError::Other("snowflake_history_bound_required".to_owned())
+}
+
+async fn registration(
+    conn: &mut MultiplexedConnection,
+    run_id: &str,
+    id: &str,
+    mode: &str,
+) -> Result<String, MegaError> {
+    let mut cmd = redis::cmd("EVAL");
+    cmd.arg(REGISTER_EMPTY)
+        .arg(3)
+        .arg(HWM)
+        .arg(marker(id))
+        .arg(binding(id))
+        .arg(run_id)
+        .arg(Uuid::new_v4().to_string())
+        .arg(MAX_TICK)
+        .arg(SLOT_KEY_PREFIX)
+        .arg(mode);
+    timeout(IO_TIMEOUT, cmd.query_async(conn))
+        .await
+        .map_err(|_| unavailable())?
+        .map_err(|e| match (mode, e.code()) {
+            ("auto", _) => admission_error(Some(id), e),
+            (_, Some("SNOWFLAKE_LEGACY")) => MegaError::Other(
+                "legacy_lease: stop legacy writers and wait for their leases to expire".to_owned(),
+            ),
+            (_, Some("SNOWFLAKE_GENERATION" | "SNOWFLAKE_METADATA" | "WRONGTYPE")) => {
+                history_bound_required()
+            }
+            _ => unavailable(),
+        })
+}
+
+pub(super) async fn register_empty(
+    url: &str,
+    id: &str,
+    confirm: Option<&sea_orm::DatabaseConnection>,
+) -> Result<Uuid, MegaError> {
     if id.len() != 64
         || !id
             .bytes()
@@ -218,25 +258,43 @@ pub(super) async fn register_empty(url: &str, id: &str) -> Result<Uuid, MegaErro
         return Err(unavailable());
     }
     let client = Client::open(url).map_err(|_| unavailable())?;
-    timeout(IO_TIMEOUT, async {
-        let (mut conn, run_id) = Session::connect(&client).await?;
-        let generation: String = redis::cmd("EVAL")
-            .arg(REGISTER_EMPTY)
-            .arg(3)
-            .arg(HWM)
-            .arg(marker(id))
-            .arg(binding(id))
-            .arg(run_id)
-            .arg(Uuid::new_v4().to_string())
-            .arg(MAX_TICK)
-            .arg(SLOT_KEY_PREFIX)
-            .query_async(&mut conn)
+    let budget = if confirm.is_some() {
+        IO_TIMEOUT * 5
+    } else {
+        IO_TIMEOUT
+    };
+    timeout(budget, register_with_client(&client, id, confirm))
+        .await
+        .map_err(|_| unavailable())?
+}
+
+async fn register_with_client(
+    client: &Client,
+    id: &str,
+    confirm: Option<&sea_orm::DatabaseConnection>,
+) -> Result<Uuid, MegaError> {
+    let (mut conn, run_id) = timeout(IO_TIMEOUT, Session::connect(client))
+        .await
+        .map_err(|_| unavailable())??;
+    let inspection;
+    let mode = if let Some(db) = confirm {
+        inspection = registration(&mut conn, &run_id, id, "inspect").await?;
+        let Some(expected) = inspection.strip_prefix("unbound:") else {
+            return Uuid::parse_str(&inspection).map_err(|_| history_bound_required());
+        };
+        if timeout(IO_TIMEOUT * 2, super::has_business_data(db))
             .await
-            .map_err(|e| admission_error(Some(id), e))?;
-        Uuid::parse_str(&generation).map_err(|_| unavailable())
-    })
-    .await
-    .map_err(|_| unavailable())?
+            .map_err(|_| history_bound_required())?
+            .map_err(|_| history_bound_required())?
+        {
+            return Err(history_bound_required());
+        }
+        expected
+    } else {
+        "auto"
+    };
+    let generation = registration(&mut conn, &run_id, id, mode).await?;
+    Uuid::parse_str(&generation).map_err(|_| unavailable())
 }
 
 // Redis scripts do not roll back errors. Validate the whole domain before
@@ -278,12 +336,20 @@ for i=0,63 do
     if existing then
         local value = redis.call('HGET', h, tostring(i))
         if not value or #value > 15 or not string.match(value, '^%d+$') or tonumber(value) > limit then
-            return redis.error_reply('snowflake_metadata')
+            return redis.error_reply('SNOWFLAKE_METADATA rejected')
         end
     else
         fields[#fields+1] = tostring(i)
         fields[#fields+1] = '0'
     end
+end
+local state = existing and generation or 'new'
+if ARGV[5] == 'inspect' then
+    if version then return generation end
+    return 'unbound:'..state
+end
+if ARGV[5] ~= 'auto' and ARGV[5] ~= state then
+    return redis.error_reply('SNOWFLAKE_GENERATION rejected')
 end
 if not existing then redis.call('HSET', h, unpack(fields)) end
 if not version then redis.call('MSET', binding, generation, marker, 'v2') end
@@ -1171,6 +1237,227 @@ pub(crate) mod tests {
         conn: &mut ConnectionManager,
     ) -> std::collections::BTreeMap<String, String> {
         conn.hgetall(HWM).await.unwrap()
+    }
+
+    struct Cutover {
+        db: sea_orm::DatabaseConnection,
+        config: crate::config::RedisConfig,
+        conn: ConnectionManager,
+        server: PrivateRedis,
+    }
+
+    impl Cutover {
+        async fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let db = crate::jupiter::tests::migrated_trace_test_db(dir.path()).await;
+            let server = PrivateRedis::start();
+            let config = crate::config::RedisConfig {
+                url: server.url.clone(),
+            };
+            Self {
+                db,
+                config,
+                conn: server.connection().await,
+                server,
+            }
+        }
+
+        async fn confirm(&self) -> Result<Uuid, MegaError> {
+            empty_context()
+                .confirm_cutover(&self.db, &self.config)
+                .await
+        }
+
+        async fn execute(&self, sql: &'static str) {
+            sea_orm::sqlx::query(sql)
+                .execute(self.db.get_postgres_connection_pool())
+                .await
+                .unwrap();
+        }
+
+        async fn add_repo(&self) {
+            self.execute(
+                "INSERT INTO git_repo (id, repo_path, repo_name, created_at, updated_at)
+                VALUES (1, '/x', 'x', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
+            )
+            .await;
+        }
+
+        async fn requires_history(&self) {
+            let error = self.confirm().await.unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("snowflake_history_bound_required"),
+                "{error}"
+            );
+        }
+
+        async fn assert_unbound(&mut self) {
+            let db = empty_context();
+            assert!(!self.conn.exists::<_, bool>(marker(&db.id)).await.unwrap());
+            assert!(!self.conn.exists::<_, bool>(binding(&db.id)).await.unwrap());
+        }
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_snowflake_confirm_empty() {
+        let mut case = Cutover::new().await;
+        let tables: Vec<String> = sea_orm::sqlx::query_scalar(
+            "SELECT tablename::text FROM pg_catalog.pg_tables WHERE schemaname = current_schema()",
+        )
+        .fetch_all(case.db.get_postgres_connection_pool())
+        .await
+        .unwrap();
+        let mut inventory = super::super::BUSINESS_TABLES
+            .split_ascii_whitespace()
+            .collect::<Vec<_>>();
+        inventory.extend([
+            "mst2_metadata_namespace",
+            "mst2_metadata_storage_scope",
+            "mst2_qualified_family_policy",
+            "notification_event_types",
+            "queue_control",
+            "seaql_migrations",
+            "trace_storage_state",
+            "vault",
+            "vault_create_once",
+        ]);
+        inventory.sort_unstable();
+        let mut actual = tables;
+        actual.sort_unstable();
+        assert_eq!(inventory, actual);
+        let seeds: Vec<i64> = sea_orm::sqlx::query_scalar(
+            "SELECT ARRAY[
+                (SELECT count(*) FROM mst2_metadata_namespace),
+                (SELECT count(*) FROM mst2_metadata_storage_scope),
+                (SELECT count(*) FROM mst2_qualified_family_policy),
+                (SELECT count(*) FROM notification_event_types),
+                (SELECT count(*) FROM queue_control),
+                (SELECT count(*) FROM trace_storage_state),
+                (SELECT count(*) FROM vault),
+                (SELECT count(*) FROM vault_create_once),
+                (SELECT count(*) FROM seaql_migrations)
+            ]",
+        )
+        .fetch_one(case.db.get_postgres_connection_pool())
+        .await
+        .unwrap();
+        assert_eq!(&seeds[..8], &[2, 1, 1, 3, 1, 1, 0, 0]);
+        assert!(seeds[8] > 0);
+        let generation = case.confirm().await.unwrap().to_string();
+        let id = empty_context().id;
+        assert_eq!(
+            case.conn.get::<_, String>(binding(&id)).await.unwrap(),
+            generation
+        );
+        assert_eq!(case.conn.get::<_, String>(marker(&id)).await.unwrap(), "v2");
+        let fields = domain_fields(&mut case.conn).await;
+        assert_eq!(fields.len(), 66);
+        assert_eq!(fields["run_id"].len(), 40);
+        for slot in 0..64 {
+            assert_eq!(fields[&slot.to_string()], "0");
+        }
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_snowflake_confirm_legacy() {
+        let mut case = Cutover::new().await;
+        let key = format!("{SLOT_KEY_PREFIX}48");
+        let _: () = case.conn.set(&key, "old").await.unwrap();
+        assert!(
+            case.confirm()
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("legacy_lease")
+        );
+        assert_eq!(case.conn.get::<_, String>(&key).await.unwrap(), "old");
+        assert!(!case.conn.exists::<_, bool>(HWM).await.unwrap());
+        case.assert_unbound().await;
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_snowflake_confirm_history() {
+        let mut case = Cutover::new().await;
+        case.add_repo().await;
+        case.requires_history().await;
+        assert!(!case.conn.exists::<_, bool>(HWM).await.unwrap());
+        case.assert_unbound().await;
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_snowflake_confirm_query_error() {
+        let mut case = Cutover::new().await;
+        case.execute("ALTER TABLE mega_commit RENAME TO missing_commit")
+            .await;
+        case.requires_history().await;
+        assert!(!case.conn.exists::<_, bool>(HWM).await.unwrap());
+        case.assert_unbound().await;
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_snowflake_confirm_damaged() {
+        let mut case = Cutover::new().await;
+        let generation = case.confirm().await.unwrap().to_string();
+        let _: () = case.conn.hdel(HWM, 63).await.unwrap();
+        let before = domain_fields(&mut case.conn).await;
+        case.requires_history().await;
+        assert_eq!(domain_fields(&mut case.conn).await, before);
+        let id = empty_context().id;
+        assert_eq!(
+            case.conn.get::<_, String>(binding(&id)).await.unwrap(),
+            generation
+        );
+        assert_eq!(case.conn.get::<_, String>(marker(&id)).await.unwrap(), "v2");
+        let (mut socket, run_id) = Session::connect(&case.server.client()).await.unwrap();
+        drop(case.server);
+        let error = registration(&mut socket, &run_id, &id, "inspect")
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), unavailable().to_string());
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_snowflake_confirm_healthy() {
+        let mut case = Cutover::new().await;
+        let generation = case.confirm().await.unwrap();
+        case.add_repo().await;
+        let key = format!("{SLOT_KEY_PREFIX}48");
+        let token = format!("v2:{}", Uuid::new_v4());
+        let _: () = case.conn.pset_ex(&key, &token, SLOT_TTL_MS).await.unwrap();
+        let _: () = case.conn.hset(HWM, 48, MAX_TICK).await.unwrap();
+        let before = domain_fields(&mut case.conn).await;
+        assert_eq!(case.confirm().await.unwrap(), generation);
+        assert_eq!(domain_fields(&mut case.conn).await, before);
+        assert_eq!(case.conn.get::<_, String>(&key).await.unwrap(), token);
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_snowflake_confirm_generation() {
+        let mut case = Cutover::new().await;
+        case.server.initialize().await;
+        let before = domain_fields(&mut case.conn).await;
+        let generation = case.confirm().await.unwrap().to_string();
+        let id = empty_context().id;
+        assert_eq!(before["generation"], generation);
+        assert_eq!(
+            case.conn.get::<_, String>(binding(&id)).await.unwrap(),
+            generation
+        );
+        assert_eq!(case.conn.get::<_, String>(marker(&id)).await.unwrap(), "v2");
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_snowflake_confirm_unchanged() {
+        let mut case = Cutover::new().await;
+        case.server.initialize().await;
+        let _: () = case.conn.hset(HWM, 2, 1234).await.unwrap();
+        let before = domain_fields(&mut case.conn).await;
+        case.add_repo().await;
+        case.requires_history().await;
+        case.assert_unbound().await;
+        assert_eq!(domain_fields(&mut case.conn).await, before);
     }
 
     #[tokio::test]

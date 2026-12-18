@@ -2,6 +2,7 @@ pub mod lock;
 pub mod snowflake_worker;
 
 pub use ::redis::{AsyncCommands, aio::ConnectionManager};
+use sea_orm::{ConnectionTrait, DatabaseConnection, DbBackend, DbErr, Statement, TransactionTrait};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -35,6 +36,15 @@ pub(crate) fn init_connection_calls_for(url: &str) -> usize {
         .unwrap_or(0)
 }
 
+fn ensure_redis_crypto_provider() {
+    if rustls::crypto::ring::default_provider()
+        .install_default()
+        .is_err()
+    {
+        tracing::debug!("rustls crypto provider was already installed before Redis initialization");
+    }
+}
+
 /// Initializes a Redis multiplexed asynchronous connection from the given configuration.
 ///
 /// # Arguments
@@ -53,12 +63,7 @@ pub async fn init_connection(config: &RedisConfig) -> Result<ConnectionManager, 
         ));
     }
 
-    if rustls::crypto::ring::default_provider()
-        .install_default()
-        .is_err()
-    {
-        tracing::debug!("rustls crypto provider was already installed before Redis initialization");
-    }
+    ensure_redis_crypto_provider();
 
     let redis_url = redact_redis_url(&config.url);
     let client = ::redis::Client::open(config.url.as_str())
@@ -73,11 +78,9 @@ pub async fn init_connection(config: &RedisConfig) -> Result<ConnectionManager, 
 /// Identify the migrated catalog without including credentials or DSN options.
 /// Keep this encoding in one place for runtime admission, cutover and fixtures.
 pub async fn snowflake_db_id(
-    db: &sea_orm::DatabaseConnection,
+    db: &DatabaseConnection,
     config: &crate::config::DbConfig,
 ) -> Result<String, MegaError> {
-    use sea_orm::{ConnectionTrait, DbBackend, Statement};
-
     let invalid = || MegaError::Other("Snowflake database identity unavailable".into());
     // Match sqlx-postgres PgConnectOptions::new_without_pgpass.
     let default_port = std::env::var("PGPORT")
@@ -156,6 +159,74 @@ fn catalog_digest(fields: [&str; 7]) -> String {
     hex::encode(digest.finalize())
 }
 
+// Keep this list in sync with the migrated schema. See the exclusions in
+// k8s_readiness_snowflake_confirm_empty and docs/refactoring/integration.md.
+const BUSINESS_TABLES: &str = "
+access_token agent_capture_access_audit agent_capture_blob agent_capture_blob_ref
+agent_capture_checkpoint agent_capture_deletion_ledger agent_capture_event agent_capture_file_op
+agent_capture_ingest_receipt agent_capture_session agent_capture_source_stream
+agent_capture_stream_blob agent_capture_tombstone artifact_objects artifact_set_files
+artifact_sets audit_logs authz_notify_outbox blob_paths buck_session buck_session_file
+check_result ci_callback_nonces cl_webhook_outbox commit_auths git_blob git_commit git_repo
+git_tag git_tree github_sync_cursor github_sync_intent github_sync_outbox gpg_key import_refs
+import_repo_cleanups issue_cl_references lfs_locks lfs_objects media_entry media_session
+media_task mega2_admission_publish mega2_volume_reading mega_blob mega_cl mega_cl_commits
+mega_commit mega_conversation mega_group mega_group_member mega_ref_tombstones mega_refs
+mega_resource_permission mega_tag mega_tree mega_view mega_view_commit_map mega_view_filter
+mega_view_object mega_view_object_ref mega_view_register_log mega_view_root_chain
+mega_view_root_chain_scan mega_webhook mega_webhook_delivery mega_webhook_event_type
+mst2_chunk_map mst2_chunk_map_gc mst2_chunk_map_leaf mst2_chunk_map_lifetime mst2_chunk_map_node
+mst2_chunk_map_source mst2_chunk_reader mst2_chunk_receipt_generation
+mst2_generic_session_storage_binding mst2_lease_storage_route mst2_metadata_current
+mst2_metadata_gc_op mst2_metadata_graph_edge mst2_metadata_graph_node mst2_metadata_graph_root
+mst2_metadata_install_seal mst2_metadata_lifetime mst2_metadata_payload mst2_metadata_prepare
+mst2_metadata_prepare_page mst2_namespace_seq mst2_native_head mst2_native_publication
+mst2_publication mst2_publication_outbox mst2_queue_noop_receipt mst2_retention_edge
+mst2_retention_gc_op mst2_retention_node mst2_retention_root mst2_rooted_source_tree_revision
+mst2_snapshot_context mst2_snapshot_lease mst2_snapshot_storage_route mst2_verified_object
+oci_blob_ref oci_manifest oci_tag oci_upload path_check_configs push_queue ssh_keys
+trace_checkpoint trace_code_link trace_credential_binding trace_fragment
+trace_fragment_membership trace_git_object trace_ingest_attempt trace_legacy_purge
+trace_legacy_purge_item trace_legacy_writer_fence trace_object trace_principal trace_ref_update
+trace_resource trace_session trace_stream trace_target trace_typed_admission
+trace_typed_import_cursor trace_typed_recovery trace_typed_reservation
+user_notification_preferences user_notification_settings
+";
+
+async fn has_business_data(db: &DatabaseConnection) -> Result<bool, DbErr> {
+    let tx = db.begin().await?;
+    tx.execute_unprepared("SET LOCAL lock_timeout = '2s'")
+        .await?;
+    tx.execute_unprepared("SET LOCAL statement_timeout = '4s'")
+        .await?;
+    tx.execute_unprepared("SET LOCAL row_security = off")
+        .await?;
+    let missing = || DbErr::RecordNotFound("Snowflake history unavailable".to_owned());
+    let schema: String = tx
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            "SELECT pg_catalog.quote_ident(current_schema())",
+        ))
+        .await?
+        .ok_or_else(missing)?
+        .try_get_by_index(0)?;
+    let checks = BUSINESS_TABLES
+        .split_ascii_whitespace()
+        .map(|table| format!(r#"EXISTS (SELECT 1 FROM {schema}."{table}")"#))
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let found = tx
+        .query_one_raw(Statement::from_string(
+            DbBackend::Postgres,
+            format!("SELECT {checks}"),
+        ))
+        .await?
+        .ok_or_else(missing)?
+        .try_get_by_index(0)?;
+    tx.commit().await?;
+    Ok(found)
+}
+
 pub(crate) struct DbSnowflakeContext {
     pub(crate) id: String,
     pub(crate) was_fresh_before_migrate: bool,
@@ -165,11 +236,22 @@ pub(crate) struct DbSnowflakeContext {
 impl DbSnowflakeContext {
     /// The caller must have established that this database has no issuance history.
     pub(crate) async fn register_empty(&self, redis_url: &str) -> Result<uuid::Uuid, MegaError> {
-        snowflake_worker::register_empty(redis_url, &self.id).await
+        snowflake_worker::register_empty(redis_url, &self.id, None).await
+    }
+
+    /// Requires offline confirmation of zero issuance history for an unbound database.
+    pub(crate) async fn confirm_cutover(
+        &self,
+        db: &DatabaseConnection,
+        config: &RedisConfig,
+    ) -> Result<uuid::Uuid, MegaError> {
+        crate::config::validate::validate_redis_url_literal("redis.url", &config.url)?;
+        ensure_redis_crypto_provider();
+        snowflake_worker::register_empty(&config.url, &self.id, Some(db)).await
     }
 
     pub(crate) async fn existing(
-        db: &sea_orm::DatabaseConnection,
+        db: &DatabaseConnection,
         config: &crate::config::DbConfig,
     ) -> Result<Self, MegaError> {
         Ok(Self {

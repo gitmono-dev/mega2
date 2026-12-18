@@ -85,7 +85,7 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-65 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-61 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
@@ -100,6 +100,7 @@
 | `2026-12-17 22:56:59 UTC` | R67 双审修订（`v0.68`） | KRD-31 拆出 KRD-65 配置校验，KRD-61、62 分别拆出 KRD-66、67 命令行。修正交接与发布复核、测试矩阵、依赖、分组、风险、手册及账本。 | KRD-31 → 65，61 → 66，62 → 67 | 双仓计划与五份账本 |
 | `2026-12-17 22:36:15 UTC` | R66 双审修订（`v0.67`） | KRD-31 分拆为自动登记、显式确认、停机恢复、同代加入、操作手册。KRD-17 校验封签后治理链和真实 KUI-12，三方对照原外部摘要。 | KRD-31 → 61..64 | 两计划与五账本，保留已签名成员 |
 | `2026-12-17 22:16:38 UTC` | KRD-56 后 ER-03 复核修订（`v0.66`） | KRD-31 同一命令的参数与配置传递补入分发文件，核对已封签 KUI-28 之后的纯计划签名续接。 | 60 + 37 卡不变 | 双仓 M0 和五份账本 |
+| `2026-12-18 04:43:15 UTC` | KRD-61 本地验收 | 存储层零历史确认与健康重入。 | KRD-61 | 实施证据、状态与索引 |
 | `2026-12-18 03:27:37 UTC` | KRD-65 本地验收 | 配置校验识别 Snowflake 运行时变量。 | KRD-65 | 实施证据、状态与索引 |
 | `2026-12-18 03:02:27 UTC` | KRD-68 本地验收 | 首次迁移后的服务自动准入。 | KRD-68 | 实施证据、状态与索引 |
 | `2026-12-18 01:49:23 UTC` | KRD-31 本地验收 | 新域创建与健康域登记存储契约。 | KRD-31 | 实施证据、状态与索引 |
@@ -4573,7 +4574,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 自 `KRD-31` 拆出。实现供命令调用的 crate 内部存储操作，接收已迁移的连接、Redis 配置与 KRD-26 数据库身份。复用 KRD-31 唯一原语，返回实际绑定代号。允许完整同代且健康的本库只读重入（即使已有业务数据），不得重置上界。仅无有效绑定时判别历史。未绑定且发现业务数据、无法证明零历史或需要恢复时拒绝新建并返回 `snowflake_history_bound_required`。仅在首次真实迁移或运维确认从未发生签发的预迁移空业务库才可初始化零历史，完整创建 64 槽、run_id、随机代号并绑定该库代号与 v2。运维确认由显式 --confirm-snowflake-cutover 表达，核实部署外的创建和变更工单（含命名空间、脱敏 db_id、创建时间、签发历史与责任人），文档列为调用前提；不依赖 Redis 自证新旧，不新增隐式记录或 schema。没有可核实记录按已有历史处理。命令对已有业务数据执行拒绝零历史的额外机器保护（按 mono 提交、用户、仓库及业务 ID 表清单查询 EXISTS，将空库初始化的固定种子行逐表列明，查询失败拒绝），避免旧库误传普通确认。对完整域、租约和代号的判断在同一 Redis 连接原子复核。拆出 `KRD-66` 负责命令入口和进程夹具。本卡只交付可独立验证的 storage 接口，不暴露 CLI。
 
@@ -4587,25 +4588,25 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Acceptance criteria:**
 
-- [ ] 零历史登记新库
-- [ ] 普通确认拒绝旧租约
-- [ ] 未绑定且有业务数据时拒绝
-- [ ] 业务表查询失败时拒绝
-- [ ] 损坏分配域拒绝普通确认
-- [ ] 已绑定的健康库重入不重置上界
-- [ ] 返回的代号与实际绑定一致
-- [ ] 拒绝历史时不写入元数据
+- [x] 零历史登记新库
+- [x] 普通确认拒绝旧租约
+- [x] 未绑定且有业务数据时拒绝
+- [x] 业务表查询失败时拒绝
+- [x] 损坏分配域拒绝普通确认
+- [x] 已绑定的健康库重入不重置上界
+- [x] 返回的代号与实际绑定一致
+- [x] 拒绝历史时不写入元数据
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_confirm_empty -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_confirm_legacy -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_confirm_history -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_confirm_query_error -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_confirm_damaged -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_confirm_healthy -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_confirm_generation -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_confirm_unchanged -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_confirm_empty -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_confirm_legacy -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_confirm_history -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_confirm_query_error -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_confirm_damaged -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_confirm_healthy -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_confirm_generation -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_confirm_unchanged -- --exact` `(new)`
 
 使用真实隔离 Redis 及项目 PostgreSQL 测试库，覆盖未登记的旧版固定 worker、损坏域、合法活动租约和已有业务的同代重入。 每条测试命令必须命中指定用例并通过。
 
@@ -34456,6 +34457,8 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-61（2026-12-18 04:43:15 UTC，`CARD_BASE=24aaed22f07921c73aa4f53f32d1a39ee7cf6183`）。已核对 KRD-65 父链、签名头与末尾 DCO，回填其 SHA。迁移空库实测 141 张表，以清单对照隔离 schema，132 张业务表逐表 EXISTS，另列 7 张种子/状态表与 2 张密钥表。内部 confirm_cutover 只接受已解析地址，先在原连接只读检查，已绑定健康库不查业务历史、不写元数据。未绑定须停写并从外部工单核实零签发，业务数据及查询失败均拒绝，创建前同连接原子重验代号、域与租约。真实独立 Redis 与 PostgreSQL 测试覆盖空库 64 槽、旧固定租约、仓库数据、缺表、损坏域、健康带数据及活动租约重入、代号一致、拒绝不改上界。docs/refactoring/integration.md 同步存储前提、例外清单、拒绝与回退，链接通过。本卡未开放命令。修复编译及夹具冗余字段后全套重验，逐条 8/8 命中，另跑 CLI 12、commands 130、Redis 54、integration_k8s_readiness 22 项通过，零忽略，逐条用例包含于 Redis 套件。nightly 格式、全目标全特性 Clippy、普通及含测试构建通过，无新增放行或测试豁免。全量按 KRD-66 执行。 首轮评审 PASS（P2=3，SHA-256 ad653bad077713bf924bcc1ba12df97371a3b142755cf58d10551a82ec19dccf）。后续修正 Redis 断连误判及旧租约提示，恢复自动登记整体 4 秒预算，历史检查限 8 秒并设本地锁及语句超时。明确核心 schema 范围，核验初始行、绑定与损坏后不变，握手后停止专用容器实测断连报不可用。确认通路复用 Redis TLS 提供者初始化，未实测 TLS 端点。修正后上述各门重新通过。 复审 PASS 的一项 P2 归 KRD-66 命令说明及 KRD-64 手册，区分 legacy_lease 与历史拒绝，无 TTL 的旧键不能仅靠等待，先核实停写和签发历史再单独处置。 本卡 SHA 由后续提交回填。
+
 KRD-65（2026-12-18 03:27:37 UTC，`CARD_BASE=77adeb9b0caeaa82b463bc8648b1e791845c6754`）。已核对 KRD-68 父链、签名头与末尾 DCO，回填其 SHA。修改前以隔离环境和真实二进制执行 config validate --deny-warnings --show-sources，两项正确名称也触发两条未知变量告警并退出 1。保留表只增加 MEGA_SNOWFLAKE_DOMAIN、MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER 两项。精确单测及进程测试各通过一项，正确名称一起使用时严格模式退出 0，两个近似名称各触发一条告警且退出 1。中英文配置手册同步实际命令、严格拼写和独立于 Redis 准入的边界，相对链接通过。另跑 CLI 12、commands 130、配置校验 115、integration_k8s_readiness 22 项，通过且无忽略，精确项分别包含在后两个套件。nightly 格式、全目标全特性 Clippy、普通和测试构建、GC-11 和 ID 调用守卫均通过。
 首轮 ER-05 报告摘要 4feccc698f8179e229679ed804beabf521a731b5a81d0e5eba4e300be8c5259e。P2 修订两份配置手册，明确仅检查大写 MEGA_ 前缀的未知名称，实际小写前缀不触发此校验。产品实现与全部测试未变，链接复核通过。 本卡 SHA 由后续提交回填。
 
@@ -34785,8 +34788,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-56` | `in-progress` / `locally-accepted` | `a1c69d0e7546e086e050c28ffda2d4537c3ed687` | PASS (exit=0): tests 7/7; tests 2/2; tests 1/1; tests 12/12; tests 130/130; tests 38/38; tests 16/16; tests 69/69; tests 119/119; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=3): sha256:54b465fbc196130966ad9a308d8c3c6385c25f92ac180b17abed6cc533f6a7b0 | PASS (exit=0): docs/user-guide.zh.md; docs/user-guide.md; docs/refactoring/integration.md | 继承 `KRD-17` |
 | `KRD-31` | `in-progress` / `locally-accepted` | `fa6f90914b3b617a82169a950613abd388d30026` | PASS (exit=0): tests 8/8; tests 12/12; tests 130/130; tests 46/46; tests 16/16; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:0c54af8d04ff02be2301c960917dcba2c5ebab91cb4de1df804c3b6654eb680e | PASS (exit=0): docs/refactoring/integration.md | 继承 `KRD-17` |
 | `KRD-68` | `in-progress` / `locally-accepted` | `77adeb9b0caeaa82b463bc8648b1e791845c6754` | PASS (exit=0): tests 5/5; tests 12/12; tests 130/130; tests 46/46; tests 21/21; tests 69/69; tests 119/119; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:273e9bea6e3f41039394132fd361e3c6db43a99d9e2db4b4d0d8b74397555d6d | PASS (exit=0): config/config.toml; docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md; docs/refactoring/integration.md; docs/user-guide.md; docs/user-guide.zh.md | 继承 `KRD-17` |
-| `KRD-65` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 2/2; tests 12/12; tests 130/130; tests 115/115; tests 22/22; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=0): sha256:bb4ea6b31ab5cb708fdd217d48821476ecdcaa984e213ccb16b29d57b43f3c10 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md | 继承 `KRD-17` |
-| `KRD-61` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-65` | `in-progress` / `locally-accepted` | `24aaed22f07921c73aa4f53f32d1a39ee7cf6183` | PASS (exit=0): tests 2/2; tests 12/12; tests 130/130; tests 115/115; tests 22/22; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=0): sha256:bb4ea6b31ab5cb708fdd217d48821476ecdcaa984e213ccb16b29d57b43f3c10 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md | 继承 `KRD-17` |
+| `KRD-61` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 8/8; tests 12/12; tests 130/130; tests 54/54; tests 22/22; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:e7929a7138b7599a36e427c5cdeeaf4dcc7587cdb49eab0a4cc7c4f712a9f273 | PASS (exit=0): docs/refactoring/integration.md | 继承 `KRD-17` |
 | `KRD-66` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-69` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-62` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |

@@ -50,6 +50,38 @@ binding and check that a stale run ID, damaged metadata, legacy lease or
 orphaned v2 state leaves the domain unchanged. This operation alone neither
 starts a worker nor verifies PostgreSQL history.
 
+The `k8s_readiness_snowflake_confirm_` tests pair a migrated PostgreSQL
+schema with private Redis. The internal `DbSnowflakeContext::confirm_cutover`
+operation requires writers to be stopped. Before confirming an unbound database,
+verify its creation and change records outside the deployment, including
+namespace, database digest, creation time, issuance history and owner. Treat
+missing records as prior issuance. Empty tables and empty Redis cannot prove
+that IDs have never been issued.
+
+A complete, healthy binding returns its generation without writing or querying
+business history. For an unbound database, the extra safeguard checks one
+`EXISTS` per table in [BUSINESS_TABLES](../../src/jupiter/redis/mod.rs),
+including mono commits, identity credentials, memberships and repositories.
+The schema test accounts for every table in the migrated core schema
+(`current_schema()`). Separate `mst2q_*` schemas store qualified family
+metadata outside this Snowflake business ID inventory. Exclusions
+are migration state (`seaql_migrations`), initial metadata
+(`mst2_metadata_namespace` with two rows, `mst2_metadata_storage_scope`
+and `mst2_qualified_family_policy` with one each), event definitions
+(`notification_event_types` with three rows), control state
+(`queue_control` and `trace_storage_state` with one each) and secrets
+provisioned before startup (`vault` and `vault_create_once`).
+
+Business data, a failed query or damaged domain requires history review
+(`snowflake_history_bound_required`). Stop legacy writers and wait for old
+leases to expire. A Redis transport failure reports an unavailable worker.
+The history check has an eight-second budget, with two seconds for a lock
+and four seconds per statement. Automatic registration retains its original
+four-second budget for the handshake and script together.
+The registration script checks the domain and leases again on the original
+connection before writing. On rollback, remove callers first and preserve
+all persisted bounds.
+
 The `integration_k8s_readiness` process tests start HTTP services against
 separate PostgreSQL databases. They exercise first migration, explicit
 cutover mode, concurrent startup and interruption before registration.
