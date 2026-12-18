@@ -402,8 +402,8 @@ async fn authorize_snapshot_reader(
     let config = state.storage.config();
     let enforcement = Enforcement::parse(&config.cedar.enforcement);
     if enforcement != Some(Enforcement::Enforce) {
-        if let Some(token) = config.mst2.auth_token.as_deref()
-            && !bearer_ok(headers, token)
+        if let Some(token) = config.mst2.auth_token.as_ref()
+            && !bearer_ok(headers, token.expose_secret())
         {
             return Err(unauthenticated("missing or invalid bearer credentials"));
         }
@@ -412,8 +412,8 @@ async fn authorize_snapshot_reader(
     if config
         .mst2
         .auth_token
-        .as_deref()
-        .is_some_and(|token| bearer_ok(headers, token))
+        .as_ref()
+        .is_some_and(|token| bearer_ok(headers, token.expose_secret()))
     {
         return Ok(());
     }
@@ -1691,6 +1691,29 @@ async fn metadata_pages(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn k8s_readiness_auth_token_secret() {
+        let literal = "mst2-router-fixture";
+        let mst2: crate::config::Mst2Config = toml::from_str(&format!(
+            "enabled = true\ninstance_uuid = '{}'\nauth_token = '{literal}'",
+            uuid::Uuid::new_v4()
+        ))
+        .unwrap();
+        for enforcement in ["off", "enforce"] {
+            let fixture = request_tests::Fixture::with_mst2(mst2.clone(), enforcement).await;
+            let denied = fixture
+                .renew_with_auth(HeaderValue::from_static("Bearer wrong-fixture"))
+                .await;
+            assert_eq!(denied.status(), 401);
+            let body = axum::body::to_bytes(denied.into_body(), 16 * 1024)
+                .await
+                .unwrap();
+            assert!(!String::from_utf8_lossy(&body).contains(literal));
+            let valid = HeaderValue::from_str(&format!("Bearer {literal}")).unwrap();
+            assert_eq!(fixture.renew_with_auth(valid).await.status(), 200);
+        }
+    }
 
     #[test]
     fn capabilities_advertise_the_canonical_full_delivery_contract() {

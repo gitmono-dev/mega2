@@ -1074,7 +1074,9 @@ mod tests {
         let mut config = isolated_config(temp.join("config"));
         config.mst2.enabled = true;
         config.mst2.instance_uuid = Some(uuid::Uuid::new_v4().to_string());
-        config.mst2.auth_token = Some("mst2-projection-test".to_string());
+        config.mst2.auth_token = Some(crate::config::secret::SecretString::new(
+            "mst2-projection-test",
+        ));
         let storage = test_storage_with_config(temp, config).await;
         MonoApiServiceState {
             entity_store: storage.entity_store.clone(),
@@ -1086,6 +1088,16 @@ mod tests {
             }),
             listen_addr: "127.0.0.1:0".to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_mst2_token_literal() {
+        let root = tempfile::tempdir().unwrap();
+        let state = state(root.path()).await;
+        let config = state.storage.config();
+        let token = config.mst2.auth_token.as_ref().unwrap();
+        assert!(token.expose_secret() == "mst2-projection-test");
+        assert!(!format!("{:?}", config.mst2).contains(token.expose_secret()));
     }
 
     async fn seed(state: &MonoApiServiceState, filename: &str, raw: &[u8]) -> String {

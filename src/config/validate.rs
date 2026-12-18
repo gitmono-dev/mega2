@@ -415,8 +415,8 @@ fn validate_mst2_config(config: &Mst2Config, push_policy: &PushPolicy) -> Result
     }
     if config
         .auth_token
-        .as_deref()
-        .is_some_and(|token| token.trim().is_empty())
+        .as_ref()
+        .is_some_and(|token| token.expose_secret().trim().is_empty())
     {
         return Err(MegaError::Other(
             "mst2.auth_token must not be empty when configured and mst2.enabled is true"
@@ -2904,7 +2904,7 @@ mod tests {
         let mut config = valid_config();
         config.mst2.projection_observation_enabled = true;
         config.mst2.instance_uuid = Some("12345678-1234-4234-9234-123456789abc".into());
-        config.mst2.auth_token = Some("test-mst2-token".into());
+        config.mst2.auth_token = Some(crate::config::secret::SecretString::new("test-mst2-token"));
         for (enabled, publication) in [(false, false), (false, true), (true, false)] {
             config.mst2.enabled = enabled;
             config.mst2.publication_enabled = publication;
@@ -2933,7 +2933,9 @@ mod tests {
             Some("00000000-0000-0000-0000-000000000000"),
         ] {
             config.mst2.instance_uuid = instance_uuid.map(str::to_owned);
-            config.mst2.auth_token = Some("mst2-private-token-must-not-appear".to_string());
+            config.mst2.auth_token = Some(crate::config::secret::SecretString::new(
+                "mst2-private-token-must-not-appear",
+            ));
             let message = config
                 .validate()
                 .expect_err("enabled MST/2 requires a non-nil UUID")
@@ -2946,7 +2948,7 @@ mod tests {
         }
         config.mst2.instance_uuid = Some("12345678-1234-4234-9234-123456789abc".to_string());
         for token in ["", " \t\n"] {
-            config.mst2.auth_token = Some(token.to_string());
+            config.mst2.auth_token = Some(crate::config::secret::SecretString::new(token));
             let message = config
                 .validate()
                 .expect_err("configured MST/2 token must not be blank")
@@ -2971,7 +2973,7 @@ mod tests {
             .validate()
             .expect("trunk + push_auth=token unauthenticated lab mode remains valid");
 
-        config.mst2.auth_token = Some("mst2-test-token".to_string());
+        config.mst2.auth_token = Some(crate::config::secret::SecretString::new("mst2-test-token"));
         config.mst2.publication_enabled = true;
         config
             .validate()
@@ -3018,7 +3020,9 @@ mod tests {
         assert_eq!(config.monorepo.push_policy, PushPolicy::Review);
         config.mst2.enabled = true;
         config.mst2.instance_uuid = Some("12345678-1234-4234-9234-123456789abc".to_string());
-        config.mst2.auth_token = Some("review-mst2-token".to_string());
+        config.mst2.auth_token = Some(crate::config::secret::SecretString::new(
+            "review-mst2-token",
+        ));
         config
             .validate()
             .expect("review mode enabled MST/2 with auth_token must pass validation");
@@ -3070,7 +3074,14 @@ mod tests {
             Config::load_str(&content).expect("ordinary config loader must recognize MST/2");
         assert!(loaded.mst2.enabled);
         assert!(!loaded.mst2.publication_enabled);
-        assert_eq!(loaded.mst2.auth_token.as_deref(), Some(token));
+        assert_eq!(
+            loaded
+                .mst2
+                .auth_token
+                .as_ref()
+                .map(|token| token.expose_secret()),
+            Some(token)
+        );
         loaded
             .validate()
             .expect("expanded MST/2 config must validate");

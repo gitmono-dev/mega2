@@ -34,7 +34,7 @@ use crate::{
     server::trace_context::{TraceContext, inject_trace_context},
 };
 
-struct Fixture {
+pub(super) struct Fixture {
     app: Router,
     snapshot_id: String,
     lease_id: String,
@@ -44,11 +44,23 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_mst2(
+            crate::config::Mst2Config {
+                enabled: true,
+                instance_uuid: Some(uuid::Uuid::new_v4().to_string()),
+                auth_token: Some(crate::config::secret::SecretString::new("mst2-input-test")),
+                ..Default::default()
+            },
+            "off",
+        )
+        .await
+    }
+
+    pub(super) async fn with_mst2(mst2: crate::config::Mst2Config, enforcement: &str) -> Self {
         let temp = tempfile::TempDir::new().unwrap();
         let mut config = isolated_config(temp.path().join("config"));
-        config.mst2.enabled = true;
-        config.mst2.instance_uuid = Some(uuid::Uuid::new_v4().to_string());
-        config.mst2.auth_token = Some("mst2-input-test".to_string());
+        config.mst2 = mst2;
+        config.cedar.enforcement = enforcement.to_owned();
         let storage = test_storage_with_config(temp.path(), config).await;
         let state = MonoApiServiceState {
             entity_store: storage.entity_store.clone(),
@@ -93,6 +105,13 @@ impl Fixture {
 
     fn renew_path(&self) -> String {
         format!("leases/{}/renew", self.lease_id)
+    }
+
+    pub(super) async fn renew_with_auth(&self, value: axum::http::HeaderValue) -> Response {
+        let mut request = self.request(&self.renew_path(), Body::from(r#"{"lease_seconds":120}"#));
+        request.headers_mut().insert("authorization", value);
+        let Ok(response) = self.app.clone().oneshot(request).await;
+        response
     }
 
     fn assert_lease_unchanged(&self) {

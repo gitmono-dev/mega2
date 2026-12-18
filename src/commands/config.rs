@@ -1143,6 +1143,26 @@ mod tests {
     }
 
     #[test]
+    fn k8s_readiness_mst2_token_literal() {
+        let lock = env_lock();
+        let _token = crate::config::testing::EnvVarGuard::remove(&lock, "MEGA_MST2__AUTH_TOKEN");
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("config.toml");
+        let literal = "mst2-cli-fixture";
+        fs::write(
+            &path,
+            format!(
+                "{}\n[mst2]\nauth_token = '{literal}'\n",
+                crate::config::template::config_init_template(root.path())
+            ),
+        )
+        .unwrap();
+        let loaded = load_config_for_validate(&path, None).unwrap();
+        assert!(loaded.mst2.auth_token.as_ref().unwrap().expose_secret() == literal);
+        assert!(!format!("{loaded:?}").contains(literal));
+    }
+
+    #[test]
     fn config_validate_accepts_mst2_file_source_and_checks_identity() {
         use futures::FutureExt;
 
@@ -1175,7 +1195,11 @@ mod tests {
             load_config_for_validate(&selected.path, None).expect("CLI loader accepts MST/2 file");
         assert!(config.mst2.enabled);
         assert_eq!(
-            config.mst2.auth_token.as_deref(),
+            config
+                .mst2
+                .auth_token
+                .as_ref()
+                .map(|token| token.expose_secret()),
             Some("mst2-cli-test-token")
         );
         let invalid_path = dir.path().join("invalid.toml");

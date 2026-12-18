@@ -85,7 +85,7 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-11 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-12 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
@@ -100,6 +100,7 @@
 | `2026-12-17 22:56:59 UTC` | R67 双审修订（`v0.68`） | KRD-31 拆出 KRD-65 配置校验，KRD-61、62 分别拆出 KRD-66、67 命令行。修正交接与发布复核、测试矩阵、依赖、分组、风险、手册及账本。 | KRD-31 → 65，61 → 66，62 → 67 | 双仓计划与五份账本 |
 | `2026-12-17 22:36:15 UTC` | R66 双审修订（`v0.67`） | KRD-31 分拆为自动登记、显式确认、停机恢复、同代加入、操作手册。KRD-17 校验封签后治理链和真实 KUI-12，三方对照原外部摘要。 | KRD-31 → 61..64 | 两计划与五账本，保留已签名成员 |
 | `2026-12-17 22:16:38 UTC` | KRD-56 后 ER-03 复核修订（`v0.66`） | KRD-31 同一命令的参数与配置传递补入分发文件，核对已封签 KUI-28 之后的纯计划签名续接。 | 60 + 37 卡不变 | 双仓 M0 和五份账本 |
+| `2026-12-18 21:34:47 UTC` | KRD-12 本地验收 | `mst2.auth_token` 升级为 `SecretString` 防止配置明文泄露。 | KRD-12 | 实施证据、状态与索引 |
 | `2026-12-18 20:24:55 UTC` | KRD-11 本地验收 | Dockerfile 非 root UID `10001`、`MEGA_CACHE_DIR` 与 OpenAPI 配置鉴别。 | KRD-11 | 实施证据、状态与索引 |
 | `2026-12-18 20:08:14 UTC` | KRD-64 本地验收 | 迁移和克隆恢复双语手册。 | KRD-64 | 实施证据、状态与索引 |
 | `2026-12-18 19:48:58 UTC` | KRD-70 本地验收 | 迁移命令的共享库同代加入。 | KRD-70 | 实施证据、状态与索引 |
@@ -5489,7 +5490,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 将 [`src/config/model.rs`](../../src/config/model.rs#L1470) 中 `Mst2Config.auth_token` 字段由 `Option<String>` 升级为 [`Option<secret::SecretString>`](../../src/config/secret.rs#L27-L38)（**严格保持 `SecretString::new` 与 `.expose_secret()` 现有安全访问约定，不削弱类型保护为其实现自由 `From` 隐式转换**），同步调整仅有的两处其余生产引用（[`src/config/validate.rs`](../../src/config/validate.rs#L407-L418) 与 [`src/api/router/snapshot_router.rs`](../../src/api/router/snapshot_router.rs#L405)、[`#L414`](../../src/api/router/snapshot_router.rs#L414)）及全仓经实查确认的 **全部 6 处测试构造与读取文件**（`src/commands/config.rs:1135`、`src/config/reload.rs:1382`、`src/server/http_server.rs:3411`、`src/ceres/snapshot/pages.rs:1077`、`src/api/router/snapshot_request_tests.rs:51`、`src/api/router/snapshot_content_tests.rs:734` 以及 `src/config/validate.rs:2853-3019` 测试）。
 
@@ -5503,14 +5504,14 @@ PY
 
 **Acceptance criteria:**
 
-- [ ] `Mst2Config.auth_token` 的类型是 `Option<secret::SecretString>`
-- [ ] `SecretString` 不新增公开 `From` 转换
-- [ ] `Mst2Config` 的 `Debug` 脱敏结果不含样本 token 原文
-- [ ] 真实配置的正确凭据可获准访问 MST2 快照接口
-- [ ] 配置后的 MST2 快照接口拒绝错误凭据
-- [ ] TOML `mst2.auth_token` 的反序列化值与输入一致
-- [ ] `MEGA_MST2__AUTH_TOKEN` 覆盖 TOML 原值
-- [ ] 原 `validate.rs` 对无效 token 的拒绝契约不变
+- [x] `Mst2Config.auth_token` 的类型是 `Option<secret::SecretString>`
+- [x] `SecretString` 不新增公开 `From` 转换
+- [x] `Mst2Config` 的 `Debug` 脱敏结果不含样本 token 原文
+- [x] 真实配置的正确凭据可获准访问 MST2 快照接口
+- [x] 配置后的 MST2 快照接口拒绝错误凭据
+- [x] TOML `mst2.auth_token` 的反序列化值与输入一致
+- [x] `MEGA_MST2__AUTH_TOKEN` 覆盖 TOML 原值
+- [x] 原 `validate.rs` 对无效 token 的拒绝契约不变
 
 
 
@@ -5518,13 +5519,13 @@ PY
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib config::model::tests::k8s_readiness_mst2_auth_token_redacted -- --exact` `(new)` 覆盖结构体与配置诊断脱敏、TOML、env 和校验回归。
-- [ ] `source .env.test && cargo test -p mega2 --lib api::router::snapshot_router::tests::k8s_readiness_auth_token_secret -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib commands::config::tests::k8s_readiness_mst2_token_literal -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib ceres::snapshot::pages::tests::k8s_readiness_mst2_token_literal -- --exact` `(new)`
-- [ ] `cargo build` 无告警通过
-- [ ] `cargo build --tests` 无告警通过
-- [ ] `SecretString` 不获得新的公开 `From` 转换，以下基线差异守卫要求该类型定义文件不变。
+- [x] `source .env.test && cargo test -p mega2 --lib config::model::tests::k8s_readiness_mst2_auth_token_redacted -- --exact` `(new)` 覆盖结构体与配置诊断脱敏、TOML、env 和校验回归。
+- [x] `source .env.test && cargo test -p mega2 --lib api::router::snapshot_router::tests::k8s_readiness_auth_token_secret -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib commands::config::tests::k8s_readiness_mst2_token_literal -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib ceres::snapshot::pages::tests::k8s_readiness_mst2_token_literal -- --exact` `(new)`
+- [x] `cargo build` 无告警通过
+- [x] `cargo build --tests` 无告警通过
+- [x] `SecretString` 不获得新的公开 `From` 转换，以下基线差异守卫要求该类型定义文件不变。
 
 ```bash
 set -euo pipefail
@@ -34465,6 +34466,11 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-12（2026-12-18 21:34:47 UTC，`CARD_BASE=4dcbe41222b7afc06ec99403906e0d083091f1fc`）。已核对 KRD-11 父链、签名头与末尾 DCO，回填其 SHA。Mst2Config.auth_token 改为 Option<secret::SecretString>，保留 TOML 与环境变量输入、校验及两种授权分支，显式构造、借用明文比较。按 PLAN_BASE 核对 secret.rs 未变，未增加 From。双语配置指南注明 Rust 源码适配，KRD-16 仍须判定发布兼容性。测试覆盖 TOML、环境覆盖、Debug 和序列化脱敏、无效配置、真实路由续租错误令牌 401 和正确令牌 200、CLI 及投影视图装配。测试辅助初版使用 unwrap，GC-11 扫描后改为类型化请求头和不可失败的 Router 返回解构。指定 4 项逐条通过、CLI 12 和 commands 132 通过。补充多过滤器首轮因参数位置被 Cargo 拒绝，改由测试运行器接收后配置校验、重载、快照请求、内容和服务回归 135/135，零忽略。nightly 格式、全目标全特性 Clippy、两类构建、GC-11、双仓静态门通过，7 项 VER 均退出 0。两个临时环境均已回收。
+首审 PASS（P2=2，SHA-256 8c7845fd25d8540756020c903943887dd7291d0f1f2cafa40f0f723d491398e2）后补测 Cedar enforce 与 off 两个模式下的 401/200 路径，文档说明已启用时任何模式的已配置值均不得空白。存量 reload 仅对投影观测开关登记重启，本次未改变重载范围，指南明确轮换令牌后重启及报告限制。重跑全套本卡门与同量补充回归通过，独占数据库、Redis、匿名卷及网络再次清理。
+复审 PASS（P2=2，SHA-256 1067877d30686e5ccabb039572148c3ae7b700125ef8ea3206238dcba16d2ce5）。pages 用例仅证明测试夹具显式装配与脱敏，真正 401/200 鉴权证据来自 snapshot_router::tests::k8s_readiness_auth_token_secret。为 model 补全两项环境隔离，重跑本卡所有门并额外注入相互矛盾的投影与发布开关，精确命中 1 项通过。
+末审 PASS 两项 P2 按上述证据和边界接受，鉴权断言在路由测试，启用快照时才校验空白令牌。现有热重载报告缺口后续独立评估。 本卡 SHA 由后续提交回填。
+
 KRD-11（2026-12-18 20:24:55 UTC，`CARD_BASE=168137a694a6257de8af538081f3b1fbc33f629d`）。已核对 KRD-64 父链、签名头与末尾 DCO，回填其 SHA。EX-01 逐条 A01–A10、V01–V13 核对，编号排序 cmp 无重复缺项。V01 空 MEGA2_CARGO_FEATURES 构建并封签 KRD11_IMAGE_ID=sha256:3cd1fbd413f85a6a4d297dad67134e9907df0599af3d12fa03777ef2d2728c9d。V02 id -u 为 10001，V03 curl --version 退出 0。V04/V12 与 V05/V13 分别用 trunk 和 review 只读挂载，默认命令不变、根只读、临时数据卷，两个 /healthz 均返回 200，/api/openapi.json 对 /api/v1/cl/list 的 null 与非 null 断言分别通过。V06 test_mega_cache 精确命中 1/1。V07 缓存环境值 /var/lib/mega2/cache，V08 默认无 --config，V09 USER 10001:10001，V10/V11 未覆盖原始目录时存在且属主 10001:10001。核对 mega2:mega2、三个目录、入口、全量默认参数和 8000、2222 声明，全部退出 0。只读记录逐次核对，成功与失败 EXIT 均验原标签释放并复扫。夹具准入先通过 pin_controls 七项。首轮输入创建后注入 PG inspect 失败，夹具明确映射外层 1，采集器误期望内部 91 已修正，首轮已清理。重新独立构建，负控目标查询失败 1、创建数据库后丢响应 92、建库后 TERM 130、Redis 和应用容器启动后各丢响应 93，均命中注入点，前后清单与哨兵库一致、无本轮残留。两个正控后清理 PostgreSQL、匿名卷、网络和临时标签。四份指南同步，旧卷迁移另由 KRD-25/27 验收。nightly 格式、全目标全特性 Clippy、双构建、静态 B 通过，本卡未修改 Rust，KRD-17 在最终树重跑全量。
 ER-05 两项 P2。KRD-25/27 的文档进一步区分 bind、tmpfs、Kubernetes 卷与 Docker 空命名卷首次复制、已有卷属主保留。Dockerfile.it-runtime 是另行预编译的本地测试路径，不属于本计划签名写集和发布镜像，仍以 root 运行且固定配置。不得用其替代 KRD-11 或 KRD-32 镜像，来自该路径的存量卷仍需先检查并迁移。部署采用只读根与只读配置挂载。 本卡 SHA 由后续提交回填。
 
@@ -34830,8 +34836,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-63` | `in-progress` / `locally-accepted` | `62f2e8515faf9e9a50574540ecd945138727ff44` | PASS (exit=0): tests 8/8; tests 12/12; tests 131/131; tests 70/70; tests 38/38; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:3dafbd7ba28a8d4297d356088faedcda79512e2c1ac1231c0ee5eaa785bb7939 | PASS (exit=0): docs/refactoring/integration.md | 继承 `KRD-17` |
 | `KRD-70` | `in-progress` / `locally-accepted` | `bb033aca0df44fee2e139970ce2286bd84427d07` | PASS (exit=0): tests 8/8; tests 12/12; tests 131/131; tests 70/70; tests 4165/4165; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:4681b6a622c699526818c028155130bc3189c9523cb5dd609a80fd67781d8da2 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; config/config.toml; docs/user-guide.md; docs/user-guide.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md | 继承 `KRD-17` |
 | `KRD-64` | `in-progress` / `locally-accepted` | `168137a694a6257de8af538081f3b1fbc33f629d` | PASS (exit=0): checks 20/20; BUILD_OK | PASS (P0=0, P1=0, P2=2): sha256:acd0b708122af13f9b7c09cc1adeda8c0736af313bacc60af84e2aa33995731c | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/user-guide.md; docs/user-guide.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md | 继承 `KRD-17` |
-| `KRD-11` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 13/13; tests 1/1; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:6f7298e4efe8edbcc45cb74b6b34d5791192ad1a3a7ee0f7cc0014048b018183 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; docs/configuration.md; docs/configuration.zh.md | 继承 `KRD-17` |
-| `KRD-12` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-11` | `in-progress` / `locally-accepted` | `4dcbe41222b7afc06ec99403906e0d083091f1fc` | PASS (exit=0): checks 13/13; tests 1/1; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:6f7298e4efe8edbcc45cb74b6b34d5791192ad1a3a7ee0f7cc0014048b018183 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; docs/configuration.md; docs/configuration.zh.md | 继承 `KRD-17` |
+| `KRD-12` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 7/7; tests 4/4; tests 12/12; tests 132/132; tests 135/135; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:f31f6444e5491e45c955c27e049fa09b08e10af34cf1028a99f7b3e39cbabdc8 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md | 继承 `KRD-17` |
 | `KRD-13` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
 | `KRD-14` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-49` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |

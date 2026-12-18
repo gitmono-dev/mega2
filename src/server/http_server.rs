@@ -3545,7 +3545,9 @@ pub(crate) mod tests {
         });
         config.mst2.enabled = true;
         config.mst2.instance_uuid = Some("12345678-1234-4234-9234-123456789abc".to_owned());
-        config.mst2.auth_token = Some("brh33-review-mst2-token".to_owned());
+        config.mst2.auth_token = Some(crate::config::secret::SecretString::new(
+            "brh33-review-mst2-token",
+        ));
 
         let mut storage = test_storage_with_config(temp.path(), config.clone()).await;
         storage.lfs_service = LfsService {

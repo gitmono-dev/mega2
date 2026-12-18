@@ -731,7 +731,7 @@ impl Fixture {
         config.mst2.enabled = true;
         config.mst2.publication_enabled = publication_enabled;
         config.mst2.instance_uuid = Some(uuid::Uuid::new_v4().to_string());
-        config.mst2.auth_token = Some(TOKEN.to_string());
+        config.mst2.auth_token = Some(crate::config::secret::SecretString::new(TOKEN));
         let backend = build_object_storage(&config.object_storage).await.unwrap();
         let counts = Arc::new(ReadCounts::default());
         let (mut storage, schema) = if rebuildable || !generic_history {

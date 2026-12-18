@@ -1485,7 +1485,7 @@ pub struct Mst2Config {
     /// `storage-only` (`push_policy = "trunk"`), leaving it unset keeps the
     /// unauthenticated lab-only mode for local evaluation stacks only.
     #[serde(default)]
-    pub auth_token: Option<String>,
+    pub auth_token: Option<secret::SecretString>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone)]
@@ -1825,6 +1825,54 @@ mod tests {
     use git_internal::hash::HashKind;
 
     use super::{MonoConfig, MonoObjectFormat};
+
+    #[test]
+    fn k8s_readiness_mst2_auth_token_redacted() {
+        use crate::config::{
+            Config,
+            secret::SecretString,
+            template::config_init_template,
+            testing::{EnvVarGuard, env_lock},
+        };
+        let lock = env_lock();
+        let _original = EnvVarGuard::remove(&lock, "MEGA_MST2__AUTH_TOKEN");
+        let _enabled = EnvVarGuard::remove(&lock, "MEGA_MST2__ENABLED");
+        let _identity = EnvVarGuard::remove(&lock, "MEGA_MST2__INSTANCE_UUID");
+        let _publication = EnvVarGuard::remove(&lock, "MEGA_MST2__PUBLICATION_ENABLED");
+        let _observation = EnvVarGuard::remove(&lock, "MEGA_MST2__PROJECTION_OBSERVATION_ENABLED");
+        let root = tempfile::tempdir().unwrap();
+        let file = "mst2-fixture-literal";
+        let override_value = "mst2-fixture-override";
+        let text = format!(
+            "{}\n[mst2]\nenabled = true\ninstance_uuid = \"12345678-1234-4234-9234-123456789abc\"\nauth_token = \"{file}\"\n",
+            config_init_template(root.path())
+        );
+        let check = |config: &Config, expected: &str| {
+            let token: &SecretString = config.mst2.auth_token.as_ref().unwrap();
+            assert!(token.expose_secret() == expected);
+            for diagnostic in [
+                format!("{:?}", config.mst2),
+                format!("{config:?}"),
+                toml::to_string(&config.mst2).unwrap(),
+            ] {
+                assert!(diagnostic.contains("***"));
+                assert!(!diagnostic.contains(file) && !diagnostic.contains(override_value));
+            }
+            config.validate().unwrap();
+        };
+        check(&Config::load_str(&text).unwrap(), file);
+        let _override = EnvVarGuard::set(&lock, "MEGA_MST2__AUTH_TOKEN", override_value);
+        let mut config = Config::load_str(&text).unwrap();
+        check(&config, override_value);
+        config.mst2.auth_token = Some(SecretString::new(" \t "));
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("mst2.auth_token")
+        );
+    }
 
     #[test]
     fn k8s_readiness_core_key_path_env_override() {
