@@ -39,6 +39,17 @@ and operate only on their own loopback ports. They cover pool exhaustion,
 duplicate fixed IDs, ownership loss and successful replies arriving too late.
 A local `redis-server` binary is unnecessary for those tests.
 
+The `k8s_readiness_snowflake_register_` tests call the internal
+`DbSnowflakeContext::register_empty` operation on a private Redis instance.
+The caller must first establish that the database has never issued IDs.
+The operation reads the server run ID on the same socket that executes the
+registration script. It creates all 64 zero bounds together for a new domain
+or binds the database to the current healthy generation without changing
+reservations or leases. Tests compare the returned generation with the stored
+binding and check that a stale run ID, damaged metadata, legacy lease or
+orphaned v2 state leaves the domain unchanged. This operation alone neither
+starts a worker nor verifies PostgreSQL history.
+
 The Git CLI, GitHub sync and readiness targets use
 `tests/common/snowflake.rs` to check a newly created UUID-named PostgreSQL
 database, commit migrations and derive its digest with the production helper.

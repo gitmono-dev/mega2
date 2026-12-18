@@ -163,6 +163,11 @@ pub(crate) struct DbSnowflakeContext {
 }
 
 impl DbSnowflakeContext {
+    /// The caller must have established that this database has no issuance history.
+    pub(crate) async fn register_empty(&self, redis_url: &str) -> Result<uuid::Uuid, MegaError> {
+        snowflake_worker::register_empty(redis_url, &self.id).await
+    }
+
     pub(crate) async fn existing(
         db: &sea_orm::DatabaseConnection,
         config: &crate::config::DbConfig,
