@@ -1029,6 +1029,41 @@ impl AdmissionCase {
 
 const AUTO_ARGS: &[&str] = &["service", "http", "--host", "127.0.0.1", "-p", "0"];
 
+#[test]
+fn k8s_readiness_snowflake_strict_env() {
+    let root = tempfile::tempdir().unwrap();
+    let config = root.path().join("config.toml");
+    common::write_full_config(&config);
+    let validate = |typo: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_mega2"));
+        cmd.env_clear()
+            .current_dir(root.path())
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("MEGA_BASE_DIR", root.path().join("base"))
+            .env("MEGA_CACHE_DIR", root.path().join("cache"))
+            .env("MEGA_SNOWFLAKE_DOMAIN", "fixture")
+            .env("MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER", "true")
+            .arg("--config")
+            .arg(&config)
+            .args(["config", "validate", "--deny-warnings", "--show-sources"]);
+        if let Some(key) = typo {
+            cmd.env(key, "true");
+        }
+        cmd.output().unwrap()
+    };
+    let valid = validate(None);
+    assert!(valid.status.success());
+    assert!(String::from_utf8_lossy(&valid.stdout).contains("config valid"));
+    for typo in ["MEGA_SNOWFLAKE_DOMAN", "MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVR"] {
+        let invalid = validate(Some(typo));
+        assert_eq!(invalid.status.code(), Some(1));
+        let log = [invalid.stdout, invalid.stderr].concat();
+        let text = String::from_utf8_lossy(&log);
+        assert!(text.contains(typo));
+        assert!(text.contains("config source diagnostics produced 1 warning(s)"));
+    }
+}
+
 impl AdmissionCase {
     fn new_database() -> Self {
         Self::with_migrations(false)

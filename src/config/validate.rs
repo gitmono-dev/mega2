@@ -36,6 +36,8 @@ const RESERVED_MEGA_ENV_VARS: &[&str] = &[
     "MEGA_BASE_DIR",
     "MEGA_CACHE_DIR",
     "MEGA_SHUTDOWN_READINESS_DELAY_SECS",
+    "MEGA_SNOWFLAKE_DOMAIN",
+    "MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER",
     crate::jupiter::utils::id_generator::ENV_WORKER_ID,
 ];
 
@@ -2679,6 +2681,17 @@ pub(crate) fn known_fields(path: &str) -> Option<&'static [&'static str]> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn k8s_readiness_snowflake_env_vars_recognized() {
+        for key in ["MEGA_SNOWFLAKE_DOMAIN", "MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER"] {
+            assert!(unconsumed_environment_fields_from_keys([key]).is_empty());
+            let typo = format!("{key}S");
+            let warnings = unconsumed_environment_fields_from_keys([key, &typo]);
+            assert_eq!(warnings.len(), 1);
+            assert_eq!(warnings[0].variable, typo);
+        }
+    }
+
     #[test]
     fn k8s_readiness_worker_id_reserved() {
         assert!(
