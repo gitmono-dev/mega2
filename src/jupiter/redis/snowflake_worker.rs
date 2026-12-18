@@ -213,14 +213,9 @@ pub(super) fn history_bound_required() -> MegaError {
     MegaError::Other("snowflake_history_bound_required".to_owned())
 }
 
-async fn registration(
-    conn: &mut MultiplexedConnection,
-    run_id: &str,
-    id: &str,
-    mode: &str,
-) -> Result<String, MegaError> {
+fn registration_command(run_id: &str, id: &str) -> redis::Cmd {
     let mut cmd = redis::cmd("EVAL");
-    cmd.arg(REGISTER_EMPTY)
+    cmd.arg(REGISTER)
         .arg(3)
         .arg(HWM)
         .arg(marker(id))
@@ -228,8 +223,50 @@ async fn registration(
         .arg(run_id)
         .arg(Uuid::new_v4().to_string())
         .arg(MAX_TICK)
-        .arg(SLOT_KEY_PREFIX)
-        .arg(mode);
+        .arg(SLOT_KEY_PREFIX);
+    cmd
+}
+
+pub(super) async fn restore_through(
+    url: &str,
+    id: &str,
+    through: u64,
+    clock: impl FnOnce() -> SystemTime,
+) -> Result<Uuid, MegaError> {
+    let client = registration_client(url, id)?;
+    timeout(IO_TIMEOUT, async {
+        let (mut conn, run_id) = Session::connect(&client).await?;
+        if through > MAX_TICK || tick(clock())? <= through {
+            return Err(MegaError::Other("snowflake_recovery_app_clock".to_owned()));
+        }
+        let generation: String = registration_command(&run_id, id)
+            .arg("restore")
+            .arg(through)
+            .arg(EPOCH_MS)
+            .query_async(&mut conn)
+            .await
+            .map_err(|err| match err.code() {
+                Some("SNOWFLAKE_CLOCK") => {
+                    MegaError::Other("snowflake_recovery_redis_clock".to_owned())
+                }
+                Some("SNOWFLAKE_BUSY") => MegaError::Other("snowflake_recovery_busy".to_owned()),
+                Some("SNOWFLAKE_BOUND") => MegaError::Other("snowflake_recovery_bound".to_owned()),
+                _ => unavailable(),
+            })?;
+        Uuid::parse_str(&generation).map_err(|_| unavailable())
+    })
+    .await
+    .map_err(|_| unavailable())?
+}
+
+async fn registration(
+    conn: &mut MultiplexedConnection,
+    run_id: &str,
+    id: &str,
+    mode: &str,
+) -> Result<String, MegaError> {
+    let mut cmd = registration_command(run_id, id);
+    cmd.arg(mode);
     timeout(IO_TIMEOUT, cmd.query_async(conn))
         .await
         .map_err(|_| unavailable())?
@@ -245,11 +282,7 @@ async fn registration(
         })
 }
 
-pub(super) async fn register_empty(
-    url: &str,
-    id: &str,
-    confirm: Option<&sea_orm::DatabaseConnection>,
-) -> Result<Uuid, MegaError> {
+fn registration_client(url: &str, id: &str) -> Result<Client, MegaError> {
     if id.len() != 64
         || !id
             .bytes()
@@ -257,7 +290,15 @@ pub(super) async fn register_empty(
     {
         return Err(unavailable());
     }
-    let client = Client::open(url).map_err(|_| unavailable())?;
+    Client::open(url).map_err(|_| unavailable())
+}
+
+pub(super) async fn register_empty(
+    url: &str,
+    id: &str,
+    confirm: Option<&sea_orm::DatabaseConnection>,
+) -> Result<Uuid, MegaError> {
+    let client = registration_client(url, id)?;
     let budget = if confirm.is_some() {
         IO_TIMEOUT * 5
     } else {
@@ -299,7 +340,7 @@ async fn register_with_client(
 
 // Redis scripts do not roll back errors. Validate the whole domain before
 // creating either the high-water hash or the database-specific binding.
-const REGISTER_EMPTY: &str = r#"
+const REGISTER: &str = r#"
 local h, marker, binding = KEYS[1], KEYS[2], KEYS[3]
 local run, generation, limit, prefix = ARGV[1], ARGV[2], tonumber(ARGV[3]), ARGV[4]
 local function uuid(s)
@@ -307,6 +348,42 @@ local function uuid(s)
         and string.match(s, '^[a-f0-9]+%-[a-f0-9]+%-[a-f0-9]+%-[a-f0-9]+%-[a-f0-9]+$')
         and string.sub(s,9,9) == '-' and string.sub(s,14,14) == '-'
         and string.sub(s,19,19) == '-' and string.sub(s,24,24) == '-'
+end
+local function valid_tick(value)
+    return value and #value <= 15 and string.match(value, '^%d+$') and tonumber(value) <= limit
+end
+if ARGV[5] == 'restore' then
+    local through = tonumber(ARGV[6])
+    local now = redis.call('TIME')
+    local tick = tonumber(now[1]) * 1000 + math.floor(tonumber(now[2]) / 1000) - tonumber(ARGV[7])
+    if not valid_tick(ARGV[6]) or tick <= through or tick > limit then
+        return redis.error_reply('SNOWFLAKE_CLOCK rejected')
+    end
+    if not uuid(generation) or redis.call('HGET', h, 'generation') == generation then
+        return redis.error_reply('SNOWFLAKE_GENERATION rejected')
+    end
+    local fields = {'run_id', run, 'generation', generation}
+    for i=0,63 do
+        if redis.call('EXISTS', prefix..i) == 1 then
+            return redis.error_reply('SNOWFLAKE_BUSY rejected')
+        end
+        local value = redis.call('HGET', h, tostring(i))
+        if value and (not valid_tick(value) or tonumber(value) > through) then
+            return redis.error_reply('SNOWFLAKE_BOUND rejected')
+        end
+        fields[#fields+1] = tostring(i)
+        fields[#fields+1] = ARGV[6]
+    end
+    local persist = redis.call('PTTL', h) >= 0
+    if not redis.acl_check_cmd('HSET', h, unpack(fields)) or
+        (persist and not redis.acl_check_cmd('PERSIST', h)) or
+        not redis.acl_check_cmd('MSET', binding, generation, marker, 'v2') then
+        return redis.error_reply('SNOWFLAKE_ACCESS rejected')
+    end
+    redis.call('HSET', h, unpack(fields))
+    if persist then redis.call('PERSIST', h) end
+    redis.call('MSET', binding, generation, marker, 'v2')
+    return generation
 end
 local existing = redis.call('EXISTS', h) == 1
 local version, bound = redis.call('GET', marker), redis.call('GET', binding)
@@ -335,7 +412,7 @@ for i=0,63 do
     end
     if existing then
         local value = redis.call('HGET', h, tostring(i))
-        if not value or #value > 15 or not string.match(value, '^%d+$') or tonumber(value) > limit then
+        if not valid_tick(value) then
             return redis.error_reply('SNOWFLAKE_METADATA rejected')
         end
     else
@@ -1237,6 +1314,160 @@ pub(crate) mod tests {
         conn: &mut ConnectionManager,
     ) -> std::collections::BTreeMap<String, String> {
         conn.hgetall(HWM).await.unwrap()
+    }
+
+    impl PrivateRedis {
+        fn config(&self) -> crate::config::RedisConfig {
+            crate::config::RedisConfig {
+                url: self.url.clone(),
+            }
+        }
+    }
+
+    async fn assert_restore_denied(
+        server: &PrivateRedis,
+        through: u64,
+        clock: impl FnOnce() -> SystemTime,
+        reason: &str,
+    ) {
+        let mut conn = server.connection().await;
+        let id = empty_context().id;
+        let keys = [binding(&id), marker(&id)];
+        let before = domain_fields(&mut conn).await;
+        let old: Vec<Option<String>> = conn.mget(&keys).await.unwrap();
+        let err = restore_through(&server.url, &id, through, clock)
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains(reason), "{err}");
+        assert_eq!(domain_fields(&mut conn).await, before);
+        assert_eq!(
+            conn.mget::<_, Vec<Option<String>>>(&keys).await.unwrap(),
+            old
+        );
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_snowflake_restore_app_clock() {
+        let server = PrivateRedis::start();
+        let clock = || SystemTime::UNIX_EPOCH + Duration::from_millis(EPOCH_MS + 42);
+        for bound in [42, 43, u64::MAX] {
+            assert_restore_denied(&server, bound, clock, "snowflake_recovery_app_clock").await;
+        }
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_snowflake_restore_redis_clock() {
+        let server = PrivateRedis::initialized().await;
+        let (seconds, _): (u64, u64) = redis::cmd("TIME")
+            .query_async(&mut server.connection().await)
+            .await
+            .unwrap();
+        let future = (seconds + 60) * 1000;
+        assert_restore_denied(
+            &server,
+            future - EPOCH_MS,
+            || SystemTime::UNIX_EPOCH + Duration::from_millis(future + 1),
+            "snowflake_recovery_redis_clock",
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_snowflake_restore_reserved() {
+        let server = PrivateRedis::initialized().await;
+        let mut conn = server.connection().await;
+        let _: () = conn.hset(HWM, 63, 9001).await.unwrap();
+        assert_restore_denied(&server, 9000, SystemTime::now, "snowflake_recovery_bound").await;
+        empty_context()
+            .restore_through(&server.config(), 9001)
+            .await
+            .unwrap();
+        assert_eq!(conn.hget::<_, _, u64>(HWM, 63).await.unwrap(), 9001);
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_snowflake_restore_busy() {
+        let server = PrivateRedis::initialized().await;
+        let mut conn = server.connection().await;
+        for (slot, owner) in [
+            (63, format!("v2:{}", Uuid::new_v4())),
+            (0, "legacy".to_owned()),
+        ] {
+            let key = format!("{SLOT_KEY_PREFIX}{slot}");
+            let _: () = conn.pset_ex(&key, &owner, SLOT_TTL_MS).await.unwrap();
+            assert_restore_denied(&server, 500, SystemTime::now, "snowflake_recovery_busy").await;
+            assert_eq!(conn.get::<_, String>(&key).await.unwrap(), owner);
+            let _: () = conn.del(&key).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_snowflake_restore_slots() {
+        let server = PrivateRedis::start();
+        let mut conn = server.connection().await;
+        let through = tick(SystemTime::now()).unwrap() - 60_000;
+        let db = empty_context();
+        let next = db.restore_through(&server.config(), through).await.unwrap();
+        let fields = domain_fields(&mut conn).await;
+        for i in 0..64 {
+            assert_eq!(fields[&i.to_string()], through.to_string());
+        }
+        let (_, run_id) = Session::connect(&server.client()).await.unwrap();
+        assert_eq!(fields["run_id"], run_id);
+        assert_eq!(fields["generation"], next.to_string());
+        for key in [HWM.to_owned(), marker(&db.id), binding(&db.id)] {
+            assert_eq!(conn.pttl::<_, i64>(key).await.unwrap(), -1);
+        }
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_snowflake_restore_rotate() {
+        let server = PrivateRedis::initialized().await;
+        let mut conn = server.connection().await;
+        let before = domain_fields(&mut conn).await;
+        let _: () = conn.hset(HWM, "run_id", "old").await.unwrap();
+        let _: () = conn.hdel(HWM, "27").await.unwrap();
+        let _: () = conn.expire(HWM, 600).await.unwrap();
+        let db = empty_context();
+        let new = db.restore_through(&server.config(), 300).await.unwrap();
+        assert!(!new.is_nil());
+        assert_ne!(new.to_string(), before["generation"]);
+        assert_eq!(domain_fields(&mut conn).await["27"], "300");
+        assert_eq!(conn.pttl::<_, i64>(HWM).await.unwrap(), -1);
+        assert_eq!(db.register_empty(&server.url).await.unwrap(), new);
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_snowflake_restore_binding() {
+        let server = PrivateRedis::start();
+        let db = empty_context();
+        let peer = crate::jupiter::redis::DbSnowflakeContext {
+            id: "b".repeat(64),
+            ..empty_context()
+        };
+        let old = peer.register_empty(&server.url).await.unwrap();
+        let next = db.restore_through(&server.config(), 500).await.unwrap();
+        let mut conn = server.connection().await;
+        assert_ne!(old, next);
+        assert_eq!(conn.get::<_, String>(marker(&db.id)).await.unwrap(), "v2");
+        assert_eq!(
+            conn.get::<_, String>(binding(&db.id)).await.unwrap(),
+            next.to_string()
+        );
+        assert_eq!(
+            conn.get::<_, String>(binding(&peer.id)).await.unwrap(),
+            old.to_string()
+        );
+        assert!(peer.register_empty(&server.url).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_snowflake_restore_unchanged() {
+        let server = PrivateRedis::start();
+        empty_context().register_empty(&server.url).await.unwrap();
+        let mut conn = server.connection().await;
+        let _: () = conn.hset(HWM, 62, "malformed").await.unwrap();
+        assert_restore_denied(&server, 700, SystemTime::now, "snowflake_recovery_bound").await;
     }
 
     struct Cutover {

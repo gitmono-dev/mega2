@@ -100,6 +100,21 @@ override and start HTTP with the original reference. Confirm that a premature
 `service init` issued no IDs. Check the explicit migration command's error
 output for the absence of the reference, endpoint and secret.
 
+The `k8s_readiness_snowflake_restore_` tests exercise the internal
+`DbSnowflakeContext::restore_through` operation against private Redis. Fence
+all writers in the allocation domain, disable rescheduling and drain leases
+before recovery. The caller supplies an audited upper bound in milliseconds
+relative to the generator epoch, covering every database and any lost
+reservations. Both the application clock and Redis TIME must be strictly
+past that bound. The script rejects live or legacy worker keys, malformed
+reservations and any readable slot above the bound before writing.
+
+Recovery fills missing slots, sets all 64 bounds to the audited value, records
+the current server run ID and rotates the generation. Only the calling
+database receives the new binding. Other bindings remain stale. Keep writers
+stopped after an uncertain response and verify state before proceeding.
+Retain the bounds on rollback and remove callers first.
+
 The `integration_k8s_readiness` process tests start HTTP services against
 separate PostgreSQL databases. They exercise first migration, explicit
 cutover mode, concurrent startup and interruption before registration.

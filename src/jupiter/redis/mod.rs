@@ -250,6 +250,23 @@ impl DbSnowflakeContext {
         snowflake_worker::register_empty(&config.url, &self.id, Some(db)).await
     }
 
+    /// Requires an offline, fully drained domain and an audited relative upper bound.
+    pub(crate) async fn restore_through(
+        &self,
+        config: &RedisConfig,
+        through: u64,
+    ) -> Result<uuid::Uuid, MegaError> {
+        crate::config::validate::validate_redis_url_literal("redis.url", &config.url)?;
+        ensure_redis_crypto_provider();
+        snowflake_worker::restore_through(
+            &config.url,
+            &self.id,
+            through,
+            std::time::SystemTime::now,
+        )
+        .await
+    }
+
     pub(crate) async fn existing(
         db: &DatabaseConnection,
         config: &crate::config::DbConfig,
