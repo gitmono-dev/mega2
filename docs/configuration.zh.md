@@ -109,6 +109,7 @@ mega2 --config /etc/mega2/config.toml config secret check redis.url \
 - `MEGA_SNOWFLAKE_DOMAIN` 默认为空。独立或克隆集群共享 Redis 和同名 PostgreSQL 端点时，分别设置稳定的唯一值。割接与运行时必须一致。修改它会改变数据库摘要。见[数据库准入与发号](deployment.zh.md#snowflake-发号进程)。
 - 存量部署、克隆库和无法证明无签发历史的环境请在所有构建完整应用上下文的进程上设置 `MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true`，包括服务副本和运行 `authz bootstrap-admin` 或 `debug storage-smoke` 的一次性任务，要求显式割接。仅变量未设置或值为 `false`（忽略大小写）时允许[首次迁移自动登记](deployment.zh.md#snowflake-发号进程)。其他值均关闭自动登记。
 - 自动登记要求完整应用先迁移空目录。若其他命令先触发迁移，请在独立初始化或启动前按[显式割接步骤](deployment.zh.md#snowflake-发号进程)核实历史。`service migrate --confirm-snowflake-cutover` 使用当前配置的直连 Redis 地址。普通 `service migrate` 不访问 Redis。
+- 若 `redis.url` 是 Vault 引用，普通迁移不解析该引用。显式确认遇到未解析引用时会返回 `snowflake_redis_override_required`。仅给该迁移进程安全注入指向相同实例和逻辑库的 `MEGA_REDIS__URL`，详见[部署步骤](deployment.zh.md#snowflake-发号进程)。
 - 运行 `mega2 config validate --deny-warnings --show-sources` 可检查环境变量名称。严格模式识别运行时变量 `MEGA_SNOWFLAKE_DOMAIN` 和 `MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER`。只有以大写 `MEGA_` 开头的未知名称才会触发这项检查。前缀缺失或大小写错误时，请直接核对部署中的变量名。该命令不检查 Redis 登记状态。
 - 请将主机、端口与库名直接写在 PostgreSQL URL 的主机部分和路径中。查询参数中的 `host`、`hostaddr`、`port` 或 `dbname` 会改变实际连接目标，Snowflake 准入会拒绝这些写法。省略端口时按 SQLx 使用有效的 `PGPORT`，未设置或无法解析则使用 5432。割接与服务应显式写出相同端口。
 - **`[buck]`**：Buck 上传 API：会话与文件限额（`session_timeout` / `max_file_size` / `max_files` / `max_concurrent_uploads`）、服务端并发限流（`upload_concurrency_limit` / `large_file_concurrency_limit` / `large_file_threshold`）、会话清理任务（`enable_session_cleanup` / `cleanup_interval` / `completed_retention_days`，部分热加载，见第 3 节）。

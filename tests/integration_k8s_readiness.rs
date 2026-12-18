@@ -1471,37 +1471,42 @@ fn k8s_readiness_snowflake_endpoint_mismatch_refusal() {
     assert_eq!(case.run(&alias, None, Some("marker_missing")), other);
 }
 
+impl AdmissionCase {
+    fn store_redis_secret(&self) {
+        use std::io::Write;
+        let mut child = Process::command(
+            self.root.path(),
+            self.url.as_str(),
+            &[
+                "config",
+                "secret",
+                "set",
+                "redis.url",
+                "--vault-path",
+                "config/it/redis/url",
+                "--field",
+                "value",
+                "--value-stdin",
+            ],
+        )
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(self.redis.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+    }
+}
+
 #[test]
 fn k8s_readiness_init_uses_read_only_vault_redis() {
-    use std::io::Write;
-
     let mut case = AdmissionCase::new();
     let url = case.url.clone();
-    let mut child = Process::command(
-        case.root.path(),
-        url.as_str(),
-        &[
-            "config",
-            "secret",
-            "set",
-            "redis.url",
-            "--vault-path",
-            "config/it/redis/url",
-            "--field",
-            "value",
-            "--value-stdin",
-        ],
-    )
-    .stdin(Stdio::piped())
-    .spawn()
-    .unwrap();
-    child
-        .stdin
-        .take()
-        .unwrap()
-        .write_all(case.redis.as_bytes())
-        .unwrap();
-    assert!(child.wait().unwrap().success());
+    case.store_redis_secret();
     let key = case.root.path().join("base/vault/core_key.json");
     let before = std::fs::read(&key).unwrap();
     let versions =
@@ -1524,6 +1529,161 @@ fn k8s_readiness_init_uses_read_only_vault_redis() {
     assert_eq!(case.run(&url, None, None), case.digest);
     assert!(std::fs::read(&key).unwrap() == before);
     assert!(versions(&case) == snapshot);
+}
+
+const REDIS_REF: &str = "vault://secret/config/it/redis/url#value";
+
+impl AdmissionCase {
+    fn configure_vault_redis(&self) {
+        let file = self.root.path().join("config.toml");
+        let mut config: toml::Value =
+            toml::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        config["redis"]["url"] = toml::Value::String(REDIS_REF.to_owned());
+        std::fs::write(file, toml::to_string(&config).unwrap()).unwrap();
+    }
+
+    fn without_override(&self, args: &[&str]) -> Command {
+        let mut command = self.command(args, true);
+        command.env_remove("MEGA_REDIS__URL");
+        command
+    }
+
+    fn vault_snapshot(&self) -> (Option<Vec<u8>>, Vec<String>) {
+        let key = self.root.path().join("base/vault/core_key.json");
+        let bytes = match std::fs::read(key) {
+            Ok(data) => Some(data),
+            Err(error) if error.kind() == ErrorKind::NotFound => None,
+            Err(_) => panic!("cannot inspect Vault key"),
+        };
+        let db = self.db();
+        let versions = self.database.runtime.block_on(async {
+            let versions = sea_orm::sqlx::query_scalar::<_, String>(
+                "SELECT 'v:' || id::text || ':' || xmin::text FROM vault
+                 UNION ALL SELECT 'c:' || xmin::text FROM vault_create_once ORDER BY 1",
+            )
+            .fetch_all(db.get_postgres_connection_pool())
+            .await
+            .unwrap();
+            db.close().await.unwrap();
+            versions
+        });
+        (bytes, versions)
+    }
+
+    fn vault_refusal(&mut self) {
+        let output = self.service_result(self.without_override(CONFIRM_ARGS), None);
+        for expected in [
+            "snowflake_redis_override_required",
+            "MEGA_REDIS__URL",
+            "same Redis",
+            "remove",
+        ] {
+            assert!(output.contains(expected), "missing override guidance");
+        }
+        assert_redacted_cutover(&output);
+        assert!(!output.contains("snowflake_generation="));
+        assert_eq!(
+            redis::cmd("DBSIZE").query::<usize>(&mut self.conn).unwrap(),
+            0
+        );
+    }
+}
+
+fn assert_redacted_cutover(log: &str) {
+    for private in [
+        "vault://",
+        "config/it/redis",
+        "redis://",
+        "postgres://",
+        "127.0.0.1:",
+        "private-sentinel",
+    ] {
+        assert!(!log.contains(private), "private cutover detail in output");
+    }
+}
+
+#[test]
+fn k8s_readiness_snowflake_cutover_vault_override() {
+    let mut case = AdmissionCase::new_database();
+    case.store_redis_secret();
+    case.configure_vault_redis();
+    let before = case.vault_snapshot();
+    assert!(before.0.is_some() && !before.1.is_empty());
+    case.vault_refusal();
+    assert!(case.vault_snapshot() == before);
+    let generation = case.confirm();
+    assert!(case.vault_snapshot() == before);
+    let address = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let args = [
+        "service",
+        "http",
+        "--host",
+        "127.0.0.1",
+        "-p",
+        &address.port().to_string(),
+    ];
+    let log = case.service_result(case.without_override(&args), Some(address.port()));
+    assert!(log.contains("Snowflake admission granted"));
+    case.check_binding();
+    assert_eq!(case.windows()["generation"], generation);
+    assert_ne!(case.windows()["48"], "0");
+}
+
+#[test]
+fn k8s_readiness_snowflake_cutover_no_vault() {
+    let mut case = AdmissionCase::new_database();
+    case.configure_vault_redis();
+    let status = case
+        .without_override(&["service", "migrate"])
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let empty = (None, Vec::new());
+    assert!(case.vault_snapshot() == empty);
+    case.vault_refusal();
+    assert!(case.vault_snapshot() == empty);
+    case.confirm();
+    assert!(case.vault_snapshot() == empty);
+}
+
+#[test]
+fn k8s_readiness_snowflake_cutover_error_redaction() {
+    let mut case = AdmissionCase::new();
+    case.configure_vault_redis();
+    case.vault_refusal();
+    let mut command = case.command(CONFIRM_ARGS, true);
+    command.env("MEGA_REDIS__URL", "redis://:private-sentinel@127.0.0.1:0");
+    let log = case.service_result(command, None);
+    assert!(log.contains("Snowflake worker lease unavailable"));
+    assert_redacted_cutover(&log);
+    let mut command = case.command(CONFIRM_ARGS, true);
+    command.env(
+        "MEGA_DATABASE__DB_URL",
+        "postgres://private-sentinel@127.0.0.1:1/unreachable",
+    );
+    command
+        .env("MEGA_DATABASE__CONNECT_TIMEOUT", "3")
+        .env("MEGA_DATABASE__ACQUIRE_TIMEOUT", "3");
+    let log = case.service_result(command, None);
+    assert!(log.contains("snowflake_migration_failed"));
+    assert_redacted_cutover(&log);
+    assert!(case.windows().is_empty() && case.slots().is_empty());
+}
+
+#[test]
+fn k8s_readiness_snowflake_precutover_secret_init() {
+    let mut case = AdmissionCase::new_database();
+    case.store_redis_secret();
+    case.configure_vault_redis();
+    assert_eq!(case.commits(), 0);
+    let snapshot = case.vault_snapshot();
+    case.rejected(case.without_override(INIT_ARGS), "marker_missing");
+    assert!(case.vault_snapshot() == snapshot);
+    assert_eq!(case.commits(), 0);
+    assert!(case.windows().is_empty() && case.slots().is_empty());
 }
 
 const CONFIRM_ARGS: &[&str] = &["service", "migrate", "--confirm-snowflake-cutover"];

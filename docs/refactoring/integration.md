@@ -91,6 +91,15 @@ digest and generation against Redis. Plain migration must work without Redis.
 For `legacy_lease`, distinguish expiring leases from persistent keys and follow
 the [operator procedure](../deployment.md#snowflake-id-allocation).
 
+The Vault cutover tests store a Redis URL through the real secret command.
+Plain migration leaves the reference alone. Explicit confirmation refuses an
+unresolved reference with `snowflake_redis_override_required`. Compare the core
+key and row versions before and after confirmation using a process-local
+`MEGA_REDIS__URL` for the same endpoint and logical database. Remove the
+override and start HTTP with the original reference. Confirm that a premature
+`service init` issued no IDs. Check the explicit migration command's error
+output for the absence of the reference, endpoint and secret.
+
 The `integration_k8s_readiness` process tests start HTTP services against
 separate PostgreSQL databases. They exercise first migration, explicit
 cutover mode, concurrent startup and interruption before registration.

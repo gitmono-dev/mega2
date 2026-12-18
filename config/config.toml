@@ -246,6 +246,11 @@ max_commits_in_memory = 50
 enable_caching = true
 
 [redis]
+# 迁移不启动 Vault。若 redis.url 使用 Vault 引用，显式确认时仅为迁移进程
+# 安全注入同端点、同逻辑库的 MEGA_REDIS__URL。用后移除，不将覆盖值写回配置。
+# Migration never opens Vault. For explicit confirmation with a Vault reference,
+# inject MEGA_REDIS__URL for the same endpoint and logical database only into
+# that command. Remove the override afterward and never save it over the reference.
 url = "redis://127.0.0.1:6379"
 
 # Buck upload API configuration (optional)

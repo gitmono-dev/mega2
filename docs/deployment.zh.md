@@ -150,6 +150,8 @@ cargo build --release -p mega2   # 产物 target/release/mega2
 
 **显式确认。** 停止所有写入者，先确认 Redis 已就绪。对于未绑定库，须从部署外的创建和变更工单核对命名空间、数据库摘要、创建时间、签发历史和责任人，确认从未签发 ID。缺少记录按已有历史处理。空表或新的 Redis 实例都不能证明没有历史。使用与服务相同的配置和已解析的直连 Redis 地址，按顺序执行以下命令。
 
+**使用 Vault 引用时。** 迁移命令不会启动 Vault。先按[配置指南](configuration.zh.md)保存密钥。即使只是写入密钥，也可能已经完成迁移，不能据此签发 ID。显式确认遇到未解析的 `redis.url` 会返回 `snowflake_redis_override_required`。请通过受控密钥注入渠道，只为下方第一条命令设置 `MEGA_REDIS__URL`，使用引用指向的同一 Redis 实例、端口和逻辑库。命令不会读取 Vault 来核对两者，须由运维事先核实。不要把连接值写进命令行、工单或日志。命令结束即移除覆盖，随后用原引用初始化并启动服务。
+
 ```bash
 mega2 --config /etc/mega2/config.toml service migrate --confirm-snowflake-cutover
 mega2 --config /etc/mega2/config.toml service init --yes
@@ -157,6 +159,8 @@ mega2 --config /etc/mega2/config.toml service init --yes
 
 第一条命令先完成迁移，成功时将 `snowflake_db_id=<摘要> snowflake_generation=<代号>` 写入标准输出。确认退出码为零并核对回执后再运行第二条命令或启动服务。如果关闭连接或输出失败，绑定可能已经写入。保持停写，核实绑定后可重跑确认取回回执。已有完整同代绑定的健康库可重复确认，保留原上界和租约。更换数据库端点后先重新核实身份和历史。
 
+- `snowflake_migration_failed` 表示连接数据库或迁移失败。保持停写，在受控终端运行普通 `service migrate` 排查原因。该命令不访问 Redis 或 Vault，可能应用尚未完成的迁移。修复后重新确认。
+- `snowflake_database_close_failed` 表示关闭数据库连接失败。先核验已写入的绑定，再按相同配置重复确认。若使用 Vault 引用，每次确认都要重新注入临时覆盖并在结束后移除。
 - `legacy_lease` 表示仍有旧租约。核实旧进程全部停止，等待有到期时间的租约失效。永久键不会自行过期，先核实签发历史并确认无主，再由运维按记录逐键清理。清理租约不能替代历史审计。
 - `snowflake_history_bound_required` 表示存在业务数据、查询失败或分配域损坏。先核对数据库权限、锁与域状态。无法证明零历史时保持停写，按已审计的历史上界恢复。Redis 不可用时先修复连接。
 - 回滚到旧二进制前先排空新进程，仅对回执中的库执行 `DEL mega2:snowflake:allocator_version:<db_id>`。保留持久上界，禁止清空域。再次升级须重新审计上界。Redis 重启后即使数据卷完整也须显式恢复。

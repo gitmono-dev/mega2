@@ -3,8 +3,8 @@ use std::io::Write;
 use clap::{Arg, ArgAction, ArgMatches, Command};
 
 use crate::{
-    common::errors::MegaResult,
-    config::Config,
+    common::errors::{MegaError, MegaResult},
+    config::{Config, secret::is_secret_ref_value},
     jupiter::{redis::DbSnowflakeContext, storage::init::database_connection},
 };
 
@@ -22,10 +22,24 @@ pub fn cli() -> Command {
 }
 
 pub(crate) async fn exec(mut config: Config, args: &ArgMatches) -> MegaResult {
+    let confirm = args.get_flag(CONFIRM);
+    if confirm && is_secret_ref_value(&config.redis.url) {
+        return Err(MegaError::Other(
+            "snowflake_redis_override_required: migration does not open Vault. Securely inject MEGA_REDIS__URL for the same Redis endpoint and logical database for this command only, then remove the override".to_owned(),
+        ));
+    }
     // Only the explicit migration job opts into the locked startup path.
     config.database.auto_migrate = true;
-    let connection = database_connection(&config.database).await?;
-    if args.get_flag(CONFIRM) {
+    let connection = database_connection(&config.database)
+        .await
+        .map_err(|error| {
+            if confirm {
+                MegaError::Other("snowflake_migration_failed".to_owned())
+            } else {
+                error
+            }
+        })?;
+    if confirm {
         let db = DbSnowflakeContext::existing(&connection, &config.database).await?;
         let generation = db.confirm_cutover(&connection, &config.redis).await?;
         let id = db.id;
@@ -36,7 +50,13 @@ pub(crate) async fn exec(mut config: Config, args: &ArgMatches) -> MegaResult {
             "snowflake_db_id={id} snowflake_generation={generation}"
         )?;
     }
-    connection.close().await?;
+    connection.close().await.map_err(|error| {
+        if confirm {
+            MegaError::Other("snowflake_database_close_failed".to_owned())
+        } else {
+            error.into()
+        }
+    })?;
     tracing::info!("Database migrations completed");
     Ok(())
 }

@@ -16,6 +16,7 @@
 - **事务性**：初始 commit、`main` ref、tree/blob 元数据在同一 Postgres 事务内批量写入；blob 原始内容经 `GitService::put_objects` 写入对象存储。
 - **前提** 先完成迁移和本库的[显式割接](../deployment.zh.md#snowflake-发号进程)。独立初始化只检查数据库标记、分配代号和 Redis 租约，不自动批准新库。Redis 使用 Vault 引用时按只读方式解析。首次、重复和指定 `--commit-time` 的调用均在生成任何 ID 之前检查，失败时不会创建初始提交。
 - 只有完整应用先迁移从未签发 ID 的空库时才可以[自动登记](../deployment.zh.md#snowflake-发号进程)。若先单独迁移、迁移后登记中断或强制显式割接，请先停写，按部署手册核实历史。使用直连 Redis 配置执行 `service migrate --confirm-snowflake-cutover`，核对数据库摘要和代号后再运行 `service init`。
+- 迁移不启动 Vault。若先写入 Redis 密钥，请按[同端点覆盖步骤](../deployment.zh.md#snowflake-发号进程)完成显式确认。仅为该迁移进程注入 `MEGA_REDIS__URL`，随后移除覆盖，初始化继续使用原引用。
 - **一次性引导**：不启动监听、只完成初始化时运行：
 
   ```bash
