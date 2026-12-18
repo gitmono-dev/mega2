@@ -140,6 +140,10 @@ cargo build --release -p mega2   # 产物 target/release/mega2
 
 ### Snowflake 发号进程
 
+仅在能确认命名空间从未签发过 ID 时才允许自动登记。存量部署、恢复或克隆环境在首次启动前就要为所有使用完整应用上下文的进程设置 `MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true`，包括服务副本、`authz bootstrap-admin`、`debug storage-smoke` 和调用这些命令的一次性任务。此开关保留已通过校验的现有绑定。
+
+启用 `database.auto_migrate` 且允许自动登记时，只有在迁移锁内观察到空目录并成功完成首次迁移的完整应用进程可以登记。它会在领取租约前核验 Redis 实例、代号、64 个槽位及租约。新域的预留上界均为零。已有健康域保留原代号和上界，只增加本库绑定。若其他副本在登记完成前被拒绝，待确认同一数据库的标记和代号均已写入后重试。若迁移提交后、登记前中断，重启不会自动补标。请在停止写入并核实历史后执行显式割接。切勿删除迁移记录来触发登记。
+
 每个写库单独准入。停机排空旧写入者，完成迁移和该库的显式割接后，再执行 `service init --yes`。重复初始化和指定 `--commit-time` 也需要准入。单独初始化不会自行写入割接标记。服务和 `import-repo remove` 也必须通过相同检查。
 
 同一份已迁移目录通过不同端点访问会得到不同的 `snowflake_db_id`。割接和服务须使用相同的 PostgreSQL 主机、端口、数据库名、当前 schema、`MEGA_SNOWFLAKE_DOMAIN` 及 Redis 分配域。两个独立集群共用相同端点别名和 Redis 时，务必配置不同的隔离域。克隆或恢复后先核对实际摘要，按新库身份重新审计割接。

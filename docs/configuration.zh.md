@@ -107,6 +107,7 @@ mega2 --config /etc/mega2/config.toml config secret check redis.url \
 - **`[blame]`**：大文件阈值与遍历资源：`max_lines_threshold`、`max_size_threshold`、`default_chunk_size`、`max_commits_in_memory`、`enable_caching`。
 - **`[redis]`**：`url`。缓存 / 分布式锁 / snowflake worker 租约等；可作 Vault SecretRef 托管。
 - `MEGA_SNOWFLAKE_DOMAIN` 默认为空。独立或克隆集群共享 Redis 和同名 PostgreSQL 端点时，分别设置稳定的唯一值。割接与运行时必须一致。修改它会改变数据库摘要。见[数据库准入与发号](deployment.zh.md#snowflake-发号进程)。
+- 存量部署、克隆库和无法证明无签发历史的环境请在所有构建完整应用上下文的进程上设置 `MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true`，包括服务副本和运行 `authz bootstrap-admin` 或 `debug storage-smoke` 的一次性任务，要求显式割接。仅变量未设置或值为 `false`（忽略大小写）时允许[首次迁移自动登记](deployment.zh.md#snowflake-发号进程)。其他值均关闭自动登记。
 - 请将主机、端口与库名直接写在 PostgreSQL URL 的主机部分和路径中。查询参数中的 `host`、`hostaddr`、`port` 或 `dbname` 会改变实际连接目标，Snowflake 准入会拒绝这些写法。省略端口时按 SQLx 使用有效的 `PGPORT`，未设置或无法解析则使用 5432。割接与服务应显式写出相同端口。
 - **`[buck]`**：Buck 上传 API：会话与文件限额（`session_timeout` / `max_file_size` / `max_files` / `max_concurrent_uploads`）、服务端并发限流（`upload_concurrency_limit` / `large_file_concurrency_limit` / `large_file_threshold`）、会话清理任务（`enable_session_cleanup` / `cleanup_interval` / `completed_retention_days`，部分热加载，见第 3 节）。
 - **`[artifacts_gc]`**：无引用 artifact blob 的 GC（`enable` / `interval_secs` / `grace_secs` / `batch_limit`），默认关；运行中调参热加载，从关闭到开启需重启。

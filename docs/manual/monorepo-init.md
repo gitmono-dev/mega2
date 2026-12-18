@@ -21,6 +21,8 @@ transaction; raw blob contents go to the configured object store.
 
 Complete migration and [explicit cutover](../deployment.md#snowflake-id-allocation) for this database first. Standalone initialization checks the database marker, generation and Redis lease. It never grants admission to a new database. It resolves Redis Vault references read-only. The first run, repeat runs and `--commit-time` all check admission before generating any ID. Failure leaves the initial commit unwritten.
 
+A service can [register automatically](../deployment.md#snowflake-id-allocation) during the first migration of a new database. If you migrated separately, registration was interrupted or explicit cutover is required, complete cutover before running `service init`.
+
 For a one-time bootstrap without starting listeners, run:
 
 ```bash

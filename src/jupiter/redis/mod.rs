@@ -188,7 +188,22 @@ pub(crate) async fn init_connection_with_context(
     let db = db.ok_or_else(crate::jupiter::utils::id_generator::unavailable)?;
     let conn = init_connection(config).await?;
     #[cfg(not(test))]
-    snowflake_worker::start(&config.url, &db.id, shutdown).await?;
+    {
+        // Only the migration lock winner observed the pre-migration catalog.
+        // A failed or interrupted registration must never be inferred on retry.
+        if db.auto_migrate && db.was_fresh_before_migrate && !shutdown.is_cancelled() {
+            let registration_enabled = match std::env::var("MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER") {
+                Err(std::env::VarError::NotPresent) => true,
+                Ok(value) => value.eq_ignore_ascii_case("false"),
+                Err(std::env::VarError::NotUnicode(_)) => false,
+            };
+            if registration_enabled {
+                let generation = db.register_empty(&config.url).await?;
+                tracing::info!(%generation, "Snowflake fresh database registered");
+            }
+        }
+        snowflake_worker::start(&config.url, &db.id, shutdown).await?;
+    }
     #[cfg(test)]
     {
         if db.id.is_empty() || shutdown.is_cancelled() {

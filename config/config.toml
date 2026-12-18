@@ -57,6 +57,11 @@ sqlx_logging = false
 # Set to false for a runtime role after a separate migration has finished.
 # Startup then verifies history, the queue seed and the metadata family.
 auto_migrate = true
+# 存量、恢复及克隆部署须设置 MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true。
+# 仅首次迁移空目录且无签发历史时可自动登记。中断后请手动割接。
+# Set MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true for existing, restored or cloned deployments.
+# Only first migration of an empty catalog without prior issuance allows automatic
+# registration. If interrupted, complete cutover manually.
 
 [monorepo]
 ## Monorepo product rules (authoritative: docs/monorepo.md):

@@ -803,23 +803,7 @@ fn issuer_harness(root: &Path) -> std::path::PathBuf {
     paths.into_iter().next().unwrap()
 }
 
-#[test]
-fn k8s_readiness_snowflake_pause_leaks_zero() {
-    let root = tempfile::tempdir().unwrap();
-    let exe = issuer_harness(root.path());
-    let server = snowflake::IssuerRedis::start();
-    let (address, mut conn) = server.seed();
-    const TEST: &str =
-        "jupiter::utils::id_generator::tests::k8s_readiness_pause_across_next_id_discards_id";
-    let mut child = Process(
-        Command::new(exe)
-            .current_dir(root.path())
-            .env_clear()
-            .env("MEGA2_TEST_PAUSE_ISSUER", address.to_string())
-            .args([TEST, "--exact"])
-            .spawn()
-            .unwrap(),
-    );
+fn wait_for_stop(child: Process) -> Process {
     let pid = libc::pid_t::try_from(child.0.id()).unwrap();
     let start = Instant::now();
     loop {
@@ -839,6 +823,27 @@ fn k8s_readiness_snowflake_pause_leaks_zero() {
         assert!(start.elapsed() < Duration::from_secs(20));
         sleep(Duration::from_millis(10));
     }
+    child
+}
+
+#[test]
+fn k8s_readiness_snowflake_pause_leaks_zero() {
+    let root = tempfile::tempdir().unwrap();
+    let exe = issuer_harness(root.path());
+    let server = snowflake::IssuerRedis::start();
+    let (address, mut conn) = server.seed();
+    const TEST: &str =
+        "jupiter::utils::id_generator::tests::k8s_readiness_pause_across_next_id_discards_id";
+    let child = Process(
+        Command::new(exe)
+            .current_dir(root.path())
+            .env_clear()
+            .env("MEGA2_TEST_PAUSE_ISSUER", address.to_string())
+            .args([TEST, "--exact"])
+            .spawn()
+            .unwrap(),
+    );
+    let mut child = wait_for_stop(child);
     let mut ttl = || {
         redis::cmd("PTTL")
             .arg("mega2:snowflake:worker:0")
@@ -869,17 +874,25 @@ struct AdmissionCase {
 
 impl AdmissionCase {
     fn new() -> Self {
+        Self::with_migrations(true)
+    }
+
+    fn with_migrations(migrate: bool) -> Self {
         let root = tempfile::tempdir().unwrap();
         common::write_full_config(&root.path().join("config.toml"));
         let mut url = Url::parse(&std::env::var("MEGA_DATABASE__DB_URL").unwrap()).unwrap();
         let database = DatabaseGuard::create(url.as_str());
         url.set_path(&database.name);
-        let digest = database.runtime.block_on(async {
-            let db = Database::connect(url.as_str()).await.unwrap();
-            let digest = snowflake::identify(&db, &database.name, url.as_str(), true).await;
-            db.close().await.unwrap();
-            digest
-        });
+        let digest = if migrate {
+            database.runtime.block_on(async {
+                let db = Database::connect(url.as_str()).await.unwrap();
+                let digest = snowflake::identify(&db, &database.name, url.as_str(), true).await;
+                db.close().await.unwrap();
+                digest
+            })
+        } else {
+            String::new()
+        };
         let server = snowflake::IssuerRedis::ephemeral();
         let (addr, conn) = server.empty();
         Self {
@@ -1011,6 +1024,321 @@ impl AdmissionCase {
             assert!(self.commits() > 0);
         }
         digest.to_owned()
+    }
+}
+
+const AUTO_ARGS: &[&str] = &["service", "http", "--host", "127.0.0.1", "-p", "0"];
+
+impl AdmissionCase {
+    fn new_database() -> Self {
+        Self::with_migrations(false)
+    }
+
+    fn service_result(&self, mut command: Command, ready: Option<u16>) -> String {
+        let log = tempfile::NamedTempFile::new_in(self.root.path()).unwrap();
+        let mut service = Process(
+            command
+                .stdout(log.as_file().try_clone().unwrap())
+                .stderr(log.as_file().try_clone().unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        if let Some(port) = ready {
+            service.wait_for(|| TcpStream::connect(("127.0.0.1", port)).ok());
+            assert!(service.signal(libc::SIGTERM).success());
+        } else {
+            let limit = Instant::now() + Duration::from_secs(75);
+            loop {
+                if let Some(status) = service.0.try_wait().unwrap() {
+                    assert_eq!(status.code(), Some(1));
+                    break;
+                }
+                let bytes = std::fs::read(log.path()).unwrap();
+                let text = String::from_utf8_lossy(&bytes);
+                assert!(
+                    !text.contains("Snowflake admission granted"),
+                    "unexpected admission"
+                );
+                assert!(Instant::now() < limit, "startup refusal timed out");
+                sleep(Duration::from_millis(40));
+            }
+        }
+        let output = std::fs::read_to_string(log.path()).unwrap();
+        assert!(!output.contains(self.redis.as_str()) && !output.contains(self.url.as_str()));
+        output
+    }
+
+    fn admitted(&self, explicit: bool) -> String {
+        let addr = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap();
+        let mut cmd = self.command(
+            &[
+                "service",
+                "http",
+                "--host",
+                "127.0.0.1",
+                "-p",
+                &addr.port().to_string(),
+            ],
+            true,
+        );
+        if explicit {
+            cmd.env("MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER", "false");
+        }
+        let output = self.service_result(cmd, Some(addr.port()));
+        assert!(output.contains("Snowflake admission granted"));
+        output
+    }
+
+    fn check_binding(&mut self) -> String {
+        use redis::Commands;
+        let digest = self.digest_for(&self.url);
+        let generation = self.windows()["generation"].clone();
+        assert_eq!(
+            self.conn
+                .get::<_, String>(format!("mega2:snowflake:allocator_version:{digest}"))
+                .unwrap(),
+            "v2"
+        );
+        assert_eq!(
+            self.conn
+                .get::<_, String>(format!("mega2:snowflake:generation:{digest}"))
+                .unwrap(),
+            generation
+        );
+        assert!(self.slots().is_empty());
+        digest
+    }
+
+    fn rejected(&mut self, command: Command, reason: &str) {
+        let before = self.windows();
+        let output = self.service_result(command, None);
+        assert!(output.contains(reason), "expected {reason}");
+        assert!(!output.contains("Snowflake fresh database registered"));
+        if reason == "marker_missing" {
+            assert!(output.contains("--confirm-snowflake-cutover"));
+        }
+        assert_eq!(self.windows(), before);
+        let digest = self.digest_for(&self.url);
+        for kind in ["allocator_version", "generation"] {
+            assert_eq!(
+                redis::cmd("EXISTS")
+                    .arg(format!("mega2:snowflake:{kind}:{digest}"))
+                    .query::<u32>(&mut self.conn)
+                    .unwrap(),
+                0
+            );
+        }
+    }
+}
+
+#[test]
+fn k8s_readiness_snowflake_auto_write_fresh_vs_existing() {
+    let mut case = AdmissionCase::new_database();
+    let log = case.admitted(false);
+    assert_eq!(
+        log.matches("Snowflake fresh database registered").count(),
+        1
+    );
+    assert!(log.contains(&case.check_binding()));
+    let mut migrated = AdmissionCase::new();
+    migrated.rejected(migrated.command(AUTO_ARGS, true), "marker_missing");
+    let mut locked = AdmissionCase::new_database();
+    let mut cmd = locked.command(AUTO_ARGS, true);
+    cmd.env("MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER", "true");
+    locked.rejected(cmd, "marker_missing");
+    let mut cmd = locked.command(AUTO_ARGS, true);
+    cmd.env("MEGA_DATABASE__AUTO_MIGRATE", "false");
+    locked.rejected(cmd, "marker_missing");
+}
+
+#[test]
+fn k8s_readiness_snowflake_db_scope_isolation() {
+    let mut first = AdmissionCase::new_database();
+    first.admitted(false);
+    let digest = first.check_binding();
+    let before = first.windows();
+    let other = AdmissionCase::new();
+    let mut command = other.command(AUTO_ARGS, true);
+    command.env("MEGA_REDIS__URL", &first.redis);
+    let log = other.service_result(command, None);
+    assert!(log.contains("marker_missing") && log.contains(&other.digest));
+    assert_ne!(other.digest, digest);
+    assert_eq!(first.windows(), before);
+    assert_eq!(first.check_binding(), digest);
+    assert_eq!(
+        redis::cmd("EXISTS")
+            .arg(format!(
+                "mega2:snowflake:allocator_version:{}",
+                other.digest
+            ))
+            .query::<u32>(&mut first.conn)
+            .unwrap(),
+        0
+    );
+}
+
+#[test]
+fn k8s_readiness_snowflake_concurrent_bootstrap() {
+    let mut case = AdmissionCase::new_database();
+    // Stall the first worker before registration, after its migration commits.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let mut first = Process(
+        case.command(AUTO_ARGS, true)
+            .env(
+                "MEGA_REDIS__URL",
+                format!("redis://{}", listener.local_addr().unwrap()),
+            )
+            .spawn()
+            .unwrap(),
+    );
+    let _waiting = first.wait_for(|| listener.accept().ok());
+    let pid = libc::pid_t::try_from(first.0.id()).unwrap();
+    // SAFETY: the child remains owned and unreaped.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    let mut first = wait_for_stop(first);
+    case.rejected(case.command(AUTO_ARGS, true), "marker_missing");
+    assert!(first.0.try_wait().unwrap().is_none());
+    assert_eq!(first.signal(libc::SIGKILL).signal(), Some(libc::SIGKILL));
+    case.rejected(case.command(AUTO_ARGS, true), "marker_missing");
+    assert!(case.windows().is_empty());
+
+    let mut live = AdmissionCase::new_database();
+    let mut registrations = 0;
+    let mut grants = 0;
+    let mut contenders = Vec::new();
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let ports = [0, 1].map(|_| TcpListener::bind("127.0.0.1:0").unwrap());
+    for port in ports {
+        let addr = port.local_addr().unwrap();
+        drop(port);
+        let log = tempfile::NamedTempFile::new_in(live.root.path()).unwrap();
+        let process = Process(
+            live.command(
+                &[
+                    "service",
+                    "http",
+                    "--host",
+                    "127.0.0.1",
+                    "-p",
+                    &addr.port().to_string(),
+                ],
+                false,
+            )
+            .stdout(log.as_file().try_clone().unwrap())
+            .stderr(log.as_file().try_clone().unwrap())
+            .spawn()
+            .unwrap(),
+        );
+        contenders.push((process, log, addr));
+    }
+    let limit = Instant::now() + Duration::from_secs(120);
+    for (mut child, log, addr) in contenders {
+        loop {
+            if let Some(status) = child.0.try_wait().unwrap() {
+                assert_eq!(status.code(), Some(1));
+                assert!(
+                    std::fs::read_to_string(log.path())
+                        .unwrap()
+                        .contains("marker_missing")
+                );
+                break;
+            }
+            if client
+                .get(format!("http://{addr}/readyz"))
+                .send()
+                .is_ok_and(|res| res.status().is_success())
+            {
+                assert!(
+                    std::fs::read_to_string(log.path())
+                        .unwrap()
+                        .contains("Snowflake admission granted")
+                );
+                grants += 1;
+                assert!(child.signal(libc::SIGTERM).success());
+                break;
+            }
+            assert!(
+                Instant::now() < limit,
+                "concurrent service startup timed out"
+            );
+            sleep(Duration::from_millis(50));
+        }
+        registrations += std::fs::read_to_string(log.path())
+            .unwrap()
+            .matches("Snowflake fresh database registered")
+            .count();
+    }
+    assert_eq!(registrations, 1);
+    assert!(grants >= 1);
+    let digest = live.check_binding();
+    let after = live.admitted(false);
+
+    assert!(!after.contains("Snowflake fresh database registered"));
+    assert_eq!(live.check_binding(), digest);
+}
+
+#[test]
+fn k8s_readiness_snowflake_auto_rejects_damaged_domain() {
+    use redis::Commands;
+    for (fault, reason) in [
+        ("old", "legacy_lease"),
+        ("orphan", "generation_mismatch"),
+        ("damaged", "allocator_unavailable"),
+        ("snapshot", "generation_mismatch"),
+    ] {
+        let mut case = AdmissionCase::new_database();
+        let h = "mega2:snowflake:hwm:v2";
+        match fault {
+            "damaged" | "snapshot" => {
+                snowflake::seed_empty_domain(&mut case.conn);
+                if fault == "damaged" {
+                    case.conn.hdel::<_, _, ()>(h, 63).unwrap();
+                } else {
+                    case.conn
+                        .hset::<_, _, _, ()>(h, "run_id", "0".repeat(40))
+                        .unwrap();
+                }
+            }
+            _ => {
+                let token = if fault == "old" {
+                    "old".to_owned()
+                } else {
+                    format!("v2:{}", uuid::Uuid::new_v4())
+                };
+                case.conn
+                    .set_ex::<_, _, ()>(FIXED_SLOT, token, 180)
+                    .unwrap();
+            }
+        }
+        case.rejected(case.command(AUTO_ARGS, true), reason);
+        case.rejected(case.command(AUTO_ARGS, true), "marker_missing");
+    }
+}
+
+#[test]
+fn k8s_readiness_snowflake_auto_healthy_domain() {
+    use redis::Commands;
+    let mut case = AdmissionCase::new_database();
+    snowflake::seed_empty_domain(&mut case.conn);
+    case.conn
+        .hset::<_, _, _, ()>("mega2:snowflake:hwm:v2", 63, 333)
+        .unwrap();
+    let before = case.windows();
+    let output = case.admitted(true);
+    assert!(output.contains(&case.check_binding()));
+    let after = case.windows();
+    for (key, value) in before {
+        if key != "48" {
+            assert_eq!(after[&key], value);
+        }
     }
 }
 

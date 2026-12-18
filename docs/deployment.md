@@ -140,6 +140,10 @@ On Unix, send `SIGTERM` or `SIGINT` directly to the mega2 service process. Durin
 
 ### Snowflake ID allocation
 
+Allow automatic registration only if you can establish that the namespace has never issued IDs. For existing deployments, restores and clones, set `MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true` before first startup for all processes that create the full application context. Include service replicas and one-off jobs running `authz bootstrap-admin` or `debug storage-smoke`. This setting preserves validated bindings.
+
+With `database.auto_migrate` enabled and automatic registration allowed, only the process that built the full application context, observed an empty catalog under the migration lock and completed the first migration may register. Before claiming a lease it checks the Redis instance, generation, all 64 slots and their leases. A new domain starts with zero reservations. An existing healthy domain keeps its generation and bounds and gains only the new database binding. If another replica is denied during registration, verify both the marker and generation for the same database before retrying. If registration is interrupted after migration commits, restarting will not recreate the marker. Stop writers, verify the issuance history and perform explicit cutover. Never delete migration history to trigger registration.
+
 Admission is per database. Stop and drain old writers, migrate and complete explicit cutover for that database before running `service init --yes`. Repeated initialization and `--commit-time` require admission too. Standalone initialization never writes the cutover marker. The service and `import-repo remove` must pass the same check.
 
 Accessing the same migrated catalog through different endpoints produces distinct `snowflake_db_id` values. Use the same PostgreSQL host, port, database name, current schema, `MEGA_SNOWFLAKE_DOMAIN` and Redis allocation domain for cutover and runtime. Give independent clusters different isolation domains if they share both an endpoint alias and Redis. After cloning or restoring, check the actual digest and audit cutover for the new identity.

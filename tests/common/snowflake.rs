@@ -106,26 +106,30 @@ impl IssuerRedis {
 
     pub fn seed(&self) -> (SocketAddr, redis::Connection) {
         let (address, mut connection) = self.empty();
-        let info = redis::cmd("INFO")
-            .arg("server")
-            .query::<String>(&mut connection)
-            .unwrap();
-        let run = info
-            .lines()
-            .find_map(|line| line.strip_prefix("run_id:"))
-            .unwrap();
-        let mut seed = redis::cmd("HSET");
-        seed.arg("mega2:snowflake:hwm:v2")
-            .arg("run_id")
-            .arg(run)
-            .arg("generation")
-            .arg(uuid::Uuid::new_v4().to_string());
-        for slot in 0..64 {
-            seed.arg(slot).arg(0);
-        }
-        assert_eq!(seed.query::<usize>(&mut connection).unwrap(), 66);
+        seed_empty_domain(&mut connection);
         (address, connection)
     }
+}
+
+pub fn seed_empty_domain(connection: &mut redis::Connection) {
+    let info = redis::cmd("INFO")
+        .arg("server")
+        .query::<String>(&mut *connection)
+        .unwrap();
+    let run = info
+        .lines()
+        .find_map(|line| line.strip_prefix("run_id:"))
+        .unwrap();
+    let mut seed = redis::cmd("HSET");
+    seed.arg("mega2:snowflake:hwm:v2")
+        .arg("run_id")
+        .arg(run)
+        .arg("generation")
+        .arg(uuid::Uuid::new_v4().to_string());
+    for slot in 0..64 {
+        seed.arg(slot).arg(0);
+    }
+    assert_eq!(seed.query::<usize>(&mut *connection).unwrap(), 66);
 }
 
 impl Drop for IssuerRedis {

@@ -50,6 +50,14 @@ binding and check that a stale run ID, damaged metadata, legacy lease or
 orphaned v2 state leaves the domain unchanged. This operation alone neither
 starts a worker nor verifies PostgreSQL history.
 
+The `integration_k8s_readiness` process tests start HTTP services against
+separate PostgreSQL databases. They exercise first migration, explicit
+cutover mode, concurrent startup and interruption before registration.
+Compare the database marker and generation with the worker domain and
+verify that rejected attempts leave reservations intact. See
+[Snowflake ID allocation](../deployment.md#snowflake-id-allocation)
+for the deployment prerequisites.
+
 The Git CLI, GitHub sync and readiness targets use
 `tests/common/snowflake.rs` to check a newly created UUID-named PostgreSQL
 database, commit migrations and derive its digest with the production helper.
