@@ -85,7 +85,7 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-67 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-63 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
@@ -100,6 +100,7 @@
 | `2026-12-17 22:56:59 UTC` | R67 双审修订（`v0.68`） | KRD-31 拆出 KRD-65 配置校验，KRD-61、62 分别拆出 KRD-66、67 命令行。修正交接与发布复核、测试矩阵、依赖、分组、风险、手册及账本。 | KRD-31 → 65，61 → 66，62 → 67 | 双仓计划与五份账本 |
 | `2026-12-17 22:36:15 UTC` | R66 双审修订（`v0.67`） | KRD-31 分拆为自动登记、显式确认、停机恢复、同代加入、操作手册。KRD-17 校验封签后治理链和真实 KUI-12，三方对照原外部摘要。 | KRD-31 → 61..64 | 两计划与五账本，保留已签名成员 |
 | `2026-12-17 22:16:38 UTC` | KRD-56 后 ER-03 复核修订（`v0.66`） | KRD-31 同一命令的参数与配置传递补入分发文件，核对已封签 KUI-28 之后的纯计划签名续接。 | 60 + 37 卡不变 | 双仓 M0 和五份账本 |
+| `2026-12-18 15:59:25 UTC` | KRD-63 本地验收 | 停机窗口同代登记存储契约。 | KRD-63 | 实施证据、状态与索引 |
 | `2026-12-18 15:25:58 UTC` | KRD-67 本地验收 | 迁移命令的有界历史恢复。 | KRD-67 | 实施证据、状态与索引 |
 | `2026-12-18 14:43:44 UTC` | KRD-62 本地验收 | 停机换代与持久上界恢复存储契约。 | KRD-62 | 实施证据、状态与索引 |
 | `2026-12-18 14:00:04 UTC` | KRD-69 本地验收 | 迁移命令的 Vault 隔离与同端点覆盖。 | KRD-69 | 实施证据、状态与索引 |
@@ -4927,7 +4928,7 @@ VER1 的 flags 参数矩阵包含 restore_overflow，实测 epoch 之前与最�
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 自 `KRD-31` 拆出。拆出 `KRD-70` 接入命令。KRD-62 的原子换代新增 join_generation=新 UUID，持久恢复上界单独存为 recovery_through，64 槽共同使用它作为初值，首次领取后仍保留该字段。加入验明当前实例、恢复代号、统一上界与零租约。只能为当前库登记，禁止重置任何槽或重开已关闭窗口。复用 KRD-55 首次领取时 HDEL join_generation。
 
@@ -4941,25 +4942,25 @@ VER1 的 flags 参数矩阵包含 restore_overflow，实测 epoch 之前与最�
 
 **Acceptance criteria:**
 
-- [ ] 原子恢复记录 join_generation 等于新代号
-- [ ] 恢复时持久记录独立上界
-- [ ] 加入代号匹配本代恢复记录
-- [ ] 加入上界等于已审计的值
-- [ ] 任一租约阻止加入
-- [ ] 任一槽已扩展时禁止加入
-- [ ] 停机加入仅登记指定库于原代
-- [ ] 实例 run_id 变化时加入被拒绝
+- [x] 原子恢复记录 join_generation 等于新代号
+- [x] 恢复时持久记录独立上界
+- [x] 加入代号匹配本代恢复记录
+- [x] 加入上界等于已审计的值
+- [x] 任一租约阻止加入
+- [x] 任一槽已扩展时禁止加入
+- [x] 停机加入仅登记指定库于原代
+- [x] 实例 run_id 变化时加入被拒绝
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_join_open -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_join_record -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_join_generation -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_join_bound -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_join_leases -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_join_extended -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_join_shared -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_join_instance -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_join_open -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_join_record -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_join_generation -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_join_bound -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_join_leases -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_join_extended -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_join_shared -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib jupiter::redis::snowflake_worker::tests::k8s_readiness_snowflake_join_instance -- --exact` `(new)`
 
 使用独占 Redis。将记录与同一次恢复参数逐字段比对，KRD-70 独立核验失败后的状态与 KRD-55 首次领取关闭窗口的回归。
 
@@ -34461,6 +34462,9 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-63（2026-12-18 15:59:25 UTC，`CARD_BASE=ca4c3a7924e52ce5e1e64e7fe62af4c68dd435a5`）。已核对 KRD-67 父链、签名头与末尾 DCO，回填其 SHA。在原恢复脚本同一 HSET 记录 join_generation 和独立 recovery_through。共享库通过同一非重连会话核验实例与持久散列，要求本代号、恢复记录与加入窗口一致，64 槽均为同一上界且无 worker 键。仅 MSET 当前库绑定和 v2 标记，不重写域。首次领取关闭窗口，释放后保留审计上界。独占 Redis 测试逐项比对拒绝前后域及双库绑定，并验证同代重复加入、失配、缺字段、异常槽、旧租约、TTL、实例变化与实际领取释放。内部契约同步 docs/refactoring/integration.md，CLI 接入属于 KRD-70。指定 8 项、CLI 12、commands 131、Redis 70、integration_k8s_readiness 38 全部通过，零忽略，指定用例已含在 Redis 套件。格式、Clippy、两类构建、GC-11 和双仓静态验收通过。
+ER-05 两条 P2 由 KRD-70 接续，实测从未登记的第二库写入 v2、领取并释放，补充文档明确释放后仍保持关闭，实例变更使用保留 AOF 的实际重启。 本卡 SHA 由后续提交回填。
+
 KRD-67（2026-12-18 15:25:58 UTC，`CARD_BASE=14bcc7ddd6693f6e7f99b2c9d4af250acc9b008e`）。已核对 KRD-62 父链、签名头与末尾 DCO，回填其 SHA。按用户指示改用本机新版 Libra 0.30.808，FC-15 在对应的干净稳定版本 8b32ab6000947161157ac2e5b69f4d61cbd93de2 上分别复验，执行前后均核对源码未改。2026-12-18 14:49:30 UTC 完成。feature-off 回退通过，feature-on 仍在 Libra tests/media_fastcdc_test.rs:794 的恢复上传 PUT 返回 401。该测试仅取 batch 上传地址，遗漏 X-Mega-LFS-Upload-Grant，未变更鉴权、外部源码与断言，未重试确定性拒绝。Libra 构建含外部警告。此项独立失败沿用 KRD-66 的交接披露，未计入本计划通过数。
 单库恢复命令要求显式确认。只接受可表示的 UTC 十进制毫秒，检查纪元下界与 49 位上限后调用存储入口。恢复回执与新绑定逐一核对。独占数据库用旧版无租约固定 worker 的布局构造历史行，独立子进程走真实准入并验证第一次 generate_id 的逻辑毫秒严格大于上界，另核对 init 实际提交 ID、时间与正常启动。迁移后 Redis 故障、未来上界、在用槽、预留不足、撤销标记后重升、AOF 保留重启、缺槽、代号失配与健康重入均已验证。配置仅改注释，四组双语指南与集成手册同步停写、审计与重入，尚未开放共享域。首次编译发现夹具多余 mut，移除并澄清帮助后从头运行 8 个指定用例、CLI 12、commands 131、Redis 62、integration_k8s_readiness 38，全部通过，零忽略，指定项含于进程套件。格式、Clippy、两类构建、GC-11、双仓静态校验通过。临时 Redis 全部自动退出。
 ER-05 两条 P2 均在同一未发布组内由 KRD-70 一并处理。三种成功路径在日志用脱敏结果类别区分，覆盖恢复错误码、Redis 槽值相对毫秒与 UTC 换算及应用重建不得替换 Redis 实例。KRD-70 再跑整组全量测试，KRD-17 在最终树上重跑全部发布门。 本卡 SHA 由后续提交回填。
@@ -34808,8 +34812,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-66` | `in-progress` / `locally-accepted` | `eb3a5dff7a44911e4f5c74ce18b776bc59cf349f` | PASS (exit=0): checks 6/6; tests 5/5; tests 12/12; tests 131/131; tests 54/54; tests 4129/4129; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:36b2d587daf86da3b8d72af27835af5c1869e0295c947db19fae38596ea9eb68 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; config/config.toml; docs/user-guide.md; docs/user-guide.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md | 继承 `KRD-17` |
 | `KRD-69` | `in-progress` / `locally-accepted` | `f40e50feda1cf120d88a617883683906ce8a3a23` | PASS (exit=0): tests 4/4; tests 12/12; tests 131/131; tests 54/54; tests 30/30; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:c523b39918975a2ec97efbf2f051921eae68e213d01b5962ce5381aa812d8797 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; config/config.toml; docs/user-guide.md; docs/user-guide.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md | 继承 `KRD-17` |
 | `KRD-62` | `in-progress` / `locally-accepted` | `14bcc7ddd6693f6e7f99b2c9d4af250acc9b008e` | PASS (exit=0): tests 8/8; tests 12/12; tests 131/131; tests 62/62; tests 30/30; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:f2749e685dcfda44c0547e9098de93209f2c35e966731f12e799578b082a9e20 | PASS (exit=0): docs/refactoring/integration.md | 继承 `KRD-17` |
-| `KRD-67` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 8/8; tests 12/12; tests 131/131; tests 62/62; tests 38/38; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:9b3d809fef09554987dc19dbc14b1b88002d6a204ab64bba2bd2f03e151a5907 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; config/config.toml; docs/user-guide.md; docs/user-guide.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md | 继承 `KRD-17` |
-| `KRD-63` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-67` | `in-progress` / `locally-accepted` | `ca4c3a7924e52ce5e1e64e7fe62af4c68dd435a5` | PASS (exit=0): tests 8/8; tests 12/12; tests 131/131; tests 62/62; tests 38/38; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:9b3d809fef09554987dc19dbc14b1b88002d6a204ab64bba2bd2f03e151a5907 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; config/config.toml; docs/user-guide.md; docs/user-guide.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md | 继承 `KRD-17` |
+| `KRD-63` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 8/8; tests 12/12; tests 131/131; tests 70/70; tests 38/38; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:3dafbd7ba28a8d4297d356088faedcda79512e2c1ac1231c0ee5eaa785bb7939 | PASS (exit=0): docs/refactoring/integration.md | 继承 `KRD-17` |
 | `KRD-70` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-64` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-11` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |

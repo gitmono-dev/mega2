@@ -115,6 +115,17 @@ database receives the new binding. Other bindings remain stale. Keep writers
 stopped after an uncertain response and verify state before proceeding.
 Retain the bounds on rollback and remove callers first.
 
+The internal `join_generation` operation is for other audited databases in
+the same offline domain. Recovery stores its generation in `join_generation`
+and its relative bound in `recovery_through` in the same high-water hash.
+Before updating only the caller's binding and marker, the script checks
+the Redis run ID, persistent hash, current generation, open window, exact
+bound, all 64 reservations and absence of workers. Keep writers fenced
+until every participating database is bound. The first successful claim
+removes the window even after the lease is released. The audit bound stays
+in place. The `k8s_readiness_snowflake_join_` storage tests compare the
+original and joining database bindings and the full hash on rejection.
+
 The CLI accepts **absolute** UTC Unix milliseconds via
 `service migrate --confirm-snowflake-cutover --recover-snowflake-through <epoch_ms>`.
 The process tests use isolated databases and private Redis. They verify

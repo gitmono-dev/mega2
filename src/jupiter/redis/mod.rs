@@ -267,6 +267,18 @@ impl DbSnowflakeContext {
         .await
     }
 
+    /// Only databases covered by the offline audit may join before the first lease.
+    pub(crate) async fn join_generation(
+        &self,
+        config: &RedisConfig,
+        through: u64,
+        generation: uuid::Uuid,
+    ) -> Result<uuid::Uuid, MegaError> {
+        crate::config::validate::validate_redis_url_literal("redis.url", &config.url)?;
+        ensure_redis_crypto_provider();
+        snowflake_worker::join_generation(&config.url, &self.id, through, generation).await
+    }
+
     pub(crate) async fn existing(
         db: &DatabaseConnection,
         config: &crate::config::DbConfig,

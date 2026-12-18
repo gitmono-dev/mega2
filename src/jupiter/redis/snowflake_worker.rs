@@ -213,7 +213,7 @@ pub(super) fn history_bound_required() -> MegaError {
     MegaError::Other("snowflake_history_bound_required".to_owned())
 }
 
-fn registration_command(run_id: &str, id: &str) -> redis::Cmd {
+fn registration_command(run_id: &str, id: &str, generation: Uuid) -> redis::Cmd {
     let mut cmd = redis::cmd("EVAL");
     cmd.arg(REGISTER)
         .arg(3)
@@ -221,7 +221,7 @@ fn registration_command(run_id: &str, id: &str) -> redis::Cmd {
         .arg(marker(id))
         .arg(binding(id))
         .arg(run_id)
-        .arg(Uuid::new_v4().to_string())
+        .arg(generation.to_string())
         .arg(MAX_TICK)
         .arg(SLOT_KEY_PREFIX);
     cmd
@@ -239,7 +239,7 @@ pub(super) async fn restore_through(
         if through > MAX_TICK || tick(clock())? <= through {
             return Err(MegaError::Other("snowflake_recovery_app_clock".to_owned()));
         }
-        let generation: String = registration_command(&run_id, id)
+        let generation: String = registration_command(&run_id, id, Uuid::new_v4())
             .arg("restore")
             .arg(through)
             .arg(EPOCH_MS)
@@ -259,13 +259,40 @@ pub(super) async fn restore_through(
     .map_err(|_| unavailable())?
 }
 
+pub(super) async fn join_generation(
+    url: &str,
+    id: &str,
+    through: u64,
+    generation: Uuid,
+) -> Result<Uuid, MegaError> {
+    let client = registration_client(url, id)?;
+    timeout(IO_TIMEOUT, async {
+        let (mut conn, run_id) = Session::connect(&client).await?;
+        let joined: String = registration_command(&run_id, id, generation)
+            .arg("join")
+            .arg(through)
+            .query_async(&mut conn)
+            .await
+            .map_err(|err| match err.code() {
+                Some("SNOWFLAKE_JOIN") => MegaError::Other("snowflake_join_rejected".to_owned()),
+                _ => unavailable(),
+            })?;
+        if joined != generation.to_string() {
+            return Err(unavailable());
+        }
+        Ok(generation)
+    })
+    .await
+    .map_err(|_| unavailable())?
+}
+
 async fn registration(
     conn: &mut MultiplexedConnection,
     run_id: &str,
     id: &str,
     mode: &str,
 ) -> Result<String, MegaError> {
-    let mut cmd = registration_command(run_id, id);
+    let mut cmd = registration_command(run_id, id, Uuid::new_v4());
     cmd.arg(mode);
     timeout(IO_TIMEOUT, cmd.query_async(conn))
         .await
@@ -352,6 +379,23 @@ end
 local function valid_tick(value)
     return value and #value <= 15 and string.match(value, '^%d+$') and tonumber(value) <= limit
 end
+if ARGV[5] == 'join' then
+    local through = ARGV[6]
+    if not uuid(generation) or not valid_tick(through) or redis.call('PTTL', h) ~= -1 or
+        redis.call('HGET', h, 'run_id') ~= run or
+        redis.call('HGET', h, 'generation') ~= generation or
+        redis.call('HGET', h, 'join_generation') ~= generation or
+        redis.call('HGET', h, 'recovery_through') ~= through then
+        return redis.error_reply('SNOWFLAKE_JOIN rejected')
+    end
+    for i=0,63 do
+        if redis.call('EXISTS', prefix..i) == 1 or redis.call('HGET', h, tostring(i)) ~= through then
+            return redis.error_reply('SNOWFLAKE_JOIN rejected')
+        end
+    end
+    redis.call('MSET', binding, generation, marker, 'v2')
+    return generation
+end
 if ARGV[5] == 'restore' then
     local through = tonumber(ARGV[6])
     local now = redis.call('TIME')
@@ -362,7 +406,8 @@ if ARGV[5] == 'restore' then
     if not uuid(generation) or redis.call('HGET', h, 'generation') == generation then
         return redis.error_reply('SNOWFLAKE_GENERATION rejected')
     end
-    local fields = {'run_id', run, 'generation', generation}
+    local fields = {'run_id', run, 'generation', generation,
+        'join_generation', generation, 'recovery_through', ARGV[6]}
     for i=0,63 do
         if redis.call('EXISTS', prefix..i) == 1 then
             return redis.error_reply('SNOWFLAKE_BUSY rejected')
@@ -1468,6 +1513,177 @@ pub(crate) mod tests {
         let mut conn = server.connection().await;
         let _: () = conn.hset(HWM, 62, "malformed").await.unwrap();
         assert_restore_denied(&server, 700, SystemTime::now, "snowflake_recovery_bound").await;
+    }
+
+    struct Recovery {
+        server: PrivateRedis,
+        conn: ConnectionManager,
+        generation: Uuid,
+        peer: crate::jupiter::redis::DbSnowflakeContext,
+    }
+
+    impl Recovery {
+        const THROUGH: u64 = 52_123;
+
+        async fn new() -> Self {
+            let server = PrivateRedis::start();
+            let conn = server.connection().await;
+            let peer = crate::jupiter::redis::DbSnowflakeContext {
+                id: "b".repeat(64),
+                ..empty_context()
+            };
+            let previous = peer.register_empty(&server.url).await.unwrap();
+            let generation = empty_context()
+                .restore_through(&server.config(), Self::THROUGH)
+                .await
+                .unwrap();
+            assert_ne!(previous, generation);
+            Self {
+                server,
+                conn,
+                generation,
+                peer,
+            }
+        }
+
+        async fn bindings(&mut self) -> Vec<String> {
+            let owner = empty_context().id;
+            self.conn
+                .mget(&[
+                    marker(&owner),
+                    binding(&owner),
+                    marker(&self.peer.id),
+                    binding(&self.peer.id),
+                ])
+                .await
+                .unwrap()
+        }
+
+        async fn denied(&mut self, through: u64, generation: Uuid) {
+            let before = domain_fields(&mut self.conn).await;
+            let bindings = self.bindings().await;
+            let error = self
+                .peer
+                .join_generation(&self.server.config(), through, generation)
+                .await
+                .unwrap_err();
+            assert!(error.to_string().contains("snowflake_join_rejected"));
+            assert_eq!(domain_fields(&mut self.conn).await, before);
+            assert_eq!(self.bindings().await, bindings);
+        }
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_snowflake_join_open() {
+        let mut case = Recovery::new().await;
+        let fields = domain_fields(&mut case.conn).await;
+        assert_eq!(fields["generation"], case.generation.to_string());
+        assert_eq!(fields["join_generation"], fields["generation"]);
+        assert_eq!(case.conn.pttl::<_, i64>(HWM).await.unwrap(), -1);
+        let _: () = case.conn.expire(HWM, 600).await.unwrap();
+        case.denied(Recovery::THROUGH, case.generation).await;
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_snowflake_join_record() {
+        let mut case = Recovery::new().await;
+        let fields = domain_fields(&mut case.conn).await;
+        assert_eq!(fields["recovery_through"], Recovery::THROUGH.to_string());
+        for i in 0..64 {
+            assert_eq!(fields[&i.to_string()], fields["recovery_through"]);
+        }
+        let client = case.server.client();
+        let lease = claim_for(&client, None, Some(&empty_context().id))
+            .await
+            .unwrap();
+        lease.close(0).unwrap();
+        lease.release(&client).await.unwrap();
+        let after = domain_fields(&mut case.conn).await;
+        assert!(!after.contains_key("join_generation"));
+        assert_eq!(after["recovery_through"], fields["recovery_through"]);
+        case.denied(Recovery::THROUGH, case.generation).await;
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_snowflake_join_generation() {
+        let mut case = Recovery::new().await;
+        let other = Uuid::new_v4();
+        case.denied(Recovery::THROUGH, other).await;
+        let _: () = case
+            .conn
+            .hset(HWM, "join_generation", other.to_string())
+            .await
+            .unwrap();
+        case.denied(Recovery::THROUGH, case.generation).await;
+        case.denied(Recovery::THROUGH, other).await;
+        let _: () = case.conn.hdel(HWM, "join_generation").await.unwrap();
+        case.denied(Recovery::THROUGH, case.generation).await;
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_snowflake_join_bound() {
+        let mut case = Recovery::new().await;
+        for through in [Recovery::THROUGH - 1, Recovery::THROUGH + 1, u64::MAX] {
+            case.denied(through, case.generation).await;
+        }
+        let _: () = case
+            .conn
+            .hset(HWM, "recovery_through", Recovery::THROUGH + 1)
+            .await
+            .unwrap();
+        case.denied(Recovery::THROUGH, case.generation).await;
+        let _: () = case.conn.hdel(HWM, "recovery_through").await.unwrap();
+        case.denied(Recovery::THROUGH, case.generation).await;
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_snowflake_join_leases() {
+        let mut case = Recovery::new().await;
+        let slot = format!("{SLOT_KEY_PREFIX}63");
+        let owner = format!("v2:{}", Uuid::new_v4());
+        let _: () = case.conn.pset_ex(&slot, &owner, SLOT_TTL_MS).await.unwrap();
+        case.denied(Recovery::THROUGH, case.generation).await;
+        assert_eq!(case.conn.get::<_, String>(&slot).await.unwrap(), owner);
+        let _: () = case.conn.set(&slot, "legacy").await.unwrap();
+        case.denied(Recovery::THROUGH, case.generation).await;
+        assert_eq!(case.conn.get::<_, String>(&slot).await.unwrap(), "legacy");
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_snowflake_join_extended() {
+        let mut case = Recovery::new().await;
+        for value in ["52124", "52122", "malformed"] {
+            let _: () = case.conn.hset(HWM, 63, value).await.unwrap();
+            case.denied(Recovery::THROUGH, case.generation).await;
+        }
+        let _: () = case.conn.hdel(HWM, "63").await.unwrap();
+        case.denied(Recovery::THROUGH, case.generation).await;
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_snowflake_join_shared() {
+        let mut case = Recovery::new().await;
+        let fields = domain_fields(&mut case.conn).await;
+        let mut expected = case.bindings().await;
+        assert_ne!(expected[3], case.generation.to_string());
+        expected[3] = case.generation.to_string();
+        for _ in 0..2 {
+            let joined = case
+                .peer
+                .join_generation(&case.server.config(), Recovery::THROUGH, case.generation)
+                .await
+                .unwrap();
+            assert_eq!(joined, case.generation);
+            assert_eq!(case.bindings().await, expected);
+            assert_eq!(domain_fields(&mut case.conn).await, fields);
+        }
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_snowflake_join_instance() {
+        let mut case = Recovery::new().await;
+        let _: () = case.conn.hset(HWM, "run_id", "0".repeat(40)).await.unwrap();
+        case.denied(Recovery::THROUGH, case.generation).await;
     }
 
     struct Cutover {
