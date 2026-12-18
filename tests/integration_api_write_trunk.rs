@@ -14,6 +14,8 @@ mod common;
 #[allow(dead_code)]
 #[path = "common/git_cli.rs"]
 mod git_cli;
+#[path = "common/snowflake.rs"]
+pub mod snowflake;
 
 use std::{
     fs,
@@ -31,7 +33,6 @@ use serde_json::Value;
 use tempfile::TempDir;
 
 const DEFAULT_POSTGRES_URL: &str = "postgres://mega2:mega2_test_password@127.0.0.1:15432/mega2";
-const DEFAULT_REDIS_URL: &str = "redis://127.0.0.1:16379";
 
 const PUSH_TOKEN: &str = "aw03-api-write-token";
 const TOKEN_NAME: &str = "aw03-ci";
@@ -901,7 +902,7 @@ fn integration_postgres_url() -> String {
 }
 
 fn integration_redis_url() -> String {
-    std::env::var("MEGA_REDIS__URL").unwrap_or_else(|_| DEFAULT_REDIS_URL.to_string())
+    snowflake::redis_url()
 }
 
 fn database_url_for_name(admin_url: &str, db_name: &str) -> String {

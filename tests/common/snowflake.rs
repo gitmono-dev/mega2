@@ -170,15 +170,45 @@ extern "C" fn stop_shared() {
 fn shared() -> &'static (IssuerRedis, SocketAddr, String) {
     SHARED.get_or_init(|| {
         let server = IssuerRedis::ephemeral();
-        let (address, _) = server.empty();
+        // Parallel fixtures share the domain, never database authorization.
+        // Tests of first domain creation own a separate empty server.
+        let (address, mut connection) = server.seed();
+        let generation = redis::cmd("HGET")
+            .arg("mega2:snowflake:hwm:v2")
+            .arg("generation")
+            .query::<String>(&mut connection)
+            .unwrap();
         // SAFETY: static callback, no borrowed state and no unwinding.
         assert_eq!(unsafe { libc::atexit(stop_shared) }, 0);
-        (server, address, uuid::Uuid::new_v4().to_string())
+        (server, address, generation)
     })
 }
 
 pub fn redis_url() -> String {
     format!("redis://{}", shared().1)
+}
+
+/// Run against the same isolated database and Redis as the subsequent writer.
+pub fn confirm(command: &mut Command) {
+    assert!(
+        command
+            .get_envs()
+            .any(|(key, value)| key == "MEGA_REDIS__URL"
+                && value == Some(std::ffi::OsStr::new(&redis_url())))
+    );
+    let result = command
+        .args(["service", "migrate", "--confirm-snowflake-cutover"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .output()
+        .expect("run explicit Snowflake cutover");
+    assert!(
+        result.status.success(),
+        "Snowflake cutover failed: {}",
+        result.status
+    );
+    let output = String::from_utf8(result.stdout).unwrap();
+    assert!(output.contains("snowflake_db_id=") && output.contains("snowflake_generation="));
 }
 
 pub fn connection() -> redis::Connection {

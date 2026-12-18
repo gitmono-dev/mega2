@@ -327,10 +327,11 @@ libra mega2 browser
 
 `service init` 和 `import-repo remove` 成功、失败或收到退出信号时，最多用 1 秒归还 Snowflake 槽位。正常清理保留原退出码。若租约已丢失，进程返回 1。SIGINT 返回 130，SIGTERM 返回 143。中断删除时，若输出含 `--cleanup-id`，请用同一路径和该编号继续。收到 SIGTERM 或强杀后可能没有提示，重试前先按 [2.6 节](#26-importrepo-生命周期)核对清理记录。若归还超时或进程被强杀，保留预留窗口，等租约自然到期后再重试固定槽。不要手工删除租约或降低高水位。
 
-全局参数为 `--config <PATH>`（环境变量 `MEGA_CONFIG`）和 `--profile <NAME>`（环境变量 `MEGA_PROFILE`，加载同目录的 `config.<profile>.toml`）。配置加载顺序、环境变量覆盖、未知字段拒绝与热加载白名单见 [`refactoring/config.md`](./refactoring/config.md)。对于新建数据库，运行 `mega2 service init --yes` 会根据 `root_dirs` 创建初始 Monorepo，然后退出，不会启动监听；目录默认值见带注释的 [`config/config.toml`](../config/config.toml)。
+全局参数为 `--config <PATH>`（环境变量 `MEGA_CONFIG`）和 `--profile <NAME>`（环境变量 `MEGA_PROFILE`，加载同目录的 `config.<profile>.toml`）。配置加载顺序、环境变量覆盖、未知字段拒绝与热加载白名单见 [`refactoring/config.md`](./refactoring/config.md)。新库完成[割接](deployment.zh.md#snowflake-发号进程)后，运行 `mega2 service init --yes` 会根据 `root_dirs` 创建初始 Monorepo，然后退出，不会启动监听；目录默认值见带注释的 [`config/config.toml`](../config/config.toml)。
 
 | 命令 | 用途 |
 |---|---|
+| `mega2 service migrate [--confirm-snowflake-cutover]` | 普通迁移不访问 Redis。仅完整应用先迁移空库时可自动登记。独立初始化前停写，核对已有健康绑定，或确认未绑定库从未签发 ID，再使用显式选项。 |
 | `mega2 service init --yes` | 初始化空 Monorepo 并退出(不启动监听);空卷 bootstrap 的固定动作。 先迁移并完成本库的显式割接，重复调用也要求 Redis 准入。 |
 | `mega2 service http --host 0.0.0.0 -p 8000` | 启动 HTTP 面(Git smart HTTP + LFS + `/api/v1` + 可选 OCI / Traces);与 Dockerfile 默认 CMD 一致 |
 | `mega2 service ssh [--ssh-port 2222]` | 启动 SSH 面（storage-only 普通代码只读；scoped traces Git 与身份见 5.3）；standalone 形态要求 `cedar.enforcement=off`，否则改用 `multi` |

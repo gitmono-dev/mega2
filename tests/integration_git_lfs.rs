@@ -11,6 +11,8 @@ mod common;
 )]
 #[path = "common/git_cli.rs"]
 mod git_cli;
+#[path = "common/snowflake.rs"]
+pub mod snowflake;
 
 use std::{
     fs,
@@ -28,7 +30,6 @@ use sha2::Digest as _;
 use tempfile::TempDir;
 
 const DEFAULT_POSTGRES_URL: &str = "postgres://mega2:mega2_test_password@127.0.0.1:15432/mega2";
-const DEFAULT_REDIS_URL: &str = "redis://127.0.0.1:16379";
 
 static DB_COUNTER: AtomicUsize = AtomicUsize::new(0);
 static CASE_COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -1193,7 +1194,7 @@ fn integration_postgres_url() -> String {
 }
 
 fn integration_redis_url() -> String {
-    std::env::var("MEGA_REDIS__URL").unwrap_or_else(|_| DEFAULT_REDIS_URL.to_string())
+    snowflake::redis_url()
 }
 
 fn database_url_for_name(admin_url: &str, db_name: &str) -> String {
@@ -1526,6 +1527,7 @@ fn integration_git_lfs_storage_events_basic_upload() {
         "\n[git]\nanonymous_access = true\n{WH05_EVENTS_APPEND}"
     ));
     wh05_seed_target_secret(&env);
+    snowflake::confirm(&mut env.full_config_command());
     let captured = wh05_lfs_round_trip(&env, &[], "basic", &wh05_unique_payload());
     assert_eq!(
         wh05_emitter_delivery_count(&captured),
@@ -1551,6 +1553,7 @@ fn integration_git_lfs_storage_events_presigned_gap() {
         "\n[git]\nanonymous_access = true\n{WH05_EVENTS_APPEND}"
     ));
     wh05_seed_target_secret(&env);
+    snowflake::confirm(&mut env.full_config_command());
     // Unique payload per run: the persistent RustFS bucket must not already
     // hold this OID, otherwise batch would omit the upload action and the
     // case would pass without exercising the presigned PUT.

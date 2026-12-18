@@ -146,6 +146,21 @@ cargo build --release -p mega2   # 产物 target/release/mega2
 
 每个写库单独准入。停机排空旧写入者，完成迁移和该库的显式割接后，再执行 `service init --yes`。重复初始化和指定 `--commit-time` 也需要准入。单独初始化不会自行写入割接标记。服务和 `import-repo remove` 也必须通过相同检查。
 
+若完整应用最先迁移空库，可以按上述条件自动登记。其他入口只要先执行了实际迁移，就不能再靠服务首启自动登记。包括 `service init`、普通 `service migrate`、`config secret set/rotate/check`、`config validate --resolve-secrets` 和 `config vault reset/rekey/restore`。普通迁移不连接 Redis。
+
+**显式确认。** 停止所有写入者，先确认 Redis 已就绪。对于未绑定库，须从部署外的创建和变更工单核对命名空间、数据库摘要、创建时间、签发历史和责任人，确认从未签发 ID。缺少记录按已有历史处理。空表或新的 Redis 实例都不能证明没有历史。使用与服务相同的配置和已解析的直连 Redis 地址，按顺序执行以下命令。
+
+```bash
+mega2 --config /etc/mega2/config.toml service migrate --confirm-snowflake-cutover
+mega2 --config /etc/mega2/config.toml service init --yes
+```
+
+第一条命令先完成迁移，成功时将 `snowflake_db_id=<摘要> snowflake_generation=<代号>` 写入标准输出。确认退出码为零并核对回执后再运行第二条命令或启动服务。如果关闭连接或输出失败，绑定可能已经写入。保持停写，核实绑定后可重跑确认取回回执。已有完整同代绑定的健康库可重复确认，保留原上界和租约。更换数据库端点后先重新核实身份和历史。
+
+- `legacy_lease` 表示仍有旧租约。核实旧进程全部停止，等待有到期时间的租约失效。永久键不会自行过期，先核实签发历史并确认无主，再由运维按记录逐键清理。清理租约不能替代历史审计。
+- `snowflake_history_bound_required` 表示存在业务数据、查询失败或分配域损坏。先核对数据库权限、锁与域状态。无法证明零历史时保持停写，按已审计的历史上界恢复。Redis 不可用时先修复连接。
+- 回滚到旧二进制前先排空新进程，仅对回执中的库执行 `DEL mega2:snowflake:allocator_version:<db_id>`。保留持久上界，禁止清空域。再次升级须重新审计上界。Redis 重启后即使数据卷完整也须显式恢复。
+
 同一份已迁移目录通过不同端点访问会得到不同的 `snowflake_db_id`。割接和服务须使用相同的 PostgreSQL 主机、端口、数据库名、当前 schema、`MEGA_SNOWFLAKE_DOMAIN` 及 Redis 分配域。两个独立集群共用相同端点别名和 Redis 时，务必配置不同的隔离域。克隆或恢复后先核对实际摘要，按新库身份重新审计割接。
 
 请将主机、端口与库名直接写在 PostgreSQL URL 的主机部分和路径中。查询参数中的 `host`、`hostaddr`、`port` 或 `dbname` 会改变实际连接目标，Snowflake 准入会拒绝这些写法。省略端口时按 SQLx 使用有效的 `PGPORT`，未设置或无法解析则使用 5432。割接与服务应显式写出相同端口。

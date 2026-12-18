@@ -146,6 +146,21 @@ With `database.auto_migrate` enabled and automatic registration allowed, only th
 
 Admission is per database. Stop and drain old writers, migrate and complete explicit cutover for that database before running `service init --yes`. Repeated initialization and `--commit-time` require admission too. Standalone initialization never writes the cutover marker. The service and `import-repo remove` must pass the same check.
 
+Automatic registration requires the full application to migrate the empty catalog first. If another command performs the migration, the service loses that opportunity. This includes `service init`, plain `service migrate`, `config secret set/rotate/check`, `config validate --resolve-secrets` and `config vault reset/rekey/restore`. Plain migration does not connect to Redis.
+
+**Explicit confirmation.** Stop all writers and check that Redis is ready. For an unbound database, verify the namespace, database digest, creation time, issuance history and owner against creation and change records outside the deployment. Confirm that no IDs have ever been issued. Treat missing records as prior issuance. Empty tables or a new Redis instance cannot prove that the database has no history. Use the same configuration as the service with a resolved direct Redis URL and run these commands in order.
+
+```bash
+mega2 --config /etc/mega2/config.toml service migrate --confirm-snowflake-cutover
+mega2 --config /etc/mega2/config.toml service init --yes
+```
+
+The first command applies migrations and writes `snowflake_db_id=<digest> snowflake_generation=<generation>` to stdout on success. Check for a zero exit status and verify the receipt before running the second command or starting the service. If closing the connection or writing the receipt fails, the binding may already exist. Keep writers stopped, check the binding and repeat confirmation to retrieve the receipt. Repeating confirmation for a healthy binding in the current generation preserves bounds and leases. Recheck identity and history after any database endpoint change.
+
+- `legacy_lease` indicates an old lease. Verify all legacy processes have stopped and wait for expiring leases to lapse. Persistent keys never expire. Verify history and ownership before an operator removes individual abandoned keys against the records. Removing a lease does not establish issuance history.
+- `snowflake_history_bound_required` indicates business data, a failed query or a damaged domain. Check database privileges, locks and domain health. If zero history cannot be proven, keep writers stopped and recover using an audited historical upper bound. For Redis unavailability, repair connectivity first.
+- Before reverting to an older binary, drain new processes and run `DEL mega2:snowflake:allocator_version:<db_id>` only for the database in the receipt. Preserve persisted bounds and never flush the domain. Audit bounds again before upgrading. Redis restarts require explicit recovery even with an intact volume.
+
 Accessing the same migrated catalog through different endpoints produces distinct `snowflake_db_id` values. Use the same PostgreSQL host, port, database name, current schema, `MEGA_SNOWFLAKE_DOMAIN` and Redis allocation domain for cutover and runtime. Give independent clusters different isolation domains if they share both an endpoint alias and Redis. After cloning or restoring, check the actual digest and audit cutover for the new identity.
 
 Specify the host, port and database in the PostgreSQL URL authority and path. Snowflake admission rejects `host`, `hostaddr`, `port` and `dbname` query parameters because they can override the connection target. With no explicit port, SQLx uses a valid `PGPORT` or falls back to 5432. Set the same explicit port for cutover and runtime.

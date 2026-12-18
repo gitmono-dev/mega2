@@ -82,6 +82,15 @@ The registration script checks the domain and leases again on the original
 connection before writing. On rollback, remove callers first and preserve
 all persisted bounds.
 
+For an isolated migrated fixture, run `service migrate --confirm-snowflake-cutover`
+with the same database and private Redis as the writer before `service init`.
+For fixtures that migrate while storing secrets, confirm after provisioning.
+Parallel cases share a preinitialized domain without database bindings.
+Use separate empty servers for first domain creation and rejection tests. Check the returned database
+digest and generation against Redis. Plain migration must work without Redis.
+For `legacy_lease`, distinguish expiring leases from persistent keys and follow
+the [operator procedure](../deployment.md#snowflake-id-allocation).
+
 The `integration_k8s_readiness` process tests start HTTP services against
 separate PostgreSQL databases. They exercise first migration, explicit
 cutover mode, concurrent startup and interruption before registration.

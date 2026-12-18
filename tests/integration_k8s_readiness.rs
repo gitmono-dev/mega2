@@ -1526,6 +1526,121 @@ fn k8s_readiness_init_uses_read_only_vault_redis() {
     assert!(versions(&case) == snapshot);
 }
 
+const CONFIRM_ARGS: &[&str] = &["service", "migrate", "--confirm-snowflake-cutover"];
+
+impl AdmissionCase {
+    fn confirm(&mut self) -> String {
+        let output = self
+            .command(CONFIRM_ARGS, true)
+            .env("MEGA_LOG__PRINT_STD", "false")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        let receipt = String::from_utf8(output.stdout).unwrap();
+        let error = String::from_utf8_lossy(&output.stderr);
+        for log in [&receipt[..], &error[..]] {
+            assert!(!log.contains(self.redis.as_str()) && !log.contains(self.url.as_str()));
+        }
+        assert!(output.status.success(), "cutover failed");
+        let digest = self.check_binding();
+        let generation = self.windows()["generation"].clone();
+        uuid::Uuid::parse_str(&generation).unwrap();
+        assert!(
+            receipt.lines().any(|line| line
+                == format!("snowflake_db_id={digest} snowflake_generation={generation}"))
+        );
+        generation
+    }
+
+    fn assert_commit_time(&self) {
+        let db = self.db();
+        self.database.runtime.block_on(async {
+            let times: Vec<(String, String)> =
+                sea_orm::sqlx::query_as("SELECT author, committer FROM mega_commit")
+                    .fetch_all(db.get_postgres_connection_pool())
+                    .await
+                    .unwrap();
+            assert!(!times.is_empty());
+            for (author, committer) in times {
+                for field in [author, committer] {
+                    assert_eq!(
+                        field.split_ascii_whitespace().rev().nth(1),
+                        Some("1710000000")
+                    );
+                }
+            }
+            db.close().await.unwrap();
+        });
+    }
+}
+
+#[test]
+fn k8s_readiness_snowflake_explicit_cutover() {
+    let mut case = AdmissionCase::new_database();
+    case.confirm();
+    assert_eq!(case.commits(), 0);
+    let initial = case.windows();
+    assert!((0..64).all(|slot| initial[&slot.to_string()] == "0"));
+    case.run_and_check_release(INIT_ARGS, true);
+    case.assert_commit_time();
+
+    let mut existing = AdmissionCase::new_database();
+    let status = existing
+        .command(&["service", "migrate"], false)
+        .env("MEGA_REDIS__URL", "redis://127.0.0.1:0")
+        .status()
+        .unwrap();
+    assert!(status.success());
+    existing.rejected(existing.command(INIT_ARGS, true), "marker_missing");
+    assert!(existing.windows().is_empty() && existing.slots().is_empty());
+    assert_eq!(existing.commits(), 0);
+    existing.confirm();
+    existing.run_and_check_release(INIT_ARGS, true);
+    existing.assert_commit_time();
+}
+
+#[test]
+fn k8s_readiness_snowflake_cutover_rejects_legacy() {
+    let mut case = AdmissionCase::new_database();
+    case.confirm();
+    case.run_and_check_release(INIT_ARGS, true);
+    assert!(case.commits() > 0);
+    let replacement = snowflake::IssuerRedis::ephemeral();
+    let (addr, conn) = replacement.empty();
+    case.conn = conn;
+    case.redis = format!("redis://{addr}");
+    case.rejected(
+        case.command(CONFIRM_ARGS, false),
+        "snowflake_history_bound_required",
+    );
+    assert!(case.windows().is_empty() && case.slots().is_empty());
+}
+
+#[test]
+fn k8s_readiness_snowflake_cutover_healthy_reentry() {
+    let mut case = AdmissionCase::new_database();
+    let generation = case.confirm();
+    case.run_and_check_release(INIT_ARGS, true);
+    assert!(case.commits() > 0);
+    let before = case.windows();
+    assert_eq!(case.confirm(), generation);
+    assert_eq!(case.windows(), before);
+}
+
+#[test]
+fn k8s_readiness_snowflake_cutover_damaged_domain() {
+    use redis::Commands;
+    let mut case = AdmissionCase::new_database();
+    case.confirm();
+    let _: () = case.conn.hdel("mega2:snowflake:hwm:v2", "63").unwrap();
+    let before = case.windows();
+    let log = case.service_result(case.command(CONFIRM_ARGS, false), None);
+    assert!(log.contains("snowflake_history_bound_required"));
+    assert_eq!(case.windows(), before);
+    case.check_binding();
+}
+
 const INIT_ARGS: &[&str] = &["service", "init", "--yes", "--commit-time", "1710000000"];
 const REMOVE_ARGS: &[&str] = &[
     "import-repo",
@@ -1751,7 +1866,8 @@ fn k8s_readiness_static_immediate_reuse() {
 
 #[test]
 fn k8s_readiness_init_then_start() {
-    let mut case = AdmissionCase::granted();
+    let mut case = AdmissionCase::new_database();
+    case.confirm();
     case.run_and_check_release(INIT_ARGS, true);
     let addr = TcpListener::bind("127.0.0.1:0")
         .unwrap()

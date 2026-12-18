@@ -11,6 +11,8 @@
 //    请求探活，再用 SIGINT 验证可诊断的优雅退出与 fail-closed 行为。
 
 mod common;
+#[path = "common/snowflake.rs"]
+pub mod snowflake;
 
 use std::{
     fs,
@@ -728,6 +730,7 @@ fn integration_service_http_smoke() {
 
     let key = env.temp_dir.path().join("service-vault/key.json");
     let mut command = env.full_config_command();
+    command.env("MEGA_REDIS__URL", snowflake::redis_url());
     command.env("MEGA_VAULT__CORE_KEY_PATH", &key);
     // 把日志输出到 stdout，便于 smoke 断言检查启动日志且不泄露 secret。
     command.env("MEGA_LOG__PRINT_STD", "true");
@@ -803,6 +806,7 @@ print_std = true
     let stderr_path = env.temp_dir.path().join("service.err");
 
     let mut command = env.full_config_command();
+    command.env("MEGA_REDIS__URL", snowflake::redis_url());
     command.env("MEGA_PROFILE", "it");
     command.env("MEGA_LOG__PRINT_STD", "true");
     command.args([

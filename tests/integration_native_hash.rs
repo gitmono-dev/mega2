@@ -7,6 +7,9 @@ mod git_cli;
 #[path = "common/traces_db.rs"]
 mod traces_db;
 
+#[path = "common/snowflake.rs"]
+pub mod snowflake;
+
 use std::{
     fs,
     path::Path,
@@ -172,10 +175,7 @@ impl Fixture {
             .env("MEGA_DATABASE__ACQUIRE_TIMEOUT", "60")
             .env("MEGA_DATABASE__CONNECT_TIMEOUT", "60")
             .env("MEGA_DATABASE__SQLX_LOGGING", "false")
-            .env(
-                "MEGA_REDIS__URL",
-                std::env::var("MEGA_REDIS__URL").expect("test Redis URL"),
-            )
+            .env("MEGA_REDIS__URL", snowflake::redis_url())
             .env("MEGA_OBJECT_STORAGE__STORAGE_TYPE", "local")
             .env(
                 "MEGA_OBJECT_STORAGE__LOCAL__ROOT_DIR",
@@ -212,6 +212,9 @@ impl Fixture {
     }
 
     async fn start(&mut self) {
+        let mut migrate = self.command();
+        migrate.args(["service", "migrate", "--confirm-snowflake-cutover"]);
+        OwnedChild::spawn(&mut migrate).require_success().await;
         let mut init = self.command();
         init.args(["service", "init", "--yes"]);
         OwnedChild::spawn(&mut init).require_success().await;

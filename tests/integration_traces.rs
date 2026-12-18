@@ -6,6 +6,9 @@ mod traces_retirement_inventory;
 #[path = "common/traces_runtime.rs"]
 mod traces_runtime;
 
+#[path = "common/snowflake.rs"]
+pub mod snowflake;
+
 use std::path::PathBuf;
 
 use chrono::Utc;
@@ -1507,12 +1510,23 @@ async fn import_target_remove_blackbox_deactivates_matching_target() {
         .port();
     let stdout_path = temp.path().join("service.out");
     let stderr_path = temp.path().join("service.err");
+    snowflake::confirm(
+        std::process::Command::new(env!("CARGO_BIN_EXE_mega2"))
+            .arg("--config")
+            .arg(&config_path)
+            .env("MEGA_DATABASE__DB_URL", &database_url)
+            .env("MEGA_DATABASE__DB_TYPE", "postgres")
+            .env("MEGA_BASE_DIR", temp.path())
+            .env("MEGA_CACHE_DIR", temp.path().join("cache"))
+            .env("MEGA_REDIS__URL", snowflake::redis_url()),
+    );
     let mut service = Command::new(env!("CARGO_BIN_EXE_mega2"))
         .arg("--config")
         .arg(&config_path)
         .args(["service", "http", "--host", "127.0.0.1", "-p"])
         .arg(port.to_string())
         .env("MEGA_DATABASE__DB_URL", &database_url)
+        .env("MEGA_REDIS__URL", snowflake::redis_url())
         .env("MEGA_DATABASE__DB_TYPE", "postgres")
         .env("MEGA_BASE_DIR", temp.path())
         .env("MEGA_CACHE_DIR", temp.path().join("cache"))
@@ -1587,6 +1601,7 @@ async fn import_target_remove_blackbox_deactivates_matching_target() {
         .arg(&config_path)
         .args(["import-repo", "remove", "--path", path, "--yes"])
         .env("MEGA_DATABASE__DB_URL", &database_url)
+        .env("MEGA_REDIS__URL", snowflake::redis_url())
         .env("MEGA_DATABASE__DB_TYPE", "postgres")
         .env("MEGA_BASE_DIR", temp.path())
         .env("MEGA_CACHE_DIR", temp.path().join("cache"))
@@ -1652,6 +1667,7 @@ async fn import_target_remove_blackbox_deactivates_matching_target() {
         .arg(&config_path)
         .args(["import-repo", "remove", "--path", path, "--yes"])
         .env("MEGA_DATABASE__DB_URL", &database_url)
+        .env("MEGA_REDIS__URL", snowflake::redis_url())
         .env("MEGA_DATABASE__DB_TYPE", "postgres")
         .env("MEGA_BASE_DIR", temp.path())
         .env("MEGA_CACHE_DIR", temp.path().join("cache"))
@@ -1828,12 +1844,23 @@ async fn rebind_target_cli_rebinds_existing_target_and_rejects_bad_paths() {
         .port();
     let stdout_path = temp.path().join("service.out");
     let stderr_path = temp.path().join("service.err");
+    snowflake::confirm(
+        std::process::Command::new(env!("CARGO_BIN_EXE_mega2"))
+            .arg("--config")
+            .arg(&config_path)
+            .env("MEGA_DATABASE__DB_URL", &database_url)
+            .env("MEGA_DATABASE__DB_TYPE", "postgres")
+            .env("MEGA_BASE_DIR", temp.path())
+            .env("MEGA_CACHE_DIR", temp.path().join("cache"))
+            .env("MEGA_REDIS__URL", snowflake::redis_url()),
+    );
     let mut service = std::process::Command::new(env!("CARGO_BIN_EXE_mega2"))
         .arg("--config")
         .arg(&config_path)
         .args(["service", "http", "--host", "127.0.0.1", "-p"])
         .arg(port.to_string())
         .env("MEGA_DATABASE__DB_URL", &database_url)
+        .env("MEGA_REDIS__URL", snowflake::redis_url())
         .env("MEGA_DATABASE__DB_TYPE", "postgres")
         .env("MEGA_BASE_DIR", temp.path())
         .env("MEGA_CACHE_DIR", temp.path().join("cache"))
@@ -1896,6 +1923,7 @@ async fn rebind_target_cli_rebinds_existing_target_and_rejects_bad_paths() {
         command
             .current_dir(temp.path())
             .env("MEGA_DATABASE__DB_URL", &database_url)
+            .env("MEGA_REDIS__URL", snowflake::redis_url())
             .env("MEGA_DATABASE__DB_TYPE", "postgres")
             .env("MEGA_BASE_DIR", base)
             .env("MEGA_CACHE_DIR", temp.path().join("cache"))
@@ -2500,6 +2528,9 @@ mod disabled_http {
                     .unwrap_or_else(|_| "sha1".to_owned()),
             };
             qualify_fixture_local_root(&fixture).await;
+            let mut migrate = fixture.command(false, "trunk", "/third-party");
+            migrate.args(["service", "migrate", "--confirm-snowflake-cutover"]);
+            OwnedChild::spawn(&mut migrate).require_success().await;
             fixture
         }
 
@@ -2523,11 +2554,7 @@ mod disabled_http {
                 .env("MEGA_DATABASE__ACQUIRE_TIMEOUT", "60")
                 .env("MEGA_DATABASE__CONNECT_TIMEOUT", "60")
                 .env("MEGA_DATABASE__SQLX_LOGGING", "false")
-                .env(
-                    "MEGA_REDIS__URL",
-                    std::env::var("MEGA_REDIS__URL")
-                        .unwrap_or_else(|_| "redis://127.0.0.1:16379".to_owned()),
-                )
+                .env("MEGA_REDIS__URL", crate::snowflake::redis_url())
                 .env("MEGA_OBJECT_STORAGE__STORAGE_TYPE", "local")
                 .env(
                     "MEGA_OBJECT_STORAGE__LOCAL__ROOT_DIR",

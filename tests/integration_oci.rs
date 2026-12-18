@@ -7,6 +7,8 @@
 //! - `integration_oci_docker_gated` (SKIP when docker daemon is unavailable)
 
 mod common;
+#[path = "common/snowflake.rs"]
+pub mod snowflake;
 
 use std::{
     fs,
@@ -25,7 +27,6 @@ use sha2::{Digest, Sha256};
 use tempfile::TempDir;
 
 const DEFAULT_POSTGRES_URL: &str = "postgres://mega2:mega2_test_password@127.0.0.1:15432/mega2";
-const DEFAULT_REDIS_URL: &str = "redis://127.0.0.1:16379";
 
 const PUSH_TOKEN: &str = "oci-it-push-token";
 const REPO: &str = "team/image";
@@ -767,7 +768,7 @@ fn integration_postgres_url() -> String {
 }
 
 fn integration_redis_url() -> String {
-    std::env::var("MEGA_REDIS__URL").unwrap_or_else(|_| DEFAULT_REDIS_URL.to_string())
+    snowflake::redis_url()
 }
 
 fn database_url_for_name(admin_url: &str, db_name: &str) -> String {
@@ -829,6 +830,7 @@ fn integration_oci_storage_events_publication() {
         STORAGE_EVENTS_APPEND
     ));
     wh04_seed_target_secret(&env);
+    snowflake::confirm(&mut env.full_config_command());
     let (mut service, port, stdout_path, stderr_path) =
         boot_service_http(&env, &[("MEGA_GIT__PUSH_AUTH", "token")]);
     let base = registry_base(port);
