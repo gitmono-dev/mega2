@@ -18,6 +18,7 @@
 - 只有完整应用先迁移从未签发 ID 的空库时才可以[自动登记](../deployment.zh.md#snowflake-发号进程)。若先单独迁移、迁移后登记中断或强制显式割接，请先停写，按部署手册核实历史。使用直连 Redis 配置执行 `service migrate --confirm-snowflake-cutover`，核对数据库摘要和代号后再运行 `service init`。
 - 有签发历史且绑定失效时暂停初始化。独占域按[历史恢复步骤](../deployment.zh.md#snowflake-发号进程)在确认命令中加 `--recover-snowflake-through <epoch_ms>`，核验新代号后再继续。
 - 共享域仅在首库恢复。后续库使用相同上界并加 `--join-snowflake-generation <uuid>`。所有库确认同代后才能运行 `service init`，否则首笔租约会提前关闭加入窗口。
+- 配置 Redis 的 `service init` 会签发 ID。首次初始化前或单独迁移后首次启动前，先停写排空并用同配置完成显式割接，核对回执后再运行 `mega2 service init --yes`。不要自动重试恢复。
 - 迁移不启动 Vault。若先写入 Redis 密钥，请按[同端点覆盖步骤](../deployment.zh.md#snowflake-发号进程)完成显式确认。仅为该迁移进程注入 `MEGA_REDIS__URL`，随后移除覆盖，初始化继续使用原引用。
 - **一次性引导**：不启动监听、只完成初始化时运行：
 

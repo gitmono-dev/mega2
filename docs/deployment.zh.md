@@ -192,7 +192,54 @@ mega2 --config /etc/mega2/peer.toml service migrate --confirm-snowflake-cutover 
 - `snowflake_recovery_bound` 表示有预留异常或超过上界。复核审计范围和预留记录。
 - `snowflake_join_rejected` 表示实例、代号、上界、槽、窗口或租约条件不满足。保持停写并核查。若已领取租约或重启 Redis，须重新排空和审计，再以全域新代号执行完整恢复。不得手动重开窗口。
 
-同一份已迁移目录通过不同端点访问会得到不同的 `snowflake_db_id`。割接和服务须使用相同的 PostgreSQL 主机、端口、数据库名、当前 schema、`MEGA_SNOWFLAKE_DOMAIN` 及 Redis 分配域。两个独立集群共用相同端点别名和 Redis 时，务必配置不同的隔离域。克隆或恢复后先核对实际摘要，按新库身份重新审计割接。
+**Kubernetes 和单机 Compose 割接。** Kubernetes cutover Job、单机 `mega2-snowflake-cutover` 与目标应用 Pod 或服务必须使用完全相同的规范化 PostgreSQL `host:port/dbname`、当前 schema、`MEGA_SNOWFLAKE_DOMAIN` 和 Redis 逻辑库。不要让 Job 直连主库而 Pod 走 PgBouncer 或其他别名。即使访问同一数据库，也会写出不同的 `snowflake_db_id`，Pod 仍会拒绝发号。
+
+先停调度并隔离旧实例，排空域内所有库和 `0..=63` 全部槽，包括未登记写入者。每个 Job 设置指向目标配置文件的 `MEGA_CONFIG`。以下命令按场景选一条，禁止将换代命令放入自动重试流程。
+
+新库已证明零历史，执行普通确认。
+
+```bash
+mega2 service migrate --confirm-snowflake-cutover
+```
+
+从无 v2 准入的旧版本迁入、回退后重升、Redis 重启、身份改变或历史恢复时，仅对首库执行一次换代。例行更新若仍有健康同代绑定且历史完整，只需普通确认重验。`THROUGH_MS` 等于上文核定的 `AUDITED_EPOCH_MS`。
+
+```bash
+mega2 service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS"
+```
+
+共享域其余用库须先确认已纳入审计。逐一选择各自的配置，传入相同上界，将首库回执的 `snowflake_generation` 填入 `GENERATION`（与上文 `RECOVERY_GENERATION` 相同）。
+
+```bash
+mega2 service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS" --join-snowflake-generation "$GENERATION"
+```
+
+单机先核对 `docker compose --profile upgrade config --services` 列出 `mega2-snowflake-cutover`，数据库与 Redis 必须已就绪。若模板缺少该服务，仅在能复用应用容器的规范数据库端点、Redis 地址和逻辑库、当前 schema 及 `MEGA_SNOWFLAKE_DOMAIN` 的环境中使用二进制流程，否则停止割接。提供该服务的仓库根目录 Compose 模板中，默认命令仅用于已证明零历史的新库。
+
+```bash
+docker compose --profile upgrade run --rm --no-deps mega2-snowflake-cutover
+```
+
+健康同代且历史完整的例行更新仅需显式重验，使用 `docker compose --profile upgrade run --rm --no-deps mega2-snowflake-cutover service migrate --confirm-snowflake-cutover`。旧版迁入、回退重升、Redis 重启、身份改变或历史恢复时，首库必须覆盖默认命令并带上界。
+
+```bash
+docker compose --profile upgrade run --rm --no-deps mega2-snowflake-cutover service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS"
+```
+
+同代后续库逐一切换到该库配置并显式加入。
+
+```bash
+docker compose --profile upgrade run --rm --no-deps mega2-snowflake-cutover service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS" --join-snowflake-generation "$GENERATION"
+```
+
+**迁移、克隆与回退。** 先按[配置指南](configuration.zh.md)比对身份因素，妥善保存审计依据和脱敏回执，不记录连接地址、凭据或查询参数。以下情况均须核对目标摘要，即使摘要未变，也不能据此推断历史完整。
+
+- `pg_dump` / `pg_restore` 导入新库可能改变数据库 OID。保留原库恢复数据时 OID 可以不变。
+- 用 PostgreSQL 15 以前的 `pg_upgrade` 时数据库 OID 可能改变。[PostgreSQL 15 发行说明](https://www.postgresql.org/docs/15/release-15.htm)记录了保留数据库 OID 的变更。升级后仍须比对其他字段。
+- 改库名会改变实际库名和连接路径。迁端点时核对主机、端口与路径，别名变化也会改变身份。
+- 物理克隆可保留目录信息。独立集群共用 Redis 和同名端点时，为克隆设置独立、稳定的 `MEGA_SNOWFLAKE_DOMAIN`，防止复用源库绑定。
+
+目标库执行上述隔离排空和历史恢复步骤，其他库同代加入。核对全部回执后，如已退役的库摘要与在用库均不同，可按保存的旧 `snowflake_db_id` 仅执行 `DEL mega2:snowflake:allocator_version:<db_id>`。保留全域持久高水位，再启动新实例。回退旧版本须先排空新进程并撤销回退库的版本标记。重新升级时再次隔离旧进程并审计整个停机及回退期，使用新上界重新恢复。
 
 请将主机、端口与库名直接写在 PostgreSQL URL 的主机部分和路径中。查询参数中的 `host`、`hostaddr`、`port` 或 `dbname` 会改变实际连接目标，Snowflake 准入会拒绝这些写法。省略端口时按 SQLx 使用有效的 `PGPORT`，未设置或无法解析则使用 5432。割接与服务应显式写出相同端口。
 

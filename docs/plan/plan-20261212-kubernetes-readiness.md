@@ -85,7 +85,7 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-70 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-64 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
@@ -100,6 +100,7 @@
 | `2026-12-17 22:56:59 UTC` | R67 双审修订（`v0.68`） | KRD-31 拆出 KRD-65 配置校验，KRD-61、62 分别拆出 KRD-66、67 命令行。修正交接与发布复核、测试矩阵、依赖、分组、风险、手册及账本。 | KRD-31 → 65，61 → 66，62 → 67 | 双仓计划与五份账本 |
 | `2026-12-17 22:36:15 UTC` | R66 双审修订（`v0.67`） | KRD-31 分拆为自动登记、显式确认、停机恢复、同代加入、操作手册。KRD-17 校验封签后治理链和真实 KUI-12，三方对照原外部摘要。 | KRD-31 → 61..64 | 两计划与五账本，保留已签名成员 |
 | `2026-12-17 22:16:38 UTC` | KRD-56 后 ER-03 复核修订（`v0.66`） | KRD-31 同一命令的参数与配置传递补入分发文件，核对已封签 KUI-28 之后的纯计划签名续接。 | 60 + 37 卡不变 | 双仓 M0 和五份账本 |
+| `2026-12-18 20:08:14 UTC` | KRD-64 本地验收 | 迁移和克隆恢复双语手册。 | KRD-64 | 实施证据、状态与索引 |
 | `2026-12-18 19:48:58 UTC` | KRD-70 本地验收 | 迁移命令的共享库同代加入。 | KRD-70 | 实施证据、状态与索引 |
 | `2026-12-18 15:59:25 UTC` | KRD-63 本地验收 | 停机窗口同代登记存储契约。 | KRD-63 | 实施证据、状态与索引 |
 | `2026-12-18 15:25:58 UTC` | KRD-67 本地验收 | 迁移命令的有界历史恢复。 | KRD-67 | 实施证据、状态与索引 |
@@ -5071,7 +5072,7 @@ VER 中 join_after_claim 包含首次领取且释放后再次加入的 join_clos
 
 **Task type:** `docs`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 自 `KRD-31` 拆出。对已同步的配置、部署、用户与初始化指南补齐跨环境操作手册。写明：K8s `cutover Job`（新库普通确认，旧库及恢复使用下述带上界命令）与单机 Compose `mega2-snowflake-cutover` **必须使用与应用 Pod 完全一致的规范化 `host:port/dbname` 与 `MEGA_SNOWFLAKE_DOMAIN`**（明确警示不得在 Job 直连主库 DSN 而 Pod 走 PgBouncer/不同别名 DSN，否则会写出不同的 `<db_id>` 导致 Pod 仍 fail-closed），按日志 `snowflake_db_id` 执行回滚 `DEL`，以及 **`pg_dump`/`pg_restore`、预 PG15 `pg_upgrade`、改库名、迁端点或集群克隆**导致 `<db_id>` 变化后的标准化恢复流程（停服排空 `0..=63` → 对目标库用经审计的历史上界运行下述恢复命令 → 同代其他用库逐一加入 → 可选删除已退役库的版本标记（保留高水位） → 启新）。 配置 Redis 的 `service init` 会签发 ID，首次初始化前与显式先迁移的部署启动前均须停机排空并执行同配置的 `mega2 service migrate --confirm-snowflake-cutover`。根模板的默认 command 仅供经证明零历史的初始化。曾签发的库和升级必须用 `docker compose --profile upgrade run --rm --no-deps mega2-snowflake-cutover service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS"` 覆盖命令，同一恢复代后续用库附 `--join-snowflake-generation "$GENERATION"`。KRD-64、KRD-25/33/27/34、KRD-53/54、KRD-52 在本卡涉及的双语部署说明中统一此要求。按各系统真实 db_id 组成说明哪些变化须重算身份，不得宣称所有恢复必换 ID。保留审计证据，回滚禁止删除高水位。
 
@@ -5085,49 +5086,49 @@ VER 中 join_after_claim 包含首次领取且释放后再次加入的 join_clos
 
 **Acceptance criteria:**
 
-- [ ] Job 与应用 Pod 同一规范端点
-- [ ] 使用相同的 MEGA_SNOWFLAKE_DOMAIN
-- [ ] 明确连接池与直连混用的风险
-- [ ] 给出单机 Compose 割接命令
-- [ ] 覆盖 pg_dump / pg_restore
-- [ ] 覆盖预 PG15 pg_upgrade
-- [ ] 覆盖改库名
-- [ ] 覆盖迁端点
-- [ ] 覆盖克隆
-- [ ] 列明零历史证明
-- [ ] 要求有历史时离线审计上界
-- [ ] 列明共享库加入顺序
-- [ ] 列明回退后重升流程
-- [ ] 标明 Redis 重启后必须恢复
-- [ ] 列明 Vault 同端点临时覆盖步骤
-- [ ] 回滚保留持久高水位
-- [ ] 先割接再运行 service init
-- [ ] 明确旧实例隔离及全域排空
-- [ ] 数据库身份因素及变化矩阵与 KRD-26 摘要组成一致
-- [ ] 三种命令与实际 CLI 选项逐字一致
+- [x] Job 与应用 Pod 同一规范端点
+- [x] 使用相同的 MEGA_SNOWFLAKE_DOMAIN
+- [x] 明确连接池与直连混用的风险
+- [x] 给出单机 Compose 割接命令
+- [x] 覆盖 pg_dump / pg_restore
+- [x] 覆盖预 PG15 pg_upgrade
+- [x] 覆盖改库名
+- [x] 覆盖迁端点
+- [x] 覆盖克隆
+- [x] 列明零历史证明
+- [x] 要求有历史时离线审计上界
+- [x] 列明共享库加入顺序
+- [x] 列明回退后重升流程
+- [x] 标明 Redis 重启后必须恢复
+- [x] 列明 Vault 同端点临时覆盖步骤
+- [x] 回滚保留持久高水位
+- [x] 先割接再运行 service init
+- [x] 明确旧实例隔离及全域排空
+- [x] 数据库身份因素及变化矩阵与 KRD-26 摘要组成一致
+- [x] 三种命令与实际 CLI 选项逐字一致
 
 **Verification:**
 
-- [ ] 人工对照 `docs/deployment.zh.md` 和 `docs/deployment.md` 的“Job 与应用 Pod 同一规范端点”，记录两文件行号，缺一或错误即失败。
-- [ ] 人工对照 `docs/deployment.zh.md` 和 `docs/deployment.md` 的“使用相同的 MEGA_SNOWFLAKE_DOMAIN”，记录两文件行号，缺一或错误即失败。
-- [ ] 人工对照 `docs/deployment.zh.md` 和 `docs/deployment.md` 的“明确连接池与直连混用的风险”，记录两文件行号，缺一或错误即失败。
-- [ ] 人工对照 `docs/deployment.zh.md` 和 `docs/deployment.md` 的“给出单机 Compose 割接命令”，记录两文件行号，缺一或错误即失败。
-- [ ] 人工对照 `docs/deployment.zh.md` 和 `docs/deployment.md` 的“覆盖 pg_dump / pg_restore”，记录两文件行号，缺一或错误即失败。
-- [ ] 人工对照 `docs/deployment.zh.md` 和 `docs/deployment.md` 的“覆盖预 PG15 pg_upgrade”，记录两文件行号，缺一或错误即失败。
-- [ ] 人工对照 `docs/deployment.zh.md` 和 `docs/deployment.md` 的“覆盖改库名”，记录两文件行号，缺一或错误即失败。
-- [ ] 人工对照 `docs/deployment.zh.md` 和 `docs/deployment.md` 的“覆盖迁端点”，记录两文件行号，缺一或错误即失败。
-- [ ] 人工对照 `docs/deployment.zh.md` 和 `docs/deployment.md` 的“覆盖克隆”，记录两文件行号，缺一或错误即失败。
-- [ ] 人工对照 `docs/deployment.zh.md` 和 `docs/deployment.md` 的“列明零历史证明”，记录两文件行号，缺一或错误即失败。
-- [ ] 人工对照 `docs/deployment.zh.md` 和 `docs/deployment.md` 的“要求有历史时离线审计上界”，记录两文件行号，缺一或错误即失败。
-- [ ] 人工对照 `docs/deployment.zh.md` 和 `docs/deployment.md` 的“列明共享库加入顺序”，记录两文件行号，缺一或错误即失败。
-- [ ] 人工对照 `docs/deployment.zh.md` 和 `docs/deployment.md` 的“列明回退后重升流程”，记录两文件行号，缺一或错误即失败。
-- [ ] 人工对照 `docs/deployment.zh.md` 和 `docs/deployment.md` 的“标明 Redis 重启后必须恢复”，记录两文件行号，缺一或错误即失败。
-- [ ] 人工对照 `docs/configuration.zh.md` 和 `docs/configuration.md` 的“列明 Vault 同端点临时覆盖步骤”，记录两文件行号，缺一或错误即失败。
-- [ ] 人工对照 `docs/deployment.zh.md` 和 `docs/deployment.md` 的“回滚保留持久高水位”，记录两文件行号，缺一或错误即失败。
-- [ ] 人工对照 `docs/manual/monorepo-init.zh.md` 和 `docs/manual/monorepo-init.md` 的“先割接再运行 service init”，记录两文件行号，缺一或错误即失败。
-- [ ] 人工对照 `docs/user-guide.zh.md` 和 `docs/user-guide.md` 的“明确旧实例隔离及全域排空”，记录两文件行号，缺一或错误即失败。
-- [ ] 人工对照 `docs/configuration.zh.md` 和 `docs/configuration.md` 的“数据库身份因素及变化矩阵与 KRD-26 摘要组成一致”，记录两文件行号，缺一或错误即失败。
-- [ ] 以下完整命令在两份部署手册核验可复制的零历史、恢复、加入示例，并与命令的 help 参数对照。
+- [x] 人工对照 `docs/deployment.zh.md` 和 `docs/deployment.md` 的“Job 与应用 Pod 同一规范端点”，记录两文件行号，缺一或错误即失败。
+- [x] 人工对照 `docs/deployment.zh.md` 和 `docs/deployment.md` 的“使用相同的 MEGA_SNOWFLAKE_DOMAIN”，记录两文件行号，缺一或错误即失败。
+- [x] 人工对照 `docs/deployment.zh.md` 和 `docs/deployment.md` 的“明确连接池与直连混用的风险”，记录两文件行号，缺一或错误即失败。
+- [x] 人工对照 `docs/deployment.zh.md` 和 `docs/deployment.md` 的“给出单机 Compose 割接命令”，记录两文件行号，缺一或错误即失败。
+- [x] 人工对照 `docs/deployment.zh.md` 和 `docs/deployment.md` 的“覆盖 pg_dump / pg_restore”，记录两文件行号，缺一或错误即失败。
+- [x] 人工对照 `docs/deployment.zh.md` 和 `docs/deployment.md` 的“覆盖预 PG15 pg_upgrade”，记录两文件行号，缺一或错误即失败。
+- [x] 人工对照 `docs/deployment.zh.md` 和 `docs/deployment.md` 的“覆盖改库名”，记录两文件行号，缺一或错误即失败。
+- [x] 人工对照 `docs/deployment.zh.md` 和 `docs/deployment.md` 的“覆盖迁端点”，记录两文件行号，缺一或错误即失败。
+- [x] 人工对照 `docs/deployment.zh.md` 和 `docs/deployment.md` 的“覆盖克隆”，记录两文件行号，缺一或错误即失败。
+- [x] 人工对照 `docs/deployment.zh.md` 和 `docs/deployment.md` 的“列明零历史证明”，记录两文件行号，缺一或错误即失败。
+- [x] 人工对照 `docs/deployment.zh.md` 和 `docs/deployment.md` 的“要求有历史时离线审计上界”，记录两文件行号，缺一或错误即失败。
+- [x] 人工对照 `docs/deployment.zh.md` 和 `docs/deployment.md` 的“列明共享库加入顺序”，记录两文件行号，缺一或错误即失败。
+- [x] 人工对照 `docs/deployment.zh.md` 和 `docs/deployment.md` 的“列明回退后重升流程”，记录两文件行号，缺一或错误即失败。
+- [x] 人工对照 `docs/deployment.zh.md` 和 `docs/deployment.md` 的“标明 Redis 重启后必须恢复”，记录两文件行号，缺一或错误即失败。
+- [x] 人工对照 `docs/configuration.zh.md` 和 `docs/configuration.md` 的“列明 Vault 同端点临时覆盖步骤”，记录两文件行号，缺一或错误即失败。
+- [x] 人工对照 `docs/deployment.zh.md` 和 `docs/deployment.md` 的“回滚保留持久高水位”，记录两文件行号，缺一或错误即失败。
+- [x] 人工对照 `docs/manual/monorepo-init.zh.md` 和 `docs/manual/monorepo-init.md` 的“先割接再运行 service init”，记录两文件行号，缺一或错误即失败。
+- [x] 人工对照 `docs/user-guide.zh.md` 和 `docs/user-guide.md` 的“明确旧实例隔离及全域排空”，记录两文件行号，缺一或错误即失败。
+- [x] 人工对照 `docs/configuration.zh.md` 和 `docs/configuration.md` 的“数据库身份因素及变化矩阵与 KRD-26 摘要组成一致”，记录两文件行号，缺一或错误即失败。
+- [x] 以下完整命令在两份部署手册核验可复制的零历史、恢复、加入示例，并与命令的 help 参数对照。
 
 ```bash
 set -e
@@ -34463,6 +34464,11 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-64（2026-12-18 20:08:14 UTC，`CARD_BASE=bb033aca0df44fee2e139970ce2286bd84427d07`）。已核对 KRD-70 父链、签名头与末尾 DCO，回填其 SHA。本卡仅变更中英文四组指南。逐项人工核对的行号均按中文/英文顺序，D 为 docs/deployment.zh.md 与 docs/deployment.md，C 为 docs/configuration.zh.md 与 docs/configuration.md，I 为 docs/manual/monorepo-init.zh.md 与 docs/manual/monorepo-init.md，U 为 docs/user-guide.zh.md 与 docs/user-guide.md。VER1 规范端点 D195/195，2 同域 D195/195，3 混用连接池 D195/195，4 Compose 命令 D217–232/217–232，5 逻辑恢复 D237/237，6 预 PG15 升级 D238/238，7 改名 D239/239，8 迁端点 D239/239，9 克隆 D240/240，10 零历史证明 D151/151，11 离线审计 D170–172/170–172，12 共享加入 D180–188/180–188、D211–214/211–214，13 回退重升 D242/242，14 Redis 重启 D166/166，15 Vault 覆盖 C114/114，16 回退保留高水位 D166/166、D242/242，17 先割接后初始化 I21/30，18 旧实例隔离及排空 U328/330，19 七个身份输入 C117–123/117–123 对照 src/jupiter/redis/mod.rs 的 snowflake_db_id 及端点规范化，20 原样执行卡内脚本，cargo build 无警告，三个 CLI 参数和 D202、208、214/202、208、214 的命令逐字核验通过。Compose 服务未交付前仅用已具备的二进制流程，未把示例当成实启。双仓静态验收、文档相对链接通过。
+首审 PASS，P2=4，SHA-256 819873e188e4a78f480a200a806d22ce4e221a2af30aec880f6e3771925876a1。区分健康同代的例行更新与旧版迁入、回退重升及恢复，明确二进制后备路径同端点和同域，修正字段与变量对应及排版。PostgreSQL 15 官方发行说明的 .htm 地址经实际读取核实保留 OID 的条目，HTTP 200，保留该地址。行号不变，重跑脚本和双仓校验。
+复审 PASS，P2=4，SHA-256 68e58523cbb05211ee57bbfe87dba145d64c0299ac71a202c2c5a5cb51aef150。补充单机升级条件及例行重验命令，限定模板前提，取消记录端点信息，合并重叠说明。上述行号保持不变。
+末审 PASS 的两项 P2 转 KRD-52 随四模板实际交付核对同一项目目录、项目名、完整文件与覆盖顺序，并统一规范端点别名改变时的双语措辞。当前示例须已选中相同项目和配置且通过服务预检。 本卡 SHA 由后续提交回填。
+
 KRD-70（2026-12-18 19:48:58 UTC，`CARD_BASE=62f2e8515faf9e9a50574540ecd945138727ff44`）。已核对 KRD-63 父链、签名头与末尾 DCO，回填其 SHA。加入参数要求确认和同一经审计 UTC 毫秒值，拒绝非规范 UUID、前导零、符号及溢出。组合分派至 KRD-63，仅登记调用库。日志区分 confirmed、recovered、joined，回执保留摘要与代号。真实双库共用独占 Redis，先验证未登记的第二库无标记，后核对写入 v2、同代重入、首发释放后窗口永久关闭。拒绝用例逐次比较双库绑定和全域上界，包含保留 AOF 的真实重启、代号、租约、预留、窗口和参数异常。已处理 KRD-63 和 KRD-67 两轮各两条 P2，双语指南覆盖同域串行化、上界换算与恢复错误码，配置仅改注释。8 个指定进程用例、CLI 12、commands 131、Redis 70 均通过。最终树 source .env.test && cargo test --all 于 2026-12-18 16:21:32 至 19:42:04 UTC 完成，4165 通过、0 失败、3 项原有 ignored。含 46 个就绪性用例，未叠加计数。沿用 KRD-66 的条件门边界，未将外部独立 FC-15 失败计为通过。格式、全目标全特性 Clippy、两类构建、GC-11 与双仓静态校验通过。全量结束后核对并移除本项目 5 容器、3 匿名卷及专用网络，无测试栈残留。
 ER-05 一项 P2 补证。独立临时 PostgreSQL 两库、同一 Redis，本卡构建的 mega2 配置 MEGA_LOG__PRINT_STD=true、MEGA_LOG__WITH_ANSI=false，依次确认首库、首库恢复、第二库加入。实测三次日志 outcome 依次为 confirmed、recovered、joined，每次仅一条成功日志，摘要和代号与 stdout 回执相符，两库摘要不同、恢复与加入代号相同。输出不含数据库和 Redis 连接串、地址。完成后移除两容器、专用网络和匿名卷。 本卡 SHA 由后续提交回填。
 
@@ -34818,8 +34824,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-62` | `in-progress` / `locally-accepted` | `14bcc7ddd6693f6e7f99b2c9d4af250acc9b008e` | PASS (exit=0): tests 8/8; tests 12/12; tests 131/131; tests 62/62; tests 30/30; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:f2749e685dcfda44c0547e9098de93209f2c35e966731f12e799578b082a9e20 | PASS (exit=0): docs/refactoring/integration.md | 继承 `KRD-17` |
 | `KRD-67` | `in-progress` / `locally-accepted` | `ca4c3a7924e52ce5e1e64e7fe62af4c68dd435a5` | PASS (exit=0): tests 8/8; tests 12/12; tests 131/131; tests 62/62; tests 38/38; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:9b3d809fef09554987dc19dbc14b1b88002d6a204ab64bba2bd2f03e151a5907 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; config/config.toml; docs/user-guide.md; docs/user-guide.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md | 继承 `KRD-17` |
 | `KRD-63` | `in-progress` / `locally-accepted` | `62f2e8515faf9e9a50574540ecd945138727ff44` | PASS (exit=0): tests 8/8; tests 12/12; tests 131/131; tests 70/70; tests 38/38; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:3dafbd7ba28a8d4297d356088faedcda79512e2c1ac1231c0ee5eaa785bb7939 | PASS (exit=0): docs/refactoring/integration.md | 继承 `KRD-17` |
-| `KRD-70` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 8/8; tests 12/12; tests 131/131; tests 70/70; tests 4165/4165; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:4681b6a622c699526818c028155130bc3189c9523cb5dd609a80fd67781d8da2 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; config/config.toml; docs/user-guide.md; docs/user-guide.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md | 继承 `KRD-17` |
-| `KRD-64` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-70` | `in-progress` / `locally-accepted` | `bb033aca0df44fee2e139970ce2286bd84427d07` | PASS (exit=0): tests 8/8; tests 12/12; tests 131/131; tests 70/70; tests 4165/4165; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:4681b6a622c699526818c028155130bc3189c9523cb5dd609a80fd67781d8da2 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; config/config.toml; docs/user-guide.md; docs/user-guide.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md | 继承 `KRD-17` |
+| `KRD-64` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 20/20; BUILD_OK | PASS (P0=0, P1=0, P2=2): sha256:acd0b708122af13f9b7c09cc1adeda8c0736af313bacc60af84e2aa33995731c | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/user-guide.md; docs/user-guide.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md | 继承 `KRD-17` |
 | `KRD-11` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-12` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-13` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |

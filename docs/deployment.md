@@ -192,7 +192,54 @@ Verify exit code zero, the expected database digest and the first database's gen
 - `snowflake_recovery_bound` indicates a malformed reservation or one exceeding the bound. Recheck the audit scope and reservations.
 - `snowflake_join_rejected` indicates a mismatch in instance, generation, bound, slots, window or leases. Keep writers stopped and investigate. After a lease claim or Redis restart, drain and audit again, then repeat full domain recovery with a fresh generation. Never reopen the window manually.
 
-Accessing the same migrated catalog through different endpoints produces distinct `snowflake_db_id` values. Use the same PostgreSQL host, port, database name, current schema, `MEGA_SNOWFLAKE_DOMAIN` and Redis allocation domain for cutover and runtime. Give independent clusters different isolation domains if they share both an endpoint alias and Redis. After cloning or restoring, check the actual digest and audit cutover for the new identity.
+**Kubernetes and single-host Compose cutover.** The Kubernetes cutover Job, the single-host `mega2-snowflake-cutover` service and the target application Pod or service must use the same normalized PostgreSQL `host:port/dbname`, current schema, `MEGA_SNOWFLAKE_DOMAIN` and Redis logical database. Never connect the Job directly to the primary while the Pod uses PgBouncer or a different alias. Even when both reach the same database, the resulting `snowflake_db_id` values differ and the Pod refuses to issue IDs.
+
+Disable scheduling, isolate legacy instances and drain all databases and slots `0..=63` across the domain, including unregistered writers. Set `MEGA_CONFIG` to the target configuration file in each Job. Select one command per operation. Disable automatic retries for generation rotation.
+
+For a new database with verified zero issuance history, confirm normally.
+
+```bash
+mega2 service migrate --confirm-snowflake-cutover
+```
+
+Rotate once on the first database when moving from a pre-v2 release, upgrading after rollback, restarting Redis, changing database identity or recovering history. For routine updates with a healthy binding to the same generation and intact history, plain confirmation suffices. Set `THROUGH_MS` to the audited `AUDITED_EPOCH_MS` above.
+
+```bash
+mega2 service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS"
+```
+
+Check that the audit covers each remaining database. Select each configuration in turn, keeping the same bound and setting `GENERATION` to the `snowflake_generation` field from the first receipt (the value of `RECOVERY_GENERATION` above).
+
+```bash
+mega2 service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS" --join-snowflake-generation "$GENERATION"
+```
+
+On a single host, verify that `docker compose --profile upgrade config --services` lists `mega2-snowflake-cutover` and that PostgreSQL and Redis are ready. If the service is absent, use the binary procedure only where you can match the application container's normalized database endpoint, Redis address and logical database, current schema and `MEGA_SNOWFLAKE_DOMAIN`. Otherwise stop the cutover. In repository-root Compose templates providing this service, the default command is only for new databases with verified zero issuance history.
+
+```bash
+docker compose --profile upgrade run --rm --no-deps mega2-snowflake-cutover
+```
+
+For routine updates with a healthy binding to the same generation and intact history, explicitly recheck with `docker compose --profile upgrade run --rm --no-deps mega2-snowflake-cutover service migrate --confirm-snowflake-cutover`. On the first database, override the default and supply a bound when moving from a pre-v2 release, upgrading after rollback, restarting Redis, changing database identity or recovering history.
+
+```bash
+docker compose --profile upgrade run --rm --no-deps mega2-snowflake-cutover service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS"
+```
+
+Select each remaining database configuration in turn and join explicitly.
+
+```bash
+docker compose --profile upgrade run --rm --no-deps mega2-snowflake-cutover service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS" --join-snowflake-generation "$GENERATION"
+```
+
+**Migration, cloning and rollback.** Compare identity inputs in the [configuration guide](configuration.md). Keep audit evidence and redacted receipts in controlled storage. Omit connection addresses, credentials and query parameters. Recheck the target digest in each case below. An unchanged digest alone cannot establish complete history.
+
+- A `pg_dump` / `pg_restore` into a new database can change the database OID. Restoring in place can preserve it.
+- A pre-PostgreSQL 15 `pg_upgrade` can change the database OID. The [PostgreSQL 15 release notes](https://www.postgresql.org/docs/15/release-15.htm) document the change to preserve database OIDs. Check other fields after the upgrade.
+- Renaming the database changes the actual name and connection path. Check host, port and path when moving endpoints. Even an alias change can affect identity.
+- A physical clone can retain catalog data. When independent clusters share Redis and the same endpoint names, set a distinct stable `MEGA_SNOWFLAKE_DOMAIN` for the clone to prevent reuse of source bindings.
+
+Fence, drain and recover the target as above, then join the remaining databases to that generation. Verify every receipt. If a retired digest differs from all active ones, you may use its saved `snowflake_db_id` to run only `DEL mega2:snowflake:allocator_version:<db_id>`. Keep the domain's persistent high-water marks and start the new instances. Before reverting to an old version, drain new processes and revoke the version marker for the database being rolled back. On re-upgrade, isolate old processes again, audit the entire downtime and rollback interval, and recover with a newly verified bound.
 
 Specify the host, port and database in the PostgreSQL URL authority and path. Snowflake admission rejects `host`, `hostaddr`, `port` and `dbname` query parameters because they can override the connection target. With no explicit port, SQLx uses a valid `PGPORT` or falls back to 5432. Set the same explicit port for cutover and runtime.
 

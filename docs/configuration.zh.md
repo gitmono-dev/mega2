@@ -111,9 +111,17 @@ mega2 --config /etc/mega2/config.toml config secret check redis.url \
 - 自动登记要求完整应用先迁移空目录。若其他命令先触发迁移，请在独立初始化或启动前按[显式割接步骤](deployment.zh.md#snowflake-发号进程)核实历史。`service migrate --confirm-snowflake-cutover` 使用当前配置的直连 Redis 地址。普通 `service migrate` 不访问 Redis。
 - 单库[历史恢复](deployment.zh.md#snowflake-发号进程)仅在停写、排空和审计后为确认命令加 `--recover-snowflake-through <epoch_ms>`。该值为 UTC Unix 毫秒，不写入配置。
 - 共享域只在首库换代。后续库用同一上界并加 `--join-snowflake-generation <uuid>`。全部登记完成前不得发号。
-- 若 `redis.url` 是 Vault 引用，普通迁移不解析该引用。显式确认遇到未解析引用时会返回 `snowflake_redis_override_required`。仅给该迁移进程安全注入指向相同实例和逻辑库的 `MEGA_REDIS__URL`，详见[部署步骤](deployment.zh.md#snowflake-发号进程)。
+- 若 `redis.url` 是 Vault 引用，普通迁移不解析该引用。显式确认遇到未解析引用时会返回 `snowflake_redis_override_required`。仅给该迁移进程安全注入指向相同实例和逻辑库的 `MEGA_REDIS__URL`，详见[部署步骤](deployment.zh.md#snowflake-发号进程)。每次确认、恢复或加入前核对实例、端口和逻辑库，命令退出立即撤销临时覆盖，随后用原引用启动。
 - 运行 `mega2 config validate --deny-warnings --show-sources` 可检查环境变量名称。严格模式识别运行时变量 `MEGA_SNOWFLAKE_DOMAIN` 和 `MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER`。只有以大写 `MEGA_` 开头的未知名称才会触发这项检查。前缀缺失或大小写错误时，请直接核对部署中的变量名。该命令不检查 Redis 登记状态。
 - 请将主机、端口与库名直接写在 PostgreSQL URL 的主机部分和路径中。查询参数中的 `host`、`hostaddr`、`port` 或 `dbname` 会改变实际连接目标，Snowflake 准入会拒绝这些写法。省略端口时按 SQLx 使用有效的 `PGPORT`，未设置或无法解析则使用 5432。割接与服务应显式写出相同端口。
+- Kubernetes cutover Job、Compose `mega2-snowflake-cutover` 和应用 Pod 的规范化 `host:port/dbname`、当前 schema 及 `MEGA_SNOWFLAKE_DOMAIN` 必须一致。不要混用直连主库与 PgBouncer 或其他别名。`snowflake_db_id` 取决于以下七个输入，详见[割接与恢复](deployment.zh.md#snowflake-发号进程)。
+
+  | 输入 | 何时重新核对 |
+  | --- | --- |
+  | 数据库 OID、`current_database()`、`current_schema()` | 新建还原库、升级、改名或改变搜索路径。原地恢复可保留相同身份。 |
+  | `seaql_migrations` 首条记录的 `version` 和 `applied_at` | 按 `applied_at`、`version COLLATE "C"` 升序选首行。重建迁移记录可能改变身份，正常追加较晚记录不改变首行。 |
+  | 规范端点与 `MEGA_SNOWFLAKE_DOMAIN` | 主机转小写，端口取有效值，库名路径按百分号解码。迁主机、换端口、改库名或更换隔离域后重算。物理克隆可保留全部字段，独立克隆须核实隔离域。 |
+
 - **`[buck]`**：Buck 上传 API：会话与文件限额（`session_timeout` / `max_file_size` / `max_files` / `max_concurrent_uploads`）、服务端并发限流（`upload_concurrency_limit` / `large_file_concurrency_limit` / `large_file_threshold`）、会话清理任务（`enable_session_cleanup` / `cleanup_interval` / `completed_retention_days`，部分热加载，见第 3 节）。
 - **`[artifacts_gc]`**：无引用 artifact blob 的 GC（`enable` / `interval_secs` / `grace_secs` / `batch_limit`），默认关；运行中调参热加载，从关闭到开启需重启。
 - **`[views]`**：实验功能，用于确定性历史投影，默认关闭。`enabled = true` 要求 `monorepo.push_policy = "trunk"` 与 `monorepo.object_format = "sha1"`；字段与缺省值见 [`config/config.toml`](../config/config.toml)。
