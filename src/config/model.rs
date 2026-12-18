@@ -814,7 +814,10 @@ pub struct VaultBootstrapConfig {
 pub struct LogConfig {
     pub level: String,
     pub print_std: bool,
-    /// Whether to enable ANSI colors for stdout logs (has no effect on file logs).
+    /// Output format selected at startup.
+    #[serde(default = "default_log_format")]
+    pub format: String,
+    /// Whether to enable ANSI colors for text logs on stdout.
     #[serde(default = "default_with_ansi")]
     pub with_ansi: bool,
 }
@@ -824,9 +827,14 @@ impl Default for LogConfig {
         Self {
             level: String::from("info"),
             print_std: true,
+            format: default_log_format(),
             with_ansi: true,
         }
     }
+}
+
+fn default_log_format() -> String {
+    "text".to_owned()
 }
 
 fn default_with_ansi() -> bool {
@@ -1824,7 +1832,18 @@ fn default_cedar_enforcement() -> String {
 mod tests {
     use git_internal::hash::HashKind;
 
-    use super::{MonoConfig, MonoObjectFormat};
+    use super::{LogConfig, MonoConfig, MonoObjectFormat};
+
+    #[test]
+    fn k8s_readiness_log_format_default_text() -> anyhow::Result<()> {
+        let legacy: LogConfig = toml::from_str("level = 'info'\nprint_std = true")?;
+        assert_eq!(legacy.format, "text");
+        assert_eq!(LogConfig::default().format, "text");
+        let structured: LogConfig =
+            toml::from_str("level = 'info'\nprint_std = true\nformat = 'json'")?;
+        assert_eq!(structured.format, "json");
+        Ok(())
+    }
 
     #[test]
     fn k8s_readiness_mst2_auth_token_redacted() {

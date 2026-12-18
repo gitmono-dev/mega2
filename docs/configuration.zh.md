@@ -85,7 +85,7 @@ mega2 --config /etc/mega2/config.toml config secret check redis.url \
 每节给出一行用途与关键条目；完整注释与默认值以 [`config/config.toml`](../config/config.toml) 为准。除第 3 节列出的白名单外均为 restart-required。
 
 - **`base_dir`**（顶层）：数据根目录（日志、本地对象、LFS、缓存），可用 `MEGA_BASE_DIR` 覆盖；样例中 `${base_dir}` 占位符在各路径字段展开。
-- **`[log]`**：tracing 日志。`level`（trace..error）、`print_std`（生产关）、`with_ansi`（仅 stdout）。全部热加载。
+- **`[log]`** 控制 tracing 日志。`level`（trace 到 error）、`print_std` 和 `with_ansi` 可热加载。`format` 默认 `"text"`，只接受 `"text"` 和 `"json"`，变更后需重启。集群采集容器日志时设置 `MEGA_LOG__FORMAT=json` 和 `MEGA_LOG__PRINT_STD=true`。若 `print_std = false`，日志写入缓存目录下的 `logs/`，按小时滚动。JSON 模式下，每条日志占一行，两种输出都禁用 ANSI 颜色。`with_ansi` 只影响标准输出上的文本日志。使用 Rust 结构体字面量构造 `LogConfig` 时需指定 `format`，也可用 `..LogConfig::default()` 补齐。
 - **`[database]`**：仅支持 PostgreSQL（`db_type = "postgres"`）。`db_url`、连接池 `max_connection` / `min_connection`、`acquire_timeout` / `connect_timeout`、`sqlx_logging`。凭据用 `MEGA_DATABASE__DB_URL` 注入，不走 Vault SecretRef。
   - `auto_migrate` 默认为 `true`，可用 `MEGA_DATABASE__AUTO_MIGRATE=false` 关闭，变更需重启。关闭后启动只读核验迁移历史、队列控制行和元数据表族。应用运行期间仍需要正常的读写权限。详见[部署指南](./deployment.zh.md)。
   - Rust 源码迁移时，使用完整字段构造 `mega2_core::config::DbConfig` 的调用方须补上 `auto_migrate: true` 才能保持原行为。使用 `..Default::default()` 的构造和省略该字段的 TOML 文件会自动采用此值。

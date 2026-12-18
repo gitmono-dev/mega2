@@ -140,7 +140,15 @@ and issue the first ID in a new process through production admission.
 The first logical millisecond must exceed the audited bound. A fixture
 timestamp is valid only for the known writes in that isolated test.
 
-The `integration_k8s_readiness` process tests start HTTP services against
+The `k8s_readiness_json_log_stdout` and `k8s_readiness_json_log_file`
+cases in `integration_k8s_readiness` run the CLI without a subcommand
+in an isolated directory. They override the text setting with
+`MEGA_LOG__FORMAT=json`, parse each line from stdout or the hourly
+log file, and check for the startup event and the absence of ANSI
+escapes. Neither case requires a running service. Changing the
+[log format](../configuration.md) requires a restart.
+
+Other `integration_k8s_readiness` process tests start HTTP services against
 separate PostgreSQL databases. They exercise first migration, explicit
 cutover mode, concurrent startup and interruption before registration.
 Compare the database marker and generation with the worker domain and

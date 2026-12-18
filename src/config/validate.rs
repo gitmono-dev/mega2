@@ -699,7 +699,17 @@ fn is_config_secret_under(secret_name: &str, suffix: &str) -> bool {
     !profile.is_empty() && !profile.contains('/')
 }
 
+pub(crate) fn validate_log_format(format: &str) -> Result<(), MegaError> {
+    match format {
+        "text" | "json" => Ok(()),
+        _ => Err(MegaError::Other(
+            "log.format must be text or json".to_owned(),
+        )),
+    }
+}
+
 pub(crate) fn validate_log_config(log_config: &LogConfig) -> Result<(), MegaError> {
+    validate_log_format(&log_config.format)?;
     match log_config.level.to_ascii_lowercase().as_str() {
         "trace" | "debug" | "info" | "warn" | "error" => Ok(()),
         level => Err(MegaError::Other(format!(
@@ -2499,7 +2509,7 @@ pub(crate) fn known_fields(path: &str) -> Option<&'static [&'static str]> {
             "webhook_delivery",
             "bot_auth",
         ]),
-        "log" => Some(&["level", "print_std", "with_ansi"]),
+        "log" => Some(&["level", "print_std", "with_ansi", "format"]),
         "database" => Some(&[
             "db_type",
             "db_url",
@@ -4226,6 +4236,21 @@ mod tests {
             .validate()
             .expect_err("zero blame commit limit should fail");
         assert!(err.to_string().contains("blame.max_commits_in_memory"));
+    }
+
+    #[test]
+    fn k8s_readiness_log_format_unknown_rejected() {
+        let mut config = valid_config();
+        for format in ["", "JSON", "json ", "other-format"] {
+            config.log.format = format.to_owned();
+            let err = config.validate().expect_err("unknown log format");
+            assert!(err.to_string().contains("log.format"));
+            assert!(!err.to_string().contains("other-format"));
+        }
+        for format in ["text", "json"] {
+            config.log.format = format.to_owned();
+            config.validate().expect("valid log format");
+        }
     }
 
     #[test]

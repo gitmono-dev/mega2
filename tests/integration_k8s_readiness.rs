@@ -2721,3 +2721,77 @@ fn k8s_readiness_cleanup_timeout_ttl() {
     assert!(case.slots().is_empty());
     assert_eq!(case.windows(), window);
 }
+
+fn check_json_log(print_std: bool) -> anyhow::Result<()> {
+    use std::fs;
+
+    let root = tempfile::tempdir()?;
+    let cache = root.path().join("cache");
+    let path = root.path().join("config.toml");
+    let template = mega2_core::config::template::config_init_template(root.path());
+    let config = template.replace("[log]", "[log]\nformat = 'text'");
+    let parsed: toml::Value = toml::from_str(&config)?;
+    assert_eq!(parsed["log"]["format"].as_str(), Some("text"));
+    fs::write(&path, config)?;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_mega2"));
+    command
+        .env_clear()
+        .current_dir(root.path())
+        .env("MEGA_BASE_DIR", root.path())
+        .env("MEGA_CACHE_DIR", &cache)
+        .env("MEGA_LOG__WITH_ANSI", "true")
+        .env("MEGA_LOG__PRINT_STD", print_std.to_string())
+        .env("MEGA_MST2__AUTH_TOKEN", "log-redaction-fixture")
+        .arg("--config")
+        .arg(&path);
+    let rejected = command.env("MEGA_LOG__FORMAT", "invalid-format").output()?;
+    assert_eq!(rejected.status.code(), Some(1));
+    let error = String::from_utf8(rejected.stderr)?;
+    assert!(error.contains("log.format"));
+    assert!(!error.contains("invalid-format"));
+
+    let output = command.env("MEGA_LOG__FORMAT", "json").output()?;
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let bytes = if print_std {
+        output.stdout
+    } else {
+        assert!(output.stdout.is_empty());
+        let mut bytes = Vec::new();
+        for entry in fs::read_dir(cache.join("logs"))? {
+            let file = entry?;
+            assert!(file.file_name().to_string_lossy().starts_with("mono-logs."));
+            bytes.extend(fs::read(file.path())?);
+        }
+        bytes
+    };
+    let log = String::from_utf8(bytes)?;
+    assert!(log.ends_with('\n'));
+    assert!(!log.contains('\x1b') && !log.contains("\\u001b"));
+    assert!(!log.contains("log-redaction-fixture"));
+    let mut loaded = false;
+    for line in log.lines() {
+        let event: serde_json::Value = serde_json::from_str(line)?;
+        if event["fields"]["message"] == "config loaded" {
+            assert_eq!(event["level"], "INFO");
+            assert_eq!(event["fields"]["path"], path.to_string_lossy().as_ref());
+            loaded = true;
+        }
+    }
+    assert!(loaded);
+    Ok(())
+}
+
+#[test]
+fn k8s_readiness_json_log_stdout() -> anyhow::Result<()> {
+    check_json_log(true)
+}
+
+#[test]
+fn k8s_readiness_json_log_file() -> anyhow::Result<()> {
+    check_json_log(false)
+}

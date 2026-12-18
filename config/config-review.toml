@@ -24,7 +24,11 @@ level = "info"
 # print std log in console, disable it on production for performance
 print_std = true
 
-# enable ANSI colors for stdout logs (has no effect on file logs)
+# Use "text" (default) or "json" for one JSON event per line.
+# MEGA_LOG__FORMAT overrides this setting. Restart after changing it.
+# format = "text"
+
+# Enable ANSI colors only for text logs on stdout.
 with_ansi = true
 
 

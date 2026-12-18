@@ -10,12 +10,8 @@ use clap::{Arg, ArgMatches, Command};
 use tokio::sync::watch;
 use tracing_subscriber::{
     filter::LevelFilter,
-    fmt::{
-        Layer as FmtLayer,
-        format::{DefaultFields, Format},
-        writer::BoxMakeWriter,
-    },
-    layer::SubscriberExt,
+    fmt::writer::BoxMakeWriter,
+    layer::{Layer, SubscriberExt},
     util::SubscriberInitExt,
 };
 
@@ -207,6 +203,7 @@ fn parse_loaded_config(loaded: LoadedConfig) -> Result<(Config, LoadedConfig), M
             .map(|profile| profile.path.as_path()),
     )?;
 
+    crate::config::validate::validate_log_format(&config.log.format)?;
     Ok((config, loaded))
 }
 
@@ -364,10 +361,13 @@ fn reload_log(config: &LogConfig) -> Result<(), MegaError> {
 
 fn log_format_layer(
     config: &LogConfig,
-) -> FmtLayer<tracing_subscriber::Registry, DefaultFields, Format, BoxMakeWriter> {
-    tracing_subscriber::fmt::layer()
-        .with_writer(log_writer(config))
-        .with_ansi(ansi_enabled(config))
+) -> Box<dyn Layer<tracing_subscriber::Registry> + Send + Sync> {
+    let layer = tracing_subscriber::fmt::layer().with_writer(log_writer(config));
+    if config.format == "json" {
+        layer.json().with_ansi(false).boxed()
+    } else {
+        layer.with_ansi(ansi_enabled(config)).boxed()
+    }
 }
 
 /// ANSI colors belong on a terminal and nowhere else.
