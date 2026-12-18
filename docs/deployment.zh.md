@@ -165,7 +165,7 @@ mega2 --config /etc/mega2/config.toml service init --yes
 - `snowflake_history_bound_required` 表示存在业务数据、查询失败或分配域损坏。先核对数据库权限、锁与域状态。无法证明零历史时保持停写，按已审计的历史上界恢复。Redis 不可用时先修复连接。
 - 回滚到旧二进制前先排空新进程，仅对回执中的库执行 `DEL mega2:snowflake:allocator_version:<db_id>`。保留持久上界，禁止清空域。再次升级须重新审计上界。Redis 重启后即使数据卷完整也须显式恢复。
 
-**按历史上界恢复单库。** 只在需要重建已有签发历史的绑定、Redis 重启、快照恢复或旧版回退后再次升级时执行。命令会更换整个 Redis 分配域的代号，只绑定当前库。共享域先保持停写，不能对各库分别执行恢复。
+**按历史上界恢复分配域。** 只在需要重建已有签发历史的绑定、Redis 重启、快照恢复或旧版回退后再次升级时执行。命令会更换整个 Redis 分配域的代号，只绑定当前库。共享域仅在第一个库执行这一步。保持全部库停写，再按下文逐库加入。
 
 1. 禁用自动调度，隔离该域所有库的新旧实例，停止后台和一次性任务。核对无租约的旧版固定 worker 和未登记进程均已退出，确认无法再写入，等待全部租约排空。
 2. 审计所有已发 ID 的逻辑时间。现行 6+8 位布局用 `1582136402000 + (id >> 14)` 还原 UTC Unix 毫秒。旧版本按其实际布局核对持久化 ID 和外发记录。上界须覆盖所有库、丢失备份区间、逻辑时间超前、停机时钟偏差和全部可读预留。禁止使用当前时间代替审计。无法证明上界时不要恢复。
@@ -175,7 +175,22 @@ mega2 --config /etc/mega2/config.toml service init --yes
 mega2 --config /etc/mega2/config.toml service migrate --confirm-snowflake-cutover --recover-snowflake-through "${AUDITED_EPOCH_MS:?}"
 ```
 
-核对退出码为零、回执中的摘要与 `snowflake_generation` 以及 64 个槽的上界，确认代号已更新再初始化或恢复服务。健康绑定重验只用 `--confirm-snowflake-cutover`，再次传恢复参数会再次换代。不要删除高水位。应用或 Redis 时钟尚未越界时等待并重新核验，存在 worker 键或预留冲突时先复核隔离和审计记录。通用不可用错误也可能来自 Redis 写权限不足或主机时钟早于生成器纪元。若结果不明，保持停写，检查时钟、权限和实际绑定，禁止盲目重跑。
+核对退出码为零、回执中的摘要与 `snowflake_generation` 以及 64 个槽的上界，独占域确认代号已更新即可初始化或恢复服务。共享域还须完成所有库的登记。健康绑定重验只用 `--confirm-snowflake-cutover`，再次传恢复参数会再次换代。不要删除高水位。通用不可用错误也可能来自 Redis 写权限不足或主机时钟早于生成器纪元。若结果不明，保持停写，检查时钟、权限和实际绑定，禁止盲目重跑。
+
+**共享库加入同一代。** 首次建域和停机登记均须按库串行执行。若有其他建域命令先完成，请保持停写，重新核验当前代号、全部绑定和上界。确认每个库都在同一份审计记录中。Redis 的 `recovery_through` 和槽值为相对毫秒，分别加 `1582136402000` 后应等于 `AUDITED_EPOCH_MS`。命令行使用无前导零的十进制 UTC 毫秒。将首库回执里的小写带连字符 UUID 存入 `RECOVERY_GENERATION`，每次切换到下一库的配置，核实同一 Redis 实例和逻辑库。沿用临时覆盖规则。
+
+```bash
+mega2 --config /etc/mega2/peer.toml service migrate --confirm-snowflake-cutover \
+  --recover-snowflake-through "${AUDITED_EPOCH_MS:?}" \
+  --join-snowflake-generation "${RECOVERY_GENERATION:?}"
+```
+
+逐库核对退出码为零、数据库摘要正确、回执代号与首库一致。日志中的 `outcome` 分别为 `confirmed`、`recovered`、`joined`。全部成员核验完成前禁止启动任何发号进程。首次成功领取租约即永久关闭本代加入窗口，即使释放也不会重开。
+
+- `snowflake_recovery_app_clock` 和 `snowflake_recovery_redis_clock` 分别表示应用时钟和 Redis 时钟尚未越界或时间异常。核对时间后等待两个时钟严格超过上界。
+- `snowflake_recovery_busy` 表示存在 worker 键。复核全域隔离和排空状态。
+- `snowflake_recovery_bound` 表示有预留异常或超过上界。复核审计范围和预留记录。
+- `snowflake_join_rejected` 表示实例、代号、上界、槽、窗口或租约条件不满足。保持停写并核查。若已领取租约或重启 Redis，须重新排空和审计，再以全域新代号执行完整恢复。不得手动重开窗口。
 
 同一份已迁移目录通过不同端点访问会得到不同的 `snowflake_db_id`。割接和服务须使用相同的 PostgreSQL 主机、端口、数据库名、当前 schema、`MEGA_SNOWFLAKE_DOMAIN` 及 Redis 分配域。两个独立集群共用相同端点别名和 Redis 时，务必配置不同的隔离域。克隆或恢复后先核对实际摘要，按新库身份重新审计割接。
 
@@ -189,7 +204,7 @@ mega2 --config /etc/mega2/config.toml service migrate --confirm-snowflake-cutove
 
 分配域由 Redis 主机、端口、逻辑库和固定前缀 `mega2:snowflake:` 确定。所有写入同一业务库的实例必须使用同一分配域。一个进程可连接多个分别获准的 PostgreSQL 库，但只使用一个 worker，不能更换分配域或固定编号。进程线程独立续租，销毁单个应用上下文不会释放租约。
 
-使用专用 Redis 单写主节点，启用 `appendonly yes`、`appendfsync always` 和 `maxmemory-policy noeviction`，持久化数据目录并核验备份。不要在运行时恢复快照或自动切主。分配器通过同一连接读取 `INFO server` 并执行 Lua，要求 `mega2:snowflake:hwm:v2` 保存实例 `run_id`、分配代号和全部 64 个槽的上界。元数据缺失或代号不一致会阻止准入。重启、恢复或换主后必须停写，禁止重调度，排空全域写入者，核实备份和历史签发上界后重新割接。不要删除高水位或自行补零。
+使用专用 Redis 单写主节点，启用 `appendonly yes`、`appendfsync always` 和 `maxmemory-policy noeviction`，持久化数据目录并核验备份。不要在运行时恢复快照或自动切主。分配器通过同一连接读取 `INFO server` 并执行 Lua，要求 `mega2:snowflake:hwm:v2` 保存实例 `run_id`、分配代号和全部 64 个槽的上界。元数据缺失或代号不一致会阻止准入。重启、恢复或换主后必须停写，禁止重调度，排空全域写入者，核实备份和历史签发上界后重新割接。请按[分配域恢复步骤](#snowflake-发号进程)操作。常规应用重建或重新部署必须保留同一 Redis 实例。不要删除高水位或自行补零。
 
 每次认领或续租预留从本机当前时间起 31 秒的逻辑时间，含最多 1 秒预支。进程正常释放时只保留已签发的最高毫秒，未发号则保留上代上界。异常退出或结果不明时保留整个预留窗。即使租约已过期，新进程的时钟也必须越过上界。动态申请会尝试下一个槽，固定编号最多等待 1 秒。预留滚动容量时考虑时钟偏差和剩余预留时间。保持节点时钟同步，检测到回拨后本代停止签发。
 

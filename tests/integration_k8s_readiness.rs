@@ -12,6 +12,7 @@ use std::{
     os::unix::process::ExitStatusExt,
     path::Path,
     process::{Child, Command, ExitStatus, Stdio},
+    sync::Arc,
     thread::sleep,
     time::{Duration, Instant},
 };
@@ -864,7 +865,7 @@ fn k8s_readiness_snowflake_pause_leaks_zero() {
 struct AdmissionCase {
     database: DatabaseGuard,
     root: tempfile::TempDir,
-    _server: snowflake::IssuerRedis,
+    server: Arc<snowflake::IssuerRedis>,
     conn: redis::Connection,
     redis: String,
     url: Url,
@@ -878,6 +879,10 @@ impl AdmissionCase {
     }
 
     fn with_migrations(migrate: bool) -> Self {
+        Self::on_empty_server(migrate, Arc::new(snowflake::IssuerRedis::ephemeral()))
+    }
+
+    fn on_empty_server(migrate: bool, server: Arc<snowflake::IssuerRedis>) -> Self {
         let root = tempfile::tempdir().unwrap();
         common::write_full_config(&root.path().join("config.toml"));
         let mut url = Url::parse(&std::env::var("MEGA_DATABASE__DB_URL").unwrap()).unwrap();
@@ -893,12 +898,11 @@ impl AdmissionCase {
         } else {
             String::new()
         };
-        let server = snowflake::IssuerRedis::ephemeral();
         let (addr, conn) = server.empty();
         Self {
             database,
             root,
-            _server: server,
+            server,
             conn,
             redis: format!("redis://{addr}"),
             url,
@@ -2049,14 +2053,10 @@ fn k8s_readiness_snowflake_recovery_upgrade_rollback() {
 #[test]
 fn k8s_readiness_snowflake_recovery_snapshot() {
     use redis::Commands;
-    let mut case = AdmissionCase::new();
-    let persistent = snowflake::IssuerRedis::start();
-    let (addr, conn) = persistent.empty();
-    case.conn = conn;
-    case.redis = format!("redis://{addr}");
+    let mut case = AdmissionCase::on_empty_server(true, Arc::new(snowflake::IssuerRedis::start()));
     let prior = case.confirm();
     let old = case.windows();
-    let (addr, conn) = persistent.restart();
+    let (addr, conn) = case.server.restart();
     case.conn = conn;
     case.redis = format!("redis://{addr}");
     assert_eq!(case.windows(), old);
@@ -2128,6 +2128,280 @@ impl AdmissionCase {
         assert!(!log.contains("snowflake_generation="));
         assert!(self.windows().is_empty());
     }
+}
+
+const JOIN_FLAG: &str = "--join-snowflake-generation";
+
+struct SharedRecovery {
+    owner: AdmissionCase,
+    peer: AdmissionCase,
+    generation: String,
+    bound: u64,
+}
+
+impl SharedRecovery {
+    fn new() -> Self {
+        let server = Arc::new(snowflake::IssuerRedis::start());
+        let mut owner = AdmissionCase::on_empty_server(true, server.clone());
+        let peer = AdmissionCase::on_empty_server(true, server);
+        assert_ne!(owner.digest, peer.digest);
+        assert_eq!(owner.redis, peer.redis);
+        let bound = epoch_ms() - 500;
+        owner.legacy_row(bound - 1);
+        peer.legacy_row(bound);
+        let generation = owner.recover(bound);
+        let mut case = Self {
+            owner,
+            peer,
+            generation,
+            bound,
+        };
+        assert_eq!(&case.bindings()[2..], &[None, None]);
+        case
+    }
+
+    fn args<'a>(bound: &'a str, generation: &'a str) -> [&'a str; 7] {
+        [
+            "service",
+            "migrate",
+            "--confirm-snowflake-cutover",
+            RECOVER_FLAG,
+            bound,
+            JOIN_FLAG,
+            generation,
+        ]
+    }
+
+    fn bindings(&mut self) -> Vec<Option<String>> {
+        use redis::Commands;
+        let keys = [&self.owner.digest, &self.peer.digest]
+            .into_iter()
+            .flat_map(|id| {
+                ["allocator_version", "generation"].map(|key| format!("mega2:snowflake:{key}:{id}"))
+            })
+            .collect::<Vec<_>>();
+        self.peer.conn.mget(&keys).unwrap()
+    }
+
+    fn refused(&mut self, args: &[&str], reason: &str) {
+        let before = self.peer.windows();
+        let bindings = self.bindings();
+        let output = self
+            .peer
+            .command(args, true)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(text.contains(reason), "expected {reason}");
+        assert!(!text.contains("snowflake_generation="));
+        assert!(!text.contains(self.peer.redis.as_str()) && !text.contains(self.peer.url.as_str()));
+        assert_eq!(self.peer.windows(), before);
+        assert_eq!(self.bindings(), bindings);
+    }
+
+    fn denied(&mut self) {
+        let generation = self.generation.clone();
+        self.refused(
+            &Self::args(&self.bound.to_string(), &generation),
+            "snowflake_join_rejected",
+        );
+    }
+
+    fn join(&mut self) {
+        let before = self.owner.windows();
+        let mut expected = self.bindings();
+        expected[2] = Some("v2".to_owned());
+        expected[3] = Some(self.generation.clone());
+        let receipt = self
+            .peer
+            .receipt(&Self::args(&self.bound.to_string(), &self.generation));
+        assert_eq!(receipt, self.generation);
+        assert_eq!(self.owner.windows(), before);
+        assert_eq!(self.bindings(), expected);
+        assert_eq!(self.owner.check_binding(), self.owner.digest);
+    }
+}
+
+#[test]
+fn k8s_readiness_snowflake_join_flags() {
+    let mut case = SharedRecovery::new();
+    let generation = case.generation.clone();
+    let bound = case.bound.to_string();
+    case.refused(
+        &[
+            "service",
+            "migrate",
+            RECOVER_FLAG,
+            &bound,
+            JOIN_FLAG,
+            &generation,
+        ],
+        "--confirm-snowflake-cutover",
+    );
+    case.refused(
+        &[
+            "service",
+            "migrate",
+            "--confirm-snowflake-cutover",
+            JOIN_FLAG,
+            &generation,
+        ],
+        RECOVER_FLAG,
+    );
+}
+
+#[test]
+fn k8s_readiness_snowflake_join_generation() {
+    use redis::Commands;
+    let mut case = SharedRecovery::new();
+    let other = uuid::Uuid::new_v4().to_string();
+    case.refused(
+        &SharedRecovery::args(&case.bound.to_string(), &other),
+        "snowflake_join_rejected",
+    );
+    case.peer
+        .conn
+        .hset::<_, _, _, ()>(HWM, "join_generation", &other)
+        .unwrap();
+    case.denied();
+    case.peer
+        .conn
+        .hset::<_, _, _, ()>(HWM, "join_generation", &case.generation)
+        .unwrap();
+    case.peer
+        .conn
+        .hset::<_, _, _, ()>(HWM, "generation", &other)
+        .unwrap();
+    case.denied();
+}
+
+#[test]
+fn k8s_readiness_snowflake_join_bound() {
+    use redis::Commands;
+    let mut case = SharedRecovery::new();
+    let generation = case.generation.clone();
+    for bound in [case.bound - 1, case.bound + 1] {
+        case.refused(
+            &SharedRecovery::args(&bound.to_string(), &generation),
+            "snowflake_join_rejected",
+        );
+    }
+    case.peer
+        .conn
+        .hset::<_, _, _, ()>(HWM, "recovery_through", case.bound - ID_EPOCH + 1)
+        .unwrap();
+    case.denied();
+    case.peer
+        .conn
+        .hdel::<_, _, ()>(HWM, "recovery_through")
+        .unwrap();
+    case.denied();
+}
+
+#[test]
+fn k8s_readiness_snowflake_join_leases() {
+    use redis::Commands;
+    let mut case = SharedRecovery::new();
+    let token = format!("v2:{}", uuid::Uuid::new_v4());
+    case.peer
+        .conn
+        .set_ex::<_, _, ()>(FIXED_SLOT, &token, 300)
+        .unwrap();
+    case.denied();
+    assert_eq!(case.peer.conn.get::<_, String>(FIXED_SLOT).unwrap(), token);
+    case.peer
+        .conn
+        .set::<_, _, ()>(FIXED_SLOT, "legacy")
+        .unwrap();
+    case.denied();
+    assert_eq!(
+        case.peer.conn.get::<_, String>(FIXED_SLOT).unwrap(),
+        "legacy"
+    );
+}
+
+#[test]
+fn k8s_readiness_snowflake_join_extended_slot() {
+    use redis::Commands;
+    let mut case = SharedRecovery::new();
+    let tick = case.bound - ID_EPOCH;
+    for value in [tick + 1, tick - 1] {
+        case.peer.conn.hset::<_, _, _, ()>(HWM, 63, value).unwrap();
+        case.denied();
+    }
+    case.peer.conn.hdel::<_, _, ()>(HWM, "63").unwrap();
+    case.denied();
+}
+
+#[test]
+fn k8s_readiness_snowflake_join_shared_domain() {
+    let mut case = SharedRecovery::new();
+    case.peer.rejected(
+        case.peer.command(CONFIRM_ARGS, true),
+        "snowflake_history_bound_required",
+    );
+    case.join();
+    case.join();
+    case.peer.first_issuance(case.bound);
+    assert_eq!(case.peer.confirm(), case.generation);
+    assert_eq!(case.owner.confirm(), case.generation);
+    assert!(!case.owner.windows().contains_key("join_generation"));
+}
+
+#[test]
+fn k8s_readiness_snowflake_join_after_claim() {
+    let mut case = SharedRecovery::new();
+    case.owner.first_issuance(case.bound);
+    let fields = case.peer.windows();
+    assert!(!fields.contains_key("join_generation"));
+    assert_eq!(
+        fields["recovery_through"],
+        (case.bound - ID_EPOCH).to_string()
+    );
+    assert!(case.peer.slots().is_empty());
+    case.denied();
+    assert_eq!(case.owner.confirm(), case.generation);
+    case.denied();
+}
+
+#[test]
+fn k8s_readiness_snowflake_join_malformed() {
+    use redis::Commands;
+    let mut case = SharedRecovery::new();
+    let generation = case.generation.clone();
+    let bound = case.bound.to_string();
+    for bad in [
+        "not-a-uuid",
+        "00000000-0000-0000-0000-000000000000",
+        "AAAAAAAA-AAAA-4AAA-AAAA-AAAAAAAAAAAA",
+        &generation.replace('-', ""),
+    ] {
+        case.refused(&SharedRecovery::args(&bound, bad), JOIN_FLAG);
+    }
+    for bad in [
+        format!("0{bound}"),
+        format!("+{bound}"),
+        format!("{bound}.0"),
+        "18446744073709551616".into(),
+    ] {
+        case.refused(&SharedRecovery::args(&bad, &generation), RECOVER_FLAG);
+    }
+    case.peer.conn.expire::<_, ()>(HWM, 600).unwrap();
+    case.denied();
+    case.peer.conn.persist::<_, ()>(HWM).unwrap();
+    let old = case.peer.windows();
+    let (addr, conn) = case.peer.server.restart();
+    case.peer.redis = format!("redis://{addr}");
+    case.peer.conn = conn;
+    assert_eq!(case.peer.windows(), old);
+    case.denied();
 }
 
 const INIT_ARGS: &[&str] = &["service", "init", "--yes", "--commit-time", "1710000000"];

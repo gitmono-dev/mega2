@@ -25,6 +25,8 @@ Only the full application migrating an empty database first can [register automa
 
 Pause initialization if a historical binding is invalid. For an exclusive domain, follow the [recovery procedure](../deployment.md#snowflake-id-allocation), add `--recover-snowflake-through <epoch_ms>` to confirmation and verify the new generation before continuing.
 
+In shared domains, recover only the first database. Use the same bound and add `--join-snowflake-generation <uuid>` for each subsequent database. Run `service init` only after verifying all bindings to the same generation. The first lease closes the join window.
+
 Migration never opens Vault. If you stored the Redis secret first, follow the [same-endpoint override procedure](../deployment.md#snowflake-id-allocation) for explicit confirmation. Inject `MEGA_REDIS__URL` into the migration process alone, then remove the override so initialization uses the original reference.
 
 For a one-time bootstrap without starting listeners, run:

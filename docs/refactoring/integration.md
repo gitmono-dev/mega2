@@ -122,9 +122,15 @@ Before updating only the caller's binding and marker, the script checks
 the Redis run ID, persistent hash, current generation, open window, exact
 bound, all 64 reservations and absence of workers. Keep writers fenced
 until every participating database is bound. The first successful claim
-removes the window even after the lease is released. The audit bound stays
+closes the window. Releasing the lease leaves it closed. The audit bound stays
 in place. The `k8s_readiness_snowflake_join_` storage tests compare the
 original and joining database bindings and the full hash on rejection.
+
+For the process tests, migrate two independent databases on the same
+private Redis. Restore once and pass `--join-snowflake-generation <uuid>`
+with confirmation and the identical UTC bound for the unbound peer.
+Check both receipts and the peer's v2 marker before claiming and releasing
+the first lease. Recheck refusal after release and after an AOF restart.
 
 The CLI accepts **absolute** UTC Unix milliseconds via
 `service migrate --confirm-snowflake-cutover --recover-snowflake-through <epoch_ms>`.

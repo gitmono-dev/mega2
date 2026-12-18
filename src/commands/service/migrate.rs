@@ -1,6 +1,7 @@
 use std::io::Write;
 
 use clap::{Arg, ArgAction, ArgMatches, Command};
+use uuid::Uuid;
 
 use crate::{
     common::errors::{MegaError, MegaResult},
@@ -14,11 +15,12 @@ use crate::{
 
 const CONFIRM: &str = "confirm-snowflake-cutover";
 const RECOVER: &str = "recover-snowflake-through";
+const JOIN: &str = "join-snowflake-generation";
 
 fn recovery_tick(input: &str) -> Result<u64, &'static str> {
     const LIMIT: u64 = (i64::MAX >> (WORKER_ID_BIT_LEN + SEQ_BIT_LEN)) as u64;
-    if !input.bytes().all(|b| b.is_ascii_digit()) {
-        return Err("expected decimal UTC milliseconds");
+    if input.starts_with('0') || !input.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("expected decimal UTC milliseconds without leading zeros");
     }
     input
         .parse::<u64>()
@@ -26,6 +28,13 @@ fn recovery_tick(input: &str) -> Result<u64, &'static str> {
         .and_then(|ms| ms.checked_sub(EPOCH_MS))
         .filter(|tick| *tick <= LIMIT)
         .ok_or("outside the Snowflake timestamp range")
+}
+
+fn join_generation(input: &str) -> Result<Uuid, &'static str> {
+    Uuid::parse_str(input)
+        .ok()
+        .filter(|id| !id.is_nil() && id.to_string() == input)
+        .ok_or("expected the lowercase hyphenated UUID from the recovery receipt")
 }
 
 pub fn cli() -> Command {
@@ -42,7 +51,14 @@ pub fn cli() -> Command {
             .requires(CONFIRM)
             .value_name("epoch_ms")
             .value_parser(recovery_tick)
-            .help("Replace the generation for the entire offline Redis domain using an audited upper bound on all issued IDs (UTC milliseconds). Fence and drain all writers first"),
+            .help("Supply the audited UTC millisecond bound for the entire offline Redis domain. Without --join-snowflake-generation this rotates the generation. Fence and drain all writers first"),
+    ).arg(
+        Arg::new(JOIN)
+            .long(JOIN)
+            .requires_all([CONFIRM, RECOVER])
+            .value_name("uuid")
+            .value_parser(join_generation)
+            .help("Bind another audited database to the recovery generation before the first lease, using the same upper bound"),
     )
 }
 
@@ -66,12 +82,27 @@ pub(crate) async fn exec(mut config: Config, args: &ArgMatches) -> MegaResult {
         })?;
     if confirm {
         let db = DbSnowflakeContext::existing(&connection, &config.database).await?;
-        let generation = match args.get_one::<u64>(RECOVER) {
-            Some(&through) => db.restore_through(&config.redis, through).await?,
-            None => db.confirm_cutover(&connection, &config.redis).await?,
+        let (generation, outcome) = match (args.get_one::<u64>(RECOVER), args.get_one::<Uuid>(JOIN))
+        {
+            (Some(&through), Some(&generation)) => (
+                db.join_generation(&config.redis, through, generation)
+                    .await?,
+                "joined",
+            ),
+            (Some(&through), None) => (
+                db.restore_through(&config.redis, through).await?,
+                "recovered",
+            ),
+            (None, None) => (
+                db.confirm_cutover(&connection, &config.redis).await?,
+                "confirmed",
+            ),
+            (None, Some(_)) => {
+                return Err(MegaError::Other("snowflake_join_bound_required".to_owned()));
+            }
         };
         let id = db.id;
-        tracing::info!(snowflake_db_id = %id, snowflake_generation = %generation,
+        tracing::info!(snowflake_db_id = %id, snowflake_generation = %generation, outcome,
             "Snowflake cutover confirmed");
         writeln!(
             std::io::stdout().lock(),
