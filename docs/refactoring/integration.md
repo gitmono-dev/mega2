@@ -115,6 +115,14 @@ database receives the new binding. Other bindings remain stale. Keep writers
 stopped after an uncertain response and verify state before proceeding.
 Retain the bounds on rollback and remove callers first.
 
+The CLI accepts **absolute** UTC Unix milliseconds via
+`service migrate --confirm-snowflake-cutover --recover-snowflake-through <epoch_ms>`.
+The process tests use isolated databases and private Redis. They verify
+the receipt, restart Redis with AOF intact, simulate a legacy fixed worker
+and issue the first ID in a new process through production admission.
+The first logical millisecond must exceed the audited bound. A fixture
+timestamp is valid only for the known writes in that isolated test.
+
 The `integration_k8s_readiness` process tests start HTTP services against
 separate PostgreSQL databases. They exercise first migration, explicit
 cutover mode, concurrent startup and interruption before registration.

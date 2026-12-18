@@ -1690,8 +1690,12 @@ const CONFIRM_ARGS: &[&str] = &["service", "migrate", "--confirm-snowflake-cutov
 
 impl AdmissionCase {
     fn confirm(&mut self) -> String {
+        self.receipt(CONFIRM_ARGS)
+    }
+
+    fn receipt(&mut self, args: &[&str]) -> String {
         let output = self
-            .command(CONFIRM_ARGS, true)
+            .command(args, true)
             .env("MEGA_LOG__PRINT_STD", "false")
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -1799,6 +1803,331 @@ fn k8s_readiness_snowflake_cutover_damaged_domain() {
     assert!(log.contains("snowflake_history_bound_required"));
     assert_eq!(case.windows(), before);
     case.check_binding();
+}
+
+const RECOVER_FLAG: &str = "--recover-snowflake-through";
+const ID_EPOCH: u64 = 1_582_136_402_000;
+const HWM: &str = "mega2:snowflake:hwm:v2";
+
+fn epoch_ms() -> u64 {
+    std::time::SystemTime::UNIX_EPOCH
+        .elapsed()
+        .unwrap()
+        .as_millis()
+        .try_into()
+        .unwrap()
+}
+
+impl AdmissionCase {
+    fn recovery_args(value: &str) -> [&str; 5] {
+        [
+            "service",
+            "migrate",
+            "--confirm-snowflake-cutover",
+            RECOVER_FLAG,
+            value,
+        ]
+    }
+
+    fn recover(&mut self, through: u64) -> String {
+        let previous = self.windows().get("generation").cloned();
+        let generation = self.receipt(&Self::recovery_args(&through.to_string()));
+        assert_ne!(previous.as_ref(), Some(&generation));
+        let windows = self.windows();
+        for slot in 0..64 {
+            assert_eq!(windows[&slot.to_string()], (through - ID_EPOCH).to_string());
+        }
+        generation
+    }
+
+    fn reject_recovery(&mut self, through: u64, reason: &str) {
+        let before = self.windows();
+        let cmd = self.command(&Self::recovery_args(&through.to_string()), true);
+        let log = self.service_result(cmd, None);
+        assert!(log.contains(reason) && !log.contains("snowflake_generation="));
+        assert_eq!(self.windows(), before);
+    }
+
+    fn legacy_row(&self, timestamp: u64) {
+        // A fixed worker with no Redis lease. Preserve the old 6+8 layout.
+        let id = ((timestamp - ID_EPOCH) << 14) | (48 << 8) | 1;
+        let db = self.db();
+        self.database.runtime.block_on(async {
+            assert_eq!(
+                db.execute_unprepared(&format!(
+                    "INSERT INTO import_repo_cleanups(id,path,repo_id,state,requester)
+                 VALUES({id},'/third-party/offline',9001,'detached','test')"
+                ))
+                .await
+                .unwrap()
+                .rows_affected(),
+                1
+            );
+            db.close().await.unwrap();
+        });
+    }
+
+    fn first_issuance(&mut self, through: u64) {
+        // A fresh process has no prior worker or ID generator state.
+        let output = Command::new(std::env::current_exe().unwrap())
+            .env_clear()
+            .current_dir(self.root.path())
+            .env("MEGA2_TEST_FIRST_AFTER", through.to_string())
+            .env("MEGA_DATABASE__DB_URL", self.url.as_str())
+            .env("MEGA_REDIS__URL", &self.redis)
+            .env("MEGA_ID_GENERATOR_WORKER_ID", "48")
+            .args(["--exact", "k8s_readiness_snowflake_init_cutover_recovery"])
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
+        assert!(self.windows()["48"].parse::<u64>().unwrap() > through - ID_EPOCH);
+        assert!(self.slots().is_empty());
+    }
+}
+
+#[test]
+fn k8s_readiness_snowflake_recovery_flags() {
+    let mut case = AdmissionCase::new();
+    case.confirm();
+    let before = case.windows();
+    let max_after = ID_EPOCH + (1 << 49);
+    let check = |args: &[&str]| {
+        let output = case
+            .command(args, false)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains(RECOVER_FLAG));
+        assert!(!String::from_utf8_lossy(&output.stdout).contains("snowflake_generation="));
+    };
+    check(&["service", "migrate", RECOVER_FLAG, "1700000000000"]);
+    for bad in [
+        "+1700000000000",
+        "1.5",
+        "1e12",
+        "abc",
+        "18446744073709551616",
+        &(ID_EPOCH - 1).to_string(),
+        &max_after.to_string(),
+        &u64::MAX.to_string(),
+    ] {
+        check(&AdmissionCase::recovery_args(bad));
+    }
+    assert_eq!(case.windows(), before);
+    case.check_binding();
+}
+
+#[test]
+fn k8s_readiness_snowflake_recovery_clock() {
+    let mut case = AdmissionCase::new();
+    case.confirm();
+    case.reject_recovery(epoch_ms() + 60_000, "snowflake_recovery_app_clock");
+    case.check_binding();
+}
+
+#[test]
+fn k8s_readiness_snowflake_recovery_upper() {
+    use redis::Commands;
+    let mut case = AdmissionCase::new();
+    case.confirm();
+    let bound = epoch_ms() - 500;
+    case.conn
+        .hset::<_, _, _, ()>(HWM, "63", bound - ID_EPOCH)
+        .unwrap();
+    case.reject_recovery(bound - 1, "snowflake_recovery_bound");
+    case.check_binding();
+    case.recover(bound);
+    case.first_issuance(bound);
+}
+
+#[test]
+fn k8s_readiness_snowflake_recovery_leases() {
+    use redis::Commands;
+    let mut case = AdmissionCase::new();
+    case.confirm();
+    case.conn.set::<_, _, ()>(FIXED_SLOT, "legacy").unwrap();
+    case.reject_recovery(epoch_ms() - 500, "snowflake_recovery_busy");
+    assert_eq!(case.conn.get::<_, String>(FIXED_SLOT).unwrap(), "legacy");
+    case.conn.del::<_, ()>(FIXED_SLOT).unwrap();
+    case.check_binding();
+}
+
+#[test]
+fn k8s_readiness_snowflake_init_cutover_recovery() {
+    if let Ok(bound) = std::env::var("MEGA2_TEST_FIRST_AFTER") {
+        use mega2_core::{
+            config::{DbConfig, RedisConfig},
+            snowflake_ops,
+        };
+        let config = DbConfig {
+            db_url: std::env::var("MEGA_DATABASE__DB_URL").unwrap(),
+            ..Default::default()
+        };
+        let redis = RedisConfig {
+            url: std::env::var("MEGA_REDIS__URL").unwrap(),
+        };
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let db = Database::connect(&config.db_url).await.unwrap();
+                snowflake_ops::admit_existing_database(
+                    &db,
+                    &config,
+                    &redis,
+                    &tokio_util::sync::CancellationToken::new(),
+                )
+                .await
+                .unwrap();
+                let id = mega2_core::entity_ext::generate_id();
+                assert!(id > 0 && ((id >> 8) & 63) == 48);
+                assert!((id as u64 >> 14) + ID_EPOCH > bound.parse::<u64>().unwrap());
+                assert_eq!(snowflake_ops::close_process_worker(0).await, 0);
+                db.close().await.unwrap();
+            });
+        return;
+    }
+    let mut case = AdmissionCase::new();
+    let bound = epoch_ms() - 500;
+    case.legacy_row(bound);
+    case.rejected(case.command(INIT_ARGS, true), "marker_missing");
+    case.rejected(
+        case.command(CONFIRM_ARGS, true),
+        "snowflake_history_bound_required",
+    );
+    case.reject_recovery_with_unavailable_redis(bound);
+    case.recover(bound);
+    case.first_issuance(bound);
+    case.run_and_check_release(INIT_ARGS, false);
+    case.assert_commit_time();
+    let db = case.db();
+    case.database.runtime.block_on(async {
+        let first: i64 = db
+            .query_one_raw(Statement::from_string(
+                DatabaseBackend::Postgres,
+                "SELECT min(id) FROM mega_commit",
+            ))
+            .await
+            .unwrap()
+            .unwrap()
+            .try_get_by_index(0)
+            .unwrap();
+        assert!(first > 0 && (first as u64 >> 14) + ID_EPOCH > bound);
+        db.close().await.unwrap();
+    });
+    case.admitted(false);
+}
+
+#[test]
+fn k8s_readiness_snowflake_recovery_upgrade_rollback() {
+    use redis::Commands;
+    let mut case = AdmissionCase::new();
+    let first = case.recover(epoch_ms() - 1000);
+    let marker = format!("mega2:snowflake:allocator_version:{}", case.digest);
+    assert_eq!(case.conn.del::<_, u32>(marker).unwrap(), 1);
+    let bound = epoch_ms() - 500;
+    case.legacy_row(bound);
+    let before = case.windows();
+    for (args, reason) in [
+        (INIT_ARGS, "marker_missing"),
+        (CONFIRM_ARGS, "snowflake_history_bound_required"),
+    ] {
+        assert!(
+            case.service_result(case.command(args, true), None)
+                .contains(reason)
+        );
+        assert_eq!(case.windows(), before);
+    }
+    assert_ne!(first, case.recover(bound));
+    case.first_issuance(bound);
+}
+
+#[test]
+fn k8s_readiness_snowflake_recovery_snapshot() {
+    use redis::Commands;
+    let mut case = AdmissionCase::new();
+    let persistent = snowflake::IssuerRedis::start();
+    let (addr, conn) = persistent.empty();
+    case.conn = conn;
+    case.redis = format!("redis://{addr}");
+    let prior = case.confirm();
+    let old = case.windows();
+    let (addr, conn) = persistent.restart();
+    case.conn = conn;
+    case.redis = format!("redis://{addr}");
+    assert_eq!(case.windows(), old);
+    case.check_binding();
+    for damage in [false, true] {
+        if damage {
+            case.conn.hdel::<_, _, ()>(HWM, "63").unwrap();
+        }
+        let before = case.windows();
+        assert!(
+            case.service_result(case.command(INIT_ARGS, true), None)
+                .contains("generation_mismatch")
+        );
+        assert!(
+            case.service_result(case.command(CONFIRM_ARGS, true), None)
+                .contains("snowflake_history_bound_required")
+        );
+        assert_eq!(case.windows(), before);
+        assert!(case.slots().is_empty());
+    }
+    let bound = epoch_ms() - 500;
+    assert_ne!(case.recover(bound), prior);
+    assert_ne!(case.windows()["run_id"], old["run_id"]);
+    case.first_issuance(bound);
+}
+
+#[test]
+fn k8s_readiness_snowflake_recovery_reentry() {
+    use redis::Commands;
+    let mut case = AdmissionCase::new();
+    let bound = epoch_ms() - 500;
+    case.legacy_row(bound);
+    let original = case.confirm_after_history_recovery(bound);
+    let binding = format!("mega2:snowflake:generation:{}", case.digest);
+    case.conn
+        .set::<_, _, ()>(binding, uuid::Uuid::new_v4().to_string())
+        .unwrap();
+    let before = case.windows();
+    assert!(
+        case.service_result(case.command(INIT_ARGS, true), None)
+            .contains("generation_mismatch")
+    );
+    assert!(
+        case.service_result(case.command(CONFIRM_ARGS, true), None)
+            .contains("snowflake_history_bound_required")
+    );
+    assert_eq!(case.windows(), before);
+    assert_ne!(case.confirm_after_history_recovery(bound), original);
+    case.first_issuance(bound);
+    let issued = case.windows();
+    assert_eq!(case.confirm(), issued["generation"]);
+    assert_eq!(case.windows(), issued);
+}
+
+impl AdmissionCase {
+    fn confirm_after_history_recovery(&mut self, bound: u64) -> String {
+        let restored = self.recover(bound);
+        let before = self.windows();
+        assert_eq!(self.confirm(), restored);
+        assert_eq!(self.windows(), before);
+        restored
+    }
+
+    fn reject_recovery_with_unavailable_redis(&mut self, bound: u64) {
+        let mut cmd = self.command(&Self::recovery_args(&bound.to_string()), true);
+        cmd.env("MEGA_REDIS__URL", "redis://127.0.0.1:1");
+        let log = self.service_result(cmd, None);
+        assert!(log.contains("Snowflake worker lease unavailable"));
+        assert!(!log.contains("snowflake_generation="));
+        assert!(self.windows().is_empty());
+    }
 }
 
 const INIT_ARGS: &[&str] = &["service", "init", "--yes", "--commit-time", "1710000000"];

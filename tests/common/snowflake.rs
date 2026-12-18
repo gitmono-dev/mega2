@@ -69,6 +69,29 @@ impl IssuerRedis {
     }
 
     pub fn empty(&self) -> (std::net::SocketAddr, redis::Connection) {
+        let (address, mut connection) = self.connect();
+        assert_eq!(
+            redis::cmd("DBSIZE")
+                .query::<usize>(&mut connection)
+                .unwrap(),
+            0
+        );
+        (address, connection)
+    }
+
+    pub fn restart(&self) -> (SocketAddr, redis::Connection) {
+        assert!(
+            Command::new("docker")
+                .args(["restart", "-t", "5", &self.0])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        self.connect()
+    }
+
+    fn connect(&self) -> (SocketAddr, redis::Connection) {
         let port = Command::new("docker")
             .args(["port", &self.0, "6379/tcp"])
             .output()
@@ -82,7 +105,7 @@ impl IssuerRedis {
         assert!(address.ip().is_loopback());
         let client = redis::Client::open(format!("redis://{address}")).unwrap();
         let start = Instant::now();
-        let mut connection = loop {
+        let connection = loop {
             if let Ok(mut conn) = client.get_connection_with_timeout(Duration::from_secs(1)) {
                 conn.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
                 if matches!(
@@ -95,12 +118,6 @@ impl IssuerRedis {
             assert!(start.elapsed() < Duration::from_secs(20));
             sleep(Duration::from_millis(50));
         };
-        assert_eq!(
-            redis::cmd("DBSIZE")
-                .query::<usize>(&mut connection)
-                .unwrap(),
-            0
-        );
         (address, connection)
     }
 

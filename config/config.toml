@@ -61,12 +61,14 @@ auto_migrate = true
 # 仅首次迁移空目录且无签发历史时可自动登记。中断后请手动割接。
 # 只有完整应用先迁移才可自动登记。独立 init 前按部署手册停写并核实签发历史，
 # 用直连 Redis 配置执行 service migrate --confirm-snowflake-cutover。
+# 仅限已停写并审计的单库历史恢复，确认命令可加 --recover-snowflake-through <epoch_ms>。
 # Set MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true for existing, restored or cloned deployments.
 # Only first migration of an empty catalog without prior issuance allows automatic
 # registration. If interrupted, complete cutover manually.
 # Only a full application migrating first can register automatically. Before
 # standalone init, stop writers and verify issuance history per the deployment
 # guide. Run service migrate --confirm-snowflake-cutover with a direct Redis URL.
+# Add --recover-snowflake-through <epoch_ms> only for audited offline recovery of a single database.
 
 [monorepo]
 ## Monorepo product rules (authoritative: docs/monorepo.md):

@@ -23,6 +23,8 @@ Complete migration and [explicit cutover](../deployment.md#snowflake-id-allocati
 
 Only the full application migrating an empty database first can [register automatically](../deployment.md#snowflake-id-allocation), and only without prior issuance. If you migrated separately, registration was interrupted or explicit cutover is required, stop writers and verify history as described in the deployment guide. Run `service migrate --confirm-snowflake-cutover` with a direct Redis URL and check the database digest and generation before running `service init`.
 
+Pause initialization if a historical binding is invalid. For an exclusive domain, follow the [recovery procedure](../deployment.md#snowflake-id-allocation), add `--recover-snowflake-through <epoch_ms>` to confirmation and verify the new generation before continuing.
+
 Migration never opens Vault. If you stored the Redis secret first, follow the [same-endpoint override procedure](../deployment.md#snowflake-id-allocation) for explicit confirmation. Inject `MEGA_REDIS__URL` into the migration process alone, then remove the override so initialization uses the original reference.
 
 For a one-time bootstrap without starting listeners, run:

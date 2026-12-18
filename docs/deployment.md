@@ -165,6 +165,18 @@ The first command applies migrations and writes `snowflake_db_id=<digest> snowfl
 - `snowflake_history_bound_required` indicates business data, a failed query or a damaged domain. Check database privileges, locks and domain health. If zero history cannot be proven, keep writers stopped and recover using an audited historical upper bound. For Redis unavailability, repair connectivity first.
 - Before reverting to an older binary, drain new processes and run `DEL mega2:snowflake:allocator_version:<db_id>` only for the database in the receipt. Preserve persisted bounds and never flush the domain. Audit bounds again before upgrading. Redis restarts require explicit recovery even with an intact volume.
 
+**Recover one database using an audited bound.** Use this when rebuilding a historical binding, after a Redis restart or snapshot restore, or when upgrading again after a rollback. Recovery rotates the generation for the entire Redis allocation domain and binds only the current database. Keep shared domains offline. Never recover each database separately.
+
+1. Disable scheduling, isolate old and new instances for all databases in the domain and stop background and one-off jobs. Account for unregistered processes and legacy fixed workers without leases. Verify that they have exited and cannot write, then wait for all leases to drain.
+2. Audit the logical time of every issued ID. For the current 6+8 layout, `1582136402000 + (id >> 14)` gives UTC Unix milliseconds. For older versions, check persisted IDs and outbound records using the actual layout. Cover every database, gaps in backups, logical clock advances, downtime clock skew and all readable reservations. Never substitute the current time. Keep writers offline if you cannot prove the bound.
+3. Wait until both application time and Redis `TIME` strictly exceed the bound. Set `AUDITED_EPOCH_MS` to the audited decimal millisecond value and run once with the direct connection or temporary override described above.
+
+```bash
+mega2 --config /etc/mega2/config.toml service migrate --confirm-snowflake-cutover --recover-snowflake-through "${AUDITED_EPOCH_MS:?}"
+```
+
+Check for exit code zero, verify the digest and `snowflake_generation` in the receipt and check all 64 bounds. Confirm the generation changed before initialization or startup. Recheck healthy bindings with `--confirm-snowflake-cutover` alone. Repeating recovery rotates the generation again. Never delete the high-water marks. If either clock lags, wait and recheck it. If a worker key or reservation conflicts, recheck isolation and audit records. A generic unavailable error may also mean insufficient Redis write permissions or a host clock before the generator epoch. When the outcome is unclear, keep writers stopped and check clocks, permissions and the actual binding before retrying.
+
 Accessing the same migrated catalog through different endpoints produces distinct `snowflake_db_id` values. Use the same PostgreSQL host, port, database name, current schema, `MEGA_SNOWFLAKE_DOMAIN` and Redis allocation domain for cutover and runtime. Give independent clusters different isolation domains if they share both an endpoint alias and Redis. After cloning or restoring, check the actual digest and audit cutover for the new identity.
 
 Specify the host, port and database in the PostgreSQL URL authority and path. Snowflake admission rejects `host`, `hostaddr`, `port` and `dbname` query parameters because they can override the connection target. With no explicit port, SQLx uses a valid `PGPORT` or falls back to 5432. Set the same explicit port for cutover and runtime.

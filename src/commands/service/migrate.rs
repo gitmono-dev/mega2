@@ -5,10 +5,28 @@ use clap::{Arg, ArgAction, ArgMatches, Command};
 use crate::{
     common::errors::{MegaError, MegaResult},
     config::{Config, secret::is_secret_ref_value},
-    jupiter::{redis::DbSnowflakeContext, storage::init::database_connection},
+    jupiter::{
+        redis::{DbSnowflakeContext, snowflake_worker::EPOCH_MS},
+        storage::init::database_connection,
+        utils::id_generator::{SEQ_BIT_LEN, WORKER_ID_BIT_LEN},
+    },
 };
 
 const CONFIRM: &str = "confirm-snowflake-cutover";
+const RECOVER: &str = "recover-snowflake-through";
+
+fn recovery_tick(input: &str) -> Result<u64, &'static str> {
+    const LIMIT: u64 = (i64::MAX >> (WORKER_ID_BIT_LEN + SEQ_BIT_LEN)) as u64;
+    if !input.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("expected decimal UTC milliseconds");
+    }
+    input
+        .parse::<u64>()
+        .ok()
+        .and_then(|ms| ms.checked_sub(EPOCH_MS))
+        .filter(|tick| *tick <= LIMIT)
+        .ok_or("outside the Snowflake timestamp range")
+}
 
 pub fn cli() -> Command {
     Command::new("migrate").about(
@@ -17,7 +35,14 @@ pub fn cli() -> Command {
         Arg::new(CONFIRM)
             .long(CONFIRM)
             .action(ArgAction::SetTrue)
-            .help("Verify the existing Snowflake binding or confirm an offline database has never issued IDs before registering it"),
+            .help("Confirm offline Snowflake cutover. Without recovery, verify a healthy binding or attest that the unbound database has never issued IDs"),
+    ).arg(
+        Arg::new(RECOVER)
+            .long(RECOVER)
+            .requires(CONFIRM)
+            .value_name("epoch_ms")
+            .value_parser(recovery_tick)
+            .help("Replace the generation for the entire offline Redis domain using an audited upper bound on all issued IDs (UTC milliseconds). Fence and drain all writers first"),
     )
 }
 
@@ -41,7 +66,10 @@ pub(crate) async fn exec(mut config: Config, args: &ArgMatches) -> MegaResult {
         })?;
     if confirm {
         let db = DbSnowflakeContext::existing(&connection, &config.database).await?;
-        let generation = db.confirm_cutover(&connection, &config.redis).await?;
+        let generation = match args.get_one::<u64>(RECOVER) {
+            Some(&through) => db.restore_through(&config.redis, through).await?,
+            None => db.confirm_cutover(&connection, &config.redis).await?,
+        };
         let id = db.id;
         tracing::info!(snowflake_db_id = %id, snowflake_generation = %generation,
             "Snowflake cutover confirmed");

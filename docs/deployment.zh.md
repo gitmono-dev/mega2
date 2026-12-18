@@ -165,6 +165,18 @@ mega2 --config /etc/mega2/config.toml service init --yes
 - `snowflake_history_bound_required` 表示存在业务数据、查询失败或分配域损坏。先核对数据库权限、锁与域状态。无法证明零历史时保持停写，按已审计的历史上界恢复。Redis 不可用时先修复连接。
 - 回滚到旧二进制前先排空新进程，仅对回执中的库执行 `DEL mega2:snowflake:allocator_version:<db_id>`。保留持久上界，禁止清空域。再次升级须重新审计上界。Redis 重启后即使数据卷完整也须显式恢复。
 
+**按历史上界恢复单库。** 只在需要重建已有签发历史的绑定、Redis 重启、快照恢复或旧版回退后再次升级时执行。命令会更换整个 Redis 分配域的代号，只绑定当前库。共享域先保持停写，不能对各库分别执行恢复。
+
+1. 禁用自动调度，隔离该域所有库的新旧实例，停止后台和一次性任务。核对无租约的旧版固定 worker 和未登记进程均已退出，确认无法再写入，等待全部租约排空。
+2. 审计所有已发 ID 的逻辑时间。现行 6+8 位布局用 `1582136402000 + (id >> 14)` 还原 UTC Unix 毫秒。旧版本按其实际布局核对持久化 ID 和外发记录。上界须覆盖所有库、丢失备份区间、逻辑时间超前、停机时钟偏差和全部可读预留。禁止使用当前时间代替审计。无法证明上界时不要恢复。
+3. 等应用时钟和 Redis `TIME` 都严格超过上界。将审核后的十进制毫秒值放入 `AUDITED_EPOCH_MS`，按上文直连或临时覆盖规则执行一次。
+
+```bash
+mega2 --config /etc/mega2/config.toml service migrate --confirm-snowflake-cutover --recover-snowflake-through "${AUDITED_EPOCH_MS:?}"
+```
+
+核对退出码为零、回执中的摘要与 `snowflake_generation` 以及 64 个槽的上界，确认代号已更新再初始化或恢复服务。健康绑定重验只用 `--confirm-snowflake-cutover`，再次传恢复参数会再次换代。不要删除高水位。应用或 Redis 时钟尚未越界时等待并重新核验，存在 worker 键或预留冲突时先复核隔离和审计记录。通用不可用错误也可能来自 Redis 写权限不足或主机时钟早于生成器纪元。若结果不明，保持停写，检查时钟、权限和实际绑定，禁止盲目重跑。
+
 同一份已迁移目录通过不同端点访问会得到不同的 `snowflake_db_id`。割接和服务须使用相同的 PostgreSQL 主机、端口、数据库名、当前 schema、`MEGA_SNOWFLAKE_DOMAIN` 及 Redis 分配域。两个独立集群共用相同端点别名和 Redis 时，务必配置不同的隔离域。克隆或恢复后先核对实际摘要，按新库身份重新审计割接。
 
 请将主机、端口与库名直接写在 PostgreSQL URL 的主机部分和路径中。查询参数中的 `host`、`hostaddr`、`port` 或 `dbname` 会改变实际连接目标，Snowflake 准入会拒绝这些写法。省略端口时按 SQLx 使用有效的 `PGPORT`，未设置或无法解析则使用 5432。割接与服务应显式写出相同端口。

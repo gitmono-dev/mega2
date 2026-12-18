@@ -85,7 +85,7 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-62 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-67 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
@@ -100,6 +100,7 @@
 | `2026-12-17 22:56:59 UTC` | R67 双审修订（`v0.68`） | KRD-31 拆出 KRD-65 配置校验，KRD-61、62 分别拆出 KRD-66、67 命令行。修正交接与发布复核、测试矩阵、依赖、分组、风险、手册及账本。 | KRD-31 → 65，61 → 66，62 → 67 | 双仓计划与五份账本 |
 | `2026-12-17 22:36:15 UTC` | R66 双审修订（`v0.67`） | KRD-31 分拆为自动登记、显式确认、停机恢复、同代加入、操作手册。KRD-17 校验封签后治理链和真实 KUI-12，三方对照原外部摘要。 | KRD-31 → 61..64 | 两计划与五账本，保留已签名成员 |
 | `2026-12-17 22:16:38 UTC` | KRD-56 后 ER-03 复核修订（`v0.66`） | KRD-31 同一命令的参数与配置传递补入分发文件，核对已封签 KUI-28 之后的纯计划签名续接。 | 60 + 37 卡不变 | 双仓 M0 和五份账本 |
+| `2026-12-18 15:25:58 UTC` | KRD-67 本地验收 | 迁移命令的有界历史恢复。 | KRD-67 | 实施证据、状态与索引 |
 | `2026-12-18 14:43:44 UTC` | KRD-62 本地验收 | 停机换代与持久上界恢复存储契约。 | KRD-62 | 实施证据、状态与索引 |
 | `2026-12-18 14:00:04 UTC` | KRD-69 本地验收 | 迁移命令的 Vault 隔离与同端点覆盖。 | KRD-69 | 实施证据、状态与索引 |
 | `2026-12-18 12:33:15 UTC` | KRD-66 本地验收 | 迁移命令显式零历史确认。 | KRD-66 | 实施证据、状态与索引 |
@@ -4855,7 +4856,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 自 `KRD-62` 拆出。扩展 KRD-66 的命令并调用 KRD-62 的存储操作，禁止调用测试初始化捷径。恢复路径只允许 `service migrate --confirm-snowflake-cutover --recover-snowflake-through <epoch_ms>`，拒绝仅传恢复选项。先隔离全部旧实例、禁用调度、停机排空该 Redis 域所有用库的租约与未登记进程，确认无旧实例可写。经审计提供不低于所有历史已发 ID 逻辑时间的 UTC 毫秒上界，覆盖备份丢失期间及停机时钟偏差，旧版需核对持久化 ID 与外发记录。无证明禁止恢复。调用 KRD-62 已验证的存储接口。恢复后实测首个 ID 在该上界之后。重启或恢复快照不得自动信任旧 v2，禁止绕过检查直接 DEL 高水位。 输出 `snowflake_generation=<uuid>` 供后续库对照。共享域登记由 KRD-63 与 KRD-70 接续。下列验收取时方法仅限单机临时独占库、无外部写入、旧进程共享同一内核时钟、无时钟回拨且旧版小样本未耗尽序列的可证明测试场景，严禁用当前时间替代生产历史审计。 下游六处升级夹具各自检查候选首次写入的提交 ID，KRD-67 的进程测试另断言实际首个签发值晚于上界。健康绑定有历史的库普通重入仍成功。
 
@@ -4869,25 +4870,25 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Acceptance criteria:**
 
-- [ ] 恢复参数须显式确认
-- [ ] 拒绝不能解析为十进制 u64 的参数
-- [ ] 输出 `snowflake_generation=<uuid>` 与写入代号一致
-- [ ] 恢复后的第一次实际签发严格大于受审上界
-- [ ] 已恢复的历史库可再次普通确认
-- [ ] 旧快照不得沿用旧代
-- [ ] 回退后重升不得跳过历史审计
-- [ ] 拒绝 epoch 转换溢出
+- [x] 恢复参数须显式确认
+- [x] 拒绝不能解析为十进制 u64 的参数
+- [x] 输出 `snowflake_generation=<uuid>` 与写入代号一致
+- [x] 恢复后的第一次实际签发严格大于受审上界
+- [x] 已恢复的历史库可再次普通确认
+- [x] 旧快照不得沿用旧代
+- [x] 回退后重升不得跳过历史审计
+- [x] 拒绝 epoch 转换溢出
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_recovery_flags -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_recovery_clock -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_recovery_upper -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_recovery_leases -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_init_cutover_recovery -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_recovery_upgrade_rollback -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_recovery_snapshot -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_recovery_reentry -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_recovery_flags -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_recovery_clock -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_recovery_upper -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_recovery_leases -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_init_cutover_recovery -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_recovery_upgrade_rollback -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_recovery_snapshot -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness k8s_readiness_snowflake_recovery_reentry -- --exact` `(new)`
 
 VER1 的 flags 参数矩阵包含 restore_overflow，实测 epoch 之前与最大可表示值之后各一例，保留 KRD-62 的拒绝后状态核验。状态矩阵。健康绑定在初始化后可正常启动，恢复后的健康库普通确认重入保留上界。损坏域、换代失配、未绑定且已有历史的库、旧版无租约固定 worker、回退再升级及旧快照恢复先证拒绝，再实测有界恢复后跨进程首个 ID。保留超前逻辑时间、迁移后 Redis 故障以及重启变体。拒绝以非零退出判定。
 
@@ -34460,6 +34461,10 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-67（2026-12-18 15:25:58 UTC，`CARD_BASE=14bcc7ddd6693f6e7f99b2c9d4af250acc9b008e`）。已核对 KRD-62 父链、签名头与末尾 DCO，回填其 SHA。按用户指示改用本机新版 Libra 0.30.808，FC-15 在对应的干净稳定版本 8b32ab6000947161157ac2e5b69f4d61cbd93de2 上分别复验，执行前后均核对源码未改。2026-12-18 14:49:30 UTC 完成。feature-off 回退通过，feature-on 仍在 Libra tests/media_fastcdc_test.rs:794 的恢复上传 PUT 返回 401。该测试仅取 batch 上传地址，遗漏 X-Mega-LFS-Upload-Grant，未变更鉴权、外部源码与断言，未重试确定性拒绝。Libra 构建含外部警告。此项独立失败沿用 KRD-66 的交接披露，未计入本计划通过数。
+单库恢复命令要求显式确认。只接受可表示的 UTC 十进制毫秒，检查纪元下界与 49 位上限后调用存储入口。恢复回执与新绑定逐一核对。独占数据库用旧版无租约固定 worker 的布局构造历史行，独立子进程走真实准入并验证第一次 generate_id 的逻辑毫秒严格大于上界，另核对 init 实际提交 ID、时间与正常启动。迁移后 Redis 故障、未来上界、在用槽、预留不足、撤销标记后重升、AOF 保留重启、缺槽、代号失配与健康重入均已验证。配置仅改注释，四组双语指南与集成手册同步停写、审计与重入，尚未开放共享域。首次编译发现夹具多余 mut，移除并澄清帮助后从头运行 8 个指定用例、CLI 12、commands 131、Redis 62、integration_k8s_readiness 38，全部通过，零忽略，指定项含于进程套件。格式、Clippy、两类构建、GC-11、双仓静态校验通过。临时 Redis 全部自动退出。
+ER-05 两条 P2 均在同一未发布组内由 KRD-70 一并处理。三种成功路径在日志用脱敏结果类别区分，覆盖恢复错误码、Redis 槽值相对毫秒与 UTC 换算及应用重建不得替换 Redis 实例。KRD-70 再跑整组全量测试，KRD-17 在最终树上重跑全部发布门。 本卡 SHA 由后续提交回填。
+
 KRD-62（2026-12-18 14:43:44 UTC，`CARD_BASE=f40e50feda1cf120d88a617883683906ce8a3a23`）。已核对 KRD-69 父链、签名头与末尾 DCO，回填其 SHA。存储入口仅接受经审计的生成器相对毫秒上界，停写、隔离并排空全部用库为前提。复用非重连会话和登记脚本，应用时钟与 Redis TIME 分别严格越界，校验可读预留、所有 worker 键和脚本写权限后统一写 64 槽、当前 run_id、新 UUID、本库绑定与 v2。其他库旧绑定保持原值并拒绝使用。异常数值拒绝，缺槽允许从受审上界重建。docs/refactoring/integration.md 同步内部契约和回退。修正首次编译中夹具类型参数缺失后 8 项指定测试逐一命中，覆盖拒绝不写、损坏快照、等于预留、租约与跨库隔离。CLI 12、commands 131、Redis 62、integration_k8s_readiness 30 项全通过，零忽略，指定 8 项包含于 Redis 套件。nightly 格式、全目标全特性 Clippy、两类构建、GC-11、双仓静态检查通过。命令入口及 UTC 转换属于 KRD-67，共享加入窗口属于 KRD-63。
 ER-05 两条 P2 处置。隔离 Redis 8.10.1 原样执行 REGISTER，分别拒绝 HSET、带到期键的 PERSIST、MSET，三次均返回 SNOWFLAKE_ACCESS。逐次核对散列、绝对到期时间、键数、绑定无变化，恢复权限后对照成功，已删除测试容器。保留权限不足与应用时钟早于纪元时的通用不可用错误，两者均在写入前拒绝。诊断限制在 KRD-67 运维文档说明，结果不确定保持停写并先核验。 本卡 SHA 由后续提交回填。
 
@@ -34802,8 +34807,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-61` | `in-progress` / `locally-accepted` | `1f75e3797b13c789cdfc03ed53582df1eeed869d` | PASS (exit=0): tests 8/8; tests 12/12; tests 130/130; tests 54/54; tests 22/22; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:e7929a7138b7599a36e427c5cdeeaf4dcc7587cdb49eab0a4cc7c4f712a9f273 | PASS (exit=0): docs/refactoring/integration.md | 继承 `KRD-17` |
 | `KRD-66` | `in-progress` / `locally-accepted` | `eb3a5dff7a44911e4f5c74ce18b776bc59cf349f` | PASS (exit=0): checks 6/6; tests 5/5; tests 12/12; tests 131/131; tests 54/54; tests 4129/4129; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:36b2d587daf86da3b8d72af27835af5c1869e0295c947db19fae38596ea9eb68 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; config/config.toml; docs/user-guide.md; docs/user-guide.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md | 继承 `KRD-17` |
 | `KRD-69` | `in-progress` / `locally-accepted` | `f40e50feda1cf120d88a617883683906ce8a3a23` | PASS (exit=0): tests 4/4; tests 12/12; tests 131/131; tests 54/54; tests 30/30; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:c523b39918975a2ec97efbf2f051921eae68e213d01b5962ce5381aa812d8797 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; config/config.toml; docs/user-guide.md; docs/user-guide.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md | 继承 `KRD-17` |
-| `KRD-62` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 8/8; tests 12/12; tests 131/131; tests 62/62; tests 30/30; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:f2749e685dcfda44c0547e9098de93209f2c35e966731f12e799578b082a9e20 | PASS (exit=0): docs/refactoring/integration.md | 继承 `KRD-17` |
-| `KRD-67` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-62` | `in-progress` / `locally-accepted` | `14bcc7ddd6693f6e7f99b2c9d4af250acc9b008e` | PASS (exit=0): tests 8/8; tests 12/12; tests 131/131; tests 62/62; tests 30/30; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:f2749e685dcfda44c0547e9098de93209f2c35e966731f12e799578b082a9e20 | PASS (exit=0): docs/refactoring/integration.md | 继承 `KRD-17` |
+| `KRD-67` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): tests 8/8; tests 12/12; tests 131/131; tests 62/62; tests 38/38; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:9b3d809fef09554987dc19dbc14b1b88002d6a204ab64bba2bd2f03e151a5907 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; config/config.toml; docs/user-guide.md; docs/user-guide.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md | 继承 `KRD-17` |
 | `KRD-63` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-70` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-64` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
