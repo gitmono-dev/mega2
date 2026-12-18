@@ -85,7 +85,7 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-12 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-13 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
@@ -100,6 +100,7 @@
 | `2026-12-17 22:56:59 UTC` | R67 双审修订（`v0.68`） | KRD-31 拆出 KRD-65 配置校验，KRD-61、62 分别拆出 KRD-66、67 命令行。修正交接与发布复核、测试矩阵、依赖、分组、风险、手册及账本。 | KRD-31 → 65，61 → 66，62 → 67 | 双仓计划与五份账本 |
 | `2026-12-17 22:36:15 UTC` | R66 双审修订（`v0.67`） | KRD-31 分拆为自动登记、显式确认、停机恢复、同代加入、操作手册。KRD-17 校验封签后治理链和真实 KUI-12，三方对照原外部摘要。 | KRD-31 → 61..64 | 两计划与五账本，保留已签名成员 |
 | `2026-12-17 22:16:38 UTC` | KRD-56 后 ER-03 复核修订（`v0.66`） | KRD-31 同一命令的参数与配置传递补入分发文件，核对已封签 KUI-28 之后的纯计划签名续接。 | 60 + 37 卡不变 | 双仓 M0 和五份账本 |
+| `2026-12-18 22:15:46 UTC` | KRD-13 本地验收 | 移除未使用的 `tower_sessions::MemoryStore` 中间件。 | KRD-13 | 实施证据、状态与索引 |
 | `2026-12-18 21:34:47 UTC` | KRD-12 本地验收 | `mst2.auth_token` 升级为 `SecretString` 防止配置明文泄露。 | KRD-12 | 实施证据、状态与索引 |
 | `2026-12-18 20:24:55 UTC` | KRD-11 本地验收 | Dockerfile 非 root UID `10001`、`MEGA_CACHE_DIR` 与 OpenAPI 配置鉴别。 | KRD-11 | 实施证据、状态与索引 |
 | `2026-12-18 20:08:14 UTC` | KRD-64 本地验收 | 迁移和克隆恢复双语手册。 | KRD-64 | 实施证据、状态与索引 |
@@ -5568,7 +5569,7 @@ libra diff --no-pager --exit-code "${PLAN_BASE:?}" -- src/config/secret.rs
 
 **Task type:** `removal`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 彻底移除未实际消费的进程内会话中间件：从 [`Cargo.toml`](../../Cargo.toml#L103) 删除 `tower-sessions` 依赖（并由 Cargo 工具链刷新 [`Cargo.lock`](../../Cargo.lock) 仅清理该死包），从 [`src/api/mod.rs`](../../src/api/mod.rs#L7)（及 [`#L45-L49`](../../src/api/mod.rs#L45-L49)）删除 `MemoryStore` 的 `FromRef` 实现，并从 [`src/server/http_server.rs`](../../src/server/http_server.rs#L29)（及 [`#L1033-L1036`](../../src/server/http_server.rs#L1033-L1036)、[`#L1083`](../../src/server/http_server.rs#L1083)、[`#L1104`](../../src/server/http_server.rs#L1104)）删除 `SessionManagerLayer::new(session_store).with_secure(false)`。通过三分支 `rg` 守卫确认 `src/`、`tests/` 与 `Cargo.toml` 零残留引用，同时确认已鉴权与匿名路由回归全部通过。
 
@@ -5582,14 +5583,14 @@ libra diff --no-pager --exit-code "${PLAN_BASE:?}" -- src/config/secret.rs
 
 **Acceptance criteria:**
 
-- [ ] `Cargo.toml` 不再依赖 `tower-sessions`
-- [ ] `src/api/mod.rs` 不再引用 `MemoryStore`
-- [ ] `src/server/http_server.rs` 不再挂载 `SessionManagerLayer`
-- [ ] 该层原有的 `.with_secure(false)` 注入消失
-- [ ] 生产代码和测试对已移除会话依赖的引用总数为零
-- [ ] 已登录用户在 handler 中可见
-- [ ] 强制登录的 extractor 拒绝匿名请求
-- [ ] OAuth OpenAPI 保留用户与预览写入路径
+- [x] `Cargo.toml` 不再依赖 `tower-sessions`
+- [x] `src/api/mod.rs` 不再引用 `MemoryStore`
+- [x] `src/server/http_server.rs` 不再挂载 `SessionManagerLayer`
+- [x] 该层原有的 `.with_secure(false)` 注入消失
+- [x] 生产代码和测试对已移除会话依赖的引用总数为零
+- [x] 已登录用户在 handler 中可见
+- [x] 强制登录的 extractor 拒绝匿名请求
+- [x] OAuth OpenAPI 保留用户与预览写入路径
 
 
 
@@ -5597,7 +5598,7 @@ libra diff --no-pager --exit-code "${PLAN_BASE:?}" -- src/config/secret.rs
 
 **Verification:**
 
-- [ ] 以下零命中守卫必须返回 `0`（每条 `rg` 都须为 `1`）。
+- [x] 以下零命中守卫必须返回 `0`（每条 `rg` 都须为 `1`）。
 
 ```bash
 set -euo pipefail
@@ -5611,11 +5612,11 @@ absent 'MemoryStore' src/api/mod.rs
 absent '\.with_secure\(false\)' src/server/http_server.rs
 ```
 
-- [ ] `source .env.test && cargo test -p mega2 --lib server::http_server::tests::k8s_readiness_no_session_layer -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib api::tests::k8s_readiness_no_memory_store -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib api::oauth::tests::fixed_user_session_is_visible_to_handler -- --exact`
-- [ ] `source .env.test && cargo test -p mega2 --lib api::oauth::tests::session_user_still_rejects_an_anonymous_request -- --exact`
-- [ ] `source .env.test && cargo test -p mega2 --lib server::http_server::tests::oauth_openapi_still_includes_cl_user_and_preview_writes -- --exact`
+- [x] `source .env.test && cargo test -p mega2 --lib server::http_server::tests::k8s_readiness_no_session_layer -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib api::tests::k8s_readiness_no_memory_store -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib api::oauth::tests::fixed_user_session_is_visible_to_handler -- --exact`
+- [x] `source .env.test && cargo test -p mega2 --lib api::oauth::tests::session_user_still_rejects_an_anonymous_request -- --exact`
+- [x] `source .env.test && cargo test -p mega2 --lib server::http_server::tests::oauth_openapi_still_includes_cl_user_and_preview_writes -- --exact`
 
 **Dependencies:** `KRD-12`
 
@@ -34466,6 +34467,9 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-13（2026-12-18 22:15:46 UTC，`CARD_BASE=3275e0a8d1dcfd9970dd02411a6d5bf45096c55e`）。已核对 KRD-12 父链、签名头与末尾 DCO，回填其 SHA。三条零残留守卫及五个精确测试通过。Cargo 刷新仅从 mega2 删除 `tower-sessions` 依赖及锁文件中失去引用的五个包，无新增包或版本变动。`FromRef` 取自原浏览器会话存储。首次补测发现 `/api/v2` 在 CORS 层后独立挂载，改用原层内的 `/api/v1/user/token/list` 与 `/healthz`，带旧 id Cookie 分别返回 401、200，保留允许来源且不下发 Cookie。测试框架合并标准错误时混入测试库清理提示，分流后全部核验通过。另跑 OAuth、review、CORS 相关 32 项与 CLI 12 项、commands 132 项，格式、Clippy、两项构建和 GC-11 通过，临时数据库与缓存已清理。无新增对外行为或配置，产品文档不变。
+ER-05 两项 P2 处置。`k8s_readiness_no_memory_store` 借用项目 PG、Redis 测试环境正向验证委托，移除证明来自三条守卫与路由回归。更正卡内兼容性与安全影响描述，旧层并非每次响应都写 Cookie，未被处理器消费时遇到无法解析的 `id` 才会警告并下发删除 Cookie。现在 `id=stale` 不再触发该警告和删除操作，Better Auth 的登录与匿名判定不变。 本卡 SHA 由后续提交回填。
+
 KRD-12（2026-12-18 21:34:47 UTC，`CARD_BASE=4dcbe41222b7afc06ec99403906e0d083091f1fc`）。已核对 KRD-11 父链、签名头与末尾 DCO，回填其 SHA。Mst2Config.auth_token 改为 Option<secret::SecretString>，保留 TOML 与环境变量输入、校验及两种授权分支，显式构造、借用明文比较。按 PLAN_BASE 核对 secret.rs 未变，未增加 From。双语配置指南注明 Rust 源码适配，KRD-16 仍须判定发布兼容性。测试覆盖 TOML、环境覆盖、Debug 和序列化脱敏、无效配置、真实路由续租错误令牌 401 和正确令牌 200、CLI 及投影视图装配。测试辅助初版使用 unwrap，GC-11 扫描后改为类型化请求头和不可失败的 Router 返回解构。指定 4 项逐条通过、CLI 12 和 commands 132 通过。补充多过滤器首轮因参数位置被 Cargo 拒绝，改由测试运行器接收后配置校验、重载、快照请求、内容和服务回归 135/135，零忽略。nightly 格式、全目标全特性 Clippy、两类构建、GC-11、双仓静态门通过，7 项 VER 均退出 0。两个临时环境均已回收。
 首审 PASS（P2=2，SHA-256 8c7845fd25d8540756020c903943887dd7291d0f1f2cafa40f0f723d491398e2）后补测 Cedar enforce 与 off 两个模式下的 401/200 路径，文档说明已启用时任何模式的已配置值均不得空白。存量 reload 仅对投影观测开关登记重启，本次未改变重载范围，指南明确轮换令牌后重启及报告限制。重跑全套本卡门与同量补充回归通过，独占数据库、Redis、匿名卷及网络再次清理。
 复审 PASS（P2=2，SHA-256 1067877d30686e5ccabb039572148c3ae7b700125ef8ea3206238dcba16d2ce5）。pages 用例仅证明测试夹具显式装配与脱敏，真正 401/200 鉴权证据来自 snapshot_router::tests::k8s_readiness_auth_token_secret。为 model 补全两项环境隔离，重跑本卡所有门并额外注入相互矛盾的投影与发布开关，精确命中 1 项通过。
@@ -34837,8 +34841,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-70` | `in-progress` / `locally-accepted` | `bb033aca0df44fee2e139970ce2286bd84427d07` | PASS (exit=0): tests 8/8; tests 12/12; tests 131/131; tests 70/70; tests 4165/4165; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:4681b6a622c699526818c028155130bc3189c9523cb5dd609a80fd67781d8da2 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; config/config.toml; docs/user-guide.md; docs/user-guide.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md | 继承 `KRD-17` |
 | `KRD-64` | `in-progress` / `locally-accepted` | `168137a694a6257de8af538081f3b1fbc33f629d` | PASS (exit=0): checks 20/20; BUILD_OK | PASS (P0=0, P1=0, P2=2): sha256:acd0b708122af13f9b7c09cc1adeda8c0736af313bacc60af84e2aa33995731c | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/user-guide.md; docs/user-guide.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md | 继承 `KRD-17` |
 | `KRD-11` | `in-progress` / `locally-accepted` | `4dcbe41222b7afc06ec99403906e0d083091f1fc` | PASS (exit=0): checks 13/13; tests 1/1; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:6f7298e4efe8edbcc45cb74b6b34d5791192ad1a3a7ee0f7cc0014048b018183 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; docs/configuration.md; docs/configuration.zh.md | 继承 `KRD-17` |
-| `KRD-12` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 7/7; tests 4/4; tests 12/12; tests 132/132; tests 135/135; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:f31f6444e5491e45c955c27e049fa09b08e10af34cf1028a99f7b3e39cbabdc8 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md | 继承 `KRD-17` |
-| `KRD-13` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
+| `KRD-12` | `in-progress` / `locally-accepted` | `3275e0a8d1dcfd9970dd02411a6d5bf45096c55e` | PASS (exit=0): checks 7/7; tests 4/4; tests 12/12; tests 132/132; tests 135/135; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:f31f6444e5491e45c955c27e049fa09b08e10af34cf1028a99f7b3e39cbabdc8 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md | 继承 `KRD-17` |
+| `KRD-13` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 6/6; tests 5/5; tests 12/12; tests 132/132; tests 32/32; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:dbd03eca80a01992796e5f4cdbeb72b48b8c3e0d3c6785c857ff185ac1a2a10c | `N/A` | 继承 `KRD-17` |
 | `KRD-14` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-49` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
 | `KRD-15` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |

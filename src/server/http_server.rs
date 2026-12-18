@@ -17,16 +17,14 @@ use axum::{
     routing::any,
 };
 use http::{HeaderName, HeaderValue, Method};
-use time::Duration;
 use tokio::{sync::watch, task::JoinHandle};
 use tokio_util::sync::CancellationToken;
-use tower::{Layer, Service, ServiceBuilder};
+use tower::{Layer, Service};
 use tower_http::{
     cors::CorsLayer,
     decompression::{RequestDecompression, RequestDecompressionLayer},
     trace::TraceLayer,
 };
-use tower_sessions::{Expiry, MemoryStore, SessionManagerLayer};
 use url::form_urlencoded;
 use utoipa::OpenApi;
 use utoipa_axum::router::OpenApiRouter;
@@ -1111,11 +1109,6 @@ pub async fn app(ctx: AppContext, host: String, port: u16) -> Result<Router, Meg
         git_object_cache,
     };
 
-    let session_store = MemoryStore::default();
-    let session_layer = SessionManagerLayer::new(session_store)
-        .with_secure(false)
-        .with_expiry(Expiry::OnInactivity(Duration::seconds(3600)));
-
     let cors = CorsLayer::new()
         .allow_origin(origins)
         .allow_headers(vec![
@@ -1161,11 +1154,7 @@ pub async fn app(ctx: AppContext, host: String, port: u16) -> Result<Router, Meg
             .route("/healthz", axum::routing::get(health::live))
             .route("/readyz", health::readiness(ctx.service_shutdown))
             .route("/{*path}", protocol_route())
-            .layer(
-                ServiceBuilder::new()
-                    .layer(session_layer.clone())
-                    .layer(cors.clone()),
-            )
+            .layer(cors)
             .layer(TraceLayer::new_for_http().make_span_with(trace_context::http_request_span))
             .layer(RequestDecompressionLayer::new())
             .layer(middleware::from_fn(trace_context::inject_trace_context))
@@ -1186,7 +1175,7 @@ pub async fn app(ctx: AppContext, host: String, port: u16) -> Result<Router, Meg
             .route("/healthz", axum::routing::get(health::live))
             .route("/readyz", health::readiness(ctx.service_shutdown))
             .route("/{*path}", protocol_route())
-            .layer(ServiceBuilder::new().layer(session_layer).layer(cors))
+            .layer(cors)
             .layer(TraceLayer::new_for_http().make_span_with(trace_context::http_request_span))
             .layer(ReviewSelectiveDecompressionLayer)
             .layer(middleware::from_fn(trace_context::inject_trace_context))
@@ -3584,6 +3573,28 @@ pub(crate) mod tests {
             .await
             .expect("build review http_server::app");
         (temp, router)
+    }
+
+    #[tokio::test]
+    async fn k8s_readiness_no_session_layer() -> anyhow::Result<()> {
+        let (_temp, app) = review_guard_app().await;
+        for (path, expected) in [
+            ("/healthz", StatusCode::OK),
+            ("/api/v1/user/token/list", StatusCode::UNAUTHORIZED),
+        ] {
+            let request = Request::get(path)
+                .header(http::header::ORIGIN, "http://localhost")
+                .header(http::header::COOKIE, "id=stale")
+                .body(Body::empty())?;
+            let response = app.clone().oneshot(request).await?;
+            assert_eq!(response.status(), expected);
+            assert_eq!(
+                response.headers()[http::header::ACCESS_CONTROL_ALLOW_ORIGIN],
+                "http://localhost"
+            );
+            assert!(!response.headers().contains_key(http::header::SET_COOKIE));
+        }
+        Ok(())
     }
 
     #[tokio::test]
