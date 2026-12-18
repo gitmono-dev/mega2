@@ -126,7 +126,11 @@ If you don't want to build from source, use the official release image on Docker
 cargo build --release -p mega2   # artifact: target/release/mega2
 ```
 
-[`Dockerfile`](../Dockerfile) containerizes the same artifact: two stages (`rust:1.97-bookworm` builder → `debian:bookworm-slim` runtime), config copied to `/etc/mega2/config.toml`, `MEGA_BASE_DIR=/var/lib/mega2`, `EXPOSE 8000`, `ENTRYPOINT` is mega2, default `CMD` is `service http --host 0.0.0.0 -p 8000`.
+The [Dockerfile](../Dockerfile) builds with `rust:1.97-bookworm` and runs on `debian:bookworm-slim` as `mega2:mega2` (UID/GID `10001:10001`). The `MEGA2_CARGO_FEATURES` build argument defaults to an empty string. The image declares ports 8000 and 2222 and includes `curl`. The entrypoint is `/usr/local/bin/mega2`. The default command `service http --host 0.0.0.0 -p 8000` starts HTTP only.
+
+The image prepares `/etc/mega2`, `MEGA_BASE_DIR=/var/lib/mega2` and `MEGA_CACHE_DIR=/var/lib/mega2/cache`. Volumes hide the underlying directories. With a read-only root filesystem, mount writable storage at `/tmp` and the data directory and ensure UID 10001 can create the cache. For older root-owned volumes, stop writes, back up and check ownership with the [Linux KRD-25 and OrbStack KRD-27 volume migration steps](plan/plan-20261212-kubernetes-readiness.md). Complete migration before starting the new image.
+
+Select a read-only configuration mount using the [configuration precedence rules](configuration.md) and keep the default command. Check the active push policy at `/api/openapi.json`. The value of `.paths["/api/v1/cl/list"]` is `null` for trunk and a non-null object for review. Health probes cannot distinguish these configurations.
 
 Choose the service shape as needed (full CLI surface in `src/commands/mod.rs` and [`AGENTS.md`](../AGENTS.md)):
 

@@ -126,7 +126,11 @@ env 文件内容见 [`config/compose.env.storage-only.local`](../config/compose.
 cargo build --release -p mega2   # 产物 target/release/mega2
 ```
 
-[`Dockerfile`](../Dockerfile) 是同一产物的容器化：双阶段（`rust:1.97-bookworm` builder → `debian:bookworm-slim` runtime），配置拷入 `/etc/mega2/config.toml`，`MEGA_BASE_DIR=/var/lib/mega2`，`EXPOSE 8000`，`ENTRYPOINT` 为 mega2，默认 `CMD` 为 `service http --host 0.0.0.0 -p 8000`。
+[Dockerfile](../Dockerfile) 使用 `rust:1.97-bookworm` 构建，在 `debian:bookworm-slim` 中以 `mega2:mega2`（UID/GID `10001:10001`）运行。`MEGA2_CARGO_FEATURES` 构建参数默认为空。镜像声明端口 8000 和 2222，保留 `curl`。入口为 `/usr/local/bin/mega2`，默认命令 `service http --host 0.0.0.0 -p 8000` 只启动 HTTP。
+
+镜像预建 `/etc/mega2`、`MEGA_BASE_DIR=/var/lib/mega2` 和 `MEGA_CACHE_DIR=/var/lib/mega2/cache`。挂载卷会遮盖镜像中的目录。只读根文件系统需为 `/tmp` 和数据目录提供可写挂载，并确保 UID 10001 可创建缓存。旧 root 卷先停写、备份，再按 [Linux 的 KRD-25 和 OrbStack 的 KRD-27 卷迁移步骤](plan/plan-20261212-kubernetes-readiness.md)核验属主。未完成迁移前不要启动新镜像。
+
+按[配置加载顺序](configuration.zh.md)选择只读挂载的配置文件并保留默认命令。通过 `/api/openapi.json` 核验实际加载的推送策略。`.paths["/api/v1/cl/list"]` 在 trunk 下为 `null`，在 review 下为非空对象。健康探针无法区分这两种配置。
 
 按需要选择 service 形态（CLI 全貌见 `src/commands/mod.rs` 与 [`AGENTS.md`](../AGENTS.md)）：
 

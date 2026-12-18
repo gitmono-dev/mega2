@@ -20,6 +20,8 @@ Read-only / existing-config commands (e.g. `config validate`, `service init`) us
 
 **Profiles**: `--profile prod` (or `MEGA_PROFILE=prod`) selects the sibling file `config.prod.toml` next to the base config (derived from the base file name: `<stem>.<profile>.<ext>`). Profile names allow only ASCII letters / digits / `-` / `_`; a missing profile file is an error. CLI `--profile` wins over `MEGA_PROFILE`. Merge order: **base file → profile file → environment variables** (the profile is merged before env; env always wins last).
 
+**Container configuration.** The image runs as UID/GID `10001:10001` with `MEGA_CACHE_DIR=/var/lib/mega2/cache` by default. Grant read access to configuration files and write access to data and cache directories. The default command omits `--config`. Set `MEGA_CONFIG` to `/etc/mega2/config.toml` (default trunk) or `/etc/mega2/config-review.toml` (review) and mount the corresponding file read-only. Check for push policy overrides in the environment, then follow the [deployment guide](deployment.md) to inspect `/api/v1/cl/list` in `/api/openapi.json`. Only review exposes this route.
+
 **Environment overrides**: the pattern is `MEGA_<SECTION>__<KEY>`; the double underscore is the hierarchy separator (`src/config/source.rs`). Example:
 
 ```bash

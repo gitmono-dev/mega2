@@ -85,7 +85,7 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-64 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-11 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
@@ -100,6 +100,7 @@
 | `2026-12-17 22:56:59 UTC` | R67 双审修订（`v0.68`） | KRD-31 拆出 KRD-65 配置校验，KRD-61、62 分别拆出 KRD-66、67 命令行。修正交接与发布复核、测试矩阵、依赖、分组、风险、手册及账本。 | KRD-31 → 65，61 → 66，62 → 67 | 双仓计划与五份账本 |
 | `2026-12-17 22:36:15 UTC` | R66 双审修订（`v0.67`） | KRD-31 分拆为自动登记、显式确认、停机恢复、同代加入、操作手册。KRD-17 校验封签后治理链和真实 KUI-12，三方对照原外部摘要。 | KRD-31 → 61..64 | 两计划与五账本，保留已签名成员 |
 | `2026-12-17 22:16:38 UTC` | KRD-56 后 ER-03 复核修订（`v0.66`） | KRD-31 同一命令的参数与配置传递补入分发文件，核对已封签 KUI-28 之后的纯计划签名续接。 | 60 + 37 卡不变 | 双仓 M0 和五份账本 |
+| `2026-12-18 20:24:55 UTC` | KRD-11 本地验收 | Dockerfile 非 root UID `10001`、`MEGA_CACHE_DIR` 与 OpenAPI 配置鉴别。 | KRD-11 | 实施证据、状态与索引 |
 | `2026-12-18 20:08:14 UTC` | KRD-64 本地验收 | 迁移和克隆恢复双语手册。 | KRD-64 | 实施证据、状态与索引 |
 | `2026-12-18 19:48:58 UTC` | KRD-70 本地验收 | 迁移命令的共享库同代加入。 | KRD-70 | 实施证据、状态与索引 |
 | `2026-12-18 15:59:25 UTC` | KRD-63 本地验收 | 停机窗口同代登记存储契约。 | KRD-63 | 实施证据、状态与索引 |
@@ -5185,7 +5186,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 加固根目录 [`Dockerfile`](../../Dockerfile#L12-L55)：定义 `mega2:mega2`（UID/GID `10001`），预建属主为 `10001:10001` 的 `/var/lib/mega2`、`/var/lib/mega2/cache` 与 `/etc/mega2`，设置 `ENV MEGA_CACHE_DIR=/var/lib/mega2/cache`，保留 `curl`，声明 `EXPOSE 8000 2222` 与 `ARG MEGA2_CARGO_FEATURES=""`。默认 `CMD` 去掉硬编码 `--config`，保持 `ENTRYPOINT ["/usr/local/bin/mega2"]` 与未改写的 `CMD ["service", "http", "--host", "0.0.0.0", "-p", "8000"]`。配置鉴别不再使用 `/healthz` 或 `/api/v1/status`。使用未鉴权的 `/api/openapi.json`（[`src/server/http_server.rs`](../../src/server/http_server.rs#L1141)）。trunk 与 review 的差异来自 `PushPolicy`（[`src/api/api_router.rs`](../../src/api/api_router.rs#L87-L92) 与 [`src/api/router/cl_router.rs`](../../src/api/router/cl_router.rs#L823)）。具体文件是 `config/config.toml`（trunk）与 `config/config-review.toml`（review），以只读挂载进入 `/etc/mega2/config.toml` 与 `/etc/mega2/config-review.toml`。两次运行都不改 `CMD`，都带 `--read-only --tmpfs /tmp --tmpfs /var/lib/mega2`。trunk：`curl -fsS .../api/openapi.json | jq -e '.paths["/api/v1/cl/list"] == null'`。review：`curl -fsS .../api/openapi.json | jq -e '.paths["/api/v1/cl/list"] != null'`。旧 Root 卷的 `chown` 归 `KRD-25` 与 `KRD-27`，测试 Compose 房间契约归 `KRD-28`，不在本卡改 Compose。
 
@@ -5199,23 +5200,23 @@ PY
 
 **Acceptance criteria:**
 
-- [ ] A01 镜像运行阶段使用 `USER 10001:10001`
-- [ ] A02 镜像声明 `MEGA_CACHE_DIR=/var/lib/mega2/cache`。
-- [ ] A03 原始镜像预建 `/var/lib/mega2/cache` 目录。
-- [ ] A04 原始缓存目录属主为 `10001:10001`。
-- [ ] A05 默认 `CMD` 不包含 `--config`
-- [ ] A06 镜像保留可执行的 `curl`
-- [ ] A07 容器内 `id -u` 的输出是 `10001`
-- [ ] A08 容器内 `curl --version` 的退出码是 `0`
-- [ ] A09 默认 `CMD` 加载 `config/config.toml` 时 `/api/openapi.json` 里 `/api/v1/cl/list` 为 JSON `null`
-- [ ] A10 默认 `CMD` 加载 `config/config-review.toml` 时 `/api/openapi.json` 里 `/api/v1/cl/list` 不是 JSON `null`
+- [x] A01 镜像运行阶段使用 `USER 10001:10001`
+- [x] A02 镜像声明 `MEGA_CACHE_DIR=/var/lib/mega2/cache`。
+- [x] A03 原始镜像预建 `/var/lib/mega2/cache` 目录。
+- [x] A04 原始缓存目录属主为 `10001:10001`。
+- [x] A05 默认 `CMD` 不包含 `--config`
+- [x] A06 镜像保留可执行的 `curl`
+- [x] A07 容器内 `id -u` 的输出是 `10001`
+- [x] A08 容器内 `curl --version` 的退出码是 `0`
+- [x] A09 默认 `CMD` 加载 `config/config.toml` 时 `/api/openapi.json` 里 `/api/v1/cl/list` 为 JSON `null`
+- [x] A10 默认 `CMD` 加载 `config/config-review.toml` 时 `/api/openapi.json` 里 `/api/v1/cl/list` 不是 JSON `null`
 
 **Verification:**
 
-- [ ] V01 `build_pin mega2-krd11 KRD11 --build-arg MEGA2_CARGO_FEATURES="" .`
-- [ ] V02 `check_pin KRD11 "$KRD11_TAG" "$KRD11_IMAGE_ID" && test "$(docker run --rm --entrypoint id "$KRD11_IMAGE_ID" -u)" = "10001"`
-- [ ] V03 `check_pin KRD11 "$KRD11_TAG" "$KRD11_IMAGE_ID" && docker run --rm --entrypoint curl "$KRD11_IMAGE_ID" --version`
-- [ ] V04 默认 `CMD` 加载 `config/config.toml` 时 `--read-only` 根容器中通过 `/api/openapi.json` 断言 `/api/v1/cl/list` 为 `null`：
+- [x] V01 `build_pin mega2-krd11 KRD11 --build-arg MEGA2_CARGO_FEATURES="" .`
+- [x] V02 `check_pin KRD11 "$KRD11_TAG" "$KRD11_IMAGE_ID" && test "$(docker run --rm --entrypoint id "$KRD11_IMAGE_ID" -u)" = "10001"`
+- [x] V03 `check_pin KRD11 "$KRD11_TAG" "$KRD11_IMAGE_ID" && docker run --rm --entrypoint curl "$KRD11_IMAGE_ID" --version`
+- [x] V04 默认 `CMD` 加载 `config/config.toml` 时 `--read-only` 根容器中通过 `/api/openapi.json` 断言 `/api/v1/cl/list` 为 `null`：
   ```bash
   set -euo pipefail
   assert_docker_absent() {
@@ -5325,7 +5326,7 @@ PY
   test "$code" = "200"
   curl --connect-timeout 2 --max-time 5 -fsS "http://127.0.0.1:${PORT}/api/openapi.json" | jq -e '.paths["/api/v1/cl/list"] == null'
   ```
-- [ ] V05 默认 `CMD` 加载 `config/config-review.toml` 时 `--read-only` 根容器中通过 `/api/openapi.json` 断言 `/api/v1/cl/list` 非 `null`：
+- [x] V05 默认 `CMD` 加载 `config/config-review.toml` 时 `--read-only` 根容器中通过 `/api/openapi.json` 断言 `/api/v1/cl/list` 非 `null`：
   ```bash
   set -euo pipefail
   assert_docker_absent() {
@@ -5435,14 +5436,14 @@ PY
   test "$code" = "200"
   curl --connect-timeout 2 --max-time 5 -fsS "http://127.0.0.1:${PORT}/api/openapi.json" | jq -e '.paths["/api/v1/cl/list"] != null'
   ```
-- [ ] V06 `source .env.test && cargo test -p mega2 --lib config::test::test_mega_cache -- --exact`
-- [ ] V07 `check_pin KRD11 "$KRD11_TAG" "$KRD11_IMAGE_ID" && docker image inspect "$KRD11_IMAGE_ID" --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -qx 'MEGA_CACHE_DIR=/var/lib/mega2/cache'`
-- [ ] V08 `check_pin KRD11 "$KRD11_TAG" "$KRD11_IMAGE_ID" && docker image inspect "$KRD11_IMAGE_ID" --format '{{json .Config.Cmd}}' | grep -F -v -q '"--config"'`
-- [ ] V09 `test "$(docker image inspect -f '{{.Config.User}}' "$KRD11_IMAGE_ID")" = "10001:10001"`
-- [ ] V10 `docker run --rm --network none --read-only --entrypoint /bin/sh "$KRD11_IMAGE_ID" -ec 'test -d /var/lib/mega2/cache'`，禁止覆盖数据目录。
-- [ ] V11 `test "$(docker run --rm --network none --read-only --entrypoint stat "$KRD11_IMAGE_ID" -c %u:%g /var/lib/mega2/cache)" = "10001:10001"`，禁止覆盖数据目录。
-- [ ] V12 第一轮默认启动的 `test "$code" = "200"` 对应 `/healthz`。
-- [ ] V13 第二轮 review 启动的 `test "$code" = "200"` 对应 `/healthz`。
+- [x] V06 `source .env.test && cargo test -p mega2 --lib config::test::test_mega_cache -- --exact`
+- [x] V07 `check_pin KRD11 "$KRD11_TAG" "$KRD11_IMAGE_ID" && docker image inspect "$KRD11_IMAGE_ID" --format '{{range .Config.Env}}{{println .}}{{end}}' | grep -qx 'MEGA_CACHE_DIR=/var/lib/mega2/cache'`
+- [x] V08 `check_pin KRD11 "$KRD11_TAG" "$KRD11_IMAGE_ID" && docker image inspect "$KRD11_IMAGE_ID" --format '{{json .Config.Cmd}}' | grep -F -v -q '"--config"'`
+- [x] V09 `test "$(docker image inspect -f '{{.Config.User}}' "$KRD11_IMAGE_ID")" = "10001:10001"`
+- [x] V10 `docker run --rm --network none --read-only --entrypoint /bin/sh "$KRD11_IMAGE_ID" -ec 'test -d /var/lib/mega2/cache'`，禁止覆盖数据目录。
+- [x] V11 `test "$(docker run --rm --network none --read-only --entrypoint stat "$KRD11_IMAGE_ID" -c %u:%g /var/lib/mega2/cache)" = "10001:10001"`，禁止覆盖数据目录。
+- [x] V12 第一轮默认启动的 `test "$code" = "200"` 对应 `/healthz`。
+- [x] V13 第二轮 review 启动的 `test "$code" = "200"` 对应 `/healthz`。
 
 **判据规范（非计数正文）:**
 
@@ -34464,6 +34465,9 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-11（2026-12-18 20:24:55 UTC，`CARD_BASE=168137a694a6257de8af538081f3b1fbc33f629d`）。已核对 KRD-64 父链、签名头与末尾 DCO，回填其 SHA。EX-01 逐条 A01–A10、V01–V13 核对，编号排序 cmp 无重复缺项。V01 空 MEGA2_CARGO_FEATURES 构建并封签 KRD11_IMAGE_ID=sha256:3cd1fbd413f85a6a4d297dad67134e9907df0599af3d12fa03777ef2d2728c9d。V02 id -u 为 10001，V03 curl --version 退出 0。V04/V12 与 V05/V13 分别用 trunk 和 review 只读挂载，默认命令不变、根只读、临时数据卷，两个 /healthz 均返回 200，/api/openapi.json 对 /api/v1/cl/list 的 null 与非 null 断言分别通过。V06 test_mega_cache 精确命中 1/1。V07 缓存环境值 /var/lib/mega2/cache，V08 默认无 --config，V09 USER 10001:10001，V10/V11 未覆盖原始目录时存在且属主 10001:10001。核对 mega2:mega2、三个目录、入口、全量默认参数和 8000、2222 声明，全部退出 0。只读记录逐次核对，成功与失败 EXIT 均验原标签释放并复扫。夹具准入先通过 pin_controls 七项。首轮输入创建后注入 PG inspect 失败，夹具明确映射外层 1，采集器误期望内部 91 已修正，首轮已清理。重新独立构建，负控目标查询失败 1、创建数据库后丢响应 92、建库后 TERM 130、Redis 和应用容器启动后各丢响应 93，均命中注入点，前后清单与哨兵库一致、无本轮残留。两个正控后清理 PostgreSQL、匿名卷、网络和临时标签。四份指南同步，旧卷迁移另由 KRD-25/27 验收。nightly 格式、全目标全特性 Clippy、双构建、静态 B 通过，本卡未修改 Rust，KRD-17 在最终树重跑全量。
+ER-05 两项 P2。KRD-25/27 的文档进一步区分 bind、tmpfs、Kubernetes 卷与 Docker 空命名卷首次复制、已有卷属主保留。Dockerfile.it-runtime 是另行预编译的本地测试路径，不属于本计划签名写集和发布镜像，仍以 root 运行且固定配置。不得用其替代 KRD-11 或 KRD-32 镜像，来自该路径的存量卷仍需先检查并迁移。部署采用只读根与只读配置挂载。 本卡 SHA 由后续提交回填。
+
 KRD-64（2026-12-18 20:08:14 UTC，`CARD_BASE=bb033aca0df44fee2e139970ce2286bd84427d07`）。已核对 KRD-70 父链、签名头与末尾 DCO，回填其 SHA。本卡仅变更中英文四组指南。逐项人工核对的行号均按中文/英文顺序，D 为 docs/deployment.zh.md 与 docs/deployment.md，C 为 docs/configuration.zh.md 与 docs/configuration.md，I 为 docs/manual/monorepo-init.zh.md 与 docs/manual/monorepo-init.md，U 为 docs/user-guide.zh.md 与 docs/user-guide.md。VER1 规范端点 D195/195，2 同域 D195/195，3 混用连接池 D195/195，4 Compose 命令 D217–232/217–232，5 逻辑恢复 D237/237，6 预 PG15 升级 D238/238，7 改名 D239/239，8 迁端点 D239/239，9 克隆 D240/240，10 零历史证明 D151/151，11 离线审计 D170–172/170–172，12 共享加入 D180–188/180–188、D211–214/211–214，13 回退重升 D242/242，14 Redis 重启 D166/166，15 Vault 覆盖 C114/114，16 回退保留高水位 D166/166、D242/242，17 先割接后初始化 I21/30，18 旧实例隔离及排空 U328/330，19 七个身份输入 C117–123/117–123 对照 src/jupiter/redis/mod.rs 的 snowflake_db_id 及端点规范化，20 原样执行卡内脚本，cargo build 无警告，三个 CLI 参数和 D202、208、214/202、208、214 的命令逐字核验通过。Compose 服务未交付前仅用已具备的二进制流程，未把示例当成实启。双仓静态验收、文档相对链接通过。
 首审 PASS，P2=4，SHA-256 819873e188e4a78f480a200a806d22ce4e221a2af30aec880f6e3771925876a1。区分健康同代的例行更新与旧版迁入、回退重升及恢复，明确二进制后备路径同端点和同域，修正字段与变量对应及排版。PostgreSQL 15 官方发行说明的 .htm 地址经实际读取核实保留 OID 的条目，HTTP 200，保留该地址。行号不变，重跑脚本和双仓校验。
 复审 PASS，P2=4，SHA-256 68e58523cbb05211ee57bbfe87dba145d64c0299ac71a202c2c5a5cb51aef150。补充单机升级条件及例行重验命令，限定模板前提，取消记录端点信息，合并重叠说明。上述行号保持不变。
@@ -34825,8 +34829,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-67` | `in-progress` / `locally-accepted` | `ca4c3a7924e52ce5e1e64e7fe62af4c68dd435a5` | PASS (exit=0): tests 8/8; tests 12/12; tests 131/131; tests 62/62; tests 38/38; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:9b3d809fef09554987dc19dbc14b1b88002d6a204ab64bba2bd2f03e151a5907 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; config/config.toml; docs/user-guide.md; docs/user-guide.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md | 继承 `KRD-17` |
 | `KRD-63` | `in-progress` / `locally-accepted` | `62f2e8515faf9e9a50574540ecd945138727ff44` | PASS (exit=0): tests 8/8; tests 12/12; tests 131/131; tests 70/70; tests 38/38; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:3dafbd7ba28a8d4297d356088faedcda79512e2c1ac1231c0ee5eaa785bb7939 | PASS (exit=0): docs/refactoring/integration.md | 继承 `KRD-17` |
 | `KRD-70` | `in-progress` / `locally-accepted` | `bb033aca0df44fee2e139970ce2286bd84427d07` | PASS (exit=0): tests 8/8; tests 12/12; tests 131/131; tests 70/70; tests 4165/4165; GC11_OK; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:4681b6a622c699526818c028155130bc3189c9523cb5dd609a80fd67781d8da2 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/refactoring/integration.md; config/config.toml; docs/user-guide.md; docs/user-guide.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md | 继承 `KRD-17` |
-| `KRD-64` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 20/20; BUILD_OK | PASS (P0=0, P1=0, P2=2): sha256:acd0b708122af13f9b7c09cc1adeda8c0736af313bacc60af84e2aa33995731c | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/user-guide.md; docs/user-guide.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md | 继承 `KRD-17` |
-| `KRD-11` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-64` | `in-progress` / `locally-accepted` | `168137a694a6257de8af538081f3b1fbc33f629d` | PASS (exit=0): checks 20/20; BUILD_OK | PASS (P0=0, P1=0, P2=2): sha256:acd0b708122af13f9b7c09cc1adeda8c0736af313bacc60af84e2aa33995731c | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md; docs/deployment.md; docs/deployment.zh.md; docs/user-guide.md; docs/user-guide.zh.md; docs/manual/monorepo-init.md; docs/manual/monorepo-init.zh.md | 继承 `KRD-17` |
+| `KRD-11` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 13/13; tests 1/1; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:6f7298e4efe8edbcc45cb74b6b34d5791192ad1a3a7ee0f7cc0014048b018183 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; docs/configuration.md; docs/configuration.zh.md | 继承 `KRD-17` |
 | `KRD-12` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-13` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
 | `KRD-14` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |

@@ -20,6 +20,8 @@
 
 **Profile**：`--profile prod`（或 `MEGA_PROFILE=prod`）选取基础配置旁边的兄弟文件 `config.prod.toml`（由基础文件名派生：`<stem>.<profile>.<ext>`）。profile 名只允许 ASCII 字母 / 数字 / `-` / `_`；文件不存在即报错。CLI 的 `--profile` 优先于 `MEGA_PROFILE`。合并顺序：**基础文件 → profile 文件 → 环境变量**（profile 在 env 之前合并，env 永远最后胜出）。
 
+**容器配置。** 镜像以 UID/GID `10001:10001` 运行，默认 `MEGA_CACHE_DIR=/var/lib/mega2/cache`。配置文件须可读，数据与缓存目录须可写。默认命令不传 `--config`。将 `MEGA_CONFIG` 设为 `/etc/mega2/config.toml`（默认 trunk）或 `/etc/mega2/config-review.toml`（review），只读挂载相应文件。确认没有环境变量覆盖推送策略，再按[部署指南](deployment.zh.md)检查 `/api/openapi.json` 中的 `/api/v1/cl/list`，仅 review 提供此路由。
+
 **环境变量覆盖**：模式为 `MEGA_<SECTION>__<KEY>`，双下划线是层级分隔符（`src/config/source.rs`）。示例：
 
 ```bash
