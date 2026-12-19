@@ -165,6 +165,14 @@ docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml \
 
 env 文件内容见 [`config/compose.env.storage-only.local`](../config/compose.env.storage-only.local)；后端契约见 [`refactoring/orbit.md`](./refactoring/orbit.md)。
 
+### 2.3 集成测试栈的旧卷迁移
+
+[`docker/docker-compose.test.yml`](../docker/docker-compose.test.yml) 只在 `app` profile 中启用 `mega2-data-migrate`。启动基础依赖不会迁移数据。升级旧栈时先停止写入并备份 `mega2-data`。应用会等待一次性任务成功。该任务复用测试栈 Redis 镜像的 BusyBox，在无网络的容器中以 root 运行 `find -user 0` 和 `chown -h`，把 UID 为 0 的条目交给 `10001:10001`。它不跟随符号链接，不启动 Redis，也不挂载 Redis 数据卷。
+
+MegaUI 的 `scripts/e2e-live-stack.sh` 仍只构建 `mega2`、`website-db-init`、`megaui-collab` 和 `megaui-next`。迁移任务无需预先准备本地应用镜像标签。执行 `bash tests/k8s_test_volume.sh` 可用独立的临时卷核对两轮迁移。
+
+测试栈未为 Redis 配置持久卷。保留旧库时，Redis 重启后按 [Snowflake 发号进程](#snowflake-发号进程) 停写、审计并受控恢复。只有已确认归属且数据全部可丢弃的隔离测试项目，才可对该项目执行 `down -v` 后重建。
+
 ## 3. 二进制 / 容器部署
 
 不想从源码构建时，可以直接用 Docker Hub 上的正式发布镜像 `genedna/mega2:latest`（评估栈 compose 文件拉取的就是它）。自行构建二进制：

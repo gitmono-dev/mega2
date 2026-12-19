@@ -198,6 +198,18 @@ services:
       timeout: 5s
       retries: 20
 
+  # Reuse Redis's BusyBox tools without starting Redis or building an app image.
+  mega2-data-migrate:
+    profiles: ["app"]
+    image: redis:8.10.1-alpine3.23
+    pull_policy: missing
+    user: "0:0"
+    network_mode: none
+    entrypoint: ["/bin/sh"]
+    command: ["-ec", "find /var/lib/mega2 -user 0 -exec chown -h 10001:10001 {} +"]
+    volumes:
+      - mega2-data:/var/lib/mega2
+
   # Standing mega2 HTTP service for stack-level IT (profile `app`).
   # Per-case cargo black-box tests still spawn via CARGO_BIN_EXE for isolation;
   # this service is the compose-hosted process under test for stack smoke.
@@ -212,6 +224,8 @@ services:
       context: ..
       dockerfile: Dockerfile
     depends_on:
+      mega2-data-migrate:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       redis:

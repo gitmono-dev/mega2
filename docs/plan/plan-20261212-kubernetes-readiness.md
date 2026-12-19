@@ -85,7 +85,7 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-25 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-43 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
@@ -100,6 +100,7 @@
 | `2026-12-17 22:56:59 UTC` | R67 双审修订（`v0.68`） | KRD-31 拆出 KRD-65 配置校验，KRD-61、62 分别拆出 KRD-66、67 命令行。修正交接与发布复核、测试矩阵、依赖、分组、风险、手册及账本。 | KRD-31 → 65，61 → 66，62 → 67 | 双仓计划与五份账本 |
 | `2026-12-17 22:36:15 UTC` | R66 双审修订（`v0.67`） | KRD-31 分拆为自动登记、显式确认、停机恢复、同代加入、操作手册。KRD-17 校验封签后治理链和真实 KUI-12，三方对照原外部摘要。 | KRD-31 → 61..64 | 两计划与五账本，保留已签名成员 |
 | `2026-12-17 22:16:38 UTC` | KRD-56 后 ER-03 复核修订（`v0.66`） | KRD-31 同一命令的参数与配置传递补入分发文件，核对已封签 KUI-28 之后的纯计划签名续接。 | 60 + 37 卡不变 | 双仓 M0 和五份账本 |
+| `2026-12-19 03:25:23 UTC` | KRD-43 本地验收 | 测试 Compose `mega2-data-migrate` 卷属主迁移契约。 | KRD-43 | 实施证据、状态与索引 |
 | `2026-12-19 03:12:00 UTC` | KRD-25 本地验收 | `linux-megaui-compose.yml` 旧 Root 卷迁移、host 同端点 cutover 与升级读回。 | KRD-25 | 实施证据、状态与索引 |
 | `2026-12-19 02:47:07 UTC` | KRD-32 本地验收 | Vault 符号链接只读预检、双语文档与 kubelet 双层符号链接正负控。 | KRD-32 | 实施证据、状态与索引 |
 | `2026-12-19 02:16:31 UTC` | KRD-29 本地验收 | 运行期数据目录写访问预检、候选重编与宿主绑定验证。 | KRD-29 | 实施证据、状态与索引 |
@@ -7779,7 +7780,7 @@ done
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** **自 `KRD-25` 拆出（`v0.9` 将 `M7-01`/`M8-01`/`M8-P2-3`/`O-3` 清理归属与碰撞安全负控制拆入下一卡 `KRD-47`）。** 修改 [`docker/docker-compose.test.yml`](../../docker/docker-compose.test.yml#L234) 保留 `mega2-data:/var/lib/mega2`，新增一次性服务 `mega2-data-migrate`（`image: redis:8.10.1-alpine3.23`、`pull_policy: missing`、`user: "0:0"`、entrypoint `/bin/sh`、`find /var/lib/mega2 -user 0 -exec chown -h 10001:10001 {} +`），并在 `mega2` 服务增设 `depends_on: mega2-data-migrate: condition: service_completed_successfully`。 迁移服务与应用同属 `profiles: ["app"]`，不得被基础依赖启动命令选中。独立工具容器复用栈内 Redis 镜像的 BusyBox，不运行 Redis，不挂 Redis 卷，不增加构建项。使用 `-user 0`（实测不支持 `-uid`），对链接不解引用，非 root 属主不变。新增 `tests/k8s_test_volume.sh`，对本次空项目显式建独占数据卷写入混合属主夹具，运行原服务两次，依次核对目标与非目标 UID/GID 和模式、内容，随后全路径清理，不使用宿主应用标签。`../megaui/scripts/e2e-live-stack.sh` 四项构建集合和镜像覆盖不变，实启另由 KUI-12 覆盖。 测试使用 `-exec chown -h 10001:10001 {} +` 并要求测试脚本只清理本次创建的目录与 Docker 资源。
 
@@ -7793,19 +7794,19 @@ done
 
 **Acceptance criteria:**
 
-- [ ] `docker/docker-compose.test.yml` 的 `mega2-data-migrate` 使用 `image: redis:8.10.1-alpine3.23`
-- [ ] `mega2-data-migrate` 使用 `pull_policy: missing`
-- [ ] `mega2-data-migrate` 的 profiles 精确等于 `["app"]`
-- [ ] `docker/docker-compose.test.yml` 的 `mega2-data-migrate` 设置 `user: "0:0"`
-- [ ] `docker/docker-compose.test.yml` 的 `mega2-data-migrate` 执行 `find /var/lib/mega2 -user 0 -exec chown -h 10001:10001 {} +`
-- [ ] `docker/docker-compose.test.yml` 的 `mega2` 声明 `depends_on: mega2-data-migrate: condition: service_completed_successfully`
-- [ ] 两服务的 `/var/lib/mega2` 挂载均唯一指向同一 `mega2-data` 命名卷
-- [ ] 对混合属主夹具连续执行两轮后，各条目元数据与预设结果表完全相符
+- [x] `docker/docker-compose.test.yml` 的 `mega2-data-migrate` 使用 `image: redis:8.10.1-alpine3.23`
+- [x] `mega2-data-migrate` 使用 `pull_policy: missing`
+- [x] `mega2-data-migrate` 的 profiles 精确等于 `["app"]`
+- [x] `docker/docker-compose.test.yml` 的 `mega2-data-migrate` 设置 `user: "0:0"`
+- [x] `docker/docker-compose.test.yml` 的 `mega2-data-migrate` 执行 `find /var/lib/mega2 -user 0 -exec chown -h 10001:10001 {} +`
+- [x] `docker/docker-compose.test.yml` 的 `mega2` 声明 `depends_on: mega2-data-migrate: condition: service_completed_successfully`
+- [x] 两服务的 `/var/lib/mega2` 挂载均唯一指向同一 `mega2-data` 命名卷
+- [x] 对混合属主夹具连续执行两轮后，各条目元数据与预设结果表完全相符
 
 **Verification:**
 
-- [ ] `docker compose -f docker/docker-compose.test.yml --profile app config -q`
-- [ ] 核对 `docker/docker-compose.test.yml` 渲染配置中 `mega2-data-migrate` 镜像与 `user: "0:0"`：
+- [x] `docker compose -f docker/docker-compose.test.yml --profile app config -q`
+- [x] 核对 `docker/docker-compose.test.yml` 渲染配置中 `mega2-data-migrate` 镜像与 `user: "0:0"`：
 
 ```bash
 set -euo pipefail
@@ -7830,7 +7831,7 @@ print("KRD43_USER_IMAGE_OK")
 PY
 ```
 
-- [ ] 核对 `docker/docker-compose.test.yml` 渲染配置中 `mega2-data-migrate` 执行 `find /var/lib/mega2 -user 0 -exec chown -h 10001:10001 {} +`：
+- [x] 核对 `docker/docker-compose.test.yml` 渲染配置中 `mega2-data-migrate` 执行 `find /var/lib/mega2 -user 0 -exec chown -h 10001:10001 {} +`：
 
 ```bash
 set -euo pipefail
@@ -7848,7 +7849,7 @@ print("KRD43_CHOWN_CMD_OK")
 PY
 ```
 
-- [ ] 核对 `docker/docker-compose.test.yml` 渲染配置中 `mega2.depends_on` 等待 `mega2-data-migrate` 成功完成：
+- [x] 核对 `docker/docker-compose.test.yml` 渲染配置中 `mega2.depends_on` 等待 `mega2-data-migrate` 成功完成：
 
 ```bash
 set -euo pipefail
@@ -7865,7 +7866,7 @@ print("KRD43_DEPENDS_ON_OK")
 PY
 ```
 
-- [ ] 验证实际命名卷映射，并用替换为空卷的反例证明拒绝。
+- [x] 验证实际命名卷映射，并用替换为空卷的反例证明拒绝。
 
 ```bash
 set -euo pipefail
@@ -7885,7 +7886,7 @@ for v in bad["mega2-data-migrate"]["volumes"]:
 if shared(bad):sys.exit("wrong volume accepted")'
 ```
 
-- [ ] `bash tests/k8s_test_volume.sh` 比较第一轮、第二轮与参考清单，含非目标属主、挂载外的符号链接目标与旧文件内容负控，任何不一致退出非零。
+- [x] `bash tests/k8s_test_volume.sh` 比较第一轮、第二轮与参考清单，含非目标属主、挂载外的符号链接目标与旧文件内容负控，任何不一致退出非零。
 
 
 **Dependencies:** `KRD-25`
@@ -34476,6 +34477,11 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-43（2026-12-19 03:25:23 UTC，`CARD_BASE=0b92ecfc7c9017abc9c6dd23a5a5b134ee3ae17c`）。已核对 KRD-25 父链、签名头与末尾 DCO，回填其 SHA。8 AC、6 VER 通过。docker/docker-compose.test.yml 的 app profile 渲染通过，默认服务列表不含卷迁移。工具镜像固定为栈内 Redis 8.10.1-alpine3.23，拉取策略 missing，0:0、/bin/sh、BusyBox -user 0 和 chown -h，应用依赖成功退出，唯一同源读写卷通过，替换异卷的反例被拒绝。额外比对 app + web 的构建集合与对端 scripts/e2e-live-stack.sh 四项相同。双语部署指南 `2.3 同步边界与恢复限制。
+bash tests/k8s_test_volume.sh 用 Docker 生成并打标的两个独占卷运行实际迁移服务两轮。初始清单和两轮完整结果均与预设 UID/GID、模式、链接目标、文件 SHA-256 一致。原 root 密钥改为 10001:10001 且保持 600，21001:21002 文件与挂载范围外的 root 目标不变，改写旧文件内容的反例被识别。脚本不建宿主临时目录。额外独立子进程在卷清单查询、实际创建卷及 Compose 短任务后丢失响应，退出分别为 1、1、1，任务创建后 TERM 退出 143。未生成成功回执，逐次容器、卷、网络与哨兵清单相同。确认标签后释放对照卷，复扫无本轮残留。nightly fmt、全目标全特性 clippy、cargo build、两仓静态和链接检查通过。
+故障复现入口为独立子进程在 PATH 前置 docker 包装器，分别令首次 volume ls 返回 91、真实 volume create 后吞响应返回 92、真实 compose run -d 后吞响应返回 93 或通知父进程 TERM，再执行 bash tests/k8s_test_volume.sh。
+Codex 具名处置 ER-05 两项 P2。P2-1 对本机 arm64 的 redis:8.10.1-alpine3.23（ef216d85ec44）复核 Config.Volumes 为 null，隔离 docker create 后 Mounts 为空，按 ID 删除后卷清单相同。接受其他平台镜像若声明 /data 可能留下独立匿名卷的风险，不挂载测试 Redis 服务的数据。P2-2 具名接受 docs/refactoring/test-infra.md 第 140、282 行登记滞后，此路径不在已双审两仓写集内，正式登记留待写集另审。现将受审服务记录归档于本卡。mega2-data-migrate 为 app 专用一次性 BusyBox 作业，无端口、凭据、额外构建和外部网络，network_mode none 与 networks.default 互斥。使用镜像工作目录及绝对路径的 mega2-data 命名卷，不依赖运行中服务，退出成功取代常驻健康检查。mega2 同时要求它成功及 postgres、redis 健康。沿用 Linux 与 macOS Docker 测试目标，实测为 macOS OrbStack，未声称 Windows。无独立 CI 入口。隔离项目正常或失败后按归属回收临时容器及卷并复扫，保留未知和非本次资源。 本卡 SHA 由后续提交回填。
+
 KRD-25（2026-12-19 03:12:00 UTC，`CARD_BASE=7ee23cb3c040d89478c6650844ba7a4754123b4e`）。已核对 KRD-32 父链、签名头与末尾 DCO，回填其 SHA。EX-04 按用户增量批准和 R73 双审执行，14 AC、V01–84 逐项输出并与有序清单比对，无缺号、重复。Linux MegaUI 渲染核对迁移命令、依赖、profile 和 host，按 M60-01 先要求两端 DB 与 Redis 均非空再比较，不输出连接串。显式域及存量开关探针证实共享环境，V83 镜像、V84 拉取策略分别核验三服务默认及覆盖，KRD32 原始标签、ID 和 789 个构建输入复核一致。
 两枚历史摘要分别执行两轮混合卷迁移，核实非 root 目标 21001:21002 和内容保留、有效与悬空链接自身均变为 10001:10001。按 KRD-29 已登记的夹具修正，两次写入均用 /project，读回同路径且不指定 ref。取模板命令在隔离网络上用同一临时 PG 库与 Redis 割接和启动，未绑定 Linux 宿主端口。旧租约清空后无上界拒绝退出 1 且无版本键。按历史提交与四方时钟上界恢复，v2、UUID 与回执一致，健康复检不改高水位。两版候选 /readyz 200，数据库 ID 一致，密钥摘要不变、10001/600，原对象标志为真且字节匹配，最早新提交时间超过上界。
 准入负控在建目录后 PG 查询失败退出 1，建库响应丢失 92、立即 TERM 130，Redis 与旧服务创建后丢失响应各 93，项目卷查询失败 1、Compose 创建后丢失响应 95。逐轮哨兵库和前后清单一致，临时目录与项目无残留，专用 PG、RustFS、网络和匿名卷已删除。短任务复用 KRD-32 已核验的碰撞与响应丢失门，两段轮询与 KRD-29 挂起和短体负控字节一致。
@@ -34905,8 +34911,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-58` | `in-progress` / `locally-accepted` | `e2579df669532aa1247b53972624b62624d31948` | PASS (exit=0): checks 4/4; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:7b08e686a6562256f94a94c18f1aef448116d1531aba105ea0e2c212a04b0ca7 | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md | 继承 `KRD-17` |
 | `KRD-29` | `in-progress` / `locally-accepted` | `37db5348967dc5e5eeebe6d8fe4198ec6582ba1f` | PASS (exit=0): checks 57/57; tests 1/1; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:57f51ea0596d4854be8f267089efb8c460dcc9300c529419edf927aac01edebd | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-32` | `in-progress` / `locally-accepted` | `7ee23cb3c040d89478c6650844ba7a4754123b4e` | PASS (exit=0): checks 48/48; tests 1/1; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:e06481eb7692048574e80b52c8048c29dbce773c9763fdf3af5204899db9b807 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-25` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 84/84; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:e7401c5ccfffb50930361022a9c43245f849da4e13a7a491415d887207db10fb | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-43` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-25` | `in-progress` / `locally-accepted` | `0b92ecfc7c9017abc9c6dd23a5a5b134ee3ae17c` | PASS (exit=0): checks 84/84; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:e7401c5ccfffb50930361022a9c43245f849da4e13a7a491415d887207db10fb | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
+| `KRD-43` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 6/6; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:7609f76dd2d145745aef14431cf2e433638e59d196f3e273c9008293cf95c29b | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-47` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
 | `KRD-33` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-53` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
