@@ -55,7 +55,7 @@ For explicit recovery, set `MEGA2_DEPLOY_RECOVER_THROUGH_MS="$THROUGH_MS"` **onl
 
 The evaluation stack ships in two platform variants; both pull the **official release image from Docker Hub**, `genedna/mega2:latest` (`pull_policy: always`) — no source build. Components: mega2 + Postgres + Redis + RustFS + `rustfs-init` (creates the `mega2` bucket automatically); mega2 initializes the empty Monorepo during service startup, so **no** `service init` bootstrap is needed.
 
-- [`macos-orbstack-storage-only-compose.yml`](../macos-orbstack-storage-only-compose.yml) — macOS with OrbStack. Uses OrbStack's `*.orb.local` DNS so that the RustFS endpoint (`http://mega2-rustfs.orb.local:9000`) resolves both on the host and inside containers.
+- [`macos-orbstack-storage-only-compose.yml`](../macos-orbstack-storage-only-compose.yml) — macOS with OrbStack. Containers reach RustFS at `http://rustfs:9000` through Compose DNS. Presigned download URLs use `http://mega2-rustfs.orb.local:9000`. Verify that this name resolves on the host.
 - [`linux-storage-only-compose.yml`](../linux-storage-only-compose.yml) — Linux Docker. Publishes Postgres/Redis/RustFS on the host loopback and runs mega2 with `network_mode: host`, so `http://127.0.0.1:29000` is reachable from both sides.
 
 The two variants exist because artifact **presigned URLs** carry the object-storage endpoint host in their SigV4 signature: one address must serve both the mega2 process (SDK + presigning) and clients on the host (direct blob download), and each platform provides a different mechanism for that shared name.
@@ -153,7 +153,7 @@ Compare the database ID and generation in the receipt with Redis. Keep writers o
 
 ### OrbStack volume migration and cutover
 
-For the OrbStack MegaUI stack, run these commands from the original deployment directory. For standalone templates, use the download directory or the installer’s project directory. No checkout is required. Pin `MEGA2_IMAGE` to the release digest and back up the volume, database and Redis before upgrading. For every command reuse the original project name (`-p`), `--project-directory`, all `-f` files in order, including installer overrides, and the same environment. Check the volume name and endpoints locally with `--profile upgrade config` so you do not mistake a new empty volume for the old one. Keep rendered secrets private.
+For either OrbStack stack, run these commands from the original deployment directory. For standalone templates, use the download directory or the installer’s project directory. No checkout is required. Pin `MEGA2_IMAGE` to the release digest and back up the volume, database and Redis before upgrading. For every command reuse the original project name (`-p`), `--project-directory`, all `-f` files in order, including installer overrides, and the same environment. Check the volume name and endpoints locally with `--profile upgrade config` so you do not mistake a new empty volume for the old one. Keep rendered secrets private.
 
 Stop all writers and ID issuers. Follow [Redis AOF](#redis-aof) and [Snowflake ID allocation](#snowflake-id-allocation) to verify persistence and audit ID history. For existing deployments export `MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true` before cutover and startup. `mega2` and `mega2-snowflake-cutover` share the default Compose network and connect to `postgres` and `redis` by service name. Both services reference `x-mega2-env: &mega2-env` via `*mega2-env` to share PostgreSQL and Redis endpoints and `MEGA_SNOWFLAKE_DOMAIN`. Preserve the original domain identifier and logical database.
 
@@ -162,6 +162,8 @@ Stop all writers and ID issuers. Follow [Redis AOF](#redis-aof) and [Snowflake I
 ```sh
 find /var/lib/mega2 -uid 0 -exec chown -h 10001:10001 {} +
 ```
+
+Use only the subsection for your original stack. Both templates use the container name `mega2-rustfs` and host port 9000, so run only one stack at a time.
 
 #### MegaUI
 
@@ -186,6 +188,33 @@ docker compose -f macos-orbstack-megaui-compose.yml --profile upgrade run --rm -
 ```bash
 # Join generation
 docker compose -f macos-orbstack-megaui-compose.yml --profile upgrade run --rm --no-deps mega2-snowflake-cutover service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS" --join-snowflake-generation "$GENERATION"
+```
+
+Compare the database ID and generation in the receipt with Redis. Keep writers offline on any mismatch. After verification start the application, check `/readyz` and read back an existing object.
+
+#### Storage only
+
+With writers offline, migrate the volume.
+
+```bash
+docker compose -f macos-orbstack-storage-only-compose.yml --profile upgrade run --rm --no-deps mega2-data-migrate
+```
+
+Check that PostgreSQL and Redis are healthy. **Choose only one** of the three cutover commands below. Obtain `THROUGH_MS` from the audit and `GENERATION` from the first database's cutover receipt for this generation.
+
+```bash
+# Zero history
+docker compose -f macos-orbstack-storage-only-compose.yml --profile upgrade run --rm --no-deps mega2-snowflake-cutover
+```
+
+```bash
+# With history
+docker compose -f macos-orbstack-storage-only-compose.yml --profile upgrade run --rm --no-deps mega2-snowflake-cutover service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS"
+```
+
+```bash
+# Join generation
+docker compose -f macos-orbstack-storage-only-compose.yml --profile upgrade run --rm --no-deps mega2-snowflake-cutover service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS" --join-snowflake-generation "$GENERATION"
 ```
 
 Compare the database ID and generation in the receipt with Redis. Keep writers offline on any mismatch. After verification start the application, check `/readyz` and read back an existing object.

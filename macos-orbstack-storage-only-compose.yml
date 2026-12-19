@@ -1,7 +1,7 @@
 # mega2 local evaluation stack — macOS (OrbStack) variant.
 #
-# Prerequisite: OrbStack (provides `*.orb.local` DNS on the host and inside
-# containers). On Linux Docker use `linux-storage-only-compose.yml` instead.
+# Prerequisite: OrbStack (provides `*.orb.local` DNS on the host).
+# On Linux Docker use `linux-storage-only-compose.yml` instead.
 #
 # Quick start:
 #   docker compose -f macos-orbstack-storage-only-compose.yml up -d --wait
@@ -14,8 +14,7 @@
 #   Mega2 API / Git Smart HTTP: http://127.0.0.1:9000
 #   OpenAPI document:           http://127.0.0.1:9000/api/openapi.json
 #   RustFS S3 endpoint:         http://mega2-rustfs.orb.local:9000
-#   (artifact presigned URLs point here; OrbStack DNS resolves it both on the
-#   host and inside containers, so host clients can download blobs directly)
+#   (Host clients use this address for presigned downloads. Containers use rustfs.)
 #
 # Observe or stop the stack:
 #   docker compose -f macos-orbstack-storage-only-compose.yml logs -f mega2
@@ -33,7 +32,7 @@
 #
 # mega2 本机试用环境 — macOS（OrbStack）版本。
 #
-# 前置需求：OrbStack（在宿主机与容器内都提供 `*.orb.local` DNS）。
+# 前置需求：OrbStack（在宿主机上提供 `*.orb.local` DNS）。
 # Linux Docker 请改用 `linux-storage-only-compose.yml`。
 #
 # 快速启动：
@@ -47,8 +46,7 @@
 #   Mega2 API / Git Smart HTTP: http://127.0.0.1:9000
 #   OpenAPI document:           http://127.0.0.1:9000/api/openapi.json
 #   RustFS S3 endpoint:         http://mega2-rustfs.orb.local:9000
-#   （artifact 预签名 URL 指向这里；OrbStack DNS 在宿主机与容器内都能解析
-#   该名称，宿主机客户端因此能直连对象存储下载 blob）
+#   （宿主机通过此地址下载预签名对象，容器内使用 Compose 服务名 rustfs。）
 #
 # 查看日志或停止服务：
 #   docker compose -f macos-orbstack-storage-only-compose.yml logs -f mega2
@@ -70,6 +68,32 @@ x-mega-gateway:
     git: 9443
     objects: 10443
     ssh: 2222
+
+x-mega2-env: &mega2-env
+  MEGA_BASE_DIR: /var/lib/mega2
+  MEGA_DATABASE__DB_TYPE: postgres
+  MEGA_DATABASE__DB_URL: postgres://mega2:mega2_local_password@postgres:5432/mega2
+  MEGA_DATABASE__MIN_CONNECTION: 1
+  MEGA_REDIS__URL: redis://redis:6379
+  MEGA_MONOREPO__PUSH_POLICY: trunk
+  MEGA_CEDAR__ENFORCEMENT: "off"
+  MEGA_GIT__ANONYMOUS_ACCESS: "true"
+  MEGA_GIT__PUSH_AUTH: none
+  MEGA_GIT__SSH_RECEIVE_PACK: "false"
+  MEGA_OBJECT_STORAGE__STORAGE_TYPE: s3compatible
+  MEGA_OBJECT_STORAGE__S3__REGION: us-east-1
+  MEGA_OBJECT_STORAGE__S3__BUCKET: mega2
+  MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID: rustfs
+  MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY: rustfs_secret
+  # Use Compose DNS for service traffic and the host address for presigned downloads.
+  MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL: http://rustfs:9000
+  MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL: http://mega2-rustfs.orb.local:9000
+  # OCI Distribution surface (/v2): storage-only morphology + this switch.
+  MEGA_OCI__ENABLED: "true"
+  MEGA_ARTIFACTS__ENABLED: ${MEGA_ARTIFACTS__ENABLED:-true}
+  MEGA_LOG__PRINT_STD: "true"
+  MEGA_SNOWFLAKE_DOMAIN: ${MEGA_SNOWFLAKE_DOMAIN:-}
+  MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER: ${MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER-false}
 
 services:
   postgres:
@@ -107,9 +131,7 @@ services:
 
   rustfs:
     image: rustfs/rustfs:1.0.7@sha256:69bd3c4d8d79b74723bfd68c9fbd9085155d4d4b44a5a136d87502f3075cc68c
-    # Fixed container name → stable OrbStack DNS name `mega2-rustfs.orb.local`,
-    # which resolves both on the host and inside containers. Artifact presigned
-    # URLs carry this host in their SigV4 signature, so one name must serve both.
+    # Keep the OrbStack host name stable for presigned URLs.
     container_name: mega2-rustfs
     environment:
       RUSTFS_VOLUMES: /data
@@ -146,40 +168,37 @@ services:
       retries: 20
       start_period: 3s
 
+  mega2-data-migrate:
+    image: ${MEGA2_IMAGE:-genedna/mega2:latest}
+    pull_policy: ${MEGA2_PULL_POLICY:-always}
+    user: "0:0"
+    network_mode: none
+    entrypoint: ["/bin/sh"]
+    command: ["-ec", "find /var/lib/mega2 -uid 0 -exec chown -h 10001:10001 {} +"]
+    volumes:
+      - mega2-data:/var/lib/mega2
+
+  mega2-snowflake-cutover:
+    image: ${MEGA2_IMAGE:-genedna/mega2:latest}
+    pull_policy: ${MEGA2_PULL_POLICY:-always}
+    profiles: ["upgrade"]
+    user: "10001:10001"
+    environment: *mega2-env
+    command: ["service", "migrate", "--confirm-snowflake-cutover"]
+
   mega2:
-    image: genedna/mega2:latest
-    pull_policy: always
+    image: ${MEGA2_IMAGE:-genedna/mega2:latest}
+    pull_policy: ${MEGA2_PULL_POLICY:-always}
     depends_on:
+      mega2-data-migrate:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
       rustfs-init:
         condition: service_healthy
-    environment:
-      MEGA_BASE_DIR: /var/lib/mega2
-      MEGA_DATABASE__DB_TYPE: postgres
-      MEGA_DATABASE__DB_URL: postgres://mega2:mega2_local_password@postgres:5432/mega2
-      MEGA_DATABASE__MIN_CONNECTION: 1
-      MEGA_REDIS__URL: redis://redis:6379
-      MEGA_MONOREPO__PUSH_POLICY: trunk
-      MEGA_CEDAR__ENFORCEMENT: "off"
-      MEGA_GIT__ANONYMOUS_ACCESS: "true"
-      MEGA_GIT__PUSH_AUTH: none
-      MEGA_GIT__SSH_RECEIVE_PACK: "false"
-      MEGA_OBJECT_STORAGE__STORAGE_TYPE: s3compatible
-      MEGA_OBJECT_STORAGE__S3__REGION: us-east-1
-      MEGA_OBJECT_STORAGE__S3__BUCKET: mega2
-      MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID: rustfs
-      MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY: rustfs_secret
-      # OrbStack DNS name: reachable from host clients (presigned URL download)
-      # and from this container (SDK + presigning) alike. Linux has no such
-      # DNS — see linux-storage-only-compose.yml for the host-networking approach.
-      MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL: http://mega2-rustfs.orb.local:9000
-      # OCI Distribution surface (/v2): storage-only morphology + this switch.
-      MEGA_OCI__ENABLED: "true"
-      MEGA_ARTIFACTS__ENABLED: ${MEGA_ARTIFACTS__ENABLED:-true}
-      MEGA_LOG__PRINT_STD: "true"
+    environment: *mega2-env
     command: ["service", "http", "--host", "0.0.0.0", "-p", "8000"]
     volumes:
       - mega2-data:/var/lib/mega2

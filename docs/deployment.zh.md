@@ -55,7 +55,7 @@ mega2 是面向 Agent 的第二代 Mega 引擎，其 Monorepo 服务是核心能
 
 评估栈按平台提供两个变体；两者都从 **Docker Hub 拉取正式发布镜像** `genedna/mega2:latest`（`pull_policy: always`），不构建源码。组件：mega2 + Postgres + Redis + RustFS + `rustfs-init`（自动建 `mega2` 桶）；mega2 在服务启动时自动初始化空 Monorepo，**不需要** `service init` bootstrap。
 
-- [`macos-orbstack-storage-only-compose.yml`](../macos-orbstack-storage-only-compose.yml)——macOS + OrbStack。利用 OrbStack 的 `*.orb.local` DNS，让 RustFS endpoint（`http://mega2-rustfs.orb.local:9000`）在宿主机与容器内都能解析。
+- [`macos-orbstack-storage-only-compose.yml`](../macos-orbstack-storage-only-compose.yml)——macOS + OrbStack。容器通过 Compose 服务名 `http://rustfs:9000` 访问 RustFS。宿主机下载使用的预签名 URL 保留 `http://mega2-rustfs.orb.local:9000`，请确认宿主机能解析该名称。
 - [`linux-storage-only-compose.yml`](../linux-storage-only-compose.yml)——Linux Docker。把 Postgres/Redis/RustFS 发布到宿主机回环，并让 mega2 以 `network_mode: host` 运行，使 `http://127.0.0.1:29000` 对两侧都可达。
 
 之所以分两个变体，是因为 artifact **预签名 URL** 的 host 参与 SigV4 签名：同一个地址必须同时服务 mega2 进程（SDK + 签名）与宿主机客户端（直连下载 blob），而两个平台提供这一共享名称的机制不同。
@@ -153,7 +153,7 @@ docker compose -f linux-storage-only-compose.yml --profile upgrade run --rm --no
 
 ### OrbStack 卷迁移与割接
 
-以下示例适用于 OrbStack MegaUI 栈。请在原栈的启动目录执行。使用独立下载的模板时，进入原下载目录或安装器的项目目录，无需检出仓库。升级前固定 `MEGA2_IMAGE` 的发布摘要，备份数据卷、数据库和 Redis。每条命令都要沿用原栈的项目名 `-p`、`--project-directory`、按原顺序排列的全部 `-f` 文件和环境变量，安装向导生成的覆盖文件也要带上。先用 `--profile upgrade config` 在本机核对卷名与端点，避免把新建的空卷误当作旧数据。不要公开渲染后的密钥。
+以下示例适用于 OrbStack MegaUI 栈和纯存储栈。请在原栈的启动目录执行。使用独立下载的模板时，进入原下载目录或安装器的项目目录，无需检出仓库。升级前固定 `MEGA2_IMAGE` 的发布摘要，备份数据卷、数据库和 Redis。每条命令都要沿用原栈的项目名 `-p`、`--project-directory`、按原顺序排列的全部 `-f` 文件和环境变量，安装向导生成的覆盖文件也要带上。先用 `--profile upgrade config` 在本机核对卷名与端点，避免把新建的空卷误当作旧数据。不要公开渲染后的密钥。
 
 停止所有写入和发号进程，按 [Redis AOF](#redis-aof) 和 [Snowflake 发号进程](#snowflake-发号进程) 完成持久化检查与历史审计。存量环境须在割接和启动前导出 `MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true`。`mega2` 和 `mega2-snowflake-cutover` 使用同一个 Compose 默认网络，通过服务名 `postgres` 和 `redis` 访问依赖。两服务通过 `*mega2-env` 引用 `x-mega2-env: &mega2-env`，共享 PostgreSQL 与 Redis 端点和 `MEGA_SNOWFLAKE_DOMAIN`。保留原域名标识和逻辑库。
 
@@ -162,6 +162,8 @@ docker compose -f linux-storage-only-compose.yml --profile upgrade run --rm --no
 ```sh
 find /var/lib/mega2 -uid 0 -exec chown -h 10001:10001 {} +
 ```
+
+只执行原栈对应的小节。两套模板共用容器名 `mega2-rustfs` 和宿主端口 9000，不能同时启动。
 
 #### MegaUI
 
@@ -186,6 +188,33 @@ docker compose -f macos-orbstack-megaui-compose.yml --profile upgrade run --rm -
 ```bash
 # 同代加入
 docker compose -f macos-orbstack-megaui-compose.yml --profile upgrade run --rm --no-deps mega2-snowflake-cutover service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS" --join-snowflake-generation "$GENERATION"
+```
+
+核对回执中的数据库 ID、代号和 Redis 记录。任一不符就保持停机。核对成功后再启动应用，检查 `/readyz` 和已有对象的读回结果。
+
+#### 纯存储
+
+停写后执行卷迁移。
+
+```bash
+docker compose -f macos-orbstack-storage-only-compose.yml --profile upgrade run --rm --no-deps mega2-data-migrate
+```
+
+确认 PostgreSQL 和 Redis 健康，再从下方三种割接方式中**只选一种**。`THROUGH_MS` 必须来自审计，`GENERATION` 必须来自同代首库的割接回执。
+
+```bash
+# 零历史
+docker compose -f macos-orbstack-storage-only-compose.yml --profile upgrade run --rm --no-deps mega2-snowflake-cutover
+```
+
+```bash
+# 有历史
+docker compose -f macos-orbstack-storage-only-compose.yml --profile upgrade run --rm --no-deps mega2-snowflake-cutover service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS"
+```
+
+```bash
+# 同代加入
+docker compose -f macos-orbstack-storage-only-compose.yml --profile upgrade run --rm --no-deps mega2-snowflake-cutover service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS" --join-snowflake-generation "$GENERATION"
 ```
 
 核对回执中的数据库 ID、代号和 Redis 记录。任一不符就保持停机。核对成功后再启动应用，检查 `/readyz` 和已有对象的读回结果。
