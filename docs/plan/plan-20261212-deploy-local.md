@@ -18974,7 +18974,7 @@ PY`
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / （空）
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 依 `G-01`/`G-09` 自 `DL-04` 拆出独立行为轴，在 `scripts/deploy_local/py/options_schema.py`、`app.py` 与 `sh_00_base.sh` 收紧 CLI 分发边界与输出脱敏契约：严格拒绝任何未注册子命令与未知参数，**并为分阶段生命周期子命令建立中央 `*_NOT_YET_ENABLED` Fail-Closed 门控注册表（完整安装 `ADR-DL-07(-1)` 全部 13 个机器错误码：`REVERSIBLE_WRITE_NOT_YET_ENABLED` [`DL-128`]、`BACKUP_NOT_YET_ENABLED` [`DL-131`]、`BACKUP_VERIFY_NOT_YET_ENABLED` [`DL-115`]、`RESTORE_NOT_YET_ENABLED` [`DL-136`]、`UPDATE_CHECK_NOT_YET_ENABLED` [`DL-32`]、`UPDATE_NOT_YET_ENABLED` [`DL-77`]、`MIGRATE_UNFREEZE_NOT_YET_ENABLED` [`DL-93`]、`MIGRATE_EXPORT_NOT_YET_ENABLED` [`DL-114` `--intent=drill`；`--intent=cutover` 于 `DL-114..DL-97` 切换走 `MIGRATE_CUTOVER_NOT_YET_ENABLED`]、`MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED` [`DL-94`]、`MIGRATE_DRILL_NOT_YET_ENABLED` [`DL-95`]、`MIGRATE_TARGET_NOT_YET_ENABLED` [`DL-112`]、`MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED` [`DL-112`]、`MIGRATE_CUTOVER_NOT_YET_ENABLED` [`DL-154`]，同时在单测中以可注入阶段配置参数保持初始 13 门全阻断单测在后续版本继续有效、而实机集成测试则按当期发布阶段动态校验已解锁与尚闭锁门控）**；正式在 CLI 分发器解析 `--accept-image-drift`（兼容后续 `DL-104` `UNPINNED_SERVICE_DRIFT` 前置开关）；确保 `--print-config`/`config show` 将全部 `secret=True` 字段脱敏为 `"<redacted>"`；完整收录 `usage()` 列出的全部 19 个用户兼容环境变量至 Schema `aliases`（含标记 `MEGA2_TEST_PASSWORD` 为 `secret=True`，并将原 `deploy-local.sh` `MEGA2_OCI_MAX_LAYER_SIZE` / `oci.max_layer_size` 文本别名明确规范化迁移对接至 `DL-44` `oci.max_upload_chunk_bytes`）并确保未覆盖时 `paths.secrets_dir` 自动解析为 `$DEPLOY_DIR/secrets/$PROJECT`。按 `ER-06` 同卡同步 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)。
 
@@ -18992,22 +18992,22 @@ PY`
 
 **Acceptance criteria:**
 
-- [ ] CLI 主入口仅注册当期已交付子命令集合
-- [ ] 向 CLI 主入口传入未注册子命令时立即返回非零退出码
-- [ ] 阶段性未闭环子命令未满足开放前提时中央注册表返回该入口登记的单一 `*_NOT_YET_ENABLED` 错码
-- [ ] 配置加载器对违反 Schema 的输入一律于写盘前返回非零拒绝
-- [ ] `--print-config` 对全部 `secret=True` 键一律统一输出 `<redacted>`
-- [ ] 通过外部环境变量传入测试账户口令时套用敏感键同一脱敏等级
-- [ ] 兼容适配器完整映射全部 `19` 个既有 `usage()` 用户环境变量至对应 Schema 键
-- [ ] 未传递废弃参数时保持传统向导调用界面 100% 兼容
-- [ ] （ER-06 强制门，不计入 AC 上限）同卡成对更新 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)，登记 CLI 未注册子命令阻断规则、中央全 13 项 `*_NOT_YET_ENABLED` 分期门控机制、`--accept-image-drift` 参数注册、秘密脱敏规则及 19 个兼容环境变量全集映射表（含 `MEGA2_TEST_PASSWORD` 及 `oci.max_layer_size -> oci.max_upload_chunk_bytes` 别名过渡说明）
+- [x] CLI 主入口仅注册当期已交付子命令集合
+- [x] 向 CLI 主入口传入未注册子命令时立即返回非零退出码
+- [x] 阶段性未闭环子命令未满足开放前提时中央注册表返回该入口登记的单一 `*_NOT_YET_ENABLED` 错码
+- [x] 配置加载器对违反 Schema 的输入一律于写盘前返回非零拒绝
+- [x] `--print-config` 对全部 `secret=True` 键一律统一输出 `<redacted>`
+- [x] 通过外部环境变量传入测试账户口令时套用敏感键同一脱敏等级
+- [x] 兼容适配器完整映射全部 `19` 个既有 `usage()` 用户环境变量至对应 Schema 键
+- [x] 未传递废弃参数时保持传统向导调用界面 100% 兼容
+- [x] （ER-06 强制门，不计入 AC 上限）同卡成对更新 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)，登记 CLI 未注册子命令阻断规则、中央全 13 项 `*_NOT_YET_ENABLED` 分期门控机制、`--accept-image-drift` 参数注册、秘密脱敏规则及 19 个兼容环境变量全集映射表（含 `MEGA2_TEST_PASSWORD` 及 `oci.max_layer_size -> oci.max_upload_chunk_bytes` 别名过渡说明）
 
 **Verification:**
 
-- [ ] `python3 -I -B scripts/deploy_local/build.py --write && python3 -I -B scripts/deploy_local/build.py --check`
-- [ ] `bash -n deploy-local.sh`
-- [ ] `./deploy-local.sh --self-test-gateway`
-- [ ] `python3 -I -B - <<'PY'
+- [x] `python3 -I -B scripts/deploy_local/build.py --write && python3 -I -B scripts/deploy_local/build.py --check`
+- [x] `bash -n deploy-local.sh`
+- [x] `./deploy-local.sh --self-test-gateway`
+- [x] `python3 -I -B - <<'PY'
 import json, os, pathlib, re, subprocess
 env = os.environ.copy()
 env.update({"MEGA2_DEPLOY_LANG": "en", "MEGA2_DEPLOY_DIR": "/tmp/m2-test", "MEGA2_DEPLOY_PULL_POLICY": "missing", "MEGA2_OCI_MAX_LAYER_SIZE": "64M"})
@@ -19027,8 +19027,8 @@ assert d["provenance"]["images.pull_policy"] == "env" and getv("images.pull_poli
 oci_k = "oci.max_upload_chunk_bytes" if "oci.max_upload_chunk_bytes" in d["provenance"] else "oci.max_layer_size"
 assert d["provenance"][oci_k] == "env" and str(getv(oci_k)) in ("64M", "67108864") and d["paths"]["secrets_dir"] == "/tmp/m2-test/secrets/mega2"
 PY`
-- [ ] `python3 -I -B -m unittest discover -s scripts/tests -p 'test_*.py' -k '*.test_dl42_*'`（本卡 `*.test_dl42_*` 用例，含 (new) `scripts/tests/test_cli_aliases_and_redaction.py`）
-- [ ] 执行 `<LargeFile>`-安全搬迁感知 Python `libra show` + `difflib.SequenceMatcher`（`autojunk=False`）+ `ast` 别名增量及新文件静态零跳过守卫：
+- [x] `python3 -I -B -m unittest discover -s scripts/tests -p 'test_*.py' -k '*.test_dl42_*'`（本卡 `*.test_dl42_*` 用例，含 (new) `scripts/tests/test_cli_aliases_and_redaction.py`）
+- [x] 执行 `<LargeFile>`-安全搬迁感知 Python `libra show` + `difflib.SequenceMatcher`（`autojunk=False`）+ `ast` 别名增量及新文件静态零跳过守卫：
   ```bash
   python3 -I -B - <<'PY'
   import ast, difflib, os, pathlib, re, subprocess
@@ -451889,7 +451889,8 @@ revoke_history 留存只由 DL-151 验收。活动状态的干净退出仍由本
 | `DL-01` | `in-progress` / `locally-accepted` | `f132e1082af2372eb84f562a10bc77403dcd00f1` | `27f152b4c9670c64ec7950cf95133c3e669e60f4` | PASS: IG-2+IG-4+unittest+strict-engine rc=0 tests=31/31 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_deploy_local_wizard.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/test/install-integration-test.md,docs/test/install-integration-test.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
 | `DL-02` | `in-progress` / `locally-accepted` | `b38b81bda1855561a3085e6ec685091d928baac2` | `f132e1082af2372eb84f562a10bc77403dcd00f1` | PASS: IG-2+IG-3-dl02+IG-4+unittest+strict-engine rc=0 tests=44/44 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_deploy_local_wizard.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | N/A（纯内部启动隔离重构） | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
 | `DL-03` | `in-progress` / `locally-accepted` | `71eff768bb83d52f87c43d727d4237d90d8a362c` | `b38b81bda1855561a3085e6ec685091d928baac2` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=53/53 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_build_determinism.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=AGENTS.md,docs/contributing.md,docs/contributing.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
-| `DL-04` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `71eff768bb83d52f87c43d727d4237d90d8a362c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=82/82 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_options_schema.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-04` | `in-progress` / `locally-accepted` | `907e64e8b0bb4589d2a16807d9903c4b1540619a` | `71eff768bb83d52f87c43d727d4237d90d8a362c` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=82/82 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_options_schema.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
+| `DL-42` | `in-progress` / `locally-accepted` | `SELF-COMMIT` | `907e64e8b0bb4589d2a16807d9903c4b1540619a` | PASS: IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine rc=0 tests=102/102 failed=0 errors=0 skipped=0 new_tests=scripts/tests/test_cli_aliases_and_redaction.py | PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0 | PASS: ER-06 docs=docs/deployment.md,docs/deployment.zh.md links=ok synced rc=0 | PENDING: G-12-deferred awaiting=DL-165 rc=0 |
 | `DL-01..DL-170` | `pending` / （空） | 待执行 | 待冻结 | 待运行（须符合 `DL-31 VER6` 逐卡封闭结构白名单；**`SELF-COMMIT` 过渡自检态必含 `PENDING: <PRE_GATES> rc=0 ... skipped=0 VER6=pending-self`［禁 `PASS:` 及门内 `VER6`］**；已提交态用 `PASS:`/`OK:`/`VERIFIED:` + 完整计数 + `rc=0`：`DL-01` `DL01_GATES`；`DL-02` `DL02_GATES`；125 impl `DL03_GATES` + 精确 `new_tests=`；`DL-167` `READINESS_PRE_GATES`/`READINESS_GATES`［`IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine+compat-audit+link-check(+VER6)`，禁 `self-test`］；`DL-165` `RELEASE_PRE_GATES`/`RELEASE_GATES`［`IG-1+IG-2+build.py+IG-3-full+IG-4+unittest+strict-engine+cargo-check+write-set+link-check(+VER6)`，禁 `self-test`］；`DL-168`/`DL-170` `PUB_AUDIT_PRE_GATES`/`PUB_AUDIT_GATES`［`sig-check+tag-check+release-check+cargo-check+write-set+link-check(+VER6)`］；`DL-169` `EV_AUDIT_PRE_GATES`/`EV_AUDIT_GATES`［`workflows-check+sig-check+cargo-check+write-set+link-check(+VER6)`］；`DL-166` `CLOSURE_PRE_GATES`/`CLOSURE_GATES`［`cargo-check+sig-check+write-set+link-check(+VER6)`］；Phase-6 非 `DL-24` `AUDIT_STD_GATES`［`VER6+link-check`］；`DL-24` 推前 `VER6+V10`［`SELF-COMMIT`］/ 终态 `VER6+V10+V11`［`A < B`］） | 待运行（**`DL-01..DL-154`** 推前本地窗标 **`PASS: ER-04 local(fmt+clippy)+C⑤ G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0`**，经 `DL-169` 晋级终态 `done / complete` 标 **`PASS: ER-04 C①③④⑤⑥(inherited=DL-165) G-12-deferred er05=PASS gpgsig=yes dco=yes rc=0`**；**`DL-167`** `SELF-COMMIT` 标 `PENDING: ER-04 C①③④ pending-commit G-12-deferred er05=pending/PASS gpgsig=pending dco=pending rc=0`［终审前 `DL_FINAL_PRECOMMIT=1` 须含 `er05=PASS`］，已提交 `in-progress / locally-accepted` 标 `C①③④⑤ G-12-deferred`，终态标 `C①③④⑤⑥ G-12-deferred`；**`DL-165`** `SELF-COMMIT` 标 `PENDING: ER-04 C①②③④ pending-commit tag=v* megaui_sha=pending-pin/<40-hex> release=pending-push er05=pending/PASS gpgsig=pending dco=pending rc=0`，推后（`DL-168` `in-progress / remote-pending` 与 `DL-169` 晋级 `done / complete`）标 `C①②③④⑤⑥ tag=v* megaui_sha=<40-hex> release=published`；**`DL-168`** 与 **`DL-170`** `SELF-COMMIT` 标 `PENDING: ER-04 C①③④ pending-commit pub-audit er05=pending/PASS gpgsig=pending dco=pending rc=0`，已提交标 `C①③④⑤ pub-audit`，经 `DL-31` 晋级终态标 `C①③④⑤⑥ pub-audit`；**`DL-169`** `SELF-COMMIT` 标 `PENDING: ER-04 C①③④ pending-commit evidence-closure er05=pending/PASS gpgsig=pending dco=pending rc=0`，已提交标 `C①③④⑤ evidence-closure`，经 `DL-31` 晋级终态标 `C①③④⑤⑥ evidence-closure`；**`DL-166`** `SELF-COMMIT` 标 `PENDING: ER-04 C①③④ pending-commit evidence-closure er05=pending/PASS gpgsig=pending dco=pending rc=0`，经 `DL-31` 晋级终态标 `C①③④⑤⑥ evidence-closure`；Phase-6 37 审计卡标 `C①③④⑤⑥ no-release`） | 待按卡同步（精确对应逐卡 `ER-06` 文档；`DL-02` 标 `N/A（…）`；六边界卡与 37 审计卡标三份计划文档） | 待执行（实施过程中按卡实时写入；`DL-01..DL-154` 及 `DL-167` 推前记 `PENDING: G-12-deferred awaiting=DL-165 rc=0`，经 `DL-169` 晋级终态后必含 `G-12-deferred` 加 `DL-165` 共享之精确 **3 份**工作流 run ID `mega2:repository-gates.yml` + `mega2:mono-engine-deploy.yml` + `megaui:ci.yml`；`DL-165` `SELF-COMMIT` 禁填 `remote-pending` 而记 `PENDING: REL-DL-01 workflows=pending-push D-PENDING-SELF conclusion=pending rc=0`，推后于 `DL-168` `in-progress / remote-pending` 阶段记 `PENDING: REL-DL-01 workflows=pending-audit D-PENDING-SELF conclusion=pending rc=0`，由 `DL-169` 回填全部双仓 **5 份**工作流 run ID［禁用 `G-12-deferred`］；`DL-168`、`DL-170` 与 `DL-169` 推前记 `PENDING: G-12-deferred awaiting=DL-166 rc=0`，推后随 `B` 由 `DL-31` 一并回填 `G-12-deferred mega2:repository-gates.yml#<runB> conclusion=success`；`DL-166` 推 `B` 前 `SELF-COMMIT` 禁填 `remote-pending` 而记 `PENDING: closure=DL-166 mega2:repository-gates.yml#D-PENDING-SELF conclusion=pending rc=0`，推后由 `DL-31` 回填 `PASS: ... conclusion=success`；所有 GitHub run ID 均须为纯正整数 `[1-9][0-9]*`［禁 `GH-`］；37 Phase-6 审计卡必含双宿主严格符合正向 `HOST_RUN_ID_RE` 之 ID + `mega2:repository-gates.yml#<run>` 或 `DL-24` `#D-PENDING-SELF`；**严禁 `done / remote-pending` 或 `#D-PENDING-SELF conclusion=success`**） |
 
 ### 平行计划外来提交归因登记表（随磁盘现行 `KRD` 与 `MPA` 动态解析）

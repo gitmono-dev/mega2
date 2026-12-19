@@ -204,10 +204,46 @@ def _build_options():
 
 
 OPTIONS = _build_options()
-SIZE_RE = re.compile(r"^([0-9]+)([kmgt])(?:i?b)?$", re.IGNORECASE)
+SIZE_RE = re.compile(r"^([0-9]+(?:\.[0-9]+)?)\s*(?:([kmgt])(?:i?b)?|(b))?$", re.IGNORECASE)
+ADMIN_RESERVED = 'User::"__anonymous__"'
+TEST_USER_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 EMAIL_RE = re.compile(r"^[^@\s]+@[^@\s]+\.[^@\s]+$")
+TEST_EMAIL_RE = re.compile(r"^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$")
 PROJECT_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]{0,62}$")
 DOMAIN_LABEL_RE = re.compile(r"^[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$")
+
+
+# ---------------------------------------------------------------------------
+# DL-42: the 19 legacy `usage()` environment aliases, their validators and the
+# deprecated key normalization (`oci.max_layer_size` -> `oci.max_upload_chunk_bytes`).
+# ---------------------------------------------------------------------------
+
+LEGACY_ENV_ALIASES = {
+    "MEGA2_DEPLOY_LANG": "ui.lang",
+    "NO_COLOR": "ui.no_color",
+    "MEGA2_COMPOSE_REF": "compose.ref",
+    "MEGA2_COMPOSE_BASE_URL": "compose.base_url",
+    "MEGA2_DEPLOY_DIR": "deployment.deploy_dir",
+    "MEGA2_DEPLOY_PULL_POLICY": "images.pull_policy",
+    "MEGA2_DATA_DIR": "paths.data_dir",
+    "MEGA2_RUSTFS_DIR": "paths.rustfs_dir",
+    "MEGA2_POSTGRES_DIR": "paths.postgres_dir",
+    "MEGA2_REDIS_DIR": "paths.redis_dir",
+    "MEGA2_MEGA2_DATA_DIR": "paths.mega2_data_dir",
+    "MEGA2_TEST_ACCOUNT": "test.account",
+    "MEGA2_TEST_USER": "test.user",
+    "MEGA2_TEST_EMAIL": "test.email",
+    "MEGA2_TEST_PASSWORD": "test.password",
+    "MEGA2_TEST_SSH_PUBKEY": "test.ssh_pubkey",
+    "MEGA2_SSH_ENABLED": "ssh.enabled",
+    "MEGA2_SSH_PORT": "ssh.port",
+    "MEGA2_OCI_MAX_LAYER_SIZE": "oci.max_upload_chunk_bytes",
+}
+DEPRECATED_KEY_ALIASES = {"oci.max_layer_size": "oci.max_upload_chunk_bytes"}
+for _variable, _key in LEGACY_ENV_ALIASES.items():
+    OPTIONS[_key]["aliases"].append(_variable)
+    OPTIONS[_key]["env"] = _variable
+OPTIONS["oci.max_upload_chunk_bytes"]["canonicalizes_from"] = "oci.max_layer_size"
 
 
 def _is_valid_dns_domain(domain):
@@ -239,6 +275,78 @@ def _validate_utf8_string(key, value):
         ) from None
 
 
+def parse_byte_size(value, minimum=1, maximum=MAX_SIZE_BYTES):
+    if isinstance(value, bool):
+        raise ValueError("expected a byte size")
+    if isinstance(value, int):
+        if value < minimum or value > maximum:
+            raise ValueError(f"expected a byte size between {minimum} and {maximum}")
+        return value
+    if not isinstance(value, str):
+        raise ValueError("expected a byte size")
+    text = value.strip()
+    if len(text) > 32:
+        raise ValueError(f"expected at most {maximum} bytes")
+    if re.fullmatch(r"[1-9][0-9]*", text):
+        if len(text) > 20:
+            raise ValueError(f"expected at most {maximum} bytes")
+        size = int(text)
+    else:
+        match = SIZE_RE.fullmatch(text)
+        if not match:
+            raise ValueError("expected a positive byte size")
+        num_str = match.group(1)
+        int_raw, _, frac_raw = num_str.partition(".")
+        int_part = int_raw.lstrip("0") or "0"
+        if len(int_part) > 20:
+            raise ValueError(f"expected at most {maximum} bytes")
+        unit = (match.group(2) or match.group(3) or "b").lower()
+        factor = {"b": 1, "k": 1024, "m": 1024**2, "g": 1024**3, "t": 1024**4}[unit]
+        digits = (int_raw + frac_raw).lstrip("0")
+        if not digits:
+            raise ValueError("expected a positive byte size")
+        size = (int(digits) * factor) // (10 ** len(frac_raw))
+        if size <= 0:
+            raise ValueError("expected a positive byte size")
+    if size < minimum or size > maximum:
+        raise ValueError(f"expected a byte size between {minimum} and {maximum}")
+    return size
+
+
+def normalize_username(raw):
+    text = str(raw).strip()
+    if text == "":
+        raise ValueError("Test username is required.")
+    if text in (ADMIN_RESERVED, "__anonymous__"):
+        raise ValueError("Username __anonymous__ is reserved.")
+    if text.startswith("fs_"):
+        raise ValueError("Test username cannot start with fs_.")
+    if TEST_USER_RE.fullmatch(text) is None:
+        raise ValueError("Test username must be 1-64 characters using letters, digits, ., _, or -.")
+    return text
+
+
+def normalize_email_address(raw):
+    text = str(raw).strip().lower()
+    if not text or "," in text or len(text) > 320 or TEST_EMAIL_RE.fullmatch(text) is None:
+        raise ValueError("expected an ASCII email address up to 320 characters long")
+    domain = text.split("@", 1)[1]
+    if ".." in domain or domain.startswith((".", "-")) or domain.endswith((".", "-")):
+        raise ValueError("expected an email address with a valid domain")
+    return text
+
+
+def validate_account_password(raw):
+    text = str(raw)
+    if text == "":
+        return ""
+    if any(ord(char) < 32 or ord(char) == 127 for char in text):
+        raise ValueError("password cannot contain control characters")
+    if len(text) < 8 or len(text) > 128:
+        raise ValueError("expected 8-128 characters or an empty automatic value")
+    return text
+
+
 def _assert_json_utf8(value):
     stack = [value]
     while stack:
@@ -257,6 +365,17 @@ def _assert_json_utf8(value):
                 stack.append(sub)
         elif isinstance(item, list):
             stack.extend(item)
+
+
+def _safe_abspath(path, key=None):
+    try:
+        return os.path.abspath(path)
+    except OSError:
+        raise ConfigError(
+            "INVALID_VALUE",
+            "Cannot resolve relative path without a valid working directory.",
+            key,
+        ) from None
 
 
 def _expand_user_path(value, environ=None):
@@ -298,10 +417,9 @@ def coerce_value(key, value, schema=None, environ=None):
             if isinstance(value, bool):
                 raise ValueError("expected an integer")
             if isinstance(value, str):
-                stripped = value.strip()
-                if len(stripped) > 20 or not re.fullmatch(r"[1-9][0-9]*", stripped):
+                if len(value) > 20 or not re.fullmatch(r"[1-9][0-9]*", value):
                     raise ValueError("expected a decimal integer within supported bounds")
-                value = int(stripped)
+                value = int(value)
             if not isinstance(value, int):
                 raise ValueError("expected an integer")
             minimum = spec.get("minimum", 1024 if kind == "port" else None)
@@ -314,36 +432,7 @@ def coerce_value(key, value, schema=None, environ=None):
         if kind == "size":
             minimum = spec.get("minimum", 1)
             maximum = spec.get("maximum", MAX_SIZE_BYTES)
-            if isinstance(value, bool):
-                raise ValueError("expected a byte size")
-            if isinstance(value, int):
-                if value < minimum or value > maximum:
-                    raise ValueError(f"expected a byte size between {minimum} and {maximum}")
-                return value
-            if not isinstance(value, str):
-                raise ValueError("expected a byte size")
-            text = value.strip()
-            if len(text) > 32:
-                raise ValueError(f"expected at most {maximum} bytes")
-            if re.fullmatch(r"[1-9][0-9]*", text):
-                if len(text) > 20:
-                    raise ValueError(f"expected at most {maximum} bytes")
-                size = int(text)
-            else:
-                match = SIZE_RE.fullmatch(text)
-                if not match:
-                    raise ValueError("expected a positive byte size")
-                digits = match.group(1).lstrip("0") or "0"
-                if digits == "0":
-                    raise ValueError("expected a positive byte size")
-                if len(digits) > 20:
-                    raise ValueError(f"expected at most {maximum} bytes")
-                unit = match.group(2).lower()
-                factor = {"k": 1024, "m": 1024**2, "g": 1024**3, "t": 1024**4}[unit]
-                size = int(digits) * factor
-            if size < minimum or size > maximum:
-                raise ValueError(f"expected a byte size between {minimum} and {maximum}")
-            return size
+            return parse_byte_size(value, minimum=minimum, maximum=maximum)
         if not isinstance(value, str):
             raise ValueError("expected a string")
         if kind == "path":
@@ -354,7 +443,7 @@ def coerce_value(key, value, schema=None, environ=None):
             expanded_raw = _expand_user_path(value, environ=environ)
             _reject_control(key, expanded_raw)
             _validate_utf8_string(key, expanded_raw)
-            expanded = os.path.abspath(expanded_raw)
+            expanded = _safe_abspath(expanded_raw, key=key)
             _reject_control(key, expanded)
             _validate_utf8_string(key, expanded)
             if expanded in ("/", "//"):
@@ -401,18 +490,20 @@ def coerce_value(key, value, schema=None, environ=None):
             if scheme not in ("postgres", "postgresql", "redis") or not host:
                 raise ConfigError("INVALID_VALUE", "Expected a valid database DSN.", key) from None
             return value
+        if key == "test.email":
+            return normalize_email_address(value)
         if kind == "email":
             if value and not EMAIL_RE.fullmatch(value):
                 raise ValueError("expected an email address")
             return value
         if kind == "password":
-            if value and len(value) < 8:
-                raise ValueError("expected at least eight characters or an empty automatic value")
-            return value
+            return validate_account_password(value)
         if kind == "enum":
             if value not in spec["choices"]:
                 raise ValueError("expected one of: " + ", ".join(spec["choices"]))
             return value
+        if key == "test.user":
+            return normalize_username(value)
         if key == "deployment.project_name" and not PROJECT_RE.fullmatch(value):
             raise ValueError("expected a safe logical project name")
         if key == "access.bind_ip":
@@ -456,29 +547,44 @@ def initial_state(schema=None, environ=None):
     return derive_values(_blank_state(options), schema=options, environ=environ)
 
 
+def _sync_deprecated_aliases(state, schema=None):
+    options = metadata(schema)
+    for legacy_key, canonical in DEPRECATED_KEY_ALIASES.items():
+        if legacy_key not in options or canonical not in options:
+            continue
+        if canonical in state["values"]:
+            state["values"][legacy_key] = copy.deepcopy(state["values"][canonical])
+            state["value_states"][legacy_key] = state["value_states"][canonical]
+            state["provenance"][legacy_key] = state["provenance"][canonical]
+
+
 def apply_value(state, key, value, provenance, schema=None, environ=None):
     options = metadata(schema)
+    canonical = DEPRECATED_KEY_ALIASES.get(key, key)
     if provenance not in PROVENANCE or provenance == "default":
-        raise ConfigError("INVALID_PROVENANCE", "A winning input source is required.", key)
-    converted = coerce_value(key, value, schema=options, environ=environ)
-    state["values"][key] = converted
+        raise ConfigError("INVALID_PROVENANCE", "A winning input source is required.", canonical)
+    converted = coerce_value(canonical, value, schema=options, environ=environ)
+    state["values"][canonical] = converted
     if converted is None:
-        state["value_states"][key] = "unset"
+        state["value_states"][canonical] = "unset"
     elif converted == "":
-        state["value_states"][key] = "explicit-empty"
+        state["value_states"][canonical] = "explicit-empty"
     else:
-        state["value_states"][key] = "explicit"
-    state["provenance"][key] = provenance
+        state["value_states"][canonical] = "explicit"
+    state["provenance"][canonical] = provenance
+    _sync_deprecated_aliases(state, schema=options)
 
 
 def reset_value(state, key, schema=None):
     options = metadata(schema)
-    if key not in options:
+    canonical = DEPRECATED_KEY_ALIASES.get(key, key)
+    if canonical not in options:
         raise ConfigError("UNKNOWN_OPTION", "The option is not declared.", key)
-    spec = options[key]
-    state["values"][key] = copy.deepcopy(spec["default"])
-    state["value_states"][key] = "auto" if "derive" in spec or spec["default"] is not None else "unset"
-    state["provenance"][key] = "default"
+    spec = options[canonical]
+    state["values"][canonical] = copy.deepcopy(spec["default"])
+    state["value_states"][canonical] = "auto" if "derive" in spec or spec["default"] is not None else "unset"
+    state["provenance"][canonical] = "default"
+    _sync_deprecated_aliases(state, schema=options)
 
 
 def _host(values):
@@ -545,6 +651,7 @@ def derive_values(state, schema=None, environ=None):
         state["values"][key] = _derived_value(key, spec["derive"], state["values"], schema=options, environ=environ)
         state["value_states"][key] = "auto"
         state["provenance"][key] = "default"
+    _sync_deprecated_aliases(state, schema=options)
     return state
 
 
@@ -650,7 +757,7 @@ def _assert_no_symlink_path(path, environ=None):
     expanded_raw = _expand_user_path(raw, environ=environ)
     _reject_control(None, expanded_raw)
     _validate_utf8_string(None, expanded_raw)
-    expanded = os.path.abspath(expanded_raw)
+    expanded = _safe_abspath(expanded_raw)
     _reject_control(None, expanded)
     _validate_utf8_string(None, expanded)
     cur = Path("/")
@@ -747,14 +854,26 @@ def read_saved_values(path, schema=None, environ=None):
 
 
 def environment_values(environ):
-    """Map the declared `MEGA2_*` environment variables onto their schema keys."""
+    """Validate and map the 19 legacy `usage()` environment variables onto their schema keys.
+
+    Empty ``${VAR:-}`` fallback variables fall back to their default while the
+    ``${VAR+x}`` variables (``env_empty="explicit"``) keep an explicit empty value;
+    ``NO_COLOR`` sets ``True`` when non-empty and falls back to default when empty,
+    matching `-z "${NO_COLOR:-}"`.
+    """
     result = {}
-    for key, spec in OPTIONS.items():
-        variable = spec.get("env")
-        if not variable or variable not in environ:
+    for variable, key in LEGACY_ENV_ALIASES.items():
+        if variable not in environ:
             continue
         raw = environ[variable]
-        if raw == "" and spec.get("env_empty") != "explicit":
+        if variable == "NO_COLOR":
+            if raw == "":
+                continue
+            _reject_control(key, raw)
+            _validate_utf8_string(key, raw)
+            result[key] = True
+            continue
+        if raw == "" and OPTIONS[key].get("env_empty") != "explicit":
             continue
         result[key] = raw
     return result
@@ -798,3 +917,50 @@ def load_state(saved_path=None, environ=None, config_values=None, cli_values=Non
     if tui_values:
         apply_mapping(state, tui_values, "tui", environ=env)
     return derive_values(state, environ=env)
+
+
+# ---------------------------------------------------------------------------
+# DL-42: legacy alias validators (declarative contract; the CLI maps raw env
+# values through `environment_values` and coerces them with the supplied environ).
+# ---------------------------------------------------------------------------
+
+
+def _legacy_validate(variable):
+    key = LEGACY_ENV_ALIASES[variable]
+
+    def validate(value):
+        if variable == "NO_COLOR":
+            if isinstance(value, bool):
+                return value
+            if isinstance(value, str):
+                _reject_control(key, value)
+                _validate_utf8_string(key, value)
+                return value != ""
+            raise ConfigError("INVALID_VALUE", "Expected a string or boolean for NO_COLOR.", key)
+        return coerce_value(key, value, schema=OPTIONS)
+
+    return validate
+
+
+LEGACY_ENV_VALIDATORS = {name: _legacy_validate(name) for name in LEGACY_ENV_ALIASES}
+VALID_LEGACY_ENV = {
+    "MEGA2_DEPLOY_LANG": "zh",
+    "NO_COLOR": "1",
+    "MEGA2_COMPOSE_REF": "main",
+    "MEGA2_COMPOSE_BASE_URL": "https://example.test/mega2",
+    "MEGA2_DEPLOY_DIR": "/tmp/m2-valid",
+    "MEGA2_DEPLOY_PULL_POLICY": "always",
+    "MEGA2_DATA_DIR": "/tmp/m2-data",
+    "MEGA2_RUSTFS_DIR": "/tmp/m2-rustfs",
+    "MEGA2_POSTGRES_DIR": "/tmp/m2-postgres",
+    "MEGA2_REDIS_DIR": "/tmp/m2-redis",
+    "MEGA2_MEGA2_DATA_DIR": "/tmp/m2-mega2",
+    "MEGA2_TEST_ACCOUNT": "true",
+    "MEGA2_TEST_USER": "tester",
+    "MEGA2_TEST_EMAIL": "tester@mega2.local",
+    "MEGA2_TEST_PASSWORD": "password123",
+    "MEGA2_TEST_SSH_PUBKEY": "",
+    "MEGA2_SSH_ENABLED": "false",
+    "MEGA2_SSH_PORT": "2222",
+    "MEGA2_OCI_MAX_LAYER_SIZE": "1G",
+}

@@ -243,3 +243,74 @@ bind 目录与 `paths.secrets_dir`；后者在未被显式覆盖时解析为 `$D
 `config defaults` 输出 JSON Schema；`config show` 输出确定性 JSON，包含 `values`、
 `provenance`、`value_states` 与解析后的 `paths` 对象。两个命令均为只读操作，不写入任何
 状态文件，也不打开交互终端。
+
+## 10. 严格 CLI 分发、生命周期门控与兼容环境变量别名（DL-42）
+
+安装器 CLI 只接受已注册的命令与参数。未注册子命令与未知参数会在访问终端、磁盘、
+Docker、数据库或存储之前以非零状态立即退出；未知参数与未注册的 `config` 动作（如裸 `config`、
+`config unknown` 或 `config frobnicate`，与 `DL-04` 只读配置导出契约保持一致）返回
+`UNKNOWN_ARGUMENT`，未知顶层或生命周期子命令（例如 `not-a-command`、裸 `migrate`、
+`migrate frobnicate`、`backup frobnicate`、`update frobnicate` 或裸 `test`）返回
+`UNKNOWN_SUBCOMMAND`。生命周期路由在任何门控评估之前先校验参数：诸如
+`migrate frobnicate`、裸 `migrate`、`migrate --bogus`、`backup --bogus`，
+或取值选项紧跟另一个 `--flag`/空内联值等非法调用一律以结构化错误码与退出码 2 拒绝。
+`--accept-image-drift` 需配合 `--print-config` 或 `config show` 等已注册非生命周期出口使用，
+并以 `cli` 来源设置 `deployment.accept_image_drift`（重复或孤立传入以退出码 2 阻断）。
+`--print-config` 与 `config show` 将全部 `secret=True` 值替换为 `"<redacted>"`，包括经环境变量
+`MEGA2_TEST_PASSWORD` 继承的口令。不传新的自动化参数时，传统交互向导与位置式模式
+（`megaui`、`MegaUI`、`MEGAUI`、`storage`、`storage-only`、`STORAGE`、`STORAGE-ONLY`，
+支持前后 ASCII 空格/制表符空白以及空参数 `""`）、Compose 文件（不含控制字符的 `.yml`/`.yaml`）和
+带有效主机的 HTTP(S) URL（含合法国际化域名 IDN，进入向导前自动规范化大小写 `http://`/`https://` 协议头）
+保持 100% 兼容；缺少主机、畸形 IPv6 方括号、含空白/控制字符、空端口或非法端口（如 `[::1]:` 或 `host:`，
+即便以 `.yml`/`.yaml` 结尾）的畸形 HTTP(S) URL 以及分离式（`--flag val`）或内联（`--flag=val`）为空/`-` 开头的
+非法参数值均以退出码 2 失败阻断。非向导路由与 HTTP(S) URL 校验均依赖 `python3`；当 `PATH` 中缺少
+`python3` 时，将在解压、校验或访问终端前直接以退出码 2 和错误码 `MISSING_PREREQUISITE` 失败阻断。
+
+十三个生命周期门控集中登记，严格遵循计划交付顺序
+（`DL-128 -> DL-131 -> DL-115 -> DL-136 -> DL-32 -> DL-77 -> DL-93 -> DL-114 -> DL-94 -> DL-95 -> DL-112 -> DL-154`），
+在指定闭环交付之前以退出码 78 拒绝执行（已解锁但尚无处理函数的路由返回 `ROUTE_HANDLER_NOT_REGISTERED`）。
+单元测试可注入隔离的交付卡号或显式闭环集合（显式传入 `stage=` 时与未来 `DELIVERED_CLOSURES` 隔离，确保
+初始全闭锁断言长期有效），发布集成（`stage=None`）则按已交付闭环动态判断。
+
+| 闭锁路由 | 机器错误码 | 解锁卡 |
+| --- | --- | --- |
+| `test --mode=reversible-write` | `REVERSIBLE_WRITE_NOT_YET_ENABLED` | DL-128 |
+| `backup` | `BACKUP_NOT_YET_ENABLED` | DL-131 |
+| `backup verify`、`--trial-restore` | `BACKUP_VERIFY_NOT_YET_ENABLED` | DL-115 |
+| `restore --confirm-destroy` | `RESTORE_NOT_YET_ENABLED` | DL-136 |
+| `update --check` | `UPDATE_CHECK_NOT_YET_ENABLED` | DL-32 |
+| `update` | `UPDATE_NOT_YET_ENABLED` | DL-77 |
+| `migrate unfreeze` | `MIGRATE_UNFREEZE_NOT_YET_ENABLED` | DL-93 |
+| `migrate export --intent=drill` | `MIGRATE_EXPORT_NOT_YET_ENABLED` | DL-114 |
+| `migrate unfreeze --revoke-receipt` | `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED` | DL-94 |
+| `migrate import --intent=drill`、`migrate drill-cleanup` | `MIGRATE_DRILL_NOT_YET_ENABLED` | DL-95 |
+| `migrate prepare-target` | `MIGRATE_TARGET_NOT_YET_ENABLED` | DL-112 |
+| `migrate revoke-cutover` | `MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED` | DL-112 |
+| `migrate export --intent=cutover`、`migrate authorize-cutover`、`migrate import --intent=cutover` | `MIGRATE_CUTOVER_NOT_YET_ENABLED` | DL-154 |
+
+全部 19 个既有 `usage()` 环境变量继续作为受校验输入（与安装器共享 `MEGA2_TEST_USER`、`MEGA2_TEST_EMAIL`、
+`MEGA2_TEST_PASSWORD`、`MEGA2_SSH_PORT` 与 `MEGA2_OCI_MAX_LAYER_SIZE` 的严格校验规则），并登记为 Schema 别名：
+
+| 环境变量 | 规范键 |
+| --- | --- |
+| `MEGA2_DEPLOY_LANG` | `ui.lang` |
+| `NO_COLOR` | `ui.no_color`（仅非空字符串置为 `true`，与 `-z "${NO_COLOR:-}"` 一致；空串维持默认 `false`） |
+| `MEGA2_COMPOSE_REF` | `compose.ref` |
+| `MEGA2_COMPOSE_BASE_URL` | `compose.base_url` |
+| `MEGA2_DEPLOY_DIR` | `deployment.deploy_dir` |
+| `MEGA2_DEPLOY_PULL_POLICY` | `images.pull_policy` |
+| `MEGA2_DATA_DIR` | `paths.data_dir` |
+| `MEGA2_RUSTFS_DIR` | `paths.rustfs_dir` |
+| `MEGA2_POSTGRES_DIR` | `paths.postgres_dir` |
+| `MEGA2_REDIS_DIR` | `paths.redis_dir` |
+| `MEGA2_MEGA2_DATA_DIR` | `paths.mega2_data_dir` |
+| `MEGA2_TEST_ACCOUNT` | `test.account` |
+| `MEGA2_TEST_USER` | `test.user`（`1..64` 位 `[A-Za-z0-9._-]`，拒绝 `__anonymous__` 与 `fs_` 前缀） |
+| `MEGA2_TEST_EMAIL` | `test.email`（仅针对 `test.email`：单个 <= 320 字符的小写 ASCII 邮箱，禁止域内 `..`；通用 `email` 如 `megaui.email_from` 维持既有 Schema 契约） |
+| `MEGA2_TEST_PASSWORD` | `test.password`（`""` 或 8–128 个字符；秘密，全部输出脱敏） |
+| `MEGA2_TEST_SSH_PUBKEY` | `test.ssh_pubkey` |
+| `MEGA2_SSH_ENABLED` | `ssh.enabled` |
+| `MEGA2_SSH_PORT` | `ssh.port`（严格十进制整数 `1024..65535`，拒绝首尾空白） |
+| `MEGA2_OCI_MAX_LAYER_SIZE` | `oci.max_upload_chunk_bytes`（`oci.max_layer_size` 同步映射规范值、来源与状态；按精确整数缩放兼容 `1.5G`、`1 G`、`1048576B`、`01048576`、`1048576.0` 等 `1M..64G` 写法） |
+
+未显式覆盖时，`paths.secrets_dir` 解析为 `$DEPLOY_DIR/secrets/$PROJECT`。

@@ -1,5 +1,6 @@
 import base64
 from collections import deque
+import ipaddress
 import json
 import secrets
 import shutil
@@ -11,6 +12,7 @@ import os
 import re
 import subprocess
 import sys
+import unicodedata
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -81,7 +83,6 @@ VOLUME_SPECS = (
 )
 ADMIN_RESERVED = 'User::"__anonymous__"'
 EMAIL_RE = re.compile(r"^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$")
-TEST_USER_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
 SSH_KEY_TYPES = {
     "ssh-ed25519",
     "ssh-rsa",
@@ -300,9 +301,10 @@ def normalize_test_user(raw):
         return die(ui_text("不能使用保留用户名 __anonymous__。", "Username __anonymous__ is reserved."))
     if text.startswith("fs_"):
         return die(ui_text("测试用户名不能以 fs_ 开头（飞书主体保留前缀）。", "Test username cannot start with fs_ (reserved for Feishu principals)."))
-    if TEST_USER_RE.fullmatch(text) is None:
+    try:
+        print(schema.normalize_username(text))
+    except ValueError:
         return die(ui_text("测试用户名只能包含 1–64 个字母、数字、点、下划线或连字符。", "Test username must be 1-64 characters using letters, digits, ., _, or -."))
-    print(text)
     return 0
 
 
@@ -310,9 +312,10 @@ def normalize_test_email(raw):
     text = str(raw).strip().lower()
     if text == "" or "," in text:
         return die(ui_text("请输入单个有效的测试账号邮箱。", "Enter a single valid email address for the test account."))
-    if len(text) > 320 or EMAIL_RE.fullmatch(text) is None:
+    try:
+        print(schema.normalize_email_address(text))
+    except ValueError:
         return die(ui_text("邮箱无效，需为不超过 320 个字符的 ASCII 邮箱。", "Enter an ASCII email address up to 320 characters long."))
-    print(text)
     return 0
 
 
@@ -321,11 +324,12 @@ def normalize_test_password(raw):
     if text == "":
         print("")
         return 0
-    if any(ord(ch) < 32 for ch in text):
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
         return die(ui_text("密码不能包含控制字符。", "Password cannot contain control characters."))
-    if len(text) < 8 or len(text) > 128:
+    try:
+        print(schema.validate_account_password(text))
+    except ValueError:
         return die(ui_text("密码长度需要为 8–128 个字符（留空将自动生成）。", "Password must be 8-128 characters long (leave empty to auto-generate)."))
-    print(text)
     return 0
 
 
@@ -932,19 +936,18 @@ def cmd_normalize_volume_dir(raw, cwd):
 # [oci].max_upload_chunk_bytes caps one blob upload request; docker push sends a
 # layer per request, so this is the largest pushable layer. The server default is 1 GiB.
 OCI_MAX_UPLOAD_DEFAULT = 1024 ** 3
-SIZE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([kmgt]?)(?:i?b)?", re.I)
 
 
 def parse_size(raw):
-    match = SIZE_RE.fullmatch(raw.strip())
-    if not match:
+    text = str(raw).strip()
+    if not schema.SIZE_RE.fullmatch(text):
         raise ValueError(ui_text("请输入大小，例如 1G、512M 或字节数。", "Enter a size such as 1G, 512M or a number of bytes."))
-    number, unit = match.groups()
-    scale = 1024 ** "_KMGT".index(unit.upper() or "_")
-    size = int(float(number) * scale) if "." in number else int(number) * scale
-    if size < 1024 ** 2 or size > 64 * 1024 ** 3:
-        raise ValueError(ui_text("单层上限需要在 1M 到 64G 之间。", "The layer limit must be between 1M and 64G."))
-    return size
+    try:
+        return schema.parse_byte_size(text, minimum=1024 ** 2, maximum=64 * 1024 ** 3)
+    except ValueError as exc:
+        if "at most" in str(exc) or "between" in str(exc):
+            raise ValueError(ui_text("单层上限需要在 1M 到 64G 之间。", "The layer limit must be between 1M and 64G.")) from None
+        raise ValueError(ui_text("请输入大小，例如 1G、512M 或字节数。", "Enter a size such as 1G, 512M or a number of bytes.")) from None
 
 
 def cmd_normalize_size(raw):
@@ -2003,19 +2006,19 @@ def defaults_bytes():
     return schema.json_bytes(schema.json_schema())
 
 
-def show_bytes(environ=None, redact=True):
+def show_bytes(environ=None, cli_values=None, redact=True):
     """The deterministic config document with `provenance` and `value_states`."""
     environment = os.environ if environ is None else environ
-    state = schema.load_state(environ=environment)
+    state = schema.load_state(environ=environment, cli_values=cli_values)
     return schema.json_bytes(schema.state_document(state, redact=redact))
 
 
-def render(argv, environ=None):
+def render(argv, environ=None, cli_values=None):
     """Render one read-only export: `config defaults|show`, `--dump-defaults|--print-config`."""
     if argv in (["--dump-defaults"], ["config", "defaults"]):
         return defaults_bytes()
     if argv in (["--print-config"], ["config", "show"]):
-        return show_bytes(environ=environ)
+        return show_bytes(environ=environ, cli_values=cli_values)
     raise schema.ConfigError("UNKNOWN_ARGUMENT", "The requested read-only export is not registered.")
 
 
@@ -2029,22 +2032,379 @@ def format_config_error(exc):
     return body
 
 
-def cli_main(argv=None, environ=None, stdout=None, stderr=None):
-    """CLI entry for the option-schema surface; no terminal, state write or Docker call."""
+# ---------------------------------------------------------------------------
+# DL-42: strict CLI subcommand/argument dispatch, the central 13-gate
+# `*_NOT_YET_ENABLED` registry and `--print-config`/`config show` redaction.
+# ---------------------------------------------------------------------------
+
+GATE_DELIVERY_ORDER = (128, 131, 115, 136, 32, 77, 93, 114, 94, 95, 112, 154)
+GATE_DELIVERY_INDEX = {card: index for index, card in enumerate(GATE_DELIVERY_ORDER)}
+DELIVERED_CLOSURES = frozenset()
+LIFECYCLE_HANDLERS = {}
+
+
+class Gate:
+    """One central lifecycle gate: its single machine code and unlock card."""
+
+    __slots__ = ("code", "unlock")
+
+    def __init__(self, code, unlock):
+        self.code = code
+        self.unlock = int(unlock)
+
+    def __repr__(self):
+        return "Gate(%r, %r)" % (self.code, self.unlock)
+
+    def __eq__(self, other):
+        return isinstance(other, Gate) and (self.code, self.unlock) == (other.code, other.unlock)
+
+    def __hash__(self):
+        return hash((self.code, self.unlock))
+
+
+GATE_REGISTRY = tuple(Gate(code, unlock) for code, unlock in schema.CLI_GATE_METADATA.items())
+GATES = {gate.code: gate for gate in GATE_REGISTRY}
+LIFECYCLE_COMMANDS = ("test", "backup", "restore", "update", "migrate")
+LEGACY_WIZARD_ARGUMENTS = ("megaui", "MegaUI", "MEGAUI", "storage", "storage-only", "STORAGE", "STORAGE-ONLY")
+MIGRATE_FLAGS = {
+    "export": {"--intent": "value"},
+    "import": {"--intent": "value"},
+    "unfreeze": {"--revoke-receipt": "optional"},
+    "drill-cleanup": {},
+    "prepare-target": {"--source-grant-key-sha256": "value", "--reprepare": "flag", "--abandon": "flag"},
+    "revoke-cutover": {},
+    "authorize-cutover": {},
+}
+
+
+def _normalize_unlock_card(card):
+    if isinstance(card, str):
+        text = card.strip().upper()
+        if text.startswith("DL-"):
+            text = text[3:]
+        return int(text)
+    return int(card)
+
+
+def _resolved_unlocked_closures(stage=None, unlocked=None, delivered=None):
+    """Return the set of unlocked DL card integers for delivery-order gate evaluation."""
+    if unlocked is not None:
+        return frozenset(_normalize_unlock_card(item) for item in unlocked)
+    if stage is None:
+        source = DELIVERED_CLOSURES if delivered is None else delivered
+        return frozenset(_normalize_unlock_card(item) for item in source)
+    card = _normalize_unlock_card(stage)
+    if card in GATE_DELIVERY_INDEX:
+        cutoff = GATE_DELIVERY_INDEX[card]
+        return frozenset(GATE_DELIVERY_ORDER[: cutoff + 1])
+    return frozenset()
+
+
+def evaluate_gate(args, stage=None, unlocked=None):
+    """Return only the registered closure error for a recognized lifecycle route."""
+    code, refusal = _parse_lifecycle(args)
+    if refusal is not None or code is None:
+        return None
+    gate = GATES[code]
+    unlocked_cards = _resolved_unlocked_closures(stage=stage, unlocked=unlocked)
+    return None if gate.unlock in unlocked_cards else code
+
+
+def _write_error(stderr, code, message, status=2):
+    body = json.dumps({"error": {"code": code, "message": message}}, ensure_ascii=False, sort_keys=True) + "\n"
+    try:
+        body.encode("utf-8")
+    except UnicodeEncodeError:
+        body = json.dumps({"error": {"code": code, "message": message}}, ensure_ascii=True, sort_keys=True) + "\n"
+    stderr.write(body)
+    return status
+
+
+LEGACY_HOST_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+
+
+def is_valid_legacy_http_url(raw):
+    """Single canonical HTTP(S) legacy wizard URL predicate with IDN and NFKC checks."""
+    try:
+        text = raw.encode("utf-8", "surrogateescape").decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    if not text.lower().startswith(("http://", "https://")):
+        return False
+    if any(ch.isspace() or ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in text):
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(text)
+        if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+            return False
+        port = parsed.port
+        if port is not None and not (0 <= port <= 65535):
+            return False
+        if any(
+            ord(ch) > 127 and any(d in "/?#@:[]\\" or d.isspace() for d in unicodedata.normalize("NFKC", ch))
+            for ch in parsed.netloc
+        ):
+            return False
+        if "@" in parsed.netloc:
+            userinfo, authority = parsed.netloc.rsplit("@", 1)
+            if "[" in userinfo or "]" in userinfo:
+                return False
+        else:
+            authority = parsed.netloc
+        if "[" in authority or "]" in authority:
+            if not authority.startswith("[") or "]" not in authority:
+                return False
+            end = authority.index("]")
+            ipv6_host = authority[1:end]
+            suffix = authority[end + 1:]
+            if "[" in ipv6_host or "]" in ipv6_host or "%" in ipv6_host:
+                return False
+            if suffix and not (suffix.startswith(":") and len(suffix) > 1 and suffix[1:].isdigit()):
+                return False
+            ipaddress.IPv6Address(ipv6_host)
+            return True
+        host_part, sep, port_part = authority.partition(":")
+        if not host_part or (sep and (not port_part or ":" in port_part or not port_part.isdigit())):
+            return False
+        if any(ord(ch) < 128 and not (ch.isalnum() or ch in "._-") for ch in host_part):
+            return False
+        if any(ord(ch) >= 128 for ch in host_part):
+            puny = host_part.encode("idna").decode("ascii")
+            return bool(LEGACY_HOST_RE.fullmatch(puny))
+        return bool(LEGACY_HOST_RE.fullmatch(host_part))
+    except (UnicodeError, ValueError):
+        return False
+
+
+def legacy_wizard_arguments(args):
+    """True when the invocation belongs to the traditional wizard surface."""
+    if not args:
+        return True
+    if len(args) != 1:
+        return False
+    value = args[0]
+    if value.startswith("-"):
+        return False
+    if value == "":
+        return True
+    if value.lower().startswith(("http://", "https://")):
+        return is_valid_legacy_http_url(value)
+    if not any((ord(ch) < 32 and ch != "\t") or ord(ch) == 127 for ch in value):
+        if value.strip(" \t") in LEGACY_WIZARD_ARGUMENTS:
+            return True
+    if value.endswith((".yml", ".yaml")):
+        return not any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+    return False
+
+
+def _unregistered(token):
+    if token.startswith("-"):
+        return ("UNKNOWN_ARGUMENT", "The argument is not registered.")
+    return ("UNKNOWN_SUBCOMMAND", "The subcommand is not registered.")
+
+
+def _parse_lifecycle(args):
+    """Parse and validate one lifecycle route, returning `(gate_code, refusal)`."""
+    if not args:
+        return (None, None)
+    head = args[0]
+    rest = list(args[1:])
+    if head == "test":
+        mode = None
+        index = 0
+        while index < len(rest):
+            token = rest[index]
+            if token == "--mode" or token.startswith("--mode="):
+                if mode is not None:
+                    return (None, ("UNKNOWN_ARGUMENT", "Duplicate option is not accepted."))
+                if token == "--mode":
+                    if index + 1 >= len(rest) or rest[index + 1] == "" or rest[index + 1].startswith("-"):
+                        return (None, ("UNKNOWN_ARGUMENT", "The --mode option requires a value."))
+                    mode = rest[index + 1]
+                    index += 2
+                else:
+                    mode = token.split("=", 1)[1]
+                    if mode == "" or mode.startswith("-"):
+                        return (None, ("UNKNOWN_ARGUMENT", "The --mode option requires a non-empty value."))
+                    index += 1
+            else:
+                return (None, _unregistered(token))
+        if mode is None:
+            return (None, ("UNKNOWN_SUBCOMMAND", "The test subcommand is not registered without --mode."))
+        if mode == "reversible-write":
+            return ("REVERSIBLE_WRITE_NOT_YET_ENABLED", None)
+        if mode in ("read-only", "full-disposable"):
+            return (None, ("UNKNOWN_SUBCOMMAND", "The requested test mode is not yet registered."))
+        return (None, ("UNKNOWN_ARGUMENT", "The test mode is not registered."))
+    if head == "backup":
+        seen_verify = False
+        seen_trial = False
+        for token in rest:
+            if token == "verify":
+                if seen_verify:
+                    return (None, ("UNKNOWN_ARGUMENT", "Duplicate subcommand is not accepted."))
+                seen_verify = True
+            elif token == "--trial-restore":
+                if seen_trial:
+                    return (None, ("UNKNOWN_ARGUMENT", "Duplicate option is not accepted."))
+                seen_trial = True
+            else:
+                return (None, _unregistered(token))
+        if seen_verify or seen_trial:
+            return ("BACKUP_VERIFY_NOT_YET_ENABLED", None)
+        return ("BACKUP_NOT_YET_ENABLED", None)
+    if head == "restore":
+        seen_confirm = False
+        for token in rest:
+            if token == "--confirm-destroy":
+                if seen_confirm:
+                    return (None, ("UNKNOWN_ARGUMENT", "Duplicate option is not accepted."))
+                seen_confirm = True
+            else:
+                return (None, _unregistered(token))
+        return ("RESTORE_NOT_YET_ENABLED" if seen_confirm else None, None)
+    if head == "update":
+        seen_check = False
+        for token in rest:
+            if token == "--check":
+                if seen_check:
+                    return (None, ("UNKNOWN_ARGUMENT", "Duplicate option is not accepted."))
+                seen_check = True
+            else:
+                return (None, _unregistered(token))
+        return ("UPDATE_CHECK_NOT_YET_ENABLED" if seen_check else "UPDATE_NOT_YET_ENABLED", None)
+    if head == "migrate":
+        if not rest:
+            return (None, ("UNKNOWN_SUBCOMMAND", "migrate requires a registered subcommand."))
+        subcommand = rest[0]
+        if subcommand not in MIGRATE_FLAGS:
+            return (None, _unregistered(subcommand))
+        allowed = MIGRATE_FLAGS[subcommand]
+        seen = {}
+        index = 1
+        while index < len(rest):
+            token = rest[index]
+            if not token.startswith("-"):
+                return (None, ("UNKNOWN_SUBCOMMAND", "The migrate argument is not registered."))
+            name, has_equals, inline = token.partition("=")
+            if name not in allowed:
+                return (None, ("UNKNOWN_ARGUMENT", "The argument is not registered."))
+            if name in seen:
+                return (None, ("UNKNOWN_ARGUMENT", "Duplicate option is not accepted."))
+            kind = allowed[name]
+            if kind == "flag":
+                if has_equals:
+                    return (None, ("UNKNOWN_ARGUMENT", "The flag does not take a value."))
+                seen[name] = True
+                index += 1
+            elif has_equals:
+                if inline == "" or inline.startswith("-"):
+                    return (None, ("UNKNOWN_ARGUMENT", "The option requires a non-empty value."))
+                seen[name] = inline
+                index += 1
+            elif kind == "value":
+                if index + 1 >= len(rest) or rest[index + 1] == "" or rest[index + 1].startswith("-"):
+                    return (None, ("UNKNOWN_ARGUMENT", "The option requires a value."))
+                seen[name] = rest[index + 1]
+                index += 2
+            else:  # optional value
+                if index + 1 < len(rest) and rest[index + 1] != "" and not rest[index + 1].startswith("-"):
+                    seen[name] = rest[index + 1]
+                    index += 2
+                else:
+                    seen[name] = None
+                    index += 1
+        if subcommand in ("export", "import") and seen.get("--intent") not in ("drill", "cutover"):
+            return (None, ("UNKNOWN_ARGUMENT", "The --intent value is not registered."))
+        if subcommand == "unfreeze" and "--revoke-receipt" in seen:
+            return ("MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED", None)
+        if subcommand == "unfreeze":
+            return ("MIGRATE_UNFREEZE_NOT_YET_ENABLED", None)
+        if subcommand == "export" and seen.get("--intent") == "drill":
+            return ("MIGRATE_EXPORT_NOT_YET_ENABLED", None)
+        if subcommand == "drill-cleanup" or (subcommand == "import" and seen.get("--intent") == "drill"):
+            return ("MIGRATE_DRILL_NOT_YET_ENABLED", None)
+        if subcommand == "prepare-target":
+            return ("MIGRATE_TARGET_NOT_YET_ENABLED", None)
+        if subcommand == "revoke-cutover":
+            return ("MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED", None)
+        if subcommand == "authorize-cutover" or (subcommand in ("export", "import") and seen.get("--intent") == "cutover"):
+            return ("MIGRATE_CUTOVER_NOT_YET_ENABLED", None)
+    return (None, None)
+
+
+def _lifecycle_route(args, stage, err, unlocked=None, handlers=None):
+    """The central DL-42 gate table for one validated lifecycle command invocation."""
+    code, refusal = _parse_lifecycle(args)
+    if refusal is not None:
+        return _write_error(err, refusal[0], refusal[1])
+    if code is not None:
+        gate = GATES[code]
+        unlocked_cards = _resolved_unlocked_closures(stage=stage, unlocked=unlocked)
+        if gate.unlock not in unlocked_cards:
+            return _write_error(err, code, "The route is locked pending its designated safety closure.", 78)
+        handler_map = LIFECYCLE_HANDLERS if handlers is None else handlers
+        handler = handler_map.get(code)
+        if handler is None:
+            return _write_error(
+                err,
+                "ROUTE_HANDLER_NOT_REGISTERED",
+                "The lifecycle route handler is not registered in this build.",
+                78,
+            )
+        return int(handler(args, err) or 0)
+    if args[0] == "restore" and "--confirm-destroy" not in args:
+        return _write_error(err, "CONFIRM_DESTROY_REQUIRED", "Restore requires explicit destruction confirmation.")
+    return _write_error(err, "ROUTE_HANDLER_NOT_REGISTERED", "The lifecycle route handler is not registered in this build.", 78)
+
+
+def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, stdout=None, stderr=None, wizard=None):
+    """Strict CLI dispatcher: registered subcommands only, central gates, redacted exports."""
     args = list(sys.argv[1:] if argv is None else argv)
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
+    environment = os.environ if environ is None else environ
     try:
-        payload = render(args, environ=environ)
+        if legacy_wizard_arguments(args):
+            if wizard is None:
+                return _write_error(
+                    err,
+                    "WIZARD_UNAVAILABLE",
+                    "The interactive wizard is only available through deploy-local.sh.",
+                )
+            return int(wizard(args) or 0)
+        if args and args[0] in LIFECYCLE_COMMANDS:
+            return _lifecycle_route(args, stage, err, unlocked=unlocked, handlers=handlers)
+        drift_count = args.count("--accept-image-drift")
+        if drift_count > 1:
+            return _write_error(err, "UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
+        accept_drift = drift_count == 1
+        cleaned = [value for value in args if value != "--accept-image-drift"] if accept_drift else args
+        cli_values = {"deployment.accept_image_drift": True} if accept_drift else None
+        if not accept_drift and cleaned in (["--dump-defaults"], ["config", "defaults"]):
+            payload = defaults_bytes()
+        elif cleaned in (["--print-config"], ["config", "show"]):
+            payload = show_bytes(environ=environment, cli_values=cli_values)
+        elif accept_drift and cleaned == []:
+            return _write_error(err, "UNKNOWN_ARGUMENT", "--accept-image-drift requires a registered action.")
+        elif cleaned and cleaned[0] == "config":
+            return _write_error(err, "UNKNOWN_ARGUMENT", "The config action is not registered.")
+        elif cleaned:
+            code, msg = _unregistered(cleaned[0])
+            return _write_error(err, code, msg)
+        else:
+            return _write_error(err, "UNKNOWN_SUBCOMMAND", "The subcommand is not registered.")
+        if hasattr(out, "buffer"):
+            out.buffer.write(payload)
+            out.buffer.flush()
+        else:
+            out.write(payload.decode("utf-8"))
+        return 0
     except schema.ConfigError as exc:
         err.write(format_config_error(exc))
         return 2
-    if hasattr(out, "buffer"):
-        out.buffer.write(payload)
-        out.buffer.flush()
-    else:
-        out.write(payload.decode("utf-8"))
-    return 0
+    except Exception:
+        return _write_error(err, "OPERATION_FAILED", "The operation could not be completed.")
 
 
 if __name__ == "__main__":

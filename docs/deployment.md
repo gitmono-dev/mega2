@@ -249,3 +249,92 @@ CLI/secret inputs share one precedence tier.
 `config defaults` emits the JSON Schema; `config show` emits deterministic JSON with
 `values`, `provenance`, `value_states` and the resolved `paths` object. Both commands
 are read-only, write no state file and never open the interactive terminal.
+
+## 10. Strict CLI dispatch, lifecycle gates and legacy environment aliases (DL-42)
+
+The installer CLI accepts only registered commands and arguments. Unknown input
+exits non-zero before any terminal, disk, Docker, database or storage access;
+unknown flags and unregistered `config` actions (such as bare `config`,
+`config unknown`, or `config frobnicate`, matching the `DL-04` read-only config
+export contract) answer `UNKNOWN_ARGUMENT`, while unknown top-level or
+lifecycle subcommands (such as `not-a-command`, bare `migrate`,
+`migrate frobnicate`, `backup frobnicate`, `update frobnicate`, or bare `test`)
+answer `UNKNOWN_SUBCOMMAND`. Lifecycle routes validate arguments before
+evaluating their gates: an unregistered subcommand, flag or missing option value
+(for example `migrate frobnicate`, bare `migrate`, `migrate --bogus`,
+`backup --bogus`, or a value option followed directly by another flag) is
+rejected with the structured code and exit status 2. `--accept-image-drift` requires a registered
+non-lifecycle export/action such as `--print-config` or `config show` and sets
+`deployment.accept_image_drift` with `cli` provenance (duplicate or bare
+`--accept-image-drift` fails closed with exit 2). `--print-config` and
+`config show` replace every `secret=True` value with `"<redacted>"`, including a
+password inherited through `MEGA2_TEST_PASSWORD` from the environment. Invoking
+the installer without the new automation flags keeps the traditional
+interactive wizard and its positional mode (`megaui`, `MegaUI`, `MEGAUI`,
+`storage`, `storage-only`, `STORAGE`, `STORAGE-ONLY`, including leading/trailing
+ASCII spaces/tabs, or empty `""`), Compose file (`.yml`/`.yaml` without control
+characters), and valid hostful HTTP(S) URL (including valid IDN hostnames,
+with case-insensitive `http://` / `https://` scheme normalized prior to wizard
+resolution) 100% compatible; malformed HTTP(S) URLs (missing host, malformed
+IPv6 brackets, whitespace, control characters, empty or invalid port such as
+`[::1]:` or `host:`, even if ending in `.yml`/`.yaml`) and invalid
+split (`--flag val`) or inline (`--flag=val`) empty/`-`-prefixed operands fail
+closed with exit status 2. Non-wizard invocations and HTTP(S) URL validation
+require `python3`; when `python3` is missing from `PATH`, dispatch fails closed
+before unpacking or terminal access with exit status 2 and error code
+`MISSING_PREREQUISITE`.
+
+Thirteen lifecycle gates are centralized and follow the plan delivery order
+(`DL-128 -> DL-131 -> DL-115 -> DL-136 -> DL-32 -> DL-77 -> DL-93 -> DL-114 -> DL-94 -> DL-95 -> DL-112 -> DL-154`),
+failing closed with exit status 78 until their designated closure is delivered
+(and returning `ROUTE_HANDLER_NOT_REGISTERED` if an unlocked route lacks a
+handler). Unit tests can inject an isolated delivery stage or explicit closure
+set (`stage=` tests stay isolated from future `DELIVERED_CLOSURES`) to keep
+initial all-locked assertions valid, while release integration evaluates
+delivered closures (`stage=None`) dynamically.
+
+| Locked route | Machine error | Unlock |
+| --- | --- | --- |
+| `test --mode=reversible-write` | `REVERSIBLE_WRITE_NOT_YET_ENABLED` | DL-128 |
+| `backup` | `BACKUP_NOT_YET_ENABLED` | DL-131 |
+| `backup verify`, `--trial-restore` | `BACKUP_VERIFY_NOT_YET_ENABLED` | DL-115 |
+| `restore --confirm-destroy` | `RESTORE_NOT_YET_ENABLED` | DL-136 |
+| `update --check` | `UPDATE_CHECK_NOT_YET_ENABLED` | DL-32 |
+| `update` | `UPDATE_NOT_YET_ENABLED` | DL-77 |
+| `migrate unfreeze` | `MIGRATE_UNFREEZE_NOT_YET_ENABLED` | DL-93 |
+| `migrate export --intent=drill` | `MIGRATE_EXPORT_NOT_YET_ENABLED` | DL-114 |
+| `migrate unfreeze --revoke-receipt` | `MIGRATE_REVOKE_RECEIPT_NOT_YET_ENABLED` | DL-94 |
+| `migrate import --intent=drill`, `migrate drill-cleanup` | `MIGRATE_DRILL_NOT_YET_ENABLED` | DL-95 |
+| `migrate prepare-target` | `MIGRATE_TARGET_NOT_YET_ENABLED` | DL-112 |
+| `migrate revoke-cutover` | `MIGRATE_REVOKE_CUTOVER_NOT_YET_ENABLED` | DL-112 |
+| `migrate export --intent=cutover`, `migrate authorize-cutover`, `migrate import --intent=cutover` | `MIGRATE_CUTOVER_NOT_YET_ENABLED` | DL-154 |
+
+All 19 legacy `usage()` environment variables remain validated inputs (using the
+same strict installer rules for `MEGA2_TEST_USER`, `MEGA2_TEST_EMAIL`,
+`MEGA2_TEST_PASSWORD`, `MEGA2_SSH_PORT`, and `MEGA2_OCI_MAX_LAYER_SIZE`) and are
+registered as Schema aliases:
+
+| Variable | Canonical key |
+| --- | --- |
+| `MEGA2_DEPLOY_LANG` | `ui.lang` |
+| `NO_COLOR` | `ui.no_color` (any non-empty value sets `true`, matching `-z "${NO_COLOR:-}"`; empty string keeps default `false`) |
+| `MEGA2_COMPOSE_REF` | `compose.ref` |
+| `MEGA2_COMPOSE_BASE_URL` | `compose.base_url` |
+| `MEGA2_DEPLOY_DIR` | `deployment.deploy_dir` |
+| `MEGA2_DEPLOY_PULL_POLICY` | `images.pull_policy` |
+| `MEGA2_DATA_DIR` | `paths.data_dir` |
+| `MEGA2_RUSTFS_DIR` | `paths.rustfs_dir` |
+| `MEGA2_POSTGRES_DIR` | `paths.postgres_dir` |
+| `MEGA2_REDIS_DIR` | `paths.redis_dir` |
+| `MEGA2_MEGA2_DATA_DIR` | `paths.mega2_data_dir` |
+| `MEGA2_TEST_ACCOUNT` | `test.account` |
+| `MEGA2_TEST_USER` | `test.user` (`1..64` `[A-Za-z0-9._-]`, rejecting `__anonymous__` and `fs_*`) |
+| `MEGA2_TEST_EMAIL` | `test.email` (strictly scoped to `test.email`: single lowercase ASCII email <= 320 chars, no `..` domain labels; generic `email` fields such as `megaui.email_from` retain their existing schema contract) |
+| `MEGA2_TEST_PASSWORD` | `test.password` (`""` or 8-128 chars, secret, redacted in every output) |
+| `MEGA2_TEST_SSH_PUBKEY` | `test.ssh_pubkey` |
+| `MEGA2_SSH_ENABLED` | `ssh.enabled` |
+| `MEGA2_SSH_PORT` | `ssh.port` (strict decimal integer `1024..65535`, no surrounding whitespace) |
+| `MEGA2_OCI_MAX_LAYER_SIZE` | `oci.max_upload_chunk_bytes` (`oci.max_layer_size` mirrors the canonical value, provenance and value state; accepts exact integer-scaled integer/decimal/unit spellings such as `1.5G`, `1 G`, `1048576B`, `01048576`, `1048576.0` within `1M..64G`) |
+
+Unless explicitly overridden, `paths.secrets_dir` resolves to
+`$DEPLOY_DIR/secrets/$PROJECT`.

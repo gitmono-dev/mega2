@@ -558,24 +558,161 @@ run_py() {
 }
 
 # ---------------------------------------------------------------------------
-# DL-04: read-only option-schema exports (`config defaults|show`,
-# `--dump-defaults`, `--print-config`). Legacy wizard dispatch stays in
-# sh_10_wizard.sh and is untouched; this hook only claims the new CLI surface.
+# DL-42: strict CLI boundary. Only the legacy wizard surface (no arguments,
+# help, `--self-test*`, a single mode/compose/URL argument) falls through to
+# sh_10_wizard.sh; every other command, flag and unknown token reaches the
+# Python CLI so unknown input fails closed with a structured error.
 # ---------------------------------------------------------------------------
 
-dl_cli_new_surface() {
-  [[ $# -gt 0 ]] || return 1
-  case "${1:-}" in
-    config|--dump-defaults|--print-config) return 0 ;;
+dl_cli_trim_ascii_spaces() {
+  local s="${1-}"
+  s="${s#"${s%%[! $'\t']*}"}"
+  s="${s%"${s##*[! $'\t']}"}"
+  printf '%s' "$s"
+}
+
+dl_cli_normalize_legacy_arg() {
+  local arg="${1-}" trimmed
+  DL_NORMALIZED_ARG="$arg"
+  case "$arg" in
+    [Hh][Tt][Tt][Pp]://*)
+      DL_NORMALIZED_ARG="http://${arg#*://}"
+      return 0
+      ;;
+    [Hh][Tt][Tt][Pp][Ss]://*)
+      DL_NORMALIZED_ARG="https://${arg#*://}"
+      return 0
+      ;;
+  esac
+  trimmed="$(dl_cli_trim_ascii_spaces "$arg")"
+  case "$trimmed" in
+    megaui|MegaUI|MEGAUI|storage|storage-only|STORAGE|STORAGE-ONLY)
+      DL_NORMALIZED_ARG="$trimmed"
+      ;;
+  esac
+  return 0
+}
+
+dl_cli_valid_http_url() {
+  local raw="${1:-}"
+  case "$raw" in
+    [Hh][Tt][Tt][Pp]://*|[Hh][Tt][Tt][Pp][Ss]://*) ;;
+    *) return 1 ;;
+  esac
+  command -v python3 >/dev/null 2>&1 || return 1
+  python3 -I -B -c '
+import ipaddress, re, sys, unicodedata, urllib.parse
+try:
+    text = sys.argv[1].encode("utf-8", "surrogateescape").decode("utf-8")
+except UnicodeDecodeError:
+    sys.exit(1)
+if not text.lower().startswith(("http://", "https://")):
+    sys.exit(1)
+if any(ch.isspace() or ord(ch) < 32 or 127 <= ord(ch) <= 159 for ch in text):
+    sys.exit(1)
+try:
+    parsed = urllib.parse.urlsplit(text)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        sys.exit(1)
+    port = parsed.port
+    if port is not None and not (0 <= port <= 65535):
+        sys.exit(1)
+    if any(ord(ch) > 127 and any(d in "/?#@:[]\\" or d.isspace() for d in unicodedata.normalize("NFKC", ch)) for ch in parsed.netloc):
+        sys.exit(1)
+    if "@" in parsed.netloc:
+        userinfo, authority = parsed.netloc.rsplit("@", 1)
+        if "[" in userinfo or "]" in userinfo:
+            sys.exit(1)
+    else:
+        authority = parsed.netloc
+    if "[" in authority or "]" in authority:
+        if not authority.startswith("[") or "]" not in authority:
+            sys.exit(1)
+        end = authority.index("]")
+        ipv6_host = authority[1:end]
+        suffix = authority[end + 1:]
+        if "[" in ipv6_host or "]" in ipv6_host or "%" in ipv6_host:
+            sys.exit(1)
+        if suffix and not (suffix.startswith(":") and len(suffix) > 1 and suffix[1:].isdigit()):
+            sys.exit(1)
+        ipaddress.IPv6Address(ipv6_host)
+        sys.exit(0)
+    host_part, sep, port_part = authority.partition(":")
+    if not host_part or (sep and (not port_part or ":" in port_part or not port_part.isdigit())):
+        sys.exit(1)
+    if any(ord(ch) < 128 and not (ch.isalnum() or ch in "._-") for ch in host_part):
+        sys.exit(1)
+    if any(ord(ch) >= 128 for ch in host_part):
+        puny = host_part.encode("idna").decode("ascii")
+        sys.exit(0 if re.fullmatch(r"[A-Za-z0-9._-]+", puny) else 1)
+    sys.exit(0 if re.fullmatch(r"[A-Za-z0-9._-]+", host_part) else 1)
+except (UnicodeError, ValueError):
+    sys.exit(1)
+' "$raw"
+  return $?
+}
+
+dl_cli_legacy_passthrough() {
+  [[ $# -eq 0 ]] && return 0
+  [[ $# -eq 1 ]] || return 1
+  local arg="${1-}" trimmed cleaned cleaned_no_tab
+  case "$arg" in
+    -*) return 1 ;;
+    [Hh][Tt][Tt][Pp]://*|[Hh][Tt][Tt][Pp][Ss]://*)
+      dl_cli_valid_http_url "$arg"
+      return $?
+      ;;
+    "")
+      return 0
+      ;;
+  esac
+  trimmed="$(dl_cli_trim_ascii_spaces "$arg")"
+  case "$trimmed" in
+    megaui|MegaUI|MEGAUI|storage|storage-only|STORAGE|STORAGE-ONLY)
+      cleaned_no_tab="$(printf '%s' "$arg" | LC_ALL=C tr -d '\001-\010\013-\037\177')"
+      [[ "$cleaned_no_tab" == "$arg" ]] && return 0
+      return 1
+      ;;
+  esac
+  case "$arg" in
+    *.yml|*.yaml)
+      cleaned="$(printf '%s' "$arg" | LC_ALL=C tr -d '\001-\037\177')"
+      [[ "$cleaned" == "$arg" ]] && return 0
+      return 1
+      ;;
   esac
   return 1
 }
 
+dl_cli_handled_by_wizard() {
+  [[ $# -eq 0 ]] && return 0
+  case "${1:-}" in
+    -h|--help|--self-test-gateway)
+      [[ $# -eq 1 ]] && return 0
+      return 1
+      ;;
+    --self-test)
+      if [[ $# -eq 1 ]] || [[ $# -eq 2 && "${2:-}" == --strict-engine ]]; then
+        return 0
+      fi
+      return 1
+      ;;
+  esac
+  dl_cli_legacy_passthrough "$@"
+}
+
 if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
-  if dl_cli_new_surface "$@"; then
+  if ! dl_cli_handled_by_wizard "$@"; then
+    if ! command -v python3 >/dev/null 2>&1; then
+      printf '{"error": {"code": "MISSING_PREREQUISITE", "message": "python3 is required to validate or dispatch CLI arguments."}}\n' >&2
+      exit 2
+    fi
     reset_runtime_state
     dl_cli_rc=0
     run_py cli "$@" || dl_cli_rc=$?
     exit "$dl_cli_rc"
+  elif [[ $# -eq 1 ]]; then
+    dl_cli_normalize_legacy_arg "$1"
+    set -- "$DL_NORMALIZED_ARG"
   fi
 fi
