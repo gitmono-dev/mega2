@@ -146,19 +146,19 @@ docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml --profil
 
 A loopback relay inside the container makes `127.0.0.1:9000` (HTTP), `127.0.0.1:2222` (SSH), and `127.0.0.1:29000` (RustFS) match the host addresses.
 
-Opt-in cases (cases that need a different mega2 configuration) always run through the host-side helper, which uses `trap` to restore mega2 to the default configuration whether the case passes or fails; after the switch and after the restore, it reads the compose config hash label of the running mega2 container and compares it with the hash of the switched configuration and of the default configuration, respectively ([plan-20261001](plan/plan-20261001.md) FIX-BB-07):
+Run temporary profile changes through the host helper, one at a time. Start with a verified default token stack and keep the same image, project, credential revision and sources. Under the stack lock the helper checks the default deployment, stops mega2 and runs `mega2-private-init` and `mega2-private-check` with the target files. It checks the delivered profile against the selected source before recreation with `--no-deps --force-recreate`. It then checks the running Compose hash, health, mounts and actual profile. Anonymous mode changes only the initializer source and can have the same application hash. Failed checks prevent case execution. Delivery and startup each have a 180-second limit. On success or failure the helper repeats delivery and verification with the default configuration. Logs contain status and result markers. Keep credentials and sensitive digests private.
 
 ```bash
 scripts/bb_optin_run.sh <none|gc|local|views> <script> '<case>' target/tmp/<log>
 scripts/bb_optin_run.sh --selftest local target/tmp/<log>   # self-test: stub command exits 1
 ```
 
-`views` mode overlays `docker/docker-compose-storage-only.views.yml` and accepts only `libra_view_smoke.sh`; before switching stacks it recreates the separate database `mega2_hp25_views` and flushes Redis logical database 1. `--selftest views` runs the reset, the stack switch, the stub command, and the default stack restore, but not the prepare step.
+`views` accepts only `libra_view_smoke.sh` and requires an exclusive, disposable test project. The helper moves the old directory to `hp25-views.retired-<nonce>` on the same volume, recreates `mega2_hp25_views`, clears Redis logical database 1 and performs explicit cutover for that new database. Retired directories contain old keys. Verify ownership and secure them under your backup policy. `--selftest views` runs reset, switch, self-test and restoration, skipping view preparation.
 
 - `scripts/bb_optin_run.sh` exit code 0: the case passed and mega2 has been restored to the default configuration (the log contains `bb-optin: restored mega2 (config hash match)`).
-- `scripts/bb_optin_run.sh` exit code 1: the case failed, or after the switch the compose config hash label of the running mega2 container is not the hash of the switched configuration (the case did not run); in both cases mega2 has been restored to the default configuration.
-- `scripts/bb_optin_run.sh` exit code 2: argument or precondition error (unknown mode, missing env-file, script does not match the mode, another helper holds the stack lock); the stack was not switched.
-- `scripts/bb_optin_run.sh` exit code 3: restore failed (the config hash of the running mega2 is not the default configuration's hash, or mega2 is unhealthy); run `docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml up -d --wait --force-recreate mega2` manually.
+- Exit code 1 indicates a failed case or switch check with successful default restoration.
+- Exit code 2 before switching indicates invalid arguments, a held lock, an active one-off job or an invalid default baseline. A case can itself return 2 after switching. Check the restoration markers in the log.
+- Exit code 3 means restoration could not be verified. Confirm mega2 has stopped, fence writes and check that any failed one-off job has exited. Verify the image, original private files and `MEGA2_PRIVATE_REVISION`, then remove mode overrides. Repeat the delivery and read checks from section 8 with the default files. Verify the delivered profile matches `config/config-storage-only.toml` before recreation. Check `/readyz`, token authentication and retained data before reopening access. If Redis or database identity changed, follow the deployment guide for fenced explicit recovery first.
 
 ### 8.1 Compose black-box Git protocol smoke (`git` client)
 
@@ -362,12 +362,9 @@ Source of truth for architecture and endpoints: [`refactoring/oci.md`](./refacto
 
 ### 10.1 Enablement conditions
 
-`/v2` has a **double gate**; both must hold:
+Both storage-only and review deployments mount `/v2` by default. Omitting `[oci]` leaves `oci.enabled` set to `true`. To disable OCI set `enabled = false` under `[oci]` explicitly. Switching to anonymous writes does not disable OCI.
 
-1. storage-only: the configuration sets `git.push_auth` explicitly (`token` or `none`) — same as section 3;
-2. `[oci] enabled = true`.
-
-If either is missing, `/v2` is **not mounted** (bare 404). `enabled=true` without storage-only → **startup refused**. The `config/config-storage-only.toml` sample already contains the enabling section; the review shape / shapes with `push_auth` omitted must not turn this switch on.
+To issue and revoke `access_token` through website sessions on this storage-only OCI process, set both `oci.enabled = true` and `oci.accept_user_tokens = true` (the latter defaults to `false`) and configure a nonempty `[oauth].website_api_base_url`. Browser sessions then use `WebsiteSessionStore`. The additional user endpoints are `/api/v1/user/token/generate`, `/api/v1/user/token/list` and `/api/v1/user/token/{key_id}`. SSH, notification and `GET /api/v1/user` routes remain unavailable. Enabling OCI alone leaves sessions and token routes unchanged. The `accept_user_tokens` setting does not change how `/v2` accepts access tokens. Point MegaUI at the process serving both `/v2` and the token API and use the same PostgreSQL database.
 
 ### 10.2 `docker login` and push
 
@@ -408,6 +405,8 @@ docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml --profil
 Registered cases: `OCI ping`, `OCI oras push and pull`, `OCI reject unauthenticated push`, `OCI chunked blob upload`, `OCI cross-repo blob mount`, `OCI manifest HEAD and conditional GET`, `OCI blob range`, `OCI tags list pagination`, `OCI image index manifest`, `OCI reject manifest with unknown blob`, `OCI delete unsupported`, `OCI catalog not implemented`, `OCI not mounted without oci section (none)`.
 
 Without `MEGA2_SMOKE_CASE`, all default-stack cases run; opt-in cases (auth-none) run only through `scripts/bb_optin_run.sh none oci_client_smoke_storage_only.sh '<case>' <log>`.
+
+The legacy case `OCI not mounted without oci section (none)` expects 404. Omitting `[oci]` now enables OCI by default and `GET /v2/` returned 200. Use `scripts/bb_optin_run.sh none artifacts_smoke_storage_only.sh 'ART anonymous write (none)' target/tmp/anonymous.log` to verify anonymous writes, commits, readback and restoration of the default profile.
 
 ## 11. storage-only Artifacts protocol black box (curl)
 
@@ -538,7 +537,9 @@ View history after `recycle-filter` is the same as before recycling; view histor
 
 ### 13.4 Libra view smoke (opt-in)
 
-First rebuild the mega2 image from the current worktree and start `interop-smoke`; see §8 for the commands. Run the three cases one at a time; on each run the helper recreates the separate database, switches to the views configuration, prepares the view state, and restores the default stack on exit:
+**Client compatibility.** Libra 0.30.808 prints the version and channel on separate lines with `--version`. The single-line parser in `scripts/libra_view_smoke.sh` can exit 2 before the case runs. Check both `libra --version` and `libra -V` in the container. The latter prints one line in this release. The minimum version check still applies. Resolve any missing runtime libraries in the runner image first.
+
+Prepare the isolated stack and `interop-smoke` per section 8. Run the three cases separately. Each run archives the previous views directory, resets the dedicated test database and completes private delivery, read checks and cutover before starting views. After preparation the helper runs the case, then delivers and verifies the default profile on exit.
 
 ```bash
 scripts/bb_optin_run.sh views libra_view_smoke.sh '<case>' target/tmp/hp25-<case>.log

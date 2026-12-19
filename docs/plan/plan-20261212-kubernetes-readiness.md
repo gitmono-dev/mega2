@@ -85,7 +85,7 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-54 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-60 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
@@ -100,6 +100,7 @@
 | `2026-12-17 22:56:59 UTC` | R67 双审修订（`v0.68`） | KRD-31 拆出 KRD-65 配置校验，KRD-61、62 分别拆出 KRD-66、67 命令行。修正交接与发布复核、测试矩阵、依赖、分组、风险、手册及账本。 | KRD-31 → 65，61 → 66，62 → 67 | 双仓计划与五份账本 |
 | `2026-12-17 22:36:15 UTC` | R66 双审修订（`v0.67`） | KRD-31 分拆为自动登记、显式确认、停机恢复、同代加入、操作手册。KRD-17 校验封签后治理链和真实 KUI-12，三方对照原外部摘要。 | KRD-31 → 61..64 | 两计划与五账本，保留已签名成员 |
 | `2026-12-17 22:16:38 UTC` | KRD-56 后 ER-03 复核修订（`v0.66`） | KRD-31 同一命令的参数与配置传递补入分发文件，核对已封签 KUI-28 之后的纯计划签名续接。 | 60 + 37 卡不变 | 双仓 M0 和五份账本 |
+| `2026-12-19 09:48:55 UTC` | KRD-60 本地验收 | 旧栈 opt-in 配置切换与恢复。 | KRD-60 | 实施证据、状态与索引 |
 | `2026-12-19 07:56:25 UTC` | KRD-54 本地验收 | 旧 storage-only 桥接模板的非 root 升级。 | KRD-54 | 实施证据、状态与索引 |
 | `2026-12-19 06:26:00 UTC` | KRD-53 本地验收 | 安装器 gateway 非 root 私有文件交付。 | KRD-53 | 实施证据、状态与索引 |
 | `2026-12-19 03:59:39 UTC` | KRD-33 本地验收 | `linux-storage-only-compose.yml` 卷迁移、host 同端点 cutover 与 Linux 升级文档。 | KRD-33 | 实施证据、状态与索引 |
@@ -9082,7 +9083,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 使用 `docker/docker-compose-storage-only.yml` 及其各模式覆盖，沿用原锁和恢复退出码。`auth-none` 只切换初始化器来源，须先停应用，按生效的文件集重新运行初始化器，确认成功和实际配置摘要后才强制重建应用。默认恢复同样执行且验证默认摘要。比较目标与运行中的应用配置哈希及专属卷内实际配置摘要和目标来源，禁止只比应用 Compose 哈希。日志不输出文件内容或敏感摘要。以无现存资源的独占 Linux Docker 上下文运行真实 `mega2-trunk` 项目，验证前核实项目名、固定卷和端口均未被占用。沿用全局身份、清理和停机规则，`MEGA2_IMAGE=$KRD32_IMAGE_ID` 且禁拉取。
 
@@ -9096,25 +9097,25 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Acceptance criteria:**
 
-- [ ] none 模式投放后才允许启动应用。
-- [ ] 运行中配置与目标源不一致时禁止执行用例。
-- [ ] 用例成功后恢复默认运行配置。
-- [ ] 用例失败后仍恢复默认运行配置。
-- [ ] 切换时初始化器失败不运行测试。
-- [ ] 恢复未通过时以 3 退出。
-- [ ] 原有 gc、local、views、traces 的模式分派契约表不变。
-- [ ] 测试输出不包含夹具机密。
+- [x] none 模式投放后才允许启动应用。
+- [x] 运行中配置与目标源不一致时禁止执行用例。
+- [x] 用例成功后恢复默认运行配置。
+- [x] 用例失败后仍恢复默认运行配置。
+- [x] 切换时初始化器失败不运行测试。
+- [x] 恢复未通过时以 3 退出。
+- [x] 原有 gc、local、views、traces 的模式分派契约表不变。
+- [x] 测试输出不包含夹具机密。
 
 **Verification:**
 
-- [ ] `bash -n scripts/bb_optin_run.sh`。
-- [ ] `bash tests/k8s_bb_optin.sh live-none` 在专属新栈执行 `scripts/bb_optin_run.sh --selftest none "$log"`，要求记录用例运行标识、预期用例退出 1 和默认配置恢复。
-- [ ] `bash tests/k8s_bb_optin.sh success` 实启并确认成功用例后默认鉴权恢复。
-- [ ] `bash tests/k8s_bb_optin.sh stale` 用不同来源、相同应用哈希验证错配拒绝。
-- [ ] `bash tests/k8s_bb_optin.sh init-failed` 检查故障注入时的调用序列。
-- [ ] `bash tests/k8s_bb_optin.sh restore-failed` 核对恢复故障退出码。
-- [ ] `bash tests/k8s_bb_optin.sh modes` 比较四种既有模式分派表。
-- [ ] `bash tests/k8s_bb_optin.sh redaction` 对所有夹具日志扫描测试哨兵，泄漏即失败。
+- [x] `bash -n scripts/bb_optin_run.sh`。
+- [x] `bash tests/k8s_bb_optin.sh live-none` 在专属新栈执行 `scripts/bb_optin_run.sh --selftest none "$log"`，要求记录用例运行标识、预期用例退出 1 和默认配置恢复。
+- [x] `bash tests/k8s_bb_optin.sh success` 实启并确认成功用例后默认鉴权恢复。
+- [x] `bash tests/k8s_bb_optin.sh stale` 用不同来源、相同应用哈希验证错配拒绝。
+- [x] `bash tests/k8s_bb_optin.sh init-failed` 检查故障注入时的调用序列。
+- [x] `bash tests/k8s_bb_optin.sh restore-failed` 核对恢复故障退出码。
+- [x] `bash tests/k8s_bb_optin.sh modes` 比较四种既有模式分派表。
+- [x] `bash tests/k8s_bb_optin.sh redaction` 对所有夹具日志扫描测试哨兵，泄漏即失败。
 
 **Dependencies:** `KRD-54`
 
@@ -34481,6 +34482,14 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-60（2026-12-19 09:48:55 UTC，`CARD_BASE=88c8fb51fdbe9d643537794fd87428212a9508ac`）。已核对 KRD-54 父链、签名头与末尾 DCO，回填其 SHA。8 AC、8 VER 通过。Libra 0.30.808。bash -n scripts/bb_optin_run.sh 通过。bash tests/k8s_bb_optin.sh 逐项运行 live-none、success、stale、init-failed、restore-failed、modes、redaction。每个实启项在 Linux 引擎先查固定项目、卷、网络及 6 端口为空，独占 mega2-trunk。从 KRD32 记录复核标签及输入，固定 sha256:52e048833ecdc86f30f294f8a95ff09c7966db5dbebeb97dd6b3437d623e7133 和 never，逐任务和应用核对真实 ID。仅测试 runner 使用 Dockerfile.interop-smoke 的 base 阶段（仅需 HTTP、命令行工具和转发，未用内置 Libra 客户端），固定本次构建 ID 且禁拉取，仓库脚本只读挂载。独占测试栈每轮仅按项目归属和镜像 ID 回收，6 次复查均无遗留。
+实核默认和 none 应用哈希相同、两来源摘要不同。停应用后交付再读检，核对卷内实际摘要后重建，逐次复核运行镜像、健康、挂载、哈希及内容。live-none 输出用例运行标识并按预期退出 1。success 实际执行 ART anonymous write (none)，匿名写入、提交及读回 PASS，退出 0。两者均恢复默认 token 配置。stale 未投放错配及 init-failed 初始化器失败均拒绝执行，检查调用顺序和默认恢复，退出 1。restore-failed 保留错误配置触发恢复验证失败，退出 3 且应用已停。modes 比较原 gc、local、views、traces 四个分派。redaction 在新栈重跑全部实启路径，注入随机哨兵并逐个扫描 stdout、stderr 及 0600 日志，均无哨兵、测试令牌或敏感摘要。补测连续两次 views 自测，旧目录隔离、重置专用库、新库割接和默认恢复通过，解决 KRD-54 P2-1。未执行完整 HP-25 客户端用例。单次投放、启动分别以单调时钟限制 180 秒。
+另测旧 OCI not mounted without oci section (none) 得到 200，旧断言期望 404，失败后默认配置成功恢复。核对 src/config/model.rs 与 src/config/tests.rs，当前 OCI 缺省为开启。旧用例未改，已记双语指南，未作为成功证据。nightly fmt、全目标全特性 clippy、两项构建、双仓静态与文档链接均通过。
+最终版本额外在实启栈用活动的一次性容器验证基线阶段退出 2，原应用保持健康，未调用停服。自测两轮 views 新代际均核验且不同，退役目录属主 10001 且保留原密钥。保留限格式 FAIL、SKIP 与汇总数量，包含 traces 路径，继续过滤服务正文和诊断。补正双语 §10.1。
+额外 HP-25 互操作。官方 Dockerfile.interop-smoke 最终阶段安装与宿主相同的 Libra 0.30.808 后缺 libxcb.so.1 等依赖。仅本次临时 Linux runner 补充运行库。用真实 helper 完成 views 初始化、seed、回收 SQL、register 与准备后复核。原 scripts/libra_view_smoke.sh 严格单行解析与两行 --version 冲突，退出 2，恢复成功。仅在临时只读脚本副本把版本查询改为同版客户端的 -V（保留最低版本和所有业务断言），view_http_clone_fetch 经 helper 实跑 PASS，默认恢复成功。两轮均回收。外部 runner 及用例文件未改，上述原版兼容性限制已写入双语指南，未将对照组计为原版通过。
+最后增加 gc、local 实启，均命中用例标识并按自测约定退出 1，默认恢复和日志扫描通过。views 非自测准备脚本的整个进程组也设 180 秒上限，按上述同版 -V 对照补跑完整 view_http_clone_fetch 仍通过。两份指南 §10.1 对齐。八项 VER 已全部重新通过，脚本校验值一致。两个原有外部脚本兼容性问题在本卡计划证据中分别保留，未将旧 OCI 404 或未适配多行版本的原脚本计为通过。
+Codex 具名处置。首审 PASS（P2=4，sha256 0b821c8603836d7e7fa730d84c9742b657aa93eba6e728c77c42f8fc10fbd22c）后增加活动任务前检、结果过滤、文档勘误与 views 重入实证。复审 PASS（P2=4，sha256 6363dc9c13eefc0fb1b6c42e10f63c9ed55b2c291aa488d38590c84b691d6255）后补 gc、local、英文段落及准备时限。终审 P2-1/2 的后续归属均由 Codex 登记至独立互操作维护，KRD-16 复核并在 KRD-17 发布说明披露。traces 仅验证分派，未实启，驱动按 http 子用例输出但现有成功判定要求整体标志，过滤器不会保留其子用例和汇总，主机 traces 不能据此验收。原版 HP-25 镜像依赖与版本解析、旧 OCI none 404 预期未修，后续须在对应文件范围修复并用原版重验。KRD-54 要求的 views 助手归档、reset 后显式割接、重复自测与默认恢复均已落地，原版客户端全流程仍阻断，不将补测替代原版结果。终审 P2-3 按 ER-03 登记两语言 §10.1、§10.4 为同写集切换风险的附带事实订正，不计入行为验收。两份本次构建的临时 runner 镜像也已按标签和引用核对后移除。 本卡 SHA 由后续提交回填。
+
 KRD-54（2026-12-19 07:56:25 UTC，`CARD_BASE=05d6e74750a40d57f24509e4ecc67897e851f2c7`）。已核对 KRD-53 父链、签名头与末尾 DCO，回填其 SHA。8 AC、3 VER 通过。Libra 0.30.808，KRD32 候选标签、构建输入和 ID 复核，mega2 及四类任务固定 sha256:52e048833ecdc86f30f294f8a95ff09c7966db5dbebeb97dd6b3437d623e7133 和 never。基础及分别叠加 auth-none、views 的 upgrade 配置均渲染通过。bash tests/k8s_storage_upgrade.sh 在 Linux 引擎独占随机项目串行实启三组，临时覆盖只移除依赖端口及改用随机回环 HTTP 端口。每组从已核验的 v0.45.12 摘要以 UID 0 写入 /project/retained.txt，停写并复核绑定。views 首次实测重建丢失原临时目录的 Vault 密钥，已改用持久卷独立子目录，最终测试重现原 /tmp 路径并从停止的旧容器导入原数据后迁移。普通和 views 写入使用假令牌，auth-none 匿名。两次迁移仅改 UID 0，21001:21002 不变。逐任务及应用检查镜像、用户和网络。PG、Redis、domain、配置及只读挂载一致。先投放再读检，令牌源 0600，对照交付摘要。专属新卷轮换，将假令牌改为错误属主，验证检查器及应用入口同时拒启，复投并回退原卷。三组均审计隔离域提交、已存高水位及四方时钟，等待越界，显式恢复，再次停写、同卷重启 Redis、核实 run_id 变化与代际留存，再显式恢复。总计 6 次迁移、6 次割接、6 次负控拒启、12 次 UID 10001 读回与 /readyz 200，均通过，逐项目复核清理。测试前后核验脚本和模板哈希一致。
 source .env.test && bash tests/k8s_redis_persistence.sh --legacy-bridge 通过。初测发现未转换 RDB 不被拒绝，已补与根模板相同的 AOF 清单守卫。复测一次续租后 HTTP 子进程提前退出，未捕获原因，未改断言和时限。当时未取得退出码，无法确认故障性质。按 ER-10 最多 5 次合计 30 分钟限制排查，06:31:54 至 06:35:44 UTC 间隔离诊断复跑和原命令均通过，原因未确定。旧 RDB 拒启后在线转换及备份校验，哨兵、AOF/always/noeviction 均正常。最终脚本恢复 Redis 本机端口且检查渲染值，增加 HTTP 退出码、耗时和续租观测记录。最终同步写往返 23.11 ms，13.62 秒后观察到续租，同卷重启拒绝旧代和无上界确认，恢复后首个 ID 逻辑毫秒超过 1797665059883，清理通过。保留默认四模板入口。nightly fmt、全目标全特性 clippy、两项构建、双仓静态和文档链接均通过。未修改 Rust。BB opt-in 恢复脚本按计划留给 KRD-60，当前仅按文档手工切换。
 旧 views 密钥必须先在停服状态导出再恢复到专用持久子目录。测试保留真实旧路径验证，双语文档说明备份导入和重置隔离。反复重置临时 views 库时旧密钥的配套处置由 KRD-60 覆盖。已说明轮换变量须 export 并持久化，后续 Compose 操作包括冒烟都应沿用。
@@ -34947,8 +34956,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-47` | `in-progress` / `locally-accepted` | `3de0738db3ec96a9856f954c3dcd51fb7ca673ab` | PASS (exit=0): checks 19/19; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=4): sha256:8122e2ebca99dde569e4ee43d42e7fc3d5d74579ddda6dee20382733d09d49bb | `N/A` | 继承 `KRD-17` |
 | `KRD-33` | `in-progress` / `locally-accepted` | `df4f3b7b34fa373a54f39cbc47dafd2ea5e13493` | PASS (exit=0): checks 82/82; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:47db76754d808114a35201e433b90c59c4a8cea1f6d82a0cb28864876ea12ca6 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-53` | `in-progress` / `locally-accepted` | `05d6e74750a40d57f24509e4ecc67897e851f2c7` | PASS (exit=0): checks 3/3; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=4): sha256:39169c6a916c498fe7f3b7cb66bc7fdaeb6c35043b5f9552d3e46d601d1ff8f8 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; docs/deploy-trunk.md; docs/deploy-trunk.en.md | 继承 `KRD-17` |
-| `KRD-54` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 3/3; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:d6349b40ca655232ca6586918da9430942c8f3149156c924bb4e0a5c3c8bc49f | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; docs/deploy-trunk.md; docs/deploy-trunk.en.md; docker/README.md | 继承 `KRD-17` |
-| `KRD-60` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-54` | `in-progress` / `locally-accepted` | `88c8fb51fdbe9d643537794fd87428212a9508ac` | PASS (exit=0): checks 3/3; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:d6349b40ca655232ca6586918da9430942c8f3149156c924bb4e0a5c3c8bc49f | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; docs/deploy-trunk.md; docs/deploy-trunk.en.md; docker/README.md | 继承 `KRD-17` |
+| `KRD-60` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 8/8; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:61f4cff3643e64eec46cac4f7277a5dbd4dd90610777bd300d3e164602e956ce | PASS (exit=0): docs/deploy-trunk.md; docs/deploy-trunk.en.md | 继承 `KRD-17` |
 | `KRD-27` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-34` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-46` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |

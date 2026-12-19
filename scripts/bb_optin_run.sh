@@ -17,11 +17,10 @@
 # The case runs inside the `interop-smoke` service with its opt-in switch set
 # (MEGA2_SMOKE_AUTH_NONE / MEGA2_SMOKE_ARTIFACTS_GC /
 # MEGA2_SMOKE_LOCAL_STORAGE / MEGA2_SMOKE_VIEWS)
-# and its output is tee'd to <log>. After the switch, and again after an
-# EXIT trap recreates mega2 with the default configuration, the helper reads
-# the compose config-hash label of the running mega2 container: it must equal
-# the switched configuration's hash before the case runs, and the default
-# configuration's hash (recorded before the switch) after restoration.
+# and only case result markers go to <log>. In addition to comparing the
+# Compose hash, verify the selected profile, delivered file and live mount.
+# The none overlay changes only the initializer, so the application hash can
+# legitimately stay the same. The EXIT trap repeats delivery and verification.
 #
 # <script> must be an allowed smoke entrypoint for its mode, and a
 # zero exit is only accepted when the log holds `PASS: <case>`.
@@ -33,9 +32,8 @@
 # Exit codes: 0 = case passed and stack restored; 1 = case failed, or the
 # switch did not take effect and the case did not run, and the stack was
 # restored; 2 = argument or precondition error (unknown mode, missing env
-# file, stack lock held) and nothing was switched; 3 = restoration failed
-# (the running mega2's config hash is not the default one, or mega2 is not
-# healthy) and needs manual recovery.
+# file, stack lock held, invalid baseline); 3 = restoration could not be
+# verified and needs manual recovery. A case can also return 2 itself.
 #
 # Test-only knobs: MEGA2_OPTIN_CONFIG_DIR overrides the env-file directory
 # (default `config`); MEGA2_OPTIN_FAULT_RESTORE=hash|unhealthy forces the
@@ -136,6 +134,26 @@ if [ "$selftest" -eq 0 ]; then
     fi
 fi
 
+say() { printf '%s\n' "$*" | tee -a "$log"; }
+
+case_output() {
+    local line
+    while IFS= read -r line; do
+        case "$line" in
+            "==> $case_name"|"PASS: $case_name"|"FAIL: $case_name"|bb-optin-selftest-case-ran|bb-optin-selftest-signed_url_put=true|bb-optin-selftest-signed_url_put=false|bb-optin-selftest-signed_url_put=null)
+                say "$line"
+                ;;
+            "SKIP: $case_name ("*) say "SKIP: $case_name" ;;
+            *" smoke storage_only summary: "*)
+                local counts="${line##* summary: }"
+                if [[ "$counts" =~ ^[0-9]+\ passed,\ [0-9]+\ failed\ [(][0-9]+\ skipped[)]$ ]]; then
+                    say "bb-optin: summary: $counts"
+                fi
+                ;;
+        esac
+    done
+}
+
 if [ "$mode" = traces ]; then
     if [ "$selftest" -eq 1 ]; then
         echo "bb-optin: traces mode has no Compose selftest; nothing switched" >&2
@@ -151,7 +169,7 @@ if [ "$mode" = traces ]; then
     chmod 600 "$log"
     say "bb-optin: running pinned traces HTTP case on host without changing Compose"
     set +e
-    "$ROOT/scripts/$script" --case "$case_name" 2>&1 | tee -a "$log"
+    "$ROOT/scripts/$script" --case "$case_name" 2>&1 | case_output
     case_rc=${PIPESTATUS[0]}
     set -e
     if [ "$case_rc" -eq 0 ] && ! grep -qxF "PASS: http" "$log"; then
@@ -172,73 +190,178 @@ mkdir -p "$(dirname "$log")"
 umask 077
 : > "$log"
 chmod 600 "$log"
-say() { echo "$*" | tee -a "$log"; }
 start_seconds=$SECONDS
 
-config_hash() {
-    "$@" config --hash mega2 | awk '{print $2}'
+# Never log config renderings, file hashes or service output.
+transition() {
+    local phase=$1 fault=$2
+    shift 2
+    BB_BASELINE="${baseline:-}" python3 -I - "$phase" "$fault" "$mode" "${COMPOSE[@]}" "$@" <<'PY'
+from pathlib import Path
+import hashlib
+import json
+import os
+import secrets
+import subprocess
+import sys
+import time
+
+phase, fault, mode, *compose = sys.argv[1:]
+baseline = os.environ.pop("BB_BASELINE")
+deadline = time.monotonic() + 180
+step = "configuration"
+
+
+def run(*args):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    return subprocess.run(args, check=True, text=True, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL, timeout=remaining).stdout.strip()
+
+
+def require(ok):
+    if not ok:
+        raise ValueError
+
+
+def require_idle():
+    require(not run("docker", "ps", "-q", "--filter", "label=com.docker.compose.project=mega2-trunk",
+                    "--filter", "label=com.docker.compose.oneoff=True"))
+
+
+def offline(*args):
+    return run(*compose, "--profile", "upgrade", "run", "-T", "--rm", "--no-deps", "--pull", "never", *args)
+
+
+def verify_running():
+    ref = run(*compose, "ps", "-q", "mega2")
+    require(ref)
+    obj, = json.loads(run("docker", "inspect", ref))
+    labels = obj["Config"]["Labels"]
+    require(obj["State"]["Health"]["Status"] == "healthy" and labels["com.docker.compose.config-hash"] == expected)
+    require(obj["Image"] == image)
+    mounts = {m["Destination"]: m for m in obj["Mounts"]}
+    for target, key in (("/etc/mega2", "config"), ("/run/secrets", "secrets")):
+        vol = config["volumes"]["mega2-trunk-" + key]["name"]
+        require(mounts[target]["Name"] == vol and not mounts[target]["RW"])
+    actual = run("docker", "exec", ref, "sha256sum", "/etc/mega2/config.toml").split()[0]
+    require(actual == digest and source_hash() == digest)
+
+
+def source_hash():
+    return hashlib.sha256(source.read_bytes()).hexdigest()
+
+
+try:
+    config = json.loads(run(*compose, "--profile", "upgrade", "config", "--format", "json"))
+    require(config["name"] == "mega2-trunk")
+    if phase == "baseline":
+        step = "active one-off jobs"
+        require_idle()
+        step = "configuration"
+    services = config["services"]
+    image = run("docker", "image", "inspect", "-f", "{{.Id}}", services["mega2"]["image"])
+    profile, = (m for m in services["mega2-private-init"]["volumes"] if m["target"] == "/source/profile")
+    source = Path(profile["source"])
+    none = phase in ("switch", "verify") and mode == "none"
+    target = "config-storage-only.none.toml" if none else "config-storage-only.toml"
+    require(profile["read_only"] and source == Path("config", target).resolve())
+    digest = source_hash()
+    service, expected = run(*compose, "config", "--hash", "mega2").split()
+    require(service == "mega2" and expected)
+    signature = hashlib.sha256((expected + digest + image).encode()).hexdigest()
+    if phase in ("switch", "verify"):
+        require(signature != baseline)
+    elif phase == "restore":
+        require(signature == baseline)
+    if phase in ("switch", "restore") and fault != "stale":
+        step = "stop"
+        run(*compose, "stop", "mega2")
+        # A timed-out Compose client can leave an initializer running.
+        require_idle()
+        if phase == "switch" and mode == "views":
+            step = "views reset"
+            # A new smoke database needs a new key. Preserve the former directory.
+            offline("--entrypoint", "/bin/sh", "--user", "10001:10001", "mega2-data-migrate",
+                    "-ec", 'cd /var/lib/mega2; test ! -L hp25-views; '
+                    'if test -e hp25-views; then mv -T hp25-views "$1"; fi',
+                    "archive", "hp25-views.retired-" + secrets.token_hex(16))
+            run("scripts/libra_view_smoke_setup.sh", "reset")
+        step = "private delivery"
+        offline("mega2-private-init")
+        offline("mega2-private-check")
+        step = "delivered profile"
+        delivered = offline("--entrypoint", "sha256sum", "mega2-private-check", "/etc/mega2/config.toml")
+        require(delivered.split()[0] == digest and source_hash() == digest)
+        if phase == "switch" and mode == "views":
+            step = "views cutover"
+            offline("mega2-snowflake-cutover")
+        step = "startup"
+        deadline = time.monotonic() + 180
+        run(*compose, "up", "-d", "--wait", "--no-build", "--pull", "never",
+            "--no-deps", "--force-recreate", "mega2")
+    step = "running profile"
+    verify_running()
+    require(fault not in ("hash", "unhealthy"))
+    if phase == "baseline":
+        print(signature)
+except (OSError, ValueError, IndexError, KeyError, TypeError, subprocess.SubprocessError):
+    sys.exit("bb-optin: " + phase + " failed at " + step)
+PY
 }
 
-# Compose stores the service config hash on the container it created.
-running_hash() {
-    local id
-    id=$("${COMPOSE[@]}" ps -q mega2) && [ -n "$id" ] || return 1
-    docker inspect -f '{{index .Config.Labels "com.docker.compose.config-hash"}}' "$id"
-}
+baseline=$(transition baseline "") || exit 2
+say "bb-optin: default profile verified"
 
-default_hash=$(config_hash "${COMPOSE[@]}")
-say "bb-optin: config hash before: $default_hash"
-
-# shellcheck disable=SC2317,SC2329  # invoked indirectly via `trap restore EXIT`
 restore() {
     local rc=$?
     set +e
-    local up_rc=0
-    if [ "$FAULT" != "stale" ]; then
-        "${COMPOSE[@]}" up -d --wait --no-deps --force-recreate mega2 >> "$log" 2>&1
-        up_rc=$?
-    fi
-    local after
-    after=$(running_hash)
-    if [ "$FAULT" = "unhealthy" ]; then up_rc=99; fi
-    if [ "$FAULT" = "hash" ]; then after="fault-injected"; fi
-    rmdir "$LOCK_DIR"
+    transition restore "$FAULT"
+    local up_rc=$?
     if [ "$mode" = views ]; then
         say "bb-optin: views elapsed $((SECONDS - start_seconds))s"
     fi
-    if [ "$up_rc" -eq 0 ] && [ "$after" = "$default_hash" ]; then
+    if [ "$up_rc" -eq 0 ]; then
         say "bb-optin: restored mega2 (config hash match)"
+        say "bb-optin: default profile digest verified"
+        rmdir "$LOCK_DIR"
         exit "$rc"
     fi
-    say "bb-optin: restore FAILED (up exit $up_rc, hash $after, want $default_hash); recover with: docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml up -d --wait --force-recreate mega2"
+    "${COMPOSE[@]}" stop mega2 >/dev/null 2>&1 || say "bb-optin: stop failed; fence writers immediately"
+    say "bb-optin: restore FAILED; keep mega2 offline and follow docs/deploy-trunk.md section 8"
+    rmdir "$LOCK_DIR"
     exit 3
 }
 trap restore EXIT
 
-if [ "$mode" = views ]; then
-    if ! scripts/libra_view_smoke_setup.sh reset >> "$log" 2>&1; then
-        say "bb-optin: views setup reset failed"
-        exit 1
-    fi
+if ! transition switch "$SWITCH_FAULT" "${switched_args[@]}"; then
+    say "bb-optin: switch verification failed; case not run"
+    exit 1
 fi
+say "bb-optin: switched profile verified"
 
-if [ "$SWITCH_FAULT" != "stale" ]; then
-    "${COMPOSE[@]}" "${switched_args[@]}" up -d --wait --no-deps --force-recreate mega2 >> "$log" 2>&1
-fi
-switched_hash=$(config_hash "${COMPOSE[@]}" "${switched_args[@]}")
-if [ "$switched_hash" = "$default_hash" ]; then
-    say "bb-optin: switch did not change the mega2 config (hash $switched_hash)"
-    exit 1
-fi
-running=$(running_hash || true)
-if [ "$running" != "$switched_hash" ]; then
-    say "bb-optin: running mega2 config hash ${running:-<none>} is not the switched $switched_hash"
-    exit 1
-fi
-say "bb-optin: switched config hash $default_hash != $running"
+prepare_views() {
+    # The setup script performs a separate stop/start cycle. Bound the whole
+    # group so its Compose client cannot race the EXIT trap on timeout.
+    python3 -I - <<'PY'
+import os
+import signal
+import subprocess
+import sys
+
+with subprocess.Popen(["scripts/libra_view_smoke_setup.sh", "prepare"], start_new_session=True,
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as child:
+    try:
+        sys.exit(child.wait(timeout=180))
+    except subprocess.TimeoutExpired:
+        os.killpg(child.pid, signal.SIGKILL)
+        sys.exit("bb-optin: views preparation timed out")
+PY
+}
 
 if [ "$mode" = views ] && [ "$selftest" -eq 0 ]; then
-    if ! scripts/libra_view_smoke_setup.sh prepare >> "$log" 2>&1; then
+    if ! prepare_views || ! transition verify "" "${switched_args[@]}"; then
         say "bb-optin: views setup prepare failed"
         exit 1
     fi
@@ -251,16 +374,16 @@ if [ "$selftest" -eq 1 ]; then
         echo bb-optin-selftest-case-ran
         v=$(curl -fsS http://127.0.0.1:9000/api/v1/repos/bb-selftest/artifacts/discovery | jq -r .transfers.signed_url_put)
         echo "bb-optin-selftest-signed_url_put=$v"
-        exit 1' 2>&1 | tee -a "$log"
+        exit 1' 2>&1 | case_output
 else
     "${COMPOSE[@]}" --profile interop exec -T -e "$switch_var=1" -e "MEGA2_SMOKE_CASE=$case_name" \
-        interop-smoke bash "/repo/scripts/$script" 2>&1 | tee -a "$log"
+        interop-smoke bash "/repo/scripts/$script" 2>&1 | case_output
 fi
 case_rc=${PIPESTATUS[0]}
 set -e
 # A zero exit only counts when the named case really ran and passed.
 if [ "$selftest" -eq 0 ] && [ "$case_rc" -eq 0 ] && ! grep -qxF "PASS: $case_name" "$log"; then
-    say "bb-optin: '$case_name' exited 0 without a PASS line; treating as failure"
+    say "bb-optin: missing PASS marker; treating as failure"
     case_rc=1
 fi
 exit "$case_rc"

@@ -146,19 +146,19 @@ docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml --profil
 
 容器内的环回中继让 `127.0.0.1:9000`（HTTP）、`127.0.0.1:2222`（SSH）、`127.0.0.1:29000`（RustFS）与宿主机地址一致。
 
-opt-in case（需要切换 mega2 配置的 case）一律经宿主侧 helper 运行，helper 用 `trap` 保证无论成败都把 mega2 恢复为默认配置；切换后与恢复后都读取运行中 mega2 容器的 compose config hash 标签，分别与切换配置、默认配置的 hash 比对（[plan-20261001](plan/plan-20261001.md) FIX-BB-07）：
+需要临时切换配置的用例由宿主机脚本串行执行。先启动并核对默认 token 栈，保持相同的镜像、项目、凭据版本和源文件。脚本在栈锁内检查默认运行状态，然后停止应用，按目标文件集运行 `mega2-private-init` 和 `mega2-private-check`。启动前核对专属卷内配置与目标源的摘要，使用 `--no-deps --force-recreate` 重建后再核对运行容器的 Compose 哈希、健康状态、挂载和实际配置。匿名模式只改变初始化器来源，应用哈希可能相同。任一检查失败均不得运行用例。交付和启动各限时 180 秒。用例结束后，无论成败都按相同步骤恢复默认配置。日志只保留状态与结果标记，禁止分享凭据和敏感摘要。
 
 ```bash
 scripts/bb_optin_run.sh <none|gc|local|views> <script> '<case>' target/tmp/<log>
 scripts/bb_optin_run.sh --selftest local target/tmp/<log>   # 自测：桩命令退出 1
 ```
 
-`views` 模式叠加 `docker/docker-compose-storage-only.views.yml`，只接受 `libra_view_smoke.sh`；切栈前重建独立库 `mega2_hp25_views` 并清空 Redis 逻辑库 1。`--selftest views` 执行 reset、切栈、桩命令及默认栈恢复，不执行 prepare。
+`views` 只接受 `libra_view_smoke.sh`。必须使用独占、可丢弃的测试项目。脚本将旧目录隔离到同一数据卷的 `hp25-views.retired-<随机值>`，然后重建 `mega2_hp25_views`、清空 Redis 逻辑库 1 并在该新库显式割接。退役目录含旧密钥，核实归属并按备份策略单独保管。`--selftest views` 会重置、切换、自测并恢复，跳过视图准备。
 
 - `scripts/bb_optin_run.sh` 退出码 0：case 通过，且 mega2 已恢复默认配置（log 含 `bb-optin: restored mega2 (config hash match)`）。
-- `scripts/bb_optin_run.sh` 退出码 1：case 失败，或切换后运行中 mega2 容器的 compose config hash 标签不是切换配置的 hash（case 未运行）；两种情况下 mega2 都已恢复默认配置。
-- `scripts/bb_optin_run.sh` 退出码 2：参数或前置错误（未知模式、env-file 缺失、脚本与模式不匹配、另一个 helper 持有栈锁），未切栈。
-- `scripts/bb_optin_run.sh` 退出码 3：恢复失败（运行中 mega2 的 config hash 不是默认配置的 hash，或 mega2 不健康），需人工执行 `docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml up -d --wait --force-recreate mega2`。
+- 退出码 1 表示用例失败或切换核验未通过，默认配置已恢复。
+- 退出码 2 可能表示参数错误、已有栈锁、一次性任务活动中或默认基线不符，此时未切换。若已运行用例，用例自身也可能返回 2，请核对日志中的恢复结果。
+- 退出码 3 表示恢复未通过。立即确认应用已停止，隔离写入，检查失败的一次性任务是否已退出。核实应用镜像、原始私有文件及 `MEGA2_PRIVATE_REVISION`，移除模式覆盖参数。按第 8 节轮换步骤重新交付默认文件并读检。确认实际配置与 `config/config-storage-only.toml` 一致后重建，验证 `/readyz`、默认鉴权和保留数据，再恢复访问。若 Redis 实例或数据库身份有变，先按部署指南停写并显式恢复。
 
 ### 8.1 Compose 黑盒 Git 协议 smoke（`git` 客户端）
 
@@ -362,12 +362,7 @@ SELECT ref_name, ref_git_id FROM import_refs WHERE repo_id = <同一 id> ORDER B
 
 ### 10.1 启用条件
 
-`/v2` **双重门**：必须同时满足
-
-1. storage-only：配置显式 `git.push_auth`（`token` 或 `none`）——与第 3 节相同；
-2. `[oci] enabled = true`。
-
-缺一则**不挂载** `/v2`（裸 404）。`enabled=true` 且非 storage-only → **启动拒绝**。`config/config-storage-only.toml` 样例已含启用段；review / 省略 `push_auth` 的形态不得打开本开关（review 形态保留既有 `/api/v1/user/ssh` 等路由）。
+存储模式和评审模式都默认挂载 `/v2`。省略 `[oci]` 时 `oci.enabled` 默认为 `true`，如需关闭，请显式设置 `[oci]` 下的 `enabled = false`。切换到匿名写模式不会自动关闭 OCI。
 
 若要让同一 storage-only OCI 进程经 website 会话签发/吊销 `access_token`，必须同时满足 `oci.enabled = true`、`oci.accept_user_tokens = true`（默认 `false`）以及 `[oauth].website_api_base_url` 非空；此时进程把浏览器会话切换为 `WebsiteSessionStore`，并仅挂载 `/api/v1/user/token/generate`、`/api/v1/user/token/list`、`/api/v1/user/token/{key_id}` 三条路由（不挂 SSH、通知或 `GET /api/v1/user`）。只打开 `oci.enabled` 不挂这些路由，也不切换会话；`accept_user_tokens` 不改变 `/v2` 对 `access_token` 的接受。部署时 megaui 的 mega2 基址必须指向这个同时提供 `/v2` 与 token API 的进程，并且共用同一个 Postgres。
 
@@ -410,6 +405,8 @@ docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml --profil
 已登记 case：`OCI ping`、`OCI oras push and pull`、`OCI reject unauthenticated push`、`OCI chunked blob upload`、`OCI cross-repo blob mount`、`OCI manifest HEAD and conditional GET`、`OCI blob range`、`OCI tags list pagination`、`OCI image index manifest`、`OCI reject manifest with unknown blob`、`OCI delete unsupported`、`OCI catalog not implemented`、`OCI not mounted without oci section (none)`。
 
 不设 `MEGA2_SMOKE_CASE` 时整跑全部默认栈 case；opt-in case（auth-none）只经 `scripts/bb_optin_run.sh none oci_client_smoke_storage_only.sh '<case>' <log>` 运行。
+
+注意，旧用例 `OCI not mounted without oci section (none)` 预期 404。当前省略 `[oci]` 时默认开启 OCI，实测 `GET /v2/` 为 200。可用 `scripts/bb_optin_run.sh none artifacts_smoke_storage_only.sh 'ART anonymous write (none)' target/tmp/anonymous.log` 验证匿名写入、提交、读回及默认恢复。
 
 ## 11. storage-only Artifacts 协议黑盒（curl）
 
@@ -540,7 +537,9 @@ HTTP 服务即可从已提交水位继续。
 
 ### 13.4 Libra 视图 smoke（opt-in）
 
-先用当前工作树重建 mega2 镜像并启动 `interop-smoke`，命令见 §8。三个 case 逐一运行；每次 helper 都重建独立库、切到 views 配置、准备视图状态，并在退出时恢复默认栈：
+**客户端兼容性**。Libra 0.30.808 的 `--version` 返回版本和通道两行。现有 `scripts/libra_view_smoke.sh` 按单行解析，可能在用例执行前以 2 退出。先核对容器中的 `libra --version` 和 `libra -V`。后者在该版本输出单行，仍需满足脚本的最低版本要求。若缺少运行库，先修复测试镜像。
+
+按第 8 节准备隔离栈及 `interop-smoke`。三个用例逐一执行。每轮脚本都会隔离上轮的 views 目录，重置专用测试库，完成私有文件交付、读检及新库割接后才启动 views。准备完成后执行用例，退出时重新交付默认配置并核验。
 
 ```bash
 scripts/bb_optin_run.sh views libra_view_smoke.sh '<case>' target/tmp/hp25-<case>.log
