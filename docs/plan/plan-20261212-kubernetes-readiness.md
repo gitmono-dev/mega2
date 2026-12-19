@@ -74,7 +74,7 @@
 | 关联计划/文档 | 关系与边界说明 |
 |---|---|
 | [`plan-long.md`](plan-long.md) | 承接 `SB-01`（生产零新增 `unwrap`/`expect`/`panic`）、`SB-02`（`SecretString` 凭证统一收敛，对应 `KRD-12`）与 `SB-03`（测试与 CI 质量门禁）长期要求 |
-| `../megaui/docs/plan/plan-20261212-kubernetes-readiness.md` | 配对计划（覆盖 `megaui` `KUI-01..KUI-38`）；双方通过 `DEP-KRD-01`（← `DEP-KUI-02`）、`DEP-KRD-02`（→ `DEP-KUI-03`）、`DEP-KRD-05`（`KRD-36` → `DEP-KUI-04`）与 `DEP-KRD-06`（← `DEP-KUI-05`）建立严格无环单向依赖；对端 `KUI-28` 先向 `KRD-28`、`KRD-45`、`KRD-48`、`KRD-35`、`KRD-30` 与 `KRD-36` 交付本地候选镜像（`pull_policy: never`；本地接受集为 `KUI-01..11`、`KUI-15..37` 共 34 张），`KRD-19`/`KRD-44` 分别对齐两份根模板，`KRD-28`/`KRD-45`/`KRD-48`/`KRD-35`/`KRD-30` 对齐测试 Compose，终由 `KRD-36`（`handoff`）完成全栈协作鉴权与 WS 拒绝联调并向 `../megaui` `KUI-13` 交付 `DEP-KRD-05`，共同在 `KRD-17` 完成 `v${NEXT_PATCH}` 双仓同版本 `patch` 发布 |
+| `../megaui/docs/plan/plan-20261212-kubernetes-readiness.md` | 配对计划（覆盖 `megaui` `KUI-01..KUI-40`）；双方通过 `DEP-KRD-01`（← `DEP-KUI-02`）、`DEP-KRD-02`（→ `DEP-KUI-03`）、`DEP-KRD-05`（`KRD-36` → `DEP-KUI-04`）与 `DEP-KRD-06`（← `DEP-KUI-05`）建立严格无环单向依赖；对端 `KUI-28` 先向 `KRD-28`、`KRD-45`、`KRD-48`、`KRD-35`、`KRD-30` 与 `KRD-36` 交付本地候选镜像（`pull_policy: never`；本地接受集为 `KUI-01..11`、`KUI-15..37`、`KUI-39..40` 共 36 张），`KRD-19`/`KRD-44` 分别对齐两份根模板，`KRD-28`/`KRD-45`/`KRD-48`/`KRD-35`/`KRD-30` 对齐测试 Compose，终由 `KRD-36`（`handoff`）完成全栈协作鉴权与 WS 拒绝联调并向 `../megaui` `KUI-13` 交付 `DEP-KRD-05`，共同在 `KRD-17` 完成 `v${NEXT_PATCH}` 双仓同版本 `patch` 发布 |
 | `docs/plan/plan-20261212-deploy-local.md` | 同仓并发草稿。草稿版本、卡数与仲裁说明以 `plan-status.md` 现行行为准。双方共享 `Cargo.toml`、`Dockerfile`、`docs/deployment.{md,zh.md}` 与 Compose。`DEP-KRD-04` 规定谁先通过双审谁先占用 `v${NEXT_PATCH}` |
 | `docs/plan/plan-20261213-pi-agent-service.md` | 并行计划共享 Compose 和版本，按 `DEP-KRD-04` 串行，禁止交错提交与发布。 |
 | [`plan-20261201-service-principal-bot.md`](plan-20261201-service-principal-bot.md) | 沿用其已验证的 `v2.6` 模板结构与 `AGENTS.md:295` 远端 `mono-engine-deploy.yml` 门禁口径 |
@@ -85,12 +85,14 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-30 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**R75 修复窗口双审通过，待签名，KRD-36 阻塞**。仅在同稿双审、签名与既有成员复核后执行 KUI-39 和 KUI-40。
 
 ### 修订历史
 
 | 时间 | 触发 | 变更内容 | 原卡 → 新卡 | 受影响的引用 |
 |---|---|---|---|---|
+| `2026-12-19 16:04:51 UTC` | R75 独立双审（`v0.75`） | 修复窗口双审均通过，已复核原 100 个成员与 9 笔治理提交。 | 78 + 40 卡 | 配对计划及五账本 |
+| `2026-12-19 15:50:23 UTC` | R75 修复窗口（`v0.75`） | 记录缺失文档 500 的阻塞、修复和新候选约束 | KRD-36、KUI-39、KUI-40 | 78 + 40 卡与五账本 |
 | `2026-12-18 01:18:20 UTC` | R73 独立双审（`v0.73`） | 两份报告均通过，绑定双仓冻结字节、报告摘要与处置记录，准备签名落地。 | 78 + 38 卡不变 | 双仓 M0 和五份账本 |
 | `2026-12-18 00:56:56 UTC` | R72 双审修订（`v0.73`） | 演练脚本独立输入、交接前置核验和运行目录隔离 | KRD-36、71..78、16..18，KUI-38、12..14 | 78 + 38 卡及五账本 |
 | `2026-12-18 00:31:38 UTC` | R71 双审修订（`v0.72`） | 区分写者重核与信号屏障、隔离演练异常处理、交接命令原文提取与终态核验 | KRD-36、71..78、16..18，KUI-38、12..14 | 78 + 38 卡及五账本 |
@@ -836,9 +838,25 @@ KRD-16 七表面证据严格使用 `PASS (exit=0): KRD-xx; checks N/N; sha256:�
 
 ## 实施顺序
 
-### 配对复审与签名链续接（ER-03，v0.73）
+### 配对修复窗口（ER-03、ER-10，v0.75）
 
-R60、R63、R65 已独立双审并签名，R64 只通过双审，R66 至 R72 未放行。KRD-56 后原 KRD-31 按下列逐卡顺序承接。全量门由修改夹具的 KRD-66 和最后实现卡 KRD-70 执行。KRD-36 之后的清理及兼容审计保留全部实测。无新例外。KRD-31 和 KUI-38 前重开 M0，双审签名及完整回放前禁止继续。
+本轮仅恢复 `FIX-KUI-01`（`KUI-39`）和 `KUI-40` 的串行本地验收，不重写旧历史。`KRD-36` 自 2026-12-19 15:03:19 UTC 起为 `blocked / 空`。原四镜像联调在专用空库上完成碰撞、镜像身份、就绪和 401 核验，VER4 两次返回 500，Web 日志为 `Document not found`、`MEGA_NOT_FOUND`。脱敏前日志保存在仓外，SHA-256 `679c1528c627880f9fe350b3efea831714c9a96b32eec6620edfc0ed557f397c`。未签发通过回执，旧运行目录保持失效并隔离，测试资源已清空。
+
+1. `FIX-KUI-01 → KUI-40 → DEP-KUI-05 → DEP-KRD-06 → KRD-36`。两个新成员串行进入原 `REL-KUI-01` 不推送窗口，版本均为 N/A，仅新增前端 G-03 门族与清单两项，用户已明确批准这两项例外及同范围计数调整，见前端 EX-04、EX-05。保持 `0.45.13` 一次双仓协调发布目标。mega2 已验收 66 张，megaui 已验收 34 张。两仓各保留 R60 原基线、全部成员签名及 R63、R65、R73 落地历史。验收前逐笔核对父链、主题、签名头、DCO、实际写集、A/B、ER-05 及原收据。
+2. 本轮重开 M0，Claude Code 和 Codex 独立双审必须在相同七文件冻结稿上均明确通过。签名前回填双审结果、时间、原文和冻结摘要、处置及状态，保护投影不变。两仓在 `KRD-30` 的 `24268b9462359b23b54ffcad8f73385c24f1b487` 和 R73 前端索引 `31af420169305f20d1da57c9bf3b904d70974baa` 后分别仅提交三份计划文档，主题 `docs(plan): freeze R75 paired readiness review`。megaui 紧接独立签名提交 `docs(plan): synchronize R75 long plan index`，只改 `docs/plan/plan-long.md`。沿用签名、两次独立树链接核验、外部双审收据及受保护投影全检。无额外治理提交。
+3. 保留原 `KUI-28` 封签与实测作为历史，旧摘要 `72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175` 永久停用，不得沿用旧镜像或旧阶段回执作为修复验收。新候选产出后，完成新旧记录、标签与 ID 互斥检查，确认旧候选无消费者，按原归属核验释放旧候选。新窗口独立执行归档来源、默认用户、最小启动、负控、同一守护进程和三镜像身份核对。沿用 KUI-28 的同源重建、失败恢复与保留至最后消费者的约束，独立目录与进程。签发前以本轮原始双审收据核对两仓 review_base、签名及投影。新交接绑定 `KUI-40` 已签名 HEAD、36 成员、8 治理提交，`governance_commit` 保持空。完整 SHA 取自签名提交，镜像 ID 取自构建记录，封签摘要取自首次成功输出，独立只读保存。
+4. 本节对窗口、计数和状态的规定优先于 R73 说明。未更新的 R73 下游脚本和映射仅保留为上轮基线，禁止用来放行。`KUI-40` 签名前只记录 VER1..3，提交后各项与交付条件暂空。新摘要产生后，必须另行对七文件做完整独立双审与签名，回填候选验收、绑定新原始摘要和提交、更新所有下游验签器、写集、证据及消费者映射。重放 `KRD-28/45/48/35/30` 全部受影响的验证，通过后方可从 VER1 重跑 `KRD-36`。保留 200 且 `allow=false`、401、WS 拒绝、清理负控、签名与原子交接的全部门。禁止给缺失文档预置特殊测试权限。未通过前两仓后续联调、审计、推送、标签、镜像发布及 Release 均不放行。`KUI-38` 仍等待 `KRD-16` 的签名交付。失败时隔离未交付候选，按 ER-03 和 ER-10 复审，不改版本、不重置历史、不复用旧结果。
+
+
+#### 修复窗口核验与证据归属
+
+- M0 关闭前，发布者从 R73 只读收据逐一重算两份报告、冻结计划和签名计划字节的 SHA-256。自 R60 双基线按 `libra rev-list --reverse` 枚举至本轮两个指定父提交，对 66 + 34 个成员和 3 + 6 笔治理提交逐笔用 `libra log -1 --pretty=raw` 检查唯一父、非空签名与末尾 DCO，按主题 ID 顺序及 `libra diff --name-only` 对照写集与推进表的 A/B、ER-05、ER-06 和 C/D 来源。两份计划在「实施证据汇总」登记回放，mega2 本轮回填 KRD-30 的 self。三笔签名落地的实际提交、父、写集、DCO、签名头与收据校验由 KUI-39 在该节回填，mega2 于下一次配对复审回填本仓同名记录，避免自指。落地后立即完成验签和收据核验才可开工，任何一步失败停止。
+- KUI-40 使用独立受控进程及新私有根，旧进程延续原根，两者各自从初始化到释放不得换根。新候选准备后核实新旧 ID、标签和路径互斥，逐一查 `docker ps -a --filter ancestor=<旧 ID>` 成功且为空。仅通知旧进程在原根分别调用 `archive_tags verify` 和 `archive_tags release`，逐标签复扫记录。未成功则隔离并停止所有交付。继续保留原始摘要、交接文件、签名及归属证据。
+- 后续双审逐条重写 KRD-36 的父提交、`KRD36_UI_INDEX_SHA`、原 70 笔链、KUI-28 旧摘要与全部消费者、成员计数、写集、哈希、终态及发布命令。KRD-28/45/48/35/30 本地状态仅表示原历史通过，证据待新候选重放。旧 127 节点 DAG 描述只作历史，当前执行顺序以本窗口及既有 78 + 40 卡拓扑为准。
+
+### 历史配对复审与签名链续接（ER-03，v0.73）
+
+R60、R63、R65 已独立双审并签名，R64 只通过双审，R66 至 R72 未放行。KRD-56 后原 KRD-31 按下列逐卡顺序承接。全量门由修改夹具的 KRD-66 和最后实现卡 KRD-70 执行。KRD-36 之后的清理及兼容审计保留全部实测。仅新增前端 G-03 门族与清单两项，用户已明确批准这两项例外及同范围计数调整，见前端 EX-04、EX-05。KRD-31 和 KUI-38 前重开 M0，双审签名及完整回放前禁止继续。
 
 - 两仓 `PLAN_BASE` 与交接 `plan_base` 保持 R60 起点。逐笔回放已有 23 + 34 个成员的唯一父链、主题、签名头、末尾 DCO、实际写集、评审文件摘要、ER-05 报告与 A/B 证据，保留已验收状态和原顺序。此前 R63、R65 的签名治理提交位置和核验保持不变。
 - mega2 在 `KRD-56`（`a1c69d0e7546e086e050c28ffda2d4537c3ed687`）之后、megaui 在 `KUI-28`（`00834e5a0e6563f31f64247cbf12d400f7b4f482`）之后，各紧接一笔 `docs(plan): freeze R73 paired readiness review`，只改本计划、同目录 `plan-status.md` 和 `README.md` 三份文件。megaui 随即独立签名提交 `docs(plan): synchronize R73 long plan index`，只改 `docs/plan/plan-long.md`。两棵树分别检查链接。治理提交禁止替换成员、挪位或省略，禁止提前推送。
@@ -855,7 +873,7 @@ KRD-01 -> KRD-02 -> KRD-37 -> KRD-03 -> KRD-04 -> KRD-38 -> KRD-20 -> KRD-05 -> 
   -> KRD-71 -> KRD-72 -> KRD-73 -> KRD-74 -> KRD-75 -> KRD-76 -> KRD-77 -> KRD-78 -> KRD-16 -> (-> DEP-KRD-05) -> (+ DEP-KRD-01, DEP-KRD-04) -> KRD-17 -> (-> DEP-KRD-02) -> KRD-18
 ```
 
-`KRD-28`、`KRD-45`、`KRD-48`、`KRD-35`、`KRD-30` 与 `KRD-36` 均等待入向 `DEP-KRD-04` 与 `DEP-KRD-06`（`../megaui` `KUI-01..KUI-11`、`KUI-15..KUI-37` 共 33 张实现/迁移卡与 1 张交接卡在 `MEGAUI_COMPOSE_BASE_SHA` 上 `locally-accepted`）。`KRD-11` 等待 `KRD-64`。
+`KRD-28`、`KRD-45`、`KRD-48`、`KRD-35`、`KRD-30` 与 `KRD-36` 均等待入向 `DEP-KRD-04` 与 `DEP-KRD-06`（`../megaui` `KUI-01..KUI-11`、`KUI-15..KUI-37`、`KUI-39..40` 共 34 张实现/迁移卡与 2 张交接卡在 `MEGAUI_COMPOSE_BASE_SHA` 上 `locally-accepted`）。`KRD-11` 等待 `KRD-64`。
 
 ### 依赖登记表
 
@@ -863,16 +881,16 @@ KRD-01 -> KRD-02 -> KRD-37 -> KRD-03 -> KRD-04 -> KRD-38 -> KRD-20 -> KRD-05 -> 
 |---|---|---|---|---|---|---|---|
 | `DEP-KRD-01` | `incoming` | 跨仓交接 | `../megaui/docs/plan/plan-20261212-kubernetes-readiness.md` 的 `KUI-12` 与 `KUI-13`（对应 `DEP-KUI-02`） | `megaui` 发布者 | `KUI-12` 确认适用 `patch`，`KUI-13` 推送 `megaui` `origin/main` 并取得 `ci.yml` / `quality` `success`（冻结 `MEGAUI_VERIFIED_SHA`）；只阻塞 `KRD-17` | `../megaui` 计划正文与 `plan-status.md` §6.1 | 对端红灯则按 ER-10 在对端前滚，直到 `ci.yml` `success` |
 | `DEP-KRD-02` | `outgoing` | 跨仓移交 | `KRD-17` → `../megaui/docs/plan/plan-20261212-kubernetes-readiness.md` 的 `KUI-14`（对应 `DEP-KUI-03`） | `mega2` 发布者 | `KRD-17` 完成双仓 `v${NEXT_PATCH}` 标注 tag、人工 Release、两仓 `docker.yml` 与 4 镜像 `imagetools` 后交付 `KUI-14` | 本计划 `KRD-17` 与 `plan-status.md` §6.1 | 失败时按 ER-10 前滚新 patch，不移动已有 tag |
-| `DEP-KRD-03` | `incoming` | 内部双审门 | Claude Code + Codex 对 v0.73 的 R73 独立双审 | 评审双模型 | 本计划与 `../megaui` 配对计划都达到 0 P0 / 0 P1，然后纯计划提交落地，才可继续 `KRD-31` | `Review log` 与 `plan-status.md` §6.1 | R73 仍有 P0/P1 则暂停后续卡 |
+| `DEP-KRD-03` | `incoming` | 内部双审门 | Claude Code + Codex 对 v0.75 的 R75 独立双审 | 评审双模型 | 本计划与 `../megaui` 配对计划都达到 0 P0 / 0 P1，然后纯计划提交落地，才可继续 `KUI-39` | `Review log` 与 `plan-status.md` §6.1 | R75 仍有 P0/P1 则暂停后续卡 |
 | `DEP-KRD-04` | `incoming` | 同仓跨计划协调 | `docs/plan/plan-20261212-deploy-local.md`（以 `plan-status.md` 现行行为准） | 双计划协作者 / 人类维护者 | 与 `plan-20261213-pi-agent-service.md` 共用同一串行窗口（含 `KRD-57`、`KRD-53` 的 `deploy-local.sh` gateway 配置与凭据挂载，开工前复核脚本基线，冲突即停），任一并行计划先占用时本组等待。重算必须仍等于用户授权的 `0.45.13`，否则停止并重新取得书面授权与双审。发布仲裁：先通过双审并获用户开工授权的计划先落地，占用 `v${NEXT_PATCH}`；若需变基或重锚（含 `deploy-local` 先合入账本），须停止本组，重新核验版本授权、配对双审并完整回放签名链。新旧收据和报告均须保留，不可只改收据。`deploy-local` 维护者须在开工前对齐对端 `DEP-DL-05`，去掉硬编码的具体补丁版本号、统一使用动态 `v${NEXT_PATCH}`。落地边界（`GC-12`）：要么等对方计划提交进入 `main`，要么 `libra add -p` 只暂存 KRD hunk，使 `plan-status.md` / `README.md` 里对方未提交的账本行不会被扫入。交接要求：`deploy-local` 维护者须把 `KRD-57`、`KRD-58`、`KRD-29`、`KRD-32` 与 `KRD-25`、`KRD-43`、`KRD-47`、`KRD-33`、`KRD-53`、`KRD-54`、`KRD-60`、`KRD-27`、`KRD-34`、`KRD-46`、`KRD-50`、`KRD-51`、`KRD-52`、`KRD-59`、`KRD-19`、`KRD-44` 一并写入 `DEP-DL-05`、`ADR-DL-02`、`DL-31 VER3`，并记录宿主目录绑定 `MEGA2_DATA_DIR` / `MEGA2_MEGA2_DATA_DIR` 的 `chown -R 10001:10001` 与自 `v0.45.x` 升级时的一次性 `mega2-snowflake-cutover`（旧库按 KRD-67 审计上界，显式覆盖默认参数为 `service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS"`）步骤；`KRD-28`、`KRD-45`、`KRD-48`、`KRD-35`、`KRD-30`、`KRD-36` 仅涉及测试专用 `docker/docker-compose.test.yml`（属 `outside root-template drift`，不触及根生产模板） | `plan-status.md` 的 deploy-local 现行行与 §6.1 | 对方占用发布窗或先提交账本行时，本计划先完成 rebase 重锚（`ORIGINAL_REVIEW_RECEIPT`）并在 `KRD-19` / `KRD-44` / `KRD-28` / `KRD-45` / `KRD-48` / `KRD-35` / `KRD-30` / `KRD-36` / `KRD-17` 等待，用当时的 `Cargo.toml` 重算 `NEXT_PATCH`。若 KRD-36 后需 rebase，先停止发布。KUI-13 已推则按组内发布中断规则停止本组。未推时先重新双审并完整回放，更新全部前序 SHA 和签名、重锚收据、重新执行 KRD-36 VER2 至 VER6，并基于新封签重新执行 KUI-12、KUI-13，丢弃所有旧摘要。 |
 | `DEP-KRD-05` | `outgoing` | 跨仓交接 | `KRD-36` → `KRD-71..78` → `KRD-16` → `../megaui/docs/plan/plan-20261212-kubernetes-readiness.md` 的 `KUI-38`/`KUI-12`/`KUI-13`（对应 `DEP-KUI-04`） | `mega2` 协作者 / 发布者 | `KRD-29`、`KRD-32`、`KRD-25`、`KRD-43`、`KRD-47`、`KRD-33`、`KRD-53`、`KRD-54`、`KRD-60`、`KRD-27`、`KRD-34`、`KRD-46`、`KRD-50`、`KRD-51`、`KRD-52`、`KRD-59`、`KRD-19`、`KRD-44`、`KRD-28`、`KRD-45`、`KRD-48`、`KRD-35` 与 `KRD-30` 全部本地提交完成（23 张前序 + `KRD-36` 共 24 卡）并由 `KRD-36`（`handoff`）运行全栈 `megaui-collab` 鉴权房间与 `inv_nonempty_or_err` / WS 拒绝联调（`VER2..VER5` 同 `KRD36_RUN_ID` 写暂存阶段文件且重试先清旧回执）并在 `VER2..VER5` 入口先核查路径非符号链接与非输入别名、先行吊销旧 `DEP_KRD_05_HANDOFF_FILE` 与受影响暂存文件后再校验 `KRD36_RUN_ID`，待全 67 个成员（另有三笔治理提交，43 前置 `KRD-01..15,20..24,26,31,37..42,49,55..58,61..70` + 24 产方 `KRD-19,25,27..30,32..36,43..48,50..54,59..60`）且 `KRD-36` `locally-accepted` 本地签名提交后经 `VER6`（入口先核安路径并吊销旧封签再校 `KRD36_RUN_ID`、`type+==` 核验、唯一 `### 任务卡推进证据表` 与唯一 `KRD-36`/前序肯定式证据核验），并由 `VER3`/`VER6` 共用 `.krd36-transition.lock` 排他锁及单调 `generation` 在锁内复核吊销、代际与发布归属，以原子 no-replace create 生成并封签双仓外 `DEP_KRD_05_HANDOFF_FILE`（`dep_krd_05_sha256` 绑定 `run_id`、`dep_kui_05_bundle_sha256`、24 笔 `mega2` 产方签名提交、`checks`、`mega2_image_id` 与 3 枚候选镜像），待 KRD-71..78、KRD-16 依次签名且干净 HEAD 为 KRD-16 后才移交 `../megaui` `KUI-38`/`KUI-12`/`KUI-13`（若 `KUI-38`/`KUI-12`/`KUI-13` 未接手，本计划维持 `KRD-36` `locally-accepted` 且 `KRD-17` 阻塞于 `DEP-KRD-01`） | 本计划 `KRD-36`、双仓外 `DEP_KRD_05_HANDOFF_FILE` 与 `plan-status.md` §6.1。交付分两步。KRD-36 VER6 只产出原始封签，KRD-71..78、KRD-16 全部本地验收且依次签名提交、mega2 干净 HEAD 为 KRD-16 才解除 KUI-38、KUI-12、KUI-13 的阻塞。KRD-16 之前严禁消费。 | 本行全部 24 张产方卡中任一卡、`DEP-KRD-06` 或 `DEP_KRD_05_HANDOFF_FILE` 未就绪时，不放行 `KUI-38`/`KUI-12`/`KUI-13` |
-| `DEP-KRD-06` | `incoming` | 跨仓候选镜像 | `../megaui` `DEP-KUI-05`（源 `KUI-28`）→ 本计划 `KRD-28`、`KRD-45`、`KRD-48`、`KRD-35`、`KRD-30`、`KRD-36` | `megaui` 实现者 | `KUI-01..KUI-11` 与 `KUI-15..KUI-37`（共 34 张）均已按 `EXPECTED_KUI_PREREQ_ORDER` 线性单父顺序签名提交于 `MEGAUI_PLAN_BASE..KUI-28`（含可选单独绑定的 `governance_commit` 仅改 `plan-long.md`，零额外未签/无号提交），在双仓外交付完整封签 `DEP_KUI_05_HANDOFF_FILE` JSON（绑定 `megaui_plan_base`、`MEGAUI_COMPOSE_BASE_SHA`、`governance_commit`、`handoff_bundle_sha256`、`DEP_KUI_05_BUNDLE_SHA256`、34 笔前置提交与三枚互异且带 OCI role/revision 标签的候选镜像）。`KRD-28`/`45`/`48`/`35`/`30`/`36` 均设 `MEGAUI_PULL_POLICY=never`，`KRD-48`/`35`/`30`/`36` 全部 VER 启动前强绑该交接文件、`DEP_KUI_05_BUNDLE_SHA256` 与同胞 34 笔严格有序签名提交链，并在每轮实启后核对运行容器 `.Image`/OCI 标签 | `plan-status.md` §6.1 与双仓外 `DEP_KUI_05_HANDOFF_FILE` / `DEP_KUI_05_BUNDLE_SHA256` | 候选镜像未冻结、缺交接文件/摘要错配、提交缺签名或乱序、标签错配或运行容器漂移则 `KRD-28`/`45`/`48`/`35`/`30`/`36` 不得放行，禁止回退拉取 `:latest` |
+| `DEP-KRD-06` | `incoming` | 跨仓候选镜像 | `../megaui` `DEP-KUI-05`（源 `KUI-40`）→ 本计划 `KRD-28`、`KRD-45`、`KRD-48`、`KRD-35`、`KRD-30`、`KRD-36` | `megaui` 实现者 | `KUI-01..KUI-11` 与 `KUI-15..KUI-37`、`KUI-39..40`（共 36 张）均已按 `EXPECTED_KUI_PREREQ_ORDER` 线性单父顺序签名提交于 `MEGAUI_PLAN_BASE..KUI-40`（另有 R63、R65、R73、R75 各两笔固定位置的治理提交，`governance_commit` 必须为空），在双仓外交付完整封签 `DEP_KUI_05_HANDOFF_FILE` JSON（绑定 `megaui_plan_base`、`megaui_compose_base_sha`、`governance_commit`、`handoff_bundle_sha256`、36 笔前置提交与三枚互异且带 OCI role/revision 标签的候选镜像）。`KRD-28`/`45`/`48`/`35`/`30`/`36` 均设 `MEGAUI_PULL_POLICY=never`，`KRD-48`/`35`/`30`/`36` 全部 VER 启动前强绑该交接文件、`DEP_KUI_05_BUNDLE_SHA256` 与同胞 36 笔严格有序签名提交链，并在每轮实启后核对运行容器 `.Image`/OCI 标签。从首次成功输出独立只读保存 `DEP_KUI_05_BUNDLE_SHA256`，不得从 JSON 回填 | `plan-status.md` §6.1 与双仓外 `DEP_KUI_05_HANDOFF_FILE` / `DEP_KUI_05_BUNDLE_SHA256` | 候选镜像未冻结、缺交接文件/摘要错配、提交缺签名或乱序、标签错配或运行容器漂移则 `KRD-28`/`45`/`48`/`35`/`30`/`36` 不得放行，禁止回退拉取 `:latest` |
 
 ### 发布分组与并发窗口
 
 | ID | 成员 | 唯一发布点 | 窗口规则 | 失败回滚顺序 | 理由 |
 |---|---|---|---|---|---|
-| `REL-KRD-01` | 代码/移除/实现/验证卡：`KRD-01..KRD-15`、`KRD-19..KRD-35`、`KRD-37..KRD-45`、`KRD-48`、`KRD-49`、`KRD-53..KRD-58`、`KRD-60..KRD-63`、`KRD-65..KRD-70`（`plan release child of REL-KRD-01`）；预发布文档/移交/审计卡：`KRD-47`、`KRD-46`、`KRD-50`、`KRD-51`（`audit`, `no-release`）、`KRD-52`、`KRD-59`、`KRD-64`（`docs`, `no-release`）、`KRD-36`（`handoff`, `no-release`）、`KRD-71..78`、`KRD-16`（`audit`, `no-release`）；唯一发布点：`KRD-17`（`plan release point`）。`KRD-18` 为组外终态收口 | `KRD-17` | ① R73 独立双审达到 0 P0 / 0 P1 后做一次纯 `docs/plan/` 落地提交，按 `DEP-KRD-04` 的 `GC-12` 边界隔离 deploy-local 账本行；② `KRD-01..KRD-16`、`KRD-19..KRD-78` 只做本地提交，不改版本、不推 `main`、不建 tag；③ 只有 `KRD-17` 在 `KRD-16`、`DEP-KRD-01`、`DEP-KRD-04` 齐备后递增一次 `patch` 并发布 `v${NEXT_PATCH}` | 推送前按依赖逆序 `revert`；进入已推送阶段后按 ER-10 前滚 | 用户 `2026-12-12 06:31:47 UTC` 的单次双仓发布授权仍然有效。`v0.73` 不新授权发布动作 用户于 2026-12-15 指定「请完成 mega2 下的 plan-20261212-kubernetes-readiness.md 和 plan-20261212-kubernetes-readiness.md 两个计划，直到计划完成，进行双门发布，版本为 0.45.13」。配对范围为 mega2 与 megaui 的同名计划。冻结时须满足 `NEXT_PATCH=0.45.13`，如有冲突先停止发布。 |
+| `REL-KRD-01` | 代码/移除/实现/验证卡：`KRD-01..KRD-15`、`KRD-19..KRD-35`、`KRD-37..KRD-45`、`KRD-48`、`KRD-49`、`KRD-53..KRD-58`、`KRD-60..KRD-63`、`KRD-65..KRD-70`（`plan release child of REL-KRD-01`）；预发布文档/移交/审计卡：`KRD-47`、`KRD-46`、`KRD-50`、`KRD-51`（`audit`, `no-release`）、`KRD-52`、`KRD-59`、`KRD-64`（`docs`, `no-release`）、`KRD-36`（`handoff`, `no-release`）、`KRD-71..78`、`KRD-16`（`audit`, `no-release`）；唯一发布点：`KRD-17`（`plan release point`）。`KRD-18` 为组外终态收口 | `KRD-17` | ① R75 独立双审达到 0 P0 / 0 P1 后做一次纯 `docs/plan/` 落地提交，按 `DEP-KRD-04` 的 `GC-12` 边界隔离 deploy-local 账本行；② `KRD-01..KRD-16`、`KRD-19..KRD-78` 只做本地提交，不改版本、不推 `main`、不建 tag；③ 只有 `KRD-17` 在 `KRD-16`、`DEP-KRD-01`、`DEP-KRD-04` 齐备后递增一次 `patch` 并发布 `v${NEXT_PATCH}` | 推送前按依赖逆序 `revert`；进入已推送阶段后按 ER-10 前滚 | 用户 `2026-12-12 06:31:47 UTC` 的单次双仓发布授权仍然有效。`v0.75` 不新授权发布动作 用户于 2026-12-15 指定「请完成 mega2 下的 plan-20261212-kubernetes-readiness.md 和 plan-20261212-kubernetes-readiness.md 两个计划，直到计划完成，进行双门发布，版本为 0.45.13」。配对范围为 mega2 与 megaui 的同名计划。冻结时须满足 `NEXT_PATCH=0.45.13`，如有冲突先停止发布。 |
 
 本组恢复规则优先于一般前滚说明。仅允许从 `0.45.12` 到 `0.45.13`，任何需要新版本的情形立即停止本轮并另取书面授权。仅非代码故障允许原 SHA 重跑。发布链若需要增加修复提交，停止使用原收据与候选，按 ER-03/10 登记修复提交与原发布卡关系、修订精确链并重做双审、重建候选与交接、重验全部适用门，禁强推和移动 tag。
 
@@ -1630,7 +1648,7 @@ KRD-27 和 KRD-34 已在 AC 独立编号留证的静态判据不重复计入 VER
 | `KRD-48` | `implementation` | 测试 Compose 共存隔离栈 mega2/website-db-init 实启与 /readyz 检验 | 单提交 revert | yes | yes | `5/8` | `4/8` | `0/0` | `S` | `KRD-45,DEP-KRD-04,DEP-KRD-06` | 序列化于 KRD-45 | `REL-KRD-01 plan child` | `KRD-45` | `N/A` |
 | `KRD-35` | `implementation` | 测试 Compose megaui-next 参数化、浏览器 URL 与共存 livez 实测 | 单提交 revert | yes | yes | `8/8` | `7/8` | `1/1` | `S` | `KRD-48,DEP-KRD-04,DEP-KRD-06` | 序列化于 KRD-48 | `REL-KRD-01 plan child` | `KRD-28` | `N/A` |
 | `KRD-30` | `implementation` | 测试 Compose megaui-collab 鉴权对齐、共存 readyz 与双语运维文档 | 单提交 revert | yes | yes | `7/8` | `6/8` | `1/1` | `S` | `KRD-35,DEP-KRD-04,DEP-KRD-06` | 序列化于 KRD-35 | `REL-KRD-01 plan child` | `KRD-28` | `N/A` |
-| `KRD-36` | `handoff` | 测试 Compose 四镜像共存协作鉴权、WS 拒绝联调与 DEP-KRD-05 移交 | 单提交 revert | yes | yes | `20/20` | `6/20` | `0/0` | `S` | `KRD-30,DEP-KRD-04,DEP-KRD-06` | 序列化于 KRD-30 | `no-release` | `KRD-30` | `N/A` |
+| `KRD-36` | `handoff` | 测试 Compose 四镜像共存协作鉴权、WS 拒绝联调与 DEP-KRD-05 移交 | 单提交 revert | yes | yes | `20/20` | `6/20` | `0/0` | `S` | `KRD-30,DEP-KRD-04,DEP-KRD-06,../megaui KUI-39,../megaui KUI-40` | 序列化于 KRD-30 | `no-release` | `KRD-30` | `N/A` |
 | `KRD-71` | `audit` | VER2 清理和回执生效点审计 | 单提交 revert | yes | yes | `18/20` | `18/20` | `0/0` | `S` | `KRD-36` | 序列化于 KRD-36 | `no-release` | `KRD-36` | `N/A` |
 | `KRD-72` | `audit` | VER3 清理和回执生效点审计 | 单提交 revert | yes | yes | `18/20` | `18/20` | `0/0` | `S` | `KRD-71` | 序列化于 KRD-71 | `no-release` | `KRD-36` | `N/A` |
 | `KRD-73` | `audit` | VER4 清理和回执生效点审计 | 单提交 revert | yes | yes | `18/20` | `18/20` | `0/0` | `S` | `KRD-72` | 序列化于 KRD-72 | `no-release` | `KRD-36` | `N/A` |
@@ -21448,9 +21466,11 @@ if {k:s[k].get("pull_policy") for k in keys} != dict.fromkeys(keys, "missing"):
 
 ### Task KRD-36: 测试 Compose 四镜像共存协作鉴权、WS 拒绝联调与 `DEP-KRD-05` 移交
 
+> R75 暂停本卡执行。候选交接后须重写下游约束并重新配对双审签名。本卡历史脚本不作为修复窗口准入。
+
 **Task type:** `handoff`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `blocked` / `空`
 
 **Description:** **自 `KRD-30` 拆出，Phase 2 末端的跨仓集成与交接卡（`type=handoff`，零生产改动；含 `X14-04`/`X15-04`/`X16-04`/`X16-05`/`M16-02` 双向封签与全栈实时容器绑定）。** `self-contained: yes`。依赖 `KRD-30`、`DEP-KRD-04` 与入向 `DEP-KRD-06`（启动 Compose 前即校验双仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256`、`megaui_plan_base`、`MEGAUI_COMPOSE_BASE_SHA`［== `KUI-28`］、`governance_commit`、三枚冻结候选镜像身份及同胞 `../megaui` `megaui_plan_base..KUI-28` 按 `EXPECTED_KUI_PREREQ_ORDER` 线性单父逐笔签名提交链）。`VER2..VER5` 均须在所有入向依赖与环境校验前先行核对双仓外安全路径（`KRD36_RUN_DIR` 与 `DEP_KRD_05_HANDOFF_FILE`，拒符号链接/路径重叠及与 `DEP_KUI_05_HANDOFF_FILE` 同指/重叠），以 `lstat`+`O_NONBLOCK|O_NOFOLLOW`+`S_ISREG` `_read_regular_nofollow` 快速拒 FIFO 并验明自属后先原子写入单调 `.krd36-run-dir.json`（禁止跳过已失效阶段或重读残余旧文件） 持久化失效标记并吊销自属既有 `DEP_KRD_05_HANDOFF_FILE`、`ver{_STG..5}.json` ，未登记临时文件一律保留、拒绝并隔离，换新目录完整重跑（绝不误删外部 `.versioned.*` 等文件；异属直接报错保留），然后再校验 `KRD36_RUN_ID`、在每次 Compose 启动后核对全栈四容器 `.Image`/OCI 标签，仅在各自实测（`/readyz == 200`+env 洁净、401、`200 allow===false`、async IIFE WS 拒绝）通过后原子写入 `${KRD36_RUN_DIR}/ver2..ver5.json`。在 `KRD-36` 本地记为 `in-progress / locally-accepted` 并签名提交后，由 `VER6` 在入口以 `_read_regular_nofollow`（`lstat`+`O_NONBLOCK|O_NOFOLLOW`）先行验属并吊销既有 `DEP_KRD_05_HANDOFF_FILE`、校验 `.krd36-run-dir.json` 无失效标记且 `handoff_revoked is False` 且 `_read_regular_nofollow` 校验同一 `KRD36_RUN_ID` 四阶段暂存结果（`type+==` 严格判等，兼容 Python 3.9+）、`mega2` 工作区洁净且 `MEGA2_PLAN_BASE..HEAD` 全量 67 个成员加三笔治理提交共 70 笔线性序签名链（`EXPECTED_MEGA2_PREFIX_ORDER` 43 卡 `KRD-01..15,20..24,26,31,37..42,49,55..58,61..70` + `EXPECTED_MEGA2_PRODUCER_ORDER` 24 张产方卡 `KRD-19,25,27..30,32..36,43..48,50..54,59..60`，不含下游 `KRD-71..78、KRD-16/17/18`；`verify_mega2_producer_history` 先经表行 `<!--` 禁令与块 `--!?>`/行内 `-->` 去注释再全文严核 78 卡唯一可见头与证据行、`KRD-71..78、KRD-16/17/18` 保持 `pending / 空`、66 前序精确匹配 `all_commits[cid]`、禁全类 HTML 标签/PI/声明并对 `KRD-36`（唯一规范自指 `self-commit`）及全部 66 前序执行封闭 `_k36_validate_ver`/`_k36_validate_er05`/`_k36_check_er06_cd`（`require_cd_evidence=True`）校验），并在 `VER3`/`VER6` 共用 `.krd36-transition.lock` 排他锁、逐次递增 `generation` 后，于锁内重读吊销状态与代际、复核发布归属，通过原子 no-replace create 封签写出双仓外 `DEP_KRD_05_HANDOFF_FILE` 并输出 `DEP_KRD_05_SHA256=...` 封签 `DEP-KRD-05`，待 KRD-71..78、KRD-16 依次验收签名后向 `../megaui` `KUI-38`/`KUI-12`/`KUI-13` 开放消费（本卡 `no-release`）。全部联调通过每轮 `WORKDIR="$(mktemp -d)"` + `override.yml`（存储清零宿主机端口、`mega2`/`megaui-next`/`megaui-collab` 使用动态 `127.0.0.1` 端口、`MEGA_REDIS__URL: redis://redis:6379/0`、独立网络 `${PROJ}-net`）在与默认测试栈完全共存状态下执行，使用唯一项目名 `krd36-*-$$`，彻底消除固定项目名 `krd30-room`、固定临时文件 `/tmp/krd30-*` 与 `FLUSHDB`；包含 `ps -aq` 非空碰撞清理负控、401 无 Bearer 拒签、Bearer 未授权 `container:doc:*` 返回 `200` + `allow === false`、以及在 `../megaui` `@megaui/collab-server` 包内通过单引号 `tsx -e '...'` async IIFE 经 `COLLAB_WS_URL` 连接动态宿主机 WS 端口并核验 `authFailed === true && synced === false`。 实启前固定读取 KRD-32 验收记录内的 `KRD32_IMAGE_ID`，验证交接缺失、摘要漂移和 mega2 同名标签被替换均在资源创建之前失败。VER1 的碰撞夹具同样执行前置核对。 VER6 与消费者逐笔验证 KRD-36 对 KRD-30 仅三份计划文档，联调前冻结 KRD-30 完整 SHA 并核对与 KRD-36 唯一父相同，插入白名单产品文件的负控须拒绝。 VER4 增加本地响应头 200 后 JSON 正文挂起的负控，必须在 5 秒请求预算到期后取消并拒绝回执。 两张频次表由原有逐项拒重及完整 ID 校验共同实现，每张只计一次全表频次相等，状态另计。
 
@@ -29523,7 +29543,7 @@ print("KRD36_HANDOFF_SEALED_OK")
 PY
 ```
 
-**Dependencies:** `KRD-30`, `DEP-KRD-04`, `DEP-KRD-06`
+**Dependencies:** `KRD-30`, `DEP-KRD-04`, `DEP-KRD-06`, `../megaui KUI-39`, `../megaui KUI-40`
 
 **Deliverables:** `docs/plan/plan-20261212-kubernetes-readiness.md`（共存全栈 401/200/WS 拒绝联调实证与 `DEP-KRD-05` 移交记录）、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
@@ -29551,7 +29571,7 @@ PY
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=handoff; axis=测试 Compose 四镜像共存协作鉴权、WS 拒绝联调与 DEP-KRD-05 移交; recovery=单提交 revert; complete=yes; self-contained=yes; AC=20/20; VER=6/20; landing=0; prod-files=0; scope=S; deps=KRD-30,DEP-KRD-04,DEP-KRD-06; writeset=序列化于 KRD-30; release=no-release; split-from=KRD-30; exception=N/A`
+**Granularity:** `type=handoff; axis=测试 Compose 四镜像共存协作鉴权、WS 拒绝联调与 DEP-KRD-05 移交; recovery=单提交 revert; complete=yes; self-contained=yes; AC=20/20; VER=6/20; landing=0; prod-files=0; scope=S; deps=KRD-30,DEP-KRD-04,DEP-KRD-06,../megaui KUI-39,../megaui KUI-40; writeset=序列化于 KRD-30; release=no-release; split-from=KRD-30; exception=N/A`
 
 ---
 
@@ -30289,6 +30309,8 @@ PY
 
 ### Task KRD-16: 七表面合并与 Rust API 发布判定
 
+> R75 暂停本卡执行。候选交接后须重写下游约束并重新配对双审签名。本卡历史脚本不作为修复窗口准入。
+
 **Task type:** `audit`
 
 **Lifecycle / Acceptance:** `pending` / `空`
@@ -30382,6 +30404,8 @@ PY
 ---
 
 ### Task KRD-17: `REL-KRD-01` 唯一双仓协调 `patch` 发布点（`v${NEXT_PATCH}`）
+
+> R75 暂停本卡执行。候选交接后须重写下游约束并重新配对双审签名。本卡历史脚本不作为修复窗口准入。
 
 **Task type:** `release`
 
@@ -30773,8 +30797,8 @@ from pathlib import Path
 
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
-ACTIVE_REVIEW_ROUND = "R73"
-ACTIVE_PLAN_VERSION = "v0.73"
+ACTIVE_REVIEW_ROUND = "R75"
+ACTIVE_PLAN_VERSION = "v0.75"
 DOCS = {
     "docs/plan/plan-20261212-kubernetes-readiness.md",
     "docs/plan/plan-status.md",
@@ -32780,7 +32804,7 @@ def verify_review_base(name, record, chain_base, chain_digest, predecessor):
     header, sep, body = vcs("log", "-n", "1", "--pretty=raw", reviewed).decode().partition("\n\n")
     if not sep or re.findall(r"(?m)^parent (\S+)$", header) != [predecessor] or not re.search(r"(?m)^gpgsig \S", header):
         sys.exit(name + " review signature or predecessor mismatch")
-    if body.strip().splitlines()[0] != "docs(plan): freeze R73 paired readiness review" or not re.search(r"(?m)^\s*Signed-off-by: [^\n]+ <[^>\n]+>\s*\Z", body):
+    if body.strip().splitlines()[0] != "docs(plan): freeze R75 paired readiness review" or not re.search(r"(?m)^\s*Signed-off-by: [^\n]+ <[^>\n]+>\s*\Z", body):
         sys.exit(name + " review subject or DCO mismatch")
     changed = vcs("diff", "--name-only", predecessor, reviewed).decode().splitlines()
     if len(changed) != 3 or set(changed) != DOCS:
@@ -32789,8 +32813,8 @@ def verify_review_base(name, record, chain_base, chain_digest, predecessor):
         sys.exit(name + " signed review plan bytes changed")
     return reviewed
 
-auth_sha = verify_review_base("mega2", m2_rec, "6b3311a2d4fa228f77c051e2dcbefe2f788cbb57", "2bbdbf7b02a9f3e316a6d2edb02078d49f859f6de2df3012c51ee3fdf3c9d4a1", "a1c69d0e7546e086e050c28ffda2d4537c3ed687")
-verify_review_base("megaui", mu_rec, "c554ad5f0580013973133568e9c1f1170f444a34", "3a77e460d0ea563d9f3f101e5a806b2bb0af727e3cd76657b04e04f5afa2f854", "00834e5a0e6563f31f64247cbf12d400f7b4f482")
+auth_sha = verify_review_base("mega2", m2_rec, "6b3311a2d4fa228f77c051e2dcbefe2f788cbb57", "2bbdbf7b02a9f3e316a6d2edb02078d49f859f6de2df3012c51ee3fdf3c9d4a1", "24268b9462359b23b54ffcad8f73385c24f1b487")
+verify_review_base("megaui", mu_rec, "c554ad5f0580013973133568e9c1f1170f444a34", "3a77e460d0ea563d9f3f101e5a806b2bb0af727e3cd76657b04e04f5afa2f854", "31af420169305f20d1da57c9bf3b904d70974baa")
 
 def verify_partner_plan(revision):
     peer_bytes = subprocess.check_output(["libra", "--no-pager", "show", revision + ":docs/plan/plan-20261212-kubernetes-readiness.md"], cwd=repo_root.parent / "megaui")
@@ -33331,6 +33355,8 @@ print("PLAN_BASE_ALLOWLIST_OK")
 ---
 
 ### Task KRD-18: `REL-KRD-01` 组外终态仅证据收口
+
+> R75 暂停本卡执行。候选交接后须重写下游约束并重新配对双审签名。本卡历史脚本不作为修复窗口准入。
 
 **Task type:** `release`
 
@@ -34440,7 +34466,7 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 | 里程碑 | 完成条件 | 发布/证据 | 回滚或前滚 |
 |---|---|---|---|
-| `M0`（双审与计划落地） | `DEP-KRD-03` 解除（v0.73 的 R73 独立双审达到 0 P0 / 0 P1，按 `## Review log` 引言活动轮模板精确记录 `frozen v0.73 (mega2 + megaui + 5 ledgers)`、report 合计 `P2` 与三条 64-hex SHA，并绑定冻结双仓 `reviewed_plan_blob_sha256`、六段单射 `canonicalize_protected_plan` 摘要与仓外嵌套完整双仓收据/全声明互异双报告），冻结前按 KRD-36 与 KUI-12 原行内代码剥离与非围栏标签规则扫描两份计划，零命中且完成仅含 3 份计划文件的精确签名落地提交 | `Review log`、仓外收据/报告与落地提交 SHA | 修订计划正文 |
+| `M0`（双审与计划落地） | `DEP-KRD-03` 解除（v0.75 的 R75 独立双审达到 0 P0 / 0 P1，按 `## Review log` 引言活动轮模板精确记录 `frozen v0.75 (mega2 + megaui + 5 ledgers)`、report 合计 `P2` 与三条 64-hex SHA，并绑定冻结双仓 `reviewed_plan_blob_sha256`、六段单射 `canonicalize_protected_plan` 摘要与仓外嵌套完整双仓收据/全声明互异双报告），冻结前按 KRD-36 与 KUI-12 原行内代码剥离与非围栏标签规则扫描两份计划，零命中且完成仅含 3 份计划文件的精确签名落地提交 | `Review log`、仓外收据/报告与落地提交 SHA | 修订计划正文 |
 | `M1`（运行/数据/安全/联调完成） | `KRD-01..KRD-15` 与 `KRD-19..KRD-78` 全部通过局部 A 门、全局继承门并精确签名提交（未推送） | 75 笔成员签名提交 SHA 和三笔治理提交 SHA 与 `DEP-KRD-05` 移交 | 未推送前逆序 `revert` |
 | `M2`（审计与协调双仓发布） | `KRD-16`、`DEP-KRD-01` 与 `DEP-KRD-04` 全就绪；`KRD-17` 冻结并发布唯一 `v${NEXT_PATCH}`，双方 `docker.yml` 与 4 digests 全绿 | `Cargo.toml` `${NEXT_PATCH}`、双仓 tag/Release、4 digests、`DEP-KRD-02` | `immutable-release`：禁删改 tag，故障按 ER-10 前滚下一补丁版本 |
 | `M3`（计划终态闭合） | 收口提交把 `KRD-01..KRD-17` 与 `KRD-19..KRD-78` 转为 `done / complete`，`KRD-18` 保持 `in-progress / remote-pending`。1 个工作日规则只观察并记录 `queued` / `in_progress` / `completed`。只有观察到 `success` 才把 `KRD-18` 转为 `done / complete` | `KRD-18` 3 文件无版本提交 SHA，外加后续状态同步 | 笔误仅 `forward-only` 文档勘误 |
@@ -34495,6 +34521,14 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 ---
 
 ## 实施证据汇总
+
+R75 双审（2026-12-19 16:04:51 UTC）。两仓同稿 Claude Code 和 Codex 均通过，P0、P1 为零。接受 Claude Code 七项及 Codex 四项 P2。原五张消费卡的历史验收不作新凭证，下一轮配对复审逐卡标记重放、以 DEP-KRD-06 收敛重复依赖，修正历史段落、38/40 成员口径、五项例外和旧交付名称。KUI-39、KUI-40 固定主题为 `fix(web): KUI-39 deny collaboration access for missing documents`、`docs(plan): KUI-40 seal rebuilt readiness candidates`。新候选签发前独立锁定收据及检查器摘要，复用签名计划函数复核。按 VER 序号保存检查结果和实际运行证据，分开记录候选生成与 VER78..81 的复读、摘要比对、无旧消费者、验属释放及复扫。旧进程已退出，已从原只读根重验原 34 成员、三镜像、守护进程和摘要并恢复原根进程。若只释放部分角色，先按原记录逐角色核实剩余归属并完成复扫，再复验新候选。环境失败用原签名 SHA 和新随机标签重跑，需变更签名链时停止并重新配对复审。新交接不替代 KRD-36 对实际打包行为的验证。
+
+核对 R73 收据、原始报告、冻结与已签名计划字节，逐笔重放 66 + 34 个成员及 3 + 6 笔治理提交，逐笔核对父链、签名头、末尾 DCO、主题、写集及证据行，未发现越界。100 行通过计划证据校验。KUI-40 从当前 40 笔真实前序加四笔模拟后继验证脚本语法及顺序、签名头、DCO、父链和文件集 20 项拒绝对照。模拟仅作审前检查，实签核验仍由 VER4..81 独立完成。KRD-36 保持阻塞。
+
+R74 未放行。Claude Code 对 mega2 和 megaui 分别为 0/0/5、0/1/5，Codex 分别为 0/0/1、0/2/1。完整报告保留仓外。U74-01 与 Claude P1-1 按独立请求谓词拆列，U74-02 逐门登记候选清单。修订工作树失败负控、交接字段、历史复核与停用边界。下游链重写必须在后续配对双审完成。
+
+ER-10（2026-12-19 15:50:23 UTC）。KRD-36 因缺失文档异常阻塞，既有 V1..3 仅作诊断。本轮准入仅含 KUI-39/40。未执行 V5、V6，未交付 DEP-KRD-05。保留原候选签名与历史结果。详见实施顺序中配对修复窗口。
 
 KRD-30（2026-12-19 14:53:47 UTC，`CARD_BASE=89afab987ebcc17ba8674ef78d6c542379a420e3`）。已核对 KRD-35 父链、签名头与末尾 DCO，回填其 SHA。Libra 0.30.808。DEP-KRD-04 互斥计划仍未启动。DEP-KRD-06 复核交接文件与封签 SHA-256 72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175、MEGAUI_COMPOSE_BASE_SHA 00834e5a0e6563f31f64247cbf12d400f7b4f482、34 笔有序签名提交和三个不同镜像 ID 的 role/revision，确认归属标签与 daemon 一致。主机重启后交接记录按同一封签原样恢复，原候选镜像未重建。对端当前 HEAD 31af420169305f20d1da57c9bf3b904d70974baa 干净。KRD-32 镜像 ID、归属及输入一致。候选均保持 never。
 KRD-30 六条原文 VER 串行退出零。V1–3 镜像变量与策略、无开发放行开关、内网鉴权 URL 精确匹配且令牌存在。对照模板 Web 与协作使用同一测试值。V4、5（2026-12-19 14:41:02–14:41:34 UTC）每轮独立项目五项空集通过后实启。V4 21 秒核身运行镜像及 OCI role/revision，验证环境中无旧变量且新变量非空，KRD30_RUNTIME_ENV_OK。V5 11 秒动态回环端口 /readyz 严格 HTTP 200。每轮的 1 个容器、1 个网络均已验证归属并清除，镜像清单一致。V6 只渲染 missing。专用基准 PostgreSQL 和 Redis 前后在线，随后按记录移除两容器、一匿名卷和网络，Compose 复查为空。未登录用户调试栈，未清库或输出内部令牌。
@@ -34996,8 +35030,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 
 > 全部 `PLAN_BASE` / `CARD_BASE`、测试计数、SHA-256、提交 SHA、tag、Release URL、A–D 门、全局继承门、`KRD-16` 7 表面书面审计记录与仓外 `APPROVED_REVIEW_RECEIPT` / `CLAUDE_REVIEW_REPORT` / `CODEX_REVIEW_REPORT` / `REVIEWED_PLAN_BLOB_FILE` / 可选 `ORIGINAL_REVIEW_RECEIPT` 重锚凭据摘要均写入本节（严禁仓内新建外部证据文件）。
 > - `PLAN_BASE`：`6b3311a2d4fa228f77c051e2dcbefe2f788cbb57`。R60 原始签名链起点，续接见实施顺序。
-> - `REVIEWED_PLAN_BLOB_SHA256` / `MEGAUI_REVIEWED_PLAN_BLOB_SHA256`：`06782606311d58d85e4786c721ac791e9f5a667769dd5ccb0cf2d3e90e055741` / `3a1377a9e30a74d4fce2e41467e35fadfdee59dbc4f7959fb980cb7c9882209f`（双 64-hex，预批注冻结的 `v0.73` 双计划字节 SHA-256，由互异的 R73 `CLAUDE_REVIEW_REPORT` 与 `CODEX_REVIEW_REPORT` 在逐行与全文折叠后均精确唯一声明一次）。
-> - `NORMATIVE_SLICE_SHA256`：`67cc547de2aface19d974a482437b92f5accef37b2b8a4d34121fccf8adfd734`（64-hex，经六段单射标签化保护投影 `canonicalize_protected_plan` 规范化后的计划保护投影 SHA-256：带 `TEXT:`/`CHECKBOX:`/`LIFECYCLE:` 行标记与字节长度定界，锁定第 0 字节起到 `## 评审结论与修订记录`、`## 已决议设计决策..## 任务卡`、`## 测试矩阵..## 实施证据汇总`［含 `## 兼容与文档收口`］及 `## 非目标与延后项..## 完成判据` 逐字节不变；仅卡片区与 `## 完成判据..EOF` 非代码块内按 CommonMark `0..3` 空格规则放行 `[ ]`/`[x]`/`[X]` 勾选框（`-` 后至少一个空白并以 `CHECKBOX:<len>:<prefix>\x00<suffix>` 长度定界），`## 兼容与文档收口` 锁定至 `KRD-17` 后于 `KRD-18` 绑定 `MEGA2_RELEASE_SHA` 勾选，卡片区另放行 8 组文档化合法 `Lifecycle / Acceptance`）。
+> - `REVIEWED_PLAN_BLOB_SHA256` / `MEGAUI_REVIEWED_PLAN_BLOB_SHA256`：`f1293fad4d4a0386934ea401146cd7516825d292a4d7b2029277a1cdd8bd50d3` / `1a9325659f4b70a6735f2e9706bd1814125424e283acac37f8f7f44ceaf09875`（双 64-hex，预批注冻结的 `v0.75` 双计划字节 SHA-256，由互异的 R75 `CLAUDE_REVIEW_REPORT` 与 `CODEX_REVIEW_REPORT` 在逐行与全文折叠后均精确唯一声明一次）。
+> - `NORMATIVE_SLICE_SHA256`：`fff8a8233f3169c82236d12c07924378017964b7523851b7b8ce29672a2cde0b`（64-hex，经六段单射标签化保护投影 `canonicalize_protected_plan` 规范化后的计划保护投影 SHA-256：带 `TEXT:`/`CHECKBOX:`/`LIFECYCLE:` 行标记与字节长度定界，锁定第 0 字节起到 `## 评审结论与修订记录`、`## 已决议设计决策..## 任务卡`、`## 测试矩阵..## 实施证据汇总`［含 `## 兼容与文档收口`］及 `## 非目标与延后项..## 完成判据` 逐字节不变；仅卡片区与 `## 完成判据..EOF` 非代码块内按 CommonMark `0..3` 空格规则放行 `[ ]`/`[x]`/`[X]` 勾选框（`-` 后至少一个空白并以 `CHECKBOX:<len>:<prefix>\x00<suffix>` 长度定界），`## 兼容与文档收口` 锁定至 `KRD-17` 后于 `KRD-18` 绑定 `MEGA2_RELEASE_SHA` 勾选，卡片区另放行 8 组文档化合法 `Lifecycle / Acceptance`）。
 > - `EXPECTED_PLAN_BLOB_SHA256`：`7a8a61b0c6d962adfba42512661c85c49102773afa7dc28062e933991ef8c48a`（64-hex，绑定落地权威计划 blob）。
 > - `APPROVED_REVIEW_RECEIPT`：`ee3cfad77b2b51d4c228b5482f8f14ea24bca0d5d44617d6905fac00ce54ed6e`（须位于双仓工作树目录之外，包含 `claude_verdict` / `codex_verdict` / `p0: 0` / `p1: 0` / `review_round` / 绝对路径 `claude_report_path` / `claude_report_sha256` / 绝对路径 `codex_report_path` / `codex_report_sha256` 与嵌套 `mega2` / `megaui` 子记录［前置各含 `review_base` / `plan_blob_sha256` / `reviewed_plan_blob_sha256` / `normative_slice_sha256` / 绝对双仓外 `reviewed_plan_blob_path` / `plan_base` / 可选 `rebased_from_plan_base` + `original_receipt_path` + `original_receipt_sha256`］）。
 > - `PLAN_AMENDMENT_SHA`：本次必须为空。
@@ -35072,8 +35106,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-45` | `in-progress` / `locally-accepted` | `e4245f3df0ae1d3a7e810df3e398479d17b9e5e2` | PASS (exit=0): checks 6/6; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:0629c3c7c8ae8cde3493068fe114318fd5104334eecb6fef778b1efd59c9e82d | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md | 继承 `KRD-17` |
 | `KRD-48` | `in-progress` / `locally-accepted` | `28eccd8c7cf1f4fa906707d12803f09f6781208c` | PASS (exit=0): checks 4/4; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=4): sha256:99227d0ffecd4cb14e083d7f476b36f555a6297144fdf560f403b554fbb6b9f8 | `N/A` | 继承 `KRD-17` |
 | `KRD-35` | `in-progress` / `locally-accepted` | `89afab987ebcc17ba8674ef78d6c542379a420e3` | PASS (exit=0): checks 7/7; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:9c76ae5d06da2192c26f7d274ecdd260b31f12952a37cae001ee947d96c97031 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-30` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 6/6; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:7e2966e965785096f8a753853673791d3b81a0e67f26a7a0f3a8bf6c6c850b64 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-36` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-30` | `in-progress` / `locally-accepted` | `24268b9462359b23b54ffcad8f73385c24f1b487` | PASS (exit=0): checks 6/6; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:7e2966e965785096f8a753853673791d3b81a0e67f26a7a0f3a8bf6c6c850b64 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
+| `KRD-36` | `blocked` / `空` | 待定 | VER4 返回 500，待 FIX-KUI-01 与新封签 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-71` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-72` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-73` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
@@ -35104,7 +35138,7 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 
 Result 只允许 `PASS` 或 `FAIL`。`FAIL` 必须列出 P0/P1 条目并在下一轮复审关闭；P2 可由具名责任人书面接受为 residual risk，但不改变本轮 `FAIL` 记录（ER-05）。
 
-活动轮强类型行格式（固定 6 列，无额外自由文本；`P2` 计数取该评审报告 L1+L2 之和，为 0 写 `P2=0`，非零写 `P2=<n> (accepted by <owner>)`，动词限 `accepted`/`closed`/`fixed` 且 `<owner>` 限 `[A-Za-z0-9_.-]+`）：Round 为 `R73（Claude Code）` 或 `R73（Codex）`，Scope 为 `frozen v0.73 (mega2 + megaui + 5 ledgers)`，Result 为 `PASS`，P0/P1 为 `P0=0, P1=0`，P2 处置按前述格式，Evidence 为 `mega2_sha=<64-hex>; megaui_sha=<64-hex>; report_sha=<64-hex>`。
+活动轮强类型行格式（固定 6 列，无额外自由文本；`P2` 计数取该评审报告 L1+L2 之和，为 0 写 `P2=0`，非零写 `P2=<n> (accepted by <owner>)`，动词限 `accepted`/`closed`/`fixed` 且 `<owner>` 限 `[A-Za-z0-9_.-]+`）：Round 为 `R75（Claude Code）` 或 `R75（Codex）`，Scope 为 `frozen v0.75 (mega2 + megaui + 5 ledgers)`，Result 为 `PASS`，P0/P1 为 `P0=0, P1=0`，P2 处置按前述格式，Evidence 为 `mega2_sha=<64-hex>; megaui_sha=<64-hex>; report_sha=<64-hex>`。
 
 | Round | Scope | Result | P0/P1 | P2 处置 | Evidence |
 |---|---|---|---|---|---|
@@ -35251,6 +35285,10 @@ Result 只允许 `PASS` 或 `FAIL`。`FAIL` 必须列出 P0/P1 条目并在下�
 | R72（Codex） | frozen v0.72 (mega2 + megaui + 5 ledgers) | FAIL | P0=0, P1=1 | P2=7 | mega2_sha=331d803e4b542e845df428931fbfeab00241bf03558160f8ac63a4bfe2cb595c; megaui_sha=cd73fba6d5a10d7924078ffd00d5fd93cf361263d525a24ad4c1bef9ca987290; report_sha=5a3b8cdfefe80de24dae9a0fd32969e5072afc245c746cb3b7a31e8b13251ec0 |
 | R73（Claude Code） | frozen v0.73 (mega2 + megaui + 5 ledgers) | PASS | P0=0, P1=0 | P2=6 (accepted by Codex) | mega2_sha=06782606311d58d85e4786c721ac791e9f5a667769dd5ccb0cf2d3e90e055741; megaui_sha=3a1377a9e30a74d4fce2e41467e35fadfdee59dbc4f7959fb980cb7c9882209f; report_sha=7396200c87aaee95bc0aea3f5e82cc81e390a1522075ec5f328346d7752cde66 |
 | R73（Codex） | frozen v0.73 (mega2 + megaui + 5 ledgers) | PASS | P0=0, P1=0 | P2=5 (accepted by Codex) | mega2_sha=06782606311d58d85e4786c721ac791e9f5a667769dd5ccb0cf2d3e90e055741; megaui_sha=3a1377a9e30a74d4fce2e41467e35fadfdee59dbc4f7959fb980cb7c9882209f; report_sha=2c0ec0ee6b9efd582ae15e7802e45662606dc088c800e6a98d68d325a7d9c766 |
+| R74（Claude Code） | frozen v0.74 (mega2 + megaui + 5 ledgers) | FAIL | P0=0, P1=1 | P2=10 | mega2_sha=5af32a28a10a3e244317e1623870a1d8c81f5a01bdaaebebf839d3f204dc01f2; megaui_sha=e5618aea4a67a1b1839008cd38903095def0a9bfe6e24481895903af14fd2de7; report_sha=a8bbb1632bf14d068d9239c43e7bb6f6c0508f6cfaa155f0f0abb8b3719b9826 |
+| R74（Codex） | frozen v0.74 (mega2 + megaui + 5 ledgers) | FAIL | P0=0, P1=2 | P2=2 | mega2_sha=5af32a28a10a3e244317e1623870a1d8c81f5a01bdaaebebf839d3f204dc01f2; megaui_sha=e5618aea4a67a1b1839008cd38903095def0a9bfe6e24481895903af14fd2de7; report_sha=2167fb4e2afb4e524aba56ee06338b571ff6ef6f03e6363780c5ed69543f4a71 |
+| R75（Claude Code） | frozen v0.75 (mega2 + megaui + 5 ledgers) | PASS | P0=0, P1=0 | P2=7 (accepted by Codex) | mega2_sha=f1293fad4d4a0386934ea401146cd7516825d292a4d7b2029277a1cdd8bd50d3; megaui_sha=1a9325659f4b70a6735f2e9706bd1814125424e283acac37f8f7f44ceaf09875; report_sha=2be1c259d3107f98daa99c662088e295b89116d318676d4e38518068e33ed275 |
+| R75（Codex） | frozen v0.75 (mega2 + megaui + 5 ledgers) | PASS | P0=0, P1=0 | P2=4 (accepted by Codex) | mega2_sha=f1293fad4d4a0386934ea401146cd7516825d292a4d7b2029277a1cdd8bd50d3; megaui_sha=1a9325659f4b70a6735f2e9706bd1814125424e283acac37f8f7f44ceaf09875; report_sha=e8dce7faf3015efdf016966deb09a76bcf01631deb1a434803cab35422876239 |
 
 v0.3 修订记录于 `2026-12-12 11:50:08 UTC`，v0.4 修订记录于 `2026-12-12 14:17:20 UTC`，v0.5 修订记录于 `2026-12-12 15:28:19 UTC`，v0.6 修订记录于 `2026-12-12 16:56:57 UTC`，v0.7 修订记录于 `2026-12-12 18:42:59 UTC`，v0.8 修订记录于 `2026-12-12 20:29:33 UTC`，v0.9 修订记录于 `2026-12-12 21:38:48 UTC`，v0.10 修订记录于 `2026-12-12 22:18:00 UTC`，v0.11 修订记录于 `2026-12-12 23:05:54 UTC`，v0.12 修订记录于 `2026-12-12 23:45:07 UTC`，v0.13 修订记录于 `2026-12-13 01:02:11 UTC`，v0.14 修订记录于 `2026-12-13 02:23:56 UTC`，v0.15 修订记录于 `2026-12-13 03:28:35 UTC`，v0.16 修订记录于 `2026-12-13 04:56:17 UTC`，v0.17 修订记录于 `2026-12-13 07:04:01 UTC`，v0.18 修订记录于 `2026-12-13 09:23:53 UTC`，v0.19 修订记录于 `2026-12-13 12:59:32 UTC`，v0.20 修订记录于 `2026-12-13 16:19:03 UTC`，v0.21 修订记录于 `2026-12-13 18:47:15 UTC`，v0.22 修订记录于 `2026-12-14 15:46:49 UTC`，v0.23 修订记录于 `2026-12-14 16:47:46 UTC`，v0.24 修订记录于 `2026-12-14 17:16:09 UTC`，v0.25 修订记录于 `2026-12-14 18:28:43 UTC`，v0.26 修订记录于 `2026-12-14 19:00:36 UTC`，v0.27 修订记录于 `2026-12-14 19:30:33 UTC`，v0.28 修订记录于 `2026-12-14 22:59:25 UTC`，v0.29 修订记录于 `2026-12-14 23:37:01 UTC`，v0.30 修订记录于 `2026-12-15 03:55:03 UTC`，v0.31 修订记录于 `2026-12-15 04:28:07 UTC`，v0.32 修订记录于 `2026-12-15 04:52:35 UTC`，v0.33 修订记录于 `2026-12-15 05:09:39 UTC`。各轮修订时间见前文，v0.34 于 `2026-12-15 14:42:17 UTC` 校正基线，v0.35 于 `2026-12-15 14:59:28 UTC` 修订，v0.36 于 `2026-12-15 15:17:17 UTC` 修订，v0.37 于 `2026-12-15 15:33:41 UTC` 修订，v0.38 于 `2026-12-15 15:56:30 UTC` 修订，v0.39 于 `2026-12-15 16:22:07 UTC` 修订，v0.40 于 `2026-12-15 16:42:03 UTC` 修订，v0.41 于 `2026-12-15 17:01:41 UTC` 修订，v0.42 于 `2026-12-15 17:19:42 UTC` 修订，v0.43 于 `2026-12-15 17:40:25 UTC` 修订，v0.44 于 `2026-12-15 18:00:03 UTC` 修订，v0.45 于 `2026-12-15 18:30:40 UTC` 修订，v0.46 于 `2026-12-15 18:53:00 UTC` 修订，v0.47 于 `2026-12-15 19:08:42 UTC` 修订，v0.48 于 `2026-12-15 19:29:11 UTC` 修订，v0.49 于 `2026-12-15 19:47:59 UTC` 修订，v0.50 于 `2026-12-15 22:36:02 UTC` 修订，v0.51 于 `2026-12-15 22:54:31 UTC` 修订，v0.52 于 `2026-12-15 23:09:36 UTC` 修订，v0.53 于 `2026-12-15 23:22:47 UTC` 修订，v0.54 于 `2026-12-15 23:36:00 UTC` 修订，v0.55 于 `2026-12-15 23:44:13 UTC` 修订，v0.56 于 `2026-12-15 23:56:33 UTC` 修订。v0.57 于 `2026-12-16 14:53:18 UTC` 修订，v0.58 于 `2026-12-16 15:07:34 UTC` 修订。R58 于 `2026-12-16 15:19:21 UTC` 登记独立双审。v0.59 于 `2026-12-16 15:55:45 UTC` 修订。R59 于 `2026-12-16 16:05:44 UTC` 登记独立双审。v0.60 于 `2026-12-16 19:19:23 UTC` 修订。R60 于 `2026-12-16 19:29:22 UTC` 登记独立双审。v0.61 于 `2026-12-17 04:06:50 UTC` 修订。R61 未通过。v0.62 于 `2026-12-17 04:21:27 UTC` 修订。R62 未通过。v0.63 于 `2026-12-17 04:33:47 UTC` 修订。R63 于 `2026-12-17 04:42:36 UTC` 登记独立双审。v0.64 于 `2026-12-17 11:04:18 UTC` 修订。R64 于 `2026-12-17 11:15:02 UTC` 登记双审通过，未签名落地。v0.65 于 `2026-12-17 11:15:02 UTC` 修订。R65 于 `2026-12-17 11:28:06 UTC` 登记独立双审。v0.66 于 `2026-12-17 22:16:38 UTC` 修订，R66 未通过。v0.67 于 `2026-12-17 22:36:15 UTC` 修订。R67 联合未通过。v0.68 于 `2026-12-17 22:56:59 UTC` 修订。R68 联合未通过。v0.69 于 `2026-12-17 23:24:41 UTC` 修订。R69 未放行。v0.70 于 `2026-12-17 23:50:46 UTC` 修订。R70 未放行。v0.71 于 `2026-12-18 00:11:39 UTC` 修订。R71 未放行。v0.72 于 `2026-12-18 00:31:38 UTC` 修订。R72 未放行。v0.73 于 `2026-12-18 00:56:56 UTC` 修订。R73 于 `2026-12-18 01:18:20 UTC` 登记独立双审。
 
@@ -35270,7 +35308,7 @@ v0.3 修订记录于 `2026-12-12 11:50:08 UTC`，v0.4 修订记录于 `2026-12-1
 ## 完成判据
 
 - [ ] 全部 78 张任务卡满足粒度规则，15 列审计表与每卡 `Granularity` 字面一致，勾选框数量一致。
-- [ ] v0.73 的 R73 独立双审达到 0 P0 / 0 P1（仓外嵌套完整收据/互异全声明双审报告与预批注双仓 `reviewed_plan_blob_sha256`、暂存索引及六段单射 `canonicalize_protected_plan` 非循环互证），纯计划落地提交已经完成。收口提交把 `KRD-01..KRD-17` 与 `KRD-19..KRD-78` 推进为 `done / complete` 并勾选 `## 兼容与文档收口` 前 3 项。`KRD-18` 保持 `in-progress / remote-pending`。1 个工作日规则只观察并记录 `queued` / `in_progress` / `completed`。只有观察到 `success` 才把 `KRD-18` 转为 `done / complete`。
+- [ ] v0.75 的 R75 独立双审达到 0 P0 / 0 P1（仓外嵌套完整收据/互异全声明双审报告与预批注双仓 `reviewed_plan_blob_sha256`、暂存索引及六段单射 `canonicalize_protected_plan` 非循环互证），纯计划落地提交已经完成。收口提交把 `KRD-01..KRD-17` 与 `KRD-19..KRD-78` 推进为 `done / complete` 并勾选 `## 兼容与文档收口` 前 3 项。`KRD-18` 保持 `in-progress / remote-pending`。1 个工作日规则只观察并记录 `queued` / `in_progress` / `completed`。只有观察到 `success` 才把 `KRD-18` 转为 `done / complete`。
 - [ ] `mega2` 用 Unix `SIGINT`/`SIGTERM` 处理信号，一次性命令返回 `130` 或 `143`，`http_shutdown_grace_budget` 覆盖全路径停机耗时。
 - [ ] `service migrate` 在 `auto_migrate=false` 时仍能迁移，运行期服务对 DDL-denied 角色做只读核验。
 - [ ] Vault 冷启动按两阶段协议提交；已提交库缺少 `core_key.json` 时返回 `CoreKeyMissing`。
