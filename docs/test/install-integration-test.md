@@ -66,10 +66,12 @@ Before launching any containers, run both built-in offline checks from `/Volumes
 - **Command**:
   ```bash
   cd /Volumes/Data/mega2
-  ./deploy-local.sh --self-test
+  ./deploy-local.sh --self-test --strict-engine
   ```
 - **Expected Result**:
   - Exits `0` with all built-in test cases passing and no unexpected errors;
+  - On a Docker Compose host, `--strict-engine` requires `compose-override` to execute and rejects an unavailable engine with a non-zero exit; output must contain zero lines matching `^skip[ :]`;
+  - The plain `./deploy-local.sh --self-test` command remains available for developer machines without an engine, but CI and release qualification must use `--strict-engine`;
   - Does not create real deployment state under `~/.mega2` or start containers.
 
 ### `T-PRE-02` (P0): Offline Gateway & TLS Self-Test for All Four Stacks (`--self-test-gateway`)
@@ -82,7 +84,8 @@ Before launching any containers, run both built-in offline checks from `/Volumes
   ```
 - **Expected Result**:
   - Exits `0`;
-  - All checks using `docker compose` CLI, `python3`, and `openssl` pass across all four stacks.
+  - All checks using `docker compose` CLI, `python3`, and `openssl` pass across all four stacks;
+  - The Linux `repository-gates.yml` job runs `bash -n deploy-local.sh`, this gateway check, `./deploy-local.sh --self-test --strict-engine`, and `python3 -I -B -m unittest discover -s scripts/tests -p 'test_*.py'` after Docker is available.
 
 ---
 
@@ -977,7 +980,7 @@ Verify the sidebar displays exactly these 8 `?section=` tabs (`?section=code-rea
 
 | ID | Priority | Test Case | Result (`PASS`/`FAIL`/`N/A`) | Notes / Issue Ref |
 |---|---|---|---|---|
-| `T-PRE-01` | P0 | `./deploy-local.sh --self-test` offline unit tests | | |
+| `T-PRE-01` | P0 | `./deploy-local.sh --self-test --strict-engine` offline unit tests with mandatory engine coverage | | |
 | `T-PRE-02` | P0 | `./deploy-local.sh --self-test-gateway` 4-stack gateway/TLS check | | |
 | `T-INST-01` | P0 | Interactive 3-step install (`megaui` + loopback) | | |
 | `T-INST-02` | P0 | Container health, DB/bucket init, secrets & logs check | | |

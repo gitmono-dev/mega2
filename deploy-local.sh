@@ -2245,6 +2245,7 @@ usage() {
 Usage: ./deploy-local.sh [megaui | storage-only | compose.yml | URL]
   Choose Simplified Chinese or English, configure the deployment, select access and confirm.
   --self-test          Run the built-in installer tests
+  --self-test --strict-engine  Require Docker Compose and run every engine-backed test
   --self-test-gateway  Check Compose and TLS for all four stacks without an engine
   -h, --help           Show help
   MEGA2_DEPLOY_LANG    Preselect en or zh to skip the language menu
@@ -2275,6 +2276,7 @@ EN_HELP
   ./deploy-local.sh megaui|storage-only  按当前系统从网络下载指定模式的官方 Compose 文件
   ./deploy-local.sh <compose.yml|URL>    使用本地 Compose 文件，或从指定 http(s):// URL 下载
   ./deploy-local.sh --self-test          运行内置自测
+  ./deploy-local.sh --self-test --strict-engine  强制要求 Docker Compose，禁止跳过引擎自测
   ./deploy-local.sh --self-test-gateway  校验四套网络配置与 TLS（无需 Docker daemon）
   ./deploy-local.sh -h                   显示帮助
 
@@ -2462,7 +2464,7 @@ mode_of_csv() {
 
 source_name_of_file() {
   local line value
-  line=$(strip_comments "$1" | awk '/^name:/ { print; exit }')
+  line=$(strip_comments "$1" | awk '/^name:/ && !seen { print; seen = 1 }')
   if [[ -z "$line" ]]; then
     SOURCE_NAME=""
     return 1
@@ -4620,10 +4622,13 @@ PY_GATE_SSH
 }
 
 self_test() {
-  local root csv has_official=1
+  local root csv has_official=1 strict_engine="${1:-0}"
   trap cleanup_tmp EXIT
   make_tmp
   require_python
+  if [[ "$strict_engine" == 1 ]] && { ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; }; then
+    fail "Docker Compose is required by --strict-engine"
+  fi
   if [[ -n "${BASH_SOURCE[0]:-}" ]]; then
     root=$(CDPATH='' cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
   else
@@ -4678,6 +4683,8 @@ self_test() {
     source_name_of_file "$root/macos-orbstack-storage-only-compose.yml"
     assert_eq "$SOURCE_NAME" mega2-macos "macos-storage name"
     ok "official compose files"
+  elif [[ "$strict_engine" == 1 ]]; then
+    fail "four official compose files are required by --strict-engine in ${root}"
   else
     ui_line "skip official compose files (未在 ${root} 找到 4 个官方 Compose 文件)" "skip official compose files (four official files were not found in ${root})"
   fi
@@ -5325,11 +5332,13 @@ PY
     wait "$TEST_SRV_PID" 2>/dev/null || true
     TEST_SRV_PID=""
     ok "compose download resolution"
+  elif [[ "$strict_engine" == 1 ]]; then
+    fail "curl is required by --strict-engine"
   else
     ui_line "skip compose download resolution (curl 不在 PATH)" "skip compose download resolution (curl is not on PATH)"
   fi
 
-  if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1; then
+  if command -v docker >/dev/null 2>&1 && docker compose version >/dev/null 2>&1 && { [[ "$strict_engine" != 1 ]] || docker info >/dev/null 2>&1; }; then
     if [[ "$has_official" -eq 1 ]]; then
       for file in \
         linux-megaui-compose.yml \
@@ -5610,6 +5619,8 @@ assert mega["environment"]["MEGA_GIT__SSH_RECEIVE_PACK"] == "false"
 assert mega["command"][-2:] == ["--ssh-port", "2224"]
 PY_STORAGE_SSH
     ok "ssh service multi override"
+  elif [[ "$strict_engine" == 1 ]]; then
+    fail "Docker Compose is required by --strict-engine"
   else
     ui_line "skip compose-override (docker compose 不在 PATH)" "skip compose-override (docker compose is not on PATH)"
   fi
@@ -6121,11 +6132,14 @@ if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
       gateway_self_test "$(cd "$(dirname "$0")" && pwd)"
       ;;
     --self-test)
-      if [[ $# -ne 1 ]]; then
+      if [[ $# -eq 2 && "${2:-}" == --strict-engine ]]; then
+        self_test 1
+      elif [[ $# -eq 1 ]]; then
+        self_test
+      else
         usage >&2
         exit 2
       fi
-      self_test
       ;;
     "")
       main ""

@@ -114,6 +114,101 @@ def run_terminal(work, arg, keys, existing=False, term="dumb", pipe=False, langu
         os.close(fd)
 
 
+class InstallerGateTests(unittest.TestCase):
+    def _write_docker_info_compose_stub(self, bin_dir: Path) -> None:
+        docker = bin_dir / "docker"
+        docker.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$1\" = \"info\" ]; then\n"
+            "  exit 0\n"
+            "fi\n"
+            "if [ \"$1\" = \"compose\" ] && [ \"$2\" = \"version\" ]; then\n"
+            "  echo \"Docker Compose version v5.5.0\"\n"
+            "  exit 0\n"
+            "fi\n"
+            "exit 1\n"
+        )
+        docker.chmod(0o755)
+
+    def test_strict_engine_rejects_unavailable_docker(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / "bin"
+            fake_bin.mkdir()
+            docker = fake_bin / "docker"
+            docker.write_text("#!/bin/sh\nexit 1\n")
+            docker.chmod(0o755)
+            env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+                       MEGA2_DEPLOY_LANG="en", NO_COLOR="1", TERM="dumb")
+            result = subprocess.run(
+                [str(ROOT / "deploy-local.sh"), "--self-test", "--strict-engine"],
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=180)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Docker Compose is required by --strict-engine", result.stdout + result.stderr)
+
+    def test_strict_engine_rejects_unreachable_daemon(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / "bin"
+            fake_bin.mkdir()
+            docker = fake_bin / "docker"
+            docker.write_text(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = \"compose\" ] && [ \"$2\" = \"version\" ]; then\n"
+                "  echo \"Docker Compose version v5.5.0\"\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 1\n"
+            )
+            docker.chmod(0o755)
+            env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+                       MEGA2_DEPLOY_LANG="en", NO_COLOR="1", TERM="dumb")
+            result = subprocess.run(
+                [str(ROOT / "deploy-local.sh"), "--self-test", "--strict-engine"],
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=180)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("Docker Compose is required by --strict-engine", result.stdout + result.stderr)
+
+    def test_strict_engine_rejects_missing_curl(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            no_curl_bin = Path(tmp) / "bin"
+            no_curl_bin.mkdir()
+            for entry in os.environ.get("PATH", "").split(os.pathsep):
+                if not entry:
+                    continue
+                d = Path(entry)
+                if not d.is_dir():
+                    continue
+                for item in d.iterdir():
+                    if item.name in {"curl", "docker"}:
+                        continue
+                    dst = no_curl_bin / item.name
+                    if not dst.exists() and (item.is_file() or item.is_symlink()) and os.access(item, os.X_OK):
+                        try:
+                            dst.symlink_to(item)
+                        except OSError:
+                            pass
+            self._write_docker_info_compose_stub(no_curl_bin)
+            env = dict(os.environ, PATH=str(no_curl_bin), MEGA2_DEPLOY_LANG="en", NO_COLOR="1", TERM="dumb")
+            result = subprocess.run(
+                [str(ROOT / "deploy-local.sh"), "--self-test", "--strict-engine"],
+                cwd=ROOT, env=env, capture_output=True, text=True, timeout=180)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("curl is required by --strict-engine", result.stdout + result.stderr)
+
+    def test_strict_engine_rejects_missing_official_compose(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_bin = Path(tmp) / "bin"
+            fake_bin.mkdir()
+            self._write_docker_info_compose_stub(fake_bin)
+            env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ.get("PATH", ""),
+                       MEGA2_DEPLOY_LANG="en", NO_COLOR="1", TERM="dumb")
+            script_src = (ROOT / "deploy-local.sh").read_text(encoding="utf-8")
+            result = subprocess.run(
+                ["bash", "-s", "--", "--self-test", "--strict-engine"],
+                input=script_src, cwd=tmp, env=env, capture_output=True, text=True, timeout=180)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("four official compose files are required by --strict-engine", result.stdout + result.stderr)
+
+
 @unittest.skipUnless(shutil.which("docker"), "requires Docker Compose CLI")
 class WizardTests(unittest.TestCase):
     def setUp(self):

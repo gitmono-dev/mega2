@@ -66,10 +66,12 @@
 - **执行命令**：
   ```bash
   cd /Volumes/Data/mega2
-  ./deploy-local.sh --self-test
+  ./deploy-local.sh --self-test --strict-engine
   ```
 - **预期结果**：
   - 进程退出码为 `0`，输出全部自测用例通过，无未预期报错；
+  - 在 Docker Compose 主机上，`--strict-engine` 强制实际执行 `compose-override`，引擎不可用时返回非零退出码，输出中不得出现任何匹配 `^skip[ :]` 的行；
+  - 无引擎开发机仍可运行普通 `./deploy-local.sh --self-test`，但 CI 与发布验收必须使用 `--strict-engine`；
   - 不会在 `~/.mega2` 写入任何真实部署状态或启动容器。
 
 ### `T-PRE-02`（P0）：四套 Compose 网关与 TLS 离线自检（`--self-test-gateway`）
@@ -82,7 +84,8 @@
   ```
 - **预期结果**：
   - 进程退出码为 `0`；
-  - 依赖 `docker compose` CLI、`python3` 和 `openssl` 均校验通过，四套网关与 TLS 校验全部绿灯。
+  - 依赖 `docker compose` CLI、`python3` 和 `openssl` 均校验通过，四套网关与 TLS 校验全部绿灯；
+  - Linux 的 `repository-gates.yml` 任务会在 Docker 可用后依次运行 `bash -n deploy-local.sh`、本网关检查、`./deploy-local.sh --self-test --strict-engine` 与 `python3 -I -B -m unittest discover -s scripts/tests -p 'test_*.py'`。
 
 ---
 
@@ -993,7 +996,7 @@ fi
 
 | ID | 优先级 | 用例名称 | 结果 (`PASS`/`FAIL`/`N/A`) | 备注 / 缺陷单 |
 |---|---|---|---|---|
-| `T-PRE-01` | P0 | `./deploy-local.sh --self-test` 离线单元测试 | | |
+| `T-PRE-01` | P0 | `./deploy-local.sh --self-test --strict-engine` 离线单元测试并强制覆盖引擎用例 | | |
 | `T-PRE-02` | P0 | `./deploy-local.sh --self-test-gateway` 四栈网关/TLS 校验 | | |
 | `T-INST-01` | P0 | 交互式三步向导标准安装（`megaui` + 本机） | | |
 | `T-INST-02` | P0 | 容器健康、DB/桶初始化、密钥与日志核对 | | |
