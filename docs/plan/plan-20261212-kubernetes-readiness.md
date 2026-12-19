@@ -85,7 +85,7 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-57 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-58 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
@@ -100,6 +100,7 @@
 | `2026-12-17 22:56:59 UTC` | R67 双审修订（`v0.68`） | KRD-31 拆出 KRD-65 配置校验，KRD-61、62 分别拆出 KRD-66、67 命令行。修正交接与发布复核、测试矩阵、依赖、分组、风险、手册及账本。 | KRD-31 → 65，61 → 66，62 → 67 | 双仓计划与五份账本 |
 | `2026-12-17 22:36:15 UTC` | R66 双审修订（`v0.67`） | KRD-31 分拆为自动登记、显式确认、停机恢复、同代加入、操作手册。KRD-17 校验封签后治理链和真实 KUI-12，三方对照原外部摘要。 | KRD-31 → 61..64 | 两计划与五账本，保留已签名成员 |
 | `2026-12-17 22:16:38 UTC` | KRD-56 后 ER-03 复核修订（`v0.66`） | KRD-31 同一命令的参数与配置传递补入分发文件，核对已封签 KUI-28 之后的纯计划签名续接。 | 60 + 37 卡不变 | 双仓 M0 和五份账本 |
+| `2026-12-19 01:32:04 UTC` | KRD-58 本地验收 | 分配域 Redis 持久化配置与重启恢复。 | KRD-58 | 实施证据、状态与索引 |
 | `2026-12-19 01:05:10 UTC` | KRD-57 本地验收 | 安装器适配有升级任务的官方模板。 | KRD-57 | 实施证据、状态与索引 |
 | `2026-12-19 00:25:50 UTC` | KRD-41 本地验收 | CI attempt artifact 上传策略与 `mono-engine-deploy.yml` SHA 对齐。 | KRD-41 | 实施证据、状态与索引 |
 | `2026-12-19 00:10:33 UTC` | KRD-15 本地验收 | CI `docker.yml` 多架构 Digest/Metadata 生成与 `imagetools` 双架构检查。 | KRD-15 | 实施证据、状态与索引 |
@@ -6140,7 +6141,7 @@ print("AGENTS_BOUNDARY_OK")
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 将 KRD-62 与 KRD-67 的持久化前提落到四份官方根模板。旧桥接模板由 KRD-54 承接同一恢复协议。保持原有数据卷与网络，Redis 启动参数包含 `--appendonly yes --appendfsync always --maxmemory-policy noeviction`。旧 RDB 必须先在原实例在线启 AOF，核对 INFO persistence 重写完成且无错误、备份和校验后才能更换持久命令，禁止自动拿空 AOF 覆盖 RDB。升级期间停止旧签发者。测试脚本逐份读取 compose config --format json 的有效 redis image、command、volume，核实命名卷数据目标。按各模板渲染出的原命令在单独命名空间启动相同版本私有实例并挂本次创建的专用卷，禁止复用宿主端口或生产卷。执行 CONFIG GET appendonly appendfsync maxmemory-policy 并强断言三项。在旧 RDB 哨兵行上完成在线转 AOF，运行真实 KRD-66 迁移割接与签发，记录代号、run_id 与上界，停止应用并重启同一卷，复核哨兵和 HWM 均保留且 run_id 更换。旧 v2 普通启动和普通确认拒绝，再用受控上界和显式恢复命令，在原有隔离 PG 重新签发，验证首个逻辑毫秒严格大于恢复上界及哨兵未变。实例和卷先查重和标记唯一归属，退出时仅清理由本次创建者持有的资源。
 
@@ -6154,20 +6155,20 @@ print("AGENTS_BOUNDARY_OK")
 
 **Acceptance criteria:**
 
-- [ ] 四份根模板 Redis 数据目录仍由持久卷承载
-- [ ] 运行实例 AOF 已开启
-- [ ] 运行实例逐次刷盘
-- [ ] 运行实例禁止驱逐
-- [ ] RDB 转 AOF 后重启保留历史哨兵
-- [ ] 旧代重启不能签发
-- [ ] 显式恢复后签发跨过历史上界
+- [x] 四份根模板 Redis 数据目录仍由持久卷承载
+- [x] 运行实例 AOF 已开启
+- [x] 运行实例逐次刷盘
+- [x] 运行实例禁止驱逐
+- [x] RDB 转 AOF 后重启保留历史哨兵
+- [x] 旧代重启不能签发
+- [x] 显式恢复后签发跨过历史上界
 
 **Verification:**
 
-- [ ] `cargo build`
-- [ ] `source .env.test && bash tests/k8s_redis_persistence.sh`（逐份执行上述真实迁移与恢复及 CONFIG GET）
-- [ ] `./deploy-local.sh --self-test`
-- [ ] `./deploy-local.sh --self-test-gateway`
+- [x] `cargo build`
+- [x] `source .env.test && bash tests/k8s_redis_persistence.sh`（逐份执行上述真实迁移与恢复及 CONFIG GET）
+- [x] `./deploy-local.sh --self-test`
+- [x] `./deploy-local.sh --self-test-gateway`
 
 **Dependencies:** `KRD-57`
 
@@ -34472,6 +34473,9 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-58（2026-12-19 01:32:04 UTC，`CARD_BASE=95f1759652777bdc38754c5de60497f3fc6fcab4`）。已核对 KRD-57 父链、签名头与末尾 DCO，回填其 SHA。四份实际模板逐一读取 Compose 有效镜像、启动命令、具名卷及目标，原镜像和原命令在隔离卷运行，测试用临时回环端口及独立 PG。RDB 哨兵落盘后直接切换被拒，原实例恢复哨兵并在线转换、校验备份。三项 CONFIG GET、真实迁移与割接、首签、初始化、HTTP 就绪和续租、停机、同卷重启保留哨兵和完整高水位、旧代启动及普通确认拒绝、按 64 槽最大上界恢复、原 PG 的新进程首个 ID 逻辑时间严格越界全部通过。以下仅为短期测试域回执，依次为代号、run_id、审计上界 UTC 毫秒、同步 SET 往返和续租窗口单次 EVAL 服务端耗时（含网络的写入样本不等于纯磁盘延迟）。linux-megaui-compose.yml（23bf7e95-41a3-47fa-b6c1-07cd5dedf025 → 07d838ca-4598-4c69-99b3-8a798c56a070，a43d7123b8058fe25b14892b94deb3d051189e13 → feea4cf94020e2d413adb16e238e0f99c5860a21，1797643033763，31.59 ms，291 μs）。linux-storage-only-compose.yml（8129b675-83f4-4d43-b118-e35447208d63 → 3fd50d45-7e63-45e2-ba5d-45f9b2d1c3e0，2483e3bd7d54041ec55dbfd59e2eed2034dceb7f → cc3a221cfe6d582fd7952f2c692e54b198e23148，1797643142324，20.49 ms，417 μs）。macos-orbstack-megaui-compose.yml（d2d2f027-973f-40a8-a31b-816d0b0db07d → 40c2c9c6-1bf9-4e8d-b3b3-42d5d611eb23，3ed786ba7478c3c7c0d2e6172938ab942b960ec6 → 0c5822766daaf5cbb5af26f977488e516c483397，1797643232313，22.76 ms，162 μs）。macos-orbstack-storage-only-compose.yml（27e889b7-53f7-499a-b653-41a1b3a72525 → 795c6f87-63b7-483c-9666-91cfbb8b88c7，ea484583391b8682f83e19df9251003302b81c06 → 8800db0786e7e7b63e987d18912c6a1945ba1e4e，1797643323672，24.93 ms，602 μs）。早期夹具初始化非零，对齐仓内集成测试连接池与运行配置。另一次验收仅按续租写入判断停机时机，停机与租约合并断言失败，未区分两者。加入续租前后 HTTP 就绪实测、分离停机和租约断言，最终整轮 4/4 全部通过。逐份复核容器、具名卷与网络清零。构建、两项安装器自测、12 组安装器回归、双语链接、fmt 与 Clippy 全部通过。
+ER-05 两项 P2。按本计划 ER-04，完整测试归 KRD-17 最终待提交树及 KRD-18 的 C 门，此处不声明 C 通过。按上列模板顺序另以实际命令从空卷启动并检查非 root，逐份在同一回环连接取 100 次同步 SET 往返样本，P50/P99 分别为 22.91/75.22、24.99/69.57、23.82/87.65、25.54/76.39 ms，aof_delayed_fsync 均为 0。重启读回最后值，资源清理通过。此为本机网络与同步写入的合计，EVAL 服务端耗时不含刷盘。KRD-53 继续核对安装器遇到旧卷时的指引，KRD-59 补齐快速开始的卷说明。 本卡 SHA 由后续提交回填。
+
 KRD-57（2026-12-19 01:05:10 UTC，`CARD_BASE=a0a68cf80de35fccad5e25f6c61e42dfa2fe8014`）。已核对 KRD-41 父链、签名头与末尾 DCO，回填其 SHA。DEP-KRD-04 两同胞仍未启动，安装器原文件与 PLAN_BASE 字节一致。两项安装器自测通过，含四份模板的默认及 upgrade 清单和网关检查。新增脚本用真实 Compose 渲染 Linux 和 OrbStack 的 storage-only 与 MegaUI 模板各三组（原文件、本机 HTTP 下载旧版夹具、下载含两个任务的夹具）共 12 组。主动设置外部 COMPOSE_PROFILES=upgrade，核对默认不带割接、完整清单仅含原有服务。已核对镜像、含空格目录、PG 与 Redis、数据库初始化、CORS、协作鉴权、路径及查询串，另测缺项、重复、未知与可选任务单独出现。仅渲染，未启动业务服务，临时 HTTP 服务已退出。中英部署说明、链接、nightly fmt、全目标全特性 Clippy 通过。
 新增四组新版覆盖文件回读到旧模板的验证，检查仅移除已不存在的升级任务、保留原有数据目录，另验证只有升级任务时得到空映射。显式 upgrade 清单与 Compose 全 profile 清单核对，四份错误 profile 夹具均在生成覆盖前拒绝。另验证割接挂载、RustFS 与 OAuth 地址。复跑全部三项及 fmt、Clippy、链接和两仓账本校验，通过。
 最终 12 组还逐一比对默认视图文本和 Compose 实际渲染。每份新增任务夹具分别移除 profile、改用其他 profile、为 upgrade 增加另一 profile，12 次全部拒绝。补测全 profile 清单读取失败时错误信息仅进入临时日志，安装器单独报读取失败。最终树重新通过 3/3 和静态门。
@@ -34872,8 +34876,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-49` | `in-progress` / `locally-accepted` | `fe8f40b28c4c08f8607e0027d8845e1511e796c7` | PASS (exit=0): checks 3/3; tests 3/3; tests 13/13; tests 132/132; tests 149/149; tests 2/2; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=0): sha256:55f88452ea0646114b96b2094c29f7869b6ecb1f08820952a69649a57d071ce2 | `N/A` | 继承 `KRD-17` |
 | `KRD-15` | `in-progress` / `locally-accepted` | `101be9a811d5395c61893477ecced2bd41e53827` | PASS (exit=0): checks 5/5; cases 14/14; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:b7c17ea097968a951754cbc1cc1d6c00e69932f6b0903d9c15719a6ba7bca1f3 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-41` | `in-progress` / `locally-accepted` | `a0a68cf80de35fccad5e25f6c61e42dfa2fe8014` | PASS (exit=0): checks 7/7; cases 14/14; checks 2/2; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:60fb282ca8136ab89139c8b03162214b92660e919052482c3603fd91cf47efc1 | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md | 继承 `KRD-17` |
-| `KRD-57` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 3/3; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:43b72351b39d04efb5cae9be71f5c7b8124a77606993f837dfa0d9a1e8688b6e | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md | 继承 `KRD-17` |
-| `KRD-58` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-57` | `in-progress` / `locally-accepted` | `95f1759652777bdc38754c5de60497f3fc6fcab4` | PASS (exit=0): checks 3/3; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:43b72351b39d04efb5cae9be71f5c7b8124a77606993f837dfa0d9a1e8688b6e | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md | 继承 `KRD-17` |
+| `KRD-58` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 4/4; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:7b08e686a6562256f94a94c18f1aef448116d1531aba105ea0e2c212a04b0ca7 | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md | 继承 `KRD-17` |
 | `KRD-29` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-32` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-25` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |

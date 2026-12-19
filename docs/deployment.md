@@ -17,6 +17,8 @@ The default standalone deployment shape is trunk / storage-only (for full-stack 
 
 The Compose files at the repository root fall into two groups: the **official evaluation stack** and the **test / lab stacks**.
 
+**Stop writes before upgrading an existing Redis volume.** If the old instance only saves RDB snapshots, [enable AOF on the running instance](#redis-aof) before running the installer or recreating services with the new template. Switching startup options directly can expose an empty database.
+
 ### Installer and LAN HTTPS
 
 From this checkout run `./deploy-local.sh ./macos-orbstack-megaui-compose.yml`. On Linux use `./linux-megaui-compose.yml`; for Mega2 storage services only choose the corresponding `*-storage-only-compose.yml`. Without an argument the installer offers a menu and downloads the selected configuration. Choose Simplified Chinese or English at startup, or set `MEGA2_DEPLOY_LANG=en` or `zh` to skip the language menu. Select with arrow keys or a number, press Enter to confirm, or press q in a menu to exit. Invalid input is flagged in place and asked again. During installation each step shows its progress; the full output goes to `~/.mega2/logs/deploy-local-<time>.log` (under `logs/` in `MEGA2_DEPLOY_DIR` when set), and a failure shows the end of the log. Terminals narrower than 60 columns, `TERM=dumb` and non-interactive terminals get line-by-line output; set `NO_COLOR` to turn off colors.
@@ -151,6 +153,19 @@ Choose the service shape as needed (full CLI surface in `src/commands/mod.rs` an
 Process management: mega2 is a single long-running process; manage it with systemd or a container restart policy. All state lives in the external dependencies (Postgres / Redis / object storage) and the `MEGA_BASE_DIR` data directory. Config hot reload is a 5-second polling watcher; only whitelisted fields apply live, everything else reports `restart_required` (see [`src/config/reload.rs`](../src/config/reload.rs)) — watch the logs after config edits and restart when required.
 
 On Unix, send `SIGTERM` or `SIGINT` directly to the mega2 service process. During startup, the signal cancels database or Vault initialization and any wait for the HTTP queue lock or SSH host key before binding. The command exits with a nonzero status. This also applies to `service multi`. Once listening, HTTP shuts down gracefully and SSH stops listening with a bounded wait for its task to finish. One-shot commands exit with 143 on `SIGTERM` and 130 on `SIGINT`. On `SIGINT`, `import-repo` performs interrupt cleanup first. See the [user guide](user-guide.md) for recovery steps. `SIGHUP` retains its default OS behavior.
+
+### Redis AOF
+
+The four official evaluation templates reuse the existing Redis named volume at `/data`. Give each Snowflake allocation domain a dedicated Redis instance with a single writable primary, synchronous writes and no eviction. Disable automatic failover. Keep other writers out of the domain and never import a snapshot while the service is running. Flushing each write adds latency to writes and lease renewals. Monitor free space, write errors and renewal times.
+
+**Convert an RDB-only volume to AOF.** Run the Redis commands below in `redis-cli` on the original instance. Keep the same Compose project, files, overrides and volume throughout. If the old instance is offline, first restore it in isolation using the original command and a verified backup. Keep writers stopped and avoid `down -v`.
+
+1. Disable automatic restarts, stop all issuers and other writers in the domain and wait for leases to drain. Check the instance, key count, sentinel values and historical upper bounds. Run `SAVE`, back up `dump.rdb` outside the volume, record its checksum and verify the backup with `redis-check-rdb`.
+2. On the live instance, run `CONFIG SET appendfsync always maxmemory-policy noeviction`, then `CONFIG SET appendonly yes`. Wait for `INFO persistence` to confirm that this rewrite finished. Check that `aof_enabled=1`, both `aof_rewrite_in_progress` and `aof_rewrite_scheduled` are 0, and both `aof_last_bgrewrite_status` and `aof_last_write_status` are `ok`. Verify the key count and sentinels. On error, keep writes stopped and retain the original volume and backup.
+3. While writes and rewrites are idle, back up the entire `appendonlydir`, including the manifest and every file it references. Compare checksums for each file and run `redis-check-aof appendonlydir/appendonly.aof.manifest` on the backup. Only after verification, stop the old instance and recreate Redis alone with the new template. The temporary `CONFIG SET` settings still require persistent startup options.
+4. Use `CONFIG GET appendonly appendfsync maxmemory-policy` to verify the respective values `yes`, `always` and `noeviction`. Recheck sentinels, upper bounds and persistence status. If `dump.rdb` or the AOF directory exists, the template refuses to start with a missing or empty manifest. Verify data integrity even when the manifest exists. Never create an empty manifest or delete old files to proceed.
+
+Restarting Redis changes its `run_id`. Even with intact high-water marks the old generation refuses to issue IDs, and ordinary confirmation cannot restore it. Follow the audited bound recovery procedure below to start a new generation, then register every database before starting issuers. See the [Redis persistence guide](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/).
 
 ### Snowflake ID allocation
 

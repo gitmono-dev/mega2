@@ -17,6 +17,8 @@ mega2 是面向 Agent 的第二代 Mega 引擎，其 Monorepo 服务是核心能
 
 仓库根的 Compose 文件分两类：**正式评估栈**与**测试 / 实验栈**。
 
+**升级现有 Redis 卷前请停写。** 若旧实例只保存 RDB 快照，先按[转换步骤](#redis-aof)在线启用 AOF，再运行安装器或用新模板重建服务。直接更换启动参数可能读到空库。
+
 ### 安装向导与局域网 HTTPS
 
 在本仓执行 `./deploy-local.sh ./macos-orbstack-megaui-compose.yml`。Linux 使用 `./linux-megaui-compose.yml`，纯存储使用同平台的 `*-storage-only-compose.yml`。无参数启动可以交互选择并下载对应配置。启动时可选择简体中文或 English。设置 `MEGA2_DEPLOY_LANG=zh` 或 `en` 可跳过语言菜单。方向键或数字可选择，回车确认，菜单中按 `q` 退出。输入有误时会在原位提示并重新输入。安装阶段逐项显示进度，完整输出写入 `~/.mega2/logs/deploy-local-<时间>.log`（设置 `MEGA2_DEPLOY_DIR` 时位于该目录的 `logs/` 下），失败时显示日志末尾。终端不足 60 列、`TERM=dumb` 或非交互终端时改为逐行输出；设置 `NO_COLOR` 可关闭颜色。
@@ -151,6 +153,19 @@ cargo build --release -p mega2   # 产物 target/release/mega2
 进程管理：mega2 是单一长驻进程，用 systemd 或容器 restart policy 管理即可；状态全部在外部依赖（Postgres / Redis / 对象存储）与 `MEGA_BASE_DIR` 数据目录。配置热重载为 5s 轮询 watcher，只有白名单字段即时生效，其余字段报 `restart_required`（见 [`src/config/reload.rs`](../src/config/reload.rs)）——改配置后留意日志，需要时重启进程。
 
 在 Unix 上，将 `SIGTERM` 或 `SIGINT` 直接发给 mega2 服务进程。若服务正在初始化数据库或 Vault，或在监听前等待 HTTP 队列锁或 SSH 主机密钥，信号会取消启动，命令以非零状态退出。这个规则也适用于 `service multi`。开始监听后，HTTP 服务会优雅停机，SSH 服务会停止监听并限时等待任务结束。一次性命令收到 `SIGTERM` 时退出码为 143，收到 `SIGINT` 时为 130。`import-repo` 对 `SIGINT` 先执行中断清理，恢复步骤见[用户指南](user-guide.zh.md)。`SIGHUP` 保留系统默认行为。
+
+### Redis AOF
+
+四份官方评估模板在 `/data` 复用原 Redis 具名卷。每个 Snowflake 分配域使用专用、单写主 Redis，开启逐次刷盘并禁止驱逐。禁止自动切主、运行中导入快照或混用其他写入者。逐次刷盘会增加写入和续租延迟，请监控磁盘空间、写入错误和续租耗时。
+
+**将仅有 RDB 的旧卷转换为 AOF。** 以下命令在原 Redis 实例的 `redis-cli` 中执行。全程使用原 Compose 项目、文件、覆盖文件和数据卷。若旧实例已停机，先在隔离环境中用原命令和已核验的备份恢复旧实例。不得在有写入者时切换，也不要执行 `down -v`。
+
+1. 禁用自动重启，停止域内所有签发者和其他写入者，等租约排空。核对旧实例、键数、哨兵值和历史上界。执行 `SAVE`，将 `dump.rdb` 备份到卷外。记录校验和并用 `redis-check-rdb` 校验备份。
+2. 在旧实例在线执行 `CONFIG SET appendfsync always maxmemory-policy noeviction`，再执行 `CONFIG SET appendonly yes`。等待 `INFO persistence` 显示本次重写已完成，`aof_enabled=1`，`aof_rewrite_in_progress` 与 `aof_rewrite_scheduled` 均为 0，`aof_last_bgrewrite_status` 与 `aof_last_write_status` 均为 `ok`。核对键数和哨兵。发生错误时保持停写，保留原卷与备份。
+3. 保持无写入和无重写，备份整个 `appendonlydir`，包括清单及其引用的全部文件。逐文件核对校验和，在备份上运行 `redis-check-aof appendonlydir/appendonly.aof.manifest`。核验无误后才可停掉原实例，使用新模板仅重建 Redis。临时的 `CONFIG SET` 设置不会替代持久启动参数。
+4. 核对 `CONFIG GET appendonly appendfsync maxmemory-policy` 依次对应 `yes`、`always`、`noeviction`，复查哨兵、上界与持久化状态。模板检测到 `dump.rdb` 或 AOF 目录存在而清单缺失或为空时会拒绝启动。清单存在也须核实数据完整性。不要创建空清单或删除旧文件。
+
+Redis 重启会改变 `run_id`。即使高水位完整，旧代也会拒签，普通确认无法恢复。按照下节的历史上界恢复步骤显式换代，逐库完成登记后再启动签发者。另见 [Redis 持久化指南](https://redis.io/docs/latest/operate/oss_and_stack/management/persistence/)。
 
 ### Snowflake 发号进程
 

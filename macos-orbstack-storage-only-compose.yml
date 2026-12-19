@@ -88,6 +88,15 @@ services:
 
   redis:
     image: redis:8.10.1-alpine3.23
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        if { [ -e dump.rdb ] || [ -e appendonlydir ]; } && [ ! -s appendonlydir/appendonly.aof.manifest ]; then
+          echo "Redis AOF manifest missing. Stop writers and convert the existing RDB online first (docs/deployment.md)." >&2
+          exit 1
+        fi
+        exec docker-entrypoint.sh redis-server --appendonly yes --appendfsync always --maxmemory-policy noeviction
     volumes:
       - mega2-redis:/data
     healthcheck:
