@@ -403,14 +403,12 @@ services:
   # (not mega2's business DB). CI must check out ../megaui too.
   megaui-next:
     profiles: ["web"]
-    image: megaui-next:local
-    pull_policy: never
+    image: ${MEGAUI_IMAGE:-megaui-next:local}
+    pull_policy: ${MEGAUI_PULL_POLICY:-never}
     build:
       context: ../../megaui
       dockerfile: apps/web/Dockerfile
       target: runner
-      args:
-        NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL: ws://127.0.0.1:17002
     environment:
       DATABASE_URL: postgresql://mega2:mega2_test_password@postgres:5432/megaui
       APP_BASE_URL: http://127.0.0.1:17001
@@ -437,7 +435,7 @@ services:
       S3_FORCE_PATH_STYLE: "true"
       MEGA_COLLAB_INTERNAL_URL: http://megaui-collab:7002
       MEGA_COLLAB_INTERNAL_TOKEN: mega2-it-collab-token-0001
-      NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL: ws://127.0.0.1:17002
+      MEGA_COLLAB_BROWSER_URL: ws://127.0.0.1:17002
     depends_on:
       postgres:
         condition: service_healthy

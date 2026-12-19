@@ -330,6 +330,8 @@ env 文件内容见 [`config/compose.env.storage-only.local`](../config/compose.
 
 测试栈默认使用本地镜像。`app` 中的 `mega2` 使用 `MEGA2_IMAGE`（默认 `mega2:local`），`web` 中的 `website-db-init` 使用 `MEGAUI_DB_INIT_IMAGE`（默认 `megaui-db-init:local`）。`MEGA2_PULL_POLICY` 和 `MEGAUI_PULL_POLICY` 均默认为 `never`。验证预构建候选镜像时，指定已核验的本地镜像 ID，保持两项策略为 `never`，启动时加 `--no-build`。从源码构建时先取消候选镜像覆盖，使用本地标签。
 
+`web` 中的 `megaui-next` 使用 `MEGAUI_IMAGE`（默认 `megaui-next:local`），和 `website-db-init` 共用 `MEGAUI_PULL_POLICY`。网站启动前须确认本项目的数据库初始化成功。浏览器的协作地址由网站在运行时读取 `MEGA_COLLAB_BROWSER_URL`，测试栈设为 `ws://127.0.0.1:17002`。若更改协作服务对外端口，在覆盖文件中同步更新此值并重建网站容器，无需重建镜像。网站内部访问仍使用 `http://megaui-collab:7002`。
+
 `website-db-init` 从 `/app` 运行 `node --import tsx /app/packages/database/src/migrate-locked.ts`。它通过 `DATABASE_ADMIN_URL` 连接维护库 `postgres` 并在锁内按需建库，再通过 `DATABASE_URL` 连接独立的 `megaui` 库并持锁迁移。请使用包含该脚本的配套 MegaUI 镜像。
 
 MegaUI 的 `scripts/e2e-live-stack.sh` 仍只构建 `mega2`、`website-db-init`、`megaui-collab` 和 `megaui-next`。迁移任务无需预先准备本地应用镜像标签。执行 `bash tests/k8s_test_volume.sh` 可用独立的临时卷核对两轮迁移。
