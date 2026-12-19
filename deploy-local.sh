@@ -4,7 +4,7 @@
 # on demand (including `curl -fsSL ... | bash`) or using a local Compose file.
 set -euo pipefail
 
-PY_CODE=$(cat <<'PY'
+INSTALLER_SOURCE=$(cat <<'PY'
 import base64
 from collections import deque
 import json
@@ -2023,6 +2023,26 @@ TUI_LOG_KEPT=0
 TUI_SPIN_PID=""
 TUI_TASK_LABEL=""
 TUI_TASK_START=0
+TMP_DIR=""
+SCRIPT_RUNTIME_DIR=""
+TEST_SRV_PID=""
+LAST_PY_BG_PID=""
+DL_OWNED_TMP_DIR=""
+DL_OWNED_RUNTIME_DIR=""
+DL_RUNTIME_OWNER_PID=""
+SECURE_TMP_BASE=""
+
+reset_runtime_state() {
+  TMP_DIR=""
+  SCRIPT_RUNTIME_DIR=""
+  TEST_SRV_PID=""
+  LAST_PY_BG_PID=""
+  DL_OWNED_TMP_DIR=""
+  DL_OWNED_RUNTIME_DIR=""
+  DL_RUNTIME_OWNER_PID=""
+  TUI_SPIN_PID=""
+  SECURE_TMP_BASE=""
+}
 TUI_TASK_OFFSET=0
 TUI_CARD_SHOWN=""
 PROMPT_ERROR=""
@@ -2342,22 +2362,124 @@ cleanup_tmp() {
     wait "$TEST_SRV_PID" 2>/dev/null || true
     TEST_SRV_PID=""
   fi
-  if [[ -n "${TMP_DIR:-}" && -d "${TMP_DIR}" ]]; then
-    rm -rf "$TMP_DIR"
+  if [[ -n "${DL_OWNED_TMP_DIR:-}" && ( -d "${DL_OWNED_TMP_DIR}" || -L "${DL_OWNED_TMP_DIR}" ) ]]; then
+    rm -rf "$DL_OWNED_TMP_DIR"
+  fi
+  if [[ -n "${DL_OWNED_RUNTIME_DIR:-}" && ( -d "${DL_OWNED_RUNTIME_DIR}" || -L "${DL_OWNED_RUNTIME_DIR}" ) ]]; then
+    rm -rf "$DL_OWNED_RUNTIME_DIR"
+  fi
+  reset_runtime_state
+}
+
+path_mode() {
+  local value
+  value=$(stat -f '%Mp%Lp' "$1" 2>/dev/null) && [[ "$value" =~ ^[0-7]+$ ]] && { printf '%o\n' "$((8#$value))"; return; }
+  stat -c '%a' "$1"
+}
+
+path_owner() {
+  local value
+  value=$(stat -f '%u' "$1" 2>/dev/null) && [[ "$value" =~ ^[0-9]+$ ]] && { printf '%s\n' "$value"; return; }
+  stat -c '%u' "$1"
+}
+
+secure_tmp_base() {
+  local base="${TMPDIR:-/tmp}" mode owner bits
+  base=${base%/}
+  base=${base:-/tmp}
+  if ! SECURE_TMP_BASE=$(CDPATH='' cd -P "$base" 2>/dev/null && pwd -P); then
+    fail "unsafe TMPDIR: directory is unavailable"
+  fi
+  mode=$(path_mode "$SECURE_TMP_BASE") || fail "unsafe TMPDIR: cannot read permissions"
+  owner=$(path_owner "$SECURE_TMP_BASE") || fail "unsafe TMPDIR: cannot read ownership"
+  case "$mode" in ''|*[!0-7]*) fail "unsafe TMPDIR: invalid permissions" ;; esac
+  bits=$((8#$mode))
+  if (( (bits & 0022) != 0 && (bits & 01000) == 0 )); then
+    fail "unsafe TMPDIR: group or world writable without the sticky bit"
+  fi
+  if [[ "$owner" != "$(id -u)" && "$owner" != 0 ]]; then
+    fail "unsafe TMPDIR: owner is neither the current user nor root"
   fi
 }
 
+check_py_runtime() {
+  local mode owner
+  if [[ -z "${SCRIPT_RUNTIME_DIR:-}" || ! -d "$SCRIPT_RUNTIME_DIR" || -L "$SCRIPT_RUNTIME_DIR" ]]; then
+    fail "unsafe Python runtime directory"
+  fi
+  mode=$(path_mode "$SCRIPT_RUNTIME_DIR") || fail "unsafe Python runtime permissions"
+  owner=$(path_owner "$SCRIPT_RUNTIME_DIR") || fail "unsafe Python runtime ownership"
+  if [[ "$mode" != 700 || "$owner" != "$(id -u)" ]]; then
+    fail "unsafe Python runtime directory: expected private current-user ownership"
+  fi
+}
+
+make_py_runtime() {
+  if [[ -n "${SCRIPT_RUNTIME_DIR:-}" && "${DL_RUNTIME_OWNER_PID:-}" == "$$" && "${DL_OWNED_RUNTIME_DIR:-}" == "$SCRIPT_RUNTIME_DIR" ]]; then
+    check_py_runtime
+    return
+  fi
+  secure_tmp_base
+  DL_OWNED_RUNTIME_DIR=$(umask 077; mktemp -d "$SECURE_TMP_BASE/deploy-local-py.XXXXXX")
+  DL_RUNTIME_OWNER_PID="$$"
+  SCRIPT_RUNTIME_DIR="$DL_OWNED_RUNTIME_DIR"
+  chmod 700 "$DL_OWNED_RUNTIME_DIR"
+  check_py_runtime
+}
+
+write_py_code() {
+  local destination="$1" code="$2"
+  check_py_runtime
+  if [[ -L "$destination" ]]; then
+    fail "unsafe Python script path"
+  fi
+  (umask 077; printf '%s' "$code" >"$destination") || fail "cannot write private Python script"
+  if [[ -L "$destination" ]]; then
+    fail "unsafe Python script path"
+  fi
+}
+
+run_python_code() {
+  local code="$1" script
+  shift
+  make_py_runtime
+  script="$SCRIPT_RUNTIME_DIR/snippet.$$.${RANDOM}.${RANDOM}.py"
+  write_py_code "$script" "$code"
+  python3 -I -B "$script" "$@"
+}
+
+run_python_stdin() {
+  local code="" line
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    code="${code}${line}"$'\n'
+  done
+  run_python_code "$code" "$@"
+}
+
+start_python_stdin() {
+  local code="" line script
+  while IFS= read -r line || [[ -n "$line" ]]; do
+    code="${code}${line}"$'\n'
+  done
+  make_py_runtime
+  script="$SCRIPT_RUNTIME_DIR/snippet.$$.${RANDOM}.${RANDOM}.py"
+  write_py_code "$script" "$code"
+  python3 -I -B "$script" "$@" </dev/null >/dev/null 2>&1 &
+  LAST_PY_BG_PID=$!
+}
+
 make_tmp() {
-  local base="${TMPDIR:-/tmp}"
-  base=${base%/}
-  TMP_DIR=$(mktemp -d "${base:-/tmp}/deploy-local.XXXXXX")
-  chmod 700 "$TMP_DIR"
+  secure_tmp_base
+  DL_OWNED_TMP_DIR=$(umask 077; mktemp -d "$SECURE_TMP_BASE/deploy-local.XXXXXX")
+  TMP_DIR="$DL_OWNED_TMP_DIR"
+  chmod 700 "$DL_OWNED_TMP_DIR"
   TUI_LOG="$TMP_DIR/install.log"
   (umask 077; : >"$TUI_LOG")
+  make_py_runtime
 }
 
 run_py() {
-  python3 -c "$PY_CODE" "$@"
+  run_python_code "$INSTALLER_SOURCE" "$@"
 }
 
 trim() {
@@ -2568,7 +2690,7 @@ open_wizard_terminal() {
   else exec 4>/dev/tty || die "$(ui_text "需要交互终端来运行安装向导。" "The installer requires an interactive terminal.")"; fi
 
   if [[ -t 0 ]]; then exec 3<&0
-  elif python3 -c 'import os, fcntl, sys; sys.exit((fcntl.fcntl(4, fcntl.F_GETFL) & os.O_ACCMODE) != os.O_RDWR)'; then
+  elif run_python_code 'import os, fcntl, sys; sys.exit((fcntl.fcntl(4, fcntl.F_GETFL) & os.O_ACCMODE) != os.O_RDWR)'; then
     exec 3<&4
   else exec 3</dev/tty || die "$(ui_text "无法读取交互终端。" "Cannot read the interactive terminal.")"; fi
 }
@@ -3789,7 +3911,7 @@ apply_stack() {
   local -a up_args
   (umask 077; mkdir -p "$GATEWAY_DIR"; touch "$GATEWAY_DIR/install.lock")
   exec 8>>"$GATEWAY_DIR/install.lock"
-  python3 -c 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)' 8>&8 \
+  run_python_code 'import fcntl; fcntl.flock(8, fcntl.LOCK_EX | fcntl.LOCK_NB)' 8>&8 \
     || die "$(ui_text "此项目的另一次安装仍在执行。" "Another installation is running for this project.")"
   tui_keep_log
   tui_stepper 4
@@ -3858,7 +3980,7 @@ apply_stack() {
     need_test_account=1
     local prev_test_user=""
     if [[ -f "$GATEWAY_DIR/test-account.json" ]]; then
-      prev_test_user=$(python3 -c 'import json,sys
+      prev_test_user=$(run_python_code 'import json,sys
 try:
     print(json.load(open(sys.argv[1])).get("username", ""))
 except Exception:
@@ -3866,7 +3988,7 @@ except Exception:
     fi
     if [[ "$VOLUME_ACTION" != keep || ! -f "$GATEWAY_DIR/test-account.json" || "$prev_test_user" != "$TEST_USER" ]]; then
       need_cedar_grant=1
-      if [[ "$ACCESS" == external ]] || python3 -c 'import json,sys
+      if [[ "$ACCESS" == external ]] || run_python_code 'import json,sys
 env=json.load(open(sys.argv[1])).get("services",{}).get("mega2",{}).get("environment",{})
 sys.exit(0 if str(env.get("MEGA_CEDAR__ENFORCEMENT","")).lower() == "enforce" else 1)' "$TMP_DIR/final.json"; then
         need_cedar_bootstrap=1
@@ -3925,7 +4047,7 @@ YAML
   tui_task_end ok
   tui_task_start "$(ui_text "健康检查" "Health checks")"
   if ! curl --noproxy '*' -fsS --max-time 15 "http://127.0.0.1:${PORT_MEGA2}/api/openapi.json" 2>>"$TUI_LOG" |
-    python3 -c 'import json, sys
+    run_python_code 'import json, sys
 paths = json.load(sys.stdin)["paths"]
 enabled = any(p.startswith("/api/v1/repos/{repo}/artifacts/") for p in paths)
 sys.exit(enabled != (sys.argv[1] == "true"))' "$ARTIFACTS_ENABLED" 2>>"$TUI_LOG"; then
@@ -4047,7 +4169,7 @@ print_install_summary() {
   if [[ "$need_test_account" == 1 && "$provision_status" == 0 && -n "$provisioned_json" ]]; then
     git_http_base="http://127.0.0.1:${PORT_MEGA2}"
     [[ "$ACCESS" != external ]] || git_http_base="https://${host}:${GW_GIT}"
-    fields=$(python3 -c 'import json, sys
+    fields=$(run_python_code 'import json, sys
 info = json.loads(sys.argv[1])
 for key in ("username", "email", "password", "http_token", "cred_file"):
     print(info.get(key, ""))' "$provisioned_json")
@@ -4278,7 +4400,7 @@ start_gateway() {
     tui_task_start "$(ui_text "检查网页与协作镜像能力" "Checking web and collaboration image capabilities")"
     capability=$(curl --noproxy '*' -fsS --max-time 10 "http://127.0.0.1:$PORT_COLLAB/health" 2>>"$TUI_LOG") \
       || die "$(ui_text "无法读取协作服务的健康检查。" "Could not read the collaboration health check.")"
-    if ! python3 -c 'import json,sys;sys.exit(json.load(sys.stdin).get("documentAccess") != "website")' <<< "$capability"; then
+    if ! run_python_code 'import json,sys;sys.exit(json.load(sys.stdin).get("documentAccess") != "website")' <<< "$capability"; then
       die "$(ui_text "协作镜像缺少文档权限回调。请使用包含该功能的 MegaUI 镜像版本。" "The collaboration image lacks the document authorization callback. Select a MegaUI image that supports it.")"
     fi
     capability=$(curl --noproxy '*' -fsS --max-time 15 "http://127.0.0.1:$PORT_WEB/en/signin" 2>>"$TUI_LOG") \
@@ -4517,9 +4639,12 @@ reset_test_builder() {
 gateway_self_test() {
   local root="$1" platform mode file settings json out state cert first_ca second_ca
   local sample_ip=192.0.2.24
+  reset_runtime_state
   require_python
-  make_tmp
   trap cleanup_tmp EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  make_tmp
   for platform in macos-orbstack linux; do
     for mode in storage-only megaui; do
       file="$root/$platform-$mode-compose.yml"
@@ -4532,7 +4657,7 @@ gateway_self_test() {
       }
       docker compose -f "$file" -f "$json" config --format json >"$out"
       run_py audit-bindings "$out"
-      python3 - "$out" "$mode" "$platform" "$sample_ip" <<'PY_GATE'
+      run_python_stdin "$out" "$mode" "$platform" "$sample_ip" <<'PY_GATE'
 import json, sys
 from pathlib import Path
 services = json.load(open(sys.argv[1]))["services"]
@@ -4576,7 +4701,7 @@ PY_GATE
       }
       docker compose -f "$file" -f "$ssh_ov" -f "$gw_ssh" config --format json >"$out_ssh"
       run_py audit-bindings "$out_ssh"
-      python3 - "$out_ssh" "$mode" "$platform" "$sample_ip" <<'PY_GATE_SSH'
+      run_python_stdin "$out_ssh" "$mode" "$platform" "$sample_ip" <<'PY_GATE_SSH'
 import json, sys
 from pathlib import Path
 services = json.load(open(sys.argv[1]))["services"]
@@ -4623,7 +4748,10 @@ PY_GATE_SSH
 
 self_test() {
   local root csv has_official=1 strict_engine="${1:-0}"
+  reset_runtime_state
   trap cleanup_tmp EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
   make_tmp
   require_python
   if [[ "$strict_engine" == 1 ]] && { ! command -v docker >/dev/null 2>&1 || ! docker info >/dev/null 2>&1 || ! docker compose version >/dev/null 2>&1; }; then
@@ -4870,7 +4998,7 @@ EOF
 }
 EOF
   assert_eq "$(run_py patch-cedar-project-push "$TMP_DIR/cedar-base.json" "$TMP_DIR/cedar-patched.json" tester)" changed "cedar patch first run"
-  python3 - "$TMP_DIR/cedar-patched.json" <<'PY_CEDAR'
+  run_python_stdin "$TMP_DIR/cedar-patched.json" <<'PY_CEDAR'
 import json, sys
 doc = json.load(open(sys.argv[1], encoding="utf-8"))
 assert 'User::"mega2"' in doc["users"]
@@ -4884,7 +5012,7 @@ PY_CEDAR
   assert_eq "$(run_py patch-cedar-project-push "$TMP_DIR/cedar-patched.json" "$TMP_DIR/cedar-patched2.json" mega2)" unchanged "cedar patch admin already covered"
   ok "cedar /project push patcher"
 
-  python3 - "$TMP_DIR/cedar-base.json" "$TMP_DIR/mock.port" <<'PY_MOCK_SRV' &
+  start_python_stdin "$TMP_DIR/cedar-base.json" "$TMP_DIR/mock.port" <<'PY_MOCK_SRV'
 import http.server, json, os, sys, urllib.parse
 cedar_path, port_file = sys.argv[1], sys.argv[2]
 state = {
@@ -4964,10 +5092,10 @@ with open(port_file + ".tmp", "w") as h:
 os.replace(port_file + ".tmp", port_file)
 srv.serve_forever()
 PY_MOCK_SRV
-  TEST_SRV_PID=$!
+  TEST_SRV_PID=$LAST_PY_BG_PID
   local mock_wait=0 mock_port=""
   while [[ "$mock_wait" -lt 50 && ! -f "$TMP_DIR/mock.port" ]]; do
-    python3 -c 'import time; time.sleep(0.05)'
+    run_python_code 'import time; time.sleep(0.05)'
     mock_wait=$((mock_wait + 1))
   done
   [[ -f "$TMP_DIR/mock.port" ]] || fail "mock provision server failed to start"
@@ -4999,7 +5127,7 @@ PY_MOCK_SRV
     DL_FRESH_VOLUME=0 \
     run_py provision-test-account
   )
-  python3 - "$prov_out1" "$prov_out2" "$TMP_DIR/test-account.json" <<'PY_PROV_CHECK'
+  run_python_stdin "$prov_out1" "$prov_out2" "$TMP_DIR/test-account.json" <<'PY_PROV_CHECK'
 import json, sys
 p1, p2 = json.loads(sys.argv[1]), json.loads(sys.argv[2])
 saved = json.load(open(sys.argv[3], encoding="utf-8"))
@@ -5269,7 +5397,7 @@ services:
   mega2:
     network_mode: host
 EOF
-    python3 - "$TMP_DIR/www" "$TMP_DIR/http.port" <<'PY' &
+    start_python_stdin "$TMP_DIR/www" "$TMP_DIR/http.port" <<'PY'
 import functools, http.server, os, sys
 directory, port_file = sys.argv[1], sys.argv[2]
 class QuietHandler(http.server.SimpleHTTPRequestHandler):
@@ -5282,10 +5410,10 @@ with open(port_file + ".tmp", "w", encoding="utf-8") as handle:
 os.replace(port_file + ".tmp", port_file)
 httpd.serve_forever()
 PY
-    TEST_SRV_PID=$!
+    TEST_SRV_PID=$LAST_PY_BG_PID
     local wait_i=0 srv_port=""
     while [[ "$wait_i" -lt 50 && ! -f "$TMP_DIR/http.port" ]]; do
-      python3 -c 'import time; time.sleep(0.05)'
+      run_python_code 'import time; time.sleep(0.05)'
       wait_i=$((wait_i + 1))
     done
     [[ -f "$TMP_DIR/http.port" ]] || fail "local test http server failed to start"
@@ -5347,7 +5475,7 @@ PY
         macos-orbstack-storage-only-compose.yml
       do
         csv=$(service_csv_of_file "$root/$file")
-        rendered=$(docker compose -f "$root/$file" config --format json | python3 -c 'import json,sys; print(",".join(sorted(json.load(sys.stdin)["services"])))')
+        rendered=$(docker compose -f "$root/$file" config --format json | run_python_code 'import json,sys; print(",".join(sorted(json.load(sys.stdin)["services"])))')
         assert_eq "$rendered" "$csv" "$file services"
       done
       ok "rendered services match"
@@ -5378,7 +5506,7 @@ EOF
     if ! docker compose -f "$TMP_DIR/base.yml" -f "$TMP_DIR/base-override.yml" config --format json >"$TMP_DIR/merged.json"; then
       fail "compose rejected ports !override"
     fi
-    python3 - "$TMP_DIR/merged.json" <<'PY'
+    run_python_stdin "$TMP_DIR/merged.json" <<'PY'
 import json, sys
 cfg = json.load(open(sys.argv[1], encoding="utf-8"))
 ports = cfg["services"]["demo"]["ports"]
@@ -5418,7 +5546,7 @@ EOF
     if ! docker compose -f "$TMP_DIR/stack.yml" -f "$TMP_DIR/linux-override.yml" config --format json >"$TMP_DIR/stack.json"; then
       fail "compose rejected the generated linux override"
     fi
-    python3 - "$TMP_DIR/stack.json" <<'PY'
+    run_python_stdin "$TMP_DIR/stack.json" <<'PY'
 import json, sys
 cfg = json.load(open(sys.argv[1], encoding="utf-8"))
 mega = cfg["services"]["mega2"]
@@ -5459,7 +5587,7 @@ EOF
     if ! docker compose -f "$TMP_DIR/secret-base.yml" -f "$TMP_DIR/macos-override.yml" config --format json >"$TMP_DIR/secret.json"; then
       fail "compose rejected the generated macos override"
     fi
-    SECRET_EXPECT='sek"ret' python3 - "$TMP_DIR/secret.json" <<'PY'
+    SECRET_EXPECT='sek"ret' run_python_stdin "$TMP_DIR/secret.json" <<'PY'
 import json, os, sys
 cfg = json.load(open(sys.argv[1], encoding="utf-8"))
 env = cfg["services"]["megaui-next"].get("environment") or {}
@@ -5530,7 +5658,7 @@ EOF
     result=$(run_builder "$TMP_DIR/vol-base.json" "$TMP_DIR/vol-override.yml")
     assert_eq "$result" changed "volume override changed"
     docker compose -f "$TMP_DIR/vol-base.yml" -f "$TMP_DIR/vol-override.yml" config --format json >"$TMP_DIR/vol-merged.json"
-    python3 - "$TMP_DIR/vol-merged.json" "$TMP_DIR" <<'PY'
+    run_python_stdin "$TMP_DIR/vol-merged.json" "$TMP_DIR" <<'PY'
 import json, sys
 cfg = json.load(open(sys.argv[1], encoding="utf-8"))
 tmp = sys.argv[2]
@@ -5572,7 +5700,7 @@ PY
     assert_eq "$(run_builder "$TMP_DIR/linux.json" "$TMP_DIR/linux-ssh.yml")" changed "linux megaui ssh override"
     docker compose -f "$TMP_DIR/stack.yml" -f "$TMP_DIR/linux-ssh.yml" config --format json >"$TMP_DIR/linux-ssh-merged.json"
     run_py audit-bindings "$TMP_DIR/linux-ssh-merged.json"
-    python3 - "$TMP_DIR/linux-ssh-merged.json" <<'PY_LINUX_SSH'
+    run_python_stdin "$TMP_DIR/linux-ssh-merged.json" <<'PY_LINUX_SSH'
 import json, sys
 cfg = json.load(open(sys.argv[1], encoding="utf-8"))
 mega = cfg["services"]["mega2"]
@@ -5593,7 +5721,7 @@ PY_LINUX_SSH
     assert_eq "$(run_builder "$TMP_DIR/macos.json" "$TMP_DIR/macos-ssh.yml")" changed "macos megaui ssh override"
     docker compose -f "$TMP_DIR/secret-base.yml" -f "$TMP_DIR/macos-ssh.yml" config --format json >"$TMP_DIR/macos-ssh-merged.json"
     run_py audit-bindings "$TMP_DIR/macos-ssh-merged.json"
-    python3 - "$TMP_DIR/macos-ssh-merged.json" <<'PY_MACOS_SSH'
+    run_python_stdin "$TMP_DIR/macos-ssh-merged.json" <<'PY_MACOS_SSH'
 import json, sys
 cfg = json.load(open(sys.argv[1], encoding="utf-8"))
 mega = cfg["services"]["mega2"]
@@ -5611,7 +5739,7 @@ PY_MACOS_SSH
     DL_PORT_SSH=2224
     assert_eq "$(run_builder "$TMP_DIR/linux.json" "$TMP_DIR/storage-ssh.yml")" changed "linux storage ssh override"
     docker compose -f "$TMP_DIR/stack.yml" -f "$TMP_DIR/storage-ssh.yml" config --format json >"$TMP_DIR/storage-ssh-merged.json"
-    python3 - "$TMP_DIR/storage-ssh-merged.json" <<'PY_STORAGE_SSH'
+    run_python_stdin "$TMP_DIR/storage-ssh-merged.json" <<'PY_STORAGE_SSH'
 import json, sys
 cfg = json.load(open(sys.argv[1], encoding="utf-8"))
 mega = cfg["services"]["mega2"]
@@ -5749,7 +5877,7 @@ prepare_deployment() {
       TEST_ACCOUNT_ENABLED=true
       if [[ -f "$GATEWAY_DIR/test-account.json" ]]; then
         local saved_ta _u="" _e="" _p=""
-        saved_ta=$(python3 -c 'import json,sys
+        saved_ta=$(run_python_code 'import json,sys
 try:
     d=json.load(open(sys.argv[1]))
     print(d.get("username", ""))
@@ -5777,7 +5905,7 @@ except Exception:
   SSH_PORT=${SAVED_SSH_PORT:-${PREFERRED_SSH:-2222}}
   if [[ -f "$GATEWAY_DIR/gateway.json" ]]; then
     local saved_endpoint saved_gw_ssh=""
-    saved_endpoint=$(python3 -c 'import json,sys
+    saved_endpoint=$(run_python_code 'import json,sys
 labels=json.load(open(sys.argv[1]))["services"]["nginx"]["labels"]
 for name in ("bind", "domain", "web-port", "git-port", "object-port"):
     print(labels["ai.gitmega." + name])
@@ -6094,7 +6222,11 @@ run_wizard() {
 }
 
 main() {
+  reset_runtime_state
   trap cleanup_tmp EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  make_py_runtime
   open_wizard_terminal
   tui_init
   trap tui_interrupted INT

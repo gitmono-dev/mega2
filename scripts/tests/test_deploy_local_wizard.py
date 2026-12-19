@@ -22,7 +22,7 @@ load_our_runtime() { OUR_PIDS=" "; OUR_PORTS=" "; }
 collect_listeners() { LISTENER_INFO=""; }
 run_py() {
   if [[ "$1" == interface-ips ]]; then echo 192.0.2.9
-  else python3 -c "$PY_CODE" "$@"; fi
+  else run_python_code "$INSTALLER_SOURCE" "$@"; fi
 }
 docker() {
   case "$1 $2" in
@@ -36,7 +36,7 @@ apply_stack() {
   reset_builder_env
   run_builder "$TMP_DIR/config.json" "$TMP_DIR/test-override.yml" >/dev/null || return 1
   EXTRA_COMPOSE_FILE="$TMP_DIR/test-override.yml"
-  docker_compose config --format json | python3 -c 'import json,sys
+  docker_compose config --format json | run_python_code 'import json,sys
 cfg=json.load(sys.stdin)
 mega2=cfg["services"]["mega2"]
 env=mega2["environment"]
@@ -62,12 +62,15 @@ main "$@"
 
 
 def run_terminal(work, arg, keys, existing=False, term="dumb", pipe=False, language="zh", preset=False, extra_env=None):
+    tmp_dir = work / "tmp"
+    tmp_dir.mkdir(mode=0o700, exist_ok=True)
+    tmp_dir.chmod(0o700)
     pid, fd = pty.fork()
     if pid == 0:
         env = dict(os.environ, TERM=term, NO_COLOR="1", WIZARD_ROOT=str(ROOT),
                    WIZARD_OS="macos" if sys.platform == "darwin" else "linux",
                    WIZARD_EXISTING=str(int(existing)), MEGA2_DEPLOY_DIR=str(work / "state"),
-                   MEGA2_DEPLOY_PULL_POLICY="always")
+                   MEGA2_DEPLOY_PULL_POLICY="always", TMPDIR=str(tmp_dir))
         if extra_env:
             env.update(extra_env)
         env["MEGA2_DEPLOY_LANG"] = language if preset else ""
@@ -106,6 +109,10 @@ def run_terminal(work, arg, keys, existing=False, term="dumb", pipe=False, langu
         output = data.decode().replace("\r", "")
         if os.waitstatus_to_exitcode(status) != 0:
             raise AssertionError(output)
+        if not (extra_env and "TMPDIR" in extra_env):
+            leftovers = sorted(p.name for p in tmp_dir.iterdir() if p.name.startswith("deploy-local"))
+            if leftovers:
+                raise AssertionError(f"Leftover temporary runtime directories: {leftovers}")
         return output
     finally:
         if not exited:
@@ -207,6 +214,376 @@ class InstallerGateTests(unittest.TestCase):
                 input=script_src, cwd=tmp, env=env, capture_output=True, text=True, timeout=180)
             self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("four official compose files are required by --strict-engine", result.stdout + result.stderr)
+
+    def test_cwd_hijack_and_stdin_pipe_mktemp(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            hostile = work / "hostile"
+            hostile.mkdir()
+            for module in ("json", "socket", "urllib", "pathlib", "subprocess", "tempfile"):
+                (hostile / (module + ".py")).write_text("raise SystemExit(99)\n")
+            for compose in ROOT.glob("*-compose.yml"):
+                (hostile / compose.name).symlink_to(compose)
+            private_tmp = work / "private-tmp"
+            private_tmp.mkdir(mode=0o700)
+            private_tmp.chmod(0o700)
+            fake_bin = work / "bin"
+            fake_bin.mkdir()
+            record = work / "created-directories"
+            mktemp = fake_bin / "mktemp"
+            mktemp.write_text("""#!/bin/bash
+set -e
+path=$("$REAL_MKTEMP" "$@")
+case " $* " in
+  *" -d "*)
+    mode=$(stat -f '%Lp' "$path" 2>/dev/null) && [[ "$mode" =~ ^[0-7]+$ ]] || mode=$(stat -c '%a' "$path")
+    owner=$(stat -f '%u' "$path" 2>/dev/null) && [[ "$owner" =~ ^[0-9]+$ ]] || owner=$(stat -c '%u' "$path")
+    [[ "$mode" == 700 && "$owner" == "$(id -u)" && ! -L "$path" ]] || exit 91
+    printf '%s\\n' "$path" >> "$MKTEMP_RECORD"
+    ;;
+esac
+printf '%s\\n' "$path"
+""")
+            mktemp.chmod(0o755)
+            env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+                       PYTHONPATH=str(hostile), TMPDIR=str(private_tmp),
+                       REAL_MKTEMP=shutil.which("mktemp"), MKTEMP_RECORD=str(record),
+                       MEGA2_DEPLOY_LANG="en", NO_COLOR="1", TERM="dumb")
+            piped = (ROOT / "deploy-local.sh").read_text() + "\nprintf 'PIPE_OK\\n'\n"
+            result = subprocess.run(["bash", "-s", "--", "--self-test"],
+                                    cwd=hostile, env=env, input=piped, capture_output=True,
+                                    text=True, timeout=300)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn("PIPE_OK", result.stdout)
+            created = [Path(line) for line in record.read_text().splitlines()]
+            self.assertGreaterEqual(len(created), 2)
+            for directory in created:
+                self.assertFalse(directory.exists(), str(directory))
+            self.assertEqual(list(work.rglob("__pycache__")), [])
+
+    def test_run_py_no_dash_c_and_payload_over_131kb(self):
+        script_text = (ROOT / "deploy-local.sh").read_text()
+        self.assertNotIn("python3 -c", script_text)
+        self.assertNotIn("python3 - ", script_text)
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ, TMPDIR=tmp, MEGA2_DEPLOY_LANG="en", NO_COLOR="1", TERM="dumb")
+            command = """source "$1/deploy-local.sh"
+trap cleanup_tmp EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+make_tmp
+padding=$(head -c 140000 /dev/zero | tr '\\000' x)
+INSTALLER_SOURCE+=$'\\n#'"$padding"
+run_py normalize-size 1G
+"""
+            result = subprocess.run(["bash", "-c", command, "test", str(ROOT)],
+                                    cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(result.stdout.strip(), "1073741824")
+            self.assertEqual(list(Path(tmp).rglob("__pycache__")), [])
+            self.assertEqual(list(Path(tmp).iterdir()), [])
+
+    def test_signal_interrupts_remove_private_directories(self):
+        for signal_name in ("INT", "TERM"):
+            with self.subTest(signal=signal_name), tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                private_tmp = work / "private-tmp"
+                private_tmp.mkdir(mode=0o700)
+                private_tmp.chmod(0o700)
+                fake_bin = work / "bin"
+                fake_bin.mkdir()
+                record = work / "created-directories"
+                mktemp = fake_bin / "mktemp"
+                mktemp.write_text("""#!/bin/bash
+set -e
+path=$("$REAL_MKTEMP" "$@")
+case " $* " in
+  *" -d "*) printf '%s\\n' "$path" >> "$MKTEMP_RECORD" ;;
+esac
+printf '%s\\n' "$path"
+""")
+                mktemp.chmod(0o755)
+                python = fake_bin / "python3"
+                python.write_text("""#!/bin/bash
+kill "-$INSTALLER_SIGNAL" "$INSTALLER_PID"
+exit 143
+""")
+                python.chmod(0o755)
+                env = dict(os.environ, PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+                           TMPDIR=str(private_tmp), REAL_MKTEMP=shutil.which("mktemp"),
+                           MKTEMP_RECORD=str(record), INSTALLER_SIGNAL=signal_name,
+                           MEGA2_DEPLOY_LANG="en", NO_COLOR="1", TERM="dumb")
+                command = 'INSTALLER_PID=$$; export INSTALLER_PID; exec "$1/deploy-local.sh" --self-test'
+                result = subprocess.run(
+                    ["bash", "-c", command, "test", str(ROOT)],
+                    cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(result.returncode, 130 if signal_name == "INT" else 143, result.stdout + result.stderr)
+                created = [Path(line) for line in record.read_text().splitlines()]
+                self.assertGreaterEqual(len(created), 2)
+                for directory in created:
+                    self.assertFalse(directory.exists(), str(directory))
+
+    def test_private_runtime_fail_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            unsafe = work / "unsafe-tmp"
+            unsafe.mkdir()
+            unsafe.chmod(0o770)
+            env = dict(os.environ, TMPDIR=str(unsafe), MEGA2_DEPLOY_LANG="en", NO_COLOR="1", TERM="dumb")
+            rejected = subprocess.run([str(ROOT / "deploy-local.sh"), "--self-test"],
+                                      cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(rejected.returncode, 0, rejected.stdout + rejected.stderr)
+            self.assertIn("unsafe TMPDIR", rejected.stdout + rejected.stderr)
+
+            target = work / "external-target"
+            target.mkdir(mode=0o700)
+            target.chmod(0o700)
+            private_tmp = work / "private-tmp"
+            private_tmp.mkdir(mode=0o700)
+            private_tmp.chmod(0o700)
+            command = """source "$1/deploy-local.sh"
+trap cleanup_tmp EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+make_tmp
+rm -rf "$SCRIPT_RUNTIME_DIR"
+ln -s "$2" "$SCRIPT_RUNTIME_DIR"
+run_py generate-password
+"""
+            env["TMPDIR"] = str(private_tmp)
+            linked = subprocess.run(["bash", "-c", command, "test", str(ROOT), str(target)],
+                                    cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
+            self.assertNotEqual(linked.returncode, 0, linked.stdout + linked.stderr)
+            self.assertIn("unsafe Python runtime directory", linked.stdout + linked.stderr)
+            self.assertEqual(list(target.iterdir()), [])
+
+    def test_inherited_runtime_env_ignored_and_caller_dir_preserved(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            priv_tmp = work / "priv-tmp"
+            priv_tmp.mkdir(mode=0o700)
+            priv_tmp.chmod(0o700)
+            caller_rt = work / "caller-rt"
+            caller_rt.mkdir(mode=0o700)
+            caller_rt.chmod(0o700)
+            rt_sentinel = caller_rt / "keep.txt"
+            rt_sentinel.write_text("preserve-rt\n", encoding="utf-8")
+            caller_tmp = work / "caller-tmp"
+            caller_tmp.mkdir(mode=0o700)
+            caller_tmp.chmod(0o700)
+            tmp_sentinel = caller_tmp / "keep.txt"
+            tmp_sentinel.write_text("preserve-tmp\n", encoding="utf-8")
+
+            sleeper = subprocess.Popen([sys.executable, "-I", "-B", "-c", "import time; time.sleep(60)"])
+            try:
+                base_env = dict(
+                    os.environ,
+                    TMPDIR=str(priv_tmp),
+                    SCRIPT_RUNTIME_DIR=str(caller_rt),
+                    TMP_DIR=str(caller_tmp),
+                    TEST_SRV_PID=str(sleeper.pid),
+                    DL_OWNED_RUNTIME_DIR=str(caller_rt),
+                    DL_OWNED_TMP_DIR=str(caller_tmp),
+                    MEGA2_DEPLOY_LANG="en",
+                    NO_COLOR="1",
+                    TERM="dumb",
+                )
+                r_ok = subprocess.run(
+                    [str(ROOT / "deploy-local.sh"), "--self-test"],
+                    cwd=ROOT, env=base_env, capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(r_ok.returncode, 0, r_ok.stdout + r_ok.stderr)
+                self.assertEqual(rt_sentinel.read_text(encoding="utf-8"), "preserve-rt\n")
+                self.assertEqual(tmp_sentinel.read_text(encoding="utf-8"), "preserve-tmp\n")
+                self.assertIsNone(sleeper.poll())
+                self.assertEqual(list(priv_tmp.iterdir()), [])
+
+                bad_env = dict(base_env, TMPDIR=str(work / "missing-tmpdir"))
+                r_fail = subprocess.run(
+                    [str(ROOT / "deploy-local.sh"), "--self-test"],
+                    cwd=ROOT, env=bad_env, capture_output=True, text=True, timeout=60,
+                )
+                self.assertNotEqual(r_fail.returncode, 0)
+                self.assertEqual(rt_sentinel.read_text(encoding="utf-8"), "preserve-rt\n")
+                self.assertEqual(tmp_sentinel.read_text(encoding="utf-8"), "preserve-tmp\n")
+                self.assertIsNone(sleeper.poll())
+
+                sourced_cmd = """set -e
+source "$1/deploy-local.sh"
+trap cleanup_tmp EXIT
+SCRIPT_RUNTIME_DIR="$2"
+TMP_DIR="$3"
+make_py_runtime
+[[ "$SCRIPT_RUNTIME_DIR" != "$2" ]] || exit 1
+out=$(run_py normalize-size 1G)
+printf '%s\\n' "$out"
+"""
+                r_src = subprocess.run(
+                    ["bash", "-c", sourced_cmd, "test", str(ROOT), str(caller_rt), str(caller_tmp)],
+                    cwd=ROOT, env=dict(os.environ, TMPDIR=str(priv_tmp), MEGA2_DEPLOY_LANG="en", NO_COLOR="1", TERM="dumb"),
+                    capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(r_src.returncode, 0, r_src.stdout + r_src.stderr)
+                self.assertEqual(r_src.stdout.strip(), "1073741824")
+                self.assertEqual(list(caller_rt.iterdir()), [rt_sentinel])
+                self.assertEqual(list(caller_tmp.iterdir()), [tmp_sentinel])
+                self.assertEqual(rt_sentinel.read_text(encoding="utf-8"), "preserve-rt\n")
+                self.assertEqual(tmp_sentinel.read_text(encoding="utf-8"), "preserve-tmp\n")
+                self.assertEqual(list(priv_tmp.iterdir()), [])
+            finally:
+                sleeper.terminate()
+                sleeper.wait(timeout=10)
+
+    def test_sticky_tmpdir_with_bsd_stat_format(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            sticky = work / "sticky-tmp"
+            sticky.mkdir()
+            os.chmod(sticky, 0o1777)
+            bad = work / "bad-tmp"
+            bad.mkdir()
+            os.chmod(bad, 0o770)
+
+            py_dir = str(Path(sys.executable).resolve().parent)
+            if sys.platform == "darwin" and Path("/usr/bin/stat").is_file():
+                stock_path = f"{py_dir}:/usr/bin:/bin:/usr/sbin:/sbin"
+                self.assertEqual(shutil.which("stat", path=stock_path), "/usr/bin/stat")
+                r_sticky = subprocess.run(
+                    [str(ROOT / "deploy-local.sh"), "--self-test"],
+                    cwd=ROOT,
+                    env=dict(os.environ, PATH=stock_path, TMPDIR=str(sticky), MEGA2_DEPLOY_LANG="en", NO_COLOR="1", TERM="dumb"),
+                    capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(r_sticky.returncode, 0, r_sticky.stdout + r_sticky.stderr)
+                self.assertEqual(list(sticky.iterdir()), [])
+                unset_env = dict(os.environ, PATH=stock_path, MEGA2_DEPLOY_LANG="en", NO_COLOR="1", TERM="dumb")
+                unset_env.pop("TMPDIR", None)
+                r_unset = subprocess.run(
+                    [str(ROOT / "deploy-local.sh"), "--self-test"],
+                    cwd=ROOT, env=unset_env, capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(r_unset.returncode, 0, r_unset.stdout + r_unset.stderr)
+                r_bad = subprocess.run(
+                    [str(ROOT / "deploy-local.sh"), "--self-test"],
+                    cwd=ROOT,
+                    env=dict(os.environ, PATH=stock_path, TMPDIR=str(bad), MEGA2_DEPLOY_LANG="en", NO_COLOR="1", TERM="dumb"),
+                    capture_output=True, text=True, timeout=60,
+                )
+                self.assertNotEqual(r_bad.returncode, 0, r_bad.stdout + r_bad.stderr)
+                self.assertIn("unsafe TMPDIR", r_bad.stdout + r_bad.stderr)
+
+            helper_py = work / "fake_stat.py"
+            helper_py.write_text(
+                "import os, sys\n"
+                "if len(sys.argv) >= 4 and sys.argv[1] == '-f':\n"
+                "    mode = os.stat(sys.argv[3]).st_mode\n"
+                "    if sys.argv[2] == '%Mp%Lp':\n"
+                "        print(f'{mode & 0o7777:04o}')\n"
+                "        sys.exit(0)\n"
+                "    if sys.argv[2] == '%Lp':\n"
+                "        print(f'{mode & 0o0777:03o}')\n"
+                "        sys.exit(0)\n"
+                "os.execv(os.environ['REAL_STAT'], [os.environ['REAL_STAT'], *sys.argv[1:]])\n",
+                encoding="utf-8",
+            )
+            fake_bin = work / "bin"
+            fake_bin.mkdir(mode=0o755)
+            fake_stat = fake_bin / "stat"
+            fake_stat.write_text(
+                "#!/bin/sh\n"
+                "exec \"$PYTHON_BIN\" -I -B \"$HELPER_PY\" \"$@\"\n",
+                encoding="utf-8",
+            )
+            fake_stat.chmod(0o755)
+            shim_env = dict(
+                os.environ,
+                PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+                PYTHON_BIN=sys.executable,
+                HELPER_PY=str(helper_py),
+                REAL_STAT=shutil.which("stat"),
+                TMPDIR=str(sticky),
+                MEGA2_DEPLOY_LANG="en",
+                NO_COLOR="1",
+                TERM="dumb",
+            )
+            r_shim = subprocess.run(
+                [str(ROOT / "deploy-local.sh"), "--self-test"],
+                cwd=ROOT, env=shim_env, capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(r_shim.returncode, 0, r_shim.stdout + r_shim.stderr)
+            self.assertEqual(list(sticky.iterdir()), [])
+            r_shim_bad = subprocess.run(
+                [str(ROOT / "deploy-local.sh"), "--self-test"],
+                cwd=ROOT, env=dict(shim_env, TMPDIR=str(bad)), capture_output=True, text=True, timeout=60,
+            )
+            self.assertNotEqual(r_shim_bad.returncode, 0, r_shim_bad.stdout + r_shim_bad.stderr)
+            self.assertIn("unsafe TMPDIR", r_shim_bad.stdout + r_shim_bad.stderr)
+
+    def test_early_allocation_cleanup_on_chmod_failure_and_signals(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            work = Path(tmp)
+            priv_tmp = work / "priv-tmp"
+            priv_tmp.mkdir(mode=0o700)
+            priv_tmp.chmod(0o700)
+            caller_rt = work / "caller-rt"
+            caller_rt.mkdir(mode=0o700)
+            caller_rt.chmod(0o700)
+            rt_sentinel = caller_rt / "keep.txt"
+            rt_sentinel.write_text("preserve-rt\n", encoding="utf-8")
+            caller_tmp = work / "caller-tmp"
+            caller_tmp.mkdir(mode=0o700)
+            caller_tmp.chmod(0o700)
+            tmp_sentinel = caller_tmp / "keep.txt"
+            tmp_sentinel.write_text("preserve-tmp\n", encoding="utf-8")
+
+            fake_bin = work / "bin"
+            fake_bin.mkdir(mode=0o755)
+            fake_chmod = fake_bin / "chmod"
+            fake_chmod.write_text(
+                "#!/bin/sh\n"
+                "for arg in \"$@\"; do\n"
+                "  case \"$arg\" in\n"
+                "    */\"$CHMOD_PREFIX\"*)\n"
+                "      if [ \"$CHMOD_MODE\" = fail ]; then\n"
+                "        exit 1\n"
+                "      fi\n"
+                "      \"$REAL_CHMOD\" \"$@\" || exit $?\n"
+                "      kill \"-$CHMOD_MODE\" \"$INSTALLER_PID\"\n"
+                "      exit 0\n"
+                "      ;;\n"
+                "  esac\n"
+                "done\n"
+                "exec \"$REAL_CHMOD\" \"$@\"\n",
+                encoding="utf-8",
+            )
+            fake_chmod.chmod(0o755)
+            real_chmod = shutil.which("chmod")
+            for target_prefix in ("deploy-local.", "deploy-local-py."):
+                for mode, expected_rc in (("fail", 1), ("INT", 130), ("TERM", 143)):
+                    with self.subTest(prefix=target_prefix, mode=mode):
+                        env = dict(
+                            os.environ,
+                            PATH=str(fake_bin) + os.pathsep + os.environ["PATH"],
+                            REAL_CHMOD=real_chmod,
+                            CHMOD_PREFIX=target_prefix,
+                            CHMOD_MODE=mode,
+                            TMPDIR=str(priv_tmp),
+                            SCRIPT_RUNTIME_DIR=str(caller_rt),
+                            TMP_DIR=str(caller_tmp),
+                            MEGA2_DEPLOY_LANG="en",
+                            NO_COLOR="1",
+                            TERM="dumb",
+                        )
+                        cmd = 'INSTALLER_PID=$$; export INSTALLER_PID; exec "$1/deploy-local.sh" --self-test'
+                        r = subprocess.run(
+                            ["bash", "-c", cmd, "test", str(ROOT)],
+                            cwd=ROOT, env=env, capture_output=True, text=True, timeout=60,
+                        )
+                        self.assertEqual(r.returncode, expected_rc, r.stdout + r.stderr)
+                        self.assertEqual(rt_sentinel.read_text(encoding="utf-8"), "preserve-rt\n")
+                        self.assertEqual(tmp_sentinel.read_text(encoding="utf-8"), "preserve-tmp\n")
+                        self.assertEqual(list(priv_tmp.iterdir()), [])
 
 
 @unittest.skipUnless(shutil.which("docker"), "requires Docker Compose CLI")
