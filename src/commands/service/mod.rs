@@ -78,6 +78,30 @@ fn preflight_data_dir(path: &std::path::Path) -> MegaResult {
     Ok(())
 }
 
+#[cfg(unix)]
+fn preflight_vault_key(path: &std::path::Path) -> MegaResult {
+    use std::{fs, os::unix::fs::OpenOptionsExt};
+
+    // Resolve kubelet's ..data chain. Vault still validates its own descriptor at use.
+    let probe = fs::canonicalize(path).and_then(|target| {
+        if target.symlink_metadata()?.is_file() {
+            fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW | libc::O_NOCTTY)
+                .open(target)?;
+        }
+        Ok(())
+    });
+    if let Err(error) = probe
+        && matches!(error.raw_os_error(), Some(libc::EACCES | libc::EPERM))
+    {
+        return Err(MegaError::Other(
+            "vault core key: permission denied".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn forward_shutdown(rx: Option<watch::Receiver<bool>>) -> (CancellationToken, JoinHandle<()>) {
     let shutdown = CancellationToken::new();
     if rx.as_ref().is_some_and(|receiver| *receiver.borrow()) {
@@ -124,7 +148,12 @@ pub(crate) async fn exec(ctx: CommandContext, args: &ArgMatches) -> MegaResult {
     }
 
     #[cfg(unix)]
-    preflight_data_dir(&config.base_dir)?;
+    {
+        use crate::contract::vault::integration::vault_core::VaultCore;
+
+        preflight_data_dir(&config.base_dir)?;
+        preflight_vault_key(&VaultCore::resolve_key_path(config.vault.as_ref()))?;
+    }
 
     let result: MegaResult = async {
         let (shutdown, signal_forwarder) = forward_shutdown(crate::cli::service_sigint_receiver());
@@ -362,6 +391,47 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn k8s_readiness_preflight_vault_symlink_access() {
+        use std::{
+            fs,
+            os::unix::fs::{PermissionsExt, symlink},
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let key = root.path().join("core_key.json");
+        let slice = "..2026_12_12_00_00_00.0001";
+        let dir = root.path().join(slice);
+        let target = dir.join("core_key.json");
+        preflight_vault_key(&key).unwrap();
+        assert!(!key.exists());
+        fs::create_dir(&dir).unwrap();
+        symlink(slice, root.path().join("..data")).unwrap();
+        symlink("..data/core_key.json", &key).unwrap();
+        fs::write(&target, b"probe only").unwrap();
+        for (dir_mode, file_mode) in [(0o755, 0o440), (0o755, 0), (0o600, 0o440)] {
+            fs::set_permissions(&target, fs::Permissions::from_mode(file_mode)).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(dir_mode)).unwrap();
+            let check = preflight_vault_key(&key);
+            match fs::File::open(&key) {
+                Ok(_) => check.unwrap(),
+                Err(error) => {
+                    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+                    assert!(
+                        matches!(check, Err(MegaError::Other(message)) if message == "vault core key: permission denied")
+                    );
+                }
+            }
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                file_mode
+            );
+        }
+        assert_eq!(fs::read(&key).unwrap(), b"probe only");
     }
 
     #[test]

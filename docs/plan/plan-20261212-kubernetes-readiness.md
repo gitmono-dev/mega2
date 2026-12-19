@@ -85,7 +85,7 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-29 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-32 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
@@ -100,6 +100,7 @@
 | `2026-12-17 22:56:59 UTC` | R67 双审修订（`v0.68`） | KRD-31 拆出 KRD-65 配置校验，KRD-61、62 分别拆出 KRD-66、67 命令行。修正交接与发布复核、测试矩阵、依赖、分组、风险、手册及账本。 | KRD-31 → 65，61 → 66，62 → 67 | 双仓计划与五份账本 |
 | `2026-12-17 22:36:15 UTC` | R66 双审修订（`v0.67`） | KRD-31 分拆为自动登记、显式确认、停机恢复、同代加入、操作手册。KRD-17 校验封签后治理链和真实 KUI-12，三方对照原外部摘要。 | KRD-31 → 61..64 | 两计划与五账本，保留已签名成员 |
 | `2026-12-17 22:16:38 UTC` | KRD-56 后 ER-03 复核修订（`v0.66`） | KRD-31 同一命令的参数与配置传递补入分发文件，核对已封签 KUI-28 之后的纯计划签名续接。 | 60 + 37 卡不变 | 双仓 M0 和五份账本 |
+| `2026-12-19 02:47:07 UTC` | KRD-32 本地验收 | Vault 符号链接只读预检、双语文档与 kubelet 双层符号链接正负控。 | KRD-32 | 实施证据、状态与索引 |
 | `2026-12-19 02:16:31 UTC` | KRD-29 本地验收 | 运行期数据目录写访问预检、候选重编与宿主绑定验证。 | KRD-29 | 实施证据、状态与索引 |
 | `2026-12-19 01:32:04 UTC` | KRD-58 本地验收 | 分配域 Redis 持久化配置与重启恢复。 | KRD-58 | 实施证据、状态与索引 |
 | `2026-12-19 01:05:10 UTC` | KRD-57 本地验收 | 安装器适配有升级任务的官方模板。 | KRD-57 | 实施证据、状态与索引 |
@@ -6731,7 +6732,7 @@ done
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** **自 `KRD-29` 拆出，位于 Phase 2、`KRD-29` 之后、`KRD-25` 之前。** 在 [`src/commands/service/mod.rs`](../../src/commands/service/mod.rs#L39-L115) 为已存在且配置的 `vault.core_key_path` 补充基于实际访问能力的只读启动预检：先完整解析 kubelet `core_key.json -> ..data/core_key.json -> ..2026_12_12_00_00_00.0001/core_key.json` 双层符号链接，再执行 `open(O_RDONLY)` 探针；对尚未初始化的不存在 `core_key.json` 保持放行以便单冷启所有者创建，**仅**在内核返回 `EACCES` 或 `EPERM` 时 fail-closed 报错，严禁按文件 UID 拒绝 Kubernetes `fsGroup: 10001`（`0:10001 0440`）只读挂载。成对更新 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md) 说明宿主绑定 `MEGA2_DATA_DIR` / `MEGA2_MEGA2_DATA_DIR` 的 `chown -R 10001:10001` 修复命令与 K8s `0:10001` 兼容语义。代码落盘后重编候选镜像 `KRD32_IMAGE_ID`（严格异于 `v0.45.10`、`v0.45.12` 两个版本分别 前代 ID），并按真实 kubelet 双层符号链接布局（`/vault` `0:0 1777`、`/vault/..data -> ..2026_12_12_00_00_00.0001`、`/vault/core_key.json -> ..data/core_key.json`、目标文件在 `0:10001 0755` 时间戳子目录下）执行 `--user 10001:10001` `0:10001 0440` 正控（`/readyz == 200`）与 `0:0 0400` 负控（非零非 `124` 退出）；全程先 `CREATE DATABASE` 置 `CREATED_DB=1` 后拉起每轮专属临时 Redis `$RD_CTR`，零 `FLUSHDB`。 权限断言使用 Linux 原生 bind 语义。仅在探针已实测 UID 10001 不能写入 root:root 0700 且改属主后可写时允许本地虚拟化后端，映射导致行为不符须转 Linux 原生宿主重跑。清理在本轮专属目录内用一次性容器还原属主。
 
@@ -6745,67 +6746,67 @@ done
 
 **Acceptance criteria:**
 
-- [ ] A01 `src/commands/service/mod.rs` 对已存在 `vault.core_key_path` 解析符号链接后执行 `open(O_RDONLY)` 探针
-- [ ] A02 `src/commands/service/mod.rs` 不因 `vault.core_key_path` 文件尚不存在而阻断首次冷启动
-- [ ] A03 `src/commands/service/mod.rs` 对符号链接解析后返回 `EACCES`/`EPERM` 的密钥路径立即 fail-closed 报错，使用固定脱敏诊断 `vault core key: permission denied`
-- [ ] A04 `docs/deployment.md` 补充宿主属主修复说明。
-- [ ] A05 `docs/deployment.md` 补充K8s `0:10001` 卷/Secret 只读挂载指引。
-- [ ] A06 `docs/deployment.zh.md` 补充宿主属主修复说明。
-- [ ] A07 `docs/deployment.zh.md` 补充K8s `0:10001` 卷/Secret 只读挂载指引。
-- [ ] A08 `v0.45.10` 前代夹具：K8s `0:10001 2775` 数据目录挂载 kubelet `..data` `0:10001 0440` `:ro` Secret 后候选 `/readyz` 返回 `200`
-- [ ] A09 `v0.45.12` 前代夹具：K8s `0:10001 2775` 数据目录挂载 kubelet `..data` `0:10001 0440` `:ro` Secret 后候选 `/readyz` 返回 `200`
-- [ ] A10 `v0.45.10` 前代夹具：同 K8s kubelet 双层符号链接只读 Secret 正控完成后 `core_key.json` 哈希保持不变（`M6-09`）
-- [ ] A11 `v0.45.12` 前代夹具：同 K8s kubelet 双层符号链接只读 Secret 正控完成后 `core_key.json` 哈希保持不变（`M6-09`）
-- [ ] A12 kubelet 双层符号链接只读 Secret 为 `0:0 0400` 时候选退出码非零。
-- [ ] A13 kubelet 双层符号链接只读 Secret 为 `0:0 0400` 时候选未命中 `timeout 60` 的 124 超时退出码。
+- [x] A01 `src/commands/service/mod.rs` 对已存在 `vault.core_key_path` 解析符号链接后执行 `open(O_RDONLY)` 探针
+- [x] A02 `src/commands/service/mod.rs` 不因 `vault.core_key_path` 文件尚不存在而阻断首次冷启动
+- [x] A03 `src/commands/service/mod.rs` 对符号链接解析后返回 `EACCES`/`EPERM` 的密钥路径立即 fail-closed 报错，使用固定脱敏诊断 `vault core key: permission denied`
+- [x] A04 `docs/deployment.md` 补充宿主属主修复说明。
+- [x] A05 `docs/deployment.md` 补充K8s `0:10001` 卷/Secret 只读挂载指引。
+- [x] A06 `docs/deployment.zh.md` 补充宿主属主修复说明。
+- [x] A07 `docs/deployment.zh.md` 补充K8s `0:10001` 卷/Secret 只读挂载指引。
+- [x] A08 `v0.45.10` 前代夹具：K8s `0:10001 2775` 数据目录挂载 kubelet `..data` `0:10001 0440` `:ro` Secret 后候选 `/readyz` 返回 `200`
+- [x] A09 `v0.45.12` 前代夹具：K8s `0:10001 2775` 数据目录挂载 kubelet `..data` `0:10001 0440` `:ro` Secret 后候选 `/readyz` 返回 `200`
+- [x] A10 `v0.45.10` 前代夹具：同 K8s kubelet 双层符号链接只读 Secret 正控完成后 `core_key.json` 哈希保持不变（`M6-09`）
+- [x] A11 `v0.45.12` 前代夹具：同 K8s kubelet 双层符号链接只读 Secret 正控完成后 `core_key.json` 哈希保持不变（`M6-09`）
+- [x] A12 kubelet 双层符号链接只读 Secret 为 `0:0 0400` 时候选退出码非零。
+- [x] A13 kubelet 双层符号链接只读 Secret 为 `0:0 0400` 时候选未命中 `timeout 60` 的 124 超时退出码。
 
 **Verification:**
 
-- [ ] V01 `build_pin mega2-krd32 KRD32 --build-arg MEGA2_CARGO_FEATURES="" .`，立即将 `KRD32_IMAGE_ID` 写入本卡验证证据。
-- [ ] V02 `pin_controls`：预占标签阻断构建。
-- [ ] V03 `pin_controls`：构建失败不签发 tag 文件。
-- [ ] V04 `pin_controls`：替换 tag/ID 被拒绝。
-- [ ] V05 `pin_controls`：缺失记录被拒绝。
-- [ ] V06 `pin_controls`：记录权限漂移被拒绝。
-- [ ] V07 `pin_controls`：实际镜像漂移被拒绝。
-- [ ] V08 `pin_controls`：拒绝删除已漂移的镜像。
-- [ ] V09 `source .env.test && cargo test -p mega2 --lib commands::service::tests::k8s_readiness_preflight_vault_symlink_access -- --exact` `(new)`
-- [ ] V10 VAULT-UPGRADE v0.45.10 旧服务退出后 64 个旧版 Redis 槽均无租约。
-- [ ] V11 VAULT-UPGRADE v0.45.10 无历史上界时割接进程返回 1。
-- [ ] V12 VAULT-UPGRADE v0.45.10 诊断含 `snowflake_history_bound_required`。
-- [ ] V13 VAULT-UPGRADE v0.45.10 拒绝后 Redis 无分配器版本键。
-- [ ] V14 VAULT-UPGRADE v0.45.10 有界恢复正常退出。
-- [ ] V15 VAULT-UPGRADE v0.45.10 割接返回数据库 ID。
-- [ ] V16 VAULT-UPGRADE v0.45.10 该 ID 对应 allocator_version 为 v2。
-- [ ] V17 VAULT-UPGRADE v0.45.10 代号是非零规范 UUID。
-- [ ] V18 VAULT-UPGRADE v0.45.10 代号与割接回执匹配。
-- [ ] V19 VAULT-UPGRADE v0.45.10 同代健康复检正常退出。
-- [ ] V20 VAULT-UPGRADE v0.45.10 复检未更换代号。
-- [ ] V21 VAULT-UPGRADE v0.45.10 高水位快照至少 66 个字段。
-- [ ] V22 VAULT-UPGRADE v0.45.10 复检未更改高水位快照。
-- [ ] V23 VAULT-UPGRADE v0.45.10 候选 `/readyz` 为 200。
-- [ ] V24 VAULT-UPGRADE v0.45.10 密钥摘要与迁移前相同。
-- [ ] V25 VAULT-UPGRADE v0.45.10 新建条目请求成功。
-- [ ] V26 VAULT-UPGRADE v0.45.10 新提交集合非空。
-- [ ] V27 VAULT-UPGRADE v0.45.10 最早新提交逻辑时间大于审计上界。
-- [ ] V28 VAULT-UPGRADE v0.45.12 旧服务退出后 64 个旧版 Redis 槽均无租约。
-- [ ] V29 VAULT-UPGRADE v0.45.12 无历史上界时割接进程返回 1。
-- [ ] V30 VAULT-UPGRADE v0.45.12 诊断含 `snowflake_history_bound_required`。
-- [ ] V31 VAULT-UPGRADE v0.45.12 拒绝后 Redis 无分配器版本键。
-- [ ] V32 VAULT-UPGRADE v0.45.12 有界恢复正常退出。
-- [ ] V33 VAULT-UPGRADE v0.45.12 割接返回数据库 ID。
-- [ ] V34 VAULT-UPGRADE v0.45.12 该 ID 对应 allocator_version 为 v2。
-- [ ] V35 VAULT-UPGRADE v0.45.12 代号是非零规范 UUID。
-- [ ] V36 VAULT-UPGRADE v0.45.12 代号与割接回执匹配。
-- [ ] V37 VAULT-UPGRADE v0.45.12 同代健康复检正常退出。
-- [ ] V38 VAULT-UPGRADE v0.45.12 复检未更换代号。
-- [ ] V39 VAULT-UPGRADE v0.45.12 高水位快照至少 66 个字段。
-- [ ] V40 VAULT-UPGRADE v0.45.12 复检未更改高水位快照。
-- [ ] V41 VAULT-UPGRADE v0.45.12 候选 `/readyz` 为 200。
-- [ ] V42 VAULT-UPGRADE v0.45.12 密钥摘要与迁移前相同。
-- [ ] V43 VAULT-UPGRADE v0.45.12 新建条目请求成功。
-- [ ] V44 VAULT-UPGRADE v0.45.12 新提交集合非空。
-- [ ] V45 VAULT-UPGRADE v0.45.12 最早新提交逻辑时间大于审计上界。
+- [x] V01 `build_pin mega2-krd32 KRD32 --build-arg MEGA2_CARGO_FEATURES="" .`，立即将 `KRD32_IMAGE_ID` 写入本卡验证证据。
+- [x] V02 `pin_controls`：预占标签阻断构建。
+- [x] V03 `pin_controls`：构建失败不签发 tag 文件。
+- [x] V04 `pin_controls`：替换 tag/ID 被拒绝。
+- [x] V05 `pin_controls`：缺失记录被拒绝。
+- [x] V06 `pin_controls`：记录权限漂移被拒绝。
+- [x] V07 `pin_controls`：实际镜像漂移被拒绝。
+- [x] V08 `pin_controls`：拒绝删除已漂移的镜像。
+- [x] V09 `source .env.test && cargo test -p mega2 --lib commands::service::tests::k8s_readiness_preflight_vault_symlink_access -- --exact` `(new)`
+- [x] V10 VAULT-UPGRADE v0.45.10 旧服务退出后 64 个旧版 Redis 槽均无租约。
+- [x] V11 VAULT-UPGRADE v0.45.10 无历史上界时割接进程返回 1。
+- [x] V12 VAULT-UPGRADE v0.45.10 诊断含 `snowflake_history_bound_required`。
+- [x] V13 VAULT-UPGRADE v0.45.10 拒绝后 Redis 无分配器版本键。
+- [x] V14 VAULT-UPGRADE v0.45.10 有界恢复正常退出。
+- [x] V15 VAULT-UPGRADE v0.45.10 割接返回数据库 ID。
+- [x] V16 VAULT-UPGRADE v0.45.10 该 ID 对应 allocator_version 为 v2。
+- [x] V17 VAULT-UPGRADE v0.45.10 代号是非零规范 UUID。
+- [x] V18 VAULT-UPGRADE v0.45.10 代号与割接回执匹配。
+- [x] V19 VAULT-UPGRADE v0.45.10 同代健康复检正常退出。
+- [x] V20 VAULT-UPGRADE v0.45.10 复检未更换代号。
+- [x] V21 VAULT-UPGRADE v0.45.10 高水位快照至少 66 个字段。
+- [x] V22 VAULT-UPGRADE v0.45.10 复检未更改高水位快照。
+- [x] V23 VAULT-UPGRADE v0.45.10 候选 `/readyz` 为 200。
+- [x] V24 VAULT-UPGRADE v0.45.10 密钥摘要与迁移前相同。
+- [x] V25 VAULT-UPGRADE v0.45.10 新建条目请求成功。
+- [x] V26 VAULT-UPGRADE v0.45.10 新提交集合非空。
+- [x] V27 VAULT-UPGRADE v0.45.10 最早新提交逻辑时间大于审计上界。
+- [x] V28 VAULT-UPGRADE v0.45.12 旧服务退出后 64 个旧版 Redis 槽均无租约。
+- [x] V29 VAULT-UPGRADE v0.45.12 无历史上界时割接进程返回 1。
+- [x] V30 VAULT-UPGRADE v0.45.12 诊断含 `snowflake_history_bound_required`。
+- [x] V31 VAULT-UPGRADE v0.45.12 拒绝后 Redis 无分配器版本键。
+- [x] V32 VAULT-UPGRADE v0.45.12 有界恢复正常退出。
+- [x] V33 VAULT-UPGRADE v0.45.12 割接返回数据库 ID。
+- [x] V34 VAULT-UPGRADE v0.45.12 该 ID 对应 allocator_version 为 v2。
+- [x] V35 VAULT-UPGRADE v0.45.12 代号是非零规范 UUID。
+- [x] V36 VAULT-UPGRADE v0.45.12 代号与割接回执匹配。
+- [x] V37 VAULT-UPGRADE v0.45.12 同代健康复检正常退出。
+- [x] V38 VAULT-UPGRADE v0.45.12 复检未更换代号。
+- [x] V39 VAULT-UPGRADE v0.45.12 高水位快照至少 66 个字段。
+- [x] V40 VAULT-UPGRADE v0.45.12 复检未更改高水位快照。
+- [x] V41 VAULT-UPGRADE v0.45.12 候选 `/readyz` 为 200。
+- [x] V42 VAULT-UPGRADE v0.45.12 密钥摘要与迁移前相同。
+- [x] V43 VAULT-UPGRADE v0.45.12 新建条目请求成功。
+- [x] V44 VAULT-UPGRADE v0.45.12 新提交集合非空。
+- [x] V45 VAULT-UPGRADE v0.45.12 最早新提交逻辑时间大于审计上界。
 
 `VAULT-UPGRADE` 共用入口。Kubernetes `0:10001 2775` 数据目录与真实 kubelet 双层符号链接（`..2026_12_12_00_00_00.0001/core_key.json` ← `..data` ← `core_key.json`，`0:10001 0440` `:ro`）正控：
 
@@ -7054,9 +7055,9 @@ CHECK_ID
 done
 ```
 
-- [ ] V46 VAULT-REJECT  拒绝进程非零退出。
-- [ ] V47 VAULT-REJECT  拒绝进程无超时。
-- [ ] V48 VAULT-REJECT  拒绝原因为密钥不可读。
+- [x] V46 VAULT-REJECT  拒绝进程非零退出。
+- [x] V47 VAULT-REJECT  拒绝进程无超时。
+- [x] V48 VAULT-REJECT  拒绝原因为密钥不可读。
 
 `VAULT-REJECT` 共用入口。kubelet 双层符号链接只读 Secret 权限不足（`0:0 0400`）负控（候选在 `timeout 60` 内非零非 `124` 退出并拒绝启动）：
 
@@ -34474,6 +34475,13 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-32（2026-12-19 02:47:07 UTC，`CARD_BASE=37db5348967dc5e5eeebe6d8fe4198ec6582ba1f`）。已核对 KRD-29 父链、签名头与末尾 DCO，回填其 SHA。KRD32_IMAGE_ID=sha256:52e048833ecdc86f30f294f8a95ff09c7966db5dbebeb97dd6b3437d623e7133
+EX-03 的 A01–A13、V01–V48 按条留证，排序后 cmp 恰为 48 项。V01 于 2026-12-19 02:18:27 至 02:24:04 UTC 空特性构建，标签 mega2-krd32:040dc9bf4b4c42f54f5cb67a59391182。只读 tag、iid 记录 SHA-256 分别为 446be51fc3f8c93341817bc75aecbd800e07fbb6b2ea14619a96c8dd1eeff097、cd7ae64b18f397bd9049ba3f235aef3d7a7ccb16ba3eed1459dd12888d1f5e1d。按路径排序的 Dockerfile、.dockerignore、Cargo.toml、Cargo.lock、两个内置配置与 src 全部 789 项的 sha256sum 格式清单摘要 2b106c77c2990f6a025af88003778495f6fd8ea0eefd05a4a2c59162af369f45，构建前后及容器验证后逐字对比通过。service/mod.rs 摘要 d34771155a4b44744900053130e7b972c1c3c31c49d821525b8384cf3049aaee。七项 pin_controls 与 V09 精确测试均通过。每次消费核验 KRD32，镜像 ID 与两个前代均不同。后续仅使用该候选，KRD-16 完成所有重验前保留标签和只读记录。
+沿用 KRD-29 登记的 Linux 宿主原生 bind 与两次 POST 载荷修正（空 path → /project，保留全部成功与失败条件）。KRD32 的 10001:10001 对 root:root 0700 拒写，对 0:10001 2775 及 10001:10001 0700 写删成功。两前代真实写入，排空全部租约，缺历史界限的割接退出 1 且无标记，按四方时钟和历史提交上界恢复并重验代号和 HWM。实查 0:10001 2775 数据目录与 0:0 1777 Secret 目录、两条链接、0:10001 0440 密钥文件。候选以只读挂载就绪，密钥摘要不变，写入新提交且首个逻辑时间越界。KRD-29 A04 由此补充两次实启。0:0 0400 时确认不可读，进程退出 1，命中固定脱敏诊断。指南已注明 KRD-29 文件日志先行失败的限制。
+在主目录和 Secret 目录已建时注入 PG 查询失败退出 1。建库后响应丢失 92、TERM 130、Redis 与旧服务创建后丢失响应各 93。预存停止容器占用短任务标签时退出 1，ID 未变，无创建删除。短任务创建丢失响应、拒绝日志后删除失败及末次复查失败各退出 1，无恢复回执，删除失败的本轮容器按 ID、标签、镜像核验后回收。每轮哨兵库和资源清单对照相同。HTTP 轮询与 KRD-29 两段字节一致，沿用其 200 后挂起及响应截断反证。已复扫目录、容器、网络、匿名卷与 Linux 专用卷无残留。fmt、GC-11、ID 守卫、Clippy、build 和 build --tests 均通过。
+额外运行 cli::tests 13、commands:: 134 全通过，相关容器、网络及卷已清理。两仓静态校验及双语链接通过。
+ER-05 一项 P2。特权运行器可能可读 000 文件，故不能仅凭 V09 在所有环境证明拒绝分支。本机确认 euid 非零，按 V09 同一布局额外实测 0755/000 与 0600/0440 两种组合均为 EACCES。V46–48 另在 UID 10001 真进程上强断言固定拒绝诊断。 本卡 SHA 由后续提交回填。
+
 KRD-29（2026-12-19 02:16:31 UTC，`CARD_BASE=e2579df669532aa1247b53972624b62624d31948`）。已核对 KRD-58 父链、签名头与末尾 DCO，回填其 SHA。KRD29_IMAGE_ID=sha256:50b89975f41b89fb07c0bf164f70537fc193783ee207105fab069da82d57596c
 EX-02 的 A01–A14、V01–V57 逐项执行，分项通过行排序后与 57 行预期完全相同。空特性构建候选与两前代摘要不同，七项 pin_controls、精确单测通过。Mac 共享目录在不同 UID 下映射属主，实测 0700 仍可写，已弃用该次结果。改在 Docker 宿主 Linux 原生文件系统本次新建、登记标签的专用卷内用 mktemp 建目录，以宿主路径 bind 挂载。UID 10001 对 0:0 0700 写入返回 Permission denied，0:10001 2775 及 10001:10001 0700 均能写删。两代拒绝均退出 1，命中 chown 提示，轮询未见 200。两代割接都核对 64 槽排空、缺历史上界拒绝、受控恢复、同代重验、就绪、密钥摘要、属主与 600 权限，并实际写入新提交验证时间越界。
 执行夹具修正（保留全部判据）。原块的空 path 在 v0.45.10 创建历史对象返回 500，旧服务日志为 Buck Validation。写成 / 后明确返回 400，顶层新建不在允许的 monorepo roots。对应 src/ceres/api_service/mono_api_service/logic.rs 的空路径检查和 src/ceres/pack/path_policy.rs 的根目录策略。两次 POST 均使用现成允许的 /project，文件名和内容不变。后续同源脚本及重验须一并用 /project，读取同一对象的路径相应为 /project/krd-object.txt。未放宽访问策略，未变更冻结的审核原文。Linux 宿主目录创建和回收在专用卷上执行，恢复原属主后删除并复扫。
@@ -34887,8 +34895,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-41` | `in-progress` / `locally-accepted` | `a0a68cf80de35fccad5e25f6c61e42dfa2fe8014` | PASS (exit=0): checks 7/7; cases 14/14; checks 2/2; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:60fb282ca8136ab89139c8b03162214b92660e919052482c3603fd91cf47efc1 | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md | 继承 `KRD-17` |
 | `KRD-57` | `in-progress` / `locally-accepted` | `95f1759652777bdc38754c5de60497f3fc6fcab4` | PASS (exit=0): checks 3/3; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:43b72351b39d04efb5cae9be71f5c7b8124a77606993f837dfa0d9a1e8688b6e | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md | 继承 `KRD-17` |
 | `KRD-58` | `in-progress` / `locally-accepted` | `e2579df669532aa1247b53972624b62624d31948` | PASS (exit=0): checks 4/4; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:7b08e686a6562256f94a94c18f1aef448116d1531aba105ea0e2c212a04b0ca7 | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md | 继承 `KRD-17` |
-| `KRD-29` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 57/57; tests 1/1; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:57f51ea0596d4854be8f267089efb8c460dcc9300c529419edf927aac01edebd | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-32` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-29` | `in-progress` / `locally-accepted` | `37db5348967dc5e5eeebe6d8fe4198ec6582ba1f` | PASS (exit=0): checks 57/57; tests 1/1; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:57f51ea0596d4854be8f267089efb8c460dcc9300c529419edf927aac01edebd | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
+| `KRD-32` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 48/48; tests 1/1; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:e06481eb7692048574e80b52c8048c29dbce773c9763fdf3af5204899db9b807 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-25` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-43` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-47` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |

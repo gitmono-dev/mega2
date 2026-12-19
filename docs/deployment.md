@@ -146,6 +146,8 @@ Before starting HTTP, SSH or both, Linux and macOS check whether the process can
 
 If the official image cannot access a bind mount, stop all writers and take a backup. When using the installer, verify the actual mount source of `/var/lib/mega2`. With `MEGA2_DATA_DIR` set, the dedicated host directory is `$MEGA2_DATA_DIR/mega2`. An explicit `MEGA2_MEGA2_DATA_DIR` takes precedence. Record key checksums and permissions. When ownership needs migration, run `chown -R 10001:10001 <host-data-dir>` on the host, replacing the placeholder with the verified absolute path. Avoid recursive ownership changes on shared parent directories, Secret mounts and unrelated volumes. Verify key contents and private permissions before restarting and checking `/readyz`.
 
+Verify the `/var/lib/mega2` mount source above before repairing ownership. If `log.print_std` is off and the cache directory is also unwritable, file logging can fail before the permissions check and hide the ownership diagnostic. Temporarily set `MEGA_LOG__PRINT_STD=true` for troubleshooting.
+
 Select a read-only configuration mount using the [configuration precedence rules](configuration.md) and keep the default command. Check the active push policy at `/api/openapi.json`. The value of `.paths["/api/v1/cl/list"]` is `null` for trunk and a non-null object for review. Health probes cannot distinguish these configurations.
 
 Choose the service shape as needed (full CLI surface in `src/commands/mod.rs` and [`AGENTS.md`](../AGENTS.md)):
@@ -339,6 +341,8 @@ spec:
 ```
 
 The example uses the default path. If you mount the Secret at `/run/secrets/mega2` instead, set `MEGA_VAULT__CORE_KEY_PATH` to `/run/secrets/mega2/core_key.json` in the container or set `core_key_path` under `[vault]` to the same file. The environment variable overrides the file setting. Maintenance commands that support `--key-path` give it first priority. Restart all replicas after changing the path. See the [configuration guide](configuration.md).
+
+For an existing key, the writable data directory can use `0:10001 2775` with a separate read-only Secret mount and a `0:10001 0440` key file. At startup, the service resolves `core_key.json → ..data/core_key.json → timestamp directory/core_key.json` and opens the target read-only to check access. The check leaves the key unchanged and accepts any owner with suitable access. If you see `vault core key: permission denied`, check group read access on the target, process groups and traversal permissions on parent directories. Correct the Secret and Pod settings. Avoid recursive ownership changes on the read-only mount. A missing key passes this check. First initialization still requires a single owner.
 
 After kubelet applies `fsGroup`, `defaultMode: 0400` may become `0440`. Ensure UID 10001 can read the file. The service opens the target through `..data`, checks the read-only filesystem flag and reads the key on that same descriptor. The mount directory may remain `1777`. A read-only key must deny group writes and all permissions for others. It must already contain all runtime tokens and no root token. To issue new tokens or update the key, stop the replicas, perform maintenance on the controlled writable disk, update the Secret and restart the replicas. Writable directories and files still use `0700` and `0600` respectively. See the [error guide](errors.en.md).
 

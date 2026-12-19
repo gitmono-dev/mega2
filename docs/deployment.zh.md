@@ -146,6 +146,8 @@ cargo build --release -p mega2   # 产物 target/release/mega2
 
 如果官方镜像挂载的宿主机目录被拒绝，先停止所有写入并备份。使用安装器时，先核对 `/var/lib/mega2` 的实际挂载源。设置 `MEGA2_DATA_DIR` 时，专用目录为 `$MEGA2_DATA_DIR/mega2`。单独指定的 `MEGA2_MEGA2_DATA_DIR` 优先。记录密钥摘要与权限。需要迁移属主时，在宿主机执行 `chown -R 10001:10001 <host-data-dir>`，用核实过的绝对路径替换占位符。不要对共享父目录、Secret 挂载或无关卷递归改属主。核对密钥内容和私有权限未变后重启并检查 `/readyz`。
 
+宿主目录修复前，请核对上面的 `/var/lib/mega2` 挂载源。若关闭 `log.print_std` 且缓存目录也不可写，文件日志初始化可能早于权限预检失败，导致看不到属主修复提示。排查时可临时设置 `MEGA_LOG__PRINT_STD=true`。
+
 按[配置加载顺序](configuration.zh.md)选择只读挂载的配置文件并保留默认命令。通过 `/api/openapi.json` 核验实际加载的推送策略。`.paths["/api/v1/cl/list"]` 在 trunk 下为 `null`，在 review 下为非空对象。健康探针无法区分这两种配置。
 
 按需要选择 service 形态（CLI 全貌见 `src/commands/mod.rs` 与 [`AGENTS.md`](../AGENTS.md)）：
@@ -339,6 +341,8 @@ spec:
 ```
 
 示例使用默认路径。若将 Secret 改挂到 `/run/secrets/mega2`，将容器的 `MEGA_VAULT__CORE_KEY_PATH` 设为 `/run/secrets/mega2/core_key.json`，或在 `[vault]` 设置同一 `core_key_path`。环境变量覆盖配置文件，支持 `--key-path` 的维护命令优先使用该参数。更改后重启全部副本。见[配置指南](configuration.zh.md)。
+
+已有密钥的部署可将可写数据目录设为 `0:10001 2775`，将独立的 Secret 以只读方式挂载，密钥文件设为 `0:10001 0440`。服务启动时会解析 `core_key.json → ..data/core_key.json → 时间戳目录/core_key.json`，只读打开目标进行权限预检，不修改密钥，也不按属主拒绝。若出现 `vault core key: permission denied`，核对实际文件的组读权限、进程组及父目录的遍历权限。请修正 Secret 和 Pod 配置，切勿对只读挂载执行递归属主修复。尚无密钥时预检允许继续，首次初始化仍须遵守单一所有者要求。
 
 当 kubelet 应用 `fsGroup` 后，`defaultMode: 0400` 可能生效为 `0440`。确保 UID 10001 可以读取文件。服务沿 `..data` 链接打开真实文件，在同一描述符上检查文件系统的只读标志并读取密钥。挂载目录可以是 `1777`，无需调整。只读文件不得允许组写或其他用户的任何权限。只读密钥必须已具备全部运行令牌且没有根令牌。若需重新签发令牌或更新密钥，停止副本，在受控的可写原盘上完成维护，更新 Secret 后重启副本。可写目录和文件仍分别收紧为 `0700` 和 `0600`。见[错误说明](errors.md)。
 
