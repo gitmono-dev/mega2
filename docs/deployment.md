@@ -151,6 +151,45 @@ docker compose -f linux-storage-only-compose.yml --profile upgrade run --rm --no
 
 Compare the database ID and generation in the receipt with Redis. Keep writers offline on any mismatch. After verification start the application, check `/readyz` and read back an existing object.
 
+### OrbStack volume migration and cutover
+
+For the OrbStack MegaUI stack, run these commands from the original deployment directory. For standalone templates, use the download directory or the installer’s project directory. No checkout is required. Pin `MEGA2_IMAGE` to the release digest and back up the volume, database and Redis before upgrading. For every command reuse the original project name (`-p`), `--project-directory`, all `-f` files in order, including installer overrides, and the same environment. Check the volume name and endpoints locally with `--profile upgrade config` so you do not mistake a new empty volume for the old one. Keep rendered secrets private.
+
+Stop all writers and ID issuers. Follow [Redis AOF](#redis-aof) and [Snowflake ID allocation](#snowflake-id-allocation) to verify persistence and audit ID history. For existing deployments export `MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true` before cutover and startup. `mega2` and `mega2-snowflake-cutover` share the default Compose network and connect to `postgres` and `redis` by service name. Both services reference `x-mega2-env: &mega2-env` via `*mega2-env` to share PostgreSQL and Redis endpoints and `MEGA_SNOWFLAKE_DOMAIN`. Preserve the original domain identifier and logical database.
+
+`mega2` waits for successful volume migration. Docker can copy initial files from the image into an empty named volume. Existing volumes retain ownership. The offline migration job runs the following command as root and changes only entries owned by UID 0. `chown -h` updates links themselves, preserving ownership of non-root targets. Do not run this command directly on the host. Configure permissions separately for bind mounts and tmpfs.
+
+```sh
+find /var/lib/mega2 -uid 0 -exec chown -h 10001:10001 {} +
+```
+
+#### MegaUI
+
+With writers offline, migrate the volume.
+
+```bash
+docker compose -f macos-orbstack-megaui-compose.yml --profile upgrade run --rm --no-deps mega2-data-migrate
+```
+
+Check that PostgreSQL and Redis are healthy. **Choose only one** of the three cutover commands below. Obtain `THROUGH_MS` from the audit and `GENERATION` from the first database's cutover receipt for this generation.
+
+```bash
+# Zero history
+docker compose -f macos-orbstack-megaui-compose.yml --profile upgrade run --rm --no-deps mega2-snowflake-cutover
+```
+
+```bash
+# With history
+docker compose -f macos-orbstack-megaui-compose.yml --profile upgrade run --rm --no-deps mega2-snowflake-cutover service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS"
+```
+
+```bash
+# Join generation
+docker compose -f macos-orbstack-megaui-compose.yml --profile upgrade run --rm --no-deps mega2-snowflake-cutover service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS" --join-snowflake-generation "$GENERATION"
+```
+
+Compare the database ID and generation in the receipt with Redis. Keep writers offline on any mismatch. After verification start the application, check `/readyz` and read back an existing object.
+
 ### 2.2 Source-built test / lab stack: `docker/docker-compose-storage-only.yml`
 
 [`docker/docker-compose-storage-only.yml`](../docker/docker-compose-storage-only.yml) is the local / lab reference stack that **builds** the image from source (for deployment rehearsals and smoke tests — not the official distribution form): mega2 + Postgres + Redis + RustFS, using [`config/config-storage-only.toml`](../config/config-storage-only.toml). It can coexist with the IT stack `docker/docker-compose.test.yml` (no port conflicts).

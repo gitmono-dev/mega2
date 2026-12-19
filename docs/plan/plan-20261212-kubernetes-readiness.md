@@ -85,7 +85,7 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-60 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-27 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
@@ -100,6 +100,7 @@
 | `2026-12-17 22:56:59 UTC` | R67 双审修订（`v0.68`） | KRD-31 拆出 KRD-65 配置校验，KRD-61、62 分别拆出 KRD-66、67 命令行。修正交接与发布复核、测试矩阵、依赖、分组、风险、手册及账本。 | KRD-31 → 65，61 → 66，62 → 67 | 双仓计划与五份账本 |
 | `2026-12-17 22:36:15 UTC` | R66 双审修订（`v0.67`） | KRD-31 分拆为自动登记、显式确认、停机恢复、同代加入、操作手册。KRD-17 校验封签后治理链和真实 KUI-12，三方对照原外部摘要。 | KRD-31 → 61..64 | 两计划与五账本，保留已签名成员 |
 | `2026-12-17 22:16:38 UTC` | KRD-56 后 ER-03 复核修订（`v0.66`） | KRD-31 同一命令的参数与配置传递补入分发文件，核对已封签 KUI-28 之后的纯计划签名续接。 | 60 + 37 卡不变 | 双仓 M0 和五份账本 |
+| `2026-12-19 10:33:39 UTC` | KRD-27 本地验收 | `macos-orbstack-megaui-compose.yml` 旧 Root 卷迁移与 Snowflake cutover。 | KRD-27 | 实施证据、状态与索引 |
 | `2026-12-19 09:48:55 UTC` | KRD-60 本地验收 | 旧栈 opt-in 配置切换与恢复。 | KRD-60 | 实施证据、状态与索引 |
 | `2026-12-19 07:56:25 UTC` | KRD-54 本地验收 | 旧 storage-only 桥接模板的非 root 升级。 | KRD-54 | 实施证据、状态与索引 |
 | `2026-12-19 06:26:00 UTC` | KRD-53 本地验收 | 安装器 gateway 非 root 私有文件交付。 | KRD-53 | 实施证据、状态与索引 |
@@ -9153,7 +9154,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** **自 `KRD-25` 拆出，位于 Phase 2、`KRD-60` 之后、`KRD-34` 之前。** 本卡聚焦 [`macos-orbstack-megaui-compose.yml`](../../macos-orbstack-megaui-compose.yml#L131-L135)（G-03 拆卡，将 `macos-orbstack-storage-only-compose.yml` 与两模板汇总文档拆至下一卡 `KRD-34`）。新增 `mega2-data-migrate`（`image: ${MEGA2_IMAGE:-genedna/mega2:latest}`、`pull_policy: ${MEGA2_PULL_POLICY:-always}`、`user: "0:0"`、entrypoint `/bin/sh`、`find /var/lib/mega2 -uid 0 -exec chown -h 10001:10001 {} +`）与 `profiles: ["upgrade"]` 一次性 `mega2-snowflake-cutover`（`user: "10001:10001"`、`command: ["service", "migrate", "--confirm-snowflake-cutover"]`），`mega2` 增加 `depends_on: mega2-data-migrate: condition: service_completed_successfully`。不修改 `deploy-local.sh`。验收（`M6-04`）自实发前代 `v0.45.10`、`v0.45.12` 两个版本分别 起，于 `CREATED_DB=1` 后启动每轮独立临时 Redis `RD_CTR`，先确认 `mega2:snowflake:allocator_version:*` 为空，通过 `$WORKDIR/net.yml` 接入测试网络，并以显式 **`-e MEGA_DATABASE__DB_URL="$PG_NET_URL"` `-e MEGA_REDIS__URL="$RD_NET_URL"` `-e MEGA_BASE_DIR=/var/lib/mega2` `-e MEGA_CONFIG=/tmp/krd-config.toml`**（禁止仅依赖 Compose `--env-file` 工程级变量插值）执行 `mega2-snowflake-cutover`，验证日志 `snowflake_db_id=<db_id>` 且 `$RD_CTR` 上 `mega2:snowflake:allocator_version:<db_id> == "v2"`，再起候选 `KRD32_IMAGE_ID` 以严格模式校验 `/readyz == 200` 并读回 `"krd-object-bytes"`。 Redis 卷与启动参数继承 KRD-58。普通卷迁移使用临时 Redis，不替代持久化验证。升级前完成历史审计与显式停机恢复。 旧库升级须按 KRD-67 覆盖默认命令，传入受审历史上界 `--recover-snowflake-through "$THROUGH_MS"`，同代再入须附 `--join-snowflake-generation "$GENERATION"`。未带上界的默认命令仅适用于零历史库。 必须在本卡实现共享 `x-mega2-env: &mega2-env` 与默认命令，执行全局「Compose 模板来源共用检查」（双语文档对照在该文档卡完成），网络与环境回归按 `KRD-46`/`50`/`51` 执行。 本卡交付本模板的中英双语部署说明。
 
@@ -9167,27 +9168,27 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Acceptance criteria:**
 
-- [ ] A01 `macos-orbstack-megaui-compose.yml` 的 `131-135` 行挂载所在服务前运行 `find /var/lib/mega2 -uid 0 -exec chown -h 10001:10001 {} +`
-- [ ] A02 `macos-orbstack-megaui-compose.yml` 渲染结果中 `mega2-snowflake-cutover.profiles` 精确等于 `["upgrade"]`
-- [ ] A03 自 `v0.45.10` 经混合属主 2x 迁移与显式 `-e` 透传环境 `mega2-snowflake-cutover` 后候选 `/readyz` 返回 `200`
-- [ ] A04 自 `v0.45.12` 经混合属主 2x 迁移与显式 `-e` 透传环境 `mega2-snowflake-cutover` 后候选 `/readyz` 返回 `200`
-- [ ] A05 `v0.45.10` 升级流程完成后 `core_key.json` SHA-256 哈希保持不变
-- [ ] A06 `v0.45.12` 升级流程完成后 `core_key.json` SHA-256 哈希保持不变
-- [ ] A07 `v0.45.10` 升级流程完成后 `core_key.json` `stat` 属主 UID 为 `10001`
-- [ ] A08 `v0.45.12` 升级流程完成后 `core_key.json` `stat` 属主 UID 为 `10001`
-- [ ] A09 `v0.45.10` 升级流程完成后 `core_key.json` `stat` 文件权限模式为 `600`
-- [ ] A10 `v0.45.12` 升级流程完成后 `core_key.json` `stat` 文件权限模式为 `600`
-- [ ] A11 `v0.45.10` 升级流程完成后 `GET /api/v1/blob` 返回 `CommonResult.req_result == true`
-- [ ] A12 `v0.45.12` 升级流程完成后 `GET /api/v1/blob` 返回 `CommonResult.req_result == true`
-- [ ] A13 `v0.45.10` 升级流程完成后 `GET /api/v1/blob` 返回 `CommonResult.data == "krd-object-bytes"`
-- [ ] A14 `v0.45.12` 升级流程完成后 `GET /api/v1/blob` 返回 `CommonResult.data == "krd-object-bytes"`
+- [x] A01 `macos-orbstack-megaui-compose.yml` 的 `131-135` 行挂载所在服务前运行 `find /var/lib/mega2 -uid 0 -exec chown -h 10001:10001 {} +`
+- [x] A02 `macos-orbstack-megaui-compose.yml` 渲染结果中 `mega2-snowflake-cutover.profiles` 精确等于 `["upgrade"]`
+- [x] A03 自 `v0.45.10` 经混合属主 2x 迁移与显式 `-e` 透传环境 `mega2-snowflake-cutover` 后候选 `/readyz` 返回 `200`
+- [x] A04 自 `v0.45.12` 经混合属主 2x 迁移与显式 `-e` 透传环境 `mega2-snowflake-cutover` 后候选 `/readyz` 返回 `200`
+- [x] A05 `v0.45.10` 升级流程完成后 `core_key.json` SHA-256 哈希保持不变
+- [x] A06 `v0.45.12` 升级流程完成后 `core_key.json` SHA-256 哈希保持不变
+- [x] A07 `v0.45.10` 升级流程完成后 `core_key.json` `stat` 属主 UID 为 `10001`
+- [x] A08 `v0.45.12` 升级流程完成后 `core_key.json` `stat` 属主 UID 为 `10001`
+- [x] A09 `v0.45.10` 升级流程完成后 `core_key.json` `stat` 文件权限模式为 `600`
+- [x] A10 `v0.45.12` 升级流程完成后 `core_key.json` `stat` 文件权限模式为 `600`
+- [x] A11 `v0.45.10` 升级流程完成后 `GET /api/v1/blob` 返回 `CommonResult.req_result == true`
+- [x] A12 `v0.45.12` 升级流程完成后 `GET /api/v1/blob` 返回 `CommonResult.req_result == true`
+- [x] A13 `v0.45.10` 升级流程完成后 `GET /api/v1/blob` 返回 `CommonResult.data == "krd-object-bytes"`
+- [x] A14 `v0.45.12` 升级流程完成后 `GET /api/v1/blob` 返回 `CommonResult.data == "krd-object-bytes"`
 
 继承非回归门（不重复计入 VER）：`./deploy-local.sh --self-test`、`./deploy-local.sh --self-test-gateway` 及 `source .env.test && bash tests/k8s_redis_persistence.sh` 对本模板重验。
 
 **Verification:**
 
-- [ ] V01 `docker compose -f macos-orbstack-megaui-compose.yml --profile upgrade config -q`
-- [ ] V02 独立核对渲染的 profile。
+- [x] V01 `docker compose -f macos-orbstack-megaui-compose.yml --profile upgrade config -q`
+- [x] V02 独立核对渲染的 profile。
 
 ```bash
 set -euo pipefail
@@ -9196,82 +9197,82 @@ if json.load(sys.stdin)["services"]["mega2-snowflake-cutover"]["profiles"] != ["
     sys.exit("unexpected cutover profile")'
 ```
 
-- [ ] V03 ORB-UI v0.45.10 首轮迁移后迁移命令成功。
-- [ ] V04 ORB-UI v0.45.10 首轮迁移后非 root 目标属主未变。
-- [ ] V05 ORB-UI v0.45.10 首轮迁移后目标内容为 keep。
-- [ ] V06 ORB-UI v0.45.10 首轮迁移后有效链接仍指向 target。
-- [ ] V07 ORB-UI v0.45.10 首轮迁移后悬空链接仍指向 absent。
-- [ ] V08 ORB-UI v0.45.10 首轮迁移后有效链接属主 10001:10001。
-- [ ] V09 ORB-UI v0.45.10 首轮迁移后悬空链接属主 10001:10001。
-- [ ] V10 ORB-UI v0.45.10 二次迁移后迁移命令成功。
-- [ ] V11 ORB-UI v0.45.10 二次迁移后非 root 目标属主未变。
-- [ ] V12 ORB-UI v0.45.10 二次迁移后目标内容为 keep。
-- [ ] V13 ORB-UI v0.45.10 二次迁移后有效链接仍指向 target。
-- [ ] V14 ORB-UI v0.45.10 二次迁移后悬空链接仍指向 absent。
-- [ ] V15 ORB-UI v0.45.10 二次迁移后有效链接属主 10001:10001。
-- [ ] V16 ORB-UI v0.45.10 二次迁移后悬空链接属主 10001:10001。
-- [ ] V17 ORB-UI v0.45.10 旧服务退出后 64 个旧版 Redis 槽均无租约。
-- [ ] V18 ORB-UI v0.45.10 无历史上界时割接进程返回 1。
-- [ ] V19 ORB-UI v0.45.10 诊断含 `snowflake_history_bound_required`。
-- [ ] V20 ORB-UI v0.45.10 拒绝后 Redis 无分配器版本键。
-- [ ] V21 ORB-UI v0.45.10 有界恢复正常退出。
-- [ ] V22 ORB-UI v0.45.10 割接返回数据库 ID。
-- [ ] V23 ORB-UI v0.45.10 该 ID 对应 allocator_version 为 v2。
-- [ ] V24 ORB-UI v0.45.10 代号是非零规范 UUID。
-- [ ] V25 ORB-UI v0.45.10 代号与割接回执匹配。
-- [ ] V26 ORB-UI v0.45.10 同代健康复检正常退出。
-- [ ] V27 ORB-UI v0.45.10 复检未更换代号。
-- [ ] V28 ORB-UI v0.45.10 高水位快照至少 66 个字段。
-- [ ] V29 ORB-UI v0.45.10 复检未更改高水位快照。
-- [ ] V30 ORB-UI v0.45.10 候选 `/readyz` 为 200。
-- [ ] V31 ORB-UI v0.45.10 密钥摘要与迁移前相同。
-- [ ] V32 ORB-UI v0.45.10 新建条目请求成功。
-- [ ] V33 ORB-UI v0.45.10 新提交集合非空。
-- [ ] V34 ORB-UI v0.45.10 最早新提交逻辑时间大于审计上界。
-- [ ] V35 ORB-UI v0.45.10 候选与割接数据库 ID 一致。
-- [ ] V36 ORB-UI v0.45.10 密钥 UID=10001。
-- [ ] V37 ORB-UI v0.45.10 密钥权限 600。
-- [ ] V38 ORB-UI v0.45.10 对象读取结果标志为 true。
-- [ ] V39 ORB-UI v0.45.10 对象内容为 krd-object-bytes。
-- [ ] V40 ORB-UI v0.45.12 首轮迁移后迁移命令成功。
-- [ ] V41 ORB-UI v0.45.12 首轮迁移后非 root 目标属主未变。
-- [ ] V42 ORB-UI v0.45.12 首轮迁移后目标内容为 keep。
-- [ ] V43 ORB-UI v0.45.12 首轮迁移后有效链接仍指向 target。
-- [ ] V44 ORB-UI v0.45.12 首轮迁移后悬空链接仍指向 absent。
-- [ ] V45 ORB-UI v0.45.12 首轮迁移后有效链接属主 10001:10001。
-- [ ] V46 ORB-UI v0.45.12 首轮迁移后悬空链接属主 10001:10001。
-- [ ] V47 ORB-UI v0.45.12 二次迁移后迁移命令成功。
-- [ ] V48 ORB-UI v0.45.12 二次迁移后非 root 目标属主未变。
-- [ ] V49 ORB-UI v0.45.12 二次迁移后目标内容为 keep。
-- [ ] V50 ORB-UI v0.45.12 二次迁移后有效链接仍指向 target。
-- [ ] V51 ORB-UI v0.45.12 二次迁移后悬空链接仍指向 absent。
-- [ ] V52 ORB-UI v0.45.12 二次迁移后有效链接属主 10001:10001。
-- [ ] V53 ORB-UI v0.45.12 二次迁移后悬空链接属主 10001:10001。
-- [ ] V54 ORB-UI v0.45.12 旧服务退出后 64 个旧版 Redis 槽均无租约。
-- [ ] V55 ORB-UI v0.45.12 无历史上界时割接进程返回 1。
-- [ ] V56 ORB-UI v0.45.12 诊断含 `snowflake_history_bound_required`。
-- [ ] V57 ORB-UI v0.45.12 拒绝后 Redis 无分配器版本键。
-- [ ] V58 ORB-UI v0.45.12 有界恢复正常退出。
-- [ ] V59 ORB-UI v0.45.12 割接返回数据库 ID。
-- [ ] V60 ORB-UI v0.45.12 该 ID 对应 allocator_version 为 v2。
-- [ ] V61 ORB-UI v0.45.12 代号是非零规范 UUID。
-- [ ] V62 ORB-UI v0.45.12 代号与割接回执匹配。
-- [ ] V63 ORB-UI v0.45.12 同代健康复检正常退出。
-- [ ] V64 ORB-UI v0.45.12 复检未更换代号。
-- [ ] V65 ORB-UI v0.45.12 高水位快照至少 66 个字段。
-- [ ] V66 ORB-UI v0.45.12 复检未更改高水位快照。
-- [ ] V67 ORB-UI v0.45.12 候选 `/readyz` 为 200。
-- [ ] V68 ORB-UI v0.45.12 密钥摘要与迁移前相同。
-- [ ] V69 ORB-UI v0.45.12 新建条目请求成功。
-- [ ] V70 ORB-UI v0.45.12 新提交集合非空。
-- [ ] V71 ORB-UI v0.45.12 最早新提交逻辑时间大于审计上界。
-- [ ] V72 ORB-UI v0.45.12 候选与割接数据库 ID 一致。
-- [ ] V73 ORB-UI v0.45.12 密钥 UID=10001。
-- [ ] V74 ORB-UI v0.45.12 密钥权限 600。
-- [ ] V75 ORB-UI v0.45.12 对象读取结果标志为 true。
-- [ ] V76 ORB-UI v0.45.12 对象内容为 krd-object-bytes。
-- [ ] V77 ORB-SPEC  主服务、迁移和割接服务的镜像默认值及显式覆盖均正确。
-- [ ] V78 ORB-SPEC  三服务的拉取策略默认值及显式覆盖均正确。
+- [x] V03 ORB-UI v0.45.10 首轮迁移后迁移命令成功。
+- [x] V04 ORB-UI v0.45.10 首轮迁移后非 root 目标属主未变。
+- [x] V05 ORB-UI v0.45.10 首轮迁移后目标内容为 keep。
+- [x] V06 ORB-UI v0.45.10 首轮迁移后有效链接仍指向 target。
+- [x] V07 ORB-UI v0.45.10 首轮迁移后悬空链接仍指向 absent。
+- [x] V08 ORB-UI v0.45.10 首轮迁移后有效链接属主 10001:10001。
+- [x] V09 ORB-UI v0.45.10 首轮迁移后悬空链接属主 10001:10001。
+- [x] V10 ORB-UI v0.45.10 二次迁移后迁移命令成功。
+- [x] V11 ORB-UI v0.45.10 二次迁移后非 root 目标属主未变。
+- [x] V12 ORB-UI v0.45.10 二次迁移后目标内容为 keep。
+- [x] V13 ORB-UI v0.45.10 二次迁移后有效链接仍指向 target。
+- [x] V14 ORB-UI v0.45.10 二次迁移后悬空链接仍指向 absent。
+- [x] V15 ORB-UI v0.45.10 二次迁移后有效链接属主 10001:10001。
+- [x] V16 ORB-UI v0.45.10 二次迁移后悬空链接属主 10001:10001。
+- [x] V17 ORB-UI v0.45.10 旧服务退出后 64 个旧版 Redis 槽均无租约。
+- [x] V18 ORB-UI v0.45.10 无历史上界时割接进程返回 1。
+- [x] V19 ORB-UI v0.45.10 诊断含 `snowflake_history_bound_required`。
+- [x] V20 ORB-UI v0.45.10 拒绝后 Redis 无分配器版本键。
+- [x] V21 ORB-UI v0.45.10 有界恢复正常退出。
+- [x] V22 ORB-UI v0.45.10 割接返回数据库 ID。
+- [x] V23 ORB-UI v0.45.10 该 ID 对应 allocator_version 为 v2。
+- [x] V24 ORB-UI v0.45.10 代号是非零规范 UUID。
+- [x] V25 ORB-UI v0.45.10 代号与割接回执匹配。
+- [x] V26 ORB-UI v0.45.10 同代健康复检正常退出。
+- [x] V27 ORB-UI v0.45.10 复检未更换代号。
+- [x] V28 ORB-UI v0.45.10 高水位快照至少 66 个字段。
+- [x] V29 ORB-UI v0.45.10 复检未更改高水位快照。
+- [x] V30 ORB-UI v0.45.10 候选 `/readyz` 为 200。
+- [x] V31 ORB-UI v0.45.10 密钥摘要与迁移前相同。
+- [x] V32 ORB-UI v0.45.10 新建条目请求成功。
+- [x] V33 ORB-UI v0.45.10 新提交集合非空。
+- [x] V34 ORB-UI v0.45.10 最早新提交逻辑时间大于审计上界。
+- [x] V35 ORB-UI v0.45.10 候选与割接数据库 ID 一致。
+- [x] V36 ORB-UI v0.45.10 密钥 UID=10001。
+- [x] V37 ORB-UI v0.45.10 密钥权限 600。
+- [x] V38 ORB-UI v0.45.10 对象读取结果标志为 true。
+- [x] V39 ORB-UI v0.45.10 对象内容为 krd-object-bytes。
+- [x] V40 ORB-UI v0.45.12 首轮迁移后迁移命令成功。
+- [x] V41 ORB-UI v0.45.12 首轮迁移后非 root 目标属主未变。
+- [x] V42 ORB-UI v0.45.12 首轮迁移后目标内容为 keep。
+- [x] V43 ORB-UI v0.45.12 首轮迁移后有效链接仍指向 target。
+- [x] V44 ORB-UI v0.45.12 首轮迁移后悬空链接仍指向 absent。
+- [x] V45 ORB-UI v0.45.12 首轮迁移后有效链接属主 10001:10001。
+- [x] V46 ORB-UI v0.45.12 首轮迁移后悬空链接属主 10001:10001。
+- [x] V47 ORB-UI v0.45.12 二次迁移后迁移命令成功。
+- [x] V48 ORB-UI v0.45.12 二次迁移后非 root 目标属主未变。
+- [x] V49 ORB-UI v0.45.12 二次迁移后目标内容为 keep。
+- [x] V50 ORB-UI v0.45.12 二次迁移后有效链接仍指向 target。
+- [x] V51 ORB-UI v0.45.12 二次迁移后悬空链接仍指向 absent。
+- [x] V52 ORB-UI v0.45.12 二次迁移后有效链接属主 10001:10001。
+- [x] V53 ORB-UI v0.45.12 二次迁移后悬空链接属主 10001:10001。
+- [x] V54 ORB-UI v0.45.12 旧服务退出后 64 个旧版 Redis 槽均无租约。
+- [x] V55 ORB-UI v0.45.12 无历史上界时割接进程返回 1。
+- [x] V56 ORB-UI v0.45.12 诊断含 `snowflake_history_bound_required`。
+- [x] V57 ORB-UI v0.45.12 拒绝后 Redis 无分配器版本键。
+- [x] V58 ORB-UI v0.45.12 有界恢复正常退出。
+- [x] V59 ORB-UI v0.45.12 割接返回数据库 ID。
+- [x] V60 ORB-UI v0.45.12 该 ID 对应 allocator_version 为 v2。
+- [x] V61 ORB-UI v0.45.12 代号是非零规范 UUID。
+- [x] V62 ORB-UI v0.45.12 代号与割接回执匹配。
+- [x] V63 ORB-UI v0.45.12 同代健康复检正常退出。
+- [x] V64 ORB-UI v0.45.12 复检未更换代号。
+- [x] V65 ORB-UI v0.45.12 高水位快照至少 66 个字段。
+- [x] V66 ORB-UI v0.45.12 复检未更改高水位快照。
+- [x] V67 ORB-UI v0.45.12 候选 `/readyz` 为 200。
+- [x] V68 ORB-UI v0.45.12 密钥摘要与迁移前相同。
+- [x] V69 ORB-UI v0.45.12 新建条目请求成功。
+- [x] V70 ORB-UI v0.45.12 新提交集合非空。
+- [x] V71 ORB-UI v0.45.12 最早新提交逻辑时间大于审计上界。
+- [x] V72 ORB-UI v0.45.12 候选与割接数据库 ID 一致。
+- [x] V73 ORB-UI v0.45.12 密钥 UID=10001。
+- [x] V74 ORB-UI v0.45.12 密钥权限 600。
+- [x] V75 ORB-UI v0.45.12 对象读取结果标志为 true。
+- [x] V76 ORB-UI v0.45.12 对象内容为 krd-object-bytes。
+- [x] V77 ORB-SPEC  主服务、迁移和割接服务的镜像默认值及显式覆盖均正确。
+- [x] V78 ORB-SPEC  三服务的拉取策略默认值及显式覆盖均正确。
 
 以下 `ORB-SPEC` 在两个前代版本循环外执行一次，结果写入本卡独立编号文件。
 
@@ -34482,6 +34483,12 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-27（2026-12-19 10:33:39 UTC，`CARD_BASE=6577f70939383c968650d005405537c6be6dd19f`）。已核对 KRD-60 父链、签名头与末尾 DCO，回填其 SHA。EX-06 按批准后的 14 AC、78 VER 分别验收。V01–02 验证配置与 upgrade profile，V77 和 V78 独立核对三服务镜像、拉取策略的默认值与覆盖值。按 KRD-33 方法先验 102 个正反控制，16 正、86 反均与预期退出码和诊断一致（纯存储为合成对照，实际两模板和指南归 KRD-34）。渲染验证共享默认网络、PG 与 Redis 服务名、显式域和严格开关。双语指南同卡更新。
+A01 静态核验迁移以 0:0、network_mode none 在原卷只对 UID 0 执行 find 与 chown -h，主服务以 service_completed_successfully 等待。实测两份前代摘要分别留证，A02 对应 V02。V03–76 继承 KRD-25 的 /project 夹具修正与 KRD-29 轮询，实发 v0.45.10、v0.45.12 各执行两轮属主迁移，原非 root 目标与链接内容保持，链接属主符合预期。旧租约耗尽且无版本键，在隔离网络显式传入四项 -e，拒绝无历史上界，按审计上界割接。回执、v2、同代复验与高水位一致，严格启动的 KRD32 候选与割接 ID 一致。A03–14 分别核对两个版本的 readyz 200、密钥哈希不变、UID 10001、模式 600、对象结果 true 与 krd-object-bytes，新提交时间越过上界。首轮全部 V 成功，仓外 ERR 诊断把预期的不存在探测也写入 fd4，拒收该轮。移除额外诊断后完整复跑，fd4 只含两条 A01，fd3 合并排序只含 V01–78，分别 cmp 成功，哨兵未变并核验清理。
+承接 KRD-53 及 KRD-77 跟踪。OrbStack MegaUI 模板实跑安装器生成覆盖与私有交付、_prepare_stack 两作业、只启 mega2 并 verify-app，确认候选 ID、Redis 持久卷和版本键、进程 UID 10001、管理令牌文件摘要相同且值未入应用环境或安装输出、review 配置可读、readyz 200、端口仅回环，复查临时资源清空。未启动前端、协作或对外网关。两套安装自检与 12 组模板测试、nightly fmt、全目标全特性 clippy、构建通过。
+Redis 持久化回归，ER-10 预算最多 5 次、合计 30 分钟。10:01:11 UTC 首轮 Linux MegaUI 续租观察耗时 18.25 秒，EVAL 成功，HTTP 进程启动 22.08 秒后退出 1。按 KRD-54 承诺暂停验收调查。带脱敏日志的隔离副本四模板均通过。独立延迟实验仅对本次私有 Redis 已成功续租的回执延迟，0.2 秒时保持就绪并正常释放，4.6 秒超过 snowflake_worker 的 4 秒 I/O 时限，实测失租日志、退出 1、租约保留。该行为符合未确认即停止签发的约束。首轮没有应答时序，无法证明与实验同因，保留偶发超时风险供 KRD-76、KRD-17 核验。10:18:04 UTC 原命令四模板全部通过并核验清理，续租观察耗时 13.33–13.90 秒，未调整断言、时限或持久化策略。
+Codex 具名处置 ER-05 四项 P2。1）计首轮、诊断副本、延迟对照和原命令共四组，首轮未到 OrbStack，保留失败证据，KRD-76 和 KRD-17 重跑原命令。2）追加执行全局来源检查，原始输出 SOURCE_OK macos-orbstack-megaui-compose.yml，另复验 SOURCE_OK linux-megaui-compose.yml 和 SOURCE_OK linux-storage-only-compose.yml。冻结 AC 和现状证据中的行号为旧树，迁移后挂载为 166–167，服务名是核验依据。3）登记 KRD-52 在双语部署指南写集内将旧卷迁移指引从内部计划改为同页 Linux、OrbStack 正式小节。4）KRD-77 引用本次实际 OrbStack 新建独占宿主目录验证。安装器按 deploy-local.sh 的 --no-deps 启动通过，另停服务并主动执行一次迁移任务后重启通过，验证实际挂载类型及宿主路径、候选 ID、UID、私有交付、就绪和 Redis 持久卷。按项目标签和目录所有权标记清理，复查无残留。保留宿主文件共享权限差异风险。 本卡 SHA 由后续提交回填。
+
 KRD-60（2026-12-19 09:48:55 UTC，`CARD_BASE=88c8fb51fdbe9d643537794fd87428212a9508ac`）。已核对 KRD-54 父链、签名头与末尾 DCO，回填其 SHA。8 AC、8 VER 通过。Libra 0.30.808。bash -n scripts/bb_optin_run.sh 通过。bash tests/k8s_bb_optin.sh 逐项运行 live-none、success、stale、init-failed、restore-failed、modes、redaction。每个实启项在 Linux 引擎先查固定项目、卷、网络及 6 端口为空，独占 mega2-trunk。从 KRD32 记录复核标签及输入，固定 sha256:52e048833ecdc86f30f294f8a95ff09c7966db5dbebeb97dd6b3437d623e7133 和 never，逐任务和应用核对真实 ID。仅测试 runner 使用 Dockerfile.interop-smoke 的 base 阶段（仅需 HTTP、命令行工具和转发，未用内置 Libra 客户端），固定本次构建 ID 且禁拉取，仓库脚本只读挂载。独占测试栈每轮仅按项目归属和镜像 ID 回收，6 次复查均无遗留。
 实核默认和 none 应用哈希相同、两来源摘要不同。停应用后交付再读检，核对卷内实际摘要后重建，逐次复核运行镜像、健康、挂载、哈希及内容。live-none 输出用例运行标识并按预期退出 1。success 实际执行 ART anonymous write (none)，匿名写入、提交及读回 PASS，退出 0。两者均恢复默认 token 配置。stale 未投放错配及 init-failed 初始化器失败均拒绝执行，检查调用顺序和默认恢复，退出 1。restore-failed 保留错误配置触发恢复验证失败，退出 3 且应用已停。modes 比较原 gc、local、views、traces 四个分派。redaction 在新栈重跑全部实启路径，注入随机哨兵并逐个扫描 stdout、stderr 及 0600 日志，均无哨兵、测试令牌或敏感摘要。补测连续两次 views 自测，旧目录隔离、重置专用库、新库割接和默认恢复通过，解决 KRD-54 P2-1。未执行完整 HP-25 客户端用例。单次投放、启动分别以单调时钟限制 180 秒。
 另测旧 OCI not mounted without oci section (none) 得到 200，旧断言期望 404，失败后默认配置成功恢复。核对 src/config/model.rs 与 src/config/tests.rs，当前 OCI 缺省为开启。旧用例未改，已记双语指南，未作为成功证据。nightly fmt、全目标全特性 clippy、两项构建、双仓静态与文档链接均通过。
@@ -34957,8 +34964,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-33` | `in-progress` / `locally-accepted` | `df4f3b7b34fa373a54f39cbc47dafd2ea5e13493` | PASS (exit=0): checks 82/82; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:47db76754d808114a35201e433b90c59c4a8cea1f6d82a0cb28864876ea12ca6 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-53` | `in-progress` / `locally-accepted` | `05d6e74750a40d57f24509e4ecc67897e851f2c7` | PASS (exit=0): checks 3/3; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=4): sha256:39169c6a916c498fe7f3b7cb66bc7fdaeb6c35043b5f9552d3e46d601d1ff8f8 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; docs/deploy-trunk.md; docs/deploy-trunk.en.md | 继承 `KRD-17` |
 | `KRD-54` | `in-progress` / `locally-accepted` | `88c8fb51fdbe9d643537794fd87428212a9508ac` | PASS (exit=0): checks 3/3; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:d6349b40ca655232ca6586918da9430942c8f3149156c924bb4e0a5c3c8bc49f | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; docs/deploy-trunk.md; docs/deploy-trunk.en.md; docker/README.md | 继承 `KRD-17` |
-| `KRD-60` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 8/8; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:61f4cff3643e64eec46cac4f7277a5dbd4dd90610777bd300d3e164602e956ce | PASS (exit=0): docs/deploy-trunk.md; docs/deploy-trunk.en.md | 继承 `KRD-17` |
-| `KRD-27` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-60` | `in-progress` / `locally-accepted` | `6577f70939383c968650d005405537c6be6dd19f` | PASS (exit=0): checks 8/8; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:61f4cff3643e64eec46cac4f7277a5dbd4dd90610777bd300d3e164602e956ce | PASS (exit=0): docs/deploy-trunk.md; docs/deploy-trunk.en.md | 继承 `KRD-17` |
+| `KRD-27` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 78/78; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=4): sha256:aafdeffb318140a43092ac191560d63d710a412ebc01f637b65a3439d54386b8 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-34` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-46` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
 | `KRD-50` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
