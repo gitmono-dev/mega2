@@ -209,51 +209,127 @@ Traces 用于保存和检索 AI Agent 的会话、检查点（checkpoint）和�
 
 ## 查看日志、停止和清理
 
-```bash
-# 跟随 mega2 日志
-docker compose -f $COMPOSE logs -f mega2
+普通具名卷试用栈用 `docker compose -f "$COMPOSE" logs -f mega2` 查看日志。若使用下方覆盖文件，所有命令均需带上它。保留原项目名、项目目录、环境变量和全部 `-f` 文件及顺序。仅重启应用时先确认数据库身份、Redis 实例及代号不变，高水位完整，再用 `stop mega2` 和 `up -d --no-deps mega2` 并核验就绪。
 
-# 停止，具名卷保留 Postgres / Redis / RustFS / mega2 数据
-docker compose -f $COMPOSE down
-
-# 连数据卷一起删除（破坏性，清空这个本机评估实例）
-docker compose -f $COMPOSE down -v
-```
+具名卷同样需要保留 PostgreSQL 登记的服务端地址和端口。拆除网络前先按下节核对，若不能保证重建时沿用原地址，请停下并保留现有网络和数据库容器。`down` 会移除容器，即使卷保留，重建 Redis 也会改变 `run_id`。停栈前先执行下方的停写和审计步骤。**切勿对需要保留数据的栈执行 `down -v`**。只在确认归属且所有数据都可以丢弃的独立试用项目中删除卷。
 
 ## 将数据保存到宿主机目录
 
-默认栈用的是 Docker 具名卷，`down -v` 会把数据连同卷一起删掉。如果你要**长期使用**这个实例、希望删除栈之后数据还在，就把数据库、对象存储与 mega2 数据目录改成绑定挂载到宿主本地目录——这样**即使容器和卷都被删除，数据仍保留在本地目录里，下次 `up` 直接继续使用**。
+以下示例使用 Bash 和当前的纯存储模板。将 `COMPOSE` 设为所选模板文件名，在模板目录中保存 `mega2-compose.persist.yml`。先确认镜像和模板匹配，固定 `MEGA2_IMAGE` 的发布摘要。PostgreSQL 有 120 秒初始化宽限期。应用、属主迁移和割接使用同一个数据目录。
 
-在 compose 文件所在目录新建一个覆盖文件 `mega2-compose.persist.yml`：
+**先固定 PostgreSQL 的容器地址。** 即使宿主端口不变，重建网络时动态 IP 也可能变化，导致已登记的元数据存储身份校验失败。新栈先确认示例网段 `172.30.239.0/24` 与宿主路由、VPN 和 Docker 网络不重叠，确认 `172.30.239.10` 未被占用。若冲突，请在首次启动前同时调整 `subnet`、动态分配范围 `ip_range` 与范围外的固定地址 `ipv4_address`，并保存该配置。
+
+已有库请在拆除原网络前核对并记录原有子网和数据库地址。在应用使用的 schema 中只读查询 `SELECT server_address, server_port FROM mst2_metadata_namespace WHERE singleton = 1`（适用于已登记的库），并与实际 PostgreSQL 连接的服务端地址及端口比对。重建时复用原地址和端口，不能直接套用新栈的示例值。无法确认或复用时停止迁移，不要修改登记记录或强行割接。
 
 ```yaml
-# 与你选用的 compose 文件叠加使用：把具名卷替换为宿主目录绑定挂载
+# mega2-compose.persist.yml
 services:
-  postgres:                              # 元数据库
+  postgres:
+    networks:
+      default:
+        ipv4_address: 172.30.239.10
+    healthcheck:
+      start_period: 120s
     volumes:
       - ./mega2-data/postgres:/var/lib/postgresql
-  redis:                                 # 缓存 / 队列
+  redis:
     volumes:
       - ./mega2-data/redis:/data
-  rustfs:                                # 对象存储（Git blob / LFS）
+  rustfs:
     volumes:
       - ./mega2-data/rustfs:/data
-  mega2:                                 # mega2 数据目录（MEGA_BASE_DIR）
+  mega2:
     volumes:
       - ./mega2-data/mega2:/var/lib/mega2
+  mega2-data-migrate:
+    volumes:
+      - ./mega2-data/mega2:/var/lib/mega2
+  mega2-snowflake-cutover:
+    volumes:
+      - ./mega2-data/mega2:/var/lib/mega2
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.30.239.0/24
+          ip_range: 172.30.239.128/25
 ```
 
-用双 `-f` 启动（停止、清理命令同样要带两个 `-f`）：
+### 全新目录和既有数据
+
+仅对**全新空栈**在私有目录中创建以下目录。如果已存在或命令失败，请停下核查。
 
 ```bash
-docker compose -f $COMPOSE -f mega2-compose.persist.yml up -d --wait
+mkdir -m 700 ./mega2-data &&
+  mkdir -m 700 ./mega2-data/{postgres,redis,rustfs,mega2}
 ```
 
-之后所有数据都落在 `./mega2-data/` 下：
+在未启用用户映射的 Linux Docker 上，先为这些新建空目录设置属主。请先核对镜像中的 UID 和 GID。以下示例对应 `postgres:18.7-alpine3.24` 的 `postgres` 用户和 `redis:8.10.1-alpine3.23` 的 `redis` 用户。PostgreSQL 18 在挂载根目录下的子目录初始化，降权后仍须能进入挂载根目录。Redis 入口脚本也会检查数据目录权限。
 
-- `docker compose ... down -v` 只删除具名卷，**不会**触碰 `./mega2-data/`；下次 `up` 从该目录恢复，仓库、推送历史、LFS 对象原样保留。
-- 备份 = 停栈后打包 `./mega2-data/` 即可。
-- 该目录由容器内进程写入（属主是容器内用户，如 postgres），不要提交进版本库，也不要手工改动目录内容。
+```bash
+sudo chown 70:70 ./mega2-data/postgres
+sudo chown 999:1000 ./mega2-data/redis
+sudo chown 10001:10001 ./mega2-data/{mega2,rustfs}
+```
+
+使用宿主文件共享或用户映射时，按实际映射给各容器用户授权并验证目录访问和读写权限。请勿将这些目录提交到仓库。
+
+已有数据须先停写、审计和备份。切换到绑定挂载不会自动复制旧卷。离线迁移四类数据并保留权限和密钥，确认路径和属主后再启动。`mega2-data-migrate` 只处理 mega2 目录中 UID 为 0 的条目，保留其他属主。不要递归改写所有文件。保留 `core_key.json` 的摘要和 `0600` 权限。
+
+### 首次启动
+
+仅对已证明无发号历史的新库使用默认割接。下列命令逐条执行，任何失败都要停止。先启动依赖，核对桶并迁移属主。
+
+```bash
+dc=(docker compose -f "$COMPOSE" -f mega2-compose.persist.yml)
+export MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true
+"${dc[@]}" up -d --wait --wait-timeout 180 postgres redis rustfs rustfs-init
+"${dc[@]}" exec -T rustfs-init /usr/bin/rc ls local/mega2
+"${dc[@]}" run --rm --no-deps -T mega2-data-migrate
+```
+
+```bash
+"${dc[@]}" --profile upgrade run --rm --no-deps -T mega2-snowflake-cutover
+```
+
+按下方「核验和启动」继续。空表、空目录或全新 Redis 都不能单独证明没有历史。
+
+### 停栈、重建和升级
+
+先按[发号与恢复流程](./deployment.zh.md#snowflake-发号进程)停掉整个域的写入和发号进程，禁止自动重启，逐库排空。核对域、数据库身份、Redis 逻辑库、`run_id` 和持久化状态，备份并验证可恢复性。审计所有历史签发，含未提交、已删除、回拨前和其他共享库的记录。**没有可信毫秒上界就禁止恢复**。不得用当前时间或现有最大 ID 猜测。
+
+- **`down` 后再 `up`**。仅在完成上述准备后停栈。重建时沿用同一项目和目录。仅执行「首次启动」中的依赖启动和属主迁移命令，核对挂载、备份、数据及新 `run_id`，再执行有界恢复。不要直接启动应用。
+- **Redis 重启或换代**。即使 AOF 完整，只要 `run_id` 改变，原代也不能继续签发。保持停写，复查历史和上界，按有界恢复流程换代。
+- **旧库升级**。先按 [Linux](./deployment.zh.md#linux-卷迁移与割接) 或 [OrbStack](./deployment.zh.md#orbstack-卷迁移与割接) 步骤核对端点和卷。若旧 Redis 只有 RDB，先按 [Redis AOF](./deployment.zh.md#redis-aof) 在原实例在线设置 `appendfsync always`、`maxmemory-policy noeviction` 并执行 `CONFIG SET appendonly yes`。等待重写完成。在 `INFO persistence` 确认 `aof_enabled=1`、无正在执行或待执行的重写、最后重写和写入状态均为 `ok`，核对清单、键数、哨兵和备份后再切换。启动依赖并迁移属主后，从旧分配器升级必须使用有界恢复。仅健康同代且历史完整的例行更新可用普通确认重验。
+
+### 有界恢复
+
+将审计上界填入 `THROUGH_MS`。确认 PostgreSQL、Redis、宿主机和应用时钟均已越过上界，在首库仅执行一次下列命令。保持所有签发者停止。
+
+```bash
+"${dc[@]}" --profile upgrade run --rm --no-deps -T mega2-snowflake-cutover service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS"
+```
+
+同域其余数据库必须已纳入同一审计。仅当 Redis 实例、`run_id`、逻辑库和代号均未改变，本代尚未领取过首个租约、全部槽无租约且高水位仍等于该上界、尚未重新发号时，分别选择对应数据库配置，沿用原上界，在命令末尾追加 `--join-snowflake-generation "$GENERATION"`。`GENERATION` 取首库回执中的 `snowflake_generation`。状态不符时停止并重新审计。
+
+### 核验和启动
+
+核对每库回执中的 `snowflake_db_id`、`snowflake_generation`、Redis 的 `v2` 标记、代号与当前 `run_id`。全部一致后再启动应用。
+
+```bash
+"${dc[@]}" up -d --no-deps mega2
+(
+  start=$SECONDS
+  while (( SECONDS - start < 174 )); do
+    code=$(curl -fsS --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:9000/readyz) || code=000
+    if [ "$code" = 200 ]; then echo "$code"; exit 0; fi
+    sleep 1
+  done
+  exit 1
+)
+```
+
+在 180 秒内确认请求成功且状态码为 200。恢复后读回旧对象并逐字节核对。失败时保持停写，保留卷和备份。
 
 ## 区分评估栈与测试栈
 

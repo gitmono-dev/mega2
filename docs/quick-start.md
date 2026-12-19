@@ -15,20 +15,23 @@ Download the Compose file for your platform from gitmega.ai (no clone of the meg
 
 ## Bring up the stack
 
-```bash
-# Pick the compose file for your platform:
-COMPOSE=macos-orbstack-storage-only-compose.yml   # macOS with OrbStack
-COMPOSE=linux-storage-only-compose.yml            # Linux Docker
+Use these commands only for a new evaluation stack with named volumes. For bind mounts, start with [host storage](#persist-data-on-the-host). For existing data, follow [shutdown, recreation and upgrades](#shutdown-recreation-and-upgrades) first.
 
-curl -fsSLO https://gitmega.ai/$COMPOSE
-docker compose -f $COMPOSE up -d --wait
+```bash
+case "$(uname -s)" in
+  Darwin) COMPOSE=macos-orbstack-storage-only-compose.yml ;;
+  Linux) COMPOSE=linux-storage-only-compose.yml ;;
+  *) echo "This example requires macOS with OrbStack or Linux Docker" >&2; unset COMPOSE; false ;;
+esac &&
+  curl -fsSLO "https://gitmega.ai/$COMPOSE" &&
+  docker compose -f "$COMPOSE" up -d --wait
 ```
 
 The downloaded file is the file of the same name at the root of this repository. It references only images and named volumes and needs no other repository files. Both files fix the Compose project name (`mega2-linux` on Linux, `mega2-macos` on macOS), so containers and named volumes do not depend on the directory.
 
-Earlier versions of the macOS file had no fixed project name, so the project was named after the file's directory (`mega2` in a checkout of this repository; `docker compose ls -a` lists it). If you started that stack before, stop it first with `docker compose -p <old project> -f $COMPOSE down`; otherwise the fixed `mega2-rustfs` container name and port 9000 collide. The old data stays in the `<old project>_mega2-*` volumes; to keep using it, add `-p <old project>` to every later command.
+Older macOS stacks may use the directory name as their project name. Check `docker compose ls -a` and keep passing `-p <old-project>` for that data. Two projects cannot share the fixed `mega2-rustfs` container name or port 9000.
 
-No separate initialization step is needed. `rustfs-init` creates the `mega2` bucket, and mega2 initializes the empty Monorepo—with `main` and the top-level directories—when the service starts. The readiness endpoint is `/api/openapi.json`.
+On first startup of a new evaluation stack, `rustfs-init` creates the `mega2` bucket and the application initializes the empty Monorepo. Check readiness with `curl -fsS http://127.0.0.1:9000/readyz`.
 
 > **For local use only:** this stack sets `push_auth=none`, so Git clone, fetch, and push require no credentials. Port 9000 is therefore bound to `127.0.0.1`. Do not bind it to `0.0.0.0` or expose it through a reverse proxy. For shared or internet-facing deployments, configure token authentication; see the [Deployment Guide](./deployment.md).
 
@@ -81,7 +84,7 @@ git add README.md && git commit -m "add README.md"
 git push origin main
 ```
 
-`mega2 path provision` needs an image of 0.39.4 or later; for a stack pulled earlier, re-run `docker compose -f $COMPOSE up -d --wait` first to pull the current image. A successful run prints `created /project/demo (<commit>)`; running it again prints `already exists /project/demo`. With the mega2 CLI installed locally you can also run `mega2 path provision --server http://127.0.0.1:9000 /project/demo` directly; deployments that require a token take it from the environment variable `MEGA2_TOKEN`.
+`mega2 path provision` needs an image of 0.39.4 or later. Follow the [upgrade procedure](#shutdown-recreation-and-upgrades) for older stacks. A successful run prints `created /project/demo (<commit>)`; running it again prints `already exists /project/demo`. With the mega2 CLI installed locally you can also run `mega2 path provision --server http://127.0.0.1:9000 /project/demo` directly; deployments that require a token take it from the environment variable `MEGA2_TOKEN`.
 
 ## Example: push nested directories
 
@@ -144,7 +147,7 @@ When you no longer need it, remove it. This evaluation stack runs with `push_aut
 docker compose -f $COMPOSE exec -T -e MEGA_LOG__PRINT_STD=false mega2 mega2 import-repo remove --path /third-party/your-repo --yes
 ```
 
-The second push needs an image of 0.40.2 or later, and `mega2 import-repo remove` needs 0.40.11 or later; for a stack pulled earlier, re-run `docker compose -f $COMPOSE up -d --wait` first to pull the current image. A successful run prints `removed /third-party/your-repo (repo_id=<n>, cleanup_id=<n>)` and exits 0; afterwards a clone of the path returns 404, and pushing again imports it as a new repository. If it prints `pending …` (exit code 3), continue with `--cleanup-id` as stderr suggests. Under `exec -T`, Ctrl-C only ends the Compose client while the removal in the container keeps running, so do not rerun right away. Other outcomes and exit codes, retention, and HTTP removal with a token are in the User Guide's ["ImportRepo lifecycle"](./user-guide.md#26-importrepo-lifecycle).
+The second push needs an image of 0.40.2 or later, and `mega2 import-repo remove` needs 0.40.11 or later. Follow the [upgrade procedure](#shutdown-recreation-and-upgrades) for older stacks. A successful run prints `removed /third-party/your-repo (repo_id=<n>, cleanup_id=<n>)` and exits 0; afterwards a clone of the path returns 404, and pushing again imports it as a new repository. If it prints `pending …` (exit code 3), continue with `--cleanup-id` as stderr suggests. Under `exec -T`, Ctrl-C only ends the Compose client while the removal in the container keeps running, so do not rerun right away. Other outcomes and exit codes, retention, and HTTP removal with a token are in the User Guide's ["ImportRepo lifecycle"](./user-guide.md#26-importrepo-lifecycle).
 
 The two path types have different rules:
 
@@ -286,51 +289,127 @@ Artifact writes use the same `git.push_auth` setting as Git pushes; this stack a
 
 ## Check logs, stop, and clean up
 
-```bash
-# Follow the mega2 logs
-docker compose -f $COMPOSE logs -f mega2
+For an evaluation stack with named volumes, follow logs with `docker compose -f "$COMPOSE" logs -f mega2`. If you use the override below, include it in every command. Keep the original project name, project directory, environment and all `-f` files in order. To restart only the application, first verify that the database identity, Redis instance and generation are unchanged and the high-water marks are intact. Use `stop mega2` and `up -d --no-deps mega2` and check readiness.
 
-# Stop; the named volumes keep the Postgres / Redis / RustFS / mega2 data
-docker compose -f $COMPOSE down
+Named volumes also require preserving the registered PostgreSQL server address and port. Check them as described below before removing the network. If you cannot guarantee the same address after recreation, stop here and keep the existing network and database container. `down` removes the containers. Recreating Redis changes its `run_id` even when the volumes survive. Stop writes and audit history as described below before taking the stack down. **Never run `down -v` on a stack whose data you need to keep.** Delete volumes only in an isolated evaluation project you own where all data is disposable.
 
-# Also delete the data volumes (destructive; wipes this local evaluation instance)
-docker compose -f $COMPOSE down -v
-```
+## Persist data on the host
 
-## Example: persist data on the host
+These examples use Bash and the current storage-only templates. Set `COMPOSE` to the chosen filename and save `mega2-compose.persist.yml` in the template directory. Verify image compatibility and pin `MEGA2_IMAGE` to the release digest. PostgreSQL gets a 120-second initialization grace period. The application, ownership migration and cutover share one data directory.
 
-The default stack stores data in Docker named volumes, which `down -v` removes. To keep data after removing the stack, bind-mount the database, object store, and mega2 data directory to host paths. Those files remain after the containers and volumes are removed, and the next `up` reuses them.
+**Reserve the PostgreSQL container address first.** A dynamic IP may change when the network is recreated even if the published port stays the same. This can invalidate the registered metadata store identity. For a new stack, check that `172.30.239.0/24` does not overlap host routes, VPNs or Docker networks and that `172.30.239.10` is free. If necessary, change `subnet`, the dynamic pool `ip_range` and the static `ipv4_address` outside that pool before first startup and keep that configuration.
 
-Create an override file `mega2-compose.persist.yml` in the directory that holds the compose file:
+For existing data, record the original subnet and database address before removing the network. For a registered database, run the read-only query `SELECT server_address, server_port FROM mst2_metadata_namespace WHERE singleton = 1` in the application schema. Compare the result with the server address and port of the actual PostgreSQL connection. Reuse that address and port when recreating the stack. Avoid applying the example values to an existing database. If you cannot verify or reuse the original address, stop the migration. Never edit the registration or force a cutover.
 
 ```yaml
-# Layered on top of your chosen compose file: replace the named volumes with host bind mounts
+# mega2-compose.persist.yml
 services:
-  postgres:                              # metadata database
+  postgres:
+    networks:
+      default:
+        ipv4_address: 172.30.239.10
+    healthcheck:
+      start_period: 120s
     volumes:
       - ./mega2-data/postgres:/var/lib/postgresql
-  redis:                                 # cache / queues
+  redis:
     volumes:
       - ./mega2-data/redis:/data
-  rustfs:                                # object storage (Git blobs / LFS)
+  rustfs:
     volumes:
       - ./mega2-data/rustfs:/data
-  mega2:                                 # mega2 data directory (MEGA_BASE_DIR)
+  mega2:
     volumes:
       - ./mega2-data/mega2:/var/lib/mega2
+  mega2-data-migrate:
+    volumes:
+      - ./mega2-data/mega2:/var/lib/mega2
+  mega2-snowflake-cutover:
+    volumes:
+      - ./mega2-data/mega2:/var/lib/mega2
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 172.30.239.0/24
+          ip_range: 172.30.239.128/25
 ```
 
-Start the stack with both `-f` flags. Use the same flags when stopping or cleaning it up:
+### New directories and existing data
+
+Create the following directories in a private location **only for a new, empty stack**. If they already exist or a command fails, stop and investigate.
 
 ```bash
-docker compose -f $COMPOSE -f mega2-compose.persist.yml up -d --wait
+mkdir -m 700 ./mega2-data &&
+  mkdir -m 700 ./mega2-data/{postgres,redis,rustfs,mega2}
 ```
 
-All persistent data now lives under `./mega2-data/`:
+On Linux Docker without user remapping, set the owners of these new empty directories first. Verify the image UIDs and GIDs before using the example below. It uses the `postgres` user in `postgres:18.7-alpine3.24` and the `redis` user in `redis:8.10.1-alpine3.23`. PostgreSQL 18 initializes a subdirectory and must still be able to traverse the mount root after dropping privileges. The Redis entrypoint also checks data directory permissions.
 
-- `docker compose ... down -v` removes named volumes but **does not** touch `./mega2-data/`. The next `up` reuses that directory, including its repositories, push history, and LFS objects.
-- To back up the instance, stop the stack and archive `./mega2-data/`.
-- Container processes own and write these files. Do not commit the directory or edit its contents by hand.
+```bash
+sudo chown 70:70 ./mega2-data/postgres
+sudo chown 999:1000 ./mega2-data/redis
+sudo chown 10001:10001 ./mega2-data/{mega2,rustfs}
+```
+
+With host file sharing or user remapping, apply the actual mappings and verify traversal, read and write access as each container user. Keep these directories out of version control.
+
+For existing data, stop writes, audit history and back up first. Switching to bind mounts does not copy old volumes. Move all four stores offline, preserving permissions and keys. Check paths and owners before startup. `mega2-data-migrate` changes only UID 0 entries under the mega2 data directory, preserving other owners. Avoid a blanket recursive ownership change. Preserve the digest of `core_key.json` and its `0600` mode.
+
+### First startup
+
+Use the default cutover only for a database proven to have no issuance history. Run each command separately and stop on any failure. Start the dependencies, verify bucket access and migrate ownership.
+
+```bash
+dc=(docker compose -f "$COMPOSE" -f mega2-compose.persist.yml)
+export MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true
+"${dc[@]}" up -d --wait --wait-timeout 180 postgres redis rustfs rustfs-init
+"${dc[@]}" exec -T rustfs-init /usr/bin/rc ls local/mega2
+"${dc[@]}" run --rm --no-deps -T mega2-data-migrate
+```
+
+```bash
+"${dc[@]}" --profile upgrade run --rm --no-deps -T mega2-snowflake-cutover
+```
+
+Continue with “Verify and start” below. An empty table, empty directory or fresh Redis instance alone cannot prove the absence of history.
+
+### Shutdown, recreation and upgrades
+
+Follow [ID allocation and recovery](./deployment.md#snowflake-id-allocation) to stop every writer and ID issuer in the domain, prevent automatic restarts and drain each database. Check the domain, database identity, Redis logical database, `run_id` and persistence. Verify that backups can be restored. Audit all past issuance, including uncommitted and deleted records, activity before clock rollback and all other databases in the domain. **Never recover without a trustworthy upper bound in milliseconds.** Neither the current time nor the largest surviving ID establishes that bound.
+
+- **Running `up` after `down`**. Complete the preparation above before taking the stack down. Keep the same project and directories. Run only the dependency and ownership migration commands under “First startup”. Verify mounts, backups, data and the new `run_id`. Perform bounded recovery before starting the application.
+- **Redis restart or generation change**. A change of `run_id` invalidates the old generation even with an intact AOF. Keep writers offline, recheck history and the bound, and use bounded recovery to start a new generation.
+- **Upgrading an old database**. Check endpoints and volumes using the [Linux](./deployment.md#linux-volume-migration-and-cutover) or [OrbStack](./deployment.md#orbstack-volume-migration-and-cutover) instructions. For an RDB-only instance, follow [Redis AOF](./deployment.md#redis-aof) to set `appendfsync always` and `maxmemory-policy noeviction` and run `CONFIG SET appendonly yes` on the old instance while it is online. Wait for the rewrite to finish. Check `INFO persistence` for `aof_enabled=1`, no active or scheduled rewrite and `ok` for the last rewrite and write status. Verify the manifest, key count, sentinel and backup before switching. Start dependencies and migrate ownership. Upgrading from the old allocator requires bounded recovery. A routine confirmation only suffices for a healthy unchanged generation with complete history.
+
+### Bounded recovery
+
+Set `THROUGH_MS` to the audited bound. Wait until the PostgreSQL, Redis, host and application clocks are all past it. Run the following command once on the first database. Keep all issuers stopped.
+
+```bash
+"${dc[@]}" --profile upgrade run --rm --no-deps -T mega2-snowflake-cutover service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS"
+```
+
+Other databases in the domain must be covered by the same audit. Join only if the Redis instance, `run_id`, logical database and generation are unchanged, no lease has yet been claimed in this generation, all slots are lease-free, all high-water marks still equal the bound and issuance has not resumed. Select each database’s configuration, reuse the bound and append `--join-snowflake-generation "$GENERATION"` to the command. Take `GENERATION` from `snowflake_generation` in the first receipt. Stop and repeat the audit if the state differs.
+
+### Verify and start
+
+Check each receipt’s `snowflake_db_id` and `snowflake_generation` against the Redis `v2` marker, generation and current `run_id`. Start the application only after all checks agree.
+
+```bash
+"${dc[@]}" up -d --no-deps mega2
+(
+  start=$SECONDS
+  while (( SECONDS - start < 174 )); do
+    code=$(curl -fsS --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:9000/readyz) || code=000
+    if [ "$code" = 200 ]; then echo "$code"; exit 0; fi
+    sleep 1
+  done
+  exit 1
+)
+```
+
+Require a successful request and HTTP 200 within 180 seconds. After recovery, read back an existing object and compare its bytes. On failure keep writers offline and retain volumes and backups.
 
 ## Choose between the evaluation and test stacks
 

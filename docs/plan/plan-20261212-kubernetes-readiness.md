@@ -85,7 +85,7 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-52 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-59 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
@@ -100,6 +100,7 @@
 | `2026-12-17 22:56:59 UTC` | R67 双审修订（`v0.68`） | KRD-31 拆出 KRD-65 配置校验，KRD-61、62 分别拆出 KRD-66、67 命令行。修正交接与发布复核、测试矩阵、依赖、分组、风险、手册及账本。 | KRD-31 → 65，61 → 66，62 → 67 | 双仓计划与五份账本 |
 | `2026-12-17 22:36:15 UTC` | R66 双审修订（`v0.67`） | KRD-31 分拆为自动登记、显式确认、停机恢复、同代加入、操作手册。KRD-17 校验封签后治理链和真实 KUI-12，三方对照原外部摘要。 | KRD-31 → 61..64 | 两计划与五账本，保留已签名成员 |
 | `2026-12-17 22:16:38 UTC` | KRD-56 后 ER-03 复核修订（`v0.66`） | KRD-31 同一命令的参数与配置传递补入分发文件，核对已封签 KUI-28 之后的纯计划签名续接。 | 60 + 37 卡不变 | 双仓 M0 和五份账本 |
+| `2026-12-19 13:17:58 UTC` | KRD-59 本地验收 | 持久化指南冷启动及停机恢复。 | KRD-59 | 实施证据、状态与索引 |
 | `2026-12-19 11:55:59 UTC` | KRD-52 本地验收 | Linux/OrbStack 四模板割接与 `&mega2-env` 锚点双语部署文档同步。 | KRD-52 | 实施证据、状态与索引 |
 | `2026-12-19 11:39:05 UTC` | KRD-51 本地验收 | `macos-orbstack-storage-only-compose.yml` 渲染网络与 env 静态奇偶门。 | KRD-51 | 实施证据、状态与索引 |
 | `2026-12-19 11:29:38 UTC` | KRD-50 本地验收 | `macos-orbstack-megaui-compose.yml` 共享渲染网络与 env 静态奇偶门。 | KRD-50 | 实施证据、状态与索引 |
@@ -15364,7 +15365,7 @@ PY
 
 **Task type:** `docs`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 按 GC-05 先中文后英文。首次启动、`down` 后重新 `up`、Redis 重启/换代和旧库升级必须分开写，移除重拉镜像或重启即可恢复的错误承诺。指向同语种 deployment 的受控流程，列出全停签发者、旧 RDB 在线启 AOF 与校验、审计历史上界、显式 `service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS"`、同代再入条件及核对步骤。无可靠上界禁止恢复；切勿对待保留数据运行 `down -v`。四篇持久化覆盖示例使用相同的 `./mega2-data/mega2:/var/lib/mega2` 挂载，覆盖 `mega2`、`mega2-data-migrate` 和 `mega2-snowflake-cutover`；保留 PG、Redis 和对象存储挂载，写明宿主权限、空目录初始化与既有数据迁移差别。 本卡只改指南和账本，按下列卡内命令与人工核对步骤验证，在与真实数据隔离的独占 Linux Docker 主机上使用全局授权和清理契约。四篇指南各提取一次唯一的 `mega2-compose.persist.yml` 示例，禁止修改提取结果。四份内容字节相同后在全新临时目录逐份验证，`src="$PWD/linux-storage-only-compose.yml"`，`work=$(mktemp -d)`，`project="krd59-$(openssl rand -hex 12)"`，`overlay="$work/mega2-compose.persist.yml"`，`dc=(compose --project-directory "$work" -p "$project" -f "$src" -f "$overlay" --profile upgrade)`。核验所有渲染的宿主端口未占用，先检查同名容器、网络和卷，设置清理陷阱。使用 `POST_IMG_ID=$KRD32_IMAGE_ID`、`POST_KEY=KRD32`、`POST_TAG=$KRD32_TAG`、`export MEGA2_IMAGE="$POST_IMG_ID" MEGA2_PULL_POLICY=never`，每次启动前 `check_pin KRD32 "$POST_TAG" "$POST_IMG_ID"`。每次就绪探测使用 `curl -fsS --max-time 5 -o /dev/null -w '%{http_code}' http://127.0.0.1:9000/readyz`，限时 180 秒。按全文档流程执行，任何缺失步骤均失败。
 
@@ -15378,26 +15379,26 @@ PY
 
 **Acceptance criteria:**
 
-- [ ] 四份指南覆盖文件字节相同。
-- [ ] 两种语言的恢复链接都指向同语种 deployment。
-- [ ] 四篇均移除简单重启即可恢复的承诺。
-- [ ] 旧 RDB 切换到 AOF 的指引包含持久化验证。
-- [ ] 首次安装与旧数据宿主权限处理不同。
-- [ ] 三服务渲染后的数据挂载映射符合指定同源约束。
-- [ ] 原三类存储数据挂载完整。
-- [ ] 全新域的默认割接成功。
-- [ ] 首次应用就绪码为 200。
-- [ ] 重建后的 Redis run_id 已变化。
-- [ ] 缺失可信上界时禁止旧域割接。
-- [ ] 有界显式恢复成功。
-- [ ] 同代加入条件与运行手册一致。
-- [ ] 恢复后应用就绪码为 200。
-- [ ] 重建前写入的对象读回相同。
-- [ ] 不销毁需保留的卷。
+- [x] 四份指南覆盖文件字节相同。
+- [x] 两种语言的恢复链接都指向同语种 deployment。
+- [x] 四篇均移除简单重启即可恢复的承诺。
+- [x] 旧 RDB 切换到 AOF 的指引包含持久化验证。
+- [x] 首次安装与旧数据宿主权限处理不同。
+- [x] 三服务渲染后的数据挂载映射符合指定同源约束。
+- [x] 原三类存储数据挂载完整。
+- [x] 全新域的默认割接成功。
+- [x] 首次应用就绪码为 200。
+- [x] 重建后的 Redis run_id 已变化。
+- [x] 缺失可信上界时禁止旧域割接。
+- [x] 有界显式恢复成功。
+- [x] 同代加入条件与运行手册一致。
+- [x] 恢复后应用就绪码为 200。
+- [x] 重建前写入的对象读回相同。
+- [x] 不销毁需保留的卷。
 
 **Verification:**
 
-- [ ] 在各篇唯一的 `yaml` 围栏内以 `# mega2-compose.persist.yml` 为第一行。在同一独占 Bash 会话执行下列命令，拒绝缺失、重复及字节差异，再逐个运行 VER2–16。证据目录位于仓外，不保存含密渲染内容。
+- [x] 在各篇唯一的 `yaml` 围栏内以 `# mega2-compose.persist.yml` 为第一行。在同一独占 Bash 会话执行下列命令，拒绝缺失、重复及字节差异，再逐个运行 VER2–16。证据目录位于仓外，不保存含密渲染内容。
 
 ```bash
 set -euo pipefail
@@ -15421,11 +15422,11 @@ for i, path in enumerate(sys.argv[2:]):
     (Path(sys.argv[1]) / str(i)).write_bytes(sample)
 PY
 ```
-- [ ] 用 `rg -n 'deployment(\.zh)?\.md#' "${guides[@]}"` 列出链接，逐篇解析恢复标题锚点，核验中英文目标与正文语言一致，禁止空结果。
-- [ ] `rg -n -i 'restart|reboot|recreate|pull|重启|重建|重拉' "${guides[@]}"`，结合全文核对无“仅重启即可恢复”承诺。以旧句“Redis 重启后只需重新拉取镜像并启动即可恢复”及英文对应句作对照，人工判为不通过，记录新旧判定依据。
-- [ ] 用 `rg -n -i 'RDB|AOF|appendonly|INFO persistence' "${guides[@]}"` 核对每篇旧 RDB 在线启用 AOF、验证、再切换的顺序，逐篇记行号。
-- [ ] 用 `rg -n '10001|mega2-data-migrate' "${guides[@]}"` 逐篇确认空目录初始化和已有数据授权迁移的区别。
-- [ ] 下方命令每次在独立子 shell 中执行一份，`i` 依次为 0、1、2、3，启动前用渲染结果逐服务检查 `mega2`、`mega2-data-migrate`、`mega2-snowflake-cutover` 同源绑定。保持首次渲染环境至同次 VER16，核实独占和清理条件后方可启动。
+- [x] 用 `rg -n 'deployment(\.zh)?\.md#' "${guides[@]}"` 列出链接，逐篇解析恢复标题锚点，核验中英文目标与正文语言一致，禁止空结果。
+- [x] `rg -n -i 'restart|reboot|recreate|pull|重启|重建|重拉' "${guides[@]}"`，结合全文核对无“仅重启即可恢复”承诺。以旧句“Redis 重启后只需重新拉取镜像并启动即可恢复”及英文对应句作对照，人工判为不通过，记录新旧判定依据。
+- [x] 用 `rg -n -i 'RDB|AOF|appendonly|INFO persistence' "${guides[@]}"` 核对每篇旧 RDB 在线启用 AOF、验证、再切换的顺序，逐篇记行号。
+- [x] 用 `rg -n '10001|mega2-data-migrate' "${guides[@]}"` 逐篇确认空目录初始化和已有数据授权迁移的区别。
+- [x] 下方命令每次在独立子 shell 中执行一份，`i` 依次为 0、1、2、3，启动前用渲染结果逐服务检查 `mega2`、`mega2-data-migrate`、`mega2-snowflake-cutover` 同源绑定。保持首次渲染环境至同次 VER16，核实独占和清理条件后方可启动。
 
 ```bash
 set -euo pipefail
@@ -15456,16 +15457,16 @@ for spec in sys.argv[2:]:
 }
 check_storage mega2:mega2:/var/lib/mega2 mega2-data-migrate:mega2:/var/lib/mega2 mega2-snowflake-cutover:mega2:/var/lib/mega2
 ```
-- [ ] 在同一环境执行 `check_storage postgres:postgres:/var/lib/postgresql redis:redis:/data rustfs:rustfs:/data` 比对三类原存储挂载。
-- [ ] 实启前按共用夹具契约预检并在本次独占、可丢弃的 Linux Docker 环境登记清理陷阱。全程记录资源归属，按指南初始化空目录， 连续执行以下各项并对每份示例各保留同次运行记录。`timeout 240 docker "${dc[@]}" up -d --wait --wait-timeout 180 postgres redis rustfs rustfs-init`，`docker "${dc[@]}" exec -T rustfs-init /usr/bin/rc ls local/mega2` 确认桶可访问（初始化完成后服务常驻），`run_verified "${dc[@]}" run --no-deps -T mega2-data-migrate`，`run_verified "${dc[@]}" run --no-deps -T mega2-snowflake-cutover` 须零退出。
-- [ ] 在实启同次记录中检查 `docker "${dc[@]}" up -d --no-deps mega2` 的候选身份并验证首次就绪码。 以 `cid=$(docker "${dc[@]}" ps -q mega2)` 和 `test "$(docker inspect -f '{{.Image}}' "$cid")" = "$POST_IMG_ID"` 核验镜像，按本卡 Description 和共用 HTTP 规则探测。
-- [ ] 写入并记录测试对象，`docker "${dc[@]}" stop mega2`，按全局规则停机审计并保留可信上界和 run_id，`docker "${dc[@]}" down`，重复 `timeout 240 docker "${dc[@]}" up -d --wait --wait-timeout 180 postgres redis rustfs rustfs-init`，`docker "${dc[@]}" exec -T rustfs-init /usr/bin/rc ls local/mega2` 后按首次步骤迁移属主，核对新 run_id 与原值不同。 对象写入用 `openssl rand 64 >"$work/expected"`、`docker "${dc[@]}" exec -T rustfs-init /usr/bin/rc pipe "local/mega2/$project" <"$work/expected"`，前后以 `docker "${dc[@]}" exec -T redis redis-cli INFO server` 取唯一非空 `run_id`。
-- [ ] 同次无上界默认割接必须报 `snowflake_history_bound_required`。 执行 `run_verified --expect-history-rejection "${dc[@]}" run --no-deps -T mega2-snowflake-cutover >"$work/no-bound.log" 2>&1` 须返回 0，再以 `grep -Fq snowflake_history_bound_required "$work/no-bound.log"` 核验原因。
-- [ ] 同次 `run_verified "${dc[@]}" run --no-deps -T mega2-snowflake-cutover service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS"` 在时钟越界后成功。
-- [ ] 核对四篇 `--join-snowflake-generation "$GENERATION"` 限制与同代恢复说明。
-- [ ] 同次依首次应用步骤重建并核验恢复就绪码。
-- [ ] 同次逐字节读回测试对象。 执行 `docker "${dc[@]}" exec -T rustfs-init /usr/bin/rc cat "local/mega2/$project" | cmp - "$work/expected"`。
-- [ ] 复查同次命令日志，清理前未销毁原卷，测试结束仅回收归属核实的夹具。
+- [x] 在同一环境执行 `check_storage postgres:postgres:/var/lib/postgresql redis:redis:/data rustfs:rustfs:/data` 比对三类原存储挂载。
+- [x] 实启前按共用夹具契约预检并在本次独占、可丢弃的 Linux Docker 环境登记清理陷阱。全程记录资源归属，按指南初始化空目录， 连续执行以下各项并对每份示例各保留同次运行记录。`timeout 240 docker "${dc[@]}" up -d --wait --wait-timeout 180 postgres redis rustfs rustfs-init`，`docker "${dc[@]}" exec -T rustfs-init /usr/bin/rc ls local/mega2` 确认桶可访问（初始化完成后服务常驻），`run_verified "${dc[@]}" run --no-deps -T mega2-data-migrate`，`run_verified "${dc[@]}" run --no-deps -T mega2-snowflake-cutover` 须零退出。
+- [x] 在实启同次记录中检查 `docker "${dc[@]}" up -d --no-deps mega2` 的候选身份并验证首次就绪码。 以 `cid=$(docker "${dc[@]}" ps -q mega2)` 和 `test "$(docker inspect -f '{{.Image}}' "$cid")" = "$POST_IMG_ID"` 核验镜像，按本卡 Description 和共用 HTTP 规则探测。
+- [x] 写入并记录测试对象，`docker "${dc[@]}" stop mega2`，按全局规则停机审计并保留可信上界和 run_id，`docker "${dc[@]}" down`，重复 `timeout 240 docker "${dc[@]}" up -d --wait --wait-timeout 180 postgres redis rustfs rustfs-init`，`docker "${dc[@]}" exec -T rustfs-init /usr/bin/rc ls local/mega2` 后按首次步骤迁移属主，核对新 run_id 与原值不同。 对象写入用 `openssl rand 64 >"$work/expected"`、`docker "${dc[@]}" exec -T rustfs-init /usr/bin/rc pipe "local/mega2/$project" <"$work/expected"`，前后以 `docker "${dc[@]}" exec -T redis redis-cli INFO server` 取唯一非空 `run_id`。
+- [x] 同次无上界默认割接必须报 `snowflake_history_bound_required`。 执行 `run_verified --expect-history-rejection "${dc[@]}" run --no-deps -T mega2-snowflake-cutover >"$work/no-bound.log" 2>&1` 须返回 0，再以 `grep -Fq snowflake_history_bound_required "$work/no-bound.log"` 核验原因。
+- [x] 同次 `run_verified "${dc[@]}" run --no-deps -T mega2-snowflake-cutover service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS"` 在时钟越界后成功。
+- [x] 核对四篇 `--join-snowflake-generation "$GENERATION"` 限制与同代恢复说明。
+- [x] 同次依首次应用步骤重建并核验恢复就绪码。
+- [x] 同次逐字节读回测试对象。 执行 `docker "${dc[@]}" exec -T rustfs-init /usr/bin/rc cat "local/mega2/$project" | cmp - "$work/expected"`。
+- [x] 复查同次命令日志，清理前未销毁原卷，测试结束仅回收归属核实的夹具。
 
 **Dependencies:** `KRD-52`
 
@@ -34488,6 +34489,16 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-59（2026-12-19 13:17:58 UTC，`CARD_BASE=577da6732e8763fea2a24da76c4151505b99b6dd`）。已核对 KRD-52 父链、签名头与末尾 DCO，回填其 SHA。16 AC 与 VER 逐项核对。V01 四篇唯一 YAML 原字节 SHA-256 均为 637893b9a581f042230b99ef3f9df8c2b9ea5af2d0941957ab5a376f96f52fb2。V02–05 按四条 rg 原命令逐篇复核，恢复、AOF、两个平台步骤共四个同语种锚点分别解析到现有标题。旧句“Redis 重启后只需重新拉取镜像并启动即可恢复”和“After Redis restarts, just pull the image and start it again”均判拒绝，未核查 run_id 和上界。新文区分首次、只重启应用、down 后重建、Redis 换代和旧库升级。剩余拉取为首次下载与 OCI 操作，配置生效提示不承诺历史恢复。quick-start.zh.md 与 quick-start.md 第 383 行、recipes.zh.md 与 recipes.md 第 303 行均要求先在线启 AOF、检查重写和写入状态再切换。两版快速开始第 352–357 行、两版示例第 272–277 行区分空目录初始化和离线备份迁移，避免递归改属主。V13 分别见 393、313 行，逐项比对部署指南的同审计、原上界、原代号、未发号、无租约和各槽上界不变条件。
+V06–16 实启同次连续验收。沿用同一受控 Bash、Linux Docker 引擎（OrbStack，macOS 客户端）、原 KRD32 pin，各篇独占随机项目，未修改提取结果。初次准备修正 macOS 临时目录路径规范化检查。前轮 macOS 共享目录不能代表原生权限，最终绑定源改为此 Linux Docker 主机原生 Btrfs。底层为本次私有标签空卷提供的临时工作目录，经 OrbStack 的文件视图验证两侧 dev、inode、UID 和 GID 相同。mktemp 在该目录中建独立子目录，cp -X 不复制宿主扩展属性，cmp 核对 YAML 原字节。六服务渲染均核对为指定 bind，常驻服务另核对实际挂载，未替换文档内容。渲染的应用、迁移、割接同源，PG、Redis、RustFS 三类挂载一致。启动前核对项目、标签、端口与归属，使用指定 240 秒命令及 180 秒就绪上限，核对桶、迁移、默认割接、应用镜像和回执。使用根模板固定端口，逐次检查 PG 注册地址和端口。
+先前无固定 IP 的草稿前两篇通过，第三篇 V11 返回 snowflake_migration_failed。12:08–12:14 UTC 按 ER-10 最多五次合计 30 分钟内排查，补测主机网络两端口均通仍复现。独立仅数据库迁移确认注册主 schema 校验失败，核对 mst2_route_scope_valid 及实际注册表，容器重建后同网段但地址不同。诊断短任务因清理陷阱内另调命令遗留停止容器，外层严检拒绝清理。已复核原完整 ID、标签、项目、命令和镜像后单独回收，再按记录清理项目。为满足 V10–15 在指南覆盖内固定 PG 地址，增加路由冲突、旧库原地址核验与不可复用即停机提示，按 KRD-34 冷启动证据沿用安装器 120 秒 PG 宽限期。未改产品模板、脚本、超时断言或注册表。
+修正后完整重跑。写入 64 字节随机对象，停止应用、确认无写者或租约、SAVE 及 RDB 校验，四类目录停机快照核对。仅对本次全程可追溯的新夹具，取四方时钟及 64 槽预留上界最大值再加 3000 毫秒。down 不带删卷选项。重建后 PG 注册身份保持，Redis run_id 改变，高水位不变。无上界退出 1 并精确命中 snowflake_history_bound_required，再查四方时钟均越界，显式恢复核对新代、当前 run_id、每槽上界、v2 标志及回执。按中英快速开始、中英示例顺序，首次和恢复后就绪均 200，各耗时 6/3、6/3、5/3、5/2 秒，四次 cmp 原对象相同。各轮核查归属与命令日志，无删除保留卷操作，按登记的 ID 及目录标记仅回收本轮资源，复扫无残留。双语结构、链接、fmt、clippy 通过。
+补证 Linux 目录权限。核对本机 PostgreSQL 18.7 Alpine 镜像中 postgres 为 70:70，PGDATA 为 /var/lib/postgresql/18/docker，入口仅调整下级目录。Redis 8.10.1 Alpine 用户为 999:1000，入口检查权限。四轮分别验证旧的 0700 异主目录中 UID 70 无法进入。按指南以绑定根的临时 root 进程执行等效 chown，核对 PG、Redis、RustFS、mega2 各自数值 UID/GID，再以对应用户实际写入、读回和删除探针文件，全通过。一次性工作卷核验标签、无引用及目录为空后已删除并复扫。覆盖限制动态 IP 池，具名卷也提示 PG 原地址前提。四篇使用有界就绪轮询，快速开始另补未知系统拒绝。
+最后两处文字调整限于快速开始未知平台返回非零而不退出终端、中文重建明确仅执行依赖启动和属主迁移。以假命令补验两语言在 Darwin、Linux 及未知平台的分派，6 项均通过。重新运行提取与人工查验，四份示例和上述实启留样 cmp 完全相同。再补两平台各四份 config，六个绑定、IPAM、固定地址和 PG 宽限期均通过。macOS 模板叠加持久化示例只作渲染，实启使用卡定的 Linux 模板和上述 Linux VM 引擎，无物理主机泛化。PG 地址约束同样影响具名卷和 Pod 重建，需作为 KRD-77 容器兼容性与 KRD-17 发布风险披露，部署指南及代码层的长期处理登记后续独立维护，本卡未改模板和授权谓词。
+最终同代加入说明补明 Redis 实例、run_id、逻辑库、代号不变且本代从未领取租约，中文统一使用原有子网。复核四份原样 YAML、同语种链接及 8 组渲染、两语言平台选择、fmt 和 clippy 均通过。
+Codex 具名处置 ER-05。首审 FAIL（P1=1、P2=4，SHA-256 75a9c8c99c3afcde2e8a24de2ebad289c00fe70bce13748eda846a2fbc86cd03），按 Linux 真实权限修正并重新实启，补上 PG 地址约束、动态地址池、有界就绪和平台兜底。二审 PASS（P2=4，SHA-256 1250e68669c85bd2d34ad0b89a5938df9aa0c401e3184a245a390949afb6b488），修正未知平台终端退出及重建措辞，补测 macOS 渲染。三审 PASS（P2=3，SHA-256 f438ab5f5d9b34ac593b0d4c2dc5d4b82ccd68afbdb80d15d89e73936182713f），补齐同代加入和原有子网说明。
+终审三项 P2 由 Codex 接受并登记。① 仅重启应用时沿用当前镜像摘要及 MEGA2_PULL_POLICY=never，防止默认 always 隐式升级。本次均固定 KRD-32 镜像。② 旧库通过应用连接的同一 PG 端点执行 SELECT inet_server_addr()::text, inet_server_port()，核对 mst2_metadata_namespace 注册的实际服务地址和端口，勿以宿主机映射端口或 DNS 名替代。③ KRD-77 容器兼容性与 KRD-17 发布风险必须复核并披露该限制。命名卷或 Kubernetes Pod 重建也可能改变 PG 地址，原库保留注册端点。部署指南的扩展说明和存储层地址迁移方案留给独立维护，当前未改变身份约束。 本卡 SHA 由后续提交回填。
+
 KRD-52（2026-12-19 11:55:59 UTC，`CARD_BASE=c748981492d4dd1fca3fa73a5592f59a020452e3`）。已核对 KRD-51 父链、签名头与末尾 DCO，回填其 SHA。逐项核对 18 AC 和 14 VER。前两项部署说明原脚本分别得到 KRD52_DEPLOY_DOC_EN_OK 与 KRD52_DEPLOY_DOC_ZH_OK，明确 Linux host、共享环境锚点与引用，OrbStack 必须与 postgres、redis 共享网络。四组文档负控原脚本通过，分别验证缺锚点、缺共享网络、错平台及否定与排除共享网络，含合法表述对照。四模板分别取得 SOURCE_OK 与 GUIDES_OK，核对主服务和一次性任务的共享引用及零历史命令。经校验的 pins.sh 对两个平台分别核对两份指南，四项通过。14 个编号依次比对。文档结构、相对链接、四处平台章节锚点及双仓账本已核验，nightly fmt 和全目标全特性 clippy 通过。
 落实 KRD-53、KRD-27 与 KRD-34 评审处置。两语言同步说明安装器在移除旧网关前拒绝缺任务模板，全新库触发割接，外部恢复后仅可在满足同代条件时以相同上界和代号登记回执，沿用项目及有序覆盖文件。按实际冷启动现象补充分步启动 PG 和保留数据卷的排查方法，预签名主机与容器内 SDK 端点按平台区分，旧卷操作改指向同页升级步骤。无代码或配置改动。
 同时核对 KRD-64 的双语移交。补明所有通用命令的项目、配置前提，统一规范化后不同别名改变身份的措辞，区分常规卷迁移与显式割接。改后全部 14 条原命令及结构与链接检查、fmt、clippy 重新通过。
@@ -35007,8 +35018,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-46` | `in-progress` / `locally-accepted` | `a60115f2dd9ba3d21a5f515e613147cc587d1427` | PASS (exit=0): checks 20/20; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:573f14ccd78ca13cec8e670d0c195f7901ee1984b355db212067663aa4446b29 | `N/A` | 继承 `KRD-17` |
 | `KRD-50` | `in-progress` / `locally-accepted` | `0a06ecee60da0fed5dfa4cb1225b0d18cd6781c1` | PASS (exit=0): checks 18/18; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:986c9072c244b2f53a720c325efed0346ea66fc9ddb061e855d264803b88ac45 | `N/A` | 继承 `KRD-17` |
 | `KRD-51` | `in-progress` / `locally-accepted` | `c748981492d4dd1fca3fa73a5592f59a020452e3` | PASS (exit=0): checks 18/18; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:a145bd00781f6bca61663c038533e5716a4291e4e7e966eb54f4f0da01301aae | `N/A` | 继承 `KRD-17` |
-| `KRD-52` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 14/14; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:45af779f3a06a6e183037b287ad726c0ef83a12084e13648cc00858d0ef2daa8 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-59` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-52` | `in-progress` / `locally-accepted` | `577da6732e8763fea2a24da76c4151505b99b6dd` | PASS (exit=0): checks 14/14; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:45af779f3a06a6e183037b287ad726c0ef83a12084e13648cc00858d0ef2daa8 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
+| `KRD-59` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 16/16; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:9a8de0a8de3fc110b036d5bcc09b172bb76e8557f623a6402c3e5ca6f642cf6c | PASS (exit=0): docs/quick-start.md; docs/quick-start.zh.md; docs/recipes.md; docs/recipes.zh.md | 继承 `KRD-17` |
 | `KRD-19` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-44` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-28` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
