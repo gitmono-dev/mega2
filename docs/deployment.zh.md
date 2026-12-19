@@ -79,9 +79,11 @@ docker compose -f <文件> down      # 具名卷保留数据；down -v 清空
 
 完整的 mega2 + [MegaUI](https://github.com/gitmono-dev/megaui) 工作区改用 [`macos-orbstack-megaui-compose.yml`](../macos-orbstack-megaui-compose.yml) 或 [`linux-megaui-compose.yml`](../linux-megaui-compose.yml)。原 storage-only 文件保持不变；新文件将 mega2 运行在 `review` 模式（`config-review.toml`，启用 Change List），增加 `megaui-next`、`megaui-collab` 与 `website-db-init`，并在共享 PostgreSQL 实例上分别创建 `mega2` 和 `megaui` 数据库。两种栈都以 `pull_policy: always` 从 Docker Hub 拉取发布镜像：mega2 默认使用 `genedna/mega2:latest`，MegaUI 使用 `genedna/megaui:latest`、`genedna/megaui-db-init:latest` 与 `genedna/megaui-collab:latest`。在 mega2 仓库根目录运行 `docker compose -f <文件> up -d --wait`。Web 地址为 `http://127.0.0.1:7001/en/signin`，mega2 API 为 `http://127.0.0.1:9000`，协作服务为 `http://127.0.0.1:7002`。
 
-直接使用 `linux-megaui-compose.yml` 时，请配套使用同版本的三个 MegaUI 镜像。`website-db-init` 运行 `node --import tsx /app/packages/database/src/migrate-locked.ts`，先通过 `DATABASE_ADMIN_URL` 连接 `postgres` 并在锁内按需建库，再通过 `DATABASE_URL` 连接 `megaui` 并持锁执行迁移。初始化成功后才会启动协作服务。
+直接使用 `linux-megaui-compose.yml` 或 `macos-orbstack-megaui-compose.yml` 时，请选用同一次双仓发布的模板、mega2 和全部三个 MegaUI 镜像。镜像尚未发布齐全时，继续使用上一稳定版本的整套文件和镜像。`website-db-init` 运行 `node --import tsx /app/packages/database/src/migrate-locked.ts`，先通过 `DATABASE_ADMIN_URL` 连接 `postgres` 并在锁内按需建库，再通过 `DATABASE_URL` 连接 `megaui` 并持锁执行迁移。初始化成功后才会启动协作服务。
 
-Linux 使用主机网络。协作服务通过 `MEGA_COLLAB_AUTHZ_URL=http://127.0.0.1:7001/api/internal/collab/access` 向网站核验文档权限，无需开启开发绕过开关。网站在运行时从 `MEGA_COLLAB_BROWSER_URL=ws://127.0.0.1:7002` 读取浏览器连接地址。只有网站和协作服务共享 `MEGA_COLLAB_INTERNAL_TOKEN`。该值也用于签发协作票据。默认值公开，即使只监听回环地址也不能保证票据可信。首次启动前请通过环境变量设置私密随机值，后续每次运行 Compose 时保持一致。轮换时同步重建这两个服务。勿传给浏览器或发布渲染后的配置。
+两个模板都关闭了开发绕过开关。协作服务通过 `MEGA_COLLAB_AUTHZ_URL` 向网站核验文档权限。Linux 使用主机网络，地址为 `http://127.0.0.1:7001/api/internal/collab/access`。OrbStack 通过 Compose 服务名访问 `http://megaui-next:7001/api/internal/collab/access`。
+
+两种环境下，网站在运行时从 `MEGA_COLLAB_BROWSER_URL=ws://127.0.0.1:7002` 读取浏览器连接地址。只有网站和协作服务共享 `MEGA_COLLAB_INTERNAL_TOKEN`。该值也用于签发协作票据。默认值公开，即使只监听回环地址也不能保证票据可信。首次启动前请通过环境变量设置私密随机值，后续每次运行 Compose 时保持一致。轮换时同步重建这两个服务。勿传给浏览器或发布渲染后的配置。
 
 **双仓协同发布：** mega2 与 MegaUI 必须发布同一稳定版本。两个仓库都要存在同名 tag，且最新 `main` CI 均为 `success`；任一仓库缺少同名 tag、CI 运行中或失败时，`.github/workflows/docker.yml` 会阻止镜像发布。同一个 tag（含次版本通道与 `latest`）会发布到 `genedna/mega2`、`genedna/megaui`、`genedna/megaui-db-init` 与 `genedna/megaui-collab`。
 

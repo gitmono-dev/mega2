@@ -1,8 +1,8 @@
 # mega2 + MegaUI local evaluation stack — macOS with OrbStack.
 #
 # This is the full-stack counterpart of macos-orbstack-storage-only-compose.yml
-# (storage-only). OrbStack resolves `mega2-rustfs.orb.local` on the host and
-# inside containers, so artifact presigned URLs work in both places.
+# (storage-only). Containers use rustfs:9000 internally. Host clients use
+# mega2-rustfs.orb.local:9000 for presigned URLs via OrbStack DNS.
 #
 # Start with Docker Compose v2:
 #   docker compose -f macos-orbstack-megaui-compose.yml up -d --wait
@@ -18,9 +18,10 @@
 #   MegaUI Web:      http://127.0.0.1:7001/en/signin
 #   Collab health:   http://127.0.0.1:7002/health
 #
-# Local-only anonymous Git HTTP and development collab access. Do not expose
-# these ports publicly. Use a proper authentication configuration for a shared
-# deployment.
+# Local evaluation only. Keep anonymous Git HTTP private. The website checks
+# document access for collaboration. The default ticket signing key is public.
+# Set MEGA_COLLAB_INTERNAL_TOKEN to a private random value and keep it stable
+# across Compose commands. Use the installer for authenticated sharing.
 name: mega2-megaui-macos
 
 # Defaults for the installer when sharing this host over HTTPS.
@@ -184,23 +185,7 @@ services:
       DATABASE_URL: postgresql://mega2:mega2_local_password@postgres:5432/megaui
       DATABASE_ADMIN_URL: postgresql://mega2:mega2_local_password@postgres:5432/postgres
     working_dir: /app
-    command:
-      - /bin/sh
-      - -ec
-      - |
-        node -e "
-        const { createRequire } = require('module');
-        const requireFromDb = createRequire('/app/packages/database/package.json');
-        const { Client } = requireFromDb('pg');
-        (async () => {
-          const admin = new Client({ connectionString: process.env.DATABASE_ADMIN_URL });
-          await admin.connect();
-          const { rowCount } = await admin.query(\"SELECT 1 FROM pg_database WHERE datname = 'megaui'\");
-          if (rowCount === 0) await admin.query('CREATE DATABASE megaui');
-          await admin.end();
-        })().catch((error) => { console.error(error); process.exit(1); });
-        "
-        cd /app/packages/database && pnpm exec drizzle-kit migrate
+    command: ["node", "--import", "tsx", "/app/packages/database/src/migrate-locked.ts"]
 
   megaui-collab:
     image: ${MEGAUI_COLLAB_IMAGE:-genedna/megaui-collab:latest}
@@ -212,8 +197,8 @@ services:
       MEGA_COLLAB_PORT: "7002"
       MEGA_COLLAB_BIND: 0.0.0.0
       MEGA_COLLAB_QUIET: "1"
-      MEGA_COLLAB_INTERNAL_TOKEN: mega2-local-collab-token
-      MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED: "1"
+      MEGA_COLLAB_INTERNAL_TOKEN: ${MEGA_COLLAB_INTERNAL_TOKEN:-mega2-local-collab-token}
+      MEGA_COLLAB_AUTHZ_URL: http://megaui-next:7001/api/internal/collab/access
     ports:
       - "127.0.0.1:7002:7002"
     healthcheck:
@@ -256,8 +241,8 @@ services:
       S3_PUBLIC_URL: http://mega2-rustfs.orb.local:9000/mega2
       S3_FORCE_PATH_STYLE: "true"
       MEGA_COLLAB_INTERNAL_URL: http://megaui-collab:7002
-      MEGA_COLLAB_INTERNAL_TOKEN: mega2-local-collab-token
-      NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL: ws://127.0.0.1:7002
+      MEGA_COLLAB_INTERNAL_TOKEN: ${MEGA_COLLAB_INTERNAL_TOKEN:-mega2-local-collab-token}
+      MEGA_COLLAB_BROWSER_URL: ws://127.0.0.1:7002
       PORT: "7001"
       HOSTNAME: 0.0.0.0
     ports:

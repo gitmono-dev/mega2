@@ -85,7 +85,7 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-19 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-44 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
@@ -100,6 +100,7 @@
 | `2026-12-17 22:56:59 UTC` | R67 双审修订（`v0.68`） | KRD-31 拆出 KRD-65 配置校验，KRD-61、62 分别拆出 KRD-66、67 命令行。修正交接与发布复核、测试矩阵、依赖、分组、风险、手册及账本。 | KRD-31 → 65，61 → 66，62 → 67 | 双仓计划与五份账本 |
 | `2026-12-17 22:36:15 UTC` | R66 双审修订（`v0.67`） | KRD-31 分拆为自动登记、显式确认、停机恢复、同代加入、操作手册。KRD-17 校验封签后治理链和真实 KUI-12，三方对照原外部摘要。 | KRD-31 → 61..64 | 两计划与五账本，保留已签名成员 |
 | `2026-12-17 22:16:38 UTC` | KRD-56 后 ER-03 复核修订（`v0.66`） | KRD-31 同一命令的参数与配置传递补入分发文件，核对已封签 KUI-28 之后的纯计划签名续接。 | 60 + 37 卡不变 | 双仓 M0 和五份账本 |
+| `2026-12-19 13:46:01 UTC` | KRD-44 本地验收 | OrbStack 根 Compose 模板 megaui 协作环境与 migrate-locked.ts 对齐。 | KRD-44 | 实施证据、状态与索引 |
 | `2026-12-19 13:37:30 UTC` | KRD-19 本地验收 | Linux 根 Compose 模板 megaui 协作环境与 migrate-locked.ts 对齐。 | KRD-19 | 实施证据、状态与索引 |
 | `2026-12-19 13:17:58 UTC` | KRD-59 本地验收 | 持久化指南冷启动及停机恢复。 | KRD-59 | 实施证据、状态与索引 |
 | `2026-12-19 11:55:59 UTC` | KRD-52 本地验收 | Linux/OrbStack 四模板割接与 `&mega2-env` 锚点双语部署文档同步。 | KRD-52 | 实施证据、状态与索引 |
@@ -15716,7 +15717,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** **自 `KRD-19` 拆出（G-03 单模板单谓词拆分）。** 对齐 [`macos-orbstack-megaui-compose.yml`](../../macos-orbstack-megaui-compose.yml)（`self-contained: yes`）：去掉 `MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED`，为 `megaui-collab` 设置 `MEGA_COLLAB_AUTHZ_URL` 与 `MEGA_COLLAB_INTERNAL_TOKEN`，为 `megaui-next` 设置运行时 `MEGA_COLLAB_BROWSER_URL`，并将 `website-db-init` 切换为 `node --import tsx /app/packages/database/src/migrate-locked.ts`（分别传入 `DATABASE_ADMIN_URL` 与 `DATABASE_URL`，去掉内联建库 SQL 竞态）。`./deploy-local.sh` 仅执行非回归自测（不修改核心实现），不在此卡运行房间冒烟，不交付 `DEP-KRD-05`。
 
@@ -15730,17 +15731,17 @@ PY
 
 **Acceptance criteria:**
 
-- [ ] `macos-orbstack-megaui-compose.yml` 不再包含 `MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED`
-- [ ] `macos-orbstack-megaui-compose.yml` 的 `megaui-collab` 设置 `MEGA_COLLAB_AUTHZ_URL`
-- [ ] `macos-orbstack-megaui-compose.yml` 的 `megaui-collab` 设置 `MEGA_COLLAB_INTERNAL_TOKEN`
-- [ ] `macos-orbstack-megaui-compose.yml` 的 `megaui-next` 设置运行时 `MEGA_COLLAB_BROWSER_URL`
-- [ ] `macos-orbstack-megaui-compose.yml` 的 `website-db-init` 命令使用 `node --import tsx /app/packages/database/src/migrate-locked.ts`
-- [ ] `macos-orbstack-megaui-compose.yml` 的 `website-db-init` 传入 `DATABASE_ADMIN_URL`
-- [ ] `macos-orbstack-megaui-compose.yml` 的 `website-db-init` 传入 `DATABASE_URL`
+- [x] `macos-orbstack-megaui-compose.yml` 不再包含 `MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED`
+- [x] `macos-orbstack-megaui-compose.yml` 的 `megaui-collab` 设置 `MEGA_COLLAB_AUTHZ_URL`
+- [x] `macos-orbstack-megaui-compose.yml` 的 `megaui-collab` 设置 `MEGA_COLLAB_INTERNAL_TOKEN`
+- [x] `macos-orbstack-megaui-compose.yml` 的 `megaui-next` 设置运行时 `MEGA_COLLAB_BROWSER_URL`
+- [x] `macos-orbstack-megaui-compose.yml` 的 `website-db-init` 命令使用 `node --import tsx /app/packages/database/src/migrate-locked.ts`
+- [x] `macos-orbstack-megaui-compose.yml` 的 `website-db-init` 传入 `DATABASE_ADMIN_URL`
+- [x] `macos-orbstack-megaui-compose.yml` 的 `website-db-init` 传入 `DATABASE_URL`
 
 **Verification:**
 
-- [ ] 渲染 `macos-orbstack-megaui-compose.yml` 校验 `已删除 MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED`：
+- [x] 渲染 `macos-orbstack-megaui-compose.yml` 校验 `已删除 MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED`：
 
 ```bash
 set -euo pipefail
@@ -15762,7 +15763,7 @@ print("KRD44_NO_DEV_OK")
 PY
 ```
 
-- [ ] 渲染 `macos-orbstack-megaui-compose.yml` 校验 `megaui-collab 设置 MEGA_COLLAB_AUTHZ_URL`：
+- [x] 渲染 `macos-orbstack-megaui-compose.yml` 校验 `megaui-collab 设置 MEGA_COLLAB_AUTHZ_URL`：
 
 ```bash
 set -euo pipefail
@@ -15783,7 +15784,7 @@ print("KRD44_AUTHZ_OK")
 PY
 ```
 
-- [ ] 渲染 `macos-orbstack-megaui-compose.yml` 校验 `megaui-collab 设置 MEGA_COLLAB_INTERNAL_TOKEN`：
+- [x] 渲染 `macos-orbstack-megaui-compose.yml` 校验 `megaui-collab 设置 MEGA_COLLAB_INTERNAL_TOKEN`：
 
 ```bash
 set -euo pipefail
@@ -15804,7 +15805,7 @@ print("KRD44_TOKEN_OK")
 PY
 ```
 
-- [ ] 渲染 `macos-orbstack-megaui-compose.yml` 校验 `megaui-next 设置 MEGA_COLLAB_BROWSER_URL`：
+- [x] 渲染 `macos-orbstack-megaui-compose.yml` 校验 `megaui-next 设置 MEGA_COLLAB_BROWSER_URL`：
 
 ```bash
 set -euo pipefail
@@ -15825,7 +15826,7 @@ print("KRD44_BROWSER_OK")
 PY
 ```
 
-- [ ] 渲染 `macos-orbstack-megaui-compose.yml` 校验 `website-db-init 使用 migrate-locked.ts 命令`：
+- [x] 渲染 `macos-orbstack-megaui-compose.yml` 校验 `website-db-init 使用 migrate-locked.ts 命令`：
 
 ```bash
 set -euo pipefail
@@ -15848,7 +15849,7 @@ print("KRD44_DBINIT_CMD_OK")
 PY
 ```
 
-- [ ] 渲染 `macos-orbstack-megaui-compose.yml` 校验 `website-db-init 传入 DATABASE_ADMIN_URL`：
+- [x] 渲染 `macos-orbstack-megaui-compose.yml` 校验 `website-db-init 传入 DATABASE_ADMIN_URL`：
 
 ```bash
 set -euo pipefail
@@ -15869,7 +15870,7 @@ print("KRD44_ADMIN_DSN_OK")
 PY
 ```
 
-- [ ] 渲染 `macos-orbstack-megaui-compose.yml` 校验 `website-db-init 传入 DATABASE_URL`：
+- [x] 渲染 `macos-orbstack-megaui-compose.yml` 校验 `website-db-init 传入 DATABASE_URL`：
 
 ```bash
 set -euo pipefail
@@ -34490,6 +34491,11 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-44（2026-12-19 13:46:01 UTC，`CARD_BASE=7ecb9bdb792a1373641b58231378b9d2f35028b3`）。已核对 KRD-19 父链、签名头与末尾 DCO，回填其 SHA。Libra 0.30.808。DEP-KRD-04 两计划仍未启动。复核 KRD-32 镜像与输入一致，KUI 对端工作树清洁。逐项按卡面运行 7 条独立 Compose 渲染与 PyYAML 断言，全部通过。另用默认值和进程内生成的随机值两次核对，仅网站与协作服务同值持有内部令牌，鉴权目标与浏览器端口、迁移 argv、工作目录、两个数据库目标与启动依赖精确匹配。直接模板的公开回退值仅限可信单用户本机，按指南私密覆盖，共享模式由安装器使用独立密钥。未输出令牌。
+核对对端 apps/web/Dockerfile 的 db-init 命令、packages/database/src/migrate-locked.ts 两段锁、apps/web 的运行时布局与 apps/collab-server 的访问校验。未修改安装器或对端，未运行房间冒烟，不交付 DEP-KRD-05。移除外层 COMPOSE_PROJECT_NAME 干扰后，./deploy-local.sh --self-test-gateway、./deploy-local.sh --self-test、python3 -B -m unittest discover -s scripts/tests -p test_deploy_local_wizard.py 均退出零，向导 27 项通过。nightly fmt、全目标全特性 clippy 拒绝警告、双语部署指南与计划链接检查通过。无集群启动。
+另通过 bash tests/k8s_installer_templates.sh 实际模板非默认端口改写。OrbStack 使用 megaui-next:7001 内网地址核验，浏览器使用宿主回环 7002。同步修正 KRD-34 所登记头部注释，容器用 rustfs:9000，宿主预签名用 OrbStack DNS。指南提示固定同一双仓发布模板和全套镜像，私密覆盖签名密钥。旧安装测试手册与回环自动生成密钥的独立维护沿用 KRD-19 记录。
+Codex 具名处置 P2-1。补记上述精确断言的 Python 脚本 SHA-256 b34592558cc5b96bf56adfcc49a4a4651755bbb2dfc1accbd226dbdd1f088718，python3 render.py KRD-44 重跑输出 PAIR_OK x2。tests/k8s_installer_templates.sh 亦覆盖 OrbStack 真实模板改端口后鉴权 URL 的服务名前缀。此卡不以静态验证代替后续 KRD-30/36 桥接实启，KRD-16/17 复核根模板与镜像版本风险。 本卡 SHA 由后续提交回填。
+
 KRD-19（2026-12-19 13:37:30 UTC，`CARD_BASE=ca0d0263ba12a2c1dd27ff8fc2c51b348e98a3ac`）。已核对 KRD-59 父链、签名头与末尾 DCO，回填其 SHA。Libra 0.30.808。DEP-KRD-04 两计划仍未启动。复核 KRD-32 镜像与输入一致，KUI 对端工作树清洁。逐项按卡面运行 7 条独立 Compose 渲染与 PyYAML 断言，全部通过。另用默认值和进程内生成的随机值两次核对，仅网站与协作服务同值持有内部令牌，鉴权目标与浏览器端口、迁移 argv、工作目录、两个数据库目标与启动依赖精确匹配。直接模板的公开回退值仅限可信单用户本机，按指南私密覆盖，共享模式由安装器使用独立密钥。未输出令牌。
 核对对端 apps/web/Dockerfile 的 db-init 命令、packages/database/src/migrate-locked.ts 两段锁、apps/web 的运行时布局与 apps/collab-server 的访问校验。未修改安装器或对端，未运行房间冒烟，不交付 DEP-KRD-05。移除外层 COMPOSE_PROJECT_NAME 干扰后，./deploy-local.sh --self-test-gateway、./deploy-local.sh --self-test、python3 -B -m unittest discover -s scripts/tests -p test_deploy_local_wizard.py 均退出零，向导 27 项通过。nightly fmt、全目标全特性 clippy 拒绝警告、双语部署指南与计划链接检查通过。无集群启动。
 首次 installer 自测拒绝外层预设 IT 项目名覆盖模板 name。保留原断言，在独立自测中取消继承该变量后从首项重跑通过。Linux 用 host 网络下的回环地址，与对端 Web 7001、协作 7002 一致。
@@ -35027,8 +35033,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-51` | `in-progress` / `locally-accepted` | `c748981492d4dd1fca3fa73a5592f59a020452e3` | PASS (exit=0): checks 18/18; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:a145bd00781f6bca61663c038533e5716a4291e4e7e966eb54f4f0da01301aae | `N/A` | 继承 `KRD-17` |
 | `KRD-52` | `in-progress` / `locally-accepted` | `577da6732e8763fea2a24da76c4151505b99b6dd` | PASS (exit=0): checks 14/14; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:45af779f3a06a6e183037b287ad726c0ef83a12084e13648cc00858d0ef2daa8 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-59` | `in-progress` / `locally-accepted` | `ca0d0263ba12a2c1dd27ff8fc2c51b348e98a3ac` | PASS (exit=0): checks 16/16; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:9a8de0a8de3fc110b036d5bcc09b172bb76e8557f623a6402c3e5ca6f642cf6c | PASS (exit=0): docs/quick-start.md; docs/quick-start.zh.md; docs/recipes.md; docs/recipes.zh.md | 继承 `KRD-17` |
-| `KRD-19` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 7/7; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:8175fd88cd34f08f2f2532446b8d7db0edc81765e477fead5333a0437f0f12b8 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-44` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-19` | `in-progress` / `locally-accepted` | `7ecb9bdb792a1373641b58231378b9d2f35028b3` | PASS (exit=0): checks 7/7; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:8175fd88cd34f08f2f2532446b8d7db0edc81765e477fead5333a0437f0f12b8 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
+| `KRD-44` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 7/7; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:005a70f483e38e7d248b1fff3c2f01b255e3f694a57b403a456cebf90d177f04 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-28` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-45` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-48` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
