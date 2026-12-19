@@ -85,7 +85,7 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-43 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-47 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
@@ -100,6 +100,7 @@
 | `2026-12-17 22:56:59 UTC` | R67 双审修订（`v0.68`） | KRD-31 拆出 KRD-65 配置校验，KRD-61、62 分别拆出 KRD-66、67 命令行。修正交接与发布复核、测试矩阵、依赖、分组、风险、手册及账本。 | KRD-31 → 65，61 → 66，62 → 67 | 双仓计划与五份账本 |
 | `2026-12-17 22:36:15 UTC` | R66 双审修订（`v0.67`） | KRD-31 分拆为自动登记、显式确认、停机恢复、同代加入、操作手册。KRD-17 校验封签后治理链和真实 KUI-12，三方对照原外部摘要。 | KRD-31 → 61..64 | 两计划与五账本，保留已签名成员 |
 | `2026-12-17 22:16:38 UTC` | KRD-56 后 ER-03 复核修订（`v0.66`） | KRD-31 同一命令的参数与配置传递补入分发文件，核对已封签 KUI-28 之后的纯计划签名续接。 | 60 + 37 卡不变 | 双仓 M0 和五份账本 |
+| `2026-12-19 03:37:10 UTC` | KRD-47 本地验收 | Compose 清理归属、引擎生成打标卷与预存外部资源碰撞安全套件。 | KRD-47 | 实施证据、状态与索引 |
 | `2026-12-19 03:25:23 UTC` | KRD-43 本地验收 | 测试 Compose `mega2-data-migrate` 卷属主迁移契约。 | KRD-43 | 实施证据、状态与索引 |
 | `2026-12-19 03:12:00 UTC` | KRD-25 本地验收 | `linux-megaui-compose.yml` 旧 Root 卷迁移、host 同端点 cutover 与升级读回。 | KRD-25 | 实施证据、状态与索引 |
 | `2026-12-19 02:47:07 UTC` | KRD-32 本地验收 | Vault 符号链接只读预检、双语文档与 kubelet 双层符号链接正负控。 | KRD-32 | 实施证据、状态与索引 |
@@ -7925,7 +7926,7 @@ if shared(bad):sys.exit("wrong volume accepted")'
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** **自 `KRD-43` 拆出（闭环 `M8-01` P0、`M8-P2-3`、`M8-04` 与 `O-3` 清理归属与碰撞安全负控制）。** 针对全部 Docker / Compose 验证脚本固化所有权安全与碰撞隔离契约：① 哨兵卷一律使用 **`KEEP_VOL=$(docker volume create --label "krd47.owner=${RUN_ID}")`** 由引擎生成匿名唯一卷（严禁固定命名卷 + 布尔标记），并在清理时严格核对 `krd47.owner=${RUN_ID}` 标签后方可执行 `docker volume rm`，确保预存未打标外部卷在容器创建失败（exit `31` / 非零）时 **100% 完好幸存（`M8-01`）**；② 外层对 `RETAINED_PROJ` 的五项 `test -z` 预检全部先于 `RETAINED_VOL_OWNED=1` 与 `up --no-start` 执行，且清零 PG SQL 双引号转义为 `\"$KEEP_DB\"`；③ 仅有保留卷（Collision B）在移除 `$RETAINED_CTR_ID` 后同步移除 `$RETAINED_PROJ` 网络并同时断言 `0` 容器与 `0` 网络，使保留卷成为唯一碰撞触发源；④ 新增显式预存容器阻止 `COMPOSE_OWNED=1`（`M8-P2-3`）、Redis 哨兵保留及部分启动仅清自有资源验证（零生产源码改动）。 数据库预留冲突和仅卷冲突必须分别执行与升级脚本共用的 `fixture_database`、`claim_compose`，只有正式拒绝分支可返回 32、35。
 
@@ -7939,25 +7940,25 @@ if shared(bad):sys.exit("wrong volume accepted")'
 
 **Acceptance criteria:**
 
-- [ ] 归属卷名由 Docker 引擎生成。
-- [ ] 释放前核对 `krd47.owner` 与本轮随机值匹配。
-- [ ] 容器创建失败后预存外部卷完好。
-- [ ] 建库碰撞后保留原库。
-- [ ] 建库碰撞后保留原容器。
-- [ ] 建库碰撞后保留原卷。
-- [ ] 建库碰撞后原 Redis 哨兵键值不变。
-- [ ] 预存容器碰撞时保留原容器。
-- [ ] 预存容器碰撞时保留原卷。
-- [ ] 预存容器碰撞时原 Redis 哨兵键值不变。
-- [ ] inspect 传输错误时无 create 调用。
-- [ ] inspect 传输错误时无 rm 调用。
-- [ ] 只有保留卷时不会取得清理权。
-- [ ] 部分启动负控必须在实际取得本轮容器与其挂载卷后命中指定故障。
-- [ ] 部分启动失败后本轮容器数为零。
-- [ ] 部分启动失败后本轮网络数为零。
-- [ ] 部分启动失败后本轮卷数为零。
-- [ ] 部分启动失败后保留兄弟哨兵卷。
-- [ ] 部分启动失败后兄弟 Redis 哨兵键值不变。
+- [x] 归属卷名由 Docker 引擎生成。
+- [x] 释放前核对 `krd47.owner` 与本轮随机值匹配。
+- [x] 容器创建失败后预存外部卷完好。
+- [x] 建库碰撞后保留原库。
+- [x] 建库碰撞后保留原容器。
+- [x] 建库碰撞后保留原卷。
+- [x] 建库碰撞后原 Redis 哨兵键值不变。
+- [x] 预存容器碰撞时保留原容器。
+- [x] 预存容器碰撞时保留原卷。
+- [x] 预存容器碰撞时原 Redis 哨兵键值不变。
+- [x] inspect 传输错误时无 create 调用。
+- [x] inspect 传输错误时无 rm 调用。
+- [x] 只有保留卷时不会取得清理权。
+- [x] 部分启动负控必须在实际取得本轮容器与其挂载卷后命中指定故障。
+- [x] 部分启动失败后本轮容器数为零。
+- [x] 部分启动失败后本轮网络数为零。
+- [x] 部分启动失败后本轮卷数为零。
+- [x] 部分启动失败后保留兄弟哨兵卷。
+- [x] 部分启动失败后兄弟 Redis 哨兵键值不变。
 
 
 
@@ -7966,8 +7967,8 @@ if shared(bad):sys.exit("wrong volume accepted")'
 
 **Verification:**
 
-- [ ] V01 归属卷名由 Docker 引擎生成。
-- [ ] V02 释放前核对 `krd47.owner` 与本轮随机值匹配。
+- [x] V01 归属卷名由 Docker 引擎生成。
+- [x] V02 释放前核对 `krd47.owner` 与本轮随机值匹配。
 
 校验引擎生成匿名打标卷 `KEEP_VOL=$(docker volume create --label "krd47.owner=${RUN_ID}")` 仅在标签匹配时被自有清理移除：
 
@@ -7990,7 +7991,7 @@ test "$OWNER" = "$RUN_ID"
 echo "KRD47_ENGINE_VOL_OWNED_OK"
 ```
 
-- [ ] V03 容器创建失败后预存外部卷完好。
+- [x] V03 容器创建失败后预存外部卷完好。
 
 `M8-01` 负控：预存无 `krd47.owner=${RUN_ID}` 标签的外部卷遭遇 `docker volume create "$FOREIGN_VOL"` 静默退出 0 且容器创建失败（命中预定不存在镜像）后 100% 完好幸存：
 
@@ -8041,10 +8042,10 @@ docker volume inspect "$FOREIGN_VOL" >/dev/null
 echo "KRD47_FOREIGN_VOL_SURVIVED_OK"
 ```
 
-- [ ] V04 建库碰撞后保留原库。
-- [ ] V05 建库碰撞后保留原容器。
-- [ ] V06 建库碰撞后保留原卷。
-- [ ] V07 建库碰撞后原 Redis 哨兵键值不变。
+- [x] V04 建库碰撞后保留原库。
+- [x] V05 建库碰撞后保留原容器。
+- [x] V06 建库碰撞后保留原卷。
+- [x] V07 建库碰撞后原 Redis 哨兵键值不变。
 
 数据库碰撞调用真实预留与收尾，核对未取得预留、未尝试建库或删库、OID 与哨兵不变。另以显式重复建库确认 SQLSTATE。
 
@@ -8135,11 +8136,11 @@ test "$(docker exec "$KEEP_RD_ID" redis-cli GET "krd47:sentinel:keep")" = "alive
 echo "KRD47_OUTER_DB_COLLISION_OK"
 ```
 
-- [ ] V08 预存容器碰撞时保留原容器。
-- [ ] V09 预存容器碰撞时保留原卷。
-- [ ] V10 预存容器碰撞时原 Redis 哨兵键值不变。
-- [ ] V11 inspect 传输错误时无 create 调用。
-- [ ] V12 inspect 传输错误时无 rm 调用。
+- [x] V08 预存容器碰撞时保留原容器。
+- [x] V09 预存容器碰撞时保留原卷。
+- [x] V10 预存容器碰撞时原 Redis 哨兵键值不变。
+- [x] V11 inspect 传输错误时无 create 调用。
+- [x] V12 inspect 传输错误时无 rm 调用。
 
 `M8-P2-3` 预存容器碰撞负控（存在预存容器时阻止 `COMPOSE_OWNED=1` 与任何 `docker rm` 退场）：
 
@@ -8225,7 +8226,7 @@ test "$(docker exec "$KEEP_RD_ID" redis-cli GET "krd47:sentinel:ctr")" = "alive"
 echo "KRD47_PREEXISTING_CTR_GUARD_OK"
 ```
 
-- [ ] V13 只有保留卷时不会取得清理权。
+- [x] V13 只有保留卷时不会取得清理权。
 
 仅有保留命名卷（先跑五项 `test -z` precheck、清除容器且清除网络、断言 0 容器 + 0 网络后仅剩保留卷阻止 `COMPOSE_OWNED=1`）：
 
@@ -8310,12 +8311,12 @@ docker volume inspect "$VOL" >/dev/null
 echo "KRD47_RETAINED_VOL_ONLY_OK"
 ```
 
-- [ ] V14 部分启动负控必须在实际取得本轮容器与其挂载卷后命中指定故障。
-- [ ] V15 部分启动失败后本轮容器数为零。
-- [ ] V16 部分启动失败后本轮网络数为零。
-- [ ] V17 部分启动失败后本轮卷数为零。
-- [ ] V18 部分启动失败后保留兄弟哨兵卷。
-- [ ] V19 部分启动失败后兄弟 Redis 哨兵键值不变。
+- [x] V14 部分启动负控必须在实际取得本轮容器与其挂载卷后命中指定故障。
+- [x] V15 部分启动失败后本轮容器数为零。
+- [x] V16 部分启动失败后本轮网络数为零。
+- [x] V17 部分启动失败后本轮卷数为零。
+- [x] V18 部分启动失败后保留兄弟哨兵卷。
+- [x] V19 部分启动失败后兄弟 Redis 哨兵键值不变。
 
 部分启动失败时仅清理本轮自有项目并 100% 保留同宿主机既有兄弟哨兵资源：
 
@@ -34477,6 +34478,11 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-47（2026-12-19 03:37:10 UTC，`CARD_BASE=b3f35d87b726f49ca018704f77f559c94479b5c9`）。已核对 KRD-43 父链、签名头与末尾 DCO，回填其 SHA。本卡为 no-release 审计，仅在 ER-05 通过后将本段和状态写入计划、台账及索引，无产品差异。以本卡六段 bash 原文分别运行独立进程，加载经摘要核验的同轮 pins.sh，固定 KRD32 原镜像，使用随机独占 PostgreSQL 项目。每段成功退出且哨兵库及完整容器、卷、网络清单与执行前相同时，才记录该段逐条通过。19 AC、V01–19 全部通过，PASS V01 至 PASS V19 逐行记录摘要 e0cef2f05ef2ffe76c14815de484cdaa6a49eb8e4c4f3f0c2c848e4411f9b36f。
+V01–02 引擎生成 64 位卷名，释放前核对原名和 krd47.owner，释放后查询无匹配。V03 对外层 krd47.foreign 卷内层尝试使用不存在的镜像，退出 31，原卷保留。V04–07 fixture_database 碰撞退出 32，未尝试 DDL，OID 未变，独立重建返回 42P04，库、容器、卷和 Redis 键均在。V08–12 预存容器时 claim_compose 与独立检查均返回 33，未取得清理权，容器、卷及 Redis 键不变。模拟 inspect 42 后返回 34，仅有该次查询，零创建删除。V13 五项预检均为空后才创建，移除容器和网络后只有原卷，claim_compose 返回 35，清理权为 0，原卷在。V14–19 实得容器全 ID、匹配项目和挂载卷后触发指定不存在服务，阶段文件匹配，退出 47，项目容器、网络、卷均无残留，兄弟卷与 Redis 键值未变。
+夹具准入汇总见同节 KRD-11、29、32、25、43。目录后查询失败、建库响应丢失 92、立即 TERM 130、独立容器响应丢失 93、Compose 创建丢失 95 与测试卷丢响应及中断已逐类复核。KRD-29 的 200 后挂起、短体均耗尽 60 次退出 1，KRD-32 补短任务创建、删除及末次复查失败。各轮前后哨兵和清单一致。本轮额外注入哨兵卷实际创建后丢响应 92、建库后立即 TERM 130、临时目录创建后项目查询失败 1。复跑预存停止容器占用短任务标签，返回 1，无创建和删除，原完整 ID 不变。每段临时目录为空，最后移除专用 PG、匿名卷和网络。格式、全目标全特性 clippy、构建及两仓静态检查通过。
+Codex 具名处置 ER-05 四项 P2。V01 在外层记录真实 create 返回值并断言完整匹配 [0-9a-f]{64}。V16 补测故障前项目网络数为 0（迁移服务 network_mode none），本项证明无网络残留，不推断删除了已创建网络。V11–12 仓外附加探针把模拟提示改为 Cannot connect to the Docker daemon，并在检查后放置 create 和 rm，命中 transport/daemon 分支退出 34，日志仅一次 inspect。补测六段含各自准备、执行与清理的单调钟耗时依次为 0.43、0.50、16.33、8.28、3.10、6.76 秒，隔离故障注入三段为 0.41、1.19、1.15 秒。接受建库碰撞段含真实依赖启动超过数秒目标的残余偏差，未缩短轮询、跳过检查或留下常驻资源。 本卡 SHA 由后续提交回填。
+
 KRD-43（2026-12-19 03:25:23 UTC，`CARD_BASE=0b92ecfc7c9017abc9c6dd23a5a5b134ee3ae17c`）。已核对 KRD-25 父链、签名头与末尾 DCO，回填其 SHA。8 AC、6 VER 通过。docker/docker-compose.test.yml 的 app profile 渲染通过，默认服务列表不含卷迁移。工具镜像固定为栈内 Redis 8.10.1-alpine3.23，拉取策略 missing，0:0、/bin/sh、BusyBox -user 0 和 chown -h，应用依赖成功退出，唯一同源读写卷通过，替换异卷的反例被拒绝。额外比对 app + web 的构建集合与对端 scripts/e2e-live-stack.sh 四项相同。双语部署指南 `2.3 同步边界与恢复限制。
 bash tests/k8s_test_volume.sh 用 Docker 生成并打标的两个独占卷运行实际迁移服务两轮。初始清单和两轮完整结果均与预设 UID/GID、模式、链接目标、文件 SHA-256 一致。原 root 密钥改为 10001:10001 且保持 600，21001:21002 文件与挂载范围外的 root 目标不变，改写旧文件内容的反例被识别。脚本不建宿主临时目录。额外独立子进程在卷清单查询、实际创建卷及 Compose 短任务后丢失响应，退出分别为 1、1、1，任务创建后 TERM 退出 143。未生成成功回执，逐次容器、卷、网络与哨兵清单相同。确认标签后释放对照卷，复扫无本轮残留。nightly fmt、全目标全特性 clippy、cargo build、两仓静态和链接检查通过。
 故障复现入口为独立子进程在 PATH 前置 docker 包装器，分别令首次 volume ls 返回 91、真实 volume create 后吞响应返回 92、真实 compose run -d 后吞响应返回 93 或通知父进程 TERM，再执行 bash tests/k8s_test_volume.sh。
@@ -34912,8 +34918,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-29` | `in-progress` / `locally-accepted` | `37db5348967dc5e5eeebe6d8fe4198ec6582ba1f` | PASS (exit=0): checks 57/57; tests 1/1; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:57f51ea0596d4854be8f267089efb8c460dcc9300c529419edf927aac01edebd | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-32` | `in-progress` / `locally-accepted` | `7ee23cb3c040d89478c6650844ba7a4754123b4e` | PASS (exit=0): checks 48/48; tests 1/1; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:e06481eb7692048574e80b52c8048c29dbce773c9763fdf3af5204899db9b807 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-25` | `in-progress` / `locally-accepted` | `0b92ecfc7c9017abc9c6dd23a5a5b134ee3ae17c` | PASS (exit=0): checks 84/84; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:e7401c5ccfffb50930361022a9c43245f849da4e13a7a491415d887207db10fb | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-43` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 6/6; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:7609f76dd2d145745aef14431cf2e433638e59d196f3e273c9008293cf95c29b | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-47` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
+| `KRD-43` | `in-progress` / `locally-accepted` | `b3f35d87b726f49ca018704f77f559c94479b5c9` | PASS (exit=0): checks 6/6; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:7609f76dd2d145745aef14431cf2e433638e59d196f3e273c9008293cf95c29b | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
+| `KRD-47` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 19/19; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=4): sha256:8122e2ebca99dde569e4ee43d42e7fc3d5d74579ddda6dee20382733d09d49bb | `N/A` | 继承 `KRD-17` |
 | `KRD-33` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-53` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-54` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
