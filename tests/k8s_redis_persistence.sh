@@ -2,7 +2,7 @@
 # Run after sourcing .env.test. All writable services and endpoints are private to this run.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-python3 -I -u - <<'PY'
+python3 -I -u - "$@" <<'PY'
 from contextlib import ExitStack
 from http.client import HTTPConnection, HTTPException
 from pathlib import Path
@@ -13,6 +13,7 @@ import re
 import secrets
 import signal
 import socket
+import sys
 import subprocess as sp
 import tempfile
 import time
@@ -109,11 +110,15 @@ class Sandbox:
             assert not docker(kind, "ls", *opts, "-q", "--filter", "label=" + self.label)
 
 
-def exercise(box, root, config, mega2, probe):
+def exercise(box, root, config, mega2, probe, expected_volume):
     service = config["services"]["redis"]
     mount, = service["volumes"]
     assert mount["type"] == "volume" and mount["target"] == "/data"
-    assert mount["source"] == "mega2-redis" and mount["source"] in config["volumes"]
+    assert mount["source"] == expected_volume and mount["source"] in config["volumes"]
+    if expected_volume == "mega2-trunk-redis":
+        port_binding, = service["ports"]
+        assert (port_binding["host_ip"], str(port_binding["published"]), port_binding["target"]) == (
+            "127.0.0.1", "26379", 6379)
     assert not mount.get("read_only") and not service.get("entrypoint")
     command = service["command"]
     assert isinstance(command, list) and command
@@ -241,11 +246,12 @@ def exercise(box, root, config, mega2, probe):
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         listen = str(sock.getsockname()[1])
+    since = time.monotonic()
     child = sp.Popen(cli + ["http", "--host", "127.0.0.1", "-p", listen], cwd=root, env=env,
                      stdout=sp.DEVNULL, stderr=sp.STDOUT)
     try:
         def app_ready():
-            assert child.poll() is None
+            assert child.poll() is None, ("HTTP exit", child.returncode, "elapsed s", round(time.monotonic() - since, 2))
             client = HTTPConnection("127.0.0.1", int(listen), timeout=2)
             try:
                 client.request("GET", "/readyz")
@@ -261,7 +267,9 @@ def exercise(box, root, config, mega2, probe):
         assert redis("EXISTS", SLOT) == "1"
         high = state()["48"]
         assert redis("CONFIG", "RESETSTAT") == "OK"
+        renewal = time.monotonic()
         wait_for(lambda: int(state()["48"]) > int(high), 25)
+        print("Renewal observed after seconds", round(time.monotonic() - renewal, 2))
         assert "cmdstat_pexpire" in info("commandstats")
         print("Renewal window EVAL", info("commandstats")["cmdstat_eval"])
         # The write can be visible before the HTTP process receives the renewal reply.
@@ -303,15 +311,23 @@ def interrupted(*_):
 
 for sig in (signal.SIGTERM, signal.SIGHUP):
     signal.signal(sig, interrupted)
+if sys.argv[1:] == ["--legacy-bridge"]:
+    files = ["docker/docker-compose-storage-only.yml"]
+    volume = "mega2-trunk-redis"
+elif len(sys.argv) == 1:
+    files = [f"{platform}-{mode}-compose.yml" for platform in ("linux", "macos-orbstack")
+             for mode in ("megaui", "storage-only")]
+    volume = "mega2-redis"
+else:
+    sys.exit("usage: k8s_redis_persistence.sh [--legacy-bridge]")
+
 mega2, probe = binaries()
-for platform in ("linux", "macos-orbstack"):
-    for mode in ("megaui", "storage-only"):
-        filename = f"{platform}-{mode}-compose.yml"
-        config = json.loads(docker("compose", "-f", filename, "config", "--format", "json"))
-        print("Testing", filename)
-        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
-            box = Sandbox(stack)
-            exercise(box, Path(tmp), config, mega2, probe)
-        box.check_empty()
-        print("PASS", filename, "cleanup verified")
+for filename in files:
+    config = json.loads(docker("compose", "-f", filename, "config", "--format", "json"))
+    print("Testing", filename)
+    with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+        box = Sandbox(stack)
+        exercise(box, Path(tmp), config, mega2, probe, volume)
+    box.check_empty()
+    print("PASS", filename, "cleanup verified")
 PY

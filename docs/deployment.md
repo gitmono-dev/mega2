@@ -153,7 +153,7 @@ Compare the database ID and generation in the receipt with Redis. Keep writers o
 
 ### 2.2 Source-built test / lab stack: `docker/docker-compose-storage-only.yml`
 
-[`docker/docker-compose-storage-only.yml`](../docker/docker-compose-storage-only.yml) is the local / lab reference stack that **builds** the image from source (for deployment rehearsals and smoke tests — not the official distribution form): mega2 + Postgres + Redis + RustFS, mounting [`config/config-storage-only.toml`](../config/config-storage-only.toml). It can coexist with the IT stack `docker/docker-compose.test.yml` (no port conflicts).
+[`docker/docker-compose-storage-only.yml`](../docker/docker-compose-storage-only.yml) is the local / lab reference stack that **builds** the image from source (for deployment rehearsals and smoke tests — not the official distribution form): mega2 + Postgres + Redis + RustFS, using [`config/config-storage-only.toml`](../config/config-storage-only.toml). It can coexist with the IT stack `docker/docker-compose.test.yml` (no port conflicts).
 
 Services and host ports (authoritative source is the compose file):
 
@@ -167,44 +167,70 @@ Services and host ports (authoritative source is the compose file):
 | rustfs console | 9001 | `127.0.0.1:29001` | |
 | git-smoke | — | no published ports | `--profile smoke` black-box smoke (see [Observability](#7-observability)) |
 
-First start and bootstrap:
+**Fresh, empty database only.** Use Bash from the repository root. Prepare a local `0600` test token as described in the [Docker guide](../docker/README.md). Use `MEGA2_PUSH_TOKEN_FILE` for a private deployment file. To reuse an existing image, set `MEGA2_IMAGE` and `MEGA2_PULL_POLICY=never` and skip the build. Pin the same image for the application, private delivery and upgrade jobs.
 
 ```bash
-# First build (context = repo root)
-docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml build mega2
-
-# Start (default RustFS; do NOT add --env-file)
-docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml up -d --wait
-
-# Complete migrations and explicit Snowflake cutover for this database first.
-# Empty-volume bootstrap (one-shot; creates the initial graph, starts no listeners)
-docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml exec -T mega2 \
-  mega2 --config /etc/mega2/config.toml service init --yes
+set -e
+bridge=(docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml)
+"${bridge[@]}" build mega2
+"${bridge[@]}" up -d --wait postgres redis rustfs-init
+offline() { "${bridge[@]}" --profile upgrade run --rm --no-deps -T "$@"; }
+offline mega2-data-migrate
+offline mega2-private-init
+offline mega2-private-check
+offline mega2-snowflake-cutover
+"${bridge[@]}" up -d --no-deps --wait mega2
+curl -fsS http://127.0.0.1:9000/readyz
 ```
 
-**Push token secret**: compose mounts the token file as `/run/secrets/mega2-push-token`, defaulting to `./secrets/mega2-push-token.local` (`secrets/` is gitignored — create it yourself). For real deployments point `MEGA2_PUSH_TOKEN_FILE=/path/to/secret` at the real secret file; never commit plaintext. See the [User Guide](./user-guide.md) for the write-auth model and path-scoped token behavior.
+The offline root job `mega2-private-init` mounts the host token and configuration read-only and publishes files atomically to separate dedicated volumes. `mega2-private-check` checks directory mode `0500`, file mode `0400` and readability as `10001:10001`. Both application and cutover mount `/etc/mega2` and `/run/secrets` read-only. To initialize an empty repository after successful cutover, run `"${bridge[@]}" exec -T mega2 mega2 --config /etc/mega2/config.toml service init --yes` once. See the [trunk guide](./deploy-trunk.en.md) section 3 for authorized paths.
+
+**Upgrade an existing installation.** Stop all writers. Back up and verify PostgreSQL, Redis, objects and `mega2-trunk-data`. Follow [Redis AOF](#redis-aof) for online RDB conversion on the original Redis volume. Check the AOF manifest, `appendfsync always` and `noeviction` before starting the new Redis. Use the same project and files to start dependencies, migrate ownership, deliver files and verify readability as above. Migration touches only UID 0. Audit history and wait for all clocks to pass the bound per [Snowflake ID allocation](#snowflake-id-allocation). Replace the empty database cutover command with `offline mega2-snowflake-cutover service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS"`. Append `--join-snowflake-generation "$GENERATION"` when joining that generation. A Redis restart also requires fencing and explicit recovery. Verify the new receipt before starting mega2 and reading back old objects.
+
+**Rotation and rollback.** Stop writes, back up and replace the source, select a new project-unique `MEGA2_PRIVATE_REVISION`, deliver and verify again, then recreate the application with `--no-deps --force-recreate`. On failure keep it stopped, restore the previous source, revision and matching snapshots, verify and restart. Check the token and retained data. Remove only unreferenced retired configuration and secret volumes labelled for this project. Preserve the data volumes.
+
+Use `export MEGA2_PRIVATE_REVISION=rev02` (example) and `export MEGA2_PUSH_TOKEN_FILE=/absolute/path/to/token`. Persist the revision and source path in a protected deployment environment file, export them in every new shell and keep them consistent across all Compose commands, including smoke tests. Check the running volume names against the intended revision before recreation. Omitting the revision selects `initial` and can reactivate an old token.
 
 ### 2.2.1 `push_auth=none` override variant
 
-[`docker/docker-compose-storage-only.auth-none.yml`](../docker/docker-compose-storage-only.auth-none.yml) is an opt-in override: compose it with the base file via two `-f` flags to remount mega2's config as `config/config-storage-only.none.toml`, and `--force-recreate mega2`:
+Use only on an isolated local machine. Anonymous writes also allow anonymous LFS uploads. Never expose this mode publicly. The override changes only the initializer source. Reuse the Bash function above and stop on any error.
 
 ```bash
-docker compose -p mega2-trunk \
-  -f docker/docker-compose-storage-only.yml \
-  -f docker/docker-compose-storage-only.auth-none.yml \
-  up -d --wait --force-recreate mega2
+bridge=(docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml)
+"${bridge[@]}" stop mega2
+bridge+=(-f docker/docker-compose-storage-only.auth-none.yml)
+offline mega2-private-init
+offline mega2-private-check
+"${bridge[@]}" up -d --no-deps --wait --force-recreate mega2
 ```
 
-> **Warning**: `push_auth=none` means anonymous receive-pack **and anonymous LFS upload**. It is only suitable for controlled internal networks, loopback, or deployments behind a Unix socket front. Never expose it publicly. To revert to token auth: drop the second `-f` and `--force-recreate mega2` again.
+To restore token mode, omit the second `-f` and repeat shutdown, delivery, verification and recreation. For `docker/docker-compose-storage-only.views.yml` prepare the isolated `mega2_hp25_views` database first. Use the same overlay, Redis database 1 and `MEGA_SNOWFLAKE_DOMAIN` for migration, cutover and application.
+
+**Preserving old views data.** The old container holds the database’s Vault key under `/tmp/mega2-hp25-views`. Stop writes and save it before removing or recreating the container. Verify project ownership of the old container, database and `mega2-trunk-data` volume. Use the Bash function above and the base `bridge` array without the auth-none overlay. Set `BACKUP_DIR` to an existing private backup directory. Stop if the destination exists, a key is missing or the backup is incomplete. Never overwrite it.
+
+```bash
+set -e
+umask 077
+bridge=(docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml -f docker/docker-compose-storage-only.views.yml)
+"${bridge[@]}" stop mega2
+old=$("${bridge[@]}" ps -aq mega2)
+test -n "$old"
+backup=$(mktemp "${BACKUP_DIR:?}/views.XXXXXXXX")
+docker cp "$old:/tmp/mega2-hp25-views/." - >"$backup"
+tar -tf "$backup" | grep -Eq '^(\./)?vault/core_key\.json$'
+"${bridge[@]}" --profile upgrade run --rm -T --no-deps --entrypoint /bin/sh mega2-data-migrate -ec '
+  mkdir -m 700 /var/lib/mega2/hp25-views
+  tar -xf - -C /var/lib/mega2/hp25-views
+  test -s /var/lib/mega2/hp25-views/vault/core_key.json
+' <"$backup"
+```
+
+Restrict access to the backup because it contains key material. After import run `mega2-data-migrate`, deliver and verify private files, then recover using the audited bound. Verify old objects before retiring the old environment.
 
 ### 2.2.2 Object storage switch
 
-The default backend is RustFS (`s3compatible`) — plain `up` works. Add `--env-file` only when switching mega2 to the local filesystem backend (the RustFS container still starts; only mega2's `storage_type` changes):
+RustFS is the default. For local file storage add `--env-file config/compose.env.storage-only.local` to the Compose options throughout this section. RustFS still starts.
 
-```bash
-docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml \
-  --env-file config/compose.env.storage-only.local up -d --wait
-```
 
 Env file contents: [`config/compose.env.storage-only.local`](../config/compose.env.storage-only.local); backend contract: [`architecture.md`](./architecture.md).
 

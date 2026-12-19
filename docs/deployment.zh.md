@@ -153,7 +153,7 @@ docker compose -f linux-storage-only-compose.yml --profile upgrade run --rm --no
 
 ### 2.2 源码构建的测试 / 实验栈：`docker/docker-compose-storage-only.yml`
 
-[`docker/docker-compose-storage-only.yml`](../docker/docker-compose-storage-only.yml) 是从源码**构建**镜像的本地 / 实验室参考栈（用于部署演练与 smoke，不是正式分发形态）：mega2 + Postgres + Redis + RustFS，挂载 [`config/config-storage-only.toml`](../config/config-storage-only.toml)。与 IT 栈 `docker/docker-compose.test.yml` 可并存（端口不冲突）。
+[`docker/docker-compose-storage-only.yml`](../docker/docker-compose-storage-only.yml) 是从源码**构建**镜像的本地 / 实验室参考栈（用于部署演练与 smoke，不是正式分发形态）：mega2 + Postgres + Redis + RustFS，使用 [`config/config-storage-only.toml`](../config/config-storage-only.toml)。与 IT 栈 `docker/docker-compose.test.yml` 可并存（端口不冲突）。
 
 服务与宿主端口（以 compose 文件为准）：
 
@@ -167,44 +167,70 @@ docker compose -f linux-storage-only-compose.yml --profile upgrade run --rm --no
 | rustfs console | 9001 | `127.0.0.1:29001` | |
 | git-smoke | — | 不发布端口 | `--profile smoke` 黑盒冒烟（见 [`deploy-trunk.md`](./deploy-trunk.md) §8.1） |
 
-首次启动与 bootstrap：
+**仅限全新空库**。从仓库根目录使用 Bash。先按 [Docker 说明](../docker/README.md) 准备 `0600` 的本机测试令牌。生产环境用 `MEGA2_PUSH_TOKEN_FILE` 指向私有源文件。已有镜像可设置 `MEGA2_IMAGE` 和 `MEGA2_PULL_POLICY=never` 并跳过构建。应用、配置交付和升级任务须固定同一镜像。
 
 ```bash
-# 首次构建（context = 仓库根）
-docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml build mega2
-
-# 启动（默认 RustFS，不要加 --env-file）
-docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml up -d --wait
-
-# 前提为已完成本库迁移和 Snowflake 显式割接。
-# 空卷 bootstrap（一次性；创建初始图，不起监听）
-docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml exec -T mega2 \
-  mega2 --config /etc/mega2/config.toml service init --yes
+set -e
+bridge=(docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml)
+"${bridge[@]}" build mega2
+"${bridge[@]}" up -d --wait postgres redis rustfs-init
+offline() { "${bridge[@]}" --profile upgrade run --rm --no-deps -T "$@"; }
+offline mega2-data-migrate
+offline mega2-private-init
+offline mega2-private-check
+offline mega2-snowflake-cutover
+"${bridge[@]}" up -d --no-deps --wait mega2
+curl -fsS http://127.0.0.1:9000/readyz
 ```
 
-**Push token secret**：compose 把 token 文件挂载为 `/run/secrets/mega2-push-token`，默认源 `./secrets/mega2-push-token.local`（`secrets/` 已 gitignore，需自行创建）。生产部署用 `MEGA2_PUSH_TOKEN_FILE=/path/to/secret` 指向真实 secret 文件，勿提交明文。token 配置与 `paths` 授权语义见 [`deploy-trunk.md`](./deploy-trunk.md) §3。
+断网的 `mega2-private-init` 以 root 只读打开宿主令牌和配置，原子投放到分开的专属卷。`mega2-private-check` 先以 `10001:10001` 验证目录 `0500`、文件 `0400` 和可读性。应用和割接任务只读挂载 `/etc/mega2` 与 `/run/secrets`。需要初始化空仓库时，在割接成功后仅执行一次 `"${bridge[@]}" exec -T mega2 mega2 --config /etc/mega2/config.toml service init --yes`。授权路径见 [trunk 指南](./deploy-trunk.md) 第 3 节。
+
+**从旧版升级**。先停止所有写入者，备份并验证 PostgreSQL、Redis、对象和 `mega2-trunk-data`。按 [Redis AOF](#redis-aof) 在线转换旧 RDB，保留原 Redis 卷，检查 AOF 清单、`appendfsync always` 和 `noeviction`。不得直接启动新 Redis 覆盖旧 RDB。使用相同项目和文件集启动依赖，依次运行上面的迁移、交付和读检。迁移只处理 UID 0。按 [Snowflake 发号进程](#snowflake-发号进程) 审计历史并等待所有时钟越界。将上面的空库割接命令替换为 `offline mega2-snowflake-cutover service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS"`。同代加入时附加 `--join-snowflake-generation "$GENERATION"`。Redis 重启后也必须停写并显式恢复，核验新回执后才可启动应用并读回旧对象。
+
+**轮换或回滚**。停写后备份并更换源，设置新的 `MEGA2_PRIVATE_REVISION`（项目内唯一），重新交付、读检，再以 `--no-deps --force-recreate` 重建应用。失败时保持停服，恢复旧源、旧版本标识和匹配快照，读检通过后重启。复核令牌和旧数据，仅删除标签属于本项目且无人引用的退役配置卷和秘密卷。不要清理持久数据卷。
+
+使用 `export MEGA2_PRIVATE_REVISION=rev02`（示例）及 `export MEGA2_PUSH_TOKEN_FILE=/absolute/path/to/token`。把版本和源路径保存在受保护的部署环境文件中，每个新 shell 都重新导出，所有 Compose 操作包括 smoke 均使用同一组值。重建前核实当前容器挂载的卷名与预期版本。遗漏版本会回到 `initial`，可能重新启用旧令牌。
 
 ### 2.2.1 `push_auth=none` 覆盖变体
 
-[`docker/docker-compose-storage-only.auth-none.yml`](../docker/docker-compose-storage-only.auth-none.yml) 是 opt-in 覆盖：与基础文件双 `-f` 组合，把 mega2 的配置重挂载为 `config/config-storage-only.none.toml`，并 `--force-recreate mega2`：
+仅限隔离本机。匿名写允许匿名上传 LFS，不得对外开放。覆盖文件只切换初始化器的配置来源。沿用上面的 Bash 函数，所有命令成功后再继续。
 
 ```bash
-docker compose -p mega2-trunk \
-  -f docker/docker-compose-storage-only.yml \
-  -f docker/docker-compose-storage-only.auth-none.yml \
-  up -d --wait --force-recreate mega2
+bridge=(docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml)
+"${bridge[@]}" stop mega2
+bridge+=(-f docker/docker-compose-storage-only.auth-none.yml)
+offline mega2-private-init
+offline mega2-private-check
+"${bridge[@]}" up -d --no-deps --wait --force-recreate mega2
 ```
 
-> **警告**：`push_auth=none` 等于匿名 receive-pack **以及匿名 LFS 上传**，只适用于受控内网、回环或 Unix socket 前置的部署。绝不暴露到公网。切回 token：去掉第二个 `-f`，再 `--force-recreate mega2`。
+恢复时去掉第二个 `-f`，再次停服、交付、读检并重建。使用 `docker/docker-compose-storage-only.views.yml` 时先准备隔离库 `mega2_hp25_views`，迁移、割接和应用均用同一覆盖文件、Redis 库 1 和同一 `MEGA_SNOWFLAKE_DOMAIN`。
+
+**保留旧 views 数据**。旧容器内的 `/tmp/mega2-hp25-views` 包含该库的 Vault 密钥。必须在删除或重建容器前停止写入并保存。确认旧容器、数据库及 `mega2-trunk-data` 卷都归属同一项目。用上面的 Bash 函数和基础 `bridge` 数组，移除 auth-none 覆盖后执行。将 `BACKUP_DIR` 指向已创建的私有备份目录。目标目录已存在、密钥缺失或备份不完整时停止，禁止覆盖。
+
+```bash
+set -e
+umask 077
+bridge=(docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml -f docker/docker-compose-storage-only.views.yml)
+"${bridge[@]}" stop mega2
+old=$("${bridge[@]}" ps -aq mega2)
+test -n "$old"
+backup=$(mktemp "${BACKUP_DIR:?}/views.XXXXXXXX")
+docker cp "$old:/tmp/mega2-hp25-views/." - >"$backup"
+tar -tf "$backup" | grep -Eq '^(\./)?vault/core_key\.json$'
+"${bridge[@]}" --profile upgrade run --rm -T --no-deps --entrypoint /bin/sh mega2-data-migrate -ec '
+  mkdir -m 700 /var/lib/mega2/hp25-views
+  tar -xf - -C /var/lib/mega2/hp25-views
+  test -s /var/lib/mega2/hp25-views/vault/core_key.json
+' <"$backup"
+```
+
+备份含密钥，限制访问。完成上述导入后再运行 `mega2-data-migrate`，执行私有文件交付、读检和历史恢复。核对原对象后再退役旧环境。
 
 ### 2.2.2 对象存储切换
 
-默认后端是 RustFS（`s3compatible`），直接 `up` 即可。仅当把 mega2 改成本地文件系统后端时加 `--env-file`（RustFS 容器仍会启动，只切 mega2 的 `storage_type`）：
+默认使用 RustFS。使用本地文件后端时，为本节所有 Compose 命令追加参数 `--env-file config/compose.env.storage-only.local`，RustFS 仍会启动。
 
-```bash
-docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml \
-  --env-file config/compose.env.storage-only.local up -d --wait
-```
 
 env 文件内容见 [`config/compose.env.storage-only.local`](../config/compose.env.storage-only.local)；后端契约见 [`refactoring/orbit.md`](./refactoring/orbit.md)。
 

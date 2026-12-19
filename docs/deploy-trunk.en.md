@@ -112,28 +112,21 @@ Basic authentication (single/multi-token lookup, component-boundary prefixes, th
 
 When sharing a root storage-only template through `deploy-local.sh`, follow [Gateway files and reinstalling with retained data](./deployment.md#gateway-files-and-reinstalling-with-retained-data). Keep the `push-token` source at `0600`. Stop writers, back up the file, replace it and reinstall to rotate. The application reads the token from a read-only volume. On failure, stop the service, restore the original files and matching snapshots, then verify the allocation receipt and existing data. Preserve the volumes.
 
-`docker/docker-compose-storage-only.yml` at the repository root mirrors the IT `docker/docker-compose.test.yml`, keeping Postgres / Redis / **RustFS** / mega2, and mounts `config/config-storage-only.toml` and `/run/secrets/mega2-push-token` (default `secrets/mega2-push-token.local`). It has no website, mailpit, or OAuth.
+The [standalone bridge template](../docker/docker-compose-storage-only.yml) runs PostgreSQL, Redis, RustFS and mega2 in project `mega2-trunk`. Follow [deployment section 2.2](./deployment.md) and keep its Bash variables and `offline` function. Ordinary cutover requires a verified empty database. For retained data, stop writes, verify backups and convert the old RDB online per [Redis AOF](./deployment.md#redis-aof) before migrating the volume and explicitly recovering. Migration changes only UID 0 entries to `10001:10001`. After a Redis restart audit the bound, wait for all clocks to pass it and explicitly recover again.
 
 Object storage defaults to **RustFS** (`s3compatible`). **Do not add `--env-file` for the default start**; `--env-file config/compose.env.storage-only.local` is needed only when switching mega2 to the local filesystem backend (the RustFS container still starts; only mega2's `storage_type` changes).
 
+Stop writes and back up first. Set `MEGA2_PUSH_TOKEN_FILE` to the new `0600` source and select a new project-unique `MEGA2_PRIVATE_REVISION`. Token and configuration have separate dedicated volumes mounted read-only for both application and cutover. Run the rotation steps below and verify `/readyz` and old objects. If delivery or verification fails, keep the service offline, restore the previous source, revision and matching snapshots, then recheck. Remove only unreferenced retired private volumes of this project.
+
+Use `export MEGA2_PRIVATE_REVISION=rev02` (example) and `export MEGA2_PUSH_TOKEN_FILE=/absolute/path/to/token`. Persist the revision and source path in a protected deployment environment file, export them in every new shell and keep them consistent across all Compose commands, including smoke tests. Check the running volume names against the intended revision before recreation. Omitting the revision selects `initial` and can reactivate an old token.
+
 ```bash
-# Default RustFS (s3compatible) — no --env-file needed
-docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml up -d --wait
-
-# Empty-volume bootstrap (copy-pasteable)
-docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml exec -T mega2 \
-  mega2 --config /etc/mega2/config.toml service init --yes
-
-# Clean rerun (destructive: deletes named volumes)
-docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml down -v
-
-# Optional: switch mega2 to the local filesystem (only this case adds --env-file)
-docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml \
-  --env-file config/compose.env.storage-only.local up -d --wait
-
-# HTTP http://127.0.0.1:9000/  SSH ssh://git@127.0.0.1:2222/
-# RustFS API/console: 127.0.0.1:29000 / 29001
-# Default push token: mega2-storage-only-local-dev-token-0001
+set -e
+"${bridge[@]}" stop mega2
+offline mega2-private-init
+offline mega2-private-check
+"${bridge[@]}" up -d --wait --no-deps --force-recreate mega2
+curl -fsS http://127.0.0.1:9000/readyz
 ```
 
 Presigned URL signing host ([plan-20261001](plan/plan-20261001.md) FIX-BB-03): inside the network, mega2 reads and writes objects through `http://rustfs:9000`; compose sets `MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL` to `http://127.0.0.1:29000` by default, so artifacts / LFS presigned URLs are signed for the RustFS port published on the host, and host clients can follow them directly (key semantics in [orbit](refactoring/orbit.md); for in-network LFS see §8.1). Host-side round-trip check (batch → presigned PUT → commit → follow the 302 download → compare sha256; the whole round is limited to 60 seconds, adjustable with `MEGA2_PRESIGN_CHECK_BUDGET`):
@@ -209,13 +202,15 @@ docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml --profil
   git-smoke bash /repo/scripts/git_protocol_smoke_storage_only.sh
 ```
 
-`push_auth=none` stack (ADR-SO-06): a second `-f` overrides the mount with `config/config-storage-only.none.toml`, followed by `--force-recreate mega2`. Opt-in cases: `HTTP trunk push (none)` (tip advances without credentials), `HTTP reject Git-client tag push (none)` (tag push exits non-zero and nothing is left on the remote).
+Use `push_auth=none` (ADR-SO-06) only on an isolated local machine. The second `-f` changes only the initializer source. Repeat delivery and verification. Check that `HTTP trunk push (none)` advances the tip anonymously and `HTTP reject Git-client tag push (none)` leaves no remote tag.
 
 ```bash
-docker compose -p mega2-trunk \
-  -f docker/docker-compose-storage-only.yml \
-  -f docker/docker-compose-storage-only.auth-none.yml \
-  up -d --wait --force-recreate mega2
+bridge=(docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml)
+"${bridge[@]}" stop mega2
+bridge+=(-f docker/docker-compose-storage-only.auth-none.yml)
+offline mega2-private-init
+offline mega2-private-check
+"${bridge[@]}" up -d --wait --no-deps --force-recreate mega2
 
 docker compose -p mega2-trunk \
   -f docker/docker-compose-storage-only.yml \
@@ -228,7 +223,7 @@ docker compose -p mega2-trunk \
   git-smoke bash /repo/scripts/git_protocol_smoke_storage_only.sh
 ```
 
-To switch back to the default token sample: drop the second `-f`, then `--force-recreate mega2`.
+Omit the second `-f` and repeat shutdown, delivery, verification and recreation. Check that token mode has been restored.
 
 In-network LFS URLs (ADR-SO-04): `--env-file config/compose.env.storage-only.lfs-innetwork` sets `MEGA_HTTP__PUBLIC_BASE_URL` / `MEGA_LFS__SSH__HTTP_URL` to `http://mega2:8000` and sets `MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL=http://rustfs:9000` (presigned LFS URLs are then signed for the in-network RustFS, plan-20261001 FIX-BB-03), so LFS hrefs are reachable from inside the `git-smoke` container. Opt-in case: `HTTP LFS push and pull (trunk)` (needs `MEGA2_GIT_SMOKE_PUSH=1` + `MEGA2_GIT_SMOKE_LFS=1` + token).
 
@@ -555,7 +550,7 @@ The SSH cases use `LIBRA_SSH_COMMAND` to point at a wrapper script for the curre
 
 The views stack's database `mega2_hp25_views` does not inherit `pg_trgm` from the default database `mega2`. An existing volume does not rerun `docker/traces_pg_trgm_init.sql` either. Set `MEGA2_TRACES_PG_ADMIN_URL` and `MEGA2_TRACES_PG_APP_ROLE` for this database separately, then run `scripts/traces_pg_trgm_bootstrap.sh --apply`. `--check` only reads the catalog. If the extension is already in another schema, the script refuses and leaves the catalog unchanged. The auth-none overlay does not change the Postgres service, so it keeps the base init mount.
 
-The views stack shares the RustFS bucket `mega2` with the default stack; the separate database and Redis logical database 1 can be cleaned up manually when the helper is not running:
+The views stack shares the RustFS bucket `mega2` with the default stack. Preserve this bucket. The deletion below is only for an exclusive, disposable test project. Stop writes, ensure the helper has exited, and verify ownership of the database and Redis logical database 1. Back up and move the matching `hp25-views` directory out of the `mega2-trunk-data` volume with permissions intact. Keep the old Vault key separate from the reset database. Perform explicit cutover again for the new database.
 
 ```bash
 docker compose -p mega2-trunk -f docker/docker-compose-storage-only.yml exec -T postgres psql -U mega2 -d postgres -c 'DROP DATABASE IF EXISTS mega2_hp25_views WITH (FORCE)'
