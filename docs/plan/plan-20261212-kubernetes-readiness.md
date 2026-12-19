@@ -85,7 +85,7 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-49 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-15 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
@@ -100,6 +100,7 @@
 | `2026-12-17 22:56:59 UTC` | R67 双审修订（`v0.68`） | KRD-31 拆出 KRD-65 配置校验，KRD-61、62 分别拆出 KRD-66、67 命令行。修正交接与发布复核、测试矩阵、依赖、分组、风险、手册及账本。 | KRD-31 → 65，61 → 66，62 → 67 | 双仓计划与五份账本 |
 | `2026-12-17 22:36:15 UTC` | R66 双审修订（`v0.67`） | KRD-31 分拆为自动登记、显式确认、停机恢复、同代加入、操作手册。KRD-17 校验封签后治理链和真实 KUI-12，三方对照原外部摘要。 | KRD-31 → 61..64 | 两计划与五账本，保留已签名成员 |
 | `2026-12-17 22:16:38 UTC` | KRD-56 后 ER-03 复核修订（`v0.66`） | KRD-31 同一命令的参数与配置传递补入分发文件，核对已封签 KUI-28 之后的纯计划签名续接。 | 60 + 37 卡不变 | 双仓 M0 和五份账本 |
+| `2026-12-19 00:10:33 UTC` | KRD-15 本地验收 | CI `docker.yml` 多架构 Digest/Metadata 生成与 `imagetools` 双架构检查。 | KRD-15 | 实施证据、状态与索引 |
 | `2026-12-19 00:01:11 UTC` | KRD-49 本地验收 | `log.format` 需重启登记与热重载格式维持不半切换。 | KRD-49 | 实施证据、状态与索引 |
 | `2026-12-18 23:45:45 UTC` | KRD-14 本地验收 | 可选 `log.format`（`"text"` / `"json"`）与 boxed 热重载日志层。 | KRD-14 | 实施证据、状态与索引 |
 | `2026-12-18 22:15:46 UTC` | KRD-13 本地验收 | 移除未使用的 `tower_sessions::MemoryStore` 中间件。 | KRD-13 | 实施证据、状态与索引 |
@@ -5787,7 +5788,7 @@ absent '\.with_secure\(false\)' src/server/http_server.rs
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** **聚焦 `.github/workflows/docker.yml` 的制品生成与平台核验（`actions/upload-artifact` 策略、`mono-engine-deploy.yml` 完整 SHA 与 `actionlint` 拆至 `KRD-41`）。** 修改 [`.github/workflows/docker.yml`](../../.github/workflows/docker.yml#L236-L245) 在构建并推送多架构 manifest list 后，将 `${REGISTRY_IMAGE}@sha256:<64hex>`（单一物理行、匹配 `^[^[:space:]]+/mega2@sha256:[0-9a-f]{64}$`）写入 `mega2-manifest-digest.txt`，生成 `mega2-manifest-metadata.json`（含准确 6 个字段：`repo: "gitmono-dev/mega2"`、`workflow: ".github/workflows/docker.yml"`、`ref: "${{ github.ref_name }}"`、`head_sha: "${{ github.sha }}"`、`run_id: "${{ github.run_id }}"`、`run_attempt: "${{ github.run_attempt }}"`），并将不可变 digest 输出至 `GITHUB_STEP_SUMMARY`。调用 `docker buildx imagetools inspect` 分别断言 `linux/amd64` 与 `linux/arm64` 两份平台清单存在。 保留发布步骤原有架构核验。另在 `jobs.docker.steps` 增加独立的 `id: verify_manifest` 步骤，紧接发布步骤、先于制品上传，以已解析的不可变 digest 为 `$immutable`，使用下述精确检查行，`set -euo pipefail`，任一平台缺失立即失败。
 
@@ -5801,16 +5802,16 @@ absent '\.with_secure\(false\)' src/server/http_server.rs
 
 **Acceptance criteria:**
 
-- [ ] `docker.yml` 写入 `mega2-manifest-digest.txt` 的唯一物理行匹配 `^[^[:space:]]+/mega2@sha256:[0-9a-f]{64}$`
-- [ ] `docker.yml` 生成包含 `repo`、`workflow`、`ref`、`head_sha`、`run_id`、`run_attempt` 6 字段的 `mega2-manifest-metadata.json`
-- [ ] `docker.yml` 通过 `docker buildx imagetools inspect` 校验 `linux/amd64` 平台清单存在
-- [ ] `docker.yml` 通过 `docker buildx imagetools inspect` 校验 `linux/arm64` 平台清单存在
-- [ ] `docker.yml` 将不可变 digest 行输出至 `GITHUB_STEP_SUMMARY`
-- [ ] `.github/workflows/docker.yml` 通过 Python `yaml.safe_load` 语法校验
+- [x] `docker.yml` 写入 `mega2-manifest-digest.txt` 的唯一物理行匹配 `^[^[:space:]]+/mega2@sha256:[0-9a-f]{64}$`
+- [x] `docker.yml` 生成包含 `repo`、`workflow`、`ref`、`head_sha`、`run_id`、`run_attempt` 6 字段的 `mega2-manifest-metadata.json`
+- [x] `docker.yml` 通过 `docker buildx imagetools inspect` 校验 `linux/amd64` 平台清单存在
+- [x] `docker.yml` 通过 `docker buildx imagetools inspect` 校验 `linux/arm64` 平台清单存在
+- [x] `docker.yml` 将不可变 digest 行输出至 `GITHUB_STEP_SUMMARY`
+- [x] `.github/workflows/docker.yml` 通过 Python `yaml.safe_load` 语法校验
 
 **Verification:**
 
-- [ ] `docker.yml` 可被 Python `yaml.safe_load` 解析：
+- [x] `docker.yml` 可被 Python `yaml.safe_load` 解析：
 
 ```python
 import pathlib, yaml
@@ -5818,7 +5819,7 @@ yaml.safe_load(pathlib.Path(".github/workflows/docker.yml").read_text())
 print("DOCKER_YAML_OK")
 ```
 
-- [ ] `docker.yml` 校验 `mega2-manifest-digest.txt` 格式与 `GITHUB_STEP_SUMMARY` 输出：
+- [x] `docker.yml` 校验 `mega2-manifest-digest.txt` 格式与 `GITHUB_STEP_SUMMARY` 输出：
 
 ```python
 import pathlib
@@ -5830,7 +5831,7 @@ if "^[^[:space:]]+/mega2@sha256:[0-9a-f]{64}$" not in d:
 print("DIGEST_FORMAT_OK")
 ```
 
-- [ ] `docker.yml` 写出 `mega2-manifest-metadata.json` 全部 6 个标准字段：
+- [x] `docker.yml` 写出 `mega2-manifest-metadata.json` 全部 6 个标准字段：
 
 ```python
 import pathlib
@@ -5843,7 +5844,7 @@ if ".github/workflows/docker.yml" not in raw or "gitmono-dev/mega2" not in raw:
 print("METADATA_FIELDS_OK")
 ```
 
-- [ ] 解析真实 `jobs.docker.steps`，核对不可变 digest 对 `linux/amd64` 的校验。删除新步骤必须拒绝，缺平台样本必须失败。
+- [x] 解析真实 `jobs.docker.steps`，核对不可变 digest 对 `linux/amd64` 的校验。删除新步骤必须拒绝，缺平台样本必须失败。
 
 ```python
 import json, pathlib, subprocess, yaml
@@ -5875,7 +5876,7 @@ print("amd64 verified")
 
 ```
 
-- [ ] 解析真实 `jobs.docker.steps`，核对不可变 digest 对 `linux/arm64` 的校验。删除新步骤必须拒绝，缺平台样本必须失败。
+- [x] 解析真实 `jobs.docker.steps`，核对不可变 digest 对 `linux/arm64` 的校验。删除新步骤必须拒绝，缺平台样本必须失败。
 
 ```python
 import json, pathlib, subprocess, yaml
@@ -34469,6 +34470,9 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-15（2026-12-19 00:10:33 UTC，`CARD_BASE=fe8f40b28c4c08f8607e0027d8845e1511e796c7`）。已核对 KRD-49 父链、签名头与末尾 DCO，回填其 SHA。解析现场 docker job 的 5 项指定检查均通过。首轮缺仓库字面量，现发布前核对 GITHUB_REPOSITORY。用 Libra 本地标签执行版本通道计算，另验原生构建结果门。按 Buildx 官方 imagetools create 的 metadata-file 描述读取清单摘要，保留标签平台检查，再独立核验不可变引用。用本卡实际三个 Bash 步骤和本地 Docker 命令替身核验 14 例，含双平台成功、旧版不更新通道、标签或摘要缺平台、重复、命令失败、非法摘要与错误仓库，核对六字段、单行文件、摘要及通道源。格式、Clippy、双语链接通过。stock actionlint 1.7.12 只报 queue，采用 KRD-41 规定的 PR 654 构建额外验证原文件和两个负控。未向外部仓库发布。真实 runner、生产 registry、上传和双架构结果由 KRD-17 的 D 核对。
+ER-05 的一项 P2 已补实测。用仅监听本机的临时 Registry 3 接收两个无层 OCI 测试清单，以 Buildx v0.37.2 逐段执行工作流原始发布、核验、通道 Bash。按摘要读回及四个标签读回的内容哈希都与创建结果一致，amd64 与 arm64 完整，六字段及摘要逐字相符。清单元数据为 `{"containerimage.descriptor":{"mediaType":"application/vnd.oci.image.index.v1+json","digest":"sha256:48987e4c7ae2d46696feb7547f993c1c06a16fd10ae9839488933174adfe6bb1","size":645},"image.name":"127.0.0.1:32798/fixture/mega2"}`。已删除并复扫测试容器及匿名卷。 本卡 SHA 由后续提交回填。
+
 KRD-49（2026-12-19 00:01:11 UTC，`CARD_BASE=9ffd7c5856f908a570641ca8effcd4949c9d4fe2`）。已核对 KRD-14 父链、签名头与末尾 DCO，回填其 SHA。配置快照只登记 `log.format` 需重启。纯格式变化保持原快照，混合变化仅更新 level、print_std 和 with_ansi，重复应用仍提示重启。订阅端在初始化时捕获格式，控制台和文件输出的 writer 随重载重建。精确测试三项通过，含 text 到 json 与反向的请求，在同一活动 span 内重载并核验过滤、写入目的地、原格式及 JSON span 字段。另跑 CLI 13 项、commands 132 项、配置 149 项和真实进程 JSON 两项，格式、Clippy、两项构建、GC-11 与围栏调用守卫通过。临时测试服务、卷、网络已删除。重启语义由 KRD-14 文档覆盖。 本卡 SHA 由后续提交回填。
 
 KRD-14（2026-12-18 23:45:45 UTC，`CARD_BASE=b88965023ef417611702021e31d3dfa5801bb13b`）。已核对 KRD-13 父链、签名头与末尾 DCO，回填其 SHA。四项精确测试通过。默认及显式 text 输出文本，环境变量覆盖 TOML 后 stdout、按小时滚动文件逐行解析 JSON，无 ANSI 和测试令牌。额外运行真实 CLI，未设置、text、json 退出 0，未知值退出 1，仅提示取值范围。两份样例只改注释，沿用固定 worker 48 运行两项 `config validate --deny-warnings` 成功。锁文件只新增 tracing-serde 0.2.0 与 tracing-subscriber 的相应依赖边。仓外微基准链接本次编译依赖，以相同的 boxed JSON、双 reload 层、计数字节 writer 测试 5 轮各十万条带序号、来源、路径的启动事件，每轮平均 1011 至 1016 ns/条，不含磁盘或终端耗时。text 的新分配限于构建层时。CLI 12 项、commands 132 项、模型和验证及热重载 147 项通过，临时服务已清理。双语配置、集成说明及示例已同步，Rust 完整结构体字面量需补 `format`。重启报告和保持初始格式的订阅端边界按计划由 KRD-49 实现。
@@ -34853,8 +34857,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-12` | `in-progress` / `locally-accepted` | `3275e0a8d1dcfd9970dd02411a6d5bf45096c55e` | PASS (exit=0): checks 7/7; tests 4/4; tests 12/12; tests 132/132; tests 135/135; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:f31f6444e5491e45c955c27e049fa09b08e10af34cf1028a99f7b3e39cbabdc8 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md | 继承 `KRD-17` |
 | `KRD-13` | `in-progress` / `locally-accepted` | `b88965023ef417611702021e31d3dfa5801bb13b` | PASS (exit=0): checks 6/6; tests 5/5; tests 12/12; tests 132/132; tests 32/32; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:dbd03eca80a01992796e5f4cdbeb72b48b8c3e0d3c6785c857ff185ac1a2a10c | `N/A` | 继承 `KRD-17` |
 | `KRD-14` | `in-progress` / `locally-accepted` | `9ffd7c5856f908a570641ca8effcd4949c9d4fe2` | PASS (exit=0): checks 4/4; tests 4/4; checks 2/2; tests 12/12; tests 132/132; tests 147/147; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:a5f9c31cfbae4cd7885d7ac7b22137bcab6554686e20a47cb626ecdf085deab8 | PASS (exit=0): config/config.toml; config/config-review.toml; docs/refactoring/integration.md; docs/configuration.md; docs/configuration.zh.md | 继承 `KRD-17` |
-| `KRD-49` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 3/3; tests 3/3; tests 13/13; tests 132/132; tests 149/149; tests 2/2; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=0): sha256:55f88452ea0646114b96b2094c29f7869b6ecb1f08820952a69649a57d071ce2 | `N/A` | 继承 `KRD-17` |
-| `KRD-15` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-49` | `in-progress` / `locally-accepted` | `fe8f40b28c4c08f8607e0027d8845e1511e796c7` | PASS (exit=0): checks 3/3; tests 3/3; tests 13/13; tests 132/132; tests 149/149; tests 2/2; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=0): sha256:55f88452ea0646114b96b2094c29f7869b6ecb1f08820952a69649a57d071ce2 | `N/A` | 继承 `KRD-17` |
+| `KRD-15` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 5/5; cases 14/14; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:b7c17ea097968a951754cbc1cc1d6c00e69932f6b0903d9c15719a6ba7bca1f3 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-41` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-57` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-58` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |

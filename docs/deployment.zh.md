@@ -61,6 +61,8 @@ docker compose -f <文件> down      # 具名卷保留数据；down -v 清空
 
 **双仓协同发布：** mega2 与 MegaUI 必须发布同一稳定版本。两个仓库都要存在同名 tag，且最新 `main` CI 均为 `success`；任一仓库缺少同名 tag、CI 运行中或失败时，`.github/workflows/docker.yml` 会阻止镜像发布。同一个 tag（含次版本通道与 `latest`）会发布到 `genedna/mega2`、`genedna/megaui`、`genedna/megaui-db-init` 与 `genedna/megaui-collab`。
 
+**按摘要部署。** 发布工作流保留版本标签的架构检查，并使用 Buildx 创建清单时返回的摘要再次核验 `linux/amd64` 和 `linux/arm64`。检查通过后，`mega2-manifest-digest.txt` 和工作流摘要会给出同一行不可变镜像引用 `<命名空间>/mega2@sha256:<64 位小写十六进制值>`。部署时可直接使用这一行固定镜像。先用 `mega2-manifest-metadata.json` 中的 `repo`、`workflow`、`ref`、`head_sha`、`run_id` 和 `run_attempt` 核对仓库、工作流、版本标签、提交及本次运行和重试序号。
+
 ### 2.2 源码构建的测试 / 实验栈：`docker/docker-compose-storage-only.yml`
 
 [`docker/docker-compose-storage-only.yml`](../docker/docker-compose-storage-only.yml) 是从源码**构建**镜像的本地 / 实验室参考栈（用于部署演练与 smoke，不是正式分发形态）：mega2 + Postgres + Redis + RustFS，挂载 [`config/config-storage-only.toml`](../config/config-storage-only.toml)。与 IT 栈 `docker/docker-compose.test.yml` 可并存（端口不冲突）。

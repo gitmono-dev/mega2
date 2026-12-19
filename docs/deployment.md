@@ -61,6 +61,8 @@ For the full mega2 + [MegaUI](https://github.com/gitmono-dev/megaui) workspace, 
 
 **Coordinated releases:** mega2 and MegaUI must publish the same stable version. Both repositories need the matching tag and successful latest CI on `main`; `.github/workflows/docker.yml` blocks image publication when either side is missing the tag or has failing or incomplete CI. The same tag (and its minor channel and `latest`) is published to `genedna/mega2`, `genedna/megaui`, `genedna/megaui-db-init`, and `genedna/megaui-collab`.
 
+**Deploy by digest.** The release workflow checks the version tag and then verifies `linux/amd64` and `linux/arm64` again using the manifest digest returned by Buildx at creation. After verification, `mega2-manifest-digest.txt` and the workflow summary contain the same single-line reference, `<namespace>/mega2@sha256:<64 lowercase hex digits>`. Use that line to pin the deployed image. First check `repo`, `workflow`, `ref`, `head_sha`, `run_id` and `run_attempt` in `mega2-manifest-metadata.json` against the repository, workflow, release tag, commit, run and attempt.
+
 ### 2.2 Source-built test / lab stack: `docker/docker-compose-storage-only.yml`
 
 [`docker/docker-compose-storage-only.yml`](../docker/docker-compose-storage-only.yml) is the local / lab reference stack that **builds** the image from source (for deployment rehearsals and smoke tests — not the official distribution form): mega2 + Postgres + Redis + RustFS, mounting [`config/config-storage-only.toml`](../config/config-storage-only.toml). It can coexist with the IT stack `docker/docker-compose.test.yml` (no port conflicts).

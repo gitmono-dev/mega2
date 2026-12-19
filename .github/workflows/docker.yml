@@ -201,9 +201,8 @@ jobs:
           META_TAGS: ${{ steps.meta.outputs.tags }}
           REF_NAME: ${{ github.ref_name }}
           MINOR_TAG: ${{ steps.channels.outputs.minor_tag }}
-          PUBLISH_MINOR: ${{ steps.channels.outputs.minor_latest }}
-          PUBLISH_LATEST: ${{ steps.channels.outputs.latest }}
         run: |
+          test "$GITHUB_REPOSITORY" = gitmono-dev/mega2
           shopt -s nullglob
           digest_files=("$RUNNER_TEMP"/digests/*)
           if (( ${#digest_files[@]} != 2 )); then
@@ -233,13 +232,45 @@ jobs:
             exit 1
           fi
 
-          docker buildx imagetools create "${immutable_tags[@]}" "${sources[@]}"
+          docker buildx imagetools create --metadata-file "$RUNNER_TEMP/mega2-index.json" \
+            "${immutable_tags[@]}" "${sources[@]}"
           docker buildx imagetools inspect --raw "$REGISTRY_IMAGE:$REF_NAME" |
             jq -e '[.manifests[] | select(.platform.os == "linux") | .platform.architecture] | sort == ["amd64", "arm64"]'
 
+      - name: Verify and record immutable manifest
+        id: verify_manifest
+        shell: bash
+        run: |
+          set -euo pipefail
+          digest=$(jq -ers '
+            select(length == 1) | .[0]["containerimage.descriptor"].digest
+            | strings | select(test("^sha256:[0-9a-f]{64}\\z"))
+          ' "$RUNNER_TEMP/mega2-index.json")
+          immutable="$REGISTRY_IMAGE@$digest"
+          if [[ ! "$immutable" =~ ^[^[:space:]]+/mega2@sha256:[0-9a-f]{64}$ ]]; then
+            echo "Invalid immutable mega2 image reference" >&2
+            exit 1
+          fi
+          docker buildx imagetools inspect --raw "$immutable" | jq -e '[.manifests[] | select(.platform.os == "linux") | .platform.architecture] | sort == ["amd64", "arm64"]'
+          printf '%s\n' "$immutable" > mega2-manifest-digest.txt
+          jq -n --arg repo "$GITHUB_REPOSITORY" --arg ref "$GITHUB_REF_NAME" --arg head_sha "$GITHUB_SHA" \
+            --arg run_id "$GITHUB_RUN_ID" --arg run_attempt "$GITHUB_RUN_ATTEMPT" \
+            '{repo: $repo, workflow: ".github/workflows/docker.yml", ref: $ref,
+              head_sha: $head_sha, run_id: $run_id, run_attempt: $run_attempt}' > mega2-manifest-metadata.json
+          cat mega2-manifest-digest.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Update mutable channels from verified manifest
+        shell: bash
+        env:
+          MINOR_TAG: ${{ steps.channels.outputs.minor_tag }}
+          PUBLISH_MINOR: ${{ steps.channels.outputs.minor_latest }}
+          PUBLISH_LATEST: ${{ steps.channels.outputs.latest }}
+        run: |
+          set -euo pipefail
+          read -r immutable < mega2-manifest-digest.txt
           if [[ "$PUBLISH_MINOR" == true ]]; then
-            docker buildx imagetools create --tag "$REGISTRY_IMAGE:$MINOR_TAG" "$REGISTRY_IMAGE:$REF_NAME"
+            docker buildx imagetools create --tag "$REGISTRY_IMAGE:$MINOR_TAG" "$immutable"
           fi
           if [[ "$PUBLISH_LATEST" == true ]]; then
-            docker buildx imagetools create --tag "$REGISTRY_IMAGE:latest" "$REGISTRY_IMAGE:$REF_NAME"
+            docker buildx imagetools create --tag "$REGISTRY_IMAGE:latest" "$immutable"
           fi
