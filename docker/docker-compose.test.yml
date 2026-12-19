@@ -1,3 +1,6 @@
+# Keep service names project-scoped. For concurrent app stacks, override
+# both the published ports and the explicit default network name together.
+# See docs/deployment.md section 2.3 for the isolated Redis and port settings.
 services:
   postgres:
     image: postgres:18.7-alpine3.24

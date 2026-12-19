@@ -336,6 +336,35 @@ MegaUI's `scripts/e2e-live-stack.sh` still builds only `mega2`, `website-db-init
 
 The test stack has no persistent Redis volume. If keeping an existing database after a Redis restart, follow [Snowflake ID allocation](#snowflake-id-allocation) to stop writers, audit history and perform controlled recovery. Use `down -v` and rebuild only for an isolated test project whose ownership you have verified and whose data you can discard in full.
 
+**Concurrent application tests.** Run this example from the repository root with a Docker Compose version that supports `!override`. It only renders the `app` profile and base services and removes the temporary file on exit. Give each stack a unique project name and a matching default network name. Use `!override` to clear host ports for PostgreSQL, Redis and RustFS and map mega2 container port 8000 to a dynamic loopback port. Each project runs its own Redis instance. The `/0` suffix selects a logical database and cannot isolate projects on its own. Review other profiles’ ports and mounts before enabling them.
+
+```bash
+(
+  set -eu
+  WORKDIR="$(mktemp -d)"
+  trap 'rm -f "$WORKDIR/override.yml"; rmdir "$WORKDIR"' EXIT
+  PROJ="it-$(openssl rand -hex 16)"
+  cat > "$WORKDIR/override.yml" <<YAML
+services:
+  postgres:
+    ports: !override []
+  redis:
+    ports: !override []
+  rustfs:
+    ports: !override []
+  mega2:
+    ports: !override ["127.0.0.1::8000"]
+    environment:
+      MEGA_REDIS__URL: redis://redis:6379/0
+networks:
+  default:
+    name: "${PROJ}-net"
+YAML
+  COMPOSE_PROFILES= docker compose -p "$PROJ" -f docker/docker-compose.test.yml \
+    -f "$WORKDIR/override.yml" --profile app config --quiet
+)
+```
+
 ## 3. Binary / container deployment
 
 If you don't want to build from source, use the official release image on Docker Hub, `genedna/mega2:latest` (the same image the evaluation compose stacks pull). To build the binary yourself:

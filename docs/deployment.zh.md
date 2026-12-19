@@ -336,6 +336,35 @@ MegaUI 的 `scripts/e2e-live-stack.sh` 仍只构建 `mega2`、`website-db-init`�
 
 测试栈未为 Redis 配置持久卷。保留旧库时，Redis 重启后按 [Snowflake 发号进程](#snowflake-发号进程) 停写、审计并受控恢复。只有已确认归属且数据全部可丢弃的隔离测试项目，才可对该项目执行 `down -v` 后重建。
 
+**并行测试应用栈。** 在仓库根目录用支持 `!override` 的 Docker Compose 验证下面的覆盖文件。该示例只渲染 `app` 及其基础服务，退出时删除临时文件。每个栈须使用独立项目名和对应的默认网络名。用 `!override` 清除 PostgreSQL、Redis 和 RustFS 的宿主机端口，再将 mega2 的容器端口 8000 映射到回环地址上的动态端口。每个项目使用自己的 Redis 实例，`/0` 指定逻辑库，单靠库号无法隔离两个项目。启用其他 profile 前请另行处理其端口和挂载。
+
+```bash
+(
+  set -eu
+  WORKDIR="$(mktemp -d)"
+  trap 'rm -f "$WORKDIR/override.yml"; rmdir "$WORKDIR"' EXIT
+  PROJ="it-$(openssl rand -hex 16)"
+  cat > "$WORKDIR/override.yml" <<YAML
+services:
+  postgres:
+    ports: !override []
+  redis:
+    ports: !override []
+  rustfs:
+    ports: !override []
+  mega2:
+    ports: !override ["127.0.0.1::8000"]
+    environment:
+      MEGA_REDIS__URL: redis://redis:6379/0
+networks:
+  default:
+    name: "${PROJ}-net"
+YAML
+  COMPOSE_PROFILES= docker compose -p "$PROJ" -f docker/docker-compose.test.yml \
+    -f "$WORKDIR/override.yml" --profile app config --quiet
+)
+```
+
 ## 3. 二进制 / 容器部署
 
 不想从源码构建时，可以直接用 Docker Hub 上的正式发布镜像 `genedna/mega2:latest`（评估栈 compose 文件拉取的就是它）。自行构建二进制：
