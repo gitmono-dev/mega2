@@ -1,0 +1,12 @@
+{
+  "deployment": {
+    "mode": "storage-only",
+    "project_name": "mega2"
+  },
+  "paths": {
+    "data_dir": "/tmp/m2-data"
+  },
+  "ssh": {
+    "enabled": false
+  }
+}

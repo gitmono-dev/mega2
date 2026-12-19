@@ -246,8 +246,9 @@ bind 目录与 `paths.secrets_dir`；后者在未被显式覆盖时解析为 `$D
 
 ## 10. 严格 CLI 分发、生命周期门控与兼容环境变量别名（DL-42）
 
-安装器 CLI 只接受已注册的命令与参数。未注册子命令与未知参数会在访问终端、磁盘、
-Docker、数据库或存储之前以非零状态立即退出；未知参数与未注册的 `config` 动作（如裸 `config`、
+安装器 CLI 只接受已注册的命令与参数。未注册子命令与未知参数会在任何部署状态落盘、
+交互向导、Docker、数据库或存储操作之前以非零状态立即退出（具备 `python3` 时 CLI 分发会使用
+并清理私有临时运行目录，缺少 `python3` 时则在解压前直接阻断）；未知参数与未注册的 `config` 动作（如裸 `config`、
 `config unknown` 或 `config frobnicate`，与 `DL-04` 只读配置导出契约保持一致）返回
 `UNKNOWN_ARGUMENT`，未知顶层或生命周期子命令（例如 `not-a-command`、裸 `migrate`、
 `migrate frobnicate`、`backup frobnicate`、`update frobnicate` 或裸 `test`）返回
@@ -314,3 +315,49 @@ Docker、数据库或存储之前以非零状态立即退出；未知参数与�
 | `MEGA2_OCI_MAX_LAYER_SIZE` | `oci.max_upload_chunk_bytes`（`oci.max_layer_size` 同步映射规范值、来源与状态；按精确整数缩放兼容 `1.5G`、`1 G`、`1048576B`、`01048576`、`1048576.0` 等 `1M..64G` 写法） |
 
 未显式覆盖时，`paths.secrets_dir` 解析为 `$DEPLOY_DIR/secrets/$PROJECT`。
+
+## 11. 外部配置与通用覆写（DL-05）
+
+`scripts/deploy_local/py/config_loader.py` 实现非交互配置输入。`--config PATH` 接受嵌套
+JSON 对象或 dotenv 文件。配置文件必须是普通文件：符号链接目标（或其祖先目录）、目录、设备与
+FIFO 均以 `UNSAFE_PATH` 立即拒绝且绝不阻塞；读取上限为 1 MiB 并按 UTF-8 解码。JSON 键与值类型
+均由 `options_schema.py` 校验：对已声明叶子键传入空对象 `{}` 报 `INVALID_VALUE`，
+未声明命名空间 `{}` 报 `UNKNOWN_OPTION`，拒绝 `NaN`/`Infinity` 与重复/冲突键
+（`INVALID_JSON`、`DUPLICATE_CONFIG_KEY`）；上述错误均在写入任何状态之前以退出码 2 退出。
+dotenv 仅接受字面 `MEGA2_*` 字符串赋值（另含兼容 `NO_COLOR` 别名），允许可选 `export` 与
+`#` 注释（仅行首或空格/制表符后的 `#` 作为注释起始，无引号 `longpassword#1`、`#longpassword`
+与 URL 片段原样保留）。单引号内容严格按字面值读取；双引号仅允许 `\"` 与 `\\` 转义（其余反斜杠
+序列一律以 `UNSAFE_DOTENV` 拒绝）。静态 Python AST 白名单逐项校验赋值：变量展开、命令替换、
+shell 操作符、三引号、隐式引号拼接、重复名称、格式错误的行与异常分隔符均被拒绝，绝不通过 `source` 执行该文件。
+
+```bash
+./deploy-local.sh --config ./deploy.json --print-config
+./deploy-local.sh --config ./deploy.env --set ui.lang=en --print-config
+./deploy-local.sh --unset mega2.public_url --print-config
+./deploy-local.sh --unset mega2.public_url
+```
+
+`--set KEY=VALUE` 创建带 `cli` 来源的 `explicit` 值（空值记为 `explicit-empty`）。任何
+`secret=True` 键都在后续处理或持久化前以 `SECRET_PLAINTEXT_FORBIDDEN` 拒绝；请改用
+`--secret-file`、`--secret-fd`、兼容环境变量别名或无回显 TTY 输入。`--unset KEY` 清除手填或配置覆写并在内存中重新激活 Schema 派生规则；目标持久化文件
+`<deploy_dir>/deploy-state.json` 按 CLI `--set deployment.deploy_dir`、`MEGA2_DEPLOY_DIR`、
+`--config` 中的 `deployment.deploy_dir` 或默认 `~/.mega2` 顺序选定（`--unset deployment.deploy_dir`
+清除该选定文件中的键，而不会改写 `~/.mega2`）。`--print-config` / `config show` 只读读取
+`<deploy_dir>/deploy-state.json` 而不写入磁盘，而单独传入 `--unset KEY`（不带导出动作）
+会在全部参数校验通过后原子移除 `<deploy_dir>/deploy-state.json` 中最终仍为清除态的对应手填覆盖
+并保留其余键。若磁盘上尚不存在 `deploy-state.json`，`HOME` 或部署目录经过符号链接不会阻塞只读导出、
+校验或 `--unset`；一旦 `deploy-state.json` 已存在，则文件本身及其祖先路径均禁止符号链接且需对调用者可读（否则报
+`UNSAFE_PATH`）；若部署目录不可检索（缺少 `x` 检索权限，导致 `lstat` 探测返回 `EACCES`
+或其他非缺失 I/O 错误），则会在任何导出、校验或清理操作前直接以 `CONFIG_READ_FAILED`（退出码 `2`）
+失败阻断，而不会误判为无持久化文件。若目录不可列举但仍具备检索权限（例如属主模式 `0100` 或 `0300`），
+`lstat` 探测与只读读取仍可执行，而持久化 `--unset` 会以 `OPERATION_FAILED`（退出码 `2`）失败：
+当目录不可写时（如 `0100`）在替换文件前失败且原文件不变，当原子替换完成后再以只读方式打开父目录或执行
+`fsync` 失败时（如 `0300`）则更新已落盘。总体而言，写前校验错误及原子 `os.replace` 重命名前的
+I/O 失败保证 `deploy-state.json` 逐字节不变；若原子重命名已提交后在打开父目录或目录 `fsync`
+持久性阶段发生错误，则以退出码 2（`OPERATION_FAILED`）退出，文件已为更新后的原子态且无重命名后回滚。所有 `--set`、`--unset` 与 `--accept-image-drift` 严格按 CLI 参数顺序
+生效。仅传 `--config`/`--set` 而不带 `--print-config`/`config show` 时只做校验并以 0/2 退出；
+与 `--dump-defaults`/`config defaults` 混用、重复 `--config` 或混用/重复导出动作返回
+`CONFLICTING_ARGUMENT`（为空/`-` 开头取值以及导出动作后多余位置参数返回 `UNKNOWN_ARGUMENT`）。
+解析优先级保持
+`Schema 默认值 < saved 手填状态 < --config < MEGA2_* 环境变量 < CLI 标志/--set/--unset/--secret-* < TUI 编辑`。
+不传这些自动化参数时，原有交互向导与位置式 Compose/模式调用保持不变。

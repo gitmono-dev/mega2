@@ -1998,6 +1998,7 @@ def main(argv):
 # Every export is deterministic, read-only and never opens a terminal.
 # ---------------------------------------------------------------------------
 
+from deploy_local.py import config_loader
 from deploy_local.py import options_schema as schema
 
 
@@ -2358,8 +2359,14 @@ def _lifecycle_route(args, stage, err, unlocked=None, handlers=None):
     return _write_error(err, "ROUTE_HANDLER_NOT_REGISTERED", "The lifecycle route handler is not registered in this build.", 78)
 
 
-def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, stdout=None, stderr=None, wizard=None):
-    """Strict CLI dispatcher: registered subcommands only, central gates, redacted exports."""
+def _take_cli_value(args, index, flag):
+    if index + 1 >= len(args) or args[index + 1] == "" or args[index + 1].startswith("-"):
+        return None, index, ("UNKNOWN_ARGUMENT", f"{flag} requires a non-empty value.")
+    return args[index + 1], index + 2, None
+
+
+def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, stdout=None, stderr=None, wizard=None, state_saver=None, state_stat=None):
+    """Strict CLI dispatcher: gates, redacted exports, `--config` and `--set`/`--unset`."""
     args = list(sys.argv[1:] if argv is None else argv)
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
@@ -2375,25 +2382,152 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
             return int(wizard(args) or 0)
         if args and args[0] in LIFECYCLE_COMMANDS:
             return _lifecycle_route(args, stage, err, unlocked=unlocked, handlers=handlers)
-        drift_count = args.count("--accept-image-drift")
-        if drift_count > 1:
-            return _write_error(err, "UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
-        accept_drift = drift_count == 1
-        cleaned = [value for value in args if value != "--accept-image-drift"] if accept_drift else args
-        cli_values = {"deployment.accept_image_drift": True} if accept_drift else None
-        if not accept_drift and cleaned in (["--dump-defaults"], ["config", "defaults"]):
+
+        config_path = None
+        cli_ops = []
+        has_override_input = False
+        accept_drift = False
+        action = None
+        index = 0
+        while index < len(args):
+            value = args[index]
+            if value == "--config":
+                if config_path is not None:
+                    return _write_error(err, "CONFLICTING_ARGUMENT", "Only one --config file is accepted.")
+                config_path, index, refusal = _take_cli_value(args, index, value)
+                if refusal is not None:
+                    return _write_error(err, refusal[0], refusal[1])
+                has_override_input = True
+            elif value.startswith("--config="):
+                if config_path is not None:
+                    return _write_error(err, "CONFLICTING_ARGUMENT", "Only one --config file is accepted.")
+                inline = value.split("=", 1)[1]
+                if inline == "" or inline.startswith("-"):
+                    return _write_error(err, "UNKNOWN_ARGUMENT", "--config requires a non-empty path.")
+                config_path = inline
+                has_override_input = True
+                index += 1
+            elif value == "--set":
+                item, index, refusal = _take_cli_value(args, index, value)
+                if refusal is not None:
+                    return _write_error(err, refusal[0], refusal[1])
+                cli_ops.append(("set", item))
+                has_override_input = True
+            elif value.startswith("--set="):
+                inline = value.split("=", 1)[1]
+                if inline == "" or inline.startswith("-"):
+                    return _write_error(err, "UNKNOWN_ARGUMENT", "--set requires a KEY=VALUE operand.")
+                cli_ops.append(("set", inline))
+                has_override_input = True
+                index += 1
+            elif value == "--unset":
+                item, index, refusal = _take_cli_value(args, index, value)
+                if refusal is not None:
+                    return _write_error(err, refusal[0], refusal[1])
+                cli_ops.append(("unset", item))
+                has_override_input = True
+            elif value.startswith("--unset="):
+                inline = value.split("=", 1)[1]
+                if inline == "" or inline.startswith("-"):
+                    return _write_error(err, "UNKNOWN_ARGUMENT", "--unset requires a key operand.")
+                cli_ops.append(("unset", inline))
+                has_override_input = True
+                index += 1
+            elif value == "--accept-image-drift":
+                if accept_drift:
+                    return _write_error(err, "UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
+                accept_drift = True
+                cli_ops.append(("cli_flag", ("deployment.accept_image_drift", True)))
+                index += 1
+            elif value in ("--print-config", "--dump-defaults"):
+                if action is not None:
+                    return _write_error(err, "CONFLICTING_ARGUMENT", "Only one export action is accepted.")
+                action = value
+                index += 1
+            elif value == "config" and index + 1 < len(args) and args[index + 1] in ("show", "defaults"):
+                if action is not None:
+                    return _write_error(err, "CONFLICTING_ARGUMENT", "Only one export action is accepted.")
+                action = "config " + args[index + 1]
+                index += 2
+            elif value == "config":
+                return _write_error(err, "UNKNOWN_ARGUMENT", "The config action is not registered.")
+            elif action is not None and not value.startswith("-"):
+                return _write_error(err, "UNKNOWN_ARGUMENT", "Unexpected argument after action.")
+            else:
+                code, msg = _unregistered(value)
+                return _write_error(err, code, msg)
+
+        if action in ("--dump-defaults", "config defaults"):
+            if accept_drift:
+                return _write_error(err, "UNKNOWN_ARGUMENT", "--accept-image-drift cannot be combined with schema defaults.")
+            if has_override_input:
+                return _write_error(err, "CONFLICTING_ARGUMENT", "Schema defaults do not accept override inputs.")
             payload = defaults_bytes()
-        elif cleaned in (["--print-config"], ["config", "show"]):
-            payload = show_bytes(environ=environment, cli_values=cli_values)
-        elif accept_drift and cleaned == []:
-            return _write_error(err, "UNKNOWN_ARGUMENT", "--accept-image-drift requires a registered action.")
-        elif cleaned and cleaned[0] == "config":
-            return _write_error(err, "UNKNOWN_ARGUMENT", "The config action is not registered.")
-        elif cleaned:
-            code, msg = _unregistered(cleaned[0])
-            return _write_error(err, code, msg)
+        elif action in ("--print-config", "config show"):
+            parsed_cfg = config_loader.parse_config(config_path, environ=environment) if config_path is not None else None
+            saved_path = config_loader.resolve_saved_state_path(
+                environ=environment,
+                config_values=parsed_cfg,
+                cli_ops=cli_ops,
+            )
+            effective_saved = (
+                saved_path
+                if config_loader.saved_state_exists(saved_path, environ=environment, stat_fn=state_stat)
+                else None
+            )
+            state = config_loader.load_state(
+                saved_path=effective_saved,
+                environ=environment,
+                config_values=parsed_cfg,
+                cli_ops=cli_ops,
+            )
+            payload = schema.json_bytes(schema.state_document(state, redact=True))
         else:
-            return _write_error(err, "UNKNOWN_SUBCOMMAND", "The subcommand is not registered.")
+            if not has_override_input:
+                if accept_drift:
+                    return _write_error(err, "UNKNOWN_ARGUMENT", "--accept-image-drift requires a registered action.")
+                return _write_error(err, "UNKNOWN_SUBCOMMAND", "The subcommand is not registered.")
+            parsed_cfg = config_loader.parse_config(config_path, environ=environment) if config_path is not None else None
+            saved_path = config_loader.resolve_saved_state_path(
+                environ=environment,
+                config_values=parsed_cfg,
+                cli_ops=cli_ops,
+            )
+            effective_saved = (
+                saved_path
+                if config_loader.saved_state_exists(saved_path, environ=environment, stat_fn=state_stat)
+                else None
+            )
+            config_loader.load_state(
+                saved_path=effective_saved,
+                environ=environment,
+                config_values=parsed_cfg,
+                cli_ops=cli_ops,
+            )
+            unset_keys = []
+            final_ops = {}
+            for op, item in cli_ops:
+                if op == "unset":
+                    key = schema.DEPRECATED_KEY_ALIASES.get(item, item)
+                    final_ops[key] = "unset"
+                    if key not in unset_keys:
+                        unset_keys.append(key)
+                elif op == "set" and isinstance(item, str) and "=" in item:
+                    key = item.split("=", 1)[0]
+                    final_ops[schema.DEPRECATED_KEY_ALIASES.get(key, key)] = "set"
+                elif op == "cli_flag" and isinstance(item, tuple) and len(item) == 2:
+                    final_ops[schema.DEPRECATED_KEY_ALIASES.get(item[0], item[0])] = "set"
+            commit_unsets = [k for k in unset_keys if final_ops.get(k) == "unset"]
+            if commit_unsets:
+                config_loader.unset_saved_values(
+                    saved_path,
+                    commit_unsets,
+                    environ=environment,
+                    saver=state_saver,
+                    stat_fn=state_stat,
+                )
+            return 0
+
         if hasattr(out, "buffer"):
             out.buffer.write(payload)
             out.buffer.flush()

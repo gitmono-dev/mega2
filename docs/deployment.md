@@ -253,7 +253,10 @@ are read-only, write no state file and never open the interactive terminal.
 ## 10. Strict CLI dispatch, lifecycle gates and legacy environment aliases (DL-42)
 
 The installer CLI accepts only registered commands and arguments. Unknown input
-exits non-zero before any terminal, disk, Docker, database or storage access;
+exits non-zero before any deployment-state writes, wizard interaction, Docker,
+database or storage operations (CLI dispatch unpacks and cleans up a private
+temporary runtime directory when `python3` is available, while missing `python3`
+stops before unpacking);
 unknown flags and unregistered `config` actions (such as bare `config`,
 `config unknown`, or `config frobnicate`, matching the `DL-04` read-only config
 export contract) answer `UNKNOWN_ARGUMENT`, while unknown top-level or
@@ -338,3 +341,72 @@ registered as Schema aliases:
 
 Unless explicitly overridden, `paths.secrets_dir` resolves to
 `$DEPLOY_DIR/secrets/$PROJECT`.
+
+## 11. External configuration and generic overrides (DL-05)
+
+`scripts/deploy_local/py/config_loader.py` implements the non-interactive inputs.
+`--config PATH` accepts a nested JSON object or a dotenv file. Config files must be
+regular files: symlinked targets (or ancestors), directories, devices and FIFOs are
+refused without blocking (`UNSAFE_PATH`), reads are bounded to one MiB and decoded as
+UTF-8. JSON keys and value types are validated against `options_schema.py`: empty
+JSON objects on declared scalar leaves fail with `INVALID_VALUE`, undeclared
+namespaces fail with `UNKNOWN_OPTION`, and non-standard constants (`NaN`,
+`Infinity`) or duplicate/conflicting keys fail with `INVALID_JSON` /
+`DUPLICATE_CONFIG_KEY` and exit status 2 before any state is written. Dotenv accepts
+only literal `MEGA2_*` string assignments (plus the legacy `NO_COLOR` alias) with
+optional `export` and `#` comments (`#` starts a comment only at line start or
+after a space/tab, so unquoted values like `longpassword#1`, `#longpassword` or URL
+fragments stay literal). Single-quoted strings are taken literally; double-quoted
+strings accept only `\"` and `\\` escapes (other backslash escapes fail closed with
+`UNSAFE_DOTENV`). A static Python AST whitelist validates every assignment:
+variable expansion, command substitution, shell operators, triple quotes, implicit
+string concatenation, duplicate names and malformed lines or separators are rejected,
+and the file is never executed with `source`.
+
+```bash
+./deploy-local.sh --config ./deploy.json --print-config
+./deploy-local.sh --config ./deploy.env --set ui.lang=en --print-config
+./deploy-local.sh --unset mega2.public_url --print-config
+./deploy-local.sh --unset mega2.public_url
+```
+
+`--set KEY=VALUE` creates an `explicit` value with `cli` provenance (an empty value
+is `explicit-empty`). Any `secret=True` key is rejected with
+`SECRET_PLAINTEXT_FORBIDDEN` before processing or persistence; use `--secret-file`,
+`--secret-fd`, a legacy environment alias or the no-echo TTY prompt instead.
+`--unset KEY` clears the manual or configured override in memory and reactivates
+schema derivation. The target saved-state file `<deploy_dir>/deploy-state.json`
+is resolved from CLI `--set deployment.deploy_dir`, else `MEGA2_DEPLOY_DIR`, else
+`--config` `deployment.deploy_dir`, else `~/.mega2` (`--unset deployment.deploy_dir`
+clears the key inside that selected state file rather than switching the target
+to `~/.mega2`). `--print-config` / `config show` reads `<deploy_dir>/deploy-state.json`
+read-only without modifying disk, while invoking `--unset KEY` without an export
+action validates all inputs first and atomically removes that key (unless a later
+`--set` re-establishes it) from `<deploy_dir>/deploy-state.json`, leaving unrelated
+saved overrides intact. When `deploy-state.json` does not exist on disk, symlinked
+`HOME` or deploy directories do not block read-only exports, validation or `--unset`;
+when `deploy-state.json` exists, it must be a non-symlink regular file without
+symlinked ancestors and readable by the caller (otherwise failing with
+`UNSAFE_PATH`), while an unsearchable deploy directory (lacking search/`x`
+permission so `lstat` lookup fails with `EACCES` or another non-absence I/O error)
+fails closed with `CONFIG_READ_FAILED` (exit `2`) before any read or write rather
+than treating the state file as missing. A non-listable directory that still grants
+search permission (such as owner mode `0100` or `0300`) permits `lstat` lookup and
+read-only access, whereas persisting `--unset` fails with `OPERATION_FAILED`
+(exit `2`): before replacing the file when the directory is not writable (e.g.
+`0100`), or after atomic replacement when opening the parent directory read-only or
+calling `fsync` for durability fails (e.g. `0300`). In general, pre-write
+validation errors and pre-rename I/O failures leave `deploy-state.json`
+byte-for-byte unchanged, whereas a post-rename parent-directory open or `fsync`
+durability error exits `2` (`OPERATION_FAILED`) after the atomic rename has already
+committed the updated file (preserving unrelated sibling keys, with no post-rename
+rollback). All `--set`, `--unset` and `--accept-image-drift`
+flags execute in exact CLI argument order. Passing `--config`/`--set` without `--print-config`/
+`config show` validates inputs and exits 0/2 without writing state; combining
+override inputs with `--dump-defaults`/`config defaults`, passing duplicate
+`--config`, or repeating/mixing export actions fails with `CONFLICTING_ARGUMENT`
+(empty/`-`-prefixed operands and trailing non-option tokens after export actions
+fail with `UNKNOWN_ARGUMENT`). The resolution order stays
+`schema defaults < saved explicit state < --config < MEGA2_* env < CLI flags/--set/--unset/--secret-* < TUI edits`.
+Invoking the installer without these automation flags keeps the original interactive
+wizard and positional Compose/mode entry unchanged.
