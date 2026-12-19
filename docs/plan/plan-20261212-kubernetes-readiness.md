@@ -85,12 +85,13 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**KRD-73 本地验收通过，待 KRD-17 发布覆盖**。仅在依赖与签名后门全部核实后推进后续任务。
+- **当前阶段**：**KRD-74 本地验收通过，待 KRD-17 发布覆盖**。仅在依赖与签名后门全部核实后推进后续任务。
 
 ### 修订历史
 
 | 时间 | 触发 | 变更内容 | 原卡 → 新卡 | 受影响的引用 |
 |---|---|---|---|---|
+| `2026-12-19 23:32:00 UTC` | KRD-74 本地验收 | VER5 清理和回执生效点审计。 | KRD-74 | 实施证据、状态与索引 |
 | `2026-12-19 22:41:34 UTC` | KRD-73 本地验收 | VER4 清理和回执生效点审计。 | KRD-73 | 实施证据、状态与索引 |
 | `2026-12-19 21:38:13 UTC` | KRD-72 本地验收 | VER3 清理和回执生效点审计。 | KRD-72 | 实施证据、状态与索引 |
 | `2026-12-19 20:17:53 UTC` | KRD-71 本地验收 | VER2 清理和回执生效点审计。 | KRD-71 | 实施证据、状态与索引 |
@@ -30988,7 +30989,7 @@ PY
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 自 `KRD-36` 拆出。按全局“隔离审计驱动”从签名原文提取并插桩，只审计 VER5，每项核对本轮日志，未命中屏障、原 PID 不同、残留或结果不符均失败。迟到写者从实际入口代际 g 推进到 g+1，仅保留 ver2 至本阶段之前的连续有效阶段。命中 pending 时比对锁内入口失效状态。本卡另命中镜像读取窗口。
 
@@ -31002,47 +31003,47 @@ PY
 
 **Acceptance criteria:**
 
-- [ ] 清理失败向上传播
-- [ ] record 后 TERM 退出非零
-- [ ] finish-live 中 TERM 退出非零
-- [ ] 收据落地后 TERM 退出非零
-- [ ] 最终提交前 TERM 退出非零
-- [ ] sigpending 后 replace 前 TERM 退出非零
-- [ ] 中断后阶段无有效回执
-- [ ] 中断后旧封签已吊销
-- [ ] VER6 拒绝无效阶段
-- [ ] 缺 cleanup_ok 拒签
-- [ ] 数字 1 不能替代布尔值
-- [ ] writer-start 窗口迟到提交被拒
-- [ ] pre-read 窗口迟到提交被拒
-- [ ] 失效后代际未被旧写者增加
-- [ ] 被吊销状态未被旧写者恢复
-- [ ] 仅保留此前有效阶段
-- [ ] 重试清理后复扫无自有残留
-- [ ] 重跑正控可封签
-- [ ] 镜像读取窗口迟到写者拒绝
+- [x] 清理失败向上传播
+- [x] record 后 TERM 退出非零
+- [x] finish-live 中 TERM 退出非零
+- [x] 收据落地后 TERM 退出非零
+- [x] 最终提交前 TERM 退出非零
+- [x] sigpending 后 replace 前 TERM 退出非零
+- [x] 中断后阶段无有效回执
+- [x] 中断后旧封签已吊销
+- [x] VER6 拒绝无效阶段
+- [x] 缺 cleanup_ok 拒签
+- [x] 数字 1 不能替代布尔值
+- [x] writer-start 窗口迟到提交被拒
+- [x] pre-read 窗口迟到提交被拒
+- [x] 失效后代际未被旧写者增加
+- [x] 被吊销状态未被旧写者恢复
+- [x] 仅保留此前有效阶段
+- [x] 重试清理后复扫无自有残留
+- [x] 重跑正控可封签
+- [x] 镜像读取窗口迟到写者拒绝
 
 **Verification:**
 
-- [ ] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，清理失败向上传播。
-- [ ] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，record 后 TERM 退出非零。
-- [ ] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，finish-live 中 TERM 退出非零。
-- [ ] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，收据落地后 TERM 退出非零。
-- [ ] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，最终提交前 TERM 退出非零。
-- [ ] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，sigpending 后 replace 前 TERM 退出非零。
-- [ ] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，中断后阶段无有效回执。
-- [ ] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，中断后旧封签已吊销。
-- [ ] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，VER6 拒绝无效阶段。
-- [ ] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，缺 cleanup_ok 拒签。
-- [ ] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，数字 1 不能替代布尔值。
-- [ ] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，writer-start 窗口迟到提交被拒。
-- [ ] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，pre-read 窗口迟到提交被拒。
-- [ ] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，失效后代际未被旧写者增加。
-- [ ] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，被吊销状态未被旧写者恢复。
-- [ ] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，仅保留此前有效阶段。
-- [ ] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，重试清理后复扫无自有残留。
-- [ ] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，重跑正控可封签。
-- [ ] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，镜像读取窗口迟到写者拒绝。
+- [x] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，清理失败向上传播。
+- [x] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，record 后 TERM 退出非零。
+- [x] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，finish-live 中 TERM 退出非零。
+- [x] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，收据落地后 TERM 退出非零。
+- [x] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，最终提交前 TERM 退出非零。
+- [x] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，sigpending 后 replace 前 TERM 退出非零。
+- [x] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，中断后阶段无有效回执。
+- [x] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，中断后旧封签已吊销。
+- [x] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，VER6 拒绝无效阶段。
+- [x] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，缺 cleanup_ok 拒签。
+- [x] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，数字 1 不能替代布尔值。
+- [x] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，writer-start 窗口迟到提交被拒。
+- [x] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，pre-read 窗口迟到提交被拒。
+- [x] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，失效后代际未被旧写者增加。
+- [x] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，被吊销状态未被旧写者恢复。
+- [x] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，仅保留此前有效阶段。
+- [x] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，重试清理后复扫无自有残留。
+- [x] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，重跑正控可封签。
+- [x] `(cd "$KRD_AUDIT_HOME/mega2" && python3 ../drill.py 5)`，镜像读取窗口迟到写者拒绝。
 
 相同驱动命令只执行一次，每个判据单独取证。
 
@@ -35655,6 +35656,86 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-74（2026-12-19 23:32:00 UTC，`CARD_BASE=8959898d0900e923ff1a509b0709c85f4c18d4d5`）。对照签名 KRD-36 `8d46f8729973c80931b0f5568eee4a48a63f4565` 和前端索引 `2f64a8943cf96d12950d2ca87d1d92df5f7adc53`。两副本干净，驱动逐字节校验 SHA-256 `59547d93c4ea29c7270ce2b6ed75ee57e11c74c3a009a17259625d386e85e7d1`，原 VER5 `e913c39c391374e22934ad90663a31022b3b30dccfe1f0872bf3cc03d8a9781b`，载入 pins.sh 后 `5591b54a340eae2a21a0c260a2fae6a5ca081e12dc09a73c9888f8e865af4f01`。IPC_OK、--syntax、--stdin 的 STDIN_OK 和 --miss 的 pause missed: record 均符合预期。在副本 mega2 根执行正式命令，`DRILL_OK 5 audit-1_6cv1_9`，退出 0。封签原件复核未变。私有完整日志 SHA-256 `0590c56d835425d619918b27f3331c34f5e679c3479c02f780fa2f902735b68d`，独立只读取样 SHA-256 `9f69aaca061fc571b742ad87513efd160aa165e47f0abdfaecaf646867a98382`。逐项输出保留屏障、执行摘要和去路径后的原始诊断。两种锁内变异均未提交，分别为 writer-check-inode PID 72797 退出 1，代际 10、writer-check-bytes PID 74005 退出 1，代际 14，复跑至 VER6 通过。
+
+KRD-74 第 01 项（KRD-36）。`python3 ../drill.py 5`。对照 finish-live 和 EXIT 清理，两轮均有 docker container rm 非零错误，fail-clean PID 75210 退出 1，代际 18，double-clean PID 76453 退出 1，代际 22。单次失败重试成功，连续失败先查出残留，再按登记 finish 后复扫。
+
+AUDIT KRD-74 01 KRD-36 PASS (exit=0) sha256:1541f1acca3c922cc153602e49b9d79ef8f73236f823da4bee44e3532237789f
+
+KRD-74 第 02 项（KRD-36）。`python3 ../drill.py 5`。对照 record 屏障的 hit、原进程及 TERM，record PID 77752 退出 130，代际 26。原进程中断，未提交有效阶段。
+
+AUDIT KRD-74 02 KRD-36 PASS (exit=0) sha256:8b971bb731fbaea0c8937a02561fe4d8d708de884d2810118cc873b3be8a3957
+
+KRD-74 第 03 项（KRD-36）。`python3 ../drill.py 5`。对照 finish 屏障的 hit、原进程及 TERM，finish PID 78823 退出 130，代际 30。原进程中断，未提交有效阶段。
+
+AUDIT KRD-74 03 KRD-36 PASS (exit=0) sha256:70b256418cd6a834ce777ac110bf21be14601bec7151175a17961cd778a97882
+
+KRD-74 第 04 项（KRD-36）。`python3 ../drill.py 5`。对照 receipt 屏障的 hit、原进程及 TERM，receipt PID 80030 退出 130，代际 34。原进程中断，未提交有效阶段。
+
+AUDIT KRD-74 04 KRD-36 PASS (exit=0) sha256:f893c0277a5a74d052ca89d7ab60a095c0852af9617f38d5776b814b3bbd2a78
+
+KRD-74 第 05 项（KRD-36）。`python3 ../drill.py 5`。对照 commit 屏障的 hit、原进程及 TERM，commit PID 81250 退出 130，代际 38。原进程中断，未提交有效阶段。
+
+AUDIT KRD-74 05 KRD-36 PASS (exit=0) sha256:420e64cbd9eb38e342cbfb2c64404d9afdaf464567fcdd5ac0d9fce85a1fa1dd
+
+KRD-74 第 06 项（KRD-36）。`python3 ../drill.py 5`。对照 pending 屏障的 hit、原进程及 TERM，pending PID 82459 退出 1，代际 42。收到 cancelled during stage publication，替换后回滚至入口状态。
+
+AUDIT KRD-74 06 KRD-36 PASS (exit=0) sha256:d0024c384b55a8e06e8787e4bede7e24153f73359d4c1c2fe92905983ac7296e
+
+KRD-74 第 07 项（KRD-36）。`python3 ../drill.py 5`。核对五个中断点的失效记录，invalidated_from_stage 均为 5，有效阶段中均无本阶段。
+
+AUDIT KRD-74 07 KRD-36 PASS (exit=0) sha256:7e93f78e3209e91c07a59a31dfd3c76cf6ad031b9aa78bbd54e205dad572e96e
+
+KRD-74 第 08 项（KRD-36）。`python3 ../drill.py 5`。核对中断点的 invalid 断言及独立取样，handoff_revoked 为 true 且输出不存在。
+
+AUDIT KRD-74 08 KRD-36 PASS (exit=0) sha256:720f177df383fbb5db81721dc573ea68ae161f9343b312b9832ceca6ee4734ce
+
+KRD-74 第 09 项（KRD-36）。`python3 ../drill.py 5`。五次中断后分别运行原 VER6，均以 invalidated or incomplete state 拒签，退出 1。
+
+AUDIT KRD-74 09 KRD-36 PASS (exit=0) sha256:63e3f07ac276dbf5d5aedaf661f4f6eb7d78a916b0202a9132660e214658768d
+
+KRD-74 第 10 项（KRD-36）。`python3 ../drill.py 5`。对照 cleanup_ok 变异循环，独立取样值为 missing，同步暂存摘要后原 VER6 退出 1，驱动捕获 failed check cleanup_ok，恢复原字节后重新封签。
+
+AUDIT KRD-74 10 KRD-36 PASS (exit=0) sha256:bb1762549150ae0f7159a394d82348cc4d792f2a0d19afd67f053a59514a56b6
+
+KRD-74 第 11 项（KRD-36）。`python3 ../drill.py 5`。对照 cleanup_ok 变异循环，独立取样值为 1，同步暂存摘要后原 VER6 退出 1，驱动捕获 failed check cleanup_ok，恢复原字节后重新封签。
+
+AUDIT KRD-74 11 KRD-36 PASS (exit=0) sha256:c14fad6ee59859c9373fc16675f1074c8415e7daa4eeee60082f046ba34f1c7f
+
+KRD-74 第 12 项（KRD-36）。`python3 ../drill.py 5`。对照 writer-start 原 PID 与竞争入口，writer-start PID 83675 退出 1，代际 47。竞争输入因摘要不符拒绝，原写者报 stale stage attempt。
+
+AUDIT KRD-74 12 KRD-36 PASS (exit=0) sha256:85774d1a7979bfa1bbabf2153cd9c8dd6c1c8766b9f344c3f19825a9cf4cf71d
+
+KRD-74 第 13 项（KRD-36）。`python3 ../drill.py 5`。对照 pre-read 原 PID 与竞争入口，pre-read PID 84904 退出 1，代际 52。竞争输入因摘要不符拒绝，原写者报 stale stage attempt。
+
+AUDIT KRD-74 13 KRD-36 PASS (exit=0) sha256:887d79de02dad42d8661276891c00c2d751f11354c9e822a53c2744aa50fc59a
+
+KRD-74 第 14 项（KRD-36）。`python3 ../drill.py 5`。对照 stale stage attempt 和 generation，竞争入口只增加一代，原进程退出后状态与新入口快照相等。
+
+AUDIT KRD-74 14 KRD-36 PASS (exit=0) sha256:d54d293d79aa20b02be086afbd5a18fc099f62076ac8b33f99581a7577188e31
+
+KRD-74 第 15 项（KRD-36）。`python3 ../drill.py 5`。对照旧写者退出后的 invalid 断言和复扫，输出仍缺失，handoff_revoked 保持 true。
+
+AUDIT KRD-74 15 KRD-36 PASS (exit=0) sha256:598c53830cf014b2d46742bb2bd145d8eaa9485519552e03eb3ddb87965049ea
+
+KRD-74 第 16 项（KRD-36）。`python3 ../drill.py 5`。对照 valid_stages 和当前运行号，仅保留 ver2、ver3、ver4。
+
+AUDIT KRD-74 16 KRD-36 PASS (exit=0) sha256:7965dc431165cbcd8b325075eac721c78de66b31ab11f4db55c4ba3f2d360218
+
+KRD-74 第 17 项（KRD-36）。`python3 ../drill.py 5`。对照独立 rescan 与 clean，全部 28 个项目均完成原归属和挂载卷复扫。整个窗口前后清单逐字节一致。
+
+AUDIT KRD-74 17 KRD-36 PASS (exit=0) sha256:34ce30c712fce80217074806b81bf6e6bbbacbc77324a6d4f25bb6d56248cae9
+
+KRD-74 第 18 项（KRD-36）。`python3 ../drill.py 5`。对照 seed 和最终登记，文件身份、字节漂移各以 stage registration mismatch 拒绝，入口代际保持，恢复后重跑通过，DRILL_OK 5 audit-1_6cv1_9，末次封签代际 64，摘要 `bb688342de1654b73672ec6d99668a48415c8af0d94f97719f5778c8d8a05c4e`。
+
+AUDIT KRD-74 18 KRD-36 PASS (exit=0) sha256:201e3fb5289cc44c49e355cec36d8655ce59d60c2b7b40c06170b8eac62c878d
+
+KRD-74 第 19 项（KRD-36）。`python3 ../drill.py 5`。对照 m2_cid 读取前屏障，image PID 86195 退出 1，代际 57。入口递增一代，原写者被 stale stage attempt 拒绝。
+
+AUDIT KRD-74 19 KRD-36 PASS (exit=0) sha256:7bba8c9a27a13a23dbc89bdf74fade23b33044a7b4bd70b1be025a0d0d61ed31
+
+接受两项 P2。核对 writer-start、pre-read、image 三个竞争入口，日志中 no project registered、KUI-40 candidate seal changed 各三次，均在候选摘要前置核验处拒绝，未进入资源启动路径。全部 28 个项目已单独清理复扫。按本轮独立登记核对并回收 PostgreSQL、Redis 两个容器、一个匿名卷与网络，专用依赖栈复扫无残留，登记 SHA-256 `13db84652a304f3762761ad16ebb004de5d0f521ca6ebaa09f3c3c312682b71d`。下轮按同一配置独立启动与登记。
+
 KRD-73（2026-12-19 22:41:34 UTC，`CARD_BASE=c953ad84fceb2180c211684767d02f8cb3a3a948`）。对照签名 KRD-36 `8d46f8729973c80931b0f5568eee4a48a63f4565` 和前端索引 `2f64a8943cf96d12950d2ca87d1d92df5f7adc53`。两副本干净，驱动逐字节校验 SHA-256 `59547d93c4ea29c7270ce2b6ed75ee57e11c74c3a009a17259625d386e85e7d1`，原 VER4 `ccf87eaa4e131cfe86058843cf30196a8e85c0c580cbc73560a2bbb9ad61ffb3`，载入 pins.sh 后 `1eee5a5e18c10db0eeac2ccc057ecfb16cba3e8b4e24d51446b34de472b7f2e4`。IPC_OK、--syntax、--stdin 的 STDIN_OK 和 --miss 的 pause missed: record 均符合预期。在副本 mega2 根执行正式命令，`DRILL_OK 4 audit-4t8ln5th`，退出 0。封签原件复核未变。私有完整日志 SHA-256 `72f75a72d18a139dcb503b98871da2f5a4fcc7341d026742ac0e6a4bef21aec9`，独立只读取样 SHA-256 `d30f4148e00dae36508bb8cbcbaf6cc3fde1cda9fab82195f884273946e51356`。逐项输出保留屏障、执行摘要和去路径后的原始诊断。两种锁内变异均未提交，分别为 writer-check-inode PID 50311 退出 1，代际 10、writer-check-bytes PID 51988 退出 1，代际 16，复跑至 VER6 通过。
 
 KRD-73 第 01 项（KRD-36）。`python3 ../drill.py 4`。对照 finish-live 和 EXIT 清理，两轮均有 docker container rm 非零错误，fail-clean PID 53666 退出 1，代际 22，double-clean PID 55390 退出 1，代际 28。单次失败重试成功，连续失败先查出残留，再按登记 finish 后复扫。
@@ -36529,8 +36610,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-36` | `in-progress` / `locally-accepted` | `8d46f8729973c80931b0f5568eee4a48a63f4565` | PASS (exit=0): checks 6/6; AC_OK | PASS (P0=0, P1=0, P2=4): sha256:cbb5e9e668f0e0156386f79db5f6af5378f72e223fea2874e3a374fe1ecf50fe | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/plan-status.md; docs/plan/README.md | 继承 `KRD-17` |
 | `KRD-71` | `in-progress` / `locally-accepted` | `62faeed5175384fcede9cbc5451d7f196f5c7c9e` | PASS (exit=0): checks 18/18; AUDIT_OK | PASS (P0=0, P1=0, P2=1): sha256:2703ab480c6bd11afa0bbb735dd95269e83240567ff478e53a5c105af01d3bf6 | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
 | `KRD-72` | `in-progress` / `locally-accepted` | `c953ad84fceb2180c211684767d02f8cb3a3a948` | PASS (exit=0): checks 18/18; AUDIT_OK | PASS (P0=0, P1=0, P2=1): sha256:afd089895efdd65414e0e4cbd2ff431279bf63758c9f409f3efdbd9651564125 | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
-| `KRD-73` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 18/18; AUDIT_OK | PASS (P0=0, P1=0, P2=2): sha256:97db15ba8cec998854bb990c614ccd0edb924db15e1734e48e341a2ae7fde7ad | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
-| `KRD-74` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-73` | `in-progress` / `locally-accepted` | `8959898d0900e923ff1a509b0709c85f4c18d4d5` | PASS (exit=0): checks 18/18; AUDIT_OK | PASS (P0=0, P1=0, P2=2): sha256:97db15ba8cec998854bb990c614ccd0edb924db15e1734e48e341a2ae7fde7ad | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
+| `KRD-74` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 19/19; AUDIT_OK | PASS (P0=0, P1=0, P2=2): sha256:eef0ee7e35ff8eb3d308bc9b090d836575565b9ac89e66b0235bbc601a1b1b31 | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
 | `KRD-75` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-76` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-77` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
