@@ -33,6 +33,32 @@ x-mega-gateway:
     objects: 10443
     ssh: 2222
 
+x-mega2-env: &mega2-env
+  MEGA_BASE_DIR: /var/lib/mega2
+  MEGA_CONFIG: /etc/mega2/config-review.toml
+  MEGA_DATABASE__DB_TYPE: postgres
+  MEGA_DATABASE__DB_URL: postgres://mega2:mega2_local_password@127.0.0.1:15433/mega2
+  MEGA_DATABASE__MIN_CONNECTION: 1
+  MEGA_REDIS__URL: redis://127.0.0.1:16380
+  MEGA_MONOREPO__PUSH_POLICY: review
+  MEGA_CEDAR__ENFORCEMENT: "off"
+  MEGA_GIT__ANONYMOUS_ACCESS: "true"
+  MEGA_GIT__SSH_RECEIVE_PACK: "false"
+  MEGA_OBJECT_STORAGE__STORAGE_TYPE: s3compatible
+  MEGA_OBJECT_STORAGE__S3__REGION: us-east-1
+  MEGA_OBJECT_STORAGE__S3__BUCKET: mega2
+  MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID: rustfs
+  MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY: rustfs_secret
+  MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL: http://127.0.0.1:29000
+  MEGA_OCI__ENABLED: ${MEGA_OCI__ENABLED:-true}
+  MEGA_ARTIFACTS__ENABLED: ${MEGA_ARTIFACTS__ENABLED:-true}
+  MEGA_OAUTH__INTERNAL_ADMIN_TOKEN: ${MEGA2_INTERNAL_ADMIN_BEARER:-}
+  MEGA_OAUTH__WEBSITE_API_BASE_URL: http://127.0.0.1:7001
+  MEGA_OAUTH__ALLOWED_CORS_ORIGINS: http://localhost:7001,http://127.0.0.1:7001
+  MEGA_LOG__PRINT_STD: "true"
+  MEGA_SNOWFLAKE_DOMAIN: ${MEGA_SNOWFLAKE_DOMAIN:-}
+  MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER: ${MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER-false}
+
 services:
   postgres:
     image: postgres:18.7-alpine3.24
@@ -110,10 +136,31 @@ services:
       retries: 20
       start_period: 3s
 
+  mega2-data-migrate:
+    image: ${MEGA2_IMAGE:-genedna/mega2:latest}
+    pull_policy: ${MEGA2_PULL_POLICY:-always}
+    user: "0:0"
+    network_mode: none
+    entrypoint: ["/bin/sh"]
+    command: ["-ec", "find /var/lib/mega2 -uid 0 -exec chown -h 10001:10001 {} +"]
+    volumes:
+      - mega2-data:/var/lib/mega2
+
+  mega2-snowflake-cutover:
+    image: ${MEGA2_IMAGE:-genedna/mega2:latest}
+    pull_policy: ${MEGA2_PULL_POLICY:-always}
+    profiles: ["upgrade"]
+    user: "10001:10001"
+    network_mode: host
+    environment: *mega2-env
+    command: ["service", "migrate", "--confirm-snowflake-cutover"]
+
   mega2:
     image: ${MEGA2_IMAGE:-genedna/mega2:latest}
     pull_policy: ${MEGA2_PULL_POLICY:-always}
     depends_on:
+      mega2-data-migrate:
+        condition: service_completed_successfully
       postgres:
         condition: service_healthy
       redis:
@@ -121,29 +168,7 @@ services:
       rustfs-init:
         condition: service_healthy
     network_mode: host
-    environment:
-      MEGA_BASE_DIR: /var/lib/mega2
-      MEGA_CONFIG: /etc/mega2/config-review.toml
-      MEGA_DATABASE__DB_TYPE: postgres
-      MEGA_DATABASE__DB_URL: postgres://mega2:mega2_local_password@127.0.0.1:15433/mega2
-      MEGA_DATABASE__MIN_CONNECTION: 1
-      MEGA_REDIS__URL: redis://127.0.0.1:16380
-      MEGA_MONOREPO__PUSH_POLICY: review
-      MEGA_CEDAR__ENFORCEMENT: "off"
-      MEGA_GIT__ANONYMOUS_ACCESS: "true"
-      MEGA_GIT__SSH_RECEIVE_PACK: "false"
-      MEGA_OBJECT_STORAGE__STORAGE_TYPE: s3compatible
-      MEGA_OBJECT_STORAGE__S3__REGION: us-east-1
-      MEGA_OBJECT_STORAGE__S3__BUCKET: mega2
-      MEGA_OBJECT_STORAGE__S3__ACCESS_KEY_ID: rustfs
-      MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY: rustfs_secret
-      MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL: http://127.0.0.1:29000
-      MEGA_OCI__ENABLED: ${MEGA_OCI__ENABLED:-true}
-      MEGA_ARTIFACTS__ENABLED: ${MEGA_ARTIFACTS__ENABLED:-true}
-      MEGA_OAUTH__INTERNAL_ADMIN_TOKEN: ${MEGA2_INTERNAL_ADMIN_BEARER:-}
-      MEGA_OAUTH__WEBSITE_API_BASE_URL: http://127.0.0.1:7001
-      MEGA_OAUTH__ALLOWED_CORS_ORIGINS: http://localhost:7001,http://127.0.0.1:7001
-      MEGA_LOG__PRINT_STD: "true"
+    environment: *mega2-env
     command: ["service", "http", "--host", "127.0.0.1", "-p", "9000"]
     volumes:
       - mega2-data:/var/lib/mega2

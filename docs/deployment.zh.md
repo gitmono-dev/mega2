@@ -73,6 +73,41 @@ docker compose -f <文件> down      # 具名卷保留数据；down -v 清空
 
 主分支的 `mono-engine-deploy.yml` 会给 Harbor 部署镜像打上完整的 40 位提交 SHA 标签，方便按提交追踪和回退分支部署。原有 `latest` 和 7 位短 SHA 标签继续保留。工作流摘要给出本次构建的 `仓库@sha256:…`，可据此核对该提交实际部署的镜像。稳定版发布仍须通过两仓的 `release-gate`。
 
+### Linux 卷迁移与割接
+
+以下命令适用于从仓库根目录启动的 Linux MegaUI 栈。升级前固定 `MEGA2_IMAGE` 的发布摘要，备份数据卷、数据库和 Redis。每条命令都要沿用原栈的项目名 `-p`、`--project-directory`、按原顺序排列的全部 `-f` 文件和环境变量，安装向导生成的覆盖文件也要带上。先用 `--profile upgrade config` 在本机核对卷名与端点，避免把新建的空卷误当作旧数据。不要公开渲染后的密钥。
+
+停止所有写入和发号进程，按 [Redis AOF](#redis-aof) 和 [Snowflake 发号进程](#snowflake-发号进程) 完成持久化检查与历史审计。存量环境须在割接和启动前导出 `MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true`。主服务和割接任务共用 host 网络、PostgreSQL 与 Redis 端点和 `MEGA_SNOWFLAKE_DOMAIN`。保留原域名标识和逻辑库。
+
+`mega2` 启动前会等待卷迁移成功。空命名卷可从镜像复制初始文件，已有卷保留原属主。迁移任务以 root 离线执行下列命令，只更改 UID 为 0 的条目。`chown -h` 更改链接本身，保留非 root 目标的属主。请勿在宿主机上直接执行这条命令。绑定挂载和 tmpfs 需单独配置权限。
+
+```sh
+find /var/lib/mega2 -uid 0 -exec chown -h 10001:10001 {} +
+```
+
+手动迁移后确认 PostgreSQL 和 Redis 健康，再从下方三种割接方式中**只选一种**。`THROUGH_MS` 必须来自审计，`GENERATION` 必须来自同代首库的割接回执。
+
+```bash
+docker compose -f linux-megaui-compose.yml --profile upgrade run --rm --no-deps mega2-data-migrate
+```
+
+```bash
+# 零历史
+docker compose -f linux-megaui-compose.yml --profile upgrade run --rm --no-deps mega2-snowflake-cutover
+```
+
+```bash
+# 有历史
+docker compose -f linux-megaui-compose.yml --profile upgrade run --rm --no-deps mega2-snowflake-cutover service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS"
+```
+
+```bash
+# 同代加入
+docker compose -f linux-megaui-compose.yml --profile upgrade run --rm --no-deps mega2-snowflake-cutover service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS" --join-snowflake-generation "$GENERATION"
+```
+
+核对回执中的数据库 ID、代号和 Redis 记录。任一不符就保持停机。核对成功后再启动应用，检查 `/readyz` 和已有对象的读回结果。
+
 ### 2.2 源码构建的测试 / 实验栈：`docker/docker-compose-storage-only.yml`
 
 [`docker/docker-compose-storage-only.yml`](../docker/docker-compose-storage-only.yml) 是从源码**构建**镜像的本地 / 实验室参考栈（用于部署演练与 smoke，不是正式分发形态）：mega2 + Postgres + Redis + RustFS，挂载 [`config/config-storage-only.toml`](../config/config-storage-only.toml)。与 IT 栈 `docker/docker-compose.test.yml` 可并存（端口不冲突）。
