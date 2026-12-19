@@ -74,7 +74,7 @@
 | 关联计划/文档 | 关系与边界说明 |
 |---|---|
 | [`plan-long.md`](plan-long.md) | 承接 `SB-01`（生产零新增 `unwrap`/`expect`/`panic`）、`SB-02`（`SecretString` 凭证统一收敛，对应 `KRD-12`）与 `SB-03`（测试与 CI 质量门禁）长期要求 |
-| `../megaui/docs/plan/plan-20261212-kubernetes-readiness.md` | 配对计划（覆盖 `megaui` `KUI-01..KUI-40`）；双方通过 `DEP-KRD-01`（← `DEP-KUI-02`）、`DEP-KRD-02`（→ `DEP-KUI-03`）、`DEP-KRD-05`（`KRD-36` → `DEP-KUI-04`）与 `DEP-KRD-06`（← `DEP-KUI-05`）建立严格无环单向依赖；对端 `KUI-28` 先向 `KRD-28`、`KRD-45`、`KRD-48`、`KRD-35`、`KRD-30` 与 `KRD-36` 交付本地候选镜像（`pull_policy: never`；本地接受集为 `KUI-01..11`、`KUI-15..37`、`KUI-39..40` 共 36 张），`KRD-19`/`KRD-44` 分别对齐两份根模板，`KRD-28`/`KRD-45`/`KRD-48`/`KRD-35`/`KRD-30` 对齐测试 Compose，终由 `KRD-36`（`handoff`）完成全栈协作鉴权与 WS 拒绝联调并向 `../megaui` `KUI-13` 交付 `DEP-KRD-05`，共同在 `KRD-17` 完成 `v${NEXT_PATCH}` 双仓同版本 `patch` 发布 |
+| `../megaui/docs/plan/plan-20261212-kubernetes-readiness.md` | 配对计划（覆盖 `megaui` `KUI-01..KUI-40`）；双方通过 `DEP-KRD-01`（← `DEP-KUI-02`）、`DEP-KRD-02`（→ `DEP-KUI-03`）、`DEP-KRD-05`（`KRD-36` → `DEP-KUI-04`）与 `DEP-KRD-06`（← `DEP-KUI-05`）建立严格无环单向依赖；对端 `KUI-40` 先向 `KRD-28`、`KRD-45`、`KRD-48`、`KRD-35`、`KRD-30` 与 `KRD-36` 交付本地候选镜像（`pull_policy: never`；本地接受集为 `KUI-01..11`、`KUI-15..37`、`KUI-39..40` 共 36 张），`KRD-19`/`KRD-44` 分别对齐两份根模板，`KRD-28`/`KRD-45`/`KRD-48`/`KRD-35`/`KRD-30` 对齐测试 Compose，终由 `KRD-36`（`handoff`）完成全栈协作鉴权与 WS 拒绝联调并向 `../megaui` `KUI-13` 交付 `DEP-KRD-05`，共同在 `KRD-17` 完成 `v${NEXT_PATCH}` 双仓同版本 `patch` 发布 |
 | `docs/plan/plan-20261212-deploy-local.md` | 同仓并发草稿。草稿版本、卡数与仲裁说明以 `plan-status.md` 现行行为准。双方共享 `Cargo.toml`、`Dockerfile`、`docs/deployment.{md,zh.md}` 与 Compose。`DEP-KRD-04` 规定谁先通过双审谁先占用 `v${NEXT_PATCH}` |
 | `docs/plan/plan-20261213-pi-agent-service.md` | 并行计划共享 Compose 和版本，按 `DEP-KRD-04` 串行，禁止交错提交与发布。 |
 | [`plan-20261201-service-principal-bot.md`](plan-20261201-service-principal-bot.md) | 沿用其已验证的 `v2.6` 模板结构与 `AGENTS.md:295` 远端 `mono-engine-deploy.yml` 门禁口径 |
@@ -85,12 +85,15 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**R75 修复窗口双审通过，待签名，KRD-36 阻塞**。仅在同稿双审、签名与既有成员复核后执行 KUI-39 和 KUI-40。
+- **当前阶段**：**R77 双审通过，待签名后五卡重放**。重放与签名均通过后允许 KRD-36 从 VER1 开始重新验收。
 
 ### 修订历史
 
 | 时间 | 触发 | 变更内容 | 原卡 → 新卡 | 受影响的引用 |
 |---|---|---|---|---|
+| `2026-12-19 17:59:12 UTC` | R77 独立双审（`v0.77`） | 新候选双审均通过，已复核 102 个成员与 12 笔治理提交。 | 78 + 40 卡 | 配对计划及五账本 |
+| `2026-12-19 17:44:58 UTC` | R77 候选交接复审 | R76 双审未放行，修正锚点、七字段准入、逐项证据与计数。 | 78 + 40 卡 | 配对计划及五账本 |
+| `2026-12-19 17:28:13 UTC` | R76 候选交接复审 | 核对 KUI-39 与 KUI-40，更新候选、签名链和五卡重放约束。 | 78 + 40 卡 | 配对计划及五账本 |
 | `2026-12-19 16:04:51 UTC` | R75 独立双审（`v0.75`） | 修复窗口双审均通过，已复核原 100 个成员与 9 笔治理提交。 | 78 + 40 卡 | 配对计划及五账本 |
 | `2026-12-19 15:50:23 UTC` | R75 修复窗口（`v0.75`） | 记录缺失文档 500 的阻塞、修复和新候选约束 | KRD-36、KUI-39、KUI-40 | 78 + 40 卡与五账本 |
 | `2026-12-18 01:18:20 UTC` | R73 独立双审（`v0.73`） | 两份报告均通过，绑定双仓冻结字节、报告摘要与处置记录，准备签名落地。 | 78 + 38 卡不变 | 双仓 M0 和五份账本 |
@@ -384,7 +387,7 @@
 
 #### 隔离审计驱动
 
-KRD-36 VER5 前从 R73 已独立核验的前端签名索引提交记录导出 `KRD36_UI_INDEX_SHA`（40 位小写十六进制，原仓与隔离副本沿用同一值），并保留 `MEGAUI_COMPOSE_BASE_SHA` 至 VER6 结束。
+KRD-36 VER5 前从 R77 已独立核验的前端签名索引提交记录导出 `KRD36_UI_INDEX_SHA`（40 位小写十六进制，原仓与隔离副本沿用同一值），并保留 `MEGAUI_COMPOSE_BASE_SHA` 至 VER6 结束。
 
 中断恢复适用于所有 VER2..6。登记、链接或撤销之间发生进程崩溃时，若遗留临时文件、未登记目标或链接数异常，立即阻止消费，保存旧运行目录与输出、锁、摘要和文件身份，禁止从可疑文件恢复授权。核对原项目登记与清理完成状态。旧目录及输出按故障现场隔离，不能直接删除、补登记或重用。重新指定独立的新目录、新运行号和新输出，在原签名候选上从 VER2 完整重跑，旧轮原始回执停用。若已经向下游交付则按 ER-03 停止、重新冻结并重验全部受影响交接，不得擅自替换产方锚点。
 
@@ -838,7 +841,18 @@ KRD-16 七表面证据严格使用 `PASS (exit=0): KRD-xx; checks N/N; sha256:�
 
 ## 实施顺序
 
-### 配对修复窗口（ER-03、ER-10，v0.75）
+### 配对交接复审与重放（ER-03，v0.77）
+
+R76 双审未放行，无 R76 提交。本轮按 KRD-28、45、48、35、30 的顺序，在实施证据汇总与 KRD-36 同一提交内逐 VER 写一行 `REPLAY KRD-xx VERn run=<唯一批次> exit=0 log=<64 位小写 SHA256> cleanup=<64 位小写 SHA256>`，每卡使用一个独立批次，覆盖 8、6、4、7、6 个 VER。仓外逐项保存命令、UTC 起止、KUI-40 原摘要和各检查输出，清理日志包括前后资源清单及差异解释，静态检查亦核实无新增资源。反例另在相关批次记录。KRD-71 入场逐行核对签名 KRD-36 中的 31 个唯一编号、顺序、退出码、原日志和清理摘要，缺漏、重复、错配均停止。作为继承的准入要求，不更改独立任务检查数量。
+
+以下是当前执行条件。R73、R75 章节以及较早的验收记录仅说明当时的决定。保留同一审批和不推送窗口，两仓仅在 KRD-17 进行一次 `0.45.12` 到 `0.45.13` 的 patch 协调发布。禁止提前修改版本、推送或单仓发布。上轮旧封签停用，旧 KRD-36 在 VER4 收到两次 500，故障证据保留。KUI-39 已修复类型化的缺失文档响应，仍须用空库在四镜像联调实测。
+
+1. 配对计划与五份账本共七文件重开 M0，同一冻结稿经独立隔离的 Claude Code 和 Codex 分别明确通过，回填真实结果及时间，保护投影不变。核验 R75 收据、签名基线、对照前次留存逐笔复核已签名的两仓 66 + 36 成员及 4 + 8 治理提交。仅依次在 mega2 `d966006ba2c304617a1274a524e526138a6d4485` 和 megaui `082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e` 后各签 `docs(plan): freeze R77 paired readiness review`，仅本计划、同目录 plan-status.md 和 README.md。前端再紧接 `docs(plan): synchronize R77 long plan index`，仅 plan-long.md。前端两次归档各运行链接检查。复核父链、签名头、DCO、精确写集、两仓保护投影和冻结字节，按 R77 在两仓外建立只读 APPROVED_REVIEW_RECEIPT，review_base 为两笔三文件提交，plan_base 仍为 R60。PLAN_AMENDMENT_SHA 与 MEGAUI_GOVERNANCE_COMMIT 保持空值。
+2. 新 DEP-KUI-05 由 KUI-39 `4593dac9b57a2c1fc70908cca25bf6625fd85005` 和 KUI-40 `082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e` 收尾，36 个成员与 R63、R65、R73、R75 各两笔治理共 44 笔。仅接受首次独立留存摘要 `f50f38a7ad6d4fcb0533c117050bca8d860590b8c16210f4321b562950380466` 与原签发的私有只读 JSON。前端两笔 R77 落地在候选之后，不进入候选，不重建镜像。保持新标签至双方最后消费者，保留原守护进程和根目录，结束后核对归属再释放并复扫。KUI-38 入场从两方独立实签回执取值，七字段表到 KUI-12 才登记。
+3. 双审、落地、验签和候选复读缺一不可。DEP-KRD-06 统一承接前端依赖。使用新凭据及同一 KRD-32 受控镜像，在 R77 计划树按 KRD-28、45、48、35、30 顺序重放每卡全部 VER，含原有反例及清理核对。原勾选和旧证据行不得替代本轮结果，不重签原成员。分别记录输入、命令、时间、结果和清理证据，随 KRD-36 精确三文档提交登记。任一失败立即停止消费并按 ER-03/ER-10 处理。
+4. KRD-36 恢复为待执行，须等五卡全部通过，从 VER1 重跑，使用新的运行 ID、私有目录和输出文件，不能沿用原失败运行。KRD36_UI_INDEX_SHA 为紧接 R77 三文件签名的独立索引 SHA。KRD-36 唯一父为 mega2 的 R77 三文件签名，至该卡 67 个成员与 R63、R65、R73、R75、R77 各一笔治理共 72 笔。签名后完成 VER6 才能移交原始回执，须再经 KRD-71..78、KRD-16 验收，方可进入 KUI-38。双仓发布门、镜像门、D 门及终态观察均照原规定执行。每次测试后立即按运行归属清理并复扫。
+
+### 历史配对修复窗口（ER-03、ER-10，v0.75）
 
 本轮仅恢复 `FIX-KUI-01`（`KUI-39`）和 `KUI-40` 的串行本地验收，不重写旧历史。`KRD-36` 自 2026-12-19 15:03:19 UTC 起为 `blocked / 空`。原四镜像联调在专用空库上完成碰撞、镜像身份、就绪和 401 核验，VER4 两次返回 500，Web 日志为 `Document not found`、`MEGA_NOT_FOUND`。脱敏前日志保存在仓外，SHA-256 `679c1528c627880f9fe350b3efea831714c9a96b32eec6620edfc0ed557f397c`。未签发通过回执，旧运行目录保持失效并隔离，测试资源已清空。
 
@@ -856,7 +870,7 @@ KRD-16 七表面证据严格使用 `PASS (exit=0): KRD-xx; checks N/N; sha256:�
 
 ### 历史配对复审与签名链续接（ER-03，v0.73）
 
-R60、R63、R65 已独立双审并签名，R64 只通过双审，R66 至 R72 未放行。KRD-56 后原 KRD-31 按下列逐卡顺序承接。全量门由修改夹具的 KRD-66 和最后实现卡 KRD-70 执行。KRD-36 之后的清理及兼容审计保留全部实测。仅新增前端 G-03 门族与清单两项，用户已明确批准这两项例外及同范围计数调整，见前端 EX-04、EX-05。KRD-31 和 KUI-38 前重开 M0，双审签名及完整回放前禁止继续。
+R60、R63、R65 已独立双审并签名，R64 只通过双审，R66 至 R72 未放行。KRD-56 后原 KRD-31 按下列逐卡顺序承接。全量门由修改夹具的 KRD-66 和最后实现卡 KRD-70 执行。KRD-36 之后的清理及兼容审计保留全部实测。KRD-31 和 KUI-38 前重开 M0，双审签名及完整回放前禁止继续。
 
 - 两仓 `PLAN_BASE` 与交接 `plan_base` 保持 R60 起点。逐笔回放已有 23 + 34 个成员的唯一父链、主题、签名头、末尾 DCO、实际写集、评审文件摘要、ER-05 报告与 A/B 证据，保留已验收状态和原顺序。此前 R63、R65 的签名治理提交位置和核验保持不变。
 - mega2 在 `KRD-56`（`a1c69d0e7546e086e050c28ffda2d4537c3ed687`）之后、megaui 在 `KUI-28`（`00834e5a0e6563f31f64247cbf12d400f7b4f482`）之后，各紧接一笔 `docs(plan): freeze R73 paired readiness review`，只改本计划、同目录 `plan-status.md` 和 `README.md` 三份文件。megaui 随即独立签名提交 `docs(plan): synchronize R73 long plan index`，只改 `docs/plan/plan-long.md`。两棵树分别检查链接。治理提交禁止替换成员、挪位或省略，禁止提前推送。
@@ -881,16 +895,16 @@ KRD-01 -> KRD-02 -> KRD-37 -> KRD-03 -> KRD-04 -> KRD-38 -> KRD-20 -> KRD-05 -> 
 |---|---|---|---|---|---|---|---|
 | `DEP-KRD-01` | `incoming` | 跨仓交接 | `../megaui/docs/plan/plan-20261212-kubernetes-readiness.md` 的 `KUI-12` 与 `KUI-13`（对应 `DEP-KUI-02`） | `megaui` 发布者 | `KUI-12` 确认适用 `patch`，`KUI-13` 推送 `megaui` `origin/main` 并取得 `ci.yml` / `quality` `success`（冻结 `MEGAUI_VERIFIED_SHA`）；只阻塞 `KRD-17` | `../megaui` 计划正文与 `plan-status.md` §6.1 | 对端红灯则按 ER-10 在对端前滚，直到 `ci.yml` `success` |
 | `DEP-KRD-02` | `outgoing` | 跨仓移交 | `KRD-17` → `../megaui/docs/plan/plan-20261212-kubernetes-readiness.md` 的 `KUI-14`（对应 `DEP-KUI-03`） | `mega2` 发布者 | `KRD-17` 完成双仓 `v${NEXT_PATCH}` 标注 tag、人工 Release、两仓 `docker.yml` 与 4 镜像 `imagetools` 后交付 `KUI-14` | 本计划 `KRD-17` 与 `plan-status.md` §6.1 | 失败时按 ER-10 前滚新 patch，不移动已有 tag |
-| `DEP-KRD-03` | `incoming` | 内部双审门 | Claude Code + Codex 对 v0.75 的 R75 独立双审 | 评审双模型 | 本计划与 `../megaui` 配对计划都达到 0 P0 / 0 P1，然后纯计划提交落地，才可继续 `KUI-39` | `Review log` 与 `plan-status.md` §6.1 | R75 仍有 P0/P1 则暂停后续卡 |
+| `DEP-KRD-03` | `incoming` | 内部双审门 | Claude Code + Codex 对 v0.77 的 R77 独立双审 | 评审双模型 | 本计划与 `../megaui` 配对计划都达到 0 P0 / 0 P1，然后纯计划提交落地，才可开始五卡重放 | `Review log` 与 `plan-status.md` §6.1 | R77 仍有 P0/P1 则暂停后续卡 |
 | `DEP-KRD-04` | `incoming` | 同仓跨计划协调 | `docs/plan/plan-20261212-deploy-local.md`（以 `plan-status.md` 现行行为准） | 双计划协作者 / 人类维护者 | 与 `plan-20261213-pi-agent-service.md` 共用同一串行窗口（含 `KRD-57`、`KRD-53` 的 `deploy-local.sh` gateway 配置与凭据挂载，开工前复核脚本基线，冲突即停），任一并行计划先占用时本组等待。重算必须仍等于用户授权的 `0.45.13`，否则停止并重新取得书面授权与双审。发布仲裁：先通过双审并获用户开工授权的计划先落地，占用 `v${NEXT_PATCH}`；若需变基或重锚（含 `deploy-local` 先合入账本），须停止本组，重新核验版本授权、配对双审并完整回放签名链。新旧收据和报告均须保留，不可只改收据。`deploy-local` 维护者须在开工前对齐对端 `DEP-DL-05`，去掉硬编码的具体补丁版本号、统一使用动态 `v${NEXT_PATCH}`。落地边界（`GC-12`）：要么等对方计划提交进入 `main`，要么 `libra add -p` 只暂存 KRD hunk，使 `plan-status.md` / `README.md` 里对方未提交的账本行不会被扫入。交接要求：`deploy-local` 维护者须把 `KRD-57`、`KRD-58`、`KRD-29`、`KRD-32` 与 `KRD-25`、`KRD-43`、`KRD-47`、`KRD-33`、`KRD-53`、`KRD-54`、`KRD-60`、`KRD-27`、`KRD-34`、`KRD-46`、`KRD-50`、`KRD-51`、`KRD-52`、`KRD-59`、`KRD-19`、`KRD-44` 一并写入 `DEP-DL-05`、`ADR-DL-02`、`DL-31 VER3`，并记录宿主目录绑定 `MEGA2_DATA_DIR` / `MEGA2_MEGA2_DATA_DIR` 的 `chown -R 10001:10001` 与自 `v0.45.x` 升级时的一次性 `mega2-snowflake-cutover`（旧库按 KRD-67 审计上界，显式覆盖默认参数为 `service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS"`）步骤；`KRD-28`、`KRD-45`、`KRD-48`、`KRD-35`、`KRD-30`、`KRD-36` 仅涉及测试专用 `docker/docker-compose.test.yml`（属 `outside root-template drift`，不触及根生产模板） | `plan-status.md` 的 deploy-local 现行行与 §6.1 | 对方占用发布窗或先提交账本行时，本计划先完成 rebase 重锚（`ORIGINAL_REVIEW_RECEIPT`）并在 `KRD-19` / `KRD-44` / `KRD-28` / `KRD-45` / `KRD-48` / `KRD-35` / `KRD-30` / `KRD-36` / `KRD-17` 等待，用当时的 `Cargo.toml` 重算 `NEXT_PATCH`。若 KRD-36 后需 rebase，先停止发布。KUI-13 已推则按组内发布中断规则停止本组。未推时先重新双审并完整回放，更新全部前序 SHA 和签名、重锚收据、重新执行 KRD-36 VER2 至 VER6，并基于新封签重新执行 KUI-12、KUI-13，丢弃所有旧摘要。 |
-| `DEP-KRD-05` | `outgoing` | 跨仓交接 | `KRD-36` → `KRD-71..78` → `KRD-16` → `../megaui/docs/plan/plan-20261212-kubernetes-readiness.md` 的 `KUI-38`/`KUI-12`/`KUI-13`（对应 `DEP-KUI-04`） | `mega2` 协作者 / 发布者 | `KRD-29`、`KRD-32`、`KRD-25`、`KRD-43`、`KRD-47`、`KRD-33`、`KRD-53`、`KRD-54`、`KRD-60`、`KRD-27`、`KRD-34`、`KRD-46`、`KRD-50`、`KRD-51`、`KRD-52`、`KRD-59`、`KRD-19`、`KRD-44`、`KRD-28`、`KRD-45`、`KRD-48`、`KRD-35` 与 `KRD-30` 全部本地提交完成（23 张前序 + `KRD-36` 共 24 卡）并由 `KRD-36`（`handoff`）运行全栈 `megaui-collab` 鉴权房间与 `inv_nonempty_or_err` / WS 拒绝联调（`VER2..VER5` 同 `KRD36_RUN_ID` 写暂存阶段文件且重试先清旧回执）并在 `VER2..VER5` 入口先核查路径非符号链接与非输入别名、先行吊销旧 `DEP_KRD_05_HANDOFF_FILE` 与受影响暂存文件后再校验 `KRD36_RUN_ID`，待全 67 个成员（另有三笔治理提交，43 前置 `KRD-01..15,20..24,26,31,37..42,49,55..58,61..70` + 24 产方 `KRD-19,25,27..30,32..36,43..48,50..54,59..60`）且 `KRD-36` `locally-accepted` 本地签名提交后经 `VER6`（入口先核安路径并吊销旧封签再校 `KRD36_RUN_ID`、`type+==` 核验、唯一 `### 任务卡推进证据表` 与唯一 `KRD-36`/前序肯定式证据核验），并由 `VER3`/`VER6` 共用 `.krd36-transition.lock` 排他锁及单调 `generation` 在锁内复核吊销、代际与发布归属，以原子 no-replace create 生成并封签双仓外 `DEP_KRD_05_HANDOFF_FILE`（`dep_krd_05_sha256` 绑定 `run_id`、`dep_kui_05_bundle_sha256`、24 笔 `mega2` 产方签名提交、`checks`、`mega2_image_id` 与 3 枚候选镜像），待 KRD-71..78、KRD-16 依次签名且干净 HEAD 为 KRD-16 后才移交 `../megaui` `KUI-38`/`KUI-12`/`KUI-13`（若 `KUI-38`/`KUI-12`/`KUI-13` 未接手，本计划维持 `KRD-36` `locally-accepted` 且 `KRD-17` 阻塞于 `DEP-KRD-01`） | 本计划 `KRD-36`、双仓外 `DEP_KRD_05_HANDOFF_FILE` 与 `plan-status.md` §6.1。交付分两步。KRD-36 VER6 只产出原始封签，KRD-71..78、KRD-16 全部本地验收且依次签名提交、mega2 干净 HEAD 为 KRD-16 才解除 KUI-38、KUI-12、KUI-13 的阻塞。KRD-16 之前严禁消费。 | 本行全部 24 张产方卡中任一卡、`DEP-KRD-06` 或 `DEP_KRD_05_HANDOFF_FILE` 未就绪时，不放行 `KUI-38`/`KUI-12`/`KUI-13` |
+| `DEP-KRD-05` | `outgoing` | 跨仓交接 | `KRD-36` → `KRD-71..78` → `KRD-16` → `../megaui/docs/plan/plan-20261212-kubernetes-readiness.md` 的 `KUI-38`/`KUI-12`/`KUI-13`（对应 `DEP-KUI-04`） | `mega2` 协作者 / 发布者 | `KRD-29`、`KRD-32`、`KRD-25`、`KRD-43`、`KRD-47`、`KRD-33`、`KRD-53`、`KRD-54`、`KRD-60`、`KRD-27`、`KRD-34`、`KRD-46`、`KRD-50`、`KRD-51`、`KRD-52`、`KRD-59`、`KRD-19`、`KRD-44`、`KRD-28`、`KRD-45`、`KRD-48`、`KRD-35` 与 `KRD-30` 全部本地提交完成（23 张前序 + `KRD-36` 共 24 卡）并由 `KRD-36`（`handoff`）运行全栈 `megaui-collab` 鉴权房间与 `inv_nonempty_or_err` / WS 拒绝联调（`VER2..VER5` 同 `KRD36_RUN_ID` 写暂存阶段文件且重试先清旧回执）并在 `VER2..VER5` 入口先核查路径非符号链接与非输入别名、先行吊销旧 `DEP_KRD_05_HANDOFF_FILE` 与受影响暂存文件后再校验 `KRD36_RUN_ID`，待全 67 个成员（另有五笔治理提交，43 前置 `KRD-01..15,20..24,26,31,37..42,49,55..58,61..70` + 24 产方 `KRD-19,25,27..30,32..36,43..48,50..54,59..60`）且 `KRD-36` `locally-accepted` 本地签名提交后经 `VER6`（入口先核安路径并吊销旧封签再校 `KRD36_RUN_ID`、`type+==` 核验、唯一 `### 任务卡推进证据表` 与唯一 `KRD-36`/前序肯定式证据核验），并由 `VER3`/`VER6` 共用 `.krd36-transition.lock` 排他锁及单调 `generation` 在锁内复核吊销、代际与发布归属，以原子 no-replace create 生成并封签双仓外 `DEP_KRD_05_HANDOFF_FILE`（`dep_krd_05_sha256` 绑定 `run_id`、`dep_kui_05_bundle_sha256`、24 笔 `mega2` 产方签名提交、`checks`、`mega2_image_id` 与 3 枚候选镜像），待 KRD-71..78、KRD-16 依次签名且干净 HEAD 为 KRD-16 后才移交 `../megaui` `KUI-38`/`KUI-12`/`KUI-13`（若 `KUI-38`/`KUI-12`/`KUI-13` 未接手，本计划维持 `KRD-36` `locally-accepted` 且 `KRD-17` 阻塞于 `DEP-KRD-01`） | 本计划 `KRD-36`、双仓外 `DEP_KRD_05_HANDOFF_FILE` 与 `plan-status.md` §6.1。交付分两步。KRD-36 VER6 只产出原始封签，KRD-71..78、KRD-16 全部本地验收且依次签名提交、mega2 干净 HEAD 为 KRD-16 才解除 KUI-38、KUI-12、KUI-13 的阻塞。KRD-16 之前严禁消费。 | 本行全部 24 张产方卡中任一卡、`DEP-KRD-06` 或 `DEP_KRD_05_HANDOFF_FILE` 未就绪时，不放行 `KUI-38`/`KUI-12`/`KUI-13` |
 | `DEP-KRD-06` | `incoming` | 跨仓候选镜像 | `../megaui` `DEP-KUI-05`（源 `KUI-40`）→ 本计划 `KRD-28`、`KRD-45`、`KRD-48`、`KRD-35`、`KRD-30`、`KRD-36` | `megaui` 实现者 | `KUI-01..KUI-11` 与 `KUI-15..KUI-37`、`KUI-39..40`（共 36 张）均已按 `EXPECTED_KUI_PREREQ_ORDER` 线性单父顺序签名提交于 `MEGAUI_PLAN_BASE..KUI-40`（另有 R63、R65、R73、R75 各两笔固定位置的治理提交，`governance_commit` 必须为空），在双仓外交付完整封签 `DEP_KUI_05_HANDOFF_FILE` JSON（绑定 `megaui_plan_base`、`megaui_compose_base_sha`、`governance_commit`、`handoff_bundle_sha256`、36 笔前置提交与三枚互异且带 OCI role/revision 标签的候选镜像）。`KRD-28`/`45`/`48`/`35`/`30`/`36` 均设 `MEGAUI_PULL_POLICY=never`，`KRD-48`/`35`/`30`/`36` 全部 VER 启动前强绑该交接文件、`DEP_KUI_05_BUNDLE_SHA256` 与同胞 36 笔严格有序签名提交链，并在每轮实启后核对运行容器 `.Image`/OCI 标签。从首次成功输出独立只读保存 `DEP_KUI_05_BUNDLE_SHA256`，不得从 JSON 回填 | `plan-status.md` §6.1 与双仓外 `DEP_KUI_05_HANDOFF_FILE` / `DEP_KUI_05_BUNDLE_SHA256` | 候选镜像未冻结、缺交接文件/摘要错配、提交缺签名或乱序、标签错配或运行容器漂移则 `KRD-28`/`45`/`48`/`35`/`30`/`36` 不得放行，禁止回退拉取 `:latest` |
 
 ### 发布分组与并发窗口
 
 | ID | 成员 | 唯一发布点 | 窗口规则 | 失败回滚顺序 | 理由 |
 |---|---|---|---|---|---|
-| `REL-KRD-01` | 代码/移除/实现/验证卡：`KRD-01..KRD-15`、`KRD-19..KRD-35`、`KRD-37..KRD-45`、`KRD-48`、`KRD-49`、`KRD-53..KRD-58`、`KRD-60..KRD-63`、`KRD-65..KRD-70`（`plan release child of REL-KRD-01`）；预发布文档/移交/审计卡：`KRD-47`、`KRD-46`、`KRD-50`、`KRD-51`（`audit`, `no-release`）、`KRD-52`、`KRD-59`、`KRD-64`（`docs`, `no-release`）、`KRD-36`（`handoff`, `no-release`）、`KRD-71..78`、`KRD-16`（`audit`, `no-release`）；唯一发布点：`KRD-17`（`plan release point`）。`KRD-18` 为组外终态收口 | `KRD-17` | ① R75 独立双审达到 0 P0 / 0 P1 后做一次纯 `docs/plan/` 落地提交，按 `DEP-KRD-04` 的 `GC-12` 边界隔离 deploy-local 账本行；② `KRD-01..KRD-16`、`KRD-19..KRD-78` 只做本地提交，不改版本、不推 `main`、不建 tag；③ 只有 `KRD-17` 在 `KRD-16`、`DEP-KRD-01`、`DEP-KRD-04` 齐备后递增一次 `patch` 并发布 `v${NEXT_PATCH}` | 推送前按依赖逆序 `revert`；进入已推送阶段后按 ER-10 前滚 | 用户 `2026-12-12 06:31:47 UTC` 的单次双仓发布授权仍然有效。`v0.75` 不新授权发布动作 用户于 2026-12-15 指定「请完成 mega2 下的 plan-20261212-kubernetes-readiness.md 和 plan-20261212-kubernetes-readiness.md 两个计划，直到计划完成，进行双门发布，版本为 0.45.13」。配对范围为 mega2 与 megaui 的同名计划。冻结时须满足 `NEXT_PATCH=0.45.13`，如有冲突先停止发布。 |
+| `REL-KRD-01` | 代码/移除/实现/验证卡：`KRD-01..KRD-15`、`KRD-19..KRD-35`、`KRD-37..KRD-45`、`KRD-48`、`KRD-49`、`KRD-53..KRD-58`、`KRD-60..KRD-63`、`KRD-65..KRD-70`（`plan release child of REL-KRD-01`）；预发布文档/移交/审计卡：`KRD-47`、`KRD-46`、`KRD-50`、`KRD-51`（`audit`, `no-release`）、`KRD-52`、`KRD-59`、`KRD-64`（`docs`, `no-release`）、`KRD-36`（`handoff`, `no-release`）、`KRD-71..78`、`KRD-16`（`audit`, `no-release`）；唯一发布点：`KRD-17`（`plan release point`）。`KRD-18` 为组外终态收口 | `KRD-17` | ① R77 独立双审达到 0 P0 / 0 P1 后做一次纯 `docs/plan/` 落地提交，按 `DEP-KRD-04` 的 `GC-12` 边界隔离 deploy-local 账本行；② `KRD-01..KRD-16`、`KRD-19..KRD-78` 只做本地提交，不改版本、不推 `main`、不建 tag；③ 只有 `KRD-17` 在 `KRD-16`、`DEP-KRD-01`、`DEP-KRD-04` 齐备后递增一次 `patch` 并发布 `v${NEXT_PATCH}` | 推送前按依赖逆序 `revert`；进入已推送阶段后按 ER-10 前滚 | 用户 `2026-12-12 06:31:47 UTC` 的单次双仓发布授权仍然有效。`v0.77` 不新授权发布动作 用户于 2026-12-15 指定「请完成 mega2 下的 plan-20261212-kubernetes-readiness.md 和 plan-20261212-kubernetes-readiness.md 两个计划，直到计划完成，进行双门发布，版本为 0.45.13」。配对范围为 mega2 与 megaui 的同名计划。冻结时须满足 `NEXT_PATCH=0.45.13`，如有冲突先停止发布。 |
 
 本组恢复规则优先于一般前滚说明。仅允许从 `0.45.12` 到 `0.45.13`，任何需要新版本的情形立即停止本轮并另取书面授权。仅非代码故障允许原 SHA 重跑。发布链若需要增加修复提交，停止使用原收据与候选，按 ER-03/10 登记修复提交与原发布卡关系、修订精确链并重做双审、重建候选与交接、重验全部适用门，禁强推和移动 tag。
 
@@ -976,7 +990,7 @@ KRD-01 -> KRD-02 -> KRD-37 -> KRD-03 -> KRD-04 -> KRD-38 -> KRD-20 -> KRD-05 -> 
 
 - `KRD-71..75` 逐阶段复核封签清理与归属，`KRD-76..78` 分别审计兼容性，全部严格串行。
 - `KRD-16`：7 表面 `no-code` 审计（依赖 `KRD-78`）。
-- `KRD-17`：唯一 `v${NEXT_PATCH}` 发布点。`PLAN_BASE` 路径白名单绑定外部 `APPROVED_REVIEW_RECEIPT`（`outside_file` 在 `.resolve()` 前强制 `is_absolute()` 并经 `bind_receipt_and_override` 禁止旁路覆盖，`X10-03`/`X11-02`）+ 不同路径/内容规范双报告（`X8-01`..`X18-02`/`X17-P2-1`/`N-1`..`N-2`：容器感知 `collect_ref_defs` 区分列表/引用/4 空格缩进与围栏、HTML5 `<!-->` / `<!--->` / `--!?>`、CommonMark §6.6 标签与实体不二次剥除、单遍 `render_md_visible` 保护 code span/`\<!--` 及 GFM 跨 `|` 表格注释、`normalize_report_lines`/`normalize_report_doc` 按 `_norm_literal_code` 保留 `~~~`/缩进代码块注释可见、`CONFUSABLES` 于 `NFKC` 前后双重映射与扩充 `_JOIN`/冒号同形、表行 `<!--` 禁令 `strip_unfenced_html_comments` 后 `verify_review_log` 仅允许 `## Review log` 一张非围栏六列表格、锁定 `Scope == frozen v0.73`、合计 `P2` 与 `<owner>` ASCII 约束、扩 `REV_CONFLICT_RE`，绑定 `ACTIVE_REVIEW_ROUND="R73"` 与 `ACTIVE_PLAN_VERSION="v0.73"`）+ 六段单射 `canonicalize_protected_plan`（CommonMark `0..3` 空格围栏与复选框边界、`CHECKBOX:<len>:<prefix>\x00<suffix>` 长度定界，卡片/完成判据内放行大写 `X` 并锁定 `## 兼容与文档收口` 直到 `KRD-18`，`X11-01`/`X12-03`/`X13-03`/`X12-P2-1`）+ rebase `ORIGINAL_REVIEW_RECEIPT` 与单父 `parents[0]..amend` 差异，本地 tag 走 `rev-parse ^{commit}` + `$TMP_TAG` 首部空白前精确流式解析（`M9-06`/`M10-02`），以及单次 `runs` 查询 + immediate attempt jobs 3x2 矩阵 artifact 核验（零 `assert`）。继承门不计入 AC/VER。
+- `KRD-17`：唯一 `v${NEXT_PATCH}` 发布点。`PLAN_BASE` 路径白名单绑定外部 `APPROVED_REVIEW_RECEIPT`（`outside_file` 在 `.resolve()` 前强制 `is_absolute()` 并经 `bind_receipt_and_override` 禁止旁路覆盖，`X10-03`/`X11-02`）+ 不同路径/内容规范双报告（`X8-01`..`X18-02`/`X17-P2-1`/`N-1`..`N-2`：容器感知 `collect_ref_defs` 区分列表/引用/4 空格缩进与围栏、HTML5 `<!-->` / `<!--->` / `--!?>`、CommonMark §6.6 标签与实体不二次剥除、单遍 `render_md_visible` 保护 code span/`\<!--` 及 GFM 跨 `|` 表格注释、`normalize_report_lines`/`normalize_report_doc` 按 `_norm_literal_code` 保留 `~~~`/缩进代码块注释可见、`CONFUSABLES` 于 `NFKC` 前后双重映射与扩充 `_JOIN`/冒号同形、表行 `<!--` 禁令 `strip_unfenced_html_comments` 后 `verify_review_log` 仅允许 `## Review log` 一张非围栏六列表格、锁定 `Scope == frozen v0.77`、合计 `P2` 与 `<owner>` ASCII 约束、扩 `REV_CONFLICT_RE`，绑定 `ACTIVE_REVIEW_ROUND="R77"` 与 `ACTIVE_PLAN_VERSION="v0.77"`）+ 六段单射 `canonicalize_protected_plan`（CommonMark `0..3` 空格围栏与复选框边界、`CHECKBOX:<len>:<prefix>\x00<suffix>` 长度定界，卡片/完成判据内放行大写 `X` 并锁定 `## 兼容与文档收口` 直到 `KRD-18`，`X11-01`/`X12-03`/`X13-03`/`X12-P2-1`）+ rebase `ORIGINAL_REVIEW_RECEIPT` 与单父 `parents[0]..amend` 差异，本地 tag 走 `rev-parse ^{commit}` + `$TMP_TAG` 首部空白前精确流式解析（`M9-06`/`M10-02`），以及单次 `runs` 查询 + immediate attempt jobs 3x2 矩阵 artifact 核验（零 `assert`）。继承门不计入 AC/VER。
 - `KRD-18`：终态收口（闭合 77 张前序卡并由 `VER3` 核对暂存计划 78 张任务卡头 `Lifecycle / Acceptance` 与证据表一致、77 前序卡封闭结构化 `PASS (exit=0): <item; ...>`/`PASS (P0=0, P1=0)` 与后两列非空无冲突［`X14-03`］、`PLAN_BASE..MEGA2_RELEASE_SHA` 祖先链与末尾 trailer `Signed-off-by:`；在收口提交内由 `VER6` 绑定 `MEGA2_RELEASE_SHA` 勾选 `## 兼容与文档收口` 前 3 项并保持原文与第 4 项 `[ ]`，`KRD-18` 自身保持 `remote-pending`）。版本面用 `libra diff --no-pager --exit-code "$MEGA2_RELEASE_SHA" -- Cargo.toml Cargo.lock`。
 
 ## 任务卡
@@ -1648,7 +1662,7 @@ KRD-27 和 KRD-34 已在 AC 独立编号留证的静态判据不重复计入 VER
 | `KRD-48` | `implementation` | 测试 Compose 共存隔离栈 mega2/website-db-init 实启与 /readyz 检验 | 单提交 revert | yes | yes | `5/8` | `4/8` | `0/0` | `S` | `KRD-45,DEP-KRD-04,DEP-KRD-06` | 序列化于 KRD-45 | `REL-KRD-01 plan child` | `KRD-45` | `N/A` |
 | `KRD-35` | `implementation` | 测试 Compose megaui-next 参数化、浏览器 URL 与共存 livez 实测 | 单提交 revert | yes | yes | `8/8` | `7/8` | `1/1` | `S` | `KRD-48,DEP-KRD-04,DEP-KRD-06` | 序列化于 KRD-48 | `REL-KRD-01 plan child` | `KRD-28` | `N/A` |
 | `KRD-30` | `implementation` | 测试 Compose megaui-collab 鉴权对齐、共存 readyz 与双语运维文档 | 单提交 revert | yes | yes | `7/8` | `6/8` | `1/1` | `S` | `KRD-35,DEP-KRD-04,DEP-KRD-06` | 序列化于 KRD-35 | `REL-KRD-01 plan child` | `KRD-28` | `N/A` |
-| `KRD-36` | `handoff` | 测试 Compose 四镜像共存协作鉴权、WS 拒绝联调与 DEP-KRD-05 移交 | 单提交 revert | yes | yes | `20/20` | `6/20` | `0/0` | `S` | `KRD-30,DEP-KRD-04,DEP-KRD-06,../megaui KUI-39,../megaui KUI-40` | 序列化于 KRD-30 | `no-release` | `KRD-30` | `N/A` |
+| `KRD-36` | `handoff` | 测试 Compose 四镜像共存协作鉴权、WS 拒绝联调与 DEP-KRD-05 移交 | 单提交 revert | yes | yes | `20/20` | `6/20` | `0/0` | `S` | `KRD-30,DEP-KRD-04,DEP-KRD-06` | 序列化于 KRD-30 | `no-release` | `KRD-30` | `N/A` |
 | `KRD-71` | `audit` | VER2 清理和回执生效点审计 | 单提交 revert | yes | yes | `18/20` | `18/20` | `0/0` | `S` | `KRD-36` | 序列化于 KRD-36 | `no-release` | `KRD-36` | `N/A` |
 | `KRD-72` | `audit` | VER3 清理和回执生效点审计 | 单提交 revert | yes | yes | `18/20` | `18/20` | `0/0` | `S` | `KRD-71` | 序列化于 KRD-71 | `no-release` | `KRD-36` | `N/A` |
 | `KRD-73` | `audit` | VER4 清理和回执生效点审计 | 单提交 revert | yes | yes | `18/20` | `18/20` | `0/0` | `S` | `KRD-72` | 序列化于 KRD-72 | `no-release` | `KRD-36` | `N/A` |
@@ -15953,11 +15967,13 @@ Inherited ER-04 Surface Non-Regression Gates (excluded from G-03 counts; `deploy
 
 ### Task KRD-28: 测试 Compose `mega2` 与 `website-db-init` 镜像/命令/DSN 静态参数化
 
+> R77 重放必需。已勾选项仅记原封签验收。以 KUI-40 候选重跑本卡全部 VER 与相应反例，在 KRD-36 登记本轮独立结果。
+
 **Task type:** `implementation`
 
 **Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
-**Description:** **自 `KRD-19` 拆出，Phase 2 的测试 Compose 基础服务静态参数化卡（共存 override 与实启验证分别拆至 `KRD-45` / `KRD-48`，`M7-06` / `M8-04`）。** `self-contained: yes`。依赖 `KRD-44`、`DEP-KRD-04` 与入向 `DEP-KRD-06`（`../megaui` `KUI-01..KUI-11`、`KUI-15..KUI-37` 共 34 张在冻结的 `MEGAUI_COMPOSE_BASE_SHA` 上为 `locally-accepted`）。只修改 [`docker/docker-compose.test.yml`](../../docker/docker-compose.test.yml) 的 `mega2` 与 `website-db-init`：`mega2` 使用 `${MEGA2_IMAGE:-mega2:local}` 与 `${MEGA2_PULL_POLICY:-never}`；`website-db-init` 使用 `${MEGAUI_DB_INIT_IMAGE:-megaui-db-init:local}` 与 `${MEGAUI_PULL_POLICY:-never}`，命令改为 `node --import tsx /app/packages/database/src/migrate-locked.ts`，并分别传入 `DATABASE_ADMIN_URL` 与 `DATABASE_URL`。8 项 `VER` 分别核对 7 项基础静态渲染配置及额外的非默认拉取策略。
+**Description:** **自 `KRD-19` 拆出，Phase 2 的测试 Compose 基础服务静态参数化卡（共存 override 与实启验证分别拆至 `KRD-45` / `KRD-48`，`M7-06` / `M8-04`）。** `self-contained: yes`。依赖 `KRD-44`、`DEP-KRD-04` 与入向 `DEP-KRD-06`（`../megaui` `KUI-01..KUI-11`、`KUI-15..KUI-37`、`KUI-39..KUI-40` 共 36 张在冻结的 `MEGAUI_COMPOSE_BASE_SHA` 上为 `locally-accepted`）。只修改 [`docker/docker-compose.test.yml`](../../docker/docker-compose.test.yml) 的 `mega2` 与 `website-db-init`：`mega2` 使用 `${MEGA2_IMAGE:-mega2:local}` 与 `${MEGA2_PULL_POLICY:-never}`；`website-db-init` 使用 `${MEGAUI_DB_INIT_IMAGE:-megaui-db-init:local}` 与 `${MEGAUI_PULL_POLICY:-never}`，命令改为 `node --import tsx /app/packages/database/src/migrate-locked.ts`，并分别传入 `DATABASE_ADMIN_URL` 与 `DATABASE_URL`。8 项 `VER` 分别核对 7 项基础静态渲染配置及额外的非默认拉取策略。
 
 **Out of scope:** Inherited；共存 `override.yml` 静态适配归 `KRD-45`，隔离共存栈实启与 `/readyz` 验证归 `KRD-48`；`megaui-next` 归 `KRD-35`；`megaui-collab` 归 `KRD-30`；全栈拒绝联调与 `DEP-KRD-05` 归 `KRD-36`。不修改 `../megaui` 源码与 `deploy-local.sh`。
 
@@ -16143,6 +16159,8 @@ if {k:s[k].get("pull_policy") for k in keys} != dict.fromkeys(keys, "missing"):
 
 
 ### Task KRD-45: 测试 Compose 共存 `override.yml` 静态合并契约
+
+> R77 重放必需。已勾选项仅记原封签验收。以 KUI-40 候选重跑本卡全部 VER 与相应反例，在 KRD-36 登记本轮独立结果。
 
 **Task type:** `implementation`
 
@@ -16340,11 +16358,13 @@ PY
 
 ### Task KRD-48: 测试 Compose 共存隔离栈 `mega2`/`website-db-init` 实启、镜像核验与 `/readyz` 实测
 
+> R77 重放必需。已勾选项仅记原封签验收。以 KUI-40 候选重跑本卡全部 VER 与相应反例，在 KRD-36 登记本轮独立结果。
+
 **Task type:** `implementation`
 
 **Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
-**Description:** **自 `KRD-45` 拆出（闭环 `M8-04` 静态/实启解耦与 `X14-04`/`X15-04`/`N-4` 跨仓封签与同胞历史核验）。** `self-contained: yes`。依赖 `KRD-45` 与 `DEP-KRD-06`。在默认测试栈保持在线状态下，使用唯一 `RUN_ID`、`WORKDIR="$(mktemp -d)"` + `$WORKDIR/override.yml` 及容器+卷+网络五项 `test -z` 预检先于 `LEASE_STARTED=1` 启动共存隔离栈，启动前即校验双仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256`、`website-db-init` 镜像标签及同胞 `../megaui` `megaui_plan_base..KUI-28` 全部 34 笔带 `gpgsig` + `Signed-off-by` + `<KUI-xx>` 主题签名提交链，启动后核验 `mega2` 与 `website-db-init` 运行容器 `.Image`/OCI 标签、`website-db-init` 执行 `migrate-locked.ts` 退出码为 `0`，以及 `mega2` 动态宿主机端口 `/readyz` 返回精确 `200`（明确检验 `READY=1` 与 `test "$code" = "200"`，零 `FLUSHDB`）。
+**Description:** **自 `KRD-45` 拆出（闭环 `M8-04` 静态/实启解耦与 `X14-04`/`X15-04`/`N-4` 跨仓封签与同胞历史核验）。** `self-contained: yes`。依赖 `KRD-45` 与 `DEP-KRD-06`。在默认测试栈保持在线状态下，使用唯一 `RUN_ID`、`WORKDIR="$(mktemp -d)"` + `$WORKDIR/override.yml` 及容器+卷+网络五项 `test -z` 预检先于 `LEASE_STARTED=1` 启动共存隔离栈，启动前即校验双仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256`、`website-db-init` 镜像标签及同胞 `../megaui` `megaui_plan_base..KUI-40` 全部 36 笔带 `gpgsig` + `Signed-off-by` + `<KUI-xx>` 主题签名提交链，启动后核验 `mega2` 与 `website-db-init` 运行容器 `.Image`/OCI 标签、`website-db-init` 执行 `migrate-locked.ts` 退出码为 `0`，以及 `mega2` 动态宿主机端口 `/readyz` 返回精确 `200`（明确检验 `READY=1` 与 `test "$code" = "200"`，零 `FLUSHDB`）。
 
 **Out of scope:** Inherited；`$WORKDIR/override.yml` 静态合并契约归 `KRD-45`；`megaui-next` 归 `KRD-35`；`megaui-collab` 归 `KRD-30`；全栈拒绝联调与 `DEP-KRD-05` 归 `KRD-36`。
 
@@ -16385,7 +16405,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-37", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28", "KUI-39", "KUI-40",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -16395,6 +16415,8 @@ def outside_file_raw(raw_path, label, root, *, must_exist=True):
     p_in = Path(raw_path.strip())
     if not p_in.is_absolute():
         sys.exit(label + " must be absolute path: " + raw_path)
+    if p_in.is_symlink():
+        sys.exit(label + " must not be a symbolic link")
     p = p_in.resolve()
     if p.is_relative_to(root):
         sys.exit(label + " must reside outside repo cwd")
@@ -16483,7 +16505,7 @@ def exact_handoff(raw, digest_key):
             type(v) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", v) for v in images.values()) or len(set(images.values())) != 3:
         sys.exit("invalid handoff images")
     entries = data[commits]
-    if type(entries) is not dict or len(entries) != (34 if candidate else 24) or any(
+    if type(entries) is not dict or len(entries) != (36 if candidate else 24) or any(
             type(v) is not str or not re.fullmatch(r"[0-9a-f]{40}", v) for v in entries.values()) or len(set(entries.values())) != len(entries):
         sys.exit("invalid handoff commits")
     if candidate:
@@ -16508,20 +16530,33 @@ def load_and_verify_dep_kui_05_handoff(root):
     if re.fullmatch(r"[0-9a-f]{64}", env_bsha) is None:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 missing or invalid 64-hex: {env_bsha!r}")
     hp = outside_file_raw(os.environ.get("DEP_KUI_05_HANDOFF_FILE", ""), "DEP_KUI_05_HANDOFF_FILE", root)
-    data = exact_handoff(hp.read_bytes(), "handoff_bundle_sha256")
+    if hp.stat().st_mode & 0o777 != 0o400 or hp.parent.stat().st_mode & 0o077:
+        sys.exit("expected private read-only handoff")
+    if env_bsha != "f50f38a7ad6d4fcb0533c117050bca8d860590b8c16210f4321b562950380466":
+        sys.exit("KUI-40 candidate seal changed")
+    raw = hp.read_bytes()
+    data = exact_handoff(raw, "handoff_bundle_sha256")
+    fields = {"handoff_id", "megaui_plan_base", "megaui_compose_base_sha", "megaui_pull_policy",
+              "governance_commit", "images", "prereq_commits", "handoff_bundle_sha256"}
+    if not isinstance(data, dict) or set(data) != fields or data["governance_commit"] != "":
+        sys.exit("invalid candidate handoff fields")
+    if raw != (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"):
+        sys.exit("candidate handoff does not match the sealed JSON format")
     if data.get("handoff_id") != "DEP-KUI-05":
         sys.exit("handoff_id must equal DEP-KUI-05")
     if data.get("megaui_pull_policy") != "never":
         sys.exit("handoff megaui_pull_policy must equal never")
-    pbase = str(data.get("megaui_plan_base", "")).strip()
+    pbase = data["megaui_plan_base"]
+    if not isinstance(pbase, str):
+        sys.exit("invalid megaui_plan_base type")
     if re.fullmatch(r"[0-9a-f]{40}", pbase) is None or pbase == "0" * 40:
         sys.exit(f"invalid handoff megaui_plan_base: {pbase!r}")
-    bsha = str(data.get("megaui_compose_base_sha", "")).strip()
+    bsha = data["megaui_compose_base_sha"]
+    if not isinstance(bsha, str):
+        sys.exit("invalid megaui_compose_base_sha type")
     if re.fullmatch(r"[0-9a-f]{40}", bsha) is None or bsha == "0" * 40 or bsha == pbase:
         sys.exit(f"invalid handoff megaui_compose_base_sha: {bsha!r}")
-    gov_sha = str(data.get("governance_commit", "")).strip()
-    if gov_sha and (re.fullmatch(r"[0-9a-f]{40}", gov_sha) is None or gov_sha == "0" * 40 or gov_sha in (pbase, bsha)):
-        sys.exit(f"invalid handoff governance_commit: {gov_sha!r}")
+    gov_sha = data["governance_commit"]
     imgs = data.get("images")
     if not isinstance(imgs, dict) or set(imgs) != {"megaui", "megaui-collab", "megaui-db-init"}:
         sys.exit("handoff images must contain exact 3 megaui roles")
@@ -16532,19 +16567,19 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 34 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 36 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
             sys.exit(f"invalid/duplicate handoff prereq commit for {pid}: {csha!r}")
         seen_p.add(csha)
-    if pcommits["KUI-28"] != bsha:
-        sys.exit("handoff prereq_commits['KUI-28'] must equal megaui_compose_base_sha")
+    if bsha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e":
+        sys.exit("unexpected KUI-40 source")
+    if pcommits["KUI-40"] != bsha:
+        sys.exit("handoff prereq_commits['KUI-40'] must equal megaui_compose_base_sha")
     want_bundle = compute_dep_kui_05_bundle_sha(pbase, bsha, imgs, pcommits, gov_sha)
-    if str(data.get("handoff_bundle_sha256", "")).strip() != want_bundle:
+    if data["handoff_bundle_sha256"] != want_bundle:
         sys.exit("DEP_KUI_05_HANDOFF_FILE handoff_bundle_sha256 digest mismatch")
-    if env_bsha != "72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175":
-        sys.exit("original candidate seal changed")
     if want_bundle != env_bsha:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 mismatch: env={env_bsha} file={want_bundle}")
     return data, pbase, bsha, imgs, pcommits, want_bundle
@@ -16561,6 +16596,8 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
             sys.exit("megaui landing write set mismatch")
         return pp[0]
     docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    if gov_sha or pbase != "c554ad5f0580013973133568e9c1f1170f444a34":
+        sys.exit("unexpected candidate chain base or governance_commit")
     landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
     if gov_sha:
         if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
@@ -16575,7 +16612,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
     if subprocess.check_output(["libra", "merge-base", "--no-pager", pbase, bsha], cwd=str(megaui_repo), text=True).strip() != pbase:
         sys.exit(f"megaui plan_base {pbase} is not an ancestor of {bsha}")
     revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{pbase}..{bsha}"], cwd=str(megaui_repo), text=True).splitlines() if ln.strip()]
-    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 4 + (1 if gov_sha else 0)
+    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 8
     if len(revs) != exp_cnt or revs[-1] != bsha:
         sys.exit(f"megaui {pbase}..{bsha} commit count/tail mismatch: count={len(revs)} expected={exp_cnt}")
     found = {}
@@ -16628,18 +16665,40 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                     sys.exit("unexpected R65 paired review index")
                 check_landing(csha, {"docs/plan/plan-long.md"})
             continue
-        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < latest else offset - 2]
+        offset = offset if offset < latest else offset - 2
+        resume = EXPECTED_KUI_PREREQ_ORDER.index("KUI-28") + 1
+        if resume <= offset < resume + 4:
+            expected = (
+                ("docs(plan): freeze R73 paired readiness review", docs, "c536d3429f09f439f2afd4bf67949ef384eb817a"),
+                ("docs(plan): synchronize R73 long plan index", {"docs/plan/plan-long.md"}, "31af420169305f20d1da57c9bf3b904d70974baa"),
+                ("docs(plan): freeze R75 paired readiness review", docs, "fa237825bfc2bcc14bcae17243098267d12fde92"),
+                ("docs(plan): synchronize R75 long plan index", {"docs/plan/plan-long.md"}, "0135c2d0b542ed35bdddbaec5ddb4ea511297904"),
+            )[offset - resume]
+            if subj != expected[0] or (expected[2] and csha != expected[2]):
+                sys.exit("unexpected repair governance history")
+            check_landing(csha, expected[1])
+            continue
+        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < resume else offset - 4]
+        if want_pid == "KUI-39" and (subj != "fix(web): KUI-39 deny collaboration access for missing documents" or csha != "4593dac9b57a2c1fc70908cca25bf6625fd85005"):
+            sys.exit("unexpected KUI-39 commit")
+        if want_pid == "KUI-40" and (subj != "docs(plan): KUI-40 seal rebuilt readiness candidates" or csha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e"):
+            sys.exit("unexpected KUI-40 commit")
+        if want_pid == "KUI-28" and csha != "00834e5a0e6563f31f64247cbf12d400f7b4f482":
+            sys.exit("original KUI-28 changed")
+        if want_pid == "KUI-39":
+            check_landing(csha, docs | {"apps/web/app/api/internal/collab/access/route.ts",
+                          "apps/web/tests/unit/collab-internal-access.test.ts", "docs/configuration.md"})
         if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
-        if want_pid == "KUI-28":
+        if want_pid in ("KUI-28", "KUI-40"):
             handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
             handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
             if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
-                sys.exit("KUI-28 must only change the exact three plan documents")
+                sys.exit("candidate must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
-    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-28") != bsha:
+    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-40") != bsha:
         sys.exit("megaui prereq history incomplete")
     return found
 
@@ -16752,7 +16811,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-37", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28", "KUI-39", "KUI-40",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -16762,6 +16821,8 @@ def outside_file_raw(raw_path, label, root, *, must_exist=True):
     p_in = Path(raw_path.strip())
     if not p_in.is_absolute():
         sys.exit(label + " must be absolute path: " + raw_path)
+    if p_in.is_symlink():
+        sys.exit(label + " must not be a symbolic link")
     p = p_in.resolve()
     if p.is_relative_to(root):
         sys.exit(label + " must reside outside repo cwd")
@@ -16850,7 +16911,7 @@ def exact_handoff(raw, digest_key):
             type(v) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", v) for v in images.values()) or len(set(images.values())) != 3:
         sys.exit("invalid handoff images")
     entries = data[commits]
-    if type(entries) is not dict or len(entries) != (34 if candidate else 24) or any(
+    if type(entries) is not dict or len(entries) != (36 if candidate else 24) or any(
             type(v) is not str or not re.fullmatch(r"[0-9a-f]{40}", v) for v in entries.values()) or len(set(entries.values())) != len(entries):
         sys.exit("invalid handoff commits")
     if candidate:
@@ -16875,20 +16936,33 @@ def load_and_verify_dep_kui_05_handoff(root):
     if re.fullmatch(r"[0-9a-f]{64}", env_bsha) is None:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 missing or invalid 64-hex: {env_bsha!r}")
     hp = outside_file_raw(os.environ.get("DEP_KUI_05_HANDOFF_FILE", ""), "DEP_KUI_05_HANDOFF_FILE", root)
-    data = exact_handoff(hp.read_bytes(), "handoff_bundle_sha256")
+    if hp.stat().st_mode & 0o777 != 0o400 or hp.parent.stat().st_mode & 0o077:
+        sys.exit("expected private read-only handoff")
+    if env_bsha != "f50f38a7ad6d4fcb0533c117050bca8d860590b8c16210f4321b562950380466":
+        sys.exit("KUI-40 candidate seal changed")
+    raw = hp.read_bytes()
+    data = exact_handoff(raw, "handoff_bundle_sha256")
+    fields = {"handoff_id", "megaui_plan_base", "megaui_compose_base_sha", "megaui_pull_policy",
+              "governance_commit", "images", "prereq_commits", "handoff_bundle_sha256"}
+    if not isinstance(data, dict) or set(data) != fields or data["governance_commit"] != "":
+        sys.exit("invalid candidate handoff fields")
+    if raw != (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"):
+        sys.exit("candidate handoff does not match the sealed JSON format")
     if data.get("handoff_id") != "DEP-KUI-05":
         sys.exit("handoff_id must equal DEP-KUI-05")
     if data.get("megaui_pull_policy") != "never":
         sys.exit("handoff megaui_pull_policy must equal never")
-    pbase = str(data.get("megaui_plan_base", "")).strip()
+    pbase = data["megaui_plan_base"]
+    if not isinstance(pbase, str):
+        sys.exit("invalid megaui_plan_base type")
     if re.fullmatch(r"[0-9a-f]{40}", pbase) is None or pbase == "0" * 40:
         sys.exit(f"invalid handoff megaui_plan_base: {pbase!r}")
-    bsha = str(data.get("megaui_compose_base_sha", "")).strip()
+    bsha = data["megaui_compose_base_sha"]
+    if not isinstance(bsha, str):
+        sys.exit("invalid megaui_compose_base_sha type")
     if re.fullmatch(r"[0-9a-f]{40}", bsha) is None or bsha == "0" * 40 or bsha == pbase:
         sys.exit(f"invalid handoff megaui_compose_base_sha: {bsha!r}")
-    gov_sha = str(data.get("governance_commit", "")).strip()
-    if gov_sha and (re.fullmatch(r"[0-9a-f]{40}", gov_sha) is None or gov_sha == "0" * 40 or gov_sha in (pbase, bsha)):
-        sys.exit(f"invalid handoff governance_commit: {gov_sha!r}")
+    gov_sha = data["governance_commit"]
     imgs = data.get("images")
     if not isinstance(imgs, dict) or set(imgs) != {"megaui", "megaui-collab", "megaui-db-init"}:
         sys.exit("handoff images must contain exact 3 megaui roles")
@@ -16899,19 +16973,19 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 34 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 36 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
             sys.exit(f"invalid/duplicate handoff prereq commit for {pid}: {csha!r}")
         seen_p.add(csha)
-    if pcommits["KUI-28"] != bsha:
-        sys.exit("handoff prereq_commits['KUI-28'] must equal megaui_compose_base_sha")
+    if bsha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e":
+        sys.exit("unexpected KUI-40 source")
+    if pcommits["KUI-40"] != bsha:
+        sys.exit("handoff prereq_commits['KUI-40'] must equal megaui_compose_base_sha")
     want_bundle = compute_dep_kui_05_bundle_sha(pbase, bsha, imgs, pcommits, gov_sha)
-    if str(data.get("handoff_bundle_sha256", "")).strip() != want_bundle:
+    if data["handoff_bundle_sha256"] != want_bundle:
         sys.exit("DEP_KUI_05_HANDOFF_FILE handoff_bundle_sha256 digest mismatch")
-    if env_bsha != "72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175":
-        sys.exit("original candidate seal changed")
     if want_bundle != env_bsha:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 mismatch: env={env_bsha} file={want_bundle}")
     return data, pbase, bsha, imgs, pcommits, want_bundle
@@ -16928,6 +17002,8 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
             sys.exit("megaui landing write set mismatch")
         return pp[0]
     docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    if gov_sha or pbase != "c554ad5f0580013973133568e9c1f1170f444a34":
+        sys.exit("unexpected candidate chain base or governance_commit")
     landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
     if gov_sha:
         if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
@@ -16942,7 +17018,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
     if subprocess.check_output(["libra", "merge-base", "--no-pager", pbase, bsha], cwd=str(megaui_repo), text=True).strip() != pbase:
         sys.exit(f"megaui plan_base {pbase} is not an ancestor of {bsha}")
     revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{pbase}..{bsha}"], cwd=str(megaui_repo), text=True).splitlines() if ln.strip()]
-    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 4 + (1 if gov_sha else 0)
+    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 8
     if len(revs) != exp_cnt or revs[-1] != bsha:
         sys.exit(f"megaui {pbase}..{bsha} commit count/tail mismatch: count={len(revs)} expected={exp_cnt}")
     found = {}
@@ -16995,18 +17071,40 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                     sys.exit("unexpected R65 paired review index")
                 check_landing(csha, {"docs/plan/plan-long.md"})
             continue
-        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < latest else offset - 2]
+        offset = offset if offset < latest else offset - 2
+        resume = EXPECTED_KUI_PREREQ_ORDER.index("KUI-28") + 1
+        if resume <= offset < resume + 4:
+            expected = (
+                ("docs(plan): freeze R73 paired readiness review", docs, "c536d3429f09f439f2afd4bf67949ef384eb817a"),
+                ("docs(plan): synchronize R73 long plan index", {"docs/plan/plan-long.md"}, "31af420169305f20d1da57c9bf3b904d70974baa"),
+                ("docs(plan): freeze R75 paired readiness review", docs, "fa237825bfc2bcc14bcae17243098267d12fde92"),
+                ("docs(plan): synchronize R75 long plan index", {"docs/plan/plan-long.md"}, "0135c2d0b542ed35bdddbaec5ddb4ea511297904"),
+            )[offset - resume]
+            if subj != expected[0] or (expected[2] and csha != expected[2]):
+                sys.exit("unexpected repair governance history")
+            check_landing(csha, expected[1])
+            continue
+        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < resume else offset - 4]
+        if want_pid == "KUI-39" and (subj != "fix(web): KUI-39 deny collaboration access for missing documents" or csha != "4593dac9b57a2c1fc70908cca25bf6625fd85005"):
+            sys.exit("unexpected KUI-39 commit")
+        if want_pid == "KUI-40" and (subj != "docs(plan): KUI-40 seal rebuilt readiness candidates" or csha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e"):
+            sys.exit("unexpected KUI-40 commit")
+        if want_pid == "KUI-28" and csha != "00834e5a0e6563f31f64247cbf12d400f7b4f482":
+            sys.exit("original KUI-28 changed")
+        if want_pid == "KUI-39":
+            check_landing(csha, docs | {"apps/web/app/api/internal/collab/access/route.ts",
+                          "apps/web/tests/unit/collab-internal-access.test.ts", "docs/configuration.md"})
         if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
-        if want_pid == "KUI-28":
+        if want_pid in ("KUI-28", "KUI-40"):
             handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
             handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
             if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
-                sys.exit("KUI-28 must only change the exact three plan documents")
+                sys.exit("candidate must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
-    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-28") != bsha:
+    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-40") != bsha:
         sys.exit("megaui prereq history incomplete")
     return found
 
@@ -17091,7 +17189,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-37", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28", "KUI-39", "KUI-40",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -17101,6 +17199,8 @@ def outside_file_raw(raw_path, label, root, *, must_exist=True):
     p_in = Path(raw_path.strip())
     if not p_in.is_absolute():
         sys.exit(label + " must be absolute path: " + raw_path)
+    if p_in.is_symlink():
+        sys.exit(label + " must not be a symbolic link")
     p = p_in.resolve()
     if p.is_relative_to(root):
         sys.exit(label + " must reside outside repo cwd")
@@ -17189,7 +17289,7 @@ def exact_handoff(raw, digest_key):
             type(v) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", v) for v in images.values()) or len(set(images.values())) != 3:
         sys.exit("invalid handoff images")
     entries = data[commits]
-    if type(entries) is not dict or len(entries) != (34 if candidate else 24) or any(
+    if type(entries) is not dict or len(entries) != (36 if candidate else 24) or any(
             type(v) is not str or not re.fullmatch(r"[0-9a-f]{40}", v) for v in entries.values()) or len(set(entries.values())) != len(entries):
         sys.exit("invalid handoff commits")
     if candidate:
@@ -17214,20 +17314,33 @@ def load_and_verify_dep_kui_05_handoff(root):
     if re.fullmatch(r"[0-9a-f]{64}", env_bsha) is None:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 missing or invalid 64-hex: {env_bsha!r}")
     hp = outside_file_raw(os.environ.get("DEP_KUI_05_HANDOFF_FILE", ""), "DEP_KUI_05_HANDOFF_FILE", root)
-    data = exact_handoff(hp.read_bytes(), "handoff_bundle_sha256")
+    if hp.stat().st_mode & 0o777 != 0o400 or hp.parent.stat().st_mode & 0o077:
+        sys.exit("expected private read-only handoff")
+    if env_bsha != "f50f38a7ad6d4fcb0533c117050bca8d860590b8c16210f4321b562950380466":
+        sys.exit("KUI-40 candidate seal changed")
+    raw = hp.read_bytes()
+    data = exact_handoff(raw, "handoff_bundle_sha256")
+    fields = {"handoff_id", "megaui_plan_base", "megaui_compose_base_sha", "megaui_pull_policy",
+              "governance_commit", "images", "prereq_commits", "handoff_bundle_sha256"}
+    if not isinstance(data, dict) or set(data) != fields or data["governance_commit"] != "":
+        sys.exit("invalid candidate handoff fields")
+    if raw != (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"):
+        sys.exit("candidate handoff does not match the sealed JSON format")
     if data.get("handoff_id") != "DEP-KUI-05":
         sys.exit("handoff_id must equal DEP-KUI-05")
     if data.get("megaui_pull_policy") != "never":
         sys.exit("handoff megaui_pull_policy must equal never")
-    pbase = str(data.get("megaui_plan_base", "")).strip()
+    pbase = data["megaui_plan_base"]
+    if not isinstance(pbase, str):
+        sys.exit("invalid megaui_plan_base type")
     if re.fullmatch(r"[0-9a-f]{40}", pbase) is None or pbase == "0" * 40:
         sys.exit(f"invalid handoff megaui_plan_base: {pbase!r}")
-    bsha = str(data.get("megaui_compose_base_sha", "")).strip()
+    bsha = data["megaui_compose_base_sha"]
+    if not isinstance(bsha, str):
+        sys.exit("invalid megaui_compose_base_sha type")
     if re.fullmatch(r"[0-9a-f]{40}", bsha) is None or bsha == "0" * 40 or bsha == pbase:
         sys.exit(f"invalid handoff megaui_compose_base_sha: {bsha!r}")
-    gov_sha = str(data.get("governance_commit", "")).strip()
-    if gov_sha and (re.fullmatch(r"[0-9a-f]{40}", gov_sha) is None or gov_sha == "0" * 40 or gov_sha in (pbase, bsha)):
-        sys.exit(f"invalid handoff governance_commit: {gov_sha!r}")
+    gov_sha = data["governance_commit"]
     imgs = data.get("images")
     if not isinstance(imgs, dict) or set(imgs) != {"megaui", "megaui-collab", "megaui-db-init"}:
         sys.exit("handoff images must contain exact 3 megaui roles")
@@ -17238,19 +17351,19 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 34 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 36 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
             sys.exit(f"invalid/duplicate handoff prereq commit for {pid}: {csha!r}")
         seen_p.add(csha)
-    if pcommits["KUI-28"] != bsha:
-        sys.exit("handoff prereq_commits['KUI-28'] must equal megaui_compose_base_sha")
+    if bsha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e":
+        sys.exit("unexpected KUI-40 source")
+    if pcommits["KUI-40"] != bsha:
+        sys.exit("handoff prereq_commits['KUI-40'] must equal megaui_compose_base_sha")
     want_bundle = compute_dep_kui_05_bundle_sha(pbase, bsha, imgs, pcommits, gov_sha)
-    if str(data.get("handoff_bundle_sha256", "")).strip() != want_bundle:
+    if data["handoff_bundle_sha256"] != want_bundle:
         sys.exit("DEP_KUI_05_HANDOFF_FILE handoff_bundle_sha256 digest mismatch")
-    if env_bsha != "72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175":
-        sys.exit("original candidate seal changed")
     if want_bundle != env_bsha:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 mismatch: env={env_bsha} file={want_bundle}")
     return data, pbase, bsha, imgs, pcommits, want_bundle
@@ -17267,6 +17380,8 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
             sys.exit("megaui landing write set mismatch")
         return pp[0]
     docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    if gov_sha or pbase != "c554ad5f0580013973133568e9c1f1170f444a34":
+        sys.exit("unexpected candidate chain base or governance_commit")
     landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
     if gov_sha:
         if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
@@ -17281,7 +17396,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
     if subprocess.check_output(["libra", "merge-base", "--no-pager", pbase, bsha], cwd=str(megaui_repo), text=True).strip() != pbase:
         sys.exit(f"megaui plan_base {pbase} is not an ancestor of {bsha}")
     revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{pbase}..{bsha}"], cwd=str(megaui_repo), text=True).splitlines() if ln.strip()]
-    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 4 + (1 if gov_sha else 0)
+    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 8
     if len(revs) != exp_cnt or revs[-1] != bsha:
         sys.exit(f"megaui {pbase}..{bsha} commit count/tail mismatch: count={len(revs)} expected={exp_cnt}")
     found = {}
@@ -17334,18 +17449,40 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                     sys.exit("unexpected R65 paired review index")
                 check_landing(csha, {"docs/plan/plan-long.md"})
             continue
-        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < latest else offset - 2]
+        offset = offset if offset < latest else offset - 2
+        resume = EXPECTED_KUI_PREREQ_ORDER.index("KUI-28") + 1
+        if resume <= offset < resume + 4:
+            expected = (
+                ("docs(plan): freeze R73 paired readiness review", docs, "c536d3429f09f439f2afd4bf67949ef384eb817a"),
+                ("docs(plan): synchronize R73 long plan index", {"docs/plan/plan-long.md"}, "31af420169305f20d1da57c9bf3b904d70974baa"),
+                ("docs(plan): freeze R75 paired readiness review", docs, "fa237825bfc2bcc14bcae17243098267d12fde92"),
+                ("docs(plan): synchronize R75 long plan index", {"docs/plan/plan-long.md"}, "0135c2d0b542ed35bdddbaec5ddb4ea511297904"),
+            )[offset - resume]
+            if subj != expected[0] or (expected[2] and csha != expected[2]):
+                sys.exit("unexpected repair governance history")
+            check_landing(csha, expected[1])
+            continue
+        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < resume else offset - 4]
+        if want_pid == "KUI-39" and (subj != "fix(web): KUI-39 deny collaboration access for missing documents" or csha != "4593dac9b57a2c1fc70908cca25bf6625fd85005"):
+            sys.exit("unexpected KUI-39 commit")
+        if want_pid == "KUI-40" and (subj != "docs(plan): KUI-40 seal rebuilt readiness candidates" or csha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e"):
+            sys.exit("unexpected KUI-40 commit")
+        if want_pid == "KUI-28" and csha != "00834e5a0e6563f31f64247cbf12d400f7b4f482":
+            sys.exit("original KUI-28 changed")
+        if want_pid == "KUI-39":
+            check_landing(csha, docs | {"apps/web/app/api/internal/collab/access/route.ts",
+                          "apps/web/tests/unit/collab-internal-access.test.ts", "docs/configuration.md"})
         if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
-        if want_pid == "KUI-28":
+        if want_pid in ("KUI-28", "KUI-40"):
             handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
             handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
             if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
-                sys.exit("KUI-28 must only change the exact three plan documents")
+                sys.exit("candidate must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
-    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-28") != bsha:
+    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-40") != bsha:
         sys.exit("megaui prereq history incomplete")
     return found
 
@@ -17400,7 +17537,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-37", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28", "KUI-39", "KUI-40",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -17410,6 +17547,8 @@ def outside_file_raw(raw_path, label, root, *, must_exist=True):
     p_in = Path(raw_path.strip())
     if not p_in.is_absolute():
         sys.exit(label + " must be absolute path: " + raw_path)
+    if p_in.is_symlink():
+        sys.exit(label + " must not be a symbolic link")
     p = p_in.resolve()
     if p.is_relative_to(root):
         sys.exit(label + " must reside outside repo cwd")
@@ -17498,7 +17637,7 @@ def exact_handoff(raw, digest_key):
             type(v) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", v) for v in images.values()) or len(set(images.values())) != 3:
         sys.exit("invalid handoff images")
     entries = data[commits]
-    if type(entries) is not dict or len(entries) != (34 if candidate else 24) or any(
+    if type(entries) is not dict or len(entries) != (36 if candidate else 24) or any(
             type(v) is not str or not re.fullmatch(r"[0-9a-f]{40}", v) for v in entries.values()) or len(set(entries.values())) != len(entries):
         sys.exit("invalid handoff commits")
     if candidate:
@@ -17523,20 +17662,33 @@ def load_and_verify_dep_kui_05_handoff(root):
     if re.fullmatch(r"[0-9a-f]{64}", env_bsha) is None:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 missing or invalid 64-hex: {env_bsha!r}")
     hp = outside_file_raw(os.environ.get("DEP_KUI_05_HANDOFF_FILE", ""), "DEP_KUI_05_HANDOFF_FILE", root)
-    data = exact_handoff(hp.read_bytes(), "handoff_bundle_sha256")
+    if hp.stat().st_mode & 0o777 != 0o400 or hp.parent.stat().st_mode & 0o077:
+        sys.exit("expected private read-only handoff")
+    if env_bsha != "f50f38a7ad6d4fcb0533c117050bca8d860590b8c16210f4321b562950380466":
+        sys.exit("KUI-40 candidate seal changed")
+    raw = hp.read_bytes()
+    data = exact_handoff(raw, "handoff_bundle_sha256")
+    fields = {"handoff_id", "megaui_plan_base", "megaui_compose_base_sha", "megaui_pull_policy",
+              "governance_commit", "images", "prereq_commits", "handoff_bundle_sha256"}
+    if not isinstance(data, dict) or set(data) != fields or data["governance_commit"] != "":
+        sys.exit("invalid candidate handoff fields")
+    if raw != (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"):
+        sys.exit("candidate handoff does not match the sealed JSON format")
     if data.get("handoff_id") != "DEP-KUI-05":
         sys.exit("handoff_id must equal DEP-KUI-05")
     if data.get("megaui_pull_policy") != "never":
         sys.exit("handoff megaui_pull_policy must equal never")
-    pbase = str(data.get("megaui_plan_base", "")).strip()
+    pbase = data["megaui_plan_base"]
+    if not isinstance(pbase, str):
+        sys.exit("invalid megaui_plan_base type")
     if re.fullmatch(r"[0-9a-f]{40}", pbase) is None or pbase == "0" * 40:
         sys.exit(f"invalid handoff megaui_plan_base: {pbase!r}")
-    bsha = str(data.get("megaui_compose_base_sha", "")).strip()
+    bsha = data["megaui_compose_base_sha"]
+    if not isinstance(bsha, str):
+        sys.exit("invalid megaui_compose_base_sha type")
     if re.fullmatch(r"[0-9a-f]{40}", bsha) is None or bsha == "0" * 40 or bsha == pbase:
         sys.exit(f"invalid handoff megaui_compose_base_sha: {bsha!r}")
-    gov_sha = str(data.get("governance_commit", "")).strip()
-    if gov_sha and (re.fullmatch(r"[0-9a-f]{40}", gov_sha) is None or gov_sha == "0" * 40 or gov_sha in (pbase, bsha)):
-        sys.exit(f"invalid handoff governance_commit: {gov_sha!r}")
+    gov_sha = data["governance_commit"]
     imgs = data.get("images")
     if not isinstance(imgs, dict) or set(imgs) != {"megaui", "megaui-collab", "megaui-db-init"}:
         sys.exit("handoff images must contain exact 3 megaui roles")
@@ -17547,19 +17699,19 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 34 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 36 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
             sys.exit(f"invalid/duplicate handoff prereq commit for {pid}: {csha!r}")
         seen_p.add(csha)
-    if pcommits["KUI-28"] != bsha:
-        sys.exit("handoff prereq_commits['KUI-28'] must equal megaui_compose_base_sha")
+    if bsha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e":
+        sys.exit("unexpected KUI-40 source")
+    if pcommits["KUI-40"] != bsha:
+        sys.exit("handoff prereq_commits['KUI-40'] must equal megaui_compose_base_sha")
     want_bundle = compute_dep_kui_05_bundle_sha(pbase, bsha, imgs, pcommits, gov_sha)
-    if str(data.get("handoff_bundle_sha256", "")).strip() != want_bundle:
+    if data["handoff_bundle_sha256"] != want_bundle:
         sys.exit("DEP_KUI_05_HANDOFF_FILE handoff_bundle_sha256 digest mismatch")
-    if env_bsha != "72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175":
-        sys.exit("original candidate seal changed")
     if want_bundle != env_bsha:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 mismatch: env={env_bsha} file={want_bundle}")
     return data, pbase, bsha, imgs, pcommits, want_bundle
@@ -17576,6 +17728,8 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
             sys.exit("megaui landing write set mismatch")
         return pp[0]
     docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    if gov_sha or pbase != "c554ad5f0580013973133568e9c1f1170f444a34":
+        sys.exit("unexpected candidate chain base or governance_commit")
     landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
     if gov_sha:
         if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
@@ -17590,7 +17744,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
     if subprocess.check_output(["libra", "merge-base", "--no-pager", pbase, bsha], cwd=str(megaui_repo), text=True).strip() != pbase:
         sys.exit(f"megaui plan_base {pbase} is not an ancestor of {bsha}")
     revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{pbase}..{bsha}"], cwd=str(megaui_repo), text=True).splitlines() if ln.strip()]
-    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 4 + (1 if gov_sha else 0)
+    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 8
     if len(revs) != exp_cnt or revs[-1] != bsha:
         sys.exit(f"megaui {pbase}..{bsha} commit count/tail mismatch: count={len(revs)} expected={exp_cnt}")
     found = {}
@@ -17643,18 +17797,40 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                     sys.exit("unexpected R65 paired review index")
                 check_landing(csha, {"docs/plan/plan-long.md"})
             continue
-        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < latest else offset - 2]
+        offset = offset if offset < latest else offset - 2
+        resume = EXPECTED_KUI_PREREQ_ORDER.index("KUI-28") + 1
+        if resume <= offset < resume + 4:
+            expected = (
+                ("docs(plan): freeze R73 paired readiness review", docs, "c536d3429f09f439f2afd4bf67949ef384eb817a"),
+                ("docs(plan): synchronize R73 long plan index", {"docs/plan/plan-long.md"}, "31af420169305f20d1da57c9bf3b904d70974baa"),
+                ("docs(plan): freeze R75 paired readiness review", docs, "fa237825bfc2bcc14bcae17243098267d12fde92"),
+                ("docs(plan): synchronize R75 long plan index", {"docs/plan/plan-long.md"}, "0135c2d0b542ed35bdddbaec5ddb4ea511297904"),
+            )[offset - resume]
+            if subj != expected[0] or (expected[2] and csha != expected[2]):
+                sys.exit("unexpected repair governance history")
+            check_landing(csha, expected[1])
+            continue
+        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < resume else offset - 4]
+        if want_pid == "KUI-39" and (subj != "fix(web): KUI-39 deny collaboration access for missing documents" or csha != "4593dac9b57a2c1fc70908cca25bf6625fd85005"):
+            sys.exit("unexpected KUI-39 commit")
+        if want_pid == "KUI-40" and (subj != "docs(plan): KUI-40 seal rebuilt readiness candidates" or csha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e"):
+            sys.exit("unexpected KUI-40 commit")
+        if want_pid == "KUI-28" and csha != "00834e5a0e6563f31f64247cbf12d400f7b4f482":
+            sys.exit("original KUI-28 changed")
+        if want_pid == "KUI-39":
+            check_landing(csha, docs | {"apps/web/app/api/internal/collab/access/route.ts",
+                          "apps/web/tests/unit/collab-internal-access.test.ts", "docs/configuration.md"})
         if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
-        if want_pid == "KUI-28":
+        if want_pid in ("KUI-28", "KUI-40"):
             handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
             handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
             if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
-                sys.exit("KUI-28 must only change the exact three plan documents")
+                sys.exit("candidate must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
-    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-28") != bsha:
+    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-40") != bsha:
         sys.exit("megaui prereq history incomplete")
     return found
 
@@ -17739,7 +17915,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-37", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28", "KUI-39", "KUI-40",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -17749,6 +17925,8 @@ def outside_file_raw(raw_path, label, root, *, must_exist=True):
     p_in = Path(raw_path.strip())
     if not p_in.is_absolute():
         sys.exit(label + " must be absolute path: " + raw_path)
+    if p_in.is_symlink():
+        sys.exit(label + " must not be a symbolic link")
     p = p_in.resolve()
     if p.is_relative_to(root):
         sys.exit(label + " must reside outside repo cwd")
@@ -17837,7 +18015,7 @@ def exact_handoff(raw, digest_key):
             type(v) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", v) for v in images.values()) or len(set(images.values())) != 3:
         sys.exit("invalid handoff images")
     entries = data[commits]
-    if type(entries) is not dict or len(entries) != (34 if candidate else 24) or any(
+    if type(entries) is not dict or len(entries) != (36 if candidate else 24) or any(
             type(v) is not str or not re.fullmatch(r"[0-9a-f]{40}", v) for v in entries.values()) or len(set(entries.values())) != len(entries):
         sys.exit("invalid handoff commits")
     if candidate:
@@ -17862,20 +18040,33 @@ def load_and_verify_dep_kui_05_handoff(root):
     if re.fullmatch(r"[0-9a-f]{64}", env_bsha) is None:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 missing or invalid 64-hex: {env_bsha!r}")
     hp = outside_file_raw(os.environ.get("DEP_KUI_05_HANDOFF_FILE", ""), "DEP_KUI_05_HANDOFF_FILE", root)
-    data = exact_handoff(hp.read_bytes(), "handoff_bundle_sha256")
+    if hp.stat().st_mode & 0o777 != 0o400 or hp.parent.stat().st_mode & 0o077:
+        sys.exit("expected private read-only handoff")
+    if env_bsha != "f50f38a7ad6d4fcb0533c117050bca8d860590b8c16210f4321b562950380466":
+        sys.exit("KUI-40 candidate seal changed")
+    raw = hp.read_bytes()
+    data = exact_handoff(raw, "handoff_bundle_sha256")
+    fields = {"handoff_id", "megaui_plan_base", "megaui_compose_base_sha", "megaui_pull_policy",
+              "governance_commit", "images", "prereq_commits", "handoff_bundle_sha256"}
+    if not isinstance(data, dict) or set(data) != fields or data["governance_commit"] != "":
+        sys.exit("invalid candidate handoff fields")
+    if raw != (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"):
+        sys.exit("candidate handoff does not match the sealed JSON format")
     if data.get("handoff_id") != "DEP-KUI-05":
         sys.exit("handoff_id must equal DEP-KUI-05")
     if data.get("megaui_pull_policy") != "never":
         sys.exit("handoff megaui_pull_policy must equal never")
-    pbase = str(data.get("megaui_plan_base", "")).strip()
+    pbase = data["megaui_plan_base"]
+    if not isinstance(pbase, str):
+        sys.exit("invalid megaui_plan_base type")
     if re.fullmatch(r"[0-9a-f]{40}", pbase) is None or pbase == "0" * 40:
         sys.exit(f"invalid handoff megaui_plan_base: {pbase!r}")
-    bsha = str(data.get("megaui_compose_base_sha", "")).strip()
+    bsha = data["megaui_compose_base_sha"]
+    if not isinstance(bsha, str):
+        sys.exit("invalid megaui_compose_base_sha type")
     if re.fullmatch(r"[0-9a-f]{40}", bsha) is None or bsha == "0" * 40 or bsha == pbase:
         sys.exit(f"invalid handoff megaui_compose_base_sha: {bsha!r}")
-    gov_sha = str(data.get("governance_commit", "")).strip()
-    if gov_sha and (re.fullmatch(r"[0-9a-f]{40}", gov_sha) is None or gov_sha == "0" * 40 or gov_sha in (pbase, bsha)):
-        sys.exit(f"invalid handoff governance_commit: {gov_sha!r}")
+    gov_sha = data["governance_commit"]
     imgs = data.get("images")
     if not isinstance(imgs, dict) or set(imgs) != {"megaui", "megaui-collab", "megaui-db-init"}:
         sys.exit("handoff images must contain exact 3 megaui roles")
@@ -17886,19 +18077,19 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 34 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 36 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
             sys.exit(f"invalid/duplicate handoff prereq commit for {pid}: {csha!r}")
         seen_p.add(csha)
-    if pcommits["KUI-28"] != bsha:
-        sys.exit("handoff prereq_commits['KUI-28'] must equal megaui_compose_base_sha")
+    if bsha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e":
+        sys.exit("unexpected KUI-40 source")
+    if pcommits["KUI-40"] != bsha:
+        sys.exit("handoff prereq_commits['KUI-40'] must equal megaui_compose_base_sha")
     want_bundle = compute_dep_kui_05_bundle_sha(pbase, bsha, imgs, pcommits, gov_sha)
-    if str(data.get("handoff_bundle_sha256", "")).strip() != want_bundle:
+    if data["handoff_bundle_sha256"] != want_bundle:
         sys.exit("DEP_KUI_05_HANDOFF_FILE handoff_bundle_sha256 digest mismatch")
-    if env_bsha != "72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175":
-        sys.exit("original candidate seal changed")
     if want_bundle != env_bsha:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 mismatch: env={env_bsha} file={want_bundle}")
     return data, pbase, bsha, imgs, pcommits, want_bundle
@@ -17915,6 +18106,8 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
             sys.exit("megaui landing write set mismatch")
         return pp[0]
     docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    if gov_sha or pbase != "c554ad5f0580013973133568e9c1f1170f444a34":
+        sys.exit("unexpected candidate chain base or governance_commit")
     landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
     if gov_sha:
         if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
@@ -17929,7 +18122,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
     if subprocess.check_output(["libra", "merge-base", "--no-pager", pbase, bsha], cwd=str(megaui_repo), text=True).strip() != pbase:
         sys.exit(f"megaui plan_base {pbase} is not an ancestor of {bsha}")
     revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{pbase}..{bsha}"], cwd=str(megaui_repo), text=True).splitlines() if ln.strip()]
-    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 4 + (1 if gov_sha else 0)
+    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 8
     if len(revs) != exp_cnt or revs[-1] != bsha:
         sys.exit(f"megaui {pbase}..{bsha} commit count/tail mismatch: count={len(revs)} expected={exp_cnt}")
     found = {}
@@ -17982,18 +18175,40 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                     sys.exit("unexpected R65 paired review index")
                 check_landing(csha, {"docs/plan/plan-long.md"})
             continue
-        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < latest else offset - 2]
+        offset = offset if offset < latest else offset - 2
+        resume = EXPECTED_KUI_PREREQ_ORDER.index("KUI-28") + 1
+        if resume <= offset < resume + 4:
+            expected = (
+                ("docs(plan): freeze R73 paired readiness review", docs, "c536d3429f09f439f2afd4bf67949ef384eb817a"),
+                ("docs(plan): synchronize R73 long plan index", {"docs/plan/plan-long.md"}, "31af420169305f20d1da57c9bf3b904d70974baa"),
+                ("docs(plan): freeze R75 paired readiness review", docs, "fa237825bfc2bcc14bcae17243098267d12fde92"),
+                ("docs(plan): synchronize R75 long plan index", {"docs/plan/plan-long.md"}, "0135c2d0b542ed35bdddbaec5ddb4ea511297904"),
+            )[offset - resume]
+            if subj != expected[0] or (expected[2] and csha != expected[2]):
+                sys.exit("unexpected repair governance history")
+            check_landing(csha, expected[1])
+            continue
+        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < resume else offset - 4]
+        if want_pid == "KUI-39" and (subj != "fix(web): KUI-39 deny collaboration access for missing documents" or csha != "4593dac9b57a2c1fc70908cca25bf6625fd85005"):
+            sys.exit("unexpected KUI-39 commit")
+        if want_pid == "KUI-40" and (subj != "docs(plan): KUI-40 seal rebuilt readiness candidates" or csha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e"):
+            sys.exit("unexpected KUI-40 commit")
+        if want_pid == "KUI-28" and csha != "00834e5a0e6563f31f64247cbf12d400f7b4f482":
+            sys.exit("original KUI-28 changed")
+        if want_pid == "KUI-39":
+            check_landing(csha, docs | {"apps/web/app/api/internal/collab/access/route.ts",
+                          "apps/web/tests/unit/collab-internal-access.test.ts", "docs/configuration.md"})
         if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
-        if want_pid == "KUI-28":
+        if want_pid in ("KUI-28", "KUI-40"):
             handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
             handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
             if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
-                sys.exit("KUI-28 must only change the exact three plan documents")
+                sys.exit("candidate must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
-    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-28") != bsha:
+    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-40") != bsha:
         sys.exit("megaui prereq history incomplete")
     return found
 
@@ -18059,7 +18274,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-37", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28", "KUI-39", "KUI-40",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -18069,6 +18284,8 @@ def outside_file_raw(raw_path, label, root, *, must_exist=True):
     p_in = Path(raw_path.strip())
     if not p_in.is_absolute():
         sys.exit(label + " must be absolute path: " + raw_path)
+    if p_in.is_symlink():
+        sys.exit(label + " must not be a symbolic link")
     p = p_in.resolve()
     if p.is_relative_to(root):
         sys.exit(label + " must reside outside repo cwd")
@@ -18157,7 +18374,7 @@ def exact_handoff(raw, digest_key):
             type(v) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", v) for v in images.values()) or len(set(images.values())) != 3:
         sys.exit("invalid handoff images")
     entries = data[commits]
-    if type(entries) is not dict or len(entries) != (34 if candidate else 24) or any(
+    if type(entries) is not dict or len(entries) != (36 if candidate else 24) or any(
             type(v) is not str or not re.fullmatch(r"[0-9a-f]{40}", v) for v in entries.values()) or len(set(entries.values())) != len(entries):
         sys.exit("invalid handoff commits")
     if candidate:
@@ -18182,20 +18399,33 @@ def load_and_verify_dep_kui_05_handoff(root):
     if re.fullmatch(r"[0-9a-f]{64}", env_bsha) is None:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 missing or invalid 64-hex: {env_bsha!r}")
     hp = outside_file_raw(os.environ.get("DEP_KUI_05_HANDOFF_FILE", ""), "DEP_KUI_05_HANDOFF_FILE", root)
-    data = exact_handoff(hp.read_bytes(), "handoff_bundle_sha256")
+    if hp.stat().st_mode & 0o777 != 0o400 or hp.parent.stat().st_mode & 0o077:
+        sys.exit("expected private read-only handoff")
+    if env_bsha != "f50f38a7ad6d4fcb0533c117050bca8d860590b8c16210f4321b562950380466":
+        sys.exit("KUI-40 candidate seal changed")
+    raw = hp.read_bytes()
+    data = exact_handoff(raw, "handoff_bundle_sha256")
+    fields = {"handoff_id", "megaui_plan_base", "megaui_compose_base_sha", "megaui_pull_policy",
+              "governance_commit", "images", "prereq_commits", "handoff_bundle_sha256"}
+    if not isinstance(data, dict) or set(data) != fields or data["governance_commit"] != "":
+        sys.exit("invalid candidate handoff fields")
+    if raw != (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"):
+        sys.exit("candidate handoff does not match the sealed JSON format")
     if data.get("handoff_id") != "DEP-KUI-05":
         sys.exit("handoff_id must equal DEP-KUI-05")
     if data.get("megaui_pull_policy") != "never":
         sys.exit("handoff megaui_pull_policy must equal never")
-    pbase = str(data.get("megaui_plan_base", "")).strip()
+    pbase = data["megaui_plan_base"]
+    if not isinstance(pbase, str):
+        sys.exit("invalid megaui_plan_base type")
     if re.fullmatch(r"[0-9a-f]{40}", pbase) is None or pbase == "0" * 40:
         sys.exit(f"invalid handoff megaui_plan_base: {pbase!r}")
-    bsha = str(data.get("megaui_compose_base_sha", "")).strip()
+    bsha = data["megaui_compose_base_sha"]
+    if not isinstance(bsha, str):
+        sys.exit("invalid megaui_compose_base_sha type")
     if re.fullmatch(r"[0-9a-f]{40}", bsha) is None or bsha == "0" * 40 or bsha == pbase:
         sys.exit(f"invalid handoff megaui_compose_base_sha: {bsha!r}")
-    gov_sha = str(data.get("governance_commit", "")).strip()
-    if gov_sha and (re.fullmatch(r"[0-9a-f]{40}", gov_sha) is None or gov_sha == "0" * 40 or gov_sha in (pbase, bsha)):
-        sys.exit(f"invalid handoff governance_commit: {gov_sha!r}")
+    gov_sha = data["governance_commit"]
     imgs = data.get("images")
     if not isinstance(imgs, dict) or set(imgs) != {"megaui", "megaui-collab", "megaui-db-init"}:
         sys.exit("handoff images must contain exact 3 megaui roles")
@@ -18206,19 +18436,19 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 34 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 36 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
             sys.exit(f"invalid/duplicate handoff prereq commit for {pid}: {csha!r}")
         seen_p.add(csha)
-    if pcommits["KUI-28"] != bsha:
-        sys.exit("handoff prereq_commits['KUI-28'] must equal megaui_compose_base_sha")
+    if bsha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e":
+        sys.exit("unexpected KUI-40 source")
+    if pcommits["KUI-40"] != bsha:
+        sys.exit("handoff prereq_commits['KUI-40'] must equal megaui_compose_base_sha")
     want_bundle = compute_dep_kui_05_bundle_sha(pbase, bsha, imgs, pcommits, gov_sha)
-    if str(data.get("handoff_bundle_sha256", "")).strip() != want_bundle:
+    if data["handoff_bundle_sha256"] != want_bundle:
         sys.exit("DEP_KUI_05_HANDOFF_FILE handoff_bundle_sha256 digest mismatch")
-    if env_bsha != "72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175":
-        sys.exit("original candidate seal changed")
     if want_bundle != env_bsha:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 mismatch: env={env_bsha} file={want_bundle}")
     return data, pbase, bsha, imgs, pcommits, want_bundle
@@ -18235,6 +18465,8 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
             sys.exit("megaui landing write set mismatch")
         return pp[0]
     docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    if gov_sha or pbase != "c554ad5f0580013973133568e9c1f1170f444a34":
+        sys.exit("unexpected candidate chain base or governance_commit")
     landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
     if gov_sha:
         if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
@@ -18249,7 +18481,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
     if subprocess.check_output(["libra", "merge-base", "--no-pager", pbase, bsha], cwd=str(megaui_repo), text=True).strip() != pbase:
         sys.exit(f"megaui plan_base {pbase} is not an ancestor of {bsha}")
     revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{pbase}..{bsha}"], cwd=str(megaui_repo), text=True).splitlines() if ln.strip()]
-    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 4 + (1 if gov_sha else 0)
+    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 8
     if len(revs) != exp_cnt or revs[-1] != bsha:
         sys.exit(f"megaui {pbase}..{bsha} commit count/tail mismatch: count={len(revs)} expected={exp_cnt}")
     found = {}
@@ -18302,18 +18534,40 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                     sys.exit("unexpected R65 paired review index")
                 check_landing(csha, {"docs/plan/plan-long.md"})
             continue
-        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < latest else offset - 2]
+        offset = offset if offset < latest else offset - 2
+        resume = EXPECTED_KUI_PREREQ_ORDER.index("KUI-28") + 1
+        if resume <= offset < resume + 4:
+            expected = (
+                ("docs(plan): freeze R73 paired readiness review", docs, "c536d3429f09f439f2afd4bf67949ef384eb817a"),
+                ("docs(plan): synchronize R73 long plan index", {"docs/plan/plan-long.md"}, "31af420169305f20d1da57c9bf3b904d70974baa"),
+                ("docs(plan): freeze R75 paired readiness review", docs, "fa237825bfc2bcc14bcae17243098267d12fde92"),
+                ("docs(plan): synchronize R75 long plan index", {"docs/plan/plan-long.md"}, "0135c2d0b542ed35bdddbaec5ddb4ea511297904"),
+            )[offset - resume]
+            if subj != expected[0] or (expected[2] and csha != expected[2]):
+                sys.exit("unexpected repair governance history")
+            check_landing(csha, expected[1])
+            continue
+        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < resume else offset - 4]
+        if want_pid == "KUI-39" and (subj != "fix(web): KUI-39 deny collaboration access for missing documents" or csha != "4593dac9b57a2c1fc70908cca25bf6625fd85005"):
+            sys.exit("unexpected KUI-39 commit")
+        if want_pid == "KUI-40" and (subj != "docs(plan): KUI-40 seal rebuilt readiness candidates" or csha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e"):
+            sys.exit("unexpected KUI-40 commit")
+        if want_pid == "KUI-28" and csha != "00834e5a0e6563f31f64247cbf12d400f7b4f482":
+            sys.exit("original KUI-28 changed")
+        if want_pid == "KUI-39":
+            check_landing(csha, docs | {"apps/web/app/api/internal/collab/access/route.ts",
+                          "apps/web/tests/unit/collab-internal-access.test.ts", "docs/configuration.md"})
         if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
-        if want_pid == "KUI-28":
+        if want_pid in ("KUI-28", "KUI-40"):
             handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
             handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
             if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
-                sys.exit("KUI-28 must only change the exact three plan documents")
+                sys.exit("candidate must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
-    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-28") != bsha:
+    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-40") != bsha:
         sys.exit("megaui prereq history incomplete")
     return found
 
@@ -18444,11 +18698,13 @@ test "$code" = "200"
 
 ### Task KRD-35: 测试 Compose `megaui-next` 参数化、浏览器 URL 与共存 `/api/livez` 实测
 
+> R77 重放必需。已勾选项仅记原封签验收。以 KUI-40 候选重跑本卡全部 VER 与相应反例，在 KRD-36 登记本轮独立结果。
+
 **Task type:** `implementation`
 
 **Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
-**Description:** **自 `KRD-28` 拆出，Phase 2 的测试 Compose `megaui-next` 对齐卡（含 `X14-04`/`X15-04`/`N-4` 跨仓封签与同胞历史核验）。** `self-contained: yes`。依赖 `KRD-48`、`DEP-KRD-04` 与入向 `DEP-KRD-06`。只修改 [`docker/docker-compose.test.yml`](../../docker/docker-compose.test.yml) 的 `megaui-next` 服务：将 `image` 设为 `${MEGAUI_IMAGE:-megaui-next:local}`、`pull_policy` 设为 `${MEGAUI_PULL_POLICY:-never}`；删除构建期参数 `build.args.NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL` 及运行时 `environment.NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL`（对齐 `../megaui` `KUI-15`）；设置运行时 `MEGA_COLLAB_BROWSER_URL`。全部运行时验收在启动 Compose 前即校验双仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256`、`MEGAUI_IMAGE`/`MEGAUI_DB_INIT_IMAGE` 与同胞 `../megaui` `megaui_plan_base..KUI-28` 34 笔带 `gpgsig` + `Signed-off-by` + `<KUI-xx>` 主题签名提交链，启动后验证运行容器 `.Image` 与 OCI role/revision 标签，并通过 `$WORKDIR/override.yml` 共存模式与 `--no-deps` 启动 `megaui-next`，零 `FLUSHDB`。 两个独立项目各自在启动 Web 前确认本项目迁移唯一容器与交接镜像匹配，限时等待该容器退出码为 0，慢迁移、失败与超时用同一顺序守卫作负控；启动后还须验证 Web 正在运行。
+**Description:** **自 `KRD-28` 拆出，Phase 2 的测试 Compose `megaui-next` 对齐卡（含 `X14-04`/`X15-04`/`N-4` 跨仓封签与同胞历史核验）。** `self-contained: yes`。依赖 `KRD-48`、`DEP-KRD-04` 与入向 `DEP-KRD-06`。只修改 [`docker/docker-compose.test.yml`](../../docker/docker-compose.test.yml) 的 `megaui-next` 服务：将 `image` 设为 `${MEGAUI_IMAGE:-megaui-next:local}`、`pull_policy` 设为 `${MEGAUI_PULL_POLICY:-never}`；删除构建期参数 `build.args.NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL` 及运行时 `environment.NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL`（对齐 `../megaui` `KUI-15`）；设置运行时 `MEGA_COLLAB_BROWSER_URL`。全部运行时验收在启动 Compose 前即校验双仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256`、`MEGAUI_IMAGE`/`MEGAUI_DB_INIT_IMAGE` 与同胞 `../megaui` `megaui_plan_base..KUI-40` 36 笔带 `gpgsig` + `Signed-off-by` + `<KUI-xx>` 主题签名提交链，启动后验证运行容器 `.Image` 与 OCI role/revision 标签，并通过 `$WORKDIR/override.yml` 共存模式与 `--no-deps` 启动 `megaui-next`，零 `FLUSHDB`。 两个独立项目各自在启动 Web 前确认本项目迁移唯一容器与交接镜像匹配，限时等待该容器退出码为 0，慢迁移、失败与超时用同一顺序守卫作负控；启动后还须验证 Web 正在运行。
 
 **Out of scope:** Inherited；`mega2`/`website-db-init`、共存 `override.yml` 静态适配与实启分别归 `KRD-28` / `KRD-45` / `KRD-48`；`megaui-collab` 鉴权与文档归 `KRD-30`；全栈房间拒绝与 `DEP-KRD-05` 归 `KRD-36`；根模板归 `KRD-19`。不修改 `../megaui` 源码。
 
@@ -18590,7 +18846,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-37", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28", "KUI-39", "KUI-40",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -18600,6 +18856,8 @@ def outside_file_raw(raw_path, label, root, *, must_exist=True):
     p_in = Path(raw_path.strip())
     if not p_in.is_absolute():
         sys.exit(label + " must be absolute path: " + raw_path)
+    if p_in.is_symlink():
+        sys.exit(label + " must not be a symbolic link")
     p = p_in.resolve()
     if p.is_relative_to(root):
         sys.exit(label + " must reside outside repo cwd")
@@ -18688,7 +18946,7 @@ def exact_handoff(raw, digest_key):
             type(v) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", v) for v in images.values()) or len(set(images.values())) != 3:
         sys.exit("invalid handoff images")
     entries = data[commits]
-    if type(entries) is not dict or len(entries) != (34 if candidate else 24) or any(
+    if type(entries) is not dict or len(entries) != (36 if candidate else 24) or any(
             type(v) is not str or not re.fullmatch(r"[0-9a-f]{40}", v) for v in entries.values()) or len(set(entries.values())) != len(entries):
         sys.exit("invalid handoff commits")
     if candidate:
@@ -18713,20 +18971,33 @@ def load_and_verify_dep_kui_05_handoff(root):
     if re.fullmatch(r"[0-9a-f]{64}", env_bsha) is None:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 missing or invalid 64-hex: {env_bsha!r}")
     hp = outside_file_raw(os.environ.get("DEP_KUI_05_HANDOFF_FILE", ""), "DEP_KUI_05_HANDOFF_FILE", root)
-    data = exact_handoff(hp.read_bytes(), "handoff_bundle_sha256")
+    if hp.stat().st_mode & 0o777 != 0o400 or hp.parent.stat().st_mode & 0o077:
+        sys.exit("expected private read-only handoff")
+    if env_bsha != "f50f38a7ad6d4fcb0533c117050bca8d860590b8c16210f4321b562950380466":
+        sys.exit("KUI-40 candidate seal changed")
+    raw = hp.read_bytes()
+    data = exact_handoff(raw, "handoff_bundle_sha256")
+    fields = {"handoff_id", "megaui_plan_base", "megaui_compose_base_sha", "megaui_pull_policy",
+              "governance_commit", "images", "prereq_commits", "handoff_bundle_sha256"}
+    if not isinstance(data, dict) or set(data) != fields or data["governance_commit"] != "":
+        sys.exit("invalid candidate handoff fields")
+    if raw != (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"):
+        sys.exit("candidate handoff does not match the sealed JSON format")
     if data.get("handoff_id") != "DEP-KUI-05":
         sys.exit("handoff_id must equal DEP-KUI-05")
     if data.get("megaui_pull_policy") != "never":
         sys.exit("handoff megaui_pull_policy must equal never")
-    pbase = str(data.get("megaui_plan_base", "")).strip()
+    pbase = data["megaui_plan_base"]
+    if not isinstance(pbase, str):
+        sys.exit("invalid megaui_plan_base type")
     if re.fullmatch(r"[0-9a-f]{40}", pbase) is None or pbase == "0" * 40:
         sys.exit(f"invalid handoff megaui_plan_base: {pbase!r}")
-    bsha = str(data.get("megaui_compose_base_sha", "")).strip()
+    bsha = data["megaui_compose_base_sha"]
+    if not isinstance(bsha, str):
+        sys.exit("invalid megaui_compose_base_sha type")
     if re.fullmatch(r"[0-9a-f]{40}", bsha) is None or bsha == "0" * 40 or bsha == pbase:
         sys.exit(f"invalid handoff megaui_compose_base_sha: {bsha!r}")
-    gov_sha = str(data.get("governance_commit", "")).strip()
-    if gov_sha and (re.fullmatch(r"[0-9a-f]{40}", gov_sha) is None or gov_sha == "0" * 40 or gov_sha in (pbase, bsha)):
-        sys.exit(f"invalid handoff governance_commit: {gov_sha!r}")
+    gov_sha = data["governance_commit"]
     imgs = data.get("images")
     if not isinstance(imgs, dict) or set(imgs) != {"megaui", "megaui-collab", "megaui-db-init"}:
         sys.exit("handoff images must contain exact 3 megaui roles")
@@ -18737,19 +19008,19 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 34 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 36 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
             sys.exit(f"invalid/duplicate handoff prereq commit for {pid}: {csha!r}")
         seen_p.add(csha)
-    if pcommits["KUI-28"] != bsha:
-        sys.exit("handoff prereq_commits['KUI-28'] must equal megaui_compose_base_sha")
+    if bsha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e":
+        sys.exit("unexpected KUI-40 source")
+    if pcommits["KUI-40"] != bsha:
+        sys.exit("handoff prereq_commits['KUI-40'] must equal megaui_compose_base_sha")
     want_bundle = compute_dep_kui_05_bundle_sha(pbase, bsha, imgs, pcommits, gov_sha)
-    if str(data.get("handoff_bundle_sha256", "")).strip() != want_bundle:
+    if data["handoff_bundle_sha256"] != want_bundle:
         sys.exit("DEP_KUI_05_HANDOFF_FILE handoff_bundle_sha256 digest mismatch")
-    if env_bsha != "72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175":
-        sys.exit("original candidate seal changed")
     if want_bundle != env_bsha:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 mismatch: env={env_bsha} file={want_bundle}")
     return data, pbase, bsha, imgs, pcommits, want_bundle
@@ -18766,6 +19037,8 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
             sys.exit("megaui landing write set mismatch")
         return pp[0]
     docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    if gov_sha or pbase != "c554ad5f0580013973133568e9c1f1170f444a34":
+        sys.exit("unexpected candidate chain base or governance_commit")
     landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
     if gov_sha:
         if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
@@ -18780,7 +19053,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
     if subprocess.check_output(["libra", "merge-base", "--no-pager", pbase, bsha], cwd=str(megaui_repo), text=True).strip() != pbase:
         sys.exit(f"megaui plan_base {pbase} is not an ancestor of {bsha}")
     revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{pbase}..{bsha}"], cwd=str(megaui_repo), text=True).splitlines() if ln.strip()]
-    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 4 + (1 if gov_sha else 0)
+    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 8
     if len(revs) != exp_cnt or revs[-1] != bsha:
         sys.exit(f"megaui {pbase}..{bsha} commit count/tail mismatch: count={len(revs)} expected={exp_cnt}")
     found = {}
@@ -18833,18 +19106,40 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                     sys.exit("unexpected R65 paired review index")
                 check_landing(csha, {"docs/plan/plan-long.md"})
             continue
-        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < latest else offset - 2]
+        offset = offset if offset < latest else offset - 2
+        resume = EXPECTED_KUI_PREREQ_ORDER.index("KUI-28") + 1
+        if resume <= offset < resume + 4:
+            expected = (
+                ("docs(plan): freeze R73 paired readiness review", docs, "c536d3429f09f439f2afd4bf67949ef384eb817a"),
+                ("docs(plan): synchronize R73 long plan index", {"docs/plan/plan-long.md"}, "31af420169305f20d1da57c9bf3b904d70974baa"),
+                ("docs(plan): freeze R75 paired readiness review", docs, "fa237825bfc2bcc14bcae17243098267d12fde92"),
+                ("docs(plan): synchronize R75 long plan index", {"docs/plan/plan-long.md"}, "0135c2d0b542ed35bdddbaec5ddb4ea511297904"),
+            )[offset - resume]
+            if subj != expected[0] or (expected[2] and csha != expected[2]):
+                sys.exit("unexpected repair governance history")
+            check_landing(csha, expected[1])
+            continue
+        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < resume else offset - 4]
+        if want_pid == "KUI-39" and (subj != "fix(web): KUI-39 deny collaboration access for missing documents" or csha != "4593dac9b57a2c1fc70908cca25bf6625fd85005"):
+            sys.exit("unexpected KUI-39 commit")
+        if want_pid == "KUI-40" and (subj != "docs(plan): KUI-40 seal rebuilt readiness candidates" or csha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e"):
+            sys.exit("unexpected KUI-40 commit")
+        if want_pid == "KUI-28" and csha != "00834e5a0e6563f31f64247cbf12d400f7b4f482":
+            sys.exit("original KUI-28 changed")
+        if want_pid == "KUI-39":
+            check_landing(csha, docs | {"apps/web/app/api/internal/collab/access/route.ts",
+                          "apps/web/tests/unit/collab-internal-access.test.ts", "docs/configuration.md"})
         if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
-        if want_pid == "KUI-28":
+        if want_pid in ("KUI-28", "KUI-40"):
             handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
             handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
             if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
-                sys.exit("KUI-28 must only change the exact three plan documents")
+                sys.exit("candidate must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
-    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-28") != bsha:
+    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-40") != bsha:
         sys.exit("megaui prereq history incomplete")
     return found
 
@@ -18934,7 +19229,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-37", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28", "KUI-39", "KUI-40",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -18944,6 +19239,8 @@ def outside_file_raw(raw_path, label, root, *, must_exist=True):
     p_in = Path(raw_path.strip())
     if not p_in.is_absolute():
         sys.exit(label + " must be absolute path: " + raw_path)
+    if p_in.is_symlink():
+        sys.exit(label + " must not be a symbolic link")
     p = p_in.resolve()
     if p.is_relative_to(root):
         sys.exit(label + " must reside outside repo cwd")
@@ -19032,7 +19329,7 @@ def exact_handoff(raw, digest_key):
             type(v) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", v) for v in images.values()) or len(set(images.values())) != 3:
         sys.exit("invalid handoff images")
     entries = data[commits]
-    if type(entries) is not dict or len(entries) != (34 if candidate else 24) or any(
+    if type(entries) is not dict or len(entries) != (36 if candidate else 24) or any(
             type(v) is not str or not re.fullmatch(r"[0-9a-f]{40}", v) for v in entries.values()) or len(set(entries.values())) != len(entries):
         sys.exit("invalid handoff commits")
     if candidate:
@@ -19057,20 +19354,33 @@ def load_and_verify_dep_kui_05_handoff(root):
     if re.fullmatch(r"[0-9a-f]{64}", env_bsha) is None:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 missing or invalid 64-hex: {env_bsha!r}")
     hp = outside_file_raw(os.environ.get("DEP_KUI_05_HANDOFF_FILE", ""), "DEP_KUI_05_HANDOFF_FILE", root)
-    data = exact_handoff(hp.read_bytes(), "handoff_bundle_sha256")
+    if hp.stat().st_mode & 0o777 != 0o400 or hp.parent.stat().st_mode & 0o077:
+        sys.exit("expected private read-only handoff")
+    if env_bsha != "f50f38a7ad6d4fcb0533c117050bca8d860590b8c16210f4321b562950380466":
+        sys.exit("KUI-40 candidate seal changed")
+    raw = hp.read_bytes()
+    data = exact_handoff(raw, "handoff_bundle_sha256")
+    fields = {"handoff_id", "megaui_plan_base", "megaui_compose_base_sha", "megaui_pull_policy",
+              "governance_commit", "images", "prereq_commits", "handoff_bundle_sha256"}
+    if not isinstance(data, dict) or set(data) != fields or data["governance_commit"] != "":
+        sys.exit("invalid candidate handoff fields")
+    if raw != (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"):
+        sys.exit("candidate handoff does not match the sealed JSON format")
     if data.get("handoff_id") != "DEP-KUI-05":
         sys.exit("handoff_id must equal DEP-KUI-05")
     if data.get("megaui_pull_policy") != "never":
         sys.exit("handoff megaui_pull_policy must equal never")
-    pbase = str(data.get("megaui_plan_base", "")).strip()
+    pbase = data["megaui_plan_base"]
+    if not isinstance(pbase, str):
+        sys.exit("invalid megaui_plan_base type")
     if re.fullmatch(r"[0-9a-f]{40}", pbase) is None or pbase == "0" * 40:
         sys.exit(f"invalid handoff megaui_plan_base: {pbase!r}")
-    bsha = str(data.get("megaui_compose_base_sha", "")).strip()
+    bsha = data["megaui_compose_base_sha"]
+    if not isinstance(bsha, str):
+        sys.exit("invalid megaui_compose_base_sha type")
     if re.fullmatch(r"[0-9a-f]{40}", bsha) is None or bsha == "0" * 40 or bsha == pbase:
         sys.exit(f"invalid handoff megaui_compose_base_sha: {bsha!r}")
-    gov_sha = str(data.get("governance_commit", "")).strip()
-    if gov_sha and (re.fullmatch(r"[0-9a-f]{40}", gov_sha) is None or gov_sha == "0" * 40 or gov_sha in (pbase, bsha)):
-        sys.exit(f"invalid handoff governance_commit: {gov_sha!r}")
+    gov_sha = data["governance_commit"]
     imgs = data.get("images")
     if not isinstance(imgs, dict) or set(imgs) != {"megaui", "megaui-collab", "megaui-db-init"}:
         sys.exit("handoff images must contain exact 3 megaui roles")
@@ -19081,19 +19391,19 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 34 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 36 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
             sys.exit(f"invalid/duplicate handoff prereq commit for {pid}: {csha!r}")
         seen_p.add(csha)
-    if pcommits["KUI-28"] != bsha:
-        sys.exit("handoff prereq_commits['KUI-28'] must equal megaui_compose_base_sha")
+    if bsha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e":
+        sys.exit("unexpected KUI-40 source")
+    if pcommits["KUI-40"] != bsha:
+        sys.exit("handoff prereq_commits['KUI-40'] must equal megaui_compose_base_sha")
     want_bundle = compute_dep_kui_05_bundle_sha(pbase, bsha, imgs, pcommits, gov_sha)
-    if str(data.get("handoff_bundle_sha256", "")).strip() != want_bundle:
+    if data["handoff_bundle_sha256"] != want_bundle:
         sys.exit("DEP_KUI_05_HANDOFF_FILE handoff_bundle_sha256 digest mismatch")
-    if env_bsha != "72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175":
-        sys.exit("original candidate seal changed")
     if want_bundle != env_bsha:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 mismatch: env={env_bsha} file={want_bundle}")
     return data, pbase, bsha, imgs, pcommits, want_bundle
@@ -19110,6 +19420,8 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
             sys.exit("megaui landing write set mismatch")
         return pp[0]
     docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    if gov_sha or pbase != "c554ad5f0580013973133568e9c1f1170f444a34":
+        sys.exit("unexpected candidate chain base or governance_commit")
     landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
     if gov_sha:
         if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
@@ -19124,7 +19436,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
     if subprocess.check_output(["libra", "merge-base", "--no-pager", pbase, bsha], cwd=str(megaui_repo), text=True).strip() != pbase:
         sys.exit(f"megaui plan_base {pbase} is not an ancestor of {bsha}")
     revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{pbase}..{bsha}"], cwd=str(megaui_repo), text=True).splitlines() if ln.strip()]
-    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 4 + (1 if gov_sha else 0)
+    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 8
     if len(revs) != exp_cnt or revs[-1] != bsha:
         sys.exit(f"megaui {pbase}..{bsha} commit count/tail mismatch: count={len(revs)} expected={exp_cnt}")
     found = {}
@@ -19177,18 +19489,40 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                     sys.exit("unexpected R65 paired review index")
                 check_landing(csha, {"docs/plan/plan-long.md"})
             continue
-        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < latest else offset - 2]
+        offset = offset if offset < latest else offset - 2
+        resume = EXPECTED_KUI_PREREQ_ORDER.index("KUI-28") + 1
+        if resume <= offset < resume + 4:
+            expected = (
+                ("docs(plan): freeze R73 paired readiness review", docs, "c536d3429f09f439f2afd4bf67949ef384eb817a"),
+                ("docs(plan): synchronize R73 long plan index", {"docs/plan/plan-long.md"}, "31af420169305f20d1da57c9bf3b904d70974baa"),
+                ("docs(plan): freeze R75 paired readiness review", docs, "fa237825bfc2bcc14bcae17243098267d12fde92"),
+                ("docs(plan): synchronize R75 long plan index", {"docs/plan/plan-long.md"}, "0135c2d0b542ed35bdddbaec5ddb4ea511297904"),
+            )[offset - resume]
+            if subj != expected[0] or (expected[2] and csha != expected[2]):
+                sys.exit("unexpected repair governance history")
+            check_landing(csha, expected[1])
+            continue
+        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < resume else offset - 4]
+        if want_pid == "KUI-39" and (subj != "fix(web): KUI-39 deny collaboration access for missing documents" or csha != "4593dac9b57a2c1fc70908cca25bf6625fd85005"):
+            sys.exit("unexpected KUI-39 commit")
+        if want_pid == "KUI-40" and (subj != "docs(plan): KUI-40 seal rebuilt readiness candidates" or csha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e"):
+            sys.exit("unexpected KUI-40 commit")
+        if want_pid == "KUI-28" and csha != "00834e5a0e6563f31f64247cbf12d400f7b4f482":
+            sys.exit("original KUI-28 changed")
+        if want_pid == "KUI-39":
+            check_landing(csha, docs | {"apps/web/app/api/internal/collab/access/route.ts",
+                          "apps/web/tests/unit/collab-internal-access.test.ts", "docs/configuration.md"})
         if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
-        if want_pid == "KUI-28":
+        if want_pid in ("KUI-28", "KUI-40"):
             handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
             handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
             if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
-                sys.exit("KUI-28 must only change the exact three plan documents")
+                sys.exit("candidate must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
-    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-28") != bsha:
+    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-40") != bsha:
         sys.exit("megaui prereq history incomplete")
     return found
 
@@ -19287,7 +19621,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-37", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28", "KUI-39", "KUI-40",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -19297,6 +19631,8 @@ def outside_file_raw(raw_path, label, root, *, must_exist=True):
     p_in = Path(raw_path.strip())
     if not p_in.is_absolute():
         sys.exit(label + " must be absolute path: " + raw_path)
+    if p_in.is_symlink():
+        sys.exit(label + " must not be a symbolic link")
     p = p_in.resolve()
     if p.is_relative_to(root):
         sys.exit(label + " must reside outside repo cwd")
@@ -19385,7 +19721,7 @@ def exact_handoff(raw, digest_key):
             type(v) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", v) for v in images.values()) or len(set(images.values())) != 3:
         sys.exit("invalid handoff images")
     entries = data[commits]
-    if type(entries) is not dict or len(entries) != (34 if candidate else 24) or any(
+    if type(entries) is not dict or len(entries) != (36 if candidate else 24) or any(
             type(v) is not str or not re.fullmatch(r"[0-9a-f]{40}", v) for v in entries.values()) or len(set(entries.values())) != len(entries):
         sys.exit("invalid handoff commits")
     if candidate:
@@ -19410,20 +19746,33 @@ def load_and_verify_dep_kui_05_handoff(root):
     if re.fullmatch(r"[0-9a-f]{64}", env_bsha) is None:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 missing or invalid 64-hex: {env_bsha!r}")
     hp = outside_file_raw(os.environ.get("DEP_KUI_05_HANDOFF_FILE", ""), "DEP_KUI_05_HANDOFF_FILE", root)
-    data = exact_handoff(hp.read_bytes(), "handoff_bundle_sha256")
+    if hp.stat().st_mode & 0o777 != 0o400 or hp.parent.stat().st_mode & 0o077:
+        sys.exit("expected private read-only handoff")
+    if env_bsha != "f50f38a7ad6d4fcb0533c117050bca8d860590b8c16210f4321b562950380466":
+        sys.exit("KUI-40 candidate seal changed")
+    raw = hp.read_bytes()
+    data = exact_handoff(raw, "handoff_bundle_sha256")
+    fields = {"handoff_id", "megaui_plan_base", "megaui_compose_base_sha", "megaui_pull_policy",
+              "governance_commit", "images", "prereq_commits", "handoff_bundle_sha256"}
+    if not isinstance(data, dict) or set(data) != fields or data["governance_commit"] != "":
+        sys.exit("invalid candidate handoff fields")
+    if raw != (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"):
+        sys.exit("candidate handoff does not match the sealed JSON format")
     if data.get("handoff_id") != "DEP-KUI-05":
         sys.exit("handoff_id must equal DEP-KUI-05")
     if data.get("megaui_pull_policy") != "never":
         sys.exit("handoff megaui_pull_policy must equal never")
-    pbase = str(data.get("megaui_plan_base", "")).strip()
+    pbase = data["megaui_plan_base"]
+    if not isinstance(pbase, str):
+        sys.exit("invalid megaui_plan_base type")
     if re.fullmatch(r"[0-9a-f]{40}", pbase) is None or pbase == "0" * 40:
         sys.exit(f"invalid handoff megaui_plan_base: {pbase!r}")
-    bsha = str(data.get("megaui_compose_base_sha", "")).strip()
+    bsha = data["megaui_compose_base_sha"]
+    if not isinstance(bsha, str):
+        sys.exit("invalid megaui_compose_base_sha type")
     if re.fullmatch(r"[0-9a-f]{40}", bsha) is None or bsha == "0" * 40 or bsha == pbase:
         sys.exit(f"invalid handoff megaui_compose_base_sha: {bsha!r}")
-    gov_sha = str(data.get("governance_commit", "")).strip()
-    if gov_sha and (re.fullmatch(r"[0-9a-f]{40}", gov_sha) is None or gov_sha == "0" * 40 or gov_sha in (pbase, bsha)):
-        sys.exit(f"invalid handoff governance_commit: {gov_sha!r}")
+    gov_sha = data["governance_commit"]
     imgs = data.get("images")
     if not isinstance(imgs, dict) or set(imgs) != {"megaui", "megaui-collab", "megaui-db-init"}:
         sys.exit("handoff images must contain exact 3 megaui roles")
@@ -19434,19 +19783,19 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 34 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 36 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
             sys.exit(f"invalid/duplicate handoff prereq commit for {pid}: {csha!r}")
         seen_p.add(csha)
-    if pcommits["KUI-28"] != bsha:
-        sys.exit("handoff prereq_commits['KUI-28'] must equal megaui_compose_base_sha")
+    if bsha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e":
+        sys.exit("unexpected KUI-40 source")
+    if pcommits["KUI-40"] != bsha:
+        sys.exit("handoff prereq_commits['KUI-40'] must equal megaui_compose_base_sha")
     want_bundle = compute_dep_kui_05_bundle_sha(pbase, bsha, imgs, pcommits, gov_sha)
-    if str(data.get("handoff_bundle_sha256", "")).strip() != want_bundle:
+    if data["handoff_bundle_sha256"] != want_bundle:
         sys.exit("DEP_KUI_05_HANDOFF_FILE handoff_bundle_sha256 digest mismatch")
-    if env_bsha != "72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175":
-        sys.exit("original candidate seal changed")
     if want_bundle != env_bsha:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 mismatch: env={env_bsha} file={want_bundle}")
     return data, pbase, bsha, imgs, pcommits, want_bundle
@@ -19463,6 +19812,8 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
             sys.exit("megaui landing write set mismatch")
         return pp[0]
     docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    if gov_sha or pbase != "c554ad5f0580013973133568e9c1f1170f444a34":
+        sys.exit("unexpected candidate chain base or governance_commit")
     landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
     if gov_sha:
         if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
@@ -19477,7 +19828,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
     if subprocess.check_output(["libra", "merge-base", "--no-pager", pbase, bsha], cwd=str(megaui_repo), text=True).strip() != pbase:
         sys.exit(f"megaui plan_base {pbase} is not an ancestor of {bsha}")
     revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{pbase}..{bsha}"], cwd=str(megaui_repo), text=True).splitlines() if ln.strip()]
-    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 4 + (1 if gov_sha else 0)
+    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 8
     if len(revs) != exp_cnt or revs[-1] != bsha:
         sys.exit(f"megaui {pbase}..{bsha} commit count/tail mismatch: count={len(revs)} expected={exp_cnt}")
     found = {}
@@ -19530,18 +19881,40 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                     sys.exit("unexpected R65 paired review index")
                 check_landing(csha, {"docs/plan/plan-long.md"})
             continue
-        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < latest else offset - 2]
+        offset = offset if offset < latest else offset - 2
+        resume = EXPECTED_KUI_PREREQ_ORDER.index("KUI-28") + 1
+        if resume <= offset < resume + 4:
+            expected = (
+                ("docs(plan): freeze R73 paired readiness review", docs, "c536d3429f09f439f2afd4bf67949ef384eb817a"),
+                ("docs(plan): synchronize R73 long plan index", {"docs/plan/plan-long.md"}, "31af420169305f20d1da57c9bf3b904d70974baa"),
+                ("docs(plan): freeze R75 paired readiness review", docs, "fa237825bfc2bcc14bcae17243098267d12fde92"),
+                ("docs(plan): synchronize R75 long plan index", {"docs/plan/plan-long.md"}, "0135c2d0b542ed35bdddbaec5ddb4ea511297904"),
+            )[offset - resume]
+            if subj != expected[0] or (expected[2] and csha != expected[2]):
+                sys.exit("unexpected repair governance history")
+            check_landing(csha, expected[1])
+            continue
+        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < resume else offset - 4]
+        if want_pid == "KUI-39" and (subj != "fix(web): KUI-39 deny collaboration access for missing documents" or csha != "4593dac9b57a2c1fc70908cca25bf6625fd85005"):
+            sys.exit("unexpected KUI-39 commit")
+        if want_pid == "KUI-40" and (subj != "docs(plan): KUI-40 seal rebuilt readiness candidates" or csha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e"):
+            sys.exit("unexpected KUI-40 commit")
+        if want_pid == "KUI-28" and csha != "00834e5a0e6563f31f64247cbf12d400f7b4f482":
+            sys.exit("original KUI-28 changed")
+        if want_pid == "KUI-39":
+            check_landing(csha, docs | {"apps/web/app/api/internal/collab/access/route.ts",
+                          "apps/web/tests/unit/collab-internal-access.test.ts", "docs/configuration.md"})
         if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
-        if want_pid == "KUI-28":
+        if want_pid in ("KUI-28", "KUI-40"):
             handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
             handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
             if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
-                sys.exit("KUI-28 must only change the exact three plan documents")
+                sys.exit("candidate must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
-    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-28") != bsha:
+    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-40") != bsha:
         sys.exit("megaui prereq history incomplete")
     return found
 
@@ -19631,7 +20004,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-37", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28", "KUI-39", "KUI-40",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -19641,6 +20014,8 @@ def outside_file_raw(raw_path, label, root, *, must_exist=True):
     p_in = Path(raw_path.strip())
     if not p_in.is_absolute():
         sys.exit(label + " must be absolute path: " + raw_path)
+    if p_in.is_symlink():
+        sys.exit(label + " must not be a symbolic link")
     p = p_in.resolve()
     if p.is_relative_to(root):
         sys.exit(label + " must reside outside repo cwd")
@@ -19729,7 +20104,7 @@ def exact_handoff(raw, digest_key):
             type(v) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", v) for v in images.values()) or len(set(images.values())) != 3:
         sys.exit("invalid handoff images")
     entries = data[commits]
-    if type(entries) is not dict or len(entries) != (34 if candidate else 24) or any(
+    if type(entries) is not dict or len(entries) != (36 if candidate else 24) or any(
             type(v) is not str or not re.fullmatch(r"[0-9a-f]{40}", v) for v in entries.values()) or len(set(entries.values())) != len(entries):
         sys.exit("invalid handoff commits")
     if candidate:
@@ -19754,20 +20129,33 @@ def load_and_verify_dep_kui_05_handoff(root):
     if re.fullmatch(r"[0-9a-f]{64}", env_bsha) is None:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 missing or invalid 64-hex: {env_bsha!r}")
     hp = outside_file_raw(os.environ.get("DEP_KUI_05_HANDOFF_FILE", ""), "DEP_KUI_05_HANDOFF_FILE", root)
-    data = exact_handoff(hp.read_bytes(), "handoff_bundle_sha256")
+    if hp.stat().st_mode & 0o777 != 0o400 or hp.parent.stat().st_mode & 0o077:
+        sys.exit("expected private read-only handoff")
+    if env_bsha != "f50f38a7ad6d4fcb0533c117050bca8d860590b8c16210f4321b562950380466":
+        sys.exit("KUI-40 candidate seal changed")
+    raw = hp.read_bytes()
+    data = exact_handoff(raw, "handoff_bundle_sha256")
+    fields = {"handoff_id", "megaui_plan_base", "megaui_compose_base_sha", "megaui_pull_policy",
+              "governance_commit", "images", "prereq_commits", "handoff_bundle_sha256"}
+    if not isinstance(data, dict) or set(data) != fields or data["governance_commit"] != "":
+        sys.exit("invalid candidate handoff fields")
+    if raw != (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"):
+        sys.exit("candidate handoff does not match the sealed JSON format")
     if data.get("handoff_id") != "DEP-KUI-05":
         sys.exit("handoff_id must equal DEP-KUI-05")
     if data.get("megaui_pull_policy") != "never":
         sys.exit("handoff megaui_pull_policy must equal never")
-    pbase = str(data.get("megaui_plan_base", "")).strip()
+    pbase = data["megaui_plan_base"]
+    if not isinstance(pbase, str):
+        sys.exit("invalid megaui_plan_base type")
     if re.fullmatch(r"[0-9a-f]{40}", pbase) is None or pbase == "0" * 40:
         sys.exit(f"invalid handoff megaui_plan_base: {pbase!r}")
-    bsha = str(data.get("megaui_compose_base_sha", "")).strip()
+    bsha = data["megaui_compose_base_sha"]
+    if not isinstance(bsha, str):
+        sys.exit("invalid megaui_compose_base_sha type")
     if re.fullmatch(r"[0-9a-f]{40}", bsha) is None or bsha == "0" * 40 or bsha == pbase:
         sys.exit(f"invalid handoff megaui_compose_base_sha: {bsha!r}")
-    gov_sha = str(data.get("governance_commit", "")).strip()
-    if gov_sha and (re.fullmatch(r"[0-9a-f]{40}", gov_sha) is None or gov_sha == "0" * 40 or gov_sha in (pbase, bsha)):
-        sys.exit(f"invalid handoff governance_commit: {gov_sha!r}")
+    gov_sha = data["governance_commit"]
     imgs = data.get("images")
     if not isinstance(imgs, dict) or set(imgs) != {"megaui", "megaui-collab", "megaui-db-init"}:
         sys.exit("handoff images must contain exact 3 megaui roles")
@@ -19778,19 +20166,19 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 34 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 36 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
             sys.exit(f"invalid/duplicate handoff prereq commit for {pid}: {csha!r}")
         seen_p.add(csha)
-    if pcommits["KUI-28"] != bsha:
-        sys.exit("handoff prereq_commits['KUI-28'] must equal megaui_compose_base_sha")
+    if bsha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e":
+        sys.exit("unexpected KUI-40 source")
+    if pcommits["KUI-40"] != bsha:
+        sys.exit("handoff prereq_commits['KUI-40'] must equal megaui_compose_base_sha")
     want_bundle = compute_dep_kui_05_bundle_sha(pbase, bsha, imgs, pcommits, gov_sha)
-    if str(data.get("handoff_bundle_sha256", "")).strip() != want_bundle:
+    if data["handoff_bundle_sha256"] != want_bundle:
         sys.exit("DEP_KUI_05_HANDOFF_FILE handoff_bundle_sha256 digest mismatch")
-    if env_bsha != "72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175":
-        sys.exit("original candidate seal changed")
     if want_bundle != env_bsha:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 mismatch: env={env_bsha} file={want_bundle}")
     return data, pbase, bsha, imgs, pcommits, want_bundle
@@ -19807,6 +20195,8 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
             sys.exit("megaui landing write set mismatch")
         return pp[0]
     docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    if gov_sha or pbase != "c554ad5f0580013973133568e9c1f1170f444a34":
+        sys.exit("unexpected candidate chain base or governance_commit")
     landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
     if gov_sha:
         if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
@@ -19821,7 +20211,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
     if subprocess.check_output(["libra", "merge-base", "--no-pager", pbase, bsha], cwd=str(megaui_repo), text=True).strip() != pbase:
         sys.exit(f"megaui plan_base {pbase} is not an ancestor of {bsha}")
     revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{pbase}..{bsha}"], cwd=str(megaui_repo), text=True).splitlines() if ln.strip()]
-    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 4 + (1 if gov_sha else 0)
+    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 8
     if len(revs) != exp_cnt or revs[-1] != bsha:
         sys.exit(f"megaui {pbase}..{bsha} commit count/tail mismatch: count={len(revs)} expected={exp_cnt}")
     found = {}
@@ -19874,18 +20264,40 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                     sys.exit("unexpected R65 paired review index")
                 check_landing(csha, {"docs/plan/plan-long.md"})
             continue
-        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < latest else offset - 2]
+        offset = offset if offset < latest else offset - 2
+        resume = EXPECTED_KUI_PREREQ_ORDER.index("KUI-28") + 1
+        if resume <= offset < resume + 4:
+            expected = (
+                ("docs(plan): freeze R73 paired readiness review", docs, "c536d3429f09f439f2afd4bf67949ef384eb817a"),
+                ("docs(plan): synchronize R73 long plan index", {"docs/plan/plan-long.md"}, "31af420169305f20d1da57c9bf3b904d70974baa"),
+                ("docs(plan): freeze R75 paired readiness review", docs, "fa237825bfc2bcc14bcae17243098267d12fde92"),
+                ("docs(plan): synchronize R75 long plan index", {"docs/plan/plan-long.md"}, "0135c2d0b542ed35bdddbaec5ddb4ea511297904"),
+            )[offset - resume]
+            if subj != expected[0] or (expected[2] and csha != expected[2]):
+                sys.exit("unexpected repair governance history")
+            check_landing(csha, expected[1])
+            continue
+        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < resume else offset - 4]
+        if want_pid == "KUI-39" and (subj != "fix(web): KUI-39 deny collaboration access for missing documents" or csha != "4593dac9b57a2c1fc70908cca25bf6625fd85005"):
+            sys.exit("unexpected KUI-39 commit")
+        if want_pid == "KUI-40" and (subj != "docs(plan): KUI-40 seal rebuilt readiness candidates" or csha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e"):
+            sys.exit("unexpected KUI-40 commit")
+        if want_pid == "KUI-28" and csha != "00834e5a0e6563f31f64247cbf12d400f7b4f482":
+            sys.exit("original KUI-28 changed")
+        if want_pid == "KUI-39":
+            check_landing(csha, docs | {"apps/web/app/api/internal/collab/access/route.ts",
+                          "apps/web/tests/unit/collab-internal-access.test.ts", "docs/configuration.md"})
         if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
-        if want_pid == "KUI-28":
+        if want_pid in ("KUI-28", "KUI-40"):
             handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
             handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
             if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
-                sys.exit("KUI-28 must only change the exact three plan documents")
+                sys.exit("candidate must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
-    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-28") != bsha:
+    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-40") != bsha:
         sys.exit("megaui prereq history incomplete")
     return found
 
@@ -20021,11 +20433,13 @@ if {k:s[k].get("pull_policy") for k in keys} != dict.fromkeys(keys, "missing"):
 
 ### Task KRD-30: 测试 Compose `megaui-collab` 鉴权对齐、共存 `/readyz` 与双语运维文档
 
+> R77 重放必需。已勾选项仅记原封签验收。以 KUI-40 候选重跑本卡全部 VER 与相应反例，在 KRD-36 登记本轮独立结果。
+
 **Task type:** `implementation`
 
 **Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
-**Description:** **自 `KRD-28` 拆出，Phase 2 的测试 Compose `megaui-collab` 配置与文档对齐卡（含 `X14-04`/`X15-04`/`N-4` 跨仓封签与同胞历史核验；全链路房间拒绝联调与 `DEP-KRD-05` 交付已拆入下游 `KRD-36`）。** `self-contained: yes`。依赖 `KRD-35`、`DEP-KRD-04` 与入向 `DEP-KRD-06`。只修改 [`docker/docker-compose.test.yml`](../../docker/docker-compose.test.yml) 的 `megaui-collab` 与成对文档 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md)：将 `megaui-collab` 的 `image` 设为 `${MEGAUI_COLLAB_IMAGE:-megaui-collab:local}`、`pull_policy` 设为 `${MEGAUI_PULL_POLICY:-never}`，彻底删除 `MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED`，设置 `MEGA_COLLAB_AUTHZ_URL=http://megaui-next:7001/api/internal/collab/access` 与 `MEGA_COLLAB_INTERNAL_TOKEN`。启动 Compose 前即校验双仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256`、`MEGAUI_COLLAB_IMAGE` 与同胞 `../megaui` `megaui_plan_base..KUI-28` 34 笔签名提交链，启动后验证容器 `.Image`/OCI role/revision/`Env` 与动态 port `/readyz == 200`，零固定 `krd30-room`、零 `/tmp/krd30-*`、零 `FLUSHDB`。
+**Description:** **自 `KRD-28` 拆出，Phase 2 的测试 Compose `megaui-collab` 配置与文档对齐卡（含 `X14-04`/`X15-04`/`N-4` 跨仓封签与同胞历史核验；全链路房间拒绝联调与 `DEP-KRD-05` 交付已拆入下游 `KRD-36`）。** `self-contained: yes`。依赖 `KRD-35`、`DEP-KRD-04` 与入向 `DEP-KRD-06`。只修改 [`docker/docker-compose.test.yml`](../../docker/docker-compose.test.yml) 的 `megaui-collab` 与成对文档 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md)：将 `megaui-collab` 的 `image` 设为 `${MEGAUI_COLLAB_IMAGE:-megaui-collab:local}`、`pull_policy` 设为 `${MEGAUI_PULL_POLICY:-never}`，彻底删除 `MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED`，设置 `MEGA_COLLAB_AUTHZ_URL=http://megaui-next:7001/api/internal/collab/access` 与 `MEGA_COLLAB_INTERNAL_TOKEN`。启动 Compose 前即校验双仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256`、`MEGAUI_COLLAB_IMAGE` 与同胞 `../megaui` `megaui_plan_base..KUI-40` 36 笔签名提交链，启动后验证容器 `.Image`/OCI role/revision/`Env` 与动态 port `/readyz == 200`，零固定 `krd30-room`、零 `/tmp/krd30-*`、零 `FLUSHDB`。
 
 **Out of scope:** Inherited；全栈 401/200/async IIFE WS 拒绝联调与 `DEP-KRD-05` 交付全部归 `KRD-36`；`mega2`/`website-db-init` 归 `KRD-28`；`megaui-next` 归 `KRD-35`；两份根模板归 `KRD-19`。不修改 `../megaui` 源码。
 
@@ -20121,7 +20535,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-37", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28", "KUI-39", "KUI-40",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -20131,6 +20545,8 @@ def outside_file_raw(raw_path, label, root, *, must_exist=True):
     p_in = Path(raw_path.strip())
     if not p_in.is_absolute():
         sys.exit(label + " must be absolute path: " + raw_path)
+    if p_in.is_symlink():
+        sys.exit(label + " must not be a symbolic link")
     p = p_in.resolve()
     if p.is_relative_to(root):
         sys.exit(label + " must reside outside repo cwd")
@@ -20219,7 +20635,7 @@ def exact_handoff(raw, digest_key):
             type(v) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", v) for v in images.values()) or len(set(images.values())) != 3:
         sys.exit("invalid handoff images")
     entries = data[commits]
-    if type(entries) is not dict or len(entries) != (34 if candidate else 24) or any(
+    if type(entries) is not dict or len(entries) != (36 if candidate else 24) or any(
             type(v) is not str or not re.fullmatch(r"[0-9a-f]{40}", v) for v in entries.values()) or len(set(entries.values())) != len(entries):
         sys.exit("invalid handoff commits")
     if candidate:
@@ -20244,20 +20660,33 @@ def load_and_verify_dep_kui_05_handoff(root):
     if re.fullmatch(r"[0-9a-f]{64}", env_bsha) is None:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 missing or invalid 64-hex: {env_bsha!r}")
     hp = outside_file_raw(os.environ.get("DEP_KUI_05_HANDOFF_FILE", ""), "DEP_KUI_05_HANDOFF_FILE", root)
-    data = exact_handoff(hp.read_bytes(), "handoff_bundle_sha256")
+    if hp.stat().st_mode & 0o777 != 0o400 or hp.parent.stat().st_mode & 0o077:
+        sys.exit("expected private read-only handoff")
+    if env_bsha != "f50f38a7ad6d4fcb0533c117050bca8d860590b8c16210f4321b562950380466":
+        sys.exit("KUI-40 candidate seal changed")
+    raw = hp.read_bytes()
+    data = exact_handoff(raw, "handoff_bundle_sha256")
+    fields = {"handoff_id", "megaui_plan_base", "megaui_compose_base_sha", "megaui_pull_policy",
+              "governance_commit", "images", "prereq_commits", "handoff_bundle_sha256"}
+    if not isinstance(data, dict) or set(data) != fields or data["governance_commit"] != "":
+        sys.exit("invalid candidate handoff fields")
+    if raw != (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"):
+        sys.exit("candidate handoff does not match the sealed JSON format")
     if data.get("handoff_id") != "DEP-KUI-05":
         sys.exit("handoff_id must equal DEP-KUI-05")
     if data.get("megaui_pull_policy") != "never":
         sys.exit("handoff megaui_pull_policy must equal never")
-    pbase = str(data.get("megaui_plan_base", "")).strip()
+    pbase = data["megaui_plan_base"]
+    if not isinstance(pbase, str):
+        sys.exit("invalid megaui_plan_base type")
     if re.fullmatch(r"[0-9a-f]{40}", pbase) is None or pbase == "0" * 40:
         sys.exit(f"invalid handoff megaui_plan_base: {pbase!r}")
-    bsha = str(data.get("megaui_compose_base_sha", "")).strip()
+    bsha = data["megaui_compose_base_sha"]
+    if not isinstance(bsha, str):
+        sys.exit("invalid megaui_compose_base_sha type")
     if re.fullmatch(r"[0-9a-f]{40}", bsha) is None or bsha == "0" * 40 or bsha == pbase:
         sys.exit(f"invalid handoff megaui_compose_base_sha: {bsha!r}")
-    gov_sha = str(data.get("governance_commit", "")).strip()
-    if gov_sha and (re.fullmatch(r"[0-9a-f]{40}", gov_sha) is None or gov_sha == "0" * 40 or gov_sha in (pbase, bsha)):
-        sys.exit(f"invalid handoff governance_commit: {gov_sha!r}")
+    gov_sha = data["governance_commit"]
     imgs = data.get("images")
     if not isinstance(imgs, dict) or set(imgs) != {"megaui", "megaui-collab", "megaui-db-init"}:
         sys.exit("handoff images must contain exact 3 megaui roles")
@@ -20268,19 +20697,19 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 34 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 36 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
             sys.exit(f"invalid/duplicate handoff prereq commit for {pid}: {csha!r}")
         seen_p.add(csha)
-    if pcommits["KUI-28"] != bsha:
-        sys.exit("handoff prereq_commits['KUI-28'] must equal megaui_compose_base_sha")
+    if bsha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e":
+        sys.exit("unexpected KUI-40 source")
+    if pcommits["KUI-40"] != bsha:
+        sys.exit("handoff prereq_commits['KUI-40'] must equal megaui_compose_base_sha")
     want_bundle = compute_dep_kui_05_bundle_sha(pbase, bsha, imgs, pcommits, gov_sha)
-    if str(data.get("handoff_bundle_sha256", "")).strip() != want_bundle:
+    if data["handoff_bundle_sha256"] != want_bundle:
         sys.exit("DEP_KUI_05_HANDOFF_FILE handoff_bundle_sha256 digest mismatch")
-    if env_bsha != "72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175":
-        sys.exit("original candidate seal changed")
     if want_bundle != env_bsha:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 mismatch: env={env_bsha} file={want_bundle}")
     return data, pbase, bsha, imgs, pcommits, want_bundle
@@ -20297,6 +20726,8 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
             sys.exit("megaui landing write set mismatch")
         return pp[0]
     docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    if gov_sha or pbase != "c554ad5f0580013973133568e9c1f1170f444a34":
+        sys.exit("unexpected candidate chain base or governance_commit")
     landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
     if gov_sha:
         if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
@@ -20311,7 +20742,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
     if subprocess.check_output(["libra", "merge-base", "--no-pager", pbase, bsha], cwd=str(megaui_repo), text=True).strip() != pbase:
         sys.exit(f"megaui plan_base {pbase} is not an ancestor of {bsha}")
     revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{pbase}..{bsha}"], cwd=str(megaui_repo), text=True).splitlines() if ln.strip()]
-    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 4 + (1 if gov_sha else 0)
+    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 8
     if len(revs) != exp_cnt or revs[-1] != bsha:
         sys.exit(f"megaui {pbase}..{bsha} commit count/tail mismatch: count={len(revs)} expected={exp_cnt}")
     found = {}
@@ -20364,18 +20795,40 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                     sys.exit("unexpected R65 paired review index")
                 check_landing(csha, {"docs/plan/plan-long.md"})
             continue
-        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < latest else offset - 2]
+        offset = offset if offset < latest else offset - 2
+        resume = EXPECTED_KUI_PREREQ_ORDER.index("KUI-28") + 1
+        if resume <= offset < resume + 4:
+            expected = (
+                ("docs(plan): freeze R73 paired readiness review", docs, "c536d3429f09f439f2afd4bf67949ef384eb817a"),
+                ("docs(plan): synchronize R73 long plan index", {"docs/plan/plan-long.md"}, "31af420169305f20d1da57c9bf3b904d70974baa"),
+                ("docs(plan): freeze R75 paired readiness review", docs, "fa237825bfc2bcc14bcae17243098267d12fde92"),
+                ("docs(plan): synchronize R75 long plan index", {"docs/plan/plan-long.md"}, "0135c2d0b542ed35bdddbaec5ddb4ea511297904"),
+            )[offset - resume]
+            if subj != expected[0] or (expected[2] and csha != expected[2]):
+                sys.exit("unexpected repair governance history")
+            check_landing(csha, expected[1])
+            continue
+        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < resume else offset - 4]
+        if want_pid == "KUI-39" and (subj != "fix(web): KUI-39 deny collaboration access for missing documents" or csha != "4593dac9b57a2c1fc70908cca25bf6625fd85005"):
+            sys.exit("unexpected KUI-39 commit")
+        if want_pid == "KUI-40" and (subj != "docs(plan): KUI-40 seal rebuilt readiness candidates" or csha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e"):
+            sys.exit("unexpected KUI-40 commit")
+        if want_pid == "KUI-28" and csha != "00834e5a0e6563f31f64247cbf12d400f7b4f482":
+            sys.exit("original KUI-28 changed")
+        if want_pid == "KUI-39":
+            check_landing(csha, docs | {"apps/web/app/api/internal/collab/access/route.ts",
+                          "apps/web/tests/unit/collab-internal-access.test.ts", "docs/configuration.md"})
         if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
-        if want_pid == "KUI-28":
+        if want_pid in ("KUI-28", "KUI-40"):
             handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
             handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
             if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
-                sys.exit("KUI-28 must only change the exact three plan documents")
+                sys.exit("candidate must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
-    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-28") != bsha:
+    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-40") != bsha:
         sys.exit("megaui prereq history incomplete")
     return found
 
@@ -20463,7 +20916,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-37", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28", "KUI-39", "KUI-40",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -20473,6 +20926,8 @@ def outside_file_raw(raw_path, label, root, *, must_exist=True):
     p_in = Path(raw_path.strip())
     if not p_in.is_absolute():
         sys.exit(label + " must be absolute path: " + raw_path)
+    if p_in.is_symlink():
+        sys.exit(label + " must not be a symbolic link")
     p = p_in.resolve()
     if p.is_relative_to(root):
         sys.exit(label + " must reside outside repo cwd")
@@ -20561,7 +21016,7 @@ def exact_handoff(raw, digest_key):
             type(v) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", v) for v in images.values()) or len(set(images.values())) != 3:
         sys.exit("invalid handoff images")
     entries = data[commits]
-    if type(entries) is not dict or len(entries) != (34 if candidate else 24) or any(
+    if type(entries) is not dict or len(entries) != (36 if candidate else 24) or any(
             type(v) is not str or not re.fullmatch(r"[0-9a-f]{40}", v) for v in entries.values()) or len(set(entries.values())) != len(entries):
         sys.exit("invalid handoff commits")
     if candidate:
@@ -20586,20 +21041,33 @@ def load_and_verify_dep_kui_05_handoff(root):
     if re.fullmatch(r"[0-9a-f]{64}", env_bsha) is None:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 missing or invalid 64-hex: {env_bsha!r}")
     hp = outside_file_raw(os.environ.get("DEP_KUI_05_HANDOFF_FILE", ""), "DEP_KUI_05_HANDOFF_FILE", root)
-    data = exact_handoff(hp.read_bytes(), "handoff_bundle_sha256")
+    if hp.stat().st_mode & 0o777 != 0o400 or hp.parent.stat().st_mode & 0o077:
+        sys.exit("expected private read-only handoff")
+    if env_bsha != "f50f38a7ad6d4fcb0533c117050bca8d860590b8c16210f4321b562950380466":
+        sys.exit("KUI-40 candidate seal changed")
+    raw = hp.read_bytes()
+    data = exact_handoff(raw, "handoff_bundle_sha256")
+    fields = {"handoff_id", "megaui_plan_base", "megaui_compose_base_sha", "megaui_pull_policy",
+              "governance_commit", "images", "prereq_commits", "handoff_bundle_sha256"}
+    if not isinstance(data, dict) or set(data) != fields or data["governance_commit"] != "":
+        sys.exit("invalid candidate handoff fields")
+    if raw != (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"):
+        sys.exit("candidate handoff does not match the sealed JSON format")
     if data.get("handoff_id") != "DEP-KUI-05":
         sys.exit("handoff_id must equal DEP-KUI-05")
     if data.get("megaui_pull_policy") != "never":
         sys.exit("handoff megaui_pull_policy must equal never")
-    pbase = str(data.get("megaui_plan_base", "")).strip()
+    pbase = data["megaui_plan_base"]
+    if not isinstance(pbase, str):
+        sys.exit("invalid megaui_plan_base type")
     if re.fullmatch(r"[0-9a-f]{40}", pbase) is None or pbase == "0" * 40:
         sys.exit(f"invalid handoff megaui_plan_base: {pbase!r}")
-    bsha = str(data.get("megaui_compose_base_sha", "")).strip()
+    bsha = data["megaui_compose_base_sha"]
+    if not isinstance(bsha, str):
+        sys.exit("invalid megaui_compose_base_sha type")
     if re.fullmatch(r"[0-9a-f]{40}", bsha) is None or bsha == "0" * 40 or bsha == pbase:
         sys.exit(f"invalid handoff megaui_compose_base_sha: {bsha!r}")
-    gov_sha = str(data.get("governance_commit", "")).strip()
-    if gov_sha and (re.fullmatch(r"[0-9a-f]{40}", gov_sha) is None or gov_sha == "0" * 40 or gov_sha in (pbase, bsha)):
-        sys.exit(f"invalid handoff governance_commit: {gov_sha!r}")
+    gov_sha = data["governance_commit"]
     imgs = data.get("images")
     if not isinstance(imgs, dict) or set(imgs) != {"megaui", "megaui-collab", "megaui-db-init"}:
         sys.exit("handoff images must contain exact 3 megaui roles")
@@ -20610,19 +21078,19 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 34 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 36 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
             sys.exit(f"invalid/duplicate handoff prereq commit for {pid}: {csha!r}")
         seen_p.add(csha)
-    if pcommits["KUI-28"] != bsha:
-        sys.exit("handoff prereq_commits['KUI-28'] must equal megaui_compose_base_sha")
+    if bsha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e":
+        sys.exit("unexpected KUI-40 source")
+    if pcommits["KUI-40"] != bsha:
+        sys.exit("handoff prereq_commits['KUI-40'] must equal megaui_compose_base_sha")
     want_bundle = compute_dep_kui_05_bundle_sha(pbase, bsha, imgs, pcommits, gov_sha)
-    if str(data.get("handoff_bundle_sha256", "")).strip() != want_bundle:
+    if data["handoff_bundle_sha256"] != want_bundle:
         sys.exit("DEP_KUI_05_HANDOFF_FILE handoff_bundle_sha256 digest mismatch")
-    if env_bsha != "72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175":
-        sys.exit("original candidate seal changed")
     if want_bundle != env_bsha:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 mismatch: env={env_bsha} file={want_bundle}")
     return data, pbase, bsha, imgs, pcommits, want_bundle
@@ -20639,6 +21107,8 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
             sys.exit("megaui landing write set mismatch")
         return pp[0]
     docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    if gov_sha or pbase != "c554ad5f0580013973133568e9c1f1170f444a34":
+        sys.exit("unexpected candidate chain base or governance_commit")
     landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
     if gov_sha:
         if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
@@ -20653,7 +21123,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
     if subprocess.check_output(["libra", "merge-base", "--no-pager", pbase, bsha], cwd=str(megaui_repo), text=True).strip() != pbase:
         sys.exit(f"megaui plan_base {pbase} is not an ancestor of {bsha}")
     revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{pbase}..{bsha}"], cwd=str(megaui_repo), text=True).splitlines() if ln.strip()]
-    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 4 + (1 if gov_sha else 0)
+    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 8
     if len(revs) != exp_cnt or revs[-1] != bsha:
         sys.exit(f"megaui {pbase}..{bsha} commit count/tail mismatch: count={len(revs)} expected={exp_cnt}")
     found = {}
@@ -20706,18 +21176,40 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                     sys.exit("unexpected R65 paired review index")
                 check_landing(csha, {"docs/plan/plan-long.md"})
             continue
-        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < latest else offset - 2]
+        offset = offset if offset < latest else offset - 2
+        resume = EXPECTED_KUI_PREREQ_ORDER.index("KUI-28") + 1
+        if resume <= offset < resume + 4:
+            expected = (
+                ("docs(plan): freeze R73 paired readiness review", docs, "c536d3429f09f439f2afd4bf67949ef384eb817a"),
+                ("docs(plan): synchronize R73 long plan index", {"docs/plan/plan-long.md"}, "31af420169305f20d1da57c9bf3b904d70974baa"),
+                ("docs(plan): freeze R75 paired readiness review", docs, "fa237825bfc2bcc14bcae17243098267d12fde92"),
+                ("docs(plan): synchronize R75 long plan index", {"docs/plan/plan-long.md"}, "0135c2d0b542ed35bdddbaec5ddb4ea511297904"),
+            )[offset - resume]
+            if subj != expected[0] or (expected[2] and csha != expected[2]):
+                sys.exit("unexpected repair governance history")
+            check_landing(csha, expected[1])
+            continue
+        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < resume else offset - 4]
+        if want_pid == "KUI-39" and (subj != "fix(web): KUI-39 deny collaboration access for missing documents" or csha != "4593dac9b57a2c1fc70908cca25bf6625fd85005"):
+            sys.exit("unexpected KUI-39 commit")
+        if want_pid == "KUI-40" and (subj != "docs(plan): KUI-40 seal rebuilt readiness candidates" or csha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e"):
+            sys.exit("unexpected KUI-40 commit")
+        if want_pid == "KUI-28" and csha != "00834e5a0e6563f31f64247cbf12d400f7b4f482":
+            sys.exit("original KUI-28 changed")
+        if want_pid == "KUI-39":
+            check_landing(csha, docs | {"apps/web/app/api/internal/collab/access/route.ts",
+                          "apps/web/tests/unit/collab-internal-access.test.ts", "docs/configuration.md"})
         if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
-        if want_pid == "KUI-28":
+        if want_pid in ("KUI-28", "KUI-40"):
             handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
             handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
             if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
-                sys.exit("KUI-28 must only change the exact three plan documents")
+                sys.exit("candidate must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
-    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-28") != bsha:
+    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-40") != bsha:
         sys.exit("megaui prereq history incomplete")
     return found
 
@@ -20778,7 +21270,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-37", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28", "KUI-39", "KUI-40",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -20788,6 +21280,8 @@ def outside_file_raw(raw_path, label, root, *, must_exist=True):
     p_in = Path(raw_path.strip())
     if not p_in.is_absolute():
         sys.exit(label + " must be absolute path: " + raw_path)
+    if p_in.is_symlink():
+        sys.exit(label + " must not be a symbolic link")
     p = p_in.resolve()
     if p.is_relative_to(root):
         sys.exit(label + " must reside outside repo cwd")
@@ -20876,7 +21370,7 @@ def exact_handoff(raw, digest_key):
             type(v) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", v) for v in images.values()) or len(set(images.values())) != 3:
         sys.exit("invalid handoff images")
     entries = data[commits]
-    if type(entries) is not dict or len(entries) != (34 if candidate else 24) or any(
+    if type(entries) is not dict or len(entries) != (36 if candidate else 24) or any(
             type(v) is not str or not re.fullmatch(r"[0-9a-f]{40}", v) for v in entries.values()) or len(set(entries.values())) != len(entries):
         sys.exit("invalid handoff commits")
     if candidate:
@@ -20901,20 +21395,33 @@ def load_and_verify_dep_kui_05_handoff(root):
     if re.fullmatch(r"[0-9a-f]{64}", env_bsha) is None:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 missing or invalid 64-hex: {env_bsha!r}")
     hp = outside_file_raw(os.environ.get("DEP_KUI_05_HANDOFF_FILE", ""), "DEP_KUI_05_HANDOFF_FILE", root)
-    data = exact_handoff(hp.read_bytes(), "handoff_bundle_sha256")
+    if hp.stat().st_mode & 0o777 != 0o400 or hp.parent.stat().st_mode & 0o077:
+        sys.exit("expected private read-only handoff")
+    if env_bsha != "f50f38a7ad6d4fcb0533c117050bca8d860590b8c16210f4321b562950380466":
+        sys.exit("KUI-40 candidate seal changed")
+    raw = hp.read_bytes()
+    data = exact_handoff(raw, "handoff_bundle_sha256")
+    fields = {"handoff_id", "megaui_plan_base", "megaui_compose_base_sha", "megaui_pull_policy",
+              "governance_commit", "images", "prereq_commits", "handoff_bundle_sha256"}
+    if not isinstance(data, dict) or set(data) != fields or data["governance_commit"] != "":
+        sys.exit("invalid candidate handoff fields")
+    if raw != (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"):
+        sys.exit("candidate handoff does not match the sealed JSON format")
     if data.get("handoff_id") != "DEP-KUI-05":
         sys.exit("handoff_id must equal DEP-KUI-05")
     if data.get("megaui_pull_policy") != "never":
         sys.exit("handoff megaui_pull_policy must equal never")
-    pbase = str(data.get("megaui_plan_base", "")).strip()
+    pbase = data["megaui_plan_base"]
+    if not isinstance(pbase, str):
+        sys.exit("invalid megaui_plan_base type")
     if re.fullmatch(r"[0-9a-f]{40}", pbase) is None or pbase == "0" * 40:
         sys.exit(f"invalid handoff megaui_plan_base: {pbase!r}")
-    bsha = str(data.get("megaui_compose_base_sha", "")).strip()
+    bsha = data["megaui_compose_base_sha"]
+    if not isinstance(bsha, str):
+        sys.exit("invalid megaui_compose_base_sha type")
     if re.fullmatch(r"[0-9a-f]{40}", bsha) is None or bsha == "0" * 40 or bsha == pbase:
         sys.exit(f"invalid handoff megaui_compose_base_sha: {bsha!r}")
-    gov_sha = str(data.get("governance_commit", "")).strip()
-    if gov_sha and (re.fullmatch(r"[0-9a-f]{40}", gov_sha) is None or gov_sha == "0" * 40 or gov_sha in (pbase, bsha)):
-        sys.exit(f"invalid handoff governance_commit: {gov_sha!r}")
+    gov_sha = data["governance_commit"]
     imgs = data.get("images")
     if not isinstance(imgs, dict) or set(imgs) != {"megaui", "megaui-collab", "megaui-db-init"}:
         sys.exit("handoff images must contain exact 3 megaui roles")
@@ -20925,19 +21432,19 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 34 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 36 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
             sys.exit(f"invalid/duplicate handoff prereq commit for {pid}: {csha!r}")
         seen_p.add(csha)
-    if pcommits["KUI-28"] != bsha:
-        sys.exit("handoff prereq_commits['KUI-28'] must equal megaui_compose_base_sha")
+    if bsha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e":
+        sys.exit("unexpected KUI-40 source")
+    if pcommits["KUI-40"] != bsha:
+        sys.exit("handoff prereq_commits['KUI-40'] must equal megaui_compose_base_sha")
     want_bundle = compute_dep_kui_05_bundle_sha(pbase, bsha, imgs, pcommits, gov_sha)
-    if str(data.get("handoff_bundle_sha256", "")).strip() != want_bundle:
+    if data["handoff_bundle_sha256"] != want_bundle:
         sys.exit("DEP_KUI_05_HANDOFF_FILE handoff_bundle_sha256 digest mismatch")
-    if env_bsha != "72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175":
-        sys.exit("original candidate seal changed")
     if want_bundle != env_bsha:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 mismatch: env={env_bsha} file={want_bundle}")
     return data, pbase, bsha, imgs, pcommits, want_bundle
@@ -20954,6 +21461,8 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
             sys.exit("megaui landing write set mismatch")
         return pp[0]
     docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    if gov_sha or pbase != "c554ad5f0580013973133568e9c1f1170f444a34":
+        sys.exit("unexpected candidate chain base or governance_commit")
     landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
     if gov_sha:
         if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
@@ -20968,7 +21477,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
     if subprocess.check_output(["libra", "merge-base", "--no-pager", pbase, bsha], cwd=str(megaui_repo), text=True).strip() != pbase:
         sys.exit(f"megaui plan_base {pbase} is not an ancestor of {bsha}")
     revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{pbase}..{bsha}"], cwd=str(megaui_repo), text=True).splitlines() if ln.strip()]
-    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 4 + (1 if gov_sha else 0)
+    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 8
     if len(revs) != exp_cnt or revs[-1] != bsha:
         sys.exit(f"megaui {pbase}..{bsha} commit count/tail mismatch: count={len(revs)} expected={exp_cnt}")
     found = {}
@@ -21021,18 +21530,40 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                     sys.exit("unexpected R65 paired review index")
                 check_landing(csha, {"docs/plan/plan-long.md"})
             continue
-        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < latest else offset - 2]
+        offset = offset if offset < latest else offset - 2
+        resume = EXPECTED_KUI_PREREQ_ORDER.index("KUI-28") + 1
+        if resume <= offset < resume + 4:
+            expected = (
+                ("docs(plan): freeze R73 paired readiness review", docs, "c536d3429f09f439f2afd4bf67949ef384eb817a"),
+                ("docs(plan): synchronize R73 long plan index", {"docs/plan/plan-long.md"}, "31af420169305f20d1da57c9bf3b904d70974baa"),
+                ("docs(plan): freeze R75 paired readiness review", docs, "fa237825bfc2bcc14bcae17243098267d12fde92"),
+                ("docs(plan): synchronize R75 long plan index", {"docs/plan/plan-long.md"}, "0135c2d0b542ed35bdddbaec5ddb4ea511297904"),
+            )[offset - resume]
+            if subj != expected[0] or (expected[2] and csha != expected[2]):
+                sys.exit("unexpected repair governance history")
+            check_landing(csha, expected[1])
+            continue
+        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < resume else offset - 4]
+        if want_pid == "KUI-39" and (subj != "fix(web): KUI-39 deny collaboration access for missing documents" or csha != "4593dac9b57a2c1fc70908cca25bf6625fd85005"):
+            sys.exit("unexpected KUI-39 commit")
+        if want_pid == "KUI-40" and (subj != "docs(plan): KUI-40 seal rebuilt readiness candidates" or csha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e"):
+            sys.exit("unexpected KUI-40 commit")
+        if want_pid == "KUI-28" and csha != "00834e5a0e6563f31f64247cbf12d400f7b4f482":
+            sys.exit("original KUI-28 changed")
+        if want_pid == "KUI-39":
+            check_landing(csha, docs | {"apps/web/app/api/internal/collab/access/route.ts",
+                          "apps/web/tests/unit/collab-internal-access.test.ts", "docs/configuration.md"})
         if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
-        if want_pid == "KUI-28":
+        if want_pid in ("KUI-28", "KUI-40"):
             handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
             handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
             if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
-                sys.exit("KUI-28 must only change the exact three plan documents")
+                sys.exit("candidate must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
-    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-28") != bsha:
+    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-40") != bsha:
         sys.exit("megaui prereq history incomplete")
     return found
 
@@ -21118,7 +21649,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-37", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28", "KUI-39", "KUI-40",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -21128,6 +21659,8 @@ def outside_file_raw(raw_path, label, root, *, must_exist=True):
     p_in = Path(raw_path.strip())
     if not p_in.is_absolute():
         sys.exit(label + " must be absolute path: " + raw_path)
+    if p_in.is_symlink():
+        sys.exit(label + " must not be a symbolic link")
     p = p_in.resolve()
     if p.is_relative_to(root):
         sys.exit(label + " must reside outside repo cwd")
@@ -21216,7 +21749,7 @@ def exact_handoff(raw, digest_key):
             type(v) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", v) for v in images.values()) or len(set(images.values())) != 3:
         sys.exit("invalid handoff images")
     entries = data[commits]
-    if type(entries) is not dict or len(entries) != (34 if candidate else 24) or any(
+    if type(entries) is not dict or len(entries) != (36 if candidate else 24) or any(
             type(v) is not str or not re.fullmatch(r"[0-9a-f]{40}", v) for v in entries.values()) or len(set(entries.values())) != len(entries):
         sys.exit("invalid handoff commits")
     if candidate:
@@ -21241,20 +21774,33 @@ def load_and_verify_dep_kui_05_handoff(root):
     if re.fullmatch(r"[0-9a-f]{64}", env_bsha) is None:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 missing or invalid 64-hex: {env_bsha!r}")
     hp = outside_file_raw(os.environ.get("DEP_KUI_05_HANDOFF_FILE", ""), "DEP_KUI_05_HANDOFF_FILE", root)
-    data = exact_handoff(hp.read_bytes(), "handoff_bundle_sha256")
+    if hp.stat().st_mode & 0o777 != 0o400 or hp.parent.stat().st_mode & 0o077:
+        sys.exit("expected private read-only handoff")
+    if env_bsha != "f50f38a7ad6d4fcb0533c117050bca8d860590b8c16210f4321b562950380466":
+        sys.exit("KUI-40 candidate seal changed")
+    raw = hp.read_bytes()
+    data = exact_handoff(raw, "handoff_bundle_sha256")
+    fields = {"handoff_id", "megaui_plan_base", "megaui_compose_base_sha", "megaui_pull_policy",
+              "governance_commit", "images", "prereq_commits", "handoff_bundle_sha256"}
+    if not isinstance(data, dict) or set(data) != fields or data["governance_commit"] != "":
+        sys.exit("invalid candidate handoff fields")
+    if raw != (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"):
+        sys.exit("candidate handoff does not match the sealed JSON format")
     if data.get("handoff_id") != "DEP-KUI-05":
         sys.exit("handoff_id must equal DEP-KUI-05")
     if data.get("megaui_pull_policy") != "never":
         sys.exit("handoff megaui_pull_policy must equal never")
-    pbase = str(data.get("megaui_plan_base", "")).strip()
+    pbase = data["megaui_plan_base"]
+    if not isinstance(pbase, str):
+        sys.exit("invalid megaui_plan_base type")
     if re.fullmatch(r"[0-9a-f]{40}", pbase) is None or pbase == "0" * 40:
         sys.exit(f"invalid handoff megaui_plan_base: {pbase!r}")
-    bsha = str(data.get("megaui_compose_base_sha", "")).strip()
+    bsha = data["megaui_compose_base_sha"]
+    if not isinstance(bsha, str):
+        sys.exit("invalid megaui_compose_base_sha type")
     if re.fullmatch(r"[0-9a-f]{40}", bsha) is None or bsha == "0" * 40 or bsha == pbase:
         sys.exit(f"invalid handoff megaui_compose_base_sha: {bsha!r}")
-    gov_sha = str(data.get("governance_commit", "")).strip()
-    if gov_sha and (re.fullmatch(r"[0-9a-f]{40}", gov_sha) is None or gov_sha == "0" * 40 or gov_sha in (pbase, bsha)):
-        sys.exit(f"invalid handoff governance_commit: {gov_sha!r}")
+    gov_sha = data["governance_commit"]
     imgs = data.get("images")
     if not isinstance(imgs, dict) or set(imgs) != {"megaui", "megaui-collab", "megaui-db-init"}:
         sys.exit("handoff images must contain exact 3 megaui roles")
@@ -21265,19 +21811,19 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 34 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 36 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
             sys.exit(f"invalid/duplicate handoff prereq commit for {pid}: {csha!r}")
         seen_p.add(csha)
-    if pcommits["KUI-28"] != bsha:
-        sys.exit("handoff prereq_commits['KUI-28'] must equal megaui_compose_base_sha")
+    if bsha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e":
+        sys.exit("unexpected KUI-40 source")
+    if pcommits["KUI-40"] != bsha:
+        sys.exit("handoff prereq_commits['KUI-40'] must equal megaui_compose_base_sha")
     want_bundle = compute_dep_kui_05_bundle_sha(pbase, bsha, imgs, pcommits, gov_sha)
-    if str(data.get("handoff_bundle_sha256", "")).strip() != want_bundle:
+    if data["handoff_bundle_sha256"] != want_bundle:
         sys.exit("DEP_KUI_05_HANDOFF_FILE handoff_bundle_sha256 digest mismatch")
-    if env_bsha != "72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175":
-        sys.exit("original candidate seal changed")
     if want_bundle != env_bsha:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 mismatch: env={env_bsha} file={want_bundle}")
     return data, pbase, bsha, imgs, pcommits, want_bundle
@@ -21294,6 +21840,8 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
             sys.exit("megaui landing write set mismatch")
         return pp[0]
     docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    if gov_sha or pbase != "c554ad5f0580013973133568e9c1f1170f444a34":
+        sys.exit("unexpected candidate chain base or governance_commit")
     landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
     if gov_sha:
         if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
@@ -21308,7 +21856,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
     if subprocess.check_output(["libra", "merge-base", "--no-pager", pbase, bsha], cwd=str(megaui_repo), text=True).strip() != pbase:
         sys.exit(f"megaui plan_base {pbase} is not an ancestor of {bsha}")
     revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{pbase}..{bsha}"], cwd=str(megaui_repo), text=True).splitlines() if ln.strip()]
-    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 4 + (1 if gov_sha else 0)
+    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 8
     if len(revs) != exp_cnt or revs[-1] != bsha:
         sys.exit(f"megaui {pbase}..{bsha} commit count/tail mismatch: count={len(revs)} expected={exp_cnt}")
     found = {}
@@ -21361,18 +21909,40 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                     sys.exit("unexpected R65 paired review index")
                 check_landing(csha, {"docs/plan/plan-long.md"})
             continue
-        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < latest else offset - 2]
+        offset = offset if offset < latest else offset - 2
+        resume = EXPECTED_KUI_PREREQ_ORDER.index("KUI-28") + 1
+        if resume <= offset < resume + 4:
+            expected = (
+                ("docs(plan): freeze R73 paired readiness review", docs, "c536d3429f09f439f2afd4bf67949ef384eb817a"),
+                ("docs(plan): synchronize R73 long plan index", {"docs/plan/plan-long.md"}, "31af420169305f20d1da57c9bf3b904d70974baa"),
+                ("docs(plan): freeze R75 paired readiness review", docs, "fa237825bfc2bcc14bcae17243098267d12fde92"),
+                ("docs(plan): synchronize R75 long plan index", {"docs/plan/plan-long.md"}, "0135c2d0b542ed35bdddbaec5ddb4ea511297904"),
+            )[offset - resume]
+            if subj != expected[0] or (expected[2] and csha != expected[2]):
+                sys.exit("unexpected repair governance history")
+            check_landing(csha, expected[1])
+            continue
+        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < resume else offset - 4]
+        if want_pid == "KUI-39" and (subj != "fix(web): KUI-39 deny collaboration access for missing documents" or csha != "4593dac9b57a2c1fc70908cca25bf6625fd85005"):
+            sys.exit("unexpected KUI-39 commit")
+        if want_pid == "KUI-40" and (subj != "docs(plan): KUI-40 seal rebuilt readiness candidates" or csha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e"):
+            sys.exit("unexpected KUI-40 commit")
+        if want_pid == "KUI-28" and csha != "00834e5a0e6563f31f64247cbf12d400f7b4f482":
+            sys.exit("original KUI-28 changed")
+        if want_pid == "KUI-39":
+            check_landing(csha, docs | {"apps/web/app/api/internal/collab/access/route.ts",
+                          "apps/web/tests/unit/collab-internal-access.test.ts", "docs/configuration.md"})
         if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
-        if want_pid == "KUI-28":
+        if want_pid in ("KUI-28", "KUI-40"):
             handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
             handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
             if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
-                sys.exit("KUI-28 must only change the exact three plan documents")
+                sys.exit("candidate must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
-    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-28") != bsha:
+    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-40") != bsha:
         sys.exit("megaui prereq history incomplete")
     return found
 
@@ -21466,13 +22036,13 @@ if {k:s[k].get("pull_policy") for k in keys} != dict.fromkeys(keys, "missing"):
 
 ### Task KRD-36: 测试 Compose 四镜像共存协作鉴权、WS 拒绝联调与 `DEP-KRD-05` 移交
 
-> R75 暂停本卡执行。候选交接后须重写下游约束并重新配对双审签名。本卡历史脚本不作为修复窗口准入。
+> 准入受 R77 配对复审与新候选重放约束，原缺失文档联调失败的运行记录不得复用。
 
 **Task type:** `handoff`
 
-**Lifecycle / Acceptance:** `blocked` / `空`
+**Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** **自 `KRD-30` 拆出，Phase 2 末端的跨仓集成与交接卡（`type=handoff`，零生产改动；含 `X14-04`/`X15-04`/`X16-04`/`X16-05`/`M16-02` 双向封签与全栈实时容器绑定）。** `self-contained: yes`。依赖 `KRD-30`、`DEP-KRD-04` 与入向 `DEP-KRD-06`（启动 Compose 前即校验双仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256`、`megaui_plan_base`、`MEGAUI_COMPOSE_BASE_SHA`［== `KUI-28`］、`governance_commit`、三枚冻结候选镜像身份及同胞 `../megaui` `megaui_plan_base..KUI-28` 按 `EXPECTED_KUI_PREREQ_ORDER` 线性单父逐笔签名提交链）。`VER2..VER5` 均须在所有入向依赖与环境校验前先行核对双仓外安全路径（`KRD36_RUN_DIR` 与 `DEP_KRD_05_HANDOFF_FILE`，拒符号链接/路径重叠及与 `DEP_KUI_05_HANDOFF_FILE` 同指/重叠），以 `lstat`+`O_NONBLOCK|O_NOFOLLOW`+`S_ISREG` `_read_regular_nofollow` 快速拒 FIFO 并验明自属后先原子写入单调 `.krd36-run-dir.json`（禁止跳过已失效阶段或重读残余旧文件） 持久化失效标记并吊销自属既有 `DEP_KRD_05_HANDOFF_FILE`、`ver{_STG..5}.json` ，未登记临时文件一律保留、拒绝并隔离，换新目录完整重跑（绝不误删外部 `.versioned.*` 等文件；异属直接报错保留），然后再校验 `KRD36_RUN_ID`、在每次 Compose 启动后核对全栈四容器 `.Image`/OCI 标签，仅在各自实测（`/readyz == 200`+env 洁净、401、`200 allow===false`、async IIFE WS 拒绝）通过后原子写入 `${KRD36_RUN_DIR}/ver2..ver5.json`。在 `KRD-36` 本地记为 `in-progress / locally-accepted` 并签名提交后，由 `VER6` 在入口以 `_read_regular_nofollow`（`lstat`+`O_NONBLOCK|O_NOFOLLOW`）先行验属并吊销既有 `DEP_KRD_05_HANDOFF_FILE`、校验 `.krd36-run-dir.json` 无失效标记且 `handoff_revoked is False` 且 `_read_regular_nofollow` 校验同一 `KRD36_RUN_ID` 四阶段暂存结果（`type+==` 严格判等，兼容 Python 3.9+）、`mega2` 工作区洁净且 `MEGA2_PLAN_BASE..HEAD` 全量 67 个成员加三笔治理提交共 70 笔线性序签名链（`EXPECTED_MEGA2_PREFIX_ORDER` 43 卡 `KRD-01..15,20..24,26,31,37..42,49,55..58,61..70` + `EXPECTED_MEGA2_PRODUCER_ORDER` 24 张产方卡 `KRD-19,25,27..30,32..36,43..48,50..54,59..60`，不含下游 `KRD-71..78、KRD-16/17/18`；`verify_mega2_producer_history` 先经表行 `<!--` 禁令与块 `--!?>`/行内 `-->` 去注释再全文严核 78 卡唯一可见头与证据行、`KRD-71..78、KRD-16/17/18` 保持 `pending / 空`、66 前序精确匹配 `all_commits[cid]`、禁全类 HTML 标签/PI/声明并对 `KRD-36`（唯一规范自指 `self-commit`）及全部 66 前序执行封闭 `_k36_validate_ver`/`_k36_validate_er05`/`_k36_check_er06_cd`（`require_cd_evidence=True`）校验），并在 `VER3`/`VER6` 共用 `.krd36-transition.lock` 排他锁、逐次递增 `generation` 后，于锁内重读吊销状态与代际、复核发布归属，通过原子 no-replace create 封签写出双仓外 `DEP_KRD_05_HANDOFF_FILE` 并输出 `DEP_KRD_05_SHA256=...` 封签 `DEP-KRD-05`，待 KRD-71..78、KRD-16 依次验收签名后向 `../megaui` `KUI-38`/`KUI-12`/`KUI-13` 开放消费（本卡 `no-release`）。全部联调通过每轮 `WORKDIR="$(mktemp -d)"` + `override.yml`（存储清零宿主机端口、`mega2`/`megaui-next`/`megaui-collab` 使用动态 `127.0.0.1` 端口、`MEGA_REDIS__URL: redis://redis:6379/0`、独立网络 `${PROJ}-net`）在与默认测试栈完全共存状态下执行，使用唯一项目名 `krd36-*-$$`，彻底消除固定项目名 `krd30-room`、固定临时文件 `/tmp/krd30-*` 与 `FLUSHDB`；包含 `ps -aq` 非空碰撞清理负控、401 无 Bearer 拒签、Bearer 未授权 `container:doc:*` 返回 `200` + `allow === false`、以及在 `../megaui` `@megaui/collab-server` 包内通过单引号 `tsx -e '...'` async IIFE 经 `COLLAB_WS_URL` 连接动态宿主机 WS 端口并核验 `authFailed === true && synced === false`。 实启前固定读取 KRD-32 验收记录内的 `KRD32_IMAGE_ID`，验证交接缺失、摘要漂移和 mega2 同名标签被替换均在资源创建之前失败。VER1 的碰撞夹具同样执行前置核对。 VER6 与消费者逐笔验证 KRD-36 对 KRD-30 仅三份计划文档，联调前冻结 KRD-30 完整 SHA 并核对与 KRD-36 唯一父相同，插入白名单产品文件的负控须拒绝。 VER4 增加本地响应头 200 后 JSON 正文挂起的负控，必须在 5 秒请求预算到期后取消并拒绝回执。 两张频次表由原有逐项拒重及完整 ID 校验共同实现，每张只计一次全表频次相等，状态另计。
+**Description:** **自 `KRD-30` 拆出，Phase 2 末端的跨仓集成与交接卡（`type=handoff`，零生产改动；含 `X14-04`/`X15-04`/`X16-04`/`X16-05`/`M16-02` 双向封签与全栈实时容器绑定）。** `self-contained: yes`。依赖 `KRD-30`、`DEP-KRD-04` 与入向 `DEP-KRD-06`（启动 Compose 前即校验双仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256`、`megaui_plan_base`、`MEGAUI_COMPOSE_BASE_SHA`［== `KUI-40`］、`governance_commit`、三枚冻结候选镜像身份及同胞 `../megaui` `megaui_plan_base..KUI-40` 按 `EXPECTED_KUI_PREREQ_ORDER` 线性单父逐笔签名提交链）。`VER2..VER5` 均须在所有入向依赖与环境校验前先行核对双仓外安全路径（`KRD36_RUN_DIR` 与 `DEP_KRD_05_HANDOFF_FILE`，拒符号链接/路径重叠及与 `DEP_KUI_05_HANDOFF_FILE` 同指/重叠），以 `lstat`+`O_NONBLOCK|O_NOFOLLOW`+`S_ISREG` `_read_regular_nofollow` 快速拒 FIFO 并验明自属后先原子写入单调 `.krd36-run-dir.json`（禁止跳过已失效阶段或重读残余旧文件） 持久化失效标记并吊销自属既有 `DEP_KRD_05_HANDOFF_FILE`、`ver{_STG..5}.json` ，未登记临时文件一律保留、拒绝并隔离，换新目录完整重跑（绝不误删外部 `.versioned.*` 等文件；异属直接报错保留），然后再校验 `KRD36_RUN_ID`、在每次 Compose 启动后核对全栈四容器 `.Image`/OCI 标签，仅在各自实测（`/readyz == 200`+env 洁净、401、`200 allow===false`、async IIFE WS 拒绝）通过后原子写入 `${KRD36_RUN_DIR}/ver2..ver5.json`。在 `KRD-36` 本地记为 `in-progress / locally-accepted` 并签名提交后，由 `VER6` 在入口以 `_read_regular_nofollow`（`lstat`+`O_NONBLOCK|O_NOFOLLOW`）先行验属并吊销既有 `DEP_KRD_05_HANDOFF_FILE`、校验 `.krd36-run-dir.json` 无失效标记且 `handoff_revoked is False` 且 `_read_regular_nofollow` 校验同一 `KRD36_RUN_ID` 四阶段暂存结果（`type+==` 严格判等，兼容 Python 3.9+）、`mega2` 工作区洁净且 `MEGA2_PLAN_BASE..HEAD` 全量 67 个成员加五笔治理提交共 72 笔线性序签名链（`EXPECTED_MEGA2_PREFIX_ORDER` 43 卡 `KRD-01..15,20..24,26,31,37..42,49,55..58,61..70` + `EXPECTED_MEGA2_PRODUCER_ORDER` 24 张产方卡 `KRD-19,25,27..30,32..36,43..48,50..54,59..60`，不含下游 `KRD-71..78、KRD-16/17/18`；`verify_mega2_producer_history` 先经表行 `<!--` 禁令与块 `--!?>`/行内 `-->` 去注释再全文严核 78 卡唯一可见头与证据行、`KRD-71..78、KRD-16/17/18` 保持 `pending / 空`、66 前序精确匹配 `all_commits[cid]`、禁全类 HTML 标签/PI/声明并对 `KRD-36`（唯一规范自指 `self-commit`）及全部 66 前序执行封闭 `_k36_validate_ver`/`_k36_validate_er05`/`_k36_check_er06_cd`（`require_cd_evidence=True`）校验），并在 `VER3`/`VER6` 共用 `.krd36-transition.lock` 排他锁、逐次递增 `generation` 后，于锁内重读吊销状态与代际、复核发布归属，通过原子 no-replace create 封签写出双仓外 `DEP_KRD_05_HANDOFF_FILE` 并输出 `DEP_KRD_05_SHA256=...` 封签 `DEP-KRD-05`，待 KRD-71..78、KRD-16 依次验收签名后向 `../megaui` `KUI-38`/`KUI-12`/`KUI-13` 开放消费（本卡 `no-release`）。全部联调通过每轮 `WORKDIR="$(mktemp -d)"` + `override.yml`（存储清零宿主机端口、`mega2`/`megaui-next`/`megaui-collab` 使用动态 `127.0.0.1` 端口、`MEGA_REDIS__URL: redis://redis:6379/0`、独立网络 `${PROJ}-net`）在与默认测试栈完全共存状态下执行，使用唯一项目名 `krd36-*-$$`，彻底消除固定项目名 `krd30-room`、固定临时文件 `/tmp/krd30-*` 与 `FLUSHDB`；包含 `ps -aq` 非空碰撞清理负控、401 无 Bearer 拒签、Bearer 未授权 `container:doc:*` 返回 `200` + `allow === false`、以及在 `../megaui` `@megaui/collab-server` 包内通过单引号 `tsx -e '...'` async IIFE 经 `COLLAB_WS_URL` 连接动态宿主机 WS 端口并核验 `authFailed === true && synced === false`。 实启前固定读取 KRD-32 验收记录内的 `KRD32_IMAGE_ID`，验证交接缺失、摘要漂移和 mega2 同名标签被替换均在资源创建之前失败。VER1 的碰撞夹具同样执行前置核对。 VER6 与消费者逐笔验证 KRD-36 对 KRD-30 仅三份计划文档，联调前冻结 R77 本仓三文档落地 SHA，核对其为 KRD-36 唯一父，向上依次为 R75 本仓三文档提交及 KRD-30 产品基准，插入白名单产品文件的负控须拒绝。 VER4 增加本地响应头 200 后 JSON 正文挂起的负控，必须在 5 秒请求预算到期后取消并拒绝回执。 两张频次表由原有逐项拒重及完整 ID 校验共同实现，每张只计一次全表频次相等，状态另计。
 
 **Out of scope:** Inherited；严格零修改任何源代码、Dockerfile 或 Compose 文件；发布与打 tag 归 `KRD-17`。
 
@@ -21545,7 +22115,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-37", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28", "KUI-39", "KUI-40",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -21555,6 +22125,8 @@ def outside_file_raw(raw_path, label, root, *, must_exist=True):
     p_in = Path(raw_path.strip())
     if not p_in.is_absolute():
         sys.exit(label + " must be absolute path: " + raw_path)
+    if p_in.is_symlink():
+        sys.exit(label + " must not be a symbolic link")
     p = p_in.resolve()
     if p.is_relative_to(root):
         sys.exit(label + " must reside outside repo cwd")
@@ -21643,7 +22215,7 @@ def exact_handoff(raw, digest_key):
             type(v) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", v) for v in images.values()) or len(set(images.values())) != 3:
         sys.exit("invalid handoff images")
     entries = data[commits]
-    if type(entries) is not dict or len(entries) != (34 if candidate else 24) or any(
+    if type(entries) is not dict or len(entries) != (36 if candidate else 24) or any(
             type(v) is not str or not re.fullmatch(r"[0-9a-f]{40}", v) for v in entries.values()) or len(set(entries.values())) != len(entries):
         sys.exit("invalid handoff commits")
     if candidate:
@@ -21668,20 +22240,33 @@ def load_and_verify_dep_kui_05_handoff(root):
     if re.fullmatch(r"[0-9a-f]{64}", env_bsha) is None:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 missing or invalid 64-hex: {env_bsha!r}")
     hp = outside_file_raw(os.environ.get("DEP_KUI_05_HANDOFF_FILE", ""), "DEP_KUI_05_HANDOFF_FILE", root)
-    data = exact_handoff(hp.read_bytes(), "handoff_bundle_sha256")
+    if hp.stat().st_mode & 0o777 != 0o400 or hp.parent.stat().st_mode & 0o077:
+        sys.exit("expected private read-only handoff")
+    if env_bsha != "f50f38a7ad6d4fcb0533c117050bca8d860590b8c16210f4321b562950380466":
+        sys.exit("KUI-40 candidate seal changed")
+    raw = hp.read_bytes()
+    data = exact_handoff(raw, "handoff_bundle_sha256")
+    fields = {"handoff_id", "megaui_plan_base", "megaui_compose_base_sha", "megaui_pull_policy",
+              "governance_commit", "images", "prereq_commits", "handoff_bundle_sha256"}
+    if not isinstance(data, dict) or set(data) != fields or data["governance_commit"] != "":
+        sys.exit("invalid candidate handoff fields")
+    if raw != (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"):
+        sys.exit("candidate handoff does not match the sealed JSON format")
     if data.get("handoff_id") != "DEP-KUI-05":
         sys.exit("handoff_id must equal DEP-KUI-05")
     if data.get("megaui_pull_policy") != "never":
         sys.exit("handoff megaui_pull_policy must equal never")
-    pbase = str(data.get("megaui_plan_base", "")).strip()
+    pbase = data["megaui_plan_base"]
+    if not isinstance(pbase, str):
+        sys.exit("invalid megaui_plan_base type")
     if re.fullmatch(r"[0-9a-f]{40}", pbase) is None or pbase == "0" * 40:
         sys.exit(f"invalid handoff megaui_plan_base: {pbase!r}")
-    bsha = str(data.get("megaui_compose_base_sha", "")).strip()
+    bsha = data["megaui_compose_base_sha"]
+    if not isinstance(bsha, str):
+        sys.exit("invalid megaui_compose_base_sha type")
     if re.fullmatch(r"[0-9a-f]{40}", bsha) is None or bsha == "0" * 40 or bsha == pbase:
         sys.exit(f"invalid handoff megaui_compose_base_sha: {bsha!r}")
-    gov_sha = str(data.get("governance_commit", "")).strip()
-    if gov_sha and (re.fullmatch(r"[0-9a-f]{40}", gov_sha) is None or gov_sha == "0" * 40 or gov_sha in (pbase, bsha)):
-        sys.exit(f"invalid handoff governance_commit: {gov_sha!r}")
+    gov_sha = data["governance_commit"]
     imgs = data.get("images")
     if not isinstance(imgs, dict) or set(imgs) != {"megaui", "megaui-collab", "megaui-db-init"}:
         sys.exit("handoff images must contain exact 3 megaui roles")
@@ -21692,19 +22277,19 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 34 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 36 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
             sys.exit(f"invalid/duplicate handoff prereq commit for {pid}: {csha!r}")
         seen_p.add(csha)
-    if pcommits["KUI-28"] != bsha:
-        sys.exit("handoff prereq_commits['KUI-28'] must equal megaui_compose_base_sha")
+    if bsha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e":
+        sys.exit("unexpected KUI-40 source")
+    if pcommits["KUI-40"] != bsha:
+        sys.exit("handoff prereq_commits['KUI-40'] must equal megaui_compose_base_sha")
     want_bundle = compute_dep_kui_05_bundle_sha(pbase, bsha, imgs, pcommits, gov_sha)
-    if str(data.get("handoff_bundle_sha256", "")).strip() != want_bundle:
+    if data["handoff_bundle_sha256"] != want_bundle:
         sys.exit("DEP_KUI_05_HANDOFF_FILE handoff_bundle_sha256 digest mismatch")
-    if env_bsha != "72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175":
-        sys.exit("original candidate seal changed")
     if want_bundle != env_bsha:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 mismatch: env={env_bsha} file={want_bundle}")
     return data, pbase, bsha, imgs, pcommits, want_bundle
@@ -21721,6 +22306,8 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
             sys.exit("megaui landing write set mismatch")
         return pp[0]
     docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    if gov_sha or pbase != "c554ad5f0580013973133568e9c1f1170f444a34":
+        sys.exit("unexpected candidate chain base or governance_commit")
     landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
     if gov_sha:
         if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
@@ -21735,7 +22322,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
     if subprocess.check_output(["libra", "merge-base", "--no-pager", pbase, bsha], cwd=str(megaui_repo), text=True).strip() != pbase:
         sys.exit(f"megaui plan_base {pbase} is not an ancestor of {bsha}")
     revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{pbase}..{bsha}"], cwd=str(megaui_repo), text=True).splitlines() if ln.strip()]
-    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 4 + (1 if gov_sha else 0)
+    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 8
     if len(revs) != exp_cnt or revs[-1] != bsha:
         sys.exit(f"megaui {pbase}..{bsha} commit count/tail mismatch: count={len(revs)} expected={exp_cnt}")
     found = {}
@@ -21788,18 +22375,40 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                     sys.exit("unexpected R65 paired review index")
                 check_landing(csha, {"docs/plan/plan-long.md"})
             continue
-        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < latest else offset - 2]
+        offset = offset if offset < latest else offset - 2
+        resume = EXPECTED_KUI_PREREQ_ORDER.index("KUI-28") + 1
+        if resume <= offset < resume + 4:
+            expected = (
+                ("docs(plan): freeze R73 paired readiness review", docs, "c536d3429f09f439f2afd4bf67949ef384eb817a"),
+                ("docs(plan): synchronize R73 long plan index", {"docs/plan/plan-long.md"}, "31af420169305f20d1da57c9bf3b904d70974baa"),
+                ("docs(plan): freeze R75 paired readiness review", docs, "fa237825bfc2bcc14bcae17243098267d12fde92"),
+                ("docs(plan): synchronize R75 long plan index", {"docs/plan/plan-long.md"}, "0135c2d0b542ed35bdddbaec5ddb4ea511297904"),
+            )[offset - resume]
+            if subj != expected[0] or (expected[2] and csha != expected[2]):
+                sys.exit("unexpected repair governance history")
+            check_landing(csha, expected[1])
+            continue
+        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < resume else offset - 4]
+        if want_pid == "KUI-39" and (subj != "fix(web): KUI-39 deny collaboration access for missing documents" or csha != "4593dac9b57a2c1fc70908cca25bf6625fd85005"):
+            sys.exit("unexpected KUI-39 commit")
+        if want_pid == "KUI-40" and (subj != "docs(plan): KUI-40 seal rebuilt readiness candidates" or csha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e"):
+            sys.exit("unexpected KUI-40 commit")
+        if want_pid == "KUI-28" and csha != "00834e5a0e6563f31f64247cbf12d400f7b4f482":
+            sys.exit("original KUI-28 changed")
+        if want_pid == "KUI-39":
+            check_landing(csha, docs | {"apps/web/app/api/internal/collab/access/route.ts",
+                          "apps/web/tests/unit/collab-internal-access.test.ts", "docs/configuration.md"})
         if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
-        if want_pid == "KUI-28":
+        if want_pid in ("KUI-28", "KUI-40"):
             handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
             handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
             if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
-                sys.exit("KUI-28 must only change the exact three plan documents")
+                sys.exit("candidate must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
-    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-28") != bsha:
+    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-40") != bsha:
         sys.exit("megaui prereq history incomplete")
     return found
 
@@ -22003,7 +22612,7 @@ test "$RC_RET" -eq 35
 docker volume inspect "$VOL_RET" >/dev/null
 ```
 
-- [ ] 默认测试栈保持在线时启动四镜像共存栈 `krd36-env-$$`（`$WORKDIR/override.yml` + 零 `FLUSHDB`），校验仓外 `DEP_KUI_05_HANDOFF_FILE`、四服务 `.Image`、三项 `megaui` 容器 OCI role/revision 与同胞 `megaui` 34 笔可达链、无 dev 跳过开关与动态 `megaui-collab` `/readyz == 200`：
+- [ ] 默认测试栈保持在线时启动四镜像共存栈 `krd36-env-$$`（`$WORKDIR/override.yml` + 零 `FLUSHDB`），校验仓外 `DEP_KUI_05_HANDOFF_FILE`、四服务 `.Image`、三项 `megaui` 容器 OCI role/revision 与同胞 `megaui` 36 笔可达链、无 dev 跳过开关与动态 `megaui-collab` `/readyz == 200`：
 
 ```bash
 set -euo pipefail
@@ -22260,7 +22869,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-37", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28", "KUI-39", "KUI-40",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -22270,6 +22879,8 @@ def outside_file_raw(raw_path, label, root, *, must_exist=True):
     p_in = Path(raw_path.strip())
     if not p_in.is_absolute():
         sys.exit(label + " must be absolute path: " + raw_path)
+    if p_in.is_symlink():
+        sys.exit(label + " must not be a symbolic link")
     p = p_in.resolve()
     if p.is_relative_to(root):
         sys.exit(label + " must reside outside repo cwd")
@@ -22358,7 +22969,7 @@ def exact_handoff(raw, digest_key):
             type(v) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", v) for v in images.values()) or len(set(images.values())) != 3:
         sys.exit("invalid handoff images")
     entries = data[commits]
-    if type(entries) is not dict or len(entries) != (34 if candidate else 24) or any(
+    if type(entries) is not dict or len(entries) != (36 if candidate else 24) or any(
             type(v) is not str or not re.fullmatch(r"[0-9a-f]{40}", v) for v in entries.values()) or len(set(entries.values())) != len(entries):
         sys.exit("invalid handoff commits")
     if candidate:
@@ -22383,20 +22994,33 @@ def load_and_verify_dep_kui_05_handoff(root):
     if re.fullmatch(r"[0-9a-f]{64}", env_bsha) is None:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 missing or invalid 64-hex: {env_bsha!r}")
     hp = outside_file_raw(os.environ.get("DEP_KUI_05_HANDOFF_FILE", ""), "DEP_KUI_05_HANDOFF_FILE", root)
-    data = exact_handoff(hp.read_bytes(), "handoff_bundle_sha256")
+    if hp.stat().st_mode & 0o777 != 0o400 or hp.parent.stat().st_mode & 0o077:
+        sys.exit("expected private read-only handoff")
+    if env_bsha != "f50f38a7ad6d4fcb0533c117050bca8d860590b8c16210f4321b562950380466":
+        sys.exit("KUI-40 candidate seal changed")
+    raw = hp.read_bytes()
+    data = exact_handoff(raw, "handoff_bundle_sha256")
+    fields = {"handoff_id", "megaui_plan_base", "megaui_compose_base_sha", "megaui_pull_policy",
+              "governance_commit", "images", "prereq_commits", "handoff_bundle_sha256"}
+    if not isinstance(data, dict) or set(data) != fields or data["governance_commit"] != "":
+        sys.exit("invalid candidate handoff fields")
+    if raw != (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"):
+        sys.exit("candidate handoff does not match the sealed JSON format")
     if data.get("handoff_id") != "DEP-KUI-05":
         sys.exit("handoff_id must equal DEP-KUI-05")
     if data.get("megaui_pull_policy") != "never":
         sys.exit("handoff megaui_pull_policy must equal never")
-    pbase = str(data.get("megaui_plan_base", "")).strip()
+    pbase = data["megaui_plan_base"]
+    if not isinstance(pbase, str):
+        sys.exit("invalid megaui_plan_base type")
     if re.fullmatch(r"[0-9a-f]{40}", pbase) is None or pbase == "0" * 40:
         sys.exit(f"invalid handoff megaui_plan_base: {pbase!r}")
-    bsha = str(data.get("megaui_compose_base_sha", "")).strip()
+    bsha = data["megaui_compose_base_sha"]
+    if not isinstance(bsha, str):
+        sys.exit("invalid megaui_compose_base_sha type")
     if re.fullmatch(r"[0-9a-f]{40}", bsha) is None or bsha == "0" * 40 or bsha == pbase:
         sys.exit(f"invalid handoff megaui_compose_base_sha: {bsha!r}")
-    gov_sha = str(data.get("governance_commit", "")).strip()
-    if gov_sha and (re.fullmatch(r"[0-9a-f]{40}", gov_sha) is None or gov_sha == "0" * 40 or gov_sha in (pbase, bsha)):
-        sys.exit(f"invalid handoff governance_commit: {gov_sha!r}")
+    gov_sha = data["governance_commit"]
     imgs = data.get("images")
     if not isinstance(imgs, dict) or set(imgs) != {"megaui", "megaui-collab", "megaui-db-init"}:
         sys.exit("handoff images must contain exact 3 megaui roles")
@@ -22407,19 +23031,19 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 34 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 36 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
             sys.exit(f"invalid/duplicate handoff prereq commit for {pid}: {csha!r}")
         seen_p.add(csha)
-    if pcommits["KUI-28"] != bsha:
-        sys.exit("handoff prereq_commits['KUI-28'] must equal megaui_compose_base_sha")
+    if bsha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e":
+        sys.exit("unexpected KUI-40 source")
+    if pcommits["KUI-40"] != bsha:
+        sys.exit("handoff prereq_commits['KUI-40'] must equal megaui_compose_base_sha")
     want_bundle = compute_dep_kui_05_bundle_sha(pbase, bsha, imgs, pcommits, gov_sha)
-    if str(data.get("handoff_bundle_sha256", "")).strip() != want_bundle:
+    if data["handoff_bundle_sha256"] != want_bundle:
         sys.exit("DEP_KUI_05_HANDOFF_FILE handoff_bundle_sha256 digest mismatch")
-    if env_bsha != "72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175":
-        sys.exit("original candidate seal changed")
     if want_bundle != env_bsha:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 mismatch: env={env_bsha} file={want_bundle}")
     return data, pbase, bsha, imgs, pcommits, want_bundle
@@ -22436,6 +23060,8 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
             sys.exit("megaui landing write set mismatch")
         return pp[0]
     docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    if gov_sha or pbase != "c554ad5f0580013973133568e9c1f1170f444a34":
+        sys.exit("unexpected candidate chain base or governance_commit")
     landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
     if gov_sha:
         if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
@@ -22450,7 +23076,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
     if subprocess.check_output(["libra", "merge-base", "--no-pager", pbase, bsha], cwd=str(megaui_repo), text=True).strip() != pbase:
         sys.exit(f"megaui plan_base {pbase} is not an ancestor of {bsha}")
     revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{pbase}..{bsha}"], cwd=str(megaui_repo), text=True).splitlines() if ln.strip()]
-    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 4 + (1 if gov_sha else 0)
+    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 8
     if len(revs) != exp_cnt or revs[-1] != bsha:
         sys.exit(f"megaui {pbase}..{bsha} commit count/tail mismatch: count={len(revs)} expected={exp_cnt}")
     found = {}
@@ -22503,18 +23129,40 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                     sys.exit("unexpected R65 paired review index")
                 check_landing(csha, {"docs/plan/plan-long.md"})
             continue
-        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < latest else offset - 2]
+        offset = offset if offset < latest else offset - 2
+        resume = EXPECTED_KUI_PREREQ_ORDER.index("KUI-28") + 1
+        if resume <= offset < resume + 4:
+            expected = (
+                ("docs(plan): freeze R73 paired readiness review", docs, "c536d3429f09f439f2afd4bf67949ef384eb817a"),
+                ("docs(plan): synchronize R73 long plan index", {"docs/plan/plan-long.md"}, "31af420169305f20d1da57c9bf3b904d70974baa"),
+                ("docs(plan): freeze R75 paired readiness review", docs, "fa237825bfc2bcc14bcae17243098267d12fde92"),
+                ("docs(plan): synchronize R75 long plan index", {"docs/plan/plan-long.md"}, "0135c2d0b542ed35bdddbaec5ddb4ea511297904"),
+            )[offset - resume]
+            if subj != expected[0] or (expected[2] and csha != expected[2]):
+                sys.exit("unexpected repair governance history")
+            check_landing(csha, expected[1])
+            continue
+        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < resume else offset - 4]
+        if want_pid == "KUI-39" and (subj != "fix(web): KUI-39 deny collaboration access for missing documents" or csha != "4593dac9b57a2c1fc70908cca25bf6625fd85005"):
+            sys.exit("unexpected KUI-39 commit")
+        if want_pid == "KUI-40" and (subj != "docs(plan): KUI-40 seal rebuilt readiness candidates" or csha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e"):
+            sys.exit("unexpected KUI-40 commit")
+        if want_pid == "KUI-28" and csha != "00834e5a0e6563f31f64247cbf12d400f7b4f482":
+            sys.exit("original KUI-28 changed")
+        if want_pid == "KUI-39":
+            check_landing(csha, docs | {"apps/web/app/api/internal/collab/access/route.ts",
+                          "apps/web/tests/unit/collab-internal-access.test.ts", "docs/configuration.md"})
         if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
-        if want_pid == "KUI-28":
+        if want_pid in ("KUI-28", "KUI-40"):
             handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
             handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
             if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
-                sys.exit("KUI-28 must only change the exact three plan documents")
+                sys.exit("candidate must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
-    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-28") != bsha:
+    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-40") != bsha:
         sys.exit("megaui prereq history incomplete")
     return found
 
@@ -22624,7 +23272,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-37", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28", "KUI-39", "KUI-40",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -22634,6 +23282,8 @@ def outside_file_raw(raw_path, label, root, *, must_exist=True):
     p_in = Path(raw_path.strip())
     if not p_in.is_absolute():
         sys.exit(label + " must be absolute path: " + raw_path)
+    if p_in.is_symlink():
+        sys.exit(label + " must not be a symbolic link")
     p = p_in.resolve()
     if p.is_relative_to(root):
         sys.exit(label + " must reside outside repo cwd")
@@ -22722,7 +23372,7 @@ def exact_handoff(raw, digest_key):
             type(v) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", v) for v in images.values()) or len(set(images.values())) != 3:
         sys.exit("invalid handoff images")
     entries = data[commits]
-    if type(entries) is not dict or len(entries) != (34 if candidate else 24) or any(
+    if type(entries) is not dict or len(entries) != (36 if candidate else 24) or any(
             type(v) is not str or not re.fullmatch(r"[0-9a-f]{40}", v) for v in entries.values()) or len(set(entries.values())) != len(entries):
         sys.exit("invalid handoff commits")
     if candidate:
@@ -22747,20 +23397,33 @@ def load_and_verify_dep_kui_05_handoff(root):
     if re.fullmatch(r"[0-9a-f]{64}", env_bsha) is None:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 missing or invalid 64-hex: {env_bsha!r}")
     hp = outside_file_raw(os.environ.get("DEP_KUI_05_HANDOFF_FILE", ""), "DEP_KUI_05_HANDOFF_FILE", root)
-    data = exact_handoff(hp.read_bytes(), "handoff_bundle_sha256")
+    if hp.stat().st_mode & 0o777 != 0o400 or hp.parent.stat().st_mode & 0o077:
+        sys.exit("expected private read-only handoff")
+    if env_bsha != "f50f38a7ad6d4fcb0533c117050bca8d860590b8c16210f4321b562950380466":
+        sys.exit("KUI-40 candidate seal changed")
+    raw = hp.read_bytes()
+    data = exact_handoff(raw, "handoff_bundle_sha256")
+    fields = {"handoff_id", "megaui_plan_base", "megaui_compose_base_sha", "megaui_pull_policy",
+              "governance_commit", "images", "prereq_commits", "handoff_bundle_sha256"}
+    if not isinstance(data, dict) or set(data) != fields or data["governance_commit"] != "":
+        sys.exit("invalid candidate handoff fields")
+    if raw != (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"):
+        sys.exit("candidate handoff does not match the sealed JSON format")
     if data.get("handoff_id") != "DEP-KUI-05":
         sys.exit("handoff_id must equal DEP-KUI-05")
     if data.get("megaui_pull_policy") != "never":
         sys.exit("handoff megaui_pull_policy must equal never")
-    pbase = str(data.get("megaui_plan_base", "")).strip()
+    pbase = data["megaui_plan_base"]
+    if not isinstance(pbase, str):
+        sys.exit("invalid megaui_plan_base type")
     if re.fullmatch(r"[0-9a-f]{40}", pbase) is None or pbase == "0" * 40:
         sys.exit(f"invalid handoff megaui_plan_base: {pbase!r}")
-    bsha = str(data.get("megaui_compose_base_sha", "")).strip()
+    bsha = data["megaui_compose_base_sha"]
+    if not isinstance(bsha, str):
+        sys.exit("invalid megaui_compose_base_sha type")
     if re.fullmatch(r"[0-9a-f]{40}", bsha) is None or bsha == "0" * 40 or bsha == pbase:
         sys.exit(f"invalid handoff megaui_compose_base_sha: {bsha!r}")
-    gov_sha = str(data.get("governance_commit", "")).strip()
-    if gov_sha and (re.fullmatch(r"[0-9a-f]{40}", gov_sha) is None or gov_sha == "0" * 40 or gov_sha in (pbase, bsha)):
-        sys.exit(f"invalid handoff governance_commit: {gov_sha!r}")
+    gov_sha = data["governance_commit"]
     imgs = data.get("images")
     if not isinstance(imgs, dict) or set(imgs) != {"megaui", "megaui-collab", "megaui-db-init"}:
         sys.exit("handoff images must contain exact 3 megaui roles")
@@ -22771,19 +23434,19 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 34 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 36 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
             sys.exit(f"invalid/duplicate handoff prereq commit for {pid}: {csha!r}")
         seen_p.add(csha)
-    if pcommits["KUI-28"] != bsha:
-        sys.exit("handoff prereq_commits['KUI-28'] must equal megaui_compose_base_sha")
+    if bsha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e":
+        sys.exit("unexpected KUI-40 source")
+    if pcommits["KUI-40"] != bsha:
+        sys.exit("handoff prereq_commits['KUI-40'] must equal megaui_compose_base_sha")
     want_bundle = compute_dep_kui_05_bundle_sha(pbase, bsha, imgs, pcommits, gov_sha)
-    if str(data.get("handoff_bundle_sha256", "")).strip() != want_bundle:
+    if data["handoff_bundle_sha256"] != want_bundle:
         sys.exit("DEP_KUI_05_HANDOFF_FILE handoff_bundle_sha256 digest mismatch")
-    if env_bsha != "72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175":
-        sys.exit("original candidate seal changed")
     if want_bundle != env_bsha:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 mismatch: env={env_bsha} file={want_bundle}")
     return data, pbase, bsha, imgs, pcommits, want_bundle
@@ -22800,6 +23463,8 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
             sys.exit("megaui landing write set mismatch")
         return pp[0]
     docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    if gov_sha or pbase != "c554ad5f0580013973133568e9c1f1170f444a34":
+        sys.exit("unexpected candidate chain base or governance_commit")
     landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
     if gov_sha:
         if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
@@ -22814,7 +23479,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
     if subprocess.check_output(["libra", "merge-base", "--no-pager", pbase, bsha], cwd=str(megaui_repo), text=True).strip() != pbase:
         sys.exit(f"megaui plan_base {pbase} is not an ancestor of {bsha}")
     revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{pbase}..{bsha}"], cwd=str(megaui_repo), text=True).splitlines() if ln.strip()]
-    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 4 + (1 if gov_sha else 0)
+    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 8
     if len(revs) != exp_cnt or revs[-1] != bsha:
         sys.exit(f"megaui {pbase}..{bsha} commit count/tail mismatch: count={len(revs)} expected={exp_cnt}")
     found = {}
@@ -22867,18 +23532,40 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                     sys.exit("unexpected R65 paired review index")
                 check_landing(csha, {"docs/plan/plan-long.md"})
             continue
-        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < latest else offset - 2]
+        offset = offset if offset < latest else offset - 2
+        resume = EXPECTED_KUI_PREREQ_ORDER.index("KUI-28") + 1
+        if resume <= offset < resume + 4:
+            expected = (
+                ("docs(plan): freeze R73 paired readiness review", docs, "c536d3429f09f439f2afd4bf67949ef384eb817a"),
+                ("docs(plan): synchronize R73 long plan index", {"docs/plan/plan-long.md"}, "31af420169305f20d1da57c9bf3b904d70974baa"),
+                ("docs(plan): freeze R75 paired readiness review", docs, "fa237825bfc2bcc14bcae17243098267d12fde92"),
+                ("docs(plan): synchronize R75 long plan index", {"docs/plan/plan-long.md"}, "0135c2d0b542ed35bdddbaec5ddb4ea511297904"),
+            )[offset - resume]
+            if subj != expected[0] or (expected[2] and csha != expected[2]):
+                sys.exit("unexpected repair governance history")
+            check_landing(csha, expected[1])
+            continue
+        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < resume else offset - 4]
+        if want_pid == "KUI-39" and (subj != "fix(web): KUI-39 deny collaboration access for missing documents" or csha != "4593dac9b57a2c1fc70908cca25bf6625fd85005"):
+            sys.exit("unexpected KUI-39 commit")
+        if want_pid == "KUI-40" and (subj != "docs(plan): KUI-40 seal rebuilt readiness candidates" or csha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e"):
+            sys.exit("unexpected KUI-40 commit")
+        if want_pid == "KUI-28" and csha != "00834e5a0e6563f31f64247cbf12d400f7b4f482":
+            sys.exit("original KUI-28 changed")
+        if want_pid == "KUI-39":
+            check_landing(csha, docs | {"apps/web/app/api/internal/collab/access/route.ts",
+                          "apps/web/tests/unit/collab-internal-access.test.ts", "docs/configuration.md"})
         if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
-        if want_pid == "KUI-28":
+        if want_pid in ("KUI-28", "KUI-40"):
             handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
             handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
             if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
-                sys.exit("KUI-28 must only change the exact three plan documents")
+                sys.exit("candidate must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
-    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-28") != bsha:
+    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-40") != bsha:
         sys.exit("megaui prereq history incomplete")
     return found
 
@@ -22948,7 +23635,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-37", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28", "KUI-39", "KUI-40",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -22958,6 +23645,8 @@ def outside_file_raw(raw_path, label, root, *, must_exist=True):
     p_in = Path(raw_path.strip())
     if not p_in.is_absolute():
         sys.exit(label + " must be absolute path: " + raw_path)
+    if p_in.is_symlink():
+        sys.exit(label + " must not be a symbolic link")
     p = p_in.resolve()
     if p.is_relative_to(root):
         sys.exit(label + " must reside outside repo cwd")
@@ -23046,7 +23735,7 @@ def exact_handoff(raw, digest_key):
             type(v) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", v) for v in images.values()) or len(set(images.values())) != 3:
         sys.exit("invalid handoff images")
     entries = data[commits]
-    if type(entries) is not dict or len(entries) != (34 if candidate else 24) or any(
+    if type(entries) is not dict or len(entries) != (36 if candidate else 24) or any(
             type(v) is not str or not re.fullmatch(r"[0-9a-f]{40}", v) for v in entries.values()) or len(set(entries.values())) != len(entries):
         sys.exit("invalid handoff commits")
     if candidate:
@@ -23071,20 +23760,33 @@ def load_and_verify_dep_kui_05_handoff(root):
     if re.fullmatch(r"[0-9a-f]{64}", env_bsha) is None:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 missing or invalid 64-hex: {env_bsha!r}")
     hp = outside_file_raw(os.environ.get("DEP_KUI_05_HANDOFF_FILE", ""), "DEP_KUI_05_HANDOFF_FILE", root)
-    data = exact_handoff(hp.read_bytes(), "handoff_bundle_sha256")
+    if hp.stat().st_mode & 0o777 != 0o400 or hp.parent.stat().st_mode & 0o077:
+        sys.exit("expected private read-only handoff")
+    if env_bsha != "f50f38a7ad6d4fcb0533c117050bca8d860590b8c16210f4321b562950380466":
+        sys.exit("KUI-40 candidate seal changed")
+    raw = hp.read_bytes()
+    data = exact_handoff(raw, "handoff_bundle_sha256")
+    fields = {"handoff_id", "megaui_plan_base", "megaui_compose_base_sha", "megaui_pull_policy",
+              "governance_commit", "images", "prereq_commits", "handoff_bundle_sha256"}
+    if not isinstance(data, dict) or set(data) != fields or data["governance_commit"] != "":
+        sys.exit("invalid candidate handoff fields")
+    if raw != (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"):
+        sys.exit("candidate handoff does not match the sealed JSON format")
     if data.get("handoff_id") != "DEP-KUI-05":
         sys.exit("handoff_id must equal DEP-KUI-05")
     if data.get("megaui_pull_policy") != "never":
         sys.exit("handoff megaui_pull_policy must equal never")
-    pbase = str(data.get("megaui_plan_base", "")).strip()
+    pbase = data["megaui_plan_base"]
+    if not isinstance(pbase, str):
+        sys.exit("invalid megaui_plan_base type")
     if re.fullmatch(r"[0-9a-f]{40}", pbase) is None or pbase == "0" * 40:
         sys.exit(f"invalid handoff megaui_plan_base: {pbase!r}")
-    bsha = str(data.get("megaui_compose_base_sha", "")).strip()
+    bsha = data["megaui_compose_base_sha"]
+    if not isinstance(bsha, str):
+        sys.exit("invalid megaui_compose_base_sha type")
     if re.fullmatch(r"[0-9a-f]{40}", bsha) is None or bsha == "0" * 40 or bsha == pbase:
         sys.exit(f"invalid handoff megaui_compose_base_sha: {bsha!r}")
-    gov_sha = str(data.get("governance_commit", "")).strip()
-    if gov_sha and (re.fullmatch(r"[0-9a-f]{40}", gov_sha) is None or gov_sha == "0" * 40 or gov_sha in (pbase, bsha)):
-        sys.exit(f"invalid handoff governance_commit: {gov_sha!r}")
+    gov_sha = data["governance_commit"]
     imgs = data.get("images")
     if not isinstance(imgs, dict) or set(imgs) != {"megaui", "megaui-collab", "megaui-db-init"}:
         sys.exit("handoff images must contain exact 3 megaui roles")
@@ -23095,19 +23797,19 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 34 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 36 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
             sys.exit(f"invalid/duplicate handoff prereq commit for {pid}: {csha!r}")
         seen_p.add(csha)
-    if pcommits["KUI-28"] != bsha:
-        sys.exit("handoff prereq_commits['KUI-28'] must equal megaui_compose_base_sha")
+    if bsha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e":
+        sys.exit("unexpected KUI-40 source")
+    if pcommits["KUI-40"] != bsha:
+        sys.exit("handoff prereq_commits['KUI-40'] must equal megaui_compose_base_sha")
     want_bundle = compute_dep_kui_05_bundle_sha(pbase, bsha, imgs, pcommits, gov_sha)
-    if str(data.get("handoff_bundle_sha256", "")).strip() != want_bundle:
+    if data["handoff_bundle_sha256"] != want_bundle:
         sys.exit("DEP_KUI_05_HANDOFF_FILE handoff_bundle_sha256 digest mismatch")
-    if env_bsha != "72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175":
-        sys.exit("original candidate seal changed")
     if want_bundle != env_bsha:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 mismatch: env={env_bsha} file={want_bundle}")
     return data, pbase, bsha, imgs, pcommits, want_bundle
@@ -23124,6 +23826,8 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
             sys.exit("megaui landing write set mismatch")
         return pp[0]
     docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    if gov_sha or pbase != "c554ad5f0580013973133568e9c1f1170f444a34":
+        sys.exit("unexpected candidate chain base or governance_commit")
     landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
     if gov_sha:
         if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
@@ -23138,7 +23842,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
     if subprocess.check_output(["libra", "merge-base", "--no-pager", pbase, bsha], cwd=str(megaui_repo), text=True).strip() != pbase:
         sys.exit(f"megaui plan_base {pbase} is not an ancestor of {bsha}")
     revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{pbase}..{bsha}"], cwd=str(megaui_repo), text=True).splitlines() if ln.strip()]
-    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 4 + (1 if gov_sha else 0)
+    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 8
     if len(revs) != exp_cnt or revs[-1] != bsha:
         sys.exit(f"megaui {pbase}..{bsha} commit count/tail mismatch: count={len(revs)} expected={exp_cnt}")
     found = {}
@@ -23191,18 +23895,40 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                     sys.exit("unexpected R65 paired review index")
                 check_landing(csha, {"docs/plan/plan-long.md"})
             continue
-        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < latest else offset - 2]
+        offset = offset if offset < latest else offset - 2
+        resume = EXPECTED_KUI_PREREQ_ORDER.index("KUI-28") + 1
+        if resume <= offset < resume + 4:
+            expected = (
+                ("docs(plan): freeze R73 paired readiness review", docs, "c536d3429f09f439f2afd4bf67949ef384eb817a"),
+                ("docs(plan): synchronize R73 long plan index", {"docs/plan/plan-long.md"}, "31af420169305f20d1da57c9bf3b904d70974baa"),
+                ("docs(plan): freeze R75 paired readiness review", docs, "fa237825bfc2bcc14bcae17243098267d12fde92"),
+                ("docs(plan): synchronize R75 long plan index", {"docs/plan/plan-long.md"}, "0135c2d0b542ed35bdddbaec5ddb4ea511297904"),
+            )[offset - resume]
+            if subj != expected[0] or (expected[2] and csha != expected[2]):
+                sys.exit("unexpected repair governance history")
+            check_landing(csha, expected[1])
+            continue
+        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < resume else offset - 4]
+        if want_pid == "KUI-39" and (subj != "fix(web): KUI-39 deny collaboration access for missing documents" or csha != "4593dac9b57a2c1fc70908cca25bf6625fd85005"):
+            sys.exit("unexpected KUI-39 commit")
+        if want_pid == "KUI-40" and (subj != "docs(plan): KUI-40 seal rebuilt readiness candidates" or csha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e"):
+            sys.exit("unexpected KUI-40 commit")
+        if want_pid == "KUI-28" and csha != "00834e5a0e6563f31f64247cbf12d400f7b4f482":
+            sys.exit("original KUI-28 changed")
+        if want_pid == "KUI-39":
+            check_landing(csha, docs | {"apps/web/app/api/internal/collab/access/route.ts",
+                          "apps/web/tests/unit/collab-internal-access.test.ts", "docs/configuration.md"})
         if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
-        if want_pid == "KUI-28":
+        if want_pid in ("KUI-28", "KUI-40"):
             handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
             handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
             if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
-                sys.exit("KUI-28 must only change the exact three plan documents")
+                sys.exit("candidate must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
-    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-28") != bsha:
+    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-40") != bsha:
         sys.exit("megaui prereq history incomplete")
     return found
 
@@ -23750,7 +24476,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-37", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28", "KUI-39", "KUI-40",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -23760,6 +24486,8 @@ def outside_file_raw(raw_path, label, root, *, must_exist=True):
     p_in = Path(raw_path.strip())
     if not p_in.is_absolute():
         sys.exit(label + " must be absolute path: " + raw_path)
+    if p_in.is_symlink():
+        sys.exit(label + " must not be a symbolic link")
     p = p_in.resolve()
     if p.is_relative_to(root):
         sys.exit(label + " must reside outside repo cwd")
@@ -23848,7 +24576,7 @@ def exact_handoff(raw, digest_key):
             type(v) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", v) for v in images.values()) or len(set(images.values())) != 3:
         sys.exit("invalid handoff images")
     entries = data[commits]
-    if type(entries) is not dict or len(entries) != (34 if candidate else 24) or any(
+    if type(entries) is not dict or len(entries) != (36 if candidate else 24) or any(
             type(v) is not str or not re.fullmatch(r"[0-9a-f]{40}", v) for v in entries.values()) or len(set(entries.values())) != len(entries):
         sys.exit("invalid handoff commits")
     if candidate:
@@ -23873,20 +24601,33 @@ def load_and_verify_dep_kui_05_handoff(root):
     if re.fullmatch(r"[0-9a-f]{64}", env_bsha) is None:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 missing or invalid 64-hex: {env_bsha!r}")
     hp = outside_file_raw(os.environ.get("DEP_KUI_05_HANDOFF_FILE", ""), "DEP_KUI_05_HANDOFF_FILE", root)
-    data = exact_handoff(hp.read_bytes(), "handoff_bundle_sha256")
+    if hp.stat().st_mode & 0o777 != 0o400 or hp.parent.stat().st_mode & 0o077:
+        sys.exit("expected private read-only handoff")
+    if env_bsha != "f50f38a7ad6d4fcb0533c117050bca8d860590b8c16210f4321b562950380466":
+        sys.exit("KUI-40 candidate seal changed")
+    raw = hp.read_bytes()
+    data = exact_handoff(raw, "handoff_bundle_sha256")
+    fields = {"handoff_id", "megaui_plan_base", "megaui_compose_base_sha", "megaui_pull_policy",
+              "governance_commit", "images", "prereq_commits", "handoff_bundle_sha256"}
+    if not isinstance(data, dict) or set(data) != fields or data["governance_commit"] != "":
+        sys.exit("invalid candidate handoff fields")
+    if raw != (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"):
+        sys.exit("candidate handoff does not match the sealed JSON format")
     if data.get("handoff_id") != "DEP-KUI-05":
         sys.exit("handoff_id must equal DEP-KUI-05")
     if data.get("megaui_pull_policy") != "never":
         sys.exit("handoff megaui_pull_policy must equal never")
-    pbase = str(data.get("megaui_plan_base", "")).strip()
+    pbase = data["megaui_plan_base"]
+    if not isinstance(pbase, str):
+        sys.exit("invalid megaui_plan_base type")
     if re.fullmatch(r"[0-9a-f]{40}", pbase) is None or pbase == "0" * 40:
         sys.exit(f"invalid handoff megaui_plan_base: {pbase!r}")
-    bsha = str(data.get("megaui_compose_base_sha", "")).strip()
+    bsha = data["megaui_compose_base_sha"]
+    if not isinstance(bsha, str):
+        sys.exit("invalid megaui_compose_base_sha type")
     if re.fullmatch(r"[0-9a-f]{40}", bsha) is None or bsha == "0" * 40 or bsha == pbase:
         sys.exit(f"invalid handoff megaui_compose_base_sha: {bsha!r}")
-    gov_sha = str(data.get("governance_commit", "")).strip()
-    if gov_sha and (re.fullmatch(r"[0-9a-f]{40}", gov_sha) is None or gov_sha == "0" * 40 or gov_sha in (pbase, bsha)):
-        sys.exit(f"invalid handoff governance_commit: {gov_sha!r}")
+    gov_sha = data["governance_commit"]
     imgs = data.get("images")
     if not isinstance(imgs, dict) or set(imgs) != {"megaui", "megaui-collab", "megaui-db-init"}:
         sys.exit("handoff images must contain exact 3 megaui roles")
@@ -23897,19 +24638,19 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 34 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 36 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
             sys.exit(f"invalid/duplicate handoff prereq commit for {pid}: {csha!r}")
         seen_p.add(csha)
-    if pcommits["KUI-28"] != bsha:
-        sys.exit("handoff prereq_commits['KUI-28'] must equal megaui_compose_base_sha")
+    if bsha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e":
+        sys.exit("unexpected KUI-40 source")
+    if pcommits["KUI-40"] != bsha:
+        sys.exit("handoff prereq_commits['KUI-40'] must equal megaui_compose_base_sha")
     want_bundle = compute_dep_kui_05_bundle_sha(pbase, bsha, imgs, pcommits, gov_sha)
-    if str(data.get("handoff_bundle_sha256", "")).strip() != want_bundle:
+    if data["handoff_bundle_sha256"] != want_bundle:
         sys.exit("DEP_KUI_05_HANDOFF_FILE handoff_bundle_sha256 digest mismatch")
-    if env_bsha != "72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175":
-        sys.exit("original candidate seal changed")
     if want_bundle != env_bsha:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 mismatch: env={env_bsha} file={want_bundle}")
     return data, pbase, bsha, imgs, pcommits, want_bundle
@@ -23926,6 +24667,8 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
             sys.exit("megaui landing write set mismatch")
         return pp[0]
     docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    if gov_sha or pbase != "c554ad5f0580013973133568e9c1f1170f444a34":
+        sys.exit("unexpected candidate chain base or governance_commit")
     landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
     if gov_sha:
         if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
@@ -23940,7 +24683,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
     if subprocess.check_output(["libra", "merge-base", "--no-pager", pbase, bsha], cwd=str(megaui_repo), text=True).strip() != pbase:
         sys.exit(f"megaui plan_base {pbase} is not an ancestor of {bsha}")
     revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{pbase}..{bsha}"], cwd=str(megaui_repo), text=True).splitlines() if ln.strip()]
-    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 4 + (1 if gov_sha else 0)
+    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 8
     if len(revs) != exp_cnt or revs[-1] != bsha:
         sys.exit(f"megaui {pbase}..{bsha} commit count/tail mismatch: count={len(revs)} expected={exp_cnt}")
     found = {}
@@ -23993,18 +24736,40 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                     sys.exit("unexpected R65 paired review index")
                 check_landing(csha, {"docs/plan/plan-long.md"})
             continue
-        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < latest else offset - 2]
+        offset = offset if offset < latest else offset - 2
+        resume = EXPECTED_KUI_PREREQ_ORDER.index("KUI-28") + 1
+        if resume <= offset < resume + 4:
+            expected = (
+                ("docs(plan): freeze R73 paired readiness review", docs, "c536d3429f09f439f2afd4bf67949ef384eb817a"),
+                ("docs(plan): synchronize R73 long plan index", {"docs/plan/plan-long.md"}, "31af420169305f20d1da57c9bf3b904d70974baa"),
+                ("docs(plan): freeze R75 paired readiness review", docs, "fa237825bfc2bcc14bcae17243098267d12fde92"),
+                ("docs(plan): synchronize R75 long plan index", {"docs/plan/plan-long.md"}, "0135c2d0b542ed35bdddbaec5ddb4ea511297904"),
+            )[offset - resume]
+            if subj != expected[0] or (expected[2] and csha != expected[2]):
+                sys.exit("unexpected repair governance history")
+            check_landing(csha, expected[1])
+            continue
+        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < resume else offset - 4]
+        if want_pid == "KUI-39" and (subj != "fix(web): KUI-39 deny collaboration access for missing documents" or csha != "4593dac9b57a2c1fc70908cca25bf6625fd85005"):
+            sys.exit("unexpected KUI-39 commit")
+        if want_pid == "KUI-40" and (subj != "docs(plan): KUI-40 seal rebuilt readiness candidates" or csha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e"):
+            sys.exit("unexpected KUI-40 commit")
+        if want_pid == "KUI-28" and csha != "00834e5a0e6563f31f64247cbf12d400f7b4f482":
+            sys.exit("original KUI-28 changed")
+        if want_pid == "KUI-39":
+            check_landing(csha, docs | {"apps/web/app/api/internal/collab/access/route.ts",
+                          "apps/web/tests/unit/collab-internal-access.test.ts", "docs/configuration.md"})
         if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
-        if want_pid == "KUI-28":
+        if want_pid in ("KUI-28", "KUI-40"):
             handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
             handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
             if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
-                sys.exit("KUI-28 must only change the exact three plan documents")
+                sys.exit("candidate must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
-    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-28") != bsha:
+    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-40") != bsha:
         sys.exit("megaui prereq history incomplete")
     return found
 
@@ -24102,7 +24867,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-37", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28", "KUI-39", "KUI-40",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -24112,6 +24877,8 @@ def outside_file_raw(raw_path, label, root, *, must_exist=True):
     p_in = Path(raw_path.strip())
     if not p_in.is_absolute():
         sys.exit(label + " must be absolute path: " + raw_path)
+    if p_in.is_symlink():
+        sys.exit(label + " must not be a symbolic link")
     p = p_in.resolve()
     if p.is_relative_to(root):
         sys.exit(label + " must reside outside repo cwd")
@@ -24200,7 +24967,7 @@ def exact_handoff(raw, digest_key):
             type(v) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", v) for v in images.values()) or len(set(images.values())) != 3:
         sys.exit("invalid handoff images")
     entries = data[commits]
-    if type(entries) is not dict or len(entries) != (34 if candidate else 24) or any(
+    if type(entries) is not dict or len(entries) != (36 if candidate else 24) or any(
             type(v) is not str or not re.fullmatch(r"[0-9a-f]{40}", v) for v in entries.values()) or len(set(entries.values())) != len(entries):
         sys.exit("invalid handoff commits")
     if candidate:
@@ -24225,20 +24992,33 @@ def load_and_verify_dep_kui_05_handoff(root):
     if re.fullmatch(r"[0-9a-f]{64}", env_bsha) is None:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 missing or invalid 64-hex: {env_bsha!r}")
     hp = outside_file_raw(os.environ.get("DEP_KUI_05_HANDOFF_FILE", ""), "DEP_KUI_05_HANDOFF_FILE", root)
-    data = exact_handoff(hp.read_bytes(), "handoff_bundle_sha256")
+    if hp.stat().st_mode & 0o777 != 0o400 or hp.parent.stat().st_mode & 0o077:
+        sys.exit("expected private read-only handoff")
+    if env_bsha != "f50f38a7ad6d4fcb0533c117050bca8d860590b8c16210f4321b562950380466":
+        sys.exit("KUI-40 candidate seal changed")
+    raw = hp.read_bytes()
+    data = exact_handoff(raw, "handoff_bundle_sha256")
+    fields = {"handoff_id", "megaui_plan_base", "megaui_compose_base_sha", "megaui_pull_policy",
+              "governance_commit", "images", "prereq_commits", "handoff_bundle_sha256"}
+    if not isinstance(data, dict) or set(data) != fields or data["governance_commit"] != "":
+        sys.exit("invalid candidate handoff fields")
+    if raw != (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"):
+        sys.exit("candidate handoff does not match the sealed JSON format")
     if data.get("handoff_id") != "DEP-KUI-05":
         sys.exit("handoff_id must equal DEP-KUI-05")
     if data.get("megaui_pull_policy") != "never":
         sys.exit("handoff megaui_pull_policy must equal never")
-    pbase = str(data.get("megaui_plan_base", "")).strip()
+    pbase = data["megaui_plan_base"]
+    if not isinstance(pbase, str):
+        sys.exit("invalid megaui_plan_base type")
     if re.fullmatch(r"[0-9a-f]{40}", pbase) is None or pbase == "0" * 40:
         sys.exit(f"invalid handoff megaui_plan_base: {pbase!r}")
-    bsha = str(data.get("megaui_compose_base_sha", "")).strip()
+    bsha = data["megaui_compose_base_sha"]
+    if not isinstance(bsha, str):
+        sys.exit("invalid megaui_compose_base_sha type")
     if re.fullmatch(r"[0-9a-f]{40}", bsha) is None or bsha == "0" * 40 or bsha == pbase:
         sys.exit(f"invalid handoff megaui_compose_base_sha: {bsha!r}")
-    gov_sha = str(data.get("governance_commit", "")).strip()
-    if gov_sha and (re.fullmatch(r"[0-9a-f]{40}", gov_sha) is None or gov_sha == "0" * 40 or gov_sha in (pbase, bsha)):
-        sys.exit(f"invalid handoff governance_commit: {gov_sha!r}")
+    gov_sha = data["governance_commit"]
     imgs = data.get("images")
     if not isinstance(imgs, dict) or set(imgs) != {"megaui", "megaui-collab", "megaui-db-init"}:
         sys.exit("handoff images must contain exact 3 megaui roles")
@@ -24249,19 +25029,19 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 34 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 36 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
             sys.exit(f"invalid/duplicate handoff prereq commit for {pid}: {csha!r}")
         seen_p.add(csha)
-    if pcommits["KUI-28"] != bsha:
-        sys.exit("handoff prereq_commits['KUI-28'] must equal megaui_compose_base_sha")
+    if bsha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e":
+        sys.exit("unexpected KUI-40 source")
+    if pcommits["KUI-40"] != bsha:
+        sys.exit("handoff prereq_commits['KUI-40'] must equal megaui_compose_base_sha")
     want_bundle = compute_dep_kui_05_bundle_sha(pbase, bsha, imgs, pcommits, gov_sha)
-    if str(data.get("handoff_bundle_sha256", "")).strip() != want_bundle:
+    if data["handoff_bundle_sha256"] != want_bundle:
         sys.exit("DEP_KUI_05_HANDOFF_FILE handoff_bundle_sha256 digest mismatch")
-    if env_bsha != "72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175":
-        sys.exit("original candidate seal changed")
     if want_bundle != env_bsha:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 mismatch: env={env_bsha} file={want_bundle}")
     return data, pbase, bsha, imgs, pcommits, want_bundle
@@ -24278,6 +25058,8 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
             sys.exit("megaui landing write set mismatch")
         return pp[0]
     docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    if gov_sha or pbase != "c554ad5f0580013973133568e9c1f1170f444a34":
+        sys.exit("unexpected candidate chain base or governance_commit")
     landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
     if gov_sha:
         if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
@@ -24292,7 +25074,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
     if subprocess.check_output(["libra", "merge-base", "--no-pager", pbase, bsha], cwd=str(megaui_repo), text=True).strip() != pbase:
         sys.exit(f"megaui plan_base {pbase} is not an ancestor of {bsha}")
     revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{pbase}..{bsha}"], cwd=str(megaui_repo), text=True).splitlines() if ln.strip()]
-    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 4 + (1 if gov_sha else 0)
+    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 8
     if len(revs) != exp_cnt or revs[-1] != bsha:
         sys.exit(f"megaui {pbase}..{bsha} commit count/tail mismatch: count={len(revs)} expected={exp_cnt}")
     found = {}
@@ -24345,18 +25127,40 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                     sys.exit("unexpected R65 paired review index")
                 check_landing(csha, {"docs/plan/plan-long.md"})
             continue
-        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < latest else offset - 2]
+        offset = offset if offset < latest else offset - 2
+        resume = EXPECTED_KUI_PREREQ_ORDER.index("KUI-28") + 1
+        if resume <= offset < resume + 4:
+            expected = (
+                ("docs(plan): freeze R73 paired readiness review", docs, "c536d3429f09f439f2afd4bf67949ef384eb817a"),
+                ("docs(plan): synchronize R73 long plan index", {"docs/plan/plan-long.md"}, "31af420169305f20d1da57c9bf3b904d70974baa"),
+                ("docs(plan): freeze R75 paired readiness review", docs, "fa237825bfc2bcc14bcae17243098267d12fde92"),
+                ("docs(plan): synchronize R75 long plan index", {"docs/plan/plan-long.md"}, "0135c2d0b542ed35bdddbaec5ddb4ea511297904"),
+            )[offset - resume]
+            if subj != expected[0] or (expected[2] and csha != expected[2]):
+                sys.exit("unexpected repair governance history")
+            check_landing(csha, expected[1])
+            continue
+        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < resume else offset - 4]
+        if want_pid == "KUI-39" and (subj != "fix(web): KUI-39 deny collaboration access for missing documents" or csha != "4593dac9b57a2c1fc70908cca25bf6625fd85005"):
+            sys.exit("unexpected KUI-39 commit")
+        if want_pid == "KUI-40" and (subj != "docs(plan): KUI-40 seal rebuilt readiness candidates" or csha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e"):
+            sys.exit("unexpected KUI-40 commit")
+        if want_pid == "KUI-28" and csha != "00834e5a0e6563f31f64247cbf12d400f7b4f482":
+            sys.exit("original KUI-28 changed")
+        if want_pid == "KUI-39":
+            check_landing(csha, docs | {"apps/web/app/api/internal/collab/access/route.ts",
+                          "apps/web/tests/unit/collab-internal-access.test.ts", "docs/configuration.md"})
         if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
-        if want_pid == "KUI-28":
+        if want_pid in ("KUI-28", "KUI-40"):
             handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
             handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
             if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
-                sys.exit("KUI-28 must only change the exact three plan documents")
+                sys.exit("candidate must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
-    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-28") != bsha:
+    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-40") != bsha:
         sys.exit("megaui prereq history incomplete")
     return found
 
@@ -24441,7 +25245,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-37", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28", "KUI-39", "KUI-40",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -24451,6 +25255,8 @@ def outside_file_raw(raw_path, label, root, *, must_exist=True):
     p_in = Path(raw_path.strip())
     if not p_in.is_absolute():
         sys.exit(label + " must be absolute path: " + raw_path)
+    if p_in.is_symlink():
+        sys.exit(label + " must not be a symbolic link")
     p = p_in.resolve()
     if p.is_relative_to(root):
         sys.exit(label + " must reside outside repo cwd")
@@ -24539,7 +25345,7 @@ def exact_handoff(raw, digest_key):
             type(v) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", v) for v in images.values()) or len(set(images.values())) != 3:
         sys.exit("invalid handoff images")
     entries = data[commits]
-    if type(entries) is not dict or len(entries) != (34 if candidate else 24) or any(
+    if type(entries) is not dict or len(entries) != (36 if candidate else 24) or any(
             type(v) is not str or not re.fullmatch(r"[0-9a-f]{40}", v) for v in entries.values()) or len(set(entries.values())) != len(entries):
         sys.exit("invalid handoff commits")
     if candidate:
@@ -24564,20 +25370,33 @@ def load_and_verify_dep_kui_05_handoff(root):
     if re.fullmatch(r"[0-9a-f]{64}", env_bsha) is None:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 missing or invalid 64-hex: {env_bsha!r}")
     hp = outside_file_raw(os.environ.get("DEP_KUI_05_HANDOFF_FILE", ""), "DEP_KUI_05_HANDOFF_FILE", root)
-    data = exact_handoff(hp.read_bytes(), "handoff_bundle_sha256")
+    if hp.stat().st_mode & 0o777 != 0o400 or hp.parent.stat().st_mode & 0o077:
+        sys.exit("expected private read-only handoff")
+    if env_bsha != "f50f38a7ad6d4fcb0533c117050bca8d860590b8c16210f4321b562950380466":
+        sys.exit("KUI-40 candidate seal changed")
+    raw = hp.read_bytes()
+    data = exact_handoff(raw, "handoff_bundle_sha256")
+    fields = {"handoff_id", "megaui_plan_base", "megaui_compose_base_sha", "megaui_pull_policy",
+              "governance_commit", "images", "prereq_commits", "handoff_bundle_sha256"}
+    if not isinstance(data, dict) or set(data) != fields or data["governance_commit"] != "":
+        sys.exit("invalid candidate handoff fields")
+    if raw != (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"):
+        sys.exit("candidate handoff does not match the sealed JSON format")
     if data.get("handoff_id") != "DEP-KUI-05":
         sys.exit("handoff_id must equal DEP-KUI-05")
     if data.get("megaui_pull_policy") != "never":
         sys.exit("handoff megaui_pull_policy must equal never")
-    pbase = str(data.get("megaui_plan_base", "")).strip()
+    pbase = data["megaui_plan_base"]
+    if not isinstance(pbase, str):
+        sys.exit("invalid megaui_plan_base type")
     if re.fullmatch(r"[0-9a-f]{40}", pbase) is None or pbase == "0" * 40:
         sys.exit(f"invalid handoff megaui_plan_base: {pbase!r}")
-    bsha = str(data.get("megaui_compose_base_sha", "")).strip()
+    bsha = data["megaui_compose_base_sha"]
+    if not isinstance(bsha, str):
+        sys.exit("invalid megaui_compose_base_sha type")
     if re.fullmatch(r"[0-9a-f]{40}", bsha) is None or bsha == "0" * 40 or bsha == pbase:
         sys.exit(f"invalid handoff megaui_compose_base_sha: {bsha!r}")
-    gov_sha = str(data.get("governance_commit", "")).strip()
-    if gov_sha and (re.fullmatch(r"[0-9a-f]{40}", gov_sha) is None or gov_sha == "0" * 40 or gov_sha in (pbase, bsha)):
-        sys.exit(f"invalid handoff governance_commit: {gov_sha!r}")
+    gov_sha = data["governance_commit"]
     imgs = data.get("images")
     if not isinstance(imgs, dict) or set(imgs) != {"megaui", "megaui-collab", "megaui-db-init"}:
         sys.exit("handoff images must contain exact 3 megaui roles")
@@ -24588,19 +25407,19 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 34 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 36 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
             sys.exit(f"invalid/duplicate handoff prereq commit for {pid}: {csha!r}")
         seen_p.add(csha)
-    if pcommits["KUI-28"] != bsha:
-        sys.exit("handoff prereq_commits['KUI-28'] must equal megaui_compose_base_sha")
+    if bsha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e":
+        sys.exit("unexpected KUI-40 source")
+    if pcommits["KUI-40"] != bsha:
+        sys.exit("handoff prereq_commits['KUI-40'] must equal megaui_compose_base_sha")
     want_bundle = compute_dep_kui_05_bundle_sha(pbase, bsha, imgs, pcommits, gov_sha)
-    if str(data.get("handoff_bundle_sha256", "")).strip() != want_bundle:
+    if data["handoff_bundle_sha256"] != want_bundle:
         sys.exit("DEP_KUI_05_HANDOFF_FILE handoff_bundle_sha256 digest mismatch")
-    if env_bsha != "72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175":
-        sys.exit("original candidate seal changed")
     if want_bundle != env_bsha:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 mismatch: env={env_bsha} file={want_bundle}")
     return data, pbase, bsha, imgs, pcommits, want_bundle
@@ -24617,6 +25436,8 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
             sys.exit("megaui landing write set mismatch")
         return pp[0]
     docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    if gov_sha or pbase != "c554ad5f0580013973133568e9c1f1170f444a34":
+        sys.exit("unexpected candidate chain base or governance_commit")
     landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
     if gov_sha:
         if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
@@ -24631,7 +25452,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
     if subprocess.check_output(["libra", "merge-base", "--no-pager", pbase, bsha], cwd=str(megaui_repo), text=True).strip() != pbase:
         sys.exit(f"megaui plan_base {pbase} is not an ancestor of {bsha}")
     revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{pbase}..{bsha}"], cwd=str(megaui_repo), text=True).splitlines() if ln.strip()]
-    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 4 + (1 if gov_sha else 0)
+    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 8
     if len(revs) != exp_cnt or revs[-1] != bsha:
         sys.exit(f"megaui {pbase}..{bsha} commit count/tail mismatch: count={len(revs)} expected={exp_cnt}")
     found = {}
@@ -24684,18 +25505,40 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                     sys.exit("unexpected R65 paired review index")
                 check_landing(csha, {"docs/plan/plan-long.md"})
             continue
-        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < latest else offset - 2]
+        offset = offset if offset < latest else offset - 2
+        resume = EXPECTED_KUI_PREREQ_ORDER.index("KUI-28") + 1
+        if resume <= offset < resume + 4:
+            expected = (
+                ("docs(plan): freeze R73 paired readiness review", docs, "c536d3429f09f439f2afd4bf67949ef384eb817a"),
+                ("docs(plan): synchronize R73 long plan index", {"docs/plan/plan-long.md"}, "31af420169305f20d1da57c9bf3b904d70974baa"),
+                ("docs(plan): freeze R75 paired readiness review", docs, "fa237825bfc2bcc14bcae17243098267d12fde92"),
+                ("docs(plan): synchronize R75 long plan index", {"docs/plan/plan-long.md"}, "0135c2d0b542ed35bdddbaec5ddb4ea511297904"),
+            )[offset - resume]
+            if subj != expected[0] or (expected[2] and csha != expected[2]):
+                sys.exit("unexpected repair governance history")
+            check_landing(csha, expected[1])
+            continue
+        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < resume else offset - 4]
+        if want_pid == "KUI-39" and (subj != "fix(web): KUI-39 deny collaboration access for missing documents" or csha != "4593dac9b57a2c1fc70908cca25bf6625fd85005"):
+            sys.exit("unexpected KUI-39 commit")
+        if want_pid == "KUI-40" and (subj != "docs(plan): KUI-40 seal rebuilt readiness candidates" or csha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e"):
+            sys.exit("unexpected KUI-40 commit")
+        if want_pid == "KUI-28" and csha != "00834e5a0e6563f31f64247cbf12d400f7b4f482":
+            sys.exit("original KUI-28 changed")
+        if want_pid == "KUI-39":
+            check_landing(csha, docs | {"apps/web/app/api/internal/collab/access/route.ts",
+                          "apps/web/tests/unit/collab-internal-access.test.ts", "docs/configuration.md"})
         if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
-        if want_pid == "KUI-28":
+        if want_pid in ("KUI-28", "KUI-40"):
             handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
             handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
             if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
-                sys.exit("KUI-28 must only change the exact three plan documents")
+                sys.exit("candidate must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
-    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-28") != bsha:
+    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-40") != bsha:
         sys.exit("megaui prereq history incomplete")
     return found
 
@@ -25242,7 +26085,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-37", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28", "KUI-39", "KUI-40",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -25252,6 +26095,8 @@ def outside_file_raw(raw_path, label, root, *, must_exist=True):
     p_in = Path(raw_path.strip())
     if not p_in.is_absolute():
         sys.exit(label + " must be absolute path: " + raw_path)
+    if p_in.is_symlink():
+        sys.exit(label + " must not be a symbolic link")
     p = p_in.resolve()
     if p.is_relative_to(root):
         sys.exit(label + " must reside outside repo cwd")
@@ -25340,7 +26185,7 @@ def exact_handoff(raw, digest_key):
             type(v) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", v) for v in images.values()) or len(set(images.values())) != 3:
         sys.exit("invalid handoff images")
     entries = data[commits]
-    if type(entries) is not dict or len(entries) != (34 if candidate else 24) or any(
+    if type(entries) is not dict or len(entries) != (36 if candidate else 24) or any(
             type(v) is not str or not re.fullmatch(r"[0-9a-f]{40}", v) for v in entries.values()) or len(set(entries.values())) != len(entries):
         sys.exit("invalid handoff commits")
     if candidate:
@@ -25365,20 +26210,33 @@ def load_and_verify_dep_kui_05_handoff(root):
     if re.fullmatch(r"[0-9a-f]{64}", env_bsha) is None:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 missing or invalid 64-hex: {env_bsha!r}")
     hp = outside_file_raw(os.environ.get("DEP_KUI_05_HANDOFF_FILE", ""), "DEP_KUI_05_HANDOFF_FILE", root)
-    data = exact_handoff(hp.read_bytes(), "handoff_bundle_sha256")
+    if hp.stat().st_mode & 0o777 != 0o400 or hp.parent.stat().st_mode & 0o077:
+        sys.exit("expected private read-only handoff")
+    if env_bsha != "f50f38a7ad6d4fcb0533c117050bca8d860590b8c16210f4321b562950380466":
+        sys.exit("KUI-40 candidate seal changed")
+    raw = hp.read_bytes()
+    data = exact_handoff(raw, "handoff_bundle_sha256")
+    fields = {"handoff_id", "megaui_plan_base", "megaui_compose_base_sha", "megaui_pull_policy",
+              "governance_commit", "images", "prereq_commits", "handoff_bundle_sha256"}
+    if not isinstance(data, dict) or set(data) != fields or data["governance_commit"] != "":
+        sys.exit("invalid candidate handoff fields")
+    if raw != (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"):
+        sys.exit("candidate handoff does not match the sealed JSON format")
     if data.get("handoff_id") != "DEP-KUI-05":
         sys.exit("handoff_id must equal DEP-KUI-05")
     if data.get("megaui_pull_policy") != "never":
         sys.exit("handoff megaui_pull_policy must equal never")
-    pbase = str(data.get("megaui_plan_base", "")).strip()
+    pbase = data["megaui_plan_base"]
+    if not isinstance(pbase, str):
+        sys.exit("invalid megaui_plan_base type")
     if re.fullmatch(r"[0-9a-f]{40}", pbase) is None or pbase == "0" * 40:
         sys.exit(f"invalid handoff megaui_plan_base: {pbase!r}")
-    bsha = str(data.get("megaui_compose_base_sha", "")).strip()
+    bsha = data["megaui_compose_base_sha"]
+    if not isinstance(bsha, str):
+        sys.exit("invalid megaui_compose_base_sha type")
     if re.fullmatch(r"[0-9a-f]{40}", bsha) is None or bsha == "0" * 40 or bsha == pbase:
         sys.exit(f"invalid handoff megaui_compose_base_sha: {bsha!r}")
-    gov_sha = str(data.get("governance_commit", "")).strip()
-    if gov_sha and (re.fullmatch(r"[0-9a-f]{40}", gov_sha) is None or gov_sha == "0" * 40 or gov_sha in (pbase, bsha)):
-        sys.exit(f"invalid handoff governance_commit: {gov_sha!r}")
+    gov_sha = data["governance_commit"]
     imgs = data.get("images")
     if not isinstance(imgs, dict) or set(imgs) != {"megaui", "megaui-collab", "megaui-db-init"}:
         sys.exit("handoff images must contain exact 3 megaui roles")
@@ -25389,19 +26247,19 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 34 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 36 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
             sys.exit(f"invalid/duplicate handoff prereq commit for {pid}: {csha!r}")
         seen_p.add(csha)
-    if pcommits["KUI-28"] != bsha:
-        sys.exit("handoff prereq_commits['KUI-28'] must equal megaui_compose_base_sha")
+    if bsha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e":
+        sys.exit("unexpected KUI-40 source")
+    if pcommits["KUI-40"] != bsha:
+        sys.exit("handoff prereq_commits['KUI-40'] must equal megaui_compose_base_sha")
     want_bundle = compute_dep_kui_05_bundle_sha(pbase, bsha, imgs, pcommits, gov_sha)
-    if str(data.get("handoff_bundle_sha256", "")).strip() != want_bundle:
+    if data["handoff_bundle_sha256"] != want_bundle:
         sys.exit("DEP_KUI_05_HANDOFF_FILE handoff_bundle_sha256 digest mismatch")
-    if env_bsha != "72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175":
-        sys.exit("original candidate seal changed")
     if want_bundle != env_bsha:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 mismatch: env={env_bsha} file={want_bundle}")
     return data, pbase, bsha, imgs, pcommits, want_bundle
@@ -25418,6 +26276,8 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
             sys.exit("megaui landing write set mismatch")
         return pp[0]
     docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    if gov_sha or pbase != "c554ad5f0580013973133568e9c1f1170f444a34":
+        sys.exit("unexpected candidate chain base or governance_commit")
     landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
     if gov_sha:
         if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
@@ -25432,7 +26292,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
     if subprocess.check_output(["libra", "merge-base", "--no-pager", pbase, bsha], cwd=str(megaui_repo), text=True).strip() != pbase:
         sys.exit(f"megaui plan_base {pbase} is not an ancestor of {bsha}")
     revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{pbase}..{bsha}"], cwd=str(megaui_repo), text=True).splitlines() if ln.strip()]
-    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 4 + (1 if gov_sha else 0)
+    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 8
     if len(revs) != exp_cnt or revs[-1] != bsha:
         sys.exit(f"megaui {pbase}..{bsha} commit count/tail mismatch: count={len(revs)} expected={exp_cnt}")
     found = {}
@@ -25485,18 +26345,40 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                     sys.exit("unexpected R65 paired review index")
                 check_landing(csha, {"docs/plan/plan-long.md"})
             continue
-        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < latest else offset - 2]
+        offset = offset if offset < latest else offset - 2
+        resume = EXPECTED_KUI_PREREQ_ORDER.index("KUI-28") + 1
+        if resume <= offset < resume + 4:
+            expected = (
+                ("docs(plan): freeze R73 paired readiness review", docs, "c536d3429f09f439f2afd4bf67949ef384eb817a"),
+                ("docs(plan): synchronize R73 long plan index", {"docs/plan/plan-long.md"}, "31af420169305f20d1da57c9bf3b904d70974baa"),
+                ("docs(plan): freeze R75 paired readiness review", docs, "fa237825bfc2bcc14bcae17243098267d12fde92"),
+                ("docs(plan): synchronize R75 long plan index", {"docs/plan/plan-long.md"}, "0135c2d0b542ed35bdddbaec5ddb4ea511297904"),
+            )[offset - resume]
+            if subj != expected[0] or (expected[2] and csha != expected[2]):
+                sys.exit("unexpected repair governance history")
+            check_landing(csha, expected[1])
+            continue
+        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < resume else offset - 4]
+        if want_pid == "KUI-39" and (subj != "fix(web): KUI-39 deny collaboration access for missing documents" or csha != "4593dac9b57a2c1fc70908cca25bf6625fd85005"):
+            sys.exit("unexpected KUI-39 commit")
+        if want_pid == "KUI-40" and (subj != "docs(plan): KUI-40 seal rebuilt readiness candidates" or csha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e"):
+            sys.exit("unexpected KUI-40 commit")
+        if want_pid == "KUI-28" and csha != "00834e5a0e6563f31f64247cbf12d400f7b4f482":
+            sys.exit("original KUI-28 changed")
+        if want_pid == "KUI-39":
+            check_landing(csha, docs | {"apps/web/app/api/internal/collab/access/route.ts",
+                          "apps/web/tests/unit/collab-internal-access.test.ts", "docs/configuration.md"})
         if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
-        if want_pid == "KUI-28":
+        if want_pid in ("KUI-28", "KUI-40"):
             handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
             handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
             if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
-                sys.exit("KUI-28 must only change the exact three plan documents")
+                sys.exit("candidate must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
-    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-28") != bsha:
+    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-40") != bsha:
         sys.exit("megaui prereq history incomplete")
     return found
 
@@ -25594,7 +26476,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-37", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28", "KUI-39", "KUI-40",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -25604,6 +26486,8 @@ def outside_file_raw(raw_path, label, root, *, must_exist=True):
     p_in = Path(raw_path.strip())
     if not p_in.is_absolute():
         sys.exit(label + " must be absolute path: " + raw_path)
+    if p_in.is_symlink():
+        sys.exit(label + " must not be a symbolic link")
     p = p_in.resolve()
     if p.is_relative_to(root):
         sys.exit(label + " must reside outside repo cwd")
@@ -25692,7 +26576,7 @@ def exact_handoff(raw, digest_key):
             type(v) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", v) for v in images.values()) or len(set(images.values())) != 3:
         sys.exit("invalid handoff images")
     entries = data[commits]
-    if type(entries) is not dict or len(entries) != (34 if candidate else 24) or any(
+    if type(entries) is not dict or len(entries) != (36 if candidate else 24) or any(
             type(v) is not str or not re.fullmatch(r"[0-9a-f]{40}", v) for v in entries.values()) or len(set(entries.values())) != len(entries):
         sys.exit("invalid handoff commits")
     if candidate:
@@ -25717,20 +26601,33 @@ def load_and_verify_dep_kui_05_handoff(root):
     if re.fullmatch(r"[0-9a-f]{64}", env_bsha) is None:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 missing or invalid 64-hex: {env_bsha!r}")
     hp = outside_file_raw(os.environ.get("DEP_KUI_05_HANDOFF_FILE", ""), "DEP_KUI_05_HANDOFF_FILE", root)
-    data = exact_handoff(hp.read_bytes(), "handoff_bundle_sha256")
+    if hp.stat().st_mode & 0o777 != 0o400 or hp.parent.stat().st_mode & 0o077:
+        sys.exit("expected private read-only handoff")
+    if env_bsha != "f50f38a7ad6d4fcb0533c117050bca8d860590b8c16210f4321b562950380466":
+        sys.exit("KUI-40 candidate seal changed")
+    raw = hp.read_bytes()
+    data = exact_handoff(raw, "handoff_bundle_sha256")
+    fields = {"handoff_id", "megaui_plan_base", "megaui_compose_base_sha", "megaui_pull_policy",
+              "governance_commit", "images", "prereq_commits", "handoff_bundle_sha256"}
+    if not isinstance(data, dict) or set(data) != fields or data["governance_commit"] != "":
+        sys.exit("invalid candidate handoff fields")
+    if raw != (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"):
+        sys.exit("candidate handoff does not match the sealed JSON format")
     if data.get("handoff_id") != "DEP-KUI-05":
         sys.exit("handoff_id must equal DEP-KUI-05")
     if data.get("megaui_pull_policy") != "never":
         sys.exit("handoff megaui_pull_policy must equal never")
-    pbase = str(data.get("megaui_plan_base", "")).strip()
+    pbase = data["megaui_plan_base"]
+    if not isinstance(pbase, str):
+        sys.exit("invalid megaui_plan_base type")
     if re.fullmatch(r"[0-9a-f]{40}", pbase) is None or pbase == "0" * 40:
         sys.exit(f"invalid handoff megaui_plan_base: {pbase!r}")
-    bsha = str(data.get("megaui_compose_base_sha", "")).strip()
+    bsha = data["megaui_compose_base_sha"]
+    if not isinstance(bsha, str):
+        sys.exit("invalid megaui_compose_base_sha type")
     if re.fullmatch(r"[0-9a-f]{40}", bsha) is None or bsha == "0" * 40 or bsha == pbase:
         sys.exit(f"invalid handoff megaui_compose_base_sha: {bsha!r}")
-    gov_sha = str(data.get("governance_commit", "")).strip()
-    if gov_sha and (re.fullmatch(r"[0-9a-f]{40}", gov_sha) is None or gov_sha == "0" * 40 or gov_sha in (pbase, bsha)):
-        sys.exit(f"invalid handoff governance_commit: {gov_sha!r}")
+    gov_sha = data["governance_commit"]
     imgs = data.get("images")
     if not isinstance(imgs, dict) or set(imgs) != {"megaui", "megaui-collab", "megaui-db-init"}:
         sys.exit("handoff images must contain exact 3 megaui roles")
@@ -25741,19 +26638,19 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 34 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 36 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
             sys.exit(f"invalid/duplicate handoff prereq commit for {pid}: {csha!r}")
         seen_p.add(csha)
-    if pcommits["KUI-28"] != bsha:
-        sys.exit("handoff prereq_commits['KUI-28'] must equal megaui_compose_base_sha")
+    if bsha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e":
+        sys.exit("unexpected KUI-40 source")
+    if pcommits["KUI-40"] != bsha:
+        sys.exit("handoff prereq_commits['KUI-40'] must equal megaui_compose_base_sha")
     want_bundle = compute_dep_kui_05_bundle_sha(pbase, bsha, imgs, pcommits, gov_sha)
-    if str(data.get("handoff_bundle_sha256", "")).strip() != want_bundle:
+    if data["handoff_bundle_sha256"] != want_bundle:
         sys.exit("DEP_KUI_05_HANDOFF_FILE handoff_bundle_sha256 digest mismatch")
-    if env_bsha != "72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175":
-        sys.exit("original candidate seal changed")
     if want_bundle != env_bsha:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 mismatch: env={env_bsha} file={want_bundle}")
     return data, pbase, bsha, imgs, pcommits, want_bundle
@@ -25770,6 +26667,8 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
             sys.exit("megaui landing write set mismatch")
         return pp[0]
     docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    if gov_sha or pbase != "c554ad5f0580013973133568e9c1f1170f444a34":
+        sys.exit("unexpected candidate chain base or governance_commit")
     landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
     if gov_sha:
         if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
@@ -25784,7 +26683,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
     if subprocess.check_output(["libra", "merge-base", "--no-pager", pbase, bsha], cwd=str(megaui_repo), text=True).strip() != pbase:
         sys.exit(f"megaui plan_base {pbase} is not an ancestor of {bsha}")
     revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{pbase}..{bsha}"], cwd=str(megaui_repo), text=True).splitlines() if ln.strip()]
-    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 4 + (1 if gov_sha else 0)
+    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 8
     if len(revs) != exp_cnt or revs[-1] != bsha:
         sys.exit(f"megaui {pbase}..{bsha} commit count/tail mismatch: count={len(revs)} expected={exp_cnt}")
     found = {}
@@ -25837,18 +26736,40 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                     sys.exit("unexpected R65 paired review index")
                 check_landing(csha, {"docs/plan/plan-long.md"})
             continue
-        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < latest else offset - 2]
+        offset = offset if offset < latest else offset - 2
+        resume = EXPECTED_KUI_PREREQ_ORDER.index("KUI-28") + 1
+        if resume <= offset < resume + 4:
+            expected = (
+                ("docs(plan): freeze R73 paired readiness review", docs, "c536d3429f09f439f2afd4bf67949ef384eb817a"),
+                ("docs(plan): synchronize R73 long plan index", {"docs/plan/plan-long.md"}, "31af420169305f20d1da57c9bf3b904d70974baa"),
+                ("docs(plan): freeze R75 paired readiness review", docs, "fa237825bfc2bcc14bcae17243098267d12fde92"),
+                ("docs(plan): synchronize R75 long plan index", {"docs/plan/plan-long.md"}, "0135c2d0b542ed35bdddbaec5ddb4ea511297904"),
+            )[offset - resume]
+            if subj != expected[0] or (expected[2] and csha != expected[2]):
+                sys.exit("unexpected repair governance history")
+            check_landing(csha, expected[1])
+            continue
+        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < resume else offset - 4]
+        if want_pid == "KUI-39" and (subj != "fix(web): KUI-39 deny collaboration access for missing documents" or csha != "4593dac9b57a2c1fc70908cca25bf6625fd85005"):
+            sys.exit("unexpected KUI-39 commit")
+        if want_pid == "KUI-40" and (subj != "docs(plan): KUI-40 seal rebuilt readiness candidates" or csha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e"):
+            sys.exit("unexpected KUI-40 commit")
+        if want_pid == "KUI-28" and csha != "00834e5a0e6563f31f64247cbf12d400f7b4f482":
+            sys.exit("original KUI-28 changed")
+        if want_pid == "KUI-39":
+            check_landing(csha, docs | {"apps/web/app/api/internal/collab/access/route.ts",
+                          "apps/web/tests/unit/collab-internal-access.test.ts", "docs/configuration.md"})
         if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
-        if want_pid == "KUI-28":
+        if want_pid in ("KUI-28", "KUI-40"):
             handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
             handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
             if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
-                sys.exit("KUI-28 must only change the exact three plan documents")
+                sys.exit("candidate must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
-    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-28") != bsha:
+    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-40") != bsha:
         sys.exit("megaui prereq history incomplete")
     return found
 
@@ -25939,7 +26860,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-37", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28", "KUI-39", "KUI-40",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -25949,6 +26870,8 @@ def outside_file_raw(raw_path, label, root, *, must_exist=True):
     p_in = Path(raw_path.strip())
     if not p_in.is_absolute():
         sys.exit(label + " must be absolute path: " + raw_path)
+    if p_in.is_symlink():
+        sys.exit(label + " must not be a symbolic link")
     p = p_in.resolve()
     if p.is_relative_to(root):
         sys.exit(label + " must reside outside repo cwd")
@@ -26037,7 +26960,7 @@ def exact_handoff(raw, digest_key):
             type(v) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", v) for v in images.values()) or len(set(images.values())) != 3:
         sys.exit("invalid handoff images")
     entries = data[commits]
-    if type(entries) is not dict or len(entries) != (34 if candidate else 24) or any(
+    if type(entries) is not dict or len(entries) != (36 if candidate else 24) or any(
             type(v) is not str or not re.fullmatch(r"[0-9a-f]{40}", v) for v in entries.values()) or len(set(entries.values())) != len(entries):
         sys.exit("invalid handoff commits")
     if candidate:
@@ -26062,20 +26985,33 @@ def load_and_verify_dep_kui_05_handoff(root):
     if re.fullmatch(r"[0-9a-f]{64}", env_bsha) is None:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 missing or invalid 64-hex: {env_bsha!r}")
     hp = outside_file_raw(os.environ.get("DEP_KUI_05_HANDOFF_FILE", ""), "DEP_KUI_05_HANDOFF_FILE", root)
-    data = exact_handoff(hp.read_bytes(), "handoff_bundle_sha256")
+    if hp.stat().st_mode & 0o777 != 0o400 or hp.parent.stat().st_mode & 0o077:
+        sys.exit("expected private read-only handoff")
+    if env_bsha != "f50f38a7ad6d4fcb0533c117050bca8d860590b8c16210f4321b562950380466":
+        sys.exit("KUI-40 candidate seal changed")
+    raw = hp.read_bytes()
+    data = exact_handoff(raw, "handoff_bundle_sha256")
+    fields = {"handoff_id", "megaui_plan_base", "megaui_compose_base_sha", "megaui_pull_policy",
+              "governance_commit", "images", "prereq_commits", "handoff_bundle_sha256"}
+    if not isinstance(data, dict) or set(data) != fields or data["governance_commit"] != "":
+        sys.exit("invalid candidate handoff fields")
+    if raw != (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"):
+        sys.exit("candidate handoff does not match the sealed JSON format")
     if data.get("handoff_id") != "DEP-KUI-05":
         sys.exit("handoff_id must equal DEP-KUI-05")
     if data.get("megaui_pull_policy") != "never":
         sys.exit("handoff megaui_pull_policy must equal never")
-    pbase = str(data.get("megaui_plan_base", "")).strip()
+    pbase = data["megaui_plan_base"]
+    if not isinstance(pbase, str):
+        sys.exit("invalid megaui_plan_base type")
     if re.fullmatch(r"[0-9a-f]{40}", pbase) is None or pbase == "0" * 40:
         sys.exit(f"invalid handoff megaui_plan_base: {pbase!r}")
-    bsha = str(data.get("megaui_compose_base_sha", "")).strip()
+    bsha = data["megaui_compose_base_sha"]
+    if not isinstance(bsha, str):
+        sys.exit("invalid megaui_compose_base_sha type")
     if re.fullmatch(r"[0-9a-f]{40}", bsha) is None or bsha == "0" * 40 or bsha == pbase:
         sys.exit(f"invalid handoff megaui_compose_base_sha: {bsha!r}")
-    gov_sha = str(data.get("governance_commit", "")).strip()
-    if gov_sha and (re.fullmatch(r"[0-9a-f]{40}", gov_sha) is None or gov_sha == "0" * 40 or gov_sha in (pbase, bsha)):
-        sys.exit(f"invalid handoff governance_commit: {gov_sha!r}")
+    gov_sha = data["governance_commit"]
     imgs = data.get("images")
     if not isinstance(imgs, dict) or set(imgs) != {"megaui", "megaui-collab", "megaui-db-init"}:
         sys.exit("handoff images must contain exact 3 megaui roles")
@@ -26086,19 +27022,19 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 34 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 36 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
             sys.exit(f"invalid/duplicate handoff prereq commit for {pid}: {csha!r}")
         seen_p.add(csha)
-    if pcommits["KUI-28"] != bsha:
-        sys.exit("handoff prereq_commits['KUI-28'] must equal megaui_compose_base_sha")
+    if bsha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e":
+        sys.exit("unexpected KUI-40 source")
+    if pcommits["KUI-40"] != bsha:
+        sys.exit("handoff prereq_commits['KUI-40'] must equal megaui_compose_base_sha")
     want_bundle = compute_dep_kui_05_bundle_sha(pbase, bsha, imgs, pcommits, gov_sha)
-    if str(data.get("handoff_bundle_sha256", "")).strip() != want_bundle:
+    if data["handoff_bundle_sha256"] != want_bundle:
         sys.exit("DEP_KUI_05_HANDOFF_FILE handoff_bundle_sha256 digest mismatch")
-    if env_bsha != "72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175":
-        sys.exit("original candidate seal changed")
     if want_bundle != env_bsha:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 mismatch: env={env_bsha} file={want_bundle}")
     return data, pbase, bsha, imgs, pcommits, want_bundle
@@ -26115,6 +27051,8 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
             sys.exit("megaui landing write set mismatch")
         return pp[0]
     docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    if gov_sha or pbase != "c554ad5f0580013973133568e9c1f1170f444a34":
+        sys.exit("unexpected candidate chain base or governance_commit")
     landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
     if gov_sha:
         if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
@@ -26129,7 +27067,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
     if subprocess.check_output(["libra", "merge-base", "--no-pager", pbase, bsha], cwd=str(megaui_repo), text=True).strip() != pbase:
         sys.exit(f"megaui plan_base {pbase} is not an ancestor of {bsha}")
     revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{pbase}..{bsha}"], cwd=str(megaui_repo), text=True).splitlines() if ln.strip()]
-    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 4 + (1 if gov_sha else 0)
+    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 8
     if len(revs) != exp_cnt or revs[-1] != bsha:
         sys.exit(f"megaui {pbase}..{bsha} commit count/tail mismatch: count={len(revs)} expected={exp_cnt}")
     found = {}
@@ -26182,18 +27120,40 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                     sys.exit("unexpected R65 paired review index")
                 check_landing(csha, {"docs/plan/plan-long.md"})
             continue
-        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < latest else offset - 2]
+        offset = offset if offset < latest else offset - 2
+        resume = EXPECTED_KUI_PREREQ_ORDER.index("KUI-28") + 1
+        if resume <= offset < resume + 4:
+            expected = (
+                ("docs(plan): freeze R73 paired readiness review", docs, "c536d3429f09f439f2afd4bf67949ef384eb817a"),
+                ("docs(plan): synchronize R73 long plan index", {"docs/plan/plan-long.md"}, "31af420169305f20d1da57c9bf3b904d70974baa"),
+                ("docs(plan): freeze R75 paired readiness review", docs, "fa237825bfc2bcc14bcae17243098267d12fde92"),
+                ("docs(plan): synchronize R75 long plan index", {"docs/plan/plan-long.md"}, "0135c2d0b542ed35bdddbaec5ddb4ea511297904"),
+            )[offset - resume]
+            if subj != expected[0] or (expected[2] and csha != expected[2]):
+                sys.exit("unexpected repair governance history")
+            check_landing(csha, expected[1])
+            continue
+        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < resume else offset - 4]
+        if want_pid == "KUI-39" and (subj != "fix(web): KUI-39 deny collaboration access for missing documents" or csha != "4593dac9b57a2c1fc70908cca25bf6625fd85005"):
+            sys.exit("unexpected KUI-39 commit")
+        if want_pid == "KUI-40" and (subj != "docs(plan): KUI-40 seal rebuilt readiness candidates" or csha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e"):
+            sys.exit("unexpected KUI-40 commit")
+        if want_pid == "KUI-28" and csha != "00834e5a0e6563f31f64247cbf12d400f7b4f482":
+            sys.exit("original KUI-28 changed")
+        if want_pid == "KUI-39":
+            check_landing(csha, docs | {"apps/web/app/api/internal/collab/access/route.ts",
+                          "apps/web/tests/unit/collab-internal-access.test.ts", "docs/configuration.md"})
         if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
-        if want_pid == "KUI-28":
+        if want_pid in ("KUI-28", "KUI-40"):
             handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
             handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
             if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
-                sys.exit("KUI-28 must only change the exact three plan documents")
+                sys.exit("candidate must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
-    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-28") != bsha:
+    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-40") != bsha:
         sys.exit("megaui prereq history incomplete")
     return found
 
@@ -26741,7 +27701,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-37", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28", "KUI-39", "KUI-40",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -26751,6 +27711,8 @@ def outside_file_raw(raw_path, label, root, *, must_exist=True):
     p_in = Path(raw_path.strip())
     if not p_in.is_absolute():
         sys.exit(label + " must be absolute path: " + raw_path)
+    if p_in.is_symlink():
+        sys.exit(label + " must not be a symbolic link")
     p = p_in.resolve()
     if p.is_relative_to(root):
         sys.exit(label + " must reside outside repo cwd")
@@ -26839,7 +27801,7 @@ def exact_handoff(raw, digest_key):
             type(v) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", v) for v in images.values()) or len(set(images.values())) != 3:
         sys.exit("invalid handoff images")
     entries = data[commits]
-    if type(entries) is not dict or len(entries) != (34 if candidate else 24) or any(
+    if type(entries) is not dict or len(entries) != (36 if candidate else 24) or any(
             type(v) is not str or not re.fullmatch(r"[0-9a-f]{40}", v) for v in entries.values()) or len(set(entries.values())) != len(entries):
         sys.exit("invalid handoff commits")
     if candidate:
@@ -26864,20 +27826,33 @@ def load_and_verify_dep_kui_05_handoff(root):
     if re.fullmatch(r"[0-9a-f]{64}", env_bsha) is None:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 missing or invalid 64-hex: {env_bsha!r}")
     hp = outside_file_raw(os.environ.get("DEP_KUI_05_HANDOFF_FILE", ""), "DEP_KUI_05_HANDOFF_FILE", root)
-    data = exact_handoff(hp.read_bytes(), "handoff_bundle_sha256")
+    if hp.stat().st_mode & 0o777 != 0o400 or hp.parent.stat().st_mode & 0o077:
+        sys.exit("expected private read-only handoff")
+    if env_bsha != "f50f38a7ad6d4fcb0533c117050bca8d860590b8c16210f4321b562950380466":
+        sys.exit("KUI-40 candidate seal changed")
+    raw = hp.read_bytes()
+    data = exact_handoff(raw, "handoff_bundle_sha256")
+    fields = {"handoff_id", "megaui_plan_base", "megaui_compose_base_sha", "megaui_pull_policy",
+              "governance_commit", "images", "prereq_commits", "handoff_bundle_sha256"}
+    if not isinstance(data, dict) or set(data) != fields or data["governance_commit"] != "":
+        sys.exit("invalid candidate handoff fields")
+    if raw != (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"):
+        sys.exit("candidate handoff does not match the sealed JSON format")
     if data.get("handoff_id") != "DEP-KUI-05":
         sys.exit("handoff_id must equal DEP-KUI-05")
     if data.get("megaui_pull_policy") != "never":
         sys.exit("handoff megaui_pull_policy must equal never")
-    pbase = str(data.get("megaui_plan_base", "")).strip()
+    pbase = data["megaui_plan_base"]
+    if not isinstance(pbase, str):
+        sys.exit("invalid megaui_plan_base type")
     if re.fullmatch(r"[0-9a-f]{40}", pbase) is None or pbase == "0" * 40:
         sys.exit(f"invalid handoff megaui_plan_base: {pbase!r}")
-    bsha = str(data.get("megaui_compose_base_sha", "")).strip()
+    bsha = data["megaui_compose_base_sha"]
+    if not isinstance(bsha, str):
+        sys.exit("invalid megaui_compose_base_sha type")
     if re.fullmatch(r"[0-9a-f]{40}", bsha) is None or bsha == "0" * 40 or bsha == pbase:
         sys.exit(f"invalid handoff megaui_compose_base_sha: {bsha!r}")
-    gov_sha = str(data.get("governance_commit", "")).strip()
-    if gov_sha and (re.fullmatch(r"[0-9a-f]{40}", gov_sha) is None or gov_sha == "0" * 40 or gov_sha in (pbase, bsha)):
-        sys.exit(f"invalid handoff governance_commit: {gov_sha!r}")
+    gov_sha = data["governance_commit"]
     imgs = data.get("images")
     if not isinstance(imgs, dict) or set(imgs) != {"megaui", "megaui-collab", "megaui-db-init"}:
         sys.exit("handoff images must contain exact 3 megaui roles")
@@ -26888,19 +27863,19 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 34 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 36 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
             sys.exit(f"invalid/duplicate handoff prereq commit for {pid}: {csha!r}")
         seen_p.add(csha)
-    if pcommits["KUI-28"] != bsha:
-        sys.exit("handoff prereq_commits['KUI-28'] must equal megaui_compose_base_sha")
+    if bsha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e":
+        sys.exit("unexpected KUI-40 source")
+    if pcommits["KUI-40"] != bsha:
+        sys.exit("handoff prereq_commits['KUI-40'] must equal megaui_compose_base_sha")
     want_bundle = compute_dep_kui_05_bundle_sha(pbase, bsha, imgs, pcommits, gov_sha)
-    if str(data.get("handoff_bundle_sha256", "")).strip() != want_bundle:
+    if data["handoff_bundle_sha256"] != want_bundle:
         sys.exit("DEP_KUI_05_HANDOFF_FILE handoff_bundle_sha256 digest mismatch")
-    if env_bsha != "72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175":
-        sys.exit("original candidate seal changed")
     if want_bundle != env_bsha:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 mismatch: env={env_bsha} file={want_bundle}")
     return data, pbase, bsha, imgs, pcommits, want_bundle
@@ -26917,6 +27892,8 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
             sys.exit("megaui landing write set mismatch")
         return pp[0]
     docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    if gov_sha or pbase != "c554ad5f0580013973133568e9c1f1170f444a34":
+        sys.exit("unexpected candidate chain base or governance_commit")
     landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
     if gov_sha:
         if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
@@ -26931,7 +27908,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
     if subprocess.check_output(["libra", "merge-base", "--no-pager", pbase, bsha], cwd=str(megaui_repo), text=True).strip() != pbase:
         sys.exit(f"megaui plan_base {pbase} is not an ancestor of {bsha}")
     revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{pbase}..{bsha}"], cwd=str(megaui_repo), text=True).splitlines() if ln.strip()]
-    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 4 + (1 if gov_sha else 0)
+    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 8
     if len(revs) != exp_cnt or revs[-1] != bsha:
         sys.exit(f"megaui {pbase}..{bsha} commit count/tail mismatch: count={len(revs)} expected={exp_cnt}")
     found = {}
@@ -26984,18 +27961,40 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                     sys.exit("unexpected R65 paired review index")
                 check_landing(csha, {"docs/plan/plan-long.md"})
             continue
-        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < latest else offset - 2]
+        offset = offset if offset < latest else offset - 2
+        resume = EXPECTED_KUI_PREREQ_ORDER.index("KUI-28") + 1
+        if resume <= offset < resume + 4:
+            expected = (
+                ("docs(plan): freeze R73 paired readiness review", docs, "c536d3429f09f439f2afd4bf67949ef384eb817a"),
+                ("docs(plan): synchronize R73 long plan index", {"docs/plan/plan-long.md"}, "31af420169305f20d1da57c9bf3b904d70974baa"),
+                ("docs(plan): freeze R75 paired readiness review", docs, "fa237825bfc2bcc14bcae17243098267d12fde92"),
+                ("docs(plan): synchronize R75 long plan index", {"docs/plan/plan-long.md"}, "0135c2d0b542ed35bdddbaec5ddb4ea511297904"),
+            )[offset - resume]
+            if subj != expected[0] or (expected[2] and csha != expected[2]):
+                sys.exit("unexpected repair governance history")
+            check_landing(csha, expected[1])
+            continue
+        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < resume else offset - 4]
+        if want_pid == "KUI-39" and (subj != "fix(web): KUI-39 deny collaboration access for missing documents" or csha != "4593dac9b57a2c1fc70908cca25bf6625fd85005"):
+            sys.exit("unexpected KUI-39 commit")
+        if want_pid == "KUI-40" and (subj != "docs(plan): KUI-40 seal rebuilt readiness candidates" or csha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e"):
+            sys.exit("unexpected KUI-40 commit")
+        if want_pid == "KUI-28" and csha != "00834e5a0e6563f31f64247cbf12d400f7b4f482":
+            sys.exit("original KUI-28 changed")
+        if want_pid == "KUI-39":
+            check_landing(csha, docs | {"apps/web/app/api/internal/collab/access/route.ts",
+                          "apps/web/tests/unit/collab-internal-access.test.ts", "docs/configuration.md"})
         if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
-        if want_pid == "KUI-28":
+        if want_pid in ("KUI-28", "KUI-40"):
             handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
             handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
             if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
-                sys.exit("KUI-28 must only change the exact three plan documents")
+                sys.exit("candidate must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
-    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-28") != bsha:
+    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-40") != bsha:
         sys.exit("megaui prereq history incomplete")
     return found
 
@@ -27093,7 +28092,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-37", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28", "KUI-39", "KUI-40",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -27103,6 +28102,8 @@ def outside_file_raw(raw_path, label, root, *, must_exist=True):
     p_in = Path(raw_path.strip())
     if not p_in.is_absolute():
         sys.exit(label + " must be absolute path: " + raw_path)
+    if p_in.is_symlink():
+        sys.exit(label + " must not be a symbolic link")
     p = p_in.resolve()
     if p.is_relative_to(root):
         sys.exit(label + " must reside outside repo cwd")
@@ -27191,7 +28192,7 @@ def exact_handoff(raw, digest_key):
             type(v) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", v) for v in images.values()) or len(set(images.values())) != 3:
         sys.exit("invalid handoff images")
     entries = data[commits]
-    if type(entries) is not dict or len(entries) != (34 if candidate else 24) or any(
+    if type(entries) is not dict or len(entries) != (36 if candidate else 24) or any(
             type(v) is not str or not re.fullmatch(r"[0-9a-f]{40}", v) for v in entries.values()) or len(set(entries.values())) != len(entries):
         sys.exit("invalid handoff commits")
     if candidate:
@@ -27216,20 +28217,33 @@ def load_and_verify_dep_kui_05_handoff(root):
     if re.fullmatch(r"[0-9a-f]{64}", env_bsha) is None:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 missing or invalid 64-hex: {env_bsha!r}")
     hp = outside_file_raw(os.environ.get("DEP_KUI_05_HANDOFF_FILE", ""), "DEP_KUI_05_HANDOFF_FILE", root)
-    data = exact_handoff(hp.read_bytes(), "handoff_bundle_sha256")
+    if hp.stat().st_mode & 0o777 != 0o400 or hp.parent.stat().st_mode & 0o077:
+        sys.exit("expected private read-only handoff")
+    if env_bsha != "f50f38a7ad6d4fcb0533c117050bca8d860590b8c16210f4321b562950380466":
+        sys.exit("KUI-40 candidate seal changed")
+    raw = hp.read_bytes()
+    data = exact_handoff(raw, "handoff_bundle_sha256")
+    fields = {"handoff_id", "megaui_plan_base", "megaui_compose_base_sha", "megaui_pull_policy",
+              "governance_commit", "images", "prereq_commits", "handoff_bundle_sha256"}
+    if not isinstance(data, dict) or set(data) != fields or data["governance_commit"] != "":
+        sys.exit("invalid candidate handoff fields")
+    if raw != (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"):
+        sys.exit("candidate handoff does not match the sealed JSON format")
     if data.get("handoff_id") != "DEP-KUI-05":
         sys.exit("handoff_id must equal DEP-KUI-05")
     if data.get("megaui_pull_policy") != "never":
         sys.exit("handoff megaui_pull_policy must equal never")
-    pbase = str(data.get("megaui_plan_base", "")).strip()
+    pbase = data["megaui_plan_base"]
+    if not isinstance(pbase, str):
+        sys.exit("invalid megaui_plan_base type")
     if re.fullmatch(r"[0-9a-f]{40}", pbase) is None or pbase == "0" * 40:
         sys.exit(f"invalid handoff megaui_plan_base: {pbase!r}")
-    bsha = str(data.get("megaui_compose_base_sha", "")).strip()
+    bsha = data["megaui_compose_base_sha"]
+    if not isinstance(bsha, str):
+        sys.exit("invalid megaui_compose_base_sha type")
     if re.fullmatch(r"[0-9a-f]{40}", bsha) is None or bsha == "0" * 40 or bsha == pbase:
         sys.exit(f"invalid handoff megaui_compose_base_sha: {bsha!r}")
-    gov_sha = str(data.get("governance_commit", "")).strip()
-    if gov_sha and (re.fullmatch(r"[0-9a-f]{40}", gov_sha) is None or gov_sha == "0" * 40 or gov_sha in (pbase, bsha)):
-        sys.exit(f"invalid handoff governance_commit: {gov_sha!r}")
+    gov_sha = data["governance_commit"]
     imgs = data.get("images")
     if not isinstance(imgs, dict) or set(imgs) != {"megaui", "megaui-collab", "megaui-db-init"}:
         sys.exit("handoff images must contain exact 3 megaui roles")
@@ -27240,19 +28254,19 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 34 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 36 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
             sys.exit(f"invalid/duplicate handoff prereq commit for {pid}: {csha!r}")
         seen_p.add(csha)
-    if pcommits["KUI-28"] != bsha:
-        sys.exit("handoff prereq_commits['KUI-28'] must equal megaui_compose_base_sha")
+    if bsha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e":
+        sys.exit("unexpected KUI-40 source")
+    if pcommits["KUI-40"] != bsha:
+        sys.exit("handoff prereq_commits['KUI-40'] must equal megaui_compose_base_sha")
     want_bundle = compute_dep_kui_05_bundle_sha(pbase, bsha, imgs, pcommits, gov_sha)
-    if str(data.get("handoff_bundle_sha256", "")).strip() != want_bundle:
+    if data["handoff_bundle_sha256"] != want_bundle:
         sys.exit("DEP_KUI_05_HANDOFF_FILE handoff_bundle_sha256 digest mismatch")
-    if env_bsha != "72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175":
-        sys.exit("original candidate seal changed")
     if want_bundle != env_bsha:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 mismatch: env={env_bsha} file={want_bundle}")
     return data, pbase, bsha, imgs, pcommits, want_bundle
@@ -27269,6 +28283,8 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
             sys.exit("megaui landing write set mismatch")
         return pp[0]
     docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    if gov_sha or pbase != "c554ad5f0580013973133568e9c1f1170f444a34":
+        sys.exit("unexpected candidate chain base or governance_commit")
     landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
     if gov_sha:
         if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
@@ -27283,7 +28299,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
     if subprocess.check_output(["libra", "merge-base", "--no-pager", pbase, bsha], cwd=str(megaui_repo), text=True).strip() != pbase:
         sys.exit(f"megaui plan_base {pbase} is not an ancestor of {bsha}")
     revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{pbase}..{bsha}"], cwd=str(megaui_repo), text=True).splitlines() if ln.strip()]
-    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 4 + (1 if gov_sha else 0)
+    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 8
     if len(revs) != exp_cnt or revs[-1] != bsha:
         sys.exit(f"megaui {pbase}..{bsha} commit count/tail mismatch: count={len(revs)} expected={exp_cnt}")
     found = {}
@@ -27336,18 +28352,40 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                     sys.exit("unexpected R65 paired review index")
                 check_landing(csha, {"docs/plan/plan-long.md"})
             continue
-        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < latest else offset - 2]
+        offset = offset if offset < latest else offset - 2
+        resume = EXPECTED_KUI_PREREQ_ORDER.index("KUI-28") + 1
+        if resume <= offset < resume + 4:
+            expected = (
+                ("docs(plan): freeze R73 paired readiness review", docs, "c536d3429f09f439f2afd4bf67949ef384eb817a"),
+                ("docs(plan): synchronize R73 long plan index", {"docs/plan/plan-long.md"}, "31af420169305f20d1da57c9bf3b904d70974baa"),
+                ("docs(plan): freeze R75 paired readiness review", docs, "fa237825bfc2bcc14bcae17243098267d12fde92"),
+                ("docs(plan): synchronize R75 long plan index", {"docs/plan/plan-long.md"}, "0135c2d0b542ed35bdddbaec5ddb4ea511297904"),
+            )[offset - resume]
+            if subj != expected[0] or (expected[2] and csha != expected[2]):
+                sys.exit("unexpected repair governance history")
+            check_landing(csha, expected[1])
+            continue
+        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < resume else offset - 4]
+        if want_pid == "KUI-39" and (subj != "fix(web): KUI-39 deny collaboration access for missing documents" or csha != "4593dac9b57a2c1fc70908cca25bf6625fd85005"):
+            sys.exit("unexpected KUI-39 commit")
+        if want_pid == "KUI-40" and (subj != "docs(plan): KUI-40 seal rebuilt readiness candidates" or csha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e"):
+            sys.exit("unexpected KUI-40 commit")
+        if want_pid == "KUI-28" and csha != "00834e5a0e6563f31f64247cbf12d400f7b4f482":
+            sys.exit("original KUI-28 changed")
+        if want_pid == "KUI-39":
+            check_landing(csha, docs | {"apps/web/app/api/internal/collab/access/route.ts",
+                          "apps/web/tests/unit/collab-internal-access.test.ts", "docs/configuration.md"})
         if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
-        if want_pid == "KUI-28":
+        if want_pid in ("KUI-28", "KUI-40"):
             handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
             handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
             if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
-                sys.exit("KUI-28 must only change the exact three plan documents")
+                sys.exit("candidate must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
-    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-28") != bsha:
+    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-40") != bsha:
         sys.exit("megaui prereq history incomplete")
     return found
 
@@ -27429,7 +28467,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-37", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28", "KUI-39", "KUI-40",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -27439,6 +28477,8 @@ def outside_file_raw(raw_path, label, root, *, must_exist=True):
     p_in = Path(raw_path.strip())
     if not p_in.is_absolute():
         sys.exit(label + " must be absolute path: " + raw_path)
+    if p_in.is_symlink():
+        sys.exit(label + " must not be a symbolic link")
     p = p_in.resolve()
     if p.is_relative_to(root):
         sys.exit(label + " must reside outside repo cwd")
@@ -27527,7 +28567,7 @@ def exact_handoff(raw, digest_key):
             type(v) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", v) for v in images.values()) or len(set(images.values())) != 3:
         sys.exit("invalid handoff images")
     entries = data[commits]
-    if type(entries) is not dict or len(entries) != (34 if candidate else 24) or any(
+    if type(entries) is not dict or len(entries) != (36 if candidate else 24) or any(
             type(v) is not str or not re.fullmatch(r"[0-9a-f]{40}", v) for v in entries.values()) or len(set(entries.values())) != len(entries):
         sys.exit("invalid handoff commits")
     if candidate:
@@ -27552,20 +28592,33 @@ def load_and_verify_dep_kui_05_handoff(root):
     if re.fullmatch(r"[0-9a-f]{64}", env_bsha) is None:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 missing or invalid 64-hex: {env_bsha!r}")
     hp = outside_file_raw(os.environ.get("DEP_KUI_05_HANDOFF_FILE", ""), "DEP_KUI_05_HANDOFF_FILE", root)
-    data = exact_handoff(hp.read_bytes(), "handoff_bundle_sha256")
+    if hp.stat().st_mode & 0o777 != 0o400 or hp.parent.stat().st_mode & 0o077:
+        sys.exit("expected private read-only handoff")
+    if env_bsha != "f50f38a7ad6d4fcb0533c117050bca8d860590b8c16210f4321b562950380466":
+        sys.exit("KUI-40 candidate seal changed")
+    raw = hp.read_bytes()
+    data = exact_handoff(raw, "handoff_bundle_sha256")
+    fields = {"handoff_id", "megaui_plan_base", "megaui_compose_base_sha", "megaui_pull_policy",
+              "governance_commit", "images", "prereq_commits", "handoff_bundle_sha256"}
+    if not isinstance(data, dict) or set(data) != fields or data["governance_commit"] != "":
+        sys.exit("invalid candidate handoff fields")
+    if raw != (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"):
+        sys.exit("candidate handoff does not match the sealed JSON format")
     if data.get("handoff_id") != "DEP-KUI-05":
         sys.exit("handoff_id must equal DEP-KUI-05")
     if data.get("megaui_pull_policy") != "never":
         sys.exit("handoff megaui_pull_policy must equal never")
-    pbase = str(data.get("megaui_plan_base", "")).strip()
+    pbase = data["megaui_plan_base"]
+    if not isinstance(pbase, str):
+        sys.exit("invalid megaui_plan_base type")
     if re.fullmatch(r"[0-9a-f]{40}", pbase) is None or pbase == "0" * 40:
         sys.exit(f"invalid handoff megaui_plan_base: {pbase!r}")
-    bsha = str(data.get("megaui_compose_base_sha", "")).strip()
+    bsha = data["megaui_compose_base_sha"]
+    if not isinstance(bsha, str):
+        sys.exit("invalid megaui_compose_base_sha type")
     if re.fullmatch(r"[0-9a-f]{40}", bsha) is None or bsha == "0" * 40 or bsha == pbase:
         sys.exit(f"invalid handoff megaui_compose_base_sha: {bsha!r}")
-    gov_sha = str(data.get("governance_commit", "")).strip()
-    if gov_sha and (re.fullmatch(r"[0-9a-f]{40}", gov_sha) is None or gov_sha == "0" * 40 or gov_sha in (pbase, bsha)):
-        sys.exit(f"invalid handoff governance_commit: {gov_sha!r}")
+    gov_sha = data["governance_commit"]
     imgs = data.get("images")
     if not isinstance(imgs, dict) or set(imgs) != {"megaui", "megaui-collab", "megaui-db-init"}:
         sys.exit("handoff images must contain exact 3 megaui roles")
@@ -27576,19 +28629,19 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 34 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 36 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
             sys.exit(f"invalid/duplicate handoff prereq commit for {pid}: {csha!r}")
         seen_p.add(csha)
-    if pcommits["KUI-28"] != bsha:
-        sys.exit("handoff prereq_commits['KUI-28'] must equal megaui_compose_base_sha")
+    if bsha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e":
+        sys.exit("unexpected KUI-40 source")
+    if pcommits["KUI-40"] != bsha:
+        sys.exit("handoff prereq_commits['KUI-40'] must equal megaui_compose_base_sha")
     want_bundle = compute_dep_kui_05_bundle_sha(pbase, bsha, imgs, pcommits, gov_sha)
-    if str(data.get("handoff_bundle_sha256", "")).strip() != want_bundle:
+    if data["handoff_bundle_sha256"] != want_bundle:
         sys.exit("DEP_KUI_05_HANDOFF_FILE handoff_bundle_sha256 digest mismatch")
-    if env_bsha != "72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175":
-        sys.exit("original candidate seal changed")
     if want_bundle != env_bsha:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 mismatch: env={env_bsha} file={want_bundle}")
     return data, pbase, bsha, imgs, pcommits, want_bundle
@@ -27605,6 +28658,8 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
             sys.exit("megaui landing write set mismatch")
         return pp[0]
     docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    if gov_sha or pbase != "c554ad5f0580013973133568e9c1f1170f444a34":
+        sys.exit("unexpected candidate chain base or governance_commit")
     landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
     if gov_sha:
         if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
@@ -27619,7 +28674,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
     if subprocess.check_output(["libra", "merge-base", "--no-pager", pbase, bsha], cwd=str(megaui_repo), text=True).strip() != pbase:
         sys.exit(f"megaui plan_base {pbase} is not an ancestor of {bsha}")
     revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{pbase}..{bsha}"], cwd=str(megaui_repo), text=True).splitlines() if ln.strip()]
-    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 4 + (1 if gov_sha else 0)
+    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 8
     if len(revs) != exp_cnt or revs[-1] != bsha:
         sys.exit(f"megaui {pbase}..{bsha} commit count/tail mismatch: count={len(revs)} expected={exp_cnt}")
     found = {}
@@ -27672,18 +28727,40 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                     sys.exit("unexpected R65 paired review index")
                 check_landing(csha, {"docs/plan/plan-long.md"})
             continue
-        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < latest else offset - 2]
+        offset = offset if offset < latest else offset - 2
+        resume = EXPECTED_KUI_PREREQ_ORDER.index("KUI-28") + 1
+        if resume <= offset < resume + 4:
+            expected = (
+                ("docs(plan): freeze R73 paired readiness review", docs, "c536d3429f09f439f2afd4bf67949ef384eb817a"),
+                ("docs(plan): synchronize R73 long plan index", {"docs/plan/plan-long.md"}, "31af420169305f20d1da57c9bf3b904d70974baa"),
+                ("docs(plan): freeze R75 paired readiness review", docs, "fa237825bfc2bcc14bcae17243098267d12fde92"),
+                ("docs(plan): synchronize R75 long plan index", {"docs/plan/plan-long.md"}, "0135c2d0b542ed35bdddbaec5ddb4ea511297904"),
+            )[offset - resume]
+            if subj != expected[0] or (expected[2] and csha != expected[2]):
+                sys.exit("unexpected repair governance history")
+            check_landing(csha, expected[1])
+            continue
+        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < resume else offset - 4]
+        if want_pid == "KUI-39" and (subj != "fix(web): KUI-39 deny collaboration access for missing documents" or csha != "4593dac9b57a2c1fc70908cca25bf6625fd85005"):
+            sys.exit("unexpected KUI-39 commit")
+        if want_pid == "KUI-40" and (subj != "docs(plan): KUI-40 seal rebuilt readiness candidates" or csha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e"):
+            sys.exit("unexpected KUI-40 commit")
+        if want_pid == "KUI-28" and csha != "00834e5a0e6563f31f64247cbf12d400f7b4f482":
+            sys.exit("original KUI-28 changed")
+        if want_pid == "KUI-39":
+            check_landing(csha, docs | {"apps/web/app/api/internal/collab/access/route.ts",
+                          "apps/web/tests/unit/collab-internal-access.test.ts", "docs/configuration.md"})
         if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
-        if want_pid == "KUI-28":
+        if want_pid in ("KUI-28", "KUI-40"):
             handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
             handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
             if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
-                sys.exit("KUI-28 must only change the exact three plan documents")
+                sys.exit("candidate must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
-    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-28") != bsha:
+    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-40") != bsha:
         sys.exit("megaui prereq history incomplete")
     return found
 
@@ -27975,7 +29052,7 @@ finally:
 PY
 ```
 
-- [ ] 在 `KRD-36` 本地记为 `locally-accepted` 并签名提交后，由 `VER6` 入口先行吊销既有 `DEP_KRD_05_HANDOFF_FILE`、再校验 `KRD36_RUN_DIR/ver2..ver5.json` 全部通过（同 `KRD36_RUN_ID`、`type+==` 严格判等）与 `MEGA2_PLAN_BASE..HEAD` 全量 67 个成员加三笔治理提交共 70 笔线性序签名链（`KRD-01..15`+`KRD-19..70`）并封签 24 笔产方卡提交。`VER3` 与 `VER6` 共用 `${KRD36_RUN_DIR}/.krd36-transition.lock` 排他锁；每次状态转换递增单调 `generation`，`VER2`–`VER5` 各入口 prelude 均在锁内写入并打印自己分配的 `generation`，由 Bash 导出为 `KRD36_ENTRY_GENERATION`；最终写者不得以 heredoc 启动时的读数代替该值，并须在同一锁内替换阶段回执或清除吊销前比对代际、`handoff_revoked` 与本尝试的 `invalidated_from_stage`，任一不符即退出 `1`；`VER6` 在验证开始记录该值，并在历史读取结束后于同一排他锁内重读状态、拒绝 `handoff_revoked=true` 或 `invalidated_from_stage` 非空及任何代际变化。发布先完整写入临时文件并以 `O_EXCL` 创建，再以原子 no-replace link 发布；路径在验证后出现时退出 `1` 并保留陌生文件字节：
+- [ ] 在 `KRD-36` 本地记为 `locally-accepted` 并签名提交后，由 `VER6` 入口先行吊销既有 `DEP_KRD_05_HANDOFF_FILE`、再校验 `KRD36_RUN_DIR/ver2..ver5.json` 全部通过（同 `KRD36_RUN_ID`、`type+==` 严格判等）与 `MEGA2_PLAN_BASE..HEAD` 全量 67 个成员加五笔治理提交共 72 笔线性序签名链（`KRD-01..15`+`KRD-19..70`）并封签 24 笔产方卡提交。`VER3` 与 `VER6` 共用 `${KRD36_RUN_DIR}/.krd36-transition.lock` 排他锁；每次状态转换递增单调 `generation`，`VER2`–`VER5` 各入口 prelude 均在锁内写入并打印自己分配的 `generation`，由 Bash 导出为 `KRD36_ENTRY_GENERATION`；最终写者不得以 heredoc 启动时的读数代替该值，并须在同一锁内替换阶段回执或清除吊销前比对代际、`handoff_revoked` 与本尝试的 `invalidated_from_stage`，任一不符即退出 `1`；`VER6` 在验证开始记录该值，并在历史读取结束后于同一排他锁内重读状态、拒绝 `handoff_revoked=true` 或 `invalidated_from_stage` 非空及任何代际变化。发布先完整写入临时文件并以 `O_EXCL` 创建，再以原子 no-replace link 发布；路径在验证后出现时退出 `1` 并保留陌生文件字节：
 
   拆出 `KRD-71`、`KRD-72`、`KRD-73`、`KRD-74`、`KRD-75` 独立审计中断、迟到写者与吊销边界。VER6 成功后保存本次唯一原始 `DEP_KRD_05_SHA256`、`KRD36_RUN_ID`、VER6 打印的 `KRD36_COMMIT_SHA` 和 KRD-32 独立验收的 `KRD32_IMAGE_ID` 到隔离的只读产方回执，三处消费须从该回执导入变量，禁止从待验证文件或暂存表反填。负控一律在单独副本运行，不得污染交接。KRD-71..78 与 KRD-16 本地验收通过并签名、HEAD 固定 KRD-16 之前不向 KUI-38 放行。
 
@@ -28156,7 +29233,7 @@ from pathlib import Path
 EXPECTED_KUI_PREREQ_ORDER = (
     "KUI-01", "KUI-02", "KUI-15", "KUI-29", "KUI-25", "KUI-03", "KUI-16", "KUI-30", "KUI-34",
     "KUI-04", "KUI-05", "KUI-18", "KUI-20", "KUI-06", "KUI-37", "KUI-32",
-    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28",
+    "KUI-07", "KUI-21", "KUI-22", "KUI-31", "KUI-26", "KUI-24", "KUI-19", "KUI-08", "KUI-09", "KUI-27", "KUI-33", "KUI-10", "KUI-11", "KUI-23", "KUI-17", "KUI-35", "KUI-36", "KUI-28", "KUI-39", "KUI-40",
 )
 EXPECTED_KUI_PREREQS = set(EXPECTED_KUI_PREREQ_ORDER)
 
@@ -28166,6 +29243,8 @@ def outside_file_raw(raw_path, label, root, *, must_exist=True):
     p_in = Path(raw_path.strip())
     if not p_in.is_absolute():
         sys.exit(label + " must be absolute path: " + raw_path)
+    if p_in.is_symlink():
+        sys.exit(label + " must not be a symbolic link")
     p = p_in.resolve()
     if p.is_relative_to(root):
         sys.exit(label + " must reside outside repo cwd")
@@ -28254,7 +29333,7 @@ def exact_handoff(raw, digest_key):
             type(v) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", v) for v in images.values()) or len(set(images.values())) != 3:
         sys.exit("invalid handoff images")
     entries = data[commits]
-    if type(entries) is not dict or len(entries) != (34 if candidate else 24) or any(
+    if type(entries) is not dict or len(entries) != (36 if candidate else 24) or any(
             type(v) is not str or not re.fullmatch(r"[0-9a-f]{40}", v) for v in entries.values()) or len(set(entries.values())) != len(entries):
         sys.exit("invalid handoff commits")
     if candidate:
@@ -28279,20 +29358,33 @@ def load_and_verify_dep_kui_05_handoff(root):
     if re.fullmatch(r"[0-9a-f]{64}", env_bsha) is None:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 missing or invalid 64-hex: {env_bsha!r}")
     hp = outside_file_raw(os.environ.get("DEP_KUI_05_HANDOFF_FILE", ""), "DEP_KUI_05_HANDOFF_FILE", root)
-    data = exact_handoff(hp.read_bytes(), "handoff_bundle_sha256")
+    if hp.stat().st_mode & 0o777 != 0o400 or hp.parent.stat().st_mode & 0o077:
+        sys.exit("expected private read-only handoff")
+    if env_bsha != "f50f38a7ad6d4fcb0533c117050bca8d860590b8c16210f4321b562950380466":
+        sys.exit("KUI-40 candidate seal changed")
+    raw = hp.read_bytes()
+    data = exact_handoff(raw, "handoff_bundle_sha256")
+    fields = {"handoff_id", "megaui_plan_base", "megaui_compose_base_sha", "megaui_pull_policy",
+              "governance_commit", "images", "prereq_commits", "handoff_bundle_sha256"}
+    if not isinstance(data, dict) or set(data) != fields or data["governance_commit"] != "":
+        sys.exit("invalid candidate handoff fields")
+    if raw != (json.dumps(data, indent=2, sort_keys=True) + "\n").encode("utf-8"):
+        sys.exit("candidate handoff does not match the sealed JSON format")
     if data.get("handoff_id") != "DEP-KUI-05":
         sys.exit("handoff_id must equal DEP-KUI-05")
     if data.get("megaui_pull_policy") != "never":
         sys.exit("handoff megaui_pull_policy must equal never")
-    pbase = str(data.get("megaui_plan_base", "")).strip()
+    pbase = data["megaui_plan_base"]
+    if not isinstance(pbase, str):
+        sys.exit("invalid megaui_plan_base type")
     if re.fullmatch(r"[0-9a-f]{40}", pbase) is None or pbase == "0" * 40:
         sys.exit(f"invalid handoff megaui_plan_base: {pbase!r}")
-    bsha = str(data.get("megaui_compose_base_sha", "")).strip()
+    bsha = data["megaui_compose_base_sha"]
+    if not isinstance(bsha, str):
+        sys.exit("invalid megaui_compose_base_sha type")
     if re.fullmatch(r"[0-9a-f]{40}", bsha) is None or bsha == "0" * 40 or bsha == pbase:
         sys.exit(f"invalid handoff megaui_compose_base_sha: {bsha!r}")
-    gov_sha = str(data.get("governance_commit", "")).strip()
-    if gov_sha and (re.fullmatch(r"[0-9a-f]{40}", gov_sha) is None or gov_sha == "0" * 40 or gov_sha in (pbase, bsha)):
-        sys.exit(f"invalid handoff governance_commit: {gov_sha!r}")
+    gov_sha = data["governance_commit"]
     imgs = data.get("images")
     if not isinstance(imgs, dict) or set(imgs) != {"megaui", "megaui-collab", "megaui-db-init"}:
         sys.exit("handoff images must contain exact 3 megaui roles")
@@ -28303,19 +29395,19 @@ def load_and_verify_dep_kui_05_handoff(root):
             sys.exit(f"invalid handoff image ID for {role}: {img_id!r}")
     pcommits = data.get("prereq_commits")
     if not isinstance(pcommits, dict) or set(pcommits) != EXPECTED_KUI_PREREQS:
-        sys.exit("handoff prereq_commits must cover exact 34 KUI prereqs")
+        sys.exit("handoff prereq_commits must cover exact 36 KUI prereqs")
     seen_p = set()
     for pid, csha in pcommits.items():
         if not isinstance(csha, str) or re.fullmatch(r"[0-9a-f]{40}", csha) is None or csha == "0" * 40 or csha == pbase or (gov_sha and csha == gov_sha) or csha in seen_p:
             sys.exit(f"invalid/duplicate handoff prereq commit for {pid}: {csha!r}")
         seen_p.add(csha)
-    if pcommits["KUI-28"] != bsha:
-        sys.exit("handoff prereq_commits['KUI-28'] must equal megaui_compose_base_sha")
+    if bsha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e":
+        sys.exit("unexpected KUI-40 source")
+    if pcommits["KUI-40"] != bsha:
+        sys.exit("handoff prereq_commits['KUI-40'] must equal megaui_compose_base_sha")
     want_bundle = compute_dep_kui_05_bundle_sha(pbase, bsha, imgs, pcommits, gov_sha)
-    if str(data.get("handoff_bundle_sha256", "")).strip() != want_bundle:
+    if data["handoff_bundle_sha256"] != want_bundle:
         sys.exit("DEP_KUI_05_HANDOFF_FILE handoff_bundle_sha256 digest mismatch")
-    if env_bsha != "72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175":
-        sys.exit("original candidate seal changed")
     if want_bundle != env_bsha:
         sys.exit(f"DEP_KUI_05_BUNDLE_SHA256 mismatch: env={env_bsha} file={want_bundle}")
     return data, pbase, bsha, imgs, pcommits, want_bundle
@@ -28332,6 +29424,8 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
             sys.exit("megaui landing write set mismatch")
         return pp[0]
     docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
+    if gov_sha or pbase != "c554ad5f0580013973133568e9c1f1170f444a34":
+        sys.exit("unexpected candidate chain base or governance_commit")
     landing = pbase if gov_sha else check_landing(pbase, {"docs/plan/plan-long.md"})
     if gov_sha:
         if check_landing(gov_sha, {"docs/plan/plan-long.md"}) != pbase:
@@ -28346,7 +29440,7 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
     if subprocess.check_output(["libra", "merge-base", "--no-pager", pbase, bsha], cwd=str(megaui_repo), text=True).strip() != pbase:
         sys.exit(f"megaui plan_base {pbase} is not an ancestor of {bsha}")
     revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{pbase}..{bsha}"], cwd=str(megaui_repo), text=True).splitlines() if ln.strip()]
-    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 4 + (1 if gov_sha else 0)
+    exp_cnt = len(EXPECTED_KUI_PREREQ_ORDER) + 8
     if len(revs) != exp_cnt or revs[-1] != bsha:
         sys.exit(f"megaui {pbase}..{bsha} commit count/tail mismatch: count={len(revs)} expected={exp_cnt}")
     found = {}
@@ -28399,18 +29493,40 @@ def verify_megaui_prereq_history(megaui_repo, pbase, bsha, pcommits, gov_sha="")
                     sys.exit("unexpected R65 paired review index")
                 check_landing(csha, {"docs/plan/plan-long.md"})
             continue
-        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < latest else offset - 2]
+        offset = offset if offset < latest else offset - 2
+        resume = EXPECTED_KUI_PREREQ_ORDER.index("KUI-28") + 1
+        if resume <= offset < resume + 4:
+            expected = (
+                ("docs(plan): freeze R73 paired readiness review", docs, "c536d3429f09f439f2afd4bf67949ef384eb817a"),
+                ("docs(plan): synchronize R73 long plan index", {"docs/plan/plan-long.md"}, "31af420169305f20d1da57c9bf3b904d70974baa"),
+                ("docs(plan): freeze R75 paired readiness review", docs, "fa237825bfc2bcc14bcae17243098267d12fde92"),
+                ("docs(plan): synchronize R75 long plan index", {"docs/plan/plan-long.md"}, "0135c2d0b542ed35bdddbaec5ddb4ea511297904"),
+            )[offset - resume]
+            if subj != expected[0] or (expected[2] and csha != expected[2]):
+                sys.exit("unexpected repair governance history")
+            check_landing(csha, expected[1])
+            continue
+        want_pid = EXPECTED_KUI_PREREQ_ORDER[offset if offset < resume else offset - 4]
+        if want_pid == "KUI-39" and (subj != "fix(web): KUI-39 deny collaboration access for missing documents" or csha != "4593dac9b57a2c1fc70908cca25bf6625fd85005"):
+            sys.exit("unexpected KUI-39 commit")
+        if want_pid == "KUI-40" and (subj != "docs(plan): KUI-40 seal rebuilt readiness candidates" or csha != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e"):
+            sys.exit("unexpected KUI-40 commit")
+        if want_pid == "KUI-28" and csha != "00834e5a0e6563f31f64247cbf12d400f7b4f482":
+            sys.exit("original KUI-28 changed")
+        if want_pid == "KUI-39":
+            check_landing(csha, docs | {"apps/web/app/api/internal/collab/access/route.ts",
+                          "apps/web/tests/unit/collab-internal-access.test.ts", "docs/configuration.md"})
         if hits != [want_pid]:
             sys.exit(f"megaui commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
-        if want_pid == "KUI-28":
+        if want_pid in ("KUI-28", "KUI-40"):
             handoff_docs = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
             handoff_diff = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(megaui_repo), text=True).splitlines()
             if len(handoff_diff) != 3 or set(handoff_diff) != handoff_docs:
-                sys.exit("KUI-28 must only change the exact three plan documents")
+                sys.exit("candidate must only change the exact three plan documents")
         if pcommits is not None and pcommits.get(want_pid) != csha:
             sys.exit(f"megaui prereq {want_pid} commit mismatch: handoff={pcommits.get(want_pid)} history={csha}")
         found[want_pid] = csha
-    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-28") != bsha:
+    if len(set(found.values())) != len(EXPECTED_KUI_PREREQ_ORDER) or found.get("KUI-40") != bsha:
         sys.exit("megaui prereq history incomplete")
     return found
 
@@ -29006,8 +30122,8 @@ def verify_mega2_producer_history(mega2_repo, m2_plan_base, krd36_sha, exp_pcomm
     if subprocess.check_output(["libra", "merge-base", "--no-pager", m2_plan_base, krd36_sha], cwd=str(mega2_repo), text=True).strip() != m2_plan_base:
         sys.exit("mega2_plan_base is not an ancestor of krd36_commit_sha")
     revs = [ln.strip() for ln in subprocess.check_output(["libra", "rev-list", "--no-pager", "--reverse", f"{m2_plan_base}..{krd36_sha}"], cwd=str(mega2_repo), text=True).splitlines() if ln.strip()]
-    if len(revs) != len(EXPECTED_MEGA2_FULL_ORDER) + 3 or revs[-1] != krd36_sha:
-        sys.exit(f"mega2 {m2_plan_base}..{krd36_sha} commit count/tail mismatch: count={len(revs)} expected={len(EXPECTED_MEGA2_FULL_ORDER) + 3}")
+    if len(revs) != len(EXPECTED_MEGA2_FULL_ORDER) + 5 or revs[-1] != krd36_sha:
+        sys.exit(f"mega2 {m2_plan_base}..{krd36_sha} commit count/tail mismatch: count={len(revs)} expected={len(EXPECTED_MEGA2_FULL_ORDER) + 5}")
     all_commits = {}
     found = {}
     for idx, csha in enumerate(revs):
@@ -29052,7 +30168,20 @@ def verify_mega2_producer_history(mega2_repo, m2_plan_base, krd36_sha, exp_pcomm
             if len(touched) != 3 or set(touched) != {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}:
                 sys.exit("mega2 R73 paired review landing write set mismatch")
             continue
-        want_pid = EXPECTED_MEGA2_FULL_ORDER[member if member < continuation else member - 1]
+        member = member if member < continuation else member - 1
+        resume = EXPECTED_MEGA2_FULL_ORDER.index("KRD-30") + 1
+        if resume <= member < resume + 2:
+            previous = "d966006ba2c304617a1274a524e526138a6d4485"
+            if member == resume:
+                if csha != previous or want_parent != "24268b9462359b23b54ffcad8f73385c24f1b487" or subj != "docs(plan): freeze R75 paired readiness review":
+                    sys.exit("unexpected R75 paired review landing")
+            elif want_parent != previous or subj != "docs(plan): freeze R77 paired readiness review":
+                sys.exit("unexpected R77 paired review landing")
+            touched = subprocess.check_output(["libra", "diff", "--no-pager", "--name-only", want_parent, csha], cwd=str(mega2_repo), text=True).splitlines()
+            if len(touched) != 3 or set(touched) != {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}:
+                sys.exit("unexpected post-repair governance write set")
+            continue
+        want_pid = EXPECTED_MEGA2_FULL_ORDER[member if member < resume else member - 2]
         if hits != [want_pid]:
             sys.exit(f"mega2 commit {csha} order/subject mismatch: want={[want_pid]} found={hits} ({subj!r})")
         if want_pid == "KRD-36":
@@ -29543,7 +30672,7 @@ print("KRD36_HANDOFF_SEALED_OK")
 PY
 ```
 
-**Dependencies:** `KRD-30`, `DEP-KRD-04`, `DEP-KRD-06`, `../megaui KUI-39`, `../megaui KUI-40`
+**Dependencies:** `KRD-30`, `DEP-KRD-04`, `DEP-KRD-06`
 
 **Deliverables:** `docs/plan/plan-20261212-kubernetes-readiness.md`（共存全栈 401/200/WS 拒绝联调实证与 `DEP-KRD-05` 移交记录）、`docs/plan/plan-status.md`、`docs/plan/README.md`
 
@@ -29553,7 +30682,7 @@ PY
 
 **Files likely touched:** docs/plan/plan-20261212-kubernetes-readiness.md, docs/plan/plan-status.md, docs/plan/README.md
 
-**Docs and compatibility impact:** 零代码改动，仅在计划与共享状态账本记录共存四镜像联调结果（绑定仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256` 与同胞 `megaui` 34 笔有序签名提交链，`VER2..VER5` 入口先验证非符号链接与非输入别名并吊销旧封签与历史阶段再校验 `KRD36_RUN_ID`，且 67 个成员（另有三笔治理提交）`KRD-01..15,19..70` 与唯一可见 `KRD-36`/唯一证据表提交后经 `VER6` 入口先核安路径并吊销旧封签再校 `KRD36_RUN_ID`、`type+==` 判等与肯定式证据链，且 `VER3`/`VER6` 以 `.krd36-transition.lock` 排他锁和单调 `generation` 在锁内复核吊销、代际与归属，经原子 no-replace create 写出封签 `DEP_KRD_05_HANDOFF_FILE`）并正式封签 `DEP-KRD-05`，待 KRD-71..78、KRD-16 依次验收签名后向 `../megaui` `KUI-38`/`KUI-12`/`KUI-13` 开放消费；如实保持 `v0.73` 交付边界与测试 Redis / Compose 五项 `test -z` 预检及无残留约定。
+**Docs and compatibility impact:** 零代码改动，仅在计划与共享状态账本记录共存四镜像联调结果（绑定仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256` 与同胞 `megaui` 36 笔有序签名提交链，`VER2..VER5` 入口先验证非符号链接与非输入别名并吊销旧封签与历史阶段再校验 `KRD36_RUN_ID`，且 67 个成员（另有五笔治理提交）`KRD-01..15,19..70` 与唯一可见 `KRD-36`/唯一证据表提交后经 `VER6` 入口先核安路径并吊销旧封签再校 `KRD36_RUN_ID`、`type+==` 判等与肯定式证据链，且 `VER3`/`VER6` 以 `.krd36-transition.lock` 排他锁和单调 `generation` 在锁内复核吊销、代际与归属，经原子 no-replace create 写出封签 `DEP_KRD_05_HANDOFF_FILE`）并正式封签 `DEP-KRD-05`，待 KRD-71..78、KRD-16 依次验收签名后向 `../megaui` `KUI-38`/`KUI-12`/`KUI-13` 开放消费；如实保持 `v0.77` 交付边界与测试 Redis / Compose 五项 `test -z` 预检及无残留约定。
 
 **Rollback mode:** `revert`
 
@@ -29571,7 +30700,7 @@ PY
 
 **C/D coverage from:** `KRD-17`
 
-**Granularity:** `type=handoff; axis=测试 Compose 四镜像共存协作鉴权、WS 拒绝联调与 DEP-KRD-05 移交; recovery=单提交 revert; complete=yes; self-contained=yes; AC=20/20; VER=6/20; landing=0; prod-files=0; scope=S; deps=KRD-30,DEP-KRD-04,DEP-KRD-06,../megaui KUI-39,../megaui KUI-40; writeset=序列化于 KRD-30; release=no-release; split-from=KRD-30; exception=N/A`
+**Granularity:** `type=handoff; axis=测试 Compose 四镜像共存协作鉴权、WS 拒绝联调与 DEP-KRD-05 移交; recovery=单提交 revert; complete=yes; self-contained=yes; AC=20/20; VER=6/20; landing=0; prod-files=0; scope=S; deps=KRD-30,DEP-KRD-04,DEP-KRD-06; writeset=序列化于 KRD-30; release=no-release; split-from=KRD-30; exception=N/A`
 
 ---
 
@@ -30309,7 +31438,7 @@ PY
 
 ### Task KRD-16: 七表面合并与 Rust API 发布判定
 
-> R75 暂停本卡执行。候选交接后须重写下游约束并重新配对双审签名。本卡历史脚本不作为修复窗口准入。
+> 准入受 R77 配对复审与新候选重放约束，原缺失文档联调失败的运行记录不得复用。
 
 **Task type:** `audit`
 
@@ -30405,13 +31534,13 @@ PY
 
 ### Task KRD-17: `REL-KRD-01` 唯一双仓协调 `patch` 发布点（`v${NEXT_PATCH}`）
 
-> R75 暂停本卡执行。候选交接后须重写下游约束并重新配对双审签名。本卡历史脚本不作为修复窗口准入。
+> 准入受 R77 配对复审与新候选重放约束，原缺失文档联调失败的运行记录不得复用。
 
 **Task type:** `release`
 
 **Lifecycle / Acceptance:** `pending` / `空`
 
-**Description:** 在 `KRD-16` 确认适用 `patch`、`DEP-KRD-04` 按发布仲裁冻结 `NEXT_PATCH`、`DEP-KRD-01` 冻结 `MEGAUI_VERIFIED_SHA` 之后，执行唯一一次双仓 `patch` 发布。`fmt`、`clippy`、`build`、`build --tests`、`cargo test --all`、最终树双形态 `/api/openapi.json`，以及 `repository-gates.yml`、`ci.yml`、`docker.yml` 的 run/job/attempt（mega2 的 `docker.yml` 为 4 个 job，megaui 的 `docker.yml` 为 8 个 job）都记在下方不计数的 Inherited ER-04 Gate Checklist，不进入 G-03 的 AC/VER。相对 `PLAN_BASE` 的门禁是路径白名单，不是 `libra diff --exit-code`。白名单与非循环审核 provenance 校验（`X9-01` + `X9-02` + `X11-01..03` + `X11-P2-1` + `X12-02` + `X12-03` + `N-1` + `X14-01`/`02`）要求：40-hex `PLAN_BASE`、64-hex `EXPECTED_PLAN_BLOB_SHA256`、64-hex `REVIEWED_PLAN_BLOB_SHA256`（`mega2`）与 64-hex `MEGAUI_REVIEWED_PLAN_BLOB_SHA256`（`megaui`），以及位于双仓之外的独立文件 `APPROVED_REVIEW_RECEIPT`（含 `review_round == ACTIVE_REVIEW_ROUND`［`"R73"`］与 `mega2`/`megaui` 两个嵌套子记录）、`REVIEWED_PLAN_BLOB_FILE`、`MEGAUI_REVIEWED_PLAN_BLOB_FILE`、`CLAUDE_REVIEW_REPORT` 与 `CODEX_REVIEW_REPORT`（`outside_file` 在 `.resolve()` 前先强制校验 `is_absolute()` 且经 `bind_receipt_and_override` 严格校验并禁止环境变量覆盖指向与收据不同的文件或绕过不存在快照，`X11-02`；强制两报告解析路径不同、`not os.path.samefile`、报告 SHA-256 与字节均互异、文件名含对应规范角色标识、前 5 个非空行精确按序正则匹配 `^mega2 Verdict: PASS \(P0=0, P1=0, P2=\d+\)$` / `^megaui Verdict: PASS \(P0=0, P1=0, P2=\d+\)$` / `^Overall Verdict: PASS$` / `^mega2 reviewed_plan_blob_sha256: ([0-9a-f]{64})$` / `^megaui reviewed_plan_blob_sha256: ([0-9a-f]{64})$`，其中第 4 行哈希须严格等于 `mega2` 冻结摘要且第 5 行哈希须严格等于 `MEGAUI_REVIEWED_PLAN_BLOB_SHA256` 与 `receipt["megaui"]["reviewed_plan_blob_sha256"]` 并在双报告逐行 `normalize_report_line` 与全文软换行/引用折叠 `normalize_report_doc` 后对 5 项声明精确计数 `== 1`［以单遍 `render_md_visible` 先行保护行内 code span 与反斜杠转义、支持 HTML5 `--!?>` 与短注释 `<!-->` / `<!--->`、GFM 跨 `|` 表格注释不吞文本、按容器感知 `collect_ref_defs`（列表/引用/多段续行并排除 `~~~`/4 空格缩进代码块）解析定义后仅剥已定义完整/折叠引用而保留未定义引用可见、`normalize_report_lines`/`normalize_report_doc` 按 `_norm_literal_code` 保持 `~~~`/缩进代码块可见、`CONFUSABLES` 于 `NFKC` 前后双映（含 `τ`/`є`/`℮`/`Ꭰ`/`ɗ`/`ƫ`/`ᴦ`）与 `_JOIN`，`X10-01`..`X18-02`/`N-1`］）。六段单射保护投影 `canonicalize_protected_plan`（`X9-02`/`X10-02`/`X11-01`/`X12-03`/`X13-03`）：严格按 CommonMark `0..3` 空格边界追踪动态围栏并在非代码块内以 `CHECKBOX:<len>:<prefix>\x00<suffix>` 长度定界序列化（`CHECKBOX_RE` 限定 `^[ ]{0,3}` 且 `-` 与状态框间至少一个空白），`extract_protected_slices` 同受围栏感知，锁定第 0 字节起到 `## 评审结论与修订记录` 前一行、`## 已决议设计决策 .. ## 任务卡`、`## 测试矩阵 .. ## 实施证据汇总`（含 `## 兼容与文档收口`，直至 `KRD-18` 收口前保持 `[ ]`）及 `## 非目标与延后项 .. ## 完成判据` 逐字节不变，仅在卡片区与 `## 完成判据 .. EOF` 非代码块内按 `^([ ]{0,3}-[ \t]+)\[( |x|X)\x5d([ \t]+.*)$` 放行真实复选框（含合法 `0..3` 空格缩进与大写 `X`），且仅卡片区另放行 8 组文档化合法 `Lifecycle / Acceptance`，全文六段单射投影在 `REVIEWED_PLAN_BLOB_FILE`、`auth_sha` 权威 blob 与暂存释放树之间必须完全一致；allowed 写集仅从 `reviewed_slice` 解析，且由 `verify_review_log` 按 `ACTIVE_REVIEW_ROUND="R73"` 与 `ACTIVE_PLAN_VERSION="v0.73"` 先经反引号隔离并支持 `--!?>` 与短注释、禁表行 `<!--` 语法的 `strip_unfenced_html_comments` 执行全文围栏感知并仅允许 `## Review log` 下唯一一张非围栏六列表格（强制表行首尾 `|`、对活动轮全 6 列严格锁定 `Scope == frozen v0.73`、合计 `P2` 与 `<owner>` ASCII 约束并扩 `REV_CONFLICT_RE`，核对三条 64-hex Typed SHA，`X12-02`..`X18-02`/`N-2`）；局部 tag 通过 `libra rev-parse --verify refs/tags/v${NEXT_PATCH}^{commit}` 结合 `$TMP_TAG` 首部空白行前精确 `^object` 解析（`M9-06`/`M10-02`）。若因 `DEP-KRD-04`（含 `O-2`：`deploy-local` 先将账本改动提交到 `main`）在保持计划内容不变下执行 rebase，重锚 `PLAN_BASE` 时同步提供仓外 `ORIGINAL_REVIEW_RECEIPT` 绑定 `rebased_from_plan_base`、原始双仓 `reviewed_plan_blob_sha256`、`normative_slice_sha256`、`mega2.plan_blob_sha256` 与两份评审报告 SHA-256。本次不允许插入计划修订提交。保护正文如需改动必须重新双审、重新落地并重做全部验收与交接。镜像与 job 核验对两仓分别只执行**一次** `runs` API 查询，并在同一 `RUN_ID` / `RUN_ATTEMPT` 下即时查验 `attempts/${RUN_ATTEMPT}/jobs` 全数成功（mega2 4 jobs，megaui 8 jobs），再下载 `mega2-manifest-digest-attempt-${RUN_ATTEMPT}` / `megaui-manifest-digests-attempt-${RUN_ATTEMPT}`，以 Python 条件判断（全程零 `assert`，防止 `PYTHONOPTIMIZE=1` 旁路）与 `docker buildx imagetools inspect` 核验全部 4 枚双架构镜像。 手写 Release notes 必须逐项包含表面①的 Worker ID 兼容性例外、既有库全部旧签发者停机后按经审计的历史上界割接、UID 10001 数据卷属主迁移、Redis 的 run_id 改变后拒签并手工恢复的操作步骤与回退边界。 校验联调后恰为 KUI-12、KUI-13 两笔单父签名精确三文档提交，保留原交接表但夹入产品提交必须拒绝。 VER 覆盖 KRD-16 非单父、错主题、空签名、缺 DCO 或缺一文件负控。提交 KRD-17 前固定暂存树 `libra write-tree`，提交后推送前核实单父 KRD-16、唯一任务号、非空 gpgsig、末尾 DCO、提交树完全一致。
+**Description:** 在 `KRD-16` 确认适用 `patch`、`DEP-KRD-04` 按发布仲裁冻结 `NEXT_PATCH`、`DEP-KRD-01` 冻结 `MEGAUI_VERIFIED_SHA` 之后，执行唯一一次双仓 `patch` 发布。`fmt`、`clippy`、`build`、`build --tests`、`cargo test --all`、最终树双形态 `/api/openapi.json`，以及 `repository-gates.yml`、`ci.yml`、`docker.yml` 的 run/job/attempt（mega2 的 `docker.yml` 为 4 个 job，megaui 的 `docker.yml` 为 8 个 job）都记在下方不计数的 Inherited ER-04 Gate Checklist，不进入 G-03 的 AC/VER。相对 `PLAN_BASE` 的门禁是路径白名单，不是 `libra diff --exit-code`。白名单与非循环审核 provenance 校验（`X9-01` + `X9-02` + `X11-01..03` + `X11-P2-1` + `X12-02` + `X12-03` + `N-1` + `X14-01`/`02`）要求：40-hex `PLAN_BASE`、64-hex `EXPECTED_PLAN_BLOB_SHA256`、64-hex `REVIEWED_PLAN_BLOB_SHA256`（`mega2`）与 64-hex `MEGAUI_REVIEWED_PLAN_BLOB_SHA256`（`megaui`），以及位于双仓之外的独立文件 `APPROVED_REVIEW_RECEIPT`（含 `review_round == ACTIVE_REVIEW_ROUND`［`"R77"`］与 `mega2`/`megaui` 两个嵌套子记录）、`REVIEWED_PLAN_BLOB_FILE`、`MEGAUI_REVIEWED_PLAN_BLOB_FILE`、`CLAUDE_REVIEW_REPORT` 与 `CODEX_REVIEW_REPORT`（`outside_file` 在 `.resolve()` 前先强制校验 `is_absolute()` 且经 `bind_receipt_and_override` 严格校验并禁止环境变量覆盖指向与收据不同的文件或绕过不存在快照，`X11-02`；强制两报告解析路径不同、`not os.path.samefile`、报告 SHA-256 与字节均互异、文件名含对应规范角色标识、前 5 个非空行精确按序正则匹配 `^mega2 Verdict: PASS \(P0=0, P1=0, P2=\d+\)$` / `^megaui Verdict: PASS \(P0=0, P1=0, P2=\d+\)$` / `^Overall Verdict: PASS$` / `^mega2 reviewed_plan_blob_sha256: ([0-9a-f]{64})$` / `^megaui reviewed_plan_blob_sha256: ([0-9a-f]{64})$`，其中第 4 行哈希须严格等于 `mega2` 冻结摘要且第 5 行哈希须严格等于 `MEGAUI_REVIEWED_PLAN_BLOB_SHA256` 与 `receipt["megaui"]["reviewed_plan_blob_sha256"]` 并在双报告逐行 `normalize_report_line` 与全文软换行/引用折叠 `normalize_report_doc` 后对 5 项声明精确计数 `== 1`［以单遍 `render_md_visible` 先行保护行内 code span 与反斜杠转义、支持 HTML5 `--!?>` 与短注释 `<!-->` / `<!--->`、GFM 跨 `|` 表格注释不吞文本、按容器感知 `collect_ref_defs`（列表/引用/多段续行并排除 `~~~`/4 空格缩进代码块）解析定义后仅剥已定义完整/折叠引用而保留未定义引用可见、`normalize_report_lines`/`normalize_report_doc` 按 `_norm_literal_code` 保持 `~~~`/缩进代码块可见、`CONFUSABLES` 于 `NFKC` 前后双映（含 `τ`/`є`/`℮`/`Ꭰ`/`ɗ`/`ƫ`/`ᴦ`）与 `_JOIN`，`X10-01`..`X18-02`/`N-1`］）。六段单射保护投影 `canonicalize_protected_plan`（`X9-02`/`X10-02`/`X11-01`/`X12-03`/`X13-03`）：严格按 CommonMark `0..3` 空格边界追踪动态围栏并在非代码块内以 `CHECKBOX:<len>:<prefix>\x00<suffix>` 长度定界序列化（`CHECKBOX_RE` 限定 `^[ ]{0,3}` 且 `-` 与状态框间至少一个空白），`extract_protected_slices` 同受围栏感知，锁定第 0 字节起到 `## 评审结论与修订记录` 前一行、`## 已决议设计决策 .. ## 任务卡`、`## 测试矩阵 .. ## 实施证据汇总`（含 `## 兼容与文档收口`，直至 `KRD-18` 收口前保持 `[ ]`）及 `## 非目标与延后项 .. ## 完成判据` 逐字节不变，仅在卡片区与 `## 完成判据 .. EOF` 非代码块内按 `^([ ]{0,3}-[ \t]+)\[( |x|X)\x5d([ \t]+.*)$` 放行真实复选框（含合法 `0..3` 空格缩进与大写 `X`），且仅卡片区另放行 8 组文档化合法 `Lifecycle / Acceptance`，全文六段单射投影在 `REVIEWED_PLAN_BLOB_FILE`、`auth_sha` 权威 blob 与暂存释放树之间必须完全一致；allowed 写集仅从 `reviewed_slice` 解析，且由 `verify_review_log` 按 `ACTIVE_REVIEW_ROUND="R77"` 与 `ACTIVE_PLAN_VERSION="v0.77"` 先经反引号隔离并支持 `--!?>` 与短注释、禁表行 `<!--` 语法的 `strip_unfenced_html_comments` 执行全文围栏感知并仅允许 `## Review log` 下唯一一张非围栏六列表格（强制表行首尾 `|`、对活动轮全 6 列严格锁定 `Scope == frozen v0.77`、合计 `P2` 与 `<owner>` ASCII 约束并扩 `REV_CONFLICT_RE`，核对三条 64-hex Typed SHA，`X12-02`..`X18-02`/`N-2`）；局部 tag 通过 `libra rev-parse --verify refs/tags/v${NEXT_PATCH}^{commit}` 结合 `$TMP_TAG` 首部空白行前精确 `^object` 解析（`M9-06`/`M10-02`）。若因 `DEP-KRD-04`（含 `O-2`：`deploy-local` 先将账本改动提交到 `main`）在保持计划内容不变下执行 rebase，重锚 `PLAN_BASE` 时同步提供仓外 `ORIGINAL_REVIEW_RECEIPT` 绑定 `rebased_from_plan_base`、原始双仓 `reviewed_plan_blob_sha256`、`normative_slice_sha256`、`mega2.plan_blob_sha256` 与两份评审报告 SHA-256。本次不允许插入计划修订提交。保护正文如需改动必须重新双审、重新落地并重做全部验收与交接。镜像与 job 核验对两仓分别只执行**一次** `runs` API 查询，并在同一 `RUN_ID` / `RUN_ATTEMPT` 下即时查验 `attempts/${RUN_ATTEMPT}/jobs` 全数成功（mega2 4 jobs，megaui 8 jobs），再下载 `mega2-manifest-digest-attempt-${RUN_ATTEMPT}` / `megaui-manifest-digests-attempt-${RUN_ATTEMPT}`，以 Python 条件判断（全程零 `assert`，防止 `PYTHONOPTIMIZE=1` 旁路）与 `docker buildx imagetools inspect` 核验全部 4 枚双架构镜像。 手写 Release notes 必须逐项包含表面①的 Worker ID 兼容性例外、既有库全部旧签发者停机后按经审计的历史上界割接、UID 10001 数据卷属主迁移、Redis 的 run_id 改变后拒签并手工恢复的操作步骤与回退边界。 校验联调后恰为 KUI-12、KUI-13 两笔单父签名精确三文档提交，保留原交接表但夹入产品提交必须拒绝。 VER 覆盖 KRD-16 非单父、错主题、空签名、缺 DCO 或缺一文件负控。提交 KRD-17 前固定暂存树 `libra write-tree`，提交后推送前核实单父 KRD-16、唯一任务号、非空 gpgsig、末尾 DCO、提交树完全一致。
 
 **Out of scope:** Inherited；不在本卡新增产品行为。推送之后才产生的 run ID 回填归 `KRD-18`。
 
@@ -30797,8 +31926,8 @@ from pathlib import Path
 
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
-ACTIVE_REVIEW_ROUND = "R75"
-ACTIVE_PLAN_VERSION = "v0.75"
+ACTIVE_REVIEW_ROUND = "R77"
+ACTIVE_PLAN_VERSION = "v0.77"
 DOCS = {
     "docs/plan/plan-20261212-kubernetes-readiness.md",
     "docs/plan/plan-status.md",
@@ -32804,7 +33933,7 @@ def verify_review_base(name, record, chain_base, chain_digest, predecessor):
     header, sep, body = vcs("log", "-n", "1", "--pretty=raw", reviewed).decode().partition("\n\n")
     if not sep or re.findall(r"(?m)^parent (\S+)$", header) != [predecessor] or not re.search(r"(?m)^gpgsig \S", header):
         sys.exit(name + " review signature or predecessor mismatch")
-    if body.strip().splitlines()[0] != "docs(plan): freeze R75 paired readiness review" or not re.search(r"(?m)^\s*Signed-off-by: [^\n]+ <[^>\n]+>\s*\Z", body):
+    if body.strip().splitlines()[0] != "docs(plan): freeze R77 paired readiness review" or not re.search(r"(?m)^\s*Signed-off-by: [^\n]+ <[^>\n]+>\s*\Z", body):
         sys.exit(name + " review subject or DCO mismatch")
     changed = vcs("diff", "--name-only", predecessor, reviewed).decode().splitlines()
     if len(changed) != 3 or set(changed) != DOCS:
@@ -32813,8 +33942,8 @@ def verify_review_base(name, record, chain_base, chain_digest, predecessor):
         sys.exit(name + " signed review plan bytes changed")
     return reviewed
 
-auth_sha = verify_review_base("mega2", m2_rec, "6b3311a2d4fa228f77c051e2dcbefe2f788cbb57", "2bbdbf7b02a9f3e316a6d2edb02078d49f859f6de2df3012c51ee3fdf3c9d4a1", "24268b9462359b23b54ffcad8f73385c24f1b487")
-verify_review_base("megaui", mu_rec, "c554ad5f0580013973133568e9c1f1170f444a34", "3a77e460d0ea563d9f3f101e5a806b2bb0af727e3cd76657b04e04f5afa2f854", "31af420169305f20d1da57c9bf3b904d70974baa")
+auth_sha = verify_review_base("mega2", m2_rec, "6b3311a2d4fa228f77c051e2dcbefe2f788cbb57", "2bbdbf7b02a9f3e316a6d2edb02078d49f859f6de2df3012c51ee3fdf3c9d4a1", "d966006ba2c304617a1274a524e526138a6d4485")
+verify_review_base("megaui", mu_rec, "c554ad5f0580013973133568e9c1f1170f444a34", "3a77e460d0ea563d9f3f101e5a806b2bb0af727e3cd76657b04e04f5afa2f854", "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e")
 
 def verify_partner_plan(revision):
     peer_bytes = subprocess.check_output(["libra", "--no-pager", "show", revision + ":docs/plan/plan-20261212-kubernetes-readiness.md"], cwd=repo_root.parent / "megaui")
@@ -32871,7 +34000,7 @@ def exact_handoff(raw, digest_key):
             type(v) is not str or not re.fullmatch(r"sha256:[0-9a-f]{64}", v) for v in images.values()) or len(set(images.values())) != 3:
         sys.exit("invalid handoff images")
     entries = data[commits]
-    if type(entries) is not dict or len(entries) != (34 if candidate else 24) or any(
+    if type(entries) is not dict or len(entries) != (36 if candidate else 24) or any(
             type(v) is not str or not re.fullmatch(r"[0-9a-f]{40}", v) for v in entries.values()) or len(set(entries.values())) != len(entries):
         sys.exit("invalid handoff commits")
     if candidate:
@@ -33075,8 +34204,8 @@ def verify_release_handoff():
         return obj
     integration = handoff("DEP_KRD_05_HANDOFF_FILE", "dep_krd_05_sha256", "DEP_KRD_05_HANDOFF_SHA256")
     producer_anchor(integration, field("DEP_KRD_05_HANDOFF_SHA256"))
-    if not (os.environ.get("DEP_KUI_05_BUNDLE_SHA256") == field("DEP_KUI_05_BUNDLE_SHA256") == "72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175"):
-        sys.exit("original KUI-28 external digest does not match the frozen handoff")
+    if not (os.environ.get("DEP_KUI_05_BUNDLE_SHA256") == field("DEP_KUI_05_BUNDLE_SHA256") == "f50f38a7ad6d4fcb0533c117050bca8d860590b8c16210f4321b562950380466"):
+        sys.exit("KUI-40 external digest does not match the frozen handoff")
     candidate = handoff("DEP_KUI_05_HANDOFF_FILE", "handoff_bundle_sha256", "DEP_KUI_05_BUNDLE_SHA256")
     if integration["dep_kui_05_bundle_sha256"] != field("DEP_KUI_05_BUNDLE_SHA256"):
         sys.exit("candidate changed after integration")
@@ -33094,28 +34223,28 @@ def verify_release_handoff():
     if ui("merge-base", partner_base, compose) != partner_base or ui("merge-base", compose, peer_sha) != compose:
         sys.exit("candidate detached from partner release")
     def verified_review_tail(workspace, candidate, chain):
-        if candidate != "00834e5a0e6563f31f64247cbf12d400f7b4f482" or len(chain) < 3:
-            sys.exit("missing signed R73 continuation of the sealed KUI-28 candidate")
+        if candidate != "082bcf77e34a6ff4aa4125bdc03ff3d3a975a49e" or len(chain) < 3:
+            sys.exit("missing signed R77 continuation of the sealed KUI-40 candidate")
         def read(*args):
             return subprocess.check_output(["libra", "--no-pager", *args], cwd=str(workspace), text=True)
         parent = candidate
         documents = {"docs/plan/plan-20261212-kubernetes-readiness.md", "docs/plan/plan-status.md", "docs/plan/README.md"}
         for revision, subject, files in (
-            (chain[0], "docs(plan): freeze R73 paired readiness review", documents),
-            (chain[1], "docs(plan): synchronize R73 long plan index", {"docs/plan/plan-long.md"}),
+            (chain[0], "docs(plan): freeze R77 paired readiness review", documents),
+            (chain[1], "docs(plan): synchronize R77 long plan index", {"docs/plan/plan-long.md"}),
             (chain[2], "docs(plan): KUI-38 audit storage and mail compatibility", documents),
         ):
             raw = read("log", "-n", "1", "--pretty=raw", revision)
             header, separator, body = raw.partition("\n\n")
             if not separator or re.findall(r"(?m)^parent (\S+)$", header) != [parent]:
-                sys.exit("invalid R73 post-compose parent")
+                sys.exit("invalid R77 post-compose parent")
             if not re.search(r"(?m)^gpgsig \S", header) or not has_valid_final_sob(body):
-                sys.exit("invalid R73 post-compose signature or DCO")
+                sys.exit("invalid R77 post-compose signature or DCO")
             if not body.strip() or body.strip().splitlines()[0] != subject:
-                sys.exit("invalid R73 post-compose subject")
+                sys.exit("invalid R77 post-compose subject")
             changed = read("diff", "--name-only", parent, revision).splitlines()
             if len(changed) != len(files) or set(changed) != files:
-                sys.exit("invalid R73 post-compose write set")
+                sys.exit("invalid R77 post-compose write set")
             parent = revision
         return parent, chain[3:]
     chain = ui("rev-list", "--reverse", compose + ".." + peer_sha).splitlines()
@@ -33140,7 +34269,7 @@ def verify_release_handoff():
         if not re.fullmatch(r"[0-9a-f]{40}", sha) or sha == "0"*40:
             sys.exit("missing frozen KRD-36 revision")
         groups = {
-            "①": ("E2E_LIVE_OK", "E2E_CLEAN_OK", "UI_00834E5A0E6563F31F64247CBF12D400F7B4F482_OK", "ENGINE_"+sha.upper()+"_OK"),
+            "①": ("E2E_LIVE_OK", "E2E_CLEAN_OK", "UI_082BCF77E34A6FF4AA4125BDC03FF3D3A975A49E_OK", "ENGINE_"+sha.upper()+"_OK"),
             "②": ("DEPS_PG_DRIZZLE_ORM_OK",),
             "⑤": ("HTTP_409_OK", "blocked_reconciliation"),
         }
@@ -33356,7 +34485,7 @@ print("PLAN_BASE_ALLOWLIST_OK")
 
 ### Task KRD-18: `REL-KRD-01` 组外终态仅证据收口
 
-> R75 暂停本卡执行。候选交接后须重写下游约束并重新配对双审签名。本卡历史脚本不作为修复窗口准入。
+> 准入受 R77 配对复审与新候选重放约束，原缺失文档联调失败的运行记录不得复用。
 
 **Task type:** `release`
 
@@ -34445,9 +35574,9 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 | `KRD-44` | `GAP-KRD-19` | `macos-orbstack-megaui-compose.yml` | `docs/deployment.{md,zh.md}` | OrbStack 根模板渲染 YAML 7 项核验与 `deploy-local.sh` 非回归门 |
 | `KRD-28` | `GAP-KRD-19` | `docker/docker-compose.test.yml` | `docs/deployment.md`、`docs/deployment.zh.md` | 测试 Compose `mega2` / `website-db-init` 参数化与 `migrate-locked.ts` 7 项静态 VER |
 | `KRD-45` | `GAP-KRD-19` | `docker/docker-compose.test.yml` | `docs/deployment.zh.md`、`docs/deployment.md` | 测试 Compose 共存 `override.yml` 六项静态合并契约 |
-| `KRD-48` | `GAP-KRD-19` | `docs/plan/*`（共存实启验证） | `N/A`（见 `KRD-30`） | 隔离共存栈五项 `test -z` 预检、启动前仓外 `DEP_KUI_05_HANDOFF_FILE`/`DEP_KUI_05_BUNDLE_SHA256`/同胞 34 笔有序签名链核验，VER2/VER3 均实启校验 `.Image`/OCI 标签、`db-init 0`、`/readyz 200` |
-| `KRD-35` | `GAP-KRD-19` | `docker/docker-compose.test.yml` | `docs/deployment.md`、`docs/deployment.zh.md` | 测试 Compose `megaui-next` 参数化、清除 `NEXT_PUBLIC_`、`MEGA_COLLAB_BROWSER_URL`、启动前 `DEP_KUI_05_HANDOFF_FILE`+同胞 34 笔有序签名链与 VER5/6 容器绑定及共存 `/api/livez` |
-| `KRD-30` | `GAP-KRD-19` | `docker/docker-compose.test.yml` | `docs/deployment.{md,zh.md}` | 测试 Compose `megaui-collab` 去 dev 开关、接通鉴权 URL/token、启动前 `DEP_KUI_05_HANDOFF_FILE`+同胞 34 笔有序签名链与 VER4/5 容器绑定及共存 `/readyz` |
+| `KRD-48` | `GAP-KRD-19` | `docs/plan/*`（共存实启验证） | `N/A`（见 `KRD-30`） | 隔离共存栈五项 `test -z` 预检、启动前仓外 `DEP_KUI_05_HANDOFF_FILE`/`DEP_KUI_05_BUNDLE_SHA256`/同胞 36 笔有序签名链核验，VER2/VER3 均实启校验 `.Image`/OCI 标签、`db-init 0`、`/readyz 200` |
+| `KRD-35` | `GAP-KRD-19` | `docker/docker-compose.test.yml` | `docs/deployment.md`、`docs/deployment.zh.md` | 测试 Compose `megaui-next` 参数化、清除 `NEXT_PUBLIC_`、`MEGA_COLLAB_BROWSER_URL`、启动前 `DEP_KUI_05_HANDOFF_FILE`+同胞 36 笔有序签名链与 VER5/6 容器绑定及共存 `/api/livez` |
+| `KRD-30` | `GAP-KRD-19` | `docker/docker-compose.test.yml` | `docs/deployment.{md,zh.md}` | 测试 Compose `megaui-collab` 去 dev 开关、接通鉴权 URL/token、启动前 `DEP_KUI_05_HANDOFF_FILE`+同胞 36 笔有序签名链与 VER4/5 容器绑定及共存 `/readyz` |
 | `KRD-36` | `GAP-KRD-19` | `docs/plan/*`（`handoff`，零代码） | `plan-status.md`, `README.md` | 四镜像共存栈三重预检+保留卷负控、`VER2..5` 先判安全路径/拒符号链接/输入别名、`O_NOFOLLOW`+`.krd36-run-dir.json` 先持久化失效再吊销自属旧封签和有登记的历史阶段，未登记的临时文件保留并拒绝 后再校 `KRD36_RUN_ID`、`VER6` 核 `.krd36-run-dir.json` 与 `O_NOFOLLOW` 阶段文件+`type+==`+校验 `handoff_revoked is False`+`O_NONBLOCK` 拒 FIFO+严格单调阶段恢复+`VER3`/`VER6` 排他锁与 `generation` 代际复核+原子 no-replace create+唯一 `### 任务卡推进证据表`（78 卡完整/66 SHAs+`KRD-36` `self-commit`/`KRD-71..78、KRD-16/17/18` pending/67 张前置/产方卡封闭 VER+ER-05+精确路径 ER-06+肯定式 C-D）原子封签 `DEP_KRD_05_HANDOFF_FILE` |
 | `KRD-71` | VER2 清理和回执生效点审计 | 计划与文档 | `docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/README.md`、`docs/plan/plan-status.md` | VER2 清理和回执生效点审计，见卡内逐项证据 |
 | `KRD-72` | VER3 清理和回执生效点审计 | 计划与文档 | `docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/README.md`、`docs/plan/plan-status.md` | VER3 清理和回执生效点审计，见卡内逐项证据 |
@@ -34458,7 +35587,7 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 | `KRD-77` | 容器、平台及安装器兼容审计 | 计划与文档 | `docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/README.md`、`docs/plan/plan-status.md` | 容器、平台及安装器兼容审计，见卡内逐项证据 |
 | `KRD-78` | 协议、数据与运行时标识兼容审计 | 计划与文档 | `docs/plan/plan-20261212-kubernetes-readiness.md`、`docs/plan/README.md`、`docs/plan/plan-status.md` | 协议、数据与运行时标识兼容审计，见卡内逐项证据 |
 | `KRD-16` | 全平面审计 | `docs/plan/*` | 计划证据表 | 7 表面书面审计与精确 3 文件暂存差集 |
-| `KRD-17` | `REL-KRD-01` | `Cargo.toml`, `Cargo.lock` | 双仓 Release note | 路径白名单+前置全字段双仓嵌套收据+Setext/HTML T1-T6/GFM 细胞分割 `_iter_block_lines`+容器感知 `collect_ref_defs`+块 `--!?>`/行内 `-->`+`~~~`/缩进/表后代码保留+`CONFUSABLES`/`_JOIN`+HTML Type 7 与独立 `render_html_visible`+行内首 `--!?>`/PI 首 `>`+全计划非围栏 HTML 标签禁令+强类型 `ACTIVE_REVIEW_ROUND="R73"`+`v0.73`+`<owner>` ASCII+raw `_`→空格双检+扩 `REV_CONFLICT_RE`/`canonicalize_protected_plan`/`rev-parse ^{commit}`+`$TMP_TAG`/单次 `runs`+3x2 矩阵（零 `assert`） |
+| `KRD-17` | `REL-KRD-01` | `Cargo.toml`, `Cargo.lock` | 双仓 Release note | 路径白名单+前置全字段双仓嵌套收据+Setext/HTML T1-T6/GFM 细胞分割 `_iter_block_lines`+容器感知 `collect_ref_defs`+块 `--!?>`/行内 `-->`+`~~~`/缩进/表后代码保留+`CONFUSABLES`/`_JOIN`+HTML Type 7 与独立 `render_html_visible`+行内首 `--!?>`/PI 首 `>`+全计划非围栏 HTML 标签禁令+强类型 `ACTIVE_REVIEW_ROUND="R77"`+`v0.77`+`<owner>` ASCII+raw `_`→空格双检+扩 `REV_CONFLICT_RE`/`canonicalize_protected_plan`/`rev-parse ^{commit}`+`$TMP_TAG`/单次 `runs`+3x2 矩阵（零 `assert`） |
 | `KRD-18` | 终态闭合 | `docs/plan/{plan-20261212-kubernetes-readiness,plan-status,README}.md` | `plan-status.md`, `README.md` | 暂存 78 卡头一致、`--!?>` 与表行 `<!--` 禁令去注释+严格首尾 `\|` 单 7 列表闭合 77 前序与终态行 VER/ER-05/`check_er06_cd_cell`（先 `NFKC`/全角斜杠归一化、阻全角 N/A、`<100%` 百分比、`0 tests run` 与词数/链式比率）、绑定 `MEGA2_RELEASE_SHA` 勾选 `## 兼容与文档收口` 前 3 项，观察到 `success` 后闭合 |
 ---
 
@@ -34466,8 +35595,8 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 | 里程碑 | 完成条件 | 发布/证据 | 回滚或前滚 |
 |---|---|---|---|
-| `M0`（双审与计划落地） | `DEP-KRD-03` 解除（v0.75 的 R75 独立双审达到 0 P0 / 0 P1，按 `## Review log` 引言活动轮模板精确记录 `frozen v0.75 (mega2 + megaui + 5 ledgers)`、report 合计 `P2` 与三条 64-hex SHA，并绑定冻结双仓 `reviewed_plan_blob_sha256`、六段单射 `canonicalize_protected_plan` 摘要与仓外嵌套完整双仓收据/全声明互异双报告），冻结前按 KRD-36 与 KUI-12 原行内代码剥离与非围栏标签规则扫描两份计划，零命中且完成仅含 3 份计划文件的精确签名落地提交 | `Review log`、仓外收据/报告与落地提交 SHA | 修订计划正文 |
-| `M1`（运行/数据/安全/联调完成） | `KRD-01..KRD-15` 与 `KRD-19..KRD-78` 全部通过局部 A 门、全局继承门并精确签名提交（未推送） | 75 笔成员签名提交 SHA 和三笔治理提交 SHA 与 `DEP-KRD-05` 移交 | 未推送前逆序 `revert` |
+| `M0`（双审与计划落地） | `DEP-KRD-03` 解除（v0.77 的 R77 独立双审达到 0 P0 / 0 P1，按 `## Review log` 引言活动轮模板精确记录 `frozen v0.77 (mega2 + megaui + 5 ledgers)`、report 合计 `P2` 与三条 64-hex SHA，并绑定冻结双仓 `reviewed_plan_blob_sha256`、六段单射 `canonicalize_protected_plan` 摘要与仓外嵌套完整双仓收据/全声明互异双报告），冻结前按 KRD-36 与 KUI-12 原行内代码剥离与非围栏标签规则扫描两份计划，零命中且完成仅含 3 份计划文件的精确签名落地提交 | `Review log`、仓外收据/报告与落地提交 SHA | 修订计划正文 |
+| `M1`（运行/数据/安全/联调完成） | `KRD-01..KRD-15` 与 `KRD-19..KRD-78` 全部通过局部 A 门、全局继承门并精确签名提交（未推送） | 75 笔成员签名提交 SHA 和五笔治理提交 SHA 与 `DEP-KRD-05` 移交 | 未推送前逆序 `revert` |
 | `M2`（审计与协调双仓发布） | `KRD-16`、`DEP-KRD-01` 与 `DEP-KRD-04` 全就绪；`KRD-17` 冻结并发布唯一 `v${NEXT_PATCH}`，双方 `docker.yml` 与 4 digests 全绿 | `Cargo.toml` `${NEXT_PATCH}`、双仓 tag/Release、4 digests、`DEP-KRD-02` | `immutable-release`：禁删改 tag，故障按 ER-10 前滚下一补丁版本 |
 | `M3`（计划终态闭合） | 收口提交把 `KRD-01..KRD-17` 与 `KRD-19..KRD-78` 转为 `done / complete`，`KRD-18` 保持 `in-progress / remote-pending`。1 个工作日规则只观察并记录 `queued` / `in_progress` / `completed`。只有观察到 `success` 才把 `KRD-18` 转为 `done / complete` | `KRD-18` 3 文件无版本提交 SHA，外加后续状态同步 | 笔误仅 `forward-only` 文档勘误 |
 
@@ -34521,6 +35650,14 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 ---
 
 ## 实施证据汇总
+
+R77 双审（2026-12-19 17:59:12 UTC）。两仓同稿 Claude Code 和 Codex 均通过，P0、P1 为零。Codex 接受 Claude Code 五项与 Codex 两项 P2。DEP-KRD-03 和 DEP-KUI-01 均按当时签名轮次滚动生效，KRD-01 与 KUI-01 对应 R60，KUI-39 对应 R75。本轮 R77 约束重放和后续成员，保留历史卡原准入。KRD-71 入场独立程序按序校验 31 行编号、批次、退出码和两份摘要并留证，终态关联五批原始记录。KRD-77 核对 docker/README.md 遗留的 MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED，KRD-17 在 0.45.13 发行说明明确披露其已移除。KRD-17 额外复验候选权限、规范字节及权限与换行负控，KUI-12 另核对七表面完整顺序并交换两行作负控。前端按 38 个不推送成员、40 卡、五例外执行，EX-04 为 12/3，EX-05 为 22/81，KUI-38 不进入 KUI-40 封签。KUI-13 数量在后续账本同步。保护区残留历史称谓留待下次计划修订，实际审查锁定 R77。
+
+核对 R75 收据、原始报告、冻结与已签名计划字节，逐笔重放 66 + 36 个成员及 4 + 8 笔治理提交，逐笔核对父链、签名头、末尾 DCO、主题、写集及证据行，未发现越界。102 行通过计划证据校验。新候选消费函数 30 份完全一致，均绑定 KUI-40。两仓复读原始外部候选，在 44 笔实签历史上核对并拒绝 20 个单项变更对照及五项交接文件负控。五卡须待本轮签名落地核验后按序重放，KRD-36 待重放通过后方可重试。
+
+R76 未放行（2026-12-19 17:44:58 UTC）。两份原文及冻结七文件留存。接受全部 P1、P2。统一隔离索引、联调父链及 KUI-12 候选标记，明确预检七字段登记，补足签名与门项索引、重放证据格式，修正终态计数和五账本。未变更生产代码，未签名 R76，未开启推送。
+
+R75 落地复核。KRD-30 `24268b9462359b23b54ffcad8f73385c24f1b487` 后本仓 `d966006ba2c304617a1274a524e526138a6d4485`，前端 `31af420169305f20d1da57c9bf3b904d70974baa` 后 `fa237825bfc2bcc14bcae17243098267d12fde92` 和独立索引 `0135c2d0b542ed35bdddbaec5ddb4ea511297904`。两笔计划变更各精确三文档，索引仅 plan-long.md。复核单父、签名头、末尾 DCO、写集及两仓保护投影，前端两次签名归档各 249 条链接通过。只读 R75 收据摘要 `3c3ac91a842d7e5f367d7e6f129c25d009ab576349fdeb5cd8c5efa71a7a35e9`，R75 本仓已签名计划摘要 `6364f7e9cdebd6cc1a56692808d3b3d1c384f91690b55bb361712ad5953e486c`。
 
 R75 双审（2026-12-19 16:04:51 UTC）。两仓同稿 Claude Code 和 Codex 均通过，P0、P1 为零。接受 Claude Code 七项及 Codex 四项 P2。原五张消费卡的历史验收不作新凭证，下一轮配对复审逐卡标记重放、以 DEP-KRD-06 收敛重复依赖，修正历史段落、38/40 成员口径、五项例外和旧交付名称。KUI-39、KUI-40 固定主题为 `fix(web): KUI-39 deny collaboration access for missing documents`、`docs(plan): KUI-40 seal rebuilt readiness candidates`。新候选签发前独立锁定收据及检查器摘要，复用签名计划函数复核。按 VER 序号保存检查结果和实际运行证据，分开记录候选生成与 VER78..81 的复读、摘要比对、无旧消费者、验属释放及复扫。旧进程已退出，已从原只读根重验原 34 成员、三镜像、守护进程和摘要并恢复原根进程。若只释放部分角色，先按原记录逐角色核实剩余归属并完成复扫，再复验新候选。环境失败用原签名 SHA 和新随机标签重跑，需变更签名链时停止并重新配对复审。新交接不替代 KRD-36 对实际打包行为的验证。
 
@@ -35030,12 +36167,12 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 
 > 全部 `PLAN_BASE` / `CARD_BASE`、测试计数、SHA-256、提交 SHA、tag、Release URL、A–D 门、全局继承门、`KRD-16` 7 表面书面审计记录与仓外 `APPROVED_REVIEW_RECEIPT` / `CLAUDE_REVIEW_REPORT` / `CODEX_REVIEW_REPORT` / `REVIEWED_PLAN_BLOB_FILE` / 可选 `ORIGINAL_REVIEW_RECEIPT` 重锚凭据摘要均写入本节（严禁仓内新建外部证据文件）。
 > - `PLAN_BASE`：`6b3311a2d4fa228f77c051e2dcbefe2f788cbb57`。R60 原始签名链起点，续接见实施顺序。
-> - `REVIEWED_PLAN_BLOB_SHA256` / `MEGAUI_REVIEWED_PLAN_BLOB_SHA256`：`f1293fad4d4a0386934ea401146cd7516825d292a4d7b2029277a1cdd8bd50d3` / `1a9325659f4b70a6735f2e9706bd1814125424e283acac37f8f7f44ceaf09875`（双 64-hex，预批注冻结的 `v0.75` 双计划字节 SHA-256，由互异的 R75 `CLAUDE_REVIEW_REPORT` 与 `CODEX_REVIEW_REPORT` 在逐行与全文折叠后均精确唯一声明一次）。
-> - `NORMATIVE_SLICE_SHA256`：`fff8a8233f3169c82236d12c07924378017964b7523851b7b8ce29672a2cde0b`（64-hex，经六段单射标签化保护投影 `canonicalize_protected_plan` 规范化后的计划保护投影 SHA-256：带 `TEXT:`/`CHECKBOX:`/`LIFECYCLE:` 行标记与字节长度定界，锁定第 0 字节起到 `## 评审结论与修订记录`、`## 已决议设计决策..## 任务卡`、`## 测试矩阵..## 实施证据汇总`［含 `## 兼容与文档收口`］及 `## 非目标与延后项..## 完成判据` 逐字节不变；仅卡片区与 `## 完成判据..EOF` 非代码块内按 CommonMark `0..3` 空格规则放行 `[ ]`/`[x]`/`[X]` 勾选框（`-` 后至少一个空白并以 `CHECKBOX:<len>:<prefix>\x00<suffix>` 长度定界），`## 兼容与文档收口` 锁定至 `KRD-17` 后于 `KRD-18` 绑定 `MEGA2_RELEASE_SHA` 勾选，卡片区另放行 8 组文档化合法 `Lifecycle / Acceptance`）。
-> - `EXPECTED_PLAN_BLOB_SHA256`：`7a8a61b0c6d962adfba42512661c85c49102773afa7dc28062e933991ef8c48a`（64-hex，绑定落地权威计划 blob）。
-> - `APPROVED_REVIEW_RECEIPT`：`ee3cfad77b2b51d4c228b5482f8f14ea24bca0d5d44617d6905fac00ce54ed6e`（须位于双仓工作树目录之外，包含 `claude_verdict` / `codex_verdict` / `p0: 0` / `p1: 0` / `review_round` / 绝对路径 `claude_report_path` / `claude_report_sha256` / 绝对路径 `codex_report_path` / `codex_report_sha256` 与嵌套 `mega2` / `megaui` 子记录［前置各含 `review_base` / `plan_blob_sha256` / `reviewed_plan_blob_sha256` / `normative_slice_sha256` / 绝对双仓外 `reviewed_plan_blob_path` / `plan_base` / 可选 `rebased_from_plan_base` + `original_receipt_path` + `original_receipt_sha256`］）。
+> - `REVIEWED_PLAN_BLOB_SHA256` / `MEGAUI_REVIEWED_PLAN_BLOB_SHA256`：`42797ed7ac5beab2fd58f0fd2dd443125b622ccc00ac4f89658d821fd39c60d0` / `6d6e04142013002c848196ec6981ee4f4510613d9c052189f95b68270792577b`（双 64-hex，预批注冻结的 `v0.77` 双计划字节 SHA-256，由互异的 R77 `CLAUDE_REVIEW_REPORT` 与 `CODEX_REVIEW_REPORT` 在逐行与全文折叠后均精确唯一声明一次）。
+> - `NORMATIVE_SLICE_SHA256`：`7bfd66dfd973a2381002a95fdf9b25399a060679a05afc907f4217d34d39c185`（64-hex，经六段单射标签化保护投影 `canonicalize_protected_plan` 规范化后的计划保护投影 SHA-256：带 `TEXT:`/`CHECKBOX:`/`LIFECYCLE:` 行标记与字节长度定界，锁定第 0 字节起到 `## 评审结论与修订记录`、`## 已决议设计决策..## 任务卡`、`## 测试矩阵..## 实施证据汇总`［含 `## 兼容与文档收口`］及 `## 非目标与延后项..## 完成判据` 逐字节不变；仅卡片区与 `## 完成判据..EOF` 非代码块内按 CommonMark `0..3` 空格规则放行 `[ ]`/`[x]`/`[X]` 勾选框（`-` 后至少一个空白并以 `CHECKBOX:<len>:<prefix>\x00<suffix>` 长度定界），`## 兼容与文档收口` 锁定至 `KRD-17` 后于 `KRD-18` 绑定 `MEGA2_RELEASE_SHA` 勾选，卡片区另放行 8 组文档化合法 `Lifecycle / Acceptance`）。
+> - R73 历史值（R77 当前值只取本轮签名后仓外独立核验记录） `EXPECTED_PLAN_BLOB_SHA256`：`7a8a61b0c6d962adfba42512661c85c49102773afa7dc28062e933991ef8c48a`（64-hex，绑定落地权威计划 blob）。
+> - R73 历史值（R77 当前值只取本轮签名后仓外独立核验记录） `APPROVED_REVIEW_RECEIPT`：`ee3cfad77b2b51d4c228b5482f8f14ea24bca0d5d44617d6905fac00ce54ed6e`（须位于双仓工作树目录之外，包含 `claude_verdict` / `codex_verdict` / `p0: 0` / `p1: 0` / `review_round` / 绝对路径 `claude_report_path` / `claude_report_sha256` / 绝对路径 `codex_report_path` / `codex_report_sha256` 与嵌套 `mega2` / `megaui` 子记录［前置各含 `review_base` / `plan_blob_sha256` / `reviewed_plan_blob_sha256` / `normative_slice_sha256` / 绝对双仓外 `reviewed_plan_blob_path` / `plan_base` / 可选 `rebased_from_plan_base` + `original_receipt_path` + `original_receipt_sha256`］）。
 > - `PLAN_AMENDMENT_SHA`：本次必须为空。
-> - **前序卡、终态行证据格式与双向跨仓交接约定（`X14-03`..`X18-04`/`M17-01`..`M18-02`）：** `### 任务卡推进证据表` 仅接受经反引号隔离/HTML5 `<!-->` / `<!--->` / `--!?>` 及表行 `<!--` 禁令 `strip_unfenced_html_comments` 后精确 1 张 7 列表且每行首尾严格带 `|`；前序 77 卡与终态 `KRD-18` 的 `卡内 VER` 须为封闭非空 `;` 分隔结构化格式 `PASS (exit=0): <结构化项; ...>`，`ER-05 Review` 须为 `PASS (P0=0, P1=0[, P2=<n>])[: <结构化项; ...>]`，`ER-06`（仅指定 11 项无文档卡放行 `N/A`，`KRD-06`/`26` 须登记实际文档）与 `C/D` 列须由 `check_er06_cd_cell` 通过（入口 `NFKC`/全角斜杠先归约、拒全角/不适用/无别名、`<100%` 百分比、`0 tests run`、英文词数/前缀后缀/链式比率及 `PASS (exit=0):` 剥离；仅 `KRD-18` 终态行第 7 列放行 `自身按例外记 remote-pending`，第 6 列须为 `终态 3 文档闭合` 或 `PASS (exit=0): ...`）；`DEP-KRD-06` 与 `KRD-36` 联调须在 Compose 启动前核验仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256`、`governance_commit` 与同胞 `megaui` 34 笔线性单父有序签名链，每轮 Compose 均实时校验运行容器 `.Image`/OCI 标签，`KRD-36 VER2..5` 入口先判安全路径/拒符号链接/输入别名并吊销既有 `DEP_KRD_05_HANDOFF_FILE` 与当前/后续阶段及历史 owned 暂存后再校 `KRD36_RUN_ID`，`VER6` 入口先核安路径并吊销旧封签再校 `KRD36_RUN_ID`、`type+==` 判等各阶段回执并校验全 67 个成员加 3 笔治理提交（成员 `KRD-01..15,19..70`）线性签名链与唯一 `### 任务卡推进证据表`（禁全类 HTML 标签/PI/声明、唯一反引号 ID、66 前序 SHA+`KRD-36` `self-commit` 与封闭 `_DOC_EVIDENCE_RE` 路径+`_CD_AFFIRM_RE` 肯定式证据校验）后原子封签 `DEP_KRD_05_HANDOFF_FILE` 供 `../megaui` `KUI-12`/`KUI-13` 核验。
+> - **前序卡、终态行证据格式与双向跨仓交接约定（`X14-03`..`X18-04`/`M17-01`..`M18-02`）：** `### 任务卡推进证据表` 仅接受经反引号隔离/HTML5 `<!-->` / `<!--->` / `--!?>` 及表行 `<!--` 禁令 `strip_unfenced_html_comments` 后精确 1 张 7 列表且每行首尾严格带 `|`；前序 77 卡与终态 `KRD-18` 的 `卡内 VER` 须为封闭非空 `;` 分隔结构化格式 `PASS (exit=0): <结构化项; ...>`，`ER-05 Review` 须为 `PASS (P0=0, P1=0[, P2=<n>])[: <结构化项; ...>]`，`ER-06`（仅指定 11 项无文档卡放行 `N/A`，`KRD-06`/`26` 须登记实际文档）与 `C/D` 列须由 `check_er06_cd_cell` 通过（入口 `NFKC`/全角斜杠先归约、拒全角/不适用/无别名、`<100%` 百分比、`0 tests run`、英文词数/前缀后缀/链式比率及 `PASS (exit=0):` 剥离；仅 `KRD-18` 终态行第 7 列放行 `自身按例外记 remote-pending`，第 6 列须为 `终态 3 文档闭合` 或 `PASS (exit=0): ...`）；`DEP-KRD-06` 与 `KRD-36` 联调须在 Compose 启动前核验仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256`、`governance_commit` 与同胞 `megaui` 36 笔线性单父有序签名链，每轮 Compose 均实时校验运行容器 `.Image`/OCI 标签，`KRD-36 VER2..5` 入口先判安全路径/拒符号链接/输入别名并吊销既有 `DEP_KRD_05_HANDOFF_FILE` 与当前/后续阶段及历史 owned 暂存后再校 `KRD36_RUN_ID`，`VER6` 入口先核安路径并吊销旧封签再校 `KRD36_RUN_ID`、`type+==` 判等各阶段回执并校验全 67 个成员加 5 笔治理提交（成员 `KRD-01..15,19..70`）线性签名链与唯一 `### 任务卡推进证据表`（禁全类 HTML 标签/PI/声明、唯一反引号 ID、66 前序 SHA+`KRD-36` `self-commit` 与封闭 `_DOC_EVIDENCE_RE` 路径+`_CD_AFFIRM_RE` 肯定式证据校验）后原子封签 `DEP_KRD_05_HANDOFF_FILE` 供 `../megaui` `KUI-12`/`KUI-13` 核验。
 
 ### 任务卡推进证据表
 
@@ -35107,7 +36244,7 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-48` | `in-progress` / `locally-accepted` | `28eccd8c7cf1f4fa906707d12803f09f6781208c` | PASS (exit=0): checks 4/4; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=4): sha256:99227d0ffecd4cb14e083d7f476b36f555a6297144fdf560f403b554fbb6b9f8 | `N/A` | 继承 `KRD-17` |
 | `KRD-35` | `in-progress` / `locally-accepted` | `89afab987ebcc17ba8674ef78d6c542379a420e3` | PASS (exit=0): checks 7/7; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:9c76ae5d06da2192c26f7d274ecdd260b31f12952a37cae001ee947d96c97031 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-30` | `in-progress` / `locally-accepted` | `24268b9462359b23b54ffcad8f73385c24f1b487` | PASS (exit=0): checks 6/6; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:7e2966e965785096f8a753853673791d3b81a0e67f26a7a0f3a8bf6c6c850b64 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-36` | `blocked` / `空` | 待定 | VER4 返回 500，待 FIX-KUI-01 与新封签 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-36` | `pending` / `空` | 待定 | 待定 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-71` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-72` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-73` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
@@ -35138,7 +36275,7 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 
 Result 只允许 `PASS` 或 `FAIL`。`FAIL` 必须列出 P0/P1 条目并在下一轮复审关闭；P2 可由具名责任人书面接受为 residual risk，但不改变本轮 `FAIL` 记录（ER-05）。
 
-活动轮强类型行格式（固定 6 列，无额外自由文本；`P2` 计数取该评审报告 L1+L2 之和，为 0 写 `P2=0`，非零写 `P2=<n> (accepted by <owner>)`，动词限 `accepted`/`closed`/`fixed` 且 `<owner>` 限 `[A-Za-z0-9_.-]+`）：Round 为 `R75（Claude Code）` 或 `R75（Codex）`，Scope 为 `frozen v0.75 (mega2 + megaui + 5 ledgers)`，Result 为 `PASS`，P0/P1 为 `P0=0, P1=0`，P2 处置按前述格式，Evidence 为 `mega2_sha=<64-hex>; megaui_sha=<64-hex>; report_sha=<64-hex>`。
+活动轮强类型行格式（固定 6 列，无额外自由文本；`P2` 计数取该评审报告 L1+L2 之和，为 0 写 `P2=0`，非零写 `P2=<n> (accepted by <owner>)`，动词限 `accepted`/`closed`/`fixed` 且 `<owner>` 限 `[A-Za-z0-9_.-]+`）：Round 为 `R77（Claude Code）` 或 `R77（Codex）`，Scope 为 `frozen v0.77 (mega2 + megaui + 5 ledgers)`，Result 为 `PASS`，P0/P1 为 `P0=0, P1=0`，P2 处置按前述格式，Evidence 为 `mega2_sha=<64-hex>; megaui_sha=<64-hex>; report_sha=<64-hex>`。
 
 | Round | Scope | Result | P0/P1 | P2 处置 | Evidence |
 |---|---|---|---|---|---|
@@ -35289,8 +36426,12 @@ Result 只允许 `PASS` 或 `FAIL`。`FAIL` 必须列出 P0/P1 条目并在下�
 | R74（Codex） | frozen v0.74 (mega2 + megaui + 5 ledgers) | FAIL | P0=0, P1=2 | P2=2 | mega2_sha=5af32a28a10a3e244317e1623870a1d8c81f5a01bdaaebebf839d3f204dc01f2; megaui_sha=e5618aea4a67a1b1839008cd38903095def0a9bfe6e24481895903af14fd2de7; report_sha=2167fb4e2afb4e524aba56ee06338b571ff6ef6f03e6363780c5ed69543f4a71 |
 | R75（Claude Code） | frozen v0.75 (mega2 + megaui + 5 ledgers) | PASS | P0=0, P1=0 | P2=7 (accepted by Codex) | mega2_sha=f1293fad4d4a0386934ea401146cd7516825d292a4d7b2029277a1cdd8bd50d3; megaui_sha=1a9325659f4b70a6735f2e9706bd1814125424e283acac37f8f7f44ceaf09875; report_sha=2be1c259d3107f98daa99c662088e295b89116d318676d4e38518068e33ed275 |
 | R75（Codex） | frozen v0.75 (mega2 + megaui + 5 ledgers) | PASS | P0=0, P1=0 | P2=4 (accepted by Codex) | mega2_sha=f1293fad4d4a0386934ea401146cd7516825d292a4d7b2029277a1cdd8bd50d3; megaui_sha=1a9325659f4b70a6735f2e9706bd1814125424e283acac37f8f7f44ceaf09875; report_sha=e8dce7faf3015efdf016966deb09a76bcf01631deb1a434803cab35422876239 |
+| R76（Claude Code） | frozen v0.76 (mega2 + megaui + 5 ledgers) | FAIL | P0=0, P1=2 | P2=7 | mega2_sha=ab38846f2b60cd85e0d81fb14df4cc58e258ab0e64a827c334c4bbccde3edea3; megaui_sha=c4e356aea55fcb4e415a98e34fce61fe50024e99a6a004ada078d96b8439672a; report_sha=6b3e2b197a7f8ed40b4e0962fb4ae4b641f97f28d5b8838b2a22ff6a0b4a4e27 |
+| R76（Codex） | frozen v0.76 (mega2 + megaui + 5 ledgers) | FAIL | P0=0, P1=3 | P2=1 | mega2_sha=ab38846f2b60cd85e0d81fb14df4cc58e258ab0e64a827c334c4bbccde3edea3; megaui_sha=c4e356aea55fcb4e415a98e34fce61fe50024e99a6a004ada078d96b8439672a; report_sha=7d3a4dfa435fba4a3e683da3fbaa58d772d82f6d3298a279310862b1c8d5fbba |
+| R77（Claude Code） | frozen v0.77 (mega2 + megaui + 5 ledgers) | PASS | P0=0, P1=0 | P2=5 (accepted by Codex) | mega2_sha=42797ed7ac5beab2fd58f0fd2dd443125b622ccc00ac4f89658d821fd39c60d0; megaui_sha=6d6e04142013002c848196ec6981ee4f4510613d9c052189f95b68270792577b; report_sha=ba58288909d4a8b61b3199f7daadfe3dace78f8140bf402a6c1c42af753e55a0 |
+| R77（Codex） | frozen v0.77 (mega2 + megaui + 5 ledgers) | PASS | P0=0, P1=0 | P2=2 (accepted by Codex) | mega2_sha=42797ed7ac5beab2fd58f0fd2dd443125b622ccc00ac4f89658d821fd39c60d0; megaui_sha=6d6e04142013002c848196ec6981ee4f4510613d9c052189f95b68270792577b; report_sha=31f756d43da24d9d711ba0bab0895bb60ff7d7b486b2257f4030aafb25652ac7 |
 
-v0.3 修订记录于 `2026-12-12 11:50:08 UTC`，v0.4 修订记录于 `2026-12-12 14:17:20 UTC`，v0.5 修订记录于 `2026-12-12 15:28:19 UTC`，v0.6 修订记录于 `2026-12-12 16:56:57 UTC`，v0.7 修订记录于 `2026-12-12 18:42:59 UTC`，v0.8 修订记录于 `2026-12-12 20:29:33 UTC`，v0.9 修订记录于 `2026-12-12 21:38:48 UTC`，v0.10 修订记录于 `2026-12-12 22:18:00 UTC`，v0.11 修订记录于 `2026-12-12 23:05:54 UTC`，v0.12 修订记录于 `2026-12-12 23:45:07 UTC`，v0.13 修订记录于 `2026-12-13 01:02:11 UTC`，v0.14 修订记录于 `2026-12-13 02:23:56 UTC`，v0.15 修订记录于 `2026-12-13 03:28:35 UTC`，v0.16 修订记录于 `2026-12-13 04:56:17 UTC`，v0.17 修订记录于 `2026-12-13 07:04:01 UTC`，v0.18 修订记录于 `2026-12-13 09:23:53 UTC`，v0.19 修订记录于 `2026-12-13 12:59:32 UTC`，v0.20 修订记录于 `2026-12-13 16:19:03 UTC`，v0.21 修订记录于 `2026-12-13 18:47:15 UTC`，v0.22 修订记录于 `2026-12-14 15:46:49 UTC`，v0.23 修订记录于 `2026-12-14 16:47:46 UTC`，v0.24 修订记录于 `2026-12-14 17:16:09 UTC`，v0.25 修订记录于 `2026-12-14 18:28:43 UTC`，v0.26 修订记录于 `2026-12-14 19:00:36 UTC`，v0.27 修订记录于 `2026-12-14 19:30:33 UTC`，v0.28 修订记录于 `2026-12-14 22:59:25 UTC`，v0.29 修订记录于 `2026-12-14 23:37:01 UTC`，v0.30 修订记录于 `2026-12-15 03:55:03 UTC`，v0.31 修订记录于 `2026-12-15 04:28:07 UTC`，v0.32 修订记录于 `2026-12-15 04:52:35 UTC`，v0.33 修订记录于 `2026-12-15 05:09:39 UTC`。各轮修订时间见前文，v0.34 于 `2026-12-15 14:42:17 UTC` 校正基线，v0.35 于 `2026-12-15 14:59:28 UTC` 修订，v0.36 于 `2026-12-15 15:17:17 UTC` 修订，v0.37 于 `2026-12-15 15:33:41 UTC` 修订，v0.38 于 `2026-12-15 15:56:30 UTC` 修订，v0.39 于 `2026-12-15 16:22:07 UTC` 修订，v0.40 于 `2026-12-15 16:42:03 UTC` 修订，v0.41 于 `2026-12-15 17:01:41 UTC` 修订，v0.42 于 `2026-12-15 17:19:42 UTC` 修订，v0.43 于 `2026-12-15 17:40:25 UTC` 修订，v0.44 于 `2026-12-15 18:00:03 UTC` 修订，v0.45 于 `2026-12-15 18:30:40 UTC` 修订，v0.46 于 `2026-12-15 18:53:00 UTC` 修订，v0.47 于 `2026-12-15 19:08:42 UTC` 修订，v0.48 于 `2026-12-15 19:29:11 UTC` 修订，v0.49 于 `2026-12-15 19:47:59 UTC` 修订，v0.50 于 `2026-12-15 22:36:02 UTC` 修订，v0.51 于 `2026-12-15 22:54:31 UTC` 修订，v0.52 于 `2026-12-15 23:09:36 UTC` 修订，v0.53 于 `2026-12-15 23:22:47 UTC` 修订，v0.54 于 `2026-12-15 23:36:00 UTC` 修订，v0.55 于 `2026-12-15 23:44:13 UTC` 修订，v0.56 于 `2026-12-15 23:56:33 UTC` 修订。v0.57 于 `2026-12-16 14:53:18 UTC` 修订，v0.58 于 `2026-12-16 15:07:34 UTC` 修订。R58 于 `2026-12-16 15:19:21 UTC` 登记独立双审。v0.59 于 `2026-12-16 15:55:45 UTC` 修订。R59 于 `2026-12-16 16:05:44 UTC` 登记独立双审。v0.60 于 `2026-12-16 19:19:23 UTC` 修订。R60 于 `2026-12-16 19:29:22 UTC` 登记独立双审。v0.61 于 `2026-12-17 04:06:50 UTC` 修订。R61 未通过。v0.62 于 `2026-12-17 04:21:27 UTC` 修订。R62 未通过。v0.63 于 `2026-12-17 04:33:47 UTC` 修订。R63 于 `2026-12-17 04:42:36 UTC` 登记独立双审。v0.64 于 `2026-12-17 11:04:18 UTC` 修订。R64 于 `2026-12-17 11:15:02 UTC` 登记双审通过，未签名落地。v0.65 于 `2026-12-17 11:15:02 UTC` 修订。R65 于 `2026-12-17 11:28:06 UTC` 登记独立双审。v0.66 于 `2026-12-17 22:16:38 UTC` 修订，R66 未通过。v0.67 于 `2026-12-17 22:36:15 UTC` 修订。R67 联合未通过。v0.68 于 `2026-12-17 22:56:59 UTC` 修订。R68 联合未通过。v0.69 于 `2026-12-17 23:24:41 UTC` 修订。R69 未放行。v0.70 于 `2026-12-17 23:50:46 UTC` 修订。R70 未放行。v0.71 于 `2026-12-18 00:11:39 UTC` 修订。R71 未放行。v0.72 于 `2026-12-18 00:31:38 UTC` 修订。R72 未放行。v0.73 于 `2026-12-18 00:56:56 UTC` 修订。R73 于 `2026-12-18 01:18:20 UTC` 登记独立双审。
+v0.3 修订记录于 `2026-12-12 11:50:08 UTC`，v0.4 修订记录于 `2026-12-12 14:17:20 UTC`，v0.5 修订记录于 `2026-12-12 15:28:19 UTC`，v0.6 修订记录于 `2026-12-12 16:56:57 UTC`，v0.7 修订记录于 `2026-12-12 18:42:59 UTC`，v0.8 修订记录于 `2026-12-12 20:29:33 UTC`，v0.9 修订记录于 `2026-12-12 21:38:48 UTC`，v0.10 修订记录于 `2026-12-12 22:18:00 UTC`，v0.11 修订记录于 `2026-12-12 23:05:54 UTC`，v0.12 修订记录于 `2026-12-12 23:45:07 UTC`，v0.13 修订记录于 `2026-12-13 01:02:11 UTC`，v0.14 修订记录于 `2026-12-13 02:23:56 UTC`，v0.15 修订记录于 `2026-12-13 03:28:35 UTC`，v0.16 修订记录于 `2026-12-13 04:56:17 UTC`，v0.17 修订记录于 `2026-12-13 07:04:01 UTC`，v0.18 修订记录于 `2026-12-13 09:23:53 UTC`，v0.19 修订记录于 `2026-12-13 12:59:32 UTC`，v0.20 修订记录于 `2026-12-13 16:19:03 UTC`，v0.21 修订记录于 `2026-12-13 18:47:15 UTC`，v0.22 修订记录于 `2026-12-14 15:46:49 UTC`，v0.23 修订记录于 `2026-12-14 16:47:46 UTC`，v0.24 修订记录于 `2026-12-14 17:16:09 UTC`，v0.25 修订记录于 `2026-12-14 18:28:43 UTC`，v0.26 修订记录于 `2026-12-14 19:00:36 UTC`，v0.27 修订记录于 `2026-12-14 19:30:33 UTC`，v0.28 修订记录于 `2026-12-14 22:59:25 UTC`，v0.29 修订记录于 `2026-12-14 23:37:01 UTC`，v0.30 修订记录于 `2026-12-15 03:55:03 UTC`，v0.31 修订记录于 `2026-12-15 04:28:07 UTC`，v0.32 修订记录于 `2026-12-15 04:52:35 UTC`，v0.33 修订记录于 `2026-12-15 05:09:39 UTC`。各轮修订时间见前文，v0.34 于 `2026-12-15 14:42:17 UTC` 校正基线，v0.35 于 `2026-12-15 14:59:28 UTC` 修订，v0.36 于 `2026-12-15 15:17:17 UTC` 修订，v0.37 于 `2026-12-15 15:33:41 UTC` 修订，v0.38 于 `2026-12-15 15:56:30 UTC` 修订，v0.39 于 `2026-12-15 16:22:07 UTC` 修订，v0.40 于 `2026-12-15 16:42:03 UTC` 修订，v0.41 于 `2026-12-15 17:01:41 UTC` 修订，v0.42 于 `2026-12-15 17:19:42 UTC` 修订，v0.43 于 `2026-12-15 17:40:25 UTC` 修订，v0.44 于 `2026-12-15 18:00:03 UTC` 修订，v0.45 于 `2026-12-15 18:30:40 UTC` 修订，v0.46 于 `2026-12-15 18:53:00 UTC` 修订，v0.47 于 `2026-12-15 19:08:42 UTC` 修订，v0.48 于 `2026-12-15 19:29:11 UTC` 修订，v0.49 于 `2026-12-15 19:47:59 UTC` 修订，v0.50 于 `2026-12-15 22:36:02 UTC` 修订，v0.51 于 `2026-12-15 22:54:31 UTC` 修订，v0.52 于 `2026-12-15 23:09:36 UTC` 修订，v0.53 于 `2026-12-15 23:22:47 UTC` 修订，v0.54 于 `2026-12-15 23:36:00 UTC` 修订，v0.55 于 `2026-12-15 23:44:13 UTC` 修订，v0.56 于 `2026-12-15 23:56:33 UTC` 修订。v0.57 于 `2026-12-16 14:53:18 UTC` 修订，v0.58 于 `2026-12-16 15:07:34 UTC` 修订。R58 于 `2026-12-16 15:19:21 UTC` 登记独立双审。v0.59 于 `2026-12-16 15:55:45 UTC` 修订。R59 于 `2026-12-16 16:05:44 UTC` 登记独立双审。v0.60 于 `2026-12-16 19:19:23 UTC` 修订。R60 于 `2026-12-16 19:29:22 UTC` 登记独立双审。v0.61 于 `2026-12-17 04:06:50 UTC` 修订。R61 未通过。v0.62 于 `2026-12-17 04:21:27 UTC` 修订。R62 未通过。v0.63 于 `2026-12-17 04:33:47 UTC` 修订。R63 于 `2026-12-17 04:42:36 UTC` 登记独立双审。v0.64 于 `2026-12-17 11:04:18 UTC` 修订。R64 于 `2026-12-17 11:15:02 UTC` 登记双审通过，未签名落地。v0.65 于 `2026-12-17 11:15:02 UTC` 修订。R65 于 `2026-12-17 11:28:06 UTC` 登记独立双审。v0.66 于 `2026-12-17 22:16:38 UTC` 修订，R66 未通过。v0.67 于 `2026-12-17 22:36:15 UTC` 修订。R67 联合未通过。v0.68 于 `2026-12-17 22:56:59 UTC` 修订。R68 联合未通过。v0.69 于 `2026-12-17 23:24:41 UTC` 修订。R69 未放行。v0.70 于 `2026-12-17 23:50:46 UTC` 修订。R70 未放行。v0.71 于 `2026-12-18 00:11:39 UTC` 修订。R71 未放行。v0.72 于 `2026-12-18 00:31:38 UTC` 修订。R72 未放行。v0.73 于 `2026-12-18 00:56:56 UTC` 修订。R73 于 `2026-12-18 01:18:20 UTC` 登记独立双审。 R74 未放行，R75 已完成配对签名和修复窗口。R76 未放行，v0.77 于 `2026-12-19 17:44:58 UTC` 修订。
 
 ---
 
@@ -35308,7 +36449,7 @@ v0.3 修订记录于 `2026-12-12 11:50:08 UTC`，v0.4 修订记录于 `2026-12-1
 ## 完成判据
 
 - [ ] 全部 78 张任务卡满足粒度规则，15 列审计表与每卡 `Granularity` 字面一致，勾选框数量一致。
-- [ ] v0.75 的 R75 独立双审达到 0 P0 / 0 P1（仓外嵌套完整收据/互异全声明双审报告与预批注双仓 `reviewed_plan_blob_sha256`、暂存索引及六段单射 `canonicalize_protected_plan` 非循环互证），纯计划落地提交已经完成。收口提交把 `KRD-01..KRD-17` 与 `KRD-19..KRD-78` 推进为 `done / complete` 并勾选 `## 兼容与文档收口` 前 3 项。`KRD-18` 保持 `in-progress / remote-pending`。1 个工作日规则只观察并记录 `queued` / `in_progress` / `completed`。只有观察到 `success` 才把 `KRD-18` 转为 `done / complete`。
+- [ ] v0.77 的 R77 独立双审达到 0 P0 / 0 P1（仓外嵌套完整收据/互异全声明双审报告与预批注双仓 `reviewed_plan_blob_sha256`、暂存索引及六段单射 `canonicalize_protected_plan` 非循环互证），纯计划落地提交已经完成。收口提交把 `KRD-01..KRD-17` 与 `KRD-19..KRD-78` 推进为 `done / complete` 并勾选 `## 兼容与文档收口` 前 3 项。`KRD-18` 保持 `in-progress / remote-pending`。1 个工作日规则只观察并记录 `queued` / `in_progress` / `completed`。只有观察到 `success` 才把 `KRD-18` 转为 `done / complete`。
 - [ ] `mega2` 用 Unix `SIGINT`/`SIGTERM` 处理信号，一次性命令返回 `130` 或 `143`，`http_shutdown_grace_budget` 覆盖全路径停机耗时。
 - [ ] `service migrate` 在 `auto_migrate=false` 时仍能迁移，运行期服务对 DDL-denied 角色做只读核验。
 - [ ] Vault 冷启动按两阶段协议提交；已提交库缺少 `core_key.json` 时返回 `CoreKeyMissing`。
