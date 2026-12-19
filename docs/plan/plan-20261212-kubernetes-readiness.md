@@ -85,7 +85,7 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-45 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-48 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
@@ -100,6 +100,7 @@
 | `2026-12-17 22:56:59 UTC` | R67 双审修订（`v0.68`） | KRD-31 拆出 KRD-65 配置校验，KRD-61、62 分别拆出 KRD-66、67 命令行。修正交接与发布复核、测试矩阵、依赖、分组、风险、手册及账本。 | KRD-31 → 65，61 → 66，62 → 67 | 双仓计划与五份账本 |
 | `2026-12-17 22:36:15 UTC` | R66 双审修订（`v0.67`） | KRD-31 分拆为自动登记、显式确认、停机恢复、同代加入、操作手册。KRD-17 校验封签后治理链和真实 KUI-12，三方对照原外部摘要。 | KRD-31 → 61..64 | 两计划与五账本，保留已签名成员 |
 | `2026-12-17 22:16:38 UTC` | KRD-56 后 ER-03 复核修订（`v0.66`） | KRD-31 同一命令的参数与配置传递补入分发文件，核对已封签 KUI-28 之后的纯计划签名续接。 | 60 + 37 卡不变 | 双仓 M0 和五份账本 |
+| `2026-12-19 14:23:30 UTC` | KRD-48 本地验收 | 测试 Compose 共存隔离栈 `mega2`/`website-db-init` 实启、镜像核验与 `/readyz` 实测。 | KRD-48 | 实施证据、状态与索引 |
 | `2026-12-19 14:02:50 UTC` | KRD-45 本地验收 | 测试 Compose 共存 `override.yml` 静态合并契约。 | KRD-45 | 实施证据、状态与索引 |
 | `2026-12-19 13:54:21 UTC` | KRD-28 本地验收 | 测试 Compose `mega2` 与 `website-db-init` 镜像/命令/DSN 静态参数化。 | KRD-28 | 实施证据、状态与索引 |
 | `2026-12-19 13:46:01 UTC` | KRD-44 本地验收 | OrbStack 根 Compose 模板 megaui 协作环境与 migrate-locked.ts 对齐。 | KRD-44 | 实施证据、状态与索引 |
@@ -16321,7 +16322,7 @@ PY
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** **自 `KRD-45` 拆出（闭环 `M8-04` 静态/实启解耦与 `X14-04`/`X15-04`/`N-4` 跨仓封签与同胞历史核验）。** `self-contained: yes`。依赖 `KRD-45` 与 `DEP-KRD-06`。在默认测试栈保持在线状态下，使用唯一 `RUN_ID`、`WORKDIR="$(mktemp -d)"` + `$WORKDIR/override.yml` 及容器+卷+网络五项 `test -z` 预检先于 `LEASE_STARTED=1` 启动共存隔离栈，启动前即校验双仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256`、`website-db-init` 镜像标签及同胞 `../megaui` `megaui_plan_base..KUI-28` 全部 34 笔带 `gpgsig` + `Signed-off-by` + `<KUI-xx>` 主题签名提交链，启动后核验 `mega2` 与 `website-db-init` 运行容器 `.Image`/OCI 标签、`website-db-init` 执行 `migrate-locked.ts` 退出码为 `0`，以及 `mega2` 动态宿主机端口 `/readyz` 返回精确 `200`（明确检验 `READY=1` 与 `test "$code" = "200"`，零 `FLUSHDB`）。
 
@@ -16335,15 +16336,15 @@ PY
 
 **Acceptance criteria:**
 
-- [ ] 共存隔离栈在置 `LEASE_STARTED=1` 前执行容器、卷与网络五项 `test -z` 预检并仅在持有所有权时清理
-- [ ] 隔离共存栈运行时 `mega2` 容器 `.Image` ID 等于 `$MEGA2_IMAGE` 镜像 `.Id`
-- [ ] 隔离共存栈运行时 `website-db-init` 容器 `.Image` ID 等于 `$MEGAUI_DB_INIT_IMAGE` 镜像 `.Id`
-- [ ] 共存隔离栈中 `website-db-init` 一次性容器执行 `migrate-locked.ts` 退出码为 `0`
-- [ ] 共存隔离栈中 `mega2` 动态宿主机端口 `/readyz` 返回精确 `200`
+- [x] 共存隔离栈在置 `LEASE_STARTED=1` 前执行容器、卷与网络五项 `test -z` 预检并仅在持有所有权时清理
+- [x] 隔离共存栈运行时 `mega2` 容器 `.Image` ID 等于 `$MEGA2_IMAGE` 镜像 `.Id`
+- [x] 隔离共存栈运行时 `website-db-init` 容器 `.Image` ID 等于 `$MEGAUI_DB_INIT_IMAGE` 镜像 `.Id`
+- [x] 共存隔离栈中 `website-db-init` 一次性容器执行 `migrate-locked.ts` 退出码为 `0`
+- [x] 共存隔离栈中 `mega2` 动态宿主机端口 `/readyz` 返回精确 `200`
 
 **Verification:**
 
-- [ ] 共存隔离栈启动并校验 `mega2` 容器 `.Image` 等于 `$MEGA2_IMAGE` `.Id`（五项预检先于 `LEASE_STARTED=1`）：
+- [x] 共存隔离栈启动并校验 `mega2` 容器 `.Image` 等于 `$MEGA2_IMAGE` `.Id`（五项预检先于 `LEASE_STARTED=1`）：
 
 ```bash
 set -euo pipefail
@@ -16715,7 +16716,7 @@ print("KRD48_MEGA2_LIVE_IMG_OK")
 PY
 ```
 
-- [ ] 共存隔离栈启动并校验 `website-db-init` 容器 `.Image`、OCI role/revision 与仓外 `DEP_KUI_05_HANDOFF_FILE` 一致（五项预检先于 `LEASE_STARTED=1`）：
+- [x] 共存隔离栈启动并校验 `website-db-init` 容器 `.Image`、OCI role/revision 与仓外 `DEP_KUI_05_HANDOFF_FILE` 一致（五项预检先于 `LEASE_STARTED=1`）：
 
 ```bash
 set -euo pipefail
@@ -17363,7 +17364,7 @@ print("KRD48_DBINIT_LIVE_IMG_OK")
 PY
 ```
 
-- [ ] 共存隔离栈中 `website-db-init` 一次性容器执行 `migrate-locked.ts` 退出码为 `0`：
+- [x] 共存隔离栈中 `website-db-init` 一次性容器执行 `migrate-locked.ts` 退出码为 `0`：
 
 ```bash
 set -euo pipefail
@@ -18017,7 +18018,7 @@ test "$ST" = "exited"
 test "$(docker inspect -f '{{.State.ExitCode}}' "$CID")" = "0"
 ```
 
-- [ ] 共存隔离栈中 `mega2` 动态宿主机端口 `/readyz` 返回精确 `200`（明确检验 `READY=1` 与 `code=200`）：
+- [x] 共存隔离栈中 `mega2` 动态宿主机端口 `/readyz` 返回精确 `200`（明确检验 `READY=1` 与 `code=200`）：
 
 ```bash
 set -euo pipefail
@@ -34493,6 +34494,12 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-48（2026-12-19 14:23:30 UTC，`CARD_BASE=e4245f3df0ae1d3a7e810df3e398479d17b9e5e2`）。已核对 KRD-45 父链、签名头与末尾 DCO，回填其 SHA。Libra 0.30.808。DEP-KRD-04 互斥计划仍未启动。DEP-KRD-06 复核交接文件与封签 SHA-256 72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175、MEGAUI_COMPOSE_BASE_SHA 00834e5a0e6563f31f64247cbf12d400f7b4f482、34 笔有序签名提交和三个不同镜像 ID 的 role/revision，确认归属标签与 daemon 一致。主机重启后交接记录按同一封签原样恢复，原候选镜像未重建。对端当前 HEAD 31af420169305f20d1da57c9bf3b904d70974baa 干净。KRD-32 镜像 ID、归属及输入一致。候选均保持 never。
+2026-12-19 14:04:37–14:08:45 UTC，专有基准栈 PostgreSQL、Redis 在四轮前后均在线。卡面 4 个 Bash 围栏原文单独串行，五项空集检查及 prepare 均先于 LEASE_STARTED=1，启动后按记录核对，退出由 finish 比对随机标签、完整 ID、卷签发时间，逐项移除并复扫。每轮 exit=0（含退出清理）。V1 69s KRD48_MEGA2_LIVE_IMG_OK，V2 56s KRD48_DBINIT_LIVE_IMG_OK（含 role/revision），V3 53s 同一冻结 db-init 容器完成 migrate-locked.ts，状态 exited 且退出码严格为 0。V4 69s 冷启动动态回环端口，早期 curl 52 后轮询达到 READY=1 且 HTTP 精确 200，含清理未超过 120s。零 FLUSHDB。
+共存栈各轮均已移除，最终按基准记录验证移除 2 容器、1 匿名卷及专用网络。复扫 docker compose ls -a 空，卷数回到 15，无本轮容器、网络或卷。未触碰用户调试栈。nightly fmt、全目标全特性 clippy 拒绝警告及计划链接检查通过。三份计划文件待同步，实际使用的部署契约文档归 KRD-30。
+原文资源归属脚本 SHA-256 7d35aaa6925d3ff1c08ec514528d64062a879c1e929b5179dbcf9a79f0fefa1f。执行脚本 SHA-256 8411b3953029eed92369a93179eb041872227b9d5bb23ae5867bbb53f6f7a215。
+Codex 具名处置四项 P2。首次附加采集器因 macOS mktemp 忽略外置 TMPDIR 未读到清单，在 V1 通过、清理后中止。改由本轮项目容器的 Compose 标签定位只读资源记录。2026-12-19 14:19:08–14:23:10 UTC 再跑原文 V1→4，全通过（分别 69、54、52、66 秒）。① 每轮前后全量本地镜像 ID、仓库与标签清单字节一致（SHA-256 2be22dae1c89b13154e7f5b1dd05ce84c4e18c1c71e9a776a3df6b1ec3157d92）。冻结命令未显式 --no-build，KRD-35/30/36 继续核验镜像，后续按 ER-03 维护。② 按容器、具名卷、匿名卷、网络顺序逐轮复扫，V1 和 V4 各移除 6、1、2、1，V2 和 V3 各 2、0、1、1。最后基准栈另移除 2、0、1、1。③ 按本树 docker/docker-compose.test.yml 核对 mega2 221 行、Redis URL 240 行、website-db-init 357 行、默认网络 463–465 行。④ V2 和 V3 删除前实查 .Path 为 docker-entrypoint.sh，.Args 为 node --import tsx /app/packages/database/src/migrate-locked.ts，.Config.WorkingDir 为 /app。采集器 SHA-256 a013ccd8a9e208c433cf152cb5cc1fe9a0a04a059bc54c2c31d62b059e63df36。 本卡 SHA 由后续提交回填。
+
 KRD-45（2026-12-19 14:02:50 UTC，`CARD_BASE=0eafd4af60decbed7c4e5534d4af7088c06744c5`）。已核对 KRD-28 父链、签名头与末尾 DCO，回填其 SHA。Libra 0.30.808。DEP-KRD-04 互斥计划仍未启动。DEP-KRD-06 复核交接文件与封签 SHA-256 72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175、MEGAUI_COMPOSE_BASE_SHA 00834e5a0e6563f31f64247cbf12d400f7b4f482、34 笔有序签名提交和三个不同镜像 ID 的 role/revision，确认归属标签与 daemon 一致。主机重启后交接记录按同一封签原样恢复，原候选镜像未重建。对端当前 HEAD 31af420169305f20d1da57c9bf3b904d70974baa 干净。KRD-32 镜像 ID、归属及输入一致。候选均保持 never。
 现有测试模板已能覆盖六项配置，无固定容器名，故仅在模板补充共存说明和指南入口，核验 services 起至文件尾与 HEAD 逐字节相同。Compose v5.5.0 执行六项独立 VER 全通过。中英文 §2.3 命令逐字比对并各自原样实跑，另仅把 config --quiet 改为 JSON 输出，分别生成两个项目，核验三类存储均无宿主端口、mega2 唯一 8000 映射限 127.0.0.1 且无固定 published、Redis 库 0、无固定容器名、仅 app 及基础服务、项目名与网络名和 mega2-data 卷名均分离。输出 BILINGUAL_ISOLATION_OK x2。未启动或拉取镜像，实启归 KRD-48。nightly fmt、全目标全特性 clippy 拒绝警告、双语指南与链接检查通过。
 额外断言执行脚本 SHA-256 11f39335bfca32ce36d170680454d183f2bacc367886a05e11a9b4bf01b0d30b。
@@ -35047,8 +35054,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-19` | `in-progress` / `locally-accepted` | `7ecb9bdb792a1373641b58231378b9d2f35028b3` | PASS (exit=0): checks 7/7; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:8175fd88cd34f08f2f2532446b8d7db0edc81765e477fead5333a0437f0f12b8 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-44` | `in-progress` / `locally-accepted` | `199d4490f398b223da13fb08c51a754fa0992dbf` | PASS (exit=0): checks 7/7; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:005a70f483e38e7d248b1fff3c2f01b255e3f694a57b403a456cebf90d177f04 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-28` | `in-progress` / `locally-accepted` | `0eafd4af60decbed7c4e5534d4af7088c06744c5` | PASS (exit=0): checks 8/8; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:58d6bf7faf56923aa46268c598780f362a134e80c147a3364e3b06decdc22f70 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-45` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 6/6; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:0629c3c7c8ae8cde3493068fe114318fd5104334eecb6fef778b1efd59c9e82d | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md | 继承 `KRD-17` |
-| `KRD-48` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
+| `KRD-45` | `in-progress` / `locally-accepted` | `e4245f3df0ae1d3a7e810df3e398479d17b9e5e2` | PASS (exit=0): checks 6/6; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:0629c3c7c8ae8cde3493068fe114318fd5104334eecb6fef778b1efd59c9e82d | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md | 继承 `KRD-17` |
+| `KRD-48` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 4/4; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=4): sha256:99227d0ffecd4cb14e083d7f476b36f555a6297144fdf560f403b554fbb6b9f8 | `N/A` | 继承 `KRD-17` |
 | `KRD-35` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-30` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-36` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
