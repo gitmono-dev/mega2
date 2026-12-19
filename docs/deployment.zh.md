@@ -75,9 +75,9 @@ docker compose -f <文件> down      # 具名卷保留数据；down -v 清空
 
 ### Linux 卷迁移与割接
 
-以下命令适用于从仓库根目录启动的 Linux MegaUI 栈。升级前固定 `MEGA2_IMAGE` 的发布摘要，备份数据卷、数据库和 Redis。每条命令都要沿用原栈的项目名 `-p`、`--project-directory`、按原顺序排列的全部 `-f` 文件和环境变量，安装向导生成的覆盖文件也要带上。先用 `--profile upgrade config` 在本机核对卷名与端点，避免把新建的空卷误当作旧数据。不要公开渲染后的密钥。
+以下命令适用于从仓库根目录启动的 Linux MegaUI 栈和纯存储栈。升级前固定 `MEGA2_IMAGE` 的发布摘要，备份数据卷、数据库和 Redis。每条命令都要沿用原栈的项目名 `-p`、`--project-directory`、按原顺序排列的全部 `-f` 文件和环境变量，安装向导生成的覆盖文件也要带上。先用 `--profile upgrade config` 在本机核对卷名与端点，避免把新建的空卷误当作旧数据。不要公开渲染后的密钥。
 
-停止所有写入和发号进程，按 [Redis AOF](#redis-aof) 和 [Snowflake 发号进程](#snowflake-发号进程) 完成持久化检查与历史审计。存量环境须在割接和启动前导出 `MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true`。主服务和割接任务共用 host 网络、PostgreSQL 与 Redis 端点和 `MEGA_SNOWFLAKE_DOMAIN`。保留原域名标识和逻辑库。
+停止所有写入和发号进程，按 [Redis AOF](#redis-aof) 和 [Snowflake 发号进程](#snowflake-发号进程) 完成持久化检查与历史审计。存量环境须在割接和启动前导出 `MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true`。两份模板中的 `mega2` 和 `mega2-snowflake-cutover` 都必须使用 `network_mode: host`。两服务通过 `*mega2-env` 引用 `x-mega2-env: &mega2-env`，共享 PostgreSQL 与 Redis 端点和 `MEGA_SNOWFLAKE_DOMAIN`。保留原域名标识和逻辑库。
 
 `mega2` 启动前会等待卷迁移成功。空命名卷可从镜像复制初始文件，已有卷保留原属主。迁移任务以 root 离线执行下列命令，只更改 UID 为 0 的条目。`chown -h` 更改链接本身，保留非 root 目标的属主。请勿在宿主机上直接执行这条命令。绑定挂载和 tmpfs 需单独配置权限。
 
@@ -85,11 +85,17 @@ docker compose -f <文件> down      # 具名卷保留数据；down -v 清空
 find /var/lib/mega2 -uid 0 -exec chown -h 10001:10001 {} +
 ```
 
-手动迁移后确认 PostgreSQL 和 Redis 健康，再从下方三种割接方式中**只选一种**。`THROUGH_MS` 必须来自审计，`GENERATION` 必须来自同代首库的割接回执。
+只使用原栈对应的小节。不要同时运行两套模板，它们使用相同的宿主端口。
+
+#### MegaUI
+
+停写后执行卷迁移。
 
 ```bash
 docker compose -f linux-megaui-compose.yml --profile upgrade run --rm --no-deps mega2-data-migrate
 ```
+
+确认 PostgreSQL 和 Redis 健康，再从下方三种割接方式中**只选一种**。`THROUGH_MS` 必须来自审计，`GENERATION` 必须来自同代首库的割接回执。
 
 ```bash
 # 零历史
@@ -104,6 +110,33 @@ docker compose -f linux-megaui-compose.yml --profile upgrade run --rm --no-deps 
 ```bash
 # 同代加入
 docker compose -f linux-megaui-compose.yml --profile upgrade run --rm --no-deps mega2-snowflake-cutover service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS" --join-snowflake-generation "$GENERATION"
+```
+
+核对回执中的数据库 ID、代号和 Redis 记录。任一不符就保持停机。核对成功后再启动应用，检查 `/readyz` 和已有对象的读回结果。
+
+#### 纯存储
+
+停写后执行卷迁移。
+
+```bash
+docker compose -f linux-storage-only-compose.yml --profile upgrade run --rm --no-deps mega2-data-migrate
+```
+
+确认 PostgreSQL 和 Redis 健康，再从下方三种割接方式中**只选一种**。`THROUGH_MS` 必须来自审计，`GENERATION` 必须来自同代首库的割接回执。
+
+```bash
+# 零历史
+docker compose -f linux-storage-only-compose.yml --profile upgrade run --rm --no-deps mega2-snowflake-cutover
+```
+
+```bash
+# 有历史
+docker compose -f linux-storage-only-compose.yml --profile upgrade run --rm --no-deps mega2-snowflake-cutover service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS"
+```
+
+```bash
+# 同代加入
+docker compose -f linux-storage-only-compose.yml --profile upgrade run --rm --no-deps mega2-snowflake-cutover service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS" --join-snowflake-generation "$GENERATION"
 ```
 
 核对回执中的数据库 ID、代号和 Redis 记录。任一不符就保持停机。核对成功后再启动应用，检查 `/readyz` 和已有对象的读回结果。
