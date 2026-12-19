@@ -120,6 +120,21 @@ listed here:
    which must stay bound for the whole test
    (`let (db_config, _schema) = ...`, never `_`).
 
+**Changing the local installer** (`deploy-local.sh`):
+
+The root [`../deploy-local.sh`](../deploy-local.sh) file is generated. Do not
+edit it directly. Change the sources under
+[`../scripts/deploy_local/`](../scripts/deploy_local/) (`build.py`, `sh_*.sh`,
+and the `py/` package), then regenerate the bundle and confirm it matches:
+
+```bash
+python3 -I -B scripts/deploy_local/build.py --write
+python3 -I -B scripts/deploy_local/build.py --check
+```
+
+`--write` emits the same LF bytes on macOS and Linux and sets mode `0755`.
+`--check` exits non-zero when `deploy-local.sh` has drifted from those sources.
+
 ## 6. Documentation conventions
 
 - **Plan documents:** use the English contributor template

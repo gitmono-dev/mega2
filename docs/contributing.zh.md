@@ -94,6 +94,20 @@ New DB Entity / Migration」）：
    `TestSchemaGuard`，必须绑定到用例结束（`let (db_config, _schema) = ...`，
    不能写 `_`）。
 
+**修改本地安装器**（`deploy-local.sh`）：
+
+仓库根目录的 [`../deploy-local.sh`](../deploy-local.sh) 是生成文件，禁止直接手改。
+请修改 [`../scripts/deploy_local/`](../scripts/deploy_local/) 下的源码
+（`build.py`、`sh_*.sh` 与 `py/` 包），然后重新生成并核对产物：
+
+```bash
+python3 -I -B scripts/deploy_local/build.py --write
+python3 -I -B scripts/deploy_local/build.py --check
+```
+
+`--write` 在 macOS 与 Linux 上产出相同的 LF 字节，并把文件模式设为 `0755`。
+`deploy-local.sh` 相对这些源码发生漂移时，`--check` 以非零状态退出。
+
 ## 6. 文档约定
 
 - **计划文档**：强制模板、命名、事实基线、任务卡可执行性、索引与状态同步等

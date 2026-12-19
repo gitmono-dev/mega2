@@ -1,0 +1,1991 @@
+import base64
+from collections import deque
+import json
+import secrets
+import shutil
+import socket
+import string
+import tempfile
+from pathlib import Path
+import os
+import re
+import subprocess
+import sys
+import urllib.error
+import urllib.parse
+import urllib.request
+
+def ui_text(zh, en):
+    return en if os.environ.get("MEGA2_DEPLOY_LANG") == "en" else zh
+
+
+DEFAULT_IMAGES = {
+    "mega2": "genedna/mega2:latest",
+    "megaui": "genedna/megaui:latest",
+    "megaui-db-init": "genedna/megaui-db-init:latest",
+    "megaui-collab": "genedna/megaui-collab:latest",
+}
+IMAGE_SERVICE = {
+    "mega2": "mega2",
+    "megaui": "megaui-next",
+    "megaui-db-init": "website-db-init",
+    "megaui-collab": "megaui-collab",
+}
+SERVICE_ORDER = (
+    "mega2",
+    "website-db-init",
+    "megaui-collab",
+    "megaui-next",
+    "postgres",
+    "redis",
+    "rustfs",
+)
+ROLE_SERVICE = {
+    "mega2": "mega2",
+    "web": "megaui-next",
+    "collab": "megaui-collab",
+    "postgres": "postgres",
+    "redis": "redis",
+    "rustfs": "rustfs",
+}
+LOOPBACK_KEYS = {
+    "mega2": (("mega2", "MEGA2_PUBLIC_BASE_URL"), ("megaui-next", "MEGA2_PUBLIC_BASE_URL")),
+    "web": (
+        ("megaui-next", "APP_BASE_URL"),
+        ("megaui-next", "BETTER_AUTH_URL"),
+        ("megaui-next", "BETTER_AUTH_TRUSTED_ORIGINS"),
+        ("mega2", "MEGA_OAUTH__WEBSITE_API_BASE_URL"),
+    ),
+    "collab": (
+        ("megaui-next", "NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL"),
+        ("megaui-next", "MEGA_COLLAB_INTERNAL_URL"),
+    ),
+    "postgres": (
+        ("mega2", "MEGA_DATABASE__DB_URL"),
+        ("megaui-next", "DATABASE_URL"),
+        ("website-db-init", "DATABASE_URL"),
+        ("website-db-init", "DATABASE_ADMIN_URL"),
+    ),
+    "redis": (("mega2", "MEGA_REDIS__URL"),),
+    "rustfs": (
+        ("mega2", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"),
+        ("megaui-next", "S3_ENDPOINT"),
+        ("megaui-next", "S3_PUBLIC_URL"),
+    ),
+}
+VOLUME_SPECS = (
+    ("rustfs", "rustfs", "/data", "DL_VOL_RUSTFS", "VOL_DIR_RUSTFS"),
+    ("postgres", "postgres", "/var/lib/postgresql", "DL_VOL_POSTGRES", "VOL_DIR_POSTGRES"),
+    ("redis", "redis", "/data", "DL_VOL_REDIS", "VOL_DIR_REDIS"),
+    ("mega2", "mega2", "/var/lib/mega2", "DL_VOL_MEGA2", "VOL_DIR_MEGA2"),
+)
+ADMIN_RESERVED = 'User::"__anonymous__"'
+EMAIL_RE = re.compile(r"^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$")
+TEST_USER_RE = re.compile(r"^[A-Za-z0-9._-]{1,64}$")
+SSH_KEY_TYPES = {
+    "ssh-ed25519",
+    "ssh-rsa",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "sk-ssh-ed25519@openssh.com",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+}
+TAG_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}")
+DIGEST_RE = re.compile(r"[A-Fa-f0-9]{64}")
+
+
+def die(message):
+    print(message, file=sys.stderr)
+    return 1
+
+
+def yq(value):
+    text = str(value).replace("$", "$$")
+    text = (
+        text.replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("\n", "\\n")
+        .replace("\r", "\\r")
+        .replace("\t", "\\t")
+    )
+    return '"' + text + '"'
+
+
+def env_of(service):
+    raw = service.get("environment") or {}
+    if isinstance(raw, list):
+        parsed = {}
+        for item in raw:
+            if isinstance(item, str) and "=" in item:
+                key, value = item.split("=", 1)
+                parsed[key] = value
+        return parsed
+    if isinstance(raw, dict):
+        return {str(key): str(value) for key, value in raw.items()}
+    return {}
+
+
+def first_published(service, target=None):
+    ports = service.get("ports") or []
+    if not ports:
+        return None
+    if target is not None:
+        chosen = None
+        for entry in ports:
+            if str(entry.get("target")) == str(target):
+                chosen = entry
+                break
+        if chosen is None:
+            return None
+    else:
+        chosen = ports[0]
+    published = chosen.get("published")
+    if published is None or str(published) == "":
+        return None
+    return str(published)
+
+
+def command_flag_value(service, flag):
+    command = service.get("command")
+    if not isinstance(command, list):
+        return None
+    for index, item in enumerate(command):
+        if item == flag and index + 1 < len(command):
+            return str(command[index + 1])
+    return None
+
+
+def command_listen_port(service):
+    return command_flag_value(service, "-p")
+
+
+def command_ssh_port(service):
+    command = service.get("command")
+    if not isinstance(command, list):
+        return None
+    if "multi" not in command or "ssh" not in command:
+        return None
+    return command_flag_value(service, "--ssh-port") or "2222"
+
+
+def role_ports(config, platform, mode):
+    services = config.get("services") or {}
+    found = {}
+    mega2 = services.get("mega2") or {}
+    published = first_published(mega2, target=8000)
+    if published:
+        found["mega2"] = published
+    else:
+        found["mega2"] = command_listen_port(mega2) or "9000"
+    if mode == "megaui":
+        web = services.get("megaui-next") or {}
+        published = first_published(web)
+        if published:
+            found["web"] = published
+        else:
+            found["web"] = str(env_of(web).get("PORT") or "7001")
+        collab = services.get("megaui-collab") or {}
+        published = first_published(collab)
+        if published:
+            found["collab"] = published
+        else:
+            found["collab"] = str(env_of(collab).get("MEGA_COLLAB_PORT") or "7002")
+    if platform == "linux":
+        for name, default in (("postgres", "15433"), ("redis", "16380"), ("rustfs", "29000")):
+            service = services.get(name) or {}
+            found[name] = first_published(service) or default
+    return found
+
+
+def replace_loopback(value, old, new):
+    pattern = re.compile(r"(127\.0\.0\.1|localhost):" + re.escape(str(old)) + r"(?![0-9])")
+    return pattern.sub(lambda match: match.group(1) + ":" + str(new), str(value))
+
+
+class ServiceOverride(object):
+    def __init__(self):
+        self.image = None
+        self.env = []
+        self.command = None
+        self.health_test = None
+        self.ports = None
+        self.volumes = None
+
+    def empty(self):
+        return not (self.image or self.env or self.command or self.health_test or self.ports or self.volumes is not None)
+
+    def setenv(self, key, value):
+        self.env = [item for item in self.env if item[0] != key]
+        self.env.append((key, str(value)))
+
+
+def normalize_image(repo, value):
+    if repo not in DEFAULT_IMAGES:
+        return die(ui_text("未知镜像仓库：", "Unknown image repository: ") + repo)
+    text = value.strip()
+    if text == "" or text == "latest":
+        print(DEFAULT_IMAGES[repo])
+        return 0
+    if re.search(r"\s", text):
+        return die(ui_text("镜像引用不能包含空白。", "Image references cannot contain whitespace."))
+    if text.startswith("sha256:"):
+        digest = text[len("sha256:") :]
+        if not DIGEST_RE.fullmatch(digest):
+            return die(ui_text("sha256 摘要必须是 64 位十六进制。", "A sha256 digest must have 64 hexadecimal digits."))
+        print("genedna/" + repo + "@sha256:" + digest.lower())
+        return 0
+    if "/" in text:
+        if text.startswith("/") or "//" in text:
+            return die(ui_text("镜像引用无效。", "Invalid image reference."))
+        print(text)
+        return 0
+    if "@" in text or not TAG_RE.fullmatch(text):
+        return die(ui_text("标签只能包含字母、数字、下划线、点和连字符。", "Tags may contain only letters, digits, underscores, periods and hyphens."))
+    print("genedna/" + repo + ":" + text)
+    return 0
+
+
+def normalize_admins(raw):
+    text = raw.strip()
+    if text == "":
+        print("mega2")
+        return 0
+    items = []
+    seen = set()
+    for part in text.split(","):
+        item = part.strip()
+        if item == "":
+            return die(ui_text("管理员名单含有空项。", "The administrator list contains an empty entry."))
+        if '"' in item or "\n" in item or "\r" in item:
+            return die(ui_text("管理员用户名不能包含双引号。", "Administrator names cannot contain double quotes."))
+        if any(ord(ch) < 32 for ch in item):
+            return die(ui_text("管理员用户名含有控制字符。", "An administrator name contains a control character."))
+        if item == ADMIN_RESERVED or item == "__anonymous__":
+            return die(ui_text("不能使用保留主体 __anonymous__。", "The identity __anonymous__ is reserved."))
+        if item in seen:
+            return die(ui_text("管理员名单有重复：", "Duplicate administrator: ") + item)
+        seen.add(item)
+        items.append(item)
+    print(",".join(items))
+    return 0
+
+
+def normalize_emails(raw):
+    text = raw.strip()
+    if text == "":
+        print("")
+        return 0
+    items = []
+    seen = set()
+    for part in text.split(","):
+        item = part.strip().lower()
+        if item == "":
+            return die(ui_text("邮箱名单含有空项。", "The email list contains an empty entry."))
+        if len(item) > 320 or EMAIL_RE.fullmatch(item) is None:
+            return die(ui_text("邮箱名单无效。每一项都要是不超过 320 个字符的 ASCII 邮箱。", "Each email address must use ASCII and be at most 320 characters long."))
+        if item in seen:
+            return die(ui_text("邮箱名单有重复。", "The email list contains duplicates."))
+        seen.add(item)
+        items.append(item)
+    print(",".join(items))
+    return 0
+
+
+def normalize_test_user(raw):
+    text = str(raw).strip()
+    if text == "":
+        return die(ui_text("测试用户名不能为空。", "Test username is required."))
+    if text in (ADMIN_RESERVED, "__anonymous__"):
+        return die(ui_text("不能使用保留用户名 __anonymous__。", "Username __anonymous__ is reserved."))
+    if text.startswith("fs_"):
+        return die(ui_text("测试用户名不能以 fs_ 开头（飞书主体保留前缀）。", "Test username cannot start with fs_ (reserved for Feishu principals)."))
+    if TEST_USER_RE.fullmatch(text) is None:
+        return die(ui_text("测试用户名只能包含 1–64 个字母、数字、点、下划线或连字符。", "Test username must be 1-64 characters using letters, digits, ., _, or -."))
+    print(text)
+    return 0
+
+
+def normalize_test_email(raw):
+    text = str(raw).strip().lower()
+    if text == "" or "," in text:
+        return die(ui_text("请输入单个有效的测试账号邮箱。", "Enter a single valid email address for the test account."))
+    if len(text) > 320 or EMAIL_RE.fullmatch(text) is None:
+        return die(ui_text("邮箱无效，需为不超过 320 个字符的 ASCII 邮箱。", "Enter an ASCII email address up to 320 characters long."))
+    print(text)
+    return 0
+
+
+def normalize_test_password(raw):
+    text = str(raw)
+    if text == "":
+        print("")
+        return 0
+    if any(ord(ch) < 32 for ch in text):
+        return die(ui_text("密码不能包含控制字符。", "Password cannot contain control characters."))
+    if len(text) < 8 or len(text) > 128:
+        return die(ui_text("密码长度需要为 8–128 个字符（留空将自动生成）。", "Password must be 8-128 characters long (leave empty to auto-generate)."))
+    print(text)
+    return 0
+
+
+def _validate_ssh_pubkey_line(line):
+    parts = line.strip().split(None, 2)
+    if len(parts) < 2:
+        raise ValueError(ui_text("SSH 公钥至少需要包含类型与 base64 主体。", "SSH public key must include key type and base64 body."))
+    key_type, key_body = parts[0], parts[1]
+    if key_type not in SSH_KEY_TYPES:
+        raise ValueError(ui_text("不支持的 SSH 公钥类型：", "Unsupported SSH key type: ") + key_type)
+    try:
+        decoded = base64.b64decode(key_body.encode("ascii"), validate=True)
+    except Exception:
+        raise ValueError(ui_text("SSH 公钥主体不是有效的 base64。", "SSH public key body is not valid base64."))
+    if len(decoded) < 16:
+        raise ValueError(ui_text("SSH 公钥内容过短。", "SSH public key data is too short."))
+    return " ".join(parts)
+
+
+def normalize_ssh_pubkey(raw, cwd=None):
+    text = str(raw).strip()
+    if text == "" or text.lower() in ("default", "-", "none", "跳过"):
+        print("")
+        return 0
+    if any(ord(ch) < 32 for ch in text):
+        return die(ui_text("SSH 公钥不能包含控制字符。", "SSH public key cannot contain control characters."))
+    parts = text.split(None, 1)
+    if len(parts) == 1 or text.startswith(("/", "./", "../", "~")):
+        expanded = os.path.expanduser(text)
+        if not expanded.startswith("/"):
+            expanded = os.path.join(cwd or os.getcwd(), expanded)
+        path = os.path.normpath(expanded)
+        if not os.path.isfile(path):
+            return die(ui_text("找不到 SSH 公钥文件：", "SSH public key file not found: ") + path)
+        try:
+            with open(path, encoding="utf-8") as handle:
+                lines = [ln.strip() for ln in handle if ln.strip() and not ln.strip().startswith("#")]
+        except OSError as exc:
+            return die(ui_text("无法读取 SSH 公钥文件：", "Cannot read SSH public key file: ") + str(exc))
+        if not lines:
+            return die(ui_text("SSH 公钥文件为空：", "SSH public key file is empty: ") + path)
+        text = lines[0]
+    try:
+        normalized = _validate_ssh_pubkey_line(text)
+    except ValueError as error:
+        return die(str(error))
+    print(normalized)
+    return 0
+
+
+def generate_password():
+    alphabet = string.ascii_letters + string.digits
+    print("".join(secrets.choice(alphabet) for _ in range(16)))
+    return 0
+
+
+def check_tcp_ssh(host, port):
+    try:
+        with socket.create_connection((host, int(port)), timeout=10) as sock:
+            sock.settimeout(10)
+            banner = sock.recv(64)
+    except OSError as exc:
+        return die(ui_text(f"SSH 端口连接失败（{host}:{port}）：{exc}", f"SSH connection failed ({host}:{port}): {exc}"))
+    if not banner.startswith(b"SSH-2.0-"):
+        return die(ui_text(f"SSH 端口未返回有效 SSH-2.0 横幅（{host}:{port}）。", f"SSH endpoint did not return an SSH-2.0 banner ({host}:{port})."))
+    return 0
+
+
+def _collect_user_groups(doc, user_euid):
+    users = doc.get("users") or {}
+    groups = doc.get("user_groups") or {}
+    user_entry = users.get(user_euid) or {}
+    visited = set()
+    queue = deque(user_entry.get("parents") or [])
+    while queue:
+        gid = queue.popleft()
+        if gid in visited:
+            continue
+        visited.add(gid)
+        g_entry = groups.get(gid) or {}
+        for parent in g_entry.get("parents") or []:
+            if parent not in visited:
+                queue.append(parent)
+    return visited
+
+
+def patch_cedar_project_push(raw_json, username):
+    doc = json.loads(raw_json)
+    if not isinstance(doc, dict):
+        raise ValueError(ui_text("/.mega_cedar.json 必须是 JSON 对象。", "/.mega_cedar.json must be a JSON object."))
+    for section in ("users", "repos", "user_groups"):
+        if not isinstance(doc.get(section), dict):
+            raise ValueError(ui_text(f"/.mega_cedar.json 缺少 {section} 对象。", f"/.mega_cedar.json is missing object section {section}."))
+    users = doc["users"]
+    repos = doc["repos"]
+    user_groups = doc["user_groups"]
+
+    user_euid = f'User::"{username}"'
+    if user_euid == ADMIN_RESERVED:
+        raise ValueError(ui_text("不能授予匿名保留主体权限。", "Cannot grant permissions to reserved anonymous principal."))
+
+    root_repo = repos.get('Repository::"/"') or {}
+    root_is_private = bool(root_repo.get("is_private", True))
+    root_admins = str(root_repo.get("admins") or 'UserGroup::"admin"')
+    root_maintainers = str(root_repo.get("maintainers") or 'UserGroup::"matainer"')
+
+    proj_repo_euid = 'Repository::"/project"'
+    proj_maint_default = 'UserGroup::"project-maintainers"'
+    proj_read_default = 'UserGroup::"project-readers"'
+
+    changed = False
+    if proj_repo_euid not in repos:
+        if root_admins not in user_groups:
+            user_groups[root_admins] = {"euid": root_admins, "parents": []}
+        if proj_read_default not in user_groups:
+            user_groups[proj_read_default] = {"euid": proj_read_default, "parents": []}
+        if proj_maint_default not in user_groups:
+            user_groups[proj_maint_default] = {"euid": proj_maint_default, "parents": [proj_read_default]}
+        repos[proj_repo_euid] = {
+            "euid": proj_repo_euid,
+            "is_private": root_is_private,
+            "admins": root_admins,
+            "maintainers": proj_maint_default,
+            "readers": proj_read_default,
+            "parents": [],
+        }
+        target_group = proj_maint_default
+        changed = True
+    else:
+        proj_repo = repos[proj_repo_euid]
+        target_group = str(proj_repo.get("maintainers") or proj_maint_default)
+        if target_group not in user_groups:
+            user_groups[target_group] = {"euid": target_group, "parents": []}
+            changed = True
+
+    proj_admins = str((repos.get(proj_repo_euid) or {}).get("admins") or root_admins)
+    grant_sufficient = {target_group, proj_admins, root_maintainers, root_admins}
+    member_groups = _collect_user_groups(doc, user_euid)
+
+    if not changed and (member_groups & grant_sufficient):
+        return False, raw_json
+
+    if not (member_groups & grant_sufficient):
+        user_obj = users.get(user_euid)
+        if not isinstance(user_obj, dict):
+            users[user_euid] = {"euid": user_euid, "parents": [target_group]}
+            changed = True
+        else:
+            parents = list(user_obj.get("parents") or [])
+            if target_group not in parents:
+                parents.append(target_group)
+                user_obj["parents"] = parents
+                changed = True
+
+    if not changed:
+        return False, raw_json
+    return True, json.dumps(doc, indent=2) + "\n"
+
+
+def cmd_patch_cedar_project_push(input_path, output_path, username):
+    with open(input_path, encoding="utf-8") as handle:
+        raw_json = handle.read()
+    try:
+        changed, updated_json = patch_cedar_project_push(raw_json, username)
+    except (ValueError, json.JSONDecodeError) as exc:
+        return die(str(exc))
+    if changed:
+        with open(output_path, "w", encoding="utf-8") as handle:
+            handle.write(updated_json)
+        print("changed")
+    else:
+        print("unchanged")
+    return 0
+
+
+def _http_json(method, url, payload=None, headers=None, timeout=20):
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    req_headers = dict(headers or {})
+    data = None
+    if payload is not None:
+        data = json.dumps(payload).encode("utf-8")
+        req_headers.setdefault("Content-Type", "application/json")
+    elif method in ("POST", "PUT", "PATCH"):
+        data = b""
+    req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
+    try:
+        with opener.open(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+            try:
+                parsed = json.loads(raw) if raw.strip() else {}
+            except json.JSONDecodeError:
+                parsed = raw
+            return resp.status, resp.headers, parsed
+    except urllib.error.HTTPError as err:
+        raw = err.read().decode("utf-8", "replace")
+        try:
+            parsed = json.loads(raw) if raw.strip() else {}
+        except json.JSONDecodeError:
+            parsed = raw
+        return err.code, err.headers, parsed
+    except urllib.error.URLError as exc:
+        raise RuntimeError(f"{method} {url}: {exc.reason}")
+
+
+def _extract_session_cookie(resp_headers):
+    if resp_headers is None:
+        return None
+    cookies = resp_headers.get_all("Set-Cookie") or []
+    found = {}
+    for header in cookies:
+        pair = header.split(";", 1)[0].strip()
+        if "=" not in pair:
+            continue
+        name, val = pair.split("=", 1)
+        if name in ("__Secure-better-auth.session_token", "better-auth.session_token"):
+            found[name] = f"{name}={val}"
+    if "__Secure-better-auth.session_token" in found:
+        return found["__Secure-better-auth.session_token"]
+    return found.get("better-auth.session_token")
+
+
+def cmd_provision_test_account():
+    web_url = spec_value("DL_WEB_URL").rstrip("/")
+    mega2_url = spec_value("DL_MEGA2_URL").rstrip("/")
+    auth_origin = spec_value("DL_AUTH_ORIGIN").rstrip("/") or web_url
+    username = spec_value("DL_TEST_USER").strip()
+    email = spec_value("DL_TEST_EMAIL").strip().lower()
+    password = spec_value("DL_TEST_PASSWORD")
+    ssh_pubkey = spec_value("DL_TEST_SSH_PUBKEY").strip()
+    cred_file = spec_value("DL_CRED_FILE").strip()
+    grant_cedar = spec_value("DL_GRANT_CEDAR") != "0"
+    fresh_volume = spec_value("DL_FRESH_VOLUME") == "1"
+
+    if not web_url or not mega2_url or not username or not email or not password or not cred_file:
+        return die(ui_text("测试账号配置不完整。", "Test account provisioning parameters are incomplete."))
+
+    origin_headers = {"Origin": auth_origin}
+    status, hdrs, body = _http_json(
+        "POST",
+        web_url + "/api/auth/sign-up/email",
+        payload={"name": username, "email": email, "password": password},
+        headers=origin_headers,
+    )
+    cookie = _extract_session_cookie(hdrs)
+    account_status = "created"
+    if status != 200 or not cookie:
+        if status in (400, 409, 422):
+            si_status, si_hdrs, si_body = _http_json(
+                "POST",
+                web_url + "/api/auth/sign-in/email",
+                payload={"email": email, "password": password},
+                headers=origin_headers,
+            )
+            si_cookie = _extract_session_cookie(si_hdrs)
+            if si_status == 200 and si_cookie:
+                cookie = si_cookie
+                account_status = "existing"
+            else:
+                msg = ui_text(
+                    f"测试账号 {email} 已存在，但当前密码无法登录，已跳过更新（HTTP {si_status}）。",
+                    f"Test account {email} already exists and sign-in failed with the configured password (HTTP {si_status}); skipping update.",
+                )
+                print(msg, file=sys.stderr)
+                return 1 if fresh_volume else 2
+        else:
+            return die(ui_text(
+                f"创建测试账号失败（HTTP {status}）：{body}",
+                f"Failed to create test account (HTTP {status}): {body}",
+            ))
+
+    auth_headers = {"Cookie": cookie}
+
+    if grant_cedar:
+        b_status, _, b_body = _http_json(
+            "GET",
+            mega2_url + "/api/v1/blob?path=/.mega_cedar.json",
+            headers=auth_headers,
+        )
+        if b_status != 200 or not isinstance(b_body, dict) or not b_body.get("req_result") or not isinstance(b_body.get("data"), str):
+            return die(ui_text(
+                f"读取 /.mega_cedar.json 失败（HTTP {b_status}）：{b_body}",
+                f"Failed to read /.mega_cedar.json (HTTP {b_status}): {b_body}",
+            ))
+        changed, updated_json = patch_cedar_project_push(b_body["data"], username)
+        if changed:
+            e_status, _, e_body = _http_json(
+                "POST",
+                mega2_url + "/api/v1/edit/save",
+                payload={
+                    "path": "/.mega_cedar.json",
+                    "content": updated_json,
+                    "commit_message": f"chore(authz): grant /project push permission to {username}",
+                    "skip_build": True,
+                },
+                headers=auth_headers,
+            )
+            cl_link = ((e_body.get("data") or {}).get("cl_link")) if isinstance(e_body, dict) else None
+            if e_status != 200 or not isinstance(e_body, dict) or not e_body.get("req_result") or not cl_link:
+                return die(ui_text(
+                    f"更新 /.mega_cedar.json 失败（HTTP {e_status}）：{e_body}",
+                    f"Failed to update /.mega_cedar.json (HTTP {e_status}): {e_body}",
+                ))
+            m_status, _, m_body = _http_json(
+                "POST",
+                mega2_url + "/api/v1/cl/" + urllib.parse.quote(str(cl_link), safe="") + "/merge",
+                payload=None,
+                headers=auth_headers,
+            )
+            if m_status != 200 or not isinstance(m_body, dict) or not m_body.get("req_result"):
+                return die(ui_text(
+                    f"合并权限变更 CL {cl_link} 失败（HTTP {m_status}）：{m_body}",
+                    f"Failed to merge authorization CL {cl_link} (HTTP {m_status}): {m_body}",
+                ))
+
+    http_token = ""
+    cred_path = Path(cred_file)
+    if account_status == "existing" and not fresh_volume and cred_path.exists():
+        try:
+            saved = json.loads(cred_path.read_text(encoding="utf-8"))
+            if (
+                isinstance(saved, dict)
+                and saved.get("username") == username
+                and saved.get("email") == email
+                and saved.get("http_token")
+            ):
+                t_list_status, _, t_list_body = _http_json(
+                    "GET", mega2_url + "/api/v1/user/token/list", headers=auth_headers
+                )
+                if (
+                    t_list_status == 200
+                    and isinstance(t_list_body, dict)
+                    and t_list_body.get("req_result")
+                    and (t_list_body.get("data") or [])
+                ):
+                    http_token = str(saved["http_token"])
+        except Exception:
+            pass
+
+    if not http_token:
+        t_status, _, t_body = _http_json(
+            "POST",
+            mega2_url + "/api/v1/user/token/generate",
+            payload=None,
+            headers=auth_headers,
+        )
+        if t_status != 200 or not isinstance(t_body, dict) or not t_body.get("req_result") or not t_body.get("data"):
+            return die(ui_text(
+                f"生成测试账号 HTTP 推送令牌失败（HTTP {t_status}）：{t_body}",
+                f"Failed to generate HTTP push token for test account (HTTP {t_status}): {t_body}",
+            ))
+        http_token = str(t_body["data"])
+
+    ssh_key_added = False
+    if ssh_pubkey:
+        pub_parts = ssh_pubkey.split()
+        pub_body = pub_parts[1] if len(pub_parts) >= 2 else ""
+        s_list_status, _, s_list_body = _http_json(
+            "GET", mega2_url + "/api/v1/user/ssh/list", headers=auth_headers
+        )
+        already = False
+        if s_list_status == 200 and isinstance(s_list_body, dict) and s_list_body.get("req_result"):
+            for item in s_list_body.get("data") or []:
+                existing_parts = str((item or {}).get("ssh_key") or "").split()
+                if len(existing_parts) >= 2 and existing_parts[1] == pub_body:
+                    already = True
+                    break
+        if already:
+            ssh_key_added = True
+        else:
+            s_add_status, _, s_add_body = _http_json(
+                "POST",
+                mega2_url + "/api/v1/user/ssh",
+                payload={"title": "deploy-local", "ssh_key": ssh_pubkey},
+                headers=auth_headers,
+            )
+            if s_add_status != 200 or not isinstance(s_add_body, dict) or not s_add_body.get("req_result"):
+                return die(ui_text(
+                    f"绑定测试账号 SSH 公钥失败（HTTP {s_add_status}）：{s_add_body}",
+                    f"Failed to attach SSH public key to test account (HTTP {s_add_status}): {s_add_body}",
+                ))
+            ssh_key_added = True
+
+    cred_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    record = {
+        "username": username,
+        "email": email,
+        "password": password,
+        "http_token": http_token,
+        "project_path": "/project",
+        "ssh_key_added": ssh_key_added,
+    }
+    os.umask(0o077)
+    fd, tmp_name = tempfile.mkstemp(prefix=".test-account-", dir=str(cred_path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(record, indent=2) + "\n")
+        os.chmod(tmp_name, 0o600)
+        os.replace(tmp_name, str(cred_path))
+    finally:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+
+    print(json.dumps({
+        "status": account_status,
+        "username": username,
+        "email": email,
+        "password": password,
+        "http_token": http_token,
+        "ssh_key_added": ssh_key_added,
+        "cred_file": str(cred_path),
+    }))
+    return 0
+
+
+def cmd_parse_config(path):
+    with open(path, encoding="utf-8") as handle:
+        config = json.load(handle)
+    print(config.get("name") or "")
+    print(",".join(sorted((config.get("services") or {}).keys())))
+    return 0
+
+
+def cmd_extract_ports(path, platform, mode):
+    with open(path, encoding="utf-8") as handle:
+        config = json.load(handle)
+    found = role_ports(config, platform, mode)
+    for role in ("mega2", "web", "collab", "postgres", "redis", "rustfs"):
+        if role in found:
+            print(role + " " + found[role])
+    return 0
+
+
+def cmd_running_ports(project):
+    try:
+        raw = subprocess.check_output(
+            ["docker", "ps", "-q", "--filter", "label=com.docker.compose.project=" + project],
+            stderr=subprocess.STDOUT,
+        )
+    except subprocess.CalledProcessError as exc:
+        sys.stderr.buffer.write(exc.output or b"docker ps failed\n")
+        return 1
+    for cid in raw.decode().splitlines():
+        if not cid.strip():
+            continue
+        try:
+            inspected = subprocess.check_output(["docker", "inspect", cid], stderr=subprocess.STDOUT)
+        except subprocess.CalledProcessError:
+            print("docker inspect failed", file=sys.stderr)
+            return 1
+        info = json.loads(inspected)[0]
+        state = info.get("State") or {}
+        if not state.get("Running"):
+            continue
+        pid = state.get("Pid") or 0
+        if pid:
+            print("pid " + str(pid))
+        seen = set()
+        bindings = (info.get("HostConfig") or {}).get("PortBindings") or {}
+        namespaces = ((info.get("NetworkSettings") or {}).get("Ports")) or {}
+        groups = list(bindings.values()) + list(namespaces.values())
+        for entries in groups:
+            for item in entries or []:
+                host_port = str((item or {}).get("HostPort") or "")
+                if host_port and host_port not in seen:
+                    seen.add(host_port)
+                    print("port " + host_port)
+    return 0
+
+
+def listen_updates(bucket, service, role, old, new):
+    if (service.get("network_mode") or "") != "host" or str(old) == str(new):
+        return
+    command = service.get("command")
+    if isinstance(command, list):
+        updated = [str(item) for item in command]
+        changed = False
+        for index, item in enumerate(updated):
+            if item == "-p" and index + 1 < len(updated) and updated[index + 1] == str(old):
+                updated[index + 1] = str(new)
+                changed = True
+        if changed:
+            bucket.command = updated
+    test = (service.get("healthcheck") or {}).get("test")
+    if isinstance(test, list):
+        replaced = [replace_loopback(item, old, new) for item in test]
+        original = [str(item) for item in test]
+        if replaced != original:
+            bucket.health_test = replaced
+    elif isinstance(test, str):
+        replaced = replace_loopback(test, old, new)
+        if replaced != test:
+            bucket.health_test = [replaced]
+    current = env_of(service)
+    if role == "web" and str(current.get("PORT", "")) == str(old):
+        bucket.setenv("PORT", new)
+    if role == "collab" and str(current.get("MEGA_COLLAB_PORT", "")) == str(old):
+        bucket.setenv("MEGA_COLLAB_PORT", new)
+
+
+def publish_updates(bucket, service, old, new):
+    ports = service.get("ports") or []
+    if not ports or str(old) == str(new):
+        return
+    rendered = []
+    changed = False
+    for entry in ports:
+        published = str(entry.get("published"))
+        target = entry.get("target")
+        host_ip = entry.get("host_ip") or "127.0.0.1"
+        used = str(new) if published == str(old) else published
+        if used != published:
+            changed = True
+        rendered.append(host_ip + ":" + used + ":" + str(target))
+    if changed:
+        bucket.ports = rendered
+
+
+def emit(buckets):
+    lines = [
+        "# Generated by deploy-local.sh. Private deployment settings.",
+        "services:",
+    ]
+    wrote = False
+    for name in SERVICE_ORDER:
+        bucket = buckets.get(name)
+        if bucket is None or bucket.empty():
+            continue
+        wrote = True
+        lines.append("  " + name + ":")
+        if bucket.image:
+            lines.append("    image: " + yq(bucket.image))
+            lines.append("    pull_policy: always")
+        if bucket.environment_block():
+            lines.append("    environment:")
+            for key, value in bucket.env:
+                lines.append("      " + key + ": " + yq(value))
+        if bucket.command is not None:
+            lines.append("    command: [" + ", ".join(yq(item) for item in bucket.command) + "]")
+        if bucket.health_test is not None:
+            lines.append("    healthcheck:")
+            lines.append("      test: [" + ", ".join(yq(item) for item in bucket.health_test) + "]")
+        if bucket.ports is not None:
+            lines.append("    ports: !override")
+            for item in bucket.ports:
+                lines.append("      - " + yq(item))
+        if bucket.volumes is not None:
+            lines.append("    volumes: !override")
+            for item in bucket.volumes:
+                if isinstance(item, dict):
+                    lines.append("      - type: " + yq(item.get("type") or "volume"))
+                    if item.get("source"):
+                        lines.append("        source: " + yq(item["source"]))
+                    lines.append("        target: " + yq(item["target"]))
+                    if item.get("read_only") is True:
+                        lines.append("        read_only: true")
+                else:
+                    lines.append("      - " + yq(item))
+    if not wrote:
+        return ""
+    return "\n".join(lines) + "\n"
+
+
+def environment_block(self):
+    return bool(self.env)
+
+
+ServiceOverride.environment_block = environment_block
+
+
+def spec_value(name):
+    return os.environ.get(name, "")
+
+
+def normalize_volume_dir_value(raw, cwd=None):
+    text = str(raw).strip()
+    if text == "" or text.lower() in ("default", "-", "默认"):
+        return ""
+    if any(ord(ch) < 32 for ch in text):
+        raise ValueError(ui_text("目录路径不能包含控制字符。", "Directory paths cannot contain control characters."))
+    expanded = os.path.expanduser(text)
+    if not expanded.startswith("/"):
+        base = cwd or os.getcwd()
+        expanded = os.path.join(base, expanded)
+    normalized = os.path.normpath(expanded)
+    if normalized.startswith("//"):
+        normalized = "/" + normalized.lstrip("/")
+    if not normalized.startswith("/"):
+        raise ValueError(ui_text("目录路径必须是有效的绝对路径。", "Directory path must resolve to an absolute path."))
+    if normalized == "/":
+        raise ValueError(ui_text("不能使用根目录 / 作为数据卷目录。", "Cannot use root directory / as a volume directory."))
+    if os.path.exists(normalized) and not os.path.isdir(normalized):
+        raise ValueError(ui_text("该路径已存在且不是目录：", "Path exists and is not a directory: ") + normalized)
+    return normalized
+
+
+def cmd_normalize_volume_dir(raw, cwd):
+    try:
+        print(normalize_volume_dir_value(raw, cwd))
+        return 0
+    except ValueError as error:
+        return die(str(error))
+
+
+# [oci].max_upload_chunk_bytes caps one blob upload request; docker push sends a
+# layer per request, so this is the largest pushable layer. The server default is 1 GiB.
+OCI_MAX_UPLOAD_DEFAULT = 1024 ** 3
+SIZE_RE = re.compile(r"(\d+(?:\.\d+)?)\s*([kmgt]?)(?:i?b)?", re.I)
+
+
+def parse_size(raw):
+    match = SIZE_RE.fullmatch(raw.strip())
+    if not match:
+        raise ValueError(ui_text("请输入大小，例如 1G、512M 或字节数。", "Enter a size such as 1G, 512M or a number of bytes."))
+    number, unit = match.groups()
+    scale = 1024 ** "_KMGT".index(unit.upper() or "_")
+    size = int(float(number) * scale) if "." in number else int(number) * scale
+    if size < 1024 ** 2 or size > 64 * 1024 ** 3:
+        raise ValueError(ui_text("单层上限需要在 1M 到 64G 之间。", "The layer limit must be between 1M and 64G."))
+    return size
+
+
+def cmd_normalize_size(raw):
+    try:
+        print(parse_size(raw))
+        return 0
+    except ValueError as error:
+        return die(str(error))
+
+
+def cmd_build_override(config_path, dest):
+    with open(config_path, encoding="utf-8") as handle:
+        config = json.load(handle)
+    platform = spec_value("DL_PLATFORM")
+    mode = spec_value("DL_MODE")
+    if platform not in ("macos", "linux") or mode not in ("megaui", "storage"):
+        return die(ui_text("覆盖文件缺少平台或模式。", "The override is missing its platform or deployment mode."))
+    services = config.get("services") or {}
+    buckets = {}
+
+    def bucket(name):
+        if name not in services and name not in (
+            "mega2",
+            "megaui-next",
+            "website-db-init",
+            "megaui-collab",
+            "postgres",
+            "redis",
+            "rustfs",
+        ):
+            return ServiceOverride()
+        if name not in buckets:
+            buckets[name] = ServiceOverride()
+        return buckets[name]
+
+    for repo, service_name in IMAGE_SERVICE.items():
+        if mode != "megaui" and repo != "mega2":
+            continue
+        if service_name not in services:
+            continue
+        env_name = {
+            "mega2": "DL_IMAGE_MEGA2",
+            "megaui": "DL_IMAGE_WEB",
+            "megaui-db-init": "DL_IMAGE_DBINIT",
+            "megaui-collab": "DL_IMAGE_COLLAB",
+        }[repo]
+        image = spec_value(env_name).strip()
+        if image and image != services[service_name].get("image", DEFAULT_IMAGES[repo]):
+            chosen = bucket(service_name)
+            chosen.image = image
+
+    for feature in ("OCI", "ARTIFACTS"):
+        enabled = spec_value(f"DL_{feature}_ENABLED")
+        if enabled:
+            if enabled not in ("true", "false"):
+                return die(ui_text(f"{feature} 设置必须为 true 或 false。", f"{feature} must be true or false."))
+            bucket("mega2").setenv(f"MEGA_{feature}__ENABLED", enabled)
+
+    if spec_value("DL_OCI_ENABLED") == "true" and spec_value("DL_OCI_MAX_UPLOAD"):
+        try:
+            limit = parse_size(spec_value("DL_OCI_MAX_UPLOAD"))
+        except ValueError as error:
+            return die(str(error))
+        current = env_of(services.get("mega2") or {}).get("MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES", str(OCI_MAX_UPLOAD_DEFAULT))
+        if str(limit) != current.strip():
+            bucket("mega2").setenv("MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES", limit)
+
+    if mode == "storage":
+        admin = spec_value("DL_ADMIN").strip()
+        if admin and admin != "mega2":
+            bucket("mega2").setenv("MEGA_MONOREPO__ADMIN", admin)
+
+    if mode == "megaui" and "megaui-next" in services:
+        web = bucket("megaui-next")
+        site_name = spec_value("DL_SITE_NAME").strip()
+        if site_name and site_name != "Mega":
+            web.setenv("MEGA_SITE_NAME", site_name)
+            web.setenv("MEGA_WORKSPACE_NAME", site_name)
+        if spec_value("DL_GOOGLE_ID"):
+            web.setenv("GOOGLE_CLIENT_ID", spec_value("DL_GOOGLE_ID"))
+            web.setenv("GOOGLE_CLIENT_SECRET", spec_value("DL_GOOGLE_SECRET"))
+        if spec_value("DL_GITHUB_ID"):
+            web.setenv("GITHUB_CLIENT_ID", spec_value("DL_GITHUB_ID"))
+            web.setenv("GITHUB_CLIENT_SECRET", spec_value("DL_GITHUB_SECRET"))
+        provider = spec_value("DL_EMAIL_PROVIDER")
+        if provider == "smtp":
+            web.setenv("EMAIL_PROVIDER", "smtp")
+            web.setenv("EMAIL_DEFAULT_FROM", spec_value("DL_EMAIL_FROM"))
+            web.setenv("SMTP_HOST", spec_value("DL_SMTP_HOST"))
+            web.setenv("SMTP_PORT", spec_value("DL_SMTP_PORT"))
+            if spec_value("DL_SMTP_USER"):
+                web.setenv("SMTP_USER", spec_value("DL_SMTP_USER"))
+                web.setenv("SMTP_PASS", spec_value("DL_SMTP_PASS"))
+        elif provider == "resend":
+            web.setenv("EMAIL_PROVIDER", "resend")
+            web.setenv("EMAIL_DEFAULT_FROM", spec_value("DL_EMAIL_FROM"))
+            web.setenv("RESEND_API_KEY", spec_value("DL_RESEND_KEY"))
+        if spec_value("DL_ADMIN_EMAILS"):
+            web.setenv("MEGAUI_SYSTEM_ADMIN_EMAILS", spec_value("DL_ADMIN_EMAILS"))
+        if spec_value("DL_AI_BASE"):
+            web.setenv("AI_BASE_URL", spec_value("DL_AI_BASE"))
+            web.setenv("AI_API_KEY", spec_value("DL_AI_KEY"))
+            web.setenv("AI_MODEL", spec_value("DL_AI_MODEL"))
+
+    if platform == "linux" and mode == "megaui":
+        for name, key in (("megaui-next", "HOSTNAME"), ("megaui-collab", "MEGA_COLLAB_BIND")):
+            if services.get(name, {}).get("network_mode") == "host" and env_of(services[name]).get(key) != "127.0.0.1":
+                bucket(name).setenv(key, "127.0.0.1")
+    originals = role_ports(config, platform, mode)
+    chosen_ports = {
+        "mega2": spec_value("DL_PORT_MEGA2"),
+        "web": spec_value("DL_PORT_WEB"),
+        "collab": spec_value("DL_PORT_COLLAB"),
+        "postgres": spec_value("DL_PORT_POSTGRES"),
+        "redis": spec_value("DL_PORT_REDIS"),
+        "rustfs": spec_value("DL_PORT_RUSTFS"),
+    }
+    for role, old in originals.items():
+        new = chosen_ports.get(role, "")
+        if not new or new == old:
+            continue
+        owner_name = ROLE_SERVICE[role]
+        owner = services.get(owner_name)
+        if owner is not None:
+            target = bucket(owner_name)
+            listen_updates(target, owner, role, old, new)
+            publish_updates(target, owner, old, new)
+        for service_name, key in LOOPBACK_KEYS[role]:
+            service = services.get(service_name)
+            if service is None:
+                continue
+            current = env_of(service).get(key)
+            if current is None:
+                continue
+            updated = replace_loopback(current, old, new)
+            if updated != current:
+                bucket(service_name).setenv(key, updated)
+
+    if mode == "megaui" and chosen_ports["collab"] and chosen_ports["collab"] != "7002":
+        bucket("megaui-next").setenv("MEGA_COLLAB_BROWSER_URL", "ws://127.0.0.1:" + chosen_ports["collab"])
+
+    ssh_enabled = spec_value("DL_SSH_ENABLED").strip().lower() == "true"
+    ssh_port = spec_value("DL_PORT_SSH").strip()
+    if ssh_enabled:
+        if not ssh_port.isdecimal() or not (1024 <= int(ssh_port) <= 65535):
+            return die(ui_text("SSH 端口需要是 1024–65535 的整数。", "SSH port must be an integer from 1024 to 65535."))
+        mega2_svc = services.get("mega2") or {}
+        is_host = (mega2_svc.get("network_mode") or "") == "host"
+        base_cmd = [str(x) for x in (mega2_svc.get("command") or [])]
+        prefix = base_cmd[: base_cmd.index("service")] if "service" in base_cmd else []
+        base_host = command_flag_value(mega2_svc, "--host") or ("127.0.0.1" if is_host else "0.0.0.0")
+        base_http_port = command_listen_port(mega2_svc) or ("9000" if is_host else "8000")
+        http_chosen = chosen_ports.get("mega2") or originals.get("mega2", base_http_port)
+        http_cmd_port = http_chosen if is_host else base_http_port
+        ssh_cmd_port = ssh_port if is_host else "2222"
+        desired_cmd = prefix + [
+            "service", "multi", "http", "ssh",
+            "--host", base_host,
+            "-p", http_cmd_port,
+            "--ssh-port", ssh_cmd_port,
+        ]
+        if desired_cmd != base_cmd:
+            bucket("mega2").command = desired_cmd
+        if not is_host:
+            existing_ports = mega2_svc.get("ports") or []
+            http_host_ip = "127.0.0.1"
+            for entry in existing_ports:
+                if str(entry.get("target")) == str(http_cmd_port):
+                    http_host_ip = entry.get("host_ip") or "127.0.0.1"
+                    break
+            desired_ports = [f"{http_host_ip}:{http_chosen}:{http_cmd_port}"]
+            for entry in existing_ports:
+                tgt = str(entry.get("target") or "")
+                if tgt and tgt not in (str(http_cmd_port), "2222"):
+                    desired_ports.append(
+                        f"{entry.get('host_ip') or '127.0.0.1'}:{entry.get('published')}:{tgt}"
+                    )
+            desired_ports.append(f"127.0.0.1:{ssh_port}:2222")
+            current_ports = [
+                f"{p.get('host_ip') or '127.0.0.1'}:{p.get('published')}:{p.get('target')}"
+                for p in existing_ports
+            ]
+            if desired_ports != current_ports:
+                bucket("mega2").ports = desired_ports
+        mega_env = env_of(mega2_svc)
+        desired_rp = "true" if mode == "megaui" else "false"
+        if mega_env.get("MEGA_GIT__SSH_RECEIVE_PACK") != desired_rp:
+            bucket("mega2").setenv("MEGA_GIT__SSH_RECEIVE_PACK", desired_rp)
+        desired_lfs = f"http://127.0.0.1:{http_chosen}"
+        if mega_env.get("MEGA_LFS__SSH__HTTP_URL") != desired_lfs:
+            bucket("mega2").setenv("MEGA_LFS__SSH__HTTP_URL", desired_lfs)
+
+    chosen_vols = {}
+    seen_vol_dirs = {}
+    for _, service_name, target_path, env_key, _ in VOLUME_SPECS:
+        raw_vol = spec_value(env_key).strip()
+        if not raw_vol:
+            continue
+        if service_name not in services:
+            continue
+        try:
+            host_dir = normalize_volume_dir_value(raw_vol)
+        except ValueError as error:
+            return die(str(error))
+        if not host_dir:
+            continue
+        if host_dir in seen_vol_dirs:
+            other = seen_vol_dirs[host_dir]
+            return die(ui_text(
+                f"数据卷目录重复（{other} 与 {service_name} 不能共用 {host_dir}）。",
+                f"Duplicate volume directory ({other} and {service_name} cannot share {host_dir}).",
+            ))
+        seen_vol_dirs[host_dir] = service_name
+        chosen_vols[service_name] = (target_path, host_dir)
+
+    for service_name, (target_path, host_dir) in chosen_vols.items():
+        existing = services[service_name].get("volumes") or []
+        already_same = any(
+            isinstance(entry, dict)
+            and entry.get("target") == target_path
+            and entry.get("type") == "bind"
+            and entry.get("source") == host_dir
+            for entry in existing
+        )
+        if already_same:
+            continue
+        updated_vols = []
+        replaced = False
+        for entry in existing:
+            if isinstance(entry, dict) and entry.get("target") == target_path:
+                updated_vols.append({"type": "bind", "source": host_dir, "target": target_path})
+                replaced = True
+            else:
+                updated_vols.append(entry)
+        if not replaced:
+            updated_vols.append({"type": "bind", "source": host_dir, "target": target_path})
+        bucket(service_name).volumes = updated_vols
+
+    body = emit(buckets)
+    if body == "":
+        print("unchanged")
+        return 0
+    parent = os.path.dirname(dest)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(dest, "w", encoding="utf-8") as handle:
+        handle.write(body)
+    os.chmod(dest, 0o600)
+    print("changed")
+    return 0
+
+
+def validate_address(bind, domain):
+    import ipaddress
+    ip = ipaddress.IPv4Address(bind)
+    if ip.is_loopback or ip.is_multicast or ip.is_unspecified or ip.is_reserved or ip.is_link_local:
+        raise ValueError(ui_text("请选择本机可路由的 IPv4 网卡地址", "Choose a routable IPv4 address on this machine."))
+    if domain:
+        labels = domain.split(".")
+        if (len(domain) > 253 or re.fullmatch(r"[0-9.]+", domain)
+                or domain.lower().endswith((".localhost", ".localdomain")) or domain.lower() == "localhost"
+                or not all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", x) for x in labels)):
+            raise ValueError(ui_text("域名只能包含 DNS 标签，不应包含协议、端口或路径", "Enter a DNS name without a protocol, port or path."))
+
+
+def interface_ips():
+    if sys.platform == "darwin":
+        output = subprocess.check_output(["ifconfig"], text=True)
+        addresses = re.findall(r"^\s*inet (\d+\.\d+\.\d+\.\d+) ", output, re.M)
+    else:
+        output = subprocess.check_output(["ip", "-o", "-4", "addr", "show", "up"], text=True)
+        addresses = re.findall(r"\binet ([0-9.]+)/", output)
+    for address in dict.fromkeys(addresses):
+        try:
+            validate_address(address, "")
+        except ValueError:
+            continue
+        print(address)
+
+
+def issue_certificate(root, release, bind, domain):
+    """The signer never enters a container. Cert/key pairs are published together."""
+    ca = root / "ca"
+    def openssl(*args):
+        result = subprocess.run(["openssl", *map(str, args)], stdout=subprocess.DEVNULL,
+                                stderr=subprocess.PIPE, text=True)
+        if result.returncode:
+            raise ValueError("OpenSSL " + str(args[0]) + ui_text(" 失败：", " failed: ") + result.stderr.strip()[-600:])
+
+    if not ca.exists():
+        temp = Path(tempfile.mkdtemp(dir=root, prefix=".ca-"))
+        try:
+            cfg = temp / "ca.cnf"
+            cfg.write_text("[req]\nprompt=no\ndistinguished_name=dn\nx509_extensions=ca\n"
+                           "[dn]\nCN=Mega local deployment CA\n[ca]\n"
+                           "basicConstraints=critical,CA:TRUE,pathlen:0\n"
+                           "keyUsage=critical,keyCertSign,cRLSign\nsubjectKeyIdentifier=hash\n")
+            openssl("req", "-x509", "-newkey", "rsa:3072", "-nodes", "-days", "3650",
+                    "-config", cfg, "-keyout", temp / "key.pem", "-out", temp / "ca.crt")
+            os.rename(temp, ca)
+        finally:
+            if temp.exists():
+                shutil.rmtree(temp)
+    openssl("x509", "-checkend", str(398 * 86400), "-noout", "-in", ca / "ca.crt")
+    leaf = release / "tls"
+    leaf.mkdir(mode=0o700)
+    cfg = release / "server.cnf"
+    sans = "IP:" + bind + (",DNS:" + domain if domain else "")
+    cfg.write_text("[leaf]\nbasicConstraints=critical,CA:FALSE\n"
+                   "keyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n"
+                   "subjectAltName=" + sans + "\n")
+    openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=Mega gateway",
+            "-keyout", leaf / "key.pem", "-out", release / "server.csr")
+    openssl("x509", "-req", "-in", release / "server.csr", "-CA", ca / "ca.crt",
+            "-CAkey", ca / "key.pem", "-set_serial", "0x" + secrets.token_hex(16), "-days", "397",
+            "-sha256", "-extfile", cfg, "-extensions", "leaf", "-out", leaf / "server.crt")
+    openssl("verify", "-purpose", "sslserver", "-CAfile", ca / "ca.crt", leaf / "server.crt")
+
+
+def gateway_overlay(config, dest, state, bind, domain, webport, gitport, objport, sshport=""):
+    validate_address(bind, domain)
+    os.umask(0o077)
+    base = json.loads(Path(config).read_text())
+    platform = "linux" if base["services"]["mega2"].get("network_mode") == "host" else "macos"
+    web = "megaui-next" in base["services"]
+    ports = role_ports(base, platform, "megaui" if web else "storage")
+    host = domain or bind
+    sshport = str(sshport).strip()
+    entry_ports = ([webport] if web else []) + [gitport, objport] + ([sshport] if sshport else [])
+    if (len(set(entry_ports)) != len(entry_ports)
+            or not all(p.isdecimal() and 1024 <= int(p) <= 65535 for p in entry_ports)):
+        raise ValueError(ui_text("对外端口无效或重复", "External ports must be valid and distinct."))
+    root = Path(state)
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    release = Path(tempfile.mkdtemp(prefix="gateway-", dir=root))
+    issue_certificate(root, release, bind, domain)
+
+    def secret(name):
+        file = root / name
+        if not file.exists():
+            # Atomic create without overwriting a secret generated by another invocation.
+            fd, tmp = tempfile.mkstemp(dir=root)
+            try:
+                with os.fdopen(fd, "w") as handle:
+                    handle.write(secrets.token_hex(32) + "\n")
+                try:
+                    os.link(tmp, file)
+                except FileExistsError:
+                    pass
+            finally:
+                os.unlink(tmp)
+        value = file.read_text().strip()
+        if not re.fullmatch("[a-f0-9]{64}", value):
+            raise ValueError(ui_text("无效的部署凭据文件 ", "Invalid deployment credential file: ") + name)
+        return value
+
+    services = {}
+    def env(service, **values):
+        services.setdefault(service, {}).setdefault("environment", {}).update(values)
+    def mount(source, target):
+        return {"type": "bind", "source": str(source), "target": target, "read_only": True,
+                "bind": {"create_host_path": False}}
+
+    origin = "https://" + host + ":"
+    env("mega2", MEGA_HTTP__PUBLIC_BASE_URL=origin + gitport,
+        MEGA_LFS__SSH__HTTP_URL=origin + gitport, MEGA_GIT__ANONYMOUS_ACCESS="false",
+        MEGA_OBJECT_STORAGE__S3__PUBLIC_ENDPOINT_URL=origin + objport)
+    s3key = secret("rustfs-secret")
+    env("rustfs", RUSTFS_SECRET_KEY=s3key, RUSTFS_CONSOLE_ENABLE="false")
+    env("rustfs-init", RUSTFS_SECRET_KEY=s3key)
+    services["rustfs-init"]["entrypoint"] = ["/bin/sh", "-ec",
+        '/usr/bin/rc alias set local http://rustfs:9000 rustfs "$$RUSTFS_SECRET_KEY" && /usr/bin/rc mb --ignore-existing local/mega2 && exec sleep infinity']
+    env("mega2", MEGA_OBJECT_STORAGE__S3__SECRET_ACCESS_KEY=s3key)
+    if web:
+        admin_token = secret("admin-token")
+        env("mega2", MEGA_OAUTH__INTERNAL_ADMIN_TOKEN=admin_token)
+        env("megaui-next", MEGA2_INTERNAL_ADMIN_BEARER=admin_token)
+        env("megaui-next", APP_BASE_URL=origin + webport, BETTER_AUTH_URL=origin + webport,
+            BETTER_AUTH_TRUSTED_ORIGINS=origin + webport, BETTER_AUTH_SECRET=secret("auth-secret"),
+            MEGA_COLLAB_BROWSER_URL="/collab", MEGA_COLLAB_INTERNAL_TOKEN=secret("collab-token"),
+            MEGA2_INTERNAL_MAIL_BEARER=secret("mail-token"), S3_ACCESS_KEY_SECRET=s3key,
+            S3_PUBLIC_URL=origin + objport + "/mega2", MEGA2_OCI_PUBLIC_URL=origin + gitport)
+        internal_web = env_of(base["services"]["mega2"])["MEGA_OAUTH__WEBSITE_API_BASE_URL"]
+        env("megaui-collab", MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED="0",
+            MEGA_COLLAB_INTERNAL_TOKEN=secret("collab-token"),
+            MEGA_COLLAB_AUTHZ_URL=internal_web.rstrip("/") + "/api/internal/collab/access")
+        env("mega2", MEGA_OAUTH__ALLOWED_CORS_ORIGINS=origin + webport,
+            MEGA_CEDAR__ENFORCEMENT="enforce")
+    else:
+        secret("push-token")
+        profile = release / "config.gateway.toml"
+        profile.write_text('[[git.push_tokens]]\nname = "installer"\ntoken = "${file:/run/secrets/mega2-push-token}"\n')
+        env("mega2", MEGA_PROFILE="gateway", MEGA_GIT__PUSH_AUTH="token")
+        services["mega2"]["volumes"] = [mount(profile, "/etc/mega2/config.gateway.toml"),
+                                         mount(root / "push-token", "/run/secrets/mega2-push-token")]
+
+    linux = platform == "linux"
+    upstream = {"git": "127.0.0.1:" + ports["mega2"] if linux else "mega2:8000",
+                "s3": "127.0.0.1:" + ports["rustfs"] if linux else "rustfs:9000"}
+    if web:
+        upstream.update(web="127.0.0.1:" + ports["web"] if linux else "megaui-next:7001",
+                        ws="127.0.0.1:" + ports["collab"] if linux else "megaui-collab:7002")
+    common = """
+    ssl_certificate /etc/mega-tls/server.crt;
+    ssl_certificate_key /etc/mega-tls/key.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    server_tokens off;
+    proxy_http_version 1.1;
+    proxy_set_header Host $http_host;
+    proxy_set_header X-Forwarded-Host $http_host;
+    proxy_set_header X-Forwarded-Proto https;
+    proxy_set_header X-Forwarded-For $remote_addr;
+    client_max_body_size 0;
+    proxy_request_buffering off;
+    proxy_buffering off;
+    proxy_read_timeout 3600s;
+    access_log off;
+"""
+    blocks = []
+    def server(port, locations):
+        address = bind + ":" + port if linux else port
+        blocks.append("server {\n    listen " + address + " ssl;\n    server_name " + host + ";\n"
+                      + common + "    if ($host != " + host.lower() + ") { return 421; }\n" + locations + "\n}\n")
+    if web:
+        server(webport, """
+    location ~* ^/api/internal(?:/|$) { return 404; }
+    location ~ ^/collab/?$ {
+        if ($http_upgrade !~* ^websocket$) { return 426; }
+        rewrite ^ / break;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection upgrade;
+        proxy_set_header Host $http_host;
+        proxy_pass http://""" + upstream["ws"] + """;
+    }
+    location / { proxy_pass http://""" + upstream["web"] + "; }")
+    server(gitport, "    location / { proxy_pass http://" + upstream["git"] + "; }")
+    server(objport, "    proxy_set_header Cookie \"\";\n    location = /_mega_gateway_health { proxy_pass http://" + upstream["s3"] + "/health; }\n"
+                    "    location ^~ /mega2/ { proxy_pass http://" + upstream["s3"] + "; }\n"
+                    "    location / { return 404; }")
+    conf = release / "default.conf"
+    conf.write_text("\n".join(blocks))
+    volumes = [mount(conf, "/etc/nginx/conf.d/default.conf"), mount(release / "tls", "/etc/mega-tls")]
+    labels = {
+        "ai.gitmega.deploy-local.gateway": "1",
+        "ai.gitmega.bind": bind,
+        "ai.gitmega.domain": domain,
+        "ai.gitmega.web-port": webport,
+        "ai.gitmega.git-port": gitport,
+        "ai.gitmega.object-port": objport,
+    }
+    if sshport:
+        internal_ssh = command_ssh_port(base["services"]["mega2"]) or "2222"
+        upstream_ssh = ("127.0.0.1:" + internal_ssh) if linux else "mega2:2222"
+        listen_ssh = (bind + ":" + sshport) if linux else sshport
+        nginx_conf = release / "nginx.conf"
+        nginx_conf.write_text(
+            "user  nginx;\n"
+            "worker_processes  auto;\n"
+            "error_log  /var/log/nginx/error.log notice;\n"
+            "pid        /var/run/nginx.pid;\n\n"
+            "events {\n"
+            "    worker_connections  1024;\n"
+            "}\n\n"
+            "http {\n"
+            "    include       /etc/nginx/mime.types;\n"
+            "    default_type  application/octet-stream;\n"
+            "    sendfile      on;\n"
+            "    keepalive_timeout  65;\n"
+            "    include /etc/nginx/conf.d/*.conf;\n"
+            "}\n\n"
+            "stream {\n"
+            "    server {\n"
+            f"        listen {listen_ssh};\n"
+            f"        proxy_pass {upstream_ssh};\n"
+            "        proxy_connect_timeout 10s;\n"
+            "        proxy_timeout 3600s;\n"
+            "    }\n"
+            "}\n"
+        )
+        volumes.append(mount(nginx_conf, "/etc/nginx/nginx.conf"))
+        labels["ai.gitmega.ssh-port"] = sshport
+    nginx = {
+        "image": gateway_defaults(base)["GATEWAY_IMAGE"],
+        "volumes": volumes,
+        "restart": "unless-stopped",
+        "labels": labels,
+    }
+    if linux:
+        nginx["network_mode"] = "host"
+    else:
+        nginx["ports"] = [bind + ":" + p + ":" + p for p in entry_ports]
+    services["nginx"] = nginx
+    Path(dest).write_text(json.dumps({"services": services}, indent=2) + "\n")
+
+
+def audit_bindings(config):
+    services = json.loads(Path(config).read_text())["services"]
+    for name, service in services.items():
+        if name == "nginx":
+            continue
+        for port in service.get("ports", []):
+            if port.get("host_ip") not in ("127.0.0.1", "::1"):
+                raise ValueError(name + ui_text(" 有非回环宿主机端口，请先将它限制为回环", " has a published port outside loopback. Bind it to loopback first."))
+        if service.get("network_mode") == "host":
+            env = env_of(service)
+            if name == "mega2":
+                command = service.get("command") or []
+                if "--host" in command and command[command.index("--host")+1:][:1] == ["127.0.0.1"]:
+                    continue
+            elif name == "megaui-next" and env.get("HOSTNAME") == "127.0.0.1":
+                continue
+            elif name == "megaui-collab" and env.get("MEGA_COLLAB_BIND") == "127.0.0.1":
+                continue
+            elif name == "website-db-init":
+                continue
+            raise ValueError(name + ui_text(" 的 host 网络监听未限制为回环", " has a host-network listener outside loopback."))
+
+
+# Terminal UI. The shell decides the mode once (MEGA2_TUI_MODE / MEGA2_TUI_COLOR):
+# "rich" redraws menus and prompts in place on a left rail, "plain" writes the
+# same structure line by line for dumb terminals, pipes and the wizard tests.
+GLYPH = {"bar": "│", "end": "└", "active": "◆", "done": "◇", "cancel": "■", "warn": "▲",
+         "info": "●", "on": "●", "off": "○"}
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def tui_config():
+    mode = os.environ.get("MEGA2_TUI_MODE")
+    if mode not in ("rich", "plain"):
+        rich = (os.isatty(2) and os.environ.get("TERM", "dumb") not in ("", "dumb")
+                and tui_columns(2) >= 60)
+        mode = "rich" if rich else "plain"
+    color = os.environ.get("MEGA2_TUI_COLOR")
+    if color not in ("0", "1"):
+        color = "1" if mode == "rich" and not os.environ.get("NO_COLOR") else "0"
+    return mode == "rich", color == "1"
+
+
+def tui_columns(*fds):
+    for fd in fds or (2, 1, 0):
+        try:
+            return max(20, os.get_terminal_size(fd).columns)
+        except OSError:
+            continue
+    return 80
+
+
+class Paint:
+    def __init__(self, enabled):
+        self.enabled = enabled
+
+    def __call__(self, code, text):
+        if not self.enabled or not text:
+            return text
+        return "\033[" + code + "m" + text + "\033[0m"
+
+
+def cell_width(ch):
+    import unicodedata
+    if unicodedata.combining(ch):
+        return 0
+    return 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+
+
+def text_width(text):
+    return sum(cell_width(ch) for ch in ANSI_RE.sub("", text))
+
+
+def clip_text(text, width):
+    if text_width(text) <= width:
+        return text
+    out, used = [], 0
+    for ch in text:
+        used += cell_width(ch)
+        if used > width - 1:
+            break
+        out.append(ch)
+    return "".join(out) + "…"
+
+
+def screen_rows(lines, cols):
+    return sum(max(1, -(-text_width(line) // cols)) for line in lines)
+
+
+def split_hint(row):
+    match = re.search(r"\s+·\s+", row)
+    if not match:
+        return row, ""
+    return row[:match.start()], row[match.end():]
+
+
+def read_key(fd):
+    import select
+    key = os.read(fd, 1)
+    if key != b"\x1b":
+        return key.decode("utf-8", "ignore")
+    seq = b""
+    while len(seq) < 8 and select.select([fd], [], [], 0.03)[0]:
+        seq += os.read(fd, 8)
+    if not seq:
+        return "esc"
+    return {b"[A": "up", b"OA": "up", b"[B": "down", b"OB": "down",
+            b"[C": "right", b"OC": "right", b"[D": "left", b"OD": "left"}.get(seq, "")
+
+
+def read_line(fd, echo=True):
+    import termios
+    before = termios.tcgetattr(fd)
+    if not echo:
+        quiet = termios.tcgetattr(fd)
+        quiet[3] &= ~(termios.ECHO | termios.ECHONL)
+        termios.tcsetattr(fd, termios.TCSANOW, quiet)
+    try:
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                if not data:
+                    raise SystemExit(1)
+                break
+            data += chunk
+    finally:
+        if not echo:
+            termios.tcsetattr(fd, termios.TCSANOW, before)
+    return data.decode("utf-8", "replace").rstrip("\n").rstrip("\r")
+
+
+def interrupted():
+    """Leave like an interrupted process so the shell runs its INT trap."""
+    import signal
+    sys.stderr.write("\033[?25h")
+    sys.stderr.flush()
+    signal.signal(signal.SIGINT, signal.SIG_DFL)
+    os.kill(os.getpid(), signal.SIGINT)
+    raise SystemExit(130)
+
+
+class Rail:
+    """One block on the rail: draw it, erase it, settle it into a summary."""
+
+    def __init__(self):
+        self.rich, color = tui_config()
+        self.paint = Paint(color)
+        self.out = sys.stderr
+        self.rows = 0
+
+    def cols(self):
+        return tui_columns(2, 0)
+
+    def bar(self, code="90"):
+        return self.paint(code, GLYPH["bar"])
+
+    def draw(self, lines, tail=""):
+        """Write lines, then tail without a newline; the cursor stays after tail."""
+        text = "\n".join(lines + [tail])
+        self.out.write(text)
+        self.out.flush()
+        self.rows = screen_rows(lines + [tail], self.cols())
+
+    def erase(self, rows=None):
+        rows = self.rows if rows is None else rows
+        self.out.write("\r" + ("\033[%dA" % (rows - 1) if rows > 1 else "") + "\033[J")
+
+    def settle(self, title, value, state="done"):
+        code, glyph = {"done": ("32", GLYPH["done"]), "cancel": ("31", GLYPH["cancel"])}[state]
+        lines = [self.bar(), self.paint(code, glyph) + "  " + title,
+                 self.bar() + "  " + self.paint("2", value)]
+        self.out.write("\n".join(lines) + "\n")
+        self.out.flush()
+        return screen_rows(lines, self.cols())
+
+
+def menu(title, default, rows):
+    import termios
+    import tty
+    index = int(default)
+    danger = [row.startswith("!") for row in rows]
+    rows = [row[1:] if flag else row for row, flag in zip(rows, danger)]
+    rail = Rail()
+    paint = rail.paint
+    fd = sys.stdin.fileno()
+    chosen = os.environ.get("MEGA2_DEPLOY_LANG")
+    digits = [str(i + 1) for i in range(len(rows))]
+    if not rail.rich:
+        while True:
+            rail.out.write(GLYPH["bar"] + "\n" + GLYPH["active"] + "  " + title + "\n")
+            for i, row in enumerate(rows):
+                rail.out.write(GLYPH["bar"] + "  " + ("› " if i == index else "  ") + str(i + 1) + "  " + row + "\n")
+            hint = ui_text("输入序号，回车使用选中项，q 退出 › ",
+                           "Enter a number, press Enter for the selected item, or q to quit › ")
+            rail.out.write(GLYPH["end"] + "  " + (hint if chosen else "1 中文 / 2 English [1] › "))
+            rail.out.flush()
+            key = sys.stdin.readline()
+            if not key:
+                raise SystemExit(130)
+            key = key.strip()
+            if key in ("q", "Q"):
+                raise SystemExit(130)
+            if key == "":
+                return print(index + 1)
+            if key in digits:
+                return print(key)
+            if key == "k":
+                index = (index - 1) % len(rows)
+            if key == "j":
+                index = (index + 1) % len(rows)
+
+    hint = (ui_text("↑↓ 移动 · Enter 确认 · 数字直选 · q 退出", "↑↓ move · Enter select · number to pick · q quit")
+            if chosen else "↑↓ · Enter · 1 中文 / 2 English · q")
+    width = len(digits[-1])
+
+    def lines():
+        cols = rail.cols()
+        out = [rail.bar(), paint("36", GLYPH["active"]) + "  " + paint("1", title)]
+        for i, row in enumerate(rows):
+            label, note = split_hint(row)
+            active = i == index
+            tone = "31" if danger[i] else "36"
+            radio = paint(tone, GLYPH["on"]) if active else paint("2", GLYPH["off"])
+            prefix = rail.bar("36") + "  " + paint("2", digits[i].rjust(width)) + " " + radio + " "
+            room = cols - 1 - text_width(prefix)
+            label = clip_text(label, room)
+            room -= text_width(label)
+            if active:
+                text = paint("1;31" if danger[i] else "1", label)
+            else:
+                text = paint("31", label) if danger[i] else label
+            if note and room >= 8:
+                text += "  " + paint("2", clip_text(note, room - 2))
+            out.append(prefix + text)
+        return out, paint("36", GLYPH["end"]) + "  " + paint("2", clip_text(hint, cols - 4))
+
+    before = termios.tcgetattr(fd)
+    choice = None
+    try:
+        rail.out.write("\033[?25l")
+        tty.setcbreak(fd, termios.TCSANOW)
+        rail.draw(*lines())
+        while choice is None:
+            key = read_key(fd)
+            if key in ("q", "Q", "esc", "\x04"):
+                rail.erase()
+                rail.settle(title, ui_text("已退出", "Exited") if chosen else "已退出 / Exited", "cancel")
+                raise SystemExit(130)
+            if key in ("\r", "\n"):
+                choice = index
+            elif key in digits:
+                choice = int(key) - 1
+            elif key in ("up", "k", "left"):
+                index = (index - 1) % len(rows)
+            elif key in ("down", "j", "right", "\t"):
+                index = (index + 1) % len(rows)
+            else:
+                continue
+            rail.erase()
+            if choice is None:
+                rail.draw(*lines())
+    except KeyboardInterrupt:
+        rail.erase()
+        rail.settle(title, ui_text("已中断", "Interrupted") if chosen else "已中断 / Interrupted", "cancel")
+        termios.tcsetattr(fd, termios.TCSANOW, before)
+        interrupted()
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, before)
+        rail.out.write("\033[?25h")
+        rail.out.flush()
+    rail.settle(title, split_hint(rows[choice])[0])
+    print(choice + 1)
+
+
+def prompt(kind, label, default, erase, error):
+    """Ask for one line (text, secret) or a yes/no answer (confirm).
+
+    Prints "<rows>:<reply>" where rows is the height of the settled block, so the
+    shell can ask again in its place with a validation message after bad input.
+    """
+    rail = Rail()
+    paint = rail.paint
+    fd = sys.stdin.fileno()
+    if not rail.rich:
+        if kind == "confirm":
+            label += " [y/N]"
+        elif default:
+            label += " [" + default + "]"
+        rail.out.write(GLYPH["bar"] + "\n" + GLYPH["active"] + "  " + label + " › ")
+        rail.out.flush()
+        reply = read_line(fd, echo=kind != "secret")
+        if kind == "secret":
+            rail.out.write("\n")
+        print("0:" + reply)
+        return
+    if int(erase or 0):
+        rail.out.write("\033[%dA\r\033[J" % int(erase))
+    tone = "33" if error else "36"
+    head = paint(tone, GLYPH["warn"] if error else GLYPH["active"]) + "  " + paint("1", label)
+    end = paint(tone, GLYPH["end"]) + ("  " + paint("33", error) if error else "")
+    if kind == "confirm":
+        reply = confirm(rail, head, end, label, tone)
+        print("%d:%s" % (rail.settle(label, ui_text("是", "Yes") if reply else ui_text("否", "No")), "y" if reply else "n"))
+        return
+    lines = [rail.bar(), head]
+    if default:
+        lines.append(rail.bar(tone) + "  " + paint("2", clip_text(ui_text("回车使用 ", "Enter keeps ") + default, rail.cols() - 4)))
+    field = rail.bar(tone) + "  " + paint(tone, "›") + " "
+    rail.out.write("\n".join(lines + [field, end]))
+    rail.out.write("\033[%dA\r\033[%dC" % (screen_rows([end], rail.cols()), text_width(field)))
+    rail.out.flush()
+    above = screen_rows(lines, rail.cols())
+    try:
+        reply = read_line(fd, echo=kind != "secret")
+    except KeyboardInterrupt:
+        rail.erase(above + 1)
+        rail.settle(label, ui_text("已中断", "Interrupted"), "cancel")
+        interrupted()
+    if kind == "secret":
+        rail.erase(above + 1)
+        shown = "•" * min(len(reply), 8) if reply else ui_text("（未填写）", "(empty)")
+    else:
+        rail.erase(above + screen_rows([field + reply], rail.cols()) + 1)
+        shown = reply.strip() or default or ui_text("（未填写）", "(empty)")
+    print("%d:%s" % (rail.settle(label, shown), reply))
+
+
+def confirm(rail, head, end, label, tone):
+    import termios
+    import tty
+    paint = rail.paint
+    fd = sys.stdin.fileno()
+    value = False
+
+    def lines():
+        def option(text, on):
+            return paint(tone, GLYPH["on"]) + " " + text if on else paint("2", GLYPH["off"] + " " + text)
+        row = rail.bar(tone) + "  " + option(ui_text("是", "Yes"), value) + paint("2", "  /  ") + option(ui_text("否", "No"), not value)
+        return [rail.bar(), head, row], end
+
+    before = termios.tcgetattr(fd)
+    try:
+        rail.out.write("\033[?25l")
+        tty.setcbreak(fd, termios.TCSANOW)
+        rail.draw(*lines())
+        while True:
+            key = read_key(fd)
+            if key in ("\r", "\n"):
+                break
+            if key in ("y", "Y"):
+                value = True
+                break
+            if key in ("n", "N"):
+                value = False
+                break
+            if key in ("q", "Q", "esc", "\x04"):
+                rail.erase()
+                rail.settle(label, ui_text("已退出", "Exited"), "cancel")
+                raise SystemExit(130)
+            if key in ("left", "right", "up", "down", "h", "l", "\t", " "):
+                value = not value
+                rail.erase()
+                rail.draw(*lines())
+    except KeyboardInterrupt:
+        rail.erase()
+        rail.settle(label, ui_text("已中断", "Interrupted"), "cancel")
+        termios.tcsetattr(fd, termios.TCSANOW, before)
+        interrupted()
+    finally:
+        termios.tcsetattr(fd, termios.TCSANOW, before)
+        rail.out.write("\033[?25h")
+    rail.erase()
+    return value
+
+
+def panel(kind, title, *cells):
+    """Key/value card. Values may carry a state prefix: on:, off:, warn:, url:, dim:.
+
+    A key that starts with # is a section heading; an empty key continues the
+    previous row. Rich mode draws a box when it fits; otherwise the rail only.
+    """
+    rich, color = tui_config()
+    paint = Paint(color)
+    cols = tui_columns(1, 2, 0)
+    pairs = list(zip(cells[0::2], cells[1::2]))
+    keyw = max([text_width(k) for k, _ in pairs if k and not k.startswith("#")] or [0])
+
+    def value_of(text):
+        for prefix, code, glyph in (("on:", "32", GLYPH["on"]), ("off:", "2", GLYPH["off"]),
+                                    ("warn:", "33", GLYPH["warn"]), ("url:", "36", ""), ("dim:", "2", "")):
+            if text.startswith(prefix):
+                text = text[len(prefix):]
+                if not rich:
+                    return text
+                if prefix == "off:":
+                    return paint(code, glyph + " " + text)
+                return (paint(code, glyph) + " " + text) if glyph else paint(code, text)
+        return text
+
+    body = []
+    for key, value in pairs:
+        if key.startswith("#"):
+            if body:
+                body.append("")
+            body.append(paint("1", key[1:]))
+        elif key or value:
+            body.append(paint("2", key + " " * (keyw - text_width(key))) + "  " + value_of(value) if keyw else value_of(value))
+        else:
+            body.append("")
+    code, glyph = {"done": ("32", GLYPH["done"]), "info": ("36", GLYPH["info"]),
+                   "ok": ("32", GLYPH["active"]), "warn": ("33", GLYPH["warn"])}[kind]
+    head = paint(code, glyph) + "  " + paint("1", title)
+    inner = max([text_width(row) for row in body] + [text_width(title) + 2])
+    bar = paint("90", GLYPH["bar"])
+    if rich and inner + 7 <= cols:
+        lines = [bar, head + " " + paint("90", "─" * (inner + 1 - text_width(title)) + "╮"),
+                 bar + " " * (inner + 4) + bar]
+        lines += [bar + "  " + row + " " * (inner - text_width(row)) + "  " + bar for row in body]
+        lines += [bar + " " * (inner + 4) + bar, paint("90", "├" + "─" * (inner + 4) + "╯")]
+    else:
+        lines = [bar, head] + [(bar + "  " + row) if row else bar for row in body]
+    print("\n".join(lines))
+
+
+
+def gateway_defaults(config):
+    gateway = config.get("x-mega-gateway", {})
+    ports = gateway.get("ports", {})
+    return {
+        "GATEWAY_IMAGE": gateway.get("image", "nginx:stable-alpine"),
+        "PREFERRED_WEB": str(ports.get("web", 8443)),
+        "PREFERRED_GIT": str(ports.get("git", 9443)),
+        "PREFERRED_S3": str(ports.get("objects", 10443)),
+        "PREFERRED_SSH": str(ports.get("ssh", 2222)),
+    }
+
+
+def load_choices(config, mode):
+    config = json.loads(Path(config).read_text())
+    services = config["services"]
+    values = gateway_defaults(config)
+    values["IMAGE_MEGA2"] = services["mega2"]["image"]
+    mega = services["mega2"]
+    mega_env = env_of(mega)
+    for feature in ("OCI", "ARTIFACTS"):
+        values[f"{feature}_ENABLED"] = mega_env.get(f"MEGA_{feature}__ENABLED", "true").lower()
+    values["OCI_MAX_UPLOAD"] = mega_env.get("MEGA_OCI__MAX_UPLOAD_CHUNK_BYTES", str(OCI_MAX_UPLOAD_DEFAULT)).strip()
+    ssh_cmd = command_ssh_port(mega)
+    values["SAVED_SSH_ACTIVE"] = "1" if ssh_cmd is not None else "0"
+    is_host = (mega.get("network_mode") or "") == "host"
+    ssh_pub = ssh_cmd if is_host else first_published(mega, target=2222)
+    if ssh_pub:
+        values["SAVED_SSH_PORT"] = ssh_pub
+    if mode == "megaui":
+        web = env_of(services["megaui-next"])
+        is_feishu = (
+            (web.get("AUTH_MODE") == "enterprise" and web.get("AUTH_PROVIDER") == "feishu")
+            or bool(web.get("FEISHU_APP_ID"))
+        )
+        values["FEISHU_ENABLED"] = "1" if is_feishu else "0"
+        fields = {"SITE_NAME": "MEGA_SITE_NAME", "GOOGLE_ID": "GOOGLE_CLIENT_ID",
+                  "GOOGLE_SECRET": "GOOGLE_CLIENT_SECRET", "GITHUB_ID": "GITHUB_CLIENT_ID",
+                  "GITHUB_SECRET": "GITHUB_CLIENT_SECRET", "EMAIL_PROVIDER": "EMAIL_PROVIDER",
+                  "EMAIL_FROM": "EMAIL_DEFAULT_FROM", "SMTP_HOST": "SMTP_HOST", "SMTP_PORT": "SMTP_PORT",
+                  "SMTP_USER": "SMTP_USER", "SMTP_PASS": "SMTP_PASS", "RESEND_KEY": "RESEND_API_KEY",
+                  "ADMIN_EMAILS": "MEGAUI_SYSTEM_ADMIN_EMAILS", "AI_BASE": "AI_BASE_URL",
+                  "AI_KEY": "AI_API_KEY", "AI_MODEL": "AI_MODEL"}
+        values.update({k: web[v] for k, v in fields.items() if web.get(v)})
+        for key, service in (("IMAGE_WEB", "megaui-next"), ("IMAGE_DBINIT", "website-db-init"),
+                             ("IMAGE_COLLAB", "megaui-collab")):
+            values[key] = services[service]["image"]
+    else:
+        values["FEISHU_ENABLED"] = "0"
+        values["ADMIN_LIST"] = env_of(services["mega2"]).get("MEGA_MONOREPO__ADMIN", "mega2")
+    for _, service_name, target_path, _, choice_key in VOLUME_SPECS:
+        service = services.get(service_name)
+        if not service:
+            continue
+        for entry in service.get("volumes") or []:
+            if isinstance(entry, dict) and entry.get("target") == target_path and entry.get("type") == "bind" and entry.get("source"):
+                values[choice_key] = str(entry["source"])
+                break
+    for key, value in values.items():
+        sys.stdout.buffer.write(key.encode() + b"\0" + value.encode() + b"\0")
+
+
+def main(argv):
+    if not argv:
+        return die(ui_text("缺少子命令", "Missing subcommand"))
+    command = argv[0]
+    if command == "choices":
+        return load_choices(*argv[1:])
+    if command == "menu":
+        return menu(argv[1], argv[2], argv[3:])
+    if command == "prompt" and len(argv) == 6:
+        return prompt(*argv[1:])
+    if command == "panel" and len(argv) >= 3:
+        return panel(*argv[1:])
+    if command == "interface-ips":
+        return interface_ips()
+    if command == "validate-address":
+        try:
+            return validate_address(*argv[1:])
+        except ValueError as error:
+            return die(str(error))
+    if command == "gateway":
+        return gateway_overlay(*argv[1:])
+    if command == "audit-bindings":
+        return audit_bindings(argv[1])
+    if command == "normalize-image" and len(argv) == 3:
+        return normalize_image(argv[1], argv[2])
+    if command == "normalize-admins" and len(argv) == 2:
+        return normalize_admins(argv[1])
+    if command == "normalize-emails" and len(argv) == 2:
+        return normalize_emails(argv[1])
+    if command == "normalize-test-user" and len(argv) == 2:
+        return normalize_test_user(argv[1])
+    if command == "normalize-test-email" and len(argv) == 2:
+        return normalize_test_email(argv[1])
+    if command == "normalize-test-password" and len(argv) == 2:
+        return normalize_test_password(argv[1])
+    if command == "normalize-ssh-pubkey" and len(argv) == 3:
+        return normalize_ssh_pubkey(argv[1], argv[2])
+    if command == "generate-password" and len(argv) == 1:
+        return generate_password()
+    if command == "check-tcp-ssh" and len(argv) == 3:
+        return check_tcp_ssh(argv[1], argv[2])
+    if command == "patch-cedar-project-push" and len(argv) == 4:
+        return cmd_patch_cedar_project_push(argv[1], argv[2], argv[3])
+    if command == "provision-test-account" and len(argv) == 1:
+        return cmd_provision_test_account()
+    if command == "normalize-size" and len(argv) == 2:
+        return cmd_normalize_size(argv[1])
+    if command == "normalize-volume-dir" and len(argv) == 3:
+        return cmd_normalize_volume_dir(argv[1], argv[2])
+    if command == "parse-config" and len(argv) == 2:
+        return cmd_parse_config(argv[1])
+    if command == "extract-ports" and len(argv) == 4:
+        return cmd_extract_ports(argv[1], argv[2], argv[3])
+    if command == "running-ports" and len(argv) == 2:
+        return cmd_running_ports(argv[1])
+    if command == "build-override" and len(argv) == 3:
+        return cmd_build_override(argv[1], argv[2])
+    return die(ui_text("未知子命令", "Unknown subcommand"))
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

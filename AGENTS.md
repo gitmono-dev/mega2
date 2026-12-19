@@ -372,6 +372,22 @@ terminal evidence-only closeout may push evidence, plan-status, and index docs
 only after the unique patch release point's Docker D succeeds, without another
 version bump, tag, or GitHub Release.
 
+## Local installer (`deploy-local.sh`)
+
+[`deploy-local.sh`](deploy-local.sh) is a generated single-file installer. Do
+not edit it by hand. Change the sources under
+[`scripts/deploy_local/`](scripts/deploy_local/) (`build.py`, `sh_*.sh`, and
+the `py/` package), then regenerate and check the bundle:
+
+```bash
+python3 -I -B scripts/deploy_local/build.py --write
+python3 -I -B scripts/deploy_local/build.py --check
+```
+
+`--write` produces identical LF bytes on macOS and Linux and sets mode `0755`.
+`--check` exits non-zero when `deploy-local.sh` drifts from those sources.
+Tests under `scripts/tests/` can import the `deploy_local` package directly.
+
 ## Boundaries
 
 - **Do not** commit secrets, real tokens, or production `config.toml` values.

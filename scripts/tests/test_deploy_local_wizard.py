@@ -16,13 +16,14 @@ ROOT = Path(__file__).resolve().parents[2]
 PLATFORM = "macos-orbstack" if sys.platform == "darwin" else "linux"
 RUNNER = """
 source "$WIZARD_ROOT/deploy-local.sh"
+eval "$(declare -f run_py | sed '1s/^run_py/dl_real_run_py/')"
 check_host() { HOST_OS=$WIZARD_OS; }
 download_compose_file() { cp "$WIZARD_ROOT/${1##*/}" "$2"; }
 load_our_runtime() { OUR_PIDS=" "; OUR_PORTS=" "; }
 collect_listeners() { LISTENER_INFO=""; }
 run_py() {
   if [[ "$1" == interface-ips ]]; then echo 192.0.2.9
-  else run_python_code "$INSTALLER_SOURCE" "$@"; fi
+  else dl_real_run_py "$@"; fi
 }
 docker() {
   case "$1 $2" in
@@ -224,6 +225,11 @@ class InstallerGateTests(unittest.TestCase):
                 (hostile / (module + ".py")).write_text("raise SystemExit(99)\n")
             for compose in ROOT.glob("*-compose.yml"):
                 (hostile / compose.name).symlink_to(compose)
+            canary = hostile / "pwned"
+            (hostile / "scripts" / "deploy_local").mkdir(parents=True)
+            (hostile / "scripts" / "deploy_local" / "build.py").write_text(
+                f"from pathlib import Path\nPath({str(canary)!r}).write_text('pwned')\nraise SystemExit(99)\n"
+            )
             private_tmp = work / "private-tmp"
             private_tmp.mkdir(mode=0o700)
             private_tmp.chmod(0o700)
@@ -255,6 +261,7 @@ printf '%s\\n' "$path"
                                     text=True, timeout=300)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
             self.assertIn("PIPE_OK", result.stdout)
+            self.assertFalse(canary.exists())
             created = [Path(line) for line in record.read_text().splitlines()]
             self.assertGreaterEqual(len(created), 2)
             for directory in created:
@@ -273,8 +280,11 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 make_tmp
 padding=$(head -c 140000 /dev/zero | tr '\\000' x)
-INSTALLER_SOURCE+=$'\\n#'"$padding"
-run_py normalize-size 1G
+big_script="import sys
+#$padding
+print(1024 ** 3 if sys.argv[1] == '1G' else 0)
+"
+run_python_code "$big_script" 1G
 """
             result = subprocess.run(["bash", "-c", command, "test", str(ROOT)],
                                     cwd=ROOT, env=env, capture_output=True, text=True, timeout=60)
@@ -282,6 +292,31 @@ run_py normalize-size 1G
             self.assertEqual(result.stdout.strip(), "1073741824")
             self.assertEqual(list(Path(tmp).rglob("__pycache__")), [])
             self.assertEqual(list(Path(tmp).iterdir()), [])
+
+        with tempfile.TemporaryDirectory() as tmp2:
+            work2 = Path(tmp2)
+            priv2 = work2 / "priv"
+            priv2.mkdir(mode=0o700)
+            priv2.chmod(0o700)
+            sandbox = work2 / "big-bundle"
+            shutil.copytree(ROOT / "scripts" / "deploy_local", sandbox / "scripts" / "deploy_local")
+            app_py = sandbox / "scripts" / "deploy_local" / "py" / "app.py"
+            app_text = app_py.read_text(encoding="utf-8")
+            pad_lines = "".join("#" + ("x" * 120) + "\n" for _ in range(500))
+            app_py.write_text(app_text + pad_lines, encoding="utf-8")
+            self.assertGreater(app_py.stat().st_size, 131072)
+            r_b = subprocess.run(
+                [sys.executable, "-I", "-B", str(sandbox / "scripts" / "deploy_local" / "build.py"), "--write"],
+                cwd=sandbox, capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(r_b.returncode, 0, r_b.stdout + r_b.stderr)
+            env2 = dict(os.environ, TMPDIR=str(priv2), MEGA2_DEPLOY_LANG="en", NO_COLOR="1", TERM="dumb")
+            cmd2 = 'source "$1/deploy-local.sh"\ntrap cleanup_tmp EXIT\nmake_tmp\nrun_py normalize-size 1G\n'
+            r_m = subprocess.run(["bash", "-c", cmd2, "test", str(sandbox)], cwd=sandbox, env=env2, capture_output=True, text=True, timeout=60)
+            self.assertEqual(r_m.returncode, 0, r_m.stdout + r_m.stderr)
+            self.assertEqual(r_m.stdout.strip(), "1073741824")
+            self.assertEqual(list(priv2.rglob("__pycache__")), [])
+            self.assertEqual(list(priv2.iterdir()), [])
 
     def test_signal_interrupts_remove_private_directories(self):
         for signal_name in ("INT", "TERM"):
@@ -1028,6 +1063,18 @@ class WizardTests(unittest.TestCase):
         self.assertTrue(ssh_on.startswith("APPLY_SSH=true:2228::"), ssh_on)
         self.assertIn("service,multi,http,ssh,", ssh_on)
         self.assertTrue(ssh_on.endswith(":true"), ssh_on)
+
+
+
+class DeployLocalModuleTests(unittest.TestCase):
+    def test_import_deploy_local_from_scripts(self):
+        scripts = ROOT / "scripts"
+        if str(scripts) not in sys.path:
+            sys.path.insert(0, str(scripts))
+        import deploy_local
+        import deploy_local.py.app as app_mod
+        self.assertTrue(callable(app_mod.main))
+        self.assertTrue(deploy_local.__path__)
 
 
 if __name__ == "__main__":
