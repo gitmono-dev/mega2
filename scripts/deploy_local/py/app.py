@@ -2365,8 +2365,8 @@ def _take_cli_value(args, index, flag):
     return args[index + 1], index + 2, None
 
 
-def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, stdout=None, stderr=None, wizard=None, state_saver=None, state_stat=None):
-    """Strict CLI dispatcher: gates, redacted exports, `--config` and `--set`/`--unset`."""
+def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, stdout=None, stderr=None, wizard=None, state_saver=None, state_stat=None, wipe_runner=None):
+    """Strict CLI dispatcher: gates, redacted exports, overrides, secret channels and wipe."""
     args = list(sys.argv[1:] if argv is None else argv)
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
@@ -2385,8 +2385,13 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
 
         config_path = None
         cli_ops = []
+        seen_secret_fds = set()
         has_override_input = False
         accept_drift = False
+        confirm_wipe = False
+        yes_flag = False
+        non_interactive = False
+        mode_seen = False
         action = None
         index = 0
         while index < len(args):
@@ -2433,6 +2438,86 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                 cli_ops.append(("unset", inline))
                 has_override_input = True
                 index += 1
+            elif value == "--secret-file":
+                item, index, refusal = _take_cli_value(args, index, value)
+                if refusal is not None:
+                    return _write_error(err, refusal[0], refusal[1])
+                cli_ops.append(("secret-file", item))
+                has_override_input = True
+            elif value.startswith("--secret-file="):
+                inline = value.split("=", 1)[1]
+                if inline == "" or inline.startswith("-"):
+                    return _write_error(err, "UNKNOWN_ARGUMENT", "--secret-file requires a KEY=PATH operand.")
+                cli_ops.append(("secret-file", inline))
+                has_override_input = True
+                index += 1
+            elif value == "--secret-fd":
+                item, index, refusal = _take_cli_value(args, index, value)
+                if refusal is not None:
+                    return _write_error(err, refusal[0], refusal[1])
+                if "=" in item:
+                    fd_ref = item.split("=", 1)[1]
+                    if fd_ref in seen_secret_fds:
+                        return _write_error(err, "CONFLICTING_ARGUMENT", "Duplicate secret file descriptor is not accepted.")
+                    if fd_ref:
+                        seen_secret_fds.add(fd_ref)
+                cli_ops.append(("secret-fd", item))
+                has_override_input = True
+            elif value.startswith("--secret-fd="):
+                inline = value.split("=", 1)[1]
+                if inline == "" or inline.startswith("-"):
+                    return _write_error(err, "UNKNOWN_ARGUMENT", "--secret-fd requires a KEY=FD operand.")
+                if "=" in inline:
+                    fd_ref = inline.split("=", 1)[1]
+                    if fd_ref in seen_secret_fds:
+                        return _write_error(err, "CONFLICTING_ARGUMENT", "Duplicate secret file descriptor is not accepted.")
+                    if fd_ref:
+                        seen_secret_fds.add(fd_ref)
+                cli_ops.append(("secret-fd", inline))
+                has_override_input = True
+                index += 1
+            elif value == "--mode":
+                if mode_seen:
+                    return _write_error(err, "UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
+                item, index, refusal = _take_cli_value(args, index, value)
+                if refusal is not None:
+                    return _write_error(err, refusal[0], refusal[1])
+                mode_seen = True
+                cli_ops.append(("cli_flag", ("deployment.mode", item)))
+                has_override_input = True
+            elif value.startswith("--mode="):
+                if mode_seen:
+                    return _write_error(err, "UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
+                inline = value.split("=", 1)[1]
+                if inline == "" or inline.startswith("-"):
+                    return _write_error(err, "UNKNOWN_ARGUMENT", "--mode requires a non-empty value.")
+                mode_seen = True
+                cli_ops.append(("cli_flag", ("deployment.mode", inline)))
+                has_override_input = True
+                index += 1
+            elif value == "--non-interactive":
+                if non_interactive:
+                    return _write_error(err, "UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
+                non_interactive = True
+                cli_ops.append(("cli_flag", ("deployment.non_interactive", True)))
+                has_override_input = True
+                index += 1
+            elif value == "--confirm-wipe":
+                if confirm_wipe:
+                    return _write_error(err, "UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
+                confirm_wipe = True
+                cli_ops.append(("cli_flag", ("deployment.confirm_wipe", True)))
+                index += 1
+            elif value == "--yes":
+                if yes_flag:
+                    return _write_error(err, "UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
+                yes_flag = True
+                index += 1
+            elif value == "wipe":
+                if action is not None:
+                    return _write_error(err, "CONFLICTING_ARGUMENT", "Only one primary action is accepted.")
+                action = "wipe"
+                index += 1
             elif value == "--accept-image-drift":
                 if accept_drift:
                     return _write_error(err, "UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
@@ -2458,12 +2543,111 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                 return _write_error(err, code, msg)
 
         if action in ("--dump-defaults", "config defaults"):
-            if accept_drift:
+            if accept_drift or confirm_wipe or yes_flag:
+                if has_override_input or confirm_wipe or yes_flag:
+                    return _write_error(err, "CONFLICTING_ARGUMENT", "Schema defaults do not accept override inputs.")
                 return _write_error(err, "UNKNOWN_ARGUMENT", "--accept-image-drift cannot be combined with schema defaults.")
             if has_override_input:
                 return _write_error(err, "CONFLICTING_ARGUMENT", "Schema defaults do not accept override inputs.")
             payload = defaults_bytes()
+        elif action == "wipe":
+            config_loader.validate_wipe_request(True, confirm_wipe, yes=yes_flag)
+            config_loader.prevalidate_cli_ops(cli_ops, environ=environment, non_interactive=non_interactive)
+
+            folded_confirm = False
+            project_unset_last = False
+            for op, item in cli_ops:
+                if op == "cli_flag":
+                    canonical = schema.DEPRECATED_KEY_ALIASES.get(item[0], item[0])
+                    if canonical == "deployment.confirm_wipe":
+                        folded_confirm = bool(item[1])
+                    elif canonical == "deployment.project_name":
+                        project_unset_last = False
+                elif op == "set" and isinstance(item, str) and "=" in item:
+                    raw_key, raw_val = item.split("=", 1)
+                    canonical = schema.DEPRECATED_KEY_ALIASES.get(raw_key, raw_key)
+                    if canonical == "deployment.confirm_wipe":
+                        folded_confirm = bool(schema.coerce_value(canonical, raw_val, environ=environment))
+                    elif canonical == "deployment.project_name":
+                        project_unset_last = False
+                elif op == "unset":
+                    canonical = schema.DEPRECATED_KEY_ALIASES.get(item, item)
+                    if canonical == "deployment.confirm_wipe":
+                        folded_confirm = False
+                    elif canonical == "deployment.project_name":
+                        project_unset_last = True
+            config_loader.validate_wipe_request(True, bool(confirm_wipe and folded_confirm), yes=yes_flag)
+            if project_unset_last:
+                raise schema.ConfigError(
+                    "WIPE_PROJECT_REQUIRED",
+                    "Wipe requires an explicit deployment.project_name (via --set, --config, or saved deploy-state.json) until logical project unification (DL-06) lands; schema default 'mega2' does not match the Compose project names.",
+                    "deployment.project_name",
+                )
+
+            def _wipe_preflight():
+                parsed_cfg = config_loader.parse_config(config_path, environ=environment) if config_path is not None else None
+                saved_path = config_loader.resolve_saved_state_path(
+                    environ=environment,
+                    config_values=parsed_cfg,
+                    cli_ops=cli_ops,
+                )
+                effective_saved = (
+                    saved_path
+                    if config_loader.saved_state_exists(saved_path, environ=environment, stat_fn=state_stat)
+                    else None
+                )
+                state = config_loader.load_state(
+                    saved_path=effective_saved,
+                    environ=environment,
+                    config_values=parsed_cfg,
+                    cli_ops=cli_ops,
+                )
+                effective_confirm = bool(confirm_wipe and state["values"]["deployment.confirm_wipe"])
+                config_loader.validate_wipe_request(True, effective_confirm, yes=yes_flag)
+                if non_interactive:
+                    config_loader.validate_non_interactive_mode(state["values"]["deployment.mode"])
+                if state["provenance"]["deployment.project_name"] == "default":
+                    raise schema.ConfigError(
+                        "WIPE_PROJECT_REQUIRED",
+                        "Wipe requires an explicit deployment.project_name (via --set, --config, or saved deploy-state.json) until logical project unification (DL-06) lands; schema default 'mega2' does not match the Compose project names.",
+                        "deployment.project_name",
+                    )
+                project = state["values"]["deployment.project_name"]
+                dry_run = bool(state["values"]["deployment.dry_run"]) or config_loader._env_truthy(environment.get("DL45_DRY_RUN"))
+                return effective_confirm, project, dry_run
+
+            if non_interactive:
+                resolved_holder = []
+
+                def _capture_preflight():
+                    resolved_holder.append(_wipe_preflight())
+
+                config_loader.run_non_interactive(
+                    _capture_preflight,
+                    lambda: config_loader.wipe_managed(
+                        True,
+                        resolved_holder[0][0],
+                        yes=yes_flag,
+                        project=resolved_holder[0][1],
+                        dry_run=resolved_holder[0][2],
+                        runner=wipe_runner,
+                        environ=environment,
+                    ),
+                )
+            else:
+                effective_confirm, project, dry_run = _wipe_preflight()
+                config_loader.wipe_managed(
+                    True,
+                    effective_confirm,
+                    yes=yes_flag,
+                    project=project,
+                    dry_run=dry_run,
+                    runner=wipe_runner,
+                    environ=environment,
+                )
+            return 0
         elif action in ("--print-config", "config show"):
+            config_loader.prevalidate_cli_ops(cli_ops, environ=environment, non_interactive=non_interactive)
             parsed_cfg = config_loader.parse_config(config_path, environ=environment) if config_path is not None else None
             saved_path = config_loader.resolve_saved_state_path(
                 environ=environment,
@@ -2481,51 +2665,74 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                 config_values=parsed_cfg,
                 cli_ops=cli_ops,
             )
+            if non_interactive:
+                config_loader.validate_non_interactive_mode(state["values"]["deployment.mode"])
             payload = schema.json_bytes(schema.state_document(state, redact=True))
         else:
             if not has_override_input:
-                if accept_drift:
-                    return _write_error(err, "UNKNOWN_ARGUMENT", "--accept-image-drift requires a registered action.")
+                if accept_drift or confirm_wipe or yes_flag:
+                    return _write_error(err, "UNKNOWN_ARGUMENT", "The flag requires a registered action.")
                 return _write_error(err, "UNKNOWN_SUBCOMMAND", "The subcommand is not registered.")
-            parsed_cfg = config_loader.parse_config(config_path, environ=environment) if config_path is not None else None
-            saved_path = config_loader.resolve_saved_state_path(
-                environ=environment,
-                config_values=parsed_cfg,
-                cli_ops=cli_ops,
-            )
-            effective_saved = (
-                saved_path
-                if config_loader.saved_state_exists(saved_path, environ=environment, stat_fn=state_stat)
-                else None
-            )
-            config_loader.load_state(
-                saved_path=effective_saved,
-                environ=environment,
-                config_values=parsed_cfg,
-                cli_ops=cli_ops,
-            )
-            unset_keys = []
-            final_ops = {}
-            for op, item in cli_ops:
-                if op == "unset":
-                    key = schema.DEPRECATED_KEY_ALIASES.get(item, item)
-                    final_ops[key] = "unset"
-                    if key not in unset_keys:
-                        unset_keys.append(key)
-                elif op == "set" and isinstance(item, str) and "=" in item:
-                    key = item.split("=", 1)[0]
-                    final_ops[schema.DEPRECATED_KEY_ALIASES.get(key, key)] = "set"
-                elif op == "cli_flag" and isinstance(item, tuple) and len(item) == 2:
-                    final_ops[schema.DEPRECATED_KEY_ALIASES.get(item[0], item[0])] = "set"
-            commit_unsets = [k for k in unset_keys if final_ops.get(k) == "unset"]
-            if commit_unsets:
-                config_loader.unset_saved_values(
-                    saved_path,
-                    commit_unsets,
+
+            config_loader.prevalidate_cli_ops(cli_ops, environ=environment, non_interactive=non_interactive)
+
+            def _resolve_and_validate():
+                parsed_cfg = config_loader.parse_config(config_path, environ=environment) if config_path is not None else None
+                saved_path = config_loader.resolve_saved_state_path(
                     environ=environment,
-                    saver=state_saver,
-                    stat_fn=state_stat,
+                    config_values=parsed_cfg,
+                    cli_ops=cli_ops,
                 )
+                effective_saved = (
+                    saved_path
+                    if config_loader.saved_state_exists(saved_path, environ=environment, stat_fn=state_stat)
+                    else None
+                )
+                state = config_loader.load_state(
+                    saved_path=effective_saved,
+                    environ=environment,
+                    config_values=parsed_cfg,
+                    cli_ops=cli_ops,
+                )
+                if non_interactive:
+                    config_loader.validate_non_interactive_mode(state["values"]["deployment.mode"])
+                return saved_path
+
+            def _commit_unsets(saved_path):
+                unset_keys = []
+                final_ops = {}
+                for op, item in cli_ops:
+                    if op == "unset":
+                        key = schema.DEPRECATED_KEY_ALIASES.get(item, item)
+                        final_ops[key] = "unset"
+                        if key not in unset_keys:
+                            unset_keys.append(key)
+                    elif op == "set" and isinstance(item, str) and "=" in item:
+                        key = item.split("=", 1)[0]
+                        final_ops[schema.DEPRECATED_KEY_ALIASES.get(key, key)] = "set"
+                    elif op in ("secret-file", "secret-fd") and isinstance(item, str) and "=" in item:
+                        key = item.split("=", 1)[0]
+                        final_ops[schema.DEPRECATED_KEY_ALIASES.get(key, key)] = "set"
+                    elif op == "cli_flag" and isinstance(item, tuple) and len(item) == 2:
+                        final_ops[schema.DEPRECATED_KEY_ALIASES.get(item[0], item[0])] = "set"
+                commit_unsets = [k for k in unset_keys if final_ops.get(k) == "unset"]
+                if commit_unsets:
+                    config_loader.unset_saved_values(
+                        saved_path,
+                        commit_unsets,
+                        environ=environment,
+                        saver=state_saver,
+                        stat_fn=state_stat,
+                    )
+
+            if non_interactive:
+                path_holder = []
+                config_loader.run_non_interactive(
+                    lambda: path_holder.append(_resolve_and_validate()),
+                    lambda: _commit_unsets(path_holder[0]),
+                )
+            else:
+                _commit_unsets(_resolve_and_validate())
             return 0
 
         if hasattr(out, "buffer"):
@@ -2536,7 +2743,7 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
         return 0
     except schema.ConfigError as exc:
         err.write(format_config_error(exc))
-        return 2
+        return 78 if exc.code == "DRY_RUN_CONTAINER_MUTATION_FORBIDDEN" else 2
     except Exception:
         return _write_error(err, "OPERATION_FAILED", "The operation could not be completed.")
 

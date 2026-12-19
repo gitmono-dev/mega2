@@ -361,3 +361,67 @@ I/O 失败保证 `deploy-state.json` 逐字节不变；若原子重命名已提�
 解析优先级保持
 `Schema 默认值 < saved 手填状态 < --config < MEGA2_* 环境变量 < CLI 标志/--set/--unset/--secret-* < TUI 编辑`。
 不传这些自动化参数时，原有交互向导与位置式 Compose/模式调用保持不变。
+
+## 12. 带外秘密通道、非交互预检与擦除确认（DL-35）
+
+`secret=True` 选项必须通过带外通道传入：
+
+```bash
+./deploy-local.sh --secret-file test.password=/run/secrets/mega2-test-password --print-config
+./deploy-local.sh --secret-fd test.password=3 --print-config 3</run/secrets/mega2-test-password
+```
+
+`--secret-file KEY=PATH` 要求目标是当前有效用户拥有的普通文件，且不得设置任何 group/other 或
+特殊权限位（掩码 `0o7077` 为 0，如 `0600` 或 `0400`，不满足时以 `INSECURE_SECRET_FILE` 拒绝），
+文件本身及祖先路径均不得经过符号链接（`UNSAFE_PATH`）。打开时固定使用
+`O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK`，并在读取前通过 `fstat`（`S_ISREG`）
+校验类型，因此 FIFO、设备节点或目录会立即以 `INVALID_SECRET_FILE` 拒绝而绝不阻塞。
+`--secret-fd KEY=FD` 从已打开的可读普通文件或管道描述符读取（允许 `0` 或 `3..2147483647`；
+`1`/`2`、负数、非十进制或越界描述符、只写描述符、同一调用内重复描述符及其他描述符类型以
+`INVALID_SECRET_FD` / `CONFLICTING_ARGUMENT` 拒绝）。当描述符指向普通文件（包括 `3<file` 等
+Shell 重定向）时，同样强制要求当前有效用户拥有且权限掩码满足 `mode & 0o7077 == 0`（不满足时以
+`INSECURE_SECRET_FILE` 拒绝）；管道描述符不适用普通文件属主/权限检查，而是通过默认 5 秒超时的
+`selectors` 有界轮询支持非阻塞管道（超时报 `SECRET_FD_TIMEOUT`）。两条通道均会在解析阶段拒绝未声明键（`UNKNOWN_OPTION`）、
+非秘密键（`NOT_A_SECRET_OPTION`）、空引用（`INVALID_SECRET_REFERENCE`）、超过 64 KiB 负载
+（`SECRET_TOO_LARGE`）以及非法 UTF-8 / 多行 / 含控制字符的值（`INVALID_SECRET_ENCODING`，
+至多剥离末尾一个 `\n` 或 `\r\n`）。秘密明文绝不出现在 `argv`、继承环境变量、错误信息、
+`--print-config` 或 `config show` 输出中，其来源标记为 `secret-file` 或 `secret-fd`。
+
+`--non-interactive` 绝不打开 `/dev/tty`。可独立判定的 CLI 覆写参数（含 `--set KEY=` 空值、
+非法 `--mode`、未声明键、`--secret-file` 原始路径中的控制字符或代理码点、格式错误的
+`--secret-*` 引用，以及 `wipe` 后置撤回确认或 `--unset deployment.project_name`）与 `MEGA2_*`
+环境变量会在探测或打开 `deploy-state.json` 前于内存完成预校验（此类错误在拒绝前对状态文件的探测与打开次数均为 0；
+外部 `--config`、`--secret-file` 与 `--secret-fd` 的 I/O 校验则在状态解析阶段执行，仍严格先于任何磁盘写入或 Docker 调用）。
+完整状态与路径探测（`saved_state_exists`）在预检阶段执行一次，先于任何状态写入或 Docker 操作
+（单独执行 `--unset KEY` 且修改已有 `deploy-state.json` 时，提交阶段 `unset_saved_values` 仍会按常规在写前复查是否存在并重读）；
+任一失败均以退出码 `2` 阻断且零继续、零修改磁盘。
+不带动作调用 `--non-interactive --mode=...` 仅执行校验并以 `0` 退出而不部署；不传该标志时，
+原有交互向导行为保持不变。
+
+`--yes` 仅应答普通确认提示，绝不授权破坏性删除（缺少 `--confirm-wipe` 时以
+`WIPE_CONFIRMATION_REQUIRED`、退出码 `2` 拒绝）。清理既有 Compose 数据卷必须显式传入
+`--confirm-wipe`，且若后续 CLI 覆写 `--set deployment.confirm_wipe=false` 或 `--unset
+deployment.confirm_wipe` 撤回确认，同样以 `WIPE_CONFIRMATION_REQUIRED`（退出码 `2`）拒绝。
+在逻辑项目名统一（`DL-06`）落地前，`wipe --confirm-wipe` 还要求显式设置 `deployment.project_name`
+（不得仅依赖 Schema `default` 来源，须通过 `--set`、`--config` 或已保存的 `deploy-state.json` 提供；
+例如显式传入 `--set deployment.project_name=mega2` 允许执行），若仅存在 Schema 默认来源的 `mega2`，
+则因既有 Compose 文件名称分别为 `mega2-megaui-linux`、`mega2-linux`、`mega2-megaui-macos` 与 `mega2-macos`
+而直接以 `WIPE_PROJECT_REQUIRED`（退出码 `2`）失败阻断：
+
+```bash
+./deploy-local.sh wipe --confirm-wipe --set deployment.project_name=mega2-megaui-linux
+```
+
+确认后，`wipe` 仅执行一次预检（即使同时传入 `--secret-fd` 也只读取一次描述符），按
+`<deploy_dir>/deploy-state.json < --config < MEGA2_* 环境变量 < CLI --set/--unset` 顺序解析
+`deployment.project_name` 与 `deployment.dry_run`（若部署目录不可检索，同样以
+`CONFIG_READ_FAILED` 失败阻断），随后在设置 `COMPOSE_DISABLE_ENV_FILE=1` 并剥离已声明秘密环境变量别名
+（忽略调用目录 `.env` 文件）的环境中，仅对受管容器与命名卷执行
+`docker compose -p <project> down -v`，并复查是否仍残留带有 `com.docker.compose.project=<project>` 标签的容器或命名卷。
+子进程输出统一按 UTF-8 替换解码且绝不透传原始 stdout/stderr 文本：
+Docker 调用失败报 `WIPE_FAILED`（退出码 `2`，仅返回受限安全错误类别）；若 Compose 返回目标项目无受管资源，则以
+`WIPE_PROJECT_NOT_FOUND`（退出码 `2`）失败退出；若 Compose 提示 `"still in use"` 或 `down -v` 后仍有项目容器/命名卷残留，则以 `WIPE_INCOMPLETE`（退出码 `2`）失败退出而不误报 `0`。若 `dry_run` 生效（经由 `--set`、
+配置文件或环境变量 `DL45_DRY_RUN` 设为 `1`/`true`/`yes`/`on`），变更型 Docker 动词会在调用前以
+`DRY_RUN_CONTAINER_MUTATION_FORBIDDEN`（退出码 `78`）失败阻断。受管 `wipe` 绝不会删除宿主机
+bind 目录及其数据：非空宿主机 bind 内容完整留存，包括 `schema=0` 宿主机 bind 归属标记文件
+`$AUTHORITY_ROOT/.mega2-scope.json` 与位于 `PGDATA` 之外的同级 `.mega2-owner-*` 文件。

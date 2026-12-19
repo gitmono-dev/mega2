@@ -2905,8 +2905,8 @@ def _take_cli_value(args, index, flag):
     return args[index + 1], index + 2, None
 
 
-def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, stdout=None, stderr=None, wizard=None, state_saver=None, state_stat=None):
-    """Strict CLI dispatcher: gates, redacted exports, `--config` and `--set`/`--unset`."""
+def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, stdout=None, stderr=None, wizard=None, state_saver=None, state_stat=None, wipe_runner=None):
+    """Strict CLI dispatcher: gates, redacted exports, overrides, secret channels and wipe."""
     args = list(sys.argv[1:] if argv is None else argv)
     out = sys.stdout if stdout is None else stdout
     err = sys.stderr if stderr is None else stderr
@@ -2925,8 +2925,13 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
 
         config_path = None
         cli_ops = []
+        seen_secret_fds = set()
         has_override_input = False
         accept_drift = False
+        confirm_wipe = False
+        yes_flag = False
+        non_interactive = False
+        mode_seen = False
         action = None
         index = 0
         while index < len(args):
@@ -2973,6 +2978,86 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                 cli_ops.append(("unset", inline))
                 has_override_input = True
                 index += 1
+            elif value == "--secret-file":
+                item, index, refusal = _take_cli_value(args, index, value)
+                if refusal is not None:
+                    return _write_error(err, refusal[0], refusal[1])
+                cli_ops.append(("secret-file", item))
+                has_override_input = True
+            elif value.startswith("--secret-file="):
+                inline = value.split("=", 1)[1]
+                if inline == "" or inline.startswith("-"):
+                    return _write_error(err, "UNKNOWN_ARGUMENT", "--secret-file requires a KEY=PATH operand.")
+                cli_ops.append(("secret-file", inline))
+                has_override_input = True
+                index += 1
+            elif value == "--secret-fd":
+                item, index, refusal = _take_cli_value(args, index, value)
+                if refusal is not None:
+                    return _write_error(err, refusal[0], refusal[1])
+                if "=" in item:
+                    fd_ref = item.split("=", 1)[1]
+                    if fd_ref in seen_secret_fds:
+                        return _write_error(err, "CONFLICTING_ARGUMENT", "Duplicate secret file descriptor is not accepted.")
+                    if fd_ref:
+                        seen_secret_fds.add(fd_ref)
+                cli_ops.append(("secret-fd", item))
+                has_override_input = True
+            elif value.startswith("--secret-fd="):
+                inline = value.split("=", 1)[1]
+                if inline == "" or inline.startswith("-"):
+                    return _write_error(err, "UNKNOWN_ARGUMENT", "--secret-fd requires a KEY=FD operand.")
+                if "=" in inline:
+                    fd_ref = inline.split("=", 1)[1]
+                    if fd_ref in seen_secret_fds:
+                        return _write_error(err, "CONFLICTING_ARGUMENT", "Duplicate secret file descriptor is not accepted.")
+                    if fd_ref:
+                        seen_secret_fds.add(fd_ref)
+                cli_ops.append(("secret-fd", inline))
+                has_override_input = True
+                index += 1
+            elif value == "--mode":
+                if mode_seen:
+                    return _write_error(err, "UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
+                item, index, refusal = _take_cli_value(args, index, value)
+                if refusal is not None:
+                    return _write_error(err, refusal[0], refusal[1])
+                mode_seen = True
+                cli_ops.append(("cli_flag", ("deployment.mode", item)))
+                has_override_input = True
+            elif value.startswith("--mode="):
+                if mode_seen:
+                    return _write_error(err, "UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
+                inline = value.split("=", 1)[1]
+                if inline == "" or inline.startswith("-"):
+                    return _write_error(err, "UNKNOWN_ARGUMENT", "--mode requires a non-empty value.")
+                mode_seen = True
+                cli_ops.append(("cli_flag", ("deployment.mode", inline)))
+                has_override_input = True
+                index += 1
+            elif value == "--non-interactive":
+                if non_interactive:
+                    return _write_error(err, "UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
+                non_interactive = True
+                cli_ops.append(("cli_flag", ("deployment.non_interactive", True)))
+                has_override_input = True
+                index += 1
+            elif value == "--confirm-wipe":
+                if confirm_wipe:
+                    return _write_error(err, "UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
+                confirm_wipe = True
+                cli_ops.append(("cli_flag", ("deployment.confirm_wipe", True)))
+                index += 1
+            elif value == "--yes":
+                if yes_flag:
+                    return _write_error(err, "UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
+                yes_flag = True
+                index += 1
+            elif value == "wipe":
+                if action is not None:
+                    return _write_error(err, "CONFLICTING_ARGUMENT", "Only one primary action is accepted.")
+                action = "wipe"
+                index += 1
             elif value == "--accept-image-drift":
                 if accept_drift:
                     return _write_error(err, "UNKNOWN_ARGUMENT", "Duplicate option is not accepted.")
@@ -2998,12 +3083,111 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                 return _write_error(err, code, msg)
 
         if action in ("--dump-defaults", "config defaults"):
-            if accept_drift:
+            if accept_drift or confirm_wipe or yes_flag:
+                if has_override_input or confirm_wipe or yes_flag:
+                    return _write_error(err, "CONFLICTING_ARGUMENT", "Schema defaults do not accept override inputs.")
                 return _write_error(err, "UNKNOWN_ARGUMENT", "--accept-image-drift cannot be combined with schema defaults.")
             if has_override_input:
                 return _write_error(err, "CONFLICTING_ARGUMENT", "Schema defaults do not accept override inputs.")
             payload = defaults_bytes()
+        elif action == "wipe":
+            config_loader.validate_wipe_request(True, confirm_wipe, yes=yes_flag)
+            config_loader.prevalidate_cli_ops(cli_ops, environ=environment, non_interactive=non_interactive)
+
+            folded_confirm = False
+            project_unset_last = False
+            for op, item in cli_ops:
+                if op == "cli_flag":
+                    canonical = schema.DEPRECATED_KEY_ALIASES.get(item[0], item[0])
+                    if canonical == "deployment.confirm_wipe":
+                        folded_confirm = bool(item[1])
+                    elif canonical == "deployment.project_name":
+                        project_unset_last = False
+                elif op == "set" and isinstance(item, str) and "=" in item:
+                    raw_key, raw_val = item.split("=", 1)
+                    canonical = schema.DEPRECATED_KEY_ALIASES.get(raw_key, raw_key)
+                    if canonical == "deployment.confirm_wipe":
+                        folded_confirm = bool(schema.coerce_value(canonical, raw_val, environ=environment))
+                    elif canonical == "deployment.project_name":
+                        project_unset_last = False
+                elif op == "unset":
+                    canonical = schema.DEPRECATED_KEY_ALIASES.get(item, item)
+                    if canonical == "deployment.confirm_wipe":
+                        folded_confirm = False
+                    elif canonical == "deployment.project_name":
+                        project_unset_last = True
+            config_loader.validate_wipe_request(True, bool(confirm_wipe and folded_confirm), yes=yes_flag)
+            if project_unset_last:
+                raise schema.ConfigError(
+                    "WIPE_PROJECT_REQUIRED",
+                    "Wipe requires an explicit deployment.project_name (via --set, --config, or saved deploy-state.json) until logical project unification (DL-06) lands; schema default 'mega2' does not match the Compose project names.",
+                    "deployment.project_name",
+                )
+
+            def _wipe_preflight():
+                parsed_cfg = config_loader.parse_config(config_path, environ=environment) if config_path is not None else None
+                saved_path = config_loader.resolve_saved_state_path(
+                    environ=environment,
+                    config_values=parsed_cfg,
+                    cli_ops=cli_ops,
+                )
+                effective_saved = (
+                    saved_path
+                    if config_loader.saved_state_exists(saved_path, environ=environment, stat_fn=state_stat)
+                    else None
+                )
+                state = config_loader.load_state(
+                    saved_path=effective_saved,
+                    environ=environment,
+                    config_values=parsed_cfg,
+                    cli_ops=cli_ops,
+                )
+                effective_confirm = bool(confirm_wipe and state["values"]["deployment.confirm_wipe"])
+                config_loader.validate_wipe_request(True, effective_confirm, yes=yes_flag)
+                if non_interactive:
+                    config_loader.validate_non_interactive_mode(state["values"]["deployment.mode"])
+                if state["provenance"]["deployment.project_name"] == "default":
+                    raise schema.ConfigError(
+                        "WIPE_PROJECT_REQUIRED",
+                        "Wipe requires an explicit deployment.project_name (via --set, --config, or saved deploy-state.json) until logical project unification (DL-06) lands; schema default 'mega2' does not match the Compose project names.",
+                        "deployment.project_name",
+                    )
+                project = state["values"]["deployment.project_name"]
+                dry_run = bool(state["values"]["deployment.dry_run"]) or config_loader._env_truthy(environment.get("DL45_DRY_RUN"))
+                return effective_confirm, project, dry_run
+
+            if non_interactive:
+                resolved_holder = []
+
+                def _capture_preflight():
+                    resolved_holder.append(_wipe_preflight())
+
+                config_loader.run_non_interactive(
+                    _capture_preflight,
+                    lambda: config_loader.wipe_managed(
+                        True,
+                        resolved_holder[0][0],
+                        yes=yes_flag,
+                        project=resolved_holder[0][1],
+                        dry_run=resolved_holder[0][2],
+                        runner=wipe_runner,
+                        environ=environment,
+                    ),
+                )
+            else:
+                effective_confirm, project, dry_run = _wipe_preflight()
+                config_loader.wipe_managed(
+                    True,
+                    effective_confirm,
+                    yes=yes_flag,
+                    project=project,
+                    dry_run=dry_run,
+                    runner=wipe_runner,
+                    environ=environment,
+                )
+            return 0
         elif action in ("--print-config", "config show"):
+            config_loader.prevalidate_cli_ops(cli_ops, environ=environment, non_interactive=non_interactive)
             parsed_cfg = config_loader.parse_config(config_path, environ=environment) if config_path is not None else None
             saved_path = config_loader.resolve_saved_state_path(
                 environ=environment,
@@ -3021,51 +3205,74 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
                 config_values=parsed_cfg,
                 cli_ops=cli_ops,
             )
+            if non_interactive:
+                config_loader.validate_non_interactive_mode(state["values"]["deployment.mode"])
             payload = schema.json_bytes(schema.state_document(state, redact=True))
         else:
             if not has_override_input:
-                if accept_drift:
-                    return _write_error(err, "UNKNOWN_ARGUMENT", "--accept-image-drift requires a registered action.")
+                if accept_drift or confirm_wipe or yes_flag:
+                    return _write_error(err, "UNKNOWN_ARGUMENT", "The flag requires a registered action.")
                 return _write_error(err, "UNKNOWN_SUBCOMMAND", "The subcommand is not registered.")
-            parsed_cfg = config_loader.parse_config(config_path, environ=environment) if config_path is not None else None
-            saved_path = config_loader.resolve_saved_state_path(
-                environ=environment,
-                config_values=parsed_cfg,
-                cli_ops=cli_ops,
-            )
-            effective_saved = (
-                saved_path
-                if config_loader.saved_state_exists(saved_path, environ=environment, stat_fn=state_stat)
-                else None
-            )
-            config_loader.load_state(
-                saved_path=effective_saved,
-                environ=environment,
-                config_values=parsed_cfg,
-                cli_ops=cli_ops,
-            )
-            unset_keys = []
-            final_ops = {}
-            for op, item in cli_ops:
-                if op == "unset":
-                    key = schema.DEPRECATED_KEY_ALIASES.get(item, item)
-                    final_ops[key] = "unset"
-                    if key not in unset_keys:
-                        unset_keys.append(key)
-                elif op == "set" and isinstance(item, str) and "=" in item:
-                    key = item.split("=", 1)[0]
-                    final_ops[schema.DEPRECATED_KEY_ALIASES.get(key, key)] = "set"
-                elif op == "cli_flag" and isinstance(item, tuple) and len(item) == 2:
-                    final_ops[schema.DEPRECATED_KEY_ALIASES.get(item[0], item[0])] = "set"
-            commit_unsets = [k for k in unset_keys if final_ops.get(k) == "unset"]
-            if commit_unsets:
-                config_loader.unset_saved_values(
-                    saved_path,
-                    commit_unsets,
+
+            config_loader.prevalidate_cli_ops(cli_ops, environ=environment, non_interactive=non_interactive)
+
+            def _resolve_and_validate():
+                parsed_cfg = config_loader.parse_config(config_path, environ=environment) if config_path is not None else None
+                saved_path = config_loader.resolve_saved_state_path(
                     environ=environment,
-                    saver=state_saver,
-                    stat_fn=state_stat,
+                    config_values=parsed_cfg,
+                    cli_ops=cli_ops,
                 )
+                effective_saved = (
+                    saved_path
+                    if config_loader.saved_state_exists(saved_path, environ=environment, stat_fn=state_stat)
+                    else None
+                )
+                state = config_loader.load_state(
+                    saved_path=effective_saved,
+                    environ=environment,
+                    config_values=parsed_cfg,
+                    cli_ops=cli_ops,
+                )
+                if non_interactive:
+                    config_loader.validate_non_interactive_mode(state["values"]["deployment.mode"])
+                return saved_path
+
+            def _commit_unsets(saved_path):
+                unset_keys = []
+                final_ops = {}
+                for op, item in cli_ops:
+                    if op == "unset":
+                        key = schema.DEPRECATED_KEY_ALIASES.get(item, item)
+                        final_ops[key] = "unset"
+                        if key not in unset_keys:
+                            unset_keys.append(key)
+                    elif op == "set" and isinstance(item, str) and "=" in item:
+                        key = item.split("=", 1)[0]
+                        final_ops[schema.DEPRECATED_KEY_ALIASES.get(key, key)] = "set"
+                    elif op in ("secret-file", "secret-fd") and isinstance(item, str) and "=" in item:
+                        key = item.split("=", 1)[0]
+                        final_ops[schema.DEPRECATED_KEY_ALIASES.get(key, key)] = "set"
+                    elif op == "cli_flag" and isinstance(item, tuple) and len(item) == 2:
+                        final_ops[schema.DEPRECATED_KEY_ALIASES.get(item[0], item[0])] = "set"
+                commit_unsets = [k for k in unset_keys if final_ops.get(k) == "unset"]
+                if commit_unsets:
+                    config_loader.unset_saved_values(
+                        saved_path,
+                        commit_unsets,
+                        environ=environment,
+                        saver=state_saver,
+                        stat_fn=state_stat,
+                    )
+
+            if non_interactive:
+                path_holder = []
+                config_loader.run_non_interactive(
+                    lambda: path_holder.append(_resolve_and_validate()),
+                    lambda: _commit_unsets(path_holder[0]),
+                )
+            else:
+                _commit_unsets(_resolve_and_validate())
             return 0
 
         if hasattr(out, "buffer"):
@@ -3076,7 +3283,7 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
         return 0
     except schema.ConfigError as exc:
         err.write(format_config_error(exc))
-        return 2
+        return 78 if exc.code == "DRY_RUN_CONTAINER_MUTATION_FORBIDDEN" else 2
     except Exception:
         return _write_error(err, "OPERATION_FAILED", "The operation could not be completed.")
 
@@ -3084,7 +3291,7 @@ def cli_main(argv=None, stage=None, unlocked=None, handlers=None, environ=None, 
 if __name__ == "__main__":
     sys.exit(main(sys.argv[1:]))
 DL25cbe67c476efe1b
-  dl_verify_sha256 "$root/deploy_local/py/app.py" "12f717279674b98852ad596f117c7336a38426ce50c330ad990605d798c0db4e"
+  dl_verify_sha256 "$root/deploy_local/py/app.py" "c19cb747ff5d15f698dd1f3bea96859715bd8975a21c19fd64247e8c01c8f19f"
   rm -f "$root/deploy_local/py/config_loader.py"
   if [[ -e "$root/deploy_local/py/config_loader.py" || -L "$root/deploy_local/py/config_loader.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/config_loader.py" <<'DL55ec636009d86757'
@@ -3101,11 +3308,16 @@ from __future__ import annotations
 
 import ast
 import errno
+import fcntl
 import json
 import os
 from pathlib import Path
 import re
+import selectors
 import stat
+import subprocess
+import sys
+import time
 
 from deploy_local.py import options_schema as schema
 
@@ -3596,6 +3808,12 @@ def load_state(
             key, val = item
             canonical = schema.DEPRECATED_KEY_ALIASES.get(key, key)
             schema.apply_value(state, canonical, val, "cli", environ=env)
+        elif op == "secret-file":
+            key, _ = _secret_key(item)
+            schema.apply_value(state, key, read_secret_file(item, environ=env), "secret-file", environ=env)
+        elif op == "secret-fd":
+            key, _ = _secret_key(item)
+            schema.apply_value(state, key, read_secret_fd(item), "secret-fd", environ=env)
         else:
             raise schema.ConfigError("INVALID_SET", "Unknown CLI override operation.")
     if tui_values:
@@ -3605,8 +3823,461 @@ def load_state(
 
 def save_explicit_state(state, path, environ=None):
     schema.save_state(state, path, environ=environ)
+
+
+# ---------------------------------------------------------------------------
+# DL-35: `--secret-file` / `--secret-fd`, `--non-interactive` preflight,
+# and `--yes` / `--confirm-wipe` safety guardrails.
+# ---------------------------------------------------------------------------
+
+MAX_SECRET_BYTES = 64 * 1024
+MUTATING_DOCKER_VERBS = frozenset({
+    "pull", "run", "create", "start", "stop", "restart", "rm", "down", "up",
+    "build", "tag", "push", "exec", "compose",
+})
+
+
+def _secret_key(spec):
+    if not isinstance(spec, str) or "=" not in spec:
+        raise schema.ConfigError("INVALID_SECRET_REFERENCE", "Expected key=path or key=fd.")
+    raw_key, reference = spec.split("=", 1)
+    key = schema.DEPRECATED_KEY_ALIASES.get(raw_key, raw_key)
+    if key not in schema.OPTIONS:
+        raise schema.ConfigError("UNKNOWN_OPTION", "The option is not declared.", raw_key)
+    if not schema.OPTIONS[key]["secret"]:
+        raise schema.ConfigError("NOT_A_SECRET_OPTION", "Secret input requires a secret=True option.", key)
+    if not reference:
+        raise schema.ConfigError("INVALID_SECRET_REFERENCE", "The secret reference is empty.", key)
+    return key, reference
+
+
+def _decode_secret(data, key):
+    if len(data) > MAX_SECRET_BYTES:
+        raise schema.ConfigError("SECRET_TOO_LARGE", "Secret input exceeds 64 KiB.", key)
+    if data.endswith(b"\n"):
+        data = data[:-1]
+        if data.endswith(b"\r"):
+            data = data[:-1]
+    try:
+        value = data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise schema.ConfigError("INVALID_SECRET_ENCODING", "Secret input must be UTF-8 on one line.", key) from exc
+    if not value or any(
+        ord(ch) < 32 or ord(ch) == 127 or (0x80 <= ord(ch) <= 0x9F) or ch in ("\u2028", "\u2029")
+        for ch in value
+    ):
+        raise schema.ConfigError("INVALID_SECRET_ENCODING", "Secret input must be nonempty UTF-8 on one line.", key)
+    return schema.coerce_value(key, value)
+
+
+def _check_regular_file(info, key):
+    if not stat.S_ISREG(info.st_mode):
+        raise schema.ConfigError("INVALID_SECRET_FILE", "Secret input must be a regular file.", key)
+    uid_fn = getattr(os, "geteuid", getattr(os, "getuid", None))
+    if uid_fn is not None and info.st_uid != uid_fn():
+        raise schema.ConfigError("INSECURE_SECRET_FILE", "Secret input must be owned by the current user.", key)
+    if stat.S_IMODE(info.st_mode) & 0o7077:
+        raise schema.ConfigError("INSECURE_SECRET_FILE", "Secret input must not grant group or other permissions.", key)
+
+
+def read_secret_file(spec, environ=None):
+    """Read one `secret=True` option from a current-user-owned `0600` regular file."""
+    key, reference = _secret_key(spec)
+    target = schema._assert_no_symlink_path(reference, environ=environ)
+    flags = os.O_RDONLY
+    flags |= getattr(os, "O_CLOEXEC", 0)
+    flags |= getattr(os, "O_NOFOLLOW", 0)
+    flags |= getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(target, flags)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise schema.ConfigError("UNSAFE_PATH", "Refusing symlinked secret file.", key) from exc
+        raise schema.ConfigError("SECRET_FILE_OPEN_FAILED", "Secret file could not be opened safely.", key) from exc
+    try:
+        info = os.fstat(fd)
+        _check_regular_file(info, key)
+        if info.st_size > MAX_SECRET_BYTES:
+            raise schema.ConfigError("SECRET_TOO_LARGE", "Secret input exceeds 64 KiB.", key)
+        chunks = []
+        remaining = MAX_SECRET_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(16384, remaining))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return _decode_secret(b"".join(chunks), key)
+    finally:
+        os.close(fd)
+
+
+def _env_truthy(value):
+    return isinstance(value, str) and value.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _parse_secret_fd_number(reference, key):
+    if not isinstance(reference, str) or not re.fullmatch(r"0|[1-9][0-9]{0,9}", reference):
+        raise schema.ConfigError("INVALID_SECRET_FD", "Secret fd must be a non-negative base-10 descriptor.", key)
+    source_fd = int(reference, 10)
+    if source_fd in (1, 2) or source_fd > 0x7FFFFFFF:
+        raise schema.ConfigError("INVALID_SECRET_FD", "Secret fd must be an allowed open descriptor.", key)
+    return source_fd
+
+
+def prevalidate_cli_ops(cli_ops, environ=None, non_interactive=False):
+    """Validate independent CLI overrides, `--mode`, and env values in memory before any disk probe or open."""
+    env = os.environ if environ is None else environ
+    for op, item in cli_ops:
+        if op == "cli_flag":
+            key, val = item
+            canonical = schema.DEPRECATED_KEY_ALIASES.get(key, key)
+            if canonical not in schema.OPTIONS:
+                raise schema.ConfigError("UNKNOWN_OPTION", "The option is not declared.", key)
+            coerced = schema.coerce_value(canonical, val, environ=env)
+            if non_interactive and canonical == "deployment.mode":
+                validate_non_interactive_mode(coerced)
+        elif op == "set":
+            if "=" not in item:
+                raise schema.ConfigError("INVALID_SET", "--set requires KEY=VALUE.")
+            raw_key, raw_val = item.split("=", 1)
+            canonical = schema.DEPRECATED_KEY_ALIASES.get(raw_key, raw_key)
+            if canonical not in schema.OPTIONS:
+                raise schema.ConfigError("UNKNOWN_OPTION", "The option is not declared.", raw_key)
+            if schema.OPTIONS[canonical]["secret"]:
+                raise schema.ConfigError(
+                    "SECRET_PLAINTEXT_FORBIDDEN",
+                    "Secrets cannot be passed with --set or config files; use --secret-file, --secret-fd, an environment alias, or TTY prompt.",
+                    raw_key,
+                )
+            coerced = schema.coerce_value(canonical, raw_val, environ=env)
+            if non_interactive and canonical == "deployment.mode":
+                validate_non_interactive_mode(coerced)
+        elif op == "unset":
+            canonical = schema.DEPRECATED_KEY_ALIASES.get(item, item)
+            if canonical not in schema.OPTIONS:
+                raise schema.ConfigError("UNKNOWN_OPTION", "The option is not declared.", item)
+        elif op == "secret-file":
+            key, reference = _secret_key(item)
+            schema._reject_control(key, reference)
+            schema._validate_utf8_string(key, reference)
+            if reference == "~" or reference.startswith("~/"):
+                expanded = schema._expand_user_path(reference, environ=env)
+                schema._reject_control(key, expanded)
+                schema._validate_utf8_string(key, expanded)
+        elif op == "secret-fd":
+            key, reference = _secret_key(item)
+            _parse_secret_fd_number(reference, key)
+        else:
+            raise schema.ConfigError("INVALID_SET", "Unknown CLI override operation.")
+    for env_key, env_val in schema.environment_values(env).items():
+        schema.coerce_value(env_key, env_val, environ=env)
+
+
+class _DarwinUnlimitedSelectSelector:
+    """Single-fd read selector using macOS select$DARWIN_EXTSN for fd >= FD_SETSIZE (1024)."""
+
+    def __init__(self):
+        import ctypes
+
+        class _Timeval(ctypes.Structure):
+            _fields_ = [("tv_sec", ctypes.c_long), ("tv_usec", ctypes.c_int32)]
+
+        lib = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+        fn = getattr(lib, "select$DARWIN_EXTSN")
+        fn.argtypes = [
+            ctypes.c_int,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.c_void_p,
+            ctypes.POINTER(_Timeval),
+        ]
+        fn.restype = ctypes.c_int
+        self._ctypes = ctypes
+        self._timeval = _Timeval
+        self._select_fn = fn
+        self._fd = None
+
+    def register(self, fd, events):
+        if events != selectors.EVENT_READ or not isinstance(fd, int) or fd < 0:
+            raise ValueError("Unsupported descriptor or event mask.")
+        self._fd = fd
+
+    def select(self, timeout=None):
+        fd = self._fd
+        if fd is None:
+            return []
+        ctypes = self._ctypes
+        nwords = (fd // 32) + 1
+        word = fd // 32
+        bit = 1 << (fd % 32)
+        buf = (ctypes.c_uint32 * nwords)()
+        deadline = None if timeout is None else time.monotonic() + max(0.0, float(timeout))
+        while True:
+            if deadline is None:
+                tv_ptr = None
+            else:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    return []
+                sec = int(rem)
+                usec = int((rem - sec) * 1_000_000)
+                if sec == 0 and usec == 0:
+                    usec = 1
+                tv = self._timeval(sec, usec)
+                tv_ptr = ctypes.byref(tv)
+            buf[word] = bit
+            rc = self._select_fn(fd + 1, ctypes.byref(buf), None, None, tv_ptr)
+            if rc < 0:
+                err = ctypes.get_errno()
+                if err == errno.EINTR:
+                    continue
+                raise OSError(err, os.strerror(err))
+            if rc > 0 and (buf[word] & bit):
+                return [(fd, selectors.EVENT_READ)]
+            return []
+
+    def close(self):
+        self._fd = None
+
+
+def _open_pipe_selector(fd):
+    # macOS kqueue/poll do not report EOF on named FIFOs after the writer closes;
+    # SelectSelector (< 1024) and select$DARWIN_EXTSN (>= 1024) report EOF reliably.
+    if sys.platform == "darwin":
+        if fd < 1024:
+            return selectors.SelectSelector()
+        return _DarwinUnlimitedSelectSelector()
+    return selectors.DefaultSelector()
+
+
+def read_secret_fd(spec, timeout=5.0):
+    """Read one `secret=True` option from an already-open regular file or pipe fd."""
+    key, reference = _secret_key(spec)
+    source_fd = _parse_secret_fd_number(reference, key)
+    try:
+        if hasattr(fcntl, "F_DUPFD_CLOEXEC"):
 DL55ec636009d86757
-  dl_verify_sha256 "$root/deploy_local/py/config_loader.py" "8252b50074dbf26bffdf1f708512dfa9be5cdb89be9f6330bee2a239189b1115"
+  cat >> "$root/deploy_local/py/config_loader.py" <<'DL5a6bb7bd4a9d8804'
+            fd = fcntl.fcntl(source_fd, fcntl.F_DUPFD_CLOEXEC, 0)
+        else:
+            fd = os.dup(source_fd)
+            os.set_inheritable(fd, False)
+    except (OSError, OverflowError, ValueError) as exc:
+        raise schema.ConfigError("INVALID_SECRET_FD", "Secret fd must be a valid open descriptor.", key) from exc
+    try:
+        fd_flags = fcntl.fcntl(fd, fcntl.F_GETFL)
+        if (fd_flags & os.O_ACCMODE) == os.O_WRONLY:
+            raise schema.ConfigError("INVALID_SECRET_FD", "Secret fd must be open for reading.", key)
+        info = os.fstat(fd)
+        if stat.S_ISREG(info.st_mode):
+            _check_regular_file(info, key)
+            if info.st_size > MAX_SECRET_BYTES:
+                raise schema.ConfigError("SECRET_TOO_LARGE", "Secret input exceeds 64 KiB.", key)
+            chunks = []
+            total = 0
+            while total <= MAX_SECRET_BYTES:
+                chunk = os.read(fd, min(16384, MAX_SECRET_BYTES + 1 - total))
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+            return _decode_secret(b"".join(chunks), key)
+        if not stat.S_ISFIFO(info.st_mode):
+            raise schema.ConfigError("INVALID_SECRET_FD", "Secret fd must be a regular file or pipe.", key)
+        chunks = []
+        total = 0
+        deadline = time.monotonic() + timeout
+        selector = _open_pipe_selector(fd)
+        try:
+            selector.register(fd, selectors.EVENT_READ)
+            while total <= MAX_SECRET_BYTES:
+                remaining_time = deadline - time.monotonic()
+                if remaining_time <= 0:
+                    raise schema.ConfigError("SECRET_FD_TIMEOUT", "Timed out while reading secret fd.", key)
+                try:
+                    events = selector.select(remaining_time)
+                except OSError as exc:
+                    raise schema.ConfigError("SECRET_FD_READ_FAILED", "Secret fd could not be polled.", key) from exc
+                if not events:
+                    raise schema.ConfigError("SECRET_FD_TIMEOUT", "Timed out while reading secret fd.", key)
+                try:
+                    chunk = os.read(fd, min(16384, MAX_SECRET_BYTES + 1 - total))
+                except BlockingIOError:
+                    continue
+                except OSError as exc:
+                    if exc.errno in (errno.EAGAIN, getattr(errno, "EWOULDBLOCK", errno.EAGAIN)):
+                        continue
+                    raise schema.ConfigError("SECRET_FD_READ_FAILED", "Secret fd could not be read.", key) from exc
+                if not chunk:
+                    break
+                chunks.append(chunk)
+                total += len(chunk)
+        finally:
+            selector.close()
+        return _decode_secret(b"".join(chunks), key)
+    finally:
+        os.close(fd)
+
+
+def apply_secret_inputs(state, file_specs=(), fd_specs=(), environ=None):
+    """Apply out-of-band secret inputs with `secret-file` / `secret-fd` provenance."""
+    for spec in file_specs:
+        key, _ = _secret_key(spec)
+        value = read_secret_file(spec, environ=environ)
+        schema.apply_value(state, key, value, "secret-file", environ=environ)
+    for spec in fd_specs:
+        key, _ = _secret_key(spec)
+        value = read_secret_fd(spec)
+        schema.apply_value(state, key, value, "secret-fd", environ=environ)
+    return schema.derive_values(state, environ=environ)
+
+
+def run_non_interactive(preflight, operation, tty_available=False):
+    """Run preflight once, never open a terminal, and stop before operation on error."""
+    preflight()
+    return operation()
+
+
+def validate_non_interactive_mode(mode):
+    """Validate the deployment mode before state-dir or container side effects."""
+    if mode not in ("storage-only", "megaui"):
+        raise schema.ConfigError(
+            "INVALID_VALUE",
+            "Noninteractive mode must be storage-only or megaui.",
+            "deployment.mode",
+        )
+
+
+def validate_wipe_request(existing_volumes, confirm_wipe, yes=False):
+    """Require explicit `--confirm-wipe` for existing-volume deletion; `--yes` never suffices."""
+    if existing_volumes and not confirm_wipe:
+        raise schema.ConfigError(
+            "WIPE_CONFIRMATION_REQUIRED",
+            "Existing-volume wipe requires --confirm-wipe; --yes is not a substitute.",
+        )
+
+
+def guard_docker_command(argv, *, dry_run=False):
+    """Fail closed when dry-run would reach a mutating Docker verb."""
+    parts = [str(part) for part in (argv or ())]
+    if dry_run and any(part in MUTATING_DOCKER_VERBS for part in parts[1:]):
+        raise schema.ConfigError(
+            "DRY_RUN_CONTAINER_MUTATION_FORBIDDEN",
+            "Dry-run forbids image and container mutations.",
+        )
+    return parts
+
+
+def _classify_wipe_failure(decoded_output, verification=False):
+    prefix = "Managed wipe verification failed" if verification else "Managed wipe command failed"
+    lowered = (decoded_output or "").lower()
+    if "permission denied" in lowered:
+        return f"{prefix}: permission denied."
+    if "cannot connect to the docker daemon" in lowered or "is the docker daemon running" in lowered:
+        return f"{prefix}: Docker daemon unavailable."
+    if "executable file not found" in lowered or "command not found" in lowered:
+        return f"{prefix}: Docker CLI unavailable."
+    return f"{prefix}."
+
+
+def wipe_managed(
+    existing_volumes,
+    confirm_wipe,
+    yes=False,
+    project=None,
+    runner=None,
+    environ=None,
+    dry_run=None,
+    config_values=None,
+    cli_ops=(),
+    state_stat=None,
+):
+    """Confirmed wipe: Compose `down -v` for the resolved project only; host bind data is untouched."""
+    validate_wipe_request(existing_volumes, confirm_wipe, yes=yes)
+    if not existing_volumes:
+        return []
+    env = os.environ if environ is None else environ
+    if project is None or dry_run is None:
+        saved_path = resolve_saved_state_path(environ=env, config_values=config_values, cli_ops=cli_ops)
+        effective_saved = (
+            saved_path if saved_state_exists(saved_path, environ=env, stat_fn=state_stat) else None
+        )
+        state = load_state(
+            saved_path=effective_saved,
+            environ=env,
+            config_values=config_values,
+            cli_ops=cli_ops,
+        )
+        if project is None:
+            if state["provenance"]["deployment.project_name"] == "default":
+                raise schema.ConfigError(
+                    "WIPE_PROJECT_REQUIRED",
+                    "Wipe requires an explicit deployment.project_name (via --set, --config, or saved deploy-state.json) until logical project unification (DL-06) lands; schema default 'mega2' does not match the Compose project names.",
+                    "deployment.project_name",
+                )
+            project = state["values"]["deployment.project_name"]
+        if dry_run is None:
+            dry_run = bool(state["values"]["deployment.dry_run"]) or _env_truthy(env.get("DL45_DRY_RUN"))
+    command = guard_docker_command(["docker", "compose", "-p", str(project), "down", "-v"], dry_run=dry_run)
+    if runner is None:
+        secret_env_keys = {
+            alias
+            for spec in schema.OPTIONS.values()
+            if spec["secret"]
+            for alias in spec.get("aliases", ())
+        } | {
+            spec["env"]
+            for spec in schema.OPTIONS.values()
+            if spec["secret"] and spec.get("env")
+        }
+        wipe_env = {k: v for k, v in env.items() if k not in secret_env_keys}
+        wipe_env["COMPOSE_DISABLE_ENV_FILE"] = "1"
+        try:
+            proc = subprocess.run(command, env=wipe_env, stdin=subprocess.DEVNULL, capture_output=True)
+        except OSError as exc:
+            raise schema.ConfigError("WIPE_FAILED", "Managed wipe command could not be started.") from exc
+        out_txt = (proc.stdout or b"").decode("utf-8", errors="replace")
+        err_txt = (proc.stderr or b"").decode("utf-8", errors="replace")
+        combined = f"{out_txt}\n{err_txt}".lower()
+        if proc.returncode != 0:
+            raise schema.ConfigError("WIPE_FAILED", _classify_wipe_failure(f"{err_txt}\n{out_txt}", verification=False))
+        if "still in use" in combined:
+            raise schema.ConfigError(
+                "WIPE_INCOMPLETE",
+                "Managed wipe left project resources still in use.",
+                "deployment.project_name",
+            )
+        if "no resource found to remove" in combined:
+            raise schema.ConfigError(
+                "WIPE_PROJECT_NOT_FOUND",
+                "No managed Compose resources were found for the specified project.",
+                "deployment.project_name",
+            )
+        label_filter = f"label=com.docker.compose.project={project}"
+        for check_cmd in (
+            ["docker", "ps", "-aq", "--filter", label_filter],
+            ["docker", "volume", "ls", "-q", "--filter", label_filter],
+        ):
+            try:
+                chk = subprocess.run(check_cmd, env=wipe_env, stdin=subprocess.DEVNULL, capture_output=True)
+            except OSError as exc:
+                raise schema.ConfigError("WIPE_FAILED", "Managed wipe verification command could not be started.") from exc
+            chk_out = (chk.stdout or b"").decode("utf-8", errors="replace")
+            chk_err = (chk.stderr or b"").decode("utf-8", errors="replace")
+            if chk.returncode != 0:
+                raise schema.ConfigError("WIPE_FAILED", _classify_wipe_failure(f"{chk_err}\n{chk_out}", verification=True))
+            if chk_out.strip():
+                raise schema.ConfigError(
+                    "WIPE_INCOMPLETE",
+                    "Managed wipe completed with remaining project containers or named volumes.",
+                    "deployment.project_name",
+                )
+    else:
+        runner(command)
+    return command
+DL5a6bb7bd4a9d8804
+  dl_verify_sha256 "$root/deploy_local/py/config_loader.py" "15df0246d1ad3675feb8b5f060dec299dfd456f68a81369c38c56a3607a0901d"
   rm -f "$root/deploy_local/py/options_schema.py"
   if [[ -e "$root/deploy_local/py/options_schema.py" || -L "$root/deploy_local/py/options_schema.py" ]]; then fail "unsafe Python runtime directory"; fi
   cat > "$root/deploy_local/py/options_schema.py" <<'DL60144089c8ea5f18'

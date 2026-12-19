@@ -410,3 +410,91 @@ fail with `UNKNOWN_ARGUMENT`). The resolution order stays
 `schema defaults < saved explicit state < --config < MEGA2_* env < CLI flags/--set/--unset/--secret-* < TUI edits`.
 Invoking the installer without these automation flags keeps the original interactive
 wizard and positional Compose/mode entry unchanged.
+
+## 12. Out-of-band secret channels, non-interactive preflight and wipe confirmation (DL-35)
+
+Use out-of-band channels for `secret=True` options:
+
+```bash
+./deploy-local.sh --secret-file test.password=/run/secrets/mega2-test-password --print-config
+./deploy-local.sh --secret-fd test.password=3 --print-config 3</run/secrets/mega2-test-password
+```
+
+`--secret-file KEY=PATH` requires a regular file owned by the effective user with
+no group, other or special mode bits (`0o7077` mask is zero, e.g. `0600` or `0400`,
+rejected otherwise with `INSECURE_SECRET_FILE`) and no symlink on the file or any
+ancestor directory (`UNSAFE_PATH`). Files are opened with
+`O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK` and checked via `fstat`
+(`S_ISREG`) before reading, so a FIFO, device or directory fails immediately with
+`INVALID_SECRET_FILE` without blocking. `--secret-fd KEY=FD` accepts an
+already-open readable regular file or pipe descriptor (`0` or `3..2147483647`;
+`1` and `2`, negative/non-decimal/out-of-range descriptors, write-only
+descriptors, duplicates and other FD types fail with `INVALID_SECRET_FD` /
+`CONFLICTING_ARGUMENT`). When the descriptor refers to a regular file (including
+shell redirections such as `3<file`), it enforces the same effective-user
+ownership and permission-mode check (`mode & 0o7077 == 0`, rejecting violations
+with `INSECURE_SECRET_FILE`); pipe descriptors bypass regular-file
+ownership/mode checks and are read via bounded `selectors` polling with a default
+5 s timeout (`SECRET_FD_TIMEOUT`) and full nonblocking-pipe support. Both channels
+reject unknown options (`UNKNOWN_OPTION`), non-secret keys
+(`NOT_A_SECRET_OPTION`), empty references (`INVALID_SECRET_REFERENCE`), payloads
+exceeding 64 KiB (`SECRET_TOO_LARGE`) and invalid/multiline/control-character UTF-8
+(`INVALID_SECRET_ENCODING`, stripping at most one trailing `\n` or `\r\n`). Secret
+values never appear in `argv`, inherited environment variables, errors,
+`--print-config` or `config show`; their provenance label is `secret-file` or
+`secret-fd`.
+
+`--non-interactive` never opens `/dev/tty`. Independently detectable CLI
+overrides (including empty `--set KEY=` strings, invalid `--mode`, unknown
+keys, control characters or surrogates in raw `--secret-file` paths, malformed
+`--secret-*` references and CLI-withdrawn confirmation or `--unset
+deployment.project_name` on `wipe`) and `MEGA2_*` environment values are
+pre-validated in memory before probing or opening `deploy-state.json` (zero
+pre-rejection state probes or opens for those errors; external `--config`,
+`--secret-file` and `--secret-fd` I/O checks run during state resolution prior
+to any disk write or Docker call). Full state/path (`saved_state_exists`)
+preflight runs once before any state-file write or Docker operation (when
+standalone `--unset KEY` commits changes to an existing `deploy-state.json`,
+commit-time `unset_saved_values` performs its standard pre-write existence check
+and reread); any error exits `2` with zero continuation and zero state mutation.
+Invoking `--non-interactive --mode=...` without an action validates inputs and
+exits `0` without deploying; leaving `--non-interactive` unset keeps the existing
+interactive wizard behavior unchanged.
+
+`--yes` answers ordinary confirmations only and never authorizes destructive
+deletion (`WIPE_CONFIRMATION_REQUIRED`, exit `2`). Deleting existing Compose volumes
+requires passing explicit `--confirm-wipe`, and a later CLI `--set
+deployment.confirm_wipe=false` or `--unset deployment.confirm_wipe` withdraws that
+confirmation (`WIPE_CONFIRMATION_REQUIRED`, exit `2`). Until logical project
+unification (`DL-06`), `wipe --confirm-wipe` also requires `deployment.project_name`
+not to rely on `default` provenance (`--set`, `--config`, or saved
+`deploy-state.json`; an explicit `--set deployment.project_name=mega2` is
+accepted), failing closed with `WIPE_PROJECT_REQUIRED` (exit `2`) when only
+schema default `mega2` is present because pre-existing Compose files use
+`mega2-megaui-linux`, `mega2-linux`, `mega2-megaui-macos` and `mega2-macos`:
+
+```bash
+./deploy-local.sh wipe --confirm-wipe --set deployment.project_name=mega2-megaui-linux
+```
+
+When confirmed, `wipe` performs a single preflight (consuming any `--secret-fd`
+input once) resolving `deployment.project_name` and `deployment.dry_run` in exact
+`<deploy_dir>/deploy-state.json < --config < MEGA2_* < CLI --set/--unset` order
+(failing closed with `CONFIG_READ_FAILED` if an unsearchable directory blocks
+probing), then invokes `docker compose -p <project> down -v` with
+`COMPOSE_DISABLE_ENV_FILE=1` and declared secret environment aliases stripped
+(ignoring caller-directory `.env` files), and verifies no containers or named
+volumes labeled `com.docker.compose.project=<project>` remain. Child output is
+decoded with UTF-8 replacement and never forwarded verbatim: Docker failures fail
+closed with `WIPE_FAILED` (exit `2`) using only bounded safe diagnostic
+categories; if Compose reports `"No resource found to remove"`, `wipe` fails
+closed with `WIPE_PROJECT_NOT_FOUND` (exit `2`); if Compose reports `"still in
+use"` or project containers/volumes remain after `down -v`, `wipe` fails closed
+with `WIPE_INCOMPLETE` (exit `2`) instead of exiting `0`. If `dry_run` is active
+(`--set` / config / env `DL45_DRY_RUN` set to `1`/`true`/`yes`/`on`), mutating
+Docker verbs fail closed before invocation with
+`DRY_RUN_CONTAINER_MUTATION_FORBIDDEN` (exit `78`). Managed `wipe` never deletes
+host bind directories or their files: nonempty bind data remains intact,
+including `schema=0` host bind ownership markers —
+`$AUTHORITY_ROOT/.mega2-scope.json` and sibling `.mega2-owner-*` files outside
+`PGDATA`.
