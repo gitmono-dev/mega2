@@ -38,8 +38,10 @@ IMAGE_SERVICE = {
     "megaui-db-init": "website-db-init",
     "megaui-collab": "megaui-collab",
 }
+UPGRADE_SERVICES = ("mega2-data-migrate", "mega2-snowflake-cutover")
 SERVICE_ORDER = (
     "mega2",
+    *UPGRADE_SERVICES,
     "website-db-init",
     "megaui-collab",
     "megaui-next",
@@ -62,6 +64,9 @@ LOOPBACK_KEYS = {
         ("megaui-next", "BETTER_AUTH_URL"),
         ("megaui-next", "BETTER_AUTH_TRUSTED_ORIGINS"),
         ("mega2", "MEGA_OAUTH__WEBSITE_API_BASE_URL"),
+        ("mega2", "MEGA_OAUTH__ALLOWED_CORS_ORIGINS"),
+        ("mega2-snowflake-cutover", "MEGA_OAUTH__WEBSITE_API_BASE_URL"),
+        ("mega2-snowflake-cutover", "MEGA_OAUTH__ALLOWED_CORS_ORIGINS"),
     ),
     "collab": (
         ("megaui-next", "NEXT_PUBLIC_MEGA_COLLAB_PUBLIC_URL"),
@@ -69,13 +74,18 @@ LOOPBACK_KEYS = {
     ),
     "postgres": (
         ("mega2", "MEGA_DATABASE__DB_URL"),
+        ("mega2-snowflake-cutover", "MEGA_DATABASE__DB_URL"),
         ("megaui-next", "DATABASE_URL"),
         ("website-db-init", "DATABASE_URL"),
         ("website-db-init", "DATABASE_ADMIN_URL"),
     ),
-    "redis": (("mega2", "MEGA_REDIS__URL"),),
+    "redis": (
+        ("mega2", "MEGA_REDIS__URL"),
+        ("mega2-snowflake-cutover", "MEGA_REDIS__URL"),
+    ),
     "rustfs": (
         ("mega2", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"),
+        ("mega2-snowflake-cutover", "MEGA_OBJECT_STORAGE__S3__ENDPOINT_URL"),
         ("megaui-next", "S3_ENDPOINT"),
         ("megaui-next", "S3_PUBLIC_URL"),
     ),
@@ -750,8 +760,12 @@ def cmd_provision_test_account():
 def cmd_parse_config(path):
     with open(path, encoding="utf-8") as handle:
         config = json.load(handle)
+    services = config.get("services") or {}
+    cutover = services.get("mega2-snowflake-cutover")
+    if cutover is not None and cutover.get("profiles") != ["upgrade"]:
+        return die(ui_text("割接任务必须仅使用 upgrade 配置。", "The cutover job requires the upgrade profile exclusively."))
     print(config.get("name") or "")
-    print(",".join(sorted((config.get("services") or {}).keys())))
+    print(",".join(sorted(services)))
     return 0
 
 
@@ -973,15 +987,7 @@ def cmd_build_override(config_path, dest):
     buckets = {}
 
     def bucket(name):
-        if name not in services and name not in (
-            "mega2",
-            "megaui-next",
-            "website-db-init",
-            "megaui-collab",
-            "postgres",
-            "redis",
-            "rustfs",
-        ):
+        if name not in services:
             return ServiceOverride()
         if name not in buckets:
             buckets[name] = ServiceOverride()
@@ -999,9 +1005,10 @@ def cmd_build_override(config_path, dest):
             "megaui-collab": "DL_IMAGE_COLLAB",
         }[repo]
         image = spec_value(env_name).strip()
-        if image and image != services[service_name].get("image", DEFAULT_IMAGES[repo]):
-            chosen = bucket(service_name)
-            chosen.image = image
+        targets = (service_name, *UPGRADE_SERVICES) if repo == "mega2" else (service_name,)
+        for target in targets:
+            if target in services and image and image != services[target].get("image", DEFAULT_IMAGES[repo]):
+                bucket(target).image = image
 
     for feature in ("OCI", "ARTIFACTS"):
         enabled = spec_value(f"DL_{feature}_ENABLED")
@@ -1086,9 +1093,31 @@ def cmd_build_override(config_path, dest):
             current = env_of(service).get(key)
             if current is None:
                 continue
-            updated = replace_loopback(current, old, new)
+            # Only rewrite URL authorities, never database paths or query parameters.
+            updated = re.sub(
+                r"(^|,\s*)([a-zA-Z][a-zA-Z0-9+.-]*://(?:[^/?#@]*@)?(?:127\.0\.0\.1|localhost):)"
+                + re.escape(str(old)) + r"(?=[/?#,\s]|$)",
+                lambda m: m.group(1) + m.group(2) + new, current,
+            )
             if updated != current:
                 bucket(service_name).setenv(key, updated)
+
+    web_port = chosen_ports.get("web")
+    if (web_port and web_port != originals.get("web")
+            and "megaui-collab" in services and "megaui-next" in services):
+        collab = services["megaui-collab"]
+        authz = env_of(collab).get("MEGA_COLLAB_AUTHZ_URL")
+        if authz:
+            parsed = urllib.parse.urlsplit(authz)
+            if parsed.hostname not in ("localhost", "127.0.0.1", "megaui-next"):
+                endpoint = parsed.netloc
+            elif collab.get("network_mode") == "host":
+                endpoint = "127.0.0.1:" + web_port
+            else:
+                endpoint = "megaui-next:" + env_of(services["megaui-next"]).get("PORT", "7001")
+            updated = parsed._replace(netloc=endpoint).geturl()
+            if updated != authz:
+                bucket("megaui-collab").setenv("MEGA_COLLAB_AUTHZ_URL", updated)
 
     if mode == "megaui" and chosen_ports["collab"] and chosen_ports["collab"] != "7002":
         bucket("megaui-next").setenv("MEGA_COLLAB_BROWSER_URL", "ws://127.0.0.1:" + chosen_ports["collab"])
@@ -1166,6 +1195,16 @@ def cmd_build_override(config_path, dest):
             ))
         seen_vol_dirs[host_dir] = service_name
         chosen_vols[service_name] = (target_path, host_dir)
+
+    if "mega2" in chosen_vols:
+        for service_name in UPGRADE_SERVICES:
+            if service_name not in services:
+                continue
+            mounts = services[service_name].get("volumes") or []
+            if service_name == "mega2-data-migrate" or any(
+                isinstance(v, dict) and v.get("target") == "/var/lib/mega2" for v in mounts
+            ):
+                chosen_vols[service_name] = chosen_vols["mega2"]
 
     for service_name, (target_path, host_dir) in chosen_vols.items():
         existing = services[service_name].get("volumes") or []
@@ -2435,28 +2474,42 @@ platform_of_file() {
 }
 
 service_csv_of_file() {
-  awk '
+  awk -v view="${2:-all}" '
+    function flush() {
+      if (name && (view != "default" || !profile)) print name
+      name = ""; profile = 0
+    }
     /^services:[[:space:]]*$/ { ins = 1; next }
-    ins && /^[^[:space:]#]/ { ins = 0 }
+    ins && /^[^[:space:]#]/ { flush(); ins = 0 }
     ins && /^  [A-Za-z0-9_-]+:[[:space:]]*$/ {
+      flush()
       name = $1
       sub(/:$/, "", name)
-      print name
     }
+    ins && /^    profiles:/ { profile = 1 }
+    END { flush() }
   ' "$1" | LC_ALL=C sort | paste -sd, -
 }
 
 mode_of_csv() {
-  case "$1" in
-    "mega2,megaui-collab,megaui-next,postgres,redis,rustfs,rustfs-init,website-db-init")
-      MODE=megaui
-      ;;
-    "mega2,postgres,redis,rustfs,rustfs-init")
-      MODE=storage
-      ;;
-    *)
-      MODE=invalid
-      ;;
+  local item storage=0 web=0 seen=","
+  local -a names
+  MODE=invalid
+  [[ "$1" =~ ^[A-Za-z0-9_-]+(,[A-Za-z0-9_-]+)*$ ]] || return 0
+  IFS=, read -r -a names <<< "$1"
+  for item in "${names[@]}"; do
+    [[ "$seen" != *",$item,"* ]] || return 0
+    seen+="$item,"
+    case "$item" in
+      mega2|postgres|redis|rustfs|rustfs-init) storage=$((storage + 1)) ;;
+      megaui-collab|megaui-next|website-db-init) web=$((web + 1)) ;;
+      mega2-data-migrate|mega2-snowflake-cutover) ;;
+      *) return 0 ;;
+    esac
+  done
+  case "$storage,$web" in
+    5,3) MODE=megaui ;;
+    5,0) MODE=storage ;;
   esac
 }
 
@@ -3679,7 +3732,7 @@ docker_compose() {
     -u MEGAUI_PULL_POLICY \
     -u MEGA_SITE_NAME \
     -u MEGA_WORKSPACE_NAME \
-    "${cmd[@]}" "$@"
+    COMPOSE_PROFILES= "${cmd[@]}" "$@"
 }
 
 logs_cmd() {
@@ -4428,14 +4481,34 @@ resolve_compose_file() {
   die "$(ui_text "找不到文件：${arg}（也可不传参数交互下载，或传入 megaui / storage-only / http(s)://...yml）" "File not found: ${arg}. Omit the argument for interactive download, or supply megaui, storage-only or an HTTP(S) Compose URL.")"
 }
 
+# Drop obsolete upgrade jobs from files written by emit(), keeping user settings.
+previous_override() {
+  awk -v services=",$SERVICES," '
+    /^services:$/ { pending = 1; next }
+    /^  [A-Za-z0-9_-]+:[[:space:]]*$/ {
+      sub(/^  website-next:[[:space:]]*$/, "  megaui-next:")
+      name = $1
+      sub(/:$/, "", name)
+      drop = (name == "mega2-data-migrate" || name == "mega2-snowflake-cutover") &&
+             !index(services, "," name ",")
+    }
+    !drop {
+      if (pending && $0 !~ /^[[:space:]]*(#|$)/) { print "services:"; pending = 0 }
+      print
+    }
+    END { if (pending) print "services: {}" }
+  ' "$1"
+}
+
 load_rendered_config() {
-  local parsed
+  local parsed all_services
   PROJECT=""
   EXTRA_COMPOSE_FILE=""
   if ! docker_compose config --quiet 2>>"${TUI_LOG:-/dev/stderr}"; then
     die "$(ui_text "docker compose config 没有通过。未写入文件，也未启动。" "docker compose config failed before startup. No files were written.")"
   fi
-  if ! docker_compose config --format json >"$TMP_DIR/config.json" 2>>"${TUI_LOG:-/dev/stderr}"; then
+  # Read optional services for overrides without activating them during startup.
+  if ! docker_compose --profile upgrade config --format json >"$TMP_DIR/config.json" 2>>"${TUI_LOG:-/dev/stderr}"; then
     die "$(ui_text "无法读取 Compose 配置。未写入文件，也未启动。" "Could not read Compose configuration before startup. No files were written.")"
   fi
   if ! parsed=$(run_py parse-config "$TMP_DIR/config.json"); then
@@ -4455,6 +4528,12 @@ load_rendered_config() {
     die "$(ui_text "文件里的 name 是 ${SOURCE_NAME}，Compose 解析出来的项目名是 ${RENDERED_NAME}。" "The file declares ${SOURCE_NAME} but Compose resolved ${RENDERED_NAME}.")"
   fi
   PROJECT=$RENDERED_NAME
+  if ! all_services=$(docker_compose --profile '*' config --services 2>>"${TUI_LOG:-/dev/stderr}" | LC_ALL=C sort | paste -sd, -); then
+    die "$(ui_text "无法读取所有配置的服务清单。" "Could not read the service list for all profiles.")"
+  fi
+  if [[ "$SERVICES" != "$all_services" ]]; then
+    die "$(ui_text "模板与 upgrade 配置的服务清单不一致。" "Template and upgrade service lists differ.")"
+  fi
   mode_of_csv "$SERVICES"
   if [[ "$MODE" == invalid ]]; then
     die "$(ui_text "服务组合不是 MegaUI，也不是 storage-only：${SERVICES}" "Unrecognized service set for MegaUI or storage-only: ${SERVICES}")"
@@ -5338,8 +5417,10 @@ PY
         macos-orbstack-storage-only-compose.yml
       do
         csv=$(service_csv_of_file "$root/$file")
-        rendered=$(docker compose -f "$root/$file" config --format json | python3 -c 'import json,sys; print(",".join(sorted(json.load(sys.stdin)["services"])))')
-        assert_eq "$rendered" "$csv" "$file services"
+        rendered=$(COMPOSE_PROFILES= docker compose -f "$root/$file" config --services | LC_ALL=C sort | paste -sd, -)
+        assert_eq "$rendered" "$(service_csv_of_file "$root/$file" default)" "$file default services"
+        rendered=$(COMPOSE_PROFILES= docker compose -f "$root/$file" --profile upgrade config --services | LC_ALL=C sort | paste -sd, -)
+        assert_eq "$rendered" "$csv" "$file upgrade services"
       done
       ok "rendered services match"
       (
@@ -5707,8 +5788,7 @@ prepare_deployment() {
   fi
   local settings_json="$TMP_DIR/config.json"
   if [[ -f "$saved_settings" ]]; then
-    # Settings saved before the web service was renamed from website-next.
-    (umask 077; sed 's/^  website-next:[[:space:]]*$/  megaui-next:/' "$saved_settings" >"$TMP_DIR/previous-override.yml")
+    (umask 077; previous_override "$saved_settings" >"$TMP_DIR/previous-override.yml")
     saved_settings="$TMP_DIR/previous-override.yml"
     EXTRA_COMPOSE_FILE="$saved_settings" docker_compose config --format json >"$TMP_DIR/previous.json"
     settings_json="$TMP_DIR/previous.json"

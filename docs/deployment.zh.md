@@ -35,6 +35,10 @@ mega2 是面向 Agent 的第二代 Mega 引擎，其 Monorepo 服务是核心能
 
 在仓库根目录执行 `./deploy-local.sh --self-test-gateway` 可以离线验证两种系统和两种部署模式的 Compose、证书和端口配置。此检查需要 Docker Compose CLI、Python 3 和 OpenSSL。真实启动还需要可用的 Docker 引擎。
 
+安装器根据服务清单识别 storage-only 和 MegaUI 模板，兼容不含升级任务的旧版。模板可增加 `mega2-data-migrate` 和 `mega2-snowflake-cutover`。安装器读取完整配置来生成覆盖文件，普通启动不会启用 `upgrade` 割接任务。手动割接时请使用同一项目、模板和覆盖文件。
+
+自定义 mega2 镜像和数据目录时，应用与迁移任务共用镜像及 `/var/lib/mega2` 挂载。Linux 主机网络下，修改 PostgreSQL、Redis 或 Web 端口会同步更新相应的应用、初始化、割接和协作鉴权地址，并保留 URL 路径。OrbStack 桥接网络内仍使用服务名和容器端口，例如 `megaui-next:7001`，宿主机端口仅用于外部访问。
+
 ### 2.1 评估栈（本机试用，推荐入口）
 
 评估栈按平台提供两个变体；两者都从 **Docker Hub 拉取正式发布镜像** `genedna/mega2:latest`（`pull_policy: always`），不构建源码。组件：mega2 + Postgres + Redis + RustFS + `rustfs-init`（自动建 `mega2` 桶）；mega2 在服务启动时自动初始化空 Monorepo，**不需要** `service init` bootstrap。

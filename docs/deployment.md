@@ -35,6 +35,10 @@ For a local integration build, build the Web, collab and database-init images fr
 
 Run `./deploy-local.sh --self-test-gateway` from the repository to validate the Compose, certificate and binding configuration for both platforms and deployment modes. This offline check requires Docker Compose CLI, Python 3 and OpenSSL. Starting the stack requires a Docker engine.
 
+The installer recognizes storage-only and MegaUI templates by their service lists, including older templates without upgrade jobs. Templates may also include `mega2-data-migrate` and `mega2-snowflake-cutover`. The installer reads the full configuration to generate overrides. Normal startup leaves the `upgrade` cutover job disabled. Use the same project, template and override file for a manual cutover.
+
+When you customize the mega2 image and data directory, the application and migration job share the image and the `/var/lib/mega2` mount. With Linux host networking, changes to PostgreSQL, Redis or Web ports update the relevant application, initialization, cutover and collaboration authorization URLs while preserving paths. On the OrbStack bridge, services still use internal names and container ports such as `megaui-next:7001`. Published ports are for external access only.
+
 ### 2.1 Evaluation stacks (local trial, recommended entry)
 
 The evaluation stack ships in two platform variants; both pull the **official release image from Docker Hub**, `genedna/mega2:latest` (`pull_policy: always`) — no source build. Components: mega2 + Postgres + Redis + RustFS + `rustfs-init` (creates the `mega2` bucket automatically); mega2 initializes the empty Monorepo during service startup, so **no** `service init` bootstrap is needed.
