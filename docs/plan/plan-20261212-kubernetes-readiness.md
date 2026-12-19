@@ -85,7 +85,7 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-59 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-19 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
@@ -100,6 +100,7 @@
 | `2026-12-17 22:56:59 UTC` | R67 双审修订（`v0.68`） | KRD-31 拆出 KRD-65 配置校验，KRD-61、62 分别拆出 KRD-66、67 命令行。修正交接与发布复核、测试矩阵、依赖、分组、风险、手册及账本。 | KRD-31 → 65，61 → 66，62 → 67 | 双仓计划与五份账本 |
 | `2026-12-17 22:36:15 UTC` | R66 双审修订（`v0.67`） | KRD-31 分拆为自动登记、显式确认、停机恢复、同代加入、操作手册。KRD-17 校验封签后治理链和真实 KUI-12，三方对照原外部摘要。 | KRD-31 → 61..64 | 两计划与五账本，保留已签名成员 |
 | `2026-12-17 22:16:38 UTC` | KRD-56 后 ER-03 复核修订（`v0.66`） | KRD-31 同一命令的参数与配置传递补入分发文件，核对已封签 KUI-28 之后的纯计划签名续接。 | 60 + 37 卡不变 | 双仓 M0 和五份账本 |
+| `2026-12-19 13:37:30 UTC` | KRD-19 本地验收 | Linux 根 Compose 模板 megaui 协作环境与 migrate-locked.ts 对齐。 | KRD-19 | 实施证据、状态与索引 |
 | `2026-12-19 13:17:58 UTC` | KRD-59 本地验收 | 持久化指南冷启动及停机恢复。 | KRD-59 | 实施证据、状态与索引 |
 | `2026-12-19 11:55:59 UTC` | KRD-52 本地验收 | Linux/OrbStack 四模板割接与 `&mega2-env` 锚点双语部署文档同步。 | KRD-52 | 实施证据、状态与索引 |
 | `2026-12-19 11:39:05 UTC` | KRD-51 本地验收 | `macos-orbstack-storage-only-compose.yml` 渲染网络与 env 静态奇偶门。 | KRD-51 | 实施证据、状态与索引 |
@@ -15504,7 +15505,7 @@ check_storage mega2:mega2:/var/lib/mega2 mega2-data-migrate:mega2:/var/lib/mega2
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 对齐 [`linux-megaui-compose.yml`](../../linux-megaui-compose.yml)（`self-contained: yes`，G-03 单模板单谓词拆分）：去掉 `MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED`，为 `megaui-collab` 设置 `MEGA_COLLAB_AUTHZ_URL` 与 `MEGA_COLLAB_INTERNAL_TOKEN`，为 `megaui-next` 设置运行时 `MEGA_COLLAB_BROWSER_URL`，并将 `website-db-init` 切换为 `node --import tsx /app/packages/database/src/migrate-locked.ts`（分别传入 `DATABASE_ADMIN_URL` 与 `DATABASE_URL`，去掉内联建库 SQL 竞态）。`./deploy-local.sh` 仅执行非回归自测（不修改核心实现），不在此卡运行房间冒烟，不交付 `DEP-KRD-05`。
 
@@ -15518,17 +15519,17 @@ check_storage mega2:mega2:/var/lib/mega2 mega2-data-migrate:mega2:/var/lib/mega2
 
 **Acceptance criteria:**
 
-- [ ] `linux-megaui-compose.yml` 不再包含 `MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED`
-- [ ] `linux-megaui-compose.yml` 的 `megaui-collab` 设置 `MEGA_COLLAB_AUTHZ_URL`
-- [ ] `linux-megaui-compose.yml` 的 `megaui-collab` 设置 `MEGA_COLLAB_INTERNAL_TOKEN`
-- [ ] `linux-megaui-compose.yml` 的 `megaui-next` 设置运行时 `MEGA_COLLAB_BROWSER_URL`
-- [ ] `linux-megaui-compose.yml` 的 `website-db-init` 命令使用 `node --import tsx /app/packages/database/src/migrate-locked.ts`
-- [ ] `linux-megaui-compose.yml` 的 `website-db-init` 传入 `DATABASE_ADMIN_URL`
-- [ ] `linux-megaui-compose.yml` 的 `website-db-init` 传入 `DATABASE_URL`
+- [x] `linux-megaui-compose.yml` 不再包含 `MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED`
+- [x] `linux-megaui-compose.yml` 的 `megaui-collab` 设置 `MEGA_COLLAB_AUTHZ_URL`
+- [x] `linux-megaui-compose.yml` 的 `megaui-collab` 设置 `MEGA_COLLAB_INTERNAL_TOKEN`
+- [x] `linux-megaui-compose.yml` 的 `megaui-next` 设置运行时 `MEGA_COLLAB_BROWSER_URL`
+- [x] `linux-megaui-compose.yml` 的 `website-db-init` 命令使用 `node --import tsx /app/packages/database/src/migrate-locked.ts`
+- [x] `linux-megaui-compose.yml` 的 `website-db-init` 传入 `DATABASE_ADMIN_URL`
+- [x] `linux-megaui-compose.yml` 的 `website-db-init` 传入 `DATABASE_URL`
 
 **Verification:**
 
-- [ ] 渲染 `linux-megaui-compose.yml` 校验 `已删除 MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED`：
+- [x] 渲染 `linux-megaui-compose.yml` 校验 `已删除 MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED`：
 
 ```bash
 set -euo pipefail
@@ -15550,7 +15551,7 @@ print("KRD19_NO_DEV_OK")
 PY
 ```
 
-- [ ] 渲染 `linux-megaui-compose.yml` 校验 `megaui-collab 设置 MEGA_COLLAB_AUTHZ_URL`：
+- [x] 渲染 `linux-megaui-compose.yml` 校验 `megaui-collab 设置 MEGA_COLLAB_AUTHZ_URL`：
 
 ```bash
 set -euo pipefail
@@ -15571,7 +15572,7 @@ print("KRD19_AUTHZ_OK")
 PY
 ```
 
-- [ ] 渲染 `linux-megaui-compose.yml` 校验 `megaui-collab 设置 MEGA_COLLAB_INTERNAL_TOKEN`：
+- [x] 渲染 `linux-megaui-compose.yml` 校验 `megaui-collab 设置 MEGA_COLLAB_INTERNAL_TOKEN`：
 
 ```bash
 set -euo pipefail
@@ -15592,7 +15593,7 @@ print("KRD19_TOKEN_OK")
 PY
 ```
 
-- [ ] 渲染 `linux-megaui-compose.yml` 校验 `megaui-next 设置 MEGA_COLLAB_BROWSER_URL`：
+- [x] 渲染 `linux-megaui-compose.yml` 校验 `megaui-next 设置 MEGA_COLLAB_BROWSER_URL`：
 
 ```bash
 set -euo pipefail
@@ -15613,7 +15614,7 @@ print("KRD19_BROWSER_OK")
 PY
 ```
 
-- [ ] 渲染 `linux-megaui-compose.yml` 校验 `website-db-init 使用 migrate-locked.ts 命令`：
+- [x] 渲染 `linux-megaui-compose.yml` 校验 `website-db-init 使用 migrate-locked.ts 命令`：
 
 ```bash
 set -euo pipefail
@@ -15636,7 +15637,7 @@ print("KRD19_DBINIT_CMD_OK")
 PY
 ```
 
-- [ ] 渲染 `linux-megaui-compose.yml` 校验 `website-db-init 传入 DATABASE_ADMIN_URL`：
+- [x] 渲染 `linux-megaui-compose.yml` 校验 `website-db-init 传入 DATABASE_ADMIN_URL`：
 
 ```bash
 set -euo pipefail
@@ -15657,7 +15658,7 @@ print("KRD19_ADMIN_DSN_OK")
 PY
 ```
 
-- [ ] 渲染 `linux-megaui-compose.yml` 校验 `website-db-init 传入 DATABASE_URL`：
+- [x] 渲染 `linux-megaui-compose.yml` 校验 `website-db-init 传入 DATABASE_URL`：
 
 ```bash
 set -euo pipefail
@@ -34489,6 +34490,12 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-19（2026-12-19 13:37:30 UTC，`CARD_BASE=ca0d0263ba12a2c1dd27ff8fc2c51b348e98a3ac`）。已核对 KRD-59 父链、签名头与末尾 DCO，回填其 SHA。Libra 0.30.808。DEP-KRD-04 两计划仍未启动。复核 KRD-32 镜像与输入一致，KUI 对端工作树清洁。逐项按卡面运行 7 条独立 Compose 渲染与 PyYAML 断言，全部通过。另用默认值和进程内生成的随机值两次核对，仅网站与协作服务同值持有内部令牌，鉴权目标与浏览器端口、迁移 argv、工作目录、两个数据库目标与启动依赖精确匹配。直接模板的公开回退值仅限可信单用户本机，按指南私密覆盖，共享模式由安装器使用独立密钥。未输出令牌。
+核对对端 apps/web/Dockerfile 的 db-init 命令、packages/database/src/migrate-locked.ts 两段锁、apps/web 的运行时布局与 apps/collab-server 的访问校验。未修改安装器或对端，未运行房间冒烟，不交付 DEP-KRD-05。移除外层 COMPOSE_PROJECT_NAME 干扰后，./deploy-local.sh --self-test-gateway、./deploy-local.sh --self-test、python3 -B -m unittest discover -s scripts/tests -p test_deploy_local_wizard.py 均退出零，向导 27 项通过。nightly fmt、全目标全特性 clippy 拒绝警告、双语部署指南与计划链接检查通过。无集群启动。
+首次 installer 自测拒绝外层预设 IT 项目名覆盖模板 name。保留原断言，在独立自测中取消继承该变量后从首项重跑通过。Linux 用 host 网络下的回环地址，与对端 Web 7001、协作 7002 一致。
+Codex 具名处置首审 PASS（P2=4，SHA-256 9994c699c87e65d98788bfe5ae24aa48988543d5e376a770e2957a7f391fca32）。修正模板头说明及两语言安全提示，要求设置并维持私密随机签名值。全部重跑后另通过 bash tests/k8s_installer_templates.sh（含真实模板非默认端口改写）。docs/test/install-integration-test 两语言第 22 行开发协作模式描述已滞后，超出 KRD-19 和 KRD-44 写集，登记独立维护，直接模板按本次部署指南。安装器回环自动生成凭据另行维护。KRD-16/17 需核对 db-init 镜像脚本，提醒主分支更新和镜像发行间须固定同一已发布版本的模板和镜像。
+终审三项 P2 由 Codex 接受。双仓同版本部署，KRD-16/17 复核发布时间窗和 db-init。在镜像齐备前使用上一稳定版配套模板与镜像。已明确私密覆盖要求，公开回退值的移除、补充入口链接及安装测试手册合并到上述独立维护，不改变现有无参渲染入口。 本卡 SHA 由后续提交回填。
+
 KRD-59（2026-12-19 13:17:58 UTC，`CARD_BASE=577da6732e8763fea2a24da76c4151505b99b6dd`）。已核对 KRD-52 父链、签名头与末尾 DCO，回填其 SHA。16 AC 与 VER 逐项核对。V01 四篇唯一 YAML 原字节 SHA-256 均为 637893b9a581f042230b99ef3f9df8c2b9ea5af2d0941957ab5a376f96f52fb2。V02–05 按四条 rg 原命令逐篇复核，恢复、AOF、两个平台步骤共四个同语种锚点分别解析到现有标题。旧句“Redis 重启后只需重新拉取镜像并启动即可恢复”和“After Redis restarts, just pull the image and start it again”均判拒绝，未核查 run_id 和上界。新文区分首次、只重启应用、down 后重建、Redis 换代和旧库升级。剩余拉取为首次下载与 OCI 操作，配置生效提示不承诺历史恢复。quick-start.zh.md 与 quick-start.md 第 383 行、recipes.zh.md 与 recipes.md 第 303 行均要求先在线启 AOF、检查重写和写入状态再切换。两版快速开始第 352–357 行、两版示例第 272–277 行区分空目录初始化和离线备份迁移，避免递归改属主。V13 分别见 393、313 行，逐项比对部署指南的同审计、原上界、原代号、未发号、无租约和各槽上界不变条件。
 V06–16 实启同次连续验收。沿用同一受控 Bash、Linux Docker 引擎（OrbStack，macOS 客户端）、原 KRD32 pin，各篇独占随机项目，未修改提取结果。初次准备修正 macOS 临时目录路径规范化检查。前轮 macOS 共享目录不能代表原生权限，最终绑定源改为此 Linux Docker 主机原生 Btrfs。底层为本次私有标签空卷提供的临时工作目录，经 OrbStack 的文件视图验证两侧 dev、inode、UID 和 GID 相同。mktemp 在该目录中建独立子目录，cp -X 不复制宿主扩展属性，cmp 核对 YAML 原字节。六服务渲染均核对为指定 bind，常驻服务另核对实际挂载，未替换文档内容。渲染的应用、迁移、割接同源，PG、Redis、RustFS 三类挂载一致。启动前核对项目、标签、端口与归属，使用指定 240 秒命令及 180 秒就绪上限，核对桶、迁移、默认割接、应用镜像和回执。使用根模板固定端口，逐次检查 PG 注册地址和端口。
 先前无固定 IP 的草稿前两篇通过，第三篇 V11 返回 snowflake_migration_failed。12:08–12:14 UTC 按 ER-10 最多五次合计 30 分钟内排查，补测主机网络两端口均通仍复现。独立仅数据库迁移确认注册主 schema 校验失败，核对 mst2_route_scope_valid 及实际注册表，容器重建后同网段但地址不同。诊断短任务因清理陷阱内另调命令遗留停止容器，外层严检拒绝清理。已复核原完整 ID、标签、项目、命令和镜像后单独回收，再按记录清理项目。为满足 V10–15 在指南覆盖内固定 PG 地址，增加路由冲突、旧库原地址核验与不可复用即停机提示，按 KRD-34 冷启动证据沿用安装器 120 秒 PG 宽限期。未改产品模板、脚本、超时断言或注册表。
@@ -35019,8 +35026,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-50` | `in-progress` / `locally-accepted` | `0a06ecee60da0fed5dfa4cb1225b0d18cd6781c1` | PASS (exit=0): checks 18/18; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:986c9072c244b2f53a720c325efed0346ea66fc9ddb061e855d264803b88ac45 | `N/A` | 继承 `KRD-17` |
 | `KRD-51` | `in-progress` / `locally-accepted` | `c748981492d4dd1fca3fa73a5592f59a020452e3` | PASS (exit=0): checks 18/18; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:a145bd00781f6bca61663c038533e5716a4291e4e7e966eb54f4f0da01301aae | `N/A` | 继承 `KRD-17` |
 | `KRD-52` | `in-progress` / `locally-accepted` | `577da6732e8763fea2a24da76c4151505b99b6dd` | PASS (exit=0): checks 14/14; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:45af779f3a06a6e183037b287ad726c0ef83a12084e13648cc00858d0ef2daa8 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-59` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 16/16; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:9a8de0a8de3fc110b036d5bcc09b172bb76e8557f623a6402c3e5ca6f642cf6c | PASS (exit=0): docs/quick-start.md; docs/quick-start.zh.md; docs/recipes.md; docs/recipes.zh.md | 继承 `KRD-17` |
-| `KRD-19` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-59` | `in-progress` / `locally-accepted` | `ca0d0263ba12a2c1dd27ff8fc2c51b348e98a3ac` | PASS (exit=0): checks 16/16; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:9a8de0a8de3fc110b036d5bcc09b172bb76e8557f623a6402c3e5ca6f642cf6c | PASS (exit=0): docs/quick-start.md; docs/quick-start.zh.md; docs/recipes.md; docs/recipes.zh.md | 继承 `KRD-17` |
+| `KRD-19` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 7/7; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:8175fd88cd34f08f2f2532446b8d7db0edc81765e477fead5333a0437f0f12b8 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-44` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-28` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-45` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
