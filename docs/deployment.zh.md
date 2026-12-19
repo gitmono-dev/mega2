@@ -332,11 +332,21 @@ env 文件内容见 [`config/compose.env.storage-only.local`](../config/compose.
 
 `web` 中的 `megaui-next` 使用 `MEGAUI_IMAGE`（默认 `megaui-next:local`），和 `website-db-init` 共用 `MEGAUI_PULL_POLICY`。网站启动前须确认本项目的数据库初始化成功。浏览器的协作地址由网站在运行时读取 `MEGA_COLLAB_BROWSER_URL`，测试栈设为 `ws://127.0.0.1:17002`。若更改协作服务对外端口，在覆盖文件中同步更新此值并重建网站容器，无需重建镜像。网站内部访问仍使用 `http://megaui-collab:7002`。
 
+请使用支持运行时协作地址的配套 Web 镜像。旧镜像可能无法启用实时协作。运行 [Web 重载脚本](../scripts/reload-megaui-next.sh) 前也要清除候选镜像和拉取策略覆盖，以免构建时误用候选标签。
+
+`megaui-collab` 使用 `MEGAUI_COLLAB_IMAGE`（默认 `megaui-collab:local`），与另两个 MegaUI 服务共用 `MEGAUI_PULL_POLICY`，默认 `pull_policy: never`。测试栈已移除 `MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED`。协作服务用 `MEGA_COLLAB_AUTHZ_URL=http://megaui-next:7001/api/internal/collab/access` 向网站核验权限。两个服务的 `MEGA_COLLAB_INTERNAL_TOKEN` 必须一致。测试值公开，仅限隔离、可丢弃的测试数据。请勿在共享部署中复用或将其写入日志。
+
 `website-db-init` 从 `/app` 运行 `node --import tsx /app/packages/database/src/migrate-locked.ts`。它通过 `DATABASE_ADMIN_URL` 连接维护库 `postgres` 并在锁内按需建库，再通过 `DATABASE_URL` 连接独立的 `megaui` 库并持锁迁移。请使用包含该脚本的配套 MegaUI 镜像。
 
 MegaUI 的 `scripts/e2e-live-stack.sh` 仍只构建 `mega2`、`website-db-init`、`megaui-collab` 和 `megaui-next`。迁移任务无需预先准备本地应用镜像标签。执行 `bash tests/k8s_test_volume.sh` 可用独立的临时卷核对两轮迁移。
 
 测试栈未为 Redis 配置持久卷。保留旧库时，Redis 重启后按 [Snowflake 发号进程](#snowflake-发号进程) 停写、审计并受控恢复。只有已确认归属且数据全部可丢弃的隔离测试项目，才可对该项目执行 `down -v` 后重建。
+
+**共存实测。** 先确认专用对照项目的 PostgreSQL 和 Redis 在线。为每轮新建独立的 `override.yml`，在下文示例的基础上把 Web 和协作服务的端口也分别用 `!override` 替换为 `127.0.0.1::7001` 和 `127.0.0.1::7002`。启动前检查项目名、容器、网络和卷无冲突。核对预构建镜像 ID，确认本项目的初始化容器退出码为 0 后再启动网站。用同一项目和覆盖文件执行 Compose 的 `port` 命令查询实际端口。分别检查 mega2 和协作的 `/readyz`、网站的 `/api/livez` 返回 200。本例仅适用于直接使用查到的地址的测试客户端。
+
+请勿用浏览器直接登录这个动态端口栈，页面默认的协作地址可能指向其他栈。若要测试浏览器流程，先为该项目分配独占的回环端口，在覆盖文件中同步设置 `MEGA_COLLAB_BROWSER_URL`、`APP_BASE_URL`、`BETTER_AUTH_URL` 和 `BETTER_AUTH_TRUSTED_ORIGINS`，核对端口和来源后再启动网站。
+
+四服务镜像联调还需单独验证房间拒绝行为。网站鉴权接口在缺少内部凭据时应返回 401，携带有效内部凭据但用户无文档权限时应返回 200 且 `allow=false`。未获授权的 WebSocket 连接应认证失败且未同步。每轮结束按创建记录和归属标签核对并删除该轮资源，确认无残留。
 
 **并行测试应用栈。** 在仓库根目录用支持 `!override` 的 Docker Compose 验证下面的覆盖文件。该示例只渲染 `app` 及其基础服务，退出时删除临时文件。每个栈须使用独立项目名和对应的默认网络名。用 `!override` 清除 PostgreSQL、Redis 和 RustFS 的宿主机端口，再将 mega2 的容器端口 8000 映射到回环地址上的动态端口。每个项目使用自己的 Redis 实例，`/0` 指定逻辑库，单靠库号无法隔离两个项目。启用其他 profile 前请另行处理其端口和挂载。
 

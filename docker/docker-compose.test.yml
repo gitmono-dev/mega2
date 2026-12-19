@@ -376,8 +376,8 @@ services:
   # 17002; internal HTTP for megaui-next bridge on the compose network.
   megaui-collab:
     profiles: ["web"]
-    image: megaui-collab:local
-    pull_policy: never
+    image: ${MEGAUI_COLLAB_IMAGE:-megaui-collab:local}
+    pull_policy: ${MEGAUI_PULL_POLICY:-never}
     build:
       context: ../../megaui
       dockerfile: apps/collab-server/Dockerfile
@@ -386,9 +386,7 @@ services:
       MEGA_COLLAB_BIND: "0.0.0.0"
       MEGA_COLLAB_QUIET: "1"
       MEGA_COLLAB_INTERNAL_TOKEN: mega2-it-collab-token-0001
-      # IT-only: authenticated tickets may join/edit until a web authz adapter
-      # is wired; production must leave this unset (fail-closed deny-all).
-      MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED: "1"
+      MEGA_COLLAB_AUTHZ_URL: http://megaui-next:7001/api/internal/collab/access
     ports:
       - "127.0.0.1:17002:7002"
     healthcheck:

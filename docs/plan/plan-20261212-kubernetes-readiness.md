@@ -85,7 +85,7 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-35 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-30 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
@@ -100,6 +100,7 @@
 | `2026-12-17 22:56:59 UTC` | R67 双审修订（`v0.68`） | KRD-31 拆出 KRD-65 配置校验，KRD-61、62 分别拆出 KRD-66、67 命令行。修正交接与发布复核、测试矩阵、依赖、分组、风险、手册及账本。 | KRD-31 → 65，61 → 66，62 → 67 | 双仓计划与五份账本 |
 | `2026-12-17 22:36:15 UTC` | R66 双审修订（`v0.67`） | KRD-31 分拆为自动登记、显式确认、停机恢复、同代加入、操作手册。KRD-17 校验封签后治理链和真实 KUI-12，三方对照原外部摘要。 | KRD-31 → 61..64 | 两计划与五账本，保留已签名成员 |
 | `2026-12-17 22:16:38 UTC` | KRD-56 后 ER-03 复核修订（`v0.66`） | KRD-31 同一命令的参数与配置传递补入分发文件，核对已封签 KUI-28 之后的纯计划签名续接。 | 60 + 37 卡不变 | 双仓 M0 和五份账本 |
+| `2026-12-19 14:53:47 UTC` | KRD-30 本地验收 | 测试 Compose `megaui-collab` 鉴权对齐、共存 `/readyz` 与双语运维文档。 | KRD-30 | 实施证据、状态与索引 |
 | `2026-12-19 14:39:16 UTC` | KRD-35 本地验收 | 测试 Compose `megaui-next` 参数化、浏览器 URL 与共存 `/api/livez` 实测。 | KRD-35 | 实施证据、状态与索引 |
 | `2026-12-19 14:23:30 UTC` | KRD-48 本地验收 | 测试 Compose 共存隔离栈 `mega2`/`website-db-init` 实启、镜像核验与 `/readyz` 实测。 | KRD-48 | 实施证据、状态与索引 |
 | `2026-12-19 14:02:50 UTC` | KRD-45 本地验收 | 测试 Compose 共存 `override.yml` 静态合并契约。 | KRD-45 | 实施证据、状态与索引 |
@@ -20004,7 +20005,7 @@ if {k:s[k].get("pull_policy") for k in keys} != dict.fromkeys(keys, "missing"):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** **自 `KRD-28` 拆出，Phase 2 的测试 Compose `megaui-collab` 配置与文档对齐卡（含 `X14-04`/`X15-04`/`N-4` 跨仓封签与同胞历史核验；全链路房间拒绝联调与 `DEP-KRD-05` 交付已拆入下游 `KRD-36`）。** `self-contained: yes`。依赖 `KRD-35`、`DEP-KRD-04` 与入向 `DEP-KRD-06`。只修改 [`docker/docker-compose.test.yml`](../../docker/docker-compose.test.yml) 的 `megaui-collab` 与成对文档 [`docs/deployment.md`](../deployment.md) / [`docs/deployment.zh.md`](../deployment.zh.md)：将 `megaui-collab` 的 `image` 设为 `${MEGAUI_COLLAB_IMAGE:-megaui-collab:local}`、`pull_policy` 设为 `${MEGAUI_PULL_POLICY:-never}`，彻底删除 `MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED`，设置 `MEGA_COLLAB_AUTHZ_URL=http://megaui-next:7001/api/internal/collab/access` 与 `MEGA_COLLAB_INTERNAL_TOKEN`。启动 Compose 前即校验双仓外 `DEP_KUI_05_HANDOFF_FILE`、`DEP_KUI_05_BUNDLE_SHA256`、`MEGAUI_COLLAB_IMAGE` 与同胞 `../megaui` `megaui_plan_base..KUI-28` 34 笔签名提交链，启动后验证容器 `.Image`/OCI role/revision/`Env` 与动态 port `/readyz == 200`，零固定 `krd30-room`、零 `/tmp/krd30-*`、零 `FLUSHDB`。
 
@@ -20018,17 +20019,17 @@ if {k:s[k].get("pull_policy") for k in keys} != dict.fromkeys(keys, "missing"):
 
 **Acceptance criteria:**
 
-- [ ] `docker/docker-compose.test.yml` 将 `megaui-collab` 的 `image` 设为 `${MEGAUI_COLLAB_IMAGE:-megaui-collab:local}`
-- [ ] `docker/docker-compose.test.yml` 将 `megaui-collab` 的 `pull_policy` 设为 `${MEGAUI_PULL_POLICY:-never}`
-- [ ] `docker/docker-compose.test.yml` 的 `megaui-collab` 不再包含 `MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED`
-- [ ] `docker/docker-compose.test.yml` 的 `megaui-collab` 设置 `MEGA_COLLAB_AUTHZ_URL`
-- [ ] `docker/docker-compose.test.yml` 的 `megaui-collab` 设置 `MEGA_COLLAB_INTERNAL_TOKEN`
-- [ ] 运行时 `megaui-collab` 容器环境不包含 `MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED`
-- [ ] 共存隔离栈中 `megaui-collab` `/readyz` 在有限超时内返回精确 `200`
+- [x] `docker/docker-compose.test.yml` 将 `megaui-collab` 的 `image` 设为 `${MEGAUI_COLLAB_IMAGE:-megaui-collab:local}`
+- [x] `docker/docker-compose.test.yml` 将 `megaui-collab` 的 `pull_policy` 设为 `${MEGAUI_PULL_POLICY:-never}`
+- [x] `docker/docker-compose.test.yml` 的 `megaui-collab` 不再包含 `MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED`
+- [x] `docker/docker-compose.test.yml` 的 `megaui-collab` 设置 `MEGA_COLLAB_AUTHZ_URL`
+- [x] `docker/docker-compose.test.yml` 的 `megaui-collab` 设置 `MEGA_COLLAB_INTERNAL_TOKEN`
+- [x] 运行时 `megaui-collab` 容器环境不包含 `MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED`
+- [x] 共存隔离栈中 `megaui-collab` `/readyz` 在有限超时内返回精确 `200`
 
 **Verification:**
 
-- [ ] 渲染 `docker/docker-compose.test.yml` 校验 `megaui-collab` 镜像参数化与 `pull_policy: never`：
+- [x] 渲染 `docker/docker-compose.test.yml` 校验 `megaui-collab` 镜像参数化与 `pull_policy: never`：
 
 ```bash
 set -euo pipefail
@@ -20048,7 +20049,7 @@ print("KRD30_COLLAB_IMG_OK")
 PY
 ```
 
-- [ ] 渲染 `docker/docker-compose.test.yml` 校验已移除 `MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED`：
+- [x] 渲染 `docker/docker-compose.test.yml` 校验已移除 `MEGA_COLLAB_DEV_ALLOW_AUTHENTICATED`：
 
 ```bash
 set -euo pipefail
@@ -20066,7 +20067,7 @@ print("KRD30_NO_DEV_FLAG_OK")
 PY
 ```
 
-- [ ] 渲染 `docker/docker-compose.test.yml` 校验已配置 `MEGA_COLLAB_AUTHZ_URL` 与 `MEGA_COLLAB_INTERNAL_TOKEN`：
+- [x] 渲染 `docker/docker-compose.test.yml` 校验已配置 `MEGA_COLLAB_AUTHZ_URL` 与 `MEGA_COLLAB_INTERNAL_TOKEN`：
 
 ```bash
 set -euo pipefail
@@ -20086,7 +20087,7 @@ print("KRD30_AUTHZ_ENV_OK")
 PY
 ```
 
-- [ ] 默认测试栈保持在线时启动隔离共存栈 `krd30-env-$$`（预检 `ps -aq` 为空才置 `LEASE_STARTED=1`），核对 `megaui-collab` 容器 `.Image`、OCI role/revision、仓外 `DEP_KUI_05_HANDOFF_FILE` 与运行时环境：
+- [x] 默认测试栈保持在线时启动隔离共存栈 `krd30-env-$$`（预检 `ps -aq` 为空才置 `LEASE_STARTED=1`），核对 `megaui-collab` 容器 `.Image`、OCI role/revision、仓外 `DEP_KUI_05_HANDOFF_FILE` 与运行时环境：
 
 ```bash
 set -euo pipefail
@@ -20743,7 +20744,7 @@ print("KRD30_RUNTIME_ENV_OK")
 PY
 ```
 
-- [ ] 共存隔离栈中 `megaui-collab` 动态宿主机端口 `/readyz` 在有限超时内返回精确 `200`：
+- [x] 共存隔离栈中 `megaui-collab` 动态宿主机端口 `/readyz` 在有限超时内返回精确 `200`：
 
 ```bash
 set -euo pipefail
@@ -21400,7 +21401,7 @@ test "$READY" -eq 1
 test "$code" = "200"
 ```
 
-- [ ] 非默认拉取策略渲染对照，核对完整服务映射，仅本次 config 生效。
+- [x] 非默认拉取策略渲染对照，核对完整服务映射，仅本次 config 生效。
 
 ```bash
 set -euo pipefail
@@ -34495,6 +34496,13 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-30（2026-12-19 14:53:47 UTC，`CARD_BASE=89afab987ebcc17ba8674ef78d6c542379a420e3`）。已核对 KRD-35 父链、签名头与末尾 DCO，回填其 SHA。Libra 0.30.808。DEP-KRD-04 互斥计划仍未启动。DEP-KRD-06 复核交接文件与封签 SHA-256 72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175、MEGAUI_COMPOSE_BASE_SHA 00834e5a0e6563f31f64247cbf12d400f7b4f482、34 笔有序签名提交和三个不同镜像 ID 的 role/revision，确认归属标签与 daemon 一致。主机重启后交接记录按同一封签原样恢复，原候选镜像未重建。对端当前 HEAD 31af420169305f20d1da57c9bf3b904d70974baa 干净。KRD-32 镜像 ID、归属及输入一致。候选均保持 never。
+KRD-30 六条原文 VER 串行退出零。V1–3 镜像变量与策略、无开发放行开关、内网鉴权 URL 精确匹配且令牌存在。对照模板 Web 与协作使用同一测试值。V4、5（2026-12-19 14:41:02–14:41:34 UTC）每轮独立项目五项空集通过后实启。V4 21 秒核身运行镜像及 OCI role/revision，验证环境中无旧变量且新变量非空，KRD30_RUNTIME_ENV_OK。V5 11 秒动态回环端口 /readyz 严格 HTTP 200。每轮的 1 个容器、1 个网络均已验证归属并清除，镜像清单一致。V6 只渲染 missing。专用基准 PostgreSQL 和 Redis 前后在线，随后按记录移除两容器、一匿名卷和网络，Compose 复查为空。未登录用户调试栈，未清库或输出内部令牌。
+本轮只验证协作进程就绪，四镜像房间拒绝联调由 KRD-36 执行。部署指南同步共存约定及 KRD-35 的运行时镜像与重载提醒。fmt nightly、全目标全特性 clippy 拒绝警告、文档链接与状态检查通过。
+调度与资源记录采集脚本 SHA-256 分别为 922f208e84cbef2a3eebda19c3d8076bc449ddc6f56de0897906ab018cd01726 a013ccd8a9e208c433cf152cb5cc1fe9a0a04a059bc54c2c31d62b059e63df36。
+Codex 具名处置首审 PASS（P2=2，SHA-256 6f186f797c918976bed630a17776213a7eb4df0347a54cd41f2e4e51ec100c89）。仅修改两语言直接客户端适用范围、指引和浏览器隔离警示。测试 Compose 与实启时哈希不变。docker/README.md 第 142 行仍列旧开关，在 KRD-28 登记的同文件独立维护中加入协作鉴权变更，按 ER-03 另行纳入写集。
+Codex 具名处置终审 P2-1。docker/README.md 旧开关、候选镜像清理提示和 KRD-28 旧命令合并登记，KRD-77 核对，KRD-17 发布前复查披露。冻结的 78 卡不含该文件写权限，独立维护实际落地须另行评审，当前按双语部署 §2.3。 本卡 SHA 由后续提交回填。
+
 KRD-35（2026-12-19 14:39:16 UTC，`CARD_BASE=28eccd8c7cf1f4fa906707d12803f09f6781208c`）。已核对 KRD-48 父链、签名头与末尾 DCO，回填其 SHA。Libra 0.30.808。DEP-KRD-04 互斥计划仍未启动。DEP-KRD-06 复核交接文件与封签 SHA-256 72350dbd1e60b880035284cbe56320524cc24a30abf5b3b4671e1b3cd7c08175、MEGAUI_COMPOSE_BASE_SHA 00834e5a0e6563f31f64247cbf12d400f7b4f482、34 笔有序签名提交和三个不同镜像 ID 的 role/revision，确认归属标签与 daemon 一致。主机重启后交接记录按同一封签原样恢复，原候选镜像未重建。对端当前 HEAD 31af420169305f20d1da57c9bf3b904d70974baa 干净。KRD-32 镜像 ID、归属及输入一致。候选均保持 never。
 V1–4 验证候选与 never、原 YAML build.args 和渲染环境均无旧浏览器变量、运行时地址、网络及回环动态端口。V5、6 原文分别实启（2026-12-19 14:25:09–14:27:24 UTC，72、63 秒）。各项目先验基准栈专用 PostgreSQL 和 Redis 在线与五项空集。两处 Python 启动均带 lease.json，核验本项目 db-init 的 ID 与 OCI role/revision，docker wait 为 0 才启动 --no-deps megaui-next，同样核身确认 running，再登记。V5 KRD35_WEB_IMG_OK，V6 动态回环 /api/livez 达 READY=1 和精确 HTTP 200。V7 只渲染策略 missing。7 条均 exit=0，每次实启后清理和复扫各 5 容器、2 匿名卷和 1 网络。镜像清单不变。
 按共用规则追加独立负控（14:27:39–14:29:26 UTC）。仅从 lease.json 副本去除 Web 归属标签，保留网络和卷标签，经相同迁移与核身后记录额外 Web 完整 ID，record 以 1 退出且精确报 resource labels disagree。复核 ID、镜像、项目、服务与覆盖文件后单独移除该无挂载容器，剩余按原归属清理复扫，额外核对容器运行环境 MEGA_COLLAB_BROWSER_URL=ws://127.0.0.1:17002，输出 WEB_LABEL_REJECTED EXTRA_REMOVED ENV_OK。两组分别移除基准 2 容器、1 匿名卷和网络，Compose 全空。双语部署 §2.3、链接、nightly fmt、全目标全特性 clippy 拒绝警告通过。
@@ -35063,8 +35071,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-28` | `in-progress` / `locally-accepted` | `0eafd4af60decbed7c4e5534d4af7088c06744c5` | PASS (exit=0): checks 8/8; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:58d6bf7faf56923aa46268c598780f362a134e80c147a3364e3b06decdc22f70 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-45` | `in-progress` / `locally-accepted` | `e4245f3df0ae1d3a7e810df3e398479d17b9e5e2` | PASS (exit=0): checks 6/6; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:0629c3c7c8ae8cde3493068fe114318fd5104334eecb6fef778b1efd59c9e82d | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md | 继承 `KRD-17` |
 | `KRD-48` | `in-progress` / `locally-accepted` | `28eccd8c7cf1f4fa906707d12803f09f6781208c` | PASS (exit=0): checks 4/4; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=4): sha256:99227d0ffecd4cb14e083d7f476b36f555a6297144fdf560f403b554fbb6b9f8 | `N/A` | 继承 `KRD-17` |
-| `KRD-35` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 7/7; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:9c76ae5d06da2192c26f7d274ecdd260b31f12952a37cae001ee947d96c97031 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-30` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-35` | `in-progress` / `locally-accepted` | `89afab987ebcc17ba8674ef78d6c542379a420e3` | PASS (exit=0): checks 7/7; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:9c76ae5d06da2192c26f7d274ecdd260b31f12952a37cae001ee947d96c97031 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
+| `KRD-30` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 6/6; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:7e2966e965785096f8a753853673791d3b81a0e67f26a7a0f3a8bf6c6c850b64 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-36` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-71` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-72` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
