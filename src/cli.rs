@@ -300,32 +300,44 @@ fn start_signal_listener(mode: SignalMode) -> Result<(), ctrlc::Error> {
 }
 
 pub(crate) fn init_log(config: &LogConfig) {
-    let (filter_layer, filter_reload_handle) =
-        tracing_subscriber::reload::Layer::new(log_level_filter(config));
-    let (format_layer, format_reload_handle) =
-        tracing_subscriber::reload::Layer::new(log_format_layer(config));
-    let init_result = tracing_subscriber::registry()
-        .with(format_layer)
-        .with(filter_layer)
-        .try_init();
-
-    if init_result.is_ok() {
-        let reload = Arc::new(move |config: &LogConfig| {
-            filter_reload_handle
-                .reload(log_level_filter(config))
-                .map_err(|error| {
-                    MegaError::Other(format!("failed to reload log level filter: {error}"))
-                })?;
-            format_reload_handle
-                .reload(log_format_layer(config))
-                .map_err(|error| {
-                    MegaError::Other(format!("failed to reload log format layer: {error}"))
-                })
-        });
+    let (subscriber, reload) = reloadable_log(config, log_writer);
+    if subscriber.try_init().is_ok() {
         let _ = LOG_RELOAD.set(reload);
     } else {
         tracing::debug!("tracing subscriber was already initialized");
     }
+}
+
+fn reloadable_log(
+    config: &LogConfig,
+    writer: impl Fn(&LogConfig) -> BoxMakeWriter + Send + Sync + 'static,
+) -> (
+    impl tracing::Subscriber + Send + Sync + 'static,
+    Arc<LogReloadFn>,
+) {
+    // Live spans retain fields encoded by the formatter selected at startup.
+    let json = config.format == "json";
+    let format_layer = move |log: &LogConfig| log_format_layer(log, json, writer(log));
+    let (filter_layer, filter_reload_handle) =
+        tracing_subscriber::reload::Layer::new(log_level_filter(config));
+    let (layer, format_reload_handle) =
+        tracing_subscriber::reload::Layer::new(format_layer(config));
+    let subscriber = tracing_subscriber::registry()
+        .with(layer)
+        .with(filter_layer);
+    let reload = Arc::new(move |config: &LogConfig| {
+        filter_reload_handle
+            .reload(log_level_filter(config))
+            .map_err(|error| {
+                MegaError::Other(format!("failed to reload log level filter: {error}"))
+            })?;
+        format_reload_handle
+            .reload(format_layer(config))
+            .map_err(|error| {
+                MegaError::Other(format!("failed to reload log format layer: {error}"))
+            })
+    });
+    (subscriber, reload)
 }
 
 pub(crate) fn config_reload_log_subscriber() -> ConfigReloadSubscriber {
@@ -361,9 +373,11 @@ fn reload_log(config: &LogConfig) -> Result<(), MegaError> {
 
 fn log_format_layer(
     config: &LogConfig,
+    json: bool,
+    writer: BoxMakeWriter,
 ) -> Box<dyn Layer<tracing_subscriber::Registry> + Send + Sync> {
-    let layer = tracing_subscriber::fmt::layer().with_writer(log_writer(config));
-    if config.format == "json" {
+    let layer = tracing_subscriber::fmt::layer().with_writer(writer);
+    if json {
         layer.json().with_ansi(false).boxed()
     } else {
         layer.with_ansi(ansi_enabled(config)).boxed()
@@ -739,6 +753,55 @@ mod tests {
         assert!(message.contains("value is redacted"));
         assert!(message.contains("remove the override"));
         assert!(!message.contains("not_bool_secret"));
+    }
+
+    #[test]
+    fn k8s_readiness_log_format_reload_keeps_format() -> anyhow::Result<()> {
+        for (initial, requested) in [("text", "json"), ("json", "text")] {
+            let dir = tempfile::tempdir()?;
+            let first = dir.path().join("stdout");
+            let second = dir.path().join("file");
+            let stdout = Arc::new(std::fs::File::create(&first)?);
+            let file = Arc::new(std::fs::File::create(&second)?);
+            let mut config = LogConfig {
+                format: initial.to_owned(),
+                with_ansi: false,
+                ..LogConfig::default()
+            };
+            let (subscriber, reload) = reloadable_log(&config, move |log| {
+                BoxMakeWriter::new(if log.print_std {
+                    stdout.clone()
+                } else {
+                    file.clone()
+                })
+            });
+            tracing::subscriber::with_default(subscriber, || -> MegaResult {
+                let _span = tracing::info_span!("request", id = 7).entered();
+                tracing::info!("before");
+                tracing::debug!("filtered");
+                config.format = requested.to_owned();
+                config.level = "debug".to_owned();
+                config.print_std = false;
+                config.with_ansi = true;
+                reload(&config)?;
+                tracing::debug!("after");
+                Ok(())
+            })?;
+            for (path, message) in [(first, "before"), (second, "after")] {
+                let output = std::fs::read_to_string(path)?;
+                assert_eq!(output.lines().count(), 1);
+                assert!(!output.contains('\x1b'));
+                if initial == "json" {
+                    let event: serde_json::Value = serde_json::from_str(&output)?;
+                    assert_eq!(event["fields"]["message"], message);
+                    assert_eq!(event["span"]["id"], 7);
+                } else {
+                    assert!(output.contains("request") && output.contains(message));
+                    assert!(!output.starts_with('{'));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// FIX-03: file logs must never carry ANSI escapes — they break grep-based

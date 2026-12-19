@@ -85,7 +85,7 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-14 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-49 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
@@ -100,6 +100,7 @@
 | `2026-12-17 22:56:59 UTC` | R67 双审修订（`v0.68`） | KRD-31 拆出 KRD-65 配置校验，KRD-61、62 分别拆出 KRD-66、67 命令行。修正交接与发布复核、测试矩阵、依赖、分组、风险、手册及账本。 | KRD-31 → 65，61 → 66，62 → 67 | 双仓计划与五份账本 |
 | `2026-12-17 22:36:15 UTC` | R66 双审修订（`v0.67`） | KRD-31 分拆为自动登记、显式确认、停机恢复、同代加入、操作手册。KRD-17 校验封签后治理链和真实 KUI-12，三方对照原外部摘要。 | KRD-31 → 61..64 | 两计划与五账本，保留已签名成员 |
 | `2026-12-17 22:16:38 UTC` | KRD-56 后 ER-03 复核修订（`v0.66`） | KRD-31 同一命令的参数与配置传递补入分发文件，核对已封签 KUI-28 之后的纯计划签名续接。 | 60 + 37 卡不变 | 双仓 M0 和五份账本 |
+| `2026-12-19 00:01:11 UTC` | KRD-49 本地验收 | `log.format` 需重启登记与热重载格式维持不半切换。 | KRD-49 | 实施证据、状态与索引 |
 | `2026-12-18 23:45:45 UTC` | KRD-14 本地验收 | 可选 `log.format`（`"text"` / `"json"`）与 boxed 热重载日志层。 | KRD-14 | 实施证据、状态与索引 |
 | `2026-12-18 22:15:46 UTC` | KRD-13 本地验收 | 移除未使用的 `tower_sessions::MemoryStore` 中间件。 | KRD-13 | 实施证据、状态与索引 |
 | `2026-12-18 21:34:47 UTC` | KRD-12 本地验收 | `mst2.auth_token` 升级为 `SecretString` 防止配置明文泄露。 | KRD-12 | 实施证据、状态与索引 |
@@ -5725,7 +5726,7 @@ absent '\.with_secure\(false\)' src/server/http_server.rs
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** **自 `KRD-14` 拆出（`M8-P2-5` 单卡单轴与无复合条件拆分）。** 在 [`src/config/reload.rs`](../../src/config/reload.rs#L381-L399) 的 `apply_log_changes` 中将 `current.format != candidate.format` 写入 `report.restart_required_fields.push("log.format")` 并保持快照中的 `next.format` 不变，同时允许 `log.level` / `log.print_std` / `log.with_ansi` 正常热重载。在 [`src/cli.rs`](../../src/cli.rs#L287-L316) 确保 `reload_log_if_needed` / `LOG_RELOAD` 收到配置重载时严格复用启动阶段确定的初始 `format` 变体重建图层，绝不在进程运行期半切换 text/json formatter；在 `src/config/reload.rs` 与 `src/cli.rs` 增补单测分别验证需重启元数据上报与热重载下初始格式稳定性。
 
@@ -5739,16 +5740,16 @@ absent '\.with_secure\(false\)' src/server/http_server.rs
 
 **Acceptance criteria:**
 
-- [ ] `src/config/reload.rs` 在 `log.format` 发生变更时将 `"log.format"` 写入 `report.restart_required_fields`
-- [ ] 热重载 `log.print_std` / `log.with_ansi` / `log.level` 时订阅端严格维持启动阶段选定的初始 `log.format` 而不半切换格式层
-- [ ] `src/config/reload.rs` 新增单元测试验证变更 `log.format` 时返回 `requires_restart() == true` 保持原格式快照
-- [ ] `src/cli.rs` 新增单元测试验证同步热重载日志字段时初始格式层保持稳定
+- [x] `src/config/reload.rs` 在 `log.format` 发生变更时将 `"log.format"` 写入 `report.restart_required_fields`
+- [x] 热重载 `log.print_std` / `log.with_ansi` / `log.level` 时订阅端严格维持启动阶段选定的初始 `log.format` 而不半切换格式层
+- [x] `src/config/reload.rs` 新增单元测试验证变更 `log.format` 时返回 `requires_restart() == true` 保持原格式快照
+- [x] `src/cli.rs` 新增单元测试验证同步热重载日志字段时初始格式层保持稳定
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib config::reload::tests::k8s_readiness_log_format_restart_required -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib config::reload::tests::k8s_readiness_log_reload_preserves_format -- --exact` `(new)`
-- [ ] `source .env.test && cargo test -p mega2 --lib cli::tests::k8s_readiness_log_format_reload_keeps_format -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib config::reload::tests::k8s_readiness_log_format_restart_required -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib config::reload::tests::k8s_readiness_log_reload_preserves_format -- --exact` `(new)`
+- [x] `source .env.test && cargo test -p mega2 --lib cli::tests::k8s_readiness_log_format_reload_keeps_format -- --exact` `(new)`
 
 **Dependencies:** `KRD-14`
 
@@ -34468,6 +34469,8 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-49（2026-12-19 00:01:11 UTC，`CARD_BASE=9ffd7c5856f908a570641ca8effcd4949c9d4fe2`）。已核对 KRD-14 父链、签名头与末尾 DCO，回填其 SHA。配置快照只登记 `log.format` 需重启。纯格式变化保持原快照，混合变化仅更新 level、print_std 和 with_ansi，重复应用仍提示重启。订阅端在初始化时捕获格式，控制台和文件输出的 writer 随重载重建。精确测试三项通过，含 text 到 json 与反向的请求，在同一活动 span 内重载并核验过滤、写入目的地、原格式及 JSON span 字段。另跑 CLI 13 项、commands 132 项、配置 149 项和真实进程 JSON 两项，格式、Clippy、两项构建、GC-11 与围栏调用守卫通过。临时测试服务、卷、网络已删除。重启语义由 KRD-14 文档覆盖。 本卡 SHA 由后续提交回填。
+
 KRD-14（2026-12-18 23:45:45 UTC，`CARD_BASE=b88965023ef417611702021e31d3dfa5801bb13b`）。已核对 KRD-13 父链、签名头与末尾 DCO，回填其 SHA。四项精确测试通过。默认及显式 text 输出文本，环境变量覆盖 TOML 后 stdout、按小时滚动文件逐行解析 JSON，无 ANSI 和测试令牌。额外运行真实 CLI，未设置、text、json 退出 0，未知值退出 1，仅提示取值范围。两份样例只改注释，沿用固定 worker 48 运行两项 `config validate --deny-warnings` 成功。锁文件只新增 tracing-serde 0.2.0 与 tracing-subscriber 的相应依赖边。仓外微基准链接本次编译依赖，以相同的 boxed JSON、双 reload 层、计数字节 writer 测试 5 轮各十万条带序号、来源、路径的启动事件，每轮平均 1011 至 1016 ns/条，不含磁盘或终端耗时。text 的新分配限于构建层时。CLI 12 项、commands 132 项、模型和验证及热重载 147 项通过，临时服务已清理。双语配置、集成说明及示例已同步，Rust 完整结构体字面量需补 `format`。重启报告和保持初始格式的订阅端边界按计划由 KRD-49 实现。
 宿主机重启中断了首次评审，当前树已重跑上述精确测试、配置验证、构建、Clippy、格式和回归。性能采样为重启前的实测。
 首次取得完整的 ER-05 PASS（P0=0, P1=0, P2=2，sha256:e05b033d65fc29bc8836e5df83dd55bea642d36dac94920edba0929cbc9be0bb）。已补充解析 TOML 断言覆盖前的 text 值，并在两个进程测试中自动核验非法格式在启动期退出 1、提示字段且不回显输入，再跑全部本卡门禁。另一 P2 为既有 src/api/router/gpg_router.rs 的 add_gpg 将多行公钥写到 stdout，留 KRD-16 记录，超出本卡写入范围。JSON 保证限于 tracing 事件，非 tracing 输出可能影响整流采集。
@@ -34849,8 +34852,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-11` | `in-progress` / `locally-accepted` | `4dcbe41222b7afc06ec99403906e0d083091f1fc` | PASS (exit=0): checks 13/13; tests 1/1; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:6f7298e4efe8edbcc45cb74b6b34d5791192ad1a3a7ee0f7cc0014048b018183 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; docs/configuration.md; docs/configuration.zh.md | 继承 `KRD-17` |
 | `KRD-12` | `in-progress` / `locally-accepted` | `3275e0a8d1dcfd9970dd02411a6d5bf45096c55e` | PASS (exit=0): checks 7/7; tests 4/4; tests 12/12; tests 132/132; tests 135/135; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:f31f6444e5491e45c955c27e049fa09b08e10af34cf1028a99f7b3e39cbabdc8 | PASS (exit=0): docs/configuration.md; docs/configuration.zh.md | 继承 `KRD-17` |
 | `KRD-13` | `in-progress` / `locally-accepted` | `b88965023ef417611702021e31d3dfa5801bb13b` | PASS (exit=0): checks 6/6; tests 5/5; tests 12/12; tests 132/132; tests 32/32; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:dbd03eca80a01992796e5f4cdbeb72b48b8c3e0d3c6785c857ff185ac1a2a10c | `N/A` | 继承 `KRD-17` |
-| `KRD-14` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 4/4; tests 4/4; checks 2/2; tests 12/12; tests 132/132; tests 147/147; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:a5f9c31cfbae4cd7885d7ac7b22137bcab6554686e20a47cb626ecdf085deab8 | PASS (exit=0): config/config.toml; config/config-review.toml; docs/refactoring/integration.md; docs/configuration.md; docs/configuration.zh.md | 继承 `KRD-17` |
-| `KRD-49` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
+| `KRD-14` | `in-progress` / `locally-accepted` | `9ffd7c5856f908a570641ca8effcd4949c9d4fe2` | PASS (exit=0): checks 4/4; tests 4/4; checks 2/2; tests 12/12; tests 132/132; tests 147/147; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:a5f9c31cfbae4cd7885d7ac7b22137bcab6554686e20a47cb626ecdf085deab8 | PASS (exit=0): config/config.toml; config/config-review.toml; docs/refactoring/integration.md; docs/configuration.md; docs/configuration.zh.md | 继承 `KRD-17` |
+| `KRD-49` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 3/3; tests 3/3; tests 13/13; tests 132/132; tests 149/149; tests 2/2; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=0): sha256:55f88452ea0646114b96b2094c29f7869b6ecb1f08820952a69649a57d071ce2 | `N/A` | 继承 `KRD-17` |
 | `KRD-15` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-41` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-57` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |

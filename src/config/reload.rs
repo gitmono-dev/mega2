@@ -384,6 +384,9 @@ fn apply_log_changes(
     next: &mut LogConfig,
     report: &mut ConfigReloadReport,
 ) {
+    if current.format != candidate.format {
+        report.restart_required_fields.push("log.format");
+    }
     if current.level != candidate.level {
         next.level.clone_from(&candidate.level);
         report.applied_fields.push("log.level");
@@ -1412,6 +1415,56 @@ mod tests {
                 .mst2
                 .projection_observation_enabled
         );
+    }
+
+    #[test]
+    fn k8s_readiness_log_format_restart_required() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut config = isolated_config(dir.path().join("config"));
+        config.log.format = "text".to_owned();
+        let handle = ConfigHandle::new(config);
+        let before = handle.snapshot()?;
+        let mut candidate = before.as_ref().clone();
+        candidate.log.format = "json".to_owned();
+        let report = handle.reload(candidate)?;
+        assert!(report.requires_restart());
+        assert_eq!(report.restart_required_fields, ["log.format"]);
+        assert!(!report.applied());
+        assert!(Arc::ptr_eq(&before, &handle.snapshot()?));
+        assert_eq!(before.log.format, "text");
+        Ok(())
+    }
+
+    #[test]
+    fn k8s_readiness_log_reload_preserves_format() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut config = isolated_config(dir.path().join("config"));
+        config.log = LogConfig {
+            format: "json".to_owned(),
+            ..LogConfig::default()
+        };
+        let handle = ConfigHandle::new(config);
+        let mut candidate = handle.snapshot()?.as_ref().clone();
+        candidate.log.format = "text".to_owned();
+        candidate.log.level = "debug".to_owned();
+        candidate.log.print_std = false;
+        candidate.log.with_ansi = false;
+        let report = handle.reload(candidate.clone())?;
+        assert_eq!(report.restart_required_fields, ["log.format"]);
+        assert_eq!(
+            report.applied_fields,
+            ["log.level", "log.print_std", "log.with_ansi"]
+        );
+        let after = handle.snapshot()?;
+        assert_eq!(after.log.format, "json");
+        assert_eq!(after.log.level, "debug");
+        assert!(!after.log.print_std);
+        assert!(!after.log.with_ansi);
+        let repeated = handle.reload(candidate)?;
+        assert!(repeated.requires_restart());
+        assert!(!repeated.applied());
+        assert!(Arc::ptr_eq(&after, &handle.snapshot()?));
+        Ok(())
     }
 
     #[test]
