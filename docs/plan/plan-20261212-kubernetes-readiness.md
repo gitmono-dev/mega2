@@ -85,7 +85,7 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-33 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-53 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
@@ -100,6 +100,7 @@
 | `2026-12-17 22:56:59 UTC` | R67 双审修订（`v0.68`） | KRD-31 拆出 KRD-65 配置校验，KRD-61、62 分别拆出 KRD-66、67 命令行。修正交接与发布复核、测试矩阵、依赖、分组、风险、手册及账本。 | KRD-31 → 65，61 → 66，62 → 67 | 双仓计划与五份账本 |
 | `2026-12-17 22:36:15 UTC` | R66 双审修订（`v0.67`） | KRD-31 分拆为自动登记、显式确认、停机恢复、同代加入、操作手册。KRD-17 校验封签后治理链和真实 KUI-12，三方对照原外部摘要。 | KRD-31 → 61..64 | 两计划与五账本，保留已签名成员 |
 | `2026-12-17 22:16:38 UTC` | KRD-56 后 ER-03 复核修订（`v0.66`） | KRD-31 同一命令的参数与配置传递补入分发文件，核对已封签 KUI-28 之后的纯计划签名续接。 | 60 + 37 卡不变 | 双仓 M0 和五份账本 |
+| `2026-12-19 06:26:00 UTC` | KRD-53 本地验收 | 安装器 gateway 非 root 私有文件交付。 | KRD-53 | 实施证据、状态与索引 |
 | `2026-12-19 03:59:39 UTC` | KRD-33 本地验收 | `linux-storage-only-compose.yml` 卷迁移、host 同端点 cutover 与 Linux 升级文档。 | KRD-33 | 实施证据、状态与索引 |
 | `2026-12-19 03:37:10 UTC` | KRD-47 本地验收 | Compose 清理归属、引擎生成打标卷与预存外部资源碰撞安全套件。 | KRD-47 | 实施证据、状态与索引 |
 | `2026-12-19 03:25:23 UTC` | KRD-43 本地验收 | 测试 Compose `mega2-data-migrate` 卷属主迁移契约。 | KRD-43 | 实施证据、状态与索引 |
@@ -8950,7 +8951,7 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 仅在 DEP-KRD-04 独占窗口修改 gateway 的私有配置、凭据挂载和首装数据目录。Linux 自定义宿主数据目录首装沿用 RustFS 的属主设置机制，仅在已核实是本次创建的专用空目录时、以不跟随符号链接的方式将根目录设置为 10001:10001，普通用户通过隔离的一次性容器操作。对已存在目录保留非 root 属主和可写 ACL，不能写则拒绝并说明手工修复方式，不递归改写他人文件。 本卡要保留宿主机私有文件权限，禁止把密钥改为全局可读、明文环境变量或写入镜像。由独占项目的一次性、断网 root 初始化容器只读挂载指定文件，将 token 与所需配置（包括候选基础配置与生成的 profile 或 storage-only 配置）分别原子投放至专属配置卷和秘密卷，目录 0500、文件 0400、属主 10001:10001。应用和割接进程仅以非 root 只读挂至 `/etc/mega2` 和 `/run/secrets`。显式等待复制成功并进行非 root 读检后才启动，不可读则失败且不输出内容。处理旋转与回滚时隔离版本，停用后清除本次专属临时卷，不改写源或其他项目。 `tests/k8s_gateway_upgrade.sh` 在独立 Linux 容器项目验证 安装器 gateway 非 root 私有文件交付，使用 KRD-32 已验过的 `KRD32_IMAGE_ID` 候选（开跑前核实 .Id）与 v0.45.12，运行前核验容器、镜像、端口、数据库、网络及卷归属。用临时 0600 假凭据和混合属主旧卷，真实迁移、停服割接、启动、负控、读回、轮换与回滚。仅按本次归属清理，禁止共享数据清理。 安装器保留卷重建属于本卡 gateway 生命周期。普通重跑、私有配置与凭据轮换仅重建应用及必要的依赖任务，以 --no-deps 和显式服务清单避免重建 Redis，不执行会替换 Redis 的全栈 force-recreate 或 down。先比较容器 ID、run_id、卷与持久参数。旧 0.45.12 升级、缺少持久化参数、数据丢失、实例变化或确需重建时，先停止全部生产者，校验备份，按 KRD-58 完成持久化迁移并按 KRD-67 手工显式恢复，普通安装流程不得猜测上界或静默重建。未完成恢复则中止并给出可操作提示，不拉起应用。首次部署仅在证明确为全新库时运行普通确认。 旧库升级须按 KRD-67 覆盖默认命令，传入受审历史上界 `--recover-snowflake-through "$THROUGH_MS"`，同代再入须附 `--join-snowflake-generation "$GENERATION"`。未带上界的默认命令仅适用于零历史库。 Linux 实启和升级使用全局候选契约的 KRD32_IMAGE_ID 与 never 策略，逐一留存应用、迁移和割接容器实际镜像核验，错位立即失败。
 
@@ -8964,20 +8965,20 @@ Inherited ER-06 Paired Doc Checklist (excluded from G-03 counts):
 
 **Acceptance criteria:**
 
-- [ ] 宿主机私有源文件权限保持。
-- [ ] 非 root 应用可读专属只读配置。
-- [ ] gateway 候选的 UID 是 10001。
-- [ ] 候选 `/readyz` 返回 200。
-- [ ] 错误归属的私有文件导致启动被拒。
-- [ ] Linux 普通用户首装指定的新目录可写。
-- [ ] 既有可写非 root 目录保留属主。
-- [ ] 符号链接数据目录被拒绝。
+- [x] 宿主机私有源文件权限保持。
+- [x] 非 root 应用可读专属只读配置。
+- [x] gateway 候选的 UID 是 10001。
+- [x] 候选 `/readyz` 返回 200。
+- [x] 错误归属的私有文件导致启动被拒。
+- [x] Linux 普通用户首装指定的新目录可写。
+- [x] 既有可写非 root 目录保留属主。
+- [x] 符号链接数据目录被拒绝。
 
 **Verification:**
 
-- [ ] `./deploy-local.sh --self-test-gateway`
-- [ ] `./deploy-local.sh --self-test`
-- [ ] `bash tests/k8s_gateway_upgrade.sh` 在本卡临时项目真实执行安装器首装、连续第二次安装、保留卷重建、凭据轮换，核实无需更换 Redis 时容器 ID 与 run_id 不变，各阶段 readyz=200。另覆盖 0.45.12 旧数据升级，在确认前拒绝继续，手工迁移恢复及重入后原记录存在、readyz=200。
+- [x] `./deploy-local.sh --self-test-gateway`
+- [x] `./deploy-local.sh --self-test`
+- [x] `bash tests/k8s_gateway_upgrade.sh` 在本卡临时项目真实执行安装器首装、连续第二次安装、保留卷重建、凭据轮换，核实无需更换 Redis 时容器 ID 与 run_id 不变，各阶段 readyz=200。另覆盖 0.45.12 旧数据升级，在确认前拒绝继续，手工迁移恢复及重入后原记录存在、readyz=200。
 
 **Dependencies:** `KRD-33`、`DEP-KRD-04`
 
@@ -34479,6 +34480,17 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-53（2026-12-19 06:26:00 UTC，`CARD_BASE=df4f3b7b34fa373a54f39cbc47dafd2ea5e13493`）。已核对 KRD-33 父链、签名头与末尾 DCO，回填其 SHA。8 AC、3 VER 通过。按 DEP-KRD-04 独占窗口执行。真实安装测试直接调用向导的 prepare_deployment 和 apply_stack，跳过交互输入，模板副本仅更换项目名，使用随机独占项目、回环端口和单独的内部网桥。KRD32 标签与原 ID 复核，每次固定 sha256:52e048833ecdc86f30f294f8a95ff09c7966db5dbebeb97dd6b3437d623e7133 及 never，逐次对比应用、迁移、实际割接容器的 .Image。Linux 引擎运行 host 模板，macOS 不能直达测试网桥网关，TLS 探测从同一 Linux host 网络以真实 curl、相同参数和只读 CA 执行，未对外部网卡发布入口。首装初测 PostgreSQL 初始化时仍在写检查点，为首装的 PostgreSQL 健康检查增加 120 秒启动宽限期，保留原查询与重试。
+两项自检和 12 组模板渲染均过。bash tests/k8s_gateway_upgrade.sh 首装、重跑、保留卷删除应用再重建、替换假令牌、回滚均核对 /readyz 200、HTTPS、UID 10001、只读专属卷、源文件 0600、配置与令牌 0400、令牌 SHA-256 和退役卷数。Redis 容器 ID、run_id 和卷未变。只在本轮新秘密卷、非 root 读检前改令牌属主为 0，核实命中故障、拒绝新版本、原应用健康且 ID 不变、原卷保留且新卷回收。另一独占项目在 v0.45.12 原摘要写入 /project/retained.txt，RDB-only 及转换后缺回执分别阻断，旧进程停止，核验 RDB 和 AOF 备份后用同卷重启 Redis。按历史提交及四方时钟上界显式恢复，重入仍可读回原内容，混合属主卷保留 21001:21002，密钥为 10001:10001。两个项目均复扫无残留。
+补充 Linux 原生数据卷验证。普通用户 21001:21002 运行原 prepare_data，Docker 调用由外层逐条转交同一引擎，将 /native 映射到本轮独占卷的真实 Mountpoint。首装目录 10001:10001 0700，已有 21001:21002 0700 写检拒绝，改为可写后保留 21001:21002，符号链接拒绝，容器和挂载卷均已删除。中英文部署与 trunk 指南同步，落实 KRD-33 P2-1。nightly fmt、全目标全特性 clippy、cargo build、cargo build --tests、两仓静态及链接检查通过。
+本卡 3/3 指两项安装器自检与网关实启。未变更 Rust 或候选输入，KRD-70 的 source .env.test && cargo test --all 已通过 4165、失败 0、原忽略 3。本卡未重跑全量，最终版本树在 KRD-17 执行全量。停写前校验模板、镜像、私有文件和绑定目录，外部访问切换仍可能短暂中断。一次性任务等待自然结束，遇中断不强删运行中任务，重入先查活动任务。仅回收本项目已退役且无引用的私有卷。文档区分绑定目录与命名卷，明确 Redis 重启需人工恢复。macOS 两模板须等 KRD-27、KRD-34 加入升级任务后再做实启复核。
+补测 Linux storage-only 本机模式首装与重跑均通过，Redis 同实例，重启后 run_id 变化，安装器命中指定拒启分支。另以 Linux MegaUI 外部访问模板关闭可选 SSH，单独执行覆盖、网关配置生成、_prepare_stack 和 mega2 启动，完成两个升级任务，实核候选 ID、admin-token 摘要相同且明文未入应用环境或输出、config-review.toml 非空、/readyz 200。该项仅测后端链路，未启动前端和协作服务。两次补测均已回收并复查。
+本轮补测直接取 tests/k8s_gateway_upgrade.sh 内 data_checks 原函数，在 Linux 容器普通用户 21001:21002 下运行，TMPDIR 位于独占原生卷。仅转交加载 PY_CODE 和 Docker 子进程，写检与文件系统调用实际执行。新目录 10001:10001 0700，父目录属主 rmdir 成功，已有 0700 目录写检退出 1 后保留原属主，授权后可写且不改属主，0640 假令牌源被拒，0600 通过，符号链接被拒，TemporaryDirectory 清理后父目录为空，测试卷与容器均已删除。网关两项目实启仍通过 macOS 上的 Linux 引擎。额外比对 PostgreSQL 生效的 120 秒宽限及持久覆盖文件。停写前后核对回执和实例，身份不安全时仍强制停写。失败诊断只保留已知错误码或退出码。
+最终脚本独立覆盖仅自定义 RustFS 目录、仅自定义 Mega2 目录这两种首装。RustFS 固定镜像核实 10001:10001。两次分别确认真实绑定路径、命名 Redis 和 /readyz，Mega2 绑定目录使用读写探测而不跑命名卷迁移。仅在判定新旧库后准备两个目录，不用 compose run redis。受控测试目录核对本次标识后清空。两个绑定项目及命名卷常规、旧版升级项目共四个实启项目均清理，测试前后复核脚本及安装器 SHA-256 相同。升级模板能力核对前移到撤下 HTTPS 入口之前。常规服务照旧做监听审计，另渲染升级配置断言两个 Linux 模板的应用及割接任务共享专属卷、只读权限和 UID，核对两种模式的文件清单。两份 OrbStack 模板当前缺少升级任务，安装会在撤下旧入口前拒绝。帮助与双语文档补充恢复变量、回执路径、入口停机与自定义目录操作。
+Codex 处置。Claude 首审 PASS（P2=7，sha256 bcfbd88492843ef3d3819a1b42438b2c3b730a19f5cb98cc5274da86806d90ad）后按 P2-1 至 7 调整预检顺序、取消迁移硬超时、按项目回收退役卷、澄清绑定属主和 Redis 重启、统一启动宽限并补充实启。次审 FAIL（P0=0，P1=1，P2=5，sha256 97357d10ee32aa4e7249c9de4adc24c1e99f10f1f42c4233e4381f223055cad4）后修复 P1 普通用户清理并在 Linux 上执行原检查。P2-1、2、5 有限诊断、持久化宽限和双次预检已落实。P2-3、4 源权限及不可写目录已入库。KRD-27、KRD-34 两模板各自补验安装器桥接，KRD-77 复核两份证据，缺失不放行 KRD-17。完整 UI 与协作联调按授权候选边界在后续共存栈执行，本卡未实测网关 UI 全链路和全绑定目录组合。
+Claude 三审 FAIL（P0=0，P1=1，P2=3，sha256 4a59bc9b1a887ce122e90543960ce52c58cdf05ba8ceff3df89b64c77bcf2136）。Codex 修复 P1 单独定制 RustFS 目录误创建 Redis 卷，P2-1 至 3 前移模板预检、补实启和静态断言、完善权限和失败提示。macOS 由后续两卡实启复核，完整 UI 范围同上。
+终审 PASS 后 Codex 具名接受 4 项 P2。P2-1 部署指南第 40 行旧模板兼容与手工割接旧说法由 KRD-52 两语言同步更正，说明全新库自动确认、手工恢复后在向导中登记有效回执。P2-2 在 KRD-27 和 KRD-34 完成前 macOS 路径不可用，按上述实测要求核验。P2-3 目录或源权限失败的提示仍较通用，依照部署指南逐项检查路径、属主、ACL 和模式。P2-4 成功任务的 stderr 可能进入本机 0600 安装日志，本次实测未见测试令牌，仍须限制读取及对外分享。 本卡 SHA 由后续提交回填。
+
 KRD-33（2026-12-19 03:59:39 UTC，`CARD_BASE=3de0738db3ec96a9856f954c3dcd51fb7ca673ab`）。已核对 KRD-47 父链、签名头与末尾 DCO，回填其 SHA。EX-05 逐项核对 8 AC 和 V01–82，输出编号排序与参考清单 cmp 相同。V01–02 渲染及 profile 独立检查，V77–82 分别检查镜像、拉取策略、卷迁移、割接定义及英中两份指南。两 Linux 模板实测共享 host、15433/mega2 与 16380 非空同端点、相同显式域与存量开关。双语 `2.1 按模板分开，落实 KRD-25 P2-1，先引导迁移再给出三选一割接方式，两模板共用检查原文通过。
 V03–76 使用 KRD32 原始镜像与两版旧摘要，复核标签、镜像 ID 及输入。继承 KRD-25 夹具和准入，KRD-29 两段 HTTP 轮询字节一致。沿用 /project 写入和读取修正。每轮五项预检通过后才取所有权。分别迁移两次，非 root 目标的 21001:21002 和内容、有效与悬空链接指向保留，链接改为 10001:10001。取渲染命令在隔离网复用应用数据库与临时 Redis。旧租约消失后无上界退出 1 且无版本键，按历史与四方时钟恢复后 v2 标志、数据库 ID 及 UUID 回执一致，复检未写高水位。候选 /readyz 200，密钥摘要不变、UID 10001、600，旧对象内容与结果标志匹配，新提交时间严格超过上界。前后清单与哨兵相同，临时卷、PG、RustFS、Redis、网络已删除。
 两组安装自检及 12 组渲染通过。首轮并行 Redis 持久化回归两 Linux 模板通过，OrbStack MegaUI 初次 issue 在 tests/k8s_redis_persistence.sh 第 227 行退出 1，脚本未打印子进程诊断，原因未定。确认无遗留后同树单独重跑 source .env.test && bash tests/k8s_redis_persistence.sh，四模板均通过并完成清理，未调整命令、断言或超时。后续持久化串行运行。nightly fmt、全目标全特性 clippy、cargo build、两仓静态及链接检查通过。
@@ -34926,8 +34938,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-25` | `in-progress` / `locally-accepted` | `0b92ecfc7c9017abc9c6dd23a5a5b134ee3ae17c` | PASS (exit=0): checks 84/84; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:e7401c5ccfffb50930361022a9c43245f849da4e13a7a491415d887207db10fb | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-43` | `in-progress` / `locally-accepted` | `b3f35d87b726f49ca018704f77f559c94479b5c9` | PASS (exit=0): checks 6/6; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:7609f76dd2d145745aef14431cf2e433638e59d196f3e273c9008293cf95c29b | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-47` | `in-progress` / `locally-accepted` | `3de0738db3ec96a9856f954c3dcd51fb7ca673ab` | PASS (exit=0): checks 19/19; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=4): sha256:8122e2ebca99dde569e4ee43d42e7fc3d5d74579ddda6dee20382733d09d49bb | `N/A` | 继承 `KRD-17` |
-| `KRD-33` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 82/82; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:47db76754d808114a35201e433b90c59c4a8cea1f6d82a0cb28864876ea12ca6 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-53` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-33` | `in-progress` / `locally-accepted` | `df4f3b7b34fa373a54f39cbc47dafd2ea5e13493` | PASS (exit=0): checks 82/82; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:47db76754d808114a35201e433b90c59c4a8cea1f6d82a0cb28864876ea12ca6 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
+| `KRD-53` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 3/3; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=4): sha256:39169c6a916c498fe7f3b7cb66bc7fdaeb6c35043b5f9552d3e46d601d1ff8f8 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; docs/deploy-trunk.md; docs/deploy-trunk.en.md | 继承 `KRD-17` |
 | `KRD-54` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-60` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-27` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |

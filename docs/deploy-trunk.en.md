@@ -110,6 +110,8 @@ Basic authentication (single/multi-token lookup, component-boundary prefixes, th
 
 ## 8. Local Compose stack
 
+When sharing a root storage-only template through `deploy-local.sh`, follow [Gateway files and reinstalling with retained data](./deployment.md#gateway-files-and-reinstalling-with-retained-data). Keep the `push-token` source at `0600`. Stop writers, back up the file, replace it and reinstall to rotate. The application reads the token from a read-only volume. On failure, stop the service, restore the original files and matching snapshots, then verify the allocation receipt and existing data. Preserve the volumes.
+
 `docker/docker-compose-storage-only.yml` at the repository root mirrors the IT `docker/docker-compose.test.yml`, keeping Postgres / Redis / **RustFS** / mega2, and mounts `config/config-storage-only.toml` and `/run/secrets/mega2-push-token` (default `secrets/mega2-push-token.local`). It has no website, mailpit, or OAuth.
 
 Object storage defaults to **RustFS** (`s3compatible`). **Do not add `--env-file` for the default start**; `--env-file config/compose.env.storage-only.local` is needed only when switching mega2 to the local filesystem backend (the RustFS container still starts; only mega2's `storage_type` changes).

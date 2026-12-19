@@ -41,6 +41,16 @@ mega2 是面向 Agent 的第二代 Mega 引擎，其 Monorepo 服务是核心能
 
 自定义 mega2 镜像和数据目录时，应用与迁移任务共用镜像及 `/var/lib/mega2` 挂载。Linux 主机网络下，修改 PostgreSQL、Redis 或 Web 端口会同步更新相应的应用、初始化、割接和协作鉴权地址，并保留 URL 路径。OrbStack 桥接网络内仍使用服务名和容器端口，例如 `megaui-next:7001`，宿主机端口仅用于外部访问。
 
+#### 网关私有文件与保留数据重装
+
+仅使用包含卷迁移和割接任务的模板。安装前备份项目配置、凭据和持久数据。Linux 首次指定新的专用 Mega2 或 RustFS 数据目录时，向导只调整已核实为空的新目录本身。已有目录须允许 UID 10001 写入。遇到拒绝时先检查每一级路径、属主和 ACL，移除路径中的符号链接，按需为 10001 授予目录访问权限。迁移旧版专用绑定目录时，先按第 3 节核对路径和密钥，仅迁移 root 所有的条目。不要递归修改共享父目录或无关文件。
+
+对外共享时，保留安装用户所有的 `0400` 或 `0600` 源文件。断网初始化容器将镜像基础配置、所需的网关配置和凭据分别交付到本次专用卷。目录为 `0500`，文件为 `0400`，属主为 `10001:10001`。向导以该身份验证可读性后，应用和割接任务只读挂载 `/etc/mega2` 和 `/run/secrets`。纯存储的 `push-token` 不通过明文环境变量传给应用。轮换时先停写，备份原文件，用新的 64 位小写十六进制令牌原子替换源文件并保持 `0600`，再重新运行向导。核对 `/readyz`、HTTPS 和旧数据。回滚时停止应用，恢复已验证的旧文件和匹配的快照后重新安装。每次交付使用新卷，旧卷解除引用后由向导按项目归属清理。
+
+保留卷重装、凭据轮换和重建应用不会替换 Redis。保留 `~/.mega2/secrets/<项目名>/snowflake.json`（自定义部署目录时替换 `~/.mega2`）。若向导已关闭原 HTTPS 入口后中止，入口将保持关闭，修正问题并重新安装成功后再验证访问。保留向导生成的覆盖文件，其中包含 PostgreSQL 首装的 120 秒启动宽限期。向导在停写前后核对身份。若回执缺失、PostgreSQL 或 Redis 容器被替换、Redis 重启导致 `run_id` 变化、挂载变化或持久化参数不符，向导将停写并拒绝启动。停止全部写入者，按 [Redis AOF](#redis-aof) 验证备份并完成持久化迁移，确保同一项目的 PostgreSQL、Redis 已就绪。再按 [Snowflake 发号进程](#snowflake-发号进程) 审计并等待时钟越过上界。只有已证明为全新的库才能由向导自动确认。
+
+需要显式恢复时，**仅为本次安装进程**设置 `MEGA2_DEPLOY_RECOVER_THROUGH_MS="$THROUGH_MS"`。向导将这个值传给 `--recover-snowflake-through`。同代后续库还须同时设置 `MEGA2_DEPLOY_JOIN_GENERATION="$GENERATION"`，传给 `--join-snowflake-generation`。这会修改发号状态。核对回执和读回结果后，常规重跑不要再次传入恢复参数。
+
 ### 2.1 评估栈（本机试用，推荐入口）
 
 评估栈按平台提供两个变体；两者都从 **Docker Hub 拉取正式发布镜像** `genedna/mega2:latest`（`pull_policy: always`），不构建源码。组件：mega2 + Postgres + Redis + RustFS + `rustfs-init`（自动建 `mega2` 桶）；mega2 在服务启动时自动初始化空 Monorepo，**不需要** `service init` bootstrap。
@@ -75,7 +85,7 @@ docker compose -f <文件> down      # 具名卷保留数据；down -v 清空
 
 ### Linux 卷迁移与割接
 
-以下命令适用于从仓库根目录启动的 Linux MegaUI 栈和纯存储栈。升级前固定 `MEGA2_IMAGE` 的发布摘要，备份数据卷、数据库和 Redis。每条命令都要沿用原栈的项目名 `-p`、`--project-directory`、按原顺序排列的全部 `-f` 文件和环境变量，安装向导生成的覆盖文件也要带上。先用 `--profile upgrade config` 在本机核对卷名与端点，避免把新建的空卷误当作旧数据。不要公开渲染后的密钥。
+以下示例适用于 Linux MegaUI 栈和纯存储栈。请在原栈的启动目录执行。使用独立下载的模板时，进入原下载目录或安装器的项目目录，无需检出仓库。升级前固定 `MEGA2_IMAGE` 的发布摘要，备份数据卷、数据库和 Redis。每条命令都要沿用原栈的项目名 `-p`、`--project-directory`、按原顺序排列的全部 `-f` 文件和环境变量，安装向导生成的覆盖文件也要带上。先用 `--profile upgrade config` 在本机核对卷名与端点，避免把新建的空卷误当作旧数据。不要公开渲染后的密钥。
 
 停止所有写入和发号进程，按 [Redis AOF](#redis-aof) 和 [Snowflake 发号进程](#snowflake-发号进程) 完成持久化检查与历史审计。存量环境须在割接和启动前导出 `MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true`。两份模板中的 `mega2` 和 `mega2-snowflake-cutover` 都必须使用 `network_mode: host`。两服务通过 `*mega2-env` 引用 `x-mega2-env: &mega2-env`，共享 PostgreSQL 与 Redis 端点和 `MEGA_SNOWFLAKE_DOMAIN`。保留原域名标识和逻辑库。
 
@@ -220,7 +230,7 @@ cargo build --release -p mega2   # 产物 target/release/mega2
 
 启动 HTTP、SSH 或组合服务时，Linux 和 macOS 会先检查当前进程能否在配置的 `base_dir`（可用 `MEGA_BASE_DIR` 覆盖）内写入和遍历。只有 `EACCES` 或 `EPERM` 会触发权限提示。属主为 root 且组可写的目录（例如 `0:10001`、模式 `2775`）也可以通过。目录尚不存在时仍走正常的初始化流程。
 
-如果官方镜像挂载的宿主机目录被拒绝，先停止所有写入并备份。使用安装器时，先核对 `/var/lib/mega2` 的实际挂载源。设置 `MEGA2_DATA_DIR` 时，专用目录为 `$MEGA2_DATA_DIR/mega2`。单独指定的 `MEGA2_MEGA2_DATA_DIR` 优先。记录密钥摘要与权限。需要迁移属主时，在宿主机执行 `chown -R 10001:10001 <host-data-dir>`，用核实过的绝对路径替换占位符。不要对共享父目录、Secret 挂载或无关卷递归改属主。核对密钥内容和私有权限未变后重启并检查 `/readyz`。
+如果官方镜像挂载的宿主机目录被拒绝，先停止所有写入并备份。使用安装器时，先核对 `/var/lib/mega2` 的实际挂载源。设置 `MEGA2_DATA_DIR` 时，专用目录为 `$MEGA2_DATA_DIR/mega2`。单独指定的 `MEGA2_MEGA2_DATA_DIR` 优先。记录密钥摘要与权限。对于全部归 root 所有的专用目录，在宿主机执行 `chown -R 10001:10001 <host-data-dir>`。混合属主目录使用 `find <host-data-dir> -user 0 -exec chown -h 10001:10001 {} +`，用核实过的绝对路径替换占位符。不要对共享父目录、Secret 挂载或无关卷递归改属主。核对密钥内容和私有权限未变后重启并检查 `/readyz`。
 
 宿主目录修复前，请核对上面的 `/var/lib/mega2` 挂载源。若关闭 `log.print_std` 且缓存目录也不可写，文件日志初始化可能早于权限预检失败，导致看不到属主修复提示。排查时可临时设置 `MEGA_LOG__PRINT_STD=true`。
 

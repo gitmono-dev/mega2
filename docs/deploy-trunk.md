@@ -110,6 +110,8 @@ Object PUT/GET 仍走 batch 注册后的能力 URL，不逐请求鉴权。Review
 
 ## 8. 本地 Compose 栈
 
+使用根目录纯存储模板和 `deploy-local.sh` 共享访问时，先阅读[网关私有文件与保留数据重装](./deployment.zh.md#网关私有文件与保留数据重装)。保留 `0600` 的 `push-token` 源文件，按停写、备份、替换、重新安装的顺序轮换。应用从只读秘密卷取令牌。失败时先停服，恢复原文件与匹配快照，再核对发号回执和旧数据。不要清空保留卷。
+
 仓库根 `docker/docker-compose-storage-only.yml` 对照 IT 的 `docker/docker-compose.test.yml`，保留 Postgres / Redis / **RustFS** / mega2，挂载 `config/config-storage-only.toml` 与 `/run/secrets/mega2-push-token`（默认 `secrets/mega2-push-token.local`）。不含 website、mailpit、OAuth。
 
 对象存储默认 **RustFS**（`s3compatible`）。**默认启动不要加 `--env-file`**；只有把 mega2 改成本地文件系统后端时，才需要 `--env-file config/compose.env.storage-only.local`（RustFS 容器仍会启动，仅切换 mega2 的 `storage_type`）。
