@@ -63,6 +63,10 @@ For the full mega2 + [MegaUI](https://github.com/gitmono-dev/megaui) workspace, 
 
 **Deploy by digest.** The release workflow checks the version tag and then verifies `linux/amd64` and `linux/arm64` again using the manifest digest returned by Buildx at creation. After verification, `mega2-manifest-digest.txt` and the workflow summary contain the same single-line reference, `<namespace>/mega2@sha256:<64 lowercase hex digits>`. Use that line to pin the deployed image. First check `repo`, `workflow`, `ref`, `head_sha`, `run_id` and `run_attempt` in `mega2-manifest-metadata.json` against the repository, workflow, release tag, commit, run and attempt.
 
+Open the GitHub Actions run for the release tag and confirm the attempt succeeded. Download `mega2-manifest-digest-attempt-<run_attempt>` for that attempt. The workflow requests 90 days of retention. After a rerun, select the artifact by the new attempt number and check that the archive contains both files above.
+
+On `main`, `mono-engine-deploy.yml` tags the Harbor deployment image with the full 40-character commit SHA so operators can trace or roll back a branch deployment to a specific commit. The existing `latest` and seven-character SHA tags remain available. The workflow summary shows the build’s `repository@sha256:…` reference so operators can verify the image for that commit. Stable releases still require the `release-gate` in both repositories.
+
 ### 2.2 Source-built test / lab stack: `docker/docker-compose-storage-only.yml`
 
 [`docker/docker-compose-storage-only.yml`](../docker/docker-compose-storage-only.yml) is the local / lab reference stack that **builds** the image from source (for deployment rehearsals and smoke tests — not the official distribution form): mega2 + Postgres + Redis + RustFS, mounting [`config/config-storage-only.toml`](../config/config-storage-only.toml). It can coexist with the IT stack `docker/docker-compose.test.yml` (no port conflicts).

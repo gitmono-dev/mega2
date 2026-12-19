@@ -85,7 +85,7 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-15 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-41 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
@@ -100,6 +100,7 @@
 | `2026-12-17 22:56:59 UTC` | R67 双审修订（`v0.68`） | KRD-31 拆出 KRD-65 配置校验，KRD-61、62 分别拆出 KRD-66、67 命令行。修正交接与发布复核、测试矩阵、依赖、分组、风险、手册及账本。 | KRD-31 → 65，61 → 66，62 → 67 | 双仓计划与五份账本 |
 | `2026-12-17 22:36:15 UTC` | R66 双审修订（`v0.67`） | KRD-31 分拆为自动登记、显式确认、停机恢复、同代加入、操作手册。KRD-17 校验封签后治理链和真实 KUI-12，三方对照原外部摘要。 | KRD-31 → 61..64 | 两计划与五账本，保留已签名成员 |
 | `2026-12-17 22:16:38 UTC` | KRD-56 后 ER-03 复核修订（`v0.66`） | KRD-31 同一命令的参数与配置传递补入分发文件，核对已封签 KUI-28 之后的纯计划签名续接。 | 60 + 37 卡不变 | 双仓 M0 和五份账本 |
+| `2026-12-19 00:25:50 UTC` | KRD-41 本地验收 | CI attempt artifact 上传策略与 `mono-engine-deploy.yml` SHA 对齐。 | KRD-41 | 实施证据、状态与索引 |
 | `2026-12-19 00:10:33 UTC` | KRD-15 本地验收 | CI `docker.yml` 多架构 Digest/Metadata 生成与 `imagetools` 双架构检查。 | KRD-15 | 实施证据、状态与索引 |
 | `2026-12-19 00:01:11 UTC` | KRD-49 本地验收 | `log.format` 需重启登记与热重载格式维持不半切换。 | KRD-49 | 实施证据、状态与索引 |
 | `2026-12-18 23:45:45 UTC` | KRD-14 本地验收 | 可选 `log.format`（`"text"` / `"json"`）与 boxed 热重载日志层。 | KRD-14 | 实施证据、状态与索引 |
@@ -5945,7 +5946,7 @@ print("arm64 verified")
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** **自 `KRD-15` 拆出（G-03 单谓词拆分）。** 配置 `.github/workflows/docker.yml` 的 `actions/upload-artifact` 步骤上传 attempt 作用域制品 `mega2-manifest-digest-attempt-${{ github.run_attempt }}`（`retention-days: 90`、`if-no-files-found: error`，`path` 覆盖 `mega2-manifest-digest.txt` 与 `mega2-manifest-metadata.json`）；同步修改 `.github/workflows/mono-engine-deploy.yml` 推送完整 `${GITHUB_SHA}` tag（保留 [`AGENTS.md`](../../AGENTS.md#L295) `release-gate` 建 tag 边界），并以无条件 `actionlint` 校验两份工作流。
 
@@ -5959,16 +5960,16 @@ print("arm64 verified")
 
 **Acceptance criteria:**
 
-- [ ] `docker.yml` 上传名为 `mega2-manifest-digest-attempt-${{ github.run_attempt }}` 的 attempt 作用域 artifact
-- [ ] `docker.yml` artifact 上传步设置 `retention-days: 90`
-- [ ] `docker.yml` artifact 上传步设置 `if-no-files-found: error`
-- [ ] `docker.yml` artifact 上传 `path` 包含 `mega2-manifest-digest.txt` 与 `mega2-manifest-metadata.json`
-- [ ] `mono-engine-deploy.yml` 推送的镜像 tag 包含完整 `${GITHUB_SHA}`
-- [ ] `mono-engine-deploy.yml` 保留 `AGENTS.md` 的 `release-gate` 建 tag 边界
+- [x] `docker.yml` 上传名为 `mega2-manifest-digest-attempt-${{ github.run_attempt }}` 的 attempt 作用域 artifact
+- [x] `docker.yml` artifact 上传步设置 `retention-days: 90`
+- [x] `docker.yml` artifact 上传步设置 `if-no-files-found: error`
+- [x] `docker.yml` artifact 上传 `path` 包含 `mega2-manifest-digest.txt` 与 `mega2-manifest-metadata.json`
+- [x] `mono-engine-deploy.yml` 推送的镜像 tag 包含完整 `${GITHUB_SHA}`
+- [x] `mono-engine-deploy.yml` 保留 `AGENTS.md` 的 `release-gate` 建 tag 边界
 
 **Verification:**
 
-- [ ] `mono-engine-deploy.yml` 可被 Python `yaml.safe_load` 解析：
+- [x] `mono-engine-deploy.yml` 可被 Python `yaml.safe_load` 解析：
 
 ```python
 import pathlib, yaml
@@ -5976,7 +5977,7 @@ yaml.safe_load(pathlib.Path(".github/workflows/mono-engine-deploy.yml").read_tex
 print("DEPLOY_YAML_OK")
 ```
 
-- [ ] 解析 `docker.yml` upload step 的名称与 `path` 覆盖 `mega2-manifest-digest.txt` / `mega2-manifest-metadata.json`：
+- [x] 解析 `docker.yml` upload step 的名称与 `path` 覆盖 `mega2-manifest-digest.txt` / `mega2-manifest-metadata.json`：
 
 ```python
 import pathlib, yaml
@@ -5991,7 +5992,7 @@ for token in ("mega2-manifest-digest.txt", "mega2-manifest-metadata.json"):
 print("UPLOAD_NAME_PATH_OK")
 ```
 
-- [ ] 解析 `docker.yml` upload step 的 `retention-days` 等于 `90`：
+- [x] 解析 `docker.yml` upload step 的 `retention-days` 等于 `90`：
 
 ```python
 import pathlib, yaml
@@ -6002,7 +6003,7 @@ if len(uploads) != 1 or str(uploads[0]["with"].get("retention-days")) != "90":
 print("UPLOAD_RETENTION_OK")
 ```
 
-- [ ] 解析 `docker.yml` upload step 的 `if-no-files-found` 等于 `"error"`：
+- [x] 解析 `docker.yml` upload step 的 `if-no-files-found` 等于 `"error"`：
 
 ```python
 import pathlib, yaml
@@ -6013,7 +6014,7 @@ if len(uploads) != 1 or uploads[0]["with"].get("if-no-files-found") != "error":
 print("UPLOAD_IF_NO_FILES_OK")
 ```
 
-- [ ] `mono-engine-deploy.yml` 推送完整 `${GITHUB_SHA}`：
+- [x] `mono-engine-deploy.yml` 推送完整 `${GITHUB_SHA}`：
 
 ```python
 import pathlib
@@ -6023,7 +6024,7 @@ if "${GITHUB_SHA}" not in text.replace("${GITHUB_SHA:0:7}", ""):
 print("FULL_SHA_OK")
 ```
 
-- [ ] `AGENTS.md` 仍持有 `release-gate` 建 tag 边界：
+- [x] `AGENTS.md` 仍持有 `release-gate` 建 tag 边界：
 
 ```python
 import pathlib
@@ -6035,7 +6036,7 @@ if "release-gate" not in pathlib.Path("AGENTS.md").read_text():
 print("AGENTS_BOUNDARY_OK")
 ```
 
-- [ ] `actionlint .github/workflows/docker.yml .github/workflows/mono-engine-deploy.yml`（保留生产 `queue: max`。若 v1.7.12 仅报该字段未知，记录原始失败及工具版本，改用已核实增加 queue 语法检查的构建在两份未修改的源文件执行同一命令。可使用 v1.7.12 加上游 PR 654 的变更，记录源码、变更与工具摘要，验证非法枚举及 cancel-in-progress 冲突均失败。不得忽略诊断或删改字段以通过验收。）
+- [x] `actionlint .github/workflows/docker.yml .github/workflows/mono-engine-deploy.yml`（保留生产 `queue: max`。若 v1.7.12 仅报该字段未知，记录原始失败及工具版本，改用已核实增加 queue 语法检查的构建在两份未修改的源文件执行同一命令。可使用 v1.7.12 加上游 PR 654 的变更，记录源码、变更与工具摘要，验证非法枚举及 cancel-in-progress 冲突均失败。不得忽略诊断或删改字段以通过验收。）
 
 **Dependencies:** `KRD-15`
 
@@ -34470,6 +34471,11 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-41（2026-12-19 00:25:50 UTC，`CARD_BASE=101be9a811d5395c61893477ecced2bd41e53827`）。已核对 KRD-15 父链、签名头与末尾 DCO，回填其 SHA。6 段指定 Python 校验通过。原始 actionlint 1.7.12（darwin/arm64 压缩包 sha256:aba9ced2dee8d27fecca3dc7feb1a7f9a52caefa1eb46f3271ea66b6e0e6953f）对两文件执行指定命令退出 1，唯一诊断为 `docker.yml:128:7: unexpected key "queue" for "concurrency" section. expected one of "cancel-in-progress", "group" [syntax-check]`。按计划用 rhysd/actionlint v1.7.12（914e7df21a07ef503a81201c76d2b11c789d3fca）合入其上游 PR 654（644076a59742c2d1540ebd4686eab3c308f0e562）三个 Go 源文件增量，补丁 sha256:58a16764be294dfb86d08d4d804dc1aa8ac5928ea8bd79c93e2181e393d5146a，go1.27.5 构建、模块校验通过，二进制 sha256:794b4f3980a86bdd7bda0cb9e298f4b1cd0733d29fab5ef378aac3659d41dec9。对两份原工作流执行 `actionlint .github/workflows/docker.yml .github/workflows/mono-engine-deploy.yml` 退出 0，非法枚举、max 与 cancel-in-progress true 冲突副本分别退出 1。现场提取两个 job 核验，实际构建脚本以 Docker 参数捕获替身核对 latest、完整 SHA、短 SHA 三标签和缓存参数。上传精确限定两文件、attempt 名、90 天及缺失报错，其余稳定发布步骤不变。14 项清单回归、格式、Clippy 与双语文档检查通过。真实 Harbor 分支部署与 GitHub 制品上传按 KRD-17 的 D 映射验收。
+首轮 ER-05 PASS（P0=0, P1=0, P2=2，sha256:b9408e5694823008df5ca21cc6c00bab6bf082a4b7192e53d98e270ecd275e79）。已将上传移至摘要核验后、可变通道更新前，上传失败不会推进 latest 或次版本通道。已重跑本卡验证与负控。完整 SHA 与短 SHA 均为同一条 buildx 命令发布的同一 Harbor 分支镜像，沿用既有分支部署界定，稳定版发布边界不变。AGENTS.md 原文仅列出旧标签，不在本卡写集。本机 PATH 无 ShellCheck，未禁用诊断。另用 Bash 语法检查和上述原步骤实测覆盖。
+第二轮 ER-05 PASS（P0=0, P1=0, P2=2，sha256:59c6153915c6a6c7d1f4a0e97aca8cb15ce63cd40dd8e5eb9108a69d6b8f2450）。分支部署界定如上。按 GAP-KRD-15 与 KRD-41 追溯表，补齐同次 Harbor 构建对应的 digest 输出到工作流摘要。Buildx v0.37.2 构建仅含单个测试文件的本地 OCI 包，实际 containerimage.digest 与包内索引、清单字节哈希一致，sha256:53a4d54bf96806ab35bbc8461a3562f1d53b1fd60d850aff1be59730306b36c3。用该实测值执行本卡分支脚本并捕获 buildx 参数，摘要单行正确，空、换行、大写和过短四个负控均失败且未写摘要。未向 Harbor 推送。上述全套检查重跑通过。
+最终 ER-05 PASS，两项 P2 分别是本机未配 ShellCheck、AGENTS.md 分支部署列举尚未同步，已如实记录。沿用 2026-12-02 分支界定，后续更新入口文档时需补列完整 SHA。 本卡 SHA 由后续提交回填。
+
 KRD-15（2026-12-19 00:10:33 UTC，`CARD_BASE=fe8f40b28c4c08f8607e0027d8845e1511e796c7`）。已核对 KRD-49 父链、签名头与末尾 DCO，回填其 SHA。解析现场 docker job 的 5 项指定检查均通过。首轮缺仓库字面量，现发布前核对 GITHUB_REPOSITORY。用 Libra 本地标签执行版本通道计算，另验原生构建结果门。按 Buildx 官方 imagetools create 的 metadata-file 描述读取清单摘要，保留标签平台检查，再独立核验不可变引用。用本卡实际三个 Bash 步骤和本地 Docker 命令替身核验 14 例，含双平台成功、旧版不更新通道、标签或摘要缺平台、重复、命令失败、非法摘要与错误仓库，核对六字段、单行文件、摘要及通道源。格式、Clippy、双语链接通过。stock actionlint 1.7.12 只报 queue，采用 KRD-41 规定的 PR 654 构建额外验证原文件和两个负控。未向外部仓库发布。真实 runner、生产 registry、上传和双架构结果由 KRD-17 的 D 核对。
 ER-05 的一项 P2 已补实测。用仅监听本机的临时 Registry 3 接收两个无层 OCI 测试清单，以 Buildx v0.37.2 逐段执行工作流原始发布、核验、通道 Bash。按摘要读回及四个标签读回的内容哈希都与创建结果一致，amd64 与 arm64 完整，六字段及摘要逐字相符。清单元数据为 `{"containerimage.descriptor":{"mediaType":"application/vnd.oci.image.index.v1+json","digest":"sha256:48987e4c7ae2d46696feb7547f993c1c06a16fd10ae9839488933174adfe6bb1","size":645},"image.name":"127.0.0.1:32798/fixture/mega2"}`。已删除并复扫测试容器及匿名卷。 本卡 SHA 由后续提交回填。
 
@@ -34858,8 +34864,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-13` | `in-progress` / `locally-accepted` | `b88965023ef417611702021e31d3dfa5801bb13b` | PASS (exit=0): checks 6/6; tests 5/5; tests 12/12; tests 132/132; tests 32/32; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:dbd03eca80a01992796e5f4cdbeb72b48b8c3e0d3c6785c857ff185ac1a2a10c | `N/A` | 继承 `KRD-17` |
 | `KRD-14` | `in-progress` / `locally-accepted` | `9ffd7c5856f908a570641ca8effcd4949c9d4fe2` | PASS (exit=0): checks 4/4; tests 4/4; checks 2/2; tests 12/12; tests 132/132; tests 147/147; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=1): sha256:a5f9c31cfbae4cd7885d7ac7b22137bcab6554686e20a47cb626ecdf085deab8 | PASS (exit=0): config/config.toml; config/config-review.toml; docs/refactoring/integration.md; docs/configuration.md; docs/configuration.zh.md | 继承 `KRD-17` |
 | `KRD-49` | `in-progress` / `locally-accepted` | `fe8f40b28c4c08f8607e0027d8845e1511e796c7` | PASS (exit=0): checks 3/3; tests 3/3; tests 13/13; tests 132/132; tests 149/149; tests 2/2; FMT_OK; CLIPPY_OK; GC11_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=0): sha256:55f88452ea0646114b96b2094c29f7869b6ecb1f08820952a69649a57d071ce2 | `N/A` | 继承 `KRD-17` |
-| `KRD-15` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 5/5; cases 14/14; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:b7c17ea097968a951754cbc1cc1d6c00e69932f6b0903d9c15719a6ba7bca1f3 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-41` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-15` | `in-progress` / `locally-accepted` | `101be9a811d5395c61893477ecced2bd41e53827` | PASS (exit=0): checks 5/5; cases 14/14; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:b7c17ea097968a951754cbc1cc1d6c00e69932f6b0903d9c15719a6ba7bca1f3 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
+| `KRD-41` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 7/7; cases 14/14; checks 2/2; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:60fb282ca8136ab89139c8b03162214b92660e919052482c3603fd91cf47efc1 | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md | 继承 `KRD-17` |
 | `KRD-57` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-58` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-29` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |

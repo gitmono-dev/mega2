@@ -259,6 +259,16 @@ jobs:
               head_sha: $head_sha, run_id: $run_id, run_attempt: $run_attempt}' > mega2-manifest-metadata.json
           cat mega2-manifest-digest.txt >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Upload verified manifest for this attempt
+        uses: actions/upload-artifact@v4
+        with:
+          name: mega2-manifest-digest-attempt-${{ github.run_attempt }}
+          path: |
+            mega2-manifest-digest.txt
+            mega2-manifest-metadata.json
+          retention-days: 90
+          if-no-files-found: error
+
       - name: Update mutable channels from verified manifest
         shell: bash
         env:

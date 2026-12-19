@@ -63,6 +63,10 @@ docker compose -f <文件> down      # 具名卷保留数据；down -v 清空
 
 **按摘要部署。** 发布工作流保留版本标签的架构检查，并使用 Buildx 创建清单时返回的摘要再次核验 `linux/amd64` 和 `linux/arm64`。检查通过后，`mega2-manifest-digest.txt` 和工作流摘要会给出同一行不可变镜像引用 `<命名空间>/mega2@sha256:<64 位小写十六进制值>`。部署时可直接使用这一行固定镜像。先用 `mega2-manifest-metadata.json` 中的 `repo`、`workflow`、`ref`、`head_sha`、`run_id` 和 `run_attempt` 核对仓库、工作流、版本标签、提交及本次运行和重试序号。
 
+在对应版本标签的 GitHub Actions 运行中，确认本次尝试成功后，下载 `mega2-manifest-digest-attempt-<run_attempt>`。工作流设置的保留期为 90 天。重跑时按本次尝试的序号选择制品，解压后确认上述两个文件都存在。
+
+主分支的 `mono-engine-deploy.yml` 会给 Harbor 部署镜像打上完整的 40 位提交 SHA 标签，方便按提交追踪和回退分支部署。原有 `latest` 和 7 位短 SHA 标签继续保留。工作流摘要给出本次构建的 `仓库@sha256:…`，可据此核对该提交实际部署的镜像。稳定版发布仍须通过两仓的 `release-gate`。
+
 ### 2.2 源码构建的测试 / 实验栈：`docker/docker-compose-storage-only.yml`
 
 [`docker/docker-compose-storage-only.yml`](../docker/docker-compose-storage-only.yml) 是从源码**构建**镜像的本地 / 实验室参考栈（用于部署演练与 smoke，不是正式分发形态）：mega2 + Postgres + Redis + RustFS，挂载 [`config/config-storage-only.toml`](../config/config-storage-only.toml)。与 IT 栈 `docker/docker-compose.test.yml` 可并存（端口不冲突）。
