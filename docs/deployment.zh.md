@@ -142,6 +142,10 @@ cargo build --release -p mega2   # 产物 target/release/mega2
 
 镜像预建 `/etc/mega2`、`MEGA_BASE_DIR=/var/lib/mega2` 和 `MEGA_CACHE_DIR=/var/lib/mega2/cache`。挂载卷会遮盖镜像中的目录。只读根文件系统需为 `/tmp` 和数据目录提供可写挂载，并确保 UID 10001 可创建缓存。旧 root 卷先停写、备份，再按 [Linux 的 KRD-25 和 OrbStack 的 KRD-27 卷迁移步骤](plan/plan-20261212-kubernetes-readiness.md)核验属主。未完成迁移前不要启动新镜像。
 
+启动 HTTP、SSH 或组合服务时，Linux 和 macOS 会先检查当前进程能否在配置的 `base_dir`（可用 `MEGA_BASE_DIR` 覆盖）内写入和遍历。只有 `EACCES` 或 `EPERM` 会触发权限提示。属主为 root 且组可写的目录（例如 `0:10001`、模式 `2775`）也可以通过。目录尚不存在时仍走正常的初始化流程。
+
+如果官方镜像挂载的宿主机目录被拒绝，先停止所有写入并备份。使用安装器时，先核对 `/var/lib/mega2` 的实际挂载源。设置 `MEGA2_DATA_DIR` 时，专用目录为 `$MEGA2_DATA_DIR/mega2`。单独指定的 `MEGA2_MEGA2_DATA_DIR` 优先。记录密钥摘要与权限。需要迁移属主时，在宿主机执行 `chown -R 10001:10001 <host-data-dir>`，用核实过的绝对路径替换占位符。不要对共享父目录、Secret 挂载或无关卷递归改属主。核对密钥内容和私有权限未变后重启并检查 `/readyz`。
+
 按[配置加载顺序](configuration.zh.md)选择只读挂载的配置文件并保留默认命令。通过 `/api/openapi.json` 核验实际加载的推送策略。`.paths["/api/v1/cl/list"]` 在 trunk 下为 `null`，在 review 下为非空对象。健康探针无法区分这两种配置。
 
 按需要选择 service 形态（CLI 全貌见 `src/commands/mod.rs` 与 [`AGENTS.md`](../AGENTS.md)）：

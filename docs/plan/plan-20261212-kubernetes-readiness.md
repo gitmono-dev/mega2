@@ -85,7 +85,7 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-58 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-29 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
@@ -100,6 +100,7 @@
 | `2026-12-17 22:56:59 UTC` | R67 双审修订（`v0.68`） | KRD-31 拆出 KRD-65 配置校验，KRD-61、62 分别拆出 KRD-66、67 命令行。修正交接与发布复核、测试矩阵、依赖、分组、风险、手册及账本。 | KRD-31 → 65，61 → 66，62 → 67 | 双仓计划与五份账本 |
 | `2026-12-17 22:36:15 UTC` | R66 双审修订（`v0.67`） | KRD-31 分拆为自动登记、显式确认、停机恢复、同代加入、操作手册。KRD-17 校验封签后治理链和真实 KUI-12，三方对照原外部摘要。 | KRD-31 → 61..64 | 两计划与五账本，保留已签名成员 |
 | `2026-12-17 22:16:38 UTC` | KRD-56 后 ER-03 复核修订（`v0.66`） | KRD-31 同一命令的参数与配置传递补入分发文件，核对已封签 KUI-28 之后的纯计划签名续接。 | 60 + 37 卡不变 | 双仓 M0 和五份账本 |
+| `2026-12-19 02:16:31 UTC` | KRD-29 本地验收 | 运行期数据目录写访问预检、候选重编与宿主绑定验证。 | KRD-29 | 实施证据、状态与索引 |
 | `2026-12-19 01:32:04 UTC` | KRD-58 本地验收 | 分配域 Redis 持久化配置与重启恢复。 | KRD-58 | 实施证据、状态与索引 |
 | `2026-12-19 01:05:10 UTC` | KRD-57 本地验收 | 安装器适配有升级任务的官方模板。 | KRD-57 | 实施证据、状态与索引 |
 | `2026-12-19 00:25:50 UTC` | KRD-41 本地验收 | CI attempt artifact 上传策略与 `mono-engine-deploy.yml` SHA 对齐。 | KRD-41 | 实施证据、状态与索引 |
@@ -6206,7 +6207,7 @@ print("AGENTS_BOUNDARY_OK")
 
 **Task type:** `implementation`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** **自 `KRD-25` 拆出，位于 Phase 2、`KRD-58` 之后、`KRD-32` 之前。** 本卡聚焦运行期数据目录写入预检，将 `vault.core_key_path` 符号链接预检、双语运维文档与 K8s `..data` Secret 挂载验证拆至下一卡 `KRD-32`（G-01/G-03）。在 [`src/commands/service/mod.rs`](../../src/commands/service/mod.rs#L39-L115) 实现基于当前进程运行 UID/GID **实际文件系统写访问能力** 的启动预检——**严禁**把文件或目录所有权 UID 作为拦截条件。对已配置的写数据目录（`/var/lib/mega2` 或 `base_dir` / `MEGA_BASE_DIR`）执行可写访问探针（`access(W_OK)` 或临时文件写删探针），**仅**在内核返回 `EACCES` 或 `EPERM` 时 fail-closed 报错并输出宿主目录修复提示 `chown -R 10001:10001 <host-data-dir>`（覆盖 `deploy-local.sh` 的 `MEGA2_DATA_DIR` / `MEGA2_MEGA2_DATA_DIR` 绑定场景），绝不拒绝群组 `0:10001 2775` 等合法非 root 属主目录，且不修改 `deploy-local.sh`。代码改动落盘后重编候选镜像 `KRD29_IMAGE_ID` 并验证其镜像 ID 严格不同于 `v0.45.10`、`v0.45.12` 两份前代镜像（脚本固定两个摘要）。`v0.45.10` 前代 `docker.io/genedna/mega2@sha256:dab45465c5c1f975811b9243f6480af5ef8cc6f5fef75086988037b0ab3ab183`。容器验收遵循 `M6-01` 契约：先 `CREATE DATABASE` 置 `CREATED_DB=1` 后再拉起每轮专属临时 Redis 容器 `$RD_CTR`（`CREATED_RD=1`，零 `FLUSHDB`）。 权限断言使用 Linux 原生 bind 语义。仅在探针已实测 UID 10001 不能写入 root:root 0700 且改属主后可写时允许本地虚拟化后端，映射导致行为不符须转 Linux 原生宿主重跑。清理在本轮专属目录内用一次性容器还原属主。
 
@@ -6220,40 +6221,40 @@ print("AGENTS_BOUNDARY_OK")
 
 **Acceptance criteria:**
 
-- [ ] A01 `src/commands/service/mod.rs` 启动服务前对配置数据目录执行实际可写访问探测
-- [ ] A02 `src/commands/service/mod.rs` 仅在内核返回 `EACCES` 或 `EPERM` 时 fail-closed 报错退出
-- [ ] A03 `src/commands/service/mod.rs` 在写预检拒绝时输出 `chown -R 10001:10001` 修复提示
-- [ ] A04 `src/commands/service/mod.rs` 不因所有权 UID 拒绝 `0:10001` 等合法群组可写目录
-- [ ] A05 `v0.45.10` 前代夹具：宿主绑定目录设为 `0700`（UID `0:0`）时，重编候选 `KRD29_IMAGE_ID` 退出码非零。
-- [ ] A06 `v0.45.10` 前代夹具：宿主绑定目录设为 `0700`（UID `0:0`）时，重编候选 `KRD29_IMAGE_ID` 未命中 `timeout 60` 的 124 超时退出码。
-- [ ] A07 `v0.45.12` 前代夹具：宿主绑定目录设为 `0700`（UID `0:0`）时，重编候选 `KRD29_IMAGE_ID` 退出码非零。
-- [ ] A08 `v0.45.12` 前代夹具：宿主绑定目录设为 `0700`（UID `0:0`）时，重编候选 `KRD29_IMAGE_ID` 未命中 `timeout 60` 的 124 超时退出码。
-- [ ] A09 `v0.45.10` 前代夹具：宿主绑定 `EACCES` 失败日志明确打印 `chown -R 10001:10001`
-- [ ] A10 `v0.45.12` 前代夹具：宿主绑定 `EACCES` 失败日志明确打印 `chown -R 10001:10001`
-- [ ] A11 `v0.45.10` 前代夹具：对绑定目录执行 `chown -R 10001:10001` 割接后候选 `KRD29_IMAGE_ID` `/readyz` 返回 `200`
-- [ ] A12 `v0.45.12` 前代夹具：对绑定目录执行 `chown -R 10001:10001` 割接后候选 `KRD29_IMAGE_ID` `/readyz` 返回 `200`
-- [ ] A13 `v0.45.10` 前代夹具：宿主绑定目录属主修复割接完成后 `core_key.json` SHA-256 哈希与割接前完全一致
-- [ ] A14 `v0.45.12` 前代夹具：宿主绑定目录属主修复割接完成后 `core_key.json` SHA-256 哈希与割接前完全一致
+- [x] A01 `src/commands/service/mod.rs` 启动服务前对配置数据目录执行实际可写访问探测
+- [x] A02 `src/commands/service/mod.rs` 仅在内核返回 `EACCES` 或 `EPERM` 时 fail-closed 报错退出
+- [x] A03 `src/commands/service/mod.rs` 在写预检拒绝时输出 `chown -R 10001:10001` 修复提示
+- [x] A04 `src/commands/service/mod.rs` 不因所有权 UID 拒绝 `0:10001` 等合法群组可写目录
+- [x] A05 `v0.45.10` 前代夹具：宿主绑定目录设为 `0700`（UID `0:0`）时，重编候选 `KRD29_IMAGE_ID` 退出码非零。
+- [x] A06 `v0.45.10` 前代夹具：宿主绑定目录设为 `0700`（UID `0:0`）时，重编候选 `KRD29_IMAGE_ID` 未命中 `timeout 60` 的 124 超时退出码。
+- [x] A07 `v0.45.12` 前代夹具：宿主绑定目录设为 `0700`（UID `0:0`）时，重编候选 `KRD29_IMAGE_ID` 退出码非零。
+- [x] A08 `v0.45.12` 前代夹具：宿主绑定目录设为 `0700`（UID `0:0`）时，重编候选 `KRD29_IMAGE_ID` 未命中 `timeout 60` 的 124 超时退出码。
+- [x] A09 `v0.45.10` 前代夹具：宿主绑定 `EACCES` 失败日志明确打印 `chown -R 10001:10001`
+- [x] A10 `v0.45.12` 前代夹具：宿主绑定 `EACCES` 失败日志明确打印 `chown -R 10001:10001`
+- [x] A11 `v0.45.10` 前代夹具：对绑定目录执行 `chown -R 10001:10001` 割接后候选 `KRD29_IMAGE_ID` `/readyz` 返回 `200`
+- [x] A12 `v0.45.12` 前代夹具：对绑定目录执行 `chown -R 10001:10001` 割接后候选 `KRD29_IMAGE_ID` `/readyz` 返回 `200`
+- [x] A13 `v0.45.10` 前代夹具：宿主绑定目录属主修复割接完成后 `core_key.json` SHA-256 哈希与割接前完全一致
+- [x] A14 `v0.45.12` 前代夹具：宿主绑定目录属主修复割接完成后 `core_key.json` SHA-256 哈希与割接前完全一致
 
 **Verification:**
 
-- [ ] V01 `build_pin mega2-krd29 KRD29 --build-arg MEGA2_CARGO_FEATURES="" .`，立即将 `KRD29_IMAGE_ID` 写入本卡验证证据。
-- [ ] V02 `pin_controls`：预占标签阻断构建。
-- [ ] V03 `pin_controls`：构建失败不签发 tag 文件。
-- [ ] V04 `pin_controls`：替换 tag/ID 被拒绝。
-- [ ] V05 `pin_controls`：缺失记录被拒绝。
-- [ ] V06 `pin_controls`：记录权限漂移被拒绝。
-- [ ] V07 `pin_controls`：实际镜像漂移被拒绝。
-- [ ] V08 `pin_controls`：拒绝删除已漂移的镜像。
-- [ ] V09 `source .env.test && cargo test -p mega2 --lib commands::service::tests::k8s_readiness_preflight_access_not_uid -- --exact` `(new)`
-- [ ] V10 HOST-REJECT v0.45.10 拒绝进程非零退出。
-- [ ] V11 HOST-REJECT v0.45.10 拒绝进程无超时。
-- [ ] V12 HOST-REJECT v0.45.10 诊断含属主修复命令。
-- [ ] V13 HOST-REJECT v0.45.10 并行轮询受阻候选直至退出，未观察到 200。
-- [ ] V14 HOST-REJECT v0.45.12 拒绝进程非零退出。
-- [ ] V15 HOST-REJECT v0.45.12 拒绝进程无超时。
-- [ ] V16 HOST-REJECT v0.45.12 诊断含属主修复命令。
-- [ ] V17 HOST-REJECT v0.45.12 并行轮询受阻候选直至退出，未观察到 200。
+- [x] V01 `build_pin mega2-krd29 KRD29 --build-arg MEGA2_CARGO_FEATURES="" .`，立即将 `KRD29_IMAGE_ID` 写入本卡验证证据。
+- [x] V02 `pin_controls`：预占标签阻断构建。
+- [x] V03 `pin_controls`：构建失败不签发 tag 文件。
+- [x] V04 `pin_controls`：替换 tag/ID 被拒绝。
+- [x] V05 `pin_controls`：缺失记录被拒绝。
+- [x] V06 `pin_controls`：记录权限漂移被拒绝。
+- [x] V07 `pin_controls`：实际镜像漂移被拒绝。
+- [x] V08 `pin_controls`：拒绝删除已漂移的镜像。
+- [x] V09 `source .env.test && cargo test -p mega2 --lib commands::service::tests::k8s_readiness_preflight_access_not_uid -- --exact` `(new)`
+- [x] V10 HOST-REJECT v0.45.10 拒绝进程非零退出。
+- [x] V11 HOST-REJECT v0.45.10 拒绝进程无超时。
+- [x] V12 HOST-REJECT v0.45.10 诊断含属主修复命令。
+- [x] V13 HOST-REJECT v0.45.10 并行轮询受阻候选直至退出，未观察到 200。
+- [x] V14 HOST-REJECT v0.45.12 拒绝进程非零退出。
+- [x] V15 HOST-REJECT v0.45.12 拒绝进程无超时。
+- [x] V16 HOST-REJECT v0.45.12 诊断含属主修复命令。
+- [x] V17 HOST-REJECT v0.45.12 并行轮询受阻候选直至退出，未观察到 200。
 
 `HOST-REJECT` 共用入口。宿主绑定 `EACCES` 失败诊断控制（先 `CREATE DATABASE` 置 `CREATED_DB=1` 后拉起临时 Redis，`0700` 属它用户后候选在 `timeout 60` 内非零非 `124` 退出并打印 `chown -R 10001:10001`）：
 
@@ -6414,46 +6415,46 @@ test "$observed_ready" = 0
 done
 ```
 
-- [ ] V18 HOST-UPGRADE v0.45.10 旧服务退出后 64 个旧版 Redis 槽均无租约。
-- [ ] V19 HOST-UPGRADE v0.45.10 无历史上界时割接进程返回 1。
-- [ ] V20 HOST-UPGRADE v0.45.10 诊断含 `snowflake_history_bound_required`。
-- [ ] V21 HOST-UPGRADE v0.45.10 拒绝后 Redis 无分配器版本键。
-- [ ] V22 HOST-UPGRADE v0.45.10 有界恢复正常退出。
-- [ ] V23 HOST-UPGRADE v0.45.10 割接返回数据库 ID。
-- [ ] V24 HOST-UPGRADE v0.45.10 该 ID 对应 allocator_version 为 v2。
-- [ ] V25 HOST-UPGRADE v0.45.10 代号是非零规范 UUID。
-- [ ] V26 HOST-UPGRADE v0.45.10 代号与割接回执匹配。
-- [ ] V27 HOST-UPGRADE v0.45.10 同代健康复检正常退出。
-- [ ] V28 HOST-UPGRADE v0.45.10 复检未更换代号。
-- [ ] V29 HOST-UPGRADE v0.45.10 高水位快照至少 66 个字段。
-- [ ] V30 HOST-UPGRADE v0.45.10 复检未更改高水位快照。
-- [ ] V31 HOST-UPGRADE v0.45.10 候选 `/readyz` 为 200。
-- [ ] V32 HOST-UPGRADE v0.45.10 密钥摘要与迁移前相同。
-- [ ] V33 HOST-UPGRADE v0.45.10 新建条目请求成功。
-- [ ] V34 HOST-UPGRADE v0.45.10 新提交集合非空。
-- [ ] V35 HOST-UPGRADE v0.45.10 最早新提交逻辑时间大于审计上界。
-- [ ] V36 HOST-UPGRADE v0.45.10 修复后密钥 UID=10001。
-- [ ] V37 HOST-UPGRADE v0.45.10 修复后密钥权限 600。
-- [ ] V38 HOST-UPGRADE v0.45.12 旧服务退出后 64 个旧版 Redis 槽均无租约。
-- [ ] V39 HOST-UPGRADE v0.45.12 无历史上界时割接进程返回 1。
-- [ ] V40 HOST-UPGRADE v0.45.12 诊断含 `snowflake_history_bound_required`。
-- [ ] V41 HOST-UPGRADE v0.45.12 拒绝后 Redis 无分配器版本键。
-- [ ] V42 HOST-UPGRADE v0.45.12 有界恢复正常退出。
-- [ ] V43 HOST-UPGRADE v0.45.12 割接返回数据库 ID。
-- [ ] V44 HOST-UPGRADE v0.45.12 该 ID 对应 allocator_version 为 v2。
-- [ ] V45 HOST-UPGRADE v0.45.12 代号是非零规范 UUID。
-- [ ] V46 HOST-UPGRADE v0.45.12 代号与割接回执匹配。
-- [ ] V47 HOST-UPGRADE v0.45.12 同代健康复检正常退出。
-- [ ] V48 HOST-UPGRADE v0.45.12 复检未更换代号。
-- [ ] V49 HOST-UPGRADE v0.45.12 高水位快照至少 66 个字段。
-- [ ] V50 HOST-UPGRADE v0.45.12 复检未更改高水位快照。
-- [ ] V51 HOST-UPGRADE v0.45.12 候选 `/readyz` 为 200。
-- [ ] V52 HOST-UPGRADE v0.45.12 密钥摘要与迁移前相同。
-- [ ] V53 HOST-UPGRADE v0.45.12 新建条目请求成功。
-- [ ] V54 HOST-UPGRADE v0.45.12 新提交集合非空。
-- [ ] V55 HOST-UPGRADE v0.45.12 最早新提交逻辑时间大于审计上界。
-- [ ] V56 HOST-UPGRADE v0.45.12 修复后密钥 UID=10001。
-- [ ] V57 HOST-UPGRADE v0.45.12 修复后密钥权限 600。
+- [x] V18 HOST-UPGRADE v0.45.10 旧服务退出后 64 个旧版 Redis 槽均无租约。
+- [x] V19 HOST-UPGRADE v0.45.10 无历史上界时割接进程返回 1。
+- [x] V20 HOST-UPGRADE v0.45.10 诊断含 `snowflake_history_bound_required`。
+- [x] V21 HOST-UPGRADE v0.45.10 拒绝后 Redis 无分配器版本键。
+- [x] V22 HOST-UPGRADE v0.45.10 有界恢复正常退出。
+- [x] V23 HOST-UPGRADE v0.45.10 割接返回数据库 ID。
+- [x] V24 HOST-UPGRADE v0.45.10 该 ID 对应 allocator_version 为 v2。
+- [x] V25 HOST-UPGRADE v0.45.10 代号是非零规范 UUID。
+- [x] V26 HOST-UPGRADE v0.45.10 代号与割接回执匹配。
+- [x] V27 HOST-UPGRADE v0.45.10 同代健康复检正常退出。
+- [x] V28 HOST-UPGRADE v0.45.10 复检未更换代号。
+- [x] V29 HOST-UPGRADE v0.45.10 高水位快照至少 66 个字段。
+- [x] V30 HOST-UPGRADE v0.45.10 复检未更改高水位快照。
+- [x] V31 HOST-UPGRADE v0.45.10 候选 `/readyz` 为 200。
+- [x] V32 HOST-UPGRADE v0.45.10 密钥摘要与迁移前相同。
+- [x] V33 HOST-UPGRADE v0.45.10 新建条目请求成功。
+- [x] V34 HOST-UPGRADE v0.45.10 新提交集合非空。
+- [x] V35 HOST-UPGRADE v0.45.10 最早新提交逻辑时间大于审计上界。
+- [x] V36 HOST-UPGRADE v0.45.10 修复后密钥 UID=10001。
+- [x] V37 HOST-UPGRADE v0.45.10 修复后密钥权限 600。
+- [x] V38 HOST-UPGRADE v0.45.12 旧服务退出后 64 个旧版 Redis 槽均无租约。
+- [x] V39 HOST-UPGRADE v0.45.12 无历史上界时割接进程返回 1。
+- [x] V40 HOST-UPGRADE v0.45.12 诊断含 `snowflake_history_bound_required`。
+- [x] V41 HOST-UPGRADE v0.45.12 拒绝后 Redis 无分配器版本键。
+- [x] V42 HOST-UPGRADE v0.45.12 有界恢复正常退出。
+- [x] V43 HOST-UPGRADE v0.45.12 割接返回数据库 ID。
+- [x] V44 HOST-UPGRADE v0.45.12 该 ID 对应 allocator_version 为 v2。
+- [x] V45 HOST-UPGRADE v0.45.12 代号是非零规范 UUID。
+- [x] V46 HOST-UPGRADE v0.45.12 代号与割接回执匹配。
+- [x] V47 HOST-UPGRADE v0.45.12 同代健康复检正常退出。
+- [x] V48 HOST-UPGRADE v0.45.12 复检未更换代号。
+- [x] V49 HOST-UPGRADE v0.45.12 高水位快照至少 66 个字段。
+- [x] V50 HOST-UPGRADE v0.45.12 复检未更改高水位快照。
+- [x] V51 HOST-UPGRADE v0.45.12 候选 `/readyz` 为 200。
+- [x] V52 HOST-UPGRADE v0.45.12 密钥摘要与迁移前相同。
+- [x] V53 HOST-UPGRADE v0.45.12 新建条目请求成功。
+- [x] V54 HOST-UPGRADE v0.45.12 新提交集合非空。
+- [x] V55 HOST-UPGRADE v0.45.12 最早新提交逻辑时间大于审计上界。
+- [x] V56 HOST-UPGRADE v0.45.12 修复后密钥 UID=10001。
+- [x] V57 HOST-UPGRADE v0.45.12 修复后密钥权限 600。
 
 `HOST-UPGRADE` 共用入口。宿主绑定修复 `chown -R 10001:10001` 与割接后 UID `10001` 启动 `/readyz == 200`（先 `CREATE DATABASE` 置 `CREATED_DB=1` 后拉起临时 Redis，零 `FLUSHDB`）：
 
@@ -34473,6 +34474,14 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-29（2026-12-19 02:16:31 UTC，`CARD_BASE=e2579df669532aa1247b53972624b62624d31948`）。已核对 KRD-58 父链、签名头与末尾 DCO，回填其 SHA。KRD29_IMAGE_ID=sha256:50b89975f41b89fb07c0bf164f70537fc193783ee207105fab069da82d57596c
+EX-02 的 A01–A14、V01–V57 逐项执行，分项通过行排序后与 57 行预期完全相同。空特性构建候选与两前代摘要不同，七项 pin_controls、精确单测通过。Mac 共享目录在不同 UID 下映射属主，实测 0700 仍可写，已弃用该次结果。改在 Docker 宿主 Linux 原生文件系统本次新建、登记标签的专用卷内用 mktemp 建目录，以宿主路径 bind 挂载。UID 10001 对 0:0 0700 写入返回 Permission denied，0:10001 2775 及 10001:10001 0700 均能写删。两代拒绝均退出 1，命中 chown 提示，轮询未见 200。两代割接都核对 64 槽排空、缺历史上界拒绝、受控恢复、同代重验、就绪、密钥摘要、属主与 600 权限，并实际写入新提交验证时间越界。
+执行夹具修正（保留全部判据）。原块的空 path 在 v0.45.10 创建历史对象返回 500，旧服务日志为 Buck Validation。写成 / 后明确返回 400，顶层新建不在允许的 monorepo roots。对应 src/ceres/api_service/mono_api_service/logic.rs 的空路径检查和 src/ceres/pack/path_policy.rs 的根目录策略。两次 POST 均使用现成允许的 /project，文件名和内容不变。后续同源脚本及重验须一并用 /project，读取同一对象的路径相应为 /project/krd-object.txt。未放宽访问策略，未变更冻结的审核原文。Linux 宿主目录创建和回收在专用卷上执行，恢复原属主后删除并复扫。
+共用夹具故障注入。建目录后 PG 查询失败 1，建库丢失响应 92、建库即 TERM 130、临时 Redis 与旧服务创建丢失响应各 93。短任务标签被已停止容器预占时退出 1，原 ID 未变且无创建或删除。新任务启动丢失响应退出 1。已取得拒绝日志后注入删除失败、删除后末次复查失败，各退出 1 且未进入恢复或生成回执。按完整 ID、镜像与标签回收删除失败的本次容器。逐轮哨兵库、资源清单和临时目录复扫通过。升级组正控轮询分别注入 200 后挂起和短响应，各耗尽 60 次、退出 1、无回执。最终释放 PostgreSQL、网络、匿名卷及专用卷，标签残留为零。末次 check_pin 后 drop_pin KRD29，2026-12-19 02:01:14 UTC 标签复扫为空。
+另测 cli::tests 13 和 commands:: 133 全通过，测试容器、匿名卷与网络已清理。fmt、GC-11、ID 守卫、Clippy、两种构建与双语文档链接通过。
+ER-05 初审三项 P2 处置。已按安装器第 3294–3325 行明确双语指南，修复范围限实际挂载目录 $MEGA2_DATA_DIR/mega2 或覆盖值 MEGA2_MEGA2_DATA_DIR。后续同源卡执行沿用上文已登记的夹具修正，即两次创建载荷由 "path":"" 调整为 "path":"/project" 并同步读取地址。其余 HTTP 判据和原始失败传播不变。V01 构建日志起于 2026-12-19 01:34:30 UTC，结束于 01:41:05 UTC。唯一生产文件 src/commands/service/mod.rs 的 mtime、ctime 均为 01:33:54 UTC，初审前及两份指南补充后复核 SHA-256 5246090bcbc79352e2005f10046150aa292c07c5170fb6aebae27d463af0d517 未变。仅补充文档说明，未更改编译输入。
+ER-05 复审两项 P2。A04 依据生产路径仅向内核检查访问权限、无 UID 比较及原生目录探针，V09 不单独证明不同属主，KRD-32 用同一预检在 0:10001 2775 上实启。CLI 初始化日志先于本卡入口，若关闭标准输出且缓存目录也不可写，进程可能在写文件日志时已退出而未显示 chown 提示。官方模板使用标准输出，KRD-32 双语指南注明此限制。 本卡 SHA 由后续提交回填。
+
 KRD-58（2026-12-19 01:32:04 UTC，`CARD_BASE=95f1759652777bdc38754c5de60497f3fc6fcab4`）。已核对 KRD-57 父链、签名头与末尾 DCO，回填其 SHA。四份实际模板逐一读取 Compose 有效镜像、启动命令、具名卷及目标，原镜像和原命令在隔离卷运行，测试用临时回环端口及独立 PG。RDB 哨兵落盘后直接切换被拒，原实例恢复哨兵并在线转换、校验备份。三项 CONFIG GET、真实迁移与割接、首签、初始化、HTTP 就绪和续租、停机、同卷重启保留哨兵和完整高水位、旧代启动及普通确认拒绝、按 64 槽最大上界恢复、原 PG 的新进程首个 ID 逻辑时间严格越界全部通过。以下仅为短期测试域回执，依次为代号、run_id、审计上界 UTC 毫秒、同步 SET 往返和续租窗口单次 EVAL 服务端耗时（含网络的写入样本不等于纯磁盘延迟）。linux-megaui-compose.yml（23bf7e95-41a3-47fa-b6c1-07cd5dedf025 → 07d838ca-4598-4c69-99b3-8a798c56a070，a43d7123b8058fe25b14892b94deb3d051189e13 → feea4cf94020e2d413adb16e238e0f99c5860a21，1797643033763，31.59 ms，291 μs）。linux-storage-only-compose.yml（8129b675-83f4-4d43-b118-e35447208d63 → 3fd50d45-7e63-45e2-ba5d-45f9b2d1c3e0，2483e3bd7d54041ec55dbfd59e2eed2034dceb7f → cc3a221cfe6d582fd7952f2c692e54b198e23148，1797643142324，20.49 ms，417 μs）。macos-orbstack-megaui-compose.yml（d2d2f027-973f-40a8-a31b-816d0b0db07d → 40c2c9c6-1bf9-4e8d-b3b3-42d5d611eb23，3ed786ba7478c3c7c0d2e6172938ab942b960ec6 → 0c5822766daaf5cbb5af26f977488e516c483397，1797643232313，22.76 ms，162 μs）。macos-orbstack-storage-only-compose.yml（27e889b7-53f7-499a-b653-41a1b3a72525 → 795c6f87-63b7-483c-9666-91cfbb8b88c7，ea484583391b8682f83e19df9251003302b81c06 → 8800db0786e7e7b63e987d18912c6a1945ba1e4e，1797643323672，24.93 ms，602 μs）。早期夹具初始化非零，对齐仓内集成测试连接池与运行配置。另一次验收仅按续租写入判断停机时机，停机与租约合并断言失败，未区分两者。加入续租前后 HTTP 就绪实测、分离停机和租约断言，最终整轮 4/4 全部通过。逐份复核容器、具名卷与网络清零。构建、两项安装器自测、12 组安装器回归、双语链接、fmt 与 Clippy 全部通过。
 ER-05 两项 P2。按本计划 ER-04，完整测试归 KRD-17 最终待提交树及 KRD-18 的 C 门，此处不声明 C 通过。按上列模板顺序另以实际命令从空卷启动并检查非 root，逐份在同一回环连接取 100 次同步 SET 往返样本，P50/P99 分别为 22.91/75.22、24.99/69.57、23.82/87.65、25.54/76.39 ms，aof_delayed_fsync 均为 0。重启读回最后值，资源清理通过。此为本机网络与同步写入的合计，EVAL 服务端耗时不含刷盘。KRD-53 继续核对安装器遇到旧卷时的指引，KRD-59 补齐快速开始的卷说明。 本卡 SHA 由后续提交回填。
 
@@ -34877,8 +34886,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-15` | `in-progress` / `locally-accepted` | `101be9a811d5395c61893477ecced2bd41e53827` | PASS (exit=0): checks 5/5; cases 14/14; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:b7c17ea097968a951754cbc1cc1d6c00e69932f6b0903d9c15719a6ba7bca1f3 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-41` | `in-progress` / `locally-accepted` | `a0a68cf80de35fccad5e25f6c61e42dfa2fe8014` | PASS (exit=0): checks 7/7; cases 14/14; checks 2/2; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:60fb282ca8136ab89139c8b03162214b92660e919052482c3603fd91cf47efc1 | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md | 继承 `KRD-17` |
 | `KRD-57` | `in-progress` / `locally-accepted` | `95f1759652777bdc38754c5de60497f3fc6fcab4` | PASS (exit=0): checks 3/3; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:43b72351b39d04efb5cae9be71f5c7b8124a77606993f837dfa0d9a1e8688b6e | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md | 继承 `KRD-17` |
-| `KRD-58` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 4/4; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:7b08e686a6562256f94a94c18f1aef448116d1531aba105ea0e2c212a04b0ca7 | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md | 继承 `KRD-17` |
-| `KRD-29` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-58` | `in-progress` / `locally-accepted` | `e2579df669532aa1247b53972624b62624d31948` | PASS (exit=0): checks 4/4; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:7b08e686a6562256f94a94c18f1aef448116d1531aba105ea0e2c212a04b0ca7 | PASS (exit=0): docs/deployment.zh.md; docs/deployment.md | 继承 `KRD-17` |
+| `KRD-29` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 57/57; tests 1/1; FMT_OK; CLIPPY_OK; BUILD_OK; BUILD_TESTS_OK | PASS (P0=0, P1=0, P2=2): sha256:57f51ea0596d4854be8f267089efb8c460dcc9300c529419edf927aac01edebd | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-32` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-25` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-43` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |

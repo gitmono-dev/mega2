@@ -41,6 +41,43 @@ pub fn cli() -> Command {
         .subcommands(subcommands)
 }
 
+#[cfg(unix)]
+fn preflight_data_dir(path: &std::path::Path) -> MegaResult {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+
+    let Ok(path) = CString::new(path.as_os_str().as_bytes()) else {
+        return Ok(());
+    };
+    // SAFETY: the NUL-terminated path remains live throughout the syscall.
+    let result = unsafe {
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        {
+            libc::faccessat(
+                libc::AT_FDCWD,
+                path.as_ptr(),
+                libc::W_OK | libc::X_OK,
+                libc::AT_EACCESS,
+            )
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            libc::access(path.as_ptr(), libc::W_OK | libc::X_OK)
+        }
+    };
+    // A missing directory can still be created during normal initialization.
+    if result != 0
+        && matches!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EACCES | libc::EPERM)
+        )
+    {
+        return Err(MegaError::Other(
+            "Permission denied on base_dir. For the official container, stop writers, back up the dedicated data directory and run chown -R 10001:10001 <host-data-dir> on the host.".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn forward_shutdown(rx: Option<watch::Receiver<bool>>) -> (CancellationToken, JoinHandle<()>) {
     let shutdown = CancellationToken::new();
     if rx.as_ref().is_some_and(|receiver| *receiver.borrow()) {
@@ -85,6 +122,9 @@ pub(crate) async fn exec(ctx: CommandContext, args: &ArgMatches) -> MegaResult {
             "Unknown service subcommand: {cmd}"
         )));
     }
+
+    #[cfg(unix)]
+    preflight_data_dir(&config.base_dir)?;
 
     let result: MegaResult = async {
         let (shutdown, signal_forwarder) = forward_shutdown(crate::cli::service_sigint_receiver());
@@ -289,6 +329,40 @@ mod tests {
         template::config_init_template,
         testing::{env_lock, isolated_config},
     };
+
+    #[test]
+    #[cfg(unix)]
+    fn k8s_readiness_preflight_access_not_uid() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let root = tempfile::tempdir().unwrap();
+        let dir = root.path().join("data");
+        preflight_data_dir(&dir).unwrap();
+        assert!(!dir.exists());
+        fs::create_dir(&dir).unwrap();
+        for mode in [0o2775, 0o500, 0o700] {
+            fs::set_permissions(&dir, fs::Permissions::from_mode(mode)).unwrap();
+            let check = preflight_data_dir(&dir);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+            // A privileged runner may still be allowed to write to a 0500 directory.
+            let file = dir.join("probe");
+            match fs::File::create_new(&file) {
+                Ok(_) => {
+                    check.unwrap();
+                    fs::remove_file(file).unwrap();
+                }
+                Err(error) => {
+                    assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+                    assert!(
+                        check
+                            .unwrap_err()
+                            .to_string()
+                            .contains("chown -R 10001:10001")
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn k8s_readiness_signal_forwarder_before_context() {

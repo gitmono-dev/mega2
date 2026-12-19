@@ -142,6 +142,10 @@ The [Dockerfile](../Dockerfile) builds with `rust:1.97-bookworm` and runs on `de
 
 The image prepares `/etc/mega2`, `MEGA_BASE_DIR=/var/lib/mega2` and `MEGA_CACHE_DIR=/var/lib/mega2/cache`. Volumes hide the underlying directories. With a read-only root filesystem, mount writable storage at `/tmp` and the data directory and ensure UID 10001 can create the cache. For older root-owned volumes, stop writes, back up and check ownership with the [Linux KRD-25 and OrbStack KRD-27 volume migration steps](plan/plan-20261212-kubernetes-readiness.md). Complete migration before starting the new image.
 
+Before starting HTTP, SSH or both, Linux and macOS check whether the process can write to and traverse the configured `base_dir` (overridable with `MEGA_BASE_DIR`). Only `EACCES` or `EPERM` triggers the permissions diagnostic. A group-writable directory owned by root (for example `0:10001` with mode `2775`) can pass. Missing directories follow normal initialization.
+
+If the official image cannot access a bind mount, stop all writers and take a backup. When using the installer, verify the actual mount source of `/var/lib/mega2`. With `MEGA2_DATA_DIR` set, the dedicated host directory is `$MEGA2_DATA_DIR/mega2`. An explicit `MEGA2_MEGA2_DATA_DIR` takes precedence. Record key checksums and permissions. When ownership needs migration, run `chown -R 10001:10001 <host-data-dir>` on the host, replacing the placeholder with the verified absolute path. Avoid recursive ownership changes on shared parent directories, Secret mounts and unrelated volumes. Verify key contents and private permissions before restarting and checking `/readyz`.
+
 Select a read-only configuration mount using the [configuration precedence rules](configuration.md) and keep the default command. Check the active push policy at `/api/openapi.json`. The value of `.paths["/api/v1/cl/list"]` is `null` for trunk and a non-null object for review. Health probes cannot distinguish these configurations.
 
 Choose the service shape as needed (full CLI surface in `src/commands/mod.rs` and [`AGENTS.md`](../AGENTS.md)):
