@@ -37,7 +37,7 @@ For a local integration build, build the Web, collab and database-init images fr
 
 Run `./deploy-local.sh --self-test-gateway` from the repository to validate the Compose, certificate and binding configuration for both platforms and deployment modes. This offline check requires Docker Compose CLI, Python 3 and OpenSSL. Starting the stack requires a Docker engine.
 
-The installer recognizes storage-only and MegaUI templates by their service lists, including older templates without upgrade jobs. Templates may also include `mega2-data-migrate` and `mega2-snowflake-cutover`. The installer reads the full configuration to generate overrides. Normal startup leaves the `upgrade` cutover job disabled. Use the same project, template and override file for a manual cutover.
+The installer recognizes the service list of an older template, but installation and upgrades require both `mega2-data-migrate` and `mega2-snowflake-cutover`. If either job is missing, the installer stops before removing the existing gateway. Update the template first. The installer explicitly runs the cutover job for a verified fresh database. Only `mega2-snowflake-cutover` belongs to the `upgrade` profile. A normal `docker compose up` skips cutover and waits for `mega2-data-migrate` to succeed before starting `mega2`.
 
 When you customize the mega2 image and data directory, the application and migration job share the image and the `/var/lib/mega2` mount. With Linux host networking, changes to PostgreSQL, Redis or Web ports update the relevant application, initialization, cutover and collaboration authorization URLs while preserving paths. On the OrbStack bridge, services still use internal names and container ports such as `megaui-next:7001`. Published ports are for external access only.
 
@@ -51,6 +51,8 @@ Reinstalling with retained volumes, rotating credentials and rebuilding the appl
 
 For explicit recovery, set `MEGA2_DEPLOY_RECOVER_THROUGH_MS="$THROUGH_MS"` **only for this invocation**. The installer passes it to `--recover-snowflake-through`. Subsequent databases joining this generation also need `MEGA2_DEPLOY_JOIN_GENERATION="$GENERATION"` for `--join-snowflake-generation`. This changes ID allocation state. Verify the receipt and read back existing data. Omit both variables on routine reruns.
 
+A manual cutover outside the installer does not update its receipt. Immediately after bounded recovery, keep all writers and ID issuers stopped. If no IDs have been issued and all slots still match the bound, pass both variables above for this reinstall with the same bound and the new generation to register the receipt. If issuance has resumed, the receipt is uncertain or state has changed, stop writes, repeat the history audit and follow the recovery procedure. For manual commands keep the original project name (`-p`), `--project-directory` and all `-f` files in their original order, including the installer overrides.
+
 ### 2.1 Evaluation stacks (local trial, recommended entry)
 
 The evaluation stack ships in two platform variants; both pull the **official release image from Docker Hub**, `genedna/mega2:latest` (`pull_policy: always`) — no source build. Components: mega2 + Postgres + Redis + RustFS + `rustfs-init` (creates the `mega2` bucket automatically); mega2 initializes the empty Monorepo during service startup, so **no** `service init` bootstrap is needed.
@@ -58,9 +60,11 @@ The evaluation stack ships in two platform variants; both pull the **official re
 - [`macos-orbstack-storage-only-compose.yml`](../macos-orbstack-storage-only-compose.yml) — macOS with OrbStack. Containers reach RustFS at `http://rustfs:9000` through Compose DNS. Presigned download URLs use `http://mega2-rustfs.orb.local:9000`. Verify that this name resolves on the host.
 - [`linux-storage-only-compose.yml`](../linux-storage-only-compose.yml) — Linux Docker. Publishes Postgres/Redis/RustFS on the host loopback and runs mega2 with `network_mode: host`, so `http://127.0.0.1:29000` is reachable from both sides.
 
-The two variants exist because artifact **presigned URLs** carry the object-storage endpoint host in their SigV4 signature: one address must serve both the mega2 process (SDK + presigning) and clients on the host (direct blob download), and each platform provides a different mechanism for that shared name.
+The host in a presigned URL is part of the SigV4 signature. Clients need access to that address and must preserve the host in the link. On OrbStack, the service reads and writes objects over the Compose network and signs URLs for host clients using `mega2-rustfs.orb.local`. On Linux both sides use the same loopback address.
 
 Both files are self-contained — images and named volumes only, with no source build or bind mounts — so no checkout of this repository is needed: download the file of the same name from gitmega.ai and start it from any directory.
+
+Use the startup examples below only for a new evaluation stack. For existing data, follow the [Linux](#linux-volume-migration-and-cutover) or [OrbStack](#orbstack-volume-migration-and-cutover) upgrade steps first. With a standalone template, PostgreSQL initialization may outlast its first health check window. Start it separately with `docker compose -f <file> up -d postgres` and check progress with `ps` and `logs postgres` on the same project. Wait for `healthy` before starting the remaining services. If it stays unhealthy, inspect the logs and keep the volumes.
 
 ```bash
 # Download the file for your platform (no checkout needed), then run docker compose from the same directory
@@ -87,7 +91,13 @@ On `main`, `mono-engine-deploy.yml` tags the Harbor deployment image with the fu
 
 For either Linux stack, run these commands from the original deployment directory. For standalone templates, use the download directory or the installer’s project directory. No checkout is required. Pin `MEGA2_IMAGE` to the release digest and back up the volume, database and Redis before upgrading. For every command reuse the original project name (`-p`), `--project-directory`, all `-f` files in order, including installer overrides, and the same environment. Check the volume name and endpoints locally with `--profile upgrade config` so you do not mistake a new empty volume for the old one. Keep rendered secrets private.
 
-Stop all writers and ID issuers. Follow [Redis AOF](#redis-aof) and [Snowflake ID allocation](#snowflake-id-allocation) to verify persistence and audit ID history. For existing deployments export `MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true` before cutover and startup. In both templates `mega2` and `mega2-snowflake-cutover` require `network_mode: host`. Both services reference `x-mega2-env: &mega2-env` via `*mega2-env` to share PostgreSQL and Redis endpoints and `MEGA_SNOWFLAKE_DOMAIN`. Preserve the original domain identifier and logical database.
+Stop all writers and ID issuers. Follow [Redis AOF](#redis-aof) and [Snowflake ID allocation](#snowflake-id-allocation) to verify persistence and audit ID history. For existing deployments export `MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true` before cutover and startup. In both templates the one-time job `mega2-snowflake-cutover` and the application `mega2` require `network_mode: host`. Both services reference `x-mega2-env: &mega2-env` via `*mega2-env` to share PostgreSQL and Redis endpoints and `MEGA_SNOWFLAKE_DOMAIN`. Preserve the original domain identifier and logical database.
+
+For a fresh database with no history, use the default cutover command. These are the arguments to the image entrypoint. Run the Compose command for your template below.
+
+```text
+service migrate --confirm-snowflake-cutover
+```
 
 `mega2` waits for successful volume migration. Docker can copy initial files from the image into an empty named volume. Existing volumes retain ownership. The offline migration job runs the following command as root and changes only entries owned by UID 0. `chown -h` updates links themselves, preserving ownership of non-root targets. Do not run this command directly on the host. Configure permissions separately for bind mounts and tmpfs.
 
@@ -155,7 +165,13 @@ Compare the database ID and generation in the receipt with Redis. Keep writers o
 
 For either OrbStack stack, run these commands from the original deployment directory. For standalone templates, use the download directory or the installer’s project directory. No checkout is required. Pin `MEGA2_IMAGE` to the release digest and back up the volume, database and Redis before upgrading. For every command reuse the original project name (`-p`), `--project-directory`, all `-f` files in order, including installer overrides, and the same environment. Check the volume name and endpoints locally with `--profile upgrade config` so you do not mistake a new empty volume for the old one. Keep rendered secrets private.
 
-Stop all writers and ID issuers. Follow [Redis AOF](#redis-aof) and [Snowflake ID allocation](#snowflake-id-allocation) to verify persistence and audit ID history. For existing deployments export `MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true` before cutover and startup. `mega2` and `mega2-snowflake-cutover` share the default Compose network and connect to `postgres` and `redis` by service name. Both services reference `x-mega2-env: &mega2-env` via `*mega2-env` to share PostgreSQL and Redis endpoints and `MEGA_SNOWFLAKE_DOMAIN`. Preserve the original domain identifier and logical database.
+Stop all writers and ID issuers. Follow [Redis AOF](#redis-aof) and [Snowflake ID allocation](#snowflake-id-allocation) to verify persistence and audit ID history. For existing deployments export `MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true` before cutover and startup. The one-time job `mega2-snowflake-cutover` must share the Compose network with `postgres` and `redis`. Check the rendered configuration. The job and `mega2` must have the same nonempty set of networks and use service names and container ports for their dependencies. Both services reference `x-mega2-env: &mega2-env` via `*mega2-env` to share PostgreSQL and Redis endpoints and `MEGA_SNOWFLAKE_DOMAIN`. Preserve the original domain identifier and logical database.
+
+For a fresh database with no history, use the default cutover command. These are the arguments to the image entrypoint. Run the Compose command for your template below.
+
+```text
+service migrate --confirm-snowflake-cutover
+```
 
 `mega2` waits for successful volume migration. Docker can copy initial files from the image into an empty named volume. Existing volumes retain ownership. The offline migration job runs the following command as root and changes only entries owned by UID 0. `chown -h` updates links themselves, preserving ownership of non-root targets. Do not run this command directly on the host. Configure permissions separately for bind mounts and tmpfs.
 
@@ -320,7 +336,7 @@ cargo build --release -p mega2   # artifact: target/release/mega2
 
 The [Dockerfile](../Dockerfile) builds with `rust:1.97-bookworm` and runs on `debian:bookworm-slim` as `mega2:mega2` (UID/GID `10001:10001`). The `MEGA2_CARGO_FEATURES` build argument defaults to an empty string. The image declares ports 8000 and 2222 and includes `curl`. The entrypoint is `/usr/local/bin/mega2`. The default command `service http --host 0.0.0.0 -p 8000` starts HTTP only.
 
-The image prepares `/etc/mega2`, `MEGA_BASE_DIR=/var/lib/mega2` and `MEGA_CACHE_DIR=/var/lib/mega2/cache`. Volumes hide the underlying directories. With a read-only root filesystem, mount writable storage at `/tmp` and the data directory and ensure UID 10001 can create the cache. For older root-owned volumes, stop writes, back up and check ownership with the [Linux KRD-25 and OrbStack KRD-27 volume migration steps](plan/plan-20261212-kubernetes-readiness.md). Complete migration before starting the new image.
+The image prepares `/etc/mega2`, `MEGA_BASE_DIR=/var/lib/mega2` and `MEGA_CACHE_DIR=/var/lib/mega2/cache`. Volumes hide the underlying directories. With a read-only root filesystem, mount writable storage at `/tmp` and the data directory and ensure UID 10001 can create the cache. For older root-owned volumes, stop writes, back up and check ownership with the [Linux](#linux-volume-migration-and-cutover) or [OrbStack](#orbstack-volume-migration-and-cutover) volume migration steps. Complete migration before starting the new image.
 
 Before starting HTTP, SSH or both, Linux and macOS check whether the process can write to and traverse the configured `base_dir` (overridable with `MEGA_BASE_DIR`). Only `EACCES` or `EPERM` triggers the permissions diagnostic. A group-writable directory owned by root (for example `0:10001` with mode `2775`) can pass. Missing directories follow normal initialization.
 
@@ -429,7 +445,7 @@ Check that the audit covers each remaining database. Select each configuration i
 mega2 service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS" --join-snowflake-generation "$GENERATION"
 ```
 
-On a single host, verify that `docker compose --profile upgrade config --services` lists `mega2-snowflake-cutover` and that PostgreSQL and Redis are ready. If the service is absent, use the binary procedure only where you can match the application container's normalized database endpoint, Redis address and logical database, current schema and `MEGA_SNOWFLAKE_DOMAIN`. Otherwise stop the cutover. In repository-root Compose templates providing this service, the default command is only for new databases with verified zero issuance history.
+The following commands assume the original project and configuration are selected. For every `docker compose` command, reuse the original `--project-directory`, project name (`-p`), environment and all `-f` files in order, including installer overrides. On a single host, verify that `docker compose --profile upgrade config --services` lists `mega2-snowflake-cutover` and that PostgreSQL and Redis are ready. If the service is absent, use the binary procedure only where you can match the application container's normalized database endpoint, Redis address and logical database, current schema and `MEGA_SNOWFLAKE_DOMAIN`. Otherwise stop the cutover. In repository-root Compose templates providing this service, the default command is only for new databases with verified zero issuance history.
 
 ```bash
 docker compose --profile upgrade run --rm --no-deps mega2-snowflake-cutover
@@ -451,7 +467,7 @@ docker compose --profile upgrade run --rm --no-deps mega2-snowflake-cutover serv
 
 - A `pg_dump` / `pg_restore` into a new database can change the database OID. Restoring in place can preserve it.
 - A pre-PostgreSQL 15 `pg_upgrade` can change the database OID. The [PostgreSQL 15 release notes](https://www.postgresql.org/docs/15/release-15.htm) document the change to preserve database OIDs. Check other fields after the upgrade.
-- Renaming the database changes the actual name and connection path. Check host, port and path when moving endpoints. Even an alias change can affect identity.
+- Renaming the database changes the actual name and connection path. Check host, port and path when moving endpoints. Switching to a host alias that differs after normalization changes `snowflake_db_id` even if it points to the same database.
 - A physical clone can retain catalog data. When independent clusters share Redis and the same endpoint names, set a distinct stable `MEGA_SNOWFLAKE_DOMAIN` for the clone to prevent reuse of source bindings.
 
 Fence, drain and recover the target as above, then join the remaining databases to that generation. Verify every receipt. If a retired digest differs from all active ones, you may use its saved `snowflake_db_id` to run only `DEL mega2:snowflake:allocator_version:<db_id>`. Keep the domain's persistent high-water marks and start the new instances. Before reverting to an old version, drain new processes and revoke the version marker for the database being rolled back. On re-upgrade, isolate old processes again, audit the entire downtime and rollback interval, and recover with a newly verified bound.

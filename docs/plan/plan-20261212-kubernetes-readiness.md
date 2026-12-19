@@ -85,7 +85,7 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-51 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-52 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
@@ -100,6 +100,7 @@
 | `2026-12-17 22:56:59 UTC` | R67 双审修订（`v0.68`） | KRD-31 拆出 KRD-65 配置校验，KRD-61、62 分别拆出 KRD-66、67 命令行。修正交接与发布复核、测试矩阵、依赖、分组、风险、手册及账本。 | KRD-31 → 65，61 → 66，62 → 67 | 双仓计划与五份账本 |
 | `2026-12-17 22:36:15 UTC` | R66 双审修订（`v0.67`） | KRD-31 分拆为自动登记、显式确认、停机恢复、同代加入、操作手册。KRD-17 校验封签后治理链和真实 KUI-12，三方对照原外部摘要。 | KRD-31 → 61..64 | 两计划与五账本，保留已签名成员 |
 | `2026-12-17 22:16:38 UTC` | KRD-56 后 ER-03 复核修订（`v0.66`） | KRD-31 同一命令的参数与配置传递补入分发文件，核对已封签 KUI-28 之后的纯计划签名续接。 | 60 + 37 卡不变 | 双仓 M0 和五份账本 |
+| `2026-12-19 11:55:59 UTC` | KRD-52 本地验收 | Linux/OrbStack 四模板割接与 `&mega2-env` 锚点双语部署文档同步。 | KRD-52 | 实施证据、状态与索引 |
 | `2026-12-19 11:39:05 UTC` | KRD-51 本地验收 | `macos-orbstack-storage-only-compose.yml` 渲染网络与 env 静态奇偶门。 | KRD-51 | 实施证据、状态与索引 |
 | `2026-12-19 11:29:38 UTC` | KRD-50 本地验收 | `macos-orbstack-megaui-compose.yml` 共享渲染网络与 env 静态奇偶门。 | KRD-50 | 实施证据、状态与索引 |
 | `2026-12-19 11:22:20 UTC` | KRD-46 本地验收 | Linux 两份根 Compose `mega2-snowflake-cutover` 静态奇偶门与凭证脱敏。 | KRD-46 | 实施证据、状态与索引 |
@@ -10614,7 +10615,7 @@ PY
 
 **Task type:** `docs`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** **自 `KRD-51` 拆出（`v0.21` 进一步闭环 `M20-03`、`M20-P2-1` 与 `N-3`，全面覆盖 `M10-01`..`M20-03`、`M20-P2-1` 与 `N-2`..`N-5`）。** 成对更新 [`docs/deployment.md`](../deployment.md) 与 [`docs/deployment.zh.md`](../deployment.zh.md)，严格记录 `KRD-46`/`KRD-50`/`KRD-51` 的四模板割接约定：① 明确 `mega2-snowflake-cutover` 一次性割接服务与 Linux 模板下必须与 `mega2` 同设 `network_mode: host`，解析器先行剥除围栏外 HTML 注释（`_cdt_strip_unfenced_comments`）并按 CommonMark `0..3` 空格动态围栏长度跟踪与 Markdown 标题层级栈，严格绑定 `mega2-snowflake-cutover`/`postgres`/`redis` 服务标识边界（拒 `-helper`/`-exporter` 派生服务名），仅在纯 Linux 章节放行肯定 `host` 设置而拒收历史弱化与 OrbStack `host` 规定；② 明确展示并用文字解释 `x-mega2-env: &mega2-env` 锚点定义及 `<<: *mega2-env` / `*mega2-env` 锚点复用；③ 明确说明在 macOS OrbStack 下不设 `network_mode` 而令 `mega2-snowflake-cutover` 与 `mega2`、`postgres` 及 `redis` 同处共享渲染网络：拼接软换行段落并在子句检查前剥内联强调/链接（`M18-P2-1`），扩展 `host_neg_phrase_re` 对 `plus`/`同时` 及 `[`/`（`/`「` 并列否定的前瞻，兼容中文模态助动词（`必须`/`须`/`需`/`需要`/`要`/`应`/`一律`）与名词前空格（`M18-P2-2`），并拒 `In Linux only`/`仅在 Linux 上` 与 HTML 注释隐藏正句（`M18-04`/`N-5`）；④ VER1/VER2 分别严格核验英/中部署文档（零 Python `assert`），VER3/VER4/VER5/VER6 执行双语正负控（`VER6` 新增 `M18-04`/`M18-P2-1..2`/`N-5` 全套正负控）。 四个模板各自实施割接服务并先行核对 upgrade profile，网络与端点一致性分别归 `KRD-46`、`KRD-50`、`KRD-51`。本卡只读核对每份模板的共享锚点和默认命令与双语说明分别一致。两篇文档都以独立行 `service migrate --confirm-snowflake-cutover` 展示仅限新库的默认命令，旧库仍须使用已绑定上界的显式参数。 入门与配方四篇指南及 Linux 持久化验证归 KRD-59。
 
@@ -10628,30 +10629,30 @@ PY
 
 **Acceptance criteria:**
 
-- [ ] [`docs/deployment.md`](../deployment.md) 在 Linux 割接说明中要求 `mega2-snowflake-cutover` 设置 `network_mode: host`
-- [ ] [`docs/deployment.md`](../deployment.md) 在割接说明中明确记录 `x-mega2-env: &mega2-env` 锚点定义
-- [ ] [`docs/deployment.md`](../deployment.md) 在割接说明中明确记录 `*mega2-env` 共享锚点引用
-- [ ] [`docs/deployment.md`](../deployment.md) 在 OrbStack 割接说明中要求 `mega2-snowflake-cutover` 与 `postgres` 共享渲染网络
-- [ ] [`docs/deployment.md`](../deployment.md) 在 OrbStack 割接说明中要求 `mega2-snowflake-cutover` 与 `redis` 共享渲染网络
-- [ ] [`docs/deployment.zh.md`](../deployment.zh.md) 在 Linux 割接说明中要求 `mega2-snowflake-cutover` 设置 `network_mode: host`
-- [ ] [`docs/deployment.zh.md`](../deployment.zh.md) 在割接说明中明确记录 `x-mega2-env: &mega2-env` 锚点定义
-- [ ] [`docs/deployment.zh.md`](../deployment.zh.md) 在割接说明中明确记录 `*mega2-env` 共享锚点引用
-- [ ] [`docs/deployment.zh.md`](../deployment.zh.md) 在 OrbStack 割接说明中要求 `mega2-snowflake-cutover` 与 `postgres` 共享渲染网络
-- [ ] [`docs/deployment.zh.md`](../deployment.zh.md) 在 OrbStack 割接说明中要求 `mega2-snowflake-cutover` 与 `redis` 共享渲染网络
-- [ ] `linux-megaui-compose.yml` 的割接共享锚点复用关系与双语部署说明一致
-- [ ] `linux-megaui-compose.yml` 的割接默认命令与双语部署说明给出的新库命令一致
-- [ ] `linux-storage-only-compose.yml` 的割接共享锚点复用关系与双语部署说明一致
-- [ ] `linux-storage-only-compose.yml` 的割接默认命令与双语部署说明给出的新库命令一致
-- [ ] `macos-orbstack-megaui-compose.yml` 的割接共享锚点复用关系与双语部署说明一致
-- [ ] `macos-orbstack-megaui-compose.yml` 的割接默认命令与双语部署说明给出的新库命令一致
-- [ ] `macos-orbstack-storage-only-compose.yml` 的割接共享锚点复用关系与双语部署说明一致
-- [ ] `macos-orbstack-storage-only-compose.yml` 的割接默认命令与双语部署说明给出的新库命令一致
+- [x] [`docs/deployment.md`](../deployment.md) 在 Linux 割接说明中要求 `mega2-snowflake-cutover` 设置 `network_mode: host`
+- [x] [`docs/deployment.md`](../deployment.md) 在割接说明中明确记录 `x-mega2-env: &mega2-env` 锚点定义
+- [x] [`docs/deployment.md`](../deployment.md) 在割接说明中明确记录 `*mega2-env` 共享锚点引用
+- [x] [`docs/deployment.md`](../deployment.md) 在 OrbStack 割接说明中要求 `mega2-snowflake-cutover` 与 `postgres` 共享渲染网络
+- [x] [`docs/deployment.md`](../deployment.md) 在 OrbStack 割接说明中要求 `mega2-snowflake-cutover` 与 `redis` 共享渲染网络
+- [x] [`docs/deployment.zh.md`](../deployment.zh.md) 在 Linux 割接说明中要求 `mega2-snowflake-cutover` 设置 `network_mode: host`
+- [x] [`docs/deployment.zh.md`](../deployment.zh.md) 在割接说明中明确记录 `x-mega2-env: &mega2-env` 锚点定义
+- [x] [`docs/deployment.zh.md`](../deployment.zh.md) 在割接说明中明确记录 `*mega2-env` 共享锚点引用
+- [x] [`docs/deployment.zh.md`](../deployment.zh.md) 在 OrbStack 割接说明中要求 `mega2-snowflake-cutover` 与 `postgres` 共享渲染网络
+- [x] [`docs/deployment.zh.md`](../deployment.zh.md) 在 OrbStack 割接说明中要求 `mega2-snowflake-cutover` 与 `redis` 共享渲染网络
+- [x] `linux-megaui-compose.yml` 的割接共享锚点复用关系与双语部署说明一致
+- [x] `linux-megaui-compose.yml` 的割接默认命令与双语部署说明给出的新库命令一致
+- [x] `linux-storage-only-compose.yml` 的割接共享锚点复用关系与双语部署说明一致
+- [x] `linux-storage-only-compose.yml` 的割接默认命令与双语部署说明给出的新库命令一致
+- [x] `macos-orbstack-megaui-compose.yml` 的割接共享锚点复用关系与双语部署说明一致
+- [x] `macos-orbstack-megaui-compose.yml` 的割接默认命令与双语部署说明给出的新库命令一致
+- [x] `macos-orbstack-storage-only-compose.yml` 的割接共享锚点复用关系与双语部署说明一致
+- [x] `macos-orbstack-storage-only-compose.yml` 的割接默认命令与双语部署说明给出的新库命令一致
 
 
 
 **Verification:**
 
-- [ ] 核对 [`docs/deployment.md`](../deployment.md) 完整记录 `mega2-snowflake-cutover`、Linux `network_mode: host`、`x-mega2-env: &mega2-env`/`*mega2-env` 锚点及 OrbStack 共享 `postgres`/`redis` 网络说明：
+- [x] 核对 [`docs/deployment.md`](../deployment.md) 完整记录 `mega2-snowflake-cutover`、Linux `network_mode: host`、`x-mega2-env: &mega2-env`/`*mega2-env` 锚点及 OrbStack 共享 `postgres`/`redis` 网络说明：
 
 ```bash
 set -euo pipefail
@@ -11371,7 +11372,7 @@ print("KRD52_DEPLOY_DOC_EN_OK")
 PY
 ```
 
-- [ ] 核对 [`docs/deployment.zh.md`](../deployment.zh.md) 成对记录 `mega2-snowflake-cutover`、Linux `network_mode: host`、`x-mega2-env: &mega2-env`/`*mega2-env` 锚点及 OrbStack 共享 `postgres`/`redis` 网络说明：
+- [x] 核对 [`docs/deployment.zh.md`](../deployment.zh.md) 成对记录 `mega2-snowflake-cutover`、Linux `network_mode: host`、`x-mega2-env: &mega2-env`/`*mega2-env` 锚点及 OrbStack 共享 `postgres`/`redis` 网络说明：
 
 ```bash
 set -euo pipefail
@@ -12091,7 +12092,7 @@ print("KRD52_DEPLOY_DOC_ZH_OK")
 PY
 ```
 
-- [ ] 负控（`M10-03` 缺共享锚点）：对「只含 `MEGA_DATABASE__DB_URL` 而无 `x-mega2-env: &mega2-env`/`*mega2-env` 锚点」的临时英文与中文文档副本，两项核验必须均拒绝：
+- [x] 负控（`M10-03` 缺共享锚点）：对「只含 `MEGA_DATABASE__DB_URL` 而无 `x-mega2-env: &mega2-env`/`*mega2-env` 锚点」的临时英文与中文文档副本，两项核验必须均拒绝：
 
 ```bash
 set -euo pipefail
@@ -12827,7 +12828,7 @@ print("KRD52_NEG_NO_ANCHOR_OK")
 PY
 ```
 
-- [ ] 负控（`M10-03` 缺 OrbStack 存储网络路径）：对「仅孤立出现 `OrbStack` 字样而未说明 `mega2-snowflake-cutover` 与 `postgres`/`redis` 共享网络」的临时英文与中文文档副本，两项核验必须均拒绝：
+- [x] 负控（`M10-03` 缺 OrbStack 存储网络路径）：对「仅孤立出现 `OrbStack` 字样而未说明 `mega2-snowflake-cutover` 与 `postgres`/`redis` 共享网络」的临时英文与中文文档副本，两项核验必须均拒绝：
 
 ```bash
 set -euo pipefail
@@ -13575,7 +13576,7 @@ print("KRD52_NEG_NO_ORBSTACK_NET_OK")
 PY
 ```
 
-- [ ] 负控（`M11-02` OrbStack 误放行 Linux `network_mode: host` 与散落 `networks` 词）：对「含锚点定义与复用，但无 Linux 章节且在 OrbStack 章节给 `mega2-snowflake-cutover` 配置 `network_mode: host`、仅散落 `postgres`/`redis`/`networks` 单词」的中英文文档副本，两项核验必须均拒绝：
+- [x] 负控（`M11-02` OrbStack 误放行 Linux `network_mode: host` 与散落 `networks` 词）：对「含锚点定义与复用，但无 Linux 章节且在 OrbStack 章节给 `mega2-snowflake-cutover` 配置 `network_mode: host`、仅散落 `postgres`/`redis`/`networks` 单词」的中英文文档副本，两项核验必须均拒绝：
 
 ```bash
 set -euo pipefail
@@ -14321,7 +14322,7 @@ print("KRD52_NEG_WRONG_PLATFORM_OK")
 PY
 ```
 
-- [ ] 负控与正控对照（`M12-01`/`M13-01`/`N-D`/`M14-01`/`M14-P2-1` OrbStack 否定/排除共享网络、跨分句/双否定 `host` 与孤立网络）：对「否定/排除共享网络」「中英文全子句否定（不共享/不与/无法与/cannot/isn't on/won't share 等）」「前分句否定后分句启用 `network_mode: host`」「双否定启用 `host`」「孤立 `cutover separate network`」负控副本核验均须拒绝，并对合法 `Without`/`omits`/`必须不设`/`不得设置 network_mode: host` 中英文正控副本均放行：
+- [x] 负控与正控对照（`M12-01`/`M13-01`/`N-D`/`M14-01`/`M14-P2-1` OrbStack 否定/排除共享网络、跨分句/双否定 `host` 与孤立网络）：对「否定/排除共享网络」「中英文全子句否定（不共享/不与/无法与/cannot/isn't on/won't share 等）」「前分句否定后分句启用 `network_mode: host`」「双否定启用 `host`」「孤立 `cutover separate network`」负控副本核验均须拒绝，并对合法 `Without`/`omits`/`必须不设`/`不得设置 network_mode: host` 中英文正控副本均放行：
 
 ```bash
 set -euo pipefail
@@ -15198,7 +15199,7 @@ print("KRD52_NEG_NEGATED_ORBSTACK_NET_OK")
 PY
 ```
 
-- [ ] 逐项核对 `macos-orbstack-storage-only-compose.yml` 的锚点共享和默认命令，来源与双语说明须一致（实现卡仅跑至 `SOURCE_OK`，文档卡执行完整命令）。
+- [x] 逐项核对 `macos-orbstack-storage-only-compose.yml` 的锚点共享和默认命令，来源与双语说明须一致（实现卡仅跑至 `SOURCE_OK`，文档卡执行完整命令）。
 
 ```bash
 set -euo pipefail
@@ -15228,7 +15229,7 @@ print("GUIDES_OK",src)
 PY
 ```
 
-- [ ] 逐项核对 `macos-orbstack-megaui-compose.yml` 的锚点共享和默认命令，来源与双语说明须一致（实现卡仅跑至 `SOURCE_OK`，文档卡执行完整命令）。
+- [x] 逐项核对 `macos-orbstack-megaui-compose.yml` 的锚点共享和默认命令，来源与双语说明须一致（实现卡仅跑至 `SOURCE_OK`，文档卡执行完整命令）。
 
 ```bash
 set -euo pipefail
@@ -15258,7 +15259,7 @@ print("GUIDES_OK",src)
 PY
 ```
 
-- [ ] 逐项核对 `linux-storage-only-compose.yml` 的锚点共享和默认命令，来源与双语说明须一致（实现卡仅跑至 `SOURCE_OK`，文档卡执行完整命令）。
+- [x] 逐项核对 `linux-storage-only-compose.yml` 的锚点共享和默认命令，来源与双语说明须一致（实现卡仅跑至 `SOURCE_OK`，文档卡执行完整命令）。
 
 ```bash
 set -euo pipefail
@@ -15288,7 +15289,7 @@ print("GUIDES_OK",src)
 PY
 ```
 
-- [ ] 逐项核对 `linux-megaui-compose.yml` 的锚点共享和默认命令，来源与双语说明须一致（实现卡仅跑至 `SOURCE_OK`，文档卡执行完整命令）。
+- [x] 逐项核对 `linux-megaui-compose.yml` 的锚点共享和默认命令，来源与双语说明须一致（实现卡仅跑至 `SOURCE_OK`，文档卡执行完整命令）。
 
 ```bash
 set -euo pipefail
@@ -15322,10 +15323,10 @@ PY
 
 
 
-- [ ] `check_upgrade_spec linux-storage-only-compose.yml guide docs/deployment.md`
-- [ ] `check_upgrade_spec linux-storage-only-compose.yml guide docs/deployment.zh.md`
-- [ ] `check_upgrade_spec macos-orbstack-storage-only-compose.yml guide docs/deployment.md`
-- [ ] `check_upgrade_spec macos-orbstack-storage-only-compose.yml guide docs/deployment.zh.md`
+- [x] `check_upgrade_spec linux-storage-only-compose.yml guide docs/deployment.md`
+- [x] `check_upgrade_spec linux-storage-only-compose.yml guide docs/deployment.zh.md`
+- [x] `check_upgrade_spec macos-orbstack-storage-only-compose.yml guide docs/deployment.md`
+- [x] `check_upgrade_spec macos-orbstack-storage-only-compose.yml guide docs/deployment.zh.md`
 
 **Dependencies:** `KRD-51`
 
@@ -34487,6 +34488,11 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-52（2026-12-19 11:55:59 UTC，`CARD_BASE=c748981492d4dd1fca3fa73a5592f59a020452e3`）。已核对 KRD-51 父链、签名头与末尾 DCO，回填其 SHA。逐项核对 18 AC 和 14 VER。前两项部署说明原脚本分别得到 KRD52_DEPLOY_DOC_EN_OK 与 KRD52_DEPLOY_DOC_ZH_OK，明确 Linux host、共享环境锚点与引用，OrbStack 必须与 postgres、redis 共享网络。四组文档负控原脚本通过，分别验证缺锚点、缺共享网络、错平台及否定与排除共享网络，含合法表述对照。四模板分别取得 SOURCE_OK 与 GUIDES_OK，核对主服务和一次性任务的共享引用及零历史命令。经校验的 pins.sh 对两个平台分别核对两份指南，四项通过。14 个编号依次比对。文档结构、相对链接、四处平台章节锚点及双仓账本已核验，nightly fmt 和全目标全特性 clippy 通过。
+落实 KRD-53、KRD-27 与 KRD-34 评审处置。两语言同步说明安装器在移除旧网关前拒绝缺任务模板，全新库触发割接，外部恢复后仅可在满足同代条件时以相同上界和代号登记回执，沿用项目及有序覆盖文件。按实际冷启动现象补充分步启动 PG 和保留数据卷的排查方法，预签名主机与容器内 SDK 端点按平台区分，旧卷操作改指向同页升级步骤。无代码或配置改动。
+同时核对 KRD-64 的双语移交。补明所有通用命令的项目、配置前提，统一规范化后不同别名改变身份的措辞，区分常规卷迁移与显式割接。改后全部 14 条原命令及结构与链接检查、fmt、clippy 重新通过。
+Codex 具名处置 ER-05。首审 PASS（P2=2，sha256 db6d986b41fec6ca3d15202b606d225a56136d81ce117d59b0e0fae1d36a0a7f），上述 KRD-64 与任务分派两项均已修改并复审。复审 P2-1 接受第 67 行指引偏保守。保留已有数据先核查的要求。down 后再 up 会重建 Redis 并改变 run_id，即使已割接且保留卷也不能承诺直接重启。健康同代的例行重验与 Redis 重启后的恢复已有明确区分，KRD-59 将在快速开始和操作示例区分首次启动、仅应用重启及全栈重建。 本卡 SHA 由后续提交回填。
+
 KRD-51（2026-12-19 11:39:05 UTC，`CARD_BASE=0a06ecee60da0fed5dfa4cb1225b0d18cd6781c1`）。已核对 KRD-50 父链、签名头与末尾 DCO，回填其 SHA。OrbStack 纯存储 只读审计，不起容器。Compose v5.5.0 渲染和 JSON 解析 81.3 毫秒。校验并加载 pins.sh，COMPOSE_DISABLE_ENV_FILE=1，外部未设置发号域和显式设置 contract-probe 各跑原脚本，分别约 119 和 118 毫秒。核验未设置时双方键值为空字符串、显式时域值一致。每轮逐项输出与 VER 18 行名称和顺序完全一致，PASS 行 SHA-256 均为 848c0a27628f40c5f2b3e9324eadd93de36147daad91881e6cbfd44a6b4e83cd。两枚标志 KRD_ORB_DISJOINT_NET_REJECTED_OK 与 KRD_PARITY_OK:orbstack 齐全，stderr 为空。
 18 AC 覆盖两者均未配置 network_mode、网络非空且相等、与 postgres 和 redis 各有交集、两种 URL 非空相等及域一致。内存负控逐个替换割接网络、DB 和 Redis 地址，孤网在集合判据拒绝，错配返回对应字段与脱敏标识，无凭据哨兵泄漏。范围为渲染配置及验收器本身。nightly fmt 和全目标全特性 clippy 通过。提交前结构与链接门逐项核验账本、证据、路径、链接、定位与 Libra 状态，限三份计划文档。
 使用 macos-orbstack-storage-only-compose.yml，测试脚本与 KRD-50 唯一区别为输入文件，故同名结果摘要相同。按 KRD-50 评审补验原核验器，保留应用和割接网络相同，独立移走 postgres 和 redis，精确命中各自的交集拒绝。两服务均无域键通过，只有主服务配置域时拒绝。DB 与 Redis 各自只改割接值，含特殊字符时诊断固定，整值脱敏且不解析 URL。
@@ -35000,8 +35006,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-34` | `in-progress` / `locally-accepted` | `3223ba8547185165adcb0b7b7683503453b48060` | PASS (exit=0): checks 76/76; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=4): sha256:27c92b6863c19112ab263c477dc1b7d0836cacc0ea46708a78d614aef365c350 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-46` | `in-progress` / `locally-accepted` | `a60115f2dd9ba3d21a5f515e613147cc587d1427` | PASS (exit=0): checks 20/20; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:573f14ccd78ca13cec8e670d0c195f7901ee1984b355db212067663aa4446b29 | `N/A` | 继承 `KRD-17` |
 | `KRD-50` | `in-progress` / `locally-accepted` | `0a06ecee60da0fed5dfa4cb1225b0d18cd6781c1` | PASS (exit=0): checks 18/18; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:986c9072c244b2f53a720c325efed0346ea66fc9ddb061e855d264803b88ac45 | `N/A` | 继承 `KRD-17` |
-| `KRD-51` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 18/18; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:a145bd00781f6bca61663c038533e5716a4291e4e7e966eb54f4f0da01301aae | `N/A` | 继承 `KRD-17` |
-| `KRD-52` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-51` | `in-progress` / `locally-accepted` | `c748981492d4dd1fca3fa73a5592f59a020452e3` | PASS (exit=0): checks 18/18; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:a145bd00781f6bca61663c038533e5716a4291e4e7e966eb54f4f0da01301aae | `N/A` | 继承 `KRD-17` |
+| `KRD-52` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 14/14; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=1): sha256:45af779f3a06a6e183037b287ad726c0ef83a12084e13648cc00858d0ef2daa8 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
 | `KRD-59` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-19` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-44` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |

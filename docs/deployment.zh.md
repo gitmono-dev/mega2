@@ -37,7 +37,7 @@ mega2 是面向 Agent 的第二代 Mega 引擎，其 Monorepo 服务是核心能
 
 在仓库根目录执行 `./deploy-local.sh --self-test-gateway` 可以离线验证两种系统和两种部署模式的 Compose、证书和端口配置。此检查需要 Docker Compose CLI、Python 3 和 OpenSSL。真实启动还需要可用的 Docker 引擎。
 
-安装器根据服务清单识别 storage-only 和 MegaUI 模板，兼容不含升级任务的旧版。模板可增加 `mega2-data-migrate` 和 `mega2-snowflake-cutover`。安装器读取完整配置来生成覆盖文件，普通启动不会启用 `upgrade` 割接任务。手动割接时请使用同一项目、模板和覆盖文件。
+安装器可以识别旧模板的服务清单，但安装和升级要求模板同时提供 `mega2-data-migrate` 和 `mega2-snowflake-cutover`。缺少任一任务时，向导会在移除原网关前停止。请先更新模板。向导会为确认全新的数据库显式运行割接任务。只有 `mega2-snowflake-cutover` 属于 `upgrade` 配置组。普通的 `docker compose up` 不会自动割接。它会先运行 `mega2-data-migrate`，成功后才启动 `mega2`。
 
 自定义 mega2 镜像和数据目录时，应用与迁移任务共用镜像及 `/var/lib/mega2` 挂载。Linux 主机网络下，修改 PostgreSQL、Redis 或 Web 端口会同步更新相应的应用、初始化、割接和协作鉴权地址，并保留 URL 路径。OrbStack 桥接网络内仍使用服务名和容器端口，例如 `megaui-next:7001`，宿主机端口仅用于外部访问。
 
@@ -51,6 +51,8 @@ mega2 是面向 Agent 的第二代 Mega 引擎，其 Monorepo 服务是核心能
 
 需要显式恢复时，**仅为本次安装进程**设置 `MEGA2_DEPLOY_RECOVER_THROUGH_MS="$THROUGH_MS"`。向导将这个值传给 `--recover-snowflake-through`。同代后续库还须同时设置 `MEGA2_DEPLOY_JOIN_GENERATION="$GENERATION"`，传给 `--join-snowflake-generation`。这会修改发号状态。核对回执和读回结果后，常规重跑不要再次传入恢复参数。
 
+在安装器外手动割接不会更新安装器的回执。如果刚以受审上界恢复且仍未发号，在所有写入和发号进程保持停止、所有槽仍在该上界时，可为本次重装同时传入上述两个变量，沿用相同上界和新代号登记回执。若已发号、回执不明或状态发生变化，请重新停写并审计历史，按恢复流程处理。手动执行时保留原项目名 `-p`、`--project-directory` 以及按原顺序排列的全部 `-f` 文件，包括安装器生成的覆盖文件。
+
 ### 2.1 评估栈（本机试用，推荐入口）
 
 评估栈按平台提供两个变体；两者都从 **Docker Hub 拉取正式发布镜像** `genedna/mega2:latest`（`pull_policy: always`），不构建源码。组件：mega2 + Postgres + Redis + RustFS + `rustfs-init`（自动建 `mega2` 桶）；mega2 在服务启动时自动初始化空 Monorepo，**不需要** `service init` bootstrap。
@@ -58,9 +60,11 @@ mega2 是面向 Agent 的第二代 Mega 引擎，其 Monorepo 服务是核心能
 - [`macos-orbstack-storage-only-compose.yml`](../macos-orbstack-storage-only-compose.yml)——macOS + OrbStack。容器通过 Compose 服务名 `http://rustfs:9000` 访问 RustFS。宿主机下载使用的预签名 URL 保留 `http://mega2-rustfs.orb.local:9000`，请确认宿主机能解析该名称。
 - [`linux-storage-only-compose.yml`](../linux-storage-only-compose.yml)——Linux Docker。把 Postgres/Redis/RustFS 发布到宿主机回环，并让 mega2 以 `network_mode: host` 运行，使 `http://127.0.0.1:29000` 对两侧都可达。
 
-之所以分两个变体，是因为 artifact **预签名 URL** 的 host 参与 SigV4 签名：同一个地址必须同时服务 mega2 进程（SDK + 签名）与宿主机客户端（直连下载 blob），而两个平台提供这一共享名称的机制不同。
+预签名 URL 的主机名参与 SigV4 签名。客户端必须能访问签名中的地址，收到链接后请勿替换主机名。OrbStack 上，服务端通过 Compose 网络读写对象，为宿主机客户端生成带 `mega2-rustfs.orb.local` 的签名链接。Linux 上两端使用同一个回环地址。
 
 两个文件都自成一体：只引用镜像与具名卷，没有源码构建或绑定挂载，所以不需要检出本仓库——从 gitmega.ai 下载同名文件，在任意目录即可启动。
+
+以下启动示例仅适用于全新试用环境。已有数据时先按 [Linux](#linux-卷迁移与割接) 或 [OrbStack](#orbstack-卷迁移与割接) 的步骤升级。直接使用模板时，若 PostgreSQL 首次初始化超过健康检查窗口，可先执行 `docker compose -f <文件> up -d postgres`，用 `ps` 和 `logs postgres` 核对初始化进度。等该服务变为 `healthy` 后再启动其余服务。若持续不健康，先排查日志并保留数据卷。
 
 ```bash
 # 按平台下载（无需检出本仓库），之后在同一目录运行 docker compose
@@ -87,7 +91,13 @@ docker compose -f <文件> down      # 具名卷保留数据；down -v 清空
 
 以下示例适用于 Linux MegaUI 栈和纯存储栈。请在原栈的启动目录执行。使用独立下载的模板时，进入原下载目录或安装器的项目目录，无需检出仓库。升级前固定 `MEGA2_IMAGE` 的发布摘要，备份数据卷、数据库和 Redis。每条命令都要沿用原栈的项目名 `-p`、`--project-directory`、按原顺序排列的全部 `-f` 文件和环境变量，安装向导生成的覆盖文件也要带上。先用 `--profile upgrade config` 在本机核对卷名与端点，避免把新建的空卷误当作旧数据。不要公开渲染后的密钥。
 
-停止所有写入和发号进程，按 [Redis AOF](#redis-aof) 和 [Snowflake 发号进程](#snowflake-发号进程) 完成持久化检查与历史审计。存量环境须在割接和启动前导出 `MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true`。两份模板中的 `mega2` 和 `mega2-snowflake-cutover` 都必须使用 `network_mode: host`。两服务通过 `*mega2-env` 引用 `x-mega2-env: &mega2-env`，共享 PostgreSQL 与 Redis 端点和 `MEGA_SNOWFLAKE_DOMAIN`。保留原域名标识和逻辑库。
+停止所有写入和发号进程，按 [Redis AOF](#redis-aof) 和 [Snowflake 发号进程](#snowflake-发号进程) 完成持久化检查与历史审计。存量环境须在割接和启动前导出 `MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true`。两份模板中的一次性割接服务 `mega2-snowflake-cutover` 和主服务 `mega2` 都必须使用 `network_mode: host`。两服务通过 `*mega2-env` 引用 `x-mega2-env: &mega2-env`，共享 PostgreSQL 与 Redis 端点和 `MEGA_SNOWFLAKE_DOMAIN`。保留原域名标识和逻辑库。
+
+全新零历史库使用割接服务的默认命令。以下是传给镜像入口的参数。实际运行时请使用下方对应模板的 Compose 命令。
+
+```text
+service migrate --confirm-snowflake-cutover
+```
 
 `mega2` 启动前会等待卷迁移成功。空命名卷可从镜像复制初始文件，已有卷保留原属主。迁移任务以 root 离线执行下列命令，只更改 UID 为 0 的条目。`chown -h` 更改链接本身，保留非 root 目标的属主。请勿在宿主机上直接执行这条命令。绑定挂载和 tmpfs 需单独配置权限。
 
@@ -155,7 +165,13 @@ docker compose -f linux-storage-only-compose.yml --profile upgrade run --rm --no
 
 以下示例适用于 OrbStack MegaUI 栈和纯存储栈。请在原栈的启动目录执行。使用独立下载的模板时，进入原下载目录或安装器的项目目录，无需检出仓库。升级前固定 `MEGA2_IMAGE` 的发布摘要，备份数据卷、数据库和 Redis。每条命令都要沿用原栈的项目名 `-p`、`--project-directory`、按原顺序排列的全部 `-f` 文件和环境变量，安装向导生成的覆盖文件也要带上。先用 `--profile upgrade config` 在本机核对卷名与端点，避免把新建的空卷误当作旧数据。不要公开渲染后的密钥。
 
-停止所有写入和发号进程，按 [Redis AOF](#redis-aof) 和 [Snowflake 发号进程](#snowflake-发号进程) 完成持久化检查与历史审计。存量环境须在割接和启动前导出 `MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true`。`mega2` 和 `mega2-snowflake-cutover` 使用同一个 Compose 默认网络，通过服务名 `postgres` 和 `redis` 访问依赖。两服务通过 `*mega2-env` 引用 `x-mega2-env: &mega2-env`，共享 PostgreSQL 与 Redis 端点和 `MEGA_SNOWFLAKE_DOMAIN`。保留原域名标识和逻辑库。
+停止所有写入和发号进程，按 [Redis AOF](#redis-aof) 和 [Snowflake 发号进程](#snowflake-发号进程) 完成持久化检查与历史审计。存量环境须在割接和启动前导出 `MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true`。一次性割接服务 `mega2-snowflake-cutover` 必须与 `postgres` 和 `redis` 共享 Compose 网络。请核对渲染结果，确保割接服务与 `mega2` 的网络集合相同且非空，均通过服务名和容器端口访问依赖。两服务通过 `*mega2-env` 引用 `x-mega2-env: &mega2-env`，共享 PostgreSQL 与 Redis 端点和 `MEGA_SNOWFLAKE_DOMAIN`。保留原域名标识和逻辑库。
+
+全新零历史库使用割接服务的默认命令。以下是传给镜像入口的参数。实际运行时请使用下方对应模板的 Compose 命令。
+
+```text
+service migrate --confirm-snowflake-cutover
+```
 
 `mega2` 启动前会等待卷迁移成功。空命名卷可从镜像复制初始文件，已有卷保留原属主。迁移任务以 root 离线执行下列命令，只更改 UID 为 0 的条目。`chown -h` 更改链接本身，保留非 root 目标的属主。请勿在宿主机上直接执行这条命令。绑定挂载和 tmpfs 需单独配置权限。
 
@@ -320,7 +336,7 @@ cargo build --release -p mega2   # 产物 target/release/mega2
 
 [Dockerfile](../Dockerfile) 使用 `rust:1.97-bookworm` 构建，在 `debian:bookworm-slim` 中以 `mega2:mega2`（UID/GID `10001:10001`）运行。`MEGA2_CARGO_FEATURES` 构建参数默认为空。镜像声明端口 8000 和 2222，保留 `curl`。入口为 `/usr/local/bin/mega2`，默认命令 `service http --host 0.0.0.0 -p 8000` 只启动 HTTP。
 
-镜像预建 `/etc/mega2`、`MEGA_BASE_DIR=/var/lib/mega2` 和 `MEGA_CACHE_DIR=/var/lib/mega2/cache`。挂载卷会遮盖镜像中的目录。只读根文件系统需为 `/tmp` 和数据目录提供可写挂载，并确保 UID 10001 可创建缓存。旧 root 卷先停写、备份，再按 [Linux 的 KRD-25 和 OrbStack 的 KRD-27 卷迁移步骤](plan/plan-20261212-kubernetes-readiness.md)核验属主。未完成迁移前不要启动新镜像。
+镜像预建 `/etc/mega2`、`MEGA_BASE_DIR=/var/lib/mega2` 和 `MEGA_CACHE_DIR=/var/lib/mega2/cache`。挂载卷会遮盖镜像中的目录。只读根文件系统需为 `/tmp` 和数据目录提供可写挂载，并确保 UID 10001 可创建缓存。旧 root 卷先停写、备份，再按 [Linux](#linux-卷迁移与割接) 或 [OrbStack](#orbstack-卷迁移与割接) 的卷迁移步骤核验属主。未完成迁移前不要启动新镜像。
 
 启动 HTTP、SSH 或组合服务时，Linux 和 macOS 会先检查当前进程能否在配置的 `base_dir`（可用 `MEGA_BASE_DIR` 覆盖）内写入和遍历。只有 `EACCES` 或 `EPERM` 会触发权限提示。属主为 root 且组可写的目录（例如 `0:10001`、模式 `2775`）也可以通过。目录尚不存在时仍走正常的初始化流程。
 
@@ -429,7 +445,7 @@ mega2 service migrate --confirm-snowflake-cutover --recover-snowflake-through "$
 mega2 service migrate --confirm-snowflake-cutover --recover-snowflake-through "$THROUGH_MS" --join-snowflake-generation "$GENERATION"
 ```
 
-单机先核对 `docker compose --profile upgrade config --services` 列出 `mega2-snowflake-cutover`，数据库与 Redis 必须已就绪。若模板缺少该服务，仅在能复用应用容器的规范数据库端点、Redis 地址和逻辑库、当前 schema 及 `MEGA_SNOWFLAKE_DOMAIN` 的环境中使用二进制流程，否则停止割接。提供该服务的仓库根目录 Compose 模板中，默认命令仅用于已证明零历史的新库。
+以下命令假定已选中原项目和相同的配置。每条 `docker compose` 命令都要沿用原来的 `--project-directory`、项目名 `-p`、环境变量和按原顺序排列的全部 `-f` 文件，包括安装器覆盖文件。单机先核对 `docker compose --profile upgrade config --services` 列出 `mega2-snowflake-cutover`，数据库与 Redis 必须已就绪。若模板缺少该服务，仅在能复用应用容器的规范数据库端点、Redis 地址和逻辑库、当前 schema 及 `MEGA_SNOWFLAKE_DOMAIN` 的环境中使用二进制流程，否则停止割接。提供该服务的仓库根目录 Compose 模板中，默认命令仅用于已证明零历史的新库。
 
 ```bash
 docker compose --profile upgrade run --rm --no-deps mega2-snowflake-cutover
@@ -451,7 +467,7 @@ docker compose --profile upgrade run --rm --no-deps mega2-snowflake-cutover serv
 
 - `pg_dump` / `pg_restore` 导入新库可能改变数据库 OID。保留原库恢复数据时 OID 可以不变。
 - 用 PostgreSQL 15 以前的 `pg_upgrade` 时数据库 OID 可能改变。[PostgreSQL 15 发行说明](https://www.postgresql.org/docs/15/release-15.htm)记录了保留数据库 OID 的变更。升级后仍须比对其他字段。
-- 改库名会改变实际库名和连接路径。迁端点时核对主机、端口与路径，别名变化也会改变身份。
+- 改库名会改变实际库名和连接路径。迁端点时核对主机、端口与路径。即使指向同一数据库，换用规范化后不同的主机别名也会改变 `snowflake_db_id`。
 - 物理克隆可保留目录信息。独立集群共用 Redis 和同名端点时，为克隆设置独立、稳定的 `MEGA_SNOWFLAKE_DOMAIN`，防止复用源库绑定。
 
 目标库执行上述隔离排空和历史恢复步骤，其他库同代加入。核对全部回执后，如已退役的库摘要与在用库均不同，可按保存的旧 `snowflake_db_id` 仅执行 `DEL mega2:snowflake:allocator_version:<db_id>`。保留全域持久高水位，再启动新实例。回退旧版本须先排空新进程并撤销回退库的版本标记。重新升级时再次隔离旧进程并审计整个停机及回退期，使用新上界重新恢复。
