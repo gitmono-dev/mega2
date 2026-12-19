@@ -1931,6 +1931,8 @@ def main(argv):
     if not argv:
         return die(ui_text("缺少子命令", "Missing subcommand"))
     command = argv[0]
+    if command == "cli":
+        return cli_main(argv[1:])
     if command == "choices":
         return load_choices(*argv[1:])
     if command == "menu":
@@ -1985,6 +1987,64 @@ def main(argv):
     if command == "build-override" and len(argv) == 3:
         return cmd_build_override(argv[1], argv[2])
     return die(ui_text("未知子命令", "Unknown subcommand"))
+
+
+# ---------------------------------------------------------------------------
+# DL-04: declarative option-schema read-only exports (`config defaults|show`
+# and `--dump-defaults|--print-config`) reached through `run_py cli ...`.
+# Every export is deterministic, read-only and never opens a terminal.
+# ---------------------------------------------------------------------------
+
+from deploy_local.py import options_schema as schema
+
+
+def defaults_bytes():
+    """The deterministic JSON Schema byte stream for `config defaults`."""
+    return schema.json_bytes(schema.json_schema())
+
+
+def show_bytes(environ=None, redact=True):
+    """The deterministic config document with `provenance` and `value_states`."""
+    environment = os.environ if environ is None else environ
+    state = schema.load_state(environ=environment)
+    return schema.json_bytes(schema.state_document(state, redact=redact))
+
+
+def render(argv, environ=None):
+    """Render one read-only export: `config defaults|show`, `--dump-defaults|--print-config`."""
+    if argv in (["--dump-defaults"], ["config", "defaults"]):
+        return defaults_bytes()
+    if argv in (["--print-config"], ["config", "show"]):
+        return show_bytes(environ=environ)
+    raise schema.ConfigError("UNKNOWN_ARGUMENT", "The requested read-only export is not registered.")
+
+
+def format_config_error(exc):
+    """Serialize a ConfigError as valid UTF-8 JSON even if `key` or `message` has surrogates."""
+    body = json.dumps(exc.as_dict(), ensure_ascii=False, sort_keys=True) + "\n"
+    try:
+        body.encode("utf-8")
+    except UnicodeEncodeError:
+        body = json.dumps(exc.as_dict(), ensure_ascii=True, sort_keys=True) + "\n"
+    return body
+
+
+def cli_main(argv=None, environ=None, stdout=None, stderr=None):
+    """CLI entry for the option-schema surface; no terminal, state write or Docker call."""
+    args = list(sys.argv[1:] if argv is None else argv)
+    out = sys.stdout if stdout is None else stdout
+    err = sys.stderr if stderr is None else stderr
+    try:
+        payload = render(args, environ=environ)
+    except schema.ConfigError as exc:
+        err.write(format_config_error(exc))
+        return 2
+    if hasattr(out, "buffer"):
+        out.buffer.write(payload)
+        out.buffer.flush()
+    else:
+        out.write(payload.decode("utf-8"))
+    return 0
 
 
 if __name__ == "__main__":

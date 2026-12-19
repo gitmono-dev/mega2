@@ -363,6 +363,7 @@ quit_clean() {
 }
 
 cleanup_tmp() {
+  trap '' INT TERM
   tui_stop_spinner
   if [[ "$TUI_RICH" == 1 ]]; then printf '\033[?25h' >&"$TUI_FD"; fi
   if [[ -n "${TEST_SRV_PID:-}" ]]; then
@@ -556,3 +557,25 @@ run_py() {
   python3 -I -B "$SCRIPT_RUNTIME_DIR/deploy_local/py/_bootstrap.py" "$@"
 }
 
+# ---------------------------------------------------------------------------
+# DL-04: read-only option-schema exports (`config defaults|show`,
+# `--dump-defaults`, `--print-config`). Legacy wizard dispatch stays in
+# sh_10_wizard.sh and is untouched; this hook only claims the new CLI surface.
+# ---------------------------------------------------------------------------
+
+dl_cli_new_surface() {
+  [[ $# -gt 0 ]] || return 1
+  case "${1:-}" in
+    config|--dump-defaults|--print-config) return 0 ;;
+  esac
+  return 1
+}
+
+if [[ -z "${BASH_SOURCE[0]:-}" || "${BASH_SOURCE[0]:-}" == "$0" ]]; then
+  if dl_cli_new_surface "$@"; then
+    reset_runtime_state
+    dl_cli_rc=0
+    run_py cli "$@" || dl_cli_rc=$?
+    exit "$dl_cli_rc"
+  fi
+fi

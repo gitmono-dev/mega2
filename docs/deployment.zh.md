@@ -204,3 +204,42 @@ cargo build --release -p mega2   # 产物 target/release/mega2
 DML 撤销与 fence 激活仍是独立步骤：撤销会移除旧 app role 与 PUBLIC 在 12 张表上的 INSERT/UPDATE/DELETE，继承授权会显式失败，并在无 active fence 时以真实拒绝写入证明结果。
 
 旧 Capture 清除的 inventory 步骤只枚举冻结 manifest 中的前缀，并为每个对象写入一条 journal item；它要求该 journal 的 active writer fence，且不会执行数据库迁移；云 backend 必须先证明其原生版本清单能力才能通过。
+
+## 9. 安装器选项 Schema 与只读配置导出（DL-04）
+
+`scripts/deploy_local/py/options_schema.py` 是安装器选项的唯一声明式事实源。每个点分键
+（`ui.lang`、`compose.*`、`deployment.*`、`images.*`、`paths.*`、`ports.*`、
+`access.*`、`features.*`、`oci.*`、`ssh.*`、`test.*`、`megaui.*`、`ai.*`、
+`gateway.*`、`database.*`、`feishu.*`、`secrets.*`）都声明类型、默认值、环境变量映射、
+派生规则、校验元数据、`secret` 与 `persist` 标记以及 `aliases` 列表。全局布尔项
+`deployment.accept_image_drift` 预登记 `--accept-image-drift` 命令行拼写，供后继卡直接
+解析而无需改动 Schema。`deployment.accept_image_drift`、`deployment.non_interactive`、
+`deployment.dry_run` 与 `deployment.confirm_wipe` 均为单次运行标志（`persist=false`），
+绝不会从持久化状态重载。
+
+每个标量都有 `value_states` 标签：`unset`、`explicit`、`explicit-empty` 或 `auto`。
+仅 `persist=true` 键的 `explicit` 与 `explicit-empty` 值会写入保存状态；自动派生的 URL 与
+路径绝不固化进保存 JSON，每次加载都会重新计算。`paths.*` 覆盖共享数据根目录、各服务
+bind 目录与 `paths.secrets_dir`；后者在未被显式覆盖时解析为 `$DEPLOY_DIR/secrets/$PROJECT`。
+执行 `config show` / `--print-config` 时，`deployment.deploy_dir` 会基于 `HOME`/当前工作
+目录展开 `~` 与相对路径（默认 `$HOME/.mega2`），`compose.base_url` 会随 `compose.ref` 自动
+派生；大多数 `MEGA2_*` 空字符串变量按 `${VAR:-}` 回退默认值，而六项 `${VAR+x}` 变量
+（`MEGA2_RUSTFS_DIR`、`MEGA2_POSTGRES_DIR`、`MEGA2_REDIS_DIR`、`MEGA2_MEGA2_DATA_DIR`、
+`MEGA2_TEST_PASSWORD`、`MEGA2_TEST_SSH_PUBKEY`）会保留显式空值为 `explicit-empty`
+（其中四个服务目录显式置空时即便设置了 `MEGA2_DATA_DIR` 也回退为托管 Docker 卷）。
+
+检查输出为每个标量报告 `provenance` 标签。六层优先级为
+`Schema 默认值 < saved 手填状态 < --config < MEGA2_* 环境变量 < CLI 标志/--set/--secret-* < TUI 编辑`；
+胜出标签为 `default`、`saved`、`config`、`env`、`secret-file`、`secret-fd`、`cli` 与 `tui`，
+三个 CLI/秘密输入同属一个优先级层。
+
+```bash
+./deploy-local.sh config defaults
+./deploy-local.sh --dump-defaults       # 与 config defaults 逐字节一致
+./deploy-local.sh config show
+./deploy-local.sh --print-config        # 与 config show 相同的文档
+```
+
+`config defaults` 输出 JSON Schema；`config show` 输出确定性 JSON，包含 `values`、
+`provenance`、`value_states` 与解析后的 `paths` 对象。两个命令均为只读操作，不写入任何
+状态文件，也不打开交互终端。

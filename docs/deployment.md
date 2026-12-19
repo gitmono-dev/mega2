@@ -204,3 +204,48 @@ Before the legacy writer fence is activated, the deployment DBA runs the role pr
 DML revocation and fence activation stay separate steps: the revocation removes INSERT/UPDATE/DELETE from the app role and PUBLIC on all 12 tables, fails on an inherited grant, and proves the result with a refused write while no fence is active.
 
 The legacy purge inventory step lists only the frozen manifest prefixes and stores one journal item per object. It requires the journal's active writer fence and does not migrate the database; a cloud backend must prove its native version inventory before the step can pass.
+
+## 9. Installer option schema and read-only config exports (DL-04)
+
+`scripts/deploy_local/py/options_schema.py` is the single declarative source for the
+installer options. Every dotted key (`ui.lang`, `compose.*`, `deployment.*`,
+`images.*`, `paths.*`, `ports.*`, `access.*`, `features.*`, `oci.*`, `ssh.*`,
+`test.*`, `megaui.*`, `ai.*`, `gateway.*`, `database.*`, `feishu.*`, `secrets.*`)
+declares its type, default, environment mapping, derivation rule, validator
+metadata, `secret` and `persist` flags and an `aliases` list. The global boolean
+`deployment.accept_image_drift` is preregistered with the `--accept-image-drift`
+CLI spelling so later cards can parse it without touching the schema.
+`deployment.accept_image_drift`, `deployment.non_interactive`, `deployment.dry_run`
+and `deployment.confirm_wipe` are one-shot operational flags (`persist=false`) and
+are never reloaded from saved state.
+
+Each scalar carries a `value_states` label: `unset`, `explicit`, `explicit-empty`
+or `auto`. Only `explicit` and `explicit-empty` values of `persist=true` keys are
+written to the saved state; auto-derived URLs and paths are never frozen into the
+saved JSON and are recomputed on every load. `paths.*` covers the shared data root,
+the per-service bind directories and `paths.secrets_dir`, which resolves to
+`$DEPLOY_DIR/secrets/$PROJECT` unless it is explicitly overridden. When `config show`
+or `--print-config` runs, `deployment.deploy_dir` expands `~` and relative paths
+against `HOME`/working directory (default `$HOME/.mega2`), `compose.base_url` derives
+from `compose.ref`, empty fallback `MEGA2_*` environment variables (`${VAR:-}`) fall back
+to defaults, while the six `${VAR+x}` variables (`MEGA2_RUSTFS_DIR`, `MEGA2_POSTGRES_DIR`,
+`MEGA2_REDIS_DIR`, `MEGA2_MEGA2_DATA_DIR`, `MEGA2_TEST_PASSWORD`, `MEGA2_TEST_SSH_PUBKEY`)
+preserve explicit empty values (`explicit-empty`, selecting managed Docker volumes for those
+service directories even when `MEGA2_DATA_DIR` is set).
+
+Inspection reports a `provenance` label for every scalar. The six precedence
+layers are `schema defaults < saved explicit state < --config < MEGA2_* env <
+CLI flags/--set/--secret-* < TUI edits`; the winning labels are `default`,
+`saved`, `config`, `env`, `secret-file`, `secret-fd`, `cli` and `tui`, and the three
+CLI/secret inputs share one precedence tier.
+
+```bash
+./deploy-local.sh config defaults
+./deploy-local.sh --dump-defaults       # byte-identical to config defaults
+./deploy-local.sh config show
+./deploy-local.sh --print-config        # same document as config show
+```
+
+`config defaults` emits the JSON Schema; `config show` emits deterministic JSON with
+`values`, `provenance`, `value_states` and the resolved `paths` object. Both commands
+are read-only, write no state file and never open the interactive terminal.
