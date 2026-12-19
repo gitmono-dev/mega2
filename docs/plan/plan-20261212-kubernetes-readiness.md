@@ -85,7 +85,7 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**M0 已通过，KRD-34 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
+- **当前阶段**：**M0 已通过，KRD-46 本地验收通过，待 KRD-17 发布覆盖**。2026-12-16 19:19:23 UTC 按双仓已发布版本 `v0.45.12` 重新核对。v0.33 的落地提交说明记载 R33 通过，原始报告不在本次工作区，修订后重新冻结和独立双审。
 
 ### 修订历史
 
@@ -100,6 +100,7 @@
 | `2026-12-17 22:56:59 UTC` | R67 双审修订（`v0.68`） | KRD-31 拆出 KRD-65 配置校验，KRD-61、62 分别拆出 KRD-66、67 命令行。修正交接与发布复核、测试矩阵、依赖、分组、风险、手册及账本。 | KRD-31 → 65，61 → 66，62 → 67 | 双仓计划与五份账本 |
 | `2026-12-17 22:36:15 UTC` | R66 双审修订（`v0.67`） | KRD-31 分拆为自动登记、显式确认、停机恢复、同代加入、操作手册。KRD-17 校验封签后治理链和真实 KUI-12，三方对照原外部摘要。 | KRD-31 → 61..64 | 两计划与五账本，保留已签名成员 |
 | `2026-12-17 22:16:38 UTC` | KRD-56 后 ER-03 复核修订（`v0.66`） | KRD-31 同一命令的参数与配置传递补入分发文件，核对已封签 KUI-28 之后的纯计划签名续接。 | 60 + 37 卡不变 | 双仓 M0 和五份账本 |
+| `2026-12-19 11:22:20 UTC` | KRD-46 本地验收 | Linux 两份根 Compose `mega2-snowflake-cutover` 静态奇偶门与凭证脱敏。 | KRD-46 | 实施证据、状态与索引 |
 | `2026-12-19 11:16:44 UTC` | KRD-34 本地验收 | `macos-orbstack-storage-only-compose.yml` 卷迁移、cutover 与双语升级文档。 | KRD-34 | 实施证据、状态与索引 |
 | `2026-12-19 10:33:39 UTC` | KRD-27 本地验收 | `macos-orbstack-megaui-compose.yml` 旧 Root 卷迁移与 Snowflake cutover。 | KRD-27 | 实施证据、状态与索引 |
 | `2026-12-19 09:48:55 UTC` | KRD-60 本地验收 | 旧栈 opt-in 配置切换与恢复。 | KRD-60 | 实施证据、状态与索引 |
@@ -10143,7 +10144,7 @@ done
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** **自 `KRD-25` / `KRD-33` 拆出（已于 `v0.10` 将 OrbStack 双模板及部署文档拆出为 `KRD-50`、`KRD-51` 以满足 `G-03` 单谓词上限，并按 `M9-03` 落实错配报错全凭证脱敏）。** 针对两份 Linux 部署根 Compose（`linux-megaui-compose.yml`、`linux-storage-only-compose.yml`）执行渲染 JSON 跨服务静态奇偶门，逐项核验 `services["mega2-snowflake-cutover"]` 与 `services["mega2"]` 共享 `network_mode: "host"` 及完全相同的非空 `MEGA_DATABASE__DB_URL`、`MEGA_REDIS__URL`，另核对可选 `MEGA_SNOWFLAKE_DOMAIN` 相等，且在 DSN/Redis URL 错配时仅输出字段名和固定 `mismatch: <redacted>`，不解析或回显连接值，绝不泄漏明文口令。
 
@@ -10157,51 +10158,51 @@ done
 
 **Acceptance criteria:**
 
-- [ ] `linux-megaui-compose.yml` 主应用 host 网络。
-- [ ] `linux-megaui-compose.yml` 割接服务 host 网络。
-- [ ] `linux-megaui-compose.yml` 主服务数据库 URL 非空。
-- [ ] `linux-megaui-compose.yml` 两服务数据库 URL 相同。
-- [ ] `linux-megaui-compose.yml` 主服务 Redis URL 非空。
-- [ ] `linux-megaui-compose.yml` 两服务 Redis URL 相同。
-- [ ] `linux-megaui-compose.yml` 两服务 `MEGA_SNOWFLAKE_DOMAIN` 相同（含双方均未设置）。
-- [ ] `linux-storage-only-compose.yml` 主应用 host 网络。
-- [ ] `linux-storage-only-compose.yml` 割接服务 host 网络。
-- [ ] `linux-storage-only-compose.yml` 主服务数据库 URL 非空。
-- [ ] `linux-storage-only-compose.yml` 两服务数据库 URL 相同。
-- [ ] `linux-storage-only-compose.yml` 主服务 Redis URL 非空。
-- [ ] `linux-storage-only-compose.yml` 两服务 Redis URL 相同。
-- [ ] `linux-storage-only-compose.yml` 两服务 `MEGA_SNOWFLAKE_DOMAIN` 相同（含双方均未设置）。
-- [ ] 仅数据库 URL 错配时按该字段拒绝。
-- [ ] 数据库错配诊断包含替代口令的脱敏标志。
-- [ ] 数据库错配诊断没有哨兵明文。
-- [ ] 仅 Redis URL 错配时按该字段拒绝。
-- [ ] Redis 错配诊断包含替代口令的脱敏标志。
-- [ ] Redis 错配诊断没有哨兵明文。
+- [x] `linux-megaui-compose.yml` 主应用 host 网络。
+- [x] `linux-megaui-compose.yml` 割接服务 host 网络。
+- [x] `linux-megaui-compose.yml` 主服务数据库 URL 非空。
+- [x] `linux-megaui-compose.yml` 两服务数据库 URL 相同。
+- [x] `linux-megaui-compose.yml` 主服务 Redis URL 非空。
+- [x] `linux-megaui-compose.yml` 两服务 Redis URL 相同。
+- [x] `linux-megaui-compose.yml` 两服务 `MEGA_SNOWFLAKE_DOMAIN` 相同（含双方均未设置）。
+- [x] `linux-storage-only-compose.yml` 主应用 host 网络。
+- [x] `linux-storage-only-compose.yml` 割接服务 host 网络。
+- [x] `linux-storage-only-compose.yml` 主服务数据库 URL 非空。
+- [x] `linux-storage-only-compose.yml` 两服务数据库 URL 相同。
+- [x] `linux-storage-only-compose.yml` 主服务 Redis URL 非空。
+- [x] `linux-storage-only-compose.yml` 两服务 Redis URL 相同。
+- [x] `linux-storage-only-compose.yml` 两服务 `MEGA_SNOWFLAKE_DOMAIN` 相同（含双方均未设置）。
+- [x] 仅数据库 URL 错配时按该字段拒绝。
+- [x] 数据库错配诊断包含替代口令的脱敏标志。
+- [x] 数据库错配诊断没有哨兵明文。
+- [x] 仅 Redis URL 错配时按该字段拒绝。
+- [x] Redis 错配诊断包含替代口令的脱敏标志。
+- [x] Redis 错配诊断没有哨兵明文。
 
 **Verification:**
 
 两份模板共用同一校验器。用第一份的内存副本执行两次单字段负控；以下 20 项须在同一组命令中分别出现同名 `PASS` 输出。
 
-- [ ] `ui_app_host` `linux-megaui-compose.yml` 主应用 host 网络。
-- [ ] `ui_job_host` `linux-megaui-compose.yml` 割接服务 host 网络。
-- [ ] `ui_db_present` `linux-megaui-compose.yml` 主服务数据库 URL 非空。
-- [ ] `ui_db_equal` `linux-megaui-compose.yml` 两服务数据库 URL 相同。
-- [ ] `ui_redis_present` `linux-megaui-compose.yml` 主服务 Redis URL 非空。
-- [ ] `ui_redis_equal` `linux-megaui-compose.yml` 两服务 Redis URL 相同。
-- [ ] `ui_domain` `linux-megaui-compose.yml` 两服务 `MEGA_SNOWFLAKE_DOMAIN` 相同（含双方均未设置）。
-- [ ] `storage_app_host` `linux-storage-only-compose.yml` 主应用 host 网络。
-- [ ] `storage_job_host` `linux-storage-only-compose.yml` 割接服务 host 网络。
-- [ ] `storage_db_present` `linux-storage-only-compose.yml` 主服务数据库 URL 非空。
-- [ ] `storage_db_equal` `linux-storage-only-compose.yml` 两服务数据库 URL 相同。
-- [ ] `storage_redis_present` `linux-storage-only-compose.yml` 主服务 Redis URL 非空。
-- [ ] `storage_redis_equal` `linux-storage-only-compose.yml` 两服务 Redis URL 相同。
-- [ ] `storage_domain` `linux-storage-only-compose.yml` 两服务 `MEGA_SNOWFLAKE_DOMAIN` 相同（含双方均未设置）。
-- [ ] `bad_db` 仅数据库 URL 错配时按该字段拒绝。
-- [ ] `mask_db` 数据库错配诊断包含替代口令的脱敏标志。
-- [ ] `clean_db` 数据库错配诊断没有哨兵明文。
-- [ ] `bad_redis` 仅 Redis URL 错配时按该字段拒绝。
-- [ ] `mask_redis` Redis 错配诊断包含替代口令的脱敏标志。
-- [ ] `clean_redis` Redis 错配诊断没有哨兵明文。
+- [x] `ui_app_host` `linux-megaui-compose.yml` 主应用 host 网络。
+- [x] `ui_job_host` `linux-megaui-compose.yml` 割接服务 host 网络。
+- [x] `ui_db_present` `linux-megaui-compose.yml` 主服务数据库 URL 非空。
+- [x] `ui_db_equal` `linux-megaui-compose.yml` 两服务数据库 URL 相同。
+- [x] `ui_redis_present` `linux-megaui-compose.yml` 主服务 Redis URL 非空。
+- [x] `ui_redis_equal` `linux-megaui-compose.yml` 两服务 Redis URL 相同。
+- [x] `ui_domain` `linux-megaui-compose.yml` 两服务 `MEGA_SNOWFLAKE_DOMAIN` 相同（含双方均未设置）。
+- [x] `storage_app_host` `linux-storage-only-compose.yml` 主应用 host 网络。
+- [x] `storage_job_host` `linux-storage-only-compose.yml` 割接服务 host 网络。
+- [x] `storage_db_present` `linux-storage-only-compose.yml` 主服务数据库 URL 非空。
+- [x] `storage_db_equal` `linux-storage-only-compose.yml` 两服务数据库 URL 相同。
+- [x] `storage_redis_present` `linux-storage-only-compose.yml` 主服务 Redis URL 非空。
+- [x] `storage_redis_equal` `linux-storage-only-compose.yml` 两服务 Redis URL 相同。
+- [x] `storage_domain` `linux-storage-only-compose.yml` 两服务 `MEGA_SNOWFLAKE_DOMAIN` 相同（含双方均未设置）。
+- [x] `bad_db` 仅数据库 URL 错配时按该字段拒绝。
+- [x] `mask_db` 数据库错配诊断包含替代口令的脱敏标志。
+- [x] `clean_db` 数据库错配诊断没有哨兵明文。
+- [x] `bad_redis` 仅 Redis URL 错配时按该字段拒绝。
+- [x] `mask_redis` Redis 错配诊断包含替代口令的脱敏标志。
+- [x] `clean_redis` Redis 错配诊断没有哨兵明文。
 
 ```bash
 set -euo pipefail
@@ -34484,6 +34485,11 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-46（2026-12-19 11:22:20 UTC，`CARD_BASE=3223ba8547185165adcb0b7b7683503453b48060`）。已核对 KRD-34 父链、签名头与末尾 DCO，回填其 SHA。只读审计，无产品文件变更。Linux 两模板逐份使用 --profile upgrade config --format json 并解析，分别耗时 0.0811 秒、0.0800 秒。按计划原脚本以默认环境和显式 MEGA_SNOWFLAKE_DOMAIN=contract-probe 各跑一轮，每轮 stdout 的 20 个 PASS 名称与 VER 同名清单一一匹配，无遗漏、额外或重复，最终为 KRD46_CREDENTIAL_REDACTION_OK，stderr 为空。
+逐份核对主服务和割接均为 host，数据库和 Redis 地址均非空且分别相等，域一致。两组单字段错配各退出 1，诊断与指定字段和固定脱敏文本精确一致，两流均无哨兵明文。默认及显式域各 14 正向与 6 负向断言均通过，20 AC 全覆盖。加载校验过的 pins.sh，无容器启动。nightly fmt 和全目标全特性 clippy 通过。
+Codex 具名处置 ER-05 P2-1 见下述结构与链接门。P2-2 在 11:21:58 UTC 以 Compose v5.5.0、env -u MEGA_SNOWFLAKE_DOMAIN 和 COMPOSE_DISABLE_ENV_FILE=1 复跑原命令，验明两模板主服务和割接域均为空字符串，显式值同样核对一致。两轮各 20 行 PASS 的 SHA-256 均为 1a7372644bf4f9af36d863831ff460066c7f2a77a56f650a697bf2a95c8c1da9。缺键仅由代码保证，脱敏仅覆盖校验器，负控作用于 UI 副本。
+结构与链接门按最终待提交树核对计划章节和证据、两份账本、变更行内链接与定位、引用路径以及 Libra 分支状态，仅三份计划文档。 本卡 SHA 由后续提交回填。
+
 KRD-34（2026-12-19 11:16:44 UTC，`CARD_BASE=57d67e834e7a93056aa3fd8781db3c52cf5485f1`）。已核对 KRD-27 父链、签名头与末尾 DCO，回填其 SHA。EX-07 10 AC、76 VER 分别核验。最终树先按原共用检查得到 SOURCE_OK macos-orbstack-storage-only-compose.yml，另三模板同样通过。KRD-33 的 102 项控制对实际 OrbStack 两模板及双语升级小节重跑，16 正例与 86 反例的退出码和诊断逐项一致。渲染两模板共享默认网络，应用和割接的环境、PG、Redis、显式域和严格开关一致。V01–02 与 A04 核对配置和 upgrade。A01、02 各自检查三处镜像和拉取策略裸变量语法、默认和覆盖，A03 检查无网迁移、命令、共享挂载与启动依赖，A05、06 各自检查两份模板在对应语言的迁移和三选一割接步骤。以上五项逐版本输出至 fd4，十行与清单 cmp 一致。
 V03–76 继承 KRD-27 的 /project 修正和 KRD-29 轮询，复核 KRD32 标签、ID 和输入，按两个前代摘要分别在私网完成停机恢复，双次迁移保留非 root 目标和链接指向，密钥摘要不变、10001/600。四项显式 -e，旧租约清空，无上界割接被拒且不写版本键，有界割接取得 v2、ID 和代号回执，健康复查不改代号或高水位。A07–10 候选严格启动 readyz 200、ID 一致，原对象结果 true 与 krd-object-bytes，新提交越过审计上界。fd3 合并排序与 V01–76 逐行 cmp 一致。哨兵未变，容器、网络与卷无残留。
 KRD-53 安装器实跑补证供 KRD-77 复核。旧共享环境下两次独占命名卷启动均退出 1，第二次取证为 S3 PUT 发送错误（约 5 秒）。KRD32 同网直测 rustfs:9000/health 返回 200，而容器内 mega2-rustfs.orb.local 解析超时。按本卡共享环境与候选启动轴，参照 MegaUI 模板将容器访问改用 Compose 服务名，预签名地址保持原值，双语说明同步，不改变安装器或网关。修正后复查宿主旧地址和容器服务名均 200，容器直接解析旧地址仍超时。宿主机须启用 OrbStack DNS，未在本卡另做预签名下载。
@@ -34974,8 +34980,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-54` | `in-progress` / `locally-accepted` | `88c8fb51fdbe9d643537794fd87428212a9508ac` | PASS (exit=0): checks 3/3; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:d6349b40ca655232ca6586918da9430942c8f3149156c924bb4e0a5c3c8bc49f | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md; docs/deploy-trunk.md; docs/deploy-trunk.en.md; docker/README.md | 继承 `KRD-17` |
 | `KRD-60` | `in-progress` / `locally-accepted` | `6577f70939383c968650d005405537c6be6dd19f` | PASS (exit=0): checks 8/8; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=3): sha256:61f4cff3643e64eec46cac4f7277a5dbd4dd90610777bd300d3e164602e956ce | PASS (exit=0): docs/deploy-trunk.md; docs/deploy-trunk.en.md | 继承 `KRD-17` |
 | `KRD-27` | `in-progress` / `locally-accepted` | `57d67e834e7a93056aa3fd8781db3c52cf5485f1` | PASS (exit=0): checks 78/78; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=4): sha256:aafdeffb318140a43092ac191560d63d710a412ebc01f637b65a3439d54386b8 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-34` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 76/76; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=4): sha256:27c92b6863c19112ab263c477dc1b7d0836cacc0ea46708a78d614aef365c350 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
-| `KRD-46` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
+| `KRD-34` | `in-progress` / `locally-accepted` | `3223ba8547185165adcb0b7b7683503453b48060` | PASS (exit=0): checks 76/76; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=4): sha256:27c92b6863c19112ab263c477dc1b7d0836cacc0ea46708a78d614aef365c350 | PASS (exit=0): docs/deployment.md; docs/deployment.zh.md | 继承 `KRD-17` |
+| `KRD-46` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 20/20; FMT_OK; CLIPPY_OK | PASS (P0=0, P1=0, P2=2): sha256:573f14ccd78ca13cec8e670d0c195f7901ee1984b355db212067663aa4446b29 | `N/A` | 继承 `KRD-17` |
 | `KRD-50` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
 | `KRD-51` | `pending` / `空` | 待定 | 待执行 | 待定 | `N/A` | 继承 `KRD-17` |
 | `KRD-52` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
