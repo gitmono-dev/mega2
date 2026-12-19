@@ -328,6 +328,10 @@ Env file contents: [`config/compose.env.storage-only.local`](../config/compose.e
 
 [`docker/docker-compose.test.yml`](../docker/docker-compose.test.yml) enables `mega2-data-migrate` only in the `app` profile. Starting base dependencies leaves data untouched. Before upgrading an existing stack, stop writers and back up `mega2-data`. The application waits for the one-off job to succeed. The job uses BusyBox from the test stack's Redis image to run `find -user 0` and `chown -h` as root without networking. It transfers entries owned by UID 0 to `10001:10001` without following symlinks, starting Redis or mounting a Redis data volume.
 
+The test stack defaults to local images. In the `app` profile, `mega2` uses `MEGA2_IMAGE` (default `mega2:local`). In the `web` profile, `website-db-init` uses `MEGAUI_DB_INIT_IMAGE` (default `megaui-db-init:local`). Both `MEGA2_PULL_POLICY` and `MEGAUI_PULL_POLICY` default to `never`. To test prebuilt candidates, specify verified local image IDs, keep both policies at `never` and start with `--no-build`. Before building from source, clear the candidate overrides to use local tags.
+
+The `website-db-init` service runs `node --import tsx /app/packages/database/src/migrate-locked.ts` from `/app`. It connects to the maintenance database `postgres` via `DATABASE_ADMIN_URL` to create the database under a lock if needed, then connects to the separate `megaui` database via `DATABASE_URL` to run migrations under a lock. Use a matching MegaUI image that includes this script.
+
 MegaUI's `scripts/e2e-live-stack.sh` still builds only `mega2`, `website-db-init`, `megaui-collab` and `megaui-next`. Migration requires no pre-existing local application image tag. Run `bash tests/k8s_test_volume.sh` to check two passes on isolated temporary volumes.
 
 The test stack has no persistent Redis volume. If keeping an existing database after a Redis restart, follow [Snowflake ID allocation](#snowflake-id-allocation) to stop writers, audit history and perform controlled recovery. Use `down -v` and rebuild only for an isolated test project whose ownership you have verified and whose data you can discard in full.

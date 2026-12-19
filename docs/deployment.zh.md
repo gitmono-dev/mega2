@@ -328,6 +328,10 @@ env 文件内容见 [`config/compose.env.storage-only.local`](../config/compose.
 
 [`docker/docker-compose.test.yml`](../docker/docker-compose.test.yml) 只在 `app` profile 中启用 `mega2-data-migrate`。启动基础依赖不会迁移数据。升级旧栈时先停止写入并备份 `mega2-data`。应用会等待一次性任务成功。该任务复用测试栈 Redis 镜像的 BusyBox，在无网络的容器中以 root 运行 `find -user 0` 和 `chown -h`，把 UID 为 0 的条目交给 `10001:10001`。它不跟随符号链接，不启动 Redis，也不挂载 Redis 数据卷。
 
+测试栈默认使用本地镜像。`app` 中的 `mega2` 使用 `MEGA2_IMAGE`（默认 `mega2:local`），`web` 中的 `website-db-init` 使用 `MEGAUI_DB_INIT_IMAGE`（默认 `megaui-db-init:local`）。`MEGA2_PULL_POLICY` 和 `MEGAUI_PULL_POLICY` 均默认为 `never`。验证预构建候选镜像时，指定已核验的本地镜像 ID，保持两项策略为 `never`，启动时加 `--no-build`。从源码构建时先取消候选镜像覆盖，使用本地标签。
+
+`website-db-init` 从 `/app` 运行 `node --import tsx /app/packages/database/src/migrate-locked.ts`。它通过 `DATABASE_ADMIN_URL` 连接维护库 `postgres` 并在锁内按需建库，再通过 `DATABASE_URL` 连接独立的 `megaui` 库并持锁迁移。请使用包含该脚本的配套 MegaUI 镜像。
+
 MegaUI 的 `scripts/e2e-live-stack.sh` 仍只构建 `mega2`、`website-db-init`、`megaui-collab` 和 `megaui-next`。迁移任务无需预先准备本地应用镜像标签。执行 `bash tests/k8s_test_volume.sh` 可用独立的临时卷核对两轮迁移。
 
 测试栈未为 Redis 配置持久卷。保留旧库时，Redis 重启后按 [Snowflake 发号进程](#snowflake-发号进程) 停写、审计并受控恢复。只有已确认归属且数据全部可丢弃的隔离测试项目，才可对该项目执行 `down -v` 后重建。

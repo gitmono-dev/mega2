@@ -213,13 +213,12 @@ services:
   # Standing mega2 HTTP service for stack-level IT (profile `app`).
   # Per-case cargo black-box tests still spawn via CARGO_BIN_EXE for isolation;
   # this service is the compose-hosted process under test for stack smoke.
-  # Build context is the parent of `mega2/` + `orbit/` (see Dockerfile).
-  # CI may pre-tag `mega2:local` from Dockerfile.it-runtime instead of
-  # rebuilding from source (`pull_policy: never`).
+  # CI can pre-tag mega2:local from Dockerfile.it-runtime. Use --no-build
+  # when running prebuilt candidates to preserve their image identities.
   mega2:
     profiles: ["app"]
-    image: mega2:local
-    pull_policy: never
+    image: ${MEGA2_IMAGE:-mega2:local}
+    pull_policy: ${MEGA2_PULL_POLICY:-never}
     build:
       context: ..
       dockerfile: Dockerfile
@@ -350,12 +349,12 @@ services:
       retries: 40
       start_period: 20s
 
-  # One-shot PostgreSQL schema initialization for the website front end
-  # (megaui apps/web). Uses the megaui Dockerfile `db-init` target which
-  # carries drizzle-kit. Account data lives in an isolated `megaui` database
-  # on the shared postgres service — never the mega2 business DB (ADR-WA-07).
+  # Serialize database creation and migrations with the MegaUI db-init target.
+  # Account data stays in the separate megaui database (ADR-WA-07).
   website-db-init:
     profiles: ["web"]
+    image: ${MEGAUI_DB_INIT_IMAGE:-megaui-db-init:local}
+    pull_policy: ${MEGAUI_PULL_POLICY:-never}
     build:
       context: ../../megaui
       dockerfile: apps/web/Dockerfile
@@ -368,33 +367,7 @@ services:
       # Connects to the maintenance DB only to CREATE DATABASE megaui.
       DATABASE_ADMIN_URL: postgresql://mega2:mega2_test_password@postgres:5432/postgres
     working_dir: /app
-    command:
-      - /bin/sh
-      - -ec
-      - |
-        node -e "
-        const { createRequire } = require('module');
-        const requireFromDb = createRequire('/app/packages/database/package.json');
-        const { Client } = requireFromDb('pg');
-        (async () => {
-          const admin = new Client({ connectionString: process.env.DATABASE_ADMIN_URL });
-          await admin.connect();
-          const { rowCount } = await admin.query(
-            \"SELECT 1 FROM pg_database WHERE datname = 'megaui'\"
-          );
-          if (rowCount === 0) {
-            await admin.query('CREATE DATABASE megaui');
-            console.log('created database megaui');
-          } else {
-            console.log('database megaui already exists');
-          }
-          await admin.end();
-        })().catch((err) => {
-          console.error(err);
-          process.exit(1);
-        });
-        "
-        cd /app/packages/database && pnpm exec drizzle-kit migrate
+    command: ["node", "--import", "tsx", "/app/packages/database/src/migrate-locked.ts"]
 
   # Hocuspocus collab server (megaui apps/collab-server). Browser WS on host
   # 17002; internal HTTP for megaui-next bridge on the compose network.
