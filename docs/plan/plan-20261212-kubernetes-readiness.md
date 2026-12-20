@@ -85,12 +85,13 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**KRD-77 本地验收通过，待 KRD-17 发布覆盖**。仅在依赖与签名后门全部核实后推进后续任务。
+- **当前阶段**：**KRD-78 本地验收通过，待 KRD-17 发布覆盖**。仅在依赖与签名后门全部核实后推进后续任务。
 
 ### 修订历史
 
 | 时间 | 触发 | 变更内容 | 原卡 → 新卡 | 受影响的引用 |
 |---|---|---|---|---|
+| `2026-12-20 02:45:13 UTC` | KRD-78 本地验收 | 协议、数据与运行时标识兼容审计。 | KRD-78 | 实施证据、状态与索引 |
 | `2026-12-20 02:04:21 UTC` | KRD-77 本地验收 | 容器、平台及安装器兼容审计。 | KRD-77 | 实施证据、状态与索引 |
 | `2026-12-20 01:22:56 UTC` | KRD-76 本地验收 | 默认配置与升级兼容审计。 | KRD-76 | 实施证据、状态与索引 |
 | `2026-12-20 00:36:13 UTC` | KRD-75 本地验收 | 延迟读者、封签归属与交接校验审计。 | KRD-75 | 实施证据、状态与索引 |
@@ -31366,7 +31367,7 @@ PY
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 自 `KRD-16` 拆出。独立交付表面 ⑥的协议和数据部分 的证据清单。直读本计划各项对应卡签名树、测试日志与现行配置，逐一与 PLAN_BASE 对照，记录文件行号、命令、判定及异常处理。兼容变化须单列升级前提、回退路径和补丁适用依据，无法证明时冻结发布。KRD-16 汇总。
 
@@ -31380,35 +31381,35 @@ PY
 
 **Acceptance criteria:**
 
-- [ ] tower-sessions 移除
-- [ ] mst2.auth_token SecretString
-- [ ] next_id_fenced 调用面
-- [ ] 每库标记隔离
-- [ ] 还原后重割接
-- [ ] 逻辑时间上界
-- [ ] 同代加入
-- [ ] 兼容例外及补丁影响清单
-- [ ] 挂载的 core_key.json 可读
-- [ ] readyz 不改变 status
-- [ ] 显式配置 OpenAPI 可用
-- [ ] 安装器旧卷属主升级可用
-- [ ] 动态租约升级前有排空步骤
+- [x] tower-sessions 移除
+- [x] mst2.auth_token SecretString
+- [x] next_id_fenced 调用面
+- [x] 每库标记隔离
+- [x] 还原后重割接
+- [x] 逻辑时间上界
+- [x] 同代加入
+- [x] 兼容例外及补丁影响清单
+- [x] 挂载的 core_key.json 可读
+- [x] readyz 不改变 status
+- [x] 显式配置 OpenAPI 可用
+- [x] 安装器旧卷属主升级可用
+- [x] 动态租约升级前有排空步骤
 
 **Verification:**
 
-- [ ] `libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-13"`（仅定位来源，命中不算通过）。逐项核对签名来源的原始实测与候选，缺证或不符即失败，须满足“tower-sessions 移除”。
-- [ ] `libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-12"`（仅定位来源，命中不算通过）。逐项核对签名来源的原始实测与候选，缺证或不符即失败，须满足“mst2.auth_token SecretString”。
-- [ ] `libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-22"`（仅定位来源，命中不算通过）。逐项核对签名来源的原始实测与候选，缺证或不符即失败，须满足“next_id_fenced 调用面”。
-- [ ] `libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-26"`（仅定位来源，命中不算通过）。逐项核对签名来源的原始实测与候选，缺证或不符即失败，须满足“每库标记隔离”。
-- [ ] `libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-67"`（仅定位来源，命中不算通过）。逐项核对签名来源的原始实测与候选，缺证或不符即失败，须满足“还原后重割接”。
-- [ ] `libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-55"`（仅定位来源，命中不算通过）。逐项核对签名来源的原始实测与候选，缺证或不符即失败，须满足“逻辑时间上界”。
-- [ ] `libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-70"`（仅定位来源，命中不算通过）。逐项核对签名来源的原始实测与候选，缺证或不符即失败，须满足“同代加入”。
-- [ ] `libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-64"`（仅定位来源，命中不算通过）。逐项核对签名来源的原始实测与候选，缺证或不符即失败，须满足“兼容例外及补丁影响清单”。
-- [ ] `libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-20"`（仅定位来源，命中不算通过）。逐项核对签名来源的原始实测与候选，缺证或不符即失败，须满足“挂载的 core_key.json 可读”。
-- [ ] `libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-06"`（仅定位来源，命中不算通过）。逐项核对签名来源的原始实测与候选，缺证或不符即失败，须满足“readyz 不改变 status”。
-- [ ] `libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-11"`（仅定位来源，命中不算通过）。逐项核对签名来源的原始实测与候选，缺证或不符即失败，须满足“显式配置 OpenAPI 可用”。
-- [ ] `libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-54"`（仅定位来源，命中不算通过）。逐项核对签名来源的原始实测与候选，缺证或不符即失败，须满足“安装器旧卷属主升级可用”。
-- [ ] `libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-10"`（仅定位来源，命中不算通过）。逐项核对签名来源的原始实测与候选，缺证或不符即失败，须满足“动态租约升级前有排空步骤”。
+- [x] `libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-13"`（仅定位来源，命中不算通过）。逐项核对签名来源的原始实测与候选，缺证或不符即失败，须满足“tower-sessions 移除”。
+- [x] `libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-12"`（仅定位来源，命中不算通过）。逐项核对签名来源的原始实测与候选，缺证或不符即失败，须满足“mst2.auth_token SecretString”。
+- [x] `libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-22"`（仅定位来源，命中不算通过）。逐项核对签名来源的原始实测与候选，缺证或不符即失败，须满足“next_id_fenced 调用面”。
+- [x] `libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-26"`（仅定位来源，命中不算通过）。逐项核对签名来源的原始实测与候选，缺证或不符即失败，须满足“每库标记隔离”。
+- [x] `libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-67"`（仅定位来源，命中不算通过）。逐项核对签名来源的原始实测与候选，缺证或不符即失败，须满足“还原后重割接”。
+- [x] `libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-55"`（仅定位来源，命中不算通过）。逐项核对签名来源的原始实测与候选，缺证或不符即失败，须满足“逻辑时间上界”。
+- [x] `libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-70"`（仅定位来源，命中不算通过）。逐项核对签名来源的原始实测与候选，缺证或不符即失败，须满足“同代加入”。
+- [x] `libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-64"`（仅定位来源，命中不算通过）。逐项核对签名来源的原始实测与候选，缺证或不符即失败，须满足“兼容例外及补丁影响清单”。
+- [x] `libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-20"`（仅定位来源，命中不算通过）。逐项核对签名来源的原始实测与候选，缺证或不符即失败，须满足“挂载的 core_key.json 可读”。
+- [x] `libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-06"`（仅定位来源，命中不算通过）。逐项核对签名来源的原始实测与候选，缺证或不符即失败，须满足“readyz 不改变 status”。
+- [x] `libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-11"`（仅定位来源，命中不算通过）。逐项核对签名来源的原始实测与候选，缺证或不符即失败，须满足“显式配置 OpenAPI 可用”。
+- [x] `libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-54"`（仅定位来源，命中不算通过）。逐项核对签名来源的原始实测与候选，缺证或不符即失败，须满足“安装器旧卷属主升级可用”。
+- [x] `libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-10"`（仅定位来源，命中不算通过）。逐项核对签名来源的原始实测与候选，缺证或不符即失败，须满足“动态租约升级前有排空步骤”。
 
 逐项在来源卡的推进证据行和带 CARD_BASE 的实测记录核对精确退出码与判据，再从该行提取实际提交号置为 S，执行 `libra log -1 --pretty=raw "$S"` 核验签名与 DCO，`libra diff --name-only "$S" HEAD` 复核后续改动，若影响判据必须在当前候选重跑原命令。面向 KRD-11、29 的复验使用 KRD32 已封签的标签和 ID 执行相同运行与检查命令，禁止再构建旧标签。涉及联调时只在保留的隔离副本重跑，不触碰原封签。日志缺失、结论不符或无依据即失败。
 
@@ -35659,6 +35660,70 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-78（2026-12-20 02:45:13 UTC，`CARD_BASE=51a242f85719a0fb2c884e462dda707a706f2d0e`）。首项至末项均在 `PLAN_BASE=6b3311a2d4fa228f77c051e2dcbefe2f788cbb57`、各项来源 S 及当前 CARD_BASE 之间对照。每项执行 `libra log -1 --pretty=raw "$S"` 确认单父与来源 CARD_BASE 相同、签名头及末尾 DCO，`libra diff --name-only "$S" HEAD` 复核后续变更，`libra show --no-pager "<版本>:<文件>"` 逐版本核对。记录位置按本卡 CARD_BASE。定位命令只用于找签名原始记录，逐项核验实测、退出及判据。 ⑥ 协议、数据与运行时标识。Rust 源码消费支持范围留 KRD-16 独立判定。
+
+KRD-64 双语逐项复核。部署手册中英文行号一致，VER1–3 同端点、同域及混用 PgBouncer 的限制均在 477，4 沿用项目与配置 499–514，5–9 逻辑恢复、旧 pg_upgrade、改名、迁端点与克隆 519–522，10 自动登记限零历史 425，11 离线审计 452–454，12 逐库加入 462–475、493–496，13 回退重升 448、487，14 Redis 重启 448–450，15 两份配置指南 117 的 Vault 覆盖，16 持久上界 448，17 两份 monorepo-init 中文 21 与英文 30 的先割接再初始化，18 user-guide 中文 328 与英文 330 的隔离排空，19 配置 120–126 对照 snowflake_db_id，库 OID、库名、schema、首迁移版本及时间、规范端点、域共七段，20 部署 484、490、496 与帮助参数一致。
+
+升级前提和例外。KRD-17 须披露上述差异。现有库先停调度，隔离并排空全域全部写入者，备份数据库、私有文件和持久 Redis。旧静态 0–47 和非法值回退均须调整，动态最多 48 个并发进程。所有应用进程设置 MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true。确认规范端点、域及同一 Redis 逻辑库，另核对 KRD-77 的 PostgreSQL 实际地址。专用主节点 AOF、always、noeviction。恢复、旧版升级、克隆及 Redis run_id 改变时，按手册审计全域已发逻辑时间和预留上界，验证两端时钟、代号、64 槽与逐库回执后才放写。无法证明历史时保持停写。健康同代且历史完整时按手册重验。
+
+回退与补丁依据。先排空新进程，保留持久上界，只按部署 448 清理对应库的版本标记，恢复配套旧镜像、配置、私有文件及卷属主，重升时重新审计和割接。已发布版本只前滚。上述运行限制修复重复发号、错误绑定与敏感值暴露，保留原有 ID 布局、配置输入、鉴权协议及既有数据读回，具备前述条件时支持部署补丁。Rust 源码差异另列。
+
+KRD-78 第 01 项（KRD-13）。`libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-13"`。对照 `src/server/http_server.rs:3579`、`Cargo.toml:102`（S=`b88965023ef417611702021e31d3dfa5801bb13b`）。实跑来源 VER 2、3、4、5、6（`k8s_readiness_no_session_layer` 等）共 5 项通过。移除空闲的 tower-sessions 层及其内存存储，保留原浏览器会话来源、认证拒绝、OpenAPI 与跨域行为。来源三项零命中守卫另验通过。
+
+AUDIT KRD-78 01 KRD-13 PASS (exit=0) sha256:261c996a93e3c8c6ebcccf4f9c4ff6f8f00e175f65dc9a05b59a588b281cd62c
+
+KRD-78 第 02 项（KRD-12）。`libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-12"`。对照 `src/config/model.rs:1496`、`src/config/secret.rs:35`（S=`3275e0a8d1dcfd9970dd02411a6d5bf45096c55e`）。实跑来源 VER 1、2、3、4（`k8s_readiness_mst2_auth_token_redacted` 等）共 4 项通过。保留 TOML 及环境字符串输入与两类授权，调试与序列化脱敏。源码迁移须显式构造和受控读取，复验 SecretString 定义未改、两次构建无告警。KRD-16 独立核验旧消费者。
+
+AUDIT KRD-78 02 KRD-12 PASS (exit=0) sha256:0d9221d441775e6f522a5a5a12a7928f8affe2f4aeef7039d57b1da7064ef31a
+
+KRD-78 第 03 项（KRD-22）。`libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-22"`。对照 `src/jupiter/utils/id_generator.rs:115`、`src/jupiter/service/webhook_service.rs:1047`、`src/jupiter/service/artifact_service.rs:800`、`src/jupiter/storage/audit_storage.rs:76`（S=`66cd8566597c1c32cf6d12e4bf77aa56cb37064d`）。实跑来源 VER 2、3（`k8s_readiness_fenced_ids` 等）共 2 项通过。复验直接签发零命中。测试建模走 next_id_fenced，生产可失败路径走 try_next_id。投递逐尝试、集合事务前、清理事务内均须先通过围栏，失租即拒绝。保留 ID 位布局。
+
+AUDIT KRD-78 03 KRD-22 PASS (exit=0) sha256:b853b4cd3c7d8500f1060554e03477993f075504bd9e7979eb8c15eb831113c7
+
+KRD-78 第 04 项（KRD-26）。`libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-26"`。对照 `src/jupiter/redis/mod.rs:80`、`docs/configuration.zh.md:124`（S=`ce7715da872dc9d3cd7b4c7443336a76fb4a47f6`）。实跑来源 VER 1、2、3、4、5、6、7（`k8s_readiness_rejects_legacy_unprefixed_lease` 等）共 193 项通过。切换到按库摘要隔离的绑定，同一 Redis 逻辑库仍共享租约与上界。核对旧键拒绝、克隆隔离、端点不符、未准入路径及两组完整集成回归。
+
+AUDIT KRD-78 04 KRD-26 PASS (exit=0) sha256:de302e261802242ebdd99fa90376ae0857836e1de0415db8917ee13e6c7c20ea
+
+KRD-78 第 05 项（KRD-67）。`libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-67"`。对照 `src/commands/service/migrate.rs:20`、`src/jupiter/redis/snowflake_worker.rs:70`（S=`ca4c3a7924e52ce5e1e64e7fe62af4c68dd435a5`）。实跑来源 VER 1、2、3、4、5、6、7、8（`k8s_readiness_snowflake_recovery_flags` 等）共 8 项通过。旧库恢复及 Redis 重启必须重新核实历史，域内停发后由首库按经审计的 UTC 毫秒上界换代。拒绝时钟未越界、仍有租约、预留超过输入等条件，核验重入和快照。
+
+AUDIT KRD-78 05 KRD-67 PASS (exit=0) sha256:b8d3ccef3e0525f0aba6a85204e0a2533cc5de138bc298086ec24ddbf2803656
+
+KRD-78 第 06 项（KRD-55）。`libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-55"`。对照 `src/jupiter/redis/snowflake_worker.rs:70`、`docs/deployment.zh.md:538`（S=`205b536827f797c819765507e49a02325346aad2`）。实跑来源 VER 1、2、3、4、5、6、7、8（`k8s_readiness_cross_db_single_worker` 等）共 8 项通过。每槽严格越过旧上界才认领。31 秒预留覆盖租约与预支，正常收尾保留实际高水位，异常退出保留预留窗。跨库单进程不再重复占槽，不能切换分配域。
+
+AUDIT KRD-78 06 KRD-55 PASS (exit=0) sha256:db6743fff92d09d95968e749185e43db5ceaba9fe7a2b2ee614b912ce3d030f5
+
+KRD-78 第 07 项（KRD-70）。`libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-70"`。对照 `src/jupiter/redis/snowflake_worker.rs:262`、`src/commands/service/migrate.rs:33`（S=`bb033aca0df44fee2e139970ce2286bd84427d07`）。实跑来源 VER 1、2、3、4、5、6、7、8（`k8s_readiness_snowflake_join_flags` 等）共 8 项通过。首库恢复后，同域各库逐个指定同代和同一上界，只登记目标库。首笔认领关闭窗口。不可在重启、错代、已有租约或上界不符时强行加入。
+
+AUDIT KRD-78 07 KRD-70 PASS (exit=0) sha256:c76792cc1ecbc4eb02becd5d8dc65fa595961b39cffd843c238ac40a6c096a48
+
+KRD-78 第 08 项（KRD-64）。`libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-64"`。对照 `docs/deployment.zh.md:477`、`docs/deployment.md:477`、`docs/configuration.zh.md:124`（S=`168137a694a6257de8af538081f3b1fbc33f629d`）。逐项对照 KRD-64 VER1–19，重跑 VER20 原脚本。核对 20 项的双语对应行及迁移帮助。兼容例外见本卡升级与回退清单。
+
+AUDIT KRD-78 08 KRD-64 PASS (exit=0) sha256:40212778137a96bdd1b3d89aff6de1be4c5d7951b72d866a735bbc8a2d7a1333
+
+KRD-78 第 09 项（KRD-20）。`libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-20"`。对照 `src/contract/vault/integration/vault_core.rs:2614`、`tests/integration_vault.rs:1757`（S=`eca51a341ec60c93d547fa2507916fe8faeb8427`）。实跑来源 VER 1、2、3（`k8s_readiness_readonly_0440_skip_chmod` 等）共 22 项通过。挂载现有 core_key.json 的 0440 投影无需写权限或 chmod，仍要求正确密钥、可读的目标和目录权限。
+
+AUDIT KRD-78 09 KRD-20 PASS (exit=0) sha256:3986a97d4a01201d9ec9f673d9a963dbb92163b591cf53d27c7aa6e3568eb140
+
+KRD-78 第 10 项（KRD-06）。`libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-06"`。对照 `src/server/health.rs:37`、`src/api/router/mod.rs:36`（S=`944b3a5300c123ef382146aa8e998029bbca77b6`）。实跑来源 VER 1、2、3（`k8s_readiness_health_probes_ok` 等）共 3 项通过。readyz 反映就绪，原 status 保持静态。健康路径可匿名，伪造断言仍拒绝。
+
+AUDIT KRD-78 10 KRD-06 PASS (exit=0) sha256:aab3f65bf565ee7494803488a7ae1b84b34d88e74855775336cb5bb76ee5bff1
+
+KRD-78 第 11 项（KRD-11）。`libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-11"`。对照 `Dockerfile:61`、`src/api/router/mod.rs:72`（S=`4dcbe41222b7afc06ec99403906e0d083091f1fc`）。复用 KRD32 实跑 KRD-11 V02..13 全部通过，保留默认 CMD 和只读根，另验五个清场故障。自 KRD-76 仅计划证据改变。默认 trunk 和显式 review 的 OpenAPI 均可访问，路由按配置隔离。
+
+AUDIT KRD-78 11 KRD-11 PASS (exit=0) sha256:9732e11844c0aea3119610bf3554f29fa33d68258741172392fa5f160f954a69
+
+KRD-78 第 12 项（KRD-54）。`libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-54"`。对照 `docker/docker-compose-storage-only.yml:201`、`docker/docker-compose-storage-only.yml:260`（S=`88c8fb51fdbe9d643537794fd87428212a9508ac`）。复查 KRD-54 原始桥接、持久化和旧卷实测记录。旧卷停写备份后迁移属主，完成割接与重启恢复。三种模式均核对非 root 读回和错误属主拒绝，临时资源均清理。安装器桥接实跑另核 KRD-77。
+
+AUDIT KRD-78 12 KRD-54 PASS (exit=0) sha256:87e455ceea3c18e2fca0aef9d592984dfc1248fd365b7c47a3e7ff05f59c0575
+
+KRD-78 第 13 项（KRD-10）。`libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KRD-10"`。对照 `src/jupiter/utils/id_generator.rs:12`、`src/jupiter/redis/snowflake_worker.rs:951`、`docs/user-guide.zh.md:328`（S=`6e9e9cc8036c499ab982a538947101c5fcdc8f5f`）。实跑来源 VER 1、2、3、4、5、6、7、8（`k8s_readiness_worker_id_reserved` 等）共 8 项通过。排空旧实例和无租约的一次性任务，禁止混跑。原静态取值及隐式回退有收紧，动态 0–47，静态 48–63 须独占，静态也须成功认领。无槽或迟到即拒绝。
+
+AUDIT KRD-78 13 KRD-10 PASS (exit=0) sha256:9ac5e4791241da14ccf4ae0c6c0c1e400f57589bba018153aba3a2925d896f39
+
+本轮 56 条 Rust 命令共通过 261 项（按执行次数计，含 Git CLI 69、GitHub 同步 119、Vault 全套 20），无失败或忽略。临时 3 个容器、2 个匿名卷和网络已清除。KRD-64 两种语言相对原文的第 499、521 行已补齐项目参数与别名差异。KRD-54 之后桥接模板、测试驱动、应用构建输入未变，直接核验原三组日志和持久化清理结果。第 12 项的安装器判据同时取 KRD-53 Linux 实启及 KRD-77 两套 OrbStack 安装实录，KRD-54 单独证明旧卷桥接。KRD-77 登记的失租退出与重启策略前提同样适用。
+
+Codex 具名接受 ER-05 两项 P2。复核 `src/jupiter/redis/mod.rs:121–149` 与双语配置 119、部署 526。KRD-16 及 KRD-17 须披露 DSN 格式收紧，须在 PostgreSQL URL 主机部分和路径给出主机和非空库名，端口在主机部分指定或取默认值。缺主机的套接字写法和以查询参数 host、hostaddr、port、dbname 覆盖连接目标都会在发号准入时被拒绝。不可仅凭 config validate 判定可用。第 03 项区分测试建模和可失败生产调用的结论限 KRD-22 写集。已核 `src/common/utils.rs:31`、`src/callisto/entity_ext/mod.rs:14`、`src/api/router/webhook_router.rs:141` 另有生产入口经 next_id_fenced，失租时按 KRD-24 停发退出，须具备 KRD-77 记录的监控和重启安排。
+
 KRD-77（2026-12-20 02:04:21 UTC，`CARD_BASE=98d92b428b8ab734d0797ecabf76fb1b91518bbc`）。首项至末项均在 `PLAN_BASE=6b3311a2d4fa228f77c051e2dcbefe2f788cbb57`、各项来源 S 及当前 CARD_BASE 之间对照。每项执行 `libra log -1 --pretty=raw "$S"` 确认单父与来源 CARD_BASE 相同、签名头及末尾 DCO，`libra diff --name-only "$S" HEAD` 复核后续变更，`libra show --no-pager "<版本>:<文件>"` 逐版本核对。记录位置按本卡 CARD_BASE。定位命令只用于找签名原始记录，逐项核验实测、退出及判据。 ⑤ 六份模板、镜像与共存。应用运行输入与 KRD32 初始清单一致，check_pin 通过，镜像 `sha256:52e048833ecdc86f30f294f8a95ff09c7966db5dbebeb97dd6b3437d623e7133`。KRD-11 复用当前代码的 KRD-76 候选实测。KRD-29 使用 KRD32 标签和 ID 替换原候选，未重建历史标签。对后续改动重新验证宿主预检、两份全栈旧卷、测试卷、Redis、安装器和 Linux 模板。KRD-35、30 的原签名脚本只作历史对照，R77 与 KRD-36 签名版本逐字相同，已按新候选核对五批 31 项输出与清理摘要。联调依据专用成功运行，未改动交接原件。
 
 异常处置。首轮安装器继承测试项目名，与模板名不符，load_rendered_config 拒绝，日志 SHA-256 `1a30a5f60387ef6aa3b1f2aa5e72116d6e0c4b5351cd0546a8f8269ab454a7ae`。复扫后撤销测试进程的项目、网络和候选覆盖，按原命令完整复验。重验窗口的容器、网络及卷清单均已复原。KRD-27 早期一次 Redis 续租后 HTTP 退出 1 的原因仍未确定，KRD-17 继续执行四模板独立复测。
@@ -36883,8 +36948,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-74` | `in-progress` / `locally-accepted` | `b555c76e7cd1d895c06f8f1b311396b1279c149b` | PASS (exit=0): checks 19/19; AUDIT_OK | PASS (P0=0, P1=0, P2=2): sha256:eef0ee7e35ff8eb3d308bc9b090d836575565b9ac89e66b0235bbc601a1b1b31 | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
 | `KRD-75` | `in-progress` / `locally-accepted` | `bf2b00b2694ebd9a7bb6f46f8c78263e414f671a` | PASS (exit=0): checks 16/16; AUDIT_OK | PASS (P0=0, P1=0, P2=4): sha256:f469589755bcc151ed1ccf3efa5492e187288b2575ec74a2099636b7a9ac0f3d | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
 | `KRD-76` | `in-progress` / `locally-accepted` | `98d92b428b8ab734d0797ecabf76fb1b91518bbc` | PASS (exit=0): checks 20/20; AUDIT_OK | PASS (P0=0, P1=0, P2=3): sha256:1de86bc26e3b9e41dd46c76bbdd1643fb1c1ccc7fb832e26f3ecc3744f2a85cc | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
-| `KRD-77` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 20/20; AUDIT_OK | PASS (P0=0, P1=0, P2=3): sha256:ba7c7d7751c5c07f1a9417fb76252faa0be20d0b70132081a29ac56f1ef7097d | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
-| `KRD-78` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-77` | `in-progress` / `locally-accepted` | `51a242f85719a0fb2c884e462dda707a706f2d0e` | PASS (exit=0): checks 20/20; AUDIT_OK | PASS (P0=0, P1=0, P2=3): sha256:ba7c7d7751c5c07f1a9417fb76252faa0be20d0b70132081a29ac56f1ef7097d | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
+| `KRD-78` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 13/13; AUDIT_OK | PASS (P0=0, P1=0, P2=2): sha256:39d2b71c0e760ad9e57f3eed75e668abe531726aa9d1bb93e627ba5ffd473618 | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
 | `KRD-16` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
 | `KRD-17` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 待定（非延后必过） |
 | `KRD-18` | `pending` / `空` | 待定 | 待执行 | 待定 | 终态 3 文档闭合 | 自身按例外记 `remote-pending` |
