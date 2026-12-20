@@ -85,12 +85,13 @@
 
 ## 评审结论与修订记录
 
-- **当前阶段**：**KRD-78 本地验收通过，待 KRD-17 发布覆盖**。仅在依赖与签名后门全部核实后推进后续任务。
+- **当前阶段**：**KRD-16 本地验收通过，待 KRD-17 发布覆盖**。仅在依赖与签名后门全部核实后推进后续任务。
 
 ### 修订历史
 
 | 时间 | 触发 | 变更内容 | 原卡 → 新卡 | 受影响的引用 |
 |---|---|---|---|---|
+| `2026-12-20 03:18:35 UTC` | KRD-16 本地验收 | 七表面合并与 Rust API 发布判定。 | KRD-16 | 实施证据、状态与索引 |
 | `2026-12-20 02:45:13 UTC` | KRD-78 本地验收 | 协议、数据与运行时标识兼容审计。 | KRD-78 | 实施证据、状态与索引 |
 | `2026-12-20 02:04:21 UTC` | KRD-77 本地验收 | 容器、平台及安装器兼容审计。 | KRD-77 | 实施证据、状态与索引 |
 | `2026-12-20 01:22:56 UTC` | KRD-76 本地验收 | 默认配置与升级兼容审计。 | KRD-76 | 实施证据、状态与索引 |
@@ -31451,7 +31452,7 @@ PY
 
 **Task type:** `audit`
 
-**Lifecycle / Acceptance:** `pending` / `空`
+**Lifecycle / Acceptance:** `in-progress` / `locally-accepted`
 
 **Description:** 在 `KRD-01..KRD-15` 与 `KRD-19..KRD-78` 全部完成精确本地签名提交后，执行一次严格 **零代码/零配置修改（`no-code / no-config`） 拆出 `KRD-76`、`KRD-77`、`KRD-78` 分别交付①至④、⑤、⑥协议兼容清单，本文合并其签名结论并独立判断 Rust 兼容性和发布级别。
 
@@ -31465,42 +31466,42 @@ PY
 
 **Acceptance criteria:**
 
-- [ ] ①至④与 KRD-76 清单一致
-- [ ] ⑤与 KRD-77 清单一致
-- [ ] ⑥协议部分与 KRD-78 清单一致
-- [ ] 旧版公开结构体构造实测
-- [ ] 旧版结构体字段读取实测
-- [ ] 迁移样例编译成功
-- [ ] Rust 下游支持边界有依据
-- [ ] 中文手册同步
-- [ ] 英文手册同步
-- [ ] 相对链接有效
-- [ ] 对端 KUI-12 范围一致
-- [ ] DEP-KRD-04 边界一致
-- [ ] 兼容例外均满足 ER-08
-- [ ] 没有其他破坏性变更
-- [ ] REL-KRD-01 唯一增量为 patch
-- [ ] 提交仅三份计划文档
-- [ ] 最后一次重验后按原身份释放 KRD32
-- [ ] 复扫原标签不存在
+- [x] ①至④与 KRD-76 清单一致
+- [x] ⑤与 KRD-77 清单一致
+- [x] ⑥协议部分与 KRD-78 清单一致
+- [x] 旧版公开结构体构造实测
+- [x] 旧版结构体字段读取实测
+- [x] 迁移样例编译成功
+- [x] Rust 下游支持边界有依据
+- [x] 中文手册同步
+- [x] 英文手册同步
+- [x] 相对链接有效
+- [x] 对端 KUI-12 范围一致
+- [x] DEP-KRD-04 边界一致
+- [x] 兼容例外均满足 ER-08
+- [x] 没有其他破坏性变更
+- [x] REL-KRD-01 唯一增量为 patch
+- [x] 提交仅三份计划文档
+- [x] 最后一次重验后按原身份释放 KRD32
+- [x] 复扫原标签不存在
 
 **Verification:**
 
-- [ ] `source .env.test && cargo test -p mega2 --lib config::model::tests::k8s_readiness_auto_migrate_defaults_true -- --exact`
-- [ ] `source .env.test && cargo test -p mega2 --lib server::health::tests::k8s_readiness_readyz_draining_503 -- --exact`
-- [ ] `source .env.test && cargo test -p mega2 --test integration_vault`
-- [ ] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness`
-- [ ] `./deploy-local.sh --self-test-gateway` 退出零。
-- [ ] 核验 `KRD-53` Linux 实启记录。
-- [ ] 核验 `KRD-54` Linux 实启记录。
-- [ ] 核验 `KRD-53` 私有文件负控记录。
-- [ ] 核验 `KRD-54` 私有文件负控记录。
-- [ ] 在仓外一次性小型 crate 中用 path 依赖各自干净的计划基线和冻结候选（`libra archive` 解包），分别运行 `cargo check --manifest-path "$fixture/Cargo.toml" --examples`。单独编译每种旧用法，记录前后矩阵与具体诊断，拒绝以无关构建错误当证据。转换后的迁移样例必须在候选编译成功。
-- [ ] 复核 manifest、已有发布产物、README、支持承诺及已知下游依赖清单，留存每个外部调用面的支持判定、依据和迁移说明。缺证、未决或需破坏受支持接口一律停发。
-- [ ] `test "$(libra diff --no-pager --cached --name-only | sort | tr '\n' ' ' | sed 's/ $//')" = "docs/plan/README.md docs/plan/plan-20261212-kubernetes-readiness.md docs/plan/plan-status.md"`
+- [x] `source .env.test && cargo test -p mega2 --lib config::model::tests::k8s_readiness_auto_migrate_defaults_true -- --exact`
+- [x] `source .env.test && cargo test -p mega2 --lib server::health::tests::k8s_readiness_readyz_draining_503 -- --exact`
+- [x] `source .env.test && cargo test -p mega2 --test integration_vault`
+- [x] `source .env.test && cargo test -p mega2 --test integration_k8s_readiness`
+- [x] `./deploy-local.sh --self-test-gateway` 退出零。
+- [x] 核验 `KRD-53` Linux 实启记录。
+- [x] 核验 `KRD-54` Linux 实启记录。
+- [x] 核验 `KRD-53` 私有文件负控记录。
+- [x] 核验 `KRD-54` 私有文件负控记录。
+- [x] 在仓外一次性小型 crate 中用 path 依赖各自干净的计划基线和冻结候选（`libra archive` 解包），分别运行 `cargo check --manifest-path "$fixture/Cargo.toml" --examples`。单独编译每种旧用法，记录前后矩阵与具体诊断，拒绝以无关构建错误当证据。转换后的迁移样例必须在候选编译成功。
+- [x] 复核 manifest、已有发布产物、README、支持承诺及已知下游依赖清单，留存每个外部调用面的支持判定、依据和迁移说明。缺证、未决或需破坏受支持接口一律停发。
+- [x] `test "$(libra diff --no-pager --cached --name-only | sort | tr '\n' ' ' | sed 's/ $//')" = "docs/plan/README.md docs/plan/plan-20261212-kubernetes-readiness.md docs/plan/plan-status.md"`
 
-- [ ] `check_pin KRD32 "$KRD32_TAG" "$KRD32_IMAGE_ID" && drop_pin KRD32`
-- [ ] `names=$(docker image ls --format "{{.Repository}}:{{.Tag}}") && ! grep -Fx -- "$KRD32_TAG" <<<"$names"`
+- [x] `check_pin KRD32 "$KRD32_TAG" "$KRD32_IMAGE_ID" && drop_pin KRD32`
+- [x] `names=$(docker image ls --format "{{.Repository}}:{{.Tag}}") && ! grep -Fx -- "$KRD32_TAG" <<<"$names"`
 
 最后两门在全部验收及重验之后、提交前执行。先汇总其余判据，最后补入释放与复扫原始证据，重算⑦摘要并复核三文件暂存。保留原 ID 与封签，后续消费者只比较 ID。
 
@@ -35660,6 +35661,108 @@ Inherited ER-04 / ER-07 Gate Checklist (logged in 实施证据汇总, excluded f
 
 ## 实施证据汇总
 
+KRD-16（2026-12-20 03:18:35 UTC，`CARD_BASE=0a381c951c444580bf8e131fa10715254c07754a`）。REL-KRD-01 七表面书面结论。逐笔核对 PLAN_BASE `6b3311a2d4fa228f77c051e2dcbefe2f788cbb57` 之后的 80 笔本地提交，75 个已验收成员和 5 笔计划治理，逐笔检查单父、主题、签名头、末尾 DCO 及相邻变更清单。KRD-76、77、78 共 53 行签名记录与本地原始输出均复算一致。下文推进行号按本卡 CARD_BASE，源码位置按同一候选。未改实现、配置或版本。
+
+① 默认值及加载。缺省仍自动迁移，关闭时先由独立角色迁移。缺省 text，JSON 只覆盖 tracing 事件，`src/api/router/gpg_router.rs:57` 的既有多行公钥标准输出可能影响整流采集。绝对内存值不变，相对值受祖先 cgroup 额度限制。已配对确认 KRD-05 与 KRD-39，`src/commands/config.rs:451、875、892` 与 `src/contract/vault/integration/vault_core.rs:662` 均按显式参数（如有）、环境、配置和原默认路径选择，撤销接线时须连同指南一起回退。两份样例固定 worker 48 执行 `cargo run -p mega2 -- --config config/config.toml config validate --deny-warnings` 及 config-review.toml 同命令均退出 0。
+
+② 信号。旧常驻进程 TERM 按信号终止，现初始化受阻退出 1，运行中 HTTP 正常排空退出 0。普通一次性命令 INT 从 0 改为 130，TERM 显式退出 143。import-repo remove 保留中断清理和 130。包装脚本须区分信号、主动退出和完成标志。预排空默认 0，HTTP 预算 75 秒另加预排空与存储宽限，Pod 还须留 21 秒收尾并取指南规定的最大值，默认至少 120 秒。DNS 阻塞另受解析超时影响。github_sync 首次创建密钥须等到持久化完成，创建标记写入后被打断可能需要定向修复，不可直接覆盖标记。
+
+③ 探针和访问边界。排空时 readyz 503，原 status 200 与鉴权不变。默认 trunk 与显式 review 可读各自 OpenAPI。无效断言 401。④ Vault 与 SSH。首次密钥写入需独占可写目录和数据库锁，已有 0440 投影和 ..data 链接可读，不改其权限。生产 SSH 固定锁键与测试 schema 隔离，单机首启和重启沿用匹配密钥。
+
+⑤ 容器与联调。主 Dockerfile 改用 UID/GID 10001，旧卷先停写、备份与离线迁移。需要旧路径时显式指定配置。Dockerfile.it-runtime 仍以 root 运行并固定配置路径。第 14 项 KRD-46 摘要实跑只覆盖 Linux，OrbStack 依 KRD-27/34 显式 -e 演练和 KRD-50/51 静态核验。日常模板用 environment 继承。KRD-53 Linux 向导首装、重装、轮换、回滚、v0.45.12 升级和读回均核验，新秘密卷属主错误时拒绝并保留原应用。KRD-54 纯存储 base、auth-none、views 逐一核验旧卷读回、轮换、错误属主拒绝、回滚、同卷 Redis 重启恢复和清场。KRD-77 另核两套 OrbStack 安装器、共存就绪与四镜像 WS 拒绝。其中缺失文档须返回 200 且 allow=false，WS 未认证且未同步。以 R77 成功封签为准。
+
+⑤ 升级限制。旧库实际 PG 地址和端口须符合 mst2_metadata_namespace，重建 Pod 或网络可能改变地址。按 quick-start 预先比对，不能复用即停止，部署指南尚缺这条提示。OrbStack 主机需 DNS，容器经服务名访问，另验共享目录权限，冷启动可先等 PG 健康。失租从告警改为退出 1，续租 I/O 时限 4 秒，模板没有 restart 策略，须监控并另配重启或人工恢复。KRD-27 首轮 Linux MegaUI 异常未证实与延迟实验同因。KRD-17 必须再跑四模板持久化原命令，失败冻结。核对 Linux 第 194 行、OrbStack 第 188 行全栈模板与对端 apps/web/Dockerfile:63–67，db-init 为 UID 1001，运行 migrate-locked.ts。主分支与镜像发布间固定上一稳定版配套模板和镜像，待同版四镜像齐备再升。使用私密随机配置。KRD-17 披露 KRD-77 所列 docker/README.md:42、67、142 及 website-auth.md、test-infra.md 偏差，旧协作开关不可用，清理镜像须核对 db-init 的本地标签。
+
+⑥ 协议和数据。移除空闲会话层不改变有效认证。发号布局不变，生产禁止哈希回退，旧静态 0–47 和非法值不再接受，静态 48–63 独占且必须认领，动态最多 48 个进程。生产 next_id_fenced 失租退出，可失败调用拒绝签发。PG URL 主机及库名路径必填，host、hostaddr、port、dbname 查询参数会被拒绝，单独 config validate 不能证明准入。应用和割接须使用同一规范端点、schema、域及 Redis 逻辑库。旧库先隔离并排空全域所有写者，设 MEGA_SNOWFLAKE_REQUIRE_V2_CUTOVER=true，专用单写 Redis 采用 AOF、always、noeviction。旧版迁入、回退重升、还原、克隆及 Redis run_id 改变时核查历史上界与预留，首库换代，其余同域库在首次认领前按同一代号和 UTC 毫秒上界逐一加入，核实回执再放写。健康同代历史完整可重验。回退须先排空并保存上界，仅按部署指南第 448 行处理回执指定库的标记，恢复配套旧镜像、卷属主、配置及密钥，无法证明历史即保持停写。发布后只前滚。
+
+⑥ Rust 支持判定。Cargo.toml 有公开库目标、无 publish=false，src/lib.rs:16 公开 config，源码变化真实存在。另查基线与候选 README、贡献指南、导出项、工作流、上一版 GitHub Release、crates.io 的 mega2 条目及可见消费方。README 的产品与使用入口是服务、CLI 和容器。v0.45.12 无库附件，工作流交付镜像，无 cargo publish，registry 返回 404。未查到将该 crate 或结构体字面量作为稳定 SDK 的承诺。查 MegaUI、Libra、libra-backend、libra-testcases、mega2-website、orion2、qlean 与本地恢复树的 Cargo 清单、锁文件和 Rust 引用，未见该 path、仓库或 registry 依赖。Libra 两文件匹配为其自身 command::mega2。未推断未知私有调用方不存在。jupiter、server 和 context 是私有根模块，所见旧 worker 分配入口和服务启动内部签名无同名公开重导出。仓内二进制、工具与测试按同树构建。基于这些证据将外部源码构造与读取列为未承诺的源码迁移，保留对受支持的服务协议、CLI、配置文件与工具链的单独核验。
+⑥ 仓外实测。Libra 0.30.808 首次 archive 的工作线程栈溢出，退出未作编译证据。仅扩大进程 RUST_MIN_STACK 到 64 MiB 后分别执行 `libra archive --format tar -o "$file" "$rev"`，对照树中文件和解包字节，使用各自 Cargo.lock 与基线、冻结候选的 path 依赖，在独立 crate 分开编译每一种用法。原始矩阵 SHA-256 `71366669550bfdd64477600f6c4829a7785a6abab795073785d6346dd4006b6a`。总计 27 次，基线 11 次全部退出 0，候选旧写法 4 次退出 0、7 次退出 101，明确诊断如下，迁移后 5 次全部退出 0。
+
+DbConfig、VaultConfig、LogConfig、VaultBootstrapConfig 各自旧完整字面量分别缺 auto_migrate、core_key_path、format、vault（E0063），各加 `auto_migrate: true`、`core_key_path: None`、`format: "text".to_owned()`、`vault: VaultConfig::default()`。对原 max_connection、audit、level、database 字段读取前后都成功。最小引导的额外字段在检查 diff 时发现，已纳入同样的独立编译。Mst2Config.auth_token 原 Some(String) 构造与赋给 Option 包裹 String 均为 E0308，原 as_deref 读取为 E0599。改为 `Some(secret::SecretString::new(value))` 和 `auth_token.as_ref().map(secret::SecretString::expose_secret)`，仅在必需范围借用。序列化现在脱敏，不可用其回写明文。配置文件和环境输入仍为字符串。
+
+本卡第一次探针测试输出在名称和 ok 间包含测试 schema 名，cargo 退出 0，但外层整行匹配失败。改为同时核对全名、单次运行、零失败、零忽略与退出 0，重跑原命令通过。两轮独立栈均立即删除并复查。
+⑦ 文档、跨仓与工具。配置双语指南第 65 行覆盖完整与最小引导加载，未逐一写出 Vault 两种 Rust 字面量，迁移手法以上述矩阵及 KRD-17 发行说明为准。KRD-60 原始记录已核。HP-25 的 traces 只有命令分派，未实启，现有过滤与整体成功判据不能证明子用例。原互操作镜像缺 libxcb.so.1、libfreetype.so.6，版本解析不接受新版 Libra 多行输出，OCI none 存储检查预期 404 而实际 200。views 补测不替代原版。KRD-67 已以 Libra 0.30.808 验证独立 FC-15，关闭特性回退通过，开启特性时外部恢复 PUT 漏传 X-Mega-LFS-Upload-Grant，401。以上均未计入通过项。KRD-17 须披露，维持原有鉴权，外部修复另行跟踪。配对计划核对 KUI-12 冷启动、迁移与协作、产品邮件、前置提交、实测回执、版本和文档边界。对端链接检查通过 249 项。R77 的 KRD-36 原始封签只供签名链核验，须本卡签名且干净 HEAD 验真后才能消费。
+
+发布级别为 patch。原因是修复启动、权限、重复发号、停机与脱敏缺陷，既有配置缺省、数据布局、已支持的服务入口与协议保持，所列行为收紧均需按上述条件升级。受支持的发布对象不包含这些 Rust 字面量的跨版本源码兼容承诺。KRD-17 发行说明须列明源码迁移、配置限制和运行风险。本结论只覆盖本卡审计，不能替代对端验收、双方最新质量门或镜像发布结果。
+
+收尾记录。KRD32 原标签 `mega2-krd32:040dc9bf4b4c42f54f5cb67a59391182`、ID `sha256:52e048833ecdc86f30f294f8a95ff09c7966db5dbebeb97dd6b3437d623e7133`，构建输入、引擎及原件复核通过。全部重验、三文件预暂存和独立归档核验后，check_pin=0、drop_pin=0，镜像清单查询=0、全名匹配=1。独立只读归档 2127 个文件逐件回读相同，SHA-256 `2241f6d437b1a6ecab65f47c3876da6a96f7b6ddce3bfea98fd32fb6f1504451`，包含签名回执、演练日志和复扫证据。归档检查初稿误把四个 double-clean 预期故障首次复扫当残留，并误将复制回执另计，另遇 volume ls 不支持 --no-trunc。已逐一对照驱动的首次拒绝、重试后 clean、复制前后一致的登记和最终空清单。含 KRD-75 外层观察失败并清场的一轮，共 206 项目、206 归属标记及 618 卷名均无残留。两私有副本提交号和工作树核验后连同 31 个演练临时目录按登记释放，已复扫路径与项目。原始生产交接及未到末次消费的前端标签保留。
+
+KRD-16 第 01 项（KRD-76）。`rg "^AUDIT KRD-76 " docs/plan/plan-20261212-kubernetes-readiness.md > "$LOG" && shasum -a 256 "$LOG"`。CARD_BASE 推进行 36950，S=`98d92b428b8ab734d0797ecabf76fb1b91518bbc`。①至④ 对照 KRD-76 全部 20 行及原始输出，本卡 VER1–4 分别通过 1、1、20、48 项。
+
+AUDIT KRD-16 01 KRD-76 PASS (exit=0) sha256:abbc94123feafdf27e3b54eae389aee8be70569e51a7f9a67c88a75c2b0957f9
+
+KRD-16 第 02 项（KRD-77）。`rg "^AUDIT KRD-77 " docs/plan/plan-20261212-kubernetes-readiness.md > "$LOG" && shasum -a 256 "$LOG"`。CARD_BASE 推进行 36951，S=`51a242f85719a0fb2c884e462dda707a706f2d0e`。⑤ 对照 KRD-77 全部 20 行及日志。网关自检通过，KRD-53、54 两份 Linux 启动与两份私有文件负控均已核验。
+
+AUDIT KRD-16 02 KRD-77 PASS (exit=0) sha256:05da18550d67b6ab8bf752d3128b3aab3487793edcffde38d258c1dc7ca2cf23
+
+KRD-16 第 03 项（KRD-78）。`rg "^AUDIT KRD-78 " docs/plan/plan-20261212-kubernetes-readiness.md > "$LOG" && shasum -a 256 "$LOG"`。CARD_BASE 推进行 36952，S=`0a381c951c444580bf8e131fa10715254c07754a`。⑥ 对照 KRD-78 全部 13 行及日志，另独立核查公开结构体。
+
+AUDIT KRD-16 03 KRD-78 PASS (exit=0) sha256:a3767f00b8c769716645998d6b537f4a601730f8b306d2080078b30a69eec537
+
+KRD-16 第 04 项（KRD-16）。`cargo check --manifest-path "$fixture/Cargo.toml" --examples`。对照 `src/config/model.rs:807、814、845、1147、1474`。五个完整构造分别编译。基线全部通过，候选四项缺字段 E0063，令牌类型不匹配 E0308。
+
+AUDIT KRD-16 04 KRD-16 PASS (exit=0) sha256:ddb9662b854a863755f9e13955edd8b664e3238308063ae8699b814504c89015
+
+KRD-16 第 05 项（KRD-16）。`cargo check --manifest-path "$fixture/Cargo.toml" --examples`。对照 `src/config/model.rs:807、814、845、1147、1474`。六种读取基线全部通过。候选保留四个既有字段读取，令牌 as_deref 报 E0599，按 Option 包裹 String 取值报 E0308。
+
+AUDIT KRD-16 05 KRD-16 PASS (exit=0) sha256:ae8caa9215a7df41496fba7b04c83f6fa485f4eba09faa859a25139c84c3f7aa
+
+KRD-16 第 06 项（KRD-16）。`cargo check --manifest-path "$fixture/Cargo.toml" --examples`。对照 `src/config/model.rs:807、814、845、1147、1474`。候选五种显式迁移样例分别编译通过，均无公开隐式转换。
+
+AUDIT KRD-16 06 KRD-16 PASS (exit=0) sha256:3f3a3fb95139c1e0d51b2efc3d068601f058bd92ef209bc21b8368b666bb0414
+
+KRD-16 第 07 项（KRD-16）。`libra diff 6b3311a2d4fa228f77c051e2dcbefe2f788cbb57 HEAD -- src && gh api repos/gitmono-dev/mega2/releases/tags/v0.45.12`。对照 Cargo.toml:1–24、src/lib.rs:16、README.md:23 和 docker.yml:19。公开 Rust 源码涉及迁移，未查到已承诺支持的库使用者或稳定 SDK 发布，依据与范围见上文。
+
+AUDIT KRD-16 07 KRD-16 PASS (exit=0) sha256:22931b0ddb9e7176b11a8235e89eec655e3a5b2891913bb99c9baa67a706f1c7
+
+KRD-16 第 08 项（KRD-16）。`libra show --no-pager HEAD:docs/configuration.zh.md`。中文配置指南第 65、88、91、93 行与本版加载规则一致。九组文档标题层级相同。
+
+AUDIT KRD-16 08 KRD-16 PASS (exit=0) sha256:df074f1c1a072068e5deae0be0d4bb5ef4ee1d4e1dc86545780039a92fb4131b
+
+KRD-16 第 09 项（KRD-16）。`libra show --no-pager HEAD:docs/configuration.md`。英文配置指南第 65、88、91、93 行与本版加载规则一致。九组文档标题层级相同。
+
+AUDIT KRD-16 09 KRD-16 PASS (exit=0) sha256:1362755ca6a931f01b17aa2e6a25a8faa6ce8220b17a20fee0ba5635f3d429a6
+
+KRD-16 第 10 项（KRD-16）。`libra diff --name-only 6b3311a2d4fa228f77c051e2dcbefe2f788cbb57 HEAD`。比对基线变更的 26 份 Markdown，逐文件按相对目录检查 1081 个本地目标均存在。
+
+AUDIT KRD-16 10 KRD-16 PASS (exit=0) sha256:99ac825e67bf30e05fcdc44cf92f3d292fff0804e4724a2bce2e0878a756b5d4
+
+KRD-16 第 11 项（KRD-16）。`libra show --no-pager HEAD:docs/plan/plan-20261212-kubernetes-readiness.md | rg -F "KUI-12"`。对端 KUI-12 卡头及 AC1–19。40 张卡，38 个前置成员含 KUI-38、12。KUI-38 核对存储与邮件，KUI-12 复核冷启动、前置签名、回执、七表面、静态与全量门并独立判断 patch。当前结论不提前放行对方。
+
+AUDIT KRD-16 11 KRD-16 PASS (exit=0) sha256:0f0d7e1af71d4b742324135abf8ffaf7e44b78dcc346e585ba84b087e94bd4b6
+
+KRD-16 第 12 项（KRD-16）。`libra show --no-pager HEAD:docs/plan/plan-status.md | rg "DEP-KRD-04|deploy-local|pi-agent-service"`。CARD_BASE 进度表 1664、1665、1688、2184 行。deploy-local 与 pi-agent-service 仍未启动，保留本组串行发布窗口，KRD-17 须按新鲜远端再次核对。
+
+AUDIT KRD-16 12 KRD-16 PASS (exit=0) sha256:fcb7c02a73496befed4bca54e98c69dec54186a2651cac4ea6de20512290068e
+
+KRD-16 第 13 项（KRD-16）。`libra show --no-pager HEAD:docs/plan/plan-template.md | rg "ER-08"`。对照 ER-08 与本计划公开 Rust 兼容决策。所列启动、信号、容器、令牌及发号限制均有对应的修复依据和升级路径。
+
+AUDIT KRD-16 13 KRD-16 PASS (exit=0) sha256:c9efda168dde1543c9fa5fe5dfcab1d30417fd79dece14e8516f535d4eeeda1d
+
+KRD-16 第 14 项（KRD-16）。`libra diff --name-only 6b3311a2d4fa228f77c051e2dcbefe2f788cbb57 HEAD`。据 75 张前置卡、三张分项审计及新增消费方矩阵，未发现其他受支持公开接口删除或破坏性协议、数据格式变更。独立互操作遗留事项仍单列。
+
+AUDIT KRD-16 14 KRD-16 PASS (exit=0) sha256:43e445b389fa2f9ce1f0cc933ba7be03dc6009ee683a042b56c5940840cbe1a1
+
+KRD-16 第 15 项（KRD-16）。`rg "^\*\*Version increment:" docs/plan/plan-20261212-kubernetes-readiness.md`。对照 REL-KRD-01、KRD-17 与 Cargo.toml:3。发布级别 patch，仅 KRD-17 将 0.45.12 提升至 0.45.13。
+
+AUDIT KRD-16 15 KRD-16 PASS (exit=0) sha256:98ae87e88c862d4fba9ba91443f16171aeff02b800114b956db55c9c58eaa189
+
+KRD-16 第 16 项（KRD-16）。`libra diff --no-pager --cached --name-only | sort`。按 VER12 精确比较暂存清单，三文件完全相同。补入释放证据后及签名前、签名后再次核对。
+
+AUDIT KRD-16 16 KRD-16 PASS (exit=0) sha256:3515a68849a42c10b6bb79d561333c05eb2b8efba2836ec25d9ff441424617bf
+
+KRD-16 第 17 项（KRD-32）。`check_pin KRD32 "$KRD32_TAG" "$KRD32_IMAGE_ID" && drop_pin KRD32`。核验 KRD-32 签名与原 ID 后只删除本次专属标签。原登记、交接封签和独立归档均保留。
+
+AUDIT KRD-16 17 KRD-32 PASS (exit=0) sha256:e2fadbae36d13ee296584e4275c35333b1db57e688d08a0b5081190e502d3987
+
+KRD-16 第 18 项（KRD-32）。`names=$(docker image ls --format "{{.Repository}}:{{.Tag}}") && ! grep -Fx -- "$KRD32_TAG" <<<"$names"`。镜像查询退出 0，全名匹配退出 1。独立归档逐件复核后释放本轮专属副本和演练目录，再扫标签、项目和路径无残留。
+
+AUDIT KRD-16 18 KRD-32 PASS (exit=0) sha256:1a49ef3bf35f292fd28cd11befb356c777c02d5889642b42544722ce89936670
+
+Codex 具名接受 ER-05 两项 P2。⑥ 补记 `mega2_core::entity_ext::generate_id`（src/lib.rs:11、src/callisto/entity_ext/mod.rs:13）与 `mega2_core::view_bench_ops::generate_id`（src/lib.rs:104）。签名不变，基线可自动初始化，候选未准入则直接退出 1。以 rustc --edition=2024 链接本卡 cargo build 的非测试库，每个入口独立进程分别未设 worker、48、0、99、非法值共十次，全部实测退出 1，日志 SHA-256 `541b0aa8dfcc5df9d7a3f59e2ec849d5d35f6ffeee36c42a2a1eb4fb0792f2fd`。前述库支持边界同样适用，view_bench_ops 明示非支持接口。应由已准入的服务执行，内部工具需先按域割接，并经生产上下文或同树 snowflake_ops::admit_existing_database 成功建立和维持租约，收尾按该域规则释放。HP-24 examples/view_bench.rs:983、1037 未做此准入，对应路径仍不可运行。KRD-17 须单列披露，按独立基准维护处理。
+
+第 01–03 项命令中的 $LOG 仅含该来源按序全部 AUDIT 行及每行末尾 LF，其 SHA-256 对应七表面表。三个逐项摘要则各覆盖卡号、序号、来源、CARD_BASE、AC、命令、S、行数、行集摘要和实际行，另含 01 的测试与配置输出摘要、02 的安装与负控、03 的回归和手册核验摘要。签名前对照来源签名逐行复算，暂存 `krd16_table` 退出 0（⑦ 为 `fdd8764f2e9f4a657814c57f88571a952927e2f4de48631a36911bf114fac8be`），拒绝错序、表头、分隔行、待定、失败、零工作量、来源、摘要、缺行、列数、重复行、负面尾文、重复边界、Setext 干扰及错误标题共 15 例。首轮静态门拒绝正文中未转义的泛型尖括号，改为文字表达后重验通过。
+
 KRD-78（2026-12-20 02:45:13 UTC，`CARD_BASE=51a242f85719a0fb2c884e462dda707a706f2d0e`）。首项至末项均在 `PLAN_BASE=6b3311a2d4fa228f77c051e2dcbefe2f788cbb57`、各项来源 S 及当前 CARD_BASE 之间对照。每项执行 `libra log -1 --pretty=raw "$S"` 确认单父与来源 CARD_BASE 相同、签名头及末尾 DCO，`libra diff --name-only "$S" HEAD` 复核后续变更，`libra show --no-pager "<版本>:<文件>"` 逐版本核对。记录位置按本卡 CARD_BASE。定位命令只用于找签名原始记录，逐项核验实测、退出及判据。 ⑥ 协议、数据与运行时标识。Rust 源码消费支持范围留 KRD-16 独立判定。
 
 KRD-64 双语逐项复核。部署手册中英文行号一致，VER1–3 同端点、同域及混用 PgBouncer 的限制均在 477，4 沿用项目与配置 499–514，5–9 逻辑恢复、旧 pg_upgrade、改名、迁端点与克隆 519–522，10 自动登记限零历史 425，11 离线审计 452–454，12 逐库加入 462–475、493–496，13 回退重升 448、487，14 Redis 重启 448–450，15 两份配置指南 117 的 Vault 覆盖，16 持久上界 448，17 两份 monorepo-init 中文 21 与英文 30 的先割接再初始化，18 user-guide 中文 328 与英文 330 的隔离排空，19 配置 120–126 对照 snowflake_db_id，库 OID、库名、schema、首迁移版本及时间、规范端点、域共七段，20 部署 484、490、496 与帮助参数一致。
@@ -36949,8 +37052,8 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 | `KRD-75` | `in-progress` / `locally-accepted` | `bf2b00b2694ebd9a7bb6f46f8c78263e414f671a` | PASS (exit=0): checks 16/16; AUDIT_OK | PASS (P0=0, P1=0, P2=4): sha256:f469589755bcc151ed1ccf3efa5492e187288b2575ec74a2099636b7a9ac0f3d | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
 | `KRD-76` | `in-progress` / `locally-accepted` | `98d92b428b8ab734d0797ecabf76fb1b91518bbc` | PASS (exit=0): checks 20/20; AUDIT_OK | PASS (P0=0, P1=0, P2=3): sha256:1de86bc26e3b9e41dd46c76bbdd1643fb1c1ccc7fb832e26f3ecc3744f2a85cc | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
 | `KRD-77` | `in-progress` / `locally-accepted` | `51a242f85719a0fb2c884e462dda707a706f2d0e` | PASS (exit=0): checks 20/20; AUDIT_OK | PASS (P0=0, P1=0, P2=3): sha256:ba7c7d7751c5c07f1a9417fb76252faa0be20d0b70132081a29ac56f1ef7097d | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
-| `KRD-78` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 13/13; AUDIT_OK | PASS (P0=0, P1=0, P2=2): sha256:39d2b71c0e760ad9e57f3eed75e668abe531726aa9d1bb93e627ba5ffd473618 | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
-| `KRD-16` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 继承 `KRD-17` |
+| `KRD-78` | `in-progress` / `locally-accepted` | `0a381c951c444580bf8e131fa10715254c07754a` | PASS (exit=0): checks 13/13; AUDIT_OK | PASS (P0=0, P1=0, P2=2): sha256:39d2b71c0e760ad9e57f3eed75e668abe531726aa9d1bb93e627ba5ffd473618 | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
+| `KRD-16` | `in-progress` / `locally-accepted` | `self` | PASS (exit=0): checks 18/18; AUDIT_OK | PASS (P0=0, P1=0, P2=2): sha256:14ba06512aeed714834d391ed7cc44cae2cb26ea4fb3310c3532d0fd40666aa6 | PASS (exit=0): docs/plan/plan-20261212-kubernetes-readiness.md; docs/plan/README.md; docs/plan/plan-status.md | 继承 `KRD-17` |
 | `KRD-17` | `pending` / `空` | 待定 | 待执行 | 待定 | 待定 | 待定（非延后必过） |
 | `KRD-18` | `pending` / `空` | 待定 | 待执行 | 待定 | 终态 3 文档闭合 | 自身按例外记 `remote-pending` |
 
@@ -36958,13 +37061,13 @@ R56 复核（2026-12-16 14:53:18 UTC）。Claude Code M56-01、U56-01 的归属�
 
 | 兼容表面 | 核查结论 | 实测证据 |
 |---|---|---|
-| ① 默认配置向后兼容性 | 待 `KRD-16` 实测填写 | 待定 |
-| ② 优雅停机信号与完整排空预算兼容 | 待 `KRD-16` 实测填写 | 待定 |
-| ③ 健康探针与路由/鉴权隔离 | 待 `KRD-16` 实测填写 | 待定 |
-| ④ Vault 只读 `0440` `..data` 符号链接 / SSH Key 单机启动兼容 | 待 `KRD-16` 实测填写 | 待定 |
-| ⑤ 容器构建、6 份 Root 卷迁移 Compose 栈、显式 `-e` cutover、共存测试栈与 WS 拒绝联调兼容 | 待 `KRD-16` 实测填写 | 待定 |
-| ⑥ `tower-sessions` 移除、`SecretString` 与全仓端点+`<db_id>`+`domain` Snowflake 围栏兼容 | 待 `KRD-16` 实测填写 | 待定 |
-| ⑦ 成对文档、链接门、`../megaui`（38 卡）与 `DEP-KRD-04` 边界对齐 | 待 `KRD-16` 实测填写 | 待定 |
+| ① 默认配置向后兼容性 | PASS | PASS (exit=0): KRD-76; checks 20/20; sha256:b462cd398047f3bd9ce25230f1819cf05accf2419e8426e472c67dd385fd1fa1 |
+| ② 优雅停机信号与完整排空预算兼容 | PASS | PASS (exit=0): KRD-76; checks 20/20; sha256:b462cd398047f3bd9ce25230f1819cf05accf2419e8426e472c67dd385fd1fa1 |
+| ③ 健康探针与路由/鉴权隔离 | PASS | PASS (exit=0): KRD-76; checks 20/20; sha256:b462cd398047f3bd9ce25230f1819cf05accf2419e8426e472c67dd385fd1fa1 |
+| ④ Vault 只读 `0440` `..data` 符号链接 / SSH Key 单机启动兼容 | PASS | PASS (exit=0): KRD-76; checks 20/20; sha256:b462cd398047f3bd9ce25230f1819cf05accf2419e8426e472c67dd385fd1fa1 |
+| ⑤ 容器构建、6 份 Root 卷迁移 Compose 栈、显式 `-e` cutover、共存测试栈与 WS 拒绝联调兼容 | PASS | PASS (exit=0): KRD-77; checks 20/20; sha256:759044d1818ab015e270e9d57594acb21b18cf1a87093475375a0ec4b9627a35 |
+| ⑥ `tower-sessions` 移除、`SecretString` 与全仓端点+`<db_id>`+`domain` Snowflake 围栏兼容 | PASS | PASS (exit=0): KRD-78; checks 13/13; sha256:4a2ab5e51bc8714f18522a2000897a5cfb51ad5bf44371dfdf85e642c5cd570e |
+| ⑦ 成对文档、链接门、`../megaui`（40 卡）与 `DEP-KRD-04` 边界对齐 | PASS | PASS (exit=0): KRD-16; checks 18/18; sha256:fdd8764f2e9f4a657814c57f88571a952927e2f4de48631a36911bf114fac8be |
 
 ---
 
